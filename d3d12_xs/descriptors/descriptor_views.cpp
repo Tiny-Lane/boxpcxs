@@ -3,6 +3,9 @@
 #include "../srv_backing/srv_backing_layout.h"
 #if defined(_M_X64) || defined(__x86_64__)
 #include <immintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 #endif
 
 namespace pc_compat {
@@ -1664,41 +1667,118 @@ HRESULT ScarlettDescriptorBridge::RestageCbv(UINT64 srcAddr, UINT srcSize,
 
 namespace {
 
+#if defined(_M_X64) || defined(__x86_64__)
+static bool HasCbvAvx2Runtime() noexcept
+{
+    static const bool s_hasAvx2 = []() noexcept -> bool {
+        int cpuInfo[4]{};
+        __cpuid(cpuInfo, 0);
+        if (cpuInfo[0] < 7) return false;
+        __cpuid(cpuInfo, 1);
+        const bool osxsave = (cpuInfo[2] & (1 << 27)) != 0;
+        const bool avx = (cpuInfo[2] & (1 << 28)) != 0;
+        if (!osxsave || !avx) return false;
+        const unsigned long long xcr0 = _xgetbv(0);
+        if ((xcr0 & 0x6ull) != 0x6ull) return false;
+        __cpuidex(cpuInfo, 7, 0);
+        return (cpuInfo[1] & (1 << 5)) != 0;
+    }();
+    return s_hasAvx2;
+}
+
+__declspec(noinline) static void CbvZeroUpperAvx2NoInline() noexcept
+{
+    _mm256_zeroupper();
+}
+
+__declspec(noinline) static UINT HashCbvSpanAvx2Core(
+    const uint8_t* ptr, UINT n, uint64_t& h0, uint64_t& h1) noexcept
+{
+    const __m256i kMul0 = _mm256_set1_epi64x(static_cast<long long>(0x9E3779B185EBCA87ull));
+    const __m256i kMul1 = _mm256_set1_epi64x(static_cast<long long>(0xC2B2AE3D27D4EB4Full));
+    __m256i v0 = _mm256_set_epi64x(
+        static_cast<long long>(h1 ^ 0xD6E8FEB86659FD93ull),
+        static_cast<long long>(h0 ^ 0xA0761D6478BD642Full),
+        static_cast<long long>(h1),
+        static_cast<long long>(h0));
+    __m256i v1 = _mm256_set_epi64x(
+        static_cast<long long>(h0 ^ 0x243F6A8885A308D3ull),
+        static_cast<long long>(h1 ^ 0x13198A2E03707344ull),
+        static_cast<long long>(h0 ^ 0xA4093822299F31D0ull),
+        static_cast<long long>(h1 ^ 0x082EFA98EC4E6C89ull));
+    __m256i v2 = _mm256_xor_si256(v0, kMul0);
+    __m256i v3 = _mm256_xor_si256(v1, kMul1);
+    UINT p = 0u;
+    for (; p + 128u <= n; p += 128u) {
+        if (p + 512u < n) {
+            _mm_prefetch(reinterpret_cast<const char*>(ptr + p + 512u), _MM_HINT_T0);
+        }
+        const __m256i d0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + p + 0u));
+        const __m256i d1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + p + 32u));
+        const __m256i d2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + p + 64u));
+        const __m256i d3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + p + 96u));
+        v0 = _mm256_xor_si256(v0, d0);
+        v1 = _mm256_xor_si256(v1, d1);
+        v2 = _mm256_xor_si256(v2, d2);
+        v3 = _mm256_xor_si256(v3, d3);
+        v0 = _mm256_add_epi64(_mm256_mul_epu32(v0, kMul0), _mm256_srli_epi64(v0, 32));
+        v1 = _mm256_add_epi64(_mm256_mul_epu32(v1, kMul1), _mm256_srli_epi64(v1, 32));
+        v2 = _mm256_add_epi64(_mm256_mul_epu32(v2, kMul0), _mm256_srli_epi64(v2, 32));
+        v3 = _mm256_add_epi64(_mm256_mul_epu32(v3, kMul1), _mm256_srli_epi64(v3, 32));
+    }
+    const __m256i f0 = _mm256_xor_si256(v0, _mm256_shuffle_epi32(v2, _MM_SHUFFLE(1, 0, 3, 2)));
+    const __m256i f1 = _mm256_add_epi64(v1, _mm256_shuffle_epi32(v3, _MM_SHUFFLE(2, 3, 0, 1)));
+    alignas(32) uint64_t lanes[8]{};
+    _mm256_store_si256(reinterpret_cast<__m256i*>(lanes + 0u), f0);
+    _mm256_store_si256(reinterpret_cast<__m256i*>(lanes + 4u), f1);
+    _mm256_zeroupper();
+    const uint64_t a = lanes[0] ^ std::rotl(lanes[1], 19) ^ std::rotl(lanes[2], 37) ^ std::rotl(lanes[3], 53);
+    const uint64_t b = lanes[4] ^ std::rotl(lanes[5], 23) ^ std::rotl(lanes[6], 41) ^ std::rotl(lanes[7], 59);
+    h0 = std::rotl(h0 ^ a, 27) * 0x9E3779B185EBCA87ull;
+    h1 = std::rotl(h1 + b, 29) * 0xC2B2AE3D27D4EB4Full;
+    return p;
+}
+#endif
+
 static bool SehHashCbvSpan(const uint8_t* ptr, UINT n, uint64_t& h0, uint64_t& h1) noexcept
 {
+#if defined(_M_X64) || defined(__x86_64__)
+    const bool useAvx2 = (n >= 128u) && HasCbvAvx2Runtime();
+#endif
     __try {
         UINT p = 0u;
 #if defined(_M_X64) || defined(__x86_64__)
-        if (n >= 64u) {
-            __m128i v0 = _mm_set_epi64x(static_cast<long long>(h1), static_cast<long long>(h0));
-            __m128i v1 = _mm_set_epi64x(
-                static_cast<long long>(h0 ^ 0xD6E8FEB86659FD93ull),
-                static_cast<long long>(h1 ^ 0xA0761D6478BD642Full));
-            __m128i v2 = _mm_set_epi64x(
-                static_cast<long long>(h0 ^ 0x243F6A8885A308D3ull),
-                static_cast<long long>(h1 ^ 0x13198A2E03707344ull));
-            __m128i v3 = _mm_set_epi64x(
-                static_cast<long long>(h1 ^ 0xA4093822299F31D0ull),
-                static_cast<long long>(h0 ^ 0x082EFA98EC4E6C89ull));
+        if (useAvx2) {
+            p = HashCbvSpanAvx2Core(ptr, n, h0, h1);
+        } else if (n >= 64u) {
+            uint64_t c0 = h0;
+            uint64_t c1 = h1;
+            uint64_t c2 = h0 ^ 0xD6E8FEB86659FD93ull;
+            uint64_t c3 = h1 ^ 0xA0761D6478BD642Full;
             for (; p + 64u <= n; p += 64u) {
-                const __m128i d0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr + p + 0u));
-                const __m128i d1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr + p + 16u));
-                const __m128i d2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr + p + 32u));
-                const __m128i d3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr + p + 48u));
-                v0 = _mm_add_epi64(_mm_xor_si128(v0, d0), _mm_srli_epi64(v0, 29));
-                v1 = _mm_add_epi64(_mm_xor_si128(v1, d1), _mm_slli_epi64(v1, 17));
-                v2 = _mm_add_epi64(_mm_xor_si128(v2, d2), _mm_srli_epi64(v2, 31));
-                v3 = _mm_add_epi64(_mm_xor_si128(v3, d3), _mm_slli_epi64(v3, 23));
-                v0 = _mm_xor_si128(v0, _mm_shuffle_epi32(d2, _MM_SHUFFLE(1, 0, 3, 2)));
-                v1 = _mm_xor_si128(v1, _mm_shuffle_epi32(d3, _MM_SHUFFLE(2, 3, 0, 1)));
+                uint64_t w0 = 0ull, w1 = 0ull, w2 = 0ull, w3 = 0ull;
+                uint64_t w4 = 0ull, w5 = 0ull, w6 = 0ull, w7 = 0ull;
+                std::memcpy(&w0, ptr + p + 0u, 8u);
+                std::memcpy(&w1, ptr + p + 8u, 8u);
+                std::memcpy(&w2, ptr + p + 16u, 8u);
+                std::memcpy(&w3, ptr + p + 24u, 8u);
+                std::memcpy(&w4, ptr + p + 32u, 8u);
+                std::memcpy(&w5, ptr + p + 40u, 8u);
+                std::memcpy(&w6, ptr + p + 48u, 8u);
+                std::memcpy(&w7, ptr + p + 56u, 8u);
+                c0 = _mm_crc32_u64(c0, w0);
+                c1 = _mm_crc32_u64(c1, w1);
+                c2 = _mm_crc32_u64(c2, w2);
+                c3 = _mm_crc32_u64(c3, w3);
+                c0 = _mm_crc32_u64(c0, w4);
+                c1 = _mm_crc32_u64(c1, w5);
+                c2 = _mm_crc32_u64(c2, w6);
+                c3 = _mm_crc32_u64(c3, w7);
             }
-            uint64_t lanes[8]{};
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(lanes + 0u), v0);
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(lanes + 2u), v1);
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(lanes + 4u), v2);
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(lanes + 6u), v3);
-            h0 = std::rotl(h0 ^ lanes[0] ^ lanes[2] ^ lanes[4] ^ lanes[6], 27) * 0x9E3779B185EBCA87ull;
-            h1 = std::rotl(h1 + (lanes[1] ^ lanes[3] ^ lanes[5] ^ lanes[7]), 29) * 0xC2B2AE3D27D4EB4Full;
+            const uint64_t lo64 = (c0 & 0xFFFFFFFFull) | ((c2 & 0xFFFFFFFFull) << 32u);
+            const uint64_t hi64 = (c1 & 0xFFFFFFFFull) | ((c3 & 0xFFFFFFFFull) << 32u);
+            h0 = std::rotl(h0 ^ lo64, 27) * 0x9E3779B185EBCA87ull;
+            h1 = std::rotl(h1 + hi64, 29) * 0xC2B2AE3D27D4EB4Full;
         }
 #endif
         for (; p + 16u <= n; p += 16u) {
@@ -1720,11 +1800,35 @@ static bool SehHashCbvSpan(const uint8_t* ptr, UINT n, uint64_t& h0, uint64_t& h
         }
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+#if defined(_M_X64) || defined(__x86_64__)
+        if (useAvx2) CbvZeroUpperAvx2NoInline();
+#endif
         return false;
     }
 }
 
 } // namespace
+
+uint64_t ScarlettDescriptorBridge::HashCbvCpuBytesDirect(
+    UINT64 titleAddr, UINT64 cpuAddr, UINT titleSize) noexcept
+{
+    if (titleAddr < 0x10000ull || cpuAddr < 0x10000ull || titleSize == 0u) {
+        return 0ull;
+    }
+    constexpr UINT kMaxCbvBytes = D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16u;
+    const UINT copySize = (std::min)(titleSize, kMaxCbvBytes);
+    if (cpuAddr > UINT64_MAX - copySize) {
+        return 0ull;
+    }
+    uint64_t h0 = 0x9E3779B97F4A7C15ull ^ uint64_t{copySize};
+    uint64_t h1 = 0xBF58476D1CE4E5B9ull ^ titleAddr;
+    if (!SehHashCbvSpan(
+            reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(cpuAddr)), copySize, h0, h1)) {
+        return 0ull;
+    }
+    const uint64_t digest = SplitMix64(h0 ^ SplitMix64(h1));
+    return (digest != 0ull) ? digest : 1ull;
+}
 
 uint64_t ScarlettDescriptorBridge::HashCbvTitleBytes(
     UINT64 titleAddr, UINT titleSize, bool* outUsedAlias) noexcept

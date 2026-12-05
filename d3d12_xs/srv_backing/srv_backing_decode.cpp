@@ -3,6 +3,8 @@
 #include "../memory/scarlett_resource_pool_core.h"
 #include "../memory/scarlett_upload_policy.h"
 
+#include <numeric>
+
 namespace pc_compat {
 
 namespace srv_backing {
@@ -848,8 +850,9 @@ public:
             }
         }
 
-        // 2b) Multi-page (<= 4 MiB) static covering-span reuse (catches views > 64 KiB,
-        //     cross-64KiB-boundary views, and sub-slices inside large static geometry buffers).
+        // 2b) Multi-page (<= 4 MiB) covering-span reuse (catches views > 64 KiB,
+        //     cross-64KiB-boundary views, and sub-slices inside large geometry buffers,
+        //     including slabs spilled into the dynamic tier once static slabs saturate).
         if (!seenBeforeWithDifferentContent) {
             LargeStaticSpan largeCover{};
             if (FindLiveLargeStaticSpan(cpuAddr, copyBytes, alignBytes, largeCover)) {
@@ -864,11 +867,11 @@ public:
                     subLo, subHi, subSamples, kLargeChunkBytes);
                 if (chunkMatch == 1) {
                     Microsoft::WRL::ComPtr<ID3D12Resource> hitRes;
-                    if (TryGrabLiveSlab(false, largeCover.slabIdx, largeCover.slabGen, hitRes)) {
+                    if (TryGrabLiveSlab(largeCover.isDynamic, largeCover.slabIdx, largeCover.slabGen, hitRes)) {
                         const UINT64 subSlabOffset = largeCover.slabOffset + relOff;
                         InsertIndexEntry(shard, setIdx, key, IndexEntry{
                             subSlabOffset, subLo, subHi, largeCover.slabGen, largeCover.slabIdx,
-                            false, true, false, subSamples});
+                            largeCover.isDynamic, true, false, subSamples});
                         outResource = std::move(hitRes);
                         outFirstElement = subSlabOffset / static_cast<UINT64>(elemBytes);
                         if (xrayOn) {
@@ -942,10 +945,17 @@ public:
                 }
             }
         } else if (!seenBeforeWithDifferentContent && !fitsSingleRegion &&
-                   copyBytes <= kMaxSlabBufferBytes &&
-                   (alignBytes & (alignBytes - 1ull)) == 0ull &&
-                   alignBytes <= 4096ull) {
-            allocAlignBytes = (std::max)(alignBytes, UINT64{4096ull});
+                   copyBytes <= kMaxSlabBufferBytes) {
+            if ((alignBytes & (alignBytes - 1ull)) == 0ull && alignBytes <= 4096ull) {
+                allocAlignBytes = (std::max)(alignBytes, UINT64{4096ull});
+            } else if (alignBytes > 0ull && alignBytes <= 256ull) {
+                // Non-power-of-2 structured strides (e.g. 12/24/48 B): align to lcm(align, 64)
+                // so raw/typed power-of-2 sub-views inside the span also satisfy modulo alignment.
+                const UINT64 combined = std::lcm(alignBytes, UINT64{64ull});
+                if (combined > 0ull && combined <= 4096ull) {
+                    allocAlignBytes = combined;
+                }
+            }
         }
 
         Microsoft::WRL::ComPtr<ID3D12Resource> slabRes;
@@ -978,7 +988,7 @@ public:
         std::array<uint64_t, kMaxLargeChunks> largeChunkHashes{};
         uint16_t chunkCount = 0u;
         const bool trackSmallChunks = fitsSingleRegion && (uploadBytes <= kMaxCoalescedSpanBytes);
-        const bool trackLargeChunks = !trackSmallChunks && !useDynamicTier &&
+        const bool trackLargeChunks = !trackSmallChunks && !seenBeforeWithDifferentContent &&
                                       (uploadBytes <= kMaxSlabBufferBytes);
         const bool hasDigest = CopyAndHashUmaToSlabSeh(
             uploadAddr, slabMapped + allocOffset, uploadBytes,
@@ -1014,7 +1024,7 @@ public:
             } else if (trackLargeChunks && chunkCount > 0u) {
                 RecordLargeStaticSpan(
                     uploadAddr, uploadBytes, allocOffset,
-                    allocSlabGen, allocSlabIdx, largeChunkHashes, chunkCount);
+                    allocSlabGen, allocSlabIdx, useDynamicTier, largeChunkHashes, chunkCount);
             }
         }
 
@@ -1269,6 +1279,7 @@ private:
         UINT64 slabOffset = 0ull;
         uint64_t slabGen = 0ull;
         uint32_t slabIdx = 0u;
+        bool isDynamic = false;
         uint16_t chunkCount = 0u;
         std::array<uint64_t, kMaxLargeChunks> chunkHashes{};
     };
@@ -1435,7 +1446,7 @@ private:
                 if (((sp.slabOffset + relOff) % alignBytes) != 0ull) {
                     continue;
                 }
-                if (!IsSlabGenLive(false, sp.slabIdx, sp.slabGen)) {
+                if (!IsSlabGenLive(sp.isDynamic, sp.slabIdx, sp.slabGen)) {
                     continue;
                 }
                 const UINT64 firstChunk = relOff / kLargeChunkBytes;
@@ -1453,7 +1464,7 @@ private:
     }
 
     void RecordLargeStaticSpan(UINT64 baseAddr, UINT64 sizeBytes, UINT64 slabOffset,
-                               uint64_t slabGen, uint32_t slabIdx,
+                               uint64_t slabGen, uint32_t slabIdx, bool isDynamic,
                                const std::array<uint64_t, kMaxLargeChunks>& chunkHashes,
                                uint16_t chunkCount) noexcept
     {
@@ -1465,13 +1476,13 @@ private:
             const LargeStaticSpan& existing = lShard.spans[i];
             if (existing.chunkCount == 0u ||
                 (existing.baseAddr == baseAddr && existing.sizeBytes == sizeBytes) ||
-                !IsSlabGenLive(false, existing.slabIdx, existing.slabGen)) {
+                !IsSlabGenLive(existing.isDynamic, existing.slabIdx, existing.slabGen)) {
                 targetSlot = i;
                 break;
             }
         }
         lShard.spans[targetSlot] = LargeStaticSpan{
-            baseAddr, sizeBytes, slabOffset, slabGen, slabIdx, chunkCount, chunkHashes};
+            baseAddr, sizeBytes, slabOffset, slabGen, slabIdx, isDynamic, chunkCount, chunkHashes};
         lShard.nextSlot = static_cast<uint32_t>((targetSlot + 1u) % kMaxLargeSpansPerShard);
     }
 
@@ -1702,9 +1713,15 @@ public:
                 queryEvictFn_.store(nullptr, std::memory_order_relaxed);
                 ownerEpoch_.store(0ull, std::memory_order_release);
             } else {
-                for (auto& r : recycledSlabs_) PushDroppedOrRelease(std::move(r.resource), r.mapped, dropped);
-                recycledSlabs_.clear();
-                ReclaimExclusivelyOwnedDetachedLocked(dropped, /*allowRecycle=*/false);
+                // Keep a small warm reserve of recycled slabs (<= 4 = 32 MiB) across soft trims
+                // so the next dynamic rollover does not immediately pay WDDM CreateCommittedResource latency.
+                constexpr size_t kKeepRecycledOnSoftTrim = 4u;
+                while (recycledSlabs_.size() > kKeepRecycledOnSoftTrim) {
+                    PushDroppedOrRelease(
+                        std::move(recycledSlabs_.back().resource), recycledSlabs_.back().mapped, dropped);
+                    recycledSlabs_.pop_back();
+                }
+                ReclaimExclusivelyOwnedDetachedLocked(dropped, /*allowRecycle=*/recycledSlabs_.size() < kKeepRecycledOnSoftTrim);
                 for (auto& s : dynamicSlabs_) {
                     if (s.resource &&
                         s.activeWriters.load(std::memory_order_acquire) == 0u &&

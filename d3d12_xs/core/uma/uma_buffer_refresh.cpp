@@ -571,6 +571,7 @@ void ClassifyBufferDomainLocked(
 
     const SyncDomain prevDomain = rec.domain;
     const UINT64 prevCpuBase = rec.cpuBaseAddr;
+    const bool prevCpuPagesWriteCombined = rec.cpuPagesWriteCombined;
 
     if (pc_compat::IsAddressInStreamingPagePool(rec.titleBaseAddr, rec.effectiveSpan)) {
         rec.SetDomain(SyncDomain::StreamingPool);
@@ -701,6 +702,10 @@ void ClassifyBufferDomainLocked(
         }
         rec.ClearRoSummariesLocked();
         rec.radixLeavesPreAllocated = false;
+    }
+    if (rec.cpuPagesWriteCombined != prevCpuPagesWriteCombined ||
+        (rec.domain == SyncDomain::StreamingPool) != (prevDomain == SyncDomain::StreamingPool)) {
+        std::fill(rec.subPageHashValidBits.begin(), rec.subPageHashValidBits.end(), uint8_t{0u});
     }
     rec.cachedXmemGen.store(curXmemGen, std::memory_order_release);
     if (rec.domain == SyncDomain::SectionOrNoWw && rec.cpuBaseAddr == rec.titleBaseAddr) {
@@ -2604,8 +2609,8 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                                 ReadTitleUmaRange(
                                     rec->titleBaseAddr + pageOff, tls.pageReadBuf.data(),
                                     static_cast<size_t>(pageLen))) {
-                                seedHash = HashAndProbePageFastWb(
-                                    tls.pageReadBuf.data(), static_cast<size_t>(pageLen), seedNonZero);
+                                seedHash = HashAndProbePageForDomain(
+                                    tls.pageReadBuf.data(), static_cast<size_t>(pageLen), seedNonZero, useFastWbSeed);
                                 seeded = true;
                             }
                             if (seeded) {
@@ -2734,8 +2739,8 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                                 continue;
                             }
                             bool stagedNz = false;
-                            const UINT64 stagedH = HashAndProbePageFastWb(
-                                tls.pageReadBuf.data(), static_cast<size_t>(pageLen), stagedNz);
+                            const UINT64 stagedH = HashAndProbePageForDomain(
+                                tls.pageReadBuf.data(), static_cast<size_t>(pageLen), stagedNz, useFastWbHash);
                             static_cast<void>(stagedNz);
                             ++blockPagesHashed;
                             if (isStreaming) {
@@ -2804,8 +2809,8 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                             ReadTitleUmaRange(
                                 rec->titleBaseAddr + pageOff, tls.pageReadBuf.data(),
                                 static_cast<size_t>(pageLen))) {
-                            seedHash = HashAndProbePageFastWb(
-                                tls.pageReadBuf.data(), static_cast<size_t>(pageLen), seedNonZero);
+                            seedHash = HashAndProbePageForDomain(
+                                tls.pageReadBuf.data(), static_cast<size_t>(pageLen), seedNonZero, useFastWbHash);
                             seeded = true;
                         }
                         if (seeded) {
@@ -2846,8 +2851,8 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                             // the staged snapshot so pendingSubHashes always matches uploaded bytes.
                             if (CopyCpuUmaRangeGuarded(
                                     pageCpuVa, tls.pageReadBuf.data(), static_cast<size_t>(pageLen))) {
-                                h = HashAndProbePageFastWb(
-                                    tls.pageReadBuf.data(), static_cast<size_t>(pageLen), hasNonZero);
+                                h = HashAndProbePageForDomain(
+                                    tls.pageReadBuf.data(), static_cast<size_t>(pageLen), hasNonZero, useFastWbHash);
                                 readAndHashed = true;
                             } else {
                                 pc_compat::uma_upload_detail::InvalidateUmaIntervalCacheSlot(
@@ -2868,8 +2873,8 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                     } else {
                         if (CopyCpuUmaRangeGuarded(
                                 pageCpuVa, tls.pageReadBuf.data(), static_cast<size_t>(pageLen))) {
-                            h = HashAndProbePageFastWb(
-                                tls.pageReadBuf.data(), static_cast<size_t>(pageLen), hasNonZero);
+                            h = HashAndProbePageForDomain(
+                                tls.pageReadBuf.data(), static_cast<size_t>(pageLen), hasNonZero, useFastWbHash);
                             readAndHashed = true;
                         } else {
                             pc_compat::uma_upload_detail::InvalidateUmaIntervalCacheSlot(
@@ -2888,8 +2893,8 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                         anyRoReadFailed = true;
                         continue;
                     }
-                    h = HashAndProbePageFastWb(
-                        tls.pageReadBuf.data(), static_cast<size_t>(pageLen), hasNonZero);
+                    h = HashAndProbePageForDomain(
+                        tls.pageReadBuf.data(), static_cast<size_t>(pageLen), hasNonZero, useFastWbHash);
                 }
                 ++blockPagesHashed;
                 if (isStreaming) {
@@ -3814,9 +3819,9 @@ void SyncDeferredUmaBuffersForLists(
     batchCtx.device = desktopDevice;
     batchCtx.deferGpuCopyToPrologue = true;
     // Budget counts VirtualProtect SYSCALLS (each batched contiguous syscall arms up to
-    // 128 64-KiB pages = 8 MiB -> up to 128 MiB/submit with <= 16 syscalls, preventing
+    // 128 64-KiB pages = 8 MiB -> up to 96 MiB/submit with <= 12 syscalls, preventing
     // Windows VAD/MM-lock contention with concurrent GetWriteWatch/VirtualQuery calls).
-    constexpr uint32_t kMaxRoArmSyscallsPerSubmit = 16u;
+    constexpr uint32_t kMaxRoArmSyscallsPerSubmit = 12u;
     uint32_t submitRoArmBudget = kMaxRoArmSyscallsPerSubmit;
     for (size_t i = 0u; i < batch.size(); ++i) {
         const auto& ref = batch[i];

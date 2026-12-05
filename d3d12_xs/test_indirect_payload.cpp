@@ -119,6 +119,50 @@ static int TestPhase16DirectBindlessShadowSyncContracts(ID3D12Device* device, ID
         CHECK(detail::direct_bindless_shadow_detail::GetOrCreateListWriteState(tls, listA, 1ull).localDirUavEp == aUav0 + 1ull);
         CHECK(detail::direct_bindless_shadow_detail::GetOrCreateListWriteState(tls, listB, 1ull).localDirUavEp == bUav0);
 
+        // Phase 21 cross-list visibility: globally tracked shadow sources bump
+        // knownBufWriteEpoch (even when a writer's TLS snapshot is stale or
+        // bound to another list), while untracked sources incur zero global
+        // bumps; unknown direct-bindless UAV writes bump directBufUavWriteEpoch
+        // only once a UAV-writable shadow exists process-wide.
+        {
+            auto& mutEpochs = detail::GetDirectBindlessShadowSyncEpochs();
+            std::array<uint64_t, detail::DirectBindlessShadowSyncEpochs::kTrackedSourceWords> savedMask{};
+            for (size_t w = 0u; w < savedMask.size(); ++w) {
+                savedMask[w] = mutEpochs.trackedSourceMask[w].exchange(0ull, std::memory_order_acq_rel);
+            }
+            const uint32_t savedHasUav = mutEpochs.hasAnyUavWritableShadow.exchange(0u, std::memory_order_acq_rel);
+
+            const uint64_t gk0 = mutEpochs.knownBufWriteEpoch.load(std::memory_order_acquire);
+            const uint64_t gd0 = mutEpochs.directBufUavWriteEpoch.load(std::memory_order_acquire);
+            detail::NoteListDirectBindlessKnownBufWrites(listA, 1ull, &untrackedSrc, 1u);
+            CHECK(mutEpochs.knownBufWriteEpoch.load(std::memory_order_acquire) == gk0);
+            detail::NoteListDirectBindlessBufUavWrite(listA, 1ull);
+            CHECK(mutEpochs.directBufUavWriteEpoch.load(std::memory_order_acquire) == gd0);
+
+            detail::direct_bindless_shadow_detail::MarkSourceTrackedGlobally(mutEpochs, trackedSrc);
+            CHECK(detail::direct_bindless_shadow_detail::MayTrackSourceGlobally(mutEpochs, trackedSrc));
+            // Simulate a stale local snapshot on listA that does not list trackedSrc.
+            tls.snapshot.uniqueSrcResources.clear();
+            const uint64_t aKnownPre = detail::direct_bindless_shadow_detail::GetOrCreateListWriteState(tls, listA, 1ull).localKnownEp;
+            detail::NoteListDirectBindlessKnownBufWrites(listA, 1ull, &trackedSrc, 1u);
+            CHECK(mutEpochs.knownBufWriteEpoch.load(std::memory_order_acquire) == gk0 + 1ull);
+            CHECK(detail::direct_bindless_shadow_detail::GetOrCreateListWriteState(tls, listA, 1ull).localKnownEp == aKnownPre + 1ull);
+            CHECK(detail::direct_bindless_shadow_detail::GetOrCreateListWriteState(tls, listB, 1ull).localKnownEp == bKnown0);
+
+            mutEpochs.hasAnyUavWritableShadow.store(1u, std::memory_order_release);
+            const uint64_t aUavPre = detail::direct_bindless_shadow_detail::GetOrCreateListWriteState(tls, listA, 1ull).localDirUavEp;
+            detail::NoteListDirectBindlessBufUavWrite(listA, 1ull);
+            CHECK(mutEpochs.directBufUavWriteEpoch.load(std::memory_order_acquire) == gd0 + 1ull);
+            CHECK(detail::direct_bindless_shadow_detail::GetOrCreateListWriteState(tls, listA, 1ull).localDirUavEp == aUavPre + 1ull);
+            CHECK(detail::direct_bindless_shadow_detail::GetOrCreateListWriteState(tls, listB, 1ull).localDirUavEp == bUav0);
+
+            mutEpochs.hasAnyUavWritableShadow.store(savedHasUav, std::memory_order_release);
+            for (size_t w = 0u; w < savedMask.size(); ++w) {
+                mutEpochs.trackedSourceMask[w].store(savedMask[w], std::memory_order_release);
+            }
+            tls.snapshot.uniqueSrcResources = {trackedSrc};
+        }
+
         // Once-per-list UMA prologue refresh sticky bit survives epoch change.
         detail::direct_bindless_shadow_detail::RecordCleanDirectShadow(
             tls, listA, 1ull, fakeShadow, trackedSrc, 16ull, 48ull, 100ull, /*umaRefreshed=*/true);
@@ -148,6 +192,25 @@ static int TestPhase16DirectBindlessShadowSyncContracts(ID3D12Device* device, ID
         CHECK(metaHit->srcCanBeUavWritten);
         CHECK(detail::direct_bindless_shadow_detail::LookupShadowMetaCache(
             tls, fakeShadow, trackedSrc, 78ull) == nullptr);
+
+        // Phase 23: MergeCachedReadOnlyShadow expands copyBytes to the max span when
+        // multiple slots share a bucket-aligned shadow buffer at the same (src, offset),
+        // and never drops entries with distinct (src, offset).
+        {
+            using CachedShadow = detail::direct_bindless_shadow_detail::CachedReadOnlyShadow;
+            std::vector<CachedShadow> merged;
+            const CachedShadow smallSpan{fakeShadow, trackedSrc, 16ull, 12ull, false, true};
+            const CachedShadow largeSpan{fakeShadow, trackedSrc, 16ull, 48ull, false, true};
+            const CachedShadow diffOffset{fakeShadow, trackedSrc, 80ull, 24ull, false, true};
+            CHECK(!detail::direct_bindless_shadow_detail::MergeCachedReadOnlyShadow(merged, smallSpan));
+            merged.push_back(smallSpan);
+            CHECK(detail::direct_bindless_shadow_detail::MergeCachedReadOnlyShadow(merged, largeSpan));
+            CHECK(merged.size() == 1u);
+            CHECK(merged[0].copyBytes == 48ull);
+            CHECK(!detail::direct_bindless_shadow_detail::MergeCachedReadOnlyShadow(merged, diffOffset));
+            merged.push_back(diffOffset);
+            CHECK(merged.size() == 2u);
+        }
     }
 
     // 2. Real GPU batched unaligned shadow copy (+16B and +80B slices sharing the
@@ -208,6 +271,11 @@ static int TestPhase16DirectBindlessShadowSyncContracts(ID3D12Device* device, ID
         };
         std::memcpy(static_cast<uint8_t*>(mapped) + 16u, expectedVertsA.data(), sizeof(expectedVertsA));
         std::memcpy(static_cast<uint8_t*>(mapped) + 80u, expectedVertsB.data(), sizeof(expectedVertsB));
+        // Phase 23: store a non-zero stale-VRAM poison pattern at +192B to simulate
+        // recycled shadow buffers from free-lists before first sync.
+        std::array<UINT32, 12> stalePoison{};
+        stalePoison.fill(0xDEADBEEFu);
+        std::memcpy(static_cast<uint8_t*>(mapped) + 192u, stalePoison.data(), sizeof(stalePoison));
         uploadSrc->Unmap(0u, nullptr);
 
         ComPtr<ID3D12CommandAllocator> alloc;
@@ -217,17 +285,28 @@ static int TestPhase16DirectBindlessShadowSyncContracts(ID3D12Device* device, ID
         CHECK(SUCCEEDED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&cmdList))));
         CHECK(SUCCEEDED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))));
 
-        // Seed GPU-written DEFAULT UAV arena at unaligned offsets +16B and +80B.
-        D3D12_RESOURCE_BARRIER seedPre{};
-        seedPre.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        seedPre.Transition = {gpuSkinArena.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+        // Seed GPU-written DEFAULT UAV arena at unaligned offsets +16B and +80B,
+        // and pre-poison both shadows with stale non-zero bytes to verify full overwrite.
+        D3D12_RESOURCE_BARRIER seedPre[3]{};
+        seedPre[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        seedPre[0].Transition = {gpuSkinArena.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
             D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
-        cmdList->ResourceBarrier(1u, &seedPre);
+        seedPre[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        seedPre[1].Transition = {shadowBufA.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
+        seedPre[2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        seedPre[2].Transition = {shadowBufB.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
+        cmdList->ResourceBarrier(3u, seedPre);
         cmdList->CopyBufferRegion(gpuSkinArena.Get(), 0ull, uploadSrc.Get(), 0ull, 256ull);
-        D3D12_RESOURCE_BARRIER seedPost = seedPre;
-        seedPost.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-        seedPost.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
-        cmdList->ResourceBarrier(1u, &seedPost);
+        cmdList->CopyBufferRegion(shadowBufA.Get(), 0ull, uploadSrc.Get(), 192ull, 48ull);
+        cmdList->CopyBufferRegion(shadowBufB.Get(), 0ull, uploadSrc.Get(), 192ull, 48ull);
+        D3D12_RESOURCE_BARRIER seedPost[3] = {seedPre[0], seedPre[1], seedPre[2]};
+        for (auto& b : seedPost) {
+            b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+            b.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+        }
+        cmdList->ResourceBarrier(3u, seedPost);
 
         // Sync both unaligned shadows in one batched call sharing gpuSkinArena.
         const std::array<pc_compat::binding_common::PendingReadOnlyBufferShadowCopy, 2> copies = {{

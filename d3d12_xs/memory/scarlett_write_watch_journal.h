@@ -403,6 +403,20 @@ public:
         uint64_t altFirstPage64k,
         uint64_t altLastPage64k,
         uint64_t* outObservedSeq = nullptr) const noexcept;
+    // Exact fault collector: returns true and populates unique overlapping 64 KiB
+    // fault pages in outFaultPages[0..outFaultCount-1] when the fault log did not
+    // wrap, saw no wildcard DisarmAll entry, and fit within outFaultPages.size().
+    // Returns false conservatively on wrap/wildcard/overflow so callers fall back
+    // to a full clean-check scan.
+    [[nodiscard]] bool CollectFaultPagesOverlapRangesSince(
+        uint64_t sinceSeq,
+        uint64_t firstPage64k,
+        uint64_t lastPage64k,
+        uint64_t altFirstPage64k,
+        uint64_t altLastPage64k,
+        std::span<uint64_t> outFaultPages,
+        size_t& outFaultCount,
+        uint64_t* outObservedSeq = nullptr) const noexcept;
 
 private:
     ScarlettReadOnlyPageGuard() noexcept = default;

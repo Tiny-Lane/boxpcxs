@@ -9,6 +9,7 @@
 #include "binding/uav_shadow_copy.h"
 #include "binding/root_buffer_range.h"
 #include "binding/translated_ia.h"
+#include "cmdlist/cmdlist_core_internal.h"
 #include "uma/uma_buffer_refresh.h"
 #include "uma/uma_native_root_cbv.h"
 #include "../scarlett_gpu_written_tracker.h"
@@ -214,6 +215,9 @@ try
             ? graphicsSrvState
             : D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         if (isBufShadow) {
+            // Ensure any deferred UAV barriers on this command list are visible
+            // before copying from the source buffer into the shadow buffer.
+            cmdlist_core_detail::FlushPendingBarriersIfAny(&state.list);
             // Transition directly from COPY_DEST to shader use after the copy.
             binding_common::RecordBufferShadowCopy(desktop, entry, srcState, bufferUseState, bufferCopyBytes, false);
         }
@@ -519,6 +523,39 @@ bool IsOffscreenTextureBakeDraw(
         }
     }
     return false;
+}
+
+// Structural predicate for one-shot depthless multi-MRT square atlas composite
+// bakes (>= 4 color targets, >= 512x512) that sample bindless textures once and
+// permanently bake results into character/clothing/decal atlases.
+bool IsMultiMrtCompositeBakeDraw(
+    const ScarlettCommandList& list,
+    const cache::TranslatedGraphicsPlan& plan) noexcept
+{
+    if (plan.dsvFormat != DXGI_FORMAT_UNKNOWN && list.clearAttachments.depth.resource != nullptr) {
+        return false;
+    }
+    const UINT bindRtvCount = (std::min)(
+        (std::min)(list.clearAttachments.count, static_cast<UINT>(D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT)),
+        EffectivePlanRtvCount(plan));
+    if (bindRtvCount < 4u) {
+        return false;
+    }
+    ID3D12Resource* rt0 = nullptr;
+    for (UINT i = 0u; i < bindRtvCount; ++i) {
+        if (plan.rtvFormats[i] != DXGI_FORMAT_UNKNOWN && list.clearAttachments.color[i].resource) {
+            rt0 = list.clearAttachments.color[i].resource.Get();
+            break;
+        }
+    }
+    if (!rt0) {
+        return false;
+    }
+    const auto& d = QueryAttachmentMetaCached(list, rt0).desc;
+    return d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
+           d.SampleDesc.Count <= 1u &&
+           d.Width >= 512ull && d.Width <= 4096ull &&
+           d.Width == static_cast<UINT64>(d.Height);
 }
 
 D3D12_CPU_DESCRIPTOR_HANDLE ResolveBoundRtvHandle(const ScarlettCommandList& list, UINT slot) noexcept
@@ -3417,8 +3454,18 @@ bool PrepareTranslatedGraphicsState(
     const bool needsBindlessMaterialize =
         cache::UsesDirectResourceHeap(plan->featureMask);
     if (needsBindlessMaterialize && list.descriptors) {
-        (void)list.descriptors->MaterializeDirtyForVisibleHeap(boundViewHeap);
+        UINT materializedNow = 0u;
+        if (boundViewHeap && IsMultiMrtCompositeBakeDraw(list, *plan)) {
+            materializedNow += list.descriptors->FlushDeferredTexturesForBake(boundViewHeap, 192u);
+        }
+        materializedNow += list.descriptors->MaterializeDirtyForVisibleHeap(boundViewHeap);
+        if (materializedNow != 0u) {
+            NoteDirectBindlessShadowHeapMaterialized();
+        }
     }
+    // Always flush any deferred post-dispatch compute UAV/transition barriers before
+    // translated graphics/mesh draws (including table-only Mesh Shaders) read buffers.
+    cmdlist_core_detail::FlushPendingBarriersIfAny(&list);
     if (cache::UsesDirectResourceHeapBufferRead(plan->featureMask) &&
         list.descriptors && list.desktop && boundViewHeap) {
         ComPtr<ID3D12Device> shadowRefreshDevHold;

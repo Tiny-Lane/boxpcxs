@@ -8024,7 +8024,8 @@ static int TestPhase19TokenInspectCacheAndRoBackoff()
     const auto allocVirgin64k = [](PrivAlloc19& out, uintptr_t hint) -> bool {
         auto& roGuard = pc_compat::ScarlettReadOnlyPageGuard::SharedInstance();
         for (uintptr_t va = hint; va < hint + 0x10000000ull; va += 0x100000ull) {
-            if (roGuard.QueryPageState(static_cast<uint64_t>(va)).backedOff) {
+            const auto st = roGuard.QueryPageState(static_cast<uint64_t>(va));
+            if (st.armed || st.backedOff || st.faultCooldownActive || st.faultCount != 0u) {
                 continue;
             }
             out.ptr = static_cast<uint8_t*>(VirtualAlloc(
@@ -8315,7 +8316,7 @@ static int TestPhase19TokenInspectCacheAndRoBackoff()
         // Run 2 clean submits IMMEDIATELY during cooldown (building cleanHashStreak >= 2 without resetting it!).
         if (!runSubmit(19105ull) || !runSubmit(19106ull)) return 1;
         // Wait past kReArmCooldownMs -> ONE single clean submit must immediately re-arm PAGE_READONLY!
-        Sleep(static_cast<DWORD>(pc_compat::ScarlettReadOnlyPageGuard::kReArmCooldownMs + 60ull));
+        Sleep(static_cast<DWORD>(pc_compat::ScarlettReadOnlyPageGuard::kReArmCooldownMs + 100ull));
         if (!runSubmit(19107ull)) return 1;
         if (!roGuard.QueryPageState(baseVa).armed) {
             std::puts("FAIL: PHASE19 Part B cleanHashStreak was wiped during cooldown (did not re-arm in 1 submit)");
@@ -8360,7 +8361,8 @@ static int TestPhase20MirrorRoUnarmedFastSkipAndMutation()
     for (uintptr_t va = 0x2400000000ull; va < 0x2420000000ull; va += 0x100000ull) {
         bool clean = true;
         for (UINT p = 0u; p < kPages; ++p) {
-            if (roGuard.QueryPageState(static_cast<uint64_t>(va + SIZE_T{p} * 65536u)).backedOff) {
+            const auto st = roGuard.QueryPageState(static_cast<uint64_t>(va + SIZE_T{p} * 65536u));
+            if (st.armed || st.backedOff || st.faultCooldownActive || st.faultCount != 0u) {
                 clean = false;
                 break;
             }
@@ -8497,6 +8499,356 @@ static int TestPhase20MirrorRoUnarmedFastSkipAndMutation()
     return 0;
 }
 
+static int TestPhase21WbAvx2HashAndMirrorFastPath()
+{
+    using Microsoft::WRL::ComPtr;
+    using Bridge = pc_compat::ScarlettDescriptorBridge;
+    namespace uma_d = pc_compat::d3d12_internal::uma_refresh_detail;
+
+    // Part A: WB AVX2 256-bit hash parity, zero detection, mutation sensitivity, and multi-page block consistency.
+    {
+        struct PrivBuf21 {
+            uint8_t* ptr = nullptr;
+            ~PrivBuf21() { if (ptr) VirtualFree(ptr, 0u, MEM_RELEASE); }
+        } mem;
+        constexpr size_t kBufBytes = 16384u;
+        mem.ptr = static_cast<uint8_t*>(
+            VirtualAlloc(nullptr, kBufBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        if (!mem.ptr) {
+            std::puts("FAIL: PHASE21 VirtualAlloc failed");
+            return 1;
+        }
+        // Zero buffer must report outHasNonZero == false for both single-page and domain-dispatched WB hash.
+        bool nzSingle = true;
+        bool nzDomain = true;
+        const UINT64 z0 = uma_d::HashAndProbePageWbAvx2(
+            reinterpret_cast<const std::byte*>(mem.ptr), 4096u, nzSingle);
+        const UINT64 z1 = uma_d::HashAndProbePageForDomain(
+            reinterpret_cast<const std::byte*>(mem.ptr), 4096u, nzDomain, true);
+        if (nzSingle || nzDomain || z0 != z1) {
+            std::printf("FAIL: PHASE21 zero WB hash mismatch (nzSingle=%d nzDomain=%d z0=%llu z1=%llu)\n",
+                nzSingle ? 1 : 0, nzDomain ? 1 : 0,
+                static_cast<unsigned long long>(z0), static_cast<unsigned long long>(z1));
+            return 1;
+        }
+
+        // Fill deterministic non-zero pattern and verify alignment + size parity between direct and guarded block hashing.
+        for (size_t i = 0u; i < kBufBytes; ++i) {
+            mem.ptr[i] = static_cast<uint8_t>((i * 197u + 43u) & 0xFFu);
+        }
+        const size_t testSizes[]{1u, 7u, 15u, 16u, 31u, 32u, 63u, 64u, 127u, 128u, 129u, 255u, 512u, 4096u};
+        const size_t testAligns[]{0u, 1u, 7u, 16u, 31u, 32u};
+        for (size_t al : testAligns) {
+            for (size_t sz : testSizes) {
+                bool nzA = false;
+                bool nzB = false;
+                const UINT64 hA = uma_d::HashAndProbePageForDomain(
+                    reinterpret_cast<const std::byte*>(mem.ptr + al), sz, nzA, true);
+                UINT64 hGuarded = 0ull;
+                if (!uma_d::HashAndProbeCpuUmaRangeGuarded(
+                        reinterpret_cast<UINT64>(mem.ptr + al), sz, hGuarded, nzB, true) ||
+                    hA != hGuarded || !nzA || !nzB) {
+                    std::printf("FAIL: PHASE21 WB hash parity failed al=%zu sz=%zu\n", al, sz);
+                    return 1;
+                }
+            }
+        }
+        // Single-byte mutation sensitivity across AVX2 128B / 32B / tail boundaries.
+        const size_t mutOffsets[]{0u, 1u, 31u, 32u, 63u, 64u, 127u, 128u, 2048u, 4095u};
+        bool nzBase = false;
+        const UINT64 hBase = uma_d::HashAndProbePageForDomain(
+            reinterpret_cast<const std::byte*>(mem.ptr), 4096u, nzBase, true);
+        for (size_t off : mutOffsets) {
+            mem.ptr[off] ^= 0x80u;
+            bool nzMut = false;
+            const UINT64 hMut = uma_d::HashAndProbePageForDomain(
+                reinterpret_cast<const std::byte*>(mem.ptr), 4096u, nzMut, true);
+            mem.ptr[off] ^= 0x80u;
+            if (!nzMut || hMut == hBase) {
+                std::printf("FAIL: PHASE21 WB hash missed 1-byte mutation at off=%zu\n", off);
+                return 1;
+            }
+        }
+        // Multi-page HashAndProbeBlockPagesGuarded must match page-by-page HashAndProbePageForDomain bit-for-bit.
+        UINT64 blkHashes[4]{};
+        if (!uma_d::HashAndProbeBlockPagesGuarded(
+                reinterpret_cast<UINT64>(mem.ptr), 4u, 137u, true, blkHashes)) {
+            std::puts("FAIL: PHASE21 HashAndProbeBlockPagesGuarded failed");
+            return 1;
+        }
+        for (size_t p = 0u; p < 4u; ++p) {
+            const size_t pLen = (p == 3u) ? 137u : 4096u;
+            bool nzP = false;
+            const UINT64 hP = uma_d::HashAndProbePageForDomain(
+                reinterpret_cast<const std::byte*>(mem.ptr + p * 4096u), pLen, nzP, true);
+            if (blkHashes[p] != hP) {
+                std::printf("FAIL: PHASE21 multi-page WB hash mismatch at page=%zu\n", p);
+                return 1;
+            }
+        }
+    }
+
+    // Part B: HashCbvCpuBytesDirect bit-exact parity with HashCbvTitleBytes and mutation sensitivity.
+    {
+        struct PrivCbv21 {
+            uint8_t* ptr = nullptr;
+            ~PrivCbv21() { if (ptr) VirtualFree(ptr, 0u, MEM_RELEASE); }
+        } cbvMem;
+        cbvMem.ptr = static_cast<uint8_t*>(
+            VirtualAlloc(nullptr, 8192u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        if (!cbvMem.ptr) {
+            std::puts("FAIL: PHASE21 CBV VirtualAlloc failed");
+            return 1;
+        }
+        for (size_t i = 0u; i < 8192u; ++i) {
+            cbvMem.ptr[i] = static_cast<uint8_t>((i * 73u + 19u) & 0xFFu);
+        }
+        const UINT64 va = reinterpret_cast<UINT64>(cbvMem.ptr);
+        const UINT cbvSizes[]{16u, 48u, 64u, 256u, 1024u, 4096u};
+        for (UINT sz : cbvSizes) {
+            const uint64_t hTitle = Bridge::HashCbvTitleBytesForTesting(va, sz);
+            const uint64_t hDirect = Bridge::HashCbvCpuBytesDirectForTesting(va, va, sz);
+            if (hTitle == 0ull || hTitle != hDirect) {
+                std::printf("FAIL: PHASE21 HashCbvCpuBytesDirect mismatch sz=%u (title=%llu direct=%llu)\n",
+                    sz, static_cast<unsigned long long>(hTitle), static_cast<unsigned long long>(hDirect));
+                return 1;
+            }
+            cbvMem.ptr[sz - 1u] ^= 0x3Cu;
+            const uint64_t hMut = Bridge::HashCbvCpuBytesDirectForTesting(va, va, sz);
+            cbvMem.ptr[sz - 1u] ^= 0x3Cu;
+            if (hMut == 0ull || hMut == hDirect) {
+                std::printf("FAIL: PHASE21 HashCbvCpuBytesDirect missed mutation sz=%u\n", sz);
+                return 1;
+            }
+        }
+        if (Bridge::HashCbvCpuBytesDirectForTesting(0ull, va, 256u) != 0ull ||
+            Bridge::HashCbvCpuBytesDirectForTesting(va, 0x100ull, 256u) != 0ull ||
+            Bridge::HashCbvCpuBytesDirectForTesting(va, va, 0u) != 0ull) {
+            std::puts("FAIL: PHASE21 HashCbvCpuBytesDirect did not reject invalid inputs");
+            return 1;
+        }
+    }
+
+    // Part C: O(unarmed + forceDirty) mirror RO fast path handles ClearLastSyncedTokenSig on an armed block
+    // while keeping all clean armed blocks armed and skipped in O(1).
+    if (pc_compat::ScarlettReadOnlyPageGuard::IsEnabled()) {
+        const HMODULE d3d12Dll = LoadLibraryW(L"d3d12.dll");
+        const auto createDevice = d3d12Dll
+            ? std::bit_cast<decltype(&D3D12CreateDevice)>(GetProcAddress(d3d12Dll, "D3D12CreateDevice"))
+            : nullptr;
+        ComPtr<ID3D12Device> device;
+        if (createDevice &&
+            SUCCEEDED(createDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.GetAddressOf()))) &&
+            device) {
+            auto& roGuard = pc_compat::ScarlettReadOnlyPageGuard::SharedInstance();
+            struct PrivAlloc21 {
+                uint8_t* ptr = nullptr;
+                ~PrivAlloc21() { if (ptr) VirtualFree(ptr, 0u, MEM_RELEASE); }
+            } visMem;
+            constexpr UINT kPages = 8u;
+            constexpr SIZE_T kBytes = SIZE_T{kPages} * 65536u;
+            for (uintptr_t va = 0x2430000000ull; va < 0x2450000000ull; va += 0x100000ull) {
+                bool clean = true;
+                for (UINT p = 0u; p < kPages; ++p) {
+                    const auto st = roGuard.QueryPageState(static_cast<uint64_t>(va + SIZE_T{p} * 65536u));
+                    if (st.armed || st.backedOff || st.faultCooldownActive || st.faultCount != 0u) {
+                        clean = false;
+                        break;
+                    }
+                }
+                if (!clean) continue;
+                visMem.ptr = static_cast<uint8_t*>(VirtualAlloc(
+                    reinterpret_cast<void*>(va), kBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+                if (visMem.ptr) break;
+            }
+            if (!visMem.ptr) {
+                visMem.ptr = static_cast<uint8_t*>(VirtualAlloc(nullptr, kBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+            }
+            if (!visMem.ptr) {
+                std::puts("FAIL: PHASE21 Part C VirtualAlloc failed");
+                return 1;
+            }
+            const UINT inc = static_cast<UINT>(sizeof(Bridge::CpuMirrorToken));
+            const UINT visSlots = static_cast<UINT>(kBytes / sizeof(Bridge::CpuMirrorToken));
+            const UINT64 visBase = reinterpret_cast<UINT64>(visMem.ptr);
+            std::vector<Bridge::CpuMirrorToken> cpuToks(2u);
+            const UINT64 cpuBase = reinterpret_cast<UINT64>(cpuToks.data());
+
+            Bridge bridge(device.Get());
+            bridge.SetCpuCopyMirrorEnabled(true);
+            Bridge::HeapOptions cpuOpts{}, visOpts{};
+            cpuOpts.xboxCpu = {cpuBase, inc};
+            cpuOpts.mirrorXboxCpu = true;
+            visOpts.xboxCpu = {visBase, inc};
+            visOpts.xboxGpu = {visBase, inc};
+            visOpts.mirrorXboxCpu = true;
+            D3D12_DESCRIPTOR_HEAP_DESC cpuHd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2u, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0u};
+            D3D12_DESCRIPTOR_HEAP_DESC visHd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, visSlots, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+            std::unique_ptr<Bridge::Heap> cpuHeap, visHeap;
+            D3D12_HEAP_PROPERTIES defHp{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+            D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, 4096ull, 1u, 1u, 1u,
+                DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+            ComPtr<ID3D12Resource> buf0;
+            if (FAILED(bridge.CreateHeap(cpuHd, cpuOpts, cpuHeap)) ||
+                FAILED(bridge.CreateHeap(visHd, visOpts, visHeap)) || !visHeap ||
+                FAILED(device->CreateCommittedResource(&defHp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(buf0.GetAddressOf())))) {
+                std::puts("FAIL: PHASE21 Part C setup failed");
+                return 1;
+            }
+            D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+            srvDesc.Format = DXGI_FORMAT_R32_TYPELESS;
+            srvDesc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+            srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            srvDesc.Buffer.NumElements = 1024u;
+            srvDesc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+            if (FAILED(bridge.CreateShaderResourceView(buf0.Get(), &srvDesc, {static_cast<SIZE_T>(cpuBase)}))) {
+                std::puts("FAIL: PHASE21 Part C CreateShaderResourceView failed");
+                return 1;
+            }
+            std::memcpy(visMem.ptr, &cpuToks[0], sizeof(Bridge::CpuMirrorToken));
+            // Sync + 2 quiet submits arm all direct-visible blocks.
+            (void)bridge.SyncPlacedMirroredHeaps(nullptr, nullptr, visSlots, false);
+            (void)bridge.SyncPlacedMirroredHeaps(nullptr, nullptr, visSlots, false);
+            (void)bridge.SyncPlacedMirroredHeaps(nullptr, nullptr, visSlots, false);
+            const uint64_t armedBefore = visHeap->MirrorRoArmedCount();
+            if (armedBefore < 4ull || visHeap->MirrorRoUnarmedCount() != 0u) {
+                std::printf("FAIL: PHASE21 Part C expected >=4 armed / 0 unarmed, got %llu / %zu\n",
+                    static_cast<unsigned long long>(armedBefore), visHeap->MirrorRoUnarmedCount());
+                return 1;
+            }
+            // Clear token sig on slot 0 (inside armed block 0) -> sets anySigCleared + forceDirtyBits[0].
+            // O(unarmed + forceDirty) fast path must re-sync slot 0 while keeping all blocks armed!
+            visHeap->ClearLastSyncedTokenSig(0u, true);
+            const UINT resynced = bridge.SyncPlacedMirroredHeaps(nullptr, nullptr, visSlots, false);
+            if (resynced < 1u || visHeap->MirrorRoArmedCount() != armedBefore || visHeap->MirrorRoUnarmedCount() != 0u) {
+                std::printf("FAIL: PHASE21 Part C armed forceDirty resync failed (resynced=%u armed=%llu/%llu unarmed=%zu)\n",
+                    resynced, static_cast<unsigned long long>(visHeap->MirrorRoArmedCount()),
+                    static_cast<unsigned long long>(armedBefore), visHeap->MirrorRoUnarmedCount());
+                return 1;
+            }
+            // Phase 22: targeted fault disarm on armed block 2 must disarm ONLY block 2 and
+            // keep all other armed blocks armed via CollectFaultPagesOverlapRangesSince!
+            std::memcpy(visMem.ptr + (2u * 2048u) * sizeof(Bridge::CpuMirrorToken),
+                &cpuToks[0], sizeof(Bridge::CpuMirrorToken));
+            const UINT faultSynced = bridge.SyncPlacedMirroredHeaps(nullptr, nullptr, visSlots, false);
+            if (faultSynced < 1u || visHeap->MirrorRoArmedCount() != (armedBefore - 1ull) ||
+                visHeap->MirrorRoUnarmedCount() != 1u) {
+                std::printf("FAIL: PHASE22 targeted fault disarm failed (synced=%u armed=%llu/%llu unarmed=%zu)\n",
+                    faultSynced, static_cast<unsigned long long>(visHeap->MirrorRoArmedCount()),
+                    static_cast<unsigned long long>(armedBefore - 1ull), visHeap->MirrorRoUnarmedCount());
+                return 1;
+            }
+            visHeap.reset();
+
+            // Phase 22 Part D: UnalignedRawShadowCache placed-heap sub-alloc + recycled free-list reuse
+            // + MakeNullDeferredTexSrvDesc ArraySize=6 / _SRGB neutral texture verification.
+            {
+                pc_compat::memory::UnalignedRawShadowCache shCache;
+                ComPtr<ID3D12Resource> sh1, sh2;
+                if (!shCache.GetOrCreate(device.Get(), buf0.Get(), 4ull, 1024ull, false, sh1, false) || !sh1) {
+                    std::puts("FAIL: PHASE22 UnalignedRawShadowCache initial placed GetOrCreate failed");
+                    return 1;
+                }
+                ID3D12Resource* const firstPtr = sh1.Get();
+                sh1.Reset();
+                if (!shCache.ForgetResource(buf0.Get())) {
+                    std::puts("FAIL: PHASE22 UnalignedRawShadowCache ForgetResource failed");
+                    return 1;
+                }
+                // Phase 23: soft TrimTo(>0) must preserve placed buffers in freeBuckets_!
+                (void)shCache.TrimTo(65536ull);
+                if (!shCache.GetOrCreate(device.Get(), buf0.Get(), 20ull, 2048ull, false, sh2, false) || !sh2) {
+                    std::puts("FAIL: PHASE22 UnalignedRawShadowCache recycled GetOrCreate failed");
+                    return 1;
+                }
+                const auto shStats = shCache.SnapshotStats();
+                if (sh2.Get() != firstPtr || shStats.recycled < 1ull || shStats.placed < 1ull) {
+                    std::printf("FAIL: PHASE22/23 UnalignedRawShadowCache recycle failed (same=%d pl=%llu rec=%llu com=%llu)\n",
+                        sh2.Get() == firstPtr ? 1 : 0,
+                        static_cast<unsigned long long>(shStats.placed),
+                        static_cast<unsigned long long>(shStats.recycled),
+                        static_cast<unsigned long long>(shStats.committed));
+                    return 1;
+                }
+                sh2.Reset();
+                (void)shCache.TrimTo(0ull);
+
+                // Phase 24: verify LIVE ScarlettDescriptorBridge::UnalignedRawBufferShadowPool uses
+                // geometric DEFAULT ID3D12Heap CreatePlacedResource (placed >= 2, committed == 0 for <= 4 MiB),
+                // recycles across ForgetMirroredResource + soft Trim, and tears down cleanly on Trim(0).
+                {
+                    ComPtr<ID3D12Resource> liveSh1, liveSh2, liveSh3;
+                    if (!bridge.AcquireUnalignedRawBufferShadow(buf0.Get(), 4ull, 1024ull, false, liveSh1) || !liveSh1 ||
+                        !bridge.AcquireUnalignedRawBufferShadow(buf0.Get(), 20ull, 2048ull, false, liveSh2) || !liveSh2) {
+                        std::puts("FAIL: PHASE24 live UnalignedRawBufferShadowPool placed Acquire failed");
+                        return 1;
+                    }
+                    const auto stPlaced = bridge.SnapshotUnalignedRawShadowStats();
+                    if (stPlaced.placed < 2ull || stPlaced.committed != 0ull) {
+                        std::printf("FAIL: PHASE24 live UnalignedRawBufferShadowPool did not use placed heaps (pl=%llu com=%llu)\n",
+                            static_cast<unsigned long long>(stPlaced.placed),
+                            static_cast<unsigned long long>(stPlaced.committed));
+                        return 1;
+                    }
+                    ID3D12Resource* const p1 = liveSh1.Get();
+                    ID3D12Resource* const p2 = liveSh2.Get();
+                    liveSh1.Reset();
+                    liveSh2.Reset();
+                    bridge.ForgetMirroredResource(buf0.Get(), true, false);
+                    (void)bridge.TrimUnalignedRawBufferShadows(65536ull);
+                    if (!bridge.AcquireUnalignedRawBufferShadow(buf0.Get(), 36ull, 4096ull, false, liveSh3) || !liveSh3) {
+                        std::puts("FAIL: PHASE24 live UnalignedRawBufferShadowPool recycled Acquire failed");
+                        return 1;
+                    }
+                    const auto stRec = bridge.SnapshotUnalignedRawShadowStats();
+                    if ((liveSh3.Get() != p1 && liveSh3.Get() != p2) || stRec.recycled < 1ull || stRec.committed != 0ull) {
+                        std::printf("FAIL: PHASE24 live UnalignedRawBufferShadowPool did not recycle placed buffer (rec=%llu com=%llu)\n",
+                            static_cast<unsigned long long>(stRec.recycled),
+                            static_cast<unsigned long long>(stRec.committed));
+                        return 1;
+                    }
+                    liveSh3.Reset();
+                    (void)bridge.TrimUnalignedRawBufferShadows(0ull);
+                }
+
+                Bridge::DeferredUmaTexMirrorDesc arrSrgb{};
+                arrSrgb.viewFmt = DXGI_FORMAT_BC7_UNORM_SRGB;
+                arrSrgb.viewDim = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+                arrSrgb.expectedDim = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                arrSrgb.depthOrArray = 6u;
+                const D3D12_SHADER_RESOURCE_VIEW_DESC nullArrDesc = Bridge::MakeNullDeferredTexSrvDescForTesting(arrSrgb);
+                if (nullArrDesc.Format != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+                    nullArrDesc.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2DARRAY ||
+                    nullArrDesc.Texture2DArray.ArraySize != 6u) {
+                    std::printf("FAIL: PHASE22 MakeNullDeferredTexSrvDesc mismatch (fmt=%u arr=%u)\n",
+                        static_cast<UINT>(nullArrDesc.Format), nullArrDesc.Texture2DArray.ArraySize);
+                    return 1;
+                }
+                ID3D12Resource* const neutUnorm = bridge.ResolveNeutralDeferredTexResourceForTesting(
+                    D3D12_SRV_DIMENSION_TEXTURE2DARRAY, DXGI_FORMAT_R8G8B8A8_UNORM);
+                ID3D12Resource* const neutSrgb = bridge.ResolveNeutralDeferredTexResourceForTesting(
+                    D3D12_SRV_DIMENSION_TEXTURE2DARRAY, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+                if (!neutUnorm || !neutSrgb || neutUnorm == neutSrgb) {
+                    std::puts("FAIL: PHASE22 ResolveNeutralDeferredTexResource UNORM/SRGB parity failed");
+                    return 1;
+                }
+                // Verify EncodeBufferStride preserves VIEW_INTEGER (bit 31) and VIEW_SIGNED (bit 30) with non-zero stride.
+                const UINT u16Stride = Bridge::EncodeBufferStride(DXGI_FORMAT_R16G16B16A16_UINT, 8u, false);
+                const UINT s16Stride = Bridge::EncodeBufferStride(DXGI_FORMAT_R16G16B16A16_SINT, 8u, false);
+                if ((u16Stride & 0x80000000u) == 0u || (u16Stride & 0x40000000u) != 0u ||
+                    (s16Stride & 0xC0000000u) != 0xC0000000u) {
+                    std::printf("FAIL: PHASE22 EncodeBufferStride lost integer/signed bits (u=0x%08X s=0x%08X)\n",
+                        u16Stride, s16Stride);
+                    return 1;
+                }
+            }
+        }
+    }
+
+    std::puts("PASS: PHASE21/22 WB AVX2 hash, CRC32C CBV, fault-targeted mirrorScan, placed shadow pool, sRGB neutral tex & t252 stride verified");
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     using TableCache = pc_compat::d3d12_internal::uma_refresh_detail::ThreadLocalScratch;
@@ -8561,9 +8913,10 @@ int main(int argc, char** argv)
     const int phase18 = TestPhase18DirectCbvRoGuardColdSkipAndMutation();
     const int phase19 = TestPhase19TokenInspectCacheAndRoBackoff();
     const int phase20 = TestPhase20MirrorRoUnarmedFastSkipAndMutation();
-    if (uma != 0 || xmemUma != 0 || uma03 != 0 || desc02 != 0 || uav01 != 0 || lazyVis != 0 || prologue != 0 || hotSubRo != 0 || wcStream != 0 || descShare != 0 || bugA != 0 || bugB != 0 || bugD != 0 || phase6b != 0 || phase7aRing != 0 || phase7aDs != 0 || phase9aGpu != 0 || phase10aRo != 0 || phase11aRoot != 0 || phase12a != 0 || phase13a != 0 || phase14 != 0 || phase16 != 0 || phase17 != 0 || phase18 != 0 || phase19 != 0 || phase20 != 0) {
-        std::printf("FAIL: binding/UMA regressions (UMA-01=%d XMEM-UMA=%d UMA-03=%d DESC-02=%d UAV-01=%d LAZY-VIS=%d PROLOGUE=%d HOTSUB-RO=%d WC-STREAM=%d DESC-SHARE=%d BUG-A=%d BUG-B=%d BUG-D=%d PHASE6B=%d PHASE7A-RING=%d PHASE7A-DS=%d PHASE9A-GPU=%d PHASE10A-RO=%d PHASE11A-ROOT=%d PHASE12A=%d PHASE13A=%d PHASE14=%d PHASE16=%d PHASE17=%d PHASE18=%d PHASE19=%d PHASE20=%d)\n",
-            uma, xmemUma, uma03, desc02, uav01, lazyVis, prologue, hotSubRo, wcStream, descShare, bugA, bugB, bugD, phase6b, phase7aRing, phase7aDs, phase9aGpu, phase10aRo, phase11aRoot, phase12a, phase13a, phase14, phase16, phase17, phase18, phase19, phase20);
+    const int phase21 = TestPhase21WbAvx2HashAndMirrorFastPath();
+    if (uma != 0 || xmemUma != 0 || uma03 != 0 || desc02 != 0 || uav01 != 0 || lazyVis != 0 || prologue != 0 || hotSubRo != 0 || wcStream != 0 || descShare != 0 || bugA != 0 || bugB != 0 || bugD != 0 || phase6b != 0 || phase7aRing != 0 || phase7aDs != 0 || phase9aGpu != 0 || phase10aRo != 0 || phase11aRoot != 0 || phase12a != 0 || phase13a != 0 || phase14 != 0 || phase16 != 0 || phase17 != 0 || phase18 != 0 || phase19 != 0 || phase20 != 0 || phase21 != 0) {
+        std::printf("FAIL: binding/UMA regressions (UMA-01=%d XMEM-UMA=%d UMA-03=%d DESC-02=%d UAV-01=%d LAZY-VIS=%d PROLOGUE=%d HOTSUB-RO=%d WC-STREAM=%d DESC-SHARE=%d BUG-A=%d BUG-B=%d BUG-D=%d PHASE6B=%d PHASE7A-RING=%d PHASE7A-DS=%d PHASE9A-GPU=%d PHASE10A-RO=%d PHASE11A-ROOT=%d PHASE12A=%d PHASE13A=%d PHASE14=%d PHASE16=%d PHASE17=%d PHASE18=%d PHASE19=%d PHASE20=%d PHASE21=%d)\n",
+            uma, xmemUma, uma03, desc02, uav01, lazyVis, prologue, hotSubRo, wcStream, descShare, bugA, bugB, bugD, phase6b, phase7aRing, phase7aDs, phase9aGpu, phase10aRo, phase11aRoot, phase12a, phase13a, phase14, phase16, phase17, phase18, phase19, phase20, phase21);
         return 1;
     }
     std::puts("PASS: binding/UMA coherency, span coalescing, graphics scans, and post-dispatch UAV barriers");

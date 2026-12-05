@@ -293,6 +293,7 @@ struct UmaTextureCoherencyEntry {
     UINT64 heldBytes = 0ull;
     UINT64 digestBytes = 0ull;
     bool fromRegistry = false;
+    DXGI_FORMAT neutralHintFmt = DXGI_FORMAT_UNKNOWN;
 };
 
 bool ShouldUseFullUmaTextureDigest(

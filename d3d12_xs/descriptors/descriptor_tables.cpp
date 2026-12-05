@@ -9,6 +9,9 @@
 #include <optional>
 #if defined(_M_X64) || defined(__x86_64__)
 #include <immintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 #endif
 
 namespace pc_compat {
@@ -2531,6 +2534,23 @@ try
     if (!device_ || !heap.viewStripes_) {
         return 0u;
     }
+    // Lightweight TLS skip cache for pages recently observed in RO backed-off cooldown,
+    // avoiding repeated QueryPageState / GetTickCount64 / readyPages sorting on every submit.
+    struct RoBackedOffSkipCache {
+        enum : size_t { kSlots = 256u, kMask = kSlots - 1u };
+        struct Slot { uint64_t page64k = 0ull; uint64_t untilTick = 0ull; };
+        std::array<Slot, kSlots> slots{};
+        bool IsSkipped(uint64_t page64k, uint64_t nowTick) const noexcept {
+            const auto& s = slots[static_cast<size_t>(((page64k >> 16u) * 0x9E3779B97F4A7C15ull) >> 56u) & kMask];
+            return s.page64k == page64k && nowTick < s.untilTick;
+        }
+        void MarkSkipped(uint64_t page64k, uint64_t untilTick) noexcept {
+            auto& s = slots[static_cast<size_t>(((page64k >> 16u) * 0x9E3779B97F4A7C15ull) >> 56u) & kMask];
+            s.page64k = page64k;
+            s.untilTick = untilTick;
+        }
+    };
+    static thread_local RoBackedOffSkipCache tlsCbvBackedOffSkip{};
     if (heap.directTitleCbvCount_.load(std::memory_order_acquire) == 0u) {
         if (heap.cbvRoActiveFlag_.load(std::memory_order_acquire) != 0u) {
             std::lock_guard<std::mutex> cbvLock(heap.cbvRoMutex_);
@@ -2552,12 +2572,16 @@ try
     const uint64_t preLoopFaultSeq = roEnabled ? roGuard.CurrentFaultLogSeq() : 0ull;
     uint64_t obsFaultSeq = heap.cbvRoLastFaultSeq_;
     bool noCbvFault = true;
+    std::array<uint64_t, 64u> cbvFaultPages{};
+    size_t cbvFaultCount = 0u;
+    bool exactCbvFaults = false;
     if (roEnabled && heap.cbvRoArmedCount_ > 0ull && heap.cbvRoFirstArmedPage_ != 0ull) {
-        noCbvFault = !roGuard.HasFaultOverlapRangesSince(
+        exactCbvFaults = roGuard.CollectFaultPagesOverlapRangesSince(
             heap.cbvRoLastFaultSeq_,
             heap.cbvRoFirstArmedPage_, heap.cbvRoLastArmedPage_,
             heap.cbvRoPeerFirstPage_, heap.cbvRoPeerLastPage_,
-            &obsFaultSeq);
+            cbvFaultPages, cbvFaultCount, &obsFaultSeq);
+        noCbvFault = exactCbvFaults && (cbvFaultCount == 0u);
     }
 
     // Ultra-fast O(1) exit: all direct title CBVs sit on armed clean RO-guarded 64 KiB pages,
@@ -2580,6 +2604,10 @@ try
         return 0u;
     }
 
+    // Only rebuild the 32-stripe CBV slot cache on actual descriptor topology changes
+    // (or when armed XMem verification / unarmed alias check below detects a real remap
+    // of a live CBV backing page). Unrelated streaming XMem bumps no longer trigger a
+    // full 32-stripe rebuild.
     bool needRebuildCache = (heap.cbvSlotCacheTopologyEpoch_ != curTopoEpoch);
     bool anyArmStateChanged = false;
 
@@ -2691,8 +2719,37 @@ try
         heap.cbvRoVerifiedXmemGen_ = curXmemGen;
     }
 
+    // When XMem mapping generation advanced without a descriptor topology change,
+    // armed CBV pages were already validated above; refresh only the small unarmed
+    // slot list in-place (rebuilding the full 32-stripe cache only if an unarmed
+    // CBV's backing page actually moved).
+    if (!needRebuildCache && curXmemGen != 0ull && heap.cbvSlotCacheXmemGen_ != curXmemGen) {
+        constexpr UINT kMaxCbvBytes = D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16u;
+        for (UINT idx : heap.cbvUnarmedSlotIndices_) {
+            auto& e = heap.cbvSlotCache_[idx];
+            const UINT copySize = (std::min)(e.titleSize, kMaxCbvBytes);
+            const UINT64 translated = srv_backing::TranslateScarlettUmaAliasCached(e.titleAddr);
+            const UINT64 effStart = (translated >= 0x10000ull) ? translated : e.titleAddr;
+            const UINT64 effEnd = (effStart <= UINT64_MAX - copySize)
+                ? (effStart + UINT64{copySize} - 1ull) : effStart;
+            const uint64_t p0 = (effStart >= 0x10000ull) ? (effStart & ~0xFFFFull) : 0ull;
+            const uint64_t p1 = (effEnd >= 0x10000ull) ? (effEnd & ~0xFFFFull) : 0ull;
+            if (p0 != e.cpuPage0 || p1 != e.cpuPage1) {
+                needRebuildCache = true;
+                break;
+            }
+            e.cpuAddr = (e.singlePage != 0u && effStart >= 0x10000ull) ? effStart : 0ull;
+        }
+        if (!needRebuildCache) {
+            heap.cbvSlotCacheXmemGen_ = curXmemGen;
+        }
+    }
+
     // Rebuild flat CBV slot cache & prune stale backing pages ONLY on topology/remap change.
     if (needRebuildCache) {
+        if (profOn) {
+            cpuMirrorStats_.xrayMirrorCbvRebuilds.fetch_add(1ull, std::memory_order_relaxed);
+        }
         constexpr UINT kMaxCbvBytes = D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16u;
         heap.cbvSlotCache_.clear();
         static thread_local std::unordered_set<uint64_t> activePages;
@@ -2724,6 +2781,7 @@ try
                 e.cpuPage1 = p1;
                 e.singlePage = (p0 != 0ull && p0 == p1) ? 1u : 0u;
                 e.multiPage = (p0 != 0ull && p1 > p0 + 0x10000ull) ? 1u : 0u;
+                e.cpuAddr = (e.singlePage != 0u && effStart >= 0x10000ull) ? effStart : 0ull;
                 heap.cbvSlotCache_.push_back(e);
                 if (p0 >= 0x10000ull) activePages.insert(p0);
                 if (p1 >= 0x10000ull && p1 != p0 && e.multiPage == 0u) activePages.insert(p1);
@@ -2767,6 +2825,7 @@ try
         }
         activePages.clear();
         heap.cbvSlotCacheTopologyEpoch_ = curTopoEpoch;
+        heap.cbvSlotCacheXmemGen_ = curXmemGen;
         if (heap.cbvRoLastFaultSeq_ == 0ull && roEnabled) {
             heap.cbvRoLastFaultSeq_ = preLoopFaultSeq;
         }
@@ -2781,23 +2840,49 @@ try
         return 0u;
     }
 
-    // If a VEH fault overlapped armed CBV backing pages, locate the exact faulted page(s).
+    // If a VEH fault overlapped armed CBV backing pages, disarm ONLY the exact faulted
+    // page(s) via CollectFaultPagesOverlapRangesSince (zero VirtualQuery syscalls!) and
+    // fall back to full IsPrivatePageStillClean scan only on ring wrap/wildcard/overflow.
     if (roEnabled && !noCbvFault && heap.cbvRoArmedCount_ > 0ull) {
-        for (auto& kv : heap.cbvRoPages_) {
-            auto& blk = kv.second;
-            if (blk.armed == 0u) continue;
-            const bool stillArmed = (blk.armed == 2u)
-                ? roGuard.IsPrivatePageStillClean(blk.primaryPage, blk.privateAllocBase, blk.roEpoch)
-                : (roGuard.IsPageStillClean(blk.primaryPage, blk.pfnSlot, blk.roEpoch) &&
-                   (blk.peerPage == 0ull ||
-                    roGuard.IsPageStillClean(blk.peerPage, blk.pfnSlot, blk.roEpoch)));
-            if (!stillArmed) {
-                blk.armed = 0u;
-                blk.quietStreak = 0u;
-                if (blk.faultBackoff < 4u) {
-                    ++blk.faultBackoff;
+        if (exactCbvFaults) {
+            for (size_t fi = 0u; fi < cbvFaultCount; ++fi) {
+                const uint64_t fPage = cbvFaultPages[fi];
+                if (auto it = heap.cbvRoPages_.find(fPage);
+                    it != heap.cbvRoPages_.end() && it->second.armed != 0u) {
+                    it->second.armed = 0u;
+                    it->second.quietStreak = 0u;
+                    if (it->second.faultBackoff < 4u) ++it->second.faultBackoff;
+                    anyArmStateChanged = true;
                 }
-                anyArmStateChanged = true;
+                if (heap.cbvRoPeerFirstPage_ != 0ull &&
+                    fPage >= heap.cbvRoPeerFirstPage_ && fPage <= heap.cbvRoPeerLastPage_) {
+                    for (auto& kv : heap.cbvRoPages_) {
+                        if (kv.second.armed != 0u && kv.second.peerPage == fPage) {
+                            kv.second.armed = 0u;
+                            kv.second.quietStreak = 0u;
+                            if (kv.second.faultBackoff < 4u) ++kv.second.faultBackoff;
+                            anyArmStateChanged = true;
+                        }
+                    }
+                }
+            }
+        } else {
+            for (auto& kv : heap.cbvRoPages_) {
+                auto& blk = kv.second;
+                if (blk.armed == 0u) continue;
+                const bool stillArmed = (blk.armed == 2u)
+                    ? roGuard.IsPrivatePageStillClean(blk.primaryPage, blk.privateAllocBase, blk.roEpoch)
+                    : (roGuard.IsPageStillClean(blk.primaryPage, blk.pfnSlot, blk.roEpoch) &&
+                       (blk.peerPage == 0ull ||
+                        roGuard.IsPageStillClean(blk.peerPage, blk.pfnSlot, blk.roEpoch)));
+                if (!stillArmed) {
+                    blk.armed = 0u;
+                    blk.quietStreak = 0u;
+                    if (blk.faultBackoff < 4u) {
+                        ++blk.faultBackoff;
+                    }
+                    anyArmStateChanged = true;
+                }
             }
         }
     }
@@ -2827,27 +2912,94 @@ try
                 heap.cbvUnarmedSlotIndices_.push_back(idx);
             }
         }
+        if (heap.cbvUnarmedSlotIndices_.size() > 1u) {
+            std::sort(heap.cbvUnarmedSlotIndices_.begin(), heap.cbvUnarmedSlotIndices_.end(),
+                [&](UINT a, UINT b) noexcept {
+                    const auto& ea = heap.cbvSlotCache_[a];
+                    const auto& eb = heap.cbvSlotCache_[b];
+                    if (ea.cpuPage0 != eb.cpuPage0) return ea.cpuPage0 < eb.cpuPage0;
+                    if (ea.titleAddr != eb.titleAddr) return ea.titleAddr < eb.titleAddr;
+                    return ea.titleSize < eb.titleSize;
+                });
+        }
     }
 
     const UINT64 roSkippedSlots = static_cast<UINT64>(
         heap.cbvSlotCache_.size() - heap.cbvUnarmedSlotIndices_.size());
 
-    struct AddrSizeKey {
+    // Zero-allocation generation-stamped open-addressed CBV hash memo + flat mutated-page list.
+    struct CbvMemoSlot {
+        uint64_t gen = 0ull;
         UINT64 addr = 0ull;
         UINT size = 0u;
-        bool operator==(const AddrSizeKey& o) const noexcept {
-            return addr == o.addr && size == o.size;
+        uint64_t hash = 0ull;
+    };
+    struct CbvMemoTable {
+        enum : size_t {
+            kSlots = 4096u,
+            kMask = kSlots - 1u
+        };
+        uint64_t gen = 1ull;
+        std::array<CbvMemoSlot, kSlots> slots{};
+        void BeginPass() noexcept {
+            ++gen;
+            if (gen == 0ull) {
+                for (auto& s : slots) s.gen = 0ull;
+                gen = 1ull;
+            }
+        }
+        bool Find(UINT64 addr, UINT size, uint64_t& outHash) const noexcept {
+            const size_t h = static_cast<size_t>(SplitMix64(addr ^ (uint64_t{size} << 48u)));
+            for (size_t probe = 0u; probe < 8u; ++probe) {
+                const auto& s = slots[(h + probe) & kMask];
+                if (s.gen != gen) return false;
+                if (s.addr == addr && s.size == size) {
+                    outHash = s.hash;
+                    return true;
+                }
+            }
+            return false;
+        }
+        void Insert(UINT64 addr, UINT size, uint64_t hash) noexcept {
+            const size_t h = static_cast<size_t>(SplitMix64(addr ^ (uint64_t{size} << 48u)));
+            for (size_t probe = 0u; probe < 8u; ++probe) {
+                auto& s = slots[(h + probe) & kMask];
+                if (s.gen != gen || (s.addr == addr && s.size == size)) {
+                    s.gen = gen;
+                    s.addr = addr;
+                    s.size = size;
+                    s.hash = hash;
+                    return;
+                }
+            }
+            auto& victim = slots[h & kMask];
+            victim.gen = gen;
+            victim.addr = addr;
+            victim.size = size;
+            victim.hash = hash;
         }
     };
-    struct AddrSizeKeyHash {
-        size_t operator()(const AddrSizeKey& k) const noexcept {
-            return static_cast<size_t>(SplitMix64(k.addr ^ (uint64_t{k.size} << 48u)));
+    static thread_local std::unique_ptr<CbvMemoTable> tlsCbvMemo;
+    if (!tlsCbvMemo) {
+        tlsCbvMemo.reset(new (std::nothrow) CbvMemoTable());
+    }
+    if (tlsCbvMemo) {
+        tlsCbvMemo->BeginPass();
+    }
+    static thread_local std::vector<uint64_t> mutatedPagesVec;
+    mutatedPagesVec.clear();
+    const auto markMutatedPage = [&](uint64_t pg) noexcept {
+        for (uint64_t existing : mutatedPagesVec) {
+            if (existing == pg) return;
         }
+        try { mutatedPagesVec.push_back(pg); } catch (...) {}
     };
-    static thread_local std::unordered_map<AddrSizeKey, uint64_t, AddrSizeKeyHash> hashMemo;
-    static thread_local std::unordered_set<uint64_t> mutatedPages;
-    hashMemo.clear();
-    mutatedPages.clear();
+    const auto isMutatedPage = [&](uint64_t pg) noexcept -> bool {
+        for (uint64_t existing : mutatedPagesVec) {
+            if (existing == pg) return true;
+        }
+        return false;
+    };
 
     const auto restageAndInstall = [&](Heap::DirectCbvCacheEntry& e, uint64_t curHash) -> bool {
         D3D12_CONSTANT_BUFFER_VIEW_DESC newDesc{};
@@ -2903,39 +3055,79 @@ try
     UINT refreshed = 0u;
     UINT64 aliasHits = 0ull;
     const UINT64 hashedCands = static_cast<UINT64>(heap.cbvUnarmedSlotIndices_.size());
+    static thread_local std::vector<uint64_t> activeUnarmedCbvPages;
+    activeUnarmedCbvPages.clear();
+    uint64_t lastRecordedUnarmedPg = 0ull;
+    const auto noteUnarmedCbvPage = [&](uint64_t pg) noexcept {
+        if (pg < 0x10000ull || pg == lastRecordedUnarmedPg) return;
+        lastRecordedUnarmedPg = pg;
+        if (!activeUnarmedCbvPages.empty() && activeUnarmedCbvPages.back() == pg) return;
+        try { activeUnarmedCbvPages.push_back(pg); } catch (...) {}
+    };
+    UINT64 prevTitleAddr = 0ull;
+    UINT prevTitleSize = 0u;
+    uint64_t prevComputedHash = 0ull;
     for (UINT idx : heap.cbvUnarmedSlotIndices_) {
         auto& e = heap.cbvSlotCache_[idx];
-        const AddrSizeKey key{e.titleAddr, e.titleSize};
+        noteUnarmedCbvPage(e.cpuPage0);
+        if (e.singlePage == 0u && e.cpuPage1 != e.cpuPage0) {
+            noteUnarmedCbvPage(e.cpuPage1);
+        }
         uint64_t curHash = 0ull;
-        const auto memoIt = hashMemo.find(key);
-        if (memoIt != hashMemo.end()) {
-            curHash = memoIt->second;
+        if (e.titleAddr == prevTitleAddr && e.titleSize == prevTitleSize) {
+            curHash = prevComputedHash;
+        } else if (!tlsCbvMemo || !tlsCbvMemo->Find(e.titleAddr, e.titleSize, curHash)) {
+            if (e.singlePage != 0u && e.cpuAddr >= 0x10000ull) {
+                curHash = HashCbvCpuBytesDirect(e.titleAddr, e.cpuAddr, e.titleSize);
+                if (profOn && e.cpuAddr != e.titleAddr && curHash != 0ull) {
+                    ++aliasHits;
+                }
+            } else {
+                bool usedAlias = false;
+                curHash = HashCbvTitleBytes(e.titleAddr, e.titleSize, profOn ? &usedAlias : nullptr);
+                if (usedAlias) ++aliasHits;
+            }
+            if (tlsCbvMemo) {
+                tlsCbvMemo->Insert(e.titleAddr, e.titleSize, curHash);
+            }
+            prevTitleAddr = e.titleAddr;
+            prevTitleSize = e.titleSize;
+            prevComputedHash = curHash;
         } else {
-            bool usedAlias = false;
-            curHash = HashCbvTitleBytes(e.titleAddr, e.titleSize, profOn ? &usedAlias : nullptr);
-            if (usedAlias) ++aliasHits;
-            hashMemo.emplace(key, curHash);
+            prevTitleAddr = e.titleAddr;
+            prevTitleSize = e.titleSize;
+            prevComputedHash = curHash;
         }
         if (curHash == 0ull || curHash == e.prevHash) {
             continue;
         }
-        if (e.cpuPage0 >= 0x10000ull) mutatedPages.insert(e.cpuPage0);
-        if (e.singlePage == 0u && e.cpuPage1 >= 0x10000ull) mutatedPages.insert(e.cpuPage1);
+        if (e.cpuPage0 >= 0x10000ull) markMutatedPage(e.cpuPage0);
+        if (e.singlePage == 0u && e.cpuPage1 >= 0x10000ull) markMutatedPage(e.cpuPage1);
         if (restageAndInstall(e, curHash)) {
             ++refreshed;
         }
     }
 
-    // Arm cold quiet CBV backing pages (excluding current thread stack AllocationBase!).
-    if (roEnabled && heap.cbvRoArmedCount_ < heap.cbvRoPages_.size()) {
+    // Arm cold quiet CBV backing pages (iterating ONLY active unarmed pages, never the full
+    // armed cbvRoPages_ hash map, and skipping recently-observed backed-off pages in O(1)).
+    if (roEnabled && heap.cbvRoArmedCount_ < heap.cbvRoPages_.size() && !activeUnarmedCbvPages.empty()) {
         static thread_local std::vector<uint64_t> readyPages;
         static thread_local std::vector<uint64_t> newlyArmedPages;
         readyPages.clear();
         newlyArmedPages.clear();
-        for (auto& kv : heap.cbvRoPages_) {
-            auto& blk = kv.second;
+        if (activeUnarmedCbvPages.size() > 1u) {
+            std::sort(activeUnarmedCbvPages.begin(), activeUnarmedCbvPages.end());
+            activeUnarmedCbvPages.erase(
+                std::unique(activeUnarmedCbvPages.begin(), activeUnarmedCbvPages.end()),
+                activeUnarmedCbvPages.end());
+        }
+        const uint64_t cbvArmNowTick = ::GetTickCount64();
+        for (uint64_t pageVa : activeUnarmedCbvPages) {
+            const auto it = heap.cbvRoPages_.find(pageVa);
+            if (it == heap.cbvRoPages_.end()) continue;
+            auto& blk = it->second;
             if (blk.armed != 0u) continue;
-            if (mutatedPages.find(kv.first) != mutatedPages.end()) {
+            if (isMutatedPage(pageVa)) {
                 blk.quietStreak = 0u;
                 continue;
             }
@@ -2946,16 +3138,18 @@ try
                 ? uint8_t{2u}
                 : static_cast<uint8_t>((std::min<uint32_t>)(
                       8u, 4u << static_cast<uint32_t>((std::min<uint8_t>)(blk.faultBackoff - 1u, 1u))));
-            if (blk.unarmable == 0u && blk.quietStreak >= reqQuiet) {
-                readyPages.push_back(kv.first);
+            if (blk.unarmable == 0u && blk.quietStreak >= reqQuiet &&
+                !tlsCbvBackedOffSkip.IsSkipped(pageVa, cbvArmNowTick)) {
+                readyPages.push_back(pageVa);
             }
         }
         if (!readyPages.empty()) {
-            MEMORY_BASIC_INFORMATION stackMbi{};
-            const uint64_t stackAllocBase =
-                (VirtualQuery(&stackMbi, &stackMbi, sizeof(stackMbi)) != 0u)
+            static thread_local const uint64_t stackAllocBase = []() noexcept -> uint64_t {
+                MEMORY_BASIC_INFORMATION stackMbi{};
+                return (VirtualQuery(&stackMbi, &stackMbi, sizeof(stackMbi)) != 0u)
                     ? reinterpret_cast<uint64_t>(stackMbi.AllocationBase)
                     : 0ull;
+            }();
             constexpr uint32_t kMaxCbvArmSyscallsPerSubmit = 8u;
             uint32_t armBudget = kMaxCbvArmSyscallsPerSubmit;
             for (uint64_t pageVa : readyPages) {
@@ -2966,6 +3160,9 @@ try
                 const auto pgState = roGuard.QueryPageState(pageVa);
                 if (pgState.faultCooldownActive ||
                     (pgState.backedOff && !pgState.backoffCooldownElapsed)) {
+                    if (pgState.backedOff && !pgState.backoffCooldownElapsed) {
+                        tlsCbvBackedOffSkip.MarkSkipped(pageVa, cbvArmNowTick + 1000ull);
+                    }
                     continue;
                 }
                 --armBudget;
@@ -3089,6 +3286,16 @@ try
             if (!isSlotCoveredArmed(heap.cbvSlotCache_[idx])) {
                 heap.cbvUnarmedSlotIndices_.push_back(idx);
             }
+        }
+        if (heap.cbvUnarmedSlotIndices_.size() > 1u) {
+            std::sort(heap.cbvUnarmedSlotIndices_.begin(), heap.cbvUnarmedSlotIndices_.end(),
+                [&](UINT a, UINT b) noexcept {
+                    const auto& ea = heap.cbvSlotCache_[a];
+                    const auto& eb = heap.cbvSlotCache_[b];
+                    if (ea.cpuPage0 != eb.cpuPage0) return ea.cpuPage0 < eb.cpuPage0;
+                    if (ea.titleAddr != eb.titleAddr) return ea.titleAddr < eb.titleAddr;
+                    return ea.titleSize < eb.titleSize;
+                });
         }
     }
     if (roEnabled) {
@@ -3254,30 +3461,40 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
         if (curStreamRetryEpoch == 0ull) curStreamRetryEpoch = 1ull;
         const uint64_t curDefPending = heap->deferredTexPendingCount_.load(std::memory_order_acquire);
         if (allowDeferredUmaTex && curDefPending != 0ull && directSlots > 0u) {
-            static const LONGLONG kBindlessDeferredDrainTicks = QpcTicksForTenthMs(25LL); // 2.5 ms
+            static const LONGLONG kBindlessDeferredDrainTicks = QpcTicksForTenthMs(15LL); // 1.5 ms
+            static const LONGLONG kDefDrainMinDryBackoffTicks = QpcTicksForTenthMs(500LL); // 50.0 ms
             static const LONGLONG kDefDrainDryBackoffTicks = QpcTicksForTenthMs(2500LL);  // 250.0 ms
+            const uint64_t curEvictEpoch = deferredTexEvictEpoch_.load(std::memory_order_acquire);
             const uint64_t curDefEpoch = SplitMix64(
-                curTopoEpoch ^ curStreamRetryEpoch ^
-                deferredTexEvictEpoch_.load(std::memory_order_acquire));
+                curTopoEpoch ^ curStreamRetryEpoch ^ curEvictEpoch);
             const LONGLONG defDrainProfT0 = QpcNow();
             const LONGLONG prevDryQpc = heap->lastEmptyDefDrainQpc_.load(std::memory_order_acquire);
-            const bool drySkip =
-                (curDefEpoch != 0ull &&
-                 curDefEpoch == heap->lastEmptyDefDrainEpoch_.load(std::memory_order_acquire) &&
-                 curDefPending <= heap->lastEmptyDefDrainCount_.load(std::memory_order_acquire) &&
-                 prevDryQpc != 0LL &&
-                 (defDrainProfT0 - prevDryQpc) < kDefDrainDryBackoffTicks);
-            if (!drySkip) {
+            const uint64_t prevDryCount = heap->lastEmptyDefDrainCount_.load(std::memory_order_acquire);
+            const bool noNewPendingAndNoEvict =
+                (prevDryQpc != 0LL &&
+                 curDefPending <= prevDryCount &&
+                 curEvictEpoch == heap->lastEmptyDefDrainEvictEpoch_.load(std::memory_order_acquire));
+            const bool minDrySkip =
+                noNewPendingAndNoEvict &&
+                (defDrainProfT0 - prevDryQpc) < kDefDrainMinDryBackoffTicks;
+            const bool fullDrySkip =
+                noNewPendingAndNoEvict &&
+                curDefEpoch != 0ull &&
+                curDefEpoch == heap->lastEmptyDefDrainEpoch_.load(std::memory_order_acquire) &&
+                (defDrainProfT0 - prevDryQpc) < kDefDrainDryBackoffTicks;
+            if (!minDrySkip && !fullDrySkip) {
                 UINT defSynced = 0u;
                 const UINT defCreated = DrainDeferredTexPendingLocked(
-                    *heap, 256u, kBindlessDeferredDrainTicks, &defSynced);
+                    *heap, 128u, kBindlessDeferredDrainTicks, &defSynced);
                 totalSynced += defSynced;
                 if (defCreated == 0u && defSynced == 0u) {
                     heap->lastEmptyDefDrainEpoch_.store(curDefEpoch, std::memory_order_release);
+                    heap->lastEmptyDefDrainEvictEpoch_.store(curEvictEpoch, std::memory_order_release);
                     heap->lastEmptyDefDrainCount_.store(curDefPending, std::memory_order_release);
                     heap->lastEmptyDefDrainQpc_.store(QpcNow(), std::memory_order_release);
                 } else {
                     heap->lastEmptyDefDrainEpoch_.store(0ull, std::memory_order_release);
+                    heap->lastEmptyDefDrainEvictEpoch_.store(0ull, std::memory_order_release);
                     heap->lastEmptyDefDrainCount_.store(0ull, std::memory_order_release);
                     heap->lastEmptyDefDrainQpc_.store(0LL, std::memory_order_release);
                 }
@@ -3533,13 +3750,77 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
             bool curPageClean = true;
             bool curPageHasFailed = false;
             bool curPageHasDeferredPend = false;
-            const auto hashRollingPage128 = [&](UINT pageIdx, uint64_t& outH0, uint64_t& outH1) noexcept {
-                const uint8_t* p = basePtr + SIZE_T{pageIdx} * 4096u;
+#if defined(_M_X64) || defined(__x86_64__)
+            static const bool s_mirrorHasAvx2 = []() noexcept -> bool {
+                int cpuInfo[4]{};
+                __cpuid(cpuInfo, 0);
+                if (cpuInfo[0] < 7) return false;
+                __cpuid(cpuInfo, 1);
+                const bool osxsave = (cpuInfo[2] & (1 << 27)) != 0;
+                const bool avx = (cpuInfo[2] & (1 << 28)) != 0;
+                if (!osxsave || !avx) return false;
+                const unsigned long long xcr0 = _xgetbv(0);
+                if ((xcr0 & 0x6ull) != 0x6ull) return false;
+                __cpuidex(cpuInfo, 7, 0);
+                return (cpuInfo[1] & (1 << 5)) != 0;
+            }();
+            const auto hashRollingPage4kAvx2Body = [&](const uint8_t* p, UINT pageIdx,
+                                                       uint64_t& outH0, uint64_t& outH1) noexcept {
                 const uint64_t s0 = rollingEpochSalt ^ 0x9E3779B97F4A7C15ull;
                 const uint64_t s1 = (rollingEpochSalt * 0xBF58476D1CE4E5B9ull) ^ 0x94D049BB133111EBull;
                 const uint64_t s2 = 0xD6E8FEB86659FD93ull ^ uint64_t{pageIdx};
                 const uint64_t s3 = 0xA0761D6478BD642Full ^ (uint64_t{pageIdx} << 32u);
+                const __m256i kMul0 = _mm256_set1_epi64x(static_cast<long long>(0x9E3779B185EBCA87ull));
+                const __m256i kMul1 = _mm256_set1_epi64x(static_cast<long long>(0xC2B2AE3D27D4EB4Full));
+                __m256i v0 = _mm256_set_epi64x(
+                    static_cast<long long>(s3), static_cast<long long>(s2),
+                    static_cast<long long>(s1), static_cast<long long>(s0));
+                __m256i v1 = _mm256_xor_si256(v0, kMul0);
+                __m256i v2 = _mm256_xor_si256(v0, kMul1);
+                __m256i v3 = _mm256_add_epi64(v1, kMul1);
+                for (size_t off = 0u; off < 4096u; off += 128u) {
+                    if (off + 512u < 4096u) {
+                        _mm_prefetch(reinterpret_cast<const char*>(p + off + 512u), _MM_HINT_T0);
+                    }
+                    const __m256i d0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + off + 0u));
+                    const __m256i d1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + off + 32u));
+                    const __m256i d2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + off + 64u));
+                    const __m256i d3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + off + 96u));
+                    v0 = _mm256_xor_si256(v0, d0);
+                    v1 = _mm256_xor_si256(v1, d1);
+                    v2 = _mm256_xor_si256(v2, d2);
+                    v3 = _mm256_xor_si256(v3, d3);
+                    v0 = _mm256_add_epi64(_mm256_mul_epu32(v0, kMul0), _mm256_srli_epi64(v0, 32));
+                    v1 = _mm256_add_epi64(_mm256_mul_epu32(v1, kMul1), _mm256_srli_epi64(v1, 32));
+                    v2 = _mm256_add_epi64(_mm256_mul_epu32(v2, kMul0), _mm256_srli_epi64(v2, 32));
+                    v3 = _mm256_add_epi64(_mm256_mul_epu32(v3, kMul1), _mm256_srli_epi64(v3, 32));
+                }
+                const __m256i f0 = _mm256_xor_si256(v0, _mm256_shuffle_epi32(v2, _MM_SHUFFLE(1, 0, 3, 2)));
+                const __m256i f1 = _mm256_add_epi64(v1, _mm256_shuffle_epi32(v3, _MM_SHUFFLE(2, 3, 0, 1)));
+                alignas(32) uint64_t lanes[8]{};
+                _mm256_store_si256(reinterpret_cast<__m256i*>(lanes + 0u), f0);
+                _mm256_store_si256(reinterpret_cast<__m256i*>(lanes + 4u), f1);
+                const uint64_t lo64 = lanes[0] ^ std::rotl(lanes[1], 19) ^ std::rotl(lanes[2], 37) ^ std::rotl(lanes[3], 53);
+                const uint64_t hi64 = lanes[4] ^ std::rotl(lanes[5], 23) ^ std::rotl(lanes[6], 41) ^ std::rotl(lanes[7], 59);
+                outH0 = SplitMix64(lo64 ^ SplitMix64(hi64 ^ rollingEpochSalt));
+                outH1 = SplitMix64(hi64 ^ SplitMix64(lo64 ^ uint64_t{pageIdx}));
+                if (outH0 == 0ull) outH0 = 1ull;
+                outH1 &= ~3ull;
+                if (outH1 == 0ull) outH1 = 4ull;
+            };
+#endif
+            const auto hashRollingPage128 = [&](UINT pageIdx, uint64_t& outH0, uint64_t& outH1) noexcept {
+                const uint8_t* p = basePtr + SIZE_T{pageIdx} * 4096u;
 #if defined(_M_X64) || defined(__x86_64__)
+                if (s_mirrorHasAvx2) {
+                    hashRollingPage4kAvx2Body(p, pageIdx, outH0, outH1);
+                    _mm256_zeroupper();
+                    return;
+                }
+                const uint64_t s0 = rollingEpochSalt ^ 0x9E3779B97F4A7C15ull;
+                const uint64_t s1 = (rollingEpochSalt * 0xBF58476D1CE4E5B9ull) ^ 0x94D049BB133111EBull;
+                const uint64_t s2 = 0xD6E8FEB86659FD93ull ^ uint64_t{pageIdx};
+                const uint64_t s3 = 0xA0761D6478BD642Full ^ (uint64_t{pageIdx} << 32u);
                 uint64_t c0 = s0;
                 uint64_t c1 = s1;
                 uint64_t c2 = s2;
@@ -3569,6 +3850,10 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                 outH0 = SplitMix64(lo64 ^ SplitMix64(hi64 ^ rollingEpochSalt));
                 outH1 = SplitMix64(hi64 ^ SplitMix64(lo64 ^ uint64_t{pageIdx}));
 #else
+                const uint64_t s0 = rollingEpochSalt ^ 0x9E3779B97F4A7C15ull;
+                const uint64_t s1 = (rollingEpochSalt * 0xBF58476D1CE4E5B9ull) ^ 0x94D049BB133111EBull;
+                const uint64_t s2 = 0xD6E8FEB86659FD93ull ^ uint64_t{pageIdx};
+                const uint64_t s3 = 0xA0761D6478BD642Full ^ (uint64_t{pageIdx} << 32u);
                 uint64_t a0 = s0, a1 = s1, a2 = s2, a3 = s3;
                 for (size_t off = 0u; off < 4096u; off += 32u) {
                     uint64_t w0 = 0ull, w1 = 0ull, w2 = 0ull, w3 = 0ull;
@@ -3966,18 +4251,55 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                     const uint64_t preLoopFaultSeq = roGuard.CurrentFaultLogSeq();
                     uint64_t obsFaultSeq = heap->mirrorRoLastFaultSeq_;
                     bool noHeapRoFault = false;
+                    bool anyArmStateChanged = false;
                     if (heap->mirrorRoArmedCount_ > 0ull && heap->mirrorRoFirstArmedPage_ != 0ull) {
-                        noHeapRoFault = !roGuard.HasFaultOverlapRangesSince(
+                        std::array<uint64_t, 64u> faultPages{};
+                        size_t faultCount = 0u;
+                        const bool exactFaults = roGuard.CollectFaultPagesOverlapRangesSince(
                             heap->mirrorRoLastFaultSeq_,
                             heap->mirrorRoFirstArmedPage_, heap->mirrorRoLastArmedPage_,
                             heap->mirrorRoPeerFirstPage_, heap->mirrorRoPeerLastPage_,
-                            &obsFaultSeq);
-                        if (noHeapRoFault && obsFaultSeq > heap->mirrorRoLastFaultSeq_) {
-                            heap->mirrorRoLastFaultSeq_ = obsFaultSeq;
+                            faultPages, faultCount, &obsFaultSeq);
+                        if (exactFaults) {
+                            // Targeted disarm of ONLY the exact 1..N faulted 64 KiB block(s)
+                            // so canUseUnarmedFastList stays active and skips all ~182 clean
+                            // armed blocks in O(1) instead of falling back to a full 184-block scan!
+                            for (size_t fi = 0u; fi < faultCount; ++fi) {
+                                const uint64_t fPage = faultPages[fi];
+                                if (fPage >= roFirstFullPage && fPage < roLastFullPageExcl) {
+                                    const UINT bi = static_cast<UINT>((fPage - roFirstFullPage) >> 16u);
+                                    if (bi < roBlockCount && heap->mirrorRoBlocks_[bi].armed != 0u) {
+                                        auto& blk = heap->mirrorRoBlocks_[bi];
+                                        blk.armed = 0u;
+                                        blk.quietStreak = 0u;
+                                        if (blk.faultBackoff < 4u) ++blk.faultBackoff;
+                                        anyArmStateChanged = true;
+                                        if (mirrorProfOn) {
+                                            cpuMirrorStats_.xrayMirrorScanFaultDisarms.fetch_add(1ull, std::memory_order_relaxed);
+                                        }
+                                    }
+                                }
+                                if (heap->mirrorRoPeerFirstPage_ != 0ull &&
+                                    fPage >= heap->mirrorRoPeerFirstPage_ &&
+                                    fPage <= heap->mirrorRoPeerLastPage_) {
+                                    for (UINT bi = 0u; bi < roBlockCount; ++bi) {
+                                        auto& blk = heap->mirrorRoBlocks_[bi];
+                                        if (blk.armed != 0u && blk.peerPage == fPage) {
+                                            blk.armed = 0u;
+                                            blk.quietStreak = 0u;
+                                            if (blk.faultBackoff < 4u) ++blk.faultBackoff;
+                                            anyArmStateChanged = true;
+                                        }
+                                    }
+                                }
+                            }
+                            noHeapRoFault = true;
+                            if (obsFaultSeq > heap->mirrorRoLastFaultSeq_) {
+                                heap->mirrorRoLastFaultSeq_ = obsFaultSeq;
+                            }
                         }
                     }
 
-                    bool anyArmStateChanged = false;
                     // Batched XMem mapping-generation revalidation for armed MEM_MAPPED blocks.
                     if (heap->mirrorRoArmedCount_ > 0ull && curXmemGen != 0ull &&
                         heap->mirrorRoVerifiedXmemGen_ < curXmemGen) {
@@ -4061,6 +4383,67 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                         heap->mirrorRoVerifiedXmemGen_ = curXmemGen;
                     }
 
+                    // Rebuild the lightweight block summary (<= 512 entries) immediately whenever
+                    // targeted fault disarm or XMem revalidation disarmed any block, so
+                    // mirrorRoUnarmedIndices_ contains every newly-disarmed block and
+                    // canUseUnarmedFastList skips all remaining clean armed blocks in O(1).
+                    const auto rebuildMirrorRoSummary = [&]() noexcept {
+                        uint64_t armedCnt = 0ull;
+                        uint64_t armedFailCnt = 0ull;
+                        uint64_t armedDefCnt = 0ull;
+                        uint64_t minPrim = UINT64_MAX, maxPrim = 0ull;
+                        uint64_t minPeer = UINT64_MAX, maxPeer = 0ull;
+                        heap->mirrorRoUnarmedIndices_.clear();
+                        heap->mirrorRoArmedFailIndices_.clear();
+                        heap->mirrorRoArmedDefIndices_.clear();
+                        bool summaryOk = true;
+                        for (UINT bi = 0u; bi < static_cast<UINT>(heap->mirrorRoBlocks_.size()); ++bi) {
+                            const auto& blk = heap->mirrorRoBlocks_[bi];
+                            if (blk.armed == 0u) {
+                                try {
+                                    heap->mirrorRoUnarmedIndices_.push_back(bi);
+                                } catch (...) {
+                                    summaryOk = false;
+                                }
+                                continue;
+                            }
+                            ++armedCnt;
+                            if (blk.hasFailedSubPage != 0u) {
+                                ++armedFailCnt;
+                                try {
+                                    heap->mirrorRoArmedFailIndices_.push_back(bi);
+                                } catch (...) {
+                                    summaryOk = false;
+                                }
+                            }
+                            if (blk.hasDeferredSubPage != 0u) {
+                                ++armedDefCnt;
+                                try {
+                                    heap->mirrorRoArmedDefIndices_.push_back(bi);
+                                } catch (...) {
+                                    summaryOk = false;
+                                }
+                            }
+                            if (blk.primaryPage < minPrim) minPrim = blk.primaryPage;
+                            if (blk.primaryPage > maxPrim) maxPrim = blk.primaryPage;
+                            if (blk.peerPage >= 0x10000ull) {
+                                if (blk.peerPage < minPeer) minPeer = blk.peerPage;
+                                if (blk.peerPage > maxPeer) maxPeer = blk.peerPage;
+                            }
+                        }
+                        heap->mirrorRoArmedCount_ = armedCnt;
+                        heap->mirrorRoArmedFailCount_ = armedFailCnt;
+                        heap->mirrorRoArmedDefCount_ = armedDefCnt;
+                        heap->mirrorRoSummaryValid_ = summaryOk;
+                        heap->mirrorRoFirstArmedPage_ = (armedCnt != 0ull && maxPrim != 0ull) ? minPrim : 0ull;
+                        heap->mirrorRoLastArmedPage_ = (armedCnt != 0ull && maxPrim != 0ull) ? maxPrim : 0ull;
+                        heap->mirrorRoPeerFirstPage_ = (armedCnt != 0ull && maxPeer != 0ull) ? minPeer : 0ull;
+                        heap->mirrorRoPeerLastPage_ = (armedCnt != 0ull && maxPeer != 0ull) ? maxPeer : 0ull;
+                    };
+                    if (anyArmStateChanged) {
+                        rebuildMirrorRoSummary();
+                    }
+
                     // Scan any sub-64K unaligned head prefix before roFirstFullPage.
                     bool roScanOk = (roFirstSlot == 0u) || scanRange(0u, roFirstSlot);
                     bool anyArmedTagChanged = false;
@@ -4069,48 +4452,223 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                         ? ((startCursor - roFirstSlot) >> 11u)
                         : 0u;
 
-                    // O(unarmed) fast path: when zero VEH faults overlapped armed blocks, no
-                    // global/per-slot sig clear happened, and no armed block needs failed/deferred
-                    // revisit, skip ALL armed 64 KiB blocks in O(1) and scan ONLY unarmed blocks.
+                    // O(unarmed + dirty/tagged) fast path: when zero VEH faults overlapped armed
+                    // blocks and no global clear happened, skip ALL clean armed 64 KiB blocks in
+                    // O(1) -- handling per-block forceDirtyBits, failed-retry armed blocks, and
+                    // deferred-tex armed blocks directly in O(k) before scanning unarmed blocks!
                     const bool canUseUnarmedFastList =
                         roScanOk &&
                         noHeapRoFault &&
                         heap->mirrorRoSummaryValid_ &&
                         heap->mirrorRoArmedCount_ > 0ull &&
                         !globalClearChanged &&
-                        !anySigCleared &&
-                        (!retryFailedSlots || heap->mirrorRoArmedFailCount_ == 0ull) &&
-                        (!allowDeferredUmaTex || deferredBudgetHit || heap->mirrorRoArmedDefCount_ == 0ull);
+                        roBlockCount <= 1024u;
                     if (canUseUnarmedFastList) {
-                        mirrorPagesScannedLocal += heap->mirrorRoArmedCount_ * 16ull;
-                        mirrorPagesSkippedLocal += heap->mirrorRoArmedCount_ * 16ull;
+                        if (mirrorProfOn) {
+                            cpuMirrorStats_.xrayMirrorScanFast.fetch_add(1ull, std::memory_order_relaxed);
+                        }
+                        uint64_t visitedArmedBits[16]{};
+                        uint64_t unarmedForceDirtyBits[16]{};
+                        uint64_t visitedArmedCount = 0ull;
+                        const auto markArmedVisited = [&](UINT bi) noexcept -> bool {
+                            const UINT w = bi >> 6u;
+                            const uint64_t m = uint64_t{1} << (bi & 63u);
+                            if ((visitedArmedBits[w] & m) != 0ull) return false;
+                            visitedArmedBits[w] |= m;
+                            ++visitedArmedCount;
+                            return true;
+                        };
+                        if (anySigCleared && forceDirtyBits != nullptr) {
+                            const UINT words = (std::min)(forceDirtyWords, 16u);
+                            for (UINT bw = 0u; roScanOk && bw < words; ++bw) {
+                                uint64_t bits = forceDirtyBits[bw].exchange(0ull, std::memory_order_acq_rel);
+                                while (roScanOk && bits != 0ull) {
+                                    const UINT bi = (bw << 6u) + static_cast<UINT>(std::countr_zero(bits));
+                                    bits &= bits - 1ull;
+                                    if (bi >= roBlockCount) continue;
+                                    auto& blk = heap->mirrorRoBlocks_[bi];
+                                    if (blk.armed == 0u) {
+                                        unarmedForceDirtyBits[bw] |= (uint64_t{1} << (bi & 63u));
+                                        continue;
+                                    }
+                                    if (!markArmedVisited(bi)) continue;
+                                    if (mirrorProfOn) {
+                                        cpuMirrorStats_.xrayMirrorScanForceDirtyBlocks.fetch_add(1ull, std::memory_order_relaxed);
+                                    }
+                                    const UINT blkFirst4k = (roFirstSlot >> 7u) + (bi << 4u);
+                                    bool blkHasFail = false;
+                                    bool blkHasDef = false;
+                                    for (UINT sp = 0u; sp < 16u; ++sp) {
+                                        bool pMut = false, pClean = false, pFail = false, pDef = false;
+                                        if (!scanSingleAlignedPage4k(
+                                                blkFirst4k + sp, true, pMut, pClean, pFail, pDef)) {
+                                            roScanOk = false;
+                                            break;
+                                        }
+                                        blkHasFail |= pFail;
+                                        blkHasDef |= pDef;
+                                    }
+                                    const uint8_t newFail = blkHasFail ? 1u : 0u;
+                                    const uint8_t newDef = blkHasDef ? 1u : 0u;
+                                    if (blk.hasFailedSubPage != newFail || blk.hasDeferredSubPage != newDef) {
+                                        blk.hasFailedSubPage = newFail;
+                                        blk.hasDeferredSubPage = newDef;
+                                        anyArmedTagChanged = true;
+                                    }
+                                }
+                                if (!roScanOk && bits != 0ull) {
+                                    forceDirtyBits[bw].fetch_or(bits, std::memory_order_acq_rel);
+                                }
+                            }
+                        }
+                        const auto visitTaggedArmedBlock = [&](UINT bi) noexcept {
+                            if (!roScanOk || bi >= roBlockCount) return;
+                            auto& blk = heap->mirrorRoBlocks_[bi];
+                            if (blk.armed == 0u) return;
+                            const bool needRetry = retryFailedSlots && (blk.hasFailedSubPage != 0u);
+                            const bool needDef =
+                                allowDeferredUmaTex && !deferredBudgetHit && (blk.hasDeferredSubPage != 0u);
+                            if (!needRetry && !needDef) return;
+                            if (!markArmedVisited(bi)) return;
+                            const UINT blkFirst4k = (roFirstSlot >> 7u) + (bi << 4u);
+                            const uint64_t wantTag =
+                                (needRetry ? 1ull : 0ull) | (needDef ? 2ull : 0ull);
+                            bool blkHasFail = false;
+                            bool blkHasDef = false;
+                            for (UINT sp = 0u; sp < 16u; ++sp) {
+                                const UINT pIdx = blkFirst4k + sp;
+                                const uint64_t prev1 =
+                                    rollingHashes[size_t{pIdx} * 2u + 1u].load(std::memory_order_acquire);
+                                const uint64_t tag = prev1 & 3ull;
+                                if ((tag & wantTag) == 0ull) {
+                                    ++mirrorPagesScannedLocal;
+                                    ++mirrorPagesSkippedLocal;
+                                    blkHasFail |= ((tag & 1ull) != 0ull);
+                                    blkHasDef |= ((tag & 2ull) != 0ull);
+                                    continue;
+                                }
+                                bool pMut = false, pClean = false, pFail = false, pDef = false;
+                                if (!scanSingleAlignedPage4k(pIdx, false, pMut, pClean, pFail, pDef)) {
+                                    roScanOk = false;
+                                    break;
+                                }
+                                blkHasFail |= pFail;
+                                blkHasDef |= pDef;
+                            }
+                            const uint8_t newFail = blkHasFail ? 1u : 0u;
+                            const uint8_t newDef = blkHasDef ? 1u : 0u;
+                            if (blk.hasFailedSubPage != newFail || blk.hasDeferredSubPage != newDef) {
+                                blk.hasFailedSubPage = newFail;
+                                blk.hasDeferredSubPage = newDef;
+                                anyArmedTagChanged = true;
+                            }
+                        };
+                        if (roScanOk && retryFailedSlots && !heap->mirrorRoArmedFailIndices_.empty()) {
+                            for (UINT bi : heap->mirrorRoArmedFailIndices_) {
+                                visitTaggedArmedBlock(bi);
+                                if (!roScanOk) break;
+                            }
+                        }
+                        if (roScanOk && allowDeferredUmaTex && !deferredBudgetHit &&
+                            !heap->mirrorRoArmedDefIndices_.empty()) {
+                            for (UINT bi : heap->mirrorRoArmedDefIndices_) {
+                                visitTaggedArmedBlock(bi);
+                                if (!roScanOk) break;
+                            }
+                        }
+                        const uint64_t skippedArmed = (heap->mirrorRoArmedCount_ > visitedArmedCount)
+                            ? (heap->mirrorRoArmedCount_ - visitedArmedCount)
+                            : 0ull;
+                        mirrorPagesScannedLocal += skippedArmed * 16ull;
+                        mirrorPagesSkippedLocal += skippedArmed * 16ull;
                         if (mirrorProfOn) {
                             mirrorRoBlocksVisitedLocal += heap->mirrorRoArmedCount_;
-                            mirrorRoBlocksSkippedLocal += heap->mirrorRoArmedCount_;
+                            mirrorRoBlocksSkippedLocal += skippedArmed;
                         }
+                        struct MirrorBackedOffSkipCache {
+                            enum : size_t { kSlots = 256u, kMask = kSlots - 1u };
+                            struct Slot { uint64_t page64k = 0ull; uint64_t untilTick = 0ull; };
+                            std::array<Slot, kSlots> slots{};
+                            bool IsSkipped(uint64_t page64k, uint64_t nowTick) const noexcept {
+                                const auto& s = slots[static_cast<size_t>(((page64k >> 16u) * 0x9E3779B97F4A7C15ull) >> 56u) & kMask];
+                                return s.page64k == page64k && nowTick < s.untilTick;
+                            }
+                            void MarkSkipped(uint64_t page64k, uint64_t untilTick) noexcept {
+                                auto& s = slots[static_cast<size_t>(((page64k >> 16u) * 0x9E3779B97F4A7C15ull) >> 56u) & kMask];
+                                s.page64k = page64k;
+                                s.untilTick = untilTick;
+                            }
+                        };
+                        static thread_local MirrorBackedOffSkipCache tlsMirrorBackedOffSkip{};
+                        const uint64_t mirrorArmNowTick = heap->mirrorRoUnarmedIndices_.empty() ? 0ull : ::GetTickCount64();
                         for (UINT bi : heap->mirrorRoUnarmedIndices_) {
                             if (!roScanOk) break;
                             if (bi >= roBlockCount) continue;
                             auto& blk = heap->mirrorRoBlocks_[bi];
                             if (blk.armed != 0u) continue;
+                            const bool blkForceDirty =
+                                ((unarmedForceDirtyBits[bi >> 6u] & (uint64_t{1} << (bi & 63u))) != 0ull);
                             const UINT blkFirst4k = (roFirstSlot >> 7u) + (bi << 4u);
                             if (mirrorProfOn) ++mirrorRoBlocksVisitedLocal;
                             bool blkMutated = false;
                             bool blkAllClean = true;
                             bool blkHasFail = false;
                             bool blkHasDef = false;
-                            for (UINT sp = 0u; sp < 16u; ++sp) {
-                                bool pMut = false, pClean = false, pFail = false, pDef = false;
-                                if (!scanSingleAlignedPage4k(
-                                        blkFirst4k + sp, false, pMut, pClean, pFail, pDef)) {
-                                    roScanOk = false;
-                                    blkAllClean = false;
-                                    break;
+#if defined(_M_X64) || defined(__x86_64__)
+                            if (s_mirrorHasAvx2 && !blkForceDirty) {
+                                // Hash all 16 x 4 KiB sub-pages in a single AVX2 region (one vzeroupper per 64 KiB block!).
+                                uint64_t h0s[16]{};
+                                uint64_t h1s[16]{};
+                                const uint8_t* const blkPtr = basePtr + SIZE_T{blkFirst4k} * 4096u;
+                                for (UINT sp = 0u; sp < 16u; ++sp) {
+                                    hashRollingPage4kAvx2Body(blkPtr + SIZE_T{sp} * 4096u, blkFirst4k + sp, h0s[sp], h1s[sp]);
                                 }
-                                blkMutated |= pMut;
-                                blkAllClean &= pClean;
-                                blkHasFail |= pFail;
-                                blkHasDef |= pDef;
+                                _mm256_zeroupper();
+                                for (UINT sp = 0u; sp < 16u; ++sp) {
+                                    const UINT pIdx = blkFirst4k + sp;
+                                    ++mirrorPagesScannedLocal;
+                                    const uint64_t prev0 = rollingHashes[size_t{pIdx} * 2u + 0u].load(std::memory_order_acquire);
+                                    const uint64_t prev1 = rollingHashes[size_t{pIdx} * 2u + 1u].load(std::memory_order_acquire);
+                                    const bool hashMatched = (prev0 == h0s[sp] && (prev1 & ~3ull) == h1s[sp]);
+                                    if (hashMatched) {
+                                        const uint64_t tag = prev1 & 3ull;
+                                        const bool needRetryFail = retryFailedSlots && ((tag & 1ull) != 0ull);
+                                        const bool needDefTex = allowDeferredUmaTex && !deferredBudgetHit && ((tag & 2ull) != 0ull);
+                                        if (!needRetryFail && !needDefTex) {
+                                            ++mirrorPagesSkippedLocal;
+                                            blkHasFail |= ((tag & 1ull) != 0ull);
+                                            blkHasDef |= ((tag & 2ull) != 0ull);
+                                            continue;
+                                        }
+                                    } else {
+                                        blkMutated = true;
+                                    }
+                                    if (!processAlignedPageSlots(pIdx, h0s[sp], h1s[sp])) {
+                                        roScanOk = false;
+                                        blkAllClean = false;
+                                        blkHasFail = true;
+                                        break;
+                                    }
+                                    blkAllClean &= curPageClean;
+                                    blkHasFail |= curPageHasFailed;
+                                    blkHasDef |= curPageHasDeferredPend;
+                                }
+                            } else
+#endif
+                            {
+                                for (UINT sp = 0u; sp < 16u; ++sp) {
+                                    bool pMut = false, pClean = false, pFail = false, pDef = false;
+                                    if (!scanSingleAlignedPage4k(
+                                            blkFirst4k + sp, blkForceDirty, pMut, pClean, pFail, pDef)) {
+                                        roScanOk = false;
+                                        blkAllClean = false;
+                                        break;
+                                    }
+                                    blkMutated |= pMut;
+                                    blkAllClean &= pClean;
+                                    blkHasFail |= pFail;
+                                    blkHasDef |= pDef;
+                                }
                             }
                             blk.hasFailedSubPage = blkHasFail ? 1u : 0u;
                             blk.hasDeferredSubPage = blkHasDef ? 1u : 0u;
@@ -4124,12 +4682,22 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                                     ? uint8_t{2u}
                                     : static_cast<uint8_t>((std::min<uint32_t>)(
                                           8u, 4u << static_cast<uint32_t>((std::min<uint8_t>)(blk.faultBackoff - 1u, 1u))));
-                                if (blk.unarmable == 0u && blk.quietStreak >= reqQuiet) {
-                                    try { readyToArm.push_back(bi); } catch (...) {}
+                                const uint64_t blkPageVa = roFirstFullPage + (uint64_t{bi} << 16u);
+                                if (blk.unarmable == 0u && blk.quietStreak >= reqQuiet &&
+                                    !tlsMirrorBackedOffSkip.IsSkipped(blkPageVa, mirrorArmNowTick)) {
+                                    const auto pgSt = roGuard.QueryPageState(blkPageVa);
+                                    if (pgSt.backedOff && !pgSt.backoffCooldownElapsed) {
+                                        tlsMirrorBackedOffSkip.MarkSkipped(blkPageVa, mirrorArmNowTick + 1000ull);
+                                    } else if (!pgSt.faultCooldownActive) {
+                                        try { readyToArm.push_back(bi); } catch (...) {}
+                                    }
                                 }
                             }
                         }
                     } else {
+                        if (mirrorProfOn) {
+                            cpuMirrorStats_.xrayMirrorScanFull.fetch_add(1ull, std::memory_order_relaxed);
+                        }
                     for (UINT step = 0u; roScanOk && step < roBlockCount; ++step) {
                         const UINT bi = (startBlock + step) % roBlockCount;
                         auto& blk = heap->mirrorRoBlocks_[bi];
@@ -4476,41 +5044,7 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                     }
 
                     if (anyArmStateChanged || anyArmedTagChanged || !heap->mirrorRoSummaryValid_) {
-                        uint64_t armedCnt = 0ull;
-                        uint64_t armedFailCnt = 0ull;
-                        uint64_t armedDefCnt = 0ull;
-                        uint64_t minPrim = UINT64_MAX, maxPrim = 0ull;
-                        uint64_t minPeer = UINT64_MAX, maxPeer = 0ull;
-                        heap->mirrorRoUnarmedIndices_.clear();
-                        bool summaryOk = true;
-                        for (UINT bi = 0u; bi < static_cast<UINT>(heap->mirrorRoBlocks_.size()); ++bi) {
-                            const auto& blk = heap->mirrorRoBlocks_[bi];
-                            if (blk.armed == 0u) {
-                                try {
-                                    heap->mirrorRoUnarmedIndices_.push_back(bi);
-                                } catch (...) {
-                                    summaryOk = false;
-                                }
-                                continue;
-                            }
-                            ++armedCnt;
-                            if (blk.hasFailedSubPage != 0u) ++armedFailCnt;
-                            if (blk.hasDeferredSubPage != 0u) ++armedDefCnt;
-                            if (blk.primaryPage < minPrim) minPrim = blk.primaryPage;
-                            if (blk.primaryPage > maxPrim) maxPrim = blk.primaryPage;
-                            if (blk.peerPage >= 0x10000ull) {
-                                if (blk.peerPage < minPeer) minPeer = blk.peerPage;
-                                if (blk.peerPage > maxPeer) maxPeer = blk.peerPage;
-                            }
-                        }
-                        heap->mirrorRoArmedCount_ = armedCnt;
-                        heap->mirrorRoArmedFailCount_ = armedFailCnt;
-                        heap->mirrorRoArmedDefCount_ = armedDefCnt;
-                        heap->mirrorRoSummaryValid_ = summaryOk;
-                        heap->mirrorRoFirstArmedPage_ = (armedCnt != 0ull && maxPrim != 0ull) ? minPrim : 0ull;
-                        heap->mirrorRoLastArmedPage_ = (armedCnt != 0ull && maxPrim != 0ull) ? maxPrim : 0ull;
-                        heap->mirrorRoPeerFirstPage_ = (armedCnt != 0ull && maxPeer != 0ull) ? minPeer : 0ull;
-                        heap->mirrorRoPeerLastPage_ = (armedCnt != 0ull && maxPeer != 0ull) ? maxPeer : 0ull;
+                        rebuildMirrorRoSummary();
                     }
                     if (roScanOk) {
                         heap->mirrorRoLastFaultSeq_ = (std::max)(preLoopFaultSeq, obsFaultSeq);

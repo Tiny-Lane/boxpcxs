@@ -1152,12 +1152,31 @@ int main()
             const auto stVeh = roGuard12a.QueryPageState(pg1);
             CHECK(!stVeh.armed && stVeh.lastVehFaultEpoch > ep1Arm);
             roGuard12a.DisarmRange(pg0, 2u * 65536ull);
-            CHECK(VirtualFree(roMem, 0, MEM_RELEASE));
-            // Phase 20: verify restored 15s backed-off cooldown and 4-fault hot-page cap.
+            // Phase 22: verify flat 15s backed-off cooldown, 4-fault cap, and exact fault page collection.
             CHECK(pc_compat::ScarlettReadOnlyPageGuard::kBackedOffReArmCooldownMs == 15000ull);
             CHECK(pc_compat::ScarlettReadOnlyPageGuard::kMaxFaultsBeforeBackoff == 4u);
+            // Allocate roCol BEFORE freeing roMem so Windows cannot recycle roMem's backed-off VA.
+            void* roCol = VirtualAlloc(nullptr, 2u * 65536u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            CHECK(VirtualFree(roMem, 0, MEM_RELEASE));
+            CHECK(roCol != nullptr);
+            const uint64_t cp0 = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(roCol));
+            const uint64_t cp1 = cp0 + 65536ull;
+            uint64_t epC0 = 0ull, epC1 = 0ull;
+            CHECK(roGuard12a.TryArmPage(cp0, 0ull, pc_compat::ScarlettReadOnlyPageGuard::kUnknownPfnSlot, epC0));
+            CHECK(roGuard12a.TryArmPage(cp1, 0ull, pc_compat::ScarlettReadOnlyPageGuard::kUnknownPfnSlot, epC1));
+            const uint64_t seqBefore = roGuard12a.CurrentFaultLogSeq();
+            *static_cast<volatile uint32_t*>(reinterpret_cast<void*>(static_cast<uintptr_t>(cp1))) = 0xCAFEBABEu;
+            uint64_t fPages[8]{};
+            size_t fCount = 0u;
+            uint64_t obsSeq = 0ull;
+            CHECK(roGuard12a.CollectFaultPagesOverlapRangesSince(
+                seqBefore, cp0, cp1, 0ull, 0ull, fPages, fCount, &obsSeq));
+            CHECK(fCount == 1u && fPages[0] == cp1 && obsSeq > seqBefore);
+            CHECK(roGuard12a.QueryPageState(cp0).armed && !roGuard12a.QueryPageState(cp1).armed);
+            roGuard12a.DisarmRange(cp0, 2u * 65536ull);
+            CHECK(VirtualFree(roCol, 0, MEM_RELEASE));
         }
-        std::puts("PASS: Phase 7A/12A UmaPageEpochRadix 47-bit VA, quiescent epochs, RO lastVehFaultEpoch & 2nd-disarm backoff");
+        std::puts("PASS: Phase 7A/12A/22 UmaPageEpochRadix 47-bit VA, quiescent epochs, flat 15s RO backoff & exact fault collection");
     }
     return 0;
 }

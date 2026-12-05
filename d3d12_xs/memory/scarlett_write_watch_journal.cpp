@@ -3918,4 +3918,74 @@ bool ScarlettReadOnlyPageGuard::HasFaultOverlapRangesSince(
     return false;
 }
 
+bool ScarlettReadOnlyPageGuard::CollectFaultPagesOverlapRangesSince(
+    uint64_t sinceSeq,
+    uint64_t firstPage64k,
+    uint64_t lastPage64k,
+    uint64_t altFirstPage64k,
+    uint64_t altLastPage64k,
+    std::span<uint64_t> outFaultPages,
+    size_t& outFaultCount,
+    uint64_t* outObservedSeq) const noexcept {
+    outFaultCount = 0u;
+    if (outObservedSeq) {
+        *outObservedSeq = sinceSeq;
+    }
+    const uint64_t cur = faultLogWriteCursor_.value.load(std::memory_order_acquire);
+    if (cur <= sinceSeq) {
+        if (outObservedSeq) {
+            *outObservedSeq = sinceSeq;
+        }
+        return true;
+    }
+    if (firstPage64k > lastPage64k) {
+        return false;
+    }
+    if ((cur - sinceSeq) > (kFaultLogSize - kFaultLogSafetyMargin)) {
+        return false;
+    }
+    const bool hasAlt = (altFirstPage64k != 0ull && altFirstPage64k <= altLastPage64k);
+    size_t count = 0u;
+    for (uint64_t t = sinceSeq + 1ull; t <= cur; ++t) {
+        const uint64_t packed =
+            faultLog_[static_cast<size_t>(t & (kFaultLogSize - 1u))].packed.load(
+                std::memory_order_acquire);
+        const uint64_t expectedTag = EncodeFaultLogTag(t);
+        const uint64_t slotTag = packed >> kFaultLogPageBits;
+        const uint64_t pageIdx = packed & kFaultLogPageMask;
+        if (slotTag != expectedTag || pageIdx == 0ull) {
+            return false;
+        }
+        const uint64_t p0 = pageIdx << 16u;
+        const bool inMain = (p0 >= firstPage64k && p0 <= lastPage64k);
+        const bool inAlt = hasAlt && (p0 >= altFirstPage64k && p0 <= altLastPage64k);
+        if (!inMain && !inAlt) {
+            continue;
+        }
+        bool dup = false;
+        for (size_t i = 0u; i < count; ++i) {
+            if (outFaultPages[i] == p0) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) {
+            continue;
+        }
+        if (count >= outFaultPages.size()) {
+            return false;
+        }
+        outFaultPages[count++] = p0;
+    }
+    const uint64_t afterCur = faultLogWriteCursor_.value.load(std::memory_order_acquire);
+    if ((afterCur - sinceSeq) > (kFaultLogSize - kFaultLogSafetyMargin)) {
+        return false;
+    }
+    outFaultCount = count;
+    if (outObservedSeq) {
+        *outObservedSeq = cur;
+    }
+    return true;
+}
+
 } // namespace pc_compat

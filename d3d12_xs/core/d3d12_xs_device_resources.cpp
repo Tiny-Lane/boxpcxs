@@ -857,12 +857,14 @@ bool TryPeekRegisteredWithAlias(
     outLookupAddr = titleAddr;
     if (outAliasedAddr) *outAliasedAddr = 0ull;
 
-    // Lock-free per-thread POD cache for buffer peeks keyed on (reg, bufMutEpoch, titleAddr).
-    // Caches misses and already-materialized native buffer hits (never lazy !hasNative proxies
-    // whose native status can change without bumping BufferMutationEpoch).
+    // Lock-free per-thread 4-way set-associative POD cache for buffer peeks keyed on
+    // (reg, bufMutEpoch, titleAddr). Caches misses and already-materialized native buffer
+    // hits (never lazy !hasNative proxies whose native status can change without bumping
+    // BufferMutationEpoch).
     if (dim == D3D12_RESOURCE_DIMENSION_BUFFER) {
-        constexpr size_t kBufPeekSlots = 4096u;
-        constexpr size_t kBufPeekMask = kBufPeekSlots - 1u;
+        constexpr size_t kBufPeekSets = 1024u;
+        constexpr size_t kBufPeekWays = 4u;
+        constexpr size_t kBufPeekSetMask = kBufPeekSets - 1u;
         struct BufPeekSlot {
             const pc_compat::ScarlettResourceAddressRegistry* reg = nullptr;
             uint64_t bufMutEpoch = 0ull;
@@ -872,21 +874,27 @@ bool TryPeekRegisteredWithAlias(
             pc_compat::ScarlettResourceAddressRegistry::SpanMetadata meta{};
             bool hit = false;
         };
-        static thread_local std::unique_ptr<std::array<BufPeekSlot, kBufPeekSlots>> s_tlsBufPeek;
+        struct BufPeekSet {
+            std::array<BufPeekSlot, kBufPeekWays> ways{};
+            uint8_t nextVictim = 0u;
+        };
+        static thread_local std::unique_ptr<std::array<BufPeekSet, kBufPeekSets>> s_tlsBufPeek;
         const uint64_t curBufEpoch = reg.BufferMutationEpoch();
         uint64_t h = titleAddr ^ (titleAddr >> 17u);
         h *= 0xBF58476D1CE4E5B9ull;
         h ^= h >> 31u;
-        const size_t idx = static_cast<size_t>(h) & kBufPeekMask;
+        const size_t setIdx = static_cast<size_t>(h) & kBufPeekSetMask;
         if (s_tlsBufPeek) {
-            const auto& slot = (*s_tlsBufPeek)[idx];
-            if (slot.reg == &reg && slot.bufMutEpoch == curBufEpoch && slot.titleAddr == titleAddr) {
-                outLookupAddr = slot.lookupAddr;
-                if (outAliasedAddr) *outAliasedAddr = slot.aliasedAddr;
-                if (slot.hit) {
-                    outMeta = slot.meta;
+            const auto& set = (*s_tlsBufPeek)[setIdx];
+            for (const auto& slot : set.ways) {
+                if (slot.reg == &reg && slot.bufMutEpoch == curBufEpoch && slot.titleAddr == titleAddr) {
+                    outLookupAddr = slot.lookupAddr;
+                    if (outAliasedAddr) *outAliasedAddr = slot.aliasedAddr;
+                    if (slot.hit) {
+                        outMeta = slot.meta;
+                    }
+                    return slot.hit;
                 }
-                return slot.hit;
             }
         }
 
@@ -904,10 +912,23 @@ bool TryPeekRegisteredWithAlias(
             (outMeta.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && outMeta.hasNative);
         if (canCache) {
             if (!s_tlsBufPeek) {
-                s_tlsBufPeek.reset(new (std::nothrow) std::array<BufPeekSlot, kBufPeekSlots>{});
+                s_tlsBufPeek.reset(new (std::nothrow) std::array<BufPeekSet, kBufPeekSets>{});
             }
             if (s_tlsBufPeek) {
-                auto& dst = (*s_tlsBufPeek)[idx];
+                auto& set = (*s_tlsBufPeek)[setIdx];
+                size_t dstWay = kBufPeekWays;
+                for (size_t w = 0u; w < kBufPeekWays; ++w) {
+                    const auto& slot = set.ways[w];
+                    if (slot.reg != &reg || slot.bufMutEpoch != curBufEpoch || slot.titleAddr == titleAddr) {
+                        dstWay = w;
+                        break;
+                    }
+                }
+                if (dstWay == kBufPeekWays) {
+                    dstWay = set.nextVictim & (kBufPeekWays - 1u);
+                    set.nextVictim = static_cast<uint8_t>((set.nextVictim + 1u) & (kBufPeekWays - 1u));
+                }
+                auto& dst = set.ways[dstWay];
                 dst.reg = &reg;
                 dst.bufMutEpoch = curBufEpoch;
                 dst.titleAddr = titleAddr;
@@ -1063,6 +1084,9 @@ bool TryDecodeUnalignedGpuStructuredBufferSrv(
           (isRaw && (peekTotalStart & 15ull) != 0ull))) {
         return false;
     }
+    if (isTyped && (!self->desktop || !SupportsTypedBufferSrvFormat(*self->desktop.Get(), viewFmt))) {
+        return false;
+    }
     pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry resolved{};
     pc_compat::ScarlettResourceAddressRegistry::ResolveOptions opts{};
     opts.preferredDimension = D3D12_RESOURCE_DIMENSION_BUFFER;
@@ -1207,6 +1231,77 @@ bool TryDecodeUnalignedGpuStructuredBufferSrv(
     return finishSrv(std::move(resolved.native), rawDesc, encodedStride);
 }
 
+struct PendDecGapXrayCounters {
+    std::atomic<UINT64> unalMissCnt{0ull}, unalMissTicks{0ull};
+    std::atomic<UINT64> rawCallCnt{0ull}, rawCallTicks{0ull};
+    std::atomic<UINT64> postAcqCnt{0ull}, postAcqTicks{0ull};
+    std::atomic<UINT64> postShdCnt{0ull}, postShdHitCnt{0ull}, postShdDefCnt{0ull}, postShdCpuCnt{0ull}, postShdTicks{0ull};
+    std::atomic<ULONGLONG> lastFlushMs{0ull};
+};
+
+PendDecGapXrayCounters& GetPendDecGapXray() noexcept
+{
+    static auto* s_inst = new PendDecGapXrayCounters();
+    return *s_inst;
+}
+
+void FlushPendDecGapXrayIfDue(const pc_compat::ScarlettDescriptorBridge* descriptors) noexcept
+{
+    if (!pc_compat::PhaseProfileEnabled()) return;
+    auto& g = GetPendDecGapXray();
+    const ULONGLONG nowMs = ::GetTickCount64();
+    ULONGLONG prevMs = g.lastFlushMs.load(std::memory_order_relaxed);
+    if (prevMs != 0ull && nowMs < prevMs + 2000ull) return;
+    if (!g.lastFlushMs.compare_exchange_strong(prevMs, nowMs, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+        return;
+    }
+    wchar_t path[MAX_PATH + 32]{};
+    constexpr wchar_t kSuffix[] = L".pend_dec_gap.txt";
+    constexpr DWORD kCap = static_cast<DWORD>(std::size(path) - std::size(kSuffix));
+    const DWORD len = ::GetEnvironmentVariableW(L"PC_COMPAT_TELEMETRY_FILE", path, kCap);
+    if (len == 0u || len >= kCap) return;
+    static const double kInvFreqMs = []() noexcept -> double {
+        LARGE_INTEGER f{};
+        ::QueryPerformanceFrequency(&f);
+        return (f.QuadPart > 0LL) ? (1000.0 / static_cast<double>(f.QuadPart)) : 0.0;
+    }();
+    const auto ms = [&](const std::atomic<UINT64>& c) noexcept -> double {
+        return static_cast<double>(c.load(std::memory_order_relaxed)) * kInvFreqMs;
+    };
+    const auto cnt = [&](const std::atomic<UINT64>& c) noexcept -> unsigned long long {
+        return static_cast<unsigned long long>(c.load(std::memory_order_relaxed));
+    };
+    const pc_compat::memory::UnalignedRawShadowCache::PoolStats ps = descriptors
+        ? descriptors->SnapshotUnalignedRawShadowStats()
+        : pc_compat::memory::UnalignedRawShadowCache::PoolStats{};
+    char buf[640]{};
+    const int n = std::snprintf(buf, sizeof(buf),
+        "[pc_compat][pend_dec_gap] unalMiss=%.2fms/%llu rawCall=%.2fms/%llu "
+        "postAcq=%.2fms/%llu postShd=%.2fms/%llu(hit=%llu def=%llu cpu=%llu) "
+        "shdPool(h=%llu r=%llu p=%llu c=%llu ef=%llu maxK=%llu)\n",
+        ms(g.unalMissTicks), cnt(g.unalMissCnt),
+        ms(g.rawCallTicks), cnt(g.rawCallCnt),
+        ms(g.postAcqTicks), cnt(g.postAcqCnt),
+        ms(g.postShdTicks), cnt(g.postShdCnt), cnt(g.postShdHitCnt),
+        cnt(g.postShdDefCnt), cnt(g.postShdCpuCnt),
+        static_cast<unsigned long long>(ps.hits),
+        static_cast<unsigned long long>(ps.recycled),
+        static_cast<unsigned long long>(ps.placed),
+        static_cast<unsigned long long>(ps.committed),
+        static_cast<unsigned long long>(ps.evictFails),
+        static_cast<unsigned long long>(ps.maxSpanBytes >> 10u));
+    if (n <= 0) return;
+    std::memcpy(path + len, kSuffix, sizeof(kSuffix));
+    HANDLE file = ::CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file != INVALID_HANDLE_VALUE) {
+        DWORD written = 0u;
+        const DWORD wlen = static_cast<DWORD>((std::min)(static_cast<size_t>(n), sizeof(buf) - 1u));
+        ::WriteFile(file, buf, wlen, &written, nullptr);
+        ::CloseHandle(file);
+    }
+}
+
 bool DecodePendingRawSrvSnapshot(
     ScarlettDevice* self,
     const pc_compat::ScarlettDescriptorBridge::PendingRawWriteRequest& req,
@@ -1219,6 +1314,7 @@ bool DecodePendingRawSrvSnapshot(
     }
     auto& xray = pc_compat::srv_backing::GetPendDecXrayCounters();
     const bool xrayOn = xray.enabled.load(std::memory_order_relaxed);
+    auto& gapXray = GetPendDecGapXray();
     pc_compat::srv_backing::BufferPrePeekHint prePeekHint{};
     const INT64 tUnalign0 = xrayOn ? pc_compat::srv_backing::QueryPendDecQpcNow() : 0LL;
     if (TryDecodeUnalignedGpuStructuredBufferSrv(self, req, outResult, &prePeekHint)) {
@@ -1228,6 +1324,11 @@ bool DecodePendingRawSrvSnapshot(
             if (dt > 0LL) xray.unalignTicks.fetch_add(static_cast<UINT64>(dt), std::memory_order_relaxed);
         }
         return true;
+    }
+    if (xrayOn) {
+        const INT64 dt = pc_compat::srv_backing::QueryPendDecQpcNow() - tUnalign0;
+        gapXray.unalMissCnt.fetch_add(1ull, std::memory_order_relaxed);
+        if (dt > 0LL) gapXray.unalMissTicks.fetch_add(static_cast<UINT64>(dt), std::memory_order_relaxed);
     }
     bool decodedFromRegistry = false;
     bool resourceIsNativeUnwrapped = false;
@@ -1239,6 +1340,7 @@ bool DecodePendingRawSrvSnapshot(
     pc_compat::ScarlettSrvBackingResolver::DecodedBufferMeta bufMeta{};
     pc_compat::ScarlettSrvBackingResolver::DeferredUmaTextureDesc deferredTex{};
     HRESULT hr = E_FAIL;
+    const INT64 tRawCall0 = xrayOn ? pc_compat::srv_backing::QueryPendDecQpcNow() : 0LL;
     {
         pc_compat::srv_backing::ScopedBufferPrePeekHint hintGuard(prePeekHint);
         hr = pc_compat::srv_backing::DecodeWithTrustedOption(
@@ -1248,6 +1350,11 @@ bool DecodePendingRawSrvSnapshot(
             decodedView, &bufMeta, &deferredTex,
             /*trustedLocalBuffer=*/true,
             /*allowUmaBufferSlab=*/true);
+    }
+    if (xrayOn) {
+        const INT64 dt = pc_compat::srv_backing::QueryPendDecQpcNow() - tRawCall0;
+        gapXray.rawCallCnt.fetch_add(1ull, std::memory_order_relaxed);
+        if (dt > 0LL) gapXray.rawCallTicks.fetch_add(static_cast<UINT64>(dt), std::memory_order_relaxed);
     }
     if (hr != S_OK) {
         return false;
@@ -1261,6 +1368,7 @@ bool DecodePendingRawSrvSnapshot(
     if (!decodedView.resource && decodedView.useDefaultDesc) {
         return false;
     }
+    const INT64 tPostAcq0 = xrayOn ? pc_compat::srv_backing::QueryPendDecQpcNow() : 0LL;
     ComPtr<ID3D12Resource> finalRes = std::move(decodedView.resource);
     D3D12_SHADER_RESOURCE_VIEW_DESC finalSrvDesc = decodedView.desc;
     bool useDefaultDesc = decodedView.useDefaultDesc;
@@ -1329,6 +1437,11 @@ bool DecodePendingRawSrvSnapshot(
             recordSrvRecon();
         }
     }
+    if (xrayOn) {
+        const INT64 dt = pc_compat::srv_backing::QueryPendDecQpcNow() - tPostAcq0;
+        gapXray.postAcqCnt.fetch_add(1ull, std::memory_order_relaxed);
+        if (dt > 0LL) gapXray.postAcqTicks.fetch_add(static_cast<UINT64>(dt), std::memory_order_relaxed);
+    }
     outResult.ok = true;
     outResult.isNull = (finalRes == nullptr);
     outResult.useDefaultDesc = useDefaultDesc;
@@ -1350,76 +1463,107 @@ bool DecodePendingRawSrvSnapshot(
                 }
             }
         }
+        DXGI_FORMAT strideFmt = outResult.srvDesc.Format;
+        if ((strideFmt == DXGI_FORMAT_UNKNOWN || strideFmt == DXGI_FORMAT_R32_TYPELESS) && req.viewLen >= 4u) {
+            const DXGI_FORMAT rawOrigFmt = static_cast<DXGI_FORMAT>(
+                pc_compat::srv_backing::ReadU32(reinterpret_cast<const std::byte*>(req.viewBytes), 0x00u));
+            const DXGI_FORMAT translatedOrigFmt = pc_compat::TranslateScarlettFormatToDesktop(
+                rawOrigFmt, pc_compat::ScarlettFormatUse::ShaderResource);
+            if (translatedOrigFmt != DXGI_FORMAT_UNKNOWN && translatedOrigFmt != DXGI_FORMAT_R32_TYPELESS) {
+                strideFmt = translatedOrigFmt;
+            }
+        }
         outResult.encodedStride = (bufMeta.stride > 0u)
             ? pc_compat::ScarlettDescriptorBridge::EncodeBufferStride(
-                  DXGI_FORMAT_UNKNOWN, bufMeta.stride, false)
+                  strideFmt, bufMeta.stride, false)
             : pc_compat::ScarlettDescriptorBridge::EncodeBufferStride(
-                  outResult.srvDesc.Format,
+                  strideFmt,
                   outResult.srvDesc.Buffer.StructureByteStride,
                   (outResult.srvDesc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0u);
         if (outResult.resource != nullptr) {
-            if (!pc_compat::TryConvertStructuredBufferSrvToRaw(outResult.srvDesc)) {
-                UINT64 rawStartBytes = 0ull;
-                UINT64 rawSpanBytes = 0ull;
-                bool needsOffsetZeroShadow = false;
-                if (pc_compat::TryComputeRawBufferSrvRange(
-                        outResult.srvDesc, rawStartBytes, rawSpanBytes, needsOffsetZeroShadow) &&
-                    needsOffsetZeroShadow) {
-                    D3D12_HEAP_TYPE resHeapType = D3D12_HEAP_TYPE_DEFAULT;
-                    const bool gotResHeap = pc_compat::srv_backing::TryGetCachedBufferHeapType(
-                        outResult.resource.Get(),
-                        self->resourceRegistry ? self->resourceRegistry->BufferMutationEpoch() : 0ull,
-                        resHeapType);
-                    const bool isUploadHeap =
-                        gotResHeap &&
-                        (resHeapType == D3D12_HEAP_TYPE_UPLOAD ||
-                         resHeapType == D3D12_HEAP_TYPE_GPU_UPLOAD);
-                    const bool isReadbackHeap =
-                        gotResHeap && resHeapType == D3D12_HEAP_TYPE_READBACK;
-                    const UINT64 elemBytes = (bufMeta.stride > 0u)
-                        ? static_cast<UINT64>(bufMeta.stride)
-                        : (((bufMeta.flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0u) ? 4ull : 0ull);
-                    const UINT64 titleStartAddr = (bufMeta.titleAddr != 0ull && elemBytes != 0ull)
-                        ? (bufMeta.titleAddr + bufMeta.firstElement * elemBytes)
-                        : 0ull;
-                    const auto isGpuWrittenBufferLazy = [&]() noexcept -> bool {
-                        if (isUploadHeap || isReadbackHeap) return false;
-                        if (pc_compat::GpuWrittenResourceTracker::Instance().IsRangeWritten(
-                                outResult.resource.Get(), rawStartBytes, rawSpanBytes)) {
-                            return true;
-                        }
-                        if (self->resourceRegistry && bufMeta.titleAddr != 0ull) {
-                            pc_compat::ScarlettResourceAddressRegistry::SpanMetadata pm{};
-                            UINT64 unusedAddr = 0ull;
-                            if (TryPeekRegisteredWithAlias(*self->resourceRegistry, bufMeta.titleAddr,
-                                    D3D12_RESOURCE_DIMENSION_BUFFER, unusedAddr, pm)) {
-                                const D3D12_GPU_VIRTUAL_ADDRESS nativeGpuVa = outResult.resource->GetGPUVirtualAddress();
-                                return ((pm.scarlettDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0) ||
-                                       (nativeGpuVa != 0ull && pm.baseAddress == nativeGpuVa);
+            const bool isRawFlag = (outResult.srvDesc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0u;
+            const bool alreadyAlignedRaw = isRawFlag && ((outResult.srvDesc.Buffer.FirstElement & 3ull) == 0ull);
+            const bool isTypedBuf = !isRawFlag && outResult.srvDesc.Format != DXGI_FORMAT_UNKNOWN;
+            if (!alreadyAlignedRaw && !isTypedBuf) {
+                const INT64 tShd0 = xrayOn ? pc_compat::srv_backing::QueryPendDecQpcNow() : 0LL;
+                bool shdUsed = false;
+                bool shdDef = false;
+                bool shdCpu = false;
+                if (!pc_compat::TryConvertStructuredBufferSrvToRaw(outResult.srvDesc)) {
+                    UINT64 rawStartBytes = 0ull;
+                    UINT64 rawSpanBytes = 0ull;
+                    bool needsOffsetZeroShadow = false;
+                    if (pc_compat::TryComputeRawBufferSrvRange(
+                            outResult.srvDesc, rawStartBytes, rawSpanBytes, needsOffsetZeroShadow) &&
+                        needsOffsetZeroShadow) {
+                        D3D12_HEAP_TYPE resHeapType = D3D12_HEAP_TYPE_DEFAULT;
+                        const bool gotResHeap = pc_compat::srv_backing::TryGetCachedBufferHeapType(
+                            outResult.resource.Get(),
+                            self->resourceRegistry ? self->resourceRegistry->BufferMutationEpoch() : 0ull,
+                            resHeapType);
+                        const bool isUploadHeap =
+                            gotResHeap &&
+                            (resHeapType == D3D12_HEAP_TYPE_UPLOAD ||
+                             resHeapType == D3D12_HEAP_TYPE_GPU_UPLOAD);
+                        const bool isReadbackHeap =
+                            gotResHeap && resHeapType == D3D12_HEAP_TYPE_READBACK;
+                        const UINT64 elemBytes = (bufMeta.stride > 0u)
+                            ? static_cast<UINT64>(bufMeta.stride)
+                            : (((bufMeta.flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0u) ? 4ull : 0ull);
+                        const UINT64 titleStartAddr = (bufMeta.titleAddr != 0ull && elemBytes != 0ull)
+                            ? (bufMeta.titleAddr + bufMeta.firstElement * elemBytes)
+                            : 0ull;
+                        const auto isGpuWrittenBufferLazy = [&]() noexcept -> bool {
+                            if (isUploadHeap || isReadbackHeap) return false;
+                            if (pc_compat::GpuWrittenResourceTracker::Instance().IsRangeWritten(
+                                    outResult.resource.Get(), rawStartBytes, rawSpanBytes)) {
+                                return true;
                             }
+                            if (self->resourceRegistry && bufMeta.titleAddr != 0ull) {
+                                pc_compat::ScarlettResourceAddressRegistry::SpanMetadata pm{};
+                                UINT64 unusedAddr = 0ull;
+                                if (TryPeekRegisteredWithAlias(*self->resourceRegistry, bufMeta.titleAddr,
+                                        D3D12_RESOURCE_DIMENSION_BUFFER, unusedAddr, pm)) {
+                                    const D3D12_GPU_VIRTUAL_ADDRESS nativeGpuVa = outResult.resource->GetGPUVirtualAddress();
+                                    return ((pm.scarlettDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0) ||
+                                           (nativeGpuVa != 0ull && pm.baseAddress == nativeGpuVa);
+                                }
+                            }
+                            return false;
+                        };
+                        ComPtr<ID3D12Resource> shadowRes;
+                        // Always prefer a live GPU buffer-range shadow for any non-READBACK resource
+                        // (DEFAULT and UPLOAD/GPU_UPLOAD are both valid CopyBufferRegion sources in
+                        // RecordUavShadowSyncImpl) so later UMA refreshes, dynamic UPLOAD writes,
+                        // and GPU compute/copy writes stay coherent on every draw/dispatch.
+                        if (!isReadbackHeap && self->descriptors &&
+                            self->descriptors->AcquireUnalignedRawBufferShadow(
+                                outResult.resource.Get(), rawStartBytes, rawSpanBytes, false, shadowRes)) {
+                            outResult.uavShadow = pc_compat::ScarlettDescriptorBridge::BuildBufferRangeShadowEntry(
+                                shadowRes, outResult.resource.Get(), rawStartBytes, rawSpanBytes, true);
+                            translated_gfx_detail::NoteDirectBindlessShadowHeapMaterialized();
+                            outResult.resource = std::move(shadowRes);
+                            outResult.srvDesc = pc_compat::MakeOffsetZeroRawSrvDesc(
+                                rawSpanBytes, outResult.srvDesc.Shader4ComponentMapping);
+                            shdUsed = true;
+                            shdDef = true;
+                        } else if (!isGpuWrittenBufferLazy() && titleStartAddr != 0ull &&
+                                   StageUnalignedRawCpuUploadShadow(self, titleStartAddr, rawSpanBytes, shadowRes)) {
+                            outResult.resource = std::move(shadowRes);
+                            outResult.srvDesc = pc_compat::MakeOffsetZeroRawSrvDesc(
+                                rawSpanBytes, outResult.srvDesc.Shader4ComponentMapping);
+                            shdUsed = true;
+                            shdCpu = true;
                         }
-                        return false;
-                    };
-                    ComPtr<ID3D12Resource> shadowRes;
-                    // Always prefer a live GPU buffer-range shadow for any non-READBACK resource
-                    // (DEFAULT and UPLOAD/GPU_UPLOAD are both valid CopyBufferRegion sources in
-                    // RecordUavShadowSyncImpl) so later UMA refreshes, dynamic UPLOAD writes,
-                    // and GPU compute/copy writes stay coherent on every draw/dispatch.
-                    if (!isReadbackHeap && self->descriptors &&
-                        self->descriptors->AcquireUnalignedRawBufferShadow(
-                            outResult.resource.Get(), rawStartBytes, rawSpanBytes, false, shadowRes)) {
-                        outResult.uavShadow = pc_compat::ScarlettDescriptorBridge::BuildBufferRangeShadowEntry(
-                            shadowRes, outResult.resource.Get(), rawStartBytes, rawSpanBytes, true);
-                        translated_gfx_detail::NoteDirectBindlessShadowHeapMaterialized();
-                        outResult.resource = std::move(shadowRes);
-                        outResult.srvDesc = pc_compat::MakeOffsetZeroRawSrvDesc(
-                            rawSpanBytes, outResult.srvDesc.Shader4ComponentMapping);
-                    } else if (!isGpuWrittenBufferLazy() && titleStartAddr != 0ull &&
-                               StageUnalignedRawCpuUploadShadow(self, titleStartAddr, rawSpanBytes, shadowRes)) {
-                        outResult.resource = std::move(shadowRes);
-                        outResult.srvDesc = pc_compat::MakeOffsetZeroRawSrvDesc(
-                            rawSpanBytes, outResult.srvDesc.Shader4ComponentMapping);
                     }
+                }
+                if (xrayOn) {
+                    const INT64 dt = pc_compat::srv_backing::QueryPendDecQpcNow() - tShd0;
+                    gapXray.postShdCnt.fetch_add(1ull, std::memory_order_relaxed);
+                    if (shdUsed) gapXray.postShdHitCnt.fetch_add(1ull, std::memory_order_relaxed);
+                    if (shdDef) gapXray.postShdDefCnt.fetch_add(1ull, std::memory_order_relaxed);
+                    if (shdCpu) gapXray.postShdCpuCnt.fetch_add(1ull, std::memory_order_relaxed);
+                    if (dt > 0LL) gapXray.postShdTicks.fetch_add(static_cast<UINT64>(dt), std::memory_order_relaxed);
                 }
             }
         }
@@ -2105,6 +2249,7 @@ bool MaterializePendingRawDescriptorCallback(
             if (dt > 0LL) xray.srvTotalTicks.fetch_add(static_cast<UINT64>(dt), std::memory_order_relaxed);
         }
         pc_compat::srv_backing::FlushPendDecXrayFileIfDue();
+        FlushPendDecGapXrayIfDue(self ? self->descriptors.get() : nullptr);
     }
     return ok;
 }

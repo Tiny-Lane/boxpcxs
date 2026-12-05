@@ -319,6 +319,8 @@ void ScarlettDescriptorBridge::Heap::DisarmMirrorRoGuardLocked() const noexcept
     }
     mirrorRoBlocks_.clear();
     mirrorRoUnarmedIndices_.clear();
+    mirrorRoArmedFailIndices_.clear();
+    mirrorRoArmedDefIndices_.clear();
     mirrorRoArmedFailCount_ = 0ull;
     mirrorRoArmedDefCount_ = 0ull;
     mirrorRoSummaryValid_ = false;
@@ -355,6 +357,7 @@ void ScarlettDescriptorBridge::Heap::DisarmCbvRoGuardLocked() const noexcept
     cbvSlotCache_.clear();
     cbvUnarmedSlotIndices_.clear();
     cbvSlotCacheTopologyEpoch_ = 0ull;
+    cbvSlotCacheXmemGen_ = 0ull;
     cbvRoArmedCount_ = 0ull;
     cbvRoFirstArmedPage_ = 0ull;
     cbvRoLastArmedPage_ = 0ull;
@@ -823,7 +826,7 @@ void ScarlettDescriptorBridge::Heap::EnqueueDirectBufferRefreshSlot(UINT slot) c
 
 UINT ScarlettDescriptorBridge::EncodeBufferStride(DXGI_FORMAT format, UINT structuredStride, bool raw) noexcept
 {
-    if (structuredStride != 0u) return structuredStride & 0x3FFFFFFFu;
+    if (structuredStride != 0u) return (structuredStride & 0x3FFFFFFFu) | ClassifyIntegerDxgiFormat(format);
     if (raw) return 1u; // Raw ByteAddressBuffer views carry byte stride 1 with kind 0.
     return srv_backing::TypedBufferElementBytes(format) | ClassifyIntegerDxgiFormat(format);
 }
@@ -1505,8 +1508,15 @@ D3D12_SHADER_RESOURCE_VIEW_DESC ScarlettDescriptorBridge::MakeNullDeferredTexSrv
     D3D12_SHADER_RESOURCE_VIEW_DESC nullDesc{};
     nullDesc.Shader4ComponentMapping = d.shader4ComponentMapping
         ? d.shader4ComponentMapping : D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    // Preserve integer return type on NULL descriptors so Texture2D<uint/int> never samples float UNORM.
-    nullDesc.Format = (ClassifyIntegerDxgiFormat(d.viewFmt) != 0u) ? d.viewFmt : DXGI_FORMAT_R8G8B8A8_UNORM;
+    // Preserve integer return type on NULL descriptors so Texture2D<uint/int> never samples float UNORM,
+    // and preserve _SRGB on sRGB textures so linear mid-gray (0xBC -> 0.503) is sampled cleanly.
+    if (ClassifyIntegerDxgiFormat(d.viewFmt) != 0u) {
+        nullDesc.Format = d.viewFmt;
+    } else if (view_reconcile_detail::IsSrgbDxgiFormat(d.viewFmt)) {
+        nullDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    } else {
+        nullDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    }
     D3D12_SRV_DIMENSION dim = d.viewDim;
     if (dim == D3D12_SRV_DIMENSION_UNKNOWN) {
         if (d.expectedDim == D3D12_RESOURCE_DIMENSION_TEXTURE1D) {
@@ -1520,7 +1530,7 @@ D3D12_SHADER_RESOURCE_VIEW_DESC ScarlettDescriptorBridge::MakeNullDeferredTexSrv
     switch (dim) {
     case D3D12_SRV_DIMENSION_TEXTURE1D:        nullDesc.ViewDimension = dim; nullDesc.Texture1D = {0u, 1u, 0.0f}; break;
     case D3D12_SRV_DIMENSION_TEXTURE1DARRAY:   nullDesc.ViewDimension = dim; nullDesc.Texture1DArray = {0u, 1u, 0u, 1u, 0.0f}; break;
-    case D3D12_SRV_DIMENSION_TEXTURE2DARRAY:   nullDesc.ViewDimension = dim; nullDesc.Texture2DArray = {0u, 1u, 0u, 1u, 0u, 0.0f}; break;
+    case D3D12_SRV_DIMENSION_TEXTURE2DARRAY:   nullDesc.ViewDimension = dim; nullDesc.Texture2DArray = {0u, 1u, 0u, 6u, 0u, 0.0f}; break;
     case D3D12_SRV_DIMENSION_TEXTURE3D:        nullDesc.ViewDimension = dim; nullDesc.Texture3D = {0u, 1u, 0.0f}; break;
     case D3D12_SRV_DIMENSION_TEXTURECUBE:      nullDesc.ViewDimension = dim; nullDesc.TextureCube = {0u, 1u, 0.0f}; break;
     case D3D12_SRV_DIMENSION_TEXTURECUBEARRAY: nullDesc.ViewDimension = dim; nullDesc.TextureCubeArray = {0u, 1u, 0u, 1u, 0.0f}; break;
@@ -1532,7 +1542,8 @@ D3D12_SHADER_RESOURCE_VIEW_DESC ScarlettDescriptorBridge::MakeNullDeferredTexSrv
 ID3D12Resource* ScarlettDescriptorBridge::ResolveNeutralDeferredTexResource(
     D3D12_SRV_DIMENSION dim, DXGI_FORMAT srvFmt) const noexcept
 {
-    if (!device_ || srvFmt != DXGI_FORMAT_R8G8B8A8_UNORM) return nullptr;
+    const bool isSrgb = (srvFmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+    if (!device_ || (srvFmt != DXGI_FORMAT_R8G8B8A8_UNORM && !isSrgb)) return nullptr;
     if (!neutralTexInit_.load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lock(neutralTexMutex_);
         if (!neutralTexInit_.load(std::memory_order_relaxed)) {
@@ -1541,23 +1552,30 @@ ID3D12Resource* ScarlettDescriptorBridge::ResolveNeutralDeferredTexResource(
                 const DWORD len = ::GetEnvironmentVariableA("PC_COMPAT_D3D12_NULL_MAGENTA", buf, static_cast<DWORD>(sizeof(buf)));
                 return len > 0u && buf[0] != '0';
             }();
-            const uint8_t pixel[4] = {
+            const uint8_t pixelUnorm[4] = {
                 s_magenta ? uint8_t{0xFFu} : uint8_t{0x80u},
                 s_magenta ? uint8_t{0x00u} : uint8_t{0x80u},
                 s_magenta ? uint8_t{0xFFu} : uint8_t{0x80u},
                 uint8_t{0xFFu},
             };
+            // sRGB mid-gray 0xBC (188/255) decodes in HW sRGB->linear to 0.5029 (~0.5 linear).
+            const uint8_t pixelSrgb[4] = {
+                s_magenta ? uint8_t{0xFFu} : uint8_t{0xBCu},
+                s_magenta ? uint8_t{0x00u} : uint8_t{0xBCu},
+                s_magenta ? uint8_t{0xFFu} : uint8_t{0xBCu},
+                uint8_t{0xFFu},
+            };
             // Primary path (works on discrete GPUs like RTX 4070, UMA, and WARP):
-            // Create DEFAULT-heap 1x1 textures and upload neutral gray once via COPY (fallback DIRECT) queue.
+            // Create DEFAULT-heap 1x1 textures (UNORM + SRGB) and upload once via COPY (fallback DIRECT) queue.
             auto initDefaultNeutralTextures = [&]() noexcept -> bool {
-                auto createDefaultTex = [&](D3D12_RESOURCE_DIMENSION resDim, UINT16 depthOrArray) noexcept -> ComPtr<ID3D12Resource> {
+                auto createDefaultTex = [&](D3D12_RESOURCE_DIMENSION resDim, UINT16 depthOrArray, DXGI_FORMAT fmt) noexcept -> ComPtr<ID3D12Resource> {
                     D3D12_RESOURCE_DESC desc{};
                     desc.Dimension = resDim;
                     desc.Width = 1ull;
                     desc.Height = 1u;
                     desc.DepthOrArraySize = depthOrArray;
                     desc.MipLevels = 1u;
-                    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                    desc.Format = fmt;
                     desc.SampleDesc = {1u, 0u};
                     desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
                     const D3D12_HEAP_PROPERTIES defHeap{
@@ -1571,17 +1589,21 @@ ID3D12Resource* ScarlettDescriptorBridge::ResolveNeutralDeferredTexResource(
                     }
                     return tex;
                 };
-                ComPtr<ID3D12Resource> t1d = createDefaultTex(D3D12_RESOURCE_DIMENSION_TEXTURE1D, 1u);
-                ComPtr<ID3D12Resource> t2dSingle = createDefaultTex(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1u);
-                ComPtr<ID3D12Resource> t2dArr6 = createDefaultTex(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 6u);
-                ComPtr<ID3D12Resource> t3d = createDefaultTex(D3D12_RESOURCE_DIMENSION_TEXTURE3D, 1u);
-                if (!t1d || !t2dSingle || !t2dArr6 || !t3d) return false;
+                ComPtr<ID3D12Resource> t1d = createDefaultTex(D3D12_RESOURCE_DIMENSION_TEXTURE1D, 1u, DXGI_FORMAT_R8G8B8A8_UNORM);
+                ComPtr<ID3D12Resource> t2dSingle = createDefaultTex(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1u, DXGI_FORMAT_R8G8B8A8_UNORM);
+                ComPtr<ID3D12Resource> t2dArr6 = createDefaultTex(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 6u, DXGI_FORMAT_R8G8B8A8_UNORM);
+                ComPtr<ID3D12Resource> t3d = createDefaultTex(D3D12_RESOURCE_DIMENSION_TEXTURE3D, 1u, DXGI_FORMAT_R8G8B8A8_UNORM);
+                ComPtr<ID3D12Resource> t1dS = createDefaultTex(D3D12_RESOURCE_DIMENSION_TEXTURE1D, 1u, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+                ComPtr<ID3D12Resource> t2dSingleS = createDefaultTex(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1u, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+                ComPtr<ID3D12Resource> t2dArr6S = createDefaultTex(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 6u, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+                ComPtr<ID3D12Resource> t3dS = createDefaultTex(D3D12_RESOURCE_DIMENSION_TEXTURE3D, 1u, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+                if (!t1d || !t2dSingle || !t2dArr6 || !t3d || !t1dS || !t2dSingleS || !t2dArr6S || !t3dS) return false;
 
                 const D3D12_HEAP_PROPERTIES upHeap{
                     D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
                     D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
                 const D3D12_RESOURCE_DESC upDesc{
-                    D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, 512ull, 1u, 1u, 1u,
+                    D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, 1024ull, 1u, 1u, 1u,
                     DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
                     D3D12_RESOURCE_FLAG_NONE};
                 ComPtr<ID3D12Resource> upBuf;
@@ -1593,9 +1615,10 @@ ID3D12Resource* ScarlettDescriptorBridge::ResolveNeutralDeferredTexResource(
                 void* mapped = nullptr;
                 const D3D12_RANGE noRead{0u, 0u};
                 if (FAILED(upBuf->Map(0u, &noRead, &mapped)) || !mapped) return false;
-                std::memset(mapped, 0, 512u);
-                std::memcpy(mapped, pixel, sizeof(pixel));
-                const D3D12_RANGE written{0u, sizeof(pixel)};
+                std::memset(mapped, 0, 1024u);
+                std::memcpy(mapped, pixelUnorm, sizeof(pixelUnorm));
+                std::memcpy(static_cast<uint8_t*>(mapped) + 512u, pixelSrgb, sizeof(pixelSrgb));
+                const D3D12_RANGE written{0u, 512u + sizeof(pixelSrgb)};
                 upBuf->Unmap(0u, &written);
 
                 D3D12_COMMAND_LIST_TYPE listType = D3D12_COMMAND_LIST_TYPE_COPY;
@@ -1616,35 +1639,45 @@ ID3D12Resource* ScarlettDescriptorBridge::ResolveNeutralDeferredTexResource(
                     FAILED(device_->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf()))) || !fence) {
                     return false;
                 }
-                D3D12_TEXTURE_COPY_LOCATION srcLoc{};
-                srcLoc.pResource = upBuf.Get();
-                srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-                srcLoc.PlacedFootprint.Offset = 0ull;
-                srcLoc.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-                srcLoc.PlacedFootprint.Footprint.Width = 1u;
-                srcLoc.PlacedFootprint.Footprint.Height = 1u;
-                srcLoc.PlacedFootprint.Footprint.Depth = 1u;
-                srcLoc.PlacedFootprint.Footprint.RowPitch = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
-                auto copySub = [&](ID3D12Resource* dst, UINT sub) noexcept {
+                D3D12_TEXTURE_COPY_LOCATION srcLocUnorm{};
+                srcLocUnorm.pResource = upBuf.Get();
+                srcLocUnorm.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                srcLocUnorm.PlacedFootprint.Offset = 0ull;
+                srcLocUnorm.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                srcLocUnorm.PlacedFootprint.Footprint.Width = 1u;
+                srcLocUnorm.PlacedFootprint.Footprint.Height = 1u;
+                srcLocUnorm.PlacedFootprint.Footprint.Depth = 1u;
+                srcLocUnorm.PlacedFootprint.Footprint.RowPitch = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
+                D3D12_TEXTURE_COPY_LOCATION srcLocSrgb = srcLocUnorm;
+                srcLocSrgb.PlacedFootprint.Offset = 512ull;
+                srcLocSrgb.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+                auto copySub = [&](ID3D12Resource* dst, UINT sub, const D3D12_TEXTURE_COPY_LOCATION& src) noexcept {
                     D3D12_TEXTURE_COPY_LOCATION dstLoc{};
                     dstLoc.pResource = dst;
                     dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
                     dstLoc.SubresourceIndex = sub;
-                    cmdList->CopyTextureRegion(&dstLoc, 0u, 0u, 0u, &srcLoc, nullptr);
+                    cmdList->CopyTextureRegion(&dstLoc, 0u, 0u, 0u, &src, nullptr);
                 };
-                copySub(t1d.Get(), 0u);
-                copySub(t2dSingle.Get(), 0u);
-                for (UINT s = 0u; s < 6u; ++s) copySub(t2dArr6.Get(), s);
-                copySub(t3d.Get(), 0u);
+                copySub(t1d.Get(), 0u, srcLocUnorm);
+                copySub(t2dSingle.Get(), 0u, srcLocUnorm);
+                for (UINT s = 0u; s < 6u; ++s) copySub(t2dArr6.Get(), s, srcLocUnorm);
+                copySub(t3d.Get(), 0u, srcLocUnorm);
+                copySub(t1dS.Get(), 0u, srcLocSrgb);
+                copySub(t2dSingleS.Get(), 0u, srcLocSrgb);
+                for (UINT s = 0u; s < 6u; ++s) copySub(t2dArr6S.Get(), s, srcLocSrgb);
+                copySub(t3dS.Get(), 0u, srcLocSrgb);
                 if (listType == D3D12_COMMAND_LIST_TYPE_DIRECT) {
-                    D3D12_RESOURCE_BARRIER barriers[4]{};
-                    ID3D12Resource* const targets[4] = {t1d.Get(), t2dSingle.Get(), t2dArr6.Get(), t3d.Get()};
-                    for (size_t i = 0u; i < 4u; ++i) {
+                    D3D12_RESOURCE_BARRIER barriers[8]{};
+                    ID3D12Resource* const targets[8] = {
+                        t1d.Get(), t2dSingle.Get(), t2dArr6.Get(), t3d.Get(),
+                        t1dS.Get(), t2dSingleS.Get(), t2dArr6S.Get(), t3dS.Get()
+                    };
+                    for (size_t i = 0u; i < 8u; ++i) {
                         barriers[i].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
                         barriers[i].Transition = {targets[i], D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                                                   D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON};
                     }
-                    cmdList->ResourceBarrier(4u, barriers);
+                    cmdList->ResourceBarrier(8u, barriers);
                 }
                 if (FAILED(cmdList->Close())) return false;
                 ID3D12CommandList* const lists[1] = {cmdList.Get()};
@@ -1662,18 +1695,22 @@ ID3D12Resource* ScarlettDescriptorBridge::ResolveNeutralDeferredTexResource(
                 neutralTex2D_ = std::move(t2dSingle);
                 neutralTex2DArray6_ = std::move(t2dArr6);
                 neutralTex3D_ = std::move(t3d);
+                neutralTex1DSrgb_ = std::move(t1dS);
+                neutralTex2DSrgb_ = std::move(t2dSingleS);
+                neutralTex2DArray6Srgb_ = std::move(t2dArr6S);
+                neutralTex3DSrgb_ = std::move(t3dS);
                 return true;
             };
             if (!initDefaultNeutralTextures()) {
                 // Fallback for mock/UMA devices where CreateCommandQueue is stubbed.
-                auto createTinyTex = [&](D3D12_RESOURCE_DIMENSION resDim, UINT16 depthOrArray) noexcept -> ComPtr<ID3D12Resource> {
+                auto createTinyTex = [&](D3D12_RESOURCE_DIMENSION resDim, UINT16 depthOrArray, DXGI_FORMAT fmt, const uint8_t px[4]) noexcept -> ComPtr<ID3D12Resource> {
                     D3D12_RESOURCE_DESC desc{};
                     desc.Dimension = resDim;
                     desc.Width = 1ull;
                     desc.Height = 1u;
                     desc.DepthOrArraySize = depthOrArray;
                     desc.MipLevels = 1u;
-                    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                    desc.Format = fmt;
                     desc.SampleDesc = {1u, 0u};
                     const D3D12_RANGE noRead{0u, 0u};
                     for (D3D12_CPU_PAGE_PROPERTY cpuProp : {D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE}) {
@@ -1686,29 +1723,33 @@ ID3D12Resource* ScarlettDescriptorBridge::ResolveNeutralDeferredTexResource(
                         bool ok = true;
                         for (UINT sub = 0u; sub < subCount && ok; ++sub) {
                             if (FAILED(tex->Map(sub, &noRead, nullptr))) { ok = false; break; }
-                            ok = SUCCEEDED(tex->WriteToSubresource(sub, nullptr, pixel, 4u, 4u));
+                            ok = SUCCEEDED(tex->WriteToSubresource(sub, nullptr, px, 4u, 4u));
                             tex->Unmap(sub, nullptr);
                         }
                         if (ok) return tex;
                     }
                     return {};
                 };
-                neutralTex1D_ = createTinyTex(D3D12_RESOURCE_DIMENSION_TEXTURE1D, 1u);
-                neutralTex2D_ = createTinyTex(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1u);
-                neutralTex2DArray6_ = createTinyTex(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 6u);
-                neutralTex3D_ = createTinyTex(D3D12_RESOURCE_DIMENSION_TEXTURE3D, 1u);
+                neutralTex1D_ = createTinyTex(D3D12_RESOURCE_DIMENSION_TEXTURE1D, 1u, DXGI_FORMAT_R8G8B8A8_UNORM, pixelUnorm);
+                neutralTex2D_ = createTinyTex(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1u, DXGI_FORMAT_R8G8B8A8_UNORM, pixelUnorm);
+                neutralTex2DArray6_ = createTinyTex(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 6u, DXGI_FORMAT_R8G8B8A8_UNORM, pixelUnorm);
+                neutralTex3D_ = createTinyTex(D3D12_RESOURCE_DIMENSION_TEXTURE3D, 1u, DXGI_FORMAT_R8G8B8A8_UNORM, pixelUnorm);
+                neutralTex1DSrgb_ = createTinyTex(D3D12_RESOURCE_DIMENSION_TEXTURE1D, 1u, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, pixelSrgb);
+                neutralTex2DSrgb_ = createTinyTex(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1u, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, pixelSrgb);
+                neutralTex2DArray6Srgb_ = createTinyTex(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 6u, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, pixelSrgb);
+                neutralTex3DSrgb_ = createTinyTex(D3D12_RESOURCE_DIMENSION_TEXTURE3D, 1u, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, pixelSrgb);
             }
             neutralTexInit_.store(true, std::memory_order_release);
         }
     }
     switch (dim) {
     case D3D12_SRV_DIMENSION_TEXTURE1D:
-    case D3D12_SRV_DIMENSION_TEXTURE1DARRAY:   return neutralTex1D_.Get();
-    case D3D12_SRV_DIMENSION_TEXTURE3D:        return neutralTex3D_.Get();
-    case D3D12_SRV_DIMENSION_TEXTURE2D:        return neutralTex2D_.Get();
+    case D3D12_SRV_DIMENSION_TEXTURE1DARRAY:   return isSrgb ? neutralTex1DSrgb_.Get() : neutralTex1D_.Get();
+    case D3D12_SRV_DIMENSION_TEXTURE3D:        return isSrgb ? neutralTex3DSrgb_.Get() : neutralTex3D_.Get();
+    case D3D12_SRV_DIMENSION_TEXTURE2D:        return isSrgb ? neutralTex2DSrgb_.Get() : neutralTex2D_.Get();
     case D3D12_SRV_DIMENSION_TEXTURE2DARRAY:
     case D3D12_SRV_DIMENSION_TEXTURECUBE:
-    case D3D12_SRV_DIMENSION_TEXTURECUBEARRAY: return neutralTex2DArray6_.Get();
+    case D3D12_SRV_DIMENSION_TEXTURECUBEARRAY: return isSrgb ? neutralTex2DArray6Srgb_.Get() : neutralTex2DArray6_.Get();
     default:                                   return nullptr;
     }
 }

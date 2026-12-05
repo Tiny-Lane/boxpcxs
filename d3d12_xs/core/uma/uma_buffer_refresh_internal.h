@@ -594,6 +594,8 @@ bool ResolveContiguousCpuRange(UINT64 titleStart, UINT64 bytes, UINT64& outCpuSt
 bool HasNonZeroBytes(const std::byte* data, size_t bytes) noexcept;
 UINT64 HashAndProbePage(const std::byte* data, size_t bytes, bool& outHasNonZero) noexcept;
 UINT64 HashAndProbePageFastWb(const std::byte* data, size_t bytes, bool& outHasNonZero) noexcept;
+UINT64 HashAndProbePageWbAvx2(const std::byte* data, size_t bytes, bool& outHasNonZero) noexcept;
+UINT64 HashAndProbePageForDomain(const std::byte* data, size_t bytes, bool& outHasNonZero, bool fastWb) noexcept;
 bool HashAndProbeCpuUmaRangeGuarded(
     UINT64 cpuVa, size_t bytes, UINT64& outHash, bool& outHasNonZero, bool fastWb = false) noexcept;
 bool HashAndProbeBlockPagesGuarded(

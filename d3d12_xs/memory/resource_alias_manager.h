@@ -17,8 +17,13 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <unordered_map>
 #include <utility>
+#include <vector>
+#if defined(_M_X64) || defined(__x86_64__)
+#include <immintrin.h>
+#endif
 
 namespace pc_compat::memory {
 
@@ -86,11 +91,44 @@ struct AliasResourceEntry {
 };
 
 // Bounded pool of offset-0 DEFAULT shadow buffers for unaligned RAW/structured views.
+// Sub-allocates 64 KiB-aligned power-of-2 buckets via CreatePlacedResource on geometric
+// DEFAULT ID3D12Heap slabs (4 -> 8 -> 16 MiB) and recycles exclusively-owned buffers through
+// a per-bucket free-list to eliminate WDDM CreateCommittedResource kernel stalls.
 class UnalignedRawShadowCache final {
 public:
     static constexpr UINT64 kMaxSingleBytes = 16ull * 1024ull * 1024ull;
     static constexpr UINT64 kMaxTotalBytes = 128ull * 1024ull * 1024ull;
-    static constexpr size_t kMaxEntries = 512u;
+    static constexpr size_t kMaxEntries = 4096u;
+    static constexpr UINT64 kMinBucketBytes = 65536ull; // D3D12 buffer placement alignment
+    static constexpr size_t kNumBuckets = 12u;
+    static constexpr UINT64 kBucketSizes[kNumBuckets] = {
+        65536ull, 131072ull, 196608ull, 262144ull,
+        393216ull, 524288ull, 786432ull, 1048576ull,
+        2097152ull, 4194304ull, 8388608ull, 16777216ull
+    };
+    static constexpr UINT64 kMaxPlacedBufBytes = 4ull * 1024ull * 1024ull;
+    static constexpr UINT64 kMaxFreeCommittedBytes = 32ull * 1024ull * 1024ull;
+
+    struct PoolStats {
+        uint64_t hits = 0ull;
+        uint64_t recycled = 0ull;
+        uint64_t placed = 0ull;
+        uint64_t committed = 0ull;
+        uint64_t evictFails = 0ull;
+        uint64_t maxSpanBytes = 0ull;
+    };
+
+    PoolStats SnapshotStats() const noexcept
+    {
+        PoolStats s{};
+        s.hits = statHits_.load(std::memory_order_relaxed);
+        s.recycled = statRecycled_.load(std::memory_order_relaxed);
+        s.placed = statPlaced_.load(std::memory_order_relaxed);
+        s.committed = statCommitted_.load(std::memory_order_relaxed);
+        s.evictFails = statEvictFails_.load(std::memory_order_relaxed);
+        s.maxSpanBytes = statMaxSpanBytes_.load(std::memory_order_relaxed);
+        return s;
+    }
 
     bool GetOrCreate(ID3D12Device* device, ID3D12Resource* srcRes, UINT64 startBytes, UINT64 spanBytes,
                      bool allowUav, Microsoft::WRL::ComPtr<ID3D12Resource>& outShadow, bool poolOwned) noexcept
@@ -100,48 +138,194 @@ public:
         if (!device || !srcRes || !spanBytes || spanBytes > kMaxSingleBytes) return false;
         const UINT64 aligned = (spanBytes + 255ull) & ~255ull;
         if (!aligned || aligned > kMaxSingleBytes) return false;
+        uint64_t prevMax = statMaxSpanBytes_.load(std::memory_order_relaxed);
+        while (aligned > prevMax && !statMaxSpanBytes_.compare_exchange_weak(
+                   prevMax, aligned, std::memory_order_relaxed)) {}
         const Key key{srcRes, startBytes, aligned};
         {
-            std::lock_guard<std::mutex> lock(mutex_);
+            std::shared_lock<std::shared_mutex> lock(mutex_);
             if (auto it = entries_.find(key); it != entries_.end() && it->second.shadow) {
-                it->second.lastUse = ++clock_;
-                it->second.poolOwned |= poolOwned;
+                const uint64_t tick = clock_.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
+                it->second.lastUse.store(tick, std::memory_order_relaxed);
+                if (poolOwned && !it->second.poolOwned.load(std::memory_order_relaxed)) {
+                    it->second.poolOwned.store(true, std::memory_order_release);
+                }
+                statHits_.fetch_add(1ull, std::memory_order_relaxed);
                 outShadow = it->second.shadow;
                 return true;
             }
         }
-        const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
-                                         D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
-        const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, aligned, 1u, 1u, 1u,
+
+        const size_t bucket = BucketIndexForBytes(aligned);
+        const UINT64 allocBytes = kBucketSizes[bucket];
+        Microsoft::WRL::ComPtr<ID3D12Resource> created;
+        bool createdIsPlaced = false;
+        Microsoft::WRL::ComPtr<ID3D12Heap> placedHeap;
+        UINT64 placedOffset = 0ull;
+        bool needNewPlacedHeap = false;
+        UINT64 newHeapChunkBytes = 0ull;
+        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> evicted;
+
+        {
+            std::unique_lock<std::shared_mutex> lock(mutex_);
+            if (auto it = entries_.find(key); it != entries_.end() && it->second.shadow) {
+                const uint64_t tick = clock_.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
+                it->second.lastUse.store(tick, std::memory_order_relaxed);
+                if (poolOwned) {
+                    it->second.poolOwned.store(true, std::memory_order_release);
+                }
+                statHits_.fetch_add(1ull, std::memory_order_relaxed);
+                outShadow = it->second.shadow;
+                return true;
+            }
+            if (poolDevice_ == nullptr) {
+                poolDevice_ = device;
+            }
+            const bool sameDevice = (poolDevice_ == device);
+            auto& freeVec = freeBuckets_[bucket];
+            if (sameDevice && !freeVec.empty()) {
+                FreeBuf popped = std::move(freeVec.back());
+                freeVec.pop_back();
+                if (!popped.isPlaced) {
+                    freeCommittedBytes_ = (freeCommittedBytes_ >= allocBytes)
+                        ? (freeCommittedBytes_ - allocBytes) : 0ull;
+                }
+                created = std::move(popped.res);
+                createdIsPlaced = popped.isPlaced;
+                statRecycled_.fetch_add(1ull, std::memory_order_relaxed);
+                const UINT64 budget = kMaxTotalBytes - aligned;
+                EvictLocked(budget, kMaxEntries - 1u, evicted, true);
+                if (entries_.size() + detached_.size() < kMaxEntries && LiveBytes() <= budget) {
+                    try {
+                        const uint64_t tick = clock_.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
+                        auto& e = entries_.try_emplace(key).first->second;
+                        e.shadow = created;
+                        e.lastUse.store(tick, std::memory_order_relaxed);
+                        e.poolOwned.store(poolOwned, std::memory_order_release);
+                        e.allocBytes = allocBytes;
+                        e.bucket = static_cast<uint8_t>(bucket);
+                        e.isPlaced = createdIsPlaced;
+                        liveBytes_.fetch_add(aligned, std::memory_order_release);
+                        outShadow = std::move(created);
+                        return true;
+                    } catch (...) {
+                        RecycleOrDropLocked(std::move(created), allocBytes, bucket, createdIsPlaced, evicted);
+                        return false;
+                    }
+                }
+                if (poolOwned) {
+                    RecycleOrDropLocked(std::move(created), allocBytes, bucket, createdIsPlaced, evicted);
+                    return false;
+                }
+                outShadow = std::move(created);
+                return true;
+            }
+            if (sameDevice && allocBytes <= kMaxPlacedBufBytes) {
+                // Scan all existing placed heap chunks (<= ~10) to reuse tail slack before growing.
+                for (auto& chunk : heapChunks_) {
+                    if (chunk.heap && chunk.offsetBytes + allocBytes <= chunk.sizeBytes) {
+                        placedHeap = chunk.heap;
+                        placedOffset = chunk.offsetBytes;
+                        chunk.offsetBytes += allocBytes;
+                        break;
+                    }
+                }
+                if (!placedHeap && placedHeapBytes_ < kMaxTotalBytes) {
+                    const UINT64 geomSize = (heapChunks_.empty())
+                        ? (4ull * 1024ull * 1024ull)
+                        : (heapChunks_.size() == 1u ? (8ull * 1024ull * 1024ull) : (16ull * 1024ull * 1024ull));
+                    const UINT64 rem = kMaxTotalBytes - placedHeapBytes_;
+                    if (rem >= allocBytes) {
+                        newHeapChunkBytes = (std::min)(geomSize, rem);
+                        newHeapChunkBytes = (std::max)(newHeapChunkBytes, allocBytes);
+                        newHeapChunkBytes &= ~(kMinBucketBytes - 1ull);
+                        needNewPlacedHeap = (newHeapChunkBytes >= allocBytes);
+                    }
+                }
+            }
+        }
+
+        if (needNewPlacedHeap && !placedHeap) {
+            D3D12_HEAP_DESC hd{};
+            hd.SizeInBytes = newHeapChunkBytes;
+            hd.Properties = {D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                             D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+            hd.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+            hd.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+            Microsoft::WRL::ComPtr<ID3D12Heap> freshHeap;
+            if (SUCCEEDED(device->CreateHeap(&hd, IID_PPV_ARGS(freshHeap.GetAddressOf()))) && freshHeap) {
+                std::unique_lock<std::shared_mutex> lock(mutex_);
+                if (poolDevice_ == device && placedHeapBytes_ + newHeapChunkBytes <= kMaxTotalBytes) {
+                    try {
+                        heapChunks_.push_back(PlacedHeapChunk{freshHeap, newHeapChunkBytes, allocBytes});
+                        placedHeapBytes_ += newHeapChunkBytes;
+                        placedHeap = std::move(freshHeap);
+                        placedOffset = 0ull;
+                    } catch (...) {}
+                }
+            }
+        }
+
+        const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, allocBytes, 1u, 1u, 1u,
                                        DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
                                        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
-        Microsoft::WRL::ComPtr<ID3D12Resource> created;
-        if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(created.GetAddressOf()))) || !created) {
-            return false;
+        if (placedHeap) {
+            if (SUCCEEDED(device->CreatePlacedResource(
+                    placedHeap.Get(), placedOffset, &desc,
+                    D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(created.GetAddressOf()))) && created) {
+                createdIsPlaced = true;
+                statPlaced_.fetch_add(1ull, std::memory_order_relaxed);
+            }
         }
-        static_cast<void>(created->SetName(L"Scarlett unaligned raw buffer shadow"));
-        std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, kMaxEntries> evicted{};
-        size_t evictedCount = 0u;
+        if (!created) {
+            const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                                             D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+            if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                    D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(created.GetAddressOf()))) || !created) {
+                return false;
+            }
+            createdIsPlaced = false;
+            statCommitted_.fetch_add(1ull, std::memory_order_relaxed);
+        }
         {
-            std::lock_guard<std::mutex> lock(mutex_);
+            std::unique_lock<std::shared_mutex> lock(mutex_);
             if (auto it = entries_.find(key); it != entries_.end() && it->second.shadow) {
-                it->second.lastUse = ++clock_;
-                it->second.poolOwned |= poolOwned;
+                const uint64_t tick = clock_.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
+                it->second.lastUse.store(tick, std::memory_order_relaxed);
+                if (poolOwned) {
+                    it->second.poolOwned.store(true, std::memory_order_release);
+                }
+                if (poolDevice_ == device) {
+                    RecycleOrDropLocked(std::move(created), allocBytes, bucket, createdIsPlaced, evicted);
+                }
                 outShadow = it->second.shadow;
                 return true;
             }
             const UINT64 budget = kMaxTotalBytes - aligned;
-            EvictLocked(budget, kMaxEntries - 1u, evicted, evictedCount);
-            if (entries_.size() + detachedCount_ < kMaxEntries && LiveBytes() <= budget) {
+            EvictLocked(budget, kMaxEntries - 1u, evicted, true);
+            if (entries_.size() + detached_.size() < kMaxEntries && LiveBytes() <= budget) {
                 try {
+                    const uint64_t tick = clock_.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
                     auto& e = entries_.try_emplace(key).first->second;
-                    e = Entry{created, ++clock_, poolOwned};
+                    e.shadow = created;
+                    e.lastUse.store(tick, std::memory_order_relaxed);
+                    e.poolOwned.store(poolOwned, std::memory_order_release);
+                    e.allocBytes = allocBytes;
+                    e.bucket = static_cast<uint8_t>(bucket);
+                    e.isPlaced = createdIsPlaced;
                     liveBytes_.fetch_add(aligned, std::memory_order_release);
                 } catch (...) {
-                    if (poolOwned) return false;
+                    if (poolOwned) {
+                        if (poolDevice_ == device) {
+                            RecycleOrDropLocked(std::move(created), allocBytes, bucket, createdIsPlaced, evicted);
+                        }
+                        return false;
+                    }
                 }
             } else if (poolOwned) {
+                if (poolDevice_ == device) {
+                    RecycleOrDropLocked(std::move(created), allocBytes, bucket, createdIsPlaced, evicted);
+                }
                 return false;
             }
         }
@@ -153,17 +337,27 @@ public:
     {
         if (!srcRes) return false;
         bool removed = false;
-        std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, kMaxEntries> dropped{};
-        size_t count = 0u;
+        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> dropped;
         {
-            std::lock_guard<std::mutex> lock(mutex_);
+            std::unique_lock<std::shared_mutex> lock(mutex_);
             for (auto it = entries_.begin(); it != entries_.end();) {
                 if (it->first.srcRes == srcRes || (unwrappedAlt && it->first.srcRes == unwrappedAlt)) {
-                    if (it->second.poolOwned && detachedCount_ < kMaxEntries) {
-                        detached_[detachedCount_++] = std::move(it->second.shadow);
+                    if (it->second.poolOwned.load(std::memory_order_acquire) && detached_.size() < kMaxEntries) {
+                        try {
+                            detached_.push_back(std::move(it->second.shadow));
+                        } catch (...) {
+                            liveBytes_.fetch_sub(it->first.alignedBytes, std::memory_order_release);
+                            try { dropped.push_back(std::move(it->second.shadow)); } catch (...) {}
+                        }
                     } else {
                         liveBytes_.fetch_sub(it->first.alignedBytes, std::memory_order_release);
-                        dropped[count++] = std::move(it->second.shadow);
+                        if (it->second.shadow && pool_core::IsComExclusivelyOwned(it->second.shadow.Get())) {
+                            RecycleOrDropLocked(
+                                std::move(it->second.shadow), it->second.allocBytes,
+                                static_cast<size_t>(it->second.bucket), it->second.isPlaced, dropped);
+                        } else {
+                            try { dropped.push_back(std::move(it->second.shadow)); } catch (...) {}
+                        }
                     }
                     it = entries_.erase(it);
                     removed = true;
@@ -177,17 +371,72 @@ public:
 
     UINT64 TrimTo(UINT64 targetBytes) noexcept
     {
-        std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, kMaxEntries> retired{};
-        size_t count = 0u;
-        std::lock_guard<std::mutex> lock(mutex_);
-        const UINT64 before = LiveBytes();
-        EvictLocked(targetBytes, kMaxEntries, retired, count);
-        return before - LiveBytes();
+        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> retired;
+        std::vector<Microsoft::WRL::ComPtr<ID3D12Heap>> retiredHeaps;
+        UINT64 before = 0ull;
+        UINT64 after = 0ull;
+        {
+            std::unique_lock<std::shared_mutex> lock(mutex_);
+            before = LiveBytes();
+            if (targetBytes == 0ull) {
+                for (auto& vec : freeBuckets_) {
+                    for (auto& fb : vec) {
+                        try { retired.push_back(std::move(fb.res)); } catch (...) {}
+                    }
+                    vec.clear();
+                }
+                freeCommittedBytes_ = 0ull;
+            } else if (before + freeCommittedBytes_ > targetBytes) {
+                // Keep placed buffers in freeBuckets_ during soft trims (zero extra VRAM while
+                // heaps stay live) and release only committed free-list buffers.
+                for (size_t bi = 0u; bi < kNumBuckets; ++bi) {
+                    auto& vec = freeBuckets_[bi];
+                    size_t dst = 0u;
+                    for (size_t i = 0u; i < vec.size(); ++i) {
+                        if (vec[i].isPlaced) {
+                            if (dst != i) vec[dst] = std::move(vec[i]);
+                            ++dst;
+                        } else {
+                            const UINT64 bSz = kBucketSizes[bi];
+                            freeCommittedBytes_ = (freeCommittedBytes_ >= bSz) ? (freeCommittedBytes_ - bSz) : 0ull;
+                            try { retired.push_back(std::move(vec[i].res)); } catch (...) {}
+                        }
+                    }
+                    vec.resize(dst);
+                }
+            }
+            evictEmptyUntilClock_ = 0ull;
+            EvictLocked(targetBytes, kMaxEntries, retired, targetBytes != 0ull);
+            after = LiveBytes();
+        }
+        retired.clear();
+        if (targetBytes == 0ull) {
+            std::unique_lock<std::shared_mutex> lock(mutex_);
+            for (auto it = heapChunks_.begin(); it != heapChunks_.end();) {
+                if (!it->heap || pool_core::IsComExclusivelyOwned(it->heap.Get())) {
+                    placedHeapBytes_ = (placedHeapBytes_ >= it->sizeBytes)
+                        ? (placedHeapBytes_ - it->sizeBytes) : 0ull;
+                    try { retiredHeaps.push_back(std::move(it->heap)); } catch (...) {}
+                    it = heapChunks_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        return (before >= after) ? (before - after) : 0ull;
     }
 
     UINT64 LiveBytes() const noexcept { return liveBytes_.load(std::memory_order_acquire); }
 
 private:
+    static constexpr size_t BucketIndexForBytes(UINT64 aligned) noexcept
+    {
+        for (size_t b = 0u; b + 1u < kNumBuckets; ++b) {
+            if (aligned <= kBucketSizes[b]) return b;
+        }
+        return kNumBuckets - 1u;
+    }
+
     struct Key {
         ID3D12Resource* srcRes = nullptr;
         UINT64 startBytes = 0ull, alignedBytes = 0ull;
@@ -200,34 +449,102 @@ private:
             return static_cast<size_t>(hash::SplitMix64(hash::SplitMix64(h ^ k.startBytes) ^ k.alignedBytes));
         }
     };
-    struct Entry { Microsoft::WRL::ComPtr<ID3D12Resource> shadow; uint64_t lastUse = 0ull; bool poolOwned = false; };
+    struct Entry {
+        Microsoft::WRL::ComPtr<ID3D12Resource> shadow;
+        std::atomic<uint64_t> lastUse{0ull};
+        std::atomic<bool> poolOwned{false};
+        UINT64 allocBytes = 0ull;
+        uint8_t bucket = 0u;
+        bool isPlaced = false;
+    };
+    struct FreeBuf {
+        Microsoft::WRL::ComPtr<ID3D12Resource> res;
+        bool isPlaced = false;
+    };
+    struct PlacedHeapChunk {
+        Microsoft::WRL::ComPtr<ID3D12Heap> heap;
+        UINT64 sizeBytes = 0ull;
+        UINT64 offsetBytes = 0ull;
+    };
+
+    void RecycleOrDropLocked(
+        Microsoft::WRL::ComPtr<ID3D12Resource> res,
+        UINT64 allocBytes, size_t bucket, bool isPlaced,
+        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& dropped) noexcept
+    {
+        if (!res) return;
+        if (bucket < kNumBuckets) {
+            auto& freeVec = freeBuckets_[bucket];
+            if (isPlaced || (freeCommittedBytes_ + allocBytes <= kMaxFreeCommittedBytes)) {
+                try {
+                    freeVec.push_back(FreeBuf{std::move(res), isPlaced});
+                    if (!isPlaced) freeCommittedBytes_ += allocBytes;
+                    return;
+                } catch (...) {}
+            }
+        }
+        try { dropped.push_back(std::move(res)); } catch (...) {}
+    }
 
     void EvictLocked(UINT64 targetBytes, size_t targetEntries,
-                     std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, kMaxEntries>& retired,
-                     size_t& retiredCount) noexcept
+                     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& retired,
+                     bool recycleFreed) noexcept
     {
-        while (LiveBytes() > targetBytes || entries_.size() + detachedCount_ > targetEntries) {
+        if (LiveBytes() <= targetBytes && entries_.size() + detached_.size() <= targetEntries) {
+            return;
+        }
+        const uint64_t curClk = clock_.load(std::memory_order_relaxed);
+        if (targetBytes != 0ull && curClk < evictEmptyUntilClock_) {
+            statEvictFails_.fetch_add(1ull, std::memory_order_relaxed);
+            return;
+        }
+        while (LiveBytes() > targetBytes || entries_.size() + detached_.size() > targetEntries) {
             auto oldest = entries_.end();
+            uint64_t oldestUse = UINT64_MAX;
             for (auto it = entries_.begin(); it != entries_.end(); ++it) {
-                if (!it->second.poolOwned && it->second.shadow &&
-                    pool_core::IsComExclusivelyOwned(it->second.shadow.Get()) &&
-                    (oldest == entries_.end() || it->second.lastUse < oldest->second.lastUse)) {
-                    oldest = it;
+                if (!it->second.poolOwned.load(std::memory_order_relaxed) && it->second.shadow) {
+                    const uint64_t use = it->second.lastUse.load(std::memory_order_relaxed);
+                    if (use < oldestUse && pool_core::IsComExclusivelyOwned(it->second.shadow.Get())) {
+                        oldest = it;
+                        oldestUse = use;
+                    }
                 }
             }
-            if (oldest == entries_.end()) break;
-            retired[retiredCount++] = std::move(oldest->second.shadow);
+            if (oldest == entries_.end()) {
+                evictEmptyUntilClock_ = curClk + 64ull;
+                statEvictFails_.fetch_add(1ull, std::memory_order_relaxed);
+                break;
+            }
+            if (recycleFreed) {
+                RecycleOrDropLocked(
+                    std::move(oldest->second.shadow), oldest->second.allocBytes,
+                    static_cast<size_t>(oldest->second.bucket), oldest->second.isPlaced, retired);
+            } else {
+                try { retired.push_back(std::move(oldest->second.shadow)); } catch (...) {}
+            }
             liveBytes_.fetch_sub(oldest->first.alignedBytes, std::memory_order_release);
             entries_.erase(oldest);
         }
     }
 
-    mutable std::mutex mutex_;
+    mutable std::shared_mutex mutex_;
+    ID3D12Device* poolDevice_ = nullptr;
+    // Declare heapChunks_ before resources so placed resources release before their heaps.
+    std::vector<PlacedHeapChunk> heapChunks_;
+    UINT64 placedHeapBytes_ = 0ull;
+    UINT64 freeCommittedBytes_ = 0ull;
+    uint64_t evictEmptyUntilClock_ = 0ull;
+    std::array<std::vector<FreeBuf>, kNumBuckets> freeBuckets_{};
     std::unordered_map<Key, Entry, KeyHash> entries_;
-    std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, kMaxEntries> detached_{};
-    size_t detachedCount_ = 0u;
+    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> detached_;
     std::atomic<UINT64> liveBytes_{0ull};
-    uint64_t clock_ = 0ull;
+    std::atomic<uint64_t> clock_{0ull};
+    std::atomic<uint64_t> statHits_{0ull};
+    std::atomic<uint64_t> statRecycled_{0ull};
+    std::atomic<uint64_t> statPlaced_{0ull};
+    std::atomic<uint64_t> statCommitted_{0ull};
+    std::atomic<uint64_t> statEvictFails_{0ull};
+    std::atomic<uint64_t> statMaxSpanBytes_{0ull};
 };
 
 // Unified manager for device-scoped UAV backing buffers/textures, UAV colour twins,
@@ -364,18 +681,49 @@ public:
         constexpr UINT64 kPageBytes = 65536ull;
         constexpr size_t kScratchBytes = 4096u;
         alignas(16) uint8_t scratch[kScratchBytes];
-        hash::StreamFnv1a64 probeHasher{};
+        auto updateFastHash = [](uint64_t& h0, uint64_t& h1, const uint8_t* ptr, size_t len) noexcept {
+            size_t off = 0u;
+#if defined(_M_X64) || defined(__x86_64__)
+            for (; len - off >= 32u; off += 32u) {
+                uint64_t w0 = 0ull, w1 = 0ull, w2 = 0ull, w3 = 0ull;
+                std::memcpy(&w0, ptr + off + 0u, 8u);
+                std::memcpy(&w1, ptr + off + 8u, 8u);
+                std::memcpy(&w2, ptr + off + 16u, 8u);
+                std::memcpy(&w3, ptr + off + 24u, 8u);
+                h0 = _mm_crc32_u64(h0, w0);
+                h1 = _mm_crc32_u64(h1, w1);
+                h0 = _mm_crc32_u64(h0, w2);
+                h1 = _mm_crc32_u64(h1, w3);
+            }
+            for (; len - off >= 8u; off += 8u) {
+                uint64_t w = 0ull;
+                std::memcpy(&w, ptr + off, 8u);
+                h0 = _mm_crc32_u64(h0, w);
+            }
+#else
+            for (; len - off >= 8u; off += 8u) {
+                uint64_t w = 0ull;
+                std::memcpy(&w, ptr + off, 8u);
+                h0 = (h0 ^ w) * 0x100000001B3ull;
+            }
+#endif
+            for (; off < len; ++off) {
+                h1 = (h1 ^ uint64_t{ptr[off]}) * 0x100000001B3ull;
+            }
+        };
+        uint64_t ph0 = 0xCBF29CE484222325ull ^ spanBytes;
+        uint64_t ph1 = 0x9E3779B97F4A7C15ull ^ titleStartAddr;
         const bool inScratch = (spanBytes <= kScratchBytes);
         for (UINT64 cur = titleStartAddr, rem = spanBytes, off = 0u; rem > 0ull;) {
             const UINT64 chunk = (std::min)(rem, (std::min)(kPageBytes - (cur & (kPageBytes - 1ull)),
                                  static_cast<UINT64>(inScratch ? (kScratchBytes - static_cast<size_t>(off)) : kScratchBytes)));
             uint8_t* dst = inScratch ? (scratch + off) : scratch;
             if (!readChunk(cur, dst, static_cast<SIZE_T>(chunk))) return false;
-            probeHasher.Update(dst, static_cast<size_t>(chunk));
+            updateFastHash(ph0, ph1, dst, static_cast<size_t>(chunk));
             cur += chunk; rem -= chunk;
             if (inScratch) off += chunk;
         }
-        uint64_t contentHash = probeHasher.Digest();
+        uint64_t contentHash = hash::SplitMix64(ph0 ^ hash::SplitMix64(ph1));
         const CpuShadowKey key{device, titleStartAddr, aligned};
         if (cpuRawShadowCache_.Find(key, [&](const AliasResourceEntry& e) noexcept {
                 return (e.resource && e.mapped && e.contentHash == contentHash && e.validBytes == spanBytes)
@@ -393,22 +741,22 @@ public:
                 D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(created.GetAddressOf()))) || !created) {
             return false;
         }
-        static_cast<void>(created->SetName(L"Scarlett unaligned raw CPU SRV shadow"));
         void* mapped = nullptr;
         constexpr D3D12_RANGE kNoRead{0u, 0u};
         if (FAILED(created->Map(0u, &kNoRead, &mapped)) || !mapped) return false;
         if (inScratch) {
             std::memcpy(mapped, scratch, static_cast<size_t>(spanBytes));
         } else {
-            hash::StreamFnv1a64 upHasher{};
+            uint64_t uh0 = 0xCBF29CE484222325ull ^ spanBytes;
+            uint64_t uh1 = 0x9E3779B97F4A7C15ull ^ titleStartAddr;
             for (UINT64 cur = titleStartAddr, rem = spanBytes, dOff = 0u; rem > 0ull;) {
                 const UINT64 chunk = (std::min)(rem, (std::min)(kPageBytes - (cur & (kPageBytes - 1ull)), static_cast<UINT64>(kScratchBytes)));
                 if (!readChunk(cur, scratch, static_cast<SIZE_T>(chunk))) { created->Unmap(0u, nullptr); return false; }
-                upHasher.Update(scratch, static_cast<size_t>(chunk));
+                updateFastHash(uh0, uh1, scratch, static_cast<size_t>(chunk));
                 std::memcpy(static_cast<uint8_t*>(mapped) + dOff, scratch, static_cast<size_t>(chunk));
                 cur += chunk; rem -= chunk; dOff += chunk;
             }
-            contentHash = upHasher.Digest();
+            contentHash = hash::SplitMix64(uh0 ^ hash::SplitMix64(uh1));
         }
         if (aligned > spanBytes) std::memset(static_cast<uint8_t*>(mapped) + spanBytes, 0, static_cast<size_t>(aligned - spanBytes));
         bool reused = false;
@@ -487,7 +835,7 @@ private:
     pool_core::KeyedResourceCache<DevAddrKey, AliasResourceEntry, DevAddrKeyHash> uavBufCache_{256u, 64ull * 1024ull * 1024ull};
     pool_core::KeyedResourceCache<DevAddrKey, AliasResourceEntry, DevAddrKeyHash> uavTexCache_{128u, 128ull * 1024ull * 1024ull};
     pool_core::KeyedResourceCache<TwinKey, AliasResourceEntry, TwinKeyHash> shadowTwinCache_{128u, 128ull * 1024ull * 1024ull};
-    pool_core::KeyedResourceCache<CpuShadowKey, AliasResourceEntry, CpuShadowKeyHash> cpuRawShadowCache_{512u, 64ull * 1024ull * 1024ull};
+    pool_core::KeyedResourceCache<CpuShadowKey, AliasResourceEntry, CpuShadowKeyHash> cpuRawShadowCache_{1024u, 64ull * 1024ull * 1024ull};
 };
 
 } // namespace pc_compat::memory

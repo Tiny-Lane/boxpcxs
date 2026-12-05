@@ -953,7 +953,7 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreatePlaceholderTexture(
     }
     if (FAILED(hr) || !tex) return FAILED(hr) ? hr : E_FAIL;
     (void)srv_backing::UploadNeutralGrayTextureMips(
-        this, device_.Get(), tex.Get(), desc, 0u, desc.MipLevels, /*waitReservedTilePool=*/false);
+        this, device_.Get(), tex.Get(), desc, 0u, desc.MipLevels, /*waitReservedTilePool=*/false, actualFmt);
     const PlaceholderKey finalKey{static_cast<UINT>(dim), static_cast<UINT>(createFmt), slices};
     {
         auto& shard = placeholderShards_[shardIdx(finalKey)];
@@ -971,11 +971,14 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreatePlaceholderTexture(
 namespace srv_backing {
 namespace {
 
-constexpr std::array<uint8_t, 16u> MakeBc7NeutralGrayBlock() noexcept
+constexpr std::array<uint8_t, 16u> MakeBc7NeutralGrayBlock(uint32_t rgb7 = 64u) noexcept
 {
     // BC7 Mode 6 (1 subset, 7-bit RGBA endpoints, unique P-bits, 4-bit indices):
-    // mode=0b1000000 (7b), R0=R1=G0=G1=B0=B1=64 (7b each), A0=A1=127 (7b each),
-    // P0=P1=1 (1b each), all 63 index bits = 0 -> every texel decodes to (129, 129, 129, 255).
+    // mode=0b1000000 (7b), R0=R1=G0=G1=B0=B1=rgb7 (7b each), A0=A1=127 (7b each),
+    // P0=P1=1 (1b each), all 63 index bits = 0 -> every texel decodes to
+    // (rgb7*2+1, rgb7*2+1, rgb7*2+1, 255):
+    //   rgb7=64 -> (129, 129, 129, 255) = linear 0.5059 for BC7_UNORM
+    //   rgb7=94 -> (189, 189, 189, 255) = sRGB->linear 0.5089 for BC7_UNORM_SRGB.
     std::array<uint8_t, 16u> out{};
     UINT bitPos = 0u;
     const auto writeBits = [&](uint32_t value, UINT count) noexcept {
@@ -986,16 +989,16 @@ constexpr std::array<uint8_t, 16u> MakeBc7NeutralGrayBlock() noexcept
         }
     };
     writeBits(0x40u, 7u); // Mode 6: bit 6 set
-    writeBits(64u, 7u);   // R0
-    writeBits(64u, 7u);   // R1
-    writeBits(64u, 7u);   // G0
-    writeBits(64u, 7u);   // G1
-    writeBits(64u, 7u);   // B0
-    writeBits(64u, 7u);   // B1
+    writeBits(rgb7, 7u);  // R0
+    writeBits(rgb7, 7u);  // R1
+    writeBits(rgb7, 7u);  // G0
+    writeBits(rgb7, 7u);  // G1
+    writeBits(rgb7, 7u);  // B0
+    writeBits(rgb7, 7u);  // B1
     writeBits(127u, 7u);  // A0
     writeBits(127u, 7u);  // A1
-    writeBits(1u, 1u);    // P0 -> (129, 129, 129, 255)
-    writeBits(1u, 1u);    // P1 -> (129, 129, 129, 255)
+    writeBits(1u, 1u);    // P0
+    writeBits(1u, 1u);    // P1
     return out;
 }
 
@@ -1560,17 +1563,27 @@ bool FillNeutralGrayBlockBytes(
     if (!outBlock) return false;
     std::memset(outBlock, 0, 16u);
     static constexpr uint8_t kBc1Gray[8u] = {0x10u, 0x84u, 0xEFu, 0x7Bu, 0xAAu, 0xAAu, 0xAAu, 0xAAu};
+    // sRGB-encoded BC1 neutral mid-gray: c0=0xBDF7=(189,190,189) > c1=0xBDD7=(189,186,189)
+    // (4-color opaque mode), index 2 = (2*c0 + c1)/3 = (189,188..189,189) -> sRGB->linear ~0.5089.
+    static constexpr uint8_t kBc1SrgbGray[8u] = {0xF7u, 0xBDu, 0xD7u, 0xBDu, 0xAAu, 0xAAu, 0xAAu, 0xAAu};
     static constexpr uint8_t kBc4Gray[8u] = {0x80u, 0x80u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u};
-    static constexpr auto kBc7Gray = MakeBc7NeutralGrayBlock();
+    static constexpr auto kBc7Gray = MakeBc7NeutralGrayBlock(64u);
+    static constexpr auto kBc7SrgbGray = MakeBc7NeutralGrayBlock(94u);
     switch (fmt) {
     case DXGI_FORMAT_R8G8B8A8_UNORM:
-    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
     case DXGI_FORMAT_B8G8R8A8_UNORM:
-    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
-    case DXGI_FORMAT_B8G8R8X8_UNORM:
-    case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB: {
+    case DXGI_FORMAT_B8G8R8X8_UNORM: {
         static constexpr uint8_t kRgba8[4u] = {0x80u, 0x80u, 0x80u, 0xFFu};
         std::memcpy(outBlock, kRgba8, 4u);
+        outBlockBytes = 4u;
+        return true;
+    }
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB: {
+        // 0xBC (188/255) hardware sRGB->linear decodes to 0.50289 (matching 128/255 linear).
+        static constexpr uint8_t kRgba8Srgb[4u] = {0xBCu, 0xBCu, 0xBCu, 0xFFu};
+        std::memcpy(outBlock, kRgba8Srgb, 4u);
         outBlockBytes = 4u;
         return true;
     }
@@ -1610,23 +1623,39 @@ bool FillNeutralGrayBlockBytes(
         return true;
     }
     case DXGI_FORMAT_BC1_UNORM:
-    case DXGI_FORMAT_BC1_UNORM_SRGB:
         std::memcpy(outBlock, kBc1Gray, 8u);
         outBlockBytes = 8u;
         outBlockDim = 4u;
         return true;
+    case DXGI_FORMAT_BC1_UNORM_SRGB:
+        std::memcpy(outBlock, kBc1SrgbGray, 8u);
+        outBlockBytes = 8u;
+        outBlockDim = 4u;
+        return true;
     case DXGI_FORMAT_BC2_UNORM:
-    case DXGI_FORMAT_BC2_UNORM_SRGB:
         std::memset(outBlock, 0xFF, 8u);
         std::memcpy(outBlock + 8u, kBc1Gray, 8u);
         outBlockBytes = 16u;
         outBlockDim = 4u;
         return true;
-    case DXGI_FORMAT_BC3_UNORM:
-    case DXGI_FORMAT_BC3_UNORM_SRGB: {
+    case DXGI_FORMAT_BC2_UNORM_SRGB:
+        std::memset(outBlock, 0xFF, 8u);
+        std::memcpy(outBlock + 8u, kBc1SrgbGray, 8u);
+        outBlockBytes = 16u;
+        outBlockDim = 4u;
+        return true;
+    case DXGI_FORMAT_BC3_UNORM: {
         static constexpr uint8_t kBc3Alpha[8u] = {0xFFu, 0xFFu, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u};
         std::memcpy(outBlock, kBc3Alpha, 8u);
         std::memcpy(outBlock + 8u, kBc1Gray, 8u);
+        outBlockBytes = 16u;
+        outBlockDim = 4u;
+        return true;
+    }
+    case DXGI_FORMAT_BC3_UNORM_SRGB: {
+        static constexpr uint8_t kBc3Alpha[8u] = {0xFFu, 0xFFu, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u};
+        std::memcpy(outBlock, kBc3Alpha, 8u);
+        std::memcpy(outBlock + 8u, kBc1SrgbGray, 8u);
         outBlockBytes = 16u;
         outBlockDim = 4u;
         return true;
@@ -1643,8 +1672,12 @@ bool FillNeutralGrayBlockBytes(
         outBlockDim = 4u;
         return true;
     case DXGI_FORMAT_BC7_UNORM:
-    case DXGI_FORMAT_BC7_UNORM_SRGB:
         std::memcpy(outBlock, kBc7Gray.data(), 16u);
+        outBlockBytes = 16u;
+        outBlockDim = 4u;
+        return true;
+    case DXGI_FORMAT_BC7_UNORM_SRGB:
+        std::memcpy(outBlock, kBc7SrgbGray.data(), 16u);
         outBlockBytes = 16u;
         outBlockDim = 4u;
         return true;
@@ -1658,18 +1691,10 @@ DXGI_FORMAT ResolveNeutralGrayCopyFormat(DXGI_FORMAT resourceFmt, DXGI_FORMAT se
     if (!IsTypelessFormat(resourceFmt)) {
         return resourceFmt;
     }
-    // Pure UNORM/SRGB typeless families have no float/integer/SNORM members.
-    switch (resourceFmt) {
-    case DXGI_FORMAT_BC1_TYPELESS:      return DXGI_FORMAT_BC1_UNORM;
-    case DXGI_FORMAT_BC2_TYPELESS:      return DXGI_FORMAT_BC2_UNORM;
-    case DXGI_FORMAT_BC3_TYPELESS:      return DXGI_FORMAT_BC3_UNORM;
-    case DXGI_FORMAT_BC7_TYPELESS:      return DXGI_FORMAT_BC7_UNORM;
-    case DXGI_FORMAT_B8G8R8A8_TYPELESS: return DXGI_FORMAT_B8G8R8A8_UNORM;
-    case DXGI_FORMAT_B8G8R8X8_TYPELESS: return DXGI_FORMAT_B8G8R8X8_UNORM;
-    default: break;
-    }
-    // Mixed typeless families (could be UNORM/SRGB or SNORM/UINT/SINT/FLOAT):
-    // require semanticHintFmt to confirm UNORM/SRGB (or R8G8B8A8_TYPELESS default).
+    // Honor concrete typed view/resource hints FIRST across ALL typeless families
+    // (including BC1/BC2/BC3/BC7/BGRA8/BGRX8_TYPELESS) so _UNORM_SRGB views receive
+    // sRGB-encoded mid-gray (~187..188 -> linear 0.50) instead of 0x80 (-> linear 0.216,
+    // which YCbCr decoders turn into bright neon green).
     if (semanticHintFmt != DXGI_FORMAT_UNKNOWN && !IsTypelessFormat(semanticHintFmt)) {
         std::byte unusedBlock[16u]{};
         UINT unusedBytes = 0u, unusedDim = 1u;
@@ -1678,6 +1703,17 @@ DXGI_FORMAT ResolveNeutralGrayCopyFormat(DXGI_FORMAT resourceFmt, DXGI_FORMAT se
             return semanticHintFmt;
         }
         return DXGI_FORMAT_UNKNOWN;
+    }
+    // Pure UNORM/SRGB typeless families have no float/integer/SNORM members:
+    // default to UNORM when no concrete typed hint is known yet.
+    switch (resourceFmt) {
+    case DXGI_FORMAT_BC1_TYPELESS:      return DXGI_FORMAT_BC1_UNORM;
+    case DXGI_FORMAT_BC2_TYPELESS:      return DXGI_FORMAT_BC2_UNORM;
+    case DXGI_FORMAT_BC3_TYPELESS:      return DXGI_FORMAT_BC3_UNORM;
+    case DXGI_FORMAT_BC7_TYPELESS:      return DXGI_FORMAT_BC7_UNORM;
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS: return DXGI_FORMAT_B8G8R8A8_UNORM;
+    case DXGI_FORMAT_B8G8R8X8_TYPELESS: return DXGI_FORMAT_B8G8R8X8_UNORM;
+    default: break;
     }
     if (resourceFmt == DXGI_FORMAT_R8G8B8A8_TYPELESS) {
         return DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -1690,6 +1726,21 @@ DXGI_FORMAT ResolveNeutralGrayCopyFormat(DXGI_FORMAT resourceFmt, DXGI_FORMAT se
     }
     if (resourceFmt == DXGI_FORMAT_BC5_TYPELESS) {
         return DXGI_FORMAT_BC5_UNORM;
+    }
+    // 1/2-channel typeless chroma/luma textures (e.g. placed R8G8_TYPELESS YCbCr
+    // octahedral imposter chroma atlases created before any typed SRV view hint):
+    // concrete non-UNORM hints (UINT/SNORM/FLOAT) already exited above at line 1705.
+    if (resourceFmt == DXGI_FORMAT_R8G8_TYPELESS) {
+        return DXGI_FORMAT_R8G8_UNORM;
+    }
+    if (resourceFmt == DXGI_FORMAT_R16G16_TYPELESS) {
+        return DXGI_FORMAT_R16G16_UNORM;
+    }
+    if (resourceFmt == DXGI_FORMAT_R8_TYPELESS) {
+        return DXGI_FORMAT_R8_UNORM;
+    }
+    if (resourceFmt == DXGI_FORMAT_R16_TYPELESS) {
+        return DXGI_FORMAT_R16_UNORM;
     }
     return DXGI_FORMAT_UNKNOWN;
 }

@@ -795,7 +795,7 @@ private:
         std::vector<UINT> mipTilesPerSlice;
         std::vector<SubresourceTileAlloc> stdMipAllocs, tailAllocs;
     };
-    static constexpr UINT kMaxNeutralTileSlots = 16u;
+    static constexpr UINT kMaxNeutralTileSlots = 32u;
     struct NeutralTileEntry {
         DXGI_FORMAT normFmt = DXGI_FORMAT_UNKNOWN;
         UINT tileIdx = 0u;
@@ -1151,7 +1151,7 @@ private:
         dev.tileQueue->UpdateTileMappings(res, 1u, &coord, &region, nullptr, 1u, &flag, nullptr, &tiles, D3D12_TILE_MAPPING_FLAG_NONE);
     }
 
-    static DXGI_FORMAT NormalizeNeutralTileFormat(DXGI_FORMAT fmt) noexcept
+    static DXGI_FORMAT StripSrgbForTileResourceFormat(DXGI_FORMAT fmt) noexcept
     {
         switch (fmt) {
         case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -1165,6 +1165,26 @@ private:
         }
     }
 
+    static constexpr std::array<uint8_t, 16u> MakeNeutralTileBc7Block(uint32_t rgb7) noexcept
+    {
+        std::array<uint8_t, 16u> out{};
+        UINT bitPos = 0u;
+        const auto writeBits = [&](uint32_t value, UINT count) noexcept {
+            for (UINT i = 0u; i < count; ++i, ++bitPos) {
+                if ((value >> i) & 1u) {
+                    out[bitPos >> 3u] = static_cast<uint8_t>(out[bitPos >> 3u] | (1u << (bitPos & 7u)));
+                }
+            }
+        };
+        writeBits(0x40u, 7u);
+        writeBits(rgb7, 7u); writeBits(rgb7, 7u);
+        writeBits(rgb7, 7u); writeBits(rgb7, 7u);
+        writeBits(rgb7, 7u); writeBits(rgb7, 7u);
+        writeBits(127u, 7u); writeBits(127u, 7u);
+        writeBits(1u, 1u); writeBits(1u, 1u);
+        return out;
+    }
+
     static bool FillNeutralTileBlockBytes(
         DXGI_FORMAT normFmt, std::byte outBlock[16], UINT& outBlockBytes, UINT& outBlockDim) noexcept
     {
@@ -1172,31 +1192,24 @@ private:
         outBlockDim = 1u;
         std::memset(outBlock, 0, 16u);
         static constexpr uint8_t kBc1Gray[8u] = {0x10u, 0x84u, 0xEFu, 0x7Bu, 0xAAu, 0xAAu, 0xAAu, 0xAAu};
+        static constexpr uint8_t kBc1SrgbGray[8u] = {0xF7u, 0xBDu, 0xD7u, 0xBDu, 0xAAu, 0xAAu, 0xAAu, 0xAAu};
         static constexpr uint8_t kBc4Gray[8u] = {0x80u, 0x80u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u};
-        static constexpr auto kBc7Gray = []() constexpr noexcept {
-            std::array<uint8_t, 16u> out{};
-            UINT bitPos = 0u;
-            const auto writeBits = [&](uint32_t value, UINT count) noexcept {
-                for (UINT i = 0u; i < count; ++i, ++bitPos) {
-                    if ((value >> i) & 1u) {
-                        out[bitPos >> 3u] = static_cast<uint8_t>(out[bitPos >> 3u] | (1u << (bitPos & 7u)));
-                    }
-                }
-            };
-            writeBits(0x40u, 7u);
-            writeBits(64u, 7u); writeBits(64u, 7u);
-            writeBits(64u, 7u); writeBits(64u, 7u);
-            writeBits(64u, 7u); writeBits(64u, 7u);
-            writeBits(127u, 7u); writeBits(127u, 7u);
-            writeBits(1u, 1u); writeBits(1u, 1u);
-            return out;
-        }();
+        static constexpr auto kBc7Gray = MakeNeutralTileBc7Block(64u);
+        static constexpr auto kBc7SrgbGray = MakeNeutralTileBc7Block(94u);
         switch (normFmt) {
         case DXGI_FORMAT_R8G8B8A8_UNORM:
         case DXGI_FORMAT_B8G8R8A8_UNORM:
         case DXGI_FORMAT_B8G8R8X8_UNORM: {
             static constexpr uint8_t kRgba8[4u] = {0x80u, 0x80u, 0x80u, 0xFFu};
             std::memcpy(outBlock, kRgba8, 4u);
+            outBlockBytes = 4u;
+            return true;
+        }
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB: {
+            static constexpr uint8_t kRgba8Srgb[4u] = {0xBCu, 0xBCu, 0xBCu, 0xFFu};
+            std::memcpy(outBlock, kRgba8Srgb, 4u);
             outBlockBytes = 4u;
             return true;
         }
@@ -1239,9 +1252,20 @@ private:
             outBlockBytes = 8u;
             outBlockDim = 4u;
             return true;
+        case DXGI_FORMAT_BC1_UNORM_SRGB:
+            std::memcpy(outBlock, kBc1SrgbGray, 8u);
+            outBlockBytes = 8u;
+            outBlockDim = 4u;
+            return true;
         case DXGI_FORMAT_BC2_UNORM:
             std::memset(outBlock, 0xFF, 8u);
             std::memcpy(outBlock + 8u, kBc1Gray, 8u);
+            outBlockBytes = 16u;
+            outBlockDim = 4u;
+            return true;
+        case DXGI_FORMAT_BC2_UNORM_SRGB:
+            std::memset(outBlock, 0xFF, 8u);
+            std::memcpy(outBlock + 8u, kBc1SrgbGray, 8u);
             outBlockBytes = 16u;
             outBlockDim = 4u;
             return true;
@@ -1249,6 +1273,14 @@ private:
             static constexpr uint8_t kBc3Alpha[8u] = {0xFFu, 0xFFu, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u};
             std::memcpy(outBlock, kBc3Alpha, 8u);
             std::memcpy(outBlock + 8u, kBc1Gray, 8u);
+            outBlockBytes = 16u;
+            outBlockDim = 4u;
+            return true;
+        }
+        case DXGI_FORMAT_BC3_UNORM_SRGB: {
+            static constexpr uint8_t kBc3Alpha[8u] = {0xFFu, 0xFFu, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u};
+            std::memcpy(outBlock, kBc3Alpha, 8u);
+            std::memcpy(outBlock + 8u, kBc1SrgbGray, 8u);
             outBlockBytes = 16u;
             outBlockDim = 4u;
             return true;
@@ -1269,6 +1301,11 @@ private:
             outBlockBytes = 16u;
             outBlockDim = 4u;
             return true;
+        case DXGI_FORMAT_BC7_UNORM_SRGB:
+            std::memcpy(outBlock, kBc7SrgbGray.data(), 16u);
+            outBlockBytes = 16u;
+            outBlockDim = 4u;
+            return true;
         default:
             return false;
         }
@@ -1282,7 +1319,9 @@ private:
             shape.WidthInTexels == 0u || shape.HeightInTexels == 0u || shape.DepthInTexels != 1u) {
             return false;
         }
-        const DXGI_FORMAT normFmt = NormalizeNeutralTileFormat(concreteFmt);
+        // Keep _UNORM_SRGB distinct from _UNORM so sRGB-sampled reserved top mips
+        // receive sRGB-encoded mid-gray (~188..189 -> linear ~0.50) rather than 0x80 (-> 0.216).
+        const DXGI_FORMAT normFmt = concreteFmt;
         for (const auto& e : dev.neutralTiles) {
             if (e.normFmt == normFmt && e.tileW == shape.WidthInTexels && e.tileH == shape.HeightInTexels) {
                 outTileIdx = e.tileIdx;
@@ -1315,7 +1354,7 @@ private:
         hDesc.Height = shape.HeightInTexels;
         hDesc.DepthOrArraySize = 1u;
         hDesc.MipLevels = 1u;
-        hDesc.Format = normFmt;
+        hDesc.Format = StripSrgbForTileResourceFormat(normFmt);
         hDesc.SampleDesc = {1u, 0u};
         hDesc.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
         hDesc.Flags = D3D12_RESOURCE_FLAG_NONE;

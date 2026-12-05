@@ -398,7 +398,7 @@ struct UmaTextureLifecycleHelper {
                     const bool isProdUp =
                         (upFn == &ScarlettUmaUploader::UploadTextureCallback && upCtx != nullptr);
                     const DXGI_FORMAT upNeutralSemFmt = ResolveNeutralGraySemanticHint(
-                        DXGI_FORMAT_UNKNOWN, req.cohEntry.resolvedScarlettDesc.Format);
+                        req.cohEntry.neutralHintFmt, req.cohEntry.resolvedScarlettDesc.Format);
                     const bool canSeedUpNeutral =
                         (ResolveNeutralGrayCopyFormat(req.createFmt, upNeutralSemFmt) != DXGI_FORMAT_UNKNOWN);
                     upHasZeroSubres =
@@ -471,7 +471,17 @@ struct UmaTextureLifecycleHelper {
                     out.upgradedTex = req.oldResource;
                 } else if (SUCCEEDED(upHr)) {
                     // Upload returned S_FALSE (all-zero pages): preserve current ResourceMinLODClamp
-                    // so GPU never samples unuploaded zero tiles; keep VRAM accounting consistent.
+                    // so GPU never samples unuploaded zero tiles, and seed the newly mapped heap
+                    // tiles with neutral mid-gray so Load()/Gather() never read (0,0,0,0).
+                    if (needsUpload && req.newBaseMip < prevLodBase) {
+                        const DXGI_FORMAT seedSemFmt = ResolveNeutralGraySemanticHint(
+                            req.cohEntry.neutralHintFmt, req.cohEntry.resolvedScarlettDesc.Format);
+                        const D3D12_RESOURCE_DESC resNativeDesc = req.oldResource->GetDesc();
+                        (void)UploadNeutralGrayTextureMips(
+                            &self, self.device_.Get(), req.oldResource, resNativeDesc,
+                            req.newBaseMip, prevLodBase - req.newBaseMip,
+                            /*waitReservedTilePool=*/true, seedSemFmt);
+                    }
                     if (addedVramBytes > 0ull) {
                         std::shared_ptr<ScarlettVramBudget> upBudget;
                         const auto key = ToUmaTextureKey(req.lookupKey);
@@ -525,7 +535,7 @@ struct UmaTextureLifecycleHelper {
         const bool isProdUp =
             (upFn == &ScarlettUmaUploader::UploadTextureCallback && upCtx != nullptr);
         const DXGI_FORMAT upNeutralSemFmt = ResolveNeutralGraySemanticHint(
-            DXGI_FORMAT_UNKNOWN, req.cohEntry.resolvedScarlettDesc.Format);
+            req.cohEntry.neutralHintFmt, req.cohEntry.resolvedScarlettDesc.Format);
         const bool canSeedUpNeutral =
             (ResolveNeutralGrayCopyFormat(upgradedDesc.Format, upNeutralSemFmt) != DXGI_FORMAT_UNKNOWN);
         const bool upHasZeroSubres =
@@ -986,12 +996,15 @@ struct UmaTextureLifecycleHelper {
         const uint64_t initXcrdapiEpoch = (req.curXcrdapiEpoch != 0ull)
             ? req.curXcrdapiEpoch : xcrdapiTracker.CurrentEpoch();
         const UINT64 initXmemGen = QueryXMemMappingGenerationSrv();
+        const DXGI_FORMAT initNeutralHintFmt =
+            ResolveNeutralGraySemanticHint(req.viewFmt, req.resolvedScarlettDesc.Format);
         UmaTextureCoherencyCache::Instance().Upsert(
             tex, UmaTextureCoherencyEntry{
                 req.titleAddr, static_cast<UINT64>(req.layout.totalSizeBytes),
                 initDigestLo, initDigestHi, uploadedMinMip, uploadedAny, hasInitDigest,
                 req.isPinned, req.resolvedScarlettDesc, initFrame, allocBaseMip,
-                initXcrdapiEpoch, initXmemGen, req.minResidentMip, heldBytes});
+                initXcrdapiEpoch, initXmemGen, req.minResidentMip, heldBytes, 0ull, false,
+                initNeutralHintFmt});
         const bool needsActiveRecheck =
             (allocBaseMip > req.minResidentMip) || !uploadedAny || (uploadedMinMip > req.minResidentMip);
         if (needsActiveRecheck || isStreamingCandidate) {
@@ -1281,7 +1294,7 @@ struct UmaTextureLifecycleHelper {
         const UINT checkStartMip = partialZeroHeadSplit ? exactNonZeroMip : allocatedBaseMip;
         const bool nonReservedHasZeroSubres =
             canSeedNeutralGray && isProdUploader && !isReservedStreaming && !allCommittedMipsZero &&
-            !deferMipClampedUpload &&
+            (allocatedBaseMip > 0u || !deferMipClampedUpload) &&
             (req.layout.slices > 1u || req.layout.mipLevels > checkStartMip + 1u) &&
             HasAnyZeroOrUnreadableMipOrSlice(req.layout, readableAddr, checkStartMip, req.layout.mipLevels);
         UINT preSeededHeadMips = 0u;

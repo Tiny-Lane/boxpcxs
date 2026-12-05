@@ -1734,9 +1734,11 @@ static void CheckNeutralGrayGpuParity() {
 
     void* const reservePlacedPtr = ::VirtualAlloc(nullptr, 256u * 1024u, MEM_RESERVE, PAGE_NOACCESS);
     void* const reserveStreamPtr = ::VirtualAlloc(nullptr, 256u * 1024u, MEM_RESERVE, PAGE_NOACCESS);
+    void* const reserveSrgbStreamPtr = ::VirtualAlloc(nullptr, 256u * 1024u, MEM_RESERVE, PAGE_NOACCESS);
     void* const commitPtr = ::VirtualAlloc(nullptr, 131072u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     void* const commitZeroStreamPtr = ::VirtualAlloc(nullptr, 4096u * 1024u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     CHECK(reservePlacedPtr != nullptr && reserveStreamPtr != nullptr &&
+          reserveSrgbStreamPtr != nullptr &&
           commitPtr != nullptr && commitZeroStreamPtr != nullptr);
 
     D3D12_RESOURCE_DESC partialBc1Desc{};
@@ -1794,6 +1796,7 @@ static void CheckNeutralGrayGpuParity() {
     void* bc5TailZeroPtr = nullptr;
     void* bc5UpgradeZeroTailPtr = nullptr;
     void* bc5PartialTailMipPtr = nullptr;
+    void* typelessChromaZeroPtr = nullptr;
 
     {
         ComPtr<ID3D12CommandAllocator> alloc;
@@ -1982,7 +1985,8 @@ static void CheckNeutralGrayGpuParity() {
         auto writeRawTex2dSrv = [&](UINT slot, DXGI_FORMAT resFmt, UINT width, UINT height,
                                     UINT16 mips, UINT64 titleAddr,
                                     DXGI_FORMAT viewFmt = DXGI_FORMAT_UNKNOWN,
-                                    UINT mostDetailedMip = 0u) {
+                                    UINT mostDetailedMip = 0u,
+                                    UINT srvMipLevels = 0u) {
             D3D12_RESOURCE_DESC rdesc{};
             rdesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
             rdesc.Width = width;
@@ -1997,7 +2001,8 @@ static void CheckNeutralGrayGpuParity() {
             srv.Format = (viewFmt != DXGI_FORMAT_UNKNOWN) ? viewFmt : resFmt;
             srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
             srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-            srv.Texture2D = {mostDetailedMip, static_cast<UINT>(mips) - mostDetailedMip, 0u, 0.0f};
+            const UINT effSrvMips = (srvMipLevels != 0u) ? srvMipLevels : (static_cast<UINT>(mips) - mostDetailedMip);
+            srv.Texture2D = {mostDetailedMip, effSrvMips, 0u, 0.0f};
             std::memcpy(rawView, &srv, sizeof(srv));
             std::memcpy(rawView + 0x28u, &titleAddr, sizeof(titleAddr));
             writeSrvX(rawDev, &rdesc, rawView, visCpuAt(slot).ptr);
@@ -2024,10 +2029,15 @@ static void CheckNeutralGrayGpuParity() {
         struct ColorPhCase { DXGI_FORMAT fmt; const char* name; };
         const ColorPhCase colorPhFmts[] = {
             {DXGI_FORMAT_R8G8B8A8_UNORM, "placeholder_RGBA8"},
+            {DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, "placeholder_RGBA8_SRGB"},
             {DXGI_FORMAT_BC1_UNORM, "placeholder_BC1"},
+            {DXGI_FORMAT_BC1_UNORM_SRGB, "placeholder_BC1_SRGB"},
             {DXGI_FORMAT_BC2_UNORM, "placeholder_BC2"},
+            {DXGI_FORMAT_BC2_UNORM_SRGB, "placeholder_BC2_SRGB"},
             {DXGI_FORMAT_BC3_UNORM, "placeholder_BC3"},
+            {DXGI_FORMAT_BC3_UNORM_SRGB, "placeholder_BC3_SRGB"},
             {DXGI_FORMAT_BC7_UNORM, "placeholder_BC7"},
+            {DXGI_FORMAT_BC7_UNORM_SRGB, "placeholder_BC7_SRGB"},
         };
         for (const auto& tc : colorPhFmts) {
             const UINT slot = nextSlot++;
@@ -2661,12 +2671,138 @@ static void CheckNeutralGrayGpuParity() {
             CHECK(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u);
         }
 
+        // 13) Phase 21: _UNORM_SRGB neutral mid-gray parity across typeless-promoted streaming
+        //     textures (Reserved MEM_RESERVE with REUSE_SINGLE_TILE neutral top mips, committed-zero
+        //     BC7_TYPELESS/BC7_UNORM_SRGB & BC3_UNORM_SRGB). Hardware sRGB->linear decoding must yield
+        //     ~0.50 (127..131/255) instead of 0x80 -> 0.216 (which YCbCr turns into (0,190,0) green).
+        {
+            uint32_t vals[7]{};
+            // 13a) Reserved MEM_RESERVE BC7_UNORM_SRGB (promoted internally to BC7_TYPELESS):
+            //      both packed mip-tail and unmapped top-mip REUSE_SINGLE_TILE neutral tile must sample ~0.50 linear.
+            const UINT64 srgbReserveVa = reinterpret_cast<UINT64>(reserveSrgbStreamPtr);
+            const UINT srgbResTailSlot = nextSlot++;
+            writeRawTex2dSrv(srgbResTailSlot, DXGI_FORMAT_BC7_UNORM_SRGB, 256u, 256u, 9u, srgbReserveVa);
+            runSample(srgbResTailSlot, vals);
+            assertNeutralGrayRgb("mem_reserve_BC7_SRGB_reserved_tail", vals);
+
+            // Force sampling mip 0 directly via a 1-mip SRV (hits REUSE_SINGLE_TILE top mip).
+            const UINT srgbResTopSlot = nextSlot++;
+            writeRawTex2dSrv(srgbResTopSlot, DXGI_FORMAT_BC7_UNORM_SRGB, 256u, 256u, 9u, srgbReserveVa,
+                             DXGI_FORMAT_BC7_UNORM_SRGB, 0u, 1u);
+            runSample(srgbResTopSlot, vals);
+            assertNeutralGrayRgb("mem_reserve_BC7_SRGB_reserved_top", vals);
+
+            // 13b) Committed all-zero BC7/BC1/RGBA8_TYPELESS viewed as _UNORM_SRGB + BC3_UNORM_SRGB.
+            const UINT64 zSrgbBase = reinterpret_cast<UINT64>(commitZeroStreamPtr) + 1048576ull;
+            const UINT srgbZeroBc7Slot = nextSlot++;
+            writeRawTex2dSrv(srgbZeroBc7Slot, DXGI_FORMAT_BC7_TYPELESS, 256u, 256u, 9u,
+                             zSrgbBase, DXGI_FORMAT_BC7_UNORM_SRGB);
+            runSample(srgbZeroBc7Slot, vals);
+            assertNeutralGrayRgb("mem_commit_zero_BC7_TYPELESS_SRGB", vals);
+
+            const UINT srgbZeroBc3Slot = nextSlot++;
+            writeRawTex2dSrv(srgbZeroBc3Slot, DXGI_FORMAT_BC3_UNORM_SRGB, 256u, 256u, 1u,
+                             zSrgbBase + 262144ull);
+            runSample(srgbZeroBc3Slot, vals);
+            assertNeutralGrayRgb("mem_commit_zero_BC3_SRGB_1mip", vals);
+
+            const UINT srgbZeroBc1Slot = nextSlot++;
+            writeRawTex2dSrv(srgbZeroBc1Slot, DXGI_FORMAT_BC1_TYPELESS, 256u, 256u, 1u,
+                             zSrgbBase + 393216ull, DXGI_FORMAT_BC1_UNORM_SRGB);
+            runSample(srgbZeroBc1Slot, vals);
+            assertNeutralGrayRgb("mem_commit_zero_BC1_TYPELESS_SRGB", vals);
+
+            const UINT srgbZeroRgbaSlot = nextSlot++;
+            writeRawTex2dSrv(srgbZeroRgbaSlot, DXGI_FORMAT_R8G8B8A8_TYPELESS, 256u, 256u, 9u,
+                             reinterpret_cast<UINT64>(commitZeroStreamPtr) + 3584ull * 1024ull,
+                             DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+            runSample(srgbZeroRgbaSlot, vals);
+            assertNeutralGrayRgb("mem_commit_zero_RGBA8_TYPELESS_SRGB", vals);
+        }
+
+        // 14) Phase 22/24: Placed 1/2-channel typeless chroma/luma textures (R8G8_TYPELESS,
+        //     R16G16_TYPELESS, R8_TYPELESS, R16_TYPELESS, BC5_TYPELESS) created on all-zero
+        //     committed memory before any typed view hint must seed neutral 0x80/0x8000 mid-gray,
+        //     while a deferred WriteShaderResourceViewX R8G8_TYPELESS texture with real non-zero
+        //     pixels in RAM must materialize and sample its real pixels (never placeholder/green).
+        {
+            typelessChromaZeroPtr = ::VirtualAlloc(
+                nullptr, 768u * 1024u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            CHECK(typelessChromaZeroPtr != nullptr);
+            const UINT64 baseVa = reinterpret_cast<UINT64>(typelessChromaZeroPtr);
+            struct PlacedTypelessChromaCase {
+                DXGI_FORMAT resFmt;
+                DXGI_FORMAT srvFmt;
+                UINT channels;
+                UINT64 offsetBytes;
+                const char* label;
+            };
+            const PlacedTypelessChromaCase chromaCases[] = {
+                {DXGI_FORMAT_R8G8_TYPELESS, DXGI_FORMAT_R8G8_UNORM, 2u, 0ull, "placed_commit_zero_RG8_TYPELESS"},
+                {DXGI_FORMAT_R16G16_TYPELESS, DXGI_FORMAT_R16G16_UNORM, 2u, 131072ull, "placed_commit_zero_RG16_TYPELESS"},
+                {DXGI_FORMAT_R8_TYPELESS, DXGI_FORMAT_R8_UNORM, 1u, 327680ull, "placed_commit_zero_R8_TYPELESS"},
+                {DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_R16_UNORM, 1u, 393216ull, "placed_commit_zero_R16_TYPELESS"},
+                {DXGI_FORMAT_BC5_TYPELESS, DXGI_FORMAT_BC5_UNORM, 2u, 524288ull, "placed_commit_zero_BC5_TYPELESS"},
+            };
+            for (const auto& tc : chromaCases) {
+                D3D12_RESOURCE_DESC td{};
+                td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                td.Width = 64ull;
+                td.Height = 64u;
+                td.DepthOrArraySize = 1u;
+                td.MipLevels = 7u;
+                td.Format = tc.resFmt;
+                td.SampleDesc = {1u, 0u};
+                td.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+                td.Flags = D3D12_RESOURCE_FLAG_NONE;
+                ComPtr<ID3D12Resource> placedTex;
+                CHECK(SUCCEEDED(createPlacedX(
+                    rawDev, baseVa + tc.offsetBytes, &td, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                    IID_PPV_ARGS(placedTex.GetAddressOf()))) && placedTex);
+                D3D12_SHADER_RESOURCE_VIEW_DESC tsrv{};
+                tsrv.Format = tc.srvFmt;
+                tsrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                tsrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                tsrv.Texture2D = {0u, 7u, 0u, 0.0f};
+                const UINT slot = nextSlot++;
+                createSrv(rawDev, placedTex.Get(), &tsrv, visCpuAt(slot));
+                uint32_t vals[7]{};
+                runSample(slot, vals);
+                const bool ok = (tc.channels == 2u)
+                    ? (vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u)
+                    : (vals[0] >= 126u && vals[0] <= 130u);
+                if (!ok) {
+                    std::fprintf(stderr, "CheckNeutralGrayGpuParity[%s]: rg=(%u,%u)\n",
+                                 tc.label, vals[0], vals[1]);
+                }
+                CHECK(ok);
+            }
+            // Real non-zero R8G8_TYPELESS chroma texture (constant 0xC0, 0x40 = 192, 64)
+            // written via WriteShaderResourceViewX must upload and sample its exact RAM pixels.
+            auto* const realChromaPtr = static_cast<uint8_t*>(typelessChromaZeroPtr) + 655360u;
+            for (size_t b = 0u; b + 1u < 114688u; b += 2u) {
+                realChromaPtr[b] = 0xC0u;
+                realChromaPtr[b + 1u] = 0x40u;
+            }
+            const UINT realChromaSlot = nextSlot++;
+            writeRawTex2dSrv(realChromaSlot, DXGI_FORMAT_R8G8_TYPELESS, 64u, 64u, 7u,
+                             baseVa + 655360ull, DXGI_FORMAT_R8G8_UNORM);
+            uint32_t realVals[7]{};
+            runSample(realChromaSlot, realVals);
+            if (!(realVals[0] >= 190u && realVals[0] <= 194u && realVals[1] >= 62u && realVals[1] <= 66u)) {
+                std::fprintf(stderr, "CheckNeutralGrayGpuParity[deferred_real_RG8_TYPELESS]: rg=(%u,%u)\n",
+                             realVals[0], realVals[1]);
+            }
+            CHECK(realVals[0] >= 190u && realVals[0] <= 194u && realVals[1] >= 62u && realVals[1] <= 66u);
+        }
+
         clRelease(rawList);
     }
 
     CHECK(devRelease(rawDev) == 0u);
     CHECK(::VirtualFree(reservePlacedPtr, 0u, MEM_RELEASE) != FALSE);
     CHECK(::VirtualFree(reserveStreamPtr, 0u, MEM_RELEASE) != FALSE);
+    CHECK(::VirtualFree(reserveSrgbStreamPtr, 0u, MEM_RELEASE) != FALSE);
     CHECK(::VirtualFree(commitPtr, 0u, MEM_RELEASE) != FALSE);
     CHECK(::VirtualFree(commitZeroStreamPtr, 0u, MEM_RELEASE) != FALSE);
     CHECK(::VirtualFree(partialCommitPtr, 0u, MEM_RELEASE) != FALSE);
@@ -2676,6 +2812,7 @@ static void CheckNeutralGrayGpuParity() {
     CHECK(::VirtualFree(bc5TailZeroPtr, 0u, MEM_RELEASE) != FALSE);
     CHECK(::VirtualFree(bc5UpgradeZeroTailPtr, 0u, MEM_RELEASE) != FALSE);
     CHECK(::VirtualFree(bc5PartialTailMipPtr, 0u, MEM_RELEASE) != FALSE);
+    CHECK(::VirtualFree(typelessChromaZeroPtr, 0u, MEM_RELEASE) != FALSE);
     std::puts("PASS: real-GPU neutral mid-gray placeholders, deferred textures, committed-zero/partial-zero BC streaming, and MEM_RESERVE tails eliminate YCbCr green");
 }
 

@@ -1848,7 +1848,9 @@ bool TryRecordTranslatedComputeOptimized(
         // dispatches already materialize their exact bound table ranges above.
         if (indexesGlobalHeap && descriptors->HasAnyShaderVisiblePendingRawDirty()) {
             ScopedPhaseTimer subMatDirty(GetPhaseProfileCounters().computeSubMatDirtyTicks);
-            (void)descriptors->MaterializeDirtyForVisibleHeap(state.viewHeap);
+            if (descriptors->MaterializeDirtyForVisibleHeap(state.viewHeap) != 0u) {
+                translated_gfx_detail::NoteDirectBindlessShadowHeapMaterialized();
+            }
         }
         if (needsBindlessUmaRefresh) {
             ScopedPhaseTimer subBindless(GetPhaseProfileCounters().computeSubBindlessUmaTicks);
@@ -2001,6 +2003,7 @@ bool TryRecordTranslatedComputeOptimized(
         }
         if (pc_compat::translated_shader_cache::UsesDirectResourceHeapBufferRead(plan.cs.featureMask) &&
             descriptors && state.viewHeap) {
+            cmdlist_core_detail::FlushPendingBarriersIfAny(self);
             bool emittedGlobalUavBarrier = false;
             (void)translated_gfx_detail::SyncDirectBindlessReadOnlyBufferShadows(
                 self, self->recordingGeneration, desktop, descriptors, state.viewHeap,

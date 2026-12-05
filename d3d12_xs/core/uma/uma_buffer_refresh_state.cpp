@@ -854,6 +854,158 @@ UINT64 HashAndProbePageFastWb(const std::byte* data, size_t bytes, bool& outHasN
     return h;
 }
 
+#if defined(_M_X64) || defined(__x86_64__)
+namespace {
+
+// High-throughput 256-bit AVX2 Write-Back page hash (128B/iter, 4 independent 256-bit
+// accumulators + software prefetch). Callers must invoke _mm256_zeroupper() before return.
+template <bool TrackNonZero>
+__forceinline UINT64 HashPageWbAvx2Body(const std::byte* data, size_t bytes, bool& outHasNonZero) noexcept
+{
+    const long long lenSeed = static_cast<long long>(bytes);
+    __m256i v0 = _mm256_set_epi64x(
+        static_cast<long long>(0xCBF29CE484222325ull) ^ lenSeed,
+        static_cast<long long>(0x9E3779B97F4A7C15ull) ^ lenSeed,
+        static_cast<long long>(0x517CC1B727220A95ull) ^ lenSeed,
+        static_cast<long long>(0x94D049BB133111EBull) ^ lenSeed);
+    __m256i v1 = _mm256_set_epi64x(
+        static_cast<long long>(0xBF58476D1CE4E5B9ull) ^ lenSeed,
+        static_cast<long long>(0xD6E8FEB86659FD93ull) ^ lenSeed,
+        static_cast<long long>(0xA0761D6478BD642Full) ^ lenSeed,
+        static_cast<long long>(0xE7037ED1A0B428DBull) ^ lenSeed);
+    __m256i v2 = _mm256_set_epi64x(
+        static_cast<long long>(0x8EBC6AF09C88C6E3ull) ^ lenSeed,
+        static_cast<long long>(0x589965CC75374CC3ull) ^ lenSeed,
+        static_cast<long long>(0x1D8E4E27C47D124Full) ^ lenSeed,
+        static_cast<long long>(0xEB44ACCAB455D165ull) ^ lenSeed);
+    __m256i v3 = _mm256_set_epi64x(
+        static_cast<long long>(0x243F6A8885A308D3ull) ^ lenSeed,
+        static_cast<long long>(0x13198A2E03707344ull) ^ lenSeed,
+        static_cast<long long>(0xA4093822299F31D0ull) ^ lenSeed,
+        static_cast<long long>(0x082EFA98EC4E6C89ull) ^ lenSeed);
+    __m256i vOr = _mm256_setzero_si256();
+    static_cast<void>(vOr);
+    const __m256i kMul0 = _mm256_set1_epi32(static_cast<int>(0x9E3779B1u));
+    const __m256i kMul1 = _mm256_set1_epi32(static_cast<int>(0x85EBCA77u));
+
+    size_t offset = 0u;
+    for (; bytes - offset >= 128u; offset += 128u) {
+        if (offset + 576u < bytes) {
+            _mm_prefetch(reinterpret_cast<const char*>(data + offset + 512u), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(data + offset + 576u), _MM_HINT_T0);
+        }
+        const __m256i d0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + offset + 0u));
+        const __m256i d1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + offset + 32u));
+        const __m256i d2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + offset + 64u));
+        const __m256i d3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + offset + 96u));
+        if constexpr (TrackNonZero) {
+            vOr = _mm256_or_si256(vOr, _mm256_or_si256(_mm256_or_si256(d0, d1), _mm256_or_si256(d2, d3)));
+        }
+        v0 = _mm256_add_epi64(_mm256_mul_epu32(_mm256_xor_si256(v0, d0), kMul0), _mm256_srli_epi64(d0, 32));
+        v1 = _mm256_add_epi64(_mm256_mul_epu32(_mm256_xor_si256(v1, d1), kMul1), _mm256_srli_epi64(d1, 32));
+        v2 = _mm256_add_epi64(_mm256_mul_epu32(_mm256_xor_si256(v2, d2), kMul0), _mm256_srli_epi64(d2, 32));
+        v3 = _mm256_add_epi64(_mm256_mul_epu32(_mm256_xor_si256(v3, d3), kMul1), _mm256_srli_epi64(d3, 32));
+        v0 = _mm256_xor_si256(v0, _mm256_shuffle_epi32(v2, _MM_SHUFFLE(1, 0, 3, 2)));
+        v1 = _mm256_xor_si256(v1, _mm256_shuffle_epi32(v3, _MM_SHUFFLE(2, 3, 0, 1)));
+    }
+    for (; bytes - offset >= 32u; offset += 32u) {
+        const __m256i d0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + offset));
+        if constexpr (TrackNonZero) {
+            vOr = _mm256_or_si256(vOr, d0);
+        }
+        v0 = _mm256_add_epi64(_mm256_mul_epu32(_mm256_xor_si256(v0, d0), kMul0), _mm256_srli_epi64(d0, 32));
+        v0 = _mm256_xor_si256(v0, _mm256_shuffle_epi32(v0, _MM_SHUFFLE(1, 0, 3, 2)));
+    }
+
+    const __m256i m01 = _mm256_xor_si256(v0, _mm256_add_epi64(v1, _mm256_slli_epi64(v1, 13)));
+    const __m256i m23 = _mm256_xor_si256(v2, _mm256_add_epi64(v3, _mm256_slli_epi64(v3, 29)));
+    const __m256i folded = _mm256_xor_si256(m01, _mm256_shuffle_epi32(m23, _MM_SHUFFLE(2, 3, 0, 1)));
+    alignas(32) UINT64 lanes[4]{};
+    _mm256_store_si256(reinterpret_cast<__m256i*>(lanes), folded);
+    UINT64 h = _mm_crc32_u64(lanes[0] ^ static_cast<UINT64>(bytes), lanes[1]);
+    h = _mm_crc32_u64(h ^ (lanes[2] << 17u) ^ (lanes[2] >> 47u), lanes[3]);
+    h ^= lanes[0] ^ ((lanes[1] << 13u) | (lanes[1] >> 51u)) ^
+         ((lanes[2] << 29u) | (lanes[2] >> 35u)) ^ ((lanes[3] << 47u) | (lanes[3] >> 17u));
+
+    UINT64 orAccum = 0ull;
+    static_cast<void>(orAccum);
+    if constexpr (TrackNonZero) {
+        orAccum = (_mm256_testz_si256(vOr, vOr) == 0) ? 1ull : 0ull;
+    }
+    for (; bytes - offset >= sizeof(UINT64); offset += sizeof(UINT64)) {
+        UINT64 word = 0ull;
+        std::memcpy(&word, data + offset, sizeof(word));
+        if constexpr (TrackNonZero) {
+            orAccum |= word;
+        }
+        h = _mm_crc32_u64(h, word) ^ (word * 0x9E3779B185EBCA87ull);
+    }
+    for (; offset < bytes; ++offset) {
+        const UINT64 b = static_cast<UINT64>(std::to_integer<uint8_t>(data[offset]));
+        if constexpr (TrackNonZero) {
+            orAccum |= b;
+        }
+        h ^= b;
+        h *= 0x100000001B3ull;
+    }
+    h ^= (h >> 33u);
+    h *= 0xFF51AFD7ED558CCDull;
+    h ^= (h >> 33u);
+    if constexpr (TrackNonZero) {
+        outHasNonZero = (orAccum != 0ull);
+    } else {
+        static_cast<void>(outHasNonZero);
+    }
+    return h;
+}
+
+__declspec(noinline) UINT64 HashAndProbePageWbAvx2NoInline(
+    const std::byte* data, size_t bytes, bool& outHasNonZero) noexcept
+{
+    const UINT64 h = HashPageWbAvx2Body<true>(data, bytes, outHasNonZero);
+    _mm256_zeroupper();
+    return h;
+}
+
+__declspec(noinline) void HashBlockPagesWbAvx2Core(
+    const std::byte* basePtr, size_t pageCount, UINT64 lastPageBytes, UINT64* outHashes) noexcept
+{
+    bool dummyNz = false;
+    for (size_t i = 0u; i < pageCount; ++i) {
+        const size_t len = (i + 1u == pageCount)
+            ? static_cast<size_t>(lastPageBytes)
+            : static_cast<size_t>(kSubPageBytes);
+        const std::byte* p = basePtr + i * static_cast<size_t>(kSubPageBytes);
+        if (len >= 128u) {
+            outHashes[i] = HashPageWbAvx2Body<false>(p, len, dummyNz);
+        } else {
+            outHashes[i] = HashAndProbePageFastWb(p, len, dummyNz);
+        }
+    }
+    _mm256_zeroupper();
+}
+
+} // namespace
+#endif
+
+UINT64 HashAndProbePageWbAvx2(const std::byte* data, size_t bytes, bool& outHasNonZero) noexcept
+{
+#if defined(_M_X64) || defined(__x86_64__)
+    if (bytes >= 128u && HasUmaAvx2Runtime()) {
+        return HashAndProbePageWbAvx2NoInline(data, bytes, outHasNonZero);
+    }
+#endif
+    return HashAndProbePageFastWb(data, bytes, outHasNonZero);
+}
+
+UINT64 HashAndProbePageForDomain(
+    const std::byte* data, size_t bytes, bool& outHasNonZero, bool fastWb) noexcept
+{
+    return fastWb
+        ? HashAndProbePageWbAvx2(data, bytes, outHasNonZero)
+        : HashAndProbePageFastWb(data, bytes, outHasNonZero);
+}
+
 __declspec(noinline) bool HashAndProbeCpuUmaRangeGuarded(
     UINT64 cpuVa, size_t bytes, UINT64& outHash, bool& outHasNonZero, bool fastWb) noexcept
 {
@@ -865,12 +1017,12 @@ __declspec(noinline) bool HashAndProbeCpuUmaRangeGuarded(
     __try {
         const auto* const ptr = reinterpret_cast<const std::byte*>(static_cast<uintptr_t>(cpuVa));
         outHash = fastWb
-            ? HashAndProbePageFastWb(ptr, bytes, outHasNonZero)
+            ? HashAndProbePageWbAvx2(ptr, bytes, outHasNonZero)
             : HashAndProbePage(ptr, bytes, outHasNonZero);
         return true;
     } __except (pc_compat::uma_upload_detail::FilterUmaAccessException(GetExceptionCode())) {
 #if defined(_M_X64) || defined(__x86_64__)
-        if (!fastWb && HasUmaAvx2Runtime()) {
+        if (HasUmaAvx2Runtime()) {
             ZeroUpperAvx2NoInline();
         }
 #endif
@@ -896,6 +1048,12 @@ __declspec(noinline) bool HashAndProbeBlockPagesGuarded(
     }
     __try {
         const auto* basePtr = reinterpret_cast<const std::byte*>(static_cast<uintptr_t>(baseCpuVa));
+#if defined(_M_X64) || defined(__x86_64__)
+        if (fastWb && HasUmaAvx2Runtime()) {
+            HashBlockPagesWbAvx2Core(basePtr, pageCount, lastPageBytes, outHashes);
+            return true;
+        }
+#endif
         for (size_t i = 0u; i < pageCount; ++i) {
             const size_t len = (i + 1u == pageCount)
                 ? static_cast<size_t>(lastPageBytes)
@@ -910,7 +1068,7 @@ __declspec(noinline) bool HashAndProbeBlockPagesGuarded(
         return true;
     } __except (pc_compat::uma_upload_detail::FilterUmaAccessException(GetExceptionCode())) {
 #if defined(_M_X64) || defined(__x86_64__)
-        if (!fastWb && HasUmaAvx2Runtime()) {
+        if (HasUmaAvx2Runtime()) {
             ZeroUpperAvx2NoInline();
         }
 #endif

@@ -1,5 +1,6 @@
 #include "../scarlett_descriptor_bridge.h"
 #include "../view_reconcile/packed_hdr_backing.h"
+#include "../core/translated_gfx/direct_bindless_shadow_sync.h"
 
 namespace pc_compat {
 
@@ -559,6 +560,91 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
     if (xrayOn) ::QueryPerformanceCounter(&tXr1);
     // The callback decodes a snapshot. All writes happen in the guarded commit below.
     (void)fn(ctx, req, false, matRes);
+    // Preserve true typed buffer SRVs (e.g. 12-byte R32G32B32_FLOAT vertex/deform
+    // streams or R16G16B16A16_UINT/SINT d16 buffers at 16-byte-aligned ring offsets)
+    // that Decode() carried across as 4-byte-aligned R32_TYPELESS|RAW: D3D12 typed
+    // dx.op.bufferLoad requires a typed SRV (Format != R32_TYPELESS, Flags == NONE)
+    // and exact typed EncodeBufferStride (preserving VIEW_INTEGER/VIEW_SIGNED).
+    if (matRes.ok && !matRes.isUav && !matRes.isNull && !matRes.useDefaultDesc &&
+        !matRes.isDeferredUmaTex && matRes.resource != nullptr &&
+        matRes.srvDesc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER &&
+        matRes.srvDesc.Format == DXGI_FORMAT_R32_TYPELESS &&
+        (matRes.srvDesc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0u &&
+        !req.isUav && req.viewLen >= 0x24u &&
+        srv_backing::ReadU32(reinterpret_cast<const std::byte*>(req.viewBytes), 0x04u) ==
+            static_cast<UINT>(D3D12_SRV_DIMENSION_BUFFER)) {
+        const auto* const viewBytePtr = reinterpret_cast<const std::byte*>(req.viewBytes);
+        const auto origRawFmt = static_cast<DXGI_FORMAT>(srv_backing::ReadU32(viewBytePtr, 0x00u));
+        const UINT origStride = srv_backing::ReadU32(viewBytePtr, 0x1Cu);
+        const UINT origFlags = srv_backing::ReadU32(viewBytePtr, 0x20u);
+        constexpr UINT kStridedTypedFlag = 0x2u;
+        if ((origFlags & static_cast<UINT>(D3D12_BUFFER_SRV_FLAG_RAW)) == 0u) {
+            DXGI_FORMAT origFmt = srv_backing::TranslateScarlettSrvFormat(origRawFmt);
+            if (origFmt != DXGI_FORMAT_UNKNOWN) {
+                if (srv_backing::IsTypelessFormat(origFmt)) {
+                    origFmt = srv_backing::DefaultTypedSrvForTypeless(origFmt);
+                }
+                const UINT origElemBytes = srv_backing::TypedBufferElementBytes(origFmt);
+                const bool strideMatchesTyped =
+                    (origStride == 0u) ||
+                    (((origFlags & kStridedTypedFlag) != 0u) && origStride == origElemBytes);
+                D3D12_FEATURE_DATA_FORMAT_SUPPORT typedFmtSupport{};
+                const bool typedBufSupported = device_ != nullptr &&
+                    view_reconcile_detail::QueryFormatSupport(*device_.Get(), origFmt, typedFmtSupport) &&
+                    (typedFmtSupport.Support1 &
+                        (D3D12_FORMAT_SUPPORT1_BUFFER | D3D12_FORMAT_SUPPORT1_SHADER_LOAD)) ==
+                        (D3D12_FORMAT_SUPPORT1_BUFFER | D3D12_FORMAT_SUPPORT1_SHADER_LOAD);
+                if (origElemBytes > 0u && strideMatchesTyped && typedBufSupported) {
+                    const auto applyTypedView = [&](UINT64 firstElem, UINT64 spanBytes) noexcept {
+                        const UINT64 elemCount64 = spanBytes / static_cast<UINT64>(origElemBytes);
+                        if (elemCount64 == 0ull || elemCount64 > static_cast<UINT64>(UINT_MAX)) {
+                            return;
+                        }
+                        matRes.srvDesc.Format = origFmt;
+                        matRes.srvDesc.Buffer.FirstElement = firstElem;
+                        matRes.srvDesc.Buffer.NumElements = static_cast<UINT>(elemCount64);
+                        matRes.srvDesc.Buffer.StructureByteStride = 0u;
+                        matRes.srvDesc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_NONE;
+                        matRes.encodedStride = EncodeBufferStride(origFmt, 0u, false);
+                    };
+                    if (matRes.uavShadow.shadowResource != nullptr) {
+                        const UINT64 spanBytes = matRes.uavShadow.copyByteSize;
+                        if (spanBytes > 0ull && (spanBytes % static_cast<UINT64>(origElemBytes)) == 0ull) {
+                            applyTypedView(0ull, spanBytes);
+                        }
+                    } else if (matRes.srvDesc.Buffer.FirstElement <= (UINT64_MAX / 4ull)) {
+                        const UINT64 startBytes = matRes.srvDesc.Buffer.FirstElement * 4ull;
+                        const UINT64 spanBytes = static_cast<UINT64>(matRes.srvDesc.Buffer.NumElements) * 4ull;
+                        if (spanBytes > 0ull && (spanBytes % static_cast<UINT64>(origElemBytes)) == 0ull) {
+                            if ((startBytes % static_cast<UINT64>(origElemBytes)) == 0ull) {
+                                applyTypedView(startBytes / static_cast<UINT64>(origElemBytes), spanBytes);
+                            } else {
+                                ID3D12Resource* srcRes = matRes.resource.Get();
+                                if (!matRes.resourceIsNativeUnwrapped) {
+                                    srcRes = ScarlettResource::UnwrapIfMaterialized(srcRes);
+                                }
+                                D3D12_HEAP_PROPERTIES hp{};
+                                if (srcRes &&
+                                    SUCCEEDED(srcRes->GetHeapProperties(&hp, nullptr)) &&
+                                    hp.Type != D3D12_HEAP_TYPE_READBACK) {
+                                    ComPtr<ID3D12Resource> shadowRes;
+                                    if (AcquireUnalignedRawBufferShadow(
+                                            srcRes, startBytes, spanBytes, false, shadowRes) && shadowRes) {
+                                        matRes.uavShadow = BuildBufferRangeShadowEntry(
+                                            shadowRes, srcRes, startBytes, spanBytes, true);
+                                        d3d12_internal::translated_gfx_detail::NoteDirectBindlessShadowHeapMaterialized();
+                                        matRes.resource = std::move(shadowRes);
+                                        matRes.resourceIsNativeUnwrapped = true;
+                                        applyTypedView(0ull, spanBytes);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     if (xrayOn) {
         ::QueryPerformanceCounter(&tXr2);
         cpuMirrorStats_.xrayPendDecCnt.fetch_add(1ull, std::memory_order_relaxed);
@@ -2676,7 +2762,8 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
                         const bool alreadyMatchedNative =
                             (lockedState == Heap::kSlotStateNative && IsTokenSigMatched(tok, sig, lockedSig));
                         if (!alreadyMatchedNative) {
-                            if (lockedState != Heap::kSlotStateDeferredPlaceholder) {
+                            if (lockedState != Heap::kSlotStateDeferredPlaceholder ||
+                                lockedSig != sig) {
                                 const D3D12_SHADER_RESOURCE_VIEW_DESC neutralSrv =
                                     MakeNullDeferredTexSrvDesc(deferredDescCopy);
                                 ID3D12Resource* const neutralRes =
@@ -2786,8 +2873,25 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
             }
         }
         if (wasEvicted && (!effectiveValid || (isDeferredUmaTex && !preMatDeferredOk))) {
-            // The cold slot is already null. Keep its retry marker until an
-            // actual resource is available, even if today's table lookup failed.
+            // The cold slot is already evicted. Keep its retry marker until an
+            // actual resource is available, but ensure evicted deferred textures
+            // hold neutral mid-gray instead of raw NULL (0,0,0,0 -> YCbCr green).
+            if (copyVisible && isDeferredUmaTex && hasDeferredDesc &&
+                heap.initialized_[slot].load(std::memory_order_acquire) != Heap::kSlotStateDeferredPlaceholder) {
+                const D3D12_SHADER_RESOURCE_VIEW_DESC neutralSrv =
+                    MakeNullDeferredTexSrvDesc(deferredDescCopy);
+                ID3D12Resource* const neutralRes =
+                    ResolveNeutralDeferredTexResource(neutralSrv.ViewDimension, neutralSrv.Format);
+                if (neutralRes) {
+                    heap.InvalidateWriteMemo(slot);
+                    WriteDeferredSrvToSlotLocked(heap, slot, neutralRes, neutralSrv);
+                    UpdateSlotShadowLocked(heap, slot, {});
+                    displacedView = ResetNativeViewLocked(heap, slot);
+                    heap.SetEncodedStride(slot, 0u);
+                    heap.initialized_[slot].store(
+                        Heap::kSlotStateDeferredPlaceholder, std::memory_order_release);
+                }
+            }
             return false;
         }
         const D3D12_CPU_DESCRIPTOR_HANDLE dstStaging = heap.CpuAt(slot);

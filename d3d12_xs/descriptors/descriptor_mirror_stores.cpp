@@ -2294,7 +2294,7 @@ ScarlettDescriptorBridge::CpuMirrorStats ScarlettDescriptorBridge::GetCpuMirrorS
                 "ov(hits=%llu misses=%llu purge=%llu/%llu aborts=%llu) "
                 "gpuTrk(roP=%llu negP=%llu excl=%llu maxR=%llu) "
                 "neutral(init=%u 1d=%u 2d=%u 3d=%u) mirrorScan(pages=%llu skip=%llu loose=%llu dirCbv=%llu) "
-                "mirrorBreak(cbv=%.2fms[%llu/%llu/%llu roSkip=%llu] rebind=%.2fms pend=%.2fms defDrain=%.2fms scan=%.2fms samp=%.2fms roArm=%llu/%llu) "
+                "mirrorBreak(cbv=%.2fms[%llu/%llu/%llu roSkip=%llu reb=%llu] rebind=%.2fms pend=%.2fms defDrain=%.2fms scan=%.2fms[f=%llu/%llu fd=%llu fdb=%llu] samp=%.2fms roArm=%llu/%llu) "
                 "slots(maxDir=%llu minOvf=%llu maxOvf=%llu dirCnt=%llu ovfCnt=%llu)\n",
                 ms(cpuMirrorStats_.xrayPopHitLockTicks), ms(cpuMirrorStats_.xrayPopHitPostTicks),
                 ms(cpuMirrorStats_.xrayPopHitPostMarkTicks), ms(cpuMirrorStats_.xrayPopHitPostShdTicks),
@@ -2328,9 +2328,13 @@ ScarlettDescriptorBridge::CpuMirrorStats ScarlettDescriptorBridge::GetCpuMirrorS
                 cnt(cpuMirrorStats_.xrayMirrorCbvRefreshed),
                 cnt(cpuMirrorStats_.xrayMirrorCbvAliasHits),
                 cnt(cpuMirrorStats_.xrayMirrorCbvRoSkips),
+                cnt(cpuMirrorStats_.xrayMirrorCbvRebuilds),
                 ms(cpuMirrorStats_.xrayMirrorRebindTicks),
                 ms(cpuMirrorStats_.xrayMirrorPendTicks), ms(cpuMirrorStats_.xrayMirrorDefDrainTicks),
-                ms(cpuMirrorStats_.xrayMirrorScanTicks), ms(cpuMirrorStats_.xrayMirrorSampTicks),
+                ms(cpuMirrorStats_.xrayMirrorScanTicks),
+                cnt(cpuMirrorStats_.xrayMirrorScanFast), cnt(cpuMirrorStats_.xrayMirrorScanFull),
+                cnt(cpuMirrorStats_.xrayMirrorScanFaultDisarms), cnt(cpuMirrorStats_.xrayMirrorScanForceDirtyBlocks),
+                ms(cpuMirrorStats_.xrayMirrorSampTicks),
                 cnt(cpuMirrorStats_.xrayMirrorRoBlocksSkipped), cnt(cpuMirrorStats_.xrayMirrorRoBlocksVisited),
                 cnt(cpuMirrorStats_.xrayMaxDirectSlot), minOvfOut, cnt(cpuMirrorStats_.xrayMaxOverflowSlot),
                 cnt(cpuMirrorStats_.xrayDirectStageCount), cnt(cpuMirrorStats_.xrayOverflowStageCount));
