@@ -243,6 +243,11 @@
 - 兼容层仍使用现有游戏原生缓冲区分配。实机使用共享 backing 还需要证明两端完整映射、确定现存 GPU 数据归属，并将投影接入实际发布的描述符、Root VA、Copy 和 GPU 写入跟踪。微软要求重叠 placed 资源分时使用。同一 Dispatch 中有可能同时访问的投影需要共享同一个原生资源。 [资源重叠规则](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device-createplacedresource#remarks) · [跨队列同步](https://learn.microsoft.com/en-us/windows/win32/direct3d12/user-mode-heap-synchronization#multi-queue-resource-access)
 - 实机 pack 中，`edc97459` 的两个动态写入均为 `bufferStore.f32`，索引取自记录的第 60 字节起的 DWORD 的低 24 位，再由转译器限定在普通描述符区。确定目标需要同一代实际发布的描述符、视图字节范围及其物理别名。实机失败日志只记录目标资源属性，无法据此缩小写入候选。 [转译实现](../../../vicebox/tools/shader_cache_transcoder/crates/victory-shader/src/emit/lower.rs) · [DXIL BufferStore](https://github.com/microsoft/DirectXShaderCompiler/blob/main/docs/DXIL.rst#bufferstore)
 
+### 12-06 UMA 原始标题 VA 刷新
+
+- 生产 `Map` 在原地标题内存不可写时建立更新的私有 VA。旧 UMA 刷新按原生缓冲区取最新注册，在有效的原始标题 VA 上返回跳过。受影响调用包含 Root SRV、已绑定的 IA 缓冲区和间接命令参数。修复按原生缓冲与请求的标题 VA 选择仍有效的注册区间，沿用该注册 token 跟踪上传。 [刷新路径](../../d3d12_xs/core/uma/uma_buffer_refresh_tables.cpp) · [资源注册表](../../d3d12_xs/core/device/scarlett_resource_registry.cpp)
+- GPU 回归使用真实 `Map` 注册私有 VA，再刷新原始 VA。修复前未录制复制，3.5 MiB 处回读为 `0x00000000`。修复后读到原始数据 `0x5A26C0DE`。D3D12 全量套件及 GDKX 261000 ABI 校验通过。 [PHASE26 回归](../../d3d12_xs/test_binding_uma_coherency.cpp)
+
 ## 旧报告整理
 
 - 12-06 第 6、8–11 轮历史复核和逐文件 SHA-256 清单收入 [复核归档](HISTORICAL_REVIEW_SNAPSHOTS_20261206.zip)。正在处理的条目见 [问题台账](problem/README.md)。

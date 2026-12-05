@@ -196,16 +196,13 @@ UmaBufferRefreshResult RefreshRegisteredUmaBufferAtVa(
     }
 
     pc_compat::ScarlettResourceAddressRegistry::SpanMetadata spanMeta{};
-    if (!ctx.resourceRegistry->TryPeekByNativeMetadata(nativeBuffer, spanMeta) ||
-        spanMeta.baseAddress == 0ull || spanMeta.backingBytes == 0ull) {
+    // RefreshUmaBufferRange uses one offset for both guest and native memory.
+    if (!ctx.resourceRegistry->TryPeekBufferMetadataAtAddress(nativeBuffer, titleVa, spanMeta) ||
+        spanMeta.baseAddress == 0ull || spanMeta.nativeBaseOffset != 0ull) {
         result.status = UmaBufferRefreshStatus::SkippedInvalid;
         return result;
     }
-    if (titleVa < spanMeta.baseAddress || titleVa >= spanMeta.baseAddress + spanMeta.backingBytes) {
-        result.status = UmaBufferRefreshStatus::SkippedInvalid;
-        return result;
-    }
-    const UINT64 offset = titleVa - spanMeta.baseAddress;
+    const UINT64 offset = spanMeta.offset;
     const UINT64 avail = spanMeta.backingBytes - offset;
     UINT64 bytes = 0ull;
     if (requestedBytes != 0ull) {

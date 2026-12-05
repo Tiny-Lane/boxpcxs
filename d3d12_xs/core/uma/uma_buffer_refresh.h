@@ -212,9 +212,9 @@ struct UmaBufferRefreshStats {
     UINT64 rangeBytes,
     UINT64 bindingToken = 0ull) noexcept;
 
-// Looks up nativeBuffer in ctx.resourceRegistry via ResolveByNative, maps titleVa into an offset
-// inside the buffer, and refreshes requestedBytes (or up to UmaBufferRefreshRootSrvCapBytes()
-// when requestedBytes == 0). Suitable for root SRVs, index/vertex buffers, and indirect args.
+// Finds the binding for both nativeBuffer and titleVa. Refreshes requestedBytes
+// (or up to UmaBufferRefreshRootSrvCapBytes() when requestedBytes == 0) for
+// zero-offset mappings used by root SRVs, index/vertex buffers and indirect args.
 [[nodiscard]] UmaBufferRefreshResult RefreshRegisteredUmaBufferAtVa(
     const UmaBufferRefreshContext& ctx,
     ID3D12Resource* nativeBuffer,

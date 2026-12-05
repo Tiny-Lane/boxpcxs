@@ -9892,7 +9892,12 @@ static int TestPhase26RootRefreshAndOverlappingBufferAliases(bool rootLookupOnly
     }
 
     auto reg = pc_compat::ScarlettResourceAddressRegistry::Create();
-    auto parentReg = reg->Register(baseVa, kPoolBytes, parentBuf.Get());
+    ComPtr<ID3D12Resource> parentProxy;
+    if (FAILED(pc_compat::ScarlettResource::Wrap(
+            parentBuf.Get(), baseVa, kPoolBytes, true, IID_PPV_ARGS(&parentProxy), reg))) {
+        VirtualFree(backingMem, 0u, MEM_RELEASE);
+        return 1;
+    }
     auto childReg = reg->Register(baseVa + kChildOff, kChildBytes, childBuf.Get());
     binding_detail::ComputeRootVaResolveContext parentFirst{};
     parentFirst.registry = reg.get();
@@ -10049,6 +10054,27 @@ static int TestPhase26RootRefreshAndOverlappingBufferAliases(bool rootLookupOnly
     constexpr UINT64 kProbeOffset = 3ull * 1024ull * 1024ull + 512ull * 1024ull;
     constexpr uint32_t kMagic = 0x5A26C0DEu;
     std::memcpy(static_cast<uint8_t*>(backingMem) + kProbeOffset, &kMagic, sizeof(kMagic));
+
+    // Force Map to publish a newer private VA. An existing root or IA binding
+    // still addresses the original title allocation and must refresh from it.
+    DWORD oldProtect = 0u;
+    if (!VirtualProtect(backingMem, 65536u, PAGE_READONLY, &oldProtect)) {
+        VirtualFree(backingMem, 0u, MEM_RELEASE);
+        return 1;
+    }
+    void* privateBacking = nullptr;
+    const HRESULT mapHr = parentProxy->Map(0u, nullptr, &privateBacking);
+    DWORD ignoredProtect = 0u;
+    const bool restored = VirtualProtect(backingMem, 65536u, oldProtect, &ignoredProtect) != FALSE;
+    pc_compat::ScarlettResourceAddressRegistry::SpanMetadata newest{};
+    if (!restored || FAILED(mapHr) || !privateBacking || privateBacking == backingMem ||
+        !reg->TryPeekByNativeMetadata(parentBuf.Get(), newest) ||
+        newest.baseAddress != reinterpret_cast<UINT64>(privateBacking) || !newest.hasOtherNativeBindings) {
+        VirtualFree(backingMem, 0u, MEM_RELEASE);
+        std::puts("FAIL: PHASE26 Map must publish a private binding before the original VA refresh");
+        return 1;
+    }
+    parentProxy->Unmap(0u, nullptr);
 
     D3D12_COMMAND_QUEUE_DESC qd{};
     qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -10214,7 +10240,7 @@ static int TestPhase26RootRefreshAndOverlappingBufferAliases(bool rootLookupOnly
     for (const auto& extra : extraBuffers) ForgetUmaRefreshedBuffer(extra.Get());
     aliases.clear();
     extraRegs.clear();
-    parentReg = {};
+    parentProxy.Reset();
     childReg = {};
     siblingReg = {};
     transfers.clear();
@@ -10226,11 +10252,11 @@ static int TestPhase26RootRefreshAndOverlappingBufferAliases(bool rootLookupOnly
         return 1;
     }
     if (!refreshRes.recordedGpuCopy || readBackVal != kMagic) {
-        std::printf("FAIL: PHASE26 unsized root refresh past 2MiB failed (recorded=%d got=0x%08X want=0x%08X)\n",
+        std::printf("FAIL: PHASE26 original VA refresh after Map failed (recorded=%d got=0x%08X want=0x%08X)\n",
                     refreshRes.recordedGpuCopy ? 1 : 0, readBackVal, kMagic);
         return 1;
     }
-    std::puts("PASS: PHASE26 unsized root refresh, 12-alias lookup, wide-span lookup, and bidirectional GPU alias propagation");
+    std::puts("PASS: PHASE26 original unsized root refresh after Map, 12-alias lookup, wide-span lookup, and bidirectional GPU alias propagation");
     return 0;
 }
 

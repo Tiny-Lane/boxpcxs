@@ -311,6 +311,9 @@ public:
     // Lightweight zero-AddRef/Release metadata lookup by unwrapped native resource pointer.
     bool TryPeekByNativeMetadata(const ID3D12Resource* native, SpanMetadata& out) const noexcept;
 
+    // Resolve a guest address among the bindings of this native buffer.
+    bool TryPeekBufferMetadataAtAddress(const ID3D12Resource* native, UINT64 address, SpanMetadata& out) const noexcept;
+
     // Replaces out with the buffer registrations of one native resource.
     HRESULT CollectBufferMetadataByNative(
         const ID3D12Resource* native, std::vector<SpanMetadata>& out) const noexcept;

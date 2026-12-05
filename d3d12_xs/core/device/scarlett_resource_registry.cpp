@@ -1894,6 +1894,51 @@ void ScarlettResourceAddressRegistry::FillNativeSpanMetadataLocked(
     }
 }
 
+bool ScarlettResourceAddressRegistry::TryPeekBufferMetadataAtAddress(
+    const ID3D12Resource* native, UINT64 address, SpanMetadata& out) const noexcept
+{
+    if (!TryPeekByNativeMetadata(native, out) || out.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+        out = {};
+        return false;
+    }
+    if (!out.hasOtherNativeBindings || address == out.baseAddress) {
+        if (address >= out.baseAddress && address - out.baseAddress < out.backingBytes) {
+            out.offset = address - out.baseAddress;
+            out.exactBase = out.offset == 0ull;
+            return true;
+        }
+        out = {};
+        return false;
+    }
+
+    // Map can add a newer private VA for the same resource. Match this address
+    // against every binding of that resource without consulting unrelated backings.
+    ScopedReadLock lock(sync_->stripes[ThreadLocalCache::ThreadStripeIndex()]);
+    const auto found = entriesByNative_.find(const_cast<ID3D12Resource*>(native));
+    if (found == entriesByNative_.end()) {
+        out = {};
+        return false;
+    }
+    const Entry* best = nullptr;
+    UINT64 bestOffset = UINT64_MAX;
+    for (const auto* entry : found->second.entries) {
+        if (entry->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || address < entry->baseAddress) continue;
+        const UINT64 offset = address - entry->baseAddress;
+        if (offset >= entry->backingBytes) continue;
+        if (!best || offset < bestOffset || (offset == bestOffset && entry->token > best->token)) {
+            best = entry;
+            bestOffset = offset;
+        }
+    }
+    if (!best) {
+        out = {};
+        return false;
+    }
+    FillSpanMetadata(*best, bestOffset, bestOffset == 0ull, out);
+    out.hasOtherNativeBindings = found->second.entries.size() > 1u;
+    return true;
+}
+
 bool ScarlettResourceAddressRegistry::IsNativeBindingCurrent(
     const ID3D12Resource* native, UINT64 token) const noexcept
 {
