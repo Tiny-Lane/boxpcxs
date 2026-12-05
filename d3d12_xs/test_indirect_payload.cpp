@@ -57,72 +57,23 @@ static int TestPhase16DirectBindlessShadowSyncContracts(ID3D12Device* device, ID
         CHECK(dynEp1 != dynEp0);
         CHECK(dynEp2 != dynEp1);
 
-        // Phase 20: selective per-source dirty tracking on ListWriteState deduplicates
-        // repeated writes to the same source and falls back to full scan on overflow.
-        detail::direct_bindless_shadow_detail::ListWriteState st{};
-        auto* const fakeSrcA = reinterpret_cast<const ID3D12Resource*>(static_cast<uintptr_t>(0x10000u));
-        auto* const fakeSrcB = reinterpret_cast<const ID3D12Resource*>(static_cast<uintptr_t>(0x20000u));
-        detail::direct_bindless_shadow_detail::RecordDirtyKnownSource(st, fakeSrcA);
-        detail::direct_bindless_shadow_detail::RecordDirtyKnownSource(st, fakeSrcA);
-        CHECK(st.dirtyKnownCount == 1u && !st.dirtyKnownOverflow);
-        CHECK(detail::direct_bindless_shadow_detail::IsDirtyKnownSource(st, fakeSrcA));
-        CHECK(!detail::direct_bindless_shadow_detail::IsDirtyKnownSource(st, fakeSrcB));
-        for (size_t i = 0u; i < detail::direct_bindless_shadow_detail::kDirtyKnownSrcCap; ++i) {
-            auto* const r = reinterpret_cast<const ID3D12Resource*>(static_cast<uintptr_t>(0x30000u + i * 0x100u));
-            detail::direct_bindless_shadow_detail::RecordDirtyKnownSource(st, r);
-        }
-        CHECK(st.dirtyKnownOverflow);
-        CHECK(detail::direct_bindless_shadow_detail::IsDirtyKnownSource(st, fakeSrcB));
-
         const auto& epochs = detail::GetDirectBindlessShadowSyncEpochs();
         const uint64_t k0 = epochs.knownBufWriteEpoch.load(std::memory_order_acquire);
-        const uint64_t d0 = epochs.directBufUavWriteEpoch.load(std::memory_order_acquire);
         const uint64_t m0 = epochs.heapMaterializedEpoch.load(std::memory_order_acquire);
         detail::NoteDirectBindlessKnownBufWrite();
-        detail::NoteDirectBindlessBufUavWrite();
         detail::NoteDirectBindlessShadowHeapMaterialized();
         CHECK(epochs.knownBufWriteEpoch.load(std::memory_order_acquire) == k0 + 1ull);
-        CHECK(epochs.directBufUavWriteEpoch.load(std::memory_order_acquire) == d0 + 1ull);
         CHECK(epochs.heapMaterializedEpoch.load(std::memory_order_acquire) == m0 + 1ull);
 
-        // Phase 18 per-list epoch isolation and once-per-list UMA prologue refresh state.
+        // Retained shadow state is scoped to the recording, and writes invalidate across recordings.
         auto& tls = detail::direct_bindless_shadow_detail::GetTls();
-        const void* const listA = reinterpret_cast<const void*>(static_cast<uintptr_t>(0x18A00001u));
-        const void* const listB = reinterpret_cast<const void*>(static_cast<uintptr_t>(0x18B00002u));
+        constexpr UINT64 listA = 0x18A00001ull;
+        constexpr UINT64 listB = 0x18B00002ull;
         auto* const trackedSrc = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(0x18C00003u));
         auto* const untrackedSrc = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(0x18D00004u));
         auto* const fakeShadow = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(0x18E00005u));
-        const auto savedListKey = tls.snapshot.listKey;
-        const auto savedRecGen = tls.snapshot.recGen;
-        const auto savedViewHeap = tls.snapshot.viewHeap;
-        const auto savedUniqueSrc = tls.snapshot.uniqueSrcResources;
-        tls.snapshot.listKey = listA;
-        tls.snapshot.recGen = 1ull;
-        tls.snapshot.viewHeap = reinterpret_cast<const ID3D12DescriptorHeap*>(static_cast<uintptr_t>(0x18F00006u));
-        tls.snapshot.uniqueSrcResources = {trackedSrc};
-
-        const uint64_t aKnown0 = detail::direct_bindless_shadow_detail::GetOrCreateListWriteState(tls, listA, 1ull).localKnownEp;
-        const uint64_t aUav0 = detail::direct_bindless_shadow_detail::GetOrCreateListWriteState(tls, listA, 1ull).localDirUavEp;
-        const uint64_t bKnown0 = detail::direct_bindless_shadow_detail::GetOrCreateListWriteState(tls, listB, 1ull).localKnownEp;
-        const uint64_t bUav0 = detail::direct_bindless_shadow_detail::GetOrCreateListWriteState(tls, listB, 1ull).localDirUavEp;
-
-        // Writing an untracked resource does not advance listA's localKnownEp.
-        detail::NoteListDirectBindlessKnownBufWrites(listA, 1ull, &untrackedSrc, 1u);
-        CHECK(detail::direct_bindless_shadow_detail::GetOrCreateListWriteState(tls, listA, 1ull).localKnownEp == aKnown0);
-        // Writing a tracked shadow source advances listA only (listB unaffected).
-        detail::NoteListDirectBindlessKnownBufWrites(listA, 1ull, &trackedSrc, 1u);
-        CHECK(detail::direct_bindless_shadow_detail::GetOrCreateListWriteState(tls, listA, 1ull).localKnownEp == aKnown0 + 1ull);
-        CHECK(detail::direct_bindless_shadow_detail::GetOrCreateListWriteState(tls, listB, 1ull).localKnownEp == bKnown0);
-        // Direct UAV write advances listA's localDirUavEp only (listB unaffected).
-        detail::NoteListDirectBindlessBufUavWrite(listA, 1ull);
-        CHECK(detail::direct_bindless_shadow_detail::GetOrCreateListWriteState(tls, listA, 1ull).localDirUavEp == aUav0 + 1ull);
-        CHECK(detail::direct_bindless_shadow_detail::GetOrCreateListWriteState(tls, listB, 1ull).localDirUavEp == bUav0);
-
-        // Phase 21 cross-list visibility: globally tracked shadow sources bump
-        // knownBufWriteEpoch (even when a writer's TLS snapshot is stale or
-        // bound to another list), while untracked sources incur zero global
-        // bumps; unknown direct-bindless UAV writes bump directBufUavWriteEpoch
-        // only once a UAV-writable shadow exists process-wide.
+        // Known writes use the shared source set. Unknown writes are relevant
+        // once the heap publishes a shadow of a UAV-capable source.
         {
             auto& mutEpochs = detail::GetDirectBindlessShadowSyncEpochs();
             std::array<uint64_t, detail::DirectBindlessShadowSyncEpochs::kTrackedSourceWords> savedMask{};
@@ -133,33 +84,24 @@ static int TestPhase16DirectBindlessShadowSyncContracts(ID3D12Device* device, ID
 
             const uint64_t gk0 = mutEpochs.knownBufWriteEpoch.load(std::memory_order_acquire);
             const uint64_t gd0 = mutEpochs.directBufUavWriteEpoch.load(std::memory_order_acquire);
-            detail::NoteListDirectBindlessKnownBufWrites(listA, 1ull, &untrackedSrc, 1u);
+            detail::NoteDirectBindlessKnownBufWrites(&untrackedSrc, 1u);
             CHECK(mutEpochs.knownBufWriteEpoch.load(std::memory_order_acquire) == gk0);
-            detail::NoteListDirectBindlessBufUavWrite(listA, 1ull);
+            detail::NoteDirectBindlessBufUavWrite();
             CHECK(mutEpochs.directBufUavWriteEpoch.load(std::memory_order_acquire) == gd0);
 
             detail::direct_bindless_shadow_detail::MarkSourceTrackedGlobally(mutEpochs, trackedSrc);
             CHECK(detail::direct_bindless_shadow_detail::MayTrackSourceGlobally(mutEpochs, trackedSrc));
-            // Simulate a stale local snapshot on listA that does not list trackedSrc.
-            tls.snapshot.uniqueSrcResources.clear();
-            const uint64_t aKnownPre = detail::direct_bindless_shadow_detail::GetOrCreateListWriteState(tls, listA, 1ull).localKnownEp;
-            detail::NoteListDirectBindlessKnownBufWrites(listA, 1ull, &trackedSrc, 1u);
+            detail::NoteDirectBindlessKnownBufWrites(&trackedSrc, 1u);
             CHECK(mutEpochs.knownBufWriteEpoch.load(std::memory_order_acquire) == gk0 + 1ull);
-            CHECK(detail::direct_bindless_shadow_detail::GetOrCreateListWriteState(tls, listA, 1ull).localKnownEp == aKnownPre + 1ull);
-            CHECK(detail::direct_bindless_shadow_detail::GetOrCreateListWriteState(tls, listB, 1ull).localKnownEp == bKnown0);
 
             mutEpochs.hasAnyUavWritableShadow.store(1u, std::memory_order_release);
-            const uint64_t aUavPre = detail::direct_bindless_shadow_detail::GetOrCreateListWriteState(tls, listA, 1ull).localDirUavEp;
-            detail::NoteListDirectBindlessBufUavWrite(listA, 1ull);
+            detail::NoteDirectBindlessBufUavWrite();
             CHECK(mutEpochs.directBufUavWriteEpoch.load(std::memory_order_acquire) == gd0 + 1ull);
-            CHECK(detail::direct_bindless_shadow_detail::GetOrCreateListWriteState(tls, listA, 1ull).localDirUavEp == aUavPre + 1ull);
-            CHECK(detail::direct_bindless_shadow_detail::GetOrCreateListWriteState(tls, listB, 1ull).localDirUavEp == bUav0);
 
             mutEpochs.hasAnyUavWritableShadow.store(savedHasUav, std::memory_order_release);
             for (size_t w = 0u; w < savedMask.size(); ++w) {
                 mutEpochs.trackedSourceMask[w].store(savedMask[w], std::memory_order_release);
             }
-            tls.snapshot.uniqueSrcResources = {trackedSrc};
         }
 
         // Once-per-list UMA prologue refresh sticky bit survives epoch change.
@@ -174,10 +116,10 @@ static int TestPhase16DirectBindlessShadowSyncContracts(ID3D12Device* device, ID
             tls, listA, 1ull, fakeShadow, trackedSrc, 16ull, 48ull, 101ull, alreadyUma));
         CHECK(alreadyUma);
 
-        tls.snapshot.listKey = savedListKey;
-        tls.snapshot.recGen = savedRecGen;
-        tls.snapshot.viewHeap = savedViewHeap;
-        tls.snapshot.uniqueSrcResources = savedUniqueSrc;
+        // A new command list with the same local generation has never copied this range.
+        CHECK(!detail::direct_bindless_shadow_detail::QueryCleanDirectShadow(
+            tls, listB, 1ull, fakeShadow, trackedSrc, 16ull, 48ull, 100ull, alreadyUma));
+        CHECK(!alreadyUma);
 
         // Phase 19 ShadowMetaCache hit/miss and directMirrorEp invalidation.
         detail::direct_bindless_shadow_detail::StoreShadowMetaCache(
@@ -314,9 +256,9 @@ static int TestPhase16DirectBindlessShadowSyncContracts(ID3D12Device* device, ID
         }};
         std::vector<D3D12_RESOURCE_BARRIER> preBarriers;
         std::vector<D3D12_RESOURCE_BARRIER> postBarriers;
-        pc_compat::binding_common::RecordBatchedReadOnlyBufferShadowCopies(
+        CHECK(SUCCEEDED(pc_compat::binding_common::RecordBatchedReadOnlyBufferShadowCopies(
             cmdList.Get(), copies.data(), copies.size(), /*needUavBarrier=*/true,
-            preBarriers, postBarriers);
+            preBarriers, postBarriers)));
         // 1 UAV(nullptr) + 2 shadows + 1 deduplicated shared source = 4 pre, 3 post.
         CHECK(preBarriers.size() == 4u);
         CHECK(preBarriers[0].Type == D3D12_RESOURCE_BARRIER_TYPE_UAV);
@@ -469,7 +411,7 @@ int main()
     std::memcpy(cpu, &actualCount, sizeof(actualCount));
     count->Unmap(0, nullptr);
 
-    ScarlettIndirectClampPass pass(device.Get());
+    ScarlettIndirectClampPass pass(device.Get(), /*diagnosticBudget=*/true, /*sampleMesh=*/true);
     ScarlettIndirectClampPass::ListScratch scratch;
     CHECK(SUCCEEDED(pass.AcquireListScratch(4096u, scratch)));
     CHECK(SUCCEEDED(pass.BeginList(scratch, 1u)));
@@ -620,14 +562,16 @@ int main()
     guarded.dstArgsOffsetBytes = 16u;
     CHECK(SUCCEEDED(pass.Record(list.Get(), guard, guardUpload.Get(), nullptr, guarded)));
     guarded.kind = IndirectArgumentKind::DispatchMesh;
+    guarded.flags = ScarlettIndirectClampPass::kFlagMeshProbe;
     guarded.srcArgsOffsetBytes = 32u;
     guarded.dstArgsOffsetBytes = 32u;
     CHECK(SUCCEEDED(pass.Record(list.Get(), guard, guardUpload.Get(), nullptr, guarded)));
+    guarded.flags = 0u;
     pass.FinalizeListToCommon(list.Get(), guard);
     CHECK(SUCCEEDED(pass.BeginList(grown, 2u)));
     auto* originalBudget = guard.Budget();
     grown.ContinueBudgetFrom(guard);
-    CHECK(grown.Budget() == originalBudget);
+    CHECK(grown.Budget() == originalBudget && grown.HasMeshProbe());
     ScarlettIndirectClampPass::BatchJob budgetJob{};
     budgetJob.source = guardUpload.Get();
     budgetJob.options = guarded;
@@ -643,7 +587,9 @@ int main()
     auto budgetProbe = pass.CreateBudgetProbe();
     CHECK(budgetProbe);
     pass.FinalizeListToCommon(list.Get(), grown, budgetProbe.Get());
-    CHECK(grown.BudgetProbe() == budgetProbe.Get());
+    CHECK(grown.BudgetProbe(2u) == budgetProbe.Get());
+    // An empty recording can reuse the list without touching its cached clamp scratch.
+    CHECK(grown.BudgetProbe(3u) == nullptr);
 
     const auto copyCommon = [&](ID3D12Resource* res, UINT dst, UINT bytes) {
         D3D12_RESOURCE_BARRIER transition{};
@@ -714,6 +660,7 @@ int main()
     meshUpload->Unmap(0, nullptr);
 
     std::array<ScarlettIndirectClampPass::ListScratch, 2u> meshScratches;
+    ComPtr<ID3D12Resource> appendedMeshProbe;
     for (const bool batched : {false, true}) {
         const UINT64 generation = batched ? 8u : 7u;
         auto& meshScratch = meshScratches[batched ? 1u : 0u];
@@ -737,12 +684,22 @@ int main()
         truncated.options.strideBytes = 16u; // After the 4-byte prefix, only a plain mesh payload fits.
         if (batched) {
             CHECK(pass.AppendLiveBatchJob(meshScratch, 5u, generation, thread, truncated) == E_INVALIDARG);
+            mesh.options.flags |= ScarlettIndirectClampPass::kFlagMeshProbe;
+            mesh.options.maxRecords = 1u;
             CHECK(SUCCEEDED(pass.AppendLiveBatchJob(meshScratch, 5u, generation, thread, mesh)));
+            // The next job cannot overwrite the recording's already selected sample.
+            mesh.options.srcArgsOffsetBytes += meshStride;
+            mesh.options.dstArgsOffsetBytes += meshStride;
+            CHECK(pass.AppendLiveBatchJob(meshScratch, 5u, generation, thread, mesh) == E_INVALIDARG);
+            mesh.options.flags &= ~ScarlettIndirectClampPass::kFlagMeshProbe;
+            CHECK(SUCCEEDED(pass.AppendLiveBatchJob(meshScratch, 5u, generation, thread, mesh)));
+            appendedMeshProbe = pass.CreateBudgetProbe();
+            CHECK(appendedMeshProbe && meshScratch.HasMeshProbe());
         } else {
             CHECK(pass.Record(list.Get(), meshScratch, mesh.source, nullptr, truncated.options) == E_INVALIDARG);
             CHECK(SUCCEEDED(pass.Record(list.Get(), meshScratch, mesh.source, nullptr, mesh.options)));
         }
-        pass.FinalizeListToCommon(list.Get(), meshScratch);
+        pass.FinalizeListToCommon(list.Get(), meshScratch, batched ? appendedMeshProbe.Get() : nullptr);
         const UINT readAt = batched ? meshBatchAt : meshSingleAt;
         copyCommon(meshScratch.Arguments(), readAt, sizeof(meshInput));
         copyCommon(meshScratch.Budget(), readAt + sizeof(meshInput), 8u);
@@ -1334,6 +1291,7 @@ int main()
     CHECK(SUCCEEDED(allocator->Reset()));
     CHECK(SUCCEEDED(list->Reset(allocator.Get(), nullptr)));
     CHECK(SUCCEEDED(pass.BeginList(grown, 3u)));
+    CHECK(!grown.HasMeshProbe());
     guarded.dstArgsOffsetBytes = 0u;
     CHECK(SUCCEEDED(pass.Record(list.Get(), grown, guardUpload.Get(), nullptr, guarded)));
     pass.FinalizeListToCommon(list.Get(), grown);
@@ -1381,12 +1339,21 @@ int main()
     {
         // The opt-in probe must report the same diagnostic counters.
         void* probeData = nullptr;
-        const D3D12_RANGE probeRead{0u, ScarlettIndirectClampPass::kBudgetBytes};
+        const D3D12_RANGE probeRead{0u, ScarlettIndirectClampPass::kMeshProbeBytes};
         CHECK(SUCCEEDED(budgetProbe->Map(0u, &probeRead, &probeData)) && probeData);
         const bool same = std::memcmp(probeData, words + 592u / 4u, ScarlettIndirectClampPass::kBudgetBytes) == 0;
+        const UINT expectedMeshProbe[]{65536u, 0u, 0u, 0u};
+        const bool meshSame = std::memcmp(static_cast<const UINT*>(probeData) + 2u,
+                                          expectedMeshProbe, sizeof(expectedMeshProbe)) == 0;
         const D3D12_RANGE noWrites{};
         budgetProbe->Unmap(0u, &noWrites);
-        CHECK(same);
+        CHECK(same && meshSame);
+        CHECK(SUCCEEDED(appendedMeshProbe->Map(0u, &probeRead, &probeData)) && probeData);
+        const UINT expectedAppendedMesh[]{7u, 7u, 1u, 1u};
+        const bool appendedMeshSame = std::memcmp(static_cast<const UINT*>(probeData) + 2u,
+                                                  expectedAppendedMesh, sizeof(expectedAppendedMesh)) == 0;
+        appendedMeshProbe->Unmap(0u, &noWrites);
+        CHECK(appendedMeshSame);
     }
     CHECK(std::memcmp(words + 608u / 4u, expectedReset, sizeof(expectedReset)) == 0);
     CHECK(words[624u / 4u] == 3u && words[628u / 4u] == 0u);

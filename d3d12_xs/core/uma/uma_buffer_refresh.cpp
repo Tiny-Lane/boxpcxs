@@ -1,6 +1,7 @@
 #include "uma_buffer_refresh_internal.h"
 
 #include "../../memory/scarlett_mapped_identity.h"
+#include "../../memory/scarlett_memory_domains.h"
 #include "../../scarlett_compute_binding.h"
 #include "../../uma_upload/uma_upload_memory.h"
 
@@ -12,6 +13,7 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <span>
 #include <utility>
@@ -756,6 +758,7 @@ bool IsRoBlockStillClean(
 UmaBufferRefreshResult SyncBufferRangeNow(
     const UmaBufferRefreshContext& ctx,
     const std::shared_ptr<BufferSyncRecord>& rec,
+    const UmaBufferBinding& binding,
     ID3D12Resource* nativeBuffer,
     UINT64 titleBaseAddr,
     UINT64 backingBytes,
@@ -767,7 +770,8 @@ UmaBufferRefreshResult SyncBufferRangeNow(
     BatchStatDelta* ioStats) noexcept
 {
     UmaBufferRefreshResult result{};
-    if (!rec || !nativeBuffer || titleBaseAddr < 0x10000ull || rangeBytes == 0ull) {
+    if (!rec || !nativeBuffer || titleBaseAddr < 0x10000ull || rangeBytes == 0ull ||
+        !binding.IsCurrent(nativeBuffer)) {
         result.status = UmaBufferRefreshStatus::SkippedInvalid;
         return result;
     }
@@ -826,7 +830,8 @@ UmaBufferRefreshResult SyncBufferRangeNow(
         }
         if (rec->initialized.load(std::memory_order_acquire) &&
             rec->titleBaseAddr == titleBaseAddr &&
-            rec->backingBytes == backingBytes) {
+            rec->backingBytes == backingBytes &&
+            (binding.token == 0ull || rec->binding == binding)) {
             if (rec->domain == SyncDomain::InPlaceOrReadback) {
                 result.status = (rec->heapType == D3D12_HEAP_TYPE_READBACK)
                     ? UmaBufferRefreshStatus::SkippedReadbackHeap
@@ -1127,7 +1132,8 @@ UmaBufferRefreshResult SyncBufferRangeNow(
     }
 
     std::unique_lock<std::shared_mutex> exclLock(rec->syncMutex);
-    if (!rec->alive.load(std::memory_order_acquire) || rec->nativeBuffer != nativeBuffer) {
+    if (!rec->alive.load(std::memory_order_acquire) || rec->nativeBuffer != nativeBuffer ||
+        !binding.IsCurrent(nativeBuffer)) {
         result.status = UmaBufferRefreshStatus::SkippedInvalid;
         return result;
     }
@@ -1146,12 +1152,13 @@ UmaBufferRefreshResult SyncBufferRangeNow(
         rec->initialized.load(std::memory_order_acquire) &&
         rec->titleBaseAddr == titleBaseAddr &&
         rec->backingBytes == backingBytes &&
+        (binding.token == 0ull || rec->binding == binding) &&
         rec->landed;
 
     bool deferredLazy = false;
     bool wholeGpuSkip = false;
     if (!InitializeBufferRecordLocked(
-            *rec, nativeBuffer, titleBaseAddr, backingBytes,
+            *rec, nativeBuffer, titleBaseAddr, backingBytes, binding,
             ctx.isInPlace, ctx.deferUntilReferenced, hasValidCmdListForDefault,
             ctx.forceRescan, deferredLazy, wholeGpuSkip)) {
         result.status = UmaBufferRefreshStatus::SkippedInvalid;
@@ -1195,6 +1202,40 @@ UmaBufferRefreshResult SyncBufferRangeNow(
     ClassifyBufferDomainLocked(
         *rec, ctx, tls, curXmemGen, curStreamRemapEpoch, radix,
         initialNativeWwEpoch, roSummaryRevalidated);
+
+    UINT64 guardedBegin = 0ull;
+    UINT64 guardedEnd = rec->effectiveSpan;
+    std::optional<UINT64> guardedMappingGeneration;
+    if (ctx.requireGpuReadOnlyUpload) {
+        // The scanner can upload more than the requested bytes. Native WriteWatch
+        // and whole-buffer XMem WriteWatch can copy the whole backing; block scans
+        // can copy any 4 KiB page in each referenced 64 KiB block.
+        const bool blockScoped = rec->domain == SyncDomain::SectionOrNoWw ||
+            rec->domain == SyncDomain::StreamingPool ||
+            (rec->domain == SyncDomain::XmemWriteWatch && !rec->blockSyncedEpoch.empty());
+        if (blockScoped && (titleBaseAddr & (kTitlePageBytes - 1ull)) == 0ull) {
+            guardedBegin = reqBegin & ~(kTitlePageBytes - 1ull);
+            guardedEnd = (std::min)(rec->effectiveSpan,
+                ((reqEnd - 1ull) & ~(kTitlePageBytes - 1ull)) + kTitlePageBytes);
+        }
+        const UINT64 guardedBytes = guardedEnd - guardedBegin;
+        if (guardedEnd > UINT64_MAX - titleBaseAddr ||
+            pc_compat::GpuWrittenResourceTracker::Instance().IsRangeWritten(
+                nativeBuffer, guardedBegin, guardedBytes)) {
+            result.status = UmaBufferRefreshStatus::SkippedGpuWritten;
+            return result;
+        }
+        const auto metadata = pc_compat::QueryScarlettXMemRegionMetadata(titleBaseAddr + guardedBegin, guardedBytes);
+        constexpr DWORD kGpuReadOnly = pc_compat::kPageGraphicsReadOnly |
+            pc_compat::kPageGraphicsExecute | pc_compat::kPageGraphicsExecuteRead;
+        constexpr DWORD kGpuWrite = pc_compat::kPageGraphicsReadWrite | pc_compat::kPageGraphicsExecuteReadWrite;
+        if (!metadata.mappingGeneration || !metadata.hasOriginalProtect ||
+            (metadata.originalProtect & kGpuReadOnly) == 0u || (metadata.originalProtect & kGpuWrite) != 0u) {
+            result.status = UmaBufferRefreshStatus::SkippedGpuWritten;
+            return result;
+        }
+        guardedMappingGeneration = metadata.mappingGeneration;
+    }
 
     // If SectionOrNoWw merely revalidated its per-section RO proofs across an unrelated
     // XMem texture streaming bump, return UpToDate immediately if fault log & radix are clean.
@@ -3389,6 +3430,20 @@ UmaBufferRefreshResult SyncBufferRangeNow(
         rec->initialWasGpuWritten = true;
     };
 
+    if (guardedMappingGeneration &&
+        (QueryXMemMappingGenerationFast() != *guardedMappingGeneration ||
+         std::any_of(tls.dirtySlices.begin(), tls.dirtySlices.end(), [&](const DirtySlice& slice) noexcept {
+             return slice.dstOffset < guardedBegin || slice.dstOffset >= guardedEnd ||
+                 slice.bytes > guardedEnd - slice.dstOffset;
+         }))) {
+        result.status = UmaBufferRefreshStatus::SkippedGpuWritten;
+        return result;
+    }
+
+    if (!binding.IsCurrent(nativeBuffer)) {
+        result.status = UmaBufferRefreshStatus::SkippedInvalid;
+        return result;
+    }
     if (tls.dirtySlices.empty() || tls.dirtyPayload.empty()) {
         commitState();
         if (gpuSkippedPages > 0ull && gpuSkippedPages == totalPagesInspected) {
@@ -3469,9 +3524,20 @@ UmaBufferRefreshResult SyncBufferRangeNow(
         stagingRes->Unmap(0u, &written);
     }
 
+    if (guardedMappingGeneration &&
+        (QueryXMemMappingGenerationFast() != *guardedMappingGeneration ||
+         gpuTracker.IsRangeWritten(nativeBuffer, guardedBegin, guardedEnd - guardedBegin))) {
+        result.status = UmaBufferRefreshStatus::SkippedGpuWritten;
+        return result;
+    }
+    if (!binding.IsCurrent(nativeBuffer)) {
+        result.status = UmaBufferRefreshStatus::SkippedInvalid;
+        return result;
+    }
+
     if (ctx.deferGpuCopyToPrologue) {
         if (!EnqueueUmaBufferPrologueCopies(
-                device, rec, nativeBuffer, stagingRes.Get(), stagingOffset, tls.dirtySlices)) {
+                device, rec, binding, nativeBuffer, stagingRes.Get(), stagingOffset, tls.dirtySlices)) {
             g_stats.errors.fetch_add(1ull, std::memory_order_relaxed);
             result.status = UmaBufferRefreshStatus::Error;
             return result;
@@ -3543,7 +3609,8 @@ UmaBufferRefreshResult RefreshUmaBufferRange(
     UINT64 titleBaseAddr,
     UINT64 backingBytes,
     UINT64 offsetBytes,
-    UINT64 rangeBytes) noexcept
+    UINT64 rangeBytes,
+    UINT64 bindingToken) noexcept
 {
     UmaBufferRefreshResult result{};
     if (!UmaBufferRefreshEnabled()) {
@@ -3561,9 +3628,22 @@ UmaBufferRefreshResult RefreshUmaBufferRange(
         return result;
     }
 
-    auto rec = AcquireBufferRecord(nativeBuffer);
+    UmaBufferBinding binding;
+    if (bindingToken != 0ull) {
+        binding.token = bindingToken;
+        if (ctx.resourceRegistry) {
+            binding.registry = ctx.resourceRegistry->weak_from_this();
+        }
+        if (!binding.IsCurrent(nativeBuffer)) {
+            result.status = UmaBufferRefreshStatus::SkippedInvalid;
+            return result;
+        }
+    }
+
+    auto rec = AcquireBufferRecord(nativeBuffer, binding);
     if (!rec) {
-        result.status = UmaBufferRefreshStatus::Error;
+        result.status = binding.IsCurrent(nativeBuffer)
+            ? UmaBufferRefreshStatus::Error : UmaBufferRefreshStatus::SkippedInvalid;
         return result;
     }
     if (rec->bindlessSkipKind.load(std::memory_order_acquire) != 0u) {
@@ -3577,16 +3657,20 @@ UmaBufferRefreshResult RefreshUmaBufferRange(
     if (ctx.deferSyncToSubmit && !ctx.forceRescan && ctx.listKey != nullptr) {
         if (!rec->initialized.load(std::memory_order_acquire)) {
             std::unique_lock<std::shared_mutex> initLock(rec->syncMutex);
+            if (!rec->alive.load(std::memory_order_acquire) || !binding.IsCurrent(nativeBuffer)) {
+                result.status = UmaBufferRefreshStatus::SkippedInvalid;
+                return result;
+            }
             if (!rec->initialized.load(std::memory_order_relaxed)) {
                 // Snapshot GPU-written ownership NOW (before any subsequent MarkWritten on
                 // this draw/dispatch) so CPU-initialized RW UAV buffers land cleanly at submit.
                 const auto own = pc_compat::GpuWrittenResourceTracker::Instance().QueryOwnership(nativeBuffer);
-                rec->initialWasGpuWritten =
+                rec->initialWasGpuWritten = ctx.requireGpuReadOnlyUpload ||
                     (own.ownership != pc_compat::GpuWrittenResourceTracker::ResourceOwnership::CpuOwned);
                 bool deferredLazy = false;
                 bool wholeGpuSkip = false;
                 static_cast<void>(InitializeBufferRecordLocked(
-                    *rec, nativeBuffer, titleBaseAddr, backingBytes,
+                    *rec, nativeBuffer, titleBaseAddr, backingBytes, binding,
                     ctx.isInPlace, /*deferUntilReferenced=*/true, /*hasValidCmdListForDefault=*/false,
                     /*forceRescan=*/false, deferredLazy, wholeGpuSkip));
             }
@@ -3595,7 +3679,8 @@ UmaBufferRefreshResult RefreshUmaBufferRange(
             result.status = UmaBufferRefreshStatus::UpToDate;
             return result;
         }
-        const UINT64 clampedSpan = (rec->effectiveSpan > 0ull) ? rec->effectiveSpan : backingBytes;
+        const UINT64 clampedSpan = (bindingToken == 0ull && rec->effectiveSpan > 0ull)
+            ? rec->effectiveSpan : backingBytes;
         if (clampedSpan == 0ull || offsetBytes >= clampedSpan) {
             result.status = UmaBufferRefreshStatus::SkippedInvalid;
             return result;
@@ -3605,7 +3690,8 @@ UmaBufferRefreshResult RefreshUmaBufferRange(
             : clampedSpan;
         RecordListDeferredBufferRef(
             ctx.device, ctx.listKey, ctx.listIdentity, ctx.listGeneration,
-            rec, nativeBuffer, titleBaseAddr, backingBytes, offsetBytes, endBytes);
+            rec, nativeBuffer, titleBaseAddr, backingBytes, offsetBytes, endBytes,
+            ctx.requireGpuReadOnlyUpload, binding);
         g_stats.memoSkips.fetch_add(1ull, std::memory_order_relaxed);
         result.status = UmaBufferRefreshStatus::UpToDate;
         result.recordedGpuCopy = false;
@@ -3614,7 +3700,7 @@ UmaBufferRefreshResult RefreshUmaBufferRange(
 
     // Immediate path (unit tests, forceRescan, or callers without listKey).
     return SyncBufferRangeNow(
-        ctx, rec, nativeBuffer, titleBaseAddr, backingBytes, offsetBytes, rangeBytes,
+        ctx, rec, binding, nativeBuffer, titleBaseAddr, backingBytes, offsetBytes, rangeBytes,
         /*preDrainedRadixEpoch=*/0ull);
 }
 
@@ -3651,6 +3737,12 @@ void SyncDeferredUmaBuffersForLists(
                 if (a.nativeBuffer != b.nativeBuffer) {
                     return a.nativeBuffer < b.nativeBuffer;
                 }
+                if (a.requireGpuReadOnlyUpload != b.requireGpuReadOnlyUpload) {
+                    return a.requireGpuReadOnlyUpload < b.requireGpuReadOnlyUpload;
+                }
+                if (a.binding.token != b.binding.token) {
+                    return a.binding.token < b.binding.token;
+                }
                 if (a.begin != b.begin) {
                     return a.begin < b.begin;
                 }
@@ -3659,8 +3751,8 @@ void SyncDeferredUmaBuffersForLists(
         size_t writeIdx = 0u;
         for (size_t i = 0u; i < tls.submitBatchRefs.size(); ) {
             auto merged = std::move(tls.submitBatchRefs[i++]);
-            bool allowGapMerge = (merged.backingBytes <= kTitlePageBytes);
-            if (!allowGapMerge && merged.backingBytes <= kWholeBufferSyncCapBytes) {
+            bool allowGapMerge = !merged.requireGpuReadOnlyUpload && merged.backingBytes <= kTitlePageBytes;
+            if (!merged.requireGpuReadOnlyUpload && !allowGapMerge && merged.backingBytes <= kWholeBufferSyncCapBytes) {
                 if (auto mRec = merged.record.lock()) {
                     const uint8_t dom = mRec->domainSnapshot.load(std::memory_order_acquire);
                     allowGapMerge =
@@ -3672,6 +3764,10 @@ void SyncDeferredUmaBuffersForLists(
                    tls.submitBatchRefs[i].nativeBuffer == merged.nativeBuffer &&
                    tls.submitBatchRefs[i].titleBaseAddr == merged.titleBaseAddr &&
                    tls.submitBatchRefs[i].backingBytes == merged.backingBytes &&
+                   tls.submitBatchRefs[i].requireGpuReadOnlyUpload == merged.requireGpuReadOnlyUpload &&
+                   tls.submitBatchRefs[i].binding == merged.binding &&
+                   !tls.submitBatchRefs[i].record.owner_before(merged.record) &&
+                   !merged.record.owner_before(tls.submitBatchRefs[i].record) &&
                    (allowGapMerge || tls.submitBatchRefs[i].begin <= merged.end)) {
                 merged.begin = (std::min)(merged.begin, tls.submitBatchRefs[i].begin);
                 merged.end = (std::max)(merged.end, tls.submitBatchRefs[i].end);
@@ -3721,7 +3817,8 @@ void SyncDeferredUmaBuffersForLists(
         const auto& ref = batch[i];
         auto rec = ref.record.lock();
         if (!rec || !rec->alive.load(std::memory_order_acquire) ||
-            rec->nativeBuffer != ref.nativeBuffer || ref.end <= ref.begin) {
+            rec->nativeBuffer != ref.nativeBuffer || ref.end <= ref.begin ||
+            !ref.binding.IsCurrent(ref.nativeBuffer)) {
             continue;
         }
         tlBatchRecs[i] = rec;
@@ -3732,6 +3829,7 @@ void SyncDeferredUmaBuffersForLists(
         std::shared_lock<std::shared_mutex> sl(rec->syncMutex);
         if (!rec->alive.load(std::memory_order_acquire) ||
             rec->nativeBuffer != ref.nativeBuffer ||
+            (ref.binding.token != 0ull && rec->binding != ref.binding) ||
             rec->domain != SyncDomain::XmemWriteWatch ||
             rec->cpuBaseAddr < 0x10000ull ||
             rec->effectiveSpan == 0ull) {
@@ -3841,8 +3939,9 @@ void SyncDeferredUmaBuffersForLists(
                 preDrained = drainEpoch;
             }
         }
+        batchCtx.requireGpuReadOnlyUpload = ref.requireGpuReadOnlyUpload;
         static_cast<void>(SyncBufferRangeNow(
-            batchCtx, rec, ref.nativeBuffer, ref.titleBaseAddr, ref.backingBytes,
+            batchCtx, rec, ref.binding, ref.nativeBuffer, ref.titleBaseAddr, ref.backingBytes,
             ref.begin, ref.end - ref.begin, preDrained, &submitRoArmBudget,
             &batchSync, &batchStats));
     }
@@ -3858,20 +3957,6 @@ void SyncDeferredUmaBuffersForLists(
     if (profEnabled) {
         g_stats.profSyncLoop2Ticks.fetch_add(UmaQpcNow() - l2Start, std::memory_order_relaxed);
     }
-}
-
-HRESULT PrepareUmaBufferPrologueUploadForLists(
-    ID3D12Device* desktopDevice,
-    D3D12_COMMAND_LIST_TYPE queueType,
-    std::span<const UmaSubmittedListKey> submittedLists,
-    UmaBufferPrologueUpload& outUpload) noexcept
-{
-    outUpload = {};
-    if (!desktopDevice) {
-        return E_INVALIDARG;
-    }
-    SyncDeferredUmaBuffersForLists(desktopDevice, submittedLists);
-    return PrepareUmaBufferPrologueUpload(desktopDevice, queueType, outUpload);
 }
 
 } // namespace pc_compat::d3d12_internal

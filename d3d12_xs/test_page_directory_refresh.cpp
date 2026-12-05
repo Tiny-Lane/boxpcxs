@@ -3164,6 +3164,7 @@ int main(int argc, char** argv) {
             auto tbCfg = bvhCfg;
             tbCfg.arenaBytes = 4u * pageBytes;
             tbCfg.maxArenaPages = 4u;
+            tbCfg.defaultViewWindowBytes = 2u * pageBytes;
             CHECK(SUCCEEDED(tbDir.Initialize(device.Get(), tbReg, nullptr, nullptr, tbCfg)));
             ComPtr<ID3D12DescriptorHeap> tbHeap;
             CHECK(SUCCEEDED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(tbHeap.GetAddressOf()))));
@@ -3192,8 +3193,64 @@ int main(int argc, char** argv) {
                   !pc_compat::translated_shader_cache::IsPageDirectoryEntryReadOnly(e.copyIndexAndFlags));
             CHECK(tbDir.IsWritableTitleBufferRange(
                 bvhBase + pageBytes, pageBytes, tbRes.Get(), pageBytes - 4096ull));
+
+            // A written span can start in the arena and discover a native
+            // buffer on its second page. The new page must allow GPU stores.
+            auto singlePageDesc = tbDesc;
+            // The registry's address span is at least the native buffer width.
+            singlePageDesc.Width = pageBytes;
+            ComPtr<ID3D12Resource> singlePageBuffer;
+            CHECK(SUCCEEDED(device->CreateCommittedResource(
+                &tbHeapProps, D3D12_HEAP_FLAG_NONE, &singlePageDesc,
+                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(singlePageBuffer.GetAddressOf()))));
+            const uint64_t lateWriteVa = bvhBase + 3u * pageBytes;
+            const uint64_t twoPages = 2u * pageBytes;
+            auto lateRegistration = tbReg->Register(
+                lateWriteVa + pageBytes, pageBytes, singlePageBuffer.Get(), &singlePageDesc);
+            CHECK(lateRegistration.Valid());
+            CHECK(tbDir.MapPage(bvhFirst + 3u));
+            CHECK(!tbDir.LookupPageEntry(bvhFirst + 4u, e));
+            tbReq.writtenAddresses = &lateWriteVa;
+            tbReq.writtenAddressWindowBytes = &twoPages;
+            CHECK(tbDir.PrepareForDispatch(tbReq).ready);
+            CHECK(tbDir.LookupPageEntry(bvhFirst + 4u, e) &&
+                  !pc_compat::translated_shader_cache::IsPageDirectoryEntryReadOnly(e.copyIndexAndFlags));
+
+            // Cache a two-page read, then write only the first, arena-backed
+            // page. A later two-page write must still open the native suffix.
+            const uint64_t sharedVa = bvhBase + 5u * pageBytes;
+            auto suffixRegistration = tbReg->Register(
+                sharedVa + pageBytes, pageBytes, singlePageBuffer.Get(), &singlePageDesc);
+            CHECK(suffixRegistration.Valid());
+            CHECK(!tbDir.LookupPageEntry(bvhFirst + 6u, e));
+            ComPtr<ScarlettTranslatedPageDirectory::RecordingReferences> tbRefs;
+            auto readReq = tbReq;
+            readReq.writtenAddresses = nullptr;
+            readReq.writtenAddressCount = 0u;
+            readReq.writtenAddressWindowBytes = nullptr;
+            readReq.rootAddresses = &sharedVa;
+            readReq.rootAddressCount = 1u;
+            readReq.dispatchKind = SlotMemoryDispatchKind::StructureBuilder;
+            readReq.recordingReferences = std::addressof(tbRefs);
+            CHECK(tbDir.PrepareForDispatch(readReq).ready);
+            CHECK(tbDir.LookupPageEntry(bvhFirst + 6u, e) &&
+                  pc_compat::translated_shader_cache::IsPageDirectoryEntryReadOnly(e.copyIndexAndFlags));
+            const auto readWindow = tbRefs->preparedArenaWindows.find(bvhFirst + 5u);
+            CHECK(readWindow != tbRefs->preparedArenaWindows.end() &&
+                  readWindow->second.endPage == bvhFirst + 7u && !readWindow->second.writableOpened);
+            const uint64_t onePage = pageBytes;
+            tbReq.writtenAddresses = &sharedVa;
+            tbReq.writtenAddressWindowBytes = &onePage;
+            tbReq.recordingReferences = std::addressof(tbRefs);
+            CHECK(tbDir.PrepareForDispatch(tbReq).ready);
+            CHECK(tbDir.LookupPageEntry(bvhFirst + 6u, e) &&
+                  pc_compat::translated_shader_cache::IsPageDirectoryEntryReadOnly(e.copyIndexAndFlags));
+            tbReq.writtenAddressWindowBytes = &twoPages;
+            CHECK(tbDir.PrepareForDispatch(tbReq).ready);
+            CHECK(tbDir.LookupPageEntry(bvhFirst + 6u, e) &&
+                  !pc_compat::translated_shader_cache::IsPageDirectoryEntryReadOnly(e.copyIndexAndFlags));
             tbDir.UnregisterHeap(tbHeap.Get());
-            std::puts("PASS: unaligned TitleBuffer write open unlocks full interior pages for GPU stores");
+            std::puts("PASS: TitleBuffer write permissions cover unaligned and late-mapped pages without widening cached writes");
         }
     }
     directory.UnregisterHeap(heap.Get());

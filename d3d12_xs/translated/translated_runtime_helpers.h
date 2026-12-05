@@ -178,14 +178,6 @@ struct SystemD3D12SerializeProc {
     return barrier;
 }
 
-inline void EmitUavBarrier(
-    ID3D12GraphicsCommandList* cmdList,
-    ID3D12Resource* res = nullptr) noexcept
-{
-    const D3D12_RESOURCE_BARRIER b = MakeUavBarrier(res);
-    cmdList->ResourceBarrier(1u, &b);
-}
-
 namespace dxbc_cache_detail {
 
 struct InternalDxbcCacheHeader {

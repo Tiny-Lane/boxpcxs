@@ -80,7 +80,7 @@ void ForgetSelectiveUavAfterQueue(const ScarlettCommandQueue* queue) noexcept
     }
 }
 
-bool TryRecordSelectiveUavAfterList(
+HRESULT RecordSelectiveUavAfterList(
     const ScarlettCommandQueue* queue,
     ID3D12Device* device,
     D3D12_COMMAND_LIST_TYPE listType,
@@ -92,16 +92,20 @@ try
     if (!queue || !device ||
         (listType != D3D12_COMMAND_LIST_TYPE_DIRECT &&
          listType != D3D12_COMMAND_LIST_TYPE_COMPUTE)) {
-        return false;
+        return E_INVALIDARG;
     }
     size_t deferredCount = 0u;
     for (const auto& rb : readbacks) {
-        if (rb.deferAfterCopyToSubmit && rb.source && rb.readback && rb.rowBytes > 0u) {
-            ++deferredCount;
+        if (!rb.deferAfterCopyToSubmit) {
+            continue;
         }
+        if (!rb.source || !rb.readback || rb.rowBytes == 0u) {
+            return E_INVALIDARG;
+        }
+        ++deferredCount;
     }
     if (deferredCount == 0u) {
-        return false;
+        return E_INVALIDARG;
     }
 
     pc_compat::pool_core::CommandRecorderPool* pool = nullptr;
@@ -113,10 +117,10 @@ try
         }
         pool = slot.get();
     }
-    if (!pool || FAILED(pool->Acquire(device, listType, out.allocator, out.list, out.lease)) ||
-        !out.allocator || !out.list) {
+    const HRESULT acquireHr = pool->Acquire(device, listType, out.allocator, out.list, out.lease);
+    if (FAILED(acquireHr) || !out.allocator || !out.list || !out.lease) {
         out = {};
-        return false;
+        return FAILED(acquireHr) ? acquireHr : E_UNEXPECTED;
     }
 
     struct SelectiveUavScratch {
@@ -158,7 +162,7 @@ try
     preBarriers.push_back(uavBarrier);
 
     for (const auto& rb : readbacks) {
-        if (!rb.deferAfterCopyToSubmit || !rb.source || !rb.readback || rb.rowBytes == 0u) {
+        if (!rb.deferAfterCopyToSubmit) {
             continue;
         }
         ID3D12Resource* const src = rb.source.Get();
@@ -181,7 +185,7 @@ try
 
     out.list->ResourceBarrier(static_cast<UINT>(preBarriers.size()), preBarriers.data());
     for (const auto& rb : readbacks) {
-        if (!rb.deferAfterCopyToSubmit || !rb.source || !rb.readback || rb.rowBytes == 0u) {
+        if (!rb.deferAfterCopyToSubmit) {
             continue;
         }
         out.list->CopyBufferRegion(
@@ -191,19 +195,28 @@ try
     if (!postBarriers.empty()) {
         out.list->ResourceBarrier(static_cast<UINT>(postBarriers.size()), postBarriers.data());
     }
-    if (FAILED(out.list->Close())) {
+    const HRESULT closeHr = out.list->Close();
+    if (FAILED(closeHr)) {
         out = {};
-        return false;
+        return closeHr;
     }
-    if (out.lease) {
-        out.lease->MarkClosed(true);
-    }
-    return true;
+    out.lease->MarkClosed(true);
+    return S_OK;
+}
+catch (const std::bad_alloc&)
+{
+    out = {};
+    return E_OUTOFMEMORY;
+}
+catch (const std::length_error&)
+{
+    out = {};
+    return E_OUTOFMEMORY;
 }
 catch (...)
 {
     out = {};
-    return false;
+    return E_FAIL;
 }
 
 // Dynamic descriptor-table pool slots only return when fence-tracked keepAlive
@@ -1215,6 +1228,7 @@ HRESULT PresentXImmediate(ScarlettCommandQueue* self, UINT count,
     LARGE_INTEGER presentEnd{};
     ComPtr<ID3D12CommandQueue> activeQueue;
     ComPtr<IDXGIFactory2> activeFactory;
+    pc_compat::ScarlettCaptureFrame selectedCaptureFrame{};
     HRESULT hr = self->submission.WithActiveQueue([&](ID3D12CommandQueue* queue) -> HRESULT {
         if (count && !self->cachedDxgiFactory) {
             const auto& runtime = Runtime();
@@ -1245,6 +1259,12 @@ HRESULT PresentXImmediate(ScarlettCommandQueue* self, UINT count,
             const uint64_t hudUiCnt = (trDraws >= tr3d) ? (trDraws - tr3d) : 0ull;
             const uint64_t hudTotCnt = trDraws;
             const bool is3dMode = (trMesh > 0ull) || (tr3d >= 8ull);
+            if (is3dMode && pc_compat::ScarlettGbufferCapture::IsEnabled()) {
+                const auto frame = hudShared->NextCaptureFrame();
+                if (frame.scene == pc_compat::ScarlettGbufferCapture::Target3dFrame()) {
+                    selectedCaptureFrame = frame;
+                }
+            }
             pc_compat::PresenterTelemetryInput panelTel{};
             panelTel.gbDraws = static_cast<uint32_t>(hudGbCnt > UINT32_MAX ? UINT32_MAX : hudGbCnt);
             panelTel.uiDraws = static_cast<uint32_t>(hudUiCnt > UINT32_MAX ? UINT32_MAX : hudUiCnt);
@@ -1300,7 +1320,8 @@ HRESULT PresentXImmediate(ScarlettCommandQueue* self, UINT count,
         // Scarlett present planes transition to COMMON (desktop PRESENT) before PresentX.
         hr = self->presenter.Present(
             activeQueue.Get(), count, planes, activeFactory.Get(),
-            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON, &submittedPlaneMask);
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON,
+            &submittedPlaneMask, selectedCaptureFrame);
         pc_compat::translated_gfx::LazyGraphicsPsoMaterializer::ResetFramePsoWaitBudget();
         if (SUCCEEDED(hr)) {
             if (auto descBridge = LockExecDescriptorBridge()) {
@@ -1428,6 +1449,7 @@ HRESULT PresentXImmediate(ScarlettCommandQueue* self, UINT count,
                              static_cast<unsigned long long>(vs.reclaimTriggers));
         }
     }
+    pc_compat::ScarlettCaptureFrame confirmedCaptureFrame{};
     if (SUCCEEDED(hr) && self->activePassShared) {
         const UINT64 trMeshForTelemetry =
             self->activePassShared->translatedMeshDrawsThisFrame.load(std::memory_order_relaxed);
@@ -1439,7 +1461,10 @@ HRESULT PresentXImmediate(ScarlettCommandQueue* self, UINT count,
         const UINT64 telemetry3dDraws =
             (trMeshForTelemetry > 0u) ? trMeshForTelemetry : tr3dForTelemetry;
         if (had3dActivityThisFrame) {
-            self->activePassShared->scene3dFramesPresented.fetch_add(1u, std::memory_order_relaxed);
+            const UINT scene = self->activePassShared->scene3dFramesPresented.fetch_add(1u, std::memory_order_relaxed) + 1u;
+            if (selectedCaptureFrame.present) {
+                confirmedCaptureFrame = {scene, self->activePassShared->frameIndex.load(std::memory_order_relaxed) + 1ull};
+            }
         }
         RecordPresentTelemetry(
             telemetry3dDraws,
@@ -1447,6 +1472,11 @@ HRESULT PresentXImmediate(ScarlettCommandQueue* self, UINT count,
             recordedPresMs,
             recordedReclaimMs);
         self->activePassShared->ResetFrameCounters();
+    }
+    if (selectedCaptureFrame.present) {
+        pc_compat::ScarlettGbufferCapture::RecordPresent(
+            selectedCaptureFrame, confirmedCaptureFrame, activeQueue.Get(),
+            count && planes ? planes[0].token : 0ull, count >= 2u && planes ? planes[1].token : 0ull, hr);
     }
     if (hr == S_OK && apiStart.QuadPart > 0 && submittedPlaneMask && self->frameTiming) {
         LARGE_INTEGER apiReturn{};
@@ -2426,7 +2456,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 SelectiveUavAfterRecording selectiveUavAfter{};
                 if (SUCCEEDED(result) && !placedBufferReadbacks.empty() && !IsDeviceRemovedObserved()) {
                     // Deduplicate identical deferred selective UAV after-copies recorded by multiple
-                    // command lists inside the same ExecuteCommandLists batch: TryRecordSelectiveUavAfterList
+                    // command lists inside the same ExecuteCommandLists batch: RecordSelectiveUavAfterList
                     // runs once AFTER all lists in the batch, so duplicate entries targeting the exact
                     // same (source, destination, offset, size, titleAddress) copy identical final GPU
                     // bytes and inflate ReadbackOrderGuard::Prepare ranges. Preserve the earliest
@@ -2486,19 +2516,19 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     }
                     if (anyDeferredSelective) {
                         const UINT64 selUavStart = phaseProfileEnabled ? queryNowTicks() : 0ull;
-                        const bool selOk = TryRecordSelectiveUavAfterList(
+                        // Each recorded pre-copy needs a matching post-copy to publish GPU writes
+                        // to title memory. Fail before native execution if it cannot be recorded.
+                        result = RecordSelectiveUavAfterList(
                             self, queueDesktopDevice, queueType, placedBufferReadbacks, selectiveUavAfter);
+                        if (FAILED(result)) {
+                            pc_compat::Trace("[pc_compat] Scarlett selective UAV after-list recording failed "
+                                "queue=%p hr=0x%08lX", static_cast<void*>(self), static_cast<DWORD>(result));
+                        }
                         if (phaseProfileEnabled && selUavStart != 0ull) {
                             const UINT64 selUavEnd = queryNowTicks();
                             if (selUavEnd > selUavStart) {
                                 g_execSelUavRecTicks.fetch_add(selUavEnd - selUavStart, std::memory_order_relaxed);
                             }
-                        }
-                        if (!selOk) {
-                            // Drop unrecorded deferred selective readbacks cleanly instead of failing submission.
-                            std::erase_if(placedBufferReadbacks, [](const pc_compat::PlacedBufferReadback& rb) noexcept {
-                                return rb.deferAfterCopyToSubmit;
-                            });
                         }
                     }
                 }
@@ -2561,7 +2591,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     (phaseProfileEnabled && (hasAsyncCompletionWork || hasPlacedReadbacks || slotMemory))
                         ? queryNowTicks()
                         : 0ull;
-                if (hasAsyncCompletionWork && !IsDeviceRemovedObserved()) {
+                if (SUCCEEDED(result) && hasAsyncCompletionWork && !IsDeviceRemovedObserved()) {
                     writebackSubmitLock = writebackTimeline.LockSubmission(self);
                     const HRESULT reserveHr = writebackTimeline.Reserve(self, queueDesktopDevice, writebackPoint);
                     if (SUCCEEDED(reserveHr) && writebackPoint.fence) {
@@ -2833,14 +2863,26 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     }
                     // Consume pending changes in queue order. The upload and
                     // pre-snapshot both finish with their buffers in COMMON.
+                    std::unique_lock<std::mutex> umaSubmissionLock;
                     pc_compat::ScarlettTranslatedPageDirectory::SubmissionUpload upload;
                     UmaBufferPrologueUpload umaBufferUpload;
+                    struct FinishUmaUploadOnExit {
+                        UmaBufferPrologueUpload& upload;
+                        const bool& nativeExecuted;
+                        ~FinishUmaUploadOnExit() noexcept { FinishUmaBufferPrologueUpload(upload, nativeExecuted); }
+                    } finishUmaOnExit{umaBufferUpload, readbackOrder.nativeExecuted};
+                    const auto finishUmaHandoff = [&](UINT64 fenceValue) noexcept {
+                        if (!umaSubmissionLock.owns_lock()) return;
+                        if (readbackOrder.nativeExecuted && fenceValue != 0ull && umaBufferUpload.list) {
+                            NoteUmaBufferPrologueSubmitted(queueDesktopDevice, self->desktop.Get(),
+                                ensureCurrentQueueFence(), fenceValue);
+                        }
+                        FinishUmaBufferPrologueUpload(umaBufferUpload, readbackOrder.nativeExecuted);
+                        umaSubmissionLock.unlock();
+                    };
                     std::array<ID3D12CommandList*, 3> prologues{};
                     UINT prologueCount = 0;
                     if (FAILED(crossQueueGuard.status)) result = crossQueueGuard.status;
-                    if (SUCCEEDED(result)) {
-                        result = WaitForCrossQueueUmaBufferUploads(queueDesktopDevice, self->desktop.Get());
-                    }
                     if (SUCCEEDED(result) && slotMemory) {
                         if (!crossQueueGuard.lock.owns_lock()) {
                             result = E_FAIL;
@@ -2869,6 +2911,12 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     }
                     if (SUCCEEDED(result) && hasRawArenaReadbacks) {
                         prologues[prologueCount++] = rawArenaReadbacks.before.list.Get();
+                    }
+                    if (SUCCEEDED(result)) {
+                        // COPY does not take the Direct/Compute writer lock. Keep
+                        // every UMA wait, prepared batch and fence handoff ordered.
+                        umaSubmissionLock = LockUmaBufferPrologueSubmission();
+                        result = WaitForCrossQueueUmaBufferUploads(queueDesktopDevice, self->desktop.Get());
                     }
                     if (SUCCEEDED(result)) {
                         const UINT64 umaRecStart = phaseProfileEnabled ? queryNowTicks() : 0ull;
@@ -2942,7 +2990,10 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         result = pc_compat::ScarlettTimestampReadback::SubmitAndPublish(
                             self->submission, native, timestamps, keepAlive, true, allListDevicesValidated,
                             /*keepAliveAlreadyDeduplicated=*/true, subTimingsPtr,
-                            completionFenceOut, &readbackOrder.nativeExecuted, prologueCount);
+                            completionFenceOut, &readbackOrder.nativeExecuted, prologueCount,
+                            [](const void* context, UINT64 fenceValue) noexcept {
+                                (*static_cast<decltype(finishUmaHandoff)*>(context))(fenceValue);
+                            }, &finishUmaHandoff);
                         if (submitSnapshotAfterTimestamp && SUCCEEDED(result)) {
                             std::array<ID3D12CommandList*, 2u> afterLists{};
                             UINT afterListCount = 0u;
@@ -2984,11 +3035,8 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     }
                     if (readbackOrder.nativeExecuted && completionFence != 0ull) {
                         ensureCurrentQueueFence();
-                        if (umaBufferUpload.list) {
-                            NoteUmaBufferPrologueSubmitted(
-                                queueDesktopDevice, self->desktop.Get(), currentQueueFence, completionFence);
-                        }
                     }
+                    finishUmaHandoff(completionFence);
                     if (readbackOrder.nativeExecuted) {
                         HeldQueueHub::Instance().NoteProgress();
                         const uint64_t keepAwakeFrame = self->activePassShared
@@ -3076,8 +3124,28 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 if (writebackSubmitLock.owns_lock()) {
                     writebackSubmitLock.unlock();
                 }
-                if (submitted && completionAttached && hasUrgentSyncReadback && !IsDeviceRemovedObserved()) {
-                    (void)writebackTimeline.EnsureLanded(250u);
+                if (SUCCEEDED(result) && submitted && completionAttached && hasUrgentSyncReadback) {
+                    // Only this submission's CPU publication is urgent. An expired wait
+                    // leaves its point pending so title signals can still wait for it.
+                    const HRESULT waitHr = WaitFenceBoundedOrDeviceRemoved(
+                        writebackPoint.fence.Get(), writebackPoint.value,
+                        queueDesktopDevice, 250u, writebackPoint.status.get());
+                    if (FAILED(waitHr)) {
+                        const HRESULT publicationHr = writebackPoint.status->load(std::memory_order_acquire);
+                        if (FAILED(publicationHr)) {
+                            result = publicationHr;
+                        } else if (IsDeviceRemovedHResult(waitHr)) {
+                            result = waitHr;
+                        } else {
+                            // A waiter error does not establish a failed publication.
+                            static std::atomic<uint64_t> s_urgentReadbackWaitTrace{0u};
+                            if (pc_compat::ShouldSampleHotTrace(s_urgentReadbackWaitTrace)) {
+                                pc_compat::Trace("[pc_compat] Scarlett urgent readback wait incomplete "
+                                    "queue=%p publication=%llu hr=0x%08lX", static_cast<void*>(self),
+                                    static_cast<unsigned long long>(writebackPoint.value), static_cast<DWORD>(waitHr));
+                            }
+                        }
+                    }
                 }
                 const UINT64 submitEnd = phaseProfileEnabled ? queryNowTicks() : 0ull;
 
@@ -3087,23 +3155,30 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         // Map only after the native retirement fence and leave title publication alone.
                         if (completionFence && list->indirectClampScratch &&
                             list->submittedRecordingGeneration != list->recordingGeneration) {
-                            if (auto* probe = list->indirectClampScratch->BudgetProbe()) {
+                            const auto generation = list->recordingGeneration;
+                            if (auto* probe = list->indirectClampScratch->BudgetProbe(generation)) {
                                 const auto nativeList = sync_diag::Ptr(list->desktop.Get());
-                                const auto generation = list->recordingGeneration;
+                                const bool sampledMesh = list->indirectClampScratch->HasMeshProbe();
                                 pc_compat::DeferredCompletionOptions diag{};
                                 diag.onGpuComplete = pc_compat::CompletionCallback::Create(
-                                    [probe = ComPtr<ID3D12Resource>(probe), nativeList, generation, frameToken]
+                                    [probe = ComPtr<ID3D12Resource>(probe), nativeList, generation, frameToken,
+                                     completionFence, sampledMesh]
                                     (HRESULT status) noexcept {
                                         if (SUCCEEDED(status)) {
                                             using Clamp = pc_compat::ScarlettIndirectClampPass;
-                                            const D3D12_RANGE read{0u, Clamp::kBudgetBytes};
+                                            const D3D12_RANGE read{0u, sampledMesh ? Clamp::kMeshProbeBytes : Clamp::kBudgetBytes};
                                             if (void* data = nullptr; SUCCEEDED(probe->Map(0u, &read, &data)) && data) {
-                                                std::array<UINT32, Clamp::kBudgetBytes / sizeof(UINT32)> words{};
-                                                std::memcpy(words.data(), data, Clamp::kBudgetBytes);
+                                                std::array<UINT32, Clamp::kMeshProbeBytes / sizeof(UINT32)> words{};
+                                                std::memcpy(words.data(), data, read.End);
                                                 const D3D12_RANGE written{};
                                                 probe->Unmap(0u, &written);
                                                 sync_diag::Note(sync_diag::IndirectBudgetSample,
                                                     nativeList, generation, frameToken, words[0], words[1]);
+                                                if (sampledMesh) {
+                                                    sync_diag::Note(sync_diag::IndirectMeshSample,
+                                                        nativeList, generation, frameToken, completionFence,
+                                                        UINT64(words[2]) | (UINT64(words[3]) << 32), words[4], words[5]);
+                                                }
                                             }
                                         }
                                         return status;
@@ -3130,10 +3205,22 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                             pc_compat::gpu_pass_profiler::NoteQueueTimestampFrequency(
                                 list->gpuPassProfileLease.Get(), self->desktop.Get());
                         }
-                        TrackRecordedSideSubmission(list, list->translatedSubmitFence.Get(), retirementValue);
+                        TrackRecordedSideSubmission(list, list->translatedSubmitFence.Get(),
+                                                    retirementValue, self->desktop.Get(), frameToken);
                         if (list->allocator && list->translatedSubmitFence && retirementValue > 0ull) {
                             pc_compat::ScarlettCommandAllocator::TrackSubmissionFence(
                                 list->allocator.Get(), list->translatedSubmitFence.Get(), retirementValue);
+                        }
+                    }
+                    if (pc_compat::ScarlettGbufferCapture::TraceRecordingFrame(self->activePassShared
+                            ? self->activePassShared->scene3dFramesPresented.load(std::memory_order_relaxed) + 1u : 0u)) {
+                        // Keep the full original batch, including unrelated GBuffer
+                        // lists that recorded compute producers or earlier passes.
+                        for (UINT i = 0; i < count; ++i) {
+                            const auto* list = static_cast<const ScarlettCommandList*>(lists[i]);
+                            sync_diag::Note(sync_diag::CaptureListSubmit, sync_diag::Ptr(self->desktop.Get()),
+                                frameToken, sync_diag::Ptr(list->desktop.Get()), list->recordingGeneration,
+                                sync_diag::Ptr(list->translatedSubmitFence.Get()), list->translatedSubmitValue, i);
                         }
                     }
                 }

@@ -8,7 +8,6 @@
 #include "binding_internal.h"
 #include "pre_resolved_binding.h"
 #include "../uma/uma_buffer_refresh.h"
-#include "uma_content_hash.h"
 #include "uav_shadow_copy.h"
 #include "../../scarlett_sync_diagnostics.h"
 #include "../../scarlett_gpu_written_tracker.h"
@@ -306,6 +305,7 @@ void ScanTableAliasAccessInto(
 {
     access.boundTwins.clear();
     access.writers.clear();
+    access.writerBounds.clear();
     access.textures.clear();
     access.complete = false;
     access.cacheable = false;
@@ -359,6 +359,20 @@ void ScanTableAliasAccessInto(
                 access.complete = false;
             } else if (!isNull) {
                 AppendUniqueResource(access.writers, resource.Get());
+                if (view.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
+                    ComputeBufferAliasWriter writer{resource.Get()};
+                    const UINT64 stride = (view.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0u
+                        ? sizeof(UINT32) : view.Buffer.StructureByteStride != 0u
+                            ? view.Buffer.StructureByteStride
+                            : GpuWrittenResourceTracker::EstimateFormatElementBytes(view.Format);
+                    if (stride != 0ull && view.Buffer.NumElements != 0u &&
+                        view.Buffer.FirstElement <= UINT64_MAX / stride &&
+                        view.Buffer.NumElements <= (UINT64_MAX / stride) - view.Buffer.FirstElement) {
+                        writer.begin = view.Buffer.FirstElement * stride;
+                        writer.end = writer.begin + view.Buffer.NumElements * stride;
+                    }
+                    access.writerBounds.push_back(writer);
+                }
                 // The mirror inspection returns the primary buffer. A
                 // structured UAV can also write a separate counter buffer.
                 if (view.ViewDimension == D3D12_UAV_DIMENSION_BUFFER &&

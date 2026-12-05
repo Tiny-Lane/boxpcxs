@@ -25,6 +25,13 @@
 #include <utility>
 #include <vector>
 
+namespace pc_compat::d3d12_internal {
+
+// Removes staged uploads for a discarded resource independently of page tracking.
+void ForgetUmaBufferPrologueBuffer(ID3D12Resource* nativeBuffer) noexcept;
+
+} // namespace pc_compat::d3d12_internal
+
 namespace pc_compat::d3d12_internal::uma_refresh_detail {
 
 inline constexpr UINT32 kSmallPageShift = 12u; // 4 KiB
@@ -140,6 +147,19 @@ struct XmemSectionRangeEpochToken {
     UINT64 mappingGen = 0ull;
 };
 
+struct UmaBufferBinding {
+    std::weak_ptr<const pc_compat::ScarlettResourceAddressRegistry> registry;
+    UINT64 token = 0ull;
+
+    [[nodiscard]] bool IsCurrent(ID3D12Resource* nativeBuffer) const noexcept;
+
+    [[nodiscard]] bool operator==(const UmaBufferBinding& other) const noexcept
+    {
+        return token == other.token &&
+            !registry.owner_before(other.registry) && !other.registry.owner_before(registry);
+    }
+};
+
 struct BufferSyncRecord {
     mutable std::shared_mutex syncMutex;
     std::atomic<bool> alive{true};
@@ -147,6 +167,7 @@ struct BufferSyncRecord {
     ID3D12Resource* nativeBuffer = nullptr;
     UINT64 titleBaseAddr = 0ull;
     UINT64 backingBytes = 0ull;
+    UmaBufferBinding binding;
     UINT64 bufferWidth = 0ull;
     UINT64 effectiveSpan = 0ull;
     UINT64 cpuBaseAddr = 0ull;
@@ -454,6 +475,8 @@ struct DeferredBufferRef {
     UINT64 backingBytes = 0ull;
     UINT64 begin = 0ull;
     UINT64 end = 0ull;
+    bool requireGpuReadOnlyUpload = false;
+    UmaBufferBinding binding;
 };
 
 struct ThreadStagingBlock {
@@ -481,6 +504,7 @@ struct ThreadLocalScratch {
         UINT64 backingBytes = 0ull;
         UINT64 begin = 0ull;
         UINT64 end = 0ull;
+        UINT64 bindingToken = 0ull;
     };
 
     struct FastResAccumSlot {
@@ -488,6 +512,7 @@ struct ThreadLocalScratch {
         UINT64 baseAddress = 0ull;
         UINT64 backingBytes = 0ull;
         UINT64 width = 0ull;
+        UINT64 bindingToken = 0ull;
         uint32_t gen = 0u;
         uint32_t firstSpanIdx = 0u;
         uint32_t lastSpanIdx = 0u;
@@ -534,6 +559,7 @@ struct ThreadLocalScratch {
         ID3D12Resource* res = nullptr;
         UINT64 baseAddress = 0ull;
         UINT64 backingBytes = 0ull;
+        UINT64 bindingToken = 0ull;
         UINT64 width = 0ull;
         UINT64 byteOffset = 0ull;
         UINT64 byteEnd = 0ull;
@@ -605,13 +631,15 @@ bool HashAndProbeBlockPagesGuarded(
     UINT64* outHashes) noexcept;
 bool CopyCpuUmaRangeGuarded(UINT64 cpuVa, std::byte* dst, size_t bytes) noexcept;
 
-std::shared_ptr<BufferSyncRecord> AcquireBufferRecord(ID3D12Resource* nativeBuffer) noexcept;
+std::shared_ptr<BufferSyncRecord> AcquireBufferRecord(
+    ID3D12Resource* nativeBuffer, const UmaBufferBinding& binding) noexcept;
 std::shared_ptr<BufferSyncRecord> FindBufferRecord(ID3D12Resource* nativeBuffer) noexcept;
 bool InitializeBufferRecordLocked(
     BufferSyncRecord& rec,
     ID3D12Resource* nativeBuffer,
     UINT64 titleBaseAddr,
     UINT64 backingBytes,
+    const UmaBufferBinding& binding,
     bool isInPlaceHint,
     bool deferUntilReferenced,
     bool hasValidCmdListForDefault,
@@ -630,7 +658,9 @@ void RecordListDeferredBufferRef(
     UINT64 titleBaseAddr,
     UINT64 backingBytes,
     UINT64 begin,
-    UINT64 end) noexcept;
+    UINT64 end,
+    bool requireGpuReadOnlyUpload,
+    const UmaBufferBinding& binding) noexcept;
 
 void CollectDeferredBufferRefsForLists(
     ID3D12Device* device,
@@ -650,6 +680,7 @@ bool RetainTransferResourceUnique(
 bool EnqueueUmaBufferPrologueCopies(
     ID3D12Device* device,
     const std::shared_ptr<BufferSyncRecord>& record,
+    const UmaBufferBinding& binding,
     ID3D12Resource* dstBuffer,
     ID3D12Resource* srcStaging,
     UINT64 stagingOffset,
@@ -664,7 +695,8 @@ void AccumulateCoalescedBufferSpan(
     UINT64 backingBytesVal,
     UINT64 widthVal,
     UINT64 byteOffset,
-    UINT64 byteEnd);
+    UINT64 byteEnd,
+    UINT64 bindingToken = 0ull);
 
 size_t CoalesceBufferSpansInPlace(
     std::vector<ThreadLocalScratch::CoalescedBufferSpan>& spans,
@@ -685,11 +717,12 @@ struct BatchStatDelta {
 };
 
 // Core buffer sync engine shared by immediate RefreshUmaBufferRange and
-// submission-grouped PrepareUmaBufferPrologueUploadForLists.
+// submission-grouped SyncDeferredUmaBuffersForLists.
 // When preDrainedRadixEpoch != 0, XMem WW was already bulk-drained once for the batch.
 UmaBufferRefreshResult SyncBufferRangeNow(
     const UmaBufferRefreshContext& ctx,
     const std::shared_ptr<BufferSyncRecord>& rec,
+    const UmaBufferBinding& binding,
     ID3D12Resource* nativeBuffer,
     UINT64 titleBaseAddr,
     UINT64 backingBytes,

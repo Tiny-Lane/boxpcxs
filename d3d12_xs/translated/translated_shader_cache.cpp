@@ -1645,6 +1645,7 @@ try
     }
     plan->dsvFormat = fixedDesc.DSVFormat;
     plan->sampleCount = fixedDesc.SampleDesc.Count ? fixedDesc.SampleDesc.Count : 1u;
+    plan->sampleMask = fixedDesc.SampleMask;
     if (!isMesh && fixedDesc.InputLayout.NumElements > 0u && fixedDesc.InputLayout.pInputElementDescs) {
         detail::PopulatePlanInputElements(fixedDesc.InputLayout, plan->inputElements);
     } else {

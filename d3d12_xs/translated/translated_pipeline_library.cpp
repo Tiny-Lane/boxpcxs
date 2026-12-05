@@ -4,6 +4,7 @@
 #include "pipeline_cache_file.h"
 #include "../../common/pc_compat_config.h"
 #include "../../common/runtime_context.h"
+#include "../../common/win32_file_path.h"
 
 #include <algorithm>
 #include <array>
@@ -795,7 +796,9 @@ struct TranslatedPipelineLibrary::Impl {
         staticSamplerDiskCacheAllowed = IsStaticSamplerDiskCacheAllowedForVendor(adapter.vendorId);
         const std::wstring name = FormatStablePipelineLibraryFileName(stableAdapterHash);
         std::error_code error;
-        path = std::filesystem::absolute(directory / name, error);
+        // The PSO library and its temporary snapshots share the same root as
+        // graphics replay records, whose hashed filenames may exceed MAX_PATH.
+        path = pc_compat::ExtendedWin32FilePath(directory / name, error);
         if (error) {
             status = HRESULT_FROM_WIN32(error.value());
             return;

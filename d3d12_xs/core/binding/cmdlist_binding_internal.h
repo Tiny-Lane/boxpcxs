@@ -91,6 +91,7 @@ struct TextureViewAccess {
 struct AliasTableAccess {
     std::vector<ID3D12Resource*> boundTwins;
     std::vector<ID3D12Resource*> writers;
+    std::vector<ComputeBufferAliasWriter> writerBounds;
     std::vector<TextureViewAccess> textures;
     bool complete = false;
     bool cacheable = false;
@@ -140,6 +141,8 @@ struct OptComputeListState {
     // TryRecordTranslatedComputeOptimized. Any ComPtr-bearing scratch vectors
     // MUST be cleared via ClearDispatchScratchRefs() before returning.
     std::vector<ID3D12Resource*> scratchUavBarrierResources;
+    std::vector<ComputeBufferAliasWriter> scratchAliasWriters;
+    std::vector<ComputeBufferAliasCopy> scratchAliasCopies;
     std::vector<const Lease*> scratchUavShadowLeases;
     std::vector<DirectUavShadowTable> scratchDirectUavShadowTables;
     std::vector<ID3D12Resource*> scratchBoundAliasTwins;
@@ -153,6 +156,7 @@ struct OptComputeListState {
         scratchTextureViews.clear();
         scratchSyncedUavEntries.clear();
         scratchAliasAccess.textures.clear();
+        scratchAliasCopies.clear();
     }
 
     void InvalidateBindFilter() noexcept;

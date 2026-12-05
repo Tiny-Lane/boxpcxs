@@ -157,6 +157,7 @@ public:
 
     // Zero-copy overload: appends timestamp query/readback objects directly into caller's
     // scratch keepAlive vector without duplicating the existing keepAlive entries.
+    // beforePublicationWait runs after native execution and fence signal, before CPU publication waits.
     static HRESULT SubmitAndPublish(ScarlettCommandSubmission& submission,
                                     std::span<ID3D12CommandList* const> lists,
                                     std::span<ScarlettTimestampReadback* const> batches,
@@ -167,7 +168,9 @@ public:
                                     SubmissionTimings* timings = nullptr,
                                     UINT64* completionValue = nullptr,
                                     bool* nativeExecuted = nullptr,
-                                    UINT commonPrologueCount = 0);
+                                    UINT commonPrologueCount = 0,
+                                    void (*beforePublicationWait)(const void*, UINT64) noexcept = nullptr,
+                                    const void* publicationWaitContext = nullptr);
 
 private:
     static constexpr UINT kQueriesPerChunk = 64;

@@ -2249,14 +2249,9 @@ bool ScarlettTranslatedPageDirectory::Impl::MapAndRefreshWindow(
             return cached->second.firstMapped;
         }
     }
-    if (openedForWrite) {
-        OpenTitleBuffersInWrittenSpanLocked(firstPage, endPage);
-    }
-
     bool firstMapped = false;
     bool encounteredHole = false;
     bool fullyPreparedWindow = (refs != nullptr);
-    bool anyNativePage = false;
     const uint32_t reserve = (std::min)(config.maxFaultPagesPerFrame, config.maxArenaPages / 4u);
     const uint32_t speculativeLimit = config.maxArenaPages - reserve;
     std::vector<uint64_t> mappedArenaPagesToRefresh;
@@ -2273,9 +2268,7 @@ bool ScarlettTranslatedPageDirectory::Impl::MapAndRefreshWindow(
             if (heldArenaPages.find(page) != heldArenaPages.end()) {
                 mappedArenaPagesToRefresh.push_back(page);
                 fullyPreparedWindow = fullyPreparedWindow && refs->pages.contains(page);
-            } else if (IsNativeTitlePageLocked(page)) {
-                anyNativePage = true;
-            } else {
+            } else if (!IsNativeTitlePageLocked(page)) {
                 fullyPreparedWindow = false;
             }
             if (explicitPage) {
@@ -2297,13 +2290,20 @@ bool ScarlettTranslatedPageDirectory::Impl::MapAndRefreshWindow(
         (void)RefreshArenaPagesBatch(
             lock, mappedArenaPagesToRefresh, frameIndex, false, &allRefreshed, remainingRoArmBudget);
     }
+    if (!initialized || shuttingDown) {
+        return false;
+    }
+    if (openedForWrite) {
+        // Native buffers discovered during admission start read-only.
+        OpenTitleBuffersInWrittenSpanLocked(firstPage, endPage);
+    }
 
     if (fullyPreparedWindow && allRefreshed &&
         mapped_identity::MappingGeneration() == mappingGen &&
         (!addressRanges || addressRanges->Generation() == poolGen)) {
         const uint64_t preVerifyRoFaultSeq =
             ScarlettReadOnlyPageGuard::SharedInstance().CurrentFaultLogSeq();
-        anyNativePage = false;
+        bool writableOpened = true;
         bool anyRefusedHole = false;
         bool hasRoGuardedPages = false;
         bool hasNonRoArenaPages = false;
@@ -2315,7 +2315,8 @@ bool ScarlettTranslatedPageDirectory::Impl::MapAndRefreshWindow(
         }
         for (uint64_t page = firstPage; page < endPage; ++page) {
             if (IsNativeTitlePageLocked(page)) {
-                anyNativePage = true;
+                writableOpened &= !translated_shader_cache::IsPageDirectoryEntryReadOnly(
+                    directoryShadow[page].copyIndexAndFlags);
                 continue;
             }
             if (refusedPages.contains(page)) {
@@ -2349,18 +2350,19 @@ bool ScarlettTranslatedPageDirectory::Impl::MapAndRefreshWindow(
         }
         if (fullyPreparedWindow) {
             refreshWindowEpoch();
-            const bool winWritable = !anyNativePage || openedForWrite;
             try {
                 auto [it, inserted] = refs->preparedArenaWindows.try_emplace(
                     firstPage,
-                    RecordingReferences::PreparedWindow{endPage, winWritable, firstMapped, anyRefusedHole});
+                    RecordingReferences::PreparedWindow{
+                        endPage, writableOpened, firstMapped, anyRefusedHole});
                 if (!inserted) {
                     if (endPage > it->second.endPage) {
                         it->second.endPage = endPage;
-                        it->second.writableOpened = winWritable;
+                        it->second.writableOpened = writableOpened;
                         it->second.firstMapped = firstMapped;
                         it->second.hasRefusedHole = anyRefusedHole;
-                    } else if (winWritable) {
+                    } else if (endPage == it->second.endPage && writableOpened) {
+                        // A narrower write cannot grant permission for the cached suffix.
                         it->second.writableOpened = true;
                     }
                 }
@@ -2383,7 +2385,7 @@ bool ScarlettTranslatedPageDirectory::Impl::MapAndRefreshWindow(
             sharedEntry.wwStripeEpochSum = (sharedEntry.wwStripeMask != 0u)
                 ? writeWatchJournal->StripeDirtyEpochSum(sharedEntry.wwStripeMask)
                 : 0ull;
-            sharedEntry.writableOpened = winWritable;
+            sharedEntry.writableOpened = writableOpened;
             sharedEntry.firstMapped = firstMapped;
             sharedEntry.hasRefusedHole = anyRefusedHole;
             sharedEntry.hasRoGuardedPages = hasRoGuardedPages;
@@ -2906,7 +2908,7 @@ ScarlettTranslatedPageDirectory::Impl::TryFastLockFreeDispatchPrepare(
                 if (!inserted) {
                     if (win.endPage > it->second.endPage) {
                         it->second = win;
-                    } else if (win.writableOpened) {
+                    } else if (win.endPage == it->second.endPage && win.writableOpened) {
                         it->second.writableOpened = true;
                     }
                 }
@@ -3377,6 +3379,8 @@ ScarlettTranslatedPageDirectory::Impl::PrepareForDispatchImpl(
     if (!initialized || shuttingDown || submissionSyncFailed.load(std::memory_order_acquire)) {
         return {};
     }
+    // Binding readiness covers the heap wiring. Window lookahead may contain holes,
+    // and submission revalidates the arena pages pinned by this recording.
     auto binding = BuildBindingForHeapLocked(req.visibleHeap);
     if (binding.ready && req.bvhCompletion && mappedBvhOutput) {
         *req.bvhCompletion = GetSlotMemoryBvhBuildCompletionLocked(

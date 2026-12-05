@@ -7,17 +7,45 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
+#include <mutex>
 #include <new>
 #include <vector>
 #include "../debug_trace.h"
+#include "scarlett_sync_diagnostics.h"
 
 namespace pc_compat {
 
+// The 3D ordinal selects a capture. The PresentX interval also counts UI
+// presents, so a list crossing one cannot share the captured frame's ID.
+struct ScarlettCaptureFrame {
+    UINT scene = 0u;
+    UINT64 present = 0ull;
+
+    bool operator==(const ScarlettCaptureFrame&) const = default;
+};
+
 namespace present_capture_detail {
+
+inline void WriteCaptureEvent(const wchar_t* directory, UINT frame, const char* format, ...) noexcept
+{
+    wchar_t path[560]{};
+    if (!directory || swprintf_s(path, L"%ls\\capture_f%04u.txt", directory, frame) <= 0) return;
+    static std::mutex lock;
+    std::lock_guard guard(lock);
+    FILE* file = nullptr;
+    if (_wfopen_s(&file, path, L"a") != 0 || !file) return;
+    va_list args;
+    va_start(args, format);
+    std::vfprintf(file, format, args);
+    va_end(args);
+    std::fputc('\n', file);
+    std::fclose(file);
+}
 
 inline bool WriteTopDownBmp24(
     const wchar_t* path, UINT ow, UINT oh,
@@ -125,6 +153,8 @@ struct ScarlettPresentCapture {
     UINT64 bytes = 0;
     UINT frame = 0;
     UINT plane = 0;
+    const wchar_t* outputDir = nullptr; // Process-lifetime capture configuration.
+    UINT64 selectedPresent = 0ull;
     bool pending = false;
 
     static const wchar_t* Directory() noexcept {
@@ -161,16 +191,26 @@ struct ScarlettPresentCapture {
 
     bool Record(ID3D12Device* device, ID3D12GraphicsCommandList& list,
                 ID3D12Resource* source, D3D12_RESOURCE_STATES state,
-                UINT frameIndex, UINT planeIndex) noexcept {
-        if (!source || !Directory()) return false;
+                UINT frameIndex, UINT planeIndex,
+                const wchar_t* selectedDir = nullptr, UINT64 presentIndex = 0ull) noexcept {
+        if (!source || (!selectedDir && !Directory())) return false;
         const auto d = source->GetDesc();
+        const auto reject = [&](const char* reason, HRESULT hr) {
+            if (selectedDir) {
+                present_capture_detail::WriteCaptureEvent(selectedDir, frameIndex,
+                    "present-record present=%llu plane=%u reason=%s size=%llux%u format=%u hr=0x%08lX",
+                    presentIndex, planeIndex, reason, d.Width, d.Height,
+                    static_cast<UINT>(d.Format), static_cast<DWORD>(hr));
+            }
+            return false;
+        };
         if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
             !IsSupportedFormat(d.Format) || d.SampleDesc.Count != 1 ||
-            d.Width > 8192 || d.Height > 8192) return false;
+            d.Width > 8192 || d.Height > 8192) return reject("unsupported-resource", DXGI_ERROR_UNSUPPORTED);
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
         UINT64 required = 0;
         device->GetCopyableFootprints(&d, 0, 1, 0, &fp, nullptr, nullptr, &required);
-        if (!required || required > 128ull * 1024 * 1024) return false;
+        if (!required || required > 128ull * 1024 * 1024) return reject("invalid-footprint", E_BOUNDS);
         if (!buffer || bytes < required) {
             D3D12_HEAP_PROPERTIES heap{};
             heap.Type = D3D12_HEAP_TYPE_READBACK;
@@ -181,10 +221,11 @@ struct ScarlettPresentCapture {
             b.Height = b.DepthOrArraySize = b.MipLevels = 1;
             b.SampleDesc.Count = 1;
             b.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-            if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &b,
-                D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(buffer.ReleaseAndGetAddressOf())))) {
+            const HRESULT hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &b,
+                D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(buffer.ReleaseAndGetAddressOf()));
+            if (FAILED(hr)) {
                 bytes = 0;
-                return false;
+                return reject("readback-allocation", hr);
             }
             bytes = required;
         }
@@ -208,6 +249,8 @@ struct ScarlettPresentCapture {
         format = d.Format;
         frame = frameIndex;
         plane = planeIndex;
+        outputDir = selectedDir ? selectedDir : Directory();
+        selectedPresent = presentIndex;
         pending = true;
         return true;
     }
@@ -220,6 +263,10 @@ struct ScarlettPresentCapture {
         D3D12_RANGE range{0, static_cast<SIZE_T>(bytes)};
         void* mapped = nullptr;
         if (FAILED(buffer->Map(0, &range, &mapped)) || !mapped) {
+            if (selectedPresent) {
+                present_capture_detail::WriteCaptureEvent(outputDir, frame,
+                    "present-readback present=%llu plane=%u map-failed", selectedPresent, plane);
+            }
             buffer.Reset();
             bytes = 0;
             return;
@@ -229,7 +276,9 @@ struct ScarlettPresentCapture {
         const UINT oh = (std::max)(1u, static_cast<UINT>((UINT64{h} * ow) / (std::max)(w, 1u)));
         const UINT rowStride = (ow * 3u + 3u) & ~3u;
         wchar_t path[560]{};
-        const int n = swprintf_s(path, L"%ls\\frame_%06u_p%u.bmp", Directory(), frame, plane);
+        const int n = selectedPresent
+            ? swprintf_s(path, L"%ls\\scene_f%04u_p%llu_color%u.bmp", outputDir, frame, selectedPresent, plane)
+            : swprintf_s(path, L"%ls\\frame_%06u_p%u.bmp", outputDir, frame, plane);
         uint64_t black = 0, white = 0, alphaZero = 0, alphaFull = 0, zeroAlphaRgb = 0;
         uint64_t sums[4]{};
         std::vector<uint8_t> bgrBuf;
@@ -272,6 +321,11 @@ struct ScarlettPresentCapture {
         }
         const bool saved = (n > 0 && !bgrBuf.empty()) &&
             present_capture_detail::WriteTopDownBmp24(path, ow, oh, bgrBuf.data(), rowStride);
+        if (selectedPresent) {
+            present_capture_detail::WriteCaptureEvent(outputDir, frame,
+                "present-readback present=%llu plane=%u size=%ux%u format=%u saved=%u",
+                selectedPresent, plane, w, h, static_cast<UINT>(format), saved ? 1u : 0u);
+        }
         const D3D12_RANGE noWrite{0, 0};
         buffer->Unmap(0, &noWrite);
         buffer.Reset();
@@ -283,8 +337,8 @@ struct ScarlettPresentCapture {
     }
 };
 
-// Opt-in GBuffer RT0/RT1 + Depth diagnostic capture for proving Geometry vs Lighting
-// root causes on a specific 3D frame. Zero overhead when PC_COMPAT_D3D12_CAPTURE_GBUFFER_FRAME is unset.
+// Opt-in RT0/RT1 and depth capture with the selected PresentX color image.
+// Readbacks are published only once the recording and successful Present agree on frame and queue.
 struct ScarlettGbufferCapture final {
     static UINT Target3dFrame() noexcept {
         static const UINT s_frame = []() noexcept -> UINT {
@@ -315,6 +369,70 @@ struct ScarlettGbufferCapture final {
         return Target3dFrame() != 0u && OutputDir() != nullptr;
     }
 
+    static bool TraceRecordingFrame(UINT nextScene) noexcept {
+        return IsEnabled() && sync_diag::ActiveRing() &&
+            (nextScene == Target3dFrame() || sync_diag::CaptureWindowActive());
+    }
+
+    static void BeginTraceArchive(ScarlettCaptureFrame frame) noexcept {
+        if (!sync_diag::ActiveRing() ||
+            sync_diag::CurrentCaptureWindow().started.load(std::memory_order_relaxed)) return;
+        wchar_t path[560]{};
+        if (swprintf_s(path, L"%ls\\capture_f%04u.sync.bin", OutputDir(), frame.scene) <= 0) return;
+        LONG64 first = 0, last = 0;
+        const HRESULT hr = sync_diag::StartCaptureWindow(path, first, last);
+        if (hr != S_FALSE) {
+            present_capture_detail::WriteCaptureEvent(OutputDir(), frame.scene,
+                "sync-archive-start present=%llu first=%lld limit=%lld hr=0x%08lX",
+                frame.present, first, last, static_cast<DWORD>(hr));
+        }
+    }
+
+    static constexpr UINT kMaxSnapshots = 6u;
+
+    // Accumulate rejected bindings without per-draw file I/O on the selected frame.
+    struct SelectionCounts {
+        std::atomic<UINT> bindings{0u};
+        std::atomic<UINT> smallExtent{0u};
+        std::atomic<UINT> tooFewTargets{0u};
+        std::atomic<UINT> missingTargets{0u};
+        std::atomic<UINT> unsupportedView{0u};
+        std::atomic<UINT> changedFrame{0u};
+        std::atomic<UINT> invalidList{0u};
+        std::mutex submitMutex;
+        std::array<Microsoft::WRL::ComPtr<IUnknown>, kMaxSnapshots> submitted;
+        ScarlettCaptureFrame sealedFrame{};
+        bool confirmed = false;
+    };
+
+    static SelectionCounts& Counts() noexcept {
+        static SelectionCounts counts;
+        return counts;
+    }
+
+    static bool AcceptBinding(UINT64 width, UINT height, UINT rts,
+                              bool complete, bool baseSubresource) noexcept {
+        auto& counts = Counts();
+        ++counts.bindings;
+        if (width < 640u || height < 360u) {
+            ++counts.smallExtent;
+            return false;
+        }
+        if (rts < 2u) {
+            ++counts.tooFewTargets;
+            return false;
+        }
+        if (!complete) {
+            ++counts.missingTargets;
+            return false;
+        }
+        if (!baseSubresource) {
+            ++counts.unsupportedView;
+            return false;
+        }
+        return true;
+    }
+
     struct Target {
         Microsoft::WRL::ComPtr<ID3D12Resource> readback;
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
@@ -331,10 +449,14 @@ struct ScarlettGbufferCapture final {
         std::array<Target, 3u> targets{};
         Microsoft::WRL::ComPtr<ID3D12Fence> retirementFence;
         std::atomic<UINT64> retirementValue{0ull};
-        UINT frame3d = 0u;
+        ScarlettCaptureFrame frame{};
         UINT snapIndex = 0u;
         UINT draws = 0u;
         UINT rtCount = 0u;
+        bool matchedSubmission = false;
+        bool matchedPresent = false;
+        ID3D12CommandQueue* submitQueue = nullptr; // Identity only; never dereferenced.
+        UINT64 submitToken = 0ull;
 
         HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) noexcept override {
             if (!out) return E_POINTER;
@@ -351,7 +473,7 @@ struct ScarlettGbufferCapture final {
             const ULONG rem = refs.fetch_sub(1u, std::memory_order_acq_rel) - 1u;
             if (rem == 0u) {
                 const UINT64 retireVal = retirementValue.load(std::memory_order_acquire);
-                if (retirementFence && retireVal != 0ull) {
+                if (matchedSubmission && matchedPresent && retirementFence && retireVal != 0ull) {
                     const UINT64 completed = retirementFence->GetCompletedValue();
                     if (completed != UINT64_MAX && completed >= retireVal) {
                         for (auto& t : targets) {
@@ -359,7 +481,14 @@ struct ScarlettGbufferCapture final {
                                 SaveTarget(t);
                             }
                         }
+                    } else {
+                        present_capture_detail::WriteCaptureEvent(OutputDir(), frame.scene,
+                            "gbuffer-readback present=%llu snap=%u fence-incomplete completed=%llu expected=%llu",
+                            frame.present, snapIndex, completed, retireVal);
                     }
+                } else if (!retireVal) {
+                    present_capture_detail::WriteCaptureEvent(OutputDir(), frame.scene,
+                        "gbuffer-readback present=%llu snap=%u no-retirement-fence", frame.present, snapIndex);
                 }
                 delete this;
             }
@@ -383,6 +512,12 @@ struct ScarlettGbufferCapture final {
             case DXGI_FORMAT_R8G8_UNORM:
             case DXGI_FORMAT_R8G8_TYPELESS:
                 return 2u;
+            case DXGI_FORMAT_R8_TYPELESS:
+            case DXGI_FORMAT_R8_UNORM:
+            case DXGI_FORMAT_R8_UINT:
+            case DXGI_FORMAT_R8_SNORM:
+            case DXGI_FORMAT_R8_SINT:
+                return 1u;
             default:
                 return 4u;
             }
@@ -394,10 +529,21 @@ struct ScarlettGbufferCapture final {
             const UINT stride = t.fp.Footprint.RowPitch;
             const DXGI_FORMAT fpFmt = t.fp.Footprint.Format;
             const UINT bpp = BytesPerPixel(fpFmt);
-            if (w == 0u || h == 0u || stride < w * bpp) return;
+            if (w == 0u || h == 0u || stride < w * bpp) {
+                present_capture_detail::WriteCaptureEvent(OutputDir(), frame.scene,
+                    "gbuffer-readback present=%llu snap=%u target=%s invalid-footprint size=%ux%u pitch=%u bpp=%u format=%u",
+                    frame.present, snapIndex, t.tag, w, h, stride, bpp, static_cast<UINT>(fpFmt));
+                return;
+            }
             D3D12_RANGE range{0u, static_cast<SIZE_T>(t.bytes)};
             void* mapped = nullptr;
-            if (FAILED(t.readback->Map(0u, &range, &mapped)) || !mapped) return;
+            const HRESULT mapHr = t.readback->Map(0u, &range, &mapped);
+            if (FAILED(mapHr) || !mapped) {
+                present_capture_detail::WriteCaptureEvent(OutputDir(), frame.scene,
+                    "gbuffer-readback present=%llu snap=%u target=%s map-failed hr=0x%08lX",
+                    frame.present, snapIndex, t.tag, static_cast<DWORD>(mapHr));
+                return;
+            }
             const auto* base = static_cast<const uint8_t*>(mapped) + t.fp.Offset;
             const UINT ow = (std::min)(w, ScarlettPresentCapture::MaxOutputWidth());
             const UINT oh = (std::max)(1u, static_cast<UINT>((UINT64{h} * ow) / w));
@@ -411,8 +557,8 @@ struct ScarlettGbufferCapture final {
                 return;
             }
             wchar_t path[560]{};
-            const int n = swprintf_s(path, L"%ls\\gbuffer_f%04u_s%u_%hs.bmp",
-                OutputDir(), frame3d, snapIndex, t.tag);
+            const int n = swprintf_s(path, L"%ls\\gbuffer_f%04u_p%llu_s%u_%hs.bmp",
+                OutputDir(), frame.scene, frame.present, snapIndex, t.tag);
             if (t.isDepth) {
                 auto sampleDepth = [&](const uint8_t* p) noexcept -> float {
                     if (fpFmt == DXGI_FORMAT_R16_UNORM || fpFmt == DXGI_FORMAT_D16_UNORM ||
@@ -469,10 +615,13 @@ struct ScarlettGbufferCapture final {
                     present_capture_detail::WriteTopDownBmp24(path, ow, oh, bgrBuf.data(), rowStride);
                 const double cnt = double(ow) * oh;
                 Trace("[pc_compat][gbuffer_capture] frame=%u snap=%u tag=%s draws=%u rts=%u size=%ux%u resFmt=%u fpFmt=%u viewFmt=%u revZ=%u sky=%.3f geom=%.3f min=%.6f max=%.6f saved=%u",
-                    frame3d, snapIndex, t.tag, draws, rtCount, w, h,
+                    frame.scene, snapIndex, t.tag, draws, rtCount, w, h,
                     static_cast<UINT>(t.resFmt), static_cast<UINT>(fpFmt), static_cast<UINT>(t.viewFmt),
                     revZ ? 1u : 0u, skyCnt / cnt, geomCnt / cnt,
                     geomCnt ? minD : 0.0f, geomCnt ? maxD : 0.0f, saved ? 1u : 0u);
+                present_capture_detail::WriteCaptureEvent(OutputDir(), frame.scene,
+                    "gbuffer-readback present=%llu snap=%u target=%s geom=%.3f saved=%u",
+                    frame.present, snapIndex, t.tag, geomCnt / cnt, saved ? 1u : 0u);
             } else {
                 const DXGI_FORMAT ef = (t.viewFmt != DXGI_FORMAT_UNKNOWN) ? t.viewFmt : fpFmt;
                 const bool isBgra = (ef == DXGI_FORMAT_B8G8R8A8_UNORM || ef == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
@@ -489,7 +638,18 @@ struct ScarlettGbufferCapture final {
                     for (UINT x = 0u; x < ow; ++x) {
                         const auto* p = row + static_cast<size_t>((UINT64(x) * w) / ow) * bpp;
                         uint8_t r = 0u, g = 0u, b = 0u;
-                        if (isF16 && bpp == 8u) {
+                        if (bpp == 1u) {
+                            // Display the single-channel attachment as diagnostic
+                            // grayscale, using the view to interpret signed values.
+                            UINT gray = p[0];
+                            if (ef == DXGI_FORMAT_R8_SINT) {
+                                gray ^= 0x80u;
+                            } else if (ef == DXGI_FORMAT_R8_SNORM) {
+                                const UINT biased = (std::max)(1u, gray ^ 0x80u);
+                                gray = ((biased - 1u) * 255u + 127u) / 254u;
+                            }
+                            r = g = b = static_cast<uint8_t>(gray);
+                        } else if (isF16 && bpp == 8u) {
                             uint16_t h4[4]{};
                             std::memcpy(h4, p, sizeof(h4));
                             r = present_capture_detail::ToneMapToU8(present_capture_detail::HalfToFloat(h4[0]));
@@ -520,7 +680,7 @@ struct ScarlettGbufferCapture final {
                         } else {
                             r = p[0]; g = p[1]; b = p[2];
                         }
-                        if (r > 2u || g > 2u || b > 2u) ++nzCnt;
+                        if (bpp == 1u ? p[0] != 0u : (r > 2u || g > 2u || b > 2u)) ++nzCnt;
                         sums[0] += r; sums[1] += g; sums[2] += b;
                         dstRow[3u * x + 0u] = b;
                         dstRow[3u * x + 1u] = g;
@@ -531,9 +691,13 @@ struct ScarlettGbufferCapture final {
                     present_capture_detail::WriteTopDownBmp24(path, ow, oh, bgrBuf.data(), rowStride);
                 const double cnt = double(ow) * oh;
                 Trace("[pc_compat][gbuffer_capture] frame=%u snap=%u tag=%s draws=%u rts=%u size=%ux%u resFmt=%u fpFmt=%u viewFmt=%u nonzero=%.3f mean=%.1f,%.1f,%.1f saved=%u",
-                    frame3d, snapIndex, t.tag, draws, rtCount, w, h,
+                    frame.scene, snapIndex, t.tag, draws, rtCount, w, h,
                     static_cast<UINT>(t.resFmt), static_cast<UINT>(fpFmt), static_cast<UINT>(t.viewFmt),
                     nzCnt / cnt, sums[0] / cnt, sums[1] / cnt, sums[2] / cnt, saved ? 1u : 0u);
+                present_capture_detail::WriteCaptureEvent(OutputDir(), frame.scene,
+                    "gbuffer-readback present=%llu snap=%u target=%s nonzero=%.3f saved=%u fpFmt=%u viewFmt=%u",
+                    frame.present, snapIndex, t.tag, nzCnt / cnt, saved ? 1u : 0u,
+                    static_cast<UINT>(fpFmt), static_cast<UINT>(t.viewFmt));
             }
             const D3D12_RANGE noWrite{0u, 0u};
             t.readback->Unmap(0u, &noWrite);
@@ -542,22 +706,77 @@ struct ScarlettGbufferCapture final {
         }
     };
 
-    static bool RecordTargetCopy(
+    static void SealPresent(ScarlettCaptureFrame frame) noexcept {
+        // Keep the bounded history even when this frame has no eligible attachment.
+        BeginTraceArchive(frame);
+        auto& counts = Counts();
+        std::lock_guard guard(counts.submitMutex);
+        // A later stamp could refer to work ordered after the color copy.
+        counts.sealedFrame = frame;
+    }
+
+    static void RecordPresent(ScarlettCaptureFrame frame, ScarlettCaptureFrame confirmed,
+                              ID3D12CommandQueue* queue, UINT64 plane0Token, UINT64 plane1Token,
+                              HRESULT hr) noexcept {
+        auto& counts = Counts();
+        if (SUCCEEDED(hr) && frame == confirmed && sync_diag::ActiveRing()) {
+            LONG64 archiveTail = 0, liveTail = 0, last = 0;
+            if (sync_diag::FinishCaptureWindow(plane0Token, plane1Token, archiveTail, liveTail, last)) {
+                present_capture_detail::WriteCaptureEvent(OutputDir(), frame.scene,
+                    "sync-archive-present present=%llu archived-tail=%lld live-tail=%lld limit=%lld capped=%u",
+                    frame.present, archiveTail, liveTail, last, liveTail > last ? 1u : 0u);
+            }
+        }
+        decltype(counts.submitted) submitted;
+        {
+            std::lock_guard guard(counts.submitMutex);
+            const bool matchedPresent = SUCCEEDED(hr) && frame == confirmed && frame == counts.sealedFrame;
+            counts.confirmed = counts.confirmed || matchedPresent;
+            submitted.swap(counts.submitted);
+            for (const auto& snapshot : submitted) {
+                if (!snapshot) continue;
+                auto* const lease = static_cast<Lease*>(snapshot.Get());
+                const bool sameToken = !lease->submitToken || (!plane0Token && !plane1Token) ||
+                    lease->submitToken == plane0Token || lease->submitToken == plane1Token;
+                lease->matchedPresent = matchedPresent && lease->frame == confirmed &&
+                    lease->submitQueue == queue && sameToken;
+            }
+        }
+        present_capture_detail::WriteCaptureEvent(OutputDir(), frame.scene,
+            "present present=%llu confirmed-scene=%u confirmed-present=%llu queue=%p tokens=%llu/%llu hr=0x%08lX "
+            "bindings=%u small-extent=%u fewer-than-two-targets=%u missing-attachments=%u unsupported-view=%u "
+            "frame-changed=%u invalid-list=%u",
+            frame.present, confirmed.scene, confirmed.present, static_cast<void*>(queue),
+            plane0Token, plane1Token, static_cast<DWORD>(hr), counts.bindings.load(), counts.smallExtent.load(),
+            counts.tooFewTargets.load(), counts.missingTargets.load(), counts.unsupportedView.load(),
+            counts.changedFrame.load(), counts.invalidList.load());
+        for (const auto& snapshot : submitted) {
+            if (!snapshot) continue;
+            const auto* const lease = static_cast<const Lease*>(snapshot.Get());
+            if (!lease->matchedPresent) {
+                present_capture_detail::WriteCaptureEvent(OutputDir(), frame.scene,
+                    "gbuffer-present-mismatch present=%llu snap=%u submit-queue=%p submit-token=%llu",
+                    lease->frame.present, lease->snapIndex, static_cast<void*>(lease->submitQueue), lease->submitToken);
+            }
+        }
+    }
+
+    static HRESULT RecordTargetCopy(
         ID3D12Device* dev, ID3D12GraphicsCommandList* cmd,
         ID3D12Resource* src, DXGI_FORMAT viewFmt, const char* tag, bool isDepth,
         Target& out) noexcept
     {
-        if (!dev || !cmd || !src) return false;
+        if (!dev || !cmd || !src) return E_INVALIDARG;
         const auto d = src->GetDesc();
-        if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+        if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.DepthOrArraySize != 1u ||
             d.SampleDesc.Count != 1u || d.Width < 320u || d.Height < 180u ||
             d.Width > 8192u || d.Height > 8192u) {
-            return false;
+            return DXGI_ERROR_UNSUPPORTED;
         }
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
         UINT64 req = 0ull;
         dev->GetCopyableFootprints(&d, 0u, 1u, 0ull, &fp, nullptr, nullptr, &req);
-        if (!req || req > 128ull * 1024ull * 1024ull) return false;
+        if (!req || req > 128ull * 1024ull * 1024ull) return E_BOUNDS;
         D3D12_HEAP_PROPERTIES heap{};
         heap.Type = D3D12_HEAP_TYPE_READBACK;
         heap.CreationNodeMask = heap.VisibleNodeMask = 1u;
@@ -568,13 +787,12 @@ struct ScarlettGbufferCapture final {
         b.SampleDesc.Count = 1u;
         b.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         Microsoft::WRL::ComPtr<ID3D12Resource> rb;
-        if (FAILED(dev->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &b,
-                D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(rb.GetAddressOf())))) {
-            return false;
-        }
+        const HRESULT allocHr = dev->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &b,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(rb.GetAddressOf()));
+        if (FAILED(allocHr)) return allocHr;
         D3D12_RESOURCE_BARRIER toSrc{};
         toSrc.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        toSrc.Transition = {src, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+        toSrc.Transition = {src, 0u,
             D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE};
         cmd->ResourceBarrier(1u, &toSrc);
         D3D12_TEXTURE_COPY_LOCATION dstLoc{}, srcLoc{};
@@ -597,20 +815,27 @@ struct ScarlettGbufferCapture final {
         out.tag = tag;
         out.isDepth = isDepth;
         out.valid = true;
-        return true;
+        return S_OK;
     }
 
     static Microsoft::WRL::ComPtr<IUnknown> TryRecordOnClose(
         ID3D12Device* dev, ID3D12GraphicsCommandList* cmd,
-        UINT cur3dFrame, UINT draws, UINT rtCount,
+        ScarlettCaptureFrame frame, UINT64 listIdentity, UINT64 recordingGeneration,
+        UINT draws, UINT rtCount,
         ID3D12Resource* rt0, DXGI_FORMAT rt0Fmt,
         ID3D12Resource* rt1, DXGI_FORMAT rt1Fmt,
         ID3D12Resource* dsv, DXGI_FORMAT dsvFmt) noexcept
     {
-        const UINT targetF = Target3dFrame();
-        if (targetF == 0u || !OutputDir() || cur3dFrame != targetF ||
-            draws < 8u || rtCount < 3u || !rt0 || !dsv || !dev || !cmd) {
+        if (!IsEnabled() || frame.scene != Target3dFrame() ||
+            draws == 0u || rtCount < 2u || !rt0 || !rt1 || !dsv || !dev || !cmd) {
+            ++Counts().invalidList;
             return {};
+        }
+        // Keep one two-RT candidate without exhausting the slots used by
+        // the wider material passes recorded later in this frame.
+        if (rtCount == 2u) {
+            static std::atomic<bool> capturedTwoRt{false};
+            if (capturedTwoRt.exchange(true)) return {};
         }
         static std::atomic<UINT> s_hitsForTargetFrame{0u};
         static std::atomic<UINT> s_maxRtCountSeen{0u};
@@ -631,27 +856,34 @@ struct ScarlettGbufferCapture final {
             return {};
         }
         const UINT snapIdx = s_snapsRecorded.fetch_add(1u, std::memory_order_relaxed);
-        if (snapIdx >= 6u) {
+        if (snapIdx >= kMaxSnapshots) {
             return {};
         }
 
         auto* lease = new (std::nothrow) Lease();
-        if (!lease) return {};
-        lease->frame3d = cur3dFrame;
+        if (!lease) {
+            present_capture_detail::WriteCaptureEvent(OutputDir(), frame.scene,
+                "gbuffer-record present=%llu snap=%u reason=lease-allocation", frame.present, snapIdx);
+            return {};
+        }
+        lease->frame = frame;
         lease->snapIndex = snapIdx;
         lease->draws = draws;
         lease->rtCount = rtCount;
-        bool any = false;
-        if (RecordTargetCopy(dev, cmd, rt0, rt0Fmt, "rt0", false, lease->targets[0])) {
-            any = true;
-        }
-        if (rt1 && rt1 != rt0 && RecordTargetCopy(dev, cmd, rt1, rt1Fmt, "rt1", false, lease->targets[1])) {
-            any = true;
-        }
-        if (RecordTargetCopy(dev, cmd, dsv, dsvFmt, "depth", true, lease->targets[2])) {
-            any = true;
-        }
-        if (!any) {
+        const HRESULT rt0Hr = RecordTargetCopy(dev, cmd, rt0, rt0Fmt, "rt0", false, lease->targets[0]);
+        const HRESULT rt1Hr = rt1 != rt0
+            ? RecordTargetCopy(dev, cmd, rt1, rt1Fmt, "rt1", false, lease->targets[1])
+            : E_INVALIDARG;
+        const HRESULT depthHr = RecordTargetCopy(dev, cmd, dsv, dsvFmt, "depth", true, lease->targets[2]);
+        // The native list and recording generation join this snapshot to the
+        // indirect input/execution events in the existing sync ring.
+        present_capture_detail::WriteCaptureEvent(OutputDir(), frame.scene,
+            "gbuffer-record present=%llu snap=%u native-list=%p list-id=%llu recording=%llu "
+            "draws=%u rts=%u rt0=0x%08lX rt1=0x%08lX depth=0x%08lX rt0-resource=%p rt1-resource=%p depth-resource=%p",
+            frame.present, snapIdx, static_cast<void*>(cmd), listIdentity, recordingGeneration,
+            draws, rtCount, static_cast<DWORD>(rt0Hr), static_cast<DWORD>(rt1Hr), static_cast<DWORD>(depthHr),
+            static_cast<void*>(rt0), static_cast<void*>(rt1), static_cast<void*>(dsv));
+        if (FAILED(rt0Hr) && FAILED(rt1Hr) && FAILED(depthHr)) {
             delete lease;
             return {};
         }
@@ -660,11 +892,33 @@ struct ScarlettGbufferCapture final {
         return out;
     }
 
-    static void StampLeaseFence(IUnknown* leaseUnk, ID3D12Fence* fence, UINT64 value) noexcept {
+    static void StampLeaseFence(IUnknown* leaseUnk, ID3D12Fence* fence, UINT64 value,
+                                ScarlettCaptureFrame submitFrame, ID3D12CommandQueue* queue,
+                                UINT64 titleToken) noexcept {
         if (!leaseUnk || !fence || value == 0ull) return;
         auto* lease = static_cast<Lease*>(leaseUnk);
-        if (lease->retirementFence.Get() != fence) lease->retirementFence = fence;
-        lease->retirementValue.store(value, std::memory_order_release);
+        auto& counts = Counts();
+        bool matchedSubmission = false;
+        bool sealed = false;
+        {
+            std::lock_guard guard(counts.submitMutex);
+            sealed = lease->frame == counts.sealedFrame;
+            matchedSubmission = !sealed && !counts.confirmed && queue &&
+                lease->retirementValue.load(std::memory_order_relaxed) == 0ull && lease->frame == submitFrame;
+            lease->matchedSubmission = matchedSubmission;
+            if (matchedSubmission) {
+                lease->submitQueue = queue;
+                lease->submitToken = titleToken;
+                // The submission can retire before PresentX confirms its frame.
+                counts.submitted[lease->snapIndex] = leaseUnk;
+            }
+            if (lease->retirementFence.Get() != fence) lease->retirementFence = fence;
+            lease->retirementValue.store(value, std::memory_order_release);
+        }
+        present_capture_detail::WriteCaptureEvent(OutputDir(), lease->frame.scene,
+            "gbuffer-submit present=%llu snap=%u submit-scene=%u submit-present=%llu queue=%p token=%llu sealed=%u matched=%u",
+            lease->frame.present, lease->snapIndex, submitFrame.scene, submitFrame.present,
+            static_cast<void*>(queue), titleToken, sealed ? 1u : 0u, matchedSubmission ? 1u : 0u);
     }
 };
 

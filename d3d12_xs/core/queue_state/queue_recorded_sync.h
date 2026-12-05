@@ -6,6 +6,7 @@
 #include <vector>
 
 struct IUnknown;
+struct ID3D12CommandQueue;
 struct ID3D12Fence;
 
 namespace pc_compat::d3d12_internal {
@@ -40,7 +41,8 @@ std::span<const ScarlettRecordedValueWrite> RecordedCmdListValueWrites(
 void AppendRecordedSideSubmissionObjects(const ScarlettCommandList* list,
                                          std::vector<IUnknown*>& keepAlive);
 void TrackRecordedSideSubmission(const ScarlettCommandList* list,
-                                 ID3D12Fence* fence, std::uint64_t value) noexcept;
+                                 ID3D12Fence* fence, std::uint64_t value,
+                                 ID3D12CommandQueue* queue, std::uint64_t frameToken) noexcept;
 // Returns false only when a closed guest command list provably emitted no
 // GPU accesses that rely on ExecuteCommandLists state decay to COMMON.
 bool RecordedCmdListNeedsDecayAfter(const ScarlettCommandList* list) noexcept;

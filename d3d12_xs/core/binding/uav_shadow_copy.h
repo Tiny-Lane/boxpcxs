@@ -2,6 +2,7 @@
 
 #include "../../scarlett_descriptor_bridge.h"
 
+#include <cstdint>
 #include <vector>
 
 namespace pc_compat::binding_common {
@@ -110,6 +111,9 @@ struct PendingReadOnlyBufferShadowCopy {
     UINT64 srcOffset = 0ull;
     UINT64 bytes = 0ull;
     D3D12_RESOURCE_STATES sourceState = D3D12_RESOURCE_STATE_COMMON;
+    // Published to the direct-bindless cache only after recording the copy.
+    uint64_t sourceEpoch = 0ull;
+    bool umaRefreshed = false;
 };
 
 // Records a batch of read-only buffer shadow copies (source -> shadow) with:
@@ -118,7 +122,7 @@ struct PendingReadOnlyBufferShadowCopy {
 // - Deduplicated source and shadow transitions packed into one pre-copy and
 //   one post-copy ResourceBarrier call, avoiding duplicate transition hazards
 //   when multiple shadows alias slices of the same source arena.
-inline void RecordBatchedReadOnlyBufferShadowCopies(
+[[nodiscard]] inline HRESULT RecordBatchedReadOnlyBufferShadowCopies(
     ID3D12GraphicsCommandList* desktop,
     const PendingReadOnlyBufferShadowCopy* copies,
     size_t count,
@@ -126,11 +130,10 @@ inline void RecordBatchedReadOnlyBufferShadowCopies(
     std::vector<D3D12_RESOURCE_BARRIER>& preBarriers,
     std::vector<D3D12_RESOURCE_BARRIER>& postBarriers) noexcept
 {
-    if (!desktop || !copies || count == 0u) {
-        return;
-    }
     preBarriers.clear();
     postBarriers.clear();
+    if (count == 0u) return S_OK;
+    if (!desktop || !copies) return E_INVALIDARG;
 
     const auto hasTransitionFor = [](const std::vector<D3D12_RESOURCE_BARRIER>& barriers,
                                      ID3D12Resource* res) noexcept -> bool {
@@ -162,7 +165,7 @@ inline void RecordBatchedReadOnlyBufferShadowCopies(
         for (size_t i = 0u; i < count; ++i) {
             const auto& c = copies[i];
             if (!c.shadow || !c.source || c.shadow == c.source || c.bytes == 0ull) {
-                continue;
+                return E_INVALIDARG;
             }
             if (!hasTransitionFor(preBarriers, c.shadow)) {
                 preBarriers.push_back(makeTransition(
@@ -181,7 +184,7 @@ inline void RecordBatchedReadOnlyBufferShadowCopies(
     } catch (...) {
         preBarriers.clear();
         postBarriers.clear();
-        return;
+        return E_OUTOFMEMORY;
     }
 
     if (!preBarriers.empty()) {
@@ -189,14 +192,12 @@ inline void RecordBatchedReadOnlyBufferShadowCopies(
     }
     for (size_t i = 0u; i < count; ++i) {
         const auto& c = copies[i];
-        if (!c.shadow || !c.source || c.shadow == c.source || c.bytes == 0ull) {
-            continue;
-        }
         desktop->CopyBufferRegion(c.shadow, 0ull, c.source, c.srcOffset, c.bytes);
     }
     if (!postBarriers.empty()) {
         desktop->ResourceBarrier(static_cast<UINT>(postBarriers.size()), postBarriers.data());
     }
+    return S_OK;
 }
 
 } // namespace pc_compat::binding_common

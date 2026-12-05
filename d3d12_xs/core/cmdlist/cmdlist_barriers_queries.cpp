@@ -1080,7 +1080,8 @@ std::atomic<UINT64> g_clearUavFloatAsRawUint{0ull};
 std::atomic<UINT64> g_clearUavSkipped{0ull};
 
 HRESULT EnsureClearTextureState(
-    ScarlettCommandList& list, ID3D12Resource& resource, D3D12_RESOURCE_STATES state) noexcept
+    ScarlettCommandList& list, ID3D12Resource& resource, D3D12_RESOURCE_STATES state,
+    std::span<const CommandListTextureStates::AttachmentRange> ranges = {}) noexcept
 {
     auto* device = list.cachedDesktopDevice.Get();
     ComPtr<ID3D12Device> deviceHold;
@@ -1089,8 +1090,25 @@ HRESULT EnsureClearTextureState(
         if (FAILED(hr)) return hr;
         device = deviceHold.Get();
     }
-    return device ? list.textureStates.Ensure(
-        *list.desktop.Get(), *device, resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, state) : E_POINTER;
+    if (!device) return E_POINTER;
+    return ranges.empty()
+        ? list.textureStates.Ensure(*list.desktop.Get(), *device, resource,
+              D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, state)
+        : list.textureStates.EnsureAttachments(*list.desktop.Get(), *device, ranges);
+}
+
+HRESULT EnsureClearAttachmentState(
+    ScarlettCommandList& list, const pc_compat::ScarlettClearView& view,
+    const D3D12_RESOURCE_DESC& desc, D3D12_RESOURCE_STATES state,
+    std::span<const UINT> planes) noexcept
+{
+    std::array<CommandListTextureStates::AttachmentRange, 2u> ranges{};
+    for (size_t i = 0u; i < planes.size(); ++i) {
+        const HRESULT hr = CommandListTextureStates::AttachmentRange::FromView(
+            view, desc, planes[i], state, ranges[i]);
+        if (FAILED(hr)) return hr;
+    }
+    return EnsureClearTextureState(list, *view.resource.Get(), state, std::span(ranges).first(planes.size()));
 }
 
 template <bool IsFloat>
@@ -1783,7 +1801,8 @@ void STDMETHODCALLTYPE ScarlettCommandList::ClearRenderTargetX(ScarlettCommandLi
             const bool canTransition = !IsUploadOrReadbackHeapResource(view.resource.Get(), side);
             FlushPendingBarriersIfAny(self);
             if (canTransition && rtDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
-                hr = EnsureClearTextureState(*self, *view.resource.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET);
+                hr = EnsureClearAttachmentState(*self, view, rtDesc, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                                std::span(&view.planeSlice, 1u));
                 if (FAILED(hr)) return hr;
                 self->desktop->ClearRenderTargetView(view.handle, values.data(), rectCount, rectPtr);
             } else if (canTransition) {
@@ -1878,7 +1897,12 @@ void STDMETHODCALLTYPE ScarlettCommandList::ClearDepthStencilX(ScarlettCommandLi
             }
             FlushPendingBarriersIfAny(self);
             if (!IsUploadOrReadbackHeapResource(view.resource.Get(), side)) {
-                hr = EnsureClearTextureState(*self, *view.resource.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE);
+                std::array<UINT, 2u> planes{};
+                UINT count = 0u;
+                if (clearDepth) planes[count++] = 0u;
+                if ((effectiveFlags & D3D12_CLEAR_FLAG_STENCIL) != 0) planes[count++] = 1u;
+                hr = EnsureClearAttachmentState(*self, view, d, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                                                std::span(planes).first(count));
                 if (FAILED(hr)) return hr;
             }
             self->desktop->ClearDepthStencilView(
@@ -2387,7 +2411,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::BarrierX(
                                     : (isEndSplit(tb.SyncBefore, tb.SyncAfter) ? D3D12_RESOURCE_BARRIER_FLAG_END_ONLY
                                                                                : D3D12_RESOURCE_BARRIER_FLAG_NONE);
                                 flushFallbackOrdering();
-                                 RestoreTrackedTexture(*self, unwrapped);
+                                RestoreTrackedTexture(*self, unwrapped);
                                 RetainTransferResourceDedup(self->transferResources, unwrapped);
                                 MarkListDirty(self, kDirtyTransfers);
                                 const HRESULT hr = RecordLegacyTextureLayoutBarrier(self, *side, tb, unwrapped, before, after, flags);
@@ -2395,6 +2419,9 @@ void STDMETHODCALLTYPE ScarlettCommandList::BarrierX(
                                     self->RecordFailure("BarrierX", 0x490, _ReturnAddress(), hr, numBarrierGroups);
                                     return;
                                 }
+                                // Match ResourceBarrierX: a forwarded title transition leaves the
+                                // managed COMMON path, so this list cannot join the read-only batch.
+                                self->hasUnrestoredDefaultWrite = true;
                                 ++legacyLayouts;
                                 continue;
                             }

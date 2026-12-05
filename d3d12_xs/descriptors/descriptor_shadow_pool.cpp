@@ -4,6 +4,8 @@
 #include "../memory/scarlett_resource_pool_core.h"
 #include "../memory/scarlett_write_watch_journal.h"
 
+#include <functional>
+
 namespace pc_compat {
 namespace {
 
@@ -914,19 +916,21 @@ void ScarlettDescriptorBridge::ForgetMirroredResource(
 bool ScarlettDescriptorBridge::RecordUavShadowPreSync(
     ID3D12GraphicsCommandList* list, const UavShadowEntry& entry,
     D3D12_RESOURCE_STATES sourceCurrentState, D3D12_RESOURCE_STATES shadowCurrentState,
-    std::vector<ComPtr<ID3D12Resource>>* outKeepAlive, bool* outClobberedComputeAndHeaps) const noexcept
+    std::vector<ComPtr<ID3D12Resource>>* outKeepAlive, bool* outClobberedComputeAndHeaps,
+    std::span<const D3D12_RESOURCE_STATES> sourceSubresourceStates) const noexcept
 {
     return RecordUavShadowSyncImpl(list, entry, true, sourceCurrentState, shadowCurrentState,
-                                   outKeepAlive, outClobberedComputeAndHeaps);
+                                   outKeepAlive, outClobberedComputeAndHeaps, sourceSubresourceStates);
 }
 
 bool ScarlettDescriptorBridge::RecordUavShadowPostSync(
     ID3D12GraphicsCommandList* list, const UavShadowEntry& entry,
     D3D12_RESOURCE_STATES sourceCurrentState, D3D12_RESOURCE_STATES shadowCurrentState,
-    std::vector<ComPtr<ID3D12Resource>>* outKeepAlive, bool* outClobberedGraphicsAndHeaps) const noexcept
+    std::vector<ComPtr<ID3D12Resource>>* outKeepAlive, bool* outClobberedGraphicsAndHeaps,
+    std::span<const D3D12_RESOURCE_STATES> sourceSubresourceStates) const noexcept
 {
     return RecordUavShadowSyncImpl(list, entry, false, sourceCurrentState, shadowCurrentState,
-                                   outKeepAlive, outClobberedGraphicsAndHeaps);
+                                   outKeepAlive, outClobberedGraphicsAndHeaps, sourceSubresourceStates);
 }
 
 UINT ScarlettDescriptorBridge::RecordUavShadowPreSync(
@@ -1000,57 +1004,52 @@ UINT ScarlettDescriptorBridge::CollectUavShadowsForGpuRange(
     return 0u;
 }
 
-UINT ScarlettDescriptorBridge::CollectDirectBindlessUavShadows(
+HRESULT ScarlettDescriptorBridge::CollectDirectBindlessReadOnlyBufferShadows(
     ID3D12DescriptorHeap* visibleHeap,
-    std::vector<UavShadowEntry>& outEntries,
-    bool buffersOnly,
-    bool rawTwinOnly) const noexcept
+    std::vector<UavShadowEntry>& outEntries) const noexcept
+try
 {
     outEntries.clear();
-    if (!visibleHeap) return 0u;
-    if (rawTwinOnly) {
-        if (totalRawTwinShadowCount_.load(std::memory_order_acquire) <= 0) return 0u;
-    } else if (totalUavShadowCount_.load(std::memory_order_acquire) <= 0) {
-        return 0u;
+    if (!visibleHeap || totalUavShadowCount_.load(std::memory_order_acquire) <= 0) {
+        return S_OK;
     }
     BridgeSharedLockGuard lock(*this);
     for (const Heap* heap : heapsByType_[static_cast<size_t>(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)]) {
         if (!heap || heap->visible_.Get() != visibleHeap) continue;
-        if (rawTwinOnly) {
-            if (heap->rawTwinShadowCount_.load(std::memory_order_acquire) == 0u) return 0u;
-        } else if (heap->uavShadowCount_.load(std::memory_order_acquire) == 0u) {
-            return 0u;
+        if (heap->uavShadowCount_.load(std::memory_order_acquire) == 0u) {
+            break;
         }
         const UINT directLimit = heap->DirectVisibleCount();
         std::shared_lock heapLock(heap->heapMutex_);
         const auto collectMap = [&](const std::unordered_map<UINT, UavShadowEntry>& shadowMap) {
-            for (const auto& kv : shadowMap) {
-                if (kv.first >= directLimit || !kv.second.shadowResource) continue;
-                if (rawTwinOnly && !kv.second.readOnly) continue;
-                if (buffersOnly) {
-                    const bool isBuf = (kv.second.copyByteSize > 0ull) ||
-                        (kv.second.sourceFormat == DXGI_FORMAT_UNKNOWN &&
-                         kv.second.shadowFormat == DXGI_FORMAT_UNKNOWN);
-                    if (!isBuf) continue;
+            for (const auto& [slot, shadow] : shadowMap) {
+                if (slot < directLimit && shadow.shadowResource && shadow.readOnly &&
+                    (shadow.copyByteSize > 0ull ||
+                     (shadow.sourceFormat == DXGI_FORMAT_UNKNOWN &&
+                      shadow.shadowFormat == DXGI_FORMAT_UNKNOWN))) {
+                    outEntries.push_back(shadow);
                 }
-                outEntries.push_back(kv.second);
             }
         };
-        try {
-            if (!rawTwinOnly) {
-                collectMap(heap->uavShadowSlots_);
-            }
-            if (!heap->rawTwinShadowSlots_.empty()) {
-                collectMap(heap->rawTwinShadowSlots_);
-            }
-        } catch (const std::bad_alloc&) {}
-        return static_cast<UINT>(outEntries.size());
+        collectMap(heap->uavShadowSlots_);
+        collectMap(heap->rawTwinShadowSlots_);
+        break;
     }
-    return 0u;
+    return S_OK;
+}
+catch (const std::bad_alloc&) {
+    outEntries.clear();
+    return E_OUTOFMEMORY;
+}
+catch (...) {
+    outEntries.clear();
+    return E_FAIL;
 }
 
-ScarlettDescriptorBridge::ScarlettDescriptorBridge(ID3D12Device* device)
-    : device_(device)
+ScarlettDescriptorBridge::ScarlettDescriptorBridge(
+    ID3D12Device* device, std::shared_ptr<const ScarlettResourceAddressRegistry> resourceRegistry)
+    : device_(device),
+      resourceRegistry_(std::move(resourceRegistry))
 {
     pendingRawVaPointMemo_.reset(
         new (std::nothrow) std::atomic<uint64_t>[kPendingRawVaPointMemoSlots]{});
@@ -1139,6 +1138,7 @@ HRESULT ScarlettDescriptorBridge::RecordLazyRenderTargetView(ScarlettResource* s
     metadata.lazyMaterialized = false;
     metadata.format = (effDesc && effDesc->Format != DXGI_FORMAT_UNKNOWN) ? effDesc->Format : plannedDesc.Format;
     if (effDesc) PopulateRtvClearSlice(metadata, *effDesc);
+    else metadata.arraySize = UINT_MAX;
     const D3D12_RENDER_TARGET_VIEW_DESC nullRtv = MakeNullRtvDesc(effDesc);
     return WriteClearView<&ID3D12Device::CreateRenderTargetView>(
         D3D12_DESCRIPTOR_HEAP_TYPE_RTV, dest, std::move(metadata), nullptr, &nullRtv);
@@ -1170,6 +1170,7 @@ HRESULT ScarlettDescriptorBridge::RecordLazyDepthStencilView(ScarlettResource* s
     metadata.lazyMaterialized = false;
     metadata.format = (effDesc && effDesc->Format != DXGI_FORMAT_UNKNOWN) ? effDesc->Format : plannedDesc.Format;
     if (effDesc) PopulateDsvClearSlice(metadata, *effDesc);
+    else metadata.arraySize = UINT_MAX;
     const D3D12_DEPTH_STENCIL_VIEW_DESC nullDsv = MakeNullDsvDesc(effDesc);
     return WriteClearView<&ID3D12Device::CreateDepthStencilView>(
         D3D12_DESCRIPTOR_HEAP_TYPE_DSV, dest, std::move(metadata), nullptr, &nullDsv);
@@ -1369,9 +1370,22 @@ void ScarlettDescriptorBridge::PopulateRtvClearSlice(ClearMetadata& metadata, co
 {
     switch (desc.ViewDimension) {
     case D3D12_RTV_DIMENSION_TEXTURE1D:      metadata.mip = desc.Texture1D.MipSlice; break;
-    case D3D12_RTV_DIMENSION_TEXTURE1DARRAY: metadata.mip = desc.Texture1DArray.MipSlice; break;
+    case D3D12_RTV_DIMENSION_TEXTURE1DARRAY:
+        metadata.mip = desc.Texture1DArray.MipSlice;
+        metadata.firstArraySlice = desc.Texture1DArray.FirstArraySlice;
+        metadata.arraySize = desc.Texture1DArray.ArraySize;
+        break;
     case D3D12_RTV_DIMENSION_TEXTURE2D:      metadata.mip = desc.Texture2D.MipSlice; metadata.plane = desc.Texture2D.PlaneSlice; break;
-    case D3D12_RTV_DIMENSION_TEXTURE2DARRAY: metadata.mip = desc.Texture2DArray.MipSlice; metadata.plane = desc.Texture2DArray.PlaneSlice; break;
+    case D3D12_RTV_DIMENSION_TEXTURE2DARRAY:
+        metadata.mip = desc.Texture2DArray.MipSlice;
+        metadata.plane = desc.Texture2DArray.PlaneSlice;
+        metadata.firstArraySlice = desc.Texture2DArray.FirstArraySlice;
+        metadata.arraySize = desc.Texture2DArray.ArraySize;
+        break;
+    case D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY:
+        metadata.firstArraySlice = desc.Texture2DMSArray.FirstArraySlice;
+        metadata.arraySize = desc.Texture2DMSArray.ArraySize;
+        break;
     case D3D12_RTV_DIMENSION_TEXTURE3D:      metadata.mip = desc.Texture3D.MipSlice; break;
     default: break;
     }
@@ -1381,9 +1395,21 @@ void ScarlettDescriptorBridge::PopulateDsvClearSlice(ClearMetadata& metadata, co
 {
     switch (desc.ViewDimension) {
     case D3D12_DSV_DIMENSION_TEXTURE1D:      metadata.mip = desc.Texture1D.MipSlice; break;
-    case D3D12_DSV_DIMENSION_TEXTURE1DARRAY: metadata.mip = desc.Texture1DArray.MipSlice; break;
+    case D3D12_DSV_DIMENSION_TEXTURE1DARRAY:
+        metadata.mip = desc.Texture1DArray.MipSlice;
+        metadata.firstArraySlice = desc.Texture1DArray.FirstArraySlice;
+        metadata.arraySize = desc.Texture1DArray.ArraySize;
+        break;
     case D3D12_DSV_DIMENSION_TEXTURE2D:      metadata.mip = desc.Texture2D.MipSlice; break;
-    case D3D12_DSV_DIMENSION_TEXTURE2DARRAY: metadata.mip = desc.Texture2DArray.MipSlice; break;
+    case D3D12_DSV_DIMENSION_TEXTURE2DARRAY:
+        metadata.mip = desc.Texture2DArray.MipSlice;
+        metadata.firstArraySlice = desc.Texture2DArray.FirstArraySlice;
+        metadata.arraySize = desc.Texture2DArray.ArraySize;
+        break;
+    case D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY:
+        metadata.firstArraySlice = desc.Texture2DMSArray.FirstArraySlice;
+        metadata.arraySize = desc.Texture2DMSArray.ArraySize;
+        break;
     default: break;
     }
     metadata.depthFlags = desc.Flags;
@@ -1406,6 +1432,7 @@ auto ScarlettDescriptorBridge::BuildRtvClearMetadata(ID3D12Resource* resource,
         metadata.resource = resource;
         metadata.format = (desc && desc->Format != DXGI_FORMAT_UNKNOWN) ? desc->Format : resource->GetDesc().Format;
         if (desc) PopulateRtvClearSlice(metadata, *desc);
+        else metadata.arraySize = UINT_MAX;
         metadata.clearRestoreCommon = ProbeClearRestoreCommon(resource);
     }
     return metadata;
@@ -1420,6 +1447,7 @@ auto ScarlettDescriptorBridge::BuildDsvClearMetadata(ID3D12Resource* resource,
         metadata.resource = resource;
         metadata.format = (desc && desc->Format != DXGI_FORMAT_UNKNOWN) ? desc->Format : resource->GetDesc().Format;
         if (desc) PopulateDsvClearSlice(metadata, *desc);
+        else metadata.arraySize = UINT_MAX;
         metadata.clearRestoreCommon = ProbeClearRestoreCommon(resource);
     }
     return metadata;
@@ -1922,6 +1950,71 @@ void ScarlettDescriptorBridge::WriteRawTwinCbvToHandles(const Heap& heap,
     }
 }
 
+ScarlettDescriptorBridge::ViewRangeLocks::ViewRangeLocks(const Span& span)
+    : ViewRangeLocks(span, Span{})
+{
+}
+
+ScarlettDescriptorBridge::ViewRangeLocks::ViewRangeLocks(const Span& first, const Span& second)
+{
+    if (!second.heap || first.heap == second.heap) {
+        first_.Lock(first, second);
+    } else if (std::less<Heap*>{}(first.heap, second.heap)) {
+        first_.Lock(first, Span{});
+        second_.Lock(second, Span{});
+    } else {
+        first_.Lock(second, Span{});
+        second_.Lock(first, Span{});
+    }
+}
+
+void ScarlettDescriptorBridge::ViewRangeLocks::StripeSet::Lock(const Span& first, const Span& second)
+{
+    if (!first.heap || !first.heap->viewStripes_) return;
+    heap = first.heap;
+    std::array<uint64_t, kNativeViewStripeCount / 64u> requested{};
+    const auto addRange = [&](const Span& span) {
+        const UINT count = (std::min)(span.count, kNativeViewStripeCount);
+        for (UINT i = 0u; i < count; ++i) {
+            const UINT stripe = (span.index + i) & (kNativeViewStripeCount - 1u);
+            requested[stripe >> 6u] |= 1ull << (stripe & 63u);
+        }
+    };
+    addRange(first);
+    addRange(second);
+    for (UINT word = 0u; word < requested.size(); ++word) {
+        uint64_t bits = requested[word];
+        while (bits != 0ull) {
+            const UINT bit = static_cast<UINT>(std::countr_zero(bits));
+            heap->ViewStripe(word * 64u + bit).mutex.lock();
+            held[word] |= 1ull << bit;
+            bits &= bits - 1ull;
+        }
+    }
+}
+
+ScarlettDescriptorBridge::ViewRangeLocks::StripeSet::~StripeSet()
+{
+    if (!heap) return;
+    for (UINT word = static_cast<UINT>(held.size()); word-- != 0u;) {
+        uint64_t bits = held[word];
+        while (bits != 0ull) {
+            const UINT bit = 63u - static_cast<UINT>(std::countl_zero(bits));
+            heap->ViewStripe(word * 64u + bit).mutex.unlock();
+            bits &= ~(1ull << bit);
+        }
+    }
+}
+
+bool ScarlettDescriptorBridge::HasUnpublishedNativeSlots(const Span& span) noexcept
+{
+    for (UINT i = 0u; i < span.count; ++i) {
+        const UINT slot = span.index + i;
+        if (span.heap->IsPendingRawDirty(slot) || span.heap->IsDirty(slot)) return true;
+    }
+    return false;
+}
+
 void ScarlettDescriptorBridge::CopyViewMetadata(const Span& dest, const Span& source) const
 {
     if (!dest.heap->viewStripes_) return;
@@ -1937,25 +2030,19 @@ void ScarlettDescriptorBridge::CopyViewMetadata(const Span& dest, const Span& so
             std::shared_ptr<const NativeView> view;
             if (sourceKey) {
                 auto& stripe = source.heap->ViewStripe(from);
-                std::lock_guard lock(stripe.mutex);
                 if (const auto found = stripe.views.find(from); found != stripe.views.end()) view = found->second;
             }
             std::shared_ptr<const NativeView> displaced;
             {
                 auto& stripe = dest.heap->ViewStripe(to);
-                std::lock_guard lock(stripe.mutex);
                 if (view) {
                     const uint64_t expectedKey = view->key ? view->key : 1u;
                     const auto existing = stripe.views.find(to);
                     if (existing != stripe.views.end() && existing->second.get() == view.get()) {
                         if (destKey != expectedKey) dest.heap->slotQuickKeys_[to].store(expectedKey, std::memory_order_release);
                     } else {
-                        try {
-                            displaced = StoreNativeViewLocked(*dest.heap, to, view);
-                            dest.heap->slotQuickKeys_[to].store(expectedKey, std::memory_order_release);
-                        } catch (const std::bad_alloc&) {
-                            displaced = ResetNativeViewLocked(*dest.heap, to);
-                        }
+                        displaced = StoreNativeViewLocked(*dest.heap, to, view);
+                        dest.heap->slotQuickKeys_[to].store(expectedKey, std::memory_order_release);
                     }
                 } else {
                     displaced = ResetNativeViewLocked(*dest.heap, to);
@@ -1969,13 +2056,20 @@ void ScarlettDescriptorBridge::CopyViewMetadata(const Span& dest, const Span& so
 
 template<class Desc>
 HRESULT ScarlettDescriptorBridge::WriteTrackedViewImpl(const Span& span,
-                         ID3D12Resource* resource, ID3D12Resource* counter, const Desc* desc)
+                         ID3D12Resource* resource, ID3D12Resource* counter, const Desc* desc,
+                         UavShadowEntry unalignedShadowEntry, UINT encodedStrideOverride)
 {
     constexpr bool unordered = std::is_same_v<Desc, D3D12_UNORDERED_ACCESS_VIEW_DESC>;
-    const UINT encodedStride = ViewStride(desc);
+    const UINT encodedStride = encodedStrideOverride != 0u ? encodedStrideOverride : ViewStride(desc);
     Desc rawConvertedDesc{};
-    UavShadowEntry unalignedShadowEntry{};
-    if (!unordered || !counter) PrepareRawBufferView(resource, desc, rawConvertedDesc, unalignedShadowEntry);
+    if constexpr (unordered) {
+        if (!counter && !PrepareRawBufferView(resource, desc, rawConvertedDesc, unalignedShadowEntry)) {
+            return E_OUTOFMEMORY;
+        }
+    } else if (!unalignedShadowEntry.shadowResource &&
+               !PrepareRawBufferView(resource, desc, rawConvertedDesc, unalignedShadowEntry)) {
+        return E_OUTOFMEMORY;
+    }
     struct RecentViewEntry { uint64_t key = 0ull; std::weak_ptr<const NativeView> view; };
     constexpr size_t kRecentViewSlots = 64u;
     thread_local std::array<RecentViewEntry, kRecentViewSlots> recentViews;
@@ -1983,7 +2077,6 @@ HRESULT ScarlettDescriptorBridge::WriteTrackedViewImpl(const Span& span,
     const UINT index = span.index;
     auto& recentSlot = recentViews[(index ^ static_cast<UINT>(heap.heapId_ * 17u)) & (kRecentViewSlots - 1u)];
     const UINT byteCount = heap.cpuRanges_[1].increment;
-    ClearPendingRawSlot(heap, index);
     const auto native = heap.CpuAt(index);
     auto& stripe = heap.ViewStripe(index);
     const bool useCpuMirror = cpuCopyMirrorEnabled_.load(std::memory_order_acquire) &&
@@ -2006,7 +2099,8 @@ HRESULT ScarlettDescriptorBridge::WriteTrackedViewImpl(const Span& span,
         else normalizedDesc = NormalizeSrvDesc(*desc);
     }
     auto matches = [&](const NativeView& view) {
-        if (view.resource.Get() != resource || view.counter.Get() != counter || view.unordered != unordered || !desc) {
+        if (view.resource.Get() != resource || view.counter.Get() != counter || view.unordered != unordered ||
+            !desc || heap.GetSlotEncodedStride(index) != encodedStride) {
             return false;
         }
         if constexpr (unordered) {
@@ -2063,7 +2157,7 @@ HRESULT ScarlettDescriptorBridge::WriteTrackedViewImpl(const Span& span,
     const bool lazy = desc && byteCount <= 64u;
     const uint64_t curQuickKey = lazy ? heap.slotQuickKeys_[index].load(std::memory_order_acquire) : 0ull;
     auto cached = (curQuickKey != 0ull && curQuickKey == recentSlot.key) ? recentSlot.view.lock() : nullptr;
-    if (cached && curQuickKey == cached->key && !heap.IsDirty(index) &&
+    if (!unalignedShadowEntry.shadowResource && cached && curQuickKey == cached->key && !heap.IsDirty(index) &&
         heap.initialized_[index].load(std::memory_order_acquire) == Heap::kSlotStateNative && matches(*cached)) {
         if (!heap.mirrorXboxCpu_) {
             if (!publishBytes(*cached)) return E_ACCESSDENIED;
@@ -2081,7 +2175,8 @@ HRESULT ScarlettDescriptorBridge::WriteTrackedViewImpl(const Span& span,
     {
         std::lock_guard lock(stripe.mutex);
         const auto old = stripe.views.find(index);
-        if (lazy && old != stripe.views.end() && old->second->key && !heap.IsDirty(index) &&
+        if (!unalignedShadowEntry.shadowResource && lazy &&
+            old != stripe.views.end() && old->second->key && !heap.IsDirty(index) &&
             heap.initialized_[index].load(std::memory_order_acquire) == Heap::kSlotStateNative && matches(*old->second)) {
             if (!publishBytes(*old->second)) return E_ACCESSDENIED;
             recentSlot.key = old->second->key;
@@ -2097,7 +2192,14 @@ HRESULT ScarlettDescriptorBridge::WriteTrackedViewImpl(const Span& span,
                 view->resource = resource;
                 view->counter = counter;
                 view->unordered = unordered;
+                SetNativeViewShadowSource(*view, unalignedShadowEntry);
             } catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
+        }
+        // Replace the descriptor and its metadata under the same view stripe,
+        // after all prerequisites for the new view have succeeded.
+        ClearPendingRawSlot(heap, index);
+        heap.ClearSlotViewMetadata(index);
+        if (view) {
             heap.slotQuickKeys_[index].store(0u, std::memory_order_release);
             heap.SetDirty(index, false);
         } else {
@@ -2135,9 +2237,6 @@ HRESULT ScarlettDescriptorBridge::WriteTrackedViewImpl(const Span& span,
                 heap.SetMetaBit(index);
             }
             catch (const std::bad_alloc&) {}
-        } else if (published && heap.HasMetaBit(index) && heap.uavShadowCount_.load(std::memory_order_acquire) != 0u) {
-            std::unique_lock heapLock(heap.heapMutex_);
-            if (heap.EraseUavShadowLocked(index)) heap.SyncUavShadowCountLocked();
         }
         if (view) {
             if (!published) {
@@ -2186,13 +2285,55 @@ HRESULT ScarlettDescriptorBridge::WriteTrackedViewImpl(const Span& span,
 HRESULT ScarlettDescriptorBridge::WriteTrackedView(const Span& span, ID3D12Resource* resource,
     ID3D12Resource* counter, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc)
 {
-    return WriteTrackedViewImpl(span, resource, counter, desc);
+    return WriteTrackedViewImpl(span, resource, counter, desc, {}, 0u);
 }
 
 HRESULT ScarlettDescriptorBridge::WriteTrackedView(const Span& span, ID3D12Resource* resource,
     ID3D12Resource* counter, const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc)
 {
-    return WriteTrackedViewImpl(span, resource, counter, desc);
+    return WriteTrackedViewImpl(span, resource, counter, desc, {}, 0u);
+}
+
+HRESULT ScarlettDescriptorBridge::WriteLooseSrv(D3D12_CPU_DESCRIPTOR_HANDLE dest, ID3D12Resource* resource,
+    const D3D12_SHADER_RESOURCE_VIEW_DESC* desc, UavShadowEntry shadow, UINT encodedStrideOverride) noexcept
+{
+    const UINT encodedStride = encodedStrideOverride != 0u ? encodedStrideOverride : ViewStride(desc);
+    D3D12_SHADER_RESOURCE_VIEW_DESC rawConvertedDesc{};
+    if (!shadow.shadowResource && !PrepareRawBufferView(resource, desc, rawConvertedDesc, shadow)) {
+        return E_OUTOFMEMORY;
+    }
+    void* const mirrorDest = reinterpret_cast<void*>(dest.ptr);
+    if (!resource && !desc) {
+        if (!descriptor_bridge_detail::SehZeroMemory(mirrorDest, sizeof(CpuMirrorToken))) {
+            return E_INVALIDARG;
+        }
+    } else {
+        CpuMirrorToken token{};
+        if (!InternSrvMirrorToken(resource, desc, encodedStride, token, shadow.shadowResource ? &shadow : nullptr)) {
+            return E_OUTOFMEMORY;
+        }
+        if (!descriptor_bridge_detail::SehCopyMemory(mirrorDest, &token, sizeof(token))) {
+            return E_INVALIDARG;
+        }
+    }
+    if (PhaseProfileRuntimeEnabled()) {
+        cpuMirrorStats_.xrayLooseMirrorWrites.fetch_add(1ull, std::memory_order_relaxed);
+    }
+    return S_OK;
+}
+
+HRESULT ScarlettDescriptorBridge::WriteDecodedBufferShaderResourceView(
+    const PendingRawMaterializeResult& result, D3D12_CPU_DESCRIPTOR_HANDLE dest)
+{
+    BridgeSharedLockGuard lock(*this);
+    const Span span = FindCpu(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1u);
+    if (!span.heap) {
+        if (!IsLooseWritableMirrorDestLocked(dest.ptr)) return E_INVALIDARG;
+        return WriteLooseSrv(dest, result.resource.Get(), &result.srvDesc, result.uavShadow, result.encodedStride);
+    }
+    if (!CanMirror(span)) return E_ACCESSDENIED;
+    return WriteTrackedViewImpl(
+        span, result.resource.Get(), nullptr, &result.srvDesc, result.uavShadow, result.encodedStride);
 }
 
 void ScarlettDescriptorBridge::MaterializeRange(Heap& heap, UINT index, UINT count) const
@@ -2271,17 +2412,10 @@ void ScarlettDescriptorBridge::Unregister(Heap* heap)
         heap->shaderVisibleDeferredTexCounter_ = nullptr;
     }
     if (heap && (heap->bridgeUavShadowCounter_ != nullptr ||
-                 heap->bridgeRawTwinShadowCounter_ != nullptr ||
                  heap->bridgeRawTwinShadowEpoch_ != nullptr)) {
         std::unique_lock heapLock(heap->heapMutex_);
-        if (heap->bridgeRawTwinShadowCounter_ != nullptr) {
-            if (const uint32_t remRaw = heap->rawTwinShadowCount_.exchange(0u, std::memory_order_acq_rel)) {
-                heap->bridgeRawTwinShadowCounter_->fetch_sub(static_cast<int64_t>(remRaw), std::memory_order_release);
-                if (heap->bridgeRawTwinShadowEpoch_ != nullptr) {
-                    heap->bridgeRawTwinShadowEpoch_->fetch_add(1ull, std::memory_order_release);
-                }
-            }
-            heap->bridgeRawTwinShadowCounter_ = nullptr;
+        if (heap->bridgeRawTwinShadowEpoch_ != nullptr && !heap->rawTwinShadowSlots_.empty()) {
+            heap->bridgeRawTwinShadowEpoch_->fetch_add(1ull, std::memory_order_release);
         }
         heap->bridgeRawTwinShadowEpoch_ = nullptr;
         if (heap->bridgeUavShadowCounter_ != nullptr) {
@@ -2407,6 +2541,7 @@ void ScarlettDescriptorBridge::ClearNativeViewSlot(Heap& heap, UINT index) const
 void ScarlettDescriptorBridge::ClearInitialized(const Span& span) const
 {
     if (!span.heap) return;
+    const ViewRangeLocks viewLocks(span);
     ClearPendingRawRange(*span.heap, span.index, span.count);
     const bool isSampler = (span.heap->type_ == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
     const bool zeroMirror = cpuCopyMirrorEnabled_.load(std::memory_order_acquire) && span.heap->mirrorXboxCpu_ &&
@@ -2488,7 +2623,9 @@ void ScarlettDescriptorBridge::InitializeEmptyDesktopSlot(Heap& heap, UINT index
 
 bool ScarlettDescriptorBridge::WriteFallbackSlot(Heap& destHeap, UINT destIndex, UINT64 rawSourceAddr, UINT rawStride) const
 {
-    ClearInitialized({&destHeap, destIndex, 1u});
+    const Span slot{&destHeap, destIndex, 1u};
+    const ViewRangeLocks viewLocks(slot);
+    ClearInitialized(slot);
     InitializeEmptyDesktopSlot(destHeap, destIndex);
     if (destHeap.mirrorXboxCpu_) {
         const auto& alias = destHeap.cpuRanges_[0];
@@ -2571,6 +2708,9 @@ void ScarlettDescriptorBridge::CopyHeapMetadata(const Span& dest, const Span& so
             const UINT srcIdx = source.index + i, dstIdx = dest.index + i;
             const bool sBit = source.heap->HasMetaBit(srcIdx), dBit = dest.heap->HasMetaBit(dstIdx);
             if (!sBit && !dBit) continue;
+            // Keep any partially copied metadata discoverable if allocation
+            // fails and the caller invalidates the destination range.
+            if (sBit) dest.heap->SetMetaBit(dstIdx);
             bool dstNowHasMeta = false;
             if (checkUav) {
                 if (sBit) {
@@ -2613,7 +2753,7 @@ void ScarlettDescriptorBridge::CopyHeapMetadata(const Span& dest, const Span& so
                             sBit, dBit, dstNowHasMeta, lazySrvModified);
             }
             if (dstNowHasMeta) dest.heap->SetMetaBit(dstIdx);
-            else if (dBit) dest.heap->ClearMetaBit(dstIdx);
+            else dest.heap->ClearMetaBit(dstIdx);
         }
         if (uavModified) dest.heap->SyncUavShadowCountLocked();
         if (lazyUavModified) dest.heap->lazyUavCount_.store(static_cast<uint32_t>(dest.heap->lazyUavSlots_.size()), std::memory_order_release);
@@ -2623,8 +2763,9 @@ void ScarlettDescriptorBridge::CopyHeapMetadata(const Span& dest, const Span& so
         std::unique_lock lock(dest.heap->heapMutex_);
         doCopy();
     } else {
-        Heap* first = (dest.heap < source.heap) ? dest.heap : source.heap;
-        Heap* second = (dest.heap < source.heap) ? source.heap : dest.heap;
+        const bool destFirst = std::less<Heap*>{}(dest.heap, source.heap);
+        Heap* first = destFirst ? dest.heap : source.heap;
+        Heap* second = destFirst ? source.heap : dest.heap;
         std::unique_lock lockFirst(first->heapMutex_);
         std::unique_lock lockSecond(second->heapMutex_);
         doCopy();
@@ -2633,14 +2774,26 @@ void ScarlettDescriptorBridge::CopyHeapMetadata(const Span& dest, const Span& so
 
 bool ScarlettDescriptorBridge::Copy(const Span& dest, const Span& source)
 {
-    MaterializeRange(*source.heap, source.index, source.count);
-    ClearPendingRawRange(*dest.heap, dest.index, dest.count);
     const bool isSampler = (dest.heap->type_ == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
     const bool preserveMirrorTokens = cpuCopyMirrorEnabled_.load(std::memory_order_acquire) &&
         (dest.heap->type_ == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || isSampler) &&
         dest.heap->mirrorXboxCpu_ && source.heap->mirrorXboxCpu_ &&
         dest.heap->cpuRanges_[0].increment == source.heap->cpuRanges_[0].increment;
-    {
+    for (UINT attempt = 0u; attempt < 3u; ++attempt) {
+        // Pending materialization can wait for a native commit. Its writer needs
+        // the source stripe, so materialize before taking either range lock.
+        MaterializeRange(*source.heap, source.index, source.count);
+        const ViewRangeLocks viewLocks(dest, source);
+        if (source.heap->viewStripes_) {
+            if (HasUnpublishedNativeSlots(source)) continue;
+            if (!Initialized(*source.heap, source.index, source.count)) return false;
+        }
+        const auto invalidateFailedCopy = [&]() {
+            if (!dest.heap->viewStripes_) return;
+            ClearInitialized(dest);
+            for (UINT i = 0u; i < dest.count; ++i) InitializeEmptyDesktopSlot(*dest.heap, dest.index + i);
+        };
+        ClearPendingRawRange(*dest.heap, dest.index, dest.count);
         std::unique_lock<std::mutex> samplerLock;
         if (isSampler) {
             samplerLock = std::unique_lock<std::mutex>(samplerSyncMutex_);
@@ -2660,14 +2813,24 @@ bool ScarlettDescriptorBridge::Copy(const Span& dest, const Span& source)
         }
         const void* rawSrc = preserveMirrorTokens
             ? reinterpret_cast<const void*>(static_cast<SIZE_T>(source.heap->cpuRanges_[0].At(source.index))) : nullptr;
-        if (!Publish(dest, nullptr, false, rawSrc, preserveMirrorTokens && source.heap->mirrorRangeValidated_)) return false;
+        if (!Publish(dest, nullptr, false, rawSrc, preserveMirrorTokens && source.heap->mirrorRangeValidated_)) {
+            invalidateFailedCopy();
+            return false;
+        }
+        if (samplerLock.owns_lock()) samplerLock.unlock();
+        if (dest.heap->viewStripes_) {
+            for (UINT i = 0u; i < dest.count; ++i) dest.heap->InvalidateWriteMemo(dest.index + i);
+        }
+        try {
+            CopyHeapMetadata(dest, source);
+            CopyViewMetadata(dest, source);
+        } catch (const std::bad_alloc&) {
+            invalidateFailedCopy();
+            return false;
+        }
+        return true;
     }
-    if (dest.heap->type_ == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
-        for (UINT i = 0u; i < dest.count; ++i) dest.heap->InvalidateWriteMemo(dest.index + i);
-    }
-    CopyHeapMetadata(dest, source);
-    CopyViewMetadata(dest, source);
-    return true;
+    return false;
 }
 
 HRESULT ScarlettDescriptorBridge::WriteUavWithShadow(D3D12_CPU_DESCRIPTOR_HANDLE dest, UavShadowEntry shadowEntry,

@@ -3,6 +3,7 @@
 #include "translated_pso_internal.h"
 #include "translated_root_signature_cache.h"
 #include "../../common/compute_warm_manifest.h"
+#include "../../common/win32_file_path.h"
 #include <fstream>
 #include <cstdio>
 
@@ -2097,6 +2098,9 @@ void SanitizeVariantGraphicsDesc(
         ? DXGI_FORMAT_UNKNOWN
         : SanitizeVariantDsvFormat(targetSig.dsvFormat);
     desc.SampleDesc = SanitizeVariantSampleDesc(device, desc, targetSig.sampleCount);
+    if (targetSig.sampleMaskOverride) {
+        desc.SampleMask = *targetSig.sampleMaskOverride;
+    }
     SanitizeCommonGraphicsFixedState(desc, depthStencil);
 }
 
@@ -3332,7 +3336,10 @@ try
     if (!device || !pack.IsLoaded()) return E_INVALIDARG;
     cache::ScopedDeviceTranslationCacheCleanup cacheCleanup(device);
 
-    std::ifstream input(manifest, std::ios::binary);
+    std::error_code pathError;
+    const auto manifestPath = pc_compat::ExtendedWin32FilePath(manifest, pathError);
+    if (pathError) return HRESULT_FROM_WIN32(pathError.value());
+    std::ifstream input(manifestPath, std::ios::binary);
     std::vector<pc_compat::compute_warm::TargetIdentity> identities;
     if (!input || !pc_compat::compute_warm::ParseManifest(input, identities))
         return E_INVALIDARG;
@@ -3351,11 +3358,16 @@ try
     };
     std::filesystem::path envCachePath;
     const bool hasEnvCachePath = readEnvPath(L"PC_COMPAT_D3D12_PSO_CACHE_DIR", envCachePath);
-    const std::filesystem::path baseCacheDir = hasEnvCachePath
-        ? envCachePath
-        : std::filesystem::path(cache::detail::ResolveDefaultPackPath()).parent_path();
+    const auto baseCacheDir = pc_compat::ExtendedWin32FilePath(
+        hasEnvCachePath ? envCachePath : std::filesystem::path(cache::detail::ResolveDefaultPackPath()).parent_path(),
+        pathError);
+    if (pathError) return HRESULT_FROM_WIN32(pathError.value());
     std::filesystem::path sourceGprDir;
     const bool hasSourceGprDir = readEnvPath(L"PC_COMPAT_D3D12_HOST_PREWARM_GPR_SOURCE_DIR", sourceGprDir);
+    if (hasSourceGprDir) {
+        sourceGprDir = pc_compat::ExtendedWin32FilePath(sourceGprDir, pathError);
+        if (pathError) return HRESULT_FROM_WIN32(pathError.value());
+    }
     wchar_t rekeyEnv[8]{};
     const DWORD rekeyLen = GetEnvironmentVariableW(
         L"PC_COMPAT_D3D12_HOST_PREWARM_REKEY", rekeyEnv, static_cast<DWORD>(std::size(rekeyEnv)));
@@ -3397,7 +3409,7 @@ try
         targets.push_back(std::move(target));
     }
 
-    auto resultPath = manifest;
+    auto resultPath = manifestPath;
     resultPath += L".result";
     std::ofstream result(resultPath, std::ios::binary | std::ios::trunc);
     if (!result) return E_FAIL;

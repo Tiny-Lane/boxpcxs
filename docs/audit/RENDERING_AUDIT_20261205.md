@@ -173,6 +173,7 @@
 - Compute Root 缓存按请求 VA、Root 类型和注册表代次命中，跟随精确资源的优先级。注册表 TLS 缓存也区分是否需要拿到代理和 native 引用。UMA 暂存仍由注册表分类后选用现有路径。 [Compute Root 查找](../../d3d12_xs/core/binding/binding_root_tables.cpp) · [资源注册表](../../d3d12_xs/core/device/scarlett_resource_registry.cpp)
 - `UPLOAD` 和 `GPU_UPLOAD` 的固定状态为 `GENERIC_READ`，可用于 GPU 复制源。原生复制入口和 Alias 传播拒绝上传堆作为 GPU 复制目标。READBACK 继续作为复制目标。 [堆类型分类](../../d3d12_xs/memory/scarlett_memory_domains.h) · [复制与状态](../../d3d12_xs/core/d3d12_xs_cmdlist_copy.cpp)
 - 统一 GPU backing 的首段可限制在同一活跃物理跨度、最终描述相同且偏移为零的 DEFAULT UAV buffer。注册令牌仍按 title VA 管理。实体化、未实体化 alias 的 CPU copy、已入页目录的 Arena 条目，以及重映射后的描述符和在途 GPU 录制，都需要按同一身份接续。验收应覆盖 A 的 UAV 写入经 B 的 SRV 或 Copy 读取，以及旧提交未退休时 B remap 到新页的路径。 [懒实体化](../../d3d12_xs/core/d3d12_xs_device_resources.cpp) · [多 VA 页目录](../../d3d12_xs/memory/scarlett_translated_page_directory.cpp)
+- XMem 与 D3D12 完整回归通过。`--root-exact-lookup` 验证父／子地址选择、注册变化、代理投影和 UMA CBV 更新快照。`--gpu-alias-multi-writer` 用一次 GPU Dispatch 向两个 UAV 分别写一个 DWORD，三个 backing 均读回两值。另验证无归属证明的重叠返回空复制计划。此轮使用 `0x35550` 限核构建与测试。新 Alias 及 Hi-Z 组合的实景玻璃、墙地仍待验证。 [构建与回归](../../../vicebox/cache/wall-floor-1206-004154/alias-root-build-test.log) · [Root 定向回归](../../../vicebox/cache/wall-floor-1206-004154/root-exact-lookup.log) · [双 UAV GPU 回归](../../../vicebox/cache/wall-floor-1206-004154/gpu-alias-multi-writer.log)
 
 ## 旧报告整理
 

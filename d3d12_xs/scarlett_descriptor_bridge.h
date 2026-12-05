@@ -39,6 +39,7 @@
 #include <mutex>
 #include <new>
 #include <shared_mutex>
+#include <span>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
@@ -274,6 +275,8 @@ class ScarlettDescriptorBridge {
         UINT mip = 0;
         UINT plane = 0;
         D3D12_DSV_FLAGS depthFlags = D3D12_DSV_FLAG_NONE;
+        UINT firstArraySlice = 0;
+        UINT arraySize = 1;
         uint8_t clearRestoreCommon = kClearRestoreUnknown;
         // Deferred lazy view state (F1): populated when RTV/DSV is created on an
         // unmaterialized ScarlettResource so 0 VRAM is committed until first render/clear.
@@ -335,6 +338,7 @@ private:
         CbvSnapshotPtr cbvSnapshot;
         ComPtr<ID3D12Resource> resource;
         ComPtr<ID3D12Resource> counter;
+        ComPtr<ID3D12Resource> viewAddressSource;
         D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
         D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
         std::array<uint8_t, 64> bytes{};
@@ -345,6 +349,7 @@ private:
         UINT64 cbvTitleAddr = 0ull;
         UINT cbvTitleSize = 0u;
         uint64_t cbvContentHash = 0ull;
+        uint64_t viewAddressSourceOffset = UINT64_MAX;
         CachedTitleVaSlot cachedTitleVa{};
         bool unordered = false;
         bool isBindlessUmaCandidate = false;
@@ -537,6 +542,9 @@ public:
         CpuMirrorToken resolvedMirrorToken{};
         UavShadowEntry uavShadow{};
     };
+
+    HRESULT WriteDecodedBufferShaderResourceView(
+        const PendingRawMaterializeResult& result, D3D12_CPU_DESCRIPTOR_HANDLE dest);
 
     using PendingRawMaterializeFn = bool (*)(
         void* context,
@@ -1408,10 +1416,6 @@ public:
         ID3D12Resource* AcquireLiveViewAddressBuffer(
             ID3D12Device* device,
             const ScarlettResourceAddressRegistry* resourceRegistry = nullptr) const noexcept;
-        bool HasLiveViewAddressBuffer() const noexcept
-        {
-            return liveViewAddressReady_.load(std::memory_order_acquire);
-        }
 
         bool IsDirty(UINT index) const noexcept
         {
@@ -1513,17 +1517,10 @@ public:
                    (!rawTwinShadowSlots_.empty() && rawTwinShadowSlots_.find(index) != rawTwinShadowSlots_.end());
         }
 
-        // Requires heapMutex_. Keeps both per-heap and bridge-wide UAV and raw-twin shadow counters in sync.
+        // Requires heapMutex_. Count both native view shadows and raw twins.
         void SyncUavShadowCountLocked() noexcept
         {
-            const uint32_t nextRaw = static_cast<uint32_t>(rawTwinShadowSlots_.size());
-            const uint32_t prevRaw = rawTwinShadowCount_.exchange(nextRaw, std::memory_order_acq_rel);
-            if (nextRaw != prevRaw && bridgeRawTwinShadowCounter_ != nullptr) {
-                bridgeRawTwinShadowCounter_->fetch_add(
-                    static_cast<int64_t>(nextRaw) - static_cast<int64_t>(prevRaw),
-                    std::memory_order_release);
-            }
-            const uint32_t next = static_cast<uint32_t>(uavShadowSlots_.size()) + nextRaw;
+            const auto next = static_cast<uint32_t>(uavShadowSlots_.size() + rawTwinShadowSlots_.size());
             const uint32_t prev = uavShadowCount_.exchange(next, std::memory_order_acq_rel);
             if (next != prev && bridgeUavShadowCounter_ != nullptr) {
                 bridgeUavShadowCounter_->fetch_add(
@@ -1738,9 +1735,7 @@ public:
         std::unordered_map<UINT, UavShadowEntry> uavShadowSlots_;
         std::unordered_map<UINT, UavShadowEntry> rawTwinShadowSlots_;
         std::atomic<uint32_t> uavShadowCount_{0};
-        std::atomic<uint32_t> rawTwinShadowCount_{0};
         std::atomic<int64_t>* bridgeUavShadowCounter_ = nullptr;
-        std::atomic<int64_t>* bridgeRawTwinShadowCounter_ = nullptr;
         std::atomic<uint64_t>* bridgeRawTwinShadowEpoch_ = nullptr;
         // Keep recently replaced/erased UAV shadow resources alive across in-flight frames
         // so overwriting a descriptor slot never destroys a resource mid-GPU execution.
@@ -1902,7 +1897,8 @@ public:
     };
     using DecodeSampler = HRESULT (*)(void*, const void*, D3D12_SAMPLER_DESC&);
 
-    explicit ScarlettDescriptorBridge(ID3D12Device* device);
+    explicit ScarlettDescriptorBridge(
+        ID3D12Device* device, std::shared_ptr<const ScarlettResourceAddressRegistry> resourceRegistry = {});
 
     void SetCpuCopyMirrorEnabled(bool enabled) noexcept
     {
@@ -2047,7 +2043,8 @@ public:
         D3D12_RESOURCE_STATES sourceCurrentState = D3D12_RESOURCE_STATE_COMMON,
         D3D12_RESOURCE_STATES shadowCurrentState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         std::vector<ComPtr<ID3D12Resource>>* outKeepAlive = nullptr,
-        bool* outClobberedComputeAndHeaps = nullptr) const noexcept;
+        bool* outClobberedComputeAndHeaps = nullptr,
+        std::span<const D3D12_RESOURCE_STATES> sourceSubresourceStates = {}) const noexcept;
 
     bool RecordUavShadowPostSync(
         ID3D12GraphicsCommandList* list,
@@ -2055,7 +2052,8 @@ public:
         D3D12_RESOURCE_STATES sourceCurrentState = D3D12_RESOURCE_STATE_COMMON,
         D3D12_RESOURCE_STATES shadowCurrentState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         std::vector<ComPtr<ID3D12Resource>>* outKeepAlive = nullptr,
-        bool* outClobberedGraphicsAndHeaps = nullptr) const noexcept;
+        bool* outClobberedGraphicsAndHeaps = nullptr,
+        std::span<const D3D12_RESOURCE_STATES> sourceSubresourceStates = {}) const noexcept;
 
     UINT RecordUavShadowPreSync(
         ID3D12GraphicsCommandList* list,
@@ -2077,21 +2075,14 @@ public:
         UINT count,
         std::vector<UavShadowEntry>& outEntries) const noexcept;
 
-    bool HasDirectRawTwinShadows() const noexcept
-    {
-        return totalRawTwinShadowCount_.load(std::memory_order_acquire) > 0;
-    }
-
     uint64_t RawTwinShadowEpoch() const noexcept
     {
         return rawTwinShadowEpoch_.load(std::memory_order_acquire);
     }
 
-    UINT CollectDirectBindlessUavShadows(
+    [[nodiscard]] HRESULT CollectDirectBindlessReadOnlyBufferShadows(
         ID3D12DescriptorHeap* visibleHeap,
-        std::vector<UavShadowEntry>& outEntries,
-        bool buffersOnly = false,
-        bool rawTwinOnly = false) const noexcept;
+        std::vector<UavShadowEntry>& outEntries) const noexcept;
 
     UINT NotifyTitleVaResourceCreated(
         UINT64 titleVa,
@@ -2131,19 +2122,8 @@ public:
 
     ID3D12Resource* AcquireLiveStrideBufferForNativeHeap(ID3D12DescriptorHeap* nativeVisibleHeap) const noexcept;
 
-    void SetResourceAddressRegistry(const ScarlettResourceAddressRegistry* registry) const noexcept
-    {
-        resourceRegistry_.store(registry, std::memory_order_release);
-    }
-
-    const ScarlettResourceAddressRegistry* GetResourceAddressRegistry() const noexcept
-    {
-        return resourceRegistry_.load(std::memory_order_acquire);
-    }
-
     ID3D12Resource* AcquireLiveViewAddressBufferForNativeHeap(
-        ID3D12DescriptorHeap* nativeVisibleHeap,
-        const ScarlettResourceAddressRegistry* resourceRegistry = nullptr) const noexcept;
+        ID3D12DescriptorHeap* nativeVisibleHeap) const noexcept;
 
     static ComPtr<ID3D12Resource> AcquireLiveViewAddressBufferByNativeHeap(
         ID3D12DescriptorHeap* nativeVisibleHeap) noexcept;
@@ -2449,6 +2429,28 @@ private:
         UINT count = 0;
     };
 
+    // Batch copies and native lease snapshots share the same slot locks as
+    // descriptor creation. Acquire every stripe once, in heap and stripe order.
+    struct ViewRangeLocks {
+        explicit ViewRangeLocks(const Span& span);
+        ViewRangeLocks(const Span& first, const Span& second);
+        ViewRangeLocks(const ViewRangeLocks&) = delete;
+        ViewRangeLocks& operator=(const ViewRangeLocks&) = delete;
+
+    private:
+        struct StripeSet {
+            ~StripeSet();
+            void Lock(const Span& first, const Span& second);
+
+            Heap* heap = nullptr;
+            std::array<uint64_t, kNativeViewStripeCount / 64u> held{};
+        };
+        StripeSet first_;
+        StripeSet second_;
+    };
+
+    static bool HasUnpublishedNativeSlots(const Span& span) noexcept;
+
     static D3D12_SAMPLER_DESC DefaultSampler() noexcept
     {
         D3D12_SAMPLER_DESC sampler{};
@@ -2495,7 +2497,12 @@ private:
 
     template<class Desc>
     HRESULT WriteTrackedViewImpl(const Span& span,
-                                 ID3D12Resource* resource, ID3D12Resource* counter, const Desc* desc);
+                                 ID3D12Resource* resource, ID3D12Resource* counter, const Desc* desc,
+                                 UavShadowEntry shadow, UINT encodedStrideOverride);
+
+    HRESULT WriteLooseSrv(D3D12_CPU_DESCRIPTOR_HANDLE dest, ID3D12Resource* resource,
+                          const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
+                          UavShadowEntry shadow, UINT encodedStrideOverride) noexcept;
 
     void MaterializeRange(Heap& heap, UINT index, UINT count) const;
 
@@ -2674,7 +2681,8 @@ private:
         D3D12_RESOURCE_STATES sourceCurrentState,
         D3D12_RESOURCE_STATES shadowCurrentState,
         std::vector<ComPtr<ID3D12Resource>>* outKeepAlive,
-        bool* outClobberedGraphicsAndHeaps = nullptr) const noexcept;
+        bool* outClobberedGraphicsAndHeaps = nullptr,
+        std::span<const D3D12_RESOURCE_STATES> sourceSubresourceStates = {}) const noexcept;
 
     void TrackDeferredVaSlot(UINT64 titleVa, uint64_t heapId, UINT slot, uint64_t pendingSeq,
                              uint64_t tokenSig = 0ull) const noexcept;
@@ -2770,31 +2778,7 @@ private:
                           sizeof...(Args) == 2u) {
                 auto writeLooseSrv = [&](ID3D12Resource* resource,
                                          const D3D12_SHADER_RESOURCE_VIEW_DESC* desc) noexcept -> HRESULT {
-                    const UINT encodedStride = ViewStride(desc);
-                    D3D12_SHADER_RESOURCE_VIEW_DESC rawConvertedDesc{};
-                    UavShadowEntry unalignedShadow{};
-                    PrepareRawBufferView(resource, desc, rawConvertedDesc, unalignedShadow);
-                    if (!resource && !desc) {
-                        if (!descriptor_bridge_detail::SehZeroMemory(
-                                reinterpret_cast<void*>(dest.ptr), sizeof(CpuMirrorToken))) {
-                            return E_INVALIDARG;
-                        }
-                    } else {
-                        CpuMirrorToken mirrorTok{};
-                        const UavShadowEntry* shadowPtr =
-                            unalignedShadow.shadowResource ? &unalignedShadow : nullptr;
-                        if (!InternSrvMirrorToken(resource, desc, encodedStride, mirrorTok, shadowPtr)) {
-                            return E_OUTOFMEMORY;
-                        }
-                        if (!descriptor_bridge_detail::SehCopyMemory(
-                                reinterpret_cast<void*>(dest.ptr), &mirrorTok, sizeof(mirrorTok))) {
-                            return E_INVALIDARG;
-                        }
-                    }
-                    if (PhaseProfileRuntimeEnabled()) {
-                        cpuMirrorStats_.xrayLooseMirrorWrites.fetch_add(1ull, std::memory_order_relaxed);
-                    }
-                    return S_OK;
+                    return WriteLooseSrv(dest, resource, desc, {}, 0u);
                 };
                 return writeLooseSrv(args...);
             } else if constexpr (std::is_same_v<decltype(Method), decltype(&ID3D12Device::CreateUnorderedAccessView)> &&
@@ -2804,8 +2788,8 @@ private:
                     const UINT encodedStride = ViewStride(desc);
                     D3D12_UNORDERED_ACCESS_VIEW_DESC rawConvertedDesc{};
                     UavShadowEntry unalignedShadow{};
-                    if (!counter) {
-                        PrepareRawBufferView(resource, desc, rawConvertedDesc, unalignedShadow);
+                    if (!counter && !PrepareRawBufferView(resource, desc, rawConvertedDesc, unalignedShadow)) {
+                        return E_OUTOFMEMORY;
                     }
                     if (!resource && !desc) {
                         if (!descriptor_bridge_detail::SehZeroMemory(
@@ -2857,27 +2841,6 @@ private:
         if (!CanMirror(span)) {
             return E_ACCESSDENIED;
         }
-        if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
-            ClearPendingRawSlot(*span.heap, span.index);
-        }
-        if (span.heap->HasMetaBit(span.index)) {
-            span.heap->InvalidateWriteMemo(span.index);
-            std::unique_lock heapLock(span.heap->heapMutex_);
-            if (span.heap->EraseUavShadowLocked(span.index)) {
-                span.heap->SyncUavShadowCountLocked();
-            }
-            if (!span.heap->lazyUavSlots_.empty() &&
-                span.heap->lazyUavSlots_.erase(span.index) != 0u) {
-                span.heap->lazyUavCount_.store(
-                    static_cast<uint32_t>(span.heap->lazyUavSlots_.size()), std::memory_order_release);
-            }
-            if (!span.heap->lazySrvSlots_.empty() &&
-                span.heap->lazySrvSlots_.erase(span.index) != 0u) {
-                span.heap->lazySrvCount_.store(
-                    static_cast<uint32_t>(span.heap->lazySrvSlots_.size()), std::memory_order_release);
-            }
-            span.heap->ClearMetaBit(span.index);
-        }
         if constexpr (std::is_same_v<decltype(Method), decltype(&ID3D12Device::CreateShaderResourceView)> &&
                       sizeof...(Args) == 2u) {
             auto writeSrv = [&](ID3D12Resource* resource, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc) {
@@ -2895,6 +2858,10 @@ private:
         std::unique_lock<std::recursive_mutex> viewLock;
         if (span.heap->viewStripes_) {
             viewLock = std::unique_lock(span.heap->ViewStripe(span.index).mutex);
+            if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
+                ClearPendingRawSlot(*span.heap, span.index);
+            }
+            span.heap->ClearSlotViewMetadata(span.index);
             (void)ResetNativeViewLocked(*span.heap, span.index);
             span.heap->SetEncodedStride(span.index, 0u);
         }
@@ -3665,7 +3632,13 @@ private:
                                            CbvSnapshotPtr* outCbvSnapshot = nullptr,
                                            uint64_t* outTitleVa = nullptr,
                                            UavShadowEntry* outRawTwinShadowEntry = nullptr,
-                                           OverflowMatMeta* outOverflowMeta = nullptr) const noexcept;
+                                           OverflowMatMeta* outOverflowMeta = nullptr,
+                                           D3D12_UNORDERED_ACCESS_VIEW_DESC* outUavDesc = nullptr) const noexcept;
+
+    static uint64_t ComputeBufferRangeTitleVa(
+        ID3D12Resource* source, UINT64 byteOffset,
+        const ScarlettResourceAddressRegistry* resourceRegistry) noexcept;
+    static void SetNativeViewShadowSource(NativeView& view, const UavShadowEntry& shadow) noexcept;
 
     struct BridgeSharedLockGuard final {
         const ScarlettDescriptorBridge& owner;
@@ -4896,10 +4869,10 @@ private:
                                              ComPtr<ID3D12Resource>& outShadow,
                                              bool poolOwned = false) const noexcept;
 
-    void PrepareRawBufferView(ID3D12Resource*& resource,
+    bool PrepareRawBufferView(ID3D12Resource*& resource,
         const D3D12_SHADER_RESOURCE_VIEW_DESC*& desc, D3D12_SHADER_RESOURCE_VIEW_DESC& storage,
         UavShadowEntry& shadow) const noexcept;
-    void PrepareRawBufferView(ID3D12Resource*& resource,
+    bool PrepareRawBufferView(ID3D12Resource*& resource,
         const D3D12_UNORDERED_ACCESS_VIEW_DESC*& desc, D3D12_UNORDERED_ACCESS_VIEW_DESC& storage,
         UavShadowEntry& shadow) const noexcept;
 
@@ -4947,7 +4920,8 @@ private:
         CbvSnapshotPtr cbvSnapshot = {},
         UINT64 cbvTitleAddr = 0ull,
         UINT cbvTitleSize = 0u,
-        uint64_t cbvContentHash = 0ull) const noexcept;
+        uint64_t cbvContentHash = 0ull,
+        const UavShadowEntry* shadow = nullptr) const noexcept;
 
     void CommitPendingResultToNativeSlot(Heap& heap, UINT slot, uint64_t expectedSeq,
                                          const PendingRawMaterializeResult& res,
@@ -5015,6 +4989,8 @@ private:
     std::atomic<UINT> translatedViewHeapLimit_{0u};
     std::atomic<UINT> translatedRawViewsBase_{0u};
     ComPtr<ID3D12Device> device_;
+    // Heaps and queues may keep the bridge alive after the wrapper device is released.
+    const std::shared_ptr<const ScarlettResourceAddressRegistry> resourceRegistry_;
     ComPtr<ID3D12Resource> lazyUavTagBuffer_;
     std::atomic<ID3D12Resource*> lazyUavTagBufferPtr_{nullptr};
     std::atomic<UINT64> lazyUavTagMaxSlots_{0ull};
@@ -5054,7 +5030,6 @@ private:
     uint8_t pendingRawSeqPad4_[56]{};
     mutable std::atomic<int64_t> totalUavShadowCount_{0};
     uint8_t pendingRawSeqPad5_[56]{};
-    mutable std::atomic<int64_t> totalRawTwinShadowCount_{0};
     mutable std::atomic<uint64_t> rawTwinShadowEpoch_{1ull};
     mutable PendingRawHistoryStore pendingRawHistory_{};
     mutable std::atomic<uint64_t> vaTopologyEpoch_{1ull};
@@ -5273,8 +5248,6 @@ private:
         const Heap* heap) noexcept;
     static void UnregisterVisibleViewHeap(ID3D12DescriptorHeap* nativeVisibleHeap) noexcept;
     static void UnregisterVisibleViewHeapsForBridge(const ScarlettDescriptorBridge* bridge) noexcept;
-
-    mutable std::atomic<const ScarlettResourceAddressRegistry*> resourceRegistry_{nullptr};
 
     void RetireCompletedDirectCbvBoundsLocked(bool allowFlip) const noexcept;
 };

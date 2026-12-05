@@ -660,23 +660,6 @@ inline bool FastSafeCopyUmaBytesZeroExcept(uint64_t va, void* dst, size_t bytes)
 
 } // namespace uma_upload
 
-// Verify that every page in [src, src + bytes) is MEM_COMMIT and readable
-// without triggering or clearing PAGE_GUARD. Requires src itself to be directly
-// CPU-readable (not only via a peer alias) because callers may dereference src.
-inline bool IsUmaRangeReadable(const void* src, SIZE_T bytes) noexcept
-{
-    if (!src) {
-        return false;
-    }
-    if (bytes == 0u) {
-        return true;
-    }
-    const uint64_t va = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(src));
-    uint64_t cpuVa = 0ull;
-    return uma_upload::FastIsUmaRangeReadableZeroExcept(va, static_cast<size_t>(bytes), &cpuVa) &&
-           cpuVa == va;
-}
-
 // Check page residency/protection before reading (zero-exception fast path).
 // SEH handles faults only if a concurrent unmap races between validation and copy.
 inline bool SafeReadUmaBytes(const void* src, void* dst, SIZE_T bytes) noexcept

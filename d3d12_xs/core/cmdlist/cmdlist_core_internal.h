@@ -37,6 +37,14 @@ inline constexpr uint32_t kDirtyClearRes        = 1u << 12u;
 
 struct CmdListGpuActivePool;
 
+enum class HeapTransitionClass : uint8_t {
+    Uncached,
+    Transitionable,
+    Upload,
+    Readback,
+    Unknown,
+};
+
 struct CommandListCoreSideState {
     static constexpr uint32_t kMaxPendingBarriers = 64u;
     static constexpr uint32_t kVerifiedResCap = 64u;
@@ -55,7 +63,7 @@ struct CommandListCoreSideState {
         bool retainedInClear = false;
         uint8_t clearRestoreCommon = 0u;  // 0=unknown, 1=no, 2=yes
         uint8_t isBuffer = 0u;            // 0=unknown, 1=texture/other, 2=buffer
-        uint8_t heapTransitionClass = 0u; // 0=unknown, 1=DEFAULT/CUSTOM, 2=UPLOAD/READBACK, 3=reserved/other
+        HeapTransitionClass heapTransitionClass = HeapTransitionClass::Uncached;
         D3D12_RESOURCE_DESC desc{};
     };
 
@@ -186,7 +194,7 @@ struct CommandListCoreSideState {
         slot.retainedInTransfer = retainedInTransfer;
         slot.retainedInClear = false;
         slot.clearRestoreCommon = 0u;
-        slot.heapTransitionClass = 0u;
+        slot.heapTransitionClass = HeapTransitionClass::Uncached;
         if (optDesc) {
             slot.desc = *optDesc;
             slot.hasDesc = true;
@@ -373,7 +381,7 @@ D3D12_RESOURCE_STATES SanitizeDesktopResourceStates(
     D3D12_RESOURCE_STATES raw, D3D12_COMMAND_LIST_TYPE listType) noexcept;
 D3D12_RESOURCE_BARRIER_FLAGS SanitizeDesktopBarrierFlags(
     D3D12_RESOURCE_BARRIER_TYPE type, D3D12_RESOURCE_BARRIER_FLAGS rawFlags) noexcept;
-uint8_t QueryHeapTransitionClassCached(
+HeapTransitionClass QueryHeapTransitionClassCached(
     ID3D12Resource* resource, CommandListCoreSideState* side) noexcept;
 bool IsUploadOrReadbackHeapResource(
     ID3D12Resource* resource, CommandListCoreSideState* side) noexcept;
@@ -400,7 +408,17 @@ struct CommonCopyBarrierContext {
         CommandListCoreSideState* side = nullptr,
         D3D12_RESOURCE_STATES previous = D3D12_RESOURCE_STATE_COMMON) noexcept
     {
-        if (!res || previous == copyState || count >= 2u || !CanTransitionCommonCopyResource(res, side)) {
+        if (res && previous != copyState && count < 2u && CanTransitionCommonCopyResource(res, side)) {
+            AddKnownTransition(res, subresource, copyState, previous);
+        }
+    }
+
+    // For callers that already verified this resource can transition.
+    void AddKnownTransition(
+        ID3D12Resource* res, UINT subresource, D3D12_RESOURCE_STATES copyState,
+        D3D12_RESOURCE_STATES previous) noexcept
+    {
+        if (!res || previous == copyState || count >= 2u) {
             return;
         }
         D3D12_RESOURCE_BARRIER b{};

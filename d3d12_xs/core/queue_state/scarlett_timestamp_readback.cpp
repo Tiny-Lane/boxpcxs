@@ -466,7 +466,9 @@ HRESULT ScarlettTimestampReadback::SubmitAndPublish(ScarlettCommandSubmission& s
                                                     SubmissionTimings* timings,
                                                     UINT64* completionValue,
                                                     bool* nativeExecuted,
-                                                    UINT commonPrologueCount)
+                                                    UINT commonPrologueCount,
+                                                    void (*beforePublicationWait)(const void*, UINT64) noexcept,
+                                                    const void* publicationWaitContext)
 {
     if (nativeExecuted) *nativeExecuted = false;
     if (completionValue) {
@@ -709,6 +711,7 @@ HRESULT ScarlettTimestampReadback::SubmitAndPublish(ScarlettCommandSubmission& s
     if (!publications.empty()) {
         // Title-address publication is synchronous by contract. The
         // Present timing ring is independent and never enters this path.
+        if (beforePublicationWait) beforePublicationWait(publicationWaitContext, fenceValue);
         UINT64 waitTicks = 0;
         hr = submission.WaitForCompletion(fenceValue, &waitTicks);
         if (waitTicks) {

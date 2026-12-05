@@ -1,7 +1,9 @@
 #include "cmdlist_texture_states.h"
+#include "../../scarlett_render_binding.h"
 
 #include <algorithm>
 #include <array>
+#include <climits>
 #include <utility>
 
 namespace pc_compat::d3d12_internal {
@@ -61,6 +63,22 @@ static UINT SubresourceCount(ID3D12Device& device, const D3D12_RESOURCE_DESC& de
     return desc.MipLevels * slices * formatInfo.PlaneCount;
 }
 
+HRESULT CommandListTextureStates::AttachmentRange::FromView(
+    const ScarlettClearView& view, const D3D12_RESOURCE_DESC& desc, UINT plane,
+    D3D12_RESOURCE_STATES state, AttachmentRange& out) noexcept
+{
+    const UINT mips = desc.MipLevels;
+    const UINT slices = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
+        ? 1u : desc.DepthOrArraySize;
+    if (view.mipSlice >= mips || view.firstArraySlice >= slices) return E_INVALIDARG;
+    const UINT remaining = slices - view.firstArraySlice;
+    const UINT count = view.arraySize == UINT_MAX ? remaining : view.arraySize;
+    if (count == 0u || count > remaining) return E_INVALIDARG;
+    const UINT subresource = view.mipSlice + (view.firstArraySlice + plane * slices) * mips;
+    out = {view.resource.Get(), subresource, count, mips, state};
+    return S_OK;
+}
+
 HRESULT CommandListTextureStates::Ensure(
     ID3D12GraphicsCommandList& list, ID3D12Device& device, ID3D12Resource& texture,
     UINT subresource, D3D12_RESOURCE_STATES state, D3D12_RESOURCE_STATES resting) noexcept
@@ -94,6 +112,29 @@ HRESULT CommandListTextureStates::EnsureBatch(
             entries_.erase(it);
         }
     }
+    return hr;
+}
+
+HRESULT CommandListTextureStates::EnsureAttachments(
+    ID3D12GraphicsCommandList& list, ID3D12Device& device,
+    std::span<const AttachmentRange> ranges) noexcept
+{
+    BarrierBatch batch{list};
+    HRESULT hr = S_OK;
+    try {
+        for (const auto& range : ranges) {
+            for (UINT slice = 0; slice < range.sliceCount; ++slice) {
+                const UINT subresource = range.firstSubresource + slice * range.mipLevels;
+                hr = EnsureOne(batch, device, {range.resource, subresource, range.state});
+                if (FAILED(hr)) break;
+            }
+            if (FAILED(hr)) break;
+        }
+    } catch (...) {
+        hr = E_OUTOFMEMORY;
+    }
+    batch.Flush();
+    if (batch.changed) ++epoch_;
     return hr;
 }
 
@@ -164,6 +205,14 @@ D3D12_RESOURCE_STATES CommandListTextureStates::Lookup(
     return static_cast<D3D12_RESOURCE_STATES>(UINT_MAX);
 }
 
+CommandListTextureStates::StateView CommandListTextureStates::LookupStates(
+    ID3D12Resource* texture) const noexcept
+{
+    const auto it = entries_.find(texture);
+    if (it == entries_.end()) return {D3D12_RESOURCE_STATE_COMMON, {}};
+    return {it->second.uniform, it->second.subresources};
+}
+
 bool CommandListTextureStates::HasMixedState(ID3D12Resource* texture) const noexcept
 {
     const auto it = entries_.find(texture);
@@ -199,14 +248,42 @@ void CommandListTextureStates::RestoreResource(
 }
 
 void CommandListTextureStates::Restore(
-    ID3D12GraphicsCommandList& list, std::span<ID3D12Resource* const> keep) noexcept
+    ID3D12GraphicsCommandList& list, std::span<const AttachmentRange> keep) noexcept
 {
     if (entries_.empty()) return;
     BarrierBatch batch{list};
     for (auto it = entries_.begin(); it != entries_.end();) {
         auto& [texture, entry] = *it;
+        const bool selected = std::any_of(keep.begin(), keep.end(),
+            [texture](const AttachmentRange& range) { return range.resource == texture; });
+        const auto keepsSubresource = [&](UINT subresource) {
+            return std::any_of(keep.begin(), keep.end(), [&](const AttachmentRange& range) {
+                if (range.resource != texture || subresource < range.firstSubresource) return false;
+                const UINT relative = subresource - range.firstSubresource;
+                return relative % range.mipLevels == 0u && relative / range.mipLevels < range.sliceCount;
+            });
+        };
         bool retained = false;
-        for (auto* resource : keep) retained |= resource == texture;
+        if (selected && !entry.subresources.empty()) {
+            for (UINT subresource = 0; subresource < entry.subresources.size(); ++subresource) {
+                auto& state = entry.subresources[subresource];
+                if (state == entry.resting) continue;
+                if (keepsSubresource(subresource)) {
+                    retained = true;
+                } else {
+                    batch.Transition(texture, subresource, state, entry.resting);
+                    state = entry.resting;
+                }
+            }
+        } else if (selected) {
+            // A uniform entry can cheaply stay in place if the next
+            // attachments still cover it. Otherwise restore without allocating
+            // a subresource array and let EnsureOne reacquire the new range.
+            retained = entry.subresourceCount != 0u;
+            for (UINT subresource = 0; retained && subresource < entry.subresourceCount; ++subresource) {
+                retained = keepsSubresource(subresource);
+            }
+        }
         if (retained) {
             ++it;
             continue;

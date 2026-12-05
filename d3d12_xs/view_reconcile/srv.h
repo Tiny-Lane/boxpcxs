@@ -6,6 +6,13 @@
 
 namespace pc_compat {
 
+inline bool RawBufferSrvRequiresShadow(const D3D12_SHADER_RESOURCE_VIEW_DESC& desc) noexcept
+{
+    return desc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER &&
+        (desc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0u &&
+        (desc.Buffer.FirstElement & 3ull) != 0ull;
+}
+
 // Convert a StructuredBuffer SRV (Format=UNKNOWN, StructureByteStride>0, Flags=NONE)
 // to a Desktop R32_TYPELESS RAW SRV when start offset is 16-byte aligned and byte span
 // is 4-byte aligned. Translated SM 6.6 DXIL shaders access untyped/structured buffers

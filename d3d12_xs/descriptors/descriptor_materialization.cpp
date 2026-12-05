@@ -645,6 +645,12 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
             }
         }
     }
+    // The decoder can return a native buffer with a temporary RAW view for
+    // typed restoration above. A remaining unaligned RAW view cannot be published.
+    if (matRes.ok && !matRes.isUav && !matRes.useDefaultDesc && matRes.resource &&
+        RawBufferSrvRequiresShadow(matRes.srvDesc)) {
+        matRes.ok = false;
+    }
     if (xrayOn) {
         ::QueryPerformanceCounter(&tXr2);
         cpuMirrorStats_.xrayPendDecCnt.fetch_add(1ull, std::memory_order_relaxed);
@@ -873,7 +879,7 @@ void ScarlettDescriptorBridge::CommitPendingResultToNativeSlot(Heap& heap, UINT 
             }
             const UINT stride = res.encodedStride ? res.encodedStride : ViewStride(uavPtr);
             displacedView = InstallResolvedSlotViewLocked(
-                heap, slot, natRes, natCounter, true, nullptr, uavPtr);
+                heap, slot, natRes, natCounter, true, nullptr, uavPtr, {}, 0ull, 0u, 0ull, &slotShadow);
             heap.SetEncodedStride(slot, stride);
             UpdateSlotShadowLocked(heap, slot, std::move(slotShadow), std::move(rawTwinShadow));
             heap.initialized_[slot].store(Heap::kSlotStateNative, std::memory_order_release);
@@ -900,7 +906,7 @@ void ScarlettDescriptorBridge::CommitPendingResultToNativeSlot(Heap& heap, UINT 
             }
             const UINT stride = res.encodedStride ? res.encodedStride : ViewStride(srvPtr);
             displacedView = InstallResolvedSlotViewLocked(
-                heap, slot, natRes, nullptr, false, srvPtr);
+                heap, slot, natRes, nullptr, false, srvPtr, nullptr, {}, 0ull, 0u, 0ull, &slotShadow);
             heap.SetEncodedStride(slot, stride);
             UpdateSlotShadowLocked(heap, slot, std::move(slotShadow), std::move(rawTwinShadow));
             heap.initialized_[slot].store(Heap::kSlotStateNative, std::memory_order_release);
@@ -1178,6 +1184,10 @@ bool ScarlettDescriptorBridge::ResolvePendingRawToken(const CpuMirrorToken& tok,
     const UINT64 trackedReqVa = TrackConcretePendingRawVa(req, reqVaShardTag, histVaEpoch);
     if (xrayOn) ::QueryPerformanceCounter(&tXr1);
     (void)fn(ctx, req, false, matRes);
+    if (matRes.ok && !matRes.isUav && !matRes.useDefaultDesc && matRes.resource &&
+        RawBufferSrvRequiresShadow(matRes.srvDesc)) {
+        matRes.ok = false;
+    }
     if (xrayOn) {
         ::QueryPerformanceCounter(&tXr2);
         cpuMirrorStats_.xrayPendDecCnt.fetch_add(1ull, std::memory_order_relaxed);
@@ -1331,8 +1341,8 @@ void ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, U
                 bool usedDirectCast = false;
                 boundRes = view_reconcile_detail::TryResolvePackedHdrSrvBacking(
                     *device_.Get(), nativeRes, reconciled.Format, packedHdrTwin, usedDirectCast) ? packedHdrTwin.Get() : nullptr;
-            } else {
-                PrepareRawBufferView(boundRes, effDesc, reconciled, unalignedShadowEntry);
+            } else if (!PrepareRawBufferView(boundRes, effDesc, reconciled, unalignedShadowEntry)) {
+                continue;
             }
             std::lock_guard viewLock(heap.ViewStripe(cand.slot).mutex);
             std::unique_lock heapLock(heap.heapMutex_);
@@ -1365,6 +1375,10 @@ void ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, U
                 }
             }
             heap.SetEncodedStride(cand.slot, encodedStride);
+            UavShadowEntry viewShadow;
+            if (boundRes == unalignedShadowEntry.shadowResource.Get()) {
+                viewShadow = unalignedShadowEntry;
+            }
             if (unalignedShadowEntry.shadowResource) {
                 try {
                     heap.SetUavShadowLocked(cand.slot, std::move(unalignedShadowEntry));
@@ -1379,6 +1393,7 @@ void ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, U
                 auto view = std::make_shared<NativeView>();
                 view->resource = boundRes;
                 view->unordered = false;
+                SetNativeViewShadowSource(*view, viewShadow);
                 if (effDesc) {
                     std::memcpy(&view->srv, effDesc, sizeof(*effDesc));
                 }
@@ -1439,14 +1454,17 @@ void ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, U
         }
         const D3D12_UNORDERED_ACCESS_VIEW_DESC* rawDesc =
             cand.uav.hasRawDesc ? &cand.uav.rawDesc : nullptr;
+        const D3D12_RESOURCE_DESC resDesc = nativeRes->GetDesc();
+        const bool deferRawBufferAlignment =
+            !counterNative && resDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+            (resDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
         D3D12_UNORDERED_ACCESS_VIEW_DESC reconciled{};
         ScarlettViewReconcileResult uavDiag{};
         const D3D12_UNORDERED_ACCESS_VIEW_DESC* effDesc = ReconcileDesktopUavDesc(
-            *device_.Get(), sr.Get(), rawDesc, reconciled, DXGI_FORMAT_UNKNOWN, &uavDiag);
+            *device_.Get(), sr.Get(), rawDesc, reconciled, DXGI_FORMAT_UNKNOWN, &uavDiag, deferRawBufferAlignment);
         if (uavDiag.descReadFailed) {
             continue;
         }
-        const D3D12_RESOURCE_DESC resDesc = nativeRes->GetDesc();
         const bool needsShadow = NeedsUavShadow(resDesc, effDesc, uavDiag);
         if (!needsShadow) {
             D3D12_UNORDERED_ACCESS_VIEW_DESC clampedDesc{};
@@ -1455,8 +1473,8 @@ void ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, U
             const UINT encodedStride = ViewStride(finalDesc);
             ID3D12Resource* boundRes = nativeRes;
             UavShadowEntry unalignedShadowEntry{};
-            if (!counterNative) {
-                PrepareRawBufferView(boundRes, finalDesc, clampedDesc, unalignedShadowEntry);
+            if (!counterNative && !PrepareRawBufferView(boundRes, finalDesc, clampedDesc, unalignedShadowEntry)) {
+                continue;
             }
             std::lock_guard viewLock(heap.ViewStripe(cand.slot).mutex);
             std::unique_lock heapLock(heap.heapMutex_);
@@ -1490,6 +1508,10 @@ void ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, U
                 }
             }
             heap.SetEncodedStride(cand.slot, encodedStride);
+            UavShadowEntry viewShadow;
+            if (boundRes == unalignedShadowEntry.shadowResource.Get()) {
+                viewShadow = unalignedShadowEntry;
+            }
             if (unalignedShadowEntry.shadowResource) {
                 try {
                     heap.SetUavShadowLocked(cand.slot, std::move(unalignedShadowEntry));
@@ -1505,6 +1527,7 @@ void ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, U
                 view->resource = boundRes;
                 view->counter = counterNative;
                 view->unordered = true;
+                SetNativeViewShadowSource(*view, viewShadow);
                 if (finalDesc) {
                     std::memcpy(&view->uav, finalDesc, sizeof(*finalDesc));
                 }
@@ -1607,7 +1630,8 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
     CbvSnapshotPtr* outCbvSnapshot,
     uint64_t* outTitleVa,
     UavShadowEntry* outRawTwinShadowEntry,
-    OverflowMatMeta* outOverflowMeta) const noexcept
+    OverflowMatMeta* outOverflowMeta,
+    D3D12_UNORDERED_ACCESS_VIEW_DESC* outUavDesc) const noexcept
 {
     if (outOverflowMeta) *outOverflowMeta = {};
     if (outCbvSnapshot) outCbvSnapshot->reset();
@@ -1664,6 +1688,9 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
     };
     if (outSrvDesc) {
         *outSrvDesc = {};
+    }
+    if (outUavDesc) {
+        *outUavDesc = {};
     }
     if (tok.magic != kCpuMirrorTokenMagic) {
         return false;
@@ -1754,14 +1781,19 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
         ID3D12Resource* res, bool unordered,
         const D3D12_SHADER_RESOURCE_VIEW_DESC* srvDesc,
         const D3D12_UNORDERED_ACCESS_VIEW_DESC* uavDesc) noexcept -> uint64_t {
-        const auto* reg = resourceRegistry_.load(std::memory_order_acquire);
+        const auto* reg = resourceRegistry_.get();
         if (reg) {
             const uint64_t cached = rec->cachedTitleVa.load(std::memory_order_acquire);
             if (cached != 0ull) {
                 return (cached == UINT64_MAX) ? 0ull : cached;
             }
         }
-        const uint64_t va = ComputeResourceViewTitleVa(res, unordered, srvDesc, uavDesc, reg);
+        const UavShadowEntry& shadow = rec->uavShadow;
+        const bool usesShadow = res && res == shadow.shadowResource.Get() && shadow.sourceNativeResource;
+        ID3D12Resource* const source = usesShadow ? shadow.sourceNativeResource.Get() : res;
+        const uint64_t va = usesShadow && shadow.copyByteSize != 0ull
+            ? ComputeBufferRangeTitleVa(source, shadow.srcByteOffset, reg)
+            : ComputeResourceViewTitleVa(source, unordered, srvDesc, uavDesc, reg);
         if (reg) {
             const uint64_t encoded = (va == 0ull || va == UINT64_MAX) ? UINT64_MAX : va;
             rec->cachedTitleVa.store(encoded, std::memory_order_release);
@@ -1859,6 +1891,9 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
             }
         }
         GpuWrittenResourceTracker::Instance().MarkUavWritten(rec->resource.Get(), uavDesc);
+        if (outUavDesc && uavDesc) {
+            *outUavDesc = *uavDesc;
+        }
         if (outTitleVa) {
             *outTitleVa = resolveCachedRecordTitleVa(
                 rec->resource.Get(), true, nullptr, rec->useDefaultDesc ? nullptr : &rec->uav);
@@ -1962,7 +1997,7 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
 
         // Fast path: check once-resolved cache + texture-only registry epoch BEFORE
         // any ResolvePlacedGpuAliasTargetForSrv lookup (buffer churn never invalidates).
-        auto* const lazyReg = resourceRegistry_.load(std::memory_order_acquire);
+        const auto* const lazyReg = resourceRegistry_.get();
         const uint64_t curAliasEpoch = lazyReg
             ? lazyReg->TextureMutationEpoch()
             : vaTopologyEpoch_.load(std::memory_order_acquire);
@@ -2140,7 +2175,7 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
                        effDesc->ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE)
                           ? ComputeResourceViewTitleVa(
                                 nativeRes, false, effDesc, nullptr,
-                                resourceRegistry_.load(std::memory_order_acquire))
+                                resourceRegistry_.get())
                           : 0ull)
                    : resolveCachedRecordTitleVa(nativeRes, false, effDesc, nullptr))
             : 0ull;
@@ -2164,8 +2199,8 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
         if (srvDiag.requiresCrossFormatSrvBacking) {
             boundRes = view_reconcile_detail::TryResolvePackedHdrSrvBacking(
                 *device_.Get(), nativeRes, reconciled.Format, packedHdrTwin, usedDirectCast) ? packedHdrTwin.Get() : nullptr;
-        } else {
-            PrepareRawBufferView(boundRes, effDesc, reconciled, unalignedShadow);
+        } else if (!PrepareRawBufferView(boundRes, effDesc, reconciled, unalignedShadow)) {
+            return false;
         }
         const bool usedUnalignedShadow = unalignedShadow.shadowResource != nullptr;
         if (usedUnalignedShadow && outShadowEntry) {
@@ -2342,6 +2377,9 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
             } else {
                 GpuWrittenResourceTracker::Instance().MarkUavWritten(cachedNative, cachedDesc);
             }
+            if (outUavDesc && cachedDesc) {
+                *outUavDesc = *cachedDesc;
+            }
             if (outTitleVa) {
                 *outTitleVa = resolveCachedRecordTitleVa(
                     cachedNative, true, nullptr,
@@ -2362,18 +2400,21 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
         if (tryEmitCachedLazyUav(nativeRes, counterNative)) {
             return true;
         }
+        const D3D12_RESOURCE_DESC resDesc = nativeRes->GetDesc();
+        const bool deferRawBufferAlignment =
+            !counterNative && resDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+            (resDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
         D3D12_UNORDERED_ACCESS_VIEW_DESC reconciled{};
         ScarlettViewReconcileResult uavDiag{};
         const D3D12_UNORDERED_ACCESS_VIEW_DESC* effDesc = ReconcileDesktopUavDesc(
             *device_.Get(), sr.Get(), rec->useDefaultDesc ? nullptr : &rec->uav,
-            reconciled, DXGI_FORMAT_UNKNOWN, &uavDiag);
+            reconciled, DXGI_FORMAT_UNKNOWN, &uavDiag, deferRawBufferAlignment);
         if (uavDiag.descReadFailed) {
             return false;
         }
         const uint64_t lazyUavTitleVa = outTitleVa
             ? resolveCachedRecordTitleVa(nativeRes, true, nullptr, effDesc)
             : 0ull;
-        const D3D12_RESOURCE_DESC resDesc = nativeRes->GetDesc();
         const bool needsShadow = NeedsUavShadow(resDesc, effDesc, uavDiag);
         if (!needsShadow) {
             D3D12_UNORDERED_ACCESS_VIEW_DESC clampedDesc{};
@@ -2394,8 +2435,8 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
             }
             ID3D12Resource* boundRes = nativeRes;
             UavShadowEntry unalignedShadow{};
-            if (!counterNative) {
-                PrepareRawBufferView(boundRes, finalDesc, clampedDesc, unalignedShadow);
+            if (!counterNative && !PrepareRawBufferView(boundRes, finalDesc, clampedDesc, unalignedShadow)) {
+                return false;
             }
             const bool usedUnalignedShadow = unalignedShadow.shadowResource != nullptr;
             if (usedUnalignedShadow && outShadowEntry) {
@@ -2437,6 +2478,9 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
                     static_cast<UINT64>(tMk1.QuadPart - tMk0.QuadPart), std::memory_order_relaxed);
             } else {
                 GpuWrittenResourceTracker::Instance().MarkUavWritten(boundRes, finalDesc);
+            }
+            if (outUavDesc && finalDesc) {
+                *outUavDesc = *finalDesc;
             }
             if (outTitleVa) {
                 *outTitleVa = lazyUavTitleVa;
@@ -2481,6 +2525,9 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
                 *rawTwinHeap, shadowResource.Get(), shadowUavDesc,
                 reinterpretedHalf ? D3D12_CPU_DESCRIPTOR_HANDLE{} : dstRawStaging,
                 dstRawVis, outExtraShadowRes, rawTwinEntryTarget());
+        }
+        if (outUavDesc && shadowUavDesc) {
+            *outUavDesc = *shadowUavDesc;
         }
         if (outTitleVa) {
             *outTitleVa = lazyUavTitleVa;
@@ -2927,6 +2974,7 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
             UavShadowEntry shadowEntry{};
             UavShadowEntry rawTwinShadowEntry{};
             D3D12_SHADER_RESOURCE_VIEW_DESC materializedSrvDesc{};
+            D3D12_UNORDERED_ACCESS_VIEW_DESC materializedUavDesc{};
             CbvSnapshotPtr cbvSnapshot;
             bool materializedOk = false;
             if (isDeferredUmaTex) {
@@ -2953,11 +3001,10 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
                         effectiveTok, matPrimary, matStaging,
                         retainedRes, retainedCounter, encodedStride, &shadowEntry,
                         &materializedSrvDesc, false, rawHeap, rawPrimary, rawStaging, nullptr, &cbvSnapshot,
-                        nullptr, &rawTwinShadowEntry);
+                        nullptr, &rawTwinShadowEntry, nullptr, &materializedUavDesc);
                 }
             }
             if (materializedOk) {
-                UpdateSlotShadowLocked(heap, slot, std::move(shadowEntry), std::move(rawTwinShadowEntry));
                 const bool unordered = effKind == kCpuMirrorKindUav || effKind == kCpuMirrorKindLazyUav;
                 const auto* srv = isDeferredUmaTex ? &preMatDeferredSrv : &materializedSrvDesc;
                 UINT64 cbvTrackAddr = 0ull;
@@ -2971,8 +3018,9 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
                 }
                 displacedView = InstallResolvedSlotViewLocked(
                     heap, slot, retainedRes.Get(), retainedCounter.Get(), unordered,
-                    unordered ? nullptr : srv, nullptr, cbvSnapshot,
-                    cbvTrackAddr, cbvTrackSize, cbvTrackHash);
+                    unordered ? nullptr : srv, unordered ? &materializedUavDesc : nullptr,
+                    cbvSnapshot, cbvTrackAddr, cbvTrackSize, cbvTrackHash, &shadowEntry);
+                UpdateSlotShadowLocked(heap, slot, std::move(shadowEntry), std::move(rawTwinShadowEntry));
                 if (cbvSnapshot) {
                     const auto& views = heap.ViewStripe(slot).views;
                     const auto it = views.find(slot);

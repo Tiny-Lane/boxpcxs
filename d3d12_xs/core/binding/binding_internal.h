@@ -79,14 +79,16 @@ struct ComputeRootVaResolveContext {
     pc_compat::scarlett_compute::UmaRootBufferPool* umaPool = nullptr;
     std::shared_ptr<const void> ownerToken;
     UINT64 registryEpoch = 0ull;
-    struct NativeSpanMicroEntry {
-        UINT64 baseTitleVa = 0ull;
-        UINT64 validBytes = 0ull;
-        D3D12_GPU_VIRTUAL_ADDRESS baseGpuVa = 0ull;
+    struct NativeRootMicroEntry {
+        UINT64 titleVa = 0ull;
+        D3D12_ROOT_PARAMETER_TYPE paramType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        UINT64 resourceOffset = 0ull;
+        UINT64 remainingBytes = 0ull;
+        D3D12_GPU_VIRTUAL_ADDRESS gpuVa = 0ull;
         D3D12_RESOURCE_DESC desc{};
         ComPtr<ID3D12Resource> resource;
     };
-    std::array<NativeSpanMicroEntry, 4> nativeMicroCache{};
+    std::array<NativeRootMicroEntry, 4> nativeMicroCache{};
     UINT nativeMicroCount = 0u;
 };
 

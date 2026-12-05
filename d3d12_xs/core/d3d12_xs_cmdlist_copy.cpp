@@ -1,5 +1,6 @@
 #include "cmdlist/cmdlist_core_internal.h"
 #include "translated_gfx/direct_bindless_shadow_sync.h"
+#include "../memory/scarlett_memory_domains.h"
 #include "../scarlett_native_transfers.h"
 #include "../scarlett_gpu_written_tracker.h"
 #include "../srv_backing/srv_backing_formats.h"
@@ -700,10 +701,7 @@ void PropagateCopyToPlacedTwins(
             sibDesc.SampleDesc.Count > 1u) {
             continue;
         }
-        D3D12_HEAP_PROPERTIES sibHeap{};
-        if (FAILED(sibNative->GetHeapProperties(&sibHeap, nullptr)) ||
-            sibHeap.Type == D3D12_HEAP_TYPE_UPLOAD ||
-            sibHeap.Type == D3D12_HEAP_TYPE_READBACK) {
+        if (!copy_detail::CanTransitionCopyResource(sibNative, side)) {
             continue;
         }
         const UINT sibMips = sibDesc.MipLevels > 0u ? static_cast<UINT>(sibDesc.MipLevels) : 1u;
@@ -802,7 +800,7 @@ void CopyTextureRegionCommon(
             D3D12_HEAP_PROPERTIES dstHeap{};
             const bool dstReady =
                 SUCCEEDED(dstNative->GetHeapProperties(&dstHeap, nullptr)) &&
-                dstHeap.Type != D3D12_HEAP_TYPE_UPLOAD &&
+                !IsUploadHeapType(dstHeap.Type) &&
                 (dstSnap.Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ||
                  dstSnap.SubresourceIndex < copy_detail::MaxTextureSubresources(dstDesc));
             if (dstReady) {
@@ -1038,7 +1036,7 @@ void CopyResourceCommon(
         D3D12_HEAP_PROPERTIES dstHeap{};
         const bool dstHeapOk =
             SUCCEEDED(dstNative->GetHeapProperties(&dstHeap, nullptr)) &&
-            dstHeap.Type != D3D12_HEAP_TYPE_UPLOAD;
+            !IsUploadHeapType(dstHeap.Type);
         // Attempt CPU-staged UMA buffer copy before Unwrap(source) so lazy
         // staging sources stay unmaterialized instead of bloating L1 VRAM.
         bool handledByCpuCopy = false;
@@ -1327,12 +1325,24 @@ void STDMETHODCALLTYPE ScarlettCommandList::CopyBufferRegionX(
         ID3D12Resource* const srcNative = pc_compat::ScarlettResource::Unwrap(source);
         dstNativeForMark = dstNative;
         if (dstNative && srcNative && dstNative != srcNative) {
-            barrierCtx.AddTransition(dstNative, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                                     D3D12_RESOURCE_STATE_COPY_DEST, side,
-                                     self->computeRecording.UmaPoolStateBeforeCopy(dstNative));
-            barrierCtx.AddTransition(srcNative, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                                     D3D12_RESOURCE_STATE_COPY_SOURCE, side,
-                                     self->computeRecording.UmaPoolStateBeforeCopy(srcNative));
+            using cmdlist_core_detail::HeapTransitionClass;
+            auto* const cache = static_cast<cmdlist_core_detail::CommandListCoreSideState*>(side);
+            const auto dstClass = cmdlist_core_detail::QueryHeapTransitionClassCached(dstNative, cache);
+            const auto srcClass = cmdlist_core_detail::QueryHeapTransitionClassCached(srcNative, cache);
+            if (dstClass == HeapTransitionClass::Upload || srcClass == HeapTransitionClass::Readback) {
+                // Upload heaps are GPU copy sources and readback heaps are destinations.
+                self->RecordFailure("CopyBufferRegionX", 0x78, _ReturnAddress(), E_INVALIDARG,
+                    destOffset, sourceOffset, bytes);
+                return;
+            }
+            if (dstClass == HeapTransitionClass::Transitionable) {
+                barrierCtx.AddKnownTransition(dstNative, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    D3D12_RESOURCE_STATE_COPY_DEST, self->computeRecording.UmaPoolStateBeforeCopy(dstNative));
+            }
+            if (srcClass == HeapTransitionClass::Transitionable) {
+                barrierCtx.AddKnownTransition(srcNative, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE, self->computeRecording.UmaPoolStateBeforeCopy(srcNative));
+            }
         }
     }
     const HRESULT hr = !self->closed

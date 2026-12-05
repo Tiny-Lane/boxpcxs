@@ -322,7 +322,7 @@ HRESULT CreateCommittedWithOomFallback(
         return hr;
     };
     const auto retryState = [&]() noexcept -> D3D12_RESOURCE_STATES {
-        if (heap.Type == D3D12_HEAP_TYPE_UPLOAD) return D3D12_RESOURCE_STATE_GENERIC_READ;
+        if (IsUploadHeapType(heap.Type)) return D3D12_RESOURCE_STATE_GENERIC_READ;
         if (heap.Type == D3D12_HEAP_TYPE_READBACK) return D3D12_RESOURCE_STATE_COPY_DEST;
         return D3D12_RESOURCE_STATE_COMMON;
     };
@@ -594,7 +594,7 @@ HRESULT MaterializeLazyUmaResource(
     D3D12_HEAP_PROPERTIES actualHeap = heap;
     static_cast<void>(created->GetHeapProperties(&actualHeap, nullptr));
     if (actualDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
-        actualHeap.Type != D3D12_HEAP_TYPE_UPLOAD && actualHeap.Type != D3D12_HEAP_TYPE_READBACK) {
+        !IsFixedStateHeapType(actualHeap.Type)) {
         MarkScarlettClearResource(created.Get());
     }
     const HRESULT chargeHr = pc_compat::ScarlettBackingBudgetTag::AttachResource(
@@ -2696,9 +2696,7 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
     if (placement.allowSyntheticUavFlag) {
         if (isBuffer &&
             isDefaultHeap &&
-            heap.Type != D3D12_HEAP_TYPE_UPLOAD &&
-            heap.Type != D3D12_HEAP_TYPE_READBACK &&
-            heap.Type != D3D12_HEAP_TYPE_GPU_UPLOAD) {
+            !IsFixedStateHeapType(heap.Type)) {
             // Xbox Scarlett allows binding DEFAULT buffers as UAVs without an explicit flag.
             // Only inject when GDKX metadata does not explicitly mark the region GPU-read-only.
             native.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
@@ -2706,8 +2704,7 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
                 static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
         } else if (!isBuffer &&
                    isDefaultHeap &&
-                   heap.Type != D3D12_HEAP_TYPE_UPLOAD &&
-                   heap.Type != D3D12_HEAP_TYPE_READBACK &&
+                   !IsFixedStateHeapType(heap.Type) &&
                    native.SampleDesc.Count <= 1u &&
                    !(native.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) &&
                    !(native.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) &&
@@ -2858,7 +2855,7 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
         D3D12_HEAP_PROPERTIES actualHeap = heap;
         static_cast<void>(nativeResource->GetHeapProperties(&actualHeap, nullptr));
         if (native.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
-            actualHeap.Type != D3D12_HEAP_TYPE_UPLOAD && actualHeap.Type != D3D12_HEAP_TYPE_READBACK) {
+            !IsFixedStateHeapType(actualHeap.Type)) {
             MarkScarlettClearResource(nativeResource.Get());
         }
         pc_compat::ScarlettResourceDestroyHook destroyHook{};
@@ -3083,10 +3080,13 @@ void WriteRawDescriptorImmediateFallback(
                         matRes.Get(), &matDesc, {destination});
                 }
             }
+        } else if (res.skipReconcileForTrustedBuffer) {
+            // The decoder may bind an offset-zero shadow. Its descriptor needs
+            // the original stride and source range even on an immediate write.
+            hr = self->descriptors->WriteDecodedBufferShaderResourceView(res, {destination});
         } else {
             hr = self->descriptors->CreateShaderResourceView(
-                res.resource.Get(), res.useDefaultDesc ? nullptr : &res.srvDesc,
-                {destination}, res.skipReconcileForTrustedBuffer);
+                res.resource.Get(), res.useDefaultDesc ? nullptr : &res.srvDesc, {destination});
         }
     } else if (res.uavShadow.shadowResource != nullptr) {
         hr = self->descriptors->WriteShadowedUnorderedAccessView(

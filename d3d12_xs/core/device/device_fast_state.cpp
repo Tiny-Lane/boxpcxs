@@ -454,11 +454,7 @@ std::shared_ptr<pc_compat::ScarlettIndirectClampPass> DeviceFastState::EnsureInd
     }
     std::lock_guard<std::mutex> lock(indirectClampMutex);
     if (!indirectClampPass) {
-        try {
-            indirectClampPass = std::make_shared<pc_compat::ScarlettIndirectClampPass>(desktop);
-        } catch (...) {
-            indirectClampPass.reset();
-        }
+        indirectClampPass = translated_gfx_detail::AcquireDeviceIndirectClampPass(desktop);
     }
     return indirectClampPass;
 }

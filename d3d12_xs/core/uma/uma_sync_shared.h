@@ -38,27 +38,5 @@ struct UmaMaterialTelemetry {
 UmaDetileTelemetry& GlobalUmaDetileTelemetry() noexcept;
 UmaMaterialTelemetry& GlobalUmaMaterialTelemetry() noexcept;
 
-inline void AtomicMaxU64Release(std::atomic<UINT64>& target, UINT64 value) noexcept
-{
-    UINT64 cur = target.load(std::memory_order_relaxed);
-    while (cur < value) {
-        if (target.compare_exchange_weak(
-                cur, value, std::memory_order_release, std::memory_order_relaxed)) {
-            return;
-        }
-    }
-}
-
-inline void DecrementAtomicU64Saturating(std::atomic<UINT64>& counter) noexcept
-{
-    UINT64 cur = counter.load(std::memory_order_relaxed);
-    while (cur > 0ull) {
-        if (counter.compare_exchange_weak(
-                cur, cur - 1ull, std::memory_order_acq_rel, std::memory_order_relaxed)) {
-            return;
-        }
-    }
-}
-
 UINT64 QueryXMemMappingGeneration() noexcept;
 } // namespace pc_compat::d3d12_internal::cmdlist3d::uma_internal

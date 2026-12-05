@@ -416,7 +416,8 @@ void AppendRecordedSideSubmissionObjects(const ScarlettCommandList* list,
 }
 
 void TrackRecordedSideSubmission(const ScarlettCommandList* list,
-                                 ID3D12Fence* fence, UINT64 value) noexcept
+                                 ID3D12Fence* fence, UINT64 value,
+                                 ID3D12CommandQueue* queue, UINT64 frameToken) noexcept
 {
     if (const auto* side = FindSideState(list); side && side->activeQueryLease) {
         auto* lease = static_cast<CmdListGpuActiveLease*>(side->activeQueryLease.Get());
@@ -429,7 +430,10 @@ void TrackRecordedSideSubmission(const ScarlettCommandList* list,
         pc_compat::gpu_pass_profiler::StampLeaseFence(list->gpuPassProfileLease.Get(), fence, value);
     }
     if (list && list->gbufferCaptureLease) {
-        pc_compat::ScarlettGbufferCapture::StampLeaseFence(list->gbufferCaptureLease.Get(), fence, value);
+        const auto frame = list->activePassShared
+            ? list->activePassShared->NextCaptureFrame() : pc_compat::ScarlettCaptureFrame{};
+        pc_compat::ScarlettGbufferCapture::StampLeaseFence(
+            list->gbufferCaptureLease.Get(), fence, value, frame, queue, frameToken);
     }
 }
 
@@ -918,32 +922,38 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
         FlushPendingBarriersLocked(self, *side);
     }
     self->FinalizeTranslatedIndirectScratch(); // Also restores managed textures before Close.
-    if (pc_compat::ScarlettGbufferCapture::IsEnabled() &&
-        self->gbufferCaptureDraws >= 8u &&
-        self->gbufferCaptureRt0 != nullptr &&
-        self->gbufferCaptureDsv != nullptr &&
-        self->desktop != nullptr &&
-        SUCCEEDED(self->recordingStatus)) {
-        const UINT cur3dFrame = self->activePassShared
-            ? static_cast<UINT>(self->activePassShared->scene3dFramesPresented.load(std::memory_order_relaxed) + 1ull)
-            : 0u;
-        ComPtr<ID3D12Device> devHold;
-        ID3D12Device* dev = self->cachedDesktopDevice.Get();
-        if (!dev && SUCCEEDED(self->desktop->GetDevice(IID_PPV_ARGS(devHold.GetAddressOf())))) {
-            dev = devHold.Get();
-        }
-        self->gbufferCaptureLease = pc_compat::ScarlettGbufferCapture::TryRecordOnClose(
-            dev, self->desktop.Get(), cur3dFrame,
-            self->gbufferCaptureDraws, self->gbufferCaptureRtCount,
-            self->gbufferCaptureRt0, self->gbufferCaptureRt0Format,
-            self->gbufferCaptureRt1, self->gbufferCaptureRt1Format,
-            self->gbufferCaptureDsv, self->gbufferCaptureDsvFormat);
-        if (self->gbufferCaptureLease) {
-            self->transferResources.emplace_back(self->gbufferCaptureRt0);
-            if (self->gbufferCaptureRt1 && self->gbufferCaptureRt1 != self->gbufferCaptureRt0) {
-                self->transferResources.emplace_back(self->gbufferCaptureRt1);
+    if (self->gbufferCaptureDraws != 0u) {
+        using Capture = pc_compat::ScarlettGbufferCapture;
+        const auto frame = self->activePassShared
+            ? self->activePassShared->NextCaptureFrame() : pc_compat::ScarlettCaptureFrame{};
+        if (frame != self->gbufferCaptureFrame) {
+            if (Capture::Counts().changedFrame.fetch_add(1u, std::memory_order_relaxed) < Capture::kMaxSnapshots) {
+                pc_compat::present_capture_detail::WriteCaptureEvent(Capture::OutputDir(), self->gbufferCaptureFrame.scene,
+                    "gbuffer-close present=%llu reason=frame-changed close-scene=%u close-present=%llu",
+                    self->gbufferCaptureFrame.present, frame.scene, frame.present);
             }
-            self->transferResources.emplace_back(self->gbufferCaptureDsv);
+        } else if (!self->desktop || self->desktop->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT ||
+                   FAILED(self->recordingStatus)) {
+            ++Capture::Counts().invalidList;
+        } else {
+            ComPtr<ID3D12Device> devHold;
+            ID3D12Device* dev = self->cachedDesktopDevice.Get();
+            if (!dev && SUCCEEDED(self->desktop->GetDevice(IID_PPV_ARGS(devHold.GetAddressOf())))) {
+                dev = devHold.Get();
+            }
+            self->gbufferCaptureLease = Capture::TryRecordOnClose(
+                dev, self->desktop.Get(), frame, self->bindingIdentity, self->recordingGeneration,
+                self->gbufferCaptureDraws, self->gbufferCaptureRtCount,
+                self->gbufferCaptureRt0.Get(), self->gbufferCaptureRt0Format,
+                self->gbufferCaptureRt1.Get(), self->gbufferCaptureRt1Format,
+                self->gbufferCaptureDsv.Get(), self->gbufferCaptureDsvFormat);
+            if (self->gbufferCaptureLease) {
+                self->transferResources.emplace_back(self->gbufferCaptureRt0);
+                if (self->gbufferCaptureRt1.Get() != self->gbufferCaptureRt0.Get()) {
+                    self->transferResources.emplace_back(self->gbufferCaptureRt1);
+                }
+                self->transferResources.emplace_back(self->gbufferCaptureDsv);
+            }
         }
     }
     if (self->slotMemoryUsedInList && self->translatedPageDirectory && self->desktop &&
@@ -1477,6 +1487,7 @@ HRESULT ResetCommandListWithInitialState(
     self->externalNativeUnwrapActive = false;
     self->externalNativeUsedInRecording = false;
     self->recordingStatus = S_OK;
+    self->SetQuadSampleMask(std::nullopt);
     ++self->recordingGeneration;
     ++self->indirectClampBarrierEpoch;
     // Release previous recording's dynamic descriptor leases immediately on Reset()
@@ -1563,9 +1574,10 @@ HRESULT ResetCommandListWithInitialState(
     self->restoredAttachmentTargetHash = 0ull;
     self->gpuPassProfileLease.Reset();
     self->gbufferCaptureLease.Reset();
-    self->gbufferCaptureRt0 = nullptr;
-    self->gbufferCaptureRt1 = nullptr;
-    self->gbufferCaptureDsv = nullptr;
+    self->gbufferCaptureFrame = {};
+    self->gbufferCaptureRt0.Reset();
+    self->gbufferCaptureRt1.Reset();
+    self->gbufferCaptureDsv.Reset();
     self->gbufferCaptureRt0Format = DXGI_FORMAT_UNKNOWN;
     self->gbufferCaptureRt1Format = DXGI_FORMAT_UNKNOWN;
     self->gbufferCaptureDsvFormat = DXGI_FORMAT_UNKNOWN;
@@ -1714,6 +1726,7 @@ void STDMETHODCALLTYPE VTableClearState(
     self->desktop->ClearState(nativePipeline);
     self->graphicsRecording.Reset();
     self->graphicsPipelineIdentity = nullptr;
+    self->SetQuadSampleMask(std::nullopt);
     self->lastBoundTitleRoot = nullptr;
     self->computeRecording.Reset();
     self->lastPipelineWasCompute = false;
@@ -1950,9 +1963,10 @@ HRESULT SealValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& sid
         prefix->restoredAttachmentTargetHash = std::exchange(self->restoredAttachmentTargetHash, 0ull);
         prefix->gpuPassProfileLease = std::move(self->gpuPassProfileLease);
         prefix->gbufferCaptureLease = std::move(self->gbufferCaptureLease);
-        self->gbufferCaptureRt0 = nullptr;
-        self->gbufferCaptureRt1 = nullptr;
-        self->gbufferCaptureDsv = nullptr;
+        self->gbufferCaptureFrame = {};
+        self->gbufferCaptureRt0.Reset();
+        self->gbufferCaptureRt1.Reset();
+        self->gbufferCaptureDsv.Reset();
         self->gbufferCaptureRt0Format = DXGI_FORMAT_UNKNOWN;
         self->gbufferCaptureRt1Format = DXGI_FORMAT_UNKNOWN;
         self->gbufferCaptureDsvFormat = DXGI_FORMAT_UNKNOWN;
@@ -2322,7 +2336,8 @@ void STDMETHODCALLTYPE VTableDrawInstancedX(
     UINT startVertex, UINT startInstance)
 {
     PrepareWorkAndMarkDirtyFast(self, kDirtyIa | kDirtyDrawOrIndirect | kDirtyTransfers);
-    return ScarlettCommandList::DrawInstancedX(self, vertexCount, instanceCount, startVertex, startInstance);
+    return ScarlettCommandList::DrawInstancedX(
+        self, vertexCount, instanceCount, startVertex, startInstance, _ReturnAddress());
 }
 
 void STDMETHODCALLTYPE VTableDrawIndexedInstancedX(
@@ -2331,7 +2346,7 @@ void STDMETHODCALLTYPE VTableDrawIndexedInstancedX(
 {
     PrepareWorkAndMarkDirtyFast(self, kDirtyIa | kDirtyDrawOrIndirect | kDirtyTransfers);
     return ScarlettCommandList::DrawIndexedInstancedX(
-        self, indexCount, instanceCount, startIndex, baseVertex, startInstance);
+        self, indexCount, instanceCount, startIndex, baseVertex, startInstance, _ReturnAddress());
 }
 
 void STDMETHODCALLTYPE VTableDispatchX(
@@ -2468,7 +2483,7 @@ void STDMETHODCALLTYPE VTableDispatchMesh(
     if (!self) {
         return;
     }
-    if (ScarlettCommandList::TryDispatchTranslatedMesh(self, groupsX, groupsY, groupsZ)) {
+    if (ScarlettCommandList::TryDispatchTranslatedMesh(self, groupsX, groupsY, groupsZ, _ReturnAddress())) {
         return;
     }
     if (SUCCEEDED(self->recordingStatus)) {
@@ -2487,7 +2502,7 @@ void STDMETHODCALLTYPE VTableDispatchMeshX(
     // The translated mesh PSO path only accepts pipelines without an
     // amplification stage. Its direct dispatch uses the explicit group count.
     if (indirectArgs == 0ull &&
-        ScarlettCommandList::TryDispatchTranslatedMesh(self, groupsX, 1u, 1u)) {
+        ScarlettCommandList::TryDispatchTranslatedMesh(self, groupsX, 1u, 1u, _ReturnAddress())) {
         return;
     }
     if (SUCCEEDED(self->recordingStatus)) {
@@ -2591,7 +2606,7 @@ void STDMETHODCALLTYPE VTableExecuteIndirectX(
     }
     PrepareWorkAndMarkDirtyFast(self, kDirtyDrawOrIndirect | kDirtyTransfers);
     if (self->TryRecordTranslatedExecuteIndirect(
-            cmdSig, maxCount, argBuffer, argOffset, countBuffer, countOffset)) {
+            cmdSig, maxCount, argBuffer, argOffset, countBuffer, countOffset, _ReturnAddress())) {
         if (self->desktopGfxCache.cmdList != nullptr) {
             self->desktopGfxCache.InvalidatePso();
             self->desktopGfxCache.InvalidateHeapsAndRoot();
@@ -2661,6 +2676,7 @@ void STDMETHODCALLTYPE VTableStandardSetPipelineState(ScarlettCommandList* self,
         return;
     }
     self->desktop->SetPipelineState(native);
+    self->SetQuadSampleMask(std::nullopt);
     self->desktopGfxCache.InvalidatePso();
 }
 
@@ -2927,14 +2943,14 @@ bool IsScarlettCommandListVTable(const void* vtable) noexcept
 }
 
 bool ScarlettCommandList::TryDispatchTranslatedMesh(
-    ScarlettCommandList* self, UINT groupsX, UINT groupsY, UINT groupsZ) noexcept
+    ScarlettCommandList* self, UINT groupsX, UINT groupsY, UINT groupsZ, void* caller) noexcept
 {
     if (!self || !self->desktop || self->closed || FAILED(self->recordingStatus)) {
         return false;
     }
     PrepareWorkAndMarkDirty(self, kDirtyDrawOrIndirect | kDirtyTransfers);
     return self->TryRecordTranslatedGraphics(
-        {TranslatedGraphicsOperation::DispatchMesh, groupsX, groupsY, groupsZ});
+        {TranslatedGraphicsOperation::DispatchMesh, groupsX, groupsY, groupsZ, 0, 0u, caller});
 }
 
 std::span<const ScarlettRecordedValueWait> RecordedCmdListValueWaits(const ScarlettCommandList* list) noexcept

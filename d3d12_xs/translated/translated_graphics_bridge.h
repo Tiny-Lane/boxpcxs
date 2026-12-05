@@ -243,16 +243,23 @@ struct TranslatedGraphicsStateCache {
     D3D12_INDEX_BUFFER_VIEW boundIb{};
 
     bool omValid = false;
+    struct AttachmentViewRange {
+        UINT mip;
+        UINT plane;
+        UINT firstArraySlice;
+        UINT arraySize;
+        bool operator==(const AttachmentViewRange&) const = default;
+    };
     UINT boundRtvCount = 0u;
     std::array<D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> boundRtvHandles{};
     std::array<const ID3D12Resource*, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> boundRtvResources{};
     std::array<DXGI_FORMAT, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> boundRtvFormats{};
-    std::array<UINT, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> boundRtvMips{};
+    std::array<AttachmentViewRange, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> boundRtvRanges{};
     bool boundHasDsv = false;
     D3D12_CPU_DESCRIPTOR_HANDLE boundDsvHandle{};
     const ID3D12Resource* boundDsvResource = nullptr;
     DXGI_FORMAT boundDsvFormat = DXGI_FORMAT_UNKNOWN;
-    UINT boundDsvMip = 0u;
+    AttachmentViewRange boundDsvRange{};
     D3D12_DSV_FLAGS boundDsvFlags = D3D12_DSV_FLAG_NONE;
 
     bool viewportValid = false;

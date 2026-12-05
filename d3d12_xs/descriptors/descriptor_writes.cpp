@@ -103,7 +103,7 @@ bool ScarlettDescriptorBridge::ResolvePlacedGpuAliasTargetForSrv(
         sDesc.SampleDesc.Count > 1u || (sDesc.Flags & kRtDsUavFlags) != 0) {
         return false;
     }
-    auto* const reg = resourceRegistry_.load(std::memory_order_acquire);
+    const auto* const reg = resourceRegistry_.get();
     if (!reg) return false;
     ID3D12Resource* const selfNative = sr->NativeResourceIfMaterialized();
     if (selfNative && GpuWrittenResourceTracker::Instance().IsRangeWritten(selfNative, 0ull, UINT64_MAX)) {
@@ -280,9 +280,14 @@ HRESULT ScarlettDescriptorBridge::CreateUnorderedAccessView(ID3D12Resource* reso
     if (!resource && (!desc || counter)) {
         return E_INVALIDARG;
     }
+    const D3D12_RESOURCE_DESC resDesc = resource
+        ? (knownNativeDesc ? *knownNativeDesc : resource->GetDesc()) : D3D12_RESOURCE_DESC{};
+    const bool deferRawBufferAlignment = !counter && resDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+        (resDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
     D3D12_UNORDERED_ACCESS_VIEW_DESC reconciled{};
     ScarlettViewReconcileResult uavDiag{};
-    desc = ReconcileDesktopUavDesc(*device_.Get(), original, rawDesc, reconciled, DXGI_FORMAT_UNKNOWN, &uavDiag);
+    desc = ReconcileDesktopUavDesc(
+        *device_.Get(), original, rawDesc, reconciled, DXGI_FORMAT_UNKNOWN, &uavDiag, deferRawBufferAlignment);
     if (uavDiag.descReadFailed || (!resource && !desc)) {
         Invalidate(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);
         return E_INVALIDARG;
@@ -292,7 +297,6 @@ HRESULT ScarlettDescriptorBridge::CreateUnorderedAccessView(ID3D12Resource* reso
             D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest, resource, counter, desc);
     }
 
-    const D3D12_RESOURCE_DESC resDesc = knownNativeDesc ? *knownNativeDesc : resource->GetDesc();
     const bool needsShadow = NeedsUavShadow(resDesc, desc, uavDiag);
 
     if (!needsShadow) {

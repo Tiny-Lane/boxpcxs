@@ -1,4 +1,5 @@
 #include "d3d12_xs_internal.h"
+#include "cmdlist_telemetry.h"
 #include "gpu_pass_profiler.h"
 #include "../scarlett_present_capture.h"
 #include "translated_gfx/direct_bindless_shadow_sync.h"
@@ -144,6 +145,27 @@ void BindTranslatedOutputAndRasterStateImpl(
     const cache::TranslatedGraphicsPlan& plan,
     bool countForGbufferCapture) noexcept;
 
+bool RecordTextureUavShadowSync(
+    ScarlettCommandList& list,
+    const pc_compat::ScarlettDescriptorBridge& descriptors,
+    const pc_compat::ScarlettDescriptorBridge::UavShadowEntry& entry,
+    bool preSync,
+    bool* clobbered) noexcept
+{
+    cmdlist_core_detail::FlushPendingBarriersIfAny(&list);
+    // OM setup can change tracked attachment states between pre- and post-sync.
+    const auto states = list.textureStates.LookupStates(entry.sourceNativeResource.Get());
+    constexpr auto shadowState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    if (preSync) {
+        return descriptors.RecordUavShadowPreSync(
+            list.desktop.Get(), entry, states.uniform, shadowState, &list.transferResources,
+            clobbered, states.subresources);
+    }
+    return descriptors.RecordUavShadowPostSync(
+        list.desktop.Get(), entry, states.uniform, shadowState, &list.transferResources,
+        clobbered, states.subresources);
+}
+
 bool RecordUavShadowPreSyncEntries(
     TranslatedResolvers& state,
     const pc_compat::ScarlettDescriptorBridge::UavShadowEntry* shadows,
@@ -205,8 +227,6 @@ try
                 entry, bufferCopyBytes, state.list.slotMemoryUsedInList, true);
             srcState = plan.uploadSource ? D3D12_RESOURCE_STATE_GENERIC_READ
                                   : state.list.computeRecording.UmaPoolStateBeforeCopy(srcRes);
-        } else {
-            srcState = state.list.textureStates.Lookup(srcRes, entry.subresource);
         }
         constexpr auto graphicsSrvState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
@@ -221,9 +241,8 @@ try
             binding_common::RecordBufferShadowCopy(desktop, entry, srcState, bufferUseState, bufferCopyBytes, false);
         }
         bool clobbered = false;
-        const bool synced = isBufShadow || state.list.descriptors->RecordUavShadowPreSync(
-            desktop, entry, srcState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            &state.list.transferResources, &clobbered);
+        const bool synced = isBufShadow || RecordTextureUavShadowSync(
+            state.list, *state.list.descriptors, entry, true, &clobbered);
         if (clobbered) {
             restoreGuard.anyClobbered = true;
         }
@@ -235,7 +254,7 @@ try
             if (!entry.readOnly) {
                 state.list.NotifyIndirectClampBarrierOrWrite(shadowRes);
             }
-            state.uavShadowSynced.push_back({entry, srcState, bufferUseState, bufferCopyBytes});
+            state.uavShadowSynced.push_back({entry, bufferUseState, bufferCopyBytes});
             ++state.uavShadowSyncCount;
         }
     }
@@ -689,7 +708,8 @@ bool StageCanSampleDepthSrv(
 
 const pipeline_binding::GraphicsPipelineRegistry::TranslatedOverlay* SelectTranslatedOverlay(
     const ScarlettCommandList& list,
-    const pipeline_binding::GraphicsPipelineRegistry::Binding& binding) noexcept
+    const pipeline_binding::GraphicsPipelineRegistry::Binding& binding,
+    HRESULT& outFailure) noexcept
 {
     using Registry = pipeline_binding::GraphicsPipelineRegistry;
     const auto* overlay = binding.translatedOverlay.get();
@@ -750,18 +770,61 @@ const pipeline_binding::GraphicsPipelineRegistry::TranslatedOverlay* SelectTrans
     if (plan.sampleCount > 0u && sig.sampleCount != plan.sampleCount) {
         mismatch = true;
     }
-    if (wantRectList) {
-        if (overlay->isRectListVariant && !mismatch) {
-            return overlay;
-        }
-        return slot->ResolveRectListVariant(overlay, mismatch ? &sig : nullptr);
-    }
-    if (mismatch) {
+    const Registry::TranslatedOverlay* target = overlay;
+    if (wantRectList && (!overlay->isRectListVariant || mismatch)) {
+        target = slot->ResolveRectListVariant(overlay, mismatch ? &sig : nullptr);
+    } else if (!wantRectList && mismatch) {
         if (const auto* variant = slot->ResolveTargetVariant(overlay, sig)) {
-            return variant;
+            target = variant;
         }
     }
-    return overlay;
+
+    if (!target || !target->plan || !list.quadSampleMask) {
+        return target;
+    }
+    // Fold against the selected raster PSO's sample count. Target format
+    // sanitization can change it from the attachment's requested count.
+    const auto& targetPlan = *target->plan;
+    const UINT samples = (std::min)(targetPlan.sampleCount, 16u);
+    const UINT sampleBits = (1u << samples) - 1u;
+    const UINT64 quadMask = *list.quadSampleMask;
+    const UINT uniformMask = static_cast<UINT>(quadMask) & sampleBits;
+    for (const UINT shift : {16u, 32u, 48u}) {
+        if ((static_cast<UINT>(quadMask >> shift) & sampleBits) != uniformMask) {
+            // Native D3D12 cannot apply different sample masks to pixels of
+            // the same quad. Keep the baked mask for this draw.
+            if (pc_compat::TraceEnabled()) {
+                static std::atomic<uint64_t> s_quadMaskTrace{0};
+                if (pc_compat::ShouldSampleHotTrace(s_quadMaskTrace)) {
+                    pc_compat::Trace("[pc_compat] Scarlett quad-mask-unapplied list=%p pso=%p "
+                                     "mask=0x%016llX samples=%u",
+                                     &list, list.graphicsPipelineIdentity,
+                                     static_cast<unsigned long long>(quadMask), targetPlan.sampleCount);
+                }
+            }
+            return target;
+        }
+    }
+    if (uniformMask == (targetPlan.sampleMask & sampleBits)) {
+        return target;
+    }
+
+    // Keep the selected formats and topology, changing only native coverage.
+    sig.numRtvs = targetPlan.numRenderTargets;
+    std::copy(targetPlan.rtvFormats.begin(), targetPlan.rtvFormats.end(), sig.rtvFormats);
+    sig.dsvFormat = targetPlan.dsvFormat;
+    sig.sampleCount = targetPlan.sampleCount;
+    sig.sampleMaskOverride = uniformMask;
+    const auto* masked = target->isRectListVariant
+        ? slot->ResolveRectListVariant(overlay, &sig)
+        : slot->ResolveTargetVariant(overlay, sig);
+    if (!masked || !masked->plan || masked->plan->sampleCount != sig.sampleCount ||
+        masked->plan->sampleMask != uniformMask) {
+        // Falling back here would execute with a different, representable mask.
+        outFailure = E_FAIL;
+        return nullptr;
+    }
+    return masked;
 }
 
 void SyncBoundCrossFormatAliasTwinsForGfxDraw(
@@ -842,9 +905,8 @@ bool FinishUavShadowPostSyncForDraw(
                     }
                 }
             } else if (recorded && !entry.readOnly &&
-                       descriptors->RecordUavShadowPostSync(
-                           desktop, entry, item.sourceState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                           &resolvers.list.transferResources, &anyDepthBlitClobbered)) {
+                       RecordTextureUavShadowSync(
+                           resolvers.list, *descriptors, entry, false, &anyDepthBlitClobbered)) {
                 pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(source);
                 resolvers.list.NotifyIndirectClampBarrierOrWrite(source);
                 pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().MarkSourceWritten(source);
@@ -883,6 +945,12 @@ GfxResolveTableTlsScratch* GetGfxResolveTableTlsScratch() noexcept
     return s_scratch.get();
 }
 
+gfx::TranslatedGraphicsStateCache::AttachmentViewRange AttachmentViewRange(
+    const pc_compat::ScarlettClearView& view) noexcept
+{
+    return {view.mipSlice, view.planeSlice, view.firstArraySlice, view.arraySize};
+}
+
 bool ClearAttachmentsMatchOmCache(
     const ScarlettCommandList& list,
     const gfx::TranslatedGraphicsStateCache& cache) noexcept
@@ -900,7 +968,7 @@ bool ClearAttachmentsMatchOmCache(
         const auto& att = list.clearAttachments.color[i];
         if (att.resource.Get() != cache.boundRtvResources[i] ||
             att.format != cache.boundRtvFormats[i] ||
-            att.mipSlice != cache.boundRtvMips[i]) {
+            AttachmentViewRange(att) != cache.boundRtvRanges[i]) {
             return false;
         }
         const SIZE_T handlePtr = (att.handle.ptr != 0u)
@@ -918,7 +986,7 @@ bool ClearAttachmentsMatchOmCache(
     if (hasDsv) {
         if (dsv.resource.Get() != cache.boundDsvResource ||
             dsv.format != cache.boundDsvFormat ||
-            dsv.mipSlice != cache.boundDsvMip ||
+            AttachmentViewRange(dsv) != cache.boundDsvRange ||
             dsv.dsvFlags != cache.boundDsvFlags) {
             return false;
         }
@@ -2340,8 +2408,8 @@ void BindTranslatedOutputAndRasterStateImpl(
         rtW = cache.omRtW;
         rtH = cache.omRtH;
     } else {
-        struct AttachmentState { ID3D12Resource* resource; D3D12_RESOURCE_STATES state; };
-        std::array<AttachmentState, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 1u> desired{};
+        std::array<CommandListTextureStates::AttachmentRange,
+                   D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 2u> desired{};
         UINT desiredCount = 0u;
         auto canTransitionMeta = [](const AttachmentMetaCacheEntry& meta, D3D12_RESOURCE_STATES afterState) noexcept -> bool {
             if (meta.isUploadOrReadback) {
@@ -2355,15 +2423,18 @@ void BindTranslatedOutputAndRasterStateImpl(
             }
             return true;
         };
-        auto addUniqueBarrier = [&](ID3D12Resource* res, const AttachmentMetaCacheEntry& meta,
-                                    D3D12_RESOURCE_STATES afterState) noexcept {
-            if (!res || !canTransitionMeta(meta, afterState)) {
-                return;
+        const auto addAttachment = [&](const pc_compat::ScarlettClearView& view,
+                                       const AttachmentMetaCacheEntry& meta, UINT plane,
+                                       D3D12_RESOURCE_STATES state) noexcept {
+            if (!canTransitionMeta(meta, state)) {
+                return true;
             }
-            for (UINT j = 0u; j < desiredCount; ++j) {
-                if (desired[j].resource == res) return;
+            if (FAILED(CommandListTextureStates::AttachmentRange::FromView(
+                    view, meta.desc, plane, state, desired[desiredCount]))) {
+                return false;
             }
-            desired[desiredCount++] = {res, afterState};
+            ++desiredCount;
+            return true;
         };
 
         std::array<D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> rtvHandles{};
@@ -2429,7 +2500,10 @@ void BindTranslatedOutputAndRasterStateImpl(
                     intersectRasterExtent(meta.desc, mip);
                 }
                 activeRtvResources[i] = att.resource.Get();
-                addUniqueBarrier(att.resource.Get(), meta, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                if (!addAttachment(att, meta, att.planeSlice, D3D12_RESOURCE_STATE_RENDER_TARGET)) {
+                    list.RecordFailure("TranslatedOutput: invalid RTV range", 0u, nullptr, E_INVALIDARG);
+                    return;
+                }
             }
         }
         while (bindRtvCount > 0u && rtvHandles[bindRtvCount - 1u].ptr == 0u) {
@@ -2451,50 +2525,59 @@ void BindTranslatedOutputAndRasterStateImpl(
                 if (boundDsvHandle.ptr != 0u) {
                     const auto& meta = QueryAttachmentMetaCached(list, depthRes);
                     const auto& d = meta.desc;
-                    const bool hasStencil =
-                        (list.clearAttachments.depth.format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT ||
-                         list.clearAttachments.depth.format == DXGI_FORMAT_D24_UNORM_S8_UINT);
+                    const auto& depth = list.clearAttachments.depth;
+                    const bool hasStencil = depth.format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT ||
+                                            depth.format == DXGI_FORMAT_D24_UNORM_S8_UINT;
                     const bool depthReadOnly =
-                        ((list.clearAttachments.depth.dsvFlags & D3D12_DSV_FLAG_READ_ONLY_DEPTH) != 0) &&
-                        (!hasStencil || (list.clearAttachments.depth.dsvFlags & D3D12_DSV_FLAG_READ_ONLY_STENCIL) != 0);
-                    D3D12_RESOURCE_STATES dsvState = D3D12_RESOURCE_STATE_DEPTH_WRITE;
-                    if (depthReadOnly) {
-                        dsvState = D3D12_RESOURCE_STATE_DEPTH_READ;
+                        (depth.dsvFlags & D3D12_DSV_FLAG_READ_ONLY_DEPTH) != 0;
+                    const bool stencilReadOnly = hasStencil &&
+                        (depth.dsvFlags & D3D12_DSV_FLAG_READ_ONLY_STENCIL) != 0;
+                    D3D12_RESOURCE_STATES dsvReadState = D3D12_RESOURCE_STATE_DEPTH_READ;
+                    if (depthReadOnly || stencilReadOnly) {
                         if ((d.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0) {
                             if (plan.hasPs && StageCanSampleDepthSrv(plan.ps, plan)) {
-                                dsvState |= D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                                dsvReadState |= D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
                             }
                             if (StageCanSampleDepthSrv(plan.hasMs ? plan.ms : plan.vs, plan)) {
-                                dsvState |= D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                                dsvReadState |= D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
                             }
                         }
                     }
-                    if (canTransitionMeta(meta, dsvState)) {
+                    if (canTransitionMeta(meta, D3D12_RESOURCE_STATE_DEPTH_WRITE)) {
                         dsvPtr = &boundDsvHandle;
-                        const UINT mip = list.clearAttachments.depth.mipSlice < 32u
-                            ? list.clearAttachments.depth.mipSlice : 0u;
+                        const UINT mip = depth.mipSlice < 32u ? depth.mipSlice : 0u;
                         intersectRasterExtent(d, mip);
-                        addUniqueBarrier(depthRes, meta, dsvState);
+                        // Depth and stencil have independent DSV read-only flags.
+                        if (!addAttachment(depth, meta, 0u,
+                                depthReadOnly ? dsvReadState : D3D12_RESOURCE_STATE_DEPTH_WRITE) ||
+                            (hasStencil && !addAttachment(depth, meta, 1u,
+                                stencilReadOnly ? dsvReadState : D3D12_RESOURCE_STATE_DEPTH_WRITE))) {
+                            list.RecordFailure("TranslatedOutput: invalid DSV range", 0u, nullptr, E_INVALIDARG);
+                            return;
+                        }
                     }
                 }
             }
         }
-        std::array<ID3D12Resource*, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 1u> retainedStates{};
         uint64_t attachTargetHash = 0ull;
-        for (UINT i = 0u; i < desiredCount; ++i) {
-            retainedStates[i] = desired[i].resource;
-            uint64_t p = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(desired[i].resource));
+        const auto desiredRanges = std::span(desired).first(desiredCount);
+        for (const auto& range : desiredRanges) {
+            uint64_t p = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(range.resource));
+            p ^= uint64_t(range.firstSubresource) << 32u;
+            p ^= uint64_t(range.sliceCount) << 16u;
+            p ^= static_cast<uint32_t>(range.state);
             p = (p ^ (p >> 30u)) * 0xBF58476D1CE4E5B9ull;
             p ^= (p >> 27u);
             attachTargetHash ^= p;
         }
         list.NoteRestoredAttachmentTargets(attachTargetHash);
-        list.textureStates.Restore(*list.desktop.Get(), std::span(retainedStates).first(desiredCount));
-        for (UINT i = 0u; i < desiredCount; ++i) {
-            auto* const device = list.cachedDesktopDevice.Get();
-            const HRESULT hr = device ? list.textureStates.Ensure(
-                *list.desktop.Get(), *device, *desired[i].resource,
-                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, desired[i].state) : E_POINTER;
+        // A draw can sample an old attachment mip while writing another mip
+        // of the same texture, so retain exactly the ranges still bound.
+        list.textureStates.Restore(*list.desktop.Get(), desiredRanges);
+        auto* const device = list.cachedDesktopDevice.Get();
+        if (!desiredRanges.empty()) {
+            const HRESULT hr = device ? list.textureStates.EnsureAttachments(
+                *list.desktop.Get(), *device, desiredRanges) : E_POINTER;
             if (FAILED(hr)) {
                 list.RecordFailure("TranslatedOutput", 0u, nullptr, hr);
                 return;
@@ -2528,7 +2611,7 @@ void BindTranslatedOutputAndRasterStateImpl(
             (!hasDsv || (cache.boundDsvHandle.ptr == dsvPtr->ptr &&
                          cache.boundDsvResource == depthAtt.resource.Get() &&
                          cache.boundDsvFormat == depthAtt.format &&
-                         cache.boundDsvMip == depthAtt.mipSlice &&
+                         cache.boundDsvRange == AttachmentViewRange(depthAtt) &&
                          cache.boundDsvFlags == depthAtt.dsvFlags))) {
             needOmBind = false;
             for (UINT i = 0u; i < bindRtvCount; ++i) {
@@ -2536,7 +2619,7 @@ void BindTranslatedOutputAndRasterStateImpl(
                 if (cache.boundRtvHandles[i].ptr != rtvHandles[i].ptr ||
                     cache.boundRtvResources[i] != activeRtvResources[i] ||
                     cache.boundRtvFormats[i] != att.format ||
-                    cache.boundRtvMips[i] != att.mipSlice) {
+                    cache.boundRtvRanges[i] != AttachmentViewRange(att)) {
                     needOmBind = true;
                     break;
                 }
@@ -2551,13 +2634,14 @@ void BindTranslatedOutputAndRasterStateImpl(
                 cache.boundRtvHandles[i] = rtvHandles[i];
                 cache.boundRtvResources[i] = activeRtvResources[i];
                 cache.boundRtvFormats[i] = att.format;
-                cache.boundRtvMips[i] = att.mipSlice;
+                cache.boundRtvRanges[i] = AttachmentViewRange(att);
             }
             cache.boundHasDsv = hasDsv;
             cache.boundDsvHandle = hasDsv ? *dsvPtr : D3D12_CPU_DESCRIPTOR_HANDLE{};
             cache.boundDsvResource = hasDsv ? depthAtt.resource.Get() : nullptr;
             cache.boundDsvFormat = hasDsv ? depthAtt.format : DXGI_FORMAT_UNKNOWN;
-            cache.boundDsvMip = hasDsv ? depthAtt.mipSlice : 0u;
+            cache.boundDsvRange = hasDsv ? AttachmentViewRange(depthAtt)
+                                         : gfx::TranslatedGraphicsStateCache::AttachmentViewRange{};
             cache.boundDsvFlags = hasDsv ? depthAtt.dsvFlags : D3D12_DSV_FLAG_NONE;
             cache.omValid = omMatchesTitleSetRt;
         }
@@ -2572,29 +2656,39 @@ void BindTranslatedOutputAndRasterStateImpl(
         }
     }
 
-    if (countForGbufferCapture &&
-        pc_compat::ScarlettGbufferCapture::IsEnabled() &&
-        rtW >= 640ull && rtH >= 360u &&
-        list.clearAttachments.count >= 3u &&
-        list.clearAttachments.color[0].resource &&
-        list.clearAttachments.depth.resource) {
+    const pc_compat::ScarlettCaptureFrame captureFrame =
+        countForGbufferCapture && pc_compat::ScarlettGbufferCapture::IsEnabled() && list.activePassShared
+            ? list.activePassShared->NextCaptureFrame() : pc_compat::ScarlettCaptureFrame{};
+    const auto isBaseView = [](const pc_compat::ScarlettClearView& view) {
+        return view.mipSlice == 0u && view.planeSlice == 0u;
+    };
+    if (captureFrame.present && captureFrame.scene == pc_compat::ScarlettGbufferCapture::Target3dFrame() &&
+        pc_compat::ScarlettGbufferCapture::AcceptBinding(rtW, rtH, cache.boundRtvCount,
+            cache.boundRtvResources[0] && cache.boundRtvResources[1] && cache.boundHasDsv,
+            isBaseView(list.clearAttachments.color[0]) && isBaseView(list.clearAttachments.color[1]) &&
+            isBaseView(list.clearAttachments.depth))) {
+        pc_compat::ScarlettGbufferCapture::BeginTraceArchive(captureFrame);
+        // The cache stores attachment identities. Retain and copy the actual
+        // resource interfaces owned by the clear attachment views.
         ID3D12Resource* const rt0 = list.clearAttachments.color[0].resource.Get();
         ID3D12Resource* const rt1 = list.clearAttachments.color[1].resource.Get();
         ID3D12Resource* const dsv = list.clearAttachments.depth.resource.Get();
-        if (list.gbufferCaptureRt0 == rt0 && list.gbufferCaptureDsv == dsv) {
+        if (list.gbufferCaptureFrame == captureFrame && list.gbufferCaptureRt0.Get() == rt0 &&
+            list.gbufferCaptureRt1.Get() == rt1 && list.gbufferCaptureDsv.Get() == dsv) {
             ++list.gbufferCaptureDraws;
-            if (list.clearAttachments.count > list.gbufferCaptureRtCount) {
-                list.gbufferCaptureRtCount = list.clearAttachments.count;
+            if (cache.boundRtvCount > list.gbufferCaptureRtCount) {
+                list.gbufferCaptureRtCount = cache.boundRtvCount;
             }
-        } else if (list.gbufferCaptureDraws < 8u ||
-                   list.clearAttachments.count > list.gbufferCaptureRtCount) {
+        } else if (list.gbufferCaptureFrame != captureFrame || list.gbufferCaptureDraws < 2u ||
+                   cache.boundRtvCount > list.gbufferCaptureRtCount) {
+            list.gbufferCaptureFrame = captureFrame;
             list.gbufferCaptureRt0 = rt0;
             list.gbufferCaptureRt1 = rt1;
             list.gbufferCaptureDsv = dsv;
             list.gbufferCaptureRt0Format = list.clearAttachments.color[0].format;
             list.gbufferCaptureRt1Format = list.clearAttachments.color[1].format;
             list.gbufferCaptureDsvFormat = list.clearAttachments.depth.format;
-            list.gbufferCaptureRtCount = list.clearAttachments.count;
+            list.gbufferCaptureRtCount = cache.boundRtvCount;
             list.gbufferCaptureDraws = 1u;
         }
     }
@@ -2748,7 +2842,11 @@ DemandedGraphicsPipeline ResolveDemandedGraphicsPipeline(
     bool indirectDemand) noexcept
 {
     const auto select = [&]() noexcept -> DemandedGraphicsPipeline {
-        const auto* overlay = SelectTranslatedOverlay(list, binding);
+        HRESULT overlayFailure = S_OK;
+        const auto* overlay = SelectTranslatedOverlay(list, binding, overlayFailure);
+        if (FAILED(overlayFailure)) {
+            return {nullptr, nullptr, nullptr, false, overlayFailure};
+        }
         if (overlay && overlay->pipeline && overlay->root && overlay->plan) {
             return {overlay->pipeline.Get(), overlay->root.Get(), overlay->plan.get(),
                     overlay->isRectListVariant, S_OK};
@@ -2760,13 +2858,16 @@ DemandedGraphicsPipeline ResolveDemandedGraphicsPipeline(
         return {};
     };
 
-    if (auto ready = select(); ready.pipeline) {
+    if (auto ready = select(); ready.pipeline || FAILED(ready.failure)) {
         return ready;
     }
     // The demand waiter schedules and promotes the lazy compile. Do not
     // charge a second independent wait before starting its deadline.
     const HRESULT waitHr = WaitForDemandedGraphicsOverlay(binding, indirectDemand);
     auto target = select();
+    if (FAILED(target.failure)) {
+        return target;
+    }
     const auto& slot = binding.translatedOverlay.Slot();
     if (!target.pipeline && slot) {
         const HRESULT demandHr = FAILED(waitHr) ? waitHr : slot->DemandStatus();
@@ -3136,8 +3237,8 @@ bool PrepareTranslatedGraphicsState(
         ComPtr<ID3D12Device> shadowRefreshDevHold;
         auto shadowRefreshCtx = MakeTranslatedBufRefreshCtx(list, shadowRefreshDevHold, nullptr);
         bool emittedGlobalUavBarrier = false;
-        (void)SyncDirectBindlessReadOnlyBufferShadows(
-            &list, list.recordingGeneration, list.desktop.Get(),
+        const HRESULT directShadowHr = SyncDirectBindlessReadOnlyBufferShadows(
+            list.bindingIdentity, list.recordingGeneration, list.desktop.Get(),
             list.descriptors.get(), boundViewHeap,
             [&](const pc_compat::ScarlettDescriptorBridge::UavShadowEntry& shadow, UINT64 copyBytes) noexcept {
                 (void)binding_detail::RefreshBufferShadowSource(
@@ -3150,6 +3251,11 @@ bool PrepareTranslatedGraphicsState(
                 return RetainResource(list, res);
             },
             &emittedGlobalUavBarrier);
+        if (FAILED(directShadowHr)) {
+            list.RecordFailure("GraphicsDirectBindlessShadow", 0u, nullptr, directShadowHr);
+            if (outReason) *outReason = "skip=direct-shadow-sync";
+            return false;
+        }
         if (emittedGlobalUavBarrier && list.indirectClampScratch) {
             list.indirectClampScratch->NoteGlobalUavBarrierEmittedForGeneration(
                 list.recordingGeneration, list.indirectClampBarrierEpoch);
@@ -3271,16 +3377,14 @@ void MarkCrossFormatAliasSourcesAfterGfxDraw(
             }
         }
         if (resolvers.umaUavCount > 0u) {
-            NoteListDirectBindlessKnownBufWrites(
-                &list, list.recordingGeneration, resolvers.umaUavResources.data(), resolvers.umaUavCount);
+            NoteDirectBindlessKnownBufWrites(resolvers.umaUavResources.data(), resolvers.umaUavCount);
         }
         if (resolvers.aliasTwinWrittenSourceCount > 0u) {
-            NoteListDirectBindlessKnownBufWrites(
-                &list, list.recordingGeneration, resolvers.aliasTwinWrittenSources.data(),
+            NoteDirectBindlessKnownBufWrites(resolvers.aliasTwinWrittenSources.data(),
                 resolvers.aliasTwinWrittenSourceCount);
         }
         if (gfx::HasUnknownGraphicsBufferUavWrites(plan, resolvers.incompleteTableAccess)) {
-            NoteListDirectBindlessBufUavWrite(&list, list.recordingGeneration);
+            NoteDirectBindlessBufUavWrite();
         }
         // Do not call InvalidateUnknownWrites() for direct-bindless graphics
         // buffer UAVs: unknownWriteEpoch_ invalidates unrelated compute cleanRo
@@ -3448,7 +3552,7 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
         return skip(TraceKind::Publisher, ClassifyProviderSkipBucket(reason),
                     reason ? reason : "skip=publisher-state-unready",
                     clearAttachments.count,
-                    static_cast<UINT64>(clearAttachments.depth.format));
+                    static_cast<UINT64>(clearAttachments.depth.format), FAILED(recordingStatus));
     }
     const bool gpuRectList = !mesh && gfx::IsXboxRectListTopology(topology);
     if (!mesh && gpuRectList != rectListExpandedByGs) {
@@ -3599,7 +3703,8 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
             command.y,
             effectiveDrawZ,
             psLo,
-            static_cast<UINT8>(plan.featureMask & 0xFFu));
+            static_cast<UINT8>(plan.featureMask & 0xFFu),
+            plan.hasPs ? plan.psSha256.data() : nullptr, targetPso);
     }
     (void)FinishUavShadowPostSyncForDraw(desktop.Get(), descriptors.get(), recorded, resolvers);
     EmitMergedPostDrawBarriers(desktop.Get(), recorded, resolvers, postBarriers.data(), barrierCount);
@@ -3626,6 +3731,8 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
     }
 
     CommitTranslatedGraphicsDrawSuccess(*this, targetRoot, mesh);
+    cmdlist_telemetry::RecordQuadSampleMaskDraw(
+        *this, plan, targetPso, command.operation, false, command.caller);
     if (resolvers.recordedUmaUploads) {
         desktopGfxCache.InvalidateOmAndOverlay();
     } else if (desktopGfxCache.omValid &&
@@ -3738,7 +3845,7 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
 
 void STDMETHODCALLTYPE ScarlettCommandList::DrawIndexedInstancedX(
     ScarlettCommandList* self, UINT indexCount, UINT instanceCount,
-    UINT startIndex, INT baseVertex, UINT startInstance)
+    UINT startIndex, INT baseVertex, UINT startInstance, void* caller)
 {
     if (FAILED(self->recordingStatus)) {
         return;
@@ -3750,7 +3857,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::DrawIndexedInstancedX(
     }
     if (self->TryRecordTranslatedGraphics(
             {TranslatedGraphicsOperation::DrawIndexed, indexCount, instanceCount,
-             startIndex, baseVertex, startInstance})) {
+             startIndex, baseVertex, startInstance, caller})) {
         return;
     }
     if (SUCCEEDED(self->recordingStatus)) {
@@ -3761,7 +3868,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::DrawIndexedInstancedX(
 
 void STDMETHODCALLTYPE ScarlettCommandList::DrawInstancedX(
     ScarlettCommandList* self, UINT vertexCount, UINT instanceCount,
-    UINT startVertex, UINT startInstance)
+    UINT startVertex, UINT startInstance, void* caller)
 {
     if (FAILED(self->recordingStatus)) {
         return;
@@ -3773,7 +3880,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::DrawInstancedX(
     }
     if (self->TryRecordTranslatedGraphics(
             {TranslatedGraphicsOperation::DrawInstanced, vertexCount, instanceCount,
-             startVertex, 0, startInstance})) {
+             startVertex, 0, startInstance, caller})) {
         return;
     }
     if (SUCCEEDED(self->recordingStatus)) {

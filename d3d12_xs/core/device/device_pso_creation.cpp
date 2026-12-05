@@ -784,6 +784,7 @@ pc_compat::translated_gfx::GraphicsTargetSignature ToGfxTargetSignature(
     }
     gfxSig.dsvFormat = sig.dsvFormat;
     gfxSig.sampleCount = sig.sampleCount;
+    gfxSig.sampleMaskOverride = sig.sampleMaskOverride;
     return gfxSig;
 }
 

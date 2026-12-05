@@ -79,7 +79,6 @@ $dllDirectSources = @(
     '..\core\binding\vertex_upload.cpp',
     '..\core\binding\translated_ia.cpp',
     '..\core\d3d12_xs_cmdlist_graphics_state.cpp',
-    '..\core\binding\uma_content_hash.cpp',
     '..\core\binding\uma_root_buffer_pool.cpp',
     '..\core\binding\cmdlist_compute_opt_state.cpp',
     '..\core\binding\descriptor_table_scan.cpp',

@@ -55,6 +55,8 @@ public:
         bool exactBase = false;
         D3D12_RESOURCE_DESC scarlettDesc{};
         Microsoft::WRL::ComPtr<ID3D12Resource> proxy;
+        // The registration selected by this lookup, even when a native buffer has several title VAs.
+        UINT64 token = 0;
     };
 
     // Lightweight POD metadata snapshot returned with ZERO COM AddRef/Release.
@@ -273,6 +275,9 @@ public:
 
     // Lightweight zero-AddRef/Release metadata lookup by unwrapped native resource pointer.
     bool TryPeekByNativeMetadata(const ID3D12Resource* native, SpanMetadata& out) const noexcept;
+
+    // Checks an exact registration even when a newer alias of this native resource also exists.
+    [[nodiscard]] bool IsNativeBindingCurrent(const ID3D12Resource* native, UINT64 token) const noexcept;
 
     // Resolves the newest active registration for a live unwrapped native resource.
     bool ResolveByNative(ID3D12Resource* native, ResolvedEntry& out) noexcept;

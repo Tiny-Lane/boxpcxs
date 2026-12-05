@@ -308,24 +308,17 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsState258X(ScarlettCommand
 // Accepts four packed 16-bit coverage masks.
 void STDMETHODCALLTYPE ScarlettCommandList::SetSampleCoverageMaskX(ScarlettCommandList* self, UINT64 mask)
 {
-    const char* action = "skipped";
-    self->RecordGraphicsState("SetSampleCoverageMaskX", 0x470, _ReturnAddress(), [&](ID3D12GraphicsCommandList&) -> HRESULT {
-        // A full mask does not restrict the sample mask baked into the desktop PSO.
-        if (mask == UINT64_MAX) {
-            action = "full-coverage";
+    self->RecordGraphicsState("SetSampleCoverageMaskX", 0x470, _ReturnAddress(),
+        [self, mask](ID3D12GraphicsCommandList&) -> HRESULT {
+            // Attachments can change the pipeline's actual sample count before the draw.
+            self->SetQuadSampleMask(mask);
             return S_OK;
-        }
-        // Desktop D3D12 has a PSO-wide mask. Xbox can specify a separate
-        // mask for each pixel of a quad. Preserve the PSO's coverage until
-        // translated shaders can express the non-uniform mask.
-        action = "quad-mask-unapplied";
-        return S_FALSE;
-    }, mask);
+        }, mask);
     if (pc_compat::TraceEnabled()) {
         static std::atomic<uint64_t> s_state470Trace{0};
         if (pc_compat::ShouldSampleHotTrace(s_state470Trace, FAILED(self->recordingStatus))) {
-            pc_compat::Trace("[pc_compat] Scarlett graphics state 0x470 %s list=%p pso=%p mask=0x%016llX status=0x%08lX",
-                             action, self, self->graphicsPipelineIdentity, static_cast<unsigned long long>(mask),
+            pc_compat::Trace("[pc_compat] Scarlett graphics state 0x470 list=%p pso=%p mask=0x%016llX status=0x%08lX",
+                             self, self->graphicsPipelineIdentity, static_cast<unsigned long long>(mask),
                              static_cast<DWORD>(self->recordingStatus));
         }
     }

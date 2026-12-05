@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Inspect the bounded v2 sync diagnostic ring after a recording run.
+"""Inspect a live sync ring or a preserved GBuffer frame's sync archive.
 
 Producer association is a recording-order hint, not GPU execution order.
 Resource identities can be reused; unknown-address writes remain unknown.
@@ -13,6 +13,10 @@ HEADER = struct.Struct("<qQQQ")
 ENTRY = struct.Struct("<qQII7Q")
 INPUT, PRODUCER, PENDING, EXECUTION = 59, 60, 61, 62
 BUDGET_SAMPLE, MESH_PROBE, MESH_SAMPLE = 63, 64, 65
+NATIVE_LIST_OPERATION, CAPTURE_LIST_SUBMIT = 58, 68
+INDIRECT_MESH_PROBE, INDIRECT_MESH_SAMPLE = 69, 70
+CAPTURE_PIXEL_BINDING = 71
+CAPTURE_HIZ_BINDING = 72
 LIST_BUDGET = 1 << 27
 MAX_RECORD_COST = 1 << 26
 COUNTED, SECOND_FLAG = 0x100, 0x200
@@ -23,7 +27,7 @@ def entries(data):
     if len(data) < HEADER.size:
         raise ValueError("truncated ring header")
     tail, capacity, version, _pid = HEADER.unpack_from(data)
-    if version != 2 or not capacity or tail < 0:
+    if version not in (2, 3) or not capacity or tail < 0:
         raise ValueError("unsupported or invalid diagnostic ring")
     if capacity > (len(data) - HEADER.size) // ENTRY.size:
         raise ValueError("truncated ring")
@@ -51,7 +55,7 @@ def merge_candidate(previous, current):
     )
 
 
-def analyze(rows, resource=None):
+def analyze(rows, resource=None, legacy_mesh_events=True):
     latest = {}
     list_writers = {}
     opaque = {}
@@ -91,9 +95,14 @@ def analyze(rows, resource=None):
             # If even the final remainder holds a largest record, it could
             # not have been rejected by the cumulative cap in this recording.
             stats["gpu_limited_samples_near_budget"] += bool(limited and cost > LIST_BUDGET - MAX_RECORD_COST)
-        elif kind == MESH_PROBE:
+        elif kind == INDIRECT_MESH_PROBE or (kind == MESH_PROBE and legacy_mesh_events):
             mesh_probes[list_key] = list_writers.get(a[:3])
-        elif kind == MESH_SAMPLE:
+        elif kind == INDIRECT_MESH_SAMPLE or (kind == MESH_SAMPLE and legacy_mesh_events):
+            # A later recording may have reused the native list. Older captures
+            # can contain a retirement note without a probe for this generation.
+            if kind == INDIRECT_MESH_SAMPLE and list_key not in mesh_probes:
+                stats["gpu_mesh_samples_without_matching_probe"] += 1
+                continue
             source_x, converted_x = a[4] & MASK32, a[4] >> 32
             stats["gpu_mesh_samples"] += 1
             stats["gpu_mesh_source_zero"] += source_x == 0
@@ -115,6 +124,98 @@ def describe_writer(candidate):
     seq, a = candidate
     return (f"event={seq} list=0x{a[0]:x}/{a[1]} "
             f"hash-prefix=0x{a[3]:016x} pso=0x{a[4]:x} flags=0x{a[6]:x}")
+
+
+def recording_key(value):
+    try:
+        native, generation = value.split("/")
+        return int(native, 0), int(generation, 0)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("expected NATIVE_ADDRESS/GENERATION") from exc
+
+
+def describe_frame(rows, token, recording, limit):
+    submissions = [(seq, a) for seq, kind, a in rows
+                   if kind == CAPTURE_LIST_SUBMIT and a[1] == token
+                   and (recording is None or a[2:4] == recording)]
+    recordings = {a[2:4] for _, a in submissions}
+    print(f"title frame token {token}: {len(submissions)} submitted list entries, "
+          f"{len(recordings)} native recordings")
+    for seq, a in submissions[-limit:]:
+        queue, _, native, generation, fence, value, title_index = a
+        print(f"submit {seq}: queue=0x{queue:x} list=0x{native:x}/{generation} "
+              f"retire=0x{fence:x}/{value} title-index={title_index}")
+    # Older completion diagnostics can repeat the per-record entry at submit.
+    # The first sequence represents the operation actually being recorded.
+    operations = {}
+    pixels = {}
+    for seq, kind, a in rows:
+        if a[:2] not in recordings:
+            continue
+        if kind == NATIVE_LIST_OPERATION:
+            operations.setdefault(a[:3], (seq, a))
+        elif kind == CAPTURE_PIXEL_BINDING:
+            pixels[a[:3]] = a[3:]
+    print(f"retained recording operations: {len(operations)}")
+    for seq, a in list(operations.values())[-limit:]:
+        native, generation, index, sha, xy, z_kind_flags, detail = a
+        x, y, z = xy & MASK32, xy >> 32, z_kind_flags & MASK32
+        kind, flags = (z_kind_flags >> 32) & 0xff, (z_kind_flags >> 40) & 0xff
+        print(f"op {seq}: list=0x{native:x}/{generation} index={index} kind={kind} "
+              f"hash-prefix=0x{sha:016x} work=({x},{y},{z}) flags=0x{flags:x} detail=0x{detail:x}")
+        pixel_binding = pixels.get(a[:3])
+        if pixel_binding:
+            ps, pso, rt0, dsv = pixel_binding
+            print(f"  ps-prefix=0x{ps:016x} pso=0x{pso:x} rt0=0x{rt0:x} dsv=0x{dsv:x}")
+    return recordings
+
+
+def describe_frame_mesh_samples(rows, token, recordings, limit):
+    probes = {}
+    samples = []
+    for seq, kind, args in rows:
+        recording = args[:2]
+        if recording not in recordings:
+            continue
+        if kind == INDIRECT_MESH_PROBE:
+            probes[recording] = (seq, args)
+        elif kind == INDIRECT_MESH_SAMPLE and args[2] == token:
+            samples.append((seq, args, probes.get(recording)))
+
+    matched_count = sum(probe is not None for _, _, probe in samples)
+    print(f"retained GPU Mesh samples: {len(samples)} ({matched_count} with matching probes)")
+    for seq, args, probe in samples[-limit:]:
+        native, generation, _, fence, source_and_dest_x, y, z = args
+        source_x, dest_x = source_and_dest_x & MASK32, source_and_dest_x >> 32
+        print(f"mesh sample {seq}: list=0x{native:x}/{generation} fence={fence} "
+              f"sourceX={source_x} converted=({dest_x},{y},{z})")
+        if probe is not None:
+            probe_seq, (_, _, resource, offset, title_va, op, _) = probe
+            print(f"  mesh probe {probe_seq}: resource=0x{resource:x} offset={offset} "
+                  f"titleVA=0x{title_va:x} op={op}")
+        else:
+            print("  probe request for this recording was not retained")
+
+
+def describe_frame_hiz_bindings(rows, recordings, limit):
+    bindings = [(seq, args) for seq, kind, args in rows
+                if kind == CAPTURE_HIZ_BINDING and args[:2] in recordings]
+    if not bindings:
+        return
+    mirrored = sum(resource != 0 for _, (_, _, _, resource, _, _, _) in bindings)
+    print(f"Hi-Z table bindings: {len(bindings)} ({mirrored} with a native mirror resource)")
+    for seq, (native, generation, sha, resource, indices, mips, layers) in bindings[-limit:]:
+        heap_slot = indices & MASK32
+        root_slot, relative = (indices >> 32) & 0xff, (indices >> 40) & 0xff
+        role = "UAV" if (indices >> 48) & 1 else "SRV"
+        binding = "lease" if (indices >> 49) & 1 else "direct"
+        fmt, mip, mip_count, plane = ((mips >> shift) & 0xffff for shift in (0, 16, 32, 48))
+        array, array_count, token = layers & 0xffff, (layers >> 16) & 0xffff, layers >> 32
+        view = (f"mirror=0x{resource:x} fmt={fmt} mip={mip}+{mip_count} "
+                f"array={array}+{array_count} plane={plane}") if resource else "mirror=unknown"
+        print(f"Hi-Z {seq}: list=0x{native:x}/{generation} sha=0x{sha:016x} "
+              f"{role} root={root_slot}/{relative} heap={heap_slot} {binding} "
+              f"{view} token=0x{token:08x}")
 
 
 def self_test():
@@ -146,6 +247,15 @@ def self_test():
     assert stats["gpu_mesh_writer_0000000000000222_samples"] == 1
     assert len(inputs) == 1 and inputs[0][2][0] == 3 and inputs[0][3][0] == 4
     assert len(pending) == 1
+    # An old sample stamped under the reused list's next generation must not
+    # count as a measured X for that recording.
+    modern_rows = [
+        (1, INDIRECT_MESH_PROBE, (1, 4, 0x55, 16, 0x19000, 5, 0)),
+        (2, INDIRECT_MESH_SAMPLE, (1, 4, 8, 27, 7 | (7 << 32), 1, 1)),
+        (3, INDIRECT_MESH_SAMPLE, (1, 5, 8, 28, 7 | (7 << 32), 1, 1)),
+    ]
+    modern, _, _ = analyze(modern_rows, legacy_mesh_events=False)
+    assert modern["gpu_mesh_samples"] == modern["gpu_mesh_samples_without_matching_probe"] == 1
     print("PASS: wrapped ring, incomplete entry, writer association, counted merge exclusion and pending work")
 
 
@@ -153,6 +263,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("ring", nargs="?", type=Path)
     parser.add_argument("--resource", type=lambda s: int(s, 0))
+    parser.add_argument("--frame-token", type=lambda s: int(s, 0),
+                        help="show submitted recordings and indirect inputs for a title frame token")
+    parser.add_argument("--recording", type=recording_key,
+                        help="restrict frame output to NATIVE_ADDRESS/GENERATION")
     parser.add_argument("--limit", type=int, default=20)
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
@@ -161,10 +275,24 @@ def main():
         return
     if args.ring is None or args.limit < 1:
         parser.error("a ring path and positive --limit are required")
-    stats, consumers, pending = analyze(entries(args.ring.read_bytes()), args.resource)
+    if args.recording is not None and args.frame_token is None:
+        parser.error("--recording requires --frame-token")
+    data = args.ring.read_bytes()
+    rows = list(entries(data))
+    _, _, version, _ = HEADER.unpack_from(data)
+    modern_events = (66, 67, CAPTURE_LIST_SUBMIT, INDIRECT_MESH_PROBE, INDIRECT_MESH_SAMPLE)
+    legacy_mesh_events = version == 2 and not any(kind in modern_events for _, kind, _ in rows)
+    stats, consumers, pending = analyze(rows, args.resource, legacy_mesh_events)
     for key, value in sorted(stats.items()):
         print(f"{key}: {value}")
-    print("Recording-order candidates only; aliases, pointer reuse, missing ring entries and cross-queue ordering may change attribution.")
+    if args.frame_token is not None:
+        recordings = describe_frame(rows, args.frame_token, args.recording, args.limit)
+        describe_frame_mesh_samples(rows, args.frame_token, recordings, args.limit)
+        describe_frame_hiz_bindings(rows, recordings, args.limit)
+        consumers = [entry for entry in consumers if entry[1][:2] in recordings]
+        pending = [entry for entry in pending if entry[1][:2] in recordings]
+    print("Producer matches use recording order. Aliases, pointer reuse, producers outside "
+          "the retained window and cross-queue ordering may change attribution.")
     for seq, a, writer, unknown in consumers[-args.limit:]:
         role = "count" if a[5] & SECOND_FLAG else "args"
         print(f"input {seq}: {role} resource=0x{a[2]:x} offset={a[3]} list=0x{a[0]:x}/{a[1]} op={a[6]}")

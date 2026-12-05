@@ -372,6 +372,7 @@ bool ScarlettWriteWatchJournal::SampleMultiStripeXmem(
         tlCollectedDirty.clear();
         bool overflowed = false;
         bool countedChunk = false;
+        bool resetFailed = false;
         for (uint32_t pass = 0u; pass < kMaxDrainsPerChunk; ++pass) {
             ULONG_PTR count = kChunkPages;
             const BOOL ok = query_(
@@ -381,7 +382,10 @@ bool ScarlettWriteWatchJournal::SampleMultiStripeXmem(
                 &count,
                 TRUE);
             if (!ok) {
-                return false;
+                // Earlier resets already cleared their returned pages. Publish
+                // them under the stripe locks before the caller retries this span.
+                resetFailed = true;
+                break;
             }
             if (!countedChunk) {
                 ++ioSyscalls;
@@ -454,6 +458,9 @@ bool ScarlettWriteWatchJournal::SampleMultiStripeXmem(
             } catch (...) {
                 pageRadix.StampGlobal(radixEpoch);
             }
+        }
+        if (resetFailed) {
+            return false;
         }
         chunkStart = chunkEnd;
     }

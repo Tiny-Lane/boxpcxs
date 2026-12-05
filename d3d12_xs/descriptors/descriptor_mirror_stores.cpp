@@ -1433,7 +1433,7 @@ auto ScarlettDescriptorBridge::CommitNativeViewSlotLocked(
         stripe.views.erase(entry);
     }
     writeLiveVa(committedView
-        ? ComputeNativeViewTitleVa(*committedView, resourceRegistry_.load(std::memory_order_acquire))
+        ? ComputeNativeViewTitleVa(*committedView, resourceRegistry_.get())
         : 0ull);
     if (oldIsDirectCbv != newIsDirectCbv) {
         if (newIsDirectCbv) stripe.cbvSnapshotCount.fetch_add(1u, std::memory_order_release);
@@ -2688,6 +2688,9 @@ uint64_t ScarlettDescriptorBridge::ComputeResourceViewTitleVa(
         if (desc && desc->ViewDimension == bufDim) {
             const UINT64 elemBytes = BufferViewFirstElementBytes(
                 desc->Format, desc->Buffer.StructureByteStride, (desc->Buffer.Flags & rawFlag) != 0);
+            if (elemBytes == 0ull || desc->Buffer.FirstElement > UINT64_MAX / elemBytes) {
+                return false;
+            }
             outOff = desc->Buffer.FirstElement * elemBytes;
             return true;
         }
@@ -2710,6 +2713,26 @@ uint64_t ScarlettDescriptorBridge::ComputeResourceViewTitleVa(
     return (baseAddr != 0ull && byteOff <= UINT64_MAX - baseAddr) ? (baseAddr + byteOff) : 0ull;
 }
 
+uint64_t ScarlettDescriptorBridge::ComputeBufferRangeTitleVa(
+    ID3D12Resource* source, UINT64 byteOffset,
+    const ScarlettResourceAddressRegistry* resourceRegistry) noexcept
+{
+    const uint64_t sourceBase = ComputeResourceViewTitleVa(
+        source, false, nullptr, nullptr, resourceRegistry);
+    return sourceBase && byteOffset <= UINT64_MAX - sourceBase ? sourceBase + byteOffset : 0ull;
+}
+
+void ScarlettDescriptorBridge::SetNativeViewShadowSource(NativeView& view, const UavShadowEntry& shadow) noexcept
+{
+    if (!view.resource || view.resource.Get() != shadow.shadowResource.Get() || !shadow.sourceNativeResource) return;
+    // Retain the source and resolve its title address when the sidecar is built.
+    // A range shadow starts at zero. A full-resource shadow keeps the view offset.
+    view.viewAddressSource = shadow.sourceNativeResource;
+    if (shadow.copyByteSize != 0ull) {
+        view.viewAddressSourceOffset = shadow.srcByteOffset;
+    }
+}
+
 uint64_t ScarlettDescriptorBridge::ComputeNativeViewTitleVa(
     const NativeView& view, const ScarlettResourceAddressRegistry* resourceRegistry) noexcept
 {
@@ -2718,9 +2741,11 @@ uint64_t ScarlettDescriptorBridge::ComputeNativeViewTitleVa(
         const uint64_t cached = view.cachedTitleVa.value.load(std::memory_order_acquire);
         if (cached != 0ull) return (cached == UINT64_MAX) ? 0ull : cached;
     }
-    const uint64_t va = ComputeResourceViewTitleVa(
-        view.resource.Get(), view.unordered,
-        view.unordered ? nullptr : &view.srv, view.unordered ? &view.uav : nullptr, resourceRegistry);
+    ID3D12Resource* const source = view.viewAddressSource ? view.viewAddressSource.Get() : view.resource.Get();
+    const uint64_t va = view.viewAddressSourceOffset != UINT64_MAX
+        ? ComputeBufferRangeTitleVa(source, view.viewAddressSourceOffset, resourceRegistry)
+        : ComputeResourceViewTitleVa(source, view.unordered,
+            view.unordered ? nullptr : &view.srv, view.unordered ? &view.uav : nullptr, resourceRegistry);
     if (resourceRegistry) {
         view.cachedTitleVa.value.store(
             (va == 0ull || va == UINT64_MAX) ? UINT64_MAX : va, std::memory_order_release);
@@ -2757,16 +2782,12 @@ void ScarlettDescriptorBridge::UnregisterVisibleViewHeapsForBridge(const Scarlet
 }
 
 ID3D12Resource* ScarlettDescriptorBridge::AcquireLiveViewAddressBufferForNativeHeap(
-    ID3D12DescriptorHeap* nativeVisibleHeap,
-    const ScarlettResourceAddressRegistry* resourceRegistry) const noexcept
+    ID3D12DescriptorHeap* nativeVisibleHeap) const noexcept
 {
     if (!nativeVisibleHeap || !device_) return nullptr;
-    const ScarlettResourceAddressRegistry* effectiveRegistry = resourceRegistry;
-    if (effectiveRegistry) resourceRegistry_.store(effectiveRegistry, std::memory_order_release);
-    else effectiveRegistry = resourceRegistry_.load(std::memory_order_acquire);
     std::shared_lock lock(mutex_);
     const Heap* heap = FindVisibleViewHeap(heaps_, nativeVisibleHeap);
-    return heap ? heap->AcquireLiveViewAddressBuffer(device_.Get(), effectiveRegistry) : nullptr;
+    return heap ? heap->AcquireLiveViewAddressBuffer(device_.Get(), resourceRegistry_.get()) : nullptr;
 }
 
 Microsoft::WRL::ComPtr<ID3D12Resource> ScarlettDescriptorBridge::AcquireLiveViewAddressBufferByNativeHeap(
@@ -2781,7 +2802,7 @@ Microsoft::WRL::ComPtr<ID3D12Resource> ScarlettDescriptorBridge::AcquireLiveView
     }
     return Microsoft::WRL::ComPtr<ID3D12Resource>(it->second.heap->AcquireLiveViewAddressBuffer(
         it->second.bridge->device_.Get(),
-        it->second.bridge->resourceRegistry_.load(std::memory_order_acquire)));
+        it->second.bridge->resourceRegistry_.get()));
 }
 
 HRESULT ScarlettDescriptorBridge::AllocateReservedHeapRun(

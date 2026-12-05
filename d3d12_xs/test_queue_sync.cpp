@@ -73,8 +73,9 @@ static bool TestTextureStateAndAliasEpoch(ID3D12Device& device)
     ok &= states.HasMixedState(source.Get()) && states.Lookup(source.Get()) != copySource;
     ok &= SUCCEEDED(states.Ensure(*list.Get(), device, *source.Get(), 1, copySource));
     ok &= !states.HasMixedState(source.Get()) && states.Lookup(source.Get()) == copySource && states.Epoch() == 3;
-    ID3D12Resource* const keep[]{source.Get()};
-    states.Restore(*list.Get(), keep);
+    const States::AttachmentRange keepBothMips[]{
+        {source.Get(), 0u, 1u, 2u, copySource}, {source.Get(), 1u, 1u, 2u, copySource}};
+    states.Restore(*list.Get(), keepBothMips);
     ok &= states.Lookup(other.Get()) == common && !states.IsTracked(other.Get()) && states.Epoch() == 4;
 
     std::vector<ComPtr<ID3D12Resource>> retained;
@@ -117,9 +118,15 @@ static bool TestTextureStateAndAliasEpoch(ID3D12Device& device)
         sync() == 1 && sync() == 0;
     ok &= states.Lookup(source.Get()) == copyDest;
 
+    // Rebinding one mip must leave its copy state intact and release the other mip.
+    const States::AttachmentRange keepMipZero[]{ {source.Get(), 0u, 1u, 2u, copySource} };
+    ok &= SUCCEEDED(states.EnsureAttachments(*list.Get(), device, keepMipZero));
+    states.Restore(*list.Get(), keepMipZero);
+    ok &= states.Lookup(source.Get(), 0u) == copySource && states.Lookup(source.Get(), 1u) == common;
+
     states.RestoreResource(*list.Get(), source.Get());
     states.Restore(*list.Get());
-    ok &= states.Lookup(source.Get()) == common && !states.IsTracked(source.Get()) && states.Epoch() == 6;
+    ok &= states.Lookup(source.Get()) == common && !states.IsTracked(source.Get()) && states.Epoch() == 8;
     aliases.OnCommandListClosing(list.Get(), 1);
     aliases.OnSourceDestroyed(source.Get());
     tracker.ForgetResource(source.Get());

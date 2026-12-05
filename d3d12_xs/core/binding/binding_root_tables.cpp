@@ -99,7 +99,7 @@ bool RefreshBufferShadowSource(
     }
     // The refresher subtracts GPU-owned bytes before recording an upload.
     const auto res = RefreshUmaBufferRange(context, source, metadata.baseAddress, metadata.backingBytes,
-        shadow.srcByteOffset, (std::min)(copyBytes, metadata.backingBytes - shadow.srcByteOffset));
+        shadow.srcByteOffset, (std::min)(copyBytes, metadata.backingBytes - shadow.srcByteOffset), metadata.token);
     return res.DidSync();
 }
 
@@ -573,50 +573,40 @@ bool ResolveComputeRootGpuVa(
         return false;
     }
 
-    // 0. Fast path: 256-entry 2-way lock-free TLS range cache for UMA-backed compute scratch
-    // buffers (validated against registry->MutationEpoch() so registered buffers always win).
-    if (ctx->umaPool && ctx->desktopDevice &&
-        (paramType == D3D12_ROOT_PARAMETER_TYPE_UAV ||
-         paramType == D3D12_ROOT_PARAMETER_TYPE_SRV ||
-         paramType == D3D12_ROOT_PARAMETER_TYPE_CBV)) {
-        if (ctx->umaPool->TryFastLookupTls(
-                ctx->registry, ctx->registryEpoch, ctx->desktopDevice,
-                titleVa, paramType, 4ull, out)) {
-            return true;
-        }
+    const UINT64 registryEpoch = ctx->registry ? ctx->registry->MutationEpoch() : 0ull;
+    if (ctx->registryEpoch != registryEpoch) {
+        ctx->nativeMicroCache = {};
+        ctx->nativeMicroCount = 0u;
+        ctx->registryEpoch = registryEpoch;
     }
 
-    // 1. Check per-dispatch micro-cache for registered native buffers.
-    for (UINT mi = 0u; mi < ctx->nativeMicroCount; ++mi) {
-        const auto& m = ctx->nativeMicroCache[mi];
-        if (titleVa >= m.baseTitleVa && titleVa < m.baseTitleVa + m.validBytes) {
-            const UINT64 off = titleVa - m.baseTitleVa;
-            if (CanSatisfyComputeBufferParam(paramType, m.desc, off, m.validBytes)) {
-                if (paramType == D3D12_ROOT_PARAMETER_TYPE_UAV && m.resource) {
-                    if (ctx->registry) {
-                        UmaBufferRefreshContext refreshCtx{};
-                        FillComputeRootRefreshContext(ctx, refreshCtx);
-                        (void)RefreshRegisteredUmaBufferAtVa(
-                            refreshCtx, m.resource.Get(), titleVa, m.validBytes - off);
-                    }
-                    pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(
-                        m.resource.Get(), off, m.desc.Width);
-                }
-                out.resource = m.resource;
-                out.gpuVirtualAddress = m.baseGpuVa + off;
-                out.remainingBytes = m.validBytes - off;
-                out.desc = m.desc;
-                out.isUmaPoolBacked = false;
-                if (paramType == D3D12_ROOT_PARAMETER_TYPE_CBV) {
-                    (void)TryStageNativeRootCbv(ctx->desktopDevice, titleVa, paramType, out);
-                } else if (paramType == D3D12_ROOT_PARAMETER_TYPE_SRV && out.resource && ctx->registry) {
-                    UmaBufferRefreshContext refreshCtx{};
-                    FillComputeRootRefreshContext(ctx, refreshCtx);
-                    (void)RefreshRegisteredUmaBufferAtVa(
-                        refreshCtx, out.resource.Get(), titleVa, out.remainingBytes);
-                }
-                return true;
+    const auto bindNative = [&](ComPtr<ID3D12Resource> resource, const D3D12_RESOURCE_DESC& desc,
+                                UINT64 offset, UINT64 remainingBytes, D3D12_GPU_VIRTUAL_ADDRESS gpuVa) noexcept {
+        out.resource = std::move(resource);
+        out.desc = desc;
+        out.remainingBytes = remainingBytes;
+        out.gpuVirtualAddress = gpuVa;
+        if (paramType == D3D12_ROOT_PARAMETER_TYPE_CBV) {
+            (void)TryStageNativeRootCbv(ctx->desktopDevice, titleVa, paramType, out);
+        } else {
+            UmaBufferRefreshContext refreshCtx{};
+            FillComputeRootRefreshContext(ctx, refreshCtx);
+            (void)RefreshRegisteredUmaBufferAtVa(refreshCtx, out.resource.Get(), titleVa, remainingBytes);
+            if (paramType == D3D12_ROOT_PARAMETER_TYPE_UAV) {
+                pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(
+                    out.resource.Get(), offset, desc.Width);
             }
+        }
+        return true;
+    };
+
+    // Cache the registry's winner for this address and access type. Its backing
+    // span can overlap a different exact registration at a neighboring address.
+    const bool canUseRegistryCache = ctx->registry && (registryEpoch & 1ull) == 0ull;
+    for (UINT mi = 0u; canUseRegistryCache && mi < ctx->nativeMicroCount; ++mi) {
+        const auto& m = ctx->nativeMicroCache[mi];
+        if (m.titleVa == titleVa && m.paramType == paramType) {
+            return bindNative(m.resource, m.desc, m.resourceOffset, m.remainingBytes, m.gpuVa);
         }
     }
 
@@ -674,18 +664,24 @@ bool ResolveComputeRootGpuVa(
         return tryUmaPoolFallback();
     }
 
-    // Lock-free cross-thread BindingDecisionCache check keyed by (registry, titleVa, paramType)
-    // and validated against ctx->registryEpoch. Skips repeated TryPeekAnyMetadata + ResolveAny
-    // misses on UMA scratch addresses and skips redundant pre-filter peeks on native hits.
+    // UMA's TLS entries cover ranges. Use them through ResolveWithBounds only
+    // after this exact address has been classified as UMA for the current epoch.
+    // The root ABI fixes the minimum access size by parameter type.
     auto& optCache = BindingDecisionCache::Global();
-    const uint32_t regEpochGen = BindingDecisionCache::EpochToGeneration(ctx->registryEpoch);
+    const uint32_t regEpochGen = BindingDecisionCache::EpochToGeneration(registryEpoch);
     const uint64_t vaOptKey = MakeBindingDecisionKey(
         BindingDecisionDomain::ComputeRootVaClass,
         titleVa,
         (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ctx->registry)) << 4u) ^
             static_cast<uint64_t>(static_cast<UINT>(paramType)));
     uint32_t cachedVaDecision = 0u;
-    bool hasCachedVaDecision = optCache.TryGetWithGeneration(vaOptKey, regEpochGen, cachedVaDecision);
+    const bool hasCachedVaDecision = canUseRegistryCache &&
+        optCache.TryGetWithGeneration(vaOptKey, regEpochGen, cachedVaDecision);
+    const auto rememberVaDecision = [&](uint32_t decision) noexcept {
+        if (canUseRegistryCache && ctx->registry->MutationEpoch() == registryEpoch) {
+            optCache.Put(vaOptKey, decision, regEpochGen);
+        }
+    };
     if (hasCachedVaDecision && cachedVaDecision == kRootVaDecision_RouteToUmaPool) {
         return tryUmaPoolFallback();
     }
@@ -702,7 +698,7 @@ bool ResolveComputeRootGpuVa(
         pc_compat::ScarlettResourceAddressRegistry::SpanMetadata meta{};
         if (!ctx->registry->TryPeekAnyMetadata(titleVa, meta, D3D12_RESOURCE_DIMENSION_BUFFER) ||
             !CanSatisfyComputeBufferParam(paramType, meta.desc, meta.offset, meta.backingBytes)) {
-            optCache.Put(vaOptKey, kRootVaDecision_RouteToUmaPool, regEpochGen);
+            rememberVaDecision(kRootVaDecision_RouteToUmaPool);
             return tryUmaPoolFallback();
         }
         resolveOpts.includeProxy = !meta.hasNative;
@@ -711,7 +707,7 @@ bool ResolveComputeRootGpuVa(
     pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry resolved{};
     if (!ctx->registry->ResolveAny(titleVa, resolved, resolveOpts) ||
         !CanSatisfyComputeBufferParam(paramType, resolved.desc, resolved.offset, resolved.backingBytes)) {
-        optCache.Put(vaOptKey, kRootVaDecision_RouteToUmaPool, regEpochGen);
+        rememberVaDecision(kRootVaDecision_RouteToUmaPool);
         return tryUmaPoolFallback();
     }
     const bool usedProxy = (!resolved.native && resolved.proxy);
@@ -724,70 +720,37 @@ bool ResolveComputeRootGpuVa(
         }
     }
     if (!resolved.native || resolved.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
-        optCache.Put(vaOptKey, kRootVaDecision_RouteToUmaPool, regEpochGen);
+        rememberVaDecision(kRootVaDecision_RouteToUmaPool);
         return tryUmaPoolFallback();
     }
     if (!CanSatisfyComputeBufferParam(paramType, resolved.desc, resolved.offset, resolved.backingBytes)) {
-        optCache.Put(vaOptKey, kRootVaDecision_RouteToUmaPool, regEpochGen);
+        rememberVaDecision(kRootVaDecision_RouteToUmaPool);
         return tryUmaPoolFallback();
     }
     const D3D12_GPU_VIRTUAL_ADDRESS baseGpuVa = resolved.native->GetGPUVirtualAddress();
     if (baseGpuVa == 0ull || resolved.offset >= resolved.desc.Width) {
-        optCache.Put(vaOptKey, kRootVaDecision_RouteToUmaPool, regEpochGen);
+        rememberVaDecision(kRootVaDecision_RouteToUmaPool);
         return tryUmaPoolFallback();
     }
     const UINT64 remainingBytes = binding_common::RootBufferRemaining(
         resolved.desc, resolved.offset, resolved.backingBytes);
     if (remainingBytes == 0ull) {
-        optCache.Put(vaOptKey, kRootVaDecision_RouteToUmaPool, regEpochGen);
+        rememberVaDecision(kRootVaDecision_RouteToUmaPool);
         return tryUmaPoolFallback();
     }
     const uint32_t nativeDecision = usedProxy
         ? kRootVaDecision_NativeProxy
         : kRootVaDecision_NativeDirect;
     if (!hasCachedVaDecision || cachedVaDecision != nativeDecision) {
-        optCache.Put(vaOptKey, nativeDecision, regEpochGen);
+        rememberVaDecision(nativeDecision);
     }
-    if (ctx->nativeMicroCount < ctx->nativeMicroCache.size() && resolved.baseAddress != 0ull) {
-        bool alreadyPresent = false;
-        for (UINT mi = 0u; mi < ctx->nativeMicroCount; ++mi) {
-            if (ctx->nativeMicroCache[mi].baseTitleVa == resolved.baseAddress) {
-                alreadyPresent = true;
-                break;
-            }
-        }
-        if (!alreadyPresent) {
-            const UINT64 validSpan = (resolved.backingBytes > 0ull)
-                ? (std::min)(resolved.desc.Width, resolved.backingBytes)
-                : resolved.desc.Width;
-            ctx->nativeMicroCache[ctx->nativeMicroCount++] = ComputeRootVaResolveContext::NativeSpanMicroEntry{
-                resolved.baseAddress, validSpan, baseGpuVa, resolved.desc, resolved.native};
-        }
+    const D3D12_GPU_VIRTUAL_ADDRESS gpuVa = baseGpuVa + resolved.offset;
+    if (canUseRegistryCache && ctx->nativeMicroCount < ctx->nativeMicroCache.size() &&
+        ctx->registry->MutationEpoch() == registryEpoch) {
+        ctx->nativeMicroCache[ctx->nativeMicroCount++] = ComputeRootVaResolveContext::NativeRootMicroEntry{
+            titleVa, paramType, resolved.offset, remainingBytes, gpuVa, resolved.desc, resolved.native};
     }
-    if (paramType == D3D12_ROOT_PARAMETER_TYPE_UAV && resolved.native) {
-        if (ctx->registry) {
-            UmaBufferRefreshContext refreshCtx{};
-            FillComputeRootRefreshContext(ctx, refreshCtx);
-            (void)RefreshRegisteredUmaBufferAtVa(
-                refreshCtx, resolved.native.Get(), titleVa, remainingBytes);
-        }
-        pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(
-            resolved.native.Get(), resolved.offset, resolved.desc.Width);
-    }
-    out.resource = std::move(resolved.native);
-    out.gpuVirtualAddress = baseGpuVa + resolved.offset;
-    out.remainingBytes = remainingBytes;
-    out.desc = resolved.desc;
-    out.isUmaPoolBacked = false;
-    if (paramType == D3D12_ROOT_PARAMETER_TYPE_CBV) {
-        (void)TryStageNativeRootCbv(ctx->desktopDevice, titleVa, paramType, out);
-    } else if (paramType == D3D12_ROOT_PARAMETER_TYPE_SRV && out.resource && ctx->registry) {
-        UmaBufferRefreshContext refreshCtx{};
-        FillComputeRootRefreshContext(ctx, refreshCtx);
-        (void)RefreshRegisteredUmaBufferAtVa(
-            refreshCtx, out.resource.Get(), titleVa, out.remainingBytes);
-    }
-    return true;
+    return bindNative(std::move(resolved.native), resolved.desc, resolved.offset, remainingBytes, gpuVa);
 }
 
 void FormatComputeShaderHash32(

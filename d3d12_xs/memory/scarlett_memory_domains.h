@@ -11,6 +11,17 @@
 
 namespace pc_compat {
 
+// Both upload heap types stay in GENERIC_READ, which already permits COPY_SOURCE.
+[[nodiscard]] constexpr bool IsUploadHeapType(D3D12_HEAP_TYPE type) noexcept
+{
+    return type == D3D12_HEAP_TYPE_UPLOAD || type == D3D12_HEAP_TYPE_GPU_UPLOAD;
+}
+
+[[nodiscard]] constexpr bool IsFixedStateHeapType(D3D12_HEAP_TYPE type) noexcept
+{
+    return IsUploadHeapType(type) || type == D3D12_HEAP_TYPE_READBACK;
+}
+
 enum class MemoryDomain : uint8_t { GpuPrivate, CpuPrivate, SharedUmaBridge, Count };
 
 enum class MemoryUse : uint8_t {

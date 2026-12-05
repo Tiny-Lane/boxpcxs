@@ -1,6 +1,7 @@
 #include "d3d12_xs_internal.h"
 #include "device/device_internal.h"
 #include "../../common/runtime_context.h"
+#include "translated_gfx/translated_gfx_internal.h"
 #include "uma/uma_buffer_refresh.h"
 #include "../translated/translated_pipeline_library.h"
 #include "../translated/translated_graphics_bridge.h"
@@ -1255,6 +1256,7 @@ HRESULT CreateXboxDevice(
 
     if (normalizedParams.Version == D3D12XBOX_SCARLETT_CREATE_VERSION &&
         IsEqualIID(riid, __uuidof(ID3D12Device11))) {
+        std::shared_ptr<pc_compat::ScarlettResourceAddressRegistry> resourceRegistry;
         std::shared_ptr<pc_compat::ScarlettDescriptorBridge> descriptors;
         std::shared_ptr<pipeline_binding::GraphicsPipelineRegistry> pipelineRegistry;
         std::shared_ptr<pc_compat::scarlett_compute::ComputePipelineRegistry> computeRegistry;
@@ -1290,16 +1292,16 @@ HRESULT CreateXboxDevice(
                 desktopDevice.Reset();
                 ExitProcess(SUCCEEDED(warmHr) ? 0u : 1u);
             }
-            descriptors = std::make_shared<pc_compat::ScarlettDescriptorBridge>(desktopDevice.Get());
+            resourceRegistry = pc_compat::ScarlettResourceAddressRegistry::Create();
+            if (!resourceRegistry) {
+                return E_OUTOFMEMORY;
+            }
+            descriptors = std::make_shared<pc_compat::ScarlettDescriptorBridge>(desktopDevice.Get(), resourceRegistry);
             if (pack.IsLoaded()) {
                 descriptors->SetTranslatedHeapLayout(pack.Header().viewHeapLimit, pack.Header().rawViewsBase);
             }
             pipelineRegistry = std::make_shared<pipeline_binding::GraphicsPipelineRegistry>();
         } catch (const std::bad_alloc&) {
-            return E_OUTOFMEMORY;
-        }
-        auto resourceRegistry = pc_compat::ScarlettResourceAddressRegistry::Create();
-        if (!resourceRegistry) {
             return E_OUTOFMEMORY;
         }
         auto srvBacking = pc_compat::ScarlettSrvBackingResolver::Create(desktopDevice.Get(), resourceRegistry);
@@ -1448,10 +1450,7 @@ HRESULT CreateXboxDevice(
                 activePassShared = std::make_shared<ActivePassSharedState>();
             } catch (...) {
             }
-            try {
-                indirectClampPass = std::make_shared<pc_compat::ScarlettIndirectClampPass>(desktopDevice.Get());
-            } catch (...) {
-            }
+            indirectClampPass = translated_gfx_detail::AcquireDeviceIndirectClampPass(desktopDevice.Get());
         }
         std::shared_ptr<ResourceLifecycleState> lifecycleState;
         try {

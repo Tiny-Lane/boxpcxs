@@ -15,6 +15,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <span>
 #include <utility>
 #include <vector>
@@ -73,8 +74,11 @@ struct UmaBufferRefreshContext {
     // When true (submission-grouped Phase 7A mode), recording only tracks the referenced
     // (nativeBuffer, offset, end) span for listKey with O(1) dedup; all WriteWatch draining,
     // radix epoch checks, and staging execute once per ExecuteCommandLists submission batch
-    // inside PrepareUmaBufferPrologueUploadForLists.
+    // inside SyncDeferredUmaBuffersForLists.
     bool deferSyncToSubmit = false;
+    // A UAV-capable indirect buffer already has a GPU writer. Only refresh if
+    // XMem proves the entire upload footprint is GPU-read-only at submission.
+    bool requireGpuReadOnlyUpload = false;
 };
 
 struct UmaSubmittedListKey {
@@ -88,6 +92,7 @@ struct UmaBufferPrologueUpload {
     std::vector<Microsoft::WRL::ComPtr<IUnknown>> keepAliveRefs;
     std::vector<IUnknown*> keepAlive;
     UINT copyCount = 0u;
+    UINT64 pendingTicket = 0ull;
 };
 
 enum class UmaBufferRefreshStatus : uint8_t {
@@ -197,13 +202,15 @@ struct UmaBufferRefreshStats {
 // - DEFAULT heaps: skips GPU-written slices tracked by GpuWrittenResourceTracker, stages only
 //   dirty CPU-written slices into an upload block retained in ctx.transferResources, and records
 //   COMMON -> COPY_DEST -> CopyBufferRegion -> COMMON on ctx.cmdList.
+// Pass the registry token from the metadata lookup when deriving this range from a title view.
 [[nodiscard]] UmaBufferRefreshResult RefreshUmaBufferRange(
     const UmaBufferRefreshContext& ctx,
     ID3D12Resource* nativeBuffer,
     UINT64 titleBaseAddr,
     UINT64 backingBytes,
     UINT64 offsetBytes,
-    UINT64 rangeBytes) noexcept;
+    UINT64 rangeBytes,
+    UINT64 bindingToken = 0ull) noexcept;
 
 // Looks up nativeBuffer in ctx.resourceRegistry via ResolveByNative, maps titleVa into an offset
 // inside the buffer, and refreshes requestedBytes (or up to UmaBufferRefreshRootSrvCapBytes()
@@ -315,6 +322,10 @@ void ForgetUmaRefreshedBuffer(ID3D12Resource* nativeBuffer) noexcept;
     ID3D12Device* desktopDevice,
     D3D12_COMMAND_LIST_TYPE queueType,
     UmaBufferPrologueUpload& outUpload) noexcept;
+// Serialize wait/prepare/handoff across queue types. Resource teardown uses a separate lock.
+[[nodiscard]] std::unique_lock<std::mutex> LockUmaBufferPrologueSubmission();
+// A recording failure can retry the original snapshots; only a native handoff consumes them.
+void FinishUmaBufferPrologueUpload(UmaBufferPrologueUpload& upload, bool nativeExecuted) noexcept;
 // Submission-grouped Phase 8A pre-lock sync: performs range-scoped coalesced XMem
 // WriteWatch draining ONLY for XmemWriteWatch buffers referenced by submittedLists,
 // syncs deferred buffer references into PendingUmaBufferUploadHub (retaining each
@@ -323,13 +334,6 @@ void ForgetUmaRefreshedBuffer(ID3D12Resource* nativeBuffer) noexcept;
 void SyncDeferredUmaBuffersForLists(
     ID3D12Device* desktopDevice,
     std::span<const UmaSubmittedListKey> submittedLists) noexcept;
-// Convenience entry point combining SyncDeferredUmaBuffersForLists +
-// PrepareUmaBufferPrologueUpload (used by unit tests and single-call callers).
-[[nodiscard]] HRESULT PrepareUmaBufferPrologueUploadForLists(
-    ID3D12Device* desktopDevice,
-    D3D12_COMMAND_LIST_TYPE queueType,
-    std::span<const UmaSubmittedListKey> submittedLists,
-    UmaBufferPrologueUpload& outUpload) noexcept;
 void ForgetUmaListRefs(const void* listKey) noexcept;
 void NoteUmaBufferPrologueSubmitted(
     ID3D12Device* desktopDevice,

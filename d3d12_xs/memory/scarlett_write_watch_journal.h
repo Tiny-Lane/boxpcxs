@@ -128,6 +128,8 @@ public:
     }
 
 private:
+    friend struct ScarlettWriteWatchJournalTestAccess;
+
     static constexpr size_t kStripeBytes = 2 * 1024 * 1024;
     static constexpr size_t kStripeCount = 32;
     using SubPageEpochs = std::array<uint64_t, kPageBytes / kSubPageBytes>;

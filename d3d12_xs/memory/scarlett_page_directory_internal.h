@@ -752,6 +752,8 @@ struct ScarlettTranslatedPageDirectory::Impl {
         bool submissionInitialRefresh,
         bool* allPagesRead = nullptr,
         uint32_t* remainingRoArmBudget = nullptr);
+    // Reports first-page admission. Additional pages are lookahead, and
+    // recorded arena references are revalidated before GPU submission.
     bool MapAndRefreshWindow(
         std::unique_lock<std::mutex>& lock,
         uint64_t firstPage,

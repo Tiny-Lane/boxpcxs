@@ -436,6 +436,8 @@ HRESULT ScarlettDescriptorBridge::EnsureClearViewMaterialized(D3D12_DESCRIPTOR_H
             outView.mipSlice = entry.mip;
             outView.planeSlice = entry.plane;
             outView.dsvFlags = entry.depthFlags;
+            outView.firstArraySlice = entry.firstArraySlice;
+            outView.arraySize = entry.arraySize;
             return S_OK;
         }
         lazyHandle = entry.lazyHandle;
@@ -536,6 +538,8 @@ HRESULT ScarlettDescriptorBridge::EnsureClearViewMaterialized(D3D12_DESCRIPTOR_H
     outView.mipSlice = entry.mip;
     outView.planeSlice = entry.plane;
     outView.dsvFlags = entry.depthFlags;
+    outView.firstArraySlice = entry.firstArraySlice;
+    outView.arraySize = entry.arraySize;
     return S_OK;
 }
 
@@ -546,7 +550,8 @@ bool ScarlettDescriptorBridge::RecordUavShadowSyncImpl(
     D3D12_RESOURCE_STATES sourceCurrentState,
     D3D12_RESOURCE_STATES shadowCurrentState,
     std::vector<ComPtr<ID3D12Resource>>* outKeepAlive,
-    bool* outClobberedGraphicsAndHeaps) const noexcept
+    bool* outClobberedGraphicsAndHeaps,
+    std::span<const D3D12_RESOURCE_STATES> sourceSubresourceStates) const noexcept
 {
     if (!list || !device_ || !entry.shadowResource || !entry.sourceNativeResource) {
         return false;
@@ -667,17 +672,18 @@ bool ScarlettDescriptorBridge::RecordUavShadowSyncImpl(
         ? 1u
         : (srcDesc.DepthOrArraySize ? static_cast<UINT>(srcDesc.DepthOrArraySize) : 1u);
     const UINT srcPlanes = HasStencilPlaneFormat(srcDesc.Format) ? 2u : 1u;
-    const UINT srcTotalSubres = srcMips * srcArray * srcPlanes;
+    const UINT srcPlaneStride = srcMips * srcArray;
+    const UINT srcTotalSubres = srcPlaneStride * srcPlanes;
     const UINT shMips = shadowDesc.MipLevels ? static_cast<UINT>(shadowDesc.MipLevels) : 1u;
     const UINT shArray = (shadowDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
         ? 1u
         : (shadowDesc.DepthOrArraySize ? static_cast<UINT>(shadowDesc.DepthOrArraySize) : 1u);
     const UINT shTotalSubres = shMips * shArray;
-    if (entry.subresource >= srcTotalSubres || entry.shadowSubresource >= shTotalSubres) {
+    if (entry.subresource >= srcTotalSubres || entry.shadowSubresource >= shTotalSubres ||
+        (!sourceSubresourceStates.empty() && sourceSubresourceStates.size() < srcTotalSubres)) {
         return false;
     }
     if (entry.arraySliceCount > 1u) {
-        const UINT srcPlaneStride = srcMips * srcArray;
         const UINT srcStartSlice = (entry.subresource % srcPlaneStride) / srcMips;
         const UINT shStartSlice = entry.shadowSubresource / shMips;
         if (entry.arraySliceCount > srcArray - srcStartSlice ||
@@ -694,13 +700,17 @@ bool ScarlettDescriptorBridge::RecordUavShadowSyncImpl(
             slice.subresource = entry.subresource + i * srcMips;
             slice.shadowSubresource = entry.shadowSubresource + i * shMips;
             if (!RecordUavShadowSyncImpl(list, slice, isPreSync, sourceCurrentState,
-                    shadowCurrentState, outKeepAlive, outClobberedGraphicsAndHeaps)) {
+                    shadowCurrentState, outKeepAlive, outClobberedGraphicsAndHeaps,
+                    sourceSubresourceStates)) {
                 return false;
             }
         }
         return true;
     }
 
+    if (!sourceSubresourceStates.empty()) {
+        sourceCurrentState = sourceSubresourceStates[entry.subresource];
+    }
     if (entry.isDepthStencil) {
         constexpr D3D12_RESOURCE_STATES kDirectOnlyDepthStates =
             D3D12_RESOURCE_STATE_DEPTH_WRITE |
@@ -721,6 +731,7 @@ bool ScarlettDescriptorBridge::RecordUavShadowSyncImpl(
         } else if (entry.plane == 0u && !floatDepthFootprint) {
             if (srcDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
                 list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT ||
+                entry.subresource >= srcPlaneStride ||
                 !outClobberedGraphicsAndHeaps) {
                 ScarlettDepthPlaneBlitPass::RecordBlitFailureTelemetry();
                 return false;
@@ -736,9 +747,12 @@ bool ScarlettDescriptorBridge::RecordUavShadowSyncImpl(
                     entry.shadowViewFormat, sourceCurrentState, shadowCurrentState,
                     outKeepAlive, outClobberedGraphicsAndHeaps);
             }
+            // The internal DSV reads stencil while replacing depth.
+            const auto stencilState = sourceSubresourceStates.empty() ? sourceCurrentState
+                : sourceSubresourceStates[entry.subresource + srcPlaneStride];
             if (!blitPass->RecordBlit(
                     list, srcRes, shadowRes, entry.subresource, entry.shadowSubresource,
-                    entry.shadowViewFormat, sourceCurrentState, shadowCurrentState, outKeepAlive)) {
+                    entry.shadowViewFormat, sourceCurrentState, shadowCurrentState, outKeepAlive, stencilState)) {
                 return false;
             }
             GpuWrittenResourceTracker::Instance().MarkWritten(srcRes, 0ull, UINT64_MAX);

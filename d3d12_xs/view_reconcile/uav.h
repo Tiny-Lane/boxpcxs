@@ -124,7 +124,8 @@ inline const D3D12_UNORDERED_ACCESS_VIEW_DESC* ReconcileDesktopUavDesc(
     const D3D12_UNORDERED_ACCESS_VIEW_DESC* inDesc,
     D3D12_UNORDERED_ACCESS_VIEW_DESC& outDesc,
     DXGI_FORMAT originalScarlettFormat = DXGI_FORMAT_UNKNOWN,
-    ScarlettViewReconcileResult* outDiag = nullptr) noexcept
+    ScarlettViewReconcileResult* outDiag = nullptr,
+    bool deferRawBufferAlignment = false) noexcept
 {
     using namespace view_reconcile_detail;
 
@@ -193,8 +194,8 @@ inline const D3D12_UNORDERED_ACCESS_VIEW_DESC* ReconcileDesktopUavDesc(
             bool boundsClamped = false;
             bool strideFixed = false;
             if (isRaw) {
-                // Raw UAVs require DXGI_FORMAT_R32_TYPELESS, StructureByteStride == 0,
-                // and 16-byte aligned FirstElement (multiple of 4 dwords, D3D12 #345).
+                // Callers that can copy the exact range to an offset-zero shadow
+                // preserve the title's byte start until that shadow is prepared.
                 outDesc.Format = DXGI_FORMAT_R32_TYPELESS;
                 if (outDesc.Buffer.StructureByteStride != 0u) {
                     outDesc.Buffer.StructureByteStride = 0u;
@@ -203,7 +204,7 @@ inline const D3D12_UNORDERED_ACCESS_VIEW_DESC* ReconcileDesktopUavDesc(
                 if ((static_cast<UINT>(outDesc.Buffer.Flags) & kScarlettBufferFlagStridedTyped) != 0u) {
                     outDesc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
                 }
-                if ((outDesc.Buffer.FirstElement & 3ull) != 0ull) {
+                if (!deferRawBufferAlignment && (outDesc.Buffer.FirstElement & 3ull) != 0ull) {
                     outDesc.Buffer.FirstElement &= ~3ull;
                     boundsClamped = true;
                 }

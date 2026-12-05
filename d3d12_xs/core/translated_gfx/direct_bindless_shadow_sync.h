@@ -9,6 +9,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <new>
 #include <vector>
 
 namespace pc_compat::d3d12_internal::translated_gfx_detail {
@@ -31,11 +32,6 @@ inline DirectBindlessShadowSyncEpochs& GetDirectBindlessShadowSyncEpochs() noexc
 inline void NoteDirectBindlessKnownBufWrite() noexcept
 {
     GetDirectBindlessShadowSyncEpochs().knownBufWriteEpoch.fetch_add(1ull, std::memory_order_release);
-}
-
-inline void NoteDirectBindlessBufUavWrite() noexcept
-{
-    GetDirectBindlessShadowSyncEpochs().directBufUavWriteEpoch.fetch_add(1ull, std::memory_order_release);
 }
 
 inline void NoteDirectBindlessShadowHeapMaterialized() noexcept
@@ -61,8 +57,6 @@ namespace direct_bindless_shadow_detail {
 inline constexpr size_t kCleanSlots = 2048u;
 inline constexpr size_t kCleanMask = kCleanSlots - 1u;
 inline constexpr size_t kProbeLen = 8u;
-inline constexpr size_t kListWriteSlots = 8u;
-inline constexpr size_t kDirtyKnownSrcCap = 8u;
 inline constexpr size_t kMetaCacheSlots = 512u;
 inline constexpr size_t kMetaCacheMask = kMetaCacheSlots - 1u;
 
@@ -78,7 +72,7 @@ struct ShadowMetaCacheSlot {
 };
 
 struct CleanDirectShadowSlot {
-    const void* listKey = nullptr;
+    UINT64 listIdentity = 0ull;
     UINT64 recGen = 0ull;
     const ID3D12Resource* shadowRes = nullptr;
     const ID3D12Resource* srcRes = nullptr;
@@ -86,16 +80,6 @@ struct CleanDirectShadowSlot {
     UINT64 copyBytes = 0ull;
     uint64_t effectiveEpoch = 0ull;
     bool umaRefreshed = false;
-};
-
-struct ListWriteState {
-    const void* listKey = nullptr;
-    UINT64 recGen = 0ull;
-    uint64_t localKnownEp = 1ull;
-    uint64_t localDirUavEp = 1ull;
-    std::array<const ID3D12Resource*, kDirtyKnownSrcCap> dirtyKnownSrcs{};
-    uint8_t dirtyKnownCount = 0u;
-    bool dirtyKnownOverflow = false;
 };
 
 struct CachedReadOnlyShadow {
@@ -108,27 +92,24 @@ struct CachedReadOnlyShadow {
 };
 
 struct CachedHeapSnapshot {
-    const void* listKey = nullptr;
+    UINT64 listIdentity = 0ull;
     UINT64 recGen = 0ull;
     const ID3D12DescriptorHeap* viewHeap = nullptr;
     uint64_t rawTwinShadowEpoch = 0ull;
     uint64_t heapMaterializedEpoch = 0ull;
     uint64_t directMirrorCacheEpoch = 0ull;
     uint64_t bindlessDirectBufferEpoch = 0ull;
-    bool allRetained = true;
+    bool valid = false;
     std::vector<CachedReadOnlyShadow> shadows{};
     std::vector<size_t> uavWritableIndices{};
-    std::vector<const ID3D12Resource*> uniqueSrcResources{};
 };
 
 struct ListFastStamp {
-    const void* listKey = nullptr;
+    UINT64 listIdentity = 0ull;
     UINT64 recGen = 0ull;
     const ID3D12DescriptorHeap* viewHeap = nullptr;
     uint64_t knownBufWriteEpoch = 0ull;
     uint64_t directBufUavWriteEpoch = 0ull;
-    uint64_t localKnownEp = 0ull;
-    uint64_t localDirUavEp = 0ull;
     uint64_t rawTwinShadowEpoch = 0ull;
     uint64_t heapMaterializedEpoch = 0ull;
     uint64_t directMirrorCacheEpoch = 0ull;
@@ -137,8 +118,6 @@ struct ListFastStamp {
 
 struct DirectBindlessShadowTls {
     ListFastStamp stamp{};
-    std::array<ListWriteState, kListWriteSlots> listWrites{};
-    size_t nextListWriteVictim = 0u;
     std::array<ShadowMetaCacheSlot, kMetaCacheSlots> metaCache{};
     CachedHeapSnapshot snapshot{};
     std::array<CleanDirectShadowSlot, kCleanSlots> clean{};
@@ -197,59 +176,6 @@ inline DirectBindlessShadowTls& GetTls() noexcept
     return s_tls;
 }
 
-inline ListWriteState& GetOrCreateListWriteState(
-    DirectBindlessShadowTls& tls,
-    const void* listKey,
-    UINT64 recGen) noexcept
-{
-    size_t emptyIdx = kListWriteSlots;
-    for (size_t i = 0u; i < kListWriteSlots; ++i) {
-        auto& st = tls.listWrites[i];
-        if (st.listKey == listKey && st.recGen == recGen) {
-            return st;
-        }
-        if (emptyIdx == kListWriteSlots && st.listKey == nullptr) {
-            emptyIdx = i;
-        }
-    }
-    const size_t idx = (emptyIdx < kListWriteSlots)
-        ? emptyIdx
-        : (tls.nextListWriteVictim++ & (kListWriteSlots - 1u));
-    tls.listWrites[idx] = ListWriteState{listKey, recGen, 1ull, 1ull, {}, 0u, false};
-    return tls.listWrites[idx];
-}
-
-inline void RecordDirtyKnownSource(ListWriteState& st, const ID3D12Resource* srcRes) noexcept
-{
-    if (!srcRes || st.dirtyKnownOverflow) {
-        return;
-    }
-    for (uint8_t i = 0u; i < st.dirtyKnownCount; ++i) {
-        if (st.dirtyKnownSrcs[i] == srcRes) {
-            return;
-        }
-    }
-    if (st.dirtyKnownCount < kDirtyKnownSrcCap) {
-        st.dirtyKnownSrcs[st.dirtyKnownCount++] = srcRes;
-    } else {
-        st.dirtyKnownOverflow = true;
-    }
-}
-
-[[nodiscard]] inline bool IsDirtyKnownSource(
-    const ListWriteState& st, const ID3D12Resource* srcRes) noexcept
-{
-    if (st.dirtyKnownOverflow) {
-        return true;
-    }
-    for (uint8_t i = 0u; i < st.dirtyKnownCount; ++i) {
-        if (st.dirtyKnownSrcs[i] == srcRes) {
-            return true;
-        }
-    }
-    return false;
-}
-
 inline void HashTrackedSourceBit(
     const ID3D12Resource* res, size_t& outWord, uint64_t& outBit) noexcept
 {
@@ -290,26 +216,8 @@ inline void MarkSourceTrackedGlobally(
     return (epochs.trackedSourceMask[wordIdx].load(std::memory_order_acquire) & bit) != 0ull;
 }
 
-[[nodiscard]] inline bool SnapshotTracksSource(
-    const CachedHeapSnapshot& snap,
-    const ID3D12Resource* res) noexcept
-{
-    if (!res) {
-        return false;
-    }
-    if (snap.viewHeap == nullptr) {
-        return true;
-    }
-    for (const ID3D12Resource* tracked : snap.uniqueSrcResources) {
-        if (tracked == res) {
-            return true;
-        }
-    }
-    return false;
-}
-
 [[nodiscard]] inline size_t HashDirectShadowKey(
-    const void* listKey,
+    UINT64 listIdentity,
     UINT64 recGen,
     const ID3D12Resource* shadowRes,
     const ID3D12Resource* srcRes,
@@ -320,7 +228,7 @@ inline void MarkSourceTrackedGlobally(
     h ^= static_cast<uint64_t>(reinterpret_cast<uintptr_t>(srcRes)) * 0x9E3779B97F4A7C15ull;
     h ^= srcOffset * 0xBF58476D1CE4E5B9ull;
     h ^= copyBytes * 0x94D049BB133111EBull;
-    h ^= static_cast<uint64_t>(reinterpret_cast<uintptr_t>(listKey)) >> 4u;
+    h ^= listIdentity * 0x369DEA0F31A53F85ull;
     h ^= recGen;
     h ^= h >> 30u;
     h *= 0xBF58476D1CE4E5B9ull;
@@ -330,7 +238,7 @@ inline void MarkSourceTrackedGlobally(
 
 [[nodiscard]] inline bool QueryCleanDirectShadow(
     const DirectBindlessShadowTls& tls,
-    const void* listKey,
+    UINT64 listIdentity,
     UINT64 recGen,
     const ID3D12Resource* shadowRes,
     const ID3D12Resource* srcRes,
@@ -340,10 +248,10 @@ inline void MarkSourceTrackedGlobally(
     bool& outAlreadyUmaRefreshed) noexcept
 {
     outAlreadyUmaRefreshed = false;
-    const size_t base = HashDirectShadowKey(listKey, recGen, shadowRes, srcRes, srcOffset, copyBytes);
+    const size_t base = HashDirectShadowKey(listIdentity, recGen, shadowRes, srcRes, srcOffset, copyBytes);
     for (size_t probe = 0u; probe < kProbeLen; ++probe) {
         const auto& slot = tls.clean[(base + probe) & kCleanMask];
-        if (slot.listKey == listKey &&
+        if (slot.listIdentity == listIdentity &&
             slot.recGen == recGen &&
             slot.shadowRes == shadowRes &&
             slot.srcRes == srcRes &&
@@ -358,7 +266,7 @@ inline void MarkSourceTrackedGlobally(
 
 inline void RecordCleanDirectShadow(
     DirectBindlessShadowTls& tls,
-    const void* listKey,
+    UINT64 listIdentity,
     UINT64 recGen,
     const ID3D12Resource* shadowRes,
     const ID3D12Resource* srcRes,
@@ -367,13 +275,13 @@ inline void RecordCleanDirectShadow(
     uint64_t effectiveEpoch,
     bool umaRefreshed) noexcept
 {
-    const size_t base = HashDirectShadowKey(listKey, recGen, shadowRes, srcRes, srcOffset, copyBytes);
+    const size_t base = HashDirectShadowKey(listIdentity, recGen, shadowRes, srcRes, srcOffset, copyBytes);
     size_t reclaimIdx = base;
     bool foundReclaim = false;
     for (size_t probe = 0u; probe < kProbeLen; ++probe) {
         const size_t idx = (base + probe) & kCleanMask;
         auto& slot = tls.clean[idx];
-        if (slot.listKey == listKey &&
+        if (slot.listIdentity == listIdentity &&
             slot.recGen == recGen &&
             slot.shadowRes == shadowRes &&
             slot.srcRes == srcRes &&
@@ -383,13 +291,13 @@ inline void RecordCleanDirectShadow(
             slot.umaRefreshed = slot.umaRefreshed || umaRefreshed;
             return;
         }
-        if (!foundReclaim && (slot.shadowRes == nullptr || slot.listKey != listKey || slot.recGen != recGen)) {
+        if (!foundReclaim && (slot.shadowRes == nullptr || slot.listIdentity != listIdentity || slot.recGen != recGen)) {
             reclaimIdx = idx;
             foundReclaim = true;
         }
     }
     tls.clean[reclaimIdx] = CleanDirectShadowSlot{
-        listKey, recGen, shadowRes, srcRes, srcOffset, copyBytes, effectiveEpoch, umaRefreshed};
+        listIdentity, recGen, shadowRes, srcRes, srcOffset, copyBytes, effectiveEpoch, umaRefreshed};
 }
 
 [[nodiscard]] inline bool MergeCachedReadOnlyShadow(
@@ -410,9 +318,9 @@ inline void RecordCleanDirectShadow(
 }
 
 template <class RetainFn>
-inline void RebuildHeapShadowSnapshot(
+[[nodiscard]] inline HRESULT RebuildHeapShadowSnapshot(
     DirectBindlessShadowTls& tls,
-    const void* listKey,
+    UINT64 listIdentity,
     UINT64 recGen,
     const pc_compat::ScarlettDescriptorBridge* descriptors,
     ID3D12DescriptorHeap* viewHeap,
@@ -420,32 +328,25 @@ inline void RebuildHeapShadowSnapshot(
     uint64_t matEp,
     uint64_t directMirrorEp,
     uint64_t bindlessDirectBufEp,
-    RetainFn&& retainFn)
+    RetainFn&& retainFn) noexcept
+try
 {
+    tls.snapshot.valid = false;
     tls.snapshot.shadows.clear();
     tls.snapshot.uavWritableIndices.clear();
-    tls.snapshot.uniqueSrcResources.clear();
-    tls.snapshot.listKey = listKey;
+    tls.snapshot.listIdentity = listIdentity;
     tls.snapshot.recGen = recGen;
     tls.snapshot.viewHeap = viewHeap;
     tls.snapshot.rawTwinShadowEpoch = rawTwinEp;
     tls.snapshot.heapMaterializedEpoch = matEp;
     tls.snapshot.directMirrorCacheEpoch = directMirrorEp;
     tls.snapshot.bindlessDirectBufferEpoch = bindlessDirectBufEp;
-    tls.snapshot.allRetained = true;
-
-    tls.entries.clear();
-    const UINT count = descriptors->CollectDirectBindlessUavShadows(
-        viewHeap, tls.entries, /*buffersOnly=*/true, /*rawTwinOnly=*/false);
-    if (count == 0u) {
-        return;
-    }
+    const HRESULT collectHr = descriptors->CollectDirectBindlessReadOnlyBufferShadows(
+        viewHeap, tls.entries);
+    if (FAILED(collectHr)) return collectHr;
 
     tls.snapshot.shadows.reserve(tls.entries.size());
     for (const auto& entry : tls.entries) {
-        if (!entry.readOnly) {
-            continue;
-        }
         ID3D12Resource* const shadowRes = entry.shadowResource.Get();
         ID3D12Resource* const srcRes = entry.sourceNativeResource.Get();
         if (!shadowRes || !srcRes || shadowRes == srcRes) {
@@ -492,11 +393,11 @@ inline void RebuildHeapShadowSnapshot(
             continue;
         }
         // Retain both source and shadow onto the recording command list now so the
-        // non-owning raw pointers cached for (listKey, recGen) remain valid for
+        // non-owning raw pointers cached for (listIdentity, recGen) remain valid for
         // the lifetime of this command list with zero ComPtrs held in TLS.
         if (!retainFn(srcRes) || !retainFn(shadowRes)) {
-            tls.snapshot.allRetained = false;
-            continue;
+            tls.entries.clear();
+            return E_OUTOFMEMORY;
         }
         const size_t idx = tls.snapshot.shadows.size();
         tls.snapshot.shadows.push_back(candidate);
@@ -507,92 +408,40 @@ inline void RebuildHeapShadowSnapshot(
                 epochs.hasAnyUavWritableShadow.store(1u, std::memory_order_release);
             }
         }
-        bool seenSrc = false;
-        for (const ID3D12Resource* s : tls.snapshot.uniqueSrcResources) {
-            if (s == srcRes) {
-                seenSrc = true;
-                break;
-            }
-        }
-        if (!seenSrc) {
-            tls.snapshot.uniqueSrcResources.push_back(srcRes);
-            MarkSourceTrackedGlobally(epochs, srcRes);
-        }
+        MarkSourceTrackedGlobally(epochs, srcRes);
     }
     tls.entries.clear();
+    tls.snapshot.valid = true;
+    return S_OK;
+}
+catch (const std::bad_alloc&) {
+    tls.entries.clear();
+    return E_OUTOFMEMORY;
+}
+catch (...) {
+    tls.entries.clear();
+    return E_FAIL;
 }
 
 } // namespace direct_bindless_shadow_detail
 
-// Notifies both the recording command list and (when any written resource is
-// globally tracked as a direct-bindless buffer shadow source) concurrent or
-// downstream command lists on other threads. Writes to resources with no
-// direct-bindless read-only shadow perform only a lock-free bloom probe and
-// zero atomic writes.
-inline void NoteListDirectBindlessKnownBufWrites(
-    const void* listKey,
-    UINT64 recGen,
-    ID3D12Resource* const* writtenResources,
-    size_t count) noexcept
+// Any source in a published snapshot is already tracked globally. A write
+// before the first snapshot is covered by the initial copy of that source.
+inline void NoteDirectBindlessKnownBufWrites(
+    ID3D12Resource* const* writtenResources, size_t count) noexcept
 {
-    if (!listKey || !writtenResources || count == 0u) {
-        return;
-    }
     auto& epochs = GetDirectBindlessShadowSyncEpochs();
-    auto& tls = direct_bindless_shadow_detail::GetTls();
-    const bool snapshotMatchesList =
-        tls.snapshot.viewHeap != nullptr &&
-        tls.snapshot.listKey == listKey &&
-        tls.snapshot.recGen == recGen;
-    bool hitsGlobalShadowSource = false;
-    bool hitsLocalShadowSource = !snapshotMatchesList;
     for (size_t i = 0u; i < count; ++i) {
-        const ID3D12Resource* const res = writtenResources[i];
-        if (!res) {
-            continue;
-        }
-        if (!hitsGlobalShadowSource &&
-            direct_bindless_shadow_detail::MayTrackSourceGlobally(epochs, res)) {
-            hitsGlobalShadowSource = true;
-        }
-        if (snapshotMatchesList && !hitsLocalShadowSource &&
-            direct_bindless_shadow_detail::SnapshotTracksSource(tls.snapshot, res)) {
-            hitsLocalShadowSource = true;
-        }
-    }
-    if (hitsGlobalShadowSource) {
-        epochs.knownBufWriteEpoch.fetch_add(1ull, std::memory_order_release);
-    }
-    if (!hitsLocalShadowSource && !hitsGlobalShadowSource) {
-        return;
-    }
-    auto& st = direct_bindless_shadow_detail::GetOrCreateListWriteState(tls, listKey, recGen);
-    ++st.localKnownEp;
-    for (size_t i = 0u; i < count; ++i) {
-        const ID3D12Resource* const res = writtenResources[i];
-        if (res &&
-            (!snapshotMatchesList ||
-             direct_bindless_shadow_detail::SnapshotTracksSource(tls.snapshot, res) ||
-             direct_bindless_shadow_detail::MayTrackSourceGlobally(epochs, res))) {
-            direct_bindless_shadow_detail::RecordDirtyKnownSource(st, res);
+        if (direct_bindless_shadow_detail::MayTrackSourceGlobally(epochs, writtenResources[i])) {
+            epochs.knownBufWriteEpoch.fetch_add(1ull, std::memory_order_release);
+            return;
         }
     }
 }
 
-// Notifies both the recording command list and (when any direct-bindless
-// UAV-writable buffer shadow exists process-wide) other recording command
-// lists so cross-list unknown-target buffer UAV writes never leave downstream
-// UAV-writable shadow buffers stale.
-inline void NoteListDirectBindlessBufUavWrite(
-    const void* listKey,
-    UINT64 recGen) noexcept
+// Unknown-target writes can affect any shadow of a UAV-capable source.
+inline void NoteDirectBindlessBufUavWrite() noexcept
 {
-    if (!listKey) {
-        return;
-    }
-    auto& tls = direct_bindless_shadow_detail::GetTls();
-    auto& st = direct_bindless_shadow_detail::GetOrCreateListWriteState(tls, listKey, recGen);
-    ++st.localDirUavEp;
     auto& epochs = GetDirectBindlessShadowSyncEpochs();
     if (epochs.hasAnyUavWritableShadow.load(std::memory_order_acquire) != 0u) {
         epochs.directBufUavWriteEpoch.fetch_add(1ull, std::memory_order_release);
@@ -604,16 +453,16 @@ inline void NoteListDirectBindlessBufUavWrite(
 // before shaders with direct buffer-heap read access execute.
 // - Fast path: O(1) epoch check per (list, recordingGeneration, viewHeap).
 // - Snapshot cache: caches non-owning heap read-only buffer shadow metadata in
-//   TLS keyed on (listKey, recGen, viewHeap, rawTwinEp, matEp, directMirrorEp)
-//   after retaining all resources on the recording command list, so per-list
-//   write bumps require zero bridge/heap locks, zero COM calls, and zero TLS ComPtrs.
+//   TLS keyed on (listIdentity, recGen, viewHeap, rawTwinEp, matEp, directMirrorEp)
+//   after retaining all resources on the recording command list. Writer notifications
+//   require no bridge/heap locks, COM calls or thread-local recording state.
 // - Slow path: refreshes CPU UMA prologue at most once per (list, recGen, shadow),
 //   batches transitions into one pre-copy barrier (with one global UAV barrier
 //   when any copied source is UAV-writable) and one post-copy barrier, leaving
 //   shadows in COMMON for implicit promotion on direct and compute lists.
 template <class RefreshSourceFn, class UmaPoolStateFn, class RetainFn>
-inline UINT SyncDirectBindlessReadOnlyBufferShadows(
-    const void* listKey,
+[[nodiscard]] inline HRESULT SyncDirectBindlessReadOnlyBufferShadows(
+    UINT64 listIdentity,
     UINT64 recGen,
     ID3D12GraphicsCommandList* desktop,
     const pc_compat::ScarlettDescriptorBridge* descriptors,
@@ -627,8 +476,8 @@ try
     if (outEmittedGlobalUavBarrier) {
         *outEmittedGlobalUavBarrier = false;
     }
-    if (!listKey || !desktop || !descriptors || !viewHeap) {
-        return 0u;
+    if (!listIdentity || !desktop || !descriptors || !viewHeap) {
+        return E_INVALIDARG;
     }
 
     const auto& epochs = GetDirectBindlessShadowSyncEpochs();
@@ -640,70 +489,51 @@ try
     const uint64_t bindlessDirectBufEp = descriptors->BindlessDirectBufferEpoch(viewHeap);
 
     auto& tls = direct_bindless_shadow_detail::GetTls();
-    auto& listState = direct_bindless_shadow_detail::GetOrCreateListWriteState(tls, listKey, recGen);
-    const uint64_t localKnownEp = listState.localKnownEp;
-    const uint64_t localDirUavEp = listState.localDirUavEp;
 
-    if (tls.stamp.listKey == listKey &&
-        tls.stamp.recGen == recGen &&
-        tls.stamp.viewHeap == viewHeap &&
-        tls.stamp.knownBufWriteEpoch == knownEp &&
-        tls.stamp.directBufUavWriteEpoch == dirUavEp &&
-        tls.stamp.localKnownEp == localKnownEp &&
-        tls.stamp.localDirUavEp == localDirUavEp &&
-        tls.stamp.rawTwinShadowEpoch == rawTwinEp &&
-        tls.stamp.heapMaterializedEpoch == matEp &&
+    const bool stampMatchesHeap = tls.stamp.listIdentity == listIdentity &&
+        tls.stamp.recGen == recGen && tls.stamp.viewHeap == viewHeap &&
+        tls.stamp.rawTwinShadowEpoch == rawTwinEp && tls.stamp.heapMaterializedEpoch == matEp &&
         tls.stamp.directMirrorCacheEpoch == directMirrorEp &&
-        tls.stamp.bindlessDirectBufferEpoch == bindlessDirectBufEp) {
-        return 0u;
+        tls.stamp.bindlessDirectBufferEpoch == bindlessDirectBufEp;
+    const bool stampMatchesKnownWrites = tls.stamp.knownBufWriteEpoch == knownEp;
+    const bool stampMatchesDirectWrites = tls.stamp.directBufUavWriteEpoch == dirUavEp;
+    if (stampMatchesHeap && stampMatchesKnownWrites && stampMatchesDirectWrites) {
+        return S_OK;
     }
 
     const bool snapshotCurrent =
-        tls.snapshot.listKey == listKey &&
+        tls.snapshot.listIdentity == listIdentity &&
         tls.snapshot.recGen == recGen &&
         tls.snapshot.viewHeap == viewHeap &&
         tls.snapshot.rawTwinShadowEpoch == rawTwinEp &&
         tls.snapshot.heapMaterializedEpoch == matEp &&
         tls.snapshot.directMirrorCacheEpoch == directMirrorEp &&
         tls.snapshot.bindlessDirectBufferEpoch == bindlessDirectBufEp &&
-        tls.snapshot.allRetained;
+        tls.snapshot.valid;
     if (!snapshotCurrent) {
-        direct_bindless_shadow_detail::RebuildHeapShadowSnapshot(
-            tls, listKey, recGen, descriptors, viewHeap,
+        const HRESULT snapshotHr = direct_bindless_shadow_detail::RebuildHeapShadowSnapshot(
+            tls, listIdentity, recGen, descriptors, viewHeap,
             rawTwinEp, matEp, directMirrorEp, bindlessDirectBufEp, retainFn);
+        if (FAILED(snapshotHr)) return snapshotHr;
     }
 
+    const direct_bindless_shadow_detail::ListFastStamp currentStamp{
+        listIdentity, recGen, viewHeap, knownEp, dirUavEp,
+        rawTwinEp, matEp, directMirrorEp, bindlessDirectBufEp};
     const auto& shadows = tls.snapshot.shadows;
     if (shadows.empty()) {
-        if (tls.snapshot.allRetained) {
-            tls.stamp = direct_bindless_shadow_detail::ListFastStamp{
-                listKey, recGen, viewHeap, knownEp, dirUavEp,
-                localKnownEp, localDirUavEp, rawTwinEp, matEp, directMirrorEp, bindlessDirectBufEp};
-        }
-        return 0u;
+        tls.stamp = currentStamp;
+        return S_OK;
     }
 
-    const bool onlyDirUavChanged =
-        snapshotCurrent &&
-        tls.stamp.listKey == listKey &&
-        tls.stamp.recGen == recGen &&
-        tls.stamp.viewHeap == viewHeap &&
-        tls.stamp.knownBufWriteEpoch == knownEp &&
-        tls.stamp.localKnownEp == localKnownEp &&
-        tls.stamp.rawTwinShadowEpoch == rawTwinEp &&
-        tls.stamp.heapMaterializedEpoch == matEp &&
-        tls.stamp.directMirrorCacheEpoch == directMirrorEp &&
-        tls.stamp.bindlessDirectBufferEpoch == bindlessDirectBufEp;
+    const bool onlyDirUavChanged = snapshotCurrent && stampMatchesHeap && stampMatchesKnownWrites;
 
     if (onlyDirUavChanged && tls.snapshot.uavWritableIndices.empty()) {
-        tls.stamp.directBufUavWriteEpoch = dirUavEp;
-        tls.stamp.localDirUavEp = localDirUavEp;
-        return 0u;
+        tls.stamp = currentStamp;
+        return S_OK;
     }
 
     auto& gpuTracker = pc_compat::GpuWrittenResourceTracker::Instance();
-    const uint64_t combinedDirUavEp =
-        (dirUavEp * 0x9E3779B97F4A7C15ull) ^ (localDirUavEp * 0xBF58476D1CE4E5B9ull);
 
     tls.pendingCopies.clear();
     bool needUavBarrier = false;
@@ -713,11 +543,11 @@ try
         ID3D12Resource* const srcRes = sh.srcRes;
         const uint64_t srcWriteEp = gpuTracker.QueryWriteEpoch(srcRes);
         const uint64_t effEp = ComputeDirectBindlessShadowSourceEpoch(
-            sh.srcCanBeUavWritten, srcWriteEp, combinedDirUavEp);
+            sh.srcCanBeUavWritten, srcWriteEp, dirUavEp);
 
         bool alreadyUmaRefreshed = false;
         if (direct_bindless_shadow_detail::QueryCleanDirectShadow(
-                tls, listKey, recGen, shadowRes, srcRes, sh.srcOffset, sh.copyBytes,
+                tls, listIdentity, recGen, shadowRes, srcRes, sh.srcOffset, sh.copyBytes,
                 effEp, alreadyUmaRefreshed)) {
             return;
         }
@@ -746,62 +576,41 @@ try
             needUavBarrier = true;
         }
         tls.pendingCopies.push_back(binding_common::PendingReadOnlyBufferShadowCopy{
-            shadowRes, srcRes, sh.srcOffset, sh.copyBytes, srcState});
-        direct_bindless_shadow_detail::RecordCleanDirectShadow(
-            tls, listKey, recGen, shadowRes, srcRes, sh.srcOffset, sh.copyBytes,
-            effEp, refreshedNow);
+            shadowRes, srcRes, sh.srcOffset, sh.copyBytes, srcState, effEp, refreshedNow});
     };
-
-    const bool onlyLocalKnownChanged =
-        snapshotCurrent &&
-        tls.stamp.listKey == listKey &&
-        tls.stamp.recGen == recGen &&
-        tls.stamp.viewHeap == viewHeap &&
-        tls.stamp.knownBufWriteEpoch == knownEp &&
-        tls.stamp.directBufUavWriteEpoch == dirUavEp &&
-        tls.stamp.localDirUavEp == localDirUavEp &&
-        tls.stamp.rawTwinShadowEpoch == rawTwinEp &&
-        tls.stamp.heapMaterializedEpoch == matEp &&
-        tls.stamp.directMirrorCacheEpoch == directMirrorEp &&
-        tls.stamp.bindlessDirectBufferEpoch == bindlessDirectBufEp &&
-        !listState.dirtyKnownOverflow;
 
     if (onlyDirUavChanged) {
         for (const size_t idx : tls.snapshot.uavWritableIndices) {
             processShadow(shadows[idx]);
-        }
-    } else if (onlyLocalKnownChanged) {
-        for (const auto& sh : shadows) {
-            if (direct_bindless_shadow_detail::IsDirtyKnownSource(listState, sh.srcRes)) {
-                processShadow(sh);
-            }
         }
     } else {
         for (const auto& sh : shadows) {
             processShadow(sh);
         }
     }
-    listState.dirtyKnownCount = 0u;
-    listState.dirtyKnownOverflow = false;
-
     if (!tls.pendingCopies.empty()) {
-        binding_common::RecordBatchedReadOnlyBufferShadowCopies(
+        const HRESULT copyHr = binding_common::RecordBatchedReadOnlyBufferShadowCopies(
             desktop, tls.pendingCopies.data(), tls.pendingCopies.size(),
             needUavBarrier, tls.preBarriers, tls.postBarriers);
+        if (FAILED(copyHr)) return copyHr;
+        for (const auto& copy : tls.pendingCopies) {
+            direct_bindless_shadow_detail::RecordCleanDirectShadow(
+                tls, listIdentity, recGen, copy.shadow, copy.source, copy.srcOffset, copy.bytes,
+                copy.sourceEpoch, copy.umaRefreshed);
+        }
         if (needUavBarrier && outEmittedGlobalUavBarrier) {
             *outEmittedGlobalUavBarrier = true;
         }
     }
 
-    if (tls.snapshot.allRetained) {
-        tls.stamp = direct_bindless_shadow_detail::ListFastStamp{
-            listKey, recGen, viewHeap, knownEp, dirUavEp,
-            localKnownEp, localDirUavEp, rawTwinEp, matEp, directMirrorEp, bindlessDirectBufEp};
-    }
-    return static_cast<UINT>(tls.pendingCopies.size());
+    tls.stamp = currentStamp;
+    return S_OK;
+}
+catch (const std::bad_alloc&) {
+    return E_OUTOFMEMORY;
 }
 catch (...) {
-    return 0u;
+    return E_FAIL;
 }
 
 } // namespace pc_compat::d3d12_internal::translated_gfx_detail

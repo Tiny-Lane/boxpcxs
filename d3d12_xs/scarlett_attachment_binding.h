@@ -160,6 +160,8 @@ inline HRESULT BindScarlettAttachments(
             binding.mipSlice = view.mipSlice;
             binding.planeSlice = view.planeSlice;
             binding.dsvFlags = view.dsvFlags;
+            binding.firstArraySlice = view.firstArraySlice;
+            binding.arraySize = view.arraySize;
             device->CopyDescriptorsSimple(1, native, view.handle, type);
             return S_OK;
         }, &resolution);

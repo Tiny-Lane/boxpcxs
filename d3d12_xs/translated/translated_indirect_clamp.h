@@ -30,6 +30,7 @@ public:
     static constexpr UINT kFlagXboxDispatchX = 1u << 1;
     static constexpr UINT kFlagPreservePrefix = 1u << 2;
     static constexpr UINT kFlagXboxMeshX = 1u << 6;
+    static constexpr UINT kFlagMeshProbe = 1u << 30;
     static constexpr UINT kXboxDispatchXArgumentBytes = 4u * sizeof(UINT);
     static constexpr UINT kXboxMeshXArgumentBytes = 4u * sizeof(UINT);
     static constexpr UINT kMaxRecordsPerCall = 64u * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
@@ -43,6 +44,7 @@ public:
     static constexpr UINT kLiveBatchTableBytes =
         kLiveBatchHeaderBytes + kMaxBatchJobs * kLiveBatchJobDescBytes;
     static constexpr UINT kBudgetBytes = 2u * sizeof(UINT32);
+    static constexpr UINT kMeshProbeBytes = kBudgetBytes + 4u * sizeof(UINT32);
 
     static constexpr UINT PayloadSizeBytes(IndirectArgumentKind kind) noexcept
     {
@@ -130,12 +132,17 @@ public:
 
         ID3D12Resource* Arguments() const noexcept { return arguments_.Get(); }
         ID3D12Resource* Budget() const noexcept { return budget_.Get(); }
-        ID3D12Resource* BudgetProbe() const noexcept { return budgetProbe_.Get(); }
+        ID3D12Resource* BudgetProbe(UINT64 recordingGeneration) const noexcept
+        {
+            return budgetProbeGeneration_ == recordingGeneration ? budgetProbe_.Get() : nullptr;
+        }
+        bool HasMeshProbe() const noexcept { return hasMeshProbe_; }
         void ContinueBudgetFrom(ListScratch& previous) noexcept
         {
             budget_.Swap(previous.budget_);
             std::swap(budgetNeedsReset_, previous.budgetNeedsReset_);
             std::swap(budgetInUav_, previous.budgetInUav_);
+            std::swap(hasMeshProbe_, previous.hasMeshProbe_);
             hasGlobalUavSync_ = previous.hasGlobalUavSync_;
             dirtyUavSyncOverflow_ = previous.dirtyUavSyncOverflow_;
             syncedBarrierEpoch_ = previous.syncedBarrierEpoch_;
@@ -417,8 +424,10 @@ public:
         Microsoft::WRL::ComPtr<ID3D12Resource> arguments_;
         Microsoft::WRL::ComPtr<ID3D12Resource> budget_;
         Microsoft::WRL::ComPtr<ID3D12Resource> budgetProbe_;
+        UINT64 budgetProbeGeneration_ = 0ull;
         bool budgetNeedsReset_ = true;
         bool budgetInUav_ = false;
+        bool hasMeshProbe_ = false;
         Microsoft::WRL::ComPtr<ID3D12Resource> batchJobTable_;
         std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> retiredBatchJobTables_;
         void* batchJobTableMapped_ = nullptr;
@@ -443,19 +452,14 @@ public:
         std::unique_ptr<LiveBatchState> liveBatch_;
     };
 
-    explicit ScarlettIndirectClampPass(ID3D12Device* device) noexcept;
+    explicit ScarlettIndirectClampPass(ID3D12Device* device, bool diagnosticBudget,
+                                       bool sampleMesh = false) noexcept;
     ~ScarlettIndirectClampPass() noexcept = default;
     ScarlettIndirectClampPass(const ScarlettIndirectClampPass&) = delete;
     ScarlettIndirectClampPass& operator=(const ScarlettIndirectClampPass&) = delete;
 
     ID3D12Resource* DummyResource() const noexcept { return dummy_.Get(); }
 
-    void SetDiagnosticBudgetEnabled(bool enabled) noexcept
-    {
-        if (!batchPipelineReady_.load(std::memory_order_acquire)) {
-            diagnosticBudgetEnabled_ = enabled;
-        }
-    }
     [[nodiscard]] bool DiagnosticBudgetEnabled() const noexcept { return diagnosticBudgetEnabled_; }
 
     HRESULT AcquireListScratch(UINT minCapacityBytes, ListScratch& scratch) noexcept;
@@ -528,7 +532,8 @@ private:
     Microsoft::WRL::ComPtr<ID3D12PipelineState> batchPipeline_;
     Microsoft::WRL::ComPtr<ID3D12Resource> dummy_;
     UINT64 dummyGpuVa_ = 0ull;
-    bool diagnosticBudgetEnabled_ = true;
+    const bool diagnosticBudgetEnabled_;
+    const bool meshProbeEnabled_;
     std::atomic<bool> batchPipelineReady_{false};
     std::mutex batchPipelineMutex_;
     std::mutex poolMutex_;

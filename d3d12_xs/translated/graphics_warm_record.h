@@ -2,7 +2,6 @@
 #include "translated_graphics_bridge.h"
 #include "../scarlett_sha256.h"
 #include <span>
-#include <type_traits>
 #include <cstring>
 
 namespace pc_compat::translated_gfx::warm {
@@ -70,9 +69,8 @@ inline bool Encode(const Record& record, std::vector<uint8_t>& bytes)
         (record.mesh && (!record.elements.empty() || record.rect)) ||
         d.NumRenderTargets > 8 || !d.SampleDesc.Count) return false;
     const auto field = [&](const auto& v) {
-        static_assert(std::is_trivially_copyable_v<std::remove_cvref_t<decltype(v)>>);
-        const auto* p = reinterpret_cast<const uint8_t*>(&v);
-        bytes.insert(bytes.end(), p, p + sizeof(v));
+        const auto canonical = translated_shader_cache::detail::CanonicalGraphicsFixedStateBytes(v);
+        bytes.insert(bytes.end(), canonical.begin(), canonical.end());
         return true;
     };
     const uint32_t flags = uint32_t(record.mesh) | (uint32_t(record.hasPixel) << 1) |

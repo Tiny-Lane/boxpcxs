@@ -8,6 +8,7 @@
 #include "../hwrt/scarlett_hwrt.h"
 #include "../memory/scarlett_texture_readback.h"
 #include "../memory/scarlett_translated_page_directory.h"
+#include "../translated/graphics_warm_record.h"
 #include "../translated/translated_depth_plane_blit.h"
 #include "../translated/translated_graphics_bridge.h"
 #include "../translated/translated_root_signature_cache.h"
@@ -21,7 +22,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -65,6 +68,126 @@ bool IsTraceListIdentityEnabledFast() noexcept
 } // namespace cmdlist_telemetry
 
 namespace {
+
+struct QuadMaskAuditConfig {
+    bool enabled = false;
+    uintptr_t callerRva = 0u;
+};
+
+const QuadMaskAuditConfig& GetQuadMaskAuditConfig() noexcept
+{
+    static const auto config = []() noexcept -> QuadMaskAuditConfig {
+        wchar_t value[11]{};
+        const DWORD len = GetEnvironmentVariableW(L"PC_COMPAT_D3D12_QUAD_MASK_AUDIT", value, ARRAYSIZE(value));
+        if (len == 1u && value[0] == L'1') return {true};
+        if (len < 3u || len >= ARRAYSIZE(value) || value[0] != L'0' ||
+            (value[1] != L'x' && value[1] != L'X')) return {};
+        wchar_t* end = nullptr;
+        const auto rva = std::wcstoul(value + 2, &end, 16);
+        return rva && end == value + len ? QuadMaskAuditConfig{true, rva} : QuadMaskAuditConfig{};
+    }();
+    return config;
+}
+
+struct QuadMaskDrawKey {
+    uintptr_t callerRva = 0u;
+    const void* titlePso = nullptr;
+    ID3D12PipelineState* nativePso = nullptr;
+    UINT64 mask = 0u;
+    TranslatedGraphicsOperation operation{};
+    bool indirect = false;
+    bool operator==(const QuadMaskDrawKey&) const noexcept = default;
+};
+
+struct QuadMaskDrawSample {
+    QuadMaskDrawKey key;
+    UINT64 frame = 0u;
+    UINT64 list = 0u;
+    UINT64 generation = 0u;
+    UINT scene3dFrame = 0u;
+    UINT samples = 0u;
+    UINT bakedMask = 0u;
+    UINT rtvCount = 0u;
+    DXGI_FORMAT dsv = DXGI_FORMAT_UNKNOWN;
+    std::array<DXGI_FORMAT, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> rtvs{};
+    std::array<UINT, 4> fields{};
+    bool hasPs = false;
+    bool psOperationsKnown = false;
+    bool psWritesUav = false;
+    translated_gfx::warm::Sha primary{}, pixel{};
+};
+
+struct QuadMaskAuditTotals {
+    std::atomic<UINT64> recorded{0u};
+    std::atomic<UINT64> overrides{0u};
+    std::atomic<UINT64> mixed{0u};
+};
+
+std::array<QuadMaskAuditTotals, 2> g_quadMaskTotals{};
+SrwLock g_quadMaskLock;
+std::array<QuadMaskDrawSample, 32> g_quadMaskSamples{};
+std::atomic<size_t> g_quadMaskSampleCount{0u};
+
+const char* QuadMaskOperationName(TranslatedGraphicsOperation operation) noexcept
+{
+    switch (operation) {
+    case TranslatedGraphicsOperation::DrawIndexed: return "draw_indexed";
+    case TranslatedGraphicsOperation::DrawInstanced: return "draw_instanced";
+    case TranslatedGraphicsOperation::DispatchMesh: return "dispatch_mesh";
+    }
+    return "unknown";
+}
+
+template<class Append>
+void AppendQuadMaskAudit(char (&line)[1024], Append&& appendFmt)
+{
+    const auto& config = GetQuadMaskAuditConfig();
+    if (!config.enabled) return;
+
+    decltype(g_quadMaskSamples) snapshot;
+    size_t count = 0u;
+    {
+        SrwSharedGuard lock(g_quadMaskLock);
+        count = g_quadMaskSampleCount.load(std::memory_order_relaxed);
+        std::copy_n(g_quadMaskSamples.begin(), count, snapshot.begin());
+    }
+    const auto load = [](const std::atomic<UINT64>& value) {
+        return static_cast<unsigned long long>(value.load(std::memory_order_relaxed));
+    };
+    const auto& direct = g_quadMaskTotals[0];
+    const auto& indirect = g_quadMaskTotals[1];
+    appendFmt(std::snprintf(line, sizeof(line),
+        "[pc_compat][quad_mask_audit] caller_filter=0x%llX "
+        "direct(recorded=%llu overrides=%llu mixed=%llu) "
+        "indirect_batches(recorded=%llu overrides=%llu mixed=%llu) distinct_samples=%zu\n",
+        static_cast<unsigned long long>(config.callerRva),
+        load(direct.recorded), load(direct.overrides), load(direct.mixed),
+        load(indirect.recorded), load(indirect.overrides), load(indirect.mixed), count));
+    for (size_t i = 0u; i < count; ++i) {
+        const auto& sample = snapshot[i];
+        const auto& key = sample.key;
+        const auto primary = translated_gfx::warm::Hex(sample.primary);
+        const auto pixel = sample.hasPs ? translated_gfx::warm::Hex(sample.pixel) : "-";
+        appendFmt(std::snprintf(line, sizeof(line),
+            "[pc_compat][quad_mask_draw] path=%s_%s callerRva=0x%llX frame=%llu scene3d_frame=%u "
+            "list=%llu generation=%llu titlePso=%p nativePso=%p mask=0x%016llX fields=%04X,%04X,%04X,%04X "
+            "samples=%u bakedMask=0x%08X numRtvs=%u rtvFormats=%u,%u,%u,%u,%u,%u,%u,%u dsvFormat=%u "
+            "hasPs=%u psOpsKnown=%u psWritesUav=%u primarySha=%s psSha=%s\n",
+            key.indirect ? "indirect" : "direct", QuadMaskOperationName(key.operation),
+            static_cast<unsigned long long>(key.callerRva), static_cast<unsigned long long>(sample.frame),
+            sample.scene3dFrame, static_cast<unsigned long long>(sample.list),
+            static_cast<unsigned long long>(sample.generation), key.titlePso,
+            static_cast<void*>(key.nativePso), static_cast<unsigned long long>(key.mask),
+            sample.fields[0], sample.fields[1], sample.fields[2], sample.fields[3], sample.samples,
+            sample.bakedMask, sample.rtvCount, static_cast<UINT>(sample.rtvs[0]),
+            static_cast<UINT>(sample.rtvs[1]), static_cast<UINT>(sample.rtvs[2]),
+            static_cast<UINT>(sample.rtvs[3]), static_cast<UINT>(sample.rtvs[4]),
+            static_cast<UINT>(sample.rtvs[5]), static_cast<UINT>(sample.rtvs[6]),
+            static_cast<UINT>(sample.rtvs[7]), static_cast<UINT>(sample.dsv),
+            sample.hasPs ? 1u : 0u, sample.psOperationsKnown ? 1u : 0u,
+            sample.psWritesUav ? 1u : 0u, primary.c_str(), pixel.c_str()));
+    }
+}
 
 SRWLOCK g_telemetryDescriptorBridgeLock = SRWLOCK_INIT;
 std::weak_ptr<pc_compat::ScarlettDescriptorBridge> g_telemetryDescriptorBridge{};
@@ -697,6 +820,8 @@ private:
                 isExit ? "exit" : "periodic", pc_compat::TraceEnabled() ? 1u : 0u,
                 IsPhaseProfileEnabledFast() ? 1u : 0u,
                 directPresent ? "present_x" : "close_frame_counter", ull(flushes)));
+
+            AppendQuadMaskAudit(line, appendFmt);
 
             appendFmt(std::snprintf(
                 line, sizeof(line),
@@ -1402,6 +1527,75 @@ namespace cmdlist_telemetry {
 bool ShouldEmitHotDebugTrace() noexcept
 {
     return pc_compat::TraceEnabled() && !TelemetryFileEnabled();
+}
+
+void RecordQuadSampleMaskDraw(const ScarlettCommandList& list,
+    const translated_shader_cache::TranslatedGraphicsPlan& plan,
+    ID3D12PipelineState* pipeline, TranslatedGraphicsOperation operation, bool indirect,
+    void* caller) noexcept
+{
+    const auto& config = GetQuadMaskAuditConfig();
+    if (!config.enabled || !caller) return;
+    const auto image = runtime_context::TitleImageRange();
+    const auto address = reinterpret_cast<uintptr_t>(caller);
+    if (!image.Contains(address)) return;
+    const auto callerRva = address - image.base;
+    if (config.callerRva && config.callerRva != callerRva) return;
+
+    auto& totals = g_quadMaskTotals[indirect ? 1u : 0u];
+    totals.recorded.fetch_add(1u, std::memory_order_relaxed);
+    if (!list.quadSampleMask) return;
+    totals.overrides.fetch_add(1u, std::memory_order_relaxed);
+
+    const UINT64 mask = *list.quadSampleMask;
+    const UINT activeSamples = (1u << (std::min)(plan.sampleCount, 16u)) - 1u;
+    std::array<UINT, 4> fields{};
+    for (UINT i = 0u; i < fields.size(); ++i) {
+        fields[i] = static_cast<UINT>(mask >> (16u * i)) & 0xffffu;
+    }
+    const UINT first = fields[0] & activeSamples;
+    if (std::all_of(fields.begin() + 1, fields.end(), [first, activeSamples](UINT field) {
+            return (field & activeSamples) == first;
+        })) return;
+    totals.mixed.fetch_add(1u, std::memory_order_relaxed);
+
+    const QuadMaskDrawKey key{callerRva, list.graphicsPipelineIdentity, pipeline, mask, operation, indirect};
+    thread_local QuadMaskDrawKey lastSample{};
+    if (lastSample == key ||
+        g_quadMaskSampleCount.load(std::memory_order_relaxed) >= g_quadMaskSamples.size()) return;
+
+    // Recording workers never wait for telemetry. Keep one row per distinct
+    // draw state and repeat the search on the next draw if the lock is busy.
+    const std::unique_lock lock(g_quadMaskLock, std::try_to_lock);
+    if (!lock.owns_lock()) return;
+    const size_t count = g_quadMaskSampleCount.load(std::memory_order_relaxed);
+    if (count >= g_quadMaskSamples.size()) return;
+    const auto end = g_quadMaskSamples.begin() + count;
+    const bool alreadySampled = std::any_of(g_quadMaskSamples.begin(), end,
+        [&](const QuadMaskDrawSample& sample) { return sample.key == key; });
+    lastSample = key;
+    if (alreadySampled) return;
+
+    auto& sample = g_quadMaskSamples[count];
+    sample.key = key;
+    if (list.activePassShared) {
+        sample.frame = list.activePassShared->frameIndex.load(std::memory_order_relaxed);
+        sample.scene3dFrame = list.activePassShared->scene3dFramesPresented.load(std::memory_order_relaxed);
+    }
+    sample.list = list.bindingIdentity;
+    sample.generation = list.recordingGeneration;
+    sample.samples = plan.sampleCount;
+    sample.bakedMask = plan.sampleMask;
+    sample.rtvCount = plan.numRenderTargets;
+    sample.dsv = plan.dsvFormat;
+    sample.rtvs = plan.rtvFormats;
+    sample.fields = fields;
+    sample.hasPs = plan.hasPs;
+    sample.psOperationsKnown = plan.ps.psv0.dxilOpsParsed;
+    sample.psWritesUav = plan.ps.psv0.hasBufferUavWriteOp || plan.ps.psv0.hasTextureUavWriteOp;
+    sample.primary = plan.primarySha256;
+    sample.pixel = plan.psSha256;
+    g_quadMaskSampleCount.store(count + 1u, std::memory_order_relaxed);
 }
 
 void IncRecordingFailures(UINT slot, HRESULT hr) noexcept

@@ -17,6 +17,7 @@
 #include "scarlett_srv_backing.h"
 #include "translated/compute_resource_access.h"
 #include "translated/translated_depth_plane_blit.h"
+#include "translated/translated_runtime_helpers.h"
 #include "uma_upload/uma_upload_memory.h"
 #if defined(_M_X64) || defined(__x86_64__)
 #include <nmmintrin.h>
@@ -34,6 +35,17 @@
 
 using pc_compat::d3d12_internal::cmdlist_binding_detail::OptComputeListState;
 using pc_compat::ScarlettWriteWatchJournal;
+
+static HRESULT PrepareTestUmaPrologueForLists(
+    ID3D12Device* device,
+    D3D12_COMMAND_LIST_TYPE queueType,
+    std::span<const pc_compat::d3d12_internal::UmaSubmittedListKey> submittedLists,
+    pc_compat::d3d12_internal::UmaBufferPrologueUpload& outUpload) noexcept
+{
+    using namespace pc_compat::d3d12_internal;
+    SyncDeferredUmaBuffersForLists(device, submittedLists);
+    return PrepareUmaBufferPrologueUpload(device, queueType, outUpload);
+}
 
 namespace pc_compat::d3d12_internal::cmdlist3d::uma_internal {
 UINT64 TrimIdleCmdListStagingPools(UINT64 targetUploadBytes, UINT64 targetReadbackBytes) noexcept;
@@ -954,7 +966,8 @@ static int TestGfxSharedTableScan()
     return failed ? 1 : 0;
 }
 
-static bool CompileHlslComputeShader(const char* src, const char* name, std::vector<uint8_t>& outBytecode)
+static bool CompileTestHlsl(const char* src, const char* name, std::vector<uint8_t>& outBytecode,
+                            const char* profile = "cs_5_0")
 {
     using D3DCompileFn = HRESULT(WINAPI*)(
         LPCVOID, SIZE_T, LPCSTR, const void*, void*, LPCSTR, LPCSTR,
@@ -971,7 +984,7 @@ static bool CompileHlslComputeShader(const char* src, const char* name, std::vec
     Microsoft::WRL::ComPtr<ID3DBlob> err;
     const HRESULT hr = fnCompile(
         src, std::strlen(src), name, nullptr, nullptr,
-        "main", "cs_5_0", 0u, 0u, code.GetAddressOf(), err.GetAddressOf());
+        "main", profile, 0u, 0u, code.GetAddressOf(), err.GetAddressOf());
     if (FAILED(hr) || !code || code->GetBufferSize() == 0u) {
         return false;
     }
@@ -1025,7 +1038,7 @@ static int TestPostDispatchUavBarriers()
     ComPtr<ID3DBlob> rootBlob;
     auto root = std::make_shared<RootSignatureCatalog::Entry>();
     auto pso = std::make_shared<ComputePipelineRegistry::Entry>();
-    if (!CompileHlslComputeShader(shader, "post_dispatch_uav_test.hlsl", bytecode) ||
+    if (!CompileTestHlsl(shader, "post_dispatch_uav_test.hlsl", bytecode) ||
         FAILED(serializeRoot(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1_0, &rootBlob, nullptr)) ||
         FAILED(device->CreateRootSignature(0u, rootBlob->GetBufferPointer(), rootBlob->GetBufferSize(),
                                            IID_PPV_ARGS(&root->root)))) {
@@ -1425,8 +1438,8 @@ static int TestLazyDirectVisibleMaterialization()
         "Texture2D<uint> inTex : register(t0);\n"
         "RWByteAddressBuffer outBuf : register(u0);\n"
         "[numthreads(1,1,1)] void main() { outBuf.Store(0, inTex.Load(int3(3, 5, 0))); }\n";
-    if (!CompileHlslComputeShader(kWriteHlsl, "lazy_write.hlsl", writeCs) ||
-        !CompileHlslComputeShader(kReadHlsl, "lazy_read.hlsl", readCs)) {
+    if (!CompileTestHlsl(kWriteHlsl, "lazy_write.hlsl", writeCs) ||
+        !CompileTestHlsl(kReadHlsl, "lazy_read.hlsl", readCs)) {
         std::puts("DEMO-UMA-01 BLOCKED: shader compilation failed");
         return 2;
     }
@@ -1691,11 +1704,13 @@ static int TestDeferredUmaPrologueCrossListAndQueue()
     UmaBufferPrologueUpload prologue1;
     if (PrepareUmaBufferPrologueUpload(device.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT, prologue1) != S_OK ||
         !prologue1.list) {
+        FinishUmaBufferPrologueUpload(prologue1, /*nativeExecuted=*/false);
         std::puts("FAIL: UMA-PROLOGUE-01 PrepareUmaBufferPrologueUpload(DIRECT) failed");
         return 1;
     }
     ID3D12CommandList* batch1[] = {prologue1.list.Get(), listA.Get(), listB.Get()};
     directQueue->ExecuteCommandLists(3u, batch1);
+    FinishUmaBufferPrologueUpload(prologue1, /*nativeExecuted=*/true);
     if (FAILED(directQueue->Signal(directFence.Get(), 1ull)) ||
         FAILED(directFence->SetEventOnCompletion(1ull, fenceEvt)) ||
         WaitForSingleObject(fenceEvt, 10000u) != WAIT_OBJECT_0) {
@@ -1733,11 +1748,13 @@ static int TestDeferredUmaPrologueCrossListAndQueue()
     UmaBufferPrologueUpload prologue2;
     if (PrepareUmaBufferPrologueUpload(device.Get(), D3D12_COMMAND_LIST_TYPE_COMPUTE, prologue2) != S_OK ||
         !prologue2.list) {
+        FinishUmaBufferPrologueUpload(prologue2, /*nativeExecuted=*/false);
         std::puts("FAIL: UMA-PROLOGUE-01 PrepareUmaBufferPrologueUpload(COMPUTE) failed");
         return 1;
     }
     ID3D12CommandList* compBatch[] = {prologue2.list.Get()};
     computeQueue->ExecuteCommandLists(1u, compBatch);
+    FinishUmaBufferPrologueUpload(prologue2, /*nativeExecuted=*/true);
     if (FAILED(computeQueue->Signal(computeFence.Get(), 1ull))) return 1;
     NoteUmaBufferPrologueSubmitted(device.Get(), computeQueue.Get(), computeFence.Get(), 1ull);
 
@@ -1790,6 +1807,7 @@ static int TestDeferredUmaPrologueCrossListAndQueue()
         UmaBufferPrologueUpload prologue3;
         const HRESULT hr3 = PrepareUmaBufferPrologueUpload(
             device.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT, prologue3);
+        FinishUmaBufferPrologueUpload(prologue3, /*nativeExecuted=*/false);
         if (hr3 != S_FALSE || prologue3.list != nullptr) {
             std::printf("FAIL: UMA-PROLOGUE-01 forgotten buffer still produced prologue (hr=0x%08lX)\n",
                 static_cast<unsigned long>(hr3));
@@ -1797,7 +1815,68 @@ static int TestDeferredUmaPrologueCrossListAndQueue()
         }
     }
 
-    std::puts("PASS: UMA-PROLOGUE-01 deferred submit-time prologue verified across out-of-order lists, COMPUTE->DIRECT queues, and ForgetBuffer pruning");
+    // A rejected native submit must preserve an already-prepared upload. The
+    // next upload changes only its second page and must win on that overlap.
+    {
+        auto submitLock = LockUmaBufferPrologueSubmission();
+        constexpr UINT64 secondPage = 4096ull;
+        constexpr uint32_t preserved = 0xA170A170u;
+        constexpr uint32_t newest = 0xB290B290u;
+        words[0] = preserved;
+        words[secondPage / sizeof(uint32_t)] = 0xAA55AA55u;
+        if (FAILED(allocA->Reset()) || FAILED(listA->Reset(allocA.Get(), nullptr))) return 1;
+        ++ctxA.listGeneration;
+        const auto stage = [&] {
+            return RefreshUmaBufferRange(ctxA, defBuf.Get(), reinterpret_cast<UINT64>(cpuMem),
+                kBufBytes, 0ull, kBufBytes).status == UmaBufferRefreshStatus::SyncedDefaultHeap;
+        };
+        UmaBufferPrologueUpload rejected;
+        if (!stage() || PrepareUmaBufferPrologueUpload(device.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT,
+                rejected) != S_OK || !rejected.list) {
+            FinishUmaBufferPrologueUpload(rejected, /*nativeExecuted=*/false);
+            return 1;
+        }
+
+        words[secondPage / sizeof(uint32_t)] = newest;
+        ++ctxA.listGeneration;
+        const bool stagedNewerSnapshot = stage();
+        FinishUmaBufferPrologueUpload(rejected, /*nativeExecuted=*/false);
+        if (!stagedNewerSnapshot) return 1;
+        rejected = {};
+        UmaBufferPrologueUpload retry;
+        if (PrepareUmaBufferPrologueUpload(device.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT,
+                retry) != S_OK || !retry.list) {
+            FinishUmaBufferPrologueUpload(retry, /*nativeExecuted=*/false);
+            return 1;
+        }
+
+        listA->CopyBufferRegion(rbBuf.Get(), 0ull, defBuf.Get(), 0ull, sizeof(uint32_t));
+        listA->CopyBufferRegion(rbBuf.Get(), sizeof(uint32_t), defBuf.Get(), secondPage, sizeof(uint32_t));
+        if (FAILED(listA->Close())) {
+            FinishUmaBufferPrologueUpload(retry, /*nativeExecuted=*/false);
+            return 1;
+        }
+        ID3D12CommandList* retryBatch[]{retry.list.Get(), listA.Get()};
+        directQueue->ExecuteCommandLists(static_cast<UINT>(std::size(retryBatch)), retryBatch);
+        FinishUmaBufferPrologueUpload(retry, /*nativeExecuted=*/true);
+        submitLock.unlock();
+        if (FAILED(directQueue->Signal(directFence.Get(), 3ull)) ||
+            FAILED(directFence->SetEventOnCompletion(3ull, fenceEvt)) ||
+            WaitForSingleObject(fenceEvt, 10000u) != WAIT_OBJECT_0) return 1;
+        if (FAILED(rbBuf->Map(0u, &rr, &mapped)) || !mapped) return 1;
+        std::memcpy(outWords, mapped, sizeof(outWords));
+        rbBuf->Unmap(0u, &wr);
+        UmaBufferPrologueUpload afterSubmit;
+        const HRESULT afterSubmitHr = PrepareUmaBufferPrologueUpload(
+            device.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT, afterSubmit);
+        FinishUmaBufferPrologueUpload(afterSubmit, /*nativeExecuted=*/false);
+        if (outWords[0] != preserved || outWords[1] != newest || afterSubmitHr != S_FALSE) {
+            std::printf("FAIL: UMA-PROLOGUE-01 unsubmitted retry got %08X %08X\n", outWords[0], outWords[1]);
+            return 1;
+        }
+    }
+
+    std::puts("PASS: UMA-PROLOGUE-01 deferred prologue, COMPUTE->DIRECT handoff, ForgetBuffer pruning, and ordered retry");
     return 0;
 }
 
@@ -2309,7 +2388,7 @@ static int TestConcurrentCbvGpuReadback(bool wrap, bool tables = false)
     ComPtr<ID3DBlob> blob;
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> pso;
-    if (!CompileHlslComputeShader(shader, "desc_cbv_gpu.hlsl", bytecode) ||
+    if (!CompileTestHlsl(shader, "desc_cbv_gpu.hlsl", bytecode) ||
         FAILED(serializeRoot(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1_0, &blob, nullptr)) ||
         FAILED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
                                           IID_PPV_ARGS(&root)))) return 2;
@@ -3111,7 +3190,7 @@ static int TestNativeSlotSubmissionRetirement(bool useArena = false)
     ComPtr<ID3DBlob> rootBlob;
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> pso;
-    if (!CompileHlslComputeShader(shader, "native_slot_retire.hlsl", code) ||
+    if (!CompileTestHlsl(shader, "native_slot_retire.hlsl", code) ||
         FAILED(serialize(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rootBlob, nullptr)) ||
         FAILED(device->CreateRootSignature(0, rootBlob->GetBufferPointer(), rootBlob->GetBufferSize(),
                                            IID_PPV_ARGS(&root)))) return 2;
@@ -3982,6 +4061,253 @@ static int TestBugBComputePsoFailClosedAndIndirectGpuOracle()
         if (!ok) {
             std::puts("FAIL: BUG-B producer->ExecuteIndirect->consumer GPU readback mismatch");
             return 1;
+        }
+
+        // Place the second CPU-authored record on a different UMA page in a
+        // large UAV-capable backing. A refresh limited to the first record
+        // cannot make the second dispatch's seventh thread visible.
+        constexpr UINT64 argBytes = 8ull * 1024ull * 1024ull;
+        constexpr UINT64 argOffset = 65536ull - sizeof(D3D12_DISPATCH_ARGUMENTS);
+        constexpr D3D12_DISPATCH_ARGUMENTS cpuRecords[]{{2u, 1u, 1u}, {7u, 1u, 1u}};
+        alignas(16) std::array<uint8_t, 256u> outputBacking{};
+        struct CpuBacking {
+            void* address = VirtualAlloc(nullptr, argBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            ~CpuBacking() { if (address) VirtualFree(address, 0u, MEM_RELEASE); }
+        } cpuBacking;
+        if (!cpuBacking.address) return 2;
+        std::memcpy(static_cast<uint8_t*>(cpuBacking.address) + argOffset, cpuRecords, sizeof(cpuRecords));
+
+        auto cpuArgDesc = uavBufDesc;
+        cpuArgDesc.Width = argBytes;
+        ComPtr<ID3D12Resource> cpuArgs;
+        ComPtr<ID3D12Resource> translatedOut;
+        D3D12_DESCRIPTOR_HEAP_DESC viewHeapDesc{
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1u, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+        ComPtr<ID3D12DescriptorHeap> viewHeap;
+        ComPtr<ID3D12CommandAllocator> translatedAlloc;
+        ComPtr<ID3D12GraphicsCommandList> nativeTranslated;
+        if (FAILED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &cpuArgDesc,
+                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&cpuArgs))) ||
+            FAILED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &uavBufDesc,
+                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&translatedOut))) ||
+            FAILED(device->CreateDescriptorHeap(&viewHeapDesc, IID_PPV_ARGS(&viewHeap))) ||
+            FAILED(device->CreateCommandAllocator(qd.Type, IID_PPV_ARGS(&translatedAlloc))) ||
+            FAILED(device->CreateCommandList(0u, qd.Type, translatedAlloc.Get(), nullptr,
+                IID_PPV_ARGS(&nativeTranslated)))) {
+            std::puts("BUG-B BLOCKED: translated indirect UMA setup failed");
+            return 2;
+        }
+        // These native fixtures bypass the proxy's retirement hooks.
+        struct UmaFixtureCleanup {
+            std::array<ID3D12Resource*, 2u> resources;
+            ~UmaFixtureCleanup()
+            {
+                for (auto* resource : resources) {
+                    ForgetUmaRefreshedBuffer(resource);
+                    GpuWrittenResourceTracker::Instance().ForgetResource(resource);
+                }
+            }
+        } cleanup{{cpuArgs.Get(), translatedOut.Get()}};
+        std::unique_ptr<ScarlettCommandList, decltype(&ScarlettCommandList::Release)> translated(
+            new ScarlettCommandList(std::move(nativeTranslated), translatedAlloc.Get(), false, nullptr),
+            &ScarlettCommandList::Release);
+        if (!translated->stream.Initialize(GetScarlettCommandListVTable(false, true, false), 64u)) return 2;
+        translated->activeDesktopDescriptorHeaps[0] = viewHeap.Get();
+        translated->activeDesktopDescriptorHeapCount = 1u;
+        translated->resourceRegistry = ScarlettResourceAddressRegistry::Create();
+        const auto outputVa = reinterpret_cast<UINT64>(outputBacking.data());
+        auto cpuArgsReg = translated->resourceRegistry->Register(
+            reinterpret_cast<UINT64>(cpuBacking.address), argBytes, cpuArgs.Get());
+        auto outputReg = translated->resourceRegistry->Register(outputVa, outputBacking.size(), translatedOut.Get());
+        if (!cpuArgsReg.Valid() || !outputReg.Valid()) return 2;
+
+        auto rootEntry = std::make_shared<scarlett_compute::RootSignatureCatalog::Entry>();
+        rootEntry->root = rootSig;
+        rootEntry->params.resize(1u);
+        rootEntry->params[0].type = D3D12_ROOT_PARAMETER_TYPE_UAV;
+        auto plan = std::make_shared<translated_shader_cache::TranslatedComputePlan>();
+        plan->rootDescriptors.push_back({0u, 0u, D3D12_ROOT_PARAMETER_TYPE_UAV, false});
+        auto psoEntry = std::make_shared<scarlett_compute::ComputePipelineRegistry::Entry>();
+        psoEntry->pipeline = consPso;
+        psoEntry->root = rootSig;
+        psoEntry->translatedRoot = rootSig;
+        psoEntry->translatedPlan = std::move(plan);
+        translated->computeRecording.BindComputeRootSignature(rootSig.Get(), rootEntry);
+        translated->computeRecording.BindComputePipeline(psoEntry, consPso.Get());
+        translated->computeRecording.StageRootUav(0u, outputVa);
+        RegisterCommandSignatureMeta(dispSig.Get(), sigDesc);
+        if (!translated->TryRecordTranslatedExecuteIndirect(dispSig.Get(), 2u, cpuArgs.Get(), argOffset, nullptr, 0ull) ||
+            !translated->indirectClampScratch || FAILED(translated->recordingStatus)) {
+            std::puts("FAIL: BUG-B translated indirect UMA recording failed");
+            return 1;
+        }
+
+        ID3D12GraphicsCommandList* const native = translated->desktop.Get();
+        toCopy.Transition.pResource = translatedOut.Get();
+        native->ResourceBarrier(1u, &toCopy);
+        constexpr UINT64 outputBytes = 7u * sizeof(uint32_t);
+        native->CopyBufferRegion(rbBuf.Get(), 0ull, translatedOut.Get(), 0ull, outputBytes);
+        constexpr UINT64 inputReadbackOffset = 64u;
+        native->CopyBufferRegion(rbBuf.Get(), inputReadbackOffset, cpuArgs.Get(), argOffset, sizeof(cpuRecords));
+        if (FAILED(ScarlettCommandList::Close(translated.get()))) return 2;
+        UmaBufferPrologueUpload prologue{};
+        const UmaSubmittedListKey key{translated.get(), translated->bindingIdentity};
+        if (PrepareTestUmaPrologueForLists(device.Get(), qd.Type, std::span(&key, 1u), prologue) != S_OK ||
+            !prologue.list) {
+            FinishUmaBufferPrologueUpload(prologue, /*nativeExecuted=*/false);
+            return 2;
+        }
+        ID3D12CommandList* const translatedBatch[]{prologue.list.Get(), native};
+        queue->ExecuteCommandLists(static_cast<UINT>(std::size(translatedBatch)), translatedBatch);
+        FinishUmaBufferPrologueUpload(prologue, /*nativeExecuted=*/true);
+        if (FAILED(queue->Signal(fence.Get(), 2ull)) || FAILED(fence->SetEventOnCompletion(2ull, nullptr))) return 2;
+        const D3D12_RANGE translatedReadRange{0u, inputReadbackOffset + sizeof(cpuRecords)};
+        if (FAILED(rbBuf->Map(0u, &translatedReadRange, &mapped)) || !mapped) return 2;
+        const auto* translatedWords = static_cast<const uint32_t*>(mapped);
+        const uint32_t firstRecordOutput = translatedWords[1];
+        const uint32_t secondRecordOutput = translatedWords[6];
+        std::array<D3D12_DISPATCH_ARGUMENTS, 2u> gpuRecords{};
+        std::memcpy(gpuRecords.data(), static_cast<const uint8_t*>(mapped) + inputReadbackOffset, sizeof(cpuRecords));
+        rbBuf->Unmap(0u, &noWrite);
+        if (std::memcmp(gpuRecords.data(), cpuRecords, sizeof(cpuRecords)) != 0 ||
+            firstRecordOutput != 0xC0DE1111u || secondRecordOutput != 0xC0DE6666u) {
+            std::printf("FAIL: BUG-B CPU indirect UMA records readback first=%08x second=%08x groups=%u,%u\n",
+                        firstRecordOutput, secondRecordOutput, gpuRecords[0].ThreadGroupCountX, gpuRecords[1].ThreadGroupCountX);
+            return 1;
+        }
+        std::puts("PASS: CPU-authored indirect dispatch records spanning adjacent UMA pages");
+
+        // One native argument/count arena contains a CPU-authored GPU-RO page and
+        // a UAV page with an untracked write. Exercise both roles in each page.
+        HMODULE xmem = LoadLibraryW(L"xmem.dll");
+        if (!xmem) xmem = LoadLibraryW(L"..\\..\\xmem\\build\\xmem.dll");
+        if (!xmem) {
+            std::puts("SKIP: mixed indirect CPU/GPU ownership (xmem.dll unavailable)");
+        } else {
+            struct MixedXMem {
+                HMODULE module = nullptr;
+                uint8_t* base = nullptr;
+                bool split = false;
+                ~MixedXMem()
+                {
+                    if (split) {
+                        VirtualFree(base, 65536u, MEM_RELEASE | 2u);
+                        VirtualFree(base + 65536u, 65536u, MEM_RELEASE | 2u);
+                        VirtualFree(base, 131072u, MEM_RELEASE | 1u);
+                    }
+                    if (base) VirtualFree(base, 0u, MEM_RELEASE);
+                    FreeLibrary(module);
+                }
+            } memory{xmem};
+            using XMemVirtualAllocFn = PVOID(WINAPI*)(PVOID, SIZE_T, DWORD, ULONGLONG, DWORD);
+            const auto xmemAlloc = reinterpret_cast<XMemVirtualAllocFn>(GetProcAddress(xmem, "XMemVirtualAlloc"));
+            constexpr UINT64 page = 65536u;
+            constexpr UINT64 cpuArgOffset = page - sizeof(cpuRecords);
+            constexpr UINT64 cpuCountOffset = 128u;
+            constexpr UINT64 gpuArgOffset = page + 64u;
+            constexpr UINT64 gpuCountOffset = page + 128u;
+            if (!xmemAlloc) return 2;
+            memory.base = static_cast<uint8_t*>(xmemAlloc(nullptr, 2u * page, MEM_RESERVE | 0x40000u, 3ull, PAGE_NOACCESS));
+            if (!memory.base || !VirtualFree(memory.base, page, MEM_RELEASE | 2u)) return 2;
+            memory.split = true;
+            constexpr DWORD replace = MEM_RESERVE | MEM_COMMIT | 0x4000u;
+            if (xmemAlloc(memory.base, page, replace, 3ull, PAGE_READWRITE | 0x1000u) != memory.base ||
+                xmemAlloc(memory.base + page, page, replace, 3ull, PAGE_READWRITE | 0x2000u) != memory.base + page) {
+                std::puts("BUG-B BLOCKED: split XMem indirect backing unavailable");
+                return 2;
+            }
+            constexpr uint32_t cpuCount = 1u;
+            constexpr D3D12_DISPATCH_ARGUMENTS staleGpuArgs{32u, 1u, 1u};
+            std::memcpy(memory.base + cpuArgOffset, cpuRecords, sizeof(cpuRecords));
+            std::memcpy(memory.base + cpuCountOffset, &cpuCount, sizeof(cpuCount));
+            std::memcpy(memory.base + gpuArgOffset, &staleGpuArgs, sizeof(staleGpuArgs));
+
+            auto mixedDesc = uavBufDesc;
+            mixedDesc.Width = 2u * page;
+            ComPtr<ID3D12Resource> mixed;
+            ComPtr<ID3D12Resource> mixedOut;
+            if (FAILED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &mixedDesc,
+                    D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&mixed))) ||
+                FAILED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &uavBufDesc,
+                    D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&mixedOut))) ||
+                FAILED(alloc->Reset()) || FAILED(list->Reset(alloc.Get(), prodPso.Get()))) return 2;
+            UmaFixtureCleanup mixedCleanup{{mixed.Get(), mixedOut.Get()}};
+
+            // The producer commits the RW records before the translated list is submitted.
+            // The tracker knows the first GPU record but only sees an epoch for the count.
+            auto mixedBarrier = toIndirect;
+            mixedBarrier.Transition = {mixed.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+            list->ResourceBarrier(1u, &mixedBarrier);
+            list->SetComputeRootSignature(rootSig.Get());
+            list->SetComputeRootUnorderedAccessView(0u, mixed->GetGPUVirtualAddress() + gpuArgOffset);
+            list->Dispatch(1u, 1u, 1u);
+            list->SetComputeRootUnorderedAccessView(0u, mixed->GetGPUVirtualAddress() + gpuCountOffset);
+            list->Dispatch(1u, 1u, 1u);
+            std::swap(mixedBarrier.Transition.StateBefore, mixedBarrier.Transition.StateAfter);
+            list->ResourceBarrier(1u, &mixedBarrier);
+            if (FAILED(list->Close())) return 2;
+            queue->ExecuteCommandLists(1u, lists);
+            if (FAILED(queue->Signal(fence.Get(), 3ull)) || FAILED(fence->SetEventOnCompletion(3ull, nullptr))) return 2;
+
+            const auto mixedVa = reinterpret_cast<UINT64>(memory.base);
+            auto& tracker = GpuWrittenResourceTracker::Instance();
+            tracker.RegisterNativeTitleSpan(mixed.Get(), mixedVa, mixedDesc.Width);
+            tracker.MarkWritten(mixed.Get(), gpuArgOffset, gpuArgOffset + sizeof(D3D12_DISPATCH_ARGUMENTS));
+            tracker.AdvanceWriteEpoch(mixed.Get());
+            ComPtr<ID3D12GraphicsCommandList> nativeMixed;
+            if (FAILED(translatedAlloc->Reset()) || FAILED(device->CreateCommandList(0u, qd.Type, translatedAlloc.Get(),
+                    nullptr, IID_PPV_ARGS(&nativeMixed)))) return 2;
+            auto mixedList = std::unique_ptr<ScarlettCommandList, decltype(&ScarlettCommandList::Release)>(
+                new ScarlettCommandList(std::move(nativeMixed), translatedAlloc.Get(), false, nullptr), &ScarlettCommandList::Release);
+            if (!mixedList->stream.Initialize(GetScarlettCommandListVTable(false, true, false), 64u)) return 2;
+            mixedList->activeDesktopDescriptorHeaps[0] = viewHeap.Get();
+            mixedList->activeDesktopDescriptorHeapCount = 1u;
+            mixedList->resourceRegistry = ScarlettResourceAddressRegistry::Create();
+            auto mixedReg = mixedList->resourceRegistry->Register(mixedVa, mixedDesc.Width, mixed.Get());
+            auto mixedOutReg = mixedList->resourceRegistry->Register(outputVa, outputBacking.size(), mixedOut.Get());
+            if (!mixedReg.Valid() || !mixedOutReg.Valid()) return 2;
+            mixedList->computeRecording.BindComputeRootSignature(rootSig.Get(), rootEntry);
+            mixedList->computeRecording.BindComputePipeline(psoEntry, consPso.Get());
+            mixedList->computeRecording.StageRootUav(0u, outputVa);
+            if (!mixedList->TryRecordTranslatedExecuteIndirect(dispSig.Get(), 2u, mixed.Get(), cpuArgOffset, mixed.Get(), gpuCountOffset) ||
+                !mixedList->TryRecordTranslatedExecuteIndirect(dispSig.Get(), 1u, mixed.Get(), gpuArgOffset, mixed.Get(), cpuCountOffset)) {
+                std::puts("FAIL: mixed indirect argument/count recording failed");
+                return 1;
+            }
+
+            auto* const desktopMixed = mixedList->desktop.Get();
+            toCopy.Transition.pResource = mixedOut.Get();
+            desktopMixed->ResourceBarrier(1u, &toCopy);
+            desktopMixed->CopyBufferRegion(rbBuf.Get(), 0ull, mixedOut.Get(), 0ull, outputBytes);
+            desktopMixed->CopyBufferRegion(rbBuf.Get(), 64u, mixed.Get(), cpuArgOffset, sizeof(cpuRecords));
+            desktopMixed->CopyBufferRegion(rbBuf.Get(), 88u, mixed.Get(), cpuCountOffset, sizeof(cpuCount));
+            desktopMixed->CopyBufferRegion(rbBuf.Get(), 92u, mixed.Get(), gpuArgOffset, sizeof(D3D12_DISPATCH_ARGUMENTS));
+            desktopMixed->CopyBufferRegion(rbBuf.Get(), 104u, mixed.Get(), gpuCountOffset, sizeof(cpuCount));
+            if (FAILED(ScarlettCommandList::Close(mixedList.get()))) return 2;
+            UmaBufferPrologueUpload mixedPrologue{};
+            const UmaSubmittedListKey mixedKey{mixedList.get(), mixedList->bindingIdentity};
+            const HRESULT submitHr = PrepareTestUmaPrologueForLists(device.Get(), qd.Type,
+                std::span(&mixedKey, 1u), mixedPrologue);
+            if (FAILED(submitHr)) return 2;
+            ID3D12CommandList* const mixedBatch[]{mixedPrologue.list.Get(), desktopMixed};
+            const bool hasPrologue = mixedPrologue.list != nullptr;
+            queue->ExecuteCommandLists(hasPrologue ? 2u : 1u, mixedBatch + (hasPrologue ? 0u : 1u));
+            FinishUmaBufferPrologueUpload(mixedPrologue, /*nativeExecuted=*/true);
+            if (FAILED(queue->Signal(fence.Get(), 4ull)) || FAILED(fence->SetEventOnCompletion(4ull, nullptr))) return 2;
+            const D3D12_RANGE mixedReadRange{0u, 108u};
+            if (FAILED(rbBuf->Map(0u, &mixedReadRange, &mapped)) || !mapped) return 2;
+            const auto* mixedWords = static_cast<const uint32_t*>(mapped);
+            const bool cpuLanded = std::memcmp(mixedWords + 16u, cpuRecords, sizeof(cpuRecords)) == 0 && mixedWords[22] == cpuCount;
+            const bool gpuPreserved = mixedWords[23] == 4u && mixedWords[24] == 1u && mixedWords[25] == 1u && mixedWords[26] == 4u;
+            const bool dispatched = mixedWords[6] == 0xC0DE6666u;
+            rbBuf->Unmap(0u, &noWrite);
+            if (!cpuLanded || !gpuPreserved || !dispatched) {
+                std::printf("FAIL: mixed indirect ownership (cpu=%u gpu=%u dispatch=%u prologue=%u)\n",
+                    cpuLanded ? 1u : 0u, gpuPreserved ? 1u : 0u, dispatched ? 1u : 0u, hasPrologue ? 1u : 0u);
+                return 1;
+            }
+            std::puts("PASS: mixed CPU/GPU indirect argument and count ownership");
         }
     }
 
@@ -5165,15 +5491,19 @@ static int TestPhase7aPartialRangeLargeRingAndReplay()
                                bool expectPrologue, uint32_t& outWord) -> bool {
         UmaBufferPrologueUpload prologue{};
         const UmaSubmittedListKey key{cl, listId};
-        const HRESULT phr = PrepareUmaBufferPrologueUploadForLists(
+        const HRESULT phr = PrepareTestUmaPrologueForLists(
             device.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT, std::span(&key, 1u), prologue);
         if (FAILED(phr)) return false;
-        if (expectPrologue && (phr != S_OK || !prologue.list)) return false;
+        if (expectPrologue && (phr != S_OK || !prologue.list)) {
+            FinishUmaBufferPrologueUpload(prologue, /*nativeExecuted=*/false);
+            return false;
+        }
         ID3D12CommandList* batch[2]{};
         UINT n = 0u;
         if (prologue.list) batch[n++] = prologue.list.Get();
         batch[n++] = cl;
         queue->ExecuteCommandLists(n, batch);
+        FinishUmaBufferPrologueUpload(prologue, /*nativeExecuted=*/true);
         ++fenceVal;
         if (FAILED(queue->Signal(fence.Get(), fenceVal)) ||
             FAILED(fence->SetEventOnCompletion(fenceVal, fenceEvt)) ||
@@ -5339,7 +5669,7 @@ static int TestPhase7aDirectStorageWakeupAndGpuWrittenReclaim()
     auto runAndRead = [&](HRESULT& outPrologueHr, uint32_t& outWord) -> bool {
         UmaBufferPrologueUpload prologue{};
         const UmaSubmittedListKey key{list.Get(), 7003ull};
-        outPrologueHr = PrepareUmaBufferPrologueUploadForLists(
+        outPrologueHr = PrepareTestUmaPrologueForLists(
             device.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT, std::span(&key, 1u), prologue);
         if (FAILED(outPrologueHr)) return false;
         ID3D12CommandList* batch[2]{};
@@ -5347,6 +5677,7 @@ static int TestPhase7aDirectStorageWakeupAndGpuWrittenReclaim()
         if (prologue.list) batch[n++] = prologue.list.Get();
         batch[n++] = list.Get();
         queue->ExecuteCommandLists(n, batch);
+        FinishUmaBufferPrologueUpload(prologue, /*nativeExecuted=*/true);
         ++fenceVal;
         if (FAILED(queue->Signal(fence.Get(), fenceVal)) ||
             FAILED(fence->SetEventOnCompletion(fenceVal, fenceEvt)) ||
@@ -5481,7 +5812,7 @@ static int TestPhase9aGpuWrittenPreservationAndReadbackSelfEpoch()
     auto submitAndReadWord = [&](UINT64 readOff, UINT64 listId, HRESULT& outPrologueHr, uint32_t& outWord) -> bool {
         UmaBufferPrologueUpload prologue{};
         const UmaSubmittedListKey key{list.Get(), listId};
-        outPrologueHr = PrepareUmaBufferPrologueUploadForLists(
+        outPrologueHr = PrepareTestUmaPrologueForLists(
             device.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT, std::span(&key, 1u), prologue);
         if (FAILED(outPrologueHr)) return false;
         ID3D12CommandList* batch[2]{};
@@ -5489,6 +5820,7 @@ static int TestPhase9aGpuWrittenPreservationAndReadbackSelfEpoch()
         if (prologue.list) batch[n++] = prologue.list.Get();
         batch[n++] = list.Get();
         queue->ExecuteCommandLists(n, batch);
+        FinishUmaBufferPrologueUpload(prologue, /*nativeExecuted=*/true);
         ++fenceVal;
         if (FAILED(queue->Signal(fence.Get(), fenceVal)) ||
             FAILED(fence->SetEventOnCompletion(fenceVal, fenceEvt)) ||
@@ -5643,7 +5975,7 @@ static int TestPhase10aReadFailureRetryAndAdaptiveRoBackoff()
     auto submitAndReadWord = [&](UINT64 listId, HRESULT& outPrologueHr, uint32_t& outWord) -> bool {
         UmaBufferPrologueUpload prologue{};
         const UmaSubmittedListKey key{list.Get(), listId};
-        outPrologueHr = PrepareUmaBufferPrologueUploadForLists(
+        outPrologueHr = PrepareTestUmaPrologueForLists(
             device.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT, std::span(&key, 1u), prologue);
         if (FAILED(outPrologueHr)) return false;
         ID3D12CommandList* batch[2]{};
@@ -5651,6 +5983,7 @@ static int TestPhase10aReadFailureRetryAndAdaptiveRoBackoff()
         if (prologue.list) batch[n++] = prologue.list.Get();
         batch[n++] = list.Get();
         queue->ExecuteCommandLists(n, batch);
+        FinishUmaBufferPrologueUpload(prologue, /*nativeExecuted=*/true);
         ++fenceVal;
         if (FAILED(queue->Signal(fence.Get(), fenceVal)) ||
             FAILED(fence->SetEventOnCompletion(fenceVal, fenceEvt)) ||
@@ -6371,7 +6704,7 @@ static int TestPhase12aSiblingDisarmNoClobberAndLargeRingQuiescent()
     auto submitAndReadArg0 = [&](UINT64 listId, HRESULT& outPrologueHr, uint32_t& outArg0) -> bool {
         UmaBufferPrologueUpload prologue{};
         const UmaSubmittedListKey key{list.Get(), listId};
-        outPrologueHr = PrepareUmaBufferPrologueUploadForLists(
+        outPrologueHr = PrepareTestUmaPrologueForLists(
             device.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT, std::span(&key, 1u), prologue);
         if (FAILED(outPrologueHr)) return false;
         ID3D12CommandList* batch[2]{};
@@ -6379,6 +6712,7 @@ static int TestPhase12aSiblingDisarmNoClobberAndLargeRingQuiescent()
         if (prologue.list) batch[n++] = prologue.list.Get();
         batch[n++] = list.Get();
         queue->ExecuteCommandLists(n, batch);
+        FinishUmaBufferPrologueUpload(prologue, /*nativeExecuted=*/true);
         ++fenceVal;
         if (FAILED(queue->Signal(fence.Get(), fenceVal)) ||
             FAILED(fence->SetEventOnCompletion(fenceVal, fenceEvt)) ||
@@ -6794,7 +7128,7 @@ static int TestPhase13aFastWbHashLargeWwRingAndTableCache()
                     auto submitReadTwo = [&](UINT64 listId, HRESULT& outHr, uint32_t& outHead, uint32_t& outTail) -> bool {
                         UmaBufferPrologueUpload prologue{};
                         const UmaSubmittedListKey key{list.Get(), listId};
-                        outHr = PrepareUmaBufferPrologueUploadForLists(
+                        outHr = PrepareTestUmaPrologueForLists(
                             device.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT, std::span(&key, 1u), prologue);
                         if (FAILED(outHr)) return false;
                         ID3D12CommandList* batch[2]{};
@@ -6802,6 +7136,7 @@ static int TestPhase13aFastWbHashLargeWwRingAndTableCache()
                         if (prologue.list) batch[n++] = prologue.list.Get();
                         batch[n++] = list.Get();
                         queue->ExecuteCommandLists(n, batch);
+                        FinishUmaBufferPrologueUpload(prologue, /*nativeExecuted=*/true);
                         ++fenceVal;
                         if (FAILED(queue->Signal(fence.Get(), fenceVal)) ||
                             FAILED(fence->SetEventOnCompletion(fenceVal, fenceEvt)) ||
@@ -7180,7 +7515,7 @@ static int TestPhase14UmaTableCacheRoSubsetAndAvx2()
                                   uint32_t& outB0, uint32_t& outB7, uint32_t& outB10, uint32_t& outB15) -> bool {
             UmaBufferPrologueUpload prologue{};
             const UmaSubmittedListKey key{list.Get(), listId};
-            outHr = PrepareUmaBufferPrologueUploadForLists(
+            outHr = PrepareTestUmaPrologueForLists(
                 device.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT, std::span(&key, 1u), prologue);
             if (FAILED(outHr)) return false;
             ID3D12CommandList* batch[2]{};
@@ -7188,6 +7523,7 @@ static int TestPhase14UmaTableCacheRoSubsetAndAvx2()
             if (prologue.list) batch[n++] = prologue.list.Get();
             batch[n++] = list.Get();
             queue->ExecuteCommandLists(n, batch);
+            FinishUmaBufferPrologueUpload(prologue, /*nativeExecuted=*/true);
             ++fenceVal;
             if (FAILED(queue->Signal(fence.Get(), fenceVal)) ||
                 FAILED(fence->SetEventOnCompletion(fenceVal, fenceEvt)) ||
@@ -7252,8 +7588,10 @@ static int TestPhase14UmaTableCacheRoSubsetAndAvx2()
             (void)RefreshUmaBufferRange(ctx, bufSplitCheck.Get(), privVa, kBufBytes, 0ull, 4096ull);
             UmaBufferPrologueUpload splitPrologue{};
             const UmaSubmittedListKey splitKey{list.Get(), 14102ull};
-            if (FAILED(PrepareUmaBufferPrologueUploadForLists(
-                    device.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT, std::span(&splitKey, 1u), splitPrologue))) {
+            const HRESULT splitHr = PrepareTestUmaPrologueForLists(
+                device.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT, std::span(&splitKey, 1u), splitPrologue);
+            FinishUmaBufferPrologueUpload(splitPrologue, /*nativeExecuted=*/false);
+            if (FAILED(splitHr)) {
                 return 1;
             }
             splitPrologue = {};
@@ -7266,6 +7604,9 @@ static int TestPhase14UmaTableCacheRoSubsetAndAvx2()
             } else {
                 return 1;
             }
+            // Discard the probe upload and keep the page guard on the CPU
+            // span shared with bufA until the fixture ends.
+            ForgetUmaBufferPrologueBuffer(bufSplitCheck.Get());
 
             // Submit 2: Sync whole 1 MiB on bufA -> arms all 16 blocks cleanly (roSummaryAllCleanArmed).
             ctx.listIdentity = 14103ull;
@@ -7553,6 +7894,26 @@ static int TestPhase16MirrorCbvIndexAndRoGuard()
     const UINT refreshedOne = bridge.SyncPlacedMirroredHeaps(nullptr, nullptr, kVisSlots, true);
     if (refreshedOne != 1u) {
         std::printf("FAIL: PHASE16 expected 1 refreshed surviving title CBV, got %u\n", refreshedOne);
+        return 1;
+    }
+
+    // Replacing a token while the old buffer changes must refresh the replacement's
+    // backing on later submits. The content refresh precedes the raw mirror scan.
+    D3D12_CONSTANT_BUFFER_VIEW_DESC replacement{};
+    Bridge::CbvSnapshotPtr replacementSnapshot;
+    const UINT64 replacementAddr = reinterpret_cast<UINT64>(cbvData[1].data());
+    if (FAILED(srvBacking->StageConstantBufferView(replacementAddr, 256u, replacement, replacementSnapshot)) ||
+        !replacementSnapshot || FAILED(bridge.CreateConstantBufferView(
+            &replacement, {static_cast<SIZE_T>(cpuBase)}, replacementAddr, 256u, replacementSnapshot))) {
+        std::puts("FAIL: PHASE16 replacement CBV creation failed");
+        return 1;
+    }
+    cbvData[0][0] = 0x16000301u;
+    std::memcpy(visMem.ptr, &cpuTokens[0], sizeof(Bridge::CpuMirrorToken));
+    (void)bridge.SyncPlacedMirroredHeaps(nullptr, nullptr, kVisSlots, true);
+    cbvData[1][0] = 0x16000302u;
+    if (bridge.SyncPlacedMirroredHeaps(nullptr, nullptr, kVisSlots, true) != 1u) {
+        std::puts("FAIL: PHASE16 CBV content refresh hid a raw token replacement");
         return 1;
     }
 
@@ -8168,7 +8529,7 @@ static int TestPhase19TokenInspectCacheAndRoBackoff()
             ID3D12CommandList* execLists[2]{};
             UINT execCount = 0u;
             const UmaSubmittedListKey subKey{list.Get(), listId};
-            const HRESULT phr = PrepareUmaBufferPrologueUploadForLists(
+            const HRESULT phr = PrepareTestUmaPrologueForLists(
                 device.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT,
                 std::span<const UmaSubmittedListKey>(&subKey, 1u), prologue);
             if (FAILED(phr)) return false;
@@ -8177,6 +8538,7 @@ static int TestPhase19TokenInspectCacheAndRoBackoff()
             }
             execLists[execCount++] = list.Get();
             queue->ExecuteCommandLists(execCount, execLists);
+            FinishUmaBufferPrologueUpload(prologue, /*nativeExecuted=*/true);
             ++fenceVal;
             if (FAILED(queue->Signal(fence.Get(), fenceVal))) return false;
             if (fence->GetCompletedValue() < fenceVal) {
@@ -8297,13 +8659,14 @@ static int TestPhase19TokenInspectCacheAndRoBackoff()
             if (FAILED(list->Close())) return false;
             UmaBufferPrologueUpload prologue{};
             const UmaSubmittedListKey subKey{list.Get(), listId};
-            const HRESULT phr = PrepareUmaBufferPrologueUploadForLists(
+            const HRESULT phr = PrepareTestUmaPrologueForLists(
                 device.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT,
                 std::span<const UmaSubmittedListKey>(&subKey, 1u), prologue);
             if (FAILED(phr)) return false;
             if (prologue.list) {
                 ID3D12CommandList* exec[1]{prologue.list.Get()};
                 queue->ExecuteCommandLists(1u, exec);
+                FinishUmaBufferPrologueUpload(prologue, /*nativeExecuted=*/true);
                 ++fenceVal;
                 if (FAILED(queue->Signal(fence.Get(), fenceVal))) return false;
                 if (fence->GetCompletedValue() < fenceVal) {
@@ -8398,7 +8761,12 @@ static int TestPhase20MirrorRoUnarmedFastSkipAndMutation()
     std::vector<Bridge::CpuMirrorToken> cpuToks(4u);
     const UINT64 cpuBase = reinterpret_cast<UINT64>(cpuToks.data());
 
-    Bridge bridge(device.Get());
+    auto registry = pc_compat::ScarlettResourceAddressRegistry::Create();
+    if (!registry) {
+        std::puts("FAIL: PHASE20 create title address registry");
+        return 1;
+    }
+    Bridge bridge(device.Get(), registry);
     bridge.SetCpuCopyMirrorEnabled(true);
     Bridge::HeapOptions cpuOpts{}, visOpts{};
     cpuOpts.xboxCpu = {cpuBase, inc};
@@ -8498,6 +8866,77 @@ static int TestPhase20MirrorRoUnarmedFastSkipAndMutation()
             visHeap->MirrorRoUnarmedCount());
         return 1;
     }
+
+    // A placed mirror must publish the title's view start to t251, even when the
+    // native descriptor starts at zero on a raw alignment shadow.
+    auto uavBufferDesc = bd;
+    uavBufferDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    ComPtr<ID3D12Resource> uavBuffer;
+    if (FAILED(device->CreateCommittedResource(
+            &defHp, D3D12_HEAP_FLAG_NONE, &uavBufferDesc, D3D12_RESOURCE_STATE_COMMON,
+            nullptr, IID_PPV_ARGS(uavBuffer.GetAddressOf())))) {
+        std::puts("FAIL: PHASE20 view address fixture");
+        return 1;
+    }
+    constexpr UINT64 kTitleBufferVa = 0x2B20000000ull;
+    auto uavRegistration = registry->Register(kTitleBufferVa, bd.Width, uavBuffer.Get(), &uavBufferDesc);
+    if (!uavRegistration.Valid() || kTitleBufferVa == uavBuffer->GetGPUVirtualAddress()) {
+        std::puts("FAIL: PHASE20 distinct title buffer address");
+        return 1;
+    }
+    D3D12_UNORDERED_ACCESS_VIEW_DESC structuredUav{};
+    structuredUav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    structuredUav.Buffer.FirstElement = 1u;
+    structuredUav.Buffer.NumElements = 64u;
+    structuredUav.Buffer.StructureByteStride = 16u;
+    D3D12_UNORDERED_ACCESS_VIEW_DESC rawUav{};
+    rawUav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    rawUav.Format = DXGI_FORMAT_R32_TYPELESS;
+    rawUav.Buffer.FirstElement = 3u;
+    rawUav.Buffer.NumElements = 64u;
+    rawUav.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+    if (FAILED(bridge.CreateUnorderedAccessView(
+            uavBuffer.Get(), nullptr, &structuredUav, {static_cast<SIZE_T>(cpuBase + 2ull * inc)})) ||
+        FAILED(bridge.CreateUnorderedAccessView(
+            uavBuffer.Get(), nullptr, &rawUav, {static_cast<SIZE_T>(cpuBase + 3ull * inc)}))) {
+        std::puts("FAIL: PHASE20 create view address descriptors");
+        return 1;
+    }
+    constexpr UINT kViewAddressSlot = 2u;
+    const auto publishMirror = [&](const Bridge::CpuMirrorToken& token) {
+        std::memcpy(visMem.ptr + kViewAddressSlot * sizeof(token), &token, sizeof(token));
+        return bridge.SyncPlacedMirroredHeaps(nullptr, nullptr, visSlots, false) != 0u;
+    };
+    if (!publishMirror(cpuToks[3])) {
+        std::puts("FAIL: PHASE20 mirror before first t251 binding");
+        return 1;
+    }
+    // Graphics may bind t251 before any translated compute dispatch.
+    const auto viewAddresses = Bridge::AcquireLiveViewAddressBufferByNativeHeap(visHeap->NativeVisibleHeap());
+    if (!viewAddresses) {
+        std::puts("FAIL: PHASE20 live view address buffer");
+        return 1;
+    }
+    const auto checkAddress = [&](uint64_t expected) {
+        const D3D12_RANGE readRange{kViewAddressSlot * sizeof(uint64_t), (kViewAddressSlot + 1u) * sizeof(uint64_t)};
+        void* mapped = nullptr;
+        if (FAILED(viewAddresses->Map(0u, &readRange, &mapped)) || !mapped) return false;
+        const uint64_t actual = static_cast<const uint64_t*>(mapped)[kViewAddressSlot];
+        const D3D12_RANGE noWrite{0u, 0u};
+        viewAddresses->Unmap(0u, &noWrite);
+        if (actual == expected) return true;
+        std::printf("FAIL: PHASE20 view address published %llx expected %llx\n",
+            static_cast<unsigned long long>(actual), static_cast<unsigned long long>(expected));
+        return false;
+    };
+    if (!checkAddress(kTitleBufferVa + 12u) ||
+        !publishMirror(cpuToks[2]) || !checkAddress(kTitleBufferVa + 16u) ||
+        !publishMirror(cpuToks[3]) || !checkAddress(kTitleBufferVa + 12u) ||
+        !publishMirror({}) || !checkAddress(0ull)) {
+        std::puts("FAIL: PHASE20 placed UAV view address publication");
+        return 1;
+    }
+    std::puts("PASS: PHASE20 mirrored UAV t251 offset, raw shadow source, and cleared slot");
 
     visHeap.reset();
     for (UINT p = 0u; p < kPages; ++p) {
@@ -8876,7 +9315,141 @@ static int TestPhase21WbAvx2HashAndMirrorFastPath()
     return 0;
 }
 
-static int TestPhase26RootRefreshAndOverlappingBufferAliases()
+static bool CheckComputeRootSrv(
+    pc_compat::d3d12_internal::binding_detail::ComputeRootVaResolveContext& ctx,
+    UINT64 titleVa, ID3D12Resource* native, UINT64 remainingBytes)
+{
+    pc_compat::scarlett_compute::ResolvedRootGpuVa out{};
+    return ResolveComputeRootGpuVa(&ctx, titleVa, D3D12_ROOT_PARAMETER_TYPE_SRV, out) &&
+        out.resource.Get() == native && out.gpuVirtualAddress == native->GetGPUVirtualAddress() &&
+        out.remainingBytes == remainingBytes && !out.isUmaPoolBacked;
+}
+
+static constexpr UINT64 kComputeRootScratchBytes = 4096ull;
+
+static bool CheckRegistryRootResolveOptions(
+    pc_compat::ScarlettResourceAddressRegistry& registry, UINT64 baseVa, ID3D12Resource* native)
+{
+    using Registry = pc_compat::ScarlettResourceAddressRegistry;
+    constexpr UINT64 kChildOffset = 256ull;
+    constexpr UINT64 kChildBytes = 512ull;
+    const UINT64 childVa = baseVa + kChildOffset;
+    auto childDesc = native->GetDesc();
+    // The registry uses the planned buffer width to size a lazy registration.
+    childDesc.Width = kChildBytes;
+    auto parent = registry.Register(baseVa, kComputeRootScratchBytes, native);
+    // A lazy proxy can reach refcount zero before its registration is removed.
+    // Deny reference acquisition to exercise that window without a timing race.
+    auto retiringProxy = registry.RegisterLazy(childVa, kChildBytes, native, childDesc, nullptr,
+        +[](ID3D12Resource*) noexcept { return false; });
+    if (!parent.Valid() || !retiringProxy.Valid()) return false;
+
+    Registry::ResolveOptions withReferences{};
+    withReferences.preferredDimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    auto nativeOnly = withReferences;
+    nativeOnly.includeProxy = false;
+    auto metadataOnly = nativeOnly;
+    metadataOnly.includeNative = false;
+    auto proxyOnly = withReferences;
+    proxyOnly.includeNative = false;
+
+    Registry::SpanMetadata metadata{};
+    Registry::ResolvedEntry hit{};
+    if (!registry.TryPeekAnyMetadata(childVa, metadata, D3D12_RESOURCE_DIMENSION_BUFFER) ||
+        !metadata.exactBase || !registry.ResolveAny(childVa, hit, withReferences) ||
+        hit.exactBase || hit.native.Get() != native || hit.offset != kChildOffset) {
+        return false;
+    }
+    if (!registry.ResolveAny(childVa, hit, metadataOnly) || !hit.exactBase ||
+        hit.backingBytes != kChildBytes || hit.native || hit.proxy) {
+        return false;
+    }
+    if (!registry.ResolveAny(childVa, hit, nativeOnly) || !hit.exactBase || hit.native || hit.proxy ||
+        !registry.ResolveAny(childVa, hit, proxyOnly) || hit.exactBase || hit.native || hit.proxy) {
+        return false;
+    }
+
+    retiringProxy.Reset();
+    auto liveProxy = registry.RegisterLazy(childVa, kChildBytes, native, childDesc);
+    return liveProxy.Valid() &&
+        registry.ResolveAny(childVa, hit, nativeOnly) && hit.exactBase && !hit.proxy &&
+        registry.ResolveAny(childVa, hit, withReferences) && hit.exactBase &&
+        hit.proxy.Get() == native && !hit.native && hit.backingBytes == kChildBytes;
+}
+
+static bool CheckComputeRootUmaFallback(ID3D12Device* device,
+    pc_compat::ScarlettResourceAddressRegistry& registry, ID3D12Resource* native)
+{
+    using namespace pc_compat::d3d12_internal::binding_detail;
+    using namespace pc_compat::scarlett_compute;
+    auto release = [](void* p) { if (p) VirtualFree(p, 0u, MEM_RELEASE); };
+    std::unique_ptr<void, decltype(release)> scratch(
+        VirtualAlloc(nullptr, kComputeRootScratchBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE), release);
+    if (!scratch) return false;
+    const UINT64 titleVa = reinterpret_cast<UINT64>(scratch.get());
+    ComputeRootVaResolveContext ctx{};
+    ctx.registry = &registry;
+    ctx.desktopDevice = device;
+    ResolvedRootGpuVa ignored{};
+    // Seed an exact negative decision before registering a native resource at
+    // this address. The same context must observe both registration changes.
+    if (ResolveComputeRootGpuVa(&ctx, titleVa, D3D12_ROOT_PARAMETER_TYPE_SRV, ignored)) {
+        std::puts("FAIL: PHASE26 unregistered SRV resolved without a UMA pool");
+        return false;
+    }
+    {
+        auto registered = registry.Register(titleVa, kComputeRootScratchBytes, native);
+        if (!registered.Valid() || !CheckComputeRootSrv(ctx, titleVa, native, kComputeRootScratchBytes)) {
+            std::puts("FAIL: PHASE26 Compute Root missed the new exact 4 KiB registration");
+            return false;
+        }
+    }
+    if (ResolveComputeRootGpuVa(&ctx, titleVa, D3D12_ROOT_PARAMETER_TYPE_SRV, ignored)) {
+        std::puts("FAIL: PHASE26 Compute Root kept the removed registration");
+        return false;
+    }
+
+    UmaRootBufferPool pool(UmaRootBufferPool::kMinTileBytes, 2u * UmaRootBufferPool::kMinTileBytes);
+    ctx.umaPool = &pool;
+    const auto checkStagedCbv = [&](uint32_t marker, ResolvedRootGpuVa& out) {
+        std::memcpy(scratch.get(), &marker, sizeof(marker));
+        if (!ResolveComputeRootGpuVa(&ctx, titleVa, D3D12_ROOT_PARAMETER_TYPE_CBV, out) ||
+            !out.resource || out.isUmaPoolBacked || out.remainingBytes < sizeof(marker)) {
+            return false;
+        }
+        D3D12_HEAP_PROPERTIES props{};
+        if (FAILED(out.resource->GetHeapProperties(&props, nullptr)) || props.Type != D3D12_HEAP_TYPE_UPLOAD) {
+            return false;
+        }
+        const auto base = out.resource->GetGPUVirtualAddress();
+        if (out.desc.Width < sizeof(marker) || out.gpuVirtualAddress < base ||
+            out.gpuVirtualAddress - base > out.desc.Width - sizeof(marker)) {
+            return false;
+        }
+        const SIZE_T offset = static_cast<SIZE_T>(out.gpuVirtualAddress - base);
+        const D3D12_RANGE read{offset, offset + sizeof(marker)};
+        void* mapped = nullptr;
+        if (FAILED(out.resource->Map(0u, &read, &mapped)) || !mapped) return false;
+        uint32_t staged = 0u;
+        std::memcpy(&staged, static_cast<const uint8_t*>(mapped) + offset, sizeof(staged));
+        const D3D12_RANGE noWrite{0u, 0u};
+        out.resource->Unmap(0u, &noWrite);
+        return staged == marker;
+    };
+    ResolvedRootGpuVa firstCbv{}, updatedCbv{};
+    if (!checkStagedCbv(0x49EDAC71u, firstCbv) || !checkStagedCbv(0x5A0BDB38u, updatedCbv) ||
+        firstCbv.gpuVirtualAddress == updatedCbv.gpuVirtualAddress) {
+        std::puts("FAIL: PHASE26 Compute Root did not stage both UMA CBV snapshots");
+        return false;
+    }
+    if (!CheckRegistryRootResolveOptions(registry, titleVa, native)) {
+        std::puts("FAIL: PHASE26 ResolveAny did not preserve the selected span for each reference option");
+        return false;
+    }
+    return true;
+}
+
+static int TestPhase26RootRefreshAndOverlappingBufferAliases(bool rootLookupOnly = false)
 {
     using namespace pc_compat::d3d12_internal;
     using Microsoft::WRL::ComPtr;
@@ -8932,7 +9505,36 @@ static int TestPhase26RootRefreshAndOverlappingBufferAliases()
     auto reg = pc_compat::ScarlettResourceAddressRegistry::Create();
     auto parentReg = reg->Register(baseVa, kPoolBytes, parentBuf.Get());
     auto childReg = reg->Register(baseVa + kChildOff, kChildBytes, childBuf.Get());
+    binding_detail::ComputeRootVaResolveContext parentFirst{};
+    parentFirst.registry = reg.get();
+    binding_detail::ComputeRootVaResolveContext childFirst{};
+    childFirst.registry = reg.get();
+    const UINT64 childVa = baseVa + kChildOff;
+    const bool exactRootsMatch = CheckComputeRootSrv(parentFirst, baseVa, parentBuf.Get(), kPoolBytes) &&
+        CheckComputeRootSrv(parentFirst, childVa, childBuf.Get(), kChildBytes) &&
+        CheckComputeRootSrv(childFirst, childVa, childBuf.Get(), kChildBytes) &&
+        CheckComputeRootSrv(childFirst, baseVa, parentBuf.Get(), kPoolBytes);
     auto siblingReg = reg->Register(baseVa + kChildOff, kChildBytes, siblingBuf.Get());
+    if (!exactRootsMatch || !CheckComputeRootSrv(parentFirst, childVa, siblingBuf.Get(), kChildBytes)) {
+        VirtualFree(backingMem, 0u, MEM_RELEASE);
+        std::puts("FAIL: PHASE26 Compute Root did not preserve exact child selection across cache order or registration changes");
+        return 1;
+    }
+    auto rootScratchBuf = makeBuf(kComputeRootScratchBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+    if (!rootScratchBuf) {
+        VirtualFree(backingMem, 0u, MEM_RELEASE);
+        std::puts("FAIL: PHASE26 exact Compute Root buffer creation failed");
+        return 1;
+    }
+    if (!CheckComputeRootUmaFallback(device.Get(), *reg, rootScratchBuf.Get())) {
+        VirtualFree(backingMem, 0u, MEM_RELEASE);
+        return 1;
+    }
+    if (rootLookupOnly) {
+        VirtualFree(backingMem, 0u, MEM_RELEASE);
+        std::puts("PASS: Compute Root exact address selection, registry changes and UMA CBV staging");
+        return 0;
+    }
 
     if (!reg->HasOverlappingBufferAlias(baseVa + kChildOff, kChildBytes, siblingBuf.Get()) ||
         !reg->HasOverlappingBufferAlias(baseVa + kChildOff, kChildBytes, childBuf.Get()) ||
@@ -9092,6 +9694,33 @@ static int TestPhase26RootRefreshAndOverlappingBufferAliases()
     // and small-child -> parent/siblings separately.
     auto upload = makeBuf(kChildBytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
     auto aliasReadback = makeBuf(256ull, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+    const auto transitionAlias = [&](ID3D12Resource* res, D3D12_RESOURCE_STATES before,
+                                     D3D12_RESOURCE_STATES after) {
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition = {res, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after};
+        list->ResourceBarrier(1u, &barrier);
+    };
+    const auto submitAliasVerification = [&](UINT64 fenceValue, std::span<const UINT32> expected) {
+        if (FAILED(list->Close())) return false;
+        queue->ExecuteCommandLists(1u, lists);
+        if (FAILED(queue->Signal(fence.Get(), fenceValue))) return false;
+        HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!done) return false;
+        bool completed = fence->GetCompletedValue() >= fenceValue;
+        if (!completed && SUCCEEDED(fence->SetEventOnCompletion(fenceValue, done))) {
+            completed = WaitForSingleObject(done, 5000u) == WAIT_OBJECT_0;
+        }
+        CloseHandle(done);
+        if (!completed || FAILED(device->GetDeviceRemovedReason())) return false;
+        void* actual = nullptr;
+        const D3D12_RANGE bytes{0u, expected.size_bytes()};
+        if (FAILED(aliasReadback->Map(0u, &bytes, &actual)) || !actual) return false;
+        const bool same = std::memcmp(actual, expected.data(), bytes.End) == 0;
+        const D3D12_RANGE noWrite{};
+        aliasReadback->Unmap(0u, &noWrite);
+        return same;
+    };
     auto verifyPropagation = [&](ID3D12Resource* writer, UINT64 writerOffset,
                                  UINT32 seed, UINT64 fenceValue) -> bool {
         if (!upload || !aliasReadback || fence->GetCompletedValue() < fenceValue - 1ull ||
@@ -9107,33 +9736,27 @@ static int TestPhase26RootRefreshAndOverlappingBufferAliases()
         const D3D12_RANGE written{0u, static_cast<SIZE_T>(kChildBytes)};
         upload->Unmap(0u, &written);
 
-        auto transition = [&](ID3D12Resource* res, D3D12_RESOURCE_STATES before,
-                              D3D12_RESOURCE_STATES after) {
-            D3D12_RESOURCE_BARRIER barrier{};
-            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            barrier.Transition.pResource = res;
-            barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-            barrier.Transition.StateBefore = before;
-            barrier.Transition.StateAfter = after;
-            list->ResourceBarrier(1u, &barrier);
-        };
-        transition(writer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
-        list->CopyBufferRegion(writer, writerOffset, upload.Get(), 0u, kChildBytes);
-        transition(writer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
-
         ComPtr<ID3D12GraphicsCommandList> nativeCopy = list;
         std::unique_ptr<ScarlettCommandList, decltype(&ScarlettCommandList::Release)> compatList(
             new ScarlettCommandList(std::move(nativeCopy), alloc.Get(), false, nullptr),
             &ScarlettCommandList::Release);
         compatList->resourceRegistry = reg;
-        PropagateSelectiveComputeUavCrossAliases(compatList.get(), std::span(&writer, 1u));
+        const ComputeBufferAliasWriter writerRange{writer, writerOffset, writerOffset + kChildBytes};
+        std::vector<ComputeBufferAliasCopy> copies;
+        if (FAILED(PrepareComputeUavCrossAliasCopies(compatList.get(), std::span(&writerRange, 1u), copies))) {
+            return false;
+        }
+        transitionAlias(writer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        list->CopyBufferRegion(writer, writerOffset, upload.Get(), 0u, kChildBytes);
+        transitionAlias(writer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+        PropagateSelectiveComputeUavCrossAliases(compatList.get(), copies);
 
         std::vector<UINT32> expected;
         auto sample = [&](ID3D12Resource* res, UINT64 localOff, UINT64 sourceOff) {
-            transition(res, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            transitionAlias(res, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
             list->CopyBufferRegion(aliasReadback.Get(), expected.size() * sizeof(UINT32),
                                    res, localOff, sizeof(UINT32));
-            transition(res, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+            transitionAlias(res, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
             expected.push_back(seed + static_cast<UINT32>(sourceOff / sizeof(UINT32)));
         };
         if (writer != parentBuf.Get()) {
@@ -9152,23 +9775,7 @@ static int TestPhase26RootRefreshAndOverlappingBufferAliases()
             sample(extraBuffers[i].Get(), 0ull, off);
             sample(extraBuffers[i].Get(), 65536ull - sizeof(UINT32), off + 65536ull - sizeof(UINT32));
         }
-        if (FAILED(list->Close())) return false;
-        queue->ExecuteCommandLists(1u, lists);
-        if (FAILED(queue->Signal(fence.Get(), fenceValue))) return false;
-        HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        if (!done) return false;
-        bool completed = fence->GetCompletedValue() >= fenceValue;
-        if (!completed && SUCCEEDED(fence->SetEventOnCompletion(fenceValue, done))) {
-            completed = WaitForSingleObject(done, 5000u) == WAIT_OBJECT_0;
-        }
-        CloseHandle(done);
-        if (!completed || FAILED(device->GetDeviceRemovedReason())) return false;
-        void* actual = nullptr;
-        const D3D12_RANGE bytes{0u, expected.size() * sizeof(UINT32)};
-        if (FAILED(aliasReadback->Map(0u, &bytes, &actual)) || !actual) return false;
-        const bool same = std::memcmp(actual, expected.data(), bytes.End) == 0;
-        aliasReadback->Unmap(0u, &noRead);
-        return same;
+        return submitAliasVerification(fenceValue, expected);
     };
 
     const bool largeWriterOk = verifyPropagation(parentBuf.Get(), kChildOff, 0x26A00000u, 2ull);
@@ -9197,6 +9804,169 @@ static int TestPhase26RootRefreshAndOverlappingBufferAliases()
         return 1;
     }
     std::puts("PASS: PHASE26 unsized root refresh, 12-alias lookup, wide-span lookup, and bidirectional GPU alias propagation");
+    return 0;
+}
+
+static int TestPhase26MultiWriterAliases()
+{
+    using namespace pc_compat::d3d12_internal;
+    using pc_compat::translated_detail::CreateDefaultBuffer;
+    using pc_compat::translated_detail::MakeTransitionBarrier;
+    using Microsoft::WRL::ComPtr;
+
+    constexpr UINT64 kChildOffset = 64ull * 1024ull;
+    constexpr UINT64 kChildBytes = 64ull * 1024ull;
+    constexpr UINT32 kFirstValue = 0x26A12345u;
+    constexpr UINT32 kSecondValue = 0x26B45678u;
+    constexpr UINT32 expected[]{kFirstValue, kSecondValue, kFirstValue, kSecondValue, kFirstValue, kSecondValue};
+    constexpr char shader[] =
+        "RWBuffer<uint> first : register(u0);\n"
+        "RWBuffer<uint> second : register(u1);\n"
+        "[numthreads(1,1,1)] void main() { first[0] = 0x26A12345u; second[0] = 0x26B45678u; }\n";
+
+    ComPtr<ID3D12Device> device;
+    if (!CreateOracleD3D12Device(device)) {
+        std::puts("PHASE26-MULTI BLOCKED: native D3D12 device unavailable");
+        return 2;
+    }
+    ComPtr<ID3D12Resource> parent, sibling, child;
+    if (FAILED(CreateDefaultBuffer(device.Get(), kChildOffset + kChildBytes, true, parent)) ||
+        FAILED(CreateDefaultBuffer(device.Get(), kChildBytes, true, sibling)) ||
+        FAILED(CreateDefaultBuffer(device.Get(), kChildBytes, false, child))) {
+        std::puts("FAIL: PHASE26-MULTI create alias buffers");
+        return 1;
+    }
+    std::vector<uint8_t> titleBacking(kChildOffset + kChildBytes);
+    const UINT64 titleVa = reinterpret_cast<UINT64>(titleBacking.data());
+    auto registry = pc_compat::ScarlettResourceAddressRegistry::Create();
+    auto parentReg = registry->Register(titleVa, titleBacking.size(), parent.Get());
+    auto siblingReg = registry->Register(titleVa + kChildOffset, kChildBytes, sibling.Get());
+    auto childReg = registry->Register(titleVa + kChildOffset, kChildBytes, child.Get());
+    if (!parentReg.Valid() || !siblingReg.Valid() || !childReg.Valid()) {
+        std::puts("FAIL: PHASE26-MULTI register title alias ranges");
+        return 1;
+    }
+
+    D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2u, 0u, 0u, 0u};
+    D3D12_ROOT_PARAMETER param{};
+    param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    param.DescriptorTable = {1u, &range};
+    D3D12_ROOT_SIGNATURE_DESC rsDesc{1u, &param, 0u, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    std::vector<uint8_t> bytecode;
+    ComPtr<ID3D12RootSignature> root;
+    if (!CompileTestHlsl(shader, "phase26_alias_writers.hlsl", bytecode) ||
+        !SerializeOracleRootSignature(device.Get(), rsDesc, root)) {
+        std::puts("FAIL: PHASE26-MULTI create compute shader and root signature");
+        return 1;
+    }
+    D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc{};
+    psoDesc.pRootSignature = root.Get();
+    psoDesc.CS = {bytecode.data(), bytecode.size()};
+    D3D12_DESCRIPTOR_HEAP_DESC heapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2u,
+                                        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+    D3D12_HEAP_PROPERTIES readbackHeap{};
+    readbackHeap.Type = D3D12_HEAP_TYPE_READBACK;
+    readbackHeap.CreationNodeMask = 1u;
+    readbackHeap.VisibleNodeMask = 1u;
+    auto readbackDesc = child->GetDesc();
+    readbackDesc.Width = sizeof(expected);
+    D3D12_COMMAND_QUEUE_DESC queueDesc{};
+    ComPtr<ID3D12PipelineState> pso;
+    ComPtr<ID3D12DescriptorHeap> heap;
+    ComPtr<ID3D12Resource> readback;
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> native;
+    ComPtr<ID3D12Fence> fence;
+    if (FAILED(device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&pso))) ||
+        FAILED(device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&heap))) ||
+        FAILED(device->CreateCommittedResource(&readbackHeap, D3D12_HEAP_FLAG_NONE, &readbackDesc,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback))) ||
+        FAILED(device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&queue))) ||
+        FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) ||
+        FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), pso.Get(),
+            IID_PPV_ARGS(&native))) || FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) {
+        std::puts("FAIL: PHASE26-MULTI create GPU test state");
+        return 1;
+    }
+
+    ComPtr<ID3D12GraphicsCommandList> nativeCopy = native;
+    std::unique_ptr<ScarlettCommandList, decltype(&ScarlettCommandList::Release)> list(
+        new ScarlettCommandList(std::move(nativeCopy), allocator.Get(), false, nullptr),
+        &ScarlettCommandList::Release);
+    list->resourceRegistry = registry;
+    const ComputeBufferAliasWriter ambiguous[]{{parent.Get()}, {sibling.Get()}};
+    std::vector<ComputeBufferAliasCopy> copies;
+    if (PrepareComputeUavCrossAliasCopies(list.get(), ambiguous, copies) != DXGI_ERROR_UNSUPPORTED ||
+        !copies.empty()) {
+        std::puts("FAIL: PHASE26-MULTI ambiguous overlap retained a copy plan");
+        return 1;
+    }
+
+    // Both UAVs view exactly one DWORD of the same title range, but their native buffers differ.
+    // The shader writes adjacent DWORDs in one dispatch, so copying either entire backing loses the other write.
+    const ComputeBufferAliasWriter disjoint[]{
+        {parent.Get(), kChildOffset, kChildOffset + sizeof(UINT32)},
+        {sibling.Get(), sizeof(UINT32), 2u * sizeof(UINT32)}};
+    if (FAILED(PrepareComputeUavCrossAliasCopies(list.get(), disjoint, copies)) || copies.empty()) {
+        std::puts("FAIL: PHASE26-MULTI disjoint views were not admitted for propagation");
+        return 1;
+    }
+    auto handle = heap->GetCPUDescriptorHandleForHeapStart();
+    const UINT descriptorStep = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
+    view.Format = DXGI_FORMAT_R32_UINT;
+    view.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    view.Buffer.NumElements = 1u;
+    for (const auto& writer : disjoint) {
+        view.Buffer.FirstElement = writer.begin / sizeof(UINT32);
+        device->CreateUnorderedAccessView(writer.resource, nullptr, &view, handle);
+        handle.ptr += descriptorStep;
+        const auto barrier = MakeTransitionBarrier(
+            writer.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        native->ResourceBarrier(1u, &barrier);
+    }
+    ID3D12DescriptorHeap* const heaps[]{heap.Get()};
+    native->SetDescriptorHeaps(1u, heaps);
+    native->SetComputeRootSignature(root.Get());
+    native->SetComputeRootDescriptorTable(0u, heap->GetGPUDescriptorHandleForHeapStart());
+    native->Dispatch(1u, 1u, 1u);
+    for (const auto& writer : disjoint) {
+        const auto barrier = MakeTransitionBarrier(
+            writer.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+        native->ResourceBarrier(1u, &barrier);
+    }
+    PropagateSelectiveComputeUavCrossAliases(list.get(), copies);
+
+    ID3D12Resource* const readers[]{parent.Get(), sibling.Get(), child.Get()};
+    constexpr UINT64 kReadBytes = 2u * sizeof(UINT32);
+    for (size_t i = 0u; i < std::size(readers); ++i) {
+        auto barrier = MakeTransitionBarrier(readers[i], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        native->ResourceBarrier(1u, &barrier);
+        native->CopyBufferRegion(readback.Get(), i * kReadBytes, readers[i], i == 0u ? kChildOffset : 0ull, kReadBytes);
+        std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+        native->ResourceBarrier(1u, &barrier);
+    }
+    if (FAILED(native->Close())) return 1;
+    HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!done) return 1;
+    ID3D12CommandList* const submitted[]{native.Get()};
+    queue->ExecuteCommandLists(1u, submitted);
+    const bool completed = SUCCEEDED(queue->Signal(fence.Get(), 1ull)) &&
+        SUCCEEDED(fence->SetEventOnCompletion(1ull, done)) && WaitForSingleObject(done, 5000u) == WAIT_OBJECT_0;
+    CloseHandle(done);
+    if (!completed || FAILED(device->GetDeviceRemovedReason())) return 1;
+    const D3D12_RANGE read{0u, sizeof(expected)};
+    void* mapped = nullptr;
+    if (FAILED(readback->Map(0u, &read, &mapped)) || !mapped) return 1;
+    const bool same = std::memcmp(mapped, expected, sizeof(expected)) == 0;
+    const D3D12_RANGE noWrite{};
+    readback->Unmap(0u, &noWrite);
+    if (!same) {
+        std::puts("FAIL: PHASE26-MULTI both UAV values must survive in all three backings");
+        return 1;
+    }
+    std::puts("PASS: PHASE26-MULTI one dispatch preserved both UAV writes in all three backings");
     return 0;
 }
 
@@ -9258,6 +10028,127 @@ static int TestRootPoolConcurrentRetirement()
     return ok ? 0 : 1;
 }
 
+static int TestUniformQuadSampleMask()
+{
+    using namespace pc_compat::d3d12_internal;
+    using namespace pc_compat::d3d12_internal::translated_gfx_detail;
+    namespace cache = pc_compat::translated_shader_cache;
+    using Registry = pc_compat::scarlett_pipeline::GraphicsPipelineRegistry;
+    using Microsoft::WRL::ComPtr;
+
+    const HMODULE dll = LoadLibraryW(L"d3d12.dll");
+    const auto createDevice = dll ? std::bit_cast<decltype(&D3D12CreateDevice)>(
+        GetProcAddress(dll, "D3D12CreateDevice")) : nullptr;
+    const auto serializeRoot = dll ? std::bit_cast<decltype(&D3D12SerializeRootSignature)>(
+        GetProcAddress(dll, "D3D12SerializeRootSignature")) : nullptr;
+    ComPtr<ID3D12Device> device;
+    ComPtr<ID3DBlob> rootBlob;
+    ComPtr<ID3D12RootSignature> root;
+    D3D12_ROOT_SIGNATURE_DESC rootDesc{};
+    std::vector<uint8_t> vs;
+    if (!createDevice || !serializeRoot ||
+        FAILED(createDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device))) ||
+        FAILED(serializeRoot(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rootBlob, nullptr)) ||
+        FAILED(device->CreateRootSignature(0u, rootBlob->GetBufferPointer(),
+                                         rootBlob->GetBufferSize(), IID_PPV_ARGS(&root))) ||
+        !CompileTestHlsl("float4 main(uint v : SV_VertexID) : SV_Position {"
+                         "return float4(float(v & 1u), float(v >> 1u), 0, 1); }",
+                         "sample_mask_vs.hlsl", vs, "vs_5_0")) {
+        std::puts("QUAD-MASK BLOCKED: native PSO fixture unavailable");
+        return 2;
+    }
+
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
+    desc.pRootSignature = root.Get();
+    desc.VS = {vs.data(), vs.size()};
+    desc.SampleMask = 0u;
+    desc.SampleDesc = {1u, 0u};
+    desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    desc.RasterizerState.DepthClipEnable = TRUE;
+    desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    ComPtr<ID3D12PipelineState> baked;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> native;
+    if (FAILED(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&baked))) ||
+        FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) ||
+        FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(),
+                                         nullptr, IID_PPV_ARGS(&native)))) {
+        std::puts("QUAD-MASK BLOCKED: baked PSO or command list creation failed");
+        return 2;
+    }
+
+    const auto registry = std::make_shared<Registry>();
+    Registry::Registration registration;
+    const void* titlePso = &registration;
+    const auto plan = cache::PackCache::CloneGraphicsPlanWithFixedState({}, desc, false);
+    if (!plan || FAILED(registry->RegisterCreatedPipeline(titlePso, nullptr, root.Get(), root.Get(),
+                                                          registration)) ||
+        FAILED(registry->AttachTranslatedOverlay(titlePso, baked.Get(), root.Get(), plan))) {
+        return 2;
+    }
+    const auto binding = registry->Find(titlePso);
+    if (!binding || !binding->translatedOverlay.Slot()) {
+        return 2;
+    }
+    unsigned variantCreates = 0;
+    binding->translatedOverlay.Slot()->SetTargetVariantFactory(
+        [&](const Registry::TranslatedOverlay& base, const Registry::GraphicsTargetSignature& sig)
+            -> std::shared_ptr<const Registry::TranslatedOverlay> {
+            if (!sig.sampleMaskOverride || sig.sampleCount != 1u) return {};
+            ++variantCreates;
+            auto variant = std::make_shared<Registry::TranslatedOverlay>();
+            auto maskedDesc = desc;
+            maskedDesc.SampleMask = *sig.sampleMaskOverride;
+            if (FAILED(device->CreateGraphicsPipelineState(&maskedDesc, IID_PPV_ARGS(&variant->pipeline)))) {
+                return {};
+            }
+            variant->root = root;
+            variant->plan = cache::PackCache::CloneGraphicsPlanWithFixedState(*base.plan, maskedDesc, false);
+            return variant;
+        });
+
+    std::unique_ptr<ScarlettCommandList, decltype(&ScarlettCommandList::Release)> list(
+        new ScarlettCommandList(std::move(native), allocator.Get(), false, nullptr),
+        &ScarlettCommandList::Release);
+    const auto* vtable = GetScarlettCommandListVTable(true, true, false);
+    if (!list->stream.Initialize(vtable, 64u)) return 2;
+    list->pipelineRegistry = registry;
+    using BindFn = void(STDMETHODCALLTYPE*)(ScarlettCommandList*, const void*);
+    using MaskFn = void(STDMETHODCALLTYPE*)(ScarlettCommandList*, UINT64);
+    const auto bind = std::bit_cast<BindFn>(vtable[0xC8 / sizeof(FARPROC)]);
+    const auto setMask = std::bit_cast<MaskFn>(vtable[0x470 / sizeof(FARPROC)]);
+    bind(list.get(), titlePso);
+    setMask(list.get(), UINT64_MAX);
+    const auto masked = ResolveDemandedGraphicsPipeline(*list, *binding);
+    if (list->graphicsRecording.Active() != binding || !masked.pipeline ||
+        masked.pipeline == baked.Get() || !masked.plan || masked.plan->sampleMask != 1u ||
+        ResolveDemandedGraphicsPipeline(*list, *binding, true).pipeline != masked.pipeline) {
+        std::puts("FAIL: QUAD-MASK full dynamic coverage did not replace baked zero");
+        return 1;
+    }
+    setMask(list.get(), 0x000000000000FFFFull);
+    if (ResolveDemandedGraphicsPipeline(*list, *binding).pipeline != baked.Get()) {
+        std::puts("FAIL: QUAD-MASK nonuniform coverage leaked the previous native override");
+        return 1;
+    }
+    setMask(list.get(), UINT64_MAX);
+    if (ResolveDemandedGraphicsPipeline(*list, *binding).pipeline != masked.pipeline ||
+        variantCreates != 1u) {
+        std::puts("FAIL: QUAD-MASK identical effective coverage missed the variant cache");
+        return 1;
+    }
+    bind(list.get(), titlePso);
+    if (ResolveDemandedGraphicsPipeline(*list, *binding).pipeline != baked.Get() ||
+        FAILED(ScarlettCommandList::Close(list.get()))) {
+        std::puts("FAIL: QUAD-MASK title PSO rebind did not restore baked coverage");
+        return 1;
+    }
+    std::puts("PASS: QUAD-MASK title state, full override, variant reuse, and baked rebind");
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     using TableCache = pc_compat::d3d12_internal::uma_refresh_detail::ThreadLocalScratch;
@@ -9265,6 +10156,12 @@ int main(int argc, char** argv)
         sizeof(TableCache::tableCache), sizeof(TableCache::SimpleTableCacheEntry),
         pc_compat::UmaPageEpochRadix::SharedInstance().EstimatedMemoryBytes());
     if (argc == 2 && std::strcmp(argv[1], "--root-retirement") == 0) return TestRootPoolConcurrentRetirement();
+    if (argc == 2 && std::strcmp(argv[1], "--root-exact-lookup") == 0)
+        return TestPhase26RootRefreshAndOverlappingBufferAliases(true);
+    if (argc == 2 && std::strcmp(argv[1], "--gpu-alias-multi-writer") == 0)
+        return TestPhase26MultiWriterAliases();
+    if (argc == 2 && std::strcmp(argv[1], "--quad-sample-mask") == 0) return TestUniformQuadSampleMask();
+    if (const int quadMask = TestUniformQuadSampleMask(); quadMask != 0) return quadMask;
     if (const int rootRetire = TestRootPoolConcurrentRetirement(); rootRetire != 0) return rootRetire;
     if (argc == 2 && std::strcmp(argv[1], "--backing-retirement") == 0) {
         const int binding = TestNativeBackingRetirement();
@@ -9326,11 +10223,13 @@ int main(int argc, char** argv)
     const int phase20 = TestPhase20MirrorRoUnarmedFastSkipAndMutation();
     const int phase21 = TestPhase21WbAvx2HashAndMirrorFastPath();
     const int phase26 = TestPhase26RootRefreshAndOverlappingBufferAliases();
+    const int multiAlias = TestPhase26MultiWriterAliases();
     if (uma != 0 || xmemUma != 0 || uma03 != 0 || desc02 != 0 || uav01 != 0 || lazyVis != 0 || prologue != 0 || hotSubRo != 0 || wcStream != 0 || descShare != 0 || bugA != 0 || bugB != 0 || bugD != 0 || phase6b != 0 || phase7aRing != 0 || phase7aDs != 0 || phase9aGpu != 0 || phase10aRo != 0 || phase11aRoot != 0 || phase12a != 0 || phase13a != 0 || phase14 != 0 || phase16 != 0 || phase17 != 0 || phase18 != 0 || phase19 != 0 || phase20 != 0 || phase21 != 0 || phase26 != 0) {
         std::printf("FAIL: binding/UMA regressions (UMA-01=%d XMEM-UMA=%d UMA-03=%d DESC-02=%d UAV-01=%d LAZY-VIS=%d PROLOGUE=%d HOTSUB-RO=%d WC-STREAM=%d DESC-SHARE=%d BUG-A=%d BUG-B=%d BUG-D=%d PHASE6B=%d PHASE7A-RING=%d PHASE7A-DS=%d PHASE9A-GPU=%d PHASE10A-RO=%d PHASE11A-ROOT=%d PHASE12A=%d PHASE13A=%d PHASE14=%d PHASE16=%d PHASE17=%d PHASE18=%d PHASE19=%d PHASE20=%d PHASE21=%d PHASE26=%d)\n",
             uma, xmemUma, uma03, desc02, uav01, lazyVis, prologue, hotSubRo, wcStream, descShare, bugA, bugB, bugD, phase6b, phase7aRing, phase7aDs, phase9aGpu, phase10aRo, phase11aRoot, phase12a, phase13a, phase14, phase16, phase17, phase18, phase19, phase20, phase21, phase26);
         return 1;
     }
+    if (multiAlias != 0) return multiAlias;
     std::puts("PASS: binding/UMA coherency, span coalescing, graphics scans, and post-dispatch UAV barriers");
     return 0;
 }

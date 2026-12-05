@@ -102,6 +102,7 @@ struct GraphicsTargetSignature {
     DXGI_FORMAT rtvFormats[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
     DXGI_FORMAT dsvFormat = DXGI_FORMAT_UNKNOWN;
     UINT sampleCount = 1u;
+    std::optional<UINT> sampleMaskOverride;
 
     void Normalize() noexcept
     {
@@ -117,7 +118,7 @@ struct GraphicsTargetSignature {
     [[nodiscard]] bool operator==(const GraphicsTargetSignature& other) const noexcept
     {
         if (numRtvs != other.numRtvs || dsvFormat != other.dsvFormat ||
-            sampleCount != other.sampleCount) {
+            sampleCount != other.sampleCount || sampleMaskOverride != other.sampleMaskOverride) {
             return false;
         }
         const UINT count = (std::min)(
@@ -147,6 +148,7 @@ struct GraphicsTargetSignatureHash {
         }
         mix(static_cast<uint64_t>(sig.dsvFormat));
         mix(sig.sampleCount ? sig.sampleCount : 1u);
+        mix(sig.sampleMaskOverride ? (UINT64{1} << 32u) | *sig.sampleMaskOverride : 0ull);
         return static_cast<size_t>(h);
     }
 };
@@ -454,7 +456,7 @@ public:
                     return nullptr;
                 }
                 const UINT baseSamples = base->plan->sampleCount ? base->plan->sampleCount : 1u;
-                if (sig.sampleCount == baseSamples &&
+                if (!sig.sampleMaskOverride && sig.sampleCount == baseSamples &&
                     sig.numRtvs == base->plan->numRenderTargets &&
                     sig.dsvFormat == base->plan->dsvFormat) {
                     bool sameFormats = true;
@@ -478,7 +480,7 @@ public:
                 if (targetVariantFactory) {
                     factoryCopy = targetVariantFactory;
                     baseKeep = latest;
-                } else if (colorSpaceFactory &&
+                } else if (!sig.sampleMaskOverride && colorSpaceFactory &&
                            sig.numRtvs == 1u && sig.sampleCount == baseSamples &&
                            base->plan->numRenderTargets == 1u &&
                            sig.dsvFormat == base->plan->dsvFormat &&
@@ -525,7 +527,7 @@ public:
                 const pc_compat::translated_shader_cache::TranslatedGraphicsPlan& plan,
                 const GraphicsTargetSignature& sig) noexcept -> bool {
                 const UINT planSamples = plan.sampleCount ? plan.sampleCount : 1u;
-                if (sig.sampleCount != planSamples ||
+                if (sig.sampleMaskOverride || sig.sampleCount != planSamples ||
                     sig.numRtvs != plan.numRenderTargets ||
                     sig.dsvFormat != plan.dsvFormat) {
                     return false;

@@ -51,23 +51,6 @@ void LogDeviceRemovedOnce(
     ScarlettCommandQueue* queue, const char* operation, HRESULT hr,
     UINT count, UINT64 frameToken) noexcept;
 
-inline bool SafeCopyUmaAddrZeroExcept(
-    UINT64 addr,
-    void* dst,
-    SIZE_T bytes) noexcept
-{
-    if (!dst || addr < 0x10000ull) {
-        return false;
-    }
-    if (bytes == 0u) {
-        return true;
-    }
-    return pc_compat::uma_upload::FastSafeCopyUmaBytesZeroExcept(
-        static_cast<uint64_t>(addr),
-        dst,
-        static_cast<size_t>(bytes));
-}
-
 std::shared_ptr<pc_compat::ScarlettVramBudget> LookupVramBudgetForSharedState(
     const ActivePassSharedState* shared) noexcept;
 

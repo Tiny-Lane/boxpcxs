@@ -268,7 +268,6 @@ HRESULT ScarlettDescriptorBridge::CreateHeap(const D3D12_DESCRIPTOR_HEAP_DESC& d
                 directCbvActiveGen_.load(std::memory_order_acquire), std::memory_order_release);
         }
         heap->bridgeUavShadowCounter_ = &totalUavShadowCount_;
-        heap->bridgeRawTwinShadowCounter_ = &totalRawTwinShadowCount_;
         heap->bridgeRawTwinShadowEpoch_ = &rawTwinShadowEpoch_;
         heap->owner_ = this;
         if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&

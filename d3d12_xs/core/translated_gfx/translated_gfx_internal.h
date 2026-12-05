@@ -143,7 +143,6 @@ struct TranslatedResolvers {
     };
     struct SyncedUavShadow {
         pc_compat::ScarlettDescriptorBridge::UavShadowEntry entry{};
-        D3D12_RESOURCE_STATES sourceState = D3D12_RESOURCE_STATE_COMMON;
         D3D12_RESOURCE_STATES bufferShadowUseState = D3D12_RESOURCE_STATE_COMMON;
         UINT64 bufferCopyBytes = 0ull;
     };
@@ -383,6 +382,8 @@ bool ResolveTranslatedComputeIndirectCommandSignature(
     const pc_compat::translated_shader_cache::TranslatedStagePlan& csPlan,
     const CommandSignatureMeta& sigMeta,
     ComPtr<ID3D12CommandSignature>& outCmdSig) noexcept;
+std::shared_ptr<pc_compat::ScarlettIndirectClampPass> AcquireDeviceIndirectClampPass(
+    ID3D12Device* device) noexcept;
 void ReleaseTranslatedIndirectCachesForDevice(ID3D12Device* device) noexcept;
 
 } // namespace pc_compat::d3d12_internal::translated_gfx_detail

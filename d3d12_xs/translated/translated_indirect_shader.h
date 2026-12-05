@@ -68,6 +68,7 @@ ByteAddressBuffer g_in19 : register(t20);
 RWByteAddressBuffer g_dstArgs : register(u0);
 #ifdef INDIRECT_DIAG_BUDGET
 // DWORD 0: converted cost (modulo 2^32); DWORD 1: individually clamped records.
+// With mesh probing enabled, DWORDs 2..5 hold the sampled input X and output XYZ.
 RWByteAddressBuffer g_budget : register(u1);
 static const uint kLimitedBit = 1u << 31;
 groupshared uint gs_cost[INDIRECT_GROUP_SIZE];
@@ -152,6 +153,10 @@ void ConvertRecord(Job job, uint record, uint activeCount, uint lane, uint valid
     bool limited = false;
     if (active) {
         first.x = LoadInput(job.srcSlot, src);
+#ifdef INDIRECT_MESH_PROBE
+        const bool sampleMesh = (job.flags & (1u << 30)) != 0u;
+        const uint inputX = first.x;
+#endif
         if (draw) {
             first.y = LoadInput(job.srcSlot, src + 4u);
             first.zw = uint2(LoadInput(job.srcSlot, src + 8u), LoadInput(job.srcSlot, src + 12u));
@@ -191,12 +196,19 @@ void ConvertRecord(Job job, uint record, uint activeCount, uint lane, uint valid
                 cost = first.x * first.y * first.z * 64u;
             }
         } else if (first.x <= kMaxMeshGroups) {
+            // Both console signatures use only X. CalcChunkOffsets can leave
+            // Y and Z zero in the title's ordinary 12-byte Mesh record.
             first.yz = uint2(1u, 1u);
             cost = first.x * 128u;
         } else {
             first.x = 0u;
             limited = true;
         }
+#ifdef INDIRECT_MESH_PROBE
+        if (sampleMesh) {
+            g_budget.Store4(8u, uint4(inputX, first.xyz));
+        }
+#endif
     }
 #ifdef INDIRECT_DIAG_BUDGET
     NoteGroupWork(lane, validLanes, cost, limited);

@@ -7,7 +7,8 @@ namespace pc_compat {
 HRESULT ScarlettPresenter::Present(
     ID3D12CommandQueue* queue, UINT planeCount, const ScarlettPresentPlane* planes,
     IDXGIFactory2* factory, D3D12_RESOURCE_STATES plane0InitialState,
-    D3D12_RESOURCE_STATES plane1InitialState, UINT* submittedPlaneMask)
+    D3D12_RESOURCE_STATES plane1InitialState, UINT* submittedPlaneMask,
+    ScarlettCaptureFrame selectedFrame)
 {
     if (submittedPlaneMask) *submittedPlaneMask = 0u;
     std::lock_guard lock(mutex_);
@@ -261,6 +262,7 @@ HRESULT ScarlettPresenter::Present(
             captureFrame = ((diagnostic3dCount_ - 49u) % 12u == 0u);
         }
     }
+    const wchar_t* selectedDir = selectedFrame.present ? ScarlettGbufferCapture::OutputDir() : nullptr;
     if (captureFrame) {
         slot.captures[0].Record(device_.Get(), commands, source0, desiredSrcState, diagnostic3dCount_, 0);
         if (useCompose) slot.captures[1].Record(device_.Get(), commands, source1, desiredSrcState, diagnostic3dCount_, 1);
@@ -301,7 +303,12 @@ HRESULT ScarlettPresenter::Present(
         constexpr float black[4]{0, 0, 0, 1};
         commands.ClearRenderTargetView(rtv, black, 0, nullptr);
     }
-    if (captureFrame) slot.captures[2].Record(device_.Get(), commands, backbuffer.Get(), currentState, diagnostic3dCount_, 2);
+    if (selectedDir) {
+        slot.captures[2].Record(device_.Get(), commands, backbuffer.Get(), currentState, selectedFrame.scene, 2u,
+                                selectedDir, selectedFrame.present);
+    } else if (captureFrame) {
+        slot.captures[2].Record(device_.Get(), commands, backbuffer.Get(), currentState, diagnostic3dCount_, 2u);
+    }
     RenderOverlayOrRefreshTiming(
         commands, backbuffer.Get(), currentState, rtv, waitTicks, presentEntryTicks);
     Transition(commands, backbuffer.Get(), currentState, D3D12_RESOURCE_STATE_PRESENT);
@@ -313,6 +320,7 @@ HRESULT ScarlettPresenter::Present(
     slot.inFlightSource = source0;
     slot.inFlightSource1 = source1;
     ID3D12CommandList* lists[]{&commands};
+    if (selectedDir) ScarlettGbufferCapture::SealPresent(selectedFrame);
     queue->ExecuteCommandLists(1, lists);
     UINT flags = 0u;
     if (syncInterval_ == 0u && presentTearingEnabled_ &&

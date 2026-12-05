@@ -731,20 +731,22 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             targetLease.maxUavShadowRelSlot_ = (std::max)(targetLease.maxUavShadowRelSlot_, relSlotPlusOne);
         }
     };
-    const auto collectRangeMetaIntoLease = [&](UINT startSlot, UINT count, DynamicTableLease& targetLease) {
+    const auto collectRangeMetaIntoLease = [&](UINT startSlot, UINT count, DynamicTableLease& targetLease,
+                                               UINT relSlotBasePlusOne = 0u) {
         if (!matchedHeap->HasAnyMetaBitInRange(startSlot, count)) return;
         if (matchedHeap->uavShadowCount_.load(std::memory_order_acquire) != 0u) {
             std::shared_lock heapLock(matchedHeap->heapMutex_);
             for (UINT i = 0u; i < count; ++i) {
                 const UINT s = startSlot + i;
                 if (!matchedHeap->HasMetaBit(s)) continue;
+                const UINT relSlotPlusOne = relSlotBasePlusOne != 0u ? relSlotBasePlusOne + i : 0u;
                 const auto found = matchedHeap->uavShadowSlots_.find(s);
                 if (found != matchedHeap->uavShadowSlots_.end() && found->second.shadowResource) {
-                    pushUavShadow(targetLease, found->second, true, 0u);
+                    pushUavShadow(targetLease, found->second, true, relSlotPlusOne);
                 }
                 const auto rawFound = matchedHeap->rawTwinShadowSlots_.find(s);
                 if (rawFound != matchedHeap->rawTwinShadowSlots_.end() && rawFound->second.shadowResource) {
-                    pushUavShadow(targetLease, rawFound->second, true, 0u);
+                    pushUavShadow(targetLease, rawFound->second, true, relSlotPlusOne);
                 }
             }
         }
@@ -753,6 +755,41 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 targetLease.PushResource(tagBuf);
             }
         }
+    };
+    const auto snapshotNativeLease = [&](DynamicTableLease& targetLease, std::span<uint32_t> strides,
+                                         std::span<std::shared_ptr<const NativeView>> slotViews) {
+        const UINT count = static_cast<UINT>(strides.size());
+        const UINT dynBase = targetLease.BaseIndex();
+        const Span source{matchedHeap, index, count};
+        for (UINT attempt = 0u; attempt < 3u; ++attempt) {
+            // Materialization may wait for another thread's native commit, so
+            // acquire the source stripes only after it has had a chance to run.
+            MaterializeRange(*matchedHeap, index, count);
+            const ViewRangeLocks viewLocks(source);
+            if (HasUnpublishedNativeSlots(source)) continue;
+
+            for (UINT i = 0u; i < count; ++i) {
+                const UINT srcSlot = index + i;
+                strides[i] = matchedHeap->GetSlotEncodedStride(srcSlot);
+                if (matchedHeap->slotQuickKeys_[srcSlot].load(std::memory_order_acquire) == 0ull) continue;
+                const auto& views = matchedHeap->ViewStripe(srcSlot).views;
+                if (const auto found = views.find(srcSlot); found != views.end() && found->second) {
+                    targetLease.views_.push_back(found->second);
+                    if (!slotViews.empty()) slotViews[i] = found->second;
+                }
+            }
+            collectRangeMetaIntoLease(index, count, targetLease);
+            device_->CopyDescriptorsSimple(count,
+                {static_cast<SIZE_T>(matchedHeap->cpuRanges_[2].At(dynBase))},
+                matchedHeap->CpuAt(index), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            if (matchedHeap->HasRawTwinStaging() && matchedHeap->HasRawTwinSlot(dynBase + count - 1u)) {
+                device_->CopyDescriptorsSimple(count,
+                    matchedHeap->RawTwinVisibleCpuAt(dynBase), matchedHeap->RawTwinStagingCpuAt(index),
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            }
+            return true;
+        }
+        return false;
     };
     const auto applyNativeHalfView = [&](const NativeView& view, UINT dynSlot,
                                          D3D12_CPU_DESCRIPTOR_HANDLE dstSlot, DynamicTableLease& targetLease,
@@ -851,9 +888,9 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
         uint32_t* mapped = matchedHeap->liveStrideMapped_.load(std::memory_order_acquire);
         uint64_t* const mappedVa = matchedHeap->liveViewAddressMapped_.load(std::memory_order_acquire);
         const ScarlettResourceAddressRegistry* const vaReg =
-            mappedVa ? resourceRegistry_.load(std::memory_order_acquire) : nullptr;
+            mappedVa ? resourceRegistry_.get() : nullptr;
         const ScarlettResourceAddressRegistry* const ovLazyReg =
-            vaReg ? vaReg : resourceRegistry_.load(std::memory_order_acquire);
+            vaReg ? vaReg : resourceRegistry_.get();
         OverflowDescriptorCache* ovCache = EnsureOverflowDescriptorCache();
         ID3D12Resource* strideRes = nullptr;
         std::atomic<uint64_t>* const directSigs = matchedHeap->EnsureLastSyncedTokenSigs();
@@ -1554,55 +1591,62 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                 cpuMirrorStats_.nullSlots.fetch_add(1ull, std::memory_order_relaxed);
                             }
                         }
-                    } else if (matchedHeap->initialized_[srcSlot].load(std::memory_order_acquire) != 0u) {
-                        if (matchedHeap->IsDirty(srcSlot) ||
-                            ((matchedHeap->lazySrvCount_.load(std::memory_order_acquire) != 0u ||
-                              matchedHeap->lazyUavCount_.load(std::memory_order_acquire) != 0u) &&
-                             matchedHeap->HasMetaBit(srcSlot))) {
-                            flushCopyRun();
-                            MaterializeRange(*matchedHeap, srcSlot, 1u);
-                        }
-                        std::shared_ptr<const NativeView> slotNativeView;
-                        if (matchedHeap->viewStripes_ &&
-                            matchedHeap->slotQuickKeys_[srcSlot].load(std::memory_order_acquire) != 0ull) {
-                            auto& stripe = matchedHeap->ViewStripe(srcSlot);
-                            std::lock_guard stripeLock(stripe.mutex);
-                            const auto found = stripe.views.find(srcSlot);
-                            if (found != stripe.views.end() && found->second) {
-                                slotNativeView = found->second;
-                                if (mappedVa) chunkViewAddrs[i] = ComputeNativeViewTitleVa(*found->second, vaReg);
-                                lease->views_.push_back(found->second);
-                            }
-                        }
-                        if (matchedHeap->HasMetaBit(srcSlot)) {
-                            if (matchedHeap->uavShadowCount_.load(std::memory_order_acquire) != 0u) {
-                                std::shared_lock heapLock(matchedHeap->heapMutex_);
-                                const auto found = matchedHeap->uavShadowSlots_.find(srcSlot);
-                                if (found != matchedHeap->uavShadowSlots_.end() && found->second.shadowResource) {
-                                    pushUavShadow(*lease.Get(), found->second, true, relIdx + 1u);
-                                }
-                                const auto rawFound = matchedHeap->rawTwinShadowSlots_.find(srcSlot);
-                                if (rawFound != matchedHeap->rawTwinShadowSlots_.end() && rawFound->second.shadowResource) {
-                                    pushUavShadow(*lease.Get(), rawFound->second, true, relIdx + 1u);
-                                }
-                            }
-                            if (matchedHeap->lazyUavCount_.load(std::memory_order_acquire) != 0u) {
-                                if (ID3D12Resource* tagBuf = lazyUavTagBufferPtr_.load(std::memory_order_acquire)) {
-                                    lease->PushResource(tagBuf);
-                                }
-                            }
-                        }
-                        UINT s = matchedHeap->GetSlotEncodedStride(srcSlot);
-                        const bool reinterpretedHalf = isHalfSlot && slotNativeView &&
-                            applyNativeHalfView(*slotNativeView, dynBase + relIdx, dstVis, *lease.Get(),
-                                                relIdx + 1u, s, flushCopyRun);
-                        if (!reinterpretedHalf) queueStagingCopy(relIdx);
-                        chunkStrides[i] = s;
-                        if (s != 0u) chunkHasNonZeroStride = true;
                     } else {
                         flushCopyRun();
-                        writeNullDynamicSlot(relIdx, dstVis);
-                        cpuMirrorStats_.nullSlots.fetch_add(1ull, std::memory_order_relaxed);
+                        if (matchedHeap->initialized_[srcSlot].load(std::memory_order_acquire) ==
+                            Heap::kSlotStateUninitialized) {
+                            writeNullDynamicSlot(relIdx, dstVis);
+                            cpuMirrorStats_.nullSlots.fetch_add(1ull, std::memory_order_relaxed);
+                            continue;
+                        }
+                        std::shared_ptr<const NativeView> slotNativeView;
+                        UINT stride = 0u;
+                        bool snapshotReady = false;
+                        for (UINT attempt = 0u; attempt < 3u; ++attempt) {
+                            if (matchedHeap->IsPendingRawDirty(srcSlot) || matchedHeap->IsDirty(srcSlot) ||
+                                ((matchedHeap->lazySrvCount_.load(std::memory_order_acquire) != 0u ||
+                                  matchedHeap->lazyUavCount_.load(std::memory_order_acquire) != 0u) &&
+                                 matchedHeap->HasMetaBit(srcSlot))) {
+                                MaterializeRange(*matchedHeap, srcSlot, 1u);
+                            }
+                            auto& stripe = matchedHeap->ViewStripe(srcSlot);
+                            std::lock_guard stripeLock(stripe.mutex);
+                            if (matchedHeap->IsPendingRawDirty(srcSlot) || matchedHeap->IsDirty(srcSlot)) continue;
+                            snapshotReady = true;
+                            if (matchedHeap->initialized_[srcSlot].load(std::memory_order_acquire) ==
+                                Heap::kSlotStateUninitialized) {
+                                writeNullDynamicSlot(relIdx, dstVis);
+                                cpuMirrorStats_.nullSlots.fetch_add(1ull, std::memory_order_relaxed);
+                                break;
+                            }
+                            if (const auto found = stripe.views.find(srcSlot);
+                                matchedHeap->slotQuickKeys_[srcSlot].load(std::memory_order_acquire) != 0ull &&
+                                found != stripe.views.end() && found->second) {
+                                slotNativeView = found->second;
+                                lease->views_.push_back(found->second);
+                            }
+                            collectRangeMetaIntoLease(srcSlot, 1u, *lease.Get(), relIdx + 1u);
+                            stride = matchedHeap->GetSlotEncodedStride(srcSlot);
+                            device_->CopyDescriptorsSimple(
+                                1u, dstVis, matchedHeap->CpuAt(srcSlot), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                            const UINT dstSlot = dynBase + relIdx;
+                            if (matchedHeap->HasRawTwinStaging() && matchedHeap->HasRawTwinSlot(dstSlot)) {
+                                device_->CopyDescriptorsSimple(
+                                    1u, matchedHeap->RawTwinVisibleCpuAt(dstSlot),
+                                    matchedHeap->RawTwinStagingCpuAt(srcSlot), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                            }
+                            break;
+                        }
+                        if (!snapshotReady) return recordResolveFailure("lease_pending_native", E_PENDING, leaseCount);
+                        if (slotNativeView) {
+                            if (mappedVa) chunkViewAddrs[i] = ComputeNativeViewTitleVa(*slotNativeView, vaReg);
+                            if (isHalfSlot) {
+                                (void)applyNativeHalfView(*slotNativeView, dynBase + relIdx, dstVis, *lease.Get(),
+                                    relIdx + 1u, stride, []() noexcept {});
+                            }
+                        }
+                        chunkStrides[i] = stride;
+                        if (stride != 0u) chunkHasNonZeroStride = true;
                     }
                 }
                 flushCopyRun();
@@ -2176,51 +2220,34 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 return recordResolveFailure("half_view_lease_oom", E_OUTOFMEMORY, requiredHalfLeaseSpan);
             }
             if (useMirror) return populateMirroredLease(halfLease, requiredHalfLeaseSpan, nullptr, 0u);
-            MaterializeRange(*matchedHeap, index, requiredHalfLeaseSpan);
             const UINT dynBase = halfLease->BaseIndex();
-            device_->CopyDescriptorsSimple(
-                requiredHalfLeaseSpan, {static_cast<SIZE_T>(matchedHeap->cpuRanges_[2].At(dynBase))},
-                matchedHeap->CpuAt(index), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            if (matchedHeap->HasRawTwins() && matchedHeap->HasRawTwinStaging() &&
-                matchedHeap->HasRawTwinSlot(dynBase + requiredHalfLeaseSpan - 1u)) {
-                device_->CopyDescriptorsSimple(requiredHalfLeaseSpan,
-                    matchedHeap->RawTwinVisibleCpuAt(dynBase), matchedHeap->RawTwinStagingCpuAt(index),
-                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            }
             bool anyNonZeroStride = false;
             std::vector<uint32_t> leaseStrides;
             uint64_t* const halfMappedVa = matchedHeap->liveViewAddressMapped_.load(std::memory_order_acquire);
             const ScarlettResourceAddressRegistry* const halfVaReg =
-                halfMappedVa ? resourceRegistry_.load(std::memory_order_acquire) : nullptr;
+                halfMappedVa ? resourceRegistry_.get() : nullptr;
             try {
                 leaseStrides.resize(requiredHalfLeaseSpan, 0u);
+                std::vector<std::shared_ptr<const NativeView>> slotViews(requiredHalfLeaseSpan);
+                if (!snapshotNativeLease(*halfLease.Get(), leaseStrides, slotViews)) {
+                    return recordResolveFailure("half_view_pending_native", E_PENDING, requiredHalfLeaseSpan);
+                }
+                // A half view can allocate a raw twin shadow. Its retained
+                // source view is now immutable, so no source stripe is needed.
                 for (UINT i = 0u; i < requiredHalfLeaseSpan; ++i) {
-                    const UINT srcSlot = index + i;
-                    std::shared_ptr<const NativeView> slotView;
-                    if (matchedHeap->viewStripes_ &&
-                        matchedHeap->slotQuickKeys_[srcSlot].load(std::memory_order_acquire) != 0ull) {
-                        auto& stripe = matchedHeap->ViewStripe(srcSlot);
-                        std::lock_guard stripeLock(stripe.mutex);
-                        const auto found = stripe.views.find(srcSlot);
-                        if (found != stripe.views.end() && found->second) {
-                            slotView = found->second;
-                            halfLease->views_.push_back(found->second);
-                        }
-                    }
+                    const auto& slotView = slotViews[i];
                     if (halfMappedVa && (dynBase + i) < Heap::kLiveViewAddressEntries) {
                         halfMappedVa[dynBase + i] = slotView ? ComputeNativeViewTitleVa(*slotView, halfVaReg) : 0ull;
                     }
-                    UINT strideVal = matchedHeap->GetSlotEncodedStride(srcSlot);
+                    UINT& strideVal = leaseStrides[i];
                     if (IsRelativeSlotHalfView(halfViewRelSlots, i) && slotView) {
                         const D3D12_CPU_DESCRIPTOR_HANDLE dstSlot{
                             static_cast<SIZE_T>(matchedHeap->cpuRanges_[2].At(dynBase + i))};
                         (void)applyNativeHalfView(*slotView, dynBase + i, dstSlot, *halfLease.Get(), 0u,
                                                   strideVal, []() noexcept {});
                     }
-                    leaseStrides[i] = strideVal;
                     if (strideVal != 0u) anyNonZeroStride = true;
                 }
-                collectRangeMetaIntoLease(index, requiredHalfLeaseSpan, *halfLease.Get());
             } catch (const std::bad_alloc&) {
                 return recordResolveFailure("half_view_bad_alloc", E_OUTOFMEMORY);
             }
@@ -2417,87 +2444,12 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
         return (index < directLimit) ? returnDirectVisible(directLimit - index)
                                      : recordResolveFailure("nonmirror_overflow_oom", E_OUTOFMEMORY);
     }
-    MaterializeRange(*matchedHeap, index, leaseCount);
     const UINT dynBase = lease->BaseIndex();
-    std::vector<uint64_t> beforeKeys;
-    const bool trackKeys = (matchedHeap->viewStripes_ != nullptr && leaseCount <= 256u);
+    std::vector<uint32_t> leaseStrides;
     try {
-        if (trackKeys) beforeKeys.resize(leaseCount);
-        if (matchedHeap->viewStripes_) {
-            for (UINT i = 0u; i < leaseCount; ++i) {
-                const UINT slot = index + i;
-                const uint64_t key = matchedHeap->slotQuickKeys_[slot].load(std::memory_order_acquire);
-                if (trackKeys) beforeKeys[i] = key;
-                if (key != 0ull) {
-                    auto& stripe = matchedHeap->ViewStripe(slot);
-                    std::lock_guard stripeLock(stripe.mutex);
-                    const auto found = stripe.views.find(slot);
-                    if (found != stripe.views.end() && found->second) lease->views_.push_back(found->second);
-                }
-            }
-        }
-        collectRangeMetaIntoLease(index, leaseCount, *lease.Get());
-        device_->CopyDescriptorsSimple(
-            leaseCount, {static_cast<SIZE_T>(matchedHeap->cpuRanges_[2].At(dynBase))},
-            matchedHeap->CpuAt(index), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        if (matchedHeap->HasRawTwins() && matchedHeap->HasRawTwinStaging() &&
-            matchedHeap->HasRawTwinSlot(dynBase + leaseCount - 1u)) {
-            device_->CopyDescriptorsSimple(leaseCount,
-                matchedHeap->RawTwinVisibleCpuAt(dynBase), matchedHeap->RawTwinStagingCpuAt(index),
-                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        }
-        if (trackKeys) {
-            for (UINT i = 0u; i < leaseCount; ++i) {
-                const UINT slot = index + i;
-                if (matchedHeap->slotQuickKeys_[slot].load(std::memory_order_acquire) == beforeKeys[i]) continue;
-                auto& stripe = matchedHeap->ViewStripe(slot);
-                std::lock_guard stripeLock(stripe.mutex);
-                if (matchedHeap->IsDirty(slot)) {
-                    const auto found = stripe.views.find(slot);
-                    if (found != stripe.views.end() && found->second) {
-                        const auto& view = *found->second;
-                        if (view.cbvSnapshot) {
-                            device_->CreateConstantBufferView(&view.cbvSnapshot->desc, matchedHeap->CpuAt(slot));
-                        } else if (view.unordered) {
-                            device_->CreateUnorderedAccessView(
-                                view.resource.Get(), view.counter.Get(), &view.uav, matchedHeap->CpuAt(slot));
-                        } else {
-                            device_->CreateShaderResourceView(view.resource.Get(), &view.srv, matchedHeap->CpuAt(slot));
-                        }
-                        if (slot < directLimit) {
-                            device_->CopyDescriptorsSimple(
-                                1u, {static_cast<SIZE_T>(matchedHeap->cpuRanges_[2].At(slot))},
-                                matchedHeap->CpuAt(slot), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-                        }
-                        if (matchedHeap->HasRawTwinStaging() ||
-                            (slot < directLimit && matchedHeap->HasRawTwinSlot(slot))) {
-                            const D3D12_CPU_DESCRIPTOR_HANDLE rawStg = matchedHeap->RawTwinStagingCpuAt(slot);
-                            const D3D12_CPU_DESCRIPTOR_HANDLE rawVis =
-                                (slot < directLimit) ? matchedHeap->RawTwinVisibleCpuAt(slot)
-                                                     : D3D12_CPU_DESCRIPTOR_HANDLE{};
-                            UavShadowEntry rawTwinShadow{};
-                            if (view.cbvSnapshot) WriteRawTwinCbvToHandles(*matchedHeap, &view.cbvSnapshot->desc, rawStg, rawVis);
-                            else if (view.unordered) WriteRawTwinUavToHandles(*matchedHeap, view.resource.Get(), &view.uav, rawStg, rawVis, nullptr, &rawTwinShadow);
-                            else WriteRawTwinSrvToHandles(*matchedHeap, view.resource.Get(), &view.srv, rawStg, rawVis, nullptr, &rawTwinShadow);
-                            AttachRawTwinShadowLocked(*matchedHeap, slot, rawTwinShadow);
-                            if (rawTwinShadow.shadowResource) {
-                                pushUavShadow(*lease.Get(), std::move(rawTwinShadow), true, 0u);
-                            }
-                        }
-                        matchedHeap->SetDirty(slot, false);
-                    }
-                }
-                const auto found = stripe.views.find(slot);
-                if (found != stripe.views.end() && found->second) lease->views_.push_back(found->second);
-                device_->CopyDescriptorsSimple(
-                    1u, {static_cast<SIZE_T>(matchedHeap->cpuRanges_[2].At(dynBase + i))},
-                    matchedHeap->CpuAt(slot), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-                if (matchedHeap->HasRawTwinStaging() && matchedHeap->HasRawTwinSlot(dynBase + i)) {
-                    device_->CopyDescriptorsSimple(1u,
-                        matchedHeap->RawTwinVisibleCpuAt(dynBase + i), matchedHeap->RawTwinStagingCpuAt(slot),
-                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-                }
-            }
+        leaseStrides.resize(leaseCount);
+        if (!snapshotNativeLease(*lease.Get(), leaseStrides, {})) {
+            return recordResolveFailure("overflow_pending_native", E_PENDING, leaseCount);
         }
     } catch (const std::bad_alloc&) {
         return recordResolveFailure("copy_bad_alloc", E_OUTOFMEMORY);
@@ -2505,24 +2457,19 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
 
     uint32_t* mapped = matchedHeap->liveStrideMapped_.load(std::memory_order_acquire);
     ID3D12Resource* strideRes = nullptr;
-    if (!mapped && !matchedHeap->slotEncodedStrides_.empty()) {
-        for (UINT i = 0u; i < leaseCount; ++i) {
-            if (matchedHeap->GetSlotEncodedStride(index + i) != 0u) {
-                strideRes = matchedHeap->AcquireLiveStrideBuffer(device_.Get());
-                mapped = matchedHeap->liveStrideMapped_.load(std::memory_order_acquire);
-                break;
-            }
-        }
+    const bool hasStride = std::any_of(leaseStrides.begin(), leaseStrides.end(),
+        [](uint32_t stride) { return stride != 0u; });
+    if (!mapped && hasStride) {
+        strideRes = matchedHeap->AcquireLiveStrideBuffer(device_.Get());
+        mapped = matchedHeap->liveStrideMapped_.load(std::memory_order_acquire);
+        if (!mapped) return recordResolveFailure("overflow_stride_buffer_oom", E_OUTOFMEMORY);
     }
     if (mapped) {
         for (UINT i = 0u; i < leaseCount; ++i) {
             const UINT dstSlot = dynBase + i;
-            const UINT strideVal = matchedHeap->GetSlotEncodedStride(index + i);
-            if (strideVal != 0u && dstSlot < Heap::kLiveStrideTableDwords) {
-                mapped[dstSlot] = strideVal;
-                lease->hasNonZeroStride_ = true;
-            }
+            if (dstSlot < Heap::kLiveStrideTableDwords) mapped[dstSlot] = leaseStrides[i];
         }
+        lease->hasNonZeroStride_ = hasStride;
         attachLeaseAuxBuffers(*lease.Get(), mapped, strideRes, nullptr);
     }
     return publishLease(lease);
@@ -2905,7 +2852,7 @@ try
         return it1 != heap.cbvRoPages_.end() && it1->second.armed != 0u;
     };
 
-    if (anyArmStateChanged) {
+    const auto rebuildUnarmedSlotIndices = [&]() {
         heap.cbvUnarmedSlotIndices_.clear();
         for (UINT idx = 0u; idx < static_cast<UINT>(heap.cbvSlotCache_.size()); ++idx) {
             if (!isSlotCoveredArmed(heap.cbvSlotCache_[idx])) {
@@ -2922,6 +2869,9 @@ try
                     return ea.titleSize < eb.titleSize;
                 });
         }
+    };
+    if (anyArmStateChanged) {
+        rebuildUnarmedSlotIndices();
     }
 
     const UINT64 roSkippedSlots = static_cast<UINT64>(
@@ -3015,6 +2965,21 @@ try
             const auto it = stripe.views.find(e.slot);
             if (it != stripe.views.end() && it->second && it->second->cbvSnapshot &&
                 it->second->cbvTitleAddr == e.titleAddr && it->second->cbvTitleSize == e.titleSize) {
+                CpuMirrorToken curTok{};
+                const bool hasCbvToken = ReadCpuMirrorSlotToken(heap, e.slot, curTok) &&
+                    curTok.magic == kCpuMirrorTokenMagic &&
+                    UnpackKind(curTok.kindAndGen) == kCpuMirrorKindCbv;
+                if (hasCbvToken) {
+                    const bool titleBacked = IsRestageableCbvToken(curTok);
+                    const UINT64 tokenAddr = titleBacked ? curTok.cbv.titleAddr : curTok.cbv.gpuVa;
+                    const UINT tokenSize = titleBacked ? curTok.cbv.titleSize : curTok.cbv.alignedSize;
+                    // A title memcpy can replace the token before the native mirror is scanned.
+                    // Let that scan materialize the new source instead of tagging the old CBV with its signature.
+                    if (UnpackGen(curTok.kindAndGen) != CbvTokenCheck(curTok) ||
+                        tokenAddr != e.titleAddr || tokenSize != e.titleSize) {
+                        return false;
+                    }
+                }
                 const D3D12_CPU_DESCRIPTOR_HANDLE dstStaging = heap.CpuAt(e.slot);
                 const D3D12_CPU_DESCRIPTOR_HANDLE dstVis{
                     static_cast<SIZE_T>(heap.cpuRanges_[2].At(e.slot))};
@@ -3035,10 +3000,7 @@ try
                 displacedView = InstallResolvedSlotViewLocked(
                     heap, e.slot, nullptr, nullptr, false, nullptr, nullptr,
                     newSnapshot, e.titleAddr, e.titleSize, curHash);
-                CpuMirrorToken curTok{};
-                if (ReadCpuMirrorSlotToken(heap, e.slot, curTok) &&
-                    curTok.magic == kCpuMirrorTokenMagic &&
-                    UnpackKind(curTok.kindAndGen) == kCpuMirrorKindCbv) {
+                if (hasCbvToken) {
                     heap.StoreLastSyncedTokenSig(e.slot, ComputeCbvStateSig(curTok, newDesc));
                 }
                 e.prevHash = curHash;
@@ -3110,6 +3072,7 @@ try
 
     // Arm cold quiet CBV backing pages (iterating ONLY active unarmed pages, never the full
     // armed cbvRoPages_ hash map, and skipping recently-observed backed-off pages in O(1)).
+    bool armedPagesAfterRefresh = false;
     if (roEnabled && heap.cbvRoArmedCount_ < heap.cbvRoPages_.size() && !activeUnarmedCbvPages.empty()) {
         static thread_local std::vector<uint64_t> readyPages;
         static thread_local std::vector<uint64_t> newlyArmedPages;
@@ -3224,6 +3187,7 @@ try
             // Post-arm linearizability re-hash: catch any write that landed before VirtualProtect(RO).
             // Only slots in cbvUnarmedSlotIndices_ can reference a newly armed page!
             if (!newlyArmedPages.empty()) {
+                armedPagesAfterRefresh = true;
                 static thread_local std::unordered_set<uint64_t> newlyArmedSet;
                 newlyArmedSet.clear();
                 for (uint64_t pg : newlyArmedPages) newlyArmedSet.insert(pg);
@@ -3281,22 +3245,10 @@ try
         heap.cbvRoLastArmedPage_ = (armedCnt != 0ull && maxPrim != 0ull) ? maxPrim : 0ull;
         heap.cbvRoPeerFirstPage_ = (armedCnt != 0ull && maxPeer != 0ull) ? minPeer : 0ull;
         heap.cbvRoPeerLastPage_ = (armedCnt != 0ull && maxPeer != 0ull) ? maxPeer : 0ull;
-        heap.cbvUnarmedSlotIndices_.clear();
-        for (UINT idx = 0u; idx < static_cast<UINT>(heap.cbvSlotCache_.size()); ++idx) {
-            if (!isSlotCoveredArmed(heap.cbvSlotCache_[idx])) {
-                heap.cbvUnarmedSlotIndices_.push_back(idx);
-            }
-        }
-        if (heap.cbvUnarmedSlotIndices_.size() > 1u) {
-            std::sort(heap.cbvUnarmedSlotIndices_.begin(), heap.cbvUnarmedSlotIndices_.end(),
-                [&](UINT a, UINT b) noexcept {
-                    const auto& ea = heap.cbvSlotCache_[a];
-                    const auto& eb = heap.cbvSlotCache_[b];
-                    if (ea.cpuPage0 != eb.cpuPage0) return ea.cpuPage0 < eb.cpuPage0;
-                    if (ea.titleAddr != eb.titleAddr) return ea.titleAddr < eb.titleAddr;
-                    return ea.titleSize < eb.titleSize;
-                });
-        }
+    }
+    // Descriptor changes and prior guard faults were reflected before the refresh.
+    if (armedPagesAfterRefresh) {
+        rebuildUnarmedSlotIndices();
     }
     if (roEnabled) {
         const uint64_t nextSeq = (std::max)(preLoopFaultSeq, obsFaultSeq);

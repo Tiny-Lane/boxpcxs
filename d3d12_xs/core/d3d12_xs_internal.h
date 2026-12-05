@@ -46,6 +46,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <shared_mutex>
 #include <span>
 #include <string>
@@ -863,9 +864,26 @@ void FinishSmallSlotMemoryReadback(ScarlettCommandList* list, size_t index) noex
 void PrepareSelectiveComputeUavReadbacks(
     ScarlettCommandList* list,
     std::span<ID3D12Resource* const> uavResources) noexcept;
+struct ComputeBufferAliasWriter {
+    ID3D12Resource* resource = nullptr;
+    // Scope of possible shader writes in resource-relative bytes.
+    UINT64 begin = 0ull;
+    UINT64 end = UINT64_MAX;
+    // A writable shadow contributes to the original resource after copy-back.
+    const ID3D12Resource* shadow = nullptr;
+};
+struct ComputeBufferAliasCopy {
+    ID3D12Resource* source = nullptr;
+    ComPtr<ID3D12Resource> destination;
+    UINT64 srcOffset = 0ull;
+    UINT64 dstOffset = 0ull;
+    UINT64 bytes = 0ull;
+};
+HRESULT PrepareComputeUavCrossAliasCopies(
+    ScarlettCommandList* list, std::span<const ComputeBufferAliasWriter> writers,
+    std::vector<ComputeBufferAliasCopy>& copies) noexcept;
 void PropagateSelectiveComputeUavCrossAliases(
-    ScarlettCommandList* list,
-    std::span<ID3D12Resource* const> uavResources) noexcept;
+    ScarlettCommandList* list, std::span<const ComputeBufferAliasCopy> copies) noexcept;
 
 namespace cmdlist3d {
 void AppendUmaMaterialTelemetryFields(std::string& out) noexcept;
@@ -1009,6 +1027,12 @@ struct ActivePassSharedState {
     std::atomic<uint64_t> translatedMeshDrawsThisFrame{0u};
     std::atomic<uint64_t> translated3dDrawsThisFrame{0u};
 
+    [[nodiscard]] pc_compat::ScarlettCaptureFrame NextCaptureFrame() const noexcept
+    {
+        return {scene3dFramesPresented.load(std::memory_order_relaxed) + 1u,
+                frameIndex.load(std::memory_order_relaxed) + 1ull};
+    }
+
     ~ActivePassSharedState() noexcept;
     void InvalidateUmaTextureRange(UINT64 startVa, UINT64 endVa) noexcept;
     void ResetFrameCounters() noexcept;
@@ -1070,6 +1094,7 @@ struct TranslatedGraphicsCommand {
     UINT z;
     INT baseVertex = 0;
     UINT startInstance = 0;
+    void* caller = nullptr;
 };
 
 struct TranslatedGraphicsReadyState {
@@ -1275,7 +1300,7 @@ struct ScarlettCommandList {
     [[nodiscard]] bool TryRecordTranslatedGraphics(const TranslatedGraphicsCommand& command) noexcept;
     [[nodiscard]] bool TryRecordTranslatedExecuteIndirect(
         void* cmdSig, UINT maxCount, void* argBuffer, UINT64 argOffset,
-        void* countBuffer, UINT64 countOffset) noexcept;
+        void* countBuffer, UINT64 countOffset, void* caller = nullptr) noexcept;
     [[nodiscard]] bool TryRecordTranslatedIndirectCompute(
         ID3D12CommandSignature* cmdSig, UINT maxCount, ID3D12Resource* clampedArgs,
         UINT64 clampedArgOffset, ID3D12Resource* countBuf, UINT64 countOffset,
@@ -1344,7 +1369,7 @@ struct ScarlettCommandList {
     }
     // Call after any existing custom handler has declined a verified direct dispatch.
     [[nodiscard]] static bool TryDispatchTranslatedMesh(
-        ScarlettCommandList* self, UINT groupsX, UINT groupsY, UINT groupsZ) noexcept;
+        ScarlettCommandList* self, UINT groupsX, UINT groupsY, UINT groupsZ, void* caller) noexcept;
     std::shared_ptr<pc_compat::ScarlettIndirectClampPass> indirectClampPass;
     std::unique_ptr<pc_compat::ScarlettIndirectClampPass::ListScratch> indirectClampScratch;
     std::shared_ptr<pc_compat::ScarlettTranslatedPageDirectory> translatedPageDirectory;
@@ -1354,9 +1379,10 @@ struct ScarlettCommandList {
     uint64_t restoredAttachmentTargetHash = 0ull;
     ComPtr<IUnknown> gpuPassProfileLease;
     ComPtr<IUnknown> gbufferCaptureLease;
-    ID3D12Resource* gbufferCaptureRt0 = nullptr;
-    ID3D12Resource* gbufferCaptureRt1 = nullptr;
-    ID3D12Resource* gbufferCaptureDsv = nullptr;
+    pc_compat::ScarlettCaptureFrame gbufferCaptureFrame{};
+    ComPtr<ID3D12Resource> gbufferCaptureRt0;
+    ComPtr<ID3D12Resource> gbufferCaptureRt1;
+    ComPtr<ID3D12Resource> gbufferCaptureDsv;
     DXGI_FORMAT gbufferCaptureRt0Format = DXGI_FORMAT_UNKNOWN;
     DXGI_FORMAT gbufferCaptureRt1Format = DXGI_FORMAT_UNKNOWN;
     DXGI_FORMAT gbufferCaptureDsvFormat = DXGI_FORMAT_UNKNOWN;
@@ -1366,6 +1392,7 @@ struct ScarlettCommandList {
     std::unordered_set<uint64_t> slotMemoryRawWritePages; // bounded CPU-visible output candidates
     bool bvhRaytracingActive = false;
     const void* graphicsPipelineIdentity = nullptr;
+    std::optional<UINT64> quadSampleMask;
     const void* lastBoundTitleRoot = nullptr;
     ID3D12RootSignature* activeDesktopGraphicsRoot = nullptr;
     bool desktopGraphicsRootClobbered = false;
@@ -1391,6 +1418,17 @@ struct ScarlettCommandList {
     DXGI_FORMAT lastStagedIbFormat = DXGI_FORMAT_UNKNOWN;
     UINT lastStagedIbClampedBytes = 0u;
     pc_compat::translated_gfx::TranslatedGraphicsStateCache desktopGfxCache{};
+
+    void SetQuadSampleMask(std::optional<UINT64> mask) noexcept
+    {
+        if (quadSampleMask != mask) {
+            quadSampleMask = mask;
+            // A graphics indirect command can bind another effective PSO before
+            // the next direct draw consults its saved overlay.
+            desktopGfxCache.overlayValid = false;
+        }
+    }
+
     ComPtr<ID3D12GraphicsCommandList1> cachedDesktopList1;
     bool desktopList1Queried = false;
     ComPtr<ID3D12GraphicsCommandList6> cachedDesktopList6;
@@ -1474,7 +1512,8 @@ struct ScarlettCommandList {
     UINT32 recentOpTotal = 0u;
 
     void PushRecentOpTrace(UINT8 kind, const uint8_t* sha8, UINT32 x, UINT32 y, UINT32 z,
-                           UINT64 detail = 0ull, UINT8 flags = 0u) noexcept
+                           UINT64 detail = 0ull, UINT8 flags = 0u,
+                           const uint8_t* pixelSha8 = nullptr, const void* nativePso = nullptr) noexcept
     {
         // Recording and graphics-state reuse use the count even when no trace is requested.
         const UINT32 seq = recentOpTotal++;
@@ -1491,6 +1530,26 @@ struct ScarlettCommandList {
         slot.y = y;
         slot.z = z;
         slot.detail = detail;
+        if (pc_compat::ScarlettGbufferCapture::TraceRecordingFrame(activePassShared
+                ? activePassShared->scene3dFramesPresented.load(std::memory_order_relaxed) + 1u : 0u)) {
+            UINT64 sha = 0;
+            std::memcpy(&sha, slot.shaPrefix.data(), sizeof(sha));
+            sync_diag::Note(sync_diag::NativeListRecentOp,
+                sync_diag::Ptr(desktop.Get()), recordingGeneration, seq, sha,
+                UINT64(x) | (UINT64(y) << 32),
+                UINT64(z) | (UINT64(kind) << 32) | (UINT64(flags) << 40), detail);
+            if (pixelSha8) {
+                UINT64 pixel = 0;
+                std::memcpy(&pixel, pixelSha8, sizeof(pixel));
+                // Keep the pixel shader and attachments beside the operation. An indirect
+                // draw's normal detail field is its argument offset, not the pixel shader.
+                sync_diag::Note(sync_diag::CapturePixelBinding,
+                    sync_diag::Ptr(desktop.Get()), recordingGeneration, seq, pixel,
+                    sync_diag::Ptr(nativePso),
+                    sync_diag::Ptr(desktopGfxCache.boundRtvResources[0]),
+                    sync_diag::Ptr(desktopGfxCache.boundHasDsv ? clearAttachments.depth.resource.Get() : nullptr));
+            }
+        }
     }
 
     ScarlettCommandList(ComPtr<ID3D12GraphicsCommandList>&& native, ID3D12CommandAllocator* initialAllocator,
@@ -1572,9 +1631,9 @@ struct ScarlettCommandList {
 
     static void STDMETHODCALLTYPE DrawIndexedInstancedX(
         ScarlettCommandList* self, UINT indexCount, UINT instanceCount,
-        UINT startIndex, INT baseVertex, UINT startInstance);
+        UINT startIndex, INT baseVertex, UINT startInstance, void* caller);
     static void STDMETHODCALLTYPE DrawInstancedX(ScarlettCommandList* self, UINT vertexCount, UINT instanceCount,
-                                                  UINT startVertex, UINT startInstance);
+                                                  UINT startVertex, UINT startInstance, void* caller);
     static void STDMETHODCALLTYPE SetVertexBuffersX(ScarlettCommandList* self, UINT first, UINT count,
                                                       const D3D12_VERTEX_BUFFER_VIEW* views);
     static void STDMETHODCALLTYPE SetDescriptorHeapsX(ScarlettCommandList* self, UINT count, void* const* heaps);

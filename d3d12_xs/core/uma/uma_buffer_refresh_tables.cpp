@@ -25,14 +25,17 @@ void AccumulateCoalescedBufferSpan(
     UINT64 backingBytesVal,
     UINT64 widthVal,
     UINT64 byteOffset,
-    UINT64 byteEnd)
+    UINT64 byteEnd,
+    UINT64 bindingToken)
 {
     if (byteEnd <= byteOffset) {
         return;
     }
-    if (slot != nullptr) {
+    if (slot != nullptr && slot->bindingToken == bindingToken) {
         auto tryMergeInto = [&](uint32_t spanIdx) noexcept -> bool {
             auto& existing = spans[spanIdx];
+            if (existing.baseAddress != baseAddr || existing.backingBytes != backingBytesVal ||
+                existing.bindingToken != bindingToken) return false;
             if (byteOffset >= existing.begin && byteEnd <= existing.end) {
                 return true;
             }
@@ -56,7 +59,7 @@ void AccumulateCoalescedBufferSpan(
         }
         const uint32_t newIdx = static_cast<uint32_t>(spans.size());
         spans.push_back(ThreadLocalScratch::CoalescedBufferSpan{
-            resPtr, baseAddr, backingBytesVal, byteOffset, byteEnd});
+            resPtr, baseAddr, backingBytesVal, byteOffset, byteEnd, bindingToken});
         if (slot->spanCount == 0u) {
             slot->firstSpanIdx = newIdx;
         } else {
@@ -70,7 +73,7 @@ void AccumulateCoalescedBufferSpan(
         return;
     }
     spans.push_back(ThreadLocalScratch::CoalescedBufferSpan{
-        resPtr, baseAddr, backingBytesVal, byteOffset, byteEnd});
+        resPtr, baseAddr, backingBytesVal, byteOffset, byteEnd, bindingToken});
     needsSpanSort = true;
 }
 
@@ -90,6 +93,9 @@ size_t CoalesceBufferSpansInPlace(
                 if (a.res != b.res) {
                     return a.res < b.res;
                 }
+                if (a.bindingToken != b.bindingToken) {
+                    return a.bindingToken < b.bindingToken;
+                }
                 if (a.begin != b.begin) {
                     return a.begin < b.begin;
                 }
@@ -101,6 +107,9 @@ size_t CoalesceBufferSpansInPlace(
         auto merged = spans[idx++];
         while (idx < spanCount &&
                spans[idx].res == merged.res &&
+               spans[idx].bindingToken == merged.bindingToken &&
+               spans[idx].baseAddress == merged.baseAddress &&
+               spans[idx].backingBytes == merged.backingBytes &&
                spans[idx].begin <= merged.end) {
             if (spans[idx].end > merged.end) {
                 merged.end = spans[idx].end;
@@ -205,7 +214,8 @@ UmaBufferRefreshResult RefreshRegisteredUmaBufferAtVa(
         const UINT64 cap = UmaBufferRefreshRootSrvCapBytes();
         bytes = (std::min)(avail, cap);
     }
-    return RefreshUmaBufferRange(ctx, nativeBuffer, spanMeta.baseAddress, spanMeta.backingBytes, offset, bytes);
+    return RefreshUmaBufferRange(
+        ctx, nativeBuffer, spanMeta.baseAddress, spanMeta.backingBytes, offset, bytes, spanMeta.token);
 }
 
 UINT RefreshTranslatedTableUmaBuffers(
@@ -428,10 +438,11 @@ UINT RefreshTranslatedTableUmaBuffers(
                 bool allRecordedOk = true;
                 for (const auto& sp : cacheEntry.spans) {
                     const auto r = RefreshUmaBufferRange(
-                        ctx, sp.res, sp.baseAddress, sp.backingBytes, sp.begin, sp.end - sp.begin);
+                        ctx, sp.res, sp.baseAddress, sp.backingBytes, sp.begin, sp.end - sp.begin, sp.bindingToken);
                     if (r.DidSync()) {
                         ++syncedCount;
-                    } else if (r.status == UmaBufferRefreshStatus::Error) {
+                    } else if (r.status == UmaBufferRefreshStatus::Error ||
+                               r.status == UmaBufferRefreshStatus::SkippedInvalid) {
                         allRecordedOk = false;
                     }
                 }
@@ -568,13 +579,15 @@ UINT RefreshTranslatedTableUmaBuffers(
                                 slot->baseAddress = te.baseAddress;
                                 slot->backingBytes = te.backingBytes;
                                 slot->width = te.width;
+                                slot->bindingToken = te.bindingToken;
                                 slot->valid = 1u;
                                 slot->registryMiss = false;
                             }
-                            if (slot == nullptr || slot->coversFullBuffer == 0u) {
+                            if (slot == nullptr || slot->bindingToken != te.bindingToken ||
+                                slot->coversFullBuffer == 0u) {
                                 AccumulateCoalescedBufferSpan(
                                     tls.tableSpans, needsSpanSort, slot, te.res,
-                                    te.baseAddress, te.backingBytes, te.width, te.byteOffset, te.byteEnd);
+                                    te.baseAddress, te.backingBytes, te.width, te.byteOffset, te.byteEnd, te.bindingToken);
                             }
                         }
                         continue;
@@ -631,6 +644,7 @@ UINT RefreshTranslatedTableUmaBuffers(
             UINT64 baseAddr = 0ull;
             UINT64 backingBytesVal = 0ull;
             UINT64 widthVal = 0ull;
+            UINT64 bindingToken = 0ull;
             if (slot != nullptr && !inserted) {
                 if (slot->coversFullBuffer != 0u) {
                     continue;
@@ -638,6 +652,7 @@ UINT RefreshTranslatedTableUmaBuffers(
                 baseAddr = slot->baseAddress;
                 backingBytesVal = slot->backingBytes;
                 widthVal = slot->width;
+                bindingToken = slot->bindingToken;
             } else {
                 pc_compat::ScarlettResourceAddressRegistry::SpanMetadata spanMeta{};
                 const bool found = ctx.resourceRegistry->TryPeekByNativeMetadata(rawRes, spanMeta) &&
@@ -646,12 +661,14 @@ UINT RefreshTranslatedTableUmaBuffers(
                     baseAddr = spanMeta.baseAddress;
                     backingBytesVal = spanMeta.backingBytes;
                     widthVal = (spanMeta.desc.Width > 0ull) ? spanMeta.desc.Width : spanMeta.backingBytes;
+                    bindingToken = spanMeta.token;
                     heldResources.push_back(std::move(res));
                 }
                 if (slot != nullptr) {
                     slot->baseAddress = baseAddr;
                     slot->backingBytes = backingBytesVal;
                     slot->width = widthVal;
+                    slot->bindingToken = bindingToken;
                     slot->valid = found ? uint8_t{1u} : uint8_t{0u};
                     slot->registryMiss = !found;
                 }
@@ -706,6 +723,7 @@ UINT RefreshTranslatedTableUmaBuffers(
                 dst.res = rawRes;
                 dst.baseAddress = baseAddr;
                 dst.backingBytes = backingBytesVal;
+                dst.bindingToken = bindingToken;
                 dst.width = widthVal;
                 dst.byteOffset = byteOffset;
                 dst.byteEnd = byteEnd;
@@ -722,7 +740,7 @@ UINT RefreshTranslatedTableUmaBuffers(
             }
             AccumulateCoalescedBufferSpan(
                 tls.tableSpans, needsSpanSort, slot, rawRes,
-                baseAddr, backingBytesVal, widthVal, byteOffset, byteEnd);
+                baseAddr, backingBytesVal, widthVal, byteOffset, byteEnd, bindingToken);
         }
     } catch (...) {
         g_stats.errors.fetch_add(1ull, std::memory_order_relaxed);
@@ -798,10 +816,11 @@ UINT RefreshTranslatedTableUmaBuffers(
         const auto& merged = tls.tableSpans[idx];
         const auto r = RefreshUmaBufferRange(
             ctx, merged.res, merged.baseAddress, merged.backingBytes,
-            merged.begin, merged.end - merged.begin);
+            merged.begin, merged.end - merged.begin, merged.bindingToken);
         if (r.DidSync()) {
             ++syncedCount;
-        } else if (r.status == UmaBufferRefreshStatus::Error) {
+        } else if (r.status == UmaBufferRefreshStatus::Error ||
+                   r.status == UmaBufferRefreshStatus::SkippedInvalid) {
             allRecordedOk = false;
         }
     }
@@ -889,6 +908,7 @@ UINT RefreshBindlessHeapUmaBuffers(
                             spanMeta.baseAddress != 0ull && spanMeta.backingBytes != 0ull) {
                             slot->baseAddress = spanMeta.baseAddress;
                             slot->backingBytes = spanMeta.backingBytes;
+                            slot->bindingToken = spanMeta.token;
                             slot->width = (spanMeta.desc.Width > 0ull)
                                 ? spanMeta.desc.Width
                                 : spanMeta.backingBytes;
@@ -909,6 +929,7 @@ UINT RefreshBindlessHeapUmaBuffers(
             UINT64 curBase = 0ull;
             UINT64 curBacking = 0ull;
             UINT64 curWidth = 0ull;
+            UINT64 bindingToken = 0ull;
             if (slot != nullptr) {
                 if (slot->valid == 0u || slot->coversFullBuffer != 0u) {
                     continue;
@@ -916,6 +937,7 @@ UINT RefreshBindlessHeapUmaBuffers(
                 curBase = slot->baseAddress;
                 curBacking = slot->backingBytes;
                 curWidth = slot->width;
+                bindingToken = slot->bindingToken;
             } else {
                 if (IsUmaBufferKnownSkipForBindless(res)) {
                     continue;
@@ -928,6 +950,7 @@ UINT RefreshBindlessHeapUmaBuffers(
                 curBase = spanMeta.baseAddress;
                 curBacking = spanMeta.backingBytes;
                 curWidth = (spanMeta.desc.Width > 0ull) ? spanMeta.desc.Width : spanMeta.backingBytes;
+                bindingToken = spanMeta.token;
             }
 
             UINT64 byteOffset = 0ull;
@@ -940,7 +963,7 @@ UINT RefreshBindlessHeapUmaBuffers(
                 : UINT64_MAX;
             AccumulateCoalescedBufferSpan(
                 tls.tableSpans, needsSpanSort, slot, res,
-                curBase, curBacking, curWidth, byteOffset, byteEnd);
+                curBase, curBacking, curWidth, byteOffset, byteEnd, bindingToken);
         }
     } catch (...) {
         g_stats.errors.fetch_add(1ull, std::memory_order_relaxed);
@@ -960,7 +983,7 @@ UINT RefreshBindlessHeapUmaBuffers(
         const auto& merged = tls.tableSpans[idx];
         const UmaBufferRefreshResult r = RefreshUmaBufferRange(
             localCtx, merged.res, merged.baseAddress, merged.backingBytes,
-            merged.begin, merged.end - merged.begin);
+            merged.begin, merged.end - merged.begin, merged.bindingToken);
         if (r.DidSync()) {
             ++syncedCount;
         }

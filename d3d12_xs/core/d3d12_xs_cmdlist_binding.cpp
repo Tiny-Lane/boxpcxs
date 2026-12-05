@@ -5,6 +5,7 @@
 #include "binding/cmdlist_binding_internal.h"
 #include "binding/pre_resolved_binding.h"
 #include "binding/compute_pso_demand.h"
+#include "binding/uav_shadow_copy.h"
 #include "cmdlist/cmdlist_core_internal.h"
 #include "translated_gfx/direct_bindless_shadow_sync.h"
 #include "translated_gfx/translated_gfx_internal.h"
@@ -15,6 +16,7 @@
 #include "../hwrt/scarlett_hwrt.h"
 #include "../uma_upload/uma_upload_memory.h"
 #include "../scarlett_gpu_written_tracker.h"
+#include "../scarlett_present_capture.h"
 #include "../scarlett_sync_diagnostics.h"
 
 #include <bit>
@@ -28,6 +30,104 @@ using namespace binding_detail;
 using namespace cmdlist_binding_detail;
 
 namespace {
+
+void TraceHiZTable(const ScarlettCommandList& list,
+    const pc_compat::ScarlettDescriptorBridge& bridge, const uint8_t* sha,
+    UINT rootSlot, UINT heapIndex, bool leased,
+    std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> tokens) noexcept
+{
+    using Bridge = pc_compat::ScarlettDescriptorBridge;
+    UINT64 identity = 0;
+    std::memcpy(&identity, sha, sizeof(identity));
+    UINT readSlot = UINT_MAX;
+    UINT firstWrite = 0u;
+    UINT lastWrite = 0u;
+    // These are the typed title-table indices in the disassembled shader pack.
+    switch (identity) {
+    case 0x16a71bcd5470f0ebull: // CS_BatchCullMeshlets
+        if (rootSlot != 0u) return;
+        readSlot = 2u;
+        break;
+    case 0xddc6110ad0534dc3ull: // CS_InitDepthPyramidWithCpuOcclusion3x3
+        if (rootSlot == 0u) {
+            readSlot = 1u;
+            break;
+        }
+        [[fallthrough]];
+    case 0xa6415328457ec3feull: // CS_InitDepthPyramid3x3
+        if (rootSlot != 1u) return;
+        readSlot = 1u;
+        [[fallthrough]];
+    case 0x769f69e8d2d7e65cull: // CS_DepthPyramid4
+        if (rootSlot != 1u) return;
+        firstWrite = 2u;
+        lastWrite = 6u;
+        break;
+    case 0xab969ac8bb66e03full: // CS_DepthPyramid1
+        if (rootSlot != 1u) return;
+        firstWrite = 3u;
+        lastWrite = 4u;
+        break;
+    default:
+        return;
+    }
+    const UINT nextScene = list.activePassShared
+        ? list.activePassShared->scene3dFramesPresented.load(std::memory_order_relaxed) + 1u : 0u;
+    if (!pc_compat::ScarlettGbufferCapture::TraceRecordingFrame(nextScene)) return;
+
+    const auto emit = [&](UINT slot, bool write) {
+        Bridge::CpuMirrorToken token{};
+        if (slot < tokens.size()) token = tokens[slot];
+        const UINT kind = token.kindAndGen & 0xfu;
+        UINT format = 0u, mip = 0u, mipCount = 0u, slice = 0u, slices = 0u, plane = 0u;
+        ComPtr<ID3D12Resource> resource;
+        // Use only concrete records in the existing scan. Pending and lazy
+        // operands remain unknown without re-reading or materializing a slot.
+        if (write && kind == Bridge::kCpuMirrorKindUav) {
+            D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
+            bridge.InspectCpuMirrorUav(token, view, resource);
+            format = view.Format;
+            if (view.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D) {
+                mip = view.Texture2D.MipSlice;
+                mipCount = 1u;
+                slices = 1u;
+                plane = view.Texture2D.PlaneSlice;
+            } else if (view.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2DARRAY) {
+                mip = view.Texture2DArray.MipSlice;
+                mipCount = 1u;
+                slice = view.Texture2DArray.FirstArraySlice;
+                slices = view.Texture2DArray.ArraySize;
+                plane = view.Texture2DArray.PlaneSlice;
+            }
+        } else if (!write && kind == Bridge::kCpuMirrorKindSrv) {
+            D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+            bridge.InspectCpuMirrorSrv(token, view, resource);
+            format = view.Format;
+            if (view.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D) {
+                mip = view.Texture2D.MostDetailedMip;
+                mipCount = view.Texture2D.MipLevels;
+                slices = 1u;
+                plane = view.Texture2D.PlaneSlice;
+            } else if (view.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY) {
+                mip = view.Texture2DArray.MostDetailedMip;
+                mipCount = view.Texture2DArray.MipLevels;
+                slice = view.Texture2DArray.FirstArraySlice;
+                slices = view.Texture2DArray.ArraySize;
+                plane = view.Texture2DArray.PlaneSlice;
+            }
+        }
+        const UINT64 indices = UINT64(heapIndex + slot) | (UINT64(rootSlot) << 32) |
+            (UINT64(slot) << 40) | (UINT64(write) << 48) | (UINT64(leased) << 49);
+        const UINT64 mips = UINT64(format) | (UINT64(mip) << 16) |
+            (UINT64((std::min)(mipCount, 0xffffu)) << 32) | (UINT64(plane) << 48);
+        const UINT64 layers = UINT64(slice) | (UINT64((std::min)(slices, 0xffffu)) << 16) |
+            (UINT64(token.kindAndGen) << 32);
+        sync_diag::Note(sync_diag::CaptureHiZBinding, sync_diag::Ptr(list.desktop.Get()),
+            list.recordingGeneration, identity, sync_diag::Ptr(resource.Get()), indices, mips, layers);
+    };
+    if (readSlot != UINT_MAX) emit(readSlot, false);
+    for (UINT slot = firstWrite; slot < lastWrite; ++slot) emit(slot, true);
+}
 
 bool ResolveComputeTableTlasTitleVa(
     const ScarlettCommandList* self,
@@ -263,6 +363,8 @@ bool TryRecordTranslatedComputeOptimized(
     } clearScratchGuard{state};
     auto& uavBarrierResources = state.scratchUavBarrierResources;
     uavBarrierResources.clear();
+    auto& aliasWriters = state.scratchAliasWriters;
+    aliasWriters.clear();
     bool hasUnresolvedTableUav = false;
     bool anyUnscannedViewTable = false;
     bool workListAllocationFailed = false;
@@ -278,6 +380,14 @@ bool TryRecordTranslatedComputeOptimized(
     auto addUavBarrierResource = [&](ID3D12Resource* res) noexcept {
         try {
             AppendUniqueResource(uavBarrierResources, res);
+        } catch (...) {
+            workListAllocationFailed = true;
+        }
+    };
+    auto addAliasWriter = [&](ComputeBufferAliasWriter writer) noexcept {
+        if (!writer.resource || !access.mayWriteBufferUav) return;
+        try {
+            aliasWriters.push_back(writer);
         } catch (...) {
             workListAllocationFailed = true;
         }
@@ -311,6 +421,7 @@ bool TryRecordTranslatedComputeOptimized(
     };
     const auto recordViewAccess = [&](UINT64 handle, UINT count, const DescriptorTableScan& scan,
                                       std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preTokens,
+                                      bool snapshotBounds,
                                       bool wantTextures = true,
                                       bool wantWriters = true) noexcept {
         if (!wantTextures && !wantWriters) {
@@ -334,6 +445,13 @@ bool TryRecordTranslatedComputeOptimized(
                     addUavBarrierResource(writer);
                 } else {
                     hasUnresolvedTableUav = true;
+                }
+            }
+            for (const auto& writer : aliasOut.writerBounds) {
+                // Only the retained table snapshot binds these same view limits at dispatch.
+                if (std::find(uavBarrierResources.begin(), uavBarrierResources.end(), writer.resource) !=
+                        uavBarrierResources.end()) {
+                    addAliasWriter(snapshotBounds ? writer : ComputeBufferAliasWriter{writer.resource});
                 }
             }
             for (auto& texture : aliasOut.textures) {
@@ -1033,7 +1151,9 @@ bool TryRecordTranslatedComputeOptimized(
                         : std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken>{};
                 }
                 if (!scan.valid && tableMayAccessUav) anyUnscannedViewTable = true;
-                recordViewAccess(titleHandle, resolvedCount, scan, preScannedTokens,
+                TraceHiZTable(*self, *descriptors, plan.sourceSha256.data(), titleSlot,
+                    heapIdx, storedLeasePtr != nullptr, preScannedTokens);
+                recordViewAccess(titleHandle, resolvedCount, scan, preScannedTokens, !isDirectVis,
                     tableMayAccessTextureSrv, tableMayAccessUav);
                 if (tableMayAccessUav && scan.valid && !scan.uavTokens.empty()) {
                     auto& tracker = pc_compat::GpuWrittenResourceTracker::Instance();
@@ -1370,7 +1490,9 @@ bool TryRecordTranslatedComputeOptimized(
         if (resolved.isUmaPoolBacked) {
             hasUmaPoolRoots = true;
         }
-        if (rd.paramType == D3D12_ROOT_PARAMETER_TYPE_UAV) {
+        const bool rootUav = rd.paramType == D3D12_ROOT_PARAMETER_TYPE_UAV;
+        ComputeBufferAliasWriter rootWriter{resolved.resource.Get()};
+        if (rootUav) {
             hasUnresolvedTableUav |= !resolved.resource;
             addUavBarrierResource(resolved.resource.Get());
         }
@@ -1383,6 +1505,11 @@ bool TryRecordTranslatedComputeOptimized(
                 self->dynamicTableLeases.resize(leasesBefore);
                 return rejectDispatch("translated-bounded-root-allocation", &counters.skippedUnbackedRootVa,
                                       rd.titleSlot, rd.paramType, staged.titleVa);
+            }
+            if (rootUav && resolved.resource) {
+                const UINT64 offset = resolved.gpuVirtualAddress - resolved.resource->GetGPUVirtualAddress();
+                rootWriter.begin = offset - byteBias;
+                rootWriter.end = offset + (resolved.remainingBytes & ~3ull);
             }
             if (prep && i < prep->rootDescViewBias.size() && !prep->rootDescViewBias[i].overflowed) {
                 const auto& biasMap = prep->rootDescViewBias[i];
@@ -1399,6 +1526,7 @@ bool TryRecordTranslatedComputeOptimized(
                 }
             }
         }
+        if (rootUav) addAliasWriter(rootWriter);
         resolvedVas[i] = std::move(resolved);
     }
 
@@ -1420,11 +1548,6 @@ bool TryRecordTranslatedComputeOptimized(
             (void)RefreshBindlessHeapUmaBuffers(
                 tableRefreshCtx, descriptors, state.viewHeap, curFrame);
         }
-    }
-
-    if (descriptors && self->resourceRegistry &&
-        descriptors->GetResourceAddressRegistry() == nullptr) {
-        descriptors->SetResourceAddressRegistry(self->resourceRegistry.get());
     }
 
     D3D12_GPU_VIRTUAL_ADDRESS strideVa = 0ull;
@@ -1470,8 +1593,7 @@ bool TryRecordTranslatedComputeOptimized(
             return rejectDispatch("translated-view-address-buffer-unavailable", &counters.skippedUnbackedRootVa);
         }
         ID3D12Resource* const liveViewAddr =
-            descriptors->AcquireLiveViewAddressBufferForNativeHeap(
-                state.viewHeap, self->resourceRegistry.get());
+            descriptors->AcquireLiveViewAddressBufferForNativeHeap(state.viewHeap);
         if (!liveViewAddr) {
             self->dynamicTableLeases.resize(leasesBefore);
             translatedCounters.skipStride.fetch_add(1ull, std::memory_order_relaxed);
@@ -1565,8 +1687,8 @@ bool TryRecordTranslatedComputeOptimized(
             descriptors && state.viewHeap) {
             cmdlist_core_detail::FlushPendingBarriersIfAny(self);
             bool emittedGlobalUavBarrier = false;
-            (void)translated_gfx_detail::SyncDirectBindlessReadOnlyBufferShadows(
-                self, self->recordingGeneration, desktop, descriptors, state.viewHeap,
+            const HRESULT directShadowHr = translated_gfx_detail::SyncDirectBindlessReadOnlyBufferShadows(
+                self->bindingIdentity, self->recordingGeneration, desktop, descriptors, state.viewHeap,
                 [&](const pc_compat::ScarlettDescriptorBridge::UavShadowEntry& shadow, UINT64 copyBytes) noexcept {
                     (void)RefreshBufferShadowSource(
                         tableRefreshCtx, shadow, copyBytes, self->slotMemoryUsedInList,
@@ -1579,6 +1701,17 @@ bool TryRecordTranslatedComputeOptimized(
                     return self->computeRecording.RetainExternalObject(res);
                 },
                 &emittedGlobalUavBarrier);
+            if (FAILED(directShadowHr)) {
+                self->dynamicTableLeases.resize(leasesBefore);
+                if (umaRestoreCount > 0u) {
+                    self->computeRecording.RestoreTranslatedUmaPoolBarriers(
+                        desktop, umaRestoreResources, umaRestoreCount);
+                }
+                counters.strictRejected.fetch_add(1ull, std::memory_order_relaxed);
+                self->RecordFailure("ComputeDirectBindlessShadow", 0u, nullptr, directShadowHr);
+                outReport = {Outcome::StrictRejected, directShadowHr, "translated-direct-shadow-sync"};
+                return true;
+            }
             if (emittedGlobalUavBarrier && self->indirectClampScratch) {
                 self->indirectClampScratch->NoteGlobalUavBarrierEmittedForGeneration(
                     self->recordingGeneration, self->indirectClampBarrierEpoch);
@@ -1586,6 +1719,39 @@ bool TryRecordTranslatedComputeOptimized(
         }
     }
     const UINT uavBarrierResCount = static_cast<UINT>(uavBarrierResources.size());
+    if (access.mayWriteBufferUav) {
+        for (const auto& entry : syncedUavEntries) {
+            if (entry.readOnly || !entry.sourceNativeResource || !entry.shadowResource) continue;
+            const auto shadowDesc = entry.shadowResource->GetDesc();
+            if (shadowDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) continue;
+            const auto copyBack = binding_common::PlanBufferShadowCopy(entry, shadowDesc);
+            if (copyBack.bytes != 0ull) {
+                addAliasWriter({entry.sourceNativeResource.Get(), entry.srcByteOffset,
+                                entry.srcByteOffset + copyBack.bytes, entry.shadowResource.Get()});
+            }
+        }
+    }
+    const bool hasUnknownBufferWrites = access.HasUnknownBufferWrites(
+        anyUnscannedViewTable, hasUnresolvedTableUav);
+    auto& aliasCopies = state.scratchAliasCopies;
+    HRESULT aliasHr = workListAllocationFailed ? E_OUTOFMEMORY :
+        PrepareComputeUavCrossAliasCopies(self, aliasWriters, aliasCopies);
+    if (SUCCEEDED(aliasHr) && hasUnknownBufferWrites && std::any_of(
+            aliasCopies.begin(), aliasCopies.end(), [](const ComputeBufferAliasCopy& copy) {
+                return (copy.destination->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0u;
+            })) {
+        aliasHr = DXGI_ERROR_UNSUPPORTED;
+    }
+    if (FAILED(aliasHr)) {
+        self->dynamicTableLeases.resize(leasesBefore);
+        if (umaRestoreCount > 0u) {
+            self->computeRecording.RestoreTranslatedUmaPoolBarriers(desktop, umaRestoreResources, umaRestoreCount);
+        }
+        self->RecordFailure("ComputeUavCrossAlias", 0u, nullptr, aliasHr);
+        counters.strictRejected.fetch_add(1ull, std::memory_order_relaxed);
+        outReport = {Outcome::StrictRejected, aliasHr, "translated-uav-cross-alias"};
+        return true;
+    }
     if (!dispatchBoundAliasTwins.empty()) {
         SyncCrossFormatAliasTwinsBeforeCompute(*self, desktop, dispatchBoundAliasTwins);
     }
@@ -1678,8 +1844,6 @@ bool TryRecordTranslatedComputeOptimized(
     subNativeRec.Stop();
     const bool hasUnknownTextureWrites = access.HasUnknownTextureWrites(
         anyUnscannedViewTable, hasUnresolvedTableUav);
-    const bool hasUnknownBufferWrites = access.HasUnknownBufferWrites(
-        anyUnscannedViewTable, hasUnresolvedTableUav);
     const bool needsGlobalUavBarrier = access.NeedsGlobalBarrier(
         execIn.isIndirect, anyUnscannedViewTable, hasUnresolvedTableUav);
     auto enqueueBvhCompletion = [&](IUnknown* ticket, UINT64 address) noexcept {
@@ -1741,11 +1905,11 @@ bool TryRecordTranslatedComputeOptimized(
             }
         }
         if (!uavBarrierResources.empty()) {
-            translated_gfx_detail::NoteListDirectBindlessKnownBufWrites(
-                self, self->recordingGeneration, uavBarrierResources.data(), uavBarrierResources.size());
+            translated_gfx_detail::NoteDirectBindlessKnownBufWrites(
+                uavBarrierResources.data(), uavBarrierResources.size());
         }
         if (hasUnknownBufferWrites) {
-            translated_gfx_detail::NoteListDirectBindlessBufUavWrite(self, self->recordingGeneration);
+            translated_gfx_detail::NoteDirectBindlessBufUavWrite();
         }
         // Do not call InvalidateUnknownWrites() for direct-bindless buffer UAVs:
         // unknownWriteEpoch_ invalidates unrelated read-only shadow copies in
@@ -1794,14 +1958,12 @@ bool TryRecordTranslatedComputeOptimized(
             state.InvalidateBindFilter();
         }
     }
-    if (smallReadbackIndex != SIZE_MAX || (access.mayWriteBufferUav && !uavBarrierResources.empty())) {
+    if (smallReadbackIndex != SIZE_MAX || !aliasCopies.empty()) {
         ScopedPhaseTimer subUavRbPost(GetPhaseProfileCounters().computeSubUavReadbackTicks);
         if (smallReadbackIndex != SIZE_MAX) {
             FinishSmallSlotMemoryReadback(self, smallReadbackIndex);
         }
-        if (access.mayWriteBufferUav && !uavBarrierResources.empty()) {
-            PropagateSelectiveComputeUavCrossAliases(self, uavBarrierResources);
-        }
+        PropagateSelectiveComputeUavCrossAliases(self, aliasCopies);
     }
     TraceIndirectProducer(*self, plan.sourceSha256.data(), uavBarrierResources.data(),
         access.mayWriteBufferUav ? uavBarrierResCount : 0u, nullptr, 0u,
@@ -1950,6 +2112,9 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsPipelineX(ScarlettCommand
                             TraceArgValue(titlePipeline));
         return;
     }
+    // Title pipeline binds restore the baked coverage, including a rebind
+    // of the same title pipeline after a dynamic coverage override.
+    self->SetQuadSampleMask(std::nullopt);
     // Hot fast-path: re-binding the already-active compute PSO skips both pipelineRegistry
     // and computeRegistry mutex lookups.
     if (titlePipeline != nullptr &&

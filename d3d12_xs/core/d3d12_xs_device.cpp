@@ -1513,21 +1513,32 @@ inline bool IsManagedAttachmentDesc(
 // Apply COMMON clear-restore tagging and ScarlettResource wrapping for newly created
 // committed and placed resources so RTV/DSV clears, typeless view reconciliation,
 // and destruction-time cache purging behave identically across both paths.
-inline void FinalizeCreatedDesktopResource(
+inline HRESULT FinalizeCreatedDesktopResource(
     ScarlettDevice* self,
     const D3D12_RESOURCE_DESC* pRequestedDesc,
     bool managedAttachment,
     bool accountVram,
+    ID3D12Heap* parentHeap,
     REFIID riid,
     void** ppvResource) noexcept
 {
     if (!self || !ppvResource || !*ppvResource) {
-        return;
+        return S_OK;
     }
     ComPtr<ID3D12Resource> nativeRes;
-    if (FAILED(static_cast<IUnknown*>(*ppvResource)->QueryInterface(
-            IID_PPV_ARGS(nativeRes.GetAddressOf()))) || !nativeRes) {
-        return;
+    const HRESULT resourceHr = static_cast<IUnknown*>(*ppvResource)->QueryInterface(
+        IID_PPV_ARGS(nativeRes.GetAddressOf()));
+    if (FAILED(resourceHr) || !nativeRes) {
+        if (!parentHeap) return S_OK;
+        return FAILED(resourceHr) ? resourceHr : E_NOINTERFACE;
+    }
+    if (parentHeap) {
+        // Submitted work may hold only the native placed resource after the
+        // title releases its proxy and heap. Retain the heap on that resource.
+        static constexpr GUID kPlacedResourceParentHeapGuid{
+            0x4ae1ef3au, 0x5e49u, 0x4e52u, {0x9du, 0x97u, 0x19u, 0x17u, 0x6du, 0xb3u, 0x08u, 0xe7u}};
+        const HRESULT heapHr = nativeRes->SetPrivateDataInterface(kPlacedResourceParentHeapGuid, parentHeap);
+        if (FAILED(heapHr)) return heapHr;
     }
     const D3D12_RESOURCE_DESC nativeDesc = nativeRes->GetDesc();
     if (managedAttachment) {
@@ -1582,6 +1593,7 @@ inline void FinalizeCreatedDesktopResource(
         static_cast<IUnknown*>(*ppvResource)->Release();
         *ppvResource = wrapped;
     }
+    return S_OK;
 }
 
 template <typename CreateFn>
@@ -1597,7 +1609,8 @@ HRESULT CreateDesktopResourceWithClearRetry(
     bool accountVram,
     REFIID riid,
     void** ppvResource,
-    CreateFn&& createFn) noexcept
+    CreateFn&& createFn,
+    ID3D12Heap* parentHeap = nullptr) noexcept
 {
     D3D12_RESOURCE_DESC sanitizedDesc{};
     const D3D12_RESOURCE_DESC* effectiveDesc = pDesc;
@@ -1639,7 +1652,12 @@ HRESULT CreateDesktopResourceWithClearRetry(
         }
     }
     if (wrapAndFinalize && SUCCEEDED(hr) && ppvResource && *ppvResource) {
-        FinalizeCreatedDesktopResource(self, pDesc, managedAttachment, accountVram, riid, ppvResource);
+        const HRESULT finalizeHr = FinalizeCreatedDesktopResource(
+            self, pDesc, managedAttachment, accountVram, parentHeap, riid, ppvResource);
+        if (FAILED(finalizeHr)) {
+            static_cast<IUnknown*>(std::exchange(*ppvResource, nullptr))->Release();
+            hr = finalizeHr;
+        }
     }
     device_detail::MaybeLogDeviceFatalFailure(self, methodName, hr, callerAddr, retriedOom);
     return hr;
@@ -1768,7 +1786,7 @@ HRESULT STDMETHODCALLTYPE CreatePlacedResourceWithClear(
             }
             return self->desktop->CreatePlacedResource(
                 pHeap, HeapOffset, effDesc, state, clearVal, riid, ppvResource);
-        });
+        }, pHeap);
 }
 
 HRESULT STDMETHODCALLTYPE CreateReservedResourceWithClear(

@@ -26,6 +26,10 @@ struct ScarlettClearView {
     UINT mipSlice = 0;
     UINT planeSlice = 0;
     D3D12_DSV_FLAGS dsvFlags = D3D12_DSV_FLAG_NONE;
+    UINT firstArraySlice = 0;
+    // UINT_MAX is the implicit view's remaining array slices. A Texture3D
+    // view selects W slices within one mip subresource, not array slices.
+    UINT arraySize = 1;
 };
 
 using ScarlettClearResources = std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>;

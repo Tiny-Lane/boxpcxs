@@ -200,6 +200,23 @@ public:
         }
     }
 
+    // An empty GPU-written interval list alone cannot establish CPU ownership.
+    [[nodiscard]] bool IsXMemGpuReadOnlyRange(
+        ID3D12Resource* native, UINT64 begin, UINT64 end) noexcept
+    {
+        if (!native || begin >= end) {
+            return false;
+        }
+        std::vector<ByteRange> readOnly;
+        UINT64 bufferBytes = 0ull;
+        if (!EnsureAndCopyGpuRoRanges(native, readOnly, bufferBytes) || end > bufferBytes) {
+            return false;
+        }
+        const auto first = std::upper_bound(readOnly.begin(), readOnly.end(), begin,
+            [](UINT64 value, const ByteRange& range) noexcept { return value < range.end; });
+        return first != readOnly.end() && first->begin <= begin && end <= first->end;
+    }
+
     void MarkWritten(ID3D12Resource* native, UINT64 begin = 0ull, UINT64 end = UINT64_MAX) noexcept
     {
         if (!native || begin >= end) {

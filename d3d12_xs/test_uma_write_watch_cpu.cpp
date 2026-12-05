@@ -14,8 +14,94 @@ using pc_compat::ScarlettWriteWatchJournal;
 
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #expr); return 1; } } while (false)
 
+namespace pc_compat {
+struct ScarlettWriteWatchJournalTestAccess {
+    static void BindQuery(ScarlettWriteWatchJournal& journal, PfnXMemCompatQueryWriteWatch query) noexcept
+    {
+        journal.query_ = query;
+        journal.haveXmem_.store(true, std::memory_order_release);
+    }
+};
+} // namespace pc_compat
+
+namespace {
+
+constexpr SIZE_T kFusedResetPrefixBytes = 4096u * ScarlettWriteWatchJournal::kSubPageBytes;
+constexpr SIZE_T kFusedResetBytes = kFusedResetPrefixBytes + ScarlettWriteWatchJournal::kSubPageBytes;
+thread_local const void* g_fusedResetTestBase = nullptr;
+thread_local unsigned g_fusedResetCalls = 0u;
+
+BOOL WINAPI QueryWriteWatchWithPartialResetFailure(
+    const void* address, SIZE_T bytes, void** pages, ULONG_PTR* count, BOOL reset)
+{
+    if (address == g_fusedResetTestBase && bytes == kFusedResetBytes) {
+        if (reset) {
+            if (++g_fusedResetCalls == 2u) {
+                *count = 0u;
+                return FALSE;
+            }
+            // Fill the first RESET batch using the kernel API. Leave the final
+            // dirty page outside that RESET so it still needs the fallback.
+            bytes = kFusedResetPrefixBytes;
+        } else {
+            // The fused probe only consumes the dirty/clean result.
+            bytes = ScarlettWriteWatchJournal::kSubPageBytes;
+        }
+    }
+    DWORD granularity = 0u;
+    return GetWriteWatch(reset ? WRITE_WATCH_FLAG_RESET : 0u,
+        const_cast<void*>(address), bytes, pages, count, &granularity) == 0u &&
+        granularity == ScarlettWriteWatchJournal::kSubPageBytes;
+}
+
+int TestFusedWriteWatchPartialResetFailure()
+{
+    struct WatchedRange {
+        unsigned char* address = static_cast<unsigned char*>(VirtualAlloc(nullptr, kFusedResetBytes,
+            MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE));
+        ~WatchedRange() { if (address) VirtualFree(address, 0u, MEM_RELEASE); }
+    } backing;
+    CHECK(backing.address);
+    for (SIZE_T offset = 0u; offset < kFusedResetBytes; offset += ScarlettWriteWatchJournal::kSubPageBytes) {
+        backing.address[offset] = 1u;
+    }
+    g_fusedResetTestBase = backing.address;
+    g_fusedResetCalls = 0u;
+    ScarlettWriteWatchJournal journal;
+    pc_compat::ScarlettWriteWatchJournalTestAccess::BindQuery(journal, QueryWriteWatchWithPartialResetFailure);
+    auto& radix = pc_compat::UmaPageEpochRadix::SharedInstance();
+    const auto beforeRadix = radix.CurrentEpoch();
+    const auto beforeJournal = journal.CurrentEpoch();
+    const auto start = reinterpret_cast<uintptr_t>(backing.address);
+    const ScarlettWriteWatchJournal::XmemPageRange span{start, start + kFusedResetBytes, start};
+    bool allSucceeded = false;
+    uint8_t spanSucceeded = 0u;
+    (void)journal.DrainXmemRangesToRadix(std::span(&span, 1u), nullptr, nullptr, &allSucceeded,
+        std::span(&spanSucceeded, 1u));
+    CHECK(g_fusedResetCalls == 2u && allSucceeded && spanSucceeded == 1u);
+
+    // Fallback can see the last page directly. The first page can only be
+    // found through publications from the successful part of the fused drain.
+    for (const SIZE_T offset : {SIZE_T{0u}, kFusedResetPrefixBytes}) {
+        constexpr auto pageBytes = ScarlettWriteWatchJournal::kSubPageBytes;
+        CHECK(radix.RangeMaxEpoch(start + offset, pageBytes) > beforeRadix);
+        std::vector<ScarlettWriteWatchJournal::DirtyRange> dirty;
+        uint64_t observed = 0ull;
+        CHECK(journal.QueryDirtySubPages(backing.address + offset, pageBytes, beforeJournal, dirty, observed));
+        CHECK(observed > beforeJournal && dirty.size() == 1u &&
+            dirty[0].offsetBytes == 0u && dirty[0].sizeBytes == pageBytes);
+    }
+    g_fusedResetTestBase = nullptr;
+    std::puts("PASS: fused WriteWatch publishes reset pages before fallback");
+    return 0;
+}
+
+} // namespace
+
 int main()
 {
+    CHECK(TestFusedWriteWatchPartialResetFailure() == 0);
+
     constexpr size_t subPage = ScarlettWriteWatchJournal::kSubPageBytes;
     constexpr size_t stripe = 2u * 1024u * 1024u;
     struct Allocation {

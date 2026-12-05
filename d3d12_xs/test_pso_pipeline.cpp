@@ -11,14 +11,17 @@
 #include <wrl/client.h>
 
 #include "scarlett_translated_shader_cache.h"
+#include "translated/graphics_warm_record.h"
 #include "translated/translated_pipeline_library.h"
 #include "translated/translated_pso_internal.h"
 #include "translated/translated_root_signature_cache.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -1447,6 +1450,69 @@ D3D12_GRAPHICS_PIPELINE_STATE_DESC MakeMinimalGraphicsDesc(
     desc.NodeMask = 0u;
     desc.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
     return desc;
+}
+
+bool CheckGraphicsFixedStatePadding()
+{
+    namespace warm = pc_compat::translated_gfx::warm;
+    warm::Record clean{};
+    clean.desc = MakeMinimalGraphicsDesc(nullptr, {}, {}, DXGI_FORMAT_R8G8B8A8_UNORM);
+    clean.desc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+    clean.desc.DepthStencilState.DepthEnable = TRUE;
+    clean.depth1 = true;
+    clean.ds1.DepthBoundsTestEnable = TRUE;
+    clean.ds1 = clean.DepthStencil().ToDesc1(clean.desc.DepthStencilState);
+    auto dirty = clean;
+    const auto writePadding = [](auto& value, size_t start, size_t end) {
+        auto* bytes = reinterpret_cast<uint8_t*>(&value);
+        std::fill(bytes + start, bytes + end, uint8_t{0xa5});
+    };
+    using Target = D3D12_RENDER_TARGET_BLEND_DESC;
+    for (auto& target : dirty.desc.BlendState.RenderTarget) {
+        writePadding(target, offsetof(Target, RenderTargetWriteMask) + sizeof(UINT8), sizeof(Target));
+    }
+    using Depth = D3D12_DEPTH_STENCIL_DESC;
+    using Depth1 = D3D12_DEPTH_STENCIL_DESC1;
+    writePadding(dirty.desc.DepthStencilState,
+        offsetof(Depth, StencilWriteMask) + sizeof(UINT8), offsetof(Depth, FrontFace));
+    writePadding(dirty.ds1,
+        offsetof(Depth1, StencilWriteMask) + sizeof(UINT8), offsetof(Depth1, FrontFace));
+
+    const auto key = [](const warm::Record& record) {
+        const uint64_t hash = detail::HashGraphicsFixedState(
+            record.desc, record.DepthStencil().depthBounds);
+        return BuildUnifiedGraphicsPsoCacheKey(
+            L'G', record.hostIdentity, hash, false, 0u, false, nullptr, true);
+    };
+    std::vector<uint8_t> expected, encoded;
+    if (key(clean) != key(dirty) || !warm::Encode(clean, expected) ||
+        !warm::Encode(dirty, encoded) || encoded != expected) {
+        std::fprintf(stderr, "FAIL: graphics fixed-state padding changed the PSO key or warm record\n");
+        return false;
+    }
+
+    // Legacy v1 stored the raw structures, including the padding written above.
+    auto legacy = expected;
+    constexpr size_t kFixedStart = 2 * sizeof(uint32_t) + 3 * sizeof(warm::Sha) + sizeof(uint64_t);
+    constexpr size_t kDepthStart = kFixedStart + sizeof(D3D12_BLEND_DESC) + sizeof(UINT) +
+        sizeof(D3D12_RASTERIZER_DESC);
+    std::memcpy(legacy.data() + kFixedStart, &dirty.desc.BlendState, sizeof(dirty.desc.BlendState));
+    std::memcpy(legacy.data() + kDepthStart, &dirty.desc.DepthStencilState, sizeof(Depth));
+    std::memcpy(legacy.data() + legacy.size() - sizeof(uint32_t) - sizeof(Depth1),
+        &dirty.ds1, sizeof(Depth1));
+    warm::Record decoded;
+    if (legacy == expected || !warm::Decode(legacy, decoded) || key(decoded) != key(clean) ||
+        !warm::Encode(decoded, encoded) || encoded != expected) {
+        std::fprintf(stderr, "FAIL: legacy graphics warm record did not recover its canonical key\n");
+        return false;
+    }
+
+    dirty.desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_RED;
+    if (key(dirty) == key(clean) || !warm::Encode(dirty, encoded) || encoded == expected) {
+        std::fprintf(stderr, "FAIL: changing the render target write mask preserved the PSO key\n");
+        return false;
+    }
+    return true;
 }
 
 bool CheckGraphicsFourPhasePipeline(ID3D12Device* device)
@@ -3068,6 +3134,7 @@ int main()
     ok = CheckRootSigInternAndPlanReuse(device.Get()) && ok;
     ok = CheckDecoupledSchedulerAndWarmLibrary(device.Get(), csBytecode) && ok;
     ok = CheckFourPhaseContract(device.Get(), csBytecode) && ok;
+    ok = CheckGraphicsFixedStatePadding() && ok;
     ok = CheckGraphicsFourPhasePipeline(device.Get()) && ok;
     ok = CheckFingerprintAndKeyParity() && ok;
     ok = CheckPublishRetryAndPersistenceEdgeCases(device.Get(), csBytecode) && ok;

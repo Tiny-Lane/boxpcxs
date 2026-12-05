@@ -27,6 +27,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -594,11 +595,6 @@ struct TranslatedStagePlan {
 
     ComputePsv0Counts psv0{};
 
-    [[nodiscard]] bool HasHwRtTlasBindings() const noexcept
-    {
-        return !tlasBindings.empty();
-    }
-
     [[nodiscard]] const HwRtTlasBinding* FindTlasBinding(uint8_t tlasSlot) const noexcept
     {
         for (const auto& b : tlasBindings) {
@@ -871,6 +867,7 @@ struct TranslatedGraphicsPlan {
     std::array<DXGI_FORMAT, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> rtvFormats{};
     DXGI_FORMAT dsvFormat = DXGI_FORMAT_UNKNOWN;
     UINT sampleCount = 1u;
+    UINT sampleMask = UINT_MAX;
     std::vector<InputElement> inputElements;
     std::array<uint8_t, 32> hostPipelineIdentity{};
     bool allStaticSamplersPrimed = false;
@@ -1171,15 +1168,42 @@ inline uint64_t HashInputLayout64(uint64_t h, const D3D12_INPUT_LAYOUT_DESC& lay
     return h;
 }
 
+// Preserve the byte layout used by existing cache keys and replay records, but
+// discard the SDK padding between or after fields. Descriptor copies need not
+// initialize that padding, and the driver does not consume it as state.
+template<class T>
+inline std::array<uint8_t, sizeof(T)> CanonicalGraphicsFixedStateBytes(const T& value) noexcept
+{
+    static_assert(std::is_trivially_copyable_v<T>);
+    std::array<uint8_t, sizeof(T)> bytes;
+    std::memcpy(bytes.data(), &value, bytes.size());
+    if constexpr (std::is_same_v<T, D3D12_BLEND_DESC>) {
+        using Target = D3D12_RENDER_TARGET_BLEND_DESC;
+        constexpr size_t kMaskEnd = offsetof(Target, RenderTargetWriteMask) + sizeof(UINT8);
+        for (size_t i = 0u; i < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
+            const size_t start = offsetof(T, RenderTarget) + i * sizeof(Target);
+            std::fill_n(bytes.data() + start + kMaskEnd, sizeof(Target) - kMaskEnd, uint8_t{0});
+        }
+    } else if constexpr (std::is_same_v<T, D3D12_DEPTH_STENCIL_DESC> ||
+                         std::is_same_v<T, D3D12_DEPTH_STENCIL_DESC1>) {
+        constexpr size_t kMaskEnd = offsetof(T, StencilWriteMask) + sizeof(UINT8);
+        constexpr size_t kFrontFace = offsetof(T, FrontFace);
+        std::fill_n(bytes.data() + kMaskEnd, kFrontFace - kMaskEnd, uint8_t{0});
+    }
+    return bytes;
+}
+
 inline uint64_t HashGraphicsFixedState(
     const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
     bool depthBoundsTestEnable = false) noexcept
 {
     uint64_t h = kFnv1a64OffsetBasis;
-    h = Fnv1a64Update(h, &desc.BlendState, sizeof(desc.BlendState));
+    const auto blend = CanonicalGraphicsFixedStateBytes(desc.BlendState);
+    h = Fnv1a64Update(h, blend.data(), blend.size());
     h = Fnv1a64Update(h, &desc.SampleMask, sizeof(desc.SampleMask));
     h = Fnv1a64Update(h, &desc.RasterizerState, sizeof(desc.RasterizerState));
-    h = Fnv1a64Update(h, &desc.DepthStencilState, sizeof(desc.DepthStencilState));
+    const auto depthStencil = CanonicalGraphicsFixedStateBytes(desc.DepthStencilState);
+    h = Fnv1a64Update(h, depthStencil.data(), depthStencil.size());
     h = Fnv1a64Update(h, &desc.IBStripCutValue, sizeof(desc.IBStripCutValue));
     const D3D12_PRIMITIVE_TOPOLOGY_TYPE sanitizedTopology =
         SanitizeGraphicsPrimitiveTopologyType(desc.PrimitiveTopologyType);
