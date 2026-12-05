@@ -2239,17 +2239,7 @@ HRESULT ScarlettDescriptorBridge::WriteTrackedViewImpl(const Span& span,
                                        useCpuMirror && zeroMirrorAlias);
         heap.SetEncodedStride(index, published ? encodedStride : 0u);
         if (published && unalignedShadowEntry.shadowResource) {
-            std::unique_lock heapLock(heap.heapMutex_);
-            try {
-                heap.SetUavShadowLocked(index, std::move(unalignedShadowEntry));
-                if (rawTwinShadow.shadowResource) {
-                    heap.SetRawTwinShadowLocked(index, std::move(rawTwinShadow));
-                } else if (heap.EraseRawTwinShadowLocked(index)) {
-                    heap.SyncUavShadowCountLocked();
-                }
-                heap.SetMetaBit(index);
-            }
-            catch (const std::bad_alloc&) {}
+            UpdateSlotShadowLocked(heap, index, std::move(unalignedShadowEntry), std::move(rawTwinShadow));
         }
         if (view) {
             if (!published) {

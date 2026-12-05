@@ -509,6 +509,8 @@ struct ThreadLocalScratch {
         UINT64 begin = 0ull;
         UINT64 end = 0ull;
         UINT64 bindingToken = 0ull;
+        UINT64 nativeBaseOffset = 0ull;
+        bool isProjectedBuffer = false;
     };
 
     struct FastResAccumSlot {
@@ -567,9 +569,11 @@ struct ThreadLocalScratch {
         UINT64 width = 0ull;
         UINT64 byteOffset = 0ull;
         UINT64 byteEnd = 0ull;
+        UINT64 nativeBaseOffset = 0ull;
         std::weak_ptr<const void> lifetime;
         uint8_t kind = 0u; // 0 = empty, 1 = non-buffer, 2 = resolved buffer
         bool isPending = false;
+        bool isProjectedBuffer = false;
     };
 
     static constexpr size_t kFastResMapSlots = 256u;
@@ -700,7 +704,9 @@ void AccumulateCoalescedBufferSpan(
     UINT64 widthVal,
     UINT64 byteOffset,
     UINT64 byteEnd,
-    UINT64 bindingToken = 0ull);
+    UINT64 bindingToken = 0ull,
+    UINT64 nativeBaseOffset = 0ull,
+    bool isProjectedBuffer = false);
 
 size_t CoalesceBufferSpansInPlace(
     std::vector<ThreadLocalScratch::CoalescedBufferSpan>& spans,

@@ -1124,15 +1124,16 @@ ScarlettResourceAddressRegistry::Registration ScarlettResourceAddressRegistry::R
 }
 
 ScarlettResourceAddressRegistry::Registration ScarlettResourceAddressRegistry::RegisterProjectedBuffer(
-    UINT64 titleBase, UINT64 logicalBytes, ID3D12Resource* native, UINT64 nativeBaseOffset) noexcept
+    UINT64 titleBase, UINT64 logicalBytes, ID3D12Resource* native, UINT64 nativeBaseOffset,
+    const D3D12_RESOURCE_DESC* scarlettDesc, ID3D12Resource* proxy, TryAddRefProxyFn tryAddRefProxy) noexcept
 {
     if (!titleBase || !logicalBytes || !native || logicalBytes > UINT64_MAX - titleBase) return {};
     const auto desc = native->GetDesc();
     if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || nativeBaseOffset > desc.Width ||
         logicalBytes > desc.Width - nativeBaseOffset) return {};
     return TierWinners::RegisterCommon(
-        *this, titleBase, logicalBytes, native, desc, nullptr, nullptr, nullptr,
-        /*retainProxyOwner=*/false, nativeBaseOffset);
+        *this, titleBase, logicalBytes, native, desc, scarlettDesc, proxy, tryAddRefProxy,
+        /*retainProxyOwner=*/proxy != nullptr, nativeBaseOffset);
 }
 
 ScarlettResourceAddressRegistry::Registration ScarlettResourceAddressRegistry::RegisterLazy(

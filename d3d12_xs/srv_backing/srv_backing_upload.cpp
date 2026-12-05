@@ -620,9 +620,9 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
     std::unique_lock creationLock(umaBufferCreationLocks_[shard]);
     const auto mappingCurrent = [&]() noexcept {
         if (!key.physical) return true;
-        if (mapped_identity::MappingGeneration() == physical.mappingGeneration) return true;
-        return physical.SameObservation(
-            mapped_identity::QueryDirectPhysicalSpan(titleAddr, static_cast<SIZE_T>(copyBytes)));
+        UINT64 currentGeneration = 0ull;
+        return mapped_identity::TryGetStableMappingGeneration(currentGeneration) &&
+            currentGeneration == physical.mappingGeneration;
     };
     const auto retryUnshared = [&]() noexcept {
         creationLock.unlock();

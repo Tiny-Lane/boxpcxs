@@ -2617,9 +2617,11 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
                 reinterpret_cast<UINT64>(titleAddress), static_cast<SIZE_T>(native.Width))
             : pc_compat::mapped_identity::DirectPhysicalSpan{};
         const auto mappingStillCurrent = [&]() noexcept {
-            if (xmemMetadata.mappingGeneration.has_value() &&
-                *xmemMetadata.mappingGeneration != pc_compat::mapped_identity::MappingGeneration())
-                return false;
+            if (xmemMetadata.mappingGeneration) {
+                UINT64 generation = 0ull;
+                if (!pc_compat::mapped_identity::TryGetStableMappingGeneration(generation) ||
+                    *xmemMetadata.mappingGeneration != generation) return false;
+            }
             if (!useStaticGraphics) return true;
             return physicalSpan.SameObservation(pc_compat::mapped_identity::QueryDirectPhysicalSpan(
                 reinterpret_cast<UINT64>(titleAddress), static_cast<SIZE_T>(native.Width)));

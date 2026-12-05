@@ -382,10 +382,19 @@ private:
     }
 
 public:
+    struct BufferProjectionRange {
+        UINT64 titleVa = 0ull;
+        UINT64 token = 0ull;
+        UINT64 spanBytes = 0ull;
+
+        bool operator==(const BufferProjectionRange&) const noexcept = default;
+    };
+
     struct DirectBufferSrvEntry {
         UINT slot = 0u;
         ComPtr<ID3D12Resource> resource;
         D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+        BufferProjectionRange projection{};
     };
 
     static constexpr uint32_t kCpuMirrorTokenMagic = 0x53434D54u; // "SCMT"
@@ -619,7 +628,8 @@ public:
     BufferSrvInspectStatus InspectCpuMirrorBufferSrvEx(const CpuMirrorToken& token,
                                                        D3D12_SHADER_RESOURCE_VIEW_DESC& desc,
                                                        ComPtr<ID3D12Resource>& resource,
-                                                  std::weak_ptr<const void>* outCacheLifetime = nullptr) const noexcept;
+        std::weak_ptr<const void>* outCacheLifetime = nullptr,
+        BufferProjectionRange* outProjection = nullptr) const noexcept;
 
     using CbvRestageFn = HRESULT (*)(void* context, UINT64 titleAddr, UINT titleSizeBytes,
                                      D3D12_CONSTANT_BUFFER_VIEW_DESC& outDesc, CbvSnapshotPtr& outSnapshot) noexcept;
@@ -3147,6 +3157,8 @@ private:
         // Set when any PendingRaw decode produces or deduplicates onto this record.
         mutable std::atomic<bool> referencedByPendingRaw{false};
     };
+
+    static BufferProjectionRange GetBufferProjectionRange(const MirrorViewRecord& record) noexcept;
 
     struct DeferredUmaTexKeyPayload {
         uint64_t scarlettAlignment;

@@ -14,6 +14,8 @@
 #include <cstdint>
 #include <limits>
 
+#include "../../xmem/xmem_region_metadata.h"
+
 namespace pc_compat::mapped_identity {
 
 // Single authoritative dynamic bridge for xmem physical page identity,
@@ -94,6 +96,22 @@ inline Api Resolve() noexcept {
 inline uint64_t MappingGeneration() noexcept {
     const auto api = Resolve();
     return api.mappingGen ? static_cast<uint64_t>(api.mappingGen()) : 0ull;
+}
+
+// The legacy generation can be frozen while a mapping batch installs pages.
+// A physical backing observation needs a sample from outside that batch.
+inline bool TryGetStableMappingGeneration(UINT64& generation) noexcept {
+    using QueryFn = decltype(&XMemCompatTryGetStableMappingGeneration);
+    static std::atomic<QueryFn> cachedQuery{nullptr};
+    auto query = cachedQuery.load(std::memory_order_acquire);
+    if (!query) {
+        if (const HMODULE module = GetModuleHandleW(L"xmem.dll")) {
+            query = reinterpret_cast<QueryFn>(GetProcAddress(module, "XMemCompatTryGetStableMappingGeneration"));
+            if (query) cachedQuery.store(query, std::memory_order_release);
+        }
+    }
+    generation = 0ull;
+    return query && query(&generation) && generation != 0ull;
 }
 
 // Translates Xbox dual-mapped virtual alias pools (e.g. GPU Pool B -> CPU Pool A) via xmem.dll.
@@ -189,9 +207,10 @@ struct DirectPhysicalSpan {
 
 inline DirectPhysicalSpan QueryDirectPhysicalSpan(UINT64 titleVa, SIZE_T bytes) noexcept {
     if (!titleVa || !bytes) return {};
-    const auto observed = QueryPageIdentity(titleVa, bytes, titleVa);
-    if (observed.kind != 1 || !observed.pfn || !observed.stableMappingGen) return {};
-    return {observed.pfn, titleVa & 4095ull, bytes, observed.stableMappingGen};
+    UINT64 before = 0ull, after = 0ull, pfn = 0ull;
+    if (!TryGetStableMappingGeneration(before) || Query(titleVa, titleVa, bytes, pfn) != 1 || !pfn ||
+        !TryGetStableMappingGeneration(after) || after != before) return {};
+    return {pfn, titleVa & 4095ull, bytes, before};
 }
 
 inline bool IsProtectionReadable(DWORD protect) noexcept {

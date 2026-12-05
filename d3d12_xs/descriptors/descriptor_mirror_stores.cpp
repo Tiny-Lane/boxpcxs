@@ -14,6 +14,13 @@ UINT64 BufferViewFirstElementBytes(DXGI_FORMAT format, UINT structuredStride, bo
     return typed != 0u ? static_cast<UINT64>(typed) : 4ull;
 }
 
+UINT64 BufferSrvByteLength(const D3D12_SHADER_RESOURCE_VIEW_DESC& srv) noexcept
+{
+    const auto& buffer = srv.Buffer;
+    return UINT64{buffer.NumElements} * BufferViewFirstElementBytes(
+        srv.Format, buffer.StructureByteStride, (buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0);
+}
+
 struct VisibleViewHeapEntry {
     const ScarlettDescriptorBridge* bridge = nullptr;
     const ScarlettDescriptorBridge::Heap* heap = nullptr;
@@ -1482,11 +1489,14 @@ auto ScarlettDescriptorBridge::CommitNativeViewSlotLocked(
     if (newIsDirectBufSrv) {
         const bool sameDirectBufSrv =
             oldIsDirectBufSrv && oldRes == newRes && oldView && entry->second &&
+            oldView->projection == entry->second->projection &&
             std::memcmp(&oldView->srv, &entry->second->srv, sizeof(D3D12_SHADER_RESOURCE_VIEW_DESC)) == 0;
         if (!sameDirectBufSrv && !GpuWrittenResourceTracker::Instance().IsWholeResourceWritten(newRes)) {
             bool shouldEnqueue = true;
             const uint64_t curFrameKey = heap.lastBindlessBufferRefreshFrame_.load(std::memory_order_acquire);
-            if (curFrameKey != 0ull && entry->second && newRes != nullptr) {
+            // The frame hash only describes native bytes. Projected views use
+            // the exact per-slot queue and are coalesced after token validation.
+            if (curFrameKey != 0ull && entry->second && !entry->second->projection.token && newRes != nullptr) {
                 if (auto* dedup = heap.bindlessBufDedupKeys_.get()) {
                     uint64_t h = reinterpret_cast<uintptr_t>(newRes);
                     h ^= entry->second->srv.Buffer.FirstElement * 0x9E3779B97F4A7C15ull;
@@ -1511,7 +1521,9 @@ auto ScarlettDescriptorBridge::StoreNativeViewLocked(
 {
     if (newView) {
         newView->isBindlessUmaCandidate =
-            (index < heap.DirectVisibleCount()) &&
+            // A projected view retained in staging can be copied into a
+            // direct slot. Preserve its candidacy with the shared record.
+            (index < heap.DirectVisibleCount() || newView->projection.token != 0ull) &&
             IsDirectBufferSrvView(*newView) && IsBindlessUmaBufferCandidate(newView->resource.Get());
     }
     return StoreNativeViewLocked(heap, index, std::shared_ptr<const NativeView>(std::move(newView)));
@@ -2244,39 +2256,44 @@ auto ScarlettDescriptorBridge::InspectCpuMirrorUav(const CpuMirrorToken& token,
     return UavMirrorInspection::Unresolved;
 }
 
+ScarlettDescriptorBridge::BufferProjectionRange ScarlettDescriptorBridge::GetBufferProjectionRange(
+    const MirrorViewRecord& record) noexcept
+{
+    if (!record.projection.token) return {};
+    BufferProjectionRange range{record.projection.titleVa, record.projection.token};
+    if (!range.titleVa || record.useDefaultDesc) return range;
+    if (record.uavShadow.shadowResource) {
+        range.spanBytes = record.uavShadow.copyByteSize;
+    } else if (record.kind == kCpuMirrorKindUav && record.uav.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
+        const auto& buf = record.uav.Buffer;
+        range.spanBytes = UINT64{buf.NumElements} * BufferViewFirstElementBytes(
+            record.uav.Format, buf.StructureByteStride, (buf.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0);
+    } else if (record.kind == kCpuMirrorKindSrv && record.srv.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
+        range.spanBytes = BufferSrvByteLength(record.srv);
+    }
+    return range;
+}
+
 bool ScarlettDescriptorBridge::TryInspectCpuMirrorBufferProjection(const CpuMirrorToken& token,
     UINT64& outTitleVa, UINT64& outProjectionToken, UINT64& outSpanBytes) const noexcept
 {
     const auto record = LookupCpuMirrorViewRecord(token);
-    if (!record || !record->projection.token || !record->projection.titleVa || record->useDefaultDesc) {
-        return false;
-    }
-
-    UINT64 spanBytes = 0ull;
-    if (record->uavShadow.shadowResource) {
-        spanBytes = record->uavShadow.copyByteSize;
-    } else if (record->kind == kCpuMirrorKindUav && record->uav.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
-        const auto& buf = record->uav.Buffer;
-        spanBytes = UINT64{buf.NumElements} * BufferViewFirstElementBytes(
-            record->uav.Format, buf.StructureByteStride, (buf.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0);
-    } else if (record->kind == kCpuMirrorKindSrv && record->srv.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
-        const auto& buf = record->srv.Buffer;
-        spanBytes = UINT64{buf.NumElements} * BufferViewFirstElementBytes(
-            record->srv.Format, buf.StructureByteStride, (buf.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0);
-    }
-    if (!spanBytes) return false;
-    outTitleVa = record->projection.titleVa;
-    outProjectionToken = record->projection.token;
-    outSpanBytes = spanBytes;
+    if (!record) return false;
+    const auto range = GetBufferProjectionRange(*record);
+    if (!range.spanBytes) return false;
+    outTitleVa = range.titleVa;
+    outProjectionToken = range.token;
+    outSpanBytes = range.spanBytes;
     return true;
 }
 
 ScarlettDescriptorBridge::BufferSrvInspectStatus ScarlettDescriptorBridge::InspectCpuMirrorBufferSrvEx(const CpuMirrorToken& token,
                                                    D3D12_SHADER_RESOURCE_VIEW_DESC& desc,
                                                    ComPtr<ID3D12Resource>& resource,
-                                                   std::weak_ptr<const void>* outCacheLifetime) const noexcept
+    std::weak_ptr<const void>* outCacheLifetime, BufferProjectionRange* outProjection) const noexcept
 {
     if (outCacheLifetime) outCacheLifetime->reset();
+    if (outProjection) *outProjection = {};
     if (token.magic != kCpuMirrorTokenMagic) return BufferSrvInspectStatus::NotBuffer;
     CpuMirrorToken effectiveToken = token;
     std::shared_ptr<const MirrorViewRecord> record;
@@ -2293,6 +2310,7 @@ ScarlettDescriptorBridge::BufferSrvInspectStatus ScarlettDescriptorBridge::Inspe
         if (!record) return BufferSrvInspectStatus::UnresolvedLazy;
     }
     if (record->srv.ViewDimension != D3D12_SRV_DIMENSION_BUFFER) return BufferSrvInspectStatus::NotBuffer;
+    if (outProjection && record->projection.token) *outProjection = GetBufferProjectionRange(*record);
     desc = record->srv;
     if (kind == kCpuMirrorKindLazySrv && record->lazyHandle) {
         if (const auto proxy = record->lazyHandle->AcquireStrong()) resource = proxy->NativeResourceIfMaterialized();
@@ -2504,15 +2522,16 @@ try
         ++dedup->generation;
     }
     const auto appendUnique = [&](UINT slot, const ComPtr<ID3D12Resource>& resource,
-                                  const D3D12_SHADER_RESOURCE_VIEW_DESC& srv) {
+                                  const D3D12_SHADER_RESOURCE_VIEW_DESC& srv, BufferProjectionRange projection) {
         if (!dedup) {
-            outEntries.push_back(DirectBufferSrvEntry{slot, resource, srv});
+            outEntries.push_back(DirectBufferSrvEntry{slot, resource, srv, projection});
             return;
         }
         uint64_t h = reinterpret_cast<uintptr_t>(resource.Get());
         h ^= srv.Buffer.FirstElement * 0x9E3779B97F4A7C15ull;
         h ^= (uint64_t{srv.Buffer.NumElements} << 32u) | srv.Buffer.StructureByteStride;
         h ^= (static_cast<uint64_t>(srv.Format) << 8u) | srv.Buffer.Flags;
+        if (projection.token) h ^= SplitMix64(projection.titleVa) ^ projection.token;
         h = (h ^ (h >> 30u)) * 0xBF58476D1CE4E5B9ull;
         h ^= h >> 27u;
         const size_t home = static_cast<size_t>(h) & (kDedupSize - 1u);
@@ -2520,12 +2539,13 @@ try
             const size_t bucket = (home + probe) & (kDedupSize - 1u);
             if (dedup->generations[bucket] != dedup->generation) {
                 dedup->indices[bucket] = outEntries.size();
-                outEntries.push_back(DirectBufferSrvEntry{slot, resource, srv});
+                outEntries.push_back(DirectBufferSrvEntry{slot, resource, srv, projection});
                 dedup->generations[bucket] = dedup->generation;
                 return;
             }
             const auto& prev = outEntries[dedup->indices[bucket]];
             if (prev.resource.Get() == resource.Get() && prev.srv.Format == srv.Format &&
+                prev.projection == projection &&
                 prev.srv.Buffer.FirstElement == srv.Buffer.FirstElement &&
                 prev.srv.Buffer.NumElements == srv.Buffer.NumElements &&
                 prev.srv.Buffer.StructureByteStride == srv.Buffer.StructureByteStride &&
@@ -2533,7 +2553,27 @@ try
                 return;
             }
         }
-        outEntries.push_back(DirectBufferSrvEntry{slot, resource, srv});
+        outEntries.push_back(DirectBufferSrvEntry{slot, resource, srv, projection});
+    };
+    const auto appendView = [&](UINT slot, const NativeView& view) {
+        if (!view.isBindlessUmaCandidate || !IsDirectBufferSrvView(view) ||
+            GpuWrittenResourceTracker::Instance().IsWholeResourceWritten(view.resource.Get())) return;
+        BufferProjectionRange projection{};
+        if (view.projection.token) {
+            // The shadow pass supplies the original backing and its exact byte
+            // count, avoiding the padded native descriptor for a range shadow.
+            if (view.viewAddressSourceOffset != UINT64_MAX) return;
+            projection = {view.projection.titleVa, view.projection.token, BufferSrvByteLength(view.srv)};
+        }
+        appendUnique(slot, view.resource, view.srv, projection);
+    };
+    const auto appendShadow = [&](UINT slot, const UavShadowEntry& shadow) {
+        if (!shadow.readOnly || !shadow.sourceNativeResource || !shadow.copyByteSize ||
+            GpuWrittenResourceTracker::Instance().IsWholeResourceWritten(shadow.sourceNativeResource.Get())) return;
+        const auto projection = shadow.projection.token
+            ? BufferProjectionRange{shadow.projection.titleVa, shadow.projection.token, shadow.copyByteSize}
+            : BufferProjectionRange{};
+        appendUnique(slot, shadow.sourceNativeResource, BuildRawSrvDescFromUavShadow(shadow), projection);
     };
     bool runFullSweep = false;
     if (matchedHeap->dirtyDirectBufferOverflow_.exchange(false, std::memory_order_acq_rel)) {
@@ -2563,11 +2603,7 @@ try
             std::lock_guard<std::recursive_mutex> stripeLock(stripe.mutex);
             for (const auto& kv : stripe.views) {
                 if (kv.first >= directSlots || !kv.second) continue;
-                const NativeView& view = *kv.second;
-                if (view.isBindlessUmaCandidate && IsDirectBufferSrvView(view) &&
-                    !GpuWrittenResourceTracker::Instance().IsWholeResourceWritten(view.resource.Get())) {
-                    appendUnique(kv.first, view.resource, view.srv);
-                }
+                appendView(kv.first, *kv.second);
             }
         }
         if (matchedHeap->uavShadowCount_.load(std::memory_order_acquire) != 0u) {
@@ -2575,12 +2611,7 @@ try
             const auto collectShadowMap = [&](const std::unordered_map<UINT, UavShadowEntry>& shadowMap) {
                 for (const auto& kv : shadowMap) {
                     if (kv.first >= directSlots) continue;
-                    const UavShadowEntry& sh = kv.second;
-                    if (!sh.readOnly || !sh.sourceNativeResource || sh.copyByteSize == 0ull ||
-                        GpuWrittenResourceTracker::Instance().IsWholeResourceWritten(sh.sourceNativeResource.Get())) {
-                        continue;
-                    }
-                    appendUnique(kv.first, sh.sourceNativeResource, BuildRawSrvDescFromUavShadow(sh));
+                    appendShadow(kv.first, kv.second);
                 }
             };
             collectShadowMap(matchedHeap->uavShadowSlots_);
@@ -2613,23 +2644,15 @@ try
         if (stripe.bufferSrvCount.load(std::memory_order_acquire) == 0u) continue;
         std::lock_guard<std::recursive_mutex> stripeLock(stripe.mutex);
         const auto it = stripe.views.find(slot);
-        if (it != stripe.views.end() && it->second &&
-            it->second->isBindlessUmaCandidate && IsDirectBufferSrvView(*it->second) &&
-            !GpuWrittenResourceTracker::Instance().IsWholeResourceWritten(it->second->resource.Get())) {
-            appendUnique(slot, it->second->resource, it->second->srv);
+        if (it != stripe.views.end() && it->second) {
+            appendView(slot, *it->second);
         }
     }
     if (anyDirtyMetaShadow) {
         std::shared_lock heapLock(matchedHeap->heapMutex_);
         const auto collectShadowSlot = [&](const std::unordered_map<UINT, UavShadowEntry>& shadowMap, UINT slot) {
             const auto found = shadowMap.find(slot);
-            if (found == shadowMap.end()) return;
-            const UavShadowEntry& sh = found->second;
-            if (!sh.readOnly || !sh.sourceNativeResource || sh.copyByteSize == 0ull ||
-                GpuWrittenResourceTracker::Instance().IsWholeResourceWritten(sh.sourceNativeResource.Get())) {
-                return;
-            }
-            appendUnique(slot, sh.sourceNativeResource, BuildRawSrvDescFromUavShadow(sh));
+            if (found != shadowMap.end()) appendShadow(slot, found->second);
         };
         for (UINT slot : dirtySlots) {
             if (slot >= directSlots || !matchedHeap->HasMetaBit(slot)) continue;

@@ -6,8 +6,8 @@
 
 | 编号 | 当前状态 |
 | --- | --- |
-| ARCH-01 · P0 | Root、IA、标题 VA 描述符和按标题 VA 的 UMA 上传已接入投影偏移、逻辑边界与登记令牌。Compute Root 的缓存同时使用注册表身份和代次。最近三轮实机在 `edc97459` 的同一 12 MiB 源上记录到三段物理交集。该组资源的共享 backing 尚未接入标题创建链。继续跟踪完整 PFN 核验、映射与 backing 退休、Copy 与 GPU→CPU 回读、按原生范围枚举的描述符表 UMA 刷新，以及实际发布堆中的动态写入范围。 [投影契约](../../D3D12_INTEGRATION.md#buffer-projections) · [最新实机复核](../RENDERING_AUDIT_20261205.md#12-06-映射批次修复后的实机复测) |
-| ARCH-02 · P0 | 同代快照回退已有定向回归和实机记录。`4cf5a4a` 按写入覆盖范围限制乐观和锁内快照查询，两条路径现统一使用投影后的 guest 区间。按 VA 的 UMA 刷新已修复私有 `Map` 注册遮蔽标题 VA 的漏传。Alias 缓存现验证映射批次稳定性，活跃批次转入锁内快照。XMem 的区段快检也拒绝批次内冻结代次，Phase 12A 在真实映射回调中验证了局部失效，批次结束后无关区段仍可复用。跨 Fence 映射与 backing 退休仍开放。 [批次回归](../RENDERING_AUDIT_20261205.md#12-06-映射批次与描述符步长) · [XMem Phase 12A](../../../xmem/test.cpp#L1894) |
+| ARCH-01 · P0 | Root、IA、标题 VA 描述符、普通 SRV 表和 direct-bindless UMA 刷新均按各自的投影视图和登记令牌工作。`CopyBufferRegion`、`CopyResource` 及显式 Copy 回读按原生偏移和标题窗口分别寻址。最近三轮实机在 `edc97459` 的同一 12 MiB 源上记录到三段物理交集。该组资源的共享 backing 尚未接入标题创建链。仍需同次完整 PFN 核验、初始化与映射退休、置入式纹理 Copy 和仅按 native 枚举的 Compute 回读。 [投影契约](../../D3D12_INTEGRATION.md#buffer-projections) · [最新实机复核](../RENDERING_AUDIT_20261205.md#12-06-映射批次修复后的实机复测) |
+| ARCH-02 · P0 | Alias 快照按写入覆盖范围查找，并在活跃映射批次转入锁内快照。XMem 区段快检、只读 SRV 物理缓存和静态原位导入均校验稳定映射代次。真实 V2 A-B-A 回归证实批次回调内无法复用冻结代次对应的 PFN，批次结束后仍能命中正确的共享 SRV。跨 Fence 映射与 backing 退休仍开放。 [批次回归](../RENDERING_AUDIT_20261205.md#12-06-映射批次与描述符步长) · [XMem Phase 12A](../../../xmem/test.cpp#L1894) |
 | ARCH-09 · P1 | 保留适配器放置策略。峰值 Private Commit 的分配归因和匹配场景下的预算验证仍开放。 |
 
 ## 描述符、Shader 与 PSO
@@ -39,3 +39,5 @@
 12 MiB 源和三个 peer 的交集推得候选原生容量 `0x1350000`。候选起点是 8 MiB peer 的 `0`、12 MiB 源的 `0x750000`、中间 peer 的 `0x800000` 和 4 MiB peer 的 `0xDB0000`。中间 peer 的逻辑长度为 `0x5A42D2`，映射长度为 `0x5B0000`。这些坐标来自不同次运行中的交集。采用单个原生缓冲区前，需要在同一映射观察中核对所有页，并确认各资源的创建、描述符发布与退休顺序。XMem 物理交集无法给出尚未登记的 D3D12 资源的逻辑宽度。 [交集与同步证据](../RENDERING_AUDIT_20261205.md#12-06-映射批次修复后的实机复测)
 
 定向回归覆盖同一资源上的多个投影、投影尾部、Root 缓存跨注册表复用、GPU-only IA、SRV/UAV 发布及 GPU 回读、原生偏移不同的即时和提交前 UMA 上传、失效 token 和 GPU 已写数据保留。D3D12 与内存 ABI 对照 GDKX 261000 通过。Phase 14 复现发现额外的热页在首次写入前已有故障冷却状态，夹具现使用没有旧故障记录的连续 16 页。Phase 26 的原生缓冲区夹具也显式隔离了已回收对象地址上的写入记录。保留原有断言后，D3D12 全套构建与测试通过。 [D3D12 测试](../../../d3d12_xs/test_binding_uma_coherency.cpp)
+
+后续 D3D12 全量回归验证了同一 native 上两个 title 偏移相等的窗口仍会正确复制，GPU 哨兵值与 Copy 发布后的 title 数据都正确。普通表回归覆盖整表和逐 SRV 缓存，direct-bindless 回归覆盖全堆扫描与同帧 token 更换。两条刷新路径分别更新各自的内容窗口。 [GPU 回归](../../../cache/alias-copy-validation-20261206-073748/build-and-tests.log)

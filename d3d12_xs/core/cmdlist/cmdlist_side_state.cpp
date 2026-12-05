@@ -1444,6 +1444,13 @@ bool TryCopyUmaBufferFromCpuSource(
         g_umaCopySyncTelemetry.bufRejProxy.fetch_add(1ull, std::memory_order_relaxed);
         return false;
     }
+    UINT64 sourceGpuOffset = sourceOffset;
+    UINT64 destGpuOffset = destOffset;
+    if (!srcProxy->TranslateBufferRange(sourceGpuOffset, bytes) ||
+        (dstProxy && !dstProxy->TranslateBufferRange(destGpuOffset, bytes))) {
+        outHr = E_INVALIDARG;
+        return true;
+    }
     ID3D12Resource* const srcNativeMat = srcProxy->NativeResourceIfMaterialized();
     ID3D12Resource* const dstNative = pc_compat::ScarlettResource::Unwrap(dest);
     if (!dstNative || (srcNativeMat && dstNative == srcNativeMat)) {
@@ -1457,7 +1464,7 @@ bool TryCopyUmaBufferFromCpuSource(
         return false;
     }
     if (srcNativeMat &&
-        pc_compat::GpuWrittenResourceTracker::Instance().IsRangeWritten(srcNativeMat, sourceOffset, bytes)) {
+        pc_compat::GpuWrittenResourceTracker::Instance().IsRangeWritten(srcNativeMat, sourceGpuOffset, bytes)) {
         g_umaCopySyncTelemetry.bufRejGpuWr.fetch_add(1ull, std::memory_order_relaxed);
         return false;
     }
@@ -1471,8 +1478,8 @@ bool TryCopyUmaBufferFromCpuSource(
     const D3D12_RESOURCE_DESC srcDesc = srcNativeMat ? srcNativeMat->GetDesc() : srcProxy->ScarlettDesc();
     if (dstDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
         srcDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
-        destOffset > dstDesc.Width || sourceOffset > srcDesc.Width ||
-        bytes > dstDesc.Width - destOffset || bytes > srcDesc.Width - sourceOffset) {
+        destGpuOffset > dstDesc.Width || sourceGpuOffset > srcDesc.Width ||
+        bytes > dstDesc.Width - destGpuOffset || bytes > srcDesc.Width - sourceGpuOffset) {
         g_umaCopySyncTelemetry.bufRejDesc.fetch_add(1ull, std::memory_order_relaxed);
         return false;
     }
@@ -1526,7 +1533,7 @@ bool TryCopyUmaBufferFromCpuSource(
     if (barrierCtx.count > 0u) {
         CommonCopyBarrierContext::PreSync(self->desktop.Get(), dstNative, false, &barrierCtx);
     }
-    self->desktop->CopyBufferRegion(dstNative, destOffset, stagingRes.Get(), stagingOffset, bytes);
+    self->desktop->CopyBufferRegion(dstNative, destGpuOffset, stagingRes.Get(), stagingOffset, bytes);
     barrierCtx.Restore(self->desktop.Get());
     RetainTransferResourceDedup(self->transferResources, dstNative);
     RetainTransferResourceDedup(self->transferResources, stagingRes.Get());
@@ -2313,6 +2320,8 @@ bool TryQueueBufferCpuReadback(
     if (!dstProxy || !dstProxy->ActiveCpuAddress()) {
         return false;
     }
+    UINT64 dstGpuOffset = dstOffset;
+    if (!dstProxy->TranslateBufferRange(dstGpuOffset, copyBytes)) return false;
     D3D12_HEAP_PROPERTIES dstHeap{};
     if (FAILED(dstNative->GetHeapProperties(&dstHeap, nullptr))) {
         return false;
@@ -2361,7 +2370,7 @@ bool TryQueueBufferCpuReadback(
 
     if (isReadbackHeap) {
         rb.readback = dstNative;
-        rb.hostFootprint.Offset = dstOffset;
+        rb.hostFootprint.Offset = dstGpuOffset;
     } else {
         ID3D12Device* device = self->cachedDesktopDevice.Get();
         ComPtr<ID3D12Device> fetchedDev;
@@ -2400,7 +2409,7 @@ bool TryQueueBufferCpuReadback(
                                  self->computeRecording.UmaPoolStateBeforeCopy(dstNative));
         CommonCopyBarrierContext::PreSync(self->desktop.Get(), dstNative, true, &barrierCtx);
         self->desktop->CopyBufferRegion(
-            recorded.readback.Get(), recorded.hostFootprint.Offset, dstNative, dstOffset, copyBytes);
+            recorded.readback.Get(), recorded.hostFootprint.Offset, dstNative, dstGpuOffset, copyBytes);
         barrierCtx.Restore(self->desktop.Get());
     }
     pc_compat::NotePlacedBufferReadbackQueued();
@@ -2706,19 +2715,10 @@ bool IsXMemRangeUnmappedPlaceholder(UINT64 titleVa, UINT64 bytes) noexcept
 // mappings. Treat it as a cache key only when XMem also certifies stability.
 std::optional<UINT64> TryGetStableAliasMappingGeneration() noexcept
 {
-    using QueryFn = decltype(&XMemCompatTryGetStableMappingGeneration);
-    static std::atomic<QueryFn> cachedQuery{nullptr};
-    auto query = cachedQuery.load(std::memory_order_acquire);
-    if (!query) {
-        const HMODULE module = GetModuleHandleW(L"xmem.dll");
-        if (!module) return 0ull;
-        query = reinterpret_cast<QueryFn>(GetProcAddress(module, "XMemCompatTryGetStableMappingGeneration"));
-        if (!query) return std::nullopt;
-        cachedQuery.store(query, std::memory_order_release);
-    }
     UINT64 generation = 0ull;
-    if (!query(&generation) || generation == 0ull) return std::nullopt;
-    return generation;
+    if (pc_compat::mapped_identity::TryGetStableMappingGeneration(generation)) return generation;
+    if (!GetModuleHandleW(L"xmem.dll")) return 0ull;
+    return std::nullopt;
 }
 
 // Only the caller's generation-keyed cache persists the result. Reuse the
@@ -3621,10 +3621,11 @@ try
             }
         };
 
-        // Fast zero-AddRef filter before resolving COM refs or querying heap/XMem properties.
+        // The native-only readback uses one title range starting at native byte
+        // zero. Projected writes require the actual binding that produced them.
         pc_compat::ScarlettResourceAddressRegistry::SpanMetadata spanMeta{};
         if (!list->resourceRegistry->TryPeekByNativeMetadata(rawNative, spanMeta) ||
-            !spanMeta.hasProxy ||
+            !spanMeta.hasProxy || spanMeta.isProjectedBuffer ||
             spanMeta.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
             spanMeta.scarlettDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
             spanMeta.baseAddress < 0x10000ull ||
@@ -3865,7 +3866,7 @@ try
         // metadata/heap/GPU-optimal/alias eligibility filters.
         pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry resolved{};
         if (!list->resourceRegistry->ResolveByNative(rawNative, resolved) ||
-            !resolved.native || !resolved.proxy ||
+            !resolved.native || !resolved.proxy || resolved.isProjectedBuffer ||
             resolved.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
             finishMetaTimer();
             tlSeenCache.Insert(

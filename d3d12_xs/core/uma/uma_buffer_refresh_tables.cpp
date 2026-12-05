@@ -26,7 +26,9 @@ void AccumulateCoalescedBufferSpan(
     UINT64 widthVal,
     UINT64 byteOffset,
     UINT64 byteEnd,
-    UINT64 bindingToken)
+    UINT64 bindingToken,
+    UINT64 nativeBaseOffset,
+    bool isProjectedBuffer)
 {
     if (byteEnd <= byteOffset) {
         return;
@@ -35,7 +37,8 @@ void AccumulateCoalescedBufferSpan(
         auto tryMergeInto = [&](uint32_t spanIdx) noexcept -> bool {
             auto& existing = spans[spanIdx];
             if (existing.baseAddress != baseAddr || existing.backingBytes != backingBytesVal ||
-                existing.bindingToken != bindingToken) return false;
+                existing.bindingToken != bindingToken || existing.nativeBaseOffset != nativeBaseOffset ||
+                existing.isProjectedBuffer != isProjectedBuffer) return false;
             if (byteOffset >= existing.begin && byteEnd <= existing.end) {
                 return true;
             }
@@ -59,7 +62,7 @@ void AccumulateCoalescedBufferSpan(
         }
         const uint32_t newIdx = static_cast<uint32_t>(spans.size());
         spans.push_back(ThreadLocalScratch::CoalescedBufferSpan{
-            resPtr, baseAddr, backingBytesVal, byteOffset, byteEnd, bindingToken});
+            resPtr, baseAddr, backingBytesVal, byteOffset, byteEnd, bindingToken, nativeBaseOffset, isProjectedBuffer});
         if (slot->spanCount == 0u) {
             slot->firstSpanIdx = newIdx;
         } else {
@@ -73,7 +76,7 @@ void AccumulateCoalescedBufferSpan(
         return;
     }
     spans.push_back(ThreadLocalScratch::CoalescedBufferSpan{
-        resPtr, baseAddr, backingBytesVal, byteOffset, byteEnd, bindingToken});
+        resPtr, baseAddr, backingBytesVal, byteOffset, byteEnd, bindingToken, nativeBaseOffset, isProjectedBuffer});
     needsSpanSort = true;
 }
 
@@ -110,6 +113,8 @@ size_t CoalesceBufferSpansInPlace(
                spans[idx].bindingToken == merged.bindingToken &&
                spans[idx].baseAddress == merged.baseAddress &&
                spans[idx].backingBytes == merged.backingBytes &&
+               spans[idx].nativeBaseOffset == merged.nativeBaseOffset &&
+               spans[idx].isProjectedBuffer == merged.isProjectedBuffer &&
                spans[idx].begin <= merged.end) {
             if (spans[idx].end > merged.end) {
                 merged.end = spans[idx].end;
@@ -130,6 +135,24 @@ size_t CoalesceBufferSpansInPlace(
 namespace {
 
 using Microsoft::WRL::ComPtr;
+
+bool ResolveProjectedSrvSpan(
+    const ScarlettResourceAddressRegistry& registry, ID3D12Resource* resource,
+    const ScarlettDescriptorBridge::BufferProjectionRange& projection,
+    uma_refresh_detail::ThreadLocalScratch::CoalescedBufferSpan& out) noexcept
+{
+    ScarlettResourceAddressRegistry::SpanMetadata meta{};
+    if (!projection.spanBytes || !registry.TryPeekBufferMetadataAtAddress(
+            resource, projection.titleVa, meta, projection.token) || !meta.isProjectedBuffer ||
+        projection.spanBytes > meta.backingBytes - meta.offset) {
+        return false;
+    }
+    // The published descriptor supplies the source window even when another
+    // title view uses the same native bytes. The registration proves its bounds.
+    out = {resource, meta.baseAddress, meta.backingBytes, meta.offset,
+           meta.offset + projection.spanBytes, meta.token, meta.nativeBaseOffset, true};
+    return true;
+}
 
 __declspec(noinline) bool CopyTableTokensSeh(void* dst, const void* src, SIZE_T bytes) noexcept
 {
@@ -436,7 +459,8 @@ UINT RefreshTranslatedTableUmaBuffers(
                 bool allRecordedOk = true;
                 for (const auto& sp : cacheEntry.spans) {
                     const auto r = RefreshUmaBufferRange(
-                        ctx, sp.res, sp.baseAddress, sp.backingBytes, sp.begin, sp.end - sp.begin, sp.bindingToken);
+                        ctx, sp.res, sp.baseAddress, sp.backingBytes, sp.begin, sp.end - sp.begin,
+                        sp.bindingToken, sp.nativeBaseOffset, sp.isProjectedBuffer);
                     if (r.DidSync()) {
                         ++syncedCount;
                     } else if (r.status == UmaBufferRefreshStatus::Error ||
@@ -572,7 +596,9 @@ UINT RefreshTranslatedTableUmaBuffers(
                         }
                         if (te.byteEnd > te.byteOffset) {
                             bool inserted = false;
-                            auto* slot = tls.FindOrInsertFastResSlot(te.res, mapGen, inserted);
+                            // A single native resource can have several title projections.
+                            // The native-only fast slot cannot represent their coverage.
+                            auto* slot = te.isProjectedBuffer ? nullptr : tls.FindOrInsertFastResSlot(te.res, mapGen, inserted);
                             if (slot != nullptr && inserted) {
                                 slot->baseAddress = te.baseAddress;
                                 slot->backingBytes = te.backingBytes;
@@ -585,7 +611,8 @@ UINT RefreshTranslatedTableUmaBuffers(
                                 slot->coversFullBuffer == 0u) {
                                 AccumulateCoalescedBufferSpan(
                                     tls.tableSpans, needsSpanSort, slot, te.res,
-                                    te.baseAddress, te.backingBytes, te.width, te.byteOffset, te.byteEnd, te.bindingToken);
+                                    te.baseAddress, te.backingBytes, te.width, te.byteOffset, te.byteEnd,
+                                    te.bindingToken, te.nativeBaseOffset, te.isProjectedBuffer);
                             }
                         }
                         continue;
@@ -597,8 +624,9 @@ UINT RefreshTranslatedTableUmaBuffers(
             D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
             ComPtr<ID3D12Resource> res;
             std::weak_ptr<const void> lifetime;
+            Bridge::BufferProjectionRange projection{};
             const auto inspectStatus = descriptors->InspectCpuMirrorBufferSrvEx(
-                token, srvDesc, res, (cacheable || useTokenCache) ? &lifetime : nullptr);
+                token, srvDesc, res, (cacheable || useTokenCache) ? &lifetime : nullptr, &projection);
             if (inspectStatus == Bridge::BufferSrvInspectStatus::UnresolvedLazy) {
                 cacheable = false;
                 continue;
@@ -638,12 +666,30 @@ UINT RefreshTranslatedTableUmaBuffers(
 
             ID3D12Resource* const rawRes = res.Get();
             bool inserted = false;
-            auto* slot = tls.FindOrInsertFastResSlot(rawRes, mapGen, inserted);
+            const bool isProjectedBuffer = projection.token != 0ull;
+            auto* slot = isProjectedBuffer ? nullptr : tls.FindOrInsertFastResSlot(rawRes, mapGen, inserted);
             UINT64 baseAddr = 0ull;
             UINT64 backingBytesVal = 0ull;
             UINT64 widthVal = 0ull;
             UINT64 bindingToken = 0ull;
-            if (slot != nullptr && !inserted) {
+            UINT64 nativeBaseOffset = 0ull;
+            UINT64 byteOffset = 0ull;
+            UINT64 byteLen = 0ull;
+            if (isProjectedBuffer) {
+                ThreadLocalScratch::CoalescedBufferSpan projected{};
+                if (!ResolveProjectedSrvSpan(*ctx.resourceRegistry, rawRes, projection, projected)) {
+                    cacheable = false;
+                    continue;
+                }
+                baseAddr = projected.baseAddress;
+                backingBytesVal = projected.backingBytes;
+                widthVal = projected.backingBytes;
+                bindingToken = projected.bindingToken;
+                nativeBaseOffset = projected.nativeBaseOffset;
+                byteOffset = projected.begin;
+                byteLen = projected.end - projected.begin;
+                heldResources.push_back(std::move(res));
+            } else if (slot != nullptr && !inserted) {
                 if (slot->coversFullBuffer != 0u) {
                     continue;
                 }
@@ -653,8 +699,6 @@ UINT RefreshTranslatedTableUmaBuffers(
                 bindingToken = slot->bindingToken;
             } else {
                 pc_compat::ScarlettResourceAddressRegistry::SpanMetadata spanMeta{};
-                // The descriptor supplies a native byte range, without the title view
-                // necessary to select one of several projected windows of the same backing.
                 const bool found = ctx.resourceRegistry->TryPeekUnprojectedBufferMetadata(rawRes, spanMeta) &&
                                    spanMeta.baseAddress != 0ull && spanMeta.backingBytes != 0ull;
                 if (found) {
@@ -702,9 +746,7 @@ UINT RefreshTranslatedTableUmaBuffers(
                 continue;
             }
 
-            UINT64 byteOffset = 0ull;
-            UINT64 byteLen = 0ull;
-            if (!ComputeBufferSrvByteRange(srvDesc, widthVal, byteOffset, byteLen)) {
+            if (!isProjectedBuffer && !ComputeBufferSrvByteRange(srvDesc, widthVal, byteOffset, byteLen)) {
                 continue;
             }
             const UINT64 byteEnd = (byteLen <= UINT64_MAX - byteOffset)
@@ -727,9 +769,11 @@ UINT RefreshTranslatedTableUmaBuffers(
                 dst.width = widthVal;
                 dst.byteOffset = byteOffset;
                 dst.byteEnd = byteEnd;
+                dst.nativeBaseOffset = nativeBaseOffset;
                 dst.lifetime = lifetime;
                 dst.kind = 2u;
                 dst.isPending = isPending;
+                dst.isProjectedBuffer = isProjectedBuffer;
             }
             if (cacheable) {
                 if (!lifetime.expired()) {
@@ -740,7 +784,8 @@ UINT RefreshTranslatedTableUmaBuffers(
             }
             AccumulateCoalescedBufferSpan(
                 tls.tableSpans, needsSpanSort, slot, rawRes,
-                baseAddr, backingBytesVal, widthVal, byteOffset, byteEnd, bindingToken);
+                baseAddr, backingBytesVal, widthVal, byteOffset, byteEnd,
+                bindingToken, nativeBaseOffset, isProjectedBuffer);
         }
     } catch (...) {
         g_stats.errors.fetch_add(1ull, std::memory_order_relaxed);
@@ -816,7 +861,8 @@ UINT RefreshTranslatedTableUmaBuffers(
         const auto& merged = tls.tableSpans[idx];
         const auto r = RefreshUmaBufferRange(
             ctx, merged.res, merged.baseAddress, merged.backingBytes,
-            merged.begin, merged.end - merged.begin, merged.bindingToken);
+            merged.begin, merged.end - merged.begin, merged.bindingToken,
+            merged.nativeBaseOffset, merged.isProjectedBuffer);
         if (r.DidSync()) {
             ++syncedCount;
         } else if (r.status == UmaBufferRefreshStatus::Error ||
@@ -884,6 +930,14 @@ UINT RefreshBindlessHeapUmaBuffers(
         for (const auto& entry : tls.bindlessEntries) {
             ID3D12Resource* const res = entry.resource.Get();
             if (!res || entry.srv.ViewDimension != D3D12_SRV_DIMENSION_BUFFER) {
+                continue;
+            }
+            if (entry.projection.token) {
+                ThreadLocalScratch::CoalescedBufferSpan projected{};
+                if (ResolveProjectedSrvSpan(*ctx.resourceRegistry, res, entry.projection, projected)) {
+                    tls.tableSpans.push_back(projected);
+                    needsSpanSort = true;
+                }
                 continue;
             }
             if (res == prevRes &&
@@ -983,7 +1037,8 @@ UINT RefreshBindlessHeapUmaBuffers(
         const auto& merged = tls.tableSpans[idx];
         const UmaBufferRefreshResult r = RefreshUmaBufferRange(
             localCtx, merged.res, merged.baseAddress, merged.backingBytes,
-            merged.begin, merged.end - merged.begin, merged.bindingToken);
+            merged.begin, merged.end - merged.begin, merged.bindingToken,
+            merged.nativeBaseOffset, merged.isProjectedBuffer);
         if (r.DidSync()) {
             ++syncedCount;
         }

@@ -194,7 +194,10 @@ public:
     // Maps exactly logicalBytes at titleBase into a native buffer. Lookup
     // offsets remain title-relative and the returned desc covers the whole buffer.
     Registration RegisterProjectedBuffer(UINT64 titleBase, UINT64 logicalBytes,
-                                         ID3D12Resource* native, UINT64 nativeBaseOffset) noexcept;
+                                         ID3D12Resource* native, UINT64 nativeBaseOffset,
+                                         const D3D12_RESOURCE_DESC* scarlettDesc = nullptr,
+                                         ID3D12Resource* proxy = nullptr,
+                                         TryAddRefProxyFn tryAddRefProxy = nullptr) noexcept;
 
     // Registers an unmaterialized lazy ScarlettResource proxy at baseAddress.
     // entry.native starts as nullptr and entriesByNative_ is NOT populated until

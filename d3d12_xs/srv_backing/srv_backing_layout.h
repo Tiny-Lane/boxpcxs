@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../../xmem/xmem_region_metadata.h"
 #include "../../xg_xs/rdna2_tiling.h"
 #include "../uma_upload/uma_upload_layout.h"
 #include "../uma_upload/uma_upload_memory.h"
@@ -387,17 +388,17 @@ inline pc_compat::uma_upload::UmaRangeProbeResult QueryUmaRangeStateFastCached(
     return pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(titleVa, bytes);
 }
 
-// Thread-local MappingGeneration()-validated cache for mapped_identity::QueryDirectPhysicalSpan
-// so repeated GetOrCreateUploadBuffer lookups skip cross-DLL xmem mappingLock/physicalLock + PFN walks.
+// Thread-local cache for equivalent physical spans. The public generation can
+// still be frozen while a batch installs new mappings, so require a stable sample.
 inline mapped_identity::DirectPhysicalSpan QueryDirectPhysicalSpanCached(
     UINT64 titleVa, SIZE_T bytes) noexcept
 {
     if (!titleVa || !bytes) {
         return {};
     }
-    const uint64_t curGen = mapped_identity::MappingGeneration();
-    if (curGen == 0ull) {
-        return mapped_identity::QueryDirectPhysicalSpan(titleVa, bytes);
+    UINT64 curGen = 0ull;
+    if (!mapped_identity::TryGetStableMappingGeneration(curGen)) {
+        return {};
     }
     struct Slot {
         UINT64 titleVa = 0ull;
@@ -413,9 +414,12 @@ inline mapped_identity::DirectPhysicalSpan QueryDirectPhysicalSpanCached(
         return s.span;
     }
     const auto span = mapped_identity::QueryDirectPhysicalSpan(titleVa, bytes);
-    if (mapped_identity::MappingGeneration() == curGen) {
-        s = Slot{titleVa, static_cast<UINT64>(bytes), curGen, span};
+    UINT64 afterGen = 0ull;
+    if (!mapped_identity::TryGetStableMappingGeneration(afterGen) || afterGen != curGen ||
+        (span.Valid() && span.mappingGeneration != curGen)) {
+        return {};
     }
+    s = Slot{titleVa, static_cast<UINT64>(bytes), curGen, span};
     return span;
 }
 

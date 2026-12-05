@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <memory>
 #include <new>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -276,7 +277,8 @@ public:
                         bool isDefaultHeap, REFIID iid, void** out,
                         const std::shared_ptr<ScarlettResourceAddressRegistry>& registry = nullptr,
                         const D3D12_RESOURCE_DESC* scarlettDesc = nullptr,
-                        ScarlettResourceDestroyHook destroyHook = {}) noexcept
+                        ScarlettResourceDestroyHook destroyHook = {},
+                        std::optional<UINT64> nativeBufferOrigin = std::nullopt) noexcept
     {
         if (!out) {
             return E_POINTER;
@@ -294,10 +296,24 @@ public:
             !scarlett_format_policy_detail::ReadStructSafePolicy(scarlettDesc, resolvedScarlettDesc)) {
             resolvedScarlettDesc = native->GetDesc();
         }
+        if (nativeBufferOrigin) {
+            const auto desc = native->GetDesc();
+            const UINT64 logicalWidth = resolvedScarlettDesc.Width;
+            if (!registry || !isDefaultHeap || !titleAddress || !logicalWidth ||
+                resolvedScarlettDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+                desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+                logicalWidth > backingBytes || logicalWidth > UINT64_MAX - titleAddress ||
+                *nativeBufferOrigin > desc.Width || logicalWidth > desc.Width - *nativeBufferOrigin) {
+                return E_INVALIDARG;
+            }
+            // The committed title mapping can include padding after the last
+            // logical byte, which remains outside this resource's views.
+            backingBytes = logicalWidth;
+        }
 
         auto* wrapper = new (std::nothrow) ScarlettResource(
             native, titleAddress, backingBytes, isDefaultHeap, registry, resolvedScarlettDesc,
-            std::move(destroyHook));
+            std::move(destroyHook), nativeBufferOrigin);
         if (!wrapper) {
             return E_OUTOFMEMORY;
         }
@@ -615,6 +631,16 @@ public:
     }
     [[nodiscard]] bool IsDefaultHeap() const noexcept { return isDefaultHeap_; }
 
+    [[nodiscard]] bool HasBufferProjection() const noexcept { return nativeBufferOrigin_.has_value(); }
+
+    [[nodiscard]] bool TranslateBufferRange(UINT64& offset, UINT64 bytes) const noexcept
+    {
+        if (!nativeBufferOrigin_) return true;
+        if (offset > mapBytes_ || bytes > mapBytes_ - offset) return false;
+        offset += *nativeBufferOrigin_;
+        return true;
+    }
+
     [[nodiscard]] void* ActiveCpuAddress() const noexcept
     {
         if (void* owned = ownedBacking_.load(std::memory_order_acquire)) {
@@ -761,7 +787,7 @@ public:
             void* ptr = nullptr;
             if (IsRangeWritable(titleAddress_, mapBytes_)) {
                 ptr = reinterpret_cast<void*>(static_cast<UINT_PTR>(titleAddress_));
-            } else {
+            } else if (!nativeBufferOrigin_) {
                 ptr = EnsureOwnedBacking();
             }
             *data = ptr;
@@ -787,7 +813,9 @@ public:
         if (!IsMaterialized()) {
             return plannedNativeDesc_;
         }
-        return native_->GetDesc();
+        auto desc = native_->GetDesc();
+        if (nativeBufferOrigin_) desc.Width = mapBytes_;
+        return desc;
     }
 
     D3D12_GPU_VIRTUAL_ADDRESS STDMETHODCALLTYPE GetGPUVirtualAddress() noexcept override
@@ -925,7 +953,7 @@ private:
     ScarlettResource(ID3D12Resource* native, UINT64 titleAddress, UINT64 backingBytes, bool isDefaultHeap,
                      const std::shared_ptr<ScarlettResourceAddressRegistry>& registry,
                      const D3D12_RESOURCE_DESC& scarlettDesc,
-                     ScarlettResourceDestroyHook destroyHook) noexcept
+                     ScarlettResourceDestroyHook destroyHook, std::optional<UINT64> nativeBufferOrigin) noexcept
         : native_(native),
           nativeMaterialized_(true),
           packedHdrCastable_(IsResourcePackedHdrCastable(native)),
@@ -936,15 +964,19 @@ private:
           isDefaultHeap_(isDefaultHeap),
           scarlettDesc_(scarlettDesc),
           registry_(registry),
-          destroyHook_(std::move(destroyHook))
+          destroyHook_(std::move(destroyHook)),
+          nativeBufferOrigin_(nativeBufferOrigin)
     {
         if (registry_ && titleAddress_ != 0ull) {
             // A materialized title buffer still needs its CPU backing owner
             // for fence-delayed writeback. Keep the registry reference weak.
             const bool buffer = scarlettDesc_.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
-            registration_ = registry_->Register(titleAddress_, mapBytes_, native_.Get(), &scarlettDesc_,
-                buffer ? this : nullptr, buffer ? &TryAddRefComPtr : nullptr,
-                /*retainProxyOwner=*/true);
+            registration_ = nativeBufferOrigin_
+                ? registry_->RegisterProjectedBuffer(titleAddress_, mapBytes_, native_.Get(), *nativeBufferOrigin_,
+                    &scarlettDesc_, this, &TryAddRefComPtr)
+                : registry_->Register(titleAddress_, mapBytes_, native_.Get(), &scarlettDesc_,
+                    buffer ? this : nullptr, buffer ? &TryAddRefComPtr : nullptr,
+                    /*retainProxyOwner=*/true);
             nativeOwnerRegistered_ = registration_.Valid();
         } else if (registry_) {
             nativeOwnerRegistered_ = registry_->AcquireNativeOwner(native_.Get());
@@ -1208,6 +1240,7 @@ private:
     ScarlettResourceAddressRegistry::Registration ownedRegistration_;
     bool nativeOwnerRegistered_ = false;
     ScarlettResourceDestroyHook destroyHook_{};
+    std::optional<UINT64> nativeBufferOrigin_;
 
     inline static std::atomic<UINT64> sGpuVaCalls_{0};
     inline static std::atomic<UINT64> sTitleAddressHits_{0};

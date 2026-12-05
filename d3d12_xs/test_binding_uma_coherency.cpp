@@ -3652,6 +3652,7 @@ static int TestWindowedSrvBacking()
 static int TestPhysicalSrvBacking()
 {
     using Microsoft::WRL::ComPtr;
+    using namespace pc_compat::page_mapping;
     const HMODULE xmem = LoadLibraryW(L"..\\..\\xmem\\build\\xmem.dll");
     if (!xmem) {
         std::puts("SKIP: physical SRV backing (xmem unavailable)");
@@ -3664,7 +3665,9 @@ static int TestPhysicalSrvBacking()
     const auto alloc = std::bit_cast<AllocFn>(GetProcAddress(xmem, "XMemAllocatePhysicalPages"));
     const auto map = std::bit_cast<MapFn>(GetProcAddress(xmem, "XMemMapPhysicalPages"));
     const auto freePages = std::bit_cast<FreeFn>(GetProcAddress(xmem, "XMemFreePhysicalPages"));
-    if (!reserve || !alloc || !map || !freePages) return 2;
+    const auto update = std::bit_cast<UpdateGpuPageMappingsFn>(
+        GetProcAddress(xmem, "XMemCompatUpdateGpuPageMappingsV2"));
+    if (!reserve || !alloc || !map || !freePages || !update) return 2;
     constexpr ULONG_PTR pages = 64;
     constexpr UINT64 bytes = pages * 65536ull;
     constexpr size_t words = bytes / sizeof(uint32_t);
@@ -3713,8 +3716,36 @@ static int TestPhysicalSrvBacking()
     std::fill_n(b, words, 0xfedcba98u);
     if (!decode(b, other) || other.resource.Get() == newA.resource.Get() ||
         backing->LiveUmaBufferBytes() != 2 * bytes) return 1;
-    if (map(b, pages, pfns) != b || !decode(b, again) ||
-        again.resource.Get() != newA.resource.Get()) return 1;
+
+    // Warm the cache for the second PFN run. During restoration to the first
+    // run, the callback executes after the VA changes and before the public
+    // generation advances. A stale lookup used to return that second run.
+    const UINT64 vaB = reinterpret_cast<UINT64>(b);
+    const auto warm = pc_compat::srv_backing::QueryDirectPhysicalSpanCached(vaB, bytes);
+    if (!warm.Valid() || warm.firstPfn != pfns[pages]) return 1;
+    struct SrvRemapObservation {
+        UINT64 va;
+        SIZE_T bytes;
+        bool callbackRan = false;
+        bool acceptedPhysicalSpan = false;
+    } observed{vaB, bytes};
+    const auto observe = [](void* context, uint64_t, uint64_t, bool isMap) noexcept {
+        auto& result = *static_cast<SrvRemapObservation*>(context);
+        if (!isMap) return;
+        result.callbackRan = true;
+        result.acceptedPhysicalSpan |=
+            pc_compat::srv_backing::QueryDirectPhysicalSpanCached(result.va, result.bytes).Valid();
+    };
+    const ScarlettVmMappingOp restoreOp{kIncrementing, 0u, static_cast<UINT32>(pages)};
+    const ScarlettVmRange restoreRange{vaB, 1u, 0u, &restoreOp};
+    UINT64 restoredPages = 0ull;
+    if (!update(1u, &restoreRange, reinterpret_cast<UINT64>(a), static_cast<UINT32>(pages),
+                0u, &restoredPages, nullptr, observe, &observed) || restoredPages != pages) return 2;
+    if (!observed.callbackRan || observed.acceptedPhysicalSpan) {
+        std::puts("FAIL: SRV PFN cache accepted an observation during a mapping batch");
+        return 1;
+    }
+    if (!decode(b, again) || again.resource.Get() != newA.resource.Get()) return 1;
 
     // Keep each historical resource alive through an actual GPU copy.
     D3D12_HEAP_PROPERTIES heap{};
@@ -3761,13 +3792,10 @@ static int TestPhysicalSrvBacking()
 
     // Warm the no-alias cache, then make the same PFN appear at two offsets
     // while a real GPU page-mapping batch still exposes its old public generation.
-    using namespace pc_compat::page_mapping;
-    const auto update = std::bit_cast<UpdateGpuPageMappingsFn>(
-        GetProcAddress(xmem, "XMemCompatUpdateGpuPageMappingsV2"));
     constexpr UINT64 pageBytes = 65536ull;
     constexpr UINT64 nativeOffset = 3ull * pageBytes;
     auto* const secondPage = a + pageBytes / sizeof(*a);
-    if (!update || map(a, 1u, pfns) != a || map(secondPage, 1u, pfns + 1u) != secondPage ||
+    if (map(a, 1u, pfns) != a || map(secondPage, 1u, pfns + 1u) != secondPage ||
         FAILED(list->Reset(allocator.Get(), nullptr))) return 2;
     {
         using namespace pc_compat::d3d12_internal;
@@ -3838,6 +3866,7 @@ static int TestPhysicalSrvBacking()
         return 1;
     }
     std::puts("PASS: 2 x 4 MiB physical SRVs share 4 MiB GPU backing; mutation and A-B-A remap, 12 MiB exact GPU readback");
+    std::puts("PASS: SRV PFN cache rejects a live remap batch and reuses the correct backing after publication");
     std::puts("PASS: cached alias plan observes a repeated PFN during a GPU mapping batch and reports its native offsets");
     return 0;
 }
@@ -10173,6 +10202,269 @@ static int TestProjectedUmaRefresh()
                prologue.copyCount >= 2u, "record both live uploads in the prologue") ||
         !submit(&prologue) || !check(readWords(a[0], b[0]), "deferred GPU readback")) return 1;
     std::puts("PASS: PHASE26 projected UMA immediate and deferred uploads preserve native offsets and GPU ownership");
+
+    // Exercise the ordinary descriptor-table path through the title SRV writer.
+    // Two views of A overlap, while B uses the same native backing with a different token.
+    if (!reset()) return 2;
+    using Bridge = ScarlettDescriptorBridge;
+    ScarlettDevice writer{};
+    writer.desktop = device;
+    writer.resourceRegistry = registry;
+    writer.srvBacking = ScarlettSrvBackingResolver::Create(device.Get(), registry);
+    writer.descriptors = std::make_shared<Bridge>(device.Get(), registry);
+    if (!writer.srvBacking) return 2;
+    auto& bridge = *writer.descriptors;
+    bridge.SetCpuCopyMirrorEnabled(true);
+    bridge.SetTranslatedHeapLayout(63u, 0u);
+    constexpr UINT kSlots = 128u;
+    constexpr UINT kStart = 80u;
+    const UINT increment = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    std::array<Bridge::CpuMirrorToken, kSlots> descriptors{};
+    const UINT64 heapTitle = reinterpret_cast<UINT64>(descriptors.data());
+    const UINT64 tableTitle = heapTitle + UINT64{kStart} * increment;
+    Bridge::HeapOptions options{};
+    options.xboxCpu = {heapTitle, increment};
+    options.xboxGpu = options.xboxCpu;
+    options.mirrorXboxCpu = true;
+    const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kSlots, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+    std::unique_ptr<Bridge::Heap> heap;
+    if (increment != sizeof(Bridge::CpuMirrorToken) || FAILED(bridge.CreateHeap(heapDesc, options, heap)) ||
+        !heap || kStart < heap->DirectVisibleCount()) return 2;
+    auto resourceInfo = parent->GetDesc();
+    resourceInfo.Width = pageBytes;
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+    srv.Format = DXGI_FORMAT_R32_TYPELESS;
+    srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv.Buffer = {0u, static_cast<UINT>(pageBytes / sizeof(UINT32)), 0u, D3D12_BUFFER_SRV_FLAG_RAW};
+    const auto writeSrv = [&](UINT slot, UINT64 titleVa) {
+        static_assert(sizeof(srv) == 0x28u);
+        std::array<uint8_t, 64u> payload{};
+        std::memcpy(payload.data(), &srv, sizeof(srv));
+        std::memcpy(payload.data() + sizeof(srv), &titleVa, sizeof(titleVa));
+        ScarlettDevice::WriteShaderResourceViewX(&writer, &resourceInfo, payload.data(),
+            static_cast<SIZE_T>(tableTitle + UINT64{slot} * increment));
+    };
+    writeSrv(0u, titleA);
+    writeSrv(1u, titleB);
+    srv.Buffer.FirstElement = 4u;
+    srv.Buffer.NumElements = 1u;
+    writeSrv(2u, titleA);
+    D3D12_GPU_DESCRIPTOR_HANDLE tableGpu{};
+    ComPtr<Bridge::DynamicTableLease> tableLease;
+    if (!check(SUCCEEDED(bridge.ResolveGpuTableForTranslated(
+                   tableTitle, 3u, tableGpu, nullptr, nullptr, nullptr, &tableLease, true)) &&
+               tableLease && !tableLease->HasUnresolvedSlot(), "publish the projected SRV table")) return 1;
+
+    a[0] = 0xA26A0003u;
+    b[0] = 0xB26B0002u;
+    refresh.listIdentity = 26022u;
+    refresh.listGeneration = 2u;
+    const auto beforeTable = SnapshotUmaBufferRefreshStats();
+    (void)RefreshTranslatedTableUmaBuffers(refresh, &bridge, tableTitle, 3u);
+    const auto firstTable = SnapshotUmaBufferRefreshStats();
+    (void)RefreshTranslatedTableUmaBuffers(refresh, &bridge, tableTitle, 3u);
+    const auto memoTable = SnapshotUmaBufferRefreshStats();
+    if (!check(firstTable.calls == beforeTable.calls + 2u &&
+               firstTable.tableRefreshSpans == beforeTable.tableRefreshSpans + 2u &&
+               memoTable.tableMemoHits > firstTable.tableMemoHits && memoTable.calls == firstTable.calls,
+               "coalesce overlapping views without merging distinct projection tokens")) return 1;
+
+    // A shorter table has a different table digest while reusing A and B's
+    // individual inspection entries. Its deferred references replace the first scan.
+    refresh.listGeneration = 3u;
+    (void)RefreshTranslatedTableUmaBuffers(refresh, &bridge, tableTitle, 2u);
+    if (!check(SnapshotUmaBufferRefreshStats().calls == memoTable.calls + 2u,
+               "record both projections when reusing individual SRV inspection")) return 1;
+    list->CopyBufferRegion(readback.Get(), 0u, parent.Get(), 0u, totalBytes);
+    if (FAILED(list->Close())) return 2;
+    const UmaSubmittedListKey tableKey{list.Get(), refresh.listIdentity};
+    UmaBufferPrologueUpload tableUpload{};
+    if (!check(SUCCEEDED(PrepareTestUmaPrologueForLists(
+                   device.Get(), qd.Type, std::span(&tableKey, 1u), tableUpload)) &&
+               tableUpload.copyCount >= 2u, "record both SRV table uploads") ||
+        !submit(&tableUpload) || !check(readWords(a[0], b[0]), "SRV table GPU readback")) return 1;
+    std::puts("PASS: PHASE26 projected SRV table memo and coalescing preserve both native upload windows");
+
+    if (!reset()) return 2;
+    auto aliasA = registry->RegisterProjectedBuffer(titleA, pageBytes, parent.Get(), nativeA);
+    if (!aliasA.Valid() || aliasA.Token() == viewA.Token()) return 2;
+    const auto directHandle = [&](UINT slot) {
+        return D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(heapTitle + UINT64{slot} * increment)};
+    };
+    const auto publishDecoded = [&](UINT slot, UINT64 titleVa, UINT64 nativeOffset, UINT64 token) {
+        Bridge::PendingRawMaterializeResult view{};
+        view.resource = parent;
+        view.knownTitleVa = titleVa;
+        view.projectionToken = token;
+        view.srvDesc = srv;
+        view.srvDesc.Buffer.FirstElement = nativeOffset / sizeof(UINT32);
+        view.srvDesc.Buffer.NumElements = static_cast<UINT>(pageBytes / sizeof(UINT32));
+        view.encodedStride = Bridge::EncodeBufferStride(view.srvDesc.Format, 0u, true);
+        return SUCCEEDED(bridge.WriteDecodedBufferView(view, directHandle(slot)));
+    };
+    // One A view is published directly, another reaches the heap through a
+    // staging slot. Their native SRVs and guest addresses are identical.
+    if (!check(heap->DirectVisibleCount() > 3u &&
+               publishDecoded(1u, titleA, nativeA, viewA.Token()) &&
+               publishDecoded(2u, titleB, nativeB, viewB.Token()) &&
+               publishDecoded(kStart + 3u, titleA, nativeA, aliasA.Token()),
+               "publish direct and staged projected SRVs")) return 1;
+    bridge.CopyDescriptorsSimple(1u, directHandle(3u), directHandle(kStart + 3u),
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+
+    constexpr UINT64 frame = 26023u;
+    const auto verifyBindless = [&](UINT64 count, UINT32 wantA, UINT32 wantB, const char* message) {
+        const auto before = SnapshotUmaBufferRefreshStats();
+        (void)RefreshBindlessHeapUmaBuffers(refresh, &bridge, heap->NativeVisibleHeap(), frame);
+        const auto after = SnapshotUmaBufferRefreshStats();
+        if (!check(after.calls == before.calls + count &&
+                   after.bindlessBufferSrvsSeen == before.bindlessBufferSrvsSeen + count, message)) return false;
+        list->CopyBufferRegion(readback.Get(), 0u, parent.Get(), 0u, totalBytes);
+        if (FAILED(list->Close())) return false;
+        const UmaSubmittedListKey bindlessKey{list.Get(), refresh.listIdentity};
+        UmaBufferPrologueUpload upload{};
+        return check(SUCCEEDED(PrepareTestUmaPrologueForLists(
+                         device.Get(), qd.Type, std::span(&bindlessKey, 1u), upload)) &&
+                     upload.copyCount >= 1u, message) && submit(&upload) && check(readWords(wantA, wantB), message);
+    };
+    a[0] = 0xA26A0004u;
+    b[0] = 0xB26B0003u;
+    refresh.listIdentity = 26024u;
+    refresh.listGeneration = 4u;
+    if (!verifyBindless(3u, a[0], b[0], "full bindless sweep retains distinct projected tokens") || !reset()) return 1;
+
+    // Replace nothing but the registration token, keeping the same view
+    // address, native resource, and native descriptor within the same frame.
+    const auto epoch = bridge.BindlessDirectBufferEpoch(heap->NativeVisibleHeap());
+    if (!check(publishDecoded(1u, titleA, nativeA, aliasA.Token()) &&
+               bridge.BindlessDirectBufferEpoch(heap->NativeVisibleHeap()) != epoch,
+               "same-native projected token change marks the direct slot dirty")) return 1;
+    const UINT32 lastB = b[0];
+    a[0] = 0xA26A0005u;
+    b[0] = 0xB26B0004u;
+    refresh.listIdentity = 26025u;
+    refresh.listGeneration = 5u;
+    if (!verifyBindless(1u, a[0], lastB, "same-frame incremental bindless upload uses the new token")) return 1;
+    std::puts("PASS: PHASE26 direct-bindless projected SRVs survive full sweep and same-frame token replacement");
+    return 0;
+}
+
+static int TestProjectedBufferCopies()
+{
+    using namespace pc_compat;
+    using namespace pc_compat::d3d12_internal;
+    using Microsoft::WRL::ComPtr;
+    constexpr UINT64 pageBytes = 65536ull;
+    constexpr UINT64 nativeBytes = 3ull * pageBytes;
+    constexpr UINT64 sourceBase = pageBytes;
+    constexpr UINT64 destBase = 2ull * pageBytes;
+    constexpr UINT64 logicalBytes = pageBytes - 2ull;
+    constexpr std::byte untouched{0xCDu};
+    const auto release = [](void* p) { if (p) VirtualFree(p, 0u, MEM_RELEASE); };
+    std::unique_ptr<void, decltype(release)> titleMemory(
+        VirtualAlloc(nullptr, 2ull * pageBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE), release);
+    if (!titleMemory) return 2;
+    auto* const titleSource = static_cast<std::byte*>(titleMemory.get());
+    auto* const titleDest = titleSource + pageBytes;
+    std::fill_n(titleSource, 2ull * pageBytes, untouched);
+
+    ComPtr<ID3D12Device> device;
+    if (!CreateOracleD3D12Device(device)) return 2;
+    D3D12_RESOURCE_DESC nativeDesc{D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, nativeBytes, 1u, 1u, 1u,
+        DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+    D3D12_RESOURCE_DESC titleDesc = nativeDesc;
+    titleDesc.Width = logicalBytes;
+    const auto makeBuffer = [&](D3D12_HEAP_TYPE type, D3D12_RESOURCE_STATES state, ComPtr<ID3D12Resource>& out) {
+        const D3D12_HEAP_PROPERTIES heap{type, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        return SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &nativeDesc,
+            state, nullptr, IID_PPV_ARGS(&out)));
+    };
+    ComPtr<ID3D12Resource> parent, upload, readback, src, dst;
+    auto registry = ScarlettResourceAddressRegistry::Create();
+    if (!registry || !makeBuffer(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, parent) ||
+        !makeBuffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, upload) ||
+        !makeBuffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, readback) ||
+        FAILED(ScarlettResource::Wrap(parent.Get(), reinterpret_cast<UINT64>(titleSource), pageBytes,
+            true, IID_PPV_ARGS(&src), registry, &titleDesc, {}, sourceBase)) ||
+        FAILED(ScarlettResource::Wrap(parent.Get(), reinterpret_cast<UINT64>(titleDest), pageBytes,
+            true, IID_PPV_ARGS(&dst), registry, &titleDesc, {}, destBase))) return 2;
+    auto& ownership = GpuWrittenResourceTracker::Instance();
+    struct FixtureCleanup {
+        GpuWrittenResourceTracker& ownership;
+        ID3D12Resource* resource;
+        ~FixtureCleanup() { ownership.ForgetResource(resource); }
+    } cleanup{ownership, parent.Get()};
+    ownership.ForgetResource(parent.Get());
+    if (src->GetDesc().Width != logicalBytes || dst->GetDesc().Width != logicalBytes) return 1;
+
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12Fence> fence;
+    const D3D12_COMMAND_QUEUE_DESC queueDesc{D3D12_COMMAND_LIST_TYPE_DIRECT, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
+    if (FAILED(device->CreateCommandAllocator(queueDesc.Type, IID_PPV_ARGS(&allocator))) ||
+        FAILED(device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&queue))) ||
+        FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) return 2;
+    UINT64 fenceValue = 0ull;
+    const auto submit = [&](ID3D12GraphicsCommandList* list) {
+        ID3D12CommandList* lists[]{list};
+        queue->ExecuteCommandLists(1u, lists);
+        ++fenceValue;
+        return SUCCEEDED(queue->Signal(fence.Get(), fenceValue)) &&
+            SUCCEEDED(fence->SetEventOnCompletion(fenceValue, nullptr));
+    };
+    ComPtr<ID3D12GraphicsCommandList> seed;
+    if (FAILED(device->CreateCommandList(0u, queueDesc.Type, allocator.Get(), nullptr, IID_PPV_ARGS(&seed)))) return 2;
+    std::vector<std::byte> expected(nativeBytes);
+    for (size_t i = 0; i < expected.size(); ++i) {
+        expected[i] = static_cast<std::byte>((37u + 43u * (i / pageBytes) + (i & 63u)) & 255u);
+    }
+    void* mapped = nullptr;
+    const D3D12_RANGE noBytes{0u, 0u};
+    const D3D12_RANGE allBytes{0u, nativeBytes};
+    if (FAILED(upload->Map(0u, &noBytes, &mapped)) || !mapped) return 2;
+    std::memcpy(mapped, expected.data(), expected.size());
+    upload->Unmap(0u, &allBytes);
+    seed->CopyBufferRegion(parent.Get(), 0ull, upload.Get(), 0ull, nativeBytes);
+    if (FAILED(seed->Close()) || !submit(seed.Get())) return 2;
+    ownership.MarkWritten(parent.Get(), sourceBase, sourceBase + logicalBytes);
+
+    const auto verifyCopy = [&](bool whole, UINT64 guestOffset, UINT64 bytes) {
+        ComPtr<ID3D12GraphicsCommandList> desktop;
+        if (FAILED(allocator->Reset()) || FAILED(device->CreateCommandList(0u, queueDesc.Type,
+                allocator.Get(), nullptr, IID_PPV_ARGS(&desktop)))) return false;
+        std::unique_ptr<ScarlettCommandList, decltype(&ScarlettCommandList::Release)> list(
+            new ScarlettCommandList(std::move(desktop), allocator.Get(), false, nullptr), &ScarlettCommandList::Release);
+        if (!list->stream.Initialize(GetScarlettCommandListVTable(false, true, false), 64u)) return false;
+        list->resourceRegistry = registry;
+        if (whole) {
+            ScarlettCommandList::CopyResourceX(list.get(), dst.Get(), src.Get());
+        } else {
+            ScarlettCommandList::CopyBufferRegionX(list.get(), dst.Get(), guestOffset, src.Get(), guestOffset, bytes);
+        }
+        list->desktop->CopyBufferRegion(readback.Get(), 0ull, parent.Get(), 0ull, nativeBytes);
+        if (FAILED(ScarlettCommandList::Close(list.get())) || !submit(list->desktop.Get())) return false;
+        std::memcpy(expected.data() + destBase + guestOffset, expected.data() + sourceBase + guestOffset,
+            static_cast<size_t>(bytes));
+        if (FAILED(readback->Map(0u, &allBytes, &mapped)) || !mapped) return false;
+        const bool gpuMatches = std::memcmp(mapped, expected.data(), expected.size()) == 0;
+        readback->Unmap(0u, &noBytes);
+        if (!gpuMatches) return false;
+        const auto writes = RecordedPlacedBufferReadbacks(list.get());
+        if (writes.size() != 1u || writes.front().destinationOffset != guestOffset ||
+            FAILED(writes.front().Publish())) return false;
+        return std::memcmp(titleDest + guestOffset, expected.data() + destBase + guestOffset,
+                   static_cast<size_t>(bytes)) == 0 &&
+            std::all_of(titleDest + guestOffset + bytes, titleDest + pageBytes,
+                [](std::byte value) { return value == untouched; }) &&
+            std::all_of(titleDest, titleDest + guestOffset, [](std::byte value) { return value == untouched; });
+    };
+    if (!verifyCopy(false, 4ull, 6ull) || !verifyCopy(true, 0ull, logicalBytes)) {
+        std::puts("FAIL: projected buffer copies crossed logical or native boundaries");
+        return 1;
+    }
+    std::puts("PASS: CopyBufferRegion and CopyResource use projected GPU offsets and publish to the original title window");
     return 0;
 }
 
@@ -11694,6 +11986,8 @@ int main(int argc, char** argv)
         return TestPhase26RootRefreshAndOverlappingBufferAliases(true);
     if (argc == 2 && std::strcmp(argv[1], "--gpu-alias-multi-writer") == 0)
         return TestPhase26MultiWriterAliases();
+    if (argc == 2 && std::strcmp(argv[1], "--projected-buffer-copy") == 0)
+        return TestProjectedBufferCopies();
     if (argc == 2 && std::strcmp(argv[1], "--raw-uav-tail-alias") == 0)
         return TestMirroredRawUavTailAliasing();
     if (argc == 2 && std::strcmp(argv[1], "--eager-stride-publication") == 0)
@@ -11767,6 +12061,7 @@ int main(int argc, char** argv)
     const int phase20 = TestPhase20MirrorRoUnarmedFastSkipAndMutation();
     const int phase21 = TestPhase21WbAvx2HashAndMirrorFastPath();
     if (const int projectedUma = TestProjectedUmaRefresh(); projectedUma != 0) return projectedUma;
+    if (const int projectedCopy = TestProjectedBufferCopies(); projectedCopy != 0) return projectedCopy;
     const int phase26 = TestPhase26RootRefreshAndOverlappingBufferAliases();
     const int multiAlias = TestPhase26MultiWriterAliases();
     if (uma != 0 || xmemUma != 0 || uma03 != 0 || desc02 != 0 || uav01 != 0 || lazyVis != 0 || prologue != 0 || hotSubRo != 0 || wcStream != 0 || descShare != 0 || bugA != 0 || bugB != 0 || bugD != 0 || phase6b != 0 || phase7aRing != 0 || phase7aDs != 0 || phase9aGpu != 0 || phase10aRo != 0 || phase11aRoot != 0 || phase12a != 0 || phase13a != 0 || phase14 != 0 || phase16 != 0 || phase17 != 0 || phase18 != 0 || phase19 != 0 || phase20 != 0 || phase21 != 0 || phase26 != 0) {
