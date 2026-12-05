@@ -247,6 +247,9 @@
 
 - 生产 `Map` 在原地标题内存不可写时建立更新的私有 VA。旧 UMA 刷新按原生缓冲区取最新注册，在有效的原始标题 VA 上返回跳过。受影响调用包含 Root SRV、已绑定的 IA 缓冲区和间接命令参数。修复按原生缓冲与请求的标题 VA 选择仍有效的注册区间，沿用该注册 token 跟踪上传。 [刷新路径](../../d3d12_xs/core/uma/uma_buffer_refresh_tables.cpp) · [资源注册表](../../d3d12_xs/core/device/scarlett_resource_registry.cpp)
 - GPU 回归使用真实 `Map` 注册私有 VA，再刷新原始 VA。修复前未录制复制，3.5 MiB 处回读为 `0x00000000`。修复后读到原始数据 `0x5A26C0DE`。D3D12 全量套件及 GDKX 261000 ABI 校验通过。 [PHASE26 回归](../../d3d12_xs/test_binding_uma_coherency.cpp)
+- `b9575e1` 复核同一存档的 13 个文件和 Shader Pack 哈希。2,763 个 Compute PSO 持久库全命中，新 DLL 抽检同库 40 个 Compute 状态并完整回放 2,195 个 Graphics 状态，均命中。实机运行时 PSO miss 为零。 [预热与版本](../../../vicebox/cache/wall-floor-1206-004154/audit-uma-title-va-20261206-060046/preflight.json) · [遥测](../../../vicebox/cache/wall-floor-1206-004154/audit-uma-title-va-20261206-060046/telemetry.txt)
+- XSS 720p 在 81.859 秒退出。共记录 19 个 3D 标记样本，中位 81.02 ms，采集器的过场分段中位 181.82 ms。第 24 帧未出现。现有截图主要是加载页和进入过场时的暗帧，墙、地板和玻璃仍需稳定进入同镜头做深度和 GBuffer 对照。该轮采样峰值 Private Commit 14,114.7 MiB，DXGI Local 4,412.1 MiB，Non-Local 2,046.4 MiB。短运行和不同工作量限制了与前次的帧率及内存比较。 [实机报告](../../../vicebox/cache/wall-floor-1206-004154/audit-uma-title-va-20261206-060046/playtest_report.json) · [过场暗帧](../../../vicebox/cache/wall-floor-1206-004154/audit-uma-title-va-20261206-060046/shot3d_0006.png)
+- 录制失败仍为 `edc97459` 的 `untracked-writer`。本轮 12 MiB 源在 `[0x660000, 0xA60000)`，对应 4 MiB 目标的 `[0, 0x400000)`。同步环事件 `73344` 拒绝录制代次 4，`75706–75707` 拒绝 `FE60/FE68=0xC22`。值停在 `0xC21`，`WaitForRetained` 等待 5.46 秒后退出，设备状态为 `S_OK`。 [录制失败](../../../vicebox/cache/wall-floor-1206-004154/audit-uma-title-va-20261206-060046/telemetry.txt.close_fail.txt) · [同步环解码](../../../vicebox/cache/wall-floor-1206-004154/audit-uma-title-va-20261206-060046/dynamic-alias-timeout.json) · [退出记录](../../../vicebox/cache/wall-floor-1206-004154/audit-uma-title-va-20261206-060046/telemetry.txt.crash.txt)
 
 ## 旧报告整理
 
