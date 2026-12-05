@@ -2,7 +2,7 @@
 
 2026-12-05。初版源码审计的 BoxPCXS 基线为 `21fab55`，ViceBox 基线为 `03d3f6c`。检查包含两边工作区正在进行的改动。larp 是 `project/参考/larp` 的本地源码副本，目录没有 Git 元数据。范围从游戏的渲染命令、资源和 shader 输入，到 GPU 写入、CPU 回读和最终输出。后续修复与本次限核启动验证见下方。
 
-白天第 24 帧中，人物周围大面积墙面和地板在深度与 GBuffer 内已留空，只剩部分窗片、柜台和道具。公开监室录像提供了完整墙面、地板和窗边暖光的参照。夜景第三组另有地面空洞和碎三角，部分近处墙面有深度但最终色很暗。最近的同档复测仍在动态 UAV 录制失败后退出，未取得第 24 帧。 [白天同帧证据](#12-06-源码候选实测) · [公开录像对照](#12-06-公开监室录像对照) · [最近一次退出](#12-06-映射批次修复后的实机复测)
+白天第 24 帧中，人物周围大面积墙面和地板在深度与 GBuffer 内已留空，只剩部分窗片、柜台和道具。公开监室录像提供了完整墙面、地板和窗边暖光的参照。夜景第三组另有地面空洞和碎三角，部分近处墙面有深度但最终色很暗。最近的同档复测仍在动态 UAV 录制失败后退出，未取得第 24 帧。 [白天同帧证据](#12-06-源码候选实测) · [公开录像对照](#12-06-公开监室录像对照) · [最近一次退出](#12-06-同代次物理窗口实测)
 
 台账中的「源码确认」表示可以从当前分支条件、输入或返回值推出该行为。它只证明代码行为，和故障帧的关联单独列出。「待验证」表示存在实现差异、历史现象或在途变更，需采集实际数据确认。「已处理」表示当前源码已有对应机制，历史问题仍保留回归入口。
 
@@ -269,7 +269,24 @@
 - XSS 720p 在 88.703 秒退出，共 18 个 3D 标记样本，中位间隔 93.54 ms。过场分段的中位间隔为 676.67 ms。进程采样峰值 Private Commit 为 13,957.2 MiB，Working Set 为 14,339.0 MiB，DXGI Local 和 Non-Local 峰值分别为 4,299.8 MiB 和 2,017.6 MiB。只采到进场暗帧，未达到第 24 帧或稳定帧率窗口。 [实机报告](../../../vicebox/cache/wall-floor-1206-004154/audit-alias-epoch-20261206-063526/playtest_report.json)
 - 唯一录制失败仍来自 `edc97459`。第三个目标的标题 VA 为 `0xAF4A90000`，对齐的映射长度为 `0x5B0000`，逻辑长度为 `0x5A42D2`。12 MiB 源的 `[0xB0000, 0x6542D2)` 对应该目标的完整逻辑区间。上一轮的 4 MiB 交集从 `0x660000` 开始，更早的 8 MiB 目标只相交于源的起始 `0xB0000` 字节。共享视图要分别保存逻辑边界与物理页覆盖范围。同步环事件 `77155` 拒绝录制代次 3，`80182–80183` 拒绝 `FB60/FB68=0xD9F`。设备状态为 `S_OK`，等待值停在 `0xD9E`，保留队列等待 5.489 秒后退出。 [录制首错](../../../vicebox/cache/wall-floor-1206-004154/audit-alias-epoch-20261206-063526/telemetry.txt.close_fail.txt) · [同步环解码](../../../vicebox/cache/wall-floor-1206-004154/audit-alias-epoch-20261206-063526/dynamic-alias-timeout.json) · [退出记录](../../../vicebox/cache/wall-floor-1206-004154/audit-alias-epoch-20261206-063526/telemetry.txt.crash.txt)
 
+### 12-06 同代次物理窗口实测
+
+- `349ddcc` 的诊断构建使用原存档和相同 Shader Pack。13 个存档文件均匹配 SHA-256。2,763 个 Compute PSO 全命中，诊断 DLL 的 40 项 Compute 抽检和 2,197 项 Graphics 回放也均命中。实机 PSO miss 为 0。构建与预热使用 `0x35550`，游戏宿主实际使用 `0xffffff`。 [预热配置](../../../vicebox/cache/wall-floor-1206-004154/audit-alias-family-20261206-074815/acceptance-inputs.json) · [预热结果](../../../vicebox/cache/wall-floor-1206-004154/audit-alias-family-20261206-074815/preflight.json)
+- XSS 720p 在 92.484 秒退出。18 个 3D 标记样本的中位间隔为 106.76 ms，监室过场分段为 225.56 ms，未达到第 24 帧。进程 Private Commit 峰值为 14,053.9 MiB，采样 Working Set 峰值为 14,327.9 MiB。DXGI Local 和 Non-Local 峰值分别为 4,311.4 MiB 和 2,032.5 MiB。过场进入后发生录制失败，样本不足以评价稳定帧率。 [实机报告](../../../vicebox/cache/wall-floor-1206-004154/audit-alias-family-20261206-074815/playtest_report.json)
+- 首错为 `edc97459` 的 `ComputeUavCrossAlias / untracked-writer`，唯一可追踪写入者与 4 MiB 目标交叠于 `[0x660000, 0xA60000)`。动态 typed UAV 写入目的仍未解析。设备状态保持 `S_OK`，保留队列等待 `0x90417FE60` 的 `0xEA8`，实际值停在 `0xEA7`，等待 5.445 秒后由标题退出。 [录制首错和物理窗口](../../../vicebox/cache/wall-floor-1206-004154/audit-alias-family-20261206-074815/telemetry.txt.close_fail.txt) · [退出记录](../../../vicebox/cache/wall-floor-1206-004154/audit-alias-family-20261206-074815/telemetry.txt.crash.txt)
+
+XMem 映射代次 85915 与注册表代次 28080 在四个窗口的观察前后保持一致。起始 PFN 以 4 KiB 为单位。中间及 4 MiB 目标分别与源相距 `0xB0000` 和 `0x660000` 字节。8 MiB 目标仍通过交集枚举进入快照，但完整直接窗口未通过连续、存活和已提交页的联合校验。该结果没有区分分段 PFN、未提交页及其他校验失败原因。完整组不能凭现有证据采用先前推导的单段 backing。 [现场窗口](../../../vicebox/cache/wall-floor-1206-004154/audit-alias-family-20261206-074815/telemetry.txt.close_fail.txt) · [XMem 完整窗口校验](../../xmem/xmem_compat.cpp)
+
+| 注册令牌 | 标题 VA | 逻辑字节数 | 映射字节数 | 完整窗口首 PFN |
+| --- | --- | --- | --- | --- |
+| 4102 | `0xAFC100000` | `0xC00000` | `0xC00000` | `0x25F40` |
+| 4291 | `0xAF3C60000` | `0x800000` | `0x800000` | 未通过 |
+| 4292 | `0xAF4A90000` | `0x5A42D2` | `0x5B0000` | `0x25FF0` |
+| 4293 | `0xAF7440000` | `0x400000` | `0x400000` | `0x265A0` |
+
 ## 旧报告整理
+
+- 同代次诊断的 PSO 库及 165 个从上轮带入的回放文件逐份通过 SHA-256 比对，累计 521,467,017 字节的副本移入回收站。保留该次实际运行的 Graphics 结果、首错、窗口和实机遥测。 [上轮保留库路径](../../../vicebox/cache/wall-floor-1206-004154/audit-alias-epoch-20261206-063526/preflight.json) · [本轮回放结果](../../../vicebox/cache/wall-floor-1206-004154/audit-alias-family-20261206-074815/graphics-batch-results.json)
 
 - 预热复核 2,197 个 Graphics 状态后，删除 `audit-alias-window` 和 `audit-lease-uav` 的两份旧 PSO staging 副本。两文件与 `audit-raw-tail-20261206-051812` 的原库长度及 SHA-256 一致，共 1,042,257,716 字节。各轮报告、失败记录和阶段性画面继续可复核。 [保留的 PSO 核验记录](../../../vicebox/cache/wall-floor-1206-004154/audit-raw-tail-20261206-051812/preflight.json)
 
