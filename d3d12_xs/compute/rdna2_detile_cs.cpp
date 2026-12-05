@@ -1825,28 +1825,34 @@ HRESULT Rdna2AsyncTextureUploader::QueueGpuWait(ID3D12CommandQueue* consumerQueu
 {
     if (!consumerQueue) return E_POINTER;
     if (!IsReady()) return S_FALSE;
-    const UINT64 waitVal = targetFenceValue ? targetFenceValue : lastSubmittedFence_.load(std::memory_order_acquire);
-    if (!waitVal) return S_OK;
+    if (targetFenceValue == 0ull && lastSubmittedFence_.load(std::memory_order_acquire) == 0ull) return S_OK;
     ComPtr<ID3D12Device> dev;
     ComPtr<ID3D12CommandQueue> ownQueue;
     ComPtr<ID3D12Fence> fence;
+    UINT64 waitVal = targetFenceValue;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!ready_.load(std::memory_order_relaxed) || !fence_ || !queue_) return S_FALSE;
+        if (waitVal == 0ull) waitVal = lastSubmittedFence_.load(std::memory_order_acquire);
+        if (waitVal == 0ull) return S_OK;
         dev = device_; ownQueue = queue_; fence = fence_;
     }
     if (consumerQueue == ownQueue.Get()) return S_OK;
     const UINT64 completed = fence->GetCompletedValue();
-    if (completed == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
-    if (completed >= waitVal) return S_OK;
+    if (completed != UINT64_MAX && completed >= waitVal) return S_OK;
     if (dev) {
         ComPtr<ID3D12Device> cDev;
-        if (FAILED(consumerQueue->GetDevice(IID_PPV_ARGS(cDev.GetAddressOf()))) || !cDev) return E_INVALIDARG;
+        const HRESULT hr = consumerQueue->GetDevice(IID_PPV_ARGS(cDev.GetAddressOf()));
+        if (FAILED(hr)) return hr;
+        if (!cDev) return E_UNEXPECTED;
         if (cDev.Get() != dev.Get()) {
             ComPtr<IUnknown> cUnk, oUnk;
-            if (FAILED(cDev.As(&cUnk)) || FAILED(dev.As(&oUnk)) || cUnk.Get() != oUnk.Get()) return E_INVALIDARG;
+            if (FAILED(cDev.As(&cUnk)) || FAILED(dev.As(&oUnk)) || cUnk.Get() != oUnk.Get()) {
+                return targetFenceValue == 0ull ? S_FALSE : E_INVALIDARG;
+            }
         }
     }
+    if (completed == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
     return consumerQueue->Wait(fence.Get(), waitVal);
 }
 
@@ -1857,10 +1863,11 @@ void Rdna2AsyncTextureUploader::SetUnpacedLoadingMode(bool unpaced) noexcept
 
 HRESULT Rdna2AsyncTextureUploader::SubmitBatch(
     std::span<const TextureUploadJob> jobs, CompletionCallback completionCallback,
-    UINT64* outFenceValue, std::vector<HRESULT>* outJobResults) noexcept
+    UINT64* outFenceValue, std::vector<HRESULT>* outJobResults, bool* outDependencyWaitFailed) noexcept
 {
     if (outFenceValue) *outFenceValue = 0ull;
     if (outJobResults) outJobResults->clear();
+    if (outDependencyWaitFailed) *outDependencyWaitFailed = false;
     if (!IsReady()) return E_UNEXPECTED;
     if (jobs.empty()) {
         const UINT64 latest = lastSubmittedFence_.load(std::memory_order_acquire);
@@ -1972,9 +1979,16 @@ HRESULT Rdna2AsyncTextureUploader::SubmitBatch(
                     }
                     for (size_t i = 0u; i < reqs.size(); ++i) {
                         if (SUCCEEDED(jobResults[i]) && reqs[i].destTexture) {
-                            static_cast<void>(srv_backing::UmaReservedTilePool::Instance().QueueGpuWaitForResource(
-                                reqs[i].destTexture, queue_.Get()));
+                            hr = srv_backing::UmaReservedTilePool::Instance().QueueGpuWaitForResource(
+                                reqs[i].destTexture, queue_.Get());
+                            if (FAILED(hr)) break;
                         }
+                    }
+                    if (FAILED(hr)) {
+                        if (outDependencyWaitFailed) *outDependencyWaitFailed = true;
+                        slot.retainedResources.clear();
+                        result = hr;
+                        break;
                     }
                     ID3D12CommandList* lists[] = {slot.list.Get()};
                     queue_->ExecuteCommandLists(1u, lists);

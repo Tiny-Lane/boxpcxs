@@ -107,7 +107,8 @@ public:
         std::span<const CopyJob> jobs,
         CompletionCallback completionCallback,
         UINT64* outFenceValue,
-        std::vector<HRESULT>* outJobResults) noexcept;
+        std::vector<HRESULT>* outJobResults,
+        bool* outDependencyWaitFailed = nullptr) noexcept;
 
     size_t PollCompleted() noexcept;
     UINT64 TrimIdleStaging(UINT64 keepFloorBytes = 0ull) noexcept;

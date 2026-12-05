@@ -89,7 +89,7 @@ HRESULT UploadNeutralGrayTextureMips(
 
 void ReleaseNeutralGrayUploaderForOwner(const void* ownerResolver) noexcept;
 void ReleaseTagBufferCacheForOwner(const void* ownerResolver) noexcept;
-void QueueNeutralGrayGpuWaitLatest(ID3D12CommandQueue* consumerQueue) noexcept;
+HRESULT QueueNeutralGrayGpuWaitLatest(ID3D12CommandQueue* consumerQueue) noexcept;
 void WaitForNeutralGrayIdle(ID3D12Device* device) noexcept;
 void EnsureReservedTileAsyncSubmitHook() noexcept;
 

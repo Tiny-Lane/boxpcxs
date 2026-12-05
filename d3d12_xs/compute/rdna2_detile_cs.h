@@ -288,7 +288,8 @@ public:
         std::span<const TextureUploadJob> jobs,
         CompletionCallback completionCallback = {},
         UINT64* outFenceValue = nullptr,
-        std::vector<HRESULT>* outJobResults = nullptr) noexcept;
+        std::vector<HRESULT>* outJobResults = nullptr,
+        bool* outDependencyWaitFailed = nullptr) noexcept;
 
     size_t PollCompleted() noexcept;
     UINT64 TrimIdleStaging(bool dropActiveIfIdle = true) noexcept;

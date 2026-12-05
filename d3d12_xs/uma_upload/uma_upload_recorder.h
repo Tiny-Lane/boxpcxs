@@ -327,76 +327,90 @@ inline UINT64 GetGlobalAsyncCopyQueueSubmittedCount() noexcept
     return uma_upload_detail::GlobalAsyncCopyQueueSubmittedCount().load(std::memory_order_relaxed);
 }
 
-inline void WaitPendingAsyncUploadsOnQueue(ID3D12CommandQueue* consumerQueue) noexcept
+inline HRESULT WaitPendingAsyncUploadsOnQueue(ID3D12CommandQueue* consumerQueue) noexcept
 {
-    if (!consumerQueue) return;
-    static_cast<void>(srv_backing::UmaReservedTilePool::Instance().QueueGpuWaitLatest(consumerQueue));
+    if (!consumerQueue) return S_OK;
+    HRESULT hr = srv_backing::UmaReservedTilePool::Instance().QueueGpuWaitLatest(consumerQueue);
+    if (FAILED(hr)) return hr;
     auto& reg = uma_upload_detail::AsyncImmediateUploaderRegistry::Instance();
-    if (reg.activeCount.load(std::memory_order_acquire) == 0u) return;
     constexpr size_t kInlineCapacity = 4u;
     std::array<std::shared_ptr<ScarlettUmaUploader>, kInlineCapacity> inlineUploaders{};
     size_t inlineCount = 0u;
     std::vector<std::shared_ptr<ScarlettUmaUploader>> extraUploaders;
-    {
+    bool snapshotFailed = false;
+    if (reg.activeCount.load(std::memory_order_acquire) != 0u) {
         std::lock_guard<std::mutex> lock(reg.mutex);
         reg.CompactAndPublishLocked([&](std::shared_ptr<ScarlettUmaUploader>&& live) noexcept {
             if (inlineCount < kInlineCapacity) {
                 inlineUploaders[inlineCount++] = std::move(live);
             } else {
-                try { extraUploaders.push_back(std::move(live)); } catch (...) {}
+                try { extraUploaders.push_back(std::move(live)); }
+                catch (...) { snapshotFailed = true; }
             }
         });
     }
+    if (snapshotFailed) return E_OUTOFMEMORY;
     for (size_t i = 0u; i < inlineCount; ++i) {
-        inlineUploaders[i]->SyncPendingImmediateUploadsOnQueue(consumerQueue);
+        hr = inlineUploaders[i]->SyncPendingImmediateUploadsOnQueue(consumerQueue);
+        if (FAILED(hr)) return hr;
     }
     for (const auto& uploader : extraUploaders) {
-        if (uploader) uploader->SyncPendingImmediateUploadsOnQueue(consumerQueue);
+        hr = uploader->SyncPendingImmediateUploadsOnQueue(consumerQueue);
+        if (FAILED(hr)) return hr;
     }
     TranslatedAsyncUploadHooks asyncHooks{};
     if (SnapshotTranslatedAsyncUploadHooks(asyncHooks) && asyncHooks.waitPendingOnQueue) {
-        asyncHooks.waitPendingOnQueue(consumerQueue);
+        return asyncHooks.waitPendingOnQueue(consumerQueue);
     }
+    return S_OK;
 }
 
 } // namespace uma_upload
 
-inline void ScarlettUmaUploader::SyncPendingImmediateUploadsOnQueue(
+inline HRESULT ScarlettUmaUploader::SyncPendingImmediateUploadsOnQueue(
     ID3D12CommandQueue* consumerQueue) noexcept
 {
-    if (!consumerQueue) return;
+    if (!consumerQueue) return S_OK;
     if (latestAsyncSubmittedFenceValue_.load(std::memory_order_acquire) == 0ull &&
         !uma_upload_detail::GlobalAnyAsyncCopySubmittedFlag().load(std::memory_order_acquire)) {
-        return;
+        return S_OK;
     }
     std::lock_guard<std::mutex> lock(immediateMutex_);
-    if (!immediateQueue_) return;
+    if (!immediateQueue_) return S_OK;
     auto ring = uma_upload_detail::GetOrCreateImmediateAsyncRing(immediateQueue_.Get(), immediateFence_.Get());
     if (ring) uma_upload_detail::SweepCompletedRingSlots(*ring.Get());
 
-    const auto isFencePending = [&](ID3D12CommandQueue* ownQueue, ID3D12Fence* f, UINT64 target) noexcept {
-        if (target == 0ull || !f || !ownQueue || ownQueue == consumerQueue) return false;
-        const UINT64 completed = f->GetCompletedValue();
-        return completed != UINT64_MAX && completed < target;
+    const auto fenceCompletion = [&](ID3D12CommandQueue* ownQueue, ID3D12Fence* f, UINT64 target) noexcept {
+        if (target == 0ull || !f || !ownQueue || ownQueue == consumerQueue) return target;
+        return f->GetCompletedValue();
     };
     const UINT64 latestDirect = latestAsyncSubmittedFenceValue_.load(std::memory_order_acquire);
     const UINT64 latestCopy = ring ? ring->latestCopyFenceValue.load(std::memory_order_acquire) : 0ull;
-    const bool directPending = isFencePending(immediateQueue_.Get(), immediateFence_.Get(), latestDirect);
-    const bool copyPending = ring && isFencePending(ring->copyQueue.Get(), ring->copyFence.Get(), latestCopy);
-    if (!directPending && !copyPending) return;
+    const UINT64 directValue = fenceCompletion(immediateQueue_.Get(), immediateFence_.Get(), latestDirect);
+    const UINT64 copyValue = ring ? fenceCompletion(ring->copyQueue.Get(), ring->copyFence.Get(), latestCopy) : 0ull;
+    const bool directPending = directValue < latestDirect;
+    const bool copyPending = copyValue < latestCopy;
+    const bool fenceRemoved = directValue == UINT64_MAX || copyValue == UINT64_MAX;
+    if (!directPending && !copyPending && !fenceRemoved) return S_OK;
     if (device_) {
         Microsoft::WRL::ComPtr<ID3D12Device> consumerDevice;
-        if (FAILED(consumerQueue->GetDevice(IID_PPV_ARGS(consumerDevice.GetAddressOf()))) || !consumerDevice) return;
+        const HRESULT hr = consumerQueue->GetDevice(IID_PPV_ARGS(consumerDevice.GetAddressOf()));
+        if (FAILED(hr)) return hr;
+        if (!consumerDevice) return E_UNEXPECTED;
         if (consumerDevice.Get() != device_.Get()) {
             Microsoft::WRL::ComPtr<IUnknown> consumerUnk, uploaderUnk;
             if (FAILED(consumerDevice.As(&consumerUnk)) || FAILED(device_.As(&uploaderUnk)) ||
                 consumerUnk.Get() != uploaderUnk.Get()) {
-                return;
+                return S_OK;
             }
         }
     }
-    if (directPending) static_cast<void>(consumerQueue->Wait(immediateFence_.Get(), latestDirect));
-    if (copyPending) static_cast<void>(consumerQueue->Wait(ring->copyFence.Get(), latestCopy));
+    if (fenceRemoved) return DXGI_ERROR_DEVICE_REMOVED;
+    if (directPending) {
+        const HRESULT hr = consumerQueue->Wait(immediateFence_.Get(), latestDirect);
+        if (FAILED(hr)) return hr;
+    }
+    return copyPending ? consumerQueue->Wait(ring->copyFence.Get(), latestCopy) : S_OK;
 }
 
 inline HRESULT ScarlettUmaUploader::RecordTextureUpload(
@@ -491,9 +505,11 @@ inline HRESULT ScarlettUmaUploader::UploadTextureNow(
         uma_upload::TranslatedAsyncUploadHooks asyncHooks{};
         if (uma_upload::SnapshotTranslatedAsyncUploadHooks(asyncHooks) && asyncHooks.trySubmitAsyncTexture) {
             UINT64 asyncUploadedBytes = 0ull;
+            bool dependencyWaitFailed = false;
             const HRESULT asyncHr = asyncHooks.trySubmitAsyncTexture(
                 this, device_.Get(), destTexture, scarlettDesc, *layoutPtr,
-                cpuSrc, skipIfAllZero, &asyncUploadedBytes);
+                cpuSrc, skipIfAllZero, &asyncUploadedBytes, &dependencyWaitFailed);
+            if (dependencyWaitFailed) { RecordFailure(); return asyncHr; }
             if (asyncHr == S_OK) {
                 texturesUploaded_.fetch_add(1u, std::memory_order_relaxed);
                 bytesUploaded_.fetch_add(asyncUploadedBytes, std::memory_order_relaxed);
@@ -763,7 +779,8 @@ inline HRESULT ScarlettUmaUploader::ExecuteImmediateLocked(
                 if (FAILED(outHr)) { static_cast<void>(slot.list->Close()); return true; }
                 outHr = slot.list->Close();
                 if (FAILED(outHr)) return true;
-                static_cast<void>(srv_backing::UmaReservedTilePool::Instance().QueueGpuWaitForResource(&destination, q));
+                outHr = srv_backing::UmaReservedTilePool::Instance().QueueGpuWaitForResource(&destination, q);
+                if (FAILED(outHr)) return true;
                 ID3D12CommandList* execLists[] = {slot.list.Get()};
                 q->ExecuteCommandLists(1u, execLists);
                 const UINT64 targetVal = ++fenceCounter;
@@ -834,8 +851,9 @@ inline HRESULT ScarlettUmaUploader::ExecuteImmediateLocked(
         return hr;
     }
 
-    static_cast<void>(srv_backing::UmaReservedTilePool::Instance().QueueGpuWaitForResource(
-        &destination, immediateQueue_.Get()));
+    hr = srv_backing::UmaReservedTilePool::Instance().QueueGpuWaitForResource(
+        &destination, immediateQueue_.Get());
+    if (FAILED(hr)) return hr;
     ID3D12CommandList* lists[] = {immediateList_.Get()};
     immediateQueue_->ExecuteCommandLists(1u, lists);
 

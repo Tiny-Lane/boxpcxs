@@ -302,12 +302,12 @@ public:
         return TryGetMappedBaseMip(res, dummy);
     }
 
-    using AuxiliaryQueueWaitFn = void (*)(ID3D12CommandQueue* consumerQueue) noexcept;
+    using AuxiliaryQueueWaitFn = HRESULT (*)(ID3D12CommandQueue* consumerQueue) noexcept;
     using AsyncSubmitNotifyFn = void (*)() noexcept;
 
-    void RegisterAuxiliaryQueueWait(AuxiliaryQueueWaitFn fn) noexcept
+    AuxiliaryQueueWaitFn RegisterAuxiliaryQueueWait(AuxiliaryQueueWaitFn fn) noexcept
     {
-        auxQueueWaitFn_.store(fn, std::memory_order_release);
+        return auxQueueWaitFn_.exchange(fn, std::memory_order_acq_rel);
     }
 
     void RegisterAsyncSubmitNotify(AsyncSubmitNotifyFn fn) noexcept
@@ -323,7 +323,8 @@ public:
     {
         if (!consumerQueue) return S_OK;
         if (const auto aux = auxQueueWaitFn_.load(std::memory_order_acquire)) {
-            aux(consumerQueue);
+            const HRESULT hr = aux(consumerQueue);
+            if (FAILED(hr)) return hr;
         }
         if (!res || reservedCreated_.load(std::memory_order_relaxed) == 0ull) return S_OK;
         auto tracked = LookupTracked(res);
@@ -342,11 +343,14 @@ public:
     {
         if (!consumerQueue) return S_OK;
         if (const auto aux = auxQueueWaitFn_.load(std::memory_order_acquire)) {
-            aux(consumerQueue);
+            const HRESULT hr = aux(consumerQueue);
+            if (FAILED(hr)) return hr;
         }
         if (reservedCreated_.load(std::memory_order_relaxed) == 0ull) return S_OK;
         Microsoft::WRL::ComPtr<ID3D12Device> consumerDev;
-        if (FAILED(consumerQueue->GetDevice(IID_PPV_ARGS(consumerDev.GetAddressOf()))) || !consumerDev) return S_OK;
+        const HRESULT hr = consumerQueue->GetDevice(IID_PPV_ARGS(consumerDev.GetAddressOf()));
+        if (FAILED(hr)) return hr;
+        if (!consumerDev) return E_UNEXPECTED;
         auto dev = FindDeviceStateByIdentity(consumerDev.Get());
         if (!dev) return S_OK;
         const UINT64 target = dev->latestSignaledFence.load(std::memory_order_acquire);
@@ -928,12 +932,16 @@ private:
         }
         if (!tileQueue || !tileFence || consumerQueue == tileQueue.Get()) return S_OK;
         const UINT64 done = tileFence->GetCompletedValue();
-        if (done == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
-        UpdateCompletedFenceCache(dev, done);
-        if (done >= target) return S_OK;
+        if (done != UINT64_MAX) {
+            UpdateCompletedFenceCache(dev, done);
+            if (done >= target) return S_OK;
+        }
         Microsoft::WRL::ComPtr<ID3D12Device> consumerDev;
-        if (FAILED(consumerQueue->GetDevice(IID_PPV_ARGS(consumerDev.GetAddressOf()))) || !consumerDev) return S_OK;
+        const HRESULT hr = consumerQueue->GetDevice(IID_PPV_ARGS(consumerDev.GetAddressOf()));
+        if (FAILED(hr)) return hr;
+        if (!consumerDev) return E_UNEXPECTED;
         if (!IsSameDeviceIdentity(consumerDev.Get(), dev.device)) return S_OK;
+        if (done == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
         return consumerQueue->Wait(tileFence.Get(), target);
     }
 

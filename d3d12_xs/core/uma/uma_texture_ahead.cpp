@@ -1173,40 +1173,42 @@ HRESULT UmaTextureAheadUploader::QueueGpuWait(
     if (!consumerQueue) {
         return E_POINTER;
     }
-    if (!IsReady() || !fence_ || !queue_) {
-        return S_FALSE;
+    if (targetFenceValue == 0ull && lastSubmittedFence_.load(std::memory_order_acquire) == 0ull) return S_OK;
+    ComPtr<ID3D12Device> device;
+    ComPtr<ID3D12Fence> fence;
+    UINT64 waitVal = targetFenceValue;
+    {
+        std::lock_guard<std::mutex> lock(ringMutex_);
+        if (!IsReady() || !fence_ || !queue_) return S_FALSE;
+        if (consumerQueue == queue_.Get()) return S_OK;
+        if (waitVal == 0ull) waitVal = lastSubmittedFence_.load(std::memory_order_acquire);
+        if (waitVal == 0ull) return S_OK;
+        device = device_;
+        fence = fence_;
     }
-    if (consumerQueue == queue_.Get()) {
+    const UINT64 completed = fence->GetCompletedValue();
+    if (completed != UINT64_MAX && completed >= waitVal) {
         return S_OK;
     }
-    const UINT64 waitVal = (targetFenceValue != 0ull)
-        ? targetFenceValue
-        : lastSubmittedFence_.load(std::memory_order_acquire);
-    if (waitVal == 0ull) {
-        return S_OK;
-    }
-    const UINT64 completed = fence_->GetCompletedValue();
-    if (completed == UINT64_MAX) {
-        return DXGI_ERROR_DEVICE_REMOVED;
-    }
-    if (completed >= waitVal) {
-        return S_OK;
-    }
-    if (device_) {
+    if (device) {
         ComPtr<ID3D12Device> consumerDev;
-        if (FAILED(consumerQueue->GetDevice(IID_PPV_ARGS(consumerDev.GetAddressOf()))) ||
-            !IsSameD3D12Device(device_.Get(), consumerDev.Get())) {
-            return E_INVALIDARG;
+        const HRESULT hr = consumerQueue->GetDevice(IID_PPV_ARGS(consumerDev.GetAddressOf()));
+        if (FAILED(hr)) return hr;
+        if (!consumerDev) return E_UNEXPECTED;
+        if (!IsSameD3D12Device(device.Get(), consumerDev.Get())) {
+            return targetFenceValue == 0ull ? S_FALSE : E_INVALIDARG;
         }
     }
-    return consumerQueue->Wait(fence_.Get(), waitVal);
+    if (completed == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
+    return consumerQueue->Wait(fence.Get(), waitVal);
 }
 
 HRESULT UmaTextureAheadUploader::SubmitCopyBatch(
     std::span<const CopyJob> jobs,
     CompletionCallback completionCallback,
     UINT64* outFenceValue,
-    std::vector<HRESULT>* outJobResults) noexcept
+    std::vector<HRESULT>* outJobResults,
+    bool* outDependencyWaitFailed) noexcept
 {
     if (outFenceValue) {
         *outFenceValue = 0ull;
@@ -1214,6 +1216,7 @@ HRESULT UmaTextureAheadUploader::SubmitCopyBatch(
     if (outJobResults) {
         outJobResults->clear();
     }
+    if (outDependencyWaitFailed) *outDependencyWaitFailed = false;
     if (!IsReady() || jobs.empty()) {
         return E_UNEXPECTED;
     }
@@ -1376,8 +1379,16 @@ HRESULT UmaTextureAheadUploader::SubmitCopyBatch(
         }
         for (size_t j = 0u; j < jobs.size(); ++j) {
             if (jobHrs[j] == S_OK && jobs[j].destTexture) {
-                static_cast<void>(pc_compat::srv_backing::UmaReservedTilePool::Instance()
-                    .QueueGpuWaitForResource(jobs[j].destTexture, queue_.Get()));
+                const HRESULT hr = pc_compat::srv_backing::UmaReservedTilePool::Instance()
+                    .QueueGpuWaitForResource(jobs[j].destTexture, queue_.Get());
+                if (FAILED(hr)) {
+                    if (outDependencyWaitFailed) *outDependencyWaitFailed = true;
+                    slot.retainedResources.clear();
+                    slot.retainedChunks.clear();
+                    slot.recording = false;
+                    ringCv_.notify_all();
+                    return hr;
+                }
             }
         }
         ID3D12CommandList* lists[] = {slot.list.Get()};
@@ -1656,7 +1667,7 @@ public:
         }
     }
 
-    void SnapshotSlots(
+    HRESULT SnapshotSlots(
         std::array<std::shared_ptr<TranslatedUploaderSlot>, 4u>& inlineSlots,
         size_t& outInlineCount,
         std::vector<std::shared_ptr<TranslatedUploaderSlot>>& overflowSlots) noexcept
@@ -1664,7 +1675,7 @@ public:
         outInlineCount = 0u;
         overflowSlots.clear();
         if (activeCount_.load(std::memory_order_acquire) == 0u) {
-            return;
+            return S_OK;
         }
         std::lock_guard<std::mutex> lock(mutex_);
         for (const auto& kv : slots_) {
@@ -1676,10 +1687,10 @@ public:
             } else {
                 try {
                     overflowSlots.push_back(kv.second);
-                } catch (...) {
-                }
+                } catch (...) { return E_OUTOFMEMORY; }
             }
         }
+        return S_OK;
     }
 
 private:
@@ -1748,7 +1759,7 @@ bool BuildRunsFromScannedSubresources(
     return true;
 }
 
-bool EnsureCrossQueueOrderingBeforeSubmit(
+HRESULT EnsureCrossQueueOrderingBeforeSubmit(
     const DedupUploadTicket& ticket,
     SubresourceQueueKind targetKind,
     pc_compat::Rdna2AsyncTextureUploader* detiler,
@@ -1757,26 +1768,27 @@ bool EnsureCrossQueueOrderingBeforeSubmit(
     UINT64 copySerial) noexcept
 {
     if (!ticket.active || !detiler || !copyUploader) {
-        return true;
+        return S_OK;
     }
     const auto waitProducer = [&](
         UINT64 needSerial, UINT64 curSerial, UINT64 needFence,
         ID3D12Fence* prodFence, UINT64 fallbackCompleted,
-        ID3D12CommandQueue* consumerQueue, auto&& queueWaitFn) noexcept -> bool {
+        ID3D12CommandQueue* consumerQueue, auto&& queueWaitFn) noexcept -> HRESULT {
         if (needSerial == 0ull || needSerial != curSerial || needFence == 0ull) {
-            return true;
+            return S_OK;
         }
         const UINT64 completed = prodFence ? prodFence->GetCompletedValue() : fallbackCompleted;
         if (prodFence && completed == UINT64_MAX) {
-            return false;
+            return DXGI_ERROR_DEVICE_REMOVED;
         }
         if (completed < needFence) {
-            if (!consumerQueue || FAILED(queueWaitFn(consumerQueue, needFence))) {
-                return false;
-            }
+            if (!consumerQueue) return E_UNEXPECTED;
+            const HRESULT hr = queueWaitFn(consumerQueue, needFence);
+            if (FAILED(hr)) return hr;
+            if (hr != S_OK) return E_UNEXPECTED;
             UmaSubresourceDedupCache::Instance().NoteCrossQueueWait();
         }
-        return true;
+        return S_OK;
     };
     if (targetKind == SubresourceQueueKind::AsyncDetile) {
         return waitProducer(
@@ -1792,7 +1804,7 @@ bool EnsureCrossQueueOrderingBeforeSubmit(
             copyUploader->GetCopyQueue(),
             [&](ID3D12CommandQueue* q, UINT64 v) noexcept { return detiler->QueueGpuWait(q, v); });
     }
-    return true;
+    return S_OK;
 }
 
 bool IsStorageXcrdapiDirtySince(const ScannedTranslatedSubresource& s, UINT64 epoch) noexcept
@@ -2218,12 +2230,19 @@ HRESULT TranslatedTrySubmitAsyncTexture(
     const pc_compat::ScarlettTextureLayout& layout,
     const void* cpuSrc,
     bool skipIfAllZero,
-    UINT64* outBytesUploaded) noexcept
+    UINT64* outBytesUploaded,
+    bool* outDependencyWaitFailed) noexcept
 {
     if (outBytesUploaded) {
         *outBytesUploaded = 0ull;
     }
     auto& dedup = UmaSubresourceDedupCache::Instance();
+    if (outDependencyWaitFailed) *outDependencyWaitFailed = false;
+    const auto failDependencyWait = [&](HRESULT hr) noexcept {
+        if (outDependencyWaitFailed) *outDependencyWaitFailed = true;
+        dedup.NoteGuardAbort();
+        return hr;
+    };
     if (!owner || !device) {
         dedup.Invalidate(&destTexture);
         return DXGI_ERROR_UNSUPPORTED;
@@ -2353,10 +2372,12 @@ HRESULT TranslatedTrySubmitAsyncTexture(
                 // Guard abort or build failure -> fall through to Async Copy on fresh mappings
                 // only if not invalidated; CheckTranslatedUploadSkips already invalidated on abort.
             } else if (batch.dirtyBytes >= minGpuBytes) {
-                if (!ticket.active ||
-                    EnsureCrossQueueOrderingBeforeSubmit(
+                const HRESULT orderHr = ticket.active
+                    ? EnsureCrossQueueOrderingBeforeSubmit(
                         ticket, SubresourceQueueKind::AsyncDetile,
-                        asyncDetiler.get(), detileSerial, peerCopy.get(), peerCopySerial)) {
+                        asyncDetiler.get(), detileSerial, peerCopy.get(), peerCopySerial)
+                    : S_OK;
+                if (SUCCEEDED(orderHr)) {
                     const bool submitWhole =
                         (batch.dirtySubCount == totalNativeSubresources && batch.dirtyRuns.size() == 1u);
                     std::vector<pc_compat::Rdna2AsyncTextureUploader::TextureUploadJob> jobs;
@@ -2383,6 +2404,7 @@ HRESULT TranslatedTrySubmitAsyncTexture(
                     if (builtJobs) {
                         UINT64 fenceVal = 0ull;
                         std::vector<HRESULT> jobHrs;
+                        bool dependencyWaitFailed = false;
                         const auto budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance();
                         asyncDetiler->SetUnpacedLoadingMode(!(budget && budget->IsL1UnderPressure()));
                         const HRESULT submitHr = asyncDetiler->SubmitBatch(
@@ -2395,7 +2417,9 @@ HRESULT TranslatedTrySubmitAsyncTexture(
                                 }
                             },
                             &fenceVal,
-                            &jobHrs);
+                            &jobHrs,
+                            &dependencyWaitFailed);
+                        if (dependencyWaitFailed) return failDependencyWait(submitHr);
                         if (AllBatchJobsSucceeded(submitHr, fenceVal, jobHrs, jobs.size())) {
                             GlobalUmaMaterialTelemetry().asyncDetileSubmitted.fetch_add(
                                 1ull, std::memory_order_relaxed);
@@ -2420,8 +2444,7 @@ HRESULT TranslatedTrySubmitAsyncTexture(
                         }
                     }
                 } else {
-                    dedup.NoteGuardAbort();
-                    dedup.Invalidate(&destTexture);
+                    return failDependencyWait(orderHr);
                 }
             }
         }
@@ -2456,13 +2479,11 @@ HRESULT TranslatedTrySubmitAsyncTexture(
         return *result;
     }
 
-    if (ticket.active &&
-        !EnsureCrossQueueOrderingBeforeSubmit(
+    if (ticket.active) {
+        const HRESULT hr = EnsureCrossQueueOrderingBeforeSubmit(
             ticket, SubresourceQueueKind::AsyncCopy,
-            peerDetiler.get(), peerDetileSerial, aheadCopy.get(), copySerial)) {
-        dedup.NoteGuardAbort();
-        dedup.Invalidate(&destTexture);
-        return DXGI_ERROR_UNSUPPORTED;
+            peerDetiler.get(), peerDetileSerial, aheadCopy.get(), copySerial);
+        if (FAILED(hr)) return failDependencyWait(hr);
     }
 
     const bool submitWhole =
@@ -2495,6 +2516,7 @@ HRESULT TranslatedTrySubmitAsyncTexture(
 
     UINT64 fenceVal = 0ull;
     std::vector<HRESULT> jobHrs;
+    bool dependencyWaitFailed = false;
     const HRESULT submitHr = aheadCopy->SubmitCopyBatch(
         std::span<const UmaTextureAheadUploader::CopyJob>(jobs.data(), jobs.size()),
         [](const UmaTextureAheadUploader::BatchCompletion& comp) noexcept {
@@ -2513,7 +2535,9 @@ HRESULT TranslatedTrySubmitAsyncTexture(
             }
         },
         &fenceVal,
-        &jobHrs);
+        &jobHrs,
+        &dependencyWaitFailed);
+    if (dependencyWaitFailed) return failDependencyWait(submitHr);
     if (AllBatchJobsSucceeded(submitHr, fenceVal, jobHrs, jobs.size())) {
         GlobalUmaMaterialTelemetry().asyncCopySubmitted.fetch_add(1ull, std::memory_order_relaxed);
         if (batch.dirtyBytes < minGpuBytes) {
@@ -2545,15 +2569,17 @@ HRESULT TranslatedTrySubmitAsyncTexture(
 }
 
 template <typename Fn>
-void ForEachActiveUploaderSlot(Fn&& fn) noexcept
+HRESULT ForEachActiveUploaderSlot(Fn&& fn) noexcept
 {
     if (pc_compat::pool_core::IsProcessShuttingDown()) {
-        return;
+        return S_OK;
     }
     std::array<std::shared_ptr<TranslatedUploaderSlot>, 4u> inlineSlots{};
     size_t inlineCount = 0u;
     std::vector<std::shared_ptr<TranslatedUploaderSlot>> overflowSlots;
-    TranslatedAsyncUploadManager::Instance().SnapshotSlots(inlineSlots, inlineCount, overflowSlots);
+    const HRESULT hr = TranslatedAsyncUploadManager::Instance().SnapshotSlots(
+        inlineSlots, inlineCount, overflowSlots);
+    if (FAILED(hr)) return hr;
     const auto visit = [&](const std::shared_ptr<TranslatedUploaderSlot>& slot) noexcept {
         if (!slot ||
             (!slot->asyncDetilerFast.load(std::memory_order_acquire) &&
@@ -2575,24 +2601,31 @@ void ForEachActiveUploaderSlot(Fn&& fn) noexcept
     for (const auto& s : overflowSlots) {
         visit(s);
     }
+    return S_OK;
 }
 
-void TranslatedWaitPendingOnQueue(ID3D12CommandQueue* consumerQueue) noexcept
+HRESULT TranslatedWaitPendingOnQueue(ID3D12CommandQueue* consumerQueue) noexcept
 {
     if (!consumerQueue) {
-        return;
+        return S_OK;
     }
-    ForEachActiveUploaderSlot(
-        [consumerQueue](pc_compat::Rdna2AsyncTextureUploader* det, UmaTextureAheadUploader* copy) noexcept {
+    HRESULT waitHr = S_OK;
+    const HRESULT scanHr = ForEachActiveUploaderSlot(
+        [&](pc_compat::Rdna2AsyncTextureUploader* det, UmaTextureAheadUploader* copy) noexcept {
+            if (FAILED(waitHr)) return;
             if (det) {
-                static_cast<void>(det->QueueGpuWait(consumerQueue));
+                waitHr = det->QueueGpuWait(consumerQueue);
+                if (FAILED(waitHr)) return;
                 static_cast<void>(det->PollCompleted());
             }
             if (copy) {
-                static_cast<void>(copy->QueueGpuWait(consumerQueue));
+                waitHr = copy->QueueGpuWait(consumerQueue);
+                if (FAILED(waitHr)) return;
                 static_cast<void>(copy->PollCompleted());
             }
         });
+    if (FAILED(scanHr)) return scanHr;
+    return FAILED(waitHr) ? waitHr : S_OK;
 }
 
 void TranslatedPollCompleted(const pc_compat::ScarlettUmaUploader* owner) noexcept
@@ -2630,20 +2663,20 @@ void EnsureTranslatedAsyncUploadBridgeRegistered() noexcept
 
 void PollTranslatedAsyncUploads() noexcept
 {
-    ForEachActiveUploaderSlot(
+    static_cast<void>(ForEachActiveUploaderSlot(
         [](pc_compat::Rdna2AsyncTextureUploader* det, UmaTextureAheadUploader* copy) noexcept {
             if (det) static_cast<void>(det->PollCompleted());
             if (copy) static_cast<void>(copy->PollCompleted());
-        });
+        }));
 }
 
 UINT64 TrimIdleTranslatedAsyncStaging(UINT64 keepFloorBytes) noexcept
 {
     UINT64 trimmed = 0ull;
-    ForEachActiveUploaderSlot(
+    static_cast<void>(ForEachActiveUploaderSlot(
         [&](pc_compat::Rdna2AsyncTextureUploader*, UmaTextureAheadUploader* copy) noexcept {
             if (copy) trimmed += copy->TrimIdleStaging(keepFloorBytes);
-        });
+        }));
     return trimmed;
 }
 

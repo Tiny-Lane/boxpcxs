@@ -3525,19 +3525,19 @@ int main(int argc, char** argv) {
                     static UINT s_auxWaitCalls = 0u;
                     s_lastAuxQueue = nullptr;
                     s_auxWaitCalls = 0u;
-                    tilePool.RegisterAuxiliaryQueueWait([](ID3D12CommandQueue* q) noexcept {
+                    const auto previous = tilePool.RegisterAuxiliaryQueueWait([](ID3D12CommandQueue* q) noexcept {
                         s_lastAuxQueue = q;
                         ++s_auxWaitCalls;
+                        return S_OK;
                     });
                     CHECK(SUCCEEDED(tilePool.QueueGpuWaitLatest(consumerQueue.Get())));
                     CHECK(s_auxWaitCalls == 1u && s_lastAuxQueue == consumerQueue.Get());
                     CHECK(SUCCEEDED(tilePool.QueueGpuWaitForResource(nullptr, consumerQueue.Get())));
                     CHECK(s_auxWaitCalls == 2u && s_lastAuxQueue == consumerQueue.Get());
-                    tilePool.RegisterAuxiliaryQueueWait(nullptr);
+                    tilePool.RegisterAuxiliaryQueueWait(previous);
                 }
 
-                // Async-submit hook must fire on every tile-queue signal so consumer queue
-                // uploadEpoch caches never skip WaitPendingAsyncUploadsOnQueue.
+                // Async-submit notifications follow successfully signaled tile mappings.
                 static std::atomic<UINT> s_tileAsyncSubmits{0u};
                 s_tileAsyncSubmits.store(0u, std::memory_order_relaxed);
                 tilePool.RegisterAsyncSubmitNotify([]() noexcept {
@@ -3664,7 +3664,23 @@ int main(int argc, char** argv) {
                 D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL,
                 D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
             CHECK(SUCCEEDED(dev->CreateCommandQueue(&vqd, IID_PPV_ARGS(verifyQ.GetAddressOf()))));
-            uma_upload::WaitPendingAsyncUploadsOnQueue(verifyQ.Get());
+            // A rejected dependency must leave the original bytes intact after a later valid upload.
+            auto& pool = srv_backing::UmaReservedTilePool::Instance();
+            std::vector<uint8_t> rejectedBytes(static_cast<size_t>(kBufBytes), 0xa5u);
+            const auto previousWait = pool.RegisterAuxiliaryQueueWait(
+                [](ID3D12CommandQueue*) noexcept { return DXGI_ERROR_INVALID_CALL; });
+            const HRESULT rejectedUpload = uploader->UploadBufferNow(
+                *dstBufs[0].Get(), rejectedBytes.data(), kBufBytes, 0ull, D3D12_RESOURCE_STATE_COMMON,
+                /*skipIfAllZero=*/true);
+            const HRESULT rejectedWait = uma_upload::WaitPendingAsyncUploadsOnQueue(verifyQ.Get());
+            pool.RegisterAuxiliaryQueueWait(previousWait);
+            CHECK(rejectedUpload == DXGI_ERROR_INVALID_CALL);
+            CHECK(rejectedWait == DXGI_ERROR_INVALID_CALL);
+            CHECK(uploader->SnapshotStats().buffersUploaded == 3u);
+            CHECK(uploader->UploadBufferNow(
+                *dstBufs[1].Get(), srcData[1].data(), kBufBytes, 0ull, D3D12_RESOURCE_STATE_COMMON,
+                /*skipIfAllZero=*/true) == S_OK);
+            CHECK(SUCCEEDED(uma_upload::WaitPendingAsyncUploadsOnQueue(verifyQ.Get())));
 
             Microsoft::WRL::ComPtr<ID3D12CommandAllocator> alloc;
             Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;

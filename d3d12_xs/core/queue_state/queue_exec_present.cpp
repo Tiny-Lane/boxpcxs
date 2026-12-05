@@ -1316,12 +1316,18 @@ HRESULT PresentXImmediate(ScarlettCommandQueue* self, UINT count,
             }
             self->presenter.SetPanelTelemetry(panelTel);
         }
-        pc_compat::uma_upload::WaitPendingAsyncUploadsOnQueue(activeQueue.Get());
-        // Scarlett present planes transition to COMMON (desktop PRESENT) before PresentX.
-        hr = self->presenter.Present(
-            activeQueue.Get(), count, planes, activeFactory.Get(),
-            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON,
-            &submittedPlaneMask, selectedCaptureFrame);
+        {
+            const auto order = QueueWritebackTimeline::Instance().LockSubmission(self);
+            hr = pc_compat::uma_upload::WaitPendingAsyncUploadsOnQueue(activeQueue.Get());
+            if (FAILED(hr)) queue_sync_detail::RecordQueueDependencyFailure(self, hr);
+        }
+        if (SUCCEEDED(hr)) {
+            // Scarlett present planes transition to COMMON (desktop PRESENT) before PresentX.
+            hr = self->presenter.Present(
+                activeQueue.Get(), count, planes, activeFactory.Get(),
+                D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON,
+                &submittedPlaneMask, selectedCaptureFrame);
+        }
         pc_compat::translated_gfx::LazyGraphicsPsoMaterializer::ResetFramePsoWaitBudget();
         if (SUCCEEDED(hr)) {
             if (auto descBridge = LockExecDescriptorBridge()) {
@@ -1929,7 +1935,6 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
             bool allListDevicesValidated = false;
             bool anyTimestamps = false;
             pc_compat::ScarlettDescriptorBridge* execDescriptors = nullptr;
-            pc_compat::ScarlettUmaUploader* execUploader = nullptr;
             if (self->desktop) {
                 if (!self->submission.TryGetCachedDeviceAndType(queueDesktopDevice, queueType)) {
                     if (SUCCEEDED(self->desktop->GetDevice(IID_PPV_ARGS(queueDesktopDeviceHold.GetAddressOf()))) &&
@@ -2054,9 +2059,6 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 if (!execDescriptors && list->descriptors) {
                     execDescriptors = list->descriptors.get();
                     RememberExecDescriptorBridge(list->descriptors);
-                }
-                if (!execUploader && list->umaUploader) {
-                    execUploader = list->umaUploader.get();
                 }
                 std::span<const std::uint32_t> packets;
                 const bool validStream = list->stream.Recorded(packets);
@@ -2341,63 +2343,21 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         }
                     }
                 }
-                const auto& asyncReg = pc_compat::uma_upload_detail::AsyncImmediateUploaderRegistry::Instance();
-                const uint32_t asyncActiveCount = asyncReg.activeCount.load(std::memory_order_acquire);
-                if (asyncActiveCount != 0u) {
-                    bool needAsyncWait = true;
-                    UINT64 curUploadTag = 0ull;
-                    struct QueueUploadSyncSlot {
-                        std::atomic<uintptr_t> queuePtr{0u};
-                        std::atomic<UINT64> syncedTag{UINT64_MAX};
-                    };
-                    static std::array<QueueUploadSyncSlot, 8u> s_queueUploadSyncCache{};
-                    QueueUploadSyncSlot* matchedSyncSlot = nullptr;
-                    ID3D12CommandQueue* const rawQueue = self->desktop.Get();
-                    if (asyncActiveCount == 1u && execUploader != nullptr && rawQueue != nullptr &&
-                        asyncReg.fastSingleUploader.load(std::memory_order_acquire) == execUploader) {
-                        const auto uStats = execUploader->SnapshotStats();
-                        const UINT64 uploadEpoch = uStats.texturesUploaded + uStats.buffersUploaded +
-                            pc_compat::uma_upload::GetGlobalAsyncCopyQueueSubmittedCount();
-                        curUploadTag = uploadEpoch ^
-                            (static_cast<UINT64>(reinterpret_cast<uintptr_t>(execUploader)) * 0x9E3779B185EBCA87ull);
-                        if (curUploadTag == UINT64_MAX) {
-                            curUploadTag = UINT64_MAX - 1ull;
-                        }
-                        const uintptr_t qKey = reinterpret_cast<uintptr_t>(rawQueue);
-                        for (auto& slot : s_queueUploadSyncCache) {
-                            uintptr_t existing = slot.queuePtr.load(std::memory_order_acquire);
-                            if (existing == qKey) {
-                                matchedSyncSlot = &slot;
-                                break;
-                            }
-                            if (existing == 0u &&
-                                slot.queuePtr.compare_exchange_strong(
-                                    existing, qKey, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                                matchedSyncSlot = &slot;
-                                break;
-                            }
-                        }
-                        if (matchedSyncSlot != nullptr &&
-                            matchedSyncSlot->syncedTag.load(std::memory_order_acquire) == curUploadTag) {
-                            needAsyncWait = false;
-                        }
-                    }
-                    if (needAsyncWait) {
-                        const UINT64 waitStart = phaseProfileEnabled ? queryNowTicks() : 0ull;
-                        static_cast<void>(self->submission.WithActiveQueue(
-                            [](ID3D12CommandQueue* q) noexcept -> HRESULT {
-                                pc_compat::uma_upload::WaitPendingAsyncUploadsOnQueue(q);
-                                return S_OK;
-                            }));
-                        if (matchedSyncSlot != nullptr) {
-                            matchedSyncSlot->syncedTag.store(curUploadTag, std::memory_order_release);
-                        }
-                        if (phaseProfileEnabled) {
-                            const UINT64 waitEnd = queryNowTicks();
-                            if (waitEnd >= waitStart) {
-                                asyncWaitTicks = waitEnd - waitStart;
-                            }
-                        }
+                if (SUCCEEDED(result)) {
+                    // Tile mappings and translated uploads can be active without an immediate uploader.
+                    // Serialize a failed dependency with later title fence publication.
+                    const auto order = QueueWritebackTimeline::Instance().LockSubmission(self);
+                    const UINT64 waitStart = phaseProfileEnabled ? queryNowTicks() : 0ull;
+                    result = self->submission.WithActiveQueue(
+                        [self](ID3D12CommandQueue* q) noexcept {
+                            const HRESULT priorFailure = self->dependencyFailure.load(std::memory_order_acquire);
+                            return FAILED(priorFailure)
+                                ? priorFailure : pc_compat::uma_upload::WaitPendingAsyncUploadsOnQueue(q);
+                        });
+                    if (FAILED(result)) RecordQueueDependencyFailure(self, result);
+                    if (phaseProfileEnabled) {
+                        const UINT64 waitEnd = queryNowTicks();
+                        if (waitEnd >= waitStart) asyncWaitTicks = waitEnd - waitStart;
                     }
                 }
                 if (phaseProfileEnabled) {
@@ -2418,6 +2378,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 std::vector<pc_compat::ScarlettTranslatedPageDirectory::RecordingReferences*> slotRecordings;
                 std::unordered_set<uint64_t> rawWritePages;
                 for (auto* list : guardedLists) {
+                    if (FAILED(result)) break;
                     if (!list->slotMemoryUsedInList || !list->translatedPageDirectory) continue;
                     auto* dir = list->translatedPageDirectory.get();
                     if (slotMemory && slotMemory != dir) {

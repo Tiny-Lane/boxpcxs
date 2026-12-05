@@ -43,9 +43,10 @@ struct TranslatedAsyncUploadHooks {
         const ScarlettTextureLayout& layout,
         const void* cpuSrc,
         bool skipIfAllZero,
-        UINT64* outBytesUploaded) noexcept = nullptr;
+        UINT64* outBytesUploaded,
+        bool* outDependencyWaitFailed) noexcept = nullptr;
 
-    void (*waitPendingOnQueue)(ID3D12CommandQueue* consumerQueue) noexcept = nullptr;
+    HRESULT (*waitPendingOnQueue)(ID3D12CommandQueue* consumerQueue) noexcept = nullptr;
     void (*pollCompleted)(const ScarlettUmaUploader* owner) noexcept = nullptr;
     void (*releaseForUploader)(const ScarlettUmaUploader* owner) noexcept = nullptr;
     void (*invalidateSubresourceDedup)(ID3D12Resource* tex) noexcept = nullptr;
@@ -222,7 +223,7 @@ public:
 
     // Inserts a pure GPU-side fence wait on consumerQueue when asynchronous immediate
     // uploads are still in flight on this uploader's internal queue (zero CPU stall).
-    void SyncPendingImmediateUploadsOnQueue(ID3D12CommandQueue* consumerQueue) noexcept;
+    HRESULT SyncPendingImmediateUploadsOnQueue(ID3D12CommandQueue* consumerQueue) noexcept;
 
     Stats SnapshotStats() const noexcept
     {

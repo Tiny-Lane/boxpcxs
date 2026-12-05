@@ -1391,7 +1391,8 @@ struct NeutralGrayUploadCtx {
         if (FAILED(hr)) return hr;
 
         if (waitReservedTilePool) {
-            (void)UmaReservedTilePool::Instance().QueueGpuWaitForResource(tex, queue.Get());
+            hr = UmaReservedTilePool::Instance().QueueGpuWaitForResource(tex, queue.Get());
+            if (FAILED(hr)) return hr;
         }
         ID3D12CommandList* lists[] = {slot.cmdList.Get()};
         queue->ExecuteCommandLists(1u, lists);
@@ -1416,25 +1417,26 @@ struct NeutralGrayUploadCtx {
         return S_OK;
     }
 
-    void QueueGpuWaitIfPending(
+    HRESULT QueueGpuWaitIfPending(
         ID3D12CommandQueue* consumerQueue,
         ID3D12Device* consumerDevRaw,
         const IUnknown* consumerDevIdentity) const noexcept
     {
         const UINT64 target = latestSignaledFence.load(std::memory_order_acquire);
-        if (target == 0ull || !consumerQueue) return;
+        if (target == 0ull || !consumerQueue) return S_OK;
         Microsoft::WRL::ComPtr<ID3D12Fence> f;
         {
             SharedSrwLockGuard g(publishLock);
-            if (!publishedFence || publishedQueueRaw == consumerQueue) return;
+            if (!publishedFence || publishedQueueRaw == consumerQueue) return S_OK;
             const bool devMatch = (publishedDeviceRaw == consumerDevRaw) ||
                 (consumerDevIdentity != nullptr && publishedDeviceIdentity == consumerDevIdentity);
-            if (!devMatch) return;
+            if (!devMatch) return S_OK;
             f = publishedFence;
         }
         const UINT64 completed = f->GetCompletedValue();
-        if (completed == UINT64_MAX || completed >= target) return;
-        (void)consumerQueue->Wait(f.Get(), target);
+        if (completed == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
+        if (completed >= target) return S_OK;
+        return consumerQueue->Wait(f.Get(), target);
     }
 
     void WaitForIdleIfDevice(ID3D12Device* targetDevRaw, const IUnknown* targetDevIdentity) noexcept
@@ -1500,11 +1502,13 @@ public:
         }
     }
 
-    void QueueGpuWaitLatest(ID3D12CommandQueue* consumerQueue) const noexcept
+    HRESULT QueueGpuWaitLatest(ID3D12CommandQueue* consumerQueue) const noexcept
     {
-        if (!consumerQueue || !g_neutralGrayAnySubmitted.load(std::memory_order_relaxed)) return;
+        if (!consumerQueue || !g_neutralGrayAnySubmitted.load(std::memory_order_relaxed)) return S_OK;
         Microsoft::WRL::ComPtr<ID3D12Device> consumerDev;
-        if (FAILED(consumerQueue->GetDevice(IID_PPV_ARGS(consumerDev.GetAddressOf()))) || !consumerDev) return;
+        const HRESULT deviceHr = consumerQueue->GetDevice(IID_PPV_ARGS(consumerDev.GetAddressOf()));
+        if (FAILED(deviceHr)) return deviceHr;
+        if (!consumerDev) return E_UNEXPECTED;
         const IUnknown* const devId = ResolveComIdentityPtr(consumerDev.Get());
         std::array<std::shared_ptr<NeutralGrayUploadCtx>, 8u> inlineSnap{};
         size_t inlineCount = 0u;
@@ -1516,16 +1520,19 @@ public:
                 if (inlineCount < inlineSnap.size()) {
                     inlineSnap[inlineCount++] = kv.second;
                 } else {
-                    try { extraSnap.push_back(kv.second); } catch (...) {}
+                    try { extraSnap.push_back(kv.second); } catch (...) { return E_OUTOFMEMORY; }
                 }
             }
         }
         for (size_t i = 0u; i < inlineCount; ++i) {
-            inlineSnap[i]->QueueGpuWaitIfPending(consumerQueue, consumerDev.Get(), devId);
+            const HRESULT hr = inlineSnap[i]->QueueGpuWaitIfPending(consumerQueue, consumerDev.Get(), devId);
+            if (FAILED(hr)) return hr;
         }
         for (const auto& ctx : extraSnap) {
-            if (ctx) ctx->QueueGpuWaitIfPending(consumerQueue, consumerDev.Get(), devId);
+            const HRESULT hr = ctx->QueueGpuWaitIfPending(consumerQueue, consumerDev.Get(), devId);
+            if (FAILED(hr)) return hr;
         }
+        return S_OK;
     }
 
     void WaitForIdle(ID3D12Device* device) noexcept
@@ -1783,9 +1790,9 @@ void ReleaseNeutralGrayUploaderForOwner(const void* ownerResolver) noexcept
     NeutralGrayUploaderPool::Instance().Release(ownerResolver);
 }
 
-void QueueNeutralGrayGpuWaitLatest(ID3D12CommandQueue* consumerQueue) noexcept
+HRESULT QueueNeutralGrayGpuWaitLatest(ID3D12CommandQueue* consumerQueue) noexcept
 {
-    NeutralGrayUploaderPool::Instance().QueueGpuWaitLatest(consumerQueue);
+    return NeutralGrayUploaderPool::Instance().QueueGpuWaitLatest(consumerQueue);
 }
 
 void EnsureReservedTileAsyncSubmitHook() noexcept
