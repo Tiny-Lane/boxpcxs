@@ -58,7 +58,7 @@ struct PlacedBufferReadback {
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT hostFootprint{};
     D3D12_BOX sourceBox{};
     // Optional GPU pre-dispatch snapshot in the same staging buffer.
-    // Compare DWORDs so untouched bytes never overwrite the title CPU mirror.
+    // Exact registration readbacks publish changed bytes, including sub-DWORD tails.
     UINT64 compareBeforeOffset = UINT64_MAX;
     // Raw slot-memory arenas have no ScarlettResource proxy. A lease keeps
     // the arena slot assigned until the queued GPU snapshots retire.

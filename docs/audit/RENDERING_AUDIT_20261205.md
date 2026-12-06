@@ -320,6 +320,11 @@ XMem 映射代次 85915 与注册表代次 28080 在四个窗口的观察前后�
 - 修复后 `--expand` 的完整 GPU 回读保留了两条实际提交的写入，也保留了未提交 Copy 所覆盖位置的 CPU 数据。`--queue` 验证标题队列接纳的 Copy 会登记写入区间，因物理布局过期被拒的 Copy 不登记区间。 [扩容回读](../../cache/uma-admitted-write-ranges-20261206/oracle-expand.log) · [标题队列回归](../../cache/uma-admitted-write-ranges-20261206/oracle-queue.log)
 - 后续 `--expand` 通过实际 XMem 写入通知和标题队列的 UMA 前置上传，将三页 GPU 写入中的中间一页交回 CPU。仅准备上传时，迁移快照仍保留原 GPU 区间。同批次后续提交的 GPU Copy 在中间页重新取得一小段，新 backing 的完整读回保留两侧 GPU 页、后续 GPU 字节和再更新的 CPU 字节。 [CPU 收回回归](../../cache/uma-cpu-ownership-20261206/oracle-expand.log)
 
+### 12-06 Shader 回读的窗口与字节精度
+
+- 基线回归证实后加入窗口的有效 XMem 租约与初始共享 backing 的租约是两个对象，按对象地址判等会漏掉后加入窗口。同一次基线还复现了 2 字节尾部因 DWORD 向下取整而未生成回读。回读现在按 token 验证各自的租约，普通投影也只回写 GPU 快照中实际变化的字节。预快照独立于标题条件渲染，Shader 仍执行原条件。 [晚加入基线](../../cache/shader-byte-readback-20261206/control-joined.log) · [尾部基线](../../cache/shader-byte-readback-20261206/control-tail.log) · [回读实现](../../d3d12_xs/memory/scarlett_texture_readback.cpp)
+- 真实 Compute 原子加一验证了晚加入窗口只收到变化的字节，保留同一 DWORD 中独立更新的 CPU 字节。用真实 GPU 谓词抑制 Dispatch 时，CPU 侧四字节全部保留。普通投影回归还验证了两字节尾部和替换映射保护。比较前后的快照只能证明可观察的值变化，仍需把完整 Shader 写入证据与实际提交及迁移关联。 [晚加入 Shader 回归](../../cache/shader-byte-readback-20261206/oracle-join-shader.log) · [投影尾部回归](../../cache/shader-byte-readback-20261206/oracle-projected-compute-readback.log)
+
 ## 旧报告整理
 
 - 分段诊断完成后已撤除临时探针，并重建常规 D3D12 DLL。D3D12 全量测试和 GDKX ABI 校验通过。对应诊断 DLL 和逐份通过 SHA-256 比对的 PSO 库、2,197 项 Graphics 回放及迁移标记共 528,510,797 字节移入回收站。保留前一轮的原件和本轮的逐项预热结果、分段、求解及实机报告。 [常规构建](../../cache/physical-layout-verify-20261206-093226/clean-d3d12-build-and-tests.log) · [ABI 校验](../../cache/physical-layout-verify-20261206-093226/d3d12-sdk-abi.log) · [本轮预热结果](../../../vicebox/cache/wall-floor-1206-004154/audit-alias-layout-20261206-093226/graphics-batch-results.json)

@@ -965,8 +965,8 @@ bool RunDirectHeapQueueOracle(FamilyFixture& fixture, const char* compilerPath, 
     return true;
 }
 
-bool CreateIndirectConsumer(ID3D12Device& device, ComPtr<ID3D12RootSignature>& root,
-    ComPtr<ID3D12PipelineState>& pipeline, ComPtr<ID3D12CommandSignature>& signature)
+bool CreateCounterPipeline(ID3D12Device& device, ComPtr<ID3D12RootSignature>& root,
+    ComPtr<ID3D12PipelineState>& pipeline)
 {
     constexpr char shader[] =
         "RWByteAddressBuffer counters : register(u0);"
@@ -993,12 +993,100 @@ bool CreateIndirectConsumer(ID3D12Device& device, ComPtr<ID3D12RootSignature>& r
     D3D12_COMPUTE_PIPELINE_STATE_DESC pipelineDesc{};
     pipelineDesc.pRootSignature = root.Get();
     pipelineDesc.CS = {bytecode->GetBufferPointer(), bytecode->GetBufferSize()};
-    CHECK(SUCCEEDED(device.CreateComputePipelineState(&pipelineDesc, IID_PPV_ARGS(pipeline.GetAddressOf()))));
+    return SUCCEEDED(device.CreateComputePipelineState(&pipelineDesc, IID_PPV_ARGS(pipeline.GetAddressOf())));
+}
+
+bool CreateIndirectConsumer(ID3D12Device& device, ComPtr<ID3D12RootSignature>& root,
+    ComPtr<ID3D12PipelineState>& pipeline, ComPtr<ID3D12CommandSignature>& signature)
+{
+    CHECK(CreateCounterPipeline(device, root, pipeline));
     D3D12_INDIRECT_ARGUMENT_DESC argument{};
     argument.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
     const D3D12_COMMAND_SIGNATURE_DESC signatureDesc{sizeof(D3D12_DISPATCH_ARGUMENTS), 1u, &argument, 0u};
     CHECK(SUCCEEDED(device.CreateCommandSignature(&signatureDesc, nullptr, IID_PPV_ARGS(signature.GetAddressOf()))));
     RegisterCommandSignatureMeta(signature.Get(), signatureDesc);
+    return true;
+}
+
+bool RunJoinedShaderOracle(FamilyFixture& fixture, Queue& producer)
+{
+    using namespace cmdlist_core_detail;
+    CHECK(fixture.physical.OpenWindow(kJoin) && fixture.CreateDeferred(kJoin) &&
+          fixture.CheckWindow(kJoin, fixture.Parent()));
+    const auto* const proxy = ScarlettResource::TryFromResource(fixture.views[kJoin].Get());
+    const UINT64 token = proxy->TitleRegistrationToken();
+    ScarlettResourceAddressRegistry::ResolvedEntry binding;
+    CHECK(fixture.registry->ResolveBufferRegistration(token, binding));
+    const auto joinedLayout = GetWritableBufferRegistrationLayout(binding);
+    const auto originalLayout = GetWritableBufferBackingLayout(*fixture.Parent());
+    CHECK(joinedLayout && originalLayout && joinedLayout != originalLayout);
+
+    ComPtr<ID3D12RootSignature> root;
+    ComPtr<ID3D12PipelineState> pipeline;
+    ComPtr<ID3D12Resource> predicate, upload;
+    constexpr UINT64 zero = 0ull;
+    Recording initialize;
+    CHECK(CreateCounterPipeline(fixture.device, root, pipeline) &&
+          MakeUpload(fixture.device, std::as_bytes(std::span(&zero, 1u)), upload) &&
+          SUCCEEDED(CreateBuffer(fixture.device, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON,
+              BufferDesc(sizeof(zero)), predicate)) && initialize.Open(fixture, D3D12_COMMAND_LIST_TYPE_DIRECT));
+    initialize.Copy(predicate.Get(), 0ull, upload.Get(), 0ull, sizeof(zero));
+    UINT64 initialized = 0ull;
+    CHECK(initialize.Close() && SUCCEEDED(initialize.Submit(producer, {}, initialized)) &&
+          SUCCEEDED(producer.submission->Wait(initialized)));
+
+    auto* const native = fixture.Parent();
+    const ComputeBufferAliasWriter writer{native, kSharedWordOffset, kSharedWordOffset + sizeof(UINT32)};
+    ID3D12Resource* const resources[]{native};
+    constexpr UINT64 titleOffset = kSharedWordOffset - kWindows[kJoin].nativeOrigin;
+    auto* const title = fixture.physical.Data(kJoin) + titleOffset;
+    const std::unique_ptr<ScarlettCommandQueue, decltype(&ScarlettCommandQueue::Release)> queue(
+        new ScarlettCommandQueue{GetScarlettCommandQueueVTable(), 0u, 1u,
+            D3D12_COMMAND_LIST_TYPE_DIRECT, producer.native, {}}, ScarlettCommandQueue::Release);
+    ComPtr<ID3D12Fence> fence;
+    CHECK(SUCCEEDED(fixture.device.CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))));
+
+    for (const bool suppress : {false, true}) {
+        Recording record;
+        CHECK(record.Open(fixture, D3D12_COMMAND_LIST_TYPE_DIRECT));
+        auto* const list = record.list.get();
+        if (suppress) VTableSetPredicationX(list, predicate.Get(), 0ull, D3D12_PREDICATION_OP_EQUAL_ZERO);
+        PrepareSelectiveComputeUavReadbacks(list, {&writer, 1u}, resources);
+        const auto recorded = RecordedPlacedBufferReadbacks(list);
+        CHECK(std::any_of(recorded.begin(), recorded.end(), [&](const auto& readback) {
+            return readback.selectiveRegistrationToken == token && readback.SelectiveNativeOffset() == kSharedWordOffset &&
+                readback.destinationOffset == titleOffset && readback.rowBytes == sizeof(UINT32);
+        }));
+
+        D3D12_RESOURCE_BARRIER transition{};
+        transition.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        transition.Transition = {native, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+        list->desktop->ResourceBarrier(1u, &transition);
+        list->desktop->SetComputeRootSignature(root.Get());
+        list->desktop->SetPipelineState(pipeline.Get());
+        list->desktop->SetComputeRootUnorderedAccessView(0u, native->GetGPUVirtualAddress() + kSharedWordOffset);
+        list->desktop->Dispatch(1u, 1u, 1u);
+        std::swap(transition.Transition.StateBefore, transition.Transition.StateAfter);
+        list->desktop->ResourceBarrier(1u, &transition);
+        if (suppress) VTableSetPredicationX(list, nullptr, 0ull, D3D12_PREDICATION_OP_EQUAL_ZERO);
+        CHECK(record.Close());
+
+        // The shader can change only the low byte. The title has independent
+        // data in the other bytes of that word, including after suppression.
+        const UINT32 cpuWord = suppress ? 0xD81536BCu : 0xCE5617AAu;
+        std::memcpy(title, &cpuWord, sizeof(cpuWord));
+        void* const lists[]{list};
+        ScarlettCommandQueue::ExecuteCommandListsX(queue.get(), 1u, lists, 0ull, 0u);
+        const UINT64 point = suppress ? 2ull : 1ull;
+        CHECK(SUCCEEDED(ScarlettCommandQueue::Signal(queue.get(), fence.Get(), point)) &&
+              WaitForFenceProgress(fence.Get(), point, 5000u, &fixture.device) == S_OK);
+        UINT32 actual = 0u;
+        std::memcpy(&actual, title, sizeof(actual));
+        const UINT32 expected = suppress ? cpuWord : (cpuWord & 0xFFFFFF00u) | ((kGpuMarker[0] + 1u) & 0xFFu);
+        CHECK(actual == expected);
+    }
+    std::puts("PASS: late-joined XMem publication keeps adjacent CPU bytes and honors GPU predication");
     return true;
 }
 
@@ -1546,6 +1634,7 @@ bool RunMigrationAdmissionOracle(FamilyFixture& fixture)
 int main(int argc, char** argv)
 try {
     const bool lateJoin = argc == 2 && std::strcmp(argv[1], "--join") == 0;
+    const bool joinedShader = argc == 2 && std::strcmp(argv[1], "--join-shader") == 0;
     const bool expand = argc == 2 && std::strcmp(argv[1], "--expand") == 0;
     const bool reserve = argc == 2 && std::strcmp(argv[1], "--reserve") == 0;
     const bool indirect = argc == 2 && std::strcmp(argv[1], "--indirect") == 0;
@@ -1555,12 +1644,12 @@ try {
     const bool directHeap = argc == 3 && std::strcmp(argv[1], "--direct-heap") == 0;
     const bool standaloneHeap = argc == 3 && std::strcmp(argv[1], "--standalone-heap") == 0;
     const bool requireDependencies = argc == 2 && std::strcmp(argv[1], "--require") == 0;
-    if (argc != 1 && !lateJoin && !expand && !reserve && !indirect && !query && !titleQueue && !busy && !directHeap &&
+    if (argc != 1 && !lateJoin && !joinedShader && !expand && !reserve && !indirect && !query && !titleQueue && !busy && !directHeap &&
         !standaloneHeap && !requireDependencies) {
-        std::fputs("usage: d3d12_xs_writable_alias_gpu_test.exe [--require|--join|--expand|--reserve|--indirect|--query|--queue|--busy-admission|--direct-heap <dxcompiler.dll>|--standalone-heap <dxcompiler.dll>]\n", stderr);
+        std::fputs("usage: d3d12_xs_writable_alias_gpu_test.exe [--require|--join|--join-shader|--expand|--reserve|--indirect|--query|--queue|--busy-admission|--direct-heap <dxcompiler.dll>|--standalone-heap <dxcompiler.dll>]\n", stderr);
         return 2;
     }
-    const bool strict = lateJoin || expand || reserve || indirect || query || titleQueue || busy || directHeap ||
+    const bool strict = lateJoin || joinedShader || expand || reserve || indirect || query || titleQueue || busy || directHeap ||
         standaloneHeap || requireDependencies;
     PhysicalFixture physical;
     ComPtr<ID3D12Device> device;
@@ -1584,6 +1673,7 @@ try {
         !reader.Initialize(*device.Get(), D3D12_COMMAND_LIST_TYPE_COPY) ||
         !RunCrossQueueOracle(fixture, producer, reader)) return 1;
     if (lateJoin) return RunLateJoinOracle(fixture, reader) ? 0 : 1;
+    if (joinedShader) return RunJoinedShaderOracle(fixture, producer) ? 0 : 1;
     if (reserve) return RunMigrationAdmissionOracle(fixture) ? 0 : 1;
     if (indirect) return RunProjectedIndirectOracle(fixture, producer) ? 0 : 1;
     if (query) return RunProjectedQueryOracle(fixture, producer, reader) ? 0 : 1;

@@ -10757,9 +10757,10 @@ static int TestProjectedComputeReadback(bool leased = false, bool retireOldPage 
     constexpr UINT32 cpuCanary = 0xAABBCCDDu;
     constexpr UINT32 gpuWordA = 0xCA223344u;
     constexpr UINT32 gpuWordB = 0xDEADBEEFu;
+    constexpr UINT32 gpuHalfWordB = 0x1122BEEFu;
     constexpr UINT32 replacement = 0x1234ABCDu;
     constexpr UINT32 cpuSubword = 0x112233F1u;
-    constexpr UINT32 leasedWordA = 0xCA2233F1u;
+    constexpr UINT32 mergedWordA = 0xCA2233F1u;
 
     // The identity bridge caches exports, so leave this fixture's module loaded.
     HMODULE xmem = GetModuleHandleW(L"xmem.dll");
@@ -10946,7 +10947,7 @@ static int TestProjectedComputeReadback(bool leased = false, bool retireOldPage 
             std::swap(transition.Transition.StateBefore, transition.Transition.StateAfter);
             list->desktop->ResourceBarrier(1u, &transition);
         };
-        const UINT64 gpuWindowBytes = leased ? 16ull : 12ull;
+        const UINT64 gpuWindowBytes = leased ? 16ull : 10ull;
         const UINT64 secondWriteOffset = leased ? 12ull : 8ull;
         gpuCopy(firstNative, 0ull, gpuWindowBytes);
         const ComputeBufferAliasWriter firstWriter{native.Get(), firstNative, firstNative + (leased ? 16ull : 8ull)};
@@ -10955,7 +10956,7 @@ static int TestProjectedComputeReadback(bool leased = false, bool retireOldPage 
         gpuCopy(firstNative + 4ull, 16ull, 4ull);
         const ComputeBufferAliasWriter secondWriter{native.Get(), firstNative + 4ull, firstNative + gpuWindowBytes};
         PrepareSelectiveComputeUavReadbacks(list.get(), {&secondWriter, 1u}, resources);
-        gpuCopy(firstNative + secondWriteOffset, 20ull, 4ull);
+        gpuCopy(firstNative + secondWriteOffset, 20ull, leased ? 4ull : 2ull);
         const auto writes = RecordedPlacedBufferReadbacks(list.get());
         const auto matches = [&](const PlacedBufferReadback& write, UINT64 token, UINT64 nativeOffset,
                                  UINT64 titleOffset, UINT bytes) {
@@ -10965,7 +10966,7 @@ static int TestProjectedComputeReadback(bool leased = false, bool retireOldPage 
         const bool exactRecords = leased ?
             (writes.size() == 1u && matches(writes[0], expected.token, firstNative, firstOffset, 16u)) :
             (writes.size() == 2u && matches(writes[0], expected.token, firstNative, firstOffset, 8u) &&
-             matches(writes[1], expected.token, firstNative + 8ull, firstOffset + 8ull, 4u));
+             matches(writes[1], expected.token, firstNative + 8ull, firstOffset + 8ull, 2u));
         if (!exactRecords) {
             std::printf("FAIL: projected Compute captured %zu records for the wrong token/range\n", writes.size());
             return 1;
@@ -10980,8 +10981,8 @@ static int TestProjectedComputeReadback(bool leased = false, bool retireOldPage 
             std::fill_n(backing.oldView, windowBytes / sizeof(UINT32), baseline);
         }
         originalWords[0] = cpuCanary;
+        originalWords[1] = cpuSubword;
         if (leased) {
-            originalWords[1] = cpuSubword;
             originalWords[2] = cpuCanary;
         }
         if (remapping && FAILED(producer->desktop->Wait(gpuGate.Get(), 1ull))) return 2;
@@ -11026,9 +11027,9 @@ static int TestProjectedComputeReadback(bool leased = false, bool retireOldPage 
             const bool expectedWrites = expectRetired
                 ? words[-1] == baseline && words[0] == cpuCanary && words[1] == cpuSubword
                 : words[-1] == baseline && words[0] == cpuCanary &&
-                words[1] == (leased ? leasedWordA : gpuWordA) && (leased ?
+                words[1] == mergedWordA && (leased ?
                     words[2] == cpuCanary && words[3] == gpuWordB && words[4] == baseline :
-                    words[2] == gpuWordB && words[3] == baseline);
+                    words[2] == gpuHalfWordB && words[3] == baseline);
             if (!expectedWrites) {
                 std::printf("FAIL: projected Compute original physical bytes in phase %llu\n", phase);
                 return 1;
@@ -11048,7 +11049,7 @@ static int TestProjectedComputeReadback(bool leased = false, bool retireOldPage 
     } else if (leased) {
         std::puts("PASS: projected Compute publishes into old scatter PFNs and preserves replacement and CPU gap bytes");
     } else {
-        std::puts("PASS: projected Compute exact-range publication preserves neighbors and rejects a replaced XMem mapping");
+        std::puts("PASS: projected Compute publishes a sub-DWORD tail, preserves CPU byte changes and rejects a remapped window");
     }
     return 0;
 }

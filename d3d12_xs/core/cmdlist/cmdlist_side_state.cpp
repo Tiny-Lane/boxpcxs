@@ -3650,6 +3650,11 @@ void RecordSelectiveUavReadback(
 {
     side.placedBufferReadbacks.push_back(std::move(rb));
     const auto& record = side.placedBufferReadbacks.back();
+    // The epilogue snapshot is unconditional. A suppressed dispatch must
+    // still have a valid pre-dispatch baseline to compare against.
+    if (side.predicationBuffer) {
+        list.desktop->SetPredication(nullptr, 0ull, D3D12_PREDICATION_OP_EQUAL_ZERO);
+    }
     CommonCopyBarrierContext barriers{};
     barriers.AddTransition(
         record.source.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
@@ -3660,6 +3665,9 @@ void RecordSelectiveUavReadback(
         record.readback.Get(), record.compareBeforeOffset, record.source.Get(),
         record.SelectiveNativeOffset(), record.rowBytes);
     barriers.Restore(list.desktop.Get());
+    if (side.predicationBuffer) {
+        list.desktop->SetPredication(side.predicationBuffer, side.predicationOffset, side.predicationOp);
+    }
     pc_compat::NotePlacedBufferReadbackQueued();
     g_selectiveUavProf.queued.fetch_add(1ull, std::memory_order_relaxed);
 }
@@ -4236,9 +4244,8 @@ void PrepareBoundedComputeUavReadbacks(
         const UINT64 logicalBytes = (std::min)({meta.scarlettDesc.Width, meta.backingBytes,
                                               meta.desc.Width - meta.nativeBaseOffset});
         const UINT64 windowBegin = (std::max)(writer.begin, meta.nativeBaseOffset);
-        // The differential publisher stores complete DWORDs within the view.
-        const UINT64 windowEnd = (std::min)(writer.end, meta.nativeBaseOffset + logicalBytes) & ~3ull;
-        if (windowBegin >= windowEnd || ((windowBegin | meta.nativeBaseOffset) & 3ull) ||
+        const UINT64 windowEnd = (std::min)(writer.end, meta.nativeBaseOffset + logicalBytes);
+        if (windowBegin >= windowEnd ||
             windowEnd - meta.nativeBaseOffset > UINTPTR_MAX - meta.baseAddress) return;
 
         for (UINT64 begin = windowBegin; begin < windowEnd && budget.Fits(0ull);) {
@@ -4297,11 +4304,10 @@ void PrepareBoundedComputeUavReadbacks(
 
             mapped_identity::PhysicalLayoutLease physicalLayout;
             if (HasWritableBufferBackingLayouts()) {
-                if (const auto backingLayout = GetWritableBufferBackingLayout(*writer.resource)) {
+                if (GetWritableBufferBackingLayout(*writer.resource)) {
                     physicalLayout = GetWritableBufferRegistrationLayout(resolved);
-                    // Only a published member can name a window in this lease.
-                    // The ordinary current-VA path would also be unsafe here.
-                    if (physicalLayout != backingLayout ||
+                    // A late join carries its own window lease on the same backing.
+                    if (!physicalLayout ||
                         reinterpret_cast<UINT64>(proxy->ActiveCpuAddress()) != resolved.baseAddress) continue;
                 }
             }

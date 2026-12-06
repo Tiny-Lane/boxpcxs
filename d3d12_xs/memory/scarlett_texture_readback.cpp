@@ -600,25 +600,40 @@ bool VerifyReadbackSubSpanStillMappedWritable(
     return true;
 }
 
-struct DirtyDwordRun {
+struct DirtyReadbackRun {
     UINT startByte = 0u;
     UINT runBytes = 0u;
 };
 
-// Single-pass SSE4.1/SSE2 streaming DWORD differential scanner.
-// Replaces separate std::memcmp + diff passes so readback heap bytes are read ONCE,
-// fast-skipping 64 identical bytes (16 DWORDs) per iteration via 4x MOVNTDQA / loadu.
-void CollectDifferentialDwordRuns(
+void AppendChangedBytes(
+    const std::byte* before, const std::byte* after, UINT start, UINT end,
+    std::vector<DirtyReadbackRun>& out)
+{
+    for (UINT off = start; off < end;) {
+        if (before[off] == after[off]) {
+            ++off;
+            continue;
+        }
+        const UINT first = off++;
+        while (off < end && before[off] != after[off]) ++off;
+        if (!out.empty() && out.back().startByte + out.back().runBytes == first) {
+            out.back().runBytes += off - first;
+        } else {
+            out.push_back({first, off - first});
+        }
+    }
+}
+
+// Skip equal DWORD blocks with SSE, then narrow changed blocks for selective
+// writes. Legacy DWORD consumers retain their existing publication granularity.
+void CollectDifferentialRuns(
     const std::byte* before,
     const std::byte* data,
     UINT rowBytes,
-    std::vector<DirtyDwordRun>& outRuns,
-    UINT& outMinChangedOff,
-    UINT& outMaxChangedEnd)
+    bool exactBytes,
+    std::vector<DirtyReadbackRun>& outRuns)
 {
     outRuns.clear();
-    outMinChangedOff = UINT_MAX;
-    outMaxChangedEnd = 0u;
     const UINT dwordCount = rowBytes >> 2u;
     UINT wordIdx = 0u;
 #if defined(_M_X64) || defined(__x86_64__)
@@ -685,14 +700,13 @@ void CollectDifferentialDwordRuns(
         }
         const UINT startByte = startWord << 2u;
         const UINT runBytes = (wordIdx - startWord) << 2u;
-        outRuns.push_back(DirtyDwordRun{startByte, runBytes});
-        if (startByte < outMinChangedOff) {
-            outMinChangedOff = startByte;
-        }
-        if (startByte + runBytes > outMaxChangedEnd) {
-            outMaxChangedEnd = startByte + runBytes;
+        if (exactBytes) {
+            AppendChangedBytes(before, data, startByte, startByte + runBytes, outRuns);
+        } else {
+            outRuns.push_back({startByte, runBytes});
         }
     }
+    if (exactBytes) AppendChangedBytes(before, data, dwordCount << 2u, rowBytes, outRuns);
 }
 
 } // namespace
@@ -1245,7 +1259,8 @@ HRESULT PlacedBufferReadback::Publish(
         return E_INVALIDARG;
     }
     const bool differential = compareBeforeOffset != UINT64_MAX;
-    if (differential && (hostFootprint.Footprint.Height != 1u || (rowBytes & 3u) != 0u ||
+    const bool exactBytes = selectiveRegistrationToken != 0ull;
+    if (differential && (hostFootprint.Footprint.Height != 1u || (!exactBytes && (rowBytes & 3u) != 0u) ||
         compareBeforeOffset > mapOffset || hostSpan > mapOffset - compareBeforeOffset)) {
         GlobalReadbackTelemetry().failed.fetch_add(1ull, std::memory_order_relaxed);
         return E_INVALIDARG;
@@ -1299,15 +1314,13 @@ HRESULT PlacedBufferReadback::Publish(
     const auto* const data = mappedBase + static_cast<size_t>(mapOffset);
     const auto* const before = differential ? mappedBase + static_cast<size_t>(compareBeforeOffset) : nullptr;
 
-    static thread_local std::vector<DirtyDwordRun> tlDiffRuns;
+    static thread_local std::vector<DirtyReadbackRun> tlDiffRuns;
     UINT64 verifyStart = destRawStart;
     UINT64 verifySpan = destSpan;
     if (differential) {
-        UINT minChangedOff = UINT_MAX;
-        UINT maxChangedEnd = 0u;
         const UINT64 diffStart = profEnabled ? ReadbackQpcNow() : 0ull;
         try {
-            CollectDifferentialDwordRuns(before, data, rowBytes, tlDiffRuns, minChangedOff, maxChangedEnd);
+            CollectDifferentialRuns(before, data, rowBytes, exactBytes, tlDiffRuns);
         } catch (...) {
             if (profEnabled) {
                 GlobalReadbackTelemetry().profDiffTicks.fetch_add(
@@ -1320,14 +1333,16 @@ HRESULT PlacedBufferReadback::Publish(
             GlobalReadbackTelemetry().profDiffTicks.fetch_add(
                 ReadbackQpcNow() - diffStart, std::memory_order_relaxed);
         }
-        if (tlDiffRuns.empty() || maxChangedEnd <= minChangedOff) {
+        if (tlDiffRuns.empty()) {
             // Zero changed bytes: no CPU memory is written, so skip DisarmRange,
             // VirtualQuery, and xmem mappingLock identity re-validation completely.
             GlobalReadbackTelemetry().published.fetch_add(1ull, std::memory_order_relaxed);
             return S_OK;
         }
-        verifyStart = destRawStart + static_cast<UINT64>(minChangedOff);
-        verifySpan = static_cast<UINT64>(maxChangedEnd - minChangedOff);
+        const auto& first = tlDiffRuns.front();
+        const auto& last = tlDiffRuns.back();
+        verifyStart = destRawStart + first.startByte;
+        verifySpan = static_cast<UINT64>(last.startByte) + last.runBytes - first.startByte;
     }
 
     if (selectivePhysicalLayout_) {
@@ -1342,20 +1357,8 @@ HRESULT PlacedBufferReadback::Publish(
         try {
             runs.reserve(tlDiffRuns.size());
             for (const auto& run : tlDiffRuns) {
-                // The DWORD scan is a filter. Only bytes proven different
-                // may overwrite CPU data in the original physical allocation.
-                const UINT end = run.startByte + run.runBytes;
-                for (UINT offset = run.startByte; offset < end;) {
-                    if (before[offset] == data[offset]) {
-                        ++offset;
-                        continue;
-                    }
-                    const UINT first = offset++;
-                    while (offset < end && before[offset] != data[offset]) ++offset;
-                    const UINT bytes = offset - first;
-                    runs.push_back({first, data + first, bytes});
-                    copiedBytes += bytes;
-                }
+                runs.push_back({run.startByte, data + run.startByte, run.runBytes});
+                copiedBytes += run.runBytes;
             }
         } catch (...) {
             GlobalReadbackTelemetry().failed.fetch_add(1ull, std::memory_order_relaxed);
@@ -1585,7 +1588,7 @@ HRESULT PlacedBufferReadback::Publish(
     bool copied = true;
     if (differential) {
         if (extraApi.writeRuns && tlDiffRuns.size() >= 2u) {
-            // Coalesce all differential DWORD runs targeting the same physical 64 KiB page
+            // Coalesce all differential runs targeting the same physical 64 KiB page
             // into ONE XMemCompatWriteMappedCheckedRuns call (1 mappingLock + 1 physicalLock
             // + 1 QueryMappedIdentityLocked per page instead of 1 per 4-byte run!).
             static thread_local std::vector<XMemCompatWriteRunAbi> tlPageRuns;
