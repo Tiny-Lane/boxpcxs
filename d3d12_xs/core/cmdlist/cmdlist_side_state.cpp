@@ -4462,6 +4462,14 @@ HRESULT GetBufferAliasTitleStart(const ScarlettResourceAddressRegistry::SpanMeta
     return S_OK;
 }
 
+bool OverlapsComputeAliasWriter(const ComputeBufferAliasWriter& writer, UINT64 begin, UINT64 end) noexcept
+{
+    if (writer.begin >= writer.end) return false;
+    if (writer.begin < end && begin < writer.end) return true;
+    const auto tiles = GetWritableBufferTileLayout(*writer.resource);
+    return tiles && tiles->OverlapsStorage(begin, end, writer.begin, writer.end);
+}
+
 struct ComputeAliasSnapshot {
     struct WriterBindings {
         size_t begin = 0u;
@@ -4578,7 +4586,7 @@ HRESULT BuildComputeUavAliasPlan(
         const auto shadowConflict = std::find_if(previousWriters.begin(), previousWriters.end(),
                 [&](const ComputeBufferAliasWriter& other) {
                     return source && other.resource == source && other.shadow != current.shadow &&
-                        other.begin < current.end && current.begin < other.end;
+                        current.begin < current.end && OverlapsComputeAliasWriter(other, current.begin, current.end);
                 });
         if (shadowConflict != previousWriters.end()) {
             // Separate UAV shadow copy-backs can conflict even when they land on
@@ -4653,8 +4661,8 @@ HRESULT BuildComputeUavAliasPlan(
         }
         const bool resolvedFromCache = !targets.empty();
         if (!resolvedFromCache) {
-            // When several live VAs project this native resource, inspect their
-            // intersections too. Equal GPU offsets need no propagation.
+            // Intersections on the same native resource may refer to the
+            // same byte through one or more virtual mappings.
             const bool hasOtherBindings = snapshot ? snapshot->writerBindings[i].hasOtherBindings
                                                    : meta.hasOtherNativeBindings;
             const auto* const excluded = hasOtherBindings ? nullptr : source;
@@ -4738,8 +4746,10 @@ HRESULT BuildComputeUavAliasPlan(
                 const UINT64 dstBegin = target.dstOff + (begin - target.srcOff);
                 const UINT64 dstEnd = dstBegin + (end - begin);
                 if (source == destination) {
-                    // The same native bytes cannot implement two distinct
-                    // offsets of the same guest bytes within the dispatch.
+                    const auto tiles = GetWritableBufferTileLayout(*source);
+                    if (tiles && tiles->MapsSameStorage(begin, dstBegin, end - begin)) continue;
+                    // Different storage for the same guest bytes cannot be
+                    // made coherent inside this dispatch by a later copy.
                     failure = {"same-native-offset-conflict", {source, begin, end, writer.shadow},
                                {destination, dstBegin, dstEnd}};
                     return DXGI_ERROR_UNSUPPORTED;
@@ -4750,7 +4760,7 @@ HRESULT BuildComputeUavAliasPlan(
                 // makes last-writer selection after the dispatch unknowable.
                 const auto competingWriter = std::find_if(writers.begin(), writers.end(),
                     [&](const ComputeBufferAliasWriter& other) {
-                        return other.resource == destination && other.begin < dstEnd && dstBegin < other.end;
+                        return other.resource == destination && OverlapsComputeAliasWriter(other, dstBegin, dstEnd);
                     });
                 if (competingWriter != writers.end()) {
                     failure = {"destination-writer", {source, begin, end, writer.shadow}, *competingWriter};

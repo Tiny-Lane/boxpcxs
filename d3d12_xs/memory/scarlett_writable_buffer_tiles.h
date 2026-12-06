@@ -20,6 +20,38 @@ struct WritableBufferTileLayout {
     UINT64 StorageBytes() const noexcept { return UINT64{uniqueTileCount} * TileBytes; }
     UINT64 NativeBytes() const noexcept { return heapTileOffsets.size() * TileBytes; }
 
+    // Compare the physical byte sequence, not just the first tile. Two views
+    // can share the first tile and diverge at the next mapping boundary.
+    bool MapsSameStorage(UINT64 first, UINT64 second, UINT64 bytes) const noexcept
+    {
+        const UINT64 lastStart = (std::max)(first, second);
+        if (!bytes || lastStart >= NativeBytes() || bytes > NativeBytes() - lastStart ||
+            first % TileBytes != second % TileBytes) return false;
+        const UINT64 firstTile = first / TileBytes;
+        const UINT64 secondTile = second / TileBytes;
+        const UINT64 tiles = (first % TileBytes + bytes - 1ull) / TileBytes + 1ull;
+        return std::equal(heapTileOffsets.begin() + firstTile, heapTileOffsets.begin() + firstTile + tiles,
+            heapTileOffsets.begin() + secondTile);
+    }
+
+    bool OverlapsStorage(UINT64 begin, UINT64 end, UINT64 otherBegin, UINT64 otherEnd) const noexcept
+    {
+        end = (std::min)(end, NativeBytes());
+        otherEnd = (std::min)(otherEnd, NativeBytes());
+        if (begin >= end || otherBegin >= otherEnd) return false;
+        while (begin < end) {
+            const UINT64 inTile = begin % TileBytes;
+            const UINT64 bytes = (std::min)(end - begin, TileBytes - inTile);
+            const size_t tile = heapTileOffsets[begin / TileBytes];
+            for (UINT i = aliasStarts[tile]; i < aliasStarts[tile + 1u]; ++i) {
+                const UINT64 alias = UINT64{aliasTiles[i]} * TileBytes + inTile;
+                if (alias < otherEnd && otherBegin < alias + bytes) return true;
+            }
+            begin += bytes;
+        }
+        return false;
+    }
+
     // The first virtual tiles address the heap in order. Internal copies use
     // this view so each physical byte appears once regardless of title aliases.
     template <typename Visit>

@@ -1609,11 +1609,35 @@ bool RunTiledFamilyOracle(ID3D12Device& device, bool migrateLivePeer)
         ComPtr<ID3D12Resource> upload;
         Recording writer;
         CHECK(MakeUpload(device, marker, upload) && writer.Open(fixture, D3D12_COMMAND_LIST_TYPE_DIRECT));
-        writer.Copy(fixture.views[kLeft].Get(), 2ull * kPage + markerOffset, upload.Get(), 0ull, marker.size());
+        const auto memberOrigin = [&](size_t index) {
+            const auto* proxy = ScarlettResource::TryFromResource(fixture.views[index].Get());
+            return proxy->SnapshotNativeBufferBinding().origin.value();
+        };
+        const UINT64 rightWord = memberOrigin(kRight) + kPage + markerOffset;
+        const UINT64 bridgeWord = memberOrigin(kBridge) + kPage + markerOffset;
+        CHECK(rightWord != bridgeWord);
+        const ComputeBufferAliasWriter direct{backing, rightWord, rightWord + marker.size()};
+        std::vector<ComputeBufferAliasCopy> copies;
+        CHECK(PrepareComputeUavCrossAliasCopies(writer.list.get(), {&direct, 1u}, copies) == S_OK &&
+              copies.empty());
+
+        // A detached UAV shadow that writes the same physical bytes still
+        // conflicts even though its copy-back has a different native offset.
+        ComPtr<ID3D12Resource> shadow;
+        CHECK(SUCCEEDED(CreateBuffer(device, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON,
+            BufferDesc(marker.size(), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), shadow)));
+        const ComputeBufferAliasWriter shadowed{backing, bridgeWord, bridgeWord + marker.size(), shadow.Get()};
+        const std::array writes{direct, shadowed};
+        ComputeBufferAliasFailure failure{};
+        CHECK(PrepareComputeUavCrossAliasCopies(writer.list.get(), writes, copies, &failure) ==
+              DXGI_ERROR_UNSUPPORTED && failure.reason && std::strcmp(failure.reason, "shadow-overlap") == 0 &&
+              copies.empty());
+
+        writer.Copy(fixture.views[kRight].Get(), kPage + markerOffset, upload.Get(), 0ull, marker.size());
         UINT64 produced = 0ull;
         CHECK(writer.Close() && SUCCEEDED(writer.Submit(producer, {&lease, 1u}, produced)) &&
               reader.WaitOn(producer, produced));
-        std::memcpy(expected.data() + 2ull * kPage + markerOffset, marker.data(), marker.size());
+        std::memcpy(expected.data() + 4ull * kPage + markerOffset, marker.data(), marker.size());
     }
     CHECK(backing && GetWritableBufferTileLayout(*backing) && backing->GetDesc().Width == plan.nativeBytes);
 
