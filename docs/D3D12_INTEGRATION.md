@@ -360,6 +360,14 @@ Targeted coverage in `d3d12_xs_binding_uma_coherency_test.exe` includes `--root-
   defines the Tier 2 shader-visible heap limit as 1000000 descriptors.
   `PC_COMPAT_D3D12_DYNAMIC_SLOTS` overrides the reservation within the
   bank-specific cap, which is 262144 slots for the 500000-slot bank.
+  Concurrent recorders publishing the same resolved SRV mirror table share a
+  live slice after matching the complete descriptor keys, epochs, auxiliary
+  buffers, and any PendingRaw publications. The duplicate private slice is
+  returned after releasing the active-content lock. The GPU regression
+  `--concurrent-wide-table-publication` reproduces two overlapping 164-slot
+  publications leaving 175 free slots with a largest run of 111. It verifies that
+  a different 164-slot request succeeds after coalescing and reads the original
+  and replacement descriptors from both the primary and RAW banks.
 - To diagnose fragmentation, start the title with
   `PC_COMPAT_D3D12_POOL_TRACE_PATH` set to a new binary path in an existing
   directory. Set `PC_COMPAT_D3D12_POOL_TRACE_HEAP_ID` to the heap ID from pool

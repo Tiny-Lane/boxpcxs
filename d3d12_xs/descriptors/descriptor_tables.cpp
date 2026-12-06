@@ -2396,6 +2396,74 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                 hasPendingRaw, hasLazySlot, hasDeferredUmaTex, hasUnres, curHasHalfView};
                         };
                         constexpr size_t kWays = DynamicTablePool::kActiveWays;
+                        ComPtr<DynamicTableLease> published;
+                        const bool canCoalesce = !hasUnres && !hasNonTokenSlot && !hasLazySlot && !hasDeferredUmaTex &&
+                            snapshot.UavShadows().empty() && snapshot.PublishedUavBindings().empty() &&
+                            snapshot.activePendingRawPublications_.size() == pendingRawCount;
+                        const auto samePublication = [](const auto& a, const auto& b) noexcept {
+                            return a.slot == b.slot && a.resource == b.resource && a.vaShard == b.vaShard &&
+                                a.vaEpoch == b.vaEpoch && a.recordId == b.recordId && a.kindAndGen == b.kindAndGen &&
+                                a.encodedStride == b.encodedStride && a.titleVa == b.titleVa;
+                        };
+                        {
+                            std::unique_lock shareLock(
+                                shareTables->contentLocks[contentSetIdx & (DynamicTablePool::kActiveShareLockShards - 1u)].lock);
+                            if (epochsCurrent()) {
+                                auto& contentWays = shareTables->contentSets[contentSetIdx];
+                                size_t contentWay = kWays, emptyWay = kWays, staleWay = kWays;
+                                for (size_t w = 0u; w < kWays; ++w) {
+                                    const auto& way = contentWays[w];
+                                    auto* const candidate = way.lease;
+                                    if (!candidate) { if (emptyWay == kWays) emptyWay = w; continue; }
+                                    if (way.keyLo == digestLo && way.keyHi == digestHi && way.count == clampedCount) {
+                                        contentWay = w;
+                                        // Both recorders can have missed before either finished writing. A
+                                        // matching published lease can replace this still-private snapshot.
+                                        if (canCoalesce && !way.hasUnresolvedSlot &&
+                                            candidate->UavShadows().empty() && candidate->PublishedUavBindings().empty() &&
+                                            way.recordEvictEpoch == recEvictEpoch &&
+                                            checkWayEpochs(way) == ShareEpochState::Current &&
+                                            candidate->strides_.Get() == snapshot.strides_.Get() &&
+                                            candidate->viewAddresses_.Get() == snapshot.viewAddresses_.Get() &&
+                                            candidate->activeSlotKeys_ == snapshot.activeSlotKeys_ &&
+                                            std::equal(candidate->activePendingRawPublications_.begin(),
+                                                candidate->activePendingRawPublications_.end(),
+                                                snapshot.activePendingRawPublications_.begin(),
+                                                snapshot.activePendingRawPublications_.end(), samePublication) &&
+                                            epochsCurrent() && candidate->TryAddRef()) {
+                                            published.Attach(candidate);
+                                        }
+                                        break;
+                                    }
+                                    if (staleWay == kWays && wayNeedsReplacement(way)) staleWay = w;
+                                }
+                                if (!published && contentWay == kWays) {
+                                    contentWay = (emptyWay < kWays) ? emptyWay : (staleWay < kWays) ? staleWay
+                                        : static_cast<size_t>(shareTables->contentNextWay[contentSetIdx]++ & (kWays - 1u));
+                                    if (emptyWay == kWays && staleWay == kWays) {
+                                        pool.shareDiag_.contentEvicts.fetch_add(1ull, std::memory_order_relaxed);
+                                    }
+                                }
+                                if (!published) {
+                                    const int32_t contentSlotId = static_cast<int32_t>(contentSetIdx * kWays + contentWay);
+                                    if (contentWays[contentWay].lease &&
+                                        contentWays[contentWay].lease->activeContentSlot_.load(std::memory_order_relaxed) == contentSlotId) {
+                                        contentWays[contentWay].lease->activeContentSlot_.store(-1, std::memory_order_release);
+                                    }
+                                    contentWays[contentWay] = makeWay(digestLo, digestHi);
+                                    snapshot.activeContentSlot_.store(contentSlotId, std::memory_order_release);
+                                }
+                            }
+                        }
+                        if (published && epochsCurrent()) {
+                            // Returning the duplicate slice can take the pool and active-share locks.
+                            // No recorder has received the private handle yet.
+                            publishTable(published->BaseIndex(), clampedCount);
+                            *outLease = std::move(published);
+                            pool.activeShareHits.fetch_add(1ull, std::memory_order_relaxed);
+                            cpuMirrorStats_.srvTableReuseHits.fetch_add(1ull, std::memory_order_relaxed);
+                            return hr;
+                        }
                         {
                             std::unique_lock shareLock(
                                 shareTables->srcLocks[srcSetIdx & (DynamicTablePool::kActiveShareLockShards - 1u)].lock);
@@ -2442,37 +2510,6 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                 }
                                 srcWays[srcWay] = makeWay(uint64_t{index}, firstKeyMix);
                                 snapshot.activeSrcSlot_.store(srcSlotId, std::memory_order_release);
-                            }
-                        }
-                        {
-                            std::unique_lock shareLock(
-                                shareTables->contentLocks[contentSetIdx & (DynamicTablePool::kActiveShareLockShards - 1u)].lock);
-                            if (epochsCurrent()) {
-                                auto& contentWays = shareTables->contentSets[contentSetIdx];
-                                size_t contentWay = kWays, emptyWay = kWays, staleWay = kWays;
-                                for (size_t w = 0u; w < kWays; ++w) {
-                                    const auto& way = contentWays[w];
-                                    if (!way.lease) { if (emptyWay == kWays) emptyWay = w; continue; }
-                                    if (way.keyLo == digestLo && way.keyHi == digestHi && way.count == clampedCount) {
-                                        contentWay = w;
-                                        break;
-                                    }
-                                    if (staleWay == kWays && wayNeedsReplacement(way)) staleWay = w;
-                                }
-                                if (contentWay == kWays) {
-                                    contentWay = (emptyWay < kWays) ? emptyWay : (staleWay < kWays) ? staleWay
-                                        : static_cast<size_t>(shareTables->contentNextWay[contentSetIdx]++ & (kWays - 1u));
-                                    if (emptyWay == kWays && staleWay == kWays) {
-                                        pool.shareDiag_.contentEvicts.fetch_add(1ull, std::memory_order_relaxed);
-                                    }
-                                }
-                                const int32_t contentSlotId = static_cast<int32_t>(contentSetIdx * kWays + contentWay);
-                                if (contentWays[contentWay].lease &&
-                                    contentWays[contentWay].lease->activeContentSlot_.load(std::memory_order_relaxed) == contentSlotId) {
-                                    contentWays[contentWay].lease->activeContentSlot_.store(-1, std::memory_order_release);
-                                }
-                                contentWays[contentWay] = makeWay(digestLo, digestHi);
-                                snapshot.activeContentSlot_.store(contentSlotId, std::memory_order_release);
                             }
                         }
                     }

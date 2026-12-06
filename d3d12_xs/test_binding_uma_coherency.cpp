@@ -9010,6 +9010,151 @@ static int TestPendingRawActiveLeaseEviction()
     return 0;
 }
 
+static int TestConcurrentWideTablePublication()
+{
+    using Microsoft::WRL::ComPtr;
+    using Bridge = pc_compat::ScarlettDescriptorBridge;
+    constexpr UINT32 originalWord = 0xFE664521u, replacementWord = 0x25CE817Bu;
+    constexpr UINT logicalSlots = 1536u, rawBase = 1024u, tableSlot = 1100u, width = 164u;
+    ComPtr<ID3D12Device> device;
+    ComPtr<ID3D12Resource> original, replacement;
+    if (!CreateOracleD3D12Device(device) ||
+        !CreateMirrorRawSource(device.Get(), originalWord, original) ||
+        !CreateMirrorRawSource(device.Get(), replacementWord, replacement)) return 2;
+    const UINT increment = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    if (increment != sizeof(Bridge::CpuMirrorToken)) return 2;
+    std::array<Bridge::CpuMirrorToken, logicalSlots> tokens{};
+    const SIZE_T base = reinterpret_cast<SIZE_T>(tokens.data());
+    const SIZE_T table = base + SIZE_T{tableSlot} * increment;
+    Bridge bridge(device.Get());
+    bridge.SetCpuCopyMirrorEnabled(true);
+    bridge.SetTranslatedHeapLayout(rawBase - 1u, rawBase);
+    Bridge::HeapOptions opts{};
+    opts.xboxCpu = opts.xboxGpu = {base, increment};
+    opts.mirrorXboxCpu = true;
+    const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, logicalSlots,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+    std::unique_ptr<Bridge::Heap> heap;
+    if (FAILED(bridge.CreateHeap(heapDesc, opts, heap)) || !heap || !heap->NativeVisibleHeap() ||
+        tableSlot < heap->DirectVisibleCount() || heap->RawViewsBase() != rawBase) return 2;
+    struct DecodeGate {
+        ID3D12Resource* resource = nullptr;
+        HANDLE entered = nullptr;
+        HANDLE release = nullptr;
+        ~DecodeGate() {
+            if (entered) CloseHandle(entered);
+            if (release) CloseHandle(release);
+        }
+    } gate{original.Get(), CreateEventW(nullptr, TRUE, FALSE, nullptr), CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    if (!gate.entered || !gate.release) return 2;
+    bridge.SetPendingRawMaterializeCallback(
+        [](void* context, const Bridge::PendingRawWriteRequest& req, bool,
+           Bridge::PendingRawMaterializeResult& out) noexcept {
+            const auto& block = *static_cast<DecodeGate*>(context);
+            if (req.isUav || req.viewLen < sizeof(out.srvDesc) || !SetEvent(block.entered) ||
+                WaitForSingleObject(block.release, 10000u) != WAIT_OBJECT_0) return false;
+            std::memcpy(&out.srvDesc, req.viewBytes, sizeof(out.srvDesc));
+            out.resource = block.resource;
+            out.resourceIsNativeUnwrapped = true;
+            out.ok = true;
+            return true;
+        }, &gate);
+    const auto resourceDesc = original->GetDesc();
+    D3D12_SHADER_RESOURCE_VIEW_DESC raw{};
+    raw.Format = DXGI_FORMAT_R32_TYPELESS;
+    raw.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    raw.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    raw.Buffer = {0u, kMirrorRawSourceBytes / sizeof(UINT32), 0u, D3D12_BUFFER_SRV_FLAG_RAW};
+
+    // Leave a pinned high-end slice below a 64-slot hole. Two redundant 164-slot slices
+    // below it make the eventual 164-slot request fail even with 175 total slots free.
+    constexpr SIZE_T holeSlot = 600u, blockerSlot = 720u;
+    constexpr UINT holeCount = 64u, blockerCount = 8u;
+    const SIZE_T holeTable = base + holeSlot * increment;
+    const SIZE_T blockerTable = base + blockerSlot * increment;
+    D3D12_GPU_DESCRIPTOR_HANDLE guardHandle{};
+    ComPtr<Bridge::DynamicTableLease> hole, blocker;
+    if (FAILED(bridge.CreateShaderResourceView(replacement.Get(), &raw, {blockerTable}, true)) ||
+        FAILED(bridge.ResolveGpuTableForTranslated(holeTable, holeCount, guardHandle, nullptr, nullptr, nullptr,
+            &hole, true)) || !hole ||
+        FAILED(bridge.ResolveGpuTableForTranslated(blockerTable, blockerCount, guardHandle, nullptr, nullptr, nullptr,
+            &blocker, true)) || !blocker || blocker->BaseIndex() + blockerCount != hole->BaseIndex()) return 2;
+    hole.Reset();
+    const auto before = bridge.SnapshotDescriptorPools();
+    if (before.size() != 1u || before[0].pool.capacity != 511u || before[0].pool.usedSlots != blockerCount) return 2;
+
+    constexpr UINT64 titleVa = 0x65A4000000ull;
+    constexpr size_t titleVaOffset = 0x28u;
+    static_assert(sizeof(raw) <= titleVaOffset);
+    std::array<uint8_t, titleVaOffset + sizeof(titleVa)> viewBytes{};
+    std::memcpy(viewBytes.data(), &raw, sizeof(raw));
+    std::memcpy(viewBytes.data() + titleVaOffset, &titleVa, sizeof(titleVa));
+    if (FAILED(bridge.StagePendingRawWrite(table, false, &resourceDesc,
+            static_cast<uint8_t>(sizeof(resourceDesc)), viewBytes.data(), static_cast<uint8_t>(viewBytes.size()))) ||
+        !Bridge::IsPendingRawToken(tokens[tableSlot])) return 2;
+
+    std::array<ComPtr<Bridge::DynamicTableLease>, 3u> leases{};
+    std::array<D3D12_GPU_DESCRIPTOR_HANDLE, leases.size()> handles{};
+    std::array<HRESULT, leases.size()> results{};
+    const auto resolve = [&](size_t step) {
+        results[step] = bridge.ResolveGpuTableForTranslated(table, width, handles[step], nullptr, nullptr, nullptr,
+            &leases[step], true);
+    };
+    std::thread first(resolve, 0u);
+    if (WaitForSingleObject(gate.entered, 5000u) != WAIT_OBJECT_0) {
+        SetEvent(gate.release);
+        first.join();
+        return 2;
+    }
+    std::thread second(resolve, 1u);
+    // Let both recorders reserve a private slice before either can publish a descriptor table.
+    const ULONGLONG deadline = GetTickCount64() + 5000ull;
+    bool bothAllocated = false;
+    while (GetTickCount64() < deadline) {
+        const auto pools = bridge.SnapshotDescriptorPools();
+        if (pools[0].pool.usedSlots == blockerCount + 2u * width) {
+            bothAllocated = true;
+            break;
+        }
+        Sleep(1u);
+    }
+    SetEvent(gate.release);
+    first.join();
+    second.join();
+    if (!bothAllocated || FAILED(results[0]) || FAILED(results[1]) || !leases[0] || !leases[1] ||
+        leases[0]->HasUnresolvedSlot() || leases[1]->HasUnresolvedSlot()) return 2;
+    const auto shared = bridge.SnapshotDescriptorPools();
+    const bool onePublication = leases[0].Get() == leases[1].Get() && handles[0].ptr == handles[1].ptr &&
+        leases[0]->Count() == width && shared[0].pool.usedSlots == blockerCount + width &&
+        shared[0].pool.totalAllocCount == before[0].pool.totalAllocCount + 2ull &&
+        shared[0].pool.totalReleaseCount == before[0].pool.totalReleaseCount + 1ull;
+    // Keep both old handles alive while a different table needs the space the duplicate occupied.
+    if (FAILED(bridge.CreateShaderResourceView(replacement.Get(), &raw, {table}, true))) return 2;
+    resolve(2u);
+    if (!onePublication) {
+        std::printf("FAIL: concurrent exact wide publications retained two GPU slices, free=%u maxRun=%u next=0x%08lX\n",
+            shared[0].pool.freeSlots, shared[0].pool.largestFreeRun, static_cast<unsigned long>(results[2]));
+        return 1;
+    }
+    if (FAILED(results[2]) || !leases[2] || leases[2].Get() == leases[0].Get() ||
+        handles[2].ptr == handles[0].ptr) {
+        std::puts("FAIL: a changed descriptor incorrectly shared the old wide lease");
+        return 1;
+    }
+    const UINT64 twinOffset = UINT64{rawBase} * increment;
+    const std::array<D3D12_GPU_DESCRIPTOR_HANDLE, 5u> gpuHandles{
+        handles[0], handles[1], {handles[0].ptr + twinOffset}, handles[2], {handles[2].ptr + twinOffset}
+    };
+    std::array<UINT32, gpuHandles.size()> values{};
+    if (!ReadMirroredRawSrvWords(device.Get(), heap->NativeVisibleHeap(), gpuHandles, values)) return 2;
+    if (values != std::array{originalWord, originalWord, originalWord, replacementWord, replacementWord}) {
+        std::puts("FAIL: shared and replacement wide leases did not preserve primary and RAW twin GPU reads");
+        return 1;
+    }
+    std::puts("PASS: two concurrent exact wide publications share one live slice and preserve distinct GPU descriptor contents");
+    return 0;
+}
+
 static int TestPhase17DeferredPendingRoArmAndCbvHash()
 {
     using namespace pc_compat;
@@ -13976,6 +14121,8 @@ int main(int argc, char** argv)
         return TestDeferredMirrorRawReplacement();
     if (argc == 2 && std::strcmp(argv[1], "--pending-raw-lease-eviction") == 0)
         return TestPendingRawActiveLeaseEviction();
+    if (argc == 2 && std::strcmp(argv[1], "--concurrent-wide-table-publication") == 0)
+        return TestConcurrentWideTablePublication();
     if (const int quadMask = TestUniformQuadSampleMask(); quadMask != 0) return quadMask;
     if (const int rootRetire = TestRootPoolConcurrentRetirement(); rootRetire != 0) return rootRetire;
     if (argc == 2 && std::strcmp(argv[1], "--backing-retirement") == 0) {
@@ -14037,6 +14184,7 @@ int main(int argc, char** argv)
     if (const int mirrorWatch = TestMirroredHeapWriteWatchRecovery(); mirrorWatch != 0) return mirrorWatch;
     if (const int deferredMirror = TestDeferredMirrorRawReplacement(); deferredMirror != 0) return deferredMirror;
     if (const int pendingRawLease = TestPendingRawActiveLeaseEviction(); pendingRawLease != 0) return pendingRawLease;
+    if (const int wideTable = TestConcurrentWideTablePublication(); wideTable != 0) return wideTable;
     const int phase17 = TestPhase17DeferredPendingRoArmAndCbvHash();
     const int phase18 = TestPhase18DirectCbvRoGuardColdSkipAndMutation();
     const int phase19 = TestPhase19TokenInspectCacheAndRoBackoff();
