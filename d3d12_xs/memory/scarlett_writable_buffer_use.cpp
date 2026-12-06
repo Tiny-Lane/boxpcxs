@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <iterator>
 #include <new>
 #include <stdexcept>
 #include <unordered_map>
@@ -18,6 +19,8 @@ struct WritableBufferUseState {
     bool retired = false;
     std::shared_ptr<XMemCompatPhysicalLayoutLease> standaloneLayout;
     std::vector<QueueUse> uses;
+    std::vector<WritableBufferRange> admittedWrites;
+    bool hasConditionalWrites = false;
 };
 
 namespace {
@@ -184,6 +187,23 @@ try
 
 WritableBufferMigrationReservation::~WritableBufferMigrationReservation() noexcept { Release(); }
 
+HRESULT WritableBufferMigrationReservation::GetAdmittedWrites(
+    const ID3D12Resource& buffer, std::vector<WritableBufferRange>& out) const noexcept
+try
+{
+    const auto found = std::find_if(states_.begin(), states_.end(),
+        [&](const auto& item) { return item.buffer.Get() == &buffer; });
+    if (found == states_.end()) return E_INVALIDARG;
+    SrwSharedGuard lock(UseIndex().lock);
+    if (found->state->hasConditionalWrites) return DXGI_ERROR_UNSUPPORTED;
+    out = found->state->admittedWrites;
+    return S_OK;
+} catch (const std::bad_alloc&) {
+    return E_OUTOFMEMORY;
+} catch (const std::length_error&) {
+    return E_OUTOFMEMORY;
+}
+
 void WritableBufferMigrationReservation::Release() noexcept { Finish(false); }
 
 void WritableBufferMigrationReservation::Retire() noexcept { Finish(true); }
@@ -203,7 +223,8 @@ void WritableBufferMigrationReservation::Finish(bool retire) noexcept
 }
 
 HRESULT AdmitWritableBufferUses(std::span<const Microsoft::WRL::ComPtr<IUnknown>> objects,
-    std::span<IUnknown* const> extraObjects, ID3D12Fence& fence, UINT64 value,
+    std::span<IUnknown* const> extraObjects, std::span<const WritableBufferWrite> writes,
+    ID3D12Fence& fence, UINT64 value,
     std::shared_ptr<WritableBufferQueueFence>& queueFence, const WritableBufferMigrationReservation* owner) noexcept
 try
 {
@@ -218,6 +239,7 @@ try
     };
     for (const auto& object : objects) add(object.Get());
     for (const auto* object : extraObjects) add(object);
+    for (const auto& write : writes) add(write.native);
     if (states.empty()) return S_OK;
     std::sort(states.begin(), states.end(), std::less<>{});
     states.erase(std::unique(states.begin(), states.end()), states.end());
@@ -235,12 +257,58 @@ try
             state->uses.reserve(state->uses.size() + 1u);
         }
     }
+    struct PendingOwnership {
+        WritableBufferUseState& state;
+        std::vector<WritableBufferRange> ranges;
+        bool conditional;
+    };
+    std::vector<PendingOwnership> pending;
+    for (const auto& write : writes) {
+        const auto found = index.states.find(write.native);
+        if (found == index.states.end()) continue;
+        auto& state = *found->second;
+        if (write.conditional) {
+            if (state.hasConditionalWrites) continue;
+        } else {
+            const auto cover = std::upper_bound(state.admittedWrites.begin(), state.admittedWrites.end(),
+                write.range.begin, [](UINT64 begin, const auto& range) noexcept { return begin < range.end; });
+            if (cover != state.admittedWrites.end() && cover->begin <= write.range.begin &&
+                write.range.end <= cover->end) continue;
+        }
+        auto group = std::find_if(pending.begin(), pending.end(),
+            [&](const auto& item) { return &item.state == &state; });
+        if (group == pending.end()) {
+            pending.push_back({state, state.admittedWrites, state.hasConditionalWrites});
+            group = std::prev(pending.end());
+        }
+        if (write.conditional) group->conditional = true;
+        else group->ranges.push_back(write.range);
+    }
+    for (auto& group : pending) {
+        auto& ranges = group.ranges;
+        std::sort(ranges.begin(), ranges.end(),
+            [](const auto& a, const auto& b) noexcept { return a.begin < b.begin; });
+        size_t count = 0u;
+        for (const auto range : ranges) {
+            if (count && range.begin <= ranges[count - 1u].end) {
+                auto& previous = ranges[count - 1u];
+                previous.end = (std::max)(previous.end, range.end);
+            } else {
+                ranges[count++] = range;
+            }
+        }
+        ranges.resize(count);
+    }
     // Allocation and validation are complete. From here until Execute, no
     // migration can reserve any of these buffers ahead of this queue use.
     for (auto* state : states) {
         const auto use = std::find_if(state->uses.begin(), state->uses.end(), isThisQueue);
         if (use == state->uses.end()) state->uses.push_back({queueFence, value});
         else use->value = value;
+    }
+    for (auto& group : pending) {
+        group.state.admittedWrites.swap(group.ranges);
+        group.state.hasConditionalWrites = group.conditional;
     }
     return S_OK;
 } catch (const std::bad_alloc&) {

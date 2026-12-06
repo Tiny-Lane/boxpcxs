@@ -27,6 +27,17 @@ struct WritableBufferFencePoint {
     UINT64 value;
 };
 
+struct WritableBufferRange {
+    UINT64 begin;
+    UINT64 end;
+};
+
+struct WritableBufferWrite {
+    ID3D12Resource* native;
+    WritableBufferRange range;
+    bool conditional;
+};
+
 // Attach before publishing the native allocation to any GPU consumer.
 // A standalone layout is evidence for migration, not a live admission lease.
 HRESULT TrackWritableBufferUses(ID3D12Resource& buffer,
@@ -55,6 +66,7 @@ public:
         return false;
     }
     std::span<const WritableBufferFencePoint> LastUses() const noexcept { return lastUses_; }
+    HRESULT GetAdmittedWrites(const ID3D12Resource& buffer, std::vector<WritableBufferRange>& out) const noexcept;
 
     void Release() noexcept;
     // The caller has already published the successor. Old recorded users
@@ -74,7 +86,8 @@ private:
 // Called after physical layout validation, immediately before native Execute.
 // A return value of S_OK allows the caller to issue the lists exactly once.
 HRESULT AdmitWritableBufferUses(std::span<const Microsoft::WRL::ComPtr<IUnknown>> objects,
-    std::span<IUnknown* const> extraObjects, ID3D12Fence& fence, UINT64 value,
+    std::span<IUnknown* const> extraObjects, std::span<const WritableBufferWrite> writes,
+    ID3D12Fence& fence, UINT64 value,
     std::shared_ptr<WritableBufferQueueFence>& queueFence, const WritableBufferMigrationReservation* owner) noexcept;
 
 } // namespace pc_compat

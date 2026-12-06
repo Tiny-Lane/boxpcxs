@@ -21,6 +21,7 @@
 #include "../scarlett_sync_diagnostics.h"
 #include "../scarlett_timestamp_readback.h"
 #include "../memory/scarlett_translated_page_directory.h"
+#include "../memory/scarlett_writable_buffer_use.h"
 #include "../uma_upload/uma_upload_memory.h"
 #include "../uma_upload/uma_upload_layout.h"
 #include "../uma_upload/uma_upload_uploader.h"
@@ -1189,6 +1190,8 @@ struct ScarlettCommandList {
     };
     std::vector<ScratchArenaBlock> scratchArenaBlocks;
     std::vector<ComPtr<ID3D12Resource>> transferResources;
+    std::vector<WritableBufferWrite> writableBufferWrites;
+    void MarkBufferCopyWrite(ID3D12Resource* native, UINT64 begin, UINT64 end, bool conditional) noexcept;
     std::shared_ptr<pc_compat::ScarlettUmaUploader> umaUploader;
     std::shared_ptr<pc_compat::ScarlettResourceAddressRegistry> resourceRegistry;
     std::shared_ptr<pc_compat::ScarlettSrvBackingResolver> srvBacking;

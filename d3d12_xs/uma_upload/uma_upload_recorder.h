@@ -774,7 +774,7 @@ inline HRESULT ScarlettUmaUploader::ExecuteImmediateLocked(
                     return true;
                 }
                 const UINT64 targetVal = fenceCounter + 1ull;
-                outHr = AdmitWritableBufferUses({}, uploadUses, *f, targetVal, writableBufferFence, nullptr);
+                outHr = AdmitWritableBufferUses({}, uploadUses, {}, *f, targetVal, writableBufferFence, nullptr);
                 if (FAILED(outHr)) return true;
                 ID3D12CommandList* execLists[] = {slot.list.Get()};
                 q->ExecuteCommandLists(1u, execLists);
@@ -840,7 +840,8 @@ inline HRESULT ScarlettUmaUploader::ExecuteImmediateLocked(
     if (FAILED(hr)) return hr;
     if (immediateFenceValue_ >= UINT64_MAX - 1ull) return E_BOUNDS;
     const UINT64 targetValue = immediateFenceValue_ + 1ull;
-    hr = AdmitWritableBufferUses({}, uploadUses, *immediateFence_.Get(), targetValue, immediateWritableBufferFence_, nullptr);
+    hr = AdmitWritableBufferUses({}, uploadUses, {}, *immediateFence_.Get(),
+                                 targetValue, immediateWritableBufferFence_, nullptr);
     if (FAILED(hr)) return hr;
     ID3D12CommandList* lists[] = {immediateList_.Get()};
     immediateQueue_->ExecuteCommandLists(1u, lists);

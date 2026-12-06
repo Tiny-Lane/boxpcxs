@@ -1412,6 +1412,29 @@ void CopyResourceCommon(
 
 } // namespace
 
+void ScarlettCommandList::MarkBufferCopyWrite(
+    ID3D12Resource* native, UINT64 begin, UINT64 end, bool conditional) noexcept
+{
+    auto& tracker = GpuWrittenResourceTracker::Instance();
+    if (IsWritableBufferUseTracked(native)) {
+        const size_t originalSize = writableBufferWrites.size();
+        try {
+            static thread_local std::vector<GpuWrittenResourceTracker::ByteRange> ranges;
+            if (tracker.QueryClippedGpuWritableSubranges(native, begin, end, ranges)) {
+                for (const auto& range : ranges)
+                    writableBufferWrites.push_back({native, {range.begin, range.end}, conditional});
+                tracker.MarkRecordedWrite(native, begin, end);
+                return;
+            }
+        } catch (...) {
+            writableBufferWrites.resize(originalSize);
+            // Keep ordinary recording semantics. Missing ownership metadata
+            // makes this allocation unavailable for migration.
+        }
+    }
+    tracker.MarkWritten(native, begin, end);
+}
+
 void STDMETHODCALLTYPE ScarlettCommandList::CopyBufferRegionX(
     ScarlettCommandList* self, ID3D12Resource* dest, UINT64 destOffset,
     ID3D12Resource* source, UINT64 sourceOffset, UINT64 bytes)
@@ -1449,7 +1472,8 @@ void STDMETHODCALLTYPE ScarlettCommandList::CopyBufferRegionX(
         return;
     }
     copy_detail::PrepareTransfers(self);
-    void* const side = copy_detail::SideStateFor(self);
+    auto* const side = static_cast<cmdlist_core_detail::CommandListCoreSideState*>(copy_detail::SideStateFor(self));
+    const bool predicated = side && side->predicationBuffer;
     const auto noteSelfCopy = [&](ID3D12Resource* native) noexcept {
         if (!hasProjection() && native && bytes > 0ull) {
             const UINT64 markEnd = (bytes > UINT64_MAX - destOffset) ? UINT64_MAX : (destOffset + bytes);
@@ -1570,8 +1594,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::CopyBufferRegionX(
                                 D3D12_RESOURCE_STATE_COPY_DEST, previous};
                             self->desktop->ResourceBarrier(1u, &toCommon);
                         }
-                        pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(
-                            dstNat, destGpuOffset, destGpuOffset + bytes);
+                        self->MarkBufferCopyWrite(dstNat, destGpuOffset, destGpuOffset + bytes, predicated);
                         translated_gfx_detail::NoteDirectBindlessKnownBufWrite();
                         copy_detail::TryQueueBufferReadback(self, side, dest, dstNat, destOffset, destGpuOffset, bytes);
                         copy_detail::NoteBufGpuSrc();
@@ -1588,9 +1611,8 @@ void STDMETHODCALLTYPE ScarlettCommandList::CopyBufferRegionX(
     TrackedCopyBarrierContext barrierCtx{*self};
     if (bytes > 0ull) {
         using cmdlist_core_detail::HeapTransitionClass;
-        auto* const cache = static_cast<cmdlist_core_detail::CommandListCoreSideState*>(side);
-        const auto dstClass = cmdlist_core_detail::QueryHeapTransitionClassCached(dstNat, cache);
-        const auto srcClass = cmdlist_core_detail::QueryHeapTransitionClassCached(srcNat, cache);
+        const auto dstClass = cmdlist_core_detail::QueryHeapTransitionClassCached(dstNat, side);
+        const auto srcClass = cmdlist_core_detail::QueryHeapTransitionClassCached(srcNat, side);
         if (dstClass == HeapTransitionClass::Upload || srcClass == HeapTransitionClass::Readback) {
             // Upload heaps are GPU copy sources and readback heaps are destinations.
             fail(E_INVALIDARG);
@@ -1614,7 +1636,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::CopyBufferRegionX(
         self->NotifyIndirectClampBarrierOrWrite(dstNat);
         if (bytes > 0ull) {
             const UINT64 markEnd = bytes > UINT64_MAX - destGpuOffset ? UINT64_MAX : destGpuOffset + bytes;
-            pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(dstNat, destGpuOffset, markEnd);
+            self->MarkBufferCopyWrite(dstNat, destGpuOffset, markEnd, predicated);
             translated_gfx_detail::NoteDirectBindlessKnownBufWrite();
             copy_detail::TryQueueBufferReadback(self, side, dest, dstNat, destOffset, destGpuOffset, bytes);
             copy_detail::NoteBufGpuSrc();

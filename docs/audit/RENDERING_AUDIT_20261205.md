@@ -315,7 +315,9 @@ XMem 映射代次 85915 与注册表代次 28080 在四个窗口的观察前后�
 ### 12-06 活跃缓冲区的注册切换
 
 - 扩容回归使用现场 12 MiB 和 8 MiB 的物理重叠形状。额外原生所有者和实际 XMem 映射代次变化分别触发拒绝，旧注册、查询缓存和所有权都保留。成功时，同一次注册事务发布原有两个 token 的新 backing 和逻辑偏移，两个 token 都读到已迁移的 GPU 标记。旧原生对象在退出登记索引后，由清理令牌继续禁止重新登记。 [回读与拒绝验证](../../cache/uma-registry-cutover-20261206/oracle-expand.log) · [注册事务](../../d3d12_xs/core/device/scarlett_resource_registry.cpp)
-- 热切换还需同步代理、描述符和旧录制。普通 Buffer Copy 在录制时就更新全局 GPU 写入区间，而迁移等的是已提交工作的 Fence。未提交的录制可能把仍由 CPU 持有的字节标成 GPU 所有，扩容随后会从旧 GPU backing 复制这些字节。实机接线前需要以已接纳的写入为迁移依据，并处理仍合法的旧录制。 [录制写入登记](../../d3d12_xs/core/d3d12_xs_cmdlist_copy.cpp) · [扩容区间迁移](../../d3d12_xs/memory/scarlett_writable_buffer_initialization.cpp) · [Microsoft 命令列表引用保活](https://learn.microsoft.com/en-us/windows/win32/direct3d12/recording-command-lists-and-bundles#reference-counting)
+- 用真实 XMem 和原生 GPU 回读重现了提前登记写入的问题。旧路径把一条已关闭、从未提交的 Copy 视为 GPU 所有权，在共享缓冲区偏移 `0x751800` 复制了旧 GPU 字节 `0xA5`，覆盖了 CPU 写入的 `0x91`。 [修复前对照](../../cache/uma-admitted-write-ranges-20261206/control-expand.log)
+- 普通 Buffer Copy 的确切写入区间现在随录制段移动，原生队列接纳后才进入迁移快照。热切换还需处理 Shader 写入、带条件的 Copy、CPU 收回区间、代理与描述符重绑定，以及仍合法的旧录制。 [录制写入登记](../../d3d12_xs/core/d3d12_xs_cmdlist_copy.cpp) · [提交与迁移区间](../../d3d12_xs/memory/scarlett_writable_buffer_use.cpp) · [Microsoft 命令列表引用保活](https://learn.microsoft.com/en-us/windows/win32/direct3d12/recording-command-lists-and-bundles#reference-counting)
+- 修复后 `--expand` 的完整 GPU 回读保留了两条实际提交的写入，也保留了未提交 Copy 所覆盖位置的 CPU 数据。`--queue` 验证标题队列接纳的 Copy 会登记写入区间，因物理布局过期被拒的 Copy 不登记区间。 [扩容回读](../../cache/uma-admitted-write-ranges-20261206/oracle-expand.log) · [标题队列回归](../../cache/uma-admitted-write-ranges-20261206/oracle-queue.log)
 
 ## 旧报告整理
 

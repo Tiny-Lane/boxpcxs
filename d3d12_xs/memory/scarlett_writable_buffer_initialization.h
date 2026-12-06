@@ -1,7 +1,7 @@
 #pragma once
 
-#include "../scarlett_gpu_written_tracker.h"
 #include "scarlett_writable_buffer_family.h"
+#include "scarlett_writable_buffer_use.h"
 
 #include <d3d12.h>
 #include <wrl/client.h>
@@ -26,7 +26,7 @@ struct WritableBufferMigrationSource {
 
 struct PreparedWritableBufferReplacement {
     Microsoft::WRL::ComPtr<ID3D12Resource> native;
-    std::vector<GpuWrittenResourceTracker::ByteRange> gpuOwned;
+    std::vector<WritableBufferRange> gpuOwned;
 };
 
 // Reserve the title bindings and native source buffers, and leave sources in

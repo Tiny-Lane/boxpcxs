@@ -323,8 +323,9 @@ struct Recording {
         ID3D12CommandList* const lists[]{list->desktop.Get()};
         std::vector<IUnknown*> retained{allocator.Get(), reinterpret_cast<IUnknown*>(list.get())};
         for (const auto& resource : list->transferResources) retained.push_back(resource.Get());
+        const SubmissionLayoutAdmission admission{.writableBufferWrites = list->writableBufferWrites};
         return queue.submission->ExecuteWithCompletion(1u, lists, std::move(completion), &fence, retained,
-            false, false, nullptr, executed, 0u, {}, layouts);
+            false, false, nullptr, executed, 0u, {}, layouts, admission);
     }
 
     bool Close() { return SUCCEEDED(ScarlettCommandList::Close(list.get())); }
@@ -584,17 +585,21 @@ bool RunQueueDependencyOracle(FamilyFixture& fixture)
     constexpr UINT64 offset = kSharedWordOffset - 4ull;
     constexpr UINT64 staleOffset = offset + 256ull;
     constexpr UINT64 bytes = 24ull;
+    constexpr UINT64 acceptedWrite = 0x2200ull;
+    constexpr UINT64 rejectedWrite = 0x2400ull;
+    const auto marker = std::as_bytes(std::span(kGpuMarker));
     const auto expected = std::span(fixture.expected).subspan(offset, bytes);
     CHECK(std::memcmp(expected.data(), fixture.expected.data() + staleOffset, bytes) != 0);
 
     ComPtr<ID3D12CommandQueue> native;
-    ComPtr<ID3D12Resource> readback;
+    ComPtr<ID3D12Resource> readback, upload;
     ComPtr<ID3D12Fence> fence;
     const D3D12_COMMAND_QUEUE_DESC desc{type, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
     CHECK(SUCCEEDED(fixture.device.CreateCommandQueue(&desc, IID_PPV_ARGS(&native))) &&
           SUCCEEDED(CreateBuffer(fixture.device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
               BufferDesc(bytes), readback)) &&
-          SUCCEEDED(fixture.device.CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))));
+          SUCCEEDED(fixture.device.CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))) &&
+          MakeUpload(fixture.device, marker, upload));
     const std::unique_ptr<ScarlettCommandQueue, decltype(&ScarlettCommandQueue::Release)> queue(
         new ScarlettCommandQueue{GetScarlettCommandQueueVTable(), 0u, 1u, type, native, {}},
         ScarlettCommandQueue::Release);
@@ -609,7 +614,9 @@ bool RunQueueDependencyOracle(FamilyFixture& fixture)
     Recording live, stale;
     CHECK(live.Open(fixture, type) && stale.Open(fixture, type));
     live.Copy(readback.Get(), 0ull, fixture.views[kLeft].Get(), offset, bytes);
+    live.Copy(fixture.views[kLeft].Get(), acceptedWrite, upload.Get(), 0ull, marker.size());
     stale.Copy(readback.Get(), 0ull, fixture.views[kLeft].Get(), staleOffset, bytes);
+    stale.Copy(fixture.views[kLeft].Get(), rejectedWrite, upload.Get(), 0ull, marker.size());
     CHECK(live.Close() && stale.Close());
     void* const liveLists[]{live.list.get()};
     void* const staleLists[]{stale.list.get()};
@@ -630,6 +637,14 @@ bool RunQueueDependencyOracle(FamilyFixture& fixture)
     CHECK(counters.execListsFailedCount.load(std::memory_order_relaxed) == failedBefore + 1ull &&
           counters.execListsLastFailedHr.value.load(std::memory_order_relaxed) ==
               static_cast<UINT32>(HRESULT_FROM_WIN32(ERROR_RETRY)));
+    ID3D12Resource* const source[]{fixture.Parent()};
+    WritableBufferMigrationReservation reservation;
+    std::vector<WritableBufferRange> admitted;
+    CHECK(SUCCEEDED(reservation.Acquire(source)) &&
+          SUCCEEDED(reservation.GetAdmittedWrites(*source[0], admitted)) && admitted.size() == 2u &&
+          admitted[0].begin == acceptedWrite && admitted[0].end == acceptedWrite + marker.size() &&
+          admitted[1].begin == kSharedWordOffset);
+    std::puts("PASS: rejected title submission does not acquire GPU write ownership");
     std::puts("PASS: title queue finds the recorded alias lease and rejects stale work before native execution");
     return true;
 }
@@ -1261,17 +1276,25 @@ bool RunExpansionMigrationOracle(FamilyFixture& fixture)
           SUCCEEDED(secondWriter.submission->WaitExternalFence(gate.fence.Get(), 1ull)));
     constexpr UINT64 markerA = 0x120ull;
     constexpr UINT64 markerB = sourceBytes - 0x100ull;
+    constexpr UINT64 cpuOnlyOffset = 0x1800ull;
     const auto payloadA = std::as_bytes(std::span(kGpuMarker));
     constexpr auto markerWordsB = std::array{0x62748516u, 0x97A83B4Cu, 0xFD1EA273u, 0x625D9A0Bu};
     const auto payloadB = std::as_bytes(std::span(markerWordsB));
+    constexpr auto cpuWords = std::array{0xC26F8991u, 0x1162BBC5u, 0x588DC4CBu, 0x69A211BEu};
+    const auto cpuPayload = std::as_bytes(std::span(cpuWords));
     ComPtr<ID3D12Resource> uploadA, uploadB;
     CHECK(MakeUpload(fixture.device, payloadA, uploadA) && MakeUpload(fixture.device, payloadB, uploadB));
-    Recording writerA, writerB;
+    Recording writerA, writerB, unsubmitted;
     CHECK(writerA.Open(fixture, D3D12_COMMAND_LIST_TYPE_DIRECT) &&
-          writerB.Open(fixture, D3D12_COMMAND_LIST_TYPE_COPY));
+          writerB.Open(fixture, D3D12_COMMAND_LIST_TYPE_COPY) &&
+          unsubmitted.Open(fixture, D3D12_COMMAND_LIST_TYPE_COPY));
     writerA.Copy(oldBacking, markerA, uploadA.Get(), 0ull, payloadA.size());
     writerB.Copy(oldBacking, markerB, uploadB.Get(), 0ull, payloadB.size());
-    CHECK(writerA.Close() && writerB.Close());
+    // Initial upload has already snapshotted the CPU bytes. A closed list
+    // which never reaches the queue cannot take ownership of the later write.
+    std::memcpy(fixture.physical.Data(kBridge) + cpuOnlyOffset, cpuPayload.data(), cpuPayload.size());
+    unsubmitted.Copy(oldBacking, cpuOnlyOffset, uploadA.Get(), 0ull, payloadA.size());
+    CHECK(writerA.Close() && writerB.Close() && unsubmitted.Close());
     UINT64 directValue = 0ull, copyValue = 0ull;
     CHECK(SUCCEEDED(writerA.Submit(direct, {}, directValue)));
     const auto directFence = direct.submission->ReferenceCompletionFence();
@@ -1308,12 +1331,7 @@ bool RunExpansionMigrationOracle(FamilyFixture& fixture)
     const HRESULT signal = gate.fence->Signal(1ull);
     migrate.join();
     CHECK(waited && SUCCEEDED(uploaded) && SUCCEEDED(signal) && migrationHr == S_OK);
-    CHECK(prepared.native && prepared.native.Get() != oldBacking && prepared.native->GetDesc().Width == expandedBytes &&
-          prepared.gpuOwned.size() == 2u &&
-          prepared.gpuOwned[0].begin == sourceOrigin + markerA &&
-          prepared.gpuOwned[0].end == sourceOrigin + markerA + payloadA.size() &&
-          prepared.gpuOwned[1].begin == sourceOrigin + markerB &&
-          prepared.gpuOwned[1].end == sourceOrigin + markerB + payloadB.size());
+    CHECK(prepared.native && prepared.native.Get() != oldBacking && prepared.native->GetDesc().Width == expandedBytes);
     CHECK(ScarlettResource::UnwrapIfMaterialized(source.Get()) == oldBacking &&
           !ScarlettResource::UnwrapIfMaterialized(peer.Get()));
     CHECK(CheckExpansionPublication(fixture, migrationQueue, plan, migrationSource,
@@ -1326,6 +1344,7 @@ bool RunExpansionMigrationOracle(FamilyFixture& fixture)
     std::fill_n(expected.begin(), peerBytes, std::byte{0xA5});
     std::memcpy(expected.data() + sourceOrigin + markerA, payloadA.data(), payloadA.size());
     std::memcpy(expected.data() + sourceOrigin + markerB, payloadB.data(), payloadB.size());
+    std::memcpy(expected.data() + sourceOrigin + cpuOnlyOffset, cpuPayload.data(), cpuPayload.size());
     ComPtr<ID3D12Resource> readback;
     CHECK(SUCCEEDED(CreateBuffer(fixture.device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
         BufferDesc(expandedBytes), readback)));
@@ -1335,6 +1354,11 @@ bool RunExpansionMigrationOracle(FamilyFixture& fixture)
     UINT64 readValue = 0ull;
     CHECK(reader.Close() && SUCCEEDED(reader.Submit(migrationQueue, {}, readValue)) &&
           SUCCEEDED(migrationQueue.submission->Wait(readValue)) && CheckReadback(*readback.Get(), expected));
+    CHECK(prepared.gpuOwned.size() == 2u &&
+          prepared.gpuOwned[0].begin == sourceOrigin + markerA &&
+          prepared.gpuOwned[0].end == sourceOrigin + markerA + payloadA.size() &&
+          prepared.gpuOwned[1].begin == sourceOrigin + markerB &&
+          prepared.gpuOwned[1].end == sourceOrigin + markerB + payloadB.size());
     std::puts("PASS: expanded title alias replacement preserves both GPU writers and CPU-owned gaps");
 
     // The overlapping byte range now has an independent GPU producer on

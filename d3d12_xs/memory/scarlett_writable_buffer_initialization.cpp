@@ -1,6 +1,6 @@
 #include "scarlett_writable_buffer_initialization.h"
-#include "scarlett_writable_buffer_use.h"
 #include "../scarlett_command_submission.h"
+#include "../scarlett_gpu_written_tracker.h"
 #include "../uma_upload/uma_upload_recorder.h"
 
 #include <algorithm>
@@ -100,6 +100,7 @@ struct MigrationCopy {
 
 HRESULT AppendOwnedCopies(const WritableBufferFamilyMember& member,
     const ScarlettResourceAddressRegistry::ResolvedEntry& source,
+    const WritableBufferMigrationReservation& reservation,
     std::vector<MigrationCopy>& copies)
 {
     const UINT64 logicalBytes = member.binding.scarlettDesc.Width;
@@ -117,14 +118,11 @@ HRESULT AppendOwnedCopies(const WritableBufferFamilyMember& member,
         FAILED(native->GetHeapProperties(&heap, nullptr)) || heap.Type != D3D12_HEAP_TYPE_DEFAULT)
         return DXGI_ERROR_UNSUPPORTED;
 
-    std::vector<GpuWrittenResourceTracker::ByteRange> owned;
-    bool whole = false;
-    const HRESULT hr = GpuWrittenResourceTracker::Instance().GetRangeSnapshot(native, owned, whole);
+    if (GpuWrittenResourceTracker::Instance().HasUnprovenMigrationOwnership(native))
+        return DXGI_ERROR_UNSUPPORTED;
+    std::vector<WritableBufferRange> owned;
+    const HRESULT hr = reservation.GetAdmittedWrites(*native, owned);
     if (FAILED(hr)) return hr;
-    if (whole) {
-        copies.push_back({native, source.nativeBaseOffset, member.nativeOrigin, logicalBytes});
-        return S_OK;
-    }
     const UINT64 end = source.nativeBaseOffset + logicalBytes;
     for (const auto& range : owned) {
         const UINT64 first = (std::max)(range.begin, source.nativeBaseOffset);
@@ -306,7 +304,7 @@ try
         if (!native || !reservation.Covers(*native)) return E_INVALIDARG;
         keepAlive.push_back(native);
         writeEpochs.push_back(tracker.ShardWriteEpoch(native));
-        hr = AppendOwnedCopies(member, source->binding, gpuCopies);
+        hr = AppendOwnedCopies(member, source->binding, reservation, gpuCopies);
         if (FAILED(hr)) return hr;
     }
     hr = MergeOwnedCopies(gpuCopies);
@@ -345,7 +343,9 @@ try
 
     const auto ownersUnchanged = [&] {
         for (size_t i = 0u; i < writeEpochs.size(); ++i) {
-            if (tracker.ShardWriteEpoch(static_cast<ID3D12Resource*>(keepAlive[i])) != writeEpochs[i]) return false;
+            auto* const native = static_cast<ID3D12Resource*>(keepAlive[i]);
+            if (tracker.ShardWriteEpoch(native) != writeEpochs[i] ||
+                tracker.HasUnprovenMigrationOwnership(native)) return false;
         }
         return true;
     };

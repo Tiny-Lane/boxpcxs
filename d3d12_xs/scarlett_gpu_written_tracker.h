@@ -225,6 +225,24 @@ public:
         RecordWrite(native, begin, end);
     }
 
+    // Preserve the recorder's immediate hazards. Migration takes ownership
+    // from the matching native submission, which may never be enqueued.
+    void MarkRecordedWrite(ID3D12Resource* native, UINT64 begin, UINT64 end) noexcept
+    {
+        if (native && begin < end) RecordWrite(native, begin, end, true);
+    }
+
+    [[nodiscard]] bool HasUnprovenMigrationOwnership(const ID3D12Resource* native) const noexcept
+    {
+        const auto& shard = ShardFor(native);
+        AcquireSRWLockShared(&shard.lock);
+        const auto found = shard.entries.find(native);
+        const bool unproven = found != shard.entries.end() &&
+            found->second.migrationOwnershipUnproven.load(std::memory_order_relaxed);
+        ReleaseSRWLockShared(&shard.lock);
+        return unproven;
+    }
+
     // Content changed, but no additional byte range became GPU-owned.
     void AdvanceWriteEpoch(ID3D12Resource* native) noexcept
     {
@@ -574,7 +592,7 @@ private:
         return !outRoRanges.empty();
     }
 
-    void RecordWrite(ID3D12Resource* native, UINT64 begin, UINT64 end) noexcept
+    void RecordWrite(ID3D12Resource* native, UINT64 begin, UINT64 end, bool hasRecording = false) noexcept
     {
         Shard& shard = ShardFor(native);
         UINT64 knownBase = 0ull;
@@ -597,6 +615,8 @@ private:
                     IsRangeContainedLocked(e, begin, end) ||
                     (e.gpuRoChecked && IsClippedRangeAlreadyCoveredLocked(e, begin, end));
                 if (alreadyCovered) {
+                    if (begin < end && !hasRecording)
+                        e.migrationOwnershipUnproven.store(true, std::memory_order_relaxed);
                     AdvanceEntryWriteEpochLocked(e);
                     ReleaseSRWLockShared(&shard.lock);
                     return;
@@ -688,6 +708,8 @@ private:
                     retryWithProbe = true;
                 }
                 if (!retryWithProbe) {
+                    if (begin < end && !hasRecording)
+                        entry.migrationOwnershipUnproven.store(true, std::memory_order_relaxed);
                     AdvanceEntryWriteEpochLocked(entry);
                     const bool rangesChanged = AddClippedRangesLocked(entry, begin, end);
                     if (rangesChanged) {
@@ -763,6 +785,9 @@ public:
                 cleared = SubtractRangeLocked(entry, begin, end);
             }
             if (cleared) {
+                // CPU reclamation can supersede an earlier admitted write.
+                // Keep migration gated until reclamation uses the same ordering.
+                entry.migrationOwnershipUnproven.store(true, std::memory_order_relaxed);
                 cpuReclaimEpoch_.fetch_add(1ull, std::memory_order_release);
                 shard.writeEpoch.fetch_add(1ull, std::memory_order_release);
             }
@@ -1066,6 +1091,7 @@ private:
         bool forgotten = false;
         bool gpuRoChecked = false;
         bool hasGpuRoSubranges = false;
+        std::atomic<bool> migrationOwnershipUnproven{false};
     };
 
 #ifdef _MSC_VER
