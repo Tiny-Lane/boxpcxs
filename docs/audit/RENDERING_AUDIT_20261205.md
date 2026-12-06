@@ -533,6 +533,30 @@ BoxPCXS `00a79f3`、ViceBox `620394e`，13 个存档文件均经哈希核对。X
 
 第 84 帧档案中的场景 80 录制 `0x822d9157c0/91/op5` 在 PresentX 9411 收集原生 R32_UINT slot0，完整地址为 `0x80a6404c60+[0x5b9ad00,0x5b9b4a0)`，title VA `0x306bad00`。该 Pack 于 PresentX 9412、token 18820、Compute fence 250 提交。GPU 实读的 488 个字全部与刷新前 CPU 采样不同，476 个字与有序的已采上传副本相同。lane 0 在 CPU 文件为 `0x40000000`，GPU 为 `0`。归档里仅两条覆盖 slot0 的 UMA copy（序号 945194、982297），都早于 Pack 录制。随后七条同页上传从 `0x5b9b4b0` 开始，距 slot0 末尾 16 字节，包含该 Pack 录制后、提交前的一次上传。仍需确认本次布置下 slot0 区间被排除的条件。另一个录制的 11 个字也全异于 CPU，缺少已验证覆盖的上传副本。第 91、95 帧其余可比较样本全部一致。整帧绘制链仍未验收，CPU 与 GPU 的输入差异还未关联到缺失墙地的对象。 [第 84 帧 CPU 与 GPU 记录](../../../vicebox/runner/build/p0-pack-source-native/capture/capture_f0084.txt#L537) · [第 84 帧逐字比较](../../../vicebox/runner/build/p0-pack-source-native/capture-verify-f0084.json) · [第 95 帧逐字比较](../../../vicebox/runner/build/p0-pack-source-native/capture-verify-f0095.json)
 
+### 12-06 larp 对照与两项硬件回归
+
+本地 larp 的 host GPU 使用桌面 D3D12。它把稳定视图分别放入单槽，表中保存槽索引，并在所有可能引用旧槽的命令列表完成后回收。它自己的连续保底分配仍可能因没有连续区间而失败。BoxPCXS 的当前 PCSH 采用 `base + relative`，RAW twin 及辅助索引与主表对应。改用独立槽索引需要新的 Shader Pack ABI。此次采用现有 ABI 修复同一内容的并发重复发布。 [larp 视图暂存](../../../参考/larp/crates/larp-gpu/src/descriptor/stage.rs#L35) · [larp 连续分配](../../../参考/larp/crates/larp-gpu/src/descriptor/host.rs#L913) · [PCSH 表索引](../../d3d12_xs/translated/translated_root_indexed_views.h)
+
+`6d65c24` 在发布分片内比较完整逐槽键、代次、辅助缓冲和 PendingRaw 发布证明后，合并并发生成的相同镜像租约。未被录制引用的重复区间解锁后归还。真实 GPU 专项在同一 511 槽测试池强制并发预留 164 槽，旧实现保留两个重复租约，总空闲 175、最大连续 111，下一份不同的 164 槽表申请返回 `0x8007000E`。修复后申请通过，新旧主描述符与 RAW twin 的 GPU 回读正确。此次解决了确定复现的并发重复宽表碎片，真实游戏所有宽表申请的改善仍需匹配压力。 [并发发布代码](../../d3d12_xs/descriptors/descriptor_tables.cpp#L2396) · [合入回归](../../cache/p0-scene-20261206/uma-descriptor-integrated.log)
+
+`9bebeb2` 修复投影缓冲的 SectionOrNoWw 页哈希把部分上传当成完整覆盖的问题。旧版在显式清除被扣除字的 GPU 所有权后，CPU 页未变化，下一次刷新不提交副本，真实 GPU 仍读到 `0x5A26CAFE`，预期 `0xBAADC0DE`。新版在已有页哈希中纳入本页上传时的保护区间，保留同区间重复刷新时的哈希命中。硬件回归逐个释放同页两个 GPU 字，确认首先恢复被释放的 CPU 值，并保留相邻的 GPU 字，最后恢复 CPU 的零值。哈希仅在对应追加操作完成后提交。 [旧版 GPU 失败](../../cache/p0-scene-20261206/uma-protected-hash-before.log) · [新版 GPU 回归](../../cache/p0-scene-20261206/uma-protected-hash-final.log)
+
+larp 在明确的标题写入完成通知处抓取地址和字节并排序上传。其 `view_finished` 处理的是写入最高字节 `0xff` 的 LOD 列表，f84 Pack 输入的高位编码与之不同。工作区标题二进制的另一条路径在 RVA `0x4e4b690` 按 `(bucket << 29) | index` 向 `ctx+0x68` 指向的列表写入 DWORD，随后 `0x38fd58` 或 `0x35b7858` 调用 `0x4e4b670`，用 `RCX=[ctx+0x68]` 和 `RDX=4*[ctx+0x14]` 执行 CPU 缓存写回。接着同一指针按 `R32_UINT` 绑定，描述符长度从 `ctx+0x70` 独立读取。该路径与现场的索引编码、绑定布局和派发形状相符；实际调用和 shader 身份的对应仍需运行时观察。未来采用明确写入通知时，通知必须与对应消费列表关联，按字节覆盖被证明的 CPU 数据，并保持先录制的 GPU 工作所见版本。 [larp CPU 写入通知](../../../参考/larp/crates/larp-gpu/src/heapfeed.rs#L1) · [larp LOD 完成钩子](../../../参考/larp/apps/larp/src/heap_events.rs#L1259)
+
+对 f84 原始二进制重新分组可见，GPU 的 488 个 slot0 字正好构成 122 条 `(X,1,1,0)`，其 Y、Z、第四字均与旧上传相同，12 处差异全部出现在 X。该样本在同一原生资源上读到了上一次间接记录的布局。实机线程的前五条原始 shader 已按容器哈希对齐为 ClearCulledMeshletOffsets、InitBatchCullDispatchArgs、Tree_BatchCull、Prop_BatchCull 和 Prop_BatchNoCull。新增探针将记录这些命令的候选写入区间以及 Pack slot0 刷新前的实际 GPU 所有权区间。 [Pack 输入快照](../../../vicebox/runner/build/p0-pack-source-native/capture/capture_f0084.txt#L537) · [所有权采样](../../d3d12_xs/translated/terrain_pack_source_capture.h)
+
+### 12-06 合入版实机与 Nsight 对照
+
+`p0-larp-crosscheck` 使用 `6d65c24`、ViceBox `620394e` 对应 Shader Pack、相同存档和 131,072 槽，按 345 秒时限退出，无崩溃、设备移除或录制失败。共 212 个 3D 帧，749,425 次原生 Compute、552,306 次间接 Mesh。资源 OOM、Compute/Graphics/Indirect Skip 和压力回收均为零。完整池轨迹有 2,747,736 条事件，峰值占用 98,339 槽，最拥挤时仍有 24,998 个连续空槽。旧版同容量首条失败请求 164 槽，当时空闲 5,891、最大连续区间 158。新版经过旧版首个非零 OOM 样本的相近 Compute 和间接 Mesh 工作量，Raw 解码量少 6.29%，输入阶段和探针设置有差异。并发宽表复现回归和实机轨迹分别确认去重行为和本次运行的分配结果。 [新运行报告](../../../vicebox/runner/build/p0-larp-crosscheck/playtest_report.json) · [新池轨迹](../../../vicebox/runner/build/p0-larp-crosscheck/descriptor-pool-trace.bin) · [旧首错](../../../vicebox/runner/build/p0-srv-fixed/telemetry.txt.descriptors.txt)
+
+第 84、91、95 帧分别完成最终 Present、四组 GBuffer 和五组绘制前 DSV，严格的全链验收三帧均未通过。12 份存在差异的 `PackInstances` slot0 共比较 6,329 个 DWORD。全部 5,701 个 CPU/GPU 不同的字落在上传前稳定的 GPU 所有权区间，区间外差异为零。具有有序上传样本的 2,997 个字中，2,963 个仍与该上传副本一致。页级保护路径对全覆盖直接跳过、对部分覆盖扣除 GPU 区间，解释了被保护字为何未用 CPU 快照更新。候选 cull UAV 声明范围覆盖目标区间，现有档案只能证明声明范围，缺失墙地的实例身份和实际覆盖写点仍待关联。 `9bebeb2` 的页哈希回归通过，现场这批地址的 GPU 所有权尚未交还。 [所有权逐字证据](../../../vicebox/runner/build/p0-larp-crosscheck/pack-protection-evidence.jsonl) · [整帧验收](../../../vicebox/runner/build/p0-larp-crosscheck/capture-verification.json) · [上传保护源码](../../d3d12_xs/core/uma/uma_buffer_refresh.cpp#L2883)
+
+固定墙框机位 217.127–345.932 秒，DXGI Local Usage 增长 1,472.3 MiB，Private Commit 增长 2,279.1 MiB，四类原生 HWRT live 合计减少 1.25 MiB。全程 Private Commit 峰值 20,664.3 MiB，Local Usage 峰值 8,161.5 MiB。分段的每帧原生 Compute 分别为 4,130 和 4,127，平均 Present 间隔由 1,164 增至 2,982 ms，进程 CPU 每帧从 7.92 增至 9.60 核秒。Compute 录制 QPC 平均每次由 324.8 降到 301.5 μs。全窗口中有界 UAV 回读准备与收尾累计 38.8 秒，Alias 规划累计 42.7 秒，实际 Alias Copy 增量为零。新增 `indirect_memory` 跟踪 DEFAULT 参数/预算以及 UPLOAD 批次表在最后一个 COM 引用释放前的原生分配量，为后续拆分增长来源提供计数。 [同机位时间线](../../../vicebox/runner/build/p0-larp-crosscheck/telemetry_timeline.jsonl#L87) · [进程与系统守护](../../../vicebox/runner/build/p0-larp-crosscheck/host-resource-guard.jsonl) · [间接内存生命周期](../../d3d12_xs/memory/scarlett_native_allocation_telemetry.h)
+
+ViceBox 的两处 CLWB 探针已经编译，保留原写回路径。启用后记录同一线程的写回地址、字节长度、视图长度和快照摘要，BoxPCXS 的被采样 R32_UINT 消费记录带有同一 QPC 和线程字段。Python 验证器选取该线程在该地址最近的先行写回，核对完整视图摘要和写回覆盖。与 GPU 实读和前后深度的整帧关联仍须实机复测。 [写回探针](../../../vicebox/title_hooks/vicebox_pack_clwb.cpp) · [写回验证器](../../tools/verify_pack_writeback.py) · [合入模块回归](../../cache/p0-scene-20261206/pack-title-memory-integrated.log)
+
+Nsight Graphics 2026.4.1 已在 RTX 4070 Laptop GPU 上完成独立 256×144 D3D12 对照的单帧抓取与一次回放。捕获中保存的 36,864 个像素全为 RGBA (64,127,191,255)，回放退出为 0 并正常释放 11 个对象。Python 启动适配器也完成独立对照抓帧。游戏抓帧输出和临时目录位于 F 盘，启动仍由原实机资源守护负责。复测前 C 盘低于现有守护停机线，游戏的 Nsight 捕获和同帧图像/深度比对仍待执行。 [对照捕获](../../cache/p0-scene-20261206/nsight-d3d12-smoke/control.ngfx-capture) · [回放日志](../../cache/p0-scene-20261206/nsight-d3d12-smoke/replay.log) · [启动适配器](../../../boxpcxs-runner/diag/nsight_capture.py)
+
 ## 旧报告整理
 
 - 两份启动 A/B 的 PSO 副本与保留种子逐文件 SHA-256 一致，共移除 1,042,257,716 字节。两轮的输入哈希、时序和缓存验证日志均已保存。 [逐文件核对](../../cache/p0-scene-20261206/startup-duplicate-libraries.json)

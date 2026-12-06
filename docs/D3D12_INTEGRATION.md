@@ -701,6 +701,13 @@ Targeted coverage in `d3d12_xs_binding_uma_coherency_test.exe` includes `--root-
   128 MiB. A staging-limit record reports the first gap of each kind. Use the
   archive to confirm the copy-to-Pack order before comparing bytes. The
   staging window can include uploads earlier than the sync archive opens.
+  With ViceBox's `PC_COMPAT_VICEBOX_PACK_CLWB_TRACE=1`, the selected CPU-source
+  events also report the QPC timestamp and recording thread. Use
+  `python tools/verify_pack_writeback.py <capture-dir> <scene> ...` to find
+  the immediately preceding title writeback for each sampled address on that
+  thread. It verifies the writer's payload hash and writeback length against the
+  full view. Then use `python tools/join_pack_protection.py <run-dir> <scene> ...`
+  to compare the ownership ranges against the CPU/GPU data from the raw capture.
   Run `tools/verify_scene_capture.ts` for each requested scene and attach
   its JSON result beside the raw files. A short write, a missing or capped
   archive, an incomplete draw, or ambiguous producer provenance produces

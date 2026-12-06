@@ -154,6 +154,10 @@ inline void CaptureCpu(UINT target, ScarlettCaptureFrame frame, ID3D12GraphicsCo
     static std::array<std::atomic<UINT>, capture_frames::kMaxTargets> counters{};
     if (!Reserve(target, counters, kCpuSamplesPerTarget)) return;
 
+    // Join this recording to the earlier title writeback on the same thread.
+    LARGE_INTEGER sampleTime{};
+    QueryPerformanceCounter(&sampleTime);
+    const DWORD threadId = GetCurrentThreadId();
     auto state = "unresolved-binding";
     const auto* view = lease && lease->BaseIndex() == tableIndex ? lease->PublishedTypedSrvZero() : nullptr;
     terrain_pack_capture::View resolved{};
@@ -200,11 +204,12 @@ inline void CaptureCpu(UINT target, ScarlettCaptureFrame frame, ID3D12GraphicsCo
     }
     present_capture_detail::WriteCaptureEvent(ScarlettGbufferCapture::OutputDir(), target,
         "terrain-pack-cpu-source list=%p recording=%llu op=%llu recorded-scene=%u recorded-present=%llu "
-        "phase=before-table-refresh heap-index=%u resource=%p begin=0x%llx end=0x%llx format=%u "
+        "phase=before-table-refresh qpc=%llu tid=%lu heap-index=%u resource=%p begin=0x%llx end=0x%llx format=%u "
         "title=0x%llx title-base=0x%llx native-base=0x%llx token=0x%llx cpu-alias=0x%llx "
         "projection=%s staging=%s staging-mode=%s staging-binding=0x%llx staging-begin=0x%llx staging-end=0x%llx "
         "view-bytes=%llu bytes=%llu state=%s file=%ls",
-        static_cast<void*>(&list), generation, op, frame.scene, frame.present, tableIndex,
+        static_cast<void*>(&list), generation, op, frame.scene, frame.present,
+        static_cast<UINT64>(sampleTime.QuadPart), threadId, tableIndex,
         static_cast<void*>(resolved.resource.Get()), resolved.begin, resolved.end, static_cast<UINT>(resolved.format),
         title, span.baseAddress, span.nativeBaseOffset, span.token, cpu, origin, staging,
         stagingConfig.Mode(), stagingConfig.binding, stagingConfig.begin, stagingConfig.end, viewBytes, copiedBytes,
