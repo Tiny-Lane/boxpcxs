@@ -3481,13 +3481,16 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
             return heap->deferredTexPendingBits_ != nullptr && w < heap->deferredTexPendingWordCount_ &&
                 (heap->deferredTexPendingBits_[w].load(std::memory_order_acquire) & (uint64_t{1} << (slot & 63u))) != 0ull;
         };
+        const auto isPublishedDeferredPlaceholder = [&](UINT slot, uint64_t sig, uint64_t published) noexcept {
+            return sig != 0ull && published == ComputeDeferredPlaceholderTokenSig(sig) && isDeferredTexPending(slot);
+        };
         const auto requeueDeferredIfSkipped =
             [&](UINT slot, const CpuMirrorToken& tok, uint64_t sig, bool usedAllowDeferredTex) noexcept {
-            if (isDeferredTexPending(slot)) return true;
-            if (usedAllowDeferredTex || sig == 0ull) return false;
             auto* const curSigs = heap->lastSyncedTokenSigPtr_.load(std::memory_order_acquire);
             const uint64_t afterSig = (curSigs && slot < heap->lastSyncedTokenSigCount_)
                 ? curSigs[slot].load(std::memory_order_acquire) : 0ull;
+            if (isPublishedDeferredPlaceholder(slot, sig, afterSig)) return true;
+            if (usedAllowDeferredTex || sig == 0ull) return false;
             if (!IsTokenSigMatched(tok, sig, afterSig) && afterSig != ComputeFailedTokenSig(sig) &&
                 afterSig != ComputeEvictedTokenSig(sig)) {
                 return heap->EnqueueVaRebindDirtySlot(slot);
@@ -3704,8 +3707,7 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                             return IsTokenSigMatched(tok, sig, published) ||
                                 (sig != 0ull && (published == ComputeEvictedTokenSig(sig) ||
                                                  published == ComputeFailedTokenSig(sig))) ||
-                                (sig != 0ull && published == 0ull && IsPendingRawToken(tok) &&
-                                 isDeferredTexPending(slot));
+                                isPublishedDeferredPlaceholder(slot, sig, published);
                         };
                         const bool hasSig = sigs && slot < sigCount;
                         if (tokenHandled(hasSig ? sigs[slot].load(std::memory_order_acquire) : 0ull)) continue;
@@ -4038,7 +4040,7 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                 // queued in deferredTexPendingBits_ are upgraded in O(pending) by
                 // DrainDeferredTexPendingLocked; skip here so rollingHashes stay intact
                 // and cold 64 KiB blocks arm PAGE_READONLY cleanly.
-                if (sig != 0ull && prevSig == 0ull && IsPendingRawToken(tok) && isDeferredTexPending(slot)) {
+                if (isPublishedDeferredPlaceholder(slot, sig, prevSig)) {
                     return true;
                 }
                 if (sig != 0ull && prevSig == ComputeFailedTokenSig(sig)) {

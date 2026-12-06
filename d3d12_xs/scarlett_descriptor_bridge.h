@@ -3280,6 +3280,18 @@ private:
         return e;
     }
 
+    static constexpr uint64_t ComputeDeferredPlaceholderTokenSig(uint64_t sig) noexcept
+    {
+        if (sig == 0ull) return 0ull;
+        uint64_t placeholder = sig ^ 0x94D049BB133111EBull;
+        const uint64_t failed = ComputeFailedTokenSig(sig);
+        const uint64_t evicted = ComputeEvictedTokenSig(sig);
+        while (placeholder == 0ull || placeholder == sig || placeholder == failed || placeholder == evicted) {
+            ++placeholder;
+        }
+        return placeholder;
+    }
+
     static constexpr uint64_t kCbvBaseSigMask = (uint64_t{1} << 40u) - 1ull;
 
 public:
@@ -5006,6 +5018,7 @@ private:
     static void AttachRawTwinShadowLocked(Heap& heap, UINT slot, UavShadowEntry rawTwinShadow) noexcept;
     static void PublishPendingMirrorSigLocked(Heap& heap, UINT slot, uint64_t sig,
                                                bool committed) noexcept;
+    static void QueuePublishedDeferredPlaceholderLocked(Heap& heap, UINT slot, uint64_t sig) noexcept;
     void WriteDeferredSrvToSlotLocked(Heap& heap, UINT slot, ID3D12Resource* resource,
                                        const D3D12_SHADER_RESOURCE_VIEW_DESC& desc) const noexcept;
     std::shared_ptr<const NativeView> InstallResolvedSlotViewLocked(

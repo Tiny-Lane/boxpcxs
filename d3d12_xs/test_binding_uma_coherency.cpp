@@ -8630,6 +8630,236 @@ static int TestMirroredHeapWriteWatchRecovery()
     return 0;
 }
 
+struct DeferredMirrorTestDecoder {
+    using Bridge = pc_compat::ScarlettDescriptorBridge;
+    ID3D12Resource* buffer = nullptr;
+    UINT deferredProbes = 0u;
+
+    void Attach(Bridge& bridge) noexcept
+    {
+        bridge.SetPendingRawMaterializeCallback(
+            [](void* context, const Bridge::PendingRawWriteRequest& req, bool,
+               Bridge::PendingRawMaterializeResult& out) noexcept {
+                auto& decoder = *static_cast<DeferredMirrorTestDecoder*>(context);
+                D3D12_RESOURCE_DESC resource{};
+                D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+                if (req.isUav || req.resLen != sizeof(resource) || req.viewLen != sizeof(srv)) return false;
+                std::memcpy(&resource, req.resBytes, sizeof(resource));
+                std::memcpy(&srv, req.viewBytes, sizeof(srv));
+                if (srv.ViewDimension == D3D12_SRV_DIMENSION_BUFFER && decoder.buffer) {
+                    out.resource = decoder.buffer;
+                    out.resourceIsNativeUnwrapped = true;
+                    out.srvDesc = srv;
+                } else if (srv.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D) {
+                    out.isDeferredUmaTex = true;
+                    auto& tex = out.deferredUmaTex;
+                    tex.titleAddr = reinterpret_cast<UINT64>(context);
+                    tex.backingBytes = 65536ull;
+                    tex.scarlettDesc = resource;
+                    tex.createFmt = tex.viewFmt = srv.Format;
+                    tex.expectedDim = resource.Dimension;
+                    tex.viewDim = srv.ViewDimension;
+                    tex.width = static_cast<UINT>(resource.Width);
+                    tex.height = resource.Height;
+                } else {
+                    return false;
+                }
+                out.ok = true;
+                return true;
+            }, this);
+        bridge.SetDeferredUmaTexMaterializeCallback(
+            [](void* context, const Bridge::DeferredUmaTexMirrorDesc&, bool,
+               Microsoft::WRL::ComPtr<ID3D12Resource>&, D3D12_SHADER_RESOURCE_VIEW_DESC&) noexcept {
+                ++static_cast<DeferredMirrorTestDecoder*>(context)->deferredProbes;
+                return S_FALSE; // The texture remains unavailable until streaming completes.
+            }, this);
+    }
+
+    static HRESULT StageTexture(Bridge& bridge, SIZE_T slot) noexcept
+    {
+        const D3D12_RESOURCE_DESC resource{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0u, 64u, 64u, 1u, 1u,
+            DXGI_FORMAT_R8G8B8A8_UNORM, {1u, 0u}, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_NONE};
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+        srv.Format = resource.Format;
+        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv.Texture2D.MipLevels = 1u;
+        return bridge.StagePendingRawWrite(slot, false, &resource, static_cast<uint8_t>(sizeof(resource)),
+            &srv, static_cast<uint8_t>(sizeof(srv)));
+    }
+
+    static BOOL WINAPI HasWatch(LPCVOID base, SIZE_T bytes) noexcept
+    {
+        ULONG_PTR count = 1u;
+        PVOID page = nullptr;
+        DWORD granularity = 0u;
+        return GetWriteWatch(0u, const_cast<PVOID>(base), (std::min)(bytes, SIZE_T{4096u}),
+                             &page, &count, &granularity) == 0u;
+    }
+
+    static BOOL WINAPI QueryWatch(PVOID base, SIZE_T bytes, PVOID* pages, ULONG_PTR* count,
+                                  LPDWORD granularity, BOOL reset) noexcept
+    {
+        return GetWriteWatch(reset ? WRITE_WATCH_FLAG_RESET : 0u, base, bytes, pages, count, granularity) == 0u;
+    }
+};
+
+static int TestDeferredMirrorRawReplacement()
+{
+    using Microsoft::WRL::ComPtr;
+    using Bridge = pc_compat::ScarlettDescriptorBridge;
+    using pc_compat::translated_detail::CreateDefaultBuffer;
+    using pc_compat::translated_detail::MakeTransitionBarrier;
+
+    ComPtr<ID3D12Device> device;
+    if (!CreateOracleD3D12Device(device)) return 2;
+    constexpr UINT bufferBytes = 32u;
+    const auto createBuffer = [&](D3D12_HEAP_TYPE type, D3D12_RESOURCE_STATES state, ComPtr<ID3D12Resource>& out) {
+        const D3D12_HEAP_PROPERTIES props{type, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0u, bufferBytes, 1u, 1u, 1u,
+            DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+        return SUCCEEDED(device->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr,
+            IID_PPV_ARGS(&out)));
+    };
+    ComPtr<ID3D12Resource> source, output, readback;
+    if (!createBuffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, source) ||
+        !createBuffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, readback) ||
+        FAILED(CreateDefaultBuffer(device.Get(), bufferBytes, true, output))) return 2;
+    constexpr UINT32 pattern = 0xA74CF2D5u;
+    void* mapped = nullptr;
+    const D3D12_RANGE noRead{}, dataWritten{0u, sizeof(pattern)};
+    if (FAILED(source->Map(0u, &noRead, &mapped)) || !mapped) return 2;
+    std::memcpy(mapped, &pattern, sizeof(pattern));
+    source->Unmap(0u, &dataWritten);
+
+    auto freeMemory = [](void* p) noexcept { if (p) VirtualFree(p, 0u, MEM_RELEASE); };
+    constexpr UINT mirrorBytes = 4096u;
+    std::unique_ptr<void, decltype(freeMemory)> memory(
+        VirtualAlloc(nullptr, mirrorBytes, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE), freeMemory);
+    if (!memory) return 2;
+    const UINT increment = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    if (increment != sizeof(Bridge::CpuMirrorToken)) return 2;
+    auto* const tokens = static_cast<Bridge::CpuMirrorToken*>(memory.get());
+    const SIZE_T base = reinterpret_cast<SIZE_T>(tokens);
+    DeferredMirrorTestDecoder decoder{source.Get()};
+    Bridge bridge(device.Get());
+    bridge.SetCpuCopyMirrorEnabled(true);
+    decoder.Attach(bridge);
+    Bridge::HeapOptions opts{};
+    opts.xboxCpu = opts.xboxGpu = {base, increment};
+    opts.mirrorXboxCpu = true;
+    const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, mirrorBytes / increment,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+    std::unique_ptr<Bridge::Heap> heap;
+    if (FAILED(bridge.CreateHeap(heapDesc, opts, heap)) || !heap || heap->DirectVisibleCount() < 2u ||
+        FAILED(decoder.StageTexture(bridge, base)) || FAILED(decoder.StageTexture(bridge, base + increment))) return 2;
+    const auto sync = [&](bool watch) {
+        return bridge.SyncPlacedMirroredHeaps(watch ? &DeferredMirrorTestDecoder::QueryWatch : nullptr,
+            watch ? &DeferredMirrorTestDecoder::HasWatch : nullptr, heapDesc.NumDescriptors,
+            /*allowDeferredUmaTex=*/false);
+    };
+    const Bridge::CpuMirrorToken repeatedTexture = tokens[0];
+    (void)sync(true);
+    const UINT initialProbes = decoder.deferredProbes;
+    // Recopy the existing token through a real watched store before testing
+    // replacement, so the same-token path cannot pass by seeing a clean page.
+    std::memcpy(&tokens[0], &repeatedTexture, sizeof(repeatedTexture));
+    PVOID dirtyPage = nullptr;
+    ULONG_PTR dirtyCount = 1u;
+    DWORD granularity = 0u;
+    if (initialProbes == 0u || !bridge.HasAnyShaderVisibleDeferredTexPending() ||
+        GetWriteWatch(0u, tokens, mirrorBytes, &dirtyPage, &dirtyCount, &granularity) != 0u ||
+        dirtyCount != 1u || dirtyPage != tokens ||
+        sync(true) != 0u || decoder.deferredProbes != initialProbes) {
+        std::puts("FAIL: deferred mirror replacement fixture did not keep both placeholders queued");
+        return 1;
+    }
+
+    const auto srcDesc = source->GetDesc();
+    D3D12_SHADER_RESOURCE_VIEW_DESC raw{};
+    raw.Format = DXGI_FORMAT_R32_TYPELESS;
+    raw.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    raw.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    raw.Buffer = {0u, bufferBytes / sizeof(UINT32), 0u, D3D12_BUFFER_SRV_FLAG_RAW};
+    Bridge::CpuMirrorToken replacement{};
+    if (FAILED(bridge.StagePendingRawWrite(reinterpret_cast<SIZE_T>(&replacement), false, &srcDesc,
+            static_cast<uint8_t>(sizeof(srcDesc)), &raw, static_cast<uint8_t>(sizeof(raw)))) ||
+        !Bridge::IsPendingRawToken(replacement)) return 2;
+    // The title writes descriptor bytes directly. The old deferred bit is still set on both destinations.
+    std::memcpy(&tokens[0], &replacement, sizeof(replacement));
+    if (sync(true) != 1u || bridge.GetCpuMirrorStats().writeWatchActive != 1u) {
+        std::puts("FAIL: WriteWatch missed a raw token replacing a queued placeholder");
+        return 1;
+    }
+    std::memcpy(&tokens[1], &replacement, sizeof(replacement));
+    if (sync(false) != 1u || bridge.GetCpuMirrorStats().writeWatchActive != 0u ||
+        sync(false) != 0u || bridge.HasAnyShaderVisibleDeferredTexPending()) {
+        std::puts("FAIL: fallback scan missed or republished a raw token replacing a queued placeholder");
+        return 1;
+    }
+
+    static constexpr char shader[] =
+        "ByteAddressBuffer source : register(t0); RWByteAddressBuffer output : register(u0);"
+        "[numthreads(1,1,1)] void main() { output.Store(0, source.Load(0)); }";
+    const D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1u, 0u, 0u, 0u};
+    D3D12_ROOT_PARAMETER params[2]{};
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[0].DescriptorTable = {1u, &range};
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    const D3D12_ROOT_SIGNATURE_DESC rootDesc{2u, params, 0u, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    std::vector<uint8_t> bytecode;
+    ComPtr<ID3D12RootSignature> root;
+    if (!CompileOracleCs50(shader, bytecode) || !SerializeOracleRootSignature(device.Get(), rootDesc, root)) return 2;
+    D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc{};
+    psoDesc.pRootSignature = root.Get();
+    psoDesc.CS = {bytecode.data(), bytecode.size()};
+    const D3D12_COMMAND_QUEUE_DESC queueDesc{};
+    ComPtr<ID3D12PipelineState> pso;
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12Fence> fence;
+    if (FAILED(device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&pso))) ||
+        FAILED(device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&queue))) ||
+        FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) ||
+        FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), pso.Get(),
+            IID_PPV_ARGS(&list))) || FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) return 2;
+    auto barrier = MakeTransitionBarrier(output.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    list->ResourceBarrier(1u, &barrier);
+    ID3D12DescriptorHeap* const visible = heap->NativeVisibleHeap();
+    ID3D12DescriptorHeap* const heaps[]{visible};
+    const auto start = visible->GetGPUDescriptorHandleForHeapStart();
+    list->SetDescriptorHeaps(1u, heaps);
+    list->SetComputeRootSignature(root.Get());
+    for (UINT i = 0u; i < 2u; ++i) {
+        list->SetComputeRootDescriptorTable(0u, {start.ptr + UINT64{i} * increment});
+        list->SetComputeRootUnorderedAccessView(1u, output->GetGPUVirtualAddress() + UINT64{i} * 16ull);
+        list->Dispatch(1u, 1u, 1u);
+    }
+    barrier = MakeTransitionBarrier(output.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    list->ResourceBarrier(1u, &barrier);
+    list->CopyBufferRegion(readback.Get(), 0u, output.Get(), 0u, bufferBytes);
+    if (FAILED(list->Close())) return 2;
+    HANDLE completed = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!completed) return 2;
+    ID3D12CommandList* const lists[]{list.Get()};
+    queue->ExecuteCommandLists(1u, lists);
+    const bool done = SUCCEEDED(queue->Signal(fence.Get(), 1ull)) &&
+        SUCCEEDED(fence->SetEventOnCompletion(1ull, completed)) && WaitForSingleObject(completed, 5000u) == WAIT_OBJECT_0;
+    CloseHandle(completed);
+    const D3D12_RANGE readRange{0u, bufferBytes};
+    if (!done || FAILED(readback->Map(0u, &readRange, &mapped)) || !mapped) return 2;
+    std::array<UINT32, bufferBytes / sizeof(UINT32)> values{};
+    std::memcpy(values.data(), mapped, bufferBytes);
+    readback->Unmap(0u, &noRead);
+    if (values[0] != pattern || values[4] != pattern) {
+        std::puts("FAIL: raw copy replacement GPU readback differs between WriteWatch and fallback");
+        return 1;
+    }
+    std::puts("PASS: queued deferred placeholder replacements publish the same GPU descriptor with or without WriteWatch");
+    return 0;
+}
+
 static int TestPhase17DeferredPendingRoArmAndCbvHash()
 {
     using namespace pc_compat;
@@ -8691,10 +8921,8 @@ static int TestPhase17DeferredPendingRoArmAndCbvHash()
         }
     }
 
-    // Part B: PendingRawToken slot with prevSig==0 and isDeferredTexPending(slot)==true
-    // must stay curPageClean=true, avoid repeated ResolvePendingRawToken calls,
-    // allow its 64 KiB mirror block to arm PAGE_READONLY, and stay armed across
-    // quiet ClearLastSyncedTokenSig(slot, /*invalidateMirrorRo=*/false).
+    // Part B: A published placeholder stays quiet while queued for streaming,
+    // so its mirror block can arm PAGE_READONLY and survive a quiet signature clear.
     const HMODULE dll = LoadLibraryW(L"d3d12.dll");
     const auto create = dll ? std::bit_cast<decltype(&D3D12CreateDevice)>(
         GetProcAddress(dll, "D3D12CreateDevice")) : nullptr;
@@ -8740,8 +8968,10 @@ static int TestPhase17DeferredPendingRoArmAndCbvHash()
     }
     const UINT64 visBase = reinterpret_cast<UINT64>(visMem.ptr);
 
+    DeferredMirrorTestDecoder decoder;
     Bridge bridge(device.Get());
     bridge.SetCpuCopyMirrorEnabled(true);
+    decoder.Attach(bridge);
     Bridge::HeapOptions visOpts{};
     visOpts.xboxCpu = {visBase, inc};
     visOpts.xboxGpu = {visBase, inc};
@@ -8754,27 +8984,18 @@ static int TestPhase17DeferredPendingRoArmAndCbvHash()
         return 1;
     }
 
-    // Write a PendingRawToken into block 2 (slot 4096), clear sig quietly, and mark deferred pending.
-    Bridge::CpuMirrorToken pendTok{};
-    pendTok.magic = Bridge::kCpuMirrorTokenMagic;
-    pendTok.kindAndGen = static_cast<uint32_t>(Bridge::kCpuMirrorKindLazySrv) | (1u << 4u);
-    pendTok.view.recordId = Bridge::kPendingRawRecordFlag | 4096u;
-    pendTok.view.encodedStride = 1u;
-    pendTok.view.contentHash = 0x1717171717171717ull;
-    pendTok.view.reserved = 12345ull;
-    if (!Bridge::IsPendingRawToken(pendTok)) {
-        std::puts("FAIL: PHASE17 crafted token is not IsPendingRawToken");
+    if (FAILED(decoder.StageTexture(bridge, visBase + 4096u * inc)) ||
+        bridge.SyncPlacedMirroredHeaps(nullptr, nullptr, kVisSlots, /*allowDeferredUmaTex=*/false) != 1u ||
+        !bridge.HasAnyShaderVisibleDeferredTexPending()) {
+        std::puts("FAIL: PHASE17 did not publish a real deferred placeholder");
         return 1;
     }
-    std::memcpy(visMem.ptr + SIZE_T{4096u} * sizeof(Bridge::CpuMirrorToken),
-                &pendTok, sizeof(Bridge::CpuMirrorToken));
-    visHeap->ClearLastSyncedTokenSig(4096u, /*invalidateMirrorRo=*/false);
-    visHeap->MarkDeferredTexPendingForTest(4096u);
+    const UINT initialProbes = decoder.deferredProbes;
 
     if (ScarlettReadOnlyPageGuard::IsEnabled() && visHeap->MirrorRangeValidated()) {
         for (int s = 0; s < 4; ++s) {
             const UINT synced = bridge.SyncPlacedMirroredHeaps(nullptr, nullptr, kVisSlots, /*allowDeferredUmaTex=*/false);
-            if (synced != 0u) {
+            if (synced != 0u || decoder.deferredProbes != initialProbes) {
                 std::printf("FAIL: PHASE17 deferred-pending slot unexpectedly synced=%u on pass %d\n", synced, s);
                 return 1;
             }
@@ -12774,6 +12995,8 @@ int main(int argc, char** argv)
     if (argc == 2 && std::strcmp(argv[1], "--quad-sample-mask") == 0) return TestUniformQuadSampleMask();
     if (argc == 2 && std::strcmp(argv[1], "--mirror-write-watch") == 0)
         return TestMirroredHeapWriteWatchRecovery();
+    if (argc == 2 && std::strcmp(argv[1], "--mirror-deferred-replacement") == 0)
+        return TestDeferredMirrorRawReplacement();
     if (const int quadMask = TestUniformQuadSampleMask(); quadMask != 0) return quadMask;
     if (const int rootRetire = TestRootPoolConcurrentRetirement(); rootRetire != 0) return rootRetire;
     if (argc == 2 && std::strcmp(argv[1], "--backing-retirement") == 0) {
@@ -12832,6 +13055,7 @@ int main(int argc, char** argv)
     const int phase14 = TestPhase14UmaTableCacheRoSubsetAndAvx2();
     const int phase16 = TestPhase16MirrorCbvIndexAndRoGuard();
     if (const int mirrorWatch = TestMirroredHeapWriteWatchRecovery(); mirrorWatch != 0) return mirrorWatch;
+    if (const int deferredMirror = TestDeferredMirrorRawReplacement(); deferredMirror != 0) return deferredMirror;
     const int phase17 = TestPhase17DeferredPendingRoArmAndCbvHash();
     const int phase18 = TestPhase18DirectCbvRoGuardColdSkipAndMutation();
     const int phase19 = TestPhase19TokenInspectCacheAndRoBackoff();

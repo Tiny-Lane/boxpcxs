@@ -86,6 +86,15 @@ void ScarlettDescriptorBridge::PublishPendingMirrorSigLocked(
     heap.StoreLastSyncedTokenSig(slot, committed ? sig : ComputeFailedTokenSig(sig));
 }
 
+void ScarlettDescriptorBridge::QueuePublishedDeferredPlaceholderLocked(Heap& heap, UINT slot, uint64_t sig) noexcept
+{
+    (void)heap.EnsureLastSyncedTokenSigs();
+    // The queued bit belongs to these exact title bytes. A raw descriptor
+    // copy can replace them without changing pending state for this slot.
+    heap.StoreLastSyncedTokenSig(slot, ComputeDeferredPlaceholderTokenSig(sig), false, /*invalidateMirrorRo=*/false);
+    heap.SetDeferredTexPending(slot);
+}
+
 void ScarlettDescriptorBridge::WriteDeferredSrvToSlotLocked(
     Heap& heap, UINT slot, ID3D12Resource* resource,
     const D3D12_SHADER_RESOURCE_VIEW_DESC& desc) const noexcept
@@ -297,9 +306,7 @@ bool ScarlettDescriptorBridge::CommitCachedMirrorTokenToNativeSlot(Heap& heap, U
                 displacedView = ResetNativeViewLocked(heap, slot);
                 if (!allowDeferredTexCreate) {
                     if (copyVisible) {
-                        (void)heap.EnsureLastSyncedTokenSigs();
-                        heap.StoreLastSyncedTokenSig(slot, 0ull);
-                        heap.SetDeferredTexPending(slot);
+                        QueuePublishedDeferredPlaceholderLocked(heap, slot, mirrorSig);
                     }
                 } else {
                     PublishPendingMirrorSigLocked(heap, slot, mirrorSig, false);
@@ -781,7 +788,11 @@ try
                     cpuMirrorStats_.lazyMirrored.fetch_add(1ull, std::memory_order_relaxed);
                     cpuMirrorStats_.bindlessSlots.fetch_add(1ull, std::memory_order_relaxed);
                 } else if (tokSig != 0ull) {
-                    if (hasFailedNeutralMeta) {
+                    const auto* sigs = heap.lastSyncedTokenSigPtr_.load(std::memory_order_acquire);
+                    const bool placeholderAlreadyPublished = sigs && slot < heap.lastSyncedTokenSigCount_ &&
+                        heap.initialized_[slot].load(std::memory_order_acquire) == Heap::kSlotStateDeferredPlaceholder &&
+                        sigs[slot].load(std::memory_order_acquire) == ComputeDeferredPlaceholderTokenSig(tokSig);
+                    if (hasFailedNeutralMeta && !placeholderAlreadyPublished) {
                         const D3D12_SHADER_RESOURCE_VIEW_DESC neutralSrv =
                             MakeNullDeferredTexSrvDesc(failedNeutralMeta);
                         ID3D12Resource* const neutralRes =

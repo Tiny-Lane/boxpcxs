@@ -837,13 +837,9 @@ void ScarlettDescriptorBridge::CommitPendingResultToNativeSlot(Heap& heap, UINT 
                 WriteDeferredSrvToSlotLocked(heap, slot, neutralRes, nullSrv);
                 displacedView = ResetNativeViewLocked(heap, slot);
                 if (!allowDeferredTexCreate) {
-                    // Speculative bulk sweep deferred VRAM creation: leave mirror sig at 0
-                    // and enqueue into deferredTexPendingBits_ so bindless shaders always get
-                    // their world textures materialized by DrainDeferredTexPendingLocked.
+                    // Budgeted background work will upgrade this exact placeholder.
                     if (copyVisible) {
-                        (void)heap.EnsureLastSyncedTokenSigs();
-                        heap.StoreLastSyncedTokenSig(slot, 0ull, false, /*invalidateMirrorRo=*/false);
-                        heap.SetDeferredTexPending(slot);
+                        QueuePublishedDeferredPlaceholderLocked(heap, slot, mirrorSig);
                     }
                 } else {
                     PublishPendingMirrorSigLocked(heap, slot, mirrorSig, false);
@@ -2781,8 +2777,10 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
             ::QueryPerformanceCounter(&t0);
         }
         CpuMirrorToken resolved{};
+        // Resolve copied raw descriptors even during a texture-budgeted pass.
+        // Only the deferred texture creation below is gated by that budget.
         const bool resolvedOk = ResolvePendingRawToken(
-            tok, allowDeferredTexCreate, resolved, nullptr, nullptr, &syncStamp);
+            tok, /*allowMaterialize=*/true, resolved, nullptr, nullptr, &syncStamp);
         if (s_syncProf) {
             LARGE_INTEGER t1{};
             ::QueryPerformanceCounter(&t1);
@@ -2794,8 +2792,7 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
         if (resolvedOk) {
             effectiveTok = resolved;
         } else if (!allowDeferredTexCreate) {
-            // Pending raw view not yet resolved and materialization is disallowed:
-            // skip without overwriting the slot with NULL or marking it failed.
+            // Keep an unresolved speculative write eligible for the existing retry.
             return false;
         } else {
             effectiveTok = CpuMirrorToken{};
@@ -2877,8 +2874,10 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
                         const bool alreadyMatchedNative =
                             (lockedState == Heap::kSlotStateNative && IsTokenSigMatched(tok, sig, lockedSig));
                         if (!alreadyMatchedNative) {
-                            if (lockedState != Heap::kSlotStateDeferredPlaceholder ||
-                                lockedSig != sig) {
+                            const bool alreadyPublishedPlaceholder =
+                                lockedState == Heap::kSlotStateDeferredPlaceholder &&
+                                lockedSig == ComputeDeferredPlaceholderTokenSig(sig);
+                            if (!alreadyPublishedPlaceholder) {
                                 const D3D12_SHADER_RESOURCE_VIEW_DESC neutralSrv =
                                     MakeNullDeferredTexSrvDesc(deferredDescCopy);
                                 ID3D12Resource* const neutralRes =
@@ -2891,8 +2890,8 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
                                     Heap::kSlotStateDeferredPlaceholder, std::memory_order_release);
                             }
                             if (!keepEvictedSig) {
-                                heap.StoreLastSyncedTokenSig(slot, 0ull, false, /*invalidateMirrorRo=*/false);
-                                heap.SetDeferredTexPending(slot);
+                                if (alreadyPublishedPlaceholder) heap.SetDeferredTexPending(slot);
+                                else QueuePublishedDeferredPlaceholderLocked(heap, slot, sig);
                             }
                         }
                     }
