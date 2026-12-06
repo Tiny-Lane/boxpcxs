@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <utility>
@@ -25,6 +26,7 @@ namespace pc_compat {
 class ScarlettResourceAddressRegistry;
 class ScarlettWriteWatchJournal;
 namespace scarlett_compute { class ComputeCommandRecording; }
+namespace terrain_pack_source_capture { struct StagingBatch; }
 } // namespace pc_compat
 
 namespace pc_compat::d3d12_internal {
@@ -95,6 +97,7 @@ struct UmaBufferPrologueUpload {
     std::vector<Microsoft::WRL::ComPtr<IUnknown>> keepAliveRefs;
     std::vector<IUnknown*> keepAlive;
     std::vector<WritableBufferOwnershipChange> writableBufferOwnership;
+    std::shared_ptr<terrain_pack_source_capture::StagingBatch> stagingCapture;
     UINT copyCount = 0u;
     UINT64 pendingTicket = 0ull;
 };
@@ -328,7 +331,8 @@ void ForgetUmaRefreshedBuffer(ID3D12Resource* nativeBuffer) noexcept;
 [[nodiscard]] HRESULT PrepareUmaBufferPrologueUpload(
     ID3D12Device* desktopDevice,
     D3D12_COMMAND_LIST_TYPE queueType,
-    UmaBufferPrologueUpload& outUpload) noexcept;
+    UmaBufferPrologueUpload& outUpload,
+    UINT captureScene = 0u) noexcept;
 // Serialize wait/prepare/handoff across queue types. Resource teardown uses a separate lock.
 [[nodiscard]] std::unique_lock<std::mutex> LockUmaBufferPrologueSubmission();
 // A recording failure can retry the original snapshots; only a native handoff consumes them.

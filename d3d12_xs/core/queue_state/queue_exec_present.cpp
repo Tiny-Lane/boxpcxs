@@ -12,6 +12,7 @@
 #include "../../scarlett_gpu_written_tracker.h"
 #include "../../translated/terrain_mesh_gpu_capture.h"
 #include "../../translated/terrain_pack_instances_capture.h"
+#include "../../translated/terrain_pack_source_capture.h"
 #include "../../memory/scarlett_texture_readback.h"
 #include "../../memory/scarlett_resource_pool_core.h"
 #include "../../memory/scarlett_write_watch_journal.h"
@@ -2919,12 +2920,21 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     } finishUmaOnExit{umaBufferUpload, readbackOrder.nativeExecuted};
                     const auto finishUmaHandoff = [&](UINT64 fenceValue) noexcept {
                         if (!umaSubmissionLock.owns_lock()) return;
+                        auto staging = std::move(umaBufferUpload.stagingCapture);
+                        // The log uses this native address as an identity only.
+                        auto* const stagedList = umaBufferUpload.list.Get();
+                        ID3D12Fence* stagedFence = nullptr;
                         if (readbackOrder.nativeExecuted && fenceValue != 0ull && umaBufferUpload.list) {
+                            stagedFence = ensureCurrentQueueFence();
                             NoteUmaBufferPrologueSubmitted(queueDesktopDevice, self->desktop.Get(),
-                                ensureCurrentQueueFence(), fenceValue);
+                                stagedFence, fenceValue);
                         }
                         FinishUmaBufferPrologueUpload(umaBufferUpload, readbackOrder.nativeExecuted);
                         umaSubmissionLock.unlock();
+                        if (staging && stagedFence) {
+                            pc_compat::terrain_pack_source_capture::PublishStaging(*staging, stagedList,
+                                self->desktop.Get(), stagedFence, fenceValue, frameToken);
+                        }
                     };
                     std::array<ID3D12CommandList*, 4> prologues{};
                     UINT prologueCount = 0;
@@ -2969,8 +2979,11 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     }
                     if (SUCCEEDED(result)) {
                         const UINT64 umaRecStart = phaseProfileEnabled ? queryNowTicks() : 0ull;
+                        const UINT stagingScene = self->activePassShared &&
+                            pc_compat::terrain_pack_source_capture::StagingWindow().begin
+                            ? self->activePassShared->NextCaptureFrame().scene : 0u;
                         const HRESULT umaHr = PrepareUmaBufferPrologueUpload(
-                            queueDesktopDevice, queueType, umaBufferUpload);
+                            queueDesktopDevice, queueType, umaBufferUpload, stagingScene);
                         if (phaseProfileEnabled) {
                             const UINT64 umaRecEnd = queryNowTicks();
                             umaRecordTicks = (umaRecEnd >= umaRecStart) ? (umaRecEnd - umaRecStart) : 0ull;

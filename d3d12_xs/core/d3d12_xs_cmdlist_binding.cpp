@@ -11,6 +11,7 @@
 #include "translated_gfx/translated_gfx_internal.h"
 #include "../translated/compute_resource_access.h"
 #include "../translated/terrain_pack_instances_capture.h"
+#include "../translated/terrain_pack_source_capture.h"
 #include "uma/uma_buffer_refresh.h"
 #include "../memory/scarlett_mapped_identity.h"
 #include "../memory/scarlett_translated_page_directory.h"
@@ -1227,6 +1228,14 @@ bool TryRecordTranslatedComputeOptimized(
                     packTableIndex = heapIdx;
                     packTableBounds = resolvedCount;
                     packTableTitle = titleHandle;
+                    terrain_pack_source_capture::CaptureCpu(packTarget, packFrame, *desktop,
+                        self->recordingGeneration, self->recentOpTotal, heapIdx, storedLeasePtr,
+                        tableRefreshCtx.resourceRegistry,
+                        [](UINT64 title, std::byte* dst, size_t bytes, UINT64& cpu) noexcept {
+                            return pc_compat::uma_upload::FastIsUmaRangeReadableZeroExcept(title, bytes, &cpu) &&
+                                cpu >= 0x10000ull && pc_compat::uma_upload_detail::CopyUmaBytesGuarded(
+                                    reinterpret_cast<const void*>(cpu), dst, bytes);
+                        });
                 }
                 const bool isDirectVis = (storedLeasePtr == nullptr);
                 const bool publishedUavs = storedLeasePtr && storedLeasePtr->HasPublishedUavBindings();

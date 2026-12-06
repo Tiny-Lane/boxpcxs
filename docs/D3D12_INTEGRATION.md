@@ -671,6 +671,21 @@ Targeted coverage in `d3d12_xs_binding_uma_coherency_test.exe` includes `--root-
   active Terrain slot-86 branch and its DWORD offset both come from
   zero-based CB0[13]. Match the exact native view offset and a recorded
   execution dependency before identifying a producer.
+  With `PC_COMPAT_D3D12_TERRAIN_PACK_SOURCE=1`, selected Pack recordings
+  sample the CPU bytes from the published slot0 SRV before table refresh.
+  `terrain-pack-cpu-source` joins the sample to the existing list, generation
+  and operation. It reports the verified title binding, native range and CPU
+  alias. A replaced or ambiguous registration leaves the sample unavailable.
+  Each target allows up to 64 CPU samples of 8 KiB each.
+  `PC_COMPAT_D3D12_TERRAIN_PACK_STAGING_TITLE` optionally takes a bounded
+  title range, such as `0x314f3f80,0x5d0`. The prologue snapshots only the
+  intersecting bytes in its actual UPLOAD slice. The `terrain-pack-staging`
+  record includes the source and destination offsets, binding token and
+  submitted queue fence. The staging window spans eight preceding scenes
+  plus the target, with up to eight overlapping copies per native submission
+  and 64 per target. Establish the staging-to-Pack order from the archive
+  before comparing the capture files. A title-window or capacity miss leaves
+  the CPU sample and existing GPU sample independently usable.
   Run `tools/verify_scene_capture.ts` for each requested scene and attach
   its JSON result beside the raw files. A short write, a missing or capped
   archive, an incomplete draw, or ambiguous producer provenance produces

@@ -1087,6 +1087,8 @@ public:
         struct PublishedTypedSrvBinding {
             ID3D12Resource* resource = nullptr;
             D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
+            UINT64 projectionTitleVa = 0ull;
+            UINT64 projectionToken = 0ull;
         };
         struct UnresolvedUavPublication {
             UINT slot = UINT_MAX;

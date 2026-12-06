@@ -1,4 +1,5 @@
 #include "uma_buffer_refresh_internal.h"
+#include "../../translated/terrain_pack_source_capture.h"
 #include "uma_sync_shared.h"
 
 #include "../../scarlett_resource_registry.h"
@@ -2487,7 +2488,8 @@ public:
     HRESULT PrepareUpload(
         ID3D12Device* desktopDevice,
         D3D12_COMMAND_LIST_TYPE queueType,
-        UmaBufferPrologueUpload& outUpload) noexcept
+        UmaBufferPrologueUpload& outUpload,
+        UINT captureScene) noexcept
     {
         FinishUpload(outUpload, false);
         outUpload = {};
@@ -2539,6 +2541,7 @@ public:
         if (prepared.empty()) {
             return S_FALSE;
         }
+        const UINT stagingTargets = terrain_pack_source_capture::StagingTargetMask(captureScene);
 
         const bool traceCopies = sync_diag::ActiveRing() != nullptr;
         bool reusedRecorder = false;
@@ -2633,6 +2636,12 @@ public:
                     }
                     outUpload.list->CopyBufferRegion(
                         c.dst.Get(), dstOffset, c.src.Get(), srcOffset, slice.bytes);
+                    if (stagingTargets && c.record && slice.dstOffset <= UINT64_MAX - c.record->titleBaseAddr) {
+                        terrain_pack_source_capture::CaptureStaging(outUpload.stagingCapture, stagingTargets, captureScene,
+                            recordedCopies, *c.dst.Get(), dstOffset, *c.src.Get(), srcOffset,
+                            c.record->titleBaseAddr + slice.dstOffset, c.binding.token, slice.bytes,
+                            static_cast<UINT>(c.record->domain));
+                    }
                     if (trackOwnership) {
                         outUpload.writableBufferOwnership.push_back(
                             {c.dst.Get(), {dstOffset, dstOffset + slice.bytes}, WritableBufferOwner::CpuUpload});
@@ -2962,9 +2971,10 @@ bool HasPendingUmaBufferPrologueUploads() noexcept
 HRESULT PrepareUmaBufferPrologueUpload(
     ID3D12Device* desktopDevice,
     D3D12_COMMAND_LIST_TYPE queueType,
-    UmaBufferPrologueUpload& outUpload) noexcept
+    UmaBufferPrologueUpload& outUpload,
+    UINT captureScene) noexcept
 {
-    return PendingUmaBufferUploadHub::Instance().PrepareUpload(desktopDevice, queueType, outUpload);
+    return PendingUmaBufferUploadHub::Instance().PrepareUpload(desktopDevice, queueType, outUpload, captureScene);
 }
 
 std::unique_lock<std::mutex> LockUmaBufferPrologueSubmission()

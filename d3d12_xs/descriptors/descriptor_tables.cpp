@@ -863,7 +863,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
     const auto noteNativeRawSrv = [&](DynamicTableLease& lease, UINT relativeSlot, UINT sourceSlot,
                                       const NativeView& view) noexcept {
         if (view.unordered || !halfViewRelSlots.empty()) return;
-        noteTypedSrv(lease, relativeSlot, {view.resource.Get(), view.srv});
+        noteTypedSrv(lease, relativeSlot,
+            {view.resource.Get(), view.srv, view.projection.titleVa, view.projection.token});
         if (!wantRawProof(relativeSlot) || !matchedHeap->HasRawTwinStaging() ||
             !matchedHeap->HasRawTwinSlot(lease.BaseIndex() + relativeSlot)) return;
         std::shared_lock heapLock(matchedHeap->heapMutex_);
@@ -1570,6 +1571,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                             OverflowMatMeta ovMatMeta{};
                             D3D12_UNORDERED_ACCESS_VIEW_DESC publishedUavDesc{};
                             D3D12_SHADER_RESOURCE_VIEW_DESC publishedSrvDesc{};
+                            BufferViewProjection publishedSrvProjection{};
                             const Heap* rawTwinHeap = needRawTwin ? matchedHeap : nullptr;
                             const D3D12_CPU_DESCRIPTOR_HANDLE dstStagingScr = (scratchBit != UINT32_MAX)
                                 ? ovCache->ScratchCpuAt(scratchBit) : D3D12_CPU_DESCRIPTOR_HANDLE{};
@@ -1586,7 +1588,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                 &extraRawShadowRes, &cbvSnapshot, mappedVa ? &chunkViewAddrs[i] : nullptr,
                                 &rawTwinShadowEntry, (scratchBit != UINT32_MAX || isRequiredBufferSrv ||
                                     (isPendingRaw && capturePendingPublications)) ? &ovMatMeta : nullptr,
-                                uavToken ? &publishedUavDesc : nullptr);
+                                uavToken ? &publishedUavDesc : nullptr, needSrvProof ? &publishedSrvProjection : nullptr);
                             if (udProfEnabled) {
                                 const UINT64 dt = static_cast<UINT64>(QpcNow()) - t0;
                                 popProf.syncTicks += dt;
@@ -1597,7 +1599,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                     ? buildRawSrvProof(retainedRes.Get(), publishedSrvDesc, &rawTwinShadowEntry)
                                     : RawSrvProof{};
                                 const DynamicTableLease::PublishedTypedSrvBinding typedSrvProof{
-                                    needSrvProof ? retainedRes.Get() : nullptr, publishedSrvDesc};
+                                    needSrvProof ? retainedRes.Get() : nullptr, publishedSrvDesc,
+                                    publishedSrvProjection.titleVa, publishedSrvProjection.token};
                                 if (rawSrvProof.resource) noteRawSrv(*lease.Get(), relIdx, rawSrvProof);
                                 if (typedSrvProof.resource) noteTypedSrv(*lease.Get(), relIdx, typedSrvProof);
                                 if (scratchBit != UINT32_MAX && !ovMatMeta.suppressOverflowCache && sweepWasIdle) {
