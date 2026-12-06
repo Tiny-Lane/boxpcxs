@@ -2,7 +2,7 @@
 
 2026-12-05。初版源码审计的 BoxPCXS 基线为 `21fab55`，ViceBox 基线为 `03d3f6c`。检查包含两边工作区正在进行的改动。larp 是 `project/参考/larp` 的本地源码副本，目录没有 Git 元数据。范围从游戏的渲染命令、资源和 shader 输入，到 GPU 写入、CPU 回读和最终输出。后续修复与本次限核启动验证见下方。
 
-白天第 24 帧中，人物周围大面积墙面和地板在深度与 GBuffer 内已留空，只剩部分窗片、柜台和道具。公开监室录像提供了完整墙面、地板和窗边暖光的参照。夜景第三组另有地面空洞和碎三角，部分近处墙面有深度但最终色很暗。最近的同档复测仍在动态 UAV 录制失败后退出，未取得第 24 帧。 [白天同帧证据](#12-06-源码候选实测) · [公开录像对照](#12-06-公开监室录像对照) · [最近一次退出](#12-06-分段映射与共享布局实测)
+白天第 24 帧中，人物周围大面积墙面和地板在深度与 GBuffer 内已留空，只剩部分窗片、柜台和道具。公开监室录像提供了完整墙面、地板和窗边暖光的参照。夜景第三组另有地面空洞和碎三角，部分近处墙面有深度但最终色很暗。最近的同档复测仍在动态 UAV 录制失败后退出，未取得第 24 帧。 [白天同帧证据](#12-06-源码候选实测) · [公开录像对照](#12-06-公开监室录像对照) · [最近一次退出](#12-06-资源指针投影复测)
 
 台账中的「源码确认」表示可以从当前分支条件、输入或返回值推出该行为。它只证明代码行为，和故障帧的关联单独列出。「待验证」表示存在实现差异、历史现象或在途变更，需采集实际数据确认。「已处理」表示当前源码已有对应机制，历史问题仍保留回归入口。
 
@@ -300,6 +300,12 @@ XMem 映射代次 85915 与注册表代次 28080 在四个窗口的观察前后�
 | 4 MiB 目标 | `0x400000` | `0 → 0x265A0` | `0xDB0000` |
 
 按完整映射范围和逻辑范围分别求解，所有相同物理字节都落在相同原生偏移，两种范围内也没有不同物理字节重叠。候选单缓冲容量是 `0x1350000`，比各映射范围合计少 `0xA60000` 字节。这是该资源组的布局容量差，不含实际显存计费与分配对齐。把布局接入创建链仍需初始化内容、映射变动后的重绑定及 GPU fence 退休。重叠的独立 placed 或 reserved 资源受 D3D12 Alias Barrier 约束。 [完整布局求解](../../../vicebox/cache/wall-floor-1206-004154/audit-alias-layout-20261206-093226/layout-projection-proof.json) · [Microsoft D3D12 内存别名](https://learn.microsoft.com/en-us/windows/win32/direct3d12/memory-aliasing-and-data-inheritance)
+
+### 12-06 资源指针投影复测
+
+- `6b2078a` 的常规 D3D12 DLL 配合同一 XMem DLL、相同 Shader Pack `82cf555750a57b7b` 和 13 个 SHA-256 匹配的存档文件。离线检查 2,763 个 Compute PSO 全命中，候选 DLL 抽检 40 个 Compute 并完整回放 2,197 个 Graphics，全部命中。预热使用 `0x35550`，游戏进程使用 `0xffffff`，运行 PSO miss 为 0。 [版本和输入](../../../vicebox/cache/wall-floor-1206-004154/accept-pointer-6b2078a-022714/acceptance-inputs.json) · [预热](../../../vicebox/cache/wall-floor-1206-004154/accept-pointer-6b2078a-022714/preflight.json)
+- XSS 1280×720 在 88.187 秒退出。11 个带 3D 标记的 Present 样本中位间隔为 125.19 ms（8.0 FPS），监室过场分段的中位间隔为 338.33 ms。三张原生场景平面均为黑色，窗口截图仅见加载画面和进场黑帧。未取得第 24 帧 GBuffer，墙地和玻璃无法与公开监室录像做同画面对照。进程峰值 Private Commit 为 14,185.9 MiB，Working Set 为 14,435.1 MiB，DXGI Local 与 Non-Local 峰值分别为 4,359.6 MiB 和 2,076.9 MiB。采样窗口和绘制工作量与上一轮有差异，暂无法量化内存或性能收益。 [实机报告](../../../vicebox/cache/wall-floor-1206-004154/accept-pointer-6b2078a-022714/playtest_report.json) · [进场截图](../../../vicebox/cache/wall-floor-1206-004154/accept-pointer-6b2078a-022714/shot3d_0007.png)
+- 唯一录制失败仍来自 `edc97459` 的 `ComputeUavCrossAlias / untracked-writer`。12 MiB 写入者的 `[0, 0xB0000)` 与 8 MiB 窗口的 `[0x750000, 0x800000)` 保持物理重叠，日志记录二者绑定到独立原生缓冲区。设备状态为 `S_OK`，`WaitForRetained` 等待 5.291 秒后退出，等待值 `0xA2E` 停在 `0xA2D`。 [录制首错](../../../vicebox/cache/wall-floor-1206-004154/accept-pointer-6b2078a-022714/telemetry.txt.close_fail.txt) · [退出记录](../../../vicebox/cache/wall-floor-1206-004154/accept-pointer-6b2078a-022714/telemetry.txt.crash.txt)
 
 ## 旧报告整理
 
