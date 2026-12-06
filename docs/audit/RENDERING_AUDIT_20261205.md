@@ -2,7 +2,7 @@
 
 2026-12-05。初版源码审计的 BoxPCXS 基线为 `21fab55`，ViceBox 基线为 `03d3f6c`。检查包含两边工作区正在进行的改动。larp 是 `project/参考/larp` 的本地源码副本，目录没有 Git 元数据。范围从游戏的渲染命令、资源和 shader 输入，到 GPU 写入、CPU 回读和最终输出。后续修复与本次限核启动验证见下方。
 
-白天第 24 帧中，人物周围大面积墙面和地板在深度与 GBuffer 内已留空，只剩部分窗片、柜台和道具。公开监室录像提供了完整墙面、地板和窗边暖光的参照。夜景第三组另有地面空洞和碎三角，部分近处墙面有深度但最终色很暗。最近的同档复测仍在动态 UAV 录制失败后退出，未取得第 24 帧。 [白天同帧证据](#12-06-源码候选实测) · [公开录像对照](#12-06-公开监室录像对照) · [最近一次退出](#12-06-资源指针投影复测)
+最新 150 秒的 XSS 720p 同档复测取得第 24 帧，录制失败和 Alias Copy 均为零。人物周围仍只有门窗框、部分墙片和道具，墙面和地板在深度与 GBuffer 阶段已有大面积缺口。公开监室录像提供了完整墙地和窗边暖光参照。旧夜景还可见地面空洞与碎三角。 [最新复测](#12-06-物理-tile-共享实机复测) · [公开录像对照](#12-06-公开监室录像对照) · [夜景证据](#同帧采集候选)
 
 台账中的「源码确认」表示可以从当前分支条件、输入或返回值推出该行为。它只证明代码行为，和故障帧的关联单独列出。「待验证」表示存在实现差异、历史现象或在途变更，需采集实际数据确认。「已处理」表示当前源码已有对应机制，历史问题仍保留回归入口。
 
@@ -350,6 +350,13 @@ XMem 映射代次 85915 与注册表代次 28080 在四个窗口的观察前后�
 - 对完整采集做 64 KiB 切片，27 个线性窗口需要 2,495 个虚拟 tiles，去重后为 1,347 个物理 tiles。容量为 155.94 MiB VA 与 84.19 MiB 物理堆的理论布局，尚无实机显存收益。通用规划器让每个窗口保留连续 GPU VA，并将相同物理 tile 映射到同一堆偏移。它拒绝无法用单个 tile 表示的 4 KiB 错位或不连续映射。 [Tile 规划](../../d3d12_xs/memory/scarlett_writable_buffer_tiles.h) · [D3D12 UpdateTileMappings](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12commandqueue-updatetilemappings)
 - `--reserved-buffer` 用真实 XMem 创建物理页顺序相反的两个窗口，线性求解确认拒绝，Tile 规划产生四个虚拟 tiles 和两个堆 tiles。RTX 4070 Laptop 上以 RAW 和 Typed UAV 依次原子写入同一物理 tile，经跨队列 Fence 后逐字节回读全部窗口。两处别名均得到累加结果，另一 tile 保持原样。此回归覆盖有别名屏障的顺序写入。D3D12 全量和 GDKX 261000 ABI 校验通过。 [Tile GPU 回读](../../../vicebox/runner/build/uma-plan-174319/tiled-reserved-buffer.log) · [全量回归](../../../vicebox/runner/build/uma-plan-174319/tiled-d3d12-regression.log) · [GDKX ABI](../../../vicebox/runner/build/uma-plan-174319/tiled-d3d12-sdk-abi.log)
 - 新方案仍需在生产创建与热迁移中保活堆和映射，按物理字节判断 Copy 重叠和 GPU 所有权，并协调间接访问、描述符和已录制命令。现有冲突检查继续保护独立 Backing 上的动态 UAV 写入。两轮临时采集代码已撤除，常规 DLL 已重建。 [D3D12 数据继承与别名](https://learn.microsoft.com/en-us/windows/win32/direct3d12/memory-aliasing-and-data-inheritance)
+
+### 12-06 物理 Tile 共享实机复测
+
+- `2a61489` 让全冷 tiled 家族和热迁移准备共用同一复制提交入口，去除旧上传器的 64 MiB 上限。原生入队按物理 tile 合并 GPU 写入和 CPU 回收区间。`588e460` 修复 Compute Alias 规划将同一 reserved buffer 的不同虚拟偏移误判成冲突的问题。实际 GPU 回归先复现拒绝，再验证共用的物理字节无需复制，同时拒绝指向同一物理区间的独立 Shadow 写回。D3D12 全量、真实 XMem 放置路径和 GDKX D3D12／内存 ABI 重验通过。首轮 PHASE9A 首次上传回读一次为零，同一二进制复跑通过，原因未明。 [GPU 回归](../../cache/tiled-compute-identity-20261206/tiled-family.log) · [首轮日志](../../cache/tiled-compute-identity-20261206/d3d12-full.log) · [全量复跑](../../cache/tiled-compute-identity-20261206/d3d12-retest.log) · [XMem 补测](../../cache/tiled-compute-identity-20261206/placement-live-xmem.log)
+- `588e460` 与旧退出轮使用同一 Shader Pack 和逐文件校验的同一存档。当前 DLL 的上线前核验覆盖 2,763 个 Compute Cache 项及 2,197 个实际 Graphics 回放。预热限制在八核内，游戏使用完整亲和性。测试器在 150.015 秒按计划结束，录制失败、PSO miss 和 GPU Alias Copy 均为零。解析标题 Shader 的 `HASH` 与源 SHA-256 后，在第 24 帧提交的列表内匹配到 `edc97459` 对应的 5 次录制。过去涉及已物化独立缓冲区的 tiled 热迁移入口仍待接通。 [启动前核验](../../../vicebox/runner/build/uma-tiled-compute-183842/preflight.json) · [运行遥测](../../../vicebox/runner/build/uma-tiled-compute-183842/telemetry.txt) · [蒙皮 Shader 身份及录制](../../../vicebox/runner/build/uma-tiled-compute-183842/capture/skinning-source-identity.txt)
+- PresentX 3891、token 7779 的第 24 帧保全了四组附件。前三组共用同一 RT0、RT1 和深度资源，第四组切到另一组颜色目标并继续使用同一深度。墙面、地板对应的缺口在第三组不透明 GBuffer RT0 和深度已出现，画面可穿过门框看到室外背景。最终色仍见悬空面和地面缺失。录制中的静态剔除 `CS_BatchCullMeshlets` 共匹配 10 次，其中 4 次位于第二、第三组附件的列表。已关联其 Hi-Z SRV 和各列表内的 Mesh 参数请求，现有 producer 事件仅带原生资源身份。缺失的墙地实例及剔除输出字节、间接参数数值、Mesh primitive 输出仍缺一一对应证据。 [不透明深度](../../../vicebox/runner/build/uma-tiled-compute-183842/capture/gbuffer_f0024_p3891_s2_depth.bmp) · [不透明 RT0](../../../vicebox/runner/build/uma-tiled-compute-183842/capture/gbuffer_f0024_p3891_s2_rt0.bmp) · [最终色](../../../vicebox/runner/build/uma-tiled-compute-183842/capture/scene_f0024_p3891_color2.bmp) · [同帧记录](../../../vicebox/runner/build/uma-tiled-compute-183842/capture/frame-24-static-geometry.txt)
+- 30 个带 3D 标记的样本中位 240.80 ms（4.2 FPS），P95 为 12,274.30 ms。Private Commit 峰值 14,993.7 MiB、Working Set 15,582.4 MiB、DXGI Local 4,924.3 MiB、Non-local 2,203.6 MiB。本轮直接 Compute、图形及间接 Mesh 工作量均高于旧崩溃对照，阶段 CPU 计时未开启。现有结果只支持这一轮稳定性和画面观察。 [实机报告](../../../vicebox/runner/build/uma-tiled-compute-183842/playtest_report.json)
 
 ## 旧报告整理
 
