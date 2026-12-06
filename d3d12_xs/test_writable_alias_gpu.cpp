@@ -518,6 +518,101 @@ bool RunCrossQueueOracle(FamilyFixture& fixture, Queue& producer, Queue& consume
     return true;
 }
 
+bool RunExactStandaloneJoinOracle(FamilyFixture& fixture)
+{
+    constexpr UINT64 width = kPage - 16ull;
+    constexpr UINT64 offset = 0x120u;
+    constexpr std::array<UINT, 1> gpuValue{0x8f2371bau};
+    const auto marker = std::as_bytes(std::span(gpuValue));
+    const auto desc = BufferDesc(width, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
+        D3D12_MEMORY_POOL_L0, 1u, 1u};
+    CHECK(fixture.physical.AllocatePages() && fixture.physical.OpenWindow(kSink));
+    std::memset(fixture.physical.Data(kSink), 0x51, kPage);
+    const XMemCompatPhysicalAliasQuery window{fixture.physical.Va(kSink), width};
+    PhysicalLayoutLease originalLayout;
+    UINT64 generation = 0ull;
+    CHECK(mapped_identity::TryGetStableMappingGeneration(generation) &&
+          mapped_identity::AcquireDirectPhysicalLayoutLease({&window, 1u}, generation, originalLayout) == S_OK);
+    ComPtr<ID3D12Resource> original, oldTitle, newTitle, remappedTitle, upload, readback;
+    CHECK(SUCCEEDED(fixture.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+              D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&original))) &&
+          SUCCEEDED(TrackWritableBufferUses(*original.Get(), originalLayout)) &&
+          SUCCEEDED(ScarlettResource::Wrap(original.Get(), window.startTitleVa, kPage, true,
+              IID_PPV_ARGS(&oldTitle), fixture.registry, &desc)) &&
+          MakeUpload(fixture.device, marker, upload) &&
+          SUCCEEDED(CreateBuffer(fixture.device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
+              BufferDesc(marker.size()), readback)));
+    Queue copy;
+    Recording write;
+    UINT64 fence = 0ull;
+    CHECK(copy.Initialize(fixture.device, D3D12_COMMAND_LIST_TYPE_COPY) &&
+          write.Open(fixture, D3D12_COMMAND_LIST_TYPE_COPY));
+    // Native GPU write deliberately keeps CPU bytes stale.
+    write.list->desktop->CopyBufferRegion(original.Get(), offset, upload.Get(), 0u, marker.size());
+    CHECK(write.Close() && SUCCEEDED(write.Submit(copy, {&originalLayout, 1u}, fence)) &&
+          SUCCEEDED(copy.submission->Wait(fence)));
+    CHECK(std::memcmp(fixture.physical.Data(kSink) + offset, marker.data(), marker.size()) != 0);
+    const auto createDeferred = [&](ComPtr<ID3D12Resource>& title) {
+        return SUCCEEDED(ScarlettDevice::CreateUmaResource(&fixture.titleDevice, fixture.physical.Data(kSink),
+            &desc, IID_PPV_ARGS(title.GetAddressOf()), "0x428")) &&
+            !ScarlettResource::UnwrapIfMaterialized(title.Get());
+    };
+    CHECK(createDeferred(newTitle));
+    const auto* oldProxy = ScarlettResource::TryFromResource(oldTitle.Get());
+    auto* newProxy = ScarlettResource::TryFromResource(newTitle.Get());
+    CHECK(oldProxy && newProxy && oldProxy->TitleRegistrationToken() != newProxy->TitleRegistrationToken() &&
+          newProxy->EnsureNative() == original.Get());
+    ScarlettResourceAddressRegistry::ResolvedEntry binding;
+    CHECK(fixture.registry->ResolveBufferRegistration(newProxy->TitleRegistrationToken(), binding));
+    const auto joinedLayout = GetWritableBufferRegistrationLayout(binding);
+    CHECK(joinedLayout && binding.nativeBaseOffset == 0ull && binding.backingBytes == width);
+    const UINT64 originalToken = oldProxy->TitleRegistrationToken();
+    {
+        ScarlettResourceAddressRegistry::ResolvedEntry originalBinding;
+        CHECK(fixture.registry->ResolveBufferRegistration(originalToken, originalBinding) &&
+              !originalBinding.isProjectedBuffer && originalBinding.backingBytes == kPage &&
+              GetWritableBufferRegistrationLayout(originalBinding) == originalLayout);
+        originalBinding.backingBytes = width;
+        CHECK(!GetWritableBufferRegistrationLayout(originalBinding));
+        originalBinding.backingBytes = kPage;
+        originalBinding.token = binding.token;
+        CHECK(!GetWritableBufferRegistrationLayout(originalBinding));
+    }
+    {
+        Recording bounded;
+        CHECK(bounded.Open(fixture, D3D12_COMMAND_LIST_TYPE_DIRECT));
+        const ComputeBufferAliasWriter writer{original.Get(), offset, offset + marker.size()};
+        ID3D12Resource* const resources[]{original.Get()};
+        PrepareSelectiveComputeUavReadbacks(bounded.list.get(), {&writer, 1u}, resources);
+        const auto recorded = RecordedPlacedBufferReadbacks(bounded.list.get());
+        for (const UINT64 token : {originalToken, binding.token}) {
+            CHECK(std::any_of(recorded.begin(), recorded.end(), [&](const auto& rb) {
+                return rb.selectiveRegistrationToken == token && rb.SelectiveNativeOffset() == offset &&
+                    rb.destinationOffset == offset && rb.rowBytes == marker.size();
+            }));
+        }
+        CHECK(bounded.Close());
+    }
+    oldTitle.Reset();
+    ScarlettResourceAddressRegistry::ResolvedEntry retired;
+    CHECK(!fixture.registry->ResolveBufferRegistration(originalToken, retired));
+    Recording read;
+    CHECK(read.Open(fixture, D3D12_COMMAND_LIST_TYPE_COPY));
+    read.Copy(readback.Get(), 0ull, newTitle.Get(), offset, marker.size());
+    const std::array layouts{originalLayout, joinedLayout};
+    CHECK(read.Close() && SUCCEEDED(read.Submit(copy, layouts, fence)) &&
+          SUCCEEDED(copy.submission->Wait(fence)) && CheckReadback(*readback.Get(), marker));
+    CHECK(fixture.physical.RemapPage(kSink, 0u, 8u));
+    const XMemCompatPhysicalLayoutLease* const oldLease = originalLayout.get();
+    CHECK(mapped_identity::WithPhysicalLayoutLeases({&oldLease, 1u},
+              [](void*) noexcept -> HRESULT { return S_OK; }, nullptr) == HRESULT_FROM_WIN32(ERROR_RETRY) &&
+          createDeferred(remappedTitle) &&
+          ScarlettResource::Unwrap(remappedTitle.Get()) != original.Get());
+    std::puts("PASS: exact same-VA CUSTOM join preserves GPU bytes and rejects reuse after remap");
+    return true;
+}
+
 bool RunLateJoinOracle(FamilyFixture& fixture, Queue& consumer)
 {
     constexpr auto window = kWindows[kJoin];
@@ -2385,6 +2480,7 @@ bool RunMigrationAdmissionOracle(FamilyFixture& fixture)
 int main(int argc, char** argv)
 try {
     const bool lateJoin = argc == 2 && std::strcmp(argv[1], "--join") == 0;
+    const bool exactStandaloneJoin = argc == 2 && std::strcmp(argv[1], "--exact-standalone-join") == 0;
     const bool skinningLayout = argc == 2 && std::strcmp(argv[1], "--skinning-layout") == 0;
     const bool reservedBuffer = argc == 2 && std::strcmp(argv[1], "--reserved-buffer") == 0;
     const bool tiledFamily = argc == 2 && std::strcmp(argv[1], "--tiled-family") == 0;
@@ -2401,7 +2497,7 @@ try {
     const bool directHeap = argc == 3 && std::strcmp(argv[1], "--direct-heap") == 0;
     const bool standaloneHeap = argc == 3 && std::strcmp(argv[1], "--standalone-heap") == 0;
     const bool requireDependencies = argc == 2 && std::strcmp(argv[1], "--require") == 0;
-    if (argc != 1 && !lateJoin && !skinningLayout && !reservedBuffer && !tiledFamily && !joinedShader && !expand && !reserve && !indirect && !query && !titleQueue && !wholeCopy && !stagedCopy && !predicatedCopy && !busy && !directHeap &&
+    if (argc != 1 && !lateJoin && !exactStandaloneJoin && !skinningLayout && !reservedBuffer && !tiledFamily && !joinedShader && !expand && !reserve && !indirect && !query && !titleQueue && !wholeCopy && !stagedCopy && !predicatedCopy && !busy && !directHeap &&
         !standaloneHeap && !requireDependencies) {
         std::fputs("usage: d3d12_xs_writable_alias_gpu_test.exe [--require|--join|--skinning-layout|--reserved-buffer|--tiled-family|--join-shader|--expand|--reserve|--indirect|--query|--queue|--whole-copy|--staged-copy|--predicated-copy|--busy-admission|--direct-heap <dxcompiler.dll>|--standalone-heap <dxcompiler.dll>]\n", stderr);
         return 2;
@@ -2420,11 +2516,12 @@ try {
     }
     PhysicalFixture physical;
     if (!physical.Load() || !CreateNativeDevice(device)) {
-        std::puts(strict ? "FAIL: XMem or a native D3D12 device unavailable" :
+        std::puts((strict || exactStandaloneJoin) ? "FAIL: XMem or a native D3D12 device unavailable" :
             "SKIP: XMem or a native D3D12 device unavailable");
-        return strict ? 2 : 0;
+        return (strict || exactStandaloneJoin) ? 2 : 0;
     }
     FamilyFixture fixture{*device.Get(), physical};
+    if (exactStandaloneJoin) return RunExactStandaloneJoinOracle(fixture) ? 0 : 1;
     if (wholeCopy || stagedCopy) return RunWholeBufferCopyOracle(fixture, stagedCopy) ? 0 : 1;
     if (predicatedCopy) return RunPredicatedBufferCopyOracle(fixture) ? 0 : 1;
     if (expand) return RunExpansionMigrationOracle(fixture) ? 0 : 1;

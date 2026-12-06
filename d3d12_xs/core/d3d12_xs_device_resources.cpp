@@ -639,7 +639,8 @@ HRESULT MaterializeLazyUmaResource(
         created.Get(), budget, budget ? actualBytes : 0ull, IsLocalL1Heap(actualHeap),
         life, &RetireNativeResourceIdentity);
     if (FAILED(chargeHr)) return chargeHr;
-    if (self.MayMaterializeProjectedBuffer() && actualHeap.Type == D3D12_HEAP_TYPE_DEFAULT &&
+    if (self.MayMaterializeProjectedBuffer() &&
+        (actualHeap.Type == D3D12_HEAP_TYPE_DEFAULT || pc_compat::IsGpuOnlyNonLocalBufferHeap(actualHeap)) &&
         initialState == D3D12_RESOURCE_STATE_COMMON) {
         const XMemCompatPhysicalAliasQuery window{self.TitleAddress(), ctx->scarlettDesc.Width};
         pc_compat::mapped_identity::PhysicalLayoutLease layout;
@@ -2900,7 +2901,8 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
         using Mapping = pc_compat::ScarlettPhysicalMappingCategory;
         const auto mapping = xmemMetadata.mappingCategory;
         spec.mayMaterializeProjectedBuffer = self->lifecycleState && self->lifecycleState->writableBufferFamilies &&
-            isBuffer && isDefaultHeap && heap.Type == D3D12_HEAP_TYPE_DEFAULT &&
+            isBuffer && isDefaultHeap &&
+            (heap.Type == D3D12_HEAP_TYPE_DEFAULT || pc_compat::IsGpuOnlyNonLocalBufferHeap(heap)) &&
             initialState == D3D12_RESOURCE_STATE_COMMON && native.Flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS &&
             (mapping == Mapping::DynamicPhysicalPool || mapping == Mapping::AliasedPhysicalSection ||
              mapping == Mapping::StaticGraphicsSection || mapping == Mapping::ReservedOrUnmapped);

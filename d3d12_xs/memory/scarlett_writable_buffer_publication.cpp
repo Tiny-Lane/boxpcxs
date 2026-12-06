@@ -40,6 +40,9 @@ public:
         UINT64 titleBase;
         UINT64 logicalBytes;
         UINT64 nativeOrigin;
+        // Standalone title registrations retain their original allocation
+        // extent. A joined projection trims that extent to logicalBytes.
+        UINT64 standaloneBackingBytes = 0ull;
     };
     struct JoinedProjection {
         Projection projection;
@@ -126,8 +129,12 @@ public:
         if (!proxy || proxy->TitleRegistrationRegistryId() != registryId_ ||
             proxy->TitleRegistrationToken() != binding.token) return {};
         const auto matches = [&](const Projection& member) noexcept {
+            const bool standalone = member.standaloneBackingBytes != 0ull;
+            const UINT64 backingBytes = standalone ? member.standaloneBackingBytes : member.logicalBytes;
             return member.token == binding.token && member.titleBase == binding.baseAddress &&
-                member.nativeOrigin == binding.nativeBaseOffset && member.logicalBytes == binding.backingBytes;
+                member.nativeOrigin == binding.nativeBaseOffset &&
+                binding.isProjectedBuffer == !standalone && binding.scarlettDesc.Width == member.logicalBytes &&
+                binding.backingBytes == backingBytes;
         };
         const auto it = std::lower_bound(members_.begin(), members_.end(), binding.token,
             [](const Projection& member, UINT64 token) { return member.token < token; });
@@ -159,14 +166,16 @@ private:
     const IUnknown* backing_ = nullptr;
 };
 
-bool CanShareColdBacking(const ScarlettResource& proxy, const D3D12_RESOURCE_DESC& desc) noexcept
+bool CanShareColdBacking(const ScarlettResource& proxy, const D3D12_RESOURCE_DESC& desc,
+    bool exactNonLocalJoin = false) noexcept
 {
     const auto& planned = proxy.PlannedNativeDesc();
     const auto& heap = proxy.PlannedHeap();
     return proxy.MayMaterializeProjectedBuffer() && proxy.IsDefaultHeap() &&
         proxy.ActiveCpuAddress() == reinterpret_cast<const void*>(static_cast<UINT_PTR>(proxy.TitleAddress())) &&
         proxy.InitialState() == D3D12_RESOURCE_STATE_COMMON &&
-        heap.Type == D3D12_HEAP_TYPE_DEFAULT && heap.CreationNodeMask == 1u &&
+        (heap.Type == D3D12_HEAP_TYPE_DEFAULT || (exactNonLocalJoin && IsGpuOnlyNonLocalBufferHeap(heap))) &&
+        heap.CreationNodeMask == 1u &&
         heap.VisibleNodeMask == 1u && planned.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
         planned.Format == desc.Format && planned.Layout == desc.Layout && planned.Flags == desc.Flags;
 }
@@ -193,7 +202,7 @@ mapped_identity::PhysicalLayoutLease GetWritableBufferBackingLayout(ID3D12Resour
 mapped_identity::PhysicalLayoutLease GetWritableBufferRegistrationLayout(
     const ScarlettResourceAddressRegistry::ResolvedEntry& binding) noexcept
 {
-    if (!binding.native || !binding.isProjectedBuffer || !binding.token) return {};
+    if (!binding.native || !binding.token) return {};
     const auto tag = ReadWritableBufferLayoutTag(*binding.native.Get());
     return tag ? tag->LeaseFor(binding) : nullptr;
 }
@@ -340,14 +349,32 @@ try
     Microsoft::WRL::ComPtr<WritableBufferLayoutTag> tag;
     std::vector<mapped_identity::PhysicalLayoutLease> retained{plan.physicalLayout};
     std::vector<std::pair<UINT64, UINT64>> coverage;
+    mapped_identity::PhysicalLayoutLease standaloneLayout;
+    std::vector<WritableBufferLayoutTag::Projection> standaloneRegistrations;
     UINT64 nativeOrigin = 0ull;
     for (const auto& member : plan.members) {
         if (!member.binding.hasNative) continue;
         ScarlettResourceAddressRegistry::ResolvedEntry existing;
         if (!registry_->ResolveBufferRegistration(member.binding.token, existing) || !existing.native)
             return HRESULT_FROM_WIN32(ERROR_RETRY);
-        if (!existing.isProjectedBuffer || GetWritableBufferTileLayout(*existing.native.Get()) ||
+        if (GetWritableBufferTileLayout(*existing.native.Get()) ||
             (backing && existing.native.Get() != backing.Get())) return S_FALSE;
+        const bool exactWindow = existing.baseAddress == TitleAddress() &&
+            existing.nativeBaseOffset == 0ull && existing.scarlettDesc.Width == ScarlettDesc().Width &&
+            existing.scarlettDesc.Flags == ScarlettDesc().Flags && existing.desc.Width == ScarlettDesc().Width;
+        D3D12_HEAP_PROPERTIES heap{};
+        const bool nonLocal = SUCCEEDED(existing.native->GetHeapProperties(&heap, nullptr)) &&
+            IsGpuOnlyNonLocalBufferHeap(heap);
+        if (nonLocal && !exactWindow) return S_FALSE;
+        const bool exactNonLocal = nonLocal && exactWindow;
+        if (!existing.isProjectedBuffer && !exactNonLocal) return S_FALSE;
+        if (exactNonLocal) {
+            const auto* proxy = ScarlettResource::TryFromResource(existing.proxy.Get());
+            if (!proxy || !proxy->IsDefaultHeap() || proxy->TitleRegistrationToken() != existing.token ||
+                proxy->ActiveCpuAddress() != reinterpret_cast<const void*>(static_cast<UINT_PTR>(TitleAddress()))) {
+                return S_FALSE;
+            }
+        }
         const bool memberAfterSeed = member.nativeOrigin >= seed->nativeOrigin;
         const UINT64 delta = memberAfterSeed ? member.nativeOrigin - seed->nativeOrigin :
             seed->nativeOrigin - member.nativeOrigin;
@@ -357,12 +384,22 @@ try
         if (!backing) {
             backing = existing.native;
             tag = ReadWritableBufferLayoutTag(*backing.Get());
-            if (!tag || !CanShareColdBacking(*this, existing.desc)) return S_FALSE;
+            if (!CanShareColdBacking(*this, existing.desc, exactNonLocal)) return S_FALSE;
             nativeOrigin = origin;
         }
         if (origin != nativeOrigin) return S_FALSE;
-        auto lease = tag->LeaseFor(existing);
+        // A standalone backing can only prove the exact window whose lease
+        // was captured before its initial upload. Never reconstruct it from
+        // the current VA mapping when attaching a second title resource.
+        auto lease = existing.isProjectedBuffer
+            ? (tag ? tag->LeaseFor(existing) : nullptr)
+            : GetStandaloneWritableBufferLayout(*backing.Get());
         if (!lease) return S_FALSE;
+        if (!existing.isProjectedBuffer && !tag) {
+            standaloneLayout = lease;
+            standaloneRegistrations.push_back({existing.token, existing.baseAddress, existing.scarlettDesc.Width,
+                existing.nativeBaseOffset, existing.backingBytes});
+        }
         if (std::find(retained.begin(), retained.end(), lease) == retained.end()) {
             retained.push_back(std::move(lease));
         }
@@ -415,6 +452,21 @@ try
     if (!lazySpec_.fn || ownedBacking_.load(std::memory_order_relaxed) || ownedRegistration_.Valid())
         return HRESULT_FROM_WIN32(ERROR_RETRY);
 
+    const bool installTag = !tag;
+    if (installTag) {
+        if (!standaloneLayout || standaloneRegistrations.empty() || nativeOrigin != 0ull) return S_FALSE;
+        std::sort(standaloneRegistrations.begin(), standaloneRegistrations.end(),
+            [](const auto& a, const auto& b) noexcept { return a.token < b.token; });
+        // The native is already visible and can be inspected while publication
+        // is pending. Describe only its existing, tracked registrations now;
+        // the new token is added by the registry's commit callback.
+        tag.Attach(new (std::nothrow) WritableBufferLayoutTag(standaloneLayout, registry_->RegistryId(),
+            std::move(standaloneRegistrations)));
+        if (!tag) return E_OUTOFMEMORY;
+        if (!tag->IndexBacking(*backing.Get())) return HRESULT_FROM_WIN32(ERROR_RETRY);
+        const HRESULT hr = backing->SetPrivateDataInterface(kWritableBufferLayoutGuid, tag.Get());
+        if (FAILED(hr)) return hr;
+    }
     struct JoinPublication {
         WritableBufferLayoutTag& tag;
         std::unique_ptr<WritableBufferLayoutTag::JoinedProjection>& projection;
@@ -425,7 +477,12 @@ try
             auto& join = *static_cast<JoinPublication*>(context);
             join.tag.PublishJoin(std::move(join.projection));
         }, .context = &publish, .joinExistingBacking = true});
-    if (FAILED(attach)) return attach;
+    if (FAILED(attach)) {
+        if (installTag) {
+            static_cast<void>(backing->SetPrivateDataInterface(kWritableBufferLayoutGuid, nullptr));
+        }
+        return attach;
+    }
 
     native_ = std::move(backing);
     nativeBufferOrigin_ = nativeOrigin;

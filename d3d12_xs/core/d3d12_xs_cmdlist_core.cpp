@@ -9,6 +9,7 @@
 #include "../scarlett_fence.h"
 #include "../memory/scarlett_translated_page_directory.h"
 #include "../memory/scarlett_writable_buffer_publication.h"
+#include "../memory/scarlett_writable_buffer_use.h"
 #include "../scarlett_gpu_written_tracker.h"
 
 #include <algorithm>
@@ -591,29 +592,41 @@ void LogComputeBufferAliasFailure(
     const auto peer = lookup(failure.peer.resource);
     const auto nativeLayout = [](ID3D12Resource* resource) noexcept {
         D3D12_HEAP_PROPERTIES heap{};
-        if (!resource) return std::pair{D3D12_RESOURCE_DESC{}, heap.Type};
+        if (!resource) return std::pair{D3D12_RESOURCE_DESC{}, heap};
         resource->GetHeapProperties(&heap, nullptr);
-        return std::pair{resource->GetDesc(), heap.Type};
+        return std::pair{resource->GetDesc(), heap};
     };
     const auto [writerDesc, writerHeap] = nativeLayout(failure.writer.resource);
     const auto [peerDesc, peerHeap] = nativeLayout(failure.peer.resource);
     // A failing copy intersection alone does not establish a full backing projection.
-    char msg[1280]{};
+    const auto hasStandaloneLayout = [](ID3D12Resource* resource) noexcept {
+        return resource && pc_compat::GetStandaloneWritableBufferLayout(*resource);
+    };
+    const auto hasFamilyLayout = [](ID3D12Resource* resource) noexcept {
+        return resource && pc_compat::GetWritableBufferBackingLayout(*resource);
+    };
+    char msg[1536]{};
     const int n = std::snprintf(msg, sizeof(msg),
         "[pc_compat][compute_uav_alias_failure] list=%p native=%p recGen=%llu cs=%s "
         "hr=0x%08lX reason=%s writers=%zu opaque=%u unscanned=%u unresolved=%u "
         "writer(native=%p title=0x%llX token=%llu range=[0x%llX,0x%llX) shadow=%p) "
         "peer(native=%p title=0x%llX token=%llu range=[0x%llX,0x%llX) shadow=%p) "
-        "writerLayout(width=0x%llX backing=0x%llX flags=0x%X heap=%u) "
-        "peerLayout(width=0x%llX backing=0x%llX flags=0x%X heap=%u)%s\r\n",
+        "writerLayout(width=0x%llX backing=0x%llX flags=0x%X heap=%u cpuPage=%u pool=%u standaloneLease=%u familyLease=%u projected=%u) "
+        "peerLayout(width=0x%llX backing=0x%llX flags=0x%X heap=%u cpuPage=%u pool=%u standaloneLease=%u familyLease=%u projected=%u)%s\r\n",
         &list, list.desktop.Get(), list.recordingGeneration, hash, static_cast<DWORD>(hr),
         failure.reason ? failure.reason : "unknown", writerCount,
         static_cast<unsigned>(opaque), static_cast<unsigned>(unscanned), static_cast<unsigned>(unresolved),
         failure.writer.resource, writer.baseAddress, writer.token, failure.writer.begin, failure.writer.end,
         failure.writer.shadow, failure.peer.resource, peer.baseAddress, peer.token,
         failure.peer.begin, failure.peer.end, failure.peer.shadow,
-        writerDesc.Width, writer.backingBytes, static_cast<UINT>(writerDesc.Flags), static_cast<UINT>(writerHeap),
-        peerDesc.Width, peer.backingBytes, static_cast<UINT>(peerDesc.Flags), static_cast<UINT>(peerHeap),
+        writerDesc.Width, writer.backingBytes, static_cast<UINT>(writerDesc.Flags), static_cast<UINT>(writerHeap.Type),
+        static_cast<UINT>(writerHeap.CPUPageProperty), static_cast<UINT>(writerHeap.MemoryPoolPreference),
+        static_cast<UINT>(hasStandaloneLayout(failure.writer.resource)),
+        static_cast<UINT>(hasFamilyLayout(failure.writer.resource)), static_cast<UINT>(writer.isProjectedBuffer),
+        peerDesc.Width, peer.backingBytes, static_cast<UINT>(peerDesc.Flags), static_cast<UINT>(peerHeap.Type),
+        static_cast<UINT>(peerHeap.CPUPageProperty), static_cast<UINT>(peerHeap.MemoryPoolPreference),
+        static_cast<UINT>(hasStandaloneLayout(failure.peer.resource)),
+        static_cast<UINT>(hasFamilyLayout(failure.peer.resource)), static_cast<UINT>(peer.isProjectedBuffer),
         coverageDetails);
     AppendCloseFailLogLine(msg, (std::min)(n, static_cast<int>(sizeof(msg) - 1u)));
 }

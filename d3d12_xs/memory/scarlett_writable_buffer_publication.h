@@ -7,6 +7,14 @@
 
 namespace pc_compat {
 
+inline bool IsGpuOnlyNonLocalBufferHeap(const D3D12_HEAP_PROPERTIES& heap) noexcept
+{
+    return heap.Type == D3D12_HEAP_TYPE_CUSTOM &&
+        heap.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE &&
+        heap.MemoryPoolPreference == D3D12_MEMORY_POOL_L0 &&
+        heap.CreationNodeMask == 1u && heap.VisibleNodeMask == 1u;
+}
+
 class ScarlettResource;
 class ScarlettCommandSubmission;
 
