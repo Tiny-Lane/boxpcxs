@@ -1173,7 +1173,8 @@ bool TryRecordTranslatedExecuteIndirect(
     bool isMesh, bool isIndexed, TranslatedDrawCounters& counters,
     const char** outSkipReason,
     bool clampDispatchedPso,
-    bool signatureMutatesState) noexcept
+    bool signatureMutatesState,
+    const IndirectMeshStatistics* statistics) noexcept
 {
     if (!cmdSig || !maxCommandCount || !argumentBuffer) {
         return Skip(counters.skipInvalidDraw, "translated-invalid-execute-indirect", outSkipReason);
@@ -1207,8 +1208,16 @@ bool TryRecordTranslatedExecuteIndirect(
             BindIndexBuffer(ctx, ctx.indexBuffer);
         }
     }
+    if (statistics) {
+        ctx.cmdList->BeginQuery(statistics->heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, 0u);
+    }
     ctx.cmdList->ExecuteIndirect(
         cmdSig, maxCommandCount, argumentBuffer, argumentBufferOffset, countBuffer, countBufferOffset);
+    if (statistics) {
+        ctx.cmdList->EndQuery(statistics->heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, 0u);
+        ctx.cmdList->ResolveQueryData(statistics->heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1,
+            0u, 1u, statistics->readback, statistics->offset);
+    }
     if (ctx.stateCache && signatureMutatesState) {
         // Indirect signatures with root/IA args may mutate root constants or IA views on the GPU.
         ctx.stateCache->InvalidateRootArguments();

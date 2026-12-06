@@ -11,6 +11,8 @@
 #include "../../translated/compute_resource_access.h"
 #include "../../translated/graphics_resource_access.h"
 
+#include <cwchar>
+
 namespace pc_compat::d3d12_internal {
 
 using namespace translated_gfx_detail;
@@ -108,6 +110,42 @@ bool IndirectMeshProbeRequested() noexcept
         wchar_t value[2]{};
         return GetEnvironmentVariableW(L"PC_COMPAT_D3D12_INDIRECT_MESH_PROBE", value, 2u) == 1u &&
             value[0] == L'1' && pc_compat::ScarlettGbufferCapture::IsEnabled();
+    }();
+    return enabled;
+}
+
+bool IndirectMeshProbeMatchesShader(const uint8_t* sha) noexcept
+{
+    // The selector uses the same little-endian SHA prefix printed in the
+    // capture reader. Keep an invalid selector from sampling an unrelated draw.
+    struct Filter {
+        DWORD length;
+        bool valid;
+        UINT64 prefix;
+    };
+    static const Filter filter = []() noexcept -> Filter {
+        wchar_t value[17]{};
+        const DWORD length = GetEnvironmentVariableW(
+            L"PC_COMPAT_D3D12_INDIRECT_MESH_PROBE_SHADER", value, 17u);
+        if (length == 0u) return {0u, true, 0u};
+        if (length != 16u || std::wcsspn(value, L"0123456789abcdefABCDEF") != 16u) {
+            return {length, false, 0u};
+        }
+        return {length, true, std::wcstoull(value, nullptr, 16)};
+    }();
+    if (filter.length == 0u) return true;
+    if (!filter.valid || !sha) return false;
+    UINT64 prefix = 0;
+    std::memcpy(&prefix, sha, sizeof(prefix));
+    return prefix == filter.prefix;
+}
+
+bool IndirectMeshStatisticsRequested() noexcept
+{
+    static const bool enabled = []() noexcept {
+        wchar_t value[2]{};
+        return GetEnvironmentVariableW(L"PC_COMPAT_D3D12_INDIRECT_MESH_PROBE_STATS", value, 2u) == 1u &&
+            value[0] == L'1';
     }();
     return enabled;
 }
@@ -952,6 +990,7 @@ bool ExecuteClampedIndirectChunks(
     UINT64 totalRecords64,
     UINT64 hardCapRecords64,
     bool allowBatchOpen,
+    const uint8_t* meshSha,
     ExecuteChunkFn&& executeChunk,
     IndirectSkipBucket& outFailureBucket) noexcept
 {
@@ -972,6 +1011,7 @@ bool ExecuteClampedIndirectChunks(
             chunkCount == 1u && !clampCtx.hasCount && IndirectMeshProbeRequested() &&
             sync_diag::ActiveRing() && list.activePassShared &&
             list.activePassShared->NextCaptureFrame().scene == pc_compat::ScarlettGbufferCapture::Target3dFrame() &&
+            IndirectMeshProbeMatchesShader(meshSha) &&
             (!list.indirectClampScratch || list.indirectClampScratch->RecordingGeneration() != list.recordingGeneration ||
              !list.indirectClampScratch->HasMeshProbe());
         if (!ClampIndirectChunk(
@@ -985,9 +1025,10 @@ bool ExecuteClampedIndirectChunks(
             const UINT64 titleVa = clampCtx.resolvedArg.TitleVaAtNativeOffset(payloadOffset);
             sync_diag::Note(sync_diag::IndirectMeshProbe, sync_diag::Ptr(list.desktop.Get()),
                 list.recordingGeneration, sync_diag::Ptr(clampCtx.resolvedArg.resource.Get()),
-                payloadOffset, titleVa, list.recentOpTotal);
+                payloadOffset, titleVa, list.recentOpTotal, IndirectMeshStatisticsRequested());
         }
-        if (!executeChunk(chunkCount, chunkRecordBase, chunkArgBytes, clampedOffset, appendedClamp, outFailureBucket)) {
+        if (!executeChunk(chunkCount, chunkRecordBase, chunkArgBytes, clampedOffset,
+                appendedClamp, sampleMesh, outFailureBucket)) {
             return false;
         }
         remaining -= chunkCount;
@@ -1178,8 +1219,8 @@ void ScarlettCommandList::FinalizeTranslatedIndirectScratch() noexcept
         static std::atomic_uint64_t probeSequence{0u};
         const bool sampleBudget = sync_diag::ActiveRing() && (indirectClampScratch->HasMeshProbe() ||
             (probeSequence.fetch_add(1u, std::memory_order_relaxed) & 31u) == 0u);
-        ComPtr<ID3D12Resource> probe;
-        if (sampleBudget) {
+        ComPtr<ID3D12Resource> probe(indirectClampScratch->BudgetProbe(recordingGeneration));
+        if (sampleBudget && !probe) {
             probe = indirectClampPass->CreateBudgetProbe();
             if (probe && !computeRecording.RetainExternalObject(probe.Get())) probe.Reset();
         }
@@ -1355,9 +1396,9 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
 
         IndirectSkipBucket computeFailBucket = IndirectSkipBucket::ExecFail;
         const bool computeOk = ExecuteClampedIndirectChunks(
-            *this, clampCtx, totalRecords64, hardCapRecords64, allowBatchOpen,
-            [&](UINT chunkCount, UINT64, UINT64 chunkArgBytes,
-                UINT64 clampedOffset, bool appendedClamp, IndirectSkipBucket& failBucket) noexcept -> bool {
+            *this, clampCtx, totalRecords64, hardCapRecords64, allowBatchOpen, nullptr,
+            [&](UINT chunkCount, UINT64, UINT64 chunkArgBytes, UINT64 clampedOffset,
+                bool appendedClamp, bool, IndirectSkipBucket& failBucket) noexcept -> bool {
                 bool mayMutateLiveBatchInputs = false;
                 const bool ok = TryRecordTranslatedIndirectCompute(
                     effectiveComputeCmdSig, chunkCount, indirectClampScratch->Arguments(), clampedOffset,
@@ -1482,9 +1523,9 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
     const bool allowBatchForDraw = allInputsGpuImmutableUpload || !gfx::HasOpaqueGraphicsBufferUavAccess(plan);
     IndirectSkipBucket gfxFailBucket = IndirectSkipBucket::ExecFail;
     const bool gfxOk = ExecuteClampedIndirectChunks(
-        *this, clampCtx, totalRecords64, hardCapRecords64, allowBatchForDraw,
-        [&](UINT chunkCount, UINT64 chunkRecordBase, UINT64 chunkArgBytes,
-            UINT64 clampedOffset, bool appendedClamp, IndirectSkipBucket& failBucket) noexcept -> bool {
+        *this, clampCtx, totalRecords64, hardCapRecords64, allowBatchForDraw, plan.primarySha256.data(),
+        [&](UINT chunkCount, UINT64 chunkRecordBase, UINT64 chunkArgBytes, UINT64 clampedOffset,
+            bool appendedClamp, bool sampleMesh, IndirectSkipBucket& failBucket) noexcept -> bool {
             if (chunkRecordBase > 0ull) {
                 resolvers.umaUavCount = 0u;
                 resolvers.aliasTwinWrittenSourceCount = 0u;
@@ -1513,6 +1554,26 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 isMesh ? pc_compat::gpu_pass_profiler::PassKind::GfxMeshSha
                        : pc_compat::gpu_pass_profiler::PassKind::GfxDrawSha,
                 pc_compat::gpu_pass_profiler::ShaPrefix64(plan.primarySha256.data()));
+            ComPtr<ID3D12QueryHeap> queryHeap;
+            ComPtr<ID3D12Resource> statsReadback;
+            gfx::IndirectMeshStatistics statistics{};
+            if (sampleMesh && IndirectMeshStatisticsRequested() && listType == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+                ComPtr<ID3D12Device> deviceHolder;
+                ID3D12Device* device = ResolveDesktopDevice(*this, deviceHolder);
+                D3D12_FEATURE_DATA_D3D12_OPTIONS9 options{};
+                if (device && SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS9,
+                        &options, sizeof(options))) && options.MeshShaderPipelineStatsSupported) {
+                    const D3D12_QUERY_HEAP_DESC desc{D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1, 1u, 0u};
+                    if (SUCCEEDED(device->CreateQueryHeap(&desc, IID_PPV_ARGS(queryHeap.GetAddressOf())))) {
+                        statsReadback = indirectClampPass->CreateBudgetProbe(/*withMeshStatistics=*/true);
+                        if (statsReadback && computeRecording.RetainExternalObject(queryHeap.Get()) &&
+                            computeRecording.RetainExternalObject(statsReadback.Get())) {
+                            statistics = {queryHeap.Get(), statsReadback.Get(),
+                                pc_compat::ScarlettIndirectClampPass::kMeshStatisticsOffset};
+                        }
+                    }
+                }
+            }
             const bool recorded = gfx::TryRecordTranslatedExecuteIndirect(
                 ctx, preparedSig.nativeCmdSig.Get(), chunkCount,
                 indirectClampScratch->Arguments(), clampedOffset,
@@ -1520,7 +1581,10 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 hasCount ? clampedOffset + chunkArgBytes : 0ull,
                 isMesh, isIndexed, g_translatedIndirectGfxCounters, &reason,
                 /*clampDispatchedPso=*/!appendedClamp,
-                /*signatureMutatesState=*/false);
+                /*signatureMutatesState=*/false, statistics.heap ? &statistics : nullptr);
+            if (recorded && statistics.heap) {
+                indirectClampScratch->SetMeshStatisticsProbe(statsReadback.Get());
+            }
             (void)FinishUavShadowPostSyncForDraw(desktop.Get(), descriptors.get(), recorded, resolvers);
             EmitMergedPostDrawBarriers(desktop.Get(), recorded, resolvers, postBarriers.data(), barrierCount);
             if (!recorded) {

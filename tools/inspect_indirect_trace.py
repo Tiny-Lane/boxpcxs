@@ -17,10 +17,13 @@ NATIVE_LIST_OPERATION, CAPTURE_LIST_SUBMIT = 58, 68
 INDIRECT_MESH_PROBE, INDIRECT_MESH_SAMPLE = 69, 70
 CAPTURE_PIXEL_BINDING = 71
 CAPTURE_HIZ_BINDING = 72
+CAPTURE_CULL_WRITE_SCOPE = 75
+INDIRECT_MESH_STATISTICS, INDIRECT_MESH_RASTER_STATISTICS = 76, 77
 LIST_BUDGET = 1 << 27
 MAX_RECORD_COST = 1 << 26
 COUNTED, SECOND_FLAG = 0x100, 0x200
 MASK32 = (1 << 32) - 1
+UNKNOWN_END = (1 << 64) - 1
 
 
 def entries(data):
@@ -173,14 +176,30 @@ def describe_frame(rows, token, recording, limit):
 def describe_frame_mesh_samples(rows, token, recordings, limit):
     probes = {}
     samples = []
+    cull_writers = {}
+    mesh_shaders = {}
+    queue_positions = {}
+    mesh_statistics = {}
+    raster_statistics = {}
     for seq, kind, args in rows:
+        if kind == CAPTURE_LIST_SUBMIT and args[1] == token:
+            queue, _, native, generation, fence, value, _ = args
+            queue_positions.setdefault((native, generation), []).append((queue, fence, value))
+        elif kind == CAPTURE_CULL_WRITE_SCOPE:
+            cull_writers.setdefault(args[2], []).append((seq, args))
         recording = args[:2]
         if recording not in recordings:
             continue
-        if kind == INDIRECT_MESH_PROBE:
+        if kind == NATIVE_LIST_OPERATION and (args[5] >> 32) & 0xff == 5:
+            mesh_shaders.setdefault(args[:3], args[3])
+        elif kind == INDIRECT_MESH_PROBE:
             probes[recording] = (seq, args)
         elif kind == INDIRECT_MESH_SAMPLE and args[2] == token:
             samples.append((seq, args, probes.get(recording)))
+        elif kind == INDIRECT_MESH_STATISTICS and args[2] == token:
+            mesh_statistics[args[:4]] = args[4:]
+        elif kind == INDIRECT_MESH_RASTER_STATISTICS and args[2] == token:
+            raster_statistics[args[:4]] = args[4:]
 
     matched_count = sum(probe is not None for _, _, probe in samples)
     print(f"retained GPU Mesh samples: {len(samples)} ({matched_count} with matching probes)")
@@ -189,12 +208,64 @@ def describe_frame_mesh_samples(rows, token, recordings, limit):
         source_x, dest_x = source_and_dest_x & MASK32, source_and_dest_x >> 32
         print(f"mesh sample {seq}: list=0x{native:x}/{generation} fence={fence} "
               f"sourceX={source_x} converted=({dest_x},{y},{z})")
+        statistics = mesh_statistics.get(args[:4])
+        raster = raster_statistics.get(args[:4])
+        if statistics is not None:
+            ms, primitives, amplification = statistics
+            print(f"  pipeline statistics: MSInvocations={ms} MSPrimitives={primitives} "
+                  f"ASInvocations={amplification}")
+        if raster is not None:
+            clip, clipped, ps = raster
+            print(f"  raster statistics: CInvocations={clip} CPrimitives={clipped} PSInvocations={ps}")
         if probe is not None:
-            probe_seq, (_, _, resource, offset, title_va, op, _) = probe
+            probe_seq, (_, _, resource, offset, title_va, op, statistics_requested) = probe
+            mesh_sha = mesh_shaders.get((native, generation, op))
             print(f"  mesh probe {probe_seq}: resource=0x{resource:x} offset={offset} "
-                  f"titleVA=0x{title_va:x} op={op}")
+                  f"titleVA=0x{title_va:x} op={op}"
+                  + (f" mesh-prefix=0x{mesh_sha:016x}" if mesh_sha is not None else ""))
+            describe_mesh_cull_scopes(cull_writers.get(resource, []), probe, queue_positions, limit)
+            if statistics_requested and (statistics is None or raster is None):
+                print("  requested pipeline statistics incomplete or unavailable")
         else:
             print("  probe request for this recording was not retained")
+
+
+def describe_mesh_cull_scopes(writers, probe, queue_positions, limit):
+    probe_seq, request = probe
+    offset = request[3]
+    matching = []
+    unknown = 0
+    for writer_seq, writer in writers:
+        if writer[:2] == request[:2]:
+            order = "same list"
+            if writer_seq >= probe_seq:
+                continue
+        else:
+            # A recording can be replayed. Use only unambiguous retirement
+            # order within a single queue and fence timeline. Cross-queue
+            # overlap establishes a candidate without an ordering guarantee.
+            earlier = queue_positions.get(writer[:2], [])
+            later = queue_positions.get(request[:2], [])
+            if len(earlier) != 1 or len(later) != 1:
+                continue
+            a, b = earlier[0], later[0]
+            if a[0] != b[0]:
+                order = "different queue, dependency unverified"
+            elif a[1] and a[1] == b[1] and 0 < a[2] < b[2]:
+                order = "earlier submission on the same queue"
+            else:
+                continue
+        _, _, _, _, begin, end, _ = writer
+        if end == UNKNOWN_END:
+            unknown += 1
+        # A mesh X is one DWORD even for an Xbox X-only signature.
+        elif begin <= offset and offset + 4 <= end:
+            matching.append((writer_seq, writer, order))
+    if unknown:
+        print(f"  unbounded candidate cull scopes on this resource: {unknown}")
+    for writer_seq, (native, generation, _, sha, begin, end, op), order in matching[-limit:]:
+        print(f"  possible cull writer {writer_seq}: list=0x{native:x}/{generation} "
+              f"sha=0x{sha:016x} native-bytes=[{begin},{end}) op={op} ({order})")
 
 
 def describe_frame_hiz_bindings(rows, recordings, limit):
@@ -203,16 +274,17 @@ def describe_frame_hiz_bindings(rows, recordings, limit):
     if not bindings:
         return
     mirrored = sum(resource != 0 for _, (_, _, _, resource, _, _, _) in bindings)
-    print(f"Hi-Z table bindings: {len(bindings)} ({mirrored} with a native mirror resource)")
+    print(f"Hi-Z table bindings: {len(bindings)} ({mirrored} with a resolved resource)")
     for seq, (native, generation, sha, resource, indices, mips, layers) in bindings[-limit:]:
         heap_slot = indices & MASK32
         root_slot, relative = (indices >> 32) & 0xff, (indices >> 40) & 0xff
         role = "UAV" if (indices >> 48) & 1 else "SRV"
         binding = "lease" if (indices >> 49) & 1 else "direct"
+        source = "published" if (indices >> 50) & 1 else "mirror"
         fmt, mip, mip_count, plane = ((mips >> shift) & 0xffff for shift in (0, 16, 32, 48))
         array, array_count, token = layers & 0xffff, (layers >> 16) & 0xffff, layers >> 32
-        view = (f"mirror=0x{resource:x} fmt={fmt} mip={mip}+{mip_count} "
-                f"array={array}+{array_count} plane={plane}") if resource else "mirror=unknown"
+        view = (f"{source}=0x{resource:x} fmt={fmt} mip={mip}+{mip_count} "
+                f"array={array}+{array_count} plane={plane}") if resource else "resource=unknown"
         print(f"Hi-Z {seq}: list=0x{native:x}/{generation} sha=0x{sha:016x} "
               f"{role} root={root_slot}/{relative} heap={heap_slot} {binding} "
               f"{view} token=0x{token:08x}")

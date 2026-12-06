@@ -575,8 +575,19 @@ Targeted coverage in `d3d12_xs_binding_uma_coherency_test.exe` includes `--root-
   the submitted frame token for `inspect_indirect_trace.py --frame-token`.
   `PC_COMPAT_D3D12_INDIRECT_MESH_PROBE=1` adds at most one eligible
   single-record Mesh sample per recording of the target frame. The existing
-  retirement readback supplies the original X and converted XYZ. Command
-  conversion still enforces input and per-record limits with diagnostics off.
+  retirement readback supplies the original X and converted XYZ. Set
+  `PC_COMPAT_D3D12_INDIRECT_MESH_PROBE_SHADER` to the 16-digit hexadecimal
+  `mesh-prefix` reported by the capture reader to sample only that Mesh
+  program. With `PC_COMPAT_D3D12_INDIRECT_MESH_PROBE_STATS=1`, a supported
+  desktop device records pipeline statistics for that one native draw on
+  its direct command list. The same retirement readback publishes Mesh,
+  amplification, clipper and pixel counters in events 76–77. Event 75
+  records native UAV view bounds for selected cull and
+  instance-packing programs. The reader reports view ranges containing the
+  sampled X DWORD, with the recording or queue ordering it can establish.
+  The ranges describe potential shader writes. The Hi-Z binding trace
+  includes UAV views recovered from the bound table lease. Command conversion
+  still enforces input and per-record limits with diagnostics off.
   These protections can suppress legitimate oversized work; they do not
   correct a bad producer or certify rendered output. Oversized console
   grids and DispatchMeshX amplification payloads still require a

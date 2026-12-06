@@ -3242,10 +3242,19 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                     (HRESULT status) noexcept {
                                         if (SUCCEEDED(status)) {
                                             using Clamp = pc_compat::ScarlettIndirectClampPass;
-                                            const D3D12_RANGE read{0u, sampledMesh ? Clamp::kMeshProbeBytes : Clamp::kBudgetBytes};
+                                            const bool hasStatistics = sampledMesh &&
+                                                probe->GetDesc().Width == Clamp::kMeshStatisticsBytes;
+                                            const SIZE_T argumentBytes = sampledMesh ? Clamp::kMeshProbeBytes : Clamp::kBudgetBytes;
+                                            const D3D12_RANGE read{0u, hasStatistics ? Clamp::kMeshStatisticsBytes : argumentBytes};
                                             if (void* data = nullptr; SUCCEEDED(probe->Map(0u, &read, &data)) && data) {
                                                 std::array<UINT32, Clamp::kMeshProbeBytes / sizeof(UINT32)> words{};
-                                                std::memcpy(words.data(), data, read.End);
+                                                D3D12_QUERY_DATA_PIPELINE_STATISTICS1 statistics{};
+                                                std::memcpy(words.data(), data, argumentBytes);
+                                                if (hasStatistics) {
+                                                    std::memcpy(&statistics,
+                                                        static_cast<const std::byte*>(data) + Clamp::kMeshStatisticsOffset,
+                                                        sizeof(statistics));
+                                                }
                                                 const D3D12_RANGE written{};
                                                 probe->Unmap(0u, &written);
                                                 sync_diag::Note(sync_diag::IndirectBudgetSample,
@@ -3254,6 +3263,16 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                                     sync_diag::Note(sync_diag::IndirectMeshSample,
                                                         nativeList, generation, frameToken, completionFence,
                                                         UINT64(words[2]) | (UINT64(words[3]) << 32), words[4], words[5]);
+                                                }
+                                                if (hasStatistics) {
+                                                    sync_diag::Note(sync_diag::IndirectMeshStatistics,
+                                                        nativeList, generation, frameToken, completionFence,
+                                                        statistics.MSInvocations, statistics.MSPrimitives,
+                                                        statistics.ASInvocations);
+                                                    sync_diag::Note(sync_diag::IndirectMeshRasterStatistics,
+                                                        nativeList, generation, frameToken, completionFence,
+                                                        statistics.CInvocations, statistics.CPrimitives,
+                                                        statistics.PSInvocations);
                                                 }
                                             }
                                         }

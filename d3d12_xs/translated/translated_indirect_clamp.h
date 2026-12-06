@@ -45,6 +45,11 @@ public:
         kLiveBatchHeaderBytes + kMaxBatchJobs * kLiveBatchJobDescBytes;
     static constexpr UINT kBudgetBytes = 2u * sizeof(UINT32);
     static constexpr UINT kMeshProbeBytes = kBudgetBytes + 4u * sizeof(UINT32);
+    // ResolveQueryData requires an eight-byte aligned destination.
+    static constexpr UINT kMeshStatisticsOffset = kMeshProbeBytes;
+    static_assert(kMeshStatisticsOffset % 8u == 0u);
+    static constexpr UINT kMeshStatisticsBytes =
+        kMeshStatisticsOffset + sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS1);
 
     static constexpr UINT PayloadSizeBytes(IndirectArgumentKind kind) noexcept
     {
@@ -136,6 +141,11 @@ public:
         {
             return budgetProbeGeneration_ == recordingGeneration ? budgetProbe_.Get() : nullptr;
         }
+        void SetMeshStatisticsProbe(ID3D12Resource* probe) noexcept
+        {
+            budgetProbe_ = probe;
+            budgetProbeGeneration_ = RecordingGeneration();
+        }
         bool HasMeshProbe() const noexcept { return hasMeshProbe_; }
         void ContinueBudgetFrom(ListScratch& previous) noexcept
         {
@@ -143,6 +153,8 @@ public:
             std::swap(budgetNeedsReset_, previous.budgetNeedsReset_);
             std::swap(budgetInUav_, previous.budgetInUav_);
             std::swap(hasMeshProbe_, previous.hasMeshProbe_);
+            budgetProbe_.Swap(previous.budgetProbe_);
+            std::swap(budgetProbeGeneration_, previous.budgetProbeGeneration_);
             hasGlobalUavSync_ = previous.hasGlobalUavSync_;
             dirtyUavSyncOverflow_ = previous.dirtyUavSyncOverflow_;
             syncedBarrierEpoch_ = previous.syncedBarrierEpoch_;
@@ -495,7 +507,8 @@ public:
         UINT32 ownerThreadId,
         const BatchJob& job) noexcept;
 
-    [[nodiscard]] Microsoft::WRL::ComPtr<ID3D12Resource> CreateBudgetProbe() const noexcept;
+    [[nodiscard]] Microsoft::WRL::ComPtr<ID3D12Resource> CreateBudgetProbe(
+        bool withMeshStatistics = false) const noexcept;
     void FinalizeListToCommon(ID3D12GraphicsCommandList* list, ListScratch& scratch,
                               ID3D12Resource* budgetProbe = nullptr) noexcept;
 

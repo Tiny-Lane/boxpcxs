@@ -32,9 +32,41 @@ using namespace cmdlist_binding_detail;
 
 namespace {
 
+void TraceCullWriteScopes(const ScarlettCommandList& list, const uint8_t* sha,
+    std::span<const ComputeBufferAliasWriter> writers) noexcept
+{
+    if (writers.empty()) return;
+    UINT64 identity = 0;
+    std::memcpy(&identity, sha, sizeof(identity));
+    switch (identity) {
+    case 0x16a71bcd5470f0ebull: // CS_BatchCullMeshlets
+    case 0x7ae64ac3b02439e6ull: // CS_BatchCullPreSkinnedMeshlets
+    case 0x5a941e65cb1dcec7ull: // CS_BatchCullPreSkinnedMeshlets_Prev
+    case 0xfd1c98837927e43bull: // CS_BatchCullInitArgs
+    case 0xda6bbde223cedb00ull: // CS_PackInstances
+        break;
+    default:
+        return;
+    }
+    if (!list.activePassShared || !pc_compat::ScarlettGbufferCapture::TraceRecordingFrame(
+            list.activePassShared->NextCaptureFrame().scene)) return;
+
+    // A resolved view bounds potential writes. An unbounded view stays unknown
+    // and must never stand in for a byte-level match on a shared native buffer.
+    for (const auto& writer : writers) {
+        // Shadow scopes describe potential copy-back destinations; the regular
+        // producer trace records copy-back only when its recording succeeds.
+        if (writer.shadow) continue;
+        sync_diag::Note(sync_diag::CaptureCullWriteScope, sync_diag::Ptr(list.desktop.Get()),
+            list.recordingGeneration, sync_diag::Ptr(writer.resource), identity,
+            writer.begin, writer.end, list.recentOpTotal);
+    }
+}
+
 void TraceHiZTable(const ScarlettCommandList& list,
     const pc_compat::ScarlettDescriptorBridge& bridge, const uint8_t* sha,
-    UINT rootSlot, UINT heapIndex, bool leased,
+    UINT rootSlot, UINT heapIndex,
+    const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* lease,
     std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> tokens) noexcept
 {
     using Bridge = pc_compat::ScarlettDescriptorBridge;
@@ -82,11 +114,23 @@ void TraceHiZTable(const ScarlettCommandList& list,
         const UINT kind = token.kindAndGen & 0xfu;
         UINT format = 0u, mip = 0u, mipCount = 0u, slice = 0u, slices = 0u, plane = 0u;
         ComPtr<ID3D12Resource> resource;
-        // Use only concrete records in the existing scan. Pending and lazy
-        // operands remain unknown without re-reading or materializing a slot.
-        if (write && kind == Bridge::kCpuMirrorKindUav) {
+        bool published = false;
+        if (write) {
             D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
-            bridge.InspectCpuMirrorUav(token, view, resource);
+            if (lease && lease->HasPublishedUavBindings()) {
+                // The lease owns this descriptor and covers rematerialized lazy
+                // tokens. An absent slot remains unresolved.
+                const auto bindings = lease->PublishedUavBindings();
+                const auto found = std::lower_bound(bindings.begin(), bindings.end(), slot,
+                    [](const auto& binding, UINT index) noexcept { return binding.slot < index; });
+                if (found != bindings.end() && found->slot == slot) {
+                    view = found->desc;
+                    resource = found->resource;
+                    published = true;
+                }
+            } else if (kind == Bridge::kCpuMirrorKindUav) {
+                bridge.InspectCpuMirrorUav(token, view, resource);
+            }
             format = view.Format;
             if (view.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D) {
                 mip = view.Texture2D.MipSlice;
@@ -118,7 +162,8 @@ void TraceHiZTable(const ScarlettCommandList& list,
             }
         }
         const UINT64 indices = UINT64(heapIndex + slot) | (UINT64(rootSlot) << 32) |
-            (UINT64(slot) << 40) | (UINT64(write) << 48) | (UINT64(leased) << 49);
+            (UINT64(slot) << 40) | (UINT64(write) << 48) | (UINT64(lease != nullptr) << 49) |
+            (UINT64(published) << 50);
         const UINT64 mips = UINT64(format) | (UINT64(mip) << 16) |
             (UINT64((std::min)(mipCount, 0xffffu)) << 32) | (UINT64(plane) << 48);
         const UINT64 layers = UINT64(slice) | (UINT64((std::min)(slices, 0xffffu)) << 16) |
@@ -1186,7 +1231,7 @@ bool TryRecordTranslatedComputeOptimized(
                     if (scanGap) scanGap->Note(rescanned ? "post-resolve-scan-invalid" : "pre-resolve-scan-invalid");
                 }
                 TraceHiZTable(*self, *descriptors, plan.sourceSha256.data(), titleSlot,
-                    heapIdx, storedLeasePtr != nullptr, preScannedTokens);
+                    heapIdx, storedLeasePtr, preScannedTokens);
                 recordViewAccess(titleHandle, resolvedCount, scan, preScannedTokens, storedLeasePtr,
                     tableMayAccessTextureSrv, tableMayAccessUav, scanGap);
                 if (tableMayAccessUav && publishedUavs) {
@@ -2048,6 +2093,7 @@ bool TryRecordTranslatedComputeOptimized(
     TraceIndirectProducer(*self, plan.sourceSha256.data(), uavBarrierResources.data(),
         access.mayWriteBufferUav ? uavBarrierResCount : 0u, nullptr, 0u,
         hasUnknownBufferWrites, execIn.isIndirect);
+    TraceCullWriteScopes(*self, plan.sourceSha256.data(), aliasWriters);
     if (access.mayWriteTextureUav) {
         MarkCrossFormatAliasSourcesAfterCompute(uavBarrierResources, hasUnknownTextureWrites);
     }
