@@ -27,6 +27,7 @@ EXPORTS
     XMemCompatQueryMappedIdentityRange
     XMemCompatQueryPhysicalAliases
     XMemCompatQueryPhysicalAliasesBatch
+    XMemCompatQueryPhysicalLayoutBatch
     XMemCompatQuerySectionRangeEpoch
     XMemCompatIsSectionRangeUnchanged
     XMemCompatWriteMappedChecked

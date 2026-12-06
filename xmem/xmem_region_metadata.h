@@ -115,6 +115,37 @@ BOOL WINAPI XMemCompatQueryPhysicalAliasesBatch(
     UINT32* requiredCount,
     UINT64* outMappingGen);
 
+#define XMEM_COMPAT_PHYSICAL_LAYOUT_CPU_COMMITTED 0x01u
+
+/* One ordered interval in a title window. A live interval identifies its first
+ * 4 KiB PFN and its offset in the backing section. cpuVa carries the resolved
+ * byte offset in the first page and may differ from the requested title VA.
+ * The CPU commitment flag samples section commitment independently of PFN
+ * liveness. An interval with firstPfn == 0 has no certified physical identity. */
+typedef struct XMemCompatPhysicalLayoutSpan {
+    UINT64 sourceOffset;
+    UINT64 bytes;
+    UINT64 cpuVa;
+    UINT64 firstPfn;
+    UINT64 sectionOffset;
+    UINT32 sectionSlotId;
+    UINT32 flags;
+} XMemCompatPhysicalLayoutSpan;
+
+/* All windows are inspected under one stable mapping generation. Each slice
+ * covers its entire requested window, including intervals without a live PFN.
+ * This observation does not pin the mapping or keep the PFNs alive.
+ * Insufficient capacity reports count and generation without modifying either
+ * array. Other failures leave the arrays unchanged and report zero outputs. */
+BOOL WINAPI XMemCompatQueryPhysicalLayoutBatch(
+    const XMemCompatPhysicalAliasQuery* queries,
+    UINT32 queryCount,
+    XMemCompatPhysicalLayoutSpan* outSpans,
+    UINT32 maxSpans,
+    XMemCompatPhysicalAliasSlice* outSlices,
+    UINT32* requiredCount,
+    UINT64* outMappingGen);
+
 /* Non-blocking accounting snapshot. Logical title allocation sizes and
  * live XMem-owned section commitment are different, overlapping views.
  * Section bytes are counted once per SectionBlock, not per mapped alias.
@@ -147,7 +178,11 @@ typedef BOOL(WINAPI* PfnXMemCompatQueryRegionMetadata)(
 #ifdef __cplusplus
 static_assert(sizeof(XMEM_COMPAT_REGION_METADATA) == 48u,
               "XMEM_COMPAT_REGION_METADATA must remain a packed 48-byte C-ABI struct");
+static_assert(sizeof(XMemCompatPhysicalLayoutSpan) == 48u,
+              "XMemCompatPhysicalLayoutSpan must remain a 48-byte C-ABI struct");
 #elif defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
 _Static_assert(sizeof(XMEM_COMPAT_REGION_METADATA) == 48u,
                "XMEM_COMPAT_REGION_METADATA must remain a packed 48-byte C-ABI struct");
+_Static_assert(sizeof(XMemCompatPhysicalLayoutSpan) == 48u,
+               "XMemCompatPhysicalLayoutSpan must remain a 48-byte C-ABI struct");
 #endif

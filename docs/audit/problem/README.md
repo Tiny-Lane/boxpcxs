@@ -38,6 +38,8 @@
 
 12 MiB 源和三个目标的历史交集曾推得 `0x1350000` 候选容量。最新快照证实中间目标与源相距 `0xB0000`，4 MiB 目标与源相距 `0x660000`。8 MiB 目标不能从完整直接窗口中取到可信首 PFN。接入共享分配前须分段采集该目标的有效物理身份，并核对各资源的创建、描述符发布及退休顺序。XMem 物理交集无法给出尚未登记的 D3D12 资源的逻辑宽度。 [历史交集](../RENDERING_AUDIT_20261205.md#12-06-映射批次修复后的实机复测) · [同代次观测](../../../vicebox/cache/wall-floor-1206-004154/audit-alias-family-20261206-074815/telemetry.txt.close_fail.txt)
 
+XMem 分段布局快照在一组读锁内返回多个完整窗口，分别记录有效 PFN、section 位置和 CPU 提交状态。回归覆盖物理页仍存活但 CPU 尚未提交、逻辑 pool alias、重复 PFN、空洞、释放后仍保留的 OS 映射，以及 V2 活跃批次拒绝。全套 XMem 测试和 GDKX 内存 ABI 校验通过。 [布局接口](../../../xmem/xmem_region_metadata.h) · [XMem 回归](../../../cache/physical-layout-verify-20261206-093226/xmem-build-and-tests.log) · [GDKX ABI](../../../cache/physical-layout-verify-20261206-093226/xmem-sdk-abi.log)
+
 定向回归覆盖同一资源上的多个投影、投影尾部、Root 缓存跨注册表复用、GPU-only IA、SRV/UAV 发布及 GPU 回读、原生偏移不同的即时和提交前 UMA 上传、失效 token 和 GPU 已写数据保留。D3D12 与内存 ABI 对照 GDKX 261000 通过。Phase 14 复现发现额外的热页在首次写入前已有故障冷却状态，夹具现使用没有旧故障记录的连续 16 页。Phase 26 的原生缓冲区夹具也显式隔离了已回收对象地址上的写入记录。保留原有断言后，D3D12 全套构建与测试通过。 [D3D12 测试](../../../d3d12_xs/test_binding_uma_coherency.cpp)
 
 后续 D3D12 全量回归验证了同一 native 上两个 title 偏移相等的窗口仍会正确复制，GPU 哨兵值与 Copy 发布后的 title 数据都正确。普通表回归覆盖整表和逐 SRV 缓存，direct-bindless 回归覆盖全堆扫描与同帧 token 更换。两条刷新路径分别更新各自的内容窗口。 [GPU 回归](../../../cache/alias-copy-validation-20261206-073748/build-and-tests.log)

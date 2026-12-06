@@ -494,6 +494,7 @@ bool TestPhysicalPagesAndCompatBridge(HMODULE xmem, const XMemExports& api) {
     QueryUmaRangeFn queryUma = nullptr;
     GetMapGenFn getGen = nullptr;
     decltype(&XMemCompatTryGetStableMappingGeneration) tryGetStableGen = nullptr;
+    decltype(&XMemCompatQueryPhysicalLayoutBatch) queryPhysicalLayout = nullptr;
     CHECK(ResolveSymbol(xmem, "XMemCompatQueryPhysicalPageSpan", qSpan) &&
           ResolveSymbol(xmem, "XMemCompatWritePhysicalPages", wPages) &&
           ResolveSymbol(xmem, "XMemCompatReadPhysicalPages", rPages) &&
@@ -502,6 +503,7 @@ bool TestPhysicalPagesAndCompatBridge(HMODULE xmem, const XMemExports& api) {
           ResolveSymbol(xmem, "XMemCompatQueryUmaRange", queryUma) &&
           ResolveSymbol(xmem, "XMemCompatGetMappingGeneration", getGen) &&
           ResolveSymbol(xmem, "XMemCompatTryGetStableMappingGeneration", tryGetStableGen) &&
+          ResolveSymbol(xmem, "XMemCompatQueryPhysicalLayoutBatch", queryPhysicalLayout) &&
           ResolveSymbol(xmem, "XMemCompatQueryMappedIdentity", queryIdentity) &&
           ResolveSymbol(xmem, "XMemCompatWriteMappedChecked", writeChecked),
           "missing XMemCompat* bridge exports");
@@ -547,6 +549,15 @@ bool TestPhysicalPagesAndCompatBridge(HMODULE xmem, const XMemExports& api) {
     UINT64 aliasIdentity = 0;
     CHECK(queryIdentity(reinterpret_cast<UINT64>(poolB) + kOff, resolved, 4, &aliasIdentity) == 1 &&
           aliasIdentity == pfns[0] + kOff / 4096, "Alias physical identity mismatch");
+    const XMemCompatPhysicalAliasQuery logicalAlias{reinterpret_cast<UINT64>(poolB) + kOff, kLen};
+    XMemCompatPhysicalLayoutSpan logicalSpan{};
+    XMemCompatPhysicalAliasSlice logicalSlice{};
+    UINT32 logicalCount = 0u;
+    UINT64 logicalGen = 0ull;
+    CHECK(queryPhysicalLayout(&logicalAlias, 1u, &logicalSpan, 1u, &logicalSlice, &logicalCount, &logicalGen) &&
+          logicalCount == 1u && logicalGen == getGen() && logicalSpan.sourceOffset == 0ull &&
+          logicalSpan.cpuVa == resolved && logicalSpan.bytes == kLen && logicalSpan.firstPfn == aliasIdentity,
+          "Physical layout must follow a logical pool alias to the resolved VA");
     const ScarlettVmMappingOp mapOps[] = {{kIncrementing, 0u, 4u}};
     const ScarlettVmRange mapRange = {reinterpret_cast<uintptr_t>(poolB), 1u, 0u, mapOps};
     UINT64 mapped = 0u, unmapped = 0u;
@@ -557,9 +568,11 @@ bool TestPhysicalPagesAndCompatBridge(HMODULE xmem, const XMemExports& api) {
             UINT64 publicGeneration = 0ull;
             UINT64 stableGeneration = UINT64_MAX;
             BOOL stable = FALSE;
+            bool rejectedPhysicalLayout = false;
         };
         GetMapGenFn getGen;
         decltype(&XMemCompatTryGetStableMappingGeneration) tryGetStableGen;
+        decltype(&XMemCompatQueryPhysicalLayoutBatch) queryPhysicalLayout;
         Range ranges[8]{};
         size_t count = 0;
         static void Report(void* ctx, uint64_t begin, uint64_t end, bool map) noexcept {
@@ -570,9 +583,16 @@ bool TestPhysicalPagesAndCompatBridge(HMODULE xmem, const XMemExports& api) {
                 // The XMem batch still owns mappingLock during this callback.
                 report.publicGeneration = self.getGen();
                 report.stable = self.tryGetStableGen(&report.stableGeneration);
+                const XMemCompatPhysicalAliasQuery query{begin, static_cast<SIZE_T>(end - begin)};
+                XMemCompatPhysicalAliasSlice slice{7u, 11u};
+                UINT32 required = 1u;
+                UINT64 generation = UINT64_MAX;
+                report.rejectedPhysicalLayout =
+                    !self.queryPhysicalLayout(&query, 1u, nullptr, 0u, &slice, &required, &generation) &&
+                    required == 0u && generation == 0ull && slice.firstSpan == 7u && slice.spanCount == 11u;
             }
         }
-    } changed{getGen, tryGetStableGen};
+    } changed{getGen, tryGetStableGen, queryPhysicalLayout};
     const UINT64 beforeMapGen = getGen();
     UINT64 stableGen = 0ull;
     CHECK(tryGetStableGen(&stableGen) && stableGen == beforeMapGen,
@@ -587,7 +607,8 @@ bool TestPhysicalPagesAndCompatBridge(HMODULE xmem, const XMemExports& api) {
           changed.ranges[0].end == reinterpret_cast<UINT64>(poolB) + 4u * kPage64KiB,
           "Publication must report the coalesced backing span");
     CHECK(changed.ranges[0].publicGeneration == beforeMapGen &&
-          !changed.ranges[0].stable && changed.ranges[0].stableGeneration == 0ull,
+          !changed.ranges[0].stable && changed.ranges[0].stableGeneration == 0ull &&
+          changed.ranges[0].rejectedPhysicalLayout,
           "A published map must not validate cache hits with the active batch's frozen generation");
     CHECK(tryGetStableGen(&stableGen) && stableGen == getGen() && stableGen == beforeMapGen + 1ull,
           "The coalesced MAP batch must publish exactly one new generation");
@@ -794,6 +815,10 @@ bool TestPhysicalPagesAndCompatBridge(HMODULE xmem, const XMemExports& api) {
     CHECK(queryIdentity(addr + 4096, addr + 4096, 4, &newIdentity) == -1 &&
           !writeChecked(addr + 4096, addr + 4096, ids[1] + 1, &value, sizeof(value)),
           "Freed PFN accepted through retained OS view");
+    const XMemCompatPhysicalAliasQuery staleWindow{addr, kPage64KiB};
+    CHECK(queryPhysicalLayout(&staleWindow, 1u, &logicalSpan, 1u, &logicalSlice, &logicalCount, &logicalGen) &&
+          logicalCount == 1u && logicalSpan.bytes == kPage64KiB && !logicalSpan.firstPfn && !logicalSpan.cpuVa,
+          "Physical layout must leave a hole for a freed PFN behind a retained OS view");
     CHECK(api.XMemMapPhysicalPages(page, 1, nullptr) && VirtualFree(page, 0, MEM_RELEASE) &&
           api.XMemFreePhysicalPages(1, ids), "Identity test cleanup failed");
     std::puts("PASS: stale GPU write rejected after same-VA physical remap and PFN free");
@@ -1634,6 +1659,25 @@ static bool TestPhase10aBatchedCompatExports(HMODULE xmem, const XMemExports& ap
     CHECK(queryIdentity(bulkPage0, bulkPage0, kPage64KiB, &bulkId) == 1 &&
           bulkId == static_cast<UINT64>(bulkPfns[0]),
           "QueryMappedIdentity must succeed after XMemCompatCommitMappedRange");
+    decltype(&XMemCompatQueryPhysicalLayoutBatch) queryLayout = nullptr;
+    CHECK(ResolveSymbol(xmem, "XMemCompatQueryPhysicalLayoutBatch", queryLayout),
+          "Physical layout batch export missing");
+    const XMemCompatPhysicalAliasQuery boundary{bulkPage0 + kPage64KiB - 32u, 64u};
+    XMemCompatPhysicalLayoutSpan layout[2]{};
+    XMemCompatPhysicalAliasSlice layoutSlice{};
+    UINT32 layoutCount = 0u;
+    UINT64 layoutGen = 0ull;
+    CHECK(queryLayout(&boundary, 1u, layout, 2u, &layoutSlice, &layoutCount, &layoutGen) &&
+          layoutCount == 2u && layoutGen != 0ull &&
+          layoutSlice.firstSpan == 0u && layoutSlice.spanCount == 2u &&
+          layout[0].sourceOffset == 0ull && layout[0].bytes == 32ull &&
+          layout[0].cpuVa == boundary.startTitleVa && layout[0].firstPfn == bulkPfns[0] + 15ull &&
+          layout[0].flags == XMEM_COMPAT_PHYSICAL_LAYOUT_CPU_COMMITTED &&
+          layout[1].sourceOffset == 32ull && layout[1].bytes == 32ull &&
+          layout[1].cpuVa == bulkPage0 + kPage64KiB && layout[1].firstPfn == bulkPfns[1] &&
+          layout[1].sectionSlotId == layout[0].sectionSlotId &&
+          layout[1].sectionOffset == layout[0].sectionOffset + 32ull && layout[1].flags == 0u,
+          "Physical layout must preserve the PFN of a live, uncommitted CPU page");
     CHECK(api.XMemMapPhysicalPages(bulkVa, kBulkPages, nullptr) == bulkVa &&
           VirtualFree(bulkVa, 0, MEM_RELEASE) &&
           api.XMemFreePhysicalPages(kBulkPages, bulkPfns.data()),
@@ -1861,6 +1905,43 @@ bool TestPhase11aBatchedIdentityAndPageGuardV2(HMODULE xmem, const XMemExports& 
           !touchesAliasPage(reinterpret_cast<UINT64>(alias3)) &&
           !touchesAliasPage(tailAliasVa),
           "Physical alias enumeration must preserve valid intersections before an unmapped hole");
+
+    // A full window can contain a live PFN twice, with an unmapped hole
+    // between those offsets. A second query must preserve the independent VA.
+    CHECK(api.XMemMapPhysicalPages(base + kPage64KiB, 1u, nullptr) == base + kPage64KiB &&
+          api.XMemMapPhysicalPages(base + kPage64KiB, 1u, pfns + 3u) == base + kPage64KiB,
+          "Physical layout repeated PFN remap failed");
+    decltype(&XMemCompatQueryPhysicalLayoutBatch) queryLayout = nullptr;
+    CHECK(ResolveSymbol(xmem, "XMemCompatQueryPhysicalLayoutBatch", queryLayout),
+          "Physical layout batch export missing");
+    const XMemCompatPhysicalAliasQuery layoutQueries[]{
+        {va0 + kEdgeBytes, 4u * kPage64KiB - 2u * kEdgeBytes},
+        {reinterpret_cast<UINT64>(alias2), kPage64KiB},
+    };
+    XMemCompatPhysicalLayoutSpan layout[5]{};
+    XMemCompatPhysicalAliasSlice layoutSlices[]{{7u, 11u}, {13u, 17u}};
+    UINT32 layoutCount = 0u;
+    UINT64 layoutGen = 0ull;
+    layout[0].cpuVa = 0xCAFEull;
+    CHECK(!queryLayout(layoutQueries, 2u, layout, 1u, layoutSlices, &layoutCount, &layoutGen) &&
+          layoutCount == 5u && layoutGen == getGen() && layout[0].cpuVa == 0xCAFEull &&
+          layoutSlices[0].firstSpan == 7u && layoutSlices[1].spanCount == 17u,
+          "Physical layout must report required capacity without writing the arrays");
+    CHECK(queryLayout(layoutQueries, 2u, layout, 5u, layoutSlices, &layoutCount, &layoutGen) &&
+          layoutCount == 5u && layoutGen == getGen() &&
+          layoutSlices[0].firstSpan == 0u && layoutSlices[0].spanCount == 4u &&
+          layoutSlices[1].firstSpan == 4u && layoutSlices[1].spanCount == 1u &&
+          layout[0].sourceOffset == 0ull && layout[0].cpuVa == va0 + kEdgeBytes &&
+          layout[0].firstPfn == pfns[0] + kEdgeBytes / 4096u && layout[0].bytes == kPage64KiB - kEdgeBytes &&
+          layout[1].sourceOffset == kPage64KiB - kEdgeBytes && layout[1].firstPfn == pfns[3] &&
+          layout[1].bytes == kPage64KiB &&
+          layout[2].sourceOffset == 2u * kPage64KiB - kEdgeBytes && layout[2].bytes == kPage64KiB &&
+          layout[2].cpuVa == 0ull && layout[2].firstPfn == 0ull &&
+          layout[3].sourceOffset == 3u * kPage64KiB - kEdgeBytes && layout[3].firstPfn == pfns[3] &&
+          layout[3].bytes == kPage64KiB - kEdgeBytes &&
+          layout[4].sourceOffset == 0ull && layout[4].cpuVa == reinterpret_cast<UINT64>(alias2) &&
+          layout[4].firstPfn == pfns[1] && layout[4].bytes == kPage64KiB,
+          "Physical layout must preserve clipped windows, holes, repeated PFNs and direct alias VAs");
 
     CHECK(api.XMemMapPhysicalPages(alias3b, 1u, nullptr) == alias3b &&
           api.XMemMapPhysicalPages(alias3, 1u, nullptr) == alias3 &&
