@@ -1719,6 +1719,7 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
     const uint8_t kind = UnpackKind(effectiveTok.kindAndGen);
     const uint32_t gen = UnpackGen(effectiveTok.kindAndGen);
     if (gen == 0u) {
+        if (outOverflowMeta) outOverflowMeta->recordFailure.stage = "zero-record-generation";
         return false;
     }
     if (kind == kCpuMirrorKindCbv) {
@@ -1751,11 +1752,17 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
     if (!rec) {
         CpuMirrorRecordStore* store = cpuMirrorStorePtr_.load(std::memory_order_acquire);
         if (!store) {
+            if (outOverflowMeta) outOverflowMeta->recordFailure.stage = "no-record-store";
             return false;
         }
-        rec = store->Lookup(effectiveTok.view.recordId, gen);
+        rec = store->Lookup(effectiveTok.view.recordId, gen,
+            outOverflowMeta ? &outOverflowMeta->recordFailure : nullptr);
     }
-    if (!rec || rec->kind != kind) {
+    if (!rec) return false;
+    if (rec->kind != kind) {
+        if (outOverflowMeta) {
+            outOverflowMeta->recordFailure = {"record-kind-mismatch", rec->generation};
+        }
         return false;
     }
     if (outProjection) *outProjection = rec->projection;

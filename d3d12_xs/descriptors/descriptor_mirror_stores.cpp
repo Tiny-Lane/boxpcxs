@@ -869,15 +869,28 @@ auto ScarlettDescriptorBridge::CpuMirrorRecordStore::Intern(const MirrorViewKey&
     return out;
 }
 
-auto ScarlettDescriptorBridge::CpuMirrorRecordStore::Lookup(uint32_t recordId, uint32_t expectedGen) const noexcept -> std::shared_ptr<const MirrorViewRecord>
+auto ScarlettDescriptorBridge::CpuMirrorRecordStore::Lookup(
+    uint32_t recordId, uint32_t expectedGen, LookupFailure* failure) const noexcept
+    -> std::shared_ptr<const MirrorViewRecord>
 {
     uint32_t shardIdx = 0u, localSlot = 0u;
-    if (!DecodeMirrorRecordSlot(recordId, expectedGen, kShardCount, kShardCapacity, shardIdx, localSlot)) return nullptr;
+    if (!DecodeMirrorRecordSlot(recordId, expectedGen, kShardCount, kShardCapacity, shardIdx, localSlot)) {
+        if (failure) failure->stage = "invalid-record-id";
+        return nullptr;
+    }
     const Shard& shard = shards_[shardIdx];
     std::shared_lock lock(shard.lock);
-    if (localSlot >= shard.slots.size()) return nullptr;
-    const auto& rec = shard.slots[localSlot].record;
-    return (rec && rec->generation == expectedGen) ? rec : nullptr;
+    if (localSlot >= shard.slots.size()) {
+        if (failure) failure->stage = "record-slot-never-allocated";
+        return nullptr;
+    }
+    const auto& slot = shard.slots[localSlot];
+    if (slot.record && slot.record->generation == expectedGen) return slot.record;
+    if (failure) {
+        failure->stage = slot.record ? "record-generation-mismatch" : "record-slot-empty";
+        failure->observedGeneration = slot.generation;
+    }
+    return nullptr;
 }
 
 bool ScarlettDescriptorBridge::CpuMirrorRecordStore::IsRecordLive(uint32_t recordId, uint32_t expectedGen) const noexcept

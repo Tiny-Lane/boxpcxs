@@ -294,8 +294,13 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
     UINT directLimit = 0u;
     UINT failedPoolLeaseReq = 0u;
     DynamicTablePool::AllocationFailure allocationFailure{};
+    struct BufferSrvFailure {
+        UINT relativeSlot, sourceSlot;
+        const CpuMirrorToken& token;
+        const CpuMirrorRecordStore::LookupFailure& lookup;
+    };
     const auto recordResolveFailure = [&](const char* reason, HRESULT hr,
-                                          UINT leaseRequest = 0u) noexcept -> HRESULT {
+                                          UINT leaseRequest = 0u, const BufferSrvFailure* srv = nullptr) noexcept -> HRESULT {
         const bool oom = hr == E_OUTOFMEMORY;
         const bool retryPending = oom && !allowFailLog &&
             failedPoolLeaseReq > 0u && allocationFailure.requested != 0u &&
@@ -327,6 +332,21 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 : !leaseRequest ? "n/a" : !outLease ? "no_lease_output"
                 : !hasDynPool ? "no_pool" : leaseRequest > ps.capacity ? "request_exceeds_pool"
                 : "no_allocation_failure_sample";
+            // Format token details only for sampled failures during sustained descriptor pressure.
+            char detail[280]{};
+            if (srv) {
+                char observed[16] = "n/a";
+                if (srv->lookup.observedGeneration) {
+                    std::snprintf(observed, sizeof(observed), "%u", srv->lookup.observedGeneration);
+                }
+                std::snprintf(detail, sizeof(detail),
+                    " slot=%u sourceSlot=%u materializeStage=%s tokenKindGen=0x%08X recordId=%u"
+                    " encodedStride=%u contentHash=0x%llX observedGen=%s evictEpoch=%llu",
+                    srv->relativeSlot, srv->sourceSlot, srv->lookup.stage ? srv->lookup.stage : "unclassified",
+                    srv->token.kindAndGen, srv->token.view.recordId, srv->token.view.encodedStride,
+                    static_cast<unsigned long long>(srv->token.view.contentHash), observed,
+                    static_cast<unsigned long long>(cpuMirrorRecordEvictionEpoch_.load(std::memory_order_acquire)));
+            }
             char buf[1024]{};
             std::snprintf(
                 buf, sizeof(buf),
@@ -334,7 +354,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 "idx=%u req=%u clamp=%u log=%u direct=%u dyn=%u(%u/%u,maxRun=%u) "
                 "rawBase=%u poolBase=%u srvReuse=%llu half=%zu mirror=%u type=%u full=%u cbv=%u outLease=%u "
                 "oom=%llu inv=%llu leaseReq=%u poolState=%s freeRuns=%u liveLeases=%u peakUsed=%u "
-                "pool=%p failReq=%u failFree=%u failMaxRun=%u failLive=%u failRuns=%u tid=%lu\n",
+                "pool=%p failReq=%u failFree=%u failMaxRun=%u failLive=%u failRuns=%u tid=%lu%s\n",
                 retryPending ? "resolve_pressure" : (oom ? "resolve_fail" : "resolve_fail_non_oom"), seq + 1u,
                 reason ? reason : "unknown", static_cast<unsigned long>(hr),
                 static_cast<unsigned long long>(titleHandle), index, tableCount, clampedCount,
@@ -357,11 +377,16 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 captured ? allocationFailure.largestFreeRun : 0u,
                 captured ? allocationFailure.liveLeases : 0u,
                 captured ? allocationFailure.freeRuns : 0u,
-                static_cast<unsigned long>(::GetCurrentThreadId()));
+                static_cast<unsigned long>(::GetCurrentThreadId()), detail);
             ::OutputDebugStringA(buf);
             AppendDescriptorTelemetryLine(buf);
         }
         return hr;
+    };
+    const auto recordBufferSrvFailure = [&](UINT relativeSlot, UINT sourceSlot,
+        const CpuMirrorToken& token, const CpuMirrorRecordStore::LookupFailure& failure) noexcept {
+        const BufferSrvFailure srv{relativeSlot, sourceSlot, token, failure};
+        return recordResolveFailure("lease_buffer_srv_materialize_failed", E_FAIL, 0u, &srv);
     };
     if (titleHandle == 0ull || tableCount == 0u) return recordResolveFailure("null_arg", E_INVALIDARG);
     BridgeSharedLockGuard lock(*this);
@@ -1076,6 +1101,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                             }
                         };
                         const bool isPendingRaw = IsPendingRawToken(curTokens[i]);
+                        const bool isRequiredBufferSrv = !isPendingRaw && tokenKind == kCpuMirrorKindSrv &&
+                            curTokens[i].view.encodedStride != 0u;
                         const bool tokenCanRematerialize = isPendingRaw ||
                             tokenKind == kCpuMirrorKindLazySrv || tokenKind == kCpuMirrorKindLazyUav ||
                             tokenKind == kCpuMirrorKindDeferredUmaTex;
@@ -1171,9 +1198,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                             if (syncRan &&
                                 directSigs[srcSlot].load(std::memory_order_acquire) == ComputeFailedTokenSig(sig)) {
                                 stripeLock.unlock();
-                                if (!isPendingRaw && tokenKind == kCpuMirrorKindSrv &&
-                                    curTokens[i].view.encodedStride != 0u) {
-                                    return recordResolveFailure("lease_buffer_srv_materialize_failed", E_FAIL);
+                                if (isRequiredBufferSrv) {
+                                    return recordBufferSrvFailure(relIdx, srcSlot, curTokens[i], {"staging-token-failed"});
                                 }
                                 if (tokenCanRematerialize) lease->hasUnresolvedSlot_ = true;
                                 noteMissingCoverage();
@@ -1456,7 +1482,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                 retainedRes, retainedCounter, encodedStride, &shadowEntry,
                                 nullptr, isHalfSlot, rawTwinHeap, dstRawVis, dstRawStagingScr,
                                 &extraRawShadowRes, &cbvSnapshot, mappedVa ? &chunkViewAddrs[i] : nullptr,
-                                &rawTwinShadowEntry, (scratchBit != UINT32_MAX) ? &ovMatMeta : nullptr,
+                                &rawTwinShadowEntry, (scratchBit != UINT32_MAX || isRequiredBufferSrv) ? &ovMatMeta : nullptr,
                                 uavToken ? &publishedUavDesc : nullptr);
                             if (udProfEnabled) {
                                 const UINT64 dt = static_cast<UINT64>(QpcNow()) - t0;
@@ -1640,9 +1666,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                 if (encodedStride != 0u) chunkHasNonZeroStride = true;
                             } else if (tokenKind == kCpuMirrorKindCbv) {
                                 return recordResolveFailure("lease_cbv_materialize_failed", E_FAIL);
-                            } else if (!isPendingRaw && tokenKind == kCpuMirrorKindSrv &&
-                                       curTokens[i].view.encodedStride != 0u) {
-                                return recordResolveFailure("lease_buffer_srv_materialize_failed", E_FAIL);
+                            } else if (isRequiredBufferSrv) {
+                                return recordBufferSrvFailure(relIdx, srcSlot, curTokens[i], ovMatMeta.recordFailure);
                             } else {
                                 const bool hasFailedShardEpoch = ovMatMeta.hasPendingVaEpoch &&
                                     (ovMatMeta.pendingVaShard < kPendingRawVaShardCount ||

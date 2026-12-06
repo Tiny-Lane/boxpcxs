@@ -3423,6 +3423,10 @@ private:
             bool ok = false;
             bool evicted = false;
         };
+        struct LookupFailure {
+            const char* stage = nullptr;
+            uint32_t observedGeneration = 0u;
+        };
 
         InternResult Intern(const MirrorViewKey& key,
                             std::atomic<uint64_t>& evictionEpoch,
@@ -3439,7 +3443,8 @@ private:
                             UINT64 umaFallbackBufTitleVa = 0ull,
                             UINT64 initialTitleVa = 0ull) noexcept;
 
-        std::shared_ptr<const MirrorViewRecord> Lookup(uint32_t recordId, uint32_t expectedGen) const noexcept;
+        std::shared_ptr<const MirrorViewRecord> Lookup(uint32_t recordId, uint32_t expectedGen,
+                                                       LookupFailure* failure = nullptr) const noexcept;
 
         bool IsRecordLive(uint32_t recordId, uint32_t expectedGen) const noexcept;
         bool IsRecordLiveWithKind(uint32_t recordId, uint32_t expectedGen, uint8_t expectedKind) const noexcept;
@@ -3777,6 +3782,7 @@ private:
                                         UINT cbvTitleSize, CbvSnapshotPtr snapshot);
 
     struct OverflowMatMeta {
+        CpuMirrorRecordStore::LookupFailure recordFailure{};
         uint8_t resolvedKind = 0u;
         bool isDeferredUmaTex = false;
         bool isLazyAliasCandidate = false;
