@@ -590,6 +590,10 @@ Targeted coverage in `d3d12_xs_binding_uma_coherency_test.exe` includes `--root-
   logs each requested plane-0 texel's original bytes as `rawLE` together
   with its footprint format and size. This uses the existing retired
   attachment copies. The BMP may be resized and depth is remapped for display.
+  Set `PC_COMPAT_D3D12_CAPTURE_GBUFFER_RAW_DEPTH=1` to save the original
+  depth plane as `gbuffer_fNNNN_pP_sS_depth.raw`. Its rows contain only
+  the native footprint bytes. Read the matching `gbuffer-depth-raw`
+  sidecar entry for width, height, row bytes, formats, file length and status.
   `PC_COMPAT_D3D12_INDIRECT_MESH_PROBE=1` adds at most one eligible
   single-record Mesh sample per recording of the target frame. The existing
   retirement readback supplies the original X and converted XYZ. Set

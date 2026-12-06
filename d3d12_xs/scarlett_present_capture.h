@@ -472,6 +472,7 @@ struct ScarlettGbufferCapture final {
         DXGI_FORMAT resFmt = DXGI_FORMAT_UNKNOWN;
         DXGI_FORMAT viewFmt = DXGI_FORMAT_UNKNOWN;
         UINT64 bytes = 0ull;
+        UINT rawRowBytes = 0u;
         UINT rawPixelBytes = 0u;
         const char* tag = "";
         bool isDepth = false;
@@ -585,18 +586,49 @@ struct ScarlettGbufferCapture final {
             }
         }
 
+        void SaveRawDepth(const Target& target, const uint8_t* mapped) const noexcept {
+            const auto& fp = target.fp.Footprint;
+            const UINT rowBytes = target.rawRowBytes;
+            const UINT64 expected = UINT64{rowBytes} * fp.Height;
+            UINT64 written = 0u;
+            const char* status = "invalid-footprint";
+            const UINT64 span = fp.Height ? UINT64{fp.Height - 1u} * fp.RowPitch + rowBytes : 0u;
+            if (rowBytes && span && target.fp.Offset <= target.bytes && span <= target.bytes - target.fp.Offset) {
+                wchar_t path[560]{};
+                if (swprintf_s(path, L"%ls\\gbuffer_f%04u_p%llu_s%u_depth.raw",
+                        OutputDir(), frame.scene, frame.present, snapIndex) <= 0) {
+                    status = "path";
+                } else {
+                    FILE* file = nullptr;
+                    if (_wfopen_s(&file, path, L"wb") == 0 && file) {
+                        // D3D12 pads the readback rows. Write the exact footprint
+                        // bytes in row order and omit padding and other planes.
+                        const auto* base = mapped + target.fp.Offset;
+                        for (UINT y = 0u; y < fp.Height; ++y) {
+                            const size_t count = std::fwrite(base + UINT64{y} * fp.RowPitch, 1u, rowBytes, file);
+                            written += count;
+                            if (count != rowBytes) break;
+                        }
+                        const bool closed = std::fclose(file) == 0;
+                        status = written != expected ? "short-write" : closed ? "ok" : "close-failed";
+                    } else {
+                        status = "open-failed";
+                    }
+                }
+            }
+            present_capture_detail::WriteCaptureEvent(OutputDir(), frame.scene,
+                "gbuffer-depth-raw present=%llu snap=%u plane=0 size=%ux%u rowBytes=%u "
+                "resourceFmt=%u footprintFmt=%u viewFmt=%u expectedBytes=%llu writtenBytes=%llu status=%s",
+                frame.present, snapIndex, fp.Width, fp.Height, rowBytes, static_cast<UINT>(target.resFmt),
+                static_cast<UINT>(fp.Format), static_cast<UINT>(target.viewFmt), expected, written, status);
+        }
+
         void SaveTarget(Target& t) noexcept {
             const UINT w = t.fp.Footprint.Width;
             const UINT h = t.fp.Footprint.Height;
             const UINT stride = t.fp.Footprint.RowPitch;
             const DXGI_FORMAT fpFmt = t.fp.Footprint.Format;
             const UINT bpp = BytesPerPixel(fpFmt);
-            if (w == 0u || h == 0u || stride < w * bpp) {
-                present_capture_detail::WriteCaptureEvent(OutputDir(), frame.scene,
-                    "gbuffer-readback present=%llu snap=%u target=%s invalid-footprint size=%ux%u pitch=%u bpp=%u format=%u",
-                    frame.present, snapIndex, t.tag, w, h, stride, bpp, static_cast<UINT>(fpFmt));
-                return;
-            }
             D3D12_RANGE range{0u, static_cast<SIZE_T>(t.bytes)};
             void* mapped = nullptr;
             const HRESULT mapHr = t.readback->Map(0u, &range, &mapped);
@@ -607,6 +639,22 @@ struct ScarlettGbufferCapture final {
                 return;
             }
             SaveTargetProbePoints(t, static_cast<const uint8_t*>(mapped));
+            if (t.isDepth) {
+                static const bool rawDepthRequested = []() noexcept {
+                    wchar_t value[2]{};
+                    return GetEnvironmentVariableW(
+                        L"PC_COMPAT_D3D12_CAPTURE_GBUFFER_RAW_DEPTH", value, 2u) == 1u && value[0] == L'1';
+                }();
+                if (rawDepthRequested) SaveRawDepth(t, static_cast<const uint8_t*>(mapped));
+            }
+            if (w == 0u || h == 0u || stride < w * bpp) {
+                present_capture_detail::WriteCaptureEvent(OutputDir(), frame.scene,
+                    "gbuffer-readback present=%llu snap=%u target=%s invalid-bmp-footprint size=%ux%u pitch=%u bpp=%u format=%u",
+                    frame.present, snapIndex, t.tag, w, h, stride, bpp, static_cast<UINT>(fpFmt));
+                const D3D12_RANGE noWrite{0u, 0u};
+                t.readback->Unmap(0u, &noWrite);
+                return;
+            }
             const auto* base = static_cast<const uint8_t*>(mapped) + t.fp.Offset;
             const UINT ow = (std::min)(w, ScarlettPresentCapture::MaxOutputWidth());
             const UINT oh = (std::max)(1u, static_cast<UINT>((UINT64{h} * ow) / w));
@@ -877,6 +925,9 @@ struct ScarlettGbufferCapture final {
         out.resFmt = d.Format;
         out.viewFmt = viewFmt;
         out.bytes = req;
+        if (rows == fp.Footprint.Height && rowBytes <= fp.Footprint.RowPitch) {
+            out.rawRowBytes = static_cast<UINT>(rowBytes);
+        }
         // Match an uncompressed per-texel footprint without guessing from the view format.
         if (fp.Footprint.Width && rows == fp.Footprint.Height && rowBytes <= fp.Footprint.RowPitch &&
             rowBytes % fp.Footprint.Width == 0u && rowBytes / fp.Footprint.Width <= sizeof(UINT64)) {
