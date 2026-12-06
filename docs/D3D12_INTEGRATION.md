@@ -31,6 +31,18 @@ checks. A plain module build and `build_all.ps1 -Modules d3d12_xs` still build
 and run the full suite. DLL checks keep the MSVC/Ninja header dependencies and
 the restricted desktop static imports in the build and staging paths.
 
+Pass `-TestArgs` with exactly one selected test to run a specific mode. Use the
+quoted `'-TestArgs:--option'` form for a single flag with `pwsh -File`. When a
+mode takes several arguments, invoke the script directly from PowerShell with
+an array.
+
+```powershell
+pwsh -NoProfile -File ./d3d12_xs/build.ps1 -SkipBuild -Tests d3d12_xs_binding_uma_coherency_test.exe '-TestArgs:--windowed-srv'
+pwsh -NoProfile -File ./d3d12_xs/build.ps1 -SkipBuild -Tests d3d12_xs_binding_uma_coherency_test.exe '-TestArgs:--gpu-alias-multi-writer'
+pwsh -NoProfile -File ./d3d12_xs/build.ps1 -SkipBuild -Tests d3d12_xs_writable_alias_gpu_test.exe '-TestArgs:--tiled-family'
+& ./d3d12_xs/build.ps1 -SkipBuild -Tests d3d12_xs_writable_alias_gpu_test.exe -TestArgs @('--direct-heap', $dxCompilerPath)
+```
+
 Run the SDK ABI checks separately before integration when shared interfaces
 change. For title runs, supply the matching Shader Pack through
 `PC_COMPAT_D3D12_TRANSLATED_SHADER_PACK` and verify the pack and PSO caches

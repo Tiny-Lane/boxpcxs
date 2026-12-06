@@ -12,6 +12,7 @@
 #include "../../memory/scarlett_translated_page_directory.h"
 #include "../../memory/scarlett_upload_policy.h"
 #include "../../memory/scarlett_writable_buffer_publication.h"
+#include "../../memory/scarlett_writable_buffer_tiles.h"
 #include "../../scarlett_gpu_written_tracker.h"
 #include "../../scarlett_native_transfers.h"
 

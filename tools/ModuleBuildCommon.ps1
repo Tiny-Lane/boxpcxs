@@ -348,13 +348,14 @@ function Invoke-BoxPcXsTests {
     #>
     param(
         [Parameter(Mandatory)][string]$BuildDir,
-        [Parameter(Mandatory)][string[]]$Executables
+        [Parameter(Mandatory)][string[]]$Executables,
+        [string[]]$Arguments = @()
     )
 
     Push-Location -LiteralPath $BuildDir
     try {
         foreach ($exeRel in $Executables) {
-            & (Join-Path $BuildDir $exeRel)
+            & (Join-Path $BuildDir $exeRel) @Arguments
             if ($LASTEXITCODE -ne 0) {
                 throw "$exeRel failed with exit code $LASTEXITCODE."
             }
