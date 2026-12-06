@@ -259,6 +259,9 @@ export function packSourceChecks(directory: string, events: Event[], archive: Ar
     exactUploads.sort((a, b) => a.submit.seq === b.submit.seq
       ? (a.order > b.order ? -1 : a.order < b.order ? 1 : 0) : a.submit.seq > b.submit.seq ? -1 : 1);
 
+    type Difference = { lane: number; gpu: number; captured: number };
+    let firstCpuDifference: Difference | undefined;
+    let firstUploadDifference: Difference | undefined;
     const result = { identity: producer.identity, gpuRecords: producer.records.length,
       cpuState: cpuFields?.state ?? (cpu.length > 1 ? 'ambiguous' : 'absent'),
       cpuCompared: 0, cpuDifferent: 0, orderedUploadRecords: exactUploads.length, uploadCompared: 0, uploadDifferent: 0 };
@@ -269,7 +272,11 @@ export function packSourceChecks(directory: string, events: Event[], archive: Ar
       const offset = record[11] * 4;
       if (cpuBytes && offset + 4 <= cpuBytes.length) {
         ++result.cpuCompared;
-        result.cpuDifferent += Number(cpuBytes.readUInt32LE(offset) !== record[0]);
+        const word = cpuBytes.readUInt32LE(offset);
+        if (word !== record[0]) {
+          ++result.cpuDifferent;
+          firstCpuDifference ??= { lane: record[11], gpu: record[0], captured: word };
+        }
       }
       if (begin === undefined || end === undefined || begin + BigInt(offset) + 4n > end) continue;
       const address = begin + BigInt(offset);
@@ -279,10 +286,14 @@ export function packSourceChecks(directory: string, events: Event[], archive: Ar
       const bytes = uploadBytes.get(upload);
       if (bytes) {
         ++result.uploadCompared;
-        result.uploadDifferent += Number(bytes.readUInt32LE(Number(address - upload.offset)) !== record[0]);
+        const word = bytes.readUInt32LE(Number(address - upload.offset));
+        if (word !== record[0]) {
+          ++result.uploadDifferent;
+          firstUploadDifference ??= { lane: record[11], gpu: record[0], captured: word };
+        }
       }
     }
-    return result;
+    return { ...result, firstCpuDifference, firstUploadDifference };
   });
 }
 

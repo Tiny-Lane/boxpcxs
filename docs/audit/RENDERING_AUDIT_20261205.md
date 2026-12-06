@@ -519,6 +519,14 @@ BoxPCXS `00a79f3`、ViceBox `620394e`，13 个存档文件均经哈希核对。X
 
 旧三轮池轨迹的主要失败抽样是 `full=1 cbv=0 half=0` 的瞬态镜像租约，请求分别集中在标题堆索引 327680、327880、327880。索引和请求末端均在直绑前缀内，代码因 `forceDynamicLease` 仍需整个连续快照。分区与同尺寸邻接等离线候选都曾令原本成功的分配失败。失败后且下一次成功分配前，就有退役释放出足够连续区间的失败尝试仅占 3.05%、3.01%、5.65%。现有 `prefixShort` 在比对键和代次之前计数，不能据此认定短前缀可共享。 [强制动态租约](../../d3d12_xs/descriptors/descriptor_tables.cpp#L2799) · [共享候选条件](../../d3d12_xs/descriptors/descriptor_tables.cpp#L2222)
 
+### 12-06 有界别名查询试验与 Pack 上传定位
+
+`989eb92` 试验缓存单一登记内完全相同的无别名写入范围，并以登记代次与稳定 XMem 映射代次校验。硬件多写入者回归通过，新增重叠登记继续产生正确的复制。实机 `p0-bounded-alias-cache` 在系统提交余量 7.86 GiB 时由守护在 152.408 秒停止，已到第 96 个场景 Present，整个运行 `aliasPlanBoundedNoAliasHits=0`。相近场景帧的绘制和 Compute 工作量有差异，且未到达前轮 197–218 秒的固定机位窗口，因此没有依据把阶段或帧耗时的差异归到缓存。试验已由 `01c16bd` 撤回。 [硬件与模块回归](../../cache/p0-scene-20261206/bounded-alias-cache-build-test.log) · [缓存计数](../../../vicebox/runner/build/p0-bounded-alias-cache/telemetry.txt) · [守护证据](../../../vicebox/runner/build/p0-bounded-alias-cache/host-resource-stop.json)
+
+旧第 100 帧 slot0 的最后一笔已记录覆盖性 UMA Copy 为 `0x82638817f0+0x108dd0 → 0x809653c010+0x5b6c000`、0x24000 字节，绑定 token 1。Pack 读取的精确区间是上传资源 `[0x110d50,0x111320)`。DIRECT fence 0xbba0 已成功退休，COMPUTE 队列先等到同一 fence 的 0xbbd8，再执行 Pack。InitArgs 的已采范围共有 274 条，均对应其他原生资源。旧文件无法重建这段上传字节。另一次启动中原生池的标题基址从 `0x2b980000` 变为 `0x37280000`，因此新探针由实际发布的 slot0 描述符确定 CPU 投影，并通过原生资源偏移和绑定 token 关联上传样本。 [旧第 100 帧](../../../vicebox/runner/build/p0-terrain-closure/capture/capture_f0100.txt#L1436) · [第二次实机地址](../../../vicebox/runner/build/p0-bounded-alias-cache/capture/capture_f0095.txt#L29)
+
+`c1d38f2` 修复已确认 Present 之后的 Pack 提交被当成本帧缺配对的报告错误。旧第 95 帧重验后去掉三条晚提交误报，仍保留 op64 这一条通过验证的完整链，也仍使用两条候选的整帧门槛。CPU、上传和 GPU 三者的逐 DWORD 比较包含原生 copy、绑定与 fence 验证。 [重验报告](../../../vicebox/runner/build/p0-terrain-closure/capture-verify-f0095-scope-corrected.json) · [验收代码](../../tools/verify_scene_capture.ts)
+
 ## 旧报告整理
 
 - 两份启动 A/B 的 PSO 副本与保留种子逐文件 SHA-256 一致，共移除 1,042,257,716 字节。两轮的输入哈希、时序和缓存验证日志均已保存。 [逐文件核对](../../cache/p0-scene-20261206/startup-duplicate-libraries.json)

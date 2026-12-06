@@ -151,6 +151,7 @@ test('Pack source comparison requires matching CPU provenance and a causally ord
     const [proven] = packSourceChecks(folder, [cpu, staging], [...upload, wait], [producer]);
     equal(proven.cpuCompared, 2);
     equal(proven.cpuDifferent, 1);
+    deepEqual(proven.firstCpuDifference, { lane: 0, gpu: 5, captured: 3 });
     equal(proven.uploadCompared, 1);
     equal(proven.uploadDifferent, 0);
   } finally {
