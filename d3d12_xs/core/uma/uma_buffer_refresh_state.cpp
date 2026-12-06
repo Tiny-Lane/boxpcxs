@@ -2613,6 +2613,7 @@ public:
                         static_cast<UINT64>(dstDesc.Flags) | (domain << 32u));
                 }
                 const UINT before = recordedCopies;
+                const bool trackOwnership = IsWritableBufferUseTracked(c.dst.Get());
                 for (const auto& slice : c.slices) {
                     if (slice.bytes == 0ull || slice.payloadOffset > UINT64_MAX - c.stagingOffset ||
                         slice.dstOffset > dstDesc.Width - c.binding.nativeBaseOffset) {
@@ -2632,6 +2633,10 @@ public:
                     }
                     outUpload.list->CopyBufferRegion(
                         c.dst.Get(), dstOffset, c.src.Get(), srcOffset, slice.bytes);
+                    if (trackOwnership) {
+                        outUpload.writableBufferOwnership.push_back(
+                            {c.dst.Get(), {dstOffset, dstOffset + slice.bytes}, WritableBufferOwner::CpuUpload});
+                    }
                     ++recordedCopies;
                 }
                 if (recordedCopies == before) continue;

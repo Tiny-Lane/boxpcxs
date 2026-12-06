@@ -1,6 +1,7 @@
 #include "core/d3d12_xs_internal.h"
 #include "core/cmdlist/cmdlist_core_internal.h"
 #include "core/queue_state/queue_state_internal.h"
+#include "core/uma/uma_buffer_refresh.h"
 #include "memory/scarlett_texture_readback.h"
 #include "memory/scarlett_writable_buffer_initialization.h"
 #include "memory/scarlett_writable_buffer_publication.h"
@@ -323,7 +324,7 @@ struct Recording {
         ID3D12CommandList* const lists[]{list->desktop.Get()};
         std::vector<IUnknown*> retained{allocator.Get(), reinterpret_cast<IUnknown*>(list.get())};
         for (const auto& resource : list->transferResources) retained.push_back(resource.Get());
-        const SubmissionLayoutAdmission admission{.writableBufferWrites = list->writableBufferWrites};
+        const SubmissionLayoutAdmission admission{.writableBufferOwnership = list->writableBufferOwnership};
         return queue.submission->ExecuteWithCompletion(1u, lists, std::move(completion), &fence, retained,
             false, false, nullptr, executed, 0u, {}, layouts, admission);
     }
@@ -1206,6 +1207,101 @@ bool CheckExpansionPublication(FamilyFixture& fixture, Queue& reader, const Writ
     return true;
 }
 
+bool CheckExpansionCpuReclaim(FamilyFixture& fixture, Queue& producer, Queue& migrationQueue,
+    const WritableBufferFamilyPlan& plan, const WritableBufferMigrationSource& source, UINT64 nativeOrigin)
+{
+    constexpr UINT64 pageBytes = 4096ull;
+    constexpr UINT64 firstPage = 0x18000ull;
+    constexpr UINT64 reclaimPage = firstPage + pageBytes;
+    constexpr UINT64 rewriteOffset = 32ull;
+    constexpr UINT64 newCpuOffset = 256ull;
+    constexpr size_t newCpuBytes = 128u;
+    auto* const native = source.binding.native.Get();
+    const auto rewrite = std::as_bytes(std::span(kGpuMarker));
+    std::vector<std::byte> gpuPages(3ull * pageBytes, std::byte{0xCB});
+    ComPtr<ID3D12Resource> upload, rewriteUpload;
+    Recording initialRefresh, gpuWriter, laterGpuWriter;
+    CHECK(MakeUpload(fixture.device, gpuPages, upload) && MakeUpload(fixture.device, rewrite, rewriteUpload) &&
+          initialRefresh.Open(fixture, D3D12_COMMAND_LIST_TYPE_DIRECT) &&
+          gpuWriter.Open(fixture, D3D12_COMMAND_LIST_TYPE_DIRECT) &&
+          laterGpuWriter.Open(fixture, D3D12_COMMAND_LIST_TYPE_DIRECT));
+    UmaBufferRefreshContext refresh{};
+    refresh.device = &fixture.device;
+    refresh.cmdList = initialRefresh.list->desktop.Get();
+    refresh.resourceRegistry = fixture.registry.get();
+    refresh.transferResources = &initialRefresh.list->transferResources;
+    refresh.writableBufferOwnership = &initialRefresh.list->writableBufferOwnership;
+    // The first consumer creates the radix leaves that later DirectStorage
+    // notifications stamp without allocating.
+    const auto initial = RefreshRegisteredUmaBufferAtVa(refresh, native,
+        source.binding.baseAddress + firstPage, gpuPages.size(), source.binding.token);
+    UINT64 initialPoint = 0ull;
+    CHECK((initial.DidSync() || initial.status == UmaBufferRefreshStatus::UpToDate) && initialRefresh.Close() &&
+          SUCCEEDED(initialRefresh.Submit(producer, {}, initialPoint)) &&
+          SUCCEEDED(producer.submission->Wait(initialPoint)));
+    gpuWriter.Copy(native, firstPage, upload.Get(), 0ull, gpuPages.size());
+    UINT64 producerPoint = 0ull;
+    CHECK(gpuWriter.Close() && SUCCEEDED(gpuWriter.Submit(producer, {}, producerPoint)) &&
+          SUCCEEDED(producer.submission->Wait(producerPoint)));
+
+    const UINT64 reclaimVa = source.binding.baseAddress + reclaimPage;
+    auto* const cpuPage = fixture.physical.Data(kBridge) + reclaimPage;
+    // DirectStorage signals the title write, which refreshes only this dirty page.
+    MarkDirectStorageDirtyRange(reclaimVa, pageBytes);
+    std::memset(cpuPage, 0xE2, pageBytes);
+    MarkDirectStorageDirtyRange(reclaimVa, pageBytes);
+    refresh.cmdList = laterGpuWriter.list->desktop.Get();
+    refresh.transferResources = &laterGpuWriter.list->transferResources;
+    refresh.writableBufferOwnership = &laterGpuWriter.list->writableBufferOwnership;
+    refresh.deferGpuCopyToPrologue = true;
+    const auto staged = RefreshRegisteredUmaBufferAtVa(refresh, native, reclaimVa, pageBytes, source.binding.token);
+    CHECK(staged.DidSync() && staged.recordedGpuCopy);
+
+    WritableBufferMigrationReservation reservation;
+    ID3D12Resource* const sources[]{native};
+    std::vector<WritableBufferRange> admitted;
+    CHECK(SUCCEEDED(reservation.Acquire(sources)) && SUCCEEDED(reservation.GetAdmittedWrites(*native, admitted)) &&
+          std::any_of(admitted.begin(), admitted.end(), [](const auto& range) {
+              return range.begin == firstPage && range.end == firstPage + 3ull * pageBytes;
+          }));
+    reservation.Release();
+    laterGpuWriter.Copy(native, reclaimPage + rewriteOffset, rewriteUpload.Get(), 0ull, rewrite.size());
+    CHECK(laterGpuWriter.Close());
+    const std::unique_ptr<ScarlettCommandQueue, decltype(&ScarlettCommandQueue::Release)> queue(
+        new ScarlettCommandQueue{GetScarlettCommandQueueVTable(), 0u, 1u,
+            D3D12_COMMAND_LIST_TYPE_DIRECT, producer.native, {}}, ScarlettCommandQueue::Release);
+    ComPtr<ID3D12Fence> completed;
+    const std::unique_ptr<void, decltype(&CloseHandle)> event(CreateEventW(nullptr, FALSE, FALSE, nullptr), CloseHandle);
+    CHECK(event && SUCCEEDED(fixture.device.CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&completed))));
+    void* const lists[]{laterGpuWriter.list.get()};
+    ScarlettCommandQueue::ExecuteCommandListsX(queue.get(), 1u, lists, 0ull, 0u);
+    CHECK(SUCCEEDED(ScarlettCommandQueue::Signal(queue.get(), completed.Get(), 1ull)) &&
+          SUCCEEDED(completed->SetEventOnCompletion(1ull, event.get())) &&
+          WaitForSingleObject(event.get(), 5000u) == WAIT_OBJECT_0);
+
+    // Use newer CPU bytes than the uploaded snapshot so a GPU read of the old
+    // backing cannot accidentally satisfy the migration test.
+    std::memset(cpuPage + newCpuOffset, 0xA9, newCpuBytes);
+    std::memset(gpuPages.data() + pageBytes, 0xE2, pageBytes);
+    std::memcpy(gpuPages.data() + pageBytes + rewriteOffset, rewrite.data(), rewrite.size());
+    std::memset(gpuPages.data() + pageBytes + newCpuOffset, 0xA9, newCpuBytes);
+    PreparedWritableBufferReplacement replacement;
+    CHECK(SUCCEEDED(reservation.Acquire(sources)) &&
+          SUCCEEDED(PrepareWritableBufferReplacement(fixture.device, *migrationQueue.submission, plan,
+              source.binding.scarlettDesc, {&source, 1u}, reservation, replacement)) && replacement.native);
+    ComPtr<ID3D12Resource> readback;
+    Recording verify;
+    CHECK(verify.Open(fixture, D3D12_COMMAND_LIST_TYPE_COPY) &&
+          SUCCEEDED(CreateBuffer(fixture.device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
+              BufferDesc(gpuPages.size()), readback)));
+    verify.Copy(readback.Get(), 0ull, replacement.native.Get(), nativeOrigin + firstPage, gpuPages.size());
+    UINT64 point = 0ull;
+    CHECK(verify.Close() && SUCCEEDED(verify.Submit(migrationQueue, {}, point)) &&
+          SUCCEEDED(migrationQueue.submission->Wait(point)) && CheckReadback(*readback.Get(), gpuPages));
+    std::puts("PASS: admitted UMA prologue reclaims one page and preserves adjacent and later GPU writes");
+    return true;
+}
+
 bool RunExpansionMigrationOracle(FamilyFixture& fixture)
 {
     // The last skinning failure put the first 0xB0000 bytes of the 12 MiB
@@ -1360,6 +1456,7 @@ bool RunExpansionMigrationOracle(FamilyFixture& fixture)
           prepared.gpuOwned[1].begin == sourceOrigin + markerB &&
           prepared.gpuOwned[1].end == sourceOrigin + markerB + payloadB.size());
     std::puts("PASS: expanded title alias replacement preserves both GPU writers and CPU-owned gaps");
+    CHECK(CheckExpansionCpuReclaim(fixture, direct, migrationQueue, plan, migrationSource, sourceOrigin));
 
     // The overlapping byte range now has an independent GPU producer on
     // each backing. Neither snapshot establishes which contents are authoritative.

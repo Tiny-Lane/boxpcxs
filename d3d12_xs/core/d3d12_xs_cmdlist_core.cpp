@@ -1569,7 +1569,7 @@ HRESULT ResetCommandListWithInitialState(
     self->SetQuadSampleMask(std::nullopt);
     ++self->recordingGeneration;
     self->recordedJoinedLayouts.clear();
-    ClearVectorCapped(self->writableBufferWrites, 256u);
+    ClearVectorCapped(self->writableBufferOwnership, 256u);
     ++self->indirectClampBarrierEpoch;
     // Release previous recording's dynamic descriptor leases immediately on Reset()
     // so lists reused for copy/barrier/UI passes never carry stale leases forward
@@ -2090,7 +2090,7 @@ HRESULT SealValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& sid
         prefix->slotMemoryReferences = std::move(self->slotMemoryReferences);
         prefix->slotMemoryRawWritePages.swap(self->slotMemoryRawWritePages);
         prefix->deferredCompletionWrites.swap(self->deferredCompletionWrites);
-        prefix->writableBufferWrites.swap(self->writableBufferWrites);
+        prefix->writableBufferOwnership.swap(self->writableBufferOwnership);
         prefix->timestamps = std::move(self->timestamps);
         self->timestamps = pc_compat::ScarlettTimestampReadback{};
         prefixSide->recordedValueWaits.swap(side.recordedValueWaits);

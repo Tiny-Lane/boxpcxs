@@ -1636,6 +1636,20 @@ bool TryCopyUmaBufferFromCpuSource(
             tracker.MarkWritten(dstNative, destGpuOffset, destGpuOffset + bytes);
         }
     }
+    if (IsWritableBufferUseTracked(dstNative)) {
+        auto& tracker = pc_compat::GpuWrittenResourceTracker::Instance();
+        if (mirrored) {
+            const auto owner = side && side->predicationBuffer ? WritableBufferOwner::Uncertain :
+                WritableBufferOwner::CpuUpload;
+            try {
+                self->writableBufferOwnership.push_back({dstNative, {destGpuOffset, destGpuOffset + bytes}, owner});
+            } catch (...) {
+                tracker.MarkUnprovenMigrationOwnership(dstNative);
+            }
+        } else {
+            tracker.MarkUnprovenMigrationOwnership(dstNative);
+        }
+    }
 
     outHr = S_OK;
     return true;

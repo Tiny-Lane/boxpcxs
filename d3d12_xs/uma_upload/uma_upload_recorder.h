@@ -473,10 +473,12 @@ inline HRESULT ScarlettUmaUploader::UploadBufferNow(
     }
     const uma_upload_detail::ScopedPreferImmediateCopyQueue copyHint(
         asyncMode && (currentState == D3D12_RESOURCE_STATE_COMMON));
+    const WritableBufferOwnershipChange ownership{
+        &destBuffer, {destOffset, destOffset + byteCount}, WritableBufferOwner::CpuUpload};
     const HRESULT execHr = ExecuteImmediateLocked(destBuffer, staging, [&](ID3D12GraphicsCommandList& list) noexcept {
         EmitBufferCopyCommands(list, destBuffer, *staging.Get(), stagingOffset, byteCount, destOffset, currentState);
         return S_OK;
-    });
+    }, {&ownership, 1u});
     if (FAILED(execHr)) { RecordFailure(); return execHr; }
     buffersUploaded_.fetch_add(1u, std::memory_order_relaxed);
     bytesUploaded_.fetch_add(byteCount, std::memory_order_relaxed);
@@ -654,7 +656,8 @@ template <typename RecordFn>
 inline HRESULT ScarlettUmaUploader::ExecuteImmediateLocked(
     ID3D12Resource& destination,
     const Microsoft::WRL::ComPtr<ID3D12Resource>& staging,
-    RecordFn&& recordFn) noexcept
+    RecordFn&& recordFn,
+    std::span<const WritableBufferOwnershipChange> ownership) noexcept
 {
     HRESULT hr = EnsureImmediatePipelineLocked();
     if (FAILED(hr)) {
@@ -774,7 +777,7 @@ inline HRESULT ScarlettUmaUploader::ExecuteImmediateLocked(
                     return true;
                 }
                 const UINT64 targetVal = fenceCounter + 1ull;
-                outHr = AdmitWritableBufferUses({}, uploadUses, {}, *f, targetVal, writableBufferFence, nullptr);
+                outHr = AdmitWritableBufferUses({}, uploadUses, ownership, *f, targetVal, writableBufferFence, nullptr);
                 if (FAILED(outHr)) return true;
                 ID3D12CommandList* execLists[] = {slot.list.Get()};
                 q->ExecuteCommandLists(1u, execLists);
@@ -840,7 +843,7 @@ inline HRESULT ScarlettUmaUploader::ExecuteImmediateLocked(
     if (FAILED(hr)) return hr;
     if (immediateFenceValue_ >= UINT64_MAX - 1ull) return E_BOUNDS;
     const UINT64 targetValue = immediateFenceValue_ + 1ull;
-    hr = AdmitWritableBufferUses({}, uploadUses, {}, *immediateFence_.Get(),
+    hr = AdmitWritableBufferUses({}, uploadUses, ownership, *immediateFence_.Get(),
                                  targetValue, immediateWritableBufferFence_, nullptr);
     if (FAILED(hr)) return hr;
     ID3D12CommandList* lists[] = {immediateList_.Get()};

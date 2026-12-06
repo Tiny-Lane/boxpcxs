@@ -12,6 +12,7 @@
 #include <wrl/client.h>
 
 #include "../../scarlett_descriptor_bridge.h"
+#include "../../memory/scarlett_writable_buffer_use.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -41,6 +42,8 @@ struct UmaBufferRefreshContext {
     ID3D12GraphicsCommandList* cmdList = nullptr;
     // Command-list transfer keep-alive vector; required for DEFAULT-heap staging retention.
     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>* transferResources = nullptr;
+    // The owner of an unpredicated inline recording supplies the title Copy journal.
+    std::vector<WritableBufferOwnershipChange>* writableBufferOwnership = nullptr;
     // Optional for RefreshUmaBufferRange; required for registry-backed helpers.
     pc_compat::ScarlettResourceAddressRegistry* resourceRegistry = nullptr;
     // Optional shared write-watch journal; falls back to module-internal journal when null.
@@ -91,6 +94,7 @@ struct UmaBufferPrologueUpload {
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
     std::vector<Microsoft::WRL::ComPtr<IUnknown>> keepAliveRefs;
     std::vector<IUnknown*> keepAlive;
+    std::vector<WritableBufferOwnershipChange> writableBufferOwnership;
     UINT copyCount = 0u;
     UINT64 pendingTicket = 0ull;
 };

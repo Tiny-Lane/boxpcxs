@@ -6,6 +6,7 @@
 #include <wrl/client.h>
 
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <shared_mutex>
 #include <span>
@@ -32,10 +33,16 @@ struct WritableBufferRange {
     UINT64 end;
 };
 
-struct WritableBufferWrite {
+enum class WritableBufferOwner : uint8_t {
+    Gpu,
+    CpuUpload,
+    Uncertain,
+};
+
+struct WritableBufferOwnershipChange {
     ID3D12Resource* native;
     WritableBufferRange range;
-    bool conditional;
+    WritableBufferOwner owner;
 };
 
 // Attach before publishing the native allocation to any GPU consumer.
@@ -86,7 +93,7 @@ private:
 // Called after physical layout validation, immediately before native Execute.
 // A return value of S_OK allows the caller to issue the lists exactly once.
 HRESULT AdmitWritableBufferUses(std::span<const Microsoft::WRL::ComPtr<IUnknown>> objects,
-    std::span<IUnknown* const> extraObjects, std::span<const WritableBufferWrite> writes,
+    std::span<IUnknown* const> extraObjects, std::span<const WritableBufferOwnershipChange> changes,
     ID3D12Fence& fence, UINT64 value,
     std::shared_ptr<WritableBufferQueueFence>& queueFence, const WritableBufferMigrationReservation* owner) noexcept;
 

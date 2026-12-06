@@ -2949,6 +2949,7 @@ void STDMETHODCALLTYPE VTableSetPredicationX(
                 refreshCtx.device = dev;
                 refreshCtx.cmdList = self->desktop.Get();
                 refreshCtx.transferResources = &self->transferResources;
+                refreshCtx.writableBufferOwnership = &self->writableBufferOwnership;
                 refreshCtx.resourceRegistry = self->resourceRegistry.get();
                 refreshCtx.listKey = self;
                 refreshCtx.listIdentity = self->bindingIdentity;

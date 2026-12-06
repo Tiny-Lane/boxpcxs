@@ -3584,6 +3584,25 @@ UmaBufferRefreshResult SyncBufferRangeNow(
             result.status = UmaBufferRefreshStatus::Error;
             return result;
         }
+        if (IsWritableBufferUseTracked(nativeBuffer)) {
+            if (ctx.writableBufferOwnership) {
+                auto& changes = *ctx.writableBufferOwnership;
+                const auto start = changes.size();
+                try {
+                    for (const auto& slice : tls.dirtySlices) {
+                        const UINT64 begin = nativeBaseOffset + slice.dstOffset;
+                        changes.push_back({nativeBuffer, {begin, begin + slice.bytes}, WritableBufferOwner::CpuUpload});
+                    }
+                } catch (...) {
+                    changes.resize(start);
+                    g_stats.errors.fetch_add(1ull, std::memory_order_relaxed);
+                    result.status = UmaBufferRefreshStatus::Error;
+                    return result;
+                }
+            } else {
+                gpuTracker.MarkUnprovenMigrationOwnership(nativeBuffer);
+            }
+        }
         const bool copyQueueImplicitCommon = (ctx.cmdList->GetType() == D3D12_COMMAND_LIST_TYPE_COPY);
         const auto previousState = ctx.computeRecording
             ? ctx.computeRecording->UmaPoolStateBeforeCopy(nativeBuffer)

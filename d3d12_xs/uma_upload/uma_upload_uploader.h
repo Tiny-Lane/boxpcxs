@@ -15,6 +15,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -22,6 +23,7 @@ namespace pc_compat {
 
 class ScarlettUmaUploader;
 struct WritableBufferQueueFence;
+struct WritableBufferOwnershipChange;
 
 namespace uma_upload {
 
@@ -356,7 +358,8 @@ private:
     template <typename RecordFn>
     HRESULT ExecuteImmediateLocked(ID3D12Resource& destination,
                                     const Microsoft::WRL::ComPtr<ID3D12Resource>& staging,
-                                    RecordFn&& recordFn) noexcept;
+                                    RecordFn&& recordFn,
+                                    std::span<const WritableBufferOwnershipChange> ownership = {}) noexcept;
 
     Microsoft::WRL::ComPtr<ID3D12Device> device_;
 

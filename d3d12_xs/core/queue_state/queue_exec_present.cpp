@@ -1750,7 +1750,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 std::vector<IUnknown*> layoutObjects;
                 std::vector<mapped_identity::PhysicalLayoutLease> physicalLayouts;
                 std::vector<DirectDescriptorHeapBinding> directHeaps;
-                std::vector<WritableBufferWrite> writableBufferWrites;
+                std::vector<WritableBufferOwnershipChange> writableBufferOwnership;
                 std::vector<KeepAliveDedupSlot> keepAliveDedup;
                 uint32_t keepAliveDedupGen = 0u;
                 size_t keepAliveDedupUsed = 0u;
@@ -1904,7 +1904,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     resetVec(layoutObjects, 4096u);
                     resetVec(physicalLayouts, 64u);
                     resetVec(directHeaps, 64u);
-                    resetVec(writableBufferWrites, 256u);
+                    resetVec(writableBufferOwnership, 256u);
                     if (keepAliveDedup.capacity() > 16384u) {
                         std::vector<KeepAliveDedupSlot>{}.swap(keepAliveDedup);
                         keepAliveDedupGen = 0u;
@@ -2103,8 +2103,8 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     timestamps.push_back(&list->timestamps);
                 }
                 tlExecScratch.RetainRecordingObjects(*list);
-                tlExecScratch.writableBufferWrites.insert(tlExecScratch.writableBufferWrites.end(),
-                    list->writableBufferWrites.begin(), list->writableBufferWrites.end());
+                tlExecScratch.writableBufferOwnership.insert(tlExecScratch.writableBufferOwnership.end(),
+                    list->writableBufferOwnership.begin(), list->writableBufferOwnership.end());
                 for (const auto& readback : RecordedPlacedBufferReadbacks(list)) {
                     placedBufferReadbacks.push_back(readback);
                     tlExecScratch.PushUniqueKeepAlive(readback.source.Get());
@@ -2923,6 +2923,10 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                             retain(upload.keepAlive);
                             retain(rawArenaReadbacks.before.keepAlive);
                             retain(umaBufferUpload.keepAlive);
+                            tlExecScratch.writableBufferOwnership.insert(
+                                tlExecScratch.writableBufferOwnership.begin(),
+                                umaBufferUpload.writableBufferOwnership.begin(),
+                                umaBufferUpload.writableBufferOwnership.end());
                             if (prologueCount > 0u) {
                                 native.insert(native.begin(), prologues.begin(), prologues.begin() + prologueCount);
                                 decayAfter.insert(decayAfter.begin(), prologueCount, 0u);
@@ -3000,7 +3004,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     DirectHeapAdmission heapAdmission(tlExecScratch.directHeaps);
                     auto admission = heapAdmission.Callbacks();
                     admission.extraWritableBufferUses = tlExecScratch.layoutObjects;
-                    admission.writableBufferWrites = tlExecScratch.writableBufferWrites;
+                    admission.writableBufferOwnership = tlExecScratch.writableBufferOwnership;
                     if (SUCCEEDED(result) && !anyTimestamps) {
                         result = self->submission.ExecuteWithCompletion(
                             static_cast<UINT>(native.size()), native.data(), std::move(completionOpts),

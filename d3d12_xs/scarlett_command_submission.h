@@ -34,7 +34,7 @@ namespace pc_compat {
 
 class WritableBufferMigrationReservation;
 struct WritableBufferQueueFence;
-struct WritableBufferWrite;
+struct WritableBufferOwnershipChange;
 
 // Captures live dependencies after any replay wait and keeps their publication
 // guard active through native enqueue. Both callbacks run under the queue lock.
@@ -44,7 +44,7 @@ struct SubmissionLayoutAdmission {
         std::vector<std::shared_ptr<XMemCompatPhysicalLayoutLease>>&) noexcept = nullptr;
     void (*release)(void*) noexcept = nullptr;
     std::span<IUnknown* const> extraWritableBufferUses{};
-    std::span<const WritableBufferWrite> writableBufferWrites{};
+    std::span<const WritableBufferOwnershipChange> writableBufferOwnership{};
     const WritableBufferMigrationReservation* migration = nullptr;
 };
 

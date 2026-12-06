@@ -1417,17 +1417,18 @@ void ScarlettCommandList::MarkBufferCopyWrite(
 {
     auto& tracker = GpuWrittenResourceTracker::Instance();
     if (IsWritableBufferUseTracked(native)) {
-        const size_t originalSize = writableBufferWrites.size();
+        const size_t originalSize = writableBufferOwnership.size();
         try {
             static thread_local std::vector<GpuWrittenResourceTracker::ByteRange> ranges;
             if (tracker.QueryClippedGpuWritableSubranges(native, begin, end, ranges)) {
                 for (const auto& range : ranges)
-                    writableBufferWrites.push_back({native, {range.begin, range.end}, conditional});
+                    writableBufferOwnership.push_back({native, {range.begin, range.end},
+                        conditional ? WritableBufferOwner::Uncertain : WritableBufferOwner::Gpu});
                 tracker.MarkRecordedWrite(native, begin, end);
                 return;
             }
         } catch (...) {
-            writableBufferWrites.resize(originalSize);
+            writableBufferOwnership.resize(originalSize);
             // Keep ordinary recording semantics. Missing ownership metadata
             // makes this allocation unavailable for migration.
         }

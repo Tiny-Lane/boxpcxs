@@ -243,6 +243,18 @@ public:
         return unproven;
     }
 
+    void MarkUnprovenMigrationOwnership(ID3D12Resource* native) noexcept
+    {
+        auto& shard = ShardFor(native);
+        AcquireSRWLockExclusive(&shard.lock);
+        try {
+            GetOrCreateEntryLocked(shard, native).migrationOwnershipUnproven.store(true, std::memory_order_relaxed);
+        } catch (...) {
+            InvalidateUnknownWrites();
+        }
+        ReleaseSRWLockExclusive(&shard.lock);
+    }
+
     // Content changed, but no additional byte range became GPU-owned.
     void AdvanceWriteEpoch(ID3D12Resource* native) noexcept
     {
@@ -785,9 +797,8 @@ public:
                 cleared = SubtractRangeLocked(entry, begin, end);
             }
             if (cleared) {
-                // CPU reclamation can supersede an earlier admitted write.
-                // Keep migration gated until reclamation uses the same ordering.
-                entry.migrationOwnershipUnproven.store(true, std::memory_order_relaxed);
+                // Refresh clears recorder-side hazards here. The CPU upload
+                // clears the migration intervals when its native list is admitted.
                 cpuReclaimEpoch_.fetch_add(1ull, std::memory_order_release);
                 shard.writeEpoch.fetch_add(1ull, std::memory_order_release);
             }

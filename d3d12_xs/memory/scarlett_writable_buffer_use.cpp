@@ -20,7 +20,7 @@ struct WritableBufferUseState {
     std::shared_ptr<XMemCompatPhysicalLayoutLease> standaloneLayout;
     std::vector<QueueUse> uses;
     std::vector<WritableBufferRange> admittedWrites;
-    bool hasConditionalWrites = false;
+    bool hasUncertainWrites = false;
 };
 
 namespace {
@@ -96,6 +96,49 @@ private:
     const ID3D12Resource* buffer_;
     WritableBufferUseIndex* index_ = nullptr;
 };
+
+void MergeGpuOwnership(std::vector<WritableBufferRange>& ranges, WritableBufferRange write)
+{
+    const auto first = std::lower_bound(ranges.begin(), ranges.end(), write.begin,
+        [](const auto& range, UINT64 begin) noexcept { return range.end < begin; });
+    if (first == ranges.end() || first->begin > write.end) {
+        ranges.insert(first, write);
+        return;
+    }
+    first->begin = (std::min)(first->begin, write.begin);
+    first->end = (std::max)(first->end, write.end);
+    const auto next = std::next(first);
+    const auto past = std::upper_bound(next, ranges.end(), first->end,
+        [](UINT64 end, const auto& range) noexcept { return end < range.begin; });
+    if (next != past) {
+        first->end = (std::max)(first->end, std::prev(past)->end);
+        ranges.erase(next, past);
+    }
+}
+
+void RemoveGpuOwnership(std::vector<WritableBufferRange>& ranges, WritableBufferRange upload)
+{
+    auto first = std::upper_bound(ranges.begin(), ranges.end(), upload.begin,
+        [](UINT64 begin, const auto& range) noexcept { return begin < range.end; });
+    auto past = std::lower_bound(first, ranges.end(), upload.end,
+        [](const auto& range, UINT64 end) noexcept { return range.begin < end; });
+    if (first == past) return;
+    if (std::next(first) == past && first->begin < upload.begin && upload.end < first->end) {
+        const auto index = static_cast<size_t>(first - ranges.begin());
+        ranges.insert(past, WritableBufferRange{upload.end, first->end});
+        ranges[index].end = upload.begin;
+        return;
+    }
+    if (first->begin < upload.begin) {
+        first->end = upload.begin;
+        ++first;
+    }
+    if (first != past && std::prev(past)->end > upload.end) {
+        --past;
+        past->begin = upload.end;
+    }
+    ranges.erase(first, past);
+}
 
 } // namespace
 
@@ -195,7 +238,7 @@ try
         [&](const auto& item) { return item.buffer.Get() == &buffer; });
     if (found == states_.end()) return E_INVALIDARG;
     SrwSharedGuard lock(UseIndex().lock);
-    if (found->state->hasConditionalWrites) return DXGI_ERROR_UNSUPPORTED;
+    if (found->state->hasUncertainWrites) return DXGI_ERROR_UNSUPPORTED;
     out = found->state->admittedWrites;
     return S_OK;
 } catch (const std::bad_alloc&) {
@@ -223,7 +266,7 @@ void WritableBufferMigrationReservation::Finish(bool retire) noexcept
 }
 
 HRESULT AdmitWritableBufferUses(std::span<const Microsoft::WRL::ComPtr<IUnknown>> objects,
-    std::span<IUnknown* const> extraObjects, std::span<const WritableBufferWrite> writes,
+    std::span<IUnknown* const> extraObjects, std::span<const WritableBufferOwnershipChange> changes,
     ID3D12Fence& fence, UINT64 value,
     std::shared_ptr<WritableBufferQueueFence>& queueFence, const WritableBufferMigrationReservation* owner) noexcept
 try
@@ -239,7 +282,7 @@ try
     };
     for (const auto& object : objects) add(object.Get());
     for (const auto* object : extraObjects) add(object);
-    for (const auto& write : writes) add(write.native);
+    for (const auto& change : changes) add(change.native);
     if (states.empty()) return S_OK;
     std::sort(states.begin(), states.end(), std::less<>{});
     states.erase(std::unique(states.begin(), states.end()), states.end());
@@ -260,44 +303,42 @@ try
     struct PendingOwnership {
         WritableBufferUseState& state;
         std::vector<WritableBufferRange> ranges;
-        bool conditional;
+        bool uncertain;
     };
     std::vector<PendingOwnership> pending;
-    for (const auto& write : writes) {
-        const auto found = index.states.find(write.native);
+    for (const auto& change : changes) {
+        const auto found = index.states.find(change.native);
         if (found == index.states.end()) continue;
         auto& state = *found->second;
-        if (write.conditional) {
-            if (state.hasConditionalWrites) continue;
-        } else {
-            const auto cover = std::upper_bound(state.admittedWrites.begin(), state.admittedWrites.end(),
-                write.range.begin, [](UINT64 begin, const auto& range) noexcept { return begin < range.end; });
-            if (cover != state.admittedWrites.end() && cover->begin <= write.range.begin &&
-                write.range.end <= cover->end) continue;
-        }
         auto group = std::find_if(pending.begin(), pending.end(),
             [&](const auto& item) { return &item.state == &state; });
+        const auto& ranges = group == pending.end() ? state.admittedWrites : group->ranges;
+        const bool uncertain = group == pending.end() ? state.hasUncertainWrites : group->uncertain;
+        if (uncertain) continue;
+        if (change.owner != WritableBufferOwner::Uncertain) {
+            if (change.range.begin >= change.range.end) continue;
+            const auto first = std::upper_bound(ranges.begin(), ranges.end(), change.range.begin,
+                [](UINT64 begin, const auto& range) noexcept { return begin < range.end; });
+            const bool overlaps = first != ranges.end() && first->begin < change.range.end;
+            if (change.owner == WritableBufferOwner::CpuUpload ? !overlaps :
+                overlaps && first->begin <= change.range.begin && change.range.end <= first->end) continue;
+        }
         if (group == pending.end()) {
-            pending.push_back({state, state.admittedWrites, state.hasConditionalWrites});
+            pending.push_back({state, state.admittedWrites, false});
             group = std::prev(pending.end());
         }
-        if (write.conditional) group->conditional = true;
-        else group->ranges.push_back(write.range);
-    }
-    for (auto& group : pending) {
-        auto& ranges = group.ranges;
-        std::sort(ranges.begin(), ranges.end(),
-            [](const auto& a, const auto& b) noexcept { return a.begin < b.begin; });
-        size_t count = 0u;
-        for (const auto range : ranges) {
-            if (count && range.begin <= ranges[count - 1u].end) {
-                auto& previous = ranges[count - 1u];
-                previous.end = (std::max)(previous.end, range.end);
-            } else {
-                ranges[count++] = range;
-            }
+        // The spans arrive in native-list order, including the upload prologue.
+        switch (change.owner) {
+        case WritableBufferOwner::Gpu:
+            MergeGpuOwnership(group->ranges, change.range);
+            break;
+        case WritableBufferOwner::CpuUpload:
+            RemoveGpuOwnership(group->ranges, change.range);
+            break;
+        case WritableBufferOwner::Uncertain:
+            group->uncertain = true;
+            break;
         }
-        ranges.resize(count);
     }
     // Allocation and validation are complete. From here until Execute, no
     // migration can reserve any of these buffers ahead of this queue use.
@@ -308,7 +349,7 @@ try
     }
     for (auto& group : pending) {
         group.state.admittedWrites.swap(group.ranges);
-        group.state.hasConditionalWrites = group.conditional;
+        group.state.hasUncertainWrites = group.uncertain;
     }
     return S_OK;
 } catch (const std::bad_alloc&) {
