@@ -844,10 +844,28 @@ void VisitLivePhysicalPiecesLocked(
         state, titleVa + firstBytes, cpuVa + firstBytes, bytes - firstBytes, visit);
 }
 
+// A physical snapshot holds mappingLock while it visits every piece and alias.
+// Equal-size logical pool candidates are identical throughout that observation.
+struct LogicalPoolPeers {
+    SIZE_T size = 0u;
+    std::vector<uintptr_t> bases;
+
+    const std::vector<uintptr_t>& ForSize(const XMemState& state, SIZE_T bytes) {
+        if (size != bytes) {
+            bases.clear();
+            for (const auto& [base, region] : state.placeholderRegions) {
+                if (region.totalSize == bytes) bases.push_back(base);
+            }
+            size = bytes;
+        }
+        return bases;
+    }
+};
+
 template <typename Emit>
 void VisitLogicalPoolAliasesLocked(
     XMemState& state, UINT64 titleVa, UINT64 directVa, SIZE_T bytes,
-    bool hasSlowPools, Emit& emit) {
+    bool hasSlowPools, LogicalPoolPeers& peers, Emit& emit) {
     const auto* pool = FindRegisteredPoolLocked(state, directVa);
     if (!pool) return;
     const UINT64 offset = directVa - pool->baseAddr;
@@ -855,8 +873,8 @@ void VisitLogicalPoolAliasesLocked(
 
     // A matching offset is only a candidate. A directly mapped peer can
     // contain a different PFN, and an unmapped peer can resolve to a third pool.
-    for (const auto& [base, peer] : state.placeholderRegions) {
-        if (base == pool->baseAddr || peer.totalSize != pool->totalSize) continue;
+    for (const uintptr_t base : peers.ForSize(state, pool->totalSize)) {
+        if (base == pool->baseAddr) continue;
         for (UINT64 delta = 0u; delta < poolBytes;) {
             const UINT64 aliasVa = base + offset + delta;
             const auto mapped = FindMappingContainingLocked(state, static_cast<uintptr_t>(aliasVa));
@@ -934,7 +952,7 @@ using PhysicalAliasSpans = std::vector<XMemCompatPhysicalAliasSpan>;
 
 void CollectPhysicalAliasesLocked(
     XMemState& state, const XMemCompatPhysicalAliasQuery& query,
-    bool hasSlowPools, PhysicalAliasSpans& spans) {
+    bool hasSlowPools, LogicalPoolPeers& peers, PhysicalAliasSpans& spans) {
     const auto emit = [&](UINT64 titleVa, UINT64 aliasVa, UINT64 bytes) {
         if (aliasVa != titleVa) spans.push_back({titleVa - query.startTitleVa, aliasVa, bytes});
     };
@@ -944,7 +962,7 @@ void CollectPhysicalAliasesLocked(
         const UINT64 sectionStart = source.sectionOffset + (cpuVa - source.viewAddr);
         const UINT64 sectionEnd = sectionStart + bytes;
         emit(titleVa, cpuVa, bytes);
-        VisitLogicalPoolAliasesLocked(state, titleVa, cpuVa, bytes, hasSlowPools, emit);
+        VisitLogicalPoolAliasesLocked(state, titleVa, cpuVa, bytes, hasSlowPools, peers, emit);
         ForEachSectionViewLocked(
             state, source.section.get(), sectionStart, bytes,
             [&](UINT64 viewOffset, const SectionViewRef& view) {
@@ -964,7 +982,7 @@ void CollectPhysicalAliasesLocked(
                         (sourcePageOffset & (kPage4KiB - 1ull))) return;
                     emit(titleVa + sourceDelta, checkedAliasVa, checkedBytes);
                     VisitLogicalPoolAliasesLocked(
-                        state, titleVa + sourceDelta, checkedAliasVa, checkedBytes, hasSlowPools, emit);
+                        state, titleVa + sourceDelta, checkedAliasVa, checkedBytes, hasSlowPools, peers, emit);
                 };
                 VisitLivePhysicalPiecesLocked(state, aliasVa, aliasVa, aliasBytes, visitAlias);
             });
@@ -1103,8 +1121,9 @@ BOOL QueryPhysicalAliasSnapshot(
         SrwSharedLock physical(state.physicalLock);
         observedGen = XMemCompatGetMappingGeneration();
         const bool hasSlowPools = HasNonFastPlaceholderPools();
+        LogicalPoolPeers peers;
         for (UINT32 i = 0u; i < queryCount; ++i) {
-            CollectPhysicalAliasesLocked(state, queries[i], hasSlowPools, results[i]);
+            CollectPhysicalAliasesLocked(state, queries[i], hasSlowPools, peers, results[i]);
         }
     }
 

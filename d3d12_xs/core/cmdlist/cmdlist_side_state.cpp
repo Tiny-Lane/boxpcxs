@@ -2810,6 +2810,9 @@ bool IsNativeResourceInPlaceTagged(ID3D12Resource* native) noexcept
 struct SelectiveUavProfCounters {
     std::atomic<UINT64> prepTicks{0ull};
     std::atomic<UINT64> aliasPlanTicks{0ull};
+    std::atomic<UINT64> aliasPlanQueryTicks{0ull};
+    std::atomic<UINT64> aliasPlanResolveTicks{0ull};
+    std::atomic<UINT64> aliasPlanSnapshotTicks{0ull};
     std::atomic<UINT64> aliasCopyTicks{0ull};
     std::atomic<UINT64> metaTicks{0ull};
     std::atomic<UINT64> accessTicks{0ull};
@@ -2839,6 +2842,17 @@ inline UINT64 QueryUavProfQpc() noexcept
     return static_cast<UINT64>(li.QuadPart);
 }
 
+struct AliasPropagationTimer {
+    std::atomic<UINT64>& ticks;
+    const UINT64 start = IsPhaseProfileEnabledFast() ? QueryUavProfQpc() : 0ull;
+
+    ~AliasPropagationTimer() noexcept {
+        if (start == 0ull) return;
+        const UINT64 end = QueryUavProfQpc();
+        if (end > start) ticks.fetch_add(end - start, std::memory_order_relaxed);
+    }
+};
+
 bool IsXMemRangeUnmappedPlaceholder(UINT64 titleVa, UINT64 bytes) noexcept
 {
     if (titleVa < 0x10000ull || bytes == 0ull || bytes > UINTPTR_MAX - titleVa) {
@@ -2862,13 +2876,54 @@ std::optional<UINT64> TryGetStableAliasMappingGeneration() noexcept
     return std::nullopt;
 }
 
-// Only the caller's generation-keyed cache persists the result. Reuse the
-// enumeration storage without retaining any registry resources across lists.
+// Physical intersections depend on the exact title interval and stable XMem
+// generation. Registry changes still require resolving those spans again.
 struct BufferAliasScratch {
+    struct Observation {
+        UINT64 titleBase = 0ull;
+        UINT64 bytes = 0ull;
+        UINT64 generation = 0ull;
+        std::vector<XMemCompatPhysicalAliasSpan> spans;
+    };
+    static constexpr size_t kObservationSlots = 32u;
+    static constexpr size_t kMaxCachedSpans = 256u;
+
+    std::array<Observation, kObservationSlots> observations{};
     std::vector<XMemCompatPhysicalAliasSpan> spans;
     UINT32 count = 0u;
+    std::span<const XMemCompatPhysicalAliasSpan> observed{};
 
     HRESULT Capture(UINT64 titleBase, UINT64 bytes, UINT64 expectedMappingGeneration) noexcept
+    {
+        observed = {};
+        // The caller brackets observation use with stability checks. A locked
+        // snapshot during an active mapping batch uses its own batch query.
+        const size_t key = static_cast<size_t>((titleBase >> 12u) ^ (titleBase >> 19u) ^ bytes ^ (bytes >> 12u));
+        auto& entry = observations[key % kObservationSlots];
+        if (expectedMappingGeneration != 0ull && entry.generation == expectedMappingGeneration &&
+            entry.titleBase == titleBase && entry.bytes == bytes) {
+            observed = entry.spans;
+            return S_OK;
+        }
+
+        const HRESULT hr = CaptureUncached(titleBase, bytes, expectedMappingGeneration);
+        if (FAILED(hr)) return hr;
+        observed = {spans.data(), count};
+        if (expectedMappingGeneration != 0ull && count <= kMaxCachedSpans) {
+            // Skip caching if storage cannot be allocated. The observation is
+            // already available in the query scratch buffer.
+            entry.generation = 0ull;
+            try {
+                entry.spans.assign(observed.begin(), observed.end());
+                entry.titleBase = titleBase;
+                entry.bytes = bytes;
+                entry.generation = expectedMappingGeneration;
+            } catch (...) {}
+        }
+        return S_OK;
+    }
+
+    HRESULT CaptureUncached(UINT64 titleBase, UINT64 bytes, UINT64 expectedMappingGeneration) noexcept
     try
     {
         count = 0u;
@@ -2931,7 +2986,7 @@ struct BufferAliasScratch {
 
     std::span<const XMemCompatPhysicalAliasSpan> ObservedSpans() const noexcept
     {
-        return {spans.data(), count};
+        return observed;
     }
 };
 
@@ -3286,6 +3341,7 @@ HRESULT ResolveBufferAliasTargets(
     std::vector<BufferAliasTarget>& targets) noexcept
 try
 {
+    const AliasPropagationTimer timer(g_selectiveUavProf.aliasPlanResolveTicks);
     std::vector<pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry> aliases;
     const auto collect = [&](UINT64 srcOff, UINT64 aliasVa, UINT64 bytes, const ID3D12Resource* excluded) -> HRESULT {
         aliases.clear();
@@ -3371,9 +3427,12 @@ HRESULT CollectBufferAliasTargets(
                TryGetStableAliasMappingGeneration() == expectedXmemMapGen;
     };
     if (!snapshotMatches()) return HRESULT_FROM_WIN32(ERROR_RETRY);
-    const HRESULT captureHr = aliasScratch.Capture(
-        titleStart, window.end - window.begin, expectedXmemMapGen);
-    if (FAILED(captureHr)) return captureHr;
+    {
+        const AliasPropagationTimer timer(g_selectiveUavProf.aliasPlanQueryTicks);
+        const HRESULT captureHr = aliasScratch.Capture(
+            titleStart, window.end - window.begin, expectedXmemMapGen);
+        if (FAILED(captureHr)) return captureHr;
+    }
 
     const HRESULT resolveHr = ResolveBufferAliasTargets(registry, nullptr, titleStart, window,
         excludeNative, aliasScratch.ObservedSpans(), targets);
@@ -4424,26 +4483,6 @@ catch (...) {}
 
 namespace {
 
-struct AliasPropagationTimer {
-    std::atomic<UINT64>& ticks;
-    bool enabled = IsPhaseProfileEnabledFast();
-    LARGE_INTEGER start{};
-
-    explicit AliasPropagationTimer(std::atomic<UINT64>& target) noexcept : ticks(target) {
-        if (enabled) QueryPerformanceCounter(&start);
-    }
-
-    ~AliasPropagationTimer() noexcept {
-        if (!enabled) return;
-        LARGE_INTEGER end{};
-        QueryPerformanceCounter(&end);
-        if (end.QuadPart > start.QuadPart) {
-            ticks.fetch_add(
-                static_cast<UINT64>(end.QuadPart - start.QuadPart), std::memory_order_relaxed);
-        }
-    }
-};
-
 UINT64 BufferAliasSourceWidth(const pc_compat::ScarlettResourceAddressRegistry::SpanMetadata& meta) noexcept
 {
     if (meta.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || meta.baseAddress < 0x10000ull ||
@@ -4520,6 +4559,7 @@ struct ComputeAliasSnapshot {
 
         // The caller already owns the registry read view. XMem captures every
         // source under one mapping/physical read lock, in registry→XMem order.
+        const AliasPropagationTimer timer(g_selectiveUavProf.aliasPlanQueryTicks);
         const HMODULE module = GetModuleHandleW(L"xmem.dll");
         if (!module) return S_OK;
         const auto query = reinterpret_cast<decltype(&XMemCompatQueryPhysicalAliasesBatch)>(
@@ -4738,6 +4778,10 @@ HRESULT BuildComputeUavAliasPlan(
             }
             const UINT64 overlapBytes = (std::min)({target.ovBytes, sourceWidth - target.srcOff,
                                                    dstDesc.Width - target.dstOff});
+            const auto tiles = source == destination ? GetWritableBufferTileLayout(*source) : nullptr;
+            // Once the complete target is proven to alias the same storage,
+            // every writer's intersection with that target does as well.
+            if (tiles && tiles->MapsSameStorage(target.srcOff, target.dstOff, overlapBytes)) continue;
             for (const auto& writer : writers.subspan(i)) {
                 if (!matchesSource(writer)) continue;
                 const UINT64 begin = (std::max)(writer.begin, target.srcOff);
@@ -4746,7 +4790,8 @@ HRESULT BuildComputeUavAliasPlan(
                 const UINT64 dstBegin = target.dstOff + (begin - target.srcOff);
                 const UINT64 dstEnd = dstBegin + (end - begin);
                 if (source == destination) {
-                    const auto tiles = GetWritableBufferTileLayout(*source);
+                    // The enclosing range can span an unwritten hole with a
+                    // different mapping. Check the actual writer in that case.
                     if (tiles && tiles->MapsSameStorage(begin, dstBegin, end - begin)) continue;
                     // Different storage for the same guest bytes cannot be
                     // made coherent inside this dispatch by a later copy.
@@ -4890,6 +4935,7 @@ try
         // Streaming unrelated textures or buffers can advance the global epochs
         // continuously. Capture under a scoped registry read view instead of
         // waiting for both epochs to become idle.
+        const AliasPropagationTimer snapshotTimer(g_selectiveUavProf.aliasPlanSnapshotTicks);
         ComputeAliasSnapshotPlan plan{list, side, *tls, writers, copies, detail};
         g_selectiveUavProf.aliasPlanSnapshots.fetch_add(1ull, std::memory_order_relaxed);
         hr = registry.WithBufferAliasReadView(&ComputeAliasSnapshotPlan::Build, &plan);
@@ -4987,7 +5033,8 @@ bool FormatSelectiveUavReadbackProfile(char* outBuf, size_t outBufBytes, double 
         "alias=%.2fms queued=%llu tplHit=%llu fastConfirm=%llu gpuOptSkip=%llu "
         "accFail=%llu capFail=%llu bdgSkip=%llu slabNew=%llu aliasCopies=%llu "
         "aliasPlanRetries=%llu aliasPlanSnapshots=%llu aliasPlanMs=%.2f aliasRecordMs=%.2f "
-        "aliasCopyBytes=%llu aliasCopyGroups=%llu oneShot=%llu\n",
+        "aliasCopyBytes=%llu aliasCopyGroups=%llu oneShot=%llu "
+        "aliasPlanQueryMs=%.2f aliasPlanResolveMs=%.2f aliasPlanSnapshotMs=%.2f\n",
         loadMs(g_selectiveUavProf.prepTicks),
         loadMs(g_selectiveUavProf.metaTicks),
         loadMs(g_selectiveUavProf.accessTicks),
@@ -5009,7 +5056,10 @@ bool FormatSelectiveUavReadbackProfile(char* outBuf, size_t outBufBytes, double 
         aliasPlanMs, aliasCopyMs,
         static_cast<unsigned long long>(g_selectiveUavProf.aliasCopyBytes.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(g_selectiveUavProf.aliasCopyGroups.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(SmallReadbackStagingPool::Instance().OneShotFallbackCount()));
+        static_cast<unsigned long long>(SmallReadbackStagingPool::Instance().OneShotFallbackCount()),
+        loadMs(g_selectiveUavProf.aliasPlanQueryTicks),
+        loadMs(g_selectiveUavProf.aliasPlanResolveTicks),
+        loadMs(g_selectiveUavProf.aliasPlanSnapshotTicks));
     return n > 0;
 }
 
