@@ -12569,6 +12569,9 @@ static int TestShadowUavSlotPublication()
 {
     using Bridge = pc_compat::ScarlettDescriptorBridge;
     using Microsoft::WRL::ComPtr;
+    using pc_compat::ScarlettResource;
+    using pc_compat::ScarlettResourceLazySpec;
+    using pc_compat::ScarlettResourceMaterialization;
     using pc_compat::translated_detail::CreateDefaultBuffer;
     using pc_compat::translated_detail::MakeTransitionBarrier;
 
