@@ -214,26 +214,6 @@ static void RetireJoinedWritableBufferProjection(ID3D12Resource& backing, UINT64
     if (const auto tag = ReadWritableBufferLayoutTag(backing)) tag->RetireJoin(token);
 }
 
-std::shared_lock<SrwLock> LockWithoutWritableBufferBackings()
-{
-    auto& index = *WritableBufferLayouts();
-    std::shared_lock lock(index.mutex);
-    if (!index.byBacking.empty()) lock.unlock();
-    return lock;
-}
-
-void CollectWritableBufferBackingIdentities(std::vector<const ID3D12Resource*>& backings)
-{
-    backings.clear();
-    if (!HasWritableBufferBackingLayouts()) return;
-    const auto& index = *WritableBufferLayouts();
-    SrwSharedGuard lock(index.mutex);
-    backings.reserve(index.byBacking.size());
-    for (const auto& entry : index.byBacking) {
-        backings.push_back(static_cast<const ID3D12Resource*>(entry.first));
-    }
-}
-
 void AppendWritableBufferBackingLayouts(std::span<IUnknown* const> retainedObjects,
     std::vector<mapped_identity::PhysicalLayoutLease>& layouts, bool joinedOnly)
 {

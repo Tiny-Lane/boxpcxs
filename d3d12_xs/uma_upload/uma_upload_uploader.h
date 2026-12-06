@@ -21,6 +21,7 @@
 namespace pc_compat {
 
 class ScarlettUmaUploader;
+struct WritableBufferQueueFence;
 
 namespace uma_upload {
 
@@ -374,6 +375,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator> immediateAllocator_;
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> immediateList_;
     Microsoft::WRL::ComPtr<ID3D12Fence> immediateFence_;
+    std::shared_ptr<WritableBufferQueueFence> immediateWritableBufferFence_;
     HANDLE immediateEvent_ = nullptr;
     UINT64 immediateFenceValue_ = 0ull;
     std::atomic<UINT64> latestAsyncSubmittedFenceValue_{0u};

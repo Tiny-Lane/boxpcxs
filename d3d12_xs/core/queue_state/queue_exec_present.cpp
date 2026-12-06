@@ -2954,7 +2954,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         try {
                             auto& objects = tlExecScratch.layoutObjects;
                             auto& layouts = tlExecScratch.physicalLayouts;
-                            const bool hasLayouts = HasWritableBufferBackingLayouts();
+                            const bool trackUses = HasTrackedWritableBufferUses();
                             for (const auto* list : guardedLists) {
                                 for (const auto& layout : list->recordedJoinedLayouts) {
                                     if (std::find(layouts.begin(), layouts.end(), layout) == layouts.end()) {
@@ -2971,7 +2971,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                         }
                                     }
                                 }
-                                if (!hasLayouts) continue;
+                                if (!trackUses) continue;
                                 if (list->recordingOwner) {
                                     for (const auto& object : list->segmentObjects) objects.push_back(object.Get());
                                     list->computeRecording.AppendSubmissionObjects(objects);

@@ -1,9 +1,5 @@
 #pragma once
 
-#include "../../common/srw_lock.h"
-
-#include <shared_mutex>
-
 #include "scarlett_writable_buffer_family.h"
 #include <mutex>
 #include <span>
@@ -42,12 +38,6 @@ mapped_identity::PhysicalLayoutLease GetWritableBufferRegistrationLayout(
     const ScarlettResourceAddressRegistry::ResolvedEntry& binding) noexcept;
 bool HasWritableBufferBackingLayouts() noexcept;
 bool HasJoinedWritableBufferLayouts() noexcept;
-// If no shared backing exists, hold this through native enqueue so the first
-// allocation cannot be published during an otherwise unguarded submission.
-std::shared_lock<SrwLock> LockWithoutWritableBufferBackings();
-// Borrowed identities for intersection with retained descriptor records. Do
-// not dereference a pointer from this list without an independent reference.
-void CollectWritableBufferBackingIdentities(std::vector<const ID3D12Resource*>& backings);
 // The caller retains these native objects for the recorded batch. Collect
 // leases by object identity so a new registration cannot retarget the batch.
 void AppendWritableBufferBackingLayouts(std::span<IUnknown* const> retainedObjects,

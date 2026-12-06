@@ -1414,8 +1414,9 @@ UINT ScarlettDescriptorBridge::RefreshResourceMinLodClamp(
     {
         auto& shard = NativeViewResIndexShardFor(resource);
         std::shared_lock idxLock(shard.lock);
-        const auto idxIt = shard.entries.find(resource);
-        if (idxIt == shard.entries.end()) {
+        const auto& index = NativeViewResources(shard, resource);
+        const auto idxIt = index.find(resource);
+        if (idxIt == index.end()) {
             return 0u;
         }
         try {
@@ -1544,7 +1545,7 @@ bool ScarlettDescriptorBridge::PurgeNativeViewResource(
                         if (it != index.end()) batchCount = it->second.CopyBatch(batch.data(), batch.size(), more);
                     };
                     if (projectionToken) collectSlots(shard.projectedEntries, projectionToken);
-                    else collectSlots(shard.entries, key);
+                    else collectSlots(NativeViewResources(shard, key), key);
                 }
                 if (batchCount == 0u) {
                     break;

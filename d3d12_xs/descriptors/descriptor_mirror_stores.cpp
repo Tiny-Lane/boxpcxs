@@ -1,6 +1,7 @@
 // Out-of-line mirror stores, native-view index, pending-raw history, and GPU resolution helpers.
 #include "../scarlett_descriptor_bridge.h"
 #include "../scarlett_resource_registry.h"
+#include "../memory/scarlett_writable_buffer_use.h"
 #include "../core/d3d12_xs_internal.h"
 
 namespace pc_compat {
@@ -1355,12 +1356,18 @@ size_t ScarlettDescriptorBridge::NativeViewSlotSet::CopyBatch(NativeViewResIndex
     return SmallSetCopyBatch(*this, out, maxOut, outMore);
 }
 
+ScarlettDescriptorBridge::NativeViewResourceMap& ScarlettDescriptorBridge::NativeViewResources(
+    NativeViewResIndexShard& shard, const ID3D12Resource* resource) noexcept
+{
+    return IsWritableBufferUseTracked(resource) ? shard.trackedEntries : shard.entries;
+}
+
 void ScarlettDescriptorBridge::AddNativeViewIndexEntryLocked(const ID3D12Resource* res, Heap* heap, UINT slot) const
 {
     if (!res || !heap) return;
     auto& shard = NativeViewResIndexShardFor(res);
     std::unique_lock idxLock(shard.lock);
-    if (shard.entries[res].Insert(NativeViewResIndexEntry{heap, slot})) {
+    if (NativeViewResources(shard, res)[res].Insert(NativeViewResIndexEntry{heap, slot})) {
         nativeViewResIndexTotal_.fetch_add(1ull, std::memory_order_release);
     }
 }
@@ -1370,12 +1377,13 @@ void ScarlettDescriptorBridge::RemoveNativeViewIndexEntryLocked(const ID3D12Reso
     if (!res || !heap) return;
     auto& shard = NativeViewResIndexShardFor(res);
     std::unique_lock idxLock(shard.lock);
-    const auto idxIt = shard.entries.find(res);
-    if (idxIt == shard.entries.end()) return;
+    auto& entries = NativeViewResources(shard, res);
+    const auto idxIt = entries.find(res);
+    if (idxIt == entries.end()) return;
     if (idxIt->second.Erase(NativeViewResIndexEntry{heap, slot})) {
         nativeViewResIndexTotal_.fetch_sub(1ull, std::memory_order_release);
     }
-    if (idxIt->second.Empty()) shard.entries.erase(idxIt);
+    if (idxIt->second.Empty()) entries.erase(idxIt);
 }
 
 void ScarlettDescriptorBridge::AddNativeViewProjectionLocked(UINT64 token, Heap* heap, UINT slot) const
@@ -2903,7 +2911,7 @@ Microsoft::WRL::ComPtr<IUnknown> ScarlettDescriptorBridge::AcquireTitleHeapOwner
 }
 
 void ScarlettDescriptorBridge::AppendDirectHeapBufferReferences(
-    ID3D12DescriptorHeap* visibleHeap, std::span<const ID3D12Resource* const> backings,
+    ID3D12DescriptorHeap* visibleHeap,
     std::vector<Microsoft::WRL::ComPtr<IUnknown>>& retained) const
 {
     const auto& viewHeaps = heapsByType_[static_cast<size_t>(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)];
@@ -2911,7 +2919,8 @@ void ScarlettDescriptorBridge::AppendDirectHeapBufferReferences(
     if (!heap || !heap->viewStripes_) return;
 
     // The publication lock freezes both the native descriptors and their
-    // reverse index. Walk only slots that reference a shared backing.
+    // reverse index. Only allocations indexed for migration can contribute
+    // slots. Their shared or standalone origin does not affect volatility.
     std::unordered_set<ID3D12Resource*> seen;
     const auto keep = [&](ID3D12Resource* resource) {
         if (resource && seen.insert(resource).second) retained.emplace_back(resource);
@@ -2932,15 +2941,13 @@ void ScarlettDescriptorBridge::AppendDirectHeapBufferReferences(
             }
         }
     };
-    for (const auto* backing : backings) {
-        const auto& shard = NativeViewResIndexShardFor(backing);
-        const auto found = shard.entries.find(backing);
-        if (found == shard.entries.end()) continue;
-        const auto& slots = found->second;
-        if (slots.large) {
-            for (const auto& slot : *slots.large) visitSlot(slot);
-        } else {
-            for (size_t i = 0u; i < slots.smallCount; ++i) visitSlot(slots.inlineItems[i]);
+    for (const auto& shard : nativeViewResIndex_) {
+        for (const auto& [resource, slots] : shard.trackedEntries) {
+            if (slots.large) {
+                for (const auto& slot : *slots.large) visitSlot(slot);
+            } else {
+                for (size_t i = 0u; i < slots.smallCount; ++i) visitSlot(slots.inlineItems[i]);
+            }
         }
     }
 }

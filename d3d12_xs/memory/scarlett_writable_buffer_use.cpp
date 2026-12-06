@@ -16,6 +16,7 @@ struct WritableBufferUseState {
     };
     const WritableBufferMigrationReservation* owner = nullptr;
     bool retired = false;
+    std::shared_ptr<XMemCompatPhysicalLayoutLease> standaloneLayout;
     std::vector<QueueUse> uses;
 };
 
@@ -41,9 +42,10 @@ class WritableBufferUseTag final : public IUnknown {
 public:
     explicit WritableBufferUseTag(ID3D12Resource& buffer) noexcept : buffer_(&buffer) {}
 
-    HRESULT Index()
+    HRESULT Index(std::shared_ptr<XMemCompatPhysicalLayoutLease> standaloneLayout)
     {
         auto state = std::make_shared<WritableBufferUseState>();
+        state->standaloneLayout = std::move(standaloneLayout);
         auto& index = UseIndex();
         SrwExclusiveGuard lock(index.lock);
         if (!index.states.try_emplace(buffer_, std::move(state)).second) return S_FALSE;
@@ -94,18 +96,49 @@ private:
 
 } // namespace
 
-HRESULT TrackWritableBufferUses(ID3D12Resource& buffer) noexcept
+HRESULT TrackWritableBufferUses(ID3D12Resource& buffer,
+    std::shared_ptr<XMemCompatPhysicalLayoutLease> standaloneLayout) noexcept
 try
 {
     Microsoft::WRL::ComPtr<WritableBufferUseTag> tag;
     tag.Attach(new (std::nothrow) WritableBufferUseTag(buffer));
     if (!tag) return E_OUTOFMEMORY;
-    const HRESULT hr = tag->Index();
+    const HRESULT hr = tag->Index(std::move(standaloneLayout));
     return hr == S_OK ? buffer.SetPrivateDataInterface(kWritableBufferUseGuid, tag.Get()) : hr;
 } catch (const std::bad_alloc&) {
     return E_OUTOFMEMORY;
 } catch (const std::length_error&) {
     return E_OUTOFMEMORY;
+}
+
+bool HasTrackedWritableBufferUses() noexcept
+{
+    return gTrackedBufferCount.load(std::memory_order_acquire) != 0u;
+}
+
+bool IsWritableBufferUseTracked(const ID3D12Resource* buffer) noexcept
+{
+    if (!buffer || !HasTrackedWritableBufferUses()) return false;
+    auto& index = UseIndex();
+    SrwSharedGuard lock(index.lock);
+    return index.states.contains(buffer);
+}
+
+std::shared_ptr<XMemCompatPhysicalLayoutLease> GetStandaloneWritableBufferLayout(const ID3D12Resource& buffer) noexcept
+{
+    if (!HasTrackedWritableBufferUses()) return {};
+    auto& index = UseIndex();
+    SrwSharedGuard lock(index.lock);
+    const auto found = index.states.find(&buffer);
+    return found == index.states.end() ? nullptr : found->second->standaloneLayout;
+}
+
+std::shared_lock<SrwLock> LockWithoutWritableBufferUses()
+{
+    auto& index = UseIndex();
+    std::shared_lock lock(index.lock);
+    if (!index.states.empty()) lock.unlock();
+    return lock;
 }
 
 HRESULT WritableBufferMigrationReservation::Acquire(std::span<ID3D12Resource* const> buffers) noexcept
@@ -179,7 +212,7 @@ HRESULT AdmitWritableBufferUses(std::span<const Microsoft::WRL::ComPtr<IUnknown>
     std::shared_ptr<WritableBufferQueueFence>& queueFence, const WritableBufferMigrationReservation* owner) noexcept
 try
 {
-    if (gTrackedBufferCount.load(std::memory_order_acquire) == 0u) return S_OK;
+    if (!HasTrackedWritableBufferUses()) return S_OK;
     static thread_local std::vector<WritableBufferUseState*> states;
     states.clear();
     auto& index = UseIndex();

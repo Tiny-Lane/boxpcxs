@@ -1,12 +1,17 @@
 #pragma once
 
+#include "../../common/srw_lock.h"
+
 #include <d3d12.h>
 #include <wrl/client.h>
 
 #include <atomic>
 #include <memory>
+#include <shared_mutex>
 #include <span>
 #include <vector>
+
+struct XMemCompatPhysicalLayoutLease;
 
 namespace pc_compat {
 
@@ -23,7 +28,13 @@ struct WritableBufferFencePoint {
 };
 
 // Attach before publishing the native allocation to any GPU consumer.
-HRESULT TrackWritableBufferUses(ID3D12Resource& buffer) noexcept;
+// A standalone layout is evidence for migration, not a live admission lease.
+HRESULT TrackWritableBufferUses(ID3D12Resource& buffer,
+    std::shared_ptr<XMemCompatPhysicalLayoutLease> standaloneLayout = {}) noexcept;
+bool HasTrackedWritableBufferUses() noexcept;
+bool IsWritableBufferUseTracked(const ID3D12Resource* buffer) noexcept;
+std::shared_ptr<XMemCompatPhysicalLayoutLease> GetStandaloneWritableBufferLayout(const ID3D12Resource& buffer) noexcept;
+std::shared_lock<SrwLock> LockWithoutWritableBufferUses();
 
 // A reservation gates native admission without holding any queue lock. It
 // covers only tagged allocations. Callers must also reserve their title

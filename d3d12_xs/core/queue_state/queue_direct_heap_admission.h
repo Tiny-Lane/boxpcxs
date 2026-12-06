@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../../memory/scarlett_writable_buffer_publication.h"
+#include "../../memory/scarlett_writable_buffer_use.h"
 #include "../../scarlett_command_submission.h"
 #include "../../scarlett_descriptor_bridge.h"
 
@@ -26,7 +27,7 @@ public:
             [](void* context) noexcept {
                 auto& self = *static_cast<DirectHeapAdmission*>(context);
                 self.bridgeLocks_.clear();
-                if (self.emptyLayoutLock_.owns_lock()) self.emptyLayoutLock_.unlock();
+                if (self.emptyUseIndexLock_.owns_lock()) self.emptyUseIndexLock_.unlock();
             }};
     }
 
@@ -34,15 +35,15 @@ private:
     using PublicationLock = std::unique_lock<descriptor_bridge_detail::StripedSharedMutex>;
     std::span<const DirectDescriptorHeapBinding> heaps_;
     std::vector<std::pair<const ScarlettDescriptorBridge*, PublicationLock>> bridgeLocks_;
-    std::shared_lock<SrwLock> emptyLayoutLock_;
+    std::shared_lock<SrwLock> emptyUseIndexLock_;
 
     HRESULT Capture(std::vector<Microsoft::WRL::ComPtr<IUnknown>>& retained,
                     std::vector<mapped_identity::PhysicalLayoutLease>& layouts) noexcept
     try {
         // Take the snapshot after any native-list replay wait. The bridge
         // guards stay held only through the native enqueue.
-        emptyLayoutLock_ = LockWithoutWritableBufferBackings();
-        if (emptyLayoutLock_.owns_lock()) return S_OK;
+        emptyUseIndexLock_ = LockWithoutWritableBufferUses();
+        if (emptyUseIndexLock_.owns_lock()) return S_OK;
         for (const auto& binding : heaps_) {
             if (std::any_of(bridgeLocks_.begin(), bridgeLocks_.end(),
                     [&](const auto& locked) { return locked.first == binding.bridge; })) continue;
@@ -50,11 +51,9 @@ private:
             if (!publicationLock.owns_lock()) return HRESULT_FROM_WIN32(ERROR_BUSY);
             bridgeLocks_.emplace_back(binding.bridge, std::move(publicationLock));
         }
-        std::vector<const ID3D12Resource*> backings;
-        CollectWritableBufferBackingIdentities(backings);
         const size_t first = retained.size();
         for (const auto& binding : heaps_) {
-            binding.bridge->AppendDirectHeapBufferReferences(binding.heap, backings, retained);
+            binding.bridge->AppendDirectHeapBufferReferences(binding.heap, retained);
         }
         for (size_t i = first; i < retained.size(); ++i) {
             IUnknown* resource = retained[i].Get();

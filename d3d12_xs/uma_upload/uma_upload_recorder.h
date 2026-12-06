@@ -2,6 +2,7 @@
 
 #include "uma_upload_staging.h"
 #include "../scarlett_fence_wait.h"
+#include "../memory/scarlett_writable_buffer_use.h"
 #include "../srv_backing/uma_reserved_tile_pool.h"
 
 #include <array>
@@ -44,6 +45,7 @@ public:
     // Dedicated hardware DMA Copy Engine ring (D3D12_COMMAND_LIST_TYPE_COPY).
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> copyQueue;
     Microsoft::WRL::ComPtr<ID3D12Fence> copyFence;
+    std::shared_ptr<WritableBufferQueueFence> copyWritableBufferFence;
     bool copyInitAttempted = false;
     std::array<Slot, kSlotCount> copySlots{};
     size_t nextCopySlot = 0u;
@@ -641,6 +643,7 @@ inline HRESULT ScarlettUmaUploader::EnsureImmediatePipelineLocked() noexcept
 
     immediateQueue_ = std::move(queue);
     immediateFence_ = std::move(fence);
+    immediateWritableBufferFence_.reset();
     immediateEvent_ = eventHandle;
     immediateFenceValue_ = 0ull;
     latestAsyncSubmittedFenceValue_.store(0ull, std::memory_order_release);
@@ -657,6 +660,7 @@ inline HRESULT ScarlettUmaUploader::ExecuteImmediateLocked(
     if (FAILED(hr)) {
         return hr;
     }
+    IUnknown* const uploadUses[]{&destination};
 
     if (uma_upload::IsAsyncImmediateUploader(this)) {
         auto ring = uma_upload_detail::GetOrCreateImmediateAsyncRing(
@@ -733,6 +737,7 @@ inline HRESULT ScarlettUmaUploader::ExecuteImmediateLocked(
                 UINT64& fenceCounter,
                 UINT64& maxSubmittedFence,
                 std::atomic<UINT64>& latestFence,
+                std::shared_ptr<WritableBufferQueueFence>& writableBufferFence,
                 bool isCopyQueue,
                 HRESULT& outHr) noexcept -> bool {
                 size_t chosen = kSlots;
@@ -764,9 +769,16 @@ inline HRESULT ScarlettUmaUploader::ExecuteImmediateLocked(
                 if (FAILED(outHr)) return true;
                 outHr = srv_backing::UmaReservedTilePool::Instance().QueueGpuWaitForResource(&destination, q);
                 if (FAILED(outHr)) return true;
+                if (fenceCounter >= UINT64_MAX - 1ull) {
+                    outHr = E_BOUNDS;
+                    return true;
+                }
+                const UINT64 targetVal = fenceCounter + 1ull;
+                outHr = AdmitWritableBufferUses({}, uploadUses, *f, targetVal, writableBufferFence, nullptr);
+                if (FAILED(outHr)) return true;
                 ID3D12CommandList* execLists[] = {slot.list.Get()};
                 q->ExecuteCommandLists(1u, execLists);
-                const UINT64 targetVal = ++fenceCounter;
+                fenceCounter = targetVal;
                 outHr = q->Signal(f, targetVal);
                 slot.staging = staging;
                 slot.destination = &destination;
@@ -777,6 +789,9 @@ inline HRESULT ScarlettUmaUploader::ExecuteImmediateLocked(
                     immediateSubmissionError_ = outHr;
                     latestFence.store(0ull, std::memory_order_release);
                     return true;
+                }
+                if (writableBufferFence) {
+                    writableBufferFence->lastSignalEnqueued.store(targetVal, std::memory_order_release);
                 }
                 latestFence.store(targetVal, std::memory_order_release);
                 if (isCopyQueue) {
@@ -799,7 +814,7 @@ inline HRESULT ScarlettUmaUploader::ExecuteImmediateLocked(
                 if (submitOnRing(ring->copySlots, ring->nextCopySlot, ring->copyQueue.Get(),
                                  ring->copyFence.Get(), D3D12_COMMAND_LIST_TYPE_COPY,
                                  ring->copyFenceValue, ring->maxSubmittedCopyFenceValue,
-                                 ring->latestCopyFenceValue, /*isCopyQueue=*/true, copyHr)) {
+                                 ring->latestCopyFenceValue, ring->copyWritableBufferFence, /*isCopyQueue=*/true, copyHr)) {
                     return copyHr;
                 }
             }
@@ -808,7 +823,7 @@ inline HRESULT ScarlettUmaUploader::ExecuteImmediateLocked(
             if (submitOnRing(ring->slots, ring->nextSlot, immediateQueue_.Get(),
                              immediateFence_.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT,
                              immediateFenceValue_, ring->maxSubmittedFenceValue,
-                             latestAsyncSubmittedFenceValue_, /*isCopyQueue=*/false, directHr)) {
+                             latestAsyncSubmittedFenceValue_, immediateWritableBufferFence_, /*isCopyQueue=*/false, directHr)) {
                 return directHr;
             }
         }
@@ -823,12 +838,19 @@ inline HRESULT ScarlettUmaUploader::ExecuteImmediateLocked(
     hr = srv_backing::UmaReservedTilePool::Instance().QueueGpuWaitForResource(
         &destination, immediateQueue_.Get());
     if (FAILED(hr)) return hr;
+    if (immediateFenceValue_ >= UINT64_MAX - 1ull) return E_BOUNDS;
+    const UINT64 targetValue = immediateFenceValue_ + 1ull;
+    hr = AdmitWritableBufferUses({}, uploadUses, *immediateFence_.Get(), targetValue, immediateWritableBufferFence_, nullptr);
+    if (FAILED(hr)) return hr;
     ID3D12CommandList* lists[] = {immediateList_.Get()};
     immediateQueue_->ExecuteCommandLists(1u, lists);
 
-    const UINT64 targetValue = ++immediateFenceValue_;
+    immediateFenceValue_ = targetValue;
     hr = immediateQueue_->Signal(immediateFence_.Get(), targetValue);
     if (SUCCEEDED(hr)) {
+        if (immediateWritableBufferFence_) {
+            immediateWritableBufferFence_->lastSignalEnqueued.store(targetValue, std::memory_order_release);
+        }
         hr = WaitForFenceWithEvent(immediateFence_.Get(), targetValue, immediateEvent_, INFINITE);
     }
     if (FAILED(hr)) {

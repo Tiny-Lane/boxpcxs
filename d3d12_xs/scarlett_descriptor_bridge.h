@@ -2336,7 +2336,7 @@ public:
         return std::unique_lock(mutex_, std::try_to_lock);
     }
     void AppendDirectHeapBufferReferences(
-        ID3D12DescriptorHeap* visibleHeap, std::span<const ID3D12Resource* const> backings,
+        ID3D12DescriptorHeap* visibleHeap,
         std::vector<ComPtr<IUnknown>>& retained) const;
 
     // Bounded synchronous materialization of pending-raw and deferred UMA texture
@@ -3594,11 +3594,19 @@ private:
         size_t CopyBatch(NativeViewResIndexEntry* out, size_t maxOut, bool& outMore) const noexcept;
     };
 
+    using NativeViewResourceMap = std::unordered_map<const ID3D12Resource*, NativeViewSlotSet>;
+
     struct NativeViewResIndexShard {
         mutable descriptor_bridge_detail::SrwLock lock;
-        std::unordered_map<const ID3D12Resource*, NativeViewSlotSet> entries;
+        NativeViewResourceMap entries;
+        // A native resource lives in exactly one of these maps. Classify it
+        // after the backing has published its migration tracking tag.
+        NativeViewResourceMap trackedEntries;
         std::unordered_map<UINT64, NativeViewSlotSet> projectedEntries;
     };
+
+    static NativeViewResourceMap& NativeViewResources(NativeViewResIndexShard& shard,
+        const ID3D12Resource* resource) noexcept;
 
     NativeViewResIndexShard& NativeViewResIndexShardFor(const ID3D12Resource* resource) const noexcept
     {

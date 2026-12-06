@@ -262,6 +262,14 @@ struct FamilyFixture {
     ID3D12Resource* Parent() const noexcept { return ScarlettResource::UnwrapIfMaterialized(views[kRight].Get()); }
 };
 
+bool EnableAsyncInitialUploads(FamilyFixture& fixture)
+{
+    fixture.titleDevice.umaUploader = ScarlettUmaUploader::Create(&fixture.device);
+    CHECK(fixture.titleDevice.umaUploader);
+    uma_upload::RegisterAsyncImmediateUploader(fixture.titleDevice.umaUploader);
+    return true;
+}
+
 struct Queue {
     ComPtr<ID3D12CommandQueue> native;
     std::unique_ptr<ScarlettCommandSubmission> submission;
@@ -719,7 +727,7 @@ bool RunBusyAdmissionOracle(FamilyFixture& fixture, Queue& consumer)
     return true;
 }
 
-bool RunDirectHeapQueueOracle(FamilyFixture& fixture, const char* compilerPath)
+bool RunDirectHeapQueueOracle(FamilyFixture& fixture, const char* compilerPath, bool standalone = false)
 {
     static constexpr char shader[] =
         "cbuffer Params : register(b0) { uint offset; };\n"
@@ -764,10 +772,13 @@ bool RunDirectHeapQueueOracle(FamilyFixture& fixture, const char* compilerPath)
     CHECK(SUCCEEDED(fixture.device.CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&pso))));
 
     constexpr UINT bytes = sizeof(UINT);
-    constexpr UINT offset = static_cast<UINT>(kSharedWordOffset);
-    constexpr UINT staleOffset = offset + 256u;
-    const auto expected = std::span(fixture.expected).subspan(offset, bytes);
-    CHECK(std::memcmp(expected.data(), fixture.expected.data() + staleOffset, bytes) != 0);
+    const size_t window = standalone ? kSink : kLeft;
+    const UINT offset = standalone ? 0x120u : static_cast<UINT>(kSharedWordOffset);
+    const UINT staleOffset = offset + 256u;
+    const auto expected = standalone ? std::span<const std::byte>{fixture.physical.Data(kSink) + offset, bytes} :
+        std::span<const std::byte>(fixture.expected).subspan(offset, bytes);
+    const auto* staleBytes = standalone ? fixture.physical.Data(kSink) + staleOffset : fixture.expected.data() + staleOffset;
+    CHECK(std::memcmp(expected.data(), staleBytes, bytes) != 0);
     const auto bridge = std::make_shared<ScarlettDescriptorBridge>(&fixture.device, fixture.registry);
     const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4u,
         D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
@@ -781,7 +792,7 @@ bool RunDirectHeapQueueOracle(FamilyFixture& fixture, const char* compilerPath)
     srv.Format = DXGI_FORMAT_R32_TYPELESS;
     srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
     srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    srv.Buffer = {0ull, static_cast<UINT>(kWindows[kLeft].width / sizeof(UINT)), 0u, D3D12_BUFFER_SRV_FLAG_RAW};
+    srv.Buffer = {0ull, static_cast<UINT>(kWindows[window].width / sizeof(UINT)), 0u, D3D12_BUFFER_SRV_FLAG_RAW};
     CHECK(SUCCEEDED(bridge->CreateShaderResourceView(nullptr, &srv, slot)));
 
     constexpr auto type = D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -823,14 +834,35 @@ bool RunDirectHeapQueueOracle(FamilyFixture& fixture, const char* compilerPath)
     };
     Recording live, stale;
     CHECK(record(live, offset) && record(stale, staleOffset));
-    // A direct-indexed descriptor is live until execution. Install the shared
-    // backing after Close and let the title queue discover its dependency.
-    CHECK(SUCCEEDED(bridge->CreateShaderResourceView(fixture.views[kLeft].Get(), &srv, slot)));
+    // Publish the backing after Close, then let the title queue discover it
+    // from the live heap without any direct resource references in the list.
+    auto* input = ScarlettResource::Unwrap(fixture.views[window].Get());
+    CHECK(input && SUCCEEDED(bridge->CreateShaderResourceView(fixture.views[window].Get(), &srv, slot)));
+    WritableBufferMigrationReservation reservation;
+    ID3D12Resource* const inputs[]{input};
+    WritableBufferFencePoint initialUpload{};
+    if (standalone) {
+        CHECK(!GetWritableBufferBackingLayout(*input) && GetStandaloneWritableBufferLayout(*input));
+        CHECK(SUCCEEDED(reservation.Acquire(inputs)) && reservation.LastUses().size() == 1u);
+        initialUpload = reservation.LastUses().front();
+        reservation.Release();
+    }
     void* const liveLists[]{live.list.get()};
     ScarlettCommandQueue::ExecuteCommandListsX(queue.get(), 1u, liveLists, 0ull, 0u);
     CHECK(SUCCEEDED(ScarlettCommandQueue::Signal(queue.get(), fence.Get(), 1ull)) &&
           wait(1ull) && CheckReadback(*readback.Get(), expected));
-    CHECK(fixture.physical.RemapPage(kLeft, 2u, 8u) && fixture.physical.RemapPage(kLeft, 2u, 4u));
+    if (standalone) {
+        CHECK(SUCCEEDED(reservation.Acquire(inputs)) && reservation.LastUses().size() == 2u);
+        const auto submissionFence = queue->submission.ReferenceCompletionFence();
+        const auto hasUse = [&](ID3D12Fence* point) {
+            return std::any_of(reservation.LastUses().begin(), reservation.LastUses().end(),
+                [&](const auto& use) { return use.fence.Get() == point && use.value; });
+        };
+        CHECK(submissionFence && hasUse(submissionFence.Get()) && hasUse(initialUpload.fence.Get()));
+        reservation.Retire();
+    } else {
+        CHECK(fixture.physical.RemapPage(kLeft, 2u, 8u) && fixture.physical.RemapPage(kLeft, 2u, 4u));
+    }
     const auto& counters = GetPhaseProfileCounters();
     const auto failures = counters.execListsFailedCount.load(std::memory_order_relaxed);
     void* const staleLists[]{stale.list.get()};
@@ -840,7 +872,9 @@ bool RunDirectHeapQueueOracle(FamilyFixture& fixture, const char* compilerPath)
     CHECK(counters.execListsFailedCount.load(std::memory_order_relaxed) == failures + 1ull &&
           counters.execListsLastFailedHr.value.load(std::memory_order_relaxed) ==
               static_cast<UINT32>(HRESULT_FROM_WIN32(ERROR_RETRY)));
-    std::puts("PASS: direct indexing sees the heap published after Close and rejects its stale physical layout before enqueue");
+    std::puts(standalone ?
+        "PASS: standalone title buffer tracks its upload and late direct-heap use, and retirement rejects the old list" :
+        "PASS: direct indexing sees the heap published after Close and rejects its stale physical layout before enqueue");
     return true;
 }
 
@@ -986,9 +1020,12 @@ bool RunExpansionMigrationOracle(FamilyFixture& fixture)
     constexpr UINT64 sourceOrigin = 0x750000ull;
     constexpr UINT64 overlap = peerBytes - sourceOrigin;
     constexpr UINT64 expandedBytes = sourceOrigin + sourceBytes;
+    Queue direct, secondWriter, migrationQueue;
+    GpuGate initialUploadGate;
+    CHECK(SUCCEEDED(fixture.device.CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&initialUploadGate.fence))));
     std::vector<size_t> pages(expandedBytes / kPage);
     std::iota(pages.begin(), pages.end(), 0u);
-    CHECK(fixture.physical.AllocatePages(pages.size()) &&
+    CHECK(EnableAsyncInitialUploads(fixture) && fixture.physical.AllocatePages(pages.size()) &&
           fixture.physical.OpenWindow(kBridge, std::span(pages).subspan(sourceOrigin / kPage)) &&
           fixture.physical.OpenWindow(kLeft, std::span(pages).first(peerBytes / kPage)));
     std::memset(fixture.physical.Data(kLeft), 0xA5, peerBytes);
@@ -1003,16 +1040,25 @@ bool RunExpansionMigrationOracle(FamilyFixture& fixture)
             IID_PPV_ARGS(out.GetAddressOf()), "0x428");
     };
     CHECK(SUCCEEDED(createTitleBuffer(kBridge, desc, source)));
-    auto* oldBacking = ScarlettResource::Unwrap(source.Get());
-    CHECK(oldBacking && oldBacking->GetDesc().Width == sourceBytes && SUCCEEDED(TrackWritableBufferUses(*oldBacking)));
+    ID3D12Resource* oldBacking = nullptr;
+    {
+        // Delay the real initial upload before it is enqueued. The auxiliary
+        // wait uses the same hook as the uploader's other GPU dependencies.
+        static thread_local ID3D12Fence* initialGate = nullptr;
+        auto& pool = srv_backing::UmaReservedTilePool::Instance();
+        initialGate = initialUploadGate.fence.Get();
+        const auto previous = pool.RegisterAuxiliaryQueueWait(+[](ID3D12CommandQueue* queue) noexcept {
+            return queue->Wait(initialGate, 1ull);
+        });
+        oldBacking = ScarlettResource::Unwrap(source.Get());
+        pool.RegisterAuxiliaryQueueWait(previous);
+        initialGate = nullptr;
+    }
+    CHECK(oldBacking && oldBacking->GetDesc().Width == sourceBytes);
     const auto sourceToken = ScarlettResource::TryFromResource(source.Get())->TitleRegistrationToken();
     WritableBufferMigrationSource migrationSource;
-    UINT64 generation = 0ull;
-    const XMemCompatPhysicalAliasQuery sourceWindow{fixture.physical.Va(kBridge), sourceBytes};
-    CHECK(fixture.registry->ResolveBufferRegistration(sourceToken, migrationSource.binding) &&
-          mapped_identity::TryGetStableMappingGeneration(generation) &&
-          SUCCEEDED(mapped_identity::AcquireDirectPhysicalLayoutLease({&sourceWindow, 1u}, generation,
-              migrationSource.originalLayout)));
+    migrationSource.originalLayout = GetStandaloneWritableBufferLayout(*oldBacking);
+    CHECK(fixture.registry->ResolveBufferRegistration(sourceToken, migrationSource.binding) && migrationSource.originalLayout);
     CHECK(SUCCEEDED(createTitleBuffer(kLeft, peerDesc, peer)));
     WritableBufferFamilyPlan plan;
     const auto peerToken = ScarlettResource::TryFromResource(peer.Get())->TitleRegistrationToken();
@@ -1020,10 +1066,16 @@ bool RunExpansionMigrationOracle(FamilyFixture& fixture)
           plan.nativeBytes == expandedBytes && plan.members.size() == 2u &&
           plan.members.back().binding.token == sourceToken && plan.members.back().nativeOrigin == sourceOrigin);
 
-    Queue direct, secondWriter, migrationQueue;
     CHECK(direct.Initialize(fixture.device, D3D12_COMMAND_LIST_TYPE_DIRECT) &&
           secondWriter.Initialize(fixture.device, D3D12_COMMAND_LIST_TYPE_COPY) &&
           migrationQueue.Initialize(fixture.device, D3D12_COMMAND_LIST_TYPE_COPY));
+    WritableBufferMigrationReservation reservation;
+    ID3D12Resource* const original[]{oldBacking};
+    CHECK(SUCCEEDED(reservation.Acquire(original)) && reservation.LastUses().size() == 1u);
+    const auto initialUpload = reservation.LastUses().front();
+    CHECK(initialUpload.fence->GetCompletedValue() < initialUpload.value &&
+          SUCCEEDED(direct.submission->WaitExternalFence(initialUpload.fence.Get(), initialUpload.value)));
+    reservation.Release();
     GpuGate gate;
     CHECK(SUCCEEDED(fixture.device.CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate.fence))) &&
           SUCCEEDED(secondWriter.submission->WaitExternalFence(gate.fence.Get(), 1ull)));
@@ -1047,16 +1099,14 @@ bool RunExpansionMigrationOracle(FamilyFixture& fixture)
           SUCCEEDED(writerB.Submit(secondWriter, {}, copyValue)));
     const auto copyFence = secondWriter.submission->ReferenceCompletionFence();
     CHECK(directFence && directValue && copyFence && copyValue && copyFence->GetCompletedValue() < copyValue);
-    WritableBufferMigrationReservation reservation;
-    ID3D12Resource* const original[]{oldBacking};
     CHECK(SUCCEEDED(reservation.Acquire(original)));
     const auto hasFence = [&](ID3D12Fence* fence, UINT64 value) {
         return std::any_of(reservation.LastUses().begin(), reservation.LastUses().end(), [&](const auto& point) {
             return point.fence.Get() == fence && point.value == value;
         });
     };
-    CHECK(reservation.LastUses().size() == 2u && hasFence(directFence.Get(), directValue) &&
-          hasFence(copyFence.Get(), copyValue));
+    CHECK(reservation.LastUses().size() == 3u && hasFence(directFence.Get(), directValue) &&
+          hasFence(copyFence.Get(), copyValue) && hasFence(initialUpload.fence.Get(), initialUpload.value));
 
     PreparedWritableBufferReplacement prepared;
     CHECK(PrepareWritableBufferReplacement(fixture.device, *migrationQueue.submission,
@@ -1074,9 +1124,10 @@ bool RunExpansionMigrationOracle(FamilyFixture& fixture)
     });
     const bool waited = WaitForSingleObject(started.get(), 1000u) == WAIT_OBJECT_0 &&
         WaitForSingleObject(done.get(), 25u) == WAIT_TIMEOUT && !migrationQueue.submission->ReferenceCompletionFence();
+    const HRESULT uploaded = initialUploadGate.fence->Signal(1ull);
     const HRESULT signal = gate.fence->Signal(1ull);
     migrate.join();
-    CHECK(waited && SUCCEEDED(signal) && migrationHr == S_OK);
+    CHECK(waited && SUCCEEDED(uploaded) && SUCCEEDED(signal) && migrationHr == S_OK);
     CHECK(prepared.native && prepared.native.Get() != oldBacking && prepared.native->GetDesc().Width == expandedBytes &&
           prepared.gpuOwned.size() == 2u &&
           prepared.gpuOwned[0].begin == sourceOrigin + markerA &&
@@ -1107,13 +1158,15 @@ bool RunExpansionMigrationOracle(FamilyFixture& fixture)
     // The overlapping byte range now has an independent GPU producer on
     // each backing. Neither snapshot establishes which contents are authoritative.
     auto* peerBacking = ScarlettResource::Unwrap(peer.Get());
-    CHECK(peerBacking && peerBacking != oldBacking && SUCCEEDED(TrackWritableBufferUses(*peerBacking)));
+    CHECK(peerBacking && peerBacking != oldBacking);
     WritableBufferMigrationSource peerSource;
-    const XMemCompatPhysicalAliasQuery peerWindow{fixture.physical.Va(kLeft), peerBytes};
-    CHECK(fixture.registry->ResolveBufferRegistration(peerToken, peerSource.binding) &&
-          mapped_identity::TryGetStableMappingGeneration(generation) &&
-          SUCCEEDED(mapped_identity::AcquireDirectPhysicalLayoutLease({&peerWindow, 1u}, generation,
-              peerSource.originalLayout)));
+    peerSource.originalLayout = GetStandaloneWritableBufferLayout(*peerBacking);
+    CHECK(fixture.registry->ResolveBufferRegistration(peerToken, peerSource.binding) && peerSource.originalLayout);
+    ID3D12Resource* const peerBuffers[]{peerBacking};
+    CHECK(SUCCEEDED(reservation.Acquire(peerBuffers)) && reservation.LastUses().size() == 1u);
+    const auto peerUpload = reservation.LastUses().front();
+    CHECK(SUCCEEDED(secondWriter.submission->WaitExternalFence(peerUpload.fence.Get(), peerUpload.value)));
+    reservation.Release();
     Recording conflictingWriter;
     CHECK(conflictingWriter.Open(fixture, D3D12_COMMAND_LIST_TYPE_COPY));
     conflictingWriter.Copy(peerBacking, sourceOrigin + markerA, uploadB.Get(), 0ull, payloadB.size());
@@ -1196,12 +1249,15 @@ try {
     const bool titleQueue = argc == 2 && std::strcmp(argv[1], "--queue") == 0;
     const bool busy = argc == 2 && std::strcmp(argv[1], "--busy-admission") == 0;
     const bool directHeap = argc == 3 && std::strcmp(argv[1], "--direct-heap") == 0;
+    const bool standaloneHeap = argc == 3 && std::strcmp(argv[1], "--standalone-heap") == 0;
     const bool requireDependencies = argc == 2 && std::strcmp(argv[1], "--require") == 0;
-    if (argc != 1 && !lateJoin && !expand && !reserve && !indirect && !titleQueue && !busy && !directHeap && !requireDependencies) {
-        std::fputs("usage: d3d12_xs_writable_alias_gpu_test.exe [--require|--join|--expand|--reserve|--indirect|--queue|--busy-admission|--direct-heap <dxcompiler.dll>]\n", stderr);
+    if (argc != 1 && !lateJoin && !expand && !reserve && !indirect && !titleQueue && !busy && !directHeap &&
+        !standaloneHeap && !requireDependencies) {
+        std::fputs("usage: d3d12_xs_writable_alias_gpu_test.exe [--require|--join|--expand|--reserve|--indirect|--queue|--busy-admission|--direct-heap <dxcompiler.dll>|--standalone-heap <dxcompiler.dll>]\n", stderr);
         return 2;
     }
-    const bool strict = lateJoin || expand || reserve || indirect || titleQueue || busy || directHeap || requireDependencies;
+    const bool strict = lateJoin || expand || reserve || indirect || titleQueue || busy || directHeap ||
+        standaloneHeap || requireDependencies;
     PhysicalFixture physical;
     ComPtr<ID3D12Device> device;
     if (!physical.Load() || !CreateNativeDevice(device)) {
@@ -1211,6 +1267,13 @@ try {
     }
     FamilyFixture fixture{*device.Get(), physical};
     if (expand) return RunExpansionMigrationOracle(fixture) ? 0 : 1;
+    if (standaloneHeap) {
+        if (!EnableAsyncInitialUploads(fixture) || !physical.AllocatePages() || !physical.OpenWindow(kSink)) return 1;
+        std::memset(physical.Data(kSink), 0xA7, kPage);
+        std::memset(physical.Data(kSink) + 0x120u, 0x3B, sizeof(UINT));
+        if (!fixture.CreateDeferred(kSink)) return 1;
+        return RunDirectHeapQueueOracle(fixture, argv[2], /*standalone=*/true) ? 0 : 1;
+    }
     Queue producer, reader;
     if (!physical.AllocatePages() || !fixture.InitializeColdFamily() ||
         !producer.Initialize(*device.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT) ||

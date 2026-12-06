@@ -14,6 +14,7 @@
 #include "../memory/scarlett_translated_page_directory.h"
 #include "../memory/scarlett_upload_policy.h"
 #include "../memory/scarlett_writable_buffer_publication.h"
+#include "../memory/scarlett_writable_buffer_use.h"
 #include "../scarlett_gpu_written_tracker.h"
 #include "../view_reconcile/packed_hdr_backing.h"
 #include "translated_gfx/direct_bindless_shadow_sync.h"
@@ -636,6 +637,21 @@ HRESULT MaterializeLazyUmaResource(
         created.Get(), budget, budget ? actualBytes : 0ull, IsLocalL1Heap(actualHeap),
         life, &RetireNativeResourceIdentity);
     if (FAILED(chargeHr)) return chargeHr;
+    if (self.MayMaterializeProjectedBuffer() && actualHeap.Type == D3D12_HEAP_TYPE_DEFAULT &&
+        initialState == D3D12_RESOURCE_STATE_COMMON) {
+        const XMemCompatPhysicalAliasQuery window{self.TitleAddress(), ctx->scarlettDesc.Width};
+        pc_compat::mapped_identity::PhysicalLayoutLease layout;
+        UINT64 mappingGeneration = 0ull;
+        if (pc_compat::mapped_identity::TryGetStableMappingGeneration(mappingGeneration)) {
+            const HRESULT capture = pc_compat::mapped_identity::AcquireDirectPhysicalLayoutLease(
+                {&window, 1u}, mappingGeneration, layout);
+            if (capture == E_OUTOFMEMORY) return capture;
+        }
+        // The initial upload goes through native admission before the new
+        // resource is registered or a descriptor can point to it.
+        const HRESULT track = pc_compat::TrackWritableBufferUses(*created.Get(), std::move(layout));
+        if (FAILED(track)) return track;
+    }
     if (!ctx->isDefaultHeap && actualDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && life) {
         if (const D3D12_GPU_VIRTUAL_ADDRESS gpuVa = created->GetGPUVirtualAddress(); gpuVa && actualDesc.Width) {
             life->nativeBufferGpuVas.Register(created.Get(), gpuVa, actualDesc.Width);
