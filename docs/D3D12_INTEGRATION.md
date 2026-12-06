@@ -31,6 +31,8 @@ With XMem built, run `d3d12_xs_writable_alias_gpu_test.exe --require` from
 `d3d12_xs/build_ninja` to check real cross-queue copies, exact CPU publication
 and stale submit rejection after remapping. Run `--indirect` to check native
 dispatch output with a projected resource-pointer argument and title-VA count.
+Run `--queue` to check that title submission automatically retains the recorded
+backing's lease and rejects a stale recording without changing GPU readback.
 These modes require both the XMem library and a native D3D12 device.
 
 ## ABI verification

@@ -1,4 +1,5 @@
 #include "core/d3d12_xs_internal.h"
+#include "core/queue_state/queue_state_internal.h"
 #include "memory/scarlett_texture_readback.h"
 #include "memory/scarlett_writable_buffer_publication.h"
 
@@ -484,6 +485,62 @@ bool RunRemapOracle(FamilyFixture& fixture, Queue& consumer)
     return true;
 }
 
+bool RunQueueDependencyOracle(FamilyFixture& fixture)
+{
+    constexpr auto type = D3D12_COMMAND_LIST_TYPE_COPY;
+    constexpr UINT64 offset = kSharedWordOffset - 4ull;
+    constexpr UINT64 staleOffset = offset + 256ull;
+    constexpr UINT64 bytes = 24ull;
+    const auto expected = std::span(fixture.expected).subspan(offset, bytes);
+    CHECK(std::memcmp(expected.data(), fixture.expected.data() + staleOffset, bytes) != 0);
+
+    ComPtr<ID3D12CommandQueue> native;
+    ComPtr<ID3D12Resource> readback;
+    ComPtr<ID3D12Fence> fence;
+    const D3D12_COMMAND_QUEUE_DESC desc{type, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
+    CHECK(SUCCEEDED(fixture.device.CreateCommandQueue(&desc, IID_PPV_ARGS(&native))) &&
+          SUCCEEDED(CreateBuffer(fixture.device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
+              BufferDesc(bytes), readback)) &&
+          SUCCEEDED(fixture.device.CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))));
+    const std::unique_ptr<ScarlettCommandQueue, decltype(&ScarlettCommandQueue::Release)> queue(
+        new ScarlettCommandQueue{GetScarlettCommandQueueVTable(), 0u, 1u, type, native, {}},
+        ScarlettCommandQueue::Release);
+    const std::unique_ptr<void, decltype(&CloseHandle)> event(
+        CreateEventW(nullptr, FALSE, FALSE, nullptr), CloseHandle);
+    CHECK(event);
+    const auto wait = [&](UINT64 value) {
+        return SUCCEEDED(fence->SetEventOnCompletion(value, event.get())) &&
+            WaitForSingleObject(event.get(), 5000u) == WAIT_OBJECT_0;
+    };
+
+    Recording live, stale;
+    CHECK(live.Open(fixture, type) && stale.Open(fixture, type));
+    live.Copy(readback.Get(), 0ull, fixture.views[kLeft].Get(), offset, bytes);
+    stale.Copy(readback.Get(), 0ull, fixture.views[kLeft].Get(), staleOffset, bytes);
+    CHECK(live.Close() && stale.Close());
+    void* const liveLists[]{live.list.get()};
+    void* const staleLists[]{stale.list.get()};
+    // Go through the title queue entry point. The test supplies no layout;
+    // the queue must discover it from the native object retained by the copy.
+    ScarlettCommandQueue::ExecuteCommandListsX(queue.get(), 1u, liveLists, 0ull, 0u);
+    CHECK(SUCCEEDED(ScarlettCommandQueue::Signal(queue.get(), fence.Get(), 1ull)) &&
+          wait(1ull) && CheckReadback(*readback.Get(), expected));
+    CHECK(fixture.physical.RemapPage(kLeft, 2u, 8u) && fixture.physical.RemapPage(kLeft, 2u, 4u));
+    const auto& counters = GetPhaseProfileCounters();
+    const UINT64 failedBefore = counters.execListsFailedCount.load(std::memory_order_relaxed);
+    ScarlettCommandQueue::ExecuteCommandListsX(queue.get(), 1u, staleLists, 0ull, 0u);
+    DrainOrderedAsyncSubmitLaneForGlobalSync();
+    // Fence the native queue independently. The rejected list would have
+    // overwritten the readback with different bytes if it had reached D3D12.
+    CHECK(SUCCEEDED(native->Signal(fence.Get(), 2ull)) && wait(2ull) &&
+          CheckReadback(*readback.Get(), expected));
+    CHECK(counters.execListsFailedCount.load(std::memory_order_relaxed) == failedBefore + 1ull &&
+          counters.execListsLastFailedHr.value.load(std::memory_order_relaxed) ==
+              static_cast<UINT32>(HRESULT_FROM_WIN32(ERROR_RETRY)));
+    std::puts("PASS: title queue finds the recorded alias lease and rejects stale work before native execution");
+    return true;
+}
+
 bool CreateIndirectConsumer(ID3D12Device& device, ComPtr<ID3D12RootSignature>& root,
     ComPtr<ID3D12PipelineState>& pipeline, ComPtr<ID3D12CommandSignature>& signature)
 {
@@ -623,12 +680,13 @@ int main(int argc, char** argv)
 try {
     const bool lateJoin = argc == 2 && std::strcmp(argv[1], "--join") == 0;
     const bool indirect = argc == 2 && std::strcmp(argv[1], "--indirect") == 0;
+    const bool titleQueue = argc == 2 && std::strcmp(argv[1], "--queue") == 0;
     const bool requireDependencies = argc == 2 && std::strcmp(argv[1], "--require") == 0;
-    if (argc != 1 && !lateJoin && !indirect && !requireDependencies) {
-        std::fputs("usage: d3d12_xs_writable_alias_gpu_test.exe [--require|--join|--indirect]\n", stderr);
+    if (argc != 1 && !lateJoin && !indirect && !titleQueue && !requireDependencies) {
+        std::fputs("usage: d3d12_xs_writable_alias_gpu_test.exe [--require|--join|--indirect|--queue]\n", stderr);
         return 2;
     }
-    const bool strict = lateJoin || indirect || requireDependencies;
+    const bool strict = lateJoin || indirect || titleQueue || requireDependencies;
     PhysicalFixture physical;
     ComPtr<ID3D12Device> device;
     if (!physical.Load() || !CreateNativeDevice(device)) {
@@ -644,6 +702,7 @@ try {
         !RunCrossQueueOracle(fixture, producer, reader)) return 1;
     if (lateJoin) return RunLateJoinOracle(fixture, reader) ? 0 : 1;
     if (indirect) return RunProjectedIndirectOracle(fixture, producer) ? 0 : 1;
+    if (titleQueue) return RunQueueDependencyOracle(fixture) ? 0 : 1;
     return RunRemapOracle(fixture, reader) ? 0 : 1;
 } catch (const std::exception& error) {
     std::fprintf(stderr, "FAIL writable alias GPU oracle: %s\n", error.what());
