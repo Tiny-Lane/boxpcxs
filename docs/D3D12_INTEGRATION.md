@@ -675,6 +675,16 @@ Targeted coverage in `d3d12_xs_binding_uma_coherency_test.exe` includes `--root-
   per list. Geometry sidecars keep their independent selection and budget.
   Both DSV copies use the device resolved for the selected draw, including
   when command recording borrows a cached device.
+  `PC_COMPAT_D3D12_INDIRECT_MESH_PROBE_STATIC_OPS=82,83,84,85` selects
+  static Mesh and pixel shader pair `5dbc4bd373817984/f66ef7959856e7fe`
+  on targeted scenes. This records the source X, GPU argument XYZ, pipeline
+  statistics, compact-list binding and optional paired DSV with the original
+  PSO. The static and Terrain captures share the existing capture limits.
+  `PC_COMPAT_D3D12_INDIRECT_MESH_PROBE_STATIC_BATCH=1` follows the same Mesh
+  shader across pixel shaders in the selected scene frames. It reserves up
+  to 512 GPU samples per frame for eligible single-record draws. Use explicit
+  `DSV_OPS` ordinals to request paired depth/stencil snapshots in this mode.
+  The capture records quota and unsupported-signature outcomes separately.
   `PC_COMPAT_D3D12_TERRAIN_PACK_PROBE=1` also captures PackInstances inputs,
   original store operands and GPU rereads of the resolved UAVs. The view
   records include the native format, flags, structure stride and element range. The

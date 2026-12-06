@@ -221,6 +221,7 @@ struct ReadbackIdentity {
     UINT scene = 0u;
     UINT operation = 0u;
     bool payloadCopied = false;
+    bool staticStatistics = false;
 };
 
 struct DrawCapture {
@@ -328,8 +329,9 @@ inline void NoteRetirement(const ReadbackIdentity& identity, UINT64 list, UINT64
                            UINT64 frameToken, UINT64 fence, const char* status, HRESULT hr) noexcept
 {
     present_capture_detail::WriteCaptureEvent(ScarlettGbufferCapture::OutputDir(), identity.scene,
-        "mesh-gpu-retire list=%p recording=%llu op=%u ms=%016llx present=%llu submit-token=%llu "
+        "%s-gpu-retire list=%p recording=%llu op=%u ms=%016llx present=%llu submit-token=%llu "
         "fence=%llu status=%s hr=0x%08lX",
+        identity.staticStatistics ? "static-mesh" : "mesh",
         reinterpret_cast<void*>(static_cast<UINT_PTR>(list)), generation, identity.operation, identity.shader,
         identity.present, frameToken, fence, status, static_cast<DWORD>(hr));
 }
@@ -378,11 +380,12 @@ inline void PublishReadback(const ReadbackIdentity& identity, const std::byte* p
     else if (words[4] != 1u || words[5] != 1u || writtenRecords != expectedRecords) state = "incomplete";
     else if (words[3] > groupLimit) state = "group-cap";
     present_capture_detail::WriteCaptureEvent(dir, identity.scene,
-        "mesh-gpu-readback list=%p recording=%llu op=%u ms=%016llx present=%llu submit-token=%llu "
+        "%s-gpu-readback list=%p recording=%llu op=%u ms=%016llx present=%llu submit-token=%llu "
         "fence=%llu pso-fingerprint=%016llx groups=%u group-limit=%u valid-records=%u written-bytes=%u "
         "input-x=%u native-x=%u native-y=%u native-z=%u budget-cost=%u budget-clamped=%u "
         "ms-invocations=%llu ms-primitives=%llu as-invocations=%llu c-invocations=%llu "
         "c-primitives=%llu ps-invocations=%llu save-hr=0x%08lX expected-records=%u sample-state=%s",
+        identity.staticStatistics ? "static-mesh" : "mesh",
         reinterpret_cast<void*>(static_cast<UINT_PTR>(list)), generation, identity.operation, identity.shader,
         identity.present, frameToken, fence, identity.psoFingerprint, words[3], groupLimit,
         writtenRecords, written, words[2], words[3], words[4], words[5], words[0], words[1],

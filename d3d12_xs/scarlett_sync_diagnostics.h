@@ -37,7 +37,8 @@ enum Kind : UINT32 {
     CapturePixelBinding = 71, CaptureHiZBinding = 72,
     RecordValue64 = 73, CommandListFailure = 74, CaptureCullWriteScope = 75,
     IndirectMeshStatistics = 76, IndirectMeshRasterStatistics = 77,
-    IndirectMeshUserData = 78, IndirectMeshTitleDescriptor = 79
+    IndirectMeshUserData = 78, IndirectMeshTitleDescriptor = 79,
+    CaptureTitleScissorSet = 80
 };
 
 // Native submission history must retain the producer of a stalled marker

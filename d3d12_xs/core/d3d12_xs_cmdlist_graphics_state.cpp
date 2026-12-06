@@ -1,4 +1,7 @@
 #include "binding/binding_internal.h"
+#include "../scarlett_present_capture.h"
+#include "../scarlett_sync_diagnostics.h"
+#include "../../common/runtime_context.h"
 
 namespace pc_compat::d3d12_internal {
 
@@ -184,7 +187,8 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetBlendFactorX(ScarlettCommandList*
 
 void STDMETHODCALLTYPE ScarlettCommandList::SetScissorRectsX(ScarlettCommandList* self, UINT count, const D3D12_RECT* rects)
 {
-    self->RecordGraphicsState("SetScissorRectsX", 0xB0, _ReturnAddress(), [self, count, rects](ID3D12GraphicsCommandList& list) {
+    void* const caller = _ReturnAddress();
+    self->RecordGraphicsState("SetScissorRectsX", 0xB0, caller, [self, count, rects, caller](ID3D12GraphicsCommandList& list) {
         std::array<D3D12_RECT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> values{};
         if (count > values.size() ||
             (count && (!rects || !pc_compat::detail::SehCopyCurrentProcessMemory(
@@ -206,6 +210,24 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetScissorRectsX(ScarlettCommandList
             self->lastScissor = values[0];
             for (UINT i = 0; i < count; ++i) {
                 self->lastScissors[i] = values[i];
+            }
+            static const bool captureStaticScissors = []() noexcept {
+                wchar_t env[96]{};
+                const DWORD length = GetEnvironmentVariableW(L"PC_COMPAT_D3D12_INDIRECT_MESH_PROBE_STATIC_OPS",
+                    env, static_cast<DWORD>(std::size(env)));
+                return length && length < std::size(env);
+            }();
+            if (captureStaticScissors && self->activePassShared &&
+                ScarlettGbufferCapture::TraceRecordingFrame(self->activePassShared->NextCaptureFrame().scene)) {
+                // Keep caller and title image base for an ASLR-independent source address.
+                const auto pack = [](LONG low, LONG high) noexcept {
+                    return UINT64{static_cast<UINT>(low)} | (UINT64{static_cast<UINT>(high)} << 32u);
+                };
+                const auto& first = values[0];
+                sync_diag::Note(sync_diag::CaptureTitleScissorSet, sync_diag::Ptr(&list),
+                    self->recordingGeneration, self->recentOpTotal, sync_diag::Ptr(caller),
+                    sync_diag::Ptr(pc_compat::runtime_context::TitleModule()),
+                    pack(first.left, first.top), pack(first.right, first.bottom));
             }
         }
         return S_OK;

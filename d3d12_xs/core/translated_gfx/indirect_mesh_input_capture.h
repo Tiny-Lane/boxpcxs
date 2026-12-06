@@ -8,6 +8,7 @@
 namespace pc_compat::d3d12_internal::indirect_mesh_input_capture {
 
 inline constexpr UINT64 kShaderPrefix = 0x5dbc4bd373817984ull;
+inline constexpr UINT64 kStaticPixelPrefix = 0xf66ef7959856e7feull;
 namespace terrain = translated_gfx::terrain_mesh_gpu_capture;
 
 inline bool Requested(const uint8_t* shader) noexcept
@@ -77,7 +78,7 @@ struct TerrainIndirectSource {
 
 using TerrainLease = ScarlettDescriptorBridge::DynamicTableLease;
 
-inline HRESULT RecordTerrainDepthStencilBeforeDraw(
+inline HRESULT RecordDepthStencilBeforeDraw(
     ScarlettCommandList& list, const translated_gfx::TranslatedDrawContext& ctx, ID3D12Device& device,
     ScarlettCaptureFrame frame, UINT operation, UINT64 shader) noexcept
 {
@@ -150,15 +151,16 @@ inline void RecordTerrainNativeSrv(
         static_cast<void*>(resource), gpuVa, begin, bytes, access, readOffset, control, status);
 }
 
-inline void RecordTerrainSnapshot(const translated_gfx::TranslatedDrawContext& ctx,
+inline void RecordMeshSnapshot(const translated_gfx::TranslatedDrawContext& ctx,
                                   const ScarlettDescriptorBridge& descriptors, ScarlettCaptureFrame frame,
                                   UINT64 recordingGeneration, UINT64 operation,
                                   const TerrainIndirectSource& source,
-                                  std::span<const Microsoft::WRL::ComPtr<TerrainLease>> leases) noexcept
+                                  std::span<const Microsoft::WRL::ComPtr<TerrainLease>> leases,
+                                  bool staticProbe) noexcept
 {
     if (!ctx.plan || !ctx.plan->hasMs) return;
     const auto prefix = terrain::ShaderPrefix(ctx.plan->primarySha256.data());
-    if (!terrain::MatchesShader(prefix)) return;
+    const char* const probe = staticProbe ? "static-mesh" : "mesh";
     const auto* directory = ScarlettGbufferCapture::OutputDir();
     const auto scene = frame.scene;
     auto* const list = static_cast<void*>(ctx.cmdList);
@@ -173,10 +175,10 @@ inline void RecordTerrainSnapshot(const translated_gfx::TranslatedDrawContext& c
     // The resolver supplies the exact indirect payload before the clamp.
     // List, generation and operation identify all the lines for this draw.
     present_capture_detail::WriteCaptureEvent(directory, scene,
-        "mesh-source list=%p recording=%llu op=%llu ms=%016llx ps=%016llx present=%llu "
+        "%s-source list=%p recording=%llu op=%llu ms=%016llx ps=%016llx present=%llu "
         "pso=%p root=%p pso-fingerprint=%016llx gpr-sha=%s arg=%p arg-offset=0x%llx arg-title=0x%llx arg-token=0x%llx "
         "count=%p count-offset=0x%llx scratch-offset=0x%llx max-count=%u stride=%u constant-args=%u",
-        list, recordingGeneration, operation, prefix,
+        probe, list, recordingGeneration, operation, prefix,
         ctx.plan->hasPs ? terrain::ShaderPrefix(ctx.plan->psSha256.data()) : 0ull, frame.present,
         static_cast<void*>(ctx.desktopPso), static_cast<void*>(ctx.translatedRoot),
         pso.descriptorFingerprint, warmKey,
@@ -190,8 +192,8 @@ inline void RecordTerrainSnapshot(const translated_gfx::TranslatedDrawContext& c
         !cache->viewportValid || !cache->scissorValid || !cache->stencilValid ||
         !cache->psoValid || cache->boundPso != ctx.desktopPso) {
         present_capture_detail::WriteCaptureEvent(directory, scene,
-            "mesh-raster list=%p recording=%llu op=%llu ms=%016llx state=unavailable",
-            list, recordingGeneration, operation, prefix);
+            "%s-raster list=%p recording=%llu op=%llu ms=%016llx state=unavailable",
+            probe, list, recordingGeneration, operation, prefix);
         return;
     }
 
@@ -201,12 +203,12 @@ inline void RecordTerrainSnapshot(const translated_gfx::TranslatedDrawContext& c
     const auto sc = cache->boundScissorCount ? cache->boundScissors[0] : D3D12_RECT{};
     const auto ts = source.titleScissor0;
     present_capture_detail::WriteCaptureEvent(directory, scene,
-        "mesh-raster list=%p recording=%llu op=%llu ms=%016llx state=native-cache "
+        "%s-raster list=%p recording=%llu op=%llu ms=%016llx state=native-cache "
         "viewport-count=%u viewport0=%.9g,%.9g,%.9g,%.9g,%.9g,%.9g "
         "scissor-count=%u scissor0=%ld,%ld,%ld,%ld stencil-ref=0x%X dsv=%p dsv-flags=0x%X "
         "dsv-handle=0x%llx dsv-format=%u dsv-range=%u,%u,%u,%u rtv-count=%u rt0=%p "
         "title-scissor-set=%u title-scissor-count=%u title-scissor0=%ld,%ld,%ld,%ld",
-        list, recordingGeneration, operation, prefix,
+        probe, list, recordingGeneration, operation, prefix,
         cache->boundViewportCount, vp.TopLeftX, vp.TopLeftY, vp.Width, vp.Height, vp.MinDepth, vp.MaxDepth,
         cache->boundScissorCount, sc.left, sc.top, sc.right, sc.bottom, cache->boundStencilRef,
         static_cast<const void*>(cache->boundDsvResource), static_cast<UINT>(cache->boundDsvFlags),
@@ -222,13 +224,23 @@ inline void RecordTerrainSnapshot(const translated_gfx::TranslatedDrawContext& c
     if (nativeCb0) {
         const auto& w = ms.data;
         present_capture_detail::WriteCaptureEvent(directory, scene,
-            "mesh-cb0 list=%p recording=%llu op=%llu param=%u heap=%p raw-base=%u "
+            "%s-cb0 list=%p recording=%llu op=%llu param=%u heap=%p raw-base=%u "
             "words=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x",
-            list, recordingGeneration, operation, ms.param, static_cast<void*>(ctx.viewHeap), ctx.rawViewsBase,
+            probe, list, recordingGeneration, operation, ms.param, static_cast<void*>(ctx.viewHeap), ctx.rawViewsBase,
             w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13], w[14], w[15]);
+        if (staticProbe) {
+            // This shader takes the compacted typed-buffer path when CB0[13]
+            // bit 28 is set. The selected element advances by Mesh GroupId.x.
+            present_capture_detail::WriteCaptureEvent(directory, scene,
+                "static-mesh-compact-list list=%p recording=%llu op=%llu present=%llu enabled=%u "
+                "heap-index=%u first-element=%u",
+                list, recordingGeneration, operation, frame.present, (w[13] >> 28u) & 1u,
+                w[13] & 1023u, (w[13] >> 6u) & 0x1ffff0u);
+        }
     } else {
         present_capture_detail::WriteCaptureEvent(directory, scene,
-            "mesh-cb0 list=%p recording=%llu op=%llu state=unavailable", list, recordingGeneration, operation);
+            "%s-cb0 list=%p recording=%llu op=%llu state=unavailable",
+            probe, list, recordingGeneration, operation);
     }
 
     // The Mesh t3,space1 record joins the staged title address to the value
@@ -240,9 +252,9 @@ inline void RecordTerrainSnapshot(const translated_gfx::TranslatedDrawContext& c
             param < cache->rootParamValues.size() && (cache->rootParamValidMask & (UINT64{1} << param));
         const bool titleBound = rd.titleSlot < ctx.rootDescriptors.size() && ctx.rootDescriptors[rd.titleSlot].bound;
         present_capture_detail::WriteCaptureEvent(directory, scene,
-            "mesh-root-srv list=%p recording=%llu op=%llu slot=%u param=%u bounded=%u "
+            "%s-root-srv list=%p recording=%llu op=%llu slot=%u param=%u bounded=%u "
             "title-bound=%u title-va=0x%llx native-bound=%u native-value=0x%llx",
-            list, recordingGeneration, operation, static_cast<UINT>(rd.titleSlot), param,
+            probe, list, recordingGeneration, operation, static_cast<UINT>(rd.titleSlot), param,
             static_cast<UINT>(rd.boundedTable), static_cast<UINT>(titleBound),
             titleBound ? ctx.rootDescriptors[rd.titleSlot].titleVa : 0ull,
             static_cast<UINT>(nativeBound), nativeBound ? cache->rootParamValues[param] : 0ull);
@@ -251,9 +263,12 @@ inline void RecordTerrainSnapshot(const translated_gfx::TranslatedDrawContext& c
     // Native heap publication may restage these source tokens. Report their
     // logical descriptors separately from the bound CB0 and GPU payload.
     struct SourceSlot { UINT table; UINT slot; };
-    constexpr SourceSlot slots[] = {{0u, 86u}, {0u, 89u}, {1u, 1u}, {1u, 3u}};
+    constexpr SourceSlot terrainSlots[] = {{0u, 86u}, {0u, 89u}, {1u, 1u}, {1u, 3u}};
+    constexpr SourceSlot staticSlots[] = {{0u, 86u}, {0u, 89u}, {1u, 1u}, {1u, 2u}, {1u, 3u}};
+    const auto slots = staticProbe ? std::span<const SourceSlot>(staticSlots)
+                                   : std::span<const SourceSlot>(terrainSlots);
     for (const auto [table, slot] : slots) {
-        if (nativeCb0 && ctx.rawViewsBase == 500000u && pso.siblingStatus == S_OK) {
+        if (!staticProbe && nativeCb0 && ctx.rawViewsBase == 500000u && pso.siblingStatus == S_OK) {
             RecordTerrainNativeSrv(ctx, leases, frame, recordingGeneration, operation, ms.data.data(), table, slot);
         }
         const UINT64 base = table < ctx.tables.size() && ctx.tables[table].bound ? ctx.tables[table].titleHandle : 0u;
@@ -271,11 +286,11 @@ inline void RecordTerrainSnapshot(const translated_gfx::TranslatedDrawContext& c
         const auto status = copied ? descriptors.InspectCpuMirrorBufferSrvEx(token, view, resource, nullptr, &projection)
                                    : ScarlettDescriptorBridge::BufferSrvInspectStatus::NotBuffer;
         present_capture_detail::WriteCaptureEvent(directory, scene,
-            "mesh-title-srv list=%p recording=%llu op=%llu table=%u slot=%u title-table=0x%llx "
+            "%s-title-srv list=%p recording=%llu op=%llu table=%u slot=%u title-table=0x%llx "
             "copied=%u token=%016llx,%016llx,%016llx,%016llx inspect=%u resource=%p "
             "format=%u first-element=%llu element-count=%u stride=%u flags=0x%x "
             "projection-va=0x%llx projection-token=0x%llx projection-bytes=%llu",
-            list, recordingGeneration, operation, table, slot, base, static_cast<UINT>(copied),
+            probe, list, recordingGeneration, operation, table, slot, base, static_cast<UINT>(copied),
             words[0], words[1], words[2], words[3], static_cast<UINT>(status), static_cast<void*>(resource.Get()),
             static_cast<UINT>(view.Format), view.Buffer.FirstElement, view.Buffer.NumElements,
             view.Buffer.StructureByteStride, static_cast<UINT>(view.Buffer.Flags),
