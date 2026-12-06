@@ -1141,6 +1141,14 @@ void RecordPlacedBufferReadback(
     list.ResourceBarrier(1, &barrier);
 }
 
+bool PlacedBufferReadback::SameSelectiveIdentity(const PlacedBufferReadback& rhs) const noexcept
+{
+    if (selectiveRegistrationToken != rhs.selectiveRegistrationToken) return false;
+    if (!selectiveRegistrationToken) return true;
+    return selectiveNativeOffset == rhs.selectiveNativeOffset &&
+        capturedMappingGen_ == rhs.capturedMappingGen_;
+}
+
 void PlacedBufferReadback::AppendPublicationRanges(std::vector<ReadbackPublicationRange>& out) const
 {
     const UINT64 backing = reinterpret_cast<UINT_PTR>(titleBacking);
@@ -1614,7 +1622,8 @@ HRESULT PlacedBufferReadback::Publish(
         GlobalReadbackTelemetry().profWriteTicks.fetch_add(
             ReadbackQpcNow() - writeStartTicks, std::memory_order_relaxed);
     }
-    if (copiedBytes && proxy) {
+    // An exact Compute range does not certify publication of the entire native resource.
+    if (copiedBytes && proxy && !selectiveRegistrationToken) {
         if (destination) {
             if (destinationWriteEpoch != 0ull) {
                 GpuWrittenResourceTracker::Instance().RecordReadbackPublished(

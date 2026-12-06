@@ -1845,13 +1845,15 @@ bool TryRecordTranslatedComputeOptimized(
         state.InvalidateBindFilter();
     }
     size_t smallReadbackIndex = SIZE_MAX;
-    if (smallSlotMemoryWriteVa != 0ull || (access.mayWriteBufferUav && !uavBarrierResources.empty())) {
+    const bool selectUavReadback = access.mayWriteBufferUav &&
+        (!aliasWriters.empty() || !uavBarrierResources.empty());
+    if (smallSlotMemoryWriteVa != 0ull || selectUavReadback) {
         ScopedPhaseTimer subUavRb(GetPhaseProfileCounters().computeSubUavReadbackTicks);
         if (smallSlotMemoryWriteVa != 0ull) {
             smallReadbackIndex = BeginSmallSlotMemoryReadback(self, smallSlotMemoryWriteVa);
         }
-        if (access.mayWriteBufferUav && !uavBarrierResources.empty()) {
-            PrepareSelectiveComputeUavReadbacks(self, uavBarrierResources);
+        if (selectUavReadback) {
+            PrepareSelectiveComputeUavReadbacks(self, aliasWriters, uavBarrierResources);
         }
     }
     ScopedPhaseTimer subNativeRec(GetPhaseProfileCounters().computeSubNativeRecTicks);

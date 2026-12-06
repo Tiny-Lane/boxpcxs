@@ -861,9 +861,6 @@ void FinishSmallSlotMemoryReadback(ScarlettCommandList* list, size_t index) noex
 // Selective compute-UAV GPU->CPU readback (deduplicated per command list with
 // submission-time epilogue snapshot) remains bounded for coherent/non-WC and WC
 // buffers. GPU-to-GPU cross-alias propagation has no source size cutoff.
-void PrepareSelectiveComputeUavReadbacks(
-    ScarlettCommandList* list,
-    std::span<ID3D12Resource* const> uavResources) noexcept;
 struct ComputeBufferAliasWriter {
     ID3D12Resource* resource = nullptr;
     // Scope of possible shader writes in resource-relative bytes.
@@ -872,6 +869,9 @@ struct ComputeBufferAliasWriter {
     // A writable shadow contributes to the original resource after copy-back.
     const ID3D12Resource* shadow = nullptr;
 };
+void PrepareSelectiveComputeUavReadbacks(
+    ScarlettCommandList* list, std::span<const ComputeBufferAliasWriter> writers,
+    std::span<ID3D12Resource* const> uavResources) noexcept;
 struct ComputeBufferAliasCopy {
     ID3D12Resource* source = nullptr;
     ComPtr<ID3D12Resource> destination;

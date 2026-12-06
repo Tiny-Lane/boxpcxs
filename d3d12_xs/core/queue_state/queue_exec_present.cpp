@@ -191,7 +191,7 @@ try
         }
         out.list->CopyBufferRegion(
             rb.readback.Get(), rb.hostFootprint.Offset,
-            rb.source.Get(), rb.destinationOffset, rb.rowBytes);
+            rb.source.Get(), rb.SelectiveNativeOffset(), rb.rowBytes);
     }
     if (!postBarriers.empty()) {
         out.list->ResourceBarrier(static_cast<UINT>(postBarriers.size()), postBarriers.data());
@@ -2442,6 +2442,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                         dst.source.Get() == cur.source.Get() &&
                                         dst.destination.Get() == cur.destination.Get() &&
                                         dst.destinationOffset == cur.destinationOffset &&
+                                        dst.SameSelectiveIdentity(cur) &&
                                         dst.sourceBox.left == cur.sourceBox.left &&
                                         dst.sourceBox.right == cur.sourceBox.right &&
                                         dst.rowBytes == cur.rowBytes &&
@@ -2736,7 +2737,8 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                     if (profEnabled) {
                                         batchPubTicks += qpcNow() - pubStart;
                                     }
-                                    if (publishHr == S_OK && i < writeEpochs.size() && writeEpochs[i] != 0ull) {
+                                    if (publishHr == S_OK && !readback.selectiveRegistrationToken &&
+                                        i < writeEpochs.size() && writeEpochs[i] != 0ull) {
                                         pc_compat::GpuWrittenResourceTracker::Instance().RecordReadbackPublished(
                                             readback.source.Get(), writeEpochs[i]);
                                     }

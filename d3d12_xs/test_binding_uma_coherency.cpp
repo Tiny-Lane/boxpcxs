@@ -11,6 +11,7 @@
 #include "memory/scarlett_write_watch_journal.h"
 #include "scarlett_resource_proxy.h"
 #include "scarlett_resource_registry.h"
+#include "scarlett_fence_wait.h"
 #include "scarlett_gpu_written_tracker.h"
 #include "memory/scarlett_backing_budget.h"
 #include "memory/scarlett_texture_readback.h"
@@ -10514,6 +10515,198 @@ static int TestProjectedUmaRefresh()
     return 0;
 }
 
+static int TestProjectedComputeReadback()
+{
+    using namespace pc_compat;
+    using namespace pc_compat::d3d12_internal;
+    using Microsoft::WRL::ComPtr;
+
+    constexpr UINT64 pageBytes = 65536ull;
+    constexpr UINT64 nativeOrigin = pageBytes;
+    constexpr UINT64 nativeBytes = 2ull * pageBytes;
+    constexpr UINT64 firstOffset = 12ull;
+    constexpr UINT64 firstNative = nativeOrigin + firstOffset;
+    constexpr UINT32 baseline = 0x11223344u;
+    constexpr UINT32 cpuCanary = 0xAABBCCDDu;
+    constexpr UINT32 gpuWordA = 0xCAFEBABEu;
+    constexpr UINT32 gpuWordB = 0xDEADBEEFu;
+    constexpr UINT32 replacement = 0x1234ABCDu;
+
+    // The identity bridge caches exports, so leave this fixture's module loaded.
+    HMODULE xmem = GetModuleHandleW(L"xmem.dll");
+    if (!xmem) xmem = LoadLibraryW(L"..\\..\\xmem\\build\\xmem.dll");
+    if (!xmem) {
+        std::puts("BLOCKED: projected compute readback requires the XMem build");
+        return 2;
+    }
+    using AllocFn = BOOL(WINAPI*)(ULONGLONG, PULONG_PTR, PULONG_PTR);
+    using FreeFn = BOOL(WINAPI*)(ULONG_PTR, PULONG_PTR);
+    using MapFn = PVOID(WINAPI*)(PVOID, ULONG_PTR, PULONG_PTR);
+    const auto allocate = std::bit_cast<AllocFn>(GetProcAddress(xmem, "XMemAllocatePhysicalPages"));
+    const auto free = std::bit_cast<FreeFn>(GetProcAddress(xmem, "XMemFreePhysicalPages"));
+    const auto map = std::bit_cast<MapFn>(GetProcAddress(xmem, "XMemMapPhysicalPages"));
+    const auto reserve = std::bit_cast<XMemVirtualAllocFn>(GetProcAddress(xmem, "XMemVirtualAlloc"));
+    if (!allocate || !free || !map || !reserve) return 2;
+    struct PhysicalBacking {
+        FreeFn free;
+        MapFn map;
+        ULONG_PTR count = 0ull;
+        ULONG_PTR pfns[2]{};
+        UINT32* title = nullptr;
+        ~PhysicalBacking()
+        {
+            if (title) {
+                map(title, 1, nullptr);
+                VirtualFree(title, 0u, MEM_RELEASE);
+            }
+            if (count) free(count, pfns);
+        }
+    } backing{free, map};
+    ULONG_PTR requested = std::size(backing.pfns);
+    if (!allocate(0x180ull, &requested, backing.pfns)) return 2;
+    backing.count = requested;
+    if (requested != std::size(backing.pfns)) return 2;
+    constexpr DWORD mem64k = 0x20400000u;
+    for (UINT64 va = 0x1b60000000ull; va < 0x1b70000000ull && !backing.title; va += 0x1000000ull) {
+        backing.title = static_cast<UINT32*>(reserve(reinterpret_cast<void*>(va),
+            pageBytes, MEM_RESERVE | mem64k, 0x21ull, PAGE_READWRITE));
+    }
+    if (!backing.title || !map(backing.title, 1u, backing.pfns)) return 2;
+    std::fill_n(backing.title, pageBytes / sizeof(UINT32), baseline);
+    auto release = [](void* memory) { if (memory) VirtualFree(memory, 0u, MEM_RELEASE); };
+    std::unique_ptr<void, decltype(release)> distractor(
+        VirtualAlloc(nullptr, pageBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE), release);
+    if (!distractor) return 2;
+    std::fill_n(static_cast<UINT32*>(distractor.get()), pageBytes / sizeof(UINT32), cpuCanary);
+
+    ComPtr<ID3D12Device> device;
+    if (!CreateOracleD3D12Device(device)) return 2;
+    const D3D12_RESOURCE_DESC nativeDesc{D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, nativeBytes, 1u, 1u, 1u,
+        DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    auto titleDesc = nativeDesc;
+    titleDesc.Width = pageBytes;
+    const auto makeBuffer = [&](D3D12_HEAP_TYPE type, D3D12_RESOURCE_STATES state, ComPtr<ID3D12Resource>& out) {
+        auto desc = nativeDesc;
+        if (type == D3D12_HEAP_TYPE_UPLOAD) desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+        const D3D12_HEAP_PROPERTIES heap{type, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        return SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+            state, nullptr, IID_PPV_ARGS(&out)));
+    };
+    const auto registry = ScarlettResourceAddressRegistry::Create();
+    ComPtr<ID3D12Resource> native, upload, title, newest;
+    if (!registry ||
+        !makeBuffer(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, native) ||
+        !makeBuffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, upload) ||
+        FAILED(ScarlettResource::Wrap(native.Get(), reinterpret_cast<UINT64>(backing.title), pageBytes, true,
+            IID_PPV_ARGS(&title), registry, &titleDesc, {}, nativeOrigin)) ||
+        FAILED(ScarlettResource::Wrap(native.Get(), reinterpret_cast<UINT64>(distractor.get()), pageBytes, true,
+            IID_PPV_ARGS(&newest), registry, &titleDesc, {}, 0ull))) return 2;
+    struct TrackerCleanup {
+        ID3D12Resource* native;
+        ~TrackerCleanup() { GpuWrittenResourceTracker::Instance().ForgetResource(native); }
+    } cleanup{native.Get()};
+    ScarlettResourceAddressRegistry::SpanMetadata expected{};
+    if (!registry->TryPeekBufferMetadataAtAddress(native.Get(), reinterpret_cast<UINT64>(backing.title), expected)) return 2;
+
+    void* mapped = nullptr;
+    const D3D12_RANGE noRead{};
+    if (FAILED(upload->Map(0u, &noRead, &mapped)) || !mapped) return 2;
+    const UINT32 uploads[]{baseline, baseline, baseline, gpuWordA, gpuWordB};
+    std::memcpy(mapped, uploads, sizeof(uploads));
+    const D3D12_RANGE written{0u, sizeof(uploads)};
+    upload->Unmap(0u, &written);
+
+    using CompatQueue = std::unique_ptr<ScarlettCommandQueue, decltype(&ScarlettCommandQueue::Release)>;
+    const auto makeQueue = [&](D3D12_COMMAND_LIST_TYPE type) -> CompatQueue {
+        const D3D12_COMMAND_QUEUE_DESC desc{type};
+        ComPtr<ID3D12CommandQueue> queue;
+        if (FAILED(device->CreateCommandQueue(&desc, IID_PPV_ARGS(&queue)))) {
+            return CompatQueue(nullptr, &ScarlettCommandQueue::Release);
+        }
+        return CompatQueue(new ScarlettCommandQueue{
+            GetScarlettCommandQueueVTable(), 0u, 1u, type, std::move(queue), {}},
+            &ScarlettCommandQueue::Release);
+    };
+    auto producer = makeQueue(D3D12_COMMAND_LIST_TYPE_COMPUTE);
+    auto consumer = makeQueue(D3D12_COMMAND_LIST_TYPE_DIRECT);
+    ComPtr<ID3D12Fence> published, done;
+    if (!producer || !consumer ||
+        FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&published))) ||
+        FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&done)))) return 2;
+
+    for (UINT64 phase = 1ull; phase <= 2ull; ++phase) {
+        ComPtr<ID3D12CommandAllocator> allocator;
+        ComPtr<ID3D12GraphicsCommandList> desktop;
+        if (FAILED(device->CreateCommandAllocator(producer->gdkxQueueType, IID_PPV_ARGS(&allocator))) ||
+            FAILED(device->CreateCommandList(0u, producer->gdkxQueueType,
+                allocator.Get(), nullptr, IID_PPV_ARGS(&desktop)))) return 2;
+        using CompatList = std::unique_ptr<ScarlettCommandList, decltype(&ScarlettCommandList::Release)>;
+        CompatList list(new ScarlettCommandList(std::move(desktop), allocator.Get(), false, nullptr),
+            &ScarlettCommandList::Release);
+        if (!list->stream.Initialize(GetScarlettCommandListVTable(false, true, false), 64u)) return 2;
+        list->resourceRegistry = registry;
+        const auto gpuCopy = [&](UINT64 destination, UINT64 source, UINT64 bytes) {
+            D3D12_RESOURCE_BARRIER transition{};
+            transition.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            transition.Transition = {native.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
+            list->desktop->ResourceBarrier(1u, &transition);
+            list->desktop->CopyBufferRegion(native.Get(), destination, upload.Get(), source, bytes);
+            std::swap(transition.Transition.StateBefore, transition.Transition.StateAfter);
+            list->desktop->ResourceBarrier(1u, &transition);
+        };
+        gpuCopy(firstNative, 0ull, 12ull);
+        const ComputeBufferAliasWriter firstWriter{native.Get(), firstNative, firstNative + 8ull};
+        ID3D12Resource* resources[]{native.Get()};
+        PrepareSelectiveComputeUavReadbacks(list.get(), {&firstWriter, 1u}, resources);
+        gpuCopy(firstNative + 4ull, 12ull, 4ull);
+        const ComputeBufferAliasWriter secondWriter{native.Get(), firstNative + 4ull, firstNative + 12ull};
+        PrepareSelectiveComputeUavReadbacks(list.get(), {&secondWriter, 1u}, resources);
+        gpuCopy(firstNative + 8ull, 16ull, 4ull);
+        const auto writes = RecordedPlacedBufferReadbacks(list.get());
+        if (writes.size() != 2u ||
+            writes[0].selectiveRegistrationToken != expected.token ||
+            writes[1].selectiveRegistrationToken != expected.token ||
+            writes[0].SelectiveNativeOffset() != firstNative || writes[0].destinationOffset != firstOffset ||
+            writes[1].SelectiveNativeOffset() != firstNative + 8ull || writes[1].destinationOffset != firstOffset + 8ull ||
+            writes[0].rowBytes != 8u || writes[1].rowBytes != 4u) {
+            std::printf("FAIL: projected Compute captured %zu records for the wrong token/range\n", writes.size());
+            return 1;
+        }
+        if (FAILED(ScarlettCommandList::Close(list.get()))) return 1;
+        if (phase == 2ull) {
+            if (!map(backing.title, 1u, nullptr) || !map(backing.title, 1u, backing.pfns + 1u)) return 2;
+            std::fill_n(backing.title, pageBytes / sizeof(UINT32), replacement);
+        } else {
+            backing.title[firstOffset / sizeof(UINT32)] = cpuCanary;
+        }
+        GpuWrittenResourceTracker::Instance().MarkWritten(native.Get(), firstNative, firstNative + 12ull);
+        void* commands[]{list.get()};
+        ScarlettCommandQueue::ExecuteCommandListsX(producer.get(), 1u, commands, 0ull, 0u);
+        if (FAILED(ScarlettCommandQueue::Signal(producer.get(), published.Get(), phase)) ||
+            FAILED(ScarlettCommandQueue::Wait(consumer.get(), published.Get(), phase)) ||
+            FAILED(ScarlettCommandQueue::Signal(consumer.get(), done.Get(), phase)) ||
+            WaitForFenceProgress(done.Get(), phase, 5000u, device.Get()) != S_OK) {
+            std::puts("FAIL: projected Compute cross-queue publication fence");
+            return 1;
+        }
+
+        const auto* words = backing.title + firstOffset / sizeof(UINT32);
+        if (phase == 1ull ? (words[-1] != baseline || words[0] != cpuCanary ||
+                words[1] != gpuWordA || words[2] != gpuWordB || words[3] != baseline)
+            : (words[-1] != replacement || words[0] != replacement ||
+                words[1] != replacement || words[2] != replacement || words[3] != replacement)) {
+            std::printf("FAIL: projected Compute publication wrote unexpected bytes in phase %llu\n", phase);
+            return 1;
+        }
+        if (GpuWrittenResourceTracker::Instance().QueryOwnership(native.Get()).readbackPublishEpoch != 0ull ||
+            static_cast<const UINT32*>(distractor.get())[firstOffset / sizeof(UINT32)] != cpuCanary) return 1;
+    }
+
+    std::puts("PASS: projected Compute exact-range publication preserves neighbors and rejects a replaced XMem mapping");
+    return 0;
+}
+
 static int TestProjectedBufferCopies()
 {
     using namespace pc_compat;
@@ -12440,6 +12633,8 @@ int main(int argc, char** argv)
         return TestPhase26MultiWriterAliases();
     if (argc == 2 && std::strcmp(argv[1], "--projected-buffer-copy") == 0)
         return TestProjectedBufferCopies();
+    if (argc == 2 && std::strcmp(argv[1], "--projected-compute-readback") == 0)
+        return TestProjectedComputeReadback();
     if (argc == 2 && std::strcmp(argv[1], "--raw-uav-tail-alias") == 0)
         return TestMirroredRawUavTailAliasing();
     if (argc == 2 && std::strcmp(argv[1], "--eager-stride-publication") == 0)

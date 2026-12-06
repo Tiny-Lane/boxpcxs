@@ -75,6 +75,22 @@ struct PlacedBufferReadback {
     // Notify UMA buffer refresh caches when changed dwords land into title RAM
     // so sibling placed copies / windows observe GPU-written bytes.
     bool notifyUmaDirtyOnPublish = false;
+    // Bounded Compute writes use a native byte range and a separate logical
+    // destination range in one exact title registration.
+    UINT64 selectiveRegistrationToken = 0ull;
+    UINT64 selectiveNativeOffset = 0ull;
+
+    [[nodiscard]] UINT64 SelectiveNativeOffset() const noexcept
+    {
+        return selectiveRegistrationToken ? selectiveNativeOffset : destinationOffset;
+    }
+    [[nodiscard]] bool SameSelectiveIdentity(const PlacedBufferReadback& rhs) const noexcept;
+    [[nodiscard]] bool MatchesSelectiveRecording(
+        ID3D12Resource* native, UINT64 token, UINT64 mappingGeneration) const noexcept
+    {
+        return deferAfterCopyToSubmit && source.Get() == native &&
+            selectiveRegistrationToken == token && capturedMappingGen_ == mappingGeneration;
+    }
 
     [[nodiscard]] bool CaptureMappingGeneration() noexcept;
     // Fast single-page capture for raw arena readbacks using an already-verified
