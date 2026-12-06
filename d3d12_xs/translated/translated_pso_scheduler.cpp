@@ -1478,6 +1478,20 @@ struct AsyncPsoCompiler::Impl {
 
     void RunWorker(WorkerRole role)
     {
+        // Make host CPU samples attributable to the scheduler lane that owns the thread.
+        using SetDescription = HRESULT(WINAPI*)(HANDLE, PCWSTR);
+        static const auto setDescription = reinterpret_cast<SetDescription>(
+            GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetThreadDescription"));
+        if (setDescription) {
+            PCWSTR description = L"BoxPCXS PSO Cold Compile";
+            if (role == WorkerRole::CacheLoad) {
+                description = L"BoxPCXS PSO Cache Load";
+            } else if (role == WorkerRole::ScreenCritical) {
+                description = L"BoxPCXS PSO Screen Critical";
+            }
+            (void)setDescription(GetCurrentThread(), description);
+        }
+
         const DWORD selfTid = GetCurrentThreadId();
         for (;;) {
             std::shared_ptr<Job> job;
