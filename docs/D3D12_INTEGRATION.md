@@ -708,6 +708,15 @@ Targeted coverage in `d3d12_xs_binding_uma_coherency_test.exe` includes `--root-
   thread. It verifies the writer's payload hash and writeback length against the
   full view. Then use `python tools/join_pack_protection.py <run-dir> <scene> ...`
   to compare the ownership ranges against the CPU/GPU data from the raw capture.
+  `PC_COMPAT_VICEBOX_PACK_CLWB_UPLOAD=1` enables explicit Pack source
+  uploads independently of frame capture. The ViceBox manifest enables it
+  for the verified title build. The title adapter takes a
+  same-thread snapshot at the verified CLWB sites. The consumer checks the
+  full published R32_UINT view, the shader's descriptor offset, the active
+  lane count and mapping identity. It records only the active DWORD prefix
+  immediately before the native dispatch. The command list retains its
+  staging bytes and the exact backing lease through submission and replay.
+  The ordinary UMA ownership and page-hash decisions still run.
   Run `tools/verify_scene_capture.ts` for each requested scene and attach
   its JSON result beside the raw files. A short write, a missing or capped
   archive, an incomplete draw, or ambiguous producer provenance produces

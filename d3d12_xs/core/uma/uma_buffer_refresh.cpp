@@ -3,6 +3,7 @@
 
 #include "../../memory/scarlett_mapped_identity.h"
 #include "../../memory/scarlett_memory_domains.h"
+#include "../../memory/scarlett_writable_buffer_publication.h"
 #include "../../scarlett_compute_binding.h"
 #include "../../uma_upload/uma_upload_memory.h"
 
@@ -24,6 +25,87 @@ namespace pc_compat::d3d12_internal::uma_refresh_detail {
 namespace {
 
 using Microsoft::WRL::ComPtr;
+
+bool StageUmaBufferPayload(
+    ThreadStagingBlock& staging,
+    ID3D12Device& device,
+    std::span<const std::byte> payload,
+    ComPtr<ID3D12Resource>& outResource,
+    UINT64& outOffset) noexcept
+{
+    std::byte* mapped = nullptr;
+    bool needsUnmap = false;
+    if (!staging.Allocate(device, payload.size(), outResource, mapped, outOffset, needsUnmap) ||
+        !outResource || !mapped) {
+        return false;
+    }
+    std::memcpy(mapped, payload.data(), payload.size());
+    if (needsUnmap) {
+        const D3D12_RANGE written{0u, payload.size()};
+        outResource->Unmap(0u, &written);
+    }
+    return true;
+}
+
+HRESULT RecordInlineUmaBufferCopies(
+    const UmaBufferRefreshContext& ctx,
+    ID3D12Resource* nativeBuffer,
+    UINT64 nativeBaseOffset,
+    ID3D12Resource* staging,
+    UINT64 stagingOffset,
+    std::span<const DirtySlice> slices) noexcept
+{
+    if (!RetainTransferResourceUnique(*ctx.transferResources, nativeBuffer) ||
+        !RetainTransferResourceUnique(*ctx.transferResources, staging)) {
+        return E_OUTOFMEMORY;
+    }
+    if (IsWritableBufferUseTracked(nativeBuffer)) {
+        if (ctx.writableBufferOwnership) {
+            auto& changes = *ctx.writableBufferOwnership;
+            const auto start = changes.size();
+            try {
+                for (const auto& slice : slices) {
+                    const UINT64 begin = nativeBaseOffset + slice.dstOffset;
+                    changes.push_back({nativeBuffer, {begin, begin + slice.bytes}, WritableBufferOwner::CpuUpload});
+                }
+            } catch (...) {
+                changes.resize(start);
+                return E_OUTOFMEMORY;
+            }
+        } else {
+            GpuWrittenResourceTracker::Instance().MarkUnprovenMigrationOwnership(nativeBuffer);
+        }
+    }
+
+    const bool copyQueueImplicitCommon = (ctx.cmdList->GetType() == D3D12_COMMAND_LIST_TYPE_COPY);
+    const auto previousState = ctx.computeRecording
+        ? ctx.computeRecording->UmaPoolStateBeforeCopy(nativeBuffer)
+        : D3D12_RESOURCE_STATE_COMMON;
+    const bool needsTransition = !copyQueueImplicitCommon && previousState != D3D12_RESOURCE_STATE_COPY_DEST;
+    if (needsTransition) {
+        D3D12_RESOURCE_BARRIER toCopy{};
+        toCopy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        toCopy.Transition = {nativeBuffer, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                             previousState, D3D12_RESOURCE_STATE_COPY_DEST};
+        ctx.cmdList->ResourceBarrier(1u, &toCopy);
+    }
+    for (const auto& slice : slices) {
+        ctx.cmdList->CopyBufferRegion(
+            nativeBuffer, nativeBaseOffset + slice.dstOffset, staging,
+            stagingOffset + static_cast<UINT64>(slice.payloadOffset), slice.bytes);
+    }
+    if (ctx.onGpuBufferCopy && ctx.listKey) {
+        ctx.onGpuBufferCopy(ctx.listKey, nativeBuffer);
+    }
+    if (needsTransition) {
+        D3D12_RESOURCE_BARRIER restore{};
+        restore.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        restore.Transition = {nativeBuffer, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                              D3D12_RESOURCE_STATE_COPY_DEST, previousState};
+        ctx.cmdList->ResourceBarrier(1u, &restore);
+    }
+    return S_OK;
+}
 
 void AppendDirtySlice(
     std::vector<DirtySlice>& slices,
@@ -3570,19 +3652,11 @@ UmaBufferRefreshResult SyncBufferRangeNow(
     }
 
     ComPtr<ID3D12Resource> stagingRes;
-    std::byte* stagingPtr = nullptr;
     UINT64 stagingOffset = 0ull;
-    bool needsUnmap = false;
-    if (!tls.staging.Allocate(*device, totalDirtyBytes, stagingRes, stagingPtr, stagingOffset, needsUnmap) ||
-        !stagingRes || !stagingPtr || totalDirtyBytes > tls.dirtyPayload.size()) {
+    if (!StageUmaBufferPayload(tls.staging, *device, tls.dirtyPayload, stagingRes, stagingOffset)) {
         g_stats.errors.fetch_add(1ull, std::memory_order_relaxed);
         result.status = UmaBufferRefreshStatus::Error;
         return result;
-    }
-    std::memcpy(stagingPtr, tls.dirtyPayload.data(), static_cast<size_t>(totalDirtyBytes));
-    if (needsUnmap) {
-        const D3D12_RANGE written{0u, static_cast<SIZE_T>(totalDirtyBytes)};
-        stagingRes->Unmap(0u, &written);
     }
 
     if (guardedMappingGeneration &&
@@ -3606,61 +3680,11 @@ UmaBufferRefreshResult SyncBufferRangeNow(
         if (ctx.onGpuBufferCopy && ctx.listKey) {
             ctx.onGpuBufferCopy(ctx.listKey, nativeBuffer);
         }
-    } else {
-        if (!RetainTransferResourceUnique(*ctx.transferResources, nativeBuffer) ||
-            !RetainTransferResourceUnique(*ctx.transferResources, stagingRes.Get())) {
-            g_stats.errors.fetch_add(1ull, std::memory_order_relaxed);
-            result.status = UmaBufferRefreshStatus::Error;
-            return result;
-        }
-        if (IsWritableBufferUseTracked(nativeBuffer)) {
-            if (ctx.writableBufferOwnership) {
-                auto& changes = *ctx.writableBufferOwnership;
-                const auto start = changes.size();
-                try {
-                    for (const auto& slice : tls.dirtySlices) {
-                        const UINT64 begin = nativeBaseOffset + slice.dstOffset;
-                        changes.push_back({nativeBuffer, {begin, begin + slice.bytes}, WritableBufferOwner::CpuUpload});
-                    }
-                } catch (...) {
-                    changes.resize(start);
-                    g_stats.errors.fetch_add(1ull, std::memory_order_relaxed);
-                    result.status = UmaBufferRefreshStatus::Error;
-                    return result;
-                }
-            } else {
-                gpuTracker.MarkUnprovenMigrationOwnership(nativeBuffer);
-            }
-        }
-        const bool copyQueueImplicitCommon = (ctx.cmdList->GetType() == D3D12_COMMAND_LIST_TYPE_COPY);
-        const auto previousState = ctx.computeRecording
-            ? ctx.computeRecording->UmaPoolStateBeforeCopy(nativeBuffer)
-            : D3D12_RESOURCE_STATE_COMMON;
-        const bool needsTransition =
-            !copyQueueImplicitCommon && previousState != D3D12_RESOURCE_STATE_COPY_DEST;
-        if (needsTransition) {
-            D3D12_RESOURCE_BARRIER toCopy{};
-            toCopy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            toCopy.Transition = {nativeBuffer, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                                 previousState, D3D12_RESOURCE_STATE_COPY_DEST};
-            ctx.cmdList->ResourceBarrier(1u, &toCopy);
-        }
-        for (const auto& s : tls.dirtySlices) {
-            ctx.cmdList->CopyBufferRegion(
-                nativeBuffer, nativeBaseOffset + s.dstOffset,
-                stagingRes.Get(), stagingOffset + static_cast<UINT64>(s.payloadOffset),
-                s.bytes);
-        }
-        if (ctx.onGpuBufferCopy && ctx.listKey) {
-            ctx.onGpuBufferCopy(ctx.listKey, nativeBuffer);
-        }
-        if (needsTransition) {
-            D3D12_RESOURCE_BARRIER restore{};
-            restore.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            restore.Transition = {nativeBuffer, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                                  D3D12_RESOURCE_STATE_COPY_DEST, previousState};
-            ctx.cmdList->ResourceBarrier(1u, &restore);
-        }
+    } else if (FAILED(RecordInlineUmaBufferCopies(
+                   ctx, nativeBuffer, nativeBaseOffset, stagingRes.Get(), stagingOffset, tls.dirtySlices))) {
+        g_stats.errors.fetch_add(1ull, std::memory_order_relaxed);
+        result.status = UmaBufferRefreshStatus::Error;
+        return result;
     }
 
     commitState();
@@ -3682,6 +3706,105 @@ UmaBufferRefreshResult SyncBufferRangeNow(
 namespace pc_compat::d3d12_internal {
 
 using namespace uma_refresh_detail;
+
+HRESULT RecordExplicitCpuBufferUpload(
+    const UmaBufferRefreshContext& ctx,
+    ID3D12Resource* nativeBuffer,
+    UINT64 bindingToken,
+    UINT64 titleAddress,
+    UINT64 nativeOffset,
+    std::span<const std::byte> payload) noexcept
+{
+    if (!ctx.cmdList || !ctx.transferResources || !ctx.resourceRegistry || !nativeBuffer) {
+        return E_INVALIDARG;
+    }
+    if (!bindingToken || titleAddress < 0x10000ull || payload.empty() ||
+        payload.size() > UINT64_MAX - titleAddress || ctx.isInPlace || ctx.requireGpuReadOnlyUpload) {
+        return S_FALSE;
+    }
+    const auto listType = ctx.cmdList->GetType();
+    if (listType != D3D12_COMMAND_LIST_TYPE_DIRECT && listType != D3D12_COMMAND_LIST_TYPE_COMPUTE) {
+        return S_FALSE;
+    }
+    const auto desc = nativeBuffer->GetDesc();
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || nativeOffset >= desc.Width ||
+        payload.size() > desc.Width - nativeOffset) {
+        return S_FALSE;
+    }
+
+    D3D12_HEAP_PROPERTIES heap{};
+    UINT32 inPlaceTag = 0u;
+    UINT tagBytes = sizeof(inPlaceTag);
+    if (FAILED(GetBufferBackingHeapProperties(*nativeBuffer, &heap, nullptr)) ||
+        (heap.Type != D3D12_HEAP_TYPE_DEFAULT &&
+         (heap.Type != D3D12_HEAP_TYPE_CUSTOM || heap.CPUPageProperty != D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE)) ||
+        (SUCCEEDED(nativeBuffer->GetPrivateData(kScarlettInPlaceBufferGuid, &tagBytes, &inPlaceTag)) &&
+         tagBytes == sizeof(inPlaceTag) && inPlaceTag == kScarlettInPlaceBufferTag) ||
+        (IsWritableBufferUseTracked(nativeBuffer) && !ctx.writableBufferOwnership)) {
+        return S_FALSE;
+    }
+
+    auto& registry = *ctx.resourceRegistry;
+    ScarlettResourceAddressRegistry::ResolvedEntry registration{};
+    if (!registry.ResolveBufferRegistration(bindingToken, registration) ||
+        registration.native.Get() != nativeBuffer || titleAddress < registration.baseAddress) {
+        return S_FALSE;
+    }
+    const UINT64 titleOffset = titleAddress - registration.baseAddress;
+    if (titleOffset >= registration.backingBytes ||
+        payload.size() > registration.backingBytes - titleOffset ||
+        nativeOffset < registration.nativeBaseOffset ||
+        nativeOffset - registration.nativeBaseOffset != titleOffset) {
+        return S_FALSE;
+    }
+    bool hasBackingLayout = false;
+    const auto layout = GetWritableBufferRegistrationLayout(registration, &hasBackingLayout);
+    if (hasBackingLayout && !layout) {
+        return S_FALSE;
+    }
+
+    ComPtr<ID3D12Device> device;
+    ComPtr<ID3D12Device> recordingDevice;
+    HRESULT hr = nativeBuffer->GetDevice(IID_PPV_ARGS(device.GetAddressOf()));
+    if (FAILED(hr)) return hr;
+    hr = ctx.cmdList->GetDevice(IID_PPV_ARGS(recordingDevice.GetAddressOf()));
+    if (FAILED(hr)) return hr;
+    if (!device || device.Get() != recordingDevice.Get() || (ctx.device && ctx.device != device.Get())) {
+        return E_INVALIDARG;
+    }
+
+    auto* const tls = TryGetTlsScratch();
+    ComPtr<ID3D12Resource> staging;
+    UINT64 stagingOffset = 0ull;
+    if (!tls || !StageUmaBufferPayload(tls->staging, *device.Get(), payload, staging, stagingOffset)) {
+        return E_OUTOFMEMORY;
+    }
+    // Recheck after staging allocation. Submit-time validation of a retained
+    // backing lease is independent of the current title address.
+    if (layout) {
+        const XMemCompatPhysicalLayoutLease* const leases[]{layout.get()};
+        if (mapped_identity::WithPhysicalLayoutLeases(leases,
+                [](void*) noexcept -> HRESULT { return S_OK; }, nullptr) != S_OK) {
+            return S_FALSE;
+        }
+    }
+    if (!registry.IsNativeBindingCurrent(nativeBuffer, bindingToken)) {
+        return S_FALSE;
+    }
+    if (registration.proxy &&
+        !RetainTransferResourceUnique(*ctx.transferResources, registration.proxy.Get())) {
+        return E_OUTOFMEMORY;
+    }
+
+    // Keep the page hashes and recorder-side GPU protection unchanged. This
+    // recording owns an immutable byte version, including on native replay.
+    const DirtySlice slice{nativeOffset, 0u, payload.size()};
+    hr = RecordInlineUmaBufferCopies(ctx, nativeBuffer, 0ull, staging.Get(), stagingOffset, std::span(&slice, 1u));
+    if (hr == S_OK && ctx.outRecordedGpuCopy) {
+        *ctx.outRecordedGpuCopy = true;
+    }
+    return hr;
+}
 
 UmaBufferRefreshResult RefreshUmaBufferRange(
     const UmaBufferRefreshContext& ctx,

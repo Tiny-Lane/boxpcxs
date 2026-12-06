@@ -158,6 +158,10 @@ struct BoxPcXsTitleHooksV1 {
         const uint64_t** tablePointer, const uint64_t** cpuBase,
         const uint64_t** gpuBase, const uint64_t** regionBytes);
     HRESULT (__cdecl* reserveDisplayMemory)(SIZE_T bytes, void** memory);
+    // Take the current thread's last verified writeback. The full address and
+    // byte length must match. Each request invalidates the pending notification.
+    int (__cdecl* takeCpuBufferWriteback)(
+        uint64_t titleAddress, size_t bytes, void* destination);
 };
 
 using PfnBoxPcXsGetTitleHooksV1 =

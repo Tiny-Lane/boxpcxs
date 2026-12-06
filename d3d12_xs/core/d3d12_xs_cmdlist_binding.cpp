@@ -15,11 +15,13 @@
 #include "uma/uma_buffer_refresh.h"
 #include "../memory/scarlett_mapped_identity.h"
 #include "../memory/scarlett_translated_page_directory.h"
+#include "../memory/scarlett_writable_buffer_publication.h"
 #include "../hwrt/scarlett_hwrt.h"
 #include "../uma_upload/uma_upload_memory.h"
 #include "../scarlett_gpu_written_tracker.h"
 #include "../scarlett_present_capture.h"
 #include "../scarlett_sync_diagnostics.h"
+#include "../../common/title_hooks_abi.h"
 
 #include <bit>
 #include <cstdio>
@@ -33,6 +35,89 @@ using namespace binding_detail;
 using namespace cmdlist_binding_detail;
 
 namespace {
+
+using TakeCpuBufferWriteback = decltype(BoxPcXsTitleHooksV1::takeCpuBufferWriteback);
+
+TakeCpuBufferWriteback GetPackCpuWritebackHook() noexcept
+{
+    static const auto hook = []() noexcept -> TakeCpuBufferWriteback {
+        wchar_t enabled[2]{};
+        if (GetEnvironmentVariableW(L"PC_COMPAT_VICEBOX_PACK_CLWB_UPLOAD", enabled, 2u) != 1u ||
+            enabled[0] != L'1') return nullptr;
+        const auto* hooks = BoxPcXsLoadTitleHooksFromEnv();
+        constexpr size_t required = offsetof(BoxPcXsTitleHooksV1, takeCpuBufferWriteback) +
+            sizeof(TakeCpuBufferWriteback);
+        return hooks && hooks->structSize >= required ? hooks->takeCpuBufferWriteback : nullptr;
+    }();
+    return hook;
+}
+
+struct PendingPackWriteback {
+    TakeCpuBufferWriteback take = nullptr;
+
+    ~PendingPackWriteback()
+    {
+        // Even a rejected Pack dispatch ends the writer's same-thread window.
+        if (take) take(0u, 0u, nullptr);
+    }
+};
+
+HRESULT RecordPackCpuWriteback(ScarlettCommandList& list, const UmaBufferRefreshContext& ctx,
+    const ScarlettDescriptorBridge::DynamicTableLease* lease, UINT tableIndex, UINT64 activeWords,
+    TakeCpuBufferWriteback take) noexcept
+{
+    const auto* view = lease && lease->BaseIndex() == tableIndex ? lease->PublishedTypedSrvZero() : nullptr;
+    const auto* side = cmdlist_core_detail::FindSideState(&list);
+    if (!ctx.resourceRegistry || !view || list.externalNativeUnwrapActive ||
+        view->desc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER ||
+        view->desc.Format != DXGI_FORMAT_R32_UINT || view->desc.Buffer.Flags != D3D12_BUFFER_SRV_FLAG_NONE ||
+        (side && side->predicationBuffer)) {
+        return S_FALSE;
+    }
+    const auto& desc = view->desc;
+    if (!activeWords || activeWords > desc.Buffer.NumElements || desc.Buffer.StructureByteStride != 0u) {
+        return S_FALSE;
+    }
+    terrain_pack_capture::View resolved{};
+    terrain_pack_capture::ResolveView(resolved, view->resource, desc.Buffer.FirstElement, desc.Buffer.NumElements,
+        desc.Buffer.StructureByteStride, desc.Format, desc.Buffer.Flags, "typed-srv");
+    const UINT64 size = resolved.end - resolved.begin;
+    terrain_pack_source_capture::Span span{};
+    if (!size || size > terrain_pack_source_capture::kCpuMaxBytes ||
+        !terrain_pack_source_capture::FindProjection(*ctx.resourceRegistry, resolved.resource.Get(),
+            view->projectionTitleVa, view->projectionToken, resolved.begin, size, span)) {
+        return S_FALSE;
+    }
+    const UINT64 title = span.baseAddress + (resolved.begin - span.nativeBaseOffset);
+    std::array<std::byte, terrain_pack_source_capture::kCpuMaxBytes> bytes;
+    if (!take(title, static_cast<size_t>(size), bytes.data())) return S_FALSE;
+
+    ScarlettResourceAddressRegistry::ResolvedEntry registration{};
+    if (!ctx.resourceRegistry->ResolveBufferRegistration(span.token, registration) ||
+        registration.native.Get() != resolved.resource.Get()) return S_FALSE;
+    bool hasLayout = false;
+    auto layout = GetWritableBufferRegistrationLayout(registration, &hasLayout);
+    if (hasLayout && !layout) return S_FALSE;
+    const bool addLayout = layout && std::find(list.recordedJoinedLayouts.begin(),
+        list.recordedJoinedLayouts.end(), layout) == list.recordedJoinedLayouts.end();
+    if (addLayout) {
+        try {
+            list.recordedJoinedLayouts.push_back(layout);
+        } catch (...) {
+            return E_OUTOFMEMORY;
+        }
+    }
+
+    // Capture the CPU version in this command list. A batch prologue could
+    // install a later version before an earlier Pack dispatch reads the buffer.
+    cmdlist_core_detail::FlushPendingBarriersIfAny(&list);
+    auto uploadCtx = ctx;
+    uploadCtx.writableBufferOwnership = &list.writableBufferOwnership;
+    const auto result = RecordExplicitCpuBufferUpload(uploadCtx, resolved.resource.Get(), span.token,
+        title, resolved.begin, std::span(bytes.data(), static_cast<size_t>(activeWords * sizeof(UINT))));
+    if (result != S_OK && addLayout) list.recordedJoinedLayouts.pop_back();
+    return result;
+}
 
 void TraceCullWriteScopes(const ScarlettCommandList& list, const uint8_t* sha,
     std::span<const ComputeBufferAliasWriter> writers) noexcept
@@ -260,6 +345,9 @@ bool TryRecordTranslatedComputeOptimized(
     // Own the entries for the full recording operation, including resource callbacks.
     const auto activePso = self->computeRecording.ActivePso();
     const auto activeRoot = self->computeRecording.ActiveRoot();
+    const bool packShader = !execIn.isIndirect && activePso && activePso->translatedPlan &&
+        terrain_pack_capture::IsShader(activePso->translatedPlan->sourceSha256.data());
+    const PendingPackWriteback pendingPack{packShader ? GetPackCpuWritebackHook() : nullptr};
     if (!activePso || activePso->pendingTranslation || !activePso->pipeline ||
         !activePso->translatedPlan || !activePso->translatedRoot ||
         !activeRoot || !activeRoot->root ||
@@ -270,8 +358,7 @@ bool TryRecordTranslatedComputeOptimized(
     ID3D12GraphicsCommandList* const desktop = self->desktop.Get();
     const pc_compat::ScarlettDescriptorBridge* const descriptors = self->descriptors.get();
     const auto& plan = *activePso->translatedPlan;
-    const auto packFrame = !execIn.isIndirect && self->activePassShared &&
-        terrain_pack_capture::IsShader(plan.sourceSha256.data()) ?
+    const auto packFrame = packShader && self->activePassShared ?
         self->activePassShared->NextCaptureFrame() : ScarlettCaptureFrame{};
     const auto packTarget = terrain_pack_capture::TargetFor(packFrame);
     if (packTarget) ScarlettGbufferCapture::BeginProducerPreRoll(packFrame);
@@ -369,6 +456,9 @@ bool TryRecordTranslatedComputeOptimized(
         ? prep->indexesGlobalHeap
         : pc_compat::translated_shader_cache::UsesDirectResourceHeap(plan.cs.featureMask);
     const UINT rawThreadsX = (!execIn.isIndirect && convertedThreadDims) ? execIn.groupsX : 0u;
+    const auto packWriteback = groupsY == 1u && groupsZ == 1u &&
+        plan.rawViewsBase == terrain_pack_capture::kRawBase && !plan.cs.HasHalfViews() ?
+        pendingPack.take : nullptr;
     // CPU completion observation is only telemetry. Traversal can consume a
     // prior GPU build in the same recording and can fault in mapped nodes.
     const bool bvhTraversalEnabled = self->bvhRaytracingActive;
@@ -1229,7 +1319,7 @@ bool TryRecordTranslatedComputeOptimized(
                 }
             }
             if (!isSampler) {
-                if (packTarget && titleSlot == 0u) {
+                if ((packTarget || packWriteback) && titleSlot == 0u) {
                     packTableLease = storedLeasePtr;
                     packTableIndex = heapIdx;
                     packTableBounds = resolvedCount;
@@ -2010,6 +2100,19 @@ bool TryRecordTranslatedComputeOptimized(
             state.lastUdCount = 0u;
         }
     } else {
+        // Pack's translated CB0[4] carries the actual SRV heap byte offset.
+        if (packWriteback && udCount == 8u && udDwords[5] != 0u && (udDwords[4] & 31u) == 0u &&
+            (udDwords[4] >> 5u) == packTableIndex) {
+            const UINT64 activeWords = (std::min)(UINT64{groupsX} * 64u, UINT64{udDwords[5]});
+            const HRESULT upload = RecordPackCpuWriteback(*self, tableRefreshCtx, packTableLease,
+                packTableIndex, activeWords, packWriteback);
+            if (packTarget) {
+                present_capture_detail::WriteCaptureEvent(ScarlettGbufferCapture::OutputDir(), packTarget,
+                    "terrain-pack-cpu-writeback list=%p recording=%llu op=%u recorded-present=%llu hr=0x%08lX",
+                    static_cast<void*>(desktop), self->recordingGeneration, self->recentOpTotal,
+                    packFrame.present, static_cast<DWORD>(upload));
+            }
+        }
         if (packTarget && descriptors && groupsY == 1u && groupsZ == 1u &&
             plan.rawViewsBase == terrain_pack_capture::kRawBase && !plan.cs.HasHalfViews()) {
             const terrain_pack_capture::DispatchContext capture{

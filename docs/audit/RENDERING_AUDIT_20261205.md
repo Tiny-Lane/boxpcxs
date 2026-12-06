@@ -545,7 +545,7 @@ larp 在明确的标题写入完成通知处抓取地址和字节并排序上传
 
 对 f84 原始二进制重新分组可见，GPU 的 488 个 slot0 字正好构成 122 条 `(X,1,1,0)`，其 Y、Z、第四字均与旧上传相同，12 处差异全部出现在 X。该样本在同一原生资源上读到了上一次间接记录的布局。实机线程的前五条原始 shader 已按容器哈希对齐为 ClearCulledMeshletOffsets、InitBatchCullDispatchArgs、Tree_BatchCull、Prop_BatchCull 和 Prop_BatchNoCull。新增探针将记录这些命令的候选写入区间以及 Pack slot0 刷新前的实际 GPU 所有权区间。 [Pack 输入快照](../../../vicebox/runner/build/p0-pack-source-native/capture/capture_f0084.txt#L537) · [所有权采样](../../d3d12_xs/translated/terrain_pack_source_capture.h)
 
-### 12-06 合入版实机与 Nsight 对照
+### 12-06 合入版实机与 CPU 写回
 
 `p0-larp-crosscheck` 使用 `6d65c24`、ViceBox `620394e` 对应 Shader Pack、相同存档和 131,072 槽，按 345 秒时限退出，无崩溃、设备移除或录制失败。共 212 个 3D 帧，749,425 次原生 Compute、552,306 次间接 Mesh。资源 OOM、Compute/Graphics/Indirect Skip 和压力回收均为零。完整池轨迹有 2,747,736 条事件，峰值占用 98,339 槽，最拥挤时仍有 24,998 个连续空槽。旧版同容量首条失败请求 164 槽，当时空闲 5,891、最大连续区间 158。新版经过旧版首个非零 OOM 样本的相近 Compute 和间接 Mesh 工作量，Raw 解码量少 6.29%，输入阶段和探针设置有差异。并发宽表复现回归和实机轨迹分别确认去重行为和本次运行的分配结果。 [新运行报告](../../../vicebox/runner/build/p0-larp-crosscheck/playtest_report.json) · [新池轨迹](../../../vicebox/runner/build/p0-larp-crosscheck/descriptor-pool-trace.bin) · [旧首错](../../../vicebox/runner/build/p0-srv-fixed/telemetry.txt.descriptors.txt)
 
@@ -555,9 +555,21 @@ larp 在明确的标题写入完成通知处抓取地址和字节并排序上传
 
 ViceBox 的两处 CLWB 探针已经编译，保留原写回路径。启用后记录同一线程的写回地址、字节长度、视图长度和快照摘要，BoxPCXS 的被采样 R32_UINT 消费记录带有同一 QPC 和线程字段。Python 验证器选取该线程在该地址最近的先行写回，核对完整视图摘要和写回覆盖。与 GPU 实读和前后深度的整帧关联仍须实机复测。 [写回探针](../../../vicebox/title_hooks/vicebox_pack_clwb.cpp) · [写回验证器](../../tools/verify_pack_writeback.py) · [合入模块回归](../../cache/p0-scene-20261206/pack-title-memory-integrated.log)
 
-Nsight Graphics 2026.4.1 已在 RTX 4070 Laptop GPU 上完成独立 256×144 D3D12 对照的单帧抓取与一次回放。捕获中保存的 36,864 个像素全为 RGBA (64,127,191,255)，回放退出为 0 并正常释放 11 个对象。Python 启动适配器也完成独立对照抓帧。游戏抓帧输出和临时目录位于 F 盘，启动仍由原实机资源守护负责。复测前 C 盘低于现有守护停机线，游戏的 Nsight 捕获和同帧图像/深度比对仍待执行。 [对照捕获](../../cache/p0-scene-20261206/nsight-d3d12-smoke/control.ngfx-capture) · [回放日志](../../cache/p0-scene-20261206/nsight-d3d12-smoke/replay.log) · [启动适配器](../../../boxpcxs-runner/diag/nsight_capture.py)
+外部抓帧试验在标题首次 3D Present 前停止。Nsight Graphics 2026.4.1 将 `OpenExistingHeapFromAddress1` 报为不兼容。同一 PID 的转储记录 `ngfx-capture-interception.dll+0x525BAD` 读取 `0x80` 时触发 `0xc0000005`。后续实机使用原生 Runner 与现有 GPU 回读。 [共享 backing 导入](../../d3d12_xs/scarlett_gpu_shared_memory.h#L285)
 
-清理 C 盘后的真实标题测试 `p0-nsight-title-pack-guard` 确认 Nsight 注入 Runner 的 `boxpcxs-host.exe`，两处 CLWB 钩子都安装成功。游戏 D3D12 初始化期间，Nsight 将 `ID3D12Device::OpenExistingHeapFromAddress1` 报为不兼容。用户保存的同一 PID minidump 的异常为 `0xc0000005`，指令位于 `ngfx-capture-interception.dll+0x525BAD`，读取地址 `0x80`。资源守护未触发，退出前 3D Present 为零，没有游戏捕获文件。依用户指示结束 Nsight 尝试。 [Runner 启动与 Nsight 报错](../../../vicebox/runner/build/p0-nsight-title-pack-guard/launcher_stdout.txt#L19) · [CLWB 钩子安装](../../../vicebox/runner/build/p0-nsight-title-pack-guard/capture/pack-clwb-events.jsonl) · [共享 backing 导入](../../d3d12_xs/scarlett_gpu_shared_memory.h#L285)
+### 12-07 Pack 漏更新的下游证据与修复候选
+
+重验旧 f84 的真实 GPU 回读和同步档案。Pack `0x822d9157c0/91/op5` 在 PresentX 9411 录制、9412 提交，token 18820。CPU slot0 的 488 个不同索引中，205 个匹配该批次 slot2 范围内的 Mesh 间接输入记录。Pack 的实际 GPU 输入只覆盖四个不同索引，205 个关联索引中有 202 个完全没有被本次 Pack 更新。已逐条保存索引、源 DWORD、目标偏移和录制及提交身份。Pack 转换 X 的公式对正数结果仍大于零。要定位缺失像素，还应将对应 slot1 元数据与 Mesh slot86 的实例上限、实际几何及深度变化闭合。 [逐索引证据](../../../vicebox/runner/build/p0-pack-source-native/pack-coverage-f0084.json) · [Python 重验](../../tools/analyze_pack_coverage.py)
+
+修复通过可选的 title hook 查询同线程不可变写回。原生 Pack 调度在确认 R32_UINT、CB0 表位置、活跃线程数及投影绑定后，才在同一列表按精确字节范围录制 Copy。XMem 代次或 CPU 字节发生变化时不采用该快照。命令录制与 GPU 退休之间保留 staging 和 backing 租约，未匹配到的操作沿用现有 UMA 路径。真实 GPU 回归使用同地址的两个独立版本，反向提交并重提，验证前序 GPU 写入、未覆盖字节、映射检查和精确的 CPU 写入记录。ViceBox 的标题清单启用该路径。 [Pack 录制](../../d3d12_xs/core/d3d12_xs_cmdlist_binding.cpp) · [精确上传实现](../../d3d12_xs/core/uma/uma_buffer_refresh.cpp) · [D3D12 回归](../../cache/p0-scene-20261206/pack-writeback-verified-repeat-d3d12.log)
+
+原生探针基线 `p0-native-pack-writeback` 成功安装两个 CLWB 探针，随后在 13 个场景 Present 后因可用物理内存降至 1.56 GiB 被守护停止。第一批目标帧尚未到达。该结果仅用于记录资源约束和原生启动状态。 [探针安装](../../../vicebox/runner/build/p0-native-pack-writeback/capture/pack-clwb-events.jsonl) · [资源停止信息](../../../vicebox/runner/build/p0-native-pack-writeback/host-resource-stop.json)
+
+旧第 100 帧的另一批次提供消费侧完整反例。Terrain op49、op52 都读到原始和原生 X=3，384 条 lane 的 slot86 实例上限全零，写出顶点和 PS 调用均为零。slot1 与 slot2 的原生读取地址分别反推为同一个 Pack 索引 1166 和 1169。已排序的 Pack 调度 372 条 lane 只读取索引 0、1，各 186 次，未更新这两个消费地址。整帧共识别出同一 Pack 范围内 26 条正 X、零实例上限、零顶点绘制，其中 11 条无截断。第 84 帧的 202 条漏更新来自另一批非这两个 Terrain shader 的绘制。 [第 100 帧 Pack 生产端](../../../vicebox/runner/build/p0-terrain-closure/capture/capture_f0100.txt#L1436) · [第 100 帧实际 Mesh 回读](../../../vicebox/runner/build/p0-terrain-closure/capture/capture_f0100.txt#L1598)
+
+修复候选 `p0-native-pack-writeback-fix` 实机读到了两处 CLWB 钩子提供的实际资料。第 48、65 帧共 13 份 CPU sidecar 均与先行写回的线程、地址、长度和哈希相符。第 48 帧确认 PresentX 8057，8 份 GPU 退休样本合计 3,004 个输入字全部与 CPU 快照一致。第 65 帧的预滚阶段已有 3 份退休样本合计 1,239 个输入字全部一致，未完成该帧 Present。全程 60 个 3D 帧，三类 Skip 与描述符 OOM 都为零。后续目标画面仍须实机闭环。 [CPU 写回核验](../../../vicebox/runner/build/p0-native-pack-writeback-fix/pack-title-writeback-48-65.jsonl) · [第 48 帧 GPU 对照](../../../vicebox/runner/build/p0-native-pack-writeback-fix/capture-verify-f0048.json) · [提交内存守护停止](../../../vicebox/runner/build/p0-native-pack-writeback-fix/host-resource-stop.json)
+
+延长复测 `p0-native-pack-writeback-extended` 正常跑满 245 秒、183 个 3D 帧。第 70、84、100、118 帧的 28 份 CPU sidecar 都匹配先行 CLWB，28 次精确复制全部成功，9,025 个 GPU 实读的输入字与 CPU 一致。描述符 OOM、三类 Skip、录制与 Close 失败均为零。新第 100 帧的 22 条已解析 slot86 的正 X 样本都有正实例上限并写出顶点，16 条产生 PS 调用。从同帧深度可见，右侧 ROI 仍未出现原生深度写入。该剩余缺口继续按静态 Mesh 批次追踪。 [运行报告](../../../vicebox/runner/build/p0-native-pack-writeback-extended/playtest_report.json) · [CLWB 对照](../../../vicebox/runner/build/p0-native-pack-writeback-extended/pack-title-writeback.jsonl) · [第 100 帧生产者与几何验收](../../../vicebox/runner/build/p0-native-pack-writeback-extended/capture-check-f0100.json)
 
 ## 旧报告整理
 

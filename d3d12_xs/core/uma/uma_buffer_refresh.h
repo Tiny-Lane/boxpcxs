@@ -221,6 +221,21 @@ struct UmaBufferRefreshStats {
     UINT64 nativeBaseOffset = 0ull,
     bool isProjectedBuffer = false) noexcept;
 
+// Records an unpredicated inline upload of a verified CPU publication into an
+// exact live title registration. titleAddress and nativeOffset both start at
+// the first byte of payload. The caller establishes the publication order,
+// flushes pending barriers, and retains the registration through submission.
+// With no computeRecording, the destination must be in COMMON. The copy
+// retains separate staging bytes for each recording and does not update the
+// ordinary refresh cache. S_FALSE leaves the command list unchanged.
+[[nodiscard]] HRESULT RecordExplicitCpuBufferUpload(
+    const UmaBufferRefreshContext& ctx,
+    ID3D12Resource* nativeBuffer,
+    UINT64 bindingToken,
+    UINT64 titleAddress,
+    UINT64 nativeOffset,
+    std::span<const std::byte> payload) noexcept;
+
 // Finds the binding for both nativeBuffer and titleVa. Refreshes requestedBytes
 // (or up to UmaBufferRefreshRootSrvCapBytes() when requestedBytes == 0) for
 // mappings used by root SRVs, index/vertex buffers and indirect args.

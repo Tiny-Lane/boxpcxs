@@ -11064,6 +11064,84 @@ static int TestProjectedUmaRefresh()
         !check(tracker.ClearWrittenRange(parent.Get(), nativeA + 16u, nativeA + 20u, totalBytes) &&
                    refreshA() && readProtectedWords(a[2], a[4]), "release the last word and upload the unchanged CPU zero")) return 1;
     std::puts("PASS: PHASE26 projected UMA uploads a released word even when the CPU page hash stays the same");
+
+    // Record two CPU publications of the same three bytes. Each must run
+    // after its own GPU copy and keep its own source bytes through replay.
+    ComPtr<ID3D12CommandAllocator> secondAllocator;
+    ComPtr<ID3D12GraphicsCommandList> secondList;
+    if (FAILED(TrackWritableBufferUses(*parent.Get())) ||
+        FAILED(device->CreateCommandAllocator(qd.Type, IID_PPV_ARGS(&secondAllocator))) ||
+        FAILED(device->CreateCommandList(0u, qd.Type, secondAllocator.Get(), nullptr, IID_PPV_ARGS(&secondList)))) {
+        return 2;
+    }
+    constexpr UINT64 exactOffset = 9u;
+    constexpr UINT64 gpuWordOffset = nativeA + 8u;
+    constexpr UINT64 exactNativeOffset = nativeA + exactOffset;
+    constexpr size_t exactBytes = 3u;
+    std::array<std::byte, exactBytes> firstPayload{std::byte{0x18}, std::byte{0x36}, std::byte{0x54}};
+    std::array<std::byte, exactBytes> secondPayload{std::byte{0x29}, std::byte{0x47}, std::byte{0x65}};
+    transfers.clear();
+    std::vector<ComPtr<ID3D12Resource>> secondTransfers;
+    std::vector<WritableBufferOwnershipChange> firstOwnership, secondOwnership;
+    refresh.writableBufferOwnership = &firstOwnership;
+    tracker.MarkWritten(parent.Get(), gpuWordOffset, gpuWordOffset + sizeof(UINT32));
+    if (!check(RecordExplicitCpuBufferUpload(refresh, parent.Get(), retiredToken,
+                    titleRetired + exactOffset, exactOffset, firstPayload) == S_FALSE &&
+               RecordExplicitCpuBufferUpload(refresh, parent.Get(), aliasA.Token(),
+                    titleA + exactOffset, nativeB + exactOffset, firstPayload) == S_FALSE &&
+               transfers.empty() && firstOwnership.empty(), "reject retired and mismatched explicit bindings")) return 1;
+
+    const auto recordExact = [&](const UmaBufferRefreshContext& ctx, std::span<const std::byte> bytes) {
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition = {parent.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                              D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
+        ctx.cmdList->ResourceBarrier(1u, &barrier);
+        ctx.cmdList->CopyBufferRegion(parent.Get(), gpuWordOffset, upload.Get(), 0u, sizeof(UINT32));
+        std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+        ctx.cmdList->ResourceBarrier(1u, &barrier);
+        if (RecordExplicitCpuBufferUpload(ctx, parent.Get(), aliasA.Token(),
+                titleA + exactOffset, exactNativeOffset, bytes) != S_OK) return false;
+        ctx.cmdList->CopyBufferRegion(readback.Get(), 0u, parent.Get(), 0u, totalBytes);
+        return SUCCEEDED(ctx.cmdList->Close());
+    };
+    auto secondCtx = refresh;
+    secondCtx.cmdList = secondList.Get();
+    secondCtx.transferResources = &secondTransfers;
+    secondCtx.writableBufferOwnership = &secondOwnership;
+    const auto isExactOwnership = [&](const auto& changes) {
+        return changes.size() == 1u && changes.front().native == parent.Get() &&
+            changes.front().range.begin == exactNativeOffset &&
+            changes.front().range.end == exactNativeOffset + exactBytes &&
+            changes.front().owner == WritableBufferOwner::CpuUpload;
+    };
+    if (!check(recordExact(refresh, firstPayload) && recordExact(secondCtx, secondPayload) &&
+               isExactOwnership(firstOwnership) && isExactOwnership(secondOwnership) &&
+               tracker.IsRangeWritten(parent.Get(), gpuWordOffset, sizeof(UINT32)),
+               "record exact inline copies and journal their ranges without changing recorder protection")) return 1;
+    firstPayload.fill(std::byte{0});
+    secondPayload.fill(std::byte{0});
+
+    const auto checkReplay = [&](ID3D12GraphicsCommandList* recording, UINT32 expected) {
+        ID3D12CommandList* const submitted = recording;
+        queue->ExecuteCommandLists(1u, &submitted);
+        ++fenceValue;
+        if (FAILED(queue->Signal(fence.Get(), fenceValue)) ||
+            FAILED(fence->SetEventOnCompletion(fenceValue, nullptr)) ||
+            FAILED(readback->Map(0u, &allBytes, &mapped)) || !mapped) return false;
+        const auto* words = static_cast<const UINT32*>(mapped);
+        const auto* outA = words + nativeA / sizeof(UINT32);
+        const bool match = words[0] == seed && words[nativeB / sizeof(UINT32)] == lastB &&
+            outA[0] == a[0] && outA[2] == expected && outA[4] == a[4];
+        if (!match) std::printf("  explicit CPU upload expected %08X, read %08X\n", expected, outA[2]);
+        readback->Unmap(0u, &noAccess);
+        return match;
+    };
+    if (!check(checkReplay(secondList.Get(), 0x654729FEu) &&
+               checkReplay(list.Get(), 0x543618FEu) &&
+               checkReplay(secondList.Get(), 0x654729FEu),
+               "reverse and replay explicit CPU copies without overwriting neighboring bytes")) return 1;
+    std::puts("PASS: PHASE26 exact CPU uploads preserve projection bounds, GPU order, and replay versions");
     return 0;
 }
 
