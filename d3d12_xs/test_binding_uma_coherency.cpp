@@ -12184,9 +12184,31 @@ static int TestPhase26MultiWriterAliases()
     // recording hit the aliased child range, with all generations unchanged.
     const ComputeBufferAliasWriter isolated[]{{parent.Get(), 0ull, sizeof(UINT32)},
                                                {sibling.Get(), 0ull, sizeof(UINT32)}};
-    if (FAILED(PrepareComputeUavCrossAliasCopies(list.get(), isolated, copies, &failure)) ||
+    for (unsigned repeat = 0u; repeat < 2u; ++repeat) {
+        if (FAILED(PrepareComputeUavCrossAliasCopies(list.get(), isolated, copies, &failure)) ||
+            !copies.empty() || failure.reason) {
+            std::puts("FAIL: PHASE26-MULTI writes outside the child span must have no alias copies");
+            return 1;
+        }
+    }
+    {
+        // A previously isolated window must be looked up again once a new
+        // registration makes its first DWORD visible through another backing.
+        auto newPeer = registry->Register(titleVa, sizeof(UINT32), child.Get());
+        const auto parentWrite = std::span(isolated).first(1u);
+        if (!newPeer.Valid() ||
+            FAILED(PrepareComputeUavCrossAliasCopies(list.get(), parentWrite, copies, &failure)) ||
+            std::none_of(copies.begin(), copies.end(), [&](const auto& copy) {
+                return copy.source == parent.Get() && copy.destination.Get() == child.Get() &&
+                    copy.srcOffset == 0ull && copy.dstOffset == 0ull && copy.bytes == sizeof(UINT32);
+            })) {
+            std::puts("FAIL: PHASE26-MULTI a new peer must invalidate the isolated window");
+            return 1;
+        }
+    }
+    if (FAILED(PrepareComputeUavCrossAliasCopies(list.get(), std::span(isolated).first(1u), copies, &failure)) ||
         !copies.empty() || failure.reason) {
-        std::puts("FAIL: PHASE26-MULTI writes outside the child span must have no alias copies");
+        std::puts("FAIL: PHASE26-MULTI removing the new peer must restore the isolated window");
         return 1;
     }
     if (PrepareComputeUavCrossAliasCopies(list.get(), ambiguous, copies, &failure) != DXGI_ERROR_UNSUPPORTED ||
