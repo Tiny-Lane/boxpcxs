@@ -6,18 +6,18 @@
 
 | 编号 | 当前状态 |
 | --- | --- |
-| ARCH-01 · P0 | 可写布局求解器按实测四窗得出 `0x1350000`。组规划从注册 token 自动发现物理相连的已物化和惰性缓冲区，并关联同代映射租约。全冷家族已通过合并上传、并发首次物化和整组原子发布的 GPU 回归。Root、IA、Copy 及资源指针 SRV/UAV 使用投影后的偏移。游戏正式创建入口仍需启用家族分配，并补齐动态共享、已有 GPU 写入迁移、间接访问、Compute 回读及跨 remap 和 fence 的生命周期。置入式纹理 Copy 的混合所有权和 GPU 源错位重排仍开放。 [投影契约](../../D3D12_INTEGRATION.md#buffer-projections) · [实际物理窗口](../RENDERING_AUDIT_20261205.md#12-06-分段映射与共享布局实测) |
-| ARCH-02 · P0 | Alias 快照按写入覆盖范围查找，并在活跃映射批次转入锁内快照。XMem 区段快检、只读 SRV 物理缓存和静态原位导入均校验稳定映射代次。直接映射租约可在原生提交时校验并保留 Section 到 Fence，且支持向 Remap 前仍存活的 PFN 回写。标题创建和录制路径仍需从实际绑定传入租约，精确 Compute 回读也需在完成时接入旧物理写入。 [批次回归](../RENDERING_AUDIT_20261205.md#12-06-映射批次与描述符步长) · [提交契约](../../D3D12_INTEGRATION.md#buffer-projections) |
+| ARCH-01 · P0 | 可写布局求解器按实测四窗得出 `0x1350000`。组规划从注册 token 自动发现物理相连的已物化和惰性缓冲区。全冷家族已通过合并上传、并发首次物化和整组原子发布的 GPU 回归。Root、IA、Copy、资源指针 SRV/UAV，以及 ExecuteIndirect 参数和计数使用投影偏移。游戏正式创建入口仍需启用家族分配，并补齐动态加入、已有 GPU 写入迁移和版本切换。置入式纹理 Copy 的混合所有权和 GPU 源错位重排仍开放。 [投影契约](../../D3D12_INTEGRATION.md#buffer-projections) · [实际物理窗口](../RENDERING_AUDIT_20261205.md#12-06-分段映射与共享布局实测) |
+| ARCH-02 · P0 | Alias 快照按写入覆盖范围查找，并在活跃映射批次转入锁内快照。直接映射租约可在原生提交时校验并保留 Section 到 Fence。已验证有界 Compute 差分向 Remap 前仍存活的 PFN 回写，退休 PFN 会拒绝整批写入。仍需覆盖 live direct-bindless 发布、映射忙的队列重试及向独立 sibling backing 的物理通知。 [批次回归](../RENDERING_AUDIT_20261205.md#12-06-映射批次与描述符步长) · [提交契约](../../D3D12_INTEGRATION.md#buffer-projections) |
 | ARCH-09 · P1 | `6b2078a` 的系统暂存与 Non-local 增长在加载阶段对齐。晚段增长中 UMA L1 是已计账最大的 GPU 分项。仍需进程分配栈归因 Private Commit，并核对逐分配的适配器驻留和各暂存池份额。 [内存归因](../MEMORY_ATTRIBUTION_6B2078A_20261206.md) |
 
 ## 描述符、Shader 与 PSO
 
 | 编号 | 当前状态 |
 | --- | --- |
-| ARCH-03 · P1 | `baee39c` 修复 WriteWatch 重置与发布竞态。标准 shader-visible 描述符堆的合成镜像现启用 Win32 WriteWatch，实际设备入口回归覆盖 API 写入、重置和原始内存写入，旧 DLL 可复现漏跟踪。`c519232` 实机的 25,455 次提交累计镜像 13.03 秒，游戏主堆的分配来源及优化后的耗时仍待核验。 [镜像分配和发布](../../ARCHITECTURE.md#descriptors-compute-and-graphics) |
+| ARCH-03 · P1 | `baee39c` 修复 WriteWatch 重置与发布竞态。`e5555f5` 让待升级占位与发布该占位的令牌绑定，防止直接复制新令牌时沿用旧占位。`6e642a3` 保留直接和惰性 shadow UAV 的实际 counter、普通槽和独立 RAW backing。原生 GPU 回读覆盖 WriteWatch 与后备扫描。`c519232` 实机的 25,455 次提交累计镜像 13.03 秒，游戏主堆分配来源及修复后的耗时仍待核验。 [镜像替换 GPU](../../../cache/integrated-worktrees/descriptor-6e642a3/mirror-deferred-replacement.log) · [shadow UAV GPU](../../../cache/integrated-worktrees/descriptor-6e642a3/shadow-uav-gpu.log) |
 | ARCH-07 · P1 | ViceBox `620394e` 为有界 Compute 表证明 raw UAV 的 DWORD 访问范围。BoxPCXS `8dbf660` 在该证明排除末尾部分 DWORD 时，让对齐的 raw twin 与主 UAV 共享原生 backing。GPU 回归验证 typed 尾半字及 raw 原子和写入。Eager SRV 和 UAV 记录现在按原始步长去重，发布回读覆盖结构化与 RAW 视图的两种写入顺序。非 16 字节对齐起点及尾部可能被消费的视图仍走 shadow。 [发布回归](../RENDERING_AUDIT_20261205.md#12-06-映射批次与描述符步长) |
 | ARCH-08 · P2 | 录制线程仍可等待首次 PSO 需求。已有严格预热验证，在线调度成本待匹配场景实测。 |
-| ARCH-10 · P2 | Wave 转译能力仍需按 adapter 和对应 pack 验证，包括当前 195 条已知 GS 缺口和 71 条由配对覆盖的 Mesh 超限。 |
+| ARCH-10 · P2 | Wave 转译仍需按适配器和对应 pack 验证。ViceBox 工作树 `8c31fdc` 的 Wave64 拆分 DPP16 新用例和 paired Wave64 GPU 回读通过。全量 384 通过、1 失败、4 跳过。WARP 的 permlane 动态读取在 lane 2 返回第 5 lane 数据，预期第 13 lane，`620394e` 基线同点复现。该提交等待全量门槛通过。195 条已知 GS 缺口和 71 条由配对覆盖的 Mesh 超限仍需核验。 [模块全量](../../../cache/integrated-worktrees/shader-8c31fdc/victory-shader.log) · [旧基线复现](../../../cache/integrated-worktrees/shader-8c31fdc/baseline-permlane.log) |
 
 ## 提交与同步
 
@@ -56,9 +56,11 @@ XMem 已支持为直接映射的已提交物理区间保留 Section，并在同�
 
 新增 Direct GPU 时间戳和写后快照的联合回归。旧布局会在命令与快照入队前整批拒绝。通过后，真实读回的字节可写入 Remap 前仍存活的 PFN，替换页保持原值。XMem 散页回归同时验证了跨页写入，以及末段 PFN 已释放时首段也不写。XMem、D3D12 全量回归与两套 GDKX 261000 ABI 校验通过。 [GPU 回归](../../../cache/leased-writeback-20261206-113203/layout-gpu.log) · [全量验证](../../../cache/leased-writeback-20261206-113203/build-and-tests.log) · [内存 ABI](../../../cache/leased-writeback-20261206-113203/memory-sdk-abi.log)
 
-Live direct-bindless 堆仍须把实际描述符发布与提交租约快照置于同一同步边界。普通视图有按原生资源的反查索引，直接和惰性 shadow UAV 分支会发布 counter，却没有保留对应的统一视图记录。录制只保活原生堆时，逻辑堆登记也可能先析构。接入应由实际绑定堆的稀疏记录覆盖主槽、RAW twin、shadow 同步源和 counter，并保留至提交 Fence。带租约的提交还需在映射忙时保持 FIFO 和录制状态，避免把暂时的 `ERROR_BUSY` 当作永久队列失败。 [视图索引](../../../d3d12_xs/descriptors/descriptor_mirror_stores.cpp) · [Direct shadow 发布](../../../d3d12_xs/descriptors/descriptor_shadow_pool.cpp) · [惰性 shadow 发布](../../../d3d12_xs/descriptors/descriptor_materialization.cpp)
+Live direct-bindless 堆仍须把实际描述符发布与提交租约快照置于同一同步边界。普通视图和 shadow UAV 的 counter 已纳入原生资源反查。录制需同时保留逻辑堆登记，并从实际绑定堆的稀疏记录收集主槽、RAW twin、shadow 同步源和 counter，保留至提交 Fence。带租约的提交还需在映射忙时保持 FIFO 和录制状态，避免把暂时的 `ERROR_BUSY` 当作永久队列失败。 [视图索引](../../../d3d12_xs/descriptors/descriptor_mirror_stores.cpp) · [shadow 发布](../../../d3d12_xs/descriptors/descriptor_shadow_pool.cpp)
 
 队列已从实际保留的原生资源、封存录制段、有界描述符及其 counter、已准备的 UMA 上传收集原始布局租约。追加到已退休时间戳批次的 CPU 回调仍保留租约。家族标签验证原始登记，拒绝在同一 Backing 上后加的登记。一次回读的多个差分区间共用 XMem 物理锁，后段 PFN 已释放时首段仍保持原值。D3D12、XMem 全量、两个真实 GPU 定向及 GDKX 两套 ABI 校验均通过。 [全量回归](../../../cache/physical-publication-runs-20261206-115037/build-and-tests.log) · [GPU 提交及回读](../../../cache/physical-publication-runs-20261206-115037/layout-gpu.log) · [冷启动家族 GPU](../../../cache/physical-publication-runs-20261206-115037/cold-family-gpu.log)
+
+`270f4df` 的 ExecuteIndirect 实测覆盖带原生偏移的参数与 count、COM 首触、同基址长短登记和相邻窗口保护。组合提交 `e2f64d1` 的真实队列回归验证了自动查找录制租约及过期批次的入队拒绝。有界 Compute 回读在 Remap 后更新旧散页 PFN，保留新映射及未变更 CPU 字节。退休 PFN 情形下整条差分未写入，发布 Fence 没有推进。D3D12、XMem 全量回归及 GDKX 261000 两套 ABI 均通过。动态家族加入仍待生产实现。 [Indirect GPU](../../../cache/integrated-indirect-20261206-120034/indirect-gpu.log) · [自动租约](../../../cache/integrated-worktrees/oracle-readback-20261206-120238/oracle-queue.log) · [旧 PFN 回写](../../../cache/integrated-worktrees/oracle-readback-20261206-120238/leased-compute-readback.log) · [退休 PFN](../../../cache/integrated-worktrees/oracle-readback-20261206-120238/leased-compute-retired.log)
 
 定向回归覆盖同一资源上的多个投影、投影尾部、Root 缓存跨注册表复用、GPU-only IA、SRV/UAV 发布及 GPU 回读、原生偏移不同的即时和提交前 UMA 上传、失效 token 和 GPU 已写数据保留。D3D12 与内存 ABI 对照 GDKX 261000 通过。Phase 14 复现发现额外的热页在首次写入前已有故障冷却状态，夹具现使用没有旧故障记录的连续 16 页。Phase 26 的原生缓冲区夹具也显式隔离了已回收对象地址上的写入记录。保留原有断言后，D3D12 全套构建与测试通过。 [D3D12 测试](../../../d3d12_xs/test_binding_uma_coherency.cpp)
 
