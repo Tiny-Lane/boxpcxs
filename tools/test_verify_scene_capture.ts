@@ -90,3 +90,24 @@ test('a unique unconfirmed PresentX preserves the real Mesh selection and fails 
     rmdirSync(folder);
   }
 });
+
+test('Pack lists submitted after the confirmed Present cannot satisfy or invalidate its producer checks', () => {
+  const folder = mkdtempSync(join(tmpdir(), 'scene-capture-verifier-'));
+  const sidecar = join(folder, 'capture_f0095.txt');
+  try {
+    writeFileSync(sidecar, [
+      'present present=9289 confirmed-present=9289 confirmed-scene=95 hr=0 queue=8000 tokens=18575/18576',
+      'terrain-pack-gpu list=1234 recording=56 op=12 state=retired submitted-present=9290 token=18577',
+      'terrain-pack-gpu list=1235 recording=56 op=12 state=retired submitted-present=9289 token=18575',
+      'terrain-pack-gpu list=1236 recording=56 op=12 state=retired submitted-present=9290 token=18576',
+    ].join('\n'));
+    const result = verify(folder, 95, [[610, 450]], 2);
+    equal(result.passed, false);
+    ok(!result.issues.some(issue => issue.includes('0x1234/56/12')));
+    ok(result.issues.some(issue => issue.includes('0x1235/56/12')));
+    ok(result.issues.some(issue => issue.includes('0x1236/56/12')));
+  } finally {
+    unlinkSync(sidecar);
+    rmdirSync(folder);
+  }
+});

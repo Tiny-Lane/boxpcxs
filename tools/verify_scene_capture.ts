@@ -118,9 +118,16 @@ function hit(point: Point, raster: Fields): boolean {
     x >= scissor[0] && x < scissor[2] && y >= scissor[1] && y < scissor[3];
 }
 
-function readProducers(directory: string, events: Event[], archive: ArchiveEntry[], issues: string[]): Producer[] {
+function readProducers(directory: string, events: Event[], archive: ArchiveEntry[], issues: string[],
+  confirmedPresent?: bigint, confirmedToken?: bigint): Producer[] {
   const producers: Producer[] = [];
   for (const { fields } of events.filter(event => event.name === 'terrain-pack-gpu' && event.fields.state === 'retired')) {
+    const submitPresent = integer(fields['submitted-present']);
+    const submitToken = integer(fields.token);
+    // A recorded list can retire or replay after this frame's archive is sealed.
+    // Only a later Present and a later submit token together exclude it.
+    if (confirmedPresent !== undefined && confirmedToken !== undefined && submitPresent !== undefined &&
+        submitToken !== undefined && submitPresent > confirmedPresent && submitToken > confirmedToken) continue;
     const identity = candidateIdentity(fields);
     const captured = integer(fields.captured);
     const numberOfBytes = integer(fields.bytes);
@@ -502,7 +509,11 @@ export function verify(directory: string, frame: number, points: Point[], minCan
     }
   }
 
-  const producers = readProducers(directory, events, archive, issues);
+  const titleToken = integer(frameToken?.[0]);
+  const nativeToken = integer(frameToken?.[1]);
+  const lastToken = titleToken !== undefined && nativeToken !== undefined
+    ? (titleToken > nativeToken ? titleToken : nativeToken) : undefined;
+  const producers = readProducers(directory, events, archive, issues, integer(presentID), lastToken);
   // A timeout after native retirement can leave useful candidate records
   // without the confirmed Present artifact required for acceptance.
   const candidatePresents = [...new Set(events.filter(event =>
