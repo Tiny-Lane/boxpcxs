@@ -2100,14 +2100,14 @@ bool TestDirectPhysicalLayoutLease(HMODULE xmem, const XMemExports& api) {
     decltype(&XMemCompatTryGetStableMappingGeneration) getGeneration = nullptr;
     decltype(&XMemCompatAcquireDirectPhysicalLayoutLease) acquire = nullptr;
     decltype(&XMemCompatWithPhysicalLayoutLeases) submit = nullptr;
-    decltype(&XMemCompatWriteLeasedPhysicalRange) write = nullptr;
+    decltype(&XMemCompatWriteLeasedPhysicalRangeRuns) write = nullptr;
     decltype(&XMemCompatReleasePhysicalLayoutLease) release = nullptr;
     decltype(&XMemCompatQueryMemoryAccounting) accounting = nullptr;
     UpdateGpuPageMappingsFn update = nullptr;
     CHECK(ResolveSymbol(xmem, "XMemCompatTryGetStableMappingGeneration", getGeneration) &&
           ResolveSymbol(xmem, "XMemCompatAcquireDirectPhysicalLayoutLease", acquire) &&
           ResolveSymbol(xmem, "XMemCompatWithPhysicalLayoutLeases", submit) &&
-          ResolveSymbol(xmem, "XMemCompatWriteLeasedPhysicalRange", write) &&
+          ResolveSymbol(xmem, "XMemCompatWriteLeasedPhysicalRangeRuns", write) &&
           ResolveSymbol(xmem, "XMemCompatReleasePhysicalLayoutLease", release) &&
           ResolveSymbol(xmem, "XMemCompatQueryMemoryAccounting", accounting) &&
           ResolveSymbol(xmem, "XMemCompatUpdateGpuPageMappingsV2", update),
@@ -2219,13 +2219,15 @@ bool TestDirectPhysicalLayoutLease(HMODULE xmem, const XMemExports& api) {
     CHECK(admitted == S_OK && remapSucceeded && enqueue(current) == HRESULT_FROM_WIN32(ERROR_RETRY),
           "Direct remap crossed the submission admission boundary");
     constexpr SIZE_T kCrossingOffset = kPage64KiB - 16u - 4u;
-    constexpr uint8_t kCompletedGpuBytes[]{0xA9u, 0xBAu, 0xCBu, 0xDCu, 0xEDu, 0xFEu, 0x21u, 0x32u};
+    const uint8_t kCompletedGpuBytes[]{0xA9u, 0xBAu, 0xCBu, 0xDCu, 0xEDu, 0xFEu, 0x21u, 0x32u};
+    const XMemCompatLeasedPhysicalWriteRun mixedRuns[]{
+        {0u, kCompletedGpuBytes, sizeof(kCompletedGpuBytes)}, {12u, kCompletedGpuBytes, 4u}};
     std::memset(writer + kPage64KiB - 4u, 0x17, 4u);
     peer[4] = 0xE3u;
-    CHECK(write(current.get(), windows[0].startTitleVa, kCrossingOffset,
-                kCompletedGpuBytes, sizeof(kCompletedGpuBytes)) == S_OK &&
+    CHECK(write(current.get(), windows[0].startTitleVa, kCrossingOffset, 16u, mixedRuns, 2u) == S_OK &&
           std::memcmp(writer + kPage64KiB - 4u, "\x17\x17\x17\x17", 4u) == 0 &&
-          std::memcmp(peer, kCompletedGpuBytes + 4u, 4u) == 0 && peer[4] == 0xE3u,
+          std::memcmp(peer, kCompletedGpuBytes + 4u, 4u) == 0 && peer[4] == 0xE3u &&
+          std::memcmp(peer + 8u, kCompletedGpuBytes, 4u) == 0,
           "Cross-page publication after remap must update the captured Section and peer only");
     current.reset();
     CHECK(api.XMemMapPhysicalPages(writer, 1u, primary) == writer &&
@@ -2237,9 +2239,11 @@ bool TestDirectPhysicalLayoutLease(HMODULE xmem, const XMemExports& api) {
     CHECK(api.XMemFreePhysicalPages(1u, primary + 2u) &&
           enqueue(current) == HRESULT_FROM_WIN32(ERROR_RETRY) && callbacks == 2u,
           "Retired PFN remained admissible through its old OS mapping");
-    constexpr uint8_t kRetiredGpuBytes[sizeof(kCompletedGpuBytes)]{};
-    CHECK(write(current.get(), windows[0].startTitleVa, kCrossingOffset,
-                kRetiredGpuBytes, sizeof(kRetiredGpuBytes)) == HRESULT_FROM_WIN32(ERROR_RETRY) &&
+    const uint8_t kRetiredGpuBytes[4]{};
+    const XMemCompatLeasedPhysicalWriteRun retiredRuns[]{
+        {0u, kRetiredGpuBytes, sizeof(kRetiredGpuBytes)}, {12u, kRetiredGpuBytes, sizeof(kRetiredGpuBytes)}};
+    CHECK(write(current.get(), windows[0].startTitleVa, kCrossingOffset, 16u, retiredRuns, 2u) ==
+              HRESULT_FROM_WIN32(ERROR_RETRY) &&
           std::memcmp(writer + kPage64KiB - 4u, kCompletedGpuBytes, 4u) == 0,
           "Retirement of the last PFN must reject the upload before writing the first");
     CHECK(api.XMemMapPhysicalPages(writer, 3u, nullptr) == writer &&

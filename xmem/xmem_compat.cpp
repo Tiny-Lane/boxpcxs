@@ -1524,37 +1524,53 @@ HRESULT WINAPI XMemCompatWithPhysicalLayoutLeases(
     return operation(context);
 }
 
-HRESULT WINAPI XMemCompatWriteLeasedPhysicalRange(
+HRESULT WINAPI XMemCompatWriteLeasedPhysicalRangeRuns(
     const XMemCompatPhysicalLayoutLease* lease, UINT64 windowTitleVa,
-    SIZE_T byteOffset, const void* src, SIZE_T bytes) try {
-    if (!lease || !src || !bytes || bytes > UINTPTR_MAX - reinterpret_cast<UINT_PTR>(src)) return E_INVALIDARG;
+    SIZE_T windowOffset, SIZE_T spanBytes, const XMemCompatLeasedPhysicalWriteRun* runs, SIZE_T runCount) try {
+    if (!lease || !spanBytes || !runs || !runCount) return E_INVALIDARG;
     const auto window = std::find_if(lease->windows.begin(), lease->windows.end(), [&](const auto& w) {
-        return w.titleVa == windowTitleVa && byteOffset <= w.bytes && bytes <= w.bytes - byteOffset;
+        return w.titleVa == windowTitleVa && windowOffset <= w.bytes && spanBytes <= w.bytes - windowOffset;
     });
     if (window == lease->windows.end()) return E_INVALIDARG;
+    SIZE_T previousEnd = 0u;
+    for (SIZE_T i = 0u; i < runCount; ++i) {
+        const auto& run = runs[i];
+        if (!run.src || !run.bytes || run.offsetInRange < previousEnd || run.offsetInRange >= spanBytes ||
+            run.bytes > spanBytes - run.offsetInRange || run.bytes > UINTPTR_MAX - reinterpret_cast<UINT_PTR>(run.src)) {
+            return E_INVALIDARG;
+        }
+        previousEnd = run.offsetInRange + run.bytes;
+    }
 
     struct Write {
         const XMemCompatPhysicalLayoutLease::Span* captured;
         uint8_t* destination;
+        const uint8_t* source;
         UINT64 sectionOffset;
         SIZE_T bytes;
     };
     std::vector<Write> writes;
-    const UINT64 start = windowTitleVa + byteOffset;
-    const UINT64 end = start + bytes;
-    const auto first = lease->spans.begin() + window->firstSpan;
-    const auto last = first + window->spanCount;
-    auto it = std::upper_bound(first, last, start,
-        [](UINT64 va, const auto& span) { return va < span.titleVa + span.bytes; });
-    for (; it != last && it->titleVa < end; ++it) {
-        const UINT64 lo = (std::max)(start, it->titleVa);
-        const UINT64 hi = (std::min)(end, it->titleVa + it->bytes);
-        const UINT64 destination = it->sectionOffset + (lo - it->titleVa);
-        // Independently owned section views stay valid across title remaps.
-        // Prepare the views before taking the physical lock or writing data.
-        auto* base = it->section->EnsurePersistentView();
-        if (!base) return E_OUTOFMEMORY;
-        writes.push_back({&*it, base + destination, destination, hi - lo});
+    writes.reserve(runCount);
+    const UINT64 rangeVa = windowTitleVa + windowOffset;
+    const auto firstSpan = lease->spans.begin() + window->firstSpan;
+    const auto lastSpan = firstSpan + window->spanCount;
+    for (SIZE_T i = 0u; i < runCount; ++i) {
+        const auto& run = runs[i];
+        const UINT64 start = rangeVa + run.offsetInRange;
+        const UINT64 end = start + run.bytes;
+        auto it = std::upper_bound(firstSpan, lastSpan, start,
+            [](UINT64 va, const auto& span) { return va < span.titleVa + span.bytes; });
+        for (; it != lastSpan && it->titleVa < end; ++it) {
+            const UINT64 lo = (std::max)(start, it->titleVa);
+            const UINT64 hi = (std::min)(end, it->titleVa + it->bytes);
+            const UINT64 destination = it->sectionOffset + (lo - it->titleVa);
+            // Independently owned section views stay valid across title remaps.
+            // Prepare the views before taking the physical lock or writing data.
+            auto* base = it->section->EnsurePersistentView();
+            if (!base) return E_OUTOFMEMORY;
+            const auto* source = static_cast<const uint8_t*>(run.src) + (lo - start);
+            writes.push_back({&*it, base + destination, source, destination, hi - lo});
+        }
     }
 
     auto& state = State();
@@ -1568,11 +1584,9 @@ HRESULT WINAPI XMemCompatWriteLeasedPhysicalRange(
             return HRESULT_FROM_WIN32(ERROR_RETRY);
         }
     }
-    const auto* source = static_cast<const uint8_t*>(src);
     for (const auto& write : writes) {
-        if (!CopyMappedBytesGuarded(reinterpret_cast<UINT64>(write.destination), source, write.bytes))
+        if (!CopyMappedBytesGuarded(reinterpret_cast<UINT64>(write.destination), write.source, write.bytes))
             return HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
-        source += write.bytes;
     }
     return S_OK;
 } catch (...) {
