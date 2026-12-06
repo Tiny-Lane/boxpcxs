@@ -5,6 +5,7 @@
 #include "memory/scarlett_texture_readback.h"
 #include "memory/scarlett_writable_buffer_initialization.h"
 #include "memory/scarlett_writable_buffer_publication.h"
+#include "memory/scarlett_writable_buffer_tiles.h"
 #include "memory/scarlett_writable_buffer_use.h"
 #include "../common/scarlett_page_mapping_abi.h"
 
@@ -21,6 +22,7 @@
 #include <memory>
 #include <numeric>
 #include <span>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -1293,13 +1295,19 @@ bool RunDirectHeapQueueOracle(FamilyFixture& fixture, const char* compilerPath, 
 }
 
 bool CreateCounterPipeline(ID3D12Device& device, ComPtr<ID3D12RootSignature>& root,
-    ComPtr<ID3D12PipelineState>& pipeline)
+    ComPtr<ID3D12PipelineState>& pipeline, bool typed = false)
 {
-    constexpr char shader[] =
+    constexpr char rawShader[] =
         "RWByteAddressBuffer counters : register(u0);"
         "[numthreads(1,1,1)] void main(uint3 id : SV_DispatchThreadID) {"
         "  uint prior; counters.InterlockedAdd(id.x * 4u, 1u, prior);"
         "}";
+    constexpr char typedShader[] =
+        "RWBuffer<uint> counters : register(u0);"
+        "[numthreads(1,1,1)] void main(uint3 id : SV_DispatchThreadID) {"
+        "  uint prior; InterlockedAdd(counters[id.x], 1u, prior);"
+        "}";
+    const std::string_view shader = typed ? typedShader : rawShader;
     static const HMODULE compiler = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     static const HMODULE runtime = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     const auto compile = compiler ? std::bit_cast<decltype(&D3DCompile)>(GetProcAddress(compiler, "D3DCompile")) : nullptr;
@@ -1307,11 +1315,17 @@ bool CreateCounterPipeline(ID3D12Device& device, ComPtr<ID3D12RootSignature>& ro
         GetProcAddress(runtime, "D3D12SerializeRootSignature")) : nullptr;
     CHECK(compile && serialize);
     ComPtr<ID3DBlob> bytecode, serialized;
-    CHECK(SUCCEEDED(compile(shader, sizeof(shader) - 1u, "writable_alias_gpu.cs", nullptr, nullptr, "main", "cs_5_0",
+    CHECK(SUCCEEDED(compile(shader.data(), shader.size(), "writable_alias_gpu.cs", nullptr, nullptr, "main", "cs_5_0",
         0u, 0u, bytecode.GetAddressOf(), nullptr)));
     D3D12_ROOT_PARAMETER parameter{};
-    parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
-    parameter.Descriptor = {0u, 0u};
+    const D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1u, 0u, 0u, 0u};
+    if (typed) {
+        parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        parameter.DescriptorTable = {1u, &range};
+    } else {
+        parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+        parameter.Descriptor = {0u, 0u};
+    }
     parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     const D3D12_ROOT_SIGNATURE_DESC rootDesc{1u, &parameter, 0u, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
     CHECK(SUCCEEDED(serialize(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, serialized.GetAddressOf(), nullptr)) &&
@@ -1321,6 +1335,140 @@ bool CreateCounterPipeline(ID3D12Device& device, ComPtr<ID3D12RootSignature>& ro
     pipelineDesc.pRootSignature = root.Get();
     pipelineDesc.CS = {bytecode->GetBufferPointer(), bytecode->GetBufferSize()};
     return SUCCEEDED(device.CreateComputePipelineState(&pipelineDesc, IID_PPV_ARGS(pipeline.GetAddressOf())));
+}
+
+bool RunReservedBufferAliasOracle(ID3D12Device& device)
+{
+    // Two windows see the same physical tiles in opposite orders. A single
+    // affine projection cannot satisfy both windows.
+    PhysicalFixture physical;
+    constexpr std::array<size_t, 2u> forward{0u, 1u}, reverse{1u, 0u};
+    constexpr UINT64 windowBytes = 2ull * kPage;
+    CHECK(physical.Load() && physical.AllocatePages(forward.size()) &&
+          physical.OpenWindow(kLeft, forward) && physical.OpenWindow(kBridge, reverse));
+    const auto module = GetModuleHandleW(L"xmem.dll");
+    const auto queryLayout = std::bit_cast<decltype(&XMemCompatQueryPhysicalLayoutBatch)>(
+        GetProcAddress(module, "XMemCompatQueryPhysicalLayoutBatch"));
+    const std::array queries{XMemCompatPhysicalAliasQuery{physical.Va(kLeft), windowBytes},
+        XMemCompatPhysicalAliasQuery{physical.Va(kBridge), windowBytes}};
+    std::array<XMemCompatPhysicalLayoutSpan, 4u> spans{};
+    std::array<XMemCompatPhysicalAliasSlice, 2u> slices{};
+    UINT32 spanCount = 0u;
+    UINT64 generation = 0ull;
+    CHECK(queryLayout && queryLayout(queries.data(), static_cast<UINT32>(queries.size()), spans.data(),
+        static_cast<UINT32>(spans.size()), slices.data(), &spanCount, &generation) && generation);
+    const std::array windows{
+        WritableBufferAliasWindow{windowBytes, std::span(spans).subspan(slices[0].firstSpan, slices[0].spanCount)},
+        WritableBufferAliasWindow{windowBytes, std::span(spans).subspan(slices[1].firstSpan, slices[1].spanCount)},
+    };
+    std::array<UINT64, 2u> affineOrigins{};
+    UINT64 affineBytes = 0ull;
+    WritableBufferTileLayout layout;
+    const std::vector<UINT> expectedTiles{0u, 1u, 1u, 0u};
+    CHECK(SolveWritableBufferAliasLayout(windows, affineOrigins, affineBytes) == DXGI_ERROR_UNSUPPORTED &&
+          BuildWritableBufferTileLayout(windows, layout) == S_OK && layout.heapTileOffsets == expectedTiles &&
+          layout.uniqueTileCount == 2u && layout.nativeOrigins[0] == 0u && layout.nativeOrigins[1] == windowBytes);
+    const UINT64 virtualBytes = layout.heapTileOffsets.size() * kPage;
+    const UINT64 physicalBytes = layout.uniqueTileCount * kPage;
+    constexpr UINT64 wordOffset = 0x120ull;
+    const auto desc = BufferDesc(virtualBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    const D3D12_HEAP_DESC heapDesc{physicalBytes, Heap(D3D12_HEAP_TYPE_DEFAULT), 0ull,
+        D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS};
+    ComPtr<ID3D12Resource> buffer, upload, readback;
+    ComPtr<ID3D12Heap> heap;
+    CHECK(SUCCEEDED(device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+        IID_PPV_ARGS(buffer.GetAddressOf()))) &&
+        SUCCEEDED(device.CreateHeap(&heapDesc, IID_PPV_ARGS(heap.GetAddressOf()))));
+    UINT tiles = 0u;
+    device.GetResourceTiling(buffer.Get(), &tiles, nullptr, nullptr, nullptr, 0u, nullptr);
+    CHECK(tiles == layout.heapTileOffsets.size());
+
+    std::vector<std::byte> initial(physicalBytes, std::byte{0x55});
+    std::fill_n(initial.data(), kPage, std::byte{0x27});
+    CHECK(MakeUpload(device, initial, upload) &&
+          SUCCEEDED(CreateBuffer(device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
+              BufferDesc(virtualBytes), readback)));
+    Queue producer, reader;
+    CHECK(producer.Initialize(device, D3D12_COMMAND_LIST_TYPE_DIRECT) &&
+          reader.Initialize(device, D3D12_COMMAND_LIST_TYPE_COPY));
+    constexpr D3D12_TILED_RESOURCE_COORDINATE begin{};
+    const D3D12_TILE_REGION_SIZE region{tiles, FALSE, 0u, 0u, 0u};
+    const std::vector<UINT> tileCounts(tiles, 1u);
+    producer.native->UpdateTileMappings(buffer.Get(), 1u, &begin, &region, heap.Get(),
+        tiles, nullptr, layout.heapTileOffsets.data(), tileCounts.data(), D3D12_TILE_MAPPING_FLAG_NONE);
+
+    ComPtr<ID3D12RootSignature> rawRoot, typedRoot;
+    ComPtr<ID3D12PipelineState> rawPipeline, typedPipeline;
+    CHECK(CreateCounterPipeline(device, rawRoot, rawPipeline) && CreateCounterPipeline(device, typedRoot, typedPipeline, true));
+    ComPtr<ID3D12DescriptorHeap> descriptors;
+    const D3D12_DESCRIPTOR_HEAP_DESC viewHeap{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1u,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+    CHECK(SUCCEEDED(device.CreateDescriptorHeap(&viewHeap, IID_PPV_ARGS(descriptors.GetAddressOf()))));
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+    uav.Format = DXGI_FORMAT_R32_UINT;
+    uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    uav.Buffer.FirstElement = (layout.nativeOrigins[1] + kPage + wordOffset) / sizeof(UINT32);
+    uav.Buffer.NumElements = 1u;
+    device.CreateUnorderedAccessView(buffer.Get(), nullptr, &uav, descriptors->GetCPUDescriptorHandleForHeapStart());
+
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> commands;
+    CHECK(SUCCEEDED(device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(allocator.GetAddressOf()))) &&
+          SUCCEEDED(device.CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
+              IID_PPV_ARGS(commands.GetAddressOf()))));
+    D3D12_RESOURCE_BARRIER transition{};
+    transition.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    transition.Transition = {buffer.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+        D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+    D3D12_RESOURCE_BARRIER alias{};
+    alias.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+    commands->CopyBufferRegion(buffer.Get(), 0ull, upload.Get(), 0ull, physicalBytes);
+    commands->ResourceBarrier(1u, &transition);
+    commands->SetComputeRootSignature(rawRoot.Get());
+    commands->SetPipelineState(rawPipeline.Get());
+    commands->SetComputeRootUnorderedAccessView(0u, buffer->GetGPUVirtualAddress() + layout.nativeOrigins[0] + wordOffset);
+    commands->Dispatch(1u, 1u, 1u);
+    // Flush before addressing the same tile through a different GPU VA.
+    commands->ResourceBarrier(1u, &alias);
+    ID3D12DescriptorHeap* const bound[]{descriptors.Get()};
+    commands->SetDescriptorHeaps(1u, bound);
+    commands->SetComputeRootSignature(typedRoot.Get());
+    commands->SetPipelineState(typedPipeline.Get());
+    commands->SetComputeRootDescriptorTable(0u, descriptors->GetGPUDescriptorHandleForHeapStart());
+    commands->Dispatch(1u, 1u, 1u);
+    transition.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    transition.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+    const std::array endBarriers{alias, transition};
+    commands->ResourceBarrier(static_cast<UINT>(endBarriers.size()), endBarriers.data());
+    CHECK(SUCCEEDED(commands->Close()));
+    ID3D12CommandList* const lists[]{commands.Get()};
+    producer.native->ExecuteCommandLists(1u, lists);
+    ComPtr<ID3D12Fence> ready;
+    CHECK(SUCCEEDED(device.CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(ready.GetAddressOf()))) &&
+          SUCCEEDED(producer.native->Signal(ready.Get(), 1ull)) && SUCCEEDED(reader.native->Wait(ready.Get(), 1ull)));
+
+    ComPtr<ID3D12CommandAllocator> copyAllocator;
+    ComPtr<ID3D12GraphicsCommandList> copy;
+    CHECK(SUCCEEDED(device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY, IID_PPV_ARGS(copyAllocator.GetAddressOf()))) &&
+          SUCCEEDED(device.CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_COPY, copyAllocator.Get(), nullptr,
+              IID_PPV_ARGS(copy.GetAddressOf()))));
+    copy->CopyBufferRegion(readback.Get(), 0ull, buffer.Get(), 0ull, virtualBytes);
+    CHECK(SUCCEEDED(copy->Close()));
+    ID3D12CommandList* const copies[]{copy.Get()};
+    reader.native->ExecuteCommandLists(1u, copies);
+    CHECK(SUCCEEDED(reader.native->Signal(ready.Get(), 2ull)) &&
+          WaitForFenceProgress(ready.Get(), 2ull, 5000u, &device) == S_OK && SUCCEEDED(device.GetDeviceRemovedReason()));
+
+    const UINT32 incremented = 0x27272729u;
+    std::memcpy(initial.data() + wordOffset, &incremented, sizeof(incremented));
+    auto expected = initial;
+    expected.insert(expected.end(), initial.begin() + kPage, initial.end());
+    expected.insert(expected.end(), initial.begin(), initial.begin() + kPage);
+    CHECK(CheckReadback(*readback.Get(), expected));
+    const auto luid = device.GetAdapterLuid();
+    std::printf("PASS: reserved buffer shares a tile across nonadjacent GPU windows (LUID %08lx%08lx)\n",
+        static_cast<unsigned long>(luid.HighPart), static_cast<unsigned long>(luid.LowPart));
+    return true;
 }
 
 bool CreateIndirectConsumer(ID3D12Device& device, ComPtr<ID3D12RootSignature>& root,
@@ -2031,6 +2179,7 @@ int main(int argc, char** argv)
 try {
     const bool lateJoin = argc == 2 && std::strcmp(argv[1], "--join") == 0;
     const bool skinningLayout = argc == 2 && std::strcmp(argv[1], "--skinning-layout") == 0;
+    const bool reservedBuffer = argc == 2 && std::strcmp(argv[1], "--reserved-buffer") == 0;
     const bool joinedShader = argc == 2 && std::strcmp(argv[1], "--join-shader") == 0;
     const bool expand = argc == 2 && std::strcmp(argv[1], "--expand") == 0;
     const bool reserve = argc == 2 && std::strcmp(argv[1], "--reserve") == 0;
@@ -2044,14 +2193,15 @@ try {
     const bool directHeap = argc == 3 && std::strcmp(argv[1], "--direct-heap") == 0;
     const bool standaloneHeap = argc == 3 && std::strcmp(argv[1], "--standalone-heap") == 0;
     const bool requireDependencies = argc == 2 && std::strcmp(argv[1], "--require") == 0;
-    if (argc != 1 && !lateJoin && !skinningLayout && !joinedShader && !expand && !reserve && !indirect && !query && !titleQueue && !wholeCopy && !stagedCopy && !predicatedCopy && !busy && !directHeap &&
+    if (argc != 1 && !lateJoin && !skinningLayout && !reservedBuffer && !joinedShader && !expand && !reserve && !indirect && !query && !titleQueue && !wholeCopy && !stagedCopy && !predicatedCopy && !busy && !directHeap &&
         !standaloneHeap && !requireDependencies) {
-        std::fputs("usage: d3d12_xs_writable_alias_gpu_test.exe [--require|--join|--skinning-layout|--join-shader|--expand|--reserve|--indirect|--query|--queue|--whole-copy|--staged-copy|--predicated-copy|--busy-admission|--direct-heap <dxcompiler.dll>|--standalone-heap <dxcompiler.dll>]\n", stderr);
+        std::fputs("usage: d3d12_xs_writable_alias_gpu_test.exe [--require|--join|--skinning-layout|--reserved-buffer|--join-shader|--expand|--reserve|--indirect|--query|--queue|--whole-copy|--staged-copy|--predicated-copy|--busy-admission|--direct-heap <dxcompiler.dll>|--standalone-heap <dxcompiler.dll>]\n", stderr);
         return 2;
     }
     const bool strict = lateJoin || skinningLayout || joinedShader || expand || reserve || indirect || query || titleQueue || wholeCopy || stagedCopy || predicatedCopy || busy || directHeap ||
         standaloneHeap || requireDependencies;
     ComPtr<ID3D12Device> device;
+    if (reservedBuffer) return CreateNativeDevice(device) && RunReservedBufferAliasOracle(*device.Get()) ? 0 : 1;
     if (skinningLayout) {
         return CreateNativeDevice(device) && RunSkinningLayoutOracle(*device.Get(), true) &&
             RunSkinningLayoutOracle(*device.Get(), false) ? 0 : 1;
