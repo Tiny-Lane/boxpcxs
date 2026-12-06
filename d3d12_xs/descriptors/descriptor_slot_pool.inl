@@ -5,8 +5,9 @@
 // cache. All metadata is allocated at Init, never on the retirement path.
 namespace pc_compat {
 
-inline void ScarlettDescriptorBridge::DynamicTablePool::Init(UINT baseSlot, UINT size)
+inline void ScarlettDescriptorBridge::DynamicTablePool::Init(UINT baseSlot, UINT size, UINT64 heapId)
 {
+    CloseAllocationTrace();
     activeSharePtr_.store(nullptr, std::memory_order_release);
     activeShare_.reset();
     activeShareHits.store(0ull, std::memory_order_relaxed);
@@ -38,6 +39,7 @@ inline void ScarlettDescriptorBridge::DynamicTablePool::Init(UINT baseSlot, UINT
     telemetry_.freeRunCount = (size != 0u) ? 1u : 0u;
     pressureDrainCalls_.store(0ull, std::memory_order_relaxed);
     freeCount.store(size, std::memory_order_relaxed);
+    if (heapId != 0ull) OpenAllocationTrace(heapId);
 }
 
 inline bool ScarlettDescriptorBridge::DynamicTablePool::EnsureMetadataInitializedLocked() noexcept
@@ -201,15 +203,21 @@ inline bool ScarlettDescriptorBridge::DynamicTablePool::AllocateDynamicSlice(
         }
     };
     if (!count || count > capacity) {
-        if (failure) {
+        if (failure || allocationTrace_) {
             std::lock_guard lock(mutex);
             captureFailureLocked();
+            if (allocationTrace_) TraceAllocationLocked(count, fromHighEnd, false, 0u);
         }
         return false;
     }
+    const auto tryAllocate = [&]() noexcept {
+        const bool allocated = TryAllocateLocked(count, outBase, fromHighEnd);
+        if (allocationTrace_) TraceAllocationLocked(count, fromHighEnd, allocated, allocated ? outBase : 0u);
+        return allocated;
+    };
     {
         std::lock_guard lock(mutex);
-        if (TryAllocateLocked(count, outBase, fromHighEnd)) {
+        if (tryAllocate()) {
             return true;
         }
         captureFailureLocked();
@@ -218,7 +226,7 @@ inline bool ScarlettDescriptorBridge::DynamicTablePool::AllocateDynamicSlice(
     // Completion can destroy leases, so never drain while holding mutex.
     const bool drained = TriggerPressureDrain(count, this);
     std::lock_guard lock(mutex);
-    const bool allocated = TryAllocateLocked(count, outBase, fromHighEnd);
+    const bool allocated = tryAllocate();
     if (allocated) {
         if (failure) *failure = {};
     } else {
@@ -442,6 +450,7 @@ inline void ScarlettDescriptorBridge::DynamicTablePool::ReleaseDynamicSliceLocke
     UINT first, UINT count) noexcept
 {
     if (!metadataInitialized_) {
+        if (allocationTrace_) TraceReleaseLocked(first, count, false);
         OutputDebugStringA("Scarlett descriptor pool: invalid slice release\n");
         return;
     }
@@ -450,6 +459,7 @@ inline void ScarlettDescriptorBridge::DynamicTablePool::ReleaseDynamicSliceLocke
     // every descriptor in the requested interval happens to be allocated.
     if (offset >= capacity || count > capacity - offset ||
         runs_[offset].length != (count | kAllocated)) {
+        if (allocationTrace_) TraceReleaseLocked(first, count, false);
         OutputDebugStringA("Scarlett descriptor pool: invalid slice release\n");
         return;
     }
@@ -482,6 +492,7 @@ inline void ScarlettDescriptorBridge::DynamicTablePool::ReleaseDynamicSliceLocke
         ? (liveBucketSlots_[sizeBucket] - count) : 0u;
     --telemetry_.liveLeaseCount;
     ++telemetry_.totalReleaseCount;
+    if (allocationTrace_) TraceReleaseLocked(first, count, true);
 }
 
 } // namespace pc_compat

@@ -296,26 +296,29 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
     DynamicTablePool::AllocationFailure allocationFailure{};
     const auto recordResolveFailure = [&](const char* reason, HRESULT hr,
                                           UINT leaseRequest = 0u) noexcept -> HRESULT {
-        const bool retryPending = hr == E_OUTOFMEMORY && !allowFailLog &&
+        const bool oom = hr == E_OUTOFMEMORY;
+        const bool retryPending = oom && !allowFailLog &&
             failedPoolLeaseReq > 0u && allocationFailure.requested != 0u &&
             outFailedLeaseReq && outFailedPool;
         if (retryPending) {
             *outFailedLeaseReq = failedPoolLeaseReq;
             *outFailedPool = matchedHeap->dynamicPool_;
         } else {
-            (hr == E_OUTOFMEMORY ? cpuMirrorStats_.resolveOom : cpuMirrorStats_.resolveInv)
+            (oom ? cpuMirrorStats_.resolveOom : cpuMirrorStats_.resolveInv)
                 .fetch_add(1ull, std::memory_order_relaxed);
         }
-        static std::atomic<UINT> s_failLogCount{0u};
+        // A burst of pool failures must leave the first non-OOM HRESULT visible.
+        static std::atomic<UINT> s_oomLogCount{0u};
+        static std::atomic<UINT> s_nonOomLogCount{0u};
         static std::atomic<UINT> s_retryLogCount{0u};
-        const UINT seq = (retryPending ? s_retryLogCount : s_failLogCount)
-            .fetch_add(1u, std::memory_order_relaxed);
+        auto& logCount = retryPending ? s_retryLogCount : (oom ? s_oomLogCount : s_nonOomLogCount);
+        const UINT seq = logCount.fetch_add(1u, std::memory_order_relaxed);
         if (seq < 24u || seq == 127u || seq == 1023u || seq == 8191u || seq == 32767u) {
             const bool hasDynPool = (matchedHeap != nullptr && matchedHeap->dynamicPool_ != nullptr);
             const auto ps = hasDynPool ? matchedHeap->dynamicPool_->SnapshotTelemetry()
                                        : DynamicTablePool::Telemetry{};
-            if (leaseRequest == 0u && hr == E_OUTOFMEMORY) leaseRequest = failedPoolLeaseReq;
-            const bool captured = hr == E_OUTOFMEMORY && allocationFailure.requested != 0u;
+            if (leaseRequest == 0u && oom) leaseRequest = failedPoolLeaseReq;
+            const bool captured = oom && allocationFailure.requested != 0u;
             const char* poolState = captured
                 ? (allocationFailure.requested > allocationFailure.capacity ? "request_exceeds_pool"
                    : allocationFailure.requested > allocationFailure.freeSlots ? "insufficient_slots"
@@ -332,7 +335,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 "rawBase=%u poolBase=%u srvReuse=%llu half=%zu mirror=%u type=%u full=%u cbv=%u outLease=%u "
                 "oom=%llu inv=%llu leaseReq=%u poolState=%s freeRuns=%u liveLeases=%u peakUsed=%u "
                 "pool=%p failReq=%u failFree=%u failMaxRun=%u failLive=%u failRuns=%u tid=%lu\n",
-                retryPending ? "resolve_pressure" : "resolve_fail", seq + 1u,
+                retryPending ? "resolve_pressure" : (oom ? "resolve_fail" : "resolve_fail_non_oom"), seq + 1u,
                 reason ? reason : "unknown", static_cast<unsigned long>(hr),
                 static_cast<unsigned long long>(titleHandle), index, tableCount, clampedCount,
                 matchedHeap ? matchedHeap->LogicalCount() : 0u, directLimit,

@@ -352,14 +352,25 @@ Targeted coverage in `d3d12_xs_binding_uma_coherency_test.exe` includes `--root-
   disables generation retirement rather than treating an incomplete fence set
   as proof of completion. Native SRV byte reuse validates and repairs the title
   alias under the slot's view stripe.
-  The default reservation is 262144 slots for banks up to 512000 slots,
+  The default reservation is 131072 slots for banks up to 512000 slots,
   393216 for 512001..1048576 banks (capped at 524288 on 1M-class portable
   heaps), and 524288 for larger Tier-3 banks, clamped to usable headroom so
   direct slots and small test heaps remain viable.
   The last slot stays reserved for the shader clamp. The GDKX 261000 header
   defines the Tier 2 shader-visible heap limit as 1000000 descriptors.
-  `PC_COMPAT_D3D12_DYNAMIC_SLOTS` can override the reservation up to half the
-  usable bank. The allocator does not change this layout or shader indices.
+  `PC_COMPAT_D3D12_DYNAMIC_SLOTS` overrides the reservation within the
+  bank-specific cap, which is 262144 slots for the 500000-slot bank.
+- To diagnose fragmentation, start the title with
+  `PC_COMPAT_D3D12_POOL_TRACE_PATH` set to a new binary path in an existing
+  directory. Set `PC_COMPAT_D3D12_POOL_TRACE_HEAP_ID` to the heap ID from pool
+  telemetry. The default is 1. The selected heap records ordered allocation
+  attempts and releases in a file capped at 48 MiB, with a saturation flag
+  marking a truncated capture. After the title exits, run
+  `python ./tools/replay_descriptor_pool.py <trace.bin>` from BoxPCXS.
+  Replay verifies original slot addresses before simulating small-hole
+  best-fit. A test fit for an originally failed request counts as an
+  opportunity and is immediately freed because its real lifetime is unknown.
+  The candidate stops if any originally successful request cannot fit.
 - Queue submission tracks the GPU completion fence independently of CPU
   timestamp publication. A CPU publication error after execution preserves
   command-list reuse and cross-queue ordering. Timestamp-bearing closed lists

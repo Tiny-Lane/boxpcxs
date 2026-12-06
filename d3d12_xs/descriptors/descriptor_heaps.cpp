@@ -188,7 +188,7 @@ HRESULT ScarlettDescriptorBridge::CreateHeap(const D3D12_DESCRIPTOR_HEAP_DESC& d
                 const UINT dynamicCount = ResolveDynamicSlotCount(translatedCap, desc.NumDescriptors);
                 if (dynamicCount > 0u && dynamicCount < translatedCap - 1u) {
                     heap->dynamicPool_ = std::make_shared<DynamicTablePool>();
-                    heap->dynamicPool_->Init(translatedCap - 1u - dynamicCount, dynamicCount);
+                    heap->dynamicPool_->Init(translatedCap - 1u - dynamicCount, dynamicCount, heap->heapId_);
                     heap->cpuRanges_[2].count = heap->dynamicPool_->base;
                 }
             } else if (translatedCap > 2u &&
@@ -198,7 +198,7 @@ HRESULT ScarlettDescriptorBridge::CreateHeap(const D3D12_DESCRIPTOR_HEAP_DESC& d
                     (std::min)(ResolveDynamicSlotCount(translatedCap, desc.NumDescriptors), spareSlots);
                 if (dynamicCount > 0u) {
                     heap->dynamicPool_ = std::make_shared<DynamicTablePool>();
-                    heap->dynamicPool_->Init(translatedCap - 1u - dynamicCount, dynamicCount);
+                    heap->dynamicPool_->Init(translatedCap - 1u - dynamicCount, dynamicCount, heap->heapId_);
                     heap->cpuRanges_[2].count = (std::min)(desc.NumDescriptors, heap->dynamicPool_->base);
                 }
             }

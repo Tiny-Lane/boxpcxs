@@ -810,7 +810,7 @@ public:
         };
 
         DynamicTablePool() = default;
-        ~DynamicTablePool() noexcept = default;
+        ~DynamicTablePool() noexcept { CloseAllocationTrace(); }
 
         ActiveShareTables* ActiveSharePtr() const noexcept
         {
@@ -918,7 +918,7 @@ public:
             return 5u;
         }
 
-        void Init(UINT baseSlot, UINT size);
+        void Init(UINT baseSlot, UINT size, UINT64 heapId = 0ull);
         static bool TriggerPressureDrain(UINT requestedSlots,
                                          const DynamicTablePool* targetPool = nullptr) noexcept;
         void RecordPressureDrainResult(bool succeeded) noexcept;
@@ -967,6 +967,12 @@ public:
         std::array<UINT, Telemetry::kSizeBuckets> liveBucketSlots_{};
         Telemetry telemetry_{};
         mutable std::atomic<UINT64> pressureDrainCalls_{0ull};
+        void* allocationTrace_ = nullptr;
+        void OpenAllocationTrace(UINT64 heapId) noexcept;
+        void CloseAllocationTrace() noexcept;
+        void TraceAllocationLocked(UINT count, bool highEnd, bool allocated, UINT slot) noexcept;
+        void TraceReleaseLocked(UINT slot, UINT count, bool released) noexcept;
+        void TraceOperationLocked(UINT kind, UINT slot, UINT count) noexcept;
         bool EnsureMetadataInitializedLocked() noexcept;
         void UpdateBucketMax(UINT bucket, UINT newMax) noexcept;
         void InsertFreeRun(UINT start, UINT length) noexcept;
@@ -5436,4 +5442,5 @@ private:
 
 } // namespace pc_compat
 
+#include "descriptors/descriptor_slot_trace.inl"
 #include "descriptors/descriptor_slot_pool.inl"
