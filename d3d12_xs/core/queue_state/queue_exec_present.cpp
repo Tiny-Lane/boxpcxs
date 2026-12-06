@@ -1871,7 +1871,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     };
                     retain(list.frameMarkerUploads);
                     retain(list.transferResources);
-                    retain(list.boundDescriptorHeaps);
+                    for (const auto& heap : list.boundDescriptorHeaps) PushUniqueKeepAlive(heap.owner.Get());
                     retain(list.clearResources);
                     if (list.dynamicTableLeasesGeneration == list.recordingGeneration) {
                         retain(list.dynamicTableLeases);

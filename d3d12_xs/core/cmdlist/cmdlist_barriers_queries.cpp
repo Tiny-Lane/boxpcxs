@@ -1356,7 +1356,7 @@ void ClearUnorderedAccessViewImpl(
     };
 
     try {
-        const auto sameHeap = [visibleHeap](const auto& retained) { return retained.Get() == visibleHeap; };
+        const auto sameHeap = [visibleHeap](const auto& retained) { return retained.native == visibleHeap; };
         if (std::none_of(self->boundDescriptorHeaps.begin(), self->boundDescriptorHeaps.end(), sameHeap)) {
             self->boundDescriptorHeaps.emplace_back(visibleHeap);
             MarkListDirty(self, kDirtyDescHeaps);

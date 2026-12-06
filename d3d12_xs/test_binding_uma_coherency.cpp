@@ -5,6 +5,7 @@
 #include "core/binding/cmdlist_binding_internal.h"
 #include "core/cmdlist/cmdlist_core_internal.h"
 #include "core/queue_state/queue_async_sync.h"
+#include "core/queue_state/queue_state_internal.h"
 #include "core/translated_gfx/translated_gfx_internal.h"
 #include "core/uma/uma_buffer_refresh.h"
 #include "core/uma/uma_buffer_refresh_internal.h"
@@ -12567,6 +12568,7 @@ static int TestMirroredEagerStridePublication()
 
 static int TestShadowUavSlotPublication()
 {
+    using namespace pc_compat::d3d12_internal;
     using Bridge = pc_compat::ScarlettDescriptorBridge;
     using Microsoft::WRL::ComPtr;
     using pc_compat::ScarlettResource;
@@ -12608,7 +12610,8 @@ static int TestShadowUavSlotPublication()
     const UINT increment = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     std::array<Bridge::CpuMirrorToken, 128u> titleSlots{};
     const UINT64 titleBase = reinterpret_cast<UINT64>(titleSlots.data());
-    Bridge bridge(device.Get());
+    const auto bridgeOwner = std::make_shared<Bridge>(device.Get());
+    auto& bridge = *bridgeOwner;
     // Exercise the persistent native records with no CPU token lookup.
     bridge.SetCpuCopyMirrorEnabled(false);
     bridge.SetTranslatedHeapLayout(63u, 64u);
@@ -12684,12 +12687,13 @@ static int TestShadowUavSlotPublication()
     ComPtr<ID3D12CommandQueue> queue;
     ComPtr<ID3D12CommandAllocator> allocator;
     ComPtr<ID3D12GraphicsCommandList> list;
-    ComPtr<ID3D12Fence> fence;
+    ComPtr<ID3D12Fence> fence, gate;
     if (FAILED(device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&pso))) ||
         FAILED(device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&queue))) ||
         FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) ||
         FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), pso.Get(),
-            IID_PPV_ARGS(&list))) || FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) {
+            IID_PPV_ARGS(&list))) || FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))) ||
+        FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate)))) {
         return 2;
     }
 
@@ -12712,8 +12716,26 @@ static int TestShadowUavSlotPublication()
     *static_cast<UINT*>(mapped) = 0u;
     upload->Unmap(0u, &uintRange);
 
-    ID3D12DescriptorHeap* const heaps[]{heap->NativeVisibleHeap()};
-    list->SetDescriptorHeaps(1u, heaps);
+    const std::unique_ptr<ScarlettCommandQueue, decltype(&ScarlettCommandQueue::Release)> titleQueue(
+        new ScarlettCommandQueue{GetScarlettCommandQueueVTable(), 0u, 1u, D3D12_COMMAND_LIST_TYPE_DIRECT, queue, {}},
+        &ScarlettCommandQueue::Release);
+    std::unique_ptr<ScarlettCommandList, decltype(&ScarlettCommandList::Release)> titleList(
+        new ScarlettCommandList(ComPtr<ID3D12GraphicsCommandList>(list), allocator.Get(), false, bridgeOwner),
+        &ScarlettCommandList::Release);
+    if (!titleList->stream.Initialize(GetScarlettCommandListVTable(false, true, false), 64u)) return 2;
+    std::unique_ptr<ScarlettDescriptorHeap, decltype(&ScarlettDescriptorHeap::Release)> titleHeap(
+        new ScarlettDescriptorHeap{GetScarlettDescriptorHeapVTable(), {}, 0u, 1u, {}, bridgeOwner, std::move(heap)},
+        &ScarlettDescriptorHeap::Release);
+    auto* const heapOwner = reinterpret_cast<IUnknown*>(titleHeap.get());
+    void* const heaps[]{titleHeap.get()};
+    ScarlettCommandList::SetDescriptorHeapsX(titleList.get(), 1u, heaps);
+    titleHeap.reset();
+    D3D12_GPU_DESCRIPTOR_HANDLE recordedHeap{};
+    if (FAILED(titleList->recordingStatus) ||
+        FAILED(bridge.ResolveGpu(titleBase, 1u, recordedHeap, nullptr, true)) || recordedHeap.ptr != gpu[0].ptr) {
+        std::puts("FAIL: releasing the title heap discarded a recorded descriptor");
+        return 1;
+    }
     list->SetComputeRootSignature(root.Get());
     for (UINT slot = 0u; slot < gpu.size(); ++slot) {
         auto* const counter = counters[slot].Get();
@@ -12740,14 +12762,28 @@ static int TestShadowUavSlotPublication()
                                    resources[i], offsets[i], sizeof(UINT));
         }
     }
-    if (FAILED(list->Close())) return 2;
-    HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (!done) return 2;
-    ID3D12CommandList* const lists[]{list.Get()};
-    queue->ExecuteCommandLists(1u, lists);
+    if (FAILED(ScarlettCommandList::Close(titleList.get()))) return 2;
+    const std::unique_ptr<void, decltype(&CloseHandle)> done(
+        CreateEventW(nullptr, FALSE, FALSE, nullptr), CloseHandle);
+    if (!done || FAILED(queue->Wait(gate.Get(), 1ull))) return 2;
+    void* const lists[]{titleList.get()};
+    ScarlettCommandQueue::ExecuteCommandListsX(titleQueue.get(), 1u, lists, 0ull, 0u);
+    DrainOrderedAsyncSubmitLaneForGlobalSync();
+    titleList.reset();
+    // With the writer gated, only the accepted submission owns the title
+    // heap. Retain it again for the counter retirement assertions below.
+    ComPtr<IUnknown> retainedHeap;
+    if (SUCCEEDED(bridge.ResolveGpu(titleBase, 1u, recordedHeap, nullptr, true)) && recordedHeap.ptr == gpu[0].ptr) {
+        retainedHeap = heapOwner;
+    }
+    const HRESULT released = gate->Signal(1ull);
+    if (FAILED(released) || !retainedHeap) {
+        std::puts("FAIL: submitting the list did not retain its logical descriptor heap");
+        return 1;
+    }
     const bool completed = SUCCEEDED(queue->Signal(fence.Get(), 1ull)) &&
-        SUCCEEDED(fence->SetEventOnCompletion(1ull, done)) && WaitForSingleObject(done, 5000u) == WAIT_OBJECT_0;
-    CloseHandle(done);
+        SUCCEEDED(fence->SetEventOnCompletion(1ull, done.get())) &&
+        WaitForSingleObject(done.get(), 5000u) == WAIT_OBJECT_0;
     if (!completed || FAILED(device->GetDeviceRemovedReason())) return 1;
     if (FAILED(readback->Map(0u, &resultRange, &mapped)) || !mapped) return 2;
     std::array<UINT, 6u> actual{};
@@ -12775,7 +12811,13 @@ static int TestShadowUavSlotPublication()
             return 1;
         }
     }
-    std::puts("PASS: eager and lazy shadow UAVs publish independent RAW backing and track native counters");
+    if (FAILED(titleQueue->submission.Drain())) return 2;
+    retainedHeap.Reset();
+    if (bridge.ResolveGpu(titleBase, 1u, recordedHeap) != E_INVALIDARG) {
+        std::puts("FAIL: retiring the last submission left the title heap registered");
+        return 1;
+    }
+    std::puts("PASS: recorded and in-flight title heaps retain shadow UAV, RAW backing, and counter metadata");
     return 0;
 }
 

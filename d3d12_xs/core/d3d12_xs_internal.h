@@ -1195,7 +1195,15 @@ struct ScarlettCommandList {
     std::shared_ptr<pc_compat::ScarlettDescriptorBridge> descriptors;
     std::shared_ptr<ActivePassSharedState> activePassShared;
     pc_compat::ScarlettClearResources clearResources;
-    std::vector<ComPtr<ID3D12DescriptorHeap>> boundDescriptorHeaps;
+    struct BoundDescriptorHeap {
+        ID3D12DescriptorHeap* native = nullptr;
+        ComPtr<IUnknown> owner;
+
+        BoundDescriptorHeap() = default;
+        explicit BoundDescriptorHeap(ID3D12DescriptorHeap* visible, IUnknown* titleOwner = nullptr) noexcept
+            : native(visible), owner(titleOwner ? titleOwner : visible) {}
+    };
+    std::vector<BoundDescriptorHeap> boundDescriptorHeaps;
     std::shared_ptr<pipeline_binding::GraphicsPipelineRegistry> pipelineRegistry;
     pipeline_binding::GraphicsPipelineRecording graphicsRecording;
     std::shared_ptr<pc_compat::scarlett_compute::ComputePipelineRegistry> computeRegistry;

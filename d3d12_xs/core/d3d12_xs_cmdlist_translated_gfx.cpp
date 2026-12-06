@@ -1646,8 +1646,8 @@ try
 
     const auto retainTable = [&](const gfx::ResolvedRootIndexedTable& cand) noexcept -> bool {
         try {
-            const auto same = [h = cand.heap](const ComPtr<ID3D12DescriptorHeap>& entry) noexcept {
-                return entry.Get() == h;
+            const auto same = [h = cand.heap](const auto& entry) noexcept {
+                return entry.native == h;
             };
             if (std::none_of(state.list.boundDescriptorHeaps.begin(),
                              state.list.boundDescriptorHeaps.end(), same)) {
@@ -2973,7 +2973,7 @@ bool RetainTranslatedGraphicsBindings(
     try {
         for (auto* heap : {viewHeap, samplerHeap, fallbackSamplerHeap}) {
             if (heap && std::none_of(list.boundDescriptorHeaps.begin(), list.boundDescriptorHeaps.end(),
-                    [heap](const ComPtr<ID3D12DescriptorHeap>& h) { return h.Get() == heap; })) {
+                    [heap](const auto& h) { return h.native == heap; })) {
                 list.boundDescriptorHeaps.emplace_back(heap);
             }
         }

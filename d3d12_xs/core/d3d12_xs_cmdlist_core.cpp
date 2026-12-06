@@ -1842,6 +1842,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetDescriptorHeapsX(ScarlettCommandL
         return;
     }
     ID3D12DescriptorHeap* native[2]{};
+    IUnknown* titleOwners[2]{};
     UINT nativeCount = 0;
     if (count > std::size(native) || (count && !heaps)) {
         self->RecordFailure("SetDescriptorHeapsX", 0x100, _ReturnAddress(), E_INVALIDARG, count, TraceArgValue(heaps));
@@ -1852,8 +1853,11 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetDescriptorHeapsX(ScarlettCommandL
             self->RecordFailure("SetDescriptorHeapsX", 0x100, _ReturnAddress(), E_NOINTERFACE, count, i, TraceArgValue(heaps[i]));
             return;
         }
-        auto* heap = static_cast<ScarlettDescriptorHeap*>(heaps[i])->Visible();
-        if (heap) {
+        auto* title = static_cast<ScarlettDescriptorHeap*>(heaps[i]);
+        if (auto* heap = title->Visible()) {
+            if (title->translated) {
+                titleOwners[nativeCount] = reinterpret_cast<IUnknown*>(title);
+            }
             native[nativeCount++] = heap;
         }
     }
@@ -1879,10 +1883,17 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetDescriptorHeapsX(ScarlettCommandL
     }
     MarkListDirtyFast(self, kDirtyDescHeaps);
     try {
-        for (auto* heap : std::span(native, nativeCount)) {
-            const auto same = [heap](const auto& retained) { return retained.Get() == heap; };
-            if (std::none_of(self->boundDescriptorHeaps.begin(), self->boundDescriptorHeaps.end(), same)) {
-                self->boundDescriptorHeaps.emplace_back(heap);
+        for (UINT i = 0; i < nativeCount; ++i) {
+            auto* heap = native[i];
+            const auto same = [heap](const auto& retained) { return retained.native == heap; };
+            auto& retained = self->boundDescriptorHeaps;
+            const auto existing = std::find_if(retained.begin(), retained.end(), same);
+            if (existing == retained.end()) {
+                retained.emplace_back(heap, titleOwners[i]);
+            } else if (titleOwners[i] && existing->owner.Get() != titleOwners[i]) {
+                // A translated bind may already have retained the native heap.
+                // The title owner also keeps the bridge registration and CPU mirror.
+                existing->owner = titleOwners[i];
             }
         }
     } catch (const std::bad_alloc&) {
@@ -1939,7 +1950,7 @@ HRESULT SealValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& sid
             if (block.lifetime) objects.push_back(block.lifetime.Get());
         append(self->frameMarkerUploads);
         append(self->transferResources);
-        append(self->boundDescriptorHeaps);
+        prefix->boundDescriptorHeaps = self->boundDescriptorHeaps;
         append(self->clearResources);
         if (self->attachmentScratch.rtvHeap) objects.push_back(self->attachmentScratch.rtvHeap.Get());
         if (self->attachmentScratch.dsvHeap) objects.push_back(self->attachmentScratch.dsvHeap.Get());
