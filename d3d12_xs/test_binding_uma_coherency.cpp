@@ -4601,6 +4601,169 @@ static int TestBugBComputePsoFailClosedAndIndirectGpuOracle()
             }
             std::puts("PASS: mixed CPU/GPU indirect argument and count ownership");
         }
+
+        // Two title windows of one native buffer each realize their projection
+        // on first use. The count suppresses the second, larger dispatch.
+        constexpr UINT64 argOrigin = 64ull;
+        constexpr UINT64 countOrigin = 160ull;
+        constexpr UINT64 argGuestOffset = 4ull;
+        constexpr UINT64 countGuestOffset = 12ull;
+        constexpr D3D12_DISPATCH_ARGUMENTS projectedRecords[]{{3u, 1u, 1u}, {7u, 1u, 1u}};
+        constexpr UINT32 projectedCount = 1u;
+        constexpr UINT64 argWindowBytes = argGuestOffset + sizeof(projectedRecords);
+        constexpr UINT64 countWindowBytes = countGuestOffset + sizeof(projectedCount);
+
+        ComPtr<ID3D12Resource> sharedArgs, initialData;
+        const D3D12_HEAP_PROPERTIES uploadHeap{D3D12_HEAP_TYPE_UPLOAD,
+            D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        std::array<ComPtr<ID3D12Resource>, 2u> projectedOut;
+        if (FAILED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &uavBufDesc,
+                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&sharedArgs))) ||
+            FAILED(device->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &rbBufDesc,
+                D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&initialData)))) return 2;
+        for (auto& output : projectedOut) {
+            if (FAILED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &uavBufDesc,
+                    D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&output)))) return 2;
+        }
+        UmaFixtureCleanup projectedCleanup{{projectedOut[0].Get(), projectedOut[1].Get()}};
+        struct SharedArgsCleanup {
+            ID3D12Resource* resource;
+            ~SharedArgsCleanup() { GpuWrittenResourceTracker::Instance().ForgetResource(resource); }
+        } sharedCleanup{sharedArgs.Get()};
+
+        constexpr D3D12_DISPATCH_ARGUMENTS unprojectedRecord{1u, 1u, 2u};
+        std::array<std::byte, 256u> initialBytes{};
+        std::memcpy(initialBytes.data() + argGuestOffset, &unprojectedRecord, sizeof(unprojectedRecord));
+        std::memcpy(initialBytes.data() + argOrigin + argGuestOffset, projectedRecords, sizeof(projectedRecords));
+        std::memcpy(initialBytes.data() + countOrigin + countGuestOffset, &projectedCount, sizeof(projectedCount));
+        if (FAILED(initialData->Map(0u, &noWrite, &mapped)) || !mapped) return 2;
+        std::memcpy(mapped, initialBytes.data(), initialBytes.size());
+        initialData->Unmap(0u, nullptr);
+        if (FAILED(alloc->Reset()) || FAILED(list->Reset(alloc.Get(), nullptr))) return 2;
+        list->CopyBufferRegion(sharedArgs.Get(), 0ull, initialData.Get(), 0ull, initialBytes.size());
+        for (const auto& output : projectedOut) {
+            list->CopyBufferRegion(output.Get(), 0ull, initialData.Get(), 192ull, outputBytes);
+        }
+        if (FAILED(list->Close())) return 2;
+        queue->ExecuteCommandLists(1u, lists);
+        if (FAILED(queue->Signal(fence.Get(), 5ull)) || FAILED(fence->SetEventOnCompletion(5ull, nullptr))) return 2;
+        auto& tracker = GpuWrittenResourceTracker::Instance();
+        tracker.ForgetResource(sharedArgs.Get());
+        tracker.MarkWritten(sharedArgs.Get(), 0ull, initialBytes.size());
+        tracker.AdvanceWriteEpoch(sharedArgs.Get());
+
+        const auto releaseTitle = [](void* address) { if (address) VirtualFree(address, 0u, MEM_RELEASE); };
+        std::unique_ptr<void, decltype(releaseTitle)> titlePages(
+            VirtualAlloc(nullptr, 65536u, MEM_RESERVE, PAGE_NOACCESS), releaseTitle);
+        if (!titlePages) return 2;
+        const auto titleBase = reinterpret_cast<UINT64>(titlePages.get());
+        auto registry = ScarlettResourceAddressRegistry::Create();
+        struct LazyWindow { ID3D12Resource* native; UINT64 origin; };
+        LazyWindow lazyArgs{sharedArgs.Get(), argOrigin};
+        LazyWindow lazyCount{sharedArgs.Get(), countOrigin};
+        const auto createLazyWindow = [&](UINT64 title, UINT64 bytes, LazyWindow& window,
+                                           ComPtr<ID3D12Resource>& out) {
+            ScarlettResourceLazySpec spec{};
+            spec.desktopDevice = device.Get();
+            spec.nativeDesc = uavBufDesc;
+            spec.nativeDesc.Width = bytes;
+            spec.plannedHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
+            spec.mayMaterializeProjectedBuffer = true;
+            spec.ctx = &window;
+            spec.fn = [](void* ctx, ScarlettResource&, ScarlettResourceMaterialization& result) noexcept {
+                const auto& projection = *static_cast<const LazyWindow*>(ctx);
+                result.native = projection.native;
+                result.nativeBufferOrigin = projection.origin;
+                return S_OK;
+            };
+            // Register the allocation-sized window so the first touch also tests
+            // replacing stale padding with the published logical interval.
+            return SUCCEEDED(ScarlettResource::CreateLazy(spec, title, 64ull, true,
+                IID_PPV_ARGS(&out), registry, &spec.nativeDesc));
+        };
+        using CompatList = std::unique_ptr<ScarlettCommandList, decltype(&ScarlettCommandList::Release)>;
+        const auto makeProjectedList = [&](UINT64 outTitle) -> CompatList {
+            CompatList compat(nullptr, &ScarlettCommandList::Release);
+            ComPtr<ID3D12CommandAllocator> allocator;
+            ComPtr<ID3D12GraphicsCommandList> desktop;
+            if (FAILED(device->CreateCommandAllocator(qd.Type, IID_PPV_ARGS(&allocator))) ||
+                FAILED(device->CreateCommandList(0u, qd.Type, allocator.Get(), nullptr, IID_PPV_ARGS(&desktop)))) return compat;
+            compat.reset(new ScarlettCommandList(std::move(desktop), allocator.Get(), false, nullptr));
+            if (!compat->stream.Initialize(GetScarlettCommandListVTable(false, true, false), 64u)) {
+                compat.reset();
+                return compat;
+            }
+            compat->activeDesktopDescriptorHeaps[0] = viewHeap.Get();
+            compat->activeDesktopDescriptorHeapCount = 1u;
+            compat->resourceRegistry = registry;
+            compat->computeRecording.BindComputeRootSignature(rootSig.Get(), rootEntry);
+            compat->computeRecording.BindComputePipeline(psoEntry, consPso.Get());
+            compat->computeRecording.StageRootUav(0u, outTitle);
+            return compat;
+        };
+
+        for (UINT i = 0u; i < projectedOut.size(); ++i) {
+            const UINT64 argsTitle = titleBase + 256ull * i;
+            const UINT64 countTitle = argsTitle + 128ull;
+            const UINT64 outTitle = titleBase + 1024ull + 256ull * i;
+            ComPtr<ID3D12Resource> argsProxy, countProxy;
+            if (!createLazyWindow(argsTitle, argWindowBytes, lazyArgs, argsProxy) ||
+                !createLazyWindow(countTitle, countWindowBytes, lazyCount, countProxy)) return 2;
+            // The newer view at the same VA cannot cover the raw-VA request.
+            // The older lazy view must supply the full argument or count range.
+            auto shortBinding = i == 0u
+                ? registry->RegisterProjectedBuffer(countTitle, countGuestOffset, sharedArgs.Get(), 0ull)
+                : registry->RegisterProjectedBuffer(argsTitle, argGuestOffset + sizeof(D3D12_DISPATCH_ARGUMENTS),
+                    sharedArgs.Get(), 0ull);
+            auto outBinding = registry->Register(outTitle, uavBufDesc.Width, projectedOut[i].Get());
+            auto projected = makeProjectedList(outTitle);
+            if (!shortBinding.Valid() || !outBinding.Valid() || !projected) return 2;
+
+            // Exercise both forms in both roles, with a fresh lazy member each time.
+            void* const argsInput = i == 0u ? argsProxy.Get() : reinterpret_cast<void*>(argsTitle);
+            void* const countInput = i == 0u ? reinterpret_cast<void*>(countTitle) : countProxy.Get();
+            if (!projected->TryRecordTranslatedExecuteIndirect(
+                    dispSig.Get(), 2u, argsInput, argGuestOffset, countInput, countGuestOffset) ||
+                !projected->indirectClampScratch || FAILED(projected->recordingStatus) ||
+                !ScarlettResource::TryFromResource(argsProxy.Get())->HasBufferProjection() ||
+                !ScarlettResource::TryFromResource(countProxy.Get())->HasBufferProjection()) {
+                std::printf("FAIL: projected indirect first use (case %u)\n", i);
+                return 1;
+            }
+            toCopy.Transition.pResource = projectedOut[i].Get();
+            auto* const desktop = projected->desktop.Get();
+            desktop->ResourceBarrier(1u, &toCopy);
+            desktop->CopyBufferRegion(rbBuf.Get(), 0ull, projectedOut[i].Get(), 0ull, outputBytes);
+            if (FAILED(ScarlettCommandList::Close(projected.get()))) return 2;
+            ID3D12CommandList* const batch[]{desktop};
+            queue->ExecuteCommandLists(1u, batch);
+            const UINT64 completion = 6ull + i;
+            if (FAILED(queue->Signal(fence.Get(), completion)) ||
+                FAILED(fence->SetEventOnCompletion(completion, nullptr))) return 2;
+
+            const D3D12_RANGE outputRange{0u, outputBytes};
+            if (FAILED(rbBuf->Map(0u, &outputRange, &mapped)) || !mapped) return 2;
+            constexpr UINT32 expected[]{0xC0DE0000u, 0xC0DE1111u, 0xC0DE2222u, 0u, 0u, 0u, 0u};
+            const bool dispatchMatches = std::memcmp(mapped, expected, sizeof(expected)) == 0;
+            rbBuf->Unmap(0u, &noWrite);
+            if (!dispatchMatches) {
+                std::printf("FAIL: projected indirect GPU argument/count readback (case %u)\n", i);
+                return 1;
+            }
+
+            auto rejected = makeProjectedList(outTitle);
+            auto adjacent = registry->RegisterProjectedBuffer(countTitle + countWindowBytes,
+                sizeof(projectedCount), sharedArgs.Get(), countOrigin + countGuestOffset);
+            if (!rejected || !adjacent.Valid()) return 2;
+            // The offset reaches a valid neighboring registration, outside this count projection.
+            if (!rejected->TryRecordTranslatedExecuteIndirect(
+                    dispSig.Get(), 2u, argsInput, argGuestOffset, countInput, countWindowBytes) ||
+                rejected->indirectClampScratch) return 1;
+            // Three records fit natively, but only two fit inside the title projection.
+            if (rejected->TryRecordTranslatedExecuteIndirect(dispSig.Get(), 3u, argsInput, argGuestOffset, nullptr, 0ull) ||
+                rejected->recordingStatus != E_INVALIDARG || rejected->indirectClampScratch) return 1;
+        }
+        std::puts("PASS: projected indirect argument/count first touch, GPU dispatch, and logical bounds");
     }
 
     std::puts("PASS: BUG-B compute pending fail-closed (direct+indirect) and GPU producer->ExecuteIndirect->consumer readback");

@@ -652,11 +652,15 @@ int main()
     };
     constexpr UINT meshSingleAt = wideReadAt + wideBytes + 8u;
     constexpr UINT meshBatchAt = meshSingleAt + sizeof(meshInput) + 8u;
+    constexpr UINT64 meshNativeOrigin = 64ull;
+    constexpr UINT64 meshWindowEnd = meshNativeOrigin + sizeof(meshInput);
+    const UINT adjacentMeshRecord[]{0x55555555u, 19u, 1u, 1u, 0x5555u, 0x6666u};
     ComPtr<ID3D12Resource> meshUpload;
     CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD,
-        D3D12_RESOURCE_STATE_GENERIC_READ, sizeof(meshInput), meshUpload.GetAddressOf())));
+        D3D12_RESOURCE_STATE_GENERIC_READ, meshWindowEnd + sizeof(adjacentMeshRecord), meshUpload.GetAddressOf())));
     CHECK(SUCCEEDED(meshUpload->Map(0, &noRead, &cpu)));
-    std::memcpy(cpu, meshInput, sizeof(meshInput));
+    std::memcpy(static_cast<std::byte*>(cpu) + meshNativeOrigin, meshInput, sizeof(meshInput));
+    std::memcpy(static_cast<std::byte*>(cpu) + meshWindowEnd, adjacentMeshRecord, sizeof(adjacentMeshRecord));
     meshUpload->Unmap(0, nullptr);
 
     std::array<ScarlettIndirectClampPass::ListScratch, 2u> meshScratches;
@@ -672,12 +676,14 @@ int main()
         mesh.options.strideBytes = meshStride;
         mesh.options.payloadOffsetBytes = 4u;
         mesh.options.maxRecords = 2u;
+        mesh.options.srcArgsOffsetBytes = meshNativeOrigin;
+        mesh.options.knownSource = {meshWindowEnd, meshUpload->GetGPUVirtualAddress(), false, true, true};
         if (batched) {
             CHECK(SUCCEEDED(pass.OpenLiveBatch(list.Get(), meshScratch, 5u, generation, thread, nullptr, 0u, mesh)));
         } else {
             CHECK(SUCCEEDED(pass.Record(list.Get(), meshScratch, mesh.source, nullptr, mesh.options)));
         }
-        mesh.options.srcArgsOffsetBytes = 2u * meshStride;
+        mesh.options.srcArgsOffsetBytes = meshNativeOrigin + 2u * meshStride;
         mesh.options.dstArgsOffsetBytes = 2u * meshStride;
         mesh.options.flags = ScarlettIndirectClampPass::kFlagXboxMeshX;
         auto truncated = mesh;
@@ -698,6 +704,17 @@ int main()
         } else {
             CHECK(pass.Record(list.Get(), meshScratch, mesh.source, nullptr, truncated.options) == E_INVALIDARG);
             CHECK(SUCCEEDED(pass.Record(list.Get(), meshScratch, mesh.source, nullptr, mesh.options)));
+        }
+        // The neighboring record fits in the GPU resource. Both conversion
+        // paths must reject reading it through this projected window.
+        auto beyond = mesh;
+        beyond.options.srcArgsOffsetBytes = meshWindowEnd - meshStride;
+        beyond.options.dstArgsOffsetBytes = sizeof(meshInput) + meshStride;
+        beyond.options.maxRecords = 2u;
+        if (batched) {
+            CHECK(pass.AppendLiveBatchJob(meshScratch, 5u, generation, thread, beyond) == E_INVALIDARG);
+        } else {
+            CHECK(pass.Record(list.Get(), meshScratch, mesh.source, nullptr, beyond.options) == E_INVALIDARG);
         }
         pass.FinalizeListToCommon(list.Get(), meshScratch, batched ? appendedMeshProbe.Get() : nullptr);
         const UINT readAt = batched ? meshBatchAt : meshSingleAt;

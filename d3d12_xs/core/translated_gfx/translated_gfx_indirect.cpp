@@ -1,6 +1,7 @@
 #include "translated_gfx_internal.h"
 #include "../gpu_pass_profiler.h"
 #include "../binding/compute_pso_demand.h"
+#include "../binding/root_buffer_range.h"
 #include "../binding/translated_ia.h"
 #include "../cmdlist/cmdlist_core_internal.h"
 #include "../cmdlist_telemetry.h"
@@ -111,25 +112,16 @@ bool IndirectMeshProbeRequested() noexcept
     return enabled;
 }
 
-__declspec(noinline) ID3D12Resource* TryUnwrapComResourceRawSeh(
-    void* rawPtr, UINT64* outFallbackTitleVa = nullptr) noexcept
+__declspec(noinline) ID3D12Resource* TryGetIndirectComResourceRawSeh(
+    void* rawPtr, pc_compat::ScarlettResource** outProxy) noexcept
 {
-    if (outFallbackTitleVa) *outFallbackTitleVa = 0ull;
     if (!rawPtr || reinterpret_cast<UINT_PTR>(rawPtr) < 0x10000ull) return nullptr;
     __try {
         auto* unk = static_cast<IUnknown*>(rawPtr);
         void* srView = nullptr;
         if (SUCCEEDED(unk->QueryInterface(__uuidof(pc_compat::ScarlettResource), &srView)) && srView) {
-            auto* sr = static_cast<pc_compat::ScarlettResource*>(srView);
-            ID3D12Resource* nat = sr->NativeResourceIfMaterialized();
-            if (!nat) nat = sr->EnsureNative();
-            if (nat) {
-                nat->AddRef();
-            } else if (outFallbackTitleVa) {
-                *outFallbackTitleVa = sr->GetGPUVirtualAddress();
-            }
-            sr->Release();
-            return nat;
+            *outProxy = static_cast<pc_compat::ScarlettResource*>(srView);
+            return nullptr;
         }
         ID3D12Resource* direct = nullptr;
         if (SUCCEEDED(unk->QueryInterface(
@@ -159,15 +151,22 @@ __declspec(noinline) ID3D12CommandSignature* TryUnwrapCommandSignatureRawSeh(voi
 
 struct ResolvedIndirectBuffer {
     ComPtr<ID3D12Resource> resource;
-    UINT64 titleBaseVa = 0ull;
+    UINT64 titleVa = 0ull;
+    UINT64 bindingToken = 0ull;
     UINT64 byteOffset = 0ull;
     UINT64 remainingBytes = 0ull;
-    UINT64 widthBytes = 0ull;
     UINT64 gpuVa = 0ull;
     bool isUploadHeap = false;
     bool allowUav = false;
     bool allowGpuWrite = false;
     bool recordedUmaGpuCopy = false;
+
+    UINT64 TitleVaAtNativeOffset(UINT64 nativeOffset) const noexcept
+    {
+        if (!titleVa || nativeOffset < byteOffset) return 0ull;
+        const UINT64 delta = nativeOffset - byteOffset;
+        return delta < remainingBytes && delta <= UINT64_MAX - titleVa ? titleVa + delta : 0ull;
+    }
 };
 
 constexpr UINT64 InitialIndirectRefreshSpan(bool allowUav, UINT64 requestedBytes) noexcept
@@ -178,7 +177,7 @@ constexpr UINT64 InitialIndirectRefreshSpan(bool allowUav, UINT64 requestedBytes
 
 UmaBufferRefreshResult RefreshIndirectBuffer(
     ScarlettCommandList& list, ID3D12Resource* native, bool allowUav, UINT64 titleVa,
-    UINT64 offset, UINT64 bytes) noexcept
+    UINT64 offset, UINT64 bytes, UINT64 bindingToken) noexcept
 {
     auto& tracker = pc_compat::GpuWrittenResourceTracker::Instance();
     const bool hasGpuWriter = allowUav && tracker.QueryWriteEpoch(native) != 0ull;
@@ -192,7 +191,7 @@ UmaBufferRefreshResult RefreshIndirectBuffer(
     // An epoch can represent a wide UAV write with no recorded byte interval.
     // Recheck the full prologue write footprint even when the read itself is CPU-owned.
     refreshCtx.requireGpuReadOnlyUpload = hasGpuWriter;
-    return RefreshRegisteredUmaBufferAtVa(refreshCtx, native, titleVa, bytes);
+    return RefreshRegisteredUmaBufferAtVa(refreshCtx, native, titleVa, bytes, bindingToken);
 }
 
 bool ResolveIndirectBufferResource(
@@ -200,45 +199,85 @@ bool ResolveIndirectBufferResource(
     void* rawBuffer,
     UINT64 rawOffset,
     UINT64 minRequiredBytes,
+    UINT64 requestedBytes,
     ResolvedIndirectBuffer& out) noexcept
 try
 {
     out = {};
     if (!rawBuffer || minRequiredBytes == 0ull) return false;
-    UINT64 proxyFallbackTitleVa = 0ull;
-    UINT64 resolvedTitleVa = 0ull;
-    UINT64 resolvedTitleBaseVa = 0ull;
+    using Registry = pc_compat::ScarlettResourceAddressRegistry;
+    using Resource = pc_compat::ScarlettResource;
+    UINT64 titleVa = 0ull;
+    UINT64 bindingToken = 0ull;
+    UINT64 byteOffset = rawOffset;
+    UINT64 remainingBytes = UINT64_MAX;
+    Resource* queriedProxy = nullptr;
     ComPtr<ID3D12Resource> native;
-    native.Attach(TryUnwrapComResourceRawSeh(rawBuffer, &proxyFallbackTitleVa));
-    UINT64 effectiveOffset = rawOffset;
+    native.Attach(TryGetIndirectComResourceRawSeh(rawBuffer, &queriedProxy));
+    ComPtr<Resource> proxy;
+    proxy.Attach(queriedProxy);
+    if (proxy) {
+        const bool mayProject = proxy->MayMaterializeProjectedBuffer();
+        native = proxy->EnsureNative();
+        if (!native && mayProject) return false;
+        if (proxy->HasBufferProjection()) {
+            if (!proxy->TranslateBufferRange(byteOffset, minRequiredBytes)) return false;
+            remainingBytes = proxy->ScarlettDesc().Width - rawOffset;
+            bindingToken = proxy->BufferProjectionToken();
+            if (const UINT64 base = proxy->TitleAddress(); base && rawOffset <= UINT64_MAX - base) {
+                titleVa = base + rawOffset;
+            }
+        }
+    }
+
     if (!native) {
-        const UINT64 baseVa = (proxyFallbackTitleVa >= 0x10000ull)
-            ? proxyFallbackTitleVa
+        const UINT64 baseVa = proxy
+            ? proxy->GetGPUVirtualAddress()
             : static_cast<UINT64>(reinterpret_cast<UINT_PTR>(rawBuffer));
         if (baseVa < 0x10000ull || rawOffset > UINT64_MAX - baseVa) return false;
-        const UINT64 titleVa = baseVa + rawOffset;
+        const UINT64 requestedVa = baseVa + rawOffset;
         if (list.resourceRegistry) {
-            pc_compat::ScarlettResourceAddressRegistry::ResolveOptions opts{};
-            opts.preferredDimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-            opts.includeProxy = true;
-            opts.includeNative = true;
-            pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry entry{};
-            if (list.resourceRegistry->ResolveAny(titleVa, entry, opts)) {
-                if (!entry.native && entry.proxy &&
-                    entry.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-                    if (ID3D12Resource* mat = pc_compat::ScarlettResource::Unwrap(entry.proxy.Get())) {
-                        entry.native = mat;
-                        entry.desc = mat->GetDesc();
+            const Registry::ResolveOptions opts{
+                D3D12_RESOURCE_DIMENSION_BUFFER, /*includeProxy=*/true, /*includeNative=*/true};
+            Registry::ResolvedEntry entry{};
+            if (list.resourceRegistry->ResolveAny(baseVa, entry, opts) &&
+                entry.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+                entry.offset += rawOffset;
+                const auto remaining = [](const Registry::ResolvedEntry& view) noexcept {
+                    return binding_common::RootBufferRemaining(
+                        view.desc, view.offset, view.backingBytes, view.nativeBaseOffset);
+                };
+                if (requestedBytes > remaining(entry) && requestedBytes - 1ull <= UINT64_MAX - requestedVa) {
+                    // An address has no proxy identity. A short registration
+                    // can shadow a sufficient sibling at the same base only.
+                    const UINT64 lastVa = requestedVa + (requestedBytes - 1ull);
+                    Registry::ResolvedEntry candidate{};
+                    if (list.resourceRegistry->ResolveAny(lastVa, candidate, opts) &&
+                        candidate.baseAddress == entry.baseAddress && candidate.token != entry.token) {
+                        candidate.offset = entry.offset;
+                        candidate.exactBase = entry.offset == 0ull;
+                        if (requestedBytes <= remaining(candidate)) entry = std::move(candidate);
                     }
                 }
+            } else if (rawOffset != 0ull) {
+                if (!list.resourceRegistry->ResolveAny(requestedVa, entry, opts)) entry = {};
             }
-            if (entry.native && entry.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-                native = entry.native;
-                effectiveOffset = entry.offset;
-                resolvedTitleVa = titleVa;
-                resolvedTitleBaseVa = (entry.baseAddress != 0ull)
-                    ? entry.baseAddress
-                    : ((effectiveOffset <= titleVa) ? (titleVa - effectiveOffset) : 0ull);
+            if (entry.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+                // Re-read the exact registration when lazy materialization changes the native origin.
+                const auto* const entryProxy = entry.native ? nullptr : Resource::TryFromResource(entry.proxy.Get());
+                const bool mayProject = entryProxy && entryProxy->MayMaterializeProjectedBuffer();
+                Resource::MaterializeRegisteredBuffer(*list.resourceRegistry, requestedVa, entry);
+                if (entry.native) {
+                    remainingBytes = binding_common::RootBufferRemaining(
+                        entry.desc, entry.offset, entry.backingBytes, entry.nativeBaseOffset);
+                    if (remainingBytes < minRequiredBytes) return false;
+                    native = std::move(entry.native);
+                    byteOffset = entry.nativeBaseOffset + entry.offset;
+                    titleVa = requestedVa;
+                    bindingToken = entry.token;
+                } else if (entry.isProjectedBuffer || mayProject) {
+                    return false;
+                }
             }
         }
         if (!native && list.computeRegistry) {
@@ -246,12 +285,13 @@ try
             if (ID3D12Device* dev = ResolveDesktopDevice(list, devHold)) {
                 scarlett_compute::ResolvedRootGpuVa resolved{};
                 if (list.computeRegistry->UmaRootBuffers().Resolve(
-                        dev, titleVa, D3D12_ROOT_PARAMETER_TYPE_SRV, resolved) &&
+                        dev, requestedVa, D3D12_ROOT_PARAMETER_TYPE_SRV, resolved) &&
                     resolved.resource) {
                     const UINT64 baseGpu = resolved.resource->GetGPUVirtualAddress();
                     if (baseGpu && resolved.gpuVirtualAddress >= baseGpu) {
                         native = resolved.resource;
-                        effectiveOffset = resolved.gpuVirtualAddress - baseGpu;
+                        byteOffset = resolved.gpuVirtualAddress - baseGpu;
+                        remainingBytes = resolved.remainingBytes;
                     }
                 }
             }
@@ -263,11 +303,12 @@ try
     D3D12_GPU_VIRTUAL_ADDRESS baseGpuVa = native->GetGPUVirtualAddress();
     if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
         (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0 ||
-        !baseGpuVa || effectiveOffset > UINT64_MAX - baseGpuVa ||
-        ((baseGpuVa + effectiveOffset) & 3ull) != 0ull || (effectiveOffset & 3ull) != 0ull ||
-        effectiveOffset > desc.Width || minRequiredBytes > desc.Width - effectiveOffset) {
+        !baseGpuVa || byteOffset > UINT64_MAX - baseGpuVa ||
+        ((baseGpuVa + byteOffset) & 3ull) != 0ull || (byteOffset & 3ull) != 0ull || byteOffset > desc.Width) {
         return false;
     }
+    remainingBytes = (std::min)(remainingBytes, desc.Width - byteOffset);
+    if (remainingBytes < minRequiredBytes) return false;
     D3D12_HEAP_PROPERTIES heapProps{};
     bool isUpload = false;
     if (SUCCEEDED(native->GetHeapProperties(&heapProps, nullptr))) {
@@ -280,31 +321,27 @@ try
         (!isUpload && ((desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0));
     bool recordedUmaGpuCopy = false;
     if (list.resourceRegistry) {
-        UINT64 refreshTitleVa = resolvedTitleVa;
-        if (refreshTitleVa == 0ull) {
-            pc_compat::ScarlettResourceAddressRegistry::ResolveOptions regOpts{};
-            regOpts.preferredDimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-            regOpts.includeProxy = false;
-            regOpts.includeNative = false;
-            pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry regEntry{};
-            if (list.resourceRegistry->ResolveByNative(native.Get(), regEntry, regOpts) &&
-                regEntry.baseAddress != 0ull && effectiveOffset <= regEntry.backingBytes &&
-                regEntry.baseAddress <= UINT64_MAX - effectiveOffset) {
-                resolvedTitleBaseVa = regEntry.baseAddress;
-                refreshTitleVa = regEntry.baseAddress + effectiveOffset;
+        if (titleVa == 0ull) {
+            // A native pointer has no title projection. Never select another
+            // member of its backing simply because that binding is newer.
+            Registry::SpanMetadata entry{};
+            if (list.resourceRegistry->TryPeekUnprojectedBufferMetadata(native.Get(), entry) &&
+                entry.baseAddress && byteOffset < entry.backingBytes && byteOffset <= UINT64_MAX - entry.baseAddress) {
+                titleVa = entry.baseAddress + byteOffset;
+                bindingToken = entry.token;
             }
         }
-        if (refreshTitleVa != 0ull) {
-            const UINT64 refreshSpan = InitialIndirectRefreshSpan(allowUav, minRequiredBytes);
-            recordedUmaGpuCopy = RefreshIndirectBuffer(list, native.Get(), allowUav, refreshTitleVa,
-                effectiveOffset, refreshSpan).recordedGpuCopy;
+        if (titleVa != 0ull) {
+            const UINT64 refreshSpan = (std::min)(remainingBytes, InitialIndirectRefreshSpan(allowUav, minRequiredBytes));
+            recordedUmaGpuCopy = RefreshIndirectBuffer(list, native.Get(), allowUav, titleVa,
+                byteOffset, refreshSpan, bindingToken).recordedGpuCopy;
         }
     }
     out.resource = std::move(native);
-    out.titleBaseVa = resolvedTitleBaseVa;
-    out.byteOffset = effectiveOffset;
-    out.remainingBytes = desc.Width - effectiveOffset;
-    out.widthBytes = desc.Width;
+    out.titleVa = titleVa;
+    out.bindingToken = bindingToken;
+    out.byteOffset = byteOffset;
+    out.remainingBytes = remainingBytes;
     out.gpuVa = baseGpuVa;
     out.isUploadHeap = isUpload;
     out.allowUav = allowUav;
@@ -369,8 +406,8 @@ pc_compat::ScarlettIndirectClampPass::KnownBufferInfo MakeKnownBufferInfo(
     const ResolvedIndirectBuffer& buf) noexcept
 {
     return pc_compat::ScarlettIndirectClampPass::KnownBufferInfo{
-        buf.widthBytes, buf.gpuVa, buf.allowUav, buf.isUploadHeap,
-        buf.gpuVa != 0ull && buf.widthBytes > 0ull
+        buf.byteOffset + buf.remainingBytes, buf.gpuVa, buf.allowUav, buf.isUploadHeap,
+        buf.gpuVa != 0ull && buf.remainingBytes > 0ull
     };
 }
 
@@ -646,12 +683,11 @@ bool ClampIndirectChunk(
     // Resolution asks for one record. For a UAV-capable backing it does not
     // use the non-UAV 64 KiB floor, so a small first batch can still need refresh.
     const UINT64 initialRefreshSpan = InitialIndirectRefreshSpan(ctx.resolvedArg.allowUav, stride);
-    if (list.resourceRegistry && ctx.resolvedArg.titleBaseVa != 0ull &&
-        chunkSrcOffset <= UINT64_MAX - ctx.resolvedArg.titleBaseVa &&
+    const UINT64 chunkTitleVa = ctx.resolvedArg.TitleVaAtNativeOffset(chunkSrcOffset);
+    if (list.resourceRegistry && chunkTitleVa != 0ull &&
         (chunkSrcOffset > ctx.resolvedArg.byteOffset || clampArgBytes > initialRefreshSpan)) {
         const auto refreshRes = RefreshIndirectBuffer(list, ctx.resolvedArg.resource.Get(),
-            ctx.resolvedArg.allowUav, ctx.resolvedArg.titleBaseVa + chunkSrcOffset,
-            chunkSrcOffset, clampArgBytes);
+            ctx.resolvedArg.allowUav, chunkTitleVa, chunkSrcOffset, clampArgBytes, ctx.resolvedArg.bindingToken);
         if (refreshRes.recordedGpuCopy) {
             list.NotifyIndirectClampBarrierOrWrite(ctx.resolvedArg.resource.Get());
         }
@@ -744,7 +780,8 @@ bool ClampIndirectChunk(
         if (compatMut && allowWindow &&
             list.indirectClampScratch->ShouldOpenWalkingWindow(
                 ctx.resolvedArg.resource.Get(), chunkSrcOffset, clampOpts)) {
-            const UINT64 srcAvailRecs = (ctx.resolvedArg.widthBytes - chunkSrcOffset) / stride;
+            const UINT64 srcEnd = clampOpts.knownSource.widthBytes;
+            const UINT64 srcAvailRecs = (srcEnd - chunkSrcOffset) / stride;
             const UINT64 scrAvailRecs = (usedBytes <= capBytes) ? ((capBytes - usedBytes) / stride) : 0ull;
             const UINT curTotal = list.indirectClampScratch->LiveBatchTotalRecords();
             const UINT batchRemRecs = (curTotal < IndirectConversion::kMaxBatchTotalRecords)
@@ -943,9 +980,8 @@ bool ExecuteClampedIndirectChunks(
             return false;
         }
         if (sampleMesh) {
-            const UINT64 base = clampCtx.resolvedArg.titleBaseVa;
             const UINT64 payloadOffset = chunkSrcOffset + clampCtx.sig.payloadOffset;
-            const UINT64 titleVa = base && payloadOffset <= UINT64_MAX - base ? base + payloadOffset : 0u;
+            const UINT64 titleVa = clampCtx.resolvedArg.TitleVaAtNativeOffset(payloadOffset);
             sync_diag::Note(sync_diag::IndirectMeshProbe, sync_diag::Ptr(list.desktop.Get()),
                 list.recordingGeneration, sync_diag::Ptr(clampCtx.resolvedArg.resource.Get()),
                 payloadOffset, titleVa, list.recentOpTotal);
@@ -1181,13 +1217,14 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
     const bool hasCount = (countBuffer != nullptr);
 
     ResolvedIndirectBuffer resolvedArg{};
+    const UINT64 argumentBytes = static_cast<UINT64>(maxCount) * sigMeta.byteStride;
     if (!ResolveIndirectBufferResource(
-            *this, argBuffer, argOffset, static_cast<UINT64>(sigMeta.byteStride), resolvedArg)) {
+            *this, argBuffer, argOffset, static_cast<UINT64>(sigMeta.byteStride), argumentBytes, resolvedArg)) {
         return skipIndirect(IndirectSkipBucket::ArgResolve);
     }
     ResolvedIndirectBuffer resolvedCount{};
     if (hasCount &&
-        !ResolveIndirectBufferResource(*this, countBuffer, countOffset, 4ull, resolvedCount)) {
+        !ResolveIndirectBufferResource(*this, countBuffer, countOffset, sizeof(UINT), sizeof(UINT), resolvedCount)) {
         return skipIndirect(IndirectSkipBucket::CountResolve);
     }
 
