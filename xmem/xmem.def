@@ -28,6 +28,9 @@ EXPORTS
     XMemCompatQueryPhysicalAliases
     XMemCompatQueryPhysicalAliasesBatch
     XMemCompatQueryPhysicalLayoutBatch
+    XMemCompatAcquireDirectPhysicalLayoutLease
+    XMemCompatWithPhysicalLayoutLeases
+    XMemCompatReleasePhysicalLayoutLease
     XMemCompatQuerySectionRangeEpoch
     XMemCompatIsSectionRangeUnchanged
     XMemCompatWriteMappedChecked

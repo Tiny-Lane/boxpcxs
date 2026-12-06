@@ -146,6 +146,32 @@ BOOL WINAPI XMemCompatQueryPhysicalLayoutBatch(
     UINT32* requiredCount,
     UINT64* outMappingGen);
 
+typedef struct XMemCompatPhysicalLayoutLease XMemCompatPhysicalLayoutLease;
+typedef HRESULT (WINAPI* XMemCompatPhysicalLayoutOperation)(void* context);
+
+/* Captures complete, directly mapped, committed physical windows from the
+ * generation returned by XMemCompatQueryPhysicalLayoutBatch. The lease keeps
+ * the original backing sections alive. Mapping operations can still retire
+ * the virtual views and their PFNs. ERROR_RETRY means the snapshot changed or
+ * a window is no longer eligible. ERROR_BUSY means a mapping writer is active.
+ * On failure outLease is cleared. */
+HRESULT WINAPI XMemCompatAcquireDirectPhysicalLayoutLease(
+    const XMemCompatPhysicalAliasQuery* queries, UINT32 queryCount, UINT64 expectedMappingGen,
+    XMemCompatPhysicalLayoutLease** outLease);
+
+/* Revalidates all leases and calls operation with remap and PFN free excluded.
+ * Only the actual enqueue belongs in operation. Do not wait, reenter XMem, or
+ * acquire locks needed by XMem callers while the operation runs. On ERROR_BUSY
+ * retry outside submission locks. On ERROR_RETRY at least one observed view or
+ * physical page has retired. Both return without calling operation. The result
+ * of a called operation is returned unchanged. Preserve the lease through GPU
+ * completion when the submitted work uses its sections. */
+HRESULT WINAPI XMemCompatWithPhysicalLayoutLeases(
+    const XMemCompatPhysicalLayoutLease* const* leases, UINT32 leaseCount,
+    XMemCompatPhysicalLayoutOperation operation, void* context);
+
+void WINAPI XMemCompatReleasePhysicalLayoutLease(XMemCompatPhysicalLayoutLease* lease);
+
 /* Non-blocking accounting snapshot. Logical title allocation sizes and
  * live XMem-owned section commitment are different, overlapping views.
  * Section bytes are counted once per SectionBlock, not per mapped alias.

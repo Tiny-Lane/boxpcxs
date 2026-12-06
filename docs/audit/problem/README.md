@@ -46,6 +46,8 @@ C++ 求解器通过实测四窗的三段 PFN 布局和冲突变体。GPU 回归�
 
 重映射接口与实际 native 提交尚未建立共同的区间同步边界。当前队列页面映射入口会先处理本队列的异步和保留工作，XMem 物理 map、scatter 和 free 也可直接发生。映射通知适用于失效旧缓存。共享分配启用前，需覆盖已录制、已进入异步队列和已提交的绘制或计算，保活旧版本至 GPU 完成，并处理需要向旧物理身份交付的写入。 [GPU 页面映射入口](../../../d3d12_xs/core/queue_state/queue_exec_present.cpp) · [XMem 物理操作](../../../xmem/xmem_physical.cpp) · [Microsoft 多引擎同步](https://learn.microsoft.com/en-us/windows/win32/direct3d12/user-mode-heap-synchronization)
 
+XMem 已支持为直接映射的已提交物理区间保留 Section，并在同一组锁内验证映射和执行入队回调。真实散布 PFN 回归验证跨窗重叠、无关 remap 和同 Section 无关 PFN free、V2 回调中返回 busy、A-B-A 和存留 OS 视图上的已释放 PFN 拒绝入队、并发 remap 顺序与最后引用退休。XMem 全量测试和 GDKX 261000 内存 ABI 已通过。仍需 D3D12 转交这些引用和共享分配正常接线。 [实现](../../../xmem/xmem_compat.cpp) · [全量验证](../../../cache/physical-layout-lease-20261206-103933/xmem-build-and-tests.log) · [ABI](../../../cache/physical-layout-lease-20261206-103933/xmem-sdk-abi.log)
+
 定向回归覆盖同一资源上的多个投影、投影尾部、Root 缓存跨注册表复用、GPU-only IA、SRV/UAV 发布及 GPU 回读、原生偏移不同的即时和提交前 UMA 上传、失效 token 和 GPU 已写数据保留。D3D12 与内存 ABI 对照 GDKX 261000 通过。Phase 14 复现发现额外的热页在首次写入前已有故障冷却状态，夹具现使用没有旧故障记录的连续 16 页。Phase 26 的原生缓冲区夹具也显式隔离了已回收对象地址上的写入记录。保留原有断言后，D3D12 全套构建与测试通过。 [D3D12 测试](../../../d3d12_xs/test_binding_uma_coherency.cpp)
 
 后续 D3D12 全量回归验证了同一 native 上两个 title 偏移相等的窗口仍会正确复制，GPU 哨兵值与 Copy 发布后的 title 数据都正确。普通表回归覆盖整表和逐 SRV 缓存，direct-bindless 回归覆盖全堆扫描与同帧 token 更换。两条刷新路径分别更新各自的内容窗口。 [GPU 回归](../../../cache/alias-copy-validation-20261206-073748/build-and-tests.log)

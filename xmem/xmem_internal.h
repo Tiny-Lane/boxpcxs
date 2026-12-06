@@ -485,6 +485,7 @@ struct SectionBlock {
     std::atomic<uint64_t> committedPageCount{0};
     std::atomic<uint8_t*> persistentView{nullptr};
     std::mutex viewInitMutex;
+    UINT64 physicalFreeSerial = 0ull; // Guarded by XMemState::physicalLock.
     std::atomic<uint64_t> bulkMapEpoch{1ull};
     size_t mapEpochStripeCount = 1u;
     size_t mapEpochStripeMask = 0u;
@@ -653,6 +654,7 @@ struct ActiveMappingRecord {
     const void* allocationCaller = nullptr;
     ULONGLONG originalFlags = 0;
     DWORD viewProtect = 0;
+    UINT64 viewSerial = 0ull;
 };
 
 // Reverse index entry: one mapped view of a section.
@@ -732,6 +734,7 @@ struct XMemState {
     std::vector<PhysicalAllocChunk> physicalChunks;
     std::map<uintptr_t, PlaceholderRegion> placeholderRegions;
     std::map<uintptr_t, ActiveMappingRecord> activeMappings;
+    UINT64 nextViewSerial = 0ull; // Guarded by mappingLock and never reset on unmap.
     // Reverse index of activeMappings by backing section; maintained only through
     // RecordActiveMappingLocked / EraseActiveMappingLocked (guarded by mappingLock).
     std::unordered_map<const SectionBlock*, SectionViewIndex> sectionViews;

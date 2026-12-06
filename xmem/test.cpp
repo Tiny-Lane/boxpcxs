@@ -16,7 +16,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -2094,6 +2096,154 @@ bool TestPhase12aLockFreeSectionChunkEpochs(HMODULE xmem, const XMemExports& api
     return true;
 }
 
+bool TestDirectPhysicalLayoutLease(HMODULE xmem, const XMemExports& api) {
+    decltype(&XMemCompatTryGetStableMappingGeneration) getGeneration = nullptr;
+    decltype(&XMemCompatAcquireDirectPhysicalLayoutLease) acquire = nullptr;
+    decltype(&XMemCompatWithPhysicalLayoutLeases) submit = nullptr;
+    decltype(&XMemCompatReleasePhysicalLayoutLease) release = nullptr;
+    decltype(&XMemCompatQueryMemoryAccounting) accounting = nullptr;
+    UpdateGpuPageMappingsFn update = nullptr;
+    CHECK(ResolveSymbol(xmem, "XMemCompatTryGetStableMappingGeneration", getGeneration) &&
+          ResolveSymbol(xmem, "XMemCompatAcquireDirectPhysicalLayoutLease", acquire) &&
+          ResolveSymbol(xmem, "XMemCompatWithPhysicalLayoutLeases", submit) &&
+          ResolveSymbol(xmem, "XMemCompatReleasePhysicalLayoutLease", release) &&
+          ResolveSymbol(xmem, "XMemCompatQueryMemoryAccounting", accounting) &&
+          ResolveSymbol(xmem, "XMemCompatUpdateGpuPageMappingsV2", update),
+          "Physical layout lease exports missing");
+
+    using Lease = std::unique_ptr<XMemCompatPhysicalLayoutLease, decltype(release)>;
+    constexpr ULONG_PTR kPages = 4u;
+    ULONG_PTR primary[kPages]{}, other[1]{};
+    ULONG_PTR count = kPages, otherCount = 1u;
+    const DWORD flags = kXboxMem64kPages | PAGE_READWRITE;
+    CHECK(api.XMemAllocatePhysicalPages(flags, &count, primary) && count == kPages &&
+          api.XMemAllocatePhysicalPages(flags, &otherCount, other) && otherCount == 1u,
+          "Physical layout lease PFN allocations failed");
+    const auto reserve = [&](SIZE_T pages) {
+        return static_cast<uint8_t*>(api.XMemVirtualAlloc(
+            nullptr, pages * kPage64KiB, MEM_RESERVE | kXboxMem64kPages, 0x21ull, PAGE_READWRITE));
+    };
+    auto* const writer = reserve(3u);
+    auto* const peer = reserve(2u);
+    auto* const unrelated = reserve(1u);
+    CHECK(writer && peer && unrelated, "Physical layout lease reservations failed");
+    ULONG_PTR scattered[]{primary[0], primary[2], primary[3]};
+    CHECK(api.XMemMapPhysicalPages(writer, 3u, scattered) == writer &&
+          api.XMemMapPhysicalPages(peer, 2u, primary + 2u) == peer &&
+          api.XMemMapPhysicalPages(unrelated, 1u, other) == unrelated,
+          "Physical layout lease scatter/alias maps failed");
+
+    const XMemCompatPhysicalAliasQuery windows[]{
+        {reinterpret_cast<UINT64>(writer) + 16u, 3u * kPage64KiB - 16u},
+        {reinterpret_cast<UINT64>(peer), 2u * kPage64KiB}};
+    UINT64 generation = 0ull;
+    const auto capture = [&](UINT64 version, Lease& lease) {
+        XMemCompatPhysicalLayoutLease* result = nullptr;
+        const HRESULT hr = acquire(windows, 2u, version, &result);
+        lease.reset(result);
+        return hr;
+    };
+    Lease initial(nullptr, release), current(nullptr, release);
+    CHECK(getGeneration(&generation) && capture(generation, initial) == S_OK && initial,
+          "Could not lease both overlapping windows with scattered PFNs");
+
+    struct SubmitProbe {
+        static HRESULT WINAPI Count(void* ctx) {
+            ++*static_cast<UINT*>(ctx);
+            return S_FALSE;
+        }
+    };
+    UINT callbacks = 0u;
+    const auto enqueue = [&](const Lease& lease) {
+        const auto* ptr = lease.get();
+        return submit(&ptr, 1u, &SubmitProbe::Count, &callbacks);
+    };
+    CHECK(api.XMemMapPhysicalPages(unrelated, 1u, nullptr) == unrelated &&
+          api.XMemMapPhysicalPages(unrelated, 1u, other) == unrelated &&
+          capture(generation, current) == HRESULT_FROM_WIN32(ERROR_RETRY) && !current &&
+          enqueue(initial) == S_FALSE && callbacks == 1u,
+          "Unrelated remap changed an existing lease or admitted an old acquisition snapshot");
+
+    // A real V2 callback runs with the mapping lock exclusively held. An
+    // enqueue from that scope must fail without waiting for its own lock.
+    struct BatchProbe {
+        decltype(submit) submitFn;
+        const XMemCompatPhysicalLayoutLease* lease;
+        UINT* callbacks;
+        HRESULT observed = E_FAIL;
+        static void Report(void* ctx, UINT64, UINT64, bool) noexcept {
+            auto& probe = *static_cast<BatchProbe*>(ctx);
+            probe.observed = probe.submitFn(&probe.lease, 1u, &SubmitProbe::Count, probe.callbacks);
+        }
+    } probe{submit, initial.get(), &callbacks};
+    const ScarlettVmMappingOp replace{kIncrementing, 0u, 1u};
+    const ScarlettVmRange remap{reinterpret_cast<UINT64>(writer + kPage64KiB), 1u, 0u, &replace};
+    CHECK(update(1u, &remap, reinterpret_cast<UINT64>(unrelated), 1u, 0u,
+                 nullptr, nullptr, &BatchProbe::Report, &probe) &&
+          probe.observed == HRESULT_FROM_WIN32(ERROR_BUSY) && callbacks == 1u &&
+          api.XMemMapPhysicalPages(writer + kPage64KiB, 1u, primary + 2u) == writer + kPage64KiB &&
+          enqueue(initial) == HRESULT_FROM_WIN32(ERROR_RETRY) && callbacks == 1u,
+          "A-B-A remap incorrectly admitted the old view");
+    initial.reset();
+    CHECK(getGeneration(&generation) && capture(generation, current) == S_OK && current,
+          "Could not lease restored physical family");
+
+    // Freeing an unbound PFN in the same section does not retire a live view.
+    CHECK(api.XMemFreePhysicalPages(1u, primary + 1u) && enqueue(current) == S_FALSE && callbacks == 2u,
+          "Freeing an unrelated PFN in the same section rejected the live views");
+
+    // A concurrent remap cannot finish between validation and the callback.
+    using Event = std::unique_ptr<void, decltype(&CloseHandle)>;
+    Event remapStart(CreateEventW(nullptr, FALSE, FALSE, nullptr), CloseHandle);
+    Event remapDone(CreateEventW(nullptr, TRUE, FALSE, nullptr), CloseHandle);
+    CHECK(remapStart && remapDone, "Physical layout lease events failed");
+    bool remapSucceeded = false;
+    std::thread remapper([&] {
+        if (WaitForSingleObject(remapStart.get(), 5000u) != WAIT_OBJECT_0) return;
+        remapSucceeded = api.XMemMapPhysicalPages(writer, 1u, other) == writer;
+        SetEvent(remapDone.get());
+    });
+    struct EnqueueProbe {
+        HANDLE start;
+        HANDLE done;
+        static HRESULT WINAPI Check(void* ctx) {
+            const auto& probe = *static_cast<const EnqueueProbe*>(ctx);
+            return SetEvent(probe.start) && WaitForSingleObject(probe.done, 60u) == WAIT_TIMEOUT ? S_OK : E_FAIL;
+        }
+    } admission{remapStart.get(), remapDone.get()};
+    const auto* observed = current.get();
+    const HRESULT admitted = submit(&observed, 1u, &EnqueueProbe::Check, &admission);
+    remapper.join();
+    CHECK(admitted == S_OK && remapSucceeded && enqueue(current) == HRESULT_FROM_WIN32(ERROR_RETRY),
+          "Direct remap crossed the submission admission boundary");
+    current.reset();
+    CHECK(api.XMemMapPhysicalPages(writer, 1u, primary) == writer &&
+          getGeneration(&generation) && capture(generation, current) == S_OK && current,
+          "Could not recapture after the concurrent remap");
+
+    // Retiring a mapped PFN leaves its OS view intact until explicit unmap.
+    CHECK(api.XMemFreePhysicalPages(1u, primary + 2u) &&
+          enqueue(current) == HRESULT_FROM_WIN32(ERROR_RETRY) && callbacks == 2u,
+          "Retired PFN remained admissible through its old OS mapping");
+    CHECK(api.XMemMapPhysicalPages(writer, 3u, nullptr) == writer &&
+          api.XMemMapPhysicalPages(peer, 2u, nullptr) == peer &&
+          api.XMemFreePhysicalPages(1u, primary) &&
+          api.XMemFreePhysicalPages(1u, primary + 3u),
+          "Failed to retire the old alias family");
+    XMEM_COMPAT_MEMORY_ACCOUNTING retained{}, retired{};
+    CHECK(accounting(&retained), "Could not sample the retained section");
+    current.reset();
+    CHECK(accounting(&retired) && retired.sectionCount + 1u == retained.sectionCount &&
+          retired.sectionBytes < retained.sectionBytes,
+          "The old section must survive unmap/free and retire when its lease is released");
+    CHECK(api.XMemMapPhysicalPages(unrelated, 1u, nullptr) == unrelated &&
+          VirtualFree(unrelated, 0u, MEM_RELEASE) && VirtualFree(peer, 0u, MEM_RELEASE) &&
+          VirtualFree(writer, 0u, MEM_RELEASE) && api.XMemFreePhysicalPages(1u, other),
+          "Physical layout lease cleanup failed");
+    std::puts("PASS: Direct physical layout lease admits exact scatter/alias views, rejects A-B-A and free, and retains old sections");
+    return true;
+}
+
 bool TestPhase13aExternalMappingBoundsLockFree(HMODULE xmem, const XMemExports& api) {
     struct PageIdentityEntry {
         UINT64 cpuVa;
@@ -2182,6 +2332,7 @@ int main() {
         TestPhase10aBatchedCompatExports(xmem, api) &&
         TestPhase11aBatchedIdentityAndPageGuardV2(xmem, api) &&
         TestPhase12aLockFreeSectionChunkEpochs(xmem, api) &&
+        TestDirectPhysicalLayoutLease(xmem, api) &&
         TestPhase13aExternalMappingBoundsLockFree(xmem, api);
     FreeLibrary(xmem);
     if (ok) {

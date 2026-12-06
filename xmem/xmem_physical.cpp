@@ -922,6 +922,7 @@ BOOL WINAPI XMemFreePhysicalPages(
             PhysicalAllocChunk* chunk = FindPhysicalPageMutLocked(state, pfn, hint, idx);
             chunk->ClearLiveIndex(idx);
             if (chunk->section) {
+                ++chunk->section->physicalFreeSerial;
                 chunk->section->BumpPageMapEpoch(chunk->SectionOffsetForIndex(idx), chunk->pageSize);
             }
             --chunk->liveCount;

@@ -163,6 +163,7 @@ void EraseSectionViewLocked(
 
 ActiveMappingRecord& RecordActiveMappingLocked(XMemState& state, ActiveMappingRecord record) {
     const uintptr_t key = record.viewAddr;
+    record.viewSerial = ++state.nextViewSerial;
     auto mappingIt = state.activeMappings.find(key);
     const bool replacing = mappingIt != state.activeMappings.end();
     const bool oldWasExternal = replacing && (mappingIt->second.ownerRegionBase == 0u);

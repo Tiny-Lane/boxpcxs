@@ -8,6 +8,19 @@
 
 using namespace pc_compat::xmem;
 
+struct XMemCompatPhysicalLayoutLease {
+    struct Span {
+        std::shared_ptr<SectionBlock> section;
+        UINT64 titleVa;
+        SIZE_T bytes;
+        UINT64 firstPfn;
+        uintptr_t viewBase;
+        UINT64 viewSerial;
+        UINT64 physicalFreeSerial;
+    };
+    std::vector<Span> spans;
+};
+
 namespace {
 
 struct CompatSectionRun {
@@ -1405,6 +1418,96 @@ BOOL WINAPI XMemCompatQueryPhysicalLayoutBatch(
     return TRUE;
 } catch (...) {
     return FALSE;
+}
+
+HRESULT WINAPI XMemCompatAcquireDirectPhysicalLayoutLease(
+    const XMemCompatPhysicalAliasQuery* queries, UINT32 queryCount, UINT64 expectedMappingGen,
+    XMemCompatPhysicalLayoutLease** outLease) try {
+    if (!outLease) return E_POINTER;
+    *outLease = nullptr;
+    if (!queries || !queryCount || !expectedMappingGen) return E_INVALIDARG;
+    for (UINT32 i = 0u; i < queryCount; ++i) {
+        const auto& query = queries[i];
+        if (query.startTitleVa < 0x10000ull || !query.totalBytes ||
+            query.totalBytes > UINTPTR_MAX - query.startTitleVa) return E_INVALIDARG;
+    }
+
+    UINT64 generation = 0ull;
+    if (!XMemCompatTryGetStableMappingGeneration(&generation)) return HRESULT_FROM_WIN32(ERROR_BUSY);
+    if (generation != expectedMappingGen) return HRESULT_FROM_WIN32(ERROR_RETRY);
+
+    auto lease = std::make_unique<XMemCompatPhysicalLayoutLease>();
+    auto& state = State();
+    SrwSharedLock mapping(state.mappingLock, std::try_to_lock);
+    if (!mapping.owns_lock()) return HRESULT_FROM_WIN32(ERROR_BUSY);
+    SrwSharedLock physical(state.physicalLock, std::try_to_lock);
+    if (!physical.owns_lock()) return HRESULT_FROM_WIN32(ERROR_BUSY);
+    if (XMemCompatGetMappingGeneration() != expectedMappingGen) return HRESULT_FROM_WIN32(ERROR_RETRY);
+
+    for (UINT32 i = 0; i < queryCount; ++i) {
+        const auto& query = queries[i];
+        const UINT64 end = query.startTitleVa + query.totalBytes;
+        for (UINT64 cursor = query.startTitleVa; cursor < end;) {
+            const auto mapped = FindMappingContainingLocked(state, static_cast<uintptr_t>(cursor));
+            // A logical peer could acquire its own direct mapping without
+            // touching this section. Admit only explicit views until the
+            // logical route itself can be versioned.
+            if (mapped == state.activeMappings.end()) return HRESULT_FROM_WIN32(ERROR_RETRY);
+            const auto& view = mapped->second;
+            const auto bytes = static_cast<SIZE_T>((std::min)(end - cursor,
+                UINT64{view.viewSize} - (cursor - view.viewAddr)));
+            UINT64 pfn = 0ull;
+            if (!view.viewSerial || QueryMappedIdentityLocked(state, cursor, cursor, bytes, pfn) != 1)
+                return HRESULT_FROM_WIN32(ERROR_RETRY);
+            lease->spans.push_back({view.section, cursor, bytes, pfn, view.viewAddr,
+                view.viewSerial, view.section->physicalFreeSerial});
+            cursor += bytes;
+        }
+    }
+    *outLease = lease.release();
+    return S_OK;
+} catch (const std::bad_alloc&) {
+    return E_OUTOFMEMORY;
+} catch (...) {
+    return E_FAIL;
+}
+
+HRESULT WINAPI XMemCompatWithPhysicalLayoutLeases(
+    const XMemCompatPhysicalLayoutLease* const* leases, UINT32 leaseCount,
+    XMemCompatPhysicalLayoutOperation operation, void* context) {
+    if (!leases || !leaseCount || !operation) return E_INVALIDARG;
+    UINT64 generation = 0ull;
+    if (!XMemCompatTryGetStableMappingGeneration(&generation)) return HRESULT_FROM_WIN32(ERROR_BUSY);
+
+    auto& state = State();
+    // This entry can run under a native queue's submit lock. Never wait for
+    // a mapping writer, whose caller may itself need to drain a queue.
+    SrwSharedLock mapping(state.mappingLock, std::try_to_lock);
+    if (!mapping.owns_lock()) return HRESULT_FROM_WIN32(ERROR_BUSY);
+    SrwSharedLock physical(state.physicalLock, std::try_to_lock);
+    if (!physical.owns_lock()) return HRESULT_FROM_WIN32(ERROR_BUSY);
+    for (UINT32 i = 0u; i < leaseCount; ++i) {
+        const auto* lease = leases[i];
+        if (!lease) return E_INVALIDARG;
+        for (const auto& span : lease->spans) {
+            const auto view = state.activeMappings.find(span.viewBase);
+            if (view == state.activeMappings.end() || view->second.viewSerial != span.viewSerial)
+                return HRESULT_FROM_WIN32(ERROR_RETRY);
+            // Remapping an unrelated alias is irrelevant to this view.
+            // Freeing a PFN can leave the view installed, so verify exact
+            // liveness if this section has seen any physical retirement.
+            if (span.section->physicalFreeSerial != span.physicalFreeSerial) {
+                UINT64 pfn = 0ull;
+                if (QueryMappedIdentityLocked(state, span.titleVa, span.titleVa, span.bytes, pfn) != 1 ||
+                    pfn != span.firstPfn) return HRESULT_FROM_WIN32(ERROR_RETRY);
+            }
+        }
+    }
+    return operation(context);
+}
+
+void WINAPI XMemCompatReleasePhysicalLayoutLease(XMemCompatPhysicalLayoutLease* lease) {
+    delete lease;
 }
 
 // Captures a lock-free section-chunk map epoch token for a directly mapped XMem
