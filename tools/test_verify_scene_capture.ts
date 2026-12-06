@@ -3,7 +3,7 @@ import { mkdtempSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { findSlot86Producer, verify } from './verify_scene_capture.ts';
+import { findSlot86Producer, packSourceChecks, verify } from './verify_scene_capture.ts';
 
 function sceneWordPath(stride: number, format: number, structureStride = 0) {
   const resource = '2000';
@@ -108,6 +108,54 @@ test('Pack lists submitted after the confirmed Present cannot satisfy or invalid
     ok(result.issues.some(issue => issue.includes('0x1236/56/12')));
   } finally {
     unlinkSync(sidecar);
+    rmdirSync(folder);
+  }
+});
+
+test('Pack source comparison requires matching CPU provenance and a causally ordered upload slice', () => {
+  const folder = mkdtempSync(join(tmpdir(), 'pack-source-verifier-'));
+  const cpuFile = join(folder, 'cpu.bin');
+  const uploadFile = join(folder, 'upload.bin');
+  try {
+    // The first GPU word differs from its CPU snapshot and matches staging.
+    // The second GPU word has only a CPU snapshot.
+    writeFileSync(cpuFile, Buffer.from([3, 0, 0, 0, 8, 0, 0, 0]));
+    writeFileSync(uploadFile, Buffer.from([5, 0, 0, 0]));
+    const cpu = { name: 'terrain-pack-cpu-source', line: 1, fields: {
+      list: '1234', recording: '2', op: '6', 'recorded-present': '9289', resource: '8000',
+      begin: '0x1000', end: '0x1008', format: '42', token: '0x1', bytes: '8', state: 'saved', file: 'cpu.bin',
+    }};
+    const staging = { name: 'terrain-pack-staging', line: 2, fields: {
+      list: '2345', queue: '4000', 'fence-object': '5000', fence: '3',
+      'copy-index': '4', dst: '8000', src: '9000', 'dst-offset': '0x1000', 'src-offset': '0x1100',
+      binding: '0x1', bytes: '4', state: 'saved', file: 'upload.bin',
+    }};
+    const producer = { identity: '0x1234/2/6', recordedPresent: '9289',
+      submit: { kind: 52, seq: 5n, words: [0x6000n, 0x7000n, 4n] },
+      views: [{ slot: '0', format: '42', stride: '4', resource: '8000', begin: '0x1000', end: '0x1008' }],
+      edges: [],
+      records: [5, 8].map((value, lane) => {
+        const record = new Uint32Array(20);
+        record[0] = value;
+        record[11] = lane;
+        return record;
+      }),
+    };
+    const upload = [
+      { kind: 66, seq: 1n, words: [0x2345n, 0x8000n, 0x9000n, 0xffcn, 0x10fcn, 16n, 4n] },
+      { kind: 52, seq: 2n, words: [0x4000n, 0x5000n, 3n] },
+    ];
+    const wait = { kind: 53, seq: 3n, words: [0x6000n, 0x7000n, 3n, 0x5000n, 3n] };
+    const [unproven] = packSourceChecks(folder, [cpu, staging], upload, [producer]);
+    equal(unproven.uploadCompared, 0);
+    const [proven] = packSourceChecks(folder, [cpu, staging], [...upload, wait], [producer]);
+    equal(proven.cpuCompared, 2);
+    equal(proven.cpuDifferent, 1);
+    equal(proven.uploadCompared, 1);
+    equal(proven.uploadDifferent, 0);
+  } finally {
+    unlinkSync(cpuFile);
+    unlinkSync(uploadFile);
     rmdirSync(folder);
   }
 });

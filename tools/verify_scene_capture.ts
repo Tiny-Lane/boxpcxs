@@ -17,6 +17,7 @@ type Candidate = {
 type ArchiveEntry = { seq: bigint; kind: number; words: bigint[] };
 type Producer = {
   identity: string;
+  recordedPresent?: string;
   submit: ArchiveEntry;
   views: Fields[];
   edges: Fields[];
@@ -174,7 +175,7 @@ function readProducers(directory: string, events: Event[], archive: ArchiveEntry
       issues.push(`PackInstances ${identity}: verified ${records.length} store and post-read records, reported ${captured}`);
       continue;
     }
-    producers.push({ identity, submit, views, records,
+    producers.push({ identity, recordedPresent: fields['recorded-present'], submit, views, records,
       edges: siblingEvents.filter(event => event.name === 'terrain-pack-edge').map(event => event.fields) });
   }
   if (!producers.length) issues.push('no retired PackInstances producer with a verified GPU byte artifact');
@@ -182,11 +183,15 @@ function readProducers(directory: string, events: Event[], archive: ArchiveEntry
 }
 
 function orderedBefore(producer: Producer, consumer: ArchiveEntry, archive: ArchiveEntry[]): boolean {
-  const [queue, fenceObject, fence] = producer.submit.words;
   const consumerSubmit = archive.find(entry => entry.kind === 52 &&
     entry.words[0] === consumer.words[0] && entry.words[1] === consumer.words[4] &&
     entry.words[2] === consumer.words[5]);
-  if (!consumerSubmit || producer.submit.seq >= consumerSubmit.seq) return false;
+  return consumerSubmit !== undefined && submissionsOrdered(producer.submit, consumerSubmit, archive);
+}
+
+function submissionsOrdered(source: ArchiveEntry, consumerSubmit: ArchiveEntry, archive: ArchiveEntry[]): boolean {
+  const [queue, fenceObject, fence] = source.words;
+  if (source.seq >= consumerSubmit.seq) return false;
   if (queue === consumerSubmit.words[0] && fenceObject === consumerSubmit.words[1]) {
     return fence < consumerSubmit.words[2];
   }
@@ -200,7 +205,85 @@ function orderedBefore(producer: Producer, consumer: ArchiveEntry, archive: Arch
   return archive.some(commit => commit.kind === 51 && commit.words[3] === fenceObject &&
     commit.words[4] === fence && commit.seq < consumerSubmit.seq &&
     archive.some(end => end.kind === 50 && end.words[0] === commit.words[1] && end.words[1] === commit.words[2] &&
-      end.words[2] === 0n && end.words[3] === fence && end.seq > producer.submit.seq && end.seq < consumerSubmit.seq));
+      end.words[2] === 0n && end.words[3] === fence && end.seq > source.seq && end.seq < consumerSubmit.seq));
+}
+
+export function packSourceChecks(directory: string, events: Event[], archive: ArchiveEntry[], producers: Producer[]) {
+  const cpuEvents = events.filter(event => event.name === 'terrain-pack-cpu-source');
+  if (!cpuEvents.length) return [];
+  const copyEvents = archive.filter(event => event.kind === 66);
+  const submitEvents = archive.filter(event => event.kind === 52);
+  const fileBytes = (fields: Fields) => {
+    const size = integer(fields.bytes);
+    const file = fields.file;
+    if (!size || size > 0x100000n || !file || file !== basename(file) ||
+        !/^[a-z0-9_.-]+\.bin$/i.test(file)) return undefined;
+    const path = join(directory, file);
+    return BigInt(fileSize(path) ?? 0) === size ? readFileSync(path) : undefined;
+  };
+  const uploads = events.filter(({ name, fields }) => name === 'terrain-pack-staging' && fields.state === 'saved')
+    .flatMap(({ fields }) => {
+      const offset = integer(fields['dst-offset']);
+      const source = integer(fields['src-offset']);
+      const count = integer(fields.bytes);
+      const list = hex(fields.list);
+      const dst = hex(fields.dst);
+      const src = hex(fields.src);
+      const order = integer(fields['copy-index']);
+      const submit = submitEvents.find(event => event.words[0].toString(16) === hex(fields.queue) &&
+        event.words[1].toString(16) === hex(fields['fence-object']) && event.words[2] === integer(fields.fence));
+      if (!dst || !src || !list || offset === undefined || source === undefined || !count ||
+          order === undefined || !submit) return [];
+      const copy = copyEvents.findLast(({ seq, words }) => seq < submit.seq && words[0].toString(16) === list &&
+        words[1].toString(16) === dst && words[2].toString(16) === src && words[6] === order &&
+        offset >= words[3] && offset + count <= words[3] + words[5] && source === words[4] + offset - words[3]);
+      return copy ? [{ fields, submit, offset, count, order }] : [];
+    });
+
+  return producers.map(producer => {
+    const cpu = cpuEvents.filter(({ fields }) => candidateIdentity(fields) === producer.identity &&
+      fields['recorded-present'] === producer.recordedPresent);
+    const cpuFields = cpu.length === 1 ? cpu[0].fields : undefined;
+    const srv = producer.views.find(view => view.slot === '0' && view.format === '42' && view.stride === '4');
+    const begin = integer(srv?.begin);
+    const end = integer(srv?.end);
+    const validCpu = cpuFields && srv && begin !== undefined && end !== undefined && end > begin &&
+      ['saved', 'partial'].includes(cpuFields.state) && hex(cpuFields.resource) === hex(srv.resource) &&
+      integer(cpuFields.begin) === begin && integer(cpuFields.end) === end && cpuFields.format === '42';
+    const cpuFile = validCpu ? fileBytes(cpuFields) : undefined;
+    const cpuBytes = cpuFile && begin !== undefined && end !== undefined && BigInt(cpuFile.length) <= end - begin
+      ? cpuFile : undefined;
+    const exactUploads = validCpu && cpuFields ? uploads.filter(upload =>
+      hex(upload.fields.dst) === hex(srv.resource) && integer(upload.fields.binding) === integer(cpuFields.token) &&
+      upload.offset < end && upload.offset + upload.count > begin && submissionsOrdered(upload.submit, producer.submit, archive)) : [];
+    exactUploads.sort((a, b) => a.submit.seq === b.submit.seq
+      ? (a.order > b.order ? -1 : a.order < b.order ? 1 : 0) : a.submit.seq > b.submit.seq ? -1 : 1);
+
+    const result = { identity: producer.identity, gpuRecords: producer.records.length,
+      cpuState: cpuFields?.state ?? (cpu.length > 1 ? 'ambiguous' : 'absent'),
+      cpuCompared: 0, cpuDifferent: 0, orderedUploadRecords: exactUploads.length, uploadCompared: 0, uploadDifferent: 0 };
+    const uploadBytes = new Map<object, Buffer | undefined>();
+    for (const record of producer.records) {
+      // Diagnostic DXIL records the slot0 DWORD and the exact lane index used
+      // by its R32_UINT BufferLoad. Each word is compared without conversion.
+      const offset = record[11] * 4;
+      if (cpuBytes && offset + 4 <= cpuBytes.length) {
+        ++result.cpuCompared;
+        result.cpuDifferent += Number(cpuBytes.readUInt32LE(offset) !== record[0]);
+      }
+      if (begin === undefined || end === undefined || begin + BigInt(offset) + 4n > end) continue;
+      const address = begin + BigInt(offset);
+      const upload = exactUploads.find(slice => slice.offset <= address && address + 4n <= slice.offset + slice.count);
+      if (!upload) continue;
+      if (!uploadBytes.has(upload)) uploadBytes.set(upload, fileBytes(upload.fields));
+      const bytes = uploadBytes.get(upload);
+      if (bytes) {
+        ++result.uploadCompared;
+        result.uploadDifferent += Number(bytes.readUInt32LE(Number(address - upload.offset)) !== record[0]);
+      }
+    }
+    return result;
+  });
 }
 
 function matchesOutput(producer: Producer, resource: string, offset: bigint, view: Fields, address: bigint) {
@@ -536,9 +619,10 @@ export function verify(directory: string, frame: number, points: Point[], minCan
       issues.push(`ROI ${point}: no complete Mesh candidate covers this point`);
     }
   }
+  const packSources = packSourceChecks(directory, events, archive, producers);
   return { passed: issues.length === 0, directory, frame, present: presentID ?? null,
     tokens: frameToken ?? [], snapshots: closeSnapshots, drawBeforeSnapshots: seenSnapshots.size - closeSnapshots,
-    completeCandidates: complete.length, issues, candidates };
+    completeCandidates: complete.length, issues, candidates, packSources };
 }
 
 function verifyCandidates(directory: string, tag: string, events: Event[], present: string | undefined,
