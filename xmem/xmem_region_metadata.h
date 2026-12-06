@@ -170,6 +170,15 @@ HRESULT WINAPI XMemCompatWithPhysicalLayoutLeases(
     const XMemCompatPhysicalLayoutLease* const* leases, UINT32 leaseCount,
     XMemCompatPhysicalLayoutOperation operation, void* context);
 
+/* Publishes completed GPU bytes to a captured window's original physical
+ * allocation, including across a title VA remap. The original window base and
+ * range must match the lease, and src must remain readable. A retired PFN
+ * anywhere in the destination rejects the transfer before any copy. Call
+ * from fence completion, outside queue and XMem admission locks. */
+HRESULT WINAPI XMemCompatWriteLeasedPhysicalRange(
+    const XMemCompatPhysicalLayoutLease* lease, UINT64 windowTitleVa,
+    SIZE_T byteOffset, const void* src, SIZE_T bytes);
+
 void WINAPI XMemCompatReleasePhysicalLayoutLease(XMemCompatPhysicalLayoutLease* lease);
 
 /* Non-blocking accounting snapshot. Logical title allocation sizes and

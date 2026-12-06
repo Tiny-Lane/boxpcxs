@@ -30,6 +30,7 @@ EXPORTS
     XMemCompatQueryPhysicalLayoutBatch
     XMemCompatAcquireDirectPhysicalLayoutLease
     XMemCompatWithPhysicalLayoutLeases
+    XMemCompatWriteLeasedPhysicalRange
     XMemCompatReleasePhysicalLayoutLease
     XMemCompatQuerySectionRangeEpoch
     XMemCompatIsSectionRangeUnchanged

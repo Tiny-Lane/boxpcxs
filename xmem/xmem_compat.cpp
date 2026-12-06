@@ -14,11 +14,19 @@ struct XMemCompatPhysicalLayoutLease {
         UINT64 titleVa;
         SIZE_T bytes;
         UINT64 firstPfn;
+        UINT64 sectionOffset;
         uintptr_t viewBase;
         UINT64 viewSerial;
         UINT64 physicalFreeSerial;
     };
+    struct Window {
+        UINT64 titleVa;
+        UINT64 bytes;
+        size_t firstSpan;
+        size_t spanCount;
+    };
     std::vector<Span> spans;
+    std::vector<Window> windows;
 };
 
 namespace {
@@ -622,6 +630,28 @@ bool ResolvePoolCPageLocked(
 // when physicalLockHeld is true; otherwise physicalLock is acquired lazily only
 // after activeMappings confirms a physical view, preserving mappingLock -> physicalLock).
 // PFNs are never reused; a freed PFN is invalid even if an OS view remains.
+bool IsSectionPfnRangeLiveLocked(const XMemState& state, const SectionBlock& section,
+                                 UINT64 firstPfn, UINT64 sectionOffset, SIZE_T bytes) noexcept {
+    const UINT64 inPage = sectionOffset % kPage4KiB;
+    const UINT64 pageOffset = sectionOffset - inPage;
+    const UINT64 lastPfn = firstPfn + (inPage + bytes - 1u) / kPage4KiB;
+    for (UINT64 pfn = firstPfn; pfn <= lastPfn;) {
+        const auto chunk = std::upper_bound(state.physicalChunks.begin(), state.physicalChunks.end(), pfn,
+            [](UINT64 value, const PhysicalAllocChunk& c) { return value < c.firstPfn; });
+        if (chunk == state.physicalChunks.begin()) return false;
+        const auto& c = *std::prev(chunk);
+        if (pfn >= c.endPfn || !c.pfnStride || c.section.get() != &section) return false;
+        const auto idx = (pfn - c.firstPfn) / c.pfnStride;
+        if (!c.IsLiveIndex(idx)) return false;
+        const UINT64 basePfn = c.firstPfn + idx * c.pfnStride;
+        const UINT64 expected = c.SectionOffsetForIndex(idx) + (pfn - basePfn) * kPage4KiB;
+        if (expected != pageOffset + (pfn - firstPfn) * kPage4KiB) return false;
+        if (lastPfn - pfn < c.pfnStride - (pfn - basePfn)) break;
+        pfn = basePfn + c.pfnStride;
+    }
+    return true;
+}
+
 // 1 = tracked physical range, 0 = ordinary CPU allocation, -1 = invalid.
 int QueryMappedIdentityLocked(XMemState& state, UINT64 titleVa, UINT64 cpuVa,
                               SIZE_T bytes, UINT64& identity,
@@ -696,24 +726,8 @@ int QueryMappedIdentityLocked(XMemState& state, UINT64 titleVa, UINT64 cpuVa,
         const UINT64 pfnBegin = view.pfn + offset / kPage4KiB;
         if (viewOffset != firstSectionOffset + delta ||
             pfnBegin != firstPfn + (firstPageOffset + delta) / kPage4KiB ||
-            (requireCommitted &&
-             !section->AreSectionPagesCommitted(viewOffset, static_cast<SIZE_T>(span)))) return -1;
-        const UINT64 lastPfn = view.pfn + (offset + span - 1u) / kPage4KiB;
-        for (UINT64 pfn = pfnBegin; pfn <= lastPfn;) {
-            const auto chunk = std::upper_bound(state.physicalChunks.begin(), state.physicalChunks.end(), pfn,
-                [](UINT64 value, const PhysicalAllocChunk& c) { return value < c.firstPfn; });
-            if (chunk == state.physicalChunks.begin()) return -1;
-            const auto& c = *std::prev(chunk);
-            if (pfn >= c.endPfn || !c.pfnStride || c.section.get() != section) return -1;
-            const auto idx = (pfn - c.firstPfn) / c.pfnStride;
-            if (!c.IsLiveIndex(idx)) return -1;
-            const UINT64 basePfn = c.firstPfn + idx * c.pfnStride;
-            const UINT64 expected = c.SectionOffsetForIndex(idx) + (pfn - basePfn) * kPage4KiB;
-            const UINT64 actual = view.sectionOffset + (pfn - view.pfn) * kPage4KiB;
-            if (expected != actual) return -1;
-            if (lastPfn - pfn < c.pfnStride - (pfn - basePfn)) break;
-            pfn = basePfn + c.pfnStride;
-        }
+            (requireCommitted && !section->AreSectionPagesCommitted(viewOffset, span)) ||
+            !IsSectionPfnRangeLiveLocked(state, *section, pfnBegin, viewOffset, span)) return -1;
         cursor += span;
     }
     identity = firstPfn;
@@ -1437,6 +1451,7 @@ HRESULT WINAPI XMemCompatAcquireDirectPhysicalLayoutLease(
     if (generation != expectedMappingGen) return HRESULT_FROM_WIN32(ERROR_RETRY);
 
     auto lease = std::make_unique<XMemCompatPhysicalLayoutLease>();
+    lease->windows.reserve(queryCount);
     auto& state = State();
     SrwSharedLock mapping(state.mappingLock, std::try_to_lock);
     if (!mapping.owns_lock()) return HRESULT_FROM_WIN32(ERROR_BUSY);
@@ -1446,6 +1461,7 @@ HRESULT WINAPI XMemCompatAcquireDirectPhysicalLayoutLease(
 
     for (UINT32 i = 0; i < queryCount; ++i) {
         const auto& query = queries[i];
+        const size_t firstSpan = lease->spans.size();
         const UINT64 end = query.startTitleVa + query.totalBytes;
         for (UINT64 cursor = query.startTitleVa; cursor < end;) {
             const auto mapped = FindMappingContainingLocked(state, static_cast<uintptr_t>(cursor));
@@ -1459,10 +1475,12 @@ HRESULT WINAPI XMemCompatAcquireDirectPhysicalLayoutLease(
             UINT64 pfn = 0ull;
             if (!view.viewSerial || QueryMappedIdentityLocked(state, cursor, cursor, bytes, pfn) != 1)
                 return HRESULT_FROM_WIN32(ERROR_RETRY);
-            lease->spans.push_back({view.section, cursor, bytes, pfn, view.viewAddr,
+            const UINT64 sectionOffset = view.sectionOffset + (cursor - view.viewAddr);
+            lease->spans.push_back({view.section, cursor, bytes, pfn, sectionOffset, view.viewAddr,
                 view.viewSerial, view.section->physicalFreeSerial});
             cursor += bytes;
         }
+        lease->windows.push_back({query.startTitleVa, query.totalBytes, firstSpan, lease->spans.size() - firstSpan});
     }
     *outLease = lease.release();
     return S_OK;
@@ -1504,6 +1522,61 @@ HRESULT WINAPI XMemCompatWithPhysicalLayoutLeases(
         }
     }
     return operation(context);
+}
+
+HRESULT WINAPI XMemCompatWriteLeasedPhysicalRange(
+    const XMemCompatPhysicalLayoutLease* lease, UINT64 windowTitleVa,
+    SIZE_T byteOffset, const void* src, SIZE_T bytes) try {
+    if (!lease || !src || !bytes || bytes > UINTPTR_MAX - reinterpret_cast<UINT_PTR>(src)) return E_INVALIDARG;
+    const auto window = std::find_if(lease->windows.begin(), lease->windows.end(), [&](const auto& w) {
+        return w.titleVa == windowTitleVa && byteOffset <= w.bytes && bytes <= w.bytes - byteOffset;
+    });
+    if (window == lease->windows.end()) return E_INVALIDARG;
+
+    struct Write {
+        const XMemCompatPhysicalLayoutLease::Span* captured;
+        uint8_t* destination;
+        UINT64 sectionOffset;
+        SIZE_T bytes;
+    };
+    std::vector<Write> writes;
+    const UINT64 start = windowTitleVa + byteOffset;
+    const UINT64 end = start + bytes;
+    const auto first = lease->spans.begin() + window->firstSpan;
+    const auto last = first + window->spanCount;
+    auto it = std::upper_bound(first, last, start,
+        [](UINT64 va, const auto& span) { return va < span.titleVa + span.bytes; });
+    for (; it != last && it->titleVa < end; ++it) {
+        const UINT64 lo = (std::max)(start, it->titleVa);
+        const UINT64 hi = (std::min)(end, it->titleVa + it->bytes);
+        const UINT64 destination = it->sectionOffset + (lo - it->titleVa);
+        // Independently owned section views stay valid across title remaps.
+        // Prepare the views before taking the physical lock or writing data.
+        auto* base = it->section->EnsurePersistentView();
+        if (!base) return E_OUTOFMEMORY;
+        writes.push_back({&*it, base + destination, destination, hi - lo});
+    }
+
+    auto& state = State();
+    SrwSharedLock physical(state.physicalLock);
+    for (const auto& write : writes) {
+        const auto& span = *write.captured;
+        const UINT64 delta = write.sectionOffset - span.sectionOffset;
+        const UINT64 firstPfn = span.firstPfn + (span.sectionOffset % kPage4KiB + delta) / kPage4KiB;
+        if (span.physicalFreeSerial != span.section->physicalFreeSerial &&
+            !IsSectionPfnRangeLiveLocked(state, *span.section, firstPfn, write.sectionOffset, write.bytes)) {
+            return HRESULT_FROM_WIN32(ERROR_RETRY);
+        }
+    }
+    const auto* source = static_cast<const uint8_t*>(src);
+    for (const auto& write : writes) {
+        if (!CopyMappedBytesGuarded(reinterpret_cast<UINT64>(write.destination), source, write.bytes))
+            return HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
+        source += write.bytes;
+    }
+    return S_OK;
+} catch (...) {
+    return E_OUTOFMEMORY;
 }
 
 void WINAPI XMemCompatReleasePhysicalLayoutLease(XMemCompatPhysicalLayoutLease* lease) {
