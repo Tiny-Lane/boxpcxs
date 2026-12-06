@@ -8652,7 +8652,7 @@ struct DeferredMirrorTestDecoder {
                 auto& decoder = *static_cast<DeferredMirrorTestDecoder*>(context);
                 D3D12_RESOURCE_DESC resource{};
                 D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
-                if (req.isUav || req.resLen != sizeof(resource) || req.viewLen != sizeof(srv)) return false;
+                if (req.isUav || req.resLen != sizeof(resource) || req.viewLen < sizeof(srv)) return false;
                 std::memcpy(&resource, req.resBytes, sizeof(resource));
                 std::memcpy(&srv, req.viewBytes, sizeof(srv));
                 if (srv.ViewDimension == D3D12_SRV_DIMENSION_BUFFER && decoder.buffer) {
@@ -8713,33 +8713,112 @@ struct DeferredMirrorTestDecoder {
     }
 };
 
+// Dispatch against the actual visible descriptor handles while their owners are alive.
+static bool ReadMirroredRawSrvWords(ID3D12Device* device, ID3D12DescriptorHeap* visible,
+    std::span<const D3D12_GPU_DESCRIPTOR_HANDLE> handles, std::span<UINT32> values)
+{
+    using Microsoft::WRL::ComPtr;
+    using pc_compat::translated_detail::CreateDefaultBuffer;
+    using pc_compat::translated_detail::MakeTransitionBarrier;
+
+    if (handles.empty() || handles.size() != values.size()) return false;
+    const UINT64 bufferBytes = handles.size() * D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT;
+    const D3D12_HEAP_PROPERTIES props{
+        D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0u, bufferBytes, 1u, 1u, 1u,
+        DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+    ComPtr<ID3D12Resource> output, readback;
+    if (FAILED(CreateDefaultBuffer(device, bufferBytes, true, output)) ||
+        FAILED(device->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback)))) return false;
+
+    static constexpr char shader[] =
+        "ByteAddressBuffer source : register(t0); RWByteAddressBuffer output : register(u0);"
+        "[numthreads(1,1,1)] void main() { output.Store(0, source.Load(0)); }";
+    const D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1u, 0u, 0u, 0u};
+    D3D12_ROOT_PARAMETER params[2]{};
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[0].DescriptorTable = {1u, &range};
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    const D3D12_ROOT_SIGNATURE_DESC rootDesc{2u, params, 0u, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    std::vector<uint8_t> bytecode;
+    ComPtr<ID3D12RootSignature> root;
+    if (!CompileOracleCs50(shader, bytecode) || !SerializeOracleRootSignature(device, rootDesc, root)) return false;
+    D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc{};
+    psoDesc.pRootSignature = root.Get();
+    psoDesc.CS = {bytecode.data(), bytecode.size()};
+    const D3D12_COMMAND_QUEUE_DESC queueDesc{};
+    ComPtr<ID3D12PipelineState> pso;
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12Fence> fence;
+    if (FAILED(device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&pso))) ||
+        FAILED(device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&queue))) ||
+        FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) ||
+        FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), pso.Get(),
+            IID_PPV_ARGS(&list))) || FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))))
+        return false;
+    auto barrier = MakeTransitionBarrier(output.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    list->ResourceBarrier(1u, &barrier);
+    ID3D12DescriptorHeap* const heaps[]{visible};
+    list->SetDescriptorHeaps(1u, heaps);
+    list->SetComputeRootSignature(root.Get());
+    for (size_t i = 0u; i < handles.size(); ++i) {
+        list->SetComputeRootDescriptorTable(0u, handles[i]);
+        list->SetComputeRootUnorderedAccessView(1u,
+            output->GetGPUVirtualAddress() + i * D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT);
+        list->Dispatch(1u, 1u, 1u);
+    }
+    barrier = MakeTransitionBarrier(output.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    list->ResourceBarrier(1u, &barrier);
+    list->CopyBufferRegion(readback.Get(), 0u, output.Get(), 0u, bufferBytes);
+    if (FAILED(list->Close())) return false;
+    HANDLE completed = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!completed) return false;
+    ID3D12CommandList* const lists[]{list.Get()};
+    queue->ExecuteCommandLists(1u, lists);
+    const bool done = SUCCEEDED(queue->Signal(fence.Get(), 1ull)) &&
+        SUCCEEDED(fence->SetEventOnCompletion(1ull, completed)) && WaitForSingleObject(completed, 5000u) == WAIT_OBJECT_0;
+    CloseHandle(completed);
+    void* mapped = nullptr;
+    const D3D12_RANGE readRange{0u, static_cast<SIZE_T>(bufferBytes)}, noRead{};
+    if (!done || FAILED(readback->Map(0u, &readRange, &mapped)) || !mapped) return false;
+    for (size_t i = 0u; i < handles.size(); ++i) {
+        std::memcpy(&values[i], static_cast<const std::byte*>(mapped) + i * D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT,
+            sizeof(values[i]));
+    }
+    readback->Unmap(0u, &noRead);
+    return true;
+}
+
+static constexpr UINT kMirrorRawSourceBytes = 32u;
+
+static bool CreateMirrorRawSource(ID3D12Device* device, UINT32 pattern, Microsoft::WRL::ComPtr<ID3D12Resource>& source)
+{
+    const D3D12_HEAP_PROPERTIES props{
+        D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0u, kMirrorRawSourceBytes, 1u, 1u, 1u,
+        DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+    if (FAILED(device->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&source)))) return false;
+    void* mapped = nullptr;
+    const D3D12_RANGE noRead{}, dataWritten{0u, sizeof(pattern)};
+    if (FAILED(source->Map(0u, &noRead, &mapped)) || !mapped) return false;
+    std::memcpy(mapped, &pattern, sizeof(pattern));
+    source->Unmap(0u, &dataWritten);
+    return true;
+}
+
 static int TestDeferredMirrorRawReplacement()
 {
     using Microsoft::WRL::ComPtr;
     using Bridge = pc_compat::ScarlettDescriptorBridge;
-    using pc_compat::translated_detail::CreateDefaultBuffer;
-    using pc_compat::translated_detail::MakeTransitionBarrier;
 
     ComPtr<ID3D12Device> device;
-    if (!CreateOracleD3D12Device(device)) return 2;
-    constexpr UINT bufferBytes = 32u;
-    const auto createBuffer = [&](D3D12_HEAP_TYPE type, D3D12_RESOURCE_STATES state, ComPtr<ID3D12Resource>& out) {
-        const D3D12_HEAP_PROPERTIES props{type, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
-        const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0u, bufferBytes, 1u, 1u, 1u,
-            DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
-        return SUCCEEDED(device->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr,
-            IID_PPV_ARGS(&out)));
-    };
-    ComPtr<ID3D12Resource> source, output, readback;
-    if (!createBuffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, source) ||
-        !createBuffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, readback) ||
-        FAILED(CreateDefaultBuffer(device.Get(), bufferBytes, true, output))) return 2;
+    ComPtr<ID3D12Resource> source;
     constexpr UINT32 pattern = 0xA74CF2D5u;
-    void* mapped = nullptr;
-    const D3D12_RANGE noRead{}, dataWritten{0u, sizeof(pattern)};
-    if (FAILED(source->Map(0u, &noRead, &mapped)) || !mapped) return 2;
-    std::memcpy(mapped, &pattern, sizeof(pattern));
-    source->Unmap(0u, &dataWritten);
+    if (!CreateOracleD3D12Device(device) || !CreateMirrorRawSource(device.Get(), pattern, source)) return 2;
 
     auto freeMemory = [](void* p) noexcept { if (p) VirtualFree(p, 0u, MEM_RELEASE); };
     constexpr UINT mirrorBytes = 4096u;
@@ -8789,7 +8868,7 @@ static int TestDeferredMirrorRawReplacement()
     raw.Format = DXGI_FORMAT_R32_TYPELESS;
     raw.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
     raw.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    raw.Buffer = {0u, bufferBytes / sizeof(UINT32), 0u, D3D12_BUFFER_SRV_FLAG_RAW};
+    raw.Buffer = {0u, kMirrorRawSourceBytes / sizeof(UINT32), 0u, D3D12_BUFFER_SRV_FLAG_RAW};
     Bridge::CpuMirrorToken replacement{};
     if (FAILED(bridge.StagePendingRawWrite(reinterpret_cast<SIZE_T>(&replacement), false, &srcDesc,
             static_cast<uint8_t>(sizeof(srcDesc)), &raw, static_cast<uint8_t>(sizeof(raw)))) ||
@@ -8807,65 +8886,127 @@ static int TestDeferredMirrorRawReplacement()
         return 1;
     }
 
-    static constexpr char shader[] =
-        "ByteAddressBuffer source : register(t0); RWByteAddressBuffer output : register(u0);"
-        "[numthreads(1,1,1)] void main() { output.Store(0, source.Load(0)); }";
-    const D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1u, 0u, 0u, 0u};
-    D3D12_ROOT_PARAMETER params[2]{};
-    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-    params[0].DescriptorTable = {1u, &range};
-    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
-    const D3D12_ROOT_SIGNATURE_DESC rootDesc{2u, params, 0u, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
-    std::vector<uint8_t> bytecode;
-    ComPtr<ID3D12RootSignature> root;
-    if (!CompileOracleCs50(shader, bytecode) || !SerializeOracleRootSignature(device.Get(), rootDesc, root)) return 2;
-    D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc{};
-    psoDesc.pRootSignature = root.Get();
-    psoDesc.CS = {bytecode.data(), bytecode.size()};
-    const D3D12_COMMAND_QUEUE_DESC queueDesc{};
-    ComPtr<ID3D12PipelineState> pso;
-    ComPtr<ID3D12CommandQueue> queue;
-    ComPtr<ID3D12CommandAllocator> allocator;
-    ComPtr<ID3D12GraphicsCommandList> list;
-    ComPtr<ID3D12Fence> fence;
-    if (FAILED(device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&pso))) ||
-        FAILED(device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&queue))) ||
-        FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) ||
-        FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), pso.Get(),
-            IID_PPV_ARGS(&list))) || FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) return 2;
-    auto barrier = MakeTransitionBarrier(output.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    list->ResourceBarrier(1u, &barrier);
     ID3D12DescriptorHeap* const visible = heap->NativeVisibleHeap();
-    ID3D12DescriptorHeap* const heaps[]{visible};
     const auto start = visible->GetGPUDescriptorHandleForHeapStart();
-    list->SetDescriptorHeaps(1u, heaps);
-    list->SetComputeRootSignature(root.Get());
-    for (UINT i = 0u; i < 2u; ++i) {
-        list->SetComputeRootDescriptorTable(0u, {start.ptr + UINT64{i} * increment});
-        list->SetComputeRootUnorderedAccessView(1u, output->GetGPUVirtualAddress() + UINT64{i} * 16ull);
-        list->Dispatch(1u, 1u, 1u);
-    }
-    barrier = MakeTransitionBarrier(output.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    list->ResourceBarrier(1u, &barrier);
-    list->CopyBufferRegion(readback.Get(), 0u, output.Get(), 0u, bufferBytes);
-    if (FAILED(list->Close())) return 2;
-    HANDLE completed = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (!completed) return 2;
-    ID3D12CommandList* const lists[]{list.Get()};
-    queue->ExecuteCommandLists(1u, lists);
-    const bool done = SUCCEEDED(queue->Signal(fence.Get(), 1ull)) &&
-        SUCCEEDED(fence->SetEventOnCompletion(1ull, completed)) && WaitForSingleObject(completed, 5000u) == WAIT_OBJECT_0;
-    CloseHandle(completed);
-    const D3D12_RANGE readRange{0u, bufferBytes};
-    if (!done || FAILED(readback->Map(0u, &readRange, &mapped)) || !mapped) return 2;
-    std::array<UINT32, bufferBytes / sizeof(UINT32)> values{};
-    std::memcpy(values.data(), mapped, bufferBytes);
-    readback->Unmap(0u, &noRead);
-    if (values[0] != pattern || values[4] != pattern) {
+    const std::array<D3D12_GPU_DESCRIPTOR_HANDLE, 2u> handles{start, D3D12_GPU_DESCRIPTOR_HANDLE{start.ptr + increment}};
+    std::array<UINT32, handles.size()> values{};
+    if (!ReadMirroredRawSrvWords(device.Get(), visible, handles, values)) return 2;
+    if (values != std::array{pattern, pattern}) {
         std::puts("FAIL: raw copy replacement GPU readback differs between WriteWatch and fallback");
         return 1;
     }
     std::puts("PASS: queued deferred placeholder replacements publish the same GPU descriptor with or without WriteWatch");
+    return 0;
+}
+
+static int TestPendingRawActiveLeaseEviction()
+{
+    using Microsoft::WRL::ComPtr;
+    using Bridge = pc_compat::ScarlettDescriptorBridge;
+    constexpr UINT32 originalWord = 0x53A071C9u;
+    constexpr UINT32 replacementWord = 0x964BE125u;
+    ComPtr<ID3D12Device> device;
+    ComPtr<ID3D12Resource> original, replacement, unrelated;
+    if (!CreateOracleD3D12Device(device) ||
+        !CreateMirrorRawSource(device.Get(), originalWord, original) ||
+        !CreateMirrorRawSource(device.Get(), replacementWord, replacement) ||
+        !CreateMirrorRawSource(device.Get(), 0u, unrelated)) return 2;
+
+    constexpr UINT logicalSlots = 128u, viewLimit = 63u, tableSlot = 80u;
+    const UINT increment = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    if (increment != sizeof(Bridge::CpuMirrorToken)) return 2;
+    std::array<Bridge::CpuMirrorToken, logicalSlots> tokens{};
+    const SIZE_T base = reinterpret_cast<SIZE_T>(tokens.data());
+    const SIZE_T table = base + SIZE_T{tableSlot} * increment;
+    DeferredMirrorTestDecoder decoder{original.Get()};
+    Bridge bridge(device.Get());
+    bridge.SetCpuCopyMirrorEnabled(true);
+    bridge.SetTranslatedHeapLayout(viewLimit, 0u);
+    decoder.Attach(bridge);
+    Bridge::HeapOptions opts{};
+    opts.xboxCpu = opts.xboxGpu = {base, increment};
+    opts.mirrorXboxCpu = true;
+    const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, logicalSlots,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+    std::unique_ptr<Bridge::Heap> heap;
+    if (FAILED(bridge.CreateHeap(heapDesc, opts, heap)) || !heap || tableSlot < heap->DirectVisibleCount()) return 2;
+
+    const auto resourceDesc = original->GetDesc();
+    D3D12_SHADER_RESOURCE_VIEW_DESC raw{};
+    raw.Format = DXGI_FORMAT_R32_TYPELESS;
+    raw.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    raw.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    raw.Buffer = {0u, kMirrorRawSourceBytes / sizeof(UINT32), 0u, D3D12_BUFFER_SRV_FLAG_RAW};
+    // The staging callback consumes the desktop-shaped prefix. The production VA guard reads the title VA at 0x28.
+    constexpr UINT64 titleVa = 0x65A4000000ull;
+    constexpr size_t titleVaOffset = 0x28u;
+    static_assert(sizeof(raw) <= titleVaOffset);
+    std::array<uint8_t, titleVaOffset + sizeof(titleVa)> viewBytes{};
+    std::memcpy(viewBytes.data(), &raw, sizeof(raw));
+    std::memcpy(viewBytes.data() + titleVaOffset, &titleVa, sizeof(titleVa));
+    if (FAILED(bridge.StagePendingRawWrite(table, false, &resourceDesc,
+            static_cast<uint8_t>(sizeof(resourceDesc)), viewBytes.data(), static_cast<uint8_t>(viewBytes.size()))) ||
+        !Bridge::IsPendingRawToken(tokens[tableSlot]) ||
+        FAILED(bridge.CreateShaderResourceView(unrelated.Get(), &raw, {base}, true))) return 2;
+
+    std::array<D3D12_GPU_DESCRIPTOR_HANDLE, 4u> handles{};
+    std::array<ComPtr<Bridge::DynamicTableLease>, handles.size()> leases{};
+    const auto resolve = [&](size_t step) {
+        return SUCCEEDED(bridge.ResolveGpuTableForTranslated(table, 1u, handles[step], nullptr, nullptr, nullptr,
+                   &leases[step], true)) && leases[step] && handles[step].ptr != 0ull &&
+            leases[step]->Count() == 1u && !leases[step]->HasUnresolvedSlot();
+    };
+    if (!resolve(0u)) {
+        std::puts("FAIL: pending raw eviction fixture did not publish the initial lease");
+        return 1;
+    }
+    const auto beforeForget = bridge.SnapshotMirrorEpochs();
+    const auto beforeShare = bridge.GetCpuMirrorStats();
+    bridge.ForgetMirroredResource(unrelated.Get());
+    const auto afterForget = bridge.SnapshotMirrorEpochs();
+    if (afterForget.recordEvict == beforeForget.recordEvict || afterForget.vaInvalidation != beforeForget.vaInvalidation) {
+        std::puts("FAIL: unrelated eviction fixture did not isolate the record epoch change");
+        return 1;
+    }
+    if (!resolve(1u) || leases[1].Get() != leases[0].Get() || handles[1].ptr != handles[0].ptr) {
+        std::puts("FAIL: pending raw table lost its active lease after unrelated record eviction");
+        return 1;
+    }
+    const auto afterShare = bridge.GetCpuMirrorStats();
+    if (afterShare.pendingSrvTableCandidates != beforeShare.pendingSrvTableCandidates + 1ull ||
+        afterShare.pendingSrvTableReuseHits != beforeShare.pendingSrvTableReuseHits + 1ull) {
+        std::puts("FAIL: pending raw table reuse did not report exact publication validation");
+        return 1;
+    }
+
+    // Keep all leases until readback so a stale lookup cannot pass by recycling a released GPU handle.
+    decoder.buffer = replacement.Get();
+    bridge.ForgetMirroredResource(original.Get());
+    const auto afterSourceForget = bridge.SnapshotMirrorEpochs();
+    if (afterSourceForget.recordEvict == afterForget.recordEvict ||
+        afterSourceForget.vaInvalidation != afterForget.vaInvalidation || !resolve(2u) ||
+        leases[2].Get() == leases[0].Get() || handles[2].ptr == handles[0].ptr ||
+        bridge.GetCpuMirrorStats().pendingSrvTableReuseHits != afterShare.pendingSrvTableReuseHits) {
+        std::puts("FAIL: pending raw table shared a lease after its own record was evicted");
+        return 1;
+    }
+    decoder.buffer = original.Get();
+    bridge.NotifyRegistryVaMutated(titleVa, kMirrorRawSourceBytes);
+    if (bridge.SnapshotMirrorEpochs().vaInvalidation == afterSourceForget.vaInvalidation || !resolve(3u) ||
+        leases[3].Get() == leases[0].Get() || leases[3].Get() == leases[2].Get() ||
+        handles[3].ptr == handles[0].ptr || handles[3].ptr == handles[2].ptr ||
+        bridge.GetCpuMirrorStats().pendingSrvTableReuseHits != afterShare.pendingSrvTableReuseHits) {
+        std::puts("FAIL: pending raw table shared a lease after its tracked VA changed");
+        return 1;
+    }
+    std::array<UINT32, handles.size()> values{};
+    if (!ReadMirroredRawSrvWords(device.Get(), heap->NativeVisibleHeap(), handles, values)) return 2;
+    if (values != std::array{originalWord, originalWord, replacementWord, originalWord}) {
+        std::printf("FAIL: pending raw GPU words after unrelated/source/VA invalidation: %08X %08X %08X %08X\n",
+            values[0], values[1], values[2], values[3]);
+        return 1;
+    }
+    std::puts("PASS: pending raw active lease survives unrelated eviction and preserves each GPU publication across source changes");
     return 0;
 }
 
@@ -13799,6 +13940,8 @@ int main(int argc, char** argv)
         return TestMirroredHeapWriteWatchRecovery();
     if (argc == 2 && std::strcmp(argv[1], "--mirror-deferred-replacement") == 0)
         return TestDeferredMirrorRawReplacement();
+    if (argc == 2 && std::strcmp(argv[1], "--pending-raw-lease-eviction") == 0)
+        return TestPendingRawActiveLeaseEviction();
     if (const int quadMask = TestUniformQuadSampleMask(); quadMask != 0) return quadMask;
     if (const int rootRetire = TestRootPoolConcurrentRetirement(); rootRetire != 0) return rootRetire;
     if (argc == 2 && std::strcmp(argv[1], "--backing-retirement") == 0) {
@@ -13859,6 +14002,7 @@ int main(int argc, char** argv)
     const int phase16 = TestPhase16MirrorCbvIndexAndRoGuard();
     if (const int mirrorWatch = TestMirroredHeapWriteWatchRecovery(); mirrorWatch != 0) return mirrorWatch;
     if (const int deferredMirror = TestDeferredMirrorRawReplacement(); deferredMirror != 0) return deferredMirror;
+    if (const int pendingRawLease = TestPendingRawActiveLeaseEviction(); pendingRawLease != 0) return pendingRawLease;
     const int phase17 = TestPhase17DeferredPendingRoArmAndCbvHash();
     const int phase18 = TestPhase18DirectCbvRoGuardColdSkipAndMutation();
     const int phase19 = TestPhase19TokenInspectCacheAndRoBackoff();

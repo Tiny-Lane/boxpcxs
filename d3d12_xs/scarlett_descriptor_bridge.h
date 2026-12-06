@@ -1215,6 +1215,17 @@ public:
         std::vector<UavShadowEntry> uavShadows_;
         std::vector<PublishedUavBinding> publishedUavBindings_;
         std::vector<DynamicTablePool::ActiveSlotKey> activeSlotKeys_;
+        struct PendingRawPublication {
+            ID3D12Resource* resource = nullptr; // Retained by this lease.
+            uint64_t vaEpoch = 0ull;
+            uint64_t titleVa = 0ull;
+            uint32_t recordId = 0u;
+            uint32_t kindAndGen = 0u;
+            uint32_t encodedStride = 0u;
+            uint16_t vaShard = 0u;
+            uint16_t slot = 0u;
+        };
+        std::vector<PendingRawPublication> activePendingRawPublications_;
         std::atomic<int32_t> activeSrcSlot_{-1};
         std::atomic<int32_t> activeContentSlot_{-1};
         std::atomic<int32_t> activeRootSlot_{-1};
@@ -3803,6 +3814,10 @@ private:
         uint8_t pendingVaEpochMode = kPendingRawEpochModeTopology;
         uint8_t pendingNullRetryBucket = 0u;
         uint64_t pendingVaEpoch = 0ull;
+        // Set only when an eager PendingRaw view and its RAW twin were emitted
+        // without a mutable binding or a fallible shadow.
+        uint32_t pendingPublicationRecordId = 0u;
+        uint32_t pendingPublicationKindAndGen = 0u;
         uint64_t uavMarkBegin = 0ull;
         uint64_t uavMarkEnd = 0ull;
     };
@@ -4814,6 +4829,8 @@ private:
             uint8_t flags = 0u;
             uint8_t resolvedKind = 0u;
             uint16_t invVaShard = kPendingRawVaShardGlobal;
+            uint32_t pendingPublicationRecordId = 0u;
+            uint32_t pendingPublicationKindAndGen = 0u;
             ComPtr<ID3D12Resource> retainedRes;
             ComPtr<ID3D12Resource> retainedCounter;
             D3D12_UNORDERED_ACCESS_VIEW_DESC publishedUavDesc{};

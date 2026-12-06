@@ -1766,6 +1766,22 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
         return false;
     }
     if (outProjection) *outProjection = rec->projection;
+    const auto rememberPendingPublication = [&](const auto* desc, auto computeRawRange) noexcept {
+        if (!outOverflowMeta || !outOverflowMeta->hasPendingVaEpoch ||
+            outOverflowMeta->pendingVaEpochMode != kPendingRawEpochModeShardOk ||
+            !rec->resource || rec->counter || rec->projection.counterToken ||
+            rec->uavShadow.shadowResource || halfViewOverride ||
+            rec->umaFallbackBufTitleVa.load(std::memory_order_acquire) != 0ull) {
+            return;
+        }
+        if (writeRawTwin && desc) {
+            UINT64 offset = 0ull, bytes = 0ull;
+            bool needsShadow = false;
+            if (computeRawRange(*desc, offset, bytes, needsShadow) && needsShadow) return;
+        }
+        outOverflowMeta->pendingPublicationRecordId = effectiveTok.view.recordId;
+        outOverflowMeta->pendingPublicationKindAndGen = effectiveTok.kindAndGen;
+    };
     const auto resolveCachedRecordTitleVa = [&](
         ID3D12Resource* res, bool unordered,
         const D3D12_SHADER_RESOURCE_VIEW_DESC* srvDesc,
@@ -1836,6 +1852,7 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
         }
         outRetainedRes = rec->resource;
         outEncodedStride = reinterpretedHalf ? halfInfo.encodedStride : rec->encodedStride;
+        rememberPendingPublication(srvDesc, TryComputeRawTwinBufferSrvRange);
         if (outOverflowMeta) {
             outOverflowMeta->resolvedKind = kCpuMirrorKindSrv;
         }
@@ -1895,6 +1912,8 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
         outRetainedRes = rec->resource;
         outRetainedCounter = rec->counter;
         outEncodedStride = reinterpretedHalf ? halfInfo.encodedStride : rec->encodedStride;
+        // A default UAV has no exact view bounds in the lease's writer metadata.
+        if (uavDesc) rememberPendingPublication(uavDesc, TryComputeRawTwinBufferUavRange);
         if (outOverflowMeta) {
             outOverflowMeta->resolvedKind = kCpuMirrorKindUav;
             if (rec->resource) {

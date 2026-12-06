@@ -960,8 +960,27 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                            const CpuMirrorToken* preReadTokens,
                                            UINT preReadCount,
                                            const PreRestagedCbvSlot* preRestagedCbvs = nullptr,
-                                           UINT preRestagedCbvCount = 0u) noexcept -> HRESULT {
+                                           UINT preRestagedCbvCount = 0u,
+                                           UINT pendingPublicationCount = 0u) noexcept -> HRESULT {
         const UINT dynBase = lease->BaseIndex();
+        bool capturePendingPublications = pendingPublicationCount != 0u;
+        const auto notePendingPublication = [&](const CpuMirrorToken& token, UINT rel,
+            ID3D12Resource* resource, uint32_t recordId, uint32_t kindAndGen,
+            uint16_t vaShard, uint64_t vaEpoch, uint32_t stride, uint64_t titleVa) noexcept {
+            if (!capturePendingPublications) return;
+            if (!resource || (token.view.reserved >> 32u) == 0ull ||
+                kindAndGen == 0u || vaShard >= kPendingRawVaShardCount || vaEpoch == 0ull) {
+                capturePendingPublications = false;
+                return;
+            }
+            try {
+                lease->activePendingRawPublications_.push_back({resource, vaEpoch, titleVa, recordId,
+                    kindAndGen, stride, vaShard, static_cast<uint16_t>(rel)});
+            } catch (const std::bad_alloc&) {
+                // This proof is optional. The private lease is still valid for this draw.
+                capturePendingPublications = false;
+            }
+        };
         std::vector<RawTwinCandidate> rawTwinCandidates;
         struct MarkedUavRange {
             ID3D12Resource* res = nullptr;
@@ -1256,6 +1275,9 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                 uint8_t hitFlags = 0u, hitResolvedKind = 0u;
                                 uint32_t hitStride = 0u;
                                 uint64_t hitTitleVa = 0ull, hitUavBegin = 0ull, hitUavEnd = 0ull;
+                                uint32_t hitPendingRecordId = 0u, hitPendingKindAndGen = 0u;
+                                uint16_t hitPendingVaShard = kPendingRawVaShardGlobal;
+                                uint64_t hitPendingVaEpoch = 0ull;
                                 ID3D12Resource* hitResRaw = nullptr;
                                 ID3D12Resource* hitCounterRaw = nullptr;
                                 ID3D12Resource* hitExtraRawPtr = nullptr;
@@ -1339,6 +1361,12 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                         hitUavEnd = e.uavMarkEnd;
                                         hitResRaw = e.retainedRes.Get();
                                         hitCounterRaw = e.retainedCounter.Get();
+                                        if (isPendingRaw && capturePendingPublications) {
+                                            hitPendingRecordId = e.pendingPublicationRecordId;
+                                            hitPendingKindAndGen = e.pendingPublicationKindAndGen;
+                                            hitPendingVaShard = e.invVaShard;
+                                            hitPendingVaEpoch = e.invEpoch;
+                                        }
                                         if (isUavKind(hitResolvedKind)) hitUavDesc = e.publishedUavDesc;
                                         hitExtraRawPtr = e.extraRawShadowRes.Get();
                                         // Skip duplicate COM AddRef/Release when this lease already retains
@@ -1385,6 +1413,11 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                     else if (!hitResRaw && tokenCanRematerialize) lease->hasUnresolvedSlot_ = true;
                                     if (hitCounter) lease->PushResourceUnchecked(std::move(hitCounter));
                                     if (hitExtraRaw) lease->PushResourceUnchecked(std::move(hitExtraRaw));
+                                    if (isPendingRaw) {
+                                        notePendingPublication(curTokens[i], relIdx, hitResRaw, hitPendingRecordId,
+                                            hitPendingKindAndGen, hitPendingVaShard, hitPendingVaEpoch,
+                                            hitStride, mappedVa ? hitTitleVa : 0ull);
+                                    }
                                     if (isUavKind(hitResolvedKind)) {
                                         lease->NotePublishedUav(relIdx, hitResRaw, hitCounterRaw, hitUavDesc);
                                     } else if (uavToken) {
@@ -1482,7 +1515,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                 retainedRes, retainedCounter, encodedStride, &shadowEntry,
                                 nullptr, isHalfSlot, rawTwinHeap, dstRawVis, dstRawStagingScr,
                                 &extraRawShadowRes, &cbvSnapshot, mappedVa ? &chunkViewAddrs[i] : nullptr,
-                                &rawTwinShadowEntry, (scratchBit != UINT32_MAX || isRequiredBufferSrv) ? &ovMatMeta : nullptr,
+                                &rawTwinShadowEntry, (scratchBit != UINT32_MAX || isRequiredBufferSrv ||
+                                    (isPendingRaw && capturePendingPublications)) ? &ovMatMeta : nullptr,
                                 uavToken ? &publishedUavDesc : nullptr);
                             if (udProfEnabled) {
                                 const UINT64 dt = static_cast<UINT64>(QpcNow()) - t0;
@@ -1592,6 +1626,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                                     dstE.key1 = ovKey1;
                                                     dstE.invEpoch = fillInvEpoch;
                                                     dstE.invVaShard = fillVaShard;
+                                                    dstE.pendingPublicationRecordId = ovMatMeta.pendingPublicationRecordId;
+                                                    dstE.pendingPublicationKindAndGen = ovMatMeta.pendingPublicationKindAndGen;
                                                     dstE.texEvictEpoch = snapTexEvictEpoch;
                                                     dstE.topEpoch = snapTopEpoch;
                                                     dstE.lazyAliasEpoch = snapLazyAliasEpoch;
@@ -1646,6 +1682,12 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                 if (retainedRes) lease->PushResource(std::move(retainedRes));
                                 else if (tokenCanRematerialize) lease->hasUnresolvedSlot_ = true;
                                 if (retainedCounter) lease->PushResource(std::move(retainedCounter));
+                                if (isPendingRaw) {
+                                    notePendingPublication(curTokens[i], relIdx, retainedPtr,
+                                        ovMatMeta.pendingPublicationRecordId, ovMatMeta.pendingPublicationKindAndGen,
+                                        ovMatMeta.pendingVaShard, ovMatMeta.pendingVaEpoch,
+                                        encodedStride, mappedVa ? chunkViewAddrs[i] : 0ull);
+                                }
                                 if (uavToken) {
                                     lease->NotePublishedUav(relIdx, retainedPtr, counterPtr, publishedUavDesc);
                                 }
@@ -1870,6 +1912,10 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
         } catch (const std::bad_alloc&) {
             return recordResolveFailure("populate_bad_alloc", E_OUTOFMEMORY);
         }
+        // A staging copy, placeholder or mutable view can leave a gap in the proof.
+        if (lease->activePendingRawPublications_.size() != pendingPublicationCount) {
+            decltype(lease->activePendingRawPublications_){}.swap(lease->activePendingRawPublications_);
+        }
         lease->hasPublishedUavBindings_ = true;
         attachLeaseAuxBuffers(*lease.Get(), mapped, strideRes, mappedVa);
         return publishLease(lease);
@@ -1903,6 +1949,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
         const UINT directSigCount = directSigs ? matchedHeap->lastSyncedTokenSigCount_ : 0u;
         bool hasNonTokenSlot = false, hasViewRecord = false, hasPendingRaw = false;
         bool hasLazySlot = false, hasDeferredUmaTex = false;
+        UINT pendingRawCount = 0u;
         bool shareable = (clampedCount != 0u && clampedCount <= slotKeys.size());
         const auto epochsCurrent = [&]() noexcept -> bool {
             return (!hasNonTokenSlot || DirectMirrorCacheEpoch() == epoch) &&
@@ -1912,15 +1959,26 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                  cpuMirrorRecordEvictionEpoch_.load(std::memory_order_acquire) == recEvictEpoch) &&
                 (!hasDeferredUmaTex || deferredTexEvictEpoch_.load(std::memory_order_acquire) == texEvictEpoch);
         };
-        // Returns 0=stale/mismatch, 1=exact epoch match, 2=needs IsRecordLive rescue.
-        const auto checkWayEpochs = [&](const DynamicTablePool::ActiveTableWay& way) noexcept -> int {
-            if (way.hasNonTokenSlot && way.directMirrorEpoch != epoch) return 0;
-            if ((way.hasPendingRaw || way.hasDeferredUmaTex) && way.invalidationEpoch != invEpoch) return 0;
-            if (way.hasPendingRaw && way.recordEvictEpoch != recEvictEpoch) return 0;
-            if (way.hasDeferredUmaTex && way.texEvictEpoch != texEvictEpoch) return 0;
+        enum class ShareEpochState { Stale, Current, CheckRecords, CheckPendingPublications };
+        const auto checkWayEpochs = [&](const DynamicTablePool::ActiveTableWay& way) noexcept {
+            if (way.hasNonTokenSlot && way.directMirrorEpoch != epoch) return ShareEpochState::Stale;
+            if ((way.hasPendingRaw || way.hasDeferredUmaTex) && way.invalidationEpoch != invEpoch) {
+                return ShareEpochState::Stale;
+            }
+            if (way.hasDeferredUmaTex && way.texEvictEpoch != texEvictEpoch) return ShareEpochState::Stale;
             if (way.hasUnresolvedSlot &&
-                (way.topologyEpoch != topEpoch || (way.hasLazySlot && way.directMirrorEpoch != epoch))) return 0;
-            return (way.hasViewRecord && way.recordEvictEpoch != recEvictEpoch) ? 2 : 1;
+                (way.topologyEpoch != topEpoch || (way.hasLazySlot && way.directMirrorEpoch != epoch))) {
+                return ShareEpochState::Stale;
+            }
+            if (way.recordEvictEpoch == recEvictEpoch) return ShareEpochState::Current;
+            if (way.hasPendingRaw) {
+                return way.count == clampedCount ? ShareEpochState::CheckPendingPublications : ShareEpochState::Stale;
+            }
+            return way.hasViewRecord ? ShareEpochState::CheckRecords : ShareEpochState::Current;
+        };
+        const auto wayNeedsReplacement = [&](const DynamicTablePool::ActiveTableWay& way) noexcept {
+            const auto state = checkWayEpochs(way);
+            return state == ShareEpochState::Stale || state == ShareEpochState::CheckPendingPublications;
         };
         if (shareable) {
             for (UINT i = 0u; i < clampedCount; ++i) {
@@ -2004,6 +2062,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 const bool slotPendingRaw = IsPendingRawToken(token);
                 if (slotPendingRaw) {
                     hasPendingRaw = true;
+                    ++pendingRawCount;
                     const uint32_t cid = static_cast<uint32_t>(token.view.reserved >> 32u);
                     if (cid != 0u) {
                         slotKeys[i] = {(uint64_t{cid} << 32u) | uint64_t{token.kindAndGen},
@@ -2052,7 +2111,27 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 (DynamicTablePool::kActiveContentSets - 1u);
             const size_t keyBytes = static_cast<size_t>(clampedCount) * sizeof(DynamicTablePool::ActiveSlotKey);
             ComPtr<DynamicTableLease> existing;
-            bool needRecordLiveCheck = false, sawEpochReject = false, sawPrefixShort = false, sawKeyDiffCbvOnly = false;
+            struct SlowShareCandidate {
+                ComPtr<DynamicTableLease> lease;
+                ShareEpochState state = ShareEpochState::Stale;
+            };
+            std::array<SlowShareCandidate, 2u * DynamicTablePool::kActiveWays> slowCandidates{};
+            size_t slowCandidateCount = 0u;
+            bool sawEpochReject = false, sawPrefixShort = false, sawKeyDiffCbvOnly = false;
+            const auto keepCandidate = [&](DynamicTableLease* candidate, ShareEpochState state) noexcept {
+                if (state == ShareEpochState::Current) {
+                    if (candidate->TryAddRef()) existing.Attach(candidate);
+                    return;
+                }
+                for (size_t i = 0u; i < slowCandidateCount; ++i) {
+                    if (slowCandidates[i].lease.Get() == candidate) return;
+                }
+                if (candidate->TryAddRef()) {
+                    auto& slow = slowCandidates[slowCandidateCount++];
+                    slow.lease.Attach(candidate);
+                    slow.state = state;
+                }
+            };
             if (auto* const shareTables = pool.ActiveSharePtr()) {
                 {
                     std::shared_lock shareLock(
@@ -2061,15 +2140,13 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                         if (!way.lease || way.keyLo != uint64_t{index}) continue;
                         if (way.count < clampedCount) { sawPrefixShort = true; continue; }
                         if (way.maxUavShadowRelSlot > clampedCount) continue;
-                        const int epState = checkWayEpochs(way);
-                        if (epState == 0) { sawEpochReject = true; continue; }
+                        const auto epState = checkWayEpochs(way);
+                        if (epState == ShareEpochState::Stale) { sawEpochReject = true; continue; }
                         auto* const cand = way.lease;
                         if (way.keyHi == firstKeyMix && cand->activeSlotKeys_.size() >= clampedCount &&
-                            std::memcmp(cand->activeSlotKeys_.data(), slotKeys.data(), keyBytes) == 0 &&
-                            cand->TryAddRef()) {
-                            existing.Attach(cand);
-                            needRecordLiveCheck = (epState == 2);
-                            break;
+                            std::memcmp(cand->activeSlotKeys_.data(), slotKeys.data(), keyBytes) == 0) {
+                            keepCandidate(cand, epState);
+                            if (existing) break;
                         } else if (udProfEnabled && !sawKeyDiffCbvOnly &&
                                    cand->activeSlotKeys_.size() >= clampedCount) {
                             bool onlyCbvVaDiff = true, anyCbvDiff = false;
@@ -2090,42 +2167,123 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                     for (auto& way : shareTables->contentSets[contentSetIdx]) {
                         if (!way.lease || way.keyLo != digestLo || way.keyHi != digestHi ||
                             way.count != clampedCount) continue;
-                        const int epState = checkWayEpochs(way);
-                        if (epState == 0) { sawEpochReject = true; continue; }
+                        const auto epState = checkWayEpochs(way);
+                        if (epState == ShareEpochState::Stale) { sawEpochReject = true; continue; }
                         auto* const cand = way.lease;
                         if (cand->activeSlotKeys_.size() == clampedCount &&
-                            std::memcmp(cand->activeSlotKeys_.data(), slotKeys.data(), keyBytes) == 0 &&
-                            cand->TryAddRef()) {
-                            existing.Attach(cand);
-                            needRecordLiveCheck = (epState == 2);
-                            break;
+                            std::memcmp(cand->activeSlotKeys_.data(), slotKeys.data(), keyBytes) == 0) {
+                            keepCandidate(cand, epState);
+                            if (existing) break;
                         }
                     }
                 }
             }
-            if (existing) {
-                bool liveOk = true;
-                if (needRecordLiveCheck) {
-                    CpuMirrorRecordStore* const store = cpuMirrorStorePtr_.load(std::memory_order_acquire);
-                    liveOk = (store != nullptr);
-                    for (UINT i = 0u; liveOk && i < clampedCount; ++i) {
-                        if ((slotKeys[i].w2 >> 56u) != 3u) continue;
-                        if (!store->IsRecordLive(static_cast<uint32_t>(slotKeys[i].w0 >> 32u),
-                                                 UnpackGen(static_cast<uint32_t>(slotKeys[i].w0)))) {
-                            liveOk = false;
-                        }
-                    }
-                }
-                const bool topOk = !existing->HasUnresolvedSlot() ||
+            const auto guardCurrent = [&](const DynamicTableLease& candidate) noexcept {
+                const bool topOk = !candidate.HasUnresolvedSlot() ||
                     (vaTopologyEpoch_.load(std::memory_order_acquire) == topEpoch &&
                      (!hasLazySlot || DirectMirrorCacheEpoch() == epoch));
-                if (liveOk && epochsCurrent() && topOk) {
-                    if (needRecordLiveCheck) pool.shareDiag_.liveRecHits.fetch_add(1ull, std::memory_order_relaxed);
-                    pool.activeShareHits.fetch_add(1ull, std::memory_order_relaxed);
-                    cpuMirrorStats_.srvTableReuseHits.fetch_add(1ull, std::memory_order_relaxed);
-                    return publishLease(existing, clampedCount);
+                return topOk && epochsCurrent();
+            };
+            const auto recordsCurrent = [&]() noexcept {
+                if (!hasViewRecord) return true;
+                const auto* store = cpuMirrorStorePtr_.load(std::memory_order_acquire);
+                if (!store) return false;
+                for (UINT i = 0u; i < clampedCount; ++i) {
+                    if ((slotKeys[i].w2 >> 56u) != 3u) continue;
+                    const auto& token = tokens[i];
+                    if (!store->IsRecordLiveWithKind(token.view.recordId,
+                            UnpackGen(token.kindAndGen), UnpackKind(token.kindAndGen))) return false;
                 }
-                existing.Reset();
+                return true;
+            };
+            const auto pendingPublicationsCurrent = [&](const DynamicTableLease& candidate) noexcept {
+                const auto& publications = candidate.activePendingRawPublications_;
+                if (hasLazySlot || hasDeferredUmaTex || candidate.HasUnresolvedSlot() ||
+                    publications.size() != pendingRawCount) {
+                    return false;
+                }
+                const auto* const registry = resourceRegistry_.get();
+                for (const auto& published : publications) {
+                    if (published.slot >= clampedCount ||
+                        !IsPendingRawGuardCurrent(published.vaShard, published.vaEpoch)) return false;
+
+                    // Read the current ready history only. Validation cannot decode, create a
+                    // shadow or overwrite a slot owned by a recorded command list.
+                    CpuMirrorToken ready{};
+                    PendingRawEpochStamp stamp{};
+                    std::shared_ptr<const MirrorViewRecord> record;
+                    if (!ResolvePendingRawToken(tokens[published.slot], false, ready, nullptr, &record, &stamp) || !record ||
+                        ready.view.recordId != published.recordId || ready.kindAndGen != published.kindAndGen ||
+                        stamp.epochMode != kPendingRawEpochModeShardOk || stamp.guardShard != published.vaShard ||
+                        stamp.epoch != published.vaEpoch || record->resource.Get() != published.resource ||
+                        record->encodedStride != published.encodedStride ||
+                        record->umaFallbackBufTitleVa.load(std::memory_order_acquire) != 0ull) {
+                        return false;
+                    }
+                    if (record->projection.token) {
+                        // A native pointer can be shared by multiple title windows or
+                        // remapped with the same token. Check the published view's byte range.
+                        const auto range = GetBufferProjectionRange(*record);
+                        ScarlettResourceAddressRegistry::SpanMetadata backing{};
+                        if (!registry || range.spanBytes == 0ull ||
+                            !registry->TryPeekBufferMetadataAtAddress(published.resource, range.titleVa, backing, range.token) ||
+                            !backing.isProjectedBuffer || backing.offset > backing.backingBytes ||
+                            range.spanBytes > backing.backingBytes - backing.offset ||
+                            backing.nativeBaseOffset > UINT64_MAX - backing.offset) {
+                            return false;
+                        }
+                        UINT64 nativeOffset = 0ull, nativeSpan = 0ull;
+                        bool needsShadow = false;
+                        const bool hasNativeRange = record->kind == kCpuMirrorKindSrv
+                            ? TryComputeRawTwinBufferSrvRange(record->srv, nativeOffset, nativeSpan, needsShadow)
+                            : TryComputeRawTwinBufferUavRange(record->uav, nativeOffset, nativeSpan, needsShadow);
+                        if (!hasNativeRange || nativeOffset != backing.nativeBaseOffset + backing.offset ||
+                            nativeSpan != range.spanBytes) return false;
+                    }
+                    if (candidate.viewAddresses_) {
+                        const uint64_t titleVa = record->projection.token ? record->projection.titleVa :
+                            record->cachedTitleVa.load(std::memory_order_acquire);
+                        if ((titleVa == UINT64_MAX ? 0ull : titleVa) != published.titleVa) return false;
+                    }
+                    if (record->kind == kCpuMirrorKindUav) {
+                        const auto bindings = candidate.PublishedUavBindings();
+                        const auto binding = std::lower_bound(bindings.begin(), bindings.end(), published.slot,
+                            [](const auto& entry, UINT slot) noexcept { return entry.slot < slot; });
+                        if (binding == bindings.end() || binding->slot != published.slot ||
+                            binding->resource != published.resource || binding->counter ||
+                            std::memcmp(&binding->desc, &record->uav, sizeof(record->uav)) != 0) return false;
+                    }
+                }
+                return true;
+            };
+            bool triedPendingPublications = false;
+            if (existing && !guardCurrent(*existing.Get())) existing.Reset();
+            for (size_t i = 0u; !existing && i < slowCandidateCount; ++i) {
+                auto& slow = slowCandidates[i];
+                const bool pending = slow.state == ShareEpochState::CheckPendingPublications;
+                if (pending && !triedPendingPublications) {
+                    cpuMirrorStats_.pendingSrvTableCandidates.fetch_add(1ull, std::memory_order_relaxed);
+                    triedPendingPublications = true;
+                }
+                const auto* const registry = pending ? resourceRegistry_.get() : nullptr;
+                const uint64_t registryEpoch = registry ? registry->MutationEpoch() : 0ull;
+                if (guardCurrent(*slow.lease.Get()) && recordsCurrent() &&
+                    (!pending || ((registryEpoch & 1ull) == 0ull && pendingPublicationsCurrent(*slow.lease.Get()))) &&
+                    guardCurrent(*slow.lease.Get()) && (!registry || registry->MutationEpoch() == registryEpoch)) {
+                    if (pending) {
+                        cpuMirrorStats_.pendingSrvTableReuseHits.fetch_add(1ull, std::memory_order_relaxed);
+                    } else {
+                        pool.shareDiag_.liveRecHits.fetch_add(1ull, std::memory_order_relaxed);
+                    }
+                    existing = std::move(slow.lease);
+                } else {
+                    sawEpochReject = true;
+                }
+            }
+            if (existing) {
+                pool.activeShareHits.fetch_add(1ull, std::memory_order_relaxed);
+                cpuMirrorStats_.srvTableReuseHits.fetch_add(1ull, std::memory_order_relaxed);
+                return publishLease(existing, clampedCount);
             }
             if (sawEpochReject) pool.shareDiag_.epochReject.fetch_add(1ull, std::memory_order_relaxed);
             else if (sawPrefixShort) pool.shareDiag_.prefixShort.fetch_add(1ull, std::memory_order_relaxed);
@@ -2135,7 +2293,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
         auto lease = leaseExactCbvTable(clampedCount);
         if (!lease) return recordResolveFailure(failureReason, E_OUTOFMEMORY, clampedCount);
         const HRESULT hr = populateMirroredLease(
-            lease, clampedCount, tokens, clampedCount, localPreCbvs.data(), localPreCbvCount);
+            lease, clampedCount, tokens, clampedCount, localPreCbvs.data(), localPreCbvCount,
+            shareable && !hasLazySlot && !hasDeferredUmaTex ? pendingRawCount : 0u);
         if (SUCCEEDED(hr) && shareable && *outLease && epochsCurrent()) {
             auto& snapshot = *outLease->Get();
             const bool hasUnres = snapshot.HasUnresolvedSlot();
@@ -2169,7 +2328,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                         srcWay = w;
                                         break;
                                     }
-                                    if (checkWayEpochs(way) == 0 && staleWay == kWays) staleWay = w;
+                                    if (staleWay == kWays && wayNeedsReplacement(way)) staleWay = w;
                                     if (way.keyLo == uint64_t{index}) {
                                         if (way.hasHalfView == curHasHalfView && way.count < sameIdxSameHalfCount) {
                                             sameIdxSameHalfCount = way.count;
@@ -2212,7 +2371,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                         contentWay = w;
                                         break;
                                     }
-                                    if (checkWayEpochs(way) == 0 && staleWay == kWays) staleWay = w;
+                                    if (staleWay == kWays && wayNeedsReplacement(way)) staleWay = w;
                                 }
                                 if (contentWay == kWays) {
                                     contentWay = (emptyWay < kWays) ? emptyWay : (staleWay < kWays) ? staleWay
