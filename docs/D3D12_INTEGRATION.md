@@ -266,9 +266,11 @@ Targeted coverage in `d3d12_xs_binding_uma_coherency_test.exe` includes `--root-
   Deferred VA invalidation is indexed by ordered title address and checks the
   current pending-write sequence or mirror-token signature before resetting a
   view. Range notifications detach affected index nodes rather than scanning
-  every tracked VA and copying reference vectors. Native view removal uses
-  the view map as the authority and updates its reverse index and counters
-  together, even when a quick key has already been cleared.
+  every tracked VA and copying reference vectors. The native view reverse index
+  includes the descriptor resource, UAV counter, and original shadow source.
+  Retiring any of these resources invalidates the affected main and RAW slots.
+  Native view removal updates the view map, reverse index, and counters together,
+  even when a quick key has already been cleared.
   Direct CBV generation retirement snapshots the tracked queue fences before flipping generations; failure to track a submitted fence
   disables generation retirement rather than treating an incomplete fence set
   as proof of completion. Native SRV byte reuse validates and repairs the title

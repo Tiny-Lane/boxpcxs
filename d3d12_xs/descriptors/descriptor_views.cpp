@@ -1560,7 +1560,8 @@ bool ScarlettDescriptorBridge::PurgeNativeViewResource(
                         continue;
                     }
                     const NativeView& view = *viewIt->second;
-                    if (view.resource.Get() != key && view.counter.Get() != key) {
+                    if (view.resource.Get() != key && view.counter.Get() != key &&
+                        view.viewAddressSource.Get() != key) {
                         RemoveNativeViewIndexEntryLocked(key, heapPtr, slot);
                         madeProgress = true;
                         continue;

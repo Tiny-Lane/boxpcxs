@@ -12831,16 +12831,20 @@ static int TestShadowUavSlotPublication(bool bindWithClear)
     }
 
     for (UINT slot = 0u; slot < gpu.size(); ++slot) {
-        bridge.ForgetMirroredResource(counters[slot].Get());
+        // Retire the eager view by its original backing even though the native
+        // descriptor points at a shadow. The second view must keep working.
+        const bool retireShadowSource = slot == 0u && !bindWithClear;
+        bridge.ForgetMirroredResource(retireShadowSource ? sources[slot].Get() : counters[slot].Get());
         D3D12_GPU_DESCRIPTOR_HANDLE resolved{};
         if (bridge.ResolveGpu(titleBase + UINT64{slot} * increment, 1u, resolved, nullptr, true) != E_NOTIMPL ||
             bridge.CollectUavShadowsForGpuRange(gpu[slot], 1u, shadows[slot]) != 0u) {
-            std::printf("FAIL: retiring counter did not invalidate shadow UAV slot %u\n", slot);
+            std::printf("FAIL: retiring %s did not invalidate shadow UAV slot %u\n",
+                        retireShadowSource ? "the source backing" : "the counter", slot);
             return 1;
         }
         if (slot == 0u && (FAILED(bridge.ResolveGpu(titleBase + increment, 1u, resolved, nullptr, true)) ||
                           resolved.ptr != gpu[1].ptr)) {
-            std::puts("FAIL: retiring the eager UAV counter invalidated the unrelated lazy UAV");
+            std::puts("FAIL: retiring an eager UAV dependency invalidated the unrelated lazy UAV");
             return 1;
         }
     }

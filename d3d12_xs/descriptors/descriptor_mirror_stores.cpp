@@ -1370,23 +1370,21 @@ void ScarlettDescriptorBridge::IndexNativeViewLocked(Heap* heap, UINT slot, cons
 {
     const ID3D12Resource* const res = view.resource.Get();
     const ID3D12Resource* const ctr = view.counter.Get();
+    const ID3D12Resource* const source = view.viewAddressSource.Get();
     AddNativeViewIndexEntryLocked(res, heap, slot);
-    if (ctr && ctr != res) {
-        try {
-            AddNativeViewIndexEntryLocked(ctr, heap, slot);
-        } catch (const std::bad_alloc&) {
-            RemoveNativeViewIndexEntryLocked(res, heap, slot);
-            throw;
-        }
-    }
+    if (ctr && ctr != res) AddNativeViewIndexEntryLocked(ctr, heap, slot);
+    // A shadow descriptor still depends on the title backing that feeds it.
+    if (source && source != res && source != ctr) AddNativeViewIndexEntryLocked(source, heap, slot);
 }
 
 void ScarlettDescriptorBridge::UnindexNativeViewLocked(Heap* heap, UINT slot, const NativeView& view) const noexcept
 {
     const ID3D12Resource* const res = view.resource.Get();
     const ID3D12Resource* const ctr = view.counter.Get();
+    const ID3D12Resource* const source = view.viewAddressSource.Get();
     RemoveNativeViewIndexEntryLocked(res, heap, slot);
     if (ctr && ctr != res) RemoveNativeViewIndexEntryLocked(ctr, heap, slot);
+    if (source && source != res && source != ctr) RemoveNativeViewIndexEntryLocked(source, heap, slot);
 }
 
 auto ScarlettDescriptorBridge::CommitNativeViewSlotLocked(
@@ -1406,15 +1404,17 @@ auto ScarlettDescriptorBridge::CommitNativeViewSlotLocked(
     const bool newIsDirectBufSrv = isDirectSlot && newView && newView->isBindlessUmaCandidate;
     const ID3D12Resource* const oldRes = oldView ? oldView->resource.Get() : nullptr;
     const ID3D12Resource* const oldCtr = oldView ? oldView->counter.Get() : nullptr;
+    const ID3D12Resource* const oldSource = oldView ? oldView->viewAddressSource.Get() : nullptr;
     const ID3D12Resource* const newRes = newView ? newView->resource.Get() : nullptr;
     const ID3D12Resource* const newCtr = newView ? newView->counter.Get() : nullptr;
+    const ID3D12Resource* const newSource = newView ? newView->viewAddressSource.Get() : nullptr;
     const auto writeLiveVa = [&](uint64_t va) noexcept {
         if (uint64_t* const mappedVa = heap.liveViewAddressMapped_.load(std::memory_order_acquire);
             mappedVa != nullptr && isDirectSlot && index < Heap::kLiveViewAddressEntries) {
             mappedVa[index] = va;
         }
     };
-    if (oldRes != newRes || oldCtr != newCtr) {
+    if (oldRes != newRes || oldCtr != newCtr || oldSource != newSource) {
         if (oldView) UnindexNativeViewLocked(&heap, index, *oldView);
         if (newView) {
             try {
