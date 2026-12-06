@@ -719,6 +719,32 @@ public:
         return HasBufferProjection() ? registration_.Token() : 0ull;
     }
 
+    struct NativeBufferBinding {
+        Microsoft::WRL::ComPtr<ID3D12Resource> native;
+        std::optional<UINT64> origin;
+        UINT64 logicalBytes = 0ull;
+        UINT64 token = 0ull;
+
+        [[nodiscard]] bool TranslateRange(UINT64& offset, UINT64 bytes) const noexcept
+        {
+            if (!origin) return true;
+            if (offset > logicalBytes || bytes > logicalBytes - offset) return false;
+            offset += *origin;
+            return true;
+        }
+    };
+
+    // Retain the buffer and its coordinates under the same publication lock.
+    // Do not use the borrowed EnsureNative result to record the operation.
+    [[nodiscard]] NativeBufferBinding AcquireNativeBufferBinding() noexcept
+    {
+        if (!EnsureNative()) return {};
+        AcquireSRWLockShared(&nativeLock_);
+        NativeBufferBinding binding{native_, nativeBufferOrigin_, scarlettDesc_.Width, registration_.Token()};
+        ReleaseSRWLockShared(&nativeLock_);
+        return binding;
+    }
+
     [[nodiscard]] bool TranslateBufferRange(UINT64& offset, UINT64 bytes) const noexcept
     {
         if (!HasBufferProjection()) return true;

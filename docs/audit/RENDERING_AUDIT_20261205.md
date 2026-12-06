@@ -307,6 +307,11 @@ XMem 映射代次 85915 与注册表代次 28080 在四个窗口的观察前后�
 - XSS 1280×720 在 88.187 秒退出。11 个带 3D 标记的 Present 样本中位间隔为 125.19 ms（8.0 FPS），监室过场分段的中位间隔为 338.33 ms。三张原生场景平面均为黑色，窗口截图仅见加载画面和进场黑帧。未取得第 24 帧 GBuffer，墙地和玻璃无法与公开监室录像做同画面对照。进程峰值 Private Commit 为 14,185.9 MiB，Working Set 为 14,435.1 MiB，DXGI Local 与 Non-Local 峰值分别为 4,359.6 MiB 和 2,076.9 MiB。采样窗口和绘制工作量与上一轮有差异，暂无法量化内存或性能收益。 [实机报告](../../../vicebox/cache/wall-floor-1206-004154/accept-pointer-6b2078a-022714/playtest_report.json) · [进场截图](../../../vicebox/cache/wall-floor-1206-004154/accept-pointer-6b2078a-022714/shot3d_0007.png)
 - 唯一录制失败仍来自 `edc97459` 的 `ComputeUavCrossAlias / untracked-writer`。12 MiB 写入者的 `[0, 0xB0000)` 与 8 MiB 窗口的 `[0x750000, 0x800000)` 保持物理重叠，日志记录二者绑定到独立原生缓冲区。设备状态为 `S_OK`，`WaitForRetained` 等待 5.291 秒后退出，等待值 `0xA2E` 停在 `0xA2D`。 [录制首错](../../../vicebox/cache/wall-floor-1206-004154/accept-pointer-6b2078a-022714/telemetry.txt.close_fail.txt) · [退出记录](../../../vicebox/cache/wall-floor-1206-004154/accept-pointer-6b2078a-022714/telemetry.txt.crash.txt)
 
+### 12-06 共享缓冲区查询与条件渲染
+
+- `ResolveQueryData` 和 `SetPredication` 原先把标题窗口内偏移直接传给原生缓冲区。非零投影会写错八字节查询结果或读取相邻窗口的条件值。现在录制时一起保留原生缓冲区和投影，核对逻辑边界与桌面对齐，分别使用原生偏移做 GPU 写入、所有权登记和回读，使用标题偏移发布 CPU 数据。资源指针的 `ExecuteIndirect` 参数也使用同一类快照。 [D3D12 投影契约](../D3D12_INTEGRATION.md#buffer-projections)
+- `--query` 在真实 XMem 共享组中验证了遮挡查询的零结果、两种条件操作、越过逻辑末端的拒绝，以及整个原生分配的逐字节回读。CPU 发布只更新目标八字节。`--indirect`、`--require`、`--expand` 和 `--reserve` 通过。上一轮 `6b2078a` 遥测记录了 92 次遮挡查询和一次 Resolve，但硬件条件绑定次数为零。本轮专项测试没有建立与当时墙地缺失或 `edc97459` 退出的因果关系。 [查询回归](../../cache/uma-query-projection-20261206/oracle-query.log) · [实机遥测](../../../vicebox/cache/wall-floor-1206-004154/accept-pointer-6b2078a-022714/telemetry.txt)
+
 ## 旧报告整理
 
 - 分段诊断完成后已撤除临时探针，并重建常规 D3D12 DLL。D3D12 全量测试和 GDKX ABI 校验通过。对应诊断 DLL 和逐份通过 SHA-256 比对的 PSO 库、2,197 项 Graphics 回放及迁移标记共 528,510,797 字节移入回收站。保留前一轮的原件和本轮的逐项预热结果、分段、求解及实机报告。 [常规构建](../../cache/physical-layout-verify-20261206-093226/clean-d3d12-build-and-tests.log) · [ABI 校验](../../cache/physical-layout-verify-20261206-093226/d3d12-sdk-abi.log) · [本轮预热结果](../../../vicebox/cache/wall-floor-1206-004154/audit-alias-layout-20261206-093226/graphics-batch-results.json)

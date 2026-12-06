@@ -56,6 +56,7 @@ void TryQueueBufferReadback(
     ID3D12Resource* rawDest,
     ID3D12Resource* dstNative,
     UINT64 dstOffset,
+    UINT64 dstGpuOffset,
     UINT64 copyBytes) noexcept;
 bool MirrorUmaCpuToCpu(
     UINT64 rawDstBase, UINT64 dstOffset, UINT64 rawSrcBase, UINT64 srcOffset, UINT64 bytes) noexcept;
@@ -1380,7 +1381,7 @@ void CopyResourceCommon(
                         self->NotifyIndirectClampBarrierOrWrite(dstNative);
                         pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(dstNative, 0ull, UINT64_MAX);
                         if (dstBufferReadbackBytes > 0ull) {
-                            copy_detail::TryQueueBufferReadback(self, side, dest, dstNative, 0ull, dstBufferReadbackBytes);
+                            copy_detail::TryQueueBufferReadback(self, side, dest, dstNative, 0ull, 0ull, dstBufferReadbackBytes);
                         } else if (dstDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
                             PropagateCopyToPlacedTwins(
                                 self, side, dstNative, dstDesc, 0u, 0u, 0u, 0u, nullptr, /*wholeResource=*/true);
@@ -1572,7 +1573,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::CopyBufferRegionX(
                         pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(
                             dstNat, destGpuOffset, destGpuOffset + bytes);
                         translated_gfx_detail::NoteDirectBindlessKnownBufWrite();
-                        copy_detail::TryQueueBufferReadback(self, side, dest, dstNat, destOffset, bytes);
+                        copy_detail::TryQueueBufferReadback(self, side, dest, dstNat, destOffset, destGpuOffset, bytes);
                         copy_detail::NoteBufGpuSrc();
                         self->NotifyIndirectClampBarrierOrWrite(dstNat);
                     }
@@ -1615,7 +1616,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::CopyBufferRegionX(
             const UINT64 markEnd = bytes > UINT64_MAX - destGpuOffset ? UINT64_MAX : destGpuOffset + bytes;
             pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(dstNat, destGpuOffset, markEnd);
             translated_gfx_detail::NoteDirectBindlessKnownBufWrite();
-            copy_detail::TryQueueBufferReadback(self, side, dest, dstNat, destOffset, bytes);
+            copy_detail::TryQueueBufferReadback(self, side, dest, dstNat, destOffset, destGpuOffset, bytes);
             copy_detail::NoteBufGpuSrc();
         }
     } else {

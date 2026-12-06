@@ -464,6 +464,7 @@ bool TryQueueBufferCpuReadback(
     ID3D12Resource* rawDest,
     ID3D12Resource* dstNative,
     UINT64 dstOffset,
+    UINT64 dstGpuOffset,
     UINT64 copyBytes,
     bool forceSmallDefault = false) noexcept;
 

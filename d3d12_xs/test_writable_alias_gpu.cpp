@@ -1,4 +1,5 @@
 #include "core/d3d12_xs_internal.h"
+#include "core/cmdlist/cmdlist_core_internal.h"
 #include "core/queue_state/queue_state_internal.h"
 #include "memory/scarlett_texture_readback.h"
 #include "memory/scarlett_writable_buffer_initialization.h"
@@ -633,6 +634,76 @@ bool RunQueueDependencyOracle(FamilyFixture& fixture)
     return true;
 }
 
+bool RunProjectedQueryOracle(FamilyFixture& fixture, Queue& producer, Queue& reader)
+{
+    using namespace cmdlist_core_detail;
+    constexpr UINT64 offset = 0x2D0ull;
+    constexpr UINT64 origin = kWindows[kRight].nativeOrigin;
+    constexpr UINT64 endOfWindow = kWindows[kRight].width;
+    constexpr auto type = D3D12_QUERY_TYPE_BINARY_OCCLUSION;
+    constexpr UINT64 zero = 0ull, before = 0x6F552CC2922F7C13ull, after = 0x21AA871990E3D2B5ull;
+    CHECK(std::memcmp(fixture.expected.data() + offset, &zero, sizeof(zero)) != 0 &&
+          std::memcmp(fixture.expected.data() + origin + offset, &zero, sizeof(zero)) != 0);
+    std::array<std::byte, sizeof(UINT64)> cpuNeighbor{};
+    std::memcpy(cpuNeighbor.data(), fixture.physical.Data(kRight) + offset + sizeof(UINT64), cpuNeighbor.size());
+
+    ComPtr<ID3D12QueryHeap> heap;
+    ComPtr<ID3D12Resource> upload, predicateResult, familyResult;
+    ComPtr<ID3D12Fence> published;
+    const D3D12_QUERY_HEAP_DESC heapDesc{D3D12_QUERY_HEAP_TYPE_OCCLUSION, 1u, 0u};
+    constexpr std::array input{before, after};
+    CHECK(SUCCEEDED(fixture.device.CreateQueryHeap(&heapDesc, IID_PPV_ARGS(&heap))) &&
+          MakeUpload(fixture.device, std::as_bytes(std::span(input)), upload) &&
+          SUCCEEDED(CreateBuffer(fixture.device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
+              BufferDesc(2u * sizeof(UINT64)), predicateResult)) &&
+          SUCCEEDED(CreateBuffer(fixture.device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
+              BufferDesc(kFamilyBytes), familyResult)) &&
+          SUCCEEDED(fixture.device.CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&published))));
+
+    Recording record;
+    CHECK(record.Open(fixture, D3D12_COMMAND_LIST_TYPE_DIRECT));
+    auto* const list = record.list.get();
+    auto* const projected = fixture.views[kRight].Get();
+    // No draws are visible to this query, so its binary occlusion result is zero.
+    VTableBeginQueryX(list, heap.Get(), type, 0u);
+    VTableEndQueryX(list, heap.Get(), type, 0u);
+    VTableResolveQueryDataX(list, heap.Get(), type, 0u, 1u, projected, offset);
+    // This qword is inside the native capacity but outside the title view.
+    VTableResolveQueryDataX(list, heap.Get(), type, 0u, 1u, projected, endOfWindow);
+    list->desktop->CopyBufferRegion(predicateResult.Get(), 0ull, upload.Get(), 0ull, sizeof(UINT64));
+    list->desktop->CopyBufferRegion(predicateResult.Get(), sizeof(UINT64), upload.Get(), 0ull, sizeof(UINT64));
+    VTableSetPredicationX(list, projected, offset, D3D12_PREDICATION_OP_EQUAL_ZERO);
+    list->desktop->CopyBufferRegion(predicateResult.Get(), 0ull, upload.Get(), sizeof(UINT64), sizeof(UINT64));
+    VTableSetPredicationX(list, projected, offset, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO);
+    list->desktop->CopyBufferRegion(predicateResult.Get(), sizeof(UINT64), upload.Get(), sizeof(UINT64), sizeof(UINT64));
+    VTableSetPredicationX(list, nullptr, 0ull, D3D12_PREDICATION_OP_EQUAL_ZERO);
+    CHECK(record.Close());
+
+    const std::unique_ptr<ScarlettCommandQueue, decltype(&ScarlettCommandQueue::Release)> queue(
+        new ScarlettCommandQueue{GetScarlettCommandQueueVTable(), 0u, 1u,
+            D3D12_COMMAND_LIST_TYPE_DIRECT, producer.native, {}}, ScarlettCommandQueue::Release);
+    void* const lists[]{list};
+    ScarlettCommandQueue::ExecuteCommandListsX(queue.get(), 1u, lists, 0ull, 0u);
+    const std::unique_ptr<void, decltype(&CloseHandle)> event(CreateEventW(nullptr, FALSE, FALSE, nullptr), CloseHandle);
+    CHECK(event && SUCCEEDED(ScarlettCommandQueue::Signal(queue.get(), published.Get(), 1ull)) &&
+          SUCCEEDED(published->SetEventOnCompletion(1ull, event.get())) &&
+          WaitForSingleObject(event.get(), 5000u) == WAIT_OBJECT_0);
+    CHECK(CheckReadback(*predicateResult.Get(), std::as_bytes(std::span(input))) &&
+          std::memcmp(fixture.physical.Data(kRight) + offset, &zero, sizeof(zero)) == 0 &&
+          std::memcmp(fixture.physical.Data(kRight) + offset + sizeof(UINT64), cpuNeighbor.data(), cpuNeighbor.size()) == 0);
+
+    Recording verify;
+    CHECK(verify.Open(fixture, D3D12_COMMAND_LIST_TYPE_COPY));
+    verify.Copy(familyResult.Get(), 0ull, fixture.Parent(), 0ull, kFamilyBytes);
+    UINT64 fence = 0ull;
+    const std::array layouts{GetWritableBufferBackingLayout(*fixture.Parent())};
+    std::memcpy(fixture.expected.data() + origin + offset, &zero, sizeof(zero));
+    CHECK(verify.Close() && SUCCEEDED(verify.Submit(reader, layouts, fence)) && fence &&
+          SUCCEEDED(reader.submission->Wait(fence)) && CheckReadback(*familyResult.Get(), fixture.expected));
+    std::puts("PASS: projected query resolves and predicates at the same qword and preserves adjacent GPU and CPU bytes");
+    return true;
+}
+
 bool RunBusyAdmissionOracle(FamilyFixture& fixture, Queue& consumer)
 {
     constexpr UINT64 offset = kSharedWordOffset - 4ull;
@@ -1246,17 +1317,18 @@ try {
     const bool expand = argc == 2 && std::strcmp(argv[1], "--expand") == 0;
     const bool reserve = argc == 2 && std::strcmp(argv[1], "--reserve") == 0;
     const bool indirect = argc == 2 && std::strcmp(argv[1], "--indirect") == 0;
+    const bool query = argc == 2 && std::strcmp(argv[1], "--query") == 0;
     const bool titleQueue = argc == 2 && std::strcmp(argv[1], "--queue") == 0;
     const bool busy = argc == 2 && std::strcmp(argv[1], "--busy-admission") == 0;
     const bool directHeap = argc == 3 && std::strcmp(argv[1], "--direct-heap") == 0;
     const bool standaloneHeap = argc == 3 && std::strcmp(argv[1], "--standalone-heap") == 0;
     const bool requireDependencies = argc == 2 && std::strcmp(argv[1], "--require") == 0;
-    if (argc != 1 && !lateJoin && !expand && !reserve && !indirect && !titleQueue && !busy && !directHeap &&
+    if (argc != 1 && !lateJoin && !expand && !reserve && !indirect && !query && !titleQueue && !busy && !directHeap &&
         !standaloneHeap && !requireDependencies) {
-        std::fputs("usage: d3d12_xs_writable_alias_gpu_test.exe [--require|--join|--expand|--reserve|--indirect|--queue|--busy-admission|--direct-heap <dxcompiler.dll>|--standalone-heap <dxcompiler.dll>]\n", stderr);
+        std::fputs("usage: d3d12_xs_writable_alias_gpu_test.exe [--require|--join|--expand|--reserve|--indirect|--query|--queue|--busy-admission|--direct-heap <dxcompiler.dll>|--standalone-heap <dxcompiler.dll>]\n", stderr);
         return 2;
     }
-    const bool strict = lateJoin || expand || reserve || indirect || titleQueue || busy || directHeap ||
+    const bool strict = lateJoin || expand || reserve || indirect || query || titleQueue || busy || directHeap ||
         standaloneHeap || requireDependencies;
     PhysicalFixture physical;
     ComPtr<ID3D12Device> device;
@@ -1282,6 +1354,7 @@ try {
     if (lateJoin) return RunLateJoinOracle(fixture, reader) ? 0 : 1;
     if (reserve) return RunMigrationAdmissionOracle(fixture) ? 0 : 1;
     if (indirect) return RunProjectedIndirectOracle(fixture, producer) ? 0 : 1;
+    if (query) return RunProjectedQueryOracle(fixture, producer, reader) ? 0 : 1;
     if (titleQueue) return RunQueueDependencyOracle(fixture) ? 0 : 1;
     if (busy) return RunBusyAdmissionOracle(fixture, reader) ? 0 : 1;
     if (directHeap) return RunDirectHeapQueueOracle(fixture, argv[2]) ? 0 : 1;

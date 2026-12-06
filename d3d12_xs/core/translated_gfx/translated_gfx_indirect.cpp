@@ -218,12 +218,13 @@ try
     proxy.Attach(queriedProxy);
     if (proxy) {
         const bool mayProject = proxy->MayMaterializeProjectedBuffer();
-        native = proxy->EnsureNative();
+        auto binding = proxy->AcquireNativeBufferBinding();
+        native = std::move(binding.native);
         if (!native && mayProject) return false;
-        if (proxy->HasBufferProjection()) {
-            if (!proxy->TranslateBufferRange(byteOffset, minRequiredBytes)) return false;
-            remainingBytes = proxy->ScarlettDesc().Width - rawOffset;
-            bindingToken = proxy->BufferProjectionToken();
+        if (binding.origin) {
+            if (!binding.TranslateRange(byteOffset, minRequiredBytes)) return false;
+            remainingBytes = binding.logicalBytes - rawOffset;
+            bindingToken = binding.token;
             if (const UINT64 base = proxy->TitleAddress(); base && rawOffset <= UINT64_MAX - base) {
                 titleVa = base + rawOffset;
             }

@@ -2762,8 +2762,11 @@ void STDMETHODCALLTYPE VTableResolveQueryDataX(
     const D3D12_COMMAND_LIST_TYPE listType = GetCachedListType(self);
     CommandListCoreSideState* const side = GetOrCreateSideState(self);
     auto* const rawDstRes = static_cast<ID3D12Resource*>(pDestinationBuffer);
-    auto* const dstProxy = rawDstRes ? pc_compat::ScarlettResource::TryFromResource(rawDstRes) : nullptr;
-    ID3D12Resource* const dstNative = rawDstRes ? pc_compat::ScarlettResource::Unwrap(rawDstRes) : nullptr;
+    using Resource = pc_compat::ScarlettResource;
+    auto* const dstProxy = Resource::TryFromResource(rawDstRes);
+    const auto dstBinding = dstProxy ? dstProxy->AcquireNativeBufferBinding() :
+        Resource::NativeBufferBinding{ComPtr<ID3D12Resource>(rawDstRes)};
+    ID3D12Resource* const dstNative = dstBinding.native.Get();
 
     ComPtr<ID3D12QueryHeap> nativeHeap;
     const bool hasNativeHeap = TryAcquireNativeQueryHeap(self, pQueryHeap, nativeHeap);
@@ -2776,11 +2779,13 @@ void STDMETHODCALLTYPE VTableResolveQueryDataX(
     }
 
     const UINT64 totalBytes = static_cast<UINT64>(numQueries) * strideBytes;
+    UINT64 nativeOffset = alignedDestinationBufferOffset;
     const D3D12_RESOURCE_DESC dstDesc = dstNative->GetDesc();
     D3D12_HEAP_PROPERTIES dstHeap{};
     if (dstDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
-        alignedDestinationBufferOffset > dstDesc.Width ||
-        totalBytes > dstDesc.Width - alignedDestinationBufferOffset ||
+        !dstBinding.TranslateRange(nativeOffset, totalBytes) ||
+        nativeOffset % sizeof(UINT64) != 0ull || nativeOffset > dstDesc.Width ||
+        totalBytes > dstDesc.Width - nativeOffset ||
         FAILED(dstNative->GetHeapProperties(&dstHeap, nullptr))) {
         g_queryPredCounters.resolveSkippedInvalid.fetch_add(1ull, std::memory_order_relaxed);
         return;
@@ -2801,15 +2806,13 @@ void STDMETHODCALLTYPE VTableResolveQueryDataX(
         }
         self->desktop->ResolveQueryData(
             nativeHeap.Get(), type, startIndex, numQueries,
-            dstNative, alignedDestinationBufferOffset);
+            dstNative, nativeOffset);
         barrierCtx.Restore(self->desktop.Get());
         self->NotifyIndirectClampBarrierOrWrite(dstNative);
         RetainQueryHeapDedup(side, nativeHeap.Get());
         RetainTransferResourceDedup(self->transferResources, dstNative);
-        const UINT64 markEnd = (totalBytes > UINT64_MAX - alignedDestinationBufferOffset)
-            ? UINT64_MAX : (alignedDestinationBufferOffset + totalBytes);
         pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(
-            dstNative, alignedDestinationBufferOffset, markEnd);
+            dstNative, nativeOffset, nativeOffset + totalBytes);
         if (dstProxy && dstProxy->ActiveCpuAddress()) {
             // CopyBufferRegion inside TryQueueBufferCpuReadback is predicated by D3D12;
             // temporarily suspend active predication so query readbacks are never culled.
@@ -2820,7 +2823,7 @@ void STDMETHODCALLTYPE VTableResolveQueryDataX(
             }
             TryQueueBufferCpuReadback(
                 self, side, rawDstRes, dstNative,
-                alignedDestinationBufferOffset, totalBytes, /*forceSmallDefault=*/true);
+                alignedDestinationBufferOffset, nativeOffset, totalBytes, /*forceSmallDefault=*/true);
             if (suspendPred) {
                 self->desktop->SetPredication(
                     side->predicationBuffer, side->predicationOffset, side->predicationOp);
@@ -2888,8 +2891,14 @@ void STDMETHODCALLTYPE VTableSetPredicationX(
         return;
     }
 
-    ID3D12Resource* const nativeBuf = pc_compat::ScarlettResource::Unwrap(pBuffer);
+    using Resource = pc_compat::ScarlettResource;
+    auto* const predProxy = Resource::TryFromResource(pBuffer);
+    const auto binding = predProxy ? predProxy->AcquireNativeBufferBinding() :
+        Resource::NativeBufferBinding{ComPtr<ID3D12Resource>(pBuffer)};
+    ID3D12Resource* const nativeBuf = binding.native.Get();
+    UINT64 nativeOffset = alignedBufferOffset;
     if (!nativeBuf || (alignedBufferOffset % 8ull) != 0ull ||
+        !binding.TranslateRange(nativeOffset, sizeof(UINT64)) || nativeOffset % sizeof(UINT64) != 0ull ||
         (operation != D3D12_PREDICATION_OP_EQUAL_ZERO &&
          operation != D3D12_PREDICATION_OP_NOT_EQUAL_ZERO)) {
         clearDesktopPredication();
@@ -2901,8 +2910,8 @@ void STDMETHODCALLTYPE VTableSetPredicationX(
     D3D12_HEAP_PROPERTIES predHeap{};
     CommandListCoreSideState* const side = GetOrCreateSideState(self);
     if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
-        alignedBufferOffset > desc.Width ||
-        sizeof(UINT64) > desc.Width - alignedBufferOffset ||
+        nativeOffset > desc.Width ||
+        sizeof(UINT64) > desc.Width - nativeOffset ||
         FAILED(nativeBuf->GetHeapProperties(&predHeap, nullptr))) {
         clearDesktopPredication();
         g_queryPredCounters.predicationSkippedInvalid.fetch_add(1ull, std::memory_order_relaxed);
@@ -2923,8 +2932,7 @@ void STDMETHODCALLTYPE VTableSetPredicationX(
 
     // Sync any CPU-written UMA predicate dword into DEFAULT/CUSTOM host buffer
     // (GpuWrittenResourceTracker preserves GPU-written query results automatically).
-    if (auto* const predProxy = pc_compat::ScarlettResource::TryFromResource(pBuffer);
-        predProxy && predProxy->ActiveCpuAddress()) {
+    if (predProxy && predProxy->ActiveCpuAddress()) {
         if (side && side->predicationBuffer != nullptr) {
             clearDesktopPredication();
         }
@@ -2953,7 +2961,8 @@ void STDMETHODCALLTYPE VTableSetPredicationX(
                 refreshCtx.deferGpuCopyToPrologue = false;
                 refreshCtx.deferSyncToSubmit = false;
                 const auto res = RefreshRegisteredUmaBufferAtVa(
-                    refreshCtx, nativeBuf, cpuBase + alignedBufferOffset, sizeof(UINT64));
+                    refreshCtx, nativeBuf, cpuBase + alignedBufferOffset, sizeof(UINT64),
+                    binding.origin ? binding.token : 0ull);
                 if (res.DidSync()) {
                     g_queryPredCounters.predicationUmaRefreshed.fetch_add(1ull, std::memory_order_relaxed);
                 }
@@ -2962,10 +2971,10 @@ void STDMETHODCALLTYPE VTableSetPredicationX(
     }
 
     RetainTransferResourceDedup(self->transferResources, nativeBuf);
-    self->desktop->SetPredication(nativeBuf, alignedBufferOffset, operation);
+    self->desktop->SetPredication(nativeBuf, nativeOffset, operation);
     if (side) {
         side->predicationBuffer = nativeBuf;
-        side->predicationOffset = alignedBufferOffset;
+        side->predicationOffset = nativeOffset;
         side->predicationOp = operation;
     }
     g_queryPredCounters.predicationSet.fetch_add(1ull, std::memory_order_relaxed);

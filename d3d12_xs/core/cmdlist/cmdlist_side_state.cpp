@@ -2399,6 +2399,7 @@ bool TryQueueBufferCpuReadback(
     ID3D12Resource* rawDest,
     ID3D12Resource* dstNative,
     UINT64 dstOffset,
+    UINT64 dstGpuOffset,
     UINT64 copyBytes,
     bool forceSmallDefault) noexcept
 {
@@ -2412,8 +2413,6 @@ bool TryQueueBufferCpuReadback(
     if (!dstProxy || !dstProxy->ActiveCpuAddress()) {
         return false;
     }
-    UINT64 dstGpuOffset = dstOffset;
-    if (!dstProxy->TranslateBufferRange(dstGpuOffset, copyBytes)) return false;
     D3D12_HEAP_PROPERTIES dstHeap{};
     if (FAILED(dstNative->GetHeapProperties(&dstHeap, nullptr))) {
         return false;
@@ -5049,11 +5048,12 @@ void TryQueueBufferReadback(
     ID3D12Resource* rawDest,
     ID3D12Resource* dstNative,
     UINT64 dstOffset,
+    UINT64 dstGpuOffset,
     UINT64 copyBytes) noexcept
 {
     TryQueueBufferCpuReadback(
         self, static_cast<CommandListCoreSideState*>(side),
-        rawDest, dstNative, dstOffset, copyBytes);
+        rawDest, dstNative, dstOffset, dstGpuOffset, copyBytes);
 }
 
 bool MirrorUmaCpuToCpu(
