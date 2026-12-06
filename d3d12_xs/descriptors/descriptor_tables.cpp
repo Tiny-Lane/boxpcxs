@@ -1067,7 +1067,10 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                             tokenKind == kCpuMirrorKindLazySrv || tokenKind == kCpuMirrorKindCbv ||
                             tokenKind == kCpuMirrorKindDeferredUmaTex;
                         const auto noteMissingCoverage = [&]() noexcept {
-                            if (!knownNonUavToken) lease->NoteUnresolvedUavSlot(relIdx);
+                            if (!knownNonUavToken) {
+                                lease->NoteUnresolvedUavSlot(
+                                    {relIdx, "token-placeholder", curTokens[i].kindAndGen, 0u, true, false});
+                            }
                         };
                         const bool isPendingRaw = IsPendingRawToken(curTokens[i]);
                         const bool tokenCanRematerialize = isPendingRaw ||
@@ -1730,6 +1733,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                         UINT stride = 0u;
                         bool snapshotReady = false;
                         bool copiedDescriptor = false;
+                        UINT copiedSlotState = Heap::kSlotStateUninitialized;
                         for (UINT attempt = 0u; attempt < 3u; ++attempt) {
                             if (matchedHeap->IsPendingRawDirty(srcSlot) || matchedHeap->IsDirty(srcSlot) ||
                                 ((matchedHeap->lazySrvCount_.load(std::memory_order_acquire) != 0u ||
@@ -1741,8 +1745,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                             std::lock_guard stripeLock(stripe.mutex);
                             if (matchedHeap->IsPendingRawDirty(srcSlot) || matchedHeap->IsDirty(srcSlot)) continue;
                             snapshotReady = true;
-                            if (matchedHeap->initialized_[srcSlot].load(std::memory_order_acquire) ==
-                                Heap::kSlotStateUninitialized) {
+                            copiedSlotState = matchedHeap->initialized_[srcSlot].load(std::memory_order_acquire);
+                            if (copiedSlotState == Heap::kSlotStateUninitialized) {
                                 writeNullDynamicSlot(relIdx, dstVis);
                                 cpuMirrorStats_.nullSlots.fetch_add(1ull, std::memory_order_relaxed);
                                 break;
@@ -1779,7 +1783,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                     slotNativeView->counter.Get(), publishedUavDesc);
                             }
                         } else if (copiedDescriptor) {
-                            lease->NoteUnresolvedUavSlot(relIdx);
+                            lease->NoteUnresolvedUavSlot(
+                                {relIdx, "native-copy-no-view", 0u, copiedSlotState, false, true});
                         }
                         chunkStrides[i] = stride;
                         if (stride != 0u) chunkHasNonZeroStride = true;

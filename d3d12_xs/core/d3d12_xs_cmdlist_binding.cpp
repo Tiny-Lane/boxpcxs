@@ -1853,13 +1853,28 @@ bool TryRecordTranslatedComputeOptimized(
             if (const auto& gap = aliasScanEvidence.gap; gap.reason && anyUnscannedViewTable) {
                 char slot[16] = "unknown";
                 if (gap.slot != UINT_MAX) std::snprintf(slot, sizeof(slot), "%u", gap.slot);
-                std::snprintf(coverage, sizeof(coverage),
-                    " table_scan_gap(reason=%s root=%u slot=%s title=0x%llX heapIndex=%u "
-                    "requested=%u resolved=%u lease=%u kindGen=0x%08X dim=%u format=%u resource=0x%llX)",
-                    gap.reason, aliasScanEvidence.titleSlot, slot, aliasScanEvidence.titleHandle,
-                    aliasScanEvidence.heapIndex, aliasScanEvidence.requested, aliasScanEvidence.resolved,
-                    static_cast<unsigned>(aliasScanEvidence.hasLease),
-                    gap.tokenKindAndGen, static_cast<UINT>(gap.dimension), static_cast<UINT>(gap.format), gap.resource);
+                if (gap.publicationOrigin) {
+                    char token[16] = "n/a";
+                    char slotState[16] = "n/a";
+                    if (gap.hasPublicationToken) std::snprintf(token, sizeof(token), "0x%08X", gap.tokenKindAndGen);
+                    if (gap.hasPublicationSlotState) {
+                        std::snprintf(slotState, sizeof(slotState), "%u", gap.publicationSlotState);
+                    }
+                    std::snprintf(coverage, sizeof(coverage),
+                        " table_scan_gap(reason=%s origin=%s root=%u slot=%s title=0x%llX heapIndex=%u "
+                        "requested=%u resolved=%u lease=%u kindGen=%s state=%s)",
+                        gap.reason, gap.publicationOrigin, aliasScanEvidence.titleSlot, slot, aliasScanEvidence.titleHandle,
+                        aliasScanEvidence.heapIndex, aliasScanEvidence.requested, aliasScanEvidence.resolved,
+                        static_cast<unsigned>(aliasScanEvidence.hasLease), token, slotState);
+                } else {
+                    std::snprintf(coverage, sizeof(coverage),
+                        " table_scan_gap(reason=%s root=%u slot=%s title=0x%llX heapIndex=%u "
+                        "requested=%u resolved=%u lease=%u kindGen=0x%08X dim=%u format=%u resource=0x%llX)",
+                        gap.reason, aliasScanEvidence.titleSlot, slot, aliasScanEvidence.titleHandle,
+                        aliasScanEvidence.heapIndex, aliasScanEvidence.requested, aliasScanEvidence.resolved,
+                        static_cast<unsigned>(aliasScanEvidence.hasLease),
+                        gap.tokenKindAndGen, static_cast<UINT>(gap.dimension), static_cast<UINT>(gap.format), gap.resource);
+                }
             }
             LogComputeBufferAliasFailure(*self, aliasHr, aliasFailure, activePso->shaderHash,
                 aliasWriters.size(), access.opaqueBufferUavAccess, anyUnscannedViewTable, hasUnresolvedTableUav,

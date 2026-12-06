@@ -104,6 +104,10 @@ struct AliasTableScanGap {
     D3D12_UAV_DIMENSION dimension = D3D12_UAV_DIMENSION_UNKNOWN;
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     UINT64 resource = 0ull;
+    const char* publicationOrigin = nullptr;
+    UINT publicationSlotState = 0u;
+    bool hasPublicationSlotState = false;
+    bool hasPublicationToken = false;
 
     void Note(const char* why, UINT relativeSlot = UINT_MAX, UINT kindAndGen = 0u,
               const D3D12_UNORDERED_ACCESS_VIEW_DESC* view = nullptr,

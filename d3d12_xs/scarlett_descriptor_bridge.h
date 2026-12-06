@@ -1069,13 +1069,24 @@ public:
             ID3D12Resource* counter = nullptr;
             D3D12_UNORDERED_ACCESS_VIEW_DESC desc{};
         };
+        struct UnresolvedUavPublication {
+            UINT slot = UINT_MAX;
+            const char* origin = nullptr;
+            UINT tokenKindAndGen = 0u;
+            UINT slotState = 0u;
+            bool hasToken = false;
+            bool hasSlotState = false;
+        };
 
         UINT BaseIndex() const noexcept { return base_; }
         UINT Count() const noexcept { return count_; }
         bool HasUnresolvedSlot() const noexcept { return hasUnresolvedSlot_; }
         bool HasPublishedUavBindings() const noexcept { return hasPublishedUavBindings_; }
         std::span<const PublishedUavBinding> PublishedUavBindings() const noexcept { return publishedUavBindings_; }
-        UINT FirstUnresolvedUavSlot() const noexcept { return firstUnresolvedUavSlot_; }
+        const UnresolvedUavPublication& FirstUnresolvedUavPublication() const noexcept {
+            return firstUnresolvedUavPublication_;
+        }
+        UINT FirstUnresolvedUavSlot() const noexcept { return FirstUnresolvedUavPublication().slot; }
         void AppendRetainedResources(std::vector<IUnknown*>& objects) const;
         bool TryAddRef() noexcept
         {
@@ -1160,9 +1171,11 @@ public:
             }
         }
 
-        void NoteUnresolvedUavSlot(UINT slot) noexcept
+        void NoteUnresolvedUavSlot(UnresolvedUavPublication publication) noexcept
         {
-            firstUnresolvedUavSlot_ = (std::min)(firstUnresolvedUavSlot_, slot);
+            if (publication.slot < firstUnresolvedUavPublication_.slot) {
+                firstUnresolvedUavPublication_ = publication;
+            }
             hasUnresolvedSlot_ = true;
         }
 
@@ -1174,7 +1187,8 @@ public:
             if (resource) {
                 publishedUavBindings_.push_back({slot, resource, counter, desc});
             } else if (counter || desc.ViewDimension == D3D12_UAV_DIMENSION_UNKNOWN) {
-                NoteUnresolvedUavSlot(slot);
+                NoteUnresolvedUavSlot({slot, counter ? "descriptor-counter-without-resource" :
+                    "descriptor-null-without-type"});
             }
         }
 
@@ -1201,7 +1215,7 @@ public:
         UINT base_ = 0;
         UINT count_ = 0;
         UINT maxUavShadowRelSlot_ = 0u;
-        UINT firstUnresolvedUavSlot_ = UINT_MAX;
+        UnresolvedUavPublication firstUnresolvedUavPublication_{};
         bool hasNonZeroStride_ = false;
         bool hasUnresolvedSlot_ = false;
         bool hasPublishedUavBindings_ = false;

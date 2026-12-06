@@ -649,6 +649,24 @@ HRESULT ScarlettDescriptorBridge::WriteConstantBufferViewImpl(const D3D12_CONSTA
     if (!CanMirror(span)) {
         return E_ACCESSDENIED;
     }
+    std::shared_ptr<const NativeView> explicitNullCbv;
+    constexpr uint64_t kExplicitNullCbvKey = kUniqueNativeViewKeyBit | 1ull;
+    if (!desc && span.heap->viewStripes_) {
+        try {
+            // Keep the API-authored null distinct from zero mirror bytes left
+            // by an unknown native slot or a failed token publication.
+            static const auto nullView = [] {
+                auto view = std::make_shared<NativeView>();
+                // Distinguish this proof from the generic unkeyed NativeView
+                // marker in the non-token lease and descriptor-copy caches.
+                view->key = kExplicitNullCbvKey;
+                return view;
+            }();
+            explicitNullCbv = nullView;
+        } catch (const std::bad_alloc&) {
+            return E_OUTOFMEMORY;
+        }
+    }
     std::unique_lock<std::recursive_mutex> viewLock;
     if (span.heap->viewStripes_) {
         auto& stripe = span.heap->ViewStripe(span.index);
@@ -714,15 +732,16 @@ HRESULT ScarlettDescriptorBridge::WriteConstantBufferViewImpl(const D3D12_CONSTA
                 return E_OUTOFMEMORY;
             }
         } else {
-            if ((!desc || desc->BufferLocation == 0ull) &&
-                span.heap->slotQuickKeys_[span.index].load(std::memory_order_acquire) == 0ull &&
+            const auto existing = explicitNullCbv ? stripe.views.find(span.index) : stripe.views.end();
+            if (explicitNullCbv && existing != stripe.views.end() &&
+                existing->second == explicitNullCbv &&
+                span.heap->slotQuickKeys_[span.index].load(std::memory_order_acquire) == kExplicitNullCbvKey &&
                 !span.heap->IsDirty(span.index) &&
                 span.heap->initialized_[span.index].load(std::memory_order_acquire) == Heap::kSlotStateNative &&
                 !span.heap->HasMetaBit(span.index) &&
                 span.heap->GetSlotEncodedStride(span.index) == 0u &&
                 (span.heap->pendingRawDirtyCount_.load(std::memory_order_acquire) == 0ull ||
-                 !span.heap->IsPendingRawDirty(span.index)) &&
-                stripe.views.find(span.index) == stripe.views.end()) {
+                 !span.heap->IsPendingRawDirty(span.index))) {
                 bool canNullDedup = false;
                 if (!span.heap->mirrorXboxCpu_) {
                     canNullDedup = true;
@@ -780,6 +799,14 @@ HRESULT ScarlettDescriptorBridge::WriteConstantBufferViewImpl(const D3D12_CONSTA
     }
     if (!published) {
         return E_ACCESSDENIED;
+    }
+    if (explicitNullCbv) {
+        try {
+            (void)StoreNativeViewLocked(*span.heap, span.index, std::move(explicitNullCbv));
+            span.heap->slotQuickKeys_[span.index].store(kExplicitNullCbvKey, std::memory_order_release);
+        } catch (const std::bad_alloc&) {
+            return E_OUTOFMEMORY;
+        }
     }
     return S_OK;
 }

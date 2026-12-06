@@ -1468,8 +1468,16 @@ static int TestLazyDirectVisibleMaterialization()
     const D3D12_CPU_DESCRIPTOR_HANDLE shadowSlot{static_cast<SIZE_T>(shadowTitle + inc)};
     D3D12_GPU_DESCRIPTOR_HANDLE shadowGpu{};
     ComPtr<Bridge::DynamicTableLease> shadowLease;
-    if (FAILED(bridge.CreateUnorderedAccessView(nullptr, nullptr, &nullUav, {static_cast<SIZE_T>(shadowTitle)})) ||
-        FAILED(bridge.CreateUnorderedAccessView(lazyShadowSource.Get(), nullptr, &patUav, shadowSlot)) ||
+    // An explicit null CBV copied through a registered CPU heap retains
+    // no-writer provenance even though its mirrored bytes are all zero.
+    const D3D12_CPU_DESCRIPTOR_HANDLE nullCbvSource{static_cast<SIZE_T>(cpuBase + inc)};
+    if (FAILED(bridge.CreateConstantBufferView(nullptr, nullCbvSource))) {
+        std::puts("FAIL: DEMO-UMA-01 explicit null CBV publication");
+        return 1;
+    }
+    bridge.CopyDescriptorsSimple(1u, {static_cast<SIZE_T>(shadowTitle)}, nullCbvSource,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    if (FAILED(bridge.CreateUnorderedAccessView(lazyShadowSource.Get(), nullptr, &patUav, shadowSlot)) ||
         shadowProxy->IsMaterialized() ||
         FAILED(bridge.ResolveGpuTableForTranslated(shadowTitle, 2u, shadowGpu, nullptr, nullptr, nullptr, &shadowLease, true)) ||
         !shadowLease || !shadowLease->HasPublishedUavBindings() || shadowLease->FirstUnresolvedUavSlot() != UINT_MAX ||
@@ -13548,6 +13556,7 @@ int main(int argc, char** argv)
         return TestNativeSlotSubmissionRetirement(true);
     if (argc == 2 && std::strcmp(argv[1], "--physical-srv") == 0) return TestPhysicalSrvBacking();
     if (argc == 2 && std::strcmp(argv[1], "--sparse-mirror") == 0) return TestSparseMirrorRecordSlots();
+    if (argc == 2 && std::strcmp(argv[1], "--lazy-view-lease") == 0) return TestLazyDirectVisibleMaterialization();
     if (const int sparse = TestSparseMirrorRecordSlots(); sparse != 0) return sparse;
     if (const int physical = TestPhysicalSrvBacking(); physical != 0) return physical;
     if (const int window = TestWindowedSrvBacking(); window != 0) return window;

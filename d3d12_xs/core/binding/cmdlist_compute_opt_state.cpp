@@ -548,9 +548,15 @@ void ScanTableAliasAccessInto(
         scanSlotsRange(tableCount, true);
     }
     if (usePublishedUavs) {
-        const UINT unresolved = lease->FirstUnresolvedUavSlot();
-        access.complete = unresolved >= tableCount;
-        if (!access.complete && publishedGap) publishedGap->Note("lease-uav-unresolved", unresolved);
+        const auto& unresolved = lease->FirstUnresolvedUavPublication();
+        access.complete = unresolved.slot >= tableCount;
+        if (!access.complete && publishedGap && !publishedGap->reason) {
+            publishedGap->Note("lease-uav-unresolved", unresolved.slot, unresolved.tokenKindAndGen);
+            publishedGap->publicationOrigin = unresolved.origin;
+            publishedGap->publicationSlotState = unresolved.slotState;
+            publishedGap->hasPublicationSlotState = unresolved.hasSlotState;
+            publishedGap->hasPublicationToken = unresolved.hasToken;
+        }
         for (const auto& binding : lease->PublishedUavBindings()) {
             // Prefix reuse can expose fewer descriptors than the lease owns.
             if (binding.slot >= tableCount) break;
