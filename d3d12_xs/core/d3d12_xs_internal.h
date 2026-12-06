@@ -1192,6 +1192,8 @@ struct ScarlettCommandList {
     std::vector<ComPtr<ID3D12Resource>> transferResources;
     std::vector<WritableBufferOwnershipChange> writableBufferOwnership;
     void MarkBufferCopyWrite(ID3D12Resource* native, UINT64 begin, UINT64 end, bool conditional) noexcept;
+    HRESULT RecordBufferCopy(ID3D12Resource* dest, UINT64 destOffset,
+        ID3D12Resource* source, UINT64 sourceOffset, UINT64 bytes);
     std::shared_ptr<pc_compat::ScarlettUmaUploader> umaUploader;
     std::shared_ptr<pc_compat::ScarlettResourceAddressRegistry> resourceRegistry;
     std::shared_ptr<pc_compat::ScarlettSrvBackingResolver> srvBacking;

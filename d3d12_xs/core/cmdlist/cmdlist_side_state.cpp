@@ -1485,35 +1485,25 @@ bool IsEligibleUmaCpuCopySourceHeap(pc_compat::ScarlettResource* srcProxy) noexc
 bool TryCopyUmaBufferFromCpuSource(
     ScarlettCommandList* self,
     CommandListCoreSideState* side,
-    ID3D12Resource* dest,
+    ScarlettResource* dstProxy,
+    const ScarlettResource::NativeBufferBinding& dstBinding,
     UINT64 destOffset,
-    ID3D12Resource* source,
+    ScarlettResource* srcProxy,
+    const ScarlettResource::NativeBufferBinding& srcBinding,
     UINT64 sourceOffset,
     UINT64 bytes,
     HRESULT& outHr) noexcept
 {
     outHr = S_OK;
-    if (!self || self->closed || !self->desktop || !dest || !source || bytes == 0ull || dest == source) {
+    if (!self || self->closed || !self->desktop || bytes == 0ull || (srcProxy && srcProxy == dstProxy)) {
         return false;
     }
-    pc_compat::ScarlettResource* const srcProxy = pc_compat::ScarlettResource::TryFromResource(source);
-    pc_compat::ScarlettResource* const dstProxy = pc_compat::ScarlettResource::TryFromResource(dest);
     if (!IsEligibleUmaCpuCopySourceHeap(srcProxy)) {
         g_umaCopySyncTelemetry.bufRejProxy.fetch_add(1ull, std::memory_order_relaxed);
         return false;
     }
-    ID3D12Resource* const dstNative = pc_compat::ScarlettResource::Unwrap(dest);
-    if (!dstNative) {
-        g_umaCopySyncTelemetry.bufRejDesc.fetch_add(1ull, std::memory_order_relaxed);
-        return false;
-    }
-    const bool mayProjectSource = srcProxy->MayMaterializeProjectedBuffer();
-    ID3D12Resource* const srcNativeMat = mayProjectSource
-        ? srcProxy->EnsureNative() : srcProxy->NativeResourceIfMaterialized();
-    if (mayProjectSource && !srcNativeMat) {
-        outHr = E_INVALIDARG;
-        return true;
-    }
+    ID3D12Resource* const dstNative = dstBinding.native.Get();
+    ID3D12Resource* const srcNativeMat = srcBinding.native.Get();
     if (dstNative == srcNativeMat) {
         g_umaCopySyncTelemetry.bufRejDesc.fetch_add(1ull, std::memory_order_relaxed);
         return false;
@@ -1522,8 +1512,7 @@ bool TryCopyUmaBufferFromCpuSource(
     UINT64 destGpuOffset = destOffset;
     // An ordinary CPU upload source can stay lazy. A potential projection
     // must reveal its backing first because another title view can own GPU bytes.
-    if ((srcNativeMat && !srcProxy->TranslateBufferRange(sourceGpuOffset, bytes)) ||
-        (dstProxy && !dstProxy->TranslateBufferRange(destGpuOffset, bytes))) {
+    if (!srcBinding.TranslateRange(sourceGpuOffset, bytes) || !dstBinding.TranslateRange(destGpuOffset, bytes)) {
         outHr = E_INVALIDARG;
         return true;
     }
@@ -1626,7 +1615,7 @@ bool TryCopyUmaBufferFromCpuSource(
             }
         }
     }
-    if (dstProxy && dstProxy->HasBufferProjection()) {
+    if (dstBinding.origin) {
         auto& tracker = pc_compat::GpuWrittenResourceTracker::Instance();
         if (mirrored) {
             tracker.AdvanceWriteEpoch(dstNative);
@@ -5024,16 +5013,18 @@ void RetainTransferResource(std::vector<ComPtr<ID3D12Resource>>& retained, ID3D1
 bool TryCopyUmaBufferFromCpu(
     ScarlettCommandList* self,
     void* side,
-    ID3D12Resource* dest,
+    ScarlettResource* dstProxy,
+    const ScarlettResource::NativeBufferBinding& dstBinding,
     UINT64 destOffset,
-    ID3D12Resource* source,
+    ScarlettResource* srcProxy,
+    const ScarlettResource::NativeBufferBinding& srcBinding,
     UINT64 sourceOffset,
     UINT64 bytes,
     HRESULT& outHr) noexcept
 {
     return TryCopyUmaBufferFromCpuSource(
         self, static_cast<CommandListCoreSideState*>(side),
-        dest, destOffset, source, sourceOffset, bytes, outHr);
+        dstProxy, dstBinding, destOffset, srcProxy, srcBinding, sourceOffset, bytes, outHr);
 }
 
 bool TryRecordPlacedReadback(

@@ -650,6 +650,71 @@ bool RunQueueDependencyOracle(FamilyFixture& fixture)
     return true;
 }
 
+bool RunWholeBufferCopyOracle(FamilyFixture& fixture)
+{
+    CHECK(EnableAsyncInitialUploads(fixture) && fixture.physical.AllocatePages() &&
+          fixture.physical.OpenWindow(kSink));
+    std::memset(fixture.physical.Data(kSink), 0xA7, kPage);
+    CHECK(fixture.CreateDeferred(kSink));
+    auto* const title = fixture.views[kSink].Get();
+    auto* const proxy = ScarlettResource::TryFromResource(title);
+    auto* const backing = proxy->EnsureNative();
+    CHECK(backing && !proxy->HasBufferProjection() && IsWritableBufferUseTracked(backing));
+
+    std::vector<std::byte> expected(kPage);
+    for (size_t i = 0u; i < expected.size(); ++i) {
+        expected[i] = static_cast<std::byte>((i * 13u + (i >> 8u) * 3u + 0x5Bu) & 255u);
+    }
+    constexpr auto type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    constexpr D3D12_COMMAND_QUEUE_DESC desc{type, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
+    ComPtr<ID3D12Resource> upload, readback;
+    ComPtr<ID3D12Fence> fence;
+    ComPtr<ID3D12CommandQueue> native;
+    CHECK(MakeUpload(fixture.device, expected, upload) &&
+          SUCCEEDED(CreateBuffer(fixture.device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
+              BufferDesc(kPage), readback)) &&
+          SUCCEEDED(fixture.device.CreateCommandQueue(&desc, IID_PPV_ARGS(&native))) &&
+          SUCCEEDED(fixture.device.CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))));
+    const std::unique_ptr<ScarlettCommandQueue, decltype(&ScarlettCommandQueue::Release)> queue(
+        new ScarlettCommandQueue{GetScarlettCommandQueueVTable(), 0u, 1u, type, native, {}},
+        ScarlettCommandQueue::Release);
+    const std::unique_ptr<void, decltype(&CloseHandle)> event(
+        CreateEventW(nullptr, FALSE, FALSE, nullptr), CloseHandle);
+    CHECK(event);
+
+    const auto queryOwnership = [&] (std::vector<WritableBufferRange>& writes) -> HRESULT {
+        WritableBufferMigrationReservation reservation;
+        ID3D12Resource* const sources[]{backing};
+        const HRESULT hr = reservation.Acquire(sources);
+        return FAILED(hr) ? hr : reservation.GetAdmittedWrites(*backing, writes);
+    };
+    std::vector<WritableBufferRange> before, after;
+    CHECK(SUCCEEDED(queryOwnership(before)) && before.empty());
+
+    Recording record;
+    CHECK(record.Open(fixture, type));
+    ScarlettCommandList::CopyResourceX(record.list.get(), title, upload.Get());
+    record.Copy(readback.Get(), 0ull, title, 0ull, kPage);
+    CHECK(record.Close());
+    // Probe the closed list without blocking the actual title submission.
+    const HRESULT beforeHr = queryOwnership(before);
+    void* const lists[]{record.list.get()};
+    ScarlettCommandQueue::ExecuteCommandListsX(queue.get(), 1u, lists, 0ull, 0u);
+    CHECK(SUCCEEDED(ScarlettCommandQueue::Signal(queue.get(), fence.Get(), 1ull)) &&
+          SUCCEEDED(fence->SetEventOnCompletion(1ull, event.get())) &&
+          WaitForSingleObject(event.get(), 5000u) == WAIT_OBJECT_0 &&
+          CheckReadback(*readback.Get(), expected));
+    const HRESULT afterHr = queryOwnership(after);
+    if (FAILED(beforeHr) || FAILED(afterHr)) {
+        std::fprintf(stderr, "Whole-buffer ownership before/after admission: 0x%08lX / 0x%08lX\n",
+            static_cast<DWORD>(beforeHr), static_cast<DWORD>(afterHr));
+    }
+    CHECK(SUCCEEDED(beforeHr) && before.empty() && SUCCEEDED(afterHr) && after.size() == 1u &&
+          after.front().begin == 0ull && after.front().end == kPage);
+    std::puts("PASS: whole-buffer title CopyResource acquires exact UMA ownership at native admission");
+    return true;
+}
+
 bool RunProjectedQueryOracle(FamilyFixture& fixture, Queue& producer, Queue& reader)
 {
     using namespace cmdlist_core_detail;
@@ -1640,16 +1705,17 @@ try {
     const bool indirect = argc == 2 && std::strcmp(argv[1], "--indirect") == 0;
     const bool query = argc == 2 && std::strcmp(argv[1], "--query") == 0;
     const bool titleQueue = argc == 2 && std::strcmp(argv[1], "--queue") == 0;
+    const bool wholeCopy = argc == 2 && std::strcmp(argv[1], "--whole-copy") == 0;
     const bool busy = argc == 2 && std::strcmp(argv[1], "--busy-admission") == 0;
     const bool directHeap = argc == 3 && std::strcmp(argv[1], "--direct-heap") == 0;
     const bool standaloneHeap = argc == 3 && std::strcmp(argv[1], "--standalone-heap") == 0;
     const bool requireDependencies = argc == 2 && std::strcmp(argv[1], "--require") == 0;
-    if (argc != 1 && !lateJoin && !joinedShader && !expand && !reserve && !indirect && !query && !titleQueue && !busy && !directHeap &&
+    if (argc != 1 && !lateJoin && !joinedShader && !expand && !reserve && !indirect && !query && !titleQueue && !wholeCopy && !busy && !directHeap &&
         !standaloneHeap && !requireDependencies) {
-        std::fputs("usage: d3d12_xs_writable_alias_gpu_test.exe [--require|--join|--join-shader|--expand|--reserve|--indirect|--query|--queue|--busy-admission|--direct-heap <dxcompiler.dll>|--standalone-heap <dxcompiler.dll>]\n", stderr);
+        std::fputs("usage: d3d12_xs_writable_alias_gpu_test.exe [--require|--join|--join-shader|--expand|--reserve|--indirect|--query|--queue|--whole-copy|--busy-admission|--direct-heap <dxcompiler.dll>|--standalone-heap <dxcompiler.dll>]\n", stderr);
         return 2;
     }
-    const bool strict = lateJoin || joinedShader || expand || reserve || indirect || query || titleQueue || busy || directHeap ||
+    const bool strict = lateJoin || joinedShader || expand || reserve || indirect || query || titleQueue || wholeCopy || busy || directHeap ||
         standaloneHeap || requireDependencies;
     PhysicalFixture physical;
     ComPtr<ID3D12Device> device;
@@ -1659,6 +1725,7 @@ try {
         return strict ? 2 : 0;
     }
     FamilyFixture fixture{*device.Get(), physical};
+    if (wholeCopy) return RunWholeBufferCopyOracle(fixture) ? 0 : 1;
     if (expand) return RunExpansionMigrationOracle(fixture) ? 0 : 1;
     if (standaloneHeap) {
         if (!EnableAsyncInitialUploads(fixture) || !physical.AllocatePages() || !physical.OpenWindow(kSink)) return 1;

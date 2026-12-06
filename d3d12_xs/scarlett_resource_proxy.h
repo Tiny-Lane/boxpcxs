@@ -739,6 +739,12 @@ public:
     [[nodiscard]] NativeBufferBinding AcquireNativeBufferBinding() noexcept
     {
         if (!EnsureNative()) return {};
+        return SnapshotNativeBufferBinding();
+    }
+
+    // CPU-staged copy sources can be inspected without allocating GPU storage.
+    [[nodiscard]] NativeBufferBinding SnapshotNativeBufferBinding() const noexcept
+    {
         AcquireSRWLockShared(&nativeLock_);
         NativeBufferBinding binding{native_, nativeBufferOrigin_, scarlettDesc_.Width, registration_.Token()};
         ReleaseSRWLockShared(&nativeLock_);

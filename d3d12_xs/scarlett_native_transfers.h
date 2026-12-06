@@ -208,12 +208,10 @@ public:
     {
     }
 
-    HRESULT CopyBufferRegion(ID3D12Resource* dest, UINT64 destOffset, ID3D12Resource* source,
-                             UINT64 sourceOffset, UINT64 bytes)
+    // Offsets must already refer to these exact desktop allocations.
+    HRESULT CopyNativeBufferRegion(ID3D12Resource* dest, UINT64 destOffset, ID3D12Resource* source,
+                                   UINT64 sourceOffset, UINT64 bytes)
     {
-        ID3D12Resource* const rawSource = source;
-        dest = ScarlettResource::Unwrap(dest);
-        source = ScarlettResource::Unwrap(source);
         if (!dest || !source || dest == source) {
             return E_INVALIDARG;
         }
@@ -226,7 +224,7 @@ public:
         }
         if (bytes) {
             if (!SameDevicePair(dest, source)) return E_INVALIDARG;
-            HRESULT hr = InvokePreSync(rawSource, /*isSource=*/true);
+            HRESULT hr = InvokePreSync(source, /*isSource=*/true);
             if (FAILED(hr)) return hr;
             hr = RetainPairUnchecked(dest, source);
             if (FAILED(hr)) return hr;
