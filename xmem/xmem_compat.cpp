@@ -652,15 +652,19 @@ bool IsSectionPfnRangeLiveLocked(const XMemState& state, const SectionBlock& sec
     return true;
 }
 
+using ActiveMappingIterator = decltype(XMemState::activeMappings)::const_iterator;
+
 // 1 = tracked physical range, 0 = ordinary CPU allocation, -1 = invalid.
 int QueryMappedIdentityLocked(XMemState& state, UINT64 titleVa, UINT64 cpuVa,
                               SIZE_T bytes, UINT64& identity,
                               bool physicalLockHeld = true,
-                              bool requireCommitted = true) noexcept {
+                              bool requireCommitted = true,
+                              const ActiveMappingIterator* knownMapping = nullptr) noexcept {
     identity = 0;
     if (!titleVa || !cpuVa || !bytes || bytes > UINTPTR_MAX - cpuVa ||
         bytes > UINTPTR_MAX - titleVa) return -1;
-    const auto mapping = FindMappingContainingLocked(state, static_cast<uintptr_t>(cpuVa));
+    const auto mapping = knownMapping ? *knownMapping :
+        FindMappingContainingLocked(state, static_cast<uintptr_t>(cpuVa));
     auto enclosing = [&](UINT64 va) -> const PlaceholderRegion* {
         auto it = state.placeholderRegions.upper_bound(static_cast<uintptr_t>(va));
         if (it == state.placeholderRegions.begin()) return nullptr;
@@ -669,8 +673,7 @@ int QueryMappedIdentityLocked(XMemState& state, UINT64 titleVa, UINT64 cpuVa,
     };
     if (mapping == state.activeMappings.end()) {
         if (titleVa != cpuVa || enclosing(cpuVa) ||
-            state.deferredUnmap.HasOverlappingPending(cpuVa, cpuVa + bytes) ||
-            FindMappingContainingLocked(state, static_cast<uintptr_t>(titleVa)) != state.activeMappings.end())
+            state.deferredUnmap.HasOverlappingPending(cpuVa, cpuVa + bytes))
             return -1;
         const auto next = state.activeMappings.lower_bound(static_cast<uintptr_t>(cpuVa));
         if (next != state.activeMappings.end() && next->first < cpuVa + bytes) return -1;
@@ -714,9 +717,11 @@ int QueryMappedIdentityLocked(XMemState& state, UINT64 titleVa, UINT64 cpuVa,
     const auto* section = firstView.section.get();
     const UINT64 end = cpuVa + bytes;
 
+    // Mapping entries stay ordered and stable while mappingLock is held.
+    // After consuming the first view, a following view must start at the
+    // cursor to cover the range without a gap.
+    auto it = mapping;
     for (UINT64 cursor = cpuVa; cursor < end;) {
-        const auto it = FindMappingContainingLocked(state, static_cast<uintptr_t>(cursor));
-        if (it == state.activeMappings.end()) return -1;
         const auto& view = it->second;
         const UINT64 offset = cursor - view.viewAddr;
         if (view.section.get() != section || offset >= view.viewSize) return -1;
@@ -729,6 +734,7 @@ int QueryMappedIdentityLocked(XMemState& state, UINT64 titleVa, UINT64 cpuVa,
             (requireCommitted && !section->AreSectionPagesCommitted(viewOffset, span)) ||
             !IsSectionPfnRangeLiveLocked(state, *section, pfnBegin, viewOffset, span)) return -1;
         cursor += span;
+        if (cursor < end && (++it == state.activeMappings.end() || it->first != cursor)) return -1;
     }
     identity = firstPfn;
     return 1;
@@ -821,14 +827,17 @@ const PlaceholderRegion* FindRegisteredPoolLocked(const XMemState& state, UINT64
 
 template <typename Visit>
 void VisitLivePhysicalPiecesLocked(
-    XMemState& state, UINT64 titleVa, UINT64 cpuVa, SIZE_T bytes, Visit& visit) {
+    XMemState& state, UINT64 titleVa, UINT64 cpuVa, SIZE_T bytes,
+    Visit& visit, const ActiveMappingIterator* knownMapping = nullptr) {
+    const auto mapping = knownMapping ? *knownMapping :
+        FindMappingContainingLocked(state, static_cast<uintptr_t>(cpuVa));
     UINT64 pfn = 0u;
     // Section commitment changes CPU accessibility, but does not change
     // which live physical bytes a native GPU buffer represents.
     if (QueryMappedIdentityLocked(
             state, titleVa, cpuVa, bytes, pfn, /*physicalLockHeld=*/true,
-            /*requireCommitted=*/false) == 1 && pfn != 0u) {
-        visit(titleVa, cpuVa, bytes, pfn);
+            /*requireCommitted=*/false, &mapping) == 1 && pfn != 0u) {
+        visit(titleVa, cpuVa, bytes, pfn, mapping->second);
         return;
     }
 
@@ -839,9 +848,14 @@ void VisitLivePhysicalPiecesLocked(
     const UINT64 midpoint = (cpuVa + bytes / 2u) & ~(UINT64{kPage4KiB} - 1u);
     const SIZE_T firstBytes = static_cast<SIZE_T>(
         midpoint > cpuVa ? midpoint - cpuVa : nextPage);
-    VisitLivePhysicalPiecesLocked(state, titleVa, cpuVa, firstBytes, visit);
+    // Source windows are clipped to a single view. Keep its iterator across
+    // splits only when it covers both halves.
+    const bool singleView = mapping != state.activeMappings.end() &&
+        bytes <= mapping->second.viewSize - (cpuVa - mapping->second.viewAddr);
+    const auto* splitMapping = singleView ? &mapping : nullptr;
+    VisitLivePhysicalPiecesLocked(state, titleVa, cpuVa, firstBytes, visit, splitMapping);
     VisitLivePhysicalPiecesLocked(
-        state, titleVa + firstBytes, cpuVa + firstBytes, bytes - firstBytes, visit);
+        state, titleVa + firstBytes, cpuVa + firstBytes, bytes - firstBytes, visit, splitMapping);
 }
 
 // A physical snapshot holds mappingLock while it visits every piece and alias.
@@ -913,7 +927,7 @@ void VisitPhysicalRangeLocked(
         if (direct != state.activeMappings.end()) {
             const SIZE_T bytes = static_cast<SIZE_T>((std::min<UINT64>)(endTitleVa - cursor,
                 direct->second.viewSize - (cursor - direct->first)));
-            VisitLivePhysicalPiecesLocked(state, cursor, cursor, bytes, visitSource);
+            VisitLivePhysicalPiecesLocked(state, cursor, cursor, bytes, visitSource, &direct);
             cursor += bytes;
             continue;
         }
@@ -934,7 +948,7 @@ void VisitPhysicalRangeLocked(
                 if (resolved != state.activeMappings.end()) {
                     const SIZE_T viewBytes = (std::min<SIZE_T>)(
                         bytes, resolved->second.viewSize - (cpuVa - resolved->first));
-                    VisitLivePhysicalPiecesLocked(state, cursor, cpuVa, viewBytes, visitSource);
+                    VisitLivePhysicalPiecesLocked(state, cursor, cpuVa, viewBytes, visitSource, &resolved);
                     cursor += viewBytes;
                     continue;
                 }
@@ -956,9 +970,8 @@ void CollectPhysicalAliasesLocked(
     const auto emit = [&](UINT64 titleVa, UINT64 aliasVa, UINT64 bytes) {
         if (aliasVa != titleVa) spans.push_back({titleVa - query.startTitleVa, aliasVa, bytes});
     };
-    const auto visitSource = [&](UINT64 titleVa, UINT64 cpuVa, SIZE_T bytes, UINT64 firstPfn) {
-        const auto mapped = FindMappingContainingLocked(state, static_cast<uintptr_t>(cpuVa));
-        const auto& source = mapped->second;
+    const auto visitSource = [&](UINT64 titleVa, UINT64 cpuVa, SIZE_T bytes, UINT64 firstPfn,
+                                 const ActiveMappingRecord& source) {
         const UINT64 sectionStart = source.sectionOffset + (cpuVa - source.viewAddr);
         const UINT64 sectionEnd = sectionStart + bytes;
         emit(titleVa, cpuVa, bytes);
@@ -974,7 +987,8 @@ void CollectPhysicalAliasesLocked(
                 const SIZE_T aliasBytes = static_cast<SIZE_T>(end - begin);
                 if (aliasVa == cpuVa + delta) return;
                 const auto visitAlias = [&](UINT64 checkedAliasVa, UINT64,
-                                            SIZE_T checkedBytes, UINT64 aliasPfn) {
+                                            SIZE_T checkedBytes, UINT64 aliasPfn,
+                                            const ActiveMappingRecord&) {
                     const UINT64 sourceDelta = delta + (checkedAliasVa - aliasVa);
                     const UINT64 sourcePageOffset = (cpuVa & (kPage4KiB - 1ull)) + sourceDelta;
                     if (aliasPfn != firstPfn + sourcePageOffset / kPage4KiB ||
@@ -1015,9 +1029,8 @@ void CollectPhysicalLayoutLocked(
         }
         spans.push_back(span);
     };
-    const auto visitSource = [&](UINT64 titleVa, UINT64 cpuVa, SIZE_T bytes, UINT64 firstPfn) {
-        const auto mapped = FindMappingContainingLocked(state, static_cast<uintptr_t>(cpuVa));
-        const auto& view = mapped->second;
+    const auto visitSource = [&](UINT64 titleVa, UINT64 cpuVa, SIZE_T bytes, UINT64 firstPfn,
+                                 const ActiveMappingRecord& view) {
         const UINT64 sectionOffset = view.sectionOffset + (cpuVa - view.viewAddr);
         const UINT64 sourceOffset = titleVa - query.startTitleVa;
         const auto& section = *view.section;
