@@ -14,6 +14,7 @@
 #include <memory>
 #include <new>
 #include <optional>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -195,6 +196,7 @@ private:
 } // namespace scarlett_resource_detail
 
 class ScarlettResource;
+struct WritableBufferFamilyPlan;
 
 // Lifetime-safe weak handle to a ScarlettResource. Allows descriptor tables,
 // clear-view maps, and provenance caches to reference a lazy ScarlettResource
@@ -217,8 +219,13 @@ using ScarlettResourceMaterializerFn = HRESULT (*)(
     ScarlettResource& self,
     ScarlettResourceMaterialization& result) noexcept;
 
+// Optional group materialization runs before the per-proxy native lock.
+// S_FALSE selects ordinary materialization. Failure leaves the proxy cold.
+using ScarlettResourceFamilyMaterializerFn = HRESULT (*)(void* ctx, ScarlettResource& self) noexcept;
+
 struct ScarlettResourceLazySpec {
     ScarlettResourceMaterializerFn fn = nullptr;
+    ScarlettResourceFamilyMaterializerFn familyFn = nullptr;
     std::shared_ptr<void> owner;
     void* ctx = nullptr;
     ID3D12Device* desktopDevice = nullptr; // AddRef'd into ComPtr on ScarlettResource
@@ -267,6 +274,12 @@ struct ScarlettResourceDestroyHook {
 class __declspec(uuid("a3e91f62-4b8c-4d71-9f2a-7c51d8e06b44"))
 ScarlettResource final : public ID3D12Resource {
 public:
+    static HRESULT PublishColdWritableBufferFamily(
+        const WritableBufferFamilyPlan& plan, std::span<ScarlettResource* const> members,
+        ID3D12Resource& initializedBacking) noexcept;
+
+    [[nodiscard]] UINT64 TitleRegistrationToken() const noexcept { return registration_.Token(); }
+
     struct Stats {
         UINT64 gpuVaCalls = 0;
         UINT64 titleAddressHits = 0;
@@ -573,6 +586,23 @@ public:
         if (nativeMaterialized_.load(std::memory_order_acquire)) {
             return native_.Get();
         }
+        if (lazySpec_.familyFn) {
+            // Take a strong context reference before dropping the proxy lock.
+            // Another first use can publish the family and release this spec.
+            std::shared_ptr<void> owner;
+            void* context = nullptr;
+            AcquireSRWLockExclusive(&nativeLock_);
+            if (nativeMaterialized_.load(std::memory_order_relaxed)) {
+                auto* result = native_.Get();
+                ReleaseSRWLockExclusive(&nativeLock_);
+                return result;
+            }
+            owner = lazySpec_.owner;
+            context = lazySpec_.ctx ? lazySpec_.ctx : owner.get();
+            ReleaseSRWLockExclusive(&nativeLock_);
+            const HRESULT grouped = lazySpec_.familyFn(context, *this);
+            if (grouped != S_FALSE) return NativeResourceIfMaterialized();
+        }
         std::shared_ptr<void> releasedSpecOwner;
         AcquireSRWLockExclusive(&nativeLock_);
         if (!nativeMaterialized_.load(std::memory_order_relaxed) && lazySpec_.fn) {
@@ -641,6 +671,7 @@ public:
     }
 
     [[nodiscard]] const D3D12_RESOURCE_DESC& PlannedNativeDesc() const noexcept { return plannedNativeDesc_; }
+    [[nodiscard]] const D3D12_HEAP_PROPERTIES& PlannedHeap() const noexcept { return plannedHeap_; }
     [[nodiscard]] const D3D12_CLEAR_VALUE* PlannedClearValue() const noexcept
     {
         return hasPlannedClear_ ? &plannedClear_ : nullptr;

@@ -48,6 +48,8 @@ C++ 求解器通过实测四窗的三段 PFN 布局和冲突变体。GPU 回归�
 
 XMem 物理 map、scatter 和 free 能通过队列页面映射接口和独立的 XMem 调用发生。共享分配启用前，录制和异步队列需要从每个已绑定 backing 携带对应映射租约至实际 native 提交，并处理需向旧物理身份交付的写入。 [GPU 页面映射入口](../../../d3d12_xs/core/queue_state/queue_exec_present.cpp) · [XMem 物理操作](../../../xmem/xmem_physical.cpp) · [Microsoft 多引擎同步](https://learn.microsoft.com/en-us/windows/win32/direct3d12/user-mode-heap-synchronization)
 
+`--cold-writable-buffer-family` 在相同四窗的散页布局上验证了 CPU 初始内容的 19.3125 MiB GPU 回读、并发首次物化、登记 Token 与原生偏移，以及上传后遇到映射变更时的整组回滚。D3D12 全量回归及 GDKX 261000 ABI 校验通过。实际创建入口和已发生 GPU 写入的家族扩展仍待接入。 [定向回归](../../../cache/cold-writable-publication-20261206-111344/cold-family-gpu.log) · [全量测试](../../../cache/cold-writable-publication-20261206-111344/build-and-tests.log) · [ABI](../../../cache/cold-writable-publication-20261206-111344/d3d12-sdk-abi.log)
+
 XMem 已支持为直接映射的已提交物理区间保留 Section，并在同一组锁内验证映射和执行入队回调。真实散布 PFN 回归验证跨窗重叠、无关 remap 和同 Section 无关 PFN free、V2 回调中返回 busy、A-B-A 和存留 OS 视图上的已释放 PFN 拒绝入队、并发 remap 顺序与最后引用退休。XMem 全量测试和 GDKX 261000 内存 ABI 已通过。 [实现](../../../xmem/xmem_compat.cpp) · [全量验证](../../../cache/physical-layout-lease-20261206-103933/xmem-build-and-tests.log) · [ABI](../../../cache/physical-layout-lease-20261206-103933/xmem-sdk-abi.log)
 
 `--physical-layout-submission` 通过两个真实 XMem VA 别名和桌面 Copy 队列验证原生入队。A-B-A 的旧租约在发起原生调用前被拒绝，重新获取后可提交同一闭合命令表。GPU Copy 读取提交前保存的 UPLOAD 快照，Section 引用保留至完成回调。无回调的小批次也会在 Fence 到达后由后台回收。D3D12 全量测试及 GDKX ABI 已通过。标题共享分配、录制链路传递租约和旧物理版本回写仍开放。 [GPU 回归](../../../cache/physical-layout-lease-20261206-103933/gpu-layout-submission.log) · [全量验证](../../../cache/physical-layout-lease-20261206-103933/d3d12-build-and-tests.log) · [ABI](../../../cache/physical-layout-lease-20261206-103933/d3d12-sdk-abi.log)

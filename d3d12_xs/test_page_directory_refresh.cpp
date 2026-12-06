@@ -2,6 +2,10 @@
 #include "memory/scarlett_backing_budget.h"
 #include "memory/scarlett_buffer_alias_layout.h"
 #include "memory/scarlett_writable_buffer_family.h"
+#include "memory/scarlett_writable_buffer_publication.h"
+#include "memory/scarlett_writable_buffer_initialization.h"
+#include "scarlett_command_submission.h"
+#include "uma_upload/uma_upload_uploader.h"
 #include "memory/scarlett_texture_readback.h"
 #include "scarlett_resource_proxy.h"
 #include "scarlett_gpu_written_tracker.h"
@@ -1314,7 +1318,7 @@ static int CheckWritableBufferAliasLayout() {
     return 0;
 }
 
-static int CheckWritableBufferAliasFamily(ID3D12Device& device, bool required) {
+static int CheckWritableBufferAliasFamily(ID3D12Device& device, bool required, bool checkColdPublication = false) {
     const HMODULE xmem = LoadLibraryW(L"..\\..\\xmem\\build\\xmem.dll");
     if (!xmem || !GetProcAddress(xmem, "XMemCompatAcquireDirectPhysicalLayoutLease")) {
         if (xmem) FreeLibrary(xmem);
@@ -1359,6 +1363,15 @@ static int CheckWritableBufferAliasFamily(ID3D12Device& device, bool required) {
     }
     const auto registry = ScarlettResourceAddressRegistry::Create();
     CHECK(registry);
+    struct FamilyTestContext {
+        FamilyTestContext(ID3D12Device& device, std::shared_ptr<ScarlettResourceAddressRegistry> registry)
+            : device(device), materializer(device, std::move(registry)) {}
+        ID3D12Device& device;
+        ColdWritableBufferFamilies materializer;
+        std::atomic<UINT> publishedAllocations{0u};
+        std::atomic<UINT> fallbacks{0u};
+    };
+    auto testContext = std::make_shared<FamilyTestContext>(device, registry);
     ScarlettResourceAddressRegistry::Registration writerRegistration;
     std::array<UINT64, widths.size()> tokens{};
     std::array<ComPtr<ID3D12Resource>, widths.size()> proxies{};
@@ -1375,7 +1388,7 @@ static int CheckWritableBufferAliasFamily(ID3D12Device& device, bool required) {
         desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         const UINT64 title = reinterpret_cast<UINT64>(bases[i]);
         const UINT64 mapped = pageCounts[i] * page;
-        if (i == 1u) {
+        if (i == 1u && !checkColdPublication) {
             CHECK(SUCCEEDED(device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
                 D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(existing.GetAddressOf()))));
             writerRegistration = registry->Register(title, mapped, existing.Get(), &desc);
@@ -1385,15 +1398,27 @@ static int CheckWritableBufferAliasFamily(ID3D12Device& device, bool required) {
             spec.desktopDevice = &device;
             spec.plannedHeap = heap;
             spec.nativeDesc = desc;
+            spec.owner = testContext;
+            spec.ctx = testContext.get();
+            spec.mayMaterializeProjectedBuffer = checkColdPublication;
+            if (checkColdPublication) {
+                spec.familyFn = [](void* context, ScarlettResource& proxy) noexcept {
+                    auto& test = *static_cast<FamilyTestContext*>(context);
+                    return test.materializer.Materialize(proxy, [](void* context, ID3D12Resource&) noexcept {
+                        static_cast<FamilyTestContext*>(context)->publishedAllocations.fetch_add(1u, std::memory_order_relaxed);
+                        return S_OK;
+                    }, context);
+                };
+            }
             spec.fn = [](void* context, ScarlettResource& proxy, ScarlettResourceMaterialization& result) noexcept {
-                auto* nativeDevice = static_cast<ID3D12Device*>(context);
+                auto& test = *static_cast<FamilyTestContext*>(context);
+                test.fallbacks.fetch_add(1u, std::memory_order_relaxed);
                 const auto planned = proxy.PlannedNativeDesc();
                 const D3D12_HEAP_PROPERTIES plannedHeap{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
                     D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
-                return nativeDevice->CreateCommittedResource(&plannedHeap, D3D12_HEAP_FLAG_NONE, &planned,
+                return test.device.CreateCommittedResource(&plannedHeap, D3D12_HEAP_FLAG_NONE, &planned,
                     D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(result.native.GetAddressOf()));
             };
-            spec.ctx = &device;
             CHECK(SUCCEEDED(ScarlettResource::CreateLazy(spec, title, mapped, true,
                 IID_PPV_ARGS(proxies[i].GetAddressOf()), registry, &desc)));
         }
@@ -1409,7 +1434,7 @@ static int CheckWritableBufferAliasFamily(ID3D12Device& device, bool required) {
           plan.registryEpoch == registry->BufferMutationEpoch());
     for (size_t i = 0u; i < widths.size(); ++i) {
         CHECK(plan.members[i].binding.token == tokens[i] &&
-              plan.members[i].binding.hasNative == (i == 1u) &&
+              plan.members[i].binding.hasNative == (i == 1u && !checkColdPublication) &&
               plan.members[i].nativeOrigin == origins[i]);
     }
     CHECK(plan.cpuSpans.size() == 2u &&
@@ -1418,12 +1443,99 @@ static int CheckWritableBufferAliasFamily(ID3D12Device& device, bool required) {
           plan.cpuSpans[1].titleVa == reinterpret_cast<UINT64>(bases[1]) + widths[0] - origins[1] &&
           plan.cpuSpans[1].bytes + widths[0] == capacity);
 
-    // A repeated PFN in the 8 MiB registration would force distinct logical
-    // offsets onto the same native bytes. Preserve the previous plan on failure.
-    CHECK(map(bases[0], 1u, pfns.data() + 0x77u) == bases[0]);
-    const auto* leased = plan.physicalLayout.get();
-    CHECK(PlanWritableBufferFamily(*registry, tokens.back(), plan) == DXGI_ERROR_UNSUPPORTED &&
-          plan.nativeBytes == capacity && plan.physicalLayout.get() == leased);
+    if (checkColdPublication) {
+        std::array<ScarlettResource*, widths.size()> members{};
+        for (size_t i = 0u; i < members.size(); ++i) {
+            members[i] = ScarlettResource::TryFromResource(proxies[i].Get());
+            CHECK(members[i]);
+        }
+        for (const auto& span : plan.cpuSpans) {
+            auto* destination = reinterpret_cast<uint8_t*>(static_cast<UINT_PTR>(span.titleVa));
+            for (UINT64 offset = 0ull; offset < span.bytes; offset += page) {
+                const auto bytes = static_cast<size_t>((std::min)(UINT64{page}, span.bytes - offset));
+                const auto marker = static_cast<int>((span.nativeOffset + offset) / page % 251ull + 1ull);
+                std::memset(destination + offset, marker, bytes);
+            }
+        }
+        // Initialize a real candidate, then change XMem topology before
+        // publishing. Every token and proxy must still be cold on rejection.
+        const auto uploader = ScarlettUmaUploader::Create(&device);
+        ComPtr<ID3D12Resource> stale;
+        CHECK(uploader && InitializeWritableBufferFamily(device, *uploader, plan,
+            members[0]->PlannedNativeDesc(), stale) == S_OK);
+        void* spare = reserve(nullptr, page, MEM_RESERVE | xbox64k, 0x21ull, PAGE_READWRITE);
+        CHECK(spare && map(spare, 1u, pfns.data() + 9u) == spare);
+        CHECK(ScarlettResource::PublishColdWritableBufferFamily(plan, members, *stale.Get()) ==
+            HRESULT_FROM_WIN32(ERROR_RETRY));
+        for (size_t i = 0u; i < members.size(); ++i) {
+            ScarlettResourceAddressRegistry::ResolvedEntry reg{};
+            CHECK(registry->ResolveBufferRegistration(tokens[i], reg) && !reg.native &&
+                !reg.isProjectedBuffer && !members[i]->IsMaterialized());
+        }
+        CHECK(!GetWritableBufferBackingLayout(*stale.Get()));
+        stale.Reset();
+        CHECK(map(spare, 1u, nullptr) == spare && VirtualFree(spare, 0u, MEM_RELEASE));
+
+        ID3D12Resource* first = nullptr;
+        ID3D12Resource* last = nullptr;
+        std::thread useFirst([&] { first = members.front()->EnsureNative(); });
+        std::thread useLast([&] { last = members.back()->EnsureNative(); });
+        useFirst.join();
+        useLast.join();
+        CHECK(first && first == last && first->GetDesc().Width == capacity &&
+            testContext->publishedAllocations.load() == 1u && testContext->fallbacks.load() == 0u);
+        for (size_t i = 0u; i < members.size(); ++i) {
+            UINT64 offset = 0ull;
+            ScarlettResourceAddressRegistry::ResolvedEntry reg{};
+            CHECK(members[i]->NativeResourceIfMaterialized() == first && members[i]->HasBufferProjection() &&
+                members[i]->TranslateBufferRange(offset, widths[i]) && offset == origins[i] &&
+                registry->ResolveBufferRegistration(tokens[i], reg) && reg.native.Get() == first &&
+                reg.isProjectedBuffer && reg.nativeBaseOffset == origins[i] && reg.backingBytes == widths[i]);
+        }
+
+        ComPtr<ID3D12Resource> readback;
+        auto desc = first->GetDesc();
+        desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+        const D3D12_HEAP_PROPERTIES readbackHeap{D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+            D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        CHECK(SUCCEEDED(device.CreateCommittedResource(&readbackHeap, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(readback.GetAddressOf()))));
+        ComPtr<ID3D12CommandQueue> queue;
+        ComPtr<ID3D12CommandAllocator> allocator;
+        ComPtr<ID3D12GraphicsCommandList> list;
+        const D3D12_COMMAND_QUEUE_DESC queueDesc{D3D12_COMMAND_LIST_TYPE_COPY};
+        CHECK(SUCCEEDED(device.CreateCommandQueue(&queueDesc, IID_PPV_ARGS(queue.GetAddressOf()))) &&
+            SUCCEEDED(device.CreateCommandAllocator(queueDesc.Type, IID_PPV_ARGS(allocator.GetAddressOf()))) &&
+            SUCCEEDED(device.CreateCommandList(0u, queueDesc.Type, allocator.Get(), nullptr,
+                IID_PPV_ARGS(list.GetAddressOf()))));
+        list->CopyBufferRegion(readback.Get(), 0ull, first, 0ull, capacity);
+        CHECK(SUCCEEDED(list->Close()));
+        ScarlettCommandSubmission submission(queue.Get());
+        const std::array layouts{GetWritableBufferBackingLayout(*first)};
+        ID3D12CommandList* const commands[]{list.Get()};
+        IUnknown* const keepAlive[]{allocator.Get(), first, readback.Get()};
+        UINT64 fence = 0ull;
+        CHECK(layouts[0] && SUCCEEDED(submission.Execute(1u, commands, &fence, keepAlive,
+            false, false, nullptr, nullptr, 0u, {}, layouts)) && SUCCEEDED(submission.Wait(fence)));
+        void* bytes = nullptr;
+        const D3D12_RANGE readRange{0u, capacity}, empty{};
+        CHECK(SUCCEEDED(readback->Map(0u, &readRange, &bytes)) && bytes);
+        bool seedMatches = true;
+        for (const auto& span : plan.cpuSpans) {
+            const auto* source = reinterpret_cast<const void*>(static_cast<UINT_PTR>(span.titleVa));
+            seedMatches &= std::memcmp(static_cast<const uint8_t*>(bytes) + span.nativeOffset,
+                source, static_cast<size_t>(span.bytes)) == 0;
+        }
+        readback->Unmap(0u, &empty);
+        CHECK(seedMatches);
+    } else {
+        // A repeated PFN in the 8 MiB registration would force distinct logical
+        // offsets onto the same native bytes. Preserve the previous plan on failure.
+        CHECK(map(bases[0], 1u, pfns.data() + 0x77u) == bases[0]);
+        const auto* leased = plan.physicalLayout.get();
+        CHECK(PlanWritableBufferFamily(*registry, tokens.back(), plan) == DXGI_ERROR_UNSUPPORTED &&
+              plan.nativeBytes == capacity && plan.physicalLayout.get() == leased);
+    }
     plan = {};
     writerRegistration.Reset();
     for (size_t i = 0u; i < bases.size(); ++i) {
@@ -1432,7 +1544,8 @@ static int CheckWritableBufferAliasFamily(ID3D12Device& device, bool required) {
     }
     CHECK(free(count, pfns.data()));
     FreeLibrary(xmem);
-    std::puts("PASS: writable physical family discovers transitive deferred and native windows and exact seed spans");
+    std::puts(checkColdPublication ? "PASS: cold writable family publishes one seeded native and rejects stale atomic attach"
+        : "PASS: writable physical family discovers transitive deferred and native windows and exact seed spans");
     return 0;
 }
 
@@ -1447,10 +1560,13 @@ int main(int argc, char** argv) {
     CHECK(create && SUCCEEDED(create(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.GetAddressOf()))));
     if (argc == 2 && std::strcmp(argv[1], "--writable-buffer-alias-family") == 0)
         return CheckWritableBufferAliasFamily(*device.Get(), true);
+    if (argc == 2 && std::strcmp(argv[1], "--cold-writable-buffer-family") == 0)
+        return CheckWritableBufferAliasFamily(*device.Get(), true, true);
     if (argc == 2 && std::strcmp(argv[1], "--physical-alias-stress") == 0)
         return CheckPhysicalAliasArenaStress(device.Get(), true);
     CHECK(CheckWritableBufferAliasLayout() == 0);
     CHECK(CheckWritableBufferAliasFamily(*device.Get(), false) == 0);
+    CHECK(CheckWritableBufferAliasFamily(*device.Get(), false, true) == 0);
     CHECK(CheckPhysicalAliasArenaStress(device.Get(), false) == 0);
     CHECK(CheckStaticGraphicsNativeHeap(device.Get()) == 0);
     CHECK(CheckInPlaceHeapCapabilityMatrix(device.Get()) == 0);

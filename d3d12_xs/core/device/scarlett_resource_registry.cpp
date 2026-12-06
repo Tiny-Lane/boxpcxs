@@ -1,4 +1,5 @@
 #include "../../scarlett_resource_registry.h"
+#include "../../memory/scarlett_mapped_identity.h"
 #include "../../scarlett_gpu_written_tracker.h"
 
 #include <windows.h>
@@ -8,10 +9,12 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <new>
 #include <optional>
+#include <stdexcept>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -1296,6 +1299,146 @@ bool ScarlettResourceAddressRegistry::AttachNativeBindings(
     }
 }
 
+HRESULT ScarlettResourceAddressRegistry::AttachColdProjectedFamily(
+    std::span<const ColdProjectedAttachment> members, ID3D12Resource* native,
+    const D3D12_RESOURCE_DESC& actualDesc, UINT64 expectedBufferEpoch,
+    const XMemCompatPhysicalLayoutLease& layout, UINT64 expectedMappingGeneration) noexcept
+try
+{
+    if (members.size() < 2u || !native || !expectedBufferEpoch || !expectedMappingGeneration ||
+        actualDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || !actualDesc.Width ||
+        actualDesc.Height != 1u || actualDesc.DepthOrArraySize != 1u || actualDesc.MipLevels != 1u ||
+        actualDesc.Format != DXGI_FORMAT_UNKNOWN || actualDesc.SampleDesc.Count != 1u ||
+        actualDesc.SampleDesc.Quality != 0u || actualDesc.Layout != D3D12_TEXTURE_LAYOUT_ROW_MAJOR) {
+        return E_INVALIDARG;
+    }
+
+    struct Target {
+        Entry* entry;
+        UINT64 nativeOrigin;
+        UINT64 previousBytes;
+
+        bool NeedsBucketPreparation() const noexcept
+        {
+            return previousBytes > kLargeEntryThresholdBytes && entry->scarlettDesc.Width <= kLargeEntryThresholdBytes;
+        }
+    };
+    std::vector<Target> targets;
+    targets.reserve(members.size());
+    ScopedWriteLock lock(*this);
+    if (BufferMutationEpoch() != expectedBufferEpoch) return HRESULT_FROM_WIN32(ERROR_RETRY);
+    if (entriesByNative_.contains(native)) return DXGI_ERROR_INVALID_CALL;
+
+    for (const auto& member : members) {
+        const Registration* const registration = member.registration;
+        if (!registration || !registration->Valid() || registration->owner_.get() != this) return E_INVALIDARG;
+        const auto it = entriesByToken_.find(registration->token_);
+        if (it == entriesByToken_.end() || it->second.baseAddress != registration->baseAddress_ ||
+            it->second.native || it->second.isProjectedBuffer || !it->second.proxy) {
+            return HRESULT_FROM_WIN32(ERROR_RETRY);
+        }
+        auto& entry = it->second;
+        const auto& planned = entry.desc;
+        const UINT64 logicalBytes = entry.scarlettDesc.Width;
+        if (entry.proxy == native || planned.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+            entry.scarlettDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || entry.baseAddress < 0x10000ull ||
+            !logicalBytes || logicalBytes > entry.backingBytes || logicalBytes > planned.Width ||
+            logicalBytes > UINT64_MAX - entry.baseAddress || member.nativeOrigin > actualDesc.Width ||
+            logicalBytes > actualDesc.Width - member.nativeOrigin || planned.Height != actualDesc.Height ||
+            planned.DepthOrArraySize != actualDesc.DepthOrArraySize || planned.MipLevels != actualDesc.MipLevels ||
+            planned.Format != actualDesc.Format || planned.SampleDesc.Count != actualDesc.SampleDesc.Count ||
+            planned.SampleDesc.Quality != actualDesc.SampleDesc.Quality || planned.Layout != actualDesc.Layout ||
+            (actualDesc.Flags & planned.Flags) != planned.Flags ||
+            (actualDesc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) !=
+                (planned.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) {
+            return DXGI_ERROR_UNSUPPORTED;
+        }
+        targets.push_back({&entry, member.nativeOrigin, entry.backingBytes});
+    }
+
+    // A proxy owns exactly one native reference and contributes one retirement owner.
+    std::sort(targets.begin(), targets.end(), [](const Target& a, const Target& b) noexcept {
+        return std::less<>{}(a.entry->proxy, b.entry->proxy);
+    });
+    if (std::adjacent_find(targets.begin(), targets.end(), [](const Target& a, const Target& b) noexcept {
+            return a.entry->proxy == b.entry->proxy;
+        }) != targets.end()) return E_INVALIDARG;
+    // Native lookups and removal expect the newest registration at the end.
+    std::sort(targets.begin(), targets.end(), [](const Target& a, const Target& b) noexcept {
+        return a.entry->token < b.entry->token;
+    });
+
+    const auto nativeIt = entriesByNative_.try_emplace(native).first;
+    auto& record = nativeIt->second;
+    size_t prepared = 0u;
+    bool nativeSlotPrepared = false;
+    const auto rollback = [&]() noexcept {
+        for (const auto& target : std::span{targets}.first(prepared)) {
+            if (target.NeedsBucketPreparation()) {
+                RemoveFromBucketsLocked(target.entry, target.entry->scarlettDesc.Width);
+            }
+        }
+        if (nativeSlotPrepared) nativeTable_.Erase(native);
+        entriesByNative_.erase(nativeIt);
+    };
+
+    try {
+        // Index insertions can allocate. Prepare them under the registry writer
+        // before acquiring XMem; the logical entries still describe cold buffers.
+        record.entries.reserve(targets.size());
+        nativeTable_.Upsert(native, nullptr);
+        nativeSlotPrepared = true;
+        for (const auto& target : targets) {
+            if (target.NeedsBucketPreparation()) {
+                SpanItem span = MakeSpanItem(*target.entry);
+                span.backingBytes = target.entry->scarlettDesc.Width;
+                InsertIntoBucketsLocked(span);
+            }
+            record.entries.push_back(target.entry);
+            ++prepared;
+        }
+    } catch (...) {
+        rollback();
+        throw;
+    }
+
+    auto commit = [&]() noexcept -> HRESULT {
+        UINT64 generation = 0ull;
+        if (!mapped_identity::TryGetStableMappingGeneration(generation)) return HRESULT_FROM_WIN32(ERROR_BUSY);
+        // Family discovery also depends on which peers existed at this epoch.
+        if (generation != expectedMappingGeneration) return HRESULT_FROM_WIN32(ERROR_RETRY);
+
+        lock.MarkBuffersMutated();
+        for (const auto& target : targets) {
+            auto& entry = *target.entry;
+            TrimBufferSpanLocked(entry, entry.scarlettDesc.Width);
+            entry.native = native;
+            entry.desc = actualDesc;
+            entry.nativeBaseOffset = target.nativeOrigin;
+            entry.isProjectedBuffer = true;
+        }
+        record.proxyOwners = targets.size();
+        nativeTable_.UpdateExisting(native, record.entries.back());
+        return S_OK;
+    };
+    const XMemCompatPhysicalLayoutLease* layouts[]{&layout};
+    const HRESULT hr = mapped_identity::WithPhysicalLayoutLeases(layouts, [](void* context) noexcept -> HRESULT {
+        return (*static_cast<decltype(commit)*>(context))();
+    }, &commit);
+    if (FAILED(hr)) {
+        rollback();
+        return hr;
+    }
+
+    // The registry notification can enter XMem, so publish it after the guard.
+    for (const auto& target : targets) NotifyVaMutationLocked(target.entry->baseAddress, target.previousBytes, false);
+    return S_OK;
+} catch (const std::bad_alloc&) {
+    return E_OUTOFMEMORY;
+} catch (const std::length_error&) {
+    return E_OUTOFMEMORY;
+}
+
 bool ScarlettResourceAddressRegistry::AcquireNativeOwner(ID3D12Resource* native) noexcept
 {
     if (!native) return false;
@@ -1758,6 +1901,22 @@ HRESULT ScarlettResourceAddressRegistry::WithBufferAliasReadView(
     ScopedReadLock lock(sync_->stripes[ThreadLocalCache::ThreadStripeIndex()]);
     const BufferAliasReadView view(*this);
     return visit(view, context);
+}
+
+bool ScarlettResourceAddressRegistry::ResolveBufferRegistration(UINT64 token, ResolvedEntry& out) const noexcept
+{
+    ResolvedEntry resolved{};
+    bool found = false;
+    {
+        ScopedReadLock lock(sync_->stripes[ThreadLocalCache::ThreadStripeIndex()]);
+        const auto it = entriesByToken_.find(token);
+        const ResolveOptions options{D3D12_RESOURCE_DIMENSION_BUFFER};
+        found = it != entriesByToken_.end() && it->second.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+            TryFillResolved(it->second, 0ull, true, options, resolved);
+    }
+    // Replacing an existing proxy can release its registration and acquire the writer.
+    out = std::move(resolved);
+    return found;
 }
 
 HRESULT ScarlettResourceAddressRegistry::CollectBufferMetadataByNative(

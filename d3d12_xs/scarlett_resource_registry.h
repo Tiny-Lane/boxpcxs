@@ -13,9 +13,12 @@
 #include <memory>
 #include <new>
 #include <optional>
+#include <span>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+struct XMemCompatPhysicalLayoutLease;
 
 namespace pc_compat {
 
@@ -218,6 +221,17 @@ public:
                               bool retainProxyOwner = false,
                               std::optional<UINT64> nativeBufferOrigin = std::nullopt) noexcept;
 
+    struct ColdProjectedAttachment {
+        const Registration* registration;
+        UINT64 nativeOrigin;
+    };
+
+    // Each member must remain cold and its proxy must be kept alive by the caller.
+    // The caller also owns the candidate native and layout through publication.
+    HRESULT AttachColdProjectedFamily(std::span<const ColdProjectedAttachment> members,
+        ID3D12Resource* native, const D3D12_RESOURCE_DESC& actualDesc, UINT64 expectedBufferEpoch,
+        const XMemCompatPhysicalLayoutLease& layout, UINT64 expectedMappingGeneration) noexcept;
+
     // A committed resource can have a live proxy before any VA is exposed.
     // Its owner participates in the same native retirement gate as VA entries.
     bool AcquireNativeOwner(ID3D12Resource* native) noexcept;
@@ -317,6 +331,9 @@ public:
     // materialization, and GPU waits until after the visit.
     HRESULT WithBufferAliasReadView(
         HRESULT (*visit)(const BufferAliasReadView&, void*) noexcept, void* context) const noexcept;
+
+    // Retain the exact registration's proxy without resolving an overlapping VA or taking a native reference.
+    bool ResolveBufferRegistration(UINT64 token, ResolvedEntry& out) const noexcept;
 
     // Lightweight zero-AddRef/Release metadata query. Uses lock-free epoch-validated
     // thread-local POD cache on hot hits/misses and own-stripe SRWLOCK on cache miss.

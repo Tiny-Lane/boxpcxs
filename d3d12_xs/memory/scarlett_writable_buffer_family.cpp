@@ -97,6 +97,7 @@ struct FamilyDiscovery {
         if (FAILED(hr)) return hr;
         hr = mapped_identity::AcquireDirectPhysicalLayoutLease(windows, generation, plan.physicalLayout);
         if (FAILED(hr)) return hr;
+        plan.mappingGeneration = generation;
 
         plan.members.reserve(members.size());
         for (size_t i = 0u; i < members.size(); ++i) {

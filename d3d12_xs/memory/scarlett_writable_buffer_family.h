@@ -23,6 +23,7 @@ struct WritableBufferFamilyPlan {
     std::vector<WritableBufferFamilySpan> cpuSpans;
     mapped_identity::PhysicalLayoutLease physicalLayout;
     UINT64 registryEpoch = 0ull;
+    UINT64 mappingGeneration = 0ull;
     UINT64 nativeBytes = 0ull;
 };
 
