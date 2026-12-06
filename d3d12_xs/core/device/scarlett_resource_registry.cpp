@@ -1797,6 +1797,73 @@ HRESULT ScarlettResourceAddressRegistry::BufferAliasReadView::CollectOverlapping
         rangeStart, rangeBytes, excludeNative, outAliases);
 }
 
+bool ScarlettResourceAddressRegistry::BufferAliasReadView::TryPeekBufferRegistration(
+    UINT64 token, SpanMetadata& out) const noexcept
+{
+    const auto found = registry_.entriesByToken_.find(token);
+    if (found == registry_.entriesByToken_.end() ||
+        found->second.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+        out = {};
+        return false;
+    }
+    FillSpanMetadata(found->second, 0ull, true, out);
+    return true;
+}
+
+template<typename Visit>
+void ScarlettResourceAddressRegistry::VisitOverlappingBufferSpansLocked(
+    UINT64 rangeStart, UINT64 rangeEnd, Visit&& visit) const
+{
+    const auto visitItem = [&](const SpanItem& item) {
+        if (item.Dimension() != D3D12_RESOURCE_DIMENSION_BUFFER || !item.entry ||
+            item.backingBytes == 0ull || item.baseAddress >= rangeEnd ||
+            (rangeStart >= item.baseAddress && rangeStart - item.baseAddress >= item.backingBytes)) return;
+        visit(*item.entry);
+    };
+    const UINT64 firstBucket = rangeStart >> kBucketShift;
+    const UINT64 lastBucket = (rangeEnd - 1ull) >> kBucketShift;
+    constexpr UINT64 kMaxScanBuckets = 256ull;
+    if (lastBucket > firstBucket + kMaxScanBuckets) {
+        for (const auto& [token, entry] : entriesByToken_) {
+            visitItem(MakeSpanItem(entry));
+        }
+        return;
+    }
+    for (UINT64 b = firstBucket; b <= lastBucket; ++b) {
+        const BucketView bucket = bucketTable_.Find(b);
+        for (size_t i = 0u; i < bucket.count; ++i) {
+            visitItem(bucket.items[i]);
+        }
+    }
+    if (!largeSpans_.empty() && rangeEnd > largeMinBase_ && rangeStart < largeMaxEnd_) {
+        for (const auto& item : largeSpans_) {
+            visitItem(item);
+        }
+    }
+}
+
+HRESULT ScarlettResourceAddressRegistry::BufferAliasReadView::CollectOverlappingBufferWindows(
+    UINT64 rangeStart, UINT64 rangeBytes, std::vector<SpanMetadata>& out) const noexcept
+{
+    if (rangeStart < 0x10000ull || !rangeBytes || rangeBytes > UINT64_MAX - rangeStart) return E_INVALIDARG;
+    const size_t initialCount = out.size();
+    try {
+        registry_.VisitOverlappingBufferSpansLocked(rangeStart, rangeStart + rangeBytes, [&](const Entry& entry) {
+            const UINT64 bytes = (std::min)(entry.backingBytes, entry.scarlettDesc.Width);
+            if (!bytes || (rangeStart >= entry.baseAddress && rangeStart - entry.baseAddress >= bytes)) return;
+            if (std::any_of(out.begin(), out.end(), [&](const SpanMetadata& item) {
+                    return item.token == entry.token;
+                })) return;
+            const UINT64 offset = rangeStart > entry.baseAddress ? rangeStart - entry.baseAddress : 0ull;
+            FillSpanMetadata(entry, offset, entry.baseAddress == rangeStart, out.emplace_back());
+        });
+    } catch (...) {
+        out.resize(initialCount);
+        return E_OUTOFMEMORY;
+    }
+    return S_OK;
+}
+
 HRESULT ScarlettResourceAddressRegistry::CollectOverlappingBufferAliasesLocked(
     UINT64 rangeStart, UINT64 rangeBytes, const ID3D12Resource* excludeNative,
     std::vector<ResolvedEntry>& outAliases) const noexcept
@@ -1808,29 +1875,14 @@ HRESULT ScarlettResourceAddressRegistry::CollectOverlappingBufferAliasesLocked(
         ? UINT64_MAX
         : (rangeStart + rangeBytes);
 
-    const UINT64 firstBucket = rangeStart >> kBucketShift;
-    const UINT64 lastBucket = (rangeEnd - 1ull) >> kBucketShift;
-    constexpr UINT64 kMaxScanBuckets = 256ull;
-
     const ResolveOptions opts{
         D3D12_RESOURCE_DIMENSION_BUFFER,
         /*includeProxy=*/false,
         /*includeNative=*/true};
     const size_t initialCount = outAliases.size();
 
-    const auto visitItem = [&](const SpanItem& item) {
-        if (item.Dimension() != D3D12_RESOURCE_DIMENSION_BUFFER || !item.entry ||
-            item.backingBytes == 0ull) {
-            return;
-        }
-        const Entry& e = *item.entry;
+    const auto visit = [&](const Entry& e) {
         if (!e.native || e.native == excludeNative) {
-            return;
-        }
-        const UINT64 itemEnd = (item.backingBytes > UINT64_MAX - item.baseAddress)
-            ? UINT64_MAX
-            : (item.baseAddress + item.backingBytes);
-        if (item.baseAddress >= rangeEnd || itemEnd <= rangeStart) {
             return;
         }
         for (const auto& existing : outAliases) {
@@ -1838,32 +1890,15 @@ HRESULT ScarlettResourceAddressRegistry::CollectOverlappingBufferAliasesLocked(
                 return;
             }
         }
-        const UINT64 offset = (rangeStart > item.baseAddress) ? (rangeStart - item.baseAddress) : 0ull;
+        const UINT64 offset = (rangeStart > e.baseAddress) ? (rangeStart - e.baseAddress) : 0ull;
         auto& resolved = outAliases.emplace_back();
-        if (!TryFillResolved(e, offset, item.baseAddress == rangeStart, opts, resolved)) {
+        if (!TryFillResolved(e, offset, e.baseAddress == rangeStart, opts, resolved)) {
             outAliases.pop_back();
         }
     };
 
     try {
-        // Walking registrations covers small aliases at any offset of a wide span.
-        if (lastBucket > firstBucket + kMaxScanBuckets) {
-            for (const auto& [token, entry] : entriesByToken_) {
-                visitItem(MakeSpanItem(entry));
-            }
-            return S_OK;
-        }
-        for (UINT64 b = firstBucket; b <= lastBucket; ++b) {
-            const BucketView bucket = bucketTable_.Find(b);
-            for (size_t i = 0u; i < bucket.count; ++i) {
-                visitItem(bucket.items[i]);
-            }
-        }
-        if (!largeSpans_.empty() && rangeEnd > largeMinBase_ && rangeStart < largeMaxEnd_) {
-            for (const auto& item : largeSpans_) {
-                visitItem(item);
-            }
-        }
+        VisitOverlappingBufferSpansLocked(rangeStart, rangeEnd, visit);
     } catch (...) {
         outAliases.resize(initialCount);
         return E_OUTOFMEMORY;

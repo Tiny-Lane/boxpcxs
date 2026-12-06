@@ -108,6 +108,7 @@ $dllDirectSources = @(
     '..\translated\translated_depth_plane_blit.cpp',
     '..\hwrt\scarlett_hwrt.cpp',
     '..\memory\scarlett_memory_domains.cpp',
+    '..\memory\scarlett_writable_buffer_family.cpp',
     '..\memory\scarlett_translated_page_directory.cpp',
     '..\memory\scarlett_arena_residency.cpp',
     '..\memory\scarlett_arena_transfer.cpp',
@@ -137,7 +138,7 @@ $testSpecs = @(
     @{ Exe = 'd3d12_xs_uma_write_watch_cpu_test.exe'; Src = '..\test_uma_write_watch_cpu.cpp'; Deps = @('obj\scarlett_write_watch_journal.obj', 'obj\scarlett_memory_domains.obj'); SysLibs = @() }
     @{ Exe = 'd3d12_xs_texture_layout_test.exe'; Src = '..\test_texture_layout.cpp'; Deps = @('obj\rdna2_detile_cs.obj', 'obj\cross_format_alias_twins.obj', 'obj\scarlett_vram_budget.obj'); SysLibs = @() }
     @{ Exe = 'd3d12_xs_packed_hdr_srv_test.exe'; Src = '..\view_reconcile\test_packed_hdr_srv.cpp'; Deps = @('obj\scarlett_resource_registry.obj', 'obj\cross_format_alias_twins.obj', 'obj\scarlett_vram_budget.obj'); SysLibs = @() }
-    @{ Exe = 'd3d12_xs_page_directory_refresh_test.exe'; Src = '..\test_page_directory_refresh.cpp'; Deps = @('obj\scarlett_translated_page_directory.obj', 'obj\scarlett_arena_residency.obj', 'obj\scarlett_arena_transfer.obj', 'obj\scarlett_write_watch_journal.obj', 'obj\scarlett_memory_domains.obj', 'obj\scarlett_texture_readback.obj', 'obj\scarlett_resource_registry.obj', 'obj\scarlett_vram_budget.obj'); SysLibs = @() }
+    @{ Exe = 'd3d12_xs_page_directory_refresh_test.exe'; Src = '..\test_page_directory_refresh.cpp'; Deps = @('obj\scarlett_translated_page_directory.obj', 'obj\scarlett_arena_residency.obj', 'obj\scarlett_arena_transfer.obj', 'obj\scarlett_write_watch_journal.obj', 'obj\scarlett_memory_domains.obj', 'obj\scarlett_texture_readback.obj', 'obj\scarlett_resource_registry.obj', 'obj\scarlett_vram_budget.obj', 'obj\scarlett_writable_buffer_family.obj'); SysLibs = @() }
     @{ Exe = 'd3d12_xs_placement_policy_test.exe'; Src = '..\test_placement_policy.cpp'; Deps = @('obj\scarlett_memory_domains.obj'); SysLibs = @() }
     @{ Exe = 'd3d12_xs_fault_backlog_test.exe'; Src = '..\test_fault_backlog.cpp'; Deps = @(); SysLibs = @() }
     @{ Exe = 'd3d12_xs_pcsh_contract_test.exe'; Src = '..\test_pcsh_contract.cpp'; Deps = @('obj\translated_shader_cache.obj', 'obj\translated_root_signature_cache.obj'); SysLibs = @() }

@@ -298,6 +298,11 @@ public:
         HRESULT CollectOverlappingBufferAliases(
             UINT64 rangeStart, UINT64 rangeBytes, const ID3D12Resource* excludeNative,
             std::vector<ResolvedEntry>& outAliases) const noexcept;
+        bool TryPeekBufferRegistration(UINT64 token, SpanMetadata& out) const noexcept;
+        // Includes deferred buffer registrations. The search is clipped to
+        // logical bytes so allocation padding cannot connect two families.
+        HRESULT CollectOverlappingBufferWindows(UINT64 rangeStart, UINT64 rangeBytes,
+            std::vector<SpanMetadata>& out) const noexcept;
 
     private:
         friend class ScarlettResourceAddressRegistry;
@@ -566,6 +571,8 @@ private:
     HRESULT CollectOverlappingBufferAliasesLocked(
         UINT64 rangeStart, UINT64 rangeBytes, const ID3D12Resource* excludeNative,
         std::vector<ResolvedEntry>& outAliases) const noexcept;
+    template<typename Visit>
+    void VisitOverlappingBufferSpansLocked(UINT64 rangeStart, UINT64 rangeEnd, Visit&& visit) const;
     static void FillSpanMetadata(const Entry& entry, UINT64 offset, bool exactBase, SpanMetadata& out) noexcept;
     void FillNativeSpanMetadataLocked(const Entry& entry, SpanMetadata& out) const noexcept;
     static bool TryFillResolved(const Entry& entry, UINT64 offset, bool exactBase,

@@ -1,6 +1,7 @@
 #include "memory/scarlett_translated_page_directory.h"
 #include "memory/scarlett_backing_budget.h"
 #include "memory/scarlett_buffer_alias_layout.h"
+#include "memory/scarlett_writable_buffer_family.h"
 #include "memory/scarlett_texture_readback.h"
 #include "scarlett_resource_proxy.h"
 #include "scarlett_gpu_written_tracker.h"
@@ -1313,6 +1314,128 @@ static int CheckWritableBufferAliasLayout() {
     return 0;
 }
 
+static int CheckWritableBufferAliasFamily(ID3D12Device& device, bool required) {
+    const HMODULE xmem = LoadLibraryW(L"..\\..\\xmem\\build\\xmem.dll");
+    if (!xmem || !GetProcAddress(xmem, "XMemCompatAcquireDirectPhysicalLayoutLease")) {
+        if (xmem) FreeLibrary(xmem);
+        CHECK(!required);
+        std::puts("SKIP: XMem physical layout lease unavailable");
+        return 0;
+    }
+    using Reserve = PVOID(WINAPI*)(PVOID, SIZE_T, DWORD, ULONGLONG, DWORD);
+    using Allocate = BOOL(WINAPI*)(ULONGLONG, PULONG_PTR, PULONG_PTR);
+    using Map = PVOID(WINAPI*)(PVOID, ULONG_PTR, PULONG_PTR);
+    using Free = BOOL(WINAPI*)(ULONG_PTR, PULONG_PTR);
+    const auto reserve = std::bit_cast<Reserve>(GetProcAddress(xmem, "XMemVirtualAlloc"));
+    const auto allocate = std::bit_cast<Allocate>(GetProcAddress(xmem, "XMemAllocatePhysicalPages"));
+    const auto map = std::bit_cast<Map>(GetProcAddress(xmem, "XMemMapPhysicalPages"));
+    const auto free = std::bit_cast<Free>(GetProcAddress(xmem, "XMemFreePhysicalPages"));
+    CHECK(reserve && allocate && map && free);
+
+    // Use the four real logical windows from the prison workload. Separate
+    // the first peer's three PFN runs by physical pages outside the family.
+    constexpr ULONG_PTR page = 0x10000u;
+    constexpr UINT64 capacity = 0x1350000ull;
+    constexpr std::array<UINT64, 4u> widths{0x800000u, 0xC00000u, 0x5A42D2u, 0x400000u};
+    constexpr std::array<UINT64, 4u> origins{0u, 0x750000u, 0x800000u, 0xDB0000u};
+    std::vector<ULONG_PTR> pfns(capacity / page + 2u);
+    ULONG_PTR count = pfns.size();
+    constexpr DWORD xbox64k = 0x20400000u;
+    CHECK(allocate(xbox64k | PAGE_READWRITE, &count, pfns.data()) && count == pfns.size());
+    std::array<void*, widths.size()> bases{};
+    std::array<ULONG_PTR, widths.size()> pageCounts{};
+    for (size_t i = 0u; i < widths.size(); ++i) {
+        const ULONG_PTR first = origins[i] / page;
+        const ULONG_PTR pages = (widths[i] + page - 1ull) / page;
+        pageCounts[i] = pages;
+        bases[i] = reserve(nullptr, pages * page, MEM_RESERVE | xbox64k, 0x21ull, PAGE_READWRITE);
+        CHECK(bases[i]);
+        std::vector<ULONG_PTR> mapping(pages);
+        for (ULONG_PTR j = 0u; j < pages; ++j) {
+            const ULONG_PTR index = first + j;
+            mapping[j] = pfns[index + (index >= 0x09u) + (index >= 0x75u)];
+        }
+        CHECK(map(bases[i], pages, mapping.data()) == bases[i]);
+    }
+    const auto registry = ScarlettResourceAddressRegistry::Create();
+    CHECK(registry);
+    ScarlettResourceAddressRegistry::Registration writerRegistration;
+    std::array<UINT64, widths.size()> tokens{};
+    std::array<ComPtr<ID3D12Resource>, widths.size()> proxies{};
+    ComPtr<ID3D12Resource> existing;
+    const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+        D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    for (size_t i = 0u; i < widths.size(); ++i) {
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width = widths[i];
+        desc.Height = desc.DepthOrArraySize = desc.MipLevels = 1u;
+        desc.SampleDesc.Count = 1u;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        const UINT64 title = reinterpret_cast<UINT64>(bases[i]);
+        const UINT64 mapped = pageCounts[i] * page;
+        if (i == 1u) {
+            CHECK(SUCCEEDED(device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(existing.GetAddressOf()))));
+            writerRegistration = registry->Register(title, mapped, existing.Get(), &desc);
+            CHECK(writerRegistration.Valid());
+        } else {
+            ScarlettResourceLazySpec spec{};
+            spec.desktopDevice = &device;
+            spec.plannedHeap = heap;
+            spec.nativeDesc = desc;
+            spec.fn = [](void* context, ScarlettResource& proxy, ScarlettResourceMaterialization& result) noexcept {
+                auto* nativeDevice = static_cast<ID3D12Device*>(context);
+                const auto planned = proxy.PlannedNativeDesc();
+                const D3D12_HEAP_PROPERTIES plannedHeap{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                    D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+                return nativeDevice->CreateCommittedResource(&plannedHeap, D3D12_HEAP_FLAG_NONE, &planned,
+                    D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(result.native.GetAddressOf()));
+            };
+            spec.ctx = &device;
+            CHECK(SUCCEEDED(ScarlettResource::CreateLazy(spec, title, mapped, true,
+                IID_PPV_ARGS(proxies[i].GetAddressOf()), registry, &desc)));
+        }
+        ScarlettResourceAddressRegistry::SpanMetadata member{};
+        CHECK(registry->TryPeekAnyMetadata(title, member, desc.Dimension) && member.token);
+        tokens[i] = member.token;
+    }
+    WritableBufferFamilyPlan plan{};
+    // Start at the 4 MiB peer. It has no physical overlap with the 8 MiB
+    // peer and can reach it only through the already materialized writer.
+    CHECK(PlanWritableBufferFamily(*registry, tokens.back(), plan) == S_OK &&
+          plan.members.size() == widths.size() && plan.nativeBytes == capacity && plan.physicalLayout &&
+          plan.registryEpoch == registry->BufferMutationEpoch());
+    for (size_t i = 0u; i < widths.size(); ++i) {
+        CHECK(plan.members[i].binding.token == tokens[i] &&
+              plan.members[i].binding.hasNative == (i == 1u) &&
+              plan.members[i].nativeOrigin == origins[i]);
+    }
+    CHECK(plan.cpuSpans.size() == 2u &&
+          plan.cpuSpans[0].nativeOffset == 0u && plan.cpuSpans[0].bytes == widths[0] &&
+          plan.cpuSpans[1].nativeOffset == widths[0] &&
+          plan.cpuSpans[1].titleVa == reinterpret_cast<UINT64>(bases[1]) + widths[0] - origins[1] &&
+          plan.cpuSpans[1].bytes + widths[0] == capacity);
+
+    // A repeated PFN in the 8 MiB registration would force distinct logical
+    // offsets onto the same native bytes. Preserve the previous plan on failure.
+    CHECK(map(bases[0], 1u, pfns.data() + 0x77u) == bases[0]);
+    const auto* leased = plan.physicalLayout.get();
+    CHECK(PlanWritableBufferFamily(*registry, tokens.back(), plan) == DXGI_ERROR_UNSUPPORTED &&
+          plan.nativeBytes == capacity && plan.physicalLayout.get() == leased);
+    plan = {};
+    writerRegistration.Reset();
+    for (size_t i = 0u; i < bases.size(); ++i) {
+        proxies[i].Reset();
+        CHECK(map(bases[i], pageCounts[i], nullptr) == bases[i] && VirtualFree(bases[i], 0u, MEM_RELEASE));
+    }
+    CHECK(free(count, pfns.data()));
+    FreeLibrary(xmem);
+    std::puts("PASS: writable physical family discovers transitive deferred and native windows and exact seed spans");
+    return 0;
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--writable-buffer-alias-layout") == 0)
         return CheckWritableBufferAliasLayout();
@@ -1322,9 +1445,12 @@ int main(int argc, char** argv) {
         GetProcAddress(d3d, "D3D12CreateDevice")) : nullptr;
     ComPtr<ID3D12Device> device;
     CHECK(create && SUCCEEDED(create(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.GetAddressOf()))));
+    if (argc == 2 && std::strcmp(argv[1], "--writable-buffer-alias-family") == 0)
+        return CheckWritableBufferAliasFamily(*device.Get(), true);
     if (argc == 2 && std::strcmp(argv[1], "--physical-alias-stress") == 0)
         return CheckPhysicalAliasArenaStress(device.Get(), true);
     CHECK(CheckWritableBufferAliasLayout() == 0);
+    CHECK(CheckWritableBufferAliasFamily(*device.Get(), false) == 0);
     CHECK(CheckPhysicalAliasArenaStress(device.Get(), false) == 0);
     CHECK(CheckStaticGraphicsNativeHeap(device.Get()) == 0);
     CHECK(CheckInPlaceHeapCapabilityMatrix(device.Get()) == 0);
