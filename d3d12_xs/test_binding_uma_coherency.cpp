@@ -10739,7 +10739,8 @@ static int TestProjectedUmaRefresh()
     return 0;
 }
 
-static int TestProjectedComputeReadback(bool leased = false, bool retireOldPage = false)
+static int TestProjectedComputeReadback(bool leased = false, bool retireOldPage = false,
+    bool protectNeighbor = false)
 {
     using namespace pc_compat;
     using namespace pc_compat::d3d12_internal;
@@ -10748,10 +10749,11 @@ static int TestProjectedComputeReadback(bool leased = false, bool retireOldPage 
     constexpr UINT64 pageBytes = 65536ull;
     constexpr UINT64 nativeOrigin = pageBytes;
     constexpr ULONG_PTR peerPages = 2u;
-    const ULONG_PTR windowPages = leased ? 3u : 1u;
+    const ULONG_PTR windowPages = leased ? 3u : (protectNeighbor ? 2u : 1u);
     const UINT64 windowBytes = windowPages * pageBytes;
     const UINT64 nativeBytes = nativeOrigin + windowBytes;
-    const UINT64 firstOffset = leased ? 2ull * pageBytes - 8ull : 12ull;
+    const UINT64 firstOffset = leased ? 2ull * pageBytes - 8ull :
+        (protectNeighbor ? pageBytes - sizeof(UINT32) : 12ull);
     const UINT64 firstNative = nativeOrigin + firstOffset;
     constexpr UINT32 baseline = 0x11223344u;
     constexpr UINT32 cpuCanary = 0xAABBCCDDu;
@@ -10805,14 +10807,22 @@ static int TestProjectedComputeReadback(bool leased = false, bool retireOldPage 
     } backing{free, map, windowPages};
     const ULONG_PTR requested = leased ? 8u : 2u;
     ULONG_PTR allocated = requested;
-    if (!allocate(0x180ull, &allocated, backing.pfns)) return 2;
-    if (allocated != requested) return 2;
+    if (protectNeighbor) {
+        // Separate eager PFNs reproduce the committed fast path. A multi-PFN
+        // demand-commit allocation would already require full validation.
+        for (auto& pfn : std::span{backing.pfns}.first(2u)) {
+            ULONG_PTR single = 1u;
+            if (!allocate(0x180ull, &single, &pfn) || single != 1u) return 2;
+        }
+    } else if (!allocate(0x180ull, &allocated, backing.pfns) || allocated != requested) {
+        return 2;
+    }
     constexpr DWORD mem64k = 0x20400000u;
     for (UINT64 va = 0x1b60000000ull; va < 0x1b70000000ull && !backing.title; va += 0x1000000ull) {
         backing.title = static_cast<UINT32*>(reserve(reinterpret_cast<void*>(va),
             windowBytes, MEM_RESERVE | mem64k, 0x21ull, PAGE_READWRITE));
     }
-    ULONG_PTR titlePfns[]{backing.pfns[0], backing.pfns[2], backing.pfns[4]};
+    ULONG_PTR titlePfns[]{backing.pfns[0], backing.pfns[protectNeighbor ? 1u : 2u], backing.pfns[4]};
     if (!backing.title || !map(backing.title, windowPages, titlePfns)) return 2;
     std::fill_n(backing.title, windowBytes / sizeof(UINT32), baseline);
     if (leased) {
@@ -10831,10 +10841,11 @@ static int TestProjectedComputeReadback(bool leased = false, bool retireOldPage 
     }
     auto release = [](void* memory) { if (memory) VirtualFree(memory, 0u, MEM_RELEASE); };
     std::unique_ptr<void, decltype(release)> distractor(
-        leased ? nullptr : VirtualAlloc(nullptr, pageBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE), release);
-    if (!leased) {
-        if (!distractor) return 2;
+        (leased || protectNeighbor) ? nullptr : VirtualAlloc(nullptr, pageBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE), release);
+    if (distractor) {
         std::fill_n(static_cast<UINT32*>(distractor.get()), pageBytes / sizeof(UINT32), cpuCanary);
+    } else if (!leased && !protectNeighbor) {
+        return 2;
     }
 
     ComPtr<ID3D12Device> device;
@@ -10884,8 +10895,8 @@ static int TestProjectedComputeReadback(bool leased = false, bool retireOldPage 
     } else if (!makeBuffer(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, native) ||
         FAILED(ScarlettResource::Wrap(native.Get(), titleVa, windowBytes, true,
             IID_PPV_ARGS(&title), registry, &titleDesc, {}, nativeOrigin)) ||
-        FAILED(ScarlettResource::Wrap(native.Get(), reinterpret_cast<UINT64>(distractor.get()), windowBytes, true,
-            IID_PPV_ARGS(&newest), registry, &titleDesc, {}, 0ull))) return 2;
+        (distractor && FAILED(ScarlettResource::Wrap(native.Get(), reinterpret_cast<UINT64>(distractor.get()),
+            windowBytes, true, IID_PPV_ARGS(&newest), registry, &titleDesc, {}, 0ull)))) return 2;
     struct TrackerCleanup {
         ID3D12Resource* native;
         ~TrackerCleanup() { GpuWrittenResourceTracker::Instance().ForgetResource(native); }
@@ -10947,6 +10958,65 @@ static int TestProjectedComputeReadback(bool leased = false, bool retireOldPage 
             std::swap(transition.Transition.StateBefore, transition.Transition.StateAfter);
             list->desktop->ResourceBarrier(1u, &transition);
         };
+        if (protectNeighbor) {
+            auto* const first = backing.title + firstOffset / sizeof(UINT32);
+            first[0] = baseline;
+            struct RestoreProtection {
+                void* page;
+                DWORD old = 0u;
+                ~RestoreProtection()
+                {
+                    DWORD ignored = 0u;
+                    if (old) VirtualProtect(page, pageBytes, old, &ignored);
+                }
+            } protection{first + 1};
+            // Two GPU writes share the same declared UAV span. The first pass
+            // changes only the writable DWORD; the second changes both.
+            const bool changeNeighbor = phase == 2ull;
+            ID3D12Resource* resources[]{native.Get()};
+            gpuCopy(firstNative, 0ull, 2u * sizeof(UINT32));
+            const ComputeBufferAliasWriter crossing{native.Get(), firstNative, firstNative + 2u * sizeof(UINT32)};
+            PrepareSelectiveComputeUavReadbacks(list.get(), {&crossing, 1u}, resources);
+            const auto reads = RecordedPlacedBufferReadbacks(list.get());
+            if (reads.size() != 1u || reads[0].selectiveRegistrationToken != expected.token ||
+                reads[0].SelectiveNativeOffset() != firstNative ||
+                reads[0].rowBytes != 2u * sizeof(UINT32)) return 1;
+            const UINT64 changedBytes = changeNeighbor ? 2u * sizeof(UINT32) : sizeof(UINT32);
+            gpuCopy(firstNative, 16ull, changedBytes);
+            if (FAILED(ScarlettCommandList::Close(list.get()))) return 1;
+            if (FAILED(producer->desktop->Wait(gpuGate.Get(), phase))) return 2;
+            GpuWrittenResourceTracker::Instance().MarkWritten(native.Get(), firstNative, firstNative + changedBytes);
+            void* commands[]{list.get()};
+            queue_sync_detail::ExecuteCommandListsSynchronousDispatch(producer.get(), 1u, commands, 0ull, 0u);
+            // CPU protection changes after submission, independently of the
+            // runtime's WriteWatch guard and before the GPU can complete.
+            const BOOL protectedPage = VirtualProtect(protection.page, pageBytes, PAGE_READONLY, &protection.old);
+            if (FAILED(gpuGate->Signal(phase)) || !protectedPage || protection.old != PAGE_READWRITE) return 2;
+            if (!list->translatedReadbackFence) return 2;
+            const auto publicationStatus = queue_sync_detail::QueueWritebackTimeline::Instance().FindPublicationStatus(
+                list->translatedReadbackFence.Get());
+            if (!publicationStatus) return 2;
+            const HRESULT publication = WaitForFenceProgress(list->translatedReadbackFence.Get(),
+                list->translatedReadbackValue, 5000u, device.Get(), publicationStatus.get());
+            const bool fenceSignaled = list->translatedReadbackFence->GetCompletedValue() >= list->translatedReadbackValue;
+            MEMORY_BASIC_INFORMATION neighborInfo{};
+            if (!VirtualQuery(protection.page, &neighborInfo, sizeof(neighborInfo))) return 2;
+            const bool publicationExpected = changeNeighbor
+                ? publication == HRESULT_FROM_WIN32(ERROR_NOACCESS) && !fenceSignaled && first[0] == baseline
+                : publication == S_OK && fenceSignaled && first[0] == gpuWordA;
+            std::printf("protected neighbor phase %llu: publication=0x%08lx signaled=%u words=%08x/%08x protect=0x%lx\n",
+                phase, static_cast<unsigned long>(publication), static_cast<unsigned>(fenceSignaled),
+                first[0], first[1], static_cast<unsigned long>(neighborInfo.Protect));
+            if (!publicationExpected || first[1] != baseline || neighborInfo.Protect != PAGE_READONLY) {
+                std::puts("FAIL: publication did not preserve the late read-only XMem neighbor and writable prefix");
+                return 1;
+            }
+            if (changeNeighbor) {
+                std::puts("PASS: bounded Compute publishes a writable prefix and rejects cross-page writes after CPU protection changes");
+                return 0;
+            }
+            continue;
+        }
         const UINT64 gpuWindowBytes = leased ? 16ull : 10ull;
         const UINT64 secondWriteOffset = leased ? 12ull : 8ull;
         gpuCopy(firstNative, 0ull, gpuWindowBytes);
@@ -13448,6 +13518,8 @@ int main(int argc, char** argv)
         return TestProjectedComputeReadback(true);
     if (argc == 2 && std::strcmp(argv[1], "--leased-compute-retired") == 0)
         return TestProjectedComputeReadback(true, true);
+    if (argc == 2 && std::strcmp(argv[1], "--compute-readback-protected-neighbor") == 0)
+        return TestProjectedComputeReadback(false, false, true);
     if (argc == 2 && std::strcmp(argv[1], "--raw-uav-tail-alias") == 0)
         return TestMirroredRawUavTailAliasing();
     if (argc == 2 && std::strcmp(argv[1], "--shadow-uav-publication") == 0)

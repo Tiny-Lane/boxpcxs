@@ -1493,9 +1493,9 @@ HRESULT PlacedBufferReadback::Publish(
             }
         }
         if (allTouchedPhysical && (tlTouchedPages.size() == 1u || sectionChunkUnchanged)) {
-            // Single physical page or section-chunk-unchanged multi-page physical writeback:
-            // XMemCompatWriteMappedChecked[Runs] atomically validates (raw, expectedCpuVa, pfn)
-            // under xmem locks and copies inside __try/__except -> 0 VirtualQuery, 0 extra locks.
+            // XMem rechecks physical identity while writing. A single touched
+            // page or an unchanged section can skip the global identity walk.
+            // Exact-byte publication still verifies live CPU write access below.
             preVerifiedOk = true;
             skippedGlobalIdentityScan = true;
         } else {
@@ -1547,6 +1547,33 @@ HRESULT PlacedBufferReadback::Publish(
                 profEnabled, &localIdTicks, &localVqTicks);
         }
     }
+    bool physicalDestinationWritable = true;
+    if (preVerifiedOk && differential && exactBytes && api.write && !capturedAllPrivateMem_) {
+        // The checked XMem writes validate identity one 64 KiB page at a time.
+        // Preflight every changed run after disarming guards so a later protected
+        // page cannot leave an earlier run published. Do not inspect unchanged gaps.
+        const UINT64 accessStart = profEnabled ? ReadbackQpcNow() : 0ull;
+        CachedCpuAccessRegion accessCache{};
+        for (const auto& run : tlDiffRuns) {
+            UINT64 raw = destRawStart + run.startByte;
+            UINT64 remaining = run.runBytes;
+            while (remaining) {
+                const UINT64 chunk = (std::min)(remaining, 0x10000ull - (raw & 0xffffull));
+                const UINT64 pageIdx = (raw >> 16u) - (destRawStart >> 16u);
+                const UINT64 pageStart = (std::max)(destRawStart, raw & ~0xffffull);
+                const auto& expected = (*resolvedCpuPages_)[static_cast<size_t>(pageIdx)];
+                if (expected.physicalPfn && !VerifyCpuRangeAccessCached(expected.cpuVa + (raw - pageStart), chunk,
+                        /*requireWritable=*/true, accessCache)) {
+                    physicalDestinationWritable = false;
+                    break;
+                }
+                raw += chunk;
+                remaining -= chunk;
+            }
+            if (!physicalDestinationWritable) break;
+        }
+        if (profEnabled) localVqTicks += ReadbackQpcNow() - accessStart;
+    }
     if (profEnabled) {
         auto& stats = GlobalReadbackTelemetry();
         stats.profVerifyTicks.fetch_add(ReadbackQpcNow() - verifyStartTicks, std::memory_order_relaxed);
@@ -1563,6 +1590,10 @@ HRESULT PlacedBufferReadback::Publish(
     if (!preVerifiedOk) {
         GlobalReadbackTelemetry().droppedRemap.fetch_add(1ull, std::memory_order_relaxed);
         return S_FALSE;
+    }
+    if (!physicalDestinationWritable) {
+        GlobalReadbackTelemetry().failed.fetch_add(1ull, std::memory_order_relaxed);
+        return HRESULT_FROM_WIN32(ERROR_NOACCESS);
     }
     const uint64_t verifiedMapGen = skippedGlobalIdentityScan
         ? capturedMappingGen_
