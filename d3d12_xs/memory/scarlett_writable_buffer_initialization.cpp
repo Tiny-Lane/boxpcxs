@@ -1,5 +1,5 @@
 #include "scarlett_writable_buffer_initialization.h"
-#include "scarlett_writable_buffer_family.h"
+#include "../scarlett_command_submission.h"
 #include "../uma_upload/uma_upload_recorder.h"
 
 #include <algorithm>
@@ -7,6 +7,7 @@
 #include <memory>
 #include <new>
 #include <span>
+#include <stdexcept>
 #include <utility>
 
 namespace pc_compat {
@@ -21,12 +22,12 @@ bool IsStandardBufferDesc(const D3D12_RESOURCE_DESC& desc) noexcept
            desc.SampleDesc.Quality == 0u && desc.Layout == D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
 }
 
-bool IsDeferredBufferMember(const WritableBufferFamilyMember& member, UINT64 nativeBytes) noexcept
+bool IsBufferMember(const WritableBufferFamilyMember& member, UINT64 nativeBytes) noexcept
 {
     const auto& binding = member.binding;
     const auto& desc = binding.desc;
     const UINT64 logicalBytes = binding.scarlettDesc.Width;
-    return binding.token != 0ull && binding.hasProxy && !binding.hasNative && !binding.isProjectedBuffer &&
+    return binding.token != 0ull && binding.hasProxy &&
            IsStandardBufferDesc(desc) &&
            (desc.Flags == D3D12_RESOURCE_FLAG_NONE || desc.Flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) &&
            binding.scarlettDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
@@ -78,6 +79,134 @@ HRESULT WINAPI CopyCpuSnapshot(void* context) noexcept
     return S_OK;
 }
 
+HRESULT AllocateWritableBacking(ID3D12Device& device, D3D12_RESOURCE_DESC desc, UINT64 bytes,
+    Microsoft::WRL::ComPtr<ID3D12Resource>& out) noexcept
+{
+    desc.Width = bytes;
+    const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                                   D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    const HRESULT hr = device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+        D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(out.GetAddressOf()));
+    return SUCCEEDED(hr) && !out ? E_UNEXPECTED : hr;
+}
+
+struct MigrationCopy {
+    ID3D12Resource* source;
+    UINT64 sourceOffset;
+    UINT64 destinationOffset;
+    UINT64 bytes;
+};
+
+HRESULT AppendOwnedCopies(const WritableBufferFamilyMember& member,
+    const ScarlettResourceAddressRegistry::ResolvedEntry& source,
+    std::vector<MigrationCopy>& copies)
+{
+    const UINT64 logicalBytes = member.binding.scarlettDesc.Width;
+    auto* native = source.native.Get();
+    if (!native || !source.proxy || source.baseAddress != member.binding.baseAddress ||
+        source.backingBytes != member.binding.backingBytes || source.nativeBaseOffset != member.binding.nativeBaseOffset ||
+        source.isProjectedBuffer != member.binding.isProjectedBuffer ||
+        reinterpret_cast<UINT_PTR>(native) != member.binding.nativeIdentity)
+        return HRESULT_FROM_WIN32(ERROR_RETRY);
+
+    D3D12_HEAP_PROPERTIES heap{};
+    const auto desc = native->GetDesc();
+    if (!IsStandardBufferDesc(desc) || source.nativeBaseOffset > desc.Width ||
+        logicalBytes > desc.Width - source.nativeBaseOffset ||
+        FAILED(native->GetHeapProperties(&heap, nullptr)) || heap.Type != D3D12_HEAP_TYPE_DEFAULT)
+        return DXGI_ERROR_UNSUPPORTED;
+
+    std::vector<GpuWrittenResourceTracker::ByteRange> owned;
+    bool whole = false;
+    const HRESULT hr = GpuWrittenResourceTracker::Instance().GetRangeSnapshot(native, owned, whole);
+    if (FAILED(hr)) return hr;
+    if (whole) {
+        copies.push_back({native, source.nativeBaseOffset, member.nativeOrigin, logicalBytes});
+        return S_OK;
+    }
+    const UINT64 end = source.nativeBaseOffset + logicalBytes;
+    for (const auto& range : owned) {
+        const UINT64 first = (std::max)(range.begin, source.nativeBaseOffset);
+        const UINT64 last = (std::min)(range.end, end);
+        if (first < last) copies.push_back({native, first,
+            member.nativeOrigin + (first - source.nativeBaseOffset), last - first});
+    }
+    return S_OK;
+}
+
+HRESULT MergeOwnedCopies(std::vector<MigrationCopy>& copies) noexcept
+{
+    std::sort(copies.begin(), copies.end(), [](const auto& a, const auto& b) {
+        return a.destinationOffset < b.destinationOffset;
+    });
+    size_t count = 0u;
+    for (const auto copy : copies) {
+        if (count) {
+            auto& prev = copies[count - 1u];
+            const UINT64 delta = copy.destinationOffset - prev.destinationOffset;
+            if (delta <= prev.bytes && copy.source == prev.source &&
+                copy.sourceOffset == prev.sourceOffset + delta) {
+                prev.bytes = (std::max)(prev.bytes, delta + copy.bytes);
+                continue;
+            }
+            // Different GPU copies can disagree on the same physical byte.
+            if (delta < prev.bytes) return DXGI_ERROR_UNSUPPORTED;
+        }
+        copies[count++] = copy;
+    }
+    copies.resize(count);
+    return S_OK;
+}
+
+UINT64 PackCpuGaps(std::span<const WritableBufferFamilySpan> spans, std::span<const MigrationCopy> gpuCopies,
+    std::vector<WritableBufferFamilySpan>& snapshot, std::vector<MigrationCopy>& cpuCopies)
+{
+    UINT64 stagingBytes = 0ull;
+    size_t gpuIndex = 0u;
+    for (auto span : spans) {
+        const UINT64 end = span.nativeOffset + span.bytes;
+        UINT64 cursor = span.nativeOffset;
+        while (cursor < end) {
+            while (gpuIndex < gpuCopies.size() &&
+                   gpuCopies[gpuIndex].destinationOffset + gpuCopies[gpuIndex].bytes <= cursor) ++gpuIndex;
+            const UINT64 gpuBegin = gpuIndex < gpuCopies.size() ? gpuCopies[gpuIndex].destinationOffset : end;
+            if (cursor < gpuBegin) {
+                const UINT64 cpuEnd = (std::min)(end, gpuBegin);
+                const UINT64 bytes = cpuEnd - cursor;
+                snapshot.push_back({span.titleVa + (cursor - span.nativeOffset), stagingBytes, bytes});
+                cpuCopies.push_back({nullptr, stagingBytes, cursor, bytes});
+                stagingBytes += bytes;
+                cursor = cpuEnd;
+            } else {
+                cursor = (std::min)(end, gpuBegin + gpuCopies[gpuIndex].bytes);
+            }
+        }
+    }
+    return stagingBytes;
+}
+
+HRESULT CreateCpuUpload(ID3D12Device& device, UINT64 bytes, std::span<const WritableBufferFamilySpan> spans,
+    std::span<const XMemCompatPhysicalLayoutLease* const> layouts, Microsoft::WRL::ComPtr<ID3D12Resource>& out)
+{
+    if (!bytes) return S_OK;
+    const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                                   D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, bytes, 1u, 1u, 1u,
+        DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+    HRESULT hr = device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(out.GetAddressOf()));
+    if (FAILED(hr)) return hr;
+    constexpr D3D12_RANGE noCpuRead{};
+    void* mapped = nullptr;
+    hr = out->Map(0u, &noCpuRead, &mapped);
+    if (FAILED(hr)) return hr;
+    CpuSnapshot snapshot{spans, static_cast<std::byte*>(mapped)};
+    hr = mapped ? mapped_identity::WithPhysicalLayoutLeases(layouts, &CopyCpuSnapshot, &snapshot) : E_UNEXPECTED;
+    const D3D12_RANGE written{0u, SUCCEEDED(hr) ? static_cast<SIZE_T>(bytes) : 0u};
+    out->Unmap(0u, &written);
+    return hr;
+}
+
 } // namespace
 
 HRESULT InitializeWritableBufferFamily(ID3D12Device& device,
@@ -91,7 +220,7 @@ HRESULT InitializeWritableBufferFamily(ID3D12Device& device,
     if (plan.nativeBytes > ScarlettUmaUploader::kMaxSingleUploadBytes ||
         !IsStandardBufferDesc(compatibleDesc) || compatibleDesc.Flags != D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS ||
         std::any_of(plan.members.begin(), plan.members.end(), [&](const WritableBufferFamilyMember& member) {
-            return !IsDeferredBufferMember(member, plan.nativeBytes);
+            return !IsBufferMember(member, plan.nativeBytes) || member.binding.hasNative || member.binding.isProjectedBuffer;
         })) return DXGI_ERROR_UNSUPPORTED;
     if (!HasCompleteCpuCoverage(plan)) return E_INVALIDARG;
 
@@ -104,20 +233,124 @@ HRESULT InitializeWritableBufferFamily(ID3D12Device& device,
     if (hr != S_OK) return FAILED(hr) ? hr : E_UNEXPECTED;
 
     // Allocate and finish the one-time upload after releasing the XMem locks.
-    auto desc = compatibleDesc;
-    desc.Width = plan.nativeBytes;
-    const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
-                                   D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
     Microsoft::WRL::ComPtr<ID3D12Resource> candidate;
-    hr = device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
-                                       nullptr, IID_PPV_ARGS(candidate.GetAddressOf()));
-    if (FAILED(hr) || !candidate) return FAILED(hr) ? hr : E_UNEXPECTED;
+    hr = AllocateWritableBacking(device, compatibleDesc, plan.nativeBytes, candidate);
+    if (FAILED(hr)) return hr;
 
     hr = synchronousUploader.UploadBufferNow(*candidate.Get(), bytes.get(), plan.nativeBytes, 0ull,
                                             D3D12_RESOURCE_STATE_COMMON, /*skipIfAllZero=*/false);
     if (hr != S_OK) return FAILED(hr) ? hr : E_UNEXPECTED;
     out = std::move(candidate);
     return S_OK;
+}
+
+HRESULT PrepareWritableBufferReplacement(ID3D12Device& device,
+    ScarlettCommandSubmission& copyQueue, const WritableBufferFamilyPlan& plan,
+    const D3D12_RESOURCE_DESC& compatibleDesc, std::span<const WritableBufferMigrationSource> sources,
+    std::span<const WritableBufferMigrationFence> priorUses, PreparedWritableBufferReplacement& out) noexcept
+try
+{
+    const auto sourceCount = std::count_if(plan.members.begin(), plan.members.end(),
+        [](const auto& member) { return member.binding.hasNative; });
+    if (plan.members.size() < 2u || !plan.physicalLayout || sources.empty() ||
+        static_cast<size_t>(sourceCount) != sources.size() ||
+        std::any_of(priorUses.begin(), priorUses.end(), [](const auto& point) {
+            return !point.fence || !point.value || point.value == UINT64_MAX;
+        })) return E_INVALIDARG;
+    if (!IsStandardBufferDesc(compatibleDesc) ||
+        compatibleDesc.Flags != D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS ||
+        plan.nativeBytes > ScarlettUmaUploader::kMaxSingleUploadBytes ||
+        std::any_of(plan.members.begin(), plan.members.end(), [&](const auto& member) {
+            return !IsBufferMember(member, plan.nativeBytes);
+        })) return DXGI_ERROR_UNSUPPORTED;
+    if (!HasCompleteCpuCoverage(plan)) return E_INVALIDARG;
+    HRESULT hr = copyQueue.WithActiveQueue([](ID3D12CommandQueue* queue) noexcept {
+        return queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_COPY ? S_OK : E_INVALIDARG;
+    });
+    if (FAILED(hr)) return hr;
+
+    auto& tracker = GpuWrittenResourceTracker::Instance();
+    std::vector<MigrationCopy> gpuCopies;
+    std::vector<UINT64> writeEpochs;
+    std::vector<mapped_identity::PhysicalLayoutLease> leases{plan.physicalLayout};
+    std::vector<IUnknown*> keepAlive;
+    for (const auto& member : plan.members) {
+        if (!member.binding.hasNative) continue;
+        const auto source = std::find_if(sources.begin(), sources.end(), [&](const auto& candidate) {
+            return candidate.binding.token == member.binding.token;
+        });
+        if (source == sources.end() || !source->originalLayout) return E_INVALIDARG;
+        leases.push_back(source->originalLayout);
+        auto* native = source->binding.native.Get();
+        keepAlive.push_back(native);
+        writeEpochs.push_back(tracker.ShardWriteEpoch(native));
+        hr = AppendOwnedCopies(member, source->binding, gpuCopies);
+        if (FAILED(hr)) return hr;
+    }
+    hr = MergeOwnedCopies(gpuCopies);
+    if (FAILED(hr)) return hr;
+    if (!gpuCopies.empty() && priorUses.empty()) return E_INVALIDARG;
+
+    std::vector<const XMemCompatPhysicalLayoutLease*> layouts;
+    for (const auto& lease : leases) layouts.push_back(lease.get());
+    std::vector<WritableBufferFamilySpan> snapshot;
+    std::vector<MigrationCopy> cpuCopies;
+    const UINT64 stagingBytes = PackCpuGaps(plan.cpuSpans, gpuCopies, snapshot, cpuCopies);
+    Microsoft::WRL::ComPtr<ID3D12Resource> staging;
+    hr = CreateCpuUpload(device, stagingBytes, snapshot, layouts, staging);
+    if (FAILED(hr)) return hr;
+
+    PreparedWritableBufferReplacement candidate;
+    hr = AllocateWritableBacking(device, compatibleDesc, plan.nativeBytes, candidate.native);
+    if (FAILED(hr)) return hr;
+    Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
+    hr = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY, IID_PPV_ARGS(allocator.GetAddressOf()));
+    if (FAILED(hr)) return hr;
+    hr = device.CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_COPY, allocator.Get(), nullptr,
+        IID_PPV_ARGS(list.GetAddressOf()));
+    if (FAILED(hr)) return hr;
+
+    // Buffers in COMMON promote for each copy and decay when the batch completes.
+    for (const auto& copy : cpuCopies) list->CopyBufferRegion(candidate.native.Get(), copy.destinationOffset,
+        staging.Get(), copy.sourceOffset, copy.bytes);
+    for (const auto& copy : gpuCopies) {
+        list->CopyBufferRegion(candidate.native.Get(), copy.destinationOffset, copy.source, copy.sourceOffset, copy.bytes);
+        candidate.gpuOwned.push_back({copy.destinationOffset, copy.destinationOffset + copy.bytes});
+    }
+    hr = list->Close();
+    if (FAILED(hr)) return hr;
+
+    const auto ownersUnchanged = [&] {
+        for (size_t i = 0u; i < writeEpochs.size(); ++i) {
+            if (tracker.ShardWriteEpoch(static_cast<ID3D12Resource*>(keepAlive[i])) != writeEpochs[i]) return false;
+        }
+        return true;
+    };
+    if (!ownersUnchanged()) return HRESULT_FROM_WIN32(ERROR_RETRY);
+    keepAlive.push_back(allocator.Get());
+    keepAlive.push_back(candidate.native.Get());
+    if (staging) keepAlive.push_back(staging.Get());
+    for (const auto& point : priorUses) {
+        hr = copyQueue.WaitExternalFence(point.fence, point.value);
+        if (FAILED(hr)) return hr;
+    }
+    ID3D12CommandList* const nativeList = list.Get();
+    UINT64 completion = 0ull;
+    hr = copyQueue.Execute(1u, &nativeList, &completion, keepAlive, /*listDevicesPrevalidated=*/false,
+        /*keepAliveAlreadyDeduplicated=*/false, nullptr, nullptr, 0u, {}, leases);
+    if (FAILED(hr)) return hr;
+    hr = copyQueue.Wait(completion);
+    if (FAILED(hr)) return hr;
+    if (!ownersUnchanged()) return HRESULT_FROM_WIN32(ERROR_RETRY);
+    hr = mapped_identity::WithPhysicalLayoutLeases(layouts, [](void*) noexcept -> HRESULT { return S_OK; }, nullptr);
+    if (FAILED(hr)) return hr;
+    out = std::move(candidate);
+    return S_OK;
+} catch (const std::bad_alloc&) {
+    return E_OUTOFMEMORY;
+} catch (const std::length_error&) {
+    return E_OUTOFMEMORY;
 }
 
 } // namespace pc_compat
