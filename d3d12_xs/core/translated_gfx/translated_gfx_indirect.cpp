@@ -1586,6 +1586,10 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
             if (recorded && statistics.heap) {
                 indirectClampScratch->SetMeshStatisticsProbe(statsReadback.Get());
             }
+            if (recorded && sampleMesh) {
+                indirect_mesh_input_capture::RecordTerrainRasterState(
+                    ctx, plan.primarySha256.data(), recordingGeneration, recentOpTotal - 1u);
+            }
             if (recorded && sampleMesh && !preparedSig.hasConstantArgs &&
                 indirect_mesh_input_capture::Requested(plan.primarySha256.data())) {
                 indirect_mesh_input_capture::Record(ctx, recordingGeneration, recentOpTotal - 1u);
