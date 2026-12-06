@@ -527,6 +527,12 @@ BoxPCXS `00a79f3`、ViceBox `620394e`，13 个存档文件均经哈希核对。X
 
 `c1d38f2` 修复已确认 Present 之后的 Pack 提交被当成本帧缺配对的报告错误。旧第 95 帧重验后去掉三条晚提交误报，仍保留 op64 这一条通过验证的完整链，也仍使用两条候选的整帧门槛。CPU、上传和 GPU 三者的逐 DWORD 比较包含原生 copy、绑定与 fence 验证。 [重验报告](../../../vicebox/runner/build/p0-terrain-closure/capture-verify-f0095-scope-corrected.json) · [验收代码](../../tools/verify_scene_capture.ts)
 
+### 12-06 PackInstances CPU、上传和 GPU 原始字节复测
+
+`p0-pack-source-native` 确认了第 84、91、95 帧的 PresentX 9415、9422、9426。运行持续到标题 192.911 秒时触发系统提交守护，最后场景 Present 计数为 149，资源 OOM 和三类 Skip 为零。原始采集约 479 MiB。按实际 binding token 1 与原生偏移 `[0x5b00000,0x6e00000)` 开启上传采集，并提前 20 帧采样。三帧汇总有 2,028 个 CPU/GPU 可比较字和 2,017 个具有归档顺序证明的上传/GPU 可比较字。 [守护记录](../../../vicebox/runner/build/p0-pack-source-native/host-resource-stop.json) · [逐帧正式验收](../../../vicebox/runner/build/p0-pack-source-native/capture-verification.json)
+
+第 84 帧档案中的场景 80 录制 `0x822d9157c0/91/op5` 在 PresentX 9411 收集原生 R32_UINT slot0，完整地址为 `0x80a6404c60+[0x5b9ad00,0x5b9b4a0)`，title VA `0x306bad00`。该 Pack 于 PresentX 9412、token 18820、Compute fence 250 提交。GPU 实读的 488 个字全部与刷新前 CPU 采样不同，476 个字与有序的已采上传副本相同。lane 0 在 CPU 文件为 `0x40000000`，GPU 为 `0`。归档里仅两条覆盖 slot0 的 UMA copy（序号 945194、982297），都早于 Pack 录制。随后七条同页上传从 `0x5b9b4b0` 开始，距 slot0 末尾 16 字节，包含该 Pack 录制后、提交前的一次上传。仍需确认本次布置下 slot0 区间被排除的条件。另一个录制的 11 个字也全异于 CPU，缺少已验证覆盖的上传副本。第 91、95 帧其余可比较样本全部一致。整帧绘制链仍未验收，CPU 与 GPU 的输入差异还未关联到缺失墙地的对象。 [第 84 帧 CPU 与 GPU 记录](../../../vicebox/runner/build/p0-pack-source-native/capture/capture_f0084.txt#L537) · [第 84 帧逐字比较](../../../vicebox/runner/build/p0-pack-source-native/capture-verify-f0084.json) · [第 95 帧逐字比较](../../../vicebox/runner/build/p0-pack-source-native/capture-verify-f0095.json)
+
 ## 旧报告整理
 
 - 两份启动 A/B 的 PSO 副本与保留种子逐文件 SHA-256 一致，共移除 1,042,257,716 字节。两轮的输入哈希、时序和缓存验证日志均已保存。 [逐文件核对](../../cache/p0-scene-20261206/startup-duplicate-libraries.json)

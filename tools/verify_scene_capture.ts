@@ -474,7 +474,7 @@ function checkArchive(directory: string, prefix: string, events: Event[], frame:
       // The version-3 archive uses absolute sequence numbers in a sparse ring.
       // A slot is committed only when its sequence matches the requested row.
       const data = readFileSync(path);
-      const kinds = new Set([50, 51, 52, 53, 58, 68, 71]);
+      const kinds = new Set([50, 51, 52, 53, 58, 66, 68, 71]);
       let presentTailSeen = false;
       for (let seq = first; seq <= tail; seq++) {
         const offset = 32 + 80 * Number((seq - 1n) % capacity);
