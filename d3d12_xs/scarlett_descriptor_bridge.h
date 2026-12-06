@@ -338,6 +338,7 @@ private:
     struct BufferViewProjection {
         UINT64 titleVa;
         UINT64 token;
+        UINT64 counterToken;
         bool operator==(const BufferViewProjection&) const noexcept = default;
     };
 
@@ -568,8 +569,14 @@ public:
         UINT64 umaFallbackBufTitleVa = 0ull;
         UINT64 knownTitleVa = 0ull;
         UINT64 projectionToken = 0ull;
+        UINT64 counterProjectionToken = 0ull;
         CpuMirrorToken resolvedMirrorToken{};
         UavShadowEntry uavShadow{};
+
+        BufferViewProjection Projection() const noexcept
+        {
+            return {knownTitleVa, projectionToken, counterProjectionToken};
+        }
     };
 
     HRESULT WriteDecodedBufferView(
@@ -3588,6 +3595,7 @@ private:
     void AddNativeViewIndexEntryLocked(const ID3D12Resource* res, Heap* heap, UINT slot) const;
 
     void RemoveNativeViewIndexEntryLocked(const ID3D12Resource* res, Heap* heap, UINT slot) const noexcept;
+    void AddNativeViewProjectionLocked(UINT64 token, Heap* heap, UINT slot) const;
     void RemoveNativeViewProjectionLocked(UINT64 token, Heap* heap, UINT slot) const noexcept;
 
     void IndexNativeViewLocked(Heap* heap, UINT slot, const NativeView& view) const;
@@ -3697,7 +3705,8 @@ private:
                               const UavShadowEntry* uavShadow = nullptr,
                               bool referencedByPendingRaw = false,
                               UINT64 initialTitleVa = 0ull,
-                              UINT64 projectionToken = 0ull) const noexcept;
+                              UINT64 projectionToken = 0ull,
+                              UINT64 counterProjectionToken = 0ull) const noexcept;
 
     bool InternLazySrvMirrorToken(const std::shared_ptr<ScarlettResourceLazyHandle>& lazyHandle,
                                   const D3D12_SHADER_RESOURCE_VIEW_DESC* rawDesc,

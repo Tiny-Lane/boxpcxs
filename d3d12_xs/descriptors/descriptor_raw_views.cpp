@@ -583,6 +583,7 @@ HRESULT ScarlettDescriptorBridge::PrepareProjectedUav(const ScarlettResource* pr
             counter.remainingBytes < sizeof(UINT) ||
             counter.nativeOffset % D3D12_UAV_COUNTER_PLACEMENT_ALIGNMENT != 0ull) return E_INVALIDARG;
         desc.Buffer.CounterOffsetInBytes = counter.nativeOffset;
+        result.counterProjectionToken = counterWindow.token;
     } else {
         const D3D12_UNORDERED_ACCESS_VIEW_DESC* effective = &desc;
         if (!PrepareRawBufferView(native, effective, desc, result.uavShadow)) return E_OUTOFMEMORY;

@@ -12102,7 +12102,8 @@ static int TestProjectedBufferViewPublication(bool pointerViews = false)
     const UINT64 shortTitle = srcTitle + 768u;
     using Registration = pc_compat::ScarlettResourceAddressRegistry::Registration;
     Registration src, dst, srcAlias, shortView;
-    ComPtr<ID3D12Resource> srcPointer, dstPointer, aliasPointer, shortPointer, counterPointer, counterBacking;
+    ComPtr<ID3D12Resource> srcPointer, dstPointer, aliasPointer, shortPointer;
+    ComPtr<ID3D12Resource> counterPointer, counterAliasPointer, counterBacking;
     const auto wrap = [&](ID3D12Resource* native, UINT64 title, UINT64 width, UINT64 origin,
                           ComPtr<ID3D12Resource>& out) {
         auto logicalDesc = native->GetDesc();
@@ -12134,6 +12135,7 @@ static int TestProjectedBufferViewPublication(bool pointerViews = false)
             !wrap(backing.Get(), srcTitle, kLogicalBytes, 32u, srcPointer) ||
             !wrap(backing.Get(), shortTitle, 8u, 0u, shortPointer) ||
             !wrap(counterBacking.Get(), shortTitle + 256u, sizeof(UINT), 4096u, counterPointer) ||
+            !wrap(counterBacking.Get(), shortTitle + 512u, sizeof(UINT), 4096u, counterAliasPointer) ||
             !makeLazy(dstTitle, deferredDst, dstPointer) || !makeLazy(srcAliasTitle, deferredAlias, aliasPointer)) return 2;
     } else {
         src = writer.resourceRegistry->RegisterProjectedBuffer(srcTitle, kLogicalBytes, backing.Get(), 32u);
@@ -12505,6 +12507,79 @@ static int TestProjectedBufferViewPublication(bool pointerViews = false)
             return 1;
         }
         std::puts("PASS: retirement invalidates the projected SRV, CPU staging copies, and mirror token while the sibling reads correctly");
+
+        // The two UAVs have identical hardware descriptors, including the
+        // counter offset. Their counters belong to different title registrations.
+        constexpr UINT retiredCounterSlot = 5u, survivingCounterSlot = 6u, lazyCounterSlot = 7u;
+        const auto directSlot = [heapTitleBase, increment](UINT slot) noexcept {
+            return D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(heapTitleBase + UINT64{slot} * increment)};
+        };
+        D3D12_UNORDERED_ACCESS_VIEW_DESC counterView{};
+        counterView.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        counterView.Buffer = {0u, 4u, sizeof(UINT), 0ull, D3D12_BUFFER_UAV_FLAG_NONE};
+        ComPtr<ID3D12Resource> lazyCounterData;
+        if (!makeLazy(shortTitle + 768u, deferredDst, lazyCounterData) ||
+            FAILED(bridge.CreateUnorderedAccessView(dstPointer.Get(), counterPointer.Get(),
+                &counterView, directSlot(retiredCounterSlot))) ||
+            FAILED(bridge.CreateUnorderedAccessView(dstPointer.Get(), counterAliasPointer.Get(),
+                &counterView, directSlot(survivingCounterSlot))) ||
+            FAILED(bridge.CreateUnorderedAccessView(lazyCounterData.Get(), counterPointer.Get(),
+                &counterView, directSlot(lazyCounterSlot))) || !ScarlettResource::Unwrap(lazyCounterData.Get()) ||
+            FAILED(bridge.ResolveGpu(directSlot(lazyCounterSlot).ptr, 1u, resolved, nullptr, true))) return 2;
+        const auto retiredCounter = tokens[retiredCounterSlot];
+        const auto survivingCounter = tokens[survivingCounterSlot];
+        const auto lazyCounter = tokens[lazyCounterSlot];
+        counterPointer.Reset();
+        D3D12_UNORDERED_ACCESS_VIEW_DESC actualCounter{};
+        ComPtr<ID3D12Resource> counterViewResource;
+        if (bridge.ResolveGpu(directSlot(retiredCounterSlot).ptr, 1u, resolved, nullptr, true) != E_NOTIMPL ||
+            bridge.ResolveGpu(directSlot(lazyCounterSlot).ptr, 1u, resolved, nullptr, true) != E_NOTIMPL ||
+            bridge.InspectCpuMirrorUav(retiredCounter, actualCounter, counterViewResource) != Bridge::UavMirrorInspection::Unresolved ||
+            bridge.InspectCpuMirrorUav(lazyCounter, actualCounter, counterViewResource) != Bridge::UavMirrorInspection::Unresolved ||
+            FAILED(bridge.ResolveGpu(directSlot(survivingCounterSlot).ptr, 1u, resolved, nullptr, true)) ||
+            bridge.InspectCpuMirrorUav(survivingCounter, actualCounter, counterViewResource) != Bridge::UavMirrorInspection::Resource ||
+            actualCounter.Buffer.CounterOffsetInBytes != 4096ull) {
+            std::puts("FAIL: projected counter retirement did not isolate the counter registration");
+            return 1;
+        }
+
+        static constexpr char counterSource[] =
+            "RWStructuredBuffer<uint> output : register(u0);\n"
+            "[numthreads(1,1,1)] void main() { output[output.IncrementCounter()] = 0xc001c0d3u; }\n";
+        ComPtr<ID3D12RootSignature> counterRoot;
+        ComPtr<ID3D12PipelineState> counterPso;
+        if (!makePipeline(counterSource, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1u, counterRoot, counterPso) ||
+            FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(), counterPso.Get()))) return 2;
+        const D3D12_RANGE counterWord{0u, sizeof(UINT)};
+        if (FAILED(upload->Map(0u, &noRead, &mapped)) || !mapped) return 2;
+        *static_cast<UINT*>(mapped) = 0u;
+        upload->Unmap(0u, &counterWord);
+        transition(counterBacking.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        list->CopyBufferRegion(counterBacking.Get(), 4096u, upload.Get(), 0u, sizeof(UINT));
+        transition(counterBacking.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        transition(backing.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        list->SetDescriptorHeaps(1u, heaps);
+        list->SetComputeRootSignature(counterRoot.Get());
+        list->SetComputeRootDescriptorTable(0u, resolved);
+        list->Dispatch(1u, 1u, 1u);
+        transition(counterBacking.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        transition(backing.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        list->CopyBufferRegion(readback.Get(), 0u, counterBacking.Get(), 4096u, sizeof(UINT));
+        list->CopyBufferRegion(readback.Get(), sizeof(UINT), backing.Get(), 64u, sizeof(UINT));
+        if (FAILED(list->Close())) return 2;
+        queue->ExecuteCommandLists(1u, lists);
+        if (FAILED(queue->Signal(fence.Get(), 3ull)) || FAILED(fence->SetEventOnCompletion(3ull, aliasDone.get())) ||
+            WaitForSingleObject(aliasDone.get(), 5000u) != WAIT_OBJECT_0 || FAILED(device->GetDeviceRemovedReason())) return 1;
+        const std::array<uint32_t, 2u> expectedCounter{1u, 0xc001c0d3u};
+        const D3D12_RANGE counterRead{0u, sizeof(expectedCounter)};
+        if (FAILED(readback->Map(0u, &counterRead, &mapped)) || !mapped) return 2;
+        const bool counterMatch = std::memcmp(mapped, expectedCounter.data(), sizeof(expectedCounter)) == 0;
+        readback->Unmap(0u, &noRead);
+        if (!counterMatch) {
+            std::puts("FAIL: surviving counter increments at the wrong native byte offset");
+            return 1;
+        }
+        std::puts("PASS: retiring a projected UAV counter clears eager and lazy views, and the sibling counter still increments on GPU");
     }
     std::printf("PASS: projected %s views preserve native byte ranges and distinct title addresses\n",
         pointerViews ? "resource pointer" : "address descriptor");

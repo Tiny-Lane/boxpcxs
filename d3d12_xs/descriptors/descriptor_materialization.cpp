@@ -632,7 +632,7 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
                                             srcRes, startBytes, spanBytes, false, shadowRes) && shadowRes) {
                                         matRes.uavShadow = BuildBufferRangeShadowEntry(
                                             shadowRes, srcRes, startBytes, spanBytes, true,
-                                            {matRes.knownTitleVa, matRes.projectionToken});
+                                            matRes.Projection());
                                         d3d12_internal::translated_gfx_detail::NoteDirectBindlessShadowHeapMaterialized();
                                         matRes.resource = std::move(shadowRes);
                                         matRes.resourceIsNativeUnwrapped = true;
@@ -875,10 +875,10 @@ void ScarlettDescriptorBridge::CommitPendingResultToNativeSlot(Heap& heap, UINT 
                 GpuWrittenResourceTracker::Instance().MarkUavWritten(natRes, uavPtr);
             }
             const UINT stride = res.encodedStride ? res.encodedStride : ViewStride(uavPtr);
-            SetRawTwinShadowProjection(rawTwinShadow, slotShadow, {res.knownTitleVa, res.projectionToken});
+            SetRawTwinShadowProjection(rawTwinShadow, slotShadow, res.Projection());
             displacedView = InstallResolvedSlotViewLocked(
                 heap, slot, natRes, natCounter, true, nullptr, uavPtr, {}, 0ull, 0u, 0ull, &slotShadow,
-                {res.knownTitleVa, res.projectionToken});
+                res.Projection());
             heap.SetEncodedStride(slot, stride);
             UpdateSlotShadowLocked(heap, slot, std::move(slotShadow), std::move(rawTwinShadow));
             heap.initialized_[slot].store(Heap::kSlotStateNative, std::memory_order_release);
@@ -904,10 +904,10 @@ void ScarlettDescriptorBridge::CommitPendingResultToNativeSlot(Heap& heap, UINT 
                     nullptr, &rawTwinShadow);
             }
             const UINT stride = res.encodedStride ? res.encodedStride : ViewStride(srvPtr);
-            SetRawTwinShadowProjection(rawTwinShadow, slotShadow, {res.knownTitleVa, res.projectionToken});
+            SetRawTwinShadowProjection(rawTwinShadow, slotShadow, res.Projection());
             displacedView = InstallResolvedSlotViewLocked(
                 heap, slot, natRes, nullptr, false, srvPtr, nullptr, {}, 0ull, 0u, 0ull, &slotShadow,
-                {res.knownTitleVa, res.projectionToken});
+                res.Projection());
             heap.SetEncodedStride(slot, stride);
             UpdateSlotShadowLocked(heap, slot, std::move(slotShadow), std::move(rawTwinShadow));
             heap.initialized_[slot].store(Heap::kSlotStateNative, std::memory_order_release);
@@ -1329,7 +1329,7 @@ void ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, U
             const HRESULT projectionHr = PrepareProjectedSrv(sr.Get(), nativeRes, rawDesc, projectedView);
             if (FAILED(projectionHr)) continue;
             const bool projected = projectionHr == S_OK;
-            const BufferViewProjection projection{projectedView.knownTitleVa, projectedView.projectionToken};
+            const auto projection = projectedView.Projection();
             D3D12_SHADER_RESOURCE_VIEW_DESC reconciled{};
             ScarlettViewReconcileResult srvDiag{};
             const D3D12_SHADER_RESOURCE_VIEW_DESC* effDesc = projected ? &projectedView.srvDesc :
@@ -1470,7 +1470,7 @@ void ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, U
             sr.Get(), nativeRes, counterSr.Get(), counterNative, rawDesc, projectedView);
         if (FAILED(projectionHr)) continue;
         const bool projected = projectionHr == S_OK;
-        const BufferViewProjection projection{projectedView.knownTitleVa, projectedView.projectionToken};
+        const auto projection = projectedView.Projection();
         if (projected) counterNative = projectedView.counter.Get();
         const D3D12_RESOURCE_DESC resDesc = nativeRes->GetDesc();
         const bool deferRawBufferAlignment =
@@ -1521,7 +1521,7 @@ void ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, U
                 const bool hasTok = InternUavMirrorToken(
                     boundRes, counterNative, finalDesc, encodedStride, mirrorTok,
                     unalignedShadowEntry.shadowResource ? &unalignedShadowEntry : nullptr,
-                    false, projection.titleVa, projection.token);
+                    false, projection.titleVa, projection.token, projection.counterToken);
                 if (!Publish(span, hasTok ? &mirrorTok : nullptr, !hasTok)) {
                     continue;
                 }
@@ -2167,8 +2167,7 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
             PrepareProjectedSrv(sr.Get(), nativeRes, lazySrvInputDesc, projectedView);
         if (FAILED(projectionHr)) return false;
         const bool projected = projectionHr == S_OK;
-        const BufferViewProjection projection = projected
-            ? BufferViewProjection{projectedView.knownTitleVa, projectedView.projectionToken} : rec->projection;
+        const BufferViewProjection projection = projected ? projectedView.Projection() : rec->projection;
         D3D12_SHADER_RESOURCE_VIEW_DESC reconciled{};
         ScarlettViewReconcileResult srvDiag{};
         const D3D12_SHADER_RESOURCE_VIEW_DESC* effDesc = projected ? &projectedView.srvDesc :
@@ -2424,8 +2423,7 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
             sr.Get(), nativeRes, counterSr.Get(), counterNative, rawDesc, projectedView);
         if (FAILED(projectionHr)) return false;
         const bool projected = projectionHr == S_OK;
-        const BufferViewProjection projection = projected
-            ? BufferViewProjection{projectedView.knownTitleVa, projectedView.projectionToken} : rec->projection;
+        const BufferViewProjection projection = projected ? projectedView.Projection() : rec->projection;
         if (projected) counterNative = projectedView.counter.Get();
         const D3D12_RESOURCE_DESC resDesc = nativeRes->GetDesc();
         const bool deferRawBufferAlignment =

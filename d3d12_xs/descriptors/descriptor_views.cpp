@@ -1568,7 +1568,8 @@ bool ScarlettDescriptorBridge::PurgeNativeViewResource(
                         continue;
                     }
                     const NativeView& view = *viewIt->second;
-                    const bool matches = projectionToken ? view.projection.token == projectionToken :
+                    const bool matches = projectionToken
+                        ? view.projection.token == projectionToken || view.projection.counterToken == projectionToken :
                         view.resource.Get() == key || view.counter.Get() == key || view.viewAddressSource.Get() == key;
                     if (!matches) {
                         removeIndexEntry(heapPtr, slot);

@@ -2109,7 +2109,7 @@ HRESULT ScarlettDescriptorBridge::WriteTrackedViewImpl(const Span& span,
         auto* shadowPtr = unalignedShadowEntry.shadowResource ? &unalignedShadowEntry : nullptr;
         if constexpr (unordered) {
             hasMirrorToken = InternUavMirrorToken(resource, counter, desc, encodedStride, mirrorToken, shadowPtr,
-                false, projection.titleVa, projection.token);
+                false, projection.titleVa, projection.token, projection.counterToken);
         } else {
             hasMirrorToken = InternSrvMirrorToken(resource, desc, encodedStride, mirrorToken, shadowPtr,
                 false, 0ull, projection.titleVa, projection.token);
@@ -2360,7 +2360,7 @@ HRESULT ScarlettDescriptorBridge::WriteDecodedBufferView(
         return S_OK;
     }
     if (!CanMirror(span)) return E_ACCESSDENIED;
-    const BufferViewProjection projection{result.knownTitleVa, result.projectionToken};
+    const auto projection = result.Projection();
     if (result.isUav) {
         return WriteTrackedViewImpl(span, result.resource.Get(), result.counter.Get(), &result.uavDesc,
             result.uavShadow, result.encodedStride, projection);

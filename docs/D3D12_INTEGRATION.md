@@ -272,8 +272,10 @@ Targeted coverage in `d3d12_xs_binding_uma_coherency_test.exe` includes `--root-
   Projected SRV and UAV ranges use their registration token as an additional
   reverse-index key. Removing one projection invalidates its published and
   staging views and CPU mirror records. Other registrations can keep using
-  their views of the same native backing. A separately projected UAV counter
-  still needs its own token recorded along the descriptor publication paths.
+  their views of the same native backing. For a UAV with a projected counter,
+  the counter's registration enters both the mirror deduplication key and the
+  native and mirror reverse indices. The counter offset is resolved against
+  its own native projection window before publication. [D3D12 counter requirements](https://learn.microsoft.com/windows/win32/api/d3d12/nf-d3d12-id3d12device-createunorderedaccessview)
   Native view removal updates the view map, reverse index, and counters together,
   even when a quick key has already been cleared.
   Direct CBV generation retirement snapshots the tracked queue fences before flipping generations; failure to track a submitted fence
