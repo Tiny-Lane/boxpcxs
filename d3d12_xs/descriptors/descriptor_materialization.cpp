@@ -1592,49 +1592,18 @@ void ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, U
                               shadowStorage, shadowUavDesc, encodedStride, false, reinterpretedHalf)) {
             continue;
         }
+        UavShadowEntry shadowEntry = BuildUavShadowEntry(
+            std::move(shadowResource), nativeRes, resDesc,
+            cand.uav.hasRawDesc ? &cand.uav.rawDesc : effDesc, shadowUavDesc);
+        std::shared_ptr<const NativeView> displacedView;
         std::lock_guard viewLock(heap.ViewStripe(cand.slot).mutex);
         std::unique_lock heapLock(heap.heapMutex_);
         const auto it = heap.lazyUavSlots_.find(cand.slot);
         if (it == heap.lazyUavSlots_.end() || !it->second.Matches(cand.uav)) {
             continue;
         }
-        const D3D12_CPU_DESCRIPTOR_HANDLE nativeSlot = heap.CpuAt(cand.slot);
-        (void)ResetNativeViewLocked(heap, cand.slot);
-        device_->CreateUnorderedAccessView(shadowResource.Get(), effectiveCounter, shadowUavDesc, nativeSlot);
-        UavShadowEntry rawTwinShadow{};
-        if (heap.HasRawTwinStaging()) {
-            WriteRawTwinUavToHandles(
-                heap, shadowResource.Get(), shadowUavDesc, heap.RawTwinStagingCpuAt(cand.slot), {},
-                nullptr, &rawTwinShadow);
-        }
-        UavShadowEntry shadowEntry = BuildUavShadowEntry(
-            std::move(shadowResource), nativeRes, resDesc,
-            cand.uav.hasRawDesc ? &cand.uav.rawDesc : effDesc, shadowUavDesc);
-        if (cpuCopyMirrorEnabled_.load(std::memory_order_acquire) && heap.mirrorXboxCpu_) {
-            CpuMirrorToken mirrorTok{};
-            const bool hasTok = InternUavMirrorToken(
-                shadowEntry.shadowResource.Get(), effectiveCounter, shadowUavDesc, encodedStride, mirrorTok, &shadowEntry);
-            if (!Publish(span, hasTok ? &mirrorTok : nullptr, !hasTok)) {
-                continue;
-            }
-        } else {
-            if (!Publish(span)) {
-                continue;
-            }
-        }
-        heap.SetEncodedStride(cand.slot, encodedStride);
-        try {
-            heap.SetUavShadowLocked(cand.slot, std::move(shadowEntry));
-            if (rawTwinShadow.shadowResource) {
-                heap.SetRawTwinShadowLocked(cand.slot, std::move(rawTwinShadow));
-            }
-        } catch (const std::bad_alloc&) {
-        }
-        heap.lazyUavSlots_.erase(it);
-        heap.lazyUavCount_.store(
-            static_cast<uint32_t>(heap.lazyUavSlots_.size()), std::memory_order_release);
-        heap.SetMetaBit(cand.slot);
-        heap.InvalidateWriteMemo(cand.slot);
+        (void)PublishShadowUavSlotLocked(
+            span, std::move(shadowEntry), effectiveCounter, shadowUavDesc, encodedStride, /*retryLazy=*/true, displacedView);
     }
 }
 

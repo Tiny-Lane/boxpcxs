@@ -12565,6 +12565,217 @@ static int TestMirroredEagerStridePublication()
     return 0;
 }
 
+static int TestShadowUavSlotPublication()
+{
+    using Bridge = pc_compat::ScarlettDescriptorBridge;
+    using Microsoft::WRL::ComPtr;
+    using pc_compat::translated_detail::CreateDefaultBuffer;
+    using pc_compat::translated_detail::MakeTransitionBarrier;
+
+    constexpr UINT kStride = 12u;
+    constexpr UINT64 kCounterOffset = D3D12_UAV_COUNTER_PLACEMENT_ALIGNMENT;
+    constexpr UINT kMainWrite = 0x8b33f72du;
+    constexpr UINT kRawWrite = 0x654b234du;
+    ComPtr<ID3D12Device> device;
+    std::array<ComPtr<ID3D12Resource>, 2u> sources, counters;
+    if (!CreateOracleD3D12Device(device)) return 2;
+    for (size_t slot = 0u; slot < sources.size(); ++slot) {
+        if (FAILED(CreateDefaultBuffer(device.Get(), 64u, false, sources[slot])) ||
+            FAILED(CreateDefaultBuffer(device.Get(), kCounterOffset + sizeof(UINT), true, counters[slot]))) return 2;
+    }
+
+    const auto sourceDesc = sources[1]->GetDesc();
+    ScarlettResourceLazySpec spec{};
+    spec.ctx = sources[1].Get();
+    spec.desktopDevice = device.Get();
+    spec.nativeDesc = sourceDesc;
+    spec.estBytes = sourceDesc.Width;
+    spec.initialState = D3D12_RESOURCE_STATE_COMMON;
+    spec.plannedHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    spec.fn = +[](void* ctx, ScarlettResource&, ScarlettResourceMaterialization& result) noexcept -> HRESULT {
+        result.native = static_cast<ID3D12Resource*>(ctx);
+        return S_OK;
+    };
+    ComPtr<ID3D12Resource> lazy;
+    if (FAILED(ScarlettResource::CreateLazy(
+            spec, 0x22000000ull, sourceDesc.Width, true, &sourceDesc, nullptr, lazy.GetAddressOf()))) return 2;
+    auto* proxy = ScarlettResource::TryFromResource(lazy.Get());
+    if (!proxy || proxy->IsMaterialized()) return 2;
+
+    const UINT increment = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    std::array<Bridge::CpuMirrorToken, 128u> titleSlots{};
+    const UINT64 titleBase = reinterpret_cast<UINT64>(titleSlots.data());
+    Bridge bridge(device.Get());
+    // Exercise the persistent native records with no CPU token lookup.
+    bridge.SetCpuCopyMirrorEnabled(false);
+    bridge.SetTranslatedHeapLayout(63u, 64u);
+    Bridge::HeapOptions options{};
+    options.xboxCpu = {titleBase, increment};
+    options.xboxGpu = {titleBase, increment};
+    std::unique_ptr<Bridge::Heap> heap;
+    const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, static_cast<UINT>(titleSlots.size()),
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+    if (FAILED(bridge.CreateHeap(heapDesc, options, heap)) || !heap || !heap->HasRawTwinSlot(1u)) return 2;
+
+    // A structured view with a counter stays structured. Its 12-byte start
+    // makes the RAW twin use a different, offset-zero native resource.
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+    uav.Format = DXGI_FORMAT_UNKNOWN;
+    uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    uav.Buffer = {1ull, 2u, kStride, kCounterOffset, D3D12_BUFFER_UAV_FLAG_NONE};
+    if (FAILED(bridge.CreateUnorderedAccessView(
+            sources[0].Get(), counters[0].Get(), &uav, {static_cast<SIZE_T>(titleBase)})) ||
+        FAILED(bridge.RecordLazyUnorderedAccessView(
+            proxy, counters[1].Get(), &uav, {static_cast<SIZE_T>(titleBase + increment)})) ||
+        proxy->IsMaterialized() || proxy->EnsureNative() != sources[1].Get()) {
+        std::puts("FAIL: shadow UAV eager publication or lazy setup");
+        return 1;
+    }
+    // Materialize through the native staging path before resolving the live heap.
+    D3D12_CPU_DESCRIPTOR_HANDLE staging{};
+    if (FAILED(bridge.ResolveCpu(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            static_cast<SIZE_T>(titleBase + increment), 1u, staging)) || !staging.ptr) return 1;
+    std::array<D3D12_GPU_DESCRIPTOR_HANDLE, 2u> gpu{};
+    std::array<std::vector<Bridge::UavShadowEntry>, 2u> shadows;
+    for (UINT slot = 0u; slot < gpu.size(); ++slot) {
+        if (FAILED(bridge.ResolveGpu(titleBase + UINT64{slot} * increment, 1u, gpu[slot], nullptr, true)) ||
+            bridge.CollectUavShadowsForGpuRange(gpu[slot], 1u, shadows[slot]) != 2u) {
+            std::printf("FAIL: shadow UAV slot %u did not publish both backings\n", slot);
+            return 1;
+        }
+        const auto& main = shadows[slot][0];
+        const auto& raw = shadows[slot][1];
+        if (main.sourceNativeResource.Get() != sources[slot].Get() || main.rawTwin || !raw.rawTwin ||
+            raw.sourceNativeResource.Get() != main.shadowResource.Get() ||
+            raw.shadowResource.Get() == main.shadowResource.Get() || raw.srcByteOffset != kStride) {
+            std::printf("FAIL: shadow UAV slot %u bound the wrong RAW shadow source\n", slot);
+            return 1;
+        }
+    }
+
+    static constexpr char shader[] =
+        "RWStructuredBuffer<uint3> values : register(u0);\n"
+        "RWByteAddressBuffer raw : register(u1);\n"
+        "[numthreads(1,1,1)] void main() {\n"
+        "    values[values.IncrementCounter()] = uint3(0x8b33f72d, 0, 0);\n"
+        "    raw.Store(4, 0x654b234d);\n"
+        "}\n";
+    const D3D12_DESCRIPTOR_RANGE ranges[]{
+        {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1u, 0u, 0u, 0u},
+        {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1u, 1u, 0u, heap->RawViewsBase()},
+    };
+    D3D12_ROOT_PARAMETER param{};
+    param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    param.DescriptorTable = {static_cast<UINT>(std::size(ranges)), ranges};
+    const D3D12_ROOT_SIGNATURE_DESC rootDesc{1u, &param, 0u, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    ComPtr<ID3D12RootSignature> root;
+    std::vector<uint8_t> bytecode;
+    if (!CompileOracleCs50(shader, bytecode) || !SerializeOracleRootSignature(device.Get(), rootDesc, root)) return 2;
+
+    D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc{};
+    psoDesc.pRootSignature = root.Get();
+    psoDesc.CS = {bytecode.data(), bytecode.size()};
+    const D3D12_COMMAND_QUEUE_DESC queueDesc{};
+    ComPtr<ID3D12PipelineState> pso;
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12Fence> fence;
+    if (FAILED(device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&pso))) ||
+        FAILED(device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&queue))) ||
+        FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) ||
+        FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), pso.Get(),
+            IID_PPV_ARGS(&list))) || FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) {
+        return 2;
+    }
+
+    const std::array<UINT, 6u> expected{1u, kMainWrite, kRawWrite, 1u, kMainWrite, kRawWrite};
+    const auto makeTransfer = [&](D3D12_HEAP_TYPE heapType, D3D12_RESOURCE_STATES state,
+                                  UINT64 width, ComPtr<ID3D12Resource>& out) {
+        D3D12_HEAP_PROPERTIES props{};
+        props.Type = heapType;
+        props.CreationNodeMask = props.VisibleNodeMask = 1u;
+        auto desc = sourceDesc;
+        desc.Width = width;
+        return device->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr, IID_PPV_ARGS(&out));
+    };
+    ComPtr<ID3D12Resource> upload, readback;
+    if (FAILED(makeTransfer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, sizeof(UINT), upload)) ||
+        FAILED(makeTransfer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, sizeof(expected), readback))) return 2;
+    const D3D12_RANGE emptyRange{}, uintRange{0u, sizeof(UINT)}, resultRange{0u, sizeof(expected)};
+    void* mapped = nullptr;
+    if (FAILED(upload->Map(0u, &emptyRange, &mapped)) || !mapped) return 2;
+    *static_cast<UINT*>(mapped) = 0u;
+    upload->Unmap(0u, &uintRange);
+
+    ID3D12DescriptorHeap* const heaps[]{heap->NativeVisibleHeap()};
+    list->SetDescriptorHeaps(1u, heaps);
+    list->SetComputeRootSignature(root.Get());
+    for (UINT slot = 0u; slot < gpu.size(); ++slot) {
+        auto* const counter = counters[slot].Get();
+        auto* const main = shadows[slot][0].shadowResource.Get();
+        auto* const raw = shadows[slot][1].shadowResource.Get();
+        auto barrier = MakeTransitionBarrier(counter, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        list->ResourceBarrier(1u, &barrier);
+        list->CopyBufferRegion(counter, kCounterOffset, upload.Get(), 0u, sizeof(UINT));
+        const D3D12_RESOURCE_BARRIER toUav[]{
+            MakeTransitionBarrier(counter, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            MakeTransitionBarrier(main, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            MakeTransitionBarrier(raw, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        };
+        list->ResourceBarrier(static_cast<UINT>(std::size(toUav)), toUav);
+        list->SetComputeRootDescriptorTable(0u, gpu[slot]);
+        list->Dispatch(1u, 1u, 1u);
+        const std::array<ID3D12Resource*, 3u> resources{counter, main, raw};
+        constexpr std::array<UINT64, 3u> offsets{kCounterOffset, kStride, sizeof(UINT)};
+        for (UINT i = 0u; i < resources.size(); ++i) {
+            barrier = MakeTransitionBarrier(
+                resources[i], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            list->ResourceBarrier(1u, &barrier);
+            list->CopyBufferRegion(readback.Get(), (slot * resources.size() + i) * sizeof(UINT),
+                                   resources[i], offsets[i], sizeof(UINT));
+        }
+    }
+    if (FAILED(list->Close())) return 2;
+    HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!done) return 2;
+    ID3D12CommandList* const lists[]{list.Get()};
+    queue->ExecuteCommandLists(1u, lists);
+    const bool completed = SUCCEEDED(queue->Signal(fence.Get(), 1ull)) &&
+        SUCCEEDED(fence->SetEventOnCompletion(1ull, done)) && WaitForSingleObject(done, 5000u) == WAIT_OBJECT_0;
+    CloseHandle(done);
+    if (!completed || FAILED(device->GetDeviceRemovedReason())) return 1;
+    if (FAILED(readback->Map(0u, &resultRange, &mapped)) || !mapped) return 2;
+    std::array<UINT, 6u> actual{};
+    std::memcpy(actual.data(), mapped, sizeof(actual));
+    readback->Unmap(0u, &emptyRange);
+    for (size_t word = 0u; word < actual.size(); ++word) {
+        if (actual[word] != expected[word]) {
+            std::printf("FAIL: shadow UAV GPU word %zu got 0x%08x, expected 0x%08x\n",
+                        word, actual[word], expected[word]);
+            return 1;
+        }
+    }
+
+    for (UINT slot = 0u; slot < gpu.size(); ++slot) {
+        bridge.ForgetMirroredResource(counters[slot].Get());
+        D3D12_GPU_DESCRIPTOR_HANDLE resolved{};
+        if (bridge.ResolveGpu(titleBase + UINT64{slot} * increment, 1u, resolved, nullptr, true) != E_NOTIMPL ||
+            bridge.CollectUavShadowsForGpuRange(gpu[slot], 1u, shadows[slot]) != 0u) {
+            std::printf("FAIL: retiring counter did not invalidate shadow UAV slot %u\n", slot);
+            return 1;
+        }
+        if (slot == 0u && (FAILED(bridge.ResolveGpu(titleBase + increment, 1u, resolved, nullptr, true)) ||
+                          resolved.ptr != gpu[1].ptr)) {
+            std::puts("FAIL: retiring the eager UAV counter invalidated the unrelated lazy UAV");
+            return 1;
+        }
+    }
+    std::puts("PASS: eager and lazy shadow UAVs publish independent RAW backing and track native counters");
+    return 0;
+}
+
 static int TestMirroredRawUavTailAliasing()
 {
     using Bridge = pc_compat::ScarlettDescriptorBridge;
@@ -12986,6 +13197,8 @@ int main(int argc, char** argv)
         return TestProjectedComputeReadback(true, true);
     if (argc == 2 && std::strcmp(argv[1], "--raw-uav-tail-alias") == 0)
         return TestMirroredRawUavTailAliasing();
+    if (argc == 2 && std::strcmp(argv[1], "--shadow-uav-publication") == 0)
+        return TestShadowUavSlotPublication();
     if (argc == 2 && std::strcmp(argv[1], "--eager-stride-publication") == 0)
         return TestMirroredEagerStridePublication();
     if (argc == 2 && std::strcmp(argv[1], "--projected-buffer-view") == 0)
@@ -13071,6 +13284,7 @@ int main(int argc, char** argv)
         return 1;
     }
     if (multiAlias != 0) return multiAlias;
+    if (const int shadowUav = TestShadowUavSlotPublication(); shadowUav != 0) return shadowUav;
     if (const int rawUavTail = TestMirroredRawUavTailAliasing(); rawUavTail != 0) return rawUavTail;
     if (const int eagerStride = TestMirroredEagerStridePublication(); eagerStride != 0) return eagerStride;
     if (const int projectedView = TestProjectedBufferViewPublication(); projectedView != 0) return projectedView;

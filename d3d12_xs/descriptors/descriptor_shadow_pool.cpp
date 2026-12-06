@@ -2879,43 +2879,104 @@ HRESULT ScarlettDescriptorBridge::WriteUavWithShadow(D3D12_CPU_DESCRIPTOR_HANDLE
         return S_OK;
     }
     if (!CanMirror(span)) return E_ACCESSDENIED;
-    const D3D12_CPU_DESCRIPTOR_HANDLE nativeSlot = span.heap->CpuAt(span.index);
+    const UINT encodedStride = (encodedStrideOverride != 0u) ? encodedStrideOverride : ViewStride(desc);
+    std::shared_ptr<const NativeView> displacedView;
     std::lock_guard viewLock(span.heap->ViewStripe(span.index).mutex);
     ClearPendingRawSlot(*span.heap, span.index);
-    span.heap->InvalidateWriteMemo(span.index);
-    (void)ResetNativeViewLocked(*span.heap, span.index);
-    const UINT encodedStride = (encodedStrideOverride != 0u) ? encodedStrideOverride : ViewStride(desc);
-    span.heap->SetEncodedStride(span.index, encodedStride);
-    device_->CreateUnorderedAccessView(shadowEntry.shadowResource.Get(), counter, desc, nativeSlot);
-    UavShadowEntry rawTwinShadow{};
-    if (span.heap->HasRawTwinStaging()) {
-        WriteRawTwinUavToHandles(*span.heap, shadowEntry.shadowResource.Get(), desc,
-                                 span.heap->RawTwinStagingCpuAt(span.index), {}, nullptr, &rawTwinShadow);
+    std::unique_lock heapLock(span.heap->heapMutex_);
+    return PublishShadowUavSlotLocked(
+        span, std::move(shadowEntry), counter, desc, encodedStride, /*retryLazy=*/false, displacedView);
+}
+
+HRESULT ScarlettDescriptorBridge::PublishShadowUavSlotLocked(
+    const Span& span, UavShadowEntry shadow, ID3D12Resource* counter,
+    const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc, UINT encodedStride,
+    bool retryLazy, std::shared_ptr<const NativeView>& displacedView) const noexcept
+{
+    if (!shadow.shadowResource) return E_INVALIDARG;
+    auto& heap = *span.heap;
+    const UINT slot = span.index;
+    std::shared_ptr<NativeView> view;
+    try {
+        view = std::make_shared<NativeView>();
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
     }
-    if (cpuCopyMirrorEnabled_.load(std::memory_order_acquire) && span.heap->mirrorXboxCpu_) {
-        CpuMirrorToken mirrorTok{};
-        const bool hasTok = InternUavMirrorToken(
-            shadowEntry.shadowResource.Get(), counter, desc, encodedStride, mirrorTok, &shadowEntry);
-        if (!Publish(span, hasTok ? &mirrorTok : nullptr, !hasTok)) return E_ACCESSDENIED;
-    } else if (!Publish(span)) {
+    view->resource = shadow.shadowResource;
+    view->counter = counter;
+    view->unordered = true;
+    view->projection = shadow.projection;
+    if (desc) view->uav = *desc;
+    SetNativeViewShadowSource(*view, shadow);
+
+    UavShadowEntry rawTwinShadow{};
+    if (heap.HasRawTwinStaging()) {
+        WriteRawTwinUavToHandles(
+            heap, view->resource.Get(), desc, heap.RawTwinStagingCpuAt(slot), {}, nullptr, &rawTwinShadow);
+    }
+
+    const auto clearLazyViews = [&] {
+        if (heap.lazyUavSlots_.erase(slot) != 0u) {
+            heap.lazyUavCount_.store(static_cast<uint32_t>(heap.lazyUavSlots_.size()), std::memory_order_release);
+        }
+        if (heap.lazySrvSlots_.erase(slot) != 0u) {
+            heap.lazySrvCount_.store(static_cast<uint32_t>(heap.lazySrvSlots_.size()), std::memory_order_release);
+        }
+    };
+    const auto invalidate = [&] {
+        // RAW staging may already have been replaced. Leave both banks empty
+        // if we cannot publish a matching set of descriptors and slot records.
+        const auto nullDesc = MakeNullUavDesc(view->resource->GetDesc(), desc);
+        device_->CreateUnorderedAccessView(nullptr, nullptr, &nullDesc, heap.CpuAt(slot));
+        if (slot < heap.DirectVisibleCount()) {
+            device_->CopyDescriptorsSimple(1u, {static_cast<SIZE_T>(heap.cpuRanges_[2].At(slot))},
+                                           heap.CpuAt(slot), heap.type_);
+            CopyNullRawTwinToHandle(heap, heap.RawTwinVisibleCpuAt(slot));
+        }
+        CopyNullRawTwinToHandle(heap, heap.RawTwinStagingCpuAt(slot));
+        (void)ResetNativeViewLocked(heap, slot);
+        if (heap.EraseUavShadowLocked(slot)) heap.SyncUavShadowCountLocked();
+        if (!retryLazy) {
+            clearLazyViews();
+            heap.ClearMetaBit(slot);
+            heap.StoreLastSyncedTokenSig(slot, 0ull);
+        }
+        heap.ClearDirectCbvSlotBound(slot);
+        heap.SetEncodedStride(slot, 0u);
+        heap.InvalidateWriteMemo(slot);
+        heap.initialized_[slot].store(retryLazy ? Heap::kSlotStateLazyPlaceholder : Heap::kSlotStateUninitialized,
+                                     std::memory_order_release);
+    };
+
+    CpuMirrorToken mirrorTok{};
+    const bool useMirror = cpuCopyMirrorEnabled_.load(std::memory_order_acquire) && heap.mirrorXboxCpu_;
+    const bool hasTok = useMirror && InternUavMirrorToken(
+        view->resource.Get(), counter, desc, encodedStride, mirrorTok, &shadow);
+    try {
+        // Keep RAW shadow backing separate from the ordinary UAV and its
+        // counter. Complete all fallible metadata updates before visible copy.
+        heap.SetUavShadowLocked(slot, std::move(shadow));
+        if (rawTwinShadow.shadowResource) {
+            heap.SetRawTwinShadowLocked(slot, std::move(rawTwinShadow));
+        } else if (heap.EraseRawTwinShadowLocked(slot)) {
+            heap.SyncUavShadowCountLocked();
+        }
+        displacedView = StoreNativeViewLocked(heap, slot, view);
+    } catch (const std::bad_alloc&) {
+        invalidate();
+        return E_OUTOFMEMORY;
+    }
+    heap.SetMetaBit(slot);
+    heap.SetEncodedStride(slot, encodedStride);
+    heap.SetDirty(slot, false);
+    heap.slotQuickKeys_[slot].store(1ull, std::memory_order_release);
+    heap.InvalidateWriteMemo(slot);
+    device_->CreateUnorderedAccessView(view->resource.Get(), counter, desc, heap.CpuAt(slot));
+    if (!Publish(span, hasTok ? &mirrorTok : nullptr, useMirror && !hasTok)) {
+        invalidate();
         return E_ACCESSDENIED;
     }
-    {
-        std::unique_lock heapLock(span.heap->heapMutex_);
-        span.heap->SetUavShadowLocked(span.index, std::move(shadowEntry));
-        if (rawTwinShadow.shadowResource) {
-            span.heap->SetRawTwinShadowLocked(span.index, std::move(rawTwinShadow));
-        } else if (span.heap->EraseRawTwinShadowLocked(span.index)) {
-            span.heap->SyncUavShadowCountLocked();
-        }
-        if (!span.heap->lazyUavSlots_.empty() && span.heap->lazyUavSlots_.erase(span.index) != 0u) {
-            span.heap->lazyUavCount_.store(static_cast<uint32_t>(span.heap->lazyUavSlots_.size()), std::memory_order_release);
-        }
-        if (!span.heap->lazySrvSlots_.empty() && span.heap->lazySrvSlots_.erase(span.index) != 0u) {
-            span.heap->lazySrvCount_.store(static_cast<uint32_t>(span.heap->lazySrvSlots_.size()), std::memory_order_release);
-        }
-        span.heap->SetMetaBit(span.index);
-    }
+    clearLazyViews();
     return S_OK;
 }
 

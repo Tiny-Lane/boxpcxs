@@ -2815,6 +2815,11 @@ private:
                                ID3D12Resource* counter, const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
                                UINT encodedStrideOverride = 0u);
 
+    // Caller holds the slot's view stripe and heap mutex until publication finishes.
+    HRESULT PublishShadowUavSlotLocked(const Span& span, UavShadowEntry shadow,
+        ID3D12Resource* counter, const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc, UINT encodedStride,
+        bool retryLazy, std::shared_ptr<const NativeView>& displacedView) const noexcept;
+
     bool IsLooseWritableMirrorDestLocked(SIZE_T destination) const noexcept
     {
         if (destination < 0x10000u || !cpuCopyMirrorEnabled_.load(std::memory_order_acquire)) {
