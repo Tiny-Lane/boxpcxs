@@ -736,6 +736,35 @@ bool ScarlettDescriptorBridge::CpuMirrorRecordStore::ShardHasMatchLocked(const S
     return lazyPtr && !shard.lazyIndex.empty() && shard.lazyIndex.find(lazyPtr) != shard.lazyIndex.end();
 }
 
+void ScarlettDescriptorBridge::CpuMirrorRecordStore::Shard::AddEvictable(uint32_t index) noexcept
+{
+    slots[index].previousEvictable = evictableTail;
+    if (evictableTail == kNoFreeSlot) evictableHead = index;
+    else slots[evictableTail].next = index;
+    evictableTail = index;
+}
+
+void ScarlettDescriptorBridge::CpuMirrorRecordStore::Shard::RemoveEvictable(uint32_t index) noexcept
+{
+    if (!IsEvictable(index)) return;
+    auto& slot = slots[index];
+    const uint32_t previous = slot.previousEvictable;
+    const uint32_t next = slot.next;
+    if (previous == kNoFreeSlot) evictableHead = next;
+    else slots[previous].next = next;
+    if (next == kNoFreeSlot) evictableTail = previous;
+    else slots[next].previousEvictable = previous;
+    slot.previousEvictable = kNoFreeSlot;
+    slot.next = kNoFreeSlot;
+}
+
+void ScarlettDescriptorBridge::CpuMirrorRecordStore::Shard::ReleaseSlot(uint32_t index) noexcept
+{
+    RemoveEvictable(index);
+    slots[index].next = freeHead;
+    freeHead = index;
+}
+
 auto ScarlettDescriptorBridge::CpuMirrorRecordStore::Intern(const MirrorViewKey& key,
                         std::atomic<uint64_t>& evictionEpoch,
                     ID3D12Resource* resource,
@@ -749,7 +778,8 @@ auto ScarlettDescriptorBridge::CpuMirrorRecordStore::Intern(const MirrorViewKey&
                     const UavShadowEntry* uavShadow,
                     bool referencedByPendingRaw,
                     UINT64 umaFallbackBufTitleVa,
-                    UINT64 initialTitleVa) noexcept -> InternResult
+                    UINT64 initialTitleVa,
+                    bool protectFromCapacityEviction) noexcept -> InternResult
 {
     InternResult out{};
     const uint64_t hash = HashMirrorViewKey(key);
@@ -768,10 +798,19 @@ auto ScarlettDescriptorBridge::CpuMirrorRecordStore::Intern(const MirrorViewKey&
             r.cachedTitleVa.store(initialTitleVa, std::memory_order_release);
         }
     };
-    const auto findLive = [&]() noexcept {
+    bool needsPromotion = false;
+    const auto findLive = [&](bool canPromote) noexcept {
         const uint32_t localSlot = FindDedupLocked(shard, key, hash);
         if (localSlot == kNoFreeSlot || localSlot >= shard.slots.size() || !shard.slots[localSlot].record) {
             return false;
+        }
+        if (protectFromCapacityEviction && shard.IsEvictable(localSlot)) {
+            if (!canPromote) {
+                needsPromotion = true;
+                return false;
+            }
+            // A pending decode can intern the same view before the title gets a token for it.
+            shard.RemoveEvictable(localSlot);
         }
         const auto& existing = shard.slots[localSlot].record;
         applyPendingMeta(*existing);
@@ -783,7 +822,11 @@ auto ScarlettDescriptorBridge::CpuMirrorRecordStore::Intern(const MirrorViewKey&
     };
     {
         std::shared_lock lock(shard.lock);
-        if (findLive()) return out;
+        if (findLive(false)) return out;
+    }
+    if (needsPromotion) {
+        std::unique_lock lock(shard.lock);
+        if (findLive(true)) return out;
     }
     // Allocate and populate the new record outside shard.lock to eliminate heap
     // allocation contention inside the per-shard unique critical section.
@@ -810,7 +853,7 @@ auto ScarlettDescriptorBridge::CpuMirrorRecordStore::Intern(const MirrorViewKey&
     std::shared_ptr<const MirrorViewRecord> evicted;
     {
         std::unique_lock lock(shard.lock);
-        if (findLive()) {
+        if (findLive(true)) {
             lock.unlock();
             rec.reset();
             return out;
@@ -819,28 +862,32 @@ auto ScarlettDescriptorBridge::CpuMirrorRecordStore::Intern(const MirrorViewKey&
         try {
             if (shard.freeHead != kNoFreeSlot) {
                 localSlot = shard.freeHead;
-                shard.freeHead = shard.slots[localSlot].nextFree;
-                shard.slots[localSlot].nextFree = kNoFreeSlot;
-            } else if (shard.slots.size() < kShardCapacity) {
-                if (shard.slots.size() == shard.slots.capacity()) {
-                    shard.slots.reserve((std::min)(size_t{kShardCapacity},
-                        (std::max)(size_t{64u}, shard.slots.size() * 2u)));
-                }
-                shard.slots.emplace_back();
-                localSlot = static_cast<uint32_t>(shard.slots.size() - 1u);
-            } else {
-                localSlot = shard.evictCursor;
-                shard.evictCursor = (shard.evictCursor + 1u) % kShardCapacity;
+                shard.freeHead = shard.slots[localSlot].next;
+                shard.slots[localSlot].next = kNoFreeSlot;
+            } else if (shard.slots.size() >= kShardSoftCapacity && shard.evictableHead != kNoFreeSlot) {
+                localSlot = shard.evictableHead;
+                shard.RemoveEvictable(localSlot);
                 auto& victim = shard.slots[localSlot];
-                if (victim.record) {
-                    const uint64_t victimHash = victim.record->contentHash;
-                    RemoveRecordFromIndicesLocked(shard, *victim.record, localSlot);
-                    EraseDedupLocked(shard, localSlot, victimHash);
-                    evicted = std::move(victim.record);
-                    evictionEpoch.fetch_add(1ull, std::memory_order_release);
-                    victim.key = {};
-                    shard.liveCount.fetch_sub(1u, std::memory_order_release);
+                const uint64_t victimHash = victim.record->contentHash;
+                RemoveRecordFromIndicesLocked(shard, *victim.record, localSlot);
+                EraseDedupLocked(shard, localSlot, victimHash);
+                evicted = std::move(victim.record);
+                evictionEpoch.fetch_add(1ull, std::memory_order_release);
+                victim.key = {};
+                shard.liveCount.fetch_sub(1u, std::memory_order_release);
+            } else {
+                const size_t size = shard.slots.size();
+                if (size == kMaxShardSlots) return {};
+                if (size == shard.slots.capacity()) {
+                    const size_t nextCapacity = size < kShardSoftCapacity
+                        ? (std::min)(size_t{kShardSoftCapacity}, (std::max)(size_t{64u}, size * 2u))
+                        : (std::min)(size_t{kMaxShardSlots}, size + size / 4u);
+                    shard.slots.reserve(nextCapacity);
                 }
+                // Title memory can retain copies outside tracked heaps. Grow only when no
+                // candidate can be replaced without invalidating one of those copies.
+                shard.slots.emplace_back();
+                localSlot = static_cast<uint32_t>(size);
             }
             auto& slot = shard.slots[localSlot];
             uint32_t gen = (slot.generation + 1u) & 0x0FFFFFFFu;
@@ -857,6 +904,7 @@ auto ScarlettDescriptorBridge::CpuMirrorRecordStore::Intern(const MirrorViewKey&
             slot.generation = gen;
             slot.key = key;
             slot.record = std::move(rec);
+            if (!protectFromCapacityEviction) shard.AddEvictable(localSlot);
             shard.liveCount.fetch_add(1u, std::memory_order_release);
             out = {EncodeRecordId(shardIdx, localSlot), gen, hash, true, evicted != nullptr};
         } catch (const std::bad_alloc&) {
@@ -874,7 +922,7 @@ auto ScarlettDescriptorBridge::CpuMirrorRecordStore::Lookup(
     -> std::shared_ptr<const MirrorViewRecord>
 {
     uint32_t shardIdx = 0u, localSlot = 0u;
-    if (!DecodeMirrorRecordSlot(recordId, expectedGen, kShardCount, kShardCapacity, shardIdx, localSlot)) {
+    if (!DecodeMirrorRecordSlot(recordId, expectedGen, kShardCount, kMaxShardSlots, shardIdx, localSlot)) {
         if (failure) failure->stage = "invalid-record-id";
         return nullptr;
     }
@@ -896,7 +944,7 @@ auto ScarlettDescriptorBridge::CpuMirrorRecordStore::Lookup(
 bool ScarlettDescriptorBridge::CpuMirrorRecordStore::IsRecordLive(uint32_t recordId, uint32_t expectedGen) const noexcept
 {
     uint32_t shardIdx = 0u, localSlot = 0u;
-    if (!DecodeMirrorRecordSlot(recordId, expectedGen, kShardCount, kShardCapacity, shardIdx, localSlot)) return false;
+    if (!DecodeMirrorRecordSlot(recordId, expectedGen, kShardCount, kMaxShardSlots, shardIdx, localSlot)) return false;
     const Shard& shard = shards_[shardIdx];
     std::shared_lock lock(shard.lock);
     if (localSlot >= shard.slots.size()) return false;
@@ -908,12 +956,31 @@ bool ScarlettDescriptorBridge::CpuMirrorRecordStore::IsRecordLiveWithKind(
     uint32_t recordId, uint32_t expectedGen, uint8_t expectedKind) const noexcept
 {
     uint32_t shardIdx = 0u, localSlot = 0u;
-    if (!DecodeMirrorRecordSlot(recordId, expectedGen, kShardCount, kShardCapacity, shardIdx, localSlot)) return false;
+    if (!DecodeMirrorRecordSlot(recordId, expectedGen, kShardCount, kMaxShardSlots, shardIdx, localSlot)) return false;
     const Shard& shard = shards_[shardIdx];
     std::shared_lock lock(shard.lock);
     if (localSlot >= shard.slots.size()) return false;
     const auto& rec = shard.slots[localSlot].record;
     return rec && rec->generation == expectedGen && rec->kind == expectedKind;
+}
+
+bool ScarlettDescriptorBridge::CpuMirrorRecordStore::ProtectTitleBufferSrv(const CpuMirrorToken& token) noexcept
+{
+    const uint32_t expectedGen = UnpackGen(token.kindAndGen);
+    uint32_t shardIdx = 0u, localSlot = 0u;
+    if (!DecodeMirrorRecordSlot(token.view.recordId, expectedGen, kShardCount, kMaxShardSlots, shardIdx, localSlot)) {
+        return false;
+    }
+    Shard& shard = shards_[shardIdx];
+    std::unique_lock lock(shard.lock);
+    if (localSlot >= shard.slots.size()) return false;
+    const auto& rec = shard.slots[localSlot].record;
+    if (!rec || rec->generation != expectedGen || rec->kind != kCpuMirrorKindSrv ||
+        rec->contentHash != token.view.contentHash || rec->encodedStride != token.view.encodedStride) {
+        return false;
+    }
+    shard.RemoveEvictable(localSlot);
+    return true;
 }
 
 size_t ScarlettDescriptorBridge::CpuMirrorRecordStore::SlotCapacity() const noexcept
@@ -1681,7 +1748,7 @@ bool ScarlettDescriptorBridge::InternSrvMirrorToken(ID3D12Resource* resource,
                           const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
                           UINT encodedStride, CpuMirrorToken& outToken,
                           const UavShadowEntry* uavShadow,
-                          bool referencedByPendingRaw,
+                          SrvMirrorTokenUsage usage,
                           UINT64 umaFallbackBufTitleVa,
                           UINT64 initialTitleVa,
                           UINT64 projectionToken) const noexcept
@@ -1697,9 +1764,13 @@ bool ScarlettDescriptorBridge::InternSrvMirrorToken(ID3D12Resource* resource,
     if (projectionToken) key.projection = {initialTitleVa, projectionToken};
     D3D12_SHADER_RESOURCE_VIEW_DESC norm{};
     PopulateMirrorViewKeyDesc(key, desc, norm, [](const auto& d) noexcept { return NormalizeSrvDesc(d); });
+    const bool referencedByPendingRaw = usage != SrvMirrorTokenUsage::Title;
+    // A title-visible eager buffer token has no PendingRaw bytes to decode after eviction.
+    const bool protectFromCapacityEviction = encodedStride != 0u && usage != SrvMirrorTokenUsage::PendingRawCache;
     const auto res = store->Intern(
         key, cpuMirrorRecordEvictionEpoch_, resource, nullptr, {}, {}, desc ? &norm : nullptr, nullptr,
-        encodedStride, nullptr, uavShadow, referencedByPendingRaw, umaFallbackBufTitleVa, initialTitleVa);
+        encodedStride, nullptr, uavShadow, referencedByPendingRaw, umaFallbackBufTitleVa, initialTitleVa,
+        protectFromCapacityEviction);
     return PublishInternedMirrorToken(
         PackKindAndGen(kCpuMirrorKindSrv, res.generation), encodedStride, res, directMirrorCacheEpoch_, outToken);
 }
@@ -1993,7 +2064,7 @@ void ScarlettDescriptorBridge::ClearPendingRawRange(Heap& heap, UINT index, UINT
 }
 
 bool ScarlettDescriptorBridge::InternTokenFromPendingResult(const PendingRawMaterializeResult& res,
-                                  CpuMirrorToken& outToken) const noexcept
+                                  CpuMirrorToken& outToken, SrvMirrorTokenUsage usage) const noexcept
 {
     outToken = {};
     if (!res.ok) return false;
@@ -2009,6 +2080,12 @@ bool ScarlettDescriptorBridge::InternTokenFromPendingResult(const PendingRawMate
         }
     };
     if (res.resolvedMirrorToken.magic == kCpuMirrorTokenMagic) {
+        const auto& token = res.resolvedMirrorToken;
+        if (usage == SrvMirrorTokenUsage::PendingRawTitle && UnpackKind(token.kindAndGen) == kCpuMirrorKindSrv &&
+            token.view.encodedStride != 0u) {
+            auto* const store = cpuMirrorStorePtr_.load(std::memory_order_acquire);
+            if (!store || !store->ProtectTitleBufferSrv(token)) return false;
+        }
         outToken = res.resolvedMirrorToken;
         markPendingRawRecord(outToken);
         return true;
@@ -2075,17 +2152,17 @@ bool ScarlettDescriptorBridge::InternTokenFromPendingResult(const PendingRawMate
                 } else {
                     interned = InternSrvMirrorToken(
                         sr->NativeResourceIfMaterialized(), descPtr, stride, outToken, shadowPtr,
-                        /*referencedByPendingRaw=*/true, res.umaFallbackBufTitleVa, res.knownTitleVa, res.projectionToken);
+                        usage, res.umaFallbackBufTitleVa, res.knownTitleVa, res.projectionToken);
                     metaAlreadyApplied = true;
                 }
             } else {
                 interned = InternSrvMirrorToken(
                     res.resource.Get(), descPtr, stride, outToken, shadowPtr,
-                    /*referencedByPendingRaw=*/true, res.umaFallbackBufTitleVa, res.knownTitleVa, res.projectionToken);
+                    usage, res.umaFallbackBufTitleVa, res.knownTitleVa, res.projectionToken);
                 metaAlreadyApplied = true;
             }
         } else if (descPtr) {
-            interned = InternSrvMirrorToken(nullptr, descPtr, 0u, outToken, nullptr, true, 0ull, 0ull);
+            interned = InternSrvMirrorToken(nullptr, descPtr, 0u, outToken, nullptr, usage);
             metaAlreadyApplied = true;
         }
     }

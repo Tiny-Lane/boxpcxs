@@ -3414,7 +3414,9 @@ private:
     class CpuMirrorRecordStore {
     public:
         static constexpr uint32_t kShardCount = 64u;
-        static constexpr uint32_t kShardCapacity = 16384u; // 64 * 16384 = 1,048,576 records
+        static constexpr uint32_t kShardSoftCapacity = 16384u;
+        // Ordinary IDs are one-based and must stay below the PendingRaw flag.
+        static constexpr uint32_t kMaxShardSlots = (kPendingRawRecordFlag - 1u) / kShardCount;
 
         struct InternResult {
             uint32_t recordId = 0u;
@@ -3441,13 +3443,15 @@ private:
                             const UavShadowEntry* uavShadow = nullptr,
                             bool referencedByPendingRaw = false,
                             UINT64 umaFallbackBufTitleVa = 0ull,
-                            UINT64 initialTitleVa = 0ull) noexcept;
+                            UINT64 initialTitleVa = 0ull,
+                            bool protectFromCapacityEviction = false) noexcept;
 
         std::shared_ptr<const MirrorViewRecord> Lookup(uint32_t recordId, uint32_t expectedGen,
                                                        LookupFailure* failure = nullptr) const noexcept;
 
         bool IsRecordLive(uint32_t recordId, uint32_t expectedGen) const noexcept;
         bool IsRecordLiveWithKind(uint32_t recordId, uint32_t expectedGen, uint8_t expectedKind) const noexcept;
+        bool ProtectTitleBufferSrv(const CpuMirrorToken& token) noexcept;
         size_t SlotCapacity() const noexcept;
 
         bool ForgetResource(ID3D12Resource* resource,
@@ -3536,7 +3540,8 @@ private:
             std::shared_ptr<const MirrorViewRecord> record;
             MirrorViewKey key{};
             uint32_t generation = 0u;
-            uint32_t nextFree = kNoFreeSlot;
+            uint32_t next = kNoFreeSlot; // Free list while vacant, eviction queue while eligible.
+            uint32_t previousEvictable = kNoFreeSlot;
         };
 
         struct Shard {
@@ -3552,12 +3557,15 @@ private:
             std::unordered_map<const ScarlettResourceLazyHandle*, SmallSlotSet> lazyIndex;
             std::unordered_map<UINT64, SmallSlotSet> projectionIndex;
             uint32_t freeHead = kNoFreeSlot;
-            uint32_t evictCursor = 0u;
+            uint32_t evictableHead = kNoFreeSlot;
+            uint32_t evictableTail = kNoFreeSlot;
 
-            void ReleaseSlot(uint32_t index) noexcept {
-                slots[index].nextFree = freeHead;
-                freeHead = index;
+            bool IsEvictable(uint32_t index) const noexcept {
+                return index == evictableHead || slots[index].previousEvictable != kNoFreeSlot;
             }
+            void AddEvictable(uint32_t index) noexcept;
+            void RemoveEvictable(uint32_t index) noexcept;
+            void ReleaseSlot(uint32_t index) noexcept;
         };
 
         static uint32_t FindDedupLocked(const Shard& shard, const MirrorViewKey& key, uint64_t hash) noexcept;
@@ -3740,12 +3748,14 @@ public:
     }
 
 private:
+    enum class SrvMirrorTokenUsage : uint8_t { Title, PendingRawCache, PendingRawTitle };
+
     bool InternSrvMirrorToken(ID3D12Resource* resource,
                               const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
                               UINT encodedStride,
                               CpuMirrorToken& outToken,
                               const UavShadowEntry* uavShadow = nullptr,
-                              bool referencedByPendingRaw = false,
+                              SrvMirrorTokenUsage usage = SrvMirrorTokenUsage::Title,
                               UINT64 umaFallbackBufTitleVa = 0ull,
                               UINT64 initialTitleVa = 0ull,
                               UINT64 projectionToken = 0ull) const noexcept;
@@ -5088,7 +5098,8 @@ private:
     void ClearPendingRawRange(Heap& heap, UINT index, UINT count) const noexcept;
 
     bool InternTokenFromPendingResult(const PendingRawMaterializeResult& res,
-                                      CpuMirrorToken& outToken) const noexcept;
+                                      CpuMirrorToken& outToken,
+                                      SrvMirrorTokenUsage usage = SrvMirrorTokenUsage::PendingRawCache) const noexcept;
 
     // Caller holds the view stripe; pending sequence and active guard epoch must still
     // identify the native publication before retiring its dirty bit.

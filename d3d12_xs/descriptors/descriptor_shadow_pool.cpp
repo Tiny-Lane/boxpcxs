@@ -2112,7 +2112,7 @@ HRESULT ScarlettDescriptorBridge::WriteTrackedViewImpl(const Span& span,
                 false, projection.titleVa, projection.token, projection.counterToken);
         } else {
             hasMirrorToken = InternSrvMirrorToken(resource, desc, encodedStride, mirrorToken, shadowPtr,
-                false, 0ull, projection.titleVa, projection.token);
+                SrvMirrorTokenUsage::Title, 0ull, projection.titleVa, projection.token);
         }
         if (hasMirrorToken) mirrorEvictEpoch = cpuMirrorRecordEvictionEpoch_.load(std::memory_order_acquire);
         else zeroMirrorAlias = true;
@@ -2350,7 +2350,7 @@ HRESULT ScarlettDescriptorBridge::WriteDecodedBufferView(
             return WriteLooseSrv(dest, result.resource.Get(), &result.srvDesc, result.uavShadow, result.encodedStride);
         }
         CpuMirrorToken token{};
-        if (!InternTokenFromPendingResult(result, token)) return E_OUTOFMEMORY;
+        if (!InternTokenFromPendingResult(result, token, SrvMirrorTokenUsage::PendingRawTitle)) return E_OUTOFMEMORY;
         if (!descriptor_bridge_detail::SehCopyMemory(reinterpret_cast<void*>(dest.ptr), &token, sizeof(token))) {
             return E_INVALIDARG;
         }

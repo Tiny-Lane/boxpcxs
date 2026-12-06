@@ -1373,7 +1373,7 @@ void ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, U
                 CpuMirrorToken mirrorTok{};
                 const bool hasTok = InternSrvMirrorToken(boundRes, effDesc, encodedStride, mirrorTok,
                     unalignedShadowEntry.shadowResource ? &unalignedShadowEntry : nullptr,
-                    false, 0ull, projection.titleVa, projection.token);
+                    SrvMirrorTokenUsage::Title, 0ull, projection.titleVa, projection.token);
                 if (!Publish(span, hasTok ? &mirrorTok : nullptr, !hasTok)) {
                     continue;
                 }

@@ -12814,6 +12814,258 @@ static int TestMirroredEagerStridePublication()
     return 0;
 }
 
+static int CheckCapacityRetainedSrvGpuReadback(
+    ID3D12Device* device, ID3D12DescriptorHeap* heap, D3D12_GPU_DESCRIPTOR_HANDLE table,
+    ID3D12Resource* strides, UINT strideSlot, const std::array<uint32_t, 3u>& expected)
+{
+    using Microsoft::WRL::ComPtr;
+    using pc_compat::translated_detail::CreateDefaultBuffer;
+    using pc_compat::translated_detail::MakeTransitionBarrier;
+
+    static constexpr char shader[] =
+        "ByteAddressBuffer source : register(t0);\n"
+        "RWByteAddressBuffer result : register(u0);\n"
+        "[numthreads(1,1,1)] void main() { result.Store2(0, uint2(source.Load(0), source.Load(12))); }\n";
+    const D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1u, 0u, 0u, 0u};
+    D3D12_ROOT_PARAMETER params[2]{};
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[0].DescriptorTable = {1u, &range};
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    const D3D12_ROOT_SIGNATURE_DESC rootDesc{2u, params, 0u, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    std::vector<uint8_t> bytecode;
+    ComPtr<ID3D12RootSignature> root;
+    ComPtr<ID3D12PipelineState> pso;
+    if (!CompileOracleCs50(shader, bytecode) || !SerializeOracleRootSignature(device, rootDesc, root)) {
+        std::puts("MIRROR-SRV-CAPACITY BLOCKED: GPU oracle shader or root signature setup");
+        return 2;
+    }
+    D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc{};
+    psoDesc.pRootSignature = root.Get();
+    psoDesc.CS = {bytecode.data(), bytecode.size()};
+
+    const D3D12_COMMAND_QUEUE_DESC queueDesc{};
+    ComPtr<ID3D12Resource> result, readback;
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12Fence> fence;
+    constexpr UINT64 kSampleBytes = 2u * sizeof(uint32_t);
+    if (FAILED(device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&pso))) ||
+        FAILED(CreateDefaultBuffer(device, kSampleBytes, true, result)) ||
+        FAILED(device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&queue))) ||
+        FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) ||
+        FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), pso.Get(),
+            IID_PPV_ARGS(&list))) || FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) {
+        std::puts("MIRROR-SRV-CAPACITY BLOCKED: GPU oracle dispatch setup");
+        return 2;
+    }
+    D3D12_HEAP_PROPERTIES props{};
+    props.Type = D3D12_HEAP_TYPE_READBACK;
+    props.CreationNodeMask = props.VisibleNodeMask = 1u;
+    auto desc = result->GetDesc();
+    desc.Width = sizeof(expected);
+    desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    if (FAILED(device->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback)))) return 2;
+
+    auto barrier = MakeTransitionBarrier(result.Get(), D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    list->ResourceBarrier(1u, &barrier);
+    list->SetDescriptorHeaps(1u, &heap);
+    list->SetComputeRootSignature(root.Get());
+    list->SetComputeRootDescriptorTable(0u, table);
+    list->SetComputeRootUnorderedAccessView(1u, result->GetGPUVirtualAddress());
+    list->Dispatch(1u, 1u, 1u);
+    barrier = MakeTransitionBarrier(result.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_COPY_SOURCE);
+    list->ResourceBarrier(1u, &barrier);
+    list->CopyBufferRegion(readback.Get(), 0u, result.Get(), 0u, kSampleBytes);
+    list->CopyBufferRegion(readback.Get(), kSampleBytes, strides, UINT64{strideSlot} * sizeof(uint32_t),
+        sizeof(uint32_t));
+    if (FAILED(list->Close())) return 2;
+    ID3D12CommandList* const submitted[]{list.Get()};
+    queue->ExecuteCommandLists(1u, submitted);
+    if (FAILED(queue->Signal(fence.Get(), 1ull)) ||
+        pc_compat::WaitForFenceProgress(fence.Get(), 1ull, 5000u, device) != S_OK) {
+        std::puts("FAIL: MIRROR-SRV-CAPACITY GPU oracle did not complete");
+        return 1;
+    }
+    const D3D12_RANGE read{0u, sizeof(expected)}, noWrite{};
+    void* mapped = nullptr;
+    if (FAILED(readback->Map(0u, &read, &mapped)) || !mapped) return 2;
+    std::array<uint32_t, 3u> actual{};
+    std::memcpy(actual.data(), mapped, sizeof(actual));
+    readback->Unmap(0u, &noWrite);
+    if (actual != expected) {
+        std::printf("FAIL: MIRROR-SRV-CAPACITY GPU words %08x/%08x stride %u, expected %08x/%08x stride %u\n",
+            actual[0], actual[1], actual[2], expected[0], expected[1], expected[2]);
+        return 1;
+    }
+    return 0;
+}
+
+static int TestMirroredEagerSrvCapacity()
+{
+    using Bridge = pc_compat::ScarlettDescriptorBridge;
+    using Microsoft::WRL::ComPtr;
+    using pc_compat::translated_detail::CreateDefaultBuffer;
+
+    // Records are distributed across 64 shards, each with a 16,384-slot
+    // eviction threshold. Allow hash distribution headroom and stop at verified reuse.
+    constexpr UINT kShardCount = 64u;
+    constexpr UINT kPressureViewLimit = kShardCount * (16384u + 2048u);
+    constexpr UINT kLogicalSlots = 128u;
+    constexpr UINT kOverflowSlot = 80u;
+    constexpr auto kHeapType = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    constexpr UINT kFirstElement = 4u;
+    constexpr UINT kElementCount = 4u;
+    constexpr std::array<uint32_t, 3u> expected{0x6422a61bu, 0x780a9c36u, 1u};
+    ComPtr<ID3D12Device> device;
+    ComPtr<ID3D12Resource> pressure, source;
+    if (!CreateOracleD3D12Device(device) ||
+        FAILED(CreateDefaultBuffer(device.Get(), UINT64{kPressureViewLimit} * sizeof(uint32_t), true, pressure))) {
+        std::puts("MIRROR-SRV-CAPACITY BLOCKED: D3D12 device or pressure buffer setup");
+        return 2;
+    }
+    D3D12_HEAP_PROPERTIES props{};
+    props.Type = D3D12_HEAP_TYPE_UPLOAD;
+    props.CreationNodeMask = props.VisibleNodeMask = 1u;
+    auto sourceDesc = pressure->GetDesc();
+    sourceDesc.Width = 16u * sizeof(uint32_t);
+    sourceDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    if (FAILED(device->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &sourceDesc,
+            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&source)))) return 2;
+    const D3D12_RANGE noRead{}, sourceRange{0u, static_cast<SIZE_T>(sourceDesc.Width)};
+    void* mapped = nullptr;
+    if (FAILED(source->Map(0u, &noRead, &mapped)) || !mapped) return 2;
+    std::array<uint32_t, 16u> words{};
+    words[kFirstElement] = expected[0];
+    words[kFirstElement + kElementCount - 1u] = expected[1];
+    std::memcpy(mapped, words.data(), sizeof(words));
+    source->Unmap(0u, &sourceRange);
+
+    std::array<Bridge::CpuMirrorToken, kLogicalSlots> titleSlots{};
+    const UINT64 titleBase = reinterpret_cast<UINT64>(titleSlots.data());
+    const UINT increment = device->GetDescriptorHandleIncrementSize(kHeapType);
+    Bridge bridge(device.Get());
+    bridge.SetCpuCopyMirrorEnabled(true);
+    bridge.SetTranslatedHeapLayout(63u, 0u);
+    Bridge::HeapOptions options{};
+    options.xboxCpu = {titleBase, increment};
+    options.xboxGpu = {titleBase, increment};
+    options.mirrorXboxCpu = true;
+    const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{
+        kHeapType, kLogicalSlots, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+    std::unique_ptr<Bridge::Heap> heap;
+    if (increment != sizeof(Bridge::CpuMirrorToken) ||
+        FAILED(bridge.CreateHeap(heapDesc, options, heap)) || !heap || kOverflowSlot < heap->DirectVisibleCount()) {
+        std::puts("MIRROR-SRV-CAPACITY BLOCKED: mirrored overflow heap setup");
+        return 2;
+    }
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+    srv.Format = DXGI_FORMAT_R32_TYPELESS;
+    srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv.Buffer = {kFirstElement, kElementCount, 0u, D3D12_BUFFER_SRV_FLAG_RAW};
+    if (FAILED(bridge.CreateShaderResourceView(source.Get(), &srv, {static_cast<SIZE_T>(titleBase)})) ||
+        titleSlots[0].magic != Bridge::kCpuMirrorTokenMagic || Bridge::IsPendingRawToken(titleSlots[0]) ||
+        !titleSlots[0].view.recordId || titleSlots[0].view.encodedStride != expected[2]) {
+        std::puts("FAIL: MIRROR-SRV-CAPACITY original eager RAW SRV publication");
+        return 1;
+    }
+    // The title can keep the exact 32 bytes in ordinary memory after it clears
+    // the original descriptor. No table has resolved this token yet.
+    std::array<std::byte, sizeof(Bridge::CpuMirrorToken)> savedBytes{};
+    std::memcpy(savedBytes.data(), &titleSlots[0], savedBytes.size());
+    const UINT shard = static_cast<UINT>(titleSlots[0].view.contentHash) & (kShardCount - 1u);
+    bridge.Invalidate(kHeapType, static_cast<SIZE_T>(titleBase), 1u);
+
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+    uav.Format = DXGI_FORMAT_R32_UINT;
+    uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    uav.Buffer.NumElements = 1u;
+    const auto pressureDesc = pressure->GetDesc();
+    Bridge::CpuMirrorToken scratch{}, firstUavInShard{};
+    bool recycled = false;
+    for (UINT i = 0; i < kPressureViewLimit; ++i) {
+        // A unique, in-bounds view per write exercises the real record store
+        // while the same loose CPU slot avoids allocating a million heap slots.
+        uav.Buffer.FirstElement = i;
+        if (FAILED(bridge.CreateUnorderedAccessView(pressure.Get(), nullptr, &uav,
+                {reinterpret_cast<SIZE_T>(&scratch)}, &pressureDesc)) ||
+            scratch.magic != Bridge::kCpuMirrorTokenMagic || !scratch.view.recordId) {
+            std::printf("FAIL: MIRROR-SRV-CAPACITY pressure UAV publication at view %u\n", i);
+            return 1;
+        }
+        if ((scratch.view.contentHash & (kShardCount - 1u)) != shard) continue;
+        if (!firstUavInShard.view.recordId) firstUavInShard = scratch;
+        if (scratch.view.recordId == firstUavInShard.view.recordId &&
+            scratch.kindAndGen != firstUavInShard.kindAndGen) {
+            recycled = true;
+            std::printf("MIRROR-SRV-CAPACITY shard %u recycled UAV record %u after %u writes\n",
+                shard, scratch.view.recordId, i + 1u);
+            break;
+        }
+    }
+    D3D12_UNORDERED_ACCESS_VIEW_DESC inspectedUav{};
+    ComPtr<ID3D12Resource> inspected;
+    if (!recycled ||
+        bridge.InspectCpuMirrorUav(firstUavInShard, inspectedUav, inspected) != Bridge::UavMirrorInspection::Unresolved ||
+        bridge.InspectCpuMirrorUav(scratch, inspectedUav, inspected) != Bridge::UavMirrorInspection::Resource ||
+        inspected.Get() != pressure.Get() || inspectedUav.Buffer.FirstElement != uav.Buffer.FirstElement) {
+        std::puts("FAIL: MIRROR-SRV-CAPACITY missing same-shard capacity eviction or stale generation rejection");
+        return 1;
+    }
+
+    // This first copy back into a title heap has no bridge-maintained native
+    // view at its destination, so the dynamic lease must use the saved token.
+    auto& copied = titleSlots[kOverflowSlot];
+    std::memcpy(&copied, savedBytes.data(), savedBytes.size());
+    D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
+    ComPtr<Bridge::DynamicTableLease> lease;
+    UINT count = 0u;
+    const HRESULT resolveHr = bridge.ResolveGpuTableForTranslated(titleBase + UINT64{kOverflowSlot} * increment,
+        1u, gpu, nullptr, nullptr, nullptr, &lease, true, false, {}, &count);
+    D3D12_SHADER_RESOURCE_VIEW_DESC inspectedSrv{};
+    inspected.Reset();
+    bridge.InspectCpuMirrorSrv(copied, inspectedSrv, inspected);
+    const bool viewMatches = inspected.Get() == source.Get() && inspectedSrv.Format == srv.Format &&
+        inspectedSrv.ViewDimension == srv.ViewDimension &&
+        inspectedSrv.Shader4ComponentMapping == srv.Shader4ComponentMapping &&
+        inspectedSrv.Buffer.FirstElement == srv.Buffer.FirstElement &&
+        inspectedSrv.Buffer.NumElements == srv.Buffer.NumElements &&
+        inspectedSrv.Buffer.StructureByteStride == srv.Buffer.StructureByteStride &&
+        inspectedSrv.Buffer.Flags == srv.Buffer.Flags;
+    const bool unresolved = lease && lease->HasUnresolvedSlot();
+    if (FAILED(resolveHr) || !lease || count != 1u || unresolved || !viewMatches) {
+        std::printf("FAIL: MIRROR-SRV-CAPACITY copied SRV record %u resolve=0x%08lx lease=%d count=%u unresolved=%d view=%d\n",
+            copied.view.recordId, static_cast<unsigned long>(resolveHr), static_cast<bool>(lease), count,
+            unresolved, viewMatches);
+        return 1;
+    }
+    ID3D12DescriptorHeap* const visible = heap->NativeVisibleHeap();
+    ID3D12Resource* const strides = bridge.AcquireLiveStrideBufferForNativeHeap(visible);
+    if (!strides) {
+        std::puts("FAIL: MIRROR-SRV-CAPACITY missing GPU stride buffer");
+        return 1;
+    }
+    const int gpuResult = CheckCapacityRetainedSrvGpuReadback(
+        device.Get(), visible, gpu, strides, lease->BaseIndex(), expected);
+    if (gpuResult != 0) return gpuResult;
+
+    lease.Reset();
+    bridge.ForgetMirroredResource(source.Get(), true, false);
+    inspected.Reset();
+    bridge.InspectCpuMirrorSrv(copied, inspectedSrv, inspected);
+    if (inspected) {
+        std::puts("FAIL: MIRROR-SRV-CAPACITY copied SRV stayed valid after source retirement");
+        return 1;
+    }
+    std::puts("PASS: eager SRV survived shard capacity in copied CPU bytes, resolved to a GPU lease, and retired");
+    return 0;
+}
+
 static int TestShadowUavSlotPublication(bool bindWithClear)
 {
     using namespace pc_compat::d3d12_internal;
@@ -13536,6 +13788,8 @@ int main(int argc, char** argv)
         return TestShadowUavSlotPublication(true);
     if (argc == 2 && std::strcmp(argv[1], "--eager-stride-publication") == 0)
         return TestMirroredEagerStridePublication();
+    if (argc == 2 && std::strcmp(argv[1], "--mirror-eager-srv-capacity") == 0)
+        return TestMirroredEagerSrvCapacity();
     if (argc == 2 && std::strcmp(argv[1], "--projected-buffer-view") == 0)
         return TestProjectedBufferViewPublication();
     if (argc == 2 && std::strcmp(argv[1], "--projected-pointer-view") == 0)
