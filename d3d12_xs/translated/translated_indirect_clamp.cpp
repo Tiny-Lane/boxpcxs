@@ -1,6 +1,7 @@
 #include "translated_indirect_clamp.h"
 #include "translated_indirect_shader.h"
 #include "translated_runtime_helpers.h"
+#include "../memory/scarlett_native_allocation_telemetry.h"
 #include "../memory/scarlett_resource_pool_core.h"
 
 #include <algorithm>
@@ -20,6 +21,20 @@ using Microsoft::WRL::ComPtr;
 
 constexpr UINT kInternalFlagWriteCount = 1u << 3;
 constexpr UINT kInternalFlagResetBudget = 1u << 31;
+
+NativeAllocationCounters g_indirectArguments;
+NativeAllocationCounters g_indirectBudget;
+NativeAllocationCounters g_indirectBatchUpload;
+std::atomic<uint64_t> g_indirectMemoryTrackingFailures{0ull};
+
+void TrackIndirectAllocation(ID3D12Device& device, ID3D12Resource* resource,
+                             NativeAllocationCounters& counters) noexcept
+{
+    if (!resource) return;
+    constexpr GUID key{0x2d6a2c47u, 0x63b8u, 0x421du,
+        {0xa7u, 0xa5u, 0x26u, 0xb4u, 0xc1u, 0x6du, 0x35u, 0x29u}};
+    NativeAllocationTelemetryTag::Attach(device, *resource, key, counters, g_indirectMemoryTrackingFailures);
+}
 
 struct IndirectJobGpuDesc {
     UINT kind;
@@ -308,6 +323,27 @@ bool OptionsMatchWindowParams(
 }
 
 } // namespace
+
+int FormatIndirectMemoryTelemetry(char* buffer, size_t bufferSize) noexcept
+{
+    if (!NativeAllocationTelemetryEnabled()) return 0;
+
+    const auto args = g_indirectArguments.Snapshot();
+    const auto budget = g_indirectBudget.Snapshot();
+    const auto batchUpload = g_indirectBatchUpload.Snapshot();
+    const auto ull = [](uint64_t value) { return static_cast<unsigned long long>(value); };
+    return std::snprintf(
+        buffer, bufferSize,
+        "[pc_compat][indirect_memory] trackingFailures=%llu "
+        "args(liveCount=%llu liveBytes=%llu allocatedBytes=%llu releasedBytes=%llu) "
+        "budget(liveCount=%llu liveBytes=%llu allocatedBytes=%llu releasedBytes=%llu) "
+        "batchUpload(liveCount=%llu liveBytes=%llu allocatedBytes=%llu releasedBytes=%llu)\n",
+        ull(g_indirectMemoryTrackingFailures.load(std::memory_order_relaxed)),
+        ull(args.liveCount), ull(args.liveBytes), ull(args.allocatedBytes), ull(args.releasedBytes),
+        ull(budget.liveCount), ull(budget.liveBytes), ull(budget.allocatedBytes), ull(budget.releasedBytes),
+        ull(batchUpload.liveCount), ull(batchUpload.liveBytes), ull(batchUpload.allocatedBytes),
+        ull(batchUpload.releasedBytes));
+}
 
 // ---------------------------------------------------------------------------
 // ListScratch
@@ -1103,6 +1139,9 @@ HRESULT ScarlettIndirectClampPass::EnsureBatchJobTableCapacity(
     ComPtr<ID3D12Resource> newTable;
     HRESULT hr = CreateUploadBuffer(device_.Get(), newCap, newTable);
     if (FAILED(hr)) return hr;
+    // The same tag follows a replaced table into retiredBatchJobTables_ and
+    // any submitted keep-alive references until final native release.
+    TrackIndirectAllocation(*device_.Get(), newTable.Get(), g_indirectBatchUpload);
     static_cast<void>(newTable->SetName(L"Scarlett indirect clamp batch job table"));
     D3D12_RANGE emptyRead{0u, 0u};
     void* mapped = nullptr;
@@ -1155,6 +1194,7 @@ HRESULT ScarlettIndirectClampPass::CreateListScratch(
     ComPtr<ID3D12Resource> args;
     HRESULT hr = translated_detail::CreateDefaultBuffer(device_.Get(), capacityBytes, true, args);
     if (FAILED(hr)) return hr;
+    TrackIndirectAllocation(*device_.Get(), args.Get(), g_indirectArguments);
     static_cast<void>(args->SetName(L"Scarlett indirect argument scratch"));
     const UINT64 argsGpuVa = args->GetGPUVirtualAddress();
     if (!argsGpuVa || (argsGpuVa & 3ull) != 0ull) return E_FAIL;
@@ -1163,6 +1203,7 @@ HRESULT ScarlettIndirectClampPass::CreateListScratch(
     const UINT budgetBytes = meshProbeEnabled_ ? kMeshProbeBytes : kBudgetBytes;
     hr = translated_detail::CreateDefaultBuffer(device_.Get(), budgetBytes, true, budget);
     if (FAILED(hr)) return hr;
+    TrackIndirectAllocation(*device_.Get(), budget.Get(), g_indirectBudget);
     static_cast<void>(budget->SetName(L"Scarlett indirect recording budget"));
 
     scratch.budget_.Swap(budget);

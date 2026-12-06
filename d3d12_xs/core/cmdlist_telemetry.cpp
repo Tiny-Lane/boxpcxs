@@ -11,6 +11,7 @@
 #include "../translated/graphics_warm_record.h"
 #include "../translated/translated_depth_plane_blit.h"
 #include "../translated/translated_graphics_bridge.h"
+#include "../translated/translated_indirect_clamp.h"
 #include "../translated/translated_root_signature_cache.h"
 #include "uma/uma_buffer_refresh.h"
 #include "../../common/pc_compat_config.h"
@@ -932,6 +933,7 @@ private:
                         ull(memory.upload.allocatedBytes), ull(memory.upload.releasedBytes)));
                 }
             }
+            appendFmt(pc_compat::FormatIndirectMemoryTelemetry(line, sizeof(line)));
             {
                 char queryPredLine[512]{};
                 if (FormatQueryPredicationTelemetry(queryPredLine, sizeof(queryPredLine))) {

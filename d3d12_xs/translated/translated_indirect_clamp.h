@@ -14,6 +14,9 @@
 
 namespace pc_compat {
 
+// A single optional snapshot of native allocations owned by indirect recording.
+int FormatIndirectMemoryTelemetry(char* buffer, size_t bufferSize) noexcept;
+
 enum class IndirectArgumentKind : UINT {
     DrawInstanced = 0u, // 4 dwords
     DrawIndexed = 1u,   // 5 dwords
