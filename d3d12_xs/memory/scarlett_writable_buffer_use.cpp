@@ -1,4 +1,5 @@
 #include "scarlett_writable_buffer_use.h"
+#include "../scarlett_gpu_written_tracker.h"
 #include "../../common/srw_lock.h"
 
 #include <algorithm>
@@ -65,6 +66,13 @@ public:
         return S_OK;
     }
 
+    HRESULT Attach() noexcept
+    {
+        const HRESULT hr = buffer_->SetPrivateDataInterface(kWritableBufferUseGuid, this);
+        attached_ = SUCCEEDED(hr);
+        return hr;
+    }
+
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) noexcept override
     {
         if (!out) return E_POINTER;
@@ -98,11 +106,14 @@ private:
             retired = index_->states.extract(buffer_);
             gTrackedBufferCount.fetch_sub(1u, std::memory_order_release);
         }
+        // A prepared replacement can be dropped before registry publication.
+        if (attached_) GpuWrittenResourceTracker::Instance().RetireNativeResource(buffer_);
     }
 
     std::atomic<ULONG> refs_{1u};
-    const ID3D12Resource* buffer_;
+    ID3D12Resource* const buffer_;
     WritableBufferUseIndex* index_ = nullptr;
+    bool attached_ = false;
 };
 
 void MergeGpuOwnership(std::vector<WritableBufferRange>& ranges, WritableBufferRange write)
@@ -199,7 +210,7 @@ try
     tag.Attach(new (std::nothrow) WritableBufferUseTag(buffer));
     if (!tag) return E_OUTOFMEMORY;
     const HRESULT hr = tag->Index(std::move(standaloneLayout));
-    return hr == S_OK ? buffer.SetPrivateDataInterface(kWritableBufferUseGuid, tag.Get()) : hr;
+    return hr == S_OK ? tag->Attach() : hr;
 } catch (const std::bad_alloc&) {
     return E_OUTOFMEMORY;
 } catch (const std::length_error&) {

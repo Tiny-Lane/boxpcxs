@@ -268,7 +268,7 @@ HRESULT InitializeWritableBufferFamily(ID3D12Device& device,
 HRESULT PrepareWritableBufferReplacement(ID3D12Device& device,
     ScarlettCommandSubmission& copyQueue, const WritableBufferFamilyPlan& plan,
     const D3D12_RESOURCE_DESC& compatibleDesc, std::span<const WritableBufferMigrationSource> sources,
-    const WritableBufferMigrationReservation& reservation, PreparedWritableBufferReplacement& out,
+    const WritableBufferMigrationReservation& reservation, Microsoft::WRL::ComPtr<ID3D12Resource>& out,
     DWORD waitBudgetMs) noexcept
 try
 {
@@ -326,8 +326,10 @@ try
     hr = CreateCpuUpload(device, stagingBytes, snapshot, layouts, staging);
     if (FAILED(hr)) return hr;
 
-    PreparedWritableBufferReplacement candidate;
-    hr = AllocateWritableBacking(device, compatibleDesc, plan.nativeBytes, candidate.native);
+    Microsoft::WRL::ComPtr<ID3D12Resource> candidate;
+    hr = AllocateWritableBacking(device, compatibleDesc, plan.nativeBytes, candidate);
+    if (FAILED(hr)) return hr;
+    hr = TrackWritableBufferUses(*candidate.Get());
     if (FAILED(hr)) return hr;
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
@@ -338,11 +340,14 @@ try
     if (FAILED(hr)) return hr;
 
     // Buffers in COMMON promote for each copy and decay when the batch completes.
-    for (const auto& copy : cpuCopies) list->CopyBufferRegion(candidate.native.Get(), copy.destinationOffset,
+    for (const auto& copy : cpuCopies) list->CopyBufferRegion(candidate.Get(), copy.destinationOffset,
         staging.Get(), copy.sourceOffset, copy.bytes);
+    std::vector<WritableBufferOwnershipChange> inheritedWrites;
+    inheritedWrites.reserve(gpuCopies.size());
     for (const auto& copy : gpuCopies) {
-        list->CopyBufferRegion(candidate.native.Get(), copy.destinationOffset, copy.source, copy.sourceOffset, copy.bytes);
-        candidate.gpuOwned.push_back({copy.destinationOffset, copy.destinationOffset + copy.bytes});
+        list->CopyBufferRegion(candidate.Get(), copy.destinationOffset, copy.source, copy.sourceOffset, copy.bytes);
+        inheritedWrites.push_back({candidate.Get(), {copy.destinationOffset, copy.destinationOffset + copy.bytes},
+            WritableBufferOwner::Gpu});
     }
     hr = list->Close();
     if (FAILED(hr)) return hr;
@@ -357,12 +362,13 @@ try
     };
     if (!ownersUnchanged()) return HRESULT_FROM_WIN32(ERROR_RETRY);
     keepAlive.push_back(allocator.Get());
-    keepAlive.push_back(candidate.native.Get());
+    keepAlive.push_back(candidate.Get());
     if (staging) keepAlive.push_back(staging.Get());
     ID3D12CommandList* const nativeList = list.Get();
     UINT64 completion = 0ull;
     SubmissionLayoutAdmission admission{};
     admission.migration = &reservation;
+    admission.writableBufferOwnership = inheritedWrites;
     hr = copyQueue.Execute(1u, &nativeList, &completion, keepAlive, /*listDevicesPrevalidated=*/false,
         /*keepAliveAlreadyDeduplicated=*/false, nullptr, nullptr, 0u, {}, leases, admission);
     if (FAILED(hr)) return hr;
@@ -371,6 +377,13 @@ try
     if (!ownersUnchanged()) return HRESULT_FROM_WIN32(ERROR_RETRY);
     hr = mapped_identity::WithPhysicalLayoutLeases(layouts, [](void*) noexcept -> HRESULT { return S_OK; }, nullptr);
     if (FAILED(hr)) return hr;
+    // Future command lists must also keep CPU refreshes off these GPU bytes.
+    for (const auto& write : inheritedWrites) {
+        tracker.MarkRecordedWrite(candidate.Get(), write.range.begin, write.range.end);
+        if (!tracker.IsRangeWritten(candidate.Get(), write.range.begin, write.range.end - write.range.begin)) {
+            return E_OUTOFMEMORY;
+        }
+    }
     out = std::move(candidate);
     return S_OK;
 } catch (const std::bad_alloc&) {

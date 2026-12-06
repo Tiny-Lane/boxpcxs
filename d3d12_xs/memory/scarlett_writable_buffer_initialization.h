@@ -24,21 +24,17 @@ struct WritableBufferMigrationSource {
     mapped_identity::PhysicalLayoutLease originalLayout;
 };
 
-struct PreparedWritableBufferReplacement {
-    Microsoft::WRL::ComPtr<ID3D12Resource> native;
-    std::vector<WritableBufferRange> gpuOwned;
-};
-
 // Reserve the title bindings and native source buffers, and leave sources in
 // COMMON after their last queued use. Finish pending
 // CPU publication and exclude CPU writes before the snapshot. Keep the copy
 // submission alive through retirement, including failed submits.
 // Publication must revalidate registry and mapping generations under the
-// same reservation. Preparation leaves registrations and ownership intact.
+// same reservation. The prepared buffer already owns its accepted GPU writes.
+// Preparation leaves the source registrations and ownership intact.
 HRESULT PrepareWritableBufferReplacement(ID3D12Device& device,
     ScarlettCommandSubmission& copyQueue, const WritableBufferFamilyPlan& plan,
     const D3D12_RESOURCE_DESC& compatibleDesc, std::span<const WritableBufferMigrationSource> sources,
-    const WritableBufferMigrationReservation& reservation, PreparedWritableBufferReplacement& out,
+    const WritableBufferMigrationReservation& reservation, Microsoft::WRL::ComPtr<ID3D12Resource>& out,
     DWORD waitBudgetMs = 5000u) noexcept;
 
 } // namespace pc_compat

@@ -1432,9 +1432,9 @@ bool CreateNativeDevice(ComPtr<ID3D12Device>& out)
 }
 
 bool CheckExpansionPublication(FamilyFixture& fixture, Queue& reader, const WritableBufferFamilyPlan& plan,
-    const WritableBufferMigrationSource& source, const PreparedWritableBufferReplacement& prepared,
+    const WritableBufferMigrationSource& source, const ComPtr<ID3D12Resource>& prepared,
     const WritableBufferMigrationReservation& reservation, UINT64 sourceOrigin, UINT64 marker,
-    std::span<const std::byte> expected)
+    size_t markerBytes, std::span<const std::byte> expectedBacking)
 {
     using Registry = ScarlettResourceAddressRegistry;
     // Exercise the registry's cutover separately from the title proxy and
@@ -1448,7 +1448,7 @@ bool CheckExpansionPublication(FamilyFixture& fixture, Queue& reader, const Writ
     CHECK(peer);
     const auto& peerDesc = peer->ScarlettDesc();
     auto* const oldNative = source.binding.native.Get();
-    auto* const newNative = prepared.native.Get();
+    auto* const newNative = prepared.Get();
     auto warm = registry->Register(sourceVa, source.binding.backingBytes, oldNative,
         &sourceDesc, fixture.views[kBridge].Get(), nullptr, true);
     auto cold = registry->RegisterLazy(peerVa, peerDesc.Width, fixture.views[kLeft].Get(),
@@ -1462,7 +1462,7 @@ bool CheckExpansionPublication(FamilyFixture& fixture, Queue& reader, const Writ
         std::array<ComPtr<ID3D12Resource>, 2u> active;
         std::array<ComPtr<ID3D12Resource>, 2u> staged;
         std::array<ComPtr<ID3D12Resource>, 2u> previous;
-    } owners{{ComPtr<ID3D12Resource>(oldNative), {}}, {prepared.native, prepared.native}, {}};
+    } owners{{ComPtr<ID3D12Resource>(oldNative), {}}, {prepared, prepared}, {}};
     Registry::BindingRemoval retirement{};
     const Registry::ProjectedFamilyPublication publish{
         .publish = [](void* context) noexcept {
@@ -1513,6 +1513,7 @@ bool CheckExpansionPublication(FamilyFixture& fixture, Queue& reader, const Writ
 
     ComPtr<ID3D12Resource> readback;
     Recording record;
+    const auto expected = expectedBacking.subspan(sourceOrigin + marker, markerBytes);
     CHECK(SUCCEEDED(CreateBuffer(fixture.device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
         BufferDesc(2u * expected.size()), readback)) && record.Open(fixture, D3D12_COMMAND_LIST_TYPE_COPY));
     const UINT64 nativeMarker = warmBinding.nativeBaseOffset + marker;
@@ -1525,6 +1526,47 @@ bool CheckExpansionPublication(FamilyFixture& fixture, Queue& reader, const Writ
     both.insert(both.end(), expected.begin(), expected.end());
     CHECK(record.Close() && SUCCEEDED(record.Submit(reader, leases, fence)) && fence &&
           SUCCEEDED(reader.submission->Wait(fence)) && CheckReadback(*readback.Get(), both));
+
+    // A later window shares the last page of this replacement and extends it
+    // by one more page. CPU views of both previously copied GPU markers are stale.
+    constexpr auto newTailByte = std::byte{0x62};
+    const size_t oldPages = expectedBacking.size() / kPage;
+    const std::array tailPages{oldPages - 1u, oldPages};
+    CHECK(fixture.physical.OpenWindow(kJoin, tailPages) && fixture.CreateDeferred(kJoin));
+    std::memset(fixture.physical.Data(kJoin) + kPage, std::to_integer<int>(newTailByte), kPage);
+    auto* const tail = ScarlettResource::TryFromResource(fixture.views[kJoin].Get());
+    const auto& tailDesc = tail->ScarlettDesc();
+    const auto growth = registry->RegisterLazy(fixture.physical.Va(kJoin), tailDesc.Width,
+        fixture.views[kJoin].Get(), tail->PlannedNativeDesc(), &tailDesc);
+    WritableBufferFamilyPlan secondPlan;
+    const UINT64 extra = tailDesc.Width - kPage;
+    CHECK(growth.Valid() && PlanWritableBufferFamily(*registry, growth.Token(), secondPlan) == S_OK &&
+          secondPlan.nativeBytes == expectedBacking.size() + extra && secondPlan.members.size() == 3u);
+    const std::array sources{
+        WritableBufferMigrationSource{warmBinding, plan.physicalLayout},
+        WritableBufferMigrationSource{coldBinding, plan.physicalLayout}};
+    WritableBufferMigrationReservation nextReservation;
+    ID3D12Resource* const nextSources[]{newNative};
+    const HRESULT nextReservationHr = nextReservation.Acquire(nextSources);
+    if (FAILED(nextReservationHr)) {
+        std::fprintf(stderr, "First replacement has no successor-use state: 0x%08lX\n",
+            static_cast<DWORD>(nextReservationHr));
+    }
+    CHECK(SUCCEEDED(nextReservationHr));
+    ComPtr<ID3D12Resource> next;
+    CHECK(SUCCEEDED(PrepareWritableBufferReplacement(fixture.device, *reader.submission, secondPlan,
+              newNative->GetDesc(), sources, nextReservation, next)) && next);
+    std::vector<std::byte> expandedAgain(expectedBacking.begin(), expectedBacking.end());
+    expandedAgain.resize(static_cast<size_t>(secondPlan.nativeBytes), newTailByte);
+    ComPtr<ID3D12Resource> secondReadback;
+    Recording secondCopy;
+    CHECK(SUCCEEDED(CreateBuffer(fixture.device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
+        BufferDesc(secondPlan.nativeBytes), secondReadback)) && secondCopy.Open(fixture, D3D12_COMMAND_LIST_TYPE_COPY));
+    secondCopy.Copy(secondReadback.Get(), 0ull, next.Get(), 0ull, secondPlan.nativeBytes);
+    const std::array secondLeases{secondPlan.physicalLayout};
+    CHECK(secondCopy.Close() && SUCCEEDED(secondCopy.Submit(reader, secondLeases, fence)) &&
+          SUCCEEDED(reader.submission->Wait(fence)) && CheckReadback(*secondReadback.Get(), expandedAgain));
+    std::puts("PASS: second physical expansion preserves GPU data inherited from the first replacement");
 
     retirement.retirement.reset();
     CHECK(registry->AcquireNativeOwner(oldNative));
@@ -1618,16 +1660,16 @@ bool CheckExpansionCpuReclaim(FamilyFixture& fixture, Queue& producer, Queue& mi
     std::memset(gpuPages.data() + pageBytes, 0xE2, pageBytes);
     std::memcpy(gpuPages.data() + pageBytes + rewriteOffset, rewrite.data(), rewrite.size());
     std::memset(gpuPages.data() + pageBytes + newCpuOffset, 0xA9, newCpuBytes);
-    PreparedWritableBufferReplacement replacement;
+    ComPtr<ID3D12Resource> replacement;
     CHECK(SUCCEEDED(reservation.Acquire(sources)) &&
           SUCCEEDED(PrepareWritableBufferReplacement(fixture.device, *migrationQueue.submission, plan,
-              source.binding.scarlettDesc, {&source, 1u}, reservation, replacement)) && replacement.native);
+              source.binding.scarlettDesc, {&source, 1u}, reservation, replacement)) && replacement);
     ComPtr<ID3D12Resource> readback;
     Recording verify;
     CHECK(verify.Open(fixture, D3D12_COMMAND_LIST_TYPE_COPY) &&
           SUCCEEDED(CreateBuffer(fixture.device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
               BufferDesc(gpuPages.size()), readback)));
-    verify.Copy(readback.Get(), 0ull, replacement.native.Get(), nativeOrigin + firstPage, gpuPages.size());
+    verify.Copy(readback.Get(), 0ull, replacement.Get(), nativeOrigin + firstPage, gpuPages.size());
     UINT64 point = 0ull;
     CHECK(verify.Close() && SUCCEEDED(verify.Submit(migrationQueue, {}, point)) &&
           SUCCEEDED(migrationQueue.submission->Wait(point)) && CheckReadback(*readback.Get(), gpuPages));
@@ -1647,10 +1689,10 @@ bool RunExpansionMigrationOracle(FamilyFixture& fixture)
     Queue direct, secondWriter, migrationQueue;
     GpuGate initialUploadGate;
     CHECK(SUCCEEDED(fixture.device.CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&initialUploadGate.fence))));
-    std::vector<size_t> pages(expandedBytes / kPage);
+    std::vector<size_t> pages(expandedBytes / kPage + 1u);
     std::iota(pages.begin(), pages.end(), 0u);
     CHECK(EnableAsyncInitialUploads(fixture) && fixture.physical.AllocatePages(pages.size()) &&
-          fixture.physical.OpenWindow(kBridge, std::span(pages).subspan(sourceOrigin / kPage)) &&
+          fixture.physical.OpenWindow(kBridge, std::span(pages).subspan(sourceOrigin / kPage, sourceBytes / kPage)) &&
           fixture.physical.OpenWindow(kLeft, std::span(pages).first(peerBytes / kPage)));
     std::memset(fixture.physical.Data(kLeft), 0xA5, peerBytes);
     std::memset(fixture.physical.Data(kBridge) + overlap, 0x5C, sourceBytes - overlap);
@@ -1759,10 +1801,10 @@ bool RunExpansionMigrationOracle(FamilyFixture& fixture)
           hasFence(copyFence.Get(), copyValue) && hasFence(initialUpload.fence.Get(), initialUpload.value) &&
           hasFence(writerA.list->translatedReadbackFence.Get(), writerA.list->translatedReadbackValue));
 
-    PreparedWritableBufferReplacement prepared;
+    ComPtr<ID3D12Resource> prepared;
     CHECK(PrepareWritableBufferReplacement(fixture.device, *migrationQueue.submission,
               plan, desc, {&migrationSource, 1u}, reservation, prepared, 25u) == HRESULT_FROM_WIN32(ERROR_TIMEOUT) &&
-          !prepared.native && !migrationQueue.submission->ReferenceCompletionFence());
+          !prepared && !migrationQueue.submission->ReferenceCompletionFence());
     HRESULT migrationHr = E_FAIL;
     const std::unique_ptr<void, decltype(&CloseHandle)> done(CreateEventW(nullptr, TRUE, FALSE, nullptr), CloseHandle);
     const std::unique_ptr<void, decltype(&CloseHandle)> started(CreateEventW(nullptr, TRUE, FALSE, nullptr), CloseHandle);
@@ -1779,12 +1821,9 @@ bool RunExpansionMigrationOracle(FamilyFixture& fixture)
     const HRESULT signal = gate.fence->Signal(1ull);
     migrate.join();
     CHECK(waited && SUCCEEDED(uploaded) && SUCCEEDED(signal) && migrationHr == S_OK);
-    CHECK(prepared.native && prepared.native.Get() != oldBacking && prepared.native->GetDesc().Width == expandedBytes);
+    CHECK(prepared && prepared.Get() != oldBacking && prepared->GetDesc().Width == expandedBytes);
     CHECK(ScarlettResource::UnwrapIfMaterialized(source.Get()) == oldBacking &&
           !ScarlettResource::UnwrapIfMaterialized(peer.Get()));
-    CHECK(CheckExpansionPublication(fixture, migrationQueue, plan, migrationSource,
-        prepared, reservation, sourceOrigin, markerA, payloadA));
-    reservation.Release();
     CHECK(std::memcmp(fixture.physical.Data(kBridge) + markerA, payloadA.data(), payloadA.size()) != 0 &&
           std::memcmp(fixture.physical.Data(kBridge) + markerB, payloadB.data(), payloadB.size()) != 0);
 
@@ -1794,20 +1833,30 @@ bool RunExpansionMigrationOracle(FamilyFixture& fixture)
     std::memcpy(expected.data() + sourceOrigin + markerB, payloadB.data(), payloadB.size());
     std::memcpy(expected.data() + sourceOrigin + cpuOnlyOffset, cpuPayload.data(), cpuPayload.size());
     std::memcpy(expected.data() + sourceOrigin + suppressedOffset, cpuPayload.data(), cpuPayload.size());
+    CHECK(CheckExpansionPublication(fixture, migrationQueue, plan, migrationSource,
+        prepared, reservation, sourceOrigin, markerA, payloadA.size(), expected));
+    fixture.views[kJoin].Reset();
+    CHECK(fixture.physical.CloseWindow(kJoin));
+    reservation.Release();
     ComPtr<ID3D12Resource> readback;
     CHECK(SUCCEEDED(CreateBuffer(fixture.device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
         BufferDesc(expandedBytes), readback)));
     Recording reader;
     CHECK(reader.Open(fixture, D3D12_COMMAND_LIST_TYPE_COPY));
-    reader.Copy(readback.Get(), 0ull, prepared.native.Get(), 0ull, expandedBytes);
+    reader.Copy(readback.Get(), 0ull, prepared.Get(), 0ull, expandedBytes);
     UINT64 readValue = 0ull;
     CHECK(reader.Close() && SUCCEEDED(reader.Submit(migrationQueue, {}, readValue)) &&
           SUCCEEDED(migrationQueue.submission->Wait(readValue)) && CheckReadback(*readback.Get(), expected));
-    CHECK(prepared.gpuOwned.size() == 2u &&
-          prepared.gpuOwned[0].begin == sourceOrigin + markerA &&
-          prepared.gpuOwned[0].end == sourceOrigin + markerA + payloadA.size() &&
-          prepared.gpuOwned[1].begin == sourceOrigin + markerB &&
-          prepared.gpuOwned[1].end == sourceOrigin + markerB + payloadB.size());
+    ID3D12Resource* const replacementSources[]{prepared.Get()};
+    std::vector<WritableBufferRange> inherited;
+    CHECK(SUCCEEDED(reservation.Acquire(replacementSources)) &&
+          SUCCEEDED(reservation.GetAdmittedWrites(*prepared.Get(), inherited)) &&
+          inherited.size() == 2u &&
+          inherited[0].begin == sourceOrigin + markerA &&
+          inherited[0].end == sourceOrigin + markerA + payloadA.size() &&
+          inherited[1].begin == sourceOrigin + markerB &&
+          inherited[1].end == sourceOrigin + markerB + payloadB.size());
+    reservation.Release();
     std::puts("PASS: expanded title alias replacement preserves both GPU writers and CPU bytes under a suppressed copy");
     CHECK(CheckExpansionCpuReclaim(fixture, direct, migrationQueue, plan, migrationSource, sourceOrigin));
 
@@ -1834,10 +1883,10 @@ bool RunExpansionMigrationOracle(FamilyFixture& fixture)
     const std::array conflictingSources{migrationSource, peerSource};
     ID3D12Resource* const conflictingBackings[]{oldBacking, peerBacking};
     CHECK(SUCCEEDED(reservation.Acquire(conflictingBackings)));
-    auto* const accepted = prepared.native.Get();
+    auto* const accepted = prepared.Get();
     CHECK(PrepareWritableBufferReplacement(fixture.device, *migrationQueue.submission, plan, desc,
               conflictingSources, reservation, prepared) == DXGI_ERROR_UNSUPPORTED &&
-          prepared.native.Get() == accepted && prepared.gpuOwned.size() == 2u);
+          prepared.Get() == accepted);
     std::puts("PASS: expansion rejects conflicting GPU ownership across independent backings");
     return true;
 }
