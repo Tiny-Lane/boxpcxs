@@ -16,7 +16,39 @@ struct XMemCompatPhysicalLayoutLease;
 
 namespace pc_compat {
 
+namespace writable_buffer_detail {
+inline constexpr GUID TileHeapGuid{0x8e22ea25u, 0xa18bu, 0x4ae3u,
+    {0x9fu, 0x27u, 0x56u, 0x64u, 0xa1u, 0x26u, 0xa5u, 0xc2u}};
+}
+
+inline Microsoft::WRL::ComPtr<ID3D12Heap> ReferenceWritableBufferTileHeap(ID3D12Resource& buffer) noexcept
+{
+    Microsoft::WRL::ComPtr<IUnknown> value;
+    UINT bytes = sizeof(IUnknown*);
+    if (FAILED(buffer.GetPrivateData(writable_buffer_detail::TileHeapGuid, &bytes, value.GetAddressOf())) ||
+        bytes != sizeof(IUnknown*) || !value) return {};
+    Microsoft::WRL::ComPtr<ID3D12Heap> heap;
+    static_cast<void>(value.As(&heap));
+    return heap;
+}
+
+// Reserved buffers expose no D3D12 resource heap properties. The writable
+// family owns a real heap and records that exact heap on its native buffer.
+inline HRESULT GetBufferBackingHeapProperties(ID3D12Resource& buffer,
+    D3D12_HEAP_PROPERTIES* properties, D3D12_HEAP_FLAGS* flags) noexcept
+{
+    const HRESULT hr = buffer.GetHeapProperties(properties, flags);
+    if (hr != E_INVALIDARG) return hr;
+    const auto heap = ReferenceWritableBufferTileHeap(buffer);
+    if (!heap) return hr;
+    const auto desc = heap->GetDesc();
+    if (properties) *properties = desc.Properties;
+    if (flags) *flags = desc.Flags;
+    return S_OK;
+}
+
 struct WritableBufferUseState;
+struct WritableBufferTileLayout;
 struct PredicatedBufferCopyResult;
 
 struct WritableBufferQueueFence {
@@ -63,10 +95,12 @@ struct WritableBufferPredicateExecution {
 // Attach before publishing the native allocation to any GPU consumer.
 // A standalone layout is evidence for migration, not a live admission lease.
 HRESULT TrackWritableBufferUses(ID3D12Resource& buffer,
-    std::shared_ptr<XMemCompatPhysicalLayoutLease> standaloneLayout = {}) noexcept;
+    std::shared_ptr<XMemCompatPhysicalLayoutLease> standaloneLayout = {},
+    std::shared_ptr<const WritableBufferTileLayout> tiles = {}) noexcept;
 bool HasTrackedWritableBufferUses() noexcept;
 bool IsWritableBufferUseTracked(const ID3D12Resource* buffer) noexcept;
 std::shared_ptr<XMemCompatPhysicalLayoutLease> GetStandaloneWritableBufferLayout(const ID3D12Resource& buffer) noexcept;
+std::shared_ptr<const WritableBufferTileLayout> GetWritableBufferTileLayout(const ID3D12Resource& buffer) noexcept;
 std::shared_lock<SrwLock> LockWithoutWritableBufferUses();
 
 // A reservation gates native admission without holding any queue lock. It
@@ -88,6 +122,8 @@ public:
         return false;
     }
     std::span<const WritableBufferFencePoint> LastUses() const noexcept { return lastUses_; }
+    // For a tiled buffer, use canonical storage offsets. They are also valid
+    // native offsets in the buffer's one-to-one prefix.
     HRESULT GetAdmittedWrites(const ID3D12Resource& buffer, std::vector<WritableBufferRange>& out) const noexcept;
 
     void Release() noexcept;

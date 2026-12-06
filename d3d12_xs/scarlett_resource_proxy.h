@@ -2,6 +2,7 @@
 
 #include "scarlett_resource_format_policy.h"
 #include "scarlett_resource_registry.h"
+#include "memory/scarlett_writable_buffer_use.h"
 #include "../common/scarlett_native_unwrap.h"
 
 #include <windows.h>
@@ -1011,7 +1012,7 @@ public:
             }
             return S_OK;
         }
-        return native_->GetHeapProperties(heapProperties, heapFlags);
+        return GetBufferBackingHeapProperties(*native_.Get(), heapProperties, heapFlags);
     }
 
     // GDKX 261000 ID3D12Resource / ID3D12Resource1 / ID3D12Resource2 vtable slots

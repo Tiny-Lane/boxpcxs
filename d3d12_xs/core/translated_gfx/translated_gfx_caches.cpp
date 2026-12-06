@@ -594,7 +594,7 @@ const AttachmentMetaCacheEntry& QueryAttachmentMetaCached(
     }
     D3D12_HEAP_PROPERTIES heapProps{};
     bool isUploadOrReadback = false;
-    if (SUCCEEDED(res->GetHeapProperties(&heapProps, nullptr))) {
+    if (SUCCEEDED(GetBufferBackingHeapProperties(*res, &heapProps, nullptr))) {
         isUploadOrReadback =
             (heapProps.Type == D3D12_HEAP_TYPE_UPLOAD ||
              heapProps.Type == D3D12_HEAP_TYPE_READBACK);

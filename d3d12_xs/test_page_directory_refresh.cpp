@@ -1459,9 +1459,12 @@ static int CheckWritableBufferAliasFamily(ID3D12Device& device, bool required, b
         }
         // Initialize a real candidate, then change XMem topology before
         // publishing. Every token and proxy must still be cold on rejection.
-        const auto uploader = ScarlettUmaUploader::Create(&device);
+        const D3D12_COMMAND_QUEUE_DESC copyDesc{D3D12_COMMAND_LIST_TYPE_COPY, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
+        ComPtr<ID3D12CommandQueue> copyQueue;
+        CHECK(SUCCEEDED(device.CreateCommandQueue(&copyDesc, IID_PPV_ARGS(copyQueue.GetAddressOf()))));
+        ScarlettCommandSubmission copySubmission(copyQueue.Get());
         ComPtr<ID3D12Resource> stale;
-        CHECK(uploader && InitializeWritableBufferFamily(device, *uploader, plan,
+        CHECK(InitializeWritableBufferFamily(device, copySubmission, plan,
             members[0]->PlannedNativeDesc(), stale) == S_OK);
         void* spare = reserve(nullptr, page, MEM_RESERVE | xbox64k, 0x21ull, PAGE_READWRITE);
         CHECK(spare && map(spare, 1u, pfns.data() + 9u) == spare);

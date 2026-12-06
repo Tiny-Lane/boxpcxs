@@ -8,7 +8,7 @@
 namespace pc_compat {
 
 class ScarlettResource;
-class ScarlettUmaUploader;
+class ScarlettCommandSubmission;
 
 // One coordinator per device registry. The materialization callback enters
 // before taking any per-proxy lock.
@@ -18,6 +18,7 @@ public:
 
     ColdWritableBufferFamilies(ID3D12Device& device,
         std::shared_ptr<ScarlettResourceAddressRegistry> registry) noexcept;
+    ~ColdWritableBufferFamilies();
 
     HRESULT Materialize(ScarlettResource& seed, PrepareBackingFn prepareBacking = nullptr,
         void* context = nullptr) noexcept;
@@ -26,7 +27,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Device> device_;
     const std::shared_ptr<ScarlettResourceAddressRegistry> registry_;
     std::mutex mutex_;
-    std::shared_ptr<ScarlettUmaUploader> uploader_;
+    std::unique_ptr<ScarlettCommandSubmission> copyQueue_;
 };
 
 // The native backing owns the mapping lease. Callers collecting a list's

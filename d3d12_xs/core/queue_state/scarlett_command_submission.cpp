@@ -286,6 +286,13 @@ HRESULT ScarlettCommandSubmission::ExecuteWithCompletion(UINT count, ID3D12Comma
         (!listNeedsDecayAfter.empty() && listNeedsDecayAfter.size() != count)) {
         return E_INVALIDARG;
     }
+    if (const auto* tiles = admission.initialTiles) {
+        if (!tiles->buffer || !tiles->heap || physicalLayouts.empty() ||
+            tiles->heapStarts.empty() || tiles->heapStarts.size() > UINT_MAX ||
+            tiles->heapStarts.size() != tiles->tileCounts.size() || !tiles->virtualTileCount ||
+            std::find(keepAlive.begin(), keepAlive.end(), tiles->buffer) == keepAlive.end() ||
+            std::find(keepAlive.begin(), keepAlive.end(), tiles->heap) == keepAlive.end()) return E_INVALIDARG;
+    }
 
     // Any batches that could not be handed off to the background worker are
     // processed and released after mutex_ is unlocked.
@@ -523,6 +530,15 @@ HRESULT ScarlettCommandSubmission::ExecuteWithCompletion(UINT count, ID3D12Comma
             admission.writableBufferOwnership, *fence_.Get(), nextFenceValue, writableBufferFence_, admission.migration,
             admission.writableBufferPredicates);
         if (FAILED(hr)) return hr;
+        if (const auto* tiles = admission.initialTiles) {
+            // Batch retention and XMem validation are already in effect.
+            // A rejected admission cannot change the native tile mappings.
+            constexpr D3D12_TILED_RESOURCE_COORDINATE start{};
+            const D3D12_TILE_REGION_SIZE region{tiles->virtualTileCount, FALSE, 0u, 0u, 0u};
+            queue_->UpdateTileMappings(tiles->buffer, 1u, &start, &region, tiles->heap,
+                static_cast<UINT>(tiles->heapStarts.size()), nullptr, tiles->heapStarts.data(),
+                tiles->tileCounts.data(), D3D12_TILE_MAPPING_FLAG_NONE);
+        }
         sync_diag::Note(sync_diag::NativeSubmit, sync_diag::Ptr(queue_.Get()),
             sync_diag::Ptr(fence_.Get()), nextFenceValue, count,
             sync_diag::Ptr(lists[0]), sync_diag::Ptr(lists[count - 1]), commonPrologueCount);

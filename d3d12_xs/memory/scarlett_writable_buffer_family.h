@@ -5,6 +5,8 @@
 
 namespace pc_compat {
 
+struct WritableBufferTileLayout;
+
 struct WritableBufferFamilyMember {
     ScarlettResourceAddressRegistry::SpanMetadata binding;
     UINT64 nativeOrigin;
@@ -18,9 +20,11 @@ struct WritableBufferFamilySpan {
 
 struct WritableBufferFamilyPlan {
     std::vector<WritableBufferFamilyMember> members;
-    // Each backing byte appears once. Copying these CPU spans is only valid
-    // after the allocator excludes or migrates existing GPU-owned data.
+    // Offsets address canonical storage, including when several native
+    // virtual windows map to the same tile. Snapshot each byte at most once.
     std::vector<WritableBufferFamilySpan> cpuSpans;
+    std::shared_ptr<const WritableBufferTileLayout> tiles;
+    UINT64 storageBytes = 0ull;
     mapped_identity::PhysicalLayoutLease physicalLayout;
     UINT64 registryEpoch = 0ull;
     UINT64 mappingGeneration = 0ull;

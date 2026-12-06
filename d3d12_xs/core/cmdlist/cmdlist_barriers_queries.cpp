@@ -2786,7 +2786,7 @@ void STDMETHODCALLTYPE VTableResolveQueryDataX(
         !dstBinding.TranslateRange(nativeOffset, totalBytes) ||
         nativeOffset % sizeof(UINT64) != 0ull || nativeOffset > dstDesc.Width ||
         totalBytes > dstDesc.Width - nativeOffset ||
-        FAILED(dstNative->GetHeapProperties(&dstHeap, nullptr))) {
+        FAILED(GetBufferBackingHeapProperties(*dstNative, &dstHeap, nullptr))) {
         g_queryPredCounters.resolveSkippedInvalid.fetch_add(1ull, std::memory_order_relaxed);
         return;
     }
@@ -2912,7 +2912,7 @@ void STDMETHODCALLTYPE VTableSetPredicationX(
     if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
         nativeOffset > desc.Width ||
         sizeof(UINT64) > desc.Width - nativeOffset ||
-        FAILED(nativeBuf->GetHeapProperties(&predHeap, nullptr))) {
+        FAILED(GetBufferBackingHeapProperties(*nativeBuf, &predHeap, nullptr))) {
         clearDesktopPredication();
         g_queryPredCounters.predicationSkippedInvalid.fetch_add(1ull, std::memory_order_relaxed);
         return;

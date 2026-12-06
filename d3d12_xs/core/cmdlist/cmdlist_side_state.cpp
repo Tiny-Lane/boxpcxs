@@ -390,8 +390,8 @@ bool TryRecordPlacedBufferReadback(
 
     D3D12_HEAP_PROPERTIES dstHeap{};
     D3D12_HEAP_PROPERTIES srcHeap{};
-    if (FAILED(dstNative->GetHeapProperties(&dstHeap, nullptr)) ||
-        FAILED(srcNative->GetHeapProperties(&srcHeap, nullptr)) ||
+    if (FAILED(GetBufferBackingHeapProperties(*dstNative, &dstHeap, nullptr)) ||
+        FAILED(GetBufferBackingHeapProperties(*srcNative, &srcHeap, nullptr)) ||
         IsUploadHeapType(dstHeap.Type) ||
         (!titleBuffer->IsDefaultHeap() && dstHeap.Type != D3D12_HEAP_TYPE_READBACK) ||
         srcHeap.Type == D3D12_HEAP_TYPE_READBACK) {
@@ -2121,7 +2121,7 @@ HeapTransitionClass QueryHeapTransitionClassCached(
     }
     D3D12_HEAP_PROPERTIES heapProps{};
     auto cls = HeapTransitionClass::Unknown;
-    if (SUCCEEDED(resource->GetHeapProperties(&heapProps, nullptr))) {
+    if (SUCCEEDED(GetBufferBackingHeapProperties(*resource, &heapProps, nullptr))) {
         if (IsUploadHeapType(heapProps.Type)) {
             cls = HeapTransitionClass::Upload;
         } else if (heapProps.Type == D3D12_HEAP_TYPE_READBACK) {
@@ -2455,7 +2455,7 @@ bool TryQueueBufferCpuReadback(
         return false;
     }
     D3D12_HEAP_PROPERTIES dstHeap{};
-    if (FAILED(dstNative->GetHeapProperties(&dstHeap, nullptr))) {
+    if (FAILED(GetBufferBackingHeapProperties(*dstNative, &dstHeap, nullptr))) {
         return false;
     }
     const bool isReadbackHeap = (dstHeap.Type == D3D12_HEAP_TYPE_READBACK);
@@ -2735,7 +2735,7 @@ try
     if (!list->translatedPageDirectory->IsWritableTitleBufferRange(
             resolved.baseAddress + sliceOffset, sliceBytes, resolved.native.Get(), sliceOffset)) return SIZE_MAX;
     D3D12_HEAP_PROPERTIES heap{};
-    if (FAILED(resolved.native->GetHeapProperties(&heap, nullptr)) ||
+    if (FAILED(GetBufferBackingHeapProperties(*resolved.native.Get(), &heap, nullptr)) ||
         (heap.Type != D3D12_HEAP_TYPE_DEFAULT && heap.Type != D3D12_HEAP_TYPE_CUSTOM)) return SIZE_MAX;
     const auto fastProbe = ProbeFastXMemRegionForReadback(resolved.baseAddress + sliceOffset, sliceBytes);
     if (!fastProbe.confirmedCommittedWritable) {
@@ -4350,7 +4350,7 @@ void PrepareBoundedComputeUavReadbacks(
 
             D3D12_HEAP_PROPERTIES heap{};
             if (IsNativeResourceInPlaceTagged(writer.resource) ||
-                FAILED(writer.resource->GetHeapProperties(&heap, nullptr)) ||
+                FAILED(GetBufferBackingHeapProperties(*writer.resource, &heap, nullptr)) ||
                 (heap.Type != D3D12_HEAP_TYPE_DEFAULT && heap.Type != D3D12_HEAP_TYPE_CUSTOM)) continue;
 
             pc_compat::PlacedBufferReadback rb{};

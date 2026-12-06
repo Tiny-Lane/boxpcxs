@@ -1255,7 +1255,7 @@ bool InitializeBufferRecordLocked(
         }
         D3D12_HEAP_PROPERTIES heap{};
         D3D12_HEAP_FLAGS heapFlags{};
-        if (FAILED(nativeBuffer->GetHeapProperties(&heap, &heapFlags))) {
+        if (FAILED(GetBufferBackingHeapProperties(*nativeBuffer, &heap, &heapFlags))) {
             return false;
         }
         const UINT64 availableBytes = desc.Width - binding.nativeBaseOffset;

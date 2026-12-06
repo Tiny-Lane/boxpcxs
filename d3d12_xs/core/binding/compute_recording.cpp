@@ -388,7 +388,7 @@ bool ComputeCommandRecording::PrepareNativeVertexRead(ID3D12GraphicsCommandList*
         [resource](const TrackedUmaPoolState& state) { return state.resource == resource; });
     if (tracked == trackedUmaPoolStates_.end()) {
         D3D12_HEAP_PROPERTIES heap{};
-        if (FAILED(resource->GetHeapProperties(&heap, nullptr)) || heap.Type != D3D12_HEAP_TYPE_DEFAULT) {
+        if (FAILED(GetBufferBackingHeapProperties(*resource, &heap, nullptr)) || heap.Type != D3D12_HEAP_TYPE_DEFAULT) {
             return true;
         }
         try {

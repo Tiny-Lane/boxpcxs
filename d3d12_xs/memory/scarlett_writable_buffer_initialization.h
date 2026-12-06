@@ -9,14 +9,18 @@
 namespace pc_compat {
 
 class ScarlettCommandSubmission;
-class ScarlettUmaUploader;
 class WritableBufferMigrationReservation;
 
-// The caller reserves the deferred members and revalidates their registrations
-// and mappings before publishing. The uploader must stay device-owned and
-// unregistered for asynchronous uploads. Only a completed upload changes out.
+// The returned buffer keeps the physical heap and tile layout alive. It must
+// receive its initial mapping and data on a retained submission before use.
+HRESULT AllocateWritableBufferTiles(ID3D12Device& device, const D3D12_RESOURCE_DESC& compatibleDesc,
+    const std::shared_ptr<const WritableBufferTileLayout>& tiles,
+    Microsoft::WRL::ComPtr<ID3D12Resource>& out, Microsoft::WRL::ComPtr<ID3D12Heap>& outHeap) noexcept;
+
+// The caller revalidates the deferred registrations and mappings before
+// publishing. Only a completed upload changes out.
 HRESULT InitializeWritableBufferFamily(ID3D12Device& device,
-    ScarlettUmaUploader& synchronousUploader, const WritableBufferFamilyPlan& plan,
+    ScarlettCommandSubmission& copyQueue, const WritableBufferFamilyPlan& plan,
     const D3D12_RESOURCE_DESC& compatibleDesc, Microsoft::WRL::ComPtr<ID3D12Resource>& out) noexcept;
 
 struct WritableBufferMigrationSource {

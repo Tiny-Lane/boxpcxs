@@ -540,8 +540,10 @@ HRESULT MaterializeColdUmaBufferFamily(void* rawCtx, pc_compat::ScarlettResource
         ComPtr<ID3D12Device> desktop;
         const HRESULT hr = backing.GetDevice(IID_PPV_ARGS(desktop.GetAddressOf()));
         if (FAILED(hr)) return hr;
-        const UINT64 bytes = ComputeActualCommittedBytes(*desktop.Get(), backing, backing.GetDesc().Width);
-        // One default-heap allocation replaces the individual deferred charges.
+        const auto tileHeap = ReferenceWritableBufferTileHeap(backing);
+        const UINT64 bytes = tileHeap ? tileHeap->GetDesc().SizeInBytes :
+            ComputeActualCommittedBytes(*desktop.Get(), backing, backing.GetDesc().Width);
+        // Charge physical storage once, including when virtual tile windows overlap it.
         return pc_compat::ScarlettBackingBudgetTag::AttachResource(
             &backing, budget, bytes, true, life, &RetireNativeResourceIdentity);
     };

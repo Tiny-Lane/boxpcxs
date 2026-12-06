@@ -1,5 +1,8 @@
 #pragma once
 
+#include "memory/scarlett_writable_buffer_tiles.h"
+#include "memory/scarlett_writable_buffer_use.h"
+
 #include <windows.h>
 #include <d3d12.h>
 
@@ -606,6 +609,12 @@ private:
 
     void RecordWrite(ID3D12Resource* native, UINT64 begin, UINT64 end, bool hasRecording = false) noexcept
     {
+        if (begin < end) {
+            if (const auto tiles = GetWritableBufferTileLayout(*native)) {
+                RecordTiledWrite(*native, *tiles, begin, end, hasRecording);
+                return;
+            }
+        }
         Shard& shard = ShardFor(native);
         UINT64 knownBase = 0ull;
         UINT64 knownBytes = 0ull;
@@ -745,6 +754,47 @@ private:
         }
     }
 
+    void RecordTiledWrite(ID3D12Resource& native, const WritableBufferTileLayout& tiles,
+        UINT64 begin, UINT64 end, bool hasRecording) noexcept
+    {
+        auto& shard = ShardFor(&native);
+        AcquireSRWLockExclusive(&shard.lock);
+        try {
+            const bool existed = shard.entries.contains(&native);
+            auto& entry = GetOrCreateEntryLocked(shard, &native);
+            if (!hasRecording) entry.migrationOwnershipUnproven.store(true, std::memory_order_relaxed);
+            AdvanceEntryWriteEpochLocked(entry);
+            bool changed = false;
+            if (!entry.wholeResource) {
+                try {
+                    if (!begin && end >= tiles.NativeBytes()) {
+                        entry.wholeResource = true;
+                        entry.ranges.clear();
+                        changed = true;
+                    } else {
+                        tiles.VisitAliasedRanges(begin, end, [&](UINT64 first, UINT64 last) {
+                            if (!IsRangeContainedLocked(entry, first, last)) {
+                                AddRangeLocked(entry, first, last);
+                                changed = true;
+                            }
+                        });
+                    }
+                } catch (...) {
+                    // Never expose some physical aliases as CPU-owned after
+                    // a partial interval allocation failure.
+                    entry.wholeResource = true;
+                    entry.ranges.clear();
+                    entry.migrationOwnershipUnproven.store(true, std::memory_order_relaxed);
+                    changed = true;
+                }
+            }
+            if (!existed || changed) shard.writeEpoch.fetch_add(1ull, std::memory_order_release);
+        } catch (...) {
+            InvalidateUnknownWrites();
+        }
+        ReleaseSRWLockExclusive(&shard.lock);
+    }
+
 public:
     // Reclaims [begin, end) back to CPU ownership after a verified CPU write
     // (e.g. RO-guard fault, WriteWatch dirty sub-page, or explicit UMA upload)
@@ -768,12 +818,29 @@ public:
         if (shard.count.load(std::memory_order_acquire) == 0u) {
             return false;
         }
+        const auto tiles = GetWritableBufferTileLayout(*native);
         bool cleared = false;
         AcquireSRWLockExclusive(&shard.lock);
         const auto it = shard.entries.find(native);
         if (it != shard.entries.end()) {
             Entry& entry = it->second;
-            if (entry.wholeResource) {
+            if (tiles && (entry.wholeResource || !entry.ranges.empty())) {
+                try {
+                    // Reclaim all virtual aliases atomically. Keep the old
+                    // protection if allocating any split interval fails.
+                    auto ranges = entry.wholeResource ? std::vector<ByteRange>{{0ull, tiles->NativeBytes()}} : entry.ranges;
+                    bool changed = false;
+                    tiles->VisitAliasedRanges(begin, end, [&](UINT64 first, UINT64 last) {
+                        changed |= SubtractRange(ranges, first, last);
+                    });
+                    if (changed) {
+                        entry.ranges.swap(ranges);
+                        entry.wholeResource = false;
+                        cleared = true;
+                    }
+                } catch (...) {
+                }
+            } else if (entry.wholeResource) {
                 const UINT64 limit = (resourceBytes == 0ull) ? UINT64_MAX : resourceBytes;
                 if (begin < limit) {
                     const UINT64 clampedEnd = (std::min)(end, limit);
@@ -794,7 +861,10 @@ public:
                     }
                 }
             } else if (!entry.ranges.empty()) {
-                cleared = SubtractRangeLocked(entry, begin, end);
+                try {
+                    cleared = SubtractRange(entry.ranges, begin, end);
+                } catch (...) {
+                }
             }
             if (cleared) {
                 // Refresh clears recorder-side hazards here. The CPU upload
@@ -1324,9 +1394,8 @@ private:
         }
     }
 
-    static bool SubtractRangeLocked(Entry& entry, UINT64 begin, UINT64 end) noexcept
+    static bool SubtractRange(std::vector<ByteRange>& ranges, UINT64 begin, UINT64 end)
     {
-        auto& ranges = entry.ranges;
         auto it = std::upper_bound(ranges.begin(), ranges.end(), begin,
             [](UINT64 value, const ByteRange& r) noexcept { return value < r.end; });
         if (it == ranges.end() || it->begin >= end) {
@@ -1335,13 +1404,9 @@ private:
         // Single interval strictly containing [begin, end) splits into two.
         if (it->begin < begin && it->end > end) {
             const ByteRange right{end, it->end};
-            try {
-                it = ranges.insert(it + 1, right);
-                (it - 1)->end = begin;
-                return true;
-            } catch (...) {
-                return false;
-            }
+            it = ranges.insert(it + 1, right);
+            (it - 1)->end = begin;
+            return true;
         }
         if (it->begin < begin) {
             it->end = begin;

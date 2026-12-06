@@ -1363,25 +1363,25 @@ bool RunReservedBufferAliasOracle(ID3D12Device& device)
     };
     std::array<UINT64, 2u> affineOrigins{};
     UINT64 affineBytes = 0ull;
-    WritableBufferTileLayout layout;
+    const auto layout = std::make_shared<WritableBufferTileLayout>();
     const std::vector<UINT> expectedTiles{0u, 1u, 1u, 0u};
     CHECK(SolveWritableBufferAliasLayout(windows, affineOrigins, affineBytes) == DXGI_ERROR_UNSUPPORTED &&
-          BuildWritableBufferTileLayout(windows, layout) == S_OK && layout.heapTileOffsets == expectedTiles &&
-          layout.uniqueTileCount == 2u && layout.nativeOrigins[0] == 0u && layout.nativeOrigins[1] == windowBytes);
-    const UINT64 virtualBytes = layout.heapTileOffsets.size() * kPage;
-    const UINT64 physicalBytes = layout.uniqueTileCount * kPage;
+          BuildWritableBufferTileLayout(windows, *layout) == S_OK && layout->heapTileOffsets == expectedTiles &&
+          layout->uniqueTileCount == 2u && layout->nativeOrigins[0] == 0u && layout->nativeOrigins[1] == windowBytes);
+    const UINT64 virtualBytes = layout->NativeBytes();
+    const UINT64 physicalBytes = layout->StorageBytes();
     constexpr UINT64 wordOffset = 0x120ull;
-    const auto desc = BufferDesc(virtualBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-    const D3D12_HEAP_DESC heapDesc{physicalBytes, Heap(D3D12_HEAP_TYPE_DEFAULT), 0ull,
-        D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS};
+    const auto desc = BufferDesc(windowBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
     ComPtr<ID3D12Resource> buffer, upload, readback;
     ComPtr<ID3D12Heap> heap;
-    CHECK(SUCCEEDED(device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
-        IID_PPV_ARGS(buffer.GetAddressOf()))) &&
-        SUCCEEDED(device.CreateHeap(&heapDesc, IID_PPV_ARGS(heap.GetAddressOf()))));
-    UINT tiles = 0u;
-    device.GetResourceTiling(buffer.Get(), &tiles, nullptr, nullptr, nullptr, 0u, nullptr);
-    CHECK(tiles == layout.heapTileOffsets.size());
+    CHECK(AllocateWritableBufferTiles(device, desc, layout, buffer, heap) == S_OK);
+    {
+        const auto allocatedHeap = ReferenceWritableBufferTileHeap(*buffer.Get());
+        CHECK(allocatedHeap && allocatedHeap->GetDesc().SizeInBytes == physicalBytes &&
+              GetWritableBufferTileLayout(*buffer.Get()) == layout);
+    }
+    std::array<PhysicalLayoutLease, 1u> leases;
+    CHECK(mapped_identity::AcquireDirectPhysicalLayoutLease(queries, generation, leases.front()) == S_OK);
 
     std::vector<std::byte> initial(physicalBytes, std::byte{0x55});
     std::fill_n(initial.data(), kPage, std::byte{0x27});
@@ -1391,11 +1391,9 @@ bool RunReservedBufferAliasOracle(ID3D12Device& device)
     Queue producer, reader;
     CHECK(producer.Initialize(device, D3D12_COMMAND_LIST_TYPE_DIRECT) &&
           reader.Initialize(device, D3D12_COMMAND_LIST_TYPE_COPY));
-    constexpr D3D12_TILED_RESOURCE_COORDINATE begin{};
-    const D3D12_TILE_REGION_SIZE region{tiles, FALSE, 0u, 0u, 0u};
-    const std::vector<UINT> tileCounts(tiles, 1u);
-    producer.native->UpdateTileMappings(buffer.Get(), 1u, &begin, &region, heap.Get(),
-        tiles, nullptr, layout.heapTileOffsets.data(), tileCounts.data(), D3D12_TILE_MAPPING_FLAG_NONE);
+    const std::vector<UINT> tileCounts(layout->heapTileOffsets.size(), 1u);
+    const InitialBufferTileMapping mappings{buffer.Get(), heap.Get(), layout->heapTileOffsets,
+        tileCounts, static_cast<UINT>(tileCounts.size())};
 
     ComPtr<ID3D12RootSignature> rawRoot, typedRoot;
     ComPtr<ID3D12PipelineState> rawPipeline, typedPipeline;
@@ -1407,7 +1405,8 @@ bool RunReservedBufferAliasOracle(ID3D12Device& device)
     D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
     uav.Format = DXGI_FORMAT_R32_UINT;
     uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-    uav.Buffer.FirstElement = (layout.nativeOrigins[1] + kPage + wordOffset) / sizeof(UINT32);
+    const UINT64 aliasWord = layout->nativeOrigins[1] + kPage + wordOffset;
+    uav.Buffer.FirstElement = aliasWord / sizeof(UINT32);
     uav.Buffer.NumElements = 1u;
     device.CreateUnorderedAccessView(buffer.Get(), nullptr, &uav, descriptors->GetCPUDescriptorHandleForHeapStart());
 
@@ -1426,8 +1425,8 @@ bool RunReservedBufferAliasOracle(ID3D12Device& device)
     commands->ResourceBarrier(1u, &transition);
     commands->SetComputeRootSignature(rawRoot.Get());
     commands->SetPipelineState(rawPipeline.Get());
-    commands->SetComputeRootUnorderedAccessView(0u, buffer->GetGPUVirtualAddress() + layout.nativeOrigins[0] + wordOffset);
-    commands->Dispatch(1u, 1u, 1u);
+    commands->SetComputeRootUnorderedAccessView(0u, buffer->GetGPUVirtualAddress() + layout->nativeOrigins[0] + wordOffset);
+    commands->Dispatch(2u, 1u, 1u);
     // Flush before addressing the same tile through a different GPU VA.
     commands->ResourceBarrier(1u, &alias);
     ID3D12DescriptorHeap* const bound[]{descriptors.Get()};
@@ -1442,10 +1441,32 @@ bool RunReservedBufferAliasOracle(ID3D12Device& device)
     commands->ResourceBarrier(static_cast<UINT>(endBarriers.size()), endBarriers.data());
     CHECK(SUCCEEDED(commands->Close()));
     ID3D12CommandList* const lists[]{commands.Get()};
-    producer.native->ExecuteCommandLists(1u, lists);
-    ComPtr<ID3D12Fence> ready;
-    CHECK(SUCCEEDED(device.CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(ready.GetAddressOf()))) &&
-          SUCCEEDED(producer.native->Signal(ready.Get(), 1ull)) && SUCCEEDED(reader.native->Wait(ready.Get(), 1ull)));
+    const std::array writes{
+        WritableBufferOwnershipChange{buffer.Get(), {wordOffset, wordOffset + 8ull}, WritableBufferOwner::Gpu},
+        WritableBufferOwnershipChange{buffer.Get(), {aliasWord, aliasWord + 4ull}, WritableBufferOwner::Gpu},
+    };
+    IUnknown* const retained[]{buffer.Get(), heap.Get(), upload.Get(), allocator.Get(), descriptors.Get(),
+        rawRoot.Get(), typedRoot.Get(), rawPipeline.Get(), typedPipeline.Get()};
+    const SubmissionLayoutAdmission admission{.writableBufferOwnership = writes, .initialTiles = &mappings};
+    UINT64 produced = 0ull;
+    CHECK(SUCCEEDED(producer.submission->Execute(1u, lists, &produced, retained, false, false,
+        nullptr, nullptr, 0u, {}, leases, admission)) && produced &&
+        reader.WaitOn(producer, produced) && SUCCEEDED(producer.submission->Wait(produced)));
+    auto& tracker = GpuWrittenResourceTracker::Instance();
+    tracker.MarkRecordedWrite(buffer.Get(), aliasWord, aliasWord + 4ull);
+    tracker.MarkRecordedWrite(buffer.Get(), wordOffset + 4ull, wordOffset + 8ull);
+    CHECK(tracker.IsRangeWritten(buffer.Get(), wordOffset, 4ull) &&
+          tracker.IsRangeWritten(buffer.Get(), aliasWord + 4ull, 4ull) &&
+          !tracker.IsRangeWritten(buffer.Get(), wordOffset + 8ull, 4ull));
+    heap.Reset();
+    const auto retainedHeap = ReferenceWritableBufferTileHeap(*buffer.Get());
+    CHECK(retainedHeap && retainedHeap->GetDesc().SizeInBytes == physicalBytes);
+    WritableBufferMigrationReservation reservation;
+    ID3D12Resource* const tracked[]{buffer.Get()};
+    std::vector<WritableBufferRange> owned;
+    CHECK(SUCCEEDED(reservation.Acquire(tracked)) && SUCCEEDED(reservation.GetAdmittedWrites(*buffer.Get(), owned)) &&
+          owned.size() == 1u && owned[0].begin == wordOffset && owned[0].end == wordOffset + 8ull);
+    reservation.Release();
 
     ComPtr<ID3D12CommandAllocator> copyAllocator;
     ComPtr<ID3D12GraphicsCommandList> copy;
@@ -1455,19 +1476,181 @@ bool RunReservedBufferAliasOracle(ID3D12Device& device)
     copy->CopyBufferRegion(readback.Get(), 0ull, buffer.Get(), 0ull, virtualBytes);
     CHECK(SUCCEEDED(copy->Close()));
     ID3D12CommandList* const copies[]{copy.Get()};
-    reader.native->ExecuteCommandLists(1u, copies);
-    CHECK(SUCCEEDED(reader.native->Signal(ready.Get(), 2ull)) &&
-          WaitForFenceProgress(ready.Get(), 2ull, 5000u, &device) == S_OK && SUCCEEDED(device.GetDeviceRemovedReason()));
+    IUnknown* const readRetained[]{buffer.Get(), readback.Get(), copyAllocator.Get()};
+    const auto read = [&] {
+        UINT64 point = 0ull;
+        return SUCCEEDED(reader.submission->Execute(1u, copies, &point, readRetained,
+            false, false, nullptr, nullptr, 0u, {}, leases)) && point && SUCCEEDED(reader.submission->Wait(point));
+    };
+    CHECK(read() && SUCCEEDED(device.GetDeviceRemovedReason()));
 
-    const UINT32 incremented = 0x27272729u;
-    std::memcpy(initial.data() + wordOffset, &incremented, sizeof(incremented));
-    auto expected = initial;
-    expected.insert(expected.end(), initial.begin() + kPage, initial.end());
-    expected.insert(expected.end(), initial.begin(), initial.begin() + kPage);
-    CHECK(CheckReadback(*readback.Get(), expected));
+    const std::array<UINT32, 2u> incremented{0x27272729u, 0x27272728u};
+    std::memcpy(initial.data() + wordOffset, incremented.data(), sizeof(incremented));
+    const auto matches = [&] {
+        auto expected = initial;
+        expected.insert(expected.end(), initial.begin() + kPage, initial.end());
+        expected.insert(expected.end(), initial.begin(), initial.begin() + kPage);
+        return CheckReadback(*readback.Get(), expected);
+    };
+    CHECK(matches());
+
+    // A CPU upload through the second virtual view reclaims only those bytes
+    // from the same canonical owner. The adjacent GPU-written word survives.
+    constexpr UINT32 cpuWord = 0x01806C3Bu;
+    ComPtr<ID3D12Resource> reclaimUpload;
+    CHECK(MakeUpload(device, std::as_bytes(std::span(&cpuWord, 1u)), reclaimUpload) &&
+          SUCCEEDED(copyAllocator->Reset()) && SUCCEEDED(copy->Reset(copyAllocator.Get(), nullptr)));
+    copy->CopyBufferRegion(buffer.Get(), aliasWord, reclaimUpload.Get(), 0ull, sizeof(cpuWord));
+    CHECK(SUCCEEDED(copy->Close()));
+    const WritableBufferOwnershipChange reclaim{buffer.Get(), {aliasWord, aliasWord + sizeof(cpuWord)},
+        WritableBufferOwner::CpuUpload};
+    IUnknown* const reclaimRetained[]{buffer.Get(), reclaimUpload.Get(), copyAllocator.Get()};
+    UINT64 reclaimed = 0ull;
+    CHECK(SUCCEEDED(reader.submission->Execute(1u, copies, &reclaimed, reclaimRetained, false, false,
+          nullptr, nullptr, 0u, {}, leases, {.writableBufferOwnership = {&reclaim, 1u}})) && reclaimed &&
+          SUCCEEDED(reader.submission->Wait(reclaimed)) && SUCCEEDED(reservation.Acquire(tracked)) &&
+          SUCCEEDED(reservation.GetAdmittedWrites(*buffer.Get(), owned)) && owned.size() == 1u &&
+          owned[0].begin == wordOffset + sizeof(cpuWord) && owned[0].end == wordOffset + 8ull);
+    reservation.Release();
+    CHECK(tracker.ClearWrittenRange(buffer.Get(), aliasWord, aliasWord + sizeof(cpuWord)) &&
+          !tracker.IsRangeWritten(buffer.Get(), wordOffset, sizeof(cpuWord)) &&
+          tracker.IsRangeWritten(buffer.Get(), aliasWord + sizeof(cpuWord), sizeof(cpuWord)));
+    CHECK(SUCCEEDED(copyAllocator->Reset()) && SUCCEEDED(copy->Reset(copyAllocator.Get(), nullptr)));
+    copy->CopyBufferRegion(readback.Get(), 0ull, buffer.Get(), 0ull, virtualBytes);
+    CHECK(SUCCEEDED(copy->Close()) && read());
+    std::memcpy(initial.data() + wordOffset, &cpuWord, sizeof(cpuWord));
+    CHECK(matches());
     const auto luid = device.GetAdapterLuid();
     std::printf("PASS: reserved buffer shares a tile across nonadjacent GPU windows (LUID %08lx%08lx)\n",
         static_cast<unsigned long>(luid.HighPart), static_cast<unsigned long>(luid.LowPart));
+    std::puts("PASS: native admission and CPU reclaim use one ownership interval for tiled aliases");
+    return true;
+}
+
+bool RunTiledFamilyOracle(ID3D12Device& device, bool migrateLivePeer)
+{
+    // The bridge forces two different physical tiles to the same affine
+    // offset. The same conflict occurs in larger transitive XMem families.
+    constexpr std::array<size_t, 3u> left{0u, 1u, 2u}, right{3u, 4u, 5u};
+    constexpr std::array<size_t, 2u> bridge{2u, 4u};
+    const std::array<std::span<const size_t>, 3u> windows{left, bridge, right};
+    PhysicalFixture physical;
+    FamilyFixture fixture{device, physical};
+    CHECK(physical.Load() && physical.AllocatePages(6u));
+    std::vector<std::byte> expected(6ull * kPage);
+    for (size_t i = 0u; i < 6u; ++i) {
+        std::fill_n(expected.data() + i * kPage, kPage, static_cast<std::byte>(0x2Cu + 31u * i));
+    }
+    const auto create = [&](size_t index) {
+        const auto pages = windows[index];
+        CHECK(physical.OpenWindow(index, pages));
+        for (size_t i = 0u; i < pages.size(); ++i) {
+            std::memcpy(physical.Data(index) + i * kPage, expected.data() + pages[i] * kPage, kPage);
+        }
+        const auto desc = BufferDesc(pages.size() * kPage, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        CHECK(SUCCEEDED(ScarlettDevice::CreateUmaResource(&fixture.titleDevice, physical.Data(index), &desc,
+            IID_PPV_ARGS(fixture.views[index].GetAddressOf()), "0x428")) &&
+            !ScarlettResource::UnwrapIfMaterialized(fixture.views[index].Get()));
+        return true;
+    };
+    Queue producer, reader;
+    CHECK(producer.Initialize(device, D3D12_COMMAND_LIST_TYPE_DIRECT) &&
+          reader.Initialize(device, D3D12_COMMAND_LIST_TYPE_COPY));
+
+    ID3D12Resource* oldBacking = nullptr;
+    WritableBufferMigrationSource old;
+    constexpr UINT64 markerOffset = 0x180ull;
+    const auto marker = std::as_bytes(std::span(kGpuMarker));
+    if (migrateLivePeer) {
+        CHECK(EnableAsyncInitialUploads(fixture) && create(kRight));
+        oldBacking = ScarlettResource::Unwrap(fixture.views[kRight].Get());
+        CHECK(oldBacking && oldBacking->GetDesc().Width == right.size() * kPage);
+        const auto* proxy = ScarlettResource::TryFromResource(fixture.views[kRight].Get());
+        CHECK(proxy && fixture.registry->ResolveBufferRegistration(proxy->TitleRegistrationToken(), old.binding));
+        old.originalLayout = GetStandaloneWritableBufferLayout(*oldBacking);
+        CHECK(old.originalLayout);
+    }
+    CHECK(create(kLeft) && create(kBridge));
+    if (!migrateLivePeer) CHECK(create(kRight));
+    const auto* seed = ScarlettResource::TryFromResource(fixture.views[kLeft].Get());
+    WritableBufferFamilyPlan plan;
+    CHECK(seed && PlanWritableBufferFamily(*fixture.registry, seed->TitleRegistrationToken(), plan) == S_OK &&
+          plan.tiles && plan.members.size() == windows.size() && plan.storageBytes == 6ull * kPage);
+
+    ComPtr<ID3D12Resource> replacement;
+    ID3D12Resource* backing = nullptr;
+    const std::array layouts{plan.physicalLayout};
+    if (migrateLivePeer) {
+        // Submit through the tracked native backing. The old XMem mirror
+        // purposely retains its initial bytes, so a CPU copy cannot pass.
+        ComPtr<ID3D12Resource> upload;
+        Recording writer;
+        CHECK(MakeUpload(device, marker, upload) && writer.Open(fixture, D3D12_COMMAND_LIST_TYPE_DIRECT));
+        writer.Copy(oldBacking, kPage + markerOffset, upload.Get(), 0ull, marker.size());
+        WritableBufferMigrationReservation reservation;
+        ID3D12Resource* const source[]{oldBacking};
+        CHECK(SUCCEEDED(reservation.Acquire(source)));
+        for (const auto& use : reservation.LastUses()) {
+            CHECK(SUCCEEDED(producer.submission->WaitExternalFence(use.fence.Get(), use.value)));
+        }
+        reservation.Release();
+        UINT64 produced = 0ull;
+        CHECK(writer.Close() && SUCCEEDED(writer.Submit(producer, {}, produced)) && produced &&
+              SUCCEEDED(reservation.Acquire(source)));
+        CHECK(PrepareWritableBufferReplacement(device, *reader.submission, plan, old.binding.scarlettDesc,
+            {&old, 1u}, reservation, replacement) == S_OK && replacement);
+        backing = replacement.Get();
+        std::memcpy(expected.data() + 4ull * kPage + markerOffset, marker.data(), marker.size());
+    } else {
+        backing = ScarlettResource::Unwrap(fixture.views[kLeft].Get());
+        CHECK(backing && fixture.titleDevice.vramBudget->SnapshotStats().liveUmaL1Bytes == plan.storageBytes);
+        const auto lease = GetWritableBufferBackingLayout(*backing);
+        CHECK(lease);
+        ComPtr<ID3D12Resource> upload;
+        Recording writer;
+        CHECK(MakeUpload(device, marker, upload) && writer.Open(fixture, D3D12_COMMAND_LIST_TYPE_DIRECT));
+        writer.Copy(fixture.views[kLeft].Get(), 2ull * kPage + markerOffset, upload.Get(), 0ull, marker.size());
+        UINT64 produced = 0ull;
+        CHECK(writer.Close() && SUCCEEDED(writer.Submit(producer, {&lease, 1u}, produced)) &&
+              reader.WaitOn(producer, produced));
+        std::memcpy(expected.data() + 2ull * kPage + markerOffset, marker.data(), marker.size());
+    }
+    CHECK(backing && GetWritableBufferTileLayout(*backing) && backing->GetDesc().Width == plan.nativeBytes);
+
+    Recording copy;
+    std::array<ComPtr<ID3D12Resource>, windows.size()> readbacks;
+    CHECK(copy.Open(fixture, D3D12_COMMAND_LIST_TYPE_COPY));
+    for (size_t index = 0u; index < windows.size(); ++index) {
+        const auto bytes = windows[index].size() * kPage;
+        const auto member = std::find_if(plan.members.begin(), plan.members.end(), [&](const auto& candidate) {
+            return candidate.binding.baseAddress == physical.Va(index);
+        });
+        CHECK(member != plan.members.end() &&
+              SUCCEEDED(CreateBuffer(device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
+                  BufferDesc(bytes), readbacks[index])));
+        if (migrateLivePeer) {
+            copy.Copy(readbacks[index].Get(), 0ull, backing, member->nativeOrigin, bytes);
+        } else {
+            const auto* proxy = ScarlettResource::TryFromResource(fixture.views[index].Get());
+            const auto binding = proxy->SnapshotNativeBufferBinding();
+            CHECK(binding.native.Get() == backing && binding.origin == member->nativeOrigin);
+            copy.Copy(readbacks[index].Get(), 0ull, fixture.views[index].Get(), 0ull, bytes);
+        }
+    }
+    UINT64 completed = 0ull;
+    CHECK(copy.Close() && SUCCEEDED(copy.Submit(reader, layouts, completed)) &&
+          completed && SUCCEEDED(reader.submission->Wait(completed)));
+    for (size_t index = 0u; index < windows.size(); ++index) {
+        std::vector<std::byte> ordered;
+        for (size_t page : windows[index]) {
+            const auto bytes = std::span(expected).subspan(page * kPage, kPage);
+            ordered.insert(ordered.end(), bytes.begin(), bytes.end());
+        }
+        CHECK(CheckReadback(*readbacks[index].Get(), ordered));
+    }
+    std::puts(migrateLivePeer ?
+        "PASS: tiled replacement migrates admitted GPU bytes and initializes the remaining physical storage" :
+        "PASS: CreateUmaResource publishes a non-affine family with one charged physical heap");
     return true;
 }
 
@@ -2180,6 +2363,7 @@ try {
     const bool lateJoin = argc == 2 && std::strcmp(argv[1], "--join") == 0;
     const bool skinningLayout = argc == 2 && std::strcmp(argv[1], "--skinning-layout") == 0;
     const bool reservedBuffer = argc == 2 && std::strcmp(argv[1], "--reserved-buffer") == 0;
+    const bool tiledFamily = argc == 2 && std::strcmp(argv[1], "--tiled-family") == 0;
     const bool joinedShader = argc == 2 && std::strcmp(argv[1], "--join-shader") == 0;
     const bool expand = argc == 2 && std::strcmp(argv[1], "--expand") == 0;
     const bool reserve = argc == 2 && std::strcmp(argv[1], "--reserve") == 0;
@@ -2193,15 +2377,19 @@ try {
     const bool directHeap = argc == 3 && std::strcmp(argv[1], "--direct-heap") == 0;
     const bool standaloneHeap = argc == 3 && std::strcmp(argv[1], "--standalone-heap") == 0;
     const bool requireDependencies = argc == 2 && std::strcmp(argv[1], "--require") == 0;
-    if (argc != 1 && !lateJoin && !skinningLayout && !reservedBuffer && !joinedShader && !expand && !reserve && !indirect && !query && !titleQueue && !wholeCopy && !stagedCopy && !predicatedCopy && !busy && !directHeap &&
+    if (argc != 1 && !lateJoin && !skinningLayout && !reservedBuffer && !tiledFamily && !joinedShader && !expand && !reserve && !indirect && !query && !titleQueue && !wholeCopy && !stagedCopy && !predicatedCopy && !busy && !directHeap &&
         !standaloneHeap && !requireDependencies) {
-        std::fputs("usage: d3d12_xs_writable_alias_gpu_test.exe [--require|--join|--skinning-layout|--reserved-buffer|--join-shader|--expand|--reserve|--indirect|--query|--queue|--whole-copy|--staged-copy|--predicated-copy|--busy-admission|--direct-heap <dxcompiler.dll>|--standalone-heap <dxcompiler.dll>]\n", stderr);
+        std::fputs("usage: d3d12_xs_writable_alias_gpu_test.exe [--require|--join|--skinning-layout|--reserved-buffer|--tiled-family|--join-shader|--expand|--reserve|--indirect|--query|--queue|--whole-copy|--staged-copy|--predicated-copy|--busy-admission|--direct-heap <dxcompiler.dll>|--standalone-heap <dxcompiler.dll>]\n", stderr);
         return 2;
     }
     const bool strict = lateJoin || skinningLayout || joinedShader || expand || reserve || indirect || query || titleQueue || wholeCopy || stagedCopy || predicatedCopy || busy || directHeap ||
         standaloneHeap || requireDependencies;
     ComPtr<ID3D12Device> device;
     if (reservedBuffer) return CreateNativeDevice(device) && RunReservedBufferAliasOracle(*device.Get()) ? 0 : 1;
+    if (tiledFamily) {
+        return CreateNativeDevice(device) && RunTiledFamilyOracle(*device.Get(), false) &&
+            RunTiledFamilyOracle(*device.Get(), true) ? 0 : 1;
+    }
     if (skinningLayout) {
         return CreateNativeDevice(device) && RunSkinningLayoutOracle(*device.Get(), true) &&
             RunSkinningLayoutOracle(*device.Get(), false) ? 0 : 1;

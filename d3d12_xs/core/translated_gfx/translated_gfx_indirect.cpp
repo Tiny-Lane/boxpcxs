@@ -312,7 +312,7 @@ try
     if (remainingBytes < minRequiredBytes) return false;
     D3D12_HEAP_PROPERTIES heapProps{};
     bool isUpload = false;
-    if (SUCCEEDED(native->GetHeapProperties(&heapProps, nullptr))) {
+    if (SUCCEEDED(GetBufferBackingHeapProperties(*native.Get(), &heapProps, nullptr))) {
         if (heapProps.Type == D3D12_HEAP_TYPE_READBACK) return false;
         isUpload = heapProps.Type == D3D12_HEAP_TYPE_UPLOAD ||
                    heapProps.Type == D3D12_HEAP_TYPE_GPU_UPLOAD;

@@ -1,8 +1,8 @@
 #include "scarlett_writable_buffer_publication.h"
 #include "scarlett_writable_buffer_initialization.h"
 #include "scarlett_writable_buffer_use.h"
+#include "../scarlett_command_submission.h"
 #include "../scarlett_resource_proxy.h"
-#include "../uma_upload/uma_upload_recorder.h"
 #include "../../common/srw_lock.h"
 
 #include <algorithm>
@@ -234,7 +234,9 @@ HRESULT ScarlettResource::PublishColdWritableBufferFamily(
 try
 {
     if (members.size() < 2u || members.size() != plan.members.size() ||
-        !plan.physicalLayout || !plan.mappingGeneration || !plan.registryEpoch) return E_INVALIDARG;
+        !plan.physicalLayout || !plan.mappingGeneration || !plan.registryEpoch ||
+        !IsWritableBufferUseTracked(&initializedBacking) ||
+        GetWritableBufferTileLayout(initializedBacking) != plan.tiles) return E_INVALIDARG;
     const auto desc = initializedBacking.GetDesc();
     if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || desc.Width != plan.nativeBytes)
         return E_INVALIDARG;
@@ -297,11 +299,6 @@ try
     if (!tag->IndexBacking(initializedBacking)) return E_INVALIDARG;
     HRESULT hr = initializedBacking.SetPrivateDataInterface(kWritableBufferLayoutGuid, tag.Get());
     if (FAILED(hr)) return hr;
-    hr = TrackWritableBufferUses(initializedBacking);
-    if (FAILED(hr)) {
-        static_cast<void>(initializedBacking.SetPrivateDataInterface(kWritableBufferLayoutGuid, nullptr));
-        return hr;
-    }
     const XMemCompatPhysicalLayoutLease* const layout = plan.physicalLayout.get();
     hr = registry->AttachProjectedFamily(attachments, &initializedBacking, desc,
         plan.registryEpoch, {&layout, 1u}, plan.mappingGeneration, {});
@@ -331,6 +328,9 @@ try
 HRESULT ScarlettResource::JoinWritableBufferFamily(const WritableBufferFamilyPlan& plan) noexcept
 try
 {
+    // Relative linear origins do not establish a valid join into a tiled
+    // backing. A new window needs a live mapping or a replacement plan.
+    if (plan.tiles) return S_FALSE;
     const auto seed = std::find_if(plan.members.begin(), plan.members.end(), [&](const auto& member) {
         return member.binding.token == registration_.Token();
     });
@@ -346,7 +346,8 @@ try
         ScarlettResourceAddressRegistry::ResolvedEntry existing;
         if (!registry_->ResolveBufferRegistration(member.binding.token, existing) || !existing.native)
             return HRESULT_FROM_WIN32(ERROR_RETRY);
-        if (!existing.isProjectedBuffer || (backing && existing.native.Get() != backing.Get())) return S_FALSE;
+        if (!existing.isProjectedBuffer || GetWritableBufferTileLayout(*existing.native.Get()) ||
+            (backing && existing.native.Get() != backing.Get())) return S_FALSE;
         const bool memberAfterSeed = member.nativeOrigin >= seed->nativeOrigin;
         const UINT64 delta = memberAfterSeed ? member.nativeOrigin - seed->nativeOrigin :
             seed->nativeOrigin - member.nativeOrigin;
@@ -447,6 +448,8 @@ ColdWritableBufferFamilies::ColdWritableBufferFamilies(ID3D12Device& device,
     std::shared_ptr<ScarlettResourceAddressRegistry> registry) noexcept
     : device_(&device), registry_(std::move(registry)) {}
 
+ColdWritableBufferFamilies::~ColdWritableBufferFamilies() = default;
+
 HRESULT ColdWritableBufferFamilies::Materialize(ScarlettResource& seed,
     PrepareBackingFn prepareBacking, void* context) noexcept
 try
@@ -479,10 +482,16 @@ try
         members.push_back(proxy.Get());
         retained.push_back(std::move(proxy));
     }
-    if (!uploader_) uploader_ = ScarlettUmaUploader::Create(device_.Get());
-    if (!uploader_) return E_OUTOFMEMORY;
+    if (!copyQueue_) {
+        constexpr D3D12_COMMAND_QUEUE_DESC desc{D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL,
+            D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
+        Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+        hr = device_->CreateCommandQueue(&desc, IID_PPV_ARGS(queue.GetAddressOf()));
+        if (FAILED(hr)) return hr;
+        copyQueue_ = std::make_unique<ScarlettCommandSubmission>(queue.Get());
+    }
     Microsoft::WRL::ComPtr<ID3D12Resource> backing;
-    hr = InitializeWritableBufferFamily(*device_.Get(), *uploader_, plan, expected, backing);
+    hr = InitializeWritableBufferFamily(*device_.Get(), *copyQueue_, plan, expected, backing);
     if (hr == DXGI_ERROR_UNSUPPORTED) return S_FALSE;
     if (hr != S_OK) return hr;
     if (prepareBacking) {

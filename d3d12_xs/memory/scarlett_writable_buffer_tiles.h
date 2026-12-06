@@ -3,79 +3,67 @@
 #include "scarlett_buffer_alias_layout.h"
 
 #include <d3d12.h>
-#include <unordered_map>
-#include <utility>
+#include <algorithm>
+#include <vector>
 
 namespace pc_compat {
 
 struct WritableBufferTileLayout {
+    static constexpr UINT64 TileBytes = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES;
+
     std::vector<UINT64> nativeOrigins;
     std::vector<UINT> heapTileOffsets;
     UINT uniqueTileCount = 0u;
+    std::vector<UINT> aliasStarts;
+    std::vector<UINT> aliasTiles;
+
+    UINT64 StorageBytes() const noexcept { return UINT64{uniqueTileCount} * TileBytes; }
+    UINT64 NativeBytes() const noexcept { return heapTileOffsets.size() * TileBytes; }
+
+    // The first virtual tiles address the heap in order. Internal copies use
+    // this view so each physical byte appears once regardless of title aliases.
+    template <typename Visit>
+    void VisitStorageRanges(UINT64 begin, UINT64 end, Visit&& visit) const
+    {
+        end = (std::min)(end, NativeBytes());
+        while (begin < end) {
+            const size_t tile = static_cast<size_t>(begin / TileBytes);
+            const UINT64 inTile = begin % TileBytes;
+            const UINT64 storage = UINT64{heapTileOffsets[tile]} * TileBytes + inTile;
+            UINT64 bytes = (std::min)(end - begin, TileBytes - inTile);
+            for (size_t next = tile + 1u; begin + bytes < end &&
+                    heapTileOffsets[next] == UINT64{heapTileOffsets[tile]} + (next - tile); ++next) {
+                bytes += (std::min)(end - begin - bytes, TileBytes);
+            }
+            visit(begin, storage, bytes);
+            begin += bytes;
+        }
+    }
+
+    template <typename Visit>
+    void VisitAliasedRanges(UINT64 begin, UINT64 end, Visit&& visit) const
+    {
+        VisitStorageRanges(begin, end, [&](UINT64, UINT64 storage, UINT64 bytes) {
+            const UINT64 limit = storage + bytes;
+            while (storage < limit) {
+                const auto tile = static_cast<size_t>(storage / TileBytes);
+                const UINT64 inTile = storage % TileBytes;
+                const UINT64 part = (std::min)(limit - storage, TileBytes - inTile);
+                for (UINT i = aliasStarts[tile]; i < aliasStarts[tile + 1u]; ++i) {
+                    const UINT64 alias = UINT64{aliasTiles[i]} * TileBytes + inTile;
+                    visit(alias, alias + part);
+                }
+                storage += part;
+            }
+        });
+    }
 };
 
 // Give each window a linear virtual range and assign one heap tile to each
 // physical tile. A window can cross several physical runs, but D3D12 cannot
 // assemble one 64 KiB virtual tile from independently mapped 4 KiB pieces.
 // Keep the result unpublished until the caller validates its physical lease.
-inline HRESULT BuildWritableBufferTileLayout(std::span<const WritableBufferAliasWindow> windows,
-    WritableBufferTileLayout& out) noexcept
-try
-{
-    if (windows.empty()) return E_INVALIDARG;
-    constexpr UINT64 pageBytes = 4096ull;
-    constexpr UINT64 tileBytes = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES;
-    constexpr UINT64 tileMask = tileBytes - 1ull;
-    const auto firstByte = [](const XMemCompatPhysicalLayoutSpan& span) noexcept {
-        return span.firstPfn * pageBytes + (span.cpuVa & (pageBytes - 1ull));
-    };
-    WritableBufferTileLayout result;
-    result.nativeOrigins.reserve(windows.size());
-    std::unordered_map<UINT64, UINT> tileByPhysical;
-    for (const auto& window : windows) {
-        if (!window.logicalBytes || window.spans.empty()) return E_INVALIDARG;
-        const auto virtualBase = static_cast<UINT64>(result.heapTileOffsets.size()) * tileBytes;
-        const auto firstOffset = firstByte(window.spans.front()) & tileMask;
-        if (window.logicalBytes > UINT64_MAX - virtualBase - firstOffset) return E_BOUNDS;
-        const UINT64 virtualOrigin = virtualBase + firstOffset;
-        const UINT64 virtualLimit = virtualOrigin + window.logicalBytes;
-        if ((virtualLimit - 1ull) / tileBytes >= UINT_MAX) return E_BOUNDS;
-        result.nativeOrigins.push_back(virtualOrigin);
-
-        UINT64 covered = 0ull;
-        for (const auto& span : window.spans) {
-            if (span.sourceOffset >= window.logicalBytes) break;
-            if (span.sourceOffset != covered || !span.bytes || !span.firstPfn || !span.cpuVa ||
-                span.firstPfn > UINT64_MAX / pageBytes) return DXGI_ERROR_UNSUPPORTED;
-            UINT64 physical = firstByte(span);
-            UINT64 virtualAddress = virtualOrigin + covered;
-            UINT64 bytes = (std::min)(span.bytes, window.logicalBytes - covered);
-            if ((physical & tileMask) != (virtualAddress & tileMask) || bytes - 1ull > UINT64_MAX - physical) {
-                return DXGI_ERROR_UNSUPPORTED;
-            }
-            covered += bytes;
-            while (bytes) {
-                const UINT64 physicalTile = physical / tileBytes;
-                const auto slot = tileByPhysical.try_emplace(physicalTile, result.uniqueTileCount);
-                if (slot.second) ++result.uniqueTileCount;
-                const auto virtualTile = static_cast<size_t>(virtualAddress / tileBytes);
-                if (virtualTile == result.heapTileOffsets.size()) {
-                    result.heapTileOffsets.push_back(slot.first->second);
-                } else if (result.heapTileOffsets[virtualTile] != slot.first->second) {
-                    return DXGI_ERROR_UNSUPPORTED;
-                }
-                const UINT64 step = (std::min)(bytes, tileBytes - (virtualAddress & tileMask));
-                virtualAddress += step;
-                physical += step;
-                bytes -= step;
-            }
-        }
-        if (covered != window.logicalBytes) return DXGI_ERROR_UNSUPPORTED;
-    }
-    out = std::move(result);
-    return S_OK;
-}
-catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
-catch (const std::length_error&) { return E_OUTOFMEMORY; }
+HRESULT BuildWritableBufferTileLayout(std::span<const WritableBufferAliasWindow> windows,
+    WritableBufferTileLayout& out) noexcept;
 
 } // namespace pc_compat

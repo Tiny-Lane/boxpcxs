@@ -625,7 +625,7 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
                                 }
                                 D3D12_HEAP_PROPERTIES hp{};
                                 if (srcRes &&
-                                    SUCCEEDED(srcRes->GetHeapProperties(&hp, nullptr)) &&
+                                    SUCCEEDED(GetBufferBackingHeapProperties(*srcRes, &hp, nullptr)) &&
                                     hp.Type != D3D12_HEAP_TYPE_READBACK) {
                                     ComPtr<ID3D12Resource> shadowRes;
                                     if (AcquireUnalignedRawBufferShadow(

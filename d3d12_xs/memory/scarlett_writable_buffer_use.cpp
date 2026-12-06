@@ -1,4 +1,5 @@
 #include "scarlett_writable_buffer_use.h"
+#include "scarlett_writable_buffer_tiles.h"
 #include "../scarlett_gpu_written_tracker.h"
 #include "../../common/srw_lock.h"
 
@@ -25,6 +26,7 @@ struct WritableBufferUseState {
     const WritableBufferMigrationReservation* owner = nullptr;
     bool retired = false;
     std::shared_ptr<XMemCompatPhysicalLayoutLease> standaloneLayout;
+    std::shared_ptr<const WritableBufferTileLayout> tiles;
     std::vector<QueueUse> uses;
     std::vector<WritableBufferRange> admittedWrites;
     // Keep all later changes ordered behind the first unresolved predicate.
@@ -47,6 +49,7 @@ WritableBufferUseIndex& UseIndex()
 }
 
 std::atomic<size_t> gTrackedBufferCount{0u};
+std::atomic<size_t> gTrackedTiledBufferCount{0u};
 constexpr GUID kWritableBufferUseGuid{0x11d13e7du, 0x4e1bu, 0x4b7cu,
     {0x86, 0x37, 0xd1, 0x75, 0xe6, 0x17, 0x91, 0xf3}};
 
@@ -54,15 +57,19 @@ class WritableBufferUseTag final : public IUnknown {
 public:
     explicit WritableBufferUseTag(ID3D12Resource& buffer) noexcept : buffer_(&buffer) {}
 
-    HRESULT Index(std::shared_ptr<XMemCompatPhysicalLayoutLease> standaloneLayout)
+    HRESULT Index(std::shared_ptr<XMemCompatPhysicalLayoutLease> standaloneLayout,
+        std::shared_ptr<const WritableBufferTileLayout> tiles)
     {
         auto state = std::make_shared<WritableBufferUseState>();
         state->standaloneLayout = std::move(standaloneLayout);
+        state->tiles = std::move(tiles);
         auto& index = UseIndex();
         SrwExclusiveGuard lock(index.lock);
+        const bool tiled = state->tiles != nullptr;
         if (!index.states.try_emplace(buffer_, std::move(state)).second) return S_FALSE;
         index_ = &index;
         gTrackedBufferCount.fetch_add(1u, std::memory_order_release);
+        if (tiled) gTrackedTiledBufferCount.fetch_add(1u, std::memory_order_release);
         return S_OK;
     }
 
@@ -105,6 +112,7 @@ private:
             SrwExclusiveGuard lock(index_->lock);
             retired = index_->states.extract(buffer_);
             gTrackedBufferCount.fetch_sub(1u, std::memory_order_release);
+            if (!retired.empty() && retired.mapped()->tiles) gTrackedTiledBufferCount.fetch_sub(1u, std::memory_order_release);
         }
         // A prepared replacement can be dropped before registry publication.
         if (attached_) GpuWrittenResourceTracker::Instance().RetireNativeResource(buffer_);
@@ -159,13 +167,14 @@ void RemoveGpuOwnership(std::vector<WritableBufferRange>& ranges, WritableBuffer
     ranges.erase(first, past);
 }
 
-bool WouldChangeOwnership(std::span<const WritableBufferRange> ranges, const WritableBufferOwnershipChange& change) noexcept
+bool WouldChangeOwnership(std::span<const WritableBufferRange> ranges, WritableBufferRange range,
+    WritableBufferOwner owner) noexcept
 {
-    const auto first = std::upper_bound(ranges.begin(), ranges.end(), change.range.begin,
-        [](UINT64 begin, const auto& range) noexcept { return begin < range.end; });
-    const bool overlaps = first != ranges.end() && first->begin < change.range.end;
-    return change.owner == WritableBufferOwner::CpuUpload ? overlaps :
-        !overlaps || first->begin > change.range.begin || change.range.end > first->end;
+    const auto first = std::upper_bound(ranges.begin(), ranges.end(), range.begin,
+        [](UINT64 begin, const auto& existing) noexcept { return begin < existing.end; });
+    const bool overlaps = first != ranges.end() && first->begin < range.end;
+    return owner == WritableBufferOwner::CpuUpload ? overlaps :
+        !overlaps || first->begin > range.begin || range.end > first->end;
 }
 
 void ApplyOwnership(std::vector<WritableBufferRange>& ranges, WritableBufferRange range, WritableBufferOwner owner)
@@ -203,13 +212,14 @@ HRESULT FoldCompletedOwnership(std::vector<WritableBufferRange>& ranges,
 } // namespace
 
 HRESULT TrackWritableBufferUses(ID3D12Resource& buffer,
-    std::shared_ptr<XMemCompatPhysicalLayoutLease> standaloneLayout) noexcept
+    std::shared_ptr<XMemCompatPhysicalLayoutLease> standaloneLayout,
+    std::shared_ptr<const WritableBufferTileLayout> tiles) noexcept
 try
 {
     Microsoft::WRL::ComPtr<WritableBufferUseTag> tag;
     tag.Attach(new (std::nothrow) WritableBufferUseTag(buffer));
     if (!tag) return E_OUTOFMEMORY;
-    const HRESULT hr = tag->Index(std::move(standaloneLayout));
+    const HRESULT hr = tag->Index(std::move(standaloneLayout), std::move(tiles));
     return hr == S_OK ? tag->Attach() : hr;
 } catch (const std::bad_alloc&) {
     return E_OUTOFMEMORY;
@@ -237,6 +247,15 @@ std::shared_ptr<XMemCompatPhysicalLayoutLease> GetStandaloneWritableBufferLayout
     SrwSharedGuard lock(index.lock);
     const auto found = index.states.find(&buffer);
     return found == index.states.end() ? nullptr : found->second->standaloneLayout;
+}
+
+std::shared_ptr<const WritableBufferTileLayout> GetWritableBufferTileLayout(const ID3D12Resource& buffer) noexcept
+{
+    if (!gTrackedTiledBufferCount.load(std::memory_order_acquire)) return {};
+    auto& index = UseIndex();
+    SrwSharedGuard lock(index.lock);
+    const auto found = index.states.find(&buffer);
+    return found == index.states.end() ? nullptr : found->second->tiles;
 }
 
 std::shared_lock<SrwLock> LockWithoutWritableBufferUses()
@@ -395,29 +414,36 @@ try
             }
             completion = execution->completion;
         }
-        auto group = std::find_if(pending.begin(), pending.end(),
-            [&](const auto& item) { return &item.state == &state; });
-        if (group == pending.end()) {
-            if (FAILED(state.ownershipStatus)) continue;
-            if (state.deferredOwnership.empty() && !completion && !WouldChangeOwnership(state.admittedWrites, change)) {
-                continue;
+        const auto apply = [&](WritableBufferRange range) {
+            auto group = std::find_if(pending.begin(), pending.end(),
+                [&](const auto& item) { return &item.state == &state; });
+            if (group == pending.end()) {
+                if (FAILED(state.ownershipStatus)) return;
+                if (state.deferredOwnership.empty() && !completion &&
+                    !WouldChangeOwnership(state.admittedWrites, range, change.owner)) return;
+                pending.push_back({state, state.admittedWrites, state.deferredOwnership, S_OK});
+                group = std::prev(pending.end());
+                size_t folded = 0u;
+                const HRESULT hr = FoldCompletedOwnership(group->ranges, group->deferred, folded);
+                if (FAILED(hr) && hr != E_PENDING) {
+                    group->status = hr;
+                    group->deferred.clear();
+                    return;
+                }
+                group->deferred.erase(group->deferred.begin(), group->deferred.begin() + folded);
             }
-            pending.push_back({state, state.admittedWrites, state.deferredOwnership, S_OK});
-            group = std::prev(pending.end());
-            size_t folded = 0u;
-            const HRESULT hr = FoldCompletedOwnership(group->ranges, group->deferred, folded);
-            if (FAILED(hr) && hr != E_PENDING) {
-                group->status = hr;
-                group->deferred.clear();
-                continue;
+            if (FAILED(group->status)) return;
+            if (completion || !group->deferred.empty()) {
+                group->deferred.push_back({range, change.owner, completion});
+            } else {
+                ApplyOwnership(group->ranges, range, change.owner);
             }
-            group->deferred.erase(group->deferred.begin(), group->deferred.begin() + folded);
-        }
-        if (FAILED(group->status)) continue;
-        if (completion || !group->deferred.empty()) {
-            group->deferred.push_back({change.range, change.owner, std::move(completion)});
+        };
+        if (state.tiles) {
+            state.tiles->VisitStorageRanges(change.range.begin, change.range.end,
+                [&](UINT64, UINT64 storage, UINT64 bytes) { apply({storage, storage + bytes}); });
         } else {
-            ApplyOwnership(group->ranges, change.range, change.owner);
+            apply(change.range);
         }
     }
     // Allocation and validation are complete. From here until Execute, no

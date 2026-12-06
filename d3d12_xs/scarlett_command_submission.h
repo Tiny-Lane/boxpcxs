@@ -37,6 +37,16 @@ struct WritableBufferQueueFence;
 struct WritableBufferOwnershipChange;
 struct WritableBufferPredicateExecution;
 
+// A new reserved buffer's initial mapping. The submission retains the buffer
+// and its heap and enqueues this before the first list under the same lease.
+struct InitialBufferTileMapping {
+    ID3D12Resource* buffer = nullptr;
+    ID3D12Heap* heap = nullptr;
+    std::span<const UINT> heapStarts;
+    std::span<const UINT> tileCounts;
+    UINT virtualTileCount = 0u;
+};
+
 // Captures live dependencies after any replay wait and keeps their publication
 // guard active through native enqueue. Both callbacks run under the queue lock.
 struct SubmissionLayoutAdmission {
@@ -48,6 +58,7 @@ struct SubmissionLayoutAdmission {
     std::span<const WritableBufferOwnershipChange> writableBufferOwnership{};
     const WritableBufferMigrationReservation* migration = nullptr;
     std::span<const WritableBufferPredicateExecution> writableBufferPredicates{};
+    const InitialBufferTileMapping* initialTiles = nullptr;
 };
 
 struct SubmissionTimings {

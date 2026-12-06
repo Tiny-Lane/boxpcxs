@@ -5,7 +5,8 @@ namespace pc_compat::d3d12_internal {
 
 namespace {
 
-bool UnwrapPageableIfMaterialized(ID3D12Pageable* object, ID3D12Pageable*& outItem) noexcept
+bool UnwrapPageableIfMaterialized(ID3D12Pageable* object, ID3D12Pageable*& outItem,
+    ComPtr<ID3D12Heap>& heap) noexcept
 {
     outItem = nullptr;
     if (!object) {
@@ -18,7 +19,10 @@ bool UnwrapPageableIfMaterialized(ID3D12Pageable* object, ID3D12Pageable*& outIt
             // Unmaterialized lazy ScarlettResource: skip without forcing VRAM allocation.
             return false;
         }
-        outItem = native;
+        if (GetWritableBufferTileLayout(*native)) heap = ReferenceWritableBufferTileHeap(*native);
+        // The heap owns residency for a reserved buffer, while its projection
+        // and VA remain valid even if the physical pages are evicted.
+        outItem = heap ? static_cast<ID3D12Pageable*>(heap.Get()) : static_cast<ID3D12Pageable*>(native);
         return true;
     }
     void* allocView = nullptr;
@@ -37,15 +41,18 @@ bool UnwrapPageableIfMaterialized(ID3D12Pageable* object, ID3D12Pageable*& outIt
 }
 
 // Do not materialize lazy resources merely to change residency.
-std::vector<ID3D12Pageable*> CollectMaterializedPageables(UINT count, ID3D12Pageable* const* objects)
+std::vector<ID3D12Pageable*> CollectMaterializedPageables(UINT count, ID3D12Pageable* const* objects,
+    std::vector<ComPtr<ID3D12Heap>>& heaps)
 {
     std::vector<ID3D12Pageable*> unwrapped;
     unwrapped.reserve(count);
     for (UINT i = 0; i < count; ++i) {
         ID3D12Pageable* item = nullptr;
-        if (!UnwrapPageableIfMaterialized(objects[i], item)) {
+        ComPtr<ID3D12Heap> heap;
+        if (!UnwrapPageableIfMaterialized(objects[i], item, heap)) {
             continue;
         }
+        if (heap) heaps.push_back(std::move(heap));
         unwrapped.push_back(item);
     }
     return unwrapped;
@@ -69,7 +76,8 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::MakeResident(
     if (!objects || count == 0u) {
         return self->desktop->MakeResident(count, objects);
     }
-    const auto unwrapped = CollectMaterializedPageables(count, objects);
+    std::vector<ComPtr<ID3D12Heap>> heaps;
+    const auto unwrapped = CollectMaterializedPageables(count, objects, heaps);
     if (unwrapped.empty()) {
         return S_OK;
     }
@@ -83,7 +91,8 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::Evict(
     if (!objects || count == 0u) {
         return self->desktop->Evict(count, objects);
     }
-    const auto unwrapped = CollectMaterializedPageables(count, objects);
+    std::vector<ComPtr<ID3D12Heap>> heaps;
+    const auto unwrapped = CollectMaterializedPageables(count, objects, heaps);
     if (unwrapped.empty()) {
         return S_OK;
     }

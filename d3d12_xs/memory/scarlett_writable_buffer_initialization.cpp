@@ -1,7 +1,8 @@
 #include "scarlett_writable_buffer_initialization.h"
+#include "scarlett_writable_buffer_tiles.h"
 #include "../scarlett_command_submission.h"
 #include "../scarlett_gpu_written_tracker.h"
-#include "../uma_upload/uma_upload_recorder.h"
+#include "../uma_upload/uma_upload_memory.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -38,26 +39,51 @@ bool IsBufferMember(const WritableBufferFamilyMember& member, UINT64 nativeBytes
            member.nativeOrigin < nativeBytes && logicalBytes <= nativeBytes - member.nativeOrigin;
 }
 
-bool IsMemberSlice(const WritableBufferFamilySpan& span, const WritableBufferFamilyMember& member) noexcept
+bool IsMemberSlice(const WritableBufferFamilyPlan& plan, const WritableBufferFamilySpan& span,
+    const WritableBufferFamilyMember& member) noexcept
 {
-    if (span.titleVa < member.binding.baseAddress || span.nativeOffset < member.nativeOrigin) return false;
+    if (span.titleVa < member.binding.baseAddress) return false;
     const UINT64 titleOffset = span.titleVa - member.binding.baseAddress;
     const UINT64 logicalBytes = member.binding.scarlettDesc.Width;
-    return titleOffset == span.nativeOffset - member.nativeOrigin && titleOffset < logicalBytes &&
-           span.bytes <= logicalBytes - titleOffset;
+    if (titleOffset >= logicalBytes || span.bytes > logicalBytes - titleOffset) return false;
+    const UINT64 native = member.nativeOrigin + titleOffset;
+    if (!plan.tiles) return span.nativeOffset == native;
+    bool matches = false;
+    plan.tiles->VisitStorageRanges(native, native + span.bytes, [&](UINT64, UINT64 storage, UINT64 bytes) noexcept {
+        matches |= storage == span.nativeOffset && bytes == span.bytes;
+    });
+    return matches;
 }
 
 bool HasCompleteCpuCoverage(const WritableBufferFamilyPlan& plan) noexcept
 {
     UINT64 cursor = 0ull;
     for (const auto& span : plan.cpuSpans) {
-        if (span.nativeOffset != cursor || !span.bytes || span.bytes > plan.nativeBytes - cursor ||
+        if (span.nativeOffset < cursor || (!plan.tiles && span.nativeOffset != cursor) || !span.bytes ||
+            span.nativeOffset >= plan.storageBytes || span.bytes > plan.storageBytes - span.nativeOffset ||
             std::none_of(plan.members.begin(), plan.members.end(), [&](const WritableBufferFamilyMember& member) {
-                return IsMemberSlice(span, member);
+                return IsMemberSlice(plan, span, member);
             })) return false;
-        cursor += span.bytes;
+        cursor = span.nativeOffset + span.bytes;
     }
-    return cursor == plan.nativeBytes;
+    if (!plan.tiles) return cursor == plan.storageBytes && cursor == plan.nativeBytes;
+    if (plan.storageBytes != plan.tiles->StorageBytes() || plan.nativeBytes != plan.tiles->NativeBytes()) return false;
+    for (const auto& member : plan.members) {
+        bool complete = true;
+        plan.tiles->VisitStorageRanges(member.nativeOrigin, member.nativeOrigin + member.binding.scarlettDesc.Width,
+            [&](UINT64, UINT64 begin, UINT64 bytes) noexcept {
+                const UINT64 end = begin + bytes;
+                auto span = std::upper_bound(plan.cpuSpans.begin(), plan.cpuSpans.end(), begin,
+                    [](UINT64 byte, const auto& item) { return byte < item.nativeOffset + item.bytes; });
+                while (span != plan.cpuSpans.end() && span->nativeOffset <= begin && begin < end) {
+                    begin = span->nativeOffset + span->bytes;
+                    ++span;
+                }
+                complete &= begin >= end;
+            });
+        if (!complete) return false;
+    }
+    return true;
 }
 
 struct CpuSnapshot {
@@ -98,7 +124,7 @@ struct MigrationCopy {
     UINT64 bytes;
 };
 
-HRESULT AppendOwnedCopies(const WritableBufferFamilyMember& member,
+HRESULT AppendOwnedCopies(const WritableBufferFamilyPlan& plan, const WritableBufferFamilyMember& member,
     const ScarlettResourceAddressRegistry::ResolvedEntry& source,
     const WritableBufferMigrationReservation& reservation,
     std::vector<MigrationCopy>& copies)
@@ -111,11 +137,13 @@ HRESULT AppendOwnedCopies(const WritableBufferFamilyMember& member,
         reinterpret_cast<UINT_PTR>(native) != member.binding.nativeIdentity)
         return HRESULT_FROM_WIN32(ERROR_RETRY);
 
+    const auto sourceTiles = GetWritableBufferTileLayout(*native);
     D3D12_HEAP_PROPERTIES heap{};
     const auto desc = native->GetDesc();
+    const bool defaultHeap = SUCCEEDED(GetBufferBackingHeapProperties(*native, &heap, nullptr)) &&
+        heap.Type == D3D12_HEAP_TYPE_DEFAULT;
     if (!IsStandardBufferDesc(desc) || source.nativeBaseOffset > desc.Width ||
-        logicalBytes > desc.Width - source.nativeBaseOffset ||
-        FAILED(native->GetHeapProperties(&heap, nullptr)) || heap.Type != D3D12_HEAP_TYPE_DEFAULT)
+        logicalBytes > desc.Width - source.nativeBaseOffset || !defaultHeap)
         return DXGI_ERROR_UNSUPPORTED;
 
     if (GpuWrittenResourceTracker::Instance().HasUnprovenMigrationOwnership(native))
@@ -123,12 +151,27 @@ HRESULT AppendOwnedCopies(const WritableBufferFamilyMember& member,
     std::vector<WritableBufferRange> owned;
     const HRESULT hr = reservation.GetAdmittedWrites(*native, owned);
     if (FAILED(hr)) return hr;
-    const UINT64 end = source.nativeBaseOffset + logicalBytes;
-    for (const auto& range : owned) {
-        const UINT64 first = (std::max)(range.begin, source.nativeBaseOffset);
-        const UINT64 last = (std::min)(range.end, end);
-        if (first < last) copies.push_back({native, first,
-            member.nativeOrigin + (first - source.nativeBaseOffset), last - first});
+    const auto collect = [&](UINT64 nativeStart, UINT64 storedStart, UINT64 bytes) {
+        const UINT64 end = storedStart + bytes;
+        auto range = std::upper_bound(owned.begin(), owned.end(), storedStart,
+            [](UINT64 value, const auto& write) { return value < write.end; });
+        for (; range != owned.end() && range->begin < end; ++range) {
+            const UINT64 first = (std::max)(range->begin, storedStart);
+            const UINT64 length = (std::min)(range->end, end) - first;
+            const UINT64 dest = member.nativeOrigin + (nativeStart - source.nativeBaseOffset) + (first - storedStart);
+            if (plan.tiles) {
+                plan.tiles->VisitStorageRanges(dest, dest + length, [&](UINT64 va, UINT64 storage, UINT64 part) {
+                    copies.push_back({native, first + (va - dest), storage, part});
+                });
+            } else {
+                copies.push_back({native, first, dest, length});
+            }
+        }
+    };
+    if (sourceTiles) {
+        sourceTiles->VisitStorageRanges(source.nativeBaseOffset, source.nativeBaseOffset + logicalBytes, collect);
+    } else {
+        collect(source.nativeBaseOffset, source.nativeBaseOffset, logicalBytes);
     }
     return S_OK;
 }
@@ -230,55 +273,61 @@ HRESULT WaitForCompletedSourceUses(std::span<const WritableBufferFencePoint> use
 
 } // namespace
 
-HRESULT InitializeWritableBufferFamily(ID3D12Device& device,
-    ScarlettUmaUploader& synchronousUploader, const WritableBufferFamilyPlan& plan,
-    const D3D12_RESOURCE_DESC& compatibleDesc, Microsoft::WRL::ComPtr<ID3D12Resource>& out) noexcept
+HRESULT AllocateWritableBufferTiles(ID3D12Device& device, const D3D12_RESOURCE_DESC& compatibleDesc,
+    const std::shared_ptr<const WritableBufferTileLayout>& tiles,
+    Microsoft::WRL::ComPtr<ID3D12Resource>& out, Microsoft::WRL::ComPtr<ID3D12Heap>& outHeap) noexcept
 {
-    if (plan.members.size() < 2u || !plan.physicalLayout || !plan.nativeBytes ||
-        uma_upload::IsAsyncImmediateUploader(&synchronousUploader)) {
-        return E_INVALIDARG;
+    if (!tiles || !tiles->uniqueTileCount || tiles->uniqueTileCount > tiles->heapTileOffsets.size() ||
+        tiles->heapTileOffsets.size() > UINT_MAX || !IsStandardBufferDesc(compatibleDesc) ||
+        compatibleDesc.Flags != D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) return E_INVALIDARG;
+    for (size_t i = 0u; i < tiles->heapTileOffsets.size(); ++i) {
+        const UINT physicalTile = tiles->heapTileOffsets[i];
+        if (physicalTile >= tiles->uniqueTileCount || (i < tiles->uniqueTileCount && physicalTile != i)) return E_INVALIDARG;
     }
-    if (plan.nativeBytes > ScarlettUmaUploader::kMaxSingleUploadBytes ||
-        !IsStandardBufferDesc(compatibleDesc) || compatibleDesc.Flags != D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS ||
-        std::any_of(plan.members.begin(), plan.members.end(), [&](const WritableBufferFamilyMember& member) {
-            return !IsBufferMember(member, plan.nativeBytes) || member.binding.hasNative || member.binding.isProjectedBuffer;
-        })) return DXGI_ERROR_UNSUPPORTED;
-    if (!HasCompleteCpuCoverage(plan)) return E_INVALIDARG;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS features{};
+    const HRESULT featureHr = device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &features, sizeof(features));
+    if (FAILED(featureHr)) return featureHr;
+    if (features.TiledResourcesTier == D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED) return DXGI_ERROR_UNSUPPORTED;
 
-    const size_t size = static_cast<size_t>(plan.nativeBytes);
-    std::unique_ptr<std::byte[]> bytes(new (std::nothrow) std::byte[size]);
-    if (!bytes) return E_OUTOFMEMORY;
-    CpuSnapshot snapshot{plan.cpuSpans, bytes.get()};
-    const XMemCompatPhysicalLayoutLease* const lease = plan.physicalLayout.get();
-    HRESULT hr = mapped_identity::WithPhysicalLayoutLeases({&lease, 1u}, &CopyCpuSnapshot, &snapshot);
-    if (hr != S_OK) return FAILED(hr) ? hr : E_UNEXPECTED;
-
-    // Allocate and finish the one-time upload after releasing the XMem locks.
+    auto desc = compatibleDesc;
+    desc.Width = tiles->NativeBytes();
     Microsoft::WRL::ComPtr<ID3D12Resource> candidate;
-    hr = AllocateWritableBacking(device, compatibleDesc, plan.nativeBytes, candidate);
+    HRESULT hr = device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+        IID_PPV_ARGS(candidate.GetAddressOf()));
     if (FAILED(hr)) return hr;
+    UINT count = 0u;
+    device.GetResourceTiling(candidate.Get(), &count, nullptr, nullptr, nullptr, 0u, nullptr);
+    if (count != tiles->heapTileOffsets.size()) return DXGI_ERROR_UNSUPPORTED;
 
-    hr = synchronousUploader.UploadBufferNow(*candidate.Get(), bytes.get(), plan.nativeBytes, 0ull,
-                                            D3D12_RESOURCE_STATE_COMMON, /*skipIfAllZero=*/false);
+    const D3D12_HEAP_DESC heapDesc{tiles->StorageBytes(),
+        {D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u},
+        D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS};
+    Microsoft::WRL::ComPtr<ID3D12Heap> heap;
+    hr = device.CreateHeap(&heapDesc, IID_PPV_ARGS(heap.GetAddressOf()));
+    if (FAILED(hr)) return hr;
+    hr = candidate->SetPrivateDataInterface(writable_buffer_detail::TileHeapGuid, heap.Get());
+    if (FAILED(hr)) return hr;
+    hr = TrackWritableBufferUses(*candidate.Get(), {}, tiles);
     if (hr != S_OK) return FAILED(hr) ? hr : E_UNEXPECTED;
     out = std::move(candidate);
+    outHeap = std::move(heap);
     return S_OK;
 }
 
-HRESULT PrepareWritableBufferReplacement(ID3D12Device& device,
+namespace {
+
+HRESULT PrepareWritableBufferBacking(ID3D12Device& device,
     ScarlettCommandSubmission& copyQueue, const WritableBufferFamilyPlan& plan,
     const D3D12_RESOURCE_DESC& compatibleDesc, std::span<const WritableBufferMigrationSource> sources,
-    const WritableBufferMigrationReservation& reservation, Microsoft::WRL::ComPtr<ID3D12Resource>& out,
-    DWORD waitBudgetMs) noexcept
-try
+    const WritableBufferMigrationReservation* reservation, Microsoft::WRL::ComPtr<ID3D12Resource>& out,
+    DWORD waitBudgetMs)
 {
     const auto sourceCount = std::count_if(plan.members.begin(), plan.members.end(),
         [](const auto& member) { return member.binding.hasNative; });
-    if (plan.members.size() < 2u || !plan.physicalLayout || sources.empty() ||
+    if (plan.members.size() < 2u || !plan.physicalLayout || static_cast<bool>(sourceCount) != (reservation != nullptr) ||
         static_cast<size_t>(sourceCount) != sources.size()) return E_INVALIDARG;
     if (!IsStandardBufferDesc(compatibleDesc) ||
         compatibleDesc.Flags != D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS ||
-        plan.nativeBytes > ScarlettUmaUploader::kMaxSingleUploadBytes ||
         std::any_of(plan.members.begin(), plan.members.end(), [&](const auto& member) {
             return !IsBufferMember(member, plan.nativeBytes);
         })) return DXGI_ERROR_UNSUPPORTED;
@@ -290,7 +339,7 @@ try
 
     // A producer can be waiting on later title work. Keep the copy queue free
     // of that dependency so an aborted reservation can safely resume access.
-    const auto priorUses = reservation.LastUses();
+    const auto priorUses = reservation ? reservation->LastUses() : std::span<const WritableBufferFencePoint>{};
     hr = WaitForCompletedSourceUses(priorUses, waitBudgetMs);
     if (FAILED(hr)) return hr;
 
@@ -307,10 +356,10 @@ try
         if (source == sources.end() || !source->originalLayout) return E_INVALIDARG;
         leases.push_back(source->originalLayout);
         auto* native = source->binding.native.Get();
-        if (!native || !reservation.Covers(*native)) return E_INVALIDARG;
+        if (!native || !reservation->Covers(*native)) return E_INVALIDARG;
         keepAlive.push_back(native);
         writeEpochs.push_back(tracker.ShardWriteEpoch(native));
-        hr = AppendOwnedCopies(member, source->binding, reservation, gpuCopies);
+        hr = AppendOwnedCopies(plan, member, source->binding, *reservation, gpuCopies);
         if (FAILED(hr)) return hr;
     }
     hr = MergeOwnedCopies(gpuCopies);
@@ -327,10 +376,28 @@ try
     if (FAILED(hr)) return hr;
 
     Microsoft::WRL::ComPtr<ID3D12Resource> candidate;
-    hr = AllocateWritableBacking(device, compatibleDesc, plan.nativeBytes, candidate);
-    if (FAILED(hr)) return hr;
-    hr = TrackWritableBufferUses(*candidate.Get());
-    if (FAILED(hr)) return hr;
+    Microsoft::WRL::ComPtr<ID3D12Heap> tileHeap;
+    std::vector<UINT> heapStarts, tileCounts;
+    InitialBufferTileMapping initialTiles{};
+    if (plan.tiles) {
+        hr = AllocateWritableBufferTiles(device, compatibleDesc, plan.tiles, candidate, tileHeap);
+        if (FAILED(hr)) return hr;
+        for (const UINT tile : plan.tiles->heapTileOffsets) {
+            if (!heapStarts.empty() && UINT64{heapStarts.back()} + tileCounts.back() == tile) {
+                ++tileCounts.back();
+            } else {
+                heapStarts.push_back(tile);
+                tileCounts.push_back(1u);
+            }
+        }
+        initialTiles = {candidate.Get(), tileHeap.Get(), heapStarts, tileCounts,
+            static_cast<UINT>(plan.tiles->heapTileOffsets.size())};
+    } else {
+        hr = AllocateWritableBacking(device, compatibleDesc, plan.nativeBytes, candidate);
+        if (FAILED(hr)) return hr;
+        hr = TrackWritableBufferUses(*candidate.Get());
+        if (FAILED(hr)) return hr;
+    }
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
     hr = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY, IID_PPV_ARGS(allocator.GetAddressOf()));
@@ -363,12 +430,14 @@ try
     if (!ownersUnchanged()) return HRESULT_FROM_WIN32(ERROR_RETRY);
     keepAlive.push_back(allocator.Get());
     keepAlive.push_back(candidate.Get());
+    if (tileHeap) keepAlive.push_back(tileHeap.Get());
     if (staging) keepAlive.push_back(staging.Get());
     ID3D12CommandList* const nativeList = list.Get();
     UINT64 completion = 0ull;
     SubmissionLayoutAdmission admission{};
-    admission.migration = &reservation;
+    admission.migration = reservation;
     admission.writableBufferOwnership = inheritedWrites;
+    if (tileHeap) admission.initialTiles = &initialTiles;
     hr = copyQueue.Execute(1u, &nativeList, &completion, keepAlive, /*listDevicesPrevalidated=*/false,
         /*keepAliveAlreadyDeduplicated=*/false, nullptr, nullptr, 0u, {}, leases, admission);
     if (FAILED(hr)) return hr;
@@ -386,6 +455,31 @@ try
     }
     out = std::move(candidate);
     return S_OK;
+}
+
+} // namespace
+
+HRESULT InitializeWritableBufferFamily(ID3D12Device& device, ScarlettCommandSubmission& copyQueue,
+    const WritableBufferFamilyPlan& plan, const D3D12_RESOURCE_DESC& compatibleDesc,
+    Microsoft::WRL::ComPtr<ID3D12Resource>& out) noexcept
+try
+{
+    return PrepareWritableBufferBacking(device, copyQueue, plan, compatibleDesc, {}, nullptr, out, 0u);
+} catch (const std::bad_alloc&) {
+    return E_OUTOFMEMORY;
+} catch (const std::length_error&) {
+    return E_OUTOFMEMORY;
+}
+
+HRESULT PrepareWritableBufferReplacement(ID3D12Device& device,
+    ScarlettCommandSubmission& copyQueue, const WritableBufferFamilyPlan& plan,
+    const D3D12_RESOURCE_DESC& compatibleDesc, std::span<const WritableBufferMigrationSource> sources,
+    const WritableBufferMigrationReservation& reservation, Microsoft::WRL::ComPtr<ID3D12Resource>& out,
+    DWORD waitBudgetMs) noexcept
+try
+{
+    if (sources.empty()) return E_INVALIDARG;
+    return PrepareWritableBufferBacking(device, copyQueue, plan, compatibleDesc, sources, &reservation, out, waitBudgetMs);
 } catch (const std::bad_alloc&) {
     return E_OUTOFMEMORY;
 } catch (const std::length_error&) {

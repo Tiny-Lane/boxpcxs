@@ -593,7 +593,7 @@ bool ScarlettDescriptorBridge::RecordUavShadowSyncImpl(
     const D3D12_RESOURCE_DESC srcDesc = srcRes->GetDesc();
     const D3D12_RESOURCE_DESC shadowDesc = shadowRes->GetDesc();
     D3D12_HEAP_PROPERTIES srcHeapProps{};
-    const bool gotSrcHeap = SUCCEEDED(srcRes->GetHeapProperties(&srcHeapProps, nullptr));
+    const bool gotSrcHeap = SUCCEEDED(GetBufferBackingHeapProperties(*srcRes, &srcHeapProps, nullptr));
     const bool srcIsUploadHeap = gotSrcHeap &&
         (srcHeapProps.Type == D3D12_HEAP_TYPE_UPLOAD ||
          srcHeapProps.Type == D3D12_HEAP_TYPE_GPU_UPLOAD);

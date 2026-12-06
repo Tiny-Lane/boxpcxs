@@ -935,7 +935,7 @@ void CopyTextureRegionCommon(
             const D3D12_RESOURCE_DESC dstDesc = dstNative->GetDesc();
             D3D12_HEAP_PROPERTIES dstHeap{};
             const bool dstReady =
-                SUCCEEDED(dstNative->GetHeapProperties(&dstHeap, nullptr)) &&
+                SUCCEEDED(GetBufferBackingHeapProperties(*dstNative, &dstHeap, nullptr)) &&
                 !IsUploadHeapType(dstHeap.Type) &&
                 (dstSnap.Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ||
                  dstSnap.SubresourceIndex < copy_detail::MaxTextureSubresources(dstDesc));
@@ -995,7 +995,7 @@ void CopyTextureRegionCommon(
                     const D3D12_RESOURCE_DESC srcDesc = srcNative->GetDesc();
                     D3D12_HEAP_PROPERTIES srcHeap{};
                     srcReady =
-                        SUCCEEDED(srcNative->GetHeapProperties(&srcHeap, nullptr)) &&
+                        SUCCEEDED(GetBufferBackingHeapProperties(*srcNative, &srcHeap, nullptr)) &&
                         srcHeap.Type != D3D12_HEAP_TYPE_READBACK &&
                         (srcSnap.Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ||
                          srcSnap.SubresourceIndex < copy_detail::MaxTextureSubresources(srcDesc));
