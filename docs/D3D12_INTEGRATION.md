@@ -269,6 +269,11 @@ Targeted coverage in `d3d12_xs_binding_uma_coherency_test.exe` includes `--root-
   every tracked VA and copying reference vectors. The native view reverse index
   includes the descriptor resource, UAV counter, and original shadow source.
   Retiring any of these resources invalidates the affected main and RAW slots.
+  Projected SRV and UAV ranges use their registration token as an additional
+  reverse-index key. Removing one projection invalidates its published and
+  staging views and CPU mirror records. Other registrations can keep using
+  their views of the same native backing. A separately projected UAV counter
+  still needs its own token recorded along the descriptor publication paths.
   Native view removal updates the view map, reverse index, and counters together,
   even when a quick key has already been cleared.
   Direct CBV generation retirement snapshots the tracked queue fences before flipping generations; failure to track a submitted fence

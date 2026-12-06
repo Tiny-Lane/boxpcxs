@@ -1503,9 +1503,10 @@ UINT ScarlettDescriptorBridge::RefreshResourceMinLodClamp(
 bool ScarlettDescriptorBridge::PurgeNativeViewResource(
     ID3D12Resource* resource,
     bool allowComDeref,
-    bool enqueueRebind) const noexcept
+    bool enqueueRebind,
+    UINT64 projectionToken) const noexcept
 {
-    if (!resource) {
+    if (!resource && !projectionToken) {
         return false;
     }
     ID3D12Resource* const unwrapped =
@@ -1522,6 +1523,10 @@ bool ScarlettDescriptorBridge::PurgeNativeViewResource(
     }
     for (size_t t = 0u; t < targetCount; ++t) {
         const ID3D12Resource* const key = targets[t];
+        const auto removeIndexEntry = [&](Heap* heap, UINT slot) noexcept {
+            if (projectionToken) RemoveNativeViewProjectionLocked(projectionToken, heap, slot);
+            else RemoveNativeViewIndexEntryLocked(key, heap, slot);
+        };
         for (;;) {
             std::array<NativeViewResIndexEntry, 64u> batch{};
             size_t batchCount = 0u;
@@ -1531,12 +1536,15 @@ bool ScarlettDescriptorBridge::PurgeNativeViewResource(
             {
                 BridgeSharedLockGuard bridgeLock(*this);
                 {
-                    auto& shard = NativeViewResIndexShardFor(key);
+                    auto& shard = projectionToken ? NativeViewProjectionIndexShardFor(projectionToken) :
+                        NativeViewResIndexShardFor(key);
                     std::shared_lock idxLock(shard.lock);
-                    const auto idxIt = shard.entries.find(key);
-                    if (idxIt != shard.entries.end()) {
-                        batchCount = idxIt->second.CopyBatch(batch.data(), batch.size(), more);
-                    }
+                    const auto collectSlots = [&](const auto& index, auto identity) noexcept {
+                        const auto it = index.find(identity);
+                        if (it != index.end()) batchCount = it->second.CopyBatch(batch.data(), batch.size(), more);
+                    };
+                    if (projectionToken) collectSlots(shard.projectedEntries, projectionToken);
+                    else collectSlots(shard.entries, key);
                 }
                 if (batchCount == 0u) {
                     break;
@@ -1546,7 +1554,7 @@ bool ScarlettDescriptorBridge::PurgeNativeViewResource(
                     Heap* const heapPtr = batch[i].heap;
                     const UINT slot = batch[i].slot;
                     if (!heapPtr || !heapPtr->viewStripes_ || slot >= heapPtr->LogicalCount()) {
-                        RemoveNativeViewIndexEntryLocked(key, heapPtr, slot);
+                        removeIndexEntry(heapPtr, slot);
                         madeProgress = true;
                         continue;
                     }
@@ -1555,14 +1563,15 @@ bool ScarlettDescriptorBridge::PurgeNativeViewResource(
                     std::lock_guard viewLock(stripe.mutex);
                     const auto viewIt = stripe.views.find(slot);
                     if (viewIt == stripe.views.end() || !viewIt->second) {
-                        RemoveNativeViewIndexEntryLocked(key, heapPtr, slot);
+                        removeIndexEntry(heapPtr, slot);
                         madeProgress = true;
                         continue;
                     }
                     const NativeView& view = *viewIt->second;
-                    if (view.resource.Get() != key && view.counter.Get() != key &&
-                        view.viewAddressSource.Get() != key) {
-                        RemoveNativeViewIndexEntryLocked(key, heapPtr, slot);
+                    const bool matches = projectionToken ? view.projection.token == projectionToken :
+                        view.resource.Get() == key || view.counter.Get() == key || view.viewAddressSource.Get() == key;
+                    if (!matches) {
+                        removeIndexEntry(heapPtr, slot);
                         madeProgress = true;
                         continue;
                     }

@@ -2094,6 +2094,7 @@ public:
         ID3D12Resource* resource,
         bool allowComDeref = true,
         bool enqueueRebind = true) noexcept;
+    void ForgetRetiredBufferProjection(UINT64 token) noexcept;
 
     // Coalesces descriptor cache epoch bumps across bulk eviction/purge loops
     // (e.g. TrimUmaTexturesTo) to at most +1 per batch instead of +1 per texture.
@@ -3399,7 +3400,8 @@ private:
 
         bool ForgetResource(ID3D12Resource* resource,
                             bool allowComDeref = true,
-                            bool* outRemovedPendingRaw = nullptr) noexcept;
+                            bool* outRemovedPendingRaw = nullptr,
+                            UINT64 projectionToken = 0ull) noexcept;
 
     private:
         struct SmallSlotSet {
@@ -3496,6 +3498,7 @@ private:
             uint32_t dedupTombstones = 0u;
             std::unordered_map<const ID3D12Resource*, SmallSlotSet> resourceIndex;
             std::unordered_map<const ScarlettResourceLazyHandle*, SmallSlotSet> lazyIndex;
+            std::unordered_map<UINT64, SmallSlotSet> projectionIndex;
             uint32_t freeHead = kNoFreeSlot;
             uint32_t evictCursor = 0u;
 
@@ -3567,6 +3570,7 @@ private:
     struct NativeViewResIndexShard {
         mutable descriptor_bridge_detail::SrwLock lock;
         std::unordered_map<const ID3D12Resource*, NativeViewSlotSet> entries;
+        std::unordered_map<UINT64, NativeViewSlotSet> projectedEntries;
     };
 
     NativeViewResIndexShard& NativeViewResIndexShardFor(const ID3D12Resource* resource) const noexcept
@@ -3575,9 +3579,16 @@ private:
         return nativeViewResIndex_[static_cast<size_t>(h & (kNativeViewResIndexShards - 1u))];
     }
 
+    NativeViewResIndexShard& NativeViewProjectionIndexShardFor(UINT64 token) const noexcept
+    {
+        const uint64_t h = SplitMix64(token);
+        return nativeViewResIndex_[static_cast<size_t>(h & (kNativeViewResIndexShards - 1u))];
+    }
+
     void AddNativeViewIndexEntryLocked(const ID3D12Resource* res, Heap* heap, UINT slot) const;
 
     void RemoveNativeViewIndexEntryLocked(const ID3D12Resource* res, Heap* heap, UINT slot) const noexcept;
+    void RemoveNativeViewProjectionLocked(UINT64 token, Heap* heap, UINT slot) const noexcept;
 
     void IndexNativeViewLocked(Heap* heap, UINT slot, const NativeView& view) const;
 
@@ -3608,7 +3619,8 @@ private:
     bool PurgeNativeViewResource(
         ID3D12Resource* resource,
         bool allowComDeref = true,
-        bool enqueueRebind = true) const noexcept;
+        bool enqueueRebind = true,
+        UINT64 projectionToken = 0ull) const noexcept;
 
     CpuMirrorRecordStore* EnsureCpuMirrorStore() noexcept;
 

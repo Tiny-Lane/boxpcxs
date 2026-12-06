@@ -856,6 +856,20 @@ void ScarlettDescriptorBridge::FlushBatchedEvictionEpochs(
     if (bumpPendingRaw) self->BumpPendingRawInvalidationEpoch();
 }
 
+void ScarlettDescriptorBridge::ForgetRetiredBufferProjection(UINT64 token) noexcept
+{
+    if (!token) return;
+    // The backing and its shadows may still serve another title registration.
+    // Retire only records minted for this token, including copied CPU tokens.
+    auto* store = cpuMirrorStorePtr_.load(std::memory_order_acquire);
+    const bool removedMirror = store && store->ForgetResource(nullptr, false, nullptr, token);
+    const bool removedNative = PurgeNativeViewResource(nullptr, false, true, token);
+    // Cached raw resolutions validate their mirror record generation. The
+    // registry has already invalidated pending VA ranges for this token.
+    if (removedMirror) cpuMirrorRecordEvictionEpoch_.fetch_add(1ull, std::memory_order_release);
+    if (removedMirror || removedNative) directMirrorCacheEpoch_.fetch_add(1ull, std::memory_order_release);
+}
+
 void ScarlettDescriptorBridge::ForgetMirroredResource(
     ID3D12Resource* resource, bool allowComDeref, bool enqueueRebind) noexcept
 {

@@ -116,6 +116,7 @@ public:
     struct BindingRemoval {
         ID3D12Resource* native = nullptr;
         UINT64 baseAddress = 0;
+        UINT64 projectionToken = 0;
         size_t remainingNativeBindings = 0;
         size_t remainingNativeOwners = 0;
         bool sameBaseStillBound = false;

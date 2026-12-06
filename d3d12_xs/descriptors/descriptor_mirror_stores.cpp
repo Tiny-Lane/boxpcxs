@@ -701,6 +701,7 @@ void ScarlettDescriptorBridge::CpuMirrorRecordStore::AddRecordToIndicesLocked(Sh
         rec,
         [&](const ID3D12Resource* key) { AddKeySlotLocked(shard.resourceIndex, key, localSlot); },
         [&](const ScarlettResourceLazyHandle* key) { AddKeySlotLocked(shard.lazyIndex, key, localSlot); });
+    AddKeySlotLocked(shard.projectionIndex, rec.projection.token, localSlot);
 }
 
 void ScarlettDescriptorBridge::CpuMirrorRecordStore::RemoveRecordFromIndicesLocked(Shard& shard, const MirrorViewRecord& rec, uint32_t localSlot) noexcept
@@ -709,6 +710,7 @@ void ScarlettDescriptorBridge::CpuMirrorRecordStore::RemoveRecordFromIndicesLock
         rec,
         [&](const ID3D12Resource* key) noexcept { RemoveKeySlotLocked(shard.resourceIndex, key, localSlot); },
         [&](const ScarlettResourceLazyHandle* key) noexcept { RemoveKeySlotLocked(shard.lazyIndex, key, localSlot); });
+    RemoveKeySlotLocked(shard.projectionIndex, rec.projection.token, localSlot);
 }
 
 bool ScarlettDescriptorBridge::CpuMirrorRecordStore::ShardHasMatchLocked(const Shard& shard,
@@ -910,10 +912,10 @@ size_t ScarlettDescriptorBridge::CpuMirrorRecordSlotCapacity() const noexcept
 }
 
 bool ScarlettDescriptorBridge::CpuMirrorRecordStore::ForgetResource(
-    ID3D12Resource* resource, bool allowComDeref, bool* outRemovedPendingRaw) noexcept
+    ID3D12Resource* resource, bool allowComDeref, bool* outRemovedPendingRaw, UINT64 projectionToken) noexcept
 {
     if (outRemovedPendingRaw) *outRemovedPendingRaw = false;
-    if (!resource) return false;
+    if (!resource && !projectionToken) return false;
     bool removedAny = false;
     bool removedPendingRaw = false;
     ID3D12Resource* const unwrapped = allowComDeref ? ScarlettResource::UnwrapIfMaterialized(resource) : nullptr;
@@ -927,7 +929,8 @@ bool ScarlettDescriptorBridge::CpuMirrorRecordStore::ForgetResource(
         if (shard.liveCount.load(std::memory_order_acquire) == 0u) continue;
         {
             std::shared_lock readLock(shard.lock);
-            if (!ShardHasMatchLocked(shard, resource, unwrapped, lazyPtr)) continue;
+            if (projectionToken ? !shard.projectionIndex.contains(projectionToken) :
+                !ShardHasMatchLocked(shard, resource, unwrapped, lazyPtr)) continue;
         }
         for (;;) {
             std::array<std::shared_ptr<const MirrorViewRecord>, 64u> dropped{};
@@ -937,7 +940,7 @@ bool ScarlettDescriptorBridge::CpuMirrorRecordStore::ForgetResource(
                 std::unique_lock writeLock(shard.lock);
                 std::array<uint32_t, 64u> matchedSlots{};
                 size_t matchedCount = 0u;
-                auto collectFrom = [&](const auto& indexMap, const auto* keyPtr) noexcept {
+                auto collectFrom = [&](const auto& indexMap, auto keyPtr) noexcept {
                     if (!keyPtr) return;
                     const auto idxIt = indexMap.find(keyPtr);
                     if (idxIt == indexMap.end()) return;
@@ -951,6 +954,7 @@ bool ScarlettDescriptorBridge::CpuMirrorRecordStore::ForgetResource(
                 collectFrom(shard.resourceIndex, resource);
                 if (unwrapped && unwrapped != resource) collectFrom(shard.resourceIndex, unwrapped);
                 if (lazyPtr) collectFrom(shard.lazyIndex, lazyPtr);
+                collectFrom(shard.projectionIndex, projectionToken);
                 bool madeProgress = false;
                 for (size_t i = 0u; i < matchedCount; ++i) {
                     const uint32_t slot = matchedSlots[i];
@@ -958,6 +962,7 @@ bool ScarlettDescriptorBridge::CpuMirrorRecordStore::ForgetResource(
                         RemoveKeySlotLocked(shard.resourceIndex, resource, slot);
                         if (unwrapped && unwrapped != resource) RemoveKeySlotLocked(shard.resourceIndex, unwrapped, slot);
                         if (lazyPtr) RemoveKeySlotLocked(shard.lazyIndex, lazyPtr, slot);
+                        RemoveKeySlotLocked(shard.projectionIndex, projectionToken, slot);
                         madeProgress = true;
                         continue;
                     }
@@ -1366,6 +1371,19 @@ void ScarlettDescriptorBridge::RemoveNativeViewIndexEntryLocked(const ID3D12Reso
     if (idxIt->second.Empty()) shard.entries.erase(idxIt);
 }
 
+void ScarlettDescriptorBridge::RemoveNativeViewProjectionLocked(UINT64 token, Heap* heap, UINT slot) const noexcept
+{
+    if (!token || !heap) return;
+    auto& shard = NativeViewProjectionIndexShardFor(token);
+    std::unique_lock lock(shard.lock);
+    const auto it = shard.projectedEntries.find(token);
+    if (it == shard.projectedEntries.end()) return;
+    if (it->second.Erase(NativeViewResIndexEntry{heap, slot})) {
+        nativeViewResIndexTotal_.fetch_sub(1ull, std::memory_order_release);
+    }
+    if (it->second.Empty()) shard.projectedEntries.erase(it);
+}
+
 void ScarlettDescriptorBridge::IndexNativeViewLocked(Heap* heap, UINT slot, const NativeView& view) const
 {
     const ID3D12Resource* const res = view.resource.Get();
@@ -1375,6 +1393,13 @@ void ScarlettDescriptorBridge::IndexNativeViewLocked(Heap* heap, UINT slot, cons
     if (ctr && ctr != res) AddNativeViewIndexEntryLocked(ctr, heap, slot);
     // A shadow descriptor still depends on the title backing that feeds it.
     if (source && source != res && source != ctr) AddNativeViewIndexEntryLocked(source, heap, slot);
+    if (view.projection.token) {
+        auto& shard = NativeViewProjectionIndexShardFor(view.projection.token);
+        std::unique_lock lock(shard.lock);
+        if (shard.projectedEntries[view.projection.token].Insert(NativeViewResIndexEntry{heap, slot})) {
+            nativeViewResIndexTotal_.fetch_add(1ull, std::memory_order_release);
+        }
+    }
 }
 
 void ScarlettDescriptorBridge::UnindexNativeViewLocked(Heap* heap, UINT slot, const NativeView& view) const noexcept
@@ -1385,6 +1410,7 @@ void ScarlettDescriptorBridge::UnindexNativeViewLocked(Heap* heap, UINT slot, co
     RemoveNativeViewIndexEntryLocked(res, heap, slot);
     if (ctr && ctr != res) RemoveNativeViewIndexEntryLocked(ctr, heap, slot);
     if (source && source != res && source != ctr) RemoveNativeViewIndexEntryLocked(source, heap, slot);
+    RemoveNativeViewProjectionLocked(view.projection.token, heap, slot);
 }
 
 auto ScarlettDescriptorBridge::CommitNativeViewSlotLocked(
@@ -1408,13 +1434,15 @@ auto ScarlettDescriptorBridge::CommitNativeViewSlotLocked(
     const ID3D12Resource* const newRes = newView ? newView->resource.Get() : nullptr;
     const ID3D12Resource* const newCtr = newView ? newView->counter.Get() : nullptr;
     const ID3D12Resource* const newSource = newView ? newView->viewAddressSource.Get() : nullptr;
+    const UINT64 oldToken = oldView ? oldView->projection.token : 0ull;
+    const UINT64 newToken = newView ? newView->projection.token : 0ull;
     const auto writeLiveVa = [&](uint64_t va) noexcept {
         if (uint64_t* const mappedVa = heap.liveViewAddressMapped_.load(std::memory_order_acquire);
             mappedVa != nullptr && isDirectSlot && index < Heap::kLiveViewAddressEntries) {
             mappedVa[index] = va;
         }
     };
-    if (oldRes != newRes || oldCtr != newCtr || oldSource != newSource) {
+    if (oldRes != newRes || oldCtr != newCtr || oldSource != newSource || oldToken != newToken) {
         if (oldView) UnindexNativeViewLocked(&heap, index, *oldView);
         if (newView) {
             try {

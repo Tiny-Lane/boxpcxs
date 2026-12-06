@@ -1060,6 +1060,7 @@ ScarlettResourceAddressRegistry::Unregister(UINT64 baseAddress, UINT64 token,
     BindingRemoval result{};
     result.native = removedNative;
     result.baseAddress = baseAddress;
+    result.projectionToken = entryPtr->isProjectedBuffer ? token : 0ull;
     const UINT64 removedBytes = entryPtr->backingBytes;
 
     if (wasTexture && baseAddress < FlatBucketTable::kTombstoneKey) {

@@ -2388,6 +2388,12 @@ void ScarlettDevice::OnScarlettResourceDestroyed(
         return;
     }
     auto* state = static_cast<ResourceLifecycleState*>(ctx);
+    if (retirement.owned.projectionToken || retirement.primary.projectionToken) {
+        if (auto descs = state->descriptors.lock()) {
+            descs->ForgetRetiredBufferProjection(retirement.owned.projectionToken);
+            descs->ForgetRetiredBufferProjection(retirement.primary.projectionToken);
+        }
+    }
     if (nativeRes && retirement.hasSurvivingNativeBinding) {
         // Other title VAs still use the same native backing. Unlink only
         // the retired VA(s), not the shared resource or its ownership state.

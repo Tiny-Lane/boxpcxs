@@ -12066,6 +12066,7 @@ static int TestProjectedBufferViewPublication(bool pointerViews = false)
     using pc_compat::ScarlettResourceLazySpec;
     using pc_compat::ScarlettResourceMaterialization;
     using pc_compat::d3d12_internal::ScarlettDevice;
+    using pc_compat::d3d12_internal::ResourceLifecycleState;
     using pc_compat::translated_detail::CreateDefaultBuffer;
     using pc_compat::translated_detail::MakeTransitionBarrier;
     using Microsoft::WRL::ComPtr;
@@ -12091,6 +12092,10 @@ static int TestProjectedBufferViewPublication(bool pointerViews = false)
     writer.srvBacking = pc_compat::ScarlettSrvBackingResolver::Create(device.Get(), writer.resourceRegistry);
     writer.descriptors = std::make_shared<Bridge>(device.Get(), writer.resourceRegistry);
     if (!titleMemory || !writer.resourceRegistry || !writer.srvBacking) return 2;
+    const auto lifecycle = std::make_shared<ResourceLifecycleState>();
+    lifecycle->descriptors = writer.descriptors;
+    const pc_compat::ScarlettResourceDestroyHook destroyHook{&ScarlettDevice::OnScarlettResourceDestroyed,
+                                                           lifecycle, nullptr};
     const UINT64 srcTitle = reinterpret_cast<UINT64>(titleMemory.get());
     const UINT64 dstTitle = srcTitle + 256u;
     const UINT64 srcAliasTitle = srcTitle + 512u;
@@ -12103,7 +12108,7 @@ static int TestProjectedBufferViewPublication(bool pointerViews = false)
         auto logicalDesc = native->GetDesc();
         logicalDesc.Width = width;
         return SUCCEEDED(ScarlettResource::Wrap(native, title, width, true, IID_PPV_ARGS(&out),
-            writer.resourceRegistry, &logicalDesc, {}, origin));
+            writer.resourceRegistry, &logicalDesc, destroyHook, origin));
     };
     struct LazyWindow { ID3D12Resource* native; UINT64 origin; };
     LazyWindow deferredDst{backing.Get(), 64u}, deferredAlias{backing.Get(), 32u};
@@ -12122,7 +12127,7 @@ static int TestProjectedBufferViewPublication(bool pointerViews = false)
             return S_OK;
         };
         return SUCCEEDED(ScarlettResource::CreateLazy(spec, title, kLogicalBytes, true, IID_PPV_ARGS(&out),
-            writer.resourceRegistry, &spec.nativeDesc));
+            writer.resourceRegistry, &spec.nativeDesc, destroyHook));
     };
     if (pointerViews) {
         if (FAILED(CreateDefaultBuffer(device.Get(), 8192u, true, counterBacking)) ||
@@ -12431,6 +12436,75 @@ static int TestProjectedBufferViewPublication(bool pointerViews = false)
         std::printf("FAIL: PROJECTED-VIEW GPU backing=%d samples=%d title addresses=%d\n",
             backingMatch, samplesMatch, addressesMatch);
         return 1;
+    }
+    if (pointerViews) {
+        // Eager descriptors for two title registrations map to the same native
+        // bytes. Retiring one registration cannot invalidate the sibling.
+        srv.Format = DXGI_FORMAT_R32_UINT;
+        srv.Buffer = {0u, 4u, 0u, D3D12_BUFFER_SRV_FLAG_NONE};
+        constexpr auto viewHeapType = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        const D3D12_DESCRIPTOR_HEAP_DESC stagingDesc{viewHeapType, 1u, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0u};
+        std::unique_ptr<Bridge::Heap> stagingHeap;
+        if (FAILED(bridge.CreateHeap(stagingDesc, {}, stagingHeap))) return 2;
+        const D3D12_CPU_DESCRIPTOR_HANDLE stagingSlot{stagingHeap->CpuStart()};
+        const UINT64 aliasSlot = heapTitleBase + increment;
+        const UINT64 copiedSlot = heapTitleBase + 4ull * increment;
+        if (FAILED(bridge.CreateShaderResourceView(srcPointer.Get(), &srv, {static_cast<SIZE_T>(heapTitleBase)})) ||
+            FAILED(bridge.CreateShaderResourceView(aliasPointer.Get(), &srv, {static_cast<SIZE_T>(aliasSlot)})) ||
+            FAILED(bridge.CreateShaderResourceView(srcPointer.Get(), &srv, stagingSlot)) ||
+            FAILED(bridge.CopyDescriptorsSimple(1u, {static_cast<SIZE_T>(copiedSlot)}, stagingSlot, viewHeapType))) return 2;
+        srv.Format = DXGI_FORMAT_R32_TYPELESS;
+        srv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+        for (UINT slot : {2u, 3u}) {
+            if (FAILED(bridge.CreateShaderResourceView(aliasPointer.Get(), &srv,
+                {static_cast<SIZE_T>(heapTitleBase + UINT64{slot} * increment)}))) return 2;
+        }
+        D3D12_GPU_DESCRIPTOR_HANDLE resolved{};
+        if (FAILED(bridge.ResolveGpu(copiedSlot, 1u, resolved, nullptr, true))) return 2;
+        const auto retiredToken = tokens[0];
+        const auto survivingToken = tokens[1];
+        srcPointer.Reset();
+        D3D12_CPU_DESCRIPTOR_HANDLE resolvedCpu{};
+        UINT64 titleVa = 0ull, token = 0ull, spanBytes = 0ull;
+        if (bridge.ResolveGpu(heapTitleBase, 1u, resolved, nullptr, true) != E_NOTIMPL ||
+            bridge.ResolveGpu(copiedSlot, 1u, resolved, nullptr, true) != E_NOTIMPL ||
+            bridge.ResolveCpu(viewHeapType, stagingSlot.ptr, 1u, resolvedCpu, true) != E_NOTIMPL ||
+            bridge.TryInspectCpuMirrorBufferProjection(retiredToken, titleVa, token, spanBytes) ||
+            FAILED(bridge.ResolveGpu(aliasSlot, 3u, resolved, nullptr, true)) ||
+            !bridge.TryInspectCpuMirrorBufferProjection(survivingToken, titleVa, token, spanBytes) ||
+            titleVa != srcAliasTitle || spanBytes != kLogicalBytes) {
+            std::puts("FAIL: projected SRV retirement did not isolate the exact registration");
+            return 1;
+        }
+        // Exercise the surviving direct descriptors after both retired slots
+        // and the shader-opaque source have been cleared.
+        if (FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(), readerPso.Get()))) return 2;
+        transition(backing.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        transition(samples.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        list->SetDescriptorHeaps(1u, heaps);
+        list->SetComputeRootSignature(readerRoot.Get());
+        list->SetComputeRootDescriptorTable(0u, resolved);
+        list->SetComputeRootUnorderedAccessView(1u, samples->GetGPUVirtualAddress());
+        list->Dispatch(1u, 1u, 1u);
+        transition(samples.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        list->CopyBufferRegion(readback.Get(), 0u, samples.Get(), 0u, sizeof(expectedSamples));
+        if (FAILED(list->Close())) return 2;
+        const std::unique_ptr<void, decltype(&CloseHandle)> aliasDone(
+            CreateEventW(nullptr, FALSE, FALSE, nullptr), CloseHandle);
+        if (!aliasDone) return 2;
+        queue->ExecuteCommandLists(1u, lists);
+        if (FAILED(queue->Signal(fence.Get(), 2ull)) || FAILED(fence->SetEventOnCompletion(2ull, aliasDone.get())) ||
+            WaitForSingleObject(aliasDone.get(), 5000u) != WAIT_OBJECT_0 || FAILED(device->GetDeviceRemovedReason())) return 1;
+        const D3D12_RANGE aliasRead{0u, sizeof(expectedSamples)};
+        if (FAILED(readback->Map(0u, &aliasRead, &mapped)) || !mapped) return 2;
+        const std::array<uint32_t, 3u> expectedAlias{expected[8], expected[8], expected[8]};
+        const bool aliasMatch = std::memcmp(mapped, expectedAlias.data(), sizeof(expectedAlias)) == 0;
+        readback->Unmap(0u, &noRead);
+        if (!aliasMatch) {
+            std::puts("FAIL: retiring a projected SRV changed the sibling GPU bytes");
+            return 1;
+        }
+        std::puts("PASS: retirement invalidates the projected SRV, CPU staging copies, and mirror token while the sibling reads correctly");
     }
     std::printf("PASS: projected %s views preserve native byte ranges and distinct title addresses\n",
         pointerViews ? "resource pointer" : "address descriptor");
