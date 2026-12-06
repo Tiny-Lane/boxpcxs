@@ -415,6 +415,11 @@ void AppendRecordedSideSubmissionObjects(const ScarlettCommandList* list,
     if (list && list->gbufferCaptureLease) {
         keepAlive.push_back(list->gbufferCaptureLease.Get());
     }
+    if (list) {
+        for (const auto& lease : list->gbufferDrawBeforeLeases) {
+            keepAlive.push_back(lease.Get());
+        }
+    }
 }
 
 void TrackRecordedSideSubmission(const ScarlettCommandList* list,
@@ -431,11 +436,14 @@ void TrackRecordedSideSubmission(const ScarlettCommandList* list,
     if (list && list->gpuPassProfileLease) {
         pc_compat::gpu_pass_profiler::StampLeaseFence(list->gpuPassProfileLease.Get(), fence, value);
     }
-    if (list && list->gbufferCaptureLease) {
+    if (list && (list->gbufferCaptureLease || !list->gbufferDrawBeforeLeases.empty())) {
         const auto frame = list->activePassShared
             ? list->activePassShared->NextCaptureFrame() : pc_compat::ScarlettCaptureFrame{};
         pc_compat::ScarlettGbufferCapture::StampLeaseFence(
             list->gbufferCaptureLease.Get(), fence, value, frame, queue, frameToken);
+        for (const auto& lease : list->gbufferDrawBeforeLeases) {
+            pc_compat::ScarlettGbufferCapture::StampLeaseFence(lease.Get(), fence, value, frame, queue, frameToken);
+        }
     }
 }
 
@@ -996,14 +1004,15 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
         const auto frame = self->activePassShared
             ? self->activePassShared->NextCaptureFrame() : pc_compat::ScarlettCaptureFrame{};
         if (frame != self->gbufferCaptureFrame) {
-            if (Capture::Counts().changedFrame.fetch_add(1u, std::memory_order_relaxed) < Capture::kMaxSnapshots) {
+            if (Capture::Counts(self->gbufferCaptureFrame.scene).changedFrame.fetch_add(
+                    1u, std::memory_order_relaxed) < Capture::kMaxSnapshots) {
                 pc_compat::present_capture_detail::WriteCaptureEvent(Capture::OutputDir(), self->gbufferCaptureFrame.scene,
                     "gbuffer-close present=%llu reason=frame-changed close-scene=%u close-present=%llu",
                     self->gbufferCaptureFrame.present, frame.scene, frame.present);
             }
         } else if (!self->desktop || self->desktop->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT ||
                    FAILED(self->recordingStatus)) {
-            ++Capture::Counts().invalidList;
+            ++Capture::Counts(frame.scene).invalidList;
         } else {
             ComPtr<ID3D12Device> devHold;
             ID3D12Device* dev = self->cachedDesktopDevice.Get();
@@ -1015,7 +1024,7 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
                 self->gbufferCaptureDraws, self->gbufferCaptureRtCount,
                 self->gbufferCaptureRt0.Get(), self->gbufferCaptureRt0Format,
                 self->gbufferCaptureRt1.Get(), self->gbufferCaptureRt1Format,
-                self->gbufferCaptureDsv.Get(), self->gbufferCaptureDsvFormat);
+                self->gbufferCaptureDsv.Get(), self->gbufferCaptureDsvView);
             if (self->gbufferCaptureLease) {
                 self->transferResources.emplace_back(self->gbufferCaptureRt0);
                 if (self->gbufferCaptureRt1.Get() != self->gbufferCaptureRt0.Get()) {
@@ -1126,6 +1135,7 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
         !self->lastPipelineWasCompute &&
         !self->gpuPassProfileLease &&
         !self->gbufferCaptureLease &&
+        self->gbufferDrawBeforeLeases.empty() &&
         (!side || (side->pendingBarrierCount == 0u && !side->pendingRegistered &&
                    !side->activeQueryResolved && side->activeQuerySlot == UINT32_MAX))) {
         std::span<const std::uint32_t> emptyPackets;
@@ -1668,13 +1678,14 @@ HRESULT ResetCommandListWithInitialState(
     self->restoredAttachmentTargetHash = 0ull;
     self->gpuPassProfileLease.Reset();
     self->gbufferCaptureLease.Reset();
+    self->gbufferDrawBeforeLeases.clear();
     self->gbufferCaptureFrame = {};
     self->gbufferCaptureRt0.Reset();
     self->gbufferCaptureRt1.Reset();
     self->gbufferCaptureDsv.Reset();
     self->gbufferCaptureRt0Format = DXGI_FORMAT_UNKNOWN;
     self->gbufferCaptureRt1Format = DXGI_FORMAT_UNKNOWN;
-    self->gbufferCaptureDsvFormat = DXGI_FORMAT_UNKNOWN;
+    self->gbufferCaptureDsvView = {};
     self->gbufferCaptureDraws = 0u;
     self->gbufferCaptureRtCount = 0u;
     self->slotMemoryReferences.Reset();
@@ -2091,13 +2102,14 @@ HRESULT SealValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& sid
         prefix->restoredAttachmentTargetHash = std::exchange(self->restoredAttachmentTargetHash, 0ull);
         prefix->gpuPassProfileLease = std::move(self->gpuPassProfileLease);
         prefix->gbufferCaptureLease = std::move(self->gbufferCaptureLease);
+        prefix->gbufferDrawBeforeLeases.swap(self->gbufferDrawBeforeLeases);
         self->gbufferCaptureFrame = {};
         self->gbufferCaptureRt0.Reset();
         self->gbufferCaptureRt1.Reset();
         self->gbufferCaptureDsv.Reset();
         self->gbufferCaptureRt0Format = DXGI_FORMAT_UNKNOWN;
         self->gbufferCaptureRt1Format = DXGI_FORMAT_UNKNOWN;
-        self->gbufferCaptureDsvFormat = DXGI_FORMAT_UNKNOWN;
+        self->gbufferCaptureDsvView = {};
         self->gbufferCaptureDraws = 0u;
         self->gbufferCaptureRtCount = 0u;
         prefix->slotMemoryReferences = std::move(self->slotMemoryReferences);
@@ -2138,7 +2150,14 @@ HRESULT SealValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& sid
         self->translatedReadbackValue = 0;
         self->submittedRecordingGeneration = 0;
         self->closed = false;
-        self->indirectClampScratch.reset();
+        // Close already finalized this scratch in the old native list.
+        // Its probe readbacks retire with that same sealed prefix.
+        if (self->indirectClampScratch && (self->indirectClampScratch->HasMeshProbe() ||
+            !self->indirectClampScratch->MeshCaptureProbes(prefix->recordingGeneration).empty())) {
+            prefix->indirectClampScratch = std::move(self->indirectClampScratch);
+        } else {
+            self->indirectClampScratch.reset();
+        }
         ++self->indirectClampBarrierEpoch;
         ++self->cpuCopyMutationEpoch;
         self->computeRecording.BeginNativeSegment();

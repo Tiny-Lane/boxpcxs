@@ -1,6 +1,7 @@
 #include "translated_pipeline_library.h"
 #include "translated_pso_internal.h"
 #include "translated_root_signature_cache.h"
+#include "terrain_pack_instances_capture.h"
 #include "../../common/runtime_context.h"
 #include "../../common/compute_warm_manifest.h"
 #include "../scarlett_sync_diagnostics.h"
@@ -2545,6 +2546,7 @@ try
         *outLoadUs = pso_internal::ElapsedUs(loadBegin);
     }
     if (SUCCEEDED(hr) && outPso) {
+        terrain_pack_capture::PrepareSibling(prepared.sourceSha256.data(), desc, *outPso.Get());
         return S_OK;
     }
     outPso.Reset();
@@ -2594,6 +2596,7 @@ try
         outPso.Reset();
         return FAILED(hr) ? hr : E_FAIL;
     }
+    terrain_pack_capture::PrepareSibling(prepared.sourceSha256.data(), desc, *outPso.Get());
     if (library && storeToLibrary && !prepared.cacheKey.empty()) {
         const HRESULT storeHr = library->StorePipelineWithFingerprint(
             prepared.cacheKey.c_str(), outPso.Get(), prepared.descFingerprint);
@@ -3360,6 +3363,11 @@ try
                 result << "RESULT " << target.sha
                     << (built->loadedFromCache ? " cached " : " warmed ")
                     << static_cast<double>(built->nativeCompileUs) / 1000.0 << '\n' << std::flush;
+                if (terrain_pack_capture::Directory() && terrain_pack_capture::IsShader(target.entry->sourceSha256.data())) {
+                    const HRESULT probe = terrain_pack_capture::ReadProgramStatus(*built->pipeline.Get());
+                    result << "PROBE " << target.sha << (SUCCEEDED(probe) ? " ready " : " failed ")
+                        << static_cast<uint32_t>(probe) << '\n' << std::flush;
+                }
             } else if (FAILED(hr) && hr != E_PENDING) {
                 if (SUCCEEDED(firstFailure)) firstFailure = hr;
                 result << "RESULT " << target.sha << " failed 0\n" << std::flush;

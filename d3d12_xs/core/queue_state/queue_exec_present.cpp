@@ -10,6 +10,8 @@
 #include "../../scarlett_command_allocator.h"
 #include "../../scarlett_fence.h"
 #include "../../scarlett_gpu_written_tracker.h"
+#include "../../translated/terrain_mesh_gpu_capture.h"
+#include "../../translated/terrain_pack_instances_capture.h"
 #include "../../memory/scarlett_texture_readback.h"
 #include "../../memory/scarlett_resource_pool_core.h"
 #include "../../memory/scarlett_write_watch_journal.h"
@@ -1285,7 +1287,7 @@ HRESULT PresentXImmediate(ScarlettCommandQueue* self, UINT count,
             const bool is3dMode = (trMesh > 0ull) || (tr3d >= 8ull);
             if (is3dMode && pc_compat::ScarlettGbufferCapture::IsEnabled()) {
                 const auto frame = hudShared->NextCaptureFrame();
-                if (frame.scene == pc_compat::ScarlettGbufferCapture::Target3dFrame()) {
+                if (pc_compat::ScarlettGbufferCapture::IsTarget3dFrame(frame.scene)) {
                     selectedCaptureFrame = frame;
                 }
             }
@@ -2120,6 +2122,10 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     timestamps.resize(native.size(), nullptr);
                 }
                 native.push_back(list->desktop.Get());
+                if (pc_compat::terrain_pack_capture::Directory() &&
+                    list->submittedRecordingGeneration == list->recordingGeneration) {
+                    pc_compat::terrain_pack_capture::FlagReplay(*list->desktop.Get(), list->recordingGeneration);
+                }
                 decayAfter.push_back(RecordedCmdListNeedsDecayAfter(list) ? 1u : 0u);
                 if (anyTimestamps) {
                     timestamps.push_back(&list->timestamps);
@@ -3229,10 +3235,11 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     ensureCurrentQueueFence();
                     for (auto* list : guardedLists) {
                         // Map only after the native retirement fence and leave title publication alone.
-                        if (completionFence && list->indirectClampScratch &&
+                        if (list->indirectClampScratch &&
                             list->submittedRecordingGeneration != list->recordingGeneration) {
                             const auto generation = list->recordingGeneration;
-                            if (auto* probe = list->indirectClampScratch->BudgetProbe(generation)) {
+                            if (auto* probe = completionFence
+                                    ? list->indirectClampScratch->BudgetProbe(generation) : nullptr) {
                                 const auto nativeList = sync_diag::Ptr(list->desktop.Get());
                                 const bool sampledMesh = list->indirectClampScratch->HasMeshProbe();
                                 pc_compat::DeferredCompletionOptions diag{};
@@ -3282,6 +3289,74 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                     (void)self->submission.AttachDeferredCompletion(completionFence, std::move(diag));
                                 }
                             }
+                            const auto meshProbes = list->indirectClampScratch->MeshCaptureProbes(generation);
+                            if (!meshProbes.empty()) {
+                                namespace terrain = pc_compat::translated_gfx::terrain_mesh_gpu_capture;
+                                using Clamp = pc_compat::ScarlettIndirectClampPass;
+                                const auto nativeList = sync_diag::Ptr(list->desktop.Get());
+                                HRESULT attachHr = E_INVALIDARG;
+                                if (completionFence) {
+                                    try {
+                                        // Keep all selected draws from this recording in one
+                                        // callback. Legacy budget diagnostics keep their own path.
+                                        auto probes = std::make_shared<std::vector<ComPtr<ID3D12Resource>>>(
+                                            meshProbes.begin(), meshProbes.end());
+                                        pc_compat::DeferredCompletionOptions diag{};
+                                        diag.onGpuComplete = pc_compat::CompletionCallback::Create(
+                                            [probes, nativeList, generation, frameToken, completionFence]
+                                            (HRESULT status) noexcept {
+                                                for (const auto& probe : *probes) {
+                                                    terrain::ReadbackIdentity identity{};
+                                                    if (!terrain::GetProbeIdentity(*probe.Get(), identity)) continue;
+                                                    if (FAILED(status)) {
+                                                        terrain::NoteRetirement(identity, nativeList, generation,
+                                                            frameToken, completionFence, "gpu-failed", status);
+                                                        continue;
+                                                    }
+                                                    const SIZE_T bytes = Clamp::kMeshStatisticsBytes +
+                                                        (identity.payloadCopied ? static_cast<SIZE_T>(terrain::kBufferBytes) : 0u);
+                                                    const D3D12_RANGE read{0u, bytes};
+                                                    void* mapped = nullptr;
+                                                    const HRESULT mapHr = probe->Map(0u, &read, &mapped);
+                                                    if (FAILED(mapHr) || !mapped) {
+                                                        terrain::NoteRetirement(identity, nativeList, generation,
+                                                            frameToken, completionFence, "map-failed",
+                                                            FAILED(mapHr) ? mapHr : E_POINTER);
+                                                        continue;
+                                                    }
+                                                    const auto* data = static_cast<const std::byte*>(mapped);
+                                                    std::array<UINT32, Clamp::kMeshProbeBytes / sizeof(UINT32)> words{};
+                                                    D3D12_QUERY_DATA_PIPELINE_STATISTICS1 stats{};
+                                                    std::memcpy(words.data(), data, Clamp::kMeshProbeBytes);
+                                                    std::memcpy(&stats, data + Clamp::kMeshStatisticsOffset, sizeof(stats));
+                                                    terrain::PublishReadback(identity, identity.payloadCopied
+                                                            ? data + Clamp::kMeshStatisticsBytes : nullptr,
+                                                        nativeList, generation, frameToken, completionFence, words, stats);
+                                                    const D3D12_RANGE written{};
+                                                    probe->Unmap(0u, &written);
+                                                }
+                                                return status;
+                                            });
+                                        attachHr = self->submission.AttachDeferredCompletion(completionFence, std::move(diag));
+                                    } catch (const std::bad_alloc&) {
+                                        attachHr = E_OUTOFMEMORY;
+                                    }
+                                }
+                                for (const auto& probe : meshProbes) {
+                                    terrain::ReadbackIdentity identity{};
+                                    if (!terrain::GetProbeIdentity(*probe.Get(), identity)) continue;
+                                    terrain::NoteRetirement(identity, nativeList, generation, frameToken, completionFence,
+                                        !completionFence ? "no-fence" : FAILED(attachHr) ? "attach-failed" : "attached", attachHr);
+                                }
+                            }
+                        }
+                        if (pc_compat::terrain_pack_capture::Directory() &&
+                            list->submittedRecordingGeneration != list->recordingGeneration) {
+                            const auto submitFrame = self->activePassShared
+                                ? self->activePassShared->NextCaptureFrame() : pc_compat::ScarlettCaptureFrame{};
+                            pc_compat::terrain_pack_capture::Attach(self->submission, *list->desktop.Get(),
+                                list->recordingGeneration, self->desktop.Get(), currentQueueFence,
+                                completionFence, frameToken, submitFrame.present);
                         }
                         UINT64 retirementValue = completionFence;
                         if (retirementValue) {

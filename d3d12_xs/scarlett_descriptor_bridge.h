@@ -495,6 +495,7 @@ public:
         bool readOnly = false;
         bool rawTwin = false;
         BufferViewProjection projection{};
+        UINT leaseRelativeSlot = UINT_MAX;
     };
 
     static UavShadowEntry BuildBufferRangeShadowEntry(
@@ -1075,6 +1076,18 @@ public:
             ID3D12Resource* counter = nullptr;
             D3D12_UNORDERED_ACCESS_VIEW_DESC desc{};
         };
+        struct PublishedRawSrvBinding {
+            UINT slot = 0u;
+            ID3D12Resource* resource = nullptr;
+            D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
+            ID3D12Resource* shadowCopySource = nullptr;
+            UINT64 shadowCopySourceOffset = 0ull;
+            UINT64 shadowCopyBytes = 0ull;
+        };
+        struct PublishedTypedSrvBinding {
+            ID3D12Resource* resource = nullptr;
+            D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
+        };
         struct UnresolvedUavPublication {
             UINT slot = UINT_MAX;
             const char* origin = nullptr;
@@ -1086,9 +1099,25 @@ public:
 
         UINT BaseIndex() const noexcept { return base_; }
         UINT Count() const noexcept { return count_; }
+        ID3D12DescriptorHeap* VisibleHeap() const noexcept { return visible_.Get(); }
         bool HasUnresolvedSlot() const noexcept { return hasUnresolvedSlot_; }
         bool HasPublishedUavBindings() const noexcept { return hasPublishedUavBindings_; }
         std::span<const PublishedUavBinding> PublishedUavBindings() const noexcept { return publishedUavBindings_; }
+        const PublishedRawSrvBinding* FindPublishedRawSrv(UINT relativeSlot) const noexcept
+        {
+            for (const auto& binding : publishedRawSrvs_) {
+                if (binding.slot == relativeSlot) return &binding;
+            }
+            return nullptr;
+        }
+        const PublishedTypedSrvBinding* PublishedTypedSrvZero() const noexcept
+        {
+            return publishedTypedSrvZero_.get();
+        }
+        bool RawUavTailUsesDirectBacking(UINT relativeSlot) const noexcept
+        {
+            return relativeSlot < 64u && (directRawUavTailSlots_ & (UINT64{1} << relativeSlot)) != 0ull;
+        }
         const UnresolvedUavPublication& FirstUnresolvedUavPublication() const noexcept {
             return firstUnresolvedUavPublication_;
         }
@@ -1214,6 +1243,9 @@ public:
         std::vector<ComPtr<ID3D12Resource>> resources_;
         std::vector<UavShadowEntry> uavShadows_;
         std::vector<PublishedUavBinding> publishedUavBindings_;
+        std::vector<PublishedRawSrvBinding> publishedRawSrvs_;
+        std::unique_ptr<PublishedTypedSrvBinding> publishedTypedSrvZero_;
+        UINT64 directRawUavTailSlots_ = 0ull;
         std::vector<DynamicTablePool::ActiveSlotKey> activeSlotKeys_;
         struct PendingRawPublication {
             ID3D12Resource* resource = nullptr; // Retained by this lease.
@@ -2535,6 +2567,8 @@ private:
                                   const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc,
                                   D3D12_CPU_DESCRIPTOR_HANDLE dstRawStaging,
                                   D3D12_CPU_DESCRIPTOR_HANDLE dstRawVis) const noexcept;
+
+    static bool RawSrvPublicationProbeEnabled() noexcept;
 
     void WriteRawTwinSrvToHandles(const Heap& heap,
                                   ID3D12Resource* resource,
@@ -5059,6 +5093,13 @@ private:
         std::unique_ptr<std::atomic<uint64_t>[]> preTags;
         std::unique_ptr<uint8_t[]> setVictimToggle;
         std::unique_ptr<Entry[]> entries;
+        // This optional sidecar shares the Entry's stripe lock and resource
+        // ownership, without changing the resident cache entry layout.
+        struct SrvProbe {
+            DynamicTableLease::PublishedRawSrvBinding raw;
+            DynamicTableLease::PublishedTypedSrvBinding primary;
+        };
+        std::unique_ptr<SrvProbe[]> publishedProbeSrvs;
     };
 
     template <typename PredFn>

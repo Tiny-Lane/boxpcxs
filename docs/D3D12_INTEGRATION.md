@@ -592,19 +592,47 @@ Targeted coverage in `d3d12_xs_binding_uma_coherency_test.exe` includes `--root-
   are recording-order hints, not proof of GPU write or submission order;
   the reader reports only necessary merge conditions, not actual merges.
   With sync diagnostics enabled, `PC_COMPAT_D3D12_CAPTURE_GBUFFER_FRAME`
-  and `PC_COMPAT_D3D12_CAPTURE_GBUFFER_DIR` preserve the target frame in
-  `capture_fNNNN.sync.bin`. The archive holds up to one ring of preceding
-  events and one ring of subsequent events. The capture sidecar records
-  the submitted frame token for `inspect_indirect_trace.py --frame-token`.
+  accepts up to four increasing, comma-separated 3D frame ordinals.
+  `PC_COMPAT_D3D12_CAPTURE_GBUFFER_DIR` receives one `capture_fNNNN.sync.bin`
+  archive and sidecar for each ordinal. Each archive has eight ring capacities
+  including up to one ring of earlier events. A selected PackInstances
+  producer can start the archive up to four 3D ordinals before the target.
+  The sidecar records the actual archive start and the target's PresentX
+  and submitted token for `inspect_indirect_trace.py --frame-token`.
   Set `PC_COMPAT_D3D12_CAPTURE_GBUFFER_POINTS` to up to four native
   attachment coordinates, such as `808,198;1003,500;277,288`. The sidecar
-  logs each requested plane-0 texel's original bytes as `rawLE` together
-  with its footprint format and size. This uses the existing retired
-  attachment copies. The BMP may be resized and depth is remapped for display.
+  logs each requested texel's original bytes as `rawLE` from the retired
+  attachment copy, with its plane, format and size. The BMP may be resized
+  and depth is remapped for display.
   Set `PC_COMPAT_D3D12_CAPTURE_GBUFFER_RAW_DEPTH=1` to save the original
-  depth plane as `gbuffer_fNNNN_pP_sS_depth.raw`. Its rows contain only
-  the native footprint bytes. Read the matching `gbuffer-depth-raw`
-  sidecar entry for width, height, row bytes, formats, file length and status.
+  RT0, RT1, depth plane 0 and, where the DSV has it, stencil plane 1.
+  End-of-list copies use `gbuffer_fNNNN_pP_sS_{rt0,rt1,depth,stencil}.raw`
+  after the command list restores managed textures to their resting states.
+  The raw files have top-down rows containing only native texel bytes.
+  Their sidecar entries give extent, row and pixel sizes, formats,
+  subresource, and the expected, written and measured file lengths.
+  The record for each snapshot includes the native list, recording
+  generation, DSV resource and descriptor, format, mip, array range and
+  flags. The submission and PresentX entries record the queue and token
+  match. The retirement entry records GPU fence completion before publishing.
+
+  With `PC_COMPAT_D3D12_INDIRECT_MESH_PROBE_GPU_DIR` and the raw capture
+  switch enabled, selected Terrain Mesh operations can additionally save
+  `gbuffer_fNNNN_pP_bS_{depth,stencil}.raw` immediately before the native
+  draw and `gbuffer_fNNNN_pP_aS_{depth,stencil}.raw` immediately afterwards.
+  A pair uses one snapshot index and one submission fence. Its record joins
+  to the Mesh trace on native list, recording generation and operation
+  ordinal. This requires a single-sample DSV selecting one array slice, with
+  tracked states for both planes. Each copy restores its plane's tracked
+  state. Draw captures reserve up to four samples per variant and 16 per
+  scene with up to 128 MiB of total staging per scene, including up to 48 MiB
+  for post-draw copies. The Mesh trace gives the result of each draw-boundary
+  capture request.
+
+  For D32S8, depth is a little-endian float32. For D24S8, use the low 24
+  bits of a little-endian 32-bit value and divide by 16777215. Both use a
+  byte per pixel for the stencil plane. The DSV format determines the depth
+  encoding when both native footprints report `R32_TYPELESS`.
   `PC_COMPAT_D3D12_INDIRECT_MESH_PROBE=1` adds at most one eligible
   single-record Mesh sample per recording of the target frame. The existing
   retirement readback supplies the original X and converted XYZ. Set
@@ -625,6 +653,25 @@ Targeted coverage in `d3d12_xs_binding_uma_coherency_test.exe` includes `--root-
   records native UAV view bounds for selected cull and
   instance-packing programs. The reader reports view ranges containing the
   sampled X DWORD, with the recording or queue ordering it can establish.
+  The Terrain probe selects both Terrain variants against
+  `PC_COMPAT_D3D12_INDIRECT_MESH_PROBE_GPU_ROI` in native pixel coordinates.
+  It records all eligible raster binding snapshots on the requested frames
+  and can collect several single-record GPU probes in one native list.
+  A GPU sidecar is complete when every lane of the native X groups is
+  present. The current diagnostic binaries capture up to eight groups;
+  `sample-state=group-cap` identifies a larger draw.
+  `PC_COMPAT_D3D12_TERRAIN_PACK_PROBE=1` also captures PackInstances inputs,
+  original store operands and GPU rereads of the resolved UAVs. The
+  active Terrain slot-86 branch and its DWORD offset both come from
+  zero-based CB0[13]. Match the exact native view offset and a recorded
+  execution dependency before identifying a producer.
+  Run `tools/verify_scene_capture.ts` for each requested scene and attach
+  its JSON result beside the raw files. A short write, a missing or capped
+  archive, an incomplete draw, or ambiguous producer provenance produces
+  a failed completeness check. For a validated draw,
+  `tools/analyze_terrain_coverage.ts` compares projected interior samples
+  with the captured pre-draw depth and stencil and the actual before/after
+  plane differences.
   The ranges describe potential shader writes. The Hi-Z binding trace
   includes UAV views recovered from the bound table lease. Command conversion
   still enforces input and per-record limits with diagnostics off.

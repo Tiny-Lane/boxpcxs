@@ -17,6 +17,7 @@
 #include <new>
 #include <vector>
 #include "../debug_trace.h"
+#include "scarlett_capture_frames.h"
 #include "scarlett_sync_diagnostics.h"
 
 namespace pc_compat {
@@ -35,17 +36,83 @@ namespace present_capture_detail {
 inline void WriteCaptureEvent(const wchar_t* directory, UINT frame, const char* format, ...) noexcept
 {
     wchar_t path[560]{};
-    if (!directory || swprintf_s(path, L"%ls\\capture_f%04u.txt", directory, frame) <= 0) return;
+    if (!directory) return;
+    if (swprintf_s(path, L"%ls\\capture_f%04u.txt", directory, frame) <= 0) {
+        Trace("[pc_compat][present_capture] frame=%u sidecar-path-failed", frame);
+        return;
+    }
     static std::mutex lock;
     std::lock_guard guard(lock);
     FILE* file = nullptr;
-    if (_wfopen_s(&file, path, L"a") != 0 || !file) return;
+    if (_wfopen_s(&file, path, L"a") != 0 || !file) {
+        Trace("[pc_compat][present_capture] frame=%u sidecar-open-failed", frame);
+        return;
+    }
     va_list args;
     va_start(args, format);
-    std::vfprintf(file, format, args);
+    const bool wrote = std::vfprintf(file, format, args) >= 0;
     va_end(args);
-    std::fputc('\n', file);
-    std::fclose(file);
+    const bool ended = std::fputc('\n', file) != EOF;
+    const bool closed = std::fclose(file) == 0;
+    if (!wrote || !ended || !closed) {
+        Trace("[pc_compat][present_capture] frame=%u sidecar-write-failed", frame);
+    }
+}
+
+struct ArtifactWriteResult {
+    UINT64 expected = 0u;
+    UINT64 written = 0u;
+    UINT64 actual = 0u;
+    const char* status = "invalid-footprint";
+
+    bool Saved() const noexcept { return std::strcmp(status, "ok") == 0; }
+};
+
+inline ArtifactWriteResult WriteArtifact(const wchar_t* path, const uint8_t* header, DWORD headerBytes,
+    const uint8_t* rows, UINT rowCount, UINT rowPitch, DWORD rowBytes) noexcept
+{
+    ArtifactWriteResult result{headerBytes + UINT64{rowCount} * rowBytes};
+    if (!path || !path[0]) {
+        result.status = "path";
+        return result;
+    }
+    if (!rows || !rowCount || !rowBytes || rowBytes > rowPitch) return result;
+    const HANDLE file = CreateFileW(path, GENERIC_WRITE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+        nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        result.status = "open-failed";
+        return result;
+    }
+    const auto write = [&](const uint8_t* data, DWORD size) noexcept {
+        DWORD count = 0u;
+        const BOOL ok = WriteFile(file, data, size, &count, nullptr);
+        result.written += count;
+        if (!ok) result.status = "write-failed";
+        else if (count != size) result.status = "short-write";
+        return ok && count == size;
+    };
+    result.status = "ok";
+    if (!headerBytes || write(header, headerBytes)) {
+        if (rowPitch == rowBytes && UINT64{rowCount} * rowBytes <= UINT32_MAX) {
+            write(rows, rowCount * rowBytes);
+        } else {
+            for (UINT y = 0u; y < rowCount; ++y) {
+                if (!write(rows + UINT64{y} * rowPitch, rowBytes)) break;
+            }
+        }
+    }
+    const BOOL flushed = result.Saved() ? FlushFileBuffers(file) : FALSE;
+    LARGE_INTEGER size{};
+    const BOOL measured = GetFileSizeEx(file, &size);
+    if (measured) result.actual = static_cast<UINT64>(size.QuadPart);
+    const BOOL closed = CloseHandle(file);
+    if (result.Saved()) {
+        if (!flushed) result.status = "flush-failed";
+        else if (!measured) result.status = "size-failed";
+        else if (result.actual != result.expected) result.status = "size-mismatch";
+        else if (!closed) result.status = "close-failed";
+    }
+    return result;
 }
 
 struct GbufferProbePoints {
@@ -80,14 +147,13 @@ inline const GbufferProbePoints& ReadGbufferProbePoints() noexcept
     return configured;
 }
 
-inline bool WriteTopDownBmp24(
+inline ArtifactWriteResult WriteTopDownBmp24(
     const wchar_t* path, UINT ow, UINT oh,
     const uint8_t* bgrRows, UINT rowStride) noexcept
 {
-    if (!path || !path[0] || !bgrRows || ow == 0u || oh == 0u || rowStride == 0u) {
-        return false;
-    }
-    const uint32_t imgBytes = rowStride * oh;
+    const UINT64 imageSize = UINT64{rowStride} * oh;
+    if (!ow || !oh || !rowStride || imageSize > UINT32_MAX - 54u) return {};
+    const uint32_t imgBytes = static_cast<uint32_t>(imageSize);
     const uint32_t fileBytes = 54u + imgBytes;
     uint8_t hdr[54]{};
     hdr[0] = 'B';
@@ -102,14 +168,7 @@ inline bool WriteTopDownBmp24(
     put16(26u, 1u);
     put16(28u, 24u);
     put32(34u, imgBytes);
-    FILE* out = nullptr;
-    if (_wfopen_s(&out, path, L"wb") != 0 || !out) {
-        return false;
-    }
-    const bool ok = (std::fwrite(hdr, 1, sizeof(hdr), out) == sizeof(hdr)) &&
-                    (std::fwrite(bgrRows, 1, imgBytes, out) == imgBytes);
-    std::fclose(out);
-    return ok;
+    return WriteArtifact(path, hdr, sizeof(hdr), bgrRows, 1u, imgBytes, imgBytes);
 }
 
 inline float HalfToFloat(uint16_t h) noexcept
@@ -352,12 +411,15 @@ struct ScarlettPresentCapture {
                 }
             }
         }
-        const bool saved = (n > 0 && !bgrBuf.empty()) &&
-            present_capture_detail::WriteTopDownBmp24(path, ow, oh, bgrBuf.data(), rowStride);
+        const auto artifact = present_capture_detail::WriteTopDownBmp24(
+            n > 0 ? path : nullptr, ow, oh, bgrBuf.empty() ? nullptr : bgrBuf.data(), rowStride);
+        const bool saved = artifact.Saved();
         if (selectedPresent) {
             present_capture_detail::WriteCaptureEvent(outputDir, frame,
-                "present-readback present=%llu plane=%u size=%ux%u format=%u saved=%u",
-                selectedPresent, plane, w, h, static_cast<UINT>(format), saved ? 1u : 0u);
+                "present-readback present=%llu plane=%u size=%ux%u format=%u saved=%u "
+                "expectedBytes=%llu writtenBytes=%llu actualBytes=%llu status=%s",
+                selectedPresent, plane, w, h, static_cast<UINT>(format), saved ? 1u : 0u,
+                artifact.expected, artifact.written, artifact.actual, artifact.status);
         }
         const D3D12_RANGE noWrite{0, 0};
         buffer->Unmap(0, &noWrite);
@@ -370,23 +432,11 @@ struct ScarlettPresentCapture {
     }
 };
 
-// Opt-in RT0/RT1 and depth capture with the selected PresentX color image.
+// Opt-in RT0/RT1 and native DSV plane capture with selected PresentX color images.
 // Readbacks are published only once the recording and successful Present agree on frame and queue.
 struct ScarlettGbufferCapture final {
-    static UINT Target3dFrame() noexcept {
-        static const UINT s_frame = []() noexcept -> UINT {
-            wchar_t val[16]{};
-            const DWORD n = GetEnvironmentVariableW(
-                L"PC_COMPAT_D3D12_CAPTURE_GBUFFER_FRAME", val, static_cast<DWORD>(std::size(val)));
-            if (n > 0u && n < std::size(val)) {
-                const unsigned long parsed = std::wcstoul(val, nullptr, 10);
-                if (parsed >= 1ul && parsed <= 100000ul) {
-                    return static_cast<UINT>(parsed);
-                }
-            }
-            return 0u;
-        }();
-        return s_frame;
+    static bool IsTarget3dFrame(UINT scene) noexcept {
+        return capture_frames::Index(scene) < capture_frames::kMaxTargets;
     }
 
     static const wchar_t* OutputDir() noexcept {
@@ -399,29 +449,58 @@ struct ScarlettGbufferCapture final {
     }
 
     static bool IsEnabled() noexcept {
-        return Target3dFrame() != 0u && OutputDir() != nullptr;
+        return capture_frames::First() != 0u && OutputDir() != nullptr;
+    }
+
+    static bool RawDepthRequested() noexcept {
+        static const bool requested = []() noexcept {
+            wchar_t value[2]{};
+            return GetEnvironmentVariableW(
+                L"PC_COMPAT_D3D12_CAPTURE_GBUFFER_RAW_DEPTH", value, 2u) == 1u && value[0] == L'1';
+        }();
+        return requested;
     }
 
     static bool TraceRecordingFrame(UINT nextScene) noexcept {
         return IsEnabled() && sync_diag::ActiveRing() &&
-            (nextScene == Target3dFrame() || sync_diag::CaptureWindowActive());
+            (IsTarget3dFrame(nextScene) || sync_diag::CaptureWindowActive());
+    }
+
+    static void BeginArchiveForTarget(UINT targetScene, ScarlettCaptureFrame source) noexcept {
+        const UINT index = capture_frames::Index(targetScene);
+        const wchar_t* const directory = OutputDir();
+        if (index >= capture_frames::kMaxTargets || !directory || !sync_diag::ActiveRing() ||
+            sync_diag::CurrentCaptureWindow(index).started.load(std::memory_order_relaxed)) return;
+        wchar_t path[560]{};
+        if (swprintf_s(path, L"%ls\\capture_f%04u.sync.bin", directory, targetScene) <= 0) return;
+        LONG64 first = 0, last = 0;
+        const HRESULT hr = sync_diag::StartCaptureWindow(index, path, first, last);
+        if (hr != S_FALSE) {
+            present_capture_detail::WriteCaptureEvent(directory, targetScene,
+                "sync-archive-start present=%llu first=%lld limit=%lld hr=0x%08lX beginScene=%u targetScene=%u",
+                source.present, first, last, static_cast<DWORD>(hr), source.scene, targetScene);
+        }
     }
 
     static void BeginTraceArchive(ScarlettCaptureFrame frame) noexcept {
-        if (!sync_diag::ActiveRing() ||
-            sync_diag::CurrentCaptureWindow().started.load(std::memory_order_relaxed)) return;
-        wchar_t path[560]{};
-        if (swprintf_s(path, L"%ls\\capture_f%04u.sync.bin", OutputDir(), frame.scene) <= 0) return;
-        LONG64 first = 0, last = 0;
-        const HRESULT hr = sync_diag::StartCaptureWindow(path, first, last);
-        if (hr != S_FALSE) {
-            present_capture_detail::WriteCaptureEvent(OutputDir(), frame.scene,
-                "sync-archive-start present=%llu first=%lld limit=%lld hr=0x%08lX",
-                frame.present, first, last, static_cast<DWORD>(hr));
+        BeginArchiveForTarget(frame.scene, frame);
+    }
+
+    static void BeginProducerPreRoll(ScarlettCaptureFrame frame) noexcept {
+        if (!frame.scene || !frame.present) return;
+        constexpr UINT maxPriorScenes = 4u;
+        for (const UINT target : capture_frames::Targets()) {
+            if (target >= frame.scene && target - frame.scene <= maxPriorScenes) {
+                BeginArchiveForTarget(target, frame);
+            }
         }
     }
 
     static constexpr UINT kMaxSnapshots = 6u;
+    static constexpr UINT kMaxDrawSnapshots = 16u;
+    static constexpr UINT kDrawSnapshotsPerShader = 4u;
+    static constexpr UINT64 kMaxDrawSnapshotBytes = 128ull * 1024ull * 1024ull;
+    static constexpr UINT64 kMaxDrawAfterBytes = 48ull * 1024ull * 1024ull;
 
     // Accumulate rejected bindings without per-draw file I/O on the selected frame.
     struct SelectionCounts {
@@ -432,20 +511,28 @@ struct ScarlettGbufferCapture final {
         std::atomic<UINT> unsupportedView{0u};
         std::atomic<UINT> changedFrame{0u};
         std::atomic<UINT> invalidList{0u};
+        std::atomic<bool> capturedTwoRt{false};
+        std::atomic<UINT> hits{0u};
+        std::atomic<UINT> maxRtCount{0u};
+        std::atomic<UINT> snapsRecorded{0u};
         std::mutex submitMutex;
-        std::array<Microsoft::WRL::ComPtr<IUnknown>, kMaxSnapshots> submitted;
+        std::array<Microsoft::WRL::ComPtr<IUnknown>, kMaxSnapshots + kMaxDrawSnapshots> submitted;
+        std::array<UINT64, kMaxDrawSnapshots> drawSnapshotShaders{};
+        UINT drawSnapshots = 0u;
+        UINT64 drawSnapshotBytes = 0ull;
+        UINT64 drawAfterBytes = 0ull;
         ScarlettCaptureFrame sealedFrame{};
         bool confirmed = false;
     };
 
-    static SelectionCounts& Counts() noexcept {
-        static SelectionCounts counts;
-        return counts;
+    static SelectionCounts& Counts(UINT scene) noexcept {
+        static std::array<SelectionCounts, capture_frames::kMaxTargets + 1u> counters{};
+        return counters[capture_frames::Index(scene)];
     }
 
-    static bool AcceptBinding(UINT64 width, UINT height, UINT rts,
+    static bool AcceptBinding(UINT scene, UINT64 width, UINT height, UINT rts,
                               bool complete, bool baseSubresource) noexcept {
-        auto& counts = Counts();
+        auto& counts = Counts(scene);
         ++counts.bindings;
         if (width < 640u || height < 360u) {
             ++counts.smallExtent;
@@ -466,6 +553,34 @@ struct ScarlettGbufferCapture final {
         return true;
     }
 
+    struct DsvView {
+        DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+        UINT mipSlice = 0u;
+        UINT firstArraySlice = 0u;
+        UINT arraySize = 1u;
+        D3D12_DSV_FLAGS flags = D3D12_DSV_FLAG_NONE;
+        SIZE_T handle = 0u;
+
+        bool operator==(const DsvView&) const = default;
+    };
+
+    static bool HasStencil(const DsvView& view) noexcept {
+        return view.format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT ||
+               view.format == DXGI_FORMAT_D24_UNORM_S8_UINT;
+    }
+
+    static UINT DsvSubresource(const D3D12_RESOURCE_DESC& desc, const DsvView& view, UINT plane) noexcept {
+        if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1u ||
+            view.mipSlice >= desc.MipLevels || view.firstArraySlice >= desc.DepthOrArraySize ||
+            plane > 1u || (plane == 1u && !HasStencil(view))) return UINT_MAX;
+        const UINT remaining = desc.DepthOrArraySize - view.firstArraySlice;
+        const UINT slices = view.arraySize == UINT_MAX ? remaining : view.arraySize;
+        // One native copy covers one array slice. Do not silently capture the
+        // first slice of a multi-slice DSV and misidentify it as the whole view.
+        if (slices != 1u) return UINT_MAX;
+        return view.mipSlice + (view.firstArraySlice + plane * desc.DepthOrArraySize) * desc.MipLevels;
+    }
+
     struct Target {
         Microsoft::WRL::ComPtr<ID3D12Resource> readback;
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
@@ -474,24 +589,37 @@ struct ScarlettGbufferCapture final {
         UINT64 bytes = 0ull;
         UINT rawRowBytes = 0u;
         UINT rawPixelBytes = 0u;
+        UINT plane = 0u;
+        UINT subresource = UINT_MAX;
         const char* tag = "";
         bool isDepth = false;
-        bool valid = false;
+        bool drawAfter = false;
     };
 
     struct Lease final : public IUnknown {
         std::atomic<ULONG> refs{1u};
-        std::array<Target, 3u> targets{};
+        std::array<Target, 4u> targets{};
+        Microsoft::WRL::ComPtr<ID3D12Resource> drawBeforeSource;
         Microsoft::WRL::ComPtr<ID3D12Fence> retirementFence;
         std::atomic<UINT64> retirementValue{0ull};
         ScarlettCaptureFrame frame{};
         UINT snapIndex = 0u;
         UINT draws = 0u;
         UINT rtCount = 0u;
+        bool drawBefore = false;
+        ID3D12GraphicsCommandList* nativeList = nullptr; // Identity for the paired draw-after capture.
+        UINT64 listIdentity = 0u;
+        UINT64 recordingGeneration = 0u;
+        UINT operation = 0u;
+        std::array<D3D12_RESOURCE_STATES, 2u> priorStates{};
         bool matchedSubmission = false;
         bool matchedPresent = false;
         ID3D12CommandQueue* submitQueue = nullptr; // Identity only; never dereferenced.
         UINT64 submitToken = 0ull;
+
+        const char* SnapshotTime() const noexcept {
+            return drawBefore ? "draw-before" : "command-list-close";
+        }
 
         HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) noexcept override {
             if (!out) return E_POINTER;
@@ -508,22 +636,23 @@ struct ScarlettGbufferCapture final {
             const ULONG rem = refs.fetch_sub(1u, std::memory_order_acq_rel) - 1u;
             if (rem == 0u) {
                 const UINT64 retireVal = retirementValue.load(std::memory_order_acquire);
-                if (matchedSubmission && matchedPresent && retirementFence && retireVal != 0ull) {
-                    const UINT64 completed = retirementFence->GetCompletedValue();
-                    if (completed != UINT64_MAX && completed >= retireVal) {
-                        for (auto& t : targets) {
-                            if (t.valid && t.readback) {
-                                SaveTarget(t);
-                            }
-                        }
-                    } else {
-                        present_capture_detail::WriteCaptureEvent(OutputDir(), frame.scene,
-                            "gbuffer-readback present=%llu snap=%u fence-incomplete completed=%llu expected=%llu",
-                            frame.present, snapIndex, completed, retireVal);
+                const UINT64 completed = retirementFence ? retirementFence->GetCompletedValue() : 0ull;
+                const char* status = "ok";
+                if (!retireVal || !retirementFence) status = "no-retirement-fence";
+                else if (!matchedSubmission) status = "submit-mismatch";
+                else if (!matchedPresent) status = "present-mismatch";
+                else if (completed == UINT64_MAX) status = "device-removed";
+                else if (completed < retireVal) status = "fence-incomplete";
+                present_capture_detail::WriteCaptureEvent(OutputDir(), frame.scene,
+                    "gbuffer-retire present=%llu snap=%u completed=%llu expected=%llu status=%s snapshot=%s "
+                    "queue=%p token=%llu fence=%p",
+                    frame.present, snapIndex, completed, retireVal, status, SnapshotTime(),
+                    static_cast<void*>(submitQueue), submitToken, static_cast<void*>(retirementFence.Get()));
+                if (matchedSubmission && matchedPresent && retirementFence && retireVal &&
+                    completed != UINT64_MAX && completed >= retireVal) {
+                    for (auto& t : targets) {
+                        if (t.readback) SaveTarget(t);
                     }
-                } else if (!retireVal) {
-                    present_capture_detail::WriteCaptureEvent(OutputDir(), frame.scene,
-                        "gbuffer-readback present=%llu snap=%u no-retirement-fence", frame.present, snapIndex);
                 }
                 delete this;
             }
@@ -561,6 +690,7 @@ struct ScarlettGbufferCapture final {
         void SaveTargetProbePoints(const Target& target, const uint8_t* mapped) const noexcept {
             const auto& configured = present_capture_detail::ReadGbufferProbePoints();
             const auto& fp = target.fp.Footprint;
+            const char* const time = target.drawAfter ? "draw-after" : SnapshotTime();
             for (UINT i = 0u; i < configured.count; ++i) {
                 const auto point = configured.points[i];
                 const UINT64 offset = target.fp.Offset + UINT64{point.y} * fp.RowPitch +
@@ -568,59 +698,49 @@ struct ScarlettGbufferCapture final {
                 if (!target.rawPixelBytes || point.x >= fp.Width || point.y >= fp.Height ||
                     offset >= target.bytes || target.rawPixelBytes > target.bytes - offset) {
                     present_capture_detail::WriteCaptureEvent(OutputDir(), frame.scene,
-                        "gbuffer-point present=%llu snap=%u target=%s xy=%u,%u size=%ux%u unavailable",
-                        frame.present, snapIndex, target.tag, point.x, point.y, fp.Width, fp.Height);
+                        "gbuffer-point present=%llu snap=%u target=%s xy=%u,%u size=%ux%u unavailable snapshot=%s",
+                        frame.present, snapIndex, target.tag, point.x, point.y, fp.Width, fp.Height, time);
                     continue;
                 }
-                // Read the original plane-0 texel from the existing retired copy.
+                // Read the original plane texel from the retired copy.
                 // The BMP resizes and converts the values for display.
                 UINT64 raw = 0ull;
                 std::memcpy(&raw, mapped + offset, target.rawPixelBytes);
                 present_capture_detail::WriteCaptureEvent(OutputDir(), frame.scene,
                     "gbuffer-point present=%llu snap=%u target=%s xy=%u,%u size=%ux%u "
-                    "resourceFmt=%u footprintFmt=%u viewFmt=%u bytes=%u rawLE=0x%0*llX",
+                    "resourceFmt=%u footprintFmt=%u viewFmt=%u bytes=%u rawLE=0x%0*llX snapshot=%s plane=%u",
                     frame.present, snapIndex, target.tag, point.x, point.y, fp.Width, fp.Height,
                     static_cast<UINT>(target.resFmt), static_cast<UINT>(fp.Format),
                     static_cast<UINT>(target.viewFmt), target.rawPixelBytes,
-                    static_cast<int>(target.rawPixelBytes * 2u), raw);
+                    static_cast<int>(target.rawPixelBytes * 2u), raw, time, target.plane);
             }
         }
 
-        void SaveRawDepth(const Target& target, const uint8_t* mapped) const noexcept {
+        void SaveRawPlane(const Target& target, const uint8_t* mapped) const noexcept {
             const auto& fp = target.fp.Footprint;
             const UINT rowBytes = target.rawRowBytes;
-            const UINT64 expected = UINT64{rowBytes} * fp.Height;
-            UINT64 written = 0u;
-            const char* status = "invalid-footprint";
+            present_capture_detail::ArtifactWriteResult artifact{UINT64{rowBytes} * fp.Height};
             const UINT64 span = fp.Height ? UINT64{fp.Height - 1u} * fp.RowPitch + rowBytes : 0u;
             if (rowBytes && span && target.fp.Offset <= target.bytes && span <= target.bytes - target.fp.Offset) {
                 wchar_t path[560]{};
-                if (swprintf_s(path, L"%ls\\gbuffer_f%04u_p%llu_s%u_depth.raw",
-                        OutputDir(), frame.scene, frame.present, snapIndex) <= 0) {
-                    status = "path";
-                } else {
-                    FILE* file = nullptr;
-                    if (_wfopen_s(&file, path, L"wb") == 0 && file) {
-                        // D3D12 pads the readback rows. Write the exact footprint
-                        // bytes in row order and omit padding and other planes.
-                        const auto* base = mapped + target.fp.Offset;
-                        for (UINT y = 0u; y < fp.Height; ++y) {
-                            const size_t count = std::fwrite(base + UINT64{y} * fp.RowPitch, 1u, rowBytes, file);
-                            written += count;
-                            if (count != rowBytes) break;
-                        }
-                        const bool closed = std::fclose(file) == 0;
-                        status = written != expected ? "short-write" : closed ? "ok" : "close-failed";
-                    } else {
-                        status = "open-failed";
-                    }
-                }
+                const int n = swprintf_s(path, L"%ls\\gbuffer_f%04u_p%llu_%c%u_%hs.raw",
+                    OutputDir(), frame.scene, frame.present,
+                    target.drawAfter ? L'a' : drawBefore ? L'b' : L's', snapIndex, target.tag);
+                // The file contains only native plane bytes, in original row
+                // order, without D3D12 alignment padding or other planes.
+                artifact = present_capture_detail::WriteArtifact(n > 0 ? path : nullptr, nullptr, 0u,
+                    mapped + target.fp.Offset, fp.Height, fp.RowPitch, rowBytes);
             }
             present_capture_detail::WriteCaptureEvent(OutputDir(), frame.scene,
-                "gbuffer-depth-raw present=%llu snap=%u plane=0 size=%ux%u rowBytes=%u "
-                "resourceFmt=%u footprintFmt=%u viewFmt=%u expectedBytes=%llu writtenBytes=%llu status=%s",
-                frame.present, snapIndex, fp.Width, fp.Height, rowBytes, static_cast<UINT>(target.resFmt),
-                static_cast<UINT>(fp.Format), static_cast<UINT>(target.viewFmt), expected, written, status);
+                "gbuffer-%s%s-raw present=%llu snap=%u plane=%u size=%ux%u rowBytes=%u "
+                "resourceFmt=%u footprintFmt=%u viewFmt=%u expectedBytes=%llu writtenBytes=%llu status=%s "
+                "actualBytes=%llu subresource=%u snapshot=%s pixelBytes=%u pitch=%u",
+                target.drawAfter ? "draw-after-" : drawBefore ? "draw-before-" : "",
+                target.tag, frame.present, snapIndex, target.plane,
+                fp.Width, fp.Height, rowBytes, static_cast<UINT>(target.resFmt),
+                static_cast<UINT>(fp.Format), static_cast<UINT>(target.viewFmt),
+                artifact.expected, artifact.written, artifact.status, artifact.actual,
+                target.subresource, target.drawAfter ? "draw-after" : SnapshotTime(), target.rawPixelBytes, fp.RowPitch);
         }
 
         void SaveTarget(Target& t) noexcept {
@@ -634,24 +754,27 @@ struct ScarlettGbufferCapture final {
             const HRESULT mapHr = t.readback->Map(0u, &range, &mapped);
             if (FAILED(mapHr) || !mapped) {
                 present_capture_detail::WriteCaptureEvent(OutputDir(), frame.scene,
-                    "gbuffer-readback present=%llu snap=%u target=%s map-failed hr=0x%08lX",
-                    frame.present, snapIndex, t.tag, static_cast<DWORD>(mapHr));
+                    "gbuffer-readback present=%llu snap=%u target=%s map-failed hr=0x%08lX snapshot=%s",
+                    frame.present, snapIndex, t.tag, static_cast<DWORD>(mapHr),
+                    t.drawAfter ? "draw-after" : SnapshotTime());
                 return;
             }
+            const D3D12_RANGE noWrite{0u, 0u};
             SaveTargetProbePoints(t, static_cast<const uint8_t*>(mapped));
-            if (t.isDepth) {
-                static const bool rawDepthRequested = []() noexcept {
-                    wchar_t value[2]{};
-                    return GetEnvironmentVariableW(
-                        L"PC_COMPAT_D3D12_CAPTURE_GBUFFER_RAW_DEPTH", value, 2u) == 1u && value[0] == L'1';
-                }();
-                if (rawDepthRequested) SaveRawDepth(t, static_cast<const uint8_t*>(mapped));
+            if (RawDepthRequested()) {
+                SaveRawPlane(t, static_cast<const uint8_t*>(mapped));
             }
-            if (w == 0u || h == 0u || stride < w * bpp) {
+            if (drawBefore || t.plane != 0u) {
+                t.readback->Unmap(0u, &noWrite);
+                return;
+            }
+            const UINT64 rowSize = UINT64{w} * bpp;
+            const UINT64 span = h ? UINT64{h - 1u} * stride + rowSize : 0u;
+            if (!w || !h || rowSize > t.rawRowBytes ||
+                t.fp.Offset > t.bytes || span > t.bytes - t.fp.Offset) {
                 present_capture_detail::WriteCaptureEvent(OutputDir(), frame.scene,
                     "gbuffer-readback present=%llu snap=%u target=%s invalid-bmp-footprint size=%ux%u pitch=%u bpp=%u format=%u",
                     frame.present, snapIndex, t.tag, w, h, stride, bpp, static_cast<UINT>(fpFmt));
-                const D3D12_RANGE noWrite{0u, 0u};
                 t.readback->Unmap(0u, &noWrite);
                 return;
             }
@@ -663,7 +786,9 @@ struct ScarlettGbufferCapture final {
             try {
                 bgrBuf.assign(static_cast<size_t>(rowStride) * oh, 0u);
             } catch (...) {
-                const D3D12_RANGE noWrite{0u, 0u};
+                present_capture_detail::WriteCaptureEvent(OutputDir(), frame.scene,
+                    "gbuffer-readback present=%llu snap=%u target=%s status=allocation-failed",
+                    frame.present, snapIndex, t.tag);
                 t.readback->Unmap(0u, &noWrite);
                 return;
             }
@@ -678,7 +803,10 @@ struct ScarlettGbufferCapture final {
                         std::memcpy(&u, p, sizeof(u));
                         return static_cast<float>(u) / 65535.0f;
                     }
-                    if (fpFmt == DXGI_FORMAT_R24_UNORM_X8_TYPELESS || fpFmt == DXGI_FORMAT_D24_UNORM_S8_UINT ||
+                    // D24S8 and D32S8 can share an R32_TYPELESS footprint.
+                    // The written DSV identifies the encoding of its depth plane.
+                    if (t.viewFmt == DXGI_FORMAT_D24_UNORM_S8_UINT ||
+                        fpFmt == DXGI_FORMAT_R24_UNORM_X8_TYPELESS || fpFmt == DXGI_FORMAT_D24_UNORM_S8_UINT ||
                         fpFmt == DXGI_FORMAT_R24G8_TYPELESS) {
                         uint32_t u = 0u;
                         std::memcpy(&u, p, sizeof(u));
@@ -722,8 +850,9 @@ struct ScarlettGbufferCapture final {
                         dstRow[3u * x + 2u] = v;
                     }
                 }
-                const bool saved = (n > 0) &&
-                    present_capture_detail::WriteTopDownBmp24(path, ow, oh, bgrBuf.data(), rowStride);
+                const auto artifact = present_capture_detail::WriteTopDownBmp24(
+                    n > 0 ? path : nullptr, ow, oh, bgrBuf.data(), rowStride);
+                const bool saved = artifact.Saved();
                 const double cnt = double(ow) * oh;
                 Trace("[pc_compat][gbuffer_capture] frame=%u snap=%u tag=%s draws=%u rts=%u size=%ux%u resFmt=%u fpFmt=%u viewFmt=%u revZ=%u sky=%.3f geom=%.3f min=%.6f max=%.6f saved=%u",
                     frame.scene, snapIndex, t.tag, draws, rtCount, w, h,
@@ -731,8 +860,10 @@ struct ScarlettGbufferCapture final {
                     revZ ? 1u : 0u, skyCnt / cnt, geomCnt / cnt,
                     geomCnt ? minD : 0.0f, geomCnt ? maxD : 0.0f, saved ? 1u : 0u);
                 present_capture_detail::WriteCaptureEvent(OutputDir(), frame.scene,
-                    "gbuffer-readback present=%llu snap=%u target=%s geom=%.3f saved=%u",
-                    frame.present, snapIndex, t.tag, geomCnt / cnt, saved ? 1u : 0u);
+                    "gbuffer-readback present=%llu snap=%u target=%s geom=%.3f saved=%u "
+                    "expectedBytes=%llu writtenBytes=%llu actualBytes=%llu status=%s",
+                    frame.present, snapIndex, t.tag, geomCnt / cnt, saved ? 1u : 0u,
+                    artifact.expected, artifact.written, artifact.actual, artifact.status);
             } else {
                 const DXGI_FORMAT ef = (t.viewFmt != DXGI_FORMAT_UNKNOWN) ? t.viewFmt : fpFmt;
                 const bool isBgra = (ef == DXGI_FORMAT_B8G8R8A8_UNORM || ef == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
@@ -798,29 +929,30 @@ struct ScarlettGbufferCapture final {
                         dstRow[3u * x + 2u] = r;
                     }
                 }
-                const bool saved = (n > 0) &&
-                    present_capture_detail::WriteTopDownBmp24(path, ow, oh, bgrBuf.data(), rowStride);
+                const auto artifact = present_capture_detail::WriteTopDownBmp24(
+                    n > 0 ? path : nullptr, ow, oh, bgrBuf.data(), rowStride);
+                const bool saved = artifact.Saved();
                 const double cnt = double(ow) * oh;
                 Trace("[pc_compat][gbuffer_capture] frame=%u snap=%u tag=%s draws=%u rts=%u size=%ux%u resFmt=%u fpFmt=%u viewFmt=%u nonzero=%.3f mean=%.1f,%.1f,%.1f saved=%u",
                     frame.scene, snapIndex, t.tag, draws, rtCount, w, h,
                     static_cast<UINT>(t.resFmt), static_cast<UINT>(fpFmt), static_cast<UINT>(t.viewFmt),
                     nzCnt / cnt, sums[0] / cnt, sums[1] / cnt, sums[2] / cnt, saved ? 1u : 0u);
                 present_capture_detail::WriteCaptureEvent(OutputDir(), frame.scene,
-                    "gbuffer-readback present=%llu snap=%u target=%s nonzero=%.3f saved=%u fpFmt=%u viewFmt=%u",
+                    "gbuffer-readback present=%llu snap=%u target=%s nonzero=%.3f saved=%u fpFmt=%u viewFmt=%u "
+                    "expectedBytes=%llu writtenBytes=%llu actualBytes=%llu status=%s",
                     frame.present, snapIndex, t.tag, nzCnt / cnt, saved ? 1u : 0u,
-                    static_cast<UINT>(fpFmt), static_cast<UINT>(t.viewFmt));
+                    static_cast<UINT>(fpFmt), static_cast<UINT>(t.viewFmt),
+                    artifact.expected, artifact.written, artifact.actual, artifact.status);
             }
-            const D3D12_RANGE noWrite{0u, 0u};
             t.readback->Unmap(0u, &noWrite);
             t.readback.Reset();
-            t.valid = false;
         }
     };
 
     static void SealPresent(ScarlettCaptureFrame frame) noexcept {
         // Keep the bounded history even when this frame has no eligible attachment.
         BeginTraceArchive(frame);
-        auto& counts = Counts();
+        auto& counts = Counts(frame.scene);
         std::lock_guard guard(counts.submitMutex);
         // A later stamp could refer to work ordered after the color copy.
         counts.sealedFrame = frame;
@@ -829,28 +961,31 @@ struct ScarlettGbufferCapture final {
     static void RecordPresent(ScarlettCaptureFrame frame, ScarlettCaptureFrame confirmed,
                               ID3D12CommandQueue* queue, UINT64 plane0Token, UINT64 plane1Token,
                               HRESULT hr) noexcept {
-        auto& counts = Counts();
+        const UINT index = capture_frames::Index(frame.scene);
+        if (index >= capture_frames::kMaxTargets) return;
+        auto& counts = Counts(frame.scene);
         if (SUCCEEDED(hr) && frame == confirmed && sync_diag::ActiveRing()) {
             LONG64 archiveTail = 0, liveTail = 0, last = 0;
-            if (sync_diag::FinishCaptureWindow(plane0Token, plane1Token, archiveTail, liveTail, last)) {
+            if (sync_diag::FinishCaptureWindow(index, plane0Token, plane1Token, archiveTail, liveTail, last)) {
                 present_capture_detail::WriteCaptureEvent(OutputDir(), frame.scene,
                     "sync-archive-present present=%llu archived-tail=%lld live-tail=%lld limit=%lld capped=%u",
                     frame.present, archiveTail, liveTail, last, liveTail > last ? 1u : 0u);
             }
         }
         decltype(counts.submitted) submitted;
+        bool matchedPresent = false;
         {
             std::lock_guard guard(counts.submitMutex);
-            const bool matchedPresent = SUCCEEDED(hr) && frame == confirmed && frame == counts.sealedFrame;
+            matchedPresent = SUCCEEDED(hr) && frame == confirmed && frame == counts.sealedFrame;
             counts.confirmed = counts.confirmed || matchedPresent;
             submitted.swap(counts.submitted);
             for (const auto& snapshot : submitted) {
                 if (!snapshot) continue;
                 auto* const lease = static_cast<Lease*>(snapshot.Get());
-                const bool sameToken = !lease->submitToken || (!plane0Token && !plane1Token) ||
-                    lease->submitToken == plane0Token || lease->submitToken == plane1Token;
+                const bool tokenKnown = lease->submitToken && (plane0Token || plane1Token);
+                const bool sameToken = lease->submitToken == plane0Token || lease->submitToken == plane1Token;
                 lease->matchedPresent = matchedPresent && lease->frame == confirmed &&
-                    lease->submitQueue == queue && sameToken;
+                    lease->submitQueue == queue && (!tokenKnown || sameToken);
             }
         }
         present_capture_detail::WriteCaptureEvent(OutputDir(), frame.scene,
@@ -864,78 +999,229 @@ struct ScarlettGbufferCapture final {
         for (const auto& snapshot : submitted) {
             if (!snapshot) continue;
             const auto* const lease = static_cast<const Lease*>(snapshot.Get());
-            if (!lease->matchedPresent) {
-                present_capture_detail::WriteCaptureEvent(OutputDir(), frame.scene,
-                    "gbuffer-present-mismatch present=%llu snap=%u submit-queue=%p submit-token=%llu",
-                    lease->frame.present, lease->snapIndex, static_cast<void*>(lease->submitQueue), lease->submitToken);
-            }
+            const bool tokenKnown = lease->submitToken && (plane0Token || plane1Token);
+            const bool sameToken = tokenKnown &&
+                (lease->submitToken == plane0Token || lease->submitToken == plane1Token);
+            present_capture_detail::WriteCaptureEvent(OutputDir(), frame.scene,
+                "gbuffer-present-%s present=%llu snap=%u submit-queue=%p submit-token=%llu "
+                "snapshot=%s frame-match=%u queue-match=%u token-known=%u token-match=%u",
+                lease->matchedPresent ? "match" : "mismatch", lease->frame.present, lease->snapIndex,
+                static_cast<void*>(lease->submitQueue), lease->submitToken, lease->SnapshotTime(),
+                static_cast<UINT>(matchedPresent && lease->frame == confirmed),
+                static_cast<UINT>(lease->submitQueue == queue), static_cast<UINT>(tokenKnown),
+                static_cast<UINT>(sameToken));
         }
     }
 
-    static HRESULT RecordTargetCopy(
-        ID3D12Device* dev, ID3D12GraphicsCommandList* cmd,
-        ID3D12Resource* src, DXGI_FORMAT viewFmt, const char* tag, bool isDepth,
-        Target& out) noexcept
+    static HRESULT DescribeTarget(
+        ID3D12Device& dev, const D3D12_RESOURCE_DESC& desc, DXGI_FORMAT viewFmt,
+        const char* tag, bool isDepth, UINT subresource, UINT plane, Target& out) noexcept
     {
-        if (!dev || !cmd || !src) return E_INVALIDARG;
-        const auto d = src->GetDesc();
-        if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.DepthOrArraySize != 1u ||
-            d.SampleDesc.Count != 1u || d.Width < 320u || d.Height < 180u ||
-            d.Width > 8192u || d.Height > 8192u) {
+        if (subresource == UINT_MAX || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+            desc.SampleDesc.Count != 1u || (!isDepth && desc.DepthOrArraySize != 1u)) {
             return DXGI_ERROR_UNSUPPORTED;
+        }
+        if (isDepth) {
+            if (!(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) return DXGI_ERROR_UNSUPPORTED;
+            D3D12_FEATURE_DATA_FORMAT_INFO info{desc.Format, 0u};
+            const HRESULT hr = dev.CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, &info, sizeof(info));
+            if (FAILED(hr)) return hr;
+            if (plane >= info.PlaneCount) return DXGI_ERROR_UNSUPPORTED;
         }
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
         UINT64 req = 0ull;
         UINT rows = 0u;
         UINT64 rowBytes = 0ull;
-        dev->GetCopyableFootprints(&d, 0u, 1u, 0ull, &fp, &rows, &rowBytes, &req);
+        dev.GetCopyableFootprints(&desc, subresource, 1u, 0ull, &fp, &rows, &rowBytes, &req);
         if (!req || req > 128ull * 1024ull * 1024ull) return E_BOUNDS;
+        if (fp.Footprint.Width < 320u || fp.Footprint.Height < 180u ||
+            fp.Footprint.Width > 8192u || fp.Footprint.Height > 8192u ||
+            fp.Footprint.Depth != 1u || rows != fp.Footprint.Height || !rowBytes ||
+            rowBytes > fp.Footprint.RowPitch || fp.Offset > req ||
+            UINT64{rows - 1u} * fp.Footprint.RowPitch + rowBytes > req - fp.Offset) {
+            return DXGI_ERROR_UNSUPPORTED;
+        }
+        // The stencil plane's native footprint holds one byte per texel on
+        // D32S8 and D24S8. Reject a different layout before emitting barriers.
+        if (isDepth && plane == 1u && rowBytes != fp.Footprint.Width) return DXGI_ERROR_UNSUPPORTED;
+        out.fp = fp;
+        out.resFmt = desc.Format;
+        out.viewFmt = viewFmt;
+        out.bytes = req;
+        out.rawRowBytes = static_cast<UINT>(rowBytes);
+        if (rowBytes % fp.Footprint.Width == 0u && rowBytes / fp.Footprint.Width <= sizeof(UINT64)) {
+            out.rawPixelBytes = static_cast<UINT>(rowBytes / fp.Footprint.Width);
+        }
+        out.plane = plane;
+        out.subresource = subresource;
+        out.tag = tag;
+        out.isDepth = isDepth;
+        return S_OK;
+    }
+
+    static HRESULT AllocateTarget(ID3D12Device& dev, Target& target) noexcept {
         D3D12_HEAP_PROPERTIES heap{};
         heap.Type = D3D12_HEAP_TYPE_READBACK;
         heap.CreationNodeMask = heap.VisibleNodeMask = 1u;
         D3D12_RESOURCE_DESC b{};
         b.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        b.Width = req;
+        b.Width = target.bytes;
         b.Height = b.DepthOrArraySize = b.MipLevels = 1u;
         b.SampleDesc.Count = 1u;
         b.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        Microsoft::WRL::ComPtr<ID3D12Resource> rb;
-        const HRESULT allocHr = dev->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &b,
-            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(rb.GetAddressOf()));
-        if (FAILED(allocHr)) return allocHr;
+        return dev.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &b,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(target.readback.GetAddressOf()));
+    }
+
+    static void RecordTargetCopy(ID3D12GraphicsCommandList& cmd, ID3D12Resource& src,
+                                 const Target& target, D3D12_RESOURCE_STATES state) noexcept {
         D3D12_RESOURCE_BARRIER toSrc{};
         toSrc.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        toSrc.Transition = {src, 0u,
-            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE};
-        cmd->ResourceBarrier(1u, &toSrc);
+        toSrc.Transition = {&src, target.subresource, state, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        cmd.ResourceBarrier(1u, &toSrc);
         D3D12_TEXTURE_COPY_LOCATION dstLoc{}, srcLoc{};
-        dstLoc.pResource = rb.Get();
+        dstLoc.pResource = target.readback.Get();
         dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-        dstLoc.PlacedFootprint = fp;
-        srcLoc.pResource = src;
+        dstLoc.PlacedFootprint = target.fp;
+        srcLoc.pResource = &src;
         srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        srcLoc.SubresourceIndex = 0u;
-        cmd->CopyTextureRegion(&dstLoc, 0u, 0u, 0u, &srcLoc, nullptr);
-        D3D12_RESOURCE_BARRIER toCommon = toSrc;
-        toCommon.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
-        toCommon.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
-        cmd->ResourceBarrier(1u, &toCommon);
-        out.readback = std::move(rb);
-        out.fp = fp;
-        out.resFmt = d.Format;
-        out.viewFmt = viewFmt;
-        out.bytes = req;
-        if (rows == fp.Footprint.Height && rowBytes <= fp.Footprint.RowPitch) {
-            out.rawRowBytes = static_cast<UINT>(rowBytes);
+        srcLoc.SubresourceIndex = target.subresource;
+        cmd.CopyTextureRegion(&dstLoc, 0u, 0u, 0u, &srcLoc, nullptr);
+        D3D12_RESOURCE_BARRIER restore = toSrc;
+        restore.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        restore.Transition.StateAfter = state;
+        cmd.ResourceBarrier(1u, &restore);
+    }
+
+    static HRESULT RecordCloseTarget(ID3D12Device& dev, ID3D12GraphicsCommandList& cmd,
+        ID3D12Resource& src, const D3D12_RESOURCE_DESC& desc, DXGI_FORMAT viewFmt,
+        const char* tag, bool isDepth, UINT subresource, UINT plane, Target& out) noexcept
+    {
+        HRESULT hr = DescribeTarget(dev, desc, viewFmt, tag, isDepth, subresource, plane, out);
+        if (SUCCEEDED(hr)) hr = AllocateTarget(dev, out);
+        // The caller restores managed attachments before entering this hook.
+        if (SUCCEEDED(hr)) RecordTargetCopy(cmd, src, out, D3D12_RESOURCE_STATE_COMMON);
+        return hr;
+    }
+
+    static bool IsTrackedDsvState(D3D12_RESOURCE_STATES state) noexcept {
+        constexpr UINT readMask = D3D12_RESOURCE_STATE_DEPTH_READ |
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        return state == D3D12_RESOURCE_STATE_DEPTH_WRITE ||
+            ((state & D3D12_RESOURCE_STATE_DEPTH_READ) && !(static_cast<UINT>(state) & ~readMask));
+    }
+
+    static HRESULT TryRecordDrawBeforeDepthStencil(ID3D12Device* dev, ID3D12GraphicsCommandList* cmd,
+        ScarlettCaptureFrame frame, UINT64 listIdentity, UINT64 recordingGeneration, UINT operation,
+        UINT64 shader, ID3D12Resource* dsv, const DsvView& view,
+        D3D12_RESOURCE_STATES depthState, D3D12_RESOURCE_STATES stencilState,
+        std::vector<Microsoft::WRL::ComPtr<IUnknown>>& leases) noexcept
+    {
+        if (!IsEnabled() || !IsTarget3dFrame(frame.scene) || !RawDepthRequested()) return S_FALSE;
+        if (!dev || !cmd || !dsv || cmd->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT ||
+            !IsTrackedDsvState(depthState) || !IsTrackedDsvState(stencilState)) return E_INVALIDARG;
+        const auto desc = dsv->GetDesc();
+        const UINT depthSubresource = DsvSubresource(desc, view, 0u);
+        const UINT stencilSubresource = DsvSubresource(desc, view, 1u);
+        Target depth{}, stencil{};
+        HRESULT hr = DescribeTarget(*dev, desc, view.format, "depth", true, depthSubresource, 0u, depth);
+        if (FAILED(hr)) return hr;
+        hr = DescribeTarget(*dev, desc, view.format, "stencil", true, stencilSubresource, 1u, stencil);
+        if (FAILED(hr)) return hr;
+
+        auto& counts = Counts(frame.scene);
+        const UINT64 bytes = depth.bytes + stencil.bytes;
+        UINT snapIndex = 0u;
+        {
+            std::lock_guard guard(counts.submitMutex);
+            const auto& shaders = counts.drawSnapshotShaders;
+            if (frame == counts.sealedFrame || counts.drawSnapshots >= kMaxDrawSnapshots ||
+                bytes > kMaxDrawSnapshotBytes - counts.drawSnapshotBytes ||
+                std::count(shaders.begin(), shaders.begin() + counts.drawSnapshots, shader)
+                    >= kDrawSnapshotsPerShader) return S_FALSE;
+            snapIndex = counts.drawSnapshots++;
+            counts.drawSnapshotShaders[snapIndex] = shader;
+            counts.drawSnapshotBytes += bytes;
         }
-        // Match an uncompressed per-texel footprint without guessing from the view format.
-        if (fp.Footprint.Width && rows == fp.Footprint.Height && rowBytes <= fp.Footprint.RowPitch &&
-            rowBytes % fp.Footprint.Width == 0u && rowBytes / fp.Footprint.Width <= sizeof(UINT64)) {
-            out.rawPixelBytes = static_cast<UINT>(rowBytes / fp.Footprint.Width);
+        // Allocate both planes before touching native state. One full DSV
+        // subresource is mandatory for each CopyTextureRegion.
+        hr = AllocateTarget(*dev, depth);
+        if (SUCCEEDED(hr)) hr = AllocateTarget(*dev, stencil);
+        if (FAILED(hr)) return hr;
+        auto* lease = new (std::nothrow) Lease();
+        if (!lease) return E_OUTOFMEMORY;
+        try {
+            leases.emplace_back();
+        } catch (...) {
+            delete lease;
+            return E_OUTOFMEMORY;
         }
-        out.tag = tag;
-        out.isDepth = isDepth;
-        out.valid = true;
+        leases.back().Attach(lease);
+        lease->frame = frame;
+        lease->snapIndex = snapIndex;
+        lease->drawBefore = true;
+        lease->nativeList = cmd;
+        lease->listIdentity = listIdentity;
+        lease->recordingGeneration = recordingGeneration;
+        lease->operation = operation;
+        lease->priorStates = {depthState, stencilState};
+        lease->drawBeforeSource = dsv;
+        lease->targets[0] = std::move(depth);
+        lease->targets[1] = std::move(stencil);
+        // Both planes return to the exact states tracked at the draw boundary.
+        // The caller's texture state cache therefore stays valid.
+        RecordTargetCopy(*cmd, *dsv, lease->targets[0], depthState);
+        RecordTargetCopy(*cmd, *dsv, lease->targets[1], stencilState);
+        present_capture_detail::WriteCaptureEvent(OutputDir(), frame.scene,
+            "gbuffer-draw-before-record present=%llu snap=%u native-list=%p list-id=%llu recording=%llu op=%u "
+            "shader=%016llx depth=0x00000000 stencil=0x00000000 snapshot=draw-before depth-resource=%p "
+            "dsvMip=%u dsvFirstArray=%u dsvArraySize=%u dsvFlags=%u dsvResourceFmt=%u dsvViewFmt=%u "
+            "depthSubresource=%u stencilSubresource=%u dsvHandle=0x%llX depthState=0x%X stencilState=0x%X "
+            "dsvResourceMips=%u dsvResourceArraySize=%u",
+            frame.present, snapIndex, static_cast<void*>(cmd), listIdentity, recordingGeneration, operation,
+            shader, static_cast<void*>(dsv), view.mipSlice, view.firstArraySlice, view.arraySize,
+            static_cast<UINT>(view.flags), static_cast<UINT>(desc.Format), static_cast<UINT>(view.format),
+            depthSubresource, stencilSubresource, static_cast<UINT64>(view.handle),
+            static_cast<UINT>(depthState), static_cast<UINT>(stencilState),
+            static_cast<UINT>(desc.MipLevels), static_cast<UINT>(desc.DepthOrArraySize));
+        return S_OK;
+    }
+
+    static HRESULT TryRecordDrawAfterDepthStencil(ID3D12Device* dev, ID3D12GraphicsCommandList* cmd,
+                                                  IUnknown* beforeLease) noexcept {
+        if (!dev || !cmd || !beforeLease) return E_INVALIDARG;
+        auto* lease = static_cast<Lease*>(beforeLease);
+        if (!lease->drawBefore || lease->nativeList != cmd || !lease->drawBeforeSource ||
+            lease->targets[2].readback || lease->targets[3].readback) return E_INVALIDARG;
+        auto& counts = Counts(lease->frame.scene);
+        Target depth = lease->targets[0];
+        Target stencil = lease->targets[1];
+        const UINT64 bytes = depth.bytes + stencil.bytes;
+        {
+            std::lock_guard guard(counts.submitMutex);
+            if (bytes > kMaxDrawAfterBytes - counts.drawAfterBytes ||
+                bytes > kMaxDrawSnapshotBytes - counts.drawSnapshotBytes) return S_FALSE;
+            counts.drawAfterBytes += bytes;
+            counts.drawSnapshotBytes += bytes;
+        }
+        depth.readback.Reset();
+        stencil.readback.Reset();
+        HRESULT hr = AllocateTarget(*dev, depth);
+        if (SUCCEEDED(hr)) hr = AllocateTarget(*dev, stencil);
+        if (FAILED(hr)) return hr;
+        depth.drawAfter = stencil.drawAfter = true;
+        lease->targets[2] = std::move(depth);
+        lease->targets[3] = std::move(stencil);
+        auto& dsv = *lease->drawBeforeSource.Get();
+        RecordTargetCopy(*cmd, dsv, lease->targets[2], lease->priorStates[0]);
+        RecordTargetCopy(*cmd, dsv, lease->targets[3], lease->priorStates[1]);
+        present_capture_detail::WriteCaptureEvent(OutputDir(), lease->frame.scene,
+            "gbuffer-draw-after-record present=%llu snap=%u native-list=%p list-id=%llu recording=%llu op=%u "
+            "snapshot=draw-after depth=0x00000000 stencil=0x00000000 depth-resource=%p "
+            "depthSubresource=%u stencilSubresource=%u",
+            lease->frame.present, lease->snapIndex, static_cast<void*>(cmd), lease->listIdentity,
+            lease->recordingGeneration, lease->operation, static_cast<void*>(&dsv),
+            lease->targets[2].subresource, lease->targets[3].subresource);
         return S_OK;
     }
 
@@ -945,27 +1231,22 @@ struct ScarlettGbufferCapture final {
         UINT draws, UINT rtCount,
         ID3D12Resource* rt0, DXGI_FORMAT rt0Fmt,
         ID3D12Resource* rt1, DXGI_FORMAT rt1Fmt,
-        ID3D12Resource* dsv, DXGI_FORMAT dsvFmt) noexcept
+        ID3D12Resource* dsv, const DsvView& dsvView) noexcept
     {
-        if (!IsEnabled() || frame.scene != Target3dFrame() ||
-            draws == 0u || rtCount < 2u || !rt0 || !rt1 || !dsv || !dev || !cmd) {
-            ++Counts().invalidList;
+        if (!IsEnabled() || !IsTarget3dFrame(frame.scene)) return {};
+        auto& counts = Counts(frame.scene);
+        if (draws == 0u || rtCount < 2u || !rt0 || !rt1 || !dsv || !dev || !cmd) {
+            ++counts.invalidList;
             return {};
         }
         // Keep one two-RT candidate without exhausting the slots used by
         // the wider material passes recorded later in this frame.
-        if (rtCount == 2u) {
-            static std::atomic<bool> capturedTwoRt{false};
-            if (capturedTwoRt.exchange(true)) return {};
-        }
-        static std::atomic<UINT> s_hitsForTargetFrame{0u};
-        static std::atomic<UINT> s_maxRtCountSeen{0u};
-        static std::atomic<UINT> s_snapsRecorded{0u};
-        const UINT hit = s_hitsForTargetFrame.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        if (rtCount == 2u && counts.capturedTwoRt.exchange(true)) return {};
+        const UINT hit = counts.hits.fetch_add(1u, std::memory_order_relaxed) + 1u;
         bool rtCountIncreased = false;
-        UINT prevMaxRt = s_maxRtCountSeen.load(std::memory_order_relaxed);
+        UINT prevMaxRt = counts.maxRtCount.load(std::memory_order_relaxed);
         while (rtCount > prevMaxRt) {
-            if (s_maxRtCountSeen.compare_exchange_weak(
+            if (counts.maxRtCount.compare_exchange_weak(
                     prevMaxRt, rtCount, std::memory_order_acq_rel, std::memory_order_relaxed)) {
                 rtCountIncreased = true;
                 break;
@@ -976,7 +1257,7 @@ struct ScarlettGbufferCapture final {
         if (!scheduledHit && !rtCountIncreased) {
             return {};
         }
-        const UINT snapIdx = s_snapsRecorded.fetch_add(1u, std::memory_order_relaxed);
+        const UINT snapIdx = counts.snapsRecorded.fetch_add(1u, std::memory_order_relaxed);
         if (snapIdx >= kMaxSnapshots) {
             return {};
         }
@@ -991,20 +1272,39 @@ struct ScarlettGbufferCapture final {
         lease->snapIndex = snapIdx;
         lease->draws = draws;
         lease->rtCount = rtCount;
-        const HRESULT rt0Hr = RecordTargetCopy(dev, cmd, rt0, rt0Fmt, "rt0", false, lease->targets[0]);
+        const auto dsvDesc = dsv->GetDesc();
+        const UINT depthSubresource = DsvSubresource(dsvDesc, dsvView, 0u);
+        const UINT stencilSubresource = DsvSubresource(dsvDesc, dsvView, 1u);
+        const bool stencilRequested = RawDepthRequested() && HasStencil(dsvView);
+        const HRESULT rt0Hr = RecordCloseTarget(*dev, *cmd, *rt0, rt0->GetDesc(),
+            rt0Fmt, "rt0", false, 0u, 0u, lease->targets[0]);
         const HRESULT rt1Hr = rt1 != rt0
-            ? RecordTargetCopy(dev, cmd, rt1, rt1Fmt, "rt1", false, lease->targets[1])
+            ? RecordCloseTarget(*dev, *cmd, *rt1, rt1->GetDesc(),
+                rt1Fmt, "rt1", false, 0u, 0u, lease->targets[1])
             : E_INVALIDARG;
-        const HRESULT depthHr = RecordTargetCopy(dev, cmd, dsv, dsvFmt, "depth", true, lease->targets[2]);
+        const HRESULT depthHr = RecordCloseTarget(*dev, *cmd, *dsv, dsvDesc,
+            dsvView.format, "depth", true, depthSubresource, 0u, lease->targets[2]);
+        const HRESULT stencilHr = stencilRequested
+            ? RecordCloseTarget(*dev, *cmd, *dsv, dsvDesc,
+                dsvView.format, "stencil", true, stencilSubresource, 1u, lease->targets[3])
+            : S_FALSE;
         // The native list and recording generation join this snapshot to the
         // indirect input/execution events in the existing sync ring.
         present_capture_detail::WriteCaptureEvent(OutputDir(), frame.scene,
             "gbuffer-record present=%llu snap=%u native-list=%p list-id=%llu recording=%llu "
-            "draws=%u rts=%u rt0=0x%08lX rt1=0x%08lX depth=0x%08lX rt0-resource=%p rt1-resource=%p depth-resource=%p",
+            "draws=%u rts=%u rt0=0x%08lX rt1=0x%08lX depth=0x%08lX rt0-resource=%p rt1-resource=%p depth-resource=%p "
+            "stencil=0x%08lX snapshot=command-list-close dsvMip=%u dsvFirstArray=%u dsvArraySize=%u "
+            "dsvFlags=%u dsvResourceFmt=%u dsvViewFmt=%u depthSubresource=%u stencilSubresource=%u "
+            "dsvHandle=0x%llX dsvResourceMips=%u dsvResourceArraySize=%u stencilRequested=%u",
             frame.present, snapIdx, static_cast<void*>(cmd), listIdentity, recordingGeneration,
             draws, rtCount, static_cast<DWORD>(rt0Hr), static_cast<DWORD>(rt1Hr), static_cast<DWORD>(depthHr),
-            static_cast<void*>(rt0), static_cast<void*>(rt1), static_cast<void*>(dsv));
-        if (FAILED(rt0Hr) && FAILED(rt1Hr) && FAILED(depthHr)) {
+            static_cast<void*>(rt0), static_cast<void*>(rt1), static_cast<void*>(dsv),
+            static_cast<DWORD>(stencilHr), dsvView.mipSlice, dsvView.firstArraySlice, dsvView.arraySize,
+            static_cast<UINT>(dsvView.flags), static_cast<UINT>(dsvDesc.Format), static_cast<UINT>(dsvView.format),
+            depthSubresource, stencilSubresource, static_cast<UINT64>(dsvView.handle),
+            static_cast<UINT>(dsvDesc.MipLevels), static_cast<UINT>(dsvDesc.DepthOrArraySize),
+            static_cast<UINT>(stencilRequested));
+        if (FAILED(rt0Hr) && FAILED(rt1Hr) && FAILED(depthHr) && stencilHr != S_OK) {
             delete lease;
             return {};
         }
@@ -1018,7 +1318,7 @@ struct ScarlettGbufferCapture final {
                                 UINT64 titleToken) noexcept {
         if (!leaseUnk || !fence || value == 0ull) return;
         auto* lease = static_cast<Lease*>(leaseUnk);
-        auto& counts = Counts();
+        auto& counts = Counts(lease->frame.scene);
         bool matchedSubmission = false;
         bool sealed = false;
         {
@@ -1031,15 +1331,18 @@ struct ScarlettGbufferCapture final {
                 lease->submitQueue = queue;
                 lease->submitToken = titleToken;
                 // The submission can retire before PresentX confirms its frame.
-                counts.submitted[lease->snapIndex] = leaseUnk;
+                const UINT slot = lease->drawBefore ? kMaxSnapshots + lease->snapIndex : lease->snapIndex;
+                counts.submitted[slot] = leaseUnk;
             }
             if (lease->retirementFence.Get() != fence) lease->retirementFence = fence;
             lease->retirementValue.store(value, std::memory_order_release);
         }
         present_capture_detail::WriteCaptureEvent(OutputDir(), lease->frame.scene,
-            "gbuffer-submit present=%llu snap=%u submit-scene=%u submit-present=%llu queue=%p token=%llu sealed=%u matched=%u",
+            "gbuffer-submit present=%llu snap=%u submit-scene=%u submit-present=%llu queue=%p token=%llu sealed=%u matched=%u "
+            "snapshot=%s fence=%p value=%llu",
             lease->frame.present, lease->snapIndex, submitFrame.scene, submitFrame.present,
-            static_cast<void*>(queue), titleToken, sealed ? 1u : 0u, matchedSubmission ? 1u : 0u);
+            static_cast<void*>(queue), titleToken, sealed ? 1u : 0u, matchedSubmission ? 1u : 0u,
+            lease->SnapshotTime(), static_cast<void*>(fence), value);
     }
 };
 

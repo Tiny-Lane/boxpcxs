@@ -2652,8 +2652,8 @@ void BindTranslatedOutputAndRasterStateImpl(
     const auto isBaseView = [](const pc_compat::ScarlettClearView& view) {
         return view.mipSlice == 0u && view.planeSlice == 0u;
     };
-    if (captureFrame.present && captureFrame.scene == pc_compat::ScarlettGbufferCapture::Target3dFrame() &&
-        pc_compat::ScarlettGbufferCapture::AcceptBinding(rtW, rtH, cache.boundRtvCount,
+    if (captureFrame.present && pc_compat::ScarlettGbufferCapture::IsTarget3dFrame(captureFrame.scene) &&
+        pc_compat::ScarlettGbufferCapture::AcceptBinding(captureFrame.scene, rtW, rtH, cache.boundRtvCount,
             cache.boundRtvResources[0] && cache.boundRtvResources[1] && cache.boundHasDsv,
             isBaseView(list.clearAttachments.color[0]) && isBaseView(list.clearAttachments.color[1]) &&
             isBaseView(list.clearAttachments.depth))) {
@@ -2662,9 +2662,13 @@ void BindTranslatedOutputAndRasterStateImpl(
         // resource interfaces owned by the clear attachment views.
         ID3D12Resource* const rt0 = list.clearAttachments.color[0].resource.Get();
         ID3D12Resource* const rt1 = list.clearAttachments.color[1].resource.Get();
-        ID3D12Resource* const dsv = list.clearAttachments.depth.resource.Get();
+        const auto& depth = list.clearAttachments.depth;
+        ID3D12Resource* const dsv = depth.resource.Get();
+        const pc_compat::ScarlettGbufferCapture::DsvView dsvView{depth.format, depth.mipSlice,
+            depth.firstArraySlice, depth.arraySize, depth.dsvFlags, cache.boundDsvHandle.ptr};
         if (list.gbufferCaptureFrame == captureFrame && list.gbufferCaptureRt0.Get() == rt0 &&
-            list.gbufferCaptureRt1.Get() == rt1 && list.gbufferCaptureDsv.Get() == dsv) {
+            list.gbufferCaptureRt1.Get() == rt1 && list.gbufferCaptureDsv.Get() == dsv &&
+            list.gbufferCaptureDsvView == dsvView) {
             ++list.gbufferCaptureDraws;
             if (cache.boundRtvCount > list.gbufferCaptureRtCount) {
                 list.gbufferCaptureRtCount = cache.boundRtvCount;
@@ -2677,7 +2681,7 @@ void BindTranslatedOutputAndRasterStateImpl(
             list.gbufferCaptureDsv = dsv;
             list.gbufferCaptureRt0Format = list.clearAttachments.color[0].format;
             list.gbufferCaptureRt1Format = list.clearAttachments.color[1].format;
-            list.gbufferCaptureDsvFormat = list.clearAttachments.depth.format;
+            list.gbufferCaptureDsvView = dsvView;
             list.gbufferCaptureRtCount = cache.boundRtvCount;
             list.gbufferCaptureDraws = 1u;
         }

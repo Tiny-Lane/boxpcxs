@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cwchar>
 #include <mutex>
+#include "scarlett_capture_frames.h"
 
 namespace pc_compat::sync_diag {
 
@@ -60,7 +61,9 @@ struct DiagnosticBuffer {
 };
 
 using Ring = DiagnosticBuffer<kCapacity>;
-constexpr UINT64 kCaptureCapacity = 2u * kCapacity;
+// Leave room for several scene ordinals of producer and consumer work between
+// arming each archive and recording its matching Present and retirement.
+constexpr UINT64 kCaptureCapacity = 8u * kCapacity;
 using CaptureBuffer = DiagnosticBuffer<kCaptureCapacity>;
 
 template<UINT64 Capacity>
@@ -133,17 +136,24 @@ struct CaptureWindow {
     std::atomic<LONG64> presentTail{0};
 };
 
-inline CaptureWindow& CurrentCaptureWindow() noexcept
+inline std::array<CaptureWindow, capture_frames::kMaxTargets>& CaptureWindows() noexcept
 {
-    static CaptureWindow window;
-    return window;
+    static std::array<CaptureWindow, capture_frames::kMaxTargets> windows{};
+    return windows;
+}
+
+inline CaptureWindow& CurrentCaptureWindow(UINT index) noexcept
+{
+    return CaptureWindows()[index];
 }
 
 inline bool CaptureWindowActive() noexcept
 {
-    const auto& window = CurrentCaptureWindow();
-    return window.active.load(std::memory_order_acquire) != nullptr &&
-        window.presentTail.load(std::memory_order_acquire) == 0;
+    for (const auto& window : CaptureWindows()) {
+        if (window.active.load(std::memory_order_acquire) &&
+            window.presentTail.load(std::memory_order_acquire) == 0) return true;
+    }
+    return false;
 }
 
 inline void PreserveEntry(CaptureBuffer& buffer, LONG64 seq, UINT64 tick, UINT32 tid, UINT32 kind,
@@ -159,13 +169,14 @@ inline void PreserveEntry(CaptureBuffer& buffer, LONG64 seq, UINT64 tick, UINT32
     }
 }
 
-// Keep at most one existing ring of pre-roll plus one ring of new notes.
+// Keep one existing ring of pre-roll plus bounded new notes for each target frame.
 // The archive preserves original sequence numbers and never wraps within its window.
-inline HRESULT StartCaptureWindow(const wchar_t* path, LONG64& first, LONG64& last) noexcept
+inline HRESULT StartCaptureWindow(UINT index, const wchar_t* path, LONG64& first, LONG64& last) noexcept
 {
     auto* ring = ActiveRing();
     if (!ring) return S_FALSE;
-    auto& window = CurrentCaptureWindow();
+    if (index >= capture_frames::kMaxTargets) return E_INVALIDARG;
+    auto& window = CurrentCaptureWindow(index);
     if (window.started.exchange(true, std::memory_order_acq_rel)) return S_FALSE;
     std::lock_guard guard(window.lifecycleMutex);
     if (window.finished) return S_FALSE;
@@ -173,7 +184,7 @@ inline HRESULT StartCaptureWindow(const wchar_t* path, LONG64& first, LONG64& la
     if (!out) return HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
     const LONG64 tail = InterlockedCompareExchange64(&ring->next, 0, 0);
     first = tail >= static_cast<LONG64>(kCapacity) ? tail - static_cast<LONG64>(kCapacity) + 1 : 1;
-    last = tail + static_cast<LONG64>(kCapacity);
+    last = first + static_cast<LONG64>(kCaptureCapacity) - 1;
     window.first = first;
     window.last = last;
     window.active.store(out, std::memory_order_release);
@@ -191,10 +202,11 @@ inline HRESULT StartCaptureWindow(const wchar_t* path, LONG64& first, LONG64& la
     return S_OK;
 }
 
-inline bool FinishCaptureWindow(UINT64 plane0Token, UINT64 plane1Token,
+inline bool FinishCaptureWindow(UINT index, UINT64 plane0Token, UINT64 plane1Token,
                                 LONG64& archivedTail, LONG64& liveTail, LONG64& last) noexcept
 {
-    auto& window = CurrentCaptureWindow();
+    if (index >= capture_frames::kMaxTargets) return false;
+    auto& window = CurrentCaptureWindow(index);
     std::lock_guard guard(window.lifecycleMutex);
     if (window.finished) return false;
     window.finished = true;
@@ -223,8 +235,9 @@ inline void Note(Kind kind, UINT64 a=0, UINT64 b=0, UINT64 c=0, UINT64 d=0,
     const UINT32 tid = GetCurrentThreadId();
     const UINT64 args[]{a, b, c, d, e, f, g};
     WriteEntry(row, seq, tick, tid, kind, args);
-    const auto& window = CurrentCaptureWindow();
-    if (auto* archive = window.active.load(std::memory_order_acquire)) {
+    for (const auto& window : CaptureWindows()) {
+        auto* archive = window.active.load(std::memory_order_acquire);
+        if (!archive) continue;
         if (seq >= window.first && seq <= window.last) {
             const LONG64 presentTail = window.presentTail.load(std::memory_order_acquire);
             if (!presentTail || seq <= presentTail ||

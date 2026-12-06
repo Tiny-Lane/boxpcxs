@@ -1406,13 +1406,14 @@ struct ScarlettCommandList {
     uint64_t restoredAttachmentTargetHash = 0ull;
     ComPtr<IUnknown> gpuPassProfileLease;
     ComPtr<IUnknown> gbufferCaptureLease;
+    std::vector<ComPtr<IUnknown>> gbufferDrawBeforeLeases;
     pc_compat::ScarlettCaptureFrame gbufferCaptureFrame{};
     ComPtr<ID3D12Resource> gbufferCaptureRt0;
     ComPtr<ID3D12Resource> gbufferCaptureRt1;
     ComPtr<ID3D12Resource> gbufferCaptureDsv;
     DXGI_FORMAT gbufferCaptureRt0Format = DXGI_FORMAT_UNKNOWN;
     DXGI_FORMAT gbufferCaptureRt1Format = DXGI_FORMAT_UNKNOWN;
-    DXGI_FORMAT gbufferCaptureDsvFormat = DXGI_FORMAT_UNKNOWN;
+    pc_compat::ScarlettGbufferCapture::DsvView gbufferCaptureDsvView{};
     UINT gbufferCaptureDraws = 0u;
     UINT gbufferCaptureRtCount = 0u;
     ComPtr<pc_compat::ScarlettTranslatedPageDirectory::RecordingReferences> slotMemoryReferences;

@@ -90,6 +90,13 @@ UINT64 ScarlettDescriptorBridge::TrimUnalignedRawBufferShadows(UINT64 targetByte
     return unalignedRawShadows_.TrimTo(targetBytes);
 }
 
+bool ScarlettDescriptorBridge::RawSrvPublicationProbeEnabled() noexcept
+{
+    static const bool enabled =
+        GetEnvironmentVariableW(L"PC_COMPAT_D3D12_INDIRECT_MESH_PROBE_GPU_DIR", nullptr, 0u) > 1u;
+    return enabled;
+}
+
 ScarlettDescriptorBridge::OverflowDescriptorCache*
 ScarlettDescriptorBridge::EnsureOverflowDescriptorCache() const noexcept
 {
@@ -127,6 +134,10 @@ ScarlettDescriptorBridge::EnsureOverflowDescriptorCache() const noexcept
         new (std::nothrow) uint8_t[OverflowDescriptorCache::kSetCount]{});
     created->entries.reset(
         new (std::nothrow) OverflowDescriptorCache::Entry[OverflowDescriptorCache::kSlotCount]{});
+    if (RawSrvPublicationProbeEnabled()) {
+        created->publishedProbeSrvs.reset(new (std::nothrow)
+            OverflowDescriptorCache::SrvProbe[OverflowDescriptorCache::kSlotCount]{});
+    }
     if (!created->preTags || !created->setVictimToggle || !created->entries) {
         return nullptr;
     }

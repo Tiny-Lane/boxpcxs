@@ -10,6 +10,7 @@
 #include "translated_gfx/direct_bindless_shadow_sync.h"
 #include "translated_gfx/translated_gfx_internal.h"
 #include "../translated/compute_resource_access.h"
+#include "../translated/terrain_pack_instances_capture.h"
 #include "uma/uma_buffer_refresh.h"
 #include "../memory/scarlett_mapped_identity.h"
 #include "../memory/scarlett_translated_page_directory.h"
@@ -262,6 +263,15 @@ bool TryRecordTranslatedComputeOptimized(
     ID3D12GraphicsCommandList* const desktop = self->desktop.Get();
     const pc_compat::ScarlettDescriptorBridge* const descriptors = self->descriptors.get();
     const auto& plan = *activePso->translatedPlan;
+    const auto packFrame = !execIn.isIndirect && self->activePassShared &&
+        terrain_pack_capture::IsShader(plan.sourceSha256.data()) ?
+        self->activePassShared->NextCaptureFrame() : ScarlettCaptureFrame{};
+    const auto packTarget = terrain_pack_capture::TargetFor(packFrame);
+    if (packTarget) ScarlettGbufferCapture::BeginProducerPreRoll(packFrame);
+    const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* packTableLease = nullptr;
+    UINT packTableIndex = UINT_MAX;
+    UINT packTableBounds = 0u;
+    UINT64 packTableTitle = 0ull;
     const PreResolvedComputeBinding* const prep =
         AcquirePreResolvedComputeBinding(activePso->translatedPlan, activeRoot);
     const auto access = prep
@@ -1212,6 +1222,12 @@ bool TryRecordTranslatedComputeOptimized(
                 }
             }
             if (!isSampler) {
+                if (packTarget && titleSlot == 0u) {
+                    packTableLease = storedLeasePtr;
+                    packTableIndex = heapIdx;
+                    packTableBounds = resolvedCount;
+                    packTableTitle = titleHandle;
+                }
                 const bool isDirectVis = (storedLeasePtr == nullptr);
                 const bool publishedUavs = storedLeasePtr && storedLeasePtr->HasPublishedUavBindings();
                 // Materialization can replace lazy/packed descriptors. A pre-resolve
@@ -1966,6 +1982,7 @@ bool TryRecordTranslatedComputeOptimized(
         self->gpuPassProfileLease.Get(), desktop,
         pc_compat::gpu_pass_profiler::PassKind::ComputeSha,
         pc_compat::gpu_pass_profiler::ShaPrefix64(plan.sourceSha256.data()));
+    ComPtr<terrain_pack_capture::Probe> packProbe;
     if (execIn.isIndirect) {
         desktop->ExecuteIndirect(
             execIn.cmdSig, execIn.maxCount,
@@ -1978,7 +1995,17 @@ bool TryRecordTranslatedComputeOptimized(
             state.lastUdCount = 0u;
         }
     } else {
-        desktop->Dispatch(groupsX, groupsY, groupsZ);
+        if (packTarget && descriptors && groupsY == 1u && groupsZ == 1u &&
+            plan.rawViewsBase == terrain_pack_capture::kRawBase && !plan.cs.HasHalfViews()) {
+            const terrain_pack_capture::DispatchContext capture{
+                *desktop, *targetPso, *state.viewHeap, *descriptors, packTableLease, packFrame, packTarget,
+                self->recordingGeneration, self->recentOpTotal, plan.cs.desktopUserDataParamIndex,
+                std::span<const UINT>(udDwords.data(), udCount), groupsX, packTableIndex, packTableBounds, packTableTitle};
+            packProbe = terrain_pack_capture::Record(capture, [&](IUnknown* object) noexcept {
+                return self->computeRecording.RetainExternalObject(object);
+            });
+        }
+        if (!packProbe) desktop->Dispatch(groupsX, groupsY, groupsZ);
     }
 
     subNativeRec.Stop();
@@ -2074,6 +2101,14 @@ bool TryRecordTranslatedComputeOptimized(
             if (pc_compat::scarlett_compute::RecordComputeShadowCopy(
                     *descriptors, desktop, entry, self->computeRecording.UmaPoolStateBeforeCopy(source),
                     false, self->transferResources, &anyDepthBlitClobbered)) {
+                if (packProbe) {
+                    const auto shadow = entry.shadowResource->GetDesc();
+                    if (shadow.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+                        const auto copy = binding_common::PlanBufferShadowCopy(entry, shadow);
+                        packProbe->NoteCopy(entry.shadowResource.Get(), 0ull, source,
+                            entry.srcByteOffset, copy.bytes, "shadow-copy-back");
+                    }
+                }
                 if (outMayMutateLiveBatchInputs && self->indirectClampScratch) {
                     copiedBackToLiveInput |= self->indirectClampScratch->LiveBatchTracksResource(source);
                 } else if (!outMayMutateLiveBatchInputs) {
@@ -2104,6 +2139,12 @@ bool TryRecordTranslatedComputeOptimized(
             FinishSmallSlotMemoryReadback(self, smallReadbackIndex);
         }
         PropagateSelectiveComputeUavCrossAliases(self, aliasCopies);
+        if (packProbe) {
+            for (const auto& alias : aliasCopies) {
+                packProbe->NoteCopy(alias.source, alias.srcOffset, alias.destination.Get(),
+                    alias.dstOffset, alias.bytes, "cross-format-copy");
+            }
+        }
     }
     TraceIndirectProducer(*self, plan.sourceSha256.data(), uavBarrierResources.data(),
         access.mayWriteBufferUav ? uavBarrierResCount : 0u, nullptr, 0u,
