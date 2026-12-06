@@ -1,5 +1,6 @@
 #include "queue_state/queue_state_internal.h"
 #include "queue_state/queue_recorded_sync.h"
+#include "../memory/scarlett_writable_buffer_publication.h"
 
 namespace pc_compat::d3d12_internal {
 
@@ -125,6 +126,13 @@ using namespace queue_state_detail;
 ResourceLifecycleState::ResourceLifecycleState() noexcept
 {
     GetLifecycleRegistry().Register(this);
+}
+
+ResourceLifecycleState::ResourceLifecycleState(ID3D12Device& device,
+    const std::shared_ptr<pc_compat::ScarlettResourceAddressRegistry>& registry)
+    : ResourceLifecycleState()
+{
+    writableBufferFamilies = std::make_unique<pc_compat::ColdWritableBufferFamilies>(device, registry);
 }
 
 ResourceLifecycleState::~ResourceLifecycleState() noexcept

@@ -58,6 +58,7 @@
 
 namespace pc_compat {
 
+class ColdWritableBufferFamilies;
 struct ComputeShaderInspection;
 
 inline constexpr UINT kMaxTrackedDescriptorBytes = 64u;
@@ -1969,6 +1970,8 @@ private:
 
 struct ResourceLifecycleState {
     ResourceLifecycleState() noexcept;
+    ResourceLifecycleState(ID3D12Device& device,
+        const std::shared_ptr<pc_compat::ScarlettResourceAddressRegistry>& registry);
     ~ResourceLifecycleState() noexcept;
     ResourceLifecycleState(const ResourceLifecycleState&) = delete;
     ResourceLifecycleState& operator=(const ResourceLifecycleState&) = delete;
@@ -1979,6 +1982,7 @@ struct ResourceLifecycleState {
     std::weak_ptr<pc_compat::ScarlettSrvBackingResolver> srvBacking;
     std::weak_ptr<pc_compat::ScarlettTranslatedPageDirectory> translatedPageDirectory;
     NativeBufferGpuVaIndex nativeBufferGpuVas;
+    std::unique_ptr<pc_compat::ColdWritableBufferFamilies> writableBufferFamilies;
 };
 
 bool IsTranslatedBvhRaytracingEnabled() noexcept;

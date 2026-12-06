@@ -1454,7 +1454,7 @@ HRESULT CreateXboxDevice(
         }
         std::shared_ptr<ResourceLifecycleState> lifecycleState;
         try {
-            lifecycleState = std::make_shared<ResourceLifecycleState>();
+            lifecycleState = std::make_shared<ResourceLifecycleState>(*desktopDevice.Get(), resourceRegistry);
         } catch (const std::bad_alloc&) {
             return E_OUTOFMEMORY;
         }

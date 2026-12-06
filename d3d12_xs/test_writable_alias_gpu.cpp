@@ -172,29 +172,28 @@ struct FamilyFixture {
     ID3D12Device& device;
     PhysicalFixture& physical;
     const std::shared_ptr<ScarlettResourceAddressRegistry> registry = ScarlettResourceAddressRegistry::Create();
-    ColdWritableBufferFamilies families{device, registry};
+    ScarlettDevice titleDevice{};
     std::array<ComPtr<ID3D12Resource>, kWindows.size()> views{};
     std::vector<std::byte> expected = std::vector<std::byte>(kFamilyBytes);
+
+    FamilyFixture(ID3D12Device& device, PhysicalFixture& physical) : device(device), physical(physical)
+    {
+        titleDevice.desktop = &device;
+        titleDevice.resourceRegistry = registry;
+        titleDevice.vramBudget = std::make_shared<ScarlettVramBudget>();
+        titleDevice.lifecycleState = std::make_shared<ResourceLifecycleState>(device, registry);
+        titleDevice.lifecycleState->vramBudget = titleDevice.vramBudget;
+    }
 
     bool CreateDeferred(size_t index)
     {
         const auto& window = kWindows[index];
         CHECK(registry && physical.Data(index));
-        ScarlettResourceLazySpec spec{};
-        spec.desktopDevice = &device;
-        spec.plannedHeap = Heap(D3D12_HEAP_TYPE_DEFAULT);
-        spec.nativeDesc = BufferDesc(window.width, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-        spec.mayMaterializeProjectedBuffer = true;
-        spec.ctx = this;
-        spec.familyFn = [](void* context, ScarlettResource& resource) noexcept {
-            return static_cast<FamilyFixture*>(context)->families.Materialize(resource);
-        };
-        spec.fn = [](void* context, ScarlettResource& resource, ScarlettResourceMaterialization& result) noexcept {
-            return CreateBuffer(static_cast<FamilyFixture*>(context)->device, D3D12_HEAP_TYPE_DEFAULT,
-                D3D12_RESOURCE_STATE_COMMON, resource.PlannedNativeDesc(), result.native);
-        };
-        CHECK(SUCCEEDED(ScarlettResource::CreateLazy(spec, physical.Va(index), window.pageCount * kPage,
-            true, IID_PPV_ARGS(views[index].GetAddressOf()), registry, &spec.nativeDesc)));
+        const auto titleDesc = BufferDesc(window.width, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        CHECK(SUCCEEDED(ScarlettDevice::CreateUmaResource(&titleDevice, physical.Data(index), &titleDesc,
+            IID_PPV_ARGS(views[index].GetAddressOf()), "0x428")));
+        CHECK(ScarlettResource::TryFromResource(views[index].Get()) &&
+              !ScarlettResource::UnwrapIfMaterialized(views[index].Get()));
         return true;
     }
 
@@ -215,11 +214,20 @@ struct FamilyFixture {
         }
         std::memcpy(physical.Data(kLeft), expected.data(), static_cast<size_t>(kWindows[kLeft].width));
         std::memcpy(physical.Data(kBridge) + kPage, expected.data() + 3ull * kPage, 3ull * kPage);
+        const auto before = titleDevice.vramBudget->SnapshotStats();
+        CHECK(before.liveUmaL1Bytes == 0ull &&
+              before.liveLazyDeferredUmaBytes == kWindows[kLeft].width + kWindows[kBridge].width + kWindows[kRight].width);
         // Starting from the non-overlapping end requires transitive discovery.
         auto* parent = ScarlettResource::Unwrap(views[kRight].Get());
         CHECK(parent && parent->GetDesc().Width == kFamilyBytes);
         for (size_t i = kLeft; i <= kRight; ++i) CHECK(CheckWindow(i, parent));
         CHECK(GetWritableBufferBackingLayout(*parent));
+        const auto desc = parent->GetDesc();
+        const UINT64 allocationBytes = device.GetResourceAllocationInfo(0u, 1u, &desc).SizeInBytes;
+        const auto after = titleDevice.vramBudget->SnapshotStats();
+        CHECK(allocationBytes && allocationBytes != UINT64_MAX &&
+              after.liveUmaL1Bytes == allocationBytes && after.liveLazyDeferredUmaBytes == 0ull);
+        std::puts("PASS: title UMA creation publishes one native allocation and retires the deferred charges");
         return true;
     }
 

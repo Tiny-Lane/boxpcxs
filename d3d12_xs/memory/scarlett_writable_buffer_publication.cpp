@@ -112,6 +112,7 @@ bool CanShareColdBacking(const ScarlettResource& proxy, const D3D12_RESOURCE_DES
     const auto& planned = proxy.PlannedNativeDesc();
     const auto& heap = proxy.PlannedHeap();
     return proxy.MayMaterializeProjectedBuffer() && proxy.IsDefaultHeap() &&
+        proxy.ActiveCpuAddress() == reinterpret_cast<const void*>(static_cast<UINT_PTR>(proxy.TitleAddress())) &&
         proxy.InitialState() == D3D12_RESOURCE_STATE_COMMON &&
         heap.Type == D3D12_HEAP_TYPE_DEFAULT && heap.CreationNodeMask == 1u &&
         heap.VisibleNodeMask == 1u && planned.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
@@ -318,6 +319,7 @@ try
     if (!uploader_) return E_OUTOFMEMORY;
     Microsoft::WRL::ComPtr<ID3D12Resource> backing;
     hr = InitializeWritableBufferFamily(*device_.Get(), *uploader_, plan, expected, backing);
+    if (hr == DXGI_ERROR_UNSUPPORTED) return S_FALSE;
     if (hr != S_OK) return hr;
     if (prepareBacking) {
         hr = prepareBacking(context, *backing.Get());

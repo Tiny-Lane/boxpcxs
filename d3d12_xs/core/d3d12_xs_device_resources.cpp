@@ -13,6 +13,7 @@
 #include "../memory/scarlett_resource_pool_core.h"
 #include "../memory/scarlett_translated_page_directory.h"
 #include "../memory/scarlett_upload_policy.h"
+#include "../memory/scarlett_writable_buffer_publication.h"
 #include "../scarlett_gpu_written_tracker.h"
 #include "../view_reconcile/packed_hdr_backing.h"
 #include "translated_gfx/direct_bindless_shadow_sync.h"
@@ -520,6 +521,39 @@ void UploadInitialUmaCpuContents(
         watch.nextWatchFrame = (fullUploaded && curFrame != 0ull) ? (curFrame + 4ull) : 0ull;
         pc_compat::srv_backing::PlacedUmaTextureRecheckRegistry::Instance().RegisterOrUpdate(watch);
     }
+}
+
+HRESULT MaterializeColdUmaBufferFamily(void* rawCtx, pc_compat::ScarlettResource& seed) noexcept
+{
+    const auto& ctx = *static_cast<const LazyUmaMaterializerContext*>(rawCtx);
+    auto life = ctx.lifecycleState.lock();
+    if (!life || !life->writableBufferFamilies) return S_FALSE;
+
+    auto chargeBacking = [](void* state, ID3D12Resource& backing) noexcept -> HRESULT {
+        const auto& life = *static_cast<const std::shared_ptr<ResourceLifecycleState>*>(state);
+        const auto budget = life->vramBudget.lock();
+        if (!budget) {
+            return pc_compat::ScarlettBackingBudgetTag::AttachResource(
+                &backing, {}, 0ull, true, life, &RetireNativeResourceIdentity);
+        }
+        ComPtr<ID3D12Device> desktop;
+        const HRESULT hr = backing.GetDevice(IID_PPV_ARGS(desktop.GetAddressOf()));
+        if (FAILED(hr)) return hr;
+        const UINT64 bytes = ComputeActualCommittedBytes(*desktop.Get(), backing, backing.GetDesc().Width);
+        // One default-heap allocation replaces the individual deferred charges.
+        return pc_compat::ScarlettBackingBudgetTag::AttachResource(
+            &backing, budget, bytes, true, life, &RetireNativeResourceIdentity);
+    };
+
+    // Mapping publication and unrelated resource registration can invalidate
+    // a prepared plan. Rebuild it from live identities before reporting failure.
+    HRESULT hr = life->writableBufferFamilies->Materialize(seed, chargeBacking, &life);
+    for (unsigned retry = 0u; retry < 2u &&
+            (hr == HRESULT_FROM_WIN32(ERROR_RETRY) || hr == HRESULT_FROM_WIN32(ERROR_BUSY)); ++retry) {
+        SwitchToThread();
+        hr = life->writableBufferFamilies->Materialize(seed, chargeBacking, &life);
+    }
+    return hr;
 }
 
 HRESULT MaterializeLazyUmaResource(
@@ -2843,6 +2877,16 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
         spec.estBytes = estBytes;
         spec.initialState = initialState;
         spec.registry = self->resourceRegistry;
+        // Reserved title VAs may acquire their physical pages before first
+        // use. Family discovery validates the complete mapped windows then.
+        using Mapping = pc_compat::ScarlettPhysicalMappingCategory;
+        const auto mapping = xmemMetadata.mappingCategory;
+        spec.mayMaterializeProjectedBuffer = self->lifecycleState && self->lifecycleState->writableBufferFamilies &&
+            isBuffer && isDefaultHeap && heap.Type == D3D12_HEAP_TYPE_DEFAULT &&
+            initialState == D3D12_RESOURCE_STATE_COMMON && native.Flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS &&
+            (mapping == Mapping::DynamicPhysicalPool || mapping == Mapping::AliasedPhysicalSection ||
+             mapping == Mapping::StaticGraphicsSection || mapping == Mapping::ReservedOrUnmapped);
+        if (spec.mayMaterializeProjectedBuffer) spec.familyFn = &MaterializeColdUmaBufferFamily;
         D3D12_BARRIER_LAYOUT plannedCastLayout = D3D12_BARRIER_LAYOUT_COMMON;
         spec.plannedPackedHdrCastable =
             pc_compat::TryMapLegacyStateToBarrierLayout(initialState, plannedCastLayout) &&
