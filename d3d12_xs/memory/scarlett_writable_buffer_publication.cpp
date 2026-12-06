@@ -261,7 +261,7 @@ try
 
     auto* registry = sorted.front().proxy->registry_.get();
     if (!registry) return E_INVALIDARG;
-    std::vector<ScarlettResourceAddressRegistry::ColdProjectedAttachment> attachments;
+    std::vector<ScarlettResourceAddressRegistry::ProjectedAttachment> attachments;
     attachments.reserve(sorted.size());
     std::vector<WritableBufferLayoutTag::Projection> projections;
     projections.reserve(sorted.size());
@@ -304,7 +304,7 @@ try
     }
     const XMemCompatPhysicalLayoutLease* const layout = plan.physicalLayout.get();
     hr = registry->AttachProjectedFamily(attachments, &initializedBacking, desc,
-        plan.registryEpoch, {&layout, 1u}, plan.mappingGeneration);
+        plan.registryEpoch, {&layout, 1u}, plan.mappingGeneration, {});
     if (FAILED(hr)) {
         static_cast<void>(initializedBacking.SetPrivateDataInterface(kWritableBufferLayoutGuid, nullptr));
         return hr;
@@ -418,12 +418,12 @@ try
         WritableBufferLayoutTag& tag;
         std::unique_ptr<WritableBufferLayoutTag::JoinedProjection>& projection;
     } publish{*tag.Get(), joined};
-    const ScarlettResourceAddressRegistry::ColdProjectedAttachment attachment{&registration_, nativeOrigin};
+    const ScarlettResourceAddressRegistry::ProjectedAttachment attachment{&registration_, nativeOrigin};
     const HRESULT attach = registry_->AttachProjectedFamily({&attachment, 1u}, backing.Get(), desc,
-        plan.registryEpoch, layouts, plan.mappingGeneration, [](void* context) noexcept {
+        plan.registryEpoch, layouts, plan.mappingGeneration, {.publish = [](void* context) noexcept {
             auto& join = *static_cast<JoinPublication*>(context);
             join.tag.PublishJoin(std::move(join.projection));
-        }, &publish);
+        }, .context = &publish, .joinExistingBacking = true});
     if (FAILED(attach)) return attach;
 
     native_ = std::move(backing);

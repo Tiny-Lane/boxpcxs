@@ -22,6 +22,8 @@ struct XMemCompatPhysicalLayoutLease;
 
 namespace pc_compat {
 
+class WritableBufferMigrationReservation;
+
 // Thread-safe address registry mapping Xbox Scarlett UMA title virtual
 // addresses to live unwrapped desktop ID3D12Resource objects.
 //
@@ -222,19 +224,31 @@ public:
                               bool retainProxyOwner = false,
                               std::optional<UINT64> nativeBufferOrigin = std::nullopt) noexcept;
 
-    struct ColdProjectedAttachment {
+    struct ProjectedAttachment {
         const Registration* registration;
         UINT64 nativeOrigin;
+        ID3D12Resource* previousNative = nullptr;
+        UINT64 previousOrigin = 0ull;
     };
 
-    // Each member must remain cold and its proxy must be kept alive by the caller.
-    // An in-place join publishes its prepared lease under the registry and XMem
-    // guards before the new registration becomes visible.
-    using PublishJoinedLayoutFn = void (*)(void*) noexcept;
-    HRESULT AttachProjectedFamily(std::span<const ColdProjectedAttachment> members,
+    struct ProjectedFamilyPublication {
+        // Publish the prepared proxy bindings or joined lease under both guards.
+        // This callback must be allocation-free and must not re-enter the registry.
+        void (*publish)(void*) noexcept = nullptr;
+        void* context = nullptr;
+        const WritableBufferMigrationReservation* reservation = nullptr;
+        std::span<BindingRemoval> retired;
+        bool joinExistingBacking = false;
+    };
+
+    // Cold attachment and in-place join require deferred registrations. A
+    // replacement must cover every binding and owner of each reserved source.
+    // The caller retains all proxies and the previous native references through
+    // cleanup. It supplies one empty retirement slot per distinct source.
+    HRESULT AttachProjectedFamily(std::span<const ProjectedAttachment> members,
         ID3D12Resource* native, const D3D12_RESOURCE_DESC& actualDesc, UINT64 expectedBufferEpoch,
         std::span<const XMemCompatPhysicalLayoutLease* const> layouts, UINT64 expectedMappingGeneration,
-        PublishJoinedLayoutFn publishJoin = nullptr, void* joinContext = nullptr) noexcept;
+        const ProjectedFamilyPublication& publication) noexcept;
 
     // A committed resource can have a live proxy before any VA is exposed.
     // Its owner participates in the same native retirement gate as VA entries.
@@ -430,6 +444,7 @@ private:
         D3D12_RESOURCE_DESC scarlettDesc{};
         UINT64 nativeBaseOffset = 0;
         bool isProjectedBuffer = false;
+        bool holdsProxyOwner = false;
     };
 
     // Compact 32-byte inline span descriptor stored contiguously in buckets & largeSpans_.

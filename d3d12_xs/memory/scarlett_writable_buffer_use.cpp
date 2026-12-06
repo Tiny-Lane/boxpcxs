@@ -184,11 +184,6 @@ try
 
 WritableBufferMigrationReservation::~WritableBufferMigrationReservation() noexcept { Release(); }
 
-bool WritableBufferMigrationReservation::Covers(const ID3D12Resource& buffer) const noexcept
-{
-    return std::any_of(states_.begin(), states_.end(), [&](const auto& use) { return use.buffer.Get() == &buffer; });
-}
-
 void WritableBufferMigrationReservation::Release() noexcept { Finish(false); }
 
 void WritableBufferMigrationReservation::Retire() noexcept { Finish(true); }

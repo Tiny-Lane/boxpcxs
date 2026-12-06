@@ -1082,6 +1082,115 @@ bool CreateNativeDevice(ComPtr<ID3D12Device>& out)
     return create && SUCCEEDED(create(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(out.GetAddressOf()))) && out;
 }
 
+bool CheckExpansionPublication(FamilyFixture& fixture, Queue& reader, const WritableBufferFamilyPlan& plan,
+    const WritableBufferMigrationSource& source, const PreparedWritableBufferReplacement& prepared,
+    const WritableBufferMigrationReservation& reservation, UINT64 sourceOrigin, UINT64 marker,
+    std::span<const std::byte> expected)
+{
+    using Registry = ScarlettResourceAddressRegistry;
+    // Exercise the registry's cutover separately from the title proxy and
+    // descriptor rebinding. Both registrations use the real expanded fixture.
+    const auto registry = Registry::Create();
+    CHECK(registry);
+    const UINT64 sourceVa = fixture.physical.Va(kBridge);
+    const UINT64 peerVa = fixture.physical.Va(kLeft);
+    const auto& sourceDesc = source.binding.scarlettDesc;
+    const auto* const peer = ScarlettResource::TryFromResource(fixture.views[kLeft].Get());
+    CHECK(peer);
+    const auto& peerDesc = peer->ScarlettDesc();
+    auto* const oldNative = source.binding.native.Get();
+    auto* const newNative = prepared.native.Get();
+    auto warm = registry->Register(sourceVa, source.binding.backingBytes, oldNative,
+        &sourceDesc, fixture.views[kBridge].Get(), nullptr, true);
+    auto cold = registry->RegisterLazy(peerVa, peerDesc.Width, fixture.views[kLeft].Get(),
+        peer->PlannedNativeDesc(), &peerDesc);
+    CHECK(warm.Valid() && cold.Valid() && newNative && plan.physicalLayout && source.originalLayout);
+    const std::array<Registry::ProjectedAttachment, 2u> attachments{{
+        {&warm, sourceOrigin, oldNative, source.binding.nativeBaseOffset},
+        {&cold, 0ull},
+    }};
+    struct Owners {
+        std::array<ComPtr<ID3D12Resource>, 2u> active;
+        std::array<ComPtr<ID3D12Resource>, 2u> staged;
+        std::array<ComPtr<ID3D12Resource>, 2u> previous;
+    } owners{{ComPtr<ID3D12Resource>(oldNative), {}}, {prepared.native, prepared.native}, {}};
+    Registry::BindingRemoval retirement{};
+    const Registry::ProjectedFamilyPublication publish{
+        .publish = [](void* context) noexcept {
+            auto& owners = *static_cast<Owners*>(context);
+            owners.previous.swap(owners.active);
+            owners.active.swap(owners.staged);
+        }, .context = &owners, .reservation = &reservation, .retired = {&retirement, 1u}};
+    const std::array<const XMemCompatPhysicalLayoutLease*, 2u> layouts{
+        plan.physicalLayout.get(), source.originalLayout.get()};
+    const auto attach = [&](UINT64 generation) noexcept {
+        return registry->AttachProjectedFamily(attachments, newNative, newNative->GetDesc(),
+            registry->BufferMutationEpoch(), layouts, generation, publish);
+    };
+    Registry::ResolvedEntry warmBinding, coldBinding;
+    const auto stillOriginal = [&] {
+        return registry->ResolveBufferRegistration(warm.Token(), warmBinding) &&
+            registry->ResolveBufferRegistration(cold.Token(), coldBinding) &&
+            warmBinding.native.Get() == oldNative && !coldBinding.native && !retirement.native &&
+            owners.active[0].Get() == oldNative && !owners.active[1] &&
+            !registry->IsNativeBindingCurrent(newNative, warm.Token());
+    };
+    {
+        // A second proxy owner can appear without a new VA registration.
+        CHECK(registry->AcquireNativeOwner(oldNative));
+        CHECK(attach(plan.mappingGeneration) == HRESULT_FROM_WIN32(ERROR_RETRY) && stillOriginal());
+        const auto owner = registry->ReleaseNativeOwner(oldNative, false);
+        CHECK(owner.native == oldNative && owner.remainingNativeOwners == 1u);
+    }
+
+    constexpr size_t tempPhysicalPage = 0u;
+    CHECK(fixture.physical.OpenWindow(kSink, {&tempPhysicalPage, 1u}));
+    CHECK(attach(plan.mappingGeneration) == HRESULT_FROM_WIN32(ERROR_RETRY) && stillOriginal());
+    CHECK(fixture.physical.CloseWindow(kSink));
+    UINT64 generation = 0ull;
+    Registry::SpanMetadata oldMetadata{};
+    CHECK(registry->TryPeekByNativeMetadata(oldNative, oldMetadata) && oldMetadata.token == warm.Token() &&
+          mapped_identity::TryGetStableMappingGeneration(generation) && generation != plan.mappingGeneration &&
+          attach(generation) == S_OK && retirement.native == oldNative && retirement.retirement &&
+          owners.previous[0].Get() == oldNative && owners.active[0].Get() == newNative &&
+          owners.active[1].Get() == newNative);
+    CHECK(!registry->AcquireNativeOwner(oldNative) && !registry->TryPeekByNativeMetadata(oldNative, oldMetadata));
+    CHECK(registry->ResolveBufferRegistration(warm.Token(), warmBinding) &&
+          registry->ResolveBufferRegistration(cold.Token(), coldBinding) &&
+          warmBinding.native.Get() == newNative && warmBinding.nativeBaseOffset == sourceOrigin &&
+          warmBinding.backingBytes == sourceDesc.Width && coldBinding.native.Get() == newNative &&
+          coldBinding.nativeBaseOffset == 0ull && coldBinding.backingBytes == peerDesc.Width &&
+          warmBinding.isProjectedBuffer && coldBinding.isProjectedBuffer);
+
+    ComPtr<ID3D12Resource> readback;
+    Recording record;
+    CHECK(SUCCEEDED(CreateBuffer(fixture.device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
+        BufferDesc(2u * expected.size()), readback)) && record.Open(fixture, D3D12_COMMAND_LIST_TYPE_COPY));
+    const UINT64 nativeMarker = warmBinding.nativeBaseOffset + marker;
+    record.Copy(readback.Get(), 0ull, warmBinding.native.Get(), nativeMarker, expected.size());
+    record.Copy(readback.Get(), expected.size(), coldBinding.native.Get(),
+        coldBinding.nativeBaseOffset + sourceOrigin + marker, expected.size());
+    const std::array leases{plan.physicalLayout};
+    UINT64 fence = 0ull;
+    std::vector<std::byte> both(expected.begin(), expected.end());
+    both.insert(both.end(), expected.begin(), expected.end());
+    CHECK(record.Close() && SUCCEEDED(record.Submit(reader, leases, fence)) && fence &&
+          SUCCEEDED(reader.submission->Wait(fence)) && CheckReadback(*readback.Get(), both));
+
+    retirement.retirement.reset();
+    CHECK(registry->AcquireNativeOwner(oldNative));
+    const auto oldOwner = registry->ReleaseNativeOwner(oldNative, false);
+    const auto warmRemoval = warm.Reset();
+    const auto coldRemoval = cold.Reset();
+    const auto firstOwner = registry->ReleaseNativeOwner(newNative, false);
+    const auto lastOwner = registry->ReleaseNativeOwner(newNative, false);
+    CHECK(oldOwner.native == oldNative && !oldOwner.remainingNativeOwners &&
+          warmRemoval.remainingNativeBindings == 1u && coldRemoval.remainingNativeBindings == 0u &&
+          firstOwner.remainingNativeOwners == 1u && lastOwner.remainingNativeOwners == 0u);
+    std::puts("PASS: expansion publishes both title tokens atomically and gates old owners after rollback");
+    return true;
+}
+
 bool RunExpansionMigrationOracle(FamilyFixture& fixture)
 {
     // The last skinning failure put the first 0xB0000 bytes of the 12 MiB
@@ -1207,6 +1316,8 @@ bool RunExpansionMigrationOracle(FamilyFixture& fixture)
           prepared.gpuOwned[1].end == sourceOrigin + markerB + payloadB.size());
     CHECK(ScarlettResource::UnwrapIfMaterialized(source.Get()) == oldBacking &&
           !ScarlettResource::UnwrapIfMaterialized(peer.Get()));
+    CHECK(CheckExpansionPublication(fixture, migrationQueue, plan, migrationSource,
+        prepared, reservation, sourceOrigin, markerA, payloadA));
     reservation.Release();
     CHECK(std::memcmp(fixture.physical.Data(kBridge) + markerA, payloadA.data(), payloadA.size()) != 0 &&
           std::memcmp(fixture.physical.Data(kBridge) + markerB, payloadB.data(), payloadB.size()) != 0);

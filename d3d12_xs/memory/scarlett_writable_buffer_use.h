@@ -47,7 +47,13 @@ public:
     WritableBufferMigrationReservation& operator=(const WritableBufferMigrationReservation&) = delete;
 
     HRESULT Acquire(std::span<ID3D12Resource* const> buffers) noexcept;
-    bool Covers(const ID3D12Resource& buffer) const noexcept;
+    bool Covers(const ID3D12Resource& buffer) const noexcept
+    {
+        for (const auto& use : states_) {
+            if (use.buffer.Get() == &buffer) return true;
+        }
+        return false;
+    }
     std::span<const WritableBufferFencePoint> LastUses() const noexcept { return lastUses_; }
 
     void Release() noexcept;

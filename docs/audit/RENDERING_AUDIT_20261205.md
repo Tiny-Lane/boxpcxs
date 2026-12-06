@@ -312,6 +312,11 @@ XMem 映射代次 85915 与注册表代次 28080 在四个窗口的观察前后�
 - `ResolveQueryData` 和 `SetPredication` 原先把标题窗口内偏移直接传给原生缓冲区。非零投影会写错八字节查询结果或读取相邻窗口的条件值。现在录制时一起保留原生缓冲区和投影，核对逻辑边界与桌面对齐，分别使用原生偏移做 GPU 写入、所有权登记和回读，使用标题偏移发布 CPU 数据。资源指针的 `ExecuteIndirect` 参数也使用同一类快照。 [D3D12 投影契约](../D3D12_INTEGRATION.md#buffer-projections)
 - `--query` 在真实 XMem 共享组中验证了遮挡查询的零结果、两种条件操作、越过逻辑末端的拒绝，以及整个原生分配的逐字节回读。CPU 发布只更新目标八字节。`--indirect`、`--require`、`--expand` 和 `--reserve` 通过。上一轮 `6b2078a` 遥测记录了 92 次遮挡查询和一次 Resolve，但硬件条件绑定次数为零。本轮专项测试没有建立与当时墙地缺失或 `edc97459` 退出的因果关系。 [查询回归](../../cache/uma-query-projection-20261206/oracle-query.log) · [实机遥测](../../../vicebox/cache/wall-floor-1206-004154/accept-pointer-6b2078a-022714/telemetry.txt)
 
+### 12-06 活跃缓冲区的注册切换
+
+- 扩容回归使用现场 12 MiB 和 8 MiB 的物理重叠形状。额外原生所有者和实际 XMem 映射代次变化分别触发拒绝，旧注册、查询缓存和所有权都保留。成功时，同一次注册事务发布原有两个 token 的新 backing 和逻辑偏移，两个 token 都读到已迁移的 GPU 标记。旧原生对象在退出登记索引后，由清理令牌继续禁止重新登记。 [回读与拒绝验证](../../cache/uma-registry-cutover-20261206/oracle-expand.log) · [注册事务](../../d3d12_xs/core/device/scarlett_resource_registry.cpp)
+- 热切换还需同步代理、描述符和旧录制。普通 Buffer Copy 在录制时就更新全局 GPU 写入区间，而迁移等的是已提交工作的 Fence。未提交的录制可能把仍由 CPU 持有的字节标成 GPU 所有，扩容随后会从旧 GPU backing 复制这些字节。实机接线前需要以已接纳的写入为迁移依据，并处理仍合法的旧录制。 [录制写入登记](../../d3d12_xs/core/d3d12_xs_cmdlist_copy.cpp) · [扩容区间迁移](../../d3d12_xs/memory/scarlett_writable_buffer_initialization.cpp) · [Microsoft 命令列表引用保活](https://learn.microsoft.com/en-us/windows/win32/direct3d12/recording-command-lists-and-bundles#reference-counting)
+
 ## 旧报告整理
 
 - 分段诊断完成后已撤除临时探针，并重建常规 D3D12 DLL。D3D12 全量测试和 GDKX ABI 校验通过。对应诊断 DLL 和逐份通过 SHA-256 比对的 PSO 库、2,197 项 Graphics 回放及迁移标记共 528,510,797 字节移入回收站。保留前一轮的原件和本轮的逐项预热结果、分段、求解及实机报告。 [常规构建](../../cache/physical-layout-verify-20261206-093226/clean-d3d12-build-and-tests.log) · [ABI 校验](../../cache/physical-layout-verify-20261206-093226/d3d12-sdk-abi.log) · [本轮预热结果](../../../vicebox/cache/wall-floor-1206-004154/audit-alias-layout-20261206-093226/graphics-batch-results.json)

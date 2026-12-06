@@ -1,5 +1,6 @@
 #include "../../scarlett_resource_registry.h"
 #include "../../memory/scarlett_mapped_identity.h"
+#include "../../memory/scarlett_writable_buffer_use.h"
 #include "../../scarlett_gpu_written_tracker.h"
 
 #include <windows.h>
@@ -536,7 +537,7 @@ struct ScarlettResourceAddressRegistry::TierWinners {
                 token,
                 Entry{token, baseAddress, effectiveBytes, native, proxy, tryAddRefProxy,
                       desc, scarlettDesc ? *scarlettDesc : desc, projectedBase.value_or(0ull),
-                      projectedBase.has_value()});
+                      projectedBase.has_value(), native && retainProxyOwner});
             if (!inserted) return {};
             Entry* entryPtr = &tokenIt->second;
             const SpanItem spanItem = MakeSpanItem(*entryPtr);
@@ -1286,6 +1287,7 @@ bool ScarlettResourceAddressRegistry::AttachNativeBindings(
                 target.isProjectedBuffer = true;
             }
             target.native = native;
+            target.holdsProxyOwner = retainProxyOwner && target.token == primary.token_;
             if (actualDesc) target.desc = *actualDesc;
             if (target.desc.Dimension != prevDimension) UpdateEntryDimensionLocked(target, prevDimension);
         }
@@ -1301,13 +1303,17 @@ bool ScarlettResourceAddressRegistry::AttachNativeBindings(
 }
 
 HRESULT ScarlettResourceAddressRegistry::AttachProjectedFamily(
-    std::span<const ColdProjectedAttachment> members, ID3D12Resource* native,
+    std::span<const ProjectedAttachment> members, ID3D12Resource* native,
     const D3D12_RESOURCE_DESC& actualDesc, UINT64 expectedBufferEpoch,
     std::span<const XMemCompatPhysicalLayoutLease* const> layouts, UINT64 expectedMappingGeneration,
-    PublishJoinedLayoutFn publishJoin, void* joinContext) noexcept
+    const ProjectedFamilyPublication& publication) noexcept
 try
 {
-    if (members.size() < (publishJoin ? 1u : 2u) || !native || layouts.empty() ||
+    const bool join = publication.joinExistingBacking;
+    const bool replace = publication.reservation != nullptr;
+    if (members.size() < (join ? 1u : 2u) || !native || layouts.empty() ||
+        (replace && (join || !publication.publish || publication.retired.empty())) ||
+        (!replace && !publication.retired.empty()) || (join && !publication.publish) ||
         !expectedBufferEpoch || !expectedMappingGeneration ||
         actualDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || !actualDesc.Width ||
         actualDesc.Height != 1u || actualDesc.DepthOrArraySize != 1u || actualDesc.MipLevels != 1u ||
@@ -1328,10 +1334,12 @@ try
     };
     std::vector<Target> targets;
     targets.reserve(members.size());
+    std::vector<ID3D12Resource*> previous;
+    if (replace) previous.reserve(members.size());
     ScopedWriteLock lock(*this);
     if (BufferMutationEpoch() != expectedBufferEpoch) return HRESULT_FROM_WIN32(ERROR_RETRY);
     const auto existing = entriesByNative_.find(native);
-    if (publishJoin) {
+    if (join) {
         if (existing == entriesByNative_.end() || existing->second.pendingRetirements)
             return HRESULT_FROM_WIN32(ERROR_RETRY);
     } else if (existing != entriesByNative_.end()) {
@@ -1341,9 +1349,12 @@ try
     for (const auto& member : members) {
         const Registration* const registration = member.registration;
         if (!registration || !registration->Valid() || registration->owner_.get() != this) return E_INVALIDARG;
+        if (member.previousNative && (!replace || member.previousNative == native ||
+            !publication.reservation->Covers(*member.previousNative))) return E_INVALIDARG;
         const auto it = entriesByToken_.find(registration->token_);
         if (it == entriesByToken_.end() || it->second.baseAddress != registration->baseAddress_ ||
-            it->second.native || it->second.isProjectedBuffer || !it->second.proxy) {
+            it->second.native != member.previousNative || it->second.nativeBaseOffset != member.previousOrigin ||
+            it->second.holdsProxyOwner != (member.previousNative != nullptr) || !it->second.proxy) {
             return HRESULT_FROM_WIN32(ERROR_RETRY);
         }
         auto& entry = it->second;
@@ -1363,6 +1374,7 @@ try
             return DXGI_ERROR_UNSUPPORTED;
         }
         targets.push_back({&entry, member.nativeOrigin, entry.backingBytes});
+        if (member.previousNative) previous.push_back(member.previousNative);
     }
 
     // A proxy owns exactly one native reference and contributes one retirement owner.
@@ -1377,6 +1389,31 @@ try
         return a.entry->token < b.entry->token;
     });
 
+    // Partial replacement of a backing would leave surviving views on retired
+    // storage. Count each source's entries before preparing any new indices.
+    if (replace) {
+        if (previous.empty()) return E_INVALIDARG;
+        const std::less<> less;
+        std::sort(previous.begin(), previous.end(), less);
+        size_t sourceCount = 0u;
+        for (auto it = previous.begin(); it != previous.end();) {
+            const auto end = std::upper_bound(it, previous.end(), *it, less);
+            const auto source = entriesByNative_.find(*it);
+            const auto count = static_cast<size_t>(end - it);
+            if (source == entriesByNative_.end() || source->second.pendingRetirements ||
+                source->second.entries.size() != count || source->second.proxyOwners != count)
+                return HRESULT_FROM_WIN32(ERROR_RETRY);
+            previous[sourceCount++] = *it;
+            it = end;
+        }
+        previous.resize(sourceCount);
+        if (publication.retired.size() != sourceCount ||
+            std::any_of(publication.retired.begin(), publication.retired.end(),
+                [](const BindingRemoval& removal) noexcept {
+                    return removal.native != nullptr || removal.retirement != nullptr;
+                })) return E_INVALIDARG;
+    }
+
     const auto nativeIt = entriesByNative_.try_emplace(native).first;
     auto& record = nativeIt->second;
     const size_t existingEntries = record.entries.size();
@@ -1389,15 +1426,15 @@ try
             }
         }
         if (nativeSlotPrepared) nativeTable_.Erase(native);
-        if (publishJoin) record.entries.resize(existingEntries);
+        if (join) record.entries.resize(existingEntries);
         else entriesByNative_.erase(nativeIt);
     };
 
     try {
         // Index insertions can allocate. Prepare them under the registry writer
-        // before acquiring XMem; the logical entries still describe cold buffers.
+        // before acquiring XMem; readers still see the original bindings on rollback.
         record.entries.reserve(existingEntries + targets.size());
-        if (!publishJoin) {
+        if (!join) {
             nativeTable_.Upsert(native, nullptr);
             nativeSlotPrepared = true;
         }
@@ -1421,8 +1458,19 @@ try
         // Family discovery also depends on which peers existed at this epoch.
         if (generation != expectedMappingGeneration) return HRESULT_FROM_WIN32(ERROR_RETRY);
 
-        if (publishJoin) publishJoin(joinContext);
         lock.MarkBuffersMutated();
+        for (size_t i = 0u; i < previous.size(); ++i) {
+            auto* const source = previous[i];
+            auto& oldRecord = entriesByNative_.find(source)->second;
+            oldRecord.entries.clear();
+            oldRecord.proxyOwners = 0u;
+            ++oldRecord.pendingRetirements;
+            nativeTable_.Erase(source);
+            auto& retirement = publication.retired[i];
+            retirement.native = source;
+            retirement.retirement = decltype(retirement.retirement)(source,
+                NativeRetirementDeleter{weak_from_this().lock()});
+        }
         for (const auto& target : targets) {
             auto& entry = *target.entry;
             TrimBufferSpanLocked(entry, entry.scarlettDesc.Width);
@@ -1430,14 +1478,16 @@ try
             entry.desc = actualDesc;
             entry.nativeBaseOffset = target.nativeOrigin;
             entry.isProjectedBuffer = true;
+            entry.holdsProxyOwner = true;
         }
         record.proxyOwners += targets.size();
-        if (publishJoin) {
+        if (join) {
             std::sort(record.entries.begin(), record.entries.end(), [](const Entry* a, const Entry* b) noexcept {
                 return a->token < b->token;
             });
         }
         nativeTable_.UpdateExisting(native, record.entries.back());
+        if (publication.publish) publication.publish(publication.context);
         return S_OK;
     };
     const HRESULT hr = mapped_identity::WithPhysicalLayoutLeases(layouts, [](void* context) noexcept -> HRESULT {
