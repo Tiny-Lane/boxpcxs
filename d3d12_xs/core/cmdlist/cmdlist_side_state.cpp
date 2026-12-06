@@ -2810,6 +2810,13 @@ bool IsNativeResourceInPlaceTagged(ID3D12Resource* native) noexcept
 
 struct SelectiveUavProfCounters {
     std::atomic<UINT64> prepTicks{0ull};
+    StripedAtomicU64<16u> boundedTicks{}, boundedCalls{};
+    StripedAtomicU64<16u> boundedMetadataTicks{}, boundedMetadataCalls{};
+    StripedAtomicU64<16u> boundedCoverageTicks{}, boundedCoverageCalls{};
+    StripedAtomicU64<16u> boundedProbeTicks{}, boundedProbeCalls{};
+    StripedAtomicU64<16u> boundedAliasTicks{}, boundedAliasCalls{};
+    StripedAtomicU64<16u> boundedValidateTicks{}, boundedValidateCalls{};
+    StripedAtomicU64<16u> boundedStageRecordTicks{}, boundedStageRecordCalls{};
     std::atomic<UINT64> aliasPlanTicks{0ull};
     std::atomic<UINT64> aliasPlanQueryTicks{0ull};
     std::atomic<UINT64> aliasPlanResolveTicks{0ull};
@@ -4320,6 +4327,8 @@ void PrepareBoundedComputeUavReadbacks(
     ScarlettCommandList& list, std::span<const ComputeBufferAliasWriter> writers)
 {
     if (writers.empty()) return;
+    auto& profile = g_selectiveUavProf;
+    ScopedPhaseTimer boundedTimer(profile.boundedTicks, &profile.boundedCalls);
     auto* tls = GetSelectiveUavTlsCaches();
     if (!tls) return;
     auto* side = FindSideState(&list);
@@ -4345,6 +4354,7 @@ void PrepareBoundedComputeUavReadbacks(
             windowEnd - meta.nativeBaseOffset > UINTPTR_MAX - meta.baseAddress) return;
 
         for (UINT64 begin = windowBegin; begin < windowEnd && budget.Fits(0ull);) {
+            ScopedPhaseTimer coverageTimer(profile.boundedCoverageTicks, &profile.boundedCoverageCalls);
             UINT64 next = windowEnd;
             UINT64 alreadyCoveredEnd = begin;
             if (side) {
@@ -4361,6 +4371,7 @@ void PrepareBoundedComputeUavReadbacks(
                     }
                 }
             }
+            coverageTimer.Stop();
             if (alreadyCoveredEnd > begin) {
                 begin = alreadyCoveredEnd;
                 continue;
@@ -4375,11 +4386,14 @@ void PrepareBoundedComputeUavReadbacks(
             }
 
             const UINT64 titleStart = meta.baseAddress + titleOffset;
+            ScopedPhaseTimer probeTimer(profile.boundedProbeTicks, &profile.boundedProbeCalls);
             const auto probe = ProbeFastXMemRegionForReadback(titleStart, bytes);
+            probeTimer.Stop();
             if (probe.coversFullRange && !probe.fullRangeGpuWritable) continue;
             const bool gpuOptimal = probe.hasMetadata && probe.sem.isGpuOptimalBandwidth &&
                 !probe.sem.gpuCoherentOrUncached;
             if (bytes > kMaxSmallWcReadbackBytes && (gpuOptimal || probe.sem.cpuWriteCombine)) {
+                ScopedPhaseTimer aliasTimer(profile.boundedAliasTicks, &profile.boundedAliasCalls);
                 const auto aliased = HasOverlappingBufferAliasPeek(
                     registry, titleStart, bytes, writer.resource, *mappingGen, tls->aliasScratch);
                 if (!aliased.value_or(false)) {
@@ -4388,6 +4402,7 @@ void PrepareBoundedComputeUavReadbacks(
                 }
             }
 
+            ScopedPhaseTimer validateTimer(profile.boundedValidateTicks, &profile.boundedValidateCalls);
             ScarlettResourceAddressRegistry::ResolvedEntry resolved{};
             if (!registry.ResolveBufferRegistration(meta.token, resolved) ||
                 resolved.native.Get() != writer.resource || resolved.baseAddress != meta.baseAddress ||
@@ -4436,6 +4451,8 @@ void PrepareBoundedComputeUavReadbacks(
                 g_selectiveUavProf.capFail.fetch_add(1ull, std::memory_order_relaxed);
                 continue;
             }
+            validateTimer.Stop();
+            ScopedPhaseTimer stageRecordTimer(profile.boundedStageRecordTicks, &profile.boundedStageRecordCalls);
             if (!side) {
                 side = GetOrCreateSideState(&list);
                 if (!side) return;
@@ -4457,11 +4474,14 @@ void PrepareBoundedComputeUavReadbacks(
     for (const auto& writer : writers) {
         if (!budget.Fits(0ull)) break;
         if (!writer.resource || writer.end == UINT64_MAX || writer.begin >= writer.end) continue;
+        ScopedPhaseTimer metadataTimer(profile.boundedMetadataTicks, &profile.boundedMetadataCalls);
         ScarlettResourceAddressRegistry::SpanMetadata meta{};
         if (!registry.TryPeekByNativeMetadata(writer.resource, meta)) continue;
         if (!meta.hasOtherNativeBindings) {
+            metadataTimer.Stop();
             recordBinding(writer, meta);
         } else if (SUCCEEDED(registry.CollectBufferMetadataByNative(writer.resource, bindings))) {
+            metadataTimer.Stop();
             for (const auto& binding : bindings) recordBinding(writer, binding);
         }
     }
@@ -5023,8 +5043,11 @@ bool FormatSelectiveUavReadbackProfile(char* outBuf, size_t outBufBytes, double 
     if (!outBuf || outBufBytes == 0u) {
         return false;
     }
-    const auto loadMs = [&](const std::atomic<UINT64>& ticks) noexcept -> double {
+    const auto loadMs = [&](const auto& ticks) noexcept -> double {
         return static_cast<double>(ticks.load(std::memory_order_relaxed)) * msPerTick;
+    };
+    const auto loadCount = [](const auto& counter) noexcept -> unsigned long long {
+        return static_cast<unsigned long long>(counter.load(std::memory_order_relaxed));
     };
     const double aliasPlanMs = loadMs(g_selectiveUavProf.aliasPlanTicks);
     const double aliasCopyMs = loadMs(g_selectiveUavProf.aliasCopyTicks);
@@ -5035,7 +5058,11 @@ bool FormatSelectiveUavReadbackProfile(char* outBuf, size_t outBufBytes, double 
         "accFail=%llu capFail=%llu bdgSkip=%llu slabNew=%llu aliasCopies=%llu "
         "aliasPlanRetries=%llu aliasPlanSnapshots=%llu aliasPlanMs=%.2f aliasRecordMs=%.2f "
         "aliasCopyBytes=%llu aliasCopyGroups=%llu oneShot=%llu "
-        "aliasPlanQueryMs=%.2f aliasPlanResolveMs=%.2f aliasPlanSnapshotMs=%.2f\n",
+        "aliasPlanQueryMs=%.2f aliasPlanResolveMs=%.2f aliasPlanSnapshotMs=%.2f "
+        // Bounded times are nested under prep. Each subphase counts its own attempts.
+        "bounded=%llu(%.2fms) boundedMeta=%llu(%.2fms) boundedCoverage=%llu(%.2fms) "
+        "boundedProbe=%llu(%.2fms) boundedAlias=%llu(%.2fms) boundedValidate=%llu(%.2fms) "
+        "boundedStageRecord=%llu(%.2fms)\n",
         loadMs(g_selectiveUavProf.prepTicks),
         loadMs(g_selectiveUavProf.metaTicks),
         loadMs(g_selectiveUavProf.accessTicks),
@@ -5060,7 +5087,14 @@ bool FormatSelectiveUavReadbackProfile(char* outBuf, size_t outBufBytes, double 
         static_cast<unsigned long long>(SmallReadbackStagingPool::Instance().OneShotFallbackCount()),
         loadMs(g_selectiveUavProf.aliasPlanQueryTicks),
         loadMs(g_selectiveUavProf.aliasPlanResolveTicks),
-        loadMs(g_selectiveUavProf.aliasPlanSnapshotTicks));
+        loadMs(g_selectiveUavProf.aliasPlanSnapshotTicks),
+        loadCount(g_selectiveUavProf.boundedCalls), loadMs(g_selectiveUavProf.boundedTicks),
+        loadCount(g_selectiveUavProf.boundedMetadataCalls), loadMs(g_selectiveUavProf.boundedMetadataTicks),
+        loadCount(g_selectiveUavProf.boundedCoverageCalls), loadMs(g_selectiveUavProf.boundedCoverageTicks),
+        loadCount(g_selectiveUavProf.boundedProbeCalls), loadMs(g_selectiveUavProf.boundedProbeTicks),
+        loadCount(g_selectiveUavProf.boundedAliasCalls), loadMs(g_selectiveUavProf.boundedAliasTicks),
+        loadCount(g_selectiveUavProf.boundedValidateCalls), loadMs(g_selectiveUavProf.boundedValidateTicks),
+        loadCount(g_selectiveUavProf.boundedStageRecordCalls), loadMs(g_selectiveUavProf.boundedStageRecordTicks));
     return n > 0;
 }
 
