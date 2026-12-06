@@ -17,6 +17,8 @@
 
 #include "scarlett_readback_ranges.h"
 
+struct XMemCompatPhysicalLayoutLease;
+
 namespace pc_compat {
 
 class ScarlettResource;
@@ -93,6 +95,11 @@ struct PlacedBufferReadback {
     }
 
     [[nodiscard]] bool CaptureMappingGeneration() noexcept;
+    // The caller has matched this lease to the exact native registration.
+    // Verify the observed PFNs against its original mappings before keeping
+    // them as the cross-queue conflict keys for completion.
+    [[nodiscard]] bool CaptureSelectivePhysicalLayout(
+        std::shared_ptr<XMemCompatPhysicalLayoutLease> layout) noexcept;
     // Fast single-page capture for raw arena readbacks using an already-verified
     // CPU alias and physical PFN (still checks page readability and stability).
     [[nodiscard]] bool CaptureRawArenaPage(
@@ -115,9 +122,10 @@ struct PlacedBufferReadback {
         const std::byte* preMappedReadbackBase = nullptr) const noexcept;
 
 private:
-    // Shared by the recording and completion copies; every 64 KiB alias
-    // must still resolve to the same CPU address before publishing.
+    // Shared by recording and completion. Current-VA writes revalidate the
+    // aliases, and leased writes retain the PFNs as conflict keys.
     std::shared_ptr<const std::vector<ReadbackPageSnapshot>> resolvedCpuPages_;
+    std::shared_ptr<XMemCompatPhysicalLayoutLease> selectivePhysicalLayout_;
     UINT64 capturedMappingGen_ = 0ull;
     ReadbackSectionRangeEpoch capturedSectionEpoch_{};
     bool hasCapturedSectionEpoch_ = false;

@@ -379,6 +379,16 @@ struct ReadbackXmemExtraApi {
     IsSectionRangeUnchangedFn isSectionRangeUnchanged = nullptr;
 };
 
+using WriteLeasedPhysicalRangeRunsFn = decltype(&XMemCompatWriteLeasedPhysicalRangeRuns);
+
+WriteLeasedPhysicalRangeRunsFn ResolveLeasedPhysicalWriter() noexcept
+{
+    // Each owning layout lease keeps this module loaded through completion.
+    const HMODULE module = GetModuleHandleW(L"xmem.dll");
+    return module ? reinterpret_cast<WriteLeasedPhysicalRangeRunsFn>(
+        GetProcAddress(module, "XMemCompatWriteLeasedPhysicalRangeRuns")) : nullptr;
+}
+
 ReadbackXmemExtraApi ResolveReadbackXmemExtraApi() noexcept
 {
     static std::atomic<WriteMappedCheckedRunsFn> s_writeRuns{nullptr};
@@ -728,6 +738,7 @@ bool PlacedBufferReadback::CaptureMappingGeneration() noexcept
 try
 {
     resolvedCpuPages_.reset();
+    selectivePhysicalLayout_.reset();
     capturedMappingGen_ = 0ull;
     capturedSectionEpoch_ = {};
     hasCapturedSectionEpoch_ = false;
@@ -903,6 +914,23 @@ try
 }
 catch (...) { return false; }
 
+bool PlacedBufferReadback::CaptureSelectivePhysicalLayout(
+    std::shared_ptr<XMemCompatPhysicalLayoutLease> layout) noexcept
+{
+    if (!layout || !selectiveRegistrationToken || !capturedMappingGen_ || !resolvedCpuPages_ ||
+        !ResolveLeasedPhysicalWriter() ||
+        std::any_of(resolvedCpuPages_->begin(), resolvedCpuPages_->end(),
+            [](const auto& page) { return !page.physicalPfn; })) return false;
+    const XMemCompatPhysicalLayoutLease* const leases[]{layout.get()};
+    if (mapped_identity::WithPhysicalLayoutLeases(leases,
+            [](void*) noexcept -> HRESULT { return S_OK; }, nullptr) != S_OK) return false;
+    UINT64 verifiedMappingGen = 0ull;
+    if (!mapped_identity::TryGetStableMappingGeneration(verifiedMappingGen) ||
+        verifiedMappingGen != capturedMappingGen_) return false;
+    selectivePhysicalLayout_ = std::move(layout);
+    return true;
+}
+
 bool PlacedBufferReadback::CaptureRawArenaPage(
     UINT64 pageStart,
     UINT64 verifiedCpuVa,
@@ -911,6 +939,7 @@ bool PlacedBufferReadback::CaptureRawArenaPage(
 try
 {
     resolvedCpuPages_.reset();
+    selectivePhysicalLayout_.reset();
     capturedMappingGen_ = 0ull;
     capturedSectionEpoch_ = {};
     hasCapturedSectionEpoch_ = false;
@@ -1146,7 +1175,8 @@ bool PlacedBufferReadback::SameSelectiveIdentity(const PlacedBufferReadback& rhs
     if (selectiveRegistrationToken != rhs.selectiveRegistrationToken) return false;
     if (!selectiveRegistrationToken) return true;
     return selectiveNativeOffset == rhs.selectiveNativeOffset &&
-        capturedMappingGen_ == rhs.capturedMappingGen_;
+        capturedMappingGen_ == rhs.capturedMappingGen_ &&
+        selectivePhysicalLayout_ == rhs.selectivePhysicalLayout_;
 }
 
 void PlacedBufferReadback::AppendPublicationRanges(std::vector<ReadbackPublicationRange>& out) const
@@ -1267,12 +1297,12 @@ HRESULT PlacedBufferReadback::Publish(
     const auto api = mapped_identity::Resolve();
     const auto extraApi = ResolveReadbackXmemExtraApi();
     const auto* const data = mappedBase + static_cast<size_t>(mapOffset);
+    const auto* const before = differential ? mappedBase + static_cast<size_t>(compareBeforeOffset) : nullptr;
 
     static thread_local std::vector<DirtyDwordRun> tlDiffRuns;
     UINT64 verifyStart = destRawStart;
     UINT64 verifySpan = destSpan;
     if (differential) {
-        const auto* const before = mappedBase + static_cast<size_t>(compareBeforeOffset);
         UINT minChangedOff = UINT_MAX;
         UINT maxChangedEnd = 0u;
         const UINT64 diffStart = profEnabled ? ReadbackQpcNow() : 0ull;
@@ -1298,6 +1328,64 @@ HRESULT PlacedBufferReadback::Publish(
         }
         verifyStart = destRawStart + static_cast<UINT64>(minChangedOff);
         verifySpan = static_cast<UINT64>(maxChangedEnd - minChangedOff);
+    }
+
+    if (selectivePhysicalLayout_) {
+        const auto write = ResolveLeasedPhysicalWriter();
+        if (!write || !differential) {
+            GlobalReadbackTelemetry().failed.fetch_add(1ull, std::memory_order_relaxed);
+            return !write ? HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND) : E_INVALIDARG;
+        }
+        static thread_local std::vector<XMemCompatLeasedPhysicalWriteRun> runs;
+        runs.clear();
+        UINT64 copiedBytes = 0ull;
+        try {
+            runs.reserve(tlDiffRuns.size());
+            for (const auto& run : tlDiffRuns) {
+                // The DWORD scan is a filter. Only bytes proven different
+                // may overwrite CPU data in the original physical allocation.
+                const UINT end = run.startByte + run.runBytes;
+                for (UINT offset = run.startByte; offset < end;) {
+                    if (before[offset] == data[offset]) {
+                        ++offset;
+                        continue;
+                    }
+                    const UINT first = offset++;
+                    while (offset < end && before[offset] != data[offset]) ++offset;
+                    const UINT bytes = offset - first;
+                    runs.push_back({first, data + first, bytes});
+                    copiedBytes += bytes;
+                }
+            }
+        } catch (...) {
+            GlobalReadbackTelemetry().failed.fetch_add(1ull, std::memory_order_relaxed);
+            return E_OUTOFMEMORY;
+        }
+        // A single call validates all changed intervals before writing any of
+        // them. The lease addresses the old sections, even if this VA was reused.
+        const UINT64 writeStart = profEnabled ? ReadbackQpcNow() : 0ull;
+        const HRESULT hr = write(selectivePhysicalLayout_.get(), backing, static_cast<SIZE_T>(destinationOffset),
+            static_cast<SIZE_T>(destSpan), runs.data(), runs.size());
+        auto& telemetry = GlobalReadbackTelemetry();
+        if (profEnabled) {
+            telemetry.profWriteTicks.fetch_add(ReadbackQpcNow() - writeStart, std::memory_order_relaxed);
+        }
+        if (hr == HRESULT_FROM_WIN32(ERROR_RETRY)) {
+            telemetry.droppedRemap.fetch_add(1ull, std::memory_order_relaxed);
+            // One retired PFN rejects the whole differential, including live
+            // peers. Downstream fences must see the publication failure.
+            return hr;
+        }
+        if (hr != S_OK) {
+            telemetry.failed.fetch_add(1ull, std::memory_order_relaxed);
+            return FAILED(hr) ? hr : E_UNEXPECTED;
+        }
+        // A VA-based observer or dirty notification could target a new
+        // allocation after remap. Shared native peers already see the write.
+        if (outInfo) outInfo->copiedBytes = copiedBytes;
+        telemetry.published.fetch_add(1ull, std::memory_order_relaxed);
+        telemetry.publishedBytes.fetch_add(copiedBytes, std::memory_order_relaxed);
+        return S_OK;
     }
 
     // Disarm RO-guard (with cooldown to stop Disarm(RW)<->Arm(RO) VirtualProtect

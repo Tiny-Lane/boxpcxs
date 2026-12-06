@@ -11,6 +11,7 @@
 #include "../../memory/scarlett_resource_pool_core.h"
 #include "../../memory/scarlett_translated_page_directory.h"
 #include "../../memory/scarlett_upload_policy.h"
+#include "../../memory/scarlett_writable_buffer_publication.h"
 #include "../../scarlett_gpu_written_tracker.h"
 
 #include <algorithm>
@@ -3845,7 +3846,8 @@ try
             }
 
             if (!classifiedFast) {
-                if (IsNativeResourceInPlaceTagged(rawNative)) {
+                if (IsNativeResourceInPlaceTagged(rawNative) ||
+                    (HasWritableBufferBackingLayouts() && GetWritableBufferBackingLayout(*rawNative))) {
                     sharedCache.StoreStatus(
                         rawNative, spanMeta.token, spanMeta.baseAddress, spanMeta.backingBytes,
                         bufMutEpoch, curXmemMapGen, SharedCache::kRejectPermanent);
@@ -4280,6 +4282,17 @@ void PrepareBoundedComputeUavReadbacks(
             if (!proxy || proxy->TitleAddress() != resolved.baseAddress ||
                 !proxy->ActiveCpuAddress() || proxy->ActiveCpuBytes() < titleOffset + bytes) continue;
 
+            mapped_identity::PhysicalLayoutLease physicalLayout;
+            if (HasWritableBufferBackingLayouts()) {
+                if (const auto backingLayout = GetWritableBufferBackingLayout(*writer.resource)) {
+                    physicalLayout = GetWritableBufferRegistrationLayout(resolved);
+                    // Only a published member can name a window in this lease.
+                    // The ordinary current-VA path would also be unsafe here.
+                    if (physicalLayout != backingLayout ||
+                        reinterpret_cast<UINT64>(proxy->ActiveCpuAddress()) != resolved.baseAddress) continue;
+                }
+            }
+
             D3D12_HEAP_PROPERTIES heap{};
             if (IsNativeResourceInPlaceTagged(writer.resource) ||
                 FAILED(writer.resource->GetHeapProperties(&heap, nullptr)) ||
@@ -4303,7 +4316,8 @@ void PrepareBoundedComputeUavReadbacks(
                 continue;
             }
             if (!rb.CaptureMappingGeneration() || !rb.MatchesSelectiveRecording(writer.resource, meta.token, *mappingGen) ||
-                TryGetStableAliasMappingGeneration() != mappingGen) {
+                TryGetStableAliasMappingGeneration() != mappingGen ||
+                (physicalLayout && !rb.CaptureSelectivePhysicalLayout(std::move(physicalLayout)))) {
                 g_selectiveUavProf.capFail.fetch_add(1ull, std::memory_order_relaxed);
                 continue;
             }
