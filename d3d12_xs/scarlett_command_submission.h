@@ -35,6 +35,7 @@ namespace pc_compat {
 class WritableBufferMigrationReservation;
 struct WritableBufferQueueFence;
 struct WritableBufferOwnershipChange;
+struct WritableBufferPredicateExecution;
 
 // Captures live dependencies after any replay wait and keeps their publication
 // guard active through native enqueue. Both callbacks run under the queue lock.
@@ -46,6 +47,7 @@ struct SubmissionLayoutAdmission {
     std::span<IUnknown* const> extraWritableBufferUses{};
     std::span<const WritableBufferOwnershipChange> writableBufferOwnership{};
     const WritableBufferMigrationReservation* migration = nullptr;
+    std::span<const WritableBufferPredicateExecution> writableBufferPredicates{};
 };
 
 struct SubmissionTimings {

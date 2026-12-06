@@ -17,6 +17,7 @@ struct XMemCompatPhysicalLayoutLease;
 namespace pc_compat {
 
 struct WritableBufferUseState;
+struct PredicatedBufferCopyResult;
 
 struct WritableBufferQueueFence {
     Microsoft::WRL::ComPtr<ID3D12Fence> fence;
@@ -26,6 +27,7 @@ struct WritableBufferQueueFence {
 struct WritableBufferFencePoint {
     Microsoft::WRL::ComPtr<ID3D12Fence> fence;
     UINT64 value;
+    std::shared_ptr<const std::atomic<HRESULT>> publicationStatus;
 };
 
 struct WritableBufferRange {
@@ -36,13 +38,26 @@ struct WritableBufferRange {
 enum class WritableBufferOwner : uint8_t {
     Gpu,
     CpuUpload,
-    Uncertain,
+    PredicatedGpu,
 };
 
 struct WritableBufferOwnershipChange {
     ID3D12Resource* native;
     WritableBufferRange range;
     WritableBufferOwner owner;
+    std::shared_ptr<const PredicatedBufferCopyResult> predicate;
+};
+
+// A recording can be replayed. Its readback slot is reused, but the result
+// retained by migration belongs to one accepted execution.
+struct WritableBufferPredicateCompletion {
+    WritableBufferFencePoint publication;
+    std::atomic<HRESULT> result{E_PENDING};
+};
+
+struct WritableBufferPredicateExecution {
+    std::shared_ptr<const PredicatedBufferCopyResult> predicate;
+    std::shared_ptr<WritableBufferPredicateCompletion> completion;
 };
 
 // Attach before publishing the native allocation to any GPU consumer.
@@ -95,6 +110,7 @@ private:
 HRESULT AdmitWritableBufferUses(std::span<const Microsoft::WRL::ComPtr<IUnknown>> objects,
     std::span<IUnknown* const> extraObjects, std::span<const WritableBufferOwnershipChange> changes,
     ID3D12Fence& fence, UINT64 value,
-    std::shared_ptr<WritableBufferQueueFence>& queueFence, const WritableBufferMigrationReservation* owner) noexcept;
+    std::shared_ptr<WritableBufferQueueFence>& queueFence, const WritableBufferMigrationReservation* owner,
+    std::span<const WritableBufferPredicateExecution> predicates = {}) noexcept;
 
 } // namespace pc_compat

@@ -520,7 +520,8 @@ HRESULT ScarlettCommandSubmission::ExecuteWithCompletion(UINT count, ID3D12Comma
     auto enqueueNative = [&]() noexcept -> HRESULT {
         const auto uses = std::span(Pending().back().objects).subspan(count);
         const HRESULT hr = AdmitWritableBufferUses(uses, admission.extraWritableBufferUses,
-            admission.writableBufferOwnership, *fence_.Get(), nextFenceValue, writableBufferFence_, admission.migration);
+            admission.writableBufferOwnership, *fence_.Get(), nextFenceValue, writableBufferFence_, admission.migration,
+            admission.writableBufferPredicates);
         if (FAILED(hr)) return hr;
         sync_diag::Note(sync_diag::NativeSubmit, sync_diag::Ptr(queue_.Get()),
             sync_diag::Ptr(fence_.Get()), nextFenceValue, count,

@@ -214,7 +214,13 @@ HRESULT WaitForCompletedSourceUses(std::span<const WritableBufferFencePoint> use
         for (const auto& use : uses) {
             const UINT64 completed = use.fence->GetCompletedValue();
             if (completed == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
-            pending = pending || completed < use.value;
+            if (completed < use.value) {
+                if (use.publicationStatus) {
+                    const HRESULT hr = use.publicationStatus->load(std::memory_order_acquire);
+                    if (FAILED(hr)) return hr;
+                }
+                pending = true;
+            }
         }
         if (!pending) return S_OK;
         if (GetTickCount64() >= deadline) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);

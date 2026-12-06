@@ -1629,7 +1629,7 @@ bool TryCopyUmaBufferFromCpuSource(
     } else {
         // The CPU view stayed unchanged. Retain the native interval for
         // migration and for later GPU consumers of the destination.
-        self->MarkBufferCopyWrite(dstNative, destGpuOffset, destGpuOffset + bytes, predicated);
+        const auto predicateResult = self->MarkBufferCopyWrite(dstNative, destGpuOffset, destGpuOffset + bytes, predicated);
         if (predicated && dstAllowCpuMirror) {
             // Publish from the retained upload snapshot after GPU execution.
             // The readback format stores row lengths as UINT.
@@ -1637,7 +1637,7 @@ bool TryCopyUmaBufferFromCpuSource(
                 const UINT64 chunk = (std::min)(bytes - done, static_cast<UINT64>(UINT_MAX));
                 TryQueueBufferCpuReadback(self, side, dstProxy, dstNative, destOffset + done,
                     destGpuOffset + done, chunk, {.predicatedCopy = true, .stagedUpload = stagingRes.Get(),
-                    .stagedUploadOffset = stagingOffset + done});
+                    .stagedUploadOffset = stagingOffset + done, .predicateResult = predicateResult});
                 done += chunk;
             }
         }
@@ -2397,9 +2397,16 @@ void RetainTransferResourceDedup(
     }
 }
 
-static std::shared_ptr<const PredicatedBufferCopyResult> PreparePredicatedBufferCopyResult(
-    ID3D12Device* device)
+std::shared_ptr<const PredicatedBufferCopyResult> PreparePredicatedBufferCopyResult(ScarlettCommandList& self) noexcept
+try
 {
+    ID3D12Device* device = self.cachedDesktopDevice.Get();
+    ComPtr<ID3D12Device> fetchedDev;
+    if (!device) {
+        if (!self.desktop || FAILED(self.desktop->GetDevice(IID_PPV_ARGS(fetchedDev.GetAddressOf())))) return {};
+        device = fetchedDev.Get();
+        if (!device) return {};
+    }
     auto result = std::make_shared<PredicatedBufferCopyResult>();
     constexpr std::array<UINT64, 2u> values{0ull, 1ull};
     std::byte* mapped = nullptr;
@@ -2417,6 +2424,8 @@ static std::shared_ptr<const PredicatedBufferCopyResult> PreparePredicatedBuffer
         result->constants->Unmap(0u, &written);
     }
     return result;
+} catch (const std::bad_alloc&) {
+    return {};
 }
 
 bool TryQueueBufferCpuReadback(
@@ -2494,7 +2503,7 @@ bool TryQueueBufferCpuReadback(
     const bool needsPayloadCopy = !options.stagedUpload && !isReadbackHeap;
     ID3D12Device* device = self->cachedDesktopDevice.Get();
     ComPtr<ID3D12Device> fetchedDev;
-    if ((needsPayloadCopy || options.predicatedCopy) && !device) {
+    if (needsPayloadCopy && !device) {
         const HRESULT hr = self->desktop->GetDevice(IID_PPV_ARGS(fetchedDev.GetAddressOf()));
         if (FAILED(hr)) return fail(hr);
         device = fetchedDev.Get();
@@ -2523,7 +2532,7 @@ bool TryQueueBufferCpuReadback(
     }
     try {
         if (options.predicatedCopy) {
-            rb.predicatedCopy = PreparePredicatedBufferCopyResult(device);
+            rb.predicatedCopy = options.predicateResult ? options.predicateResult : PreparePredicatedBufferCopyResult(*self);
             if (!rb.predicatedCopy) return fail(E_OUTOFMEMORY);
         }
         activeSide->placedBufferReadbacks.push_back(std::move(rb));
@@ -2543,7 +2552,7 @@ bool TryQueueBufferCpuReadback(
             recorded.readback.Get(), recorded.hostFootprint.Offset, dstNative, dstGpuOffset, copyBytes);
         barrierCtx.Restore(self->desktop.Get());
     }
-    if (recorded.predicatedCopy) recorded.predicatedCopy->RecordExecuted(*self->desktop.Get());
+    if (recorded.predicatedCopy && !options.predicateResult) recorded.predicatedCopy->RecordExecuted(*self->desktop.Get());
     pc_compat::NotePlacedBufferReadbackQueued();
     return true;
 }
@@ -5098,11 +5107,12 @@ void TryQueueBufferReadback(
     ID3D12Resource* dstNative,
     UINT64 dstOffset,
     UINT64 dstGpuOffset,
-    UINT64 copyBytes) noexcept
+    UINT64 copyBytes,
+    const std::shared_ptr<const PredicatedBufferCopyResult>& predicateResult) noexcept
 {
     auto* const state = static_cast<CommandListCoreSideState*>(side);
     TryQueueBufferCpuReadback(self, state, rawDest, dstNative, dstOffset, dstGpuOffset, copyBytes,
-        {.predicatedCopy = state && state->predicationBuffer});
+        {.predicatedCopy = state && state->predicationBuffer, .predicateResult = predicateResult});
 }
 
 bool MirrorUmaCpuToCpu(

@@ -1191,7 +1191,8 @@ struct ScarlettCommandList {
     std::vector<ScratchArenaBlock> scratchArenaBlocks;
     std::vector<ComPtr<ID3D12Resource>> transferResources;
     std::vector<WritableBufferOwnershipChange> writableBufferOwnership;
-    void MarkBufferCopyWrite(ID3D12Resource* native, UINT64 begin, UINT64 end, bool conditional) noexcept;
+    std::shared_ptr<const PredicatedBufferCopyResult> MarkBufferCopyWrite(
+        ID3D12Resource* native, UINT64 begin, UINT64 end, bool conditional) noexcept;
     HRESULT RecordBufferCopy(ID3D12Resource* dest, UINT64 destOffset,
         ID3D12Resource* source, UINT64 sourceOffset, UINT64 bytes);
     std::shared_ptr<pc_compat::ScarlettUmaUploader> umaUploader;

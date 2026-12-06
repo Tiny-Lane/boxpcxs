@@ -103,16 +103,14 @@ HRESULT AcquireReadbackCopyList(
 
 HRESULT RecordPredicatedCopyResets(
     const ScarlettCommandQueue* queue, ID3D12Device* device, D3D12_COMMAND_LIST_TYPE listType,
-    std::span<const pc_compat::PlacedBufferReadback> readbacks, ReadbackCopyRecording& out) noexcept
+    std::span<const WritableBufferPredicateExecution> copies, ReadbackCopyRecording& out) noexcept
 try
 {
     const HRESULT hr = AcquireReadbackCopyList(queue, device, listType, out);
     if (FAILED(hr)) return hr;
     // Native list replay waits for the preceding CPU publication before
     // resetting these same slots. There is no active title predicate here.
-    for (const auto& rb : readbacks) {
-        if (rb.predicatedCopy) rb.predicatedCopy->RecordReset(*out.list.Get());
-    }
+    for (const auto& copy : copies) copy.predicate->RecordReset(*out.list.Get());
     return out.list->Close();
 } catch (const std::bad_alloc&) {
     return E_OUTOFMEMORY;
@@ -2505,10 +2503,9 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         }
                         placedBufferReadbacks.resize(writeIdx);
                     }
-                    bool anyDeferredSelective = false, anyPredicatedCopy = false;
+                    bool anyDeferredSelective = false;
                     for (const auto& rb : placedBufferReadbacks) {
                         anyDeferredSelective |= rb.deferAfterCopyToSubmit;
-                        anyPredicatedCopy |= static_cast<bool>(rb.predicatedCopy);
                     }
                     if (anyDeferredSelective) {
                         const UINT64 selUavStart = phaseProfileEnabled ? queryNowTicks() : 0ull;
@@ -2527,9 +2524,32 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                             }
                         }
                     }
-                    if (SUCCEEDED(result) && anyPredicatedCopy) {
+                }
+                std::shared_ptr<std::vector<WritableBufferPredicateExecution>> predicatedCopies;
+                if (SUCCEEDED(result) && !IsDeviceRemovedObserved()) {
+                    const auto collectPredicate = [&](const auto& predicate, bool tracksOwnership) {
+                        if (!predicate) return;
+                        if (!predicatedCopies) {
+                            predicatedCopies = std::make_shared<std::vector<WritableBufferPredicateExecution>>();
+                        }
+                        auto& copies = *predicatedCopies;
+                        const auto found = std::find_if(copies.begin(), copies.end(), [&](const auto& copy) {
+                            return copy.predicate == predicate;
+                        });
+                        if (found == copies.end()) {
+                            copies.push_back({predicate,
+                                tracksOwnership ? std::make_shared<WritableBufferPredicateCompletion>() : nullptr});
+                        }
+                    };
+                    // Collect migration records first. A publication for the
+                    // same copy shares its marker and needs no second reset.
+                    for (const auto& change : tlExecScratch.writableBufferOwnership) {
+                        collectPredicate(change.predicate, true);
+                    }
+                    for (const auto& rb : placedBufferReadbacks) collectPredicate(rb.predicatedCopy, false);
+                    if (predicatedCopies) {
                         result = RecordPredicatedCopyResets(
-                            self, queueDesktopDevice, queueType, placedBufferReadbacks, predicatedCopyBefore);
+                            self, queueDesktopDevice, queueType, *predicatedCopies, predicatedCopyBefore);
                     }
                 }
                 bool hasUrgentSyncReadback = false;
@@ -2545,7 +2565,8 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 const bool hasDeferredWrites = !deferredCompletionWrites.empty();
                 const bool hasDeferredWrites32 = !deferredWrites32.empty();
                 const bool hasPlacedReadbacks = !placedBufferReadbacks.empty();
-                const bool hasAsyncCompletionWork = hasDeferredWrites || hasDeferredWrites32 || hasPlacedReadbacks;
+                const bool hasAsyncCompletionWork =
+                    hasDeferredWrites || hasDeferredWrites32 || hasPlacedReadbacks || predicatedCopies;
                 const UINT deferredWriteCount = static_cast<UINT>(deferredCompletionWrites.size());
                 const UINT64 firstDeferredAddr = hasDeferredWrites ? deferredCompletionWrites.front().address : 0ull;
                 const UINT64 firstDeferredVal = hasDeferredWrites ? deferredCompletionWrites.front().value : 0ull;
@@ -2596,6 +2617,14 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     const HRESULT reserveHr = writebackTimeline.Reserve(self, queueDesktopDevice, writebackPoint);
                     if (SUCCEEDED(reserveHr) && writebackPoint.fence) {
                         writebackReserved = true;
+                        if (predicatedCopies) {
+                            for (auto& copy : *predicatedCopies) {
+                                if (copy.completion) {
+                                    copy.completion->publication = {
+                                        writebackPoint.fence, writebackPoint.value, writebackPoint.status};
+                                }
+                            }
+                        }
                     } else {
                         result = FAILED(reserveHr) ? reserveHr : E_FAIL;
                     }
@@ -2617,7 +2646,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         completionOpts.writes = deferredCompletionWrites;
                         completionOpts.publishWrite = &TryPublishDeferredCompletionQword;
                     }
-                    if (hasPlacedReadbacks || hasDeferredWrites32) {
+                    if (hasPlacedReadbacks || hasDeferredWrites32 || predicatedCopies) {
                         // Publish placed-buffer readback bytes on GPU completion BEFORE
                         // any deferred completion marker in the same batch and BEFORE
                         // keepAlive COM references are released.
@@ -2636,10 +2665,20 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         writes32ToPublish.swap(deferredWrites32);
                         completionOpts.onGpuComplete = pc_compat::CompletionCallback::Create(
                             [readbacks = std::move(readbacksToPublish),
+                             predicatedCopies,
                              writeEpochs = std::move(arenaWriteEpochs),
                              writes32 = std::move(writes32ToPublish),
                              arenaDirectory = std::move(slotMemoryOwner),
                              profEnabled = phaseProfileEnabled](HRESULT status) noexcept -> HRESULT {
+                                if (predicatedCopies) {
+                                    const HRESULT gpuStatus = status;
+                                    for (const auto& copy : *predicatedCopies) {
+                                        if (!copy.completion) continue;
+                                        const HRESULT executed = FAILED(gpuStatus) ? gpuStatus : copy.predicate->PublicationStatus();
+                                        copy.completion->result.store(executed, std::memory_order_release);
+                                        if (FAILED(executed) && SUCCEEDED(status)) status = executed;
+                                    }
+                                }
                                 if (FAILED(status)) return status;
                                 const auto qpcNow = []() noexcept -> UINT64 {
                                     LARGE_INTEGER li{};
@@ -3039,6 +3078,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     auto admission = heapAdmission.Callbacks();
                     admission.extraWritableBufferUses = tlExecScratch.layoutObjects;
                     admission.writableBufferOwnership = tlExecScratch.writableBufferOwnership;
+                    if (predicatedCopies) admission.writableBufferPredicates = *predicatedCopies;
                     if (SUCCEEDED(result) && !anyTimestamps) {
                         result = self->submission.ExecuteWithCompletion(
                             static_cast<UINT>(native.size()), native.data(), std::move(completionOpts),
@@ -3137,9 +3177,12 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                     sha, dimensions, tail);
                             }
                         }
-                        if (hasPlacedReadbacks) {
+                        if (hasPlacedReadbacks || predicatedCopies) {
                             for (auto* list : guardedLists) {
-                                if (!RecordedPlacedBufferReadbacks(list).empty()) {
+                                const auto& ownership = list->writableBufferOwnership;
+                                if (!RecordedPlacedBufferReadbacks(list).empty() ||
+                                    (predicatedCopies && std::any_of(ownership.begin(), ownership.end(),
+                                        [](const auto& change) { return static_cast<bool>(change.predicate); }))) {
                                     list->translatedReadbackFence = writebackPoint.fence;
                                     list->translatedReadbackValue = writebackPoint.value;
                                 }

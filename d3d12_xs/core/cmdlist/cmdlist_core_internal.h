@@ -463,7 +463,9 @@ struct BufferReadbackOptions {
     bool predicatedCopy = false;
     ID3D12Resource* stagedUpload = nullptr;
     UINT64 stagedUploadOffset = 0ull;
+    std::shared_ptr<const PredicatedBufferCopyResult> predicateResult;
 };
+std::shared_ptr<const PredicatedBufferCopyResult> PreparePredicatedBufferCopyResult(ScarlettCommandList& self) noexcept;
 bool TryQueueBufferCpuReadback(
     ScarlettCommandList* self,
     CommandListCoreSideState* side,

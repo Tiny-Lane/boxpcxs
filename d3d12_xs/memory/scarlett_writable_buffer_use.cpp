@@ -10,6 +10,12 @@
 
 namespace pc_compat {
 
+struct DeferredWritableBufferOwnership {
+    WritableBufferRange range;
+    WritableBufferOwner owner;
+    std::shared_ptr<const WritableBufferPredicateCompletion> completion;
+};
+
 struct WritableBufferUseState {
     struct QueueUse {
         std::shared_ptr<WritableBufferQueueFence> queueFence;
@@ -20,7 +26,9 @@ struct WritableBufferUseState {
     std::shared_ptr<XMemCompatPhysicalLayoutLease> standaloneLayout;
     std::vector<QueueUse> uses;
     std::vector<WritableBufferRange> admittedWrites;
-    bool hasUncertainWrites = false;
+    // Keep all later changes ordered behind the first unresolved predicate.
+    std::vector<DeferredWritableBufferOwnership> deferredOwnership;
+    HRESULT ownershipStatus = S_OK;
 };
 
 namespace {
@@ -140,6 +148,47 @@ void RemoveGpuOwnership(std::vector<WritableBufferRange>& ranges, WritableBuffer
     ranges.erase(first, past);
 }
 
+bool WouldChangeOwnership(std::span<const WritableBufferRange> ranges, const WritableBufferOwnershipChange& change) noexcept
+{
+    const auto first = std::upper_bound(ranges.begin(), ranges.end(), change.range.begin,
+        [](UINT64 begin, const auto& range) noexcept { return begin < range.end; });
+    const bool overlaps = first != ranges.end() && first->begin < change.range.end;
+    return change.owner == WritableBufferOwner::CpuUpload ? overlaps :
+        !overlaps || first->begin > change.range.begin || change.range.end > first->end;
+}
+
+void ApplyOwnership(std::vector<WritableBufferRange>& ranges, WritableBufferRange range, WritableBufferOwner owner)
+{
+    if (owner == WritableBufferOwner::CpuUpload) RemoveGpuOwnership(ranges, range);
+    else MergeGpuOwnership(ranges, range);
+}
+
+HRESULT ReadPredicateCompletion(const WritableBufferPredicateCompletion& completion) noexcept
+{
+    const auto& point = completion.publication;
+    const UINT64 completed = point.fence->GetCompletedValue();
+    if (completed == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
+    if (completed < point.value) {
+        const HRESULT status = point.publicationStatus->load(std::memory_order_acquire);
+        return FAILED(status) ? status : E_PENDING;
+    }
+    const HRESULT result = completion.result.load(std::memory_order_acquire);
+    return result == E_PENDING ? E_UNEXPECTED : result;
+}
+
+HRESULT FoldCompletedOwnership(std::vector<WritableBufferRange>& ranges,
+    std::span<const DeferredWritableBufferOwnership> deferred, size_t& folded)
+{
+    folded = 0u;
+    for (const auto& entry : deferred) {
+        const HRESULT executed = entry.completion ? ReadPredicateCompletion(*entry.completion) : S_OK;
+        if (FAILED(executed)) return executed;
+        if (executed == S_OK) ApplyOwnership(ranges, entry.range, entry.owner);
+        ++folded;
+    }
+    return S_OK;
+}
+
 } // namespace
 
 HRESULT TrackWritableBufferUses(ID3D12Resource& buffer,
@@ -193,6 +242,13 @@ try
     if (!states_.empty() || buffers.empty()) return E_INVALIDARG;
     std::vector<ReservedUse> states;
     std::vector<WritableBufferFencePoint> lastUses;
+    const auto addFencePoint = [&](const WritableBufferFencePoint& next) {
+        const auto point = std::find_if(lastUses.begin(), lastUses.end(), [&](const auto& candidate) {
+            return candidate.fence.Get() == next.fence.Get();
+        });
+        if (point == lastUses.end()) lastUses.push_back(next);
+        else if (point->value < next.value) *point = next;
+    };
     states.reserve(buffers.size());
     auto& index = UseIndex();
     SrwExclusiveGuard lock(index.lock);
@@ -211,11 +267,10 @@ try
                 // Execute may already have run, but no queued Signal covers it yet.
                 return HRESULT_FROM_WIN32(ERROR_BUSY);
             }
-            const auto point = std::find_if(lastUses.begin(), lastUses.end(), [&](const auto& candidate) {
-                return candidate.fence.Get() == use.queueFence->fence.Get();
-            });
-            if (point == lastUses.end()) lastUses.push_back({use.queueFence->fence, use.value});
-            else point->value = (std::max)(point->value, use.value);
+            addFencePoint({use.queueFence->fence, use.value, {}});
+        }
+        for (const auto& entry : state->deferredOwnership) {
+            if (entry.completion) addFencePoint(entry.completion->publication);
         }
     }
     for (const auto& use : states) use.state->owner = this;
@@ -238,8 +293,13 @@ try
         [&](const auto& item) { return item.buffer.Get() == &buffer; });
     if (found == states_.end()) return E_INVALIDARG;
     SrwSharedGuard lock(UseIndex().lock);
-    if (found->state->hasUncertainWrites) return DXGI_ERROR_UNSUPPORTED;
-    out = found->state->admittedWrites;
+    const auto& state = *found->state;
+    if (FAILED(state.ownershipStatus)) return state.ownershipStatus;
+    auto ranges = state.admittedWrites;
+    size_t folded = 0u;
+    const HRESULT hr = FoldCompletedOwnership(ranges, state.deferredOwnership, folded);
+    if (FAILED(hr)) return hr == E_PENDING ? HRESULT_FROM_WIN32(ERROR_BUSY) : hr;
+    out = std::move(ranges);
     return S_OK;
 } catch (const std::bad_alloc&) {
     return E_OUTOFMEMORY;
@@ -268,7 +328,8 @@ void WritableBufferMigrationReservation::Finish(bool retire) noexcept
 HRESULT AdmitWritableBufferUses(std::span<const Microsoft::WRL::ComPtr<IUnknown>> objects,
     std::span<IUnknown* const> extraObjects, std::span<const WritableBufferOwnershipChange> changes,
     ID3D12Fence& fence, UINT64 value,
-    std::shared_ptr<WritableBufferQueueFence>& queueFence, const WritableBufferMigrationReservation* owner) noexcept
+    std::shared_ptr<WritableBufferQueueFence>& queueFence, const WritableBufferMigrationReservation* owner,
+    std::span<const WritableBufferPredicateExecution> predicates) noexcept
 try
 {
     if (!HasTrackedWritableBufferUses()) return S_OK;
@@ -303,41 +364,49 @@ try
     struct PendingOwnership {
         WritableBufferUseState& state;
         std::vector<WritableBufferRange> ranges;
-        bool uncertain;
+        std::vector<DeferredWritableBufferOwnership> deferred;
+        HRESULT status;
     };
     std::vector<PendingOwnership> pending;
     for (const auto& change : changes) {
         const auto found = index.states.find(change.native);
-        if (found == index.states.end()) continue;
+        if (found == index.states.end() || change.range.begin >= change.range.end) continue;
         auto& state = *found->second;
+        std::shared_ptr<const WritableBufferPredicateCompletion> completion;
+        if (change.owner == WritableBufferOwner::PredicatedGpu) {
+            if (!change.predicate) return E_INVALIDARG;
+            const auto execution = std::find_if(predicates.begin(), predicates.end(), [&](const auto& item) {
+                return item.predicate == change.predicate;
+            });
+            if (execution == predicates.end() || !execution->completion || !execution->completion->publication.fence ||
+                !execution->completion->publication.value || !execution->completion->publication.publicationStatus) {
+                return E_INVALIDARG;
+            }
+            completion = execution->completion;
+        }
         auto group = std::find_if(pending.begin(), pending.end(),
             [&](const auto& item) { return &item.state == &state; });
-        const auto& ranges = group == pending.end() ? state.admittedWrites : group->ranges;
-        const bool uncertain = group == pending.end() ? state.hasUncertainWrites : group->uncertain;
-        if (uncertain) continue;
-        if (change.owner != WritableBufferOwner::Uncertain) {
-            if (change.range.begin >= change.range.end) continue;
-            const auto first = std::upper_bound(ranges.begin(), ranges.end(), change.range.begin,
-                [](UINT64 begin, const auto& range) noexcept { return begin < range.end; });
-            const bool overlaps = first != ranges.end() && first->begin < change.range.end;
-            if (change.owner == WritableBufferOwner::CpuUpload ? !overlaps :
-                overlaps && first->begin <= change.range.begin && change.range.end <= first->end) continue;
-        }
         if (group == pending.end()) {
-            pending.push_back({state, state.admittedWrites, false});
+            if (FAILED(state.ownershipStatus)) continue;
+            if (state.deferredOwnership.empty() && !completion && !WouldChangeOwnership(state.admittedWrites, change)) {
+                continue;
+            }
+            pending.push_back({state, state.admittedWrites, state.deferredOwnership, S_OK});
             group = std::prev(pending.end());
+            size_t folded = 0u;
+            const HRESULT hr = FoldCompletedOwnership(group->ranges, group->deferred, folded);
+            if (FAILED(hr) && hr != E_PENDING) {
+                group->status = hr;
+                group->deferred.clear();
+                continue;
+            }
+            group->deferred.erase(group->deferred.begin(), group->deferred.begin() + folded);
         }
-        // The spans arrive in native-list order, including the upload prologue.
-        switch (change.owner) {
-        case WritableBufferOwner::Gpu:
-            MergeGpuOwnership(group->ranges, change.range);
-            break;
-        case WritableBufferOwner::CpuUpload:
-            RemoveGpuOwnership(group->ranges, change.range);
-            break;
-        case WritableBufferOwner::Uncertain:
-            group->uncertain = true;
-            break;
+        if (FAILED(group->status)) continue;
+        if (completion || !group->deferred.empty()) {
+            group->deferred.push_back({change.range, change.owner, std::move(completion)});
+        } else {
+            ApplyOwnership(group->ranges, change.range, change.owner);
         }
     }
     // Allocation and validation are complete. From here until Execute, no
@@ -349,7 +418,8 @@ try
     }
     for (auto& group : pending) {
         group.state.admittedWrites.swap(group.ranges);
-        group.state.hasUncertainWrites = group.uncertain;
+        group.state.deferredOwnership.swap(group.deferred);
+        group.state.ownershipStatus = group.status;
     }
     return S_OK;
 } catch (const std::bad_alloc&) {
