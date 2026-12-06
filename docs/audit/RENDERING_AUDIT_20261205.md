@@ -2,7 +2,7 @@
 
 2026-12-05。初版源码审计的 BoxPCXS 基线为 `21fab55`，ViceBox 基线为 `03d3f6c`。检查包含两边工作区正在进行的改动。larp 是 `project/参考/larp` 的本地源码副本，目录没有 Git 元数据。范围从游戏的渲染命令、资源和 shader 输入，到 GPU 写入、CPU 回读和最终输出。后续修复与本次限核启动验证见下方。
 
-白天第 24 帧中，人物周围大面积墙面和地板在深度与 GBuffer 内已留空，只剩部分窗片、柜台和道具。公开监室录像提供了完整墙面、地板和窗边暖光的参照。夜景第三组另有地面空洞和碎三角，部分近处墙面有深度但最终色很暗。最近的同档复测仍在动态 UAV 录制失败后退出，未取得第 24 帧。 [白天同帧证据](#12-06-源码候选实测) · [公开录像对照](#12-06-公开监室录像对照) · [最近一次退出](#12-06-同代次物理窗口实测)
+白天第 24 帧中，人物周围大面积墙面和地板在深度与 GBuffer 内已留空，只剩部分窗片、柜台和道具。公开监室录像提供了完整墙面、地板和窗边暖光的参照。夜景第三组另有地面空洞和碎三角，部分近处墙面有深度但最终色很暗。最近的同档复测仍在动态 UAV 录制失败后退出，未取得第 24 帧。 [白天同帧证据](#12-06-源码候选实测) · [公开录像对照](#12-06-公开监室录像对照) · [最近一次退出](#12-06-分段映射与共享布局实测)
 
 台账中的「源码确认」表示可以从当前分支条件、输入或返回值推出该行为。它只证明代码行为，和故障帧的关联单独列出。「待验证」表示存在实现差异、历史现象或在途变更，需采集实际数据确认。「已处理」表示当前源码已有对应机制，历史问题仍保留回归入口。
 
@@ -284,7 +284,26 @@ XMem 映射代次 85915 与注册表代次 28080 在四个窗口的观察前后�
 | 4292 | `0xAF4A90000` | `0x5A42D2` | `0x5B0000` | `0x25FF0` |
 | 4293 | `0xAF7440000` | `0x400000` | `0x400000` | `0x265A0` |
 
+### 12-06 分段映射与共享布局实测
+
+- `7e17802` 的 XMem DLL 与基于 `837f101` 的 D3D12 诊断构建组合使用。同一 Shader Pack 的 2,763 个 Compute PSO 全命中，实际诊断 DLL 的 40 项 Compute 抽检及 2,197 项 Graphics 回放全部命中，实机 PSO miss 为 0。沿用原存档的 13 份逐文件校验副本。预热亲和性为 `0x35550`，游戏为 `0xffffff`。 [输入及版本](../../../vicebox/cache/wall-floor-1206-004154/audit-alias-layout-20261206-093226/acceptance-inputs.json) · [预热结果](../../../vicebox/cache/wall-floor-1206-004154/audit-alias-layout-20261206-093226/preflight.json)
+- XSS 720p 在 99.000 秒退出。12 个 3D 标记样本的中位间隔为 118.33 ms，监室过场分段为 693.33 ms。Private Commit 及 Working Set 采样峰值分别为 13,981.4 MiB 和 14,406.3 MiB，DXGI Local 和 Non-Local 峰值分别为 4,255.7 MiB 和 2,075.5 MiB。帧数、工作量及退出时间均有变化，本次用于定位布局，无法建立稳定帧率或内存收益。 [实机报告](../../../vicebox/cache/wall-floor-1206-004154/audit-alias-layout-20261206-093226/playtest_report.json)
+- 首错仍为 `edc97459` 的 `ComputeUavCrossAlias / untracked-writer`。本次拒绝的复制覆盖源 `[0, 0xB0000)` 与 8 MiB 窗口的 `[0x750000, 0x800000)`。设备状态为 `S_OK`，保留队列在 `0x90417FE68` 等待 `0xCF5`，实际值停在 `0xCF4`，等待 5.522 秒后标题退出。 [录制首错](../../../vicebox/cache/wall-floor-1206-004154/audit-alias-layout-20261206-093226/telemetry.txt.close_fail.txt) · [退出记录](../../../vicebox/cache/wall-floor-1206-004154/audit-alias-layout-20261206-093226/telemetry.txt.crash.txt)
+
+映射代次 87632、注册表代次 15426 的同次采集显示，8 MiB 窗口由三个有效区段组成，全部位于 section 2，CPU 页均已提交。其余三个窗口各由一段组成。8 MiB 窗口先前未通过完整直接窗口校验的原因是 PFN 不连续。 [原始分段](../../../vicebox/cache/wall-floor-1206-004154/audit-alias-layout-20261206-093226/telemetry.txt.close_fail.txt)
+
+| 标题窗口 | 逻辑字节数 | 分段内偏移和首 PFN | 共享原生偏移 |
+| --- | --- | --- | --- |
+| 8 MiB 目标 | `0x800000` | `0 → 0x24E70`、`0x90000 → 0x25080`、`0x750000 → 0x25F40` | `0x0` |
+| 12 MiB 写入者 | `0xC00000` | `0 → 0x25F40` | `0x750000` |
+| 中间目标 | `0x5A42D2` | `0 → 0x25FF0` | `0x800000` |
+| 4 MiB 目标 | `0x400000` | `0 → 0x265A0` | `0xDB0000` |
+
+按完整映射范围和逻辑范围分别求解，所有相同物理字节都落在相同原生偏移，两种范围内也没有不同物理字节重叠。候选单缓冲容量是 `0x1350000`，比各映射范围合计少 `0xA60000` 字节。这是该资源组的布局容量差，不含实际显存计费与分配对齐。把布局接入创建链仍需初始化内容、映射变动后的重绑定及 GPU fence 退休。重叠的独立 placed 或 reserved 资源受 D3D12 Alias Barrier 约束。 [完整布局求解](../../../vicebox/cache/wall-floor-1206-004154/audit-alias-layout-20261206-093226/layout-projection-proof.json) · [Microsoft D3D12 内存别名](https://learn.microsoft.com/en-us/windows/win32/direct3d12/memory-aliasing-and-data-inheritance)
+
 ## 旧报告整理
+
+- 分段诊断完成后已撤除临时探针，并重建常规 D3D12 DLL。D3D12 全量测试和 GDKX ABI 校验通过。对应诊断 DLL 和逐份通过 SHA-256 比对的 PSO 库、2,197 项 Graphics 回放及迁移标记共 528,510,797 字节移入回收站。保留前一轮的原件和本轮的逐项预热结果、分段、求解及实机报告。 [常规构建](../../cache/physical-layout-verify-20261206-093226/clean-d3d12-build-and-tests.log) · [ABI 校验](../../cache/physical-layout-verify-20261206-093226/d3d12-sdk-abi.log) · [本轮预热结果](../../../vicebox/cache/wall-floor-1206-004154/audit-alias-layout-20261206-093226/graphics-batch-results.json)
 
 - 同代次诊断的 PSO 库及 165 个从上轮带入的回放文件逐份通过 SHA-256 比对，累计 521,467,017 字节的副本移入回收站。保留该次实际运行的 Graphics 结果、首错、窗口和实机遥测。 [上轮保留库路径](../../../vicebox/cache/wall-floor-1206-004154/audit-alias-epoch-20261206-063526/preflight.json) · [本轮回放结果](../../../vicebox/cache/wall-floor-1206-004154/audit-alias-family-20261206-074815/graphics-batch-results.json)
 
