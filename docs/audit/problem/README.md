@@ -6,9 +6,9 @@
 
 | 编号 | 当前状态 |
 | --- | --- |
-| ARCH-01 · P0 | 可写布局求解器按实测四窗得出 `0x1350000`。组规划从注册 token 自动发现物理相连的已物化和惰性缓冲区，并关联同代映射租约。惰性物化可将已有 token 原子绑定到共享 native 的逻辑区间，Root、IA、Copy 及资源指针 SRV/UAV 使用投影后的偏移。游戏默认分配仍使用独立 native。还需接入组分配与初始内容、已有 GPU 写入迁移、间接访问、Compute 回读及跨 remap 和 fence 的生命周期。置入式纹理 Copy 的混合所有权和 GPU 源错位重排仍开放。 [投影契约](../../D3D12_INTEGRATION.md#buffer-projections) · [实际物理窗口](../RENDERING_AUDIT_20261205.md#12-06-分段映射与共享布局实测) |
-| ARCH-02 · P0 | Alias 快照按写入覆盖范围查找，并在活跃映射批次转入锁内快照。XMem 区段快检、只读 SRV 物理缓存和静态原位导入均校验稳定映射代次。直接映射可在原生提交时校验并保留 Section 到 Fence，仍需标题共享分配及录制链路提供对应租约，并补齐旧版本回写。 [批次回归](../RENDERING_AUDIT_20261205.md#12-06-映射批次与描述符步长) · [提交契约](../../D3D12_INTEGRATION.md#buffer-projections) |
-| ARCH-09 · P1 | 保留适配器放置策略。峰值 Private Commit 的分配归因和匹配场景下的预算验证仍开放。 |
+| ARCH-01 · P0 | 可写布局求解器按实测四窗得出 `0x1350000`。组规划从注册 token 自动发现物理相连的已物化和惰性缓冲区，并关联同代映射租约。全冷家族已通过合并上传、并发首次物化和整组原子发布的 GPU 回归。Root、IA、Copy 及资源指针 SRV/UAV 使用投影后的偏移。游戏正式创建入口仍需启用家族分配，并补齐动态共享、已有 GPU 写入迁移、间接访问、Compute 回读及跨 remap 和 fence 的生命周期。置入式纹理 Copy 的混合所有权和 GPU 源错位重排仍开放。 [投影契约](../../D3D12_INTEGRATION.md#buffer-projections) · [实际物理窗口](../RENDERING_AUDIT_20261205.md#12-06-分段映射与共享布局实测) |
+| ARCH-02 · P0 | Alias 快照按写入覆盖范围查找，并在活跃映射批次转入锁内快照。XMem 区段快检、只读 SRV 物理缓存和静态原位导入均校验稳定映射代次。直接映射租约可在原生提交时校验并保留 Section 到 Fence，且支持向 Remap 前仍存活的 PFN 回写。标题创建和录制路径仍需从实际绑定传入租约，精确 Compute 回读也需在完成时接入旧物理写入。 [批次回归](../RENDERING_AUDIT_20261205.md#12-06-映射批次与描述符步长) · [提交契约](../../D3D12_INTEGRATION.md#buffer-projections) |
+| ARCH-09 · P1 | `6b2078a` 的系统暂存与 Non-local 增长在加载阶段对齐。晚段增长中 UMA L1 是已计账最大的 GPU 分项。仍需进程分配栈归因 Private Commit，并核对逐分配的适配器驻留和各暂存池份额。 [内存归因](../MEMORY_ATTRIBUTION_6B2078A_20261206.md) |
 
 ## 描述符、Shader 与 PSO
 
@@ -53,6 +53,8 @@ XMem 物理 map、scatter 和 free 能通过队列页面映射接口和独立的
 XMem 已支持为直接映射的已提交物理区间保留 Section，并在同一组锁内验证映射和执行入队回调。真实散布 PFN 回归验证跨窗重叠、无关 remap 和同 Section 无关 PFN free、V2 回调中返回 busy、A-B-A 和存留 OS 视图上的已释放 PFN 拒绝入队、并发 remap 顺序与最后引用退休。XMem 全量测试和 GDKX 261000 内存 ABI 已通过。 [实现](../../../xmem/xmem_compat.cpp) · [全量验证](../../../cache/physical-layout-lease-20261206-103933/xmem-build-and-tests.log) · [ABI](../../../cache/physical-layout-lease-20261206-103933/xmem-sdk-abi.log)
 
 `--physical-layout-submission` 通过两个真实 XMem VA 别名和桌面 Copy 队列验证原生入队。A-B-A 的旧租约在发起原生调用前被拒绝，重新获取后可提交同一闭合命令表。GPU Copy 读取提交前保存的 UPLOAD 快照，Section 引用保留至完成回调。无回调的小批次也会在 Fence 到达后由后台回收。D3D12 全量测试及 GDKX ABI 已通过。标题共享分配、录制链路传递租约和旧物理版本回写仍开放。 [GPU 回归](../../../cache/physical-layout-lease-20261206-103933/gpu-layout-submission.log) · [全量验证](../../../cache/physical-layout-lease-20261206-103933/d3d12-build-and-tests.log) · [ABI](../../../cache/physical-layout-lease-20261206-103933/d3d12-sdk-abi.log)
+
+新增 Direct GPU 时间戳和写后快照的联合回归。旧布局会在命令与快照入队前整批拒绝。通过后，真实读回的字节可写入 Remap 前仍存活的 PFN，替换页保持原值。XMem 散页回归同时验证了跨页写入，以及末段 PFN 已释放时首段也不写。XMem、D3D12 全量回归与两套 GDKX 261000 ABI 校验通过。 [GPU 回归](../../../cache/leased-writeback-20261206-113203/layout-gpu.log) · [全量验证](../../../cache/leased-writeback-20261206-113203/build-and-tests.log) · [内存 ABI](../../../cache/leased-writeback-20261206-113203/memory-sdk-abi.log)
 
 定向回归覆盖同一资源上的多个投影、投影尾部、Root 缓存跨注册表复用、GPU-only IA、SRV/UAV 发布及 GPU 回读、原生偏移不同的即时和提交前 UMA 上传、失效 token 和 GPU 已写数据保留。D3D12 与内存 ABI 对照 GDKX 261000 通过。Phase 14 复现发现额外的热页在首次写入前已有故障冷却状态，夹具现使用没有旧故障记录的连续 16 页。Phase 26 的原生缓冲区夹具也显式隔离了已回收对象地址上的写入记录。保留原有断言后，D3D12 全套构建与测试通过。 [D3D12 测试](../../../d3d12_xs/test_binding_uma_coherency.cpp)
 

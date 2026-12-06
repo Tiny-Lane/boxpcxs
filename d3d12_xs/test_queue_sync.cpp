@@ -1,4 +1,5 @@
 #include "scarlett_command_submission.h"
+#include "scarlett_timestamp_readback.h"
 #include "d3d12_xs_abi.h"
 #include "memory/scarlett_mapped_identity.h"
 #include "translated/compute_resource_access.h"
@@ -765,10 +766,12 @@ static bool TestPhysicalLayoutSubmission(ID3D12Device& device, HMODULE xmem)
     const auto map = std::bit_cast<Map>(GetProcAddress(xmem, "XMemMapPhysicalPages"));
     const auto free = std::bit_cast<Free>(GetProcAddress(xmem, "XMemFreePhysicalPages"));
     const auto reserve = std::bit_cast<Reserve>(GetProcAddress(xmem, "XMemVirtualAlloc"));
+    const auto writeLeased = std::bit_cast<decltype(&XMemCompatWriteLeasedPhysicalRange)>(
+        GetProcAddress(xmem, "XMemCompatWriteLeasedPhysicalRange"));
     constexpr SIZE_T kPage = 65536u;
     constexpr DWORD kXboxMem64K = 0x20400000u;
     ULONG_PTR count = 2u, pfns[2]{};
-    if (!allocate || !map || !free || !reserve ||
+    if (!allocate || !map || !free || !reserve || !writeLeased ||
         !allocate(kXboxMem64K | PAGE_READWRITE, &count, pfns) || count != 2u) return false;
     void* const writer = reserve(nullptr, kPage, MEM_RESERVE | kXboxMem64K, 0x21u, PAGE_READWRITE);
     void* const alias = reserve(nullptr, kPage, MEM_RESERVE | kXboxMem64K, 0x21u, PAGE_READWRITE);
@@ -876,9 +879,62 @@ static bool TestPhysicalLayoutSubmission(ID3D12Device& device, HMODULE xmem)
     if (!retained || FAILED(signaled) || FAILED(submission.WaitForCompletion(fence))) return false;
     const UINT64 deadline = GetTickCount64() + 5000ull;
     while (!submittedLease.expired() && GetTickCount64() < deadline) Sleep(1u);
-    return submittedLease.expired() && map(alias, 1u, nullptr) == alias &&
+    if (!submittedLease.expired() || !capture()) return false;
+
+    // The Direct timestamp submission has a GPU snapshot after its writer.
+    // A stale layout must reject both lists, and a single accepted fence
+    // must cover the native timestamp and the snapshot after buffer decay.
+    ComPtr<ID3D12Resource> output;
+    ComPtr<ID3D12CommandQueue> directQueue;
+    ComPtr<ID3D12CommandAllocator> directAlloc;
+    ComPtr<ID3D12GraphicsCommandList> writerList, snapshotList;
+    constexpr D3D12_COMMAND_QUEUE_DESC directDesc{D3D12_COMMAND_LIST_TYPE_DIRECT};
+    if (!make(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, output) ||
+        FAILED(device.CreateCommandQueue(&directDesc, IID_PPV_ARGS(directQueue.GetAddressOf()))) ||
+        FAILED(device.CreateCommandAllocator(directDesc.Type, IID_PPV_ARGS(directAlloc.GetAddressOf()))) ||
+        FAILED(device.CreateCommandList(0u, directDesc.Type, directAlloc.Get(), nullptr,
+            IID_PPV_ARGS(writerList.GetAddressOf())))) return false;
+    constexpr UINT kNewValue = 0x27C1AC49u;
+    if (FAILED(upload->Map(0u, &none, &data)) || !data) return false;
+    std::memcpy(data, &kNewValue, sizeof(kNewValue));
+    upload->Unmap(0u, &word);
+    writerList->CopyBufferRegion(output.Get(), 0u, upload.Get(), 0u, sizeof(UINT));
+    alignas(8) UINT64 ticks = 0;
+    pc_compat::ScarlettTimestampReadback timestamp;
+    if (FAILED(timestamp.Record(writerList.Get(), reinterpret_cast<UINT_PTR>(&ticks), 0, 0, 1)) ||
+        FAILED(writerList->Close()) ||
+        FAILED(device.CreateCommandList(0u, directDesc.Type, directAlloc.Get(), nullptr,
+            IID_PPV_ARGS(snapshotList.GetAddressOf())))) return false;
+    snapshotList->CopyBufferRegion(readback.Get(), 0u, output.Get(), 0u, sizeof(UINT));
+    if (FAILED(snapshotList->Close())) return false;
+    pc_compat::ScarlettCommandSubmission directSubmission(directQueue.Get(), true);
+    ID3D12CommandList* const timestampLists[]{writerList.Get(), snapshotList.Get()};
+    pc_compat::ScarlettTimestampReadback* const timestampBatches[]{&timestamp, nullptr};
+    const auto submitTimestamp = [&] {
+        std::vector<IUnknown*> keep{directAlloc.Get(), upload.Get(), output.Get(), readback.Get()};
+        return pc_compat::ScarlettTimestampReadback::SubmitAndPublish(
+            directSubmission, timestampLists, timestampBatches, keep, false, false, false,
+            nullptr, &fence, &executed, 0u, nullptr, nullptr, leases);
+    };
+    if (map(alias, 1u, nullptr) != alias || map(alias, 1u, pfns + 1u) != alias ||
+        submitTimestamp() != HRESULT_FROM_WIN32(ERROR_RETRY) || executed || fence || ticks ||
+        !capture() || FAILED(submitTimestamp()) || !executed || !fence || !ticks ||
+        FAILED(readback->Map(0u, &word, &data)) || !data) return false;
+    std::memcpy(&actual, data, sizeof(actual));
+    ULONG_PTR replacementCount = 1u, replacement = 0u;
+    bool publishedToOldPage = false;
+    if (allocate(kXboxMem64K | PAGE_READWRITE, &replacementCount, &replacement) &&
+        replacementCount == 1u && map(writer, 1u, &replacement) == writer) {
+        std::memcpy(writer, &kSentinel, sizeof(kSentinel));
+        const HRESULT publish = writeLeased(leases.front().get(), windows[0].startTitleVa, 0u, data, sizeof(UINT));
+        publishedToOldPage = publish == S_OK && std::memcmp(alias, &kNewValue, sizeof(kNewValue)) == 0 &&
+            std::memcmp(writer, &kSentinel, sizeof(kSentinel)) == 0;
+    }
+    readback->Unmap(0u, &none);
+    leases.front().reset();
+    return actual == kNewValue && publishedToOldPage && map(alias, 1u, nullptr) == alias &&
         map(writer, 1u, nullptr) == writer && VirtualFree(alias, 0u, MEM_RELEASE) &&
-        VirtualFree(writer, 0u, MEM_RELEASE) && free(1u, pfns + 1u);
+        VirtualFree(writer, 0u, MEM_RELEASE) && free(1u, pfns + 1u) && free(1u, &replacement);
 }
 
 int main(int argc, char** argv)
@@ -894,7 +950,7 @@ int main(int argc, char** argv)
         if (!xmem) xmem = LoadLibraryW(L"xmem.dll");
         const bool layout = xmem && TestPhysicalLayoutSubmission(*device.Get(), xmem);
         if (xmem) FreeLibrary(xmem);
-        std::puts(layout ? "PASS: XMem alias admission, rejected retry, and GPU fence retention"
+        std::puts(layout ? "PASS: XMem alias admission, GPU fence retention, and timestamp batch snapshots"
                          : "FAIL: XMem alias admission or GPU fence retention");
         return layout ? 0 : 1;
     }

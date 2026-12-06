@@ -2893,15 +2893,12 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                             prologues[prologueCount++] = umaBufferUpload.list.Get();
                         }
                     }
-                    const bool submitSnapshotAfterTimestamp = hasAnyAfterSnapshot && anyTimestamps;
-                    const bool appendSnapshot = hasAnyAfterSnapshot && !anyTimestamps;
                     const UINT appendSnapshotCount =
-                        static_cast<UINT>(hasRawArenaReadbacks && !anyTimestamps) +
-                        static_cast<UINT>(hasSelectiveUavAfter && !anyTimestamps);
+                        static_cast<UINT>(hasRawArenaReadbacks) + static_cast<UINT>(hasSelectiveUavAfter);
                     if (SUCCEEDED(result) && native.size() > UINT_MAX - prologueCount - appendSnapshotCount) {
                         result = E_OUTOFMEMORY;
                     }
-                    if (SUCCEEDED(result) && (prologueCount || upload.nativeLifetime || appendSnapshot)) {
+                    if (SUCCEEDED(result) && (prologueCount || upload.nativeLifetime || appendSnapshotCount)) {
                         try {
                             // Native raw UAVs must survive the consumer fence,
                             // including read-only batches with no upload list.
@@ -2917,9 +2914,11 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                 decayAfter.insert(decayAfter.begin(), prologueCount, 0u);
                                 if (anyTimestamps) timestamps.insert(timestamps.begin(), prologueCount, nullptr);
                             }
-                            if (appendSnapshot) {
-                                // Submit post-snapshots after buffer decay, using
-                                // one retirement marker for the entire batch.
+                            if (appendSnapshotCount) {
+                                // Snapshot lists run after the writers decay, under
+                                // the same enqueue admission and retirement fence.
+                                // Timestamp CPU publication may wait only after
+                                // the whole batch has been accepted.
                                 if (!decayAfter.empty()) decayAfter.back() = 1u;
                                 if (hasRawArenaReadbacks) {
                                     native.push_back(rawArenaReadbacks.after.list.Get());
@@ -2933,6 +2932,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                     tlExecScratch.PushUniqueKeepAlive(selectiveUavAfter.allocator.Get());
                                     tlExecScratch.PushUniqueKeepAlive(selectiveUavAfter.lease.Get());
                                 }
+                                if (anyTimestamps) timestamps.insert(timestamps.end(), appendSnapshotCount, nullptr);
                             }
                         } catch (const std::bad_alloc&) {
                             result = E_OUTOFMEMORY;
@@ -2955,35 +2955,8 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                             [](const void* context, UINT64 fenceValue) noexcept {
                                 (*static_cast<decltype(finishUmaHandoff)*>(context))(fenceValue);
                             }, &finishUmaHandoff);
-                        if (submitSnapshotAfterTimestamp && SUCCEEDED(result)) {
-                            std::array<ID3D12CommandList*, 2u> afterLists{};
-                            UINT afterListCount = 0u;
-                            std::vector<IUnknown*> afterKeepAlive;
-                            if (hasRawArenaReadbacks) {
-                                afterLists[afterListCount++] = rawArenaReadbacks.after.list.Get();
-                                afterKeepAlive.insert(
-                                    afterKeepAlive.end(),
-                                    rawArenaReadbacks.after.keepAlive.begin(),
-                                    rawArenaReadbacks.after.keepAlive.end());
-                            }
-                            if (hasSelectiveUavAfter) {
-                                afterLists[afterListCount++] = selectiveUavAfter.list.Get();
-                                afterKeepAlive.push_back(selectiveUavAfter.list.Get());
-                                if (selectiveUavAfter.allocator) {
-                                    afterKeepAlive.push_back(selectiveUavAfter.allocator.Get());
-                                }
-                                if (selectiveUavAfter.lease) {
-                                    afterKeepAlive.push_back(selectiveUavAfter.lease.Get());
-                                }
-                            }
-                            UINT64 afterFence = 0;
-                            bool afterExecuted = false;
-                            result = self->submission.ExecuteWithCompletion(afterListCount, afterLists.data(),
-                                std::move(completionOpts), &afterFence, afterKeepAlive,
-                                false, false, subTimingsPtr, &afterExecuted);
-                            if (afterExecuted) completionFence = afterFence;
-                            completionAttached = SUCCEEDED(result) && afterFence != 0ull;
-                        } else if (!submitSnapshotAfterTimestamp && completionFence != 0ull && hasAsyncCompletionWork) {
+                        if (completionFence != 0ull && hasAsyncCompletionWork &&
+                            (!hasAnyAfterSnapshot || SUCCEEDED(result))) {
                             const HRESULT completionResult = self->submission.AttachDeferredCompletion(
                                 completionFence,
                                 std::move(completionOpts),

@@ -468,7 +468,8 @@ HRESULT ScarlettTimestampReadback::SubmitAndPublish(ScarlettCommandSubmission& s
                                                     bool* nativeExecuted,
                                                     UINT commonPrologueCount,
                                                     void (*beforePublicationWait)(const void*, UINT64) noexcept,
-                                                    const void* publicationWaitContext)
+                                                    const void* publicationWaitContext,
+                                                    std::span<const std::shared_ptr<XMemCompatPhysicalLayoutLease>> physicalLayouts)
 {
     if (nativeExecuted) *nativeExecuted = false;
     if (completionValue) {
@@ -477,6 +478,21 @@ HRESULT ScarlettTimestampReadback::SubmitAndPublish(ScarlettCommandSubmission& s
     if (lists.empty() || lists.size() != batches.size() || lists.size() > UINT_MAX) {
         return E_INVALIDARG;
     }
+    bool executedLocally = false;
+    bool* const executed = nativeExecuted ? nativeExecuted : &executedLocally;
+    const auto execute = [&](UINT64* fenceValue) {
+        const HRESULT hr = submission.Execute(static_cast<UINT>(lists.size()), lists.data(),
+            fenceValue, keepAliveInOut, listDevicesPrevalidated, keepAliveAlreadyDeduplicated,
+            timings, executed, commonPrologueCount, {}, physicalLayouts);
+        // A rejected physical layout leaves the query unsubmitted. A native
+        // execute followed by a failed fence signal still consumes the recording.
+        if (*executed) {
+            for (auto* batch : batches) {
+                if (batch && batch->HasTimestamps()) batch->attemptedSubmission_ = true;
+            }
+        }
+        return hr;
+    };
 
     const std::size_t origKeepAliveSize = keepAliveInOut.size();
     // Never substitute a host timestamp for a recorded native query.
@@ -548,28 +564,9 @@ HRESULT ScarlettTimestampReadback::SubmitAndPublish(ScarlettCommandSubmission& s
         }
 
         if (tlMockTargets.empty()) {
-            return submission.Execute(
-                static_cast<UINT>(lists.size()),
-                lists.data(),
-                completionValue,
-                keepAliveInOut,
-                listDevicesPrevalidated,
-                keepAliveAlreadyDeduplicated,
-                timings, nativeExecuted, commonPrologueCount);
+            return execute(completionValue);
         }
-        for (auto* batch : batches) {
-            if (batch && batch->HasTimestamps()) {
-                batch->attemptedSubmission_ = true;
-            }
-        }
-        const HRESULT hr = submission.Execute(
-            static_cast<UINT>(lists.size()),
-            lists.data(),
-            completionValue,
-            keepAliveInOut,
-            listDevicesPrevalidated,
-            keepAliveAlreadyDeduplicated,
-            timings, nativeExecuted, commonPrologueCount);
+        const HRESULT hr = execute(completionValue);
         if (FAILED(hr)) {
             return hr;
         }
@@ -670,29 +667,10 @@ HRESULT ScarlettTimestampReadback::SubmitAndPublish(ScarlettCommandSubmission& s
     }
 
     if (publications.empty() && mockFallbackTargets.empty()) {
-        return submission.Execute(
-            static_cast<UINT>(lists.size()),
-            lists.data(),
-            completionValue,
-            keepAliveInOut,
-            listDevicesPrevalidated,
-            keepAliveAlreadyDeduplicated,
-            timings, nativeExecuted, commonPrologueCount);
-    }
-    for (auto* batch : batches) {
-        if (batch && batch->HasTimestamps()) {
-            batch->attemptedSubmission_ = true;
-        }
+        return execute(completionValue);
     }
     UINT64 fenceValue = 0;
-    HRESULT hr = submission.Execute(
-        static_cast<UINT>(lists.size()),
-        lists.data(),
-        publications.empty() && !completionValue ? nullptr : &fenceValue,
-        keepAliveInOut,
-        listDevicesPrevalidated,
-        keepAliveAlreadyDeduplicated,
-        timings, nativeExecuted, commonPrologueCount);
+    HRESULT hr = execute(publications.empty() && !completionValue ? nullptr : &fenceValue);
     if (FAILED(hr)) {
         return hr;
     }
