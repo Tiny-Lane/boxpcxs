@@ -4415,12 +4415,11 @@ void PrepareBoundedComputeUavReadbacks(
 
             mapped_identity::PhysicalLayoutLease physicalLayout;
             if (HasWritableBufferBackingLayouts()) {
-                if (GetWritableBufferBackingLayout(*writer.resource)) {
-                    physicalLayout = GetWritableBufferRegistrationLayout(resolved);
-                    // A late join carries its own window lease on the same backing.
-                    if (!physicalLayout ||
-                        reinterpret_cast<UINT64>(proxy->ActiveCpuAddress()) != resolved.baseAddress) continue;
-                }
+                bool hasBackingLayout = false;
+                physicalLayout = GetWritableBufferRegistrationLayout(resolved, &hasBackingLayout);
+                // A late join carries its own window lease on the same backing.
+                if (hasBackingLayout && (!physicalLayout ||
+                    reinterpret_cast<UINT64>(proxy->ActiveCpuAddress()) != resolved.baseAddress)) continue;
             }
 
             D3D12_HEAP_PROPERTIES heap{};

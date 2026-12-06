@@ -87,6 +87,7 @@ public:
     }
 
     mapped_identity::PhysicalLayoutLease Lease() const noexcept { return layout_; }
+    bool HasLease() const noexcept { return static_cast<bool>(layout_); }
 
     void PublishJoin(std::unique_ptr<JoinedProjection> projection) noexcept
     {
@@ -200,11 +201,18 @@ mapped_identity::PhysicalLayoutLease GetWritableBufferBackingLayout(ID3D12Resour
 }
 
 mapped_identity::PhysicalLayoutLease GetWritableBufferRegistrationLayout(
-    const ScarlettResourceAddressRegistry::ResolvedEntry& binding) noexcept
+    const ScarlettResourceAddressRegistry::ResolvedEntry& binding,
+    bool* hasBackingLayout) noexcept
 {
-    if (!binding.native || !binding.token) return {};
+    if (hasBackingLayout) *hasBackingLayout = false;
+    if (!binding.native || (!binding.token && !hasBackingLayout)) return {};
     const auto tag = ReadWritableBufferLayoutTag(*binding.native.Get());
-    return tag ? tag->LeaseFor(binding) : nullptr;
+    if (!tag) return {};
+    if (hasBackingLayout) {
+        *hasBackingLayout = tag->HasLease();
+        if (!*hasBackingLayout) return {};
+    }
+    return binding.token ? tag->LeaseFor(binding) : nullptr;
 }
 
 bool HasWritableBufferBackingLayouts() noexcept

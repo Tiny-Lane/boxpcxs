@@ -41,10 +41,12 @@ private:
 // The native backing owns the mapping lease. Callers collecting a list's
 // dependencies retain the lease independently through native submission.
 mapped_identity::PhysicalLayoutLease GetWritableBufferBackingLayout(ID3D12Resource& backing) noexcept;
-// Returns the original layout only if this exact logical registration was
-// included when the native backing was published.
+// Returns the lease for this exact logical registration, including late joins.
+// The optional flag distinguishes an ordinary buffer from a leased backing
+// whose current registration did not match.
 mapped_identity::PhysicalLayoutLease GetWritableBufferRegistrationLayout(
-    const ScarlettResourceAddressRegistry::ResolvedEntry& binding) noexcept;
+    const ScarlettResourceAddressRegistry::ResolvedEntry& binding,
+    bool* hasBackingLayout = nullptr) noexcept;
 bool HasWritableBufferBackingLayouts() noexcept;
 bool HasJoinedWritableBufferLayouts() noexcept;
 // The caller retains these native objects for the recorded batch. Collect
