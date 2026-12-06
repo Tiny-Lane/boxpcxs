@@ -149,6 +149,7 @@ $testSpecs = @(
     @{ Exe = 'd3d12_xs_allocator_fences_test.exe'; Src = '..\test_allocator_fences.cpp'; Deps = @('obj\vertex_upload.obj', 'obj\scarlett_command_submission.obj', 'obj\scarlett_timestamp_readback.obj', 'obj\scarlett_vram_budget.obj'); SysLibs = @() }
     @{ Exe = 'd3d12_xs_queue_sync_test.exe'; Src = '..\test_queue_sync.cpp'; Deps = @('obj\scarlett_command_submission.obj', 'obj\scarlett_timestamp_readback.obj', 'obj\scarlett_vram_budget.obj'); SysLibs = @() }
     @{ Exe = 'd3d12_xs_binding_uma_coherency_test.exe'; Src = '..\test_binding_uma_coherency.cpp'; LinkDllInputs = $true; Deps = @(); SysLibs = @('user32.lib') }
+    @{ Exe = 'd3d12_xs_writable_alias_gpu_test.exe'; Src = '..\test_writable_alias_gpu.cpp'; LinkDllInputs = $true; Deps = @(); SysLibs = @('user32.lib') }
     @{ Exe = 'd3d12_xs_test.exe'; Src = '..\test.cpp'; Deps = @(); SysLibs = @() }
 )
 
