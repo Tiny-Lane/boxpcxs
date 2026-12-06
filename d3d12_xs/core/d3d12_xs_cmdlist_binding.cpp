@@ -46,6 +46,12 @@ void TraceCullWriteScopes(const ScarlettCommandList& list, const uint8_t* sha,
     case 0x5a941e65cb1dcec7ull: // CS_BatchCullPreSkinnedMeshlets_Prev
     case 0xfd1c98837927e43bull: // CS_BatchCullInitArgs
     case 0xda6bbde223cedb00ull: // CS_PackInstances
+    // These producers precede PackInstances on the same recorded list.
+    case 0x297743c672b283a4ull: // CS_ClearCulledMeshletOffsets
+    case 0x1be1c0e1d4c8cacbull: // CS_InitBatchCullDispatchArgs
+    case 0x23171a7f2261fb9dull: // CS_Tree_BatchCull
+    case 0xdbd44c7d87073160ull: // CS_Prop_BatchCull
+    case 0xc653b68bca57efeaull: // CS_Prop_BatchNoCull
         break;
     default:
         return;

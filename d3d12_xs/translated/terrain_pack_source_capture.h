@@ -1,6 +1,7 @@
 #pragma once
 
 #include "terrain_pack_instances_capture.h"
+#include "../scarlett_gpu_written_tracker.h"
 #include "../scarlett_resource_registry.h"
 
 namespace pc_compat::terrain_pack_source_capture {
@@ -50,6 +51,40 @@ inline SavedBytes SaveBytes(const wchar_t* file, std::span<const std::byte> byte
 }
 
 using Span = ScarlettResourceAddressRegistry::SpanMetadata;
+
+inline void CaptureInputProtection(UINT target, ScarlettCaptureFrame frame,
+    ID3D12GraphicsCommandList& list, UINT64 generation, UINT64 op, ID3D12Resource& native,
+    UINT64 begin, UINT64 end) noexcept
+{
+    auto& tracker = GpuWrittenResourceTracker::Instance();
+    const UINT64 epoch = tracker.ShardWriteEpoch(&native);
+    const UINT64 reclaimEpoch = tracker.CpuReclaimEpoch();
+    bool whole = false;
+    std::vector<GpuWrittenResourceTracker::ByteRange> ranges;
+    const HRESULT status = tracker.GetRangeSnapshot(&native, ranges, whole);
+    const bool stable = epoch == tracker.ShardWriteEpoch(&native) && reclaimEpoch == tracker.CpuReclaimEpoch();
+    const auto* directory = ScarlettGbufferCapture::OutputDir();
+    constexpr UINT maxDetails = 32u;
+    UINT overlaps = 0u;
+    if (SUCCEEDED(status) && stable) {
+        const auto add = [&](UINT64 first, UINT64 last) {
+            if (first < end && begin < last && overlaps++ < maxDetails) {
+                present_capture_detail::WriteCaptureEvent(directory, target,
+                    "terrain-pack-input-protection list=%p recording=%llu op=%llu recorded-present=%llu "
+                    "resource=%p begin=0x%llx end=0x%llx",
+                    static_cast<void*>(&list), generation, op, frame.present, static_cast<void*>(&native), first, last);
+            }
+        };
+        if (whole) add(0ull, native.GetDesc().Width);
+        else for (const auto& range : ranges) add(range.begin, range.end);
+    }
+    present_capture_detail::WriteCaptureEvent(directory, target,
+        "terrain-pack-input-protection-summary list=%p recording=%llu op=%llu recorded-present=%llu resource=%p "
+        "begin=0x%llx end=0x%llx tracker-epoch=%llu reclaim-epoch=%llu stable=%u whole=%u overlaps=%u capped=%u hr=0x%08lX",
+        static_cast<void*>(&list), generation, op, frame.present, static_cast<void*>(&native), begin, end,
+        epoch, reclaimEpoch, static_cast<UINT>(stable), static_cast<UINT>(whole),
+        overlaps, static_cast<UINT>(overlaps > maxDetails), static_cast<DWORD>(status));
+}
 
 struct StagingConfig {
     UINT64 begin = 0ull;
@@ -134,6 +169,8 @@ inline void CaptureCpu(UINT target, ScarlettCaptureFrame frame, ID3D12GraphicsCo
         terrain_pack_capture::ResolveView(resolved, view->resource, desc.Buffer.FirstElement, desc.Buffer.NumElements,
             desc.Buffer.StructureByteStride, desc.Format, desc.Buffer.Flags, "typed-srv");
         if (resolved.end > resolved.begin) {
+            CaptureInputProtection(target, frame, list, generation, op, *resolved.resource.Get(),
+                resolved.begin, resolved.end);
             viewBytes = resolved.end - resolved.begin;
             const auto* match = FindProjection(*registry, resolved.resource.Get(), view->projectionTitleVa,
                 view->projectionToken, resolved.begin, viewBytes, span);
