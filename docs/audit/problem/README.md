@@ -7,7 +7,7 @@
 | 编号 | 当前状态 |
 | --- | --- |
 | ARCH-01 · P0 | 可写布局求解器按实测四窗得出 `0x1350000`。组规划从注册 token 自动发现物理相连的已物化和惰性缓冲区。全冷家族已通过合并上传、并发首次物化和整组原子发布的 GPU 回归。Root、IA、Copy、资源指针 SRV/UAV，以及 ExecuteIndirect 参数和计数使用投影偏移。游戏正式创建入口仍需启用家族分配，并补齐动态加入、已有 GPU 写入迁移和版本切换。置入式纹理 Copy 的混合所有权和 GPU 源错位重排仍开放。 [投影契约](../../D3D12_INTEGRATION.md#buffer-projections) · [实际物理窗口](../RENDERING_AUDIT_20261205.md#12-06-分段映射与共享布局实测) |
-| ARCH-02 · P0 | Alias 快照按写入覆盖范围查找，并在活跃映射批次转入锁内快照。直接映射租约可在原生提交时校验并保留 Section 到 Fence。已验证有界 Compute 差分向 Remap 前仍存活的 PFN 回写，退休 PFN 会拒绝整批写入。`SetDescriptorHeapsX` 保活标题堆登记，GPU 回归覆盖释放标题堆和录制列表后的 RAW、结构化 UAV 与 counter 回读及最终注销。仍需覆盖 live direct-bindless 租约快照、映射忙的队列重试及向独立 sibling backing 的物理通知。 [提交契约](../../D3D12_INTEGRATION.md#buffer-projections) · [堆保活 GPU 回归](../../../cache/title-heap-retention-20261206-122812/heap-retention-gpu.log) |
+| ARCH-02 · P0 | Alias 快照按写入覆盖范围查找，并在活跃映射批次转入锁内快照。直接映射租约可在原生提交时校验并保留 Section 到 Fence。已验证有界 Compute 差分向 Remap 前仍存活的 PFN 回写，退休 PFN 会拒绝整批写入。`SetDescriptorHeapsX` 与 UAV 清除触发的隐式绑定均保活标题堆登记。GPU 回归覆盖释放标题堆和录制列表后的 RAW、结构化 UAV、counter 与清除值回读及最终注销。仍需覆盖 live direct-bindless 租约快照、映射忙的队列重试及向独立 sibling backing 的物理通知。 [提交契约](../../D3D12_INTEGRATION.md#buffer-projections) · [堆保活 GPU 回归](../../../cache/implicit-clear-heap-retention-20261206-124328/implicit-clear-heap-retention.log) |
 | ARCH-09 · P1 | `6b2078a` 的系统暂存与 Non-local 增长在加载阶段对齐。晚段增长中 UMA L1 是已计账最大的 GPU 分项。仍需进程分配栈归因 Private Commit，并核对逐分配的适配器驻留和各暂存池份额。 [内存归因](../MEMORY_ATTRIBUTION_6B2078A_20261206.md) |
 
 ## 描述符、Shader 与 PSO

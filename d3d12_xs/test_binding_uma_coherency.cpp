@@ -12566,7 +12566,7 @@ static int TestMirroredEagerStridePublication()
     return 0;
 }
 
-static int TestShadowUavSlotPublication()
+static int TestShadowUavSlotPublication(bool bindWithClear)
 {
     using namespace pc_compat::d3d12_internal;
     using Bridge = pc_compat::ScarlettDescriptorBridge;
@@ -12697,7 +12697,9 @@ static int TestShadowUavSlotPublication()
         return 2;
     }
 
-    const std::array<UINT, 6u> expected{1u, kMainWrite, kRawWrite, 1u, kMainWrite, kRawWrite};
+    constexpr UINT kClearWord = 0x89df7821u;
+    const std::array<UINT, 7u> expected{
+        1u, kMainWrite, kRawWrite, 1u, kMainWrite, kRawWrite, bindWithClear ? kClearWord : 0u};
     const auto makeTransfer = [&](D3D12_HEAP_TYPE heapType, D3D12_RESOURCE_STATES state,
                                   UINT64 width, ComPtr<ID3D12Resource>& out) {
         D3D12_HEAP_PROPERTIES props{};
@@ -12710,7 +12712,8 @@ static int TestShadowUavSlotPublication()
     ComPtr<ID3D12Resource> upload, readback;
     if (FAILED(makeTransfer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, sizeof(UINT), upload)) ||
         FAILED(makeTransfer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, sizeof(expected), readback))) return 2;
-    const D3D12_RANGE emptyRange{}, uintRange{0u, sizeof(UINT)}, resultRange{0u, sizeof(expected)};
+    const SIZE_T measuredBytes = sizeof(expected) - (bindWithClear ? 0u : sizeof(UINT));
+    const D3D12_RANGE emptyRange{}, uintRange{0u, sizeof(UINT)}, resultRange{0u, measuredBytes};
     void* mapped = nullptr;
     if (FAILED(upload->Map(0u, &emptyRange, &mapped)) || !mapped) return 2;
     *static_cast<UINT*>(mapped) = 0u;
@@ -12724,11 +12727,34 @@ static int TestShadowUavSlotPublication()
         &ScarlettCommandList::Release);
     if (!titleList->stream.Initialize(GetScarlettCommandListVTable(false, true, false), 64u)) return 2;
     std::unique_ptr<ScarlettDescriptorHeap, decltype(&ScarlettDescriptorHeap::Release)> titleHeap(
-        new ScarlettDescriptorHeap{GetScarlettDescriptorHeapVTable(), {}, 0u, 1u, {}, bridgeOwner, std::move(heap)},
+        new ScarlettDescriptorHeap{GetScarlettDescriptorHeapVTable(), {}, 0u, {}, bridgeOwner, std::move(heap)},
         &ScarlettDescriptorHeap::Release);
     auto* const heapOwner = reinterpret_cast<IUnknown*>(titleHeap.get());
-    void* const heaps[]{titleHeap.get()};
-    ScarlettCommandList::SetDescriptorHeapsX(titleList.get(), 1u, heaps);
+    ComPtr<ID3D12Resource> cleared;
+    if (bindWithClear) {
+        if (FAILED(CreateDefaultBuffer(device.Get(), 64u, true, cleared))) return 2;
+        D3D12_UNORDERED_ACCESS_VIEW_DESC clearDesc{};
+        clearDesc.Format = DXGI_FORMAT_R32_UINT;
+        clearDesc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        clearDesc.Buffer.NumElements = 16u;
+        const UINT64 clearSlot = titleBase + 2ull * increment;
+        const D3D12_CPU_DESCRIPTOR_HANDLE clearCpu{static_cast<SIZE_T>(clearSlot)};
+        if (FAILED(bridge.CreateUnorderedAccessView(cleared.Get(), nullptr, &clearDesc, clearCpu))) return 2;
+        const auto toUav = MakeTransitionBarrier(cleared.Get(), D3D12_RESOURCE_STATE_COMMON,
+                                                  D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        list->ResourceBarrier(1u, &toUav);
+        const UINT clearValues[]{kClearWord, 0u, 0u, 0u};
+        cmdlist_core_detail::VTableClearUnorderedAccessViewUintX(
+            titleList.get(), {clearSlot}, clearCpu, cleared.Get(), clearValues, 0u, nullptr);
+        if (titleList->activeDesktopDescriptorHeapCount != 1u ||
+            titleList->activeDesktopDescriptorHeaps[0] != titleHeap->Visible()) {
+            std::puts("FAIL: UAV clear did not install the implicit title view heap");
+            return 1;
+        }
+    } else {
+        void* const heaps[]{titleHeap.get()};
+        ScarlettCommandList::SetDescriptorHeapsX(titleList.get(), 1u, heaps);
+    }
     titleHeap.reset();
     D3D12_GPU_DESCRIPTOR_HANDLE recordedHeap{};
     if (FAILED(titleList->recordingStatus) ||
@@ -12762,6 +12788,13 @@ static int TestShadowUavSlotPublication()
                                    resources[i], offsets[i], sizeof(UINT));
         }
     }
+    if (bindWithClear) {
+        cmdlist_core_detail::FlushPendingBarriersIfAny(titleList.get());
+        const auto toCopy = MakeTransitionBarrier(cleared.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                                   D3D12_RESOURCE_STATE_COPY_SOURCE);
+        list->ResourceBarrier(1u, &toCopy);
+        list->CopyBufferRegion(readback.Get(), measuredBytes - sizeof(UINT), cleared.Get(), 0u, sizeof(UINT));
+    }
     if (FAILED(ScarlettCommandList::Close(titleList.get()))) return 2;
     const std::unique_ptr<void, decltype(&CloseHandle)> done(
         CreateEventW(nullptr, FALSE, FALSE, nullptr), CloseHandle);
@@ -12786,8 +12819,8 @@ static int TestShadowUavSlotPublication()
         WaitForSingleObject(done.get(), 5000u) == WAIT_OBJECT_0;
     if (!completed || FAILED(device->GetDeviceRemovedReason())) return 1;
     if (FAILED(readback->Map(0u, &resultRange, &mapped)) || !mapped) return 2;
-    std::array<UINT, 6u> actual{};
-    std::memcpy(actual.data(), mapped, sizeof(actual));
+    std::array<UINT, expected.size()> actual{};
+    std::memcpy(actual.data(), mapped, measuredBytes);
     readback->Unmap(0u, &emptyRange);
     for (size_t word = 0u; word < actual.size(); ++word) {
         if (actual[word] != expected[word]) {
@@ -12817,7 +12850,8 @@ static int TestShadowUavSlotPublication()
         std::puts("FAIL: retiring the last submission left the title heap registered");
         return 1;
     }
-    std::puts("PASS: recorded and in-flight title heaps retain shadow UAV, RAW backing, and counter metadata");
+    std::printf("PASS: %s title heap retains shadow UAV, RAW backing, and counter metadata through GPU retirement\n",
+                bindWithClear ? "implicitly bound via UAV clear" : "explicitly bound");
     return 0;
 }
 
@@ -13243,7 +13277,9 @@ int main(int argc, char** argv)
     if (argc == 2 && std::strcmp(argv[1], "--raw-uav-tail-alias") == 0)
         return TestMirroredRawUavTailAliasing();
     if (argc == 2 && std::strcmp(argv[1], "--shadow-uav-publication") == 0)
-        return TestShadowUavSlotPublication();
+        return TestShadowUavSlotPublication(false);
+    if (argc == 2 && std::strcmp(argv[1], "--implicit-clear-heap-retention") == 0)
+        return TestShadowUavSlotPublication(true);
     if (argc == 2 && std::strcmp(argv[1], "--eager-stride-publication") == 0)
         return TestMirroredEagerStridePublication();
     if (argc == 2 && std::strcmp(argv[1], "--projected-buffer-view") == 0)
@@ -13329,7 +13365,8 @@ int main(int argc, char** argv)
         return 1;
     }
     if (multiAlias != 0) return multiAlias;
-    if (const int shadowUav = TestShadowUavSlotPublication(); shadowUav != 0) return shadowUav;
+    if (const int shadowUav = TestShadowUavSlotPublication(false); shadowUav != 0) return shadowUav;
+    if (const int implicitClear = TestShadowUavSlotPublication(true); implicitClear != 0) return implicitClear;
     if (const int rawUavTail = TestMirroredRawUavTailAliasing(); rawUavTail != 0) return rawUavTail;
     if (const int eagerStride = TestMirroredEagerStridePublication(); eagerStride != 0) return eagerStride;
     if (const int projectedView = TestProjectedBufferViewPublication(); projectedView != 0) return projectedView;

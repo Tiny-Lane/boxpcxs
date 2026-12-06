@@ -1357,9 +1357,18 @@ void ClearUnorderedAccessViewImpl(
 
     try {
         const auto sameHeap = [visibleHeap](const auto& retained) { return retained.native == visibleHeap; };
-        if (std::none_of(self->boundDescriptorHeaps.begin(), self->boundDescriptorHeaps.end(), sameHeap)) {
-            self->boundDescriptorHeaps.emplace_back(visibleHeap);
-            MarkListDirty(self, kDirtyDescHeaps);
+        auto& heaps = self->boundDescriptorHeaps;
+        const auto existing = std::find_if(heaps.begin(), heaps.end(), sameHeap);
+        if (existing == heaps.end() || existing->owner.Get() == visibleHeap) {
+            // This clear may install the view heap without a SetDescriptorHeapsX
+            // call. Keep the title registration, including the slot metadata.
+            const auto titleOwner = self->descriptors->AcquireTitleHeapOwner(visibleHeap);
+            if (existing == heaps.end()) {
+                heaps.emplace_back(visibleHeap, titleOwner.Get());
+                MarkListDirty(self, kDirtyDescHeaps);
+            } else if (titleOwner) {
+                existing->owner = titleOwner;
+            }
         }
         if (lease) {
             self->PrepareDynamicTableLeases();

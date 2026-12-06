@@ -1742,6 +1742,11 @@ void ApplyInitialPipelineState(
 // ---------------------------------------------------------------------------
 
 struct ScarlettDescriptorHeap {
+    ScarlettDescriptorHeap(const FARPROC* table, ComPtr<ID3D12DescriptorHeap> native, SIZE_T cpuStart,
+        std::shared_ptr<void> mirrorLifetime = {},
+        std::shared_ptr<pc_compat::ScarlettDescriptorBridge> descriptorBridge = {},
+        std::unique_ptr<pc_compat::ScarlettDescriptorBridge::Heap> translatedHeap = {}) noexcept;
+
     const FARPROC* vtable;
     ComPtr<ID3D12DescriptorHeap> desktop;
     SIZE_T mockCpuStart = 0;

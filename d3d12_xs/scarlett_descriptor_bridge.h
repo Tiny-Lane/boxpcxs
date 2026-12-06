@@ -48,6 +48,7 @@
 namespace pc_compat {
 
 class ScarlettResourceAddressRegistry;
+namespace d3d12_internal { struct ScarlettDescriptorHeap; }
 
 inline constexpr GUID kScarlettClearRestoreCommonGuid{
     0x948ef3f1, 0x2078, 0x464d, {0xb1, 0x47, 0xa6, 0x0c, 0x11, 0x35, 0x4e, 0x33}};
@@ -1768,6 +1769,8 @@ public:
         void DisarmCbvRoGuardLocked() const noexcept;
 
         ScarlettDescriptorBridge* owner_ = nullptr;
+        // Guarded by the bridge mutex. The wrapper clears this before destruction.
+        d3d12_internal::ScarlettDescriptorHeap* titleOwner_ = nullptr;
         uint64_t heapId_ = 0ull;
         D3D12_DESCRIPTOR_HEAP_TYPE type_{};
         UINT nodeMask_ = 0;
@@ -2304,6 +2307,9 @@ public:
     }
 
     UINT MaterializeDirtyForVisibleHeap(ID3D12DescriptorHeap* visibleHeap) const noexcept;
+
+    void SetTitleHeapOwner(Heap& heap, d3d12_internal::ScarlettDescriptorHeap* owner) noexcept;
+    ComPtr<IUnknown> AcquireTitleHeapOwner(ID3D12DescriptorHeap* visibleHeap) const noexcept;
 
     // Bounded synchronous materialization of pending-raw and deferred UMA texture
     // slots on visibleHeap (or all shader-visible CBV_SRV_UAV heaps if nullptr)

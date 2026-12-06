@@ -297,6 +297,17 @@ HRESULT STDMETHODCALLTYPE ScarlettDescriptorHeap::QueryInterface(ScarlettDescrip
     return S_OK;
 }
 
+ScarlettDescriptorHeap::ScarlettDescriptorHeap(const FARPROC* table, ComPtr<ID3D12DescriptorHeap> native,
+    SIZE_T cpuStart, std::shared_ptr<void> mirrorLifetime,
+    std::shared_ptr<pc_compat::ScarlettDescriptorBridge> descriptorBridge,
+    std::unique_ptr<pc_compat::ScarlettDescriptorBridge::Heap> translatedHeap) noexcept
+    : vtable(table), desktop(std::move(native)), mockCpuStart(cpuStart),
+      syntheticMirrorLifetime(std::move(mirrorLifetime)), bridge(std::move(descriptorBridge)),
+      translated(std::move(translatedHeap))
+{
+    if (translated && translated->NativeVisibleHeap()) bridge->SetTitleHeapOwner(*translated, this);
+}
+
 ULONG STDMETHODCALLTYPE ScarlettDescriptorHeap::AddRef(ScarlettDescriptorHeap* self)
 {
     return self->refs.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -306,6 +317,9 @@ ULONG STDMETHODCALLTYPE ScarlettDescriptorHeap::Release(ScarlettDescriptorHeap* 
 {
     const ULONG remaining = self->refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
     if (!remaining) {
+        if (self->translated && self->translated->NativeVisibleHeap()) {
+            self->bridge->SetTitleHeapOwner(*self->translated, nullptr);
+        }
         delete self;
     }
     return remaining;

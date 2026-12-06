@@ -1,6 +1,7 @@
 // Out-of-line mirror stores, native-view index, pending-raw history, and GPU resolution helpers.
 #include "../scarlett_descriptor_bridge.h"
 #include "../scarlett_resource_registry.h"
+#include "../core/d3d12_xs_internal.h"
 
 namespace pc_compat {
 
@@ -2818,6 +2819,37 @@ HRESULT ScarlettDescriptorBridge::ResolveGpu(UINT64 handle, UINT count, D3D12_GP
                    ID3D12DescriptorHeap** outVisibleHeap, bool requireInitialized) const
 {
     return ResolveGpuSlot(handle, count, out, outVisibleHeap, nullptr, nullptr, requireInitialized);
+}
+
+void ScarlettDescriptorBridge::SetTitleHeapOwner(
+    Heap& heap, d3d12_internal::ScarlettDescriptorHeap* owner) noexcept
+{
+    std::unique_lock lock(mutex_);
+    heap.titleOwner_ = owner;
+}
+
+Microsoft::WRL::ComPtr<IUnknown> ScarlettDescriptorBridge::AcquireTitleHeapOwner(
+    ID3D12DescriptorHeap* visibleHeap) const noexcept
+{
+    ComPtr<IUnknown> owner;
+    if (!visibleHeap) return owner;
+    BridgeSharedLockGuard lock(*this);
+    const auto& viewHeaps = heapsByType_[static_cast<size_t>(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)];
+    const Heap* heap = FindVisibleViewHeap(viewHeaps, visibleHeap);
+    if (!heap || !heap->titleOwner_) return owner;
+
+    // The registry lock keeps the wrapper allocated while we try to retain
+    // it. A final Release may already have set refs to zero while waiting to
+    // detach the registration, so regular AddRef would resurrect it.
+    auto* title = heap->titleOwner_;
+    ULONG refs = title->refs.load(std::memory_order_relaxed);
+    while (refs != 0u) {
+        if (title->refs.compare_exchange_weak(refs, refs + 1u, std::memory_order_relaxed)) {
+            owner.Attach(reinterpret_cast<IUnknown*>(title));
+            break;
+        }
+    }
+    return owner;
 }
 
 ID3D12Resource* ScarlettDescriptorBridge::AcquireLiveStrideBufferForNativeHeap(ID3D12DescriptorHeap* nativeVisibleHeap) const noexcept

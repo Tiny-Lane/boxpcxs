@@ -236,7 +236,16 @@ Targeted coverage in `d3d12_xs_binding_uma_coherency_test.exe` includes `--root-
   lazy materialization. Bindless draws and dispatches materialize dirty views
   in the currently bound shader-visible heap. Command recording resolves
   descriptors through the bridge and retains resources and temporary table
-  allocations through submission completion. Pending raw descriptors and deferred
+  allocations through submission completion. Both `SetDescriptorHeapsX` and
+  the temporary view-heap bind for a UAV clear retain the title heap wrapper
+  with the recording. A sealed prefix and an in-flight queue batch carry this
+  reference through retirement, preserving the bridge registration, staging
+  mirror, and view metadata. The clear resolves its GPU descriptor in the
+  shader-visible heap and its CPU descriptor in staging.
+  [D3D12 UAV clear contract](https://learn.microsoft.com/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-clearunorderedaccessviewuint)
+  · [Clear recording](../d3d12_xs/core/cmdlist/cmdlist_barriers_queries.cpp)
+
+  Pending raw descriptors and deferred
   textures use separate two-level dirty bitmaps with shared summary maintenance
   in `descriptors/dirty_slot_tracker.h`. Clearing the last leaf bit rechecks
   concurrent publication. Pending-token commit and deferred texture draining

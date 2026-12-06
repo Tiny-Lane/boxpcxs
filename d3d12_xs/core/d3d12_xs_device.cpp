@@ -933,7 +933,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateDescriptorHeap(
             return hr;
         }
         auto* view = new (std::nothrow) ScarlettDescriptorHeap{
-            GetScarlettDescriptorHeapVTable(), {}, 0, 1,
+            GetScarlettDescriptorHeapVTable(), {}, 0,
             std::move(syntheticMirrorGuard), self->descriptors, std::move(translated)};
         if (!view) {
             return E_OUTOFMEMORY;
@@ -957,7 +957,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateDescriptorHeap(
         return hr;
     }
     auto* view = new (std::nothrow) ScarlettDescriptorHeap{
-        GetScarlettDescriptorHeapVTable(), std::move(native), mockCpuStart, 1, {}, {}, {}};
+        GetScarlettDescriptorHeapVTable(), std::move(native), mockCpuStart};
     if (!view) {
         return E_OUTOFMEMORY;
     }
