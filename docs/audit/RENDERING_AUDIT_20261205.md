@@ -2,7 +2,7 @@
 
 2026-12-05。初版源码审计的 BoxPCXS 基线为 `21fab55`，ViceBox 基线为 `03d3f6c`。检查包含两边工作区正在进行的改动。larp 是 `project/参考/larp` 的本地源码副本，目录没有 Git 元数据。范围从游戏的渲染命令、资源和 shader 输入，到 GPU 写入、CPU 回读和最终输出。后续修复与本次限核启动验证见下方。
 
-最新 150 秒的 XSS 720p 同档复测取得第 24 帧，录制失败和 Alias Copy 均为零。人物周围仍只有门窗框、部分墙片和道具，墙面和地板在深度与 GBuffer 阶段已有大面积缺口。公开监室录像提供了完整墙地和窗边暖光参照。旧夜景还可见地面空洞与碎三角。 [最新复测](#12-06-物理-tile-共享实机复测) · [公开录像对照](#12-06-公开监室录像对照) · [夜景证据](#同帧采集候选)
+XSS 720p 实机已确认前景地面的原始深度缺口及缓冲 SRV 的容量逐出。第 118 帧旧机位的缺口先于描述符跳过，也曾在 Local 显存预算余量充足时出现。暂停后可返回实景，独立场景切换、完整渲染及稳定 5 FPS 仍待验收。 [前景地面证据](#12-06-第-118-帧前景地面与描述符失败) · [缓冲-srv-逐出](#12-06-缓冲-srv-逐出与地形证据) · [显存与系统内存](#12-06-显存预算及系统内存)
 
 台账中的「源码确认」表示可以从当前分支条件、输入或返回值推出该行为。它只证明代码行为，和故障帧的关联单独列出。「待验证」表示存在实现差异、历史现象或在途变更，需采集实际数据确认。「已处理」表示当前源码已有对应机制，历史问题仍保留回归入口。
 
@@ -12,7 +12,7 @@
 | --- | --- | --- |
 | RND-01 | **已修复，GPU 回归通过** · 首批多记录 UAV 参数刷新覆盖不足 | 旧路径先请求单个 `byteStride`，小于等于 64 KiB 的首批可能漏掉其余记录。生产路径现在按初次请求的实际范围判断首批是否还需刷新。跨页回归的两个 CPU 记录写入组数 `2,7`，旧实现的 GPU 读回为 `2,0`，第二次 dispatch 未写出预期值。修复后两个 GPU 参数记录及输出正确。现有证据仍需与缺失车辆、建筑或人物的真实调用对应。 [初始刷新长度](../../d3d12_xs/core/translated_gfx/translated_gfx_indirect.cpp#L182) · [分批刷新](../../d3d12_xs/core/translated_gfx/translated_gfx_indirect.cpp#L643) · [GPU 回归](../../d3d12_xs/test_binding_uma_coherency.cpp#L3987) |
 | RND-02 | **已修复，GPU 回归通过** · GPU 写入保护曾跳过同 backing 的 CPU 区间 | argument 和 count 共用该路径。有 GPU 写入 epoch 时，先用 XMem 元数据证明请求区间为 GPU 只读，再在提交时复核底层实际要拷贝的范围、GPU 写入区间及映射代次。64 KiB 块刷新和整 backing 刷新分别按实际范围证明。无法证明时保留原保护。回归覆盖同一原生资源上 CPU/GPU 分别提供 argument 和 count 的两种组合。 [间接参数入口](../../d3d12_xs/core/translated_gfx/translated_gfx_indirect.cpp#L281) · [提交时复核](../../d3d12_xs/core/uma/uma_buffer_refresh.cpp#L1201) |
-| RND-03 | **白天证实墙面和地板缺失，待定位绘制批次** · 静态场景几何 | 第 24 帧靠近人物和柜台的墙面、地板在深度和 RT0 都有大面积缺口。同一帧附近的 pack miss、Graphics/Indirect skip 和提交失败计数均为零。这些计数只覆盖兼容层接到的请求。以应可见的一块墙面或地板为单位，先核对静态实例能否进入绘制通道。若走 meshlet 间接绘制，再匹配 culling 输出、参数范围和 GPU 实际读取的组数，最后核对 Mesh 输出。若命中 Hi-Z 剔除，核对深度 pyramid 的 mip、层、代次和 heap slot 对应的 batch、mesh header、实例变换。 [白天同帧证据](#12-06-源码候选实测) · [Hi-Z lowering](../../../vicebox/tools/shader_cache_transcoder/crates/victory-shader/src/emit/lower.rs#L11746) · [larp 静态剔除记录类型](../../../参考/larp/crates/larp-gpu/src/indirect.rs#L473) |
+| RND-03 | **白天证实墙面和地板缺失，待定位绘制批次** · 静态场景几何 | 旧 Present 3891 靠近人物和柜台的墙面、地板在已捕获列表末尾的深度和 RT0 都有大片空白。另一机位的后续列表会填入早期空白的墙面区域，需核对目标镜头中最后一个相关写入列表。同一帧附近的 pack miss、Graphics/Indirect skip 和提交失败计数均为零。这些计数只覆盖兼容层接到的请求。以应可见的一块墙面或地板为单位，先核对静态实例能否进入绘制通道。若走 meshlet 间接绘制，再匹配 culling 输出、参数范围和 GPU 实际读取的组数，最后核对 Mesh 输出。若命中 Hi-Z 剔除，核对深度 pyramid 的 mip、层、代次和 heap slot 对应的 batch、mesh header、实例变换。 [白天同帧证据](#12-06-源码候选实测) · [Hi-Z lowering](../../../vicebox/tools/shader_cache_transcoder/crates/victory-shader/src/emit/lower.rs#L11746) · [larp 静态剔除记录类型](../../../参考/larp/crates/larp-gpu/src/indirect.rs#L473) |
 | RND-04 | **待验证** · 人物蒙皮输出、索引和 Mesh 输出 | 历史的 3,131/3,193 是 `CS_BatchCullPreSkinnedMeshlets` 前序写入候选。末段 456/1,808 样本在进入转换前 X 已为零，样本中 X 保持、Y/Z 为 1，没有抽样到预算限流。对于非零 X 且有拉伸的对象，分别核对蒙皮位置、索引、实例矩阵、Mesh primitive 和 clip-space 位置。人物采样单独处理，静态外墙的 producer 需要从实际绘制确定。 [历史采样及限制 · `OPTIMIZATION_AND_AUDIT_REPORT.md`](HISTORICAL_AUDITS_20261203-05.zip) · [Mesh 索引 lowering](../../../vicebox/tools/shader_cache_transcoder/crates/victory-shader/src/emit/lower.rs#L12943) |
 | RND-05 | **待验证** · 曲面细分压缩、LDS 与 Wave64 | larp 对 `CS_CollectTriangles_Meshlets` 识别了 1,024 线程、8187 个有效 LDS DWORD、压缩计数和原组同步。ViceBox 有 Wave64 lowering，工作区也在用 SSA 推定 LDS 范围，无法推定的地址仍经运行时检查。确认指定程序 hash 的真实 LDS 地址、波间计数、输出三角形以及 `CalcChunkOffsets` 消费的数据。单独核对 XSS 的 terrain shader 变体。 [larp LDS 与 barrier](../../../参考/larp/crates/larp-shader/src/emit/by_hash/own_barriers.rs#L5) · [ViceBox LDS 范围修复](../../../vicebox/tools/shader_cache_transcoder/crates/victory-shader/src/emit/lower_lds.rs#L348) |
 | RND-06 | **已处理** · Xbox Mesh 参数 Y/Z 协议 | larp 在 `CalcChunkOffsets` 写端把 `(X,0,0)` 改成 `(X,1,1)`，因为 larp 直接执行原记录。BoxPCXS 在转换端写 `Y=Z=1`，并保留有效 X。要定位缺地面，先看它执行到哪个参数转换路径、producer 是否已写出正确 X，再看 Mesh 输出。 [larp 写端](../../../参考/larp/crates/larp-shader/src/emit/by_hash/code.rs#L136) · [BoxPCXS 转换](../../d3d12_xs/translated/translated_indirect_shader.h#L193) |
@@ -358,7 +358,126 @@ XMem 映射代次 85915 与注册表代次 28080 在四个窗口的观察前后�
 - PresentX 3891、token 7779 的第 24 帧保全了四组附件。前三组共用同一 RT0、RT1 和深度资源，第四组切到另一组颜色目标并继续使用同一深度。墙面、地板对应的缺口在第三组不透明 GBuffer RT0 和深度已出现，画面可穿过门框看到室外背景。最终色仍见悬空面和地面缺失。录制中的静态剔除 `CS_BatchCullMeshlets` 共匹配 10 次，其中 4 次位于第二、第三组附件的列表。已关联其 Hi-Z SRV 和各列表内的 Mesh 参数请求，现有 producer 事件仅带原生资源身份。缺失的墙地实例及剔除输出字节、间接参数数值、Mesh primitive 输出仍缺一一对应证据。 [不透明深度](../../../vicebox/runner/build/uma-tiled-compute-183842/capture/gbuffer_f0024_p3891_s2_depth.bmp) · [不透明 RT0](../../../vicebox/runner/build/uma-tiled-compute-183842/capture/gbuffer_f0024_p3891_s2_rt0.bmp) · [最终色](../../../vicebox/runner/build/uma-tiled-compute-183842/capture/scene_f0024_p3891_color2.bmp) · [同帧记录](../../../vicebox/runner/build/uma-tiled-compute-183842/capture/frame-24-static-geometry.txt)
 - 30 个带 3D 标记的样本中位 240.80 ms（4.2 FPS），P95 为 12,274.30 ms。Private Commit 峰值 14,993.7 MiB、Working Set 15,582.4 MiB、DXGI Local 4,924.3 MiB、Non-local 2,203.6 MiB。本轮直接 Compute、图形及间接 Mesh 工作量均高于旧崩溃对照，阶段 CPU 计时未开启。现有结果只支持这一轮稳定性和画面观察。 [实机报告](../../../vicebox/runner/build/uma-tiled-compute-183842/playtest_report.json)
 
+### 12-06 监室长帧 CPU 采样
+
+`588e460` 的 300 秒静止镜头复现使用 XSS、720p、全核、FSR Off、同一监室存档和 `620394e` Shader Pack。运行启用 CPU phase profiling，关闭窗口截图、GPU 探针及同步环。最后一份周期遥测停在 283.84 秒，72 个 3D 样本的中位间隔为 2,579.56 ms，P95 为 10,526.52 ms，最长 27,435 ms。设备、命令录制、Close 和提交错误均为零。采样期长于先前的 150 秒抓帧，包含更多重负载帧。 [输入摘要](../../../vicebox/runner/build/p0-phase-190914/acceptance-inputs.json) · [实测报告](../../../vicebox/runner/build/p0-phase-190914/playtest_report.json)
+
+运行时 61.77 至 80.96 秒新增一次 Present、3,236 次 GBuffer 绘制和 4,152 个原生 Compute。录制线程累计用时 45.30 秒，其中物理别名规划 36.62 秒。同期提交准备累计 449 ms，原生驱动调用 227 ms。线程采样覆盖其中 18.95 秒，游戏进程在各线程消耗 209.05 秒用户态 CPU 和 19.86 秒内核态 CPU。随后 223.49 至 225.87 秒的另一帧中，规划累计 4.16 秒，未进入锁内快照。整轮 Compute 录制累计 448.64 秒，Alias 规划累计 377.72 秒，实际 Alias Copy 为零。 [阶段时间线](../../../vicebox/runner/build/p0-phase-190914/telemetry_timeline.jsonl) · [线程采样](../../../vicebox/runner/build/p0-phase-190914/host_thread_timeline.jsonl)
+
+五次非暂停原生栈快照都采到 `XMemCompatQueryPhysicalAliases`。七条相关线程栈的采样指令均位于 `VisitLogicalPoolAliasesLocked` 遍历占位池的循环。以实际加载 DLL 的导出 RVA、异常函数范围及相同构建的 COFF 节指令与符号交叉定位。 [第一份快照](../../../vicebox/runner/build/p0-phase-190914/stacks-1.txt) · [第五份快照](../../../vicebox/runner/build/p0-phase-190914/stacks-5.txt)
+
+### 12-06 监室实景工作量对照
+
+`3e7053d` 在映射代次稳定时复用同一物理范围的查询，在单次锁内物理快照复用同尺寸占位池候选。每个候选仍须验证有效映射、实际 PFN、别名区间和当前资源注册。A 使用 `588e460`，B 使用含该修改的 `25030e5`。均为 i7-14650HX、RTX 4070 Laptop、XSS 1280×720 至 1920×1080、FSR Off、13 文件同档、同静止镜头输入、CPU 阶段计时开启、截图和 GPU 探针关闭。游戏亲和性 `0xffffff`，预热 `0x35550`。ViceBox `620394e`，Shader Pack 指纹 `82cf555750a57b7b`，相同初始 PSO 库，完整 SHA-256 见两份输入记录。库离线检查覆盖 2,763 个 Compute，启动前分别抽查 40 个 Compute 和 40 个 Graphics。 [A 输入](../../../vicebox/runner/build/p0-phase-190914/acceptance-inputs.json) · [B 输入](../../../vicebox/runner/build/p0-profile-25030e5/acceptance-inputs.json)
+
+| 全程观察值 | A | B |
+| --- | ---: | ---: |
+| 启动至结束 / 最后一次运行时采样（秒） | 300 / 283.84 | 300 / 294.19 |
+| 3D 帧间隔样本 | 72 | 186 |
+| 中位 / P95 / 最长（ms） | 2,579.56 / 10,526.52 / 27,435 | 1,153.03 / 2,570.26 / 5,285.62 |
+| GPU 活跃率 | 4.3% | 23.8% |
+| 原生直接图形 / Compute 总数 | 29,350 / 113,133 | 132,238 / 645,188 |
+| 原生间接块，图形 / Compute | 76,037 / 39,638 | 561,160 / 158,433 |
+| Private Commit 采样峰值 / 进程 Working Set 生命周期峰值（MiB） | 16,532.3 / 14,745.7 | 20,000.1 / 17,085.9 |
+
+排除两轮 172–184 秒的线程栈采样期后，取相近 3D 帧序、相同 Present 数的重负载窗口。A 为序号 32–36，运行时 149.41–162.15 秒，B 为 33–37，99.55–104.29 秒。直接图形 1,003 / 1,074、原生 Compute 9,316 / 9,261、图形间接块 4,422 / 3,862、Compute 间接块 3,452 / 3,211，GBuffer Draw 3,254 / 2,855。Alias 规划累计 23,822.57 / 1,404.42 ms，折合每千次原生 Compute 为 **2,557.17 / 151.65 ms，下降 94.07%**。五项工作量均在 ±15% 内，未找到同时满足 ±10% 的等 Present 重负载窗口。累计值包含并行录制线程。两轮完成的工作量相差很大，无法从全程中位数计算同工作量帧率增幅。 [A 阶段时间线](../../../vicebox/runner/build/p0-phase-190914/telemetry_timeline.jsonl) · [B 阶段时间线](../../../vicebox/runner/build/p0-profile-25030e5/telemetry_timeline.jsonl)
+
+B 全程 Compute 录制累计 295.99 秒，Alias 规划 142.11 秒，其中查询计时 133.22 秒，UAV 回读准备 99.16 秒。两个运行的 Alias Copy 都为零。B 后段仍有约 5 秒的长帧，同期 Compute 录制累计 1.02 秒、提交累计 0.253 秒，本地显存使用约超预算 1.4 GiB。B 有 11 次 PSO 冷编译及存储，两轮 Shader Pack miss、录制和 Close 失败、Graphics/Compute/Indirect skip 都为零。 [B 报告](../../../vicebox/runner/build/p0-profile-25030e5/playtest_report.json) · [B 线程样本](../../../vicebox/runner/build/p0-profile-25030e5/host_thread_timeline.jsonl)
+
+### 12-06 网格与交互复核
+
+`25030e5` 交互轮关闭 Phase Profiling，开启窗口截图、同步环和限帧 Mesh 统计；关闭 BCPack 中性色替代。300.016 秒计划结束，无崩溃、设备移除、录制或提交失败。160 个 3D 帧间隔累计约 209.49 秒，首个已确认场景 Present 到末次样本跨度 246.86 秒，含菜单。镜头和角色在摇杆输入期间改变，暂停菜单接受导航，第一次暂停后在 262.46 秒的截图看到场景恢复。第二次菜单后末段只剩深色背景与性能叠层。59 次输入为投递记录；玩家触发的新场景、完整墙地及照明待验收。本轮有 7 次 PSO 冷编译、零 Shader Pack miss，8,846 次 Alias Copy 共 6,783,716,708 字节。 [输入和截图时间](../../../vicebox/runner/build/p0-geometry-25030e5/capture_index.json) · [实机报告](../../../vicebox/runner/build/p0-geometry-25030e5/playtest_report.json)
+
+第 24 帧 Present 3844 的静态剔除读取 R32_FLOAT Hi-Z，mip 0–8，层和 plane 均为 0，与该批次先前发布的深度金字塔原生资源一致。`MS_VS_TransformD_c5fd36bb_Wrapped` 的两条单记录间接命令从同一 Buffer 的 +0x20 和 +0x40 读取。前者源 X=3，转换后 (3,1,1)，统计为 384 个 MS primitive、42 个裁剪后 primitive、9,054 次 PS 调用。后者源 X 已为零，转换后 (0,1,1)，全部统计为零。三种 culling/init UAV 写入范围均覆盖两处地址，尚未识别实际 store 的 shader 与墙地实例 ID。这个近景与旧 Present 3891 镜头不同。后墙选区在前三组 RT0 全黑，在后续组 8,448 个像素均有颜色，导出的八位深度均为 254。提交中间还有其他列表，无法据此把该区关联到前述单次绘制。 [同帧测量和像素区域](../../../vicebox/runner/build/p0-geometry-25030e5/capture/frame-24-static-geometry-evidence.txt) · [第 18 帧悬空面板和地面](../../../vicebox/runner/build/p0-geometry-25030e5/shot3d_0008.png)
+
+### 12-06 XMem 查询与增量构建
+
+`1692e0a` 在同一次锁内遍历复用已知映射。用两个真实 xmem.dll 在固定亲和性上交替启动五对独立进程，每进程先核对重复 PFN、分割视图和非整页边界的有序交集，再测量 350 轮。单查询的中位耗时为 6.302 → 4.034 µs，批量查询摊到每项为 5.068 → 2.796 µs。两版的每组区间、长度和同布局排序一致。此测量仅覆盖导出 API。真实 XMem 套件及有界回读的重映射、退役 PFN 和部分 DWORD GPU 回归通过。 [基准和输出摘要](../../cache/p0-scene-20261206/second-xmem-benchmark.json) · [XMem 回归](../../cache/p0-scene-20261206/second-xmem-suite.log) · [有界回读](../../cache/p0-scene-20261206/check-projected-compute-readback.log)
+
+`754b215` 支持按测试目标构建、单独运行测试和部署。`8fa5694` 将 tile 写入追踪的两个非模板实现移入 CPP，支持向一个测试程序透传专项参数。保留 MSVC 生成的依赖后，Ninja 中依赖 `scarlett_writable_buffer_tiles.h` 的编译单元从 68 个降到 6 个。只更新时间戳的实测增量重新编译 6 个单元并完成受影响的链接与 DLL 检查，用时 13.85 秒。此前单改 `test_indirect_payload.cpp` 的专项编译链接为 8.153 秒，同进程无工作调用 0.064 秒，单独执行该测试 0.846 秒。两种改动范围不同。15 个 D3D12 测试、真实 XMem 套件、D3D12 和内存 GDKX 261000 ABI 校验通过。 [专项时间](../../cache/p0-scene-20261206/times.txt) · [头文件增量命令](../../cache/p0-scene-20261206/header-edit-rebuild.log) · [D3D12 全量](../../cache/p0-scene-20261206/named-events-all.log) · [内存 ABI](../../cache/p0-scene-20261206/second-memory-abi.log)
+
+### 12-06 回读分项与 390 秒流送复测
+
+`5bbe828` 使用与 B 相同的 13 文件存档、Shader Pack、初始 PSO 库和 720p 静止镜头输入，新增有界回读分项计时。原生直接图形 / Compute 为 130,764 / 652,212，图形 / Compute 间接块为 538,623 / 148,340。300.015 秒计划退出，运行时最后采到 296.40 秒。188 个 3D 样本的中位 / P95 / 最长为 1,249.47 / 1,994.49 / 5,171.23 ms，GPU 活跃率 20.5%。Private Commit 与 Working Set 生命周期峰值为 20,042.4 和 16,898.2 MiB。1 次 PSO 缓存 miss，无 Shader Pack miss、录制或 Close 失败。 [输入摘要](../../../vicebox/runner/build/p0-readback-profile/acceptance-inputs.json) · [实机报告](../../../vicebox/runner/build/p0-readback-profile/playtest_report.json)
+
+取相近实景序号的六帧，B 运行时 197.88–205.39 秒，新版 203.50–211.89 秒。原生直接图形 4,857 / 4,918，Compute 25,631 / 25,981，图形间接块 22,803 / 22,785，Compute 间接块 5,553 / 5,528，GBuffer Draw 23,027 / 22,982。每千次原生 Compute 的 Alias 规划由 222.48 降至 165.52 ms，回读准备由 152.08 升至 164.97 ms。新版增加了七个可选计时项，未附加 CDB，两边均排除运行时 172–184 秒。全程有界回读准备 113.77 秒，其中 380,387 次区域查询累计 61.93 秒，60,725 次验证累计 48.80 秒，两项共占 97.3%。 [B 时间线](../../../vicebox/runner/build/p0-profile-25030e5/telemetry_timeline.jsonl) · [新版时间线](../../../vicebox/runner/build/p0-readback-profile/telemetry_timeline.jsonl)
+
+同版 390 秒交互轮在第 18 帧记录到 19 条 Mesh 参数转换，5 条源 X 已为零，各条转换均保留 X。对应 Present 2927 与上一轮第 18 帧机位不同。缺口候选 (808,198) 与对照 (277,288) 在这个机位都落在几何表面，原始深度为 0.0223224 和 0.0504739，地板点 (1003,500) 为 0.0338850。`5dbc4bd373817984` 的一组绘制有 14 个裁剪输出图元，像素着色调用为零。它的紧凑列表从 native heap 槽 150 的第 0 项开始，实际实例 ID 和三角形坐标仍未取到。 [第 18 帧逐条证据](../../../vicebox/runner/build/p0-wall-18/capture/frame-18-wall-floor-evidence.txt)
+
+216 个 3D 帧间隔合计约 317.36 秒。首次进入 3D 标记为 52.5 秒。390 秒按计划退出，末次运行时采样 386.25 秒，**本轮稳定性验收失败**。墙钟 373.005 秒时已累计直接图形表 OOM 1,236 次，录制失败仍为零。分配 164 个连续槽时，失败快照还有 24,076 个空槽，最大连续区域只有 163 个。到墙钟 377.799 秒首次记录到 `ComputeUavCrossAlias / untracked-writer`，两个 CUSTOM heap Buffer 的标题地址均为 `0x6AFE00000`，逻辑宽度同为 `0xC1AD0`，token 分别为 12241 和 10065。首个 Shader 为 `CS_VecMatMulAlignedOperation`，另一个为 `CS_GatherOperation`。随后的非 OOM 表失败仍在空闲槽回升时增长。末次遥测有 21 次录制失败、20 次 Close 失败，Graphics / Compute / Indirect Skip 为 30,516 / 27,904 / 97,799。全程 63 次 PSO 冷编译、零 Shader Pack miss，累计 17,692 次 Alias Copy，复制 14,009,109,904 字节。 [首错记录](../../../vicebox/runner/build/p0-wall-18/telemetry.txt.close_fail.txt) · [时间线](../../../vicebox/runner/build/p0-wall-18/telemetry_timeline.jsonl) · [实机报告](../../../vicebox/runner/build/p0-wall-18/playtest_report.json)
+
+`040a39f` 修复按字节差分回读发布到多页物理映射时的部分写入。专项在真实 GPU 队列提交之后、允许执行之前把相邻页改为 CPU 只读。只改可写前缀时，旧版与新版都成功发布并发出 Fence。两个页都有变化时，旧版虽返回 `0x800703E6`，前一页却已由 `11223344` 改成 `CA223344`。新版在解除运行时页保护后先检查实际变化的物理片段，再写入首字节。相同请求返回原错误，Fence 保持未触发，两个 DWORD 均保留 `11223344`。该试验覆盖一次差分回读，外部线程与预检查同时改变保护的情况仍有竞态。真实 GPU、重映射、退役 PFN、部分 DWORD、全量 D3D12 和 GDKX ABI 回归通过。尚无该故障与监室缺少墙地的关联证据。 [旧版与相同测试](../../cache/p0-scene-20261206/protected-before.log) · [修复后的实际字节](../../cache/p0-scene-20261206/protected-after.log) · [全量结果](../../cache/p0-scene-20261206/protected-full-retry.log)
+
+`a49a4e4` 处理已物化的 GPU-only CUSTOM L0 Buffer。原生 GPU 写入后 CPU 数据刻意保持旧值，再从生产入口在同一标题 VA 创建新窗口。旧版生成另一个 native。新版同时验证最初上传时的原始物理租约、加入者当前租约、登记和逻辑宽度，复用已有 native 的 GPU 字节。原 token 保留其填充后的 backing 大小，两者同时存活时各自可录制回读。原 token 退休后新 token 仍可用，重映射到另一 PFN 后拒绝复用。390 秒首错只记录了堆类型 CUSTOM，尚未证明它的 CPU 页属性、内存池和原租约符合这条修复路径。 [前态复现](../../cache/p0-scene-20261206/exact-join-before.log) · [新版真实 GPU 读回](../../cache/p0-scene-20261206/standalone-retained.log)
+
+`5c95e7b` 修复显式空 CBV 从 CPU 描述符堆复制到动态 GPU 租约后遗失视图来源的问题。旧版会将其报告为潜在未追踪 UAV。新版保留 API 创建的空 CBV 身份，仍拒绝来源不明的零数据。专项将空 CBV 与实际可写 UAV 一同发布，验证原生 GPU 读回。已在首个未解析槽上记录发布路径，区分无视图元数据的原生复制、令牌占位及缺资源的 UAV。390 秒轮未记录这些字段，无法据其零值确认具体原因。 [旧版复现](../../cache/p0-scene-20261206/explicit-null-before.log) · [描述符 GPU 验证](../../cache/p0-scene-20261206/pressure-lazy-view-lease.log)
+
+`00a79f3` 支持按堆记录动态描述符的实际申请、释放与失败顺序，并分别采样 OOM 和其他 HRESULT。池容量与运行时分配策略沿用原设置。独立真实 GPU 测试回放了 7 次分配和 7 次释放，精确复现原槽位，最终存活数为零。 [回放工具](../../tools/replay_descriptor_pool.py) · [记录与回放输出](../../cache/p0-scene-20261206/pressure-trace-smoke.json)
+
+### 12-06 第 118 帧前景地面与描述符失败
+
+BoxPCXS `00a79f3`、ViceBox `620394e`，13 个存档文件均经哈希核对。XSS 1280×720、FSR Off、游戏亲和性 `0xffffff`，预热亲和性 `0x35550`。沿用原 Shader Pack 和 PSO 种子，2,763 项 Compute 缓存检查通过，Compute 和 Graphics 各抽查 40 项。开启截图、Mesh 探针、原始深度和描述符分配跟踪，关闭 CPU phase profiling。420.015 秒计划退出，未报告崩溃或设备移除，录制和 Close 失败均为零。262 个 3D 间隔，分段时间共 348.37 秒，其中扩展交互阶段 212.71 秒。移动、镜头和暂停操作有输入及截图证据。第一次提示恢复后仍在菜单，重试后 256.897 秒截图才确认回到实景。未确认独立场景切换。 [配置与哈希](../../../vicebox/runner/build/p0-wall-118/acceptance-inputs.json) · [实机报告](../../../vicebox/runner/build/p0-wall-118/playtest_report.json) · [返回实景](../../../vicebox/runner/build/p0-wall-118/shot3d_0090.png)
+
+第 118 帧对应 PresentX 3987、标题 token 7971。按此机位重新选定前景地面区域 `[980,1120) × [500,650)`，四份 1280×720 原始深度里的 21,000 个像素全部为浮点零，前三组不透明 RT0、RT1 同区全黑，最终色可见后方景物。人物对照区 `[225,265) × [650,700)` 内有相同的 1,569 / 2,000 像素写入深度及两个 RT。四次深度均来自同一个 DSV。附近的第 116 和 119 帧累计图形和间接跳过均为零。21 次探针中转换后的 X 保留、Y/Z 为 1，仍缺把某个实际实例、裁剪坐标或间接记录对应到这块地面的证据。 [逐附件原始数据说明](../../../vicebox/runner/build/p0-wall-118/capture/frame-118-wall-floor-evidence.txt) · [相邻窗口截图](../../../vicebox/runner/build/p0-wall-118/shot3d_0059.png)
+
+第 356.690 秒已出现间接命令跳过。末次 Graphics / Compute / Indirect 跳过分别为 76,870 / 93,427 / 257,662。首次非 OOM 样本为 `lease_buffer_srv_materialize_failed`、`E_FAIL`，表基址 455558，请求 4 槽，仍有 27,976 个空闲槽，最大连续区间 1,333。28 条非 OOM 抽样均为此原因，未保留每次失败的令牌代次。未复现上一轮的录制错误，导致上一轮两份 CUSTOM native 的具体堆子类型仍不明。 [描述符样本](../../../vicebox/runner/build/p0-wall-118/telemetry.txt.descriptors.txt) · [操作时间线](../../../vicebox/runner/build/p0-wall-118/telemetry_timeline.jsonl)
+
+原分配器完整回放 4,003,761 条事件，槽位逐项一致，记录未截满。其中有 1,961,821 次分配成功、1,958,074 次释放和 83,866 次碎片化失败，峰值占用 130,823 / 131,072。在第 2,740,043 条操作，小空洞优先候选与原策略各有 19,529 个空槽。处理 254 槽请求时，原策略仍有 9 个可用连续区间，候选最大区间只剩 239。生产仍使用原分配策略。 [完整回放](../../../vicebox/runner/build/p0-wall-118/descriptor-pool-replay.json) · [策略首次退化](../../../vicebox/runner/build/p0-wall-118/descriptor-pool-regression.json)
+
+262 个 3D 帧间隔中位 / P95 / 最长为 1,039.20 / 4,243.40 / 16,622.63 ms。原生直接图形 188,915，原生 Compute 合计 828,101，图形 / Compute 间接块为 646,185 / 201,236。PSO miss 52，Shader Pack miss 0。进程 Private Commit 峰值 20,680.65 MiB，生命周期工作集峰值 15,240.13 MiB。该轮包含采集、交互及后段大量跳过，跨版本帧率仍需在相近工作量、相同诊断配置下比较。 [实机工作量及内存](../../../vicebox/runner/build/p0-wall-118/playtest_report.json)
+
+### 12-06 缓冲 SRV 逐出与地形证据
+
+`b3f7d2b` 含 `3bf3e05` 的失败槽位诊断。沿用 13 文件存档、Shader Pack、PSO 种子、720p FSR Off 和游戏全核，探针换为地形 Mesh SHA `1971e58dde7de4f1`，关闭描述符分配轨迹。420.015 秒按计划退出，无崩溃、设备移除、录制失败或 Close 失败。194 个 3D 帧间隔的中位 / P95 / 最长为 1,263.40 / 5,231.56 / 30,404.77 ms。末次 Graphics / Compute / Indirect Skip 为 1,712 / 2,287 / 8,621。首次采到跳过在 414.471 秒，未跑到上一轮的同等绘制量。 [实机配置](../../../vicebox/runner/build/p0-srv-cause/acceptance-inputs.json) · [报告](../../../vicebox/runner/build/p0-srv-cause/playtest_report.json)
+
+26 条采样的非 OOM 错误均命中 `recordId=545`、同一哈希和 512 字节步长，来自六个不同的 CPU 镜像源槽。标题令牌代次为 1，分片 32 的槽 8 中已占用的记录代次为 2。满容量后原位替换只加一次代次，资源或投影销毁清空再复用会加两次。首错发生时描述符池 OOM 为 0，尚余 26,823 槽，最大连续区间 2,600，失败表请求 92 槽。后续又独立复现了请求 239、最大连续区间 189 的碎片化 OOM。末次非 OOM / OOM 解析计数为 1,662 / 8,936。 [首错样本](../../../vicebox/runner/build/p0-srv-cause/telemetry.txt.descriptors.txt) · [原位替换与代次](../../d3d12_xs/descriptors/descriptor_mirror_stores.cpp)
+
+`ee0089b` 将已写入标题 CPU 内存的非零步长普通缓冲 SRV 从容量逐出候选中移除。资源或投影退役继续删除记录，代次和种类仍须匹配。专项通过真实设备创建合法视图并跨过原分片容量，再把保存在普通 CPU 内存里的 32 字节描述符首次复制到动态表。旧版同一入口返回 `E_FAIL` 且无租约。新版真实 GPU 读回预期数据和步长，注销源资源的镜像记录后旧令牌失效。15 个 D3D12 测试程序、真实 XMem 放置和两项 GDKX ABI 校验通过。 [旧版复现](../../cache/p0-scene-20261206/srv-capacity-baseline-gpu.log) · [新版 GPU 回归](../../cache/p0-scene-20261206/srv-capacity-fixed-gpu.log) · [全量回归](../../cache/p0-scene-20261206/srv-capacity-integrated.log) · [XMem 放置](../../cache/p0-scene-20261206/srv-capacity-placement-xmem.log)
+前一轮第 118 帧的不透明组内有 99 条同名 Terrain Mesh 操作，分属两个实际变体。唯一采样的 X=6 原生操作产生 768 个 Mesh 和裁剪输出图元，PS 调用为零。实际 DXIL 每组固定声明 128 个图元，越界或无效索引可落入 `(0,0,0)`，所以需要等真实非退化坐标才能判断像素覆盖。两个变体的 PSO 都关闭背面剔除，启用 `GREATER_EQUAL` 深度和 `NOT_EQUAL` stencil，后者用 `0x80` 作为读取掩码。控制绘制在同一队列和 DSV 上产生 820 次 PS 调用，控制 PSO 使用另一个 stencil 比较函数。两个有相同底层资源的 PackInstances 候选都先于地形提交完成，其中一条有匹配的标题 qword 等待与发布记录。仍需取真实写入区间、读入字节、有效图元和 draw 前 stencil 来分清上游数据和光栅拒绝。 [生产端与同步事件](../../../vicebox/cache/wall-floor-1206-004154/terrain-producer-f118/frame-118-terrain-producer.md) · [第 118 帧捕获](../../../vicebox/runner/build/p0-wall-118/capture/capture_f0118.txt)
+
+本轮同 3D 序号落在不同画面。PresentX 4256 的唯一地形样本源 X 已为 0，四张原始深度在旧前景和旧人物对照区均为 1.0。该轮保留原始附件，但不能与上一轮第 118 帧的地形覆盖直接对比。 [本轮附件](../../../vicebox/runner/build/p0-srv-cause/capture/capture_f0118.txt)
+
+### 12-06 显存预算及系统内存
+
+| 实机 | 约 60 秒 Private Commit / WS | 约 60 秒 Local / Non-local | Local 峰值 / 同时预算 | Private Commit 峰值 |
+| --- | ---: | ---: | ---: | ---: |
+| `uma-tiled-compute-183842` | 10,420 / 10,934 | 2,202 / 1,517 | 4,924 / 7,180 | 14,994 |
+| `p0-phase-190914` | 10,754 / 11,253 | 2,176 / 1,435 | 5,814 / 6,397 | 16,532 |
+| `p0-wall-118` | 11,860 / 13,111 | 2,585 / 1,844 | 8,302 / 6,582 | 20,681 |
+| `p0-srv-cause` | 11,399 / 12,754 | 2,346 / 1,752 | 8,139 / 6,603 | 20,146 |
+
+单位为 MiB。约 60 秒取不超过 60 秒的最后一个样本，进程与 DXGI 各自按所在时间线取数。Private Commit、工作集、Local 和 Non-local 使用不同统计口径，后两项为本进程的 DXGI segment 指标。实际 RTX 4070 Laptop 有 8,188 MiB 专用容量，DXGI Local 使用计数和可变预算不等于物理驻留。原报告的 Local 用量峰值和预算峰值是独立取值，表中用同一条样本配对。 [前轮时间线](../../../vicebox/runner/build/p0-wall-118/telemetry_timeline.jsonl) · [最新 DXGI 时间线](../../../vicebox/runner/build/p0-srv-cause/telemetry_timeline.jsonl) · [最新进程采样](../../../vicebox/runner/build/p0-srv-cause/process_memory_timeline.jsonl)
+
+第 24 帧墙地缺失发生在约 4,788–4,874 / 7,180 MiB。前一轮第 118 帧取样时为 6,460–6,510 / 6,557 MiB，三类 Skip 均为零。两次长跑在 193.343 和 205.837 秒先后超 Local 预算，但各自又运行约 163 和 209 秒才首次采到跳过。已缺失的像素不决定纹理、几何缓冲、上传暂存和仍被引用的原生分配是否驻留。首次标记 3D 前 XMem 共享 section 已提交 3,901–4,425 MiB，四轮均无 Arena 或 CPU mirror backing 的分配遥测。约 60 秒至 Local 峰值的每轮可追踪新增 UMA L1 为 1,022–1,052 MiB。前一轮第 119 帧至 Local 峰值仍新增 Local 1,792.8 MiB、Private Commit 2,624.8 MiB，XMem 与 UMA L1 持平且 SRV 和 Staging 下降，该段仍缺逐原生分配与进程分配栈归因。 [前轮像素与深度](../../../vicebox/runner/build/p0-wall-118/capture/frame-118-wall-floor-evidence.txt) · [内存口径与重叠计数](MEMORY_ATTRIBUTION_6B2078A_20261206.md)
+
+修复版第 51–60 张 3D 窗口截图机位相同，51.539 秒后未再送输入，直到 187.401 秒才开始移动。在墙钟 166.140–184.384 秒的匹配窗口，新增 21 个 3D Present、16,524 次直接绘制、86,430 次原生 Compute 和 81,457 个图形间接块，三类 Skip 与 OOM 的增量均为零。DXGI Local 增加 454.6 MiB，Private Commit 增加 531.9 MiB。统计中的 SRV 纹理、UMA L1、Internal L1、Staging、placed 容量和 XMem section 均未出现相当规模增长。另一次静止机位在 314.248–393.212 秒同样零跳过，Local 增加 675.4 MiB，Private Commit 增加 957.3 MiB。 [修复版第 51 张](../../../vicebox/runner/build/p0-srv-fixed/shot3d_0051.png) · [修复版第 60 张](../../../vicebox/runner/build/p0-srv-fixed/shot3d_0060.png) · [修复版时间线](../../../vicebox/runner/build/p0-srv-fixed/telemetry_timeline.jsonl) · [独立静止窗口](../../../vicebox/runner/build/p0-srv-cause/telemetry_timeline.jsonl)
+
+修复版同机位窗口仍成功建了 105 个 TLAS 和 64 个 BLAS。源码中的 DEFAULT 加速结构和 scratch、UPLOAD remap 直接在桌面设备上创建，未进入上述 VRAM 分项。TLAS 会保留 BLAS 引用簇，退休列表和旧命令还会延长同一 backing 的寿命。后段黑屏区间曾新增 160 个 TLAS 和 53 个 BLAS，同时发生大量描述符跳过。宿主进程 95.09 至 261.41 秒的 VirtualQueryEx 私有提交区域增加 3,718.9 MiB，私有 reservation/commit 区域所属分配的数量由 34,954 增至 59,578，最大两笔提交恒定。系统 WPR VirtualAllocation 因当前权限返回 `0x80070005`。 [进程区域](../../../vicebox/runner/build/p0-srv-fixed/process-virtual-map.jsonl) · [AS 直接分配](../../d3d12_xs/hwrt/scarlett_hwrt.cpp#L1475) · [AS 引用保活](../../d3d12_xs/hwrt/scarlett_hwrt.cpp#L2744)
+### 12-06 启动 UI 长帧及 CPU 时间
+
+四轮相同检查点启动均在 D3D 遥测第 4–6 秒出现 166–647 ms 的 Present 间隔，第 10–12 秒再次出现 596–921 ms。当时 GBuffer、3D 和间接 Draw 均为零。最新一轮黑屏截图跨越到运行时约 8.08 秒，14.11 秒截图已显示六星启动画面。前三轮首个约两秒窗口内，提交准备累计 209–274 ms，其中镜像同步 203–265 ms，原生驱动调用 17–29 ms，Alias 与 UAV 回读均未开始。这些是跨多个调用的累计墙时。两个覆盖启动的线程采样给出 17.35 和 18.61 个逻辑核的平均占用，短采样窗峰值约 19.4 核。UI 尚无有效 GPU 帧时间戳。 [线程样本](../../../vicebox/runner/build/p0-profile-25030e5/host_thread_timeline.jsonl) · [启动画面](../../../vicebox/runner/build/p0-srv-cause/shot_ui_0004.png)
+
+同一 `b3f7d2b` DLL、13 文件存档、Shader Pack 和初始 PSO SHA，以相同 XSS 720p、FSR Off、全核、CPU phase profiling、无画面捕获跑两次 65 秒。采样从游戏 host 创建后 0.10–0.14 秒开始，独立预检进程已经退出。`PC_COMPAT_D3D12_PREFETCH_COMPUTE=0` 仅停用 `StartKnownComputePrewarm` 的提前馈送。现有 `RegisterLazy` 仍将历史 Compute PSO 投进正常优先级缓存加载队列。两轮最终都排空 2,682 个 Compute 和 2,199 个 Graphics 请求，离线预检和游戏内均无冷编译。两队列清空首见于墙钟 42.692 和 50.709 秒。 [调度入口](../../d3d12_xs/translated/translated_pso_scheduler.cpp#L3442) · [注册路径](../../d3d12_xs/translated/translated_pso_scheduler.cpp#L3570) · [开启预取](../../../vicebox/runner/build/p0-startup-prefetch-on/telemetry_timeline.jsonl) · [关闭预取](../../../vicebox/runner/build/p0-startup-prefetch-off/telemetry_timeline.jsonl)
+
+游戏进程约 5–40 秒的平均 CPU 占用从 15.55 降到 12.57 个逻辑核，40–50 秒从 3.28 升到 13.09 核，整个 5–50 秒从 12.93 降到 12.62 核。关闭提前馈送仍发生 UI 长帧，两轮最后一个 UI 样本累计最大帧分别为 768.25 和 444.67 ms，同时已有 16,762 / 17,710 次直接图形和 3,567 / 3,803 次 Compute。当前一次各组的结果表明开关改变工作展开时机，未切除主要启动缓存加载，也未量出实际 CacheLoad 线程承担的 CPU 核时。 [进程 CPU 开启预取](../../../vicebox/runner/build/p0-startup-prefetch-on/startup-host-cpu.jsonl) · [进程 CPU 关闭预取](../../../vicebox/runner/build/p0-startup-prefetch-off/startup-host-cpu.jsonl)
+
+`6613576` 在 PSO 工作线程入口按调度角色标记线程。Windows 对同一线程 ID 与创建时刻取累计 user/kernel 时间差，游戏进程 CPU 单独作分母。在 `p0-srv-fixed` 游戏进程的 5.482–39.447 秒，进程为 465.31 核秒，Cache Load 工作为 227.05 核秒，分别折算为平均 13.70 和 6.68 个逻辑核。该阶段 Cache Load 占进程 CPU 的 48.8%。Cache Load 角色在该线程内执行调度准备和原生 Pipeline Library 加载，驱动自行创建的后台线程未包含到这个角色。 [实际线程角色与时间](../../../vicebox/runner/build/p0-srv-fixed/startup-pso-cpu.jsonl) · [工作线程入口](../../d3d12_xs/translated/translated_pso_scheduler.cpp#L1479)
+
+### 12-06 稳定 SRV 记录的 480 秒实机回归
+
+`6613576` 运行 480.016 秒并按时退出。配置为同 Shader Pack、PSO 种子及 13 个存档，XSS 720p、FSR Off，开启地形状态、描述符分配跟踪和启动线程采样。录制、Close、崩溃和设备移除均为零。原始视图解码 1,433,423 次，超过上轮采到 SRV 代次失配时约 1,323,412 次。非 OOM 解析失败为零。仍有 202,759 次描述符槽分配 OOM，Graphics / Compute / Indirect Skip 为 39,731 / 28,860 / 155,874。255 个 3D 帧间隔中位 / P95 / 最长为 924.93 / 3,928.93 / 18,219.51 ms，其中扩展交互阶段 286.95 秒，记录了暂停后恢复，无独立场景切换验收。 [实机报告](../../../vicebox/runner/build/p0-srv-fixed/playtest_report.json) · [配置](../../../vicebox/runner/build/p0-srv-fixed/acceptance-inputs.json)
+
+池轨迹 3,544,855 条，原算法逐条回放槽位一致。1,566,839 次分配成功，1,561,742 次释放，峰值 130,568 / 131,072 槽，416,274 次尝试因碎片化失败，含重试。原生图形 / Compute 为 202,222 / 861,925，图形 / Compute 间接块为 651,800 / 213,130。最早抽样仍有 5,852 个空槽，请求 164 个连续槽时最大连续区间只有 158。 [完整回放](../../../vicebox/runner/build/p0-srv-fixed/descriptor-pool-replay.json) · [分配首错](../../../vicebox/runner/build/p0-srv-fixed/telemetry.txt.descriptors.txt)
+
+第 104 帧抓到原生地形绘制的 viewport `(0,0,1280,720)`、scissor `[265,913) × [0,694)`、StencilRef `0x83`，说明这条绘制覆盖范围不含旧右前景区域。该帧仍处于淡入画面，后来第 141 帧附近的窗口截图与旧墙框机位一致，墙地缺口仍可见。该实机附件只覆盖第 104 帧，不能用一个地形调用确定第 141 帧或旧第 118 帧的缺失实例。精确 DXIL 已离线验证可记录真实顶点、索引、裁剪值和输入槽原值，原生 PSO 尚未将该诊断接入实机。 [原生状态](../../../vicebox/runner/build/p0-srv-fixed/capture/capture_f0104.txt) · [对应墙框机位](../../../vicebox/runner/build/p0-srv-fixed/shot3d_0054.png) · [诊断 DXIL 验证与接入](../../../vicebox/cache/wall-floor-1206-004154/terrain-producer-f118/terrain-gpu-capture-integration.md)
+
+游戏进程 Private Commit 峰值 20,947.0 MiB，工作集生命周期峰值 19,042.9 MiB。DXGI Local 峰值与同条预算为 8,400.5 / 6,538.4 MiB。约 359 秒 NVIDIA 适配器读数为物理显存 7,821 / 8,188 MiB，进程 DXGI 计数 8,344.3 / 6,367.1 MiB。三次进程元数据扫描各约半秒，后续如做性能对照需排除附近窗口。进程提交包含私有区域，映射区域的累计虚拟范围可能反复映射同一物理页，两者不可合计。 [适配器采样](../../../vicebox/runner/build/p0-srv-fixed/adapter-memory-samples.jsonl) · [虚拟内存分区](../../../vicebox/runner/build/p0-srv-fixed/process-virtual-map.jsonl)
+
 ## 旧报告整理
+
+- 两份启动 A/B 的 PSO 副本与保留种子逐文件 SHA-256 一致，共移除 1,042,257,716 字节。两轮的输入哈希、时序和缓存验证日志均已保存。 [逐文件核对](../../cache/p0-scene-20261206/startup-duplicate-libraries.json)
+
+- 本轮核对 SHA-256 后清理 A 轮由种子复制的 PSO 库，以及两份与保留映像一致的运行临时文件，合计 761,492,378 字节。种子位于 `uma-tiled-compute-183842/pso`，临时映像的保留副本位于该轮的 `mapped_root`。B、C 已新增 PSO 的库仍保留。
 
 - 分段诊断完成后已撤除临时探针，并重建常规 D3D12 DLL。D3D12 全量测试和 GDKX ABI 校验通过。对应诊断 DLL 和逐份通过 SHA-256 比对的 PSO 库、2,197 项 Graphics 回放及迁移标记共 528,510,797 字节移入回收站。保留前一轮的原件和本轮的逐项预热结果、分段、求解及实机报告。 [常规构建](../../cache/physical-layout-verify-20261206-093226/clean-d3d12-build-and-tests.log) · [ABI 校验](../../cache/physical-layout-verify-20261206-093226/d3d12-sdk-abi.log) · [本轮预热结果](../../../vicebox/cache/wall-floor-1206-004154/audit-alias-layout-20261206-093226/graphics-batch-results.json)
 
