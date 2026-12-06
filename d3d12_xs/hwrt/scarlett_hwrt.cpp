@@ -5,6 +5,7 @@
 #include "../memory/scarlett_resource_pool_core.h"
 #include "../translated/translated_runtime_helpers.h"
 #include "../uma_upload/uma_upload_memory.h"
+#include "../../common/pc_compat_config.h"
 #include "../../common/runtime_context.h"
 
 #include <algorithm>
@@ -18,6 +19,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
@@ -51,6 +53,110 @@ constexpr uint32_t kMaxSanitizeDispatchElements = 65535u * 64u;
 constexpr uint64_t kMinLeaseBytes = 64ull * 1024ull;
 constexpr uint64_t kMaxLeaseSpareBytes = 128ull * 1024ull * 1024ull;
 constexpr uint64_t kRetireHoldFrames = 4ull;
+
+enum class HwRtBackingKind { Blas, Tlas, Scratch, Upload, Count };
+
+struct HwRtBackingCounters {
+    std::atomic<uint64_t> allocatedCount{0ull};
+    std::atomic<uint64_t> releasedCount{0ull};
+    std::atomic<uint64_t> allocatedBytes{0ull};
+    std::atomic<uint64_t> releasedBytes{0ull};
+
+    HwRtBackingTotals Snapshot() const noexcept
+    {
+        // Read retirements first so allocations concurrent with this sample
+        // cannot make an already retired allocation look unaccounted for.
+        const uint64_t retiredBytes = releasedBytes.load(std::memory_order_acquire);
+        const uint64_t retiredCount = releasedCount.load(std::memory_order_acquire);
+        const uint64_t createdBytes = allocatedBytes.load(std::memory_order_relaxed);
+        const uint64_t createdCount = allocatedCount.load(std::memory_order_relaxed);
+        return {createdCount - retiredCount, createdBytes - retiredBytes, createdBytes, retiredBytes};
+    }
+};
+
+std::array<HwRtBackingCounters, static_cast<size_t>(HwRtBackingKind::Count)> g_hwrtBackingCounters{};
+std::atomic<uint64_t> g_hwrtMemoryTrackingFailures{0ull};
+std::atomic<uint64_t> g_hwrtPinnedBlasVectorBytes{0ull};
+
+bool HwRtMemoryTelemetryEnabled() noexcept
+{
+    static const bool enabled = pc_compat::ReadEnvBoolFlag(L"PC_COMPAT_D3D12_HWRT_MEMORY_TELEMETRY");
+    return enabled;
+}
+
+HwRtBackingCounters& BackingCounters(HwRtBackingKind kind) noexcept
+{
+    return g_hwrtBackingCounters[static_cast<size_t>(kind)];
+}
+
+// Attach only at fresh committed allocation sites, like the native budget tag.
+// The tag holds no resource reference and does not participate in budgeting.
+class HwRtBackingTelemetryTag final : public IUnknown {
+public:
+    static void Attach(ID3D12Device& device, ID3D12Resource& resource, HwRtBackingKind kind) noexcept
+    {
+        if (!HwRtMemoryTelemetryEnabled()) return;
+
+        const auto desc = resource.GetDesc();
+        const uint64_t bytes = device.GetResourceAllocationInfo(1u, 1u, &desc).SizeInBytes;
+        if (bytes == 0ull || bytes == UINT64_MAX) {
+            g_hwrtMemoryTrackingFailures.fetch_add(1ull, std::memory_order_relaxed);
+            return;
+        }
+
+        constexpr GUID key{0x0eb4b305u, 0xb98au, 0x4500u,
+            {0x94u, 0x85u, 0x73u, 0x98u, 0xe1u, 0xafu, 0x4bu, 0x98u}};
+        auto& counters = BackingCounters(kind);
+        ComPtr<HwRtBackingTelemetryTag> tag;
+        tag.Attach(new (std::nothrow) HwRtBackingTelemetryTag(counters, bytes));
+        if (!tag || FAILED(resource.SetPrivateDataInterface(key, tag.Get()))) {
+            g_hwrtMemoryTrackingFailures.fetch_add(1ull, std::memory_order_relaxed);
+            return;
+        }
+
+        counters.allocatedBytes.fetch_add(bytes, std::memory_order_relaxed);
+        counters.allocatedCount.fetch_add(1ull, std::memory_order_relaxed);
+        tag->attached_ = true;
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) noexcept override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (!IsEqualIID(iid, __uuidof(IUnknown))) return E_NOINTERFACE;
+        *out = static_cast<IUnknown*>(this);
+        AddRef();
+        return S_OK;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() noexcept override
+    {
+        return refs_.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    }
+
+    ULONG STDMETHODCALLTYPE Release() noexcept override
+    {
+        const ULONG remaining = refs_.fetch_sub(1u, std::memory_order_acq_rel) - 1u;
+        if (remaining == 0u) delete this;
+        return remaining;
+    }
+
+private:
+    HwRtBackingTelemetryTag(HwRtBackingCounters& counters, uint64_t bytes) noexcept
+        : counters_(counters), bytes_(bytes) {}
+
+    ~HwRtBackingTelemetryTag() noexcept
+    {
+        if (!attached_) return;
+        counters_.releasedBytes.fetch_add(bytes_, std::memory_order_release);
+        counters_.releasedCount.fetch_add(1ull, std::memory_order_release);
+    }
+
+    HwRtBackingCounters& counters_;
+    uint64_t bytes_;
+    std::atomic<ULONG> refs_{1u};
+    bool attached_ = false;
+};
 
 // ---------------------------------------------------------------------------
 // Internal HLSL Compute Shaders (Stages 1, 2, 3) - zero static D3DCompile
@@ -763,6 +869,10 @@ public:
                 IID_PPV_ARGS(created.GetAddressOf())))) {
             return {};
         }
+        if (created) {
+            const auto kind = heapType_ == D3D12_HEAP_TYPE_UPLOAD ? HwRtBackingKind::Upload : HwRtBackingKind::Scratch;
+            HwRtBackingTelemetryTag::Attach(*device, *created.Get(), kind);
+        }
         return created;
     }
 
@@ -857,6 +967,25 @@ struct HostAsEntry {
     uint64_t lastTouchedFrame = 0ull;
     // Keeps every BLAS referenced in a TLAS remap table alive for the lifetime of the TLAS.
     std::vector<ComPtr<ID3D12Resource>> pinnedBlases;
+    uint64_t pinnedVectorBytes = 0ull;
+
+    void SetPinnedBlases(std::vector<ComPtr<ID3D12Resource>> pins) noexcept
+    {
+        // Count storage on its owner, even when multiple title VAs refer to the same entry.
+        pinnedBlases = std::move(pins);
+        if (HwRtMemoryTelemetryEnabled()) {
+            g_hwrtPinnedBlasVectorBytes.fetch_sub(pinnedVectorBytes, std::memory_order_relaxed);
+            pinnedVectorBytes = pinnedBlases.capacity() * sizeof(ComPtr<ID3D12Resource>);
+            g_hwrtPinnedBlasVectorBytes.fetch_add(pinnedVectorBytes, std::memory_order_relaxed);
+        }
+    }
+
+    ~HostAsEntry() noexcept
+    {
+        if (pinnedVectorBytes != 0ull) {
+            g_hwrtPinnedBlasVectorBytes.fetch_sub(pinnedVectorBytes, std::memory_order_relaxed);
+        }
+    }
 };
 
 struct RetiredAsRecord {
@@ -992,6 +1121,23 @@ public:
         snap.blasFixupRollbacks = blasFixupRollbackCount_.load(std::memory_order_relaxed);
         snap.tlasRemapTableDrops = tlasRemapTableDropCount_.load(std::memory_order_relaxed);
         snap.deferredBlasPending = deferredBlasPendingCount_.load(std::memory_order_relaxed);
+        if (HwRtMemoryTelemetryEnabled()) {
+            auto& memory = snap.memory;
+            memory.enabled = true;
+            memory.trackingFailures = g_hwrtMemoryTrackingFailures.load(std::memory_order_relaxed);
+            memory.blas = BackingCounters(HwRtBackingKind::Blas).Snapshot();
+            memory.tlas = BackingCounters(HwRtBackingKind::Tlas).Snapshot();
+            memory.scratch = BackingCounters(HwRtBackingKind::Scratch).Snapshot();
+            memory.upload = BackingCounters(HwRtBackingKind::Upload).Snapshot();
+            memory.pinnedBlasVectorBytes = g_hwrtPinnedBlasVectorBytes.load(std::memory_order_relaxed);
+            // Publication need not wait while the manager updates its ownership index.
+            std::shared_lock owners(asMutex_, std::try_to_lock);
+            if (owners.owns_lock()) {
+                memory.ownersSampled = true;
+                memory.activeAsEntries = asMap_.size();
+                memory.retiredAsEntries = retiredAs_.size();
+            }
+        }
         return snap;
     }
 
@@ -1296,7 +1442,8 @@ public:
             : D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE;
 
         ComPtr<ID3D12Resource> dstRes;
-        if (FAILED(CreateAsBuffer(dev.Get(), srcEntry->sizeBytes, dstRes)) || !dstRes) {
+        const auto kind = srcEntry->isTlas ? HwRtBackingKind::Tlas : HwRtBackingKind::Blas;
+        if (FAILED(CreateAsBuffer(dev.Get(), srcEntry->sizeBytes, kind, dstRes)) || !dstRes) {
             // Fallback: share immutable read-only AS safely if allocation fails.
             std::unique_lock<std::shared_mutex> lock(asMutex_);
             StoreAsLocked(destVa, srcEntry);
@@ -1321,7 +1468,7 @@ public:
         dstEntry->geomCount = srcEntry->geomCount;
         dstEntry->instanceCount = srcEntry->instanceCount;
         dstEntry->lastTouchedFrame = currentFrame_.load(std::memory_order_relaxed);
-        dstEntry->pinnedBlases = srcEntry->pinnedBlases;
+        dstEntry->SetPinnedBlases(srcEntry->pinnedBlases);
 
         std::unique_lock<std::shared_mutex> lock(asMutex_);
         StoreAsLocked(destVa, std::move(dstEntry));
@@ -1473,7 +1620,7 @@ private:
     }
 
     static HRESULT CreateAsBuffer(
-        ID3D12Device* device, uint64_t sizeBytes, ComPtr<ID3D12Resource>& out) noexcept
+        ID3D12Device* device, uint64_t sizeBytes, HwRtBackingKind kind, ComPtr<ID3D12Resource>& out) noexcept
     {
         D3D12_HEAP_PROPERTIES heap{};
         heap.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -1490,10 +1637,12 @@ private:
         desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 
-        return device->CreateCommittedResource(
+        const HRESULT hr = device->CreateCommittedResource(
             &heap, D3D12_HEAP_FLAG_NONE, &desc,
             D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
             nullptr, IID_PPV_ARGS(out.ReleaseAndGetAddressOf()));
+        if (SUCCEEDED(hr) && out) HwRtBackingTelemetryTag::Attach(*device, *out.Get(), kind);
+        return hr;
     }
 
     void StoreAsLocked(uint64_t consoleVa, std::shared_ptr<HostAsEntry> entry) noexcept
@@ -1649,7 +1798,7 @@ private:
         device5_->GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &prebuild);
 
         ComPtr<ID3D12Resource> tlasBuf;
-        if (FAILED(CreateAsBuffer(device_.Get(), prebuild.ResultDataMaxSizeInBytes, tlasBuf)) || !tlasBuf) {
+        if (FAILED(CreateAsBuffer(device_.Get(), prebuild.ResultDataMaxSizeInBytes, HwRtBackingKind::Tlas, tlasBuf)) || !tlasBuf) {
             return false;
         }
         ComPtr<ID3D12Resource> scratchBuf;
@@ -1657,6 +1806,7 @@ private:
                 device_.Get(), AlignUp256(prebuild.ScratchDataSizeInBytes), true, scratchBuf)) || !scratchBuf) {
             return false;
         }
+        HwRtBackingTelemetryTag::Attach(*device_.Get(), *scratchBuf.Get(), HwRtBackingKind::Scratch);
 
         D3D12_COMMAND_QUEUE_DESC qDesc{};
         qDesc.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
@@ -2493,7 +2643,7 @@ private:
             destEntry = srcEntry;
         } else {
             ComPtr<ID3D12Resource> destRes;
-            if (FAILED(CreateAsBuffer(device, prebuild.ResultDataMaxSizeInBytes, destRes)) || !destRes) {
+            if (FAILED(CreateAsBuffer(device, prebuild.ResultDataMaxSizeInBytes, HwRtBackingKind::Blas, destRes)) || !destRes) {
                 for (ID3D12Resource* res : sanitizedUavToRead) {
                     const D3D12_RESOURCE_BARRIER b = translated_detail::MakeTransitionBarrier(
                         res, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
@@ -2706,7 +2856,8 @@ private:
         ComPtr<ID3D12Resource> scratchBuf = LeaseUavBuffer(
             device, scList, (std::max)(prebuild.ScratchDataSizeInBytes, 256ull), leasedUavBuffers);
         ComPtr<ID3D12Resource> tlasRes;
-        if (!scratchBuf || FAILED(CreateAsBuffer(device, prebuild.ResultDataMaxSizeInBytes, tlasRes)) || !tlasRes) {
+        if (!scratchBuf ||
+            FAILED(CreateAsBuffer(device, prebuild.ResultDataMaxSizeInBytes, HwRtBackingKind::Tlas, tlasRes)) || !tlasRes) {
             if (remappedInstBuf && remappedInstGpuVa != 0ull) {
                 const D3D12_RESOURCE_BARRIER restore = translated_detail::MakeTransitionBarrier(
                     remappedInstBuf.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
@@ -2750,7 +2901,7 @@ private:
         entry->allowUpdate = (inputs.Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE) != 0;
         entry->instanceCount = inputs.NumDescs;
         entry->lastTouchedFrame = currentFrame_.load(std::memory_order_relaxed);
-        entry->pinnedBlases = std::move(pinnedBlases);
+        entry->SetPinnedBlases(std::move(pinnedBlases));
 
         {
             std::unique_lock<std::shared_mutex> lock(asMutex_);
@@ -2798,7 +2949,7 @@ private:
     BufferLeasePool uavLeasePool_;
     BufferLeasePool uploadLeasePool_;
 
-    std::shared_mutex asMutex_;
+    mutable std::shared_mutex asMutex_;
     std::unordered_map<uint64_t, std::shared_ptr<HostAsEntry>> asMap_;
     std::deque<RetiredAsRecord> retiredAs_;
 

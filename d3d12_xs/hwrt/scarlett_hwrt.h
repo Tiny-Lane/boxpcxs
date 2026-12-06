@@ -105,6 +105,27 @@ struct BoxPcXsHwRtApiV1 {
 
 inline constexpr uint32_t kBoxPcXsHwRtApiVersion = 1u;
 
+struct HwRtBackingTotals {
+    uint64_t liveCount = 0ull;
+    uint64_t liveBytes = 0ull;
+    uint64_t allocatedBytes = 0ull;
+    uint64_t releasedBytes = 0ull;
+};
+
+// Native allocation sizes, independent of segment residency and VRAM budgets.
+struct HwRtMemorySnapshot {
+    bool enabled = false;
+    bool ownersSampled = false;
+    uint64_t trackingFailures = 0ull;
+    HwRtBackingTotals blas;
+    HwRtBackingTotals tlas;
+    HwRtBackingTotals scratch;
+    HwRtBackingTotals upload;
+    uint64_t activeAsEntries = 0ull;
+    uint64_t retiredAsEntries = 0ull;
+    uint64_t pinnedBlasVectorBytes = 0ull;
+};
+
 struct HwRtTelemetrySnapshot {
     bool active = false;
     bool initOk = false;
@@ -123,6 +144,7 @@ struct HwRtTelemetrySnapshot {
     uint64_t blasFixupRollbacks = 0ull;
     uint64_t tlasRemapTableDrops = 0ull;
     uint64_t deferredBlasPending = 0ull;
+    HwRtMemorySnapshot memory;
 };
 
 // Runtime feature gates & device capability queries.

@@ -910,6 +910,27 @@ private:
                     ull(hwrt.blasGeomsBuilt), ull(hwrt.blasGeomsSkipped), ull(hwrt.blasEmptySkipped),
                     ull(hwrt.blasFixupRollbacks), ull(hwrt.tlasRemapTableDrops),
                     ull(hwrt.deferredBlasPending)));
+                const auto& memory = hwrt.memory;
+                if (memory.enabled) {
+                    appendFmt(std::snprintf(
+                        line, sizeof(line),
+                        "[pc_compat][hwrt_memory] trackingFailures=%llu ownersSampled=%u "
+                        "activeAsEntries=%llu retiredAsEntries=%llu pinnedBlasVectorBytes=%llu "
+                        "blas(liveCount=%llu liveBytes=%llu allocatedBytes=%llu releasedBytes=%llu) "
+                        "tlas(liveCount=%llu liveBytes=%llu allocatedBytes=%llu releasedBytes=%llu) "
+                        "scratch(liveCount=%llu liveBytes=%llu allocatedBytes=%llu releasedBytes=%llu) "
+                        "upload(liveCount=%llu liveBytes=%llu allocatedBytes=%llu releasedBytes=%llu)\n",
+                        ull(memory.trackingFailures), memory.ownersSampled ? 1u : 0u,
+                        ull(memory.activeAsEntries), ull(memory.retiredAsEntries), ull(memory.pinnedBlasVectorBytes),
+                        ull(memory.blas.liveCount), ull(memory.blas.liveBytes),
+                        ull(memory.blas.allocatedBytes), ull(memory.blas.releasedBytes),
+                        ull(memory.tlas.liveCount), ull(memory.tlas.liveBytes),
+                        ull(memory.tlas.allocatedBytes), ull(memory.tlas.releasedBytes),
+                        ull(memory.scratch.liveCount), ull(memory.scratch.liveBytes),
+                        ull(memory.scratch.allocatedBytes), ull(memory.scratch.releasedBytes),
+                        ull(memory.upload.liveCount), ull(memory.upload.liveBytes),
+                        ull(memory.upload.allocatedBytes), ull(memory.upload.releasedBytes)));
+                }
             }
             {
                 char queryPredLine[512]{};
