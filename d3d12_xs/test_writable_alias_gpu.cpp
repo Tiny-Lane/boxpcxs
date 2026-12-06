@@ -364,6 +364,88 @@ bool CheckReadback(ID3D12Resource& readback, std::span<const std::byte> expected
     return true;
 }
 
+bool RunSkinningLayoutOracle(ID3D12Device& device, bool writerFirst)
+{
+    // Recreate the four windows from the failed skinning dispatch. The 8 MiB
+    // peer has three PFN spans and the middle peer stops inside its last page.
+    struct Window {
+        UINT64 origin;
+        UINT64 bytes;
+    };
+    constexpr std::array windows{
+        Window{0x000000ull, 0x800000ull}, Window{0x750000ull, 0xC00000ull},
+        Window{0x800000ull, 0x5A42D2ull}, Window{0xDB0000ull, 0x400000ull},
+    };
+    constexpr UINT64 backingBytes = windows[kBridge].origin + windows[kBridge].bytes;
+    std::vector<size_t> pages(backingBytes / kPage);
+    for (size_t i = 0u; i < pages.size(); ++i) {
+        pages[i] = i + (i >= 9u ? 3u : 0u) + (i >= 0x75u ? 5u : 0u);
+    }
+
+    PhysicalFixture physical;
+    CHECK(physical.Load() && physical.AllocatePages(pages.back() + 1u));
+    FamilyFixture fixture{device, physical};
+    std::vector<std::byte> expected(backingBytes);
+    for (size_t page = 0u; page < pages.size(); ++page) {
+        std::fill_n(expected.data() + page * kPage, kPage, static_cast<std::byte>(page & 255u));
+    }
+    auto order = std::array{kLeft, kBridge, kRight, kJoin};
+    if (writerFirst) std::swap(order[0], order[1]);
+    for (size_t index : order) {
+        const auto& [origin, bytes] = windows[index];
+        const auto mapping = std::span(pages).subspan(origin / kPage, (bytes + kPage - 1ull) / kPage);
+        CHECK(physical.OpenWindow(index, mapping));
+        std::memcpy(physical.Data(index), expected.data() + origin, static_cast<size_t>(bytes));
+        const auto desc = BufferDesc(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        CHECK(SUCCEEDED(ScarlettDevice::CreateUmaResource(&fixture.titleDevice, physical.Data(index), &desc,
+            IID_PPV_ARGS(fixture.views[index].GetAddressOf()), "0x428")));
+        CHECK(!ScarlettResource::UnwrapIfMaterialized(fixture.views[index].Get()));
+    }
+    auto* const backing = ScarlettResource::Unwrap(fixture.views[order.front()].Get());
+    CHECK(backing && backing->GetDesc().Width == backingBytes);
+    const std::array layouts{GetWritableBufferBackingLayout(*backing)};
+    CHECK(layouts.front());
+    for (size_t index : order) {
+        const auto* proxy = ScarlettResource::TryFromResource(fixture.views[index].Get());
+        CHECK(proxy);
+        const auto binding = proxy->SnapshotNativeBufferBinding();
+        CHECK(binding.native.Get() == backing && binding.origin == windows[index].origin &&
+              binding.logicalBytes == windows[index].bytes);
+    }
+
+    const auto marker = std::as_bytes(std::span(kGpuMarker));
+    ComPtr<ID3D12Resource> upload;
+    Queue producer, consumer;
+    Recording write;
+    CHECK(MakeUpload(device, marker, upload) && producer.Initialize(device, D3D12_COMMAND_LIST_TYPE_DIRECT) &&
+          consumer.Initialize(device, D3D12_COMMAND_LIST_TYPE_COPY) && write.Open(fixture, D3D12_COMMAND_LIST_TYPE_DIRECT));
+    for (UINT64 offset : {0x120ull, 0xB0120ull, 0x660120ull}) {
+        write.Copy(fixture.views[kBridge].Get(), offset, upload.Get(), 0ull, marker.size());
+        std::memcpy(expected.data() + windows[kBridge].origin + offset, marker.data(), marker.size());
+    }
+    UINT64 fence = 0ull;
+    CHECK(write.Close() && SUCCEEDED(write.Submit(producer, layouts, fence)) && consumer.WaitOn(producer, fence));
+
+    std::array<ComPtr<ID3D12Resource>, windows.size()> readbacks;
+    Recording read;
+    CHECK(read.Open(fixture, D3D12_COMMAND_LIST_TYPE_COPY));
+    for (size_t index : order) {
+        const UINT64 bytes = windows[index].bytes;
+        CHECK(SUCCEEDED(CreateBuffer(device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
+            BufferDesc(bytes), readbacks[index])));
+        read.Copy(readbacks[index].Get(), 0ull, fixture.views[index].Get(), 0ull, bytes);
+    }
+    CHECK(read.Close() && SUCCEEDED(read.Submit(consumer, layouts, fence)) && fence &&
+          SUCCEEDED(consumer.submission->Wait(fence)));
+    for (size_t index : order) {
+        const auto& [origin, bytes] = windows[index];
+        CHECK(CheckReadback(*readbacks[index].Get(), std::span(expected).subspan(origin, bytes)));
+    }
+    std::printf("PASS: skinning layout shares one backing and reads all four windows (%s first)\n",
+        writerFirst ? "writer" : "peer");
+    return true;
+}
+
 bool WriteGpuMarker(FamilyFixture& fixture, Queue& producer, UINT64& fence)
 {
     const auto data = std::as_bytes(std::span(kGpuMarker));
@@ -1948,6 +2030,7 @@ bool RunMigrationAdmissionOracle(FamilyFixture& fixture)
 int main(int argc, char** argv)
 try {
     const bool lateJoin = argc == 2 && std::strcmp(argv[1], "--join") == 0;
+    const bool skinningLayout = argc == 2 && std::strcmp(argv[1], "--skinning-layout") == 0;
     const bool joinedShader = argc == 2 && std::strcmp(argv[1], "--join-shader") == 0;
     const bool expand = argc == 2 && std::strcmp(argv[1], "--expand") == 0;
     const bool reserve = argc == 2 && std::strcmp(argv[1], "--reserve") == 0;
@@ -1961,15 +2044,19 @@ try {
     const bool directHeap = argc == 3 && std::strcmp(argv[1], "--direct-heap") == 0;
     const bool standaloneHeap = argc == 3 && std::strcmp(argv[1], "--standalone-heap") == 0;
     const bool requireDependencies = argc == 2 && std::strcmp(argv[1], "--require") == 0;
-    if (argc != 1 && !lateJoin && !joinedShader && !expand && !reserve && !indirect && !query && !titleQueue && !wholeCopy && !stagedCopy && !predicatedCopy && !busy && !directHeap &&
+    if (argc != 1 && !lateJoin && !skinningLayout && !joinedShader && !expand && !reserve && !indirect && !query && !titleQueue && !wholeCopy && !stagedCopy && !predicatedCopy && !busy && !directHeap &&
         !standaloneHeap && !requireDependencies) {
-        std::fputs("usage: d3d12_xs_writable_alias_gpu_test.exe [--require|--join|--join-shader|--expand|--reserve|--indirect|--query|--queue|--whole-copy|--staged-copy|--predicated-copy|--busy-admission|--direct-heap <dxcompiler.dll>|--standalone-heap <dxcompiler.dll>]\n", stderr);
+        std::fputs("usage: d3d12_xs_writable_alias_gpu_test.exe [--require|--join|--skinning-layout|--join-shader|--expand|--reserve|--indirect|--query|--queue|--whole-copy|--staged-copy|--predicated-copy|--busy-admission|--direct-heap <dxcompiler.dll>|--standalone-heap <dxcompiler.dll>]\n", stderr);
         return 2;
     }
-    const bool strict = lateJoin || joinedShader || expand || reserve || indirect || query || titleQueue || wholeCopy || stagedCopy || predicatedCopy || busy || directHeap ||
+    const bool strict = lateJoin || skinningLayout || joinedShader || expand || reserve || indirect || query || titleQueue || wholeCopy || stagedCopy || predicatedCopy || busy || directHeap ||
         standaloneHeap || requireDependencies;
-    PhysicalFixture physical;
     ComPtr<ID3D12Device> device;
+    if (skinningLayout) {
+        return CreateNativeDevice(device) && RunSkinningLayoutOracle(*device.Get(), true) &&
+            RunSkinningLayoutOracle(*device.Get(), false) ? 0 : 1;
+    }
+    PhysicalFixture physical;
     if (!physical.Load() || !CreateNativeDevice(device)) {
         std::puts(strict ? "FAIL: XMem or a native D3D12 device unavailable" :
             "SKIP: XMem or a native D3D12 device unavailable");
