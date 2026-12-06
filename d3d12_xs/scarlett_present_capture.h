@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdarg>
@@ -45,6 +46,38 @@ inline void WriteCaptureEvent(const wchar_t* directory, UINT frame, const char* 
     va_end(args);
     std::fputc('\n', file);
     std::fclose(file);
+}
+
+struct GbufferProbePoints {
+    struct Point { UINT x = 0u; UINT y = 0u; };
+    std::array<Point, 4u> points{};
+    UINT count = 0u;
+};
+
+inline const GbufferProbePoints& ReadGbufferProbePoints() noexcept
+{
+    static const GbufferProbePoints configured = []() noexcept -> GbufferProbePoints {
+        char text[128]{};
+        const DWORD length = GetEnvironmentVariableA(
+            "PC_COMPAT_D3D12_CAPTURE_GBUFFER_POINTS", text, static_cast<DWORD>(sizeof(text)));
+        if (!length || length >= sizeof(text)) return {};
+        GbufferProbePoints result{};
+        const char* cursor = text;
+        const char* const end = text + length;
+        while (cursor != end && result.count < result.points.size()) {
+            auto& point = result.points[result.count];
+            const auto x = std::from_chars(cursor, end, point.x);
+            if (x.ec != std::errc{} || x.ptr == end || *x.ptr != ',') return {};
+            const auto y = std::from_chars(x.ptr + 1, end, point.y);
+            if (y.ec != std::errc{}) return {};
+            ++result.count;
+            if (y.ptr == end) return result;
+            if (*y.ptr != ';') return {};
+            cursor = y.ptr + 1;
+        }
+        return {};
+    }();
+    return configured;
 }
 
 inline bool WriteTopDownBmp24(
@@ -439,6 +472,7 @@ struct ScarlettGbufferCapture final {
         DXGI_FORMAT resFmt = DXGI_FORMAT_UNKNOWN;
         DXGI_FORMAT viewFmt = DXGI_FORMAT_UNKNOWN;
         UINT64 bytes = 0ull;
+        UINT rawPixelBytes = 0u;
         const char* tag = "";
         bool isDepth = false;
         bool valid = false;
@@ -523,6 +557,34 @@ struct ScarlettGbufferCapture final {
             }
         }
 
+        void SaveTargetProbePoints(const Target& target, const uint8_t* mapped) const noexcept {
+            const auto& configured = present_capture_detail::ReadGbufferProbePoints();
+            const auto& fp = target.fp.Footprint;
+            for (UINT i = 0u; i < configured.count; ++i) {
+                const auto point = configured.points[i];
+                const UINT64 offset = target.fp.Offset + UINT64{point.y} * fp.RowPitch +
+                    UINT64{point.x} * target.rawPixelBytes;
+                if (!target.rawPixelBytes || point.x >= fp.Width || point.y >= fp.Height ||
+                    offset >= target.bytes || target.rawPixelBytes > target.bytes - offset) {
+                    present_capture_detail::WriteCaptureEvent(OutputDir(), frame.scene,
+                        "gbuffer-point present=%llu snap=%u target=%s xy=%u,%u size=%ux%u unavailable",
+                        frame.present, snapIndex, target.tag, point.x, point.y, fp.Width, fp.Height);
+                    continue;
+                }
+                // Read the original plane-0 texel from the existing retired copy.
+                // The BMP resizes and converts the values for display.
+                UINT64 raw = 0ull;
+                std::memcpy(&raw, mapped + offset, target.rawPixelBytes);
+                present_capture_detail::WriteCaptureEvent(OutputDir(), frame.scene,
+                    "gbuffer-point present=%llu snap=%u target=%s xy=%u,%u size=%ux%u "
+                    "resourceFmt=%u footprintFmt=%u viewFmt=%u bytes=%u rawLE=0x%0*llX",
+                    frame.present, snapIndex, target.tag, point.x, point.y, fp.Width, fp.Height,
+                    static_cast<UINT>(target.resFmt), static_cast<UINT>(fp.Format),
+                    static_cast<UINT>(target.viewFmt), target.rawPixelBytes,
+                    static_cast<int>(target.rawPixelBytes * 2u), raw);
+            }
+        }
+
         void SaveTarget(Target& t) noexcept {
             const UINT w = t.fp.Footprint.Width;
             const UINT h = t.fp.Footprint.Height;
@@ -544,6 +606,7 @@ struct ScarlettGbufferCapture final {
                     frame.present, snapIndex, t.tag, static_cast<DWORD>(mapHr));
                 return;
             }
+            SaveTargetProbePoints(t, static_cast<const uint8_t*>(mapped));
             const auto* base = static_cast<const uint8_t*>(mapped) + t.fp.Offset;
             const UINT ow = (std::min)(w, ScarlettPresentCapture::MaxOutputWidth());
             const UINT oh = (std::max)(1u, static_cast<UINT>((UINT64{h} * ow) / w));
@@ -775,7 +838,9 @@ struct ScarlettGbufferCapture final {
         }
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
         UINT64 req = 0ull;
-        dev->GetCopyableFootprints(&d, 0u, 1u, 0ull, &fp, nullptr, nullptr, &req);
+        UINT rows = 0u;
+        UINT64 rowBytes = 0ull;
+        dev->GetCopyableFootprints(&d, 0u, 1u, 0ull, &fp, &rows, &rowBytes, &req);
         if (!req || req > 128ull * 1024ull * 1024ull) return E_BOUNDS;
         D3D12_HEAP_PROPERTIES heap{};
         heap.Type = D3D12_HEAP_TYPE_READBACK;
@@ -812,6 +877,11 @@ struct ScarlettGbufferCapture final {
         out.resFmt = d.Format;
         out.viewFmt = viewFmt;
         out.bytes = req;
+        // Match an uncompressed per-texel footprint without guessing from the view format.
+        if (fp.Footprint.Width && rows == fp.Footprint.Height && rowBytes <= fp.Footprint.RowPitch &&
+            rowBytes % fp.Footprint.Width == 0u && rowBytes / fp.Footprint.Width <= sizeof(UINT64)) {
+            out.rawPixelBytes = static_cast<UINT>(rowBytes / fp.Footprint.Width);
+        }
         out.tag = tag;
         out.isDepth = isDepth;
         out.valid = true;

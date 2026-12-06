@@ -18,6 +18,7 @@ INDIRECT_MESH_PROBE, INDIRECT_MESH_SAMPLE = 69, 70
 CAPTURE_PIXEL_BINDING = 71
 CAPTURE_HIZ_BINDING = 72
 CAPTURE_CULL_WRITE_SCOPE = 75
+MESH_INPUT_USER_DATA, MESH_INPUT_TITLE_DESCRIPTOR = 78, 79
 INDIRECT_MESH_STATISTICS, INDIRECT_MESH_RASTER_STATISTICS = 76, 77
 LIST_BUDGET = 1 << 27
 MAX_RECORD_COST = 1 << 26
@@ -290,6 +291,36 @@ def describe_frame_hiz_bindings(rows, recordings, limit):
               f"{view} token=0x{token:08x}")
 
 
+def mesh_input_bindings(rows, recordings):
+    user_data, descriptors = {}, {}
+    for _, kind, args in rows:
+        if args[:2] not in recordings:
+            continue
+        if kind == MESH_INPUT_USER_DATA:
+            user_data[args[:3]] = (args[3] & MASK32, args[3] >> 32,
+                                   args[4] & MASK32, args[4] >> 32, *args[5:])
+        elif kind == MESH_INPUT_TITLE_DESCRIPTOR:
+            key = (*args[:2], args[2] & MASK32)
+            descriptors.setdefault(key, {})[args[2] >> 32] = args[3:]
+    return user_data, descriptors
+
+
+def describe_frame_mesh_inputs(rows, recordings, limit):
+    user_data, descriptors = mesh_input_bindings(rows, recordings)
+    for key, data in list(user_data.items())[-limit:]:
+        native, generation, op = key
+        d8, d9, d13, d14, table, heap = data
+        print(f"Mesh inputs: list=0x{native:x}/{generation} op={op} "
+              f"CB0[8,9,13,14]=({d8:#010x},{d9:#010x},{d13:#010x},{d14:#010x}) "
+              f"title-table1=0x{table:x} desktop-heap=0x{heap:x}")
+        if d13 & (1 << 28):
+            print(f"  compacted Mesh list: desktop heap slot={d13 & 1023} "
+                  f"first element={(d13 >> 6) & 0x1ffff0} + GroupId.x")
+        for slot, words in sorted(descriptors.get(key, {}).items()):
+            raw = ' '.join(f'{word:016x}' for word in words)
+            print(f"  title table1 slot={slot} token={raw} (title token, native view unverified)")
+
+
 def self_test():
     capacity = 11
     data = bytearray(HEADER.size + capacity * ENTRY.size)
@@ -328,7 +359,15 @@ def self_test():
     ]
     modern, _, _ = analyze(modern_rows, legacy_mesh_events=False)
     assert modern["gpu_mesh_samples"] == modern["gpu_mesh_samples_without_matching_probe"] == 1
-    print("PASS: wrapped ring, incomplete entry, writer association, counted merge exclusion and pending work")
+    mesh_rows = [
+        (1, MESH_INPUT_USER_DATA, (1, 4, 5, (60 << 32) | 32, (9 << 32) | 0x10000480, 0xf0000, 2)),
+        (2, MESH_INPUT_TITLE_DESCRIPTOR, (1, 4, (2 << 32) | 5, 0xa, 0xb, 0xc, 0xd)),
+        (3, MESH_INPUT_TITLE_DESCRIPTOR, (1, 5, (2 << 32) | 5, 0, 0, 0, 0)),
+    ]
+    user_data, descriptors = mesh_input_bindings(mesh_rows, {(1, 4)})
+    assert user_data == {(1, 4, 5): (32, 60, 0x10000480, 9, 0xf0000, 2)}
+    assert descriptors == {(1, 4, 5): {2: (0xa, 0xb, 0xc, 0xd)}}
+    print("PASS: wrapped ring, incomplete entry, writer association, counted merge exclusion, pending work and Mesh inputs")
 
 
 def main():
@@ -360,6 +399,7 @@ def main():
     if args.frame_token is not None:
         recordings = describe_frame(rows, args.frame_token, args.recording, args.limit)
         describe_frame_mesh_samples(rows, args.frame_token, recordings, args.limit)
+        describe_frame_mesh_inputs(rows, recordings, args.limit)
         describe_frame_hiz_bindings(rows, recordings, args.limit)
         consumers = [entry for entry in consumers if entry[1][:2] in recordings]
         pending = [entry for entry in pending if entry[1][:2] in recordings]

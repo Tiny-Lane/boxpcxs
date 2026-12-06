@@ -585,6 +585,11 @@ Targeted coverage in `d3d12_xs_binding_uma_coherency_test.exe` includes `--root-
   `capture_fNNNN.sync.bin`. The archive holds up to one ring of preceding
   events and one ring of subsequent events. The capture sidecar records
   the submitted frame token for `inspect_indirect_trace.py --frame-token`.
+  Set `PC_COMPAT_D3D12_CAPTURE_GBUFFER_POINTS` to up to four native
+  attachment coordinates, such as `808,198;1003,500;277,288`. The sidecar
+  logs each requested plane-0 texel's original bytes as `rawLE` together
+  with its footprint format and size. This uses the existing retired
+  attachment copies. The BMP may be resized and depth is remapped for display.
   `PC_COMPAT_D3D12_INDIRECT_MESH_PROBE=1` adds at most one eligible
   single-record Mesh sample per recording of the target frame. The existing
   retirement readback supplies the original X and converted XYZ. Set
@@ -593,7 +598,15 @@ Targeted coverage in `d3d12_xs_binding_uma_coherency_test.exe` includes `--root-
   program. With `PC_COMPAT_D3D12_INDIRECT_MESH_PROBE_STATS=1`, a supported
   desktop device records pipeline statistics for that one native draw on
   its direct command list. The same retirement readback publishes Mesh,
-  amplification, clipper and pixel counters in events 76–77. Event 75
+  amplification, clipper and pixel counters in events 76–77.
+  For Mesh prefix `5dbc4bd373817984`,
+  `PC_COMPAT_D3D12_INDIRECT_MESH_PROBE_INPUTS=1` also records the bound
+  desktop CB0 words 8, 9, 13 and 14 for eligible commands without indirect
+  root constants. Event 79 samples title table 1 descriptor tokens at slots
+  1, 2 and 5. The offline reader joins them to event 78 and the Mesh statistics
+  by recording generation and operation. Published native SRV and CBV bytes
+  require separate GPU readback.
+  Event 75
   records native UAV view bounds for selected cull and
   instance-packing programs. The reader reports view ranges containing the
   sampled X DWORD, with the recording or queue ordering it can establish.

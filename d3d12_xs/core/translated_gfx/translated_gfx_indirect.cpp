@@ -1,4 +1,5 @@
 #include "translated_gfx_internal.h"
+#include "indirect_mesh_input_capture.h"
 #include "../gpu_pass_profiler.h"
 #include "../binding/compute_pso_demand.h"
 #include "../binding/root_buffer_range.h"
@@ -1584,6 +1585,10 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 /*signatureMutatesState=*/false, statistics.heap ? &statistics : nullptr);
             if (recorded && statistics.heap) {
                 indirectClampScratch->SetMeshStatisticsProbe(statsReadback.Get());
+            }
+            if (recorded && sampleMesh && !preparedSig.hasConstantArgs &&
+                indirect_mesh_input_capture::Requested(plan.primarySha256.data())) {
+                indirect_mesh_input_capture::Record(ctx, recordingGeneration, recentOpTotal - 1u);
             }
             (void)FinishUavShadowPostSyncForDraw(desktop.Get(), descriptors.get(), recorded, resolvers);
             EmitMergedPostDrawBarriers(desktop.Get(), recorded, resolvers, postBarriers.data(), barrierCount);
