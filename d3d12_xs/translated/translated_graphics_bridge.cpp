@@ -3531,10 +3531,9 @@ try
                 bool loadedFromCache, bool) {
                 UINT64 terrainShader = 0ull;
                 if (validateTerrainProbe && SUCCEEDED(hr) && pso) {
-                    if (target->prepared.plan) {
-                        terrainShader = terrain_mesh_gpu_capture::ShaderPrefix(
-                            target->prepared.plan->primarySha256.data());
-                    }
+                    // The host warm replay owns the validated GPR identity even
+                    // when it does not publish a demand-side materialized plan.
+                    terrainShader = terrain_mesh_gpu_capture::ShaderPrefix(target->record.primary.data());
                     ComPtr<ID3D12PipelineState> sibling;
                     hr = CreateTerrainProbePipeline(
                         deviceKeep.Get(), target->prepared, pack.PackFingerprint(), terrainShader, sibling);
