@@ -752,6 +752,100 @@ bool RunWholeBufferCopyOracle(FamilyFixture& fixture, bool cpuStaged)
     return true;
 }
 
+bool RunPredicatedBufferCopyOracle(FamilyFixture& fixture)
+{
+    using namespace cmdlist_core_detail;
+    constexpr auto type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    constexpr auto op = D3D12_PREDICATION_OP_EQUAL_ZERO;
+    constexpr UINT64 offset = 0x190u;
+    constexpr size_t bytes = sizeof(kGpuMarker);
+    constexpr std::byte initial{0xA7}, cpuCanary{0xDA};
+    const auto stagedPayload = std::as_bytes(std::span(kGpuMarker));
+    std::array<std::byte, bytes> nativePayload{};
+    std::ranges::fill(nativePayload, std::byte{0xE5});
+    CHECK(EnableAsyncInitialUploads(fixture) && fixture.physical.AllocatePages() &&
+          fixture.physical.OpenWindow(kSink) && fixture.physical.OpenWindow(kJoin));
+    auto* const sinkBytes = fixture.physical.Data(kSink);
+    auto* const cpuBytes = fixture.physical.Data(kJoin);
+    std::fill_n(sinkBytes, kPage, initial);
+    std::memcpy(cpuBytes, stagedPayload.data(), bytes);
+    CHECK(fixture.CreateDeferred(kSink));
+    auto* const sink = fixture.views[kSink].Get();
+    CHECK(ScarlettResource::Unwrap(sink));
+    constexpr auto heap = Heap(D3D12_HEAP_TYPE_UPLOAD);
+    const auto cpuDesc = BufferDesc(kWindows[kJoin].width);
+    ComPtr<ID3D12Resource> cpuSource, nativeSource, predicate, predicateUpload, readback;
+    CHECK(SUCCEEDED(ScarlettDevice::CreateUmaResource(&fixture.titleDevice, cpuBytes, &cpuDesc,
+              IID_PPV_ARGS(&cpuSource), "0x428", &heap)) &&
+          MakeUpload(fixture.device, nativePayload, nativeSource) &&
+          SUCCEEDED(CreateBuffer(fixture.device, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON,
+              BufferDesc(sizeof(UINT64)), predicate)) &&
+          SUCCEEDED(CreateBuffer(fixture.device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
+              BufferDesc(bytes), readback)));
+    constexpr std::array<UINT64, 2u> predicateValues{0ull, 1ull};
+    CHECK(MakeUpload(fixture.device, std::as_bytes(std::span(predicateValues)), predicateUpload));
+    ComPtr<ID3D12Fence> fence, gate;
+    ComPtr<ID3D12CommandQueue> native;
+    constexpr D3D12_COMMAND_QUEUE_DESC queueDesc{type, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
+    CHECK(SUCCEEDED(fixture.device.CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&native))) &&
+          SUCCEEDED(fixture.device.CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))) &&
+          SUCCEEDED(fixture.device.CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate))));
+    const std::unique_ptr<ScarlettCommandQueue, decltype(&ScarlettCommandQueue::Release)> queue(
+        new ScarlettCommandQueue{GetScarlettCommandQueueVTable(), 0u, 1u, type, native, {}},
+        ScarlettCommandQueue::Release);
+    const std::unique_ptr<void, decltype(&CloseHandle)> event(
+        CreateEventW(nullptr, FALSE, FALSE, nullptr), CloseHandle);
+    CHECK(event);
+
+    UINT64 point = 0ull;
+    std::array<std::byte, bytes> expectedGpu{};
+    std::ranges::fill(expectedGpu, initial);
+    const auto run = [&](ID3D12Resource* source, std::span<const std::byte> payload) {
+        std::fill_n(sinkBytes + offset, bytes, cpuCanary);
+        Recording copy;
+        CHECK(copy.Open(fixture, type));
+        VTableSetPredicationX(copy.list.get(), predicate.Get(), 0ull, op);
+        copy.Copy(sink, offset, source, 0ull, bytes);
+        VTableSetPredicationX(copy.list.get(), nullptr, 0ull, op);
+        copy.Copy(readback.Get(), 0ull, sink, offset, bytes);
+        CHECK(copy.Close());
+
+        // EQUAL_ZERO suppresses the copy on zero. Replay the same GPU value
+        // twice, then check that a prior execution cannot publish on false.
+        const auto cpuUnchanged = [&] {
+            return std::all_of(sinkBytes + offset, sinkBytes + offset + bytes,
+                [](auto value) { return value == cpuCanary; });
+        };
+        const bool beforeSubmission = cpuUnchanged();
+        for (const UINT64 value : {0ull, 1ull, 1ull, 0ull}) {
+            std::fill_n(sinkBytes + offset, bytes, cpuCanary);
+            Recording update;
+            CHECK(update.Open(fixture, type));
+            update.Copy(predicate.Get(), 0ull, predicateUpload.Get(), value * sizeof(UINT64), sizeof(UINT64));
+            CHECK(update.Close());
+            void* const lists[]{update.list.get(), copy.list.get()};
+            ++point;
+            CHECK(SUCCEEDED(native->Wait(gate.Get(), point)));
+            ScarlettCommandQueue::ExecuteCommandListsX(queue.get(), 2u, lists, 0ull, 0u);
+            const bool beforeGpu = cpuUnchanged();
+            CHECK(SUCCEEDED(gate->Signal(point)) && beforeGpu);
+            CHECK(SUCCEEDED(ScarlettCommandQueue::Signal(queue.get(), fence.Get(), point)) &&
+                  SUCCEEDED(fence->SetEventOnCompletion(point, event.get())) &&
+                  WaitForSingleObject(event.get(), 5000u) == WAIT_OBJECT_0);
+            if (value) std::ranges::copy(payload, expectedGpu.begin());
+            CHECK(CheckReadback(*readback.Get(), expectedGpu));
+            CHECK(value ? std::memcmp(sinkBytes + offset, payload.data(), bytes) == 0 : cpuUnchanged());
+            CHECK(sinkBytes[offset - 1ull] == initial && sinkBytes[offset + bytes] == initial);
+        }
+        CHECK(beforeSubmission);
+        return true;
+    };
+    CHECK(run(cpuSource.Get(), stagedPayload) && !ScarlettResource::UnwrapIfMaterialized(cpuSource.Get()));
+    CHECK(run(nativeSource.Get(), nativePayload));
+    std::puts("PASS: predicate suppresses title publication and native Copy on initial and replayed lists");
+    return true;
+}
+
 bool RunProjectedQueryOracle(FamilyFixture& fixture, Queue& producer, Queue& reader)
 {
     using namespace cmdlist_core_detail;
@@ -1744,16 +1838,17 @@ try {
     const bool titleQueue = argc == 2 && std::strcmp(argv[1], "--queue") == 0;
     const bool wholeCopy = argc == 2 && std::strcmp(argv[1], "--whole-copy") == 0;
     const bool stagedCopy = argc == 2 && std::strcmp(argv[1], "--staged-copy") == 0;
+    const bool predicatedCopy = argc == 2 && std::strcmp(argv[1], "--predicated-copy") == 0;
     const bool busy = argc == 2 && std::strcmp(argv[1], "--busy-admission") == 0;
     const bool directHeap = argc == 3 && std::strcmp(argv[1], "--direct-heap") == 0;
     const bool standaloneHeap = argc == 3 && std::strcmp(argv[1], "--standalone-heap") == 0;
     const bool requireDependencies = argc == 2 && std::strcmp(argv[1], "--require") == 0;
-    if (argc != 1 && !lateJoin && !joinedShader && !expand && !reserve && !indirect && !query && !titleQueue && !wholeCopy && !stagedCopy && !busy && !directHeap &&
+    if (argc != 1 && !lateJoin && !joinedShader && !expand && !reserve && !indirect && !query && !titleQueue && !wholeCopy && !stagedCopy && !predicatedCopy && !busy && !directHeap &&
         !standaloneHeap && !requireDependencies) {
-        std::fputs("usage: d3d12_xs_writable_alias_gpu_test.exe [--require|--join|--join-shader|--expand|--reserve|--indirect|--query|--queue|--whole-copy|--staged-copy|--busy-admission|--direct-heap <dxcompiler.dll>|--standalone-heap <dxcompiler.dll>]\n", stderr);
+        std::fputs("usage: d3d12_xs_writable_alias_gpu_test.exe [--require|--join|--join-shader|--expand|--reserve|--indirect|--query|--queue|--whole-copy|--staged-copy|--predicated-copy|--busy-admission|--direct-heap <dxcompiler.dll>|--standalone-heap <dxcompiler.dll>]\n", stderr);
         return 2;
     }
-    const bool strict = lateJoin || joinedShader || expand || reserve || indirect || query || titleQueue || wholeCopy || stagedCopy || busy || directHeap ||
+    const bool strict = lateJoin || joinedShader || expand || reserve || indirect || query || titleQueue || wholeCopy || stagedCopy || predicatedCopy || busy || directHeap ||
         standaloneHeap || requireDependencies;
     PhysicalFixture physical;
     ComPtr<ID3D12Device> device;
@@ -1764,6 +1859,7 @@ try {
     }
     FamilyFixture fixture{*device.Get(), physical};
     if (wholeCopy || stagedCopy) return RunWholeBufferCopyOracle(fixture, stagedCopy) ? 0 : 1;
+    if (predicatedCopy) return RunPredicatedBufferCopyOracle(fixture) ? 0 : 1;
     if (expand) return RunExpansionMigrationOracle(fixture) ? 0 : 1;
     if (standaloneHeap) {
         if (!EnableAsyncInitialUploads(fixture) || !physical.AllocatePages() || !physical.OpenWindow(kSink)) return 1;

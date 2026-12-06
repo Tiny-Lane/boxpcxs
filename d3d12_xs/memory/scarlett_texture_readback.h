@@ -43,6 +43,19 @@ struct PlacedBufferPublishInfo {
     UINT64 maxChangedRawEnd = 0ull;
 };
 
+// An unconditional reset precedes native execution. Writing one in the
+// title list uses the same hardware predication as its buffer copy.
+struct PredicatedBufferCopyResult {
+    Microsoft::WRL::ComPtr<ID3D12Resource> readback;
+    Microsoft::WRL::ComPtr<ID3D12Resource> constants;
+    UINT64 readbackOffset = 0ull;
+    UINT64 constantsOffset = 0ull;
+
+    void RecordReset(ID3D12GraphicsCommandList& list) const noexcept;
+    void RecordExecuted(ID3D12GraphicsCommandList& list) const noexcept;
+    [[nodiscard]] HRESULT PublicationStatus() const noexcept;
+};
+
 // A GPU copy into a CPU-backed title buffer, published after queue completion.
 // The recorded resources also survive command-list replay until Reset.
 struct PlacedBufferReadback {
@@ -81,6 +94,7 @@ struct PlacedBufferReadback {
     // destination range in one exact title registration.
     UINT64 selectiveRegistrationToken = 0ull;
     UINT64 selectiveNativeOffset = 0ull;
+    std::shared_ptr<const PredicatedBufferCopyResult> predicatedCopy;
 
     [[nodiscard]] UINT64 SelectiveNativeOffset() const noexcept
     {

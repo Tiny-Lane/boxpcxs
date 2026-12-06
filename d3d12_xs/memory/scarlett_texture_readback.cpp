@@ -1217,6 +1217,31 @@ void PlacedBufferReadback::AppendPublicationRanges(std::vector<ReadbackPublicati
     }
 }
 
+void PredicatedBufferCopyResult::RecordReset(ID3D12GraphicsCommandList& list) const noexcept
+{
+    list.CopyBufferRegion(readback.Get(), readbackOffset, constants.Get(), constantsOffset, sizeof(UINT64));
+}
+
+void PredicatedBufferCopyResult::RecordExecuted(ID3D12GraphicsCommandList& list) const noexcept
+{
+    list.CopyBufferRegion(readback.Get(), readbackOffset, constants.Get(), constantsOffset + sizeof(UINT64), sizeof(UINT64));
+}
+
+HRESULT PredicatedBufferCopyResult::PublicationStatus() const noexcept
+{
+    const auto offset = static_cast<SIZE_T>(readbackOffset);
+    const D3D12_RANGE range{offset, offset + sizeof(UINT64)};
+    void* mapped = nullptr;
+    const HRESULT hr = readback->Map(0u, &range, &mapped);
+    if (FAILED(hr)) return hr;
+    UINT64 executed = 0ull;
+    if (mapped) std::memcpy(&executed, static_cast<const std::byte*>(mapped) + offset, sizeof(executed));
+    constexpr D3D12_RANGE noWrites{};
+    readback->Unmap(0u, &noWrites);
+    if (!mapped || executed > 1ull) return E_UNEXPECTED;
+    return executed ? S_OK : S_FALSE;
+}
+
 HRESULT PlacedBufferReadback::Publish(
     WriteObserver observer,
     void* context,
@@ -1225,6 +1250,10 @@ HRESULT PlacedBufferReadback::Publish(
 {
     if (outInfo) {
         *outInfo = {};
+    }
+    if (predicatedCopy) {
+        const HRESULT status = predicatedCopy->PublicationStatus();
+        if (status != S_OK) return status;
     }
     auto* const proxy = ScarlettResource::TryFromResource(titleBuffer.Get());
     const auto backing = reinterpret_cast<UINT_PTR>(titleBacking);

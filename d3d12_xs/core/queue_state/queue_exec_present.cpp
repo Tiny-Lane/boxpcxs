@@ -56,25 +56,25 @@ std::shared_ptr<pc_compat::ScarlettDescriptorBridge> LockExecDescriptorBridge() 
     return g_presentDescBridge.lock();
 }
 
-struct SelectiveUavAfterRecording {
+struct ReadbackCopyRecording {
     ComPtr<ID3D12CommandAllocator> allocator;
     ComPtr<ID3D12GraphicsCommandList> list;
     ComPtr<pc_compat::pool_core::ResourcePoolLeaseToken> lease;
 };
 
-std::mutex g_selectiveUavPoolsMutex;
+std::mutex g_readbackCopyPoolsMutex;
 std::unordered_map<const ScarlettCommandQueue*, std::unique_ptr<pc_compat::pool_core::CommandRecorderPool>>
-    g_selectiveUavPools;
+    g_readbackCopyPools;
 
-void ForgetSelectiveUavAfterQueue(const ScarlettCommandQueue* queue) noexcept
+void ForgetReadbackCopyQueue(const ScarlettCommandQueue* queue) noexcept
 {
     std::unique_ptr<pc_compat::pool_core::CommandRecorderPool> doomed;
     {
-        std::lock_guard<std::mutex> lock(g_selectiveUavPoolsMutex);
-        const auto it = g_selectiveUavPools.find(queue);
-        if (it != g_selectiveUavPools.end()) {
+        std::lock_guard<std::mutex> lock(g_readbackCopyPoolsMutex);
+        const auto it = g_readbackCopyPools.find(queue);
+        if (it != g_readbackCopyPools.end()) {
             doomed = std::move(it->second);
-            g_selectiveUavPools.erase(it);
+            g_readbackCopyPools.erase(it);
         }
     }
     if (doomed) {
@@ -82,12 +82,48 @@ void ForgetSelectiveUavAfterQueue(const ScarlettCommandQueue* queue) noexcept
     }
 }
 
+HRESULT AcquireReadbackCopyList(
+    const ScarlettCommandQueue* queue, ID3D12Device* device,
+    D3D12_COMMAND_LIST_TYPE listType, ReadbackCopyRecording& out)
+{
+    pc_compat::pool_core::CommandRecorderPool* pool = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_readbackCopyPoolsMutex);
+        auto& slot = g_readbackCopyPools[queue];
+        if (!slot) slot = std::make_unique<pc_compat::pool_core::CommandRecorderPool>(16u);
+        pool = slot.get();
+    }
+    const HRESULT hr = pool->Acquire(device, listType, out.allocator, out.list, out.lease);
+    if (FAILED(hr) || !out.allocator || !out.list || !out.lease) {
+        out = {};
+        return FAILED(hr) ? hr : E_UNEXPECTED;
+    }
+    return S_OK;
+}
+
+HRESULT RecordPredicatedCopyResets(
+    const ScarlettCommandQueue* queue, ID3D12Device* device, D3D12_COMMAND_LIST_TYPE listType,
+    std::span<const pc_compat::PlacedBufferReadback> readbacks, ReadbackCopyRecording& out) noexcept
+try
+{
+    const HRESULT hr = AcquireReadbackCopyList(queue, device, listType, out);
+    if (FAILED(hr)) return hr;
+    // Native list replay waits for the preceding CPU publication before
+    // resetting these same slots. There is no active title predicate here.
+    for (const auto& rb : readbacks) {
+        if (rb.predicatedCopy) rb.predicatedCopy->RecordReset(*out.list.Get());
+    }
+    return out.list->Close();
+} catch (const std::bad_alloc&) {
+    return E_OUTOFMEMORY;
+}
+
 HRESULT RecordSelectiveUavAfterList(
     const ScarlettCommandQueue* queue,
     ID3D12Device* device,
     D3D12_COMMAND_LIST_TYPE listType,
     std::span<const pc_compat::PlacedBufferReadback> readbacks,
-    SelectiveUavAfterRecording& out) noexcept
+    ReadbackCopyRecording& out) noexcept
 try
 {
     out = {};
@@ -110,20 +146,8 @@ try
         return E_INVALIDARG;
     }
 
-    pc_compat::pool_core::CommandRecorderPool* pool = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(g_selectiveUavPoolsMutex);
-        auto& slot = g_selectiveUavPools[queue];
-        if (!slot) {
-            slot = std::make_unique<pc_compat::pool_core::CommandRecorderPool>(16u);
-        }
-        pool = slot.get();
-    }
-    const HRESULT acquireHr = pool->Acquire(device, listType, out.allocator, out.list, out.lease);
-    if (FAILED(acquireHr) || !out.allocator || !out.list || !out.lease) {
-        out = {};
-        return FAILED(acquireHr) ? acquireHr : E_UNEXPECTED;
-    }
+    const HRESULT acquireHr = AcquireReadbackCopyList(queue, device, listType, out);
+    if (FAILED(acquireHr)) return acquireHr;
 
     struct SelectiveUavScratch {
         std::vector<ID3D12Resource*> uniqueSources;
@@ -957,7 +981,7 @@ ULONG STDMETHODCALLTYPE ScarlettCommandQueue::Release(ScarlettCommandQueue* self
         HeldQueueHub::Instance().FlushQueue(self, /*eraseAfter=*/true);
         GpuValueSyncHub::Instance().ForgetQueue(self);
         QueueWritebackTimeline::Instance().ForgetQueue(self);
-        ForgetSelectiveUavAfterQueue(self);
+        ForgetReadbackCopyQueue(self);
         // Keep the queue identity stable until native retirement is finished.
         const auto retiringQueue = self->desktop;
         delete self;
@@ -2426,7 +2450,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         rawArenaReadbacks.records.clear();
                     }
                 }
-                SelectiveUavAfterRecording selectiveUavAfter{};
+                ReadbackCopyRecording selectiveUavAfter{}, predicatedCopyBefore{};
                 if (SUCCEEDED(result) && !placedBufferReadbacks.empty() && !IsDeviceRemovedObserved()) {
                     // Deduplicate identical deferred selective UAV after-copies recorded by multiple
                     // command lists inside the same ExecuteCommandLists batch: RecordSelectiveUavAfterList
@@ -2481,12 +2505,10 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         }
                         placedBufferReadbacks.resize(writeIdx);
                     }
-                    bool anyDeferredSelective = false;
+                    bool anyDeferredSelective = false, anyPredicatedCopy = false;
                     for (const auto& rb : placedBufferReadbacks) {
-                        if (rb.deferAfterCopyToSubmit) {
-                            anyDeferredSelective = true;
-                            break;
-                        }
+                        anyDeferredSelective |= rb.deferAfterCopyToSubmit;
+                        anyPredicatedCopy |= static_cast<bool>(rb.predicatedCopy);
                     }
                     if (anyDeferredSelective) {
                         const UINT64 selUavStart = phaseProfileEnabled ? queryNowTicks() : 0ull;
@@ -2504,6 +2526,10 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                 g_execSelUavRecTicks.fetch_add(selUavEnd - selUavStart, std::memory_order_relaxed);
                             }
                         }
+                    }
+                    if (SUCCEEDED(result) && anyPredicatedCopy) {
+                        result = RecordPredicatedCopyResets(
+                            self, queueDesktopDevice, queueType, placedBufferReadbacks, predicatedCopyBefore);
                     }
                 }
                 bool hasUrgentSyncReadback = false;
@@ -2855,7 +2881,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         FinishUmaBufferPrologueUpload(umaBufferUpload, readbackOrder.nativeExecuted);
                         umaSubmissionLock.unlock();
                     };
-                    std::array<ID3D12CommandList*, 3> prologues{};
+                    std::array<ID3D12CommandList*, 4> prologues{};
                     UINT prologueCount = 0;
                     if (FAILED(crossQueueGuard.status)) result = crossQueueGuard.status;
                     if (SUCCEEDED(result) && slotMemory) {
@@ -2886,6 +2912,9 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     }
                     if (SUCCEEDED(result) && hasRawArenaReadbacks) {
                         prologues[prologueCount++] = rawArenaReadbacks.before.list.Get();
+                    }
+                    if (SUCCEEDED(result) && predicatedCopyBefore.list) {
+                        prologues[prologueCount++] = predicatedCopyBefore.list.Get();
                     }
                     if (SUCCEEDED(result)) {
                         // COPY does not take the Direct/Compute writer lock. Keep
@@ -2923,6 +2952,11 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                             retain(upload.keepAlive);
                             retain(rawArenaReadbacks.before.keepAlive);
                             retain(umaBufferUpload.keepAlive);
+                            if (predicatedCopyBefore.list) {
+                                tlExecScratch.PushUniqueKeepAlive(predicatedCopyBefore.list.Get());
+                                tlExecScratch.PushUniqueKeepAlive(predicatedCopyBefore.allocator.Get());
+                                tlExecScratch.PushUniqueKeepAlive(predicatedCopyBefore.lease.Get());
+                            }
                             tlExecScratch.writableBufferOwnership.insert(
                                 tlExecScratch.writableBufferOwnership.begin(),
                                 umaBufferUpload.writableBufferOwnership.begin(),

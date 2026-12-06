@@ -458,6 +458,12 @@ struct CommonCopyBarrierContext {
 void RetainTransferResourceDedup(
     std::vector<ComPtr<ID3D12Resource>>& retained,
     ID3D12Resource* resource) noexcept;
+struct BufferReadbackOptions {
+    bool forceSmallDefault = false;
+    bool predicatedCopy = false;
+    ID3D12Resource* stagedUpload = nullptr;
+    UINT64 stagedUploadOffset = 0ull;
+};
 bool TryQueueBufferCpuReadback(
     ScarlettCommandList* self,
     CommandListCoreSideState* side,
@@ -466,7 +472,7 @@ bool TryQueueBufferCpuReadback(
     UINT64 dstOffset,
     UINT64 dstGpuOffset,
     UINT64 copyBytes,
-    bool forceSmallDefault = false) noexcept;
+    BufferReadbackOptions options = {}) noexcept;
 
 // Value-prefix sealing owned by command-list lifecycle core (d3d12_xs_cmdlist_core.cpp).
 HRESULT SealValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& side);

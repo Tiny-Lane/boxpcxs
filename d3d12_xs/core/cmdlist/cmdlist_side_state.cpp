@@ -1601,8 +1601,9 @@ bool TryCopyUmaBufferFromCpuSource(
 
     const bool dstAllowCpuMirror = dstProxy &&
         (dstProxy->IsDefaultHeap() || dstHeapClass == HeapTransitionClass::Readback);
+    const bool predicated = side && side->predicationBuffer;
     bool mirrored = false;
-    if (dstAllowCpuMirror) {
+    if (dstAllowCpuMirror && !predicated) {
         void* const rawDstCpu = dstProxy->ActiveCpuAddress();
         const UINT64 dstCpuBytes = dstProxy->ActiveCpuBytes();
         if (rawDstCpu && destOffset <= dstCpuBytes && bytes <= dstCpuBytes - destOffset) {
@@ -1614,14 +1615,13 @@ bool TryCopyUmaBufferFromCpuSource(
             }
         }
     }
-    const bool predicated = side && side->predicationBuffer;
     if (mirrored) {
         auto& tracker = GpuWrittenResourceTracker::Instance();
         tracker.AdvanceWriteEpoch(dstNative);
         if (IsWritableBufferUseTracked(dstNative)) {
             try {
                 self->writableBufferOwnership.push_back({dstNative, {destGpuOffset, destGpuOffset + bytes},
-                    predicated ? WritableBufferOwner::Uncertain : WritableBufferOwner::CpuUpload});
+                    WritableBufferOwner::CpuUpload});
             } catch (...) {
                 tracker.MarkUnprovenMigrationOwnership(dstNative);
             }
@@ -1630,6 +1630,17 @@ bool TryCopyUmaBufferFromCpuSource(
         // The CPU view stayed unchanged. Retain the native interval for
         // migration and for later GPU consumers of the destination.
         self->MarkBufferCopyWrite(dstNative, destGpuOffset, destGpuOffset + bytes, predicated);
+        if (predicated && dstAllowCpuMirror) {
+            // Publish from the retained upload snapshot after GPU execution.
+            // The readback format stores row lengths as UINT.
+            for (UINT64 done = 0ull; done < bytes && SUCCEEDED(self->recordingStatus);) {
+                const UINT64 chunk = (std::min)(bytes - done, static_cast<UINT64>(UINT_MAX));
+                TryQueueBufferCpuReadback(self, side, dstProxy, dstNative, destOffset + done,
+                    destGpuOffset + done, chunk, {.predicatedCopy = true, .stagedUpload = stagingRes.Get(),
+                    .stagedUploadOffset = stagingOffset + done});
+                done += chunk;
+            }
+        }
     }
     return true;
 }
@@ -2386,6 +2397,28 @@ void RetainTransferResourceDedup(
     }
 }
 
+static std::shared_ptr<const PredicatedBufferCopyResult> PreparePredicatedBufferCopyResult(
+    ID3D12Device* device)
+{
+    auto result = std::make_shared<PredicatedBufferCopyResult>();
+    constexpr std::array<UINT64, 2u> values{0ull, 1ull};
+    std::byte* mapped = nullptr;
+    bool needsUnmap = false;
+    if (!SmallReadbackStagingPool::Instance().AcquireSlice(
+            device, sizeof(UINT64), result->readback, result->readbackOffset) ||
+        !UmaCopyStagingPool::Instance().AcquireSlice(device, sizeof(values), alignof(UINT64),
+            /*allowBar=*/false, result->constants, mapped, result->constantsOffset, needsUnmap) ||
+        !result->readback || !result->constants || !mapped) {
+        return {};
+    }
+    std::memcpy(mapped, values.data(), sizeof(values));
+    if (needsUnmap) {
+        constexpr D3D12_RANGE written{0u, sizeof(values)};
+        result->constants->Unmap(0u, &written);
+    }
+    return result;
+}
+
 bool TryQueueBufferCpuReadback(
     ScarlettCommandList* self,
     CommandListCoreSideState* side,
@@ -2394,7 +2427,7 @@ bool TryQueueBufferCpuReadback(
     UINT64 dstOffset,
     UINT64 dstGpuOffset,
     UINT64 copyBytes,
-    bool forceSmallDefault) noexcept
+    BufferReadbackOptions options) noexcept
 {
     if (!self || self->closed || !self->desktop || !rawDest || !dstNative || copyBytes == 0ull) {
         return false;
@@ -2402,6 +2435,12 @@ bool TryQueueBufferCpuReadback(
     constexpr UINT64 kMaxSmallDefaultReadbackBytes = 256ull * 1024ull;
     constexpr UINT64 kMaxForcedDefaultReadbackBytes = 512ull * 1024ull;
     constexpr UINT64 kMaxReadbackHeapPublishBytes = 64ull * 1024ull * 1024ull;
+    const auto fail = [&](HRESULT hr) noexcept {
+        if (options.predicatedCopy) {
+            self->RecordFailure("PredicatedBufferCopyReadback", 0u, nullptr, hr, dstOffset, dstGpuOffset, copyBytes);
+        }
+        return false;
+    };
     auto* const dstProxy = pc_compat::ScarlettResource::TryFromResource(rawDest);
     if (!dstProxy || !dstProxy->ActiveCpuAddress()) {
         return false;
@@ -2414,14 +2453,14 @@ bool TryQueueBufferCpuReadback(
     const bool isSmallDefault =
         (dstHeap.Type == D3D12_HEAP_TYPE_DEFAULT || dstHeap.Type == D3D12_HEAP_TYPE_CUSTOM) &&
         (copyBytes <= kMaxSmallDefaultReadbackBytes ||
-         (forceSmallDefault && copyBytes <= kMaxForcedDefaultReadbackBytes));
-    if (!isReadbackHeap && !isSmallDefault) {
+         (options.forceSmallDefault && copyBytes <= kMaxForcedDefaultReadbackBytes));
+    if (!options.stagedUpload && !isReadbackHeap && !isSmallDefault) {
         if (copyBytes >= (1024ull * 1024ull)) {
             pc_compat::NotePlacedBufferReadbackRejectedTooLarge();
         }
         return false;
     }
-    if (copyBytes > kMaxReadbackHeapPublishBytes ||
+    if ((!options.stagedUpload && copyBytes > kMaxReadbackHeapPublishBytes) ||
         copyBytes > static_cast<UINT64>((std::numeric_limits<UINT>::max)())) {
         return false;
     }
@@ -2435,7 +2474,7 @@ bool TryQueueBufferCpuReadback(
     }
     CommandListCoreSideState* const activeSide = side ? side : GetOrCreateSideState(self);
     if (!activeSide) {
-        return false;
+        return fail(E_OUTOFMEMORY);
     }
 
     pc_compat::PlacedBufferReadback rb{};
@@ -2452,41 +2491,49 @@ bool TryQueueBufferCpuReadback(
     rb.hostFootprint.Footprint.Depth = 1u;
     rb.hostFootprint.Footprint.RowPitch = static_cast<UINT>(copyBytes);
 
-    if (isReadbackHeap) {
+    const bool needsPayloadCopy = !options.stagedUpload && !isReadbackHeap;
+    ID3D12Device* device = self->cachedDesktopDevice.Get();
+    ComPtr<ID3D12Device> fetchedDev;
+    if ((needsPayloadCopy || options.predicatedCopy) && !device) {
+        const HRESULT hr = self->desktop->GetDevice(IID_PPV_ARGS(fetchedDev.GetAddressOf()));
+        if (FAILED(hr)) return fail(hr);
+        device = fetchedDev.Get();
+        if (!device) return fail(E_POINTER);
+    }
+    if (options.stagedUpload) {
+        rb.readback = options.stagedUpload;
+        rb.hostFootprint.Offset = options.stagedUploadOffset;
+    } else if (isReadbackHeap) {
         rb.readback = dstNative;
         rb.hostFootprint.Offset = dstGpuOffset;
     } else {
-        ID3D12Device* device = self->cachedDesktopDevice.Get();
-        ComPtr<ID3D12Device> fetchedDev;
-        if (!device && SUCCEEDED(self->desktop->GetDevice(IID_PPV_ARGS(fetchedDev.GetAddressOf())))) {
-            device = fetchedDev.Get();
-        }
-        if (!device) {
-            return false;
-        }
         ComPtr<ID3D12Resource> stagingRb;
         UINT64 stagingOffset = 0ull;
         if (!SmallReadbackStagingPool::Instance().AcquireSlice(device, copyBytes, stagingRb, stagingOffset) || !stagingRb) {
-            return false;
+            return fail(E_OUTOFMEMORY);
         }
         rb.readback = std::move(stagingRb);
         rb.hostFootprint.Offset = stagingOffset;
     }
 
-    if (!rb.CaptureMappingGeneration()) return false;
+    if (!rb.CaptureMappingGeneration()) return fail(HRESULT_FROM_WIN32(ERROR_RETRY));
     if (rb.destination) {
         rb.destinationWriteEpoch =
             pc_compat::GpuWrittenResourceTracker::Instance().QueryWriteEpoch(rb.destination.Get());
     }
     try {
+        if (options.predicatedCopy) {
+            rb.predicatedCopy = PreparePredicatedBufferCopyResult(device);
+            if (!rb.predicatedCopy) return fail(E_OUTOFMEMORY);
+        }
         activeSide->placedBufferReadbacks.push_back(std::move(rb));
     } catch (const std::bad_alloc&) {
-        return false;
+        return fail(E_OUTOFMEMORY);
     }
     // Retain staging before recording a command that references it.
     // A failed allocation/capture must not leave a dangling GPU copy.
-    if (!isReadbackHeap) {
-        const auto& recorded = activeSide->placedBufferReadbacks.back();
+    const auto& recorded = activeSide->placedBufferReadbacks.back();
+    if (needsPayloadCopy) {
         CommonCopyBarrierContext barrierCtx{};
         barrierCtx.AddTransition(dstNative, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                                  D3D12_RESOURCE_STATE_COPY_SOURCE, activeSide,
@@ -2496,6 +2543,7 @@ bool TryQueueBufferCpuReadback(
             recorded.readback.Get(), recorded.hostFootprint.Offset, dstNative, dstGpuOffset, copyBytes);
         barrierCtx.Restore(self->desktop.Get());
     }
+    if (recorded.predicatedCopy) recorded.predicatedCopy->RecordExecuted(*self->desktop.Get());
     pc_compat::NotePlacedBufferReadbackQueued();
     return true;
 }
@@ -5052,9 +5100,9 @@ void TryQueueBufferReadback(
     UINT64 dstGpuOffset,
     UINT64 copyBytes) noexcept
 {
-    TryQueueBufferCpuReadback(
-        self, static_cast<CommandListCoreSideState*>(side),
-        rawDest, dstNative, dstOffset, dstGpuOffset, copyBytes);
+    auto* const state = static_cast<CommandListCoreSideState*>(side);
+    TryQueueBufferCpuReadback(self, state, rawDest, dstNative, dstOffset, dstGpuOffset, copyBytes,
+        {.predicatedCopy = state && state->predicationBuffer});
 }
 
 bool MirrorUmaCpuToCpu(

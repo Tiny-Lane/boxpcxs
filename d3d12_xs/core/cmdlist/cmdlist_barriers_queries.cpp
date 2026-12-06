@@ -2823,7 +2823,7 @@ void STDMETHODCALLTYPE VTableResolveQueryDataX(
             }
             TryQueueBufferCpuReadback(
                 self, side, rawDstRes, dstNative,
-                alignedDestinationBufferOffset, nativeOffset, totalBytes, /*forceSmallDefault=*/true);
+                alignedDestinationBufferOffset, nativeOffset, totalBytes, {.forceSmallDefault = true});
             if (suspendPred) {
                 self->desktop->SetPredication(
                     side->predicationBuffer, side->predicationOffset, side->predicationOp);
