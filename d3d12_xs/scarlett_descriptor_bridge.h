@@ -5035,13 +5035,13 @@ private:
 
     // S_FALSE leaves ordinary views to their existing path. S_OK returns a
     // complete native descriptor, including raw alignment and shadow metadata.
-    HRESULT PrepareProjectedSrv(const ScarlettResource* proxy, ID3D12Resource* native,
+    HRESULT PrepareProjectedSrv(const ScarlettResource::NativeBufferBinding& binding,
         const D3D12_SHADER_RESOURCE_VIEW_DESC* rawDesc, PendingRawMaterializeResult& result) const noexcept;
-    HRESULT PrepareProjectedUav(const ScarlettResource* proxy, ID3D12Resource* native,
-        const ScarlettResource* counterProxy, ID3D12Resource* nativeCounter,
+    HRESULT PrepareProjectedUav(const ScarlettResource::NativeBufferBinding& binding,
+        const ScarlettResource::NativeBufferBinding& counterBinding,
         const D3D12_UNORDERED_ACCESS_VIEW_DESC* rawDesc, PendingRawMaterializeResult& result) const noexcept;
-    HRESULT InspectLazyProjectedUav(const MirrorViewRecord& record, const ScarlettResource& proxy,
-        ID3D12Resource* native, PendingRawMaterializeResult& result) const noexcept;
+    HRESULT InspectLazyProjectedUav(const MirrorViewRecord& record,
+        const ScarlettResource::NativeBufferBinding& binding, PendingRawMaterializeResult& result) const noexcept;
 
     bool IsCpuMirrorTokenLive(const CpuMirrorToken& tok) const noexcept;
 

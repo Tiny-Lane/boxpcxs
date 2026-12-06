@@ -1316,17 +1316,16 @@ void ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, U
                 continue;
             }
             ComPtr<ScarlettResource> sr = cand.srv.resourceHandle->AcquireStrong();
-            if (!sr || !sr->IsMaterialized()) {
-                continue;
-            }
-            ID3D12Resource* const nativeRes = ScarlettResource::UnwrapIfMaterialized(sr.Get());
+            if (!sr) continue;
+            const auto binding = sr->SnapshotNativeBufferBinding();
+            auto* const nativeRes = binding.native.Get();
             if (!nativeRes) {
                 continue;
             }
             const D3D12_SHADER_RESOURCE_VIEW_DESC* rawDesc =
                 cand.srv.hasRawDesc ? &cand.srv.rawDesc : nullptr;
             PendingRawMaterializeResult projectedView{};
-            const HRESULT projectionHr = PrepareProjectedSrv(sr.Get(), nativeRes, rawDesc, projectedView);
+            const HRESULT projectionHr = PrepareProjectedSrv(binding, rawDesc, projectedView);
             if (FAILED(projectionHr)) continue;
             const bool projected = projectionHr == S_OK;
             const auto projection = projectedView.Projection();
@@ -1438,36 +1437,23 @@ void ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, U
             continue;
         }
         ComPtr<ScarlettResource> sr = cand.uav.resourceHandle->AcquireStrong();
-        if (!sr || !sr->IsMaterialized()) {
-            continue;
-        }
-        ID3D12Resource* const nativeRes = ScarlettResource::UnwrapIfMaterialized(sr.Get());
+        if (!sr) continue;
+        const auto binding = sr->SnapshotNativeBufferBinding();
+        auto* const nativeRes = binding.native.Get();
         if (!nativeRes) {
             continue;
         }
-        ComPtr<ScarlettResource> counterSr;
-        ID3D12Resource* counterNative = cand.uav.eagerCounter.Get();
-        if (cand.uav.counterHandle) {
-            counterSr = cand.uav.counterHandle->AcquireStrong();
-            if (!counterSr || !counterSr->IsMaterialized()) {
-                continue;
-            }
-            counterNative = ScarlettResource::UnwrapIfMaterialized(counterSr.Get());
-            if (!counterNative) {
-                continue;
-            }
-        } else if (counterNative) {
-            counterSr = ScarlettResource::AcquireFromResource(counterNative);
-            if (counterSr) {
-                counterNative = counterSr->NativeResourceIfMaterialized();
-                if (!counterNative) continue;
-            }
-        }
+        const auto counterSr = cand.uav.counterHandle ? cand.uav.counterHandle->AcquireStrong() :
+            ScarlettResource::AcquireFromResource(cand.uav.eagerCounter.Get());
+        if (cand.uav.counterHandle && !counterSr) continue;
+        const auto counterBinding = counterSr ? counterSr->SnapshotNativeBufferBinding() :
+            ScarlettResource::NativeBufferBinding{cand.uav.eagerCounter};
+        auto* counterNative = counterBinding.native.Get();
+        if ((cand.uav.counterHandle || cand.uav.eagerCounter) && !counterNative) continue;
         const D3D12_UNORDERED_ACCESS_VIEW_DESC* rawDesc =
             cand.uav.hasRawDesc ? &cand.uav.rawDesc : nullptr;
         PendingRawMaterializeResult projectedView{};
-        const HRESULT projectionHr = PrepareProjectedUav(
-            sr.Get(), nativeRes, counterSr.Get(), counterNative, rawDesc, projectedView);
+        const HRESULT projectionHr = PrepareProjectedUav(binding, counterBinding, rawDesc, projectedView);
         if (FAILED(projectionHr)) continue;
         const bool projected = projectionHr == S_OK;
         const auto projection = projectedView.Projection();
@@ -1950,9 +1936,10 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
         if (!sr) {
             return false;
         }
+        auto binding = sr->SnapshotNativeBufferBinding();
         const auto tryEmitCachedLazySrv = [&](ID3D12Resource* cachedNative) noexcept -> bool {
             // A cached native descriptor has no title-window identity.
-            if (!cachedNative || sr->HasBufferProjection() ||
+            if (!cachedNative || binding.origin ||
                 rec->resolvedLazySrvState.load(std::memory_order_acquire) != 2u ||
                 rec->resolvedLazySrvExpectedNative != cachedNative ||
                 rec->resolvedLazySrvNeedsUnalignedShadow) {
@@ -2004,7 +1991,7 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
             ? lazyReg->TextureMutationEpoch()
             : vaTopologyEpoch_.load(std::memory_order_acquire);
         const bool curAliasEpochQuiescent = !lazyReg || ((curAliasEpoch & 1ull) == 0ull);
-        ID3D12Resource* const materializedSelf = sr->NativeResourceIfMaterialized();
+        ID3D12Resource* const materializedSelf = binding.native.Get();
         if (materializedSelf != nullptr &&
             rec->resolvedLazySrvState.load(std::memory_order_acquire) == 2u) {
             const uint64_t cachedAliasEpoch =
@@ -2134,7 +2121,8 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
             } else {
                 LARGE_INTEGER tEns0{};
                 if (s_matProf) ::QueryPerformanceCounter(&tEns0);
-                nativeRes = sr->EnsureNative();
+                binding = sr->AcquireNativeBufferBinding();
+                nativeRes = binding.native.Get();
                 if (s_matProf) {
                     LARGE_INTEGER tEns1{};
                     ::QueryPerformanceCounter(&tEns1);
@@ -2164,7 +2152,7 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
         }
         PendingRawMaterializeResult projectedView{};
         const HRESULT projectionHr = redirectedAlias ? S_FALSE :
-            PrepareProjectedSrv(sr.Get(), nativeRes, lazySrvInputDesc, projectedView);
+            PrepareProjectedSrv(binding, lazySrvInputDesc, projectedView);
         if (FAILED(projectionHr)) return false;
         const bool projected = projectionHr == S_OK;
         const BufferViewProjection projection = projected ? projectedView.Projection() : rec->projection;
@@ -2314,11 +2302,11 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
         if (!sr) {
             return false;
         }
-        ID3D12Resource* nativeRes = sr->NativeResourceIfMaterialized();
-        if (!nativeRes) {
+        auto binding = sr->SnapshotNativeBufferBinding();
+        if (!binding.native) {
             LARGE_INTEGER tEns0{};
             if (s_matProf) ::QueryPerformanceCounter(&tEns0);
-            nativeRes = sr->EnsureNative();
+            binding = sr->AcquireNativeBufferBinding();
             if (s_matProf) {
                 LARGE_INTEGER tEns1{};
                 ::QueryPerformanceCounter(&tEns1);
@@ -2327,30 +2315,17 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
                 cpuMirrorStats_.xrayMatLazyEnsureCnt.fetch_add(1ull, std::memory_order_relaxed);
             }
         }
+        auto* const nativeRes = binding.native.Get();
         if (!nativeRes) {
             return false;
         }
-        ComPtr<ScarlettResource> counterSr;
-        ID3D12Resource* counterNative = rec->counter.Get();
-        if (rec->counterLazyHandle) {
-            counterSr = rec->counterLazyHandle->AcquireStrong();
-            if (!counterSr) {
-                return false;
-            }
-            counterNative = counterSr->NativeResourceIfMaterialized();
-            if (!counterNative) {
-                counterNative = counterSr->EnsureNative();
-            }
-            if (!counterNative) {
-                return false;
-            }
-        } else if (counterNative) {
-            counterSr = ScarlettResource::AcquireFromResource(counterNative);
-            if (counterSr) {
-                counterNative = counterSr->EnsureNative();
-                if (!counterNative) return false;
-            }
-        }
+        const auto counterSr = rec->counterLazyHandle ? rec->counterLazyHandle->AcquireStrong() :
+            ScarlettResource::AcquireFromResource(rec->counter.Get());
+        if (rec->counterLazyHandle && !counterSr) return false;
+        const auto counterBinding = counterSr ? counterSr->AcquireNativeBufferBinding() :
+            ScarlettResource::NativeBufferBinding{rec->counter};
+        auto* counterNative = counterBinding.native.Get();
+        if ((rec->counterLazyHandle || rec->counter) && !counterNative) return false;
         const auto tryEmitCachedLazyUav = [&](
             ID3D12Resource* cachedNative, ID3D12Resource* cachedCounter) noexcept -> bool {
             if (!cachedNative ||
@@ -2413,14 +2388,13 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
             cpuMirrorStats_.lazyMirrored.fetch_add(1ull, std::memory_order_relaxed);
             return true;
         };
-        if (!sr->HasBufferProjection() && (!counterSr || !counterSr->HasBufferProjection()) &&
+        if (!binding.origin && !counterBinding.origin &&
             tryEmitCachedLazyUav(nativeRes, counterNative)) {
             return true;
         }
         const auto* const rawDesc = rec->useDefaultDesc ? nullptr : &rec->uav;
         PendingRawMaterializeResult projectedView{};
-        const HRESULT projectionHr = PrepareProjectedUav(
-            sr.Get(), nativeRes, counterSr.Get(), counterNative, rawDesc, projectedView);
+        const HRESULT projectionHr = PrepareProjectedUav(binding, counterBinding, rawDesc, projectedView);
         if (FAILED(projectionHr)) return false;
         const bool projected = projectionHr == S_OK;
         const BufferViewProjection projection = projected ? projectedView.Projection() : rec->projection;

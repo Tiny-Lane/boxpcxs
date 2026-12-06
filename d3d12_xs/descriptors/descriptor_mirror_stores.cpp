@@ -2272,11 +2272,11 @@ void ScarlettDescriptorBridge::InspectCpuMirrorSrv(const CpuMirrorToken& token,
     desc = record->srv;
     if (kind == kCpuMirrorKindLazySrv && record->lazyHandle) {
         if (const auto proxy = record->lazyHandle->AcquireStrong()) {
-            auto* const native = proxy->NativeResourceIfMaterialized();
+            const auto binding = proxy->SnapshotNativeBufferBinding();
             PendingRawMaterializeResult projected{};
             const HRESULT hr = PrepareProjectedSrv(
-                proxy.Get(), native, record->useDefaultDesc ? nullptr : &record->srv, projected);
-            resource = native;
+                binding, record->useDefaultDesc ? nullptr : &record->srv, projected);
+            resource = binding.native;
             if (hr == S_OK) {
                 desc = projected.srvDesc;
                 resource = std::move(projected.resource);
@@ -2290,14 +2290,16 @@ void ScarlettDescriptorBridge::InspectCpuMirrorSrv(const CpuMirrorToken& token,
 }
 
 HRESULT ScarlettDescriptorBridge::InspectLazyProjectedUav(const MirrorViewRecord& record,
-    const ScarlettResource& proxy, ID3D12Resource* native, PendingRawMaterializeResult& result) const noexcept
+    const ScarlettResource::NativeBufferBinding& binding, PendingRawMaterializeResult& result) const noexcept
 {
-    if (!proxy.HasBufferProjection() && !record.counterLazyHandle && !record.counter) return S_FALSE;
+    if (!binding.origin && !record.counterLazyHandle && !record.counter) return S_FALSE;
     auto counterProxy = record.counterLazyHandle ? record.counterLazyHandle->AcquireStrong() :
         ScarlettResource::AcquireFromResource(record.counter.Get());
-    auto* const nativeCounter = counterProxy ? counterProxy->NativeResourceIfMaterialized() : record.counter.Get();
-    if ((record.counterLazyHandle || record.counter) && !nativeCounter) return E_PENDING;
-    return PrepareProjectedUav(&proxy, native, counterProxy.Get(), nativeCounter,
+    if (record.counterLazyHandle && !counterProxy) return E_PENDING;
+    const auto counterBinding = counterProxy ? counterProxy->SnapshotNativeBufferBinding() :
+        ScarlettResource::NativeBufferBinding{record.counter};
+    if ((record.counterLazyHandle || record.counter) && !counterBinding.native) return E_PENDING;
+    return PrepareProjectedUav(binding, counterBinding,
         record.useDefaultDesc ? nullptr : &record.uav, result);
 }
 
@@ -2324,10 +2326,11 @@ auto ScarlettDescriptorBridge::InspectCpuMirrorUav(const CpuMirrorToken& token,
     if (mayHaveCounter) *mayHaveCounter = record->counter || record->counterLazyHandle;
     if (kind == kCpuMirrorKindLazyUav && record->lazyHandle) {
         const auto proxy = record->lazyHandle->AcquireStrong();
-        resource = proxy ? proxy->NativeResourceIfMaterialized() : nullptr;
+        const auto binding = proxy ? proxy->SnapshotNativeBufferBinding() : ScarlettResource::NativeBufferBinding{};
+        resource = binding.native;
         if (resource) {
             PendingRawMaterializeResult projected{};
-            const HRESULT hr = InspectLazyProjectedUav(*record, *proxy.Get(), resource.Get(), projected);
+            const HRESULT hr = InspectLazyProjectedUav(*record, binding, projected);
             if (hr == S_OK) {
                 desc = projected.uavDesc;
                 resource = std::move(projected.resource);
@@ -2380,9 +2383,9 @@ bool ScarlettDescriptorBridge::TryInspectCpuMirrorBufferProjection(const CpuMirr
         (void)InspectCpuMirrorBufferSrvEx(token, desc, resource, nullptr, &range);
     } else if (!range.spanBytes && record->kind == kCpuMirrorKindLazyUav && record->lazyHandle) {
         const auto proxy = record->lazyHandle->AcquireStrong();
+        const auto binding = proxy ? proxy->SnapshotNativeBufferBinding() : ScarlettResource::NativeBufferBinding{};
         PendingRawMaterializeResult projected{};
-        if (proxy && proxy->HasBufferProjection() &&
-            InspectLazyProjectedUav(*record, *proxy.Get(), proxy->NativeResourceIfMaterialized(), projected) == S_OK) {
+        if (binding.origin && InspectLazyProjectedUav(*record, binding, projected) == S_OK) {
             const auto& buf = projected.uavDesc.Buffer;
             range = {projected.knownTitleVa, projected.projectionToken,
                 UINT64{buf.NumElements} * BufferViewFirstElementBytes(projected.uavDesc.Format,
@@ -2423,10 +2426,10 @@ ScarlettDescriptorBridge::BufferSrvInspectStatus ScarlettDescriptorBridge::Inspe
     desc = record->srv;
     if (kind == kCpuMirrorKindLazySrv && record->lazyHandle) {
         if (const auto proxy = record->lazyHandle->AcquireStrong()) {
-            auto* const native = proxy->NativeResourceIfMaterialized();
+            const auto binding = proxy->SnapshotNativeBufferBinding();
             PendingRawMaterializeResult projected{};
             const HRESULT hr = PrepareProjectedSrv(
-                proxy.Get(), native, record->useDefaultDesc ? nullptr : &record->srv, projected);
+                binding, record->useDefaultDesc ? nullptr : &record->srv, projected);
             if (hr == S_OK) {
                 if (projected.uavShadow.sourceNativeResource) {
                     resource = projected.uavShadow.sourceNativeResource;
@@ -2439,7 +2442,7 @@ ScarlettDescriptorBridge::BufferSrvInspectStatus ScarlettDescriptorBridge::Inspe
                     *outProjection = {projected.knownTitleVa, projected.projectionToken, BufferSrvByteLength(desc)};
                 }
             } else if (hr == S_FALSE) {
-                resource = native;
+                resource = binding.native;
             } else {
                 resource.Reset();
             }

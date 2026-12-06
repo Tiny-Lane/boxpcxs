@@ -414,28 +414,31 @@ struct PointerBufferWindow {
     UINT64 nativeWidth = 0ull;
 };
 
-bool ResolvePointerBufferWindow(const ScarlettResourceAddressRegistry* registry, const ScarlettResource* proxy,
-    ID3D12Resource* native, const D3D12_RESOURCE_DESC& nativeDesc, PointerBufferWindow& out) noexcept
+HRESULT ResolvePointerBufferWindow(const ScarlettResourceAddressRegistry* registry,
+    const ScarlettResource::NativeBufferBinding& binding, const D3D12_RESOURCE_DESC& nativeDesc,
+    PointerBufferWindow& out) noexcept
 {
-    if (nativeDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) return false;
+    if (nativeDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) return E_INVALIDARG;
     out.nativeWidth = nativeDesc.Width;
-    if (!proxy || !proxy->HasBufferProjection()) {
+    if (!binding.origin) {
         out.logicalBytes = nativeDesc.Width;
-        return true;
+        return S_OK;
     }
 
-    const UINT64 token = proxy->BufferProjectionToken();
-    const UINT64 titleVa = proxy->TitleAddress();
+    if (!registry || registry->RegistryId() != binding.registryId || !binding.token || !binding.titleAddress) {
+        return E_INVALIDARG;
+    }
     ScarlettResourceAddressRegistry::SpanMetadata metadata{};
-    // Selecting a record by native identity alone could return a sibling window.
-    if (!registry || !token || !titleVa ||
-        !registry->TryPeekBufferMetadataAtAddress(native, titleVa, metadata, token) ||
-        !metadata.isProjectedBuffer || !metadata.exactBase) return false;
-    out.titleBase = titleVa;
-    out.token = token;
-    out.logicalBytes = metadata.backingBytes;
-    out.nativeOrigin = metadata.nativeBaseOffset;
-    return true;
+    if (!registry->TryPeekBufferMetadataAtAddress(binding.native.Get(), binding.titleAddress, metadata, binding.token) ||
+        !metadata.isProjectedBuffer || !metadata.exactBase ||
+        metadata.nativeBaseOffset != *binding.origin || metadata.backingBytes != binding.logicalBytes) {
+        return HRESULT_FROM_WIN32(ERROR_RETRY);
+    }
+    out.titleBase = binding.titleAddress;
+    out.token = binding.token;
+    out.logicalBytes = binding.logicalBytes;
+    out.nativeOrigin = *binding.origin;
+    return S_OK;
 }
 
 struct PointerBufferViewRange {
@@ -485,17 +488,19 @@ HRESULT ResolvePointerBufferViewRange(const PointerBufferWindow& window, DXGI_FO
 
 } // namespace
 
-HRESULT ScarlettDescriptorBridge::PrepareProjectedSrv(const ScarlettResource* proxy, ID3D12Resource* native,
+HRESULT ScarlettDescriptorBridge::PrepareProjectedSrv(const ScarlettResource::NativeBufferBinding& binding,
     const D3D12_SHADER_RESOURCE_VIEW_DESC* rawDesc, PendingRawMaterializeResult& result) const noexcept
 {
-    if (!proxy || !proxy->HasBufferProjection()) return S_FALSE;
+    if (!binding.origin) return S_FALSE;
+    auto* native = binding.native.Get();
     D3D12_SHADER_RESOURCE_VIEW_DESC input{};
     if (!native || !rawDesc || !view_reconcile_detail::ReadDescSafe(rawDesc, input) ||
         input.ViewDimension != D3D12_SRV_DIMENSION_BUFFER) return E_INVALIDARG;
     const auto nativeDesc = native->GetDesc();
     PointerBufferWindow window{};
-    if ((nativeDesc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0 ||
-        !ResolvePointerBufferWindow(resourceRegistry_.get(), proxy, native, nativeDesc, window)) return E_INVALIDARG;
+    if ((nativeDesc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0) return E_INVALIDARG;
+    const HRESULT resolved = ResolvePointerBufferWindow(resourceRegistry_.get(), binding, nativeDesc, window);
+    if (FAILED(resolved)) return resolved;
 
     const bool raw = (input.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0;
     const bool strided = !raw && (input.Buffer.Flags & view_reconcile_detail::kScarlettBufferFlagStridedTyped) != 0u;
@@ -532,19 +537,22 @@ HRESULT ScarlettDescriptorBridge::PrepareProjectedSrv(const ScarlettResource* pr
     return S_OK;
 }
 
-HRESULT ScarlettDescriptorBridge::PrepareProjectedUav(const ScarlettResource* proxy, ID3D12Resource* native,
-    const ScarlettResource* counterProxy, ID3D12Resource* nativeCounter,
+HRESULT ScarlettDescriptorBridge::PrepareProjectedUav(const ScarlettResource::NativeBufferBinding& binding,
+    const ScarlettResource::NativeBufferBinding& counterBinding,
     const D3D12_UNORDERED_ACCESS_VIEW_DESC* rawDesc, PendingRawMaterializeResult& result) const noexcept
 {
-    if ((!proxy || !proxy->HasBufferProjection()) && (!counterProxy || !counterProxy->HasBufferProjection()))
-        return S_FALSE;
+    if (!binding.origin && !counterBinding.origin) return S_FALSE;
+    auto* native = binding.native.Get();
+    auto* const nativeCounter = counterBinding.native.Get();
     D3D12_UNORDERED_ACCESS_VIEW_DESC input{};
     if (!native || !rawDesc || !view_reconcile_detail::ReadDescSafe(rawDesc, input) ||
         input.ViewDimension != D3D12_UAV_DIMENSION_BUFFER) return E_INVALIDARG;
     const auto nativeDesc = native->GetDesc();
     PointerBufferWindow window{};
-    if ((nativeDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0 ||
-        !ResolvePointerBufferWindow(resourceRegistry_.get(), proxy, native, nativeDesc, window)) return E_INVALIDARG;
+    if ((nativeDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0) return E_INVALIDARG;
+    const auto* const registry = resourceRegistry_.get();
+    const HRESULT resolved = ResolvePointerBufferWindow(registry, binding, nativeDesc, window);
+    if (FAILED(resolved)) return resolved;
 
     const bool raw = (input.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0;
     const bool strided = !raw && (input.Buffer.Flags & view_reconcile_detail::kScarlettBufferFlagStridedTyped) != 0u;
@@ -575,9 +583,15 @@ HRESULT ScarlettDescriptorBridge::PrepareProjectedUav(const ScarlettResource* pr
         srv_backing::BufferProjectionWindow counter{};
         const D3D12_RESOURCE_DESC counterDesc = nativeCounter->GetDesc();
         // The counter has its own registration and title origin, even for a zero title offset.
+        const HRESULT counterResolved = ResolvePointerBufferWindow(registry, counterBinding, counterDesc, counterWindow);
+        if (FAILED(counterResolved)) return counterResolved;
+        if (registry && binding.token && counterBinding.token && binding.registryId == registry->RegistryId() &&
+            counterBinding.registryId == binding.registryId &&
+            !registry->IsNativeBindingPairCurrent(native, binding.token, nativeCounter, counterBinding.token)) {
+            return HRESULT_FROM_WIN32(ERROR_RETRY);
+        }
         if (!desc.Buffer.StructureByteStride || desc.Format != DXGI_FORMAT_UNKNOWN ||
             (counterDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0 ||
-            !ResolvePointerBufferWindow(resourceRegistry_.get(), counterProxy, nativeCounter, counterDesc, counterWindow) ||
             !srv_backing::ResolveBufferProjectionWindow(titleBuffer.CounterOffsetInBytes, counterWindow.logicalBytes,
                 counterWindow.nativeOrigin, counterWindow.nativeWidth, counter) ||
             counter.remainingBytes < sizeof(UINT) ||

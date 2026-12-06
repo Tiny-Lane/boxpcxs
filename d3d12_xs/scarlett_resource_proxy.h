@@ -724,6 +724,8 @@ public:
         std::optional<UINT64> origin;
         UINT64 logicalBytes = 0ull;
         UINT64 token = 0ull;
+        UINT64 titleAddress = 0ull;
+        UINT64 registryId = 0ull;
 
         [[nodiscard]] bool TranslateRange(UINT64& offset, UINT64 bytes) const noexcept
         {
@@ -742,11 +744,12 @@ public:
         return SnapshotNativeBufferBinding();
     }
 
-    // CPU-staged copy sources can be inspected without allocating GPU storage.
+    // Inspect a binding without materializing a deferred resource.
     [[nodiscard]] NativeBufferBinding SnapshotNativeBufferBinding() const noexcept
     {
         AcquireSRWLockShared(&nativeLock_);
-        NativeBufferBinding binding{native_, nativeBufferOrigin_, scarlettDesc_.Width, registration_.Token()};
+        NativeBufferBinding binding{native_, nativeBufferOrigin_, scarlettDesc_.Width, registration_.Token(),
+            titleAddress_, TitleRegistrationRegistryId()};
         ReleaseSRWLockShared(&nativeLock_);
         return binding;
     }

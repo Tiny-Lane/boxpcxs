@@ -12197,6 +12197,26 @@ static int TestProjectedBufferViewPublication(bool pointerViews = false)
     if (pointerViews) {
         srv.Buffer = {2u, 2u, 0u, D3D12_BUFFER_SRV_FLAG_NONE};
         if (FAILED(bridge.CreateShaderResourceView(srcPointer.Get(), &srv, cpuSlot(0u), true))) return 1;
+        {
+            // Registration tokens are local to a bridge. Sharing the desktop
+            // device and allocation does not make the title windows equivalent.
+            const auto foreignRegistry = pc_compat::ScarlettResourceAddressRegistry::Create();
+            ComPtr<ID3D12Resource> foreign;
+            auto foreignDesc = backing->GetDesc();
+            foreignDesc.Width = kLogicalBytes;
+            if (!foreignRegistry || FAILED(ScarlettResource::Wrap(backing.Get(), srcTitle, kLogicalBytes,
+                    true, IID_PPV_ARGS(&foreign), foreignRegistry, &foreignDesc, {}, 0ull))) return 2;
+            auto* const foreignProxy = ScarlettResource::TryFromResource(foreign.Get());
+            auto* const localProxy = ScarlettResource::TryFromResource(srcPointer.Get());
+            if (!foreignProxy || !localProxy ||
+                foreignProxy->BufferProjectionToken() != localProxy->BufferProjectionToken()) return 2;
+            const HRESULT foreignHr = bridge.CreateShaderResourceView(foreign.Get(), &srv, cpuSlot(8u));
+            if (foreignHr != E_INVALIDARG) {
+                std::printf("FAIL: pointer SRV selected a foreign title window with a colliding token (hr=0x%08lX)\n",
+                    static_cast<DWORD>(foreignHr));
+                return 1;
+            }
+        }
         srv.Format = DXGI_FORMAT_R32_TYPELESS;
         srv.Buffer = {0u, 4u, 0u, D3D12_BUFFER_SRV_FLAG_RAW};
         if (FAILED(bridge.CreateShaderResourceView(srcPointer.Get(), &srv, cpuSlot(1u)))) return 1;

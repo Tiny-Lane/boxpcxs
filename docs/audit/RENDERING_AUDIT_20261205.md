@@ -331,6 +331,11 @@ XMem 映射代次 85915 与注册表代次 28080 在四个窗口的观察前后�
 - 基线回归证实后加入窗口的有效 XMem 租约与初始共享 backing 的租约是两个对象，按对象地址判等会漏掉后加入窗口。同一次基线还复现了 2 字节尾部因 DWORD 向下取整而未生成回读。回读现在按 token 验证各自的租约，普通投影也只回写 GPU 快照中实际变化的字节。预快照独立于标题条件渲染，Shader 仍执行原条件。 [晚加入基线](../../cache/shader-byte-readback-20261206/control-joined.log) · [尾部基线](../../cache/shader-byte-readback-20261206/control-tail.log) · [回读实现](../../d3d12_xs/memory/scarlett_texture_readback.cpp)
 - 真实 Compute 原子加一验证了晚加入窗口只收到变化的字节，保留同一 DWORD 中独立更新的 CPU 字节。用真实 GPU 谓词抑制 Dispatch 时，CPU 侧四字节全部保留。普通投影回归还验证了两字节尾部和替换映射保护。比较前后的快照只能证明可观察的值变化，仍需把完整 Shader 写入证据与实际提交及迁移关联。 [晚加入 Shader 回归](../../cache/shader-byte-readback-20261206/oracle-join-shader.log) · [投影尾部回归](../../cache/shader-byte-readback-20261206/oracle-projected-compute-readback.log)
 
+### 12-06 资源指针描述符的绑定快照
+
+- 两个注册表使用相同令牌、标题 VA 和原生 Buffer、但使用不同窗口偏移时，旧 SRV 创建返回成功并选用了另一注册表的窗口。SRV、UAV 及计数器现在各自保留原生资源、逻辑长度、偏移和注册表身份的同一快照。UAV 的数据和计数器属于同一注册表时，会在一次读锁内核对两条绑定。 [修复前对照](../../cache/uma-buffer-view-snapshot-20261206/before.log) · [投影解码](../../d3d12_xs/descriptors/descriptor_raw_views.cpp)
+- GPU 回归验证了资源指针和地址描述符的窗口偏移、独立计数器写入与退休、延迟描述符发布、WriteWatch 和 RAW shadow。连续扩容、队列回归、D3D12 全量及 GDKX 261000 ABI 校验通过。已发布描述符仍需在实机热切换时联动重建。 [资源指针 GPU 回读](../../cache/uma-buffer-view-snapshot-20261206/projected-pointer-view.log) · [扩容回归](../../cache/uma-buffer-view-snapshot-20261206/expand.log) · [全量回归](../../cache/uma-buffer-view-snapshot-20261206/full.log) · [GDKX ABI](../../cache/uma-buffer-view-snapshot-20261206/gdkx-abi.log)
+
 ## 旧报告整理
 
 - 分段诊断完成后已撤除临时探针，并重建常规 D3D12 DLL。D3D12 全量测试和 GDKX ABI 校验通过。对应诊断 DLL 和逐份通过 SHA-256 比对的 PSO 库、2,197 项 Graphics 回放及迁移标记共 528,510,797 字节移入回收站。保留前一轮的原件和本轮的逐项预热结果、分段、求解及实机报告。 [常规构建](../../cache/physical-layout-verify-20261206-093226/clean-d3d12-build-and-tests.log) · [ABI 校验](../../cache/physical-layout-verify-20261206-093226/d3d12-sdk-abi.log) · [本轮预热结果](../../../vicebox/cache/wall-floor-1206-004154/audit-alias-layout-20261206-093226/graphics-batch-results.json)

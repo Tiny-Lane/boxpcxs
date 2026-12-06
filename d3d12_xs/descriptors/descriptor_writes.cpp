@@ -197,10 +197,15 @@ HRESULT ScarlettDescriptorBridge::CreateShaderResourceView(ID3D12Resource* resou
     bool skipReconcileForTrustedBuffer)
 {
     ScarlettResource* sr = resource ? ScarlettResource::TryFromResource(resource) : nullptr;
+    ScarlettResource::NativeBufferBinding nativeBinding;
     if (skipReconcileForTrustedBuffer && resource && desc &&
-        (!sr || (!sr->MayMaterializeProjectedBuffer() && !sr->HasBufferProjection()))) {
-        return Write<&ID3D12Device::CreateShaderResourceView>(
-            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest, resource, desc);
+        (!sr || !sr->MayMaterializeProjectedBuffer())) {
+        if (sr) nativeBinding = sr->SnapshotNativeBufferBinding();
+        if (!nativeBinding.origin) {
+            return Write<&ID3D12Device::CreateShaderResourceView>(
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest,
+                nativeBinding.native ? nativeBinding.native.Get() : resource, desc);
+        }
     }
     const D3D12_SHADER_RESOURCE_VIEW_DESC* const rawDesc = desc;
     ComPtr<ScarlettResource> gpuAliasProxy;
@@ -236,17 +241,16 @@ HRESULT ScarlettDescriptorBridge::CreateShaderResourceView(ID3D12Resource* resou
             return RecordLazyShaderResourceView(sr, desc, dest);
         }
     }
-    ID3D12Resource* projectedNative = nullptr;
-    if (sr && (sr->MayMaterializeProjectedBuffer() || sr->HasBufferProjection())) {
+    if (sr && sr->ScarlettDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
         // A first materialization may select a different native origin. Use
         // the original title view before any ordinary desktop reconciliation.
-        projectedNative = sr->EnsureNative();
-        if (!projectedNative) {
+        if (!nativeBinding.native) nativeBinding = sr->AcquireNativeBufferBinding();
+        if (!nativeBinding.native) {
             Invalidate(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);
             return E_OUTOFMEMORY;
         }
         PendingRawMaterializeResult projected{};
-        HRESULT hr = PrepareProjectedSrv(sr, projectedNative, rawDesc, projected);
+        HRESULT hr = PrepareProjectedSrv(nativeBinding, rawDesc, projected);
         if (hr != S_FALSE) {
             if (hr == S_OK) hr = WriteDecodedBufferView(projected, dest);
             if (FAILED(hr)) Invalidate(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);
@@ -267,7 +271,10 @@ HRESULT ScarlettDescriptorBridge::CreateShaderResourceView(ID3D12Resource* resou
         return DXGI_ERROR_UNSUPPORTED;
     }
     const bool hadInputResource = (resource != nullptr);
-    if (sr) resource = projectedNative ? projectedNative : sr->EnsureNative();
+    if (sr) {
+        if (!nativeBinding.native) nativeBinding = sr->AcquireNativeBufferBinding();
+        resource = nativeBinding.native.Get();
+    }
     if (hadInputResource && !resource) {
         Invalidate(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);
         return E_OUTOFMEMORY;
@@ -298,17 +305,21 @@ HRESULT ScarlettDescriptorBridge::CreateUnorderedAccessView(ID3D12Resource* reso
     }
     auto* original = resource;
     const D3D12_UNORDERED_ACCESS_VIEW_DESC* rawDesc = desc;
-    const auto* const counterProxy = counter ? ScarlettResource::TryFromResource(counter) : nullptr;
-    resource = sr ? sr->EnsureNative() : resource;
-    auto* const nativeCounter = counter ? ScarlettResource::Unwrap(counter) : nullptr;
+    auto* const counterProxy = ScarlettResource::TryFromResource(counter);
+    const auto binding = sr ? sr->AcquireNativeBufferBinding() :
+        ScarlettResource::NativeBufferBinding{ComPtr<ID3D12Resource>(resource)};
+    const auto counterBinding = counterProxy ? counterProxy->AcquireNativeBufferBinding() :
+        ScarlettResource::NativeBufferBinding{ComPtr<ID3D12Resource>(counter)};
+    resource = binding.native.Get();
+    auto* const nativeCounter = counterBinding.native.Get();
     if ((original && !resource) || (counter && !nativeCounter)) {
         // An explicit null view can only originate from a null resource argument.
         Invalidate(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);
         return E_FAIL;
     }
-    if ((sr && sr->HasBufferProjection()) || (counterProxy && counterProxy->HasBufferProjection())) {
+    if (binding.origin || counterBinding.origin) {
         PendingRawMaterializeResult projected{};
-        HRESULT hr = PrepareProjectedUav(sr, resource, counterProxy, nativeCounter, rawDesc, projected);
+        HRESULT hr = PrepareProjectedUav(binding, counterBinding, rawDesc, projected);
         if (hr != S_FALSE) {
             if (hr == S_OK) hr = WriteDecodedBufferView(projected, dest);
             if (FAILED(hr)) Invalidate(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);

@@ -373,6 +373,8 @@ public:
 
     // Checks an exact registration even when a newer alias of this native resource also exists.
     [[nodiscard]] bool IsNativeBindingCurrent(const ID3D12Resource* native, UINT64 token) const noexcept;
+    [[nodiscard]] bool IsNativeBindingPairCurrent(const ID3D12Resource* first, UINT64 firstToken,
+        const ID3D12Resource* second, UINT64 secondToken) const noexcept;
 
     // Resolves the newest active registration for a live unwrapped native resource.
     bool ResolveByNative(ID3D12Resource* native, ResolvedEntry& out) noexcept;

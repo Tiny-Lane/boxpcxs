@@ -2345,6 +2345,20 @@ bool ScarlettResourceAddressRegistry::IsNativeBindingCurrent(
     return found != entriesByToken_.end() && found->second.native == native;
 }
 
+bool ScarlettResourceAddressRegistry::IsNativeBindingPairCurrent(
+    const ID3D12Resource* first, UINT64 firstToken, const ID3D12Resource* second, UINT64 secondToken) const noexcept
+{
+    if (!first || !second || !firstToken || !secondToken) return false;
+    // A writer can replace both registrations in one transaction. Checking
+    // them separately could accept one from before and one from after it.
+    ScopedReadLock lock(sync_->stripes[ThreadLocalCache::GetStripeIndex(ThreadLocalCache::TryGet())]);
+    const auto matches = [&](const ID3D12Resource* native, UINT64 token) {
+        const auto found = entriesByToken_.find(token);
+        return found != entriesByToken_.end() && found->second.native == native;
+    };
+    return matches(first, firstToken) && matches(second, secondToken);
+}
+
 bool ScarlettResourceAddressRegistry::ResolveByNative(ID3D12Resource* native, ResolvedEntry& out) noexcept
 {
     return ResolveByNative(native, out, ResolveOptions{});
