@@ -677,15 +677,22 @@ Targeted coverage in `d3d12_xs_binding_uma_coherency_test.exe` includes `--root-
   and operation. It reports the verified title binding, native range and CPU
   alias. A replaced or ambiguous registration leaves the sample unavailable.
   Each target allows up to 64 CPU samples of 8 KiB each.
-  `PC_COMPAT_D3D12_TERRAIN_PACK_STAGING_TITLE` optionally takes a bounded
-  title range, such as `0x314f3f80,0x5d0`. The prologue snapshots only the
-  intersecting bytes in its actual UPLOAD slice. The `terrain-pack-staging`
-  record includes the source and destination offsets, binding token and
-  submitted queue fence. The staging window spans eight preceding scenes
-  plus the target, with up to eight overlapping copies per native submission
-  and 64 per target. Establish the staging-to-Pack order from the archive
-  before comparing the capture files. A title-window or capacity miss leaves
-  the CPU sample and existing GPU sample independently usable.
+  `PC_COMPAT_D3D12_TERRAIN_PACK_STAGING_NATIVE` selects a binding token and
+  half-open native byte range, such as `1,0x5b00000,0x6e00000`. The range is
+  relative to the buffer and follows a relocated title address. The legacy
+  `PC_COMPAT_D3D12_TERRAIN_PACK_STAGING_TITLE` selects a title start and byte
+  length when there is no valid native selector. The prologue clips each
+  actual UPLOAD copy to the selected range and splits the overlap into files
+  of at most 256 KiB. One file can serve overlapping targets. Each record
+  carries the original and clipped offsets, binding token, actual bytes
+  written and submitted queue fence.
+  `PC_COMPAT_D3D12_TERRAIN_PACK_STAGING_PREROLL` defaults to 16 preceding
+  scenes and accepts values from 0 through 32. Each native submission can
+  snapshot up to 4 MiB. Each target can use up to 4096 slices and 64 MiB by
+  default. `PC_COMPAT_D3D12_TERRAIN_PACK_STAGING_TARGET_MIB` accepts 1 through
+  128 MiB. A staging-limit record reports the first gap of each kind. Use the
+  archive to confirm the copy-to-Pack order before comparing bytes. The
+  staging window can include uploads earlier than the sync archive opens.
   Run `tools/verify_scene_capture.ts` for each requested scene and attach
   its JSON result beside the raw files. A short write, a missing or capped
   archive, an incomplete draw, or ambiguous producer provenance produces

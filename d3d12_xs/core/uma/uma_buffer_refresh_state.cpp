@@ -2636,11 +2636,12 @@ public:
                     }
                     outUpload.list->CopyBufferRegion(
                         c.dst.Get(), dstOffset, c.src.Get(), srcOffset, slice.bytes);
-                    if (stagingTargets && c.record && slice.dstOffset <= UINT64_MAX - c.record->titleBaseAddr) {
+                    if (stagingTargets) {
+                        const UINT64 title = c.record && slice.dstOffset <= UINT64_MAX - c.record->titleBaseAddr
+                            ? c.record->titleBaseAddr + slice.dstOffset : 0ull;
                         terrain_pack_source_capture::CaptureStaging(outUpload.stagingCapture, stagingTargets, captureScene,
-                            recordedCopies, *c.dst.Get(), dstOffset, *c.src.Get(), srcOffset,
-                            c.record->titleBaseAddr + slice.dstOffset, c.binding.token, slice.bytes,
-                            static_cast<UINT>(c.record->domain));
+                            recordedCopies, *c.dst.Get(), dstOffset, *c.src.Get(), srcOffset, title,
+                            c.binding.token, slice.bytes, c.record ? static_cast<UINT>(c.record->domain) : 0u);
                     }
                     if (trackOwnership) {
                         outUpload.writableBufferOwnership.push_back(

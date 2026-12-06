@@ -2980,7 +2980,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     if (SUCCEEDED(result)) {
                         const UINT64 umaRecStart = phaseProfileEnabled ? queryNowTicks() : 0ull;
                         const UINT stagingScene = self->activePassShared &&
-                            pc_compat::terrain_pack_source_capture::StagingWindow().begin
+                            pc_compat::terrain_pack_source_capture::StagingSettings().Active()
                             ? self->activePassShared->NextCaptureFrame().scene : 0u;
                         const HRESULT umaHr = PrepareUmaBufferPrologueUpload(
                             queueDesktopDevice, queueType, umaBufferUpload, stagingScene);
