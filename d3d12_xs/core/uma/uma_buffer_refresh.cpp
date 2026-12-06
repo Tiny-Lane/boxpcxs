@@ -1,4 +1,5 @@
 #include "uma_buffer_refresh_internal.h"
+#include "uma_sync_shared.h"
 
 #include "../../memory/scarlett_mapped_identity.h"
 #include "../../memory/scarlett_memory_domains.h"
@@ -131,6 +132,30 @@ PageGpuCoverage ClassifyPageGpuWritten(
         return PageGpuCoverage::Full;
     }
     return PageGpuCoverage::Partial;
+}
+
+UINT64 ProjectedPageUploadHashKey(
+    UINT64 pageOff, UINT64 pageLen, PageGpuCoverage coverage,
+    const std::vector<pc_compat::GpuWrittenResourceTracker::ByteRange>& gpuRanges) noexcept
+{
+    // A hash from a clipped upload is valid only under the same protection.
+    // Ignore ownership changes elsewhere in the native buffer.
+    if (coverage == PageGpuCoverage::None) return 0ull;
+    if (coverage == PageGpuCoverage::Full) return UINT64_MAX;
+    using pc_compat::d3d12_internal::cmdlist3d::uma_internal::SplitMix64;
+    const UINT64 pageEnd = pageOff + pageLen;
+    const auto first = std::upper_bound(
+        gpuRanges.begin(), gpuRanges.end(), pageOff,
+        [](UINT64 value, const pc_compat::GpuWrittenResourceTracker::ByteRange& r) noexcept {
+            return value < r.end;
+        });
+    UINT64 key = 0ull;
+    for (auto it = first; it != gpuRanges.end() && it->begin < pageEnd; ++it) {
+        const UINT64 begin = (std::max)(it->begin, pageOff) - pageOff;
+        const UINT64 end = (std::min)(it->end, pageEnd) - pageOff;
+        key = SplitMix64(key ^ (begin << 32u) ^ end);
+    }
+    return key == 0ull || key == UINT64_MAX ? 1ull : key;
 }
 
 UINT64 QueryRangeRadixMax(
@@ -2896,6 +2921,8 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                 }
                 const bool hadHash = rec->HasSubPageHash(p);
                 const bool overlapsGpu = (gpuCov != PageGpuCoverage::None);
+                const UINT64 uploadHashKey = binding.isProjectedBuffer && rec->domain == SyncDomain::SectionOrNoWw
+                    ? ProjectedPageUploadHashKey(pageOff, pageLen, gpuCov, tls.gpuWrittenRanges) : 0ull;
                 // Explicit per-4K DirectStorage / readback write over a GPU-written page
                 // must upload even if CPU RAM happens to match an older baseline hash.
                 const bool explicitDirectStorageOverGpu = overlapsGpu && pageRadixDirty && !isRealVehRoFault;
@@ -2907,7 +2934,7 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                     if (hadHash && !ctx.forceRescan && !explicitDirectStorageOverGpu) {
                         if (HashAndProbeCpuUmaRangeGuarded(
                                 pageCpuVa, static_cast<size_t>(pageLen), h, hasNonZero, useFastWbHash)) {
-                            if (rec->subPageHashes[p] == h) {
+                            if (rec->subPageHashes[p] == (h ^ uploadHashKey)) {
                                 ++blockPagesHashed;
                                 ++localHashSkips;
                                 if (isStreaming) {
@@ -2974,21 +3001,22 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                     ++localHashHotSub;
                     ++localHashNonStream;
                 }
-                if (hadHash && rec->subPageHashes[p] == h && !ctx.forceRescan && !explicitDirectStorageOverGpu) {
+                const UINT64 uploadHash = h ^ uploadHashKey;
+                if (hadHash && rec->subPageHashes[p] == uploadHash && !ctx.forceRescan && !explicitDirectStorageOverGpu) {
                     ++localHashSkips;
                     continue;
                 }
                 blockHadHashChange = true;
-                try {
-                    pendingSubHashes.push_back(PendingSubHashCommit{p, h});
-                } catch (...) {
-                }
                 // Allow CPU zero-writes to overwrite a GPU-written virgin page ONLY on an
                 // explicit per-4K DirectStorage radix dirty mark (not a coarse 64 KiB VEH fault,
                 // which stamps all 16 4-KiB subpages of the faulted 64 KiB block).
                 const bool allowVirginZeroReclaim = explicitDirectStorageOverGpu;
                 if (!binding.isProjectedBuffer && !hadHash && !hasNonZero &&
                     !rec->IsPageUploaded(p) && !allowVirginZeroReclaim) {
+                    try {
+                        pendingSubHashes.push_back(PendingSubHashCommit{p, h});
+                    } catch (...) {
+                    }
                     ++localZeroSkips;
                     continue;
                 }
@@ -3012,6 +3040,7 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                             pendingUploadedPageBits.push_back(p);
                         }
                     }
+                    pendingSubHashes.push_back(PendingSubHashCommit{p, uploadHash});
                 } catch (...) {
                 }
             }

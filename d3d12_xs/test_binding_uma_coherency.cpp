@@ -10885,6 +10885,40 @@ static int TestProjectedUmaRefresh()
     refresh.listGeneration = 5u;
     if (!verifyBindless(1u, a[0], lastB, "same-frame incremental bindless upload uses the new token")) return 1;
     std::puts("PASS: PHASE26 direct-bindless projected SRVs survive full sweep and same-frame token replacement");
+
+    refresh.deferGpuCopyToPrologue = false;
+    refresh.deferSyncToSubmit = false;
+    refresh.listKey = nullptr;
+    refresh.listIdentity = 0ull;
+    refresh.listGeneration = 0ull;
+    if (!reset()) return 2;
+    // Give the GPU another word on the same page. A[2] and A[4] remain
+    // unchanged in title memory throughout the protection changes.
+    list->CopyBufferRegion(parent.Get(), nativeA + 16u, upload.Get(), 0u, sizeof(UINT32));
+    if (FAILED(list->Close()) || !submit() || !reset()) return 2;
+    tracker.MarkWritten(parent.Get(), nativeA + 16u, nativeA + 20u);
+    const auto refreshA = [&]() {
+        return RefreshRegisteredUmaBufferAtVa(refresh, parent.Get(), titleA, pageBytes, aliasA.Token()).DidSync();
+    };
+    const auto readProtectedWords = [&](UINT32 expected2, UINT32 expected4) {
+        list->CopyBufferRegion(readback.Get(), 0u, parent.Get(), 0u, totalBytes);
+        if (FAILED(list->Close()) || !submit() || FAILED(readback->Map(0u, &allBytes, &mapped)) || !mapped) return false;
+        const auto* const words = static_cast<const UINT32*>(mapped);
+        const auto* const outA = words + nativeA / sizeof(UINT32);
+        const bool match = words[0] == seed && outA[0] == a[0] && outA[2] == expected2 &&
+            outA[4] == expected4 && words[nativeB / sizeof(UINT32)] == lastB;
+        if (!match) std::printf("  expected protected words %08X/%08X, read %08X/%08X\n",
+                                expected2, expected4, outA[2], outA[4]);
+        readback->Unmap(0u, &noAccess);
+        return match && reset();
+    };
+    (void)refreshA();
+    if (!check(readProtectedWords(seed, seed) && !refreshA(), "unchanged protection reuses the clipped hash") ||
+        !check(tracker.ClearWrittenRange(parent.Get(), nativeA + 8u, nativeA + 12u, totalBytes) &&
+                   refreshA() && readProtectedWords(a[2], seed), "release one word and preserve its GPU neighbor") ||
+        !check(tracker.ClearWrittenRange(parent.Get(), nativeA + 16u, nativeA + 20u, totalBytes) &&
+                   refreshA() && readProtectedWords(a[2], a[4]), "release the last word and upload the unchanged CPU zero")) return 1;
+    std::puts("PASS: PHASE26 projected UMA uploads a released word even when the CPU page hash stays the same");
     return 0;
 }
 
