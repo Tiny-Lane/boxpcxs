@@ -1,5 +1,6 @@
 #include "scarlett_command_submission.h"
 #include "d3d12_xs_abi.h"
+#include "memory/scarlett_mapped_identity.h"
 #include "translated/compute_resource_access.h"
 
 // The queue-sync executable links only the submission object. Exercise the
@@ -751,7 +752,136 @@ static bool TestDescriptorPressureDrainEventWake(ID3D12Device* device)
     return ok;
 }
 
-int main()
+static bool TestPhysicalLayoutSubmission(ID3D12Device& device, HMODULE xmem)
+{
+    using pc_compat::mapped_identity::AcquireDirectPhysicalLayoutLease;
+    using pc_compat::mapped_identity::PhysicalLayoutLease;
+    using pc_compat::mapped_identity::TryGetStableMappingGeneration;
+    using Allocate = BOOL(WINAPI*)(ULONGLONG, PULONG_PTR, PULONG_PTR);
+    using Map = PVOID(WINAPI*)(PVOID, ULONG_PTR, PULONG_PTR);
+    using Free = BOOL(WINAPI*)(ULONG_PTR, PULONG_PTR);
+    using Reserve = PVOID(WINAPI*)(PVOID, SIZE_T, DWORD, ULONGLONG, DWORD);
+    const auto allocate = std::bit_cast<Allocate>(GetProcAddress(xmem, "XMemAllocatePhysicalPages"));
+    const auto map = std::bit_cast<Map>(GetProcAddress(xmem, "XMemMapPhysicalPages"));
+    const auto free = std::bit_cast<Free>(GetProcAddress(xmem, "XMemFreePhysicalPages"));
+    const auto reserve = std::bit_cast<Reserve>(GetProcAddress(xmem, "XMemVirtualAlloc"));
+    constexpr SIZE_T kPage = 65536u;
+    constexpr DWORD kXboxMem64K = 0x20400000u;
+    ULONG_PTR count = 2u, pfns[2]{};
+    if (!allocate || !map || !free || !reserve ||
+        !allocate(kXboxMem64K | PAGE_READWRITE, &count, pfns) || count != 2u) return false;
+    void* const writer = reserve(nullptr, kPage, MEM_RESERVE | kXboxMem64K, 0x21u, PAGE_READWRITE);
+    void* const alias = reserve(nullptr, kPage, MEM_RESERVE | kXboxMem64K, 0x21u, PAGE_READWRITE);
+    if (!writer || !alias || map(writer, 1u, pfns) != writer || map(alias, 1u, pfns) != alias) return false;
+
+    const XMemCompatPhysicalAliasQuery windows[]{
+        {reinterpret_cast<UINT64>(writer), kPage},
+        {reinterpret_cast<UINT64>(alias), kPage}};
+    std::array<PhysicalLayoutLease, 1u> leases{};
+    const auto capture = [&] {
+        UINT64 generation = 0ull;
+        return TryGetStableMappingGeneration(generation) &&
+            AcquireDirectPhysicalLayoutLease(windows, generation, leases.front()) == S_OK;
+    };
+    if (!capture()) return false;
+
+    constexpr UINT kSentinel = 0xF05C19ABu;
+    std::memcpy(writer, &kSentinel, sizeof(kSentinel));
+    D3D12_RESOURCE_DESC buffer{};
+    buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    buffer.Width = kPage;
+    buffer.Height = 1u;
+    buffer.DepthOrArraySize = buffer.MipLevels = 1u;
+    buffer.SampleDesc.Count = 1u;
+    buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    const auto make = [&](D3D12_HEAP_TYPE type, D3D12_RESOURCE_STATES state, ComPtr<ID3D12Resource>& resource) {
+        const D3D12_HEAP_PROPERTIES props{
+            type, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        return SUCCEEDED(device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE,
+            &buffer, state, nullptr, IID_PPV_ARGS(resource.GetAddressOf())));
+    };
+    ComPtr<ID3D12Resource> upload, readback;
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandAllocator> alloc;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12Fence> gate;
+    constexpr D3D12_COMMAND_QUEUE_DESC queueDesc{D3D12_COMMAND_LIST_TYPE_COPY};
+    if (!make(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, upload) ||
+        !make(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, readback) ||
+        FAILED(device.CreateCommandQueue(&queueDesc, IID_PPV_ARGS(queue.GetAddressOf()))) ||
+        FAILED(device.CreateCommandAllocator(queueDesc.Type, IID_PPV_ARGS(alloc.GetAddressOf()))) ||
+        FAILED(device.CreateCommandList(0u, queueDesc.Type, alloc.Get(), nullptr, IID_PPV_ARGS(list.GetAddressOf()))) ||
+        FAILED(device.CreateFence(0u, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(gate.GetAddressOf())))) return false;
+
+    void* data = nullptr;
+    const D3D12_RANGE none{}, word{0u, sizeof(UINT)};
+    if (FAILED(upload->Map(0u, &none, &data)) || !data) return false;
+    std::memcpy(data, alias, sizeof(UINT));
+    upload->Unmap(0u, &word);
+    list->CopyBufferRegion(readback.Get(), 0u, upload.Get(), 0u, sizeof(UINT));
+    if (FAILED(list->Close())) return false;
+
+    ID3D12CommandList* const lists[]{list.Get()};
+    IUnknown* const keepAlive[]{alloc.Get(), upload.Get(), readback.Get()};
+    std::weak_ptr<XMemCompatPhysicalLayoutLease> submittedLease;
+    std::atomic<bool> observedLiveAtCompletion{false};
+    const std::unique_ptr<void, decltype(&CloseHandle)> published(
+        CreateEventW(nullptr, TRUE, FALSE, nullptr), CloseHandle);
+    if (!published) return false;
+    pc_compat::ScarlettCommandSubmission submission(queue.Get());
+    pc_compat::DeferredCompletionOptions completion{};
+    completion.onGpuComplete = pc_compat::CompletionCallback::Create([&](HRESULT status) noexcept {
+        observedLiveAtCompletion.store(SUCCEEDED(status) && !submittedLease.expired(), std::memory_order_release);
+        SetEvent(published.get());
+        return status;
+    });
+    UINT64 fence = UINT64_MAX;
+    bool executed = true;
+    const auto enqueue = [&] {
+        return submission.ExecuteWithCompletion(1u, lists, std::move(completion), &fence, keepAlive,
+            false, false, nullptr, &executed, 0u, {}, leases);
+    };
+    // Restore the same PFN after a remap so only the view serial can detect
+    // the stale physical observation. The rejected list can be resubmitted.
+    if (map(alias, 1u, pfns + 1u) != alias || map(alias, 1u, pfns) != alias ||
+        enqueue() != HRESULT_FROM_WIN32(ERROR_RETRY) || executed || fence != 0u ||
+        !completion.onGpuComplete || !capture()) return false;
+    submittedLease = leases.front();
+    if (FAILED(queue->Wait(gate.Get(), 1ull))) return false;
+    const HRESULT enqueued = enqueue();
+    leases.front().reset();
+    const bool heldWhileRemapped = SUCCEEDED(enqueued) && executed && fence != 0ull &&
+        map(alias, 1u, pfns + 1u) == alias && map(writer, 1u, nullptr) == writer &&
+        free(1u, pfns) && !submittedLease.expired();
+    // Always release the native queue wait, including after a failed assertion.
+    const HRESULT unblocked = gate->Signal(1ull);
+    if (!heldWhileRemapped || FAILED(unblocked) || FAILED(submission.Wait(fence)) ||
+        WaitForSingleObject(published.get(), 5000u) != WAIT_OBJECT_0 ||
+        !observedLiveAtCompletion.load(std::memory_order_acquire) ||
+        FAILED(readback->Map(0u, &word, &data)) || !data) return false;
+    UINT actual = 0u;
+    std::memcpy(&actual, data, sizeof(actual));
+    readback->Unmap(0u, &none);
+    if (actual != kSentinel || map(writer, 1u, pfns + 1u) != writer ||
+        !capture() || FAILED(queue->Wait(gate.Get(), 2ull))) return false;
+
+    // A small batch with no publication callback still needs to release
+    // physical sections after its fence, even if the title submits no more work.
+    submittedLease = leases.front();
+    const HRESULT withoutCallback = submission.Execute(1u, lists, &fence, keepAlive,
+        false, false, nullptr, &executed, 0u, {}, leases);
+    leases.front().reset();
+    const bool retained = SUCCEEDED(withoutCallback) && executed && !submittedLease.expired();
+    const HRESULT signaled = gate->Signal(2ull);
+    if (!retained || FAILED(signaled) || FAILED(submission.WaitForCompletion(fence))) return false;
+    const UINT64 deadline = GetTickCount64() + 5000ull;
+    while (!submittedLease.expired() && GetTickCount64() < deadline) Sleep(1u);
+    return submittedLease.expired() && map(alias, 1u, nullptr) == alias &&
+        map(writer, 1u, nullptr) == writer && VirtualFree(alias, 0u, MEM_RELEASE) &&
+        VirtualFree(writer, 0u, MEM_RELEASE) && free(1u, pfns + 1u);
+}
+
+int main(int argc, char** argv)
 {
     const HMODULE d3d = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     const auto create = d3d ? std::bit_cast<decltype(&D3D12CreateDevice)>(
@@ -759,6 +889,15 @@ int main()
     ComPtr<ID3D12Device> device;
     if (!create || FAILED(create(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.GetAddressOf()))))
         return 1;
+    if (argc == 2 && std::strcmp(argv[1], "--physical-layout-submission") == 0) {
+        HMODULE xmem = LoadLibraryW(L"..\\..\\xmem\\build\\xmem.dll");
+        if (!xmem) xmem = LoadLibraryW(L"xmem.dll");
+        const bool layout = xmem && TestPhysicalLayoutSubmission(*device.Get(), xmem);
+        if (xmem) FreeLibrary(xmem);
+        std::puts(layout ? "PASS: XMem alias admission, rejected retry, and GPU fence retention"
+                         : "FAIL: XMem alias admission or GPU fence retention");
+        return layout ? 0 : 1;
+    }
     const bool textureState = TestTextureStateAndAliasEpoch(*device.Get());
     std::puts(textureState ? "PASS: texture transitions and alias epoch reuse" : "FAIL: texture state or alias epoch");
     const bool ownership = TestGpuOwnership(*device.Get());

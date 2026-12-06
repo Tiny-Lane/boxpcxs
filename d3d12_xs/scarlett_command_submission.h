@@ -28,6 +28,8 @@
 #include <utility>
 #include <vector>
 
+struct XMemCompatPhysicalLayoutLease;
+
 namespace pc_compat {
 
 struct SubmissionTimings {
@@ -210,7 +212,8 @@ public:
                     SubmissionTimings* timings = nullptr,
                     bool* nativeExecuted = nullptr,
                     UINT commonPrologueCount = 0,
-                    std::span<const std::uint8_t> listNeedsDecayAfter = {});
+                    std::span<const std::uint8_t> listNeedsDecayAfter = {},
+                    std::span<const std::shared_ptr<XMemCompatPhysicalLayoutLease>> physicalLayouts = {});
 
     // Submit translated lists with optional GPU-completion callbacks and deferred
     // 64-bit writebacks. By default (waitForCpuVisibility == false), completion work
@@ -218,6 +221,8 @@ public:
     // order after the GPU reaches this batch's fence marker, while keepAlive COM
     // objects remain alive. Callers that require immediate CPU visibility before
     // returning can set completion.waitForCpuVisibility = true.
+    // A nonempty physicalLayouts set is validated at the native enqueue and
+    // retained with the batch through the completion callback and fence.
     HRESULT ExecuteWithCompletion(UINT count, ID3D12CommandList* const* lists,
                                   DeferredCompletionOptions&& completion,
                                   UINT64* completionValue = nullptr,
@@ -227,7 +232,8 @@ public:
                                   SubmissionTimings* timings = nullptr,
                                   bool* nativeExecuted = nullptr,
                                   UINT commonPrologueCount = 0,
-                                  std::span<const std::uint8_t> listNeedsDecayAfter = {});
+                                  std::span<const std::uint8_t> listNeedsDecayAfter = {},
+                                  std::span<const std::shared_ptr<XMemCompatPhysicalLayoutLease>> physicalLayouts = {});
 
     // Attaches deferred GPU-completion work (callbacks + 64-bit writebacks) to an
     // already-submitted batch identified by completionValue (for example after
@@ -325,6 +331,7 @@ private:
         HRESULT completionStatus = S_OK;
         Microsoft::WRL::ComPtr<IUnknown> singleObject;
         std::vector<Microsoft::WRL::ComPtr<IUnknown>> objects;
+        std::vector<std::shared_ptr<XMemCompatPhysicalLayoutLease>> physicalLayouts;
         std::vector<DeferredCompletionWrite64> deferredWrites;
         DeferredCompletionPublishFn publishWrite = nullptr;
         CompletionCallback onGpuComplete;

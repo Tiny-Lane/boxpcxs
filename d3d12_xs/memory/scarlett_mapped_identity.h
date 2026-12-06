@@ -13,6 +13,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
+#include <span>
 
 #include "../../xmem/xmem_region_metadata.h"
 
@@ -112,6 +114,56 @@ inline bool TryGetStableMappingGeneration(UINT64& generation) noexcept {
     }
     generation = 0ull;
     return query && query(&generation) && generation != 0ull;
+}
+
+using PhysicalLayoutLease = std::shared_ptr<XMemCompatPhysicalLayoutLease>;
+
+inline HRESULT AcquireDirectPhysicalLayoutLease(
+    std::span<const XMemCompatPhysicalAliasQuery> windows, UINT64 expectedGeneration,
+    PhysicalLayoutLease& out) noexcept {
+    out.reset();
+    if (windows.empty() || windows.size() > UINT32_MAX) return E_INVALIDARG;
+    HMODULE module = nullptr;
+    if (!GetModuleHandleExW(0, L"xmem.dll", &module)) return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
+    const auto acquire = reinterpret_cast<decltype(&XMemCompatAcquireDirectPhysicalLayoutLease)>(
+        GetProcAddress(module, "XMemCompatAcquireDirectPhysicalLayoutLease"));
+    const auto release = reinterpret_cast<decltype(&XMemCompatReleasePhysicalLayoutLease)>(
+        GetProcAddress(module, "XMemCompatReleasePhysicalLayoutLease"));
+    if (!acquire || !release) {
+        FreeLibrary(module);
+        return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+    }
+    XMemCompatPhysicalLayoutLease* lease = nullptr;
+    const HRESULT hr = acquire(windows.data(), static_cast<UINT32>(windows.size()), expectedGeneration, &lease);
+    if (FAILED(hr)) {
+        FreeLibrary(module);
+        return hr;
+    }
+    try {
+        // The runtime may release its own module reference before the fence
+        // worker retires the last submitted backing.
+        out = PhysicalLayoutLease(lease, [release, module](XMemCompatPhysicalLayoutLease* value) noexcept {
+            release(value);
+            FreeLibrary(module);
+        });
+    } catch (const std::bad_alloc&) {
+        // shared_ptr has already invoked the deleter on construction failure.
+        return E_OUTOFMEMORY;
+    }
+    return S_OK;
+}
+
+inline HRESULT WithPhysicalLayoutLeases(
+    std::span<const XMemCompatPhysicalLayoutLease* const> leases,
+    XMemCompatPhysicalLayoutOperation operation, void* context) noexcept {
+    if (leases.size() > UINT32_MAX) return E_INVALIDARG;
+    // The nonempty owning lease set keeps the module loaded for this call.
+    const auto module = GetModuleHandleW(L"xmem.dll");
+    if (!module) return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
+    const auto submit = reinterpret_cast<decltype(&XMemCompatWithPhysicalLayoutLeases)>(
+        GetProcAddress(module, "XMemCompatWithPhysicalLayoutLeases"));
+    if (!submit) return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+    return submit(leases.data(), static_cast<UINT32>(leases.size()), operation, context);
 }
 
 // Translates Xbox dual-mapped virtual alias pools (e.g. GPU Pool B -> CPU Pool A) via xmem.dll.

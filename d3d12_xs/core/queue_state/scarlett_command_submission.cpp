@@ -253,13 +253,14 @@ HRESULT ScarlettCommandSubmission::Execute(UINT count, ID3D12CommandList* const*
                                            SubmissionTimings* timings,
                                            bool* nativeExecuted,
                                            UINT commonPrologueCount,
-                                           std::span<const std::uint8_t> listNeedsDecayAfter)
+                                           std::span<const std::uint8_t> listNeedsDecayAfter,
+                                           std::span<const mapped_identity::PhysicalLayoutLease> physicalLayouts)
 {
     DeferredCompletionOptions noCompletion{};
     return ExecuteWithCompletion(
         count, lists, std::move(noCompletion), completionValue,
         keepAlive, listDevicesPrevalidated, keepAliveAlreadyDeduplicated, timings,
-        nativeExecuted, commonPrologueCount, listNeedsDecayAfter);
+        nativeExecuted, commonPrologueCount, listNeedsDecayAfter, physicalLayouts);
 }
 
 HRESULT ScarlettCommandSubmission::ExecuteWithCompletion(UINT count, ID3D12CommandList* const* lists,
@@ -271,7 +272,8 @@ HRESULT ScarlettCommandSubmission::ExecuteWithCompletion(UINT count, ID3D12Comma
                                                          SubmissionTimings* timings,
                                                          bool* nativeExecuted,
                                                          UINT commonPrologueCount,
-                                                         std::span<const std::uint8_t> listNeedsDecayAfter)
+                                                         std::span<const std::uint8_t> listNeedsDecayAfter,
+                                                         std::span<const mapped_identity::PhysicalLayoutLease> physicalLayouts)
 {
     if (nativeExecuted) *nativeExecuted = false;
     if (completionValue) {
@@ -286,6 +288,21 @@ HRESULT ScarlettCommandSubmission::ExecuteWithCompletion(UINT count, ID3D12Comma
     // processed and released after mutex_ is unlocked.
     std::vector<Batch> inlineFallback;
     Batch batch;
+    std::vector<const XMemCompatPhysicalLayoutLease*> layoutHandles;
+    if (!physicalLayouts.empty()) {
+        try {
+            batch.physicalLayouts.assign(physicalLayouts.begin(), physicalLayouts.end());
+            layoutHandles.reserve(batch.physicalLayouts.size());
+            for (const auto& layout : batch.physicalLayouts) {
+                if (!layout) return E_INVALIDARG;
+                layoutHandles.push_back(layout.get());
+            }
+        } catch (const std::bad_alloc&) {
+            return E_OUTOFMEMORY;
+        } catch (const std::length_error&) {
+            return E_OUTOFMEMORY;
+        }
+    }
     const auto publicationStatus = completion.waitForCpuVisibility ? completion.publication.status : nullptr;
     const bool hasCompletionWork =
         !completion.writes.empty() || static_cast<bool>(completion.onGpuComplete) || static_cast<bool>(completion.publication);
@@ -469,19 +486,7 @@ HRESULT ScarlettCommandSubmission::ExecuteWithCompletion(UINT count, ID3D12Comma
     pendingKeepAliveObjects_ += addedKeepAlive;
     AddPendingDeferredWrites(addedDeferredWrites);
     const UINT64 nextFenceValue = lastAttemptedValue_ + 1;
-    if (useInlineSlots) {
-        for (UINT i = 0; i < count; ++i) {
-            *inFlightSlots[i] = nextFenceValue;
-        }
-    } else {
-        for (UINT i = 0; i < count; ++i) {
-            inFlightLists_.find(lists[i])->second = nextFenceValue;
-        }
-    }
 
-    sync_diag::Note(sync_diag::NativeSubmit, sync_diag::Ptr(queue_.Get()),
-        sync_diag::Ptr(fence_.Get()), lastAttemptedValue_ + 1, count,
-        sync_diag::Ptr(lists[0]), sync_diag::Ptr(lists[count - 1]), commonPrologueCount);
     const uint64_t execStart = timings ? QueryTicks() : 0ull;
     // Diagnostic markers have their own fence and never participate in
     // resource retirement, title signals or the global write ordering.
@@ -497,44 +502,75 @@ HRESULT ScarlettCommandSubmission::ExecuteWithCompletion(UINT count, ID3D12Comma
             sync_diag::Ptr(lists[first + length - 1]), first, length);
     };
     UINT nativeCalls = 0;
-    if (decayBetweenLists_ && count > 1u) {
-        if (!listNeedsDecayAfter.empty()) {
-            // Coalesce maximal runs where every list before the tail provably
-            // leaves no resources implicitly promoted out of COMMON.
-            UINT groupStart = 0;
-            while (groupStart < count) {
-                UINT groupEnd = groupStart;
-                while (groupEnd + 1u < count) {
-                    const bool needsDecay =
-                        (groupEnd >= commonPrologueCount) && (listNeedsDecayAfter[groupEnd] != 0u);
-                    if (needsDecay) {
-                        break;
+    auto enqueueNative = [&]() noexcept -> HRESULT {
+        sync_diag::Note(sync_diag::NativeSubmit, sync_diag::Ptr(queue_.Get()),
+            sync_diag::Ptr(fence_.Get()), nextFenceValue, count,
+            sync_diag::Ptr(lists[0]), sync_diag::Ptr(lists[count - 1]), commonPrologueCount);
+        if (decayBetweenLists_ && count > 1u) {
+            if (!listNeedsDecayAfter.empty()) {
+                // Coalesce maximal runs where every list before the tail provably
+                // leaves no resources implicitly promoted out of COMMON.
+                UINT groupStart = 0;
+                while (groupStart < count) {
+                    UINT groupEnd = groupStart;
+                    while (groupEnd + 1u < count) {
+                        const bool needsDecay =
+                            (groupEnd >= commonPrologueCount) && (listNeedsDecayAfter[groupEnd] != 0u);
+                        if (needsDecay) {
+                            break;
+                        }
+                        ++groupEnd;
                     }
-                    ++groupEnd;
+                    const UINT groupLen = (groupEnd - groupStart) + 1u;
+                    queue_->ExecuteCommandLists(groupLen, lists + groupStart);
+                    progress(groupStart, groupLen);
+                    ++nativeCalls;
+                    groupStart = groupEnd + 1u;
                 }
-                const UINT groupLen = (groupEnd - groupStart) + 1u;
-                queue_->ExecuteCommandLists(groupLen, lists + groupStart);
-                progress(groupStart, groupLen);
-                ++nativeCalls;
-                groupStart = groupEnd + 1u;
+            } else {
+                // Translated lists rely on implicit promotion from COMMON.
+                // Only prologues that explicitly restore their buffers to COMMON
+                // can share a native call with the first consumer.
+                const UINT firstGroup = commonPrologueCount + 1;
+                queue_->ExecuteCommandLists(firstGroup, lists);
+                progress(0, firstGroup);
+                for (UINT i = firstGroup; i < count; ++i) {
+                    queue_->ExecuteCommandLists(1u, lists + i);
+                    progress(i, 1);
+                }
+                nativeCalls = count - commonPrologueCount;
             }
         } else {
-            // Translated lists rely on implicit promotion from COMMON.
-            // Only prologues that explicitly restore their buffers to COMMON
-            // can share a native call with the first consumer.
-            const UINT firstGroup = commonPrologueCount + 1;
-            queue_->ExecuteCommandLists(firstGroup, lists);
-            progress(0, firstGroup);
-            for (UINT i = firstGroup; i < count; ++i) {
-                queue_->ExecuteCommandLists(1u, lists + i);
-                progress(i, 1);
-            }
-            nativeCalls = count - commonPrologueCount;
+            queue_->ExecuteCommandLists(count, lists);
+            progress(0, count);
+            nativeCalls = 1;
+        }
+        return S_OK;
+    };
+    const HRESULT enqueueHr = layoutHandles.empty() ? enqueueNative() :
+        mapped_identity::WithPhysicalLayoutLeases(layoutHandles, [](void* context) noexcept -> HRESULT {
+            return (*static_cast<decltype(enqueueNative)*>(context))();
+        }, &enqueueNative);
+    if (FAILED(enqueueHr)) {
+        // Restore ownership to the caller on rejection before any native list
+        // has executed. Release batch references outside the queue lock.
+        batch = std::move(Pending().back());
+        Pending().pop_back();
+        completion.onGpuComplete = std::move(batch.onGpuComplete);
+        completion.publication = std::move(batch.publication);
+        pendingKeepAliveObjects_ -= addedKeepAlive;
+        SubPendingDeferredWrites(addedDeferredWrites);
+        EraseUnsubmittedLists(count, lists);
+        return enqueueHr;
+    }
+    if (useInlineSlots) {
+        for (UINT i = 0; i < count; ++i) {
+            *inFlightSlots[i] = nextFenceValue;
         }
     } else {
-        queue_->ExecuteCommandLists(count, lists);
-        progress(0, count);
-        nativeCalls = 1;
+        for (UINT i = 0; i < count; ++i) {
+            inFlightLists_.find(lists[i])->second = nextFenceValue;
+        }
     }
     if (timings) {
         timings->nativeCalls += nativeCalls;
@@ -1711,7 +1747,7 @@ UINT64 ScarlettCommandSubmission::ComputeDesiredWatchFenceLocked() const noexcep
         if (batch.value == 0ull) {
             return 0ull;
         }
-        if (batch.HasCompletionWork() ||
+        if (batch.HasCompletionWork() || !batch.physicalLayouts.empty() ||
             pendingKeepAliveObjects_ >= kProactiveRetireKeepAliveThreshold ||
             1u >= kProactiveRetireBatchThreshold) {
             return batch.value;
@@ -1719,7 +1755,7 @@ UINT64 ScarlettCommandSubmission::ComputeDesiredWatchFenceLocked() const noexcep
         return 0ull;
     }
     for (const auto& batch : *pending_) {
-        if (batch.value != 0 && batch.HasCompletionWork()) {
+        if (batch.value != 0 && (batch.HasCompletionWork() || !batch.physicalLayouts.empty())) {
             return batch.value;
         }
     }
