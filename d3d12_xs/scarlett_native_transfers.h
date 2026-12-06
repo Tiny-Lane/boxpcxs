@@ -224,9 +224,9 @@ public:
         }
         if (bytes) {
             if (!SameDevicePair(dest, source)) return E_INVALIDARG;
-            HRESULT hr = InvokePreSync(source, /*isSource=*/true);
+            HRESULT hr = RetainPairUnchecked(dest, source);
             if (FAILED(hr)) return hr;
-            hr = RetainPairUnchecked(dest, source);
+            hr = InvokePreSync(source, /*isSource=*/true);
             if (FAILED(hr)) return hr;
             list_.CopyBufferRegion(dest, destOffset, source, sourceOffset, bytes);
         }

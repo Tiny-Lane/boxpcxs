@@ -1389,15 +1389,6 @@ HRESULT ScarlettCommandList::RecordBufferCopy(
             self, side, dstProxy, dstBinding, destOffset, srcProxy, srcBinding, sourceOffset, bytes, cpuCopyHr)) {
         if (SUCCEEDED(cpuCopyHr)) {
             self->NotifyIndirectClampBarrierOrWrite(dstNat);
-            // The staging helper tracks projected writes at their native offsets.
-            if (!dstBinding.origin) {
-                auto& tracker = pc_compat::GpuWrittenResourceTracker::Instance();
-                if (dstProxy && dstProxy->ActiveCpuAddress()) {
-                    tracker.AdvanceWriteEpoch(dstNat);
-                } else {
-                    tracker.MarkWritten(dstNat, destGpuOffset, destGpuOffset + bytes);
-                }
-            }
             translated_gfx_detail::NoteDirectBindlessKnownBufWrite();
         }
         return cpuCopyHr;

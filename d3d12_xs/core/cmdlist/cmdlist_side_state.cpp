@@ -13,6 +13,7 @@
 #include "../../memory/scarlett_upload_policy.h"
 #include "../../memory/scarlett_writable_buffer_publication.h"
 #include "../../scarlett_gpu_written_tracker.h"
+#include "../../scarlett_native_transfers.h"
 
 #include <algorithm>
 #include <array>
@@ -1589,13 +1590,11 @@ bool TryCopyUmaBufferFromCpuSource(
         barrierCtx.AddKnownTransition(dstNative, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
             D3D12_RESOURCE_STATE_COPY_DEST, self->computeRecording.UmaPoolStateBeforeCopy(dstNative));
     }
-    if (barrierCtx.count > 0u) {
-        CommonCopyBarrierContext::PreSync(self->desktop.Get(), dstNative, false, &barrierCtx);
-    }
-    self->desktop->CopyBufferRegion(dstNative, destGpuOffset, stagingRes.Get(), stagingOffset, bytes);
+    outHr = native_transfer::Recorder(*self->desktop.Get(), self->transferResources,
+        barrierCtx.count ? &CommonCopyBarrierContext::PreSync : nullptr, &barrierCtx, device)
+        .CopyNativeBufferRegion(dstNative, destGpuOffset, stagingRes.Get(), stagingOffset, bytes);
     barrierCtx.Restore(self->desktop.Get());
-    RetainTransferResourceDedup(self->transferResources, dstNative);
-    RetainTransferResourceDedup(self->transferResources, stagingRes.Get());
+    if (FAILED(outHr)) return true;
 
     g_umaCopySyncTelemetry.bufCpuSrc.fetch_add(1ull, std::memory_order_relaxed);
     g_umaCopySyncTelemetry.cpuBytes.fetch_add(bytes, std::memory_order_relaxed);
@@ -1603,7 +1602,7 @@ bool TryCopyUmaBufferFromCpuSource(
     const bool dstAllowCpuMirror = dstProxy &&
         (dstProxy->IsDefaultHeap() || dstHeapClass == HeapTransitionClass::Readback);
     bool mirrored = false;
-    if (dstProxy && dstAllowCpuMirror) {
+    if (dstAllowCpuMirror) {
         void* const rawDstCpu = dstProxy->ActiveCpuAddress();
         const UINT64 dstCpuBytes = dstProxy->ActiveCpuBytes();
         if (rawDstCpu && destOffset <= dstCpuBytes && bytes <= dstCpuBytes - destOffset) {
@@ -1615,32 +1614,23 @@ bool TryCopyUmaBufferFromCpuSource(
             }
         }
     }
-    if (dstBinding.origin) {
-        auto& tracker = pc_compat::GpuWrittenResourceTracker::Instance();
-        if (mirrored) {
-            tracker.AdvanceWriteEpoch(dstNative);
-        } else {
-            // If the guest mirror stayed stale, preserve the actual native
-            // write without changing ownership of neighboring projections.
-            tracker.MarkWritten(dstNative, destGpuOffset, destGpuOffset + bytes);
-        }
-    }
-    if (IsWritableBufferUseTracked(dstNative)) {
-        auto& tracker = pc_compat::GpuWrittenResourceTracker::Instance();
-        if (mirrored) {
-            const auto owner = side && side->predicationBuffer ? WritableBufferOwner::Uncertain :
-                WritableBufferOwner::CpuUpload;
+    const bool predicated = side && side->predicationBuffer;
+    if (mirrored) {
+        auto& tracker = GpuWrittenResourceTracker::Instance();
+        tracker.AdvanceWriteEpoch(dstNative);
+        if (IsWritableBufferUseTracked(dstNative)) {
             try {
-                self->writableBufferOwnership.push_back({dstNative, {destGpuOffset, destGpuOffset + bytes}, owner});
+                self->writableBufferOwnership.push_back({dstNative, {destGpuOffset, destGpuOffset + bytes},
+                    predicated ? WritableBufferOwner::Uncertain : WritableBufferOwner::CpuUpload});
             } catch (...) {
                 tracker.MarkUnprovenMigrationOwnership(dstNative);
             }
-        } else {
-            tracker.MarkUnprovenMigrationOwnership(dstNative);
         }
+    } else {
+        // The CPU view stayed unchanged. Retain the native interval for
+        // migration and for later GPU consumers of the destination.
+        self->MarkBufferCopyWrite(dstNative, destGpuOffset, destGpuOffset + bytes, predicated);
     }
-
-    outHr = S_OK;
     return true;
 }
 

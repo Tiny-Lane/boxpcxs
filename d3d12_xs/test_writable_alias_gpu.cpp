@@ -650,7 +650,7 @@ bool RunQueueDependencyOracle(FamilyFixture& fixture)
     return true;
 }
 
-bool RunWholeBufferCopyOracle(FamilyFixture& fixture)
+bool RunWholeBufferCopyOracle(FamilyFixture& fixture, bool cpuStaged)
 {
     CHECK(EnableAsyncInitialUploads(fixture) && fixture.physical.AllocatePages() &&
           fixture.physical.OpenWindow(kSink));
@@ -665,12 +665,37 @@ bool RunWholeBufferCopyOracle(FamilyFixture& fixture)
     for (size_t i = 0u; i < expected.size(); ++i) {
         expected[i] = static_cast<std::byte>((i * 13u + (i >> 8u) * 3u + 0x5Bu) & 255u);
     }
+    struct RestoreCpuProtection {
+        void* address = nullptr;
+        DWORD oldProtect = 0u;
+        ~RestoreCpuProtection()
+        {
+            DWORD ignored = 0u;
+            if (address) VirtualProtect(address, kPage, oldProtect, &ignored);
+        }
+    } restore;
+    ComPtr<ID3D12Resource> cpuSource;
+    if (cpuStaged) {
+        const size_t sourcePage = 2u;
+        CHECK(fixture.physical.OpenWindow(kJoin, {&sourcePage, 1u}));
+        auto* const sourceBytes = fixture.physical.Data(kJoin);
+        std::memcpy(sourceBytes, expected.data(), expected.size());
+        const auto sourceDesc = BufferDesc(kPage);
+        constexpr auto sourceHeap = Heap(D3D12_HEAP_TYPE_UPLOAD);
+        CHECK(SUCCEEDED(ScarlettDevice::CreateUmaResource(&fixture.titleDevice, sourceBytes, &sourceDesc,
+                  IID_PPV_ARGS(&cpuSource), "0x428", &sourceHeap)) &&
+              !ScarlettResource::UnwrapIfMaterialized(cpuSource.Get()));
+        // A title may have a read-only CPU view of a GPU-writable allocation.
+        auto* const titleBytes = fixture.physical.Data(kSink);
+        CHECK(VirtualProtect(titleBytes, kPage, PAGE_READONLY, &restore.oldProtect));
+        restore.address = titleBytes;
+    }
     constexpr auto type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     constexpr D3D12_COMMAND_QUEUE_DESC desc{type, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
     ComPtr<ID3D12Resource> upload, readback;
     ComPtr<ID3D12Fence> fence;
     ComPtr<ID3D12CommandQueue> native;
-    CHECK(MakeUpload(fixture.device, expected, upload) &&
+    CHECK((cpuStaged || MakeUpload(fixture.device, expected, upload)) &&
           SUCCEEDED(CreateBuffer(fixture.device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
               BufferDesc(kPage), readback)) &&
           SUCCEEDED(fixture.device.CreateCommandQueue(&desc, IID_PPV_ARGS(&native))) &&
@@ -682,7 +707,7 @@ bool RunWholeBufferCopyOracle(FamilyFixture& fixture)
         CreateEventW(nullptr, FALSE, FALSE, nullptr), CloseHandle);
     CHECK(event);
 
-    const auto queryOwnership = [&] (std::vector<WritableBufferRange>& writes) -> HRESULT {
+    const auto queryOwnership = [backing](std::vector<WritableBufferRange>& writes) -> HRESULT {
         WritableBufferMigrationReservation reservation;
         ID3D12Resource* const sources[]{backing};
         const HRESULT hr = reservation.Acquire(sources);
@@ -693,7 +718,12 @@ bool RunWholeBufferCopyOracle(FamilyFixture& fixture)
 
     Recording record;
     CHECK(record.Open(fixture, type));
-    ScarlettCommandList::CopyResourceX(record.list.get(), title, upload.Get());
+    if (cpuStaged) {
+        ScarlettCommandList::CopyResourceFlagsX(record.list.get(), title, cpuSource.Get(), 0u);
+        CHECK(!ScarlettResource::UnwrapIfMaterialized(cpuSource.Get()));
+    } else {
+        ScarlettCommandList::CopyResourceX(record.list.get(), title, upload.Get());
+    }
     record.Copy(readback.Get(), 0ull, title, 0ull, kPage);
     CHECK(record.Close());
     // Probe the closed list without blocking the actual title submission.
@@ -705,13 +735,20 @@ bool RunWholeBufferCopyOracle(FamilyFixture& fixture)
           WaitForSingleObject(event.get(), 5000u) == WAIT_OBJECT_0 &&
           CheckReadback(*readback.Get(), expected));
     const HRESULT afterHr = queryOwnership(after);
-    if (FAILED(beforeHr) || FAILED(afterHr)) {
-        std::fprintf(stderr, "Whole-buffer ownership before/after admission: 0x%08lX / 0x%08lX\n",
-            static_cast<DWORD>(beforeHr), static_cast<DWORD>(afterHr));
+    const bool unproven = GpuWrittenResourceTracker::Instance().HasUnprovenMigrationOwnership(backing);
+    if (after.size() != 1u || unproven) {
+        std::fprintf(stderr, "Whole-buffer ownership after admission: 0x%08lX, ranges=%zu, unproven=%u\n",
+            static_cast<DWORD>(afterHr), after.size(), static_cast<unsigned>(unproven));
     }
-    CHECK(SUCCEEDED(beforeHr) && before.empty() && SUCCEEDED(afterHr) && after.size() == 1u &&
+    CHECK(SUCCEEDED(beforeHr) && before.empty() && SUCCEEDED(afterHr) && !unproven && after.size() == 1u &&
           after.front().begin == 0ull && after.front().end == kPage);
-    std::puts("PASS: whole-buffer title CopyResource acquires exact UMA ownership at native admission");
+    if (cpuStaged) {
+        const auto* const titleBytes = fixture.physical.Data(kSink);
+        CHECK(std::all_of(titleBytes, titleBytes + kPage, [](auto byte) { return byte == std::byte{0xA7}; }));
+    }
+    std::puts(cpuStaged
+        ? "PASS: CPU-staged title CopyResource retains GPU ownership when the CPU view is read-only"
+        : "PASS: whole-buffer title CopyResource acquires exact UMA ownership at native admission");
     return true;
 }
 
@@ -1706,16 +1743,17 @@ try {
     const bool query = argc == 2 && std::strcmp(argv[1], "--query") == 0;
     const bool titleQueue = argc == 2 && std::strcmp(argv[1], "--queue") == 0;
     const bool wholeCopy = argc == 2 && std::strcmp(argv[1], "--whole-copy") == 0;
+    const bool stagedCopy = argc == 2 && std::strcmp(argv[1], "--staged-copy") == 0;
     const bool busy = argc == 2 && std::strcmp(argv[1], "--busy-admission") == 0;
     const bool directHeap = argc == 3 && std::strcmp(argv[1], "--direct-heap") == 0;
     const bool standaloneHeap = argc == 3 && std::strcmp(argv[1], "--standalone-heap") == 0;
     const bool requireDependencies = argc == 2 && std::strcmp(argv[1], "--require") == 0;
-    if (argc != 1 && !lateJoin && !joinedShader && !expand && !reserve && !indirect && !query && !titleQueue && !wholeCopy && !busy && !directHeap &&
+    if (argc != 1 && !lateJoin && !joinedShader && !expand && !reserve && !indirect && !query && !titleQueue && !wholeCopy && !stagedCopy && !busy && !directHeap &&
         !standaloneHeap && !requireDependencies) {
-        std::fputs("usage: d3d12_xs_writable_alias_gpu_test.exe [--require|--join|--join-shader|--expand|--reserve|--indirect|--query|--queue|--whole-copy|--busy-admission|--direct-heap <dxcompiler.dll>|--standalone-heap <dxcompiler.dll>]\n", stderr);
+        std::fputs("usage: d3d12_xs_writable_alias_gpu_test.exe [--require|--join|--join-shader|--expand|--reserve|--indirect|--query|--queue|--whole-copy|--staged-copy|--busy-admission|--direct-heap <dxcompiler.dll>|--standalone-heap <dxcompiler.dll>]\n", stderr);
         return 2;
     }
-    const bool strict = lateJoin || joinedShader || expand || reserve || indirect || query || titleQueue || wholeCopy || busy || directHeap ||
+    const bool strict = lateJoin || joinedShader || expand || reserve || indirect || query || titleQueue || wholeCopy || stagedCopy || busy || directHeap ||
         standaloneHeap || requireDependencies;
     PhysicalFixture physical;
     ComPtr<ID3D12Device> device;
@@ -1725,7 +1763,7 @@ try {
         return strict ? 2 : 0;
     }
     FamilyFixture fixture{*device.Get(), physical};
-    if (wholeCopy) return RunWholeBufferCopyOracle(fixture) ? 0 : 1;
+    if (wholeCopy || stagedCopy) return RunWholeBufferCopyOracle(fixture, stagedCopy) ? 0 : 1;
     if (expand) return RunExpansionMigrationOracle(fixture) ? 0 : 1;
     if (standaloneHeap) {
         if (!EnableAsyncInitialUploads(fixture) || !physical.AllocatePages() || !physical.OpenWindow(kSink)) return 1;
