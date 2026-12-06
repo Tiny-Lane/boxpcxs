@@ -6,7 +6,7 @@
 
 | 编号 | 当前状态 |
 | --- | --- |
-| ARCH-01 · P0 | Root、IA、标题 VA 描述符、普通 SRV 表和 direct-bindless UMA 刷新均按各自的投影视图和登记令牌工作。`CopyBufferRegion`、`CopyResource` 及显式 Copy 回读按原生偏移和标题窗口分别寻址。`edc97459` 最新实机在同一代次确认 12 MiB 源和三个目标同时存在。8 MiB 目标未通过完整直接窗口校验。共享 backing 尚未接入标题创建链，仍需解析此目标的逐段物理身份，并处理初始内容、映射退休、置入式纹理 Copy 及按 native 枚举的 Compute 回读。 [投影契约](../../D3D12_INTEGRATION.md#buffer-projections) · [最新实机复核](../RENDERING_AUDIT_20261205.md#12-06-同代次物理窗口实测) |
+| ARCH-01 · P0 | Root、IA、描述符、UMA 刷新与缓冲 Copy 已按投影视图工作。置入式纹理 Copy 通过了对齐及逐行重排回归。混合 CPU/GPU 来源、GPU 来源的错位重排和仅按 native 枚举的 Compute 回读仍待迁移。`edc97459` 实机确认 12 MiB 源和三个目标同时存在，8 MiB 目标未通过完整直接窗口校验。共享 backing 尚未接入标题创建链，逐段物理身份、初始内容及映射退休仍开放。 [投影契约](../../D3D12_INTEGRATION.md#buffer-projections) · [实际物理窗口](../RENDERING_AUDIT_20261205.md#12-06-同代次物理窗口实测) |
 | ARCH-02 · P0 | Alias 快照按写入覆盖范围查找，并在活跃映射批次转入锁内快照。XMem 区段快检、只读 SRV 物理缓存和静态原位导入均校验稳定映射代次。真实 V2 A-B-A 回归证实批次回调内无法复用冻结代次对应的 PFN，批次结束后仍能命中正确的共享 SRV。跨 Fence 映射与 backing 退休仍开放。 [批次回归](../RENDERING_AUDIT_20261205.md#12-06-映射批次与描述符步长) · [XMem Phase 12A](../../../xmem/test.cpp#L1894) |
 | ARCH-09 · P1 | 保留适配器放置策略。峰值 Private Commit 的分配归因和匹配场景下的预算验证仍开放。 |
 
@@ -41,3 +41,5 @@
 定向回归覆盖同一资源上的多个投影、投影尾部、Root 缓存跨注册表复用、GPU-only IA、SRV/UAV 发布及 GPU 回读、原生偏移不同的即时和提交前 UMA 上传、失效 token 和 GPU 已写数据保留。D3D12 与内存 ABI 对照 GDKX 261000 通过。Phase 14 复现发现额外的热页在首次写入前已有故障冷却状态，夹具现使用没有旧故障记录的连续 16 页。Phase 26 的原生缓冲区夹具也显式隔离了已回收对象地址上的写入记录。保留原有断言后，D3D12 全套构建与测试通过。 [D3D12 测试](../../../d3d12_xs/test_binding_uma_coherency.cpp)
 
 后续 D3D12 全量回归验证了同一 native 上两个 title 偏移相等的窗口仍会正确复制，GPU 哨兵值与 Copy 发布后的 title 数据都正确。普通表回归覆盖整表和逐 SRV 缓存，direct-bindless 回归覆盖全堆扫描与同帧 token 更换。两条刷新路径分别更新各自的内容窗口。 [GPU 回归](../../../cache/alias-copy-validation-20261206-073748/build-and-tests.log)
+
+置入式纹理 Copy 回归覆盖有效的 Gen9 256 字节偏移、原生投影导致的错位、GPU 对齐源、CPU staging 和盒内逐行回读。GPU 及标题两侧的数据、行间填充和相邻窗口均逐字节核对。逻辑越界和混合所有权分别验证明确失败。D3D12 全套构建与测试、定向 GPU 回归和 GDKX ABI 均通过。 [全量构建](../../../cache/projected-texture-validation-20261206-080157/build-and-tests.log) · [Copy GPU 回归](../../../cache/projected-texture-validation-20261206-080157/projected-buffer-copy.log) · [GDKX ABI](../../../cache/projected-texture-validation-20261206-080157/gdkx-d3d12-abi.log)

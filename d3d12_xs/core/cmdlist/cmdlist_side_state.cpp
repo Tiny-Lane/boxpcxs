@@ -411,6 +411,41 @@ bool TryRecordPlacedBufferReadback(
     if (FAILED(hr)) {
         return true;
     }
+    auto nativeDestination = destination;
+    nativeDestination.pResource = dstNative;
+    UINT64 nativeDataOffset = readback.destinationOffset;
+    const bool projected = titleBuffer->HasBufferProjection();
+    if (projected) {
+        const UINT64 nativeWidth = dstNative->GetDesc().Width;
+        const UINT64 dataSpan = readback.DestinationSpan();
+        if (!titleBuffer->TranslateBufferRange(nativeDataOffset, dataSpan) ||
+            nativeDataOffset > nativeWidth || dataSpan > nativeWidth - nativeDataOffset) {
+            hr = E_INVALIDARG;
+            return true;
+        }
+        const auto& fp = destination.PlacedFootprint.Footprint;
+        const UINT pixelBytes = readback.rowBytes / (readback.sourceBox.right - readback.sourceBox.left);
+        const UINT64 footprintSpan = static_cast<UINT64>(fp.Height - 1u) * fp.RowPitch +
+            static_cast<UINT64>(fp.Width) * pixelBytes;
+        UINT64 nativeFootprintOffset = destination.PlacedFootprint.Offset;
+        const UINT64 logicalWidth = titleBuffer->ScarlettDesc().Width;
+        const bool directlyAddressable =
+            nativeFootprintOffset <= logicalWidth && footprintSpan <= logicalWidth - nativeFootprintOffset &&
+            titleBuffer->TranslateBufferRange(nativeFootprintOffset, footprintSpan) &&
+            nativeFootprintOffset % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT == 0ull &&
+            nativeFootprintOffset <= nativeWidth && footprintSpan <= nativeWidth - nativeFootprintOffset;
+        if (!readback.scratch && !directlyAddressable) {
+            // Preparation checked the title-relative footprint. A native
+            // projection may require row copies even when that offset aligned.
+            const auto scratchDesc = readback.readback->GetDesc();
+            const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                                            D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+            hr = srcDevice->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &scratchDesc,
+                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(readback.scratch.GetAddressOf()));
+            if (FAILED(hr)) return true;
+        }
+        nativeDestination.PlacedFootprint.Offset = nativeFootprintOffset;
+    }
     if (!IsScarlettUmaRangeAccessible(reinterpret_cast<UINT_PTR>(readback.titleBacking),
                                      readback.destinationOffset, readback.DestinationSpan(), true)) {
         return false;
@@ -428,21 +463,36 @@ bool TryRecordPlacedBufferReadback(
     CommonCopyBarrierContext barriers{};
     if (dstHeap.Type != D3D12_HEAP_TYPE_READBACK) {
         barriers.AddTransition(dstNative, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                               D3D12_RESOURCE_STATE_COPY_DEST, side);
+                               D3D12_RESOURCE_STATE_COPY_DEST, side,
+                               list->computeRecording.UmaPoolStateBeforeCopy(dstNative));
     }
     if (HasClearRestoreCommonTag(srcNative, side)) {
         barriers.AddTransition(srcNative, source.SubresourceIndex, D3D12_RESOURCE_STATE_COPY_SOURCE, side);
     }
     CommonCopyBarrierContext::PreSync(list->desktop.Get(), srcNative, true, &barriers);
-    auto nativeDestination = destination;
-    nativeDestination.pResource = dstNative;
-    pc_compat::RecordPlacedBufferReadback(
-        *list->desktop.Get(), recorded, nativeDestination, dstX, dstY, source.SubresourceIndex);
+    if (projected && recorded.scratch) {
+        // The queued copy keeps its title offset for CPU publication. The
+        // scratch recorder addresses the projected native rows instead.
+        auto nativeReadback = recorded;
+        nativeReadback.destinationOffset = nativeDataOffset;
+        pc_compat::RecordPlacedBufferReadback(
+            *list->desktop.Get(), nativeReadback, nativeDestination, dstX, dstY, source.SubresourceIndex);
+    } else {
+        pc_compat::RecordPlacedBufferReadback(
+            *list->desktop.Get(), recorded, nativeDestination, dstX, dstY, source.SubresourceIndex);
+    }
     barriers.Restore(list->desktop.Get());
-    pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(
-        dstNative, recorded.destinationOffset, recorded.DestinationSpan());
-    side->placedBufferReadbacks.back().destinationWriteEpoch =
-        pc_compat::GpuWrittenResourceTracker::Instance().QueryWriteEpoch(dstNative);
+    auto& ownership = pc_compat::GpuWrittenResourceTracker::Instance();
+    if (projected && recorded.rowBytes != recorded.titlePitch) {
+        for (UINT row = 0u; row < recorded.hostFootprint.Footprint.Height; ++row) {
+            const UINT64 rowOffset = nativeDataOffset + static_cast<UINT64>(row) * recorded.titlePitch;
+            ownership.MarkWritten(dstNative, rowOffset, rowOffset + recorded.rowBytes);
+        }
+    } else {
+        ownership.MarkWritten(dstNative, nativeDataOffset, nativeDataOffset + recorded.DestinationSpan());
+    }
+    side->placedBufferReadbacks.back().destinationWriteEpoch = ownership.QueryWriteEpoch(dstNative);
+    if (projected) list->NotifyIndirectClampBarrierOrWrite(dstNative);
     g_umaCopySyncTelemetry.texSubSrc.fetch_add(1ull, std::memory_order_relaxed);
     return true;
 }
@@ -1563,7 +1613,8 @@ bool TryStageUmaPlacedTextureSource(
     ScarlettCommandList* self,
     const D3D12_TEXTURE_COPY_LOCATION& rawSrcLoc,
     D3D12_TEXTURE_COPY_LOCATION& outStagedLoc,
-    ComPtr<ID3D12Resource>& outStagingKeepAlive) noexcept
+    ComPtr<ID3D12Resource>& outStagingKeepAlive,
+    UINT64 checkedProjectedSpan) noexcept
 {
     outStagedLoc = rawSrcLoc;
     outStagingKeepAlive.Reset();
@@ -1577,20 +1628,24 @@ bool TryStageUmaPlacedTextureSource(
         return false;
     }
     ID3D12Resource* const srcNativeMat = srcProxy->NativeResourceIfMaterialized();
-    const D3D12_RESOURCE_DESC srcDesc = srcNativeMat ? srcNativeMat->GetDesc() : srcProxy->ScarlettDesc();
+    const D3D12_RESOURCE_DESC srcDesc = srcNativeMat && !checkedProjectedSpan
+        ? srcNativeMat->GetDesc() : srcProxy->ScarlettDesc();
     if (srcDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
         g_umaCopySyncTelemetry.texPlacedRejDesc.fetch_add(1ull, std::memory_order_relaxed);
         return false;
     }
-    UINT64 copyBytes = 0ull;
-    UINT64 allocBytes = 0ull;
-    if (!ComputePlacedFootprintCopySpan(rawSrcLoc.PlacedFootprint, srcDesc.Width, copyBytes, allocBytes) ||
-        copyBytes == 0ull || allocBytes == 0ull) {
+    UINT64 copyBytes = checkedProjectedSpan;
+    UINT64 allocBytes = checkedProjectedSpan;
+    if (!checkedProjectedSpan &&
+        (!ComputePlacedFootprintCopySpan(rawSrcLoc.PlacedFootprint, srcDesc.Width, copyBytes, allocBytes) ||
+         copyBytes == 0ull || allocBytes == 0ull)) {
         g_umaCopySyncTelemetry.texPlacedRejDesc.fetch_add(1ull, std::memory_order_relaxed);
         return false;
     }
     const UINT64 srcOffset = rawSrcLoc.PlacedFootprint.Offset;
-    if (srcNativeMat &&
+    // The projected caller already checked GPU ownership at each native row
+    // involved in this copy. Read the CPU mirror at the original title offset.
+    if (!checkedProjectedSpan && srcNativeMat &&
         pc_compat::GpuWrittenResourceTracker::Instance().IsRangeWritten(srcNativeMat, srcOffset, copyBytes)) {
         g_umaCopySyncTelemetry.texPlacedRejGpuWr.fetch_add(1ull, std::memory_order_relaxed);
         return false;
@@ -4774,9 +4829,10 @@ bool TryStageUmaPlacedTexture(
     ScarlettCommandList* self,
     const D3D12_TEXTURE_COPY_LOCATION& rawSrcLoc,
     D3D12_TEXTURE_COPY_LOCATION& outStagedLoc,
-    ComPtr<ID3D12Resource>& outStagingKeepAlive) noexcept
+    ComPtr<ID3D12Resource>& outStagingKeepAlive,
+    UINT64 checkedProjectedSpan) noexcept
 {
-    return TryStageUmaPlacedTextureSource(self, rawSrcLoc, outStagedLoc, outStagingKeepAlive);
+    return TryStageUmaPlacedTextureSource(self, rawSrcLoc, outStagedLoc, outStagingKeepAlive, checkedProjectedSpan);
 }
 
 void TryQueueBufferReadback(

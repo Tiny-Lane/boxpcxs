@@ -48,7 +48,8 @@ bool TryStageUmaPlacedTexture(
     ScarlettCommandList* self,
     const D3D12_TEXTURE_COPY_LOCATION& rawSrcLoc,
     D3D12_TEXTURE_COPY_LOCATION& outStagedLoc,
-    ComPtr<ID3D12Resource>& outStagingKeepAlive) noexcept;
+    ComPtr<ID3D12Resource>& outStagingKeepAlive,
+    UINT64 checkedProjectedSpan) noexcept;
 void TryQueueBufferReadback(
     ScarlettCommandList* self,
     void* side,
@@ -377,6 +378,116 @@ void ComputeSubresourceMipExtent(
     outD = (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
         ? (std::max)(1u, static_cast<UINT>(desc.DepthOrArraySize) >> mip)
         : 1u;
+}
+
+// The Gen9 GDK permits 256-byte title offsets. The desktop recorder still
+// requires D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT for its native locations.
+constexpr UINT64 kScarlettTexturePlacementAlignment = 256ull;
+
+struct ProjectedTextureSource {
+    UINT64 nativeOffset = 0ull;
+    UINT64 footprintSpan = 0ull;
+    bool useNative = false;
+};
+
+HRESULT CheckProjectedTextureSource(
+    const pc_compat::ScarlettResource& source,
+    const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& placed,
+    const D3D12_RESOURCE_DESC& destination, UINT subresource,
+    UINT dstX, UINT dstY, UINT dstZ, const D3D12_BOX* sourceBox,
+    ProjectedTextureSource& result) noexcept
+{
+    const auto& footprint = placed.Footprint;
+    UINT blockBytes = 0u, blockDim = 1u, dstBlockBytes = 0u, dstBlockDim = 1u;
+    const UINT arraySize = destination.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
+        ? 1u : destination.DepthOrArraySize;
+    if (destination.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || destination.SampleDesc.Count != 1u ||
+        subresource >= destination.MipLevels * arraySize ||
+        (destination.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ||
+        !GetTextureCopyBlockMetrics(footprint.Format, blockBytes, blockDim) ||
+        !GetTextureCopyBlockMetrics(destination.Format, dstBlockBytes, dstBlockDim) ||
+        blockBytes != dstBlockBytes || blockDim != dstBlockDim ||
+        !pc_compat::native_transfer::detail::AreTextureRegionCopyFormatsCompatible(destination.Format, footprint.Format) ||
+        placed.Offset % kScarlettTexturePlacementAlignment != 0ull ||
+        footprint.RowPitch % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT != 0u ||
+        !footprint.Width || !footprint.Height || !footprint.Depth) {
+        return E_INVALIDARG;
+    }
+
+    const auto blocks = [blockDim](UINT texels) noexcept {
+        return (static_cast<UINT64>(texels) + blockDim - 1u) / blockDim;
+    };
+    const UINT64 rowBytes = blocks(footprint.Width) * blockBytes;
+    const UINT64 rowsPerSlice = blocks(footprint.Height);
+    const UINT64 totalRows = rowsPerSlice * footprint.Depth;
+    const UINT64 pitch = footprint.RowPitch;
+    if (rowBytes > pitch || totalRows - 1ull > (UINT64_MAX - rowBytes) / pitch) {
+        return E_INVALIDARG;
+    }
+    result.footprintSpan = (totalRows - 1ull) * pitch + rowBytes;
+    result.nativeOffset = placed.Offset;
+    const UINT64 logicalWidth = source.ScarlettDesc().Width;
+    if (placed.Offset > logicalWidth || result.footprintSpan > logicalWidth - placed.Offset ||
+        !source.TranslateBufferRange(result.nativeOffset, result.footprintSpan)) {
+        return E_INVALIDARG;
+    }
+
+    UINT dstWidth = 0u, dstHeight = 0u, dstDepth = 0u;
+    ComputeSubresourceMipExtent(destination, subresource, dstWidth, dstHeight, dstDepth);
+    const D3D12_BOX box = sourceBox ? *sourceBox :
+        D3D12_BOX{0u, 0u, 0u, footprint.Width, footprint.Height, footprint.Depth};
+    const UINT copyWidth = box.right - box.left;
+    const UINT copyHeight = box.bottom - box.top;
+    if (box.right > footprint.Width || box.bottom > footprint.Height || box.back > footprint.Depth ||
+        dstX >= dstWidth || dstY >= dstHeight || dstZ >= dstDepth ||
+        copyWidth > dstWidth - dstX || copyHeight > dstHeight - dstY || box.back - box.front > dstDepth - dstZ ||
+        box.left % blockDim != 0u || box.top % blockDim != 0u ||
+        dstX % blockDim != 0u || dstY % blockDim != 0u ||
+        (box.right % blockDim != 0u && box.right != footprint.Width) ||
+        (box.bottom % blockDim != 0u && box.bottom != footprint.Height) ||
+        (copyWidth % blockDim != 0u && copyWidth != dstWidth - dstX) ||
+        (copyHeight % blockDim != 0u && copyHeight != dstHeight - dstY)) {
+        return E_INVALIDARG;
+    }
+
+    auto* const native = source.NativeResourceIfMaterialized();
+    auto& ownership = pc_compat::GpuWrittenResourceTracker::Instance();
+    if (!ownership.IsRangeWritten(native, result.nativeOffset, result.footprintSpan)) return S_OK;
+
+    std::vector<pc_compat::GpuWrittenResourceTracker::ByteRange> ranges;
+    bool wholeResource = false;
+    const HRESULT snapshot = ownership.GetRangeSnapshot(native, ranges, wholeResource);
+    if (FAILED(snapshot)) return snapshot;
+    if (wholeResource) {
+        result.useNative = true;
+        return S_OK;
+    }
+
+    // Check the sorted ranges against the requested rows. Padding and the
+    // texels outside the box are irrelevant to source selection.
+    const UINT64 copiedRowBytes = blocks(copyWidth) * blockBytes;
+    const UINT64 xOffset = static_cast<UINT64>(box.left / blockDim) * blockBytes;
+    const UINT64 lastRow = blocks(box.bottom);
+    auto range = ranges.begin();
+    bool hasGpuBytes = false;
+    bool hasCpuBytes = false;
+    for (UINT slice = box.front; slice < box.back; ++slice) {
+        for (UINT64 row = box.top / blockDim; row < lastRow; ++row) {
+            const UINT64 begin = result.nativeOffset + (slice * rowsPerSlice + row) * pitch + xOffset;
+            const UINT64 end = begin + copiedRowBytes;
+            while (range != ranges.end() && range->end <= begin) ++range;
+            const bool overlapsGpu = range != ranges.end() && range->begin < end;
+            const bool fullyGpu = overlapsGpu && range->begin <= begin && range->end >= end;
+            hasGpuBytes |= overlapsGpu;
+            hasCpuBytes |= !fullyGpu;
+            if (hasGpuBytes && hasCpuBytes) {
+                // A single native or CPU copy cannot preserve mixed ownership.
+                return DXGI_ERROR_UNSUPPORTED;
+            }
+        }
+    }
+    result.useNative = hasGpuBytes;
+    return S_OK;
 }
 
 // Buffer-mediated CopyTextureRegion for incompatible desktop formats that share
@@ -775,10 +886,17 @@ void CopyTextureRegionCommon(
         (!hasBox || (boxSnap.left < boxSnap.right && boxSnap.top < boxSnap.bottom && boxSnap.front < boxSnap.back))) {
         const auto* const dstProxy = pc_compat::ScarlettResource::TryFromResource(dstSnap.pResource);
         const auto* const srcProxy = pc_compat::ScarlettResource::TryFromResource(srcSnap.pResource);
-        if ((dstProxy && dstProxy->HasBufferProjection()) || (srcProxy && srcProxy->HasBufferProjection())) {
-            // Placed footprints also require bounds for every row and slice.
-            // The unprojected path assumes a single full native buffer.
+        const bool projectedDest = dstProxy && dstProxy->HasBufferProjection();
+        const bool projectedSource = srcProxy && srcProxy->HasBufferProjection();
+        if ((projectedDest && (projectedSource || dstSnap.Type != D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT ||
+                               srcSnap.Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX)) ||
+            (projectedSource && (srcSnap.Type != D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT ||
+                                 dstSnap.Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX))) {
             self->RecordFailure(opName, slot, caller, DXGI_ERROR_UNSUPPORTED, dstX, dstY, dstZ);
+            return;
+        }
+        if (projectedDest && dstSnap.PlacedFootprint.Offset % kScarlettTexturePlacementAlignment != 0ull) {
+            self->RecordFailure(opName, slot, caller, E_INVALIDARG, dstX, dstY, dstZ);
             return;
         }
         if (dstSnap.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT &&
@@ -802,6 +920,12 @@ void CopyTextureRegionCommon(
                 return;
             }
         }
+        if (projectedDest) {
+            // The readback path is responsible for both the native rows and the
+            // title CPU mirror. A native-only copy would leave the mirror stale.
+            self->RecordFailure(opName, slot, caller, DXGI_ERROR_UNSUPPORTED, dstX, dstY, dstZ);
+            return;
+        }
         dstNative = pc_compat::ScarlettResource::Unwrap(dstSnap.pResource);
         if (dstNative && srcSnap.pResource) {
             const D3D12_RESOURCE_DESC dstDesc = dstNative->GetDesc();
@@ -815,9 +939,24 @@ void CopyTextureRegionCommon(
                 D3D12_TEXTURE_COPY_LOCATION dstNativeLoc = dstSnap;
                 D3D12_TEXTURE_COPY_LOCATION srcNativeLoc = srcSnap;
                 dstNativeLoc.pResource = dstNative;
+                ProjectedTextureSource projection{};
+                if (projectedSource) {
+                    const HRESULT checked = CheckProjectedTextureSource(*srcProxy, srcSnap.PlacedFootprint,
+                        dstDesc, dstSnap.SubresourceIndex, dstX, dstY, dstZ, hasBox ? &boxSnap : nullptr, projection);
+                    if (FAILED(checked)) {
+                        self->RecordFailure(opName, slot, caller, checked, dstX, dstY, dstZ);
+                        return;
+                    }
+                }
                 ComPtr<ID3D12Resource> stagedSrcKeepAlive;
-                const bool usedCpuStagedSrc = copy_detail::TryStageUmaPlacedTexture(
-                    self, srcSnap, srcNativeLoc, stagedSrcKeepAlive);
+                const bool usedCpuStagedSrc = !projection.useNative && copy_detail::TryStageUmaPlacedTexture(
+                    self, srcSnap, srcNativeLoc, stagedSrcKeepAlive, projection.footprintSpan);
+                if (projectedSource && !projection.useNative && !usedCpuStagedSrc) {
+                    // The title mirror owns the requested bytes, so falling back
+                    // to its native projection could copy stale data.
+                    self->RecordFailure(opName, slot, caller, DXGI_ERROR_UNSUPPORTED, dstX, dstY, dstZ);
+                    return;
+                }
                 bool srcReady = usedCpuStagedSrc;
                 if (usedCpuStagedSrc) {
                     srcNative = srcNativeLoc.pResource;
@@ -832,6 +971,15 @@ void CopyTextureRegionCommon(
                             (srcSnap.Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ||
                              srcSnap.SubresourceIndex < copy_detail::MaxTextureSubresources(srcDesc));
                         srcNativeLoc.pResource = srcNative;
+                        if (srcReady && projectedSource) {
+                            if (projection.nativeOffset % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT != 0ull ||
+                                projection.nativeOffset > srcDesc.Width ||
+                                projection.footprintSpan > srcDesc.Width - projection.nativeOffset) {
+                                self->RecordFailure(opName, slot, caller, DXGI_ERROR_UNSUPPORTED, dstX, dstY, dstZ);
+                                return;
+                            }
+                            srcNativeLoc.PlacedFootprint.Offset = projection.nativeOffset;
+                        }
                     }
                 }
                 if (srcReady) {

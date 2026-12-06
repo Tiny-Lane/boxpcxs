@@ -10364,10 +10364,11 @@ static int TestProjectedBufferCopies()
     constexpr std::byte untouched{0xCDu};
     const auto release = [](void* p) { if (p) VirtualFree(p, 0u, MEM_RELEASE); };
     std::unique_ptr<void, decltype(release)> titleMemory(
-        VirtualAlloc(nullptr, 2ull * pageBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE), release);
+        VirtualAlloc(nullptr, 3ull * pageBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE), release);
     if (!titleMemory) return 2;
     auto* const titleSource = static_cast<std::byte*>(titleMemory.get());
     auto* const titleDest = titleSource + pageBytes;
+    auto* const titleShiftedDest = titleDest + pageBytes;
     std::fill_n(titleSource, 2ull * pageBytes, untouched);
 
     ComPtr<ID3D12Device> device;
@@ -10418,7 +10419,7 @@ static int TestProjectedBufferCopies()
     if (FAILED(device->CreateCommandList(0u, queueDesc.Type, allocator.Get(), nullptr, IID_PPV_ARGS(&seed)))) return 2;
     std::vector<std::byte> expected(nativeBytes);
     for (size_t i = 0; i < expected.size(); ++i) {
-        expected[i] = static_cast<std::byte>((37u + 43u * (i / pageBytes) + (i & 63u)) & 255u);
+        expected[i] = static_cast<std::byte>((37u + 43u * (i / pageBytes) + (i & 63u) + (i / 256u)) & 255u);
     }
     void* mapped = nullptr;
     const D3D12_RANGE noBytes{0u, 0u};
@@ -10430,14 +10431,23 @@ static int TestProjectedBufferCopies()
     if (FAILED(seed->Close()) || !submit(seed.Get())) return 2;
     ownership.MarkWritten(parent.Get(), sourceBase, sourceBase + logicalBytes);
 
-    const auto verifyCopy = [&](bool whole, UINT64 guestOffset, UINT64 bytes) {
+    using CompatList = std::unique_ptr<ScarlettCommandList, decltype(&ScarlettCommandList::Release)>;
+    const auto beginCompatList = [&]() -> CompatList {
         ComPtr<ID3D12GraphicsCommandList> desktop;
+        CompatList list(nullptr, &ScarlettCommandList::Release);
         if (FAILED(allocator->Reset()) || FAILED(device->CreateCommandList(0u, queueDesc.Type,
-                allocator.Get(), nullptr, IID_PPV_ARGS(&desktop)))) return false;
-        std::unique_ptr<ScarlettCommandList, decltype(&ScarlettCommandList::Release)> list(
-            new ScarlettCommandList(std::move(desktop), allocator.Get(), false, nullptr), &ScarlettCommandList::Release);
-        if (!list->stream.Initialize(GetScarlettCommandListVTable(false, true, false), 64u)) return false;
+                allocator.Get(), nullptr, IID_PPV_ARGS(&desktop)))) return list;
+        list.reset(new ScarlettCommandList(std::move(desktop), allocator.Get(), false, nullptr));
+        if (!list->stream.Initialize(GetScarlettCommandListVTable(false, true, false), 64u)) {
+            list.reset();
+            return list;
+        }
         list->resourceRegistry = registry;
+        return list;
+    };
+    const auto verifyCopy = [&](bool whole, UINT64 guestOffset, UINT64 bytes) {
+        auto list = beginCompatList();
+        if (!list) return false;
         if (whole) {
             ScarlettCommandList::CopyResourceX(list.get(), dst.Get(), src.Get());
         } else {
@@ -10465,6 +10475,122 @@ static int TestProjectedBufferCopies()
         return 1;
     }
     std::puts("PASS: CopyBufferRegion and CopyResource use projected GPU offsets and publish to the original title window");
+
+    constexpr UINT titlePitch = 256u;
+    constexpr UINT width = 4u;
+    constexpr UINT height = 4u;
+    constexpr UINT pixelBytes = 4u;
+    constexpr UINT rowBytes = 2u * pixelBytes;
+    constexpr DXGI_FORMAT format = DXGI_FORMAT_R32_UINT;
+    constexpr UINT64 footprintSpan = (height - 1u) * titlePitch + width * pixelBytes;
+    const D3D12_RESOURCE_DESC texDesc{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0ull, width, height, 1u, 1u,
+        format, {1u, 0u}, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_NONE};
+    const D3D12_HEAP_PROPERTIES texHeap{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                                       D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    ComPtr<ID3D12Resource> texture;
+    if (FAILED(device->CreateCommittedResource(&texHeap, D3D12_HEAP_FLAG_NONE, &texDesc,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&texture)))) return 2;
+    ownership.ForgetResource(texture.Get());
+    FixtureCleanup textureCleanup{ownership, texture.Get()};
+    constexpr UINT64 shiftedDestBase = destBase + 256ull;
+    auto shiftedDesc = titleDesc;
+    shiftedDesc.Width -= shiftedDestBase - destBase;
+    ComPtr<ID3D12Resource> shiftedDest;
+    if (FAILED(ScarlettResource::Wrap(parent.Get(), reinterpret_cast<UINT64>(titleShiftedDest), pageBytes,
+            true, IID_PPV_ARGS(&shiftedDest), registry, &shiftedDesc, {}, shiftedDestBase))) return 2;
+    D3D12_TEXTURE_COPY_LOCATION texLoc{};
+    texLoc.pResource = texture.Get();
+    texLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    const auto footprint = [&](ID3D12Resource* resource, UINT64 offset) {
+        D3D12_TEXTURE_COPY_LOCATION location{};
+        location.pResource = resource;
+        location.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        location.PlacedFootprint = {offset, {format, width, height, 1u, titlePitch}};
+        return location;
+    };
+    D3D12_RESOURCE_BARRIER textureBarrier{};
+    textureBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    textureBarrier.Transition = {texture.Get(), 0u, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    const D3D12_BOX uploadBox{1u, 1u, 0u, 3u, 3u, 1u};
+    const D3D12_BOX downloadBox{0u, 0u, 0u, 2u, 2u, 1u};
+    const auto verifyTextureCopy = [&](UINT64 guestOffset, bool gpuSource,
+        ID3D12Resource* destWindow, UINT64 destOrigin, std::byte* titleWindow) {
+        ownership.ForgetResource(parent.Get());
+        const UINT64 nativeSourceOffset = sourceBase + guestOffset;
+        const UINT64 firstRow = guestOffset + titlePitch + pixelBytes;
+        if (gpuSource) {
+            for (UINT row = 0u; row < 2u; ++row) {
+                const UINT64 nativeRow = sourceBase + firstRow + row * titlePitch;
+                ownership.MarkWritten(parent.Get(), nativeRow, nativeRow + rowBytes);
+            }
+        } else {
+            // GPU ownership of row padding must leave the title texels on the CPU path.
+            ownership.MarkWritten(parent.Get(), nativeSourceOffset + 64u, nativeSourceOffset + 68u);
+            for (UINT64 byte = 0u; byte < footprintSpan; ++byte) {
+                titleSource[guestOffset + byte] = static_cast<std::byte>((91u + byte * 7u + byte / titlePitch) & 255u);
+            }
+        }
+        std::fill_n(titleWindow, pageBytes, untouched);
+        auto list = beginCompatList();
+        if (!list) return false;
+        const auto upload = footprint(src.Get(), guestOffset);
+        const auto download = footprint(destWindow, guestOffset);
+        ScarlettCommandList::CopyTextureRegionX(list.get(), &texLoc, 0u, 0u, 0u, &upload, &uploadBox);
+        list->desktop->ResourceBarrier(1u, &textureBarrier);
+        ScarlettCommandList::CopyTextureRegionX(list.get(), &download, 1u, 1u, 0u, &texLoc, &downloadBox);
+        auto restoreTexture = textureBarrier;
+        std::swap(restoreTexture.Transition.StateBefore, restoreTexture.Transition.StateAfter);
+        list->desktop->ResourceBarrier(1u, &restoreTexture);
+        list->desktop->CopyBufferRegion(readback.Get(), 0ull, parent.Get(), 0ull, nativeBytes);
+        if (FAILED(ScarlettCommandList::Close(list.get())) || !submit(list->desktop.Get())) return false;
+
+        std::vector<std::byte> expectedTitle(pageBytes, untouched);
+        for (UINT row = 0u; row < 2u; ++row) {
+            const UINT64 titleRow = firstRow + row * titlePitch;
+            const UINT64 nativeRow = destOrigin + titleRow;
+            if (!ownership.IsRangeWritten(parent.Get(), nativeRow, rowBytes) ||
+                ownership.IsRangeWritten(parent.Get(), nativeRow - 1u, 1u) ||
+                ownership.IsRangeWritten(parent.Get(), nativeRow + rowBytes, 1u)) return false;
+            const auto* sourceRow = gpuSource ? expected.data() + sourceBase + titleRow : titleSource + titleRow;
+            std::memcpy(expected.data() + nativeRow, sourceRow, rowBytes);
+            std::memcpy(expectedTitle.data() + titleRow, sourceRow, rowBytes);
+        }
+        if (FAILED(readback->Map(0u, &allBytes, &mapped)) || !mapped) return false;
+        const bool gpuMatches = std::memcmp(mapped, expected.data(), expected.size()) == 0;
+        readback->Unmap(0u, &noBytes);
+        const auto writes = RecordedPlacedBufferReadbacks(list.get());
+        const bool needsRepack = (destOrigin + guestOffset) % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT != 0ull;
+        return gpuMatches && writes.size() == 1u && writes.front().destinationOffset == firstRow &&
+            static_cast<bool>(writes.front().scratch) == needsRepack && writes.front().Publish() == S_OK &&
+            std::memcmp(titleWindow, expectedTitle.data(), expectedTitle.size()) == 0;
+    };
+    // Repacks are needed for a valid Gen9 offset of 256 or a translated native offset of 768.
+    if (!verifyTextureCopy(512ull, true, dst.Get(), destBase, titleDest) ||
+        !verifyTextureCopy(256ull, false, dst.Get(), destBase, titleDest) ||
+        !verifyTextureCopy(512ull, true, shiftedDest.Get(), shiftedDestBase, titleShiftedDest)) {
+        std::puts("FAIL: projected texture copies corrupted a row, padding or a neighboring window");
+        return 1;
+    }
+    const auto rejectsTextureCopy = [&](UINT64 guestOffset, HRESULT reason) {
+        auto rejected = beginCompatList();
+        if (!rejected) return false;
+        const auto location = footprint(src.Get(), guestOffset);
+        ScarlettCommandList::CopyTextureRegionX(rejected.get(), &texLoc, 0u, 0u, 0u, &location, &uploadBox);
+        if (FAILED(rejected->desktop->Close())) return false;
+        return rejected->recordingStatus == reason;
+    };
+    if (!rejectsTextureCopy(logicalBytes & ~255ull, E_INVALIDARG)) {
+        std::puts("FAIL: projected texture footprint escaped the logical source window");
+        return 1;
+    }
+    ownership.ForgetResource(parent.Get());
+    const UINT64 partialRow = sourceBase + 512ull + titlePitch + pixelBytes;
+    ownership.MarkWritten(parent.Get(), partialRow, partialRow + pixelBytes);
+    if (!rejectsTextureCopy(512ull, DXGI_ERROR_UNSUPPORTED)) {
+        std::puts("FAIL: projected texture source must not guess between mixed CPU and GPU bytes");
+        return 1;
+    }
+    std::puts("PASS: projected texture copies preserve native and title rows across desktop repacking");
     return 0;
 }
 
