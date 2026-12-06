@@ -1,5 +1,6 @@
 #include "memory/scarlett_translated_page_directory.h"
 #include "memory/scarlett_backing_budget.h"
+#include "memory/scarlett_buffer_alias_layout.h"
 #include "memory/scarlett_texture_readback.h"
 #include "scarlett_resource_proxy.h"
 #include "scarlett_gpu_written_tracker.h"
@@ -9,6 +10,7 @@
 #include "memory/scarlett_mapped_identity.h"
 #include "../xmem/xmem_region_metadata.h"
 
+#include <array>
 #include <bit>
 #include <cstdio>
 #include <cstring>
@@ -1218,7 +1220,102 @@ static int CheckPhysicalAliasArenaStress(ID3D12Device* device, bool requireXmem)
     return 0;
 }
 
+static int CheckWritableBufferAliasLayout() {
+    constexpr UINT32 committed = XMEM_COMPAT_PHYSICAL_LAYOUT_CPU_COMMITTED;
+    // Recorded under mapping generation 87632. The 8 MiB window's first two
+    // runs are disjoint from the writer and its third run aliases the writer.
+    const std::array<XMemCompatPhysicalLayoutSpan, 1> writer{{
+        {0ull, 0xC00000ull, 0xAFC100000ull, 0x25F40ull, 0x8340000ull, 2u, committed},
+    }};
+    const std::array<XMemCompatPhysicalLayoutSpan, 3> smallerVaPeer{{
+        {0ull, 0x90000ull, 0xAF3C60000ull, 0x24E70ull, 0x7270000ull, 2u, committed},
+        {0x90000ull, 0x6C0000ull, 0xAF3CF0000ull, 0x25080ull, 0x7480000ull, 2u, committed},
+        {0x750000ull, 0xB0000ull, 0xAF43B0000ull, 0x25F40ull, 0x8340000ull, 2u, committed},
+    }};
+    constexpr UINT64 middleLogical = 0x5A42D2ull;
+    const std::array<XMemCompatPhysicalLayoutSpan, 1> middlePeer{{
+        {0ull, 0x5B0000ull, 0xAF4A90000ull, 0x25FF0ull, 0x83F0000ull, 2u, committed},
+    }};
+    const std::array<XMemCompatPhysicalLayoutSpan, 1> lastPeer{{
+        {0ull, 0x400000ull, 0xAF7440000ull, 0x265A0ull, 0x89A0000ull, 2u, committed},
+    }};
+    const std::array<WritableBufferAliasWindow, 4> observed{{
+        {0xC00000ull, writer}, {0x800000ull, smallerVaPeer}, {middleLogical, middlePeer}, {0x400000ull, lastPeer},
+    }};
+    constexpr std::array<UINT64, 4> expected{0x750000ull, 0ull, 0x800000ull, 0xDB0000ull};
+    constexpr UINT64 expectedBytes = 0x1350000ull;
+    std::array<UINT64, 4> origins{};
+    UINT64 nativeBytes = 0ull;
+    CHECK(SolveWritableBufferAliasLayout(observed, origins, nativeBytes) == S_OK);
+    CHECK(origins == expected && nativeBytes == expectedBytes);
+
+    // Alignment padding is outside the descriptor even if it lacks a mapping.
+    auto variant = observed;
+    const std::array<XMemCompatPhysicalLayoutSpan, 2> paddingHole{{
+        {0ull, middleLogical, 0xAF4A90000ull, 0x25FF0ull, 0x83F0000ull, 2u, committed},
+        {middleLogical, 0x5B0000ull - middleLogical, 0ull, 0ull, 0ull, 0u, 0u},
+    }};
+    variant[2].spans = paddingHole;
+    CHECK(SolveWritableBufferAliasLayout(variant, origins, nativeBytes) == S_OK);
+    CHECK(origins == expected && nativeBytes == expectedBytes);
+
+    // An interior view retains its byte offset within the first PFN. CPU
+    // commitment does not change the identity of an otherwise live section.
+    constexpr UINT64 interior = 0x38ull;
+    auto interiorPeer = lastPeer;
+    interiorPeer[0].bytes -= interior;
+    interiorPeer[0].cpuVa += interior;
+    interiorPeer[0].sectionOffset += interior;
+    interiorPeer[0].flags = 0u;
+    variant[3] = {0x400000ull - interior, interiorPeer};
+    auto expectedInterior = expected;
+    expectedInterior[3] += interior;
+    CHECK(SolveWritableBufferAliasLayout(variant, origins, nativeBytes) == S_OK);
+    CHECK(origins == expectedInterior && nativeBytes == expectedBytes);
+
+    const auto isRejected = [&](const auto& candidate) {
+        return SolveWritableBufferAliasLayout(candidate, origins, nativeBytes) == DXGI_ERROR_UNSUPPORTED &&
+            origins == expectedInterior && nativeBytes == expectedBytes;
+    };
+
+    // Mapping one writer run at two offsets in the 8 MiB window cannot be projected.
+    variant = observed;
+    auto repeated = smallerVaPeer;
+    repeated[0].firstPfn = writer[0].firstPfn;
+    repeated[0].sectionOffset = writer[0].sectionOffset;
+    variant[1].spans = repeated;
+    CHECK(isRejected(variant));
+
+    // The first half fixes the origin of the 4 MiB peer. Its remapped second
+    // half would then collide with different physical bytes of the writer.
+    variant = observed;
+    const std::array<XMemCompatPhysicalLayoutSpan, 2> collision{{
+        {0ull, 0x200000ull, 0xAF7440000ull, 0x265A0ull, 0x89A0000ull, 2u, committed},
+        {0x200000ull, 0x200000ull, 0xAF7640000ull, 0x27000ull, 0x9400000ull, 2u, committed},
+    }};
+    variant[3].spans = collision;
+    CHECK(isRejected(variant));
+
+    // These windows have either lost live bytes or no longer belong to the family.
+    variant = observed;
+    auto missing = smallerVaPeer;
+    missing[1] = {0x90000ull, 0x6C0000ull, 0ull, 0ull, 0ull, 0u, 0u};
+    variant[1].spans = missing;
+    CHECK(isRejected(variant));
+    variant = observed;
+    auto detached = lastPeer;
+    detached[0].firstPfn = collision[1].firstPfn;
+    detached[0].sectionOffset = collision[1].sectionOffset;
+    variant[3].spans = detached;
+    CHECK(isRejected(variant));
+
+    std::puts("PASS: Writable buffer alias layout for captured scatter mappings and conflicting variants");
+    return 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--writable-buffer-alias-layout") == 0)
+        return CheckWritableBufferAliasLayout();
     constexpr size_t pageBytes = ScarlettTranslatedPageDirectory::kPageBytes;
     const HMODULE d3d = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     const auto create = d3d ? std::bit_cast<decltype(&D3D12CreateDevice)>(
@@ -1227,6 +1324,7 @@ int main(int argc, char** argv) {
     CHECK(create && SUCCEEDED(create(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.GetAddressOf()))));
     if (argc == 2 && std::strcmp(argv[1], "--physical-alias-stress") == 0)
         return CheckPhysicalAliasArenaStress(device.Get(), true);
+    CHECK(CheckWritableBufferAliasLayout() == 0);
     CHECK(CheckPhysicalAliasArenaStress(device.Get(), false) == 0);
     CHECK(CheckStaticGraphicsNativeHeap(device.Get()) == 0);
     CHECK(CheckInPlaceHeapCapabilityMatrix(device.Get()) == 0);
