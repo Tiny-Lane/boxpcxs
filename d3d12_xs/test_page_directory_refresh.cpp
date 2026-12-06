@@ -1473,6 +1473,10 @@ static int CheckWritableBufferAliasFamily(ID3D12Device& device, bool required, b
                 !reg.isProjectedBuffer && !members[i]->IsMaterialized());
         }
         CHECK(!GetWritableBufferBackingLayout(*stale.Get()));
+        std::vector<pc_compat::mapped_identity::PhysicalLayoutLease> recordedLayouts;
+        IUnknown* const rejectedObjects[]{stale.Get()};
+        AppendWritableBufferBackingLayouts(rejectedObjects, recordedLayouts);
+        CHECK(recordedLayouts.empty());
         stale.Reset();
         CHECK(map(spare, 1u, nullptr) == spare && VirtualFree(spare, 0u, MEM_RELEASE));
 
@@ -1484,13 +1488,27 @@ static int CheckWritableBufferAliasFamily(ID3D12Device& device, bool required, b
         useLast.join();
         CHECK(first && first == last && first->GetDesc().Width == capacity &&
             testContext->publishedAllocations.load() == 1u && testContext->fallbacks.load() == 0u);
+        IUnknown* const recordingObjects[]{&device, first, last};
+        AppendWritableBufferBackingLayouts(recordingObjects, recordedLayouts);
+        CHECK(recordedLayouts.size() == 1u && recordedLayouts.front() == GetWritableBufferBackingLayout(*first));
+        recordedLayouts.clear();
         for (size_t i = 0u; i < members.size(); ++i) {
             UINT64 offset = 0ull;
             ScarlettResourceAddressRegistry::ResolvedEntry reg{};
             CHECK(members[i]->NativeResourceIfMaterialized() == first && members[i]->HasBufferProjection() &&
                 members[i]->TranslateBufferRange(offset, widths[i]) && offset == origins[i] &&
                 registry->ResolveBufferRegistration(tokens[i], reg) && reg.native.Get() == first &&
-                reg.isProjectedBuffer && reg.nativeBaseOffset == origins[i] && reg.backingBytes == widths[i]);
+                reg.isProjectedBuffer && reg.nativeBaseOffset == origins[i] && reg.backingBytes == widths[i] &&
+                GetWritableBufferRegistrationLayout(reg) == GetWritableBufferBackingLayout(*first));
+        }
+        {
+            // A later overlapping registration of this same native resource
+            // has no standing to publish bytes from the old physical layout.
+            auto added = registry->RegisterProjectedBuffer(reinterpret_cast<UINT64>(bases.front()),
+                widths.front(), first, origins.front());
+            ScarlettResourceAddressRegistry::ResolvedEntry entry{};
+            CHECK(added.Valid() && registry->ResolveBufferRegistration(added.Token(), entry) &&
+                !GetWritableBufferRegistrationLayout(entry));
         }
 
         ComPtr<ID3D12Resource> readback;

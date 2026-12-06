@@ -1941,7 +1941,6 @@ HRESULT SealValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& sid
         append(self->transferResources);
         append(self->boundDescriptorHeaps);
         append(self->clearResources);
-        append(self->dynamicTableLeases);
         if (self->attachmentScratch.rtvHeap) objects.push_back(self->attachmentScratch.rtvHeap.Get());
         if (self->attachmentScratch.dsvHeap) objects.push_back(self->attachmentScratch.dsvHeap.Get());
         self->vertexBufferStaging.AppendSubmissionObjects(objects);
@@ -2039,10 +2038,10 @@ HRESULT SealValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& sid
         prefixSide->retainedClearLeases.swap(side.retainedClearLeases);
         prefixSide->activeQueryLease = std::move(side.activeQueryLease);
         self->computeRecording.MoveSegmentReferencesTo(prefix->computeRecording);
-        // prefix->segmentObjects now owns every dynamic lease used by the sealed
-        // segment; clear self->dynamicTableLeases so subsequent segments do not
-        // duplicate or over-retain earlier prefixes' descriptor pool slices.
-        ClearVectorCapped(self->dynamicTableLeases, 512u);
+        // Keep typed access to the immutable table slices so submission can
+        // collect physical leases for their resources and UAV counters.
+        prefix->dynamicTableLeases.swap(self->dynamicTableLeases);
+        prefix->dynamicTableLeasesGeneration = self->dynamicTableLeasesGeneration;
         side.activeQueryResolved = false;
         side.activeQuerySlot = UINT32_MAX;
         side.activeQueryPool = nullptr;

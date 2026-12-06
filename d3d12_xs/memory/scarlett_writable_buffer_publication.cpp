@@ -2,11 +2,13 @@
 #include "scarlett_writable_buffer_initialization.h"
 #include "../scarlett_resource_proxy.h"
 #include "../uma_upload/uma_upload_recorder.h"
+#include "../../common/srw_lock.h"
 
 #include <algorithm>
 #include <atomic>
 #include <new>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace pc_compat {
 
@@ -15,10 +17,41 @@ namespace {
 constexpr GUID kWritableBufferLayoutGuid{0x383a6f95u, 0xdb41u, 0x4ce6u,
     {0xaau, 0x28u, 0x85u, 0xf2u, 0x97u, 0x71u, 0xc3u, 0xe6u}};
 
+struct WritableBufferLayoutIndex {
+    SrwLock mutex;
+    std::unordered_map<const IUnknown*, mapped_identity::PhysicalLayoutLease> byBacking;
+};
+
+std::atomic<size_t> gWritableBufferLayoutCount{0u};
+
+const std::shared_ptr<WritableBufferLayoutIndex>& WritableBufferLayouts()
+{
+    static const auto index = std::make_shared<WritableBufferLayoutIndex>();
+    return index;
+}
+
 class WritableBufferLayoutTag final : public IUnknown {
 public:
-    explicit WritableBufferLayoutTag(mapped_identity::PhysicalLayoutLease layout) noexcept
-        : layout_(std::move(layout)) {}
+    struct Projection {
+        UINT64 token;
+        UINT64 titleBase;
+        UINT64 logicalBytes;
+        UINT64 nativeOrigin;
+    };
+
+    WritableBufferLayoutTag(mapped_identity::PhysicalLayoutLease layout, UINT64 registryId,
+        std::vector<Projection> members) noexcept
+        : layout_(std::move(layout)), registryId_(registryId), members_(std::move(members)) {}
+
+    bool IndexBacking(ID3D12Resource& resource)
+    {
+        index_ = WritableBufferLayouts();
+        SrwExclusiveGuard lock(index_->mutex);
+        if (!index_->byBacking.try_emplace(&resource, layout_).second) return false;
+        backing_ = &resource;
+        gWritableBufferLayoutCount.fetch_add(1u, std::memory_order_release);
+        return true;
+    }
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) noexcept override
     {
@@ -44,9 +77,34 @@ public:
 
     mapped_identity::PhysicalLayoutLease Lease() const noexcept { return layout_; }
 
+    mapped_identity::PhysicalLayoutLease LeaseFor(
+        const ScarlettResourceAddressRegistry::ResolvedEntry& binding) const noexcept
+    {
+        const auto* proxy = ScarlettResource::TryFromResource(binding.proxy.Get());
+        if (!proxy || proxy->TitleRegistrationRegistryId() != registryId_ ||
+            proxy->TitleRegistrationToken() != binding.token) return {};
+        const auto it = std::lower_bound(members_.begin(), members_.end(), binding.token,
+            [](const Projection& member, UINT64 token) { return member.token < token; });
+        if (it == members_.end() || it->token != binding.token ||
+            it->titleBase != binding.baseAddress || it->nativeOrigin != binding.nativeBaseOffset ||
+            it->logicalBytes != binding.backingBytes) return {};
+        return layout_;
+    }
+
 private:
+    ~WritableBufferLayoutTag() noexcept
+    {
+        if (!backing_) return;
+        SrwExclusiveGuard lock(index_->mutex);
+        index_->byBacking.erase(backing_);
+        gWritableBufferLayoutCount.fetch_sub(1u, std::memory_order_release);
+    }
     std::atomic<ULONG> refs_{1u};
     const mapped_identity::PhysicalLayoutLease layout_;
+    const UINT64 registryId_;
+    const std::vector<Projection> members_;
+    std::shared_ptr<WritableBufferLayoutIndex> index_;
+    const IUnknown* backing_ = nullptr;
 };
 
 bool CanShareColdBacking(const ScarlettResource& proxy, const D3D12_RESOURCE_DESC& desc) noexcept
@@ -60,17 +118,53 @@ bool CanShareColdBacking(const ScarlettResource& proxy, const D3D12_RESOURCE_DES
         planned.Format == desc.Format && planned.Layout == desc.Layout && planned.Flags == desc.Flags;
 }
 
-} // namespace
-
-mapped_identity::PhysicalLayoutLease GetWritableBufferBackingLayout(ID3D12Resource& backing) noexcept
+Microsoft::WRL::ComPtr<WritableBufferLayoutTag> ReadWritableBufferLayoutTag(ID3D12Resource& backing) noexcept
 {
     IUnknown* value = nullptr;
     UINT bytes = sizeof(value);
     if (FAILED(backing.GetPrivateData(kWritableBufferLayoutGuid, &bytes, &value)) ||
         bytes != sizeof(value) || !value) return {};
-    Microsoft::WRL::ComPtr<IUnknown> keep;
-    keep.Attach(value);
-    return static_cast<const WritableBufferLayoutTag*>(value)->Lease();
+    Microsoft::WRL::ComPtr<WritableBufferLayoutTag> tag;
+    tag.Attach(static_cast<WritableBufferLayoutTag*>(value));
+    return tag;
+}
+
+} // namespace
+
+mapped_identity::PhysicalLayoutLease GetWritableBufferBackingLayout(ID3D12Resource& backing) noexcept
+{
+    const auto tag = ReadWritableBufferLayoutTag(backing);
+    return tag ? tag->Lease() : nullptr;
+}
+
+mapped_identity::PhysicalLayoutLease GetWritableBufferRegistrationLayout(
+    const ScarlettResourceAddressRegistry::ResolvedEntry& binding) noexcept
+{
+    if (!binding.native || !binding.isProjectedBuffer || !binding.token) return {};
+    const auto tag = ReadWritableBufferLayoutTag(*binding.native.Get());
+    return tag ? tag->LeaseFor(binding) : nullptr;
+}
+
+bool HasWritableBufferBackingLayouts() noexcept
+{
+    return gWritableBufferLayoutCount.load(std::memory_order_acquire) != 0u;
+}
+
+void AppendWritableBufferBackingLayouts(std::span<IUnknown* const> retainedObjects,
+    std::vector<mapped_identity::PhysicalLayoutLease>& layouts)
+{
+    if (retainedObjects.empty() || !HasWritableBufferBackingLayouts()) return;
+    // The recorded COM references keep the exact native objects alive.
+    // No lookup by the current guest VA may replace their original leases.
+    const auto& index = *WritableBufferLayouts();
+    SrwSharedGuard lock(index.mutex);
+    for (auto* object : retainedObjects) {
+        const auto found = index.byBacking.find(object);
+        if (found != index.byBacking.end() &&
+            std::find(layouts.begin(), layouts.end(), found->second) == layouts.end()) {
+            layouts.push_back(found->second);
+        }
+    }
 }
 
 HRESULT ScarlettResource::PublishColdWritableBufferFamily(
@@ -108,6 +202,8 @@ try
     if (!registry) return E_INVALIDARG;
     std::vector<ScarlettResourceAddressRegistry::ColdProjectedAttachment> attachments;
     attachments.reserve(sorted.size());
+    std::vector<WritableBufferLayoutTag::Projection> projections;
+    projections.reserve(sorted.size());
     // Drop the released materializer contexts after unlocking the proxies.
     std::vector<std::shared_ptr<void>> releasedSpecs(sorted.size());
     struct MemberLocks {
@@ -130,11 +226,14 @@ try
             !proxy.lazySpec_.fn || proxy.ownedBacking_.load(std::memory_order_relaxed) ||
             proxy.ownedRegistration_.Valid()) return HRESULT_FROM_WIN32(ERROR_RETRY);
         attachments.push_back({&proxy.registration_, member.nativeOrigin});
+        projections.push_back({member.token, proxy.TitleAddress(), proxy.ScarlettDesc().Width, member.nativeOrigin});
     }
 
     Microsoft::WRL::ComPtr<WritableBufferLayoutTag> tag;
-    tag.Attach(new (std::nothrow) WritableBufferLayoutTag(plan.physicalLayout));
+    tag.Attach(new (std::nothrow) WritableBufferLayoutTag(plan.physicalLayout, registry->RegistryId(),
+        std::move(projections)));
     if (!tag) return E_OUTOFMEMORY;
+    if (!tag->IndexBacking(initializedBacking)) return E_INVALIDARG;
     HRESULT hr = initializedBacking.SetPrivateDataInterface(kWritableBufferLayoutGuid, tag.Get());
     if (FAILED(hr)) return hr;
     hr = registry->AttachColdProjectedFamily(attachments, &initializedBacking, desc,

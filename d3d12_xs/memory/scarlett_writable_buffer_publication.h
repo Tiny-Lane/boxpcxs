@@ -2,6 +2,8 @@
 
 #include "scarlett_writable_buffer_family.h"
 #include <mutex>
+#include <span>
+#include <vector>
 
 namespace pc_compat {
 
@@ -30,5 +32,14 @@ private:
 // The native backing owns the mapping lease. Callers collecting a list's
 // dependencies retain the lease independently through native submission.
 mapped_identity::PhysicalLayoutLease GetWritableBufferBackingLayout(ID3D12Resource& backing) noexcept;
+// Returns the original layout only if this exact logical registration was
+// included when the native backing was published.
+mapped_identity::PhysicalLayoutLease GetWritableBufferRegistrationLayout(
+    const ScarlettResourceAddressRegistry::ResolvedEntry& binding) noexcept;
+bool HasWritableBufferBackingLayouts() noexcept;
+// The caller retains these native objects for the recorded batch. Collect
+// leases by object identity so a new registration cannot retarget the batch.
+void AppendWritableBufferBackingLayouts(std::span<IUnknown* const> retainedObjects,
+    std::vector<mapped_identity::PhysicalLayoutLease>& layouts);
 
 } // namespace pc_compat

@@ -1058,6 +1058,7 @@ public:
         bool HasPublishedUavBindings() const noexcept { return hasPublishedUavBindings_; }
         std::span<const PublishedUavBinding> PublishedUavBindings() const noexcept { return publishedUavBindings_; }
         UINT FirstUnresolvedUavSlot() const noexcept { return firstUnresolvedUavSlot_; }
+        void AppendRetainedResources(std::vector<IUnknown*>& objects) const;
         bool TryAddRef() noexcept
         {
             ULONG cur = references_.load(std::memory_order_relaxed);

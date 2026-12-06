@@ -766,8 +766,8 @@ static bool TestPhysicalLayoutSubmission(ID3D12Device& device, HMODULE xmem)
     const auto map = std::bit_cast<Map>(GetProcAddress(xmem, "XMemMapPhysicalPages"));
     const auto free = std::bit_cast<Free>(GetProcAddress(xmem, "XMemFreePhysicalPages"));
     const auto reserve = std::bit_cast<Reserve>(GetProcAddress(xmem, "XMemVirtualAlloc"));
-    const auto writeLeased = std::bit_cast<decltype(&XMemCompatWriteLeasedPhysicalRange)>(
-        GetProcAddress(xmem, "XMemCompatWriteLeasedPhysicalRange"));
+    const auto writeLeased = std::bit_cast<decltype(&XMemCompatWriteLeasedPhysicalRangeRuns)>(
+        GetProcAddress(xmem, "XMemCompatWriteLeasedPhysicalRangeRuns"));
     constexpr SIZE_T kPage = 65536u;
     constexpr DWORD kXboxMem64K = 0x20400000u;
     ULONG_PTR count = 2u, pfns[2]{};
@@ -907,6 +907,9 @@ static bool TestPhysicalLayoutSubmission(ID3D12Device& device, HMODULE xmem)
             IID_PPV_ARGS(snapshotList.GetAddressOf())))) return false;
     snapshotList->CopyBufferRegion(readback.Get(), 0u, output.Get(), 0u, sizeof(UINT));
     if (FAILED(snapshotList->Close())) return false;
+    const std::unique_ptr<void, decltype(&CloseHandle)> releaseCaller(
+        CreateEventW(nullptr, TRUE, FALSE, nullptr), CloseHandle);
+    if (!releaseCaller) return false;
     pc_compat::ScarlettCommandSubmission directSubmission(directQueue.Get(), true);
     ID3D12CommandList* const timestampLists[]{writerList.Get(), snapshotList.Get()};
     pc_compat::ScarlettTimestampReadback* const timestampBatches[]{&timestamp, nullptr};
@@ -926,13 +929,29 @@ static bool TestPhysicalLayoutSubmission(ID3D12Device& device, HMODULE xmem)
     if (allocate(kXboxMem64K | PAGE_READWRITE, &replacementCount, &replacement) &&
         replacementCount == 1u && map(writer, 1u, &replacement) == writer) {
         std::memcpy(writer, &kSentinel, sizeof(kSentinel));
-        const HRESULT publish = writeLeased(leases.front().get(), windows[0].startTitleVa, 0u, data, sizeof(UINT));
+        const XMemCompatLeasedPhysicalWriteRun run{0u, data, sizeof(UINT)};
+        const HRESULT publish = writeLeased(leases.front().get(), windows[0].startTitleVa, 0u, sizeof(UINT), &run, 1u);
         publishedToOldPage = publish == S_OK && std::memcmp(alias, &kNewValue, sizeof(kNewValue)) == 0 &&
             std::memcmp(writer, &kSentinel, sizeof(kSentinel)) == 0;
     }
     readback->Unmap(0u, &none);
+    if (FAILED(directSubmission.Drain()) || !ResetEvent(published.get())) return false;
+    submittedLease = leases.front();
+    observedLiveAtCompletion.store(false, std::memory_order_release);
+    pc_compat::DeferredCompletionOptions lateCompletion{};
+    lateCompletion.onGpuComplete = pc_compat::CompletionCallback::Create([&](HRESULT status) noexcept {
+        const bool callerReleased = WaitForSingleObject(releaseCaller.get(), 5000u) == WAIT_OBJECT_0;
+        observedLiveAtCompletion.store(SUCCEEDED(status) && callerReleased && !submittedLease.expired(),
+            std::memory_order_release);
+        SetEvent(published.get());
+        return status;
+    });
+    const HRESULT attached = directSubmission.AttachDeferredCompletion(fence, std::move(lateCompletion), nullptr, leases);
     leases.front().reset();
-    return actual == kNewValue && publishedToOldPage && map(alias, 1u, nullptr) == alias &&
+    const bool released = SetEvent(releaseCaller.get()) != FALSE;
+    const bool latePublished = WaitForSingleObject(published.get(), 5000u) == WAIT_OBJECT_0;
+    return actual == kNewValue && publishedToOldPage && SUCCEEDED(attached) && released && latePublished &&
+        observedLiveAtCompletion.load(std::memory_order_acquire) && map(alias, 1u, nullptr) == alias &&
         map(writer, 1u, nullptr) == writer && VirtualFree(alias, 0u, MEM_RELEASE) &&
         VirtualFree(writer, 0u, MEM_RELEASE) && free(1u, pfns + 1u) && free(1u, &replacement);
 }

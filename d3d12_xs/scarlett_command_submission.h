@@ -239,9 +239,12 @@ public:
     // already-submitted batch identified by completionValue (for example after
     // ScarlettTimestampReadback::SubmitAndPublish called Execute()). Preserves strict
     // submission FIFO order and avoids blocking the CPU unless waitForCpuVisibility is set.
+    // Pass the same layouts used at enqueue when publication owns a physical
+    // writeback. They also cover attachment after the original batch retired.
     HRESULT AttachDeferredCompletion(UINT64 completionValue,
                                      DeferredCompletionOptions&& completion,
-                                     SubmissionTimings* timings = nullptr);
+                                     SubmissionTimings* timings = nullptr,
+                                     std::span<const std::shared_ptr<XMemCompatPhysicalLayoutLease>> physicalLayouts = {});
 
     HRESULT Collect();
 

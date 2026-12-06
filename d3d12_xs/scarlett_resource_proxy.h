@@ -279,6 +279,7 @@ public:
         ID3D12Resource& initializedBacking) noexcept;
 
     [[nodiscard]] UINT64 TitleRegistrationToken() const noexcept { return registration_.Token(); }
+    [[nodiscard]] UINT64 TitleRegistrationRegistryId() const noexcept { return registry_ ? registry_->RegistryId() : 0ull; }
 
     struct Stats {
         UINT64 gpuVaCalls = 0;

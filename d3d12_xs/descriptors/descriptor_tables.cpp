@@ -176,6 +176,22 @@ ScarlettDescriptorBridge::LeaseDynamicViews(const Heap& heap, UINT count,
     return lease;
 }
 
+void ScarlettDescriptorBridge::DynamicTableLease::AppendRetainedResources(std::vector<IUnknown*>& objects) const
+{
+    for (uint8_t i = 0u; i < inlineResourceCount_; ++i) objects.push_back(inlineResources_[i].Get());
+    for (const auto& resource : resources_) objects.push_back(resource.Get());
+    for (const auto& view : views_) {
+        if (!view) continue;
+        if (view->resource) objects.push_back(view->resource.Get());
+        if (view->counter) objects.push_back(view->counter.Get());
+        if (view->viewAddressSource) objects.push_back(view->viewAddressSource.Get());
+    }
+    for (const auto& shadow : uavShadows_) {
+        if (shadow.sourceNativeResource) objects.push_back(shadow.sourceNativeResource.Get());
+        if (shadow.shadowResource) objects.push_back(shadow.shadowResource.Get());
+    }
+}
+
 ScarlettDescriptorBridge::DynamicTableLease::~DynamicTableLease()
 {
     if (directCbvPinTable_) {

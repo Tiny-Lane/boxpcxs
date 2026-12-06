@@ -640,7 +640,8 @@ HRESULT ScarlettCommandSubmission::ExecuteWithCompletion(UINT count, ID3D12Comma
 
 HRESULT ScarlettCommandSubmission::AttachDeferredCompletion(UINT64 completionValue,
                                                             DeferredCompletionOptions&& completion,
-                                                            SubmissionTimings* timings)
+                                                            SubmissionTimings* timings,
+                                                            std::span<const mapped_identity::PhysicalLayoutLease> physicalLayouts)
 {
     const auto publicationStatus = completion.waitForCpuVisibility ? completion.publication.status : nullptr;
     const bool hasCompletionWork =
@@ -735,6 +736,15 @@ HRESULT ScarlettCommandSubmission::AttachDeferredCompletion(UINT64 completionVal
             Batch synthetic;
             synthetic.value = completionValue;
             synthetic.completionStatus = completionStatus;
+            // The timestamp wait can outlive GPU retirement. Keep the
+            // admitted layouts alive until the late CPU publication completes.
+            try {
+                synthetic.physicalLayouts.assign(physicalLayouts.begin(), physicalLayouts.end());
+            } catch (const std::bad_alloc&) {
+                return E_OUTOFMEMORY;
+            } catch (const std::length_error&) {
+                return E_OUTOFMEMORY;
+            }
             const HRESULT attachHr = attachToBatch(synthetic);
             if (FAILED(attachHr)) {
                 return attachHr;

@@ -56,6 +56,10 @@ XMem 已支持为直接映射的已提交物理区间保留 Section，并在同�
 
 新增 Direct GPU 时间戳和写后快照的联合回归。旧布局会在命令与快照入队前整批拒绝。通过后，真实读回的字节可写入 Remap 前仍存活的 PFN，替换页保持原值。XMem 散页回归同时验证了跨页写入，以及末段 PFN 已释放时首段也不写。XMem、D3D12 全量回归与两套 GDKX 261000 ABI 校验通过。 [GPU 回归](../../../cache/leased-writeback-20261206-113203/layout-gpu.log) · [全量验证](../../../cache/leased-writeback-20261206-113203/build-and-tests.log) · [内存 ABI](../../../cache/leased-writeback-20261206-113203/memory-sdk-abi.log)
 
+Live direct-bindless 堆仍须把实际描述符发布与提交租约快照置于同一同步边界。普通视图有按原生资源的反查索引，直接和惰性 shadow UAV 分支会发布 counter，却没有保留对应的统一视图记录。录制只保活原生堆时，逻辑堆登记也可能先析构。接入应由实际绑定堆的稀疏记录覆盖主槽、RAW twin、shadow 同步源和 counter，并保留至提交 Fence。带租约的提交还需在映射忙时保持 FIFO 和录制状态，避免把暂时的 `ERROR_BUSY` 当作永久队列失败。 [视图索引](../../../d3d12_xs/descriptors/descriptor_mirror_stores.cpp) · [Direct shadow 发布](../../../d3d12_xs/descriptors/descriptor_shadow_pool.cpp) · [惰性 shadow 发布](../../../d3d12_xs/descriptors/descriptor_materialization.cpp)
+
+队列已从实际保留的原生资源、封存录制段、有界描述符及其 counter、已准备的 UMA 上传收集原始布局租约。追加到已退休时间戳批次的 CPU 回调仍保留租约。家族标签验证原始登记，拒绝在同一 Backing 上后加的登记。一次回读的多个差分区间共用 XMem 物理锁，后段 PFN 已释放时首段仍保持原值。D3D12、XMem 全量、两个真实 GPU 定向及 GDKX 两套 ABI 校验均通过。 [全量回归](../../../cache/physical-publication-runs-20261206-115037/build-and-tests.log) · [GPU 提交及回读](../../../cache/physical-publication-runs-20261206-115037/layout-gpu.log) · [冷启动家族 GPU](../../../cache/physical-publication-runs-20261206-115037/cold-family-gpu.log)
+
 定向回归覆盖同一资源上的多个投影、投影尾部、Root 缓存跨注册表复用、GPU-only IA、SRV/UAV 发布及 GPU 回读、原生偏移不同的即时和提交前 UMA 上传、失效 token 和 GPU 已写数据保留。D3D12 与内存 ABI 对照 GDKX 261000 通过。Phase 14 复现发现额外的热页在首次写入前已有故障冷却状态，夹具现使用没有旧故障记录的连续 16 页。Phase 26 的原生缓冲区夹具也显式隔离了已回收对象地址上的写入记录。保留原有断言后，D3D12 全套构建与测试通过。 [D3D12 测试](../../../d3d12_xs/test_binding_uma_coherency.cpp)
 
 后续 D3D12 全量回归验证了同一 native 上两个 title 偏移相等的窗口仍会正确复制，GPU 哨兵值与 Copy 发布后的 title 数据都正确。普通表回归覆盖整表和逐 SRV 缓存，direct-bindless 回归覆盖全堆扫描与同帧 token 更换。两条刷新路径分别更新各自的内容窗口。 [GPU 回归](../../../cache/alias-copy-validation-20261206-073748/build-and-tests.log)
