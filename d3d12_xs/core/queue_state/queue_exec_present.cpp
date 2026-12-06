@@ -2578,7 +2578,8 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 const UINT64 firstDeferredAddr = hasDeferredWrites ? deferredCompletionWrites.front().address : 0ull;
                 const UINT64 firstDeferredVal = hasDeferredWrites ? deferredCompletionWrites.front().value : 0ull;
                 UINT64 umaSyncTicks = 0ull;
-                if (SUCCEEDED(result) && queueDesktopDevice && !guardedLists.empty() && !IsDeviceRemovedObserved()) {
+                const auto syncDeferredUma = [&] {
+                    if (FAILED(result) || !queueDesktopDevice || guardedLists.empty() || IsDeviceRemovedObserved()) return;
                     const UINT64 umaSyncStart = phaseProfileEnabled ? queryNowTicks() : 0ull;
                     std::array<UmaSubmittedListKey, 32u> stackUmaLists{};
                     std::vector<UmaSubmittedListKey> heapUmaLists;
@@ -2609,7 +2610,8 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         const UINT64 umaSyncEnd = queryNowTicks();
                         umaSyncTicks = (umaSyncEnd >= umaSyncStart) ? (umaSyncEnd - umaSyncStart) : 0ull;
                     }
-                }
+                };
+                if (!slotMemory) syncDeferredUma();
                 auto& writebackTimeline = QueueWritebackTimeline::Instance();
                 std::unique_lock<std::mutex> writebackSubmitLock;
                 QueueWritebackTimeline::Point writebackPoint{};
@@ -2646,6 +2648,9 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         g_execRbOrderWaitTicks.fetch_add(rbOrderEnd - rbOrderStart, std::memory_order_relaxed);
                     }
                 }
+                // Slot-memory batches wait for prior CPU publications above.
+                // The deferred UMA refresh must snapshot title bytes after that wait.
+                if (slotMemory) syncDeferredUma();
                 pc_compat::DeferredCompletionOptions completionOpts{};
                 if (hasAsyncCompletionWork && SUCCEEDED(result)) {
                     completionOpts.publication = writebackPoint;
