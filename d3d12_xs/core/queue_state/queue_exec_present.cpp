@@ -2956,6 +2956,11 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                             auto& layouts = tlExecScratch.physicalLayouts;
                             const bool hasLayouts = HasWritableBufferBackingLayouts();
                             for (const auto* list : guardedLists) {
+                                for (const auto& layout : list->recordedJoinedLayouts) {
+                                    if (std::find(layouts.begin(), layouts.end(), layout) == layouts.end()) {
+                                        layouts.push_back(layout);
+                                    }
+                                }
                                 if (list->descriptors) {
                                     for (const auto& heap : list->boundDescriptorHeaps) {
                                         if (!heap.directlyIndexed) continue;

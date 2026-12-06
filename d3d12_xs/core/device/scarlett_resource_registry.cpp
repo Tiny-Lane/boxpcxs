@@ -1300,13 +1300,15 @@ bool ScarlettResourceAddressRegistry::AttachNativeBindings(
     }
 }
 
-HRESULT ScarlettResourceAddressRegistry::AttachColdProjectedFamily(
+HRESULT ScarlettResourceAddressRegistry::AttachProjectedFamily(
     std::span<const ColdProjectedAttachment> members, ID3D12Resource* native,
     const D3D12_RESOURCE_DESC& actualDesc, UINT64 expectedBufferEpoch,
-    const XMemCompatPhysicalLayoutLease& layout, UINT64 expectedMappingGeneration) noexcept
+    std::span<const XMemCompatPhysicalLayoutLease* const> layouts, UINT64 expectedMappingGeneration,
+    PublishJoinedLayoutFn publishJoin, void* joinContext) noexcept
 try
 {
-    if (members.size() < 2u || !native || !expectedBufferEpoch || !expectedMappingGeneration ||
+    if (members.size() < (publishJoin ? 1u : 2u) || !native || layouts.empty() ||
+        !expectedBufferEpoch || !expectedMappingGeneration ||
         actualDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || !actualDesc.Width ||
         actualDesc.Height != 1u || actualDesc.DepthOrArraySize != 1u || actualDesc.MipLevels != 1u ||
         actualDesc.Format != DXGI_FORMAT_UNKNOWN || actualDesc.SampleDesc.Count != 1u ||
@@ -1328,7 +1330,13 @@ try
     targets.reserve(members.size());
     ScopedWriteLock lock(*this);
     if (BufferMutationEpoch() != expectedBufferEpoch) return HRESULT_FROM_WIN32(ERROR_RETRY);
-    if (entriesByNative_.contains(native)) return DXGI_ERROR_INVALID_CALL;
+    const auto existing = entriesByNative_.find(native);
+    if (publishJoin) {
+        if (existing == entriesByNative_.end() || existing->second.pendingRetirements)
+            return HRESULT_FROM_WIN32(ERROR_RETRY);
+    } else if (existing != entriesByNative_.end()) {
+        return DXGI_ERROR_INVALID_CALL;
+    }
 
     for (const auto& member : members) {
         const Registration* const registration = member.registration;
@@ -1371,6 +1379,7 @@ try
 
     const auto nativeIt = entriesByNative_.try_emplace(native).first;
     auto& record = nativeIt->second;
+    const size_t existingEntries = record.entries.size();
     size_t prepared = 0u;
     bool nativeSlotPrepared = false;
     const auto rollback = [&]() noexcept {
@@ -1380,15 +1389,18 @@ try
             }
         }
         if (nativeSlotPrepared) nativeTable_.Erase(native);
-        entriesByNative_.erase(nativeIt);
+        if (publishJoin) record.entries.resize(existingEntries);
+        else entriesByNative_.erase(nativeIt);
     };
 
     try {
         // Index insertions can allocate. Prepare them under the registry writer
         // before acquiring XMem; the logical entries still describe cold buffers.
-        record.entries.reserve(targets.size());
-        nativeTable_.Upsert(native, nullptr);
-        nativeSlotPrepared = true;
+        record.entries.reserve(existingEntries + targets.size());
+        if (!publishJoin) {
+            nativeTable_.Upsert(native, nullptr);
+            nativeSlotPrepared = true;
+        }
         for (const auto& target : targets) {
             if (target.NeedsBucketPreparation()) {
                 SpanItem span = MakeSpanItem(*target.entry);
@@ -1409,6 +1421,7 @@ try
         // Family discovery also depends on which peers existed at this epoch.
         if (generation != expectedMappingGeneration) return HRESULT_FROM_WIN32(ERROR_RETRY);
 
+        if (publishJoin) publishJoin(joinContext);
         lock.MarkBuffersMutated();
         for (const auto& target : targets) {
             auto& entry = *target.entry;
@@ -1418,11 +1431,15 @@ try
             entry.nativeBaseOffset = target.nativeOrigin;
             entry.isProjectedBuffer = true;
         }
-        record.proxyOwners = targets.size();
+        record.proxyOwners += targets.size();
+        if (publishJoin) {
+            std::sort(record.entries.begin(), record.entries.end(), [](const Entry* a, const Entry* b) noexcept {
+                return a->token < b->token;
+            });
+        }
         nativeTable_.UpdateExisting(native, record.entries.back());
         return S_OK;
     };
-    const XMemCompatPhysicalLayoutLease* layouts[]{&layout};
     const HRESULT hr = mapped_identity::WithPhysicalLayoutLeases(layouts, [](void* context) noexcept -> HRESULT {
         return (*static_cast<decltype(commit)*>(context))();
     }, &commit);

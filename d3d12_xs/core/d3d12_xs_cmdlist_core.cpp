@@ -8,6 +8,7 @@
 #include "../scarlett_command_allocator.h"
 #include "../scarlett_fence.h"
 #include "../memory/scarlett_translated_page_directory.h"
+#include "../memory/scarlett_writable_buffer_publication.h"
 #include "../scarlett_gpu_written_tracker.h"
 
 #include <algorithm>
@@ -1063,6 +1064,29 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
             }
         }
     }
+    if (HasJoinedWritableBufferLayouts() && SUCCEEDED(self->recordingStatus)) {
+        try {
+            // Snapshot joined windows used by this recording before title
+            // releases can remove them from the backing's live index.
+            std::vector<IUnknown*> objects;
+            for (const auto& resource : self->transferResources) objects.push_back(resource.Get());
+            for (const auto& resource : self->clearResources) objects.push_back(resource.Get());
+            self->vertexBufferStaging.AppendSubmissionObjects(objects);
+            self->graphicsRecording.AppendSubmissionObjects(objects);
+            self->computeRecording.AppendSubmissionObjects(objects);
+            AppendRecordedSideSubmissionObjects(self, objects);
+            if (self->dynamicTableLeasesGeneration == self->recordingGeneration) {
+                for (const auto& table : self->dynamicTableLeases) {
+                    if (table) table->AppendRetainedResources(objects);
+                }
+            }
+            AppendWritableBufferBackingLayouts(objects, self->recordedJoinedLayouts, /*joinedOnly=*/true);
+        } catch (const std::bad_alloc&) {
+            self->RecordFailure("JoinLayoutOnClose", 0u, nullptr, E_OUTOFMEMORY);
+        } catch (const std::length_error&) {
+            self->RecordFailure("JoinLayoutOnClose", 0u, nullptr, E_OUTOFMEMORY);
+        }
+    }
     HRESULT hr = S_OK;
     bool keptNativeOpen = false;
     // Standard recordings submit API state directly to the native list, including
@@ -1544,6 +1568,7 @@ HRESULT ResetCommandListWithInitialState(
     self->recordingStatus = S_OK;
     self->SetQuadSampleMask(std::nullopt);
     ++self->recordingGeneration;
+    self->recordedJoinedLayouts.clear();
     ++self->indirectClampBarrierEpoch;
     // Release previous recording's dynamic descriptor leases immediately on Reset()
     // so lists reused for copy/barrier/UI passes never carry stale leases forward
@@ -2028,6 +2053,7 @@ HRESULT SealValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& sid
         prefix->externalNativeUsedInRecording = std::exchange(self->externalNativeUsedInRecording, false);
         self->externalNativeUnwrapActive = false;
         prefix->titleListType = self->titleListType;
+        prefix->recordedJoinedLayouts = std::move(self->recordedJoinedLayouts);
         prefix->recordingGeneration = self->recordingGeneration;
         prefix->submittedRecordingGeneration = self->submittedRecordingGeneration;
         prefix->translatedSubmitFence = self->translatedSubmitFence;

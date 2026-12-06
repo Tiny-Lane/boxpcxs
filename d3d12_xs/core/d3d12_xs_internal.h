@@ -1148,6 +1148,7 @@ struct ScarlettCommandList {
     std::vector<ComPtr<IUnknown>> recordingPrefixes;
     ScarlettCommandList* recordingOwner = nullptr;
     std::vector<ComPtr<IUnknown>> segmentObjects;
+    std::vector<std::shared_ptr<XMemCompatPhysicalLayoutLease>> recordedJoinedLayouts;
 
     // The GPU completion fence does not cover CPU publication of readbacks.
     ComPtr<ID3D12Fence> translatedReadbackFence;

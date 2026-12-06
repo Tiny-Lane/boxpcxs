@@ -41,6 +41,7 @@ mapped_identity::PhysicalLayoutLease GetWritableBufferBackingLayout(ID3D12Resour
 mapped_identity::PhysicalLayoutLease GetWritableBufferRegistrationLayout(
     const ScarlettResourceAddressRegistry::ResolvedEntry& binding) noexcept;
 bool HasWritableBufferBackingLayouts() noexcept;
+bool HasJoinedWritableBufferLayouts() noexcept;
 // If no shared backing exists, hold this through native enqueue so the first
 // allocation cannot be published during an otherwise unguarded submission.
 std::shared_lock<SrwLock> LockWithoutWritableBufferBackings();
@@ -50,6 +51,6 @@ void CollectWritableBufferBackingIdentities(std::vector<const ID3D12Resource*>& 
 // The caller retains these native objects for the recorded batch. Collect
 // leases by object identity so a new registration cannot retarget the batch.
 void AppendWritableBufferBackingLayouts(std::span<IUnknown* const> retainedObjects,
-    std::vector<mapped_identity::PhysicalLayoutLease>& layouts);
+    std::vector<mapped_identity::PhysicalLayoutLease>& layouts, bool joinedOnly = false);
 
 } // namespace pc_compat

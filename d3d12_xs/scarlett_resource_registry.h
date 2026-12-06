@@ -228,10 +228,13 @@ public:
     };
 
     // Each member must remain cold and its proxy must be kept alive by the caller.
-    // The caller also owns the candidate native and layout through publication.
-    HRESULT AttachColdProjectedFamily(std::span<const ColdProjectedAttachment> members,
+    // An in-place join publishes its prepared lease under the registry and XMem
+    // guards before the new registration becomes visible.
+    using PublishJoinedLayoutFn = void (*)(void*) noexcept;
+    HRESULT AttachProjectedFamily(std::span<const ColdProjectedAttachment> members,
         ID3D12Resource* native, const D3D12_RESOURCE_DESC& actualDesc, UINT64 expectedBufferEpoch,
-        const XMemCompatPhysicalLayoutLease& layout, UINT64 expectedMappingGeneration) noexcept;
+        std::span<const XMemCompatPhysicalLayoutLease* const> layouts, UINT64 expectedMappingGeneration,
+        PublishJoinedLayoutFn publishJoin = nullptr, void* joinContext = nullptr) noexcept;
 
     // A committed resource can have a live proxy before any VA is exposed.
     // Its owner participates in the same native retirement gate as VA entries.

@@ -17,12 +17,14 @@ namespace {
 constexpr GUID kWritableBufferLayoutGuid{0x383a6f95u, 0xdb41u, 0x4ce6u,
     {0xaau, 0x28u, 0x85u, 0xf2u, 0x97u, 0x71u, 0xc3u, 0xe6u}};
 
+class WritableBufferLayoutTag;
 struct WritableBufferLayoutIndex {
     SrwLock mutex;
-    std::unordered_map<const IUnknown*, mapped_identity::PhysicalLayoutLease> byBacking;
+    std::unordered_map<const IUnknown*, WritableBufferLayoutTag*> byBacking;
 };
 
 std::atomic<size_t> gWritableBufferLayoutCount{0u};
+std::atomic<size_t> gJoinedProjectionCount{0u};
 
 const std::shared_ptr<WritableBufferLayoutIndex>& WritableBufferLayouts()
 {
@@ -38,6 +40,11 @@ public:
         UINT64 logicalBytes;
         UINT64 nativeOrigin;
     };
+    struct JoinedProjection {
+        Projection projection;
+        mapped_identity::PhysicalLayoutLease lease;
+        std::unique_ptr<JoinedProjection> next;
+    };
 
     WritableBufferLayoutTag(mapped_identity::PhysicalLayoutLease layout, UINT64 registryId,
         std::vector<Projection> members) noexcept
@@ -47,7 +54,7 @@ public:
     {
         index_ = WritableBufferLayouts();
         SrwExclusiveGuard lock(index_->mutex);
-        if (!index_->byBacking.try_emplace(&resource, layout_).second) return false;
+        if (!index_->byBacking.try_emplace(&resource, this).second) return false;
         backing_ = &resource;
         gWritableBufferLayoutCount.fetch_add(1u, std::memory_order_release);
         return true;
@@ -77,18 +84,58 @@ public:
 
     mapped_identity::PhysicalLayoutLease Lease() const noexcept { return layout_; }
 
+    void PublishJoin(std::unique_ptr<JoinedProjection> projection) noexcept
+    {
+        SrwExclusiveGuard lock(index_->mutex);
+        projection->next = std::move(joined_);
+        joined_ = std::move(projection);
+        gJoinedProjectionCount.fetch_add(1u, std::memory_order_release);
+    }
+
+    void RetireJoin(UINT64 token) noexcept
+    {
+        std::unique_ptr<JoinedProjection> retired;
+        {
+            SrwExclusiveGuard lock(index_->mutex);
+            for (auto* link = &joined_; *link; link = &(*link)->next) {
+                if ((*link)->projection.token != token) continue;
+                retired = std::move(*link);
+                *link = std::move(retired->next);
+                gJoinedProjectionCount.fetch_sub(1u, std::memory_order_release);
+                break;
+            }
+        }
+    }
+
+    // The caller holds the backing index read lock and retains the native object.
+    void AppendLayouts(std::vector<mapped_identity::PhysicalLayoutLease>& layouts,
+        bool joinedOnly) const
+    {
+        const auto append = [&](const auto& lease) {
+            if (std::find(layouts.begin(), layouts.end(), lease) == layouts.end()) layouts.push_back(lease);
+        };
+        if (!joinedOnly) append(layout_);
+        for (auto* item = joined_.get(); item; item = item->next.get()) append(item->lease);
+    }
+
     mapped_identity::PhysicalLayoutLease LeaseFor(
         const ScarlettResourceAddressRegistry::ResolvedEntry& binding) const noexcept
     {
         const auto* proxy = ScarlettResource::TryFromResource(binding.proxy.Get());
         if (!proxy || proxy->TitleRegistrationRegistryId() != registryId_ ||
             proxy->TitleRegistrationToken() != binding.token) return {};
+        const auto matches = [&](const Projection& member) noexcept {
+            return member.token == binding.token && member.titleBase == binding.baseAddress &&
+                member.nativeOrigin == binding.nativeBaseOffset && member.logicalBytes == binding.backingBytes;
+        };
         const auto it = std::lower_bound(members_.begin(), members_.end(), binding.token,
             [](const Projection& member, UINT64 token) { return member.token < token; });
-        if (it == members_.end() || it->token != binding.token ||
-            it->titleBase != binding.baseAddress || it->nativeOrigin != binding.nativeBaseOffset ||
-            it->logicalBytes != binding.backingBytes) return {};
-        return layout_;
+        if (it != members_.end() && matches(*it)) return layout_;
+        SrwSharedGuard lock(index_->mutex);
+        for (auto* item = joined_.get(); item; item = item->next.get()) {
+            if (matches(item->projection)) return item->lease;
+        }
+        return {};
     }
 
 private:
@@ -97,12 +144,16 @@ private:
         if (!backing_) return;
         SrwExclusiveGuard lock(index_->mutex);
         index_->byBacking.erase(backing_);
+        for (auto* item = joined_.get(); item; item = item->next.get()) {
+            gJoinedProjectionCount.fetch_sub(1u, std::memory_order_release);
+        }
         gWritableBufferLayoutCount.fetch_sub(1u, std::memory_order_release);
     }
     std::atomic<ULONG> refs_{1u};
     const mapped_identity::PhysicalLayoutLease layout_;
     const UINT64 registryId_;
     const std::vector<Projection> members_;
+    std::unique_ptr<JoinedProjection> joined_;
     std::shared_ptr<WritableBufferLayoutIndex> index_;
     const IUnknown* backing_ = nullptr;
 };
@@ -151,6 +202,17 @@ bool HasWritableBufferBackingLayouts() noexcept
     return gWritableBufferLayoutCount.load(std::memory_order_acquire) != 0u;
 }
 
+bool HasJoinedWritableBufferLayouts() noexcept
+{
+    return gJoinedProjectionCount.load(std::memory_order_acquire) != 0u;
+}
+
+static void RetireJoinedWritableBufferProjection(ID3D12Resource& backing, UINT64 token) noexcept
+{
+    if (!token || !HasJoinedWritableBufferLayouts()) return;
+    if (const auto tag = ReadWritableBufferLayoutTag(backing)) tag->RetireJoin(token);
+}
+
 std::shared_lock<SrwLock> LockWithoutWritableBufferBackings()
 {
     auto& index = *WritableBufferLayouts();
@@ -172,7 +234,7 @@ void CollectWritableBufferBackingIdentities(std::vector<const ID3D12Resource*>& 
 }
 
 void AppendWritableBufferBackingLayouts(std::span<IUnknown* const> retainedObjects,
-    std::vector<mapped_identity::PhysicalLayoutLease>& layouts)
+    std::vector<mapped_identity::PhysicalLayoutLease>& layouts, bool joinedOnly)
 {
     if (retainedObjects.empty() || !HasWritableBufferBackingLayouts()) return;
     // The recorded COM references keep the exact native objects alive.
@@ -181,10 +243,7 @@ void AppendWritableBufferBackingLayouts(std::span<IUnknown* const> retainedObjec
     SrwSharedGuard lock(index.mutex);
     for (auto* object : retainedObjects) {
         const auto found = index.byBacking.find(object);
-        if (found != index.byBacking.end() &&
-            std::find(layouts.begin(), layouts.end(), found->second) == layouts.end()) {
-            layouts.push_back(found->second);
-        }
+        if (found != index.byBacking.end()) found->second->AppendLayouts(layouts, joinedOnly);
     }
 }
 
@@ -257,8 +316,9 @@ try
     if (!tag->IndexBacking(initializedBacking)) return E_INVALIDARG;
     HRESULT hr = initializedBacking.SetPrivateDataInterface(kWritableBufferLayoutGuid, tag.Get());
     if (FAILED(hr)) return hr;
-    hr = registry->AttachColdProjectedFamily(attachments, &initializedBacking, desc,
-        plan.registryEpoch, *plan.physicalLayout, plan.mappingGeneration);
+    const XMemCompatPhysicalLayoutLease* const layout = plan.physicalLayout.get();
+    hr = registry->AttachProjectedFamily(attachments, &initializedBacking, desc,
+        plan.registryEpoch, {&layout, 1u}, plan.mappingGeneration);
     if (FAILED(hr)) {
         static_cast<void>(initializedBacking.SetPrivateDataInterface(kWritableBufferLayoutGuid, nullptr));
         return hr;
@@ -275,6 +335,121 @@ try
         proxy.nativeMaterialized_.store(true, std::memory_order_release);
     }
     sLazyResourcesMaterialized_.fetch_add(sorted.size(), std::memory_order_relaxed);
+    return S_OK;
+} catch (const std::bad_alloc&) {
+    return E_OUTOFMEMORY;
+} catch (const std::length_error&) {
+    return E_OUTOFMEMORY;
+}
+
+HRESULT ScarlettResource::JoinWritableBufferFamily(const WritableBufferFamilyPlan& plan) noexcept
+try
+{
+    const auto seed = std::find_if(plan.members.begin(), plan.members.end(), [&](const auto& member) {
+        return member.binding.token == registration_.Token();
+    });
+    if (seed == plan.members.end() || seed->binding.hasNative || !plan.physicalLayout) return E_INVALIDARG;
+
+    Microsoft::WRL::ComPtr<ID3D12Resource> backing;
+    Microsoft::WRL::ComPtr<WritableBufferLayoutTag> tag;
+    std::vector<mapped_identity::PhysicalLayoutLease> retained{plan.physicalLayout};
+    std::vector<std::pair<UINT64, UINT64>> coverage;
+    UINT64 nativeOrigin = 0ull;
+    for (const auto& member : plan.members) {
+        if (!member.binding.hasNative) continue;
+        ScarlettResourceAddressRegistry::ResolvedEntry existing;
+        if (!registry_->ResolveBufferRegistration(member.binding.token, existing) || !existing.native)
+            return HRESULT_FROM_WIN32(ERROR_RETRY);
+        if (!existing.isProjectedBuffer || (backing && existing.native.Get() != backing.Get())) return S_FALSE;
+        const bool memberAfterSeed = member.nativeOrigin >= seed->nativeOrigin;
+        const UINT64 delta = memberAfterSeed ? member.nativeOrigin - seed->nativeOrigin :
+            seed->nativeOrigin - member.nativeOrigin;
+        if (memberAfterSeed ? delta > existing.nativeBaseOffset :
+                delta > UINT64_MAX - existing.nativeBaseOffset) return S_FALSE;
+        const UINT64 origin = memberAfterSeed ? existing.nativeBaseOffset - delta : existing.nativeBaseOffset + delta;
+        if (!backing) {
+            backing = existing.native;
+            tag = ReadWritableBufferLayoutTag(*backing.Get());
+            if (!tag || !CanShareColdBacking(*this, existing.desc)) return S_FALSE;
+            nativeOrigin = origin;
+        }
+        if (origin != nativeOrigin) return S_FALSE;
+        auto lease = tag->LeaseFor(existing);
+        if (!lease) return S_FALSE;
+        if (std::find(retained.begin(), retained.end(), lease) == retained.end()) {
+            retained.push_back(std::move(lease));
+        }
+        coverage.emplace_back(existing.nativeBaseOffset, existing.nativeBaseOffset + existing.backingBytes);
+    }
+    if (!backing) return S_FALSE;
+    const auto desc = backing->GetDesc();
+    const UINT64 logicalBytes = ScarlettDesc().Width;
+    if (!logicalBytes || nativeOrigin > desc.Width || logicalBytes > desc.Width - nativeOrigin) return S_FALSE;
+
+    // Match every byte to a live projection. Capacity alone cannot authorize
+    // a join into allocation padding or a range vacated by a retired member.
+    std::sort(coverage.begin(), coverage.end());
+    const UINT64 nativeEnd = nativeOrigin + logicalBytes;
+    UINT64 covered = nativeOrigin;
+    for (const auto& [begin, end] : coverage) {
+        if (begin > covered) break;
+        covered = (std::max)(covered, end);
+        if (covered >= nativeEnd) break;
+    }
+    if (covered < nativeEnd) return S_FALSE;
+
+    const XMemCompatPhysicalAliasQuery window{TitleAddress(), logicalBytes};
+    auto joined = std::make_unique<WritableBufferLayoutTag::JoinedProjection>();
+    joined->projection = {registration_.Token(), window.startTitleVa, logicalBytes, nativeOrigin};
+    const HRESULT capture = mapped_identity::AcquireDirectPhysicalLayoutLease({&window, 1u},
+        plan.mappingGeneration, joined->lease);
+    if (FAILED(capture)) return capture;
+    std::vector<const XMemCompatPhysicalLayoutLease*> layouts;
+    layouts.reserve(retained.size() + 1u);
+    for (const auto& lease : retained) layouts.push_back(lease.get());
+    layouts.push_back(joined->lease.get());
+
+    std::shared_ptr<void> releasedSpec;
+    struct ProxyLocks {
+        SRWLOCK& native;
+        SRWLOCK& cpuBacking;
+        ProxyLocks(SRWLOCK& native, SRWLOCK& cpuBacking) noexcept : native(native), cpuBacking(cpuBacking)
+        {
+            AcquireSRWLockExclusive(&native);
+            AcquireSRWLockExclusive(&cpuBacking);
+        }
+        ~ProxyLocks()
+        {
+            ReleaseSRWLockExclusive(&cpuBacking);
+            ReleaseSRWLockExclusive(&native);
+        }
+    } locks{nativeLock_, backingLock_};
+    if (nativeMaterialized_.load(std::memory_order_relaxed)) return S_OK;
+    if (!lazySpec_.fn || ownedBacking_.load(std::memory_order_relaxed) || ownedRegistration_.Valid())
+        return HRESULT_FROM_WIN32(ERROR_RETRY);
+
+    struct JoinPublication {
+        WritableBufferLayoutTag& tag;
+        std::unique_ptr<WritableBufferLayoutTag::JoinedProjection>& projection;
+    } publish{*tag.Get(), joined};
+    const ScarlettResourceAddressRegistry::ColdProjectedAttachment attachment{&registration_, nativeOrigin};
+    const HRESULT attach = registry_->AttachProjectedFamily({&attachment, 1u}, backing.Get(), desc,
+        plan.registryEpoch, layouts, plan.mappingGeneration, [](void* context) noexcept {
+            auto& join = *static_cast<JoinPublication*>(context);
+            join.tag.PublishJoin(std::move(join.projection));
+        }, &publish);
+    if (FAILED(attach)) return attach;
+
+    native_ = std::move(backing);
+    nativeBufferOrigin_ = nativeOrigin;
+    retireJoinedProjection_ = &RetireJoinedWritableBufferProjection;
+    nativeOwnerRegistered_ = true;
+    ReleaseDeferredCharge();
+    lazySpec_.fn = nullptr;
+    lazySpec_.ctx = nullptr;
+    releasedSpec = std::move(lazySpec_.owner);
+    nativeMaterialized_.store(true, std::memory_order_release);
+    sLazyResourcesMaterialized_.fetch_add(1ull, std::memory_order_relaxed);
     return S_OK;
 } catch (const std::bad_alloc&) {
     return E_OUTOFMEMORY;
@@ -299,6 +474,9 @@ try
     HRESULT hr = PlanWritableBufferFamily(*registry_, seed.TitleRegistrationToken(), plan);
     if (hr == DXGI_ERROR_UNSUPPORTED) return S_FALSE;
     if (hr != S_OK) return hr;
+    if (std::any_of(plan.members.begin(), plan.members.end(), [](const auto& member) {
+            return member.binding.hasNative;
+        })) return seed.JoinWritableBufferFamily(plan);
 
     const auto expected = seed.PlannedNativeDesc();
     std::vector<Microsoft::WRL::ComPtr<ScarlettResource>> retained;

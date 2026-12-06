@@ -57,11 +57,8 @@ private:
             binding.bridge->AppendDirectHeapBufferReferences(binding.heap, backings, retained);
         }
         for (size_t i = first; i < retained.size(); ++i) {
-            auto* resource = static_cast<ID3D12Resource*>(retained[i].Get());
-            auto layout = GetWritableBufferBackingLayout(*resource);
-            if (layout && std::find(layouts.begin(), layouts.end(), layout) == layouts.end()) {
-                layouts.push_back(std::move(layout));
-            }
+            IUnknown* resource = retained[i].Get();
+            AppendWritableBufferBackingLayouts({&resource, 1u}, layouts);
         }
         return S_OK;
     } catch (const std::bad_alloc&) {

@@ -413,9 +413,31 @@ bool RunLateJoinOracle(FamilyFixture& fixture, Queue& consumer)
     constexpr auto window = kWindows[kJoin];
     constexpr UINT64 markerOffset = kSharedWordOffset - window.nativeOrigin;
     constexpr size_t rounds = 6u;
+    const auto baseLayout = GetWritableBufferBackingLayout(*fixture.Parent());
+    const auto initialBudget = fixture.titleDevice.vramBudget->SnapshotStats();
+    ComPtr<ID3D12Fence> progress;
+    CHECK(baseLayout && SUCCEEDED(fixture.device.CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&progress))));
+    const std::unique_ptr<void, decltype(&CloseHandle)> done(CreateEventW(nullptr, FALSE, FALSE, nullptr), CloseHandle);
+    CHECK(done);
+    const std::unique_ptr<ScarlettCommandQueue, decltype(&ScarlettCommandQueue::Release)> titleQueue(
+        new ScarlettCommandQueue{GetScarlettCommandQueueVTable(), 0u, 1u, D3D12_COMMAND_LIST_TYPE_COPY, consumer.native, {}},
+        ScarlettCommandQueue::Release);
+    const auto wait = [&](UINT64 value) {
+        return SUCCEEDED(progress->SetEventOnCompletion(value, done.get())) &&
+            WaitForSingleObject(done.get(), 5000u) == WAIT_OBJECT_0;
+    };
     for (size_t i = 0u; i < rounds; ++i) {
         CHECK(fixture.physical.OpenWindow(kJoin) && fixture.CreateDeferred(kJoin));
         CHECK(fixture.CheckWindow(kJoin, fixture.Parent()));
+        const auto budget = fixture.titleDevice.vramBudget->SnapshotStats();
+        CHECK(budget.liveUmaL1Bytes == initialBudget.liveUmaL1Bytes &&
+              budget.liveLazyDeferredUmaBytes == initialBudget.liveLazyDeferredUmaBytes);
+        ScarlettResourceAddressRegistry::ResolvedEntry entry;
+        const auto* proxy = ScarlettResource::TryFromResource(fixture.views[kJoin].Get());
+        CHECK(fixture.registry->ResolveBufferRegistration(proxy->TitleRegistrationToken(), entry));
+        const auto joinedLayout = GetWritableBufferRegistrationLayout(entry);
+        CHECK(joinedLayout && joinedLayout != baseLayout);
+        entry = {};
         const auto expected = std::span(fixture.expected).subspan(window.nativeOrigin, window.width);
         // The producer's GPU-only write deliberately has no CPU publication.
         // Joining a window must preserve the GPU data visible through both views.
@@ -428,14 +450,40 @@ bool RunLateJoinOracle(FamilyFixture& fixture, Queue& consumer)
         CHECK(record.Open(fixture, D3D12_COMMAND_LIST_TYPE_COPY));
         record.Copy(readback.Get(), 0ull, fixture.views[kJoin].Get(), 0ull, window.width);
         CHECK(record.Close());
-        const std::array layouts{GetWritableBufferBackingLayout(*fixture.Parent())};
-        UINT64 fence = 0ull;
-        CHECK(layouts.front() && SUCCEEDED(record.Submit(consumer, layouts, fence)) && fence &&
-              SUCCEEDED(consumer.submission->Wait(fence)) && CheckReadback(*readback.Get(), expected));
+        CHECK(record.list->recordedJoinedLayouts.size() == 1u &&
+              record.list->recordedJoinedLayouts.front() == joinedLayout);
+        void* const lists[]{record.list.get()};
+        ScarlettCommandQueue::ExecuteCommandListsX(titleQueue.get(), 1u, lists, 0ull, 0u);
+        const UINT64 value = i + 1u;
+        CHECK(SUCCEEDED(ScarlettCommandQueue::Signal(titleQueue.get(), progress.Get(), value)) &&
+              wait(value) && CheckReadback(*readback.Get(), expected));
+
+        Recording stale;
+        if (i + 1u == rounds) {
+            // The closed list still refers to this exact alias window. Its
+            // attempted overwrite must be rejected after the alias unmaps.
+            CHECK(stale.Open(fixture, D3D12_COMMAND_LIST_TYPE_COPY));
+            stale.Copy(readback.Get(), 0ull, fixture.views[kJoin].Get(), 256ull, 24ull);
+            CHECK(stale.Close());
+        }
         fixture.views[kJoin].Reset();
         CHECK(fixture.physical.CloseWindow(kJoin));
+        IUnknown* const backingObjects[]{fixture.Parent()};
+        std::vector<PhysicalLayoutLease> activeLayouts;
+        AppendWritableBufferBackingLayouts(backingObjects, activeLayouts);
+        CHECK(activeLayouts.size() == 1u && activeLayouts.front() == baseLayout);
+        if (i + 1u == rounds) {
+            const auto& counters = GetPhaseProfileCounters();
+            const UINT64 failedBefore = counters.execListsFailedCount.load(std::memory_order_relaxed);
+            void* const staleLists[]{stale.list.get()};
+            ScarlettCommandQueue::ExecuteCommandListsX(titleQueue.get(), 1u, staleLists, 0ull, 0u);
+            DrainOrderedAsyncSubmitLaneForGlobalSync();
+            CHECK(SUCCEEDED(consumer.native->Signal(progress.Get(), value + 1ull)) && wait(value + 1ull) &&
+                  counters.execListsFailedCount.load(std::memory_order_relaxed) == failedBefore + 1ull &&
+                  CheckReadback(*readback.Get(), expected));
+        }
     }
-    std::puts("PASS: repeated late XMem joins preserve GPU-owned bytes and neighboring bytes");
+    std::puts("PASS: late title aliases preserve GPU bytes and reject a retired window's closed recording");
     return true;
 }
 

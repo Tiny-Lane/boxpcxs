@@ -277,6 +277,7 @@ public:
     static HRESULT PublishColdWritableBufferFamily(
         const WritableBufferFamilyPlan& plan, std::span<ScarlettResource* const> members,
         ID3D12Resource& initializedBacking) noexcept;
+    HRESULT JoinWritableBufferFamily(const WritableBufferFamilyPlan& plan) noexcept;
 
     [[nodiscard]] UINT64 TitleRegistrationToken() const noexcept { return registration_.Token(); }
     [[nodiscard]] UINT64 TitleRegistrationRegistryId() const noexcept { return registry_ ? registry_->RegistryId() : 0ull; }
@@ -1125,6 +1126,9 @@ private:
         ScarlettResourceRetirement retirement{};
         retirement.owned = ownedRegistration_.Reset();
         retirement.primary = registration_.Reset();
+        if (retireJoinedProjection_ && retirement.primary.projectionToken && native_) {
+            retireJoinedProjection_(*native_.Get(), retirement.primary.projectionToken);
+        }
         // One owner per materialized proxy, independent of the number of
         // address registrations. Its removal closes the rebind gate even
         // when this proxy never exposed a title VA.
@@ -1328,6 +1332,7 @@ private:
     bool nativeOwnerRegistered_ = false;
     ScarlettResourceDestroyHook destroyHook_{};
     std::optional<UINT64> nativeBufferOrigin_;
+    void (*retireJoinedProjection_)(ID3D12Resource&, UINT64) noexcept = nullptr;
     bool mayMaterializeProjectedBuffer_ = false;
 
     inline static std::atomic<UINT64> sGpuVaCalls_{0};
