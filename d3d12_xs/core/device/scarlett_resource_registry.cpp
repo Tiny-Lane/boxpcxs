@@ -578,7 +578,7 @@ struct ScarlettResourceAddressRegistry::TierWinners {
                     reg.RecomputeLargeBoundsLocked();
                 }
                 if (addedBuckets) {
-                    reg.RemoveFromBucketsLocked(entryPtr);
+                    reg.RemoveFromBucketsLocked(entryPtr, effectiveBytes);
                 }
                 if (native) {
                     if (addedNative) {
@@ -700,6 +700,19 @@ void ScarlettResourceAddressRegistry::FlatBucketTable::UpdateEntryTokenAndDim(
     for (UINT32 i = 0u; i < s->count; ++i) {
         if (s->items[i].entry == entryPtr) {
             s->items[i].tokenAndDim = newTokenAndDim;
+            return;
+        }
+    }
+}
+
+void ScarlettResourceAddressRegistry::FlatBucketTable::UpdateEntryBytes(
+    UINT64 key, const Entry* entryPtr, UINT64 bytes) noexcept
+{
+    Slot* slot = FindFlatSlot(slots_, slotMask_, key, kEmptyKey);
+    if (!slot) return;
+    for (UINT32 i = 0u; i < slot->count; ++i) {
+        if (slot->items[i].entry == entryPtr) {
+            slot->items[i].backingBytes = bytes;
             return;
         }
     }
@@ -827,13 +840,44 @@ void ScarlettResourceAddressRegistry::InsertIntoBucketsLocked(const SpanItem& it
     }
 }
 
-void ScarlettResourceAddressRegistry::RemoveFromBucketsLocked(const Entry* entryPtr) noexcept
+void ScarlettResourceAddressRegistry::RemoveFromBucketsLocked(const Entry* entryPtr, UINT64 bytes) noexcept
 {
-    const auto [firstBucket, lastBucket] = BucketRangeFor(entryPtr->baseAddress, entryPtr->backingBytes);
+    const auto [firstBucket, lastBucket] = BucketRangeFor(entryPtr->baseAddress, bytes);
     for (UINT64 b = firstBucket;; ++b) {
         EraseFromSingleBucketLocked(b, entryPtr);
         if (b == lastBucket) break;
     }
+}
+
+void ScarlettResourceAddressRegistry::TrimBufferSpanLocked(Entry& entry, UINT64 logicalBytes) noexcept
+{
+    const UINT64 oldBytes = entry.backingBytes;
+    if (oldBytes == logicalBytes) return;
+    if (oldBytes > kLargeEntryThresholdBytes) {
+        const auto span = std::find_if(largeSpans_.begin(), largeSpans_.end(),
+            [&](const SpanItem& item) { return item.entry == &entry; });
+        if (span != largeSpans_.end()) {
+            if (logicalBytes > kLargeEntryThresholdBytes) {
+                span->backingBytes = logicalBytes;
+            } else {
+                // The narrower bucket entries were prepared before publication.
+                *span = largeSpans_.back();
+                largeSpans_.pop_back();
+            }
+            RecomputeLargeBoundsLocked();
+        }
+    } else {
+        const auto [firstBucket, oldLastBucket] = BucketRangeFor(entry.baseAddress, oldBytes);
+        const auto lastBucket = BucketRangeFor(entry.baseAddress, logicalBytes).second;
+        for (UINT64 bucket = firstBucket; bucket <= oldLastBucket; ++bucket) {
+            if (bucket <= lastBucket) {
+                bucketTable_.UpdateEntryBytes(bucket, &entry, logicalBytes);
+            } else {
+                EraseFromSingleBucketLocked(bucket, &entry);
+            }
+        }
+    }
+    entry.backingBytes = logicalBytes;
 }
 
 void ScarlettResourceAddressRegistry::UpdateEntryDimensionLocked(
@@ -1037,7 +1081,7 @@ ScarlettResourceAddressRegistry::Unregister(UINT64 baseAddress, UINT64 token,
         }
         RecomputeLargeBoundsLocked();
     } else {
-        RemoveFromBucketsLocked(entryPtr);
+        RemoveFromBucketsLocked(entryPtr, removedBytes);
     }
     if (removedNative) {
         const auto nit = entriesByNative_.find(removedNative);
@@ -1151,9 +1195,12 @@ ScarlettResourceAddressRegistry::Registration ScarlettResourceAddressRegistry::R
 bool ScarlettResourceAddressRegistry::AttachNativeBindings(
     const Registration& primary, const Registration* secondary,
     ID3D12Resource* native, const D3D12_RESOURCE_DESC* actualDesc,
-    bool retainProxyOwner) noexcept
+    bool retainProxyOwner, std::optional<UINT64> nativeBufferOrigin) noexcept
 {
     if (!native) return false;
+    if (nativeBufferOrigin &&
+        (!primary.Valid() || (secondary && secondary->Valid()) || !actualDesc ||
+         actualDesc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)) return false;
     try {
         ScopedWriteLock lock(*this);
         Entry* targets[2]{};
@@ -1166,7 +1213,9 @@ bool ScarlettResourceAddressRegistry::AttachNativeBindings(
                 it->second.baseAddress != binding->baseAddress_) return false;
             auto* target = &it->second;
             if (target->native) {
-                if (target->native != native) return false;
+                if (target->native != native ||
+                    (nativeBufferOrigin && (!target->isProjectedBuffer ||
+                                            target->nativeBaseOffset != *nativeBufferOrigin))) return false;
                 continue;
             }
             if (count && targets[0] == target) continue;
@@ -1176,9 +1225,31 @@ bool ScarlettResourceAddressRegistry::AttachNativeBindings(
         if (const auto it = entriesByNative_.find(native);
             it != entriesByNative_.end() && it->second.pendingRetirements) return false;
 
+        Entry* projectedEntry = nativeBufferOrigin && count ? targets[0] : nullptr;
+        UINT64 logicalBytes = 0ull;
+        UINT64 previousBytes = 0ull;
+        if (projectedEntry) {
+            logicalBytes = projectedEntry->scarlettDesc.Width;
+            previousBytes = projectedEntry->backingBytes;
+            if (projectedEntry->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+                projectedEntry->scarlettDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+                !logicalBytes || logicalBytes > previousBytes ||
+                logicalBytes > UINT64_MAX - projectedEntry->baseAddress ||
+                *nativeBufferOrigin > actualDesc->Width ||
+                logicalBytes > actualDesc->Width - *nativeBufferOrigin) return false;
+        }
+
         // Finish all potentially allocating operations before publishing any
         // entry. Readers are excluded by the same registry write transaction.
+        bool preparedBuckets = false;
         try {
+            if (projectedEntry && previousBytes > kLargeEntryThresholdBytes &&
+                logicalBytes <= kLargeEntryThresholdBytes) {
+                SpanItem projectedSpan = MakeSpanItem(*projectedEntry);
+                projectedSpan.backingBytes = logicalBytes;
+                InsertIntoBucketsLocked(projectedSpan);
+                preparedBuckets = true;
+            }
             auto& record = entriesByNative_[native];
             auto& entries = record.entries;
             if (count) {
@@ -1188,6 +1259,7 @@ bool ScarlettResourceAddressRegistry::AttachNativeBindings(
             }
             if (retainProxyOwner) ++record.proxyOwners;
         } catch (...) {
+            if (preparedBuckets) RemoveFromBucketsLocked(projectedEntry, logicalBytes);
             EraseIfEmptyLocked(entriesByNative_, native);
             return false;
         }
@@ -1204,14 +1276,19 @@ bool ScarlettResourceAddressRegistry::AttachNativeBindings(
                 lock.MarkTexturesMutated();
             }
             const auto prevDimension = target.desc.Dimension;
+            if (&target == projectedEntry) {
+                TrimBufferSpanLocked(target, logicalBytes);
+                target.nativeBaseOffset = *nativeBufferOrigin;
+                target.isProjectedBuffer = true;
+            }
             target.native = native;
             if (actualDesc) target.desc = *actualDesc;
             if (target.desc.Dimension != prevDimension) UpdateEntryDimensionLocked(target, prevDimension);
         }
         for (size_t i = 0; i < count; ++i) {
             const bool isTexTarget = IsTextureDimension(targets[i]->desc.Dimension);
-            NotifyVaMutationLocked(
-                targets[i]->baseAddress, isTexTarget ? 1ull : targets[i]->backingBytes, false);
+            const UINT64 invalidationBytes = targets[i] == projectedEntry ? previousBytes : targets[i]->backingBytes;
+            NotifyVaMutationLocked(targets[i]->baseAddress, isTexTarget ? 1ull : invalidationBytes, false);
         }
         return true;
     } catch (...) {

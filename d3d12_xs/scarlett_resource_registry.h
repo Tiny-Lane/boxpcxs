@@ -12,6 +12,7 @@
 #include <limits>
 #include <memory>
 #include <new>
+#include <optional>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -209,10 +210,13 @@ public:
 
     // Attach both proxy registrations in one transaction. A missing/stale
     // token or retirement conflict must leave every entry unmaterialized.
+    // A projected result binds only the title registration and replaces its
+    // allocation-sized interval with the logical buffer width.
     bool AttachNativeBindings(const Registration& primary, const Registration* secondary,
                               ID3D12Resource* native,
                               const D3D12_RESOURCE_DESC* actualDesc = nullptr,
-                              bool retainProxyOwner = false) noexcept;
+                              bool retainProxyOwner = false,
+                              std::optional<UINT64> nativeBufferOrigin = std::nullopt) noexcept;
 
     // A committed resource can have a live proxy before any VA is exposed.
     // Its owner participates in the same native retirement gate as VA entries.
@@ -447,6 +451,7 @@ private:
         void PushItem(UINT64 key, const SpanItem& item);
         void EraseEntry(UINT64 key, const Entry* entryPtr) noexcept;
         void UpdateEntryTokenAndDim(UINT64 key, const Entry* entryPtr, UINT64 newTokenAndDim) noexcept;
+        void UpdateEntryBytes(UINT64 key, const Entry* entryPtr, UINT64 bytes) noexcept;
         void Clear() noexcept;
 
     private:
@@ -555,7 +560,8 @@ private:
 
     void EraseFromSingleBucketLocked(UINT64 bucketKey, const Entry* entryPtr) noexcept;
     void InsertIntoBucketsLocked(const SpanItem& item);
-    void RemoveFromBucketsLocked(const Entry* entryPtr) noexcept;
+    void RemoveFromBucketsLocked(const Entry* entryPtr, UINT64 bytes) noexcept;
+    void TrimBufferSpanLocked(Entry& entry, UINT64 logicalBytes) noexcept;
     void UpdateEntryDimensionLocked(const Entry& entry, D3D12_RESOURCE_DIMENSION prevDim) noexcept;
     HRESULT CollectOverlappingBufferAliasesLocked(
         UINT64 rangeStart, UINT64 rangeBytes, const ID3D12Resource* excludeNative,

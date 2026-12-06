@@ -358,14 +358,8 @@ try
                 opts.includeProxy = !meta.hasNative;
                 opts.includeNative = true;
                 if (list->resourceRegistry->ResolveAny(lookupVa, entry, opts)) {
+                    pc_compat::ScarlettResource::MaterializeRegisteredBuffer(*list->resourceRegistry, lookupVa, entry);
                     hasProjectedBinding |= entry.isProjectedBuffer;
-                    if (!entry.native && entry.proxy &&
-                        entry.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-                        if (ID3D12Resource* materialized = pc_compat::ScarlettResource::Unwrap(entry.proxy.Get())) {
-                            entry.native = materialized;
-                            entry.desc = materialized->GetDesc();
-                        }
-                    }
                 }
             }
             if (!entry.native || entry.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
@@ -2149,13 +2143,8 @@ try
         opts.includeNative = true;
         pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry entry{};
         if (list.resourceRegistry->ResolveAny(titleIb.BufferLocation, entry, opts)) {
-            if (!entry.native && entry.proxy &&
-                entry.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-                if (ID3D12Resource* materialized = pc_compat::ScarlettResource::Unwrap(entry.proxy.Get())) {
-                    entry.native = materialized;
-                    entry.desc = materialized->GetDesc();
-                }
-            }
+            pc_compat::ScarlettResource::MaterializeRegisteredBuffer(
+                *list.resourceRegistry, titleIb.BufferLocation, entry);
         }
         if (entry.native && entry.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
             if (entry.desc.Width == 0ull) {
@@ -2281,13 +2270,8 @@ try
             opts.includeNative = true;
             pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry entry{};
             if (list.resourceRegistry->ResolveAny(titleView.BufferLocation, entry, opts)) {
-                if (!entry.native && entry.proxy &&
-                    entry.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-                    if (ID3D12Resource* materialized = pc_compat::ScarlettResource::Unwrap(entry.proxy.Get())) {
-                        entry.native = materialized;
-                        entry.desc = materialized->GetDesc();
-                    }
-                }
+                pc_compat::ScarlettResource::MaterializeRegisteredBuffer(
+                    *list.resourceRegistry, titleView.BufferLocation, entry);
             }
             if (entry.native && entry.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
                 if (entry.desc.Width == 0ull) {

@@ -1359,14 +1359,14 @@ static int TestLazyDirectVisibleMaterialization()
         td.Flags = flags;
         ScarlettResourceLazySpec spec{};
         spec.ctx = device.Get();
-        spec.fn = [](void* rawCtx, ScarlettResource& self, ComPtr<ID3D12Resource>& outNat) noexcept -> HRESULT {
+        spec.fn = [](void* rawCtx, ScarlettResource& self, ScarlettResourceMaterialization& result) noexcept -> HRESULT {
             auto* dev = static_cast<ID3D12Device*>(rawCtx);
             D3D12_HEAP_PROPERTIES hp{};
             hp.Type = D3D12_HEAP_TYPE_DEFAULT;
             const D3D12_RESOURCE_DESC d = self.PlannedNativeDesc();
             const HRESULT hr = dev->CreateCommittedResource(
                 &hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COMMON,
-                nullptr, IID_PPV_ARGS(outNat.GetAddressOf()));
+                nullptr, IID_PPV_ARGS(result.native.GetAddressOf()));
             return hr;
         };
         spec.desktopDevice = device.Get();
@@ -3093,8 +3093,8 @@ static int TestNativeBackingRetirement()
     spec.desktopDevice = device.Get();
     spec.nativeDesc = desc;
     spec.estBytes = desc.Width;
-    spec.fn = +[](void* ctx, ScarlettResource&, ComPtr<ID3D12Resource>& out) noexcept -> HRESULT {
-        out = static_cast<ID3D12Resource*>(ctx);
+    spec.fn = +[](void* ctx, ScarlettResource&, ScarlettResourceMaterialization& result) noexcept -> HRESULT {
+        result.native = static_cast<ID3D12Resource*>(ctx);
         return S_OK;
     };
     ScarlettResourceDestroyHook lazyHook{};
@@ -10391,6 +10391,31 @@ static int TestProjectedBufferCopies()
             true, IID_PPV_ARGS(&src), registry, &titleDesc, {}, sourceBase)) ||
         FAILED(ScarlettResource::Wrap(parent.Get(), reinterpret_cast<UINT64>(titleDest), pageBytes,
             true, IID_PPV_ARGS(&dst), registry, &titleDesc, {}, destBase))) return 2;
+    struct DeferredView {
+        ID3D12Resource* native;
+        UINT64 origin;
+    };
+    DeferredView lazySource{parent.Get(), sourceBase};
+    DeferredView lazyDest{parent.Get(), destBase};
+    DeferredView lazyProbe{parent.Get(), nativeBytes - logicalBytes + 1ull};
+    const auto makeLazyView = [&](std::byte* title, const D3D12_RESOURCE_DESC& desc,
+                                 DeferredView& view, ComPtr<ID3D12Resource>& out) {
+        out.Reset();
+        ScarlettResourceLazySpec spec{};
+        spec.desktopDevice = device.Get();
+        spec.nativeDesc = desc;
+        spec.plannedHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        spec.mayMaterializeProjectedBuffer = true;
+        spec.ctx = &view;
+        spec.fn = [](void* context, ScarlettResource&, ScarlettResourceMaterialization& result) noexcept {
+            const auto& deferred = *static_cast<const DeferredView*>(context);
+            result.native = deferred.native;
+            result.nativeBufferOrigin = deferred.origin;
+            return S_OK;
+        };
+        return SUCCEEDED(ScarlettResource::CreateLazy(spec, reinterpret_cast<UINT64>(title), pageBytes,
+            true, IID_PPV_ARGS(&out), registry, &desc));
+    };
     auto& ownership = GpuWrittenResourceTracker::Instance();
     struct FixtureCleanup {
         GpuWrittenResourceTracker& ownership;
@@ -10446,6 +10471,7 @@ static int TestProjectedBufferCopies()
         return list;
     };
     const auto verifyCopy = [&](bool whole, UINT64 guestOffset, UINT64 bytes) {
+        std::fill_n(titleDest, pageBytes, untouched);
         auto list = beginCompatList();
         if (!list) return false;
         if (whole) {
@@ -10476,6 +10502,47 @@ static int TestProjectedBufferCopies()
     }
     std::puts("PASS: CopyBufferRegion and CopyResource use projected GPU offsets and publish to the original title window");
 
+    // The shared native buffer already owns GPU data even when these views
+    // have never materialized. Copy must not stage the stale title mirror.
+    for (const bool whole : {false, true}) {
+        if (!makeLazyView(titleSource, titleDesc, lazySource, src) ||
+            !makeLazyView(titleDest, titleDesc, lazyDest, dst)) return 2;
+        if (!verifyCopy(whole, whole ? 0ull : 36ull, whole ? logicalBytes : 8ull) ||
+            !ScarlettResource::TryFromResource(src.Get())->HasBufferProjection() ||
+            !ScarlettResource::TryFromResource(dst.Get())->HasBufferProjection()) {
+            std::puts("FAIL: first Copy of a lazy buffer used the planned allocation instead of its projection");
+            return 1;
+        }
+    }
+
+    ComPtr<ID3D12Resource> rootView;
+    if (!makeLazyView(titleShiftedDest, titleDesc, lazyProbe, rootView)) return 2;
+    const UINT64 probeTitle = reinterpret_cast<UINT64>(titleShiftedDest);
+    const auto* const rootProxy = ScarlettResource::TryFromResource(rootView.Get());
+    ScarlettResourceAddressRegistry::SpanMetadata before{};
+    ScarlettResourceAddressRegistry::SpanMetadata after{};
+    if (!rootProxy || !registry->TryPeekAnyMetadata(probeTitle, before) ||
+        ScarlettResource::Unwrap(rootView.Get()) || rootProxy->IsMaterialized() ||
+        !registry->TryPeekAnyMetadata(probeTitle, after) || after.token != before.token ||
+        after.hasNative || after.backingBytes != pageBytes) {
+        std::puts("FAIL: native projection overrun changed the deferred address entry");
+        return 1;
+    }
+    lazyProbe.origin = sourceBase;
+    pc_compat::d3d12_internal::binding_detail::ComputeRootVaResolveContext rootContext{};
+    rootContext.registry = registry.get();
+    rootContext.desktopDevice = device.Get();
+    if (!CheckComputeRootSrv(rootContext, probeTitle + 16ull, parent.Get(),
+                             logicalBytes - 16ull, sourceBase + 16ull) ||
+        !registry->TryPeekAnyMetadata(probeTitle, after) || after.token != before.token ||
+        !after.isProjectedBuffer || after.backingBytes != logicalBytes ||
+        registry->TryPeekAnyMetadata(probeTitle + logicalBytes, after)) {
+        std::puts("FAIL: lazy projected root did not publish the exact native and logical range");
+        return 1;
+    }
+    rootView.Reset();
+    std::puts("PASS: lazy buffer projections publish exact offsets, discard allocation padding, and retry after failure");
+
     constexpr UINT titlePitch = 256u;
     constexpr UINT width = 4u;
     constexpr UINT height = 4u;
@@ -10496,8 +10563,8 @@ static int TestProjectedBufferCopies()
     auto shiftedDesc = titleDesc;
     shiftedDesc.Width -= shiftedDestBase - destBase;
     ComPtr<ID3D12Resource> shiftedDest;
-    if (FAILED(ScarlettResource::Wrap(parent.Get(), reinterpret_cast<UINT64>(titleShiftedDest), pageBytes,
-            true, IID_PPV_ARGS(&shiftedDest), registry, &shiftedDesc, {}, shiftedDestBase))) return 2;
+    DeferredView deferredShiftedDest{parent.Get(), shiftedDestBase};
+    if (!makeLazyView(titleShiftedDest, shiftedDesc, deferredShiftedDest, shiftedDest)) return 2;
     D3D12_TEXTURE_COPY_LOCATION texLoc{};
     texLoc.pResource = texture.Get();
     texLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
@@ -10565,6 +10632,8 @@ static int TestProjectedBufferCopies()
             std::memcmp(titleWindow, expectedTitle.data(), expectedTitle.size()) == 0;
     };
     // Repacks are needed for a valid Gen9 offset of 256 or a translated native offset of 768.
+    if (!makeLazyView(titleSource, titleDesc, lazySource, src) ||
+        !makeLazyView(titleDest, titleDesc, lazyDest, dst)) return 2;
     if (!verifyTextureCopy(512ull, true, dst.Get(), destBase, titleDest) ||
         !verifyTextureCopy(256ull, false, dst.Get(), destBase, titleDest) ||
         !verifyTextureCopy(512ull, true, shiftedDest.Get(), shiftedDestBase, titleShiftedDest)) {

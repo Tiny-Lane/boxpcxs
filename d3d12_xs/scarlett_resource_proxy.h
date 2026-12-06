@@ -207,10 +207,15 @@ struct ScarlettResourceLazyHandle {
     [[nodiscard]] Microsoft::WRL::ComPtr<ScarlettResource> AcquireStrong() noexcept;
 };
 
+struct ScarlettResourceMaterialization {
+    Microsoft::WRL::ComPtr<ID3D12Resource> native;
+    std::optional<UINT64> nativeBufferOrigin;
+};
+
 using ScarlettResourceMaterializerFn = HRESULT (*)(
     void* ctx,
     ScarlettResource& self,
-    Microsoft::WRL::ComPtr<ID3D12Resource>& outNative) noexcept;
+    ScarlettResourceMaterialization& result) noexcept;
 
 struct ScarlettResourceLazySpec {
     ScarlettResourceMaterializerFn fn = nullptr;
@@ -224,6 +229,7 @@ struct ScarlettResourceLazySpec {
     UINT64 estBytes = 0u;
     D3D12_RESOURCE_STATES initialState = D3D12_RESOURCE_STATE_COMMON;
     bool plannedPackedHdrCastable = false;
+    bool mayMaterializeProjectedBuffer = false;
     std::shared_ptr<ScarlettResourceAddressRegistry> registry;
 };
 
@@ -478,6 +484,30 @@ public:
         return native;
     }
 
+    static void MaterializeRegisteredBuffer(ScarlettResourceAddressRegistry& registry,
+        UINT64 titleVa, ScarlettResourceAddressRegistry::ResolvedEntry& entry) noexcept
+    {
+        if (entry.native || !entry.proxy || entry.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) return;
+        auto* proxy = TryFromResource(entry.proxy.Get());
+        ID3D12Resource* const native = proxy ? proxy->EnsureNative() : entry.proxy.Get();
+        if (!native) return;
+        if (proxy && proxy->HasBufferProjection()) {
+            // A planned allocation can become a subrange of a different
+            // native buffer. Refresh the exact registration, including bounds.
+            entry.isProjectedBuffer = true;
+            ScarlettResourceAddressRegistry::SpanMetadata published{};
+            if (!registry.TryPeekBufferMetadataAtAddress(native, titleVa, published, entry.token) ||
+                !published.isProjectedBuffer) return;
+            entry.backingBytes = published.backingBytes;
+            entry.offset = published.offset;
+            entry.nativeBaseOffset = published.nativeBaseOffset;
+            entry.desc = published.desc;
+        } else {
+            entry.desc = native->GetDesc();
+        }
+        entry.native = native;
+    }
+
     static ID3D12DeviceChild* UnwrapDeviceChild(ID3D12DeviceChild* object) noexcept
     {
         if (!object) {
@@ -546,19 +576,25 @@ public:
         std::shared_ptr<void> releasedSpecOwner;
         AcquireSRWLockExclusive(&nativeLock_);
         if (!nativeMaterialized_.load(std::memory_order_relaxed) && lazySpec_.fn) {
-            Microsoft::WRL::ComPtr<ID3D12Resource> created;
+            ScarlettResourceMaterialization created;
             void* const ctx = lazySpec_.ctx ? lazySpec_.ctx : lazySpec_.owner.get();
             const HRESULT hr = lazySpec_.fn(ctx, *this, created);
-            if (SUCCEEDED(hr) && created) {
-                const D3D12_RESOURCE_DESC actualDesc = created->GetDesc();
-                const bool castable = IsResourcePackedHdrCastable(created.Get());
+            if (SUCCEEDED(hr) && created.native) {
+                const D3D12_RESOURCE_DESC actualDesc = created.native->GetDesc();
+                const bool castable = IsResourcePackedHdrCastable(created.native.Get());
                 AcquireSRWLockExclusive(&backingLock_);
-                const bool attached = !registry_ || registry_->AttachNativeBindings(
-                    registration_, &ownedRegistration_, created.Get(), &actualDesc,
-                    /*retainProxyOwner=*/true);
+                // A private CPU shadow is a different memory identity. Never
+                // publish it as part of a title buffer's physical projection.
+                const bool validProjection = !created.nativeBufferOrigin ||
+                    (mayMaterializeProjectedBuffer_ && registry_ && isDefaultHeap_ && titleAddress_ &&
+                     !ownedBacking_.load(std::memory_order_relaxed) && !ownedRegistration_.Valid());
+                const bool attached = validProjection && (!registry_ || registry_->AttachNativeBindings(
+                    registration_, &ownedRegistration_, created.native.Get(), &actualDesc,
+                    /*retainProxyOwner=*/true, created.nativeBufferOrigin));
                 if (attached) {
                     nativeOwnerRegistered_ = registry_ != nullptr;
-                    native_ = std::move(created);
+                    native_ = std::move(created.native);
+                    nativeBufferOrigin_ = created.nativeBufferOrigin;
                     packedHdrCastable_.store(castable, std::memory_order_release);
                     nativeMaterialized_.store(true, std::memory_order_release);
                 }
@@ -631,12 +667,24 @@ public:
     }
     [[nodiscard]] bool IsDefaultHeap() const noexcept { return isDefaultHeap_; }
 
-    [[nodiscard]] bool HasBufferProjection() const noexcept { return nativeBufferOrigin_.has_value(); }
+    [[nodiscard]] bool MayMaterializeProjectedBuffer() const noexcept
+    {
+        // The backing may already contain GPU writes from another proxy.
+        // Callers cannot infer CPU ownership from this proxy being deferred.
+        return mayMaterializeProjectedBuffer_ && !IsMaterialized();
+    }
+
+    [[nodiscard]] bool HasBufferProjection() const noexcept
+    {
+        // The lazy materializer publishes the origin before the native becomes
+        // visible. The origin stays immutable after that publication.
+        return nativeMaterialized_.load(std::memory_order_acquire) && nativeBufferOrigin_.has_value();
+    }
 
     [[nodiscard]] bool TranslateBufferRange(UINT64& offset, UINT64 bytes) const noexcept
     {
-        if (!nativeBufferOrigin_) return true;
-        if (offset > mapBytes_ || bytes > mapBytes_ - offset) return false;
+        if (!HasBufferProjection()) return true;
+        if (offset > scarlettDesc_.Width || bytes > scarlettDesc_.Width - offset) return false;
         offset += *nativeBufferOrigin_;
         return true;
     }
@@ -658,7 +706,7 @@ public:
             return backingBytes_;
         }
         if (titleAddress_ != 0ull) {
-            return mapBytes_;
+            return HasBufferProjection() ? scarlettDesc_.Width : mapBytes_;
         }
         return 0ull;
     }
@@ -785,9 +833,10 @@ public:
         static_cast<void>(readRange);
         if (data) {
             void* ptr = nullptr;
-            if (IsRangeWritable(titleAddress_, mapBytes_)) {
+            const bool projected = HasBufferProjection();
+            if (IsRangeWritable(titleAddress_, projected ? scarlettDesc_.Width : mapBytes_)) {
                 ptr = reinterpret_cast<void*>(static_cast<UINT_PTR>(titleAddress_));
-            } else if (!nativeBufferOrigin_) {
+            } else if (!projected) {
                 ptr = EnsureOwnedBacking();
             }
             *data = ptr;
@@ -814,7 +863,7 @@ public:
             return plannedNativeDesc_;
         }
         auto desc = native_->GetDesc();
-        if (nativeBufferOrigin_) desc.Width = mapBytes_;
+        if (HasBufferProjection()) desc.Width = scarlettDesc_.Width;
         return desc;
     }
 
@@ -1006,7 +1055,8 @@ private:
           isDefaultHeap_(isDefaultHeap),
           scarlettDesc_(scarlettDesc),
           registry_(registry),
-          destroyHook_(std::move(destroyHook))
+          destroyHook_(std::move(destroyHook)),
+          mayMaterializeProjectedBuffer_(spec.mayMaterializeProjectedBuffer)
     {
         lazySpec_.registry.reset();
         if (lazyHandle_) {
@@ -1132,7 +1182,7 @@ private:
         }
         AcquireSRWLockExclusive(&backingLock_);
         void* result = ownedBacking_.load(std::memory_order_relaxed);
-        if (!result && backingBytes_ <= SIZE_MAX) {
+        if (!result && !HasBufferProjection() && backingBytes_ <= SIZE_MAX) {
             const SIZE_T bytes = static_cast<SIZE_T>(backingBytes_);
             result = VirtualAlloc(nullptr, bytes, MEM_RESERVE, PAGE_NOACCESS);
             if (result) {
@@ -1241,6 +1291,7 @@ private:
     bool nativeOwnerRegistered_ = false;
     ScarlettResourceDestroyHook destroyHook_{};
     std::optional<UINT64> nativeBufferOrigin_;
+    bool mayMaterializeProjectedBuffer_ = false;
 
     inline static std::atomic<UINT64> sGpuVaCalls_{0};
     inline static std::atomic<UINT64> sTitleAddressHits_{0};

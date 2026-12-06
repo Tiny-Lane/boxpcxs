@@ -729,14 +729,8 @@ bool ResolveComputeRootGpuVa(
         return tryUmaPoolFallback();
     }
     const bool usedProxy = (!resolved.native && resolved.proxy);
-    if (!resolved.native && resolved.proxy &&
-        resolved.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-        // Materialize lazy CreateResourceFromAddressX (0x428) buffers on first real compute GPU use.
-        if (ID3D12Resource* materialized = pc_compat::ScarlettResource::Unwrap(resolved.proxy.Get())) {
-            resolved.native = materialized;
-            resolved.desc = materialized->GetDesc();
-        }
-    }
+    pc_compat::ScarlettResource::MaterializeRegisteredBuffer(*ctx->registry, titleVa, resolved);
+    out.hasProjectedBinding |= resolved.isProjectedBuffer;
     if (!resolved.native || resolved.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
         rememberVaDecision(kRootVaDecision_RouteToUmaPool);
         return tryUmaPoolFallback();

@@ -523,9 +523,10 @@ void UploadInitialUmaCpuContents(
 }
 
 HRESULT MaterializeLazyUmaResource(
-    void* rawCtx, pc_compat::ScarlettResource& self, ComPtr<ID3D12Resource>& outNative) noexcept
+    void* rawCtx, pc_compat::ScarlettResource& self,
+    pc_compat::ScarlettResourceMaterialization& result) noexcept
 {
-    outNative.Reset();
+    result = {};
     auto* ctx = static_cast<LazyUmaMaterializerContext*>(rawCtx);
     if (!ctx || !ctx->desktopDevice) return E_INVALIDARG;
 
@@ -616,7 +617,7 @@ HRESULT MaterializeLazyUmaResource(
                 ctx->isDefaultHeap, ctx->hasScarlettTexLayout, ctx->scarlettTexLayoutTotalBytes, ctx->backingBytes);
         }
     }
-    outNative = std::move(created);
+    result.native = std::move(created);
     if (actualDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
         constexpr D3D12_RESOURCE_FLAGS kRtDs = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
         if (const UINT64 titleVa = self.TitleAddress(); titleVa != 0ull && life &&

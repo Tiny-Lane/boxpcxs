@@ -369,6 +369,14 @@ bool TryRecordPlacedBufferReadback(
         hr = E_INVALIDARG;
         return true;
     }
+    const bool projected = titleBuffer->HasBufferProjection();
+    // Gen9 footprints are placed on 256-byte title offsets even when their
+    // native projection requires a scratch copy to satisfy desktop alignment.
+    constexpr UINT64 kScarlettTexturePlacementAlignment = 256ull;
+    if (projected && destination.PlacedFootprint.Offset % kScarlettTexturePlacementAlignment != 0ull) {
+        hr = E_INVALIDARG;
+        return true;
+    }
     ComPtr<ID3D12Device> srcDevice;
     ComPtr<ID3D12Device> dstDevice;
     if (FAILED(srcNative->GetDevice(IID_PPV_ARGS(srcDevice.GetAddressOf()))) ||
@@ -414,7 +422,6 @@ bool TryRecordPlacedBufferReadback(
     auto nativeDestination = destination;
     nativeDestination.pResource = dstNative;
     UINT64 nativeDataOffset = readback.destinationOffset;
-    const bool projected = titleBuffer->HasBufferProjection();
     if (projected) {
         const UINT64 nativeWidth = dstNative->GetDesc().Width;
         const UINT64 dataSpan = readback.DestinationSpan();
@@ -1494,18 +1501,30 @@ bool TryCopyUmaBufferFromCpuSource(
         g_umaCopySyncTelemetry.bufRejProxy.fetch_add(1ull, std::memory_order_relaxed);
         return false;
     }
-    UINT64 sourceGpuOffset = sourceOffset;
-    UINT64 destGpuOffset = destOffset;
-    if (!srcProxy->TranslateBufferRange(sourceGpuOffset, bytes) ||
-        (dstProxy && !dstProxy->TranslateBufferRange(destGpuOffset, bytes))) {
+    ID3D12Resource* const dstNative = pc_compat::ScarlettResource::Unwrap(dest);
+    if (!dstNative) {
+        g_umaCopySyncTelemetry.bufRejDesc.fetch_add(1ull, std::memory_order_relaxed);
+        return false;
+    }
+    const bool mayProjectSource = srcProxy->MayMaterializeProjectedBuffer();
+    ID3D12Resource* const srcNativeMat = mayProjectSource
+        ? srcProxy->EnsureNative() : srcProxy->NativeResourceIfMaterialized();
+    if (mayProjectSource && !srcNativeMat) {
         outHr = E_INVALIDARG;
         return true;
     }
-    ID3D12Resource* const srcNativeMat = srcProxy->NativeResourceIfMaterialized();
-    ID3D12Resource* const dstNative = pc_compat::ScarlettResource::Unwrap(dest);
-    if (!dstNative || (srcNativeMat && dstNative == srcNativeMat)) {
+    if (dstNative == srcNativeMat) {
         g_umaCopySyncTelemetry.bufRejDesc.fetch_add(1ull, std::memory_order_relaxed);
         return false;
+    }
+    UINT64 sourceGpuOffset = sourceOffset;
+    UINT64 destGpuOffset = destOffset;
+    // An ordinary CPU upload source can stay lazy. A potential projection
+    // must reveal its backing first because another title view can own GPU bytes.
+    if ((srcNativeMat && !srcProxy->TranslateBufferRange(sourceGpuOffset, bytes)) ||
+        (dstProxy && !dstProxy->TranslateBufferRange(destGpuOffset, bytes))) {
+        outHr = E_INVALIDARG;
+        return true;
     }
     // The CPU fills staging; the destination is still written by a GPU copy.
     const auto dstHeapClass = QueryHeapTransitionClassCached(dstNative, side);
@@ -1593,15 +1612,27 @@ bool TryCopyUmaBufferFromCpuSource(
 
     const bool dstAllowCpuMirror = dstProxy &&
         (dstProxy->IsDefaultHeap() || dstHeapClass == HeapTransitionClass::Readback);
+    bool mirrored = false;
     if (dstProxy && dstAllowCpuMirror) {
         void* const rawDstCpu = dstProxy->ActiveCpuAddress();
         const UINT64 dstCpuBytes = dstProxy->ActiveCpuBytes();
         if (rawDstCpu && destOffset <= dstCpuBytes && bytes <= dstCpuBytes - destOffset) {
             const UINT64 rawDstAddr = static_cast<UINT64>(reinterpret_cast<UINT_PTR>(rawDstCpu));
-            if (MirrorScarlettUmaCpuToCpu(rawDstAddr, destOffset, rawSrcAddr, sourceOffset, bytes)) {
+            mirrored = MirrorScarlettUmaCpuToCpu(rawDstAddr, destOffset, rawSrcAddr, sourceOffset, bytes);
+            if (mirrored) {
                 ++self->cpuCopyMutationEpoch;
                 g_umaCopySyncTelemetry.bufDstMirror.fetch_add(1ull, std::memory_order_relaxed);
             }
+        }
+    }
+    if (dstProxy && dstProxy->HasBufferProjection()) {
+        auto& tracker = pc_compat::GpuWrittenResourceTracker::Instance();
+        if (mirrored) {
+            tracker.AdvanceWriteEpoch(dstNative);
+        } else {
+            // If the guest mirror stayed stale, preserve the actual native
+            // write without changing ownership of neighboring projections.
+            tracker.MarkWritten(dstNative, destGpuOffset, destGpuOffset + bytes);
         }
     }
 
@@ -1628,6 +1659,11 @@ bool TryStageUmaPlacedTextureSource(
         return false;
     }
     ID3D12Resource* const srcNativeMat = srcProxy->NativeResourceIfMaterialized();
+    if (!checkedProjectedSpan && srcNativeMat && srcProxy->HasBufferProjection()) {
+        // The caller must evaluate the placed rows using the newly published
+        // native origin before choosing between CPU staging and a native copy.
+        return false;
+    }
     const D3D12_RESOURCE_DESC srcDesc = srcNativeMat && !checkedProjectedSpan
         ? srcNativeMat->GetDesc() : srcProxy->ScarlettDesc();
     if (srcDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {

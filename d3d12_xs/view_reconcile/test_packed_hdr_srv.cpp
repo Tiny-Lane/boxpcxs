@@ -633,7 +633,7 @@ void CheckRelaxedFormatCasting(ID3D12Device& device, ID3D12InfoQueue* iq)
     lazySpec.plannedHeap = defaultHeap;
     lazySpec.estBytes = 65536ull;
     lazySpec.plannedPackedHdrCastable = true;
-    lazySpec.fn = [](void* raw, ScarlettResource& self, ComPtr<ID3D12Resource>& outNative) noexcept -> HRESULT {
+    lazySpec.fn = [](void* raw, ScarlettResource& self, ScarlettResourceMaterialization& result) noexcept -> HRESULT {
         auto* c = static_cast<LazyCtx*>(raw);
         c->materialized = true;
         const D3D12_HEAP_PROPERTIES h{
@@ -641,7 +641,7 @@ void CheckRelaxedFormatCasting(ID3D12Device& device, ID3D12InfoQueue* iq)
             D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
         return CreateCommittedResourcePreferPackedHdrCast(
             *c->dev, h, D3D12_HEAP_FLAG_NONE, self.PlannedNativeDesc(),
-            D3D12_RESOURCE_STATE_COMMON, nullptr, kUint, IID_PPV_ARGS(outNative.GetAddressOf()));
+            D3D12_RESOURCE_STATE_COMMON, nullptr, kUint, IID_PPV_ARGS(result.native.GetAddressOf()));
     };
     D3D12_RESOURCE_DESC titleDesc = lazySpec.nativeDesc;
     titleDesc.Format = kUint;
@@ -830,14 +830,14 @@ void CheckProxyBackingAndLazyMap(ID3D12Device& device)
         D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
     upSpec.initialState = D3D12_RESOURCE_STATE_GENERIC_READ;
     upSpec.estBytes = 4096ull;
-    upSpec.fn = [](void* raw, ScarlettResource& self, ComPtr<ID3D12Resource>& outNative) noexcept -> HRESULT {
+    upSpec.fn = [](void* raw, ScarlettResource& self, ScarlettResourceMaterialization& result) noexcept -> HRESULT {
         auto* c = static_cast<UploadCtx*>(raw);
         const D3D12_HEAP_PROPERTIES h{
             D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
             D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
         return c->dev->CreateCommittedResource(
             &h, D3D12_HEAP_FLAG_NONE, &self.PlannedNativeDesc(),
-            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(outNative.GetAddressOf()));
+            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(result.native.GetAddressOf()));
     };
     ComPtr<ID3D12Resource> lazyUp;
     CHECK(SUCCEEDED(ScarlettResource::CreateLazy(
