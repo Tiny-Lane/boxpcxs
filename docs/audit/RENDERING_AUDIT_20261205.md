@@ -557,6 +557,8 @@ ViceBox 的两处 CLWB 探针已经编译，保留原写回路径。启用后记
 
 Nsight Graphics 2026.4.1 已在 RTX 4070 Laptop GPU 上完成独立 256×144 D3D12 对照的单帧抓取与一次回放。捕获中保存的 36,864 个像素全为 RGBA (64,127,191,255)，回放退出为 0 并正常释放 11 个对象。Python 启动适配器也完成独立对照抓帧。游戏抓帧输出和临时目录位于 F 盘，启动仍由原实机资源守护负责。复测前 C 盘低于现有守护停机线，游戏的 Nsight 捕获和同帧图像/深度比对仍待执行。 [对照捕获](../../cache/p0-scene-20261206/nsight-d3d12-smoke/control.ngfx-capture) · [回放日志](../../cache/p0-scene-20261206/nsight-d3d12-smoke/replay.log) · [启动适配器](../../../boxpcxs-runner/diag/nsight_capture.py)
 
+清理 C 盘后的真实标题测试 `p0-nsight-title-pack-guard` 确认 Nsight 注入 Runner 的 `boxpcxs-host.exe`，两处 CLWB 钩子都安装成功。游戏 D3D12 初始化期间，Nsight 将 `ID3D12Device::OpenExistingHeapFromAddress1` 报为不兼容。用户保存的同一 PID minidump 的异常为 `0xc0000005`，指令位于 `ngfx-capture-interception.dll+0x525BAD`，读取地址 `0x80`。资源守护未触发，退出前 3D Present 为零，没有游戏捕获文件。依用户指示结束 Nsight 尝试。 [Runner 启动与 Nsight 报错](../../../vicebox/runner/build/p0-nsight-title-pack-guard/launcher_stdout.txt#L19) · [CLWB 钩子安装](../../../vicebox/runner/build/p0-nsight-title-pack-guard/capture/pack-clwb-events.jsonl) · [共享 backing 导入](../../d3d12_xs/scarlett_gpu_shared_memory.h#L285)
+
 ## 旧报告整理
 
 - 两份启动 A/B 的 PSO 副本与保留种子逐文件 SHA-256 一致，共移除 1,042,257,716 字节。两轮的输入哈希、时序和缓存验证日志均已保存。 [逐文件核对](../../cache/p0-scene-20261206/startup-duplicate-libraries.json)
