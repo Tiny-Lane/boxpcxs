@@ -10,6 +10,7 @@ namespace pc_compat {
 
 class ScarlettCommandSubmission;
 class ScarlettUmaUploader;
+class WritableBufferMigrationReservation;
 
 // The caller reserves the deferred members and revalidates their registrations
 // and mappings before publishing. The uploader must stay device-owned and
@@ -23,18 +24,13 @@ struct WritableBufferMigrationSource {
     mapped_identity::PhysicalLayoutLease originalLayout;
 };
 
-struct WritableBufferMigrationFence {
-    ID3D12Fence* fence;
-    UINT64 value;
-};
-
 struct PreparedWritableBufferReplacement {
     Microsoft::WRL::ComPtr<ID3D12Resource> native;
     std::vector<GpuWrittenResourceTracker::ByteRange> gpuOwned;
 };
 
-// Reserve the affected title bindings and provide the last uses on every
-// queue, with source buffers in COMMON after those points. Finish pending
+// Reserve the title bindings and native source buffers, and leave sources in
+// COMMON after their last queued use. Finish pending
 // CPU publication and exclude CPU writes before the snapshot. Keep the copy
 // submission alive through retirement, including failed submits.
 // Publication must revalidate registry and mapping generations under the
@@ -42,6 +38,7 @@ struct PreparedWritableBufferReplacement {
 HRESULT PrepareWritableBufferReplacement(ID3D12Device& device,
     ScarlettCommandSubmission& copyQueue, const WritableBufferFamilyPlan& plan,
     const D3D12_RESOURCE_DESC& compatibleDesc, std::span<const WritableBufferMigrationSource> sources,
-    std::span<const WritableBufferMigrationFence> priorUses, PreparedWritableBufferReplacement& out) noexcept;
+    const WritableBufferMigrationReservation& reservation, PreparedWritableBufferReplacement& out,
+    DWORD waitBudgetMs = 5000u) noexcept;
 
 } // namespace pc_compat

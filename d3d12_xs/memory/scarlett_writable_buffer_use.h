@@ -1,0 +1,63 @@
+#pragma once
+
+#include <d3d12.h>
+#include <wrl/client.h>
+
+#include <atomic>
+#include <memory>
+#include <span>
+#include <vector>
+
+namespace pc_compat {
+
+struct WritableBufferUseState;
+
+struct WritableBufferQueueFence {
+    Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+    std::atomic<UINT64> lastSignalEnqueued{0ull};
+};
+
+struct WritableBufferFencePoint {
+    Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+    UINT64 value;
+};
+
+// Attach before publishing the native allocation to any GPU consumer.
+HRESULT TrackWritableBufferUses(ID3D12Resource& buffer) noexcept;
+
+// A reservation gates native admission without holding any queue lock. It
+// covers only tagged allocations. Callers must also reserve their title
+// registrations and account for CPU publication before migrating.
+class WritableBufferMigrationReservation final {
+public:
+    WritableBufferMigrationReservation() = default;
+    ~WritableBufferMigrationReservation() noexcept;
+    WritableBufferMigrationReservation(const WritableBufferMigrationReservation&) = delete;
+    WritableBufferMigrationReservation& operator=(const WritableBufferMigrationReservation&) = delete;
+
+    HRESULT Acquire(std::span<ID3D12Resource* const> buffers) noexcept;
+    bool Covers(const ID3D12Resource& buffer) const noexcept;
+    std::span<const WritableBufferFencePoint> LastUses() const noexcept { return lastUses_; }
+
+    void Release() noexcept;
+    // The caller has already published the successor. Old recorded users
+    // now receive a stale-version error rather than waiting on admission.
+    void Retire() noexcept;
+
+private:
+    struct ReservedUse {
+        std::shared_ptr<WritableBufferUseState> state;
+        Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
+    };
+    void Finish(bool retire) noexcept;
+    std::vector<ReservedUse> states_;
+    std::vector<WritableBufferFencePoint> lastUses_;
+};
+
+// Called after physical layout validation, immediately before native Execute.
+// A return value of S_OK allows the caller to issue the lists exactly once.
+HRESULT AdmitWritableBufferUses(std::span<const Microsoft::WRL::ComPtr<IUnknown>> objects,
+    std::span<IUnknown* const> extraObjects, ID3D12Fence& fence, UINT64 value,
+    std::shared_ptr<WritableBufferQueueFence>& queueFence, const WritableBufferMigrationReservation* owner) noexcept;
+
+} // namespace pc_compat

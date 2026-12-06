@@ -1,6 +1,7 @@
 #include "../../scarlett_command_submission.h"
 #include "../../memory/scarlett_mapped_identity.h"
 #include "../../memory/scarlett_resource_pool_core.h"
+#include "../../memory/scarlett_writable_buffer_use.h"
 
 #include <windows.h>
 
@@ -517,6 +518,10 @@ HRESULT ScarlettCommandSubmission::ExecuteWithCompletion(UINT count, ID3D12Comma
     };
     UINT nativeCalls = 0;
     auto enqueueNative = [&]() noexcept -> HRESULT {
+        const auto uses = std::span(Pending().back().objects).subspan(count);
+        const HRESULT hr = AdmitWritableBufferUses(uses, admission.extraWritableBufferUses,
+            *fence_.Get(), nextFenceValue, writableBufferFence_, admission.migration);
+        if (FAILED(hr)) return hr;
         sync_diag::Note(sync_diag::NativeSubmit, sync_diag::Ptr(queue_.Get()),
             sync_diag::Ptr(fence_.Get()), nextFenceValue, count,
             sync_diag::Ptr(lists[0]), sync_diag::Ptr(lists[count - 1]), commonPrologueCount);
@@ -2443,6 +2448,9 @@ HRESULT ScarlettCommandSubmission::SignalMarker()
         return hr;
     }
     lastSignaledValue_ = value;
+    if (writableBufferFence_) {
+        writableBufferFence_->lastSignalEnqueued.store(value, std::memory_order_release);
+    }
     auto& pending = Pending();
     for (auto batch = pending.rbegin(); batch != pending.rend() && !batch->value; ++batch) {
         batch->value = value;

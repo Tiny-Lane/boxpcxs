@@ -32,6 +32,9 @@ struct XMemCompatPhysicalLayoutLease;
 
 namespace pc_compat {
 
+class WritableBufferMigrationReservation;
+struct WritableBufferQueueFence;
+
 // Captures live dependencies after any replay wait and keeps their publication
 // guard active through native enqueue. Both callbacks run under the queue lock.
 struct SubmissionLayoutAdmission {
@@ -39,6 +42,8 @@ struct SubmissionLayoutAdmission {
     HRESULT (*capture)(void*, std::vector<Microsoft::WRL::ComPtr<IUnknown>>&,
         std::vector<std::shared_ptr<XMemCompatPhysicalLayoutLease>>&) noexcept = nullptr;
     void (*release)(void*) noexcept = nullptr;
+    std::span<IUnknown* const> extraWritableBufferUses{};
+    const WritableBufferMigrationReservation* migration = nullptr;
 };
 
 struct SubmissionTimings {
@@ -455,6 +460,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Device> device_;
     Microsoft::WRL::ComPtr<IUnknown> deviceIdentity_;
     Microsoft::WRL::ComPtr<ID3D12Fence> fence_;
+    std::shared_ptr<WritableBufferQueueFence> writableBufferFence_;
     Microsoft::WRL::ComPtr<ID3D12Fence> diagnosticProgressFence_;
     std::atomic<ID3D12Fence*> diagnosticProgressPointer_{nullptr};
     UINT64 diagnosticProgressValue_ = 0;

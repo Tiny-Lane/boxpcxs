@@ -1,5 +1,6 @@
 #include "scarlett_writable_buffer_publication.h"
 #include "scarlett_writable_buffer_initialization.h"
+#include "scarlett_writable_buffer_use.h"
 #include "../scarlett_resource_proxy.h"
 #include "../uma_upload/uma_upload_recorder.h"
 #include "../../common/srw_lock.h"
@@ -316,6 +317,11 @@ try
     if (!tag->IndexBacking(initializedBacking)) return E_INVALIDARG;
     HRESULT hr = initializedBacking.SetPrivateDataInterface(kWritableBufferLayoutGuid, tag.Get());
     if (FAILED(hr)) return hr;
+    hr = TrackWritableBufferUses(initializedBacking);
+    if (FAILED(hr)) {
+        static_cast<void>(initializedBacking.SetPrivateDataInterface(kWritableBufferLayoutGuid, nullptr));
+        return hr;
+    }
     const XMemCompatPhysicalLayoutLease* const layout = plan.physicalLayout.get();
     hr = registry->AttachProjectedFamily(attachments, &initializedBacking, desc,
         plan.registryEpoch, {&layout, 1u}, plan.mappingGeneration);

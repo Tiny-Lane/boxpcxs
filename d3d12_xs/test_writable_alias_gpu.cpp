@@ -3,6 +3,7 @@
 #include "memory/scarlett_texture_readback.h"
 #include "memory/scarlett_writable_buffer_initialization.h"
 #include "memory/scarlett_writable_buffer_publication.h"
+#include "memory/scarlett_writable_buffer_use.h"
 #include "../common/scarlett_page_mapping_abi.h"
 
 #include <algorithm>
@@ -311,7 +312,8 @@ struct Recording {
         DeferredCompletionOptions completion = {}, bool* executed = nullptr)
     {
         ID3D12CommandList* const lists[]{list->desktop.Get()};
-        IUnknown* const retained[]{allocator.Get(), reinterpret_cast<IUnknown*>(list.get())};
+        std::vector<IUnknown*> retained{allocator.Get(), reinterpret_cast<IUnknown*>(list.get())};
+        for (const auto& resource : list->transferResources) retained.push_back(resource.Get());
         return queue.submission->ExecuteWithCompletion(1u, lists, std::move(completion), &fence, retained,
             false, false, nullptr, executed, 0u, {}, layouts);
     }
@@ -1002,7 +1004,7 @@ bool RunExpansionMigrationOracle(FamilyFixture& fixture)
     };
     CHECK(SUCCEEDED(createTitleBuffer(kBridge, desc, source)));
     auto* oldBacking = ScarlettResource::Unwrap(source.Get());
-    CHECK(oldBacking && oldBacking->GetDesc().Width == sourceBytes);
+    CHECK(oldBacking && oldBacking->GetDesc().Width == sourceBytes && SUCCEEDED(TrackWritableBufferUses(*oldBacking)));
     const auto sourceToken = ScarlettResource::TryFromResource(source.Get())->TitleRegistrationToken();
     WritableBufferMigrationSource migrationSource;
     UINT64 generation = 0ull;
@@ -1044,32 +1046,37 @@ bool RunExpansionMigrationOracle(FamilyFixture& fixture)
     CHECK(directFence && directValue && SUCCEEDED(secondWriter.submission->WaitExternalFence(directFence.Get(), directValue)) &&
           SUCCEEDED(writerB.Submit(secondWriter, {}, copyValue)));
     const auto copyFence = secondWriter.submission->ReferenceCompletionFence();
-    const std::array lastUses{WritableBufferMigrationFence{directFence.Get(), directValue},
-        WritableBufferMigrationFence{copyFence.Get(), copyValue}};
     CHECK(directFence && directValue && copyFence && copyValue && copyFence->GetCompletedValue() < copyValue);
+    WritableBufferMigrationReservation reservation;
+    ID3D12Resource* const original[]{oldBacking};
+    CHECK(SUCCEEDED(reservation.Acquire(original)));
+    const auto hasFence = [&](ID3D12Fence* fence, UINT64 value) {
+        return std::any_of(reservation.LastUses().begin(), reservation.LastUses().end(), [&](const auto& point) {
+            return point.fence.Get() == fence && point.value == value;
+        });
+    };
+    CHECK(reservation.LastUses().size() == 2u && hasFence(directFence.Get(), directValue) &&
+          hasFence(copyFence.Get(), copyValue));
 
     PreparedWritableBufferReplacement prepared;
+    CHECK(PrepareWritableBufferReplacement(fixture.device, *migrationQueue.submission,
+              plan, desc, {&migrationSource, 1u}, reservation, prepared, 25u) == HRESULT_FROM_WIN32(ERROR_TIMEOUT) &&
+          !prepared.native && !migrationQueue.submission->ReferenceCompletionFence());
     HRESULT migrationHr = E_FAIL;
     const std::unique_ptr<void, decltype(&CloseHandle)> done(CreateEventW(nullptr, TRUE, FALSE, nullptr), CloseHandle);
-    CHECK(done);
+    const std::unique_ptr<void, decltype(&CloseHandle)> started(CreateEventW(nullptr, TRUE, FALSE, nullptr), CloseHandle);
+    CHECK(done && started);
     std::jthread migrate([&] {
+        SetEvent(started.get());
         migrationHr = PrepareWritableBufferReplacement(fixture.device, *migrationQueue.submission,
-            plan, desc, {&migrationSource, 1u}, lastUses, prepared);
+            plan, desc, {&migrationSource, 1u}, reservation, prepared);
         SetEvent(done.get());
     });
-    const UINT64 deadline = GetTickCount64() + 3000ull;
-    bool enqueued = false;
-    while (GetTickCount64() < deadline && WaitForSingleObject(done.get(), 0u) == WAIT_TIMEOUT) {
-        if (migrationQueue.submission->ReferenceCompletionFence()) {
-            enqueued = true;
-            break;
-        }
-        Sleep(1u);
-    }
-    const bool waited = WaitForSingleObject(done.get(), 25u) == WAIT_TIMEOUT;
+    const bool waited = WaitForSingleObject(started.get(), 1000u) == WAIT_OBJECT_0 &&
+        WaitForSingleObject(done.get(), 25u) == WAIT_TIMEOUT && !migrationQueue.submission->ReferenceCompletionFence();
     const HRESULT signal = gate.fence->Signal(1ull);
     migrate.join();
-    CHECK(enqueued && waited && SUCCEEDED(signal) && migrationHr == S_OK);
+    CHECK(waited && SUCCEEDED(signal) && migrationHr == S_OK);
     CHECK(prepared.native && prepared.native.Get() != oldBacking && prepared.native->GetDesc().Width == expandedBytes &&
           prepared.gpuOwned.size() == 2u &&
           prepared.gpuOwned[0].begin == sourceOrigin + markerA &&
@@ -1078,6 +1085,7 @@ bool RunExpansionMigrationOracle(FamilyFixture& fixture)
           prepared.gpuOwned[1].end == sourceOrigin + markerB + payloadB.size());
     CHECK(ScarlettResource::UnwrapIfMaterialized(source.Get()) == oldBacking &&
           !ScarlettResource::UnwrapIfMaterialized(peer.Get()));
+    reservation.Release();
     CHECK(std::memcmp(fixture.physical.Data(kBridge) + markerA, payloadA.data(), payloadA.size()) != 0 &&
           std::memcmp(fixture.physical.Data(kBridge) + markerB, payloadB.data(), payloadB.size()) != 0);
 
@@ -1099,7 +1107,7 @@ bool RunExpansionMigrationOracle(FamilyFixture& fixture)
     // The overlapping byte range now has an independent GPU producer on
     // each backing. Neither snapshot establishes which contents are authoritative.
     auto* peerBacking = ScarlettResource::Unwrap(peer.Get());
-    CHECK(peerBacking && peerBacking != oldBacking);
+    CHECK(peerBacking && peerBacking != oldBacking && SUCCEEDED(TrackWritableBufferUses(*peerBacking)));
     WritableBufferMigrationSource peerSource;
     const XMemCompatPhysicalAliasQuery peerWindow{fixture.physical.Va(kLeft), peerBytes};
     CHECK(fixture.registry->ResolveBufferRegistration(peerToken, peerSource.binding) &&
@@ -1115,13 +1123,65 @@ bool RunExpansionMigrationOracle(FamilyFixture& fixture)
     CHECK(PlanWritableBufferFamily(*fixture.registry, peerToken, plan) == S_OK &&
           plan.nativeBytes == expandedBytes);
     const std::array conflictingSources{migrationSource, peerSource};
-    const std::array conflictingUses{WritableBufferMigrationFence{directFence.Get(), directValue},
-        WritableBufferMigrationFence{copyFence.Get(), peerValue}};
+    ID3D12Resource* const conflictingBackings[]{oldBacking, peerBacking};
+    CHECK(SUCCEEDED(reservation.Acquire(conflictingBackings)));
     auto* const accepted = prepared.native.Get();
     CHECK(PrepareWritableBufferReplacement(fixture.device, *migrationQueue.submission, plan, desc,
-              conflictingSources, conflictingUses, prepared) == DXGI_ERROR_UNSUPPORTED &&
+              conflictingSources, reservation, prepared) == DXGI_ERROR_UNSUPPORTED &&
           prepared.native.Get() == accepted && prepared.gpuOwned.size() == 2u);
     std::puts("PASS: expansion rejects conflicting GPU ownership across independent backings");
+    return true;
+}
+
+bool RunMigrationAdmissionOracle(FamilyFixture& fixture)
+{
+    auto* backing = fixture.Parent();
+    const std::array layouts{GetWritableBufferBackingLayout(*backing)};
+    ID3D12Resource* const buffers[]{backing};
+    WritableBufferMigrationReservation reservation;
+    CHECK(layouts.front() && SUCCEEDED(reservation.Acquire(buffers)));
+    WritableBufferMigrationReservation competitor;
+    CHECK(competitor.Acquire(buffers) == HRESULT_FROM_WIN32(ERROR_BUSY));
+
+    constexpr UINT64 offset = kSharedWordOffset - 4ull;
+    constexpr UINT64 bytes = 24ull;
+    Queue queue;
+    ComPtr<ID3D12Resource> readback;
+    CHECK(queue.Initialize(fixture.device, D3D12_COMMAND_LIST_TYPE_COPY) &&
+          SUCCEEDED(CreateBuffer(fixture.device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
+              BufferDesc(bytes), readback)));
+    Recording live, stale;
+    CHECK(live.Open(fixture, D3D12_COMMAND_LIST_TYPE_COPY) && stale.Open(fixture, D3D12_COMMAND_LIST_TYPE_COPY));
+    live.Copy(readback.Get(), 0ull, fixture.views[kLeft].Get(), offset, bytes);
+    stale.Copy(readback.Get(), 0ull, fixture.views[kLeft].Get(), offset + 256ull, bytes);
+    CHECK(live.Close() && stale.Close());
+
+    const auto& retries = GetScarlettSubmissionWaitProfile().layoutAdmissionRetries;
+    const UINT64 before = retries.load(std::memory_order_acquire);
+    HRESULT liveHr = E_FAIL;
+    UINT64 liveFence = 0ull;
+    bool liveExecuted = false;
+    std::jthread submit([&] { liveHr = live.Submit(queue, layouts, liveFence, {}, &liveExecuted); });
+    const UINT64 deadline = GetTickCount64() + 1000ull;
+    while (retries.load(std::memory_order_acquire) == before && GetTickCount64() < deadline) Sleep(1u);
+    const bool observed = retries.load(std::memory_order_acquire) > before;
+    reservation.Release();
+    submit.join();
+    CHECK(observed && SUCCEEDED(liveHr) && liveExecuted && liveFence && SUCCEEDED(queue.submission->Wait(liveFence)));
+    const auto expected = std::span(fixture.expected).subspan(offset, bytes);
+    CHECK(CheckReadback(*readback.Get(), expected));
+
+    CHECK(SUCCEEDED(reservation.Acquire(buffers)));
+    const auto fence = queue.submission->ReferenceCompletionFence();
+    CHECK(std::any_of(reservation.LastUses().begin(), reservation.LastUses().end(), [&](const auto& point) {
+        return point.fence.Get() == fence.Get() && point.value == liveFence;
+    }));
+    reservation.Retire();
+    UINT64 rejected = UINT64_MAX;
+    bool staleExecuted = true;
+    CHECK(stale.Submit(queue, layouts, rejected, {}, &staleExecuted) == HRESULT_FROM_WIN32(ERROR_RETRY) &&
+          !staleExecuted && rejected == 0ull && CheckReadback(*readback.Get(), expected));
+    std::puts("PASS: old backing reservation gates new GPU use and retirement rejects a closed recording");
     return true;
 }
 
@@ -1131,16 +1191,17 @@ int main(int argc, char** argv)
 try {
     const bool lateJoin = argc == 2 && std::strcmp(argv[1], "--join") == 0;
     const bool expand = argc == 2 && std::strcmp(argv[1], "--expand") == 0;
+    const bool reserve = argc == 2 && std::strcmp(argv[1], "--reserve") == 0;
     const bool indirect = argc == 2 && std::strcmp(argv[1], "--indirect") == 0;
     const bool titleQueue = argc == 2 && std::strcmp(argv[1], "--queue") == 0;
     const bool busy = argc == 2 && std::strcmp(argv[1], "--busy-admission") == 0;
     const bool directHeap = argc == 3 && std::strcmp(argv[1], "--direct-heap") == 0;
     const bool requireDependencies = argc == 2 && std::strcmp(argv[1], "--require") == 0;
-    if (argc != 1 && !lateJoin && !expand && !indirect && !titleQueue && !busy && !directHeap && !requireDependencies) {
-        std::fputs("usage: d3d12_xs_writable_alias_gpu_test.exe [--require|--join|--expand|--indirect|--queue|--busy-admission|--direct-heap <dxcompiler.dll>]\n", stderr);
+    if (argc != 1 && !lateJoin && !expand && !reserve && !indirect && !titleQueue && !busy && !directHeap && !requireDependencies) {
+        std::fputs("usage: d3d12_xs_writable_alias_gpu_test.exe [--require|--join|--expand|--reserve|--indirect|--queue|--busy-admission|--direct-heap <dxcompiler.dll>]\n", stderr);
         return 2;
     }
-    const bool strict = lateJoin || expand || indirect || titleQueue || busy || directHeap || requireDependencies;
+    const bool strict = lateJoin || expand || reserve || indirect || titleQueue || busy || directHeap || requireDependencies;
     PhysicalFixture physical;
     ComPtr<ID3D12Device> device;
     if (!physical.Load() || !CreateNativeDevice(device)) {
@@ -1156,6 +1217,7 @@ try {
         !reader.Initialize(*device.Get(), D3D12_COMMAND_LIST_TYPE_COPY) ||
         !RunCrossQueueOracle(fixture, producer, reader)) return 1;
     if (lateJoin) return RunLateJoinOracle(fixture, reader) ? 0 : 1;
+    if (reserve) return RunMigrationAdmissionOracle(fixture) ? 0 : 1;
     if (indirect) return RunProjectedIndirectOracle(fixture, producer) ? 0 : 1;
     if (titleQueue) return RunQueueDependencyOracle(fixture) ? 0 : 1;
     if (busy) return RunBusyAdmissionOracle(fixture, reader) ? 0 : 1;

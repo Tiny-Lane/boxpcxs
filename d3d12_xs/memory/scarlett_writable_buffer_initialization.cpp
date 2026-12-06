@@ -1,4 +1,5 @@
 #include "scarlett_writable_buffer_initialization.h"
+#include "scarlett_writable_buffer_use.h"
 #include "../scarlett_command_submission.h"
 #include "../uma_upload/uma_upload_recorder.h"
 
@@ -207,6 +208,22 @@ HRESULT CreateCpuUpload(ID3D12Device& device, UINT64 bytes, std::span<const Writ
     return hr;
 }
 
+HRESULT WaitForCompletedSourceUses(std::span<const WritableBufferFencePoint> uses, DWORD budgetMs) noexcept
+{
+    const UINT64 deadline = GetTickCount64() + budgetMs;
+    for (;;) {
+        bool pending = false;
+        for (const auto& use : uses) {
+            const UINT64 completed = use.fence->GetCompletedValue();
+            if (completed == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
+            pending = pending || completed < use.value;
+        }
+        if (!pending) return S_OK;
+        if (GetTickCount64() >= deadline) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        Sleep(1u);
+    }
+}
+
 } // namespace
 
 HRESULT InitializeWritableBufferFamily(ID3D12Device& device,
@@ -247,16 +264,14 @@ HRESULT InitializeWritableBufferFamily(ID3D12Device& device,
 HRESULT PrepareWritableBufferReplacement(ID3D12Device& device,
     ScarlettCommandSubmission& copyQueue, const WritableBufferFamilyPlan& plan,
     const D3D12_RESOURCE_DESC& compatibleDesc, std::span<const WritableBufferMigrationSource> sources,
-    std::span<const WritableBufferMigrationFence> priorUses, PreparedWritableBufferReplacement& out) noexcept
+    const WritableBufferMigrationReservation& reservation, PreparedWritableBufferReplacement& out,
+    DWORD waitBudgetMs) noexcept
 try
 {
     const auto sourceCount = std::count_if(plan.members.begin(), plan.members.end(),
         [](const auto& member) { return member.binding.hasNative; });
     if (plan.members.size() < 2u || !plan.physicalLayout || sources.empty() ||
-        static_cast<size_t>(sourceCount) != sources.size() ||
-        std::any_of(priorUses.begin(), priorUses.end(), [](const auto& point) {
-            return !point.fence || !point.value || point.value == UINT64_MAX;
-        })) return E_INVALIDARG;
+        static_cast<size_t>(sourceCount) != sources.size()) return E_INVALIDARG;
     if (!IsStandardBufferDesc(compatibleDesc) ||
         compatibleDesc.Flags != D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS ||
         plan.nativeBytes > ScarlettUmaUploader::kMaxSingleUploadBytes ||
@@ -267,6 +282,12 @@ try
     HRESULT hr = copyQueue.WithActiveQueue([](ID3D12CommandQueue* queue) noexcept {
         return queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_COPY ? S_OK : E_INVALIDARG;
     });
+    if (FAILED(hr)) return hr;
+
+    // A producer can be waiting on later title work. Keep the copy queue free
+    // of that dependency so an aborted reservation can safely resume access.
+    const auto priorUses = reservation.LastUses();
+    hr = WaitForCompletedSourceUses(priorUses, waitBudgetMs);
     if (FAILED(hr)) return hr;
 
     auto& tracker = GpuWrittenResourceTracker::Instance();
@@ -282,6 +303,7 @@ try
         if (source == sources.end() || !source->originalLayout) return E_INVALIDARG;
         leases.push_back(source->originalLayout);
         auto* native = source->binding.native.Get();
+        if (!native || !reservation.Covers(*native)) return E_INVALIDARG;
         keepAlive.push_back(native);
         writeEpochs.push_back(tracker.ShardWriteEpoch(native));
         hr = AppendOwnedCopies(member, source->binding, gpuCopies);
@@ -331,14 +353,12 @@ try
     keepAlive.push_back(allocator.Get());
     keepAlive.push_back(candidate.native.Get());
     if (staging) keepAlive.push_back(staging.Get());
-    for (const auto& point : priorUses) {
-        hr = copyQueue.WaitExternalFence(point.fence, point.value);
-        if (FAILED(hr)) return hr;
-    }
     ID3D12CommandList* const nativeList = list.Get();
     UINT64 completion = 0ull;
+    SubmissionLayoutAdmission admission{};
+    admission.migration = &reservation;
     hr = copyQueue.Execute(1u, &nativeList, &completion, keepAlive, /*listDevicesPrevalidated=*/false,
-        /*keepAliveAlreadyDeduplicated=*/false, nullptr, nullptr, 0u, {}, leases);
+        /*keepAliveAlreadyDeduplicated=*/false, nullptr, nullptr, 0u, {}, leases, admission);
     if (FAILED(hr)) return hr;
     hr = copyQueue.Wait(completion);
     if (FAILED(hr)) return hr;

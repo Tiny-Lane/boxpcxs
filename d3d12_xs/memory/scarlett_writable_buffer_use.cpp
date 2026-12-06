@@ -1,0 +1,224 @@
+#include "scarlett_writable_buffer_use.h"
+#include "../../common/srw_lock.h"
+
+#include <algorithm>
+#include <functional>
+#include <new>
+#include <stdexcept>
+#include <unordered_map>
+
+namespace pc_compat {
+
+struct WritableBufferUseState {
+    struct QueueUse {
+        std::shared_ptr<WritableBufferQueueFence> queueFence;
+        UINT64 value;
+    };
+    const WritableBufferMigrationReservation* owner = nullptr;
+    bool retired = false;
+    std::vector<QueueUse> uses;
+};
+
+namespace {
+
+struct WritableBufferUseIndex {
+    SrwLock lock;
+    std::unordered_map<const IUnknown*, std::shared_ptr<WritableBufferUseState>> states;
+};
+
+WritableBufferUseIndex& UseIndex()
+{
+    // Native private-data callbacks can run during process teardown.
+    static auto* const index = new WritableBufferUseIndex();
+    return *index;
+}
+
+std::atomic<size_t> gTrackedBufferCount{0u};
+constexpr GUID kWritableBufferUseGuid{0x11d13e7du, 0x4e1bu, 0x4b7cu,
+    {0x86, 0x37, 0xd1, 0x75, 0xe6, 0x17, 0x91, 0xf3}};
+
+class WritableBufferUseTag final : public IUnknown {
+public:
+    explicit WritableBufferUseTag(ID3D12Resource& buffer) noexcept : buffer_(&buffer) {}
+
+    HRESULT Index()
+    {
+        auto state = std::make_shared<WritableBufferUseState>();
+        auto& index = UseIndex();
+        SrwExclusiveGuard lock(index.lock);
+        if (!index.states.try_emplace(buffer_, std::move(state)).second) return S_FALSE;
+        index_ = &index;
+        gTrackedBufferCount.fetch_add(1u, std::memory_order_release);
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) noexcept override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (!IsEqualIID(iid, __uuidof(IUnknown))) return E_NOINTERFACE;
+        *out = static_cast<IUnknown*>(this);
+        AddRef();
+        return S_OK;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() noexcept override
+    {
+        return refs_.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    }
+
+    ULONG STDMETHODCALLTYPE Release() noexcept override
+    {
+        const ULONG refs = refs_.fetch_sub(1u, std::memory_order_acq_rel) - 1u;
+        if (!refs) delete this;
+        return refs;
+    }
+
+private:
+    ~WritableBufferUseTag() noexcept
+    {
+        if (!index_) return;
+        // Drop fence COM references without holding the index lock.
+        decltype(WritableBufferUseIndex::states)::node_type retired;
+        {
+            SrwExclusiveGuard lock(index_->lock);
+            retired = index_->states.extract(buffer_);
+            gTrackedBufferCount.fetch_sub(1u, std::memory_order_release);
+        }
+    }
+
+    std::atomic<ULONG> refs_{1u};
+    const ID3D12Resource* buffer_;
+    WritableBufferUseIndex* index_ = nullptr;
+};
+
+} // namespace
+
+HRESULT TrackWritableBufferUses(ID3D12Resource& buffer) noexcept
+try
+{
+    Microsoft::WRL::ComPtr<WritableBufferUseTag> tag;
+    tag.Attach(new (std::nothrow) WritableBufferUseTag(buffer));
+    if (!tag) return E_OUTOFMEMORY;
+    const HRESULT hr = tag->Index();
+    return hr == S_OK ? buffer.SetPrivateDataInterface(kWritableBufferUseGuid, tag.Get()) : hr;
+} catch (const std::bad_alloc&) {
+    return E_OUTOFMEMORY;
+} catch (const std::length_error&) {
+    return E_OUTOFMEMORY;
+}
+
+HRESULT WritableBufferMigrationReservation::Acquire(std::span<ID3D12Resource* const> buffers) noexcept
+try
+{
+    if (!states_.empty() || buffers.empty()) return E_INVALIDARG;
+    std::vector<ReservedUse> states;
+    std::vector<WritableBufferFencePoint> lastUses;
+    states.reserve(buffers.size());
+    auto& index = UseIndex();
+    SrwExclusiveGuard lock(index.lock);
+    for (auto* buffer : buffers) {
+        const auto found = index.states.find(buffer);
+        if (found == index.states.end()) return DXGI_ERROR_UNSUPPORTED;
+        const auto& state = found->second;
+        if (std::any_of(states.begin(), states.end(), [&](const auto& use) {
+                return use.buffer.Get() == buffer;
+            })) continue;
+        if (state->retired) return HRESULT_FROM_WIN32(ERROR_RETRY);
+        if (state->owner) return HRESULT_FROM_WIN32(ERROR_BUSY);
+        states.push_back({state, buffer});
+        for (const auto& use : state->uses) {
+            if (use.queueFence->lastSignalEnqueued.load(std::memory_order_acquire) < use.value) {
+                // Execute may already have run, but no queued Signal covers it yet.
+                return HRESULT_FROM_WIN32(ERROR_BUSY);
+            }
+            const auto point = std::find_if(lastUses.begin(), lastUses.end(), [&](const auto& candidate) {
+                return candidate.fence.Get() == use.queueFence->fence.Get();
+            });
+            if (point == lastUses.end()) lastUses.push_back({use.queueFence->fence, use.value});
+            else point->value = (std::max)(point->value, use.value);
+        }
+    }
+    for (const auto& use : states) use.state->owner = this;
+    states_ = std::move(states);
+    lastUses_ = std::move(lastUses);
+    return S_OK;
+} catch (const std::bad_alloc&) {
+    return E_OUTOFMEMORY;
+} catch (const std::length_error&) {
+    return E_OUTOFMEMORY;
+}
+
+WritableBufferMigrationReservation::~WritableBufferMigrationReservation() noexcept { Release(); }
+
+bool WritableBufferMigrationReservation::Covers(const ID3D12Resource& buffer) const noexcept
+{
+    return std::any_of(states_.begin(), states_.end(), [&](const auto& use) { return use.buffer.Get() == &buffer; });
+}
+
+void WritableBufferMigrationReservation::Release() noexcept { Finish(false); }
+
+void WritableBufferMigrationReservation::Retire() noexcept { Finish(true); }
+
+void WritableBufferMigrationReservation::Finish(bool retire) noexcept
+{
+    if (states_.empty()) return;
+    {
+        SrwExclusiveGuard lock(UseIndex().lock);
+        for (const auto& use : states_) {
+            use.state->retired = retire;
+            use.state->owner = nullptr;
+        }
+    }
+    states_.clear();
+    lastUses_.clear();
+}
+
+HRESULT AdmitWritableBufferUses(std::span<const Microsoft::WRL::ComPtr<IUnknown>> objects,
+    std::span<IUnknown* const> extraObjects, ID3D12Fence& fence, UINT64 value,
+    std::shared_ptr<WritableBufferQueueFence>& queueFence, const WritableBufferMigrationReservation* owner) noexcept
+try
+{
+    if (gTrackedBufferCount.load(std::memory_order_acquire) == 0u) return S_OK;
+    static thread_local std::vector<WritableBufferUseState*> states;
+    states.clear();
+    auto& index = UseIndex();
+    SrwExclusiveGuard lock(index.lock);
+    const auto add = [&](const IUnknown* object) {
+        const auto found = index.states.find(object);
+        if (found != index.states.end()) states.push_back(found->second.get());
+    };
+    for (const auto& object : objects) add(object.Get());
+    for (const auto* object : extraObjects) add(object);
+    if (states.empty()) return S_OK;
+    std::sort(states.begin(), states.end(), std::less<>{});
+    states.erase(std::unique(states.begin(), states.end()), states.end());
+    for (const auto* state : states) {
+        if (state->retired) return HRESULT_FROM_WIN32(ERROR_RETRY);
+        if (state->owner && state->owner != owner) return HRESULT_FROM_WIN32(ERROR_BUSY);
+    }
+    if (!queueFence) {
+        queueFence = std::make_shared<WritableBufferQueueFence>();
+        queueFence->fence = &fence;
+    }
+    const auto isThisQueue = [&](const auto& use) { return use.queueFence == queueFence; };
+    for (auto* state : states) {
+        if (std::none_of(state->uses.begin(), state->uses.end(), isThisQueue)) {
+            state->uses.reserve(state->uses.size() + 1u);
+        }
+    }
+    // Allocation and validation are complete. From here until Execute, no
+    // migration can reserve any of these buffers ahead of this queue use.
+    for (auto* state : states) {
+        const auto use = std::find_if(state->uses.begin(), state->uses.end(), isThisQueue);
+        if (use == state->uses.end()) state->uses.push_back({queueFence, value});
+        else use->value = value;
+    }
+    return S_OK;
+} catch (const std::bad_alloc&) {
+    return E_OUTOFMEMORY;
+} catch (const std::length_error&) {
+    return E_OUTOFMEMORY;
+}
+
+} // namespace pc_compat

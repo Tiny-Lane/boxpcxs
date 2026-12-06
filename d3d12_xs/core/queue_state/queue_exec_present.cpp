@@ -2994,12 +2994,14 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     }
                     const auto& layouts = tlExecScratch.physicalLayouts;
                     DirectHeapAdmission heapAdmission(tlExecScratch.directHeaps);
+                    auto admission = heapAdmission.Callbacks();
+                    admission.extraWritableBufferUses = tlExecScratch.layoutObjects;
                     if (SUCCEEDED(result) && !anyTimestamps) {
                         result = self->submission.ExecuteWithCompletion(
                             static_cast<UINT>(native.size()), native.data(), std::move(completionOpts),
                             completionFenceOut, keepAlive, allListDevicesValidated,
                             /*keepAliveAlreadyDeduplicated=*/true, subTimingsPtr,
-                            &readbackOrder.nativeExecuted, prologueCount, decayAfter, layouts, heapAdmission.Callbacks());
+                            &readbackOrder.nativeExecuted, prologueCount, decayAfter, layouts, admission);
                         completionAttached = hasAsyncCompletionWork && SUCCEEDED(result) && completionFence != 0ull;
                     } else if (SUCCEEDED(result)) {
                         result = pc_compat::ScarlettTimestampReadback::SubmitAndPublish(
@@ -3008,7 +3010,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                             completionFenceOut, &readbackOrder.nativeExecuted, prologueCount,
                             [](const void* context, UINT64 fenceValue) noexcept {
                                 (*static_cast<decltype(finishUmaHandoff)*>(context))(fenceValue);
-                            }, &finishUmaHandoff, layouts, heapAdmission.Callbacks());
+                            }, &finishUmaHandoff, layouts, admission);
                         if (completionFence != 0ull && hasAsyncCompletionWork &&
                             (!hasAnyAfterSnapshot || SUCCEEDED(result))) {
                             const HRESULT completionResult = self->submission.AttachDeferredCompletion(
