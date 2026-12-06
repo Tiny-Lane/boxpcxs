@@ -681,6 +681,11 @@ public:
         return nativeMaterialized_.load(std::memory_order_acquire) && nativeBufferOrigin_.has_value();
     }
 
+    [[nodiscard]] UINT64 BufferProjectionToken() const noexcept
+    {
+        return HasBufferProjection() ? registration_.Token() : 0ull;
+    }
+
     [[nodiscard]] bool TranslateBufferRange(UINT64& offset, UINT64 bytes) const noexcept
     {
         if (!HasBufferProjection()) return true;

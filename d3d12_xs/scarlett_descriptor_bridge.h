@@ -4960,6 +4960,16 @@ private:
         const D3D12_UNORDERED_ACCESS_VIEW_DESC*& desc, D3D12_UNORDERED_ACCESS_VIEW_DESC& storage,
         UavShadowEntry& shadow) const noexcept;
 
+    // S_FALSE leaves ordinary views to their existing path. S_OK returns a
+    // complete native descriptor, including raw alignment and shadow metadata.
+    HRESULT PrepareProjectedSrv(const ScarlettResource* proxy, ID3D12Resource* native,
+        const D3D12_SHADER_RESOURCE_VIEW_DESC* rawDesc, PendingRawMaterializeResult& result) const noexcept;
+    HRESULT PrepareProjectedUav(const ScarlettResource* proxy, ID3D12Resource* native,
+        const ScarlettResource* counterProxy, ID3D12Resource* nativeCounter,
+        const D3D12_UNORDERED_ACCESS_VIEW_DESC* rawDesc, PendingRawMaterializeResult& result) const noexcept;
+    HRESULT InspectLazyProjectedUav(const MirrorViewRecord& record, const ScarlettResource& proxy,
+        ID3D12Resource* native, PendingRawMaterializeResult& result) const noexcept;
+
     bool IsCpuMirrorTokenLive(const CpuMirrorToken& tok) const noexcept;
 
     static uint64_t HashPendingRawBytes(bool isUav, const void* resBytes, uint8_t resLen,

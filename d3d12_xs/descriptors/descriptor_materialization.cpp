@@ -1329,24 +1329,30 @@ void ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, U
             }
             const D3D12_SHADER_RESOURCE_VIEW_DESC* rawDesc =
                 cand.srv.hasRawDesc ? &cand.srv.rawDesc : nullptr;
+            PendingRawMaterializeResult projectedView{};
+            const HRESULT projectionHr = PrepareProjectedSrv(sr.Get(), nativeRes, rawDesc, projectedView);
+            if (FAILED(projectionHr)) continue;
+            const bool projected = projectionHr == S_OK;
+            const BufferViewProjection projection{projectedView.knownTitleVa, projectedView.projectionToken};
             D3D12_SHADER_RESOURCE_VIEW_DESC reconciled{};
             ScarlettViewReconcileResult srvDiag{};
-            const D3D12_SHADER_RESOURCE_VIEW_DESC* effDesc = ReconcileDesktopSrvDesc(
-                *device_.Get(), sr.Get(), rawDesc, reconciled, DXGI_FORMAT_UNKNOWN, &srvDiag,
-                /*allowCrossFormatSrvBacking=*/true);
+            const D3D12_SHADER_RESOURCE_VIEW_DESC* effDesc = projected ? &projectedView.srvDesc :
+                ReconcileDesktopSrvDesc(*device_.Get(), sr.Get(), rawDesc, reconciled, DXGI_FORMAT_UNKNOWN,
+                    &srvDiag, /*allowCrossFormatSrvBacking=*/true);
             if (srvDiag.descReadFailed || srvDiag.unsupportedOnDevice) {
                 continue;
             }
-            const UINT encodedStride = ViewStride(effDesc);
-            ID3D12Resource* boundRes = nativeRes;
+            const UINT encodedStride = projected ? projectedView.encodedStride : ViewStride(effDesc);
+            ID3D12Resource* boundRes = projected ? projectedView.resource.Get() : nativeRes;
             ComPtr<ID3D12Resource> packedHdrTwin;
-            UavShadowEntry unalignedShadowEntry{};
+            UavShadowEntry unalignedShadowEntry = std::move(projectedView.uavShadow);
+            if (projected && unalignedShadowEntry.shadowResource) unalignedShadowEntry.projection = projection;
             if (srvDiag.requiresCrossFormatSrvBacking) {
                 // Publish a typed null if the packed HDR twin cannot be created.
                 bool usedDirectCast = false;
                 boundRes = view_reconcile_detail::TryResolvePackedHdrSrvBacking(
                     *device_.Get(), nativeRes, reconciled.Format, packedHdrTwin, usedDirectCast) ? packedHdrTwin.Get() : nullptr;
-            } else if (!PrepareRawBufferView(boundRes, effDesc, reconciled, unalignedShadowEntry)) {
+            } else if (!projected && !PrepareRawBufferView(boundRes, effDesc, reconciled, unalignedShadowEntry)) {
                 continue;
             }
             std::lock_guard viewLock(heap.ViewStripe(cand.slot).mutex);
@@ -1363,6 +1369,7 @@ void ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, U
                     heap, boundRes, effDesc, heap.RawTwinStagingCpuAt(cand.slot), {},
                     nullptr, &rawTwinShadow);
             }
+            SetRawTwinShadowProjection(rawTwinShadow, unalignedShadowEntry, projection);
             if (!unalignedShadowEntry.shadowResource && rawTwinShadow.shadowResource) {
                 unalignedShadowEntry = std::move(rawTwinShadow);
                 rawTwinShadow = {};
@@ -1370,7 +1377,8 @@ void ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, U
             if (cpuCopyMirrorEnabled_.load(std::memory_order_acquire) && heap.mirrorXboxCpu_) {
                 CpuMirrorToken mirrorTok{};
                 const bool hasTok = InternSrvMirrorToken(boundRes, effDesc, encodedStride, mirrorTok,
-                    unalignedShadowEntry.shadowResource ? &unalignedShadowEntry : nullptr);
+                    unalignedShadowEntry.shadowResource ? &unalignedShadowEntry : nullptr,
+                    false, 0ull, projection.titleVa, projection.token);
                 if (!Publish(span, hasTok ? &mirrorTok : nullptr, !hasTok)) {
                     continue;
                 }
@@ -1398,6 +1406,7 @@ void ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, U
                 auto view = std::make_shared<NativeView>();
                 view->resource = boundRes;
                 view->unordered = false;
+                view->projection = projection;
                 SetNativeViewShadowSource(*view, viewShadow);
                 if (effDesc) {
                     std::memcpy(&view->srv, effDesc, sizeof(*effDesc));
@@ -1452,33 +1461,44 @@ void ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, U
                 continue;
             }
         } else if (counterNative) {
-            if (auto* csr = ScarlettResource::TryFromResource(counterNative); csr && !csr->IsMaterialized()) {
-                continue;
+            counterSr = ScarlettResource::AcquireFromResource(counterNative);
+            if (counterSr) {
+                counterNative = counterSr->NativeResourceIfMaterialized();
+                if (!counterNative) continue;
             }
-            counterNative = ScarlettResource::UnwrapIfMaterialized(counterNative);
         }
         const D3D12_UNORDERED_ACCESS_VIEW_DESC* rawDesc =
             cand.uav.hasRawDesc ? &cand.uav.rawDesc : nullptr;
+        PendingRawMaterializeResult projectedView{};
+        const HRESULT projectionHr = PrepareProjectedUav(
+            sr.Get(), nativeRes, counterSr.Get(), counterNative, rawDesc, projectedView);
+        if (FAILED(projectionHr)) continue;
+        const bool projected = projectionHr == S_OK;
+        const BufferViewProjection projection{projectedView.knownTitleVa, projectedView.projectionToken};
+        if (projected) counterNative = projectedView.counter.Get();
         const D3D12_RESOURCE_DESC resDesc = nativeRes->GetDesc();
         const bool deferRawBufferAlignment =
             !counterNative && resDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
             (resDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
         D3D12_UNORDERED_ACCESS_VIEW_DESC reconciled{};
         ScarlettViewReconcileResult uavDiag{};
-        const D3D12_UNORDERED_ACCESS_VIEW_DESC* effDesc = ReconcileDesktopUavDesc(
-            *device_.Get(), sr.Get(), rawDesc, reconciled, DXGI_FORMAT_UNKNOWN, &uavDiag, deferRawBufferAlignment);
+        const D3D12_UNORDERED_ACCESS_VIEW_DESC* effDesc = projected ? &projectedView.uavDesc :
+            ReconcileDesktopUavDesc(*device_.Get(), sr.Get(), rawDesc, reconciled, DXGI_FORMAT_UNKNOWN,
+                &uavDiag, deferRawBufferAlignment);
         if (uavDiag.descReadFailed) {
             continue;
         }
-        const bool needsShadow = NeedsUavShadow(resDesc, effDesc, uavDiag);
+        const bool needsShadow = !projected && NeedsUavShadow(resDesc, effDesc, uavDiag);
         if (!needsShadow) {
             D3D12_UNORDERED_ACCESS_VIEW_DESC clampedDesc{};
-            const D3D12_UNORDERED_ACCESS_VIEW_DESC* finalDesc =
+            const D3D12_UNORDERED_ACCESS_VIEW_DESC* finalDesc = projected ? effDesc :
                 ClampUavDescToResource(resDesc, effDesc, clampedDesc);
-            const UINT encodedStride = ViewStride(finalDesc);
-            ID3D12Resource* boundRes = nativeRes;
-            UavShadowEntry unalignedShadowEntry{};
-            if (!counterNative && !PrepareRawBufferView(boundRes, finalDesc, clampedDesc, unalignedShadowEntry)) {
+            const UINT encodedStride = projected ? projectedView.encodedStride : ViewStride(finalDesc);
+            ID3D12Resource* boundRes = projected ? projectedView.resource.Get() : nativeRes;
+            UavShadowEntry unalignedShadowEntry = std::move(projectedView.uavShadow);
+            if (projected && unalignedShadowEntry.shadowResource) unalignedShadowEntry.projection = projection;
+            if (!projected && !counterNative &&
+                !PrepareRawBufferView(boundRes, finalDesc, clampedDesc, unalignedShadowEntry)) {
                 continue;
             }
             std::lock_guard viewLock(heap.ViewStripe(cand.slot).mutex);
@@ -1495,6 +1515,7 @@ void ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, U
                     heap, boundRes, finalDesc, heap.RawTwinStagingCpuAt(cand.slot), {},
                     nullptr, &rawTwinShadow);
             }
+            SetRawTwinShadowProjection(rawTwinShadow, unalignedShadowEntry, projection);
             if (!unalignedShadowEntry.shadowResource && rawTwinShadow.shadowResource) {
                 unalignedShadowEntry = std::move(rawTwinShadow);
                 rawTwinShadow = {};
@@ -1503,7 +1524,8 @@ void ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, U
                 CpuMirrorToken mirrorTok{};
                 const bool hasTok = InternUavMirrorToken(
                     boundRes, counterNative, finalDesc, encodedStride, mirrorTok,
-                    unalignedShadowEntry.shadowResource ? &unalignedShadowEntry : nullptr);
+                    unalignedShadowEntry.shadowResource ? &unalignedShadowEntry : nullptr,
+                    false, projection.titleVa, projection.token);
                 if (!Publish(span, hasTok ? &mirrorTok : nullptr, !hasTok)) {
                     continue;
                 }
@@ -1532,6 +1554,7 @@ void ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, U
                 view->resource = boundRes;
                 view->counter = counterNative;
                 view->unordered = true;
+                view->projection = projection;
                 SetNativeViewShadowSource(*view, viewShadow);
                 if (finalDesc) {
                     std::memcpy(&view->uav, finalDesc, sizeof(*finalDesc));
@@ -1963,7 +1986,8 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
             return false;
         }
         const auto tryEmitCachedLazySrv = [&](ID3D12Resource* cachedNative) noexcept -> bool {
-            if (!cachedNative ||
+            // A cached native descriptor has no title-window identity.
+            if (!cachedNative || sr->HasBufferProjection() ||
                 rec->resolvedLazySrvState.load(std::memory_order_acquire) != 2u ||
                 rec->resolvedLazySrvExpectedNative != cachedNative ||
                 rec->resolvedLazySrvNeedsUnalignedShadow) {
@@ -2173,15 +2197,22 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
                 return true;
             }
         }
+        PendingRawMaterializeResult projectedView{};
+        const HRESULT projectionHr = redirectedAlias ? S_FALSE :
+            PrepareProjectedSrv(sr.Get(), nativeRes, lazySrvInputDesc, projectedView);
+        if (FAILED(projectionHr)) return false;
+        const bool projected = projectionHr == S_OK;
+        const BufferViewProjection projection = projected
+            ? BufferViewProjection{projectedView.knownTitleVa, projectedView.projectionToken} : rec->projection;
         D3D12_SHADER_RESOURCE_VIEW_DESC reconciled{};
         ScarlettViewReconcileResult srvDiag{};
-        const D3D12_SHADER_RESOURCE_VIEW_DESC* effDesc = ReconcileDesktopSrvDesc(
-            *device_.Get(), reconcileRes, lazySrvInputDesc,
-            reconciled, DXGI_FORMAT_UNKNOWN, &srvDiag, /*allowCrossFormatSrvBacking=*/true);
+        const D3D12_SHADER_RESOURCE_VIEW_DESC* effDesc = projected ? &projectedView.srvDesc :
+            ReconcileDesktopSrvDesc(*device_.Get(), reconcileRes, lazySrvInputDesc, reconciled,
+                DXGI_FORMAT_UNKNOWN, &srvDiag, /*allowCrossFormatSrvBacking=*/true);
         if (srvDiag.descReadFailed || srvDiag.unsupportedOnDevice) {
             return false;
         }
-        const uint64_t lazyTitleVa = outTitleVa
+        const uint64_t lazyTitleVa = outTitleVa && projected ? projection.titleVa : outTitleVa
             ? (redirectedAlias
                    ? ((!effDesc ||
                        effDesc->ViewDimension == D3D12_SRV_DIMENSION_BUFFER ||
@@ -2192,7 +2223,7 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
                           : 0ull)
                    : resolveCachedRecordTitleVa(nativeRes, false, effDesc, nullptr))
             : 0ull;
-        UINT encodedStride = ViewStride(effDesc);
+        UINT encodedStride = projected ? projectedView.encodedStride : ViewStride(effDesc);
         HalfViewReinterpretInfo halfInfo{};
         bool reinterpretedHalf = false;
         if (halfViewOverride && effDesc != nullptr) {
@@ -2205,14 +2236,15 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
                 encodedStride = halfInfo.encodedStride;
             }
         }
-        ID3D12Resource* boundRes = nativeRes;
+        ID3D12Resource* boundRes = projected ? projectedView.resource.Get() : nativeRes;
         ComPtr<ID3D12Resource> packedHdrTwin;
-        UavShadowEntry unalignedShadow{};
+        UavShadowEntry unalignedShadow = std::move(projectedView.uavShadow);
+        if (projected && unalignedShadow.shadowResource) unalignedShadow.projection = projection;
         bool usedDirectCast = false;
         if (srvDiag.requiresCrossFormatSrvBacking) {
             boundRes = view_reconcile_detail::TryResolvePackedHdrSrvBacking(
                 *device_.Get(), nativeRes, reconciled.Format, packedHdrTwin, usedDirectCast) ? packedHdrTwin.Get() : nullptr;
-        } else if (!PrepareRawBufferView(boundRes, effDesc, reconciled, unalignedShadow)) {
+        } else if (!projected && !PrepareRawBufferView(boundRes, effDesc, reconciled, unalignedShadow)) {
             return false;
         }
         const bool usedUnalignedShadow = unalignedShadow.shadowResource != nullptr;
@@ -2220,7 +2252,7 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
             *outShadowEntry = unalignedShadow;
         }
         // The descriptor cache binds nativeRes. Packed HDR views require their twin.
-        if (!redirectedAlias && (!srvDiag.requiresCrossFormatSrvBacking || usedDirectCast) &&
+        if (!projected && !redirectedAlias && (!srvDiag.requiresCrossFormatSrvBacking || usedDirectCast) &&
             !usedUnalignedShadow && !reinterpretedHalf &&
             rec->resolvedLazySrvState.load(std::memory_order_relaxed) == 0u) {
             uint8_t expected = 0u;
@@ -2261,10 +2293,12 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
             device_->CreateShaderResourceView(boundRes, effDesc, dstVis);
         }
         if (writeRawTwin) {
+            auto* const rawShadow = rawTwinEntryTarget();
             WriteRawTwinSrvToHandles(
                 *rawTwinHeap, boundRes, effDesc,
                 reinterpretedHalf ? D3D12_CPU_DESCRIPTOR_HANDLE{} : dstRawStaging,
-                dstRawVis, outExtraShadowRes, rawTwinEntryTarget());
+                dstRawVis, outExtraShadowRes, rawShadow);
+            if (rawShadow) SetRawTwinShadowProjection(*rawShadow, unalignedShadow, projection);
         }
         if (outSrvDesc && effDesc) {
             *outSrvDesc = *effDesc;
@@ -2272,12 +2306,13 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
         if (outTitleVa) {
             *outTitleVa = lazyTitleVa;
         }
+        if (outProjection) *outProjection = projection;
         outRetainedRes = boundRes;
         outEncodedStride = encodedStride;
         if (outOverflowMeta) {
             outOverflowMeta->resolvedKind = kCpuMirrorKindLazySrv;
             outOverflowMeta->isLazyAliasCandidate = aliasCandidate;
-            outOverflowMeta->suppressOverflowCache = redirectedAlias || hasCoLocatedTexture;
+            outOverflowMeta->suppressOverflowCache = projected || redirectedAlias || hasCoLocatedTexture;
         }
         cpuMirrorStats_.lazyMirrored.fetch_add(1ull, std::memory_order_relaxed);
         return true;
@@ -2346,7 +2381,11 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
                 return false;
             }
         } else if (counterNative) {
-            counterNative = ScarlettResource::Unwrap(counterNative);
+            counterSr = ScarlettResource::AcquireFromResource(counterNative);
+            if (counterSr) {
+                counterNative = counterSr->EnsureNative();
+                if (!counterNative) return false;
+            }
         }
         const auto tryEmitCachedLazyUav = [&](
             ID3D12Resource* cachedNative, ID3D12Resource* cachedCounter) noexcept -> bool {
@@ -2410,30 +2449,40 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
             cpuMirrorStats_.lazyMirrored.fetch_add(1ull, std::memory_order_relaxed);
             return true;
         };
-        if (tryEmitCachedLazyUav(nativeRes, counterNative)) {
+        if (!sr->HasBufferProjection() && (!counterSr || !counterSr->HasBufferProjection()) &&
+            tryEmitCachedLazyUav(nativeRes, counterNative)) {
             return true;
         }
+        const auto* const rawDesc = rec->useDefaultDesc ? nullptr : &rec->uav;
+        PendingRawMaterializeResult projectedView{};
+        const HRESULT projectionHr = PrepareProjectedUav(
+            sr.Get(), nativeRes, counterSr.Get(), counterNative, rawDesc, projectedView);
+        if (FAILED(projectionHr)) return false;
+        const bool projected = projectionHr == S_OK;
+        const BufferViewProjection projection = projected
+            ? BufferViewProjection{projectedView.knownTitleVa, projectedView.projectionToken} : rec->projection;
+        if (projected) counterNative = projectedView.counter.Get();
         const D3D12_RESOURCE_DESC resDesc = nativeRes->GetDesc();
         const bool deferRawBufferAlignment =
             !counterNative && resDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
             (resDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
         D3D12_UNORDERED_ACCESS_VIEW_DESC reconciled{};
         ScarlettViewReconcileResult uavDiag{};
-        const D3D12_UNORDERED_ACCESS_VIEW_DESC* effDesc = ReconcileDesktopUavDesc(
-            *device_.Get(), sr.Get(), rec->useDefaultDesc ? nullptr : &rec->uav,
-            reconciled, DXGI_FORMAT_UNKNOWN, &uavDiag, deferRawBufferAlignment);
+        const D3D12_UNORDERED_ACCESS_VIEW_DESC* effDesc = projected ? &projectedView.uavDesc :
+            ReconcileDesktopUavDesc(*device_.Get(), sr.Get(), rawDesc, reconciled, DXGI_FORMAT_UNKNOWN,
+                &uavDiag, deferRawBufferAlignment);
         if (uavDiag.descReadFailed) {
             return false;
         }
         const uint64_t lazyUavTitleVa = outTitleVa
-            ? resolveCachedRecordTitleVa(nativeRes, true, nullptr, effDesc)
+            ? (projection.token ? projection.titleVa : resolveCachedRecordTitleVa(nativeRes, true, nullptr, effDesc))
             : 0ull;
-        const bool needsShadow = NeedsUavShadow(resDesc, effDesc, uavDiag);
+        const bool needsShadow = !projected && NeedsUavShadow(resDesc, effDesc, uavDiag);
         if (!needsShadow) {
             D3D12_UNORDERED_ACCESS_VIEW_DESC clampedDesc{};
-            const D3D12_UNORDERED_ACCESS_VIEW_DESC* finalDesc =
+            const D3D12_UNORDERED_ACCESS_VIEW_DESC* finalDesc = projected ? effDesc :
                 ClampUavDescToResource(resDesc, effDesc, clampedDesc);
-            UINT encodedStride = ViewStride(finalDesc);
+            UINT encodedStride = projected ? projectedView.encodedStride : ViewStride(finalDesc);
             HalfViewReinterpretInfo halfInfo{};
             bool reinterpretedHalf = false;
             if (halfViewOverride && finalDesc != nullptr) {
@@ -2446,16 +2495,18 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
                     encodedStride = halfInfo.encodedStride;
                 }
             }
-            ID3D12Resource* boundRes = nativeRes;
-            UavShadowEntry unalignedShadow{};
-            if (!counterNative && !PrepareRawBufferView(boundRes, finalDesc, clampedDesc, unalignedShadow)) {
+            ID3D12Resource* boundRes = projected ? projectedView.resource.Get() : nativeRes;
+            UavShadowEntry unalignedShadow = std::move(projectedView.uavShadow);
+            if (projected && unalignedShadow.shadowResource) unalignedShadow.projection = projection;
+            if (!projected && !counterNative &&
+                !PrepareRawBufferView(boundRes, finalDesc, clampedDesc, unalignedShadow)) {
                 return false;
             }
             const bool usedUnalignedShadow = unalignedShadow.shadowResource != nullptr;
             if (usedUnalignedShadow && outShadowEntry) {
                 *outShadowEntry = unalignedShadow;
             }
-            if (!usedUnalignedShadow && !reinterpretedHalf &&
+            if (!projected && !usedUnalignedShadow && !reinterpretedHalf &&
                 rec->resolvedLazyUavState.load(std::memory_order_relaxed) == 0u) {
                 uint8_t expected = 0u;
                 if (rec->resolvedLazyUavState.compare_exchange_strong(
@@ -2477,10 +2528,12 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
                 device_->CreateUnorderedAccessView(boundRes, counterNative, finalDesc, dstVis);
             }
             if (writeRawTwin) {
+                auto* const rawShadow = rawTwinEntryTarget();
                 WriteRawTwinUavToHandles(
                     *rawTwinHeap, boundRes, finalDesc,
                     reinterpretedHalf ? D3D12_CPU_DESCRIPTOR_HANDLE{} : dstRawStaging,
-                    dstRawVis, outExtraShadowRes, rawTwinEntryTarget());
+                    dstRawVis, outExtraShadowRes, rawShadow);
+                if (rawShadow) SetRawTwinShadowProjection(*rawShadow, unalignedShadow, projection);
             }
             if (s_matProf) {
                 LARGE_INTEGER tMk0{}, tMk1{};
@@ -2498,11 +2551,13 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
             if (outTitleVa) {
                 *outTitleVa = lazyUavTitleVa;
             }
+            if (outProjection) *outProjection = projection;
             outRetainedRes = boundRes;
             outRetainedCounter = counterNative;
             outEncodedStride = encodedStride;
             if (outOverflowMeta) {
                 outOverflowMeta->resolvedKind = kCpuMirrorKindLazyUav;
+                outOverflowMeta->suppressOverflowCache = projected;
                 if (boundRes) {
                     outOverflowMeta->hasUavWrittenRange = computeUavWrittenRange(
                         finalDesc, outOverflowMeta->uavMarkBegin, outOverflowMeta->uavMarkEnd);
@@ -2517,7 +2572,7 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
         ID3D12Resource* effectiveCounter = counterNative;
         UINT encodedStride = 0u;
         bool reinterpretedHalf = false;
-        if (!PrepareUavShadow(nativeRes, resDesc, rec->useDefaultDesc ? nullptr : &rec->uav, effDesc,
+        if (!PrepareUavShadow(nativeRes, resDesc, rawDesc, effDesc,
                               effectiveCounter, shadowResource, shadowStorage, shadowUavDesc,
                               encodedStride, halfViewOverride, reinterpretedHalf)) {
             return false;

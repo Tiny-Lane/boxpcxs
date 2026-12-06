@@ -6,7 +6,7 @@
 
 | 编号 | 当前状态 |
 | --- | --- |
-| ARCH-01 · P0 | 可写布局求解器按实测四窗得出 `0x1350000`，并拒绝不一致或会覆盖不同物理字节的投影。惰性物化可将已有 token 原子绑定到共享 native 的逻辑区间，Root、IA 和 Copy 使用首次发布的原生偏移。游戏默认分配仍使用独立 native。还需接入组分配与初始内容、资源指针 SRV/UAV、间接访问的相关入口、仅按 native 枚举的 Compute 回读，以及跨 remap 和 fence 的共享 backing 生命周期。置入式纹理 Copy 的混合所有权和 GPU 源错位重排仍开放。 [投影契约](../../D3D12_INTEGRATION.md#buffer-projections) · [实际物理窗口](../RENDERING_AUDIT_20261205.md#12-06-分段映射与共享布局实测) |
+| ARCH-01 · P0 | 可写布局求解器按实测四窗得出 `0x1350000`，并拒绝不一致或会覆盖不同物理字节的投影。惰性物化可将已有 token 原子绑定到共享 native 的逻辑区间，Root、IA、Copy 及资源指针 SRV/UAV 使用投影后的偏移。游戏默认分配仍使用独立 native。还需接入组分配与初始内容、间接访问的相关入口、仅按 native 枚举的 Compute 回读，以及跨 remap 和 fence 的共享 backing 生命周期。置入式纹理 Copy 的混合所有权和 GPU 源错位重排仍开放。 [投影契约](../../D3D12_INTEGRATION.md#buffer-projections) · [实际物理窗口](../RENDERING_AUDIT_20261205.md#12-06-分段映射与共享布局实测) |
 | ARCH-02 · P0 | Alias 快照按写入覆盖范围查找，并在活跃映射批次转入锁内快照。XMem 区段快检、只读 SRV 物理缓存和静态原位导入均校验稳定映射代次。真实 V2 A-B-A 回归证实批次回调内无法复用冻结代次对应的 PFN，批次结束后仍能命中正确的共享 SRV。跨 Fence 映射与 backing 退休仍开放。 [批次回归](../RENDERING_AUDIT_20261205.md#12-06-映射批次与描述符步长) · [XMem Phase 12A](../../../xmem/test.cpp#L1894) |
 | ARCH-09 · P1 | 保留适配器放置策略。峰值 Private Commit 的分配归因和匹配场景下的预算验证仍开放。 |
 
@@ -41,6 +41,8 @@
 XMem 分段布局快照在一组读锁内返回多个完整窗口，分别记录有效 PFN、section 位置和 CPU 提交状态。回归覆盖物理页仍存活但 CPU 尚未提交、逻辑 pool alias、重复 PFN、空洞、释放后仍保留的 OS 映射，以及 V2 活跃批次拒绝。全套 XMem 测试和 GDKX 内存 ABI 校验通过。 [布局接口](../../../xmem/xmem_region_metadata.h) · [XMem 回归](../../../cache/physical-layout-verify-20261206-093226/xmem-build-and-tests.log) · [GDKX ABI](../../../cache/physical-layout-verify-20261206-093226/xmem-sdk-abi.log)
 
 C++ 求解器通过实测四窗的三段 PFN 布局和冲突变体。GPU 回归验证首次 Copy 物化读取共享 native 上已有的 GPU 数据，首次 Root 解析使用发布的偏移和逻辑范围，失败的绑定保留原 token 并可重试。置入式纹理回读仍分别按原生偏移写 GPU、按标题偏移发布 CPU 数据。D3D12 全量测试与 GDKX ABI 校验通过。 [布局回归](../../../cache/lazy-alias-projection-20261206-095816/writable-layout.log) · [GPU 回归](../../../cache/lazy-alias-projection-20261206-095816/projected-copy.log) · [全量验证](../../../cache/lazy-alias-projection-20261206-095816/build-and-tests.log)
+
+`--projected-pointer-view` 通过 GPU 读回验证 eager SRV、惰性 SRV/UAV、结构化转 RAW 和相邻窗口哨兵值。测试同时核对了越界拒绝、惰性镜像保留标题身份，以及 counter 从标题偏移 0 到原生偏移 4096 的换算。D3D12 全量测试与 GDKX 261000 ABI 校验通过。游戏中的共享分配、实际画面和帧率仍待验证。 [定向回归](../../../cache/projected-pointer-views-20261206-101443/gpu-pointer-view.log) · [全量验证](../../../cache/projected-pointer-views-20261206-101443/build.log) · [ABI 校验](../../../cache/projected-pointer-views-20261206-101443/gdkx-abi.log)
 
 重映射接口与实际 native 提交尚未建立共同的区间同步边界。当前队列页面映射入口会先处理本队列的异步和保留工作，XMem 物理 map、scatter 和 free 也可直接发生。映射通知适用于失效旧缓存。共享分配启用前，需覆盖已录制、已进入异步队列和已提交的绘制或计算，保活旧版本至 GPU 完成，并处理需要向旧物理身份交付的写入。 [GPU 页面映射入口](../../../d3d12_xs/core/queue_state/queue_exec_present.cpp) · [XMem 物理操作](../../../xmem/xmem_physical.cpp) · [Microsoft 多引擎同步](https://learn.microsoft.com/en-us/windows/win32/direct3d12/user-mode-heap-synchronization)
 

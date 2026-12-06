@@ -196,11 +196,13 @@ HRESULT ScarlettDescriptorBridge::CreateShaderResourceView(ID3D12Resource* resou
     D3D12_CPU_DESCRIPTOR_HANDLE dest,
     bool skipReconcileForTrustedBuffer)
 {
-    if (skipReconcileForTrustedBuffer && resource && desc) {
+    ScarlettResource* sr = resource ? ScarlettResource::TryFromResource(resource) : nullptr;
+    if (skipReconcileForTrustedBuffer && resource && desc &&
+        (!sr || (!sr->MayMaterializeProjectedBuffer() && !sr->HasBufferProjection()))) {
         return Write<&ID3D12Device::CreateShaderResourceView>(
             D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest, resource, desc);
     }
-    ScarlettResource* sr = resource ? ScarlettResource::TryFromResource(resource) : nullptr;
+    const D3D12_SHADER_RESOURCE_VIEW_DESC* const rawDesc = desc;
     ComPtr<ScarlettResource> gpuAliasProxy;
     ComPtr<ID3D12Resource> gpuAliasNative;
     D3D12_SHADER_RESOURCE_VIEW_DESC aliasSrvScratch{};
@@ -234,6 +236,23 @@ HRESULT ScarlettDescriptorBridge::CreateShaderResourceView(ID3D12Resource* resou
             return RecordLazyShaderResourceView(sr, desc, dest);
         }
     }
+    ID3D12Resource* projectedNative = nullptr;
+    if (sr && (sr->MayMaterializeProjectedBuffer() || sr->HasBufferProjection())) {
+        // A first materialization may select a different native origin. Use
+        // the original title view before any ordinary desktop reconciliation.
+        projectedNative = sr->EnsureNative();
+        if (!projectedNative) {
+            Invalidate(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);
+            return E_OUTOFMEMORY;
+        }
+        PendingRawMaterializeResult projected{};
+        HRESULT hr = PrepareProjectedSrv(sr, projectedNative, rawDesc, projected);
+        if (hr != S_FALSE) {
+            if (hr == S_OK) hr = WriteDecodedBufferView(projected, dest);
+            if (FAILED(hr)) Invalidate(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);
+            return hr;
+        }
+    }
     D3D12_SHADER_RESOURCE_VIEW_DESC reconciled{};
     ScarlettViewReconcileResult result{};
     desc = ReconcileDesktopSrvDesc(
@@ -248,7 +267,7 @@ HRESULT ScarlettDescriptorBridge::CreateShaderResourceView(ID3D12Resource* resou
         return DXGI_ERROR_UNSUPPORTED;
     }
     const bool hadInputResource = (resource != nullptr);
-    resource = sr ? sr->EnsureNative() : resource;
+    if (sr) resource = projectedNative ? projectedNative : sr->EnsureNative();
     if (hadInputResource && !resource) {
         Invalidate(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);
         return E_OUTOFMEMORY;
@@ -269,19 +288,32 @@ HRESULT ScarlettDescriptorBridge::CreateUnorderedAccessView(ID3D12Resource* reso
     D3D12_CPU_DESCRIPTOR_HANDLE dest,
     const D3D12_RESOURCE_DESC* knownNativeDesc)
 {
-    if (!resource && (!desc || counter)) return E_INVALIDARG;
+    if (!resource && (!desc || counter)) {
+        Invalidate(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);
+        return E_INVALIDARG;
+    }
     ScarlettResource* const sr = resource ? ScarlettResource::TryFromResource(resource) : nullptr;
     if (sr && !sr->IsMaterialized()) {
         return RecordLazyUnorderedAccessView(sr, counter, desc, dest);
     }
     auto* original = resource;
     const D3D12_UNORDERED_ACCESS_VIEW_DESC* rawDesc = desc;
+    const auto* const counterProxy = counter ? ScarlettResource::TryFromResource(counter) : nullptr;
     resource = sr ? sr->EnsureNative() : resource;
     auto* const nativeCounter = counter ? ScarlettResource::Unwrap(counter) : nullptr;
     if ((original && !resource) || (counter && !nativeCounter)) {
         // An explicit null view can only originate from a null resource argument.
         Invalidate(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);
         return E_FAIL;
+    }
+    if ((sr && sr->HasBufferProjection()) || (counterProxy && counterProxy->HasBufferProjection())) {
+        PendingRawMaterializeResult projected{};
+        HRESULT hr = PrepareProjectedUav(sr, resource, counterProxy, nativeCounter, rawDesc, projected);
+        if (hr != S_FALSE) {
+            if (hr == S_OK) hr = WriteDecodedBufferView(projected, dest);
+            if (FAILED(hr)) Invalidate(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);
+            return hr;
+        }
     }
     counter = nativeCounter;
     const D3D12_RESOURCE_DESC resDesc = resource
@@ -471,7 +503,8 @@ HRESULT ScarlettDescriptorBridge::RecordLazyUnorderedAccessView(ScarlettResource
         return E_OUTOFMEMORY;
     }
     if (counter) {
-        if (auto* csr = ScarlettResource::TryFromResource(counter); csr && !csr->IsMaterialized()) {
+        if (auto* csr = ScarlettResource::TryFromResource(counter);
+            csr && (!csr->IsMaterialized() || csr->HasBufferProjection())) {
             lazySlot.counterHandle = csr->GetLazyHandle();
             if (!lazySlot.counterHandle) {
                 return E_OUTOFMEMORY;

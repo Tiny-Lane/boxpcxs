@@ -1962,8 +1962,9 @@ bool ScarlettDescriptorBridge::InternTokenFromPendingResult(const PendingRawMate
                     ID3D12Resource* eagerCounter = res.counter.Get();
                     if (eagerCounter) {
                         if (ComPtr<ScarlettResource> csr = ScarlettResource::AcquireFromResource(eagerCounter)) {
-                            if (!csr->IsMaterialized()) {
+                            if (!csr->IsMaterialized() || csr->HasBufferProjection()) {
                                 counterHandle = csr->GetLazyHandle();
+                                if (!counterHandle) return false;
                                 eagerCounter = nullptr;
                             } else {
                                 eagerCounter = csr->NativeResourceIfMaterialized();
@@ -2211,10 +2212,34 @@ void ScarlettDescriptorBridge::InspectCpuMirrorSrv(const CpuMirrorToken& token,
     if (kind != kCpuMirrorKindSrv && kind != kCpuMirrorKindLazySrv) return;
     desc = record->srv;
     if (kind == kCpuMirrorKindLazySrv && record->lazyHandle) {
-        if (const auto proxy = record->lazyHandle->AcquireStrong()) resource = proxy->NativeResourceIfMaterialized();
+        if (const auto proxy = record->lazyHandle->AcquireStrong()) {
+            auto* const native = proxy->NativeResourceIfMaterialized();
+            PendingRawMaterializeResult projected{};
+            const HRESULT hr = PrepareProjectedSrv(
+                proxy.Get(), native, record->useDefaultDesc ? nullptr : &record->srv, projected);
+            resource = native;
+            if (hr == S_OK) {
+                desc = projected.srvDesc;
+                resource = std::move(projected.resource);
+            } else if (FAILED(hr)) {
+                resource.Reset();
+            }
+        }
     } else {
         resource = record->resource;
     }
+}
+
+HRESULT ScarlettDescriptorBridge::InspectLazyProjectedUav(const MirrorViewRecord& record,
+    const ScarlettResource& proxy, ID3D12Resource* native, PendingRawMaterializeResult& result) const noexcept
+{
+    if (!proxy.HasBufferProjection() && !record.counterLazyHandle && !record.counter) return S_FALSE;
+    auto counterProxy = record.counterLazyHandle ? record.counterLazyHandle->AcquireStrong() :
+        ScarlettResource::AcquireFromResource(record.counter.Get());
+    auto* const nativeCounter = counterProxy ? counterProxy->NativeResourceIfMaterialized() : record.counter.Get();
+    if ((record.counterLazyHandle || record.counter) && !nativeCounter) return E_PENDING;
+    return PrepareProjectedUav(&proxy, native, counterProxy.Get(), nativeCounter,
+        record.useDefaultDesc ? nullptr : &record.uav, result);
 }
 
 auto ScarlettDescriptorBridge::InspectCpuMirrorUav(const CpuMirrorToken& token,
@@ -2241,6 +2266,16 @@ auto ScarlettDescriptorBridge::InspectCpuMirrorUav(const CpuMirrorToken& token,
     if (kind == kCpuMirrorKindLazyUav && record->lazyHandle) {
         const auto proxy = record->lazyHandle->AcquireStrong();
         resource = proxy ? proxy->NativeResourceIfMaterialized() : nullptr;
+        if (resource) {
+            PendingRawMaterializeResult projected{};
+            const HRESULT hr = InspectLazyProjectedUav(*record, *proxy.Get(), resource.Get(), projected);
+            if (hr == S_OK) {
+                desc = projected.uavDesc;
+                resource = std::move(projected.resource);
+            } else if (FAILED(hr)) {
+                resource.Reset();
+            }
+        }
     } else {
         resource = record->resource;
     }
@@ -2279,7 +2314,22 @@ bool ScarlettDescriptorBridge::TryInspectCpuMirrorBufferProjection(const CpuMirr
 {
     const auto record = LookupCpuMirrorViewRecord(token);
     if (!record) return false;
-    const auto range = GetBufferProjectionRange(*record);
+    auto range = GetBufferProjectionRange(*record);
+    if (!range.spanBytes && record->kind == kCpuMirrorKindLazySrv) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
+        ComPtr<ID3D12Resource> resource;
+        (void)InspectCpuMirrorBufferSrvEx(token, desc, resource, nullptr, &range);
+    } else if (!range.spanBytes && record->kind == kCpuMirrorKindLazyUav && record->lazyHandle) {
+        const auto proxy = record->lazyHandle->AcquireStrong();
+        PendingRawMaterializeResult projected{};
+        if (proxy && proxy->HasBufferProjection() &&
+            InspectLazyProjectedUav(*record, *proxy.Get(), proxy->NativeResourceIfMaterialized(), projected) == S_OK) {
+            const auto& buf = projected.uavDesc.Buffer;
+            range = {projected.knownTitleVa, projected.projectionToken,
+                UINT64{buf.NumElements} * BufferViewFirstElementBytes(projected.uavDesc.Format,
+                    buf.StructureByteStride, (buf.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0)};
+        }
+    }
     if (!range.spanBytes) return false;
     outTitleVa = range.titleVa;
     outProjectionToken = range.token;
@@ -2313,7 +2363,28 @@ ScarlettDescriptorBridge::BufferSrvInspectStatus ScarlettDescriptorBridge::Inspe
     if (outProjection && record->projection.token) *outProjection = GetBufferProjectionRange(*record);
     desc = record->srv;
     if (kind == kCpuMirrorKindLazySrv && record->lazyHandle) {
-        if (const auto proxy = record->lazyHandle->AcquireStrong()) resource = proxy->NativeResourceIfMaterialized();
+        if (const auto proxy = record->lazyHandle->AcquireStrong()) {
+            auto* const native = proxy->NativeResourceIfMaterialized();
+            PendingRawMaterializeResult projected{};
+            const HRESULT hr = PrepareProjectedSrv(
+                proxy.Get(), native, record->useDefaultDesc ? nullptr : &record->srv, projected);
+            if (hr == S_OK) {
+                if (projected.uavShadow.sourceNativeResource) {
+                    resource = projected.uavShadow.sourceNativeResource;
+                    desc = BuildRawSrvDescFromUavShadow(projected.uavShadow);
+                } else {
+                    resource = std::move(projected.resource);
+                    desc = projected.srvDesc;
+                }
+                if (outProjection) {
+                    *outProjection = {projected.knownTitleVa, projected.projectionToken, BufferSrvByteLength(desc)};
+                }
+            } else if (hr == S_FALSE) {
+                resource = native;
+            } else {
+                resource.Reset();
+            }
+        }
         return resource ? BufferSrvInspectStatus::ResolvedBuffer : BufferSrvInspectStatus::UnresolvedLazy;
     }
     if (outCacheLifetime && kind == kCpuMirrorKindSrv) *outCacheLifetime = record;

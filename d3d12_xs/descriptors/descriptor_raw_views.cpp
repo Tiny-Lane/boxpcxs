@@ -1,4 +1,5 @@
 #include "../scarlett_descriptor_bridge.h"
+#include "../srv_backing/srv_backing_layout.h"
 
 namespace pc_compat {
 
@@ -401,6 +402,200 @@ bool ScarlettDescriptorBridge::PrepareRawBufferView(ID3D12Resource*& resource,
     resource = shadow.shadowResource.Get();
     desc = &storage;
     return true;
+}
+
+namespace {
+
+struct PointerBufferWindow {
+    UINT64 titleBase = 0ull;
+    UINT64 token = 0ull;
+    UINT64 logicalBytes = 0ull;
+    UINT64 nativeOrigin = 0ull;
+    UINT64 nativeWidth = 0ull;
+};
+
+bool ResolvePointerBufferWindow(const ScarlettResourceAddressRegistry* registry, const ScarlettResource* proxy,
+    ID3D12Resource* native, const D3D12_RESOURCE_DESC& nativeDesc, PointerBufferWindow& out) noexcept
+{
+    if (nativeDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) return false;
+    out.nativeWidth = nativeDesc.Width;
+    if (!proxy || !proxy->HasBufferProjection()) {
+        out.logicalBytes = nativeDesc.Width;
+        return true;
+    }
+
+    const UINT64 token = proxy->BufferProjectionToken();
+    const UINT64 titleVa = proxy->TitleAddress();
+    ScarlettResourceAddressRegistry::SpanMetadata metadata{};
+    // Selecting a record by native identity alone could return a sibling window.
+    if (!registry || !token || !titleVa ||
+        !registry->TryPeekBufferMetadataAtAddress(native, titleVa, metadata, token) ||
+        !metadata.isProjectedBuffer || !metadata.exactBase) return false;
+    out.titleBase = titleVa;
+    out.token = token;
+    out.logicalBytes = metadata.backingBytes;
+    out.nativeOrigin = metadata.nativeBaseOffset;
+    return true;
+}
+
+struct PointerBufferViewRange {
+    UINT64 titleOffset = 0ull;
+    UINT64 nativeFirstElement = 0ull;
+    UINT numElements = 0u;
+    bool raw = false;
+};
+
+HRESULT ResolvePointerBufferViewRange(const PointerBufferWindow& window, DXGI_FORMAT format,
+    UINT64 firstElement, UINT numElements, UINT stride, bool raw, bool stridedTyped,
+    bool hasCounter, PointerBufferViewRange& out) noexcept
+{
+    if (!raw && !stridedTyped && stride && (stride % 4u || stride > D3D12_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES))
+        return E_INVALIDARG;
+    const UINT typedBytes = GetUncompressedDxgiFormatBytes(format);
+    const UINT elementBytes = raw ? 4u : (stride ? stride : typedBytes);
+    // For STRIDED_TYPED the GDKX defines NumElements as a byte offset, not a count.
+    const UINT64 byteOffset = stridedTyped ? numElements : 0u;
+    if (!elementBytes || (stridedTyped && !typedBytes) ||
+        firstElement > (UINT64_MAX - byteOffset) / elementBytes) return E_INVALIDARG;
+    out.titleOffset = firstElement * elementBytes + byteOffset;
+    if (window.titleBase > UINT64_MAX - out.titleOffset) return E_INVALIDARG;
+    srv_backing::BufferProjectionWindow native{};
+    if (!srv_backing::ResolveBufferProjectionWindow(out.titleOffset, window.logicalBytes,
+            window.nativeOrigin, window.nativeWidth, native)) return E_INVALIDARG;
+
+    const bool structured = !raw && !stridedTyped && stride != 0u;
+    const UINT countUnit = stridedTyped ? typedBytes : elementBytes;
+    const bool requiresRaw = stridedTyped
+        ? (elementBytes != typedBytes || native.nativeOffset % typedBytes != 0ull)
+        : (structured && native.nativeOffset % elementBytes != 0ull);
+    UINT64 span = UINT64{numElements} * countUnit;
+    if (stridedTyped) {
+        span = requiresRaw ? native.remainingBytes : (native.remainingBytes / countUnit) * countUnit;
+    }
+    if (!span || span > native.remainingBytes) return E_INVALIDARG;
+
+    out.raw = raw || requiresRaw;
+    const UINT nativeUnit = out.raw ? 4u : countUnit;
+    if ((out.raw && hasCounter) || native.nativeOffset % nativeUnit != 0ull ||
+        span % nativeUnit != 0ull || span / nativeUnit > UINT_MAX) return DXGI_ERROR_UNSUPPORTED;
+    out.nativeFirstElement = native.nativeOffset / nativeUnit;
+    out.numElements = static_cast<UINT>(span / nativeUnit);
+    return S_OK;
+}
+
+} // namespace
+
+HRESULT ScarlettDescriptorBridge::PrepareProjectedSrv(const ScarlettResource* proxy, ID3D12Resource* native,
+    const D3D12_SHADER_RESOURCE_VIEW_DESC* rawDesc, PendingRawMaterializeResult& result) const noexcept
+{
+    if (!proxy || !proxy->HasBufferProjection()) return S_FALSE;
+    D3D12_SHADER_RESOURCE_VIEW_DESC input{};
+    if (!native || !rawDesc || !view_reconcile_detail::ReadDescSafe(rawDesc, input) ||
+        input.ViewDimension != D3D12_SRV_DIMENSION_BUFFER) return E_INVALIDARG;
+    const auto nativeDesc = native->GetDesc();
+    PointerBufferWindow window{};
+    if ((nativeDesc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0 ||
+        !ResolvePointerBufferWindow(resourceRegistry_.get(), proxy, native, nativeDesc, window)) return E_INVALIDARG;
+
+    const bool raw = (input.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0;
+    const bool strided = !raw && (input.Buffer.Flags & view_reconcile_detail::kScarlettBufferFlagStridedTyped) != 0u;
+    const auto titleBuffer = input.Buffer;
+    input.Buffer.Flags = raw ? D3D12_BUFFER_SRV_FLAG_RAW : D3D12_BUFFER_SRV_FLAG_NONE;
+    if (strided) input.Buffer.StructureByteStride = 0u;
+    ScarlettViewReconcileResult diagnostic{};
+    auto& desc = result.srvDesc;
+    // Normalize the format without letting the desktop parent clamp title coordinates.
+    if (!ReconcileDesktopSrvDesc(*device_.Get(), nullptr, &input, desc, DXGI_FORMAT_UNKNOWN, &diagnostic) ||
+        diagnostic.descReadFailed) return E_INVALIDARG;
+    PointerBufferViewRange range{};
+    const UINT stride = raw ? 0u : titleBuffer.StructureByteStride;
+    const HRESULT hr = ResolvePointerBufferViewRange(window, desc.Format, titleBuffer.FirstElement,
+        titleBuffer.NumElements, stride, raw, strided, false, range);
+    if (FAILED(hr)) return hr;
+    if (diagnostic.unsupportedOnDevice && !range.raw) return DXGI_ERROR_UNSUPPORTED;
+    result.encodedStride = EncodeBufferStride(desc.Format, stride, raw);
+    desc.Buffer.FirstElement = range.nativeFirstElement;
+    desc.Buffer.NumElements = range.numElements;
+    if (range.raw) {
+        desc.Format = DXGI_FORMAT_R32_TYPELESS;
+        desc.Buffer.StructureByteStride = 0u;
+        desc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+    }
+    const D3D12_SHADER_RESOURCE_VIEW_DESC* effective = &desc;
+    if (!PrepareRawBufferView(native, effective, desc, result.uavShadow)) return E_OUTOFMEMORY;
+    result.knownTitleVa = window.titleBase + range.titleOffset;
+    result.projectionToken = window.token;
+    if (result.uavShadow.shadowResource) result.uavShadow.projection = {result.knownTitleVa, window.token};
+    result.resource = native;
+    result.resourceIsNativeUnwrapped = true;
+    result.ok = true;
+    return S_OK;
+}
+
+HRESULT ScarlettDescriptorBridge::PrepareProjectedUav(const ScarlettResource* proxy, ID3D12Resource* native,
+    const ScarlettResource* counterProxy, ID3D12Resource* nativeCounter,
+    const D3D12_UNORDERED_ACCESS_VIEW_DESC* rawDesc, PendingRawMaterializeResult& result) const noexcept
+{
+    if ((!proxy || !proxy->HasBufferProjection()) && (!counterProxy || !counterProxy->HasBufferProjection()))
+        return S_FALSE;
+    D3D12_UNORDERED_ACCESS_VIEW_DESC input{};
+    if (!native || !rawDesc || !view_reconcile_detail::ReadDescSafe(rawDesc, input) ||
+        input.ViewDimension != D3D12_UAV_DIMENSION_BUFFER) return E_INVALIDARG;
+    const auto nativeDesc = native->GetDesc();
+    PointerBufferWindow window{};
+    if ((nativeDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0 ||
+        !ResolvePointerBufferWindow(resourceRegistry_.get(), proxy, native, nativeDesc, window)) return E_INVALIDARG;
+
+    const bool raw = (input.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0;
+    const bool strided = !raw && (input.Buffer.Flags & view_reconcile_detail::kScarlettBufferFlagStridedTyped) != 0u;
+    const auto titleBuffer = input.Buffer;
+    input.Buffer.Flags = raw ? D3D12_BUFFER_UAV_FLAG_RAW : D3D12_BUFFER_UAV_FLAG_NONE;
+    if (strided) input.Buffer.StructureByteStride = 0u;
+    ScarlettViewReconcileResult diagnostic{};
+    auto& desc = result.uavDesc;
+    if (!ReconcileDesktopUavDesc(*device_.Get(), nullptr, &input, desc, DXGI_FORMAT_UNKNOWN, &diagnostic, true) ||
+        diagnostic.descReadFailed) return E_INVALIDARG;
+    const UINT stride = raw ? 0u : titleBuffer.StructureByteStride;
+    PointerBufferViewRange range{};
+    const HRESULT hr = ResolvePointerBufferViewRange(window, desc.Format, titleBuffer.FirstElement,
+        titleBuffer.NumElements, stride, raw, strided, nativeCounter != nullptr, range);
+    if (FAILED(hr)) return hr;
+    if (diagnostic.unsupportedOnDevice && !range.raw) return DXGI_ERROR_UNSUPPORTED;
+    result.encodedStride = EncodeBufferStride(desc.Format, stride, raw);
+    desc.Buffer.FirstElement = range.nativeFirstElement;
+    desc.Buffer.NumElements = range.numElements;
+    desc.Buffer.CounterOffsetInBytes = 0ull;
+    if (range.raw) {
+        desc.Format = DXGI_FORMAT_R32_TYPELESS;
+        desc.Buffer.StructureByteStride = 0u;
+        desc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+    }
+    if (nativeCounter) {
+        PointerBufferWindow counterWindow{};
+        srv_backing::BufferProjectionWindow counter{};
+        const D3D12_RESOURCE_DESC counterDesc = nativeCounter->GetDesc();
+        // The counter has its own registration and title origin, even for a zero title offset.
+        if (!desc.Buffer.StructureByteStride || desc.Format != DXGI_FORMAT_UNKNOWN ||
+            (counterDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0 ||
+            !ResolvePointerBufferWindow(resourceRegistry_.get(), counterProxy, nativeCounter, counterDesc, counterWindow) ||
+            !srv_backing::ResolveBufferProjectionWindow(titleBuffer.CounterOffsetInBytes, counterWindow.logicalBytes,
+                counterWindow.nativeOrigin, counterWindow.nativeWidth, counter) ||
+            counter.remainingBytes < sizeof(UINT) ||
+            counter.nativeOffset % D3D12_UAV_COUNTER_PLACEMENT_ALIGNMENT != 0ull) return E_INVALIDARG;
+        desc.Buffer.CounterOffsetInBytes = counter.nativeOffset;
+    } else {
+        const D3D12_UNORDERED_ACCESS_VIEW_DESC* effective = &desc;
+        if (!PrepareRawBufferView(native, effective, desc, result.uavShadow)) return E_OUTOFMEMORY;
+    }
+    result.knownTitleVa = window.token ? window.titleBase + range.titleOffset : 0ull;
+    result.projectionToken = window.token;
+    if (result.uavShadow.shadowResource) result.uavShadow.projection = {result.knownTitleVa, window.token};
+    result.resource = native;
+    result.counter = nativeCounter;
+    result.isUav = true;
+    result.resourceIsNativeUnwrapped = true;
+    result.ok = true;
+    return S_OK;
 }
 
 } // namespace pc_compat

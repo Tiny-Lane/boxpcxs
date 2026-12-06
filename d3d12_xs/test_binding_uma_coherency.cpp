@@ -11357,9 +11357,12 @@ static int TestPhase26MultiWriterAliases()
     return 0;
 }
 
-static int TestProjectedBufferViewPublication()
+static int TestProjectedBufferViewPublication(bool pointerViews = false)
 {
     using Bridge = pc_compat::ScarlettDescriptorBridge;
+    using pc_compat::ScarlettResource;
+    using pc_compat::ScarlettResourceLazySpec;
+    using pc_compat::ScarlettResourceMaterialization;
     using pc_compat::d3d12_internal::ScarlettDevice;
     using pc_compat::translated_detail::CreateDefaultBuffer;
     using pc_compat::translated_detail::MakeTransitionBarrier;
@@ -11390,11 +11393,48 @@ static int TestProjectedBufferViewPublication()
     const UINT64 dstTitle = srcTitle + 256u;
     const UINT64 srcAliasTitle = srcTitle + 512u;
     const UINT64 shortTitle = srcTitle + 768u;
-    auto src = writer.resourceRegistry->RegisterProjectedBuffer(srcTitle, kLogicalBytes, backing.Get(), 32u);
-    auto dst = writer.resourceRegistry->RegisterProjectedBuffer(dstTitle, kLogicalBytes, backing.Get(), 64u);
-    auto srcAlias = writer.resourceRegistry->RegisterProjectedBuffer(srcAliasTitle, kLogicalBytes, backing.Get(), 32u);
-    auto shortView = writer.resourceRegistry->RegisterProjectedBuffer(shortTitle, 8u, backing.Get(), 0u);
-    if (!src.Valid() || !dst.Valid() || !srcAlias.Valid() || !shortView.Valid()) return 2;
+    using Registration = pc_compat::ScarlettResourceAddressRegistry::Registration;
+    Registration src, dst, srcAlias, shortView;
+    ComPtr<ID3D12Resource> srcPointer, dstPointer, aliasPointer, shortPointer, counterPointer, counterBacking;
+    const auto wrap = [&](ID3D12Resource* native, UINT64 title, UINT64 width, UINT64 origin,
+                          ComPtr<ID3D12Resource>& out) {
+        auto logicalDesc = native->GetDesc();
+        logicalDesc.Width = width;
+        return SUCCEEDED(ScarlettResource::Wrap(native, title, width, true, IID_PPV_ARGS(&out),
+            writer.resourceRegistry, &logicalDesc, {}, origin));
+    };
+    struct LazyWindow { ID3D12Resource* native; UINT64 origin; };
+    LazyWindow deferredDst{backing.Get(), 64u}, deferredAlias{backing.Get(), 32u};
+    const auto makeLazy = [&](UINT64 title, LazyWindow& window, ComPtr<ID3D12Resource>& out) {
+        ScarlettResourceLazySpec spec{};
+        spec.desktopDevice = device.Get();
+        spec.nativeDesc = backing->GetDesc();
+        spec.nativeDesc.Width = kLogicalBytes;
+        spec.plannedHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        spec.mayMaterializeProjectedBuffer = true;
+        spec.ctx = &window;
+        spec.fn = [](void* ctx, ScarlettResource&, ScarlettResourceMaterialization& materialized) noexcept {
+            const auto& window = *static_cast<const LazyWindow*>(ctx);
+            materialized.native = window.native;
+            materialized.nativeBufferOrigin = window.origin;
+            return S_OK;
+        };
+        return SUCCEEDED(ScarlettResource::CreateLazy(spec, title, kLogicalBytes, true, IID_PPV_ARGS(&out),
+            writer.resourceRegistry, &spec.nativeDesc));
+    };
+    if (pointerViews) {
+        if (FAILED(CreateDefaultBuffer(device.Get(), 8192u, true, counterBacking)) ||
+            !wrap(backing.Get(), srcTitle, kLogicalBytes, 32u, srcPointer) ||
+            !wrap(backing.Get(), shortTitle, 8u, 0u, shortPointer) ||
+            !wrap(counterBacking.Get(), shortTitle + 256u, sizeof(UINT), 4096u, counterPointer) ||
+            !makeLazy(dstTitle, deferredDst, dstPointer) || !makeLazy(srcAliasTitle, deferredAlias, aliasPointer)) return 2;
+    } else {
+        src = writer.resourceRegistry->RegisterProjectedBuffer(srcTitle, kLogicalBytes, backing.Get(), 32u);
+        dst = writer.resourceRegistry->RegisterProjectedBuffer(dstTitle, kLogicalBytes, backing.Get(), 64u);
+        srcAlias = writer.resourceRegistry->RegisterProjectedBuffer(srcAliasTitle, kLogicalBytes, backing.Get(), 32u);
+        shortView = writer.resourceRegistry->RegisterProjectedBuffer(shortTitle, 8u, backing.Get(), 0u);
+        if (!src.Valid() || !dst.Valid() || !srcAlias.Valid() || !shortView.Valid()) return 2;
+    }
 
     auto& bridge = *writer.descriptors;
     const UINT increment = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -11441,39 +11481,89 @@ static int TestProjectedBufferViewPublication()
     srv.Format = DXGI_FORMAT_R32_UINT;
     srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
     srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    srv.Buffer = {1u, 2u, 0u, D3D12_BUFFER_SRV_FLAG_NONE};
-    writeView(srv, 0u, srcTitle + 4u, kLogicalBytes);
-    srv.Format = DXGI_FORMAT_R32_TYPELESS;
-    srv.Buffer = {0u, 4u, 0u, D3D12_BUFFER_SRV_FLAG_RAW};
-    writeView(srv, 1u, srcTitle, kLogicalBytes);
-    writeView(srv, 2u, srcAliasTitle, kLogicalBytes);
-    D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
-    uav.Format = DXGI_FORMAT_R32_UINT;
-    uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-    uav.Buffer = {2u, 2u, 0u, 0ull, D3D12_BUFFER_UAV_FLAG_NONE};
-    writeView(uav, 3u, dstTitle, kLogicalBytes);
-    uav.Format = DXGI_FORMAT_R32_TYPELESS;
-    uav.Buffer = {0u, 4u, 0u, 0ull, D3D12_BUFFER_UAV_FLAG_RAW};
-    writeView(uav, 4u, dstTitle, kLogicalBytes);
-    uav.Buffer.NumElements = 3u;
-    writeView(uav, 5u, shortTitle, 8u);
-    uav.Format = DXGI_FORMAT_UNKNOWN;
-    uav.Buffer = {0u, 1u, 4u, D3D12_UAV_COUNTER_PLACEMENT_ALIGNMENT, D3D12_BUFFER_UAV_FLAG_NONE};
-    writeView(uav, 6u, dstTitle, kLogicalBytes);
-    uav.Format = DXGI_FORMAT_R32_TYPELESS;
-    uav.Buffer = {0u, 1u, 0u, 0ull, D3D12_BUFFER_UAV_FLAG_RAW};
-    writeView(uav, 7u, dstTitle + 4u, kLogicalBytes);
-
-    for (UINT slot = 0u; slot <= 7u; ++slot) {
-        if (!Bridge::IsPendingRawToken(tokens[kTableSlot + slot])) return 1;
-    }
-    for (UINT slot = 5u; slot <= 6u; ++slot) {
-        D3D12_UNORDERED_ACCESS_VIEW_DESC invalid{};
-        ComPtr<ID3D12Resource> invalidResource;
-        if (bridge.InspectCpuMirrorUav(tokens[kTableSlot + slot], invalid, invalidResource) !=
-                Bridge::UavMirrorInspection::Unresolved) {
-            std::puts("FAIL: PROJECTED-VIEW accepted a logical overrun or an encoded counter");
+    const auto cpuSlot = [&](UINT slot) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        return {static_cast<SIZE_T>(tableTitle + UINT64{slot} * increment)};
+    };
+    if (pointerViews) {
+        srv.Buffer = {2u, 2u, 0u, D3D12_BUFFER_SRV_FLAG_NONE};
+        if (FAILED(bridge.CreateShaderResourceView(srcPointer.Get(), &srv, cpuSlot(0u), true))) return 1;
+        srv.Format = DXGI_FORMAT_R32_TYPELESS;
+        srv.Buffer = {0u, 4u, 0u, D3D12_BUFFER_SRV_FLAG_RAW};
+        if (FAILED(bridge.CreateShaderResourceView(srcPointer.Get(), &srv, cpuSlot(1u)))) return 1;
+        // The native origin is not divisible by the 12-byte stride. This
+        // structured view must bind the same first byte through a raw view.
+        srv.Format = DXGI_FORMAT_UNKNOWN;
+        srv.Buffer = {0u, 1u, 12u, D3D12_BUFFER_SRV_FLAG_NONE};
+        if (FAILED(bridge.CreateShaderResourceView(aliasPointer.Get(), &srv, cpuSlot(2u)))) return 1;
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+        uav.Format = DXGI_FORMAT_R32_UINT;
+        uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        uav.Buffer = {2u, 2u, 0u, 0ull, D3D12_BUFFER_UAV_FLAG_NONE};
+        if (FAILED(bridge.CreateUnorderedAccessView(dstPointer.Get(), nullptr, &uav, cpuSlot(3u)))) return 1;
+        uav.Format = DXGI_FORMAT_R32_TYPELESS;
+        uav.Buffer = {0u, 4u, 0u, 0ull, D3D12_BUFFER_UAV_FLAG_RAW};
+        if (FAILED(bridge.CreateUnorderedAccessView(dstPointer.Get(), nullptr, &uav, cpuSlot(4u)))) return 1;
+        uav.Buffer.NumElements = 2u;
+        if (FAILED(bridge.CreateUnorderedAccessView(shortPointer.Get(), nullptr, &uav, cpuSlot(5u)))) return 1;
+        uav.Buffer.NumElements = 3u;
+        if (bridge.CreateUnorderedAccessView(shortPointer.Get(), nullptr, &uav, cpuSlot(5u)) != E_INVALIDARG) {
+            std::puts("FAIL: pointer UAV exposed bytes beyond the title buffer");
             return 1;
+        }
+        uav.Format = DXGI_FORMAT_UNKNOWN;
+        uav.Buffer = {0u, 1u, 4u, 0ull, D3D12_BUFFER_UAV_FLAG_NONE};
+        if (FAILED(bridge.CreateUnorderedAccessView(dstPointer.Get(), counterPointer.Get(), &uav, cpuSlot(6u)))) return 1;
+        const auto counterToken = tokens[kTableSlot + 6u];
+        if (dstPointer->GetDesc().Width != kLogicalBytes ||
+            !ScarlettResource::Unwrap(dstPointer.Get()) || !ScarlettResource::Unwrap(aliasPointer.Get())) return 1;
+        D3D12_UNORDERED_ACCESS_VIEW_DESC actual{};
+        ComPtr<ID3D12Resource> resource;
+        bool hasCounter = false;
+        if (bridge.InspectCpuMirrorUav(counterToken, actual, resource, &hasCounter) !=
+                Bridge::UavMirrorInspection::Resource || !hasCounter || resource.Get() != backing.Get() ||
+            actual.Buffer.FirstElement != 16ull || actual.Buffer.CounterOffsetInBytes != 4096ull ||
+            actual.Buffer.StructureByteStride != 4u) {
+            std::puts("FAIL: pointer UAV counter lost its independent projection");
+            return 1;
+        }
+        uav.Format = DXGI_FORMAT_R32_TYPELESS;
+        uav.Buffer = {1u, 1u, 0u, 0ull, D3D12_BUFFER_UAV_FLAG_RAW};
+        if (FAILED(bridge.CreateUnorderedAccessView(dstPointer.Get(), nullptr, &uav, cpuSlot(7u)))) return 1;
+    } else {
+        srv.Buffer = {1u, 2u, 0u, D3D12_BUFFER_SRV_FLAG_NONE};
+        writeView(srv, 0u, srcTitle + 4u, kLogicalBytes);
+        srv.Format = DXGI_FORMAT_R32_TYPELESS;
+        srv.Buffer = {0u, 4u, 0u, D3D12_BUFFER_SRV_FLAG_RAW};
+        writeView(srv, 1u, srcTitle, kLogicalBytes);
+        writeView(srv, 2u, srcAliasTitle, kLogicalBytes);
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+        uav.Format = DXGI_FORMAT_R32_UINT;
+        uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        uav.Buffer = {2u, 2u, 0u, 0ull, D3D12_BUFFER_UAV_FLAG_NONE};
+        writeView(uav, 3u, dstTitle, kLogicalBytes);
+        uav.Format = DXGI_FORMAT_R32_TYPELESS;
+        uav.Buffer = {0u, 4u, 0u, 0ull, D3D12_BUFFER_UAV_FLAG_RAW};
+        writeView(uav, 4u, dstTitle, kLogicalBytes);
+        uav.Buffer.NumElements = 3u;
+        writeView(uav, 5u, shortTitle, 8u);
+        uav.Format = DXGI_FORMAT_UNKNOWN;
+        uav.Buffer = {0u, 1u, 4u, D3D12_UAV_COUNTER_PLACEMENT_ALIGNMENT, D3D12_BUFFER_UAV_FLAG_NONE};
+        writeView(uav, 6u, dstTitle, kLogicalBytes);
+        uav.Format = DXGI_FORMAT_R32_TYPELESS;
+        uav.Buffer = {0u, 1u, 0u, 0ull, D3D12_BUFFER_UAV_FLAG_RAW};
+        writeView(uav, 7u, dstTitle + 4u, kLogicalBytes);
+
+        for (UINT slot = 0u; slot <= 7u; ++slot) {
+            if (!Bridge::IsPendingRawToken(tokens[kTableSlot + slot])) return 1;
+        }
+        for (UINT slot = 5u; slot <= 6u; ++slot) {
+            D3D12_UNORDERED_ACCESS_VIEW_DESC invalid{};
+            ComPtr<ID3D12Resource> invalidResource;
+            if (bridge.InspectCpuMirrorUav(tokens[kTableSlot + slot], invalid, invalidResource) !=
+                    Bridge::UavMirrorInspection::Unresolved) {
+                std::puts("FAIL: PROJECTED-VIEW accepted a logical overrun or an encoded counter");
+                return 1;
+            }
         }
     }
     D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
@@ -11487,12 +11577,15 @@ static int TestProjectedBufferViewPublication()
 
     // The same physical source range can appear under two distinct title addresses.
     const std::array<uint64_t, kViewCount> expectedVa{srcTitle + 8u, srcTitle, srcAliasTitle, dstTitle + 8u, dstTitle};
-    const std::array<UINT64, kViewCount> expectedToken{src.Token(), src.Token(), srcAlias.Token(), dst.Token(), dst.Token()};
-    const std::array<UINT64, kViewCount> expectedSpan{8ull, kLogicalBytes, kLogicalBytes, 8ull, kLogicalBytes};
+    const UINT64 srcToken = pointerViews ? ScarlettResource::TryFromResource(srcPointer.Get())->BufferProjectionToken() : src.Token();
+    const UINT64 dstToken = pointerViews ? ScarlettResource::TryFromResource(dstPointer.Get())->BufferProjectionToken() : dst.Token();
+    const UINT64 aliasToken = pointerViews ? ScarlettResource::TryFromResource(aliasPointer.Get())->BufferProjectionToken() : srcAlias.Token();
+    const std::array<UINT64, kViewCount> expectedToken{srcToken, srcToken, aliasToken, dstToken, dstToken};
+    const std::array<UINT64, kViewCount> expectedSpan{8ull, kLogicalBytes, pointerViews ? 12u : kLogicalBytes, 8ull, kLogicalBytes};
     for (UINT slot = 0u; slot < kViewCount; ++slot) {
-        Bridge::CpuMirrorToken realToken{};
+        Bridge::CpuMirrorToken realToken = tokens[kTableSlot + slot];
         UINT64 titleVa = 0ull, projectionToken = 0ull, spanBytes = 0ull;
-        if (!bridge.ResolvePendingRawTokenForExternal(tokens[kTableSlot + slot], realToken) ||
+        if ((!pointerViews && !bridge.ResolvePendingRawTokenForExternal(tokens[kTableSlot + slot], realToken)) ||
             !bridge.TryInspectCpuMirrorBufferProjection(realToken, titleVa, projectionToken, spanBytes) ||
             titleVa != expectedVa[slot] || projectionToken != expectedToken[slot] || spanBytes != expectedSpan[slot]) {
             std::puts("FAIL: PROJECTED-VIEW mirrored view lost logical address or size");
@@ -11513,7 +11606,7 @@ static int TestProjectedBufferViewPublication()
     const auto& shadow = shadowLease->UavShadows().front();
     if (shadow.readOnly || shadow.sourceNativeResource.Get() != backing.Get() ||
         shadow.srcByteOffset != 68ull || shadow.copyByteSize != 4ull ||
-        shadow.projection.titleVa != dstTitle + 4u || shadow.projection.token != dst.Token()) {
+        shadow.projection.titleVa != dstTitle + 4u || shadow.projection.token != dstToken) {
         std::puts("FAIL: PROJECTED-VIEW unaligned UAV shadow covers the wrong bytes");
         return 1;
     }
@@ -11637,7 +11730,8 @@ static int TestProjectedBufferViewPublication()
             backingMatch, samplesMatch, addressesMatch);
         return 1;
     }
-    std::puts("PASS: projected typed/RAW title views preserve native byte ranges and distinct title addresses");
+    std::printf("PASS: projected %s views preserve native byte ranges and distinct title addresses\n",
+        pointerViews ? "resource pointer" : "address descriptor");
     return 0;
 }
 
@@ -12189,6 +12283,8 @@ int main(int argc, char** argv)
         return TestMirroredEagerStridePublication();
     if (argc == 2 && std::strcmp(argv[1], "--projected-buffer-view") == 0)
         return TestProjectedBufferViewPublication();
+    if (argc == 2 && std::strcmp(argv[1], "--projected-pointer-view") == 0)
+        return TestProjectedBufferViewPublication(true);
     if (argc == 2 && std::strcmp(argv[1], "--quad-sample-mask") == 0) return TestUniformQuadSampleMask();
     if (argc == 2 && std::strcmp(argv[1], "--mirror-write-watch") == 0)
         return TestMirroredHeapWriteWatchRecovery();
@@ -12268,6 +12364,7 @@ int main(int argc, char** argv)
     if (const int rawUavTail = TestMirroredRawUavTailAliasing(); rawUavTail != 0) return rawUavTail;
     if (const int eagerStride = TestMirroredEagerStridePublication(); eagerStride != 0) return eagerStride;
     if (const int projectedView = TestProjectedBufferViewPublication(); projectedView != 0) return projectedView;
+    if (const int projectedPointer = TestProjectedBufferViewPublication(true); projectedPointer != 0) return projectedPointer;
     std::puts("PASS: binding/UMA coherency, span coalescing, graphics scans, and post-dispatch UAV barriers");
     return 0;
 }
