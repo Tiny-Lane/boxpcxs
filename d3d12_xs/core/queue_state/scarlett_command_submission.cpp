@@ -358,6 +358,7 @@ HRESULT ScarlettCommandSubmission::ExecuteWithCompletion(UINT count, ID3D12Comma
 
     const uint64_t lockStart = timings ? QueryTicks() : 0ull;
     auto lock = LockQueue();
+    WaitForEnqueueTurn(lock);
     if (timings) {
         const uint64_t lockEnd = QueryTicks();
         if (lockEnd >= lockStart) {
@@ -437,6 +438,7 @@ HRESULT ScarlettCommandSubmission::ExecuteWithCompletion(UINT count, ID3D12Comma
                 return hr;
             }
             lock.lock();
+            WaitForEnqueueTurn(lock);
             hr = ActiveStatus();
             if (FAILED(hr)) {
                 return hr;
@@ -454,14 +456,17 @@ HRESULT ScarlettCommandSubmission::ExecuteWithCompletion(UINT count, ID3D12Comma
         }
     }
 
+    if (admission.capture && !admission.release) return E_INVALIDARG;
+    bool admissionHeld = false;
     const auto releaseAdmission = [&]() noexcept {
-        if (!admission.release) return;
+        if (!admissionHeld) return;
         admission.release(admission.context);
-        admission.release = nullptr;
+        admissionHeld = false;
     };
     InlineRetirement admissionGuard{releaseAdmission};
-    if (admission.capture) {
-        if (!admission.release) return E_INVALIDARG;
+    const auto captureAdmission = [&]() noexcept -> HRESULT {
+        if (!admission.capture) return S_OK;
+        admissionHeld = true;
         const HRESULT captureHr = admission.capture(admission.context, batch.objects, batch.physicalLayouts);
         if (FAILED(captureHr)) return captureHr;
         try {
@@ -476,43 +481,26 @@ HRESULT ScarlettCommandSubmission::ExecuteWithCompletion(UINT count, ID3D12Comma
         } catch (const std::length_error&) {
             return E_OUTOFMEMORY;
         }
-    }
-
-    // Collection has already sampled the native fence. An empty pending
-    // queue means the tracked native work drained before this enqueue.
-    const bool drainedBeforeSubmit = timings && lastSignaledValue_ != 0 &&
-        (!pending_ || pending_->empty());
+        return S_OK;
+    };
+    bool ownsEnqueueTurn = false;
+    const auto releaseEnqueueTurn = [&]() noexcept {
+        if (!ownsEnqueueTurn) return;
+        ownsEnqueueTurn = false;
+        enqueueTurnReserved_ = false;
+        enqueueTurnCv_.notify_all();
+    };
+    InlineRetirement enqueueTurnGuard{releaseEnqueueTurn};
     batch.onGpuComplete = std::move(completion.onGpuComplete);
     batch.publication = std::move(completion.publication);
-    const std::size_t addedKeepAlive = batch.KeepAliveCount();
     const std::size_t addedDeferredWrites = batch.deferredWrites.size();
+    const std::size_t recordedObjects = batch.objects.size();
+    const std::size_t recordedLayouts = layoutHandles.size();
     constexpr UINT kInlineInFlightCache = 16u;
     std::array<UINT64*, kInlineInFlightCache> inFlightSlots{};
     const bool useInlineSlots = (count <= kInlineInFlightCache);
-    try {
-        for (UINT i = 0; i < count; ++i) {
-            auto [it, inserted] = inFlightLists_.try_emplace(lists[i], 0);
-            (void)inserted;
-            if (useInlineSlots) {
-                inFlightSlots[i] = &it->second;
-            }
-        }
-        Pending().push_back(std::move(batch));
-    } catch (const std::bad_alloc&) {
-        completion.onGpuComplete = std::move(batch.onGpuComplete);
-        completion.publication = std::move(batch.publication);
-        EraseUnsubmittedLists(count, lists);
-        return E_OUTOFMEMORY;
-    } catch (const std::length_error&) {
-        completion.onGpuComplete = std::move(batch.onGpuComplete);
-        completion.publication = std::move(batch.publication);
-        EraseUnsubmittedLists(count, lists);
-        return E_OUTOFMEMORY;
-    }
-    pendingKeepAliveObjects_ += addedKeepAlive;
-    AddPendingDeferredWrites(addedDeferredWrites);
-    const UINT64 nextFenceValue = lastAttemptedValue_ + 1;
-
+    UINT64 nextFenceValue = 0ull;
+    bool drainedBeforeSubmit = false;
     const uint64_t execStart = timings ? QueryTicks() : 0ull;
     // Diagnostic markers have their own fence and never participate in
     // resource retirement, title signals or the global write ordering.
@@ -573,22 +561,80 @@ HRESULT ScarlettCommandSubmission::ExecuteWithCompletion(UINT count, ID3D12Comma
         }
         return S_OK;
     };
-    const HRESULT enqueueHr = layoutHandles.empty() ? enqueueNative() :
-        mapped_identity::WithPhysicalLayoutLeases(layoutHandles, [](void* context) noexcept -> HRESULT {
-            return (*static_cast<decltype(enqueueNative)*>(context))();
-        }, &enqueueNative);
-    releaseAdmission();
-    if (FAILED(enqueueHr)) {
-        // Restore ownership to the caller on rejection before any native list
-        // has executed. Release batch references outside the queue lock.
-        batch = std::move(Pending().back());
-        Pending().pop_back();
+    auto admitAndEnqueue = [&]() noexcept -> HRESULT {
+        const HRESULT captureHr = captureAdmission();
+        if (FAILED(captureHr)) return captureHr;
+        // Collection sampled the native fence before this attempt.
+        drainedBeforeSubmit = timings && lastSignaledValue_ != 0 && (!pending_ || pending_->empty());
+        const size_t addedKeepAlive = batch.KeepAliveCount();
+        try {
+            for (UINT i = 0; i < count; ++i) {
+                auto [it, inserted] = inFlightLists_.try_emplace(lists[i], 0);
+                (void)inserted;
+                if (useInlineSlots) inFlightSlots[i] = &it->second;
+            }
+            Pending().push_back(std::move(batch));
+        } catch (const std::bad_alloc&) {
+            EraseUnsubmittedLists(count, lists);
+            return E_OUTOFMEMORY;
+        } catch (const std::length_error&) {
+            EraseUnsubmittedLists(count, lists);
+            return E_OUTOFMEMORY;
+        }
+        pendingKeepAliveObjects_ += addedKeepAlive;
+        AddPendingDeferredWrites(addedDeferredWrites);
+        nextFenceValue = lastAttemptedValue_ + 1ull;
+        const HRESULT enqueueHr = layoutHandles.empty() ? enqueueNative() :
+            mapped_identity::WithPhysicalLayoutLeases(layoutHandles, [](void* context) noexcept -> HRESULT {
+                return (*static_cast<decltype(enqueueNative)*>(context))();
+            }, &enqueueNative);
+        if (FAILED(enqueueHr)) {
+            // The admission gate has not issued any native work. Put the
+            // prepared batch back in local ownership before releasing mutex_.
+            batch = std::move(Pending().back());
+            Pending().pop_back();
+            pendingKeepAliveObjects_ -= addedKeepAlive;
+            SubPendingDeferredWrites(addedDeferredWrites);
+            EraseUnsubmittedLists(count, lists);
+        }
+        return enqueueHr;
+    };
+
+    ULONGLONG retryDeadline = 0ull;
+    for (;;) {
+        hr = admitAndEnqueue();
+        releaseAdmission();
+        if (hr != HRESULT_FROM_WIN32(ERROR_BUSY)) break;
+        const ULONGLONG now = GetTickCount64();
+        if (!ownsEnqueueTurn) {
+            ownsEnqueueTurn = true;
+            enqueueTurnReserved_ = true;
+            retryDeadline = now + 5000ull;
+        } else if (now >= retryDeadline) {
+            hr = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+            break;
+        }
+        GetScarlettSubmissionWaitProfile().layoutAdmissionRetries.fetch_add(1ull, std::memory_order_release);
+        // Keep the prepared GPU prologue, output snapshot, completion and list
+        // order. Only the live descriptor snapshot is recaptured on retry.
+        lock.unlock();
+        batch.objects.resize(recordedObjects);
+        batch.physicalLayouts.resize(recordedLayouts);
+        layoutHandles.resize(recordedLayouts);
+        Sleep(1u);
+        lock.lock();
+        hr = ActiveStatus();
+        if (SUCCEEDED(hr)) hr = CollectLocked(inlineFallback, /*checkDeviceRemoved=*/false, timings);
+        if (FAILED(hr)) break;
+        if (lastAttemptedValue_ == kMaxFenceValue) {
+            hr = E_BOUNDS;
+            break;
+        }
+    }
+    if (FAILED(hr)) {
         completion.onGpuComplete = std::move(batch.onGpuComplete);
         completion.publication = std::move(batch.publication);
-        pendingKeepAliveObjects_ -= addedKeepAlive;
-        SubPendingDeferredWrites(addedDeferredWrites);
-        EraseUnsubmittedLists(count, lists);
-        return enqueueHr;
+        return hr;
     }
     if (useInlineSlots) {
         for (UINT i = 0; i < count; ++i) {
@@ -632,6 +678,7 @@ HRESULT ScarlettCommandSubmission::ExecuteWithCompletion(UINT count, ID3D12Comma
     }
     const bool needWakeWatcher = SyncFenceWatcherLocked(!hasCompletionWork);
     const UINT64 marker = lastAttemptedValue_;
+    releaseEnqueueTurn();
     lock.unlock();
     if (needWakeWatcher) {
         WakeFenceWatcher();
@@ -1037,6 +1084,7 @@ HRESULT ScarlettCommandSubmission::EnqueueExternalFence(ID3D12Fence* fence, UINT
     std::vector<Batch> inlineFallback;
     InlineRetirement fallbackGuard{[&]() noexcept { ExecuteAndReleaseBatches(inlineFallback); }};
     auto lock = LockQueue();
+    WaitForEnqueueTurn(lock);
     HRESULT hr = ActiveStatus();
     if (SUCCEEDED(hr)) {
         hr = EnsureFence();
@@ -1318,6 +1366,11 @@ std::unique_lock<std::mutex> ScarlettCommandSubmission::LockQueue()
                                               profile.maxQueueWaitTicks, QueryTicks() - start);
     }
     return lock;
+}
+
+void ScarlettCommandSubmission::WaitForEnqueueTurn(std::unique_lock<std::mutex>& lock)
+{
+    enqueueTurnCv_.wait(lock, [this]() noexcept { return !enqueueTurnReserved_; });
 }
 
 bool ScarlettCommandSubmission::IsProcessShuttingDown() noexcept

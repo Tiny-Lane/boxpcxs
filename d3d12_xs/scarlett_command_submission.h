@@ -176,6 +176,7 @@ struct ScarlettSubmissionWaitProfile {
     std::atomic<UINT64> asyncCallbacksExecuted{0};
     std::atomic<UINT64> proactiveRetireWakeups{0};
     std::atomic<UINT64> coalescedExternalFenceSignals{0};
+    std::atomic<UINT64> layoutAdmissionRetries{0};
     std::atomic<UINT64> workerRetiredBatches{0};
     std::atomic<UINT64> workerRetiredObjects{0};
     std::atomic<UINT64> workerCompletionTicks{0};
@@ -322,7 +323,8 @@ public:
     template <typename Operation>
     HRESULT WithActiveQueue(Operation&& operation)
     {
-        const auto lock = LockQueue();
+        auto lock = LockQueue();
+        WaitForEnqueueTurn(lock);
         const HRESULT hr = ActiveStatus();
         return FAILED(hr) ? hr : std::forward<Operation>(operation)(queue_.Get());
     }
@@ -384,6 +386,7 @@ private:
     static HRESULT WaitForGpuMarker(ID3D12Fence* fence, UINT64 completionValue,
                                     UINT64* waitTicks = nullptr, DWORD timeout = INFINITE);
     std::unique_lock<std::mutex> LockQueue();
+    void WaitForEnqueueTurn(std::unique_lock<std::mutex>& lock);
     static bool IsProcessShuttingDown() noexcept;
     static LiveRegistry& GetLiveRegistry() noexcept;
     static std::atomic<UINT64>& GlobalPendingDeferredWrites() noexcept;
@@ -442,6 +445,10 @@ private:
     std::deque<Batch>& Pending();
 
     std::mutex mutex_;
+    std::condition_variable enqueueTurnCv_;
+    // The prepared batch retains its native order position while it waits for
+    // admission. Existing fence waits and retirement can still take mutex_.
+    bool enqueueTurnReserved_ = false;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue_;
     const bool decayBetweenLists_;
     mutable std::atomic<UINT64> timestampFrequencyHz_{0};

@@ -2,6 +2,7 @@
 #include "core/queue_state/queue_state_internal.h"
 #include "memory/scarlett_texture_readback.h"
 #include "memory/scarlett_writable_buffer_publication.h"
+#include "../common/scarlett_page_mapping_abi.h"
 
 #include <array>
 #include <atomic>
@@ -14,6 +15,7 @@
 #include <exception>
 #include <memory>
 #include <span>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -134,6 +136,16 @@ public:
     {
         auto* const address = Data(window) + offset * kPage;
         return map_(address, 1u, pages_.data() + physical) == address;
+    }
+
+    bool ReportUnchangedMapping(size_t index, page_mapping::ChangedRangeFn report, void* context) const noexcept
+    {
+        using namespace page_mapping;
+        const auto update = std::bit_cast<UpdateGpuPageMappingsFn>(
+            GetProcAddress(module_, "XMemCompatUpdateGpuPageMappingsV2"));
+        const ScarlettVmMappingOp operation{kIncrementing, 0u, 1u};
+        const ScarlettVmRange range{Va(index), 1u, 0u, &operation};
+        return update && update(1u, &range, Va(index), 1u, 0u, nullptr, nullptr, report, context);
     }
 
     std::byte* Data(size_t index) const noexcept { return static_cast<std::byte*>(windows_[index]); }
@@ -542,6 +554,100 @@ bool RunQueueDependencyOracle(FamilyFixture& fixture)
     return true;
 }
 
+bool RunBusyAdmissionOracle(FamilyFixture& fixture, Queue& consumer)
+{
+    constexpr UINT64 offset = kSharedWordOffset - 4ull;
+    constexpr UINT64 bytes = 24ull;
+    ComPtr<ID3D12Resource> readback;
+    ComPtr<ID3D12Fence> followingFence, publicationFence;
+    CHECK(SUCCEEDED(CreateBuffer(fixture.device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
+              BufferDesc(bytes), readback)) &&
+          SUCCEEDED(fixture.device.CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&followingFence))) &&
+          SUCCEEDED(fixture.device.CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&publicationFence))));
+    Recording recording;
+    CHECK(recording.Open(fixture, D3D12_COMMAND_LIST_TYPE_COPY));
+    recording.Copy(readback.Get(), 0ull, fixture.views[kLeft].Get(), offset, bytes);
+    CHECK(recording.Close());
+    const std::array layouts{GetWritableBufferBackingLayout(*fixture.Parent())};
+    CHECK(layouts.front());
+
+    using Event = std::unique_ptr<void, decltype(&CloseHandle)>;
+    const auto makeEvent = [] { return Event(CreateEventW(nullptr, TRUE, FALSE, nullptr), CloseHandle); };
+    const Event entered = makeEvent(), resume = makeEvent(), followingStarted = makeEvent(),
+        followingReturned = makeEvent(), observeReturned = makeEvent(), gpuDone = makeEvent();
+    CHECK(entered && resume && followingStarted && followingReturned && observeReturned && gpuDone);
+    const auto publicationStatus = std::make_shared<std::atomic<HRESULT>>(S_OK);
+    const auto completionRuns = std::make_shared<std::atomic<UINT>>(0u);
+    DeferredCompletionOptions completion{};
+    completion.waitForCpuVisibility = true;
+    completion.publication = {publicationFence, 1ull, publicationStatus};
+    completion.onGpuComplete = CompletionCallback::Create([completionRuns](HRESULT status) noexcept {
+        completionRuns->fetch_add(1u, std::memory_order_relaxed);
+        return status;
+    });
+    struct MappingPause {
+        HANDLE entered;
+        HANDLE resume;
+        DWORD waitResult = WAIT_FAILED;
+        static void Report(void* context, UINT64, UINT64, bool) noexcept
+        {
+            auto& self = *static_cast<MappingPause*>(context);
+            SetEvent(self.entered);
+            self.waitResult = WaitForSingleObject(self.resume, 3000u);
+        }
+    } pause{entered.get(), resume.get()};
+    bool mappingOk = false;
+    std::jthread mapping([&] {
+        // Pause inside a real XMem batch on an unrelated page. The captured
+        // family remains valid once that batch has published its generation.
+        mappingOk = fixture.physical.ReportUnchangedMapping(kSink, &MappingPause::Report, &pause);
+    });
+    CHECK(WaitForSingleObject(entered.get(), 1000u) == WAIT_OBJECT_0);
+
+    const auto& profile = GetScarlettSubmissionWaitProfile();
+    const UINT64 before = profile.layoutAdmissionRetries.load(std::memory_order_acquire);
+    HRESULT firstStatus = E_FAIL;
+    UINT64 firstFence = 0ull;
+    bool executed = false;
+    std::jthread submit([&] {
+        firstStatus = recording.Submit(consumer, layouts, firstFence, std::move(completion), &executed);
+    });
+    const UINT64 deadline = GetTickCount64() + 1000ull;
+    while (profile.layoutAdmissionRetries.load(std::memory_order_acquire) == before && GetTickCount64() < deadline) Sleep(1u);
+    const bool observedRetry = profile.layoutAdmissionRetries.load(std::memory_order_acquire) > before;
+
+    HRESULT followingStatus = E_FAIL;
+    std::jthread following([&] {
+        SetEvent(followingStarted.get());
+        followingStatus = consumer.submission->SignalExternalFence(followingFence.Get(), 1ull);
+        SetEvent(followingReturned.get());
+    });
+    HRESULT observedStatus = E_FAIL;
+    std::jthread observe([&] {
+        observedStatus = consumer.submission->Collect();
+        SetEvent(observeReturned.get());
+    });
+    const bool keptOrder = WaitForSingleObject(followingStarted.get(), 250u) == WAIT_OBJECT_0 &&
+        WaitForSingleObject(followingReturned.get(), 50u) == WAIT_TIMEOUT;
+    const bool couldRetire = WaitForSingleObject(observeReturned.get(), 250u) == WAIT_OBJECT_0;
+    const bool publicationWaited = publicationFence->GetCompletedValue() == 0ull &&
+        completionRuns->load(std::memory_order_relaxed) == 0u;
+    SetEvent(resume.get());
+    mapping.join();
+    submit.join();
+    following.join();
+    observe.join();
+    CHECK(observedRetry && keptOrder && couldRetire && publicationWaited && SUCCEEDED(observedStatus));
+    CHECK(mappingOk && pause.waitResult == WAIT_OBJECT_0 && SUCCEEDED(firstStatus) && firstFence && executed &&
+          publicationFence->GetCompletedValue() == 1ull && SUCCEEDED(publicationStatus->load()) &&
+          completionRuns->load(std::memory_order_relaxed) == 1u &&
+          SUCCEEDED(followingStatus) && SUCCEEDED(followingFence->SetEventOnCompletion(1ull, gpuDone.get())) &&
+          WaitForSingleObject(gpuDone.get(), 5000u) == WAIT_OBJECT_0 &&
+          CheckReadback(*readback.Get(), std::span(fixture.expected).subspan(offset, bytes)));
+    std::puts("PASS: busy XMem admission preserves the GPU copy, native signal order and one CPU publication");
+    return true;
+}
+
 bool RunDirectHeapQueueOracle(FamilyFixture& fixture, const char* compilerPath)
 {
     static constexpr char shader[] =
@@ -807,13 +913,14 @@ try {
     const bool lateJoin = argc == 2 && std::strcmp(argv[1], "--join") == 0;
     const bool indirect = argc == 2 && std::strcmp(argv[1], "--indirect") == 0;
     const bool titleQueue = argc == 2 && std::strcmp(argv[1], "--queue") == 0;
+    const bool busy = argc == 2 && std::strcmp(argv[1], "--busy-admission") == 0;
     const bool directHeap = argc == 3 && std::strcmp(argv[1], "--direct-heap") == 0;
     const bool requireDependencies = argc == 2 && std::strcmp(argv[1], "--require") == 0;
-    if (argc != 1 && !lateJoin && !indirect && !titleQueue && !directHeap && !requireDependencies) {
-        std::fputs("usage: d3d12_xs_writable_alias_gpu_test.exe [--require|--join|--indirect|--queue|--direct-heap <dxcompiler.dll>]\n", stderr);
+    if (argc != 1 && !lateJoin && !indirect && !titleQueue && !busy && !directHeap && !requireDependencies) {
+        std::fputs("usage: d3d12_xs_writable_alias_gpu_test.exe [--require|--join|--indirect|--queue|--busy-admission|--direct-heap <dxcompiler.dll>]\n", stderr);
         return 2;
     }
-    const bool strict = lateJoin || indirect || titleQueue || directHeap || requireDependencies;
+    const bool strict = lateJoin || indirect || titleQueue || busy || directHeap || requireDependencies;
     PhysicalFixture physical;
     ComPtr<ID3D12Device> device;
     if (!physical.Load() || !CreateNativeDevice(device)) {
@@ -830,6 +937,7 @@ try {
     if (lateJoin) return RunLateJoinOracle(fixture, reader) ? 0 : 1;
     if (indirect) return RunProjectedIndirectOracle(fixture, producer) ? 0 : 1;
     if (titleQueue) return RunQueueDependencyOracle(fixture) ? 0 : 1;
+    if (busy) return RunBusyAdmissionOracle(fixture, reader) ? 0 : 1;
     if (directHeap) return RunDirectHeapQueueOracle(fixture, argv[2]) ? 0 : 1;
     return RunRemapOracle(fixture, reader) ? 0 : 1;
 } catch (const std::exception& error) {
