@@ -147,32 +147,36 @@ struct View {
     ComPtr<ID3D12Resource> resource;
     UINT64 begin = 0ull;
     UINT64 end = 0ull;
+    UINT64 firstElement = 0ull;
+    UINT elements = 0u;
     UINT stride = 0u;
+    UINT structureStride = 0u;
+    UINT flags = 0u;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     UINT heapIndex = UINT_MAX;
     const char* kind = "unresolved";
 };
 
-inline UINT FloatViewStride(DXGI_FORMAT format) noexcept
-{
-    switch (format) {
-    case DXGI_FORMAT_R32_FLOAT: return 4u;
-    case DXGI_FORMAT_R32G32_FLOAT: return 8u;
-    case DXGI_FORMAT_R32G32B32_FLOAT: return 12u;
-    case DXGI_FORMAT_R32G32B32A32_FLOAT: return 16u;
-    default: return 0u;
-    }
-}
-
 inline void ResolveView(View& view, ID3D12Resource* resource, UINT64 firstElement, UINT elements,
-                        UINT stride, const char* kind) noexcept
+                        UINT structureStride, DXGI_FORMAT format, UINT flags, const char* kind) noexcept
 {
+    // Keep the published descriptor even when the diagnostic cannot prove
+    // its byte bounds. Shader typing alone does not identify the native view.
+    static_assert(static_cast<UINT>(D3D12_BUFFER_UAV_FLAG_RAW) == static_cast<UINT>(D3D12_BUFFER_SRV_FLAG_RAW));
+    view.resource = resource;
+    view.firstElement = firstElement;
+    view.elements = elements;
+    view.structureStride = structureStride;
+    view.flags = flags;
+    view.format = format;
+    const UINT stride = (flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0u ? sizeof(UINT) :
+        structureStride != 0u ? structureStride : GetUncompressedDxgiFormatBytes(format);
     if (!resource || !elements || !stride) return;
     const auto desc = resource->GetDesc();
     const UINT64 bytes = UINT64{elements} * stride;
     if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || firstElement > desc.Width / stride) return;
     const UINT64 begin = firstElement * stride;
     if (bytes > desc.Width - begin) return;
-    view.resource = resource;
     view.begin = begin;
     view.end = begin + bytes;
     view.stride = stride;
@@ -236,18 +240,17 @@ public:
             lease->BaseIndex() != boundTable || (cb[0] & 31u) != 0u ||
             views[0].heapIndex != boundTable || views[1].heapIndex != boundTable + 1u ||
             views[2].heapIndex != kRawBase + boundTable + 2u) return;
-        if (const auto* srv = lease->PublishedTypedSrvZero(); srv &&
-            srv->desc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER && srv->desc.Buffer.StructureByteStride == 0u &&
-            srv->desc.Buffer.Flags == D3D12_BUFFER_SRV_FLAG_NONE) {
-            ResolveView(views[0], srv->resource, srv->desc.Buffer.FirstElement, srv->desc.Buffer.NumElements,
-                FloatViewStride(srv->desc.Format), "typed-srv");
+        if (const auto* srv = lease->PublishedTypedSrvZero(); srv && srv->desc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
+            const auto& desc = srv->desc;
+            ResolveView(views[0], srv->resource, desc.Buffer.FirstElement, desc.Buffer.NumElements,
+                desc.Buffer.StructureByteStride, desc.Format, desc.Buffer.Flags, "typed-srv");
         }
         if (!lease->HasPublishedUavBindings()) return;
         for (const auto& b : lease->PublishedUavBindings()) {
             if (b.desc.ViewDimension != D3D12_UAV_DIMENSION_BUFFER) continue;
-            if (b.slot == 1u && b.desc.Buffer.StructureByteStride == 0u && b.desc.Buffer.Flags == D3D12_BUFFER_UAV_FLAG_NONE) {
+            if (b.slot == 1u) {
                 ResolveView(views[1], b.resource, b.desc.Buffer.FirstElement, b.desc.Buffer.NumElements,
-                    FloatViewStride(b.desc.Format), "typed");
+                    b.desc.Buffer.StructureByteStride, b.desc.Format, b.desc.Buffer.Flags, "typed");
             }
             if (b.slot != 2u) continue;
             D3D12_UNORDERED_ACCESS_VIEW_DESC raw{};
@@ -258,7 +261,8 @@ public:
                 if (shadow.rawTwin && !shadow.readOnly && shadow.leaseRelativeSlot == 2u &&
                     shadow.sourceNativeResource.Get() == b.resource && shadow.srcByteOffset == start &&
                     shadow.copyByteSize == bytes) {
-                    ResolveView(views[2], shadow.shadowResource.Get(), 0ull, raw.Buffer.NumElements, 4u, "raw-shadow");
+                    ResolveView(views[2], shadow.shadowResource.Get(), raw.Buffer.FirstElement, raw.Buffer.NumElements,
+                        raw.Buffer.StructureByteStride, raw.Format, raw.Buffer.Flags, "raw-shadow");
                     break;
                 }
             }
@@ -266,7 +270,8 @@ public:
             // whole dwords exactly as the bridge's normal raw range builder.
             if (!views[2].resource && (!needsShadow || lease->RawUavTailUsesDirectBacking(2u))) {
                 const auto direct = MakeOffsetZeroRawUavDesc(bytes);
-                ResolveView(views[2], b.resource, start / 4u, direct.Buffer.NumElements, 4u, "raw-direct");
+                ResolveView(views[2], b.resource, start / 4u, direct.Buffer.NumElements,
+                    direct.Buffer.StructureByteStride, direct.Format, direct.Buffer.Flags, "raw-direct");
             }
         }
     }
@@ -464,9 +469,11 @@ inline void Publish(const Probe& p, Retirement retired, HRESULT completion, cons
         const UINT64 va = view.resource ? view.resource->GetGPUVirtualAddress() : 0ull;
         present_capture_detail::WriteCaptureEvent(directory, p.target,
             "terrain-pack-view list=%p recording=%llu op=%llu slot=%u heap-index=%u resource=%p "
-            "native-va=0x%llx begin=0x%llx end=0x%llx stride=%u class=%s",
+            "native-va=0x%llx begin=0x%llx end=0x%llx stride=%u class=%s format=%u flags=0x%x "
+            "structure-stride=%u first-element=%llu elements=%u",
             list, p.generation, p.op, i, view.heapIndex, static_cast<void*>(view.resource.Get()),
-            va, view.begin, view.end, view.stride, view.kind);
+            va, view.begin, view.end, view.stride, view.kind, static_cast<UINT>(view.format), view.flags,
+            view.structureStride, view.firstElement, view.elements);
     }
     for (const auto& edge : p.edges) {
         present_capture_detail::WriteCaptureEvent(directory, p.target,

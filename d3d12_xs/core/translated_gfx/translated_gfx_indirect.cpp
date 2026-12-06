@@ -116,6 +116,42 @@ bool IndirectMeshProbeRequested() noexcept
     return enabled;
 }
 
+bool TerrainDsvProbeMatchesOperation(UINT operation) noexcept
+{
+    // Bound the full-plane copies independently of the Mesh shader sidecars.
+    struct Filter {
+        std::array<UINT, 8u> operations{};
+        size_t count = 0u;
+        bool unrestricted = false;
+    };
+    static const auto filter = []() noexcept -> Filter {
+        wchar_t value[96u]{};
+        const DWORD length = GetEnvironmentVariableW(L"PC_COMPAT_D3D12_INDIRECT_MESH_PROBE_DSV_OPS",
+            value, static_cast<DWORD>(std::size(value)));
+        Filter result{};
+        if (!length) {
+            result.unrestricted = true;
+            return result;
+        }
+        if (length >= std::size(value)) return {};
+        const wchar_t* cursor = value;
+        for (auto& op : result.operations) {
+            if (*cursor < L'0' || *cursor > L'9') return {};
+            wchar_t* end = nullptr;
+            const auto parsed = std::wcstoull(cursor, &end, 10);
+            if (parsed >= UINT_MAX) return {};
+            op = static_cast<UINT>(parsed);
+            ++result.count;
+            if (*end == L'\0') return result;
+            if (*end != L',') return {};
+            cursor = end + 1;
+        }
+        return {};
+    }();
+    const auto end = filter.operations.begin() + filter.count;
+    return filter.unrestricted || std::find(filter.operations.begin(), end, operation) != end;
+}
+
 bool IndirectMeshProbeMatchesShader(const uint8_t* sha) noexcept
 {
     // The selector uses the same little-endian SHA prefix printed in the
@@ -1641,7 +1677,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                                 [&](IUnknown* object) noexcept { return computeRecording.RetainExternalObject(object); },
                                 gpuCapture);
                         }
-                        if (SUCCEEDED(captureStatus)) {
+                        if (SUCCEEDED(captureStatus) && TerrainDsvProbeMatchesOperation(operation)) {
                             beforeDsv.device = device;
                             gpuCapture.beforeDrawContext = &beforeDsv;
                             gpuCapture.beforeDraw = [](void* raw) noexcept {
@@ -1665,8 +1701,9 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 SUCCEEDED(captureStatus) ? &gpuCapture : nullptr);
             const HRESULT dsvBeforeStatus = gpuCapture.beforeDrawStatus;
             if (recorded && gpuCapture.copied && dsvBeforeStatus == S_OK) {
+                // ResolveDesktopDevice can borrow the list's cached device without filling captureDevice.
                 dsvAfterStatus = ScarlettGbufferCapture::TryRecordDrawAfterDepthStencil(
-                    captureDevice.Get(), ctx.cmdList, gbufferDrawBeforeLeases.back().Get());
+                    beforeDsv.device, ctx.cmdList, gbufferDrawBeforeLeases.back().Get());
             }
             if (recorded && sampleMesh && statistics.heap) {
                 indirectClampScratch->SetMeshStatisticsProbe(statsReadback.Get());

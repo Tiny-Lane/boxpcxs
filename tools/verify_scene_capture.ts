@@ -285,7 +285,30 @@ function findArgumentProducer(source: Fields, readback: Fields, consumer: Archiv
     })).map(producer => producer.identity);
 }
 
-function findSlot86Producer(group: Event[], decodedValues: Set<number>, consumer: ArchiveEntry,
+function typedStoreStride(view: Fields, elements: bigint, begin: bigint, end: bigint): bigint | undefined {
+  if (!elements || elements !== integer(view.elements) || end <= begin) return undefined;
+  const bytes = end - begin;
+  if (bytes % elements) return undefined;
+  const stride = bytes / elements;
+  const first = integer(view['first-element']);
+  if (first === undefined || begin !== first * stride || stride !== integer(view.stride)) return undefined;
+  const format = integer(view.format);
+  const flags = integer(view.flags);
+  const structureStride = integer(view['structure-stride']);
+  // Prove that the shader's first 32-bit value occupies one full DWORD in
+  // the descriptor's actual layout. Narrow or packed formats cannot prove it.
+  if (flags === 1n && format === 39n && structureStride === 0n && stride === 4n) return stride;
+  if (flags !== 0n) return undefined;
+  if (format === 0n && structureStride === stride && stride >= 4n && stride % 4n === 0n) return stride;
+  if (structureStride !== 0n) return undefined;
+  // The UINT/SINT/FLOAT variants of R32, R32G32, R32G32B32 and R32G32B32A32.
+  const formatsByStride = [[], [41n, 42n, 43n], [16n, 17n, 18n], [6n, 7n, 8n], [2n, 3n, 4n]];
+  if (stride % 4n === 0n && format !== undefined && formatsByStride[Number(stride / 4n)]?.includes(format)) {
+    return stride;
+  }
+}
+
+export function findSlot86Producer(group: Event[], decodedValues: Set<number>, consumer: ArchiveEntry,
   producers: Producer[], archive: ArchiveEntry[]): string[] {
   const cb0 = group.find(event => event.name === 'mesh-cb0')?.fields.words?.split(',');
   const slot = group.find(event => event.name === 'mesh-native-srv' &&
@@ -307,13 +330,15 @@ function findSlot86Producer(group: Event[], decodedValues: Set<number>, consumer
     producer.views.some(view => {
       const begin = integer(view.begin);
       const end = integer(view.end);
-      if (view.slot !== '1' || view.class !== 'typed' || integer(view.stride) !== 16n ||
+      if (view.slot !== '1' || view.class !== 'typed' ||
           begin === undefined || end === undefined || end <= begin || !hex(view.resource) || hex(view.resource) === '0') return false;
       return producer.records.some(record => {
-        const writtenAt = begin + BigInt(record[1]) * 16n;
+        const stride = typedStoreStride(view, BigInt(record[17]), begin, end);
+        if (stride === undefined || record[1] >= record[17]) return false;
+        const writtenAt = begin + BigInt(record[1]) * stride;
         // The Mesh readback records just the consumed 17-bit field. The full
         // producer word must independently agree with its GPU post-read.
-        return record[1] < record[17] && writtenAt + 4n <= end && record[7] === record[13] &&
+        return writtenAt + stride <= end && record[7] === record[13] &&
           decodedValues.has(record[13] >>> 15) && matchesOutput(producer, resource, address, view, writtenAt);
       });
     })).map(producer => producer.identity);
@@ -376,7 +401,7 @@ function checkArchive(directory: string, prefix: string, events: Event[], frame:
   return entries;
 }
 
-function verify(directory: string, frame: number, points: Point[], minCandidates: number) {
+export function verify(directory: string, frame: number, points: Point[], minCandidates: number) {
   const tag = String(frame).padStart(4, '0');
   const prefix = `capture_f${tag}`;
   const path = join(directory, prefix + '.txt');
@@ -478,7 +503,19 @@ function verify(directory: string, frame: number, points: Point[], minCandidates
   }
 
   const producers = readProducers(directory, events, archive, issues);
-  const candidates = verifyCandidates(directory, tag, events, presentID, frameToken ?? [], points, archive, producers, issues);
+  // A timeout after native retirement can leave useful candidate records
+  // without the confirmed Present artifact required for acceptance.
+  const candidatePresents = [...new Set(events.filter(event =>
+    event.name === 'mesh-gpu-select' && integer(event.fields.present)).map(event => event.fields.present))];
+  const diagnosticPresent = presentID ?? (candidatePresents.length === 1 ? candidatePresents[0] : undefined);
+  if (!presentID && diagnosticPresent) {
+    issues.push(`Mesh candidate diagnostics use PresentX ${diagnosticPresent} from GPU selection records without a confirmed Present`);
+  } else if (!presentID && candidatePresents.length > 1) {
+    issues.push('Mesh candidate records span several PresentX values without a confirmed Present');
+  }
+  const candidates = diagnosticPresent
+    ? verifyCandidates(directory, tag, events, diagnosticPresent, frameToken ?? [], points, archive, producers, issues)
+    : [];
   const complete = candidates.filter(candidate => candidate.status === 'selected' && !candidate.missing.length);
   if (complete.length < minCandidates) {
     issues.push(`complete distinct Mesh candidates: ${complete.length}, required ${minCandidates}`);
@@ -652,9 +689,11 @@ function main() {
   process.exitCode = result.passed ? 0 : 1;
 }
 
-try {
-  main();
-} catch (error) {
-  console.error(error instanceof Error ? error.message : String(error));
-  process.exitCode = 2;
+if (import.meta.main) {
+  try {
+    main();
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 2;
+  }
 }

@@ -660,8 +660,14 @@ Targeted coverage in `d3d12_xs_binding_uma_coherency_test.exe` includes `--root-
   A GPU sidecar is complete when every lane of the native X groups is
   present. The current diagnostic binaries capture up to eight groups;
   `sample-state=group-cap` identifies a larger draw.
+  `PC_COMPAT_D3D12_INDIRECT_MESH_PROBE_DSV_OPS` optionally limits the
+  paired DSV copies to up to eight comma-separated native operation ordinals
+  per list. Geometry sidecars keep their independent selection and budget.
+  Both DSV copies use the device resolved for the selected draw, including
+  when command recording borrows a cached device.
   `PC_COMPAT_D3D12_TERRAIN_PACK_PROBE=1` also captures PackInstances inputs,
-  original store operands and GPU rereads of the resolved UAVs. The
+  original store operands and GPU rereads of the resolved UAVs. The view
+  records include the native format, flags, structure stride and element range. The
   active Terrain slot-86 branch and its DWORD offset both come from
   zero-based CB0[13]. Match the exact native view offset and a recorded
   execution dependency before identifying a producer.
