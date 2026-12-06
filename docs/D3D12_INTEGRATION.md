@@ -2,30 +2,39 @@
 
 `d3d12_xs` translates Scarlett graphics commands, descriptor bindings and resource layouts for desktop D3D12. It loads translated shader bytecode from a compatible PCSH pack.
 
-## Build and staging
+## Build, tests and staging
+
+Run these commands from the BoxPCXS checkout. Keep the combined build, shader
+translation and PSO prewarm concurrency within half the physical cores.
 
 ```powershell
-pwsh -NoProfile -File ./build_all.ps1 -Modules d3d12_xs -Deploy -SkipTests -Jobs 6
+# DLL and its dependency/import checks
+pwsh -NoProfile -File ./d3d12_xs/build.ps1 -SkipTests -Jobs 6
+
+# List tests, then build and run one selected executable and its prerequisites
+pwsh -NoProfile -File ./d3d12_xs/build.ps1 -ListTests
+pwsh -NoProfile -File ./d3d12_xs/build.ps1 -Tests d3d12_xs_indirect_payload_test.exe -Jobs 6
+
+# Compile the full suite, then run the existing suite separately
+pwsh -NoProfile -File ./d3d12_xs/build.ps1 -BuildTestsOnly -Jobs 6
+pwsh -NoProfile -File ./d3d12_xs/build.ps1 -SkipBuild
+
+# Audit and stage an already-built DLL and its PDB in bin/
+pwsh -NoProfile -File ./d3d12_xs/build.ps1 -SkipBuild -SkipTests -Deploy
 ```
 
-The Ninja build checks that the DLL has no static imports on D3D12, D3DCompiler or the FidelityFX provider. The `-Deploy` flag stages the DLL in `bin/`. Title runners supply their shader pack through `PC_COMPAT_D3D12_TRANSLATED_SHADER_PACK`.
+`-Tests` accepts executable names from `-ListTests`, separated by commas.
+Combine it with `-BuildTestsOnly` to compile selected tests or with
+`-SkipBuild` to run selected tests from existing outputs. A selected test that
+loads the shim also builds the DLL and runs its dependency and static import
+checks. A plain module build and `build_all.ps1 -Modules d3d12_xs` still build
+and run the full suite. DLL checks keep the MSVC/Ninja header dependencies and
+the restricted desktop static imports in the build and staging paths.
 
-Without `-SkipTests`, `d3d12_xs/build.ps1` and `build_all.ps1` build and run
-the full `d3d12_xs` test suite after auditing Ninja header dependencies and
-static DLL imports:
-`d3d12_xs_recording_cpu_test.exe`,
-`d3d12_xs_texture_layout_test.exe`,
-`d3d12_xs_packed_hdr_srv_test.exe`,
-`d3d12_xs_page_directory_refresh_test.exe`,
-`d3d12_xs_fault_backlog_test.exe`,
-`d3d12_xs_pcsh_contract_test.exe`,
-`d3d12_xs_pso_pipeline_test.exe`,
-`d3d12_xs_indirect_payload_test.exe`,
-`d3d12_xs_allocator_fences_test.exe`,
-`d3d12_xs_queue_sync_test.exe`,
-`d3d12_xs_binding_uma_coherency_test.exe`,
-`d3d12_xs_writable_alias_gpu_test.exe`, and
-`d3d12_xs_test.exe`.
+Run the SDK ABI checks separately before integration when shared interfaces
+change. For title runs, supply the matching Shader Pack through
+`PC_COMPAT_D3D12_TRANSLATED_SHADER_PACK` and verify the pack and PSO caches
+before launch. Reuse compatible and verified artifacts across iterations.
 
 With XMem built, run `d3d12_xs_writable_alias_gpu_test.exe --require` from
 `d3d12_xs/build_ninja` to check real cross-queue copies, exact CPU publication

@@ -7,6 +7,10 @@ param(
     [Alias('DeployToBin')]
     [switch]$Deploy,
     [switch]$SkipTests,
+    [switch]$SkipBuild,
+    [switch]$BuildTestsOnly,
+    [switch]$ListTests,
+    [string[]]$Tests,
     [string]$VsInstallPath,
     [string]$VcVars
 )
@@ -16,11 +20,6 @@ $ErrorActionPreference = 'Stop'
 
 $compatRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $compatRoot 'tools\ModuleBuildCommon.ps1')
-
-Initialize-BoxPcXsVsEnv -CompatRoot $compatRoot -VsInstallPath $VsInstallPath -VcVars $VcVars | Out-Null
-$ninjaExe = Resolve-BoxPcXsNinja
-$Jobs = Resolve-BoxPcXsBuildJobs -Jobs $Jobs
-$buildDir = Reset-BoxPcXsBuildDir -BuildDir (Join-Path $PSScriptRoot 'build_ninja') -Clean:$Clean
 
 # Use the shared JSON dependency compiler instead of localized /showIncludes.
 
@@ -139,7 +138,7 @@ $extraCflagsBySrc = @{
 $testSpecs = @(
     @{ Exe = 'd3d12_xs_recording_cpu_test.exe'; Src = '..\test_recording_cpu.cpp'; Deps = @(); SysLibs = @() }
     @{ Exe = 'd3d12_xs_uma_write_watch_cpu_test.exe'; Src = '..\test_uma_write_watch_cpu.cpp'; Deps = @('obj\scarlett_write_watch_journal.obj', 'obj\scarlett_memory_domains.obj'); SysLibs = @() }
-    @{ Exe = 'd3d12_xs_texture_layout_test.exe'; Src = '..\test_texture_layout.cpp'; Deps = @('obj\rdna2_detile_cs.obj', 'obj\cross_format_alias_twins.obj', 'obj\scarlett_vram_budget.obj', 'obj\scarlett_writable_buffer_use.obj'); SysLibs = @() }
+    @{ Exe = 'd3d12_xs_texture_layout_test.exe'; Src = '..\test_texture_layout.cpp'; RuntimeDll = $true; Deps = @('obj\rdna2_detile_cs.obj', 'obj\cross_format_alias_twins.obj', 'obj\scarlett_vram_budget.obj', 'obj\scarlett_writable_buffer_use.obj'); SysLibs = @() }
     @{ Exe = 'd3d12_xs_packed_hdr_srv_test.exe'; Src = '..\view_reconcile\test_packed_hdr_srv.cpp'; Deps = @('obj\scarlett_resource_registry.obj', 'obj\cross_format_alias_twins.obj', 'obj\scarlett_vram_budget.obj', 'obj\scarlett_writable_buffer_use.obj'); SysLibs = @() }
     @{ Exe = 'd3d12_xs_page_directory_refresh_test.exe'; Src = '..\test_page_directory_refresh.cpp'; Deps = @('obj\scarlett_translated_page_directory.obj', 'obj\scarlett_arena_residency.obj', 'obj\scarlett_arena_transfer.obj', 'obj\scarlett_write_watch_journal.obj', 'obj\scarlett_memory_domains.obj', 'obj\scarlett_texture_readback.obj', 'obj\scarlett_resource_registry.obj', 'obj\scarlett_vram_budget.obj', 'obj\scarlett_writable_buffer_family.obj', 'obj\scarlett_writable_buffer_initialization.obj', 'obj\scarlett_writable_buffer_publication.obj', 'obj\scarlett_writable_buffer_use.obj', 'obj\scarlett_command_submission.obj'); SysLibs = @() }
     @{ Exe = 'd3d12_xs_placement_policy_test.exe'; Src = '..\test_placement_policy.cpp'; Deps = @('obj\scarlett_memory_domains.obj'); SysLibs = @() }
@@ -148,12 +147,49 @@ $testSpecs = @(
     @{ Exe = 'd3d12_xs_pso_pipeline_test.exe'; Src = '..\test_pso_pipeline.cpp'; Deps = @('obj\translated_shader_cache.obj', 'obj\translated_root_signature_cache.obj', 'obj\translated_pipeline_library.obj', 'obj\translated_pso_scheduler.obj'); SysLibs = @() }
     @{ Exe = 'd3d12_xs_indirect_payload_test.exe'; Src = '..\test_indirect_payload.cpp'; Deps = @('obj\translated_indirect_clamp.obj', 'obj\scarlett_writable_buffer_use.obj'); SysLibs = @() }
     @{ Exe = 'd3d12_xs_allocator_fences_test.exe'; Src = '..\test_allocator_fences.cpp'; Deps = @('obj\vertex_upload.obj', 'obj\scarlett_command_submission.obj', 'obj\scarlett_timestamp_readback.obj', 'obj\scarlett_vram_budget.obj', 'obj\scarlett_writable_buffer_use.obj'); SysLibs = @() }
-    @{ Exe = 'd3d12_xs_queue_sync_test.exe'; Src = '..\test_queue_sync.cpp'; Deps = @('obj\scarlett_command_submission.obj', 'obj\scarlett_timestamp_readback.obj', 'obj\scarlett_vram_budget.obj', 'obj\scarlett_writable_buffer_use.obj'); SysLibs = @() }
+    @{ Exe = 'd3d12_xs_queue_sync_test.exe'; Src = '..\test_queue_sync.cpp'; RuntimeDll = $true; Deps = @('obj\scarlett_command_submission.obj', 'obj\scarlett_timestamp_readback.obj', 'obj\scarlett_vram_budget.obj', 'obj\scarlett_writable_buffer_use.obj'); SysLibs = @() }
     @{ Exe = 'd3d12_xs_binding_uma_coherency_test.exe'; Src = '..\test_binding_uma_coherency.cpp'; LinkDllInputs = $true; Deps = @(); SysLibs = @('user32.lib') }
     @{ Exe = 'd3d12_xs_writable_alias_gpu_test.exe'; Src = '..\test_writable_alias_gpu.cpp'; LinkDllInputs = $true; Deps = @(); SysLibs = @('user32.lib') }
-    @{ Exe = 'd3d12_xs_test.exe'; Src = '..\test.cpp'; Deps = @(); SysLibs = @() }
+    @{ Exe = 'd3d12_xs_test.exe'; Src = '..\test.cpp'; RuntimeDll = $true; Deps = @(); SysLibs = @() }
 )
 
+if ($ListTests) {
+    $testSpecs.Exe
+    return
+}
+if ($SkipTests -and ($Tests -or $BuildTestsOnly)) {
+    throw '-SkipTests cannot be combined with -Tests or -BuildTestsOnly.'
+}
+if ($SkipBuild -and ($Clean -or $BuildTestsOnly)) {
+    throw '-SkipBuild cannot be combined with -Clean or -BuildTestsOnly.'
+}
+if ($BuildTestsOnly -and $Deploy) {
+    throw '-BuildTestsOnly cannot be combined with -Deploy.'
+}
+
+$selectedTests = @()
+if ($Tests) {
+    # Accept both PowerShell arrays and comma-separated names passed via pwsh -File.
+    $requestedTests = @($Tests -split ',' | ForEach-Object { $_.Trim() } | Select-Object -Unique)
+    $unknownTests = @($requestedTests | Where-Object { $_ -notin $testSpecs.Exe })
+    if ($unknownTests.Count -gt 0) {
+        throw "Unknown D3D12 test target(s): $($unknownTests -join ', '). Use -ListTests for valid names."
+    }
+    $selectedTests = @($testSpecs | Where-Object { $_.Exe -in $requestedTests })
+} elseif (-not $SkipTests) {
+    $selectedTests = $testSpecs
+}
+
+$buildDir = Join-Path $PSScriptRoot 'build_ninja'
+$buildDll = -not $BuildTestsOnly -and -not $Tests
+$testsNeedDll = @($selectedTests | Where-Object { $_['RuntimeDll'] }).Count -gt 0
+if ($Deploy -or $testsNeedDll) {
+    $buildDll = $true
+}
+if (-not $SkipBuild -or $Deploy) {
+    Initialize-BoxPcXsVsEnv -CompatRoot $compatRoot -VsInstallPath $VsInstallPath -VcVars $VcVars | Out-Null
+    $ninjaExe = Resolve-BoxPcXsNinja
+}
 
 function Get-ObjPath {
     param([Parameter(Mandatory)][string]$SrcRelPath)
@@ -238,7 +274,9 @@ $dllInputs = @($dllDirectObjs) + $dllLinkLibs
 foreach ($spec in $testSpecs) {
     $testObj = Add-CompileEdge -SrcRelPath $spec.Src
     $inputs = if ($spec.ContainsKey('LinkDllInputs') -and $spec.LinkDllInputs) { @($testObj) + @($dllInputs) } else { @($testObj) + @($spec.Deps) }
-    [void]$sbBody.AppendLine("build $($spec.Exe): link_exe $($inputs -join ' ')")
+    # Tests that LoadLibrary the shim need a current DLL but do not link it.
+    $runtimeInputs = if ($spec['RuntimeDll']) { ' || d3d12_xs.dll' } else { '' }
+    [void]$sbBody.AppendLine("build $($spec.Exe): link_exe $($inputs -join ' ')$runtimeInputs")
     if ($spec.SysLibs.Count -gt 0) {
         [void]$sbBody.AppendLine("  syslibs = $($spec.SysLibs -join ' ')")
     }
@@ -246,57 +284,61 @@ foreach ($spec in $testSpecs) {
 [void]$sbBody.AppendLine('')
 [void]$sbBody.AppendLine('default d3d12_xs.dll d3d12_xs_exports.txt d3d12_xs_imports.txt')
 
-Write-BoxPcXsNinjaFileIfChanged -BuildDir $buildDir -Body $sbBody.ToString()
+if (-not $SkipBuild) {
+    $Jobs = Resolve-BoxPcXsBuildJobs -Jobs $Jobs
+    $buildDir = Reset-BoxPcXsBuildDir -BuildDir $buildDir -Clean:$Clean
+    Write-BoxPcXsNinjaFileIfChanged -BuildDir $buildDir -Body $sbBody.ToString()
 
-$targets = [System.Collections.Generic.List[string]]::new()
-$targets.Add('d3d12_xs.dll')
-$targets.Add('d3d12_xs_exports.txt')
-$targets.Add('d3d12_xs_imports.txt')
+    $targets = [System.Collections.Generic.List[string]]::new()
+    if ($buildDll) {
+        $targets.AddRange([string[]]@('d3d12_xs.dll', 'd3d12_xs_exports.txt', 'd3d12_xs_imports.txt'))
+    }
+    $targets.AddRange([string[]]@($selectedTests | ForEach-Object { $_.Exe }))
+    Invoke-BoxPcXsNinja -NinjaExe $ninjaExe -BuildDir $buildDir -Jobs $Jobs -Targets $targets.ToArray()
+}
 
-if (-not $SkipTests) {
-    foreach ($spec in $testSpecs) {
-        $targets.Add($spec.Exe)
+if (($buildDll -and -not $SkipBuild) -or $Deploy) {
+    # Reject a broken dependency transport before tests or deployment. These
+    # translation units share the scratch/list ABI across the DLL boundary.
+    $dependencyAudit = & $ninjaExe -C $buildDir -t deps 'obj/d3d12_xs_cmdlist_binding.obj' 'obj/d3d12_xs_cmdlist_translated_gfx.obj' 'obj/translated_indirect_clamp.obj'
+    if ($LASTEXITCODE -ne 0) {
+        throw 'Unable to audit D3D12 compiler dependencies.'
+    }
+    $dependencyBlocks = ($dependencyAudit -join "`n") -split '(?m)(?=^obj/)'
+    foreach ($obj in @('d3d12_xs_cmdlist_binding', 'd3d12_xs_cmdlist_translated_gfx', 'translated_indirect_clamp')) {
+        $block = @($dependencyBlocks | Where-Object { $_ -match "^obj/$obj\.obj:" })
+        if ($block.Count -ne 1 -or $block[0] -notmatch '\(VALID\)' -or
+            $block[0] -notmatch '(?m)^\s+.*[/\\]translated_indirect_clamp\.h\s*$') {
+            throw "Missing indirect scratch ABI dependency for $obj; refusing to deploy a potentially mixed-layout DLL."
+        }
+    }
+
+    $importLines = if ($SkipBuild) {
+        # Staging an existing DLL must audit its own imports, even if a sidecar is stale.
+        Invoke-BoxPcXsChecked -Executable 'dumpbin.exe' -Arguments @('/nologo', '/imports', (Join-Path $buildDir 'd3d12_xs.dll'))
+    } else {
+        Get-Content -LiteralPath (Join-Path $buildDir 'd3d12_xs_imports.txt')
+    }
+    $importedDlls = @(
+        $importLines |
+        ForEach-Object { if ($_ -match '^\s{4}([A-Za-z0-9_.-]+\.dll)\s*$') { $Matches[1] } }
+    )
+    $allowedImports = @('USER32.dll', 'KERNEL32.dll', 'api-ms-win-core-synch-l1-2-0.dll')
+    $unexpectedImports = @($importedDlls | Where-Object { $_ -notin $allowedImports })
+    if ($unexpectedImports.Count -gt 0) {
+        throw "Unexpected static DLL imports in d3d12_xs.dll: $($unexpectedImports -join ', ')"
+    }
+    if ($importedDlls.Count -eq 0) {
+        throw 'Failed to parse any static DLL imports from d3d12_xs_imports.txt.'
     }
 }
 
-Invoke-BoxPcXsNinja -NinjaExe $ninjaExe -BuildDir $buildDir -Jobs $Jobs -Targets $targets.ToArray()
-
-# Reject a broken dependency transport before tests or deployment. These
-# translation units share the scratch/list ABI across the DLL boundary.
-$dependencyAudit = & $ninjaExe -C $buildDir -t deps 'obj/d3d12_xs_cmdlist_binding.obj' 'obj/d3d12_xs_cmdlist_translated_gfx.obj' 'obj/translated_indirect_clamp.obj'
-if ($LASTEXITCODE -ne 0) {
-    throw 'Unable to audit D3D12 compiler dependencies.'
-}
-$dependencyBlocks = ($dependencyAudit -join "`n") -split '(?m)(?=^obj/)'
-foreach ($obj in @('d3d12_xs_cmdlist_binding', 'd3d12_xs_cmdlist_translated_gfx', 'translated_indirect_clamp')) {
-    $block = @($dependencyBlocks | Where-Object { $_ -match "^obj/$obj\.obj:" })
-    if ($block.Count -ne 1 -or $block[0] -notmatch '\(VALID\)' -or
-        $block[0] -notmatch '(?m)^\s+.*[/\\]translated_indirect_clamp\.h\s*$') {
-        throw "Missing indirect scratch ABI dependency for $obj; refusing to deploy a potentially mixed-layout DLL."
+if (-not $BuildTestsOnly -and $selectedTests.Count -gt 0) {
+    if ($testsNeedDll -and -not (Test-Path -LiteralPath (Join-Path $buildDir 'd3d12_xs.dll') -PathType Leaf)) {
+        throw 'Selected D3D12 tests require d3d12_xs.dll in build_ninja.'
     }
+    Invoke-BoxPcXsTests -BuildDir $buildDir -Executables @($selectedTests | ForEach-Object { $_.Exe })
 }
-
-$importsPath = Join-Path $buildDir 'd3d12_xs_imports.txt'
-if (-not (Test-Path -LiteralPath $importsPath -PathType Leaf)) {
-    throw 'Missing d3d12_xs_imports.txt after Ninja build.'
-}
-$importedDlls = @(
-    Get-Content -LiteralPath $importsPath |
-    ForEach-Object { if ($_ -match '^\s{4}([A-Za-z0-9_.-]+\.dll)\s*$') { $Matches[1] } }
-)
-$allowedImports = @('USER32.dll', 'KERNEL32.dll', 'api-ms-win-core-synch-l1-2-0.dll')
-$unexpectedImports = @($importedDlls | Where-Object { $_ -notin $allowedImports })
-if ($unexpectedImports.Count -gt 0) {
-    throw "Unexpected static DLL imports in d3d12_xs.dll: $($unexpectedImports -join ', ')"
-}
-if ($importedDlls.Count -eq 0) {
-    throw 'Failed to parse any static DLL imports from d3d12_xs_imports.txt.'
-}
-
 if ($Deploy) {
     Copy-BoxPcXsArtifactsToBin -CompatRoot $compatRoot -BuildDir $buildDir -Artifacts @('d3d12_xs.dll') -OptionalArtifacts @('d3d12_xs.pdb') -ModuleName 'd3d12_xs'
-}
-
-if (-not $SkipTests) {
-    Invoke-BoxPcXsTests -BuildDir $buildDir -Executables @($testSpecs | ForEach-Object { $_.Exe })
 }
