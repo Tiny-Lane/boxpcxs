@@ -469,7 +469,8 @@ HRESULT ScarlettTimestampReadback::SubmitAndPublish(ScarlettCommandSubmission& s
                                                     UINT commonPrologueCount,
                                                     void (*beforePublicationWait)(const void*, UINT64) noexcept,
                                                     const void* publicationWaitContext,
-                                                    std::span<const std::shared_ptr<XMemCompatPhysicalLayoutLease>> physicalLayouts)
+                                                    std::span<const std::shared_ptr<XMemCompatPhysicalLayoutLease>> physicalLayouts,
+                                                    SubmissionLayoutAdmission admission)
 {
     if (nativeExecuted) *nativeExecuted = false;
     if (completionValue) {
@@ -483,7 +484,7 @@ HRESULT ScarlettTimestampReadback::SubmitAndPublish(ScarlettCommandSubmission& s
     const auto execute = [&](UINT64* fenceValue) {
         const HRESULT hr = submission.Execute(static_cast<UINT>(lists.size()), lists.data(),
             fenceValue, keepAliveInOut, listDevicesPrevalidated, keepAliveAlreadyDeduplicated,
-            timings, executed, commonPrologueCount, {}, physicalLayouts);
+            timings, executed, commonPrologueCount, {}, physicalLayouts, admission);
         // A rejected physical layout leaves the query unsubmitted. A native
         // execute followed by a failed fence signal still consumes the recording.
         if (*executed) {

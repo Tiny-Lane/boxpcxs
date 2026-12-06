@@ -254,13 +254,14 @@ HRESULT ScarlettCommandSubmission::Execute(UINT count, ID3D12CommandList* const*
                                            bool* nativeExecuted,
                                            UINT commonPrologueCount,
                                            std::span<const std::uint8_t> listNeedsDecayAfter,
-                                           std::span<const mapped_identity::PhysicalLayoutLease> physicalLayouts)
+                                           std::span<const mapped_identity::PhysicalLayoutLease> physicalLayouts,
+                                           SubmissionLayoutAdmission admission)
 {
     DeferredCompletionOptions noCompletion{};
     return ExecuteWithCompletion(
         count, lists, std::move(noCompletion), completionValue,
         keepAlive, listDevicesPrevalidated, keepAliveAlreadyDeduplicated, timings,
-        nativeExecuted, commonPrologueCount, listNeedsDecayAfter, physicalLayouts);
+        nativeExecuted, commonPrologueCount, listNeedsDecayAfter, physicalLayouts, admission);
 }
 
 HRESULT ScarlettCommandSubmission::ExecuteWithCompletion(UINT count, ID3D12CommandList* const* lists,
@@ -273,7 +274,8 @@ HRESULT ScarlettCommandSubmission::ExecuteWithCompletion(UINT count, ID3D12Comma
                                                          bool* nativeExecuted,
                                                          UINT commonPrologueCount,
                                                          std::span<const std::uint8_t> listNeedsDecayAfter,
-                                                         std::span<const mapped_identity::PhysicalLayoutLease> physicalLayouts)
+                                                         std::span<const mapped_identity::PhysicalLayoutLease> physicalLayouts,
+                                                         SubmissionLayoutAdmission admission)
 {
     if (nativeExecuted) *nativeExecuted = false;
     if (completionValue) {
@@ -452,6 +454,30 @@ HRESULT ScarlettCommandSubmission::ExecuteWithCompletion(UINT count, ID3D12Comma
         }
     }
 
+    const auto releaseAdmission = [&]() noexcept {
+        if (!admission.release) return;
+        admission.release(admission.context);
+        admission.release = nullptr;
+    };
+    InlineRetirement admissionGuard{releaseAdmission};
+    if (admission.capture) {
+        if (!admission.release) return E_INVALIDARG;
+        const HRESULT captureHr = admission.capture(admission.context, batch.objects, batch.physicalLayouts);
+        if (FAILED(captureHr)) return captureHr;
+        try {
+            layoutHandles.reserve(batch.physicalLayouts.size());
+            for (size_t i = layoutHandles.size(); i < batch.physicalLayouts.size(); ++i) {
+                const auto& layout = batch.physicalLayouts[i];
+                if (!layout) return E_INVALIDARG;
+                layoutHandles.push_back(layout.get());
+            }
+        } catch (const std::bad_alloc&) {
+            return E_OUTOFMEMORY;
+        } catch (const std::length_error&) {
+            return E_OUTOFMEMORY;
+        }
+    }
+
     // Collection has already sampled the native fence. An empty pending
     // queue means the tracked native work drained before this enqueue.
     const bool drainedBeforeSubmit = timings && lastSignaledValue_ != 0 &&
@@ -551,6 +577,7 @@ HRESULT ScarlettCommandSubmission::ExecuteWithCompletion(UINT count, ID3D12Comma
         mapped_identity::WithPhysicalLayoutLeases(layoutHandles, [](void* context) noexcept -> HRESULT {
             return (*static_cast<decltype(enqueueNative)*>(context))();
         }, &enqueueNative);
+    releaseAdmission();
     if (FAILED(enqueueHr)) {
         // Restore ownership to the caller on rejection before any native list
         // has executed. Release batch references outside the queue lock.

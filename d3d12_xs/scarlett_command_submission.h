@@ -32,6 +32,15 @@ struct XMemCompatPhysicalLayoutLease;
 
 namespace pc_compat {
 
+// Captures live dependencies after any replay wait and keeps their publication
+// guard active through native enqueue. Both callbacks run under the queue lock.
+struct SubmissionLayoutAdmission {
+    void* context = nullptr;
+    HRESULT (*capture)(void*, std::vector<Microsoft::WRL::ComPtr<IUnknown>>&,
+        std::vector<std::shared_ptr<XMemCompatPhysicalLayoutLease>>&) noexcept = nullptr;
+    void (*release)(void*) noexcept = nullptr;
+};
+
 struct SubmissionTimings {
     uint64_t prepTicks = 0;
     uint64_t lockWaitTicks = 0;
@@ -213,7 +222,8 @@ public:
                     bool* nativeExecuted = nullptr,
                     UINT commonPrologueCount = 0,
                     std::span<const std::uint8_t> listNeedsDecayAfter = {},
-                    std::span<const std::shared_ptr<XMemCompatPhysicalLayoutLease>> physicalLayouts = {});
+                    std::span<const std::shared_ptr<XMemCompatPhysicalLayoutLease>> physicalLayouts = {},
+                    SubmissionLayoutAdmission admission = {});
 
     // Submit translated lists with optional GPU-completion callbacks and deferred
     // 64-bit writebacks. By default (waitForCpuVisibility == false), completion work
@@ -233,7 +243,8 @@ public:
                                   bool* nativeExecuted = nullptr,
                                   UINT commonPrologueCount = 0,
                                   std::span<const std::uint8_t> listNeedsDecayAfter = {},
-                                  std::span<const std::shared_ptr<XMemCompatPhysicalLayoutLease>> physicalLayouts = {});
+                                  std::span<const std::shared_ptr<XMemCompatPhysicalLayoutLease>> physicalLayouts = {},
+                                  SubmissionLayoutAdmission admission = {});
 
     // Attaches deferred GPU-completion work (callbacks + 64-bit writebacks) to an
     // already-submitted batch identified by completionValue (for example after

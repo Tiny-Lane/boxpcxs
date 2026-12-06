@@ -1857,6 +1857,11 @@ bool TryRecordTranslatedComputeOptimized(
         }
     }
     ScopedPhaseTimer subNativeRec(GetPhaseProfileCounters().computeSubNativeRecTicks);
+    if (indexesGlobalHeap && !self->RetainDirectlyIndexedHeap(state.viewHeap)) {
+        self->RecordFailure("ComputeDirectHeapRetention", 0u, nullptr, E_OUTOFMEMORY);
+        outReport = {Outcome::StrictRejected, E_OUTOFMEMORY, "translated-direct-heap-retention"};
+        return true;
+    }
     ID3D12RootSignature* const targetRoot = activePso->translatedRoot.Get();
     ID3D12PipelineState* const targetPso = activePso->pipeline.Get();
     ApplyOptComputePipelineBindings(

@@ -2980,6 +2980,9 @@ bool RetainTranslatedGraphicsBindings(
     } catch (...) {
         return false;
     }
+    if (cache::UsesDirectResourceHeap(plan.featureMask) && !list.RetainDirectlyIndexedHeap(viewHeap)) {
+        return false;
+    }
     if (cache.cmdList == list.desktop.Get() &&
         cache.recordingGeneration == list.recordingGeneration &&
         ClearAttachmentsMatchOmCache(list, cache)) {

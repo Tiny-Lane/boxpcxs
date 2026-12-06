@@ -2,6 +2,7 @@
 #include "../../../common/scarlett_page_mapping_abi.h"
 #include "gpu_keep_awake.h"
 #include "queue_async_sync.h"
+#include "queue_direct_heap_admission.h"
 #include "queue_execution_metrics.h"
 #include "queue_recorded_sync.h"
 #include "../../hwrt/scarlett_hwrt.h"
@@ -1748,6 +1749,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 std::vector<IUnknown*> tempAppend;
                 std::vector<IUnknown*> layoutObjects;
                 std::vector<mapped_identity::PhysicalLayoutLease> physicalLayouts;
+                std::vector<DirectDescriptorHeapBinding> directHeaps;
                 std::vector<KeepAliveDedupSlot> keepAliveDedup;
                 uint32_t keepAliveDedupGen = 0u;
                 size_t keepAliveDedupUsed = 0u;
@@ -1900,6 +1902,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     resetVec(tempAppend, 2048u);
                     resetVec(layoutObjects, 4096u);
                     resetVec(physicalLayouts, 64u);
+                    resetVec(directHeaps, 64u);
                     if (keepAliveDedup.capacity() > 16384u) {
                         std::vector<KeepAliveDedupSlot>{}.swap(keepAliveDedup);
                         keepAliveDedupGen = 0u;
@@ -2947,11 +2950,23 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                             result = E_OUTOFMEMORY;
                         }
                     }
-                    if (SUCCEEDED(result) && HasWritableBufferBackingLayouts()) {
+                    if (SUCCEEDED(result)) {
                         try {
                             auto& objects = tlExecScratch.layoutObjects;
                             auto& layouts = tlExecScratch.physicalLayouts;
+                            const bool hasLayouts = HasWritableBufferBackingLayouts();
                             for (const auto* list : guardedLists) {
+                                if (list->descriptors) {
+                                    for (const auto& heap : list->boundDescriptorHeaps) {
+                                        if (!heap.directlyIndexed) continue;
+                                        const DirectDescriptorHeapBinding binding{list->descriptors.get(), heap.native};
+                                        auto& heaps = tlExecScratch.directHeaps;
+                                        if (std::find(heaps.begin(), heaps.end(), binding) == heaps.end()) {
+                                            heaps.push_back(binding);
+                                        }
+                                    }
+                                }
+                                if (!hasLayouts) continue;
                                 if (list->recordingOwner) {
                                     for (const auto& object : list->segmentObjects) objects.push_back(object.Get());
                                     list->computeRecording.AppendSubmissionObjects(objects);
@@ -2973,12 +2988,13 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         }
                     }
                     const auto& layouts = tlExecScratch.physicalLayouts;
+                    DirectHeapAdmission heapAdmission(tlExecScratch.directHeaps);
                     if (SUCCEEDED(result) && !anyTimestamps) {
                         result = self->submission.ExecuteWithCompletion(
                             static_cast<UINT>(native.size()), native.data(), std::move(completionOpts),
                             completionFenceOut, keepAlive, allListDevicesValidated,
                             /*keepAliveAlreadyDeduplicated=*/true, subTimingsPtr,
-                            &readbackOrder.nativeExecuted, prologueCount, decayAfter, layouts);
+                            &readbackOrder.nativeExecuted, prologueCount, decayAfter, layouts, heapAdmission.Callbacks());
                         completionAttached = hasAsyncCompletionWork && SUCCEEDED(result) && completionFence != 0ull;
                     } else if (SUCCEEDED(result)) {
                         result = pc_compat::ScarlettTimestampReadback::SubmitAndPublish(
@@ -2987,7 +3003,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                             completionFenceOut, &readbackOrder.nativeExecuted, prologueCount,
                             [](const void* context, UINT64 fenceValue) noexcept {
                                 (*static_cast<decltype(finishUmaHandoff)*>(context))(fenceValue);
-                            }, &finishUmaHandoff, layouts);
+                            }, &finishUmaHandoff, layouts, heapAdmission.Callbacks());
                         if (completionFence != 0ull && hasAsyncCompletionWork &&
                             (!hasAnyAfterSnapshot || SUCCEEDED(result))) {
                             const HRESULT completionResult = self->submission.AttachDeferredCompletion(

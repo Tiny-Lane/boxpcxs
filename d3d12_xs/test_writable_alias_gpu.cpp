@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <d3dcompiler.h>
+#include <dxcapi.h>
 #include <exception>
 #include <memory>
 #include <span>
@@ -541,6 +542,131 @@ bool RunQueueDependencyOracle(FamilyFixture& fixture)
     return true;
 }
 
+bool RunDirectHeapQueueOracle(FamilyFixture& fixture, const char* compilerPath)
+{
+    static constexpr char shader[] =
+        "cbuffer Params : register(b0) { uint offset; };\n"
+        "RWByteAddressBuffer result : register(u0);\n"
+        "[numthreads(1,1,1)] void main() {\n"
+        "    ByteAddressBuffer input = ResourceDescriptorHeap[0];\n"
+        "    result.Store(0, input.Load(offset));\n"
+        "}\n";
+    const HMODULE compiler = LoadLibraryExA(compilerPath, nullptr,
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    const auto createCompiler = compiler ? std::bit_cast<DxcCreateInstanceProc>(
+        GetProcAddress(compiler, "DxcCreateInstance")) : nullptr;
+    ComPtr<IDxcCompiler3> dxc;
+    CHECK(createCompiler && SUCCEEDED(createCompiler(CLSID_DxcCompiler, IID_PPV_ARGS(&dxc))));
+    const DxcBuffer source{shader, sizeof(shader) - 1u, DXC_CP_UTF8};
+    LPCWSTR arguments[]{L"-E", L"main", L"-T", L"cs_6_6"};
+    ComPtr<IDxcResult> result;
+    ComPtr<IDxcBlob> bytecode;
+    HRESULT compileStatus = E_FAIL;
+    CHECK(SUCCEEDED(dxc->Compile(&source, arguments, static_cast<UINT>(std::size(arguments)), nullptr,
+              IID_PPV_ARGS(&result))) && SUCCEEDED(result->GetStatus(&compileStatus)) && SUCCEEDED(compileStatus) &&
+          SUCCEEDED(result->GetResult(bytecode.GetAddressOf())));
+
+    D3D12_ROOT_PARAMETER params[2]{};
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[0].Constants = {0u, 0u, 1u};
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    const D3D12_ROOT_SIGNATURE_DESC rootDesc{static_cast<UINT>(std::size(params)), params, 0u, nullptr,
+        D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED};
+    const HMODULE runtime = GetModuleHandleW(L"d3d12.dll");
+    const auto serialize = std::bit_cast<decltype(&D3D12SerializeRootSignature)>(
+        GetProcAddress(runtime, "D3D12SerializeRootSignature"));
+    ComPtr<ID3DBlob> serialized;
+    ComPtr<ID3D12RootSignature> root;
+    CHECK(serialize && SUCCEEDED(serialize(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, serialized.GetAddressOf(), nullptr)) &&
+          SUCCEEDED(fixture.device.CreateRootSignature(0u, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+              IID_PPV_ARGS(root.GetAddressOf()))));
+    D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc{};
+    psoDesc.pRootSignature = root.Get();
+    psoDesc.CS = {bytecode->GetBufferPointer(), bytecode->GetBufferSize()};
+    ComPtr<ID3D12PipelineState> pso;
+    CHECK(SUCCEEDED(fixture.device.CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&pso))));
+
+    constexpr UINT bytes = sizeof(UINT);
+    constexpr UINT offset = static_cast<UINT>(kSharedWordOffset);
+    constexpr UINT staleOffset = offset + 256u;
+    const auto expected = std::span(fixture.expected).subspan(offset, bytes);
+    CHECK(std::memcmp(expected.data(), fixture.expected.data() + staleOffset, bytes) != 0);
+    const auto bridge = std::make_shared<ScarlettDescriptorBridge>(&fixture.device, fixture.registry);
+    const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4u,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+    std::unique_ptr<ScarlettDescriptorBridge::Heap> translated;
+    CHECK(SUCCEEDED(bridge->CreateHeap(heapDesc, {}, translated)) && translated->DirectVisibleCount() > 0u);
+    const D3D12_CPU_DESCRIPTOR_HANDLE slot{translated->CpuStart()};
+    const std::unique_ptr<ScarlettDescriptorHeap, decltype(&ScarlettDescriptorHeap::Release)> heap(
+        new ScarlettDescriptorHeap{GetScarlettDescriptorHeapVTable(), {}, 0u, {}, bridge, std::move(translated)},
+        ScarlettDescriptorHeap::Release);
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+    srv.Format = DXGI_FORMAT_R32_TYPELESS;
+    srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv.Buffer = {0ull, static_cast<UINT>(kWindows[kLeft].width / sizeof(UINT)), 0u, D3D12_BUFFER_SRV_FLAG_RAW};
+    CHECK(SUCCEEDED(bridge->CreateShaderResourceView(nullptr, &srv, slot)));
+
+    constexpr auto type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    const D3D12_COMMAND_QUEUE_DESC queueDesc{type, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
+    ComPtr<ID3D12CommandQueue> native;
+    ComPtr<ID3D12Resource> output, readback;
+    ComPtr<ID3D12Fence> fence;
+    CHECK(SUCCEEDED(fixture.device.CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&native))) &&
+          SUCCEEDED(CreateBuffer(fixture.device, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON,
+              BufferDesc(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), output)) &&
+          SUCCEEDED(CreateBuffer(fixture.device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
+              BufferDesc(bytes), readback)) && SUCCEEDED(fixture.device.CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))));
+    const std::unique_ptr<ScarlettCommandQueue, decltype(&ScarlettCommandQueue::Release)> queue(
+        new ScarlettCommandQueue{GetScarlettCommandQueueVTable(), 0u, 1u, type, native, {}},
+        ScarlettCommandQueue::Release);
+    const std::unique_ptr<void, decltype(&CloseHandle)> event(CreateEventW(nullptr, FALSE, FALSE, nullptr), CloseHandle);
+    CHECK(event);
+    const auto wait = [&](UINT64 value) {
+        return SUCCEEDED(fence->SetEventOnCompletion(value, event.get())) && WaitForSingleObject(event.get(), 5000u) == WAIT_OBJECT_0;
+    };
+    const auto record = [&](Recording& recording, UINT readOffset) {
+        CHECK(recording.Open(fixture, type));
+        auto& list = *recording.list;
+        list.descriptors = bridge;
+        void* const heaps[]{heap.get()};
+        ScarlettCommandList::SetDescriptorHeapsX(&list, 1u, heaps);
+        CHECK(list.RetainDirectlyIndexedHeap(heap->Visible()));
+        list.desktop->SetComputeRootSignature(root.Get());
+        list.desktop->SetPipelineState(pso.Get());
+        list.desktop->SetComputeRoot32BitConstant(0u, readOffset, 0u);
+        list.desktop->SetComputeRootUnorderedAccessView(1u, output->GetGPUVirtualAddress());
+        list.desktop->Dispatch(1u, 1u, 1u);
+        const D3D12_RESOURCE_BARRIER toCopy{D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            {.Transition = {output.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE}}};
+        list.desktop->ResourceBarrier(1u, &toCopy);
+        list.desktop->CopyBufferRegion(readback.Get(), 0ull, output.Get(), 0ull, bytes);
+        return recording.Close();
+    };
+    Recording live, stale;
+    CHECK(record(live, offset) && record(stale, staleOffset));
+    // A direct-indexed descriptor is live until execution. Install the shared
+    // backing after Close and let the title queue discover its dependency.
+    CHECK(SUCCEEDED(bridge->CreateShaderResourceView(fixture.views[kLeft].Get(), &srv, slot)));
+    void* const liveLists[]{live.list.get()};
+    ScarlettCommandQueue::ExecuteCommandListsX(queue.get(), 1u, liveLists, 0ull, 0u);
+    CHECK(SUCCEEDED(ScarlettCommandQueue::Signal(queue.get(), fence.Get(), 1ull)) &&
+          wait(1ull) && CheckReadback(*readback.Get(), expected));
+    CHECK(fixture.physical.RemapPage(kLeft, 2u, 8u) && fixture.physical.RemapPage(kLeft, 2u, 4u));
+    const auto& counters = GetPhaseProfileCounters();
+    const auto failures = counters.execListsFailedCount.load(std::memory_order_relaxed);
+    void* const staleLists[]{stale.list.get()};
+    ScarlettCommandQueue::ExecuteCommandListsX(queue.get(), 1u, staleLists, 0ull, 0u);
+    DrainOrderedAsyncSubmitLaneForGlobalSync();
+    CHECK(SUCCEEDED(native->Signal(fence.Get(), 2ull)) && wait(2ull) && CheckReadback(*readback.Get(), expected));
+    CHECK(counters.execListsFailedCount.load(std::memory_order_relaxed) == failures + 1ull &&
+          counters.execListsLastFailedHr.value.load(std::memory_order_relaxed) ==
+              static_cast<UINT32>(HRESULT_FROM_WIN32(ERROR_RETRY)));
+    std::puts("PASS: direct indexing sees the heap published after Close and rejects its stale physical layout before enqueue");
+    return true;
+}
+
 bool CreateIndirectConsumer(ID3D12Device& device, ComPtr<ID3D12RootSignature>& root,
     ComPtr<ID3D12PipelineState>& pipeline, ComPtr<ID3D12CommandSignature>& signature)
 {
@@ -681,12 +807,13 @@ try {
     const bool lateJoin = argc == 2 && std::strcmp(argv[1], "--join") == 0;
     const bool indirect = argc == 2 && std::strcmp(argv[1], "--indirect") == 0;
     const bool titleQueue = argc == 2 && std::strcmp(argv[1], "--queue") == 0;
+    const bool directHeap = argc == 3 && std::strcmp(argv[1], "--direct-heap") == 0;
     const bool requireDependencies = argc == 2 && std::strcmp(argv[1], "--require") == 0;
-    if (argc != 1 && !lateJoin && !indirect && !titleQueue && !requireDependencies) {
-        std::fputs("usage: d3d12_xs_writable_alias_gpu_test.exe [--require|--join|--indirect|--queue]\n", stderr);
+    if (argc != 1 && !lateJoin && !indirect && !titleQueue && !directHeap && !requireDependencies) {
+        std::fputs("usage: d3d12_xs_writable_alias_gpu_test.exe [--require|--join|--indirect|--queue|--direct-heap <dxcompiler.dll>]\n", stderr);
         return 2;
     }
-    const bool strict = lateJoin || indirect || titleQueue || requireDependencies;
+    const bool strict = lateJoin || indirect || titleQueue || directHeap || requireDependencies;
     PhysicalFixture physical;
     ComPtr<ID3D12Device> device;
     if (!physical.Load() || !CreateNativeDevice(device)) {
@@ -703,6 +830,7 @@ try {
     if (lateJoin) return RunLateJoinOracle(fixture, reader) ? 0 : 1;
     if (indirect) return RunProjectedIndirectOracle(fixture, producer) ? 0 : 1;
     if (titleQueue) return RunQueueDependencyOracle(fixture) ? 0 : 1;
+    if (directHeap) return RunDirectHeapQueueOracle(fixture, argv[2]) ? 0 : 1;
     return RunRemapOracle(fixture, reader) ? 0 : 1;
 } catch (const std::exception& error) {
     std::fprintf(stderr, "FAIL writable alias GPU oracle: %s\n", error.what());

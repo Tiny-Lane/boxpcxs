@@ -171,7 +171,8 @@ public:
                                     UINT commonPrologueCount = 0,
                                     void (*beforePublicationWait)(const void*, UINT64) noexcept = nullptr,
                                     const void* publicationWaitContext = nullptr,
-                                    std::span<const std::shared_ptr<XMemCompatPhysicalLayoutLease>> physicalLayouts = {});
+                                    std::span<const std::shared_ptr<XMemCompatPhysicalLayoutLease>> physicalLayouts = {},
+                                    SubmissionLayoutAdmission admission = {});
 
 private:
     static constexpr UINT kQueriesPerChunk = 64;

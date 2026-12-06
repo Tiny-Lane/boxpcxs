@@ -1198,12 +1198,14 @@ struct ScarlettCommandList {
     struct BoundDescriptorHeap {
         ID3D12DescriptorHeap* native = nullptr;
         ComPtr<IUnknown> owner;
+        bool directlyIndexed = false;
 
         BoundDescriptorHeap() = default;
         explicit BoundDescriptorHeap(ID3D12DescriptorHeap* visible, IUnknown* titleOwner = nullptr) noexcept
             : native(visible), owner(titleOwner ? titleOwner : visible) {}
     };
     std::vector<BoundDescriptorHeap> boundDescriptorHeaps;
+    bool RetainDirectlyIndexedHeap(ID3D12DescriptorHeap* heap) noexcept;
     std::shared_ptr<pipeline_binding::GraphicsPipelineRegistry> pipelineRegistry;
     pipeline_binding::GraphicsPipelineRecording graphicsRecording;
     std::shared_ptr<pc_compat::scarlett_compute::ComputePipelineRegistry> computeRegistry;

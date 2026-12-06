@@ -1835,6 +1835,29 @@ HRESULT STDMETHODCALLTYPE VTableResetX(
 
 } // namespace
 
+bool ScarlettCommandList::RetainDirectlyIndexedHeap(ID3D12DescriptorHeap* heap) noexcept
+{
+    if (!heap) return true;
+    auto existing = std::find_if(boundDescriptorHeaps.begin(), boundDescriptorHeaps.end(),
+        [heap](const BoundDescriptorHeap& bound) { return bound.native == heap; });
+    if (existing != boundDescriptorHeaps.end() && existing->directlyIndexed) return true;
+    const auto titleOwner = descriptors && (existing == boundDescriptorHeaps.end() || existing->owner.Get() == heap)
+        ? descriptors->AcquireTitleHeapOwner(heap) : nullptr;
+    try {
+        if (existing == boundDescriptorHeaps.end()) {
+            existing = boundDescriptorHeaps.emplace(boundDescriptorHeaps.end(), heap, titleOwner.Get());
+        } else if (titleOwner) {
+            existing->owner = titleOwner;
+        }
+        existing->directlyIndexed = true;
+        return true;
+    } catch (const std::bad_alloc&) {
+        return false;
+    } catch (const std::length_error&) {
+        return false;
+    }
+}
+
 void STDMETHODCALLTYPE ScarlettCommandList::SetDescriptorHeapsX(ScarlettCommandList* self, UINT count,
                                                                 void* const* heaps)
 {
@@ -2061,6 +2084,9 @@ HRESULT SealValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& sid
         side.ClearPerResetCaches();
         self->recordingPrefixes.push_back(std::move(owned));
         self->desktop = std::move(next);
+        // Preserve the active heap bindings, but the recorded accesses now
+        // belong to the sealed prefix. The new segment records its own uses.
+        for (auto& heap : self->boundDescriptorHeaps) heap.directlyIndexed = false;
         self->ResetCachedDesktopInterfaces();
         self->desktopGfxCache.InvalidateAll();
         self->ClearStagedIbFastCache();
@@ -2788,6 +2814,12 @@ void STDMETHODCALLTYPE VTableExecuteBundle(ScarlettCommandList* self, ID3D12Grap
             FAILED(pipeline_binding::detail::ValidateVtableRecording(wrapper->stream))) {
             self->RecordFailure("ExecuteBundle", 0xD8, _ReturnAddress(), DXGI_ERROR_INVALID_CALL);
             return;
+        }
+        for (const auto& heap : wrapper->boundDescriptorHeaps) {
+            if (heap.directlyIndexed && !self->RetainDirectlyIndexedHeap(heap.native)) {
+                self->RecordFailure("ExecuteBundle", 0xD8, _ReturnAddress(), E_OUTOFMEMORY);
+                return;
+            }
         }
         bundle = wrapper->desktop.Get();
     }

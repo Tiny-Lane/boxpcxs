@@ -150,6 +150,26 @@ bool HasWritableBufferBackingLayouts() noexcept
     return gWritableBufferLayoutCount.load(std::memory_order_acquire) != 0u;
 }
 
+std::shared_lock<SrwLock> LockWithoutWritableBufferBackings()
+{
+    auto& index = *WritableBufferLayouts();
+    std::shared_lock lock(index.mutex);
+    if (!index.byBacking.empty()) lock.unlock();
+    return lock;
+}
+
+void CollectWritableBufferBackingIdentities(std::vector<const ID3D12Resource*>& backings)
+{
+    backings.clear();
+    if (!HasWritableBufferBackingLayouts()) return;
+    const auto& index = *WritableBufferLayouts();
+    SrwSharedGuard lock(index.mutex);
+    backings.reserve(index.byBacking.size());
+    for (const auto& entry : index.byBacking) {
+        backings.push_back(static_cast<const ID3D12Resource*>(entry.first));
+    }
+}
+
 void AppendWritableBufferBackingLayouts(std::span<IUnknown* const> retainedObjects,
     std::vector<mapped_identity::PhysicalLayoutLease>& layouts)
 {

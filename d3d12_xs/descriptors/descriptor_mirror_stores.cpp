@@ -2902,6 +2902,49 @@ Microsoft::WRL::ComPtr<IUnknown> ScarlettDescriptorBridge::AcquireTitleHeapOwner
     return owner;
 }
 
+void ScarlettDescriptorBridge::AppendDirectHeapBufferReferences(
+    ID3D12DescriptorHeap* visibleHeap, std::span<const ID3D12Resource* const> backings,
+    std::vector<Microsoft::WRL::ComPtr<IUnknown>>& retained) const
+{
+    const auto& viewHeaps = heapsByType_[static_cast<size_t>(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)];
+    const Heap* heap = FindVisibleViewHeap(viewHeaps, visibleHeap);
+    if (!heap || !heap->viewStripes_) return;
+
+    // The publication lock freezes both the native descriptors and their
+    // reverse index. Walk only slots that reference a shared backing.
+    std::unordered_set<ID3D12Resource*> seen;
+    const auto keep = [&](ID3D12Resource* resource) {
+        if (resource && seen.insert(resource).second) retained.emplace_back(resource);
+    };
+    const auto visitSlot = [&](const NativeViewResIndexEntry& entry) {
+        if (entry.heap != heap || entry.slot >= heap->DirectVisibleCount() ||
+            heap->initialized_[entry.slot].load(std::memory_order_acquire) != Heap::kSlotStateNative) return;
+        const auto& views = heap->ViewStripe(entry.slot).views;
+        const auto view = views.find(entry.slot);
+        if (view == views.end() || !view->second) return;
+        keep(view->second->resource.Get());
+        keep(view->second->counter.Get());
+        keep(view->second->viewAddressSource.Get());
+        for (const auto* shadows : {&heap->uavShadowSlots_, &heap->rawTwinShadowSlots_}) {
+            if (const auto shadow = shadows->find(entry.slot); shadow != shadows->end()) {
+                keep(shadow->second.shadowResource.Get());
+                keep(shadow->second.sourceNativeResource.Get());
+            }
+        }
+    };
+    for (const auto* backing : backings) {
+        const auto& shard = NativeViewResIndexShardFor(backing);
+        const auto found = shard.entries.find(backing);
+        if (found == shard.entries.end()) continue;
+        const auto& slots = found->second;
+        if (slots.large) {
+            for (const auto& slot : *slots.large) visitSlot(slot);
+        } else {
+            for (size_t i = 0u; i < slots.smallCount; ++i) visitSlot(slots.inlineItems[i]);
+        }
+    }
+}
+
 ID3D12Resource* ScarlettDescriptorBridge::AcquireLiveStrideBufferForNativeHeap(ID3D12DescriptorHeap* nativeVisibleHeap) const noexcept
 {
     if (!nativeVisibleHeap || !device_) return nullptr;

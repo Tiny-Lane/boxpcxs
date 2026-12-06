@@ -193,6 +193,16 @@ public:
         }
     }
 
+    bool try_lock() noexcept
+    {
+        for (size_t i = 0u; i < kStripes; ++i) {
+            if (stripes_[i].m.try_lock()) continue;
+            while (i != 0u) stripes_[--i].m.unlock();
+            return false;
+        }
+        return true;
+    }
+
     void lock_shared() noexcept
     {
         stripes_[BridgeThreadStripeSeed() & (kStripes - 1u)].m.lock_shared();
@@ -2318,6 +2328,16 @@ public:
 
     void SetTitleHeapOwner(Heap& heap, d3d12_internal::ScarlettDescriptorHeap* owner) noexcept;
     ComPtr<IUnknown> AcquireTitleHeapOwner(ID3D12DescriptorHeap* visibleHeap) const noexcept;
+
+    // The queue must hold this lock from slot inspection through native enqueue.
+    // Never wait for bridge writers while holding the native queue lock.
+    auto TryLockDescriptorPublication() const noexcept
+    {
+        return std::unique_lock(mutex_, std::try_to_lock);
+    }
+    void AppendDirectHeapBufferReferences(
+        ID3D12DescriptorHeap* visibleHeap, std::span<const ID3D12Resource* const> backings,
+        std::vector<ComPtr<IUnknown>>& retained) const;
 
     // Bounded synchronous materialization of pending-raw and deferred UMA texture
     // slots on visibleHeap (or all shader-visible CBV_SRV_UAV heaps if nullptr)
