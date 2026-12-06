@@ -2839,7 +2839,6 @@ struct SelectiveUavProfCounters {
     std::atomic<UINT64> aliasCopyGroups{0ull};
     std::atomic<UINT64> aliasPlanRetries{0ull};
     std::atomic<UINT64> aliasPlanSnapshots{0ull};
-    StripedAtomicU64<16u> aliasPlanBoundedNoAliasHits{};
 };
 
 SelectiveUavProfCounters g_selectiveUavProf{};
@@ -3644,36 +3643,30 @@ struct BufferAliasMetaCache {
         UINT64 dstOff = 0ull;
         UINT64 ovBytes = 0ull;
         uint8_t status = 0u;
-        // An empty key covers the whole registration. A bounded key can
-        // represent only a negative result for that window.
-        AliasWriteWindow window{};
     };
     std::array<std::array<Entry, kWays>, kSets> sets{};
     std::array<uint8_t, kSets> nextWay{};
 
-    static size_t SetIndex(const ID3D12Resource* native, UINT64 token, AliasWriteWindow window) noexcept
+    static size_t SetIndex(const ID3D12Resource* native, UINT64 token) noexcept
     {
         const uint64_t h =
             (reinterpret_cast<uintptr_t>(native) * 11400714819323198485ull) ^
             (token * 14029467366897019727ull);
-        const uint64_t windowHash = window.Empty() ? 0ull :
-            (window.begin * 9650029242287828579ull) ^ (window.end * 2870177450012600261ull);
-        return static_cast<size_t>((h ^ windowHash) >> 55u) & (kSets - 1u);
+        return static_cast<size_t>(h >> 55u) & (kSets - 1u);
     }
 
     const Entry* Lookup(
         const ID3D12Resource* srcNative, UINT64 srcToken,
-        UINT64 bufMutEpoch, UINT64 xmemMapGen, AliasWriteWindow window = {}) const noexcept
+        UINT64 bufMutEpoch, UINT64 xmemMapGen) const noexcept
     {
-        const auto& ways = sets[SetIndex(srcNative, srcToken, window)];
+        const auto& ways = sets[SetIndex(srcNative, srcToken)];
         for (size_t w = 0u; w < kWays; ++w) {
             const Entry& e = ways[w];
             if (e.status != 0u &&
                 e.srcNative == srcNative &&
                 e.srcToken == srcToken &&
                 e.bufMutEpoch == bufMutEpoch &&
-                e.xmemMapGen == xmemMapGen &&
-                e.window.begin == window.begin && e.window.end == window.end) {
+                e.xmemMapGen == xmemMapGen) {
                 return &e;
             }
         }
@@ -3682,11 +3675,10 @@ struct BufferAliasMetaCache {
 
     void Insert(const Entry& entry) noexcept
     {
-        const size_t setIdx = SetIndex(entry.srcNative, entry.srcToken, entry.window);
+        const size_t setIdx = SetIndex(entry.srcNative, entry.srcToken);
         auto& ways = sets[setIdx];
         for (size_t w = 0u; w < kWays; ++w) {
-            if (ways[w].srcNative == entry.srcNative && ways[w].srcToken == entry.srcToken &&
-                ways[w].window.begin == entry.window.begin && ways[w].window.end == entry.window.end) {
+            if (ways[w].srcNative == entry.srcNative && ways[w].srcToken == entry.srcToken) {
                 ways[w] = entry;
                 return;
             }
@@ -4714,15 +4706,6 @@ HRESULT BuildComputeUavAliasPlan(
             });
         const auto* cacheHit = cacheable ? tls.bufferAliasMetaCache.Lookup(
             source, meta.token, bufMutEpoch, curXmemMapGen) : nullptr;
-        const auto boundedWindow = cacheable && !coversAllBindings
-            ? window.ClipTo(meta.nativeBaseOffset, BufferAliasSourceWidth(meta)) : AliasWriteWindow{};
-        if (!cacheHit && !boundedWindow.Empty() &&
-            tls.bufferAliasMetaCache.Lookup(source, meta.token, bufMutEpoch, curXmemMapGen, boundedWindow)) {
-            if (IsPhaseProfileEnabledFast()) {
-                g_selectiveUavProf.aliasPlanBoundedNoAliasHits.fetch_add(1ull, std::memory_order_relaxed);
-            }
-            continue;
-        }
         if (cacheHit) {
             if (cacheHit->status == BufferAliasMetaCache::kNoAlias) {
                 noAliasForList(true);
@@ -4765,9 +4748,9 @@ HRESULT BuildComputeUavAliasPlan(
             }
             MergeEquivalentBufferAliasTargets(targets);
         }
-        // Reuse a negative result only for the identical clipped window.
-        // Positive results and the per-list skip still require full coverage.
-        if (cacheable && !resolvedFromCache && (coversAllBindings || !boundedWindow.Empty())) {
+        // Both caches describe all registrations of a resource. A narrow
+        // observation must not suppress a later write outside its window.
+        if (cacheable && coversAllBindings && !resolvedFromCache) {
             BufferAliasMetaCache::Entry cached{};
             cached.srcNative = source;
             cached.srcToken = meta.token;
@@ -4775,12 +4758,11 @@ HRESULT BuildComputeUavAliasPlan(
             cached.xmemMapGen = curXmemMapGen;
             if (targets.empty()) {
                 cached.status = BufferAliasMetaCache::kNoAlias;
-                if (!coversAllBindings) cached.window = boundedWindow;
                 tls.bufferAliasMetaCache.Insert(cached);
-                if (coversAllBindings) noAliasForList(true);
+                noAliasForList(true);
                 continue;
             }
-            if (coversAllBindings && targets.size() == 1u) {
+            if (targets.size() == 1u) {
                 const auto& target = targets.front();
                 cached.status = BufferAliasMetaCache::kHasAlias;
                 cached.dstNativeRaw = target.resolved.native.Get();
@@ -5079,7 +5061,7 @@ bool FormatSelectiveUavReadbackProfile(char* outBuf, size_t outBufBytes, double 
         // Bounded times are nested under prep. Each subphase counts its own attempts.
         "bounded=%llu(%.2fms) boundedMeta=%llu(%.2fms) boundedCoverage=%llu(%.2fms) "
         "boundedProbe=%llu(%.2fms) boundedAlias=%llu(%.2fms) boundedValidate=%llu(%.2fms) "
-        "boundedStageRecord=%llu(%.2fms) aliasPlanBoundedNoAliasHits=%llu\n",
+        "boundedStageRecord=%llu(%.2fms)\n",
         loadMs(g_selectiveUavProf.prepTicks),
         loadMs(g_selectiveUavProf.metaTicks),
         loadMs(g_selectiveUavProf.accessTicks),
@@ -5111,8 +5093,7 @@ bool FormatSelectiveUavReadbackProfile(char* outBuf, size_t outBufBytes, double 
         loadCount(g_selectiveUavProf.boundedProbeCalls), loadMs(g_selectiveUavProf.boundedProbeTicks),
         loadCount(g_selectiveUavProf.boundedAliasCalls), loadMs(g_selectiveUavProf.boundedAliasTicks),
         loadCount(g_selectiveUavProf.boundedValidateCalls), loadMs(g_selectiveUavProf.boundedValidateTicks),
-        loadCount(g_selectiveUavProf.boundedStageRecordCalls), loadMs(g_selectiveUavProf.boundedStageRecordTicks),
-        loadCount(g_selectiveUavProf.aliasPlanBoundedNoAliasHits));
+        loadCount(g_selectiveUavProf.boundedStageRecordCalls), loadMs(g_selectiveUavProf.boundedStageRecordTicks));
     return n > 0;
 }
 
