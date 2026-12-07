@@ -1074,7 +1074,8 @@ __forceinline UINT64 HashPageWbAvx2Body(const std::byte* data, size_t bytes, boo
             vOr = _mm256_or_si256(vOr, d0);
         }
         v0 = _mm256_add_epi64(_mm256_mul_epu32(_mm256_xor_si256(v0, d0), kMul0), _mm256_srli_epi64(d0, 32));
-        v0 = _mm256_xor_si256(v0, _mm256_shuffle_epi32(v0, _MM_SHUFFLE(1, 0, 3, 2)));
+        v1 = _mm256_xor_si256(v1, _mm256_add_epi64(v0, _mm256_slli_epi64(v0, 17)));
+        v0 = _mm256_add_epi64(v0, _mm256_shuffle_epi32(v1, _MM_SHUFFLE(2, 3, 0, 1)));
     }
 
     const __m256i m01 = _mm256_xor_si256(v0, _mm256_add_epi64(v1, _mm256_slli_epi64(v1, 13)));
@@ -2508,6 +2509,36 @@ bool IsUmaBufferKnownSkipForBindless(const ID3D12Resource* nativeBuffer) noexcep
     return skipKind != 0u;
 }
 
+namespace {
+
+void StampRadixRangeChunkedExistingLeaves(
+    pc_compat::UmaPageEpochRadix& radix,
+    UINT64 startVa,
+    UINT64 endVa,
+    uint64_t epoch) noexcept
+{
+    if (epoch == 0ull || endVa <= startVa || endVa <= 0x10000ull) {
+        return;
+    }
+    const UINT64 clampedStart = (startVa < 0x10000ull) ? 0x10000ull : startVa;
+    const UINT64 totalBytes = endVa - clampedStart;
+    constexpr UINT64 kMaxChunkedRangeBytes = 64ull * 1024ull * 1024ull * 1024ull;
+    if (totalBytes > kMaxChunkedRangeBytes) {
+        radix.StampGlobal(epoch);
+        return;
+    }
+    constexpr UINT64 kChunkBytes = pc_compat::UmaPageEpochRadix::kMaxDirectStampRangeBytes;
+    UINT64 cur = clampedStart;
+    while (cur < endVa) {
+        const UINT64 rem = endVa - cur;
+        const UINT64 chunk = (rem > kChunkBytes) ? kChunkBytes : rem;
+        radix.StampRangeExistingLeavesOnly(cur, chunk, epoch);
+        cur += chunk;
+    }
+}
+
+} // namespace
+
 void MarkDirectStorageDirtyRange(UINT64 titleOrCpuVa, UINT64 sizeBytes) noexcept
 {
     if (titleOrCpuVa < 0x10000ull || sizeBytes == 0ull) {
@@ -2525,15 +2556,18 @@ void MarkDirectStorageDirtyRange(UINT64 titleOrCpuVa, UINT64 sizeBytes) noexcept
         pc_compat::UmaPageEpochRadix::ScopedStamp stamp(radix);
         const uint64_t epoch = stamp.Epoch();
 
-        // Stamp ONLY already-allocated L2 leaves overlapping [titleOrCpuVa, end).
-        // Every tracked UMA buffer pre-allocates its covering L2 leaves before marking
-        // itself landed/clean, so non-buffer DirectStorage texture/audio reads allocate 0 bytes.
-        radix.StampRangeExistingLeavesOnly(titleOrCpuVa, end - titleOrCpuVa, epoch);
+        // Stamp ONLY already-allocated L2 leaves overlapping [titleOrCpuVa, end) in
+        // <= 256 MiB chunks so large (> 256 MiB) ranges never trigger a process-wide
+        // StampGlobal storm across unrelated WriteWatch buffers.
+        StampRadixRangeChunkedExistingLeaves(radix, titleOrCpuVa, end, epoch);
 
         const UINT64 spanPages64k = ((lastPage - firstPage) >> kLargePageShift) + 1ull;
         if (spanPages64k > kMaxRadixWalkPages) {
             roGuard.DisarmAll();
-            radix.StampGlobal(epoch);
+            const bool spanFits = (spanPages64k <= (UINT64_MAX >> kLargePageShift));
+            if (spanFits && pc_compat::IsAddressInStreamingPagePool(firstPage, spanPages64k << kLargePageShift)) {
+                radix.StampGlobal(epoch);
+            }
         } else {
             const UINT64 spanBytes = spanPages64k << kLargePageShift;
             roGuard.DisarmRange(firstPage, spanBytes);
@@ -2870,6 +2904,7 @@ void NoteGpuReadbackLandedIntoTitleRange(
     // caused by our own readback Publish() memcpy into UmaPageEpochRadix now so
     // sibling buffers stay notified while sourceNative advances past its own write
     // instead of re-uploading stale N-1 readback bytes on the next submission.
+    bool nativeWwWasClean = false;
     if (trackSelf && rec->domain == SyncDomain::XmemWriteWatch &&
         rec->cpuBaseAddr >= 0x10000ull && rec->titleBaseAddr >= 0x10000ull) {
         const UINT64 chEnd = (changedBytes <= UINT64_MAX - changedStartVa)
@@ -2914,9 +2949,11 @@ void NoteGpuReadbackLandedIntoTitleRange(
             postObs);
         if (st == pc_compat::ScarlettWriteWatchJournal::QueryStatus::Ok &&
             rec->nativeWwPreReadbackCleanEpoch != 0ull &&
-            rec->nativeWwEpoch <= rec->nativeWwPreReadbackCleanEpoch &&
-            postObs > rec->nativeWwEpoch) {
-            rec->nativeWwEpoch = postObs;
+            rec->nativeWwEpoch <= rec->nativeWwPreReadbackCleanEpoch) {
+            nativeWwWasClean = true;
+            if (postObs > rec->nativeWwEpoch) {
+                rec->nativeWwEpoch = postObs;
+            }
         }
         rec->nativeWwPreReadbackCleanEpoch = 0ull;
     }
@@ -2931,12 +2968,27 @@ void NoteGpuReadbackLandedIntoTitleRange(
         if (wholeWasClean && rec->syncedEpoch < postEpoch) {
             rec->syncedEpoch = postEpoch;
         }
+        const auto isPageCleanBeforeReadback = [&](size_t p) noexcept -> bool {
+            if (rec->domain == SyncDomain::NativeWriteWatch) {
+                return nativeWwWasClean;
+            }
+            if (rec->domain == SyncDomain::XmemWriteWatch) {
+                if (rec->blockSyncedEpoch.empty()) {
+                    return wholeWasClean;
+                }
+                const size_t blk = p >> 4u;
+                return blk >= firstBlk && blk <= lastBlk &&
+                       (blk - firstBlk) < blockWasClean.size() &&
+                       blockWasClean[blk - firstBlk] != 0u;
+            }
+            return true;
+        };
         const UINT64 chEnd = (changedBytes <= UINT64_MAX - changedStartVa)
             ? (changedStartVa + changedBytes)
             : UINT64_MAX;
-        // Re-hash touched 4 KiB sub-pages of non-projected sourceNative buffers so the next
-        // submit's hash-diff reclaim never mistakes freshly-landed GPU readback bytes for a
-        // CPU write (preventing stale N-1 re-uploads and false GpuWritten clears).
+        // Re-hash touched 4 KiB sub-pages of non-projected sourceNative buffers ONLY when
+        // that page was clean before readback (never swallowing a genuine prior CPU write
+        // detected by PreDrainXmemWriteWatchForReadback).
         if (!rec->binding.isProjectedBuffer && !rec->subPageHashes.empty() && rec->titleBaseAddr >= 0x10000ull) {
             const UINT64 recEnd = (rec->effectiveSpan <= UINT64_MAX - rec->titleBaseAddr)
                 ? (rec->titleBaseAddr + rec->effectiveSpan)
@@ -2951,6 +3003,9 @@ void NoteGpuReadbackLandedIntoTitleRange(
                 const bool useFastWb = !rec->cpuPagesWriteCombined;
                 std::array<std::byte, kSubPageBytes> tmpPage{};
                 for (size_t p = firstP; p <= lastP; ++p) {
+                    if (!isPageCleanBeforeReadback(p)) {
+                        continue;
+                    }
                     const UINT64 pageOff = static_cast<UINT64>(p) << kSmallPageShift;
                     if (pageOff >= rec->effectiveSpan) {
                         break;
@@ -2997,7 +3052,8 @@ void NoteGpuReadbackLandedIntoTitleRange(
                 const size_t lastP = static_cast<size_t>((ovEnd - 1ull - rec->titleBaseAddr) >> kSmallPageShift);
                 std::array<std::byte, kSubPageBytes> tmpPage{};
                 const auto refreshBoundarySlot = [&](size_t slot, size_t pageIdx) noexcept {
-                    if (!rec->hasBoundaryPageHash[slot] || pageIdx < firstP || pageIdx > lastP) {
+                    if (!rec->hasBoundaryPageHash[slot] || pageIdx < firstP || pageIdx > lastP ||
+                        !isPageCleanBeforeReadback(pageIdx)) {
                         return;
                     }
                     const UINT64 pageOff = static_cast<UINT64>(pageIdx) << kSmallPageShift;
@@ -3146,15 +3202,18 @@ void InvalidateUmaBufferPoolRanges(
             continue;
         }
         const UINT64 clampedStart = (startVa < 0x10000ull) ? 0x10000ull : startVa;
+        // Always stamp exact overlapping L2 leaves without bumping globalEpoch_
+        // for range-bounded pool/tile updates > 256 MiB (g_streamingPoolRemapEpoch
+        // already invalidates streaming pools, and chunked leaf stamping avoids
+        // process-wide WriteWatch buffer dirty storms).
+        StampRadixRangeChunkedExistingLeaves(radix, clampedStart, endVa, epoch);
         const UINT64 firstPage = clampedStart & ~(kTitlePageBytes - 1ull);
         const UINT64 lastPage = (endVa - 1ull) & ~(kTitlePageBytes - 1ull);
         const UINT64 spanPages = ((lastPage - firstPage) >> kLargePageShift) + 1ull;
         if (spanPages > kMaxRadixWalkPages || totalPages + spanPages > kMaxRadixWalkPages) {
-            radix.StampGlobal(epoch);
-            return;
+            continue;
         }
         totalPages += spanPages;
-        radix.StampRangeExistingLeavesOnly(clampedStart, endVa - clampedStart, epoch);
         for (UINT64 page = firstPage; ; ) {
             const UINT64 canonicalKey = pc_compat::CanonicalizeStreamingPageAddress(page);
             if (canonicalKey != page && canonicalKey >= 0x10000ull) {

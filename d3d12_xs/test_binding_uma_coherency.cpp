@@ -10374,6 +10374,22 @@ static int TestPhase21WbAvx2HashAndMirrorFastPath()
                 return 1;
             }
         }
+        // Unaligned tail size with (sz % 128) >= 64 and zero tail (e.g. 0x5C0): verify
+        // the 32B tail loop never cancels v0 accumulator lanes on offset 4.
+        {
+            std::array<uint8_t, 0x5C0u> tailBuf{};
+            tailBuf[0] = 0xAAu;
+            bool nzT0 = false, nzT1 = false;
+            const UINT64 hT0 = uma_d::HashAndProbePageForDomain(
+                reinterpret_cast<const std::byte*>(tailBuf.data()), tailBuf.size(), nzT0, true);
+            tailBuf[4] = 0x77u;
+            const UINT64 hT1 = uma_d::HashAndProbePageForDomain(
+                reinterpret_cast<const std::byte*>(tailBuf.data()), tailBuf.size(), nzT1, true);
+            if (!nzT0 || !nzT1 || hT0 == hT1) {
+                std::puts("FAIL: PHASE21 WB AVX2 hash 32B tail loop cancelled v0 at offset 4");
+                return 1;
+            }
+        }
         // Multi-page HashAndProbeBlockPagesGuarded must match page-by-page HashAndProbePageForDomain bit-for-bit.
         UINT64 blkHashes[4]{};
         if (!uma_d::HashAndProbeBlockPagesGuarded(
@@ -14912,6 +14928,10 @@ static int TestPhase29RootPoolGpuEvictionAndWriteWatchReadback()
     return 0;
 }
 
+namespace pc_compat::scarlett_compute {
+UINT64 SweepIdleUmaRootPoolsToBudget(bool trimActiveToBudget) noexcept;
+} // namespace pc_compat::scarlett_compute
+
 static int TestPhase30R14UmaCoherencyFixes()
 {
     using Microsoft::WRL::ComPtr;
@@ -15468,7 +15488,436 @@ static int TestPhase30R14UmaCoherencyFixes()
         }
     }
 
-    std::puts("PASS: PHASE30 R15 cross-list initialWasGpuWritten, projected 24B GPU-gap guard, 3-slot boundary WriteWatch, UAV width clamp, and ListDeferredBucket gen parity verified");
+    // Part F (R16 dom=2 interior-page content-hash guard + no >256 MiB StampGlobal storm):
+    // Unaligned 32 KiB + 8 B (0x8008, 9 pages) MEM_WRITE_WATCH buffer (exact geometry of GTA6
+    // cs=9053aec6 ped skinning buffers) seeded with GPU output 0xBEEFCAFE across interior pages
+    // p=1..6 MUST NOT be clobbered by (1) >256 MiB InvalidateUmaBufferPoolRanges (must not bump
+    // radix GlobalEpoch), (2) identical CPU rewrites on p=1..6 triggering kernel GetWriteWatch,
+    // or (3) coarse MarkDirectStorageDirtyRange. A genuine CPU write on p=3 MUST upload 0xCAFE1234
+    // and clear GpuWritten on p=3 while leaving p=1,2,4,5,6 intact at 0xBEEFCAFE.
+    {
+        constexpr UINT64 kAllocBytes = 40960ull;
+        constexpr UINT64 kStartOff = 0x400ull;
+        constexpr UINT64 kBufBytes = 0x8008ull; // 9 buffer pages (p=0..8); interior pages are p=1..6
+        void* wwMem = VirtualAlloc(nullptr, static_cast<SIZE_T>(kAllocBytes),
+            MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
+        struct WwGuardF { void* p; ~WwGuardF() { if (p) VirtualFree(p, 0, MEM_RELEASE); } } wwGuardF{wwMem};
+        if (!wwMem) return 1;
+        auto* bytes = static_cast<uint8_t*>(wwMem);
+        bytes[kStartOff + 0x0000] = 0x11u;
+        // Leave p=1,2,4,5,6 all-zero in CPU RAM; put non-zero baseline 0x11223344 in p=3.
+        const uint32_t kInitialP3 = 0x11223344u;
+        std::memcpy(bytes + kStartOff + 0x3000, &kInitialP3, sizeof(kInitialP3));
+        bytes[kStartOff + 0x8000] = 0x22u;
+
+        ComPtr<ID3D12Resource> defBuf, upBuf, rbBuf;
+        ComPtr<ID3D12CommandAllocator> allocF;
+        ComPtr<ID3D12GraphicsCommandList> listF;
+        if (!makeBuf(kBufBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, defBuf) ||
+            !makeBuf(kBufBytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, upBuf) ||
+            !makeBuf(kBufBytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, rbBuf) ||
+            FAILED(device->CreateCommandAllocator(qd.Type, IID_PPV_ARGS(allocF.GetAddressOf()))) ||
+            FAILED(device->CreateCommandList(0u, qd.Type, allocF.Get(), nullptr, IID_PPV_ARGS(listF.GetAddressOf())))) {
+            return 2;
+        }
+        struct CleanF {
+            ID3D12Resource* r;
+            ~CleanF()
+            {
+                ForgetUmaRefreshedBuffer(r);
+                GpuWrittenResourceTracker::Instance().ForgetResource(r);
+            }
+        } cleanF{defBuf.Get()};
+        ForgetUmaRefreshedBuffer(defBuf.Get());
+        GpuWrittenResourceTracker::Instance().ForgetResource(defBuf.Get());
+
+        constexpr uint32_t kGpuSentinel = 0xBEEFCAFEu;
+        {
+            void* upMap = nullptr;
+            const D3D12_RANGE noRd{0u, 0u};
+            if (FAILED(upBuf->Map(0u, &noRd, &upMap)) || !upMap) return 2;
+            auto* upWords = static_cast<uint32_t*>(upMap);
+            for (size_t i = 0u; i < static_cast<size_t>(kBufBytes / 4ull); ++i) {
+                upWords[i] = kGpuSentinel;
+            }
+            upBuf->Unmap(0u, nullptr);
+        }
+
+        const auto readPageWords = [&](std::array<uint32_t, 7>& outWords) -> bool {
+            if (FAILED(allocF->Reset()) || FAILED(listF->Reset(allocF.Get(), nullptr))) return false;
+            listF->CopyBufferRegion(rbBuf.Get(), 0ull, defBuf.Get(), 0ull, kBufBytes);
+            if (FAILED(listF->Close())) return false;
+            ID3D12CommandList* exec[]{listF.Get()};
+            queue->ExecuteCommandLists(1u, exec);
+            if (!waitQueue()) return false;
+            void* rbMap = nullptr;
+            const D3D12_RANGE rd{0u, static_cast<SIZE_T>(kBufBytes)};
+            if (FAILED(rbBuf->Map(0u, &rd, &rbMap)) || !rbMap) return false;
+            for (size_t p = 0u; p < 7u; ++p) {
+                std::memcpy(&outWords[p], static_cast<const uint8_t*>(rbMap) + (p << 12u), sizeof(uint32_t));
+            }
+            const D3D12_RANGE noWr{0u, 0u};
+            rbBuf->Unmap(0u, &noWr);
+            return true;
+        };
+
+        ScarlettWriteWatchJournal wwJournal(/*allowNativeFallback=*/true);
+        std::vector<ComPtr<ID3D12Resource>> transfers;
+        UmaBufferRefreshContext ctxF{};
+        ctxF.device = device.Get();
+        ctxF.cmdList = listF.Get();
+        ctxF.transferResources = &transfers;
+        ctxF.writeWatchJournal = &wwJournal;
+        const UINT64 va = reinterpret_cast<UINT64>(wwMem) + kStartOff;
+
+        // 1. Initial sync seeds per-4KiB subPageHashes across all 9 pages (including zero interior pages).
+        if (RefreshUmaBufferRange(ctxF, defBuf.Get(), va, kBufBytes, 0ull, kBufBytes).status !=
+            UmaBufferRefreshStatus::SyncedDefaultHeap) {
+            std::puts("FAIL: PHASE30 Part F initial sync failed");
+            return 1;
+        }
+        if (FAILED(listF->Close())) return 2;
+        {
+            ID3D12CommandList* exec[]{listF.Get()};
+            queue->ExecuteCommandLists(1u, exec);
+            if (!waitQueue()) return 2;
+        }
+        transfers.clear();
+
+        // 2. Simulate GPU compute shader writing 0xBEEFCAFE across the entire buffer and marking GpuWritten.
+        if (FAILED(allocF->Reset()) || FAILED(listF->Reset(allocF.Get(), nullptr))) return 2;
+        listF->CopyBufferRegion(defBuf.Get(), 0ull, upBuf.Get(), 0ull, kBufBytes);
+        if (FAILED(listF->Close())) return 2;
+        {
+            ID3D12CommandList* exec[]{listF.Get()};
+            queue->ExecuteCommandLists(1u, exec);
+            if (!waitQueue()) return 2;
+        }
+        GpuWrittenResourceTracker::Instance().MarkWritten(defBuf.Get(), 0ull, kBufBytes);
+
+        // 3a. > 256 MiB range-bounded InvalidateUmaBufferPoolRanges MUST NOT bump radix GlobalEpoch.
+        const uint64_t globalEpBefore = UmaPageEpochRadix::SharedInstance().GlobalEpoch();
+        const std::pair<UINT64, UINT64> bigPoolRange{0x3000000000ull, 0x3020000000ull}; // 512 MiB
+        InvalidateUmaBufferPoolRanges(&bigPoolRange, 1u);
+        const uint64_t globalEpAfter = UmaPageEpochRadix::SharedInstance().GlobalEpoch();
+        if (globalEpAfter != globalEpBefore) {
+            std::printf("FAIL: PHASE30 Part F 512 MiB InvalidateUmaBufferPoolRanges bumped GlobalEpoch (%llu -> %llu)\n",
+                static_cast<unsigned long long>(globalEpBefore),
+                static_cast<unsigned long long>(globalEpAfter));
+            return 1;
+        }
+
+        // 3b. Rewrite identical CPU bytes on interior pages p=1..6 (triggers real kernel GetWriteWatch
+        //     dirty bits) + coarse MarkDirectStorageDirtyRange covering the buffer.
+        for (size_t p = 1u; p <= 6u; ++p) {
+            const uint32_t sameVal = (p == 3u) ? kInitialP3 : 0u;
+            std::memcpy(bytes + kStartOff + (p << 12u), &sameVal, sizeof(sameVal));
+        }
+        MarkDirectStorageDirtyRange(va, kBufBytes);
+
+        if (FAILED(allocF->Reset()) || FAILED(listF->Reset(allocF.Get(), nullptr))) return 2;
+        const auto rSpurious = RefreshUmaBufferRange(ctxF, defBuf.Get(), va, kBufBytes, 0ull, kBufBytes);
+        if (FAILED(listF->Close())) return 2;
+        if (rSpurious.DidSync()) {
+            ID3D12CommandList* exec[]{listF.Get()};
+            queue->ExecuteCommandLists(1u, exec);
+            static_cast<void>(waitQueue());
+        }
+        transfers.clear();
+        std::array<uint32_t, 7> wordsAfterSpurious{};
+        if (!readPageWords(wordsAfterSpurious)) return 2;
+        bool spuriousOk = !rSpurious.DidSync();
+        for (size_t p = 1u; p <= 6u; ++p) {
+            if (wordsAfterSpurious[p] != kGpuSentinel ||
+                !GpuWrittenResourceTracker::Instance().IsRangeWritten(defBuf.Get(), UINT64{p} << 12u, 4096ull)) {
+                spuriousOk = false;
+            }
+        }
+        if (!spuriousOk) {
+            std::printf("FAIL: PHASE30 Part F spurious interior WriteWatch/DS dirty clobbered GPU output "
+                "(status=%u p1=0x%08X p3=0x%08X p6=0x%08X)\n",
+                static_cast<unsigned>(rSpurious.status),
+                wordsAfterSpurious[1], wordsAfterSpurious[3], wordsAfterSpurious[6]);
+            return 1;
+        }
+
+        // 4. Genuine CPU write (0xCAFE1234) on interior page p=3 MUST upload to GPU and reclaim GpuWritten
+        //    on p=3 ONLY, leaving p=1,2,4,5,6 untouched at 0xBEEFCAFE and still GpuWritten.
+        constexpr uint32_t kCpuReclaim = 0xCAFE1234u;
+        std::memcpy(bytes + kStartOff + 0x3000, &kCpuReclaim, sizeof(kCpuReclaim));
+        if (FAILED(allocF->Reset()) || FAILED(listF->Reset(allocF.Get(), nullptr))) return 2;
+        const auto rReal = RefreshUmaBufferRange(ctxF, defBuf.Get(), va, kBufBytes, 0ull, kBufBytes);
+        if (FAILED(listF->Close())) return 2;
+        {
+            ID3D12CommandList* exec[]{listF.Get()};
+            queue->ExecuteCommandLists(1u, exec);
+            if (!waitQueue()) return 2;
+        }
+        transfers.clear();
+        std::array<uint32_t, 7> wordsAfterReal{};
+        if (!readPageWords(wordsAfterReal)) return 2;
+        bool realOk = (rReal.status == UmaBufferRefreshStatus::SyncedDefaultHeap) &&
+            (wordsAfterReal[3] == kCpuReclaim) &&
+            !GpuWrittenResourceTracker::Instance().IsRangeWritten(defBuf.Get(), 0x3000ull, 4096ull);
+        for (size_t p = 1u; p <= 6u; ++p) {
+            if (p == 3u) continue;
+            if (wordsAfterReal[p] != kGpuSentinel ||
+                !GpuWrittenResourceTracker::Instance().IsRangeWritten(defBuf.Get(), UINT64{p} << 12u, 4096ull)) {
+                realOk = false;
+            }
+        }
+        if (!realOk) {
+            std::printf("FAIL: PHASE30 Part F genuine interior CPU write failed "
+                "(status=%u p1=0x%08X p3=0x%08X p6=0x%08X wr3=%u)\n",
+                static_cast<unsigned>(rReal.status),
+                wordsAfterReal[1], wordsAfterReal[3], wordsAfterReal[6],
+                GpuWrittenResourceTracker::Instance().IsRangeWritten(defBuf.Get(), 0x3000ull, 4096ull) ? 1u : 0u);
+            return 1;
+        }
+    }
+
+    // Part G (R16 direct-bindless evicted buffer SRV revival):
+    // When a direct-bindless buffer SRV is evicted via ForgetMirroredResource(slab, true, false)
+    // (simulating UmaBufferSlabPool dynamic slab detach), SyncPlacedMirroredHeaps(..., false)
+    // MUST revive it directly into kSlotStateNative without requiring any dynamic root-table copy
+    // and independently of texture-only allowDeferredUmaTex=false, then drain its hint bit cleanly.
+    {
+        using Bridge = pc_compat::ScarlettDescriptorBridge;
+        constexpr UINT kNumSlots = 512u;
+        constexpr UINT kSlotDirect = 180u;
+        constexpr UINT64 kBufBytes = 4096ull;
+        constexpr UINT kMirrorStride = static_cast<UINT>(sizeof(Bridge::CpuMirrorToken));
+        const SIZE_T mirrorBytes = SIZE_T{kNumSlots} * kMirrorStride;
+        void* rawMirror = VirtualAlloc(nullptr, mirrorBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        struct MirrorGuardG { void* p; ~MirrorGuardG() { if (p) VirtualFree(p, 0, MEM_RELEASE); } } mgG{rawMirror};
+        if (!rawMirror) return 2;
+        auto* const tokens = static_cast<Bridge::CpuMirrorToken*>(rawMirror);
+        const SIZE_T visBase = reinterpret_cast<SIZE_T>(tokens);
+
+        ComPtr<ID3D12Resource> slab1, slab2;
+        if (!makeBuf(kBufBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, slab1) ||
+            !makeBuf(kBufBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, slab2)) {
+            return 2;
+        }
+        struct EvictDecoderG {
+            ID3D12Resource* activeBuf = nullptr;
+        } decoderG{slab1.Get()};
+
+        Bridge bridge(device.Get());
+        bridge.SetCpuCopyMirrorEnabled(true);
+        bridge.SetPendingRawMaterializeCallback(
+            [](void* context, const Bridge::PendingRawWriteRequest& req, bool,
+               Bridge::PendingRawMaterializeResult& out) noexcept {
+                auto& d = *static_cast<EvictDecoderG*>(context);
+                D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+                if (req.isUav || !d.activeBuf || req.viewLen < sizeof(srv)) return false;
+                std::memcpy(&srv, req.viewBytes, sizeof(srv));
+                if (srv.ViewDimension != D3D12_SRV_DIMENSION_BUFFER) return false;
+                out.ok = true;
+                out.isUav = false;
+                out.resource = d.activeBuf;
+                out.resourceIsNativeUnwrapped = true;
+                out.srvDesc = srv;
+                return true;
+            }, &decoderG);
+
+        Bridge::HeapOptions visOpts{};
+        visOpts.xboxCpu = {visBase, kMirrorStride};
+        visOpts.xboxGpu = {visBase, kMirrorStride};
+        visOpts.mirrorXboxCpu = true;
+        D3D12_DESCRIPTOR_HEAP_DESC visHd{
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kNumSlots,
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+        std::unique_ptr<Bridge::Heap> visHeap;
+        if (FAILED(bridge.CreateHeap(visHd, visOpts, visHeap)) || !visHeap ||
+            kSlotDirect >= visHeap->DirectVisibleCount()) {
+            bridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
+            std::puts("FAIL: PHASE30 Part G CreateHeap failed");
+            return 1;
+        }
+        ID3D12DescriptorHeap* const visibleNative = visHeap->NativeVisibleHeap();
+
+        D3D12_RESOURCE_DESC dummyResDesc{
+            D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, kBufBytes, 1u, 1u, 1u,
+            DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+        D3D12_SHADER_RESOURCE_VIEW_DESC rawSrv{};
+        rawSrv.Format = DXGI_FORMAT_R32_TYPELESS;
+        rawSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        rawSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        rawSrv.Buffer.FirstElement = 0ull;
+        rawSrv.Buffer.NumElements = static_cast<UINT>(kBufBytes / 4ull);
+        rawSrv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+
+        Bridge::CpuMirrorToken looseTok{};
+        if (FAILED(bridge.StagePendingRawWrite(
+                reinterpret_cast<SIZE_T>(&looseTok), false,
+                &dummyResDesc, static_cast<uint8_t>(sizeof(dummyResDesc)),
+                &rawSrv, static_cast<uint8_t>(sizeof(rawSrv)))) ||
+            !Bridge::IsPendingRawToken(looseTok)) {
+            bridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
+            std::puts("FAIL: PHASE30 Part G StagePendingRawWrite failed");
+            return 1;
+        }
+        std::memcpy(&tokens[kSlotDirect], &looseTok, sizeof(looseTok));
+        (void)bridge.SyncPlacedMirroredHeaps(nullptr, nullptr, kNumSlots, /*allowDeferredUmaTex=*/false);
+        Bridge::DirectSlotInspection info{};
+        if (!bridge.InspectDirectVisibleSlot(visibleNative, kSlotDirect, info) ||
+            info.slotState != Bridge::DirectSlotInspection::kSlotStateNative ||
+            info.resource.Get() != slab1.Get()) {
+            bridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
+            std::printf("FAIL: PHASE30 Part G initial direct-bindless sync failed (state=%u res=%p)\n",
+                static_cast<unsigned>(info.slotState), static_cast<void*>(info.resource.Get()));
+            return 1;
+        }
+
+        // Simulate dynamic slab detach -> ForgetMirroredResource(slab1, true, false) stamps
+        // ComputeEvictedTokenSig + NULL slot + SetEvictedDirectBufSlotHint(kSlotDirect).
+        decoderG.activeBuf = slab2.Get();
+        bridge.ForgetMirroredResource(slab1.Get(), /*allowComDeref=*/true, /*enqueueRebind=*/false);
+        if (!bridge.InspectDirectVisibleSlot(visibleNative, kSlotDirect, info) ||
+            info.slotState != Bridge::DirectSlotInspection::kSlotStateUninitialized ||
+            info.resource != nullptr) {
+            bridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
+            std::printf("FAIL: PHASE30 Part G eviction did not clear direct slot (state=%u res=%p)\n",
+                static_cast<unsigned>(info.slotState), static_cast<void*>(info.resource.Get()));
+            return 1;
+        }
+
+        // SyncPlacedMirroredHeaps with allowDeferredUmaTex=false MUST revive the evicted
+        // direct-bindless buffer slot to slab2 with zero root-table copy, and steady-state
+        // subsequent sync MUST return 0 (hint bit cleared, zero livelock).
+        const UINT revived = bridge.SyncPlacedMirroredHeaps(
+            nullptr, nullptr, kNumSlots, /*allowDeferredUmaTex=*/false);
+        const bool inspectedAfter = bridge.InspectDirectVisibleSlot(visibleNative, kSlotDirect, info);
+        const UINT steady = bridge.SyncPlacedMirroredHeaps(
+            nullptr, nullptr, kNumSlots, /*allowDeferredUmaTex=*/false);
+        bridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
+        if (revived == 0u || !inspectedAfter ||
+            info.slotState != Bridge::DirectSlotInspection::kSlotStateNative ||
+            info.resource.Get() != slab2.Get() || steady != 0u) {
+            std::printf("FAIL: PHASE30 Part G direct-bindless revival failed "
+                "(revived=%u steady=%u state=%u res=%p exp=%p)\n",
+                revived, steady, static_cast<unsigned>(info.slotState),
+                static_cast<void*>(info.resource.Get()), static_cast<void*>(slab2.Get()));
+            return 1;
+        }
+    }
+
+    // Part H (R17 UmaRootBufferPool backward MEM_MAPPED + 4 KiB RO-guard split walk):
+    // When descending root-SRV resolves start inside a 4 KiB PAGE_READONLY protection split
+    // within a multi-view scatter-mapped MEM_MAPPED island (distinct AllocationBases per 64 KiB
+    // view, bounded by MEM_RESERVE holes), UmaRootBufferPool MUST walk both backward and forward
+    // across all contiguous 64 KiB views and map the entire 256 KiB island in ONE single L1 buffer
+    // (misses == 1, activeBuffers == 1, boundsRecoveries == 0).
+    {
+        using VirtualAlloc2Fn = PVOID(WINAPI*)(
+            HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
+        using MapViewOfFile3Fn = PVOID(WINAPI*)(
+            HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
+        const HMODULE kb = GetModuleHandleW(L"kernelbase.dll");
+        const auto fnVirtualAlloc2 = kb
+            ? reinterpret_cast<VirtualAlloc2Fn>(GetProcAddress(kb, "VirtualAlloc2"))
+            : nullptr;
+        const auto fnMapViewOfFile3 = kb
+            ? reinterpret_cast<MapViewOfFile3Fn>(GetProcAddress(kb, "MapViewOfFile3"))
+            : nullptr;
+        if (fnVirtualAlloc2 && fnMapViewOfFile3) {
+            constexpr SIZE_T kViewBytes = 65536u;
+            constexpr SIZE_T kTotalViews = 6u; // [0]=hole, [1..4]=mapped 256 KiB island, [5]=hole
+            constexpr SIZE_T kTotalBytes = kTotalViews * kViewBytes;
+            HANDLE sec = CreateFileMappingW(
+                INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0u,
+                static_cast<DWORD>(4u * kViewBytes), nullptr);
+            struct SecGuardH { HANDLE h = nullptr; ~SecGuardH() { if (h) CloseHandle(h); } } secGuard{sec};
+            if (!sec) return 2;
+
+            MEM_ADDRESS_REQUIREMENTS addrReq{};
+            addrReq.Alignment = 1ull * 1024ull * 1024ull;
+            MEM_EXTENDED_PARAMETER extParam{};
+            extParam.Type = MemExtendedParameterAddressRequirements;
+            extParam.Pointer = &addrReq;
+            auto* const basePtr = static_cast<uint8_t*>(fnVirtualAlloc2(
+                GetCurrentProcess(), nullptr, kTotalBytes,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, &extParam, 1u));
+            if (!basePtr) return 2;
+            struct IslandGuardH {
+                uint8_t* base = nullptr;
+                bool mapped[kTotalViews]{};
+                SIZE_T splitCount = 0u;
+                ~IslandGuardH() {
+                    if (!base) return;
+                    for (SIZE_T i = 0u; i < splitCount; ++i) {
+                        if (mapped[i]) UnmapViewOfFile(base + i * kViewBytes);
+                        else VirtualFree(base + i * kViewBytes, 0u, MEM_RELEASE);
+                    }
+                    if (splitCount < kTotalViews) {
+                        if (mapped[splitCount]) UnmapViewOfFile(base + splitCount * kViewBytes);
+                        else VirtualFree(base + splitCount * kViewBytes, 0u, MEM_RELEASE);
+                    }
+                }
+            } islandGuard{basePtr};
+
+            for (SIZE_T i = 0u; i + 1u < kTotalViews; ++i) {
+                if (!VirtualFree(basePtr + i * kViewBytes, kViewBytes, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) {
+                    return 2;
+                }
+                islandGuard.splitCount = i + 1u;
+            }
+            for (SIZE_T i = 1u; i <= 4u; ++i) {
+                void* v = fnMapViewOfFile3(
+                    sec, GetCurrentProcess(), basePtr + i * kViewBytes,
+                    static_cast<ULONG64>((i - 1u) * kViewBytes), kViewBytes,
+                    MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr, 0u);
+                if (v != basePtr + i * kViewBytes) return 2;
+                islandGuard.mapped[i] = true;
+            }
+            std::memset(basePtr + 1u * kViewBytes, 0x5A, 4u * kViewBytes);
+            DWORD oldProt = 0u;
+            if (!VirtualProtect(basePtr + 0x3D000u, 4096u, PAGE_READONLY, &oldProt)) {
+                return 2;
+            }
+
+            pc_compat::scarlett_compute::UmaRootBufferPool pool(
+                1ull * 1024ull * 1024ull, 64ull * 1024ull * 1024ull);
+            const UINT64 baseVa = reinterpret_cast<UINT64>(basePtr);
+            pc_compat::scarlett_compute::ResolvedRootGpuVa r1{}, r2{}, r3{}, r4{};
+            const bool ok1 = pool.Resolve(device.Get(), baseVa + 0x3D450ull, D3D12_ROOT_PARAMETER_TYPE_SRV, r1);
+            const bool ok2 = pool.Resolve(device.Get(), baseVa + 0x260E0ull, D3D12_ROOT_PARAMETER_TYPE_SRV, r2);
+            const bool ok3 = pool.Resolve(device.Get(), baseVa + 0x10000ull, D3D12_ROOT_PARAMETER_TYPE_SRV, r3);
+            const bool ok4 = pool.Resolve(device.Get(), baseVa + 0x4E000ull, D3D12_ROOT_PARAMETER_TYPE_SRV, r4);
+            const auto stats = pool.GetStats();
+            const UINT64 rem3 = r3.remainingBytes;
+            const UINT64 rem4 = r4.remainingBytes;
+            const bool sameRes = ok1 && ok2 && ok3 && ok4 &&
+                r1.resource && r1.resource.Get() == r2.resource.Get() &&
+                r1.resource.Get() == r3.resource.Get() && r1.resource.Get() == r4.resource.Get();
+            const bool exactSpan = sameRes &&
+                rem3 == 4ull * kViewBytes &&
+                rem4 == 0x2000ull &&
+                (r1.gpuVirtualAddress - r3.gpuVirtualAddress) == 0x2D450ull &&
+                (r2.gpuVirtualAddress - r3.gpuVirtualAddress) == 0x160E0ull;
+            VirtualProtect(basePtr + 0x3D000u, 4096u, PAGE_READWRITE, &oldProt);
+            r1 = {};
+            r2 = {};
+            r3 = {};
+            r4 = {};
+            // Exercise SweepIdleUmaRootPoolsToBudget on a registered 1 MiB runtime pool cleanly.
+            (void)pc_compat::scarlett_compute::SweepIdleUmaRootPoolsToBudget(true);
+            if (!exactSpan || stats.misses != 1ull || stats.activeBuffers != 1ull || stats.boundsRecoveries != 0ull) {
+                std::printf("FAIL: PHASE30 Part H backward MEM_MAPPED/RO-split walk fragmented "
+                    "(ok=%u%u%u%u same=%u rem3=0x%llX rem4=0x%llX misses=%llu active=%llu bounds=%llu)\n",
+                    ok1 ? 1u : 0u, ok2 ? 1u : 0u, ok3 ? 1u : 0u, ok4 ? 1u : 0u, sameRes ? 1u : 0u,
+                    static_cast<unsigned long long>(rem3),
+                    static_cast<unsigned long long>(rem4),
+                    static_cast<unsigned long long>(stats.misses),
+                    static_cast<unsigned long long>(stats.activeBuffers),
+                    static_cast<unsigned long long>(stats.boundsRecoveries));
+                return 1;
+            }
+        }
+    }
+
+    std::puts("PASS: PHASE30 R15+R16+R17 UMA coherency, dom=2 interior subPageHashes, chunked pool invalidation, direct-bindless revival, and backward MEM_MAPPED walk verified");
     return 0;
 }
 

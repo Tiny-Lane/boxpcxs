@@ -164,6 +164,7 @@ public:
         UINT64 liveSrvTexL1Bytes = 0;
         UINT64 liveInternalL1Bytes = 0;
         UINT64 livePooledGpuUploadBytes = 0;
+        UINT64 liveStaticGeoGpuUploadBytes = 0;
         UINT64 liveStagingL0Bytes = 0;
         UINT64 liveInPlaceHeapBytes = 0;
         UINT64 dxgiLocalBudgetBytes = 0;
@@ -235,6 +236,8 @@ public:
     void RecordStagingAlloc(UINT64 bytes) noexcept;
     void RecordPooledGpuUploadAlloc(UINT64 bytes) noexcept;
     void RecordPooledGpuUploadFree(UINT64 bytes) noexcept;
+    void RecordStaticGeoGpuUploadAlloc(UINT64 bytes) noexcept;
+    void RecordStaticGeoGpuUploadFree(UINT64 bytes) noexcept;
     void RecordStagingFree(UINT64 bytes) noexcept;
     void RecordInPlaceHeapAlloc(UINT64 bytes) noexcept;
     void RecordInPlaceHeapFree(UINT64 bytes) noexcept;
@@ -290,6 +293,10 @@ public:
     [[nodiscard]] UINT64 LivePooledGpuUploadBytes() const noexcept
     {
         return livePooledGpuUploadBytes_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] UINT64 LiveStaticGeoGpuUploadBytes() const noexcept
+    {
+        return liveStaticGeoGpuUploadBytes_.load(std::memory_order_acquire);
     }
     void RecordInternalL1SubAlloc(InternalL1Sub sub, UINT64 bytes) noexcept
     {
@@ -497,6 +504,7 @@ private:
     std::atomic<UINT64> liveSrvTexL1Bytes_{0};
     std::atomic<UINT64> liveInternalL1Bytes_{0};
     std::atomic<UINT64> livePooledGpuUploadBytes_{0};
+    std::atomic<UINT64> liveStaticGeoGpuUploadBytes_{0};
     std::atomic<UINT64> liveStagingL0Bytes_{0};
     std::atomic<UINT64> liveInPlaceHeapBytes_{0};
     std::atomic<UINT64> liveHwRtL1Bytes_{0};

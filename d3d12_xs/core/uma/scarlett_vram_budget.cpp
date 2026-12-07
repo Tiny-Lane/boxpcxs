@@ -108,6 +108,7 @@ struct ScarlettVramBudget::TelemetrySnapshot {
     UINT64 liveLazyDeferredUma = 0;
     UINT64 liveSrvTexL1 = 0;
     UINT64 liveInternalL1 = 0;
+    UINT64 liveStaticGeoGpuUpload = 0;
     UINT64 liveStagingL0 = 0;
     UINT64 liveInPlaceHeap = 0;
     UINT64 liveHwRtL1 = 0;
@@ -131,14 +132,16 @@ struct ScarlettVramBudget::TelemetrySnapshot {
 
     UINT64 LiveUmaNonSrvTotal() const noexcept
     {
-        return SatAdd(SatAdd(SatAdd(SatAdd(liveUmaL1, liveUmaL0), liveStagingL0), liveInternalL1), liveHwRtL1);
+        return SatAdd(
+            SatAdd(SatAdd(SatAdd(SatAdd(liveUmaL1, liveUmaL0), liveStagingL0), liveInternalL1), liveHwRtL1),
+            liveStaticGeoGpuUpload);
     }
 
     UINT64 EstimatedLocalNonSrv() const noexcept
     {
         const UINT64 tracked = isUma
             ? LiveUmaNonSrvTotal()
-            : SatAdd(SatAdd(liveUmaL1, liveInternalL1), liveHwRtL1);
+            : SatAdd(SatAdd(SatAdd(liveUmaL1, liveInternalL1), liveHwRtL1), liveStaticGeoGpuUpload);
         // Use SRV bytes from the same poll. A free between polls must not
         // reclassify the released texture bytes as permanent non-SRV use.
         const UINT64 sampledNonSrv = SatSub(dxgiLocalUsage, liveSrvAtLocalPoll);
@@ -362,6 +365,24 @@ void ScarlettVramBudget::RecordPooledGpuUploadFree(UINT64 bytes) noexcept
     RecordInternalL1Free(bytes);
 }
 
+void ScarlettVramBudget::RecordStaticGeoGpuUploadAlloc(UINT64 bytes) noexcept
+{
+    if (bytes == 0ull) {
+        return;
+    }
+    AtomicSatAdd(liveStaticGeoGpuUploadBytes_, bytes);
+    AtomicSatAdd(livePooledGpuUploadBytes_, bytes);
+}
+
+void ScarlettVramBudget::RecordStaticGeoGpuUploadFree(UINT64 bytes) noexcept
+{
+    if (bytes == 0ull) {
+        return;
+    }
+    AtomicSatSub(liveStaticGeoGpuUploadBytes_, bytes);
+    AtomicSatSub(livePooledGpuUploadBytes_, bytes);
+}
+
 void ScarlettVramBudget::RecordStagingFree(UINT64 bytes) noexcept
 {
     if (bytes == 0) {
@@ -510,9 +531,10 @@ bool ScarlettVramBudget::TriggerReclaimIfNeeded(UINT64 upcomingL1Bytes)
          snap.dxgiLocalUsage >= ScalePercent(snap.dxgiLocalBudget, kDxgiCriticalPressurePercent));
     const bool needsL1Reclaim =
         srvExcess > 0ull || (dxgiCritical && snap.liveSrvTexL1 > srvFloor);
-    // A local placement warning can be driven by allocations that SRV trim
-    // cannot free. UMA L0 pressure describes the same physical pool.
-    if (!needsL1Reclaim && (snap.isUma || !l0Press)) {
+    // On discrete GPUs, pure L0 (non-local) pressure cannot be relieved by evicting
+    // L1 SRV textures and is already handled by Present-boundary staging/buffer trims.
+    // On UMA, L0 and L1 share the same physical pool, which needsL1Reclaim already tracks.
+    if (!needsL1Reclaim) {
         return false;
     }
     if (reclaimInProgress_.exchange(true, std::memory_order_acq_rel)) {
@@ -576,6 +598,7 @@ ScarlettVramBudget::Stats ScarlettVramBudget::SnapshotStats() const
     out.liveSrvTexL1Bytes = snap.liveSrvTexL1;
     out.liveInternalL1Bytes = snap.liveInternalL1;
     out.livePooledGpuUploadBytes = livePooledGpuUploadBytes_.load(std::memory_order_relaxed);
+    out.liveStaticGeoGpuUploadBytes = snap.liveStaticGeoGpuUpload;
     out.liveStagingL0Bytes = snap.liveStagingL0;
     out.liveInPlaceHeapBytes = snap.liveInPlaceHeap;
     out.dxgiLocalBudgetBytes = snap.dxgiLocalBudget;
@@ -716,6 +739,7 @@ ScarlettVramBudget::TelemetrySnapshot ScarlettVramBudget::CaptureTelemetry() con
     snap.liveLazyDeferredUma = liveLazyDeferredUmaBytes_.load(std::memory_order_acquire);
     snap.liveSrvTexL1 = liveSrvTexL1Bytes_.load(std::memory_order_acquire);
     snap.liveInternalL1 = liveInternalL1Bytes_.load(std::memory_order_acquire);
+    snap.liveStaticGeoGpuUpload = liveStaticGeoGpuUploadBytes_.load(std::memory_order_acquire);
     snap.liveStagingL0 = liveStagingL0Bytes_.load(std::memory_order_acquire);
     snap.liveInPlaceHeap = liveInPlaceHeapBytes_.load(std::memory_order_acquire);
     snap.liveHwRtL1 = liveHwRtL1Bytes_.load(std::memory_order_acquire);

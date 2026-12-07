@@ -3,6 +3,7 @@
 #include "../scarlett_vram_budget.h"
 #include "../memory/scarlett_mapped_identity.h"
 #include "../memory/scarlett_write_watch_journal.h"
+#include "../scarlett_srv_backing.h"
 #include "../srv_backing/srv_backing_layout.h"
 #include "../srv_backing/srv_backing_xcrdapi_notify.h"
 #include <algorithm>
@@ -4168,6 +4169,161 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                 }
             }
             if (mirrorProfOn) mirrorRebindTicksLocal += (QpcNow() - rebindProfT0);
+        }
+        // Bounded, livelock-proof revival of direct-bindless buffer SRV/UAV slots
+        // previously stamped with ComputeEvictedTokenSig (dynamic slab detach).
+        // Independent of texture-only IsSrvCacheUnderPressure()/allowDeferredUmaTex:
+        // gated on non-local memory headroom and bounded detached-slab residency
+        // (<= 8 grace/retiring slabs, with a short cooldown only when revival itself
+        // triggers a new dynamic detach or detached slabs exceed the cap) so normal
+        // dynamic-slab grace retention never permanently starves bindless revival.
+        if (HasAnyEvictedDirectBufSlotHint() && directSlots > 0u) {
+            constexpr uint64_t kMaxReviveDetachedSlabs = 8ull;
+            const auto slabStats = srv_backing::SnapshotUmaBufferSlabPoolStats();
+            const uint64_t nowTickMs = static_cast<uint64_t>(::GetTickCount64());
+            const bool staticHeadroom =
+                (slabStats.maxStaticSlabs == 0ull) ||
+                (slabStats.liveStaticSlabs < slabStats.maxStaticSlabs);
+            uint64_t prevDynDet = evictedDirectBufReviveLastDynDet_.load(std::memory_order_relaxed);
+            if (slabStats.totalDynDetached > prevDynDet) {
+                if (evictedDirectBufReviveLastDynDet_.compare_exchange_strong(
+                        prevDynDet, slabStats.totalDynDetached, std::memory_order_acq_rel)) {
+                    if (!staticHeadroom && slabStats.detachedSlabs > kMaxReviveDetachedSlabs) {
+                        evictedDirectBufReviveCooldownUntilMs_.store(
+                            nowTickMs + 500ull, std::memory_order_release);
+                    }
+                }
+            }
+            const uint64_t cooldownUntilMs =
+                evictedDirectBufReviveCooldownUntilMs_.load(std::memory_order_acquire);
+            bool allowDirectBufRevival =
+                (slabStats.detachedSlabs <= kMaxReviveDetachedSlabs) && (nowTickMs >= cooldownUntilMs);
+            if (allowDirectBufRevival) {
+                try {
+                    if (const auto vramBudget = ScarlettVramBudget::GetPrimaryInstance()) {
+                        if (vramBudget->IsNonLocalUnderPressure()) {
+                            allowDirectBufRevival = false;
+                        }
+                    }
+                } catch (...) {
+                    allowDirectBufRevival = false;
+                }
+            }
+            if (allowDirectBufRevival) {
+                const LONGLONG reviveProfT0 = mirrorProfOn ? QpcNow() : 0LL;
+                static const LONGLONG kEvictedBufReviveBudgetTicks = QpcTicksForTenthMs(10LL); // 1.0 ms
+                const LONGLONG reviveStartQpc = QpcNow();
+                const UINT maxRevivals = staticHeadroom ? 64u : 16u;
+                std::atomic<uint64_t>* const curSigs =
+                    heap->lastSyncedTokenSigPtr_.load(std::memory_order_acquire);
+                const UINT sigCount = curSigs ? heap->lastSyncedTokenSigCount_ : 0u;
+                const UINT scanLimit = (std::min)(directSlots, kEvictedDirectBufHintSlots);
+                if (curSigs && sigCount > 0u && scanLimit > 0u) {
+                    const UINT maxWords = (scanLimit + 63u) >> 6u;
+                    const UINT maxL0Words = (maxWords + 63u) >> 6u;
+                    UINT maxOtherDirectSlots = 0u;
+                    for (const Heap* h : viewHeaps) {
+                        if (h && h != heap && h->visible_ && h->mirrorXboxCpu_) {
+                            maxOtherDirectSlots = (std::max)(maxOtherDirectSlots, h->DirectVisibleCount());
+                        }
+                    }
+                    const UINT startL0 =
+                        (evictedDirectBufReviveCursor_.load(std::memory_order_relaxed) >> 12u) % maxL0Words;
+                    UINT revivedCount = 0u;
+                    UINT nextCursorSlot = 0u;
+                    bool hitBudget = false;
+                    for (UINT l0Step = 0u; l0Step < maxL0Words && !hitBudget; ++l0Step) {
+                        const UINT l0 = (startL0 + l0Step) % maxL0Words;
+                        uint64_t l0Bits = evictedDirectBufHintL0Bits_[l0].load(std::memory_order_acquire);
+                        while (l0Bits != 0ull && !hitBudget) {
+                            const UINT l0BitIdx = static_cast<UINT>(std::countr_zero(l0Bits));
+                            l0Bits &= l0Bits - 1ull;
+                            const UINT wordIdx = (l0 << 6u) + l0BitIdx;
+                            if (wordIdx >= maxWords) continue;
+                            uint64_t wordBits = evictedDirectBufHintBits_[wordIdx].load(std::memory_order_acquire);
+                            if (wordBits == 0ull) {
+                                const uint64_t l0Mask = uint64_t{1} << l0BitIdx;
+                                evictedDirectBufHintL0Bits_[l0].fetch_and(~l0Mask, std::memory_order_seq_cst);
+                                if (evictedDirectBufHintBits_[wordIdx].load(std::memory_order_seq_cst) != 0ull) {
+                                    evictedDirectBufHintL0Bits_[l0].fetch_or(l0Mask, std::memory_order_seq_cst);
+                                }
+                                continue;
+                            }
+                            bool clearedAnyInWord = false;
+                            while (wordBits != 0ull && !hitBudget) {
+                                const UINT bitIdx = static_cast<UINT>(std::countr_zero(wordBits));
+                                wordBits &= wordBits - 1ull;
+                                const UINT slot = (wordIdx << 6u) + bitIdx;
+                                if (slot >= scanLimit || slot >= sigCount) continue;
+                                const bool canClearSlotHint = (slot >= maxOtherDirectSlots);
+                                CpuMirrorToken tok{};
+                                const void* srcPtr = reinterpret_cast<const void*>(
+                                    static_cast<SIZE_T>(heap->cpuRanges_[0].At(slot)));
+                                const bool readOk = heap->mirrorRangeValidated_
+                                    ? (std::memcpy(&tok, srcPtr, sizeof(CpuMirrorToken)), true)
+                                    : descriptor_bridge_detail::SehCopyMemory(&tok, srcPtr, sizeof(CpuMirrorToken));
+                                if (!readOk) continue;
+                                const uint64_t sig = (tok.magic == kCpuMirrorTokenMagic)
+                                    ? ComputeCpuMirrorTokenSig(tok) : 0ull;
+                                const uint64_t evictedSig = (sig != 0ull) ? ComputeEvictedTokenSig(sig) : 0ull;
+                                const uint64_t curSig = curSigs[slot].load(std::memory_order_acquire);
+                                if (evictedSig == 0ull || curSig != evictedSig) {
+                                    if (canClearSlotHint) {
+                                        ClearEvictedDirectBufSlotHint(slot);
+                                        clearedAnyInWord = true;
+                                    }
+                                    continue;
+                                }
+                                const bool ok = SyncDirectMirroredSlot(
+                                    *heap, slot, tok, /*allowForceCbvRestage=*/false,
+                                    sig, /*pendingSeq=*/0ull, /*rematerializeIfUninit=*/true,
+                                    /*allowDeferredTexCreate=*/false);
+                                if (ok) {
+                                    ++totalSynced;
+                                    cpuMirrorStats_.bindlessSlots.fetch_add(1ull, std::memory_order_relaxed);
+                                }
+                                const uint64_t afterSig = curSigs[slot].load(std::memory_order_acquire);
+                                if (canClearSlotHint && (ok || afterSig != evictedSig || !IsPendingRawToken(tok))) {
+                                    ClearEvictedDirectBufSlotHint(slot);
+                                    clearedAnyInWord = true;
+                                }
+                                ++revivedCount;
+                                nextCursorSlot = (slot + 1u) % scanLimit;
+                                if (revivedCount >= maxRevivals) {
+                                    hitBudget = true;
+                                } else if (!staticHeadroom && (revivedCount & 3u) == 0u) {
+                                    const auto liveCheck = srv_backing::SnapshotUmaBufferSlabPoolStats();
+                                    if (liveCheck.detachedSlabs > kMaxReviveDetachedSlabs ||
+                                        liveCheck.totalDynDetached > slabStats.totalDynDetached) {
+                                        if (liveCheck.totalDynDetached > slabStats.totalDynDetached) {
+                                            evictedDirectBufReviveCooldownUntilMs_.store(
+                                                static_cast<uint64_t>(::GetTickCount64()) + 250ull,
+                                                std::memory_order_release);
+                                        }
+                                        hitBudget = true;
+                                    }
+                                }
+                                if (!hitBudget && (revivedCount & 7u) == 0u &&
+                                    (QpcNow() - reviveStartQpc) >= kEvictedBufReviveBudgetTicks) {
+                                    hitBudget = true;
+                                }
+                            }
+                            if (clearedAnyInWord &&
+                                evictedDirectBufHintBits_[wordIdx].load(std::memory_order_seq_cst) == 0ull) {
+                                const uint64_t l0Mask = uint64_t{1} << l0BitIdx;
+                                evictedDirectBufHintL0Bits_[l0].fetch_and(~l0Mask, std::memory_order_seq_cst);
+                                if (evictedDirectBufHintBits_[wordIdx].load(std::memory_order_seq_cst) != 0ull) {
+                                    evictedDirectBufHintL0Bits_[l0].fetch_or(l0Mask, std::memory_order_seq_cst);
+                                }
+                            }
+                        }
+                    }
+                    if (hitBudget) {
+                        evictedDirectBufReviveCursor_.store(nextCursorSlot, std::memory_order_relaxed);
+                    }
+                }
+                if (mirrorProfOn) mirrorRebindTicksLocal += (QpcNow() - reviveProfT0);
+            }
         }
         static const LONGLONG kBindlessPendingDrainTicks = QpcTicksForTenthMs(5LL); // 0.5 ms
         if (heap->directVisiblePendingRawDirtyCount_.load(std::memory_order_acquire) != 0ull &&

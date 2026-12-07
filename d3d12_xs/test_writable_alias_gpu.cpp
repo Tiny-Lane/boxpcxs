@@ -2616,6 +2616,246 @@ bool RunM1BudgetAndInPlaceSafetyChecks(ID3D12Device* optionalDevice) noexcept {
     }
     budget->RecordUmaFree(ScarlettVramBudget::kXssNonLocalTotalCeilingBytes - 64ull * 1024ull * 1024ull, false);
 
+    // 3c. Verify StaticGeoGpuUpload BAR slabs count toward local headroom & total pooled BAR
+    //     without double-charging InternalL1 (which tracks translator overhead only).
+    {
+        const auto preGeo = budget->SnapshotStats();
+        const UINT64 geoBytes = 384ull * 1024ull * 1024ull;
+        budget->RecordStaticGeoGpuUploadAlloc(geoBytes);
+        const auto midGeo = budget->SnapshotStats();
+        if (budget->LiveStaticGeoGpuUploadBytes() != geoBytes ||
+            budget->LivePooledGpuUploadBytes() != preGeo.livePooledGpuUploadBytes + geoBytes ||
+            midGeo.liveStaticGeoGpuUploadBytes != geoBytes ||
+            midGeo.liveInternalL1Bytes != preGeo.liveInternalL1Bytes ||
+            midGeo.availableLocalHeadroomBytes >= preGeo.availableLocalHeadroomBytes) {
+            std::fputs("FAIL: StaticGeoGpuUpload BAR accounting mismatch\n", stderr);
+            return false;
+        }
+        budget->RecordStaticGeoGpuUploadFree(geoBytes);
+        const auto postGeo = budget->SnapshotStats();
+        if (budget->LiveStaticGeoGpuUploadBytes() != 0ull ||
+            budget->LivePooledGpuUploadBytes() != preGeo.livePooledGpuUploadBytes ||
+            postGeo.liveInternalL1Bytes != preGeo.liveInternalL1Bytes ||
+            postGeo.availableLocalHeadroomBytes != preGeo.availableLocalHeadroomBytes) {
+            std::fputs("FAIL: StaticGeoGpuUpload BAR free did not restore baseline\n", stderr);
+            return false;
+        }
+    }
+
+    // 3d. Verify discrete L0-only pressure does NOT trigger L1 SRV texture reclaim,
+    //     while genuine L1 SRV excess DOES trigger reclaim.
+    {
+        struct ReclaimProbe {
+            std::atomic<uint32_t> calls{0u};
+            bool lastL0Press = false;
+        } probe{};
+        budget->RegisterReclaimCallback(
+            [](void* raw, UINT64 /*targetSrvTexBytes*/, bool l0Press) {
+                auto* p = static_cast<ReclaimProbe*>(raw);
+                p->lastL0Press = l0Press;
+                p->calls.fetch_add(1u, std::memory_order_relaxed);
+            },
+            &probe);
+        const UINT64 excessL0 = ScarlettVramBudget::kXssNonLocalTotalCeilingBytes + 128ull * 1024ull * 1024ull;
+        const UINT64 healthySrvL1 = 512ull * 1024ull * 1024ull;
+        budget->RecordUmaAlloc(excessL0, false);
+        budget->RecordSrvTextureAlloc(healthySrvL1);
+        const bool l0UnderPress = budget->IsNonLocalUnderPressure(0ull);
+        const bool triggeredOnL0Only = budget->TriggerReclaimIfNeeded(0ull);
+        if (!l0UnderPress || triggeredOnL0Only || probe.calls.load(std::memory_order_relaxed) != 0u) {
+            budget->RecordSrvTextureFree(healthySrvL1);
+            budget->RecordUmaFree(excessL0, false);
+            budget->RegisterReclaimCallback(nullptr, nullptr);
+            std::fputs("FAIL: discrete L0-only pressure unexpectedly triggered L1 SRV reclaim\n", stderr);
+            return false;
+        }
+        const UINT64 excessSrvL1 = 1536ull * 1024ull * 1024ull;
+        budget->RecordSrvTextureAlloc(excessSrvL1);
+        const bool triggeredOnL1Excess = budget->TriggerReclaimIfNeeded(0ull);
+        const uint32_t callsAfterL1 = probe.calls.load(std::memory_order_relaxed);
+        budget->RecordSrvTextureFree(healthySrvL1 + excessSrvL1);
+        budget->RecordUmaFree(excessL0, false);
+        budget->RegisterReclaimCallback(nullptr, nullptr);
+        if (!triggeredOnL1Excess || callsAfterL1 != 1u || !probe.lastL0Press) {
+            std::fputs("FAIL: genuine L1 SRV excess did not trigger reclaim callback\n", stderr);
+            return false;
+        }
+    }
+
+    // 3e. Verify UmaBufferSlabPool sparse-promotion gate, congruence-preserving 12 B stride
+    //     alignment on promoted 64 KiB pages, and range invalidation non-dynamic reset.
+    if (optionalDevice) {
+        constexpr SIZE_T kTestRegionBytes = 192u * 1024u;
+        auto* const rawMem = static_cast<std::byte*>(
+            VirtualAlloc(nullptr, kTestRegionBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        if (!rawMem) {
+            std::fputs("FAIL: VirtualAlloc for UmaBufferSlabPool test failed\n", stderr);
+            return false;
+        }
+        for (SIZE_T i = 0u; i < kTestRegionBytes; ++i) {
+            rawMem[i] = static_cast<std::byte>((i * 131u + 17u) & 0xFFu);
+        }
+        const UINT64 baseVa = static_cast<UINT64>(reinterpret_cast<std::uintptr_t>(rawMem));
+        const UINT64 sparsePage = baseVa;
+        const UINT64 densePage = (((baseVa + 65536ull) % 48ull) != 0ull)
+            ? (baseVa + 65536ull)
+            : (baseVa + 131072ull);
+
+        auto registry = ScarlettResourceAddressRegistry::Create();
+        auto resolver = ScarlettSrvBackingResolver::Create(optionalDevice, registry);
+        if (!resolver) {
+            VirtualFree(rawMem, 0u, MEM_RELEASE);
+            std::fputs("FAIL: ScarlettSrvBackingResolver::Create failed\n", stderr);
+            return false;
+        }
+
+        const auto decodeSlice = [&](UINT64 addr, UINT numElems, UINT stride, DXGI_FORMAT fmt,
+                                     D3D12_BUFFER_SRV_FLAGS flags,
+                                     ScarlettDescriptorBridge::NativeSrv& outSrv) -> HRESULT {
+            D3D12_RESOURCE_DESC resDesc{};
+            resDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            resDesc.Width = static_cast<UINT64>(numElems) * (stride ? stride : 4u);
+            resDesc.Height = 1u;
+            resDesc.DepthOrArraySize = 1u;
+            resDesc.MipLevels = 1u;
+            resDesc.SampleDesc = {1u, 0u};
+            resDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+            std::array<std::byte, 64u> viewBuf{};
+            const auto writeU32 = [&](size_t off, UINT v) {
+                std::memcpy(viewBuf.data() + off, &v, sizeof(v));
+            };
+            const auto writeU64 = [&](size_t off, UINT64 v) {
+                std::memcpy(viewBuf.data() + off, &v, sizeof(v));
+            };
+            writeU32(0x00u, static_cast<UINT>(fmt));
+            writeU32(0x04u, static_cast<UINT>(D3D12_SRV_DIMENSION_BUFFER));
+            writeU32(0x08u, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
+            writeU64(0x10u, 0ull);
+            writeU32(0x18u, numElems);
+            writeU32(0x1Cu, stride);
+            writeU32(0x20u, static_cast<UINT>(flags));
+            writeU64(0x28u, addr);
+
+            return pc_compat::srv_backing::DecodeWithTrustedOption(
+                *resolver, &resDesc, sizeof(resDesc), viewBuf.data(), viewBuf.size(),
+                outSrv, nullptr, nullptr, /*trustedLocalBuffer=*/true, /*allowUmaBufferSlab=*/true);
+        };
+
+        bool slabOk = true;
+        // (1) Sparse page: 8 x 256 B disjoint RAW views must NOT trigger 64 KiB promotion.
+        for (UINT i = 0u; i < 8u && slabOk; ++i) {
+            ScarlettDescriptorBridge::NativeSrv srv{};
+            if (FAILED(decodeSlice(sparsePage + static_cast<UINT64>(i) * 4096ull,
+                                   64u, 0u, DXGI_FORMAT_R32_TYPELESS, D3D12_BUFFER_SRV_FLAG_RAW, srv)) ||
+                !srv.resource) {
+                slabOk = false;
+            }
+        }
+        const auto afterSparse = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
+        if (!slabOk || afterSparse.promotedPages != 0ull || afterSparse.staticCopiedBytes != 2048ull) {
+            std::fprintf(stderr, "FAIL: sparse page promoted or bloated (prom=%llu sBytes=%llu)\n",
+                         static_cast<unsigned long long>(afterSparse.promotedPages),
+                         static_cast<unsigned long long>(afterSparse.staticCopiedBytes));
+            slabOk = false;
+        }
+
+        // (2) Exact-key hit must reuse slab with zero additional bytes copied.
+        if (slabOk) {
+            ScarlettDescriptorBridge::NativeSrv srv{};
+            if (FAILED(decodeSlice(sparsePage + 4096ull, 64u, 0u,
+                                   DXGI_FORMAT_R32_TYPELESS, D3D12_BUFFER_SRV_FLAG_RAW, srv)) || !srv.resource) {
+                slabOk = false;
+            }
+            const auto afterExact = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
+            if (!slabOk || afterExact.exactHits != afterSparse.exactHits + 1ull ||
+                afterExact.staticCopiedBytes != afterSparse.staticCopiedBytes) {
+                std::fputs("FAIL: UmaBufferSlabPool exact-key hit mismatch\n", stderr);
+                slabOk = false;
+            }
+        }
+
+        // (3) Dense >= 48 KiB page: 4 x 12 KiB + 1 x 4 KiB triggers 64 KiB promotion once,
+        //     and a 12 B structured view (align=48) at a 48-byte-aligned address inside the
+        //     non-48-aligned 64 KiB page hits promoted cover reuse with zero extra copy.
+        if (slabOk) {
+            for (UINT i = 0u; i < 4u && slabOk; ++i) {
+                ScarlettDescriptorBridge::NativeSrv srv{};
+                if (FAILED(decodeSlice(densePage + static_cast<UINT64>(i) * 12288ull,
+                                       3072u, 0u, DXGI_FORMAT_R32_TYPELESS, D3D12_BUFFER_SRV_FLAG_RAW, srv)) ||
+                    !srv.resource) {
+                    slabOk = false;
+                }
+            }
+            ScarlettDescriptorBridge::NativeSrv promSrv{};
+            if (slabOk &&
+                (FAILED(decodeSlice(densePage + 49152ull, 1024u, 0u,
+                                    DXGI_FORMAT_R32_TYPELESS, D3D12_BUFFER_SRV_FLAG_RAW, promSrv)) ||
+                 !promSrv.resource)) {
+                slabOk = false;
+            }
+            const auto afterPromote = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
+            if (!slabOk || afterPromote.promotedPages != 1ull) {
+                std::fprintf(stderr, "FAIL: dense 64 KiB page did not promote once (prom=%llu)\n",
+                             static_cast<unsigned long long>(afterPromote.promotedPages));
+                slabOk = false;
+            }
+            if (slabOk) {
+                const UINT64 rem48 = densePage % 48ull;
+                const UINT64 alignOff48 = (rem48 ? (48ull - rem48) : 0ull) + 4800ull;
+                ScarlettDescriptorBridge::NativeSrv stride12Srv{};
+                if (FAILED(decodeSlice(densePage + alignOff48, 32u, 12u,
+                                       DXGI_FORMAT_UNKNOWN, D3D12_BUFFER_SRV_FLAG_NONE, stride12Srv)) ||
+                    !stride12Srv.resource) {
+                    slabOk = false;
+                }
+                const auto afterStride12 = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
+                if (!slabOk || afterStride12.coverHits != afterPromote.coverHits + 1ull ||
+                    afterStride12.staticCopiedBytes != afterPromote.staticCopiedBytes) {
+                    std::fprintf(stderr, "FAIL: 12 B structured view missed promoted page cover (cov=%llu->%llu)\n",
+                                 static_cast<unsigned long long>(afterPromote.coverHits),
+                                 static_cast<unsigned long long>(afterStride12.coverHits));
+                    slabOk = false;
+                }
+            }
+        }
+
+        // (4) InvalidateUmaBufferSlabPoolRanges resets stale metadata so rewritten memory
+        //     after an unmap/remap stays in static tier instead of misclassifying as dynamic.
+        if (slabOk) {
+            const auto preInv = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
+            std::byte* const densePtr = reinterpret_cast<std::byte*>(static_cast<std::uintptr_t>(densePage));
+            for (SIZE_T i = 0u; i < 65536u; ++i) {
+                densePtr[i] = static_cast<std::byte>((i * 73u + 99u) & 0xFFu);
+            }
+            const std::pair<UINT64, UINT64> invRange{densePage, densePage + 65536ull};
+            pc_compat::srv_backing::InvalidateUmaBufferSlabPoolRanges(&invRange, 1u);
+            ScarlettDescriptorBridge::NativeSrv freshSrv{};
+            if (FAILED(decodeSlice(densePage + 49152ull, 1024u, 0u,
+                                   DXGI_FORMAT_R32_TYPELESS, D3D12_BUFFER_SRV_FLAG_RAW, freshSrv)) ||
+                !freshSrv.resource) {
+                slabOk = false;
+            }
+            const auto postInv = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
+            if (!slabOk || postInv.missDynamic != preInv.missDynamic ||
+                postInv.missStatic != preInv.missStatic + 1ull) {
+                std::fprintf(stderr, "FAIL: InvalidateUmaBufferSlabPoolRanges misclassified remap (mDyn=%llu->%llu mStat=%llu->%llu)\n",
+                             static_cast<unsigned long long>(preInv.missDynamic),
+                             static_cast<unsigned long long>(postInv.missDynamic),
+                             static_cast<unsigned long long>(preInv.missStatic),
+                             static_cast<unsigned long long>(postInv.missStatic));
+                slabOk = false;
+            }
+        }
+
+        resolver->Clear();
+        resolver.reset();
+        VirtualFree(rawMem, 0u, MEM_RELEASE);
+        if (!slabOk) {
+            return false;
+        }
+    }
+
     // 4. Verify ScarlettResource::EnsureNative() atomic isDefaultHeap_ flip + preserveTitleAddressIdentity
     //    (invariant GetGPUVirtualAddress + balanced Map/Unmap + extraDestroyOwner lifetime).
     if (optionalDevice) {

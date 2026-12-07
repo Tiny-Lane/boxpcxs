@@ -1874,6 +1874,19 @@ UmaBufferRefreshResult SyncBufferRangeNow(
         }
         return -1;
     };
+    // Per-4KiB content-hash baseline for XmemWriteWatch / NativeWriteWatch buffers
+    // up to 64 MiB (0.2% RAM overhead, <= 128 KiB/buffer): protects ALL interior and
+    // boundary GPU-written pages against spurious dirty epochs (sibling writes on
+    // shared OS pages, WriteWatch spills, or coarse invalidations) while still
+    // uploading any genuine CPU modification immediately.
+    constexpr UINT64 kMaxWwSubPageHashSpanBytes = 64ull * 1024ull * 1024ull;
+    const bool trackWwPageHashes =
+        !binding.isProjectedBuffer &&
+        (rec->domain == SyncDomain::XmemWriteWatch || rec->domain == SyncDomain::NativeWriteWatch) &&
+        rec->effectiveSpan > 0ull &&
+        rec->effectiveSpan <= kMaxWwSubPageHashSpanBytes &&
+        EnsureSubPageHashesAllocated(*rec);
+    const bool wwHashFastWb = !rec->cpuPagesWriteCombined;
     std::vector<PendingRoCommit> pendingRoBlocks;
     std::vector<PendingBlockEpochCommit> pendingBlocksToAdvance;
     std::vector<PendingProjectedBaselineCommit> pendingProjectedBaselines;
@@ -1955,7 +1968,7 @@ UmaBufferRefreshResult SyncBufferRangeNow(
             const int bSlot = boundarySlotForPage(p);
             const bool initialFullGpu = respectGpuWritten &&
                 ClassifyPageGpuWritten(pageOff, pageLen, gpuWhole, tls.gpuWrittenRanges) == PageGpuCoverage::Full;
-            if (initialFullGpu && !binding.isProjectedBuffer && bSlot < 0) {
+            if (initialFullGpu && !binding.isProjectedBuffer && !trackWwPageHashes && bSlot < 0) {
                 continue;
             }
             const UINT64 pageCpu = rec->cpuBaseAddr + pageOff;
@@ -2010,11 +2023,43 @@ UmaBufferRefreshResult SyncBufferRangeNow(
         const bool initialFullGpu = respectGpuWritten &&
             ClassifyPageGpuWritten(pageOff, pageLen, gpuWhole, tls.gpuWrittenRanges) == PageGpuCoverage::Full;
         if (initialFullGpu && !binding.isProjectedBuffer) {
-            if (bSlot >= 0 && readDirectOrTitleUmaPage(pageOff, pageLen)) {
-                bool bNz = false;
-                pendingBoundaryHashVal[static_cast<size_t>(bSlot)] =
-                    HashAndProbePage(tls.pageReadBuf.data(), static_cast<size_t>(pageLen), bNz);
-                pendingBoundaryHashValid[static_cast<size_t>(bSlot)] = true;
+            if (trackWwPageHashes || bSlot >= 0) {
+                if (readDirectOrTitleUmaPage(pageOff, pageLen)) {
+                    bool bNz = false;
+                    if (trackWwPageHashes) {
+                        const UINT64 pageHash = HashAndProbePageForDomain(
+                            tls.pageReadBuf.data(), static_cast<size_t>(pageLen), bNz, wwHashFastWb);
+                        try {
+                            pendingSubHashes.push_back(PendingSubHashCommit{p, pageHash});
+                        } catch (...) {
+                        }
+                    } else if (bSlot >= 0) {
+                        pendingBoundaryHashVal[static_cast<size_t>(bSlot)] =
+                            HashAndProbePage(tls.pageReadBuf.data(), static_cast<size_t>(pageLen), bNz);
+                        pendingBoundaryHashValid[static_cast<size_t>(bSlot)] = true;
+                    }
+                } else if (rec->domain == SyncDomain::XmemWriteWatch &&
+                           rec->cpuBaseAddr >= 0x10000ull &&
+                           pageOff <= UINT64_MAX - rec->cpuBaseAddr &&
+                           outSkipReservePages) {
+                    const UINT64 pageCpu = rec->cpuBaseAddr + pageOff;
+                    MEMORY_BASIC_INFORMATION mbi{};
+                    if (::VirtualQuery(
+                            reinterpret_cast<LPCVOID>(static_cast<uintptr_t>(pageCpu)),
+                            &mbi, sizeof(mbi)) == sizeof(mbi) &&
+                        mbi.State == MEM_RESERVE && mbi.RegionSize > 0u) {
+                        const UINT64 regBase = static_cast<UINT64>(reinterpret_cast<uintptr_t>(mbi.BaseAddress));
+                        if (regBase <= pageCpu && mbi.RegionSize <= UINT64_MAX - regBase) {
+                            const UINT64 regEnd = regBase + static_cast<UINT64>(mbi.RegionSize);
+                            if (regEnd > pageCpu) {
+                                const UINT64 remPages = (regEnd - pageCpu) >> kSmallPageShift;
+                                if (remPages > 1ull) {
+                                    *outSkipReservePages = static_cast<size_t>(remPages - 1ull);
+                                }
+                            }
+                        }
+                    }
+                }
             }
             ++gpuSkippedPages;
             return;
@@ -2056,7 +2101,14 @@ UmaBufferRefreshResult SyncBufferRangeNow(
             return;
         }
         bool hasNonZero = false;
-        if (bSlot >= 0) {
+        if (trackWwPageHashes) {
+            const UINT64 pageHash = HashAndProbePageForDomain(
+                tls.pageReadBuf.data(), static_cast<size_t>(pageLen), hasNonZero, wwHashFastWb);
+            try {
+                pendingSubHashes.push_back(PendingSubHashCommit{p, pageHash});
+            } catch (...) {
+            }
+        } else if (bSlot >= 0) {
             pendingBoundaryHashVal[static_cast<size_t>(bSlot)] =
                 HashAndProbePage(tls.pageReadBuf.data(), static_cast<size_t>(pageLen), hasNonZero);
             pendingBoundaryHashValid[static_cast<size_t>(bSlot)] = true;
@@ -2101,8 +2153,12 @@ UmaBufferRefreshResult SyncBufferRangeNow(
         }
         const int bSlot = boundarySlotForPage(p);
         bool hasNonZero = false;
+        UINT64 pageHash = 0ull;
         UINT64 boundaryHash = 0ull;
-        if (bSlot >= 0) {
+        if (trackWwPageHashes) {
+            pageHash = HashAndProbePageForDomain(
+                tls.pageReadBuf.data(), static_cast<size_t>(pageLen), hasNonZero, wwHashFastWb);
+        } else if (bSlot >= 0) {
             boundaryHash = HashAndProbePage(tls.pageReadBuf.data(), static_cast<size_t>(pageLen), hasNonZero);
         } else {
             hasNonZero = HasNonZeroBytes(tls.pageReadBuf.data(), static_cast<size_t>(pageLen));
@@ -2111,7 +2167,16 @@ UmaBufferRefreshResult SyncBufferRangeNow(
             ? ClassifyPageGpuWritten(pageOff, pageLen, gpuWhole, tls.gpuWrittenRanges)
             : PageGpuCoverage::None;
         const bool overlapsGpu = (gpuCov != PageGpuCoverage::None);
-        if (!binding.isProjectedBuffer && respectGpuWritten && overlapsGpu &&
+        if (trackWwPageHashes && respectGpuWritten && overlapsGpu && !ctx.forceRescan &&
+            rec->HasSubPageHash(p) && rec->subPageHashes[p] == pageHash) {
+            // Spurious WriteWatch dirty epoch on a GPU-written page (sibling write on
+            // shared OS 4 KiB page or coarse invalidation): zero bytes in [pageOff,
+            // pageOff + pageLen) changed since the last CPU/readback baseline, so
+            // preserve GPU-written ownership without uploading stale CPU bytes.
+            ++gpuSkippedPages;
+            return false;
+        }
+        if (!trackWwPageHashes && !binding.isProjectedBuffer && respectGpuWritten && overlapsGpu &&
             bSlot >= 0 && rec->hasBoundaryPageHash[static_cast<size_t>(bSlot)] &&
             rec->boundaryPageHash[static_cast<size_t>(bSlot)] == boundaryHash) {
             // Unaligned boundary OS 4 KiB page dirtied by an adjacent allocation outside
@@ -2121,7 +2186,12 @@ UmaBufferRefreshResult SyncBufferRangeNow(
             return false;
         }
         if (!binding.isProjectedBuffer && !hasNonZero && !rec->IsPageUploaded(p) && !overlapsGpu) {
-            if (bSlot >= 0) {
+            if (trackWwPageHashes) {
+                try {
+                    pendingSubHashes.push_back(PendingSubHashCommit{p, pageHash});
+                } catch (...) {
+                }
+            } else if (bSlot >= 0) {
                 pendingBoundaryHashVal[static_cast<size_t>(bSlot)] = boundaryHash;
                 pendingBoundaryHashValid[static_cast<size_t>(bSlot)] = true;
             }
@@ -2150,7 +2220,9 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                 pendingUploadedPageBits.push_back(p);
                 return true;
             }
-            if (bSlot >= 0) {
+            if (trackWwPageHashes) {
+                pendingSubHashes.push_back(PendingSubHashCommit{p, pageHash});
+            } else if (bSlot >= 0) {
                 pendingBoundaryHashVal[static_cast<size_t>(bSlot)] = boundaryHash;
                 pendingBoundaryHashValid[static_cast<size_t>(bSlot)] = true;
             }

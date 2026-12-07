@@ -25,6 +25,10 @@
 #include "../uma/uma_sync_shared.h"
 #include "../gpu_pass_profiler.h"
 
+namespace pc_compat::scarlett_compute {
+UINT64 SweepIdleUmaRootPoolsToBudget(bool trimActiveToBudget) noexcept;
+} // namespace pc_compat::scarlett_compute
+
 namespace pc_compat::d3d12_internal {
 
 using namespace queue_state_detail;
@@ -898,9 +902,17 @@ void ProcessFlushGpuPageTableInvalidations(FlushGpuPageTableScratch& scratch)
     }
     if (!unmapTitleRanges.empty()) {
         InvalidateUmaBufferPoolRanges(unmapTitleRanges.data(), unmapTitleRanges.size());
+        pc_compat::srv_backing::InvalidateUmaBufferSlabPoolRanges(
+            unmapTitleRanges.data(), unmapTitleRanges.size());
     }
     if (!mapTitleRanges.empty()) {
         InvalidateUmaBufferPoolRanges(mapTitleRanges.data(), mapTitleRanges.size());
+        pc_compat::srv_backing::InvalidateUmaBufferSlabPoolRanges(
+            mapTitleRanges.data(), mapTitleRanges.size());
+    }
+    if (!unmapCpuRanges.empty()) {
+        pc_compat::srv_backing::InvalidateUmaBufferSlabPoolRanges(
+            unmapCpuRanges.data(), unmapCpuRanges.size());
     }
     for (const auto& range : unmapCpuRanges) {
         if (range.first < range.second) {
@@ -1393,6 +1405,15 @@ HRESULT PresentXImmediate(ScarlettCommandQueue* self, UINT count,
             QueryPerformanceCounter(&reclaimStart);
         }
         budget->RefreshMemoryInfo(false);
+        const auto preSweepBudget = budget->SnapshotStats();
+        const bool trimUmaRootToBudget =
+            budget->IsL1UnderPressure() ||
+            (preSweepBudget.dxgiLocalBudgetBytes > 0ull &&
+             preSweepBudget.dxgiLocalUsageBytes >= (preSweepBudget.dxgiLocalBudgetBytes / 100ull) * 80ull);
+        if (pc_compat::scarlett_compute::SweepIdleUmaRootPoolsToBudget(trimUmaRootToBudget) >=
+            (4ull * 1024ull * 1024ull)) {
+            budget->RefreshMemoryInfo(true);
+        }
         const UINT64 curMaintFrame = self->activePassShared
             ? (self->activePassShared->frameIndex.load(std::memory_order_relaxed) + 1ull)
             : pc_compat::srv_backing::UmaTextureRecencyTracker::Instance().CurrentFrame();

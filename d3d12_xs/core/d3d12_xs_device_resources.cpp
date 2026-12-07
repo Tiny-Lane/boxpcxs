@@ -2136,11 +2136,13 @@ void FlushPendDecGapXrayIfDue(const pc_compat::ScarlettDescriptorBridge* descrip
     const auto mbVal = [](UINT64 v) noexcept -> double {
         return static_cast<double>(v) / (1024.0 * 1024.0);
     };
-    UINT64 intL1Total = 0ull, intL1Gup = 0ull, stgTotal = 0ull, hwRtLive = 0ull;
+    UINT64 intL1Total = 0ull, intL1Gup = 0ull, staticGeoBar = 0ull, stgTotal = 0ull, hwRtLive = 0ull;
     pc_compat::ScarlettVramBudget::LiveSubBreakdown subBr{};
     if (const auto budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance()) {
         intL1Total = budget->LiveInternalL1Bytes();
-        intL1Gup = budget->LivePooledGpuUploadBytes();
+        const UINT64 totalPooledGup = budget->LivePooledGpuUploadBytes();
+        staticGeoBar = budget->LiveStaticGeoGpuUploadBytes();
+        intL1Gup = (totalPooledGup > staticGeoBar) ? (totalPooledGup - staticGeoBar) : 0ull;
         stgTotal = budget->StagingBytes();
         hwRtLive = budget->LiveHwRtBytes();
         subBr = budget->SnapshotLiveSubBreakdown();
@@ -2157,7 +2159,7 @@ void FlushPendDecGapXrayIfDue(const pc_compat::ScarlettDescriptorBridge* descrip
         "shdPool(h=%llu r=%llu p=%llu c=%llu ef=%llu maxK=%llu) "
         "umaL1Alloc(rtDs=%.1fMB tex=%.1fMB buf=%.1fMB fam=%.1fMB l0Spill=%.1fMB) "
         "intL1(gup=%.1f shdH=%.1f alias=%.1f dir=%.1f root=%.1f(%.0f/%.0f/%.0f/%.0f#%llu) det=%.1f oth=%.1f) "
-        "hwRt=%.1f stg(slab=%.1f statL0=%.1f ahead=%.1f hwrt=%.1f oth=%.1f)\n",
+        "geoBar=%.1f hwRt=%.1f stg(slab=%.1f statL0=%.1f ahead=%.1f hwrt=%.1f oth=%.1f)\n",
         ms(g.unalMissTicks), cnt(g.unalMissCnt),
         ms(g.rawCallTicks), cnt(g.rawCallCnt),
         ms(g.postAcqTicks), cnt(g.postAcqCnt),
@@ -2177,6 +2179,7 @@ void FlushPendDecGapXrayIfDue(const pc_compat::ScarlettDescriptorBridge* descrip
         static_cast<unsigned long long>(subBr.rootPoolLiveCount),
         mbVal(subBr.intL1DetileUavBytes),
         mbVal(intL1Other),
+        mbVal(staticGeoBar),
         mbVal(hwRtLive),
         mbVal(subBr.stgSlabPoolBytes), mbVal(subBr.stgStaticSlabL0Bytes), mbVal(subBr.stgTexAheadBytes),
         mbVal(subBr.stgHwRtBytes), mbVal(stgOther));

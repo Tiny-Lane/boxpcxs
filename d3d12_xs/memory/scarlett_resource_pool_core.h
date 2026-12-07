@@ -173,6 +173,7 @@ enum class PoolBudgetKind : uint8_t {
     PooledGpuUpload = 2u,
     Internal = 3u,
     UmaL0 = 4u,
+    StaticGeoGpuUpload = 5u,
 };
 
 struct PoolBudgetPolicy {
@@ -234,6 +235,9 @@ inline void RecordBudgetAlloc(
             budget->RecordStagingSubAlloc(stgSub, bytes);
         }
         break;
+    case PoolBudgetKind::StaticGeoGpuUpload:
+        budget->RecordStaticGeoGpuUploadAlloc(bytes);
+        break;
     default:
         return;
     }
@@ -276,6 +280,9 @@ inline void RecordBudgetFree(
             if (stgSub != ScarlettVramBudget::StagingSub::Other) {
                 budget->RecordStagingSubFree(stgSub, bytes);
             }
+            break;
+        case PoolBudgetKind::StaticGeoGpuUpload:
+            budget->RecordStaticGeoGpuUploadFree(bytes);
             break;
         default:
             break;

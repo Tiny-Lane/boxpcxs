@@ -632,9 +632,33 @@ inline UINT64 RoundUploadRecycleBucketBytes(UINT64 allocBytes) noexcept
     return (std::min)(kMaxBucketBytes, ((allocBytes + kStep - 1ull) / kStep) * kStep);
 }
 
+struct UmaBufferSlabPoolStats {
+    uint64_t liveStaticSlabs = 0ull;
+    uint64_t peakStaticSlabs = 0ull;
+    uint64_t maxStaticSlabs = 0ull;
+    uint64_t liveStaticBarBytes = 0ull;
+    uint64_t liveStaticL0Bytes = 0ull;
+    uint64_t liveDynamicSlabs = 0ull;
+    uint64_t detachedSlabs = 0ull;
+    uint64_t totalDynDetached = 0ull;
+    uint64_t staticCapSpills = 0ull;
+    uint64_t staticNonLocalRejects = 0ull;
+    uint64_t exactHits = 0ull;
+    uint64_t coverHits = 0ull;
+    uint64_t largeCoverHits = 0ull;
+    uint64_t missStatic = 0ull;
+    uint64_t missDynamic = 0ull;
+    uint64_t promotedPages = 0ull;
+    uint64_t staticReclaimed = 0ull;
+    uint64_t staticCopiedBytes = 0ull;
+    uint64_t dynamicCopiedBytes = 0ull;
+};
+
 UINT64 TrimUmaBufferSlabPoolForOwner(
     const void* ownerResolver, bool fullReset = false, bool aggressive = false, bool urgentDetached = false) noexcept;
-void FlushUmaBufferSlabPoolDetachedForOwner(const void* ownerResolver) noexcept;
+void FlushUmaBufferSlabPoolDetachedForOwner(const void* ownerResolver, UINT64 curXmemGen = 0ull) noexcept;
+void InvalidateUmaBufferSlabPoolRanges(const std::pair<UINT64, UINT64>* ranges, size_t count) noexcept;
+UmaBufferSlabPoolStats SnapshotUmaBufferSlabPoolStats() noexcept;
 
 // Bounded, persistently-mapped, size-bucketed recycle pool for large (>= 64 KiB)
 // UMA UPLOAD buffers evicted from GetOrCreateUploadBuffer.

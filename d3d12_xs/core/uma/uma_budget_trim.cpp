@@ -452,7 +452,8 @@ UmaMemoryDomainSummary SnapshotUmaMemoryDomainSummary() noexcept
     if (const auto budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance()) {
         const auto stats = budget->SnapshotStats();
         const UINT64 budgetGpuPriv =
-            stats.liveSrvTexL1Bytes + stats.liveUmaL1Bytes + stats.liveInternalL1Bytes + stats.liveHwRtL1Bytes;
+            stats.liveSrvTexL1Bytes + stats.liveUmaL1Bytes + stats.liveInternalL1Bytes +
+            stats.liveHwRtL1Bytes + stats.liveStaticGeoGpuUploadBytes;
         const UINT64 budgetSharedUma =
             stats.liveUmaL0Bytes + stats.liveStagingL0Bytes;
         summary.gpuPrivBytes = (std::max)(summary.gpuPrivBytes, budgetGpuPriv);
@@ -529,6 +530,39 @@ void AppendUmaMaterialTelemetryFields(std::string& out) noexcept
         try {
             const size_t len = (std::min)(static_cast<size_t>(n), sizeof(buf) - 1u);
             out.append(buf, len);
+        } catch (...) {
+        }
+    }
+    const auto slabStats = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
+    char slabBuf[512]{};
+    const int sn = std::snprintf(
+        slabBuf, sizeof(slabBuf),
+        "[pc_compat][buf_slab_telemetry] statSlabs=%llu/%llu cap=%llu barMB=%.1f l0MB=%.1f "
+        "dynSlabs=%llu detNow=%llu detTot=%llu spills=%llu nlRej=%llu "
+        "exHit=%llu covHit=%llu lCovHit=%llu mStat=%llu mDyn=%llu prom=%llu recl=%llu sMB=%.1f dMB=%.1f\n",
+        static_cast<unsigned long long>(slabStats.liveStaticSlabs),
+        static_cast<unsigned long long>(slabStats.peakStaticSlabs),
+        static_cast<unsigned long long>(slabStats.maxStaticSlabs),
+        static_cast<double>(slabStats.liveStaticBarBytes) * kInvMiB,
+        static_cast<double>(slabStats.liveStaticL0Bytes) * kInvMiB,
+        static_cast<unsigned long long>(slabStats.liveDynamicSlabs),
+        static_cast<unsigned long long>(slabStats.detachedSlabs),
+        static_cast<unsigned long long>(slabStats.totalDynDetached),
+        static_cast<unsigned long long>(slabStats.staticCapSpills),
+        static_cast<unsigned long long>(slabStats.staticNonLocalRejects),
+        static_cast<unsigned long long>(slabStats.exactHits),
+        static_cast<unsigned long long>(slabStats.coverHits),
+        static_cast<unsigned long long>(slabStats.largeCoverHits),
+        static_cast<unsigned long long>(slabStats.missStatic),
+        static_cast<unsigned long long>(slabStats.missDynamic),
+        static_cast<unsigned long long>(slabStats.promotedPages),
+        static_cast<unsigned long long>(slabStats.staticReclaimed),
+        static_cast<double>(slabStats.staticCopiedBytes) * kInvMiB,
+        static_cast<double>(slabStats.dynamicCopiedBytes) * kInvMiB);
+    if (sn > 0) {
+        try {
+            const size_t slen = (std::min)(static_cast<size_t>(sn), sizeof(slabBuf) - 1u);
+            out.append(slabBuf, slen);
         } catch (...) {
         }
     }

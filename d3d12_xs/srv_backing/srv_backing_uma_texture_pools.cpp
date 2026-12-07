@@ -969,7 +969,7 @@ void StreamingRecheckResolverRegistry::RunForOwner(
     std::vector<UINT64>& outRebindTitleVas, StreamingRecheckTelemetry& outTelemetry) noexcept
 {
     if (!owner) return;
-    FlushUmaBufferSlabPoolDetachedForOwner(owner);
+    FlushUmaBufferSlabPoolDetachedForOwner(owner, curXmemGen);
     if (const RecheckFn fn = registry_.Find(owner)) {
         fn(owner, curFrameIndex, curXmemGen, nowMs, outRebindTitleVas, outTelemetry);
     }

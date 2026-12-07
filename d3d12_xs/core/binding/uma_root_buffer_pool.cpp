@@ -569,7 +569,145 @@ struct UmaRootBufferPool::TlsSet {
 
     static TlsSet* TryForAddress(
         const UmaRootBufferPool* pool, UINT64 va, bool createIfMissing = true) noexcept;
+    static void RegisterRuntimePool(UmaRootBufferPool* pool) noexcept;
+    static void UnregisterRuntimePool(UmaRootBufferPool* pool) noexcept;
+    static UINT64 SweepIdleRuntimePoolsToBudget(bool trimActiveToBudget) noexcept;
 };
+
+namespace {
+
+std::mutex g_runtimeUmaRootPoolsMutex;
+std::vector<UmaRootBufferPool*> g_runtimeUmaRootPools;
+std::atomic<UINT64> g_runtimeUmaRootMinBudgetBytes{UINT64_MAX};
+using SweepRuntimePoolsFn = UINT64 (*)(bool) noexcept;
+std::atomic<SweepRuntimePoolsFn> g_sweepRuntimePoolsFn{nullptr};
+
+bool IsRuntime1mPoolConfig(UINT64 tileBytes, UINT64 maxPoolBytes) noexcept
+{
+    return tileBytes == (1ull * 1024ull * 1024ull) &&
+           maxPoolBytes >= (64ull * 1024ull * 1024ull);
+}
+
+} // namespace
+
+void UmaRootBufferPool::TlsSet::RegisterRuntimePool(UmaRootBufferPool* pool) noexcept
+{
+    if (!pool || !IsRuntime1mPoolConfig(pool->tileBytes_, pool->maxPoolBytes_)) {
+        return;
+    }
+    try {
+        std::lock_guard<std::mutex> lock(g_runtimeUmaRootPoolsMutex);
+        g_runtimeUmaRootPools.push_back(pool);
+        UINT64 minBudget = UINT64_MAX;
+        for (const UmaRootBufferPool* p : g_runtimeUmaRootPools) {
+            if (p && p->maxPoolBytes_ < minBudget) {
+                minBudget = p->maxPoolBytes_;
+            }
+        }
+        g_runtimeUmaRootMinBudgetBytes.store(minBudget, std::memory_order_relaxed);
+        g_sweepRuntimePoolsFn.store(&UmaRootBufferPool::TlsSet::SweepIdleRuntimePoolsToBudget, std::memory_order_release);
+    } catch (...) {
+    }
+}
+
+void UmaRootBufferPool::TlsSet::UnregisterRuntimePool(UmaRootBufferPool* pool) noexcept
+{
+    if (!pool || !IsRuntime1mPoolConfig(pool->tileBytes_, pool->maxPoolBytes_)) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_runtimeUmaRootPoolsMutex);
+    auto it = std::find(g_runtimeUmaRootPools.begin(), g_runtimeUmaRootPools.end(), pool);
+    if (it != g_runtimeUmaRootPools.end()) {
+        g_runtimeUmaRootPools.erase(it);
+    }
+    UINT64 minBudget = UINT64_MAX;
+    for (const UmaRootBufferPool* p : g_runtimeUmaRootPools) {
+        if (p && p->maxPoolBytes_ < minBudget) {
+            minBudget = p->maxPoolBytes_;
+        }
+    }
+    g_runtimeUmaRootMinBudgetBytes.store(minBudget, std::memory_order_relaxed);
+}
+
+UINT64 UmaRootBufferPool::TlsSet::SweepIdleRuntimePoolsToBudget(bool trimActiveToBudget) noexcept
+{
+    const UINT64 curRetired = g_umaRootDiag.retiredEntries.load(std::memory_order_relaxed);
+    const UINT64 curActive = g_umaRootDiag.activeBytes.load(std::memory_order_relaxed);
+    const UINT64 minBudget = g_runtimeUmaRootMinBudgetBytes.load(std::memory_order_relaxed);
+    if (curRetired == 0ull && (!trimActiveToBudget || curActive <= minBudget)) {
+        return 0ull;
+    }
+    UINT64 freedBytes = 0ull;
+    std::lock_guard<std::mutex> regLock(g_runtimeUmaRootPoolsMutex);
+    for (UmaRootBufferPool* pool : g_runtimeUmaRootPools) {
+        if (!pool) {
+            continue;
+        }
+        std::unique_lock<std::shared_mutex> lock(pool->mutex_, std::try_to_lock);
+        if (!lock.owns_lock()) {
+            continue;
+        }
+        bool changed = false;
+        if (!pool->retiredEntries_.empty()) {
+            size_t writePos = 0u;
+            for (size_t i = 0u; i < pool->retiredEntries_.size(); ++i) {
+                auto& e = pool->retiredEntries_[i];
+                if (!e.resource || pc_compat::pool_core::IsComExclusivelyOwned(e.resource.Get())) {
+                    pool->retiredBytes_ = (pool->retiredBytes_ >= e.sizeBytes)
+                        ? (pool->retiredBytes_ - e.sizeBytes) : 0ull;
+                    freedBytes += e.sizeBytes;
+                    changed = true;
+                    continue;
+                }
+                if (writePos != i) {
+                    pool->retiredEntries_[writePos] = std::move(e);
+                }
+                ++writePos;
+            }
+            pool->retiredEntries_.resize(writePos);
+        }
+        if (trimActiveToBudget) {
+            while (pool->totalBytes_ > pool->maxPoolBytes_ && !pool->entries_.empty()) {
+                auto victimIt = pool->entries_.end();
+                UINT64 victimSeq = UINT64_MAX;
+                for (auto it = pool->entries_.begin(); it != pool->entries_.end(); ++it) {
+                    if (it->second->gpuWrittenMinOffset.load(std::memory_order_acquire) != UINT64_MAX) {
+                        continue;
+                    }
+                    const UINT64 seq = it->second->lastUsedSeq.load(std::memory_order_relaxed);
+                    if (seq < victimSeq &&
+                        (!it->second->resource ||
+                         pc_compat::pool_core::IsComExclusivelyOwned(it->second->resource.Get()))) {
+                        victimIt = it;
+                        victimSeq = seq;
+                    }
+                }
+                if (victimIt == pool->entries_.end()) {
+                    break;
+                }
+                const UINT64 victimBytes = (victimIt->second->backingBytes != 0ull)
+                    ? victimIt->second->backingBytes : victimIt->second->sizeBytes;
+                auto victim = std::move(victimIt->second);
+                pool->entries_.erase(victimIt);
+                const UINT64 retiredBefore = pool->retiredBytes_;
+                pool->RetireEntryLocked(std::move(victim));
+                if (pool->retiredBytes_ <= retiredBefore) {
+                    freedBytes += victimBytes;
+                }
+                ++pool->evictions_;
+                g_umaRootDiag.evictions.fetch_add(1ull, std::memory_order_relaxed);
+                changed = true;
+            }
+        }
+        if (changed) {
+            g_umaRootDiag.activeEntries.store(static_cast<UINT64>(pool->entries_.size()), std::memory_order_relaxed);
+            g_umaRootDiag.activeBytes.store(pool->totalBytes_, std::memory_order_relaxed);
+            g_umaRootDiag.retiredEntries.store(static_cast<UINT64>(pool->retiredEntries_.size()), std::memory_order_relaxed);
+            g_umaRootDiag.retiredBytes.store(pool->retiredBytes_, std::memory_order_relaxed);
+        }
+    }
+    return freedBytes;
+}
 
 UmaRootBufferPool::TlsSet* UmaRootBufferPool::TlsSet::TryForAddress(
     const UmaRootBufferPool* pool, UINT64 va, bool createIfMissing) noexcept
@@ -604,10 +742,12 @@ UmaRootBufferPool::UmaRootBufferPool(
     if (tileBytes_ > maxPoolBytes_) {
         tileBytes_ = NormalizeTileBytes(maxPoolBytes_);
     }
+    TlsSet::RegisterRuntimePool(this);
 }
 
 UmaRootBufferPool::~UmaRootBufferPool() noexcept
 {
+    TlsSet::UnregisterRuntimePool(this);
     Clear();
 }
 
@@ -1145,40 +1285,70 @@ bool UmaRootBufferPool::ResolveWithBounds(
                     mergeCommittedSpan(walkBackTarget, regionBegin);
                     effectiveRegionBegin = walkBackTarget;
                     backXmemHandled = true;
-                } else if (xmemState == MEM_RESERVE && (regionBegin & 0xFFFFull) == 0ull) {
+                } else if (xmemState == MEM_RESERVE) {
+                    // Inside an XMem placeholder pool with an unmapped page before regionBegin:
+                    // first walk back across any 4 KiB RO-guard protection split down to a
+                    // 64 KiB boundary, then binary-search the contiguous mapped 64 KiB suffix.
                     constexpr UINT64 kPage64k = 65536ull;
-                    UINT64 loChunks = 0ull;
-                    UINT64 hiChunks = prefixBytes / kPage64k;
-                    while (loChunks + 1ull < hiChunks) {
-                        const UINT64 midChunks = loChunks + ((hiChunks - loChunks) >> 1u);
-                        const UINT64 testLen = midChunks * kPage64k;
-                        const UINT64 testStart = regionBegin - testLen;
-                        UINT64 testCpu = 0ull;
-                        if (pc_compat::mapped_identity::QueryUmaRange(
-                                testStart, static_cast<SIZE_T>(testLen), &testCpu) == MEM_COMMIT &&
-                            testCpu == testStart) {
-                            loChunks = midChunks;
+                    UINT64 searchEnd = regionBegin;
+                    bool alignOk = true;
+                    if ((searchEnd & (kPage64k - 1ull)) != 0ull) {
+                        const UINT64 alignedDown = (std::max)(searchEnd & ~(kPage64k - 1ull), walkBackTarget);
+                        UINT64 subCpu = 0ull;
+                        if (searchEnd > alignedDown &&
+                            pc_compat::mapped_identity::QueryUmaRange(
+                                alignedDown, static_cast<SIZE_T>(searchEnd - alignedDown), &subCpu) == MEM_COMMIT &&
+                            subCpu == alignedDown) {
+                            effectiveRegionBegin = alignedDown;
+                            mergeCommittedSpan(alignedDown, searchEnd);
+                            searchEnd = alignedDown;
                         } else {
-                            hiChunks = midChunks;
+                            alignOk = false;
                         }
                     }
-                    if (loChunks > 0ull) {
-                        const UINT64 mappedLen = loChunks * kPage64k;
-                        effectiveRegionBegin = regionBegin - mappedLen;
-                        mergeCommittedSpan(effectiveRegionBegin, regionBegin);
+                    if (alignOk && searchEnd > walkBackTarget && (searchEnd & (kPage64k - 1ull)) == 0ull) {
+                        const UINT64 alignedPrefix = searchEnd - walkBackTarget;
+                        UINT64 loChunks = 0ull;
+                        UINT64 hiChunks = (alignedPrefix + (kPage64k - 1ull)) / kPage64k;
+                        while (loChunks + 1ull < hiChunks) {
+                            const UINT64 midChunks = loChunks + ((hiChunks - loChunks) >> 1u);
+                            const UINT64 testLen = (std::min)(midChunks * kPage64k, alignedPrefix);
+                            const UINT64 testStart = searchEnd - testLen;
+                            UINT64 testCpu = 0ull;
+                            if (pc_compat::mapped_identity::QueryUmaRange(
+                                    testStart, static_cast<SIZE_T>(testLen), &testCpu) == MEM_COMMIT &&
+                                testCpu == testStart) {
+                                loChunks = midChunks;
+                            } else {
+                                hiChunks = midChunks;
+                            }
+                        }
+                        if (loChunks > 0ull) {
+                            const UINT64 mappedLen = (std::min)(loChunks * kPage64k, alignedPrefix);
+                            effectiveRegionBegin = searchEnd - mappedLen;
+                            mergeCommittedSpan(effectiveRegionBegin, searchEnd);
+                        }
                     }
-                    backXmemHandled = true;
+                    if (alignOk) {
+                        backXmemHandled = true;
+                    }
                 }
             }
-            if (!backXmemHandled && mbi.AllocationBase != nullptr) {
-                UINT64 backAddr = regionBegin;
-                for (UINT step = 0u; step < 16u && backAddr > walkBackTarget; ++step) {
+            if (!backXmemHandled && (mbi.Type == MEM_MAPPED || mbi.AllocationBase != nullptr)) {
+                UINT64 backAddr = effectiveRegionBegin;
+                for (UINT step = 0u; step < 256u && backAddr > walkBackTarget; ++step) {
                     MEMORY_BASIC_INFORMATION prevMbi{};
                     if (!doVirtualQuery(backAddr - 1ull, prevMbi) ||
                         prevMbi.State != MEM_COMMIT ||
-                        prevMbi.RegionSize == 0u ||
-                        prevMbi.AllocationBase != mbi.AllocationBase ||
-                        prevMbi.Type != mbi.Type) {
+                        prevMbi.RegionSize == 0u) {
+                        break;
+                    }
+                    const bool mappingCompatible = (mbi.Type == MEM_MAPPED)
+                        ? (prevMbi.Type == MEM_MAPPED)
+                        : (mbi.AllocationBase != nullptr &&
+                           prevMbi.AllocationBase == mbi.AllocationBase &&
+                           prevMbi.Type == mbi.Type);
+                    if (!mappingCompatible) {
                         break;
                     }
                     const UINT64 prevBegin = static_cast<UINT64>(reinterpret_cast<uintptr_t>(prevMbi.BaseAddress));
@@ -1186,10 +1356,14 @@ bool UmaRootBufferPool::ResolveWithBounds(
                         break;
                     }
                     const UINT64 prevEnd = prevBegin + static_cast<UINT64>(prevMbi.RegionSize);
-                    if (prevEnd != backAddr || prevBegin >= backAddr) {
+                    // VirtualQuery(backAddr - 1) returns BaseAddress aligned down to the queried
+                    // 4 KiB page and RegionSize extending forward to the end of the uniform-attribute
+                    // span, so prevEnd is >= backAddr when walking backward across a multi-page span.
+                    if (prevEnd < backAddr || prevBegin >= backAddr) {
                         break;
                     }
-                    bool prevWritable = uma_root_detail::IsWritableUmaProtect(prevMbi.Protect);
+                    const bool prevProtWritable = uma_root_detail::IsWritableUmaProtect(prevMbi.Protect);
+                    bool prevWritable = prevProtWritable;
                     if (!prevWritable &&
                         (prevMbi.Type == MEM_MAPPED || prevMbi.Type == MEM_PRIVATE) &&
                         uma_root_detail::IsReadableUmaProtect(prevMbi.Protect) &&
@@ -1207,7 +1381,28 @@ bool UmaRootBufferPool::ResolveWithBounds(
                     if (prevWritable) {
                         isWritableMapping = true;
                     }
-                    const UINT64 addBegin = (std::max)(prevBegin, walkBackTarget);
+                    UINT64 addBegin = (std::max)(prevBegin, walkBackTarget);
+                    // Fast jump to prevMbi.AllocationBase when the entire prefix [jumpAddr, backAddr)
+                    // shares identical MEM_COMMIT/Type/Protect attributes (avoids 4 KiB stepping).
+                    if (prevMbi.AllocationBase != nullptr && (!needWritable || prevProtWritable)) {
+                        const UINT64 allocBegin = static_cast<UINT64>(
+                            reinterpret_cast<uintptr_t>(prevMbi.AllocationBase));
+                        const UINT64 jumpAddr = (std::max)(allocBegin, walkBackTarget);
+                        if (jumpAddr < addBegin) {
+                            MEMORY_BASIC_INFORMATION jumpMbi{};
+                            if (doVirtualQuery(jumpAddr, jumpMbi) &&
+                                jumpMbi.State == MEM_COMMIT &&
+                                jumpMbi.Type == prevMbi.Type &&
+                                jumpMbi.Protect == prevMbi.Protect &&
+                                jumpMbi.AllocationBase == prevMbi.AllocationBase &&
+                                jumpMbi.RegionSize > 0u &&
+                                jumpMbi.RegionSize <= kMaxPtrVa - jumpAddr &&
+                                static_cast<UINT64>(reinterpret_cast<uintptr_t>(jumpMbi.BaseAddress)) == jumpAddr &&
+                                jumpAddr + static_cast<UINT64>(jumpMbi.RegionSize) >= backAddr) {
+                                addBegin = jumpAddr;
+                            }
+                        }
+                    }
                     mergeCommittedSpan(addBegin, backAddr);
                     effectiveRegionBegin = addBegin;
                     backAddr = addBegin;
@@ -1239,29 +1434,51 @@ bool UmaRootBufferPool::ResolveWithBounds(
                 xmemHandled = true;
             } else if (xmemState == MEM_RESERVE) {
                 // Inside an XMem placeholder pool with an unmapped page before walkTargetEnd:
-                // binary-search the exact contiguous mapped 64 KiB prefix lock-free.
+                // first advance across any 4 KiB RO-guard protection split to the next 64 KiB
+                // boundary, then binary-search the exact contiguous mapped 64 KiB prefix.
                 constexpr UINT64 kPage64k = 65536ull;
-                UINT64 loChunks = 0ull;
-                UINT64 hiChunks = (remBytes + (kPage64k - 1ull)) / kPage64k;
-                while (loChunks + 1ull < hiChunks) {
-                    const UINT64 midChunks = loChunks + ((hiChunks - loChunks) >> 1u);
-                    const UINT64 testLen = (std::min)(midChunks * kPage64k, remBytes);
-                    UINT64 testCpu = 0ull;
-                    if (pc_compat::mapped_identity::QueryUmaRange(
-                            walkAddr, static_cast<SIZE_T>(testLen), &testCpu) == MEM_COMMIT &&
-                        testCpu == walkAddr) {
-                        loChunks = midChunks;
+                bool alignOk = true;
+                if ((walkAddr & (kPage64k - 1ull)) != 0ull) {
+                    const UINT64 remToAlign = kPage64k - (walkAddr & (kPage64k - 1ull));
+                    const UINT64 alignedUp = ((walkTargetEnd - walkAddr) >= remToAlign)
+                        ? (walkAddr + remToAlign)
+                        : walkTargetEnd;
+                    UINT64 subCpu = 0ull;
+                    if (alignedUp > walkAddr &&
+                        pc_compat::mapped_identity::QueryUmaRange(
+                            walkAddr, static_cast<SIZE_T>(alignedUp - walkAddr), &subCpu) == MEM_COMMIT &&
+                        subCpu == walkAddr) {
+                        mergeCommittedSpan(walkAddr, alignedUp);
+                        effectiveRegionEnd = alignedUp;
+                        walkAddr = alignedUp;
                     } else {
-                        hiChunks = midChunks;
+                        alignOk = false;
                     }
                 }
-                if (loChunks > 0ull) {
-                    const UINT64 mappedLen = (std::min)(loChunks * kPage64k, remBytes);
-                    mergeCommittedSpan(walkAddr, walkAddr + mappedLen);
-                    effectiveRegionEnd = walkAddr + mappedLen;
-                    walkAddr = effectiveRegionEnd;
+                if (alignOk && walkAddr < walkTargetEnd) {
+                    const UINT64 alignedRem = walkTargetEnd - walkAddr;
+                    UINT64 loChunks = 0ull;
+                    UINT64 hiChunks = (alignedRem + (kPage64k - 1ull)) / kPage64k;
+                    while (loChunks + 1ull < hiChunks) {
+                        const UINT64 midChunks = loChunks + ((hiChunks - loChunks) >> 1u);
+                        const UINT64 testLen = (std::min)(midChunks * kPage64k, alignedRem);
+                        UINT64 testCpu = 0ull;
+                        if (pc_compat::mapped_identity::QueryUmaRange(
+                                walkAddr, static_cast<SIZE_T>(testLen), &testCpu) == MEM_COMMIT &&
+                            testCpu == walkAddr) {
+                            loChunks = midChunks;
+                        } else {
+                            hiChunks = midChunks;
+                        }
+                    }
+                    if (loChunks > 0ull) {
+                        const UINT64 mappedLen = (std::min)(loChunks * kPage64k, alignedRem);
+                        mergeCommittedSpan(walkAddr, walkAddr + mappedLen);
+                        effectiveRegionEnd = walkAddr + mappedLen;
+                        walkAddr = effectiveRegionEnd;
+                    }
                 }
-                if (!isBoundsRecovery) {
+                if (alignOk && !isBoundsRecovery) {
                     xmemHandled = true;
                 }
             }
@@ -2087,12 +2304,12 @@ bool UmaRootBufferPool::ResolveWithBounds(
             }
             retiredEntries_.resize(writePos);
         }
-        // In 1 MiB runtime mode, allow a bounded +48 MiB in-flight burst above maxPoolBytes_
-        // before evicting live in-flight keepAlive buffers, while sweeping GPU-idle entries
-        // strictly back down to <= maxPoolBytes_ on every miss.
-        const bool isRuntime1mPool =
-            (tileBytes_ == (1ull * 1024ull * 1024ull) && maxPoolBytes_ >= (64ull * 1024ull * 1024ull));
-        constexpr UINT64 kMaxInFlightBurstBytes = 48ull * 1024ull * 1024ull;
+        // In 1 MiB runtime mode, allow up to +208 MiB in-flight burst above maxPoolBytes_
+        // (112 + 208 = 320 MiB) so a heavy 3D frame's live keepAlive working set never
+        // thrashes into duplicate zombie L1 buffers, while GPU-idle entries still sweep
+        // strictly back down to <= maxPoolBytes_ on every miss and under Present pressure.
+        const bool isRuntime1mPool = IsRuntime1mPoolConfig(tileBytes_, maxPoolBytes_);
+        constexpr UINT64 kMaxInFlightBurstBytes = 208ull * 1024ull * 1024ull;
         const UINT64 inFlightHardCapBytes = isRuntime1mPool
             ? ((maxPoolBytes_ <= UINT64_MAX - kMaxInFlightBurstBytes)
                    ? (maxPoolBytes_ + kMaxInFlightBurstBytes)
@@ -2205,6 +2422,12 @@ void UmaRootBufferPool::Clear() noexcept
         totalBytes_ = 0ull;
         ownerDevice_ = nullptr;
         epoch_.fetch_add(1ull, std::memory_order_acq_rel);
+        if (IsRuntime1mPoolConfig(tileBytes_, maxPoolBytes_)) {
+            g_umaRootDiag.activeEntries.store(0ull, std::memory_order_relaxed);
+            g_umaRootDiag.activeBytes.store(0ull, std::memory_order_relaxed);
+            g_umaRootDiag.retiredEntries.store(0ull, std::memory_order_relaxed);
+            g_umaRootDiag.retiredBytes.store(0ull, std::memory_order_relaxed);
+        }
     }
     {
         std::lock_guard<std::mutex> cbvLock(cbvMutex_);
@@ -3283,6 +3506,12 @@ void SnapshotUmaRootPoolGlobalDiag(
     misses = g_umaRootDiag.misses.load(std::memory_order_relaxed);
     evictions = g_umaRootDiag.evictions.load(std::memory_order_relaxed);
     inFlightEvictions = g_umaRootDiag.inFlightEvictions.load(std::memory_order_relaxed);
+}
+
+UINT64 SweepIdleUmaRootPoolsToBudget(bool trimActiveToBudget) noexcept
+{
+    const auto fn = g_sweepRuntimePoolsFn.load(std::memory_order_acquire);
+    return fn ? fn(trimActiveToBudget) : 0ull;
 }
 
 } // namespace pc_compat::scarlett_compute

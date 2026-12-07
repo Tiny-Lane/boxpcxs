@@ -5655,19 +5655,35 @@ private:
     mutable std::array<PendingRawVaShard, kPendingRawVaShardCount> pendingRawVaShards_{};
     mutable std::unique_ptr<std::atomic<uint64_t>[]> pendingRawVaPointMemo_;
 
-    // Lock-free 32 KiB per-slot hint bitmap (262,144 exact slots, >2x GTA6 maxDir)
-    // tracking direct-visible buffer SRV/UAV slots stamped with ComputeEvictedTokenSig.
-    // Lets ResolvePendingRawToken skip non-evicted slots in 1 atomic load (~1 ns) while
-    // reviving actively-drawn evicted bindless slots on demand without cold-slot livelock.
-    static constexpr uint32_t kEvictedDirectBufHintSlots = 262144u;
+    // Lock-free 64 KiB per-slot hint bitmap (524,288 exact slots, covering GTA6's
+    // ~369k direct-visible slots with zero wraparound collisions) + 1 KiB L0 summary
+    // bitmap tracking direct-visible buffer SRV/UAV slots stamped with
+    // ComputeEvictedTokenSig. Lets ResolvePendingRawToken skip non-evicted slots in
+    // 1 atomic load (~1 ns) and lets SyncPlacedMirroredHeaps revive evicted direct-
+    // bindless buffer descriptors in O(evicted) once slab churn settles.
+    static constexpr uint32_t kEvictedDirectBufHintSlots = 524288u;
     static constexpr uint32_t kEvictedDirectBufHintWords = kEvictedDirectBufHintSlots / 64u;
+    static constexpr uint32_t kEvictedDirectBufHintL0Words = kEvictedDirectBufHintWords / 64u;
+    static_assert((kEvictedDirectBufHintSlots & (kEvictedDirectBufHintSlots - 1u)) == 0u);
+    static_assert((kEvictedDirectBufHintWords % 64u) == 0u);
     mutable std::array<std::atomic<uint64_t>, kEvictedDirectBufHintWords> evictedDirectBufHintBits_{};
+    mutable std::array<std::atomic<uint64_t>, kEvictedDirectBufHintL0Words> evictedDirectBufHintL0Bits_{};
+    mutable std::atomic<int64_t> evictedDirectBufHintSetCount_{0};
+    mutable std::atomic<uint32_t> evictedDirectBufReviveCursor_{0u};
+    mutable std::atomic<uint64_t> evictedDirectBufReviveLastDynDet_{0ull};
+    mutable std::atomic<uint64_t> evictedDirectBufReviveCooldownUntilMs_{0ull};
 
     void SetEvictedDirectBufSlotHint(UINT slot) const noexcept
     {
         const uint32_t idx = slot & (kEvictedDirectBufHintSlots - 1u);
-        evictedDirectBufHintBits_[idx >> 6u].fetch_or(
-            uint64_t{1} << (idx & 63u), std::memory_order_release);
+        const uint32_t word = idx >> 6u;
+        const uint64_t bit = uint64_t{1} << (idx & 63u);
+        const uint64_t prev = evictedDirectBufHintBits_[word].fetch_or(bit, std::memory_order_seq_cst);
+        evictedDirectBufHintL0Bits_[word >> 6u].fetch_or(
+            uint64_t{1} << (word & 63u), std::memory_order_seq_cst);
+        if ((prev & bit) == 0ull) {
+            evictedDirectBufHintSetCount_.fetch_add(1, std::memory_order_release);
+        }
     }
 
     bool HasEvictedDirectBufSlotHint(UINT slot) const noexcept
@@ -5677,11 +5693,20 @@ private:
                 (uint64_t{1} << (idx & 63u))) != 0ull;
     }
 
+    bool HasAnyEvictedDirectBufSlotHint() const noexcept
+    {
+        return evictedDirectBufHintSetCount_.load(std::memory_order_acquire) > 0;
+    }
+
     void ClearEvictedDirectBufSlotHint(UINT slot) const noexcept
     {
         const uint32_t idx = slot & (kEvictedDirectBufHintSlots - 1u);
-        evictedDirectBufHintBits_[idx >> 6u].fetch_and(
-            ~(uint64_t{1} << (idx & 63u)), std::memory_order_release);
+        const uint32_t word = idx >> 6u;
+        const uint64_t bit = uint64_t{1} << (idx & 63u);
+        const uint64_t prev = evictedDirectBufHintBits_[word].fetch_and(~bit, std::memory_order_acq_rel);
+        if ((prev & bit) != 0ull) {
+            evictedDirectBufHintSetCount_.fetch_sub(1, std::memory_order_release);
+        }
     }
 
     static UINT64 ExtractPendingRawTitleVa(const void* viewBytes, uint8_t viewLen) noexcept
