@@ -71,6 +71,7 @@ UmaBufferRefreshContext MakeBindingUmaRefreshContext(
     context.computeRecording = &list.computeRecording;
     context.listGeneration =
         (list.recordingGeneration * 0x9E3779B185EBCA87ull) ^ list.cpuCopyMutationEpoch;
+    context.listRecordingGeneration = list.recordingGeneration;
     context.frameKey = list.activePassShared
         ? list.activePassShared->frameIndex.load(std::memory_order_relaxed) + 1ull : 0ull;
     context.outRecordedGpuCopy = recordedGpuCopy;
@@ -207,6 +208,7 @@ void FillComputeRootRefreshContext(
         out.listIdentity = g_activeComputeRefreshList.list->bindingIdentity;
         out.computeRecording = &g_activeComputeRefreshList.list->computeRecording;
         out.listGeneration = g_activeComputeRefreshList.listGeneration;
+        out.listRecordingGeneration = g_activeComputeRefreshList.list->recordingGeneration;
         out.onGpuBufferCopy = &InvalidateIndirectBatchForUmaCopy;
         out.deferGpuCopyToPrologue = true;
         out.deferSyncToSubmit = true;
@@ -604,9 +606,12 @@ bool ResolveComputeRootGpuVa(
                 refreshCtx, out.resource.Get(), titleVa, refreshBytes, projectionToken);
             if (paramType == D3D12_ROOT_PARAMETER_TYPE_UAV) {
                 if (refreshCtx.deferSyncToSubmit && refreshCtx.listKey != nullptr) {
+                    const UINT64 gpuWriteGen = (refreshCtx.listRecordingGeneration != 0ull)
+                        ? refreshCtx.listRecordingGeneration
+                        : refreshCtx.listGeneration;
                     RecordListDeferredGpuWriteRange(
                         refreshCtx.device, refreshCtx.listKey, refreshCtx.listIdentity,
-                        refreshCtx.listGeneration, out.resource.Get(), offset, offset + remainingBytes);
+                        gpuWriteGen, out.resource.Get(), offset, offset + remainingBytes);
                 } else {
                     pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(
                         out.resource.Get(), offset, offset + remainingBytes);

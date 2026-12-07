@@ -340,75 +340,6 @@ struct CmdXMemSectionEpochSet {
     }
 };
 
-inline bool QueryCmdXMemSectionEpochSetSubrange(
-    UINT64 startVa, UINT64 byteSize, CmdXMemSectionEpochSet& ioSet, unsigned depth) noexcept
-{
-    if (byteSize == 0ull || startVa < 0x10000ull || byteSize > UINT64_MAX - startVa) {
-        return false;
-    }
-    CmdXMemSectionEpochToken tok{};
-    if (QueryCmdXMemSectionEpoch(startVa, byteSize, tok)) {
-        return ioSet.TryAdd(tok);
-    }
-    if (depth == 0u || byteSize <= 65536ull || ioSet.count >= CmdXMemSectionEpochSet::kMaxTokens) {
-        return false;
-    }
-    const UINT64 half = (byteSize >> 1u) & ~65535ull;
-    if (half == 0ull || half >= byteSize) {
-        return false;
-    }
-    return QueryCmdXMemSectionEpochSetSubrange(startVa, half, ioSet, depth - 1u) &&
-           QueryCmdXMemSectionEpochSetSubrange(startVa + half, byteSize - half, ioSet, depth - 1u);
-}
-
-inline bool QueryCmdXMemSectionEpochSet(
-    UINT64 startVa, UINT64 byteSize, CmdXMemSectionEpochSet& outSet) noexcept
-{
-    outSet = {};
-    if (startVa < 0x10000ull || byteSize == 0ull || byteSize > UINT64_MAX - startVa) {
-        return false;
-    }
-    constexpr UINT64 kMaxSingleTokenBytes = 256ull * 1024ull * 1024ull;
-    if (byteSize <= kMaxSingleTokenBytes) {
-        CmdXMemSectionEpochToken tok{};
-        if (QueryCmdXMemSectionEpoch(startVa, byteSize, tok)) {
-            return outSet.TryAdd(tok);
-        }
-        // Only split across section boundaries when the first 4 KiB page IS directly mapped
-        // in XMem (avoids extra mappingLock probes on MEM_PRIVATE or unmapped placeholder VAs).
-        if (byteSize <= (4ull * 1024ull * 1024ull) && byteSize > 65536ull) {
-            CmdXMemSectionEpochToken headProbe{};
-            if (QueryCmdXMemSectionEpoch(startVa, 4096ull, headProbe)) {
-                const UINT64 half = (byteSize >> 1u) & ~65535ull;
-                if (half > 0ull && half < byteSize &&
-                    QueryCmdXMemSectionEpochSetSubrange(startVa, half, outSet, 1u) &&
-                    QueryCmdXMemSectionEpochSetSubrange(startVa + half, byteSize - half, outSet, 1u)) {
-                    return !outSet.Empty();
-                }
-                outSet = {};
-            }
-        }
-        return false;
-    }
-    // Support contiguous >256 MiB..1 GiB direct-mapped buffers using up to 4 x 256 MiB tokens.
-    if (byteSize > kMaxSingleTokenBytes * CmdXMemSectionEpochSet::kMaxTokens) {
-        return false;
-    }
-    UINT64 cur = startVa;
-    UINT64 rem = byteSize;
-    while (rem > 0ull) {
-        const UINT64 step = (std::min)(rem, kMaxSingleTokenBytes);
-        CmdXMemSectionEpochToken tok{};
-        if (!QueryCmdXMemSectionEpoch(cur, step, tok) || !outSet.TryAdd(tok)) {
-            outSet = {};
-            return false;
-        }
-        cur += step;
-        rem -= step;
-    }
-    return !outSet.Empty();
-}
-
 // Region-scoped + demand-commit 64 KiB page cache for XMemCompatQueryRegionMetadata.
 // Eliminates tens of thousands of contended XMem mappingLock region queries across
 // shifting ring-buffer offsets inside the same XMem region (zero COM refs).
@@ -591,6 +522,123 @@ private:
     size_t nextRegionVictim_ = 0u;
     mutable std::array<PageShard, kPageShards> pageShards_{};
 };
+
+// Logical placeholder pool aliases (VisitLogicalPoolAliasesLocked in xmem) can appear
+// when a same-size PEER placeholder pool is created or unmapped, which bumps global
+// g_xmemMappingGen WITHOUT touching this range's physical section epoch. Therefore
+// section-epoch-only certification of alias caches is sound ONLY for non-managed-pool
+// regions; managed placeholder pools must validate against xmemMapGen instead.
+inline bool RangeMayHaveLogicalPoolAlias(UINT64 startVa, UINT64 byteSize) noexcept
+{
+    if (startVa < 0x10000ull || byteSize == 0ull || byteSize > UINT64_MAX - startVa) {
+        return true;
+    }
+    const UINT64 curMapGen = pc_compat::mapped_identity::MappingGeneration();
+    XMEM_COMPAT_REGION_METADATA meta{};
+    if (!FastXMemRegionMetaCache::Instance().Lookup(startVa, byteSize, curMapGen, meta)) {
+        static std::atomic<PfnXMemCompatQueryRegionMetadata> s_query{nullptr};
+        auto fn = s_query.load(std::memory_order_acquire);
+        if (!fn) {
+            if (const HMODULE mod = ::GetModuleHandleW(L"xmem.dll")) {
+                fn = reinterpret_cast<PfnXMemCompatQueryRegionMetadata>(
+                    ::GetProcAddress(mod, "XMemCompatQueryRegionMetadata"));
+                if (fn) {
+                    s_query.store(fn, std::memory_order_release);
+                }
+            }
+        }
+        if (!fn || !fn(startVa, &meta)) {
+            return true;
+        }
+        const UINT64 postMapGen = pc_compat::mapped_identity::MappingGeneration();
+        if (postMapGen == curMapGen && curMapGen != 0ull) {
+            FastXMemRegionMetaCache::Instance().Store(startVa, byteSize, curMapGen, meta);
+        }
+    }
+    if (meta.mappingCategory == XMEM_COMPAT_MAPPING_MANAGED_POOL_DIRECT ||
+        meta.mappingCategory == XMEM_COMPAT_MAPPING_MANAGED_POOL_ALIAS ||
+        meta.mappingCategory == XMEM_COMPAT_MAPPING_PLACEHOLDER_UNMAPPED ||
+        meta.mappingCategory == XMEM_COMPAT_MAPPING_UNKNOWN) {
+        return true;
+    }
+    const bool coversFull =
+        meta.regionBase <= startVa &&
+        meta.regionSize > (startVa - meta.regionBase) &&
+        byteSize <= (meta.regionSize - (startVa - meta.regionBase));
+    return !coversFull;
+}
+
+inline bool QueryCmdXMemSectionEpochSetSubrange(
+    UINT64 startVa, UINT64 byteSize, CmdXMemSectionEpochSet& ioSet, unsigned depth) noexcept
+{
+    if (byteSize == 0ull || startVa < 0x10000ull || byteSize > UINT64_MAX - startVa) {
+        return false;
+    }
+    CmdXMemSectionEpochToken tok{};
+    if (QueryCmdXMemSectionEpoch(startVa, byteSize, tok)) {
+        return ioSet.TryAdd(tok);
+    }
+    if (depth == 0u || byteSize <= 65536ull || ioSet.count >= CmdXMemSectionEpochSet::kMaxTokens) {
+        return false;
+    }
+    const UINT64 half = (byteSize >> 1u) & ~65535ull;
+    if (half == 0ull || half >= byteSize) {
+        return false;
+    }
+    return QueryCmdXMemSectionEpochSetSubrange(startVa, half, ioSet, depth - 1u) &&
+           QueryCmdXMemSectionEpochSetSubrange(startVa + half, byteSize - half, ioSet, depth - 1u);
+}
+
+inline bool QueryCmdXMemSectionEpochSet(
+    UINT64 startVa, UINT64 byteSize, CmdXMemSectionEpochSet& outSet) noexcept
+{
+    outSet = {};
+    if (startVa < 0x10000ull || byteSize == 0ull || byteSize > UINT64_MAX - startVa) {
+        return false;
+    }
+    if (RangeMayHaveLogicalPoolAlias(startVa, byteSize)) {
+        return false;
+    }
+    constexpr UINT64 kMaxSingleTokenBytes = 256ull * 1024ull * 1024ull;
+    if (byteSize <= kMaxSingleTokenBytes) {
+        CmdXMemSectionEpochToken tok{};
+        if (QueryCmdXMemSectionEpoch(startVa, byteSize, tok)) {
+            return outSet.TryAdd(tok);
+        }
+        // Only split across section boundaries when the first 4 KiB page IS directly mapped
+        // in XMem (avoids extra mappingLock probes on MEM_PRIVATE or unmapped placeholder VAs).
+        if (byteSize <= (4ull * 1024ull * 1024ull) && byteSize > 65536ull) {
+            CmdXMemSectionEpochToken headProbe{};
+            if (QueryCmdXMemSectionEpoch(startVa, 4096ull, headProbe)) {
+                const UINT64 half = (byteSize >> 1u) & ~65535ull;
+                if (half > 0ull && half < byteSize &&
+                    QueryCmdXMemSectionEpochSetSubrange(startVa, half, outSet, 1u) &&
+                    QueryCmdXMemSectionEpochSetSubrange(startVa + half, byteSize - half, outSet, 1u)) {
+                    return !outSet.Empty();
+                }
+                outSet = {};
+            }
+        }
+        return false;
+    }
+    // Support contiguous >256 MiB..1 GiB direct-mapped buffers using up to 4 x 256 MiB tokens.
+    if (byteSize > kMaxSingleTokenBytes * CmdXMemSectionEpochSet::kMaxTokens) {
+        return false;
+    }
+    UINT64 cur = startVa;
+    UINT64 rem = byteSize;
+    while (rem > 0ull) {
+        const UINT64 step = (std::min)(rem, kMaxSingleTokenBytes);
+        CmdXMemSectionEpochToken tok{};
+        if (!QueryCmdXMemSectionEpoch(cur, step, tok) || !outSet.TryAdd(tok)) {
+            outSet = {};
+            return false;
+        }
+        cur += step;
+        rem -= step;
+    }
+    return !outSet.Empty();
+}
 
 // Sharded 64 KiB page writability cache (zero COM refs) to eliminate repeated
 // TranslateScarlettUmaAlias + VirtualQuery calls across shifting ring offsets
@@ -3908,6 +3956,9 @@ struct SelectiveUavProfCounters {
     std::atomic<UINT64> aliasOverflowSpans{0ull};
     std::atomic<UINT64> aliasMaxQueryBytes{0ull};
     std::atomic<UINT64> aliasTargetsFound{0ull};
+    std::atomic<UINT64> aliasRawTargets{0ull};
+    std::atomic<UINT64> aliasSelfErased{0ull};
+    std::atomic<UINT64> aliasWritersSeen{0ull};
     std::atomic<UINT64> aliasRejSrcHeap{0ull};
     std::atomic<UINT64> aliasRejNonBuf{0ull};
     std::atomic<UINT64> aliasRejSameStor{0ull};
@@ -6999,6 +7050,7 @@ HRESULT BuildComputeUavAliasPlan(
         const auto window = snapshot ? snapshot->writerBindings[i].window
                                      : GetAliasWriteWindow(writers.subspan(i), source);
         if (window.Empty()) continue;
+        g_selectiveUavProf.aliasWritersSeen.fetch_add(1ull, std::memory_order_relaxed);
         bool skipUsedSecEpoch = false;
         if (!snapshot && tls.crossAliasSkipCache.Contains(
                 list, source, window.begin, window.end, recGen, prefixCount, bufMutEpoch,
@@ -7139,10 +7191,14 @@ HRESULT BuildComputeUavAliasPlan(
                 }
             }
             MergeEquivalentBufferAliasTargets(targets);
+            if (!targets.empty()) {
+                g_selectiveUavProf.aliasRawTargets.fetch_add(targets.size(), std::memory_order_relaxed);
+            }
             // Strip no-op self-identity targets so multi-binding/projected resources with
             // zero cross-alias peers populate both BufferAliasMetaCache and crossAliasSkipCache.
             if (!targets.empty() && hasOtherBindings) {
                 const auto selfTiles = GetWritableBufferTileLayout(*source);
+                const size_t beforeErase = targets.size();
                 std::erase_if(targets, [&](const BufferAliasTarget& t) noexcept {
                     auto* const dst = t.resolved.native.Get();
                     if (!dst || t.ovBytes == 0ull) return true;
@@ -7152,6 +7208,10 @@ HRESULT BuildComputeUavAliasPlan(
                     }
                     return false;
                 });
+                if (targets.size() < beforeErase) {
+                    g_selectiveUavProf.aliasSelfErased.fetch_add(
+                        beforeErase - targets.size(), std::memory_order_relaxed);
+                }
             }
         }
         // Cache both full-buffer and bounded-window observations (bounded entries carry exact
@@ -7507,7 +7567,7 @@ bool FormatSelectiveUavReadbackProfile(char* outBuf, size_t outBufBytes, double 
         "capDet(reval=%llu/%llu fp0=%llu/%llu fp1=%llu[priv=%llu alias=%llu id=%.2f vq=%.2f sec=%.2f] slow=%llu[%.2f]) "
         "postUav(g=%llu ov=%llu t=%llu/%llu def=%llu imm=%llu) "
         "aq(mc=%llu/%.1f sc=%llu/%.1f pr=%llu/%.1f sn=%llu/%.1f nc=%llu ns=%llu ov=%llu mk=%llu) "
-        "aliasRej(t=%llu src=%llu nb=%llu sm=%llu nt=%llu) "
+        "aliasRej(t=%llu raw=%llu se=%llu w=%llu src=%llu nb=%llu sm=%llu nt=%llu) "
         "uR(e=%llu m=%.1f r=%llu/%.1f mi=%llu ev=%llu if=%llu) "
         "plRb(c=%llu ok=%llu noP=%llu h=%llu up=%llu big=%llu prep=%llu)\n",
         loadMs(g_selectiveUavProf.prepTicks),
@@ -7573,6 +7633,9 @@ bool FormatSelectiveUavReadbackProfile(char* outBuf, size_t outBufBytes, double 
         loadCount(g_selectiveUavProf.aliasOverflowSpans),
         static_cast<unsigned long long>(g_selectiveUavProf.aliasMaxQueryBytes.load(std::memory_order_relaxed) >> 10u),
         loadCount(g_selectiveUavProf.aliasTargetsFound),
+        loadCount(g_selectiveUavProf.aliasRawTargets),
+        loadCount(g_selectiveUavProf.aliasSelfErased),
+        loadCount(g_selectiveUavProf.aliasWritersSeen),
         loadCount(g_selectiveUavProf.aliasRejSrcHeap),
         loadCount(g_selectiveUavProf.aliasRejNonBuf),
         loadCount(g_selectiveUavProf.aliasRejSameStor),

@@ -52,12 +52,15 @@ struct UmaBufferRefreshContext {
     // Optional shared write-watch journal; falls back to module-internal journal when null.
     pc_compat::ScarlettWriteWatchJournal* writeWatchJournal = nullptr;
     // Per-command-list memoization key (e.g. &list), unique list instance identity
-    // (e.g. list.bindingIdentity to prevent ABA reuse on destroyed lists), and generation
-    // (mix recordingGeneration with cpuCopyMutationEpoch so intra-list CPU mirror mutations
-    // invalidate the memo).
+    // (e.g. list.bindingIdentity to prevent ABA reuse on destroyed lists), memoization
+    // generation (mix recordingGeneration with cpuCopyMutationEpoch so intra-list CPU mirror
+    // mutations invalidate table memos), and pure recording generation (changes only on
+    // command-list Reset; used by ListDeferredBucket so SRV refs, UAV writes, and intra-list
+    // copies share one recording lifetime without wiping each other).
     const void* listKey = nullptr;
     UINT64 listIdentity = 0ull;
     UINT64 listGeneration = 0ull;
+    UINT64 listRecordingGeneration = 0ull;
     // Monotonic frame index (1-based; 0 = unknown) used by per-buffer refresh tracking.
     UINT64 frameKey = 0ull;
     // Bypass per-list memoization and force write-watch / page-hash revalidation.
@@ -90,6 +93,8 @@ struct UmaBufferRefreshContext {
 struct UmaSubmittedListKey {
     const void* listKey = nullptr;
     UINT64 listIdentity = 0ull;
+    // Optional pure command-list recordingGeneration (0 matches any generation).
+    UINT64 listGeneration = 0ull;
 };
 
 struct UmaBufferPrologueUpload {

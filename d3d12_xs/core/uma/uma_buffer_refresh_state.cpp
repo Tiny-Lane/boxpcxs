@@ -424,8 +424,10 @@ public:
             AcquireSRWLockShared(&bucket->lock);
             const bool identityOk =
                 (req.listIdentity == 0ull || bucket->listIdentity == req.listIdentity);
+            const bool genOk =
+                (req.listGeneration == 0ull || bucket->listGeneration == req.listGeneration);
             const bool deviceOk = (!device || !bucket->device || bucket->device == device);
-            if (identityOk && deviceOk && !bucket->refs.empty()) {
+            if (identityOk && genOk && deviceOk && !bucket->refs.empty()) {
                 bucket->lastTouchSeq = seq;
                 try {
                     outRefs.reserve(outRefs.size() + bucket->refs.size());
@@ -467,8 +469,10 @@ public:
             AcquireSRWLockShared(&bucket->lock);
             const bool identityOk =
                 (req.listIdentity == 0ull || bucket->listIdentity == req.listIdentity);
+            const bool genOk =
+                (req.listGeneration == 0ull || bucket->listGeneration == req.listGeneration);
             const bool deviceOk = (!device || !bucket->device || bucket->device == device);
-            if (identityOk && deviceOk && !bucket->gpuWrites.empty()) {
+            if (identityOk && genOk && deviceOk && !bucket->gpuWrites.empty()) {
                 bucket->lastTouchSeq = seq;
                 try {
                     outWrites.insert(outWrites.end(), bucket->gpuWrites.begin(), bucket->gpuWrites.end());
@@ -1582,7 +1586,7 @@ bool InitializeBufferRecordLocked(
     if (!rec.isCpuWritableHeap && !hasValidCmdListForDefault) {
         return true;
     }
-    if (!rec.binding.isProjectedBuffer && !rec.isCpuWritableHeap && !rec.landed &&
+    if (!rec.isCpuWritableHeap && !rec.landed &&
         rec.initialWasGpuWritten.load(std::memory_order_acquire)) {
         if (pc_compat::GpuWrittenResourceTracker::Instance().IsWholeResourceWritten(nativeBuffer)) {
             outWholeGpuWrittenSkip = true;
@@ -2173,6 +2177,7 @@ thread_local ThreadActiveDeferredGpuWriteList g_tlsDeferredGpuWriteList{};
 
 [[nodiscard]] bool ComputeDeferredBufferUavRange(
     const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
+    UINT64 nativeResourceWidth,
     UINT64& outBegin,
     UINT64& outEnd) noexcept
 {
@@ -2194,12 +2199,19 @@ thread_local ThreadActiveDeferredGpuWriteList g_tlsDeferredGpuWriteList{};
         return false;
     }
     const UINT64 begin = desc->Buffer.FirstElement * elemBytes;
+    if (nativeResourceWidth > 0ull && begin >= nativeResourceWidth) {
+        return false;
+    }
     const UINT64 numElements = static_cast<UINT64>(desc->Buffer.NumElements);
-    const UINT64 span = (numElements > UINT64_MAX / elemBytes)
+    const UINT64 rawSpan = (numElements > UINT64_MAX / elemBytes)
         ? UINT64_MAX
         : (numElements * elemBytes);
+    const UINT64 availSpan = (nativeResourceWidth > 0ull)
+        ? (nativeResourceWidth - begin)
+        : UINT64_MAX;
+    const UINT64 span = (std::min)(rawSpan, availSpan);
     constexpr UINT64 kMaxBoundedBufferUavSpanBytes = 64ull * 1024ull * 1024ull;
-    if (span >= kMaxBoundedBufferUavSpanBytes) {
+    if (span == 0ull || span >= kMaxBoundedBufferUavSpanBytes) {
         return false;
     }
     outBegin = begin;
@@ -2283,7 +2295,14 @@ void RecordListDeferredGpuUavWrite(
     UINT64 end = 0ull;
     const D3D12_UNORDERED_ACCESS_VIEW_DESC* effectiveDesc =
         (desc && desc->ViewDimension == D3D12_UAV_DIMENSION_BUFFER) ? desc : nullptr;
-    if (!ComputeDeferredBufferUavRange(effectiveDesc, begin, end)) {
+    UINT64 nativeWidth = 0ull;
+    if (effectiveDesc) {
+        const D3D12_RESOURCE_DESC resDesc = nativeBuffer->GetDesc();
+        if (resDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+            nativeWidth = resDesc.Width;
+        }
+    }
+    if (!ComputeDeferredBufferUavRange(effectiveDesc, nativeWidth, begin, end)) {
         return;
     }
     RecordListDeferredGpuWriteRange(device, listKey, listIdentity, listGeneration, nativeBuffer, begin, end);
@@ -2963,7 +2982,7 @@ void NoteGpuReadbackLandedIntoTitleRange(
         // into sourceNative so subsequent sibling writes on the shared OS 4 KiB page
         // still see an unchanged hash and never clobber GPU bytes.
         if (!rec->binding.isProjectedBuffer &&
-            (rec->hasBoundaryPageHash[0] || rec->hasBoundaryPageHash[1]) &&
+            (rec->hasBoundaryPageHash[0] || rec->hasBoundaryPageHash[1] || rec->hasBoundaryPageHash[2]) &&
             rec->titleBaseAddr >= 0x10000ull && rec->effectiveSpan > 0ull) {
             const UINT64 recEnd = (rec->effectiveSpan <= UINT64_MAX - rec->titleBaseAddr)
                 ? (rec->titleBaseAddr + rec->effectiveSpan)
@@ -3004,6 +3023,9 @@ void NoteGpuReadbackLandedIntoTitleRange(
                 refreshBoundarySlot(0u, 0u);
                 if (lastPageIdx > 0u) {
                     refreshBoundarySlot(1u, lastPageIdx);
+                }
+                if (lastPageIdx >= 2u) {
+                    refreshBoundarySlot(2u, lastPageIdx - 1u);
                 }
             }
         }

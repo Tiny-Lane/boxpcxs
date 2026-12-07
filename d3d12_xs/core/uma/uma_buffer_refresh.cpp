@@ -244,11 +244,9 @@ UINT64 ProjectedPageUploadHashKey(
 // Appends exact changed DWORD-aligned runs between liveData and baselineData within
 // [subBegin, subEnd) (page-relative), recording reclaimed native-buffer byte
 // intervals so neighboring GPU-written bytes in the same 4 KiB page stay intact.
-// When two changed runs within the same subrange are separated by an unchanged
-// <= 28-byte intra-struct gap (e.g. 0.0f / 0u fields inside an 80-byte struct
-// within one 64-byte cache line), BOTH dirtySlices and pendingGpuClears bridge
-// across the gap together so zero fields are uploaded cleanly and GPU ownership
-// is never dropped on un-uploaded bytes.
+// Keeps dirtySlices and pendingGpuClears strictly 1:1 on exact 4-byte-aligned
+// changed runs without bridging across unchanged gaps (bridging <= 28B gaps
+// clobbers 24B GPU-written fields inside 80B projected structs).
 bool AppendChangedRunsInSubrange(
     std::vector<DirtySlice>& slices,
     std::vector<std::byte>& payload,
@@ -265,8 +263,6 @@ bool AppendChangedRunsInSubrange(
         return false;
     }
     constexpr size_t kMaxInteriorSplitRanges = 128u;
-    constexpr UINT64 kIntraStructGapMergeBytes = 28ull;
-    const size_t subSliceStart = slices.size();
     bool appendedAny = false;
     size_t i = subBegin;
     while (i < subEnd) {
@@ -297,23 +293,8 @@ bool AppendChangedRunsInSubrange(
         }
         const UINT64 runBytes = static_cast<UINT64>(runEnd - runBegin);
         const UINT64 dstOff = pageOff + static_cast<UINT64>(runBegin);
-        UINT64 uploadedDstBegin = dstOff;
-        if (slices.size() > subSliceStart) {
-            const UINT64 prevEnd = slices.back().dstOffset + slices.back().bytes;
-            if (dstOff > prevEnd && (dstOff - prevEnd) <= kIntraStructGapMergeBytes &&
-                prevEnd >= pageOff + static_cast<UINT64>(subBegin)) {
-                const size_t gapBegin = static_cast<size_t>(prevEnd - pageOff);
-                AppendDirtySlice(
-                    slices, payload, prevEnd, liveData + gapBegin,
-                    static_cast<UINT64>(runEnd - gapBegin));
-                uploadedDstBegin = prevEnd;
-            } else {
-                AppendDirtySlice(slices, payload, dstOff, liveData + runBegin, runBytes);
-            }
-        } else {
-            AppendDirtySlice(slices, payload, dstOff, liveData + runBegin, runBytes);
-        }
-        const UINT64 nativeBegin = nativeBaseOffset + uploadedDstBegin;
+        AppendDirtySlice(slices, payload, dstOff, liveData + runBegin, runBytes);
+        const UINT64 nativeBegin = nativeBaseOffset + dstOff;
         const UINT64 nativeEnd = nativeBaseOffset + dstOff + runBytes;
         const bool touchesSubEdge = (runBegin == subBegin || runEnd == subEnd);
         if (!pendingGpuClears.empty() && pendingGpuClears.back().end == nativeBegin) {
@@ -1865,8 +1846,8 @@ UmaBufferRefreshResult SyncBufferRangeNow(
     };
     std::vector<size_t> pendingUploadedPageBits;
     std::vector<PendingSubHashCommit> pendingSubHashes;
-    std::array<bool, 2> pendingBoundaryHashValid{};
-    std::array<UINT64, 2> pendingBoundaryHashVal{};
+    std::array<bool, 3> pendingBoundaryHashValid{};
+    std::array<UINT64, 3> pendingBoundaryHashVal{};
     const size_t totalBufferPages4k =
         static_cast<size_t>((rec->effectiveSpan + kSubPageBytes - 1ull) >> kSmallPageShift);
     const size_t lastBufferPage4k = (totalBufferPages4k > 0u) ? (totalBufferPages4k - 1u) : 0u;
@@ -1875,12 +1856,21 @@ UmaBufferRefreshResult SyncBufferRangeNow(
     const bool hasUnalignedTailPage =
         !binding.isProjectedBuffer &&
         (((rec->titleBaseAddr + rec->effectiveSpan) & (kSubPageBytes - 1ull)) != 0ull);
+    const UINT64 tailOsPage = (rec->effectiveSpan > 0ull)
+        ? ((rec->titleBaseAddr + rec->effectiveSpan - 1ull) & ~(kSubPageBytes - 1ull))
+        : 0ull;
+    const bool hasSharedPenultimateTailPage =
+        hasUnalignedHeadPage && hasUnalignedTailPage && lastBufferPage4k >= 2u &&
+        (rec->titleBaseAddr + (static_cast<UINT64>(lastBufferPage4k) << kSmallPageShift)) > tailOsPage;
     const auto boundarySlotForPage = [&](size_t p) noexcept -> int {
         if (p == 0u && (hasUnalignedHeadPage || (lastBufferPage4k == 0u && hasUnalignedTailPage))) {
             return 0;
         }
         if (lastBufferPage4k > 0u && p == lastBufferPage4k && hasUnalignedTailPage) {
             return 1;
+        }
+        if (hasSharedPenultimateTailPage && p == (lastBufferPage4k - 1u)) {
+            return 2;
         }
         return -1;
     };
@@ -3605,13 +3595,14 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                     (QueryRangeRadixMax(radix, rec->titleBaseAddr, rec->cpuBaseAddr, pageOff, pageLen) > blkSynced);
                 const bool pageHasCpuReclaimEvent = roFaultedThisBlock || pageRadixDirty;
                 const bool hadHash = rec->HasSubPageHash(p);
-                // When RO-guard was disarmed for this block (backoff/cooldown/unarmable) and
-                // we already recorded a baseline CPU hash (plus exact 4 KiB baseline bytes
-                // for projected buffers), hash-diff proves a genuine CPU write without VEH
-                // and without clobbering untouched GPU-written pages.
+                // When RO-guard was disarmed for this block (backoff/cooldown/unarmable) on a
+                // non-projected buffer and we already recorded a baseline CPU hash, hash-diff
+                // proves a genuine CPU write without VEH and without clobbering untouched
+                // GPU-written pages. Projected buffers MUST NOT reclaim unarmed Full pages via
+                // hash-diff because pre-GPU CPU writes can differ from an earlier baseline
+                // (TOCTOU) and clobber GPU outputs / split whole-resource protection on the parent.
                 const bool allowUnarmedHashDiffReclaim =
-                    roUnarmedWindow && hadHash &&
-                    (!binding.isProjectedBuffer || rec->GetProjectedBaselineBytes(p) != nullptr);
+                    !binding.isProjectedBuffer && roUnarmedWindow && hadHash;
                 // Without a verified CPU reclaim event or baseline-hash-diff proof on THIS page,
                 // a fully GPU-written 4 KiB page must NEVER be overwritten with stale CPU bytes.
                 // Seed its baseline CPU hash (and exact 4 KiB bytes for projected buffers) once
@@ -3947,7 +3938,7 @@ UmaBufferRefreshResult SyncBufferRangeNow(
         for (const auto& sh : pendingSubHashes) {
             rec->SetSubPageHash(sh.page4kIdx, sh.hash);
         }
-        for (size_t s = 0u; s < 2u; ++s) {
+        for (size_t s = 0u; s < rec->boundaryPageHash.size(); ++s) {
             if (pendingBoundaryHashValid[s]) {
                 rec->boundaryPageHash[s] = pendingBoundaryHashVal[s];
                 rec->hasBoundaryPageHash[s] = true;
@@ -4732,8 +4723,10 @@ UmaBufferRefreshResult RefreshUmaBufferRange(
         const UINT64 endBytes = (rangeBytes <= clampedSpan - offsetBytes)
             ? (offsetBytes + rangeBytes)
             : clampedSpan;
+        const UINT64 bucketGeneration =
+            (ctx.listRecordingGeneration != 0ull) ? ctx.listRecordingGeneration : ctx.listGeneration;
         RecordListDeferredBufferRef(
-            ctx.device, ctx.listKey, ctx.listIdentity, ctx.listGeneration,
+            ctx.device, ctx.listKey, ctx.listIdentity, bucketGeneration,
             rec, nativeBuffer, titleBaseAddr, backingBytes, offsetBytes, endBytes,
             ctx.requireGpuReadOnlyUpload, binding);
         g_stats.memoSkips.fetch_add(1ull, std::memory_order_relaxed);

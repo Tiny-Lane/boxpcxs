@@ -2659,7 +2659,8 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     if (guardedLists.size() <= stackUmaLists.size()) {
                         for (size_t li = 0u; li < guardedLists.size(); ++li) {
                             stackUmaLists[li] = UmaSubmittedListKey{
-                                guardedLists[li], guardedLists[li]->bindingIdentity};
+                                guardedLists[li], guardedLists[li]->bindingIdentity,
+                                guardedLists[li]->recordingGeneration};
                         }
                         submittedUmaLists = std::span<const UmaSubmittedListKey>(
                             stackUmaLists.data(), guardedLists.size());
@@ -2667,8 +2668,8 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         try {
                             heapUmaLists.reserve(guardedLists.size());
                             for (const auto* list : guardedLists) {
-                                heapUmaLists.push_back(
-                                    UmaSubmittedListKey{list, list->bindingIdentity});
+                                heapUmaLists.push_back(UmaSubmittedListKey{
+                                    list, list->bindingIdentity, list->recordingGeneration});
                             }
                             submittedUmaLists = heapUmaLists;
                         } catch (...) {
@@ -2751,10 +2752,20 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                                     binding.desc.Buffer.FirstElement <= UINT64_MAX / elemBytes) {
                                                     const UINT64 begin = binding.desc.Buffer.FirstElement * elemBytes;
                                                     const UINT64 numElems = static_cast<UINT64>(binding.desc.Buffer.NumElements);
-                                                    const UINT64 span = (numElems > UINT64_MAX / elemBytes)
+                                                    const UINT64 rawSpan = (numElems > UINT64_MAX / elemBytes)
                                                         ? UINT64_MAX : (numElems * elemBytes);
                                                     constexpr UINT64 kMaxBoundedBufferUavSpanBytes = 64ull * 1024ull * 1024ull;
-                                                    if (span < kMaxBoundedBufferUavSpanBytes) {
+                                                    UINT64 span = rawSpan;
+                                                    if (rawSpan >= kMaxBoundedBufferUavSpanBytes) {
+                                                        const D3D12_RESOURCE_DESC rDesc = binding.resource->GetDesc();
+                                                        if (rDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+                                                            begin < rDesc.Width) {
+                                                            span = (std::min)(rawSpan, rDesc.Width - begin);
+                                                        } else {
+                                                            span = 0ull;
+                                                        }
+                                                    }
+                                                    if (span > 0ull && span < kMaxBoundedBufferUavSpanBytes) {
                                                         const UINT64 end = (span > UINT64_MAX - begin)
                                                             ? UINT64_MAX : (begin + span);
                                                         publishLeaseBufRange(binding.resource, begin, end);

@@ -2238,6 +2238,26 @@ bool TryRecordTranslatedComputeOptimized(
                 gpuTracker.AdvanceWriteEpoch(bufUav);
             }
         }
+        // Ensure every resolved buffer UAV writer (< 64 MiB clamped span) is also registered
+        // for submission-time GpuWrittenResourceTracker + NoteSubmittedGpuWriteOnUmaBuffer
+        // publication (covers direct-table/bindless/unclamped-NumElements UAVs cleanly).
+        constexpr UINT64 kMaxDeferredBufUavSpan = 64ull * 1024ull * 1024ull;
+        for (const auto& w : aliasWriters) {
+            if (!w.resource || w.end <= w.begin) continue;
+            UINT64 end = w.end;
+            if (end == UINT64_MAX || (end - w.begin) >= kMaxDeferredBufUavSpan) {
+                const D3D12_RESOURCE_DESC rDesc = w.resource->GetDesc();
+                if (rDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || w.begin >= rDesc.Width) {
+                    continue;
+                }
+                end = (std::min)(end, rDesc.Width);
+            }
+            if (end > w.begin && (end - w.begin) < kMaxDeferredBufUavSpan) {
+                RecordListDeferredGpuWriteRange(
+                    tableRefreshCtx.device, self, self->bindingIdentity,
+                    self->recordingGeneration, w.resource, w.begin, end);
+            }
+        }
         if (!uavBarrierResources.empty()) {
             translated_gfx_detail::NoteDirectBindlessKnownBufWrites(
                 uavBarrierResources.data(), uavBarrierResources.size());

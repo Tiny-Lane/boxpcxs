@@ -396,13 +396,15 @@ struct BufferSyncRecord {
     static constexpr size_t kMaxPartialGpuSubHashes = 4096u;
     std::unordered_map<size_t, PartialGpuSubHashEntry> partialGpuSubHashes;
 
-    // Baseline CPU hashes for at most 2 unaligned 4 KiB OS-page boundaries
+    // Baseline CPU hashes for at most 3 unaligned 4 KiB OS-page boundaries
     // (slot 0 = head page when titleBaseAddr is unaligned; slot 1 = tail page
-    // when titleBaseAddr + effectiveSpan is unaligned). Prevents WriteWatch false
-    // positives from sibling allocations sharing the same OS 4 KiB page from
+    // when titleBaseAddr + effectiveSpan is unaligned; slot 2 = penultimate
+    // buffer page lastBufferPage4k - 1 when an unaligned start causes it to
+    // straddle the same shared tail OS 4 KiB page). Prevents WriteWatch false
+    // positives from sibling allocations sharing an OS 4 KiB page from
     // clobbering GPU-written bytes on XmemWriteWatch / NativeWriteWatch buffers.
-    std::array<UINT64, 2> boundaryPageHash{};
-    std::array<bool, 2> hasBoundaryPageHash{};
+    std::array<UINT64, 3> boundaryPageHash{};
+    std::array<bool, 3> hasBoundaryPageHash{};
 
     // RO-Guard + lazy 4 KiB CRC32C fallback (allocated ONLY for StreamingPool / SectionOrNoWw).
     UINT64 roBasePage = 0ull;
