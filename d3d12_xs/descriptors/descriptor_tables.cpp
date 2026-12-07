@@ -4171,12 +4171,10 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
             if (mirrorProfOn) mirrorRebindTicksLocal += (QpcNow() - rebindProfT0);
         }
         // Bounded, livelock-proof revival of direct-bindless buffer SRV/UAV slots
-        // previously stamped with ComputeEvictedTokenSig (dynamic slab detach).
-        // Independent of texture-only IsSrvCacheUnderPressure()/allowDeferredUmaTex:
-        // gated on non-local memory headroom and bounded detached-slab residency
-        // (<= 8 grace/retiring slabs, with a short cooldown only when revival itself
-        // triggers a new dynamic detach or detached slabs exceed the cap) so normal
-        // dynamic-slab grace retention never permanently starves bindless revival.
+        // previously stamped with ComputeEvictedTokenSig (dynamic slab detach ONLY;
+        // cold-rotated static slabs use demand-driven TryReviveEvictedDirectOriginSlot).
+        // Gated strictly on staticHeadroom + bounded detached slabs + non-local headroom
+        // so background revival never pumps cold slots into a saturated dynamic ring.
         if (HasAnyEvictedDirectBufSlotHint() && directSlots > 0u) {
             constexpr uint64_t kMaxReviveDetachedSlabs = 8ull;
             const auto slabStats = srv_backing::SnapshotUmaBufferSlabPoolStats();
@@ -4188,7 +4186,7 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
             if (slabStats.totalDynDetached > prevDynDet) {
                 if (evictedDirectBufReviveLastDynDet_.compare_exchange_strong(
                         prevDynDet, slabStats.totalDynDetached, std::memory_order_acq_rel)) {
-                    if (!staticHeadroom && slabStats.detachedSlabs > kMaxReviveDetachedSlabs) {
+                    if (!staticHeadroom || slabStats.detachedSlabs > kMaxReviveDetachedSlabs) {
                         evictedDirectBufReviveCooldownUntilMs_.store(
                             nowTickMs + 500ull, std::memory_order_release);
                     }
@@ -4197,7 +4195,9 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
             const uint64_t cooldownUntilMs =
                 evictedDirectBufReviveCooldownUntilMs_.load(std::memory_order_acquire);
             bool allowDirectBufRevival =
-                (slabStats.detachedSlabs <= kMaxReviveDetachedSlabs) && (nowTickMs >= cooldownUntilMs);
+                staticHeadroom &&
+                (slabStats.detachedSlabs <= kMaxReviveDetachedSlabs) &&
+                (nowTickMs >= cooldownUntilMs);
             if (allowDirectBufRevival) {
                 try {
                     if (const auto vramBudget = ScarlettVramBudget::GetPrimaryInstance()) {

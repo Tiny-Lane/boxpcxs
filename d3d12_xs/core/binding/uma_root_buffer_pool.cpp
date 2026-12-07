@@ -531,6 +531,7 @@ struct UmaRootBufferPool::PoolEntryData {
     UINT64 cpuBase = 0ull;
     UINT64 sizeBytes = 0ull;
     UINT64 backingBytes = 0ull;
+    UINT64 firstSrvCpuVa = 0ull;
     D3D12_GPU_VIRTUAL_ADDRESS gpuVa = 0ull;
     D3D12_RESOURCE_DESC desc{};
     // Immutable after publication: in-flight shared_ptr readers may outlive eviction.
@@ -631,10 +632,14 @@ void UmaRootBufferPool::TlsSet::UnregisterRuntimePool(UmaRootBufferPool* pool) n
 
 UINT64 UmaRootBufferPool::TlsSet::SweepIdleRuntimePoolsToBudget(bool trimActiveToBudget) noexcept
 {
+    constexpr UINT64 kBurstSoftSweepTriggerBytes = 240ull * 1024ull * 1024ull;
+    constexpr UINT64 kBurstSoftSweepTargetBytes = 192ull * 1024ull * 1024ull;
     const UINT64 curRetired = g_umaRootDiag.retiredEntries.load(std::memory_order_relaxed);
     const UINT64 curActive = g_umaRootDiag.activeBytes.load(std::memory_order_relaxed);
     const UINT64 minBudget = g_runtimeUmaRootMinBudgetBytes.load(std::memory_order_relaxed);
-    if (curRetired == 0ull && (!trimActiveToBudget || curActive <= minBudget)) {
+    if (curRetired == 0ull &&
+        (!trimActiveToBudget || curActive <= minBudget) &&
+        curActive <= kBurstSoftSweepTriggerBytes) {
         return 0ull;
     }
     UINT64 freedBytes = 0ull;
@@ -666,8 +671,13 @@ UINT64 UmaRootBufferPool::TlsSet::SweepIdleRuntimePoolsToBudget(bool trimActiveT
             }
             pool->retiredEntries_.resize(writePos);
         }
-        if (trimActiveToBudget) {
-            while (pool->totalBytes_ > pool->maxPoolBytes_ && !pool->entries_.empty()) {
+        const bool shouldTrimPool =
+            trimActiveToBudget || (pool->totalBytes_ > kBurstSoftSweepTriggerBytes);
+        if (shouldTrimPool) {
+            const UINT64 targetBytes = trimActiveToBudget
+                ? pool->maxPoolBytes_
+                : (std::max)(pool->maxPoolBytes_, kBurstSoftSweepTargetBytes);
+            while (pool->totalBytes_ > targetBytes && !pool->entries_.empty()) {
                 auto victimIt = pool->entries_.end();
                 UINT64 victimSeq = UINT64_MAX;
                 for (auto it = pool->entries_.begin(); it != pool->entries_.end(); ++it) {
@@ -1619,6 +1629,14 @@ bool UmaRootBufferPool::ResolveWithBounds(
                     coveringPrevEntry = prevIt->second;
                     coveringPrevEnd = prevEnd;
                     coalesceOverlaps = true;
+                } else {
+                    // Prevent a UAV splitting a backward-walked pure-SRV entry from swallowing
+                    // the known SRV sub-address above cpuVa (prevents translated-root-view-alias).
+                    const UINT64 srvSplitVa = prevEntry.firstSrvCpuVa & ~3ull;
+                    if (srvSplitVa > cpuVa && srvSplitVa < chunkEnd &&
+                        (srvSplitVa - cpuVa) >= effectiveMinBytes) {
+                        chunkEnd = srvSplitVa;
+                    }
                 }
             } else if (!coalesceOverlaps && prevEnd > chunkBegin) {
                 if (prevEnd <= cpuVa) {
@@ -1971,10 +1989,16 @@ bool UmaRootBufferPool::ResolveWithBounds(
             break;
         }
         if (uploadAttempt == 0 && !isBoundsRecovery &&
-            chunkEnd > regionEnd && regionEnd > cpuVa && (regionEnd - cpuVa) >= effectiveMinBytes) {
-            chunkEnd = regionEnd;
-            entryTruncatedAtTileEnd = false;
-            continue;
+            (chunkBegin < regionBegin || chunkEnd > regionEnd)) {
+            const UINT64 retryBegin = (std::max)(chunkBegin, regionBegin);
+            const UINT64 retryEnd = (std::min)(chunkEnd, regionEnd);
+            if (retryEnd > retryBegin && cpuVa >= retryBegin &&
+                (retryEnd - cpuVa) >= effectiveMinBytes) {
+                chunkBegin = retryBegin;
+                chunkEnd = retryEnd;
+                entryTruncatedAtTileEnd = false;
+                continue;
+            }
         }
         return false;
     }
@@ -1983,6 +2007,7 @@ bool UmaRootBufferPool::ResolveWithBounds(
         auto entry = std::make_shared<PoolEntryData>();
         entry->cpuBase = chunkBegin;
         entry->sizeBytes = chunkSize;
+        entry->firstSrvCpuVa = (paramType == D3D12_ROOT_PARAMETER_TYPE_SRV) ? cpuVa : 0ull;
         entry->gpuVa = baseGpuVa;
         entry->desc = buffer->GetDesc();
         entry->backingBytes = (entry->desc.Width != 0ull) ? entry->desc.Width : chunkSize;
@@ -2065,6 +2090,7 @@ bool UmaRootBufferPool::ResolveWithBounds(
         const UINT64 activeEpoch = epoch_.load(std::memory_order_acquire);
 
         // Re-check for a concurrent insert that already covers cpuVa.
+        std::shared_ptr<PoolEntryData> deferredSuffixEntry;
         auto nextIt = entries_.upper_bound(cpuVa);
         if (nextIt != entries_.begin()) {
             auto prevIt = std::prev(nextIt);
@@ -2092,13 +2118,111 @@ bool UmaRootBufferPool::ResolveWithBounds(
             if (uavNeedsSplitOfSrv && cpuVa >= prevBegin && cpuVa < prevEnd) {
                 // Split or replace pure-SRV entry so UAV receives a disjoint ID3D12Resource,
                 // preventing translated-root-view-alias when SRV and UAV coexist in one draw.
+                // Re-apply firstSrvCpuVa clamp if a concurrent SRV inserted prevEntry after lock 1.
+                const UINT64 srvSplitVa = prevEntry.firstSrvCpuVa & ~3ull;
+                if (srvSplitVa > cpuVa && srvSplitVa < chunkEnd &&
+                    (srvSplitVa - cpuVa) >= effectiveMinBytes) {
+                    const UINT64 newSize = srvSplitVa - chunkBegin;
+                    entry->sizeBytes = newSize;
+                    const size_t newNumPages = static_cast<size_t>(
+                        (newSize + kCoherencyPageBytes - 1ull) >> kCoherencyPageShift);
+                    const size_t newNumRoBlocks = static_cast<size_t>(
+                        (newSize + PoolEntryData::kRoBlockBytes - 1ull) >> PoolEntryData::kRoBlockShift);
+                    if (entry->pageHashes.size() > newNumPages) {
+                        entry->pageHashes.resize(newNumPages);
+                    }
+                    if (entry->pageHashValid.size() > newNumPages) {
+                        entry->pageHashValid.resize(newNumPages);
+                    }
+                    if (!entry->pageHashValid.empty() && (newSize & (kCoherencyPageBytes - 1ull)) != 0ull) {
+                        entry->pageHashValid.back() = 0u;
+                    }
+                    if (entry->roBlocks.size() > newNumRoBlocks) {
+                        entry->roBlocks.resize(newNumRoBlocks);
+                    }
+                    if (!entry->roBlocks.empty() && (newSize & (PoolEntryData::kRoBlockBytes - 1ull)) != 0ull) {
+                        entry->roBlocks.back() = PoolEntryData::RoBlockState{};
+                    }
+                    UINT clippedSpanCount = 0u;
+                    for (UINT si = 0u; si < entry->committedSpanCount; ++si) {
+                        const UINT64 origBegin = entry->committedSpans[si].offset;
+                        const UINT64 origEnd = origBegin + entry->committedSpans[si].bytes;
+                        const UINT64 clipEnd = (std::min)(origEnd, newSize);
+                        if (clipEnd > origBegin) {
+                            entry->committedSpans[clippedSpanCount++] =
+                                CommittedSubSpan{origBegin, clipEnd - origBegin};
+                        }
+                    }
+                    entry->committedSpanCount = clippedSpanCount;
+                    chunkEnd = srvSplitVa;
+                    chunkSize = newSize;
+                }
                 const UINT64 splitVa = (std::max)(prevBegin, chunkBegin);
-                if (splitVa > prevBegin) {
+                const bool keepPrefix = (splitVa > prevBegin);
+                const UINT64 suffixBegin = chunkEnd;
+                const bool keepSuffix = (suffixBegin > splitVa && suffixBegin < prevEnd &&
+                    ((suffixBegin - prevBegin) & 3ull) == 0ull);
+                const UINT64 prevBackingBytes =
+                    (prevEntry.backingBytes != 0ull) ? prevEntry.backingBytes : prevEntry.sizeBytes;
+                UINT64 prefixBackingBytes = 0ull;
+                UINT64 suffixBackingBytes = 0ull;
+                if (keepPrefix && keepSuffix) {
+                    const UINT64 prefixSpan = splitVa - prevBegin;
+                    prefixBackingBytes = (prefixSpan < prevBackingBytes)
+                        ? prefixSpan : (prevBackingBytes / 2ull);
+                    suffixBackingBytes = prevBackingBytes - prefixBackingBytes;
+                } else if (keepPrefix) {
+                    prefixBackingBytes = prevBackingBytes;
+                } else if (keepSuffix) {
+                    suffixBackingBytes = prevBackingBytes;
+                }
+                if (keepSuffix) {
+                    const UINT64 suffixOffset = suffixBegin - prevBegin;
+                    auto suffixEntry = std::make_shared<PoolEntryData>();
+                    suffixEntry->cpuBase = suffixBegin;
+                    suffixEntry->sizeBytes = prevEnd - suffixBegin;
+                    suffixEntry->backingBytes = suffixBackingBytes;
+                    suffixEntry->firstSrvCpuVa =
+                        (prevEntry.firstSrvCpuVa >= suffixBegin && prevEntry.firstSrvCpuVa < prevEnd)
+                            ? prevEntry.firstSrvCpuVa : 0ull;
+                    suffixEntry->gpuVa = prevEntry.gpuVa + suffixOffset;
+                    suffixEntry->desc = prevEntry.desc;
+                    suffixEntry->resource = prevEntry.resource;
+                    suffixEntry->writable = prevEntry.writable;
+                    suffixEntry->isDemandReserve = prevEntry.isDemandReserve;
+                    suffixEntry->truncatedAtTileEnd.store(
+                        prevEntry.truncatedAtTileEnd.load(std::memory_order_relaxed),
+                        std::memory_order_relaxed);
+                    suffixEntry->epoch = prevEntry.epoch;
+                    suffixEntry->lastUsedSeq.store(
+                        prevEntry.lastUsedSeq.load(std::memory_order_relaxed),
+                        std::memory_order_relaxed);
+                    suffixEntry->gpuWrittenMinOffset.store(UINT64_MAX, std::memory_order_relaxed);
+                    UINT suffixSpanCount = 0u;
+                    for (UINT si = 0u; si < prevEntry.committedSpanCount; ++si) {
+                        const UINT64 sOff = prevEntry.committedSpans[si].offset;
+                        const UINT64 sEnd = sOff + prevEntry.committedSpans[si].bytes;
+                        if (sEnd <= suffixOffset) {
+                            continue;
+                        }
+                        const UINT64 clipBegin = (std::max)(sOff, suffixOffset);
+                        const UINT64 clipBytes = sEnd - clipBegin;
+                        if (clipBytes > 0ull && suffixSpanCount < suffixEntry->committedSpans.size()) {
+                            suffixEntry->committedSpans[suffixSpanCount++] =
+                                CommittedSubSpan{clipBegin - suffixOffset, clipBytes};
+                        }
+                    }
+                    suffixEntry->committedSpanCount = suffixSpanCount;
+                    deferredSuffixEntry = std::move(suffixEntry);
+                }
+                if (keepPrefix) {
                     auto prefixEntry = std::make_shared<PoolEntryData>();
                     prefixEntry->cpuBase = prevBegin;
                     prefixEntry->sizeBytes = splitVa - prevBegin;
-                    prefixEntry->backingBytes =
-                        (prevEntry.backingBytes != 0ull) ? prevEntry.backingBytes : prevEntry.sizeBytes;
+                    prefixEntry->backingBytes = prefixBackingBytes;
+                    prefixEntry->firstSrvCpuVa =
+                        (prevEntry.firstSrvCpuVa >= prevBegin && prevEntry.firstSrvCpuVa < splitVa)
+                            ? prevEntry.firstSrvCpuVa : 0ull;
                     prefixEntry->gpuVa = prevEntry.gpuVa;
                     prefixEntry->desc = prevEntry.desc;
                     prefixEntry->resource = prevEntry.resource;
@@ -2126,13 +2250,17 @@ bool UmaRootBufferPool::ResolveWithBounds(
                     }
                     prefixEntry->committedSpanCount = prefixSpanCount;
                     prevIt->second->evicted.store(true, std::memory_order_release);
-                    const UINT64 prevBackingBytes =
-                        (prevEntry.backingBytes != 0ull) ? prevEntry.backingBytes : prevEntry.sizeBytes;
                     totalBytes_ = (totalBytes_ >= prevBackingBytes)
                         ? (totalBytes_ - prevBackingBytes)
                         : 0ull;
                     totalBytes_ += prefixEntry->backingBytes;
                     prevIt->second = std::move(prefixEntry);
+                } else if (deferredSuffixEntry) {
+                    prevIt->second->evicted.store(true, std::memory_order_release);
+                    entries_.erase(prevIt);
+                    totalBytes_ = (totalBytes_ >= prevBackingBytes)
+                        ? (totalBytes_ - prevBackingBytes)
+                        : 0ull;
                 } else {
                     auto victim = std::move(prevIt->second);
                     entries_.erase(prevIt);
@@ -2372,6 +2500,30 @@ bool UmaRootBufferPool::ResolveWithBounds(
             return false;
         }
         totalBytes_ += entryBackingBytes;
+        // Emplace any preserved disjoint pure-SRV suffix AFTER the overlap pass and primary
+        // insertion so it never collides with overlap trimming or double-counts totalBytes_.
+        if (deferredSuffixEntry && deferredSuffixEntry->cpuBase >= chunkBegin + chunkSize) {
+            const UINT64 sBegin = deferredSuffixEntry->cpuBase;
+            const UINT64 sEnd = sBegin + deferredSuffixEntry->sizeBytes;
+            bool suffixOverlap = false;
+            auto sNext = entries_.upper_bound(sBegin);
+            if (sNext != entries_.begin()) {
+                const auto& prev = *std::prev(sNext)->second;
+                if (prev.cpuBase + prev.sizeBytes > sBegin) {
+                    suffixOverlap = true;
+                }
+            }
+            if (sNext != entries_.end() && sNext->second->cpuBase < sEnd) {
+                suffixOverlap = true;
+            }
+            if (!suffixOverlap) {
+                auto [sufIt, sufInserted] = entries_.emplace(sBegin, deferredSuffixEntry);
+                if (sufInserted) {
+                    totalBytes_ += (deferredSuffixEntry->backingBytes != 0ull)
+                        ? deferredSuffixEntry->backingBytes : deferredSuffixEntry->sizeBytes;
+                }
+            }
+        }
         ++misses_;
         if (isRuntime1mPool) {
             g_umaRootDiag.activeEntries.store(static_cast<UINT64>(entries_.size()), std::memory_order_relaxed);

@@ -538,7 +538,7 @@ void AppendUmaMaterialTelemetryFields(std::string& out) noexcept
     const int sn = std::snprintf(
         slabBuf, sizeof(slabBuf),
         "[pc_compat][buf_slab_telemetry] statSlabs=%llu/%llu cap=%llu barMB=%.1f l0MB=%.1f "
-        "dynSlabs=%llu detNow=%llu detTot=%llu spills=%llu nlRej=%llu "
+        "dynSlabs=%llu detNow=%llu detTot=%llu sDet=%llu sRot=%llu spills=%llu nlRej=%llu "
         "exHit=%llu covHit=%llu lCovHit=%llu mStat=%llu mDyn=%llu prom=%llu recl=%llu sMB=%.1f dMB=%.1f\n",
         static_cast<unsigned long long>(slabStats.liveStaticSlabs),
         static_cast<unsigned long long>(slabStats.peakStaticSlabs),
@@ -548,6 +548,8 @@ void AppendUmaMaterialTelemetryFields(std::string& out) noexcept
         static_cast<unsigned long long>(slabStats.liveDynamicSlabs),
         static_cast<unsigned long long>(slabStats.detachedSlabs),
         static_cast<unsigned long long>(slabStats.totalDynDetached),
+        static_cast<unsigned long long>(slabStats.detachedStaticSlabs),
+        static_cast<unsigned long long>(slabStats.staticRotated),
         static_cast<unsigned long long>(slabStats.staticCapSpills),
         static_cast<unsigned long long>(slabStats.staticNonLocalRejects),
         static_cast<unsigned long long>(slabStats.exactHits),

@@ -645,18 +645,29 @@ inline __declspec(noinline) int VerifySpanChunksAndHashSubSeh(
     return 1;
 }
 
+namespace {
+
+thread_local uint32_t g_coldStaticEvictionDepth = 0u;
+
+struct ScopedColdStaticEvictionGuard final {
+    ScopedColdStaticEvictionGuard() noexcept { ++g_coldStaticEvictionDepth; }
+    ~ScopedColdStaticEvictionGuard() noexcept { --g_coldStaticEvictionDepth; }
+    ScopedColdStaticEvictionGuard(const ScopedColdStaticEvictionGuard&) = delete;
+    ScopedColdStaticEvictionGuard& operator=(const ScopedColdStaticEvictionGuard&) = delete;
+};
+
+} // namespace
+
 // Two-tier persistently-mapped UPLOAD / ReBAR GPU_UPLOAD slab pool for TranslatedOnlyMode UMA buffer SRVs.
 // Avoids per-buffer CreateCommittedResource + umaBuffers_ thrashing during world streaming:
 // - Static tier: lazily allocated 8 MiB slabs (up to 80 = 640 MiB, cardmem::may_place BAR-first up to
 //   320 MiB steady / 384 MiB relief while local pressure < 78% / 72%, plus hard-capped <= 256 MiB L0
 //   overflow gated by Non-Local headroom), never overwritten in-place; best-fit tail-hole packing
-//   avoids abandoning unused slab tails on large buffers; when full or Non-Local pressured, spills into
-//   the dynamic rotating ring without 64 KiB promotion amplification.
-// - Dynamic ring tier: up to 8 x 8 MiB lazy slabs (64 MiB) for mutating per-frame buffers; slabs are
-//   only recycled in-place when activeWriters == 0 and COM refcount == 1. Slabs held by descriptor
-//   mirror records are detached into detachedSlabs_, purged from descriptor mirrors once per PresentX
-//   boundary (batched under ScopedEvictionEpochBatch, with periodic re-eviction if a racing worker
-//   mirrored after eviction), and recycled or freed so staging / NonLocal L0 memory stays bounded.
+//   avoids abandoning unused slab tails on large buffers; when full, rotates out the coldest/oldest
+//   static slab (LRU/FIFO, age >= 2000 ms) through detachedSlabs_ and recycles freed BAR/L0 static
+//   slabs so late-scene static geometry never traps inside the 64 MiB dynamic ring.
+// - Dynamic ring tier: up to 8 x 8 MiB lazy slabs (64 MiB) strictly for genuinely mutating per-frame
+//   buffers; slabs are only recycled in-place when activeWriters == 0 and COM refcount == 1.
 // - Dedup metadata uses sharded dynamic maps keyed by exact (cpuAddr, copyBytes) and exact 64 KiB
 //   regionKey (zero cross-page collision or premature hash eviction), congruence-preserving alignment
 //   (mod lcm(align, 768)) for promoted/large spans so 12/24/48/64/128/256 B sub-views satisfy modulo
@@ -676,6 +687,7 @@ public:
     static constexpr UINT64 kMaxStaticGeoGpuUploadReliefBytes = 384ull * 1024ull * 1024ull;
     static constexpr uint32_t kStaticGeoGpuUploadMaxLocalPercent = 78u;
     static constexpr uint32_t kStaticGeoGpuUploadReliefMaxLocalPercent = 72u;
+    static constexpr uint32_t kStaticGeoGpuUploadRotateMaxLocalPercent = 80u;
     static constexpr UINT64 kStaticGeoGpuUploadMinLocalReserveBytes = 128ull * 1024ull * 1024ull;
     static constexpr UINT64 kMaxStaticL0Bytes = 256ull * 1024ull * 1024ull;
     static constexpr UINT64 kStaticL0NonLocalHeadroomBytes = 256ull * 1024ull * 1024ull;
@@ -685,6 +697,10 @@ public:
     static constexpr size_t kPromotedPageShardCount = 64u;
     static constexpr size_t kMaxPromotedPagesPerShard = 512u;
     static constexpr size_t kMaxRecycledDynamicSlabs = 1u;
+    static constexpr size_t kMaxRecycledStaticSlabs = 2u;
+    static constexpr size_t kMaxDetachedStaticSlabs = 4u;
+    static constexpr ULONGLONG kMinStaticRotateAgeMs = 2000ull;
+    static constexpr ULONGLONG kStaticTouchUpdateIntervalMs = 250ull;
     static constexpr uint32_t kDetachedPresentGraceCycles = 2u;
     static constexpr ULONGLONG kDetachedInitialGraceMs = 150ull;
     static constexpr ULONGLONG kDetachedReevictIntervalMs = 500ull;
@@ -1118,14 +1134,25 @@ private:
         Microsoft::WRL::ComPtr<ID3D12Resource> resource;
         std::byte* mapped = nullptr;
         bool isGpuUpload = false;
+        uint64_t allocSeq = 0ull;
+        std::atomic<ULONGLONG> lastTouchMs{0ull};
         std::atomic<UINT64> cursor{0ull};
         std::atomic<uint64_t> generation{0ull};
         std::atomic<uint32_t> activeWriters{0u};
+
+        void NoteTouch(ULONGLONG nowMs) noexcept
+        {
+            const ULONGLONG prev = lastTouchMs.load(std::memory_order_relaxed);
+            if (nowMs >= prev + kStaticTouchUpdateIntervalMs || prev == 0ull) {
+                lastTouchMs.store(nowMs, std::memory_order_relaxed);
+            }
+        }
     };
 
     struct DroppedSlab {
         Microsoft::WRL::ComPtr<ID3D12Resource> resource;
         std::byte* mapped = nullptr;
+        bool isGpuUpload = false;
     };
 
     struct DetachedSlab {
@@ -1136,6 +1163,8 @@ private:
         ULONGLONG detachTickMs = 0ull;
         ULONGLONG lastEvictTickMs = 0ull;
         bool evictedFromMirror = false;
+        bool fromStaticTier = false;
+        bool isGpuUpload = false;
     };
 
     static void ReleaseSingleSlab(Microsoft::WRL::ComPtr<ID3D12Resource>& resource, std::byte*& mapped) noexcept
@@ -1149,11 +1178,11 @@ private:
 
     static void PushDroppedOrRelease(
         Microsoft::WRL::ComPtr<ID3D12Resource>&& resource, std::byte* mapped,
-        std::vector<DroppedSlab>& outDropped) noexcept
+        std::vector<DroppedSlab>& outDropped, bool isGpuUpload = false) noexcept
     {
         if (!resource) return;
         try {
-            outDropped.push_back(DroppedSlab{std::move(resource), mapped});
+            outDropped.push_back(DroppedSlab{std::move(resource), mapped, isGpuUpload});
         } catch (...) {
             ReleaseSingleSlab(resource, mapped);
         }
@@ -1168,31 +1197,42 @@ private:
     static void DetachSlabLocked(Slab& s, std::vector<DroppedSlab>& outDropped) noexcept
     {
         s.generation.fetch_add(1ull, std::memory_order_release);
-        PushDroppedOrRelease(std::move(s.resource), s.mapped, outDropped);
+        PushDroppedOrRelease(std::move(s.resource), s.mapped, outDropped, s.isGpuUpload);
         s.mapped = nullptr;
         s.isGpuUpload = false;
+        s.allocSeq = 0ull;
+        s.lastTouchMs.store(0ull, std::memory_order_relaxed);
         s.cursor.store(0ull, std::memory_order_release);
     }
 
-    void QueueDetachedSlabLocked(Slab& s, std::vector<DroppedSlab>& outFallbackDropped) noexcept
+    void QueueDetachedSlabLocked(Slab& s, std::vector<DroppedSlab>& outFallbackDropped,
+                                 bool fromStaticTier = false) noexcept
     {
+        const bool wasGpuUpload = s.isGpuUpload;
         s.generation.fetch_add(1ull, std::memory_order_release);
         if (s.resource) {
             try {
                 detachedSlabs_.push_back(DetachedSlab{
-                    std::move(s.resource), s.mapped, 0u, 0u, GetTickCount64(), 0ull, false});
+                    std::move(s.resource), s.mapped, 0u, 0u, GetTickCount64(), 0ull,
+                    false, fromStaticTier, wasGpuUpload});
                 detachedCount_.store(detachedSlabs_.size(), std::memory_order_release);
-                totalDynDetached_.fetch_add(1ull, std::memory_order_relaxed);
-                auto& xray = GetPendDecXrayCounters();
-                if (xray.enabled.load(std::memory_order_relaxed)) {
-                    xray.bufSlabDynDetached.fetch_add(1ull, std::memory_order_relaxed);
+                if (fromStaticTier) {
+                    staticRotated_.fetch_add(1ull, std::memory_order_relaxed);
+                } else {
+                    totalDynDetached_.fetch_add(1ull, std::memory_order_relaxed);
+                    auto& xray = GetPendDecXrayCounters();
+                    if (xray.enabled.load(std::memory_order_relaxed)) {
+                        xray.bufSlabDynDetached.fetch_add(1ull, std::memory_order_relaxed);
+                    }
                 }
             } catch (...) {
-                PushDroppedOrRelease(std::move(s.resource), s.mapped, outFallbackDropped);
+                PushDroppedOrRelease(std::move(s.resource), s.mapped, outFallbackDropped, wasGpuUpload);
             }
         }
         s.mapped = nullptr;
         s.isGpuUpload = false;
+        s.allocSeq = 0ull;
+        s.lastTouchMs.store(0ull, std::memory_order_relaxed);
         s.cursor.store(0ull, std::memory_order_release);
     }
 
@@ -1205,6 +1245,26 @@ private:
         return count;
     }
 
+    size_t CountDetachedStaticLocked() const noexcept
+    {
+        size_t count = 0u;
+        for (const auto& d : detachedSlabs_) {
+            if (d.resource && d.fromStaticTier) ++count;
+        }
+        return count;
+    }
+
+    UINT64 RetiringStaticBarBytesLocked() const noexcept
+    {
+        UINT64 bytes = 0ull;
+        for (const auto& d : detachedSlabs_) {
+            if (d.resource && d.fromStaticTier && d.isGpuUpload) {
+                bytes += kSlabBytes;
+            }
+        }
+        return bytes;
+    }
+
     void ReclaimExclusivelyOwnedDetachedLocked(std::vector<DroppedSlab>& outRelease,
                                                bool allowRecycle) noexcept
     {
@@ -1215,16 +1275,28 @@ private:
                 continue;
             }
             if (pc_compat::pool_core::IsComExclusivelyOwned(d.resource.Get())) {
-                if (allowRecycle && recycledSlabs_.size() < kMaxRecycledDynamicSlabs) {
-                    try {
-                        recycledSlabs_.push_back(DroppedSlab{std::move(d.resource), d.mapped});
-                        d.mapped = nullptr;
-                        continue;
-                    } catch (...) {
+                if (allowRecycle) {
+                    if (d.fromStaticTier) {
+                        auto& staticRecycle = d.isGpuUpload ? recycledStaticBarSlabs_ : recycledStaticL0Slabs_;
+                        if (staticRecycle.size() < kMaxRecycledStaticSlabs) {
+                            try {
+                                staticRecycle.push_back(DroppedSlab{std::move(d.resource), d.mapped, d.isGpuUpload});
+                                d.mapped = nullptr;
+                                continue;
+                            } catch (...) {
+                            }
+                        }
+                    } else if (recycledSlabs_.size() < kMaxRecycledDynamicSlabs) {
+                        try {
+                            recycledSlabs_.push_back(DroppedSlab{std::move(d.resource), d.mapped, false});
+                            d.mapped = nullptr;
+                            continue;
+                        } catch (...) {
+                        }
                     }
                 }
                 try {
-                    outRelease.push_back(DroppedSlab{std::move(d.resource), d.mapped});
+                    outRelease.push_back(DroppedSlab{std::move(d.resource), d.mapped, d.isGpuUpload});
                     d.mapped = nullptr;
                     continue;
                 } catch (...) {
@@ -1517,25 +1589,6 @@ private:
         return it != rShard.regions.end() && it->second.dirtyCount > 0u;
     }
 
-    static uint64_t ComputePageKiBMask(UINT64 pageBase, UINT64 startAddr, UINT64 lenBytes) noexcept
-    {
-        if (lenBytes == 0ull || startAddr < pageBase) {
-            return 0ull;
-        }
-        const UINT64 relStart = startAddr - pageBase;
-        if (relStart >= kMaxCoalescedSpanBytes) {
-            return 0ull;
-        }
-        const UINT64 relEnd = (std::min)(kMaxCoalescedSpanBytes, relStart + lenBytes);
-        const uint32_t firstKb = static_cast<uint32_t>(relStart >> 10u);
-        const uint32_t lastKb = static_cast<uint32_t>((relEnd - 1ull) >> 10u);
-        const uint32_t count = (lastKb - firstKb) + 1u;
-        if (count >= 64u) {
-            return ~0ull;
-        }
-        return ((1ull << count) - 1ull) << firstKb;
-    }
-
     bool ShouldPromoteStaticRegion(UINT64 regionKey, UINT64 cpuAddr, UINT64 copyBytes) const noexcept
     {
         if (staticTierFull_.load(std::memory_order_acquire) || HasLivePromotedStaticPage(regionKey)) {
@@ -1547,12 +1600,10 @@ private:
         if (it == rShard.regions.end() || it->second.dirtyCount > 0u) {
             return false;
         }
-        const UINT64 pageBase = regionKey << 16u;
         const UINT64 reqEnd = cpuAddr + copyBytes;
         uint32_t distinctLiveStaticCount = 0u;
         UINT64 distinctLiveStaticBytes = 0ull;
         bool overlapDetected = false;
-        uint64_t kbMask = ComputePageKiBMask(pageBase, cpuAddr, copyBytes);
         for (const UploadedSpan& sp : it->second.spans) {
             if (sp.chunkCount == 0u || sp.isDynamic) {
                 continue;
@@ -1568,40 +1619,36 @@ private:
                 continue;
             }
             const UINT64 spEnd = sp.baseAddr + sp.sizeBytes;
-            if (cpuAddr < spEnd && sp.baseAddr < reqEnd) {
-                overlapDetected = true;
-            }
-            const uint64_t spMask = ComputePageKiBMask(pageBase, sp.baseAddr, sp.sizeBytes);
-            if ((kbMask & spMask) != 0ull) {
-                // Exact overlap check across already-recorded spans in this page too.
-                for (const UploadedSpan& other : it->second.spans) {
-                    if (&other == &sp) break;
-                    if (other.chunkCount == 0u || other.isDynamic) continue;
-                    if (!IsSlabGenLive(false, other.slabIdx, other.slabGen)) continue;
-                    if (sp.baseAddr < other.baseAddr + other.sizeBytes && other.baseAddr < spEnd) {
-                        overlapDetected = true;
-                        break;
+            if (!overlapDetected) {
+                if (cpuAddr < spEnd && sp.baseAddr < reqEnd) {
+                    overlapDetected = true;
+                } else {
+                    for (const UploadedSpan& other : it->second.spans) {
+                        if (&other == &sp) break;
+                        if (other.chunkCount == 0u || other.isDynamic) continue;
+                        if (!IsSlabGenLive(false, other.slabIdx, other.slabGen)) continue;
+                        if (sp.baseAddr < other.baseAddr + other.sizeBytes && other.baseAddr < spEnd) {
+                            overlapDetected = true;
+                            break;
+                        }
                     }
                 }
             }
-            kbMask |= spMask;
             ++distinctLiveStaticCount;
             distinctLiveStaticBytes += sp.sizeBytes;
             if (distinctLiveStaticBytes > kMaxCoalescedSpanBytes * 2ull) {
                 distinctLiveStaticBytes = kMaxCoalescedSpanBytes * 2ull;
             }
         }
-        // Only promote a 64 KiB page when static views genuinely cover >= 75% (48 KiB) of the page
-        // across >= 4 distinct views, or actively overlap across >= 3 views totaling >= 32 KiB.
-        // Never promote sparse pages with small views (e.g. 6 x 256 B = 1.5 KiB).
-        constexpr uint32_t kMinViewsForDensePromote = 4u;
-        constexpr uint32_t kDenseCoveredKiB = 48u;
+        // Only promote a 64 KiB page when live static views actively overlap on the
+        // same page (>= 3 distinct views totaling >= 48 KiB). Disjoint views inside a
+        // 64 KiB page never exceed 64 KiB total, so promoting disjoint pages after
+        // 48 KiB wastes up to 48 KiB of duplicate static slab capacity per page.
         constexpr uint32_t kMinViewsForOverlapPromote = 3u;
-        constexpr UINT64 kOverlapPromoteBytes = 32768ull;
-        const uint32_t coveredKiB = static_cast<uint32_t>(std::popcount(kbMask));
-        return (distinctLiveStaticCount >= kMinViewsForDensePromote && coveredKiB >= kDenseCoveredKiB) ||
-               (overlapDetected && distinctLiveStaticCount >= kMinViewsForOverlapPromote &&
-                distinctLiveStaticBytes + copyBytes >= kOverlapPromoteBytes);
+        constexpr UINT64 kOverlapPromoteBytes = 49152ull;
+        return overlapDetected &&
+               distinctLiveStaticCount >= kMinViewsForOverlapPromote &&
+               (distinctLiveStaticBytes + copyBytes) >= kOverlapPromoteBytes;
     }
 
     bool FindLiveLargeStaticSpan(UINT64 cpuAddr, UINT64 copyBytes, UINT64 alignBytes,
@@ -1839,7 +1886,10 @@ private:
                                     Microsoft::WRL::ComPtr<ID3D12Resource>& outRes,
                                     std::byte*& outMapped,
                                     bool& outUsedGpuUpload,
-                                    bool* outRejectedByNonLocal = nullptr) noexcept
+                                    bool* outRejectedByNonLocal = nullptr,
+                                    bool isRotationReplacement = false,
+                                    bool preferBarReplacement = false,
+                                    UINT64 retiringBarGraceBytes = 0ull) noexcept
     {
         outRes.Reset();
         outMapped = nullptr;
@@ -1881,18 +1931,28 @@ private:
         const auto budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance();
         if (forStaticTier && budget) {
             const auto headroom = pc_compat::QueryDynamicGpuUploadHeadroom(device, budget.get(), kSlabBytes);
+            const uint32_t maxLocalPct = (isRotationReplacement && preferBarReplacement)
+                ? kStaticGeoGpuUploadRotateMaxLocalPercent
+                : kStaticGeoGpuUploadMaxLocalPercent;
+            const UINT64 minLocalReserve = (isRotationReplacement && preferBarReplacement)
+                ? (64ull * 1024ull * 1024ull)
+                : kStaticGeoGpuUploadMinLocalReserveBytes;
             if (headroom.hardwareSupported && !headroom.localVramUnderPressure &&
-                headroom.localPressurePercent < kStaticGeoGpuUploadMaxLocalPercent &&
-                headroom.availableLocalUploadHeadroomBytes >= kSlabBytes + kStaticGeoGpuUploadMinLocalReserveBytes) {
+                headroom.localPressurePercent < maxLocalPct &&
+                headroom.availableLocalUploadHeadroomBytes >= kSlabBytes + minLocalReserve) {
                 const UINT64 liveStaticGeoBar = budget->LiveStaticGeoGpuUploadBytes();
+                const UINT64 cappedGrace = (std::min)(retiringBarGraceBytes, 3ull * kSlabBytes);
+                const UINT64 effectiveBarLive =
+                    (liveStaticGeoBar > cappedGrace) ? (liveStaticGeoBar - cappedGrace) : 0ull;
                 const bool allowBarRelief =
-                    (headroom.nonLocalUnderPressure || liveStaticL0Bytes >= kMaxStaticL0Bytes) &&
-                    headroom.localPressurePercent < kStaticGeoGpuUploadReliefMaxLocalPercent &&
-                    headroom.availableLocalUploadHeadroomBytes >= 512ull * 1024ull * 1024ull;
+                    (isRotationReplacement && preferBarReplacement) ||
+                    ((headroom.nonLocalUnderPressure || liveStaticL0Bytes >= kMaxStaticL0Bytes) &&
+                     headroom.localPressurePercent < kStaticGeoGpuUploadReliefMaxLocalPercent &&
+                     headroom.availableLocalUploadHeadroomBytes >= 512ull * 1024ull * 1024ull);
                 const UINT64 barCap = allowBarRelief
                     ? kMaxStaticGeoGpuUploadReliefBytes
                     : kMaxStaticGeoGpuUploadBytes;
-                if (liveStaticGeoBar + kSlabBytes <= barCap &&
+                if (effectiveBarLive + kSlabBytes <= barCap &&
                     SUCCEEDED(tryCreate(D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_RESOURCE_STATE_COMMON,
                                         created, mapped))) {
                     usedGpuUpload = true;
@@ -1908,16 +1968,27 @@ private:
                     return E_OUTOFMEMORY;
                 }
                 if (budget) {
-                    const UINT64 liveStg = budget->StagingBytes();
-                    const UINT64 stgWarmReserve = (liveStg < kStaticL0StagingWarmFloorBytes)
-                        ? (kStaticL0StagingWarmFloorBytes - liveStg)
-                        : 0ull;
-                    const UINT64 headroomBytes = (std::max)(kStaticL0NonLocalHeadroomBytes, stgWarmReserve);
-                    if (budget->IsNonLocalUnderPressure(kSlabBytes + headroomBytes)) {
-                        if (outRejectedByNonLocal) {
-                            *outRejectedByNonLocal = true;
+                    if (isRotationReplacement) {
+                        // Replacing a retiring L0 static slab is net-zero L0 once detached
+                        // drains; require only 1 slab of immediate Non-Local headroom.
+                        if (budget->IsNonLocalUnderPressure(kSlabBytes)) {
+                            if (outRejectedByNonLocal) {
+                                *outRejectedByNonLocal = true;
+                            }
+                            return E_OUTOFMEMORY;
                         }
-                        return E_OUTOFMEMORY;
+                    } else {
+                        const UINT64 liveStg = budget->StagingBytes();
+                        const UINT64 stgWarmReserve = (liveStg < kStaticL0StagingWarmFloorBytes)
+                            ? (kStaticL0StagingWarmFloorBytes - liveStg)
+                            : 0ull;
+                        const UINT64 headroomBytes = (std::max)(kStaticL0NonLocalHeadroomBytes, stgWarmReserve);
+                        if (budget->IsNonLocalUnderPressure(kSlabBytes + headroomBytes)) {
+                            if (outRejectedByNonLocal) {
+                                *outRejectedByNonLocal = true;
+                            }
+                            return E_OUTOFMEMORY;
+                        }
                     }
                 }
             }
@@ -1962,14 +2033,19 @@ private:
         }
         for (auto& s : staticSlabs_) DetachSlabLocked(s, dropped);
         for (auto& s : dynamicSlabs_) DetachSlabLocked(s, dropped);
-        for (auto& r : recycledSlabs_) PushDroppedOrRelease(std::move(r.resource), r.mapped, dropped);
+        for (auto& r : recycledSlabs_) PushDroppedOrRelease(std::move(r.resource), r.mapped, dropped, r.isGpuUpload);
         recycledSlabs_.clear();
-        for (auto& d : detachedSlabs_) PushDroppedOrRelease(std::move(d.resource), d.mapped, dropped);
+        for (auto& r : recycledStaticBarSlabs_) PushDroppedOrRelease(std::move(r.resource), r.mapped, dropped, true);
+        recycledStaticBarSlabs_.clear();
+        for (auto& r : recycledStaticL0Slabs_) PushDroppedOrRelease(std::move(r.resource), r.mapped, dropped, false);
+        recycledStaticL0Slabs_.clear();
+        for (auto& d : detachedSlabs_) PushDroppedOrRelease(std::move(d.resource), d.mapped, dropped, d.isGpuUpload);
         detachedSlabs_.clear();
         detachedCount_.store(0u, std::memory_order_release);
         staticTierFull_.store(false, std::memory_order_release);
         peakStaticSlabs_.store(0ull, std::memory_order_relaxed);
         totalDynDetached_.store(0ull, std::memory_order_relaxed);
+        staticRotated_.store(0ull, std::memory_order_relaxed);
         staticCapSpills_.store(0ull, std::memory_order_relaxed);
         staticNonLocalRejects_.store(0ull, std::memory_order_relaxed);
         exactHits_.store(0ull, std::memory_order_relaxed);
@@ -1983,6 +2059,7 @@ private:
         dynamicCopiedBytes_.store(0ull, std::memory_order_relaxed);
         lastSeenXmemGen_.store(0ull, std::memory_order_relaxed);
         lastIdleStaticSweepMs_.store(0ull, std::memory_order_relaxed);
+        nextStaticAllocSeq_ = 0ull;
         activeStaticSlab_ = 0u;
         staticReclaimCursor_ = 0u;
         staticSpillProbeCounter_.store(0u, std::memory_order_relaxed);
@@ -2115,6 +2192,7 @@ public:
         stats.maxStaticSlabs = static_cast<uint64_t>(kMaxStaticSlabs);
         stats.peakStaticSlabs = peakStaticSlabs_.load(std::memory_order_relaxed);
         stats.totalDynDetached = totalDynDetached_.load(std::memory_order_relaxed);
+        stats.staticRotated = staticRotated_.load(std::memory_order_relaxed);
         stats.staticCapSpills = staticCapSpills_.load(std::memory_order_relaxed);
         stats.staticNonLocalRejects = staticNonLocalRejects_.load(std::memory_order_relaxed);
         stats.exactHits = exactHits_.load(std::memory_order_relaxed);
@@ -2142,7 +2220,14 @@ public:
                 ++stats.liveDynamicSlabs;
             }
         }
-        stats.detachedSlabs = static_cast<uint64_t>(detachedSlabs_.size());
+        for (const auto& d : detachedSlabs_) {
+            if (!d.resource) continue;
+            if (d.fromStaticTier) {
+                ++stats.detachedStaticSlabs;
+            } else {
+                ++stats.detachedSlabs;
+            }
+        }
         return stats;
     }
 
@@ -2172,10 +2257,25 @@ public:
                 const size_t keepRecycled = aggressive ? 0u : 1u;
                 while (recycledSlabs_.size() > keepRecycled) {
                     PushDroppedOrRelease(
-                        std::move(recycledSlabs_.back().resource), recycledSlabs_.back().mapped, dropped);
+                        std::move(recycledSlabs_.back().resource), recycledSlabs_.back().mapped, dropped, false);
                     recycledSlabs_.pop_back();
                 }
-                ReclaimExclusivelyOwnedDetachedLocked(dropped, /*allowRecycle=*/recycledSlabs_.size() < keepRecycled);
+                const size_t keepRecycledStaticL0 = (aggressive || urgentDetached) ? 0u : 1u;
+                while (recycledStaticL0Slabs_.size() > keepRecycledStaticL0) {
+                    PushDroppedOrRelease(
+                        std::move(recycledStaticL0Slabs_.back().resource),
+                        recycledStaticL0Slabs_.back().mapped, dropped, false);
+                    recycledStaticL0Slabs_.pop_back();
+                }
+                if (aggressive) {
+                    while (!recycledStaticBarSlabs_.empty()) {
+                        PushDroppedOrRelease(
+                            std::move(recycledStaticBarSlabs_.back().resource),
+                            recycledStaticBarSlabs_.back().mapped, dropped, true);
+                        recycledStaticBarSlabs_.pop_back();
+                    }
+                }
+                ReclaimExclusivelyOwnedDetachedLocked(dropped, /*allowRecycle=*/!aggressive);
                 for (auto& s : dynamicSlabs_) {
                     if (s.resource &&
                         s.activeWriters.load(std::memory_order_acquire) == 0u &&
@@ -2183,7 +2283,7 @@ public:
                         if (!aggressive && recycledSlabs_.size() < keepRecycled) {
                             s.generation.fetch_add(1ull, std::memory_order_release);
                             try {
-                                recycledSlabs_.push_back(DroppedSlab{std::move(s.resource), s.mapped});
+                                recycledSlabs_.push_back(DroppedSlab{std::move(s.resource), s.mapped, false});
                                 s.mapped = nullptr;
                                 s.isGpuUpload = false;
                                 s.cursor.store(0ull, std::memory_order_release);
@@ -2269,7 +2369,8 @@ public:
             }
         }
         QueryEvictFn qfn = nullptr;
-        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> toEvict;
+        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> toEvictDynamic;
+        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> toEvictStatic;
         std::vector<ID3D12Resource*> evictedRaw;
         std::vector<DroppedSlab> toRelease;
         {
@@ -2300,6 +2401,8 @@ public:
                     } else if (i != activeStaticSlab_ && s.cursor.load(std::memory_order_relaxed) > 0ull) {
                         s.generation.fetch_add(1ull, std::memory_order_release);
                         s.cursor.store(0ull, std::memory_order_release);
+                        s.allocSeq = ++nextStaticAllocSeq_;
+                        s.lastTouchMs.store(nowTickMs, std::memory_order_relaxed);
                         staticReclaimed_.fetch_add(1ull, std::memory_order_relaxed);
                         staticTierFull_.store(false, std::memory_order_release);
                         if (activeStaticSlab_ >= kMaxStaticSlabs) {
@@ -2319,6 +2422,19 @@ public:
                             : ((unEvictedCount > kMaxGraceDetachedSlabs)
                                    ? (unEvictedCount - kMaxGraceDetachedSlabs)
                                    : 0u);
+                    const auto queueEvict = [&](DetachedSlab& d) noexcept -> bool {
+                        try {
+                            if (d.fromStaticTier) {
+                                toEvictStatic.push_back(d.resource);
+                            } else {
+                                toEvictDynamic.push_back(d.resource);
+                            }
+                            evictedRaw.push_back(d.resource.Get());
+                            return true;
+                        } catch (...) {
+                            return false;
+                        }
+                    };
                     for (auto& d : detachedSlabs_) {
                         if (!d.resource) continue;
                         if (d.evictedFromMirror) {
@@ -2328,12 +2444,7 @@ public:
                                     : (kDetachedReevictIntervalMs * 4ull);
                                 if (nowTickMs >= d.lastEvictTickMs &&
                                     (nowTickMs - d.lastEvictTickMs) >= intervalMs) {
-                                    try {
-                                        toEvict.push_back(d.resource);
-                                        evictedRaw.push_back(d.resource.Get());
-                                    } catch (...) {
-                                        break;
-                                    }
+                                    if (!queueEvict(d)) break;
                                 }
                             }
                             continue;
@@ -2344,13 +2455,8 @@ public:
                                              ((nowTickMs - d.detachTickMs) >= kDetachedInitialGraceMs);
                         const bool forceSurplus = (surplusEvict > 0u);
                         if (matured || forceSurplus) {
-                            try {
-                                toEvict.push_back(d.resource);
-                                evictedRaw.push_back(d.resource.Get());
-                                if (forceSurplus) --surplusEvict;
-                            } catch (...) {
-                                break;
-                            }
+                            if (!queueEvict(d)) break;
+                            if (forceSurplus) --surplusEvict;
                         } else if (maxEmergencyBatch == 0u) {
                             ++d.presentCycles;
                         }
@@ -2359,19 +2465,26 @@ public:
             }
         }
         bool ranEvict = false;
-        if (!toEvict.empty() && qfn != nullptr) {
+        if ((!toEvictDynamic.empty() || !toEvictStatic.empty()) && qfn != nullptr) {
             ScarlettSrvBackingResolver::TextureEvictionFn evictionFn = nullptr;
             void* evictionCtx = nullptr;
             qfn(ownerResolver, evictionFn, evictionCtx);
             if (evictionFn != nullptr) {
                 ScarlettDescriptorBridge::ScopedEvictionEpochBatch epochBatch;
-                for (const auto& res : toEvict) {
+                for (const auto& res : toEvictDynamic) {
                     if (res) evictionFn(evictionCtx, res.Get());
+                }
+                if (!toEvictStatic.empty()) {
+                    ScopedColdStaticEvictionGuard coldGuard;
+                    for (const auto& res : toEvictStatic) {
+                        if (res) evictionFn(evictionCtx, res.Get());
+                    }
                 }
                 ranEvict = true;
             }
         }
-        toEvict.clear();
+        toEvictDynamic.clear();
+        toEvictStatic.clear();
         if (ranEvict) {
             ExclusiveSrwLockGuard lock(allocLock_);
             if (ownerResolver_.load(std::memory_order_relaxed) == ownerResolver) {
@@ -2416,9 +2529,12 @@ private:
         if (!IsSlabGenLive(isDynamic, slabIdx, expectedGen)) {
             return false;
         }
-        const Slab& s = isDynamic ? dynamicSlabs_[slabIdx] : staticSlabs_[slabIdx];
+        Slab& s = isDynamic ? dynamicSlabs_[slabIdx] : staticSlabs_[slabIdx];
         if (!s.resource) {
             return false;
+        }
+        if (!isDynamic) {
+            s.NoteTouch(GetTickCount64());
         }
         outRes = s.resource;
         return true;
@@ -2546,16 +2662,32 @@ private:
                                            Microsoft::WRL::ComPtr<ID3D12Resource>& created,
                                            std::byte* mapped,
                                            bool isGpuUpload,
-                                           bool allowRecycleDynamic) noexcept {
+                                           bool allowRecycleDynamic,
+                                           bool isStaticTier) noexcept {
             if (!slot.resource) {
                 slot.resource = std::move(created);
                 slot.mapped = mapped;
                 slot.isGpuUpload = isGpuUpload;
+                if (isStaticTier) {
+                    slot.allocSeq = ++nextStaticAllocSeq_;
+                    slot.lastTouchMs.store(GetTickCount64(), std::memory_order_relaxed);
+                }
                 slot.cursor.store(0ull, std::memory_order_release);
                 slot.generation.fetch_add(1ull, std::memory_order_release);
+            } else if (isStaticTier) {
+                auto& staticRecycle = isGpuUpload ? recycledStaticBarSlabs_ : recycledStaticL0Slabs_;
+                if (staticRecycle.size() < kMaxRecycledStaticSlabs) {
+                    try {
+                        staticRecycle.push_back(DroppedSlab{std::move(created), mapped, isGpuUpload});
+                    } catch (...) {
+                        unmapUnusedCreated(created, mapped);
+                    }
+                } else {
+                    unmapUnusedCreated(created, mapped);
+                }
             } else if (allowRecycleDynamic && recycledSlabs_.size() < kMaxRecycledDynamicSlabs) {
                 try {
-                    recycledSlabs_.push_back(DroppedSlab{std::move(created), mapped});
+                    recycledSlabs_.push_back(DroppedSlab{std::move(created), mapped, false});
                 } catch (...) {
                     unmapUnusedCreated(created, mapped);
                 }
@@ -2563,13 +2695,16 @@ private:
                 unmapUnusedCreated(created, mapped);
             }
         };
-        auto claimSlice = [&](Slab& cur, size_t slotIdx) noexcept -> bool {
+        auto claimSlice = [&](Slab& cur, size_t slotIdx, bool isStaticSlot) noexcept -> bool {
             const UINT64 curPos = cur.cursor.load(std::memory_order_relaxed);
             UINT64 off = 0ull;
             if (!alignUpCongruent(curPos, off) || copyBytes > kSlabBytes - off) {
                 return false;
             }
             cur.cursor.store(off + copyBytes, std::memory_order_release);
+            if (isStaticSlot) {
+                cur.NoteTouch(GetTickCount64());
+            }
             cur.activeWriters.fetch_add(1u, std::memory_order_acq_rel);
             outWriterGuard = SlabWriterGuard(&cur.activeWriters);
             outRes = cur.resource;
@@ -2602,7 +2737,7 @@ private:
                 if (bestIdx >= kMaxStaticSlabs) {
                     return false;
                 }
-                if (!claimSlice(staticSlabs_[bestIdx], bestIdx)) {
+                if (!claimSlice(staticSlabs_[bestIdx], bestIdx, true)) {
                     return false;
                 }
                 if (activeStaticSlab_ >= kMaxStaticSlabs ||
@@ -2622,6 +2757,8 @@ private:
                         pc_compat::pool_core::IsComExclusivelyOwned(cs.resource.Get())) {
                         cs.generation.fetch_add(1ull, std::memory_order_release);
                         cs.cursor.store(0ull, std::memory_order_release);
+                        cs.allocSeq = ++nextStaticAllocSeq_;
+                        cs.lastTouchMs.store(GetTickCount64(), std::memory_order_relaxed);
                         activeStaticSlab_ = cand;
                         staticReclaimCursor_ = (cand + 1u) % kMaxStaticSlabs;
                         staticReclaimed_.fetch_add(1ull, std::memory_order_relaxed);
@@ -2648,6 +2785,56 @@ private:
                 }
                 return bytes;
             };
+            auto popRecycledStaticSlabLocked = [&](bool preferBar, UINT64 liveL0Bytes, DroppedSlab& outReused) noexcept -> bool {
+                if (preferBar && !recycledStaticBarSlabs_.empty()) {
+                    outReused = std::move(recycledStaticBarSlabs_.back());
+                    recycledStaticBarSlabs_.pop_back();
+                    return true;
+                }
+                if (!preferBar && !recycledStaticL0Slabs_.empty() &&
+                    liveL0Bytes + kSlabBytes <= kMaxStaticL0Bytes) {
+                    outReused = std::move(recycledStaticL0Slabs_.back());
+                    recycledStaticL0Slabs_.pop_back();
+                    return true;
+                }
+                if (!recycledStaticBarSlabs_.empty()) {
+                    outReused = std::move(recycledStaticBarSlabs_.back());
+                    recycledStaticBarSlabs_.pop_back();
+                    return true;
+                }
+                if (!recycledStaticL0Slabs_.empty() &&
+                    liveL0Bytes + kSlabBytes <= kMaxStaticL0Bytes) {
+                    outReused = std::move(recycledStaticL0Slabs_.back());
+                    recycledStaticL0Slabs_.pop_back();
+                    return true;
+                }
+                return false;
+            };
+            auto findColdStaticVictimLocked = [&](bool allowL0Victim) noexcept -> size_t {
+                const ULONGLONG nowMs = GetTickCount64();
+                size_t victimIdx = kMaxStaticSlabs;
+                ULONGLONG bestTouchMs = (std::numeric_limits<ULONGLONG>::max)();
+                uint64_t bestSeq = (std::numeric_limits<uint64_t>::max)();
+                for (size_t i = 0u; i < kMaxStaticSlabs; ++i) {
+                    const Slab& cs = staticSlabs_[i];
+                    if (!cs.resource || cs.activeWriters.load(std::memory_order_acquire) != 0u) {
+                        continue;
+                    }
+                    if (!allowL0Victim && !cs.isGpuUpload) {
+                        continue;
+                    }
+                    const ULONGLONG touchMs = cs.lastTouchMs.load(std::memory_order_relaxed);
+                    if (touchMs == 0ull || nowMs < touchMs || (nowMs - touchMs) < kMinStaticRotateAgeMs) {
+                        continue;
+                    }
+                    if (touchMs < bestTouchMs || (touchMs == bestTouchMs && cs.allocSeq < bestSeq)) {
+                        bestTouchMs = touchMs;
+                        bestSeq = cs.allocSeq;
+                        victimIdx = i;
+                    }
+                }
+                return victimIdx;
+            };
             auto noteStaticWatermarkLocked = [&]() noexcept {
                 uint64_t used = 0ull;
                 for (const auto& s : staticSlabs_) {
@@ -2665,10 +2852,11 @@ private:
                                curMax, used, std::memory_order_relaxed)) {}
                 }
             };
+            bool needColdRotate = false;
             for (size_t staticAttempt = 0u; staticAttempt < 3u; ++staticAttempt) {
                 if (activeStaticSlab_ < kMaxStaticSlabs) {
                     Slab& cur = staticSlabs_[activeStaticSlab_];
-                    if (cur.resource && claimSlice(cur, activeStaticSlab_)) {
+                    if (cur.resource && claimSlice(cur, activeStaticSlab_, true)) {
                         return true;
                     }
                 }
@@ -2679,59 +2867,76 @@ private:
                 }
                 // Zero-eviction self-healing: reuse any older static slab whose COM refcount
                 // dropped back to 1 (zero live descriptors, zero GPU references) before
-                // allocating a new WDDM slab or spilling into the evictable dynamic ring.
+                // allocating a new WDDM slab or rotating a cold static slab.
                 if (tryReclaimExclusivelyOwnedStaticLocked()) {
                     Slab& reclaimed = staticSlabs_[activeStaticSlab_];
-                    if (reclaimed.resource && claimSlice(reclaimed, activeStaticSlab_)) {
+                    if (reclaimed.resource && claimSlice(reclaimed, activeStaticSlab_, true)) {
                         return true;
                     }
                     continue;
                 }
+                // First reclaim any exclusively-owned detached slabs so recycledStatic*Slabs_
+                // can satisfy an empty slot or cold rotation with zero WDDM allocation.
+                if (!detachedSlabs_.empty() &&
+                    recycledStaticBarSlabs_.empty() && recycledStaticL0Slabs_.empty()) {
+                    std::vector<DroppedSlab> excess;
+                    ReclaimExclusivelyOwnedDetachedLocked(excess, /*allowRecycle=*/true);
+                    if (!excess.empty()) {
+                        lock.Unlock();
+                        ReleaseDroppedSlabs(excess);
+                        lock.Lock();
+                    }
+                }
                 const size_t emptySlot = findEmptyStaticSlotLocked();
                 if (emptySlot >= kMaxStaticSlabs) {
-                    if (activeStaticSlab_ < kMaxStaticSlabs &&
-                        (!staticSlabs_[activeStaticSlab_].resource ||
-                         (kSlabBytes - staticSlabs_[activeStaticSlab_].cursor.load(std::memory_order_relaxed)) < 4096ull)) {
-                        activeStaticSlab_ = kMaxStaticSlabs;
-                    }
+                    needColdRotate = true;
                     break;
                 }
                 const size_t prevActive = activeStaticSlab_;
                 if (!staticSlabs_[emptySlot].resource) {
                     const UINT64 liveL0Bytes = computeLiveStaticL0BytesLocked();
-                    lock.Unlock();
-                    Microsoft::WRL::ComPtr<ID3D12Resource> created;
-                    std::byte* mapped = nullptr;
-                    bool usedGpuUpload = false;
-                    bool rejectedByNonLocal = false;
-                    const HRESULT createHr = CreateMappedSlab(
-                        device, /*forStaticTier=*/true, liveL0Bytes, created, mapped, usedGpuUpload, &rejectedByNonLocal);
-                    if (FAILED(createHr) || !created || !mapped) {
-                        if (rejectedByNonLocal) {
-                            staticNonLocalRejects_.fetch_add(1ull, std::memory_order_relaxed);
+                    DroppedSlab reused{};
+                    if (popRecycledStaticSlabLocked(/*preferBar=*/true, liveL0Bytes, reused)) {
+                        installOrRecycleCreated(
+                            staticSlabs_[emptySlot], reused.resource, reused.mapped,
+                            reused.isGpuUpload, /*allowRecycleDynamic=*/false, /*isStaticTier=*/true);
+                        noteStaticWatermarkLocked();
+                        staticTierFull_.store(false, std::memory_order_release);
+                    } else {
+                        const UINT64 retiringBarBytes = RetiringStaticBarBytesLocked();
+                        lock.Unlock();
+                        Microsoft::WRL::ComPtr<ID3D12Resource> created;
+                        std::byte* mapped = nullptr;
+                        bool usedGpuUpload = false;
+                        bool rejectedByNonLocal = false;
+                        const HRESULT createHr = CreateMappedSlab(
+                            device, /*forStaticTier=*/true, liveL0Bytes, created, mapped, usedGpuUpload,
+                            &rejectedByNonLocal, /*isRotationReplacement=*/false,
+                            /*preferBarReplacement=*/false, retiringBarBytes);
+                        if (FAILED(createHr) || !created || !mapped) {
+                            if (rejectedByNonLocal) {
+                                staticNonLocalRejects_.fetch_add(1ull, std::memory_order_relaxed);
+                            }
+                            lock.Lock();
+                            if (ownerDevice_.load(std::memory_order_relaxed) != device) {
+                                return false;
+                            }
+                            needColdRotate = true;
+                            break;
                         }
                         lock.Lock();
                         if (ownerDevice_.load(std::memory_order_relaxed) != device) {
+                            unmapUnusedCreated(created, mapped);
                             return false;
                         }
-                        if (activeStaticSlab_ < kMaxStaticSlabs &&
-                            (!staticSlabs_[activeStaticSlab_].resource ||
-                             (kSlabBytes - staticSlabs_[activeStaticSlab_].cursor.load(std::memory_order_relaxed)) < 4096ull)) {
-                            activeStaticSlab_ = kMaxStaticSlabs;
-                        }
-                        break;
+                        installOrRecycleCreated(
+                            staticSlabs_[emptySlot], created, mapped, usedGpuUpload,
+                            /*allowRecycleDynamic=*/false, /*isStaticTier=*/true);
+                        noteStaticWatermarkLocked();
+                        staticTierFull_.store(false, std::memory_order_release);
                     }
-                    lock.Lock();
-                    if (ownerDevice_.load(std::memory_order_relaxed) != device) {
-                        unmapUnusedCreated(created, mapped);
-                        return false;
-                    }
-                    installOrRecycleCreated(
-                        staticSlabs_[emptySlot], created, mapped, usedGpuUpload, /*allowRecycleDynamic=*/false);
-                    noteStaticWatermarkLocked();
-                    staticTierFull_.store(false, std::memory_order_release);
                 }
-                if (staticSlabs_[emptySlot].resource && claimSlice(staticSlabs_[emptySlot], emptySlot)) {
+                if (staticSlabs_[emptySlot].resource && claimSlice(staticSlabs_[emptySlot], emptySlot, true)) {
                     const UINT64 newFree = kSlabBytes - staticSlabs_[emptySlot].cursor.load(std::memory_order_relaxed);
                     const UINT64 prevFree =
                         (prevActive < kMaxStaticSlabs && staticSlabs_[prevActive].resource)
@@ -2741,8 +2946,155 @@ private:
                     return true;
                 }
             }
-            // Static slabs full and all live-referenced: seamlessly spill into the dynamic
-            // rotating ring instead of returning false and thrashing per-buffer WDDM allocations.
+            // LRU/FIFO cold-static-slab rotation: when staticSlabs_ is full or at BAR/L0 ceiling,
+            // rotate out the oldest cold static slab (age >= 2000 ms) via detachedSlabs_ and
+            // recycle freed BAR/L0 static slabs so late-scene geometry stays in the 640 MiB
+            // static pool instead of thrashing inside the 64 MiB dynamic ring.
+            if (needColdRotate) {
+                // Keep retiring L0 grace <= 1 slab (8 MiB) so Non-Local never spikes past 1800 MiB;
+                // if an L0 slab is already retiring and no recycled L0 slab is ready, pick the
+                // coldest BAR victim instead of stalling on an L0 victim.
+                size_t retiringL0Count = 0u;
+                for (const auto& d : detachedSlabs_) {
+                    if (d.resource && d.fromStaticTier && !d.isGpuUpload) ++retiringL0Count;
+                }
+                const bool allowL0Victim = !recycledStaticL0Slabs_.empty() || (retiringL0Count == 0u);
+                const size_t victimIdx = findColdStaticVictimLocked(allowL0Victim);
+                if (victimIdx < kMaxStaticSlabs) {
+                    const bool victimWasBar = staticSlabs_[victimIdx].isGpuUpload;
+                    const uint64_t victimGen = staticSlabs_[victimIdx].generation.load(std::memory_order_acquire);
+                    const UINT64 liveL0AfterVictim =
+                        computeLiveStaticL0BytesLocked() - (victimWasBar ? 0ull : kSlabBytes);
+                    DroppedSlab reused{};
+                    if (popRecycledStaticSlabLocked(victimWasBar, liveL0AfterVictim, reused)) {
+                        std::vector<DroppedSlab> fallbackDropped;
+                        QueueDetachedSlabLocked(staticSlabs_[victimIdx], fallbackDropped, /*fromStaticTier=*/true);
+                        installOrRecycleCreated(
+                            staticSlabs_[victimIdx], reused.resource, reused.mapped,
+                            reused.isGpuUpload, /*allowRecycleDynamic=*/false, /*isStaticTier=*/true);
+                        staticTierFull_.store(false, std::memory_order_release);
+                        const bool emergencyFlush = (CountUnevictedDetachedLocked() >= kEmergencyDetachedCap);
+                        const void* curOwner = ownerResolver_.load(std::memory_order_relaxed);
+                        const bool claimed = claimSlice(staticSlabs_[victimIdx], victimIdx, true);
+                        if (claimed) {
+                            activeStaticSlab_ = victimIdx;
+                        }
+                        if (!fallbackDropped.empty() || emergencyFlush) {
+                            lock.Unlock();
+                            if (!fallbackDropped.empty()) ReleaseDroppedSlabs(fallbackDropped);
+                            if (emergencyFlush && curOwner) {
+                                FlushDetachedEvictions(curOwner, /*maxEmergencyBatch=*/4u, true, 0ull);
+                            }
+                            lock.Lock();
+                        }
+                        if (claimed) {
+                            return true;
+                        }
+                    } else if (CountDetachedStaticLocked() < kMaxDetachedStaticSlabs &&
+                               (victimWasBar || retiringL0Count == 0u)) {
+                        const UINT64 retiringBarGrace =
+                            RetiringStaticBarBytesLocked() + (victimWasBar ? kSlabBytes : 0ull);
+                        lock.Unlock();
+                        Microsoft::WRL::ComPtr<ID3D12Resource> created;
+                        std::byte* mapped = nullptr;
+                        bool usedGpuUpload = false;
+                        const HRESULT rotHr = CreateMappedSlab(
+                            device, /*forStaticTier=*/true, liveL0AfterVictim, created, mapped,
+                            usedGpuUpload, nullptr, /*isRotationReplacement=*/true,
+                            /*preferBarReplacement=*/victimWasBar, retiringBarGrace);
+                        lock.Lock();
+                        if (ownerDevice_.load(std::memory_order_relaxed) != device) {
+                            unmapUnusedCreated(created, mapped);
+                            return false;
+                        }
+                        if (SUCCEEDED(rotHr) && created && mapped) {
+                            // Always retire the chosen cold victim (or another eligible cold victim)
+                            // rather than filling an empty slot and exceeding liveStaticL0/BAR caps.
+                            size_t targetSlot = kMaxStaticSlabs;
+                            const bool victimStillMatches =
+                                staticSlabs_[victimIdx].resource &&
+                                staticSlabs_[victimIdx].generation.load(std::memory_order_acquire) == victimGen &&
+                                staticSlabs_[victimIdx].activeWriters.load(std::memory_order_acquire) == 0u &&
+                                (usedGpuUpload || !staticSlabs_[victimIdx].isGpuUpload);
+                            if (victimStillMatches) {
+                                targetSlot = victimIdx;
+                            } else {
+                                // If replacement is L0, we must retire an L0 victim (or have spare L0 cap).
+                                if (!usedGpuUpload) {
+                                    const UINT64 curL0 = computeLiveStaticL0BytesLocked();
+                                    if (curL0 + kSlabBytes <= kMaxStaticL0Bytes) {
+                                        targetSlot = findEmptyStaticSlotLocked();
+                                    }
+                                    if (targetSlot >= kMaxStaticSlabs) {
+                                        const ULONGLONG nowMs = GetTickCount64();
+                                        ULONGLONG bestTouch = (std::numeric_limits<ULONGLONG>::max)();
+                                        uint64_t bestSeq = (std::numeric_limits<uint64_t>::max)();
+                                        for (size_t i = 0u; i < kMaxStaticSlabs; ++i) {
+                                            const Slab& cs = staticSlabs_[i];
+                                            if (!cs.resource || cs.isGpuUpload ||
+                                                cs.activeWriters.load(std::memory_order_acquire) != 0u) {
+                                                continue;
+                                            }
+                                            const ULONGLONG t = cs.lastTouchMs.load(std::memory_order_relaxed);
+                                            if (t == 0ull || nowMs < t || (nowMs - t) < kMinStaticRotateAgeMs) {
+                                                continue;
+                                            }
+                                            if (t < bestTouch || (t == bestTouch && cs.allocSeq < bestSeq)) {
+                                                bestTouch = t;
+                                                bestSeq = cs.allocSeq;
+                                                targetSlot = i;
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    targetSlot = findColdStaticVictimLocked(/*allowL0Victim=*/retiringL0Count == 0u);
+                                    if (targetSlot >= kMaxStaticSlabs) {
+                                        targetSlot = findEmptyStaticSlotLocked();
+                                    }
+                                }
+                            }
+                            if (targetSlot < kMaxStaticSlabs) {
+                                std::vector<DroppedSlab> fallbackDropped;
+                                if (staticSlabs_[targetSlot].resource) {
+                                    QueueDetachedSlabLocked(
+                                        staticSlabs_[targetSlot], fallbackDropped, /*fromStaticTier=*/true);
+                                }
+                                installOrRecycleCreated(
+                                    staticSlabs_[targetSlot], created, mapped, usedGpuUpload,
+                                    /*allowRecycleDynamic=*/false, /*isStaticTier=*/true);
+                                noteStaticWatermarkLocked();
+                                staticTierFull_.store(false, std::memory_order_release);
+                                const bool emergencyFlush = (CountUnevictedDetachedLocked() >= kEmergencyDetachedCap);
+                                const void* curOwner = ownerResolver_.load(std::memory_order_relaxed);
+                                const bool claimed = claimSlice(staticSlabs_[targetSlot], targetSlot, true);
+                                if (claimed) {
+                                    activeStaticSlab_ = targetSlot;
+                                }
+                                if (!fallbackDropped.empty() || emergencyFlush) {
+                                    lock.Unlock();
+                                    if (!fallbackDropped.empty()) ReleaseDroppedSlabs(fallbackDropped);
+                                    if (emergencyFlush && curOwner) {
+                                        FlushDetachedEvictions(curOwner, /*maxEmergencyBatch=*/4u, true, 0ull);
+                                    }
+                                    lock.Lock();
+                                }
+                                if (claimed) {
+                                    return true;
+                                }
+                            } else {
+                                unmapUnusedCreated(created, mapped);
+                            }
+                        }
+                    }
+                }
+                if (activeStaticSlab_ < kMaxStaticSlabs &&
+                    (!staticSlabs_[activeStaticSlab_].resource ||
+                     (kSlabBytes - staticSlabs_[activeStaticSlab_].cursor.load(std::memory_order_relaxed)) < 4096ull)) {
+                    activeStaticSlab_ = kMaxStaticSlabs;
+                }
+            }
+            // Transient burst safety valve: spill only when every static slab is hot (< 2s old)
+            // or max retiring static grace is in flight; next Present drains and resumes static rotation.
             staticTierFull_.store(true, std::memory_order_release);
             staticCapSpills_.fetch_add(1ull, std::memory_order_relaxed);
             inOutIsDynamic = true;
@@ -2785,14 +3137,15 @@ private:
                         return false;
                     }
                     installOrRecycleCreated(
-                        dynamicSlabs_[idx], created, mapped, usedGpuUpload, /*allowRecycleDynamic=*/true);
+                        dynamicSlabs_[idx], created, mapped, usedGpuUpload,
+                        /*allowRecycleDynamic=*/true, /*isStaticTier=*/false);
                 }
             }
             Slab& cur = dynamicSlabs_[idx];
             if (!cur.resource) {
                 continue;
             }
-            if (claimSlice(cur, idx)) {
+            if (claimSlice(cur, idx, false)) {
                 return true;
             }
             // Only recycle a dynamic slab in-place when zero CPU writers and zero GPU/descriptor
@@ -2823,7 +3176,7 @@ private:
                 activeDynamicSlab_ = detachableIdx;
                 Slab& next = dynamicSlabs_[activeDynamicSlab_];
                 std::vector<DroppedSlab> fallbackDropped;
-                QueueDetachedSlabLocked(next, fallbackDropped);
+                QueueDetachedSlabLocked(next, fallbackDropped, /*fromStaticTier=*/false);
                 const bool emergencyFlush = (CountUnevictedDetachedLocked() >= kEmergencyDetachedCap);
                 const void* curOwner = ownerResolver_.load(std::memory_order_relaxed);
                 if (!fallbackDropped.empty() || emergencyFlush) {
@@ -2854,6 +3207,7 @@ private:
     std::atomic<ULONGLONG> lastIdleStaticSweepMs_{0ull};
     std::atomic<uint64_t> peakStaticSlabs_{0ull};
     std::atomic<uint64_t> totalDynDetached_{0ull};
+    std::atomic<uint64_t> staticRotated_{0ull};
     std::atomic<uint64_t> staticCapSpills_{0ull};
     std::atomic<uint64_t> staticNonLocalRejects_{0ull};
     std::atomic<uint64_t> exactHits_{0ull};
@@ -2869,7 +3223,10 @@ private:
     std::array<Slab, kMaxStaticSlabs> staticSlabs_{};
     std::array<Slab, kDynamicSlabCount> dynamicSlabs_{};
     std::vector<DroppedSlab> recycledSlabs_;
+    std::vector<DroppedSlab> recycledStaticBarSlabs_;
+    std::vector<DroppedSlab> recycledStaticL0Slabs_;
     std::vector<DetachedSlab> detachedSlabs_;
+    uint64_t nextStaticAllocSeq_ = 0ull;
     size_t activeStaticSlab_ = 0u;
     size_t staticReclaimCursor_ = 0u;
     std::atomic<uint32_t> staticSpillProbeCounter_{0u};
@@ -2895,6 +3252,11 @@ void FlushUmaBufferSlabPoolDetachedForOwner(const void* ownerResolver, UINT64 cu
 void InvalidateUmaBufferSlabPoolRanges(const std::pair<UINT64, UINT64>* ranges, size_t count) noexcept
 {
     UmaBufferSlabPool::Instance().InvalidateRanges(ranges, count);
+}
+
+bool IsColdStaticSlabEvictionInProgress() noexcept
+{
+    return g_coldStaticEvictionDepth != 0u;
 }
 
 UmaBufferSlabPoolStats SnapshotUmaBufferSlabPoolStats() noexcept

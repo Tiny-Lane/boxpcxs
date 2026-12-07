@@ -2682,10 +2682,10 @@ bool RunM1BudgetAndInPlaceSafetyChecks(ID3D12Device* optionalDevice) noexcept {
         }
     }
 
-    // 3e. Verify UmaBufferSlabPool sparse-promotion gate, congruence-preserving 12 B stride
-    //     alignment on promoted 64 KiB pages, and range invalidation non-dynamic reset.
+    // 3e. Verify UmaBufferSlabPool sparse & disjoint non-promotion, overlap-only 64 KiB promotion
+    //     with congruence-preserving 12 B stride alignment, and range invalidation non-dynamic reset.
     if (optionalDevice) {
-        constexpr SIZE_T kTestRegionBytes = 192u * 1024u;
+        constexpr SIZE_T kTestRegionBytes = 256u * 1024u;
         auto* const rawMem = static_cast<std::byte*>(
             VirtualAlloc(nullptr, kTestRegionBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
         if (!rawMem) {
@@ -2697,9 +2697,10 @@ bool RunM1BudgetAndInPlaceSafetyChecks(ID3D12Device* optionalDevice) noexcept {
         }
         const UINT64 baseVa = static_cast<UINT64>(reinterpret_cast<std::uintptr_t>(rawMem));
         const UINT64 sparsePage = baseVa;
-        const UINT64 densePage = (((baseVa + 65536ull) % 48ull) != 0ull)
-            ? (baseVa + 65536ull)
-            : (baseVa + 131072ull);
+        const UINT64 disjointPage = baseVa + 65536ull;
+        const UINT64 overlapPage = (((baseVa + 131072ull) % 48ull) != 0ull)
+            ? (baseVa + 131072ull)
+            : (baseVa + 196608ull);
 
         auto registry = ScarlettResourceAddressRegistry::Create();
         auto resolver = ScarlettSrvBackingResolver::Create(optionalDevice, registry);
@@ -2775,36 +2776,54 @@ bool RunM1BudgetAndInPlaceSafetyChecks(ID3D12Device* optionalDevice) noexcept {
             }
         }
 
-        // (3) Dense >= 48 KiB page: 4 x 12 KiB + 1 x 4 KiB triggers 64 KiB promotion once,
-        //     and a 12 B structured view (align=48) at a 48-byte-aligned address inside the
-        //     non-48-aligned 64 KiB page hits promoted cover reuse with zero extra copy.
+        // (3a) Dense DISJOINT page (4 x 12 KiB + 4 KiB = 52 KiB) must NOT trigger 64 KiB promotion.
         if (slabOk) {
             for (UINT i = 0u; i < 4u && slabOk; ++i) {
                 ScarlettDescriptorBridge::NativeSrv srv{};
-                if (FAILED(decodeSlice(densePage + static_cast<UINT64>(i) * 12288ull,
+                if (FAILED(decodeSlice(disjointPage + static_cast<UINT64>(i) * 12288ull,
                                        3072u, 0u, DXGI_FORMAT_R32_TYPELESS, D3D12_BUFFER_SRV_FLAG_RAW, srv)) ||
                     !srv.resource) {
                     slabOk = false;
                 }
             }
-            ScarlettDescriptorBridge::NativeSrv promSrv{};
+            ScarlettDescriptorBridge::NativeSrv tailSrv{};
             if (slabOk &&
-                (FAILED(decodeSlice(densePage + 49152ull, 1024u, 0u,
-                                    DXGI_FORMAT_R32_TYPELESS, D3D12_BUFFER_SRV_FLAG_RAW, promSrv)) ||
-                 !promSrv.resource)) {
+                (FAILED(decodeSlice(disjointPage + 49152ull, 1024u, 0u,
+                                    DXGI_FORMAT_R32_TYPELESS, D3D12_BUFFER_SRV_FLAG_RAW, tailSrv)) ||
+                 !tailSrv.resource)) {
                 slabOk = false;
+            }
+            const auto afterDisjoint = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
+            if (!slabOk || afterDisjoint.promotedPages != 0ull) {
+                std::fprintf(stderr, "FAIL: disjoint 64 KiB page unexpectedly promoted (prom=%llu)\n",
+                             static_cast<unsigned long long>(afterDisjoint.promotedPages));
+                slabOk = false;
+            }
+        }
+
+        // (3b) Overlapping static page (4 x 16 KiB overlapping views >= 48 KiB) triggers 64 KiB
+        //      promotion once, and a 12 B structured view (align=48) at a 48-byte-aligned address
+        //      inside the non-48-aligned 64 KiB page hits promoted cover reuse with zero extra copy.
+        if (slabOk) {
+            for (UINT i = 0u; i < 4u && slabOk; ++i) {
+                ScarlettDescriptorBridge::NativeSrv srv{};
+                if (FAILED(decodeSlice(overlapPage + static_cast<UINT64>(i) * 8192ull,
+                                       4096u, 0u, DXGI_FORMAT_R32_TYPELESS, D3D12_BUFFER_SRV_FLAG_RAW, srv)) ||
+                    !srv.resource) {
+                    slabOk = false;
+                }
             }
             const auto afterPromote = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
             if (!slabOk || afterPromote.promotedPages != 1ull) {
-                std::fprintf(stderr, "FAIL: dense 64 KiB page did not promote once (prom=%llu)\n",
+                std::fprintf(stderr, "FAIL: overlapping 64 KiB page did not promote once (prom=%llu)\n",
                              static_cast<unsigned long long>(afterPromote.promotedPages));
                 slabOk = false;
             }
             if (slabOk) {
-                const UINT64 rem48 = densePage % 48ull;
+                const UINT64 rem48 = overlapPage % 48ull;
                 const UINT64 alignOff48 = (rem48 ? (48ull - rem48) : 0ull) + 4800ull;
                 ScarlettDescriptorBridge::NativeSrv stride12Srv{};
-                if (FAILED(decodeSlice(densePage + alignOff48, 32u, 12u,
+                if (FAILED(decodeSlice(overlapPage + alignOff48, 32u, 12u,
                                        DXGI_FORMAT_UNKNOWN, D3D12_BUFFER_SRV_FLAG_NONE, stride12Srv)) ||
                     !stride12Srv.resource) {
                     slabOk = false;
@@ -2824,14 +2843,14 @@ bool RunM1BudgetAndInPlaceSafetyChecks(ID3D12Device* optionalDevice) noexcept {
         //     after an unmap/remap stays in static tier instead of misclassifying as dynamic.
         if (slabOk) {
             const auto preInv = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
-            std::byte* const densePtr = reinterpret_cast<std::byte*>(static_cast<std::uintptr_t>(densePage));
+            std::byte* const overlapPtr = reinterpret_cast<std::byte*>(static_cast<std::uintptr_t>(overlapPage));
             for (SIZE_T i = 0u; i < 65536u; ++i) {
-                densePtr[i] = static_cast<std::byte>((i * 73u + 99u) & 0xFFu);
+                overlapPtr[i] = static_cast<std::byte>((i * 73u + 99u) & 0xFFu);
             }
-            const std::pair<UINT64, UINT64> invRange{densePage, densePage + 65536ull};
+            const std::pair<UINT64, UINT64> invRange{overlapPage, overlapPage + 65536ull};
             pc_compat::srv_backing::InvalidateUmaBufferSlabPoolRanges(&invRange, 1u);
             ScarlettDescriptorBridge::NativeSrv freshSrv{};
-            if (FAILED(decodeSlice(densePage + 49152ull, 1024u, 0u,
+            if (FAILED(decodeSlice(overlapPage + 49152ull, 1024u, 0u,
                                    DXGI_FORMAT_R32_TYPELESS, D3D12_BUFFER_SRV_FLAG_RAW, freshSrv)) ||
                 !freshSrv.resource) {
                 slabOk = false;
@@ -2845,6 +2864,151 @@ bool RunM1BudgetAndInPlaceSafetyChecks(ID3D12Device* optionalDevice) noexcept {
                              static_cast<unsigned long long>(preInv.missStatic),
                              static_cast<unsigned long long>(postInv.missStatic));
                 slabOk = false;
+            }
+        }
+
+        // 3f. Verify LRU/FIFO cold-static-slab rotation at the 256 MiB static L0 ceiling:
+        //     rotates oldest cold static slab instead of spilling into the 64 MiB dynamic ring,
+        //     sets IsColdStaticSlabEvictionInProgress() during cold-static mirror eviction,
+        //     and recycles freed static slabs with zero dynamic detaches or spills.
+        if (slabOk) {
+            if (pc_compat::srv_backing::IsColdStaticSlabEvictionInProgress()) {
+                std::fputs("FAIL: IsColdStaticSlabEvictionInProgress unexpectedly true before eviction\n", stderr);
+                slabOk = false;
+            }
+            // 4 MiB - 4 KiB guarantees exactly 2 slices fit per 8 MiB slab even with
+            // <= 768 B congruence padding on arbitrary VirtualAlloc 64 KiB addresses.
+            constexpr SIZE_T kRotBufBytes = (4u * 1024u * 1024u) - 4096u;
+            auto* const rotMem = static_cast<std::byte*>(
+                VirtualAlloc(nullptr, 4u * 1024u * 1024u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+            if (!rotMem) {
+                std::fputs("FAIL: VirtualAlloc for cold static rotation test failed\n", stderr);
+                slabOk = false;
+            } else {
+                resolver->Clear();
+                const UINT64 rotVa = static_cast<UINT64>(reinterpret_cast<std::uintptr_t>(rotMem));
+                const std::pair<UINT64, UINT64> rotRange{rotVa, rotVa + kRotBufBytes};
+                std::vector<ComPtr<ID3D12Resource>> keptSlabs;
+                struct ColdEvictProbe {
+                    std::vector<ComPtr<ID3D12Resource>>* kept = nullptr;
+                    std::atomic<uint32_t> calls{0u};
+                    std::atomic<bool> sawColdFlag{false};
+                } evictProbe{&keptSlabs};
+                resolver->SetTextureEvictionCallback(
+                    [](void* raw, ID3D12Resource* res) {
+                        auto* p = static_cast<ColdEvictProbe*>(raw);
+                        if (pc_compat::srv_backing::IsColdStaticSlabEvictionInProgress()) {
+                            p->sawColdFlag.store(true, std::memory_order_relaxed);
+                        }
+                        p->calls.fetch_add(1u, std::memory_order_relaxed);
+                        if (p->kept && res) {
+                            for (auto& k : *p->kept) {
+                                if (k.Get() == res) {
+                                    k.Reset();
+                                }
+                            }
+                        }
+                    },
+                    &evictProbe);
+                const auto decodeFresh4M = [&](uint32_t tag, ComPtr<ID3D12Resource>& outRes) -> bool {
+                    std::memcpy(rotMem, &tag, sizeof(tag));
+                    pc_compat::srv_backing::InvalidateUmaBufferSlabPoolRanges(&rotRange, 1u);
+                    ScarlettDescriptorBridge::NativeSrv srv{};
+                    const HRESULT hr = decodeSlice(
+                        rotVa, static_cast<UINT>(kRotBufBytes / 4u), 0u,
+                        DXGI_FORMAT_R32_TYPELESS, D3D12_BUFFER_SRV_FLAG_RAW, srv);
+                    outRes = std::move(srv.resource);
+                    return SUCCEEDED(hr) && outRes != nullptr;
+                };
+                // Fill all 32 static L0 slabs (32 x 8 MiB = 256 MiB ceiling, 2 x (4 MiB - 4 KiB) per slab).
+                for (uint32_t i = 0u; i < 64u && slabOk; ++i) {
+                    ComPtr<ID3D12Resource> r;
+                    if (!decodeFresh4M(0x1000u + i, r)) {
+                        slabOk = false;
+                        break;
+                    }
+                    keptSlabs.push_back(std::move(r));
+                }
+                const auto atFull = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
+                if (!slabOk || atFull.liveStaticSlabs != 32ull ||
+                    atFull.liveStaticL0Bytes != 256ull * 1024ull * 1024ull ||
+                    atFull.staticRotated != 0ull ||
+                    atFull.staticCapSpills != 0ull || atFull.totalDynDetached != 0ull) {
+                    std::fprintf(stderr, "FAIL: cold-rotation setup mismatch (st=%llu l0=%llu rot=%llu sp=%llu dDet=%llu)\n",
+                                 static_cast<unsigned long long>(atFull.liveStaticSlabs),
+                                 static_cast<unsigned long long>(atFull.liveStaticL0Bytes),
+                                 static_cast<unsigned long long>(atFull.staticRotated),
+                                 static_cast<unsigned long long>(atFull.staticCapSpills),
+                                 static_cast<unsigned long long>(atFull.totalDynDetached));
+                    slabOk = false;
+                }
+                // Age all 32 slabs past kMinStaticRotateAgeMs (2000 ms), then trigger rotation #1.
+                if (slabOk) {
+                    ::Sleep(2050u);
+                    ComPtr<ID3D12Resource> rot1a;
+                    ComPtr<ID3D12Resource> rot1b;
+                    if (!decodeFresh4M(0x2001u, rot1a) || !decodeFresh4M(0x2002u, rot1b)) {
+                        slabOk = false;
+                    } else {
+                        keptSlabs.push_back(std::move(rot1a));
+                        keptSlabs.push_back(std::move(rot1b));
+                    }
+                    const auto afterRot1 = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
+                    if (!slabOk || afterRot1.liveStaticSlabs != 32ull ||
+                        afterRot1.liveStaticL0Bytes != 256ull * 1024ull * 1024ull ||
+                        afterRot1.staticRotated != 1ull ||
+                        afterRot1.detachedStaticSlabs != 1ull ||
+                        afterRot1.staticCapSpills != 0ull ||
+                        afterRot1.totalDynDetached != 0ull) {
+                        std::fprintf(stderr, "FAIL: cold static rotation #1 mismatch (st=%llu l0=%llu rot=%llu sDet=%llu sp=%llu dDet=%llu)\n",
+                                     static_cast<unsigned long long>(afterRot1.liveStaticSlabs),
+                                     static_cast<unsigned long long>(afterRot1.liveStaticL0Bytes),
+                                     static_cast<unsigned long long>(afterRot1.staticRotated),
+                                     static_cast<unsigned long long>(afterRot1.detachedStaticSlabs),
+                                     static_cast<unsigned long long>(afterRot1.staticCapSpills),
+                                     static_cast<unsigned long long>(afterRot1.totalDynDetached));
+                        slabOk = false;
+                    }
+                }
+                // Mature detached cold static slab -> verify IsColdStaticSlabEvictionInProgress()
+                // inside callback and verify slab recycles cleanly into recycledStaticL0Slabs_.
+                if (slabOk) {
+                    pc_compat::srv_backing::FlushUmaBufferSlabPoolDetachedForOwner(resolver.get(), 0ull);
+                    pc_compat::srv_backing::FlushUmaBufferSlabPoolDetachedForOwner(resolver.get(), 0ull);
+                    ::Sleep(160u);
+                    pc_compat::srv_backing::FlushUmaBufferSlabPoolDetachedForOwner(resolver.get(), 0ull);
+                    const auto afterFlush = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
+                    if (!evictProbe.sawColdFlag.load(std::memory_order_relaxed) ||
+                        pc_compat::srv_backing::IsColdStaticSlabEvictionInProgress() ||
+                        afterFlush.detachedStaticSlabs != 0ull) {
+                        std::fprintf(stderr, "FAIL: cold static eviction flush mismatch (sawCold=%u sDet=%llu calls=%u)\n",
+                                     evictProbe.sawColdFlag.load(std::memory_order_relaxed) ? 1u : 0u,
+                                     static_cast<unsigned long long>(afterFlush.detachedStaticSlabs),
+                                     evictProbe.calls.load(std::memory_order_relaxed));
+                        slabOk = false;
+                    }
+                }
+                // Trigger rotation #2 -> must reuse recycled static slab with zero spills/dyn detaches.
+                if (slabOk) {
+                    ComPtr<ID3D12Resource> rot2;
+                    if (!decodeFresh4M(0x2003u, rot2)) {
+                        slabOk = false;
+                    } else {
+                        keptSlabs.push_back(std::move(rot2));
+                    }
+                    const auto afterRot2 = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
+                    if (!slabOk || afterRot2.staticRotated != 2ull ||
+                        afterRot2.staticCapSpills != 0ull || afterRot2.totalDynDetached != 0ull) {
+                        std::fprintf(stderr, "FAIL: recycled cold static rotation #2 mismatch (rot=%llu sp=%llu dDet=%llu)\n",
+                                     static_cast<unsigned long long>(afterRot2.staticRotated),
+                                     static_cast<unsigned long long>(afterRot2.staticCapSpills),
+                                     static_cast<unsigned long long>(afterRot2.totalDynDetached));
+                        slabOk = false;
+                    }
+                }
+                resolver->SetTextureEvictionCallback(nullptr, nullptr);
+                keptSlabs.clear();
+                VirtualFree(rotMem, 0u, MEM_RELEASE);
             }
         }
 

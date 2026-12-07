@@ -15917,7 +15917,69 @@ static int TestPhase30R14UmaCoherencyFixes()
         }
     }
 
-    std::puts("PASS: PHASE30 R15+R16+R17 UMA coherency, dom=2 interior subPageHashes, chunked pool invalidation, direct-bindless revival, and backward MEM_MAPPED walk verified");
+    // Part I (R18 UmaRootBufferPool uavNeedsSplitOfSrv disjoint suffix & firstSrvCpuVa clamp):
+    // When a pure-SRV resolve at +0x10000 walks backward to cover [+0x00000, +0x40000), a
+    // subsequent UAV resolve at +0x08000 (< +0x10000) MUST:
+    //   1) receive a disjoint ID3D12Resource* clamped to [+0x08000, +0x10000) (not swallowing +0x10000);
+    //   2) preserve the disjoint pure-SRV suffix [+0x10000, +0x40000) reusing the original SRV resource;
+    //   3) keep subsequent SRV(+0x10000) and UAV(+0x08000) on distinct resources (0 root-view-alias)
+    //      with exact activeBytes accounting across Clear().
+    {
+        constexpr SIZE_T kTileBytes = 256u * 1024u;
+        constexpr SIZE_T kAllocBytes = 2u * kTileBytes;
+        void* rawMem = VirtualAlloc(nullptr, kAllocBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        struct MemGuardI { void* p; ~MemGuardI() { if (p) VirtualFree(p, 0u, MEM_RELEASE); } } mgI{rawMem};
+        if (!rawMem) return 2;
+        std::memset(rawMem, 0x3C, kAllocBytes);
+        const UINT64 baseVa = (reinterpret_cast<UINT64>(rawMem) + (kTileBytes - 1ull)) & ~(kTileBytes - 1ull);
+
+        pc_compat::scarlett_compute::UmaRootBufferPool pool(
+            kTileBytes, 4ull * 1024ull * 1024ull);
+        pc_compat::scarlett_compute::ResolvedRootGpuVa srv1{}, uav1{}, srv2{}, srvPre{};
+        const bool okSrv1 = pool.Resolve(device.Get(), baseVa + 0x10000ull, D3D12_ROOT_PARAMETER_TYPE_SRV, srv1);
+        const auto statsAfterSrv = pool.GetStats();
+        const bool okUav1 = pool.Resolve(device.Get(), baseVa + 0x08000ull, D3D12_ROOT_PARAMETER_TYPE_UAV, uav1);
+        const bool okSrv2 = pool.Resolve(device.Get(), baseVa + 0x10000ull, D3D12_ROOT_PARAMETER_TYPE_SRV, srv2);
+        const bool okPre = pool.Resolve(device.Get(), baseVa + 0x02000ull, D3D12_ROOT_PARAMETER_TYPE_SRV, srvPre);
+        const auto statsAfterSplit = pool.GetStats();
+
+        const bool disjointOk = okSrv1 && okUav1 && okSrv2 && okPre &&
+            srv1.resource && uav1.resource && srv2.resource && srvPre.resource &&
+            uav1.resource.Get() != srv1.resource.Get() &&
+            srv2.resource.Get() == srv1.resource.Get() &&
+            srvPre.resource.Get() == srv1.resource.Get() &&
+            uav1.remainingBytes == 0x8000ull &&
+            srv2.gpuVirtualAddress == srv1.gpuVirtualAddress &&
+            srv2.remainingBytes == srv1.remainingBytes &&
+            statsAfterSplit.activeBuffers == 3ull &&
+            statsAfterSplit.activeBytes == (statsAfterSrv.activeBytes + uav1.desc.Width);
+        if (!disjointOk) {
+            std::printf("FAIL: PHASE30 Part I uavNeedsSplitOfSrv suffix preservation failed "
+                "(ok=%u%u%u%u uav!=srv:%u srv2==srv1:%u uavRem=0x%llX srv2Rem=0x%llX srv1Rem=0x%llX "
+                "bufs=%llu bytes=%llu expBytes=%llu)\n",
+                okSrv1 ? 1u : 0u, okUav1 ? 1u : 0u, okSrv2 ? 1u : 0u, okPre ? 1u : 0u,
+                (uav1.resource.Get() != srv1.resource.Get()) ? 1u : 0u,
+                (srv2.resource.Get() == srv1.resource.Get()) ? 1u : 0u,
+                static_cast<unsigned long long>(uav1.remainingBytes),
+                static_cast<unsigned long long>(srv2.remainingBytes),
+                static_cast<unsigned long long>(srv1.remainingBytes),
+                static_cast<unsigned long long>(statsAfterSplit.activeBuffers),
+                static_cast<unsigned long long>(statsAfterSplit.activeBytes),
+                static_cast<unsigned long long>(statsAfterSrv.activeBytes + uav1.desc.Width));
+            return 1;
+        }
+        srv1 = {};
+        uav1 = {};
+        srv2 = {};
+        srvPre = {};
+        pool.Clear();
+        if (pool.GetStats().activeBytes != 0ull) {
+            std::puts("FAIL: PHASE30 Part I pool.Clear() left nonzero activeBytes");
+            return 1;
+        }
+    }
+
+    std::puts("PASS: PHASE30 R15..R18 UMA coherency, dom=2 subPageHashes, direct-bindless revival, backward MEM_MAPPED walk, and UAV-SRV split suffix verified");
     return 0;
 }
 

@@ -5666,15 +5666,43 @@ private:
     static constexpr uint32_t kEvictedDirectBufHintL0Words = kEvictedDirectBufHintWords / 64u;
     static_assert((kEvictedDirectBufHintSlots & (kEvictedDirectBufHintSlots - 1u)) == 0u);
     static_assert((kEvictedDirectBufHintWords % 64u) == 0u);
+    // Background revival bitmap (dynamic-slab detaches ONLY; cold-rotated static
+    // slabs intentionally omit this bitmap so dead off-screen slots are never pumped back).
     mutable std::array<std::atomic<uint64_t>, kEvictedDirectBufHintWords> evictedDirectBufHintBits_{};
     mutable std::array<std::atomic<uint64_t>, kEvictedDirectBufHintL0Words> evictedDirectBufHintL0Bits_{};
+    // Exact O(1) demand-revival filter for TryReviveEvictedDirectOriginSlot (set for BOTH
+    // dynamic-slab detaches and cold-rotated static slabs so actively-drawn copied=1 meshes
+    // auto-revive their origin direct-bindless slot on their very next draw).
+    mutable std::array<std::atomic<uint64_t>, kEvictedDirectBufHintWords> evictedDirectOriginBits_{};
     mutable std::atomic<int64_t> evictedDirectBufHintSetCount_{0};
     mutable std::atomic<uint32_t> evictedDirectBufReviveCursor_{0u};
     mutable std::atomic<uint64_t> evictedDirectBufReviveLastDynDet_{0ull};
     mutable std::atomic<uint64_t> evictedDirectBufReviveCooldownUntilMs_{0ull};
 
+    void SetEvictedDirectOriginSlotHint(UINT slot) const noexcept
+    {
+        const uint32_t idx = slot & (kEvictedDirectBufHintSlots - 1u);
+        evictedDirectOriginBits_[idx >> 6u].fetch_or(
+            uint64_t{1} << (idx & 63u), std::memory_order_release);
+    }
+
+    bool HasEvictedDirectOriginSlotHint(UINT slot) const noexcept
+    {
+        const uint32_t idx = slot & (kEvictedDirectBufHintSlots - 1u);
+        return (evictedDirectOriginBits_[idx >> 6u].load(std::memory_order_acquire) &
+                (uint64_t{1} << (idx & 63u))) != 0ull;
+    }
+
+    void ClearEvictedDirectOriginSlotHint(UINT slot) const noexcept
+    {
+        const uint32_t idx = slot & (kEvictedDirectBufHintSlots - 1u);
+        evictedDirectOriginBits_[idx >> 6u].fetch_and(
+            ~(uint64_t{1} << (idx & 63u)), std::memory_order_acq_rel);
+    }
+
     void SetEvictedDirectBufSlotHint(UINT slot) const noexcept
     {
+        SetEvictedDirectOriginSlotHint(slot);
         const uint32_t idx = slot & (kEvictedDirectBufHintSlots - 1u);
         const uint32_t word = idx >> 6u;
         const uint64_t bit = uint64_t{1} << (idx & 63u);
@@ -5700,6 +5728,7 @@ private:
 
     void ClearEvictedDirectBufSlotHint(UINT slot) const noexcept
     {
+        ClearEvictedDirectOriginSlotHint(slot);
         const uint32_t idx = slot & (kEvictedDirectBufHintSlots - 1u);
         const uint32_t word = idx >> 6u;
         const uint64_t bit = uint64_t{1} << (idx & 63u);

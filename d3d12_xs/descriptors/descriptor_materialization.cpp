@@ -1050,7 +1050,7 @@ void ScarlettDescriptorBridge::TryReviveEvictedDirectOriginSlot(
         return;
     }
     const UINT srcSlot = pendingTok.view.recordId & ~kPendingRawRecordFlag;
-    if (!HasEvictedDirectBufSlotHint(srcSlot)) {
+    if (!HasEvictedDirectOriginSlotHint(srcSlot)) {
         return;
     }
     BridgeSharedLockGuard lock(*this);
@@ -3231,7 +3231,7 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
                 }
             }
             if (!isDeferredUmaTex && heap.mirrorXboxCpu_ && slot < heap.DirectVisibleCount()) {
-                SetEvictedDirectBufSlotHint(slot);
+                SetEvictedDirectOriginSlotHint(slot);
             }
             return false;
         }

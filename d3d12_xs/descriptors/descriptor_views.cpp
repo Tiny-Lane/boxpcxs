@@ -1,4 +1,5 @@
 #include "../scarlett_descriptor_bridge.h"
+#include "../scarlett_srv_backing.h"
 #include "../core/uma/uma_buffer_refresh.h"
 #include "../memory/scarlett_backing_budget.h"
 #include "../memory/scarlett_mapped_identity.h"
@@ -1629,7 +1630,14 @@ bool ScarlettDescriptorBridge::PurgeNativeViewResource(
                         heap.StoreLastSyncedTokenSig(slot, evictedSig);
                         if (isDirectBufView && evictedSig != 0ull && heap.mirrorXboxCpu_ &&
                             slot < heap.DirectVisibleCount()) {
-                            SetEvictedDirectBufSlotHint(slot);
+                            // Cold-rotated static slabs mark only the demand-revival origin bit
+                            // (so actively-drawn copied=1 meshes auto-revive on their next draw)
+                            // without enqueuing dead off-screen slots for background revival.
+                            if (pc_compat::srv_backing::IsColdStaticSlabEvictionInProgress()) {
+                                SetEvictedDirectOriginSlotHint(slot);
+                            } else {
+                                SetEvictedDirectBufSlotHint(slot);
+                            }
                         }
                         heap.ClearDeferredTexPending(slot);
                     } else {
