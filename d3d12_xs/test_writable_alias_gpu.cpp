@@ -2,6 +2,7 @@
 #include "core/cmdlist/cmdlist_core_internal.h"
 #include "core/queue_state/queue_state_internal.h"
 #include "core/uma/uma_buffer_refresh.h"
+#include "hwrt/scarlett_hwrt.h"
 #include "memory/resource_alias_manager.h"
 #include "memory/scarlett_alias_pool_heap.h"
 #include "memory/scarlett_texture_readback.h"
@@ -3081,6 +3082,61 @@ bool RunM1BudgetAndInPlaceSafetyChecks(ID3D12Device* optionalDevice) noexcept {
         resolver.reset();
         VirtualFree(rawMem, 0u, MEM_RELEASE);
         if (!slabOk) {
+            return false;
+        }
+    }
+
+    // 3g. Verify HWRT-1 (meshlet index decode winding swap when (vertexStride & 0x8000) != 0
+    //     and exact tail bound against a PAGE_NOACCESS guard page) and HWRT-2 (real-GPU
+    //     RemapInstancesMain masking d3.y &= 0x0FFFFFFFu to strip Xbox-only InstanceFlags bits).
+    {
+        auto* const guardMem = static_cast<std::byte*>(
+            VirtualAlloc(nullptr, 8192u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        if (!guardMem) {
+            std::fputs("FAIL: VirtualAlloc for HWRT-1 meshlet test failed\n", stderr);
+            return false;
+        }
+        DWORD oldProt = 0u;
+        const bool guardOk = (VirtualProtect(guardMem + 4096u, 4096u, PAGE_NOACCESS, &oldProt) != 0);
+        constexpr size_t kMeshletBufBytes = 12u + 16u + 8u + 12u; // 48 bytes, ends exactly at page boundary
+        std::byte* const ibPtr = guardMem + 4096u - kMeshletBufBytes;
+        const uint32_t hdr[3]{1u, 2u, 0u};
+        const uint32_t mHdr[4]{0u, 0u, 0u, 0u};
+        const uint32_t tris[2]{
+            0u | (1u << 7u) | (2u << 14u),
+            3u | (4u << 7u) | (5u << 14u)
+        };
+        const uint16_t vi[6]{10u, 20u, 30u, 40u, 50u, 60u};
+        std::memcpy(ibPtr + 0u, hdr, sizeof(hdr));
+        std::memcpy(ibPtr + 12u, mHdr, sizeof(mHdr));
+        std::memcpy(ibPtr + 28u, tris, sizeof(tris));
+        std::memcpy(ibPtr + 36u, vi, sizeof(vi));
+
+        const uint64_t ibVa = static_cast<uint64_t>(reinterpret_cast<std::uintptr_t>(ibPtr));
+        uint16_t normIdx[6]{};
+        uint16_t swapIdx[6]{};
+        uint32_t normCnt = 0u;
+        uint32_t swapCnt = 0u;
+        const bool normOk = guardOk && pc_compat::hwrt::DecodeMeshletIndexBufferForTest(
+            ibVa, 6u, 100u, 12ull, normIdx, 6u, normCnt);
+        const bool swapOk = guardOk && pc_compat::hwrt::DecodeMeshletIndexBufferForTest(
+            ibVa, 6u, 100u, 12ull | 0x8000ull, swapIdx, 6u, swapCnt);
+        VirtualFree(guardMem, 0u, MEM_RELEASE);
+
+        if (!normOk || normCnt != 6u ||
+            normIdx[0] != 10u || normIdx[1] != 20u || normIdx[2] != 30u ||
+            normIdx[3] != 40u || normIdx[4] != 50u || normIdx[5] != 60u) {
+            std::fputs("FAIL: HWRT-1 normal meshlet index decode mismatch\n", stderr);
+            return false;
+        }
+        if (!swapOk || swapCnt != 6u ||
+            swapIdx[0] != 30u || swapIdx[1] != 20u || swapIdx[2] != 10u ||
+            swapIdx[3] != 60u || swapIdx[4] != 50u || swapIdx[5] != 40u) {
+            std::fputs("FAIL: HWRT-1 swapped-winding (vertexStride & 0x8000) meshlet decode mismatch\n", stderr);
+            return false;
+        }
+        if (optionalDevice && !pc_compat::hwrt::VerifyRemapInstancesShaderGpuForTest(optionalDevice)) {
+            std::fputs("FAIL: HWRT-2 RemapInstancesMain GPU d3.y &= 0x0FFFFFFFu mask check failed\n", stderr);
             return false;
         }
     }

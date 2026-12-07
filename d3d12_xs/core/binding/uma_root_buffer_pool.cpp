@@ -572,7 +572,8 @@ struct UmaRootBufferPool::TlsSet {
         const UmaRootBufferPool* pool, UINT64 va, bool createIfMissing = true) noexcept;
     static void RegisterRuntimePool(UmaRootBufferPool* pool) noexcept;
     static void UnregisterRuntimePool(UmaRootBufferPool* pool) noexcept;
-    static UINT64 SweepIdleRuntimePoolsToBudget(bool trimActiveToBudget) noexcept;
+    static UINT64 SweepIdleRuntimePoolsToBudget(
+        bool trimActiveToBudget, UINT64 pressureTargetBytes) noexcept;
 };
 
 namespace {
@@ -580,7 +581,7 @@ namespace {
 std::mutex g_runtimeUmaRootPoolsMutex;
 std::vector<UmaRootBufferPool*> g_runtimeUmaRootPools;
 std::atomic<UINT64> g_runtimeUmaRootMinBudgetBytes{UINT64_MAX};
-using SweepRuntimePoolsFn = UINT64 (*)(bool) noexcept;
+using SweepRuntimePoolsFn = UINT64 (*)(bool, UINT64) noexcept;
 std::atomic<SweepRuntimePoolsFn> g_sweepRuntimePoolsFn{nullptr};
 
 bool IsRuntime1mPoolConfig(UINT64 tileBytes, UINT64 maxPoolBytes) noexcept
@@ -630,15 +631,19 @@ void UmaRootBufferPool::TlsSet::UnregisterRuntimePool(UmaRootBufferPool* pool) n
     g_runtimeUmaRootMinBudgetBytes.store(minBudget, std::memory_order_relaxed);
 }
 
-UINT64 UmaRootBufferPool::TlsSet::SweepIdleRuntimePoolsToBudget(bool trimActiveToBudget) noexcept
+UINT64 UmaRootBufferPool::TlsSet::SweepIdleRuntimePoolsToBudget(
+    bool trimActiveToBudget, UINT64 pressureTargetBytes) noexcept
 {
     constexpr UINT64 kBurstSoftSweepTriggerBytes = 240ull * 1024ull * 1024ull;
     constexpr UINT64 kBurstSoftSweepTargetBytes = 192ull * 1024ull * 1024ull;
     const UINT64 curRetired = g_umaRootDiag.retiredEntries.load(std::memory_order_relaxed);
     const UINT64 curActive = g_umaRootDiag.activeBytes.load(std::memory_order_relaxed);
     const UINT64 minBudget = g_runtimeUmaRootMinBudgetBytes.load(std::memory_order_relaxed);
+    const UINT64 effectiveMinTarget = (pressureTargetBytes != 0ull && minBudget != UINT64_MAX)
+        ? (std::max)(minBudget, pressureTargetBytes)
+        : minBudget;
     if (curRetired == 0ull &&
-        (!trimActiveToBudget || curActive <= minBudget) &&
+        (!trimActiveToBudget || curActive <= effectiveMinTarget) &&
         curActive <= kBurstSoftSweepTriggerBytes) {
         return 0ull;
     }
@@ -674,8 +679,11 @@ UINT64 UmaRootBufferPool::TlsSet::SweepIdleRuntimePoolsToBudget(bool trimActiveT
         const bool shouldTrimPool =
             trimActiveToBudget || (pool->totalBytes_ > kBurstSoftSweepTriggerBytes);
         if (shouldTrimPool) {
+            const UINT64 pressureTarget = (pressureTargetBytes != 0ull)
+                ? (std::max)(pool->maxPoolBytes_, pressureTargetBytes)
+                : pool->maxPoolBytes_;
             const UINT64 targetBytes = trimActiveToBudget
-                ? pool->maxPoolBytes_
+                ? pressureTarget
                 : (std::max)(pool->maxPoolBytes_, kBurstSoftSweepTargetBytes);
             while (pool->totalBytes_ > targetBytes && !pool->entries_.empty()) {
                 auto victimIt = pool->entries_.end();
@@ -2474,18 +2482,22 @@ bool UmaRootBufferPool::ResolveWithBounds(
             }
             retiredEntries_.resize(writePos);
         }
-        // In 1 MiB runtime mode, allow up to +208 MiB in-flight burst above maxPoolBytes_
-        // (112 + 208 = 320 MiB) so a heavy 3D frame's live keepAlive working set never
-        // thrashes into duplicate zombie L1 buffers, while GPU-idle entries still sweep
-        // strictly back down to <= maxPoolBytes_ on every miss and under Present pressure.
+        // In 1 MiB runtime mode, keep up to 192 MiB warm for GPU-idle reuse (matching
+        // SweepIdleRuntimePoolsToBudget's soft target) and allow up to 320 MiB in-flight
+        // burst (112 + 208 MiB) so active 3D scenes never thrash into duplicate zombie L1
+        // buffers, while Present pressure trims down to 160 MiB (>=84%) / 112 MiB (>=86%).
         const bool isRuntime1mPool = IsRuntime1mPoolConfig(tileBytes_, maxPoolBytes_);
+        constexpr UINT64 kRuntimeWarmIdleTargetBytes = 192ull * 1024ull * 1024ull;
         constexpr UINT64 kMaxInFlightBurstBytes = 208ull * 1024ull * 1024ull;
+        const UINT64 idleEvictTargetBytes = isRuntime1mPool
+            ? (std::max)(maxPoolBytes_, kRuntimeWarmIdleTargetBytes)
+            : maxPoolBytes_;
         const UINT64 inFlightHardCapBytes = isRuntime1mPool
             ? ((maxPoolBytes_ <= UINT64_MAX - kMaxInFlightBurstBytes)
                    ? (maxPoolBytes_ + kMaxInFlightBurstBytes)
                    : UINT64_MAX)
             : maxPoolBytes_;
-        while (totalBytes_ + entryBackingBytes > maxPoolBytes_ && !entries_.empty()) {
+        while (totalBytes_ + entryBackingBytes > idleEvictTargetBytes && !entries_.empty()) {
             // Prefer evicting the oldest exclusively-owned (GPU-idle) entry so eviction
             // actually releases L1 VRAM instead of displacing an in-flight keepAlive
             // buffer and triggering duplicate CreateCommittedResource allocations.
@@ -3719,10 +3731,10 @@ void SnapshotUmaRootPoolGlobalDiag(
     inFlightEvictions = g_umaRootDiag.inFlightEvictions.load(std::memory_order_relaxed);
 }
 
-UINT64 SweepIdleUmaRootPoolsToBudget(bool trimActiveToBudget) noexcept
+UINT64 SweepIdleUmaRootPoolsToBudget(bool trimActiveToBudget, UINT64 pressureTargetBytes) noexcept
 {
     const auto fn = g_sweepRuntimePoolsFn.load(std::memory_order_acquire);
-    return fn ? fn(trimActiveToBudget) : 0ull;
+    return fn ? fn(trimActiveToBudget, pressureTargetBytes) : 0ull;
 }
 
 } // namespace pc_compat::scarlett_compute

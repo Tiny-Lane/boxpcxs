@@ -1099,6 +1099,14 @@ void ComputeCommandRecording::MoveSegmentReferencesTo(ComputeCommandRecording& s
     retainedIndex_.Clear();
 }
 
+void ComputeCommandRecording::DetachRetainedObjects(
+    std::vector<Microsoft::WRL::ComPtr<IUnknown>>& outObjects) noexcept
+{
+    outObjects.swap(retainedObjects_);
+    retainedIndex_.Clear();
+    trackedUmaPoolStates_.clear();
+}
+
 void ComputeCommandRecording::Reset() noexcept
 {
     activePso_.reset();

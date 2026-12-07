@@ -170,6 +170,17 @@ void NotifyHwRtRangeUnmapped(uint64_t consoleVa, uint64_t byteSize) noexcept;
 uint64_t TrimHwRtIdleStaging(uint64_t targetBytes) noexcept;
 void ReleaseHwRtResourcesForDevice(ID3D12Device* device) noexcept;
 
+// Narrow self-test helpers for hardware regression tests (not part of BoxPcXsHwRtApiV1 ABI).
+[[nodiscard]] bool DecodeMeshletIndexBufferForTest(
+    uint64_t ibVa,
+    uint32_t indexCount,
+    uint32_t vertexCount,
+    uint64_t rawVertexStride,
+    uint16_t* outIndices,
+    uint32_t maxIndices,
+    uint32_t& outIndexCount) noexcept;
+[[nodiscard]] bool VerifyRemapInstancesShaderGpuForTest(ID3D12Device* device) noexcept;
+
 } // namespace pc_compat::hwrt
 
 extern "C" const pc_compat::hwrt::BoxPcXsHwRtApiV1* __stdcall BoxPcXsHwRtQueryApiV1() noexcept;

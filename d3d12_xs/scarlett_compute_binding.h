@@ -607,6 +607,10 @@ public:
     const void* ActiveTitleRoot() const noexcept { return activeTitleRoot_; }
     const std::shared_ptr<const ComputePipelineRegistry::Entry>& ActivePso() const noexcept { return activePso_; }
     const std::shared_ptr<const RootSignatureCatalog::Entry>& ActiveRoot() const noexcept { return activeRootEntry_; }
+    bool HasRetainedObjects() const noexcept
+    {
+        return !retainedObjects_.empty() || !trackedUmaPoolStates_.empty();
+    }
 
     using RefreshTableUmaBuffersFn = void (*)(
         void* context,
@@ -633,6 +637,10 @@ public:
     // Release list-held dynamic descriptor table leases once ExecuteCommandLists
     // has transferred ownership into the submission fence keep-alive batch.
     void MoveSegmentReferencesTo(ComputeCommandRecording& sealed) noexcept;
+
+    // Detach retained COM references from a closed, allocator-reset command list
+    // so they can be released outside locks without waiting for list->Reset().
+    void DetachRetainedObjects(std::vector<Microsoft::WRL::ComPtr<IUnknown>>& outObjects) noexcept;
 
     void Reset() noexcept;
 

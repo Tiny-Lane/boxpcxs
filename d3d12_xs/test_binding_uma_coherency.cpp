@@ -16,8 +16,10 @@
 #include "scarlett_fence_wait.h"
 #include "scarlett_gpu_written_tracker.h"
 #include "memory/scarlett_backing_budget.h"
+#include "memory/scarlett_resource_pool_core.h"
 #include "memory/scarlett_texture_readback.h"
 #include "memory/scarlett_writable_buffer_publication.h"
+#include "scarlett_command_allocator.h"
 #include "scarlett_srv_backing.h"
 #include "translated/compute_resource_access.h"
 #include "translated/translated_depth_plane_blit.h"
@@ -14929,7 +14931,7 @@ static int TestPhase29RootPoolGpuEvictionAndWriteWatchReadback()
 }
 
 namespace pc_compat::scarlett_compute {
-UINT64 SweepIdleUmaRootPoolsToBudget(bool trimActiveToBudget) noexcept;
+UINT64 SweepIdleUmaRootPoolsToBudget(bool trimActiveToBudget, UINT64 pressureTargetBytes = 0ull) noexcept;
 } // namespace pc_compat::scarlett_compute
 
 static int TestPhase30R14UmaCoherencyFixes()
@@ -16025,7 +16027,127 @@ static int TestPhase30R14UmaCoherencyFixes()
         }
     }
 
-    std::puts("PASS: PHASE30 R15..R19 UMA coherency, dom=2 subPageHashes, direct-bindless revival, backward MEM_MAPPED walk, and UAV-SRV split suffix GPU readback verified");
+    // Part J (R20 #341/#344): Command-list retention release regression oracle.
+    //   J3) Closed list holding transferResources + computeRecording.retainedObjects_
+    //       (even with zero dynamicTableLeases) MUST release both on allocator Reset()
+    //       via SwapAndReleaseClosedListLeases BEFORE list->Reset().
+    //   J1) Compute-only list (dirty=kDirtyCompute, no kDirtyTransfers) MUST release
+    //       transferResources on list->Reset().
+    //   J2) Pure-graphics list (dirty=kDirtyGraphicsRec|kDirtyDrawOrIndirect, no kDirtyCompute,
+    //       null ActiveTitlePso/ActiveTitleRoot) MUST release computeRecording.retainedObjects_
+    //       on list->Reset().
+    {
+        using namespace pc_compat::d3d12_internal;
+        using namespace pc_compat::d3d12_internal::cmdlist_core_detail;
+        ComPtr<ID3D12Resource> resA, resB, resC1, resC2;
+        ComPtr<ID3D12CommandAllocator> nativeAllocJ, wrappedAllocJ;
+        ComPtr<ID3D12GraphicsCommandList> nativeListJ;
+        if (!makeBuf(256ull, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, resA) ||
+            !makeBuf(256ull, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, resB) ||
+            !makeBuf(256ull, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, resC1) ||
+            !makeBuf(256ull, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, resC2) ||
+            FAILED(device->CreateCommandAllocator(
+                D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(nativeAllocJ.GetAddressOf()))) ||
+            FAILED(pc_compat::ScarlettCommandAllocator::Wrap(
+                nativeAllocJ.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT,
+                IID_PPV_ARGS(wrappedAllocJ.GetAddressOf()))) ||
+            FAILED(device->CreateCommandList(
+                0u, D3D12_COMMAND_LIST_TYPE_DIRECT, nativeAllocJ.Get(), nullptr,
+                IID_PPV_ARGS(nativeListJ.GetAddressOf())))) {
+            return 2;
+        }
+        std::unique_ptr<ScarlettCommandList, decltype(&ScarlettCommandList::Release)> scListJ(
+            new (std::nothrow) ScarlettCommandList(
+                std::move(nativeListJ), wrappedAllocJ.Get(), false, nullptr),
+            &ScarlettCommandList::Release);
+        if (!scListJ ||
+            !scListJ->stream.Initialize(GetScarlettCommandListVTable(true, true, false), 64u)) {
+            return 2;
+        }
+        auto* const listVtbl = reinterpret_cast<ID3D12GraphicsCommandList*>(scListJ.get());
+
+        // J3: Allocator reset reclaims transferResources + computeRecording.retainedObjects_ on closed list.
+        scListJ->transferResources.push_back(resC1);
+        if (!scListJ->computeRecording.RetainExternalObject(resC2.Get())) {
+            return 2;
+        }
+        if (pc_compat::pool_core::IsComExclusivelyOwned(resC1.Get()) ||
+            pc_compat::pool_core::IsComExclusivelyOwned(resC2.Get())) {
+            std::puts("FAIL: PHASE30 Part J3 resources were not retained before Close");
+            return 1;
+        }
+        if (FAILED(ScarlettCommandList::Close(scListJ.get())) ||
+            FAILED(wrappedAllocJ->Reset())) {
+            std::puts("FAIL: PHASE30 Part J3 Close or wrapped allocator Reset failed");
+            return 1;
+        }
+        if (!scListJ->transferResources.empty() ||
+            scListJ->computeRecording.HasRetainedObjects() ||
+            !pc_compat::pool_core::IsComExclusivelyOwned(resC1.Get()) ||
+            !pc_compat::pool_core::IsComExclusivelyOwned(resC2.Get())) {
+            std::printf("FAIL: PHASE30 Part J3 allocator Reset did not release closed-list retained objects "
+                "(transfers=%zu hasComp=%u exclC1=%u exclC2=%u)\n",
+                scListJ->transferResources.size(),
+                scListJ->computeRecording.HasRetainedObjects() ? 1u : 0u,
+                pc_compat::pool_core::IsComExclusivelyOwned(resC1.Get()) ? 1u : 0u,
+                pc_compat::pool_core::IsComExclusivelyOwned(resC2.Get()) ? 1u : 0u);
+            return 1;
+        }
+
+        // J1: Compute-only dirty mask (kDirtyCompute without kDirtyTransfers) clears transferResources on Reset().
+        if (FAILED(listVtbl->Reset(nativeAllocJ.Get(), nullptr))) {
+            std::puts("FAIL: PHASE30 Part J1 initial Reset failed");
+            return 1;
+        }
+        MarkListDirty(scListJ.get(), kDirtyCompute);
+        scListJ->transferResources.push_back(resA);
+        if (pc_compat::pool_core::IsComExclusivelyOwned(resA.Get())) {
+            std::puts("FAIL: PHASE30 Part J1 resA was not retained");
+            return 1;
+        }
+        if (FAILED(ScarlettCommandList::Close(scListJ.get())) ||
+            FAILED(listVtbl->Reset(nativeAllocJ.Get(), nullptr))) {
+            std::puts("FAIL: PHASE30 Part J1 Close/Reset failed");
+            return 1;
+        }
+        if (!scListJ->transferResources.empty() ||
+            !pc_compat::pool_core::IsComExclusivelyOwned(resA.Get())) {
+            std::printf("FAIL: PHASE30 Part J1 compute-only Reset leaked transferResources "
+                "(transfers=%zu exclA=%u)\n",
+                scListJ->transferResources.size(),
+                pc_compat::pool_core::IsComExclusivelyOwned(resA.Get()) ? 1u : 0u);
+            return 1;
+        }
+
+        // J2: Pure-graphics dirty mask (no kDirtyCompute, null ActiveTitlePso/ActiveTitleRoot)
+        // clears computeRecording.retainedObjects_ on Reset().
+        MarkListDirty(scListJ.get(), kDirtyGraphicsRec | kDirtyDrawOrIndirect);
+        if (!scListJ->computeRecording.RetainExternalObject(resB.Get())) {
+            return 2;
+        }
+        if (pc_compat::pool_core::IsComExclusivelyOwned(resB.Get()) ||
+            scListJ->computeRecording.ActiveTitlePso() != nullptr ||
+            scListJ->computeRecording.ActiveTitleRoot() != nullptr) {
+            std::puts("FAIL: PHASE30 Part J2 preconditions failed");
+            return 1;
+        }
+        if (FAILED(ScarlettCommandList::Close(scListJ.get())) ||
+            FAILED(listVtbl->Reset(nativeAllocJ.Get(), nullptr))) {
+            std::puts("FAIL: PHASE30 Part J2 Close/Reset failed");
+            return 1;
+        }
+        if (scListJ->computeRecording.HasRetainedObjects() ||
+            !pc_compat::pool_core::IsComExclusivelyOwned(resB.Get())) {
+            std::printf("FAIL: PHASE30 Part J2 pure-graphics Reset leaked computeRecording.retainedObjects_ "
+                "(hasComp=%u exclB=%u)\n",
+                scListJ->computeRecording.HasRetainedObjects() ? 1u : 0u,
+                pc_compat::pool_core::IsComExclusivelyOwned(resB.Get()) ? 1u : 0u);
+            return 1;
+        }
+        (void)ScarlettCommandList::Close(scListJ.get());
+    }
+
+    std::puts("PASS: PHASE30 R15..R20 UMA coherency, dom=2 subPageHashes, direct-bindless revival, backward MEM_MAPPED walk, UAV-SRV split suffix GPU readback, and cmdlist Reset/allocator retention release verified");
     return 0;
 }
 

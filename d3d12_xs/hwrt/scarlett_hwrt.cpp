@@ -298,6 +298,10 @@ void RemapInstancesMain(uint3 tid : SV_DispatchThreadID)
     uint4 d2 = g_src.Load4(srcOff + 32u);
     uint4 d3 = g_src.Load4(srcOff + 48u);
 
+    // D3D12_RAYTRACING_INSTANCE_DESC dword 13 packs InstanceContributionToHitGroupIndex (23:0)
+    // and InstanceFlags (31:24); strip Xbox-only upper flag bits (e.g. 0xC0) beyond bits 0..3.
+    d3.y &= 0x0FFFFFFFu;
+
     uint cLo = d3.z;
     uint cHi = d3.w;
     uint hLo = 0u;
@@ -501,6 +505,7 @@ bool DecodeMeshletIndexBufferCpu(
     uint64_t ibVa,
     uint32_t indexCount,
     uint32_t vertexCount,
+    uint64_t rawVertexStride,
     std::vector<uint8_t>& stage,
     uint64_t& outStageOffset,
     uint32_t& outIndexCount)
@@ -509,6 +514,7 @@ bool DecodeMeshletIndexBufferCpu(
     outIndexCount = 0u;
     const uint64_t base = ibVa & ~3ull;
     const uint32_t reqTris = indexCount / 3u;
+    const bool swapWinding = (rawVertexStride & 0x8000ull) != 0ull;
     if (base < 0x10000ull || reqTris == 0u || vertexCount == 0u) {
         return false;
     }
@@ -539,28 +545,52 @@ bool DecodeMeshletIndexBufferCpu(
         return false;
     }
 
+    // Compute exact maximum referenced vertex-index entry from packedTris instead of
+    // blind baseVi + 128u overshoot that could cross an unmapped page boundary.
     uint32_t maxViIdx = 0u;
-    for (uint32_t m = 0u; m < numMeshlets; ++m) {
-        const uint32_t m0 = meshletHdrs[static_cast<size_t>(m) * 4u + 0u];
-        const uint32_t m1 = meshletHdrs[static_cast<size_t>(m) * 4u + 1u];
+    for (uint32_t t = 0u; t < tris; ++t) {
+        const uint32_t packed = packedTris[t];
+        const uint32_t mId = (packed >> 21u) & 0x7FFu;
+        if (mId >= numMeshlets) {
+            continue;
+        }
+        const uint32_t i0 = packed & 0x7Fu;
+        const uint32_t i1 = (packed >> 7u) & 0x7Fu;
+        const uint32_t i2 = (packed >> 14u) & 0x7Fu;
+        const uint32_t m0 = meshletHdrs[static_cast<size_t>(mId) * 4u + 0u];
+        const uint32_t m1 = meshletHdrs[static_cast<size_t>(mId) * 4u + 1u];
         const uint32_t baseVi = ((m0 << 2u) & 0x10000u) | (m1 & 0xFFFFu);
-        if (baseVi + 128u > maxViIdx) {
-            maxViIdx = baseVi + 128u;
+        const uint32_t endIdx = baseVi + (std::max)(i0, (std::max)(i1, i2)) + 1u;
+        if (endIdx > maxViIdx) {
+            maxViIdx = endIdx;
         }
     }
     if (maxViIdx == 0u || maxViIdx > 0x20100u) {
         return false;
     }
 
-    // Copy the vertex-index array conservatively (trimming if tail approaches unmapped page).
+    // Copy the vertex-index array; if tail hits an unmapped page, trim at the exact
+    // 4 KiB page boundary instead of halving viCount and truncating valid geometry.
     std::vector<uint16_t> viTable(maxViIdx, 0u);
-    size_t viCount = maxViIdx;
-    while (viCount > 0u) {
-        if (pc_compat::uma_upload::FastSafeCopyUmaBytesZeroExcept(
-                base + vertexIndicesOff, viTable.data(), viCount * sizeof(uint16_t))) {
-            break;
+    size_t viCount = 0u;
+    const size_t totalViBytes = static_cast<size_t>(maxViIdx) * sizeof(uint16_t);
+    if (pc_compat::uma_upload::FastSafeCopyUmaBytesZeroExcept(
+            base + vertexIndicesOff, viTable.data(), totalViBytes)) {
+        viCount = maxViIdx;
+    } else {
+        uint8_t* const dstBytes = reinterpret_cast<uint8_t*>(viTable.data());
+        size_t copiedBytes = 0u;
+        while (copiedBytes < totalViBytes) {
+            const uint64_t curVa = base + vertexIndicesOff + copiedBytes;
+            const size_t toPageEnd = 4096u - static_cast<size_t>(curVa & 4095ull);
+            const size_t step = (std::min)(toPageEnd, totalViBytes - copiedBytes);
+            if (!pc_compat::uma_upload::FastSafeCopyUmaBytesZeroExcept(
+                    curVa, dstBytes + copiedBytes, step)) {
+                break;
+            }
+            copiedBytes += step;
         }
-        viCount /= 2u;
+        viCount = copiedBytes / sizeof(uint16_t);
     }
     if (viCount == 0u) {
         return false;
@@ -573,12 +603,16 @@ bool DecodeMeshletIndexBufferCpu(
 
     for (uint32_t t = 0u; t < tris; ++t) {
         const uint32_t packed = packedTris[t];
-        const uint32_t i0 = packed & 0x7Fu;
+        uint32_t i0 = packed & 0x7Fu;
         const uint32_t i1 = (packed >> 7u) & 0x7Fu;
-        const uint32_t i2 = (packed >> 14u) & 0x7Fu;
+        uint32_t i2 = (packed >> 14u) & 0x7Fu;
         const uint32_t mId = (packed >> 21u) & 0x7FFu;
         if (mId >= numMeshlets) {
             continue;
+        }
+        // Console vertexStride bit 15 swaps corners 0 and 2 of packed meshlet triangles.
+        if (swapWinding) {
+            std::swap(i0, i2);
         }
         const uint32_t m0 = meshletHdrs[static_cast<size_t>(mId) * 4u + 0u];
         const uint32_t m1 = meshletHdrs[static_cast<size_t>(mId) * 4u + 1u];
@@ -2074,7 +2108,7 @@ private:
         };
         if (!compileShader("hwrt_clamp_ib", kSanitizeHlsl, sizeof(kSanitizeHlsl) - 1u, "ClampIbMain", clampIbBytes) ||
             !compileShader("hwrt_sanitize_vb_v2", kSanitizeHlsl, sizeof(kSanitizeHlsl) - 1u, "SanitizeVbMain", sanitizeVbBytes) ||
-            !compileShader("hwrt_remap_instances_v2", kRemapInstancesHlsl, sizeof(kRemapInstancesHlsl) - 1u, "RemapInstancesMain", remapBytes)) {
+            !compileShader("hwrt_remap_instances_v3", kRemapInstancesHlsl, sizeof(kRemapInstancesHlsl) - 1u, "RemapInstancesMain", remapBytes)) {
             return false;
         }
 
@@ -2771,7 +2805,8 @@ private:
                         uint64_t stageOff = 0ull;
                         uint32_t decodedCount = 0u;
                         if (!DecodeMeshletIndexBufferCpu(
-                                g.indexBuffer, g.indexCount, g.vertexCount, cpuStage, stageOff, decodedCount)) {
+                                g.indexBuffer, g.indexCount, g.vertexCount, g.vertexStride,
+                                cpuStage, stageOff, decodedCount)) {
                             skipGeometry();
                             continue;
                         }
@@ -3553,6 +3588,202 @@ uint64_t TrimHwRtIdleStaging(uint64_t targetBytes) noexcept
 void ReleaseHwRtResourcesForDevice(ID3D12Device* device) noexcept
 {
     ScarlettHwRtManager::Instance().ReleaseDevice(device);
+}
+
+bool DecodeMeshletIndexBufferForTest(
+    uint64_t ibVa,
+    uint32_t indexCount,
+    uint32_t vertexCount,
+    uint64_t rawVertexStride,
+    uint16_t* outIndices,
+    uint32_t maxIndices,
+    uint32_t& outIndexCount) noexcept
+{
+    outIndexCount = 0u;
+    if (!outIndices) return false;
+    try {
+        std::vector<uint8_t> stage;
+        uint64_t stageOff = 0ull;
+        uint32_t decodedCount = 0u;
+        if (!DecodeMeshletIndexBufferCpu(
+                ibVa, indexCount, vertexCount, rawVertexStride, stage, stageOff, decodedCount)) {
+            return false;
+        }
+        if (decodedCount > maxIndices ||
+            stageOff + static_cast<uint64_t>(decodedCount) * sizeof(uint16_t) > stage.size()) {
+            return false;
+        }
+        std::memcpy(outIndices, stage.data() + stageOff, static_cast<size_t>(decodedCount) * sizeof(uint16_t));
+        outIndexCount = decodedCount;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool VerifyRemapInstancesShaderGpuForTest(ID3D12Device* device) noexcept
+{
+    if (!device) return false;
+    try {
+        const auto& serializer = translated_detail::GetSystemD3D12Serialize();
+        if (FAILED(serializer.status) || !serializer.serializeV1) {
+            return false;
+        }
+        constexpr UINT kFlags = D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_WARNINGS_ARE_ERRORS;
+        std::vector<uint8_t> remapBytes;
+        std::string errText;
+        if (!translated_detail::CompileOrLoadCachedDxbc(
+                "hwrt_remap_instances_v3", kRemapInstancesHlsl, sizeof(kRemapInstancesHlsl) - 1u,
+                "RemapInstancesMain", "cs_5_1", kFlags, nullptr, remapBytes, &errText) ||
+            remapBytes.empty()) {
+            return false;
+        }
+        D3D12_ROOT_PARAMETER remapParams[4]{};
+        remapParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        remapParams[0].Constants = {0u, 0u, 4u};
+        remapParams[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        remapParams[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+        remapParams[1].Descriptor = {0u, 0u};
+        remapParams[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        remapParams[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+        remapParams[2].Descriptor = {1u, 0u};
+        remapParams[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        remapParams[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+        remapParams[3].Descriptor = {0u, 0u};
+        remapParams[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+        D3D12_ROOT_SIGNATURE_DESC remapDesc{4u, remapParams, 0u, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        ComPtr<ID3DBlob> remapBlob;
+        if (FAILED(serializer.serializeV1(&remapDesc, D3D_ROOT_SIGNATURE_VERSION_1, remapBlob.GetAddressOf(), nullptr)) ||
+            !remapBlob) {
+            return false;
+        }
+        ComPtr<ID3D12RootSignature> rootSig;
+        if (FAILED(device->CreateRootSignature(
+                0u, remapBlob->GetBufferPointer(), remapBlob->GetBufferSize(),
+                IID_PPV_ARGS(rootSig.GetAddressOf())))) {
+            return false;
+        }
+        D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc{};
+        psoDesc.pRootSignature = rootSig.Get();
+        psoDesc.CS = {remapBytes.data(), remapBytes.size()};
+        ComPtr<ID3D12PipelineState> pso;
+        if (FAILED(device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(pso.GetAddressOf())))) {
+            return false;
+        }
+
+        const auto makeBuf = [&](D3D12_HEAP_TYPE heapType, UINT64 bytes, D3D12_RESOURCE_FLAGS flags,
+                                 D3D12_RESOURCE_STATES state, ComPtr<ID3D12Resource>& outBuf) -> bool {
+            const D3D12_HEAP_PROPERTIES hp{heapType, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+            const D3D12_RESOURCE_DESC rd{D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, bytes, 1u, 1u, 1u,
+                                         DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, flags};
+            return SUCCEEDED(device->CreateCommittedResource(
+                &hp, D3D12_HEAP_FLAG_NONE, &rd, state, nullptr, IID_PPV_ARGS(outBuf.GetAddressOf())));
+        };
+
+        constexpr uint32_t kNumInstances = 2u;
+        constexpr uint32_t kTableCap = 64u;
+        constexpr uint32_t kTableMask = kTableCap - 1u;
+        constexpr uint64_t kConsoleBlasVa = 0x0000000123456000ull;
+        constexpr uint64_t kHostBlasVa = 0x00000007ABCD0000ull;
+        constexpr uint64_t kMissingBlasVa = 0x0000000999999000ull;
+
+        ComPtr<ID3D12Resource> srcBuf, tableBuf, dstBuf, rbBuf;
+        if (!makeBuf(D3D12_HEAP_TYPE_UPLOAD, 128ull, D3D12_RESOURCE_FLAG_NONE,
+                     D3D12_RESOURCE_STATE_GENERIC_READ, srcBuf) ||
+            !makeBuf(D3D12_HEAP_TYPE_UPLOAD, static_cast<UINT64>(kTableCap) * 16ull, D3D12_RESOURCE_FLAG_NONE,
+                     D3D12_RESOURCE_STATE_GENERIC_READ, tableBuf) ||
+            !makeBuf(D3D12_HEAP_TYPE_DEFAULT, 128ull, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, dstBuf) ||
+            !makeBuf(D3D12_HEAP_TYPE_READBACK, 128ull, D3D12_RESOURCE_FLAG_NONE,
+                     D3D12_RESOURCE_STATE_COPY_DEST, rbBuf)) {
+            return false;
+        }
+
+        // Populate 2 console instance descriptors with Xbox-only upper flag bits (0xC0 / 0xF0) in d3.y.
+        uint32_t srcWords[32]{};
+        srcWords[12] = 0xFF000001u;
+        srcWords[13] = 0xC5123456u; // Xbox 0xC0 + valid D3D12 flags 0x05 + hit-group contrib 0x123456
+        srcWords[14] = static_cast<uint32_t>(kConsoleBlasVa & 0xFFFFFFFFull);
+        srcWords[15] = static_cast<uint32_t>(kConsoleBlasVa >> 32u);
+        srcWords[28] = 0xFF000002u;
+        srcWords[29] = 0xF3ABCDEFu; // Upper 0xF0 + valid D3D12 flags 0x03 + hit-group contrib 0xABCDEF
+        srcWords[30] = static_cast<uint32_t>(kMissingBlasVa & 0xFFFFFFFFull);
+        srcWords[31] = static_cast<uint32_t>(kMissingBlasVa >> 32u);
+        void* mapped = nullptr;
+        const D3D12_RANGE noRead{0u, 0u};
+        if (FAILED(srcBuf->Map(0u, &noRead, &mapped)) || !mapped) return false;
+        std::memcpy(mapped, srcWords, sizeof(srcWords));
+        srcBuf->Unmap(0u, nullptr);
+
+        std::vector<uint64_t> tableData(static_cast<size_t>(kTableCap) * 2u, 0ull);
+        const uint32_t slot = HashConsoleVaCpu(kConsoleBlasVa) & kTableMask;
+        tableData[static_cast<size_t>(slot) * 2u + 0u] = kConsoleBlasVa;
+        tableData[static_cast<size_t>(slot) * 2u + 1u] = kHostBlasVa;
+        mapped = nullptr;
+        if (FAILED(tableBuf->Map(0u, &noRead, &mapped)) || !mapped) return false;
+        std::memcpy(mapped, tableData.data(), tableData.size() * sizeof(uint64_t));
+        tableBuf->Unmap(0u, nullptr);
+
+        D3D12_COMMAND_QUEUE_DESC qd{};
+        qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        ComPtr<ID3D12CommandQueue> queue;
+        ComPtr<ID3D12CommandAllocator> alloc;
+        ComPtr<ID3D12GraphicsCommandList> cmdList;
+        ComPtr<ID3D12Fence> fence;
+        if (FAILED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(queue.GetAddressOf()))) ||
+            FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(alloc.GetAddressOf()))) ||
+            FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(cmdList.GetAddressOf()))) ||
+            FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf())))) {
+            return false;
+        }
+
+        const uint32_t params[4]{kNumInstances, kTableMask, 0u, 0u};
+        cmdList->SetPipelineState(pso.Get());
+        cmdList->SetComputeRootSignature(rootSig.Get());
+        cmdList->SetComputeRoot32BitConstants(0u, 4u, params, 0u);
+        cmdList->SetComputeRootShaderResourceView(1u, srcBuf->GetGPUVirtualAddress());
+        cmdList->SetComputeRootShaderResourceView(2u, tableBuf->GetGPUVirtualAddress());
+        cmdList->SetComputeRootUnorderedAccessView(3u, dstBuf->GetGPUVirtualAddress());
+        cmdList->Dispatch(1u, 1u, 1u);
+        const D3D12_RESOURCE_BARRIER toCopy = translated_detail::MakeTransitionBarrier(
+            dstBuf.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        cmdList->ResourceBarrier(1u, &toCopy);
+        cmdList->CopyResource(rbBuf.Get(), dstBuf.Get());
+        if (FAILED(cmdList->Close())) return false;
+
+        ID3D12CommandList* lists[1]{cmdList.Get()};
+        queue->ExecuteCommandLists(1u, lists);
+        if (FAILED(queue->Signal(fence.Get(), 1ull))) return false;
+        if (fence->GetCompletedValue() < 1ull) {
+            HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            if (!ev) return false;
+            const HRESULT evHr = fence->SetEventOnCompletion(1ull, ev);
+            if (SUCCEEDED(evHr)) {
+                WaitForSingleObject(ev, 5000u);
+            }
+            CloseHandle(ev);
+            if (FAILED(evHr) || fence->GetCompletedValue() < 1ull) return false;
+        }
+
+        uint32_t outWords[32]{};
+        mapped = nullptr;
+        const D3D12_RANGE fullRead{0u, sizeof(outWords)};
+        if (FAILED(rbBuf->Map(0u, &fullRead, &mapped)) || !mapped) return false;
+        std::memcpy(outWords, mapped, sizeof(outWords));
+        rbBuf->Unmap(0u, &noRead);
+
+        const uint64_t outBlas0 = static_cast<uint64_t>(outWords[14]) | (static_cast<uint64_t>(outWords[15]) << 32u);
+        const uint64_t outBlas1 = static_cast<uint64_t>(outWords[30]) | (static_cast<uint64_t>(outWords[31]) << 32u);
+        return outWords[12] == 0xFF000001u &&
+               outWords[13] == 0x05123456u &&
+               outBlas0 == kHostBlasVa &&
+               outWords[28] == 0x00000002u &&
+               outWords[29] == 0x03ABCDEFu &&
+               outBlas1 == 0ull;
+    } catch (...) {
+        return false;
+    }
 }
 
 } // namespace pc_compat::hwrt

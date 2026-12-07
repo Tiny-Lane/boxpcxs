@@ -701,13 +701,14 @@ public:
     static constexpr size_t kPromotedPageShardCount = 64u;
     static constexpr size_t kMaxPromotedPagesPerShard = 512u;
     static constexpr size_t kMaxRecycledDynamicSlabs = 1u;
-    static constexpr size_t kMaxRecycledStaticSlabs = 2u;
+    static constexpr size_t kMaxRecycledStaticSlabs = 1u;
     static constexpr size_t kMaxDetachedStaticSlabs = 4u;
     static constexpr ULONGLONG kMinStaticRotateAgeMs = 2000ull;
     static constexpr ULONGLONG kStaticTouchUpdateIntervalMs = 250ull;
     static constexpr uint32_t kDetachedPresentGraceCycles = 2u;
     static constexpr ULONGLONG kDetachedInitialGraceMs = 150ull;
     static constexpr ULONGLONG kDetachedReevictIntervalMs = 500ull;
+    static constexpr ULONGLONG kDetachedSlowReevictIntervalMs = 4000ull;
     static constexpr uint32_t kMaxDetachedReevicts = 3u;
     static constexpr size_t kMaxGraceDetachedSlabs = 2u;
     static constexpr size_t kEmergencyDetachedCap = 4u;
@@ -1962,7 +1963,8 @@ private:
                 headroom.localPressurePercent < maxLocalPct &&
                 headroom.availableLocalUploadHeadroomBytes >= kSlabBytes + minLocalReserve) {
                 const UINT64 liveStaticGeoBar = budget->LiveStaticGeoGpuUploadBytes();
-                const UINT64 cappedGrace = (std::min)(retiringBarGraceBytes, 3ull * kSlabBytes);
+                const UINT64 cappedGrace = (std::min)(
+                    retiringBarGraceBytes, static_cast<UINT64>(kMaxDetachedStaticSlabs) * kSlabBytes);
                 const UINT64 effectiveBarLive =
                     (liveStaticGeoBar > cappedGrace) ? (liveStaticGeoBar - cappedGrace) : 0ull;
                 const bool allowBarRelief =
@@ -2485,10 +2487,12 @@ public:
                     for (auto& d : detachedSlabs_) {
                         if (!d.resource) continue;
                         if (d.evictedFromMirror) {
-                            if (maxEmergencyBatch == 0u && d.evictCount < kMaxDetachedReevicts) {
+                            if (maxEmergencyBatch == 0u) {
                                 const ULONGLONG intervalMs = (d.evictCount <= 1u)
                                     ? kDetachedReevictIntervalMs
-                                    : (kDetachedReevictIntervalMs * 4ull);
+                                    : ((d.evictCount < kMaxDetachedReevicts)
+                                           ? (kDetachedReevictIntervalMs * 4ull)
+                                           : kDetachedSlowReevictIntervalMs);
                                 if (nowTickMs >= d.lastEvictTickMs &&
                                     (nowTickMs - d.lastEvictTickMs) >= intervalMs) {
                                     if (!queueEvict(d)) break;
@@ -3042,9 +3046,9 @@ private:
             // recycle freed BAR/L0 static slabs so late-scene geometry stays in the 640 MiB
             // static pool instead of thrashing inside the 64 MiB dynamic ring.
             if (needColdRotate) {
-                // Keep retiring L0 grace <= 1 slab (8 MiB) so Non-Local never spikes past 1800 MiB;
-                // if an L0 slab is already retiring and no recycled L0 slab is ready, pick the
-                // coldest BAR victim instead of stalling on an L0 victim.
+                // Keep retiring L0 grace <= 1 slab (8 MiB) so Non-Local never spikes past 1800 MiB,
+                // and retiring BAR grace < kMaxDetachedStaticSlabs so a saturated BAR grace window
+                // routes to an L0 victim instead of deadlocking static rotation into dynamic spills.
                 const auto countRetiringStaticL0Locked = [&]() noexcept -> size_t {
                     size_t n = 0u;
                     for (const auto& d : detachedSlabs_) {
@@ -3052,10 +3056,26 @@ private:
                     }
                     return n;
                 };
+                const auto countRetiringStaticBarLocked = [&]() noexcept -> size_t {
+                    size_t n = 0u;
+                    for (const auto& d : detachedSlabs_) {
+                        if (d.resource && d.fromStaticTier && d.isGpuUpload) ++n;
+                    }
+                    return n;
+                };
                 const size_t retiringL0Count = countRetiringStaticL0Locked();
+                const size_t retiringBarCount = countRetiringStaticBarLocked();
                 const bool allowL0Victim = !recycledStaticL0Slabs_.empty() || (retiringL0Count == 0u);
-                const size_t victimIdx = findColdStaticVictimLocked(
-                    allowL0Victim ? VictimHeapFilter::Any : VictimHeapFilter::BarOnly);
+                const bool allowBarVictim =
+                    !recycledStaticBarSlabs_.empty() || (retiringBarCount < (kMaxDetachedStaticSlabs - 1u));
+                size_t victimIdx = kMaxStaticSlabs;
+                if (allowBarVictim && allowL0Victim) {
+                    victimIdx = findColdStaticVictimLocked(VictimHeapFilter::Any);
+                } else if (allowBarVictim) {
+                    victimIdx = findColdStaticVictimLocked(VictimHeapFilter::BarOnly);
+                } else if (allowL0Victim) {
+                    victimIdx = findColdStaticVictimLocked(VictimHeapFilter::L0Only);
+                }
                 if (victimIdx < kMaxStaticSlabs) {
                     const bool victimWasBar = staticSlabs_[victimIdx].isGpuUpload;
                     const uint64_t victimGen = staticSlabs_[victimIdx].generation.load(std::memory_order_acquire);
@@ -3087,7 +3107,8 @@ private:
                             return true;
                         }
                     } else if (CountDetachedStaticLocked() < kMaxDetachedStaticSlabs &&
-                               (victimWasBar || retiringL0Count == 0u)) {
+                               (victimWasBar ? (retiringBarCount < (kMaxDetachedStaticSlabs - 1u))
+                                             : (retiringL0Count == 0u))) {
                         const UINT64 retiringBarGrace =
                             RetiringStaticBarBytesLocked() + (victimWasBar ? kSlabBytes : 0ull);
                         lock.Unlock();

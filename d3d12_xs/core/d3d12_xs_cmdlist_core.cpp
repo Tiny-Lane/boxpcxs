@@ -809,6 +809,9 @@ void SwapAndReleaseClosedListLeases(
     std::vector<ComPtr<pc_compat::ScarlettDescriptorBridge::DynamicTableLease>> releasedLeases;
     std::vector<ComPtr<IUnknown>> releasedPrefixes;
     std::vector<ComPtr<IUnknown>> releasedClearLeases;
+    std::vector<ComPtr<ID3D12Resource>> releasedTransfers;
+    std::vector<ComPtr<ID3D12Resource>> releasedClearResources;
+    std::vector<ComPtr<IUnknown>> releasedComputeObjects;
     std::vector<pc_compat::scarlett_pipeline::MappedVertexUploadChunk> releasedVbChunks;
     {
         AcquireSRWLockExclusive(tokenLock);
@@ -818,6 +821,9 @@ void SwapAndReleaseClosedListLeases(
             releasedLeases.swap(self->dynamicTableLeases);
             self->dynamicTableLeasesGeneration = 0ull;
             releasedPrefixes.swap(self->recordingPrefixes);
+            releasedTransfers.swap(self->transferResources);
+            releasedClearResources.swap(self->clearResources);
+            self->computeRecording.DetachRetainedObjects(releasedComputeObjects);
             self->vertexBufferStaging.DetachRecycledChunks(releasedVbChunks);
             if (side) {
                 releasedClearLeases.swap(side->retainedClearLeases);
@@ -830,7 +836,9 @@ void SwapAndReleaseClosedListLeases(
     }
     const std::uint64_t reclaimedCount = static_cast<std::uint64_t>(
         releasedLeases.size() + releasedPrefixes.size() +
-        releasedClearLeases.size() + releasedVbChunks.size());
+        releasedClearLeases.size() + releasedTransfers.size() +
+        releasedClearResources.size() + releasedComputeObjects.size() +
+        releasedVbChunks.size());
     pc_compat::scarlett_pipeline::VertexBufferStagingPool::ReleaseDetachedChunks(releasedVbChunks);
     if (outReclaimedLeases) {
         *outReclaimedLeases = reclaimedCount;
@@ -1185,6 +1193,9 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
         const bool hasRetainedLeases =
             !self->dynamicTableLeases.empty() ||
             !self->recordingPrefixes.empty() ||
+            !self->transferResources.empty() ||
+            !self->clearResources.empty() ||
+            self->computeRecording.HasRetainedObjects() ||
             !self->vertexBufferStaging.recycledChunks.empty() ||
             (side && !side->retainedClearLeases.empty());
         if (hasRetainedLeases && self->allocator && (!side || !side->sealingValuePrefix)) {
@@ -1608,7 +1619,9 @@ HRESULT ResetCommandListWithInitialState(
     if ((dirty & kDirtyTimestamps) != 0u) {
         self->timestamps.Reset(recordingRetired);
     }
-    if ((dirty & kDirtyFrameWrites) != 0u) {
+    if ((dirty & kDirtyFrameWrites) != 0u ||
+        !self->frameMarkerUploads.empty() ||
+        !self->deferredCompletionWrites.empty()) {
         ClearVectorCapped(self->frameMarkerUploads, 8192u);
         ClearVectorCapped(self->deferredCompletionWrites, 8192u);
     }
@@ -1616,7 +1629,7 @@ HRESULT ResetCommandListWithInitialState(
         if (!recordingRetired) self->scratchArenaBlocks.clear();
         else for (auto& blk : self->scratchArenaBlocks) blk.cursor = 0;
     }
-    if ((dirty & kDirtyTransfers) != 0u) {
+    if ((dirty & kDirtyTransfers) != 0u || !self->transferResources.empty()) {
         ClearVectorCapped(self->transferResources, 32768u);
     }
     if ((dirty & kDirtyIa) != 0u) {
@@ -1648,10 +1661,11 @@ HRESULT ResetCommandListWithInitialState(
     } else if (!self->vertexBufferStaging.recycledChunks.empty()) {
         self->vertexBufferStaging.NoteUnusedReset(recordingRetired);
     }
-    if ((dirty & kDirtyDescHeaps) != 0u) {
+    if ((dirty & kDirtyDescHeaps) != 0u || !self->boundDescriptorHeaps.empty()) {
         ClearVectorCapped(self->boundDescriptorHeaps, 1024u);
     }
-    if ((dirty & (kDirtyClearRes | kDirtyClearAttach | kDirtyDrawOrIndirect)) != 0u) {
+    if ((dirty & (kDirtyClearRes | kDirtyClearAttach | kDirtyDrawOrIndirect)) != 0u ||
+        !self->clearResources.empty()) {
         ClearVectorCapped(self->clearResources, 4096u);
     }
     if ((dirty & kDirtyGraphicsRec) != 0u ||
@@ -1663,9 +1677,9 @@ HRESULT ResetCommandListWithInitialState(
         self->lastBoundTitleRoot = nullptr;
     }
     if ((dirty & kDirtyCompute) != 0u ||
-        ((dirty & kDirtyGraphicsRec) != 0u &&
-         (self->computeRecording.ActiveTitlePso() != nullptr ||
-          self->computeRecording.ActiveTitleRoot() != nullptr))) {
+        self->computeRecording.HasRetainedObjects() ||
+        self->computeRecording.ActiveTitlePso() != nullptr ||
+        self->computeRecording.ActiveTitleRoot() != nullptr) {
         self->computeRecording.Reset();
     }
     if ((dirty & kDirtyGraphicsRootC32) != 0u) {

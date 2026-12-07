@@ -26,7 +26,7 @@
 #include "../gpu_pass_profiler.h"
 
 namespace pc_compat::scarlett_compute {
-UINT64 SweepIdleUmaRootPoolsToBudget(bool trimActiveToBudget) noexcept;
+UINT64 SweepIdleUmaRootPoolsToBudget(bool trimActiveToBudget, UINT64 pressureTargetBytes = 0ull) noexcept;
 } // namespace pc_compat::scarlett_compute
 
 namespace pc_compat::d3d12_internal {
@@ -1406,11 +1406,18 @@ HRESULT PresentXImmediate(ScarlettCommandQueue* self, UINT count,
         }
         budget->RefreshMemoryInfo(false);
         const auto preSweepBudget = budget->SnapshotStats();
-        const bool trimUmaRootToBudget =
-            budget->IsL1UnderPressure() ||
-            (preSweepBudget.dxgiLocalBudgetBytes > 0ull &&
-             preSweepBudget.dxgiLocalUsageBytes >= (preSweepBudget.dxgiLocalBudgetBytes / 100ull) * 80ull);
-        if (pc_compat::scarlett_compute::SweepIdleUmaRootPoolsToBudget(trimUmaRootToBudget) >=
+        const UINT64 dxgiBudgetPctUnit = preSweepBudget.dxgiLocalBudgetBytes / 100ull;
+        const bool hardTrimUmaRoot =
+            (dxgiBudgetPctUnit > 0ull && preSweepBudget.dxgiLocalUsageBytes >= dxgiBudgetPctUnit * 86ull) ||
+            (dxgiBudgetPctUnit == 0ull && budget->IsL1UnderPressure());
+        const bool softTrimUmaRoot =
+            !hardTrimUmaRoot &&
+            dxgiBudgetPctUnit > 0ull &&
+            preSweepBudget.dxgiLocalUsageBytes >= dxgiBudgetPctUnit * 84ull;
+        constexpr UINT64 kUmaRootSoftPressureTargetBytes = 160ull * 1024ull * 1024ull;
+        if (pc_compat::scarlett_compute::SweepIdleUmaRootPoolsToBudget(
+                hardTrimUmaRoot || softTrimUmaRoot,
+                softTrimUmaRoot ? kUmaRootSoftPressureTargetBytes : 0ull) >=
             (4ull * 1024ull * 1024ull)) {
             budget->RefreshMemoryInfo(true);
         }
