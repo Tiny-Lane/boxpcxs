@@ -1194,6 +1194,66 @@ void TestLiveXMemMetadata(const wchar_t* dllPath) noexcept {
     // Keep the module loaded: mapped_identity caches exported function addresses.
 }
 
+void TestReadOnlyNonInPlaceL0Routing() noexcept {
+    ScarlettPlacementEnvironment rebarEnv{};
+    rebarEnv.architecture.uma = false;
+    rebarEnv.architecture.gpuUploadHeapSupported = true;
+    rebarEnv.gpuUploadPolicyEnabled = true;
+    rebarEnv.inPlacePolicyEnabled = true;
+    rebarEnv.inPlaceAddressSupported = true;
+
+    ScarlettPlacementEnvironment l0Env = rebarEnv;
+    l0Env.gpuUploadPolicyEnabled = false;
+
+    // Non-InPlace title-address buffers (including < 64 KiB PrivateCommitted and all
+    // MEM_MAPPED XMem sections) MUST stay Transitionable (DefaultL1, never UPLOAD or
+    // GPU_UPLOAD) so BuildComputeUavAliasPlan can always emit CopyBufferRegion into any
+    // VA-aliased or physically-aliased destination.
+    ScarlettResourcePlacementRequest smallRo{};
+    smallRo.dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    smallRo.byteSize = 16ull * 1024ull;
+    smallRo.hasTitleAddress = true;
+    smallRo.xmem.hasOriginalProtect = true;
+    smallRo.xmem.originalProtect = PAGE_READWRITE | kPageGraphicsReadOnly;
+
+    constexpr ScarlettPhysicalMappingCategory kTitleCategories[] = {
+        ScarlettPhysicalMappingCategory::PrivateCommitted,
+        ScarlettPhysicalMappingCategory::StaticGraphicsSection,
+        ScarlettPhysicalMappingCategory::DynamicPhysicalPool,
+        ScarlettPhysicalMappingCategory::AliasedPhysicalSection,
+    };
+    for (const auto cat : kTitleCategories) {
+        ScarlettResourcePlacementRequest titleRo = smallRo;
+        titleRo.xmem.mappingCategory = cat;
+        titleRo.xmem.hasXMemFlags = true;
+        titleRo.xmem.xmemFlags = kXMemFlagCpu | kXMemFlagMappable;
+        const auto rebarDec = DecideScarlettResourcePlacement(titleRo, rebarEnv);
+        CHECK(rebarDec.strategy == ScarlettBackingStrategy::DefaultL1);
+        CHECK(rebarDec.placement.primary &&
+              rebarDec.placement.primary->Type == D3D12_HEAP_TYPE_DEFAULT);
+        CHECK(!rebarDec.allowSyntheticUavFlag);
+        const auto l0Dec = DecideScarlettResourcePlacement(titleRo, l0Env);
+        CHECK(l0Dec.strategy == ScarlettBackingStrategy::DefaultL1);
+        CHECK(l0Dec.placement.primary &&
+              l0Dec.placement.primary->Type == D3D12_HEAP_TYPE_DEFAULT);
+        CHECK(!l0Dec.allowSyntheticUavFlag);
+    }
+
+    // Non-title-address upload-path buffers still route cleanly to GPU_UPLOAD BAR / SystemUploadHeap.
+    ScarlettResourcePlacementRequest uploadOnly{};
+    uploadOnly.dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    uploadOnly.byteSize = 16ull * 1024ull;
+    uploadOnly.uploadPathOnly = true;
+    const auto barUp = DecideScarlettResourcePlacement(uploadOnly, rebarEnv);
+    CHECK(barUp.strategy == ScarlettBackingStrategy::DiscreteGpuUploadBar);
+    CHECK(barUp.placement.primary &&
+          barUp.placement.primary->Type == D3D12_HEAP_TYPE_GPU_UPLOAD);
+    const auto sysUp = DecideScarlettResourcePlacement(uploadOnly, l0Env);
+    CHECK(sysUp.strategy == ScarlettBackingStrategy::SystemUploadHeap);
+    CHECK(sysUp.placement.primary &&
+          sysUp.placement.primary->Type == D3D12_HEAP_TYPE_UPLOAD);
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -1205,6 +1265,7 @@ int wmain(int argc, wchar_t** argv) {
     TestResourceCreationCapabilityFallback();
     TestPlacedResourcePolicyDelta();
     TestInPlaceImportedBytes();
+    TestReadOnlyNonInPlaceL0Routing();
     if (argc > 1) TestLiveXMemMetadata(argv[1]);
     else std::puts("SKIP: live XMem metadata (pass xmem.dll path)");
 

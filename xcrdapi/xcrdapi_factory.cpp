@@ -169,7 +169,7 @@ namespace {
 UINT64 ResolveStagingConcurrencyFloorBytes() noexcept {
     static const UINT64 s_floor = []() noexcept -> UINT64 {
         constexpr UINT64 kMiB = 1024ULL * 1024ULL;
-        constexpr UINT64 kDefaultMb = 256ULL;
+        constexpr UINT64 kDefaultMb = 32ULL;
         char buf[32]{};
         const DWORD len = GetEnvironmentVariableA(
             "PC_COMPAT_XCRDAPI_STAGING_MB", buf, static_cast<DWORD>(sizeof(buf)));
@@ -182,7 +182,7 @@ UINT64 ResolveStagingConcurrencyFloorBytes() noexcept {
             if (parsed == 0UL) {
                 return 0ULL;
             }
-            return static_cast<UINT64>((std::clamp<unsigned long>)(parsed, 32UL, 1024UL)) * kMiB;
+            return static_cast<UINT64>((std::clamp<unsigned long>)(parsed, 8UL, 128UL)) * kMiB;
         }
         return kDefaultMb * kMiB;
     }();
@@ -190,10 +190,9 @@ UINT64 ResolveStagingConcurrencyFloorBytes() noexcept {
 }
 
 UINT64 ComputeEffectiveConcurrentLimit(UINT64 singleRequestLimit) noexcept {
-    constexpr UINT64 kExpandThreshold = 16ULL * 1024ULL * 1024ULL;
     const UINT64 floorBytes = ResolveStagingConcurrencyFloorBytes();
-    if (floorBytes > 0ULL && singleRequestLimit >= kExpandThreshold) {
-        return (std::max)(singleRequestLimit, floorBytes);
+    if (floorBytes > 0ULL) {
+        return (std::min)(singleRequestLimit, floorBytes);
     }
     return singleRequestLimit;
 }
@@ -216,10 +215,12 @@ bool StagingBudget::Acquire(UINT64 bytes) noexcept {
     m_available.wait(lock, [&]() {
         return ticket == m_servingTicket &&
                (bytes > m_singleRequestLimit ||
+                (m_used == 0u && bytes <= m_singleRequestLimit) ||
                 (m_used <= m_concurrentLimit && bytes <= m_concurrentLimit - m_used));
     });
     ++m_servingTicket;
-    const bool fits = bytes <= m_singleRequestLimit && bytes <= m_concurrentLimit;
+    const bool fits = bytes <= m_singleRequestLimit &&
+        (m_used == 0u || (m_used <= m_concurrentLimit && bytes <= m_concurrentLimit - m_used));
     if (fits) {
         m_used += bytes;
         m_peak = (std::max)(m_peak, m_used);
@@ -258,12 +259,12 @@ HRESULT STDMETHODCALLTYPE StorageFactory::QueryInterface(REFIID riid, _COM_Outpt
         AddRef();
         return S_OK;
     }
-    if (IsEqualIID(riid, __uuidof(IDStorageFactoryX)) || IsEqualIID(riid, kLegacyPcStorageFactoryXIid)) {
+    if (IsEqualIID(riid, __uuidof(IDStorageFactoryX))) {
         *ppv = static_cast<IDStorageFactoryX*>(this);
         AddRef();
         return S_OK;
     }
-    if (IsEqualIID(riid, __uuidof(IDStorageFactoryX1)) || IsEqualIID(riid, kLegacyPcStorageFactoryX1Iid)) {
+    if (IsEqualIID(riid, __uuidof(IDStorageFactoryX1))) {
         *ppv = static_cast<IDStorageFactoryX1*>(this);
         AddRef();
         return S_OK;

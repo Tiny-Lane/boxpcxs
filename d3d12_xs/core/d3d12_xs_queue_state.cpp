@@ -111,6 +111,59 @@ LifecycleRegistry& GetLifecycleRegistry() noexcept
     return *registry;
 }
 
+// Per-session frame watermark for ActivePassSharedState so same-frame largest-extent
+// selection prevents half-res/auxiliary passes from clobbering native 720p (1280x720)
+// or FSR-scaled (853x480) targets without permanently pinning a prior frame's size.
+struct ActivePassFrameWatermarks {
+    uint64_t hdrFrame = UINT64_MAX;
+    uint64_t gbufferFrame = UINT64_MAX;
+};
+
+struct ActivePassWatermarkRegistry {
+    std::mutex lock;
+    std::unordered_map<const ActivePassSharedState*, ActivePassFrameWatermarks> entries;
+
+    ActivePassFrameWatermarks Get(const ActivePassSharedState* owner) noexcept
+    {
+        std::lock_guard<std::mutex> guard(lock);
+        const auto it = entries.find(owner);
+        return (it != entries.end()) ? it->second : ActivePassFrameWatermarks{};
+    }
+
+    void SetHdrFrame(const ActivePassSharedState* owner, uint64_t frame) noexcept
+    {
+        std::lock_guard<std::mutex> guard(lock);
+        try {
+            entries[owner].hdrFrame = frame;
+        } catch (...) {
+        }
+    }
+
+    void SetGBufferFrame(const ActivePassSharedState* owner, uint64_t frame) noexcept
+    {
+        std::lock_guard<std::mutex> guard(lock);
+        try {
+            entries[owner].gbufferFrame = frame;
+        } catch (...) {
+        }
+    }
+
+    void Erase(const ActivePassSharedState* owner) noexcept
+    {
+        std::lock_guard<std::mutex> guard(lock);
+        entries.erase(owner);
+    }
+};
+
+ActivePassWatermarkRegistry& GetActivePassWatermarks() noexcept
+{
+    static auto* registry = new ActivePassWatermarkRegistry();
+    return *registry;
+}
+
+constexpr UINT64 kMinCaptureSceneWidth = 640u;
+constexpr UINT kMinCaptureSceneHeight = 360u;
+
 } // namespace
 
 std::shared_ptr<pc_compat::ScarlettVramBudget> LookupVramBudgetForSharedState(
@@ -146,6 +199,7 @@ ResourceLifecycleState::~ResourceLifecycleState() noexcept
 
 ActivePassSharedState::~ActivePassSharedState() noexcept
 {
+    GetActivePassWatermarks().Erase(this);
     PurgeNativeCommandListPoolForSession(this);
 }
 
@@ -174,12 +228,24 @@ void ActivePassSharedState::RecordHdrSceneTarget(ID3D12Resource* resource, DXGI_
         return;
     }
     const auto desc = resource->GetDesc();
-    std::lock_guard<std::mutex> lock(mutex);
-    if (lastHdrSceneRt && desc.Width < 1920u && lastHdrSceneRt->GetDesc().Width >= 1920u) {
+    if (desc.Width < kMinCaptureSceneWidth || desc.Height < kMinCaptureSceneHeight) {
         return;
+    }
+    const uint64_t curFrame = frameIndex.load(std::memory_order_relaxed);
+    const uint64_t area = static_cast<uint64_t>(desc.Width) * static_cast<uint64_t>(desc.Height);
+    std::lock_guard<std::mutex> lock(mutex);
+    const auto wm = GetActivePassWatermarks().Get(this);
+    if (lastHdrSceneRt && wm.hdrFrame == curFrame) {
+        const auto lastDesc = lastHdrSceneRt->GetDesc();
+        const uint64_t lastArea =
+            static_cast<uint64_t>(lastDesc.Width) * static_cast<uint64_t>(lastDesc.Height);
+        if (area < lastArea) {
+            return;
+        }
     }
     lastHdrSceneRt = resource;
     lastHdrSceneFormat = format;
+    GetActivePassWatermarks().SetHdrFrame(this, curFrame);
 }
 
 ComPtr<ID3D12Resource> ActivePassSharedState::SnapshotHdrSceneTarget(DXGI_FORMAT* outFormat) noexcept
@@ -205,14 +271,8 @@ void ActivePassSharedState::RecordExternalUpscaleOutput(
     const bool isHdr =
         outputFmt == DXGI_FORMAT_R16G16B16A16_FLOAT ||
         outputFmt == DXGI_FORMAT_R11G11B10_FLOAT;
-    if (isHdr) {
-        if (outW >= 1920u && outH >= 1080u) {
-            std::lock_guard<std::mutex> lock(mutex);
-            lastHdrSceneRt = outputOut;
-            lastHdrSceneFormat = outputFmt;
-        } else {
-            RecordHdrSceneTarget(outputOut, outputFmt);
-        }
+    if (isHdr && outW >= kMinCaptureSceneWidth && outH >= kMinCaptureSceneHeight) {
+        RecordHdrSceneTarget(outputOut, outputFmt);
     }
 }
 
@@ -225,14 +285,26 @@ void ActivePassSharedState::RecordGBufferTargets(ID3D12Resource* rt0, DXGI_FORMA
     if (!rt0 || !dsv) {
         return;
     }
-    if (numRts < 6u && rt0->GetDesc().Width < 1920u) {
+    const auto desc = rt0->GetDesc();
+    if (numRts < 6u && (desc.Width < kMinCaptureSceneWidth || desc.Height < kMinCaptureSceneHeight)) {
         return;
     }
+    const uint64_t curFrame = frameIndex.load(std::memory_order_relaxed);
+    const uint64_t area = static_cast<uint64_t>(desc.Width) * static_cast<uint64_t>(desc.Height);
     std::lock_guard<std::mutex> lock(mutex);
     // Never let a smaller/auxiliary 3-RT pass overwrite an active 6-MRT G-Buffer with a different RT0/DSV.
     if (lastGBufferNumRts >= 6u && numRts < 6u &&
         (rt0 != lastGBufferRt0.Get() || dsv != lastGBufferDsv.Get())) {
         return;
+    }
+    const auto wm = GetActivePassWatermarks().Get(this);
+    if (lastGBufferRt0 && wm.gbufferFrame == curFrame && numRts <= lastGBufferNumRts) {
+        const auto lastDesc = lastGBufferRt0->GetDesc();
+        const uint64_t lastArea =
+            static_cast<uint64_t>(lastDesc.Width) * static_cast<uint64_t>(lastDesc.Height);
+        if (area < lastArea) {
+            return;
+        }
     }
     lastGBufferRt0 = rt0;
     lastGBufferFmt0 = fmt0;
@@ -243,6 +315,7 @@ void ActivePassSharedState::RecordGBufferTargets(ID3D12Resource* rt0, DXGI_FORMA
     lastGBufferDsv = dsv;
     lastGBufferDsvFmt = dsvFmt;
     lastGBufferNumRts = numRts;
+    GetActivePassWatermarks().SetGBufferFrame(this, curFrame);
 }
 
 void ActivePassSharedState::SnapshotGBufferTargets(ComPtr<ID3D12Resource>& rt0, DXGI_FORMAT& fmt0,
@@ -276,6 +349,7 @@ void ActivePassSharedState::Clear() noexcept
         lastGBufferDsv.Reset();
         lastGBufferDsvFmt = DXGI_FORMAT_UNKNOWN;
         lastGBufferNumRts = 0;
+        GetActivePassWatermarks().Erase(this);
     }
     translatedDrawsThisFrame.store(0u, std::memory_order_relaxed);
     translatedMeshDrawsThisFrame.store(0u, std::memory_order_relaxed);

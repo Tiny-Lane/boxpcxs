@@ -836,6 +836,9 @@ ScarlettPlacementDecision DecideScarlettResourcePlacement(
     }
 
     // 2. Direct CPU-to-GPU fast paths (ReBAR L1 GPU_UPLOAD on discrete, L0 on UMA).
+    //    Title-address buffers that did not enter Transitionable InPlaceZeroCopyL0 stay
+    //    on Transitionable DefaultL1 (or CUSTOM L0 spill) so BuildComputeUavAliasPlan can
+    //    always emit CopyBufferRegion into any VA-aliased or physically-aliased target.
     if (decision.use == MemoryUse::CpuToGpu) {
         if (CanUseDirectGpuUploadHeap(request, env, effectiveGpuWrite,
                                       effectiveCpuReadback, effectiveCpuWriteFrequent)) {

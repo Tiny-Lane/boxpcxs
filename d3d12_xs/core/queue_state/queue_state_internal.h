@@ -40,6 +40,12 @@ inline void MarkDeviceRemovedObserved(HRESULT reason) noexcept
 }
 
 inline std::atomic<bool> g_firstExecDeviceRemovedTrapped{false};
+inline std::atomic<uint64_t> g_unconditionalQueueWorkEpoch{0ull};
+
+inline void NoteUnconditionalQueueWork(uint64_t delta = 1ull) noexcept
+{
+    g_unconditionalQueueWorkEpoch.fetch_add(delta, std::memory_order_relaxed);
+}
 
 void RecordQueueSubmission(
     const ScarlettCommandQueue* queue, D3D12_COMMAND_LIST_TYPE type,

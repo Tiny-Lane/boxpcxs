@@ -141,6 +141,8 @@ void ScopedFallbackComputeUavShadowSync::Finish(bool recordedNative) noexcept
         return;
     }
     ID3D12GraphicsCommandList* const desktop = list->desktop.Get();
+    ScopedDeferredGpuWriteList deferredWriteScope(
+        list->cachedDesktopDevice.Get(), list, list->bindingIdentity, list->recordingGeneration);
     bool anyClobbered = false;
     std::array<D3D12_RESOURCE_BARRIER, 32u> restores{};
     UINT restoreCount = 0u;

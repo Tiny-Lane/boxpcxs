@@ -1090,13 +1090,13 @@ struct TranslatedPipelineLibrary::Impl {
 
                 ID3D12PipelineLibrary1* targetLib = library.Get();
                 bool usedReadOnlyShard = false;
-                if (configuredShardCount > 1u && readOnlyShards && snapshot) {
+                if (configuredShardCount > 1u && readOnlyShards && snapshot && loadGuard.concurrency > 1u) {
                     const size_t shardIdx = keyHash % configuredShardCount;
                     if (shardIdx > 0u) {
                         const size_t roIdx = shardIdx - 1u;
                         ID3D12PipelineLibrary1* shardPtr =
                             readOnlyShards[roIdx].ptr.load(std::memory_order_acquire);
-                        if (!shardPtr && loadGuard.concurrency > 1u) {
+                        if (!shardPtr) {
                             shardPtr = EnsureReadOnlyShard(roIdx);
                         }
                         if (shardPtr) {

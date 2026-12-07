@@ -222,6 +222,12 @@ struct ReadbackIdentity {
     UINT operation = 0u;
     bool payloadCopied = false;
     bool staticStatistics = false;
+    bool staticInputDump = false;
+    UINT staticInputMask = 0u;
+    UINT64 staticRootTitleVa = 0u;
+    UINT64 staticRootOffset = 0u;
+    UINT64 staticT1S2Offset = 0u;
+    UINT staticCompactFirstElem = 0u;
 };
 
 struct DrawCapture {
@@ -346,7 +352,36 @@ inline void PublishReadback(const ReadbackIdentity& identity, const std::byte* p
     wchar_t path[680u]{};
     DWORD written = 0u;
     HRESULT saveStatus = S_FALSE;
-    if (payload) {
+    if (payload && identity.staticStatistics && identity.staticInputDump) {
+        std::array<UINT32, 32u> rootWords{};
+        std::array<UINT32, 16u> t1s2Words{};
+        std::array<UINT32, 16u> t1s4Words{};
+        std::array<UINT32, 8u> clWords{};
+        if ((identity.staticInputMask & 1u) != 0u) std::memcpy(rootWords.data(), payload + 0u, 128u);
+        if ((identity.staticInputMask & 2u) != 0u) std::memcpy(t1s2Words.data(), payload + 128u, 64u);
+        if ((identity.staticInputMask & 4u) != 0u) std::memcpy(t1s4Words.data(), payload + 192u, 64u);
+        if ((identity.staticInputMask & 8u) != 0u) std::memcpy(clWords.data(), payload + 256u, 32u);
+        present_capture_detail::WriteCaptureEvent(dir, identity.scene,
+            "static-mesh-gpu-inputs list=%p recording=%llu op=%u ms=%016llx present=%llu "
+            "mask=0x%x root-va=0x%llx root-off=0x%llx root-dw0=%08x "
+            "root-dw24_30=%08x,%08x,%08x,%08x,%08x,%08x,%08x "
+            "t1s2-off=0x%llx t1s2-dw0_7=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x "
+            "t1s4-dw0_7=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x "
+            "cl-fe=%u cl-dw0_7=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x",
+            reinterpret_cast<void*>(static_cast<UINT_PTR>(list)), generation, identity.operation,
+            identity.shader, identity.present, identity.staticInputMask,
+            identity.staticRootTitleVa, identity.staticRootOffset, rootWords[0],
+            rootWords[24], rootWords[25], rootWords[26], rootWords[27],
+            rootWords[28], rootWords[29], rootWords[30],
+            identity.staticT1S2Offset,
+            t1s2Words[0], t1s2Words[1], t1s2Words[2], t1s2Words[3],
+            t1s2Words[4], t1s2Words[5], t1s2Words[6], t1s2Words[7],
+            t1s4Words[0], t1s4Words[1], t1s4Words[2], t1s4Words[3],
+            t1s4Words[4], t1s4Words[5], t1s4Words[6], t1s4Words[7],
+            identity.staticCompactFirstElem,
+            clWords[0], clWords[1], clWords[2], clWords[3],
+            clWords[4], clWords[5], clWords[6], clWords[7]);
+    } else if (payload) {
         for (UINT i = 0u; i < kRecordCount; ++i) {
             UINT cookie = 0u;
             std::memcpy(&cookie, payload + i * kRecordBytes + 15u * sizeof(UINT), sizeof(cookie));
@@ -374,7 +409,7 @@ inline void PublishReadback(const ReadbackIdentity& identity, const std::byte* p
     constexpr UINT groupLimit = kRecordCount / lanesPerGroup;
     const UINT expectedRecords = (std::min)(words[3], groupLimit) * lanesPerGroup;
     const char* state = "complete";
-    if (!payload) state = "statistics-only";
+    if (!payload || identity.staticInputDump) state = "statistics-only";
     else if (FAILED(saveStatus)) state = "save-failed";
     else if (words[3] == 0u && writtenRecords == 0u) state = "zero-groups";
     else if (words[4] != 1u || words[5] != 1u || writtenRecords != expectedRecords) state = "incomplete";

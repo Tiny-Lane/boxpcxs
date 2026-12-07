@@ -1150,7 +1150,15 @@ struct UmaTextureLifecycleHelper {
                     reservedTex, mappedBaseMip, tailBaseMip, reservedMappedBytes,
                     reservedNeutralFmt)) && reservedTex) {
                 (void)tailBaseMip;
-                const UINT64 effectiveMaxTexBytes = self.maxTotalUmaTextureBytes_.load(std::memory_order_relaxed);
+                UINT64 effectiveMaxTexBytes = self.maxTotalUmaTextureBytes_.load(std::memory_order_relaxed);
+                if (auto capBudget = SnapshotBudget(self)) {
+                    const UINT64 dynamicCap = capBudget->ComputeDynamicSrvTextureCapBytes(false);
+                    if (dynamicCap >= ScarlettSrvBackingResolver::kMaxSingleUmaTextureBytes &&
+                        dynamicCap != effectiveMaxTexBytes) {
+                        self.SetMaxUmaTextureBytes(dynamicCap);
+                        effectiveMaxTexBytes = dynamicCap;
+                    }
+                }
                 if (self.liveUmaTextureBytes_.load(std::memory_order_relaxed) + reservedMappedBytes > effectiveMaxTexBytes &&
                     effectiveMaxTexBytes >= ScarlettSrvBackingResolver::kMaxSingleUmaTextureBytes) {
                     const UINT64 hysteresisCap = ScarlettVramBudget::ComputeReclaimTrimTargetBytes(effectiveMaxTexBytes);

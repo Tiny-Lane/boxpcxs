@@ -378,8 +378,7 @@ HRESULT STDMETHODCALLTYPE StorageStatusArray::QueryInterface(REFIID riid, _COM_O
         return E_POINTER;
     }
     *ppv = nullptr;
-    if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, __uuidof(IDStorageStatusArrayX)) ||
-        IsEqualIID(riid, kLegacyPcStorageStatusArrayIid)) {
+    if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, __uuidof(IDStorageStatusArrayX))) {
         *ppv = static_cast<IDStorageStatusArrayX*>(this);
         AddRef();
         return S_OK;

@@ -10,7 +10,9 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 
+#include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <span>
 #include <memory>
 #include <vector>
@@ -109,6 +111,10 @@ struct PlacedBufferReadback {
     }
 
     [[nodiscard]] bool CaptureMappingGeneration() noexcept;
+    // Fast lock-free/zero-syscall revalidation of a cached section-epoch or non-pool
+    // MEM_PRIVATE template across unrelated global XMem mappingGen bumps.
+    [[nodiscard]] bool RevalidateTemplateForCurrentGeneration(UINT64 expectedMappingGen) noexcept;
+    [[nodiscard]] bool IsAllPrivateMem() const noexcept { return capturedAllPrivateMem_; }
     // The caller has matched this lease to the exact native registration.
     // Verify the observed PFNs against its original mappings before keeping
     // them as the cross-queue conflict keys for completion.
@@ -163,6 +169,18 @@ struct PlacedBufferReadbackProfTicks {
     UINT64 verifyIdentityTicks = 0ull;
     UINT64 verifyVqTicks = 0ull;
     UINT64 writeTicks = 0ull;
+    UINT64 capRevalOk = 0ull;
+    UINT64 capRevalFail = 0ull;
+    UINT64 capFp0Hits = 0ull;
+    UINT64 capFp0ProbeFails = 0ull;
+    UINT64 capFp1Ok = 0ull;
+    UINT64 capFp1Priv = 0ull;
+    UINT64 capFp1Alias = 0ull;
+    UINT64 capSlowOk = 0ull;
+    UINT64 capFp1IdTicks = 0ull;
+    UINT64 capFp1VqTicks = 0ull;
+    UINT64 capFp1SecEpTicks = 0ull;
+    UINT64 capSlowTicks = 0ull;
 };
 
 void NotePlacedBufferReadbackQueued() noexcept;
@@ -188,6 +206,96 @@ void RecordPlacedBufferReadback(
     const PlacedBufferReadback& readback,
     const D3D12_TEXTURE_COPY_LOCATION& destination,
     UINT dstX, UINT dstY, UINT sourceSubresource) noexcept;
+
+struct MappedTextureReadbackStats {
+    UINT64 enrolledTotal = 0ull;
+    UINT64 liveCount = 0ull;
+    UINT64 liveBytes = 0ull;
+    UINT64 mapHits = 0ull;
+    UINT64 nonZeroMapReads = 0ull;
+    UINT64 copiesRecorded = 0ull;
+    UINT64 copiedBytes = 0ull;
+    UINT64 skippedWriteOnly = 0ull;
+    UINT64 skippedOffset = 0ull;
+    UINT64 skippedSubresource = 0ull;
+    UINT64 skippedNotTitleTarget = 0ull;
+    UINT64 skippedTooLarge = 0ull;
+    UINT64 skippedCap = 0ull;
+    UINT64 skippedFormat = 0ull;
+    UINT64 retiredCount = 0ull;
+    float lastTinyF32[4]{};
+};
+
+// Generic D3D12 Map()-triggered async readback hub for small GPU-written DEFAULT
+// textures (e.g. exposure targets / small byte grids mapped directly on UMA).
+// Map() returns a persistently mapped zero-initialized READBACK buffer without
+// stalling; submissions that write an enrolled texture append a non-stalling
+// COMMON -> COPY_SOURCE -> CopyTextureRegion -> COMMON copy list behind the batch.
+class MappedTextureReadbackHub final {
+public:
+    static constexpr UINT64 kMaxSingleTextureReadbackBytes = 1024ull * 1024ull;
+    static constexpr UINT64 kMaxTotalTextureReadbackBytes = 8ull * 1024ull * 1024ull;
+
+    static MappedTextureReadbackHub& Instance() noexcept;
+
+    [[nodiscard]] static bool HasEnrolledTextures() noexcept
+    {
+        return sLiveCount_.load(std::memory_order_relaxed) != 0u;
+    }
+
+    static void NoteCandidateWrite(
+        std::vector<ID3D12Resource*>& listWrites,
+        ID3D12Resource* native) noexcept
+    {
+        if (!native || !HasEnrolledTextures()) {
+            return;
+        }
+        Instance().NoteCandidateWriteSlow(listWrites, native);
+    }
+
+    [[nodiscard]] bool IsEnrolledFast(const ID3D12Resource* native) const noexcept;
+
+    void* AcquireMappedPtr(
+        ID3D12Resource* nativeTexture,
+        const D3D12_RESOURCE_DESC& scarlettDesc,
+        UINT subresource,
+        const D3D12_RANGE* readRange,
+        bool hasReadRange) noexcept;
+
+    void Forget(ID3D12Resource* nativeTexture) noexcept;
+
+    [[nodiscard]] bool HasPendingWorkForSubmit(
+        ID3D12Device* device,
+        std::span<ID3D12Resource* const> batchWrittenTextures,
+        bool includeInitialOrEpochWrites) const noexcept;
+
+    HRESULT RecordPendingCopies(
+        ID3D12GraphicsCommandList& list,
+        ID3D12Device* device,
+        D3D12_COMMAND_LIST_TYPE listType,
+        std::span<ID3D12Resource* const> batchWrittenTextures,
+        bool includeInitialOrEpochWrites,
+        Microsoft::WRL::ComPtr<IUnknown>& outKeepAlive,
+        UINT* outRecordedCount = nullptr) noexcept;
+
+    [[nodiscard]] MappedTextureReadbackStats SnapshotStats() const noexcept;
+
+private:
+    MappedTextureReadbackHub() noexcept = default;
+    ~MappedTextureReadbackHub() = default;
+    MappedTextureReadbackHub(const MappedTextureReadbackHub&) = delete;
+    MappedTextureReadbackHub& operator=(const MappedTextureReadbackHub&) = delete;
+
+    void NoteCandidateWriteSlow(
+        std::vector<ID3D12Resource*>& listWrites,
+        ID3D12Resource* native) const noexcept;
+
+    struct Impl;
+    static Impl& State() noexcept;
+    inline static std::atomic<UINT32> sLiveCount_{0u};
+};
+
+void InstallMappedTextureReadbackHooks() noexcept;
 
 namespace d3d12_internal {
 struct ScarlettCommandList;

@@ -69,17 +69,17 @@ HRESULT STDMETHODCALLTYPE StorageQueue::QueryInterface(REFIID riid, _COM_Outptr_
         AddRef();
         return S_OK;
     }
-    if (IsEqualIID(riid, __uuidof(IDStorageQueueX)) || IsEqualIID(riid, kLegacyPcStorageQueueXIid)) {
+    if (IsEqualIID(riid, __uuidof(IDStorageQueueX))) {
         *ppv = static_cast<IDStorageQueueX*>(this);
         AddRef();
         return S_OK;
     }
-    if (IsEqualIID(riid, __uuidof(IDStorageQueueX1)) || IsEqualIID(riid, kLegacyPcStorageQueueX1Iid)) {
+    if (IsEqualIID(riid, __uuidof(IDStorageQueueX1))) {
         *ppv = static_cast<IDStorageQueueX1*>(this);
         AddRef();
         return S_OK;
     }
-    if (IsEqualIID(riid, __uuidof(IDStorageQueueX2)) || IsEqualIID(riid, kLegacyPcStorageQueueX2Iid)) {
+    if (IsEqualIID(riid, __uuidof(IDStorageQueueX2))) {
         *ppv = static_cast<IDStorageQueueX2*>(this);
         AddRef();
         return S_OK;

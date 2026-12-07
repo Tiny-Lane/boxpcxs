@@ -632,7 +632,8 @@ inline UINT64 RoundUploadRecycleBucketBytes(UINT64 allocBytes) noexcept
     return (std::min)(kMaxBucketBytes, ((allocBytes + kStep - 1ull) / kStep) * kStep);
 }
 
-void TrimUmaBufferSlabPoolForOwner(const void* ownerResolver, bool fullReset = false) noexcept;
+UINT64 TrimUmaBufferSlabPoolForOwner(
+    const void* ownerResolver, bool fullReset = false, bool aggressive = false, bool urgentDetached = false) noexcept;
 void FlushUmaBufferSlabPoolDetachedForOwner(const void* ownerResolver) noexcept;
 
 // Bounded, persistently-mapped, size-bucketed recycle pool for large (>= 64 KiB)

@@ -731,16 +731,18 @@ BOOL WINAPI XMemAllocatePhysicalPages(
     DWORD sectionProtect = baseSectionProtect | (useDemandCommit ? SEC_RESERVE : SEC_COMMIT);
     const char* allocHost = useDemandCommit ? "CreateFileMappingW.demand" : "CreateFileMappingW";
 
-    // Proactively drain queued deferred unmaps when physical or GPU-optimal allocations
-    // approach the configured working-set budget so OS commit/views retire early.
+    // Proactively drain queued deferred unmaps at 75% working-set watermark (~6,144 MiB on XSS)
+    // or when approaching configured limits so OS commit/views retire early.
     auto& preState = State();
     const UINT64 softGameLimit = preState.configuredGameLimitBytes.load(std::memory_order_relaxed);
     const UINT64 softGpuOptLimit = preState.configuredGpuOptLimitBytes.load(std::memory_order_relaxed);
     if (preState.deferredUnmap.HasPendingCount()) {
         const UINT64 curPhys = preState.physicalCurrentBytes.load(std::memory_order_relaxed);
         const UINT64 curGpuOpt = preState.gpuOptimalCurrentBytes.load(std::memory_order_relaxed);
+        const UINT64 softWorkingWatermark = (softGameLimit / 4ull) * 3ull;
         const bool nearGameLimit =
-            softGameLimit > 0ull && (curPhys > softGameLimit || totalBytes > softGameLimit - curPhys);
+            softGameLimit > 0ull &&
+            (curPhys >= softWorkingWatermark || curPhys > softGameLimit || totalBytes > softGameLimit - curPhys);
         const bool nearGpuOptLimit =
             isGpuOptimal && softGpuOptLimit > 0ull &&
             (curGpuOpt > softGpuOptLimit || totalBytes > softGpuOptLimit - curGpuOpt);

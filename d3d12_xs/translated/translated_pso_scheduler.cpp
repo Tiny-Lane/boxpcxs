@@ -438,23 +438,21 @@ WorkerAllocation ComputeWorkerAllocation(
         }
     }
 
-    // Dynamic worker allocation based on logical cores, RAM class, and task type
-    // (modeled on VIctory-NVIDIA pipeline/make.rs::worker_count_for + SCREEN_WORKERS).
+    // Dynamic worker allocation bounded so background PSO compile/CacheLoad threads
+    // never starve gameplay or main command-recording threads on multi-core hosts.
     if (envWorkers > 0u) {
         alloc.coldWorkers = envWorkers;
     } else if (alloc.limitedHostRam) {
-        alloc.coldWorkers = (std::clamp)((hw * 3u) / 4u, 2u, 8u);
+        alloc.coldWorkers = (std::clamp)(hw / 4u, 2u, 4u);
     } else {
-        alloc.coldWorkers = (std::clamp)((hw * 3u) / 4u, 2u, 24u);
+        alloc.coldWorkers = (std::clamp)(hw / 4u, 2u, 6u);
     }
 
     alloc.screenWorkers = (hw > 4u) ? 2u : 1u;
     if (warmLib) {
-        alloc.cacheLoadWorkers = alloc.limitedHostRam
-            ? (std::clamp)(hw / 3u, 2u, 6u)
-            : (std::clamp)(hw / 2u, 2u, 12u);
+        alloc.cacheLoadWorkers = (std::clamp)(hw / 6u, 2u, 4u);
     } else {
-        alloc.cacheLoadWorkers = (std::clamp)(hw / 4u, 2u, 6u);
+        alloc.cacheLoadWorkers = (std::clamp)(hw / 8u, 1u, 3u);
     }
     return alloc;
 }

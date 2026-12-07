@@ -420,7 +420,8 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetRenderTargetsX(ScarlettCommandLis
             if (rtFmt == DXGI_FORMAT_R16G16B16A16_FLOAT || rtFmt == DXGI_FORMAT_R16G16B16A16_TYPELESS ||
                 rtFmt == DXGI_FORMAT_R11G11B10_FLOAT) {
                 const D3D12_RESOURCE_DESC d = rt0->GetDesc();
-                if (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Width >= 1280u && d.Height >= 720u) {
+                // Accept native 720p (1280x720) and FSR-scaled XSS 720p internal targets (e.g. 853x480 Quality).
+                if (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Width >= 640u && d.Height >= 360u) {
                     self->activePassShared->RecordHdrSceneTarget(rt0, rtFmt);
                 }
             }

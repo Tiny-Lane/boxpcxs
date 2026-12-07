@@ -1071,6 +1071,7 @@ try
     accountedDirectoryL1Bytes = 0ull;
     if (auto budget = ScarlettVramBudget::GetPrimaryInstance()) {
         budget->RecordInternalL1Alloc(kDirectoryBytes);
+        budget->RecordInternalL1SubAlloc(ScarlettVramBudget::InternalL1Sub::PageDir, kDirectoryBytes);
         accountedDirectoryL1Bytes = kDirectoryBytes;
     }
     directoryShadow.Activate();
@@ -1308,6 +1309,8 @@ void ScarlettTranslatedPageDirectory::Shutdown() noexcept
     if (m.accountedDirectoryL1Bytes > 0ull) {
         if (budget) {
             budget->RecordInternalL1Free(m.accountedDirectoryL1Bytes);
+            budget->RecordInternalL1SubFree(
+                ScarlettVramBudget::InternalL1Sub::PageDir, m.accountedDirectoryL1Bytes);
         }
         m.accountedDirectoryL1Bytes = 0ull;
     }

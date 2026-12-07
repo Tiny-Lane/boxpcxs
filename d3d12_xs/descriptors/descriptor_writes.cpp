@@ -473,14 +473,10 @@ HRESULT ScarlettDescriptorBridge::RecordLazyShaderResourceView(ScarlettResource*
             span.heap->SyncUavShadowCountLocked();
         }
         if (!span.heap->lazyUavSlots_.empty()) {
-            if (span.heap->lazyUavSlots_.erase(span.index) != 0u) {
-                span.heap->lazyUavCount_.store(
-                    static_cast<uint32_t>(span.heap->lazyUavSlots_.size()), std::memory_order_release);
-            }
+            span.heap->lazyUavSlots_.erase(span.index);
         }
         span.heap->lazySrvSlots_[span.index] = std::move(lazySlot);
-        span.heap->lazySrvCount_.store(
-            static_cast<uint32_t>(span.heap->lazySrvSlots_.size()), std::memory_order_release);
+        span.heap->SyncLazySlotCountsLocked(span.index < span.heap->DirectVisibleCount());
         span.heap->SetMetaBit(span.index);
     }
     return S_OK;
@@ -604,14 +600,10 @@ HRESULT ScarlettDescriptorBridge::RecordLazyUnorderedAccessView(ScarlettResource
             span.heap->SyncUavShadowCountLocked();
         }
         if (!span.heap->lazySrvSlots_.empty()) {
-            if (span.heap->lazySrvSlots_.erase(span.index) != 0u) {
-                span.heap->lazySrvCount_.store(
-                    static_cast<uint32_t>(span.heap->lazySrvSlots_.size()), std::memory_order_release);
-            }
+            span.heap->lazySrvSlots_.erase(span.index);
         }
         span.heap->lazyUavSlots_[span.index] = std::move(lazySlot);
-        span.heap->lazyUavCount_.store(
-            static_cast<uint32_t>(span.heap->lazyUavSlots_.size()), std::memory_order_release);
+        span.heap->SyncLazySlotCountsLocked(span.index < span.heap->DirectVisibleCount());
         span.heap->SetMetaBit(span.index);
     }
     return S_OK;

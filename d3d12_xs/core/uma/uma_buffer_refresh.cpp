@@ -1,6 +1,7 @@
 #include "uma_buffer_refresh_internal.h"
 #include "uma_sync_shared.h"
 
+#include "../../../common/scarlett_native_unwrap.h"
 #include "../../memory/scarlett_mapped_identity.h"
 #include "../../memory/scarlett_memory_domains.h"
 #include "../../memory/scarlett_writable_buffer_publication.h"
@@ -238,6 +239,269 @@ UINT64 ProjectedPageUploadHashKey(
         key = SplitMix64(key ^ (begin << 32u) ^ end);
     }
     return key == 0ull || key == UINT64_MAX ? 1ull : key;
+}
+
+// Appends exact changed DWORD-aligned runs between liveData and baselineData within
+// [subBegin, subEnd) (page-relative), recording reclaimed native-buffer byte
+// intervals so neighboring GPU-written bytes in the same 4 KiB page stay intact.
+// When two changed runs within the same subrange are separated by an unchanged
+// <= 28-byte intra-struct gap (e.g. 0.0f / 0u fields inside an 80-byte struct
+// within one 64-byte cache line), BOTH dirtySlices and pendingGpuClears bridge
+// across the gap together so zero fields are uploaded cleanly and GPU ownership
+// is never dropped on un-uploaded bytes.
+bool AppendChangedRunsInSubrange(
+    std::vector<DirtySlice>& slices,
+    std::vector<std::byte>& payload,
+    std::vector<pc_compat::GpuWrittenResourceTracker::ByteRange>& pendingGpuClears,
+    UINT64 nativeBaseOffset,
+    UINT64 pageOff,
+    const std::byte* liveData,
+    const std::byte* baselineData,
+    size_t subBegin,
+    size_t subEnd,
+    size_t existingGpuRangeCount = 0u)
+{
+    if (!liveData || !baselineData || subBegin >= subEnd) {
+        return false;
+    }
+    constexpr size_t kMaxInteriorSplitRanges = 128u;
+    constexpr UINT64 kIntraStructGapMergeBytes = 28ull;
+    const size_t subSliceStart = slices.size();
+    bool appendedAny = false;
+    size_t i = subBegin;
+    while (i < subEnd) {
+        while (i + 8u <= subEnd &&
+               std::memcmp(liveData + i, baselineData + i, 8u) == 0) {
+            i += 8u;
+        }
+        while (i < subEnd && liveData[i] == baselineData[i]) {
+            ++i;
+        }
+        if (i >= subEnd) {
+            break;
+        }
+        // Align each changed run to 4-byte DWORD boundaries within [subBegin, subEnd)
+        // so rewriting a 32-bit float/uint whose low/high bytes happen to match the
+        // old baseline (e.g. 0x00000000 <-> 0x3F800000 / 0xBF800000) overwrites and
+        // reclaims the entire 32-bit word instead of leaving stale GPU bytes behind.
+        const size_t runBegin = (std::max)(subBegin, i & ~size_t{3u});
+        size_t runEnd = (std::min)(subEnd, (i + 4u) & ~size_t{3u});
+        i = runEnd;
+        while (i < subEnd) {
+            const size_t nextDwordEnd = (std::min)(subEnd, (i + 4u) & ~size_t{3u});
+            if (std::memcmp(liveData + i, baselineData + i, nextDwordEnd - i) == 0) {
+                break;
+            }
+            runEnd = nextDwordEnd;
+            i = nextDwordEnd;
+        }
+        const UINT64 runBytes = static_cast<UINT64>(runEnd - runBegin);
+        const UINT64 dstOff = pageOff + static_cast<UINT64>(runBegin);
+        UINT64 uploadedDstBegin = dstOff;
+        if (slices.size() > subSliceStart) {
+            const UINT64 prevEnd = slices.back().dstOffset + slices.back().bytes;
+            if (dstOff > prevEnd && (dstOff - prevEnd) <= kIntraStructGapMergeBytes &&
+                prevEnd >= pageOff + static_cast<UINT64>(subBegin)) {
+                const size_t gapBegin = static_cast<size_t>(prevEnd - pageOff);
+                AppendDirtySlice(
+                    slices, payload, prevEnd, liveData + gapBegin,
+                    static_cast<UINT64>(runEnd - gapBegin));
+                uploadedDstBegin = prevEnd;
+            } else {
+                AppendDirtySlice(slices, payload, dstOff, liveData + runBegin, runBytes);
+            }
+        } else {
+            AppendDirtySlice(slices, payload, dstOff, liveData + runBegin, runBytes);
+        }
+        const UINT64 nativeBegin = nativeBaseOffset + uploadedDstBegin;
+        const UINT64 nativeEnd = nativeBaseOffset + dstOff + runBytes;
+        const bool touchesSubEdge = (runBegin == subBegin || runEnd == subEnd);
+        if (!pendingGpuClears.empty() && pendingGpuClears.back().end == nativeBegin) {
+            pendingGpuClears.back().end = nativeEnd;
+        } else if (touchesSubEdge ||
+                   (existingGpuRangeCount + pendingGpuClears.size()) < kMaxInteriorSplitRanges) {
+            pendingGpuClears.push_back(
+                pc_compat::GpuWrittenResourceTracker::ByteRange{nativeBegin, nativeEnd});
+        }
+        appendedAny = true;
+    }
+    return appendedAny;
+}
+
+// Projected-buffer page merger:
+// - Non-GPU-written gaps are uploaded via AppendDirtySlice (when includeNonGpuRanges).
+// - GPU-written intervals are byte-diffed against baselineData (when available) so
+//   genuine CPU writes inside GPU-written intervals upload ONLY exact changed byte runs
+//   and reclaim GpuWrittenResourceTracker ownership strictly for those runs.
+bool AppendProjectedPageWithChangedRuns(
+    std::vector<DirtySlice>& slices,
+    std::vector<std::byte>& payload,
+    std::vector<pc_compat::GpuWrittenResourceTracker::ByteRange>& pendingGpuClears,
+    UINT64 nativeBaseOffset,
+    UINT64 pageOff,
+    const std::byte* liveData,
+    UINT64 pageLen,
+    const std::byte* baselineData,
+    bool gpuWhole,
+    const std::vector<pc_compat::GpuWrittenResourceTracker::ByteRange>& gpuRanges,
+    bool includeNonGpuRanges,
+    UINT64& ioGpuSkippedPages,
+    bool& outReclaimedAnyGpu)
+{
+    outReclaimedAnyGpu = false;
+    if (pageLen == 0ull || !liveData) {
+        return false;
+    }
+    if (gpuWhole) {
+        if (!baselineData) {
+            ++ioGpuSkippedPages;
+            return false;
+        }
+        outReclaimedAnyGpu = AppendChangedRunsInSubrange(
+            slices, payload, pendingGpuClears, nativeBaseOffset, pageOff,
+            liveData, baselineData, 0u, static_cast<size_t>(pageLen), 1u);
+        if (!outReclaimedAnyGpu) {
+            ++ioGpuSkippedPages;
+        }
+        return outReclaimedAnyGpu;
+    }
+    if (gpuRanges.empty()) {
+        if (!includeNonGpuRanges) {
+            return false;
+        }
+        AppendDirtySlice(slices, payload, pageOff, liveData, pageLen);
+        return true;
+    }
+    const UINT64 pageEnd = pageOff + pageLen;
+    UINT64 cursor = pageOff;
+    bool appendedAny = false;
+    const auto first = std::upper_bound(
+        gpuRanges.begin(), gpuRanges.end(), pageOff,
+        [](UINT64 value, const pc_compat::GpuWrittenResourceTracker::ByteRange& r) noexcept {
+            return value < r.end;
+        });
+    for (auto it = first; it != gpuRanges.end() && it->begin < pageEnd; ++it) {
+        if (it->begin > cursor) {
+            const UINT64 gapEnd = (std::min)(it->begin, pageEnd);
+            if (includeNonGpuRanges) {
+                AppendDirtySlice(slices, payload, cursor, liveData + (cursor - pageOff), gapEnd - cursor);
+                appendedAny = true;
+            }
+            cursor = gapEnd;
+        }
+        const UINT64 gpuBegin = (std::max)(it->begin, cursor);
+        const UINT64 gpuEnd = (std::min)(it->end, pageEnd);
+        if (gpuEnd > gpuBegin) {
+            if (baselineData &&
+                AppendChangedRunsInSubrange(
+                    slices, payload, pendingGpuClears, nativeBaseOffset, pageOff,
+                    liveData, baselineData,
+                    static_cast<size_t>(gpuBegin - pageOff),
+                    static_cast<size_t>(gpuEnd - pageOff),
+                    gpuRanges.size())) {
+                appendedAny = true;
+                outReclaimedAnyGpu = true;
+            }
+            cursor = gpuEnd;
+        }
+        if (cursor >= pageEnd) {
+            break;
+        }
+    }
+    if (cursor < pageEnd && includeNonGpuRanges) {
+        AppendDirtySlice(slices, payload, cursor, liveData + (cursor - pageOff), pageEnd - cursor);
+        appendedAny = true;
+    }
+    if (!appendedAny) {
+        ++ioGpuSkippedPages;
+    }
+    return appendedAny;
+}
+
+// Recomputes ProjectedPageUploadHashKey after subtracting newly reclaimed byte runs
+// on [pageOff, pageOff + pageLen) so the next refresh hits subPageHashes immediately.
+UINT64 ProjectedPageUploadHashKeyAfterClears(
+    UINT64 nativeBaseOffset,
+    UINT64 pageOff,
+    UINT64 pageLen,
+    bool gpuWhole,
+    const std::vector<pc_compat::GpuWrittenResourceTracker::ByteRange>& gpuRanges,
+    const std::vector<pc_compat::GpuWrittenResourceTracker::ByteRange>& pendingGpuClears,
+    size_t clearBeginIdx) noexcept
+{
+    const UINT64 pageEnd = pageOff + pageLen;
+    std::vector<pc_compat::GpuWrittenResourceTracker::ByteRange> rem;
+    try {
+        if (gpuWhole) {
+            rem.push_back({pageOff, pageEnd});
+        } else {
+            const auto first = std::upper_bound(
+                gpuRanges.begin(), gpuRanges.end(), pageOff,
+                [](UINT64 value, const pc_compat::GpuWrittenResourceTracker::ByteRange& r) noexcept {
+                    return value < r.end;
+                });
+            for (auto it = first; it != gpuRanges.end() && it->begin < pageEnd; ++it) {
+                const UINT64 b = (std::max)(it->begin, pageOff);
+                const UINT64 e = (std::min)(it->end, pageEnd);
+                if (e > b) {
+                    rem.push_back({b, e});
+                }
+            }
+        }
+        for (size_t ci = clearBeginIdx; ci < pendingGpuClears.size() && !rem.empty(); ++ci) {
+            const auto& c = pendingGpuClears[ci];
+            if (c.end <= nativeBaseOffset) continue;
+            const UINT64 cb = (c.begin > nativeBaseOffset) ? (c.begin - nativeBaseOffset) : 0ull;
+            const UINT64 ce = c.end - nativeBaseOffset;
+            if (ce <= pageOff || cb >= pageEnd) continue;
+            std::vector<pc_compat::GpuWrittenResourceTracker::ByteRange> next;
+            next.reserve(rem.size() + 1u);
+            for (const auto& r : rem) {
+                if (ce <= r.begin || cb >= r.end) {
+                    next.push_back(r);
+                } else {
+                    if (cb > r.begin) next.push_back({r.begin, cb});
+                    if (ce < r.end) next.push_back({ce, r.end});
+                }
+            }
+            rem.swap(next);
+        }
+    } catch (...) {
+        return 1ull;
+    }
+    if (rem.empty()) {
+        return 0ull;
+    }
+    if (rem.size() == 1u && rem[0].begin == pageOff && rem[0].end == pageEnd) {
+        return UINT64_MAX;
+    }
+    return ProjectedPageUploadHashKey(pageOff, pageLen, PageGpuCoverage::Partial, rem);
+}
+
+// Returns true iff any byte protected in (prevWhole, prevRanges) is no longer
+// protected in (curWhole, curRanges). Both vectors are sorted & disjoint.
+bool DidGpuProtectionShrink(
+    bool prevWhole,
+    const std::vector<pc_compat::GpuWrittenResourceTracker::ByteRange>& prevRanges,
+    bool curWhole,
+    const std::vector<pc_compat::GpuWrittenResourceTracker::ByteRange>& curRanges) noexcept
+{
+    if (curWhole) {
+        return false;
+    }
+    if (prevWhole) {
+        return true;
+    }
+    size_t ci = 0u;
+    for (const auto& p : prevRanges) {
+        while (ci < curRanges.size() && curRanges[ci].end <= p.begin) {
+            ++ci;
+        }
+        if (ci >= curRanges.size() || curRanges[ci].begin > p.begin || curRanges[ci].end < p.end) {
+            return true;
+        }
+    }
+    return false;
 }
 
 UINT64 QueryRangeRadixMax(
@@ -541,7 +805,8 @@ bool ProbeCpuRangeIsWriteCombined(
     const UINT64 spanEnd = cpuStart + spanBytes;
     UINT64 cursor = cpuStart;
     bool sawAnyCommit = false;
-    constexpr uint32_t kMaxSegments = 256u;
+    bool sawNonMappedCommit = false;
+    constexpr uint32_t kMaxSegments = 512u;
     for (uint32_t seg = 0u; seg < kMaxSegments && cursor < spanEnd; ++seg) {
         MEMORY_BASIC_INFORMATION mbi{};
         if (::VirtualQuery(
@@ -552,6 +817,9 @@ bool ProbeCpuRangeIsWriteCombined(
         if (mbi.State == MEM_COMMIT) {
             if ((mbi.Protect & PAGE_WRITECOMBINE) != 0u) {
                 return true;
+            }
+            if (mbi.Type != MEM_MAPPED) {
+                sawNonMappedCommit = true;
             }
             sawAnyCommit = true;
         } else if (!allowReserveHoles || mbi.State != MEM_RESERVE) {
@@ -567,6 +835,11 @@ bool ProbeCpuRangeIsWriteCombined(
             return true;
         }
         cursor = segEnd;
+    }
+    // XMem physical section views (MEM_MAPPED) are always PAGE_READWRITE WB RAM
+    // even when RO-guard splits a large buffer into >512 VAD protection runs.
+    if (cursor < spanEnd && sawAnyCommit && !sawNonMappedCommit) {
+        return false;
     }
     return !sawAnyCommit || cursor < spanEnd;
 }
@@ -686,7 +959,8 @@ void ClassifyBufferDomainLocked(
         rec.SetDomain(SyncDomain::StreamingPool);
         rec.cpuBaseAddr = 0ull;
         rec.xmemVadBase = 0ull;
-        rec.cpuPagesWriteCombined = true;
+        // XMem streaming pool mappings use MapViewOfFile3(..., PAGE_READWRITE) WB RAM.
+        rec.cpuPagesWriteCombined = false;
         rec.nativeWwJournal = nullptr;
         rec.cachedStreamRemapEpoch = curStreamRemapEpoch;
         static_cast<void>(EnsureRoBlocksAllocated(rec));
@@ -713,8 +987,11 @@ void ClassifyBufferDomainLocked(
                     rec.cpuPagesWriteCombined = true;
                 } else {
                     rec.cpuPagesWriteCombined = ProbeCpuRangeIsWriteCombined(
-                        cpuStart, rec.effectiveSpan, /*allowReserveHoles=*/false);
+                        cpuStart, rec.effectiveSpan, /*allowReserveHoles=*/true);
                 }
+            } else if (haveCpuMbi && cpuMbi.State == MEM_RESERVE) {
+                rec.cpuPagesWriteCombined = ProbeCpuRangeIsWriteCombined(
+                    cpuStart, rec.effectiveSpan, /*allowReserveHoles=*/true);
             } else {
                 rec.cpuPagesWriteCombined = true;
             }
@@ -765,7 +1042,8 @@ void ClassifyBufferDomainLocked(
                 rec.cpuBaseAddr = rec.titleBaseAddr;
                 rec.SetDomain(SyncDomain::XmemWriteWatch);
                 rec.nativeWwJournal = nullptr;
-                rec.cpuPagesWriteCombined = true;
+                rec.cpuPagesWriteCombined = ProbeCpuRangeIsWriteCombined(
+                    rec.titleBaseAddr, rec.effectiveSpan, /*allowReserveHoles=*/true);
                 MEMORY_BASIC_INFORMATION wwMbi{};
                 if (::VirtualQuery(
                         reinterpret_cast<LPCVOID>(static_cast<uintptr_t>(rec.titleBaseAddr)),
@@ -789,7 +1067,8 @@ void ClassifyBufferDomainLocked(
                         umaCpu, rec.effectiveSpan, /*allowReserveHoles=*/true);
                 } else {
                     rec.cpuBaseAddr = 0ull;
-                    rec.cpuPagesWriteCombined = true;
+                    rec.cpuPagesWriteCombined = ProbeCpuRangeIsWriteCombined(
+                        rec.titleBaseAddr, rec.effectiveSpan, /*allowReserveHoles=*/true);
                 }
                 rec.xmemVadBase = 0ull;
                 rec.SetDomain(SyncDomain::SectionOrNoWw);
@@ -1018,7 +1297,14 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                         }
                     }
                 }
-                if (domainEpochClean) {
+                const bool projectedProtectionClean = !binding.isProjectedBuffer || [&]() noexcept {
+                    const auto& gpuTrk = pc_compat::GpuWrittenResourceTracker::Instance();
+                    return (rec->projectedLastReclaimEpoch != UINT64_MAX &&
+                            rec->projectedLastReclaimEpoch == gpuTrk.CpuReclaimEpoch()) ||
+                           (rec->projectedLastGpuShardEpoch != UINT64_MAX &&
+                            rec->projectedLastGpuShardEpoch == gpuTrk.ShardWriteEpoch(nativeBuffer));
+                }();
+                if (domainEpochClean && projectedProtectionClean) {
                     auto& roGuard = pc_compat::ScarlettReadOnlyPageGuard::SharedInstance();
                     if (rec->roSummaryAllCleanArmed && rec->roSummarySyncedEpoch > 0ull) {
                         const uint64_t prevSeq = rec->roSummaryFaultSeq.load(std::memory_order_acquire);
@@ -1253,7 +1539,7 @@ UmaBufferRefreshResult SyncBufferRangeNow(
     if (!rec->initialized.load(std::memory_order_acquire)) {
         // Immediate callers never went through RecordListDeferredBufferRef; respect existing
         // GPU-written ranges during initial landing.
-        rec->initialWasGpuWritten = true;
+        rec->initialWasGpuWritten.store(true, std::memory_order_release);
     }
     const bool wasLandedBeforeSync =
         rec->initialized.load(std::memory_order_acquire) &&
@@ -1347,7 +1633,14 @@ UmaBufferRefreshResult SyncBufferRangeNow(
 
     // If SectionOrNoWw merely revalidated its per-section RO proofs across an unrelated
     // XMem texture streaming bump, return UpToDate immediately if fault log & radix are clean.
-    if (roSummaryRevalidated && !ctx.forceRescan && rec->radixLeavesPreAllocated) {
+    const bool projectedRevalClean = !binding.isProjectedBuffer || [&]() noexcept {
+        const auto& gpuTrk = pc_compat::GpuWrittenResourceTracker::Instance();
+        return (rec->projectedLastReclaimEpoch != UINT64_MAX &&
+                rec->projectedLastReclaimEpoch == gpuTrk.CpuReclaimEpoch()) ||
+               (rec->projectedLastGpuShardEpoch != UINT64_MAX &&
+                rec->projectedLastGpuShardEpoch == gpuTrk.ShardWriteEpoch(nativeBuffer));
+    }();
+    if (roSummaryRevalidated && projectedRevalClean && !ctx.forceRescan && rec->radixLeavesPreAllocated) {
         auto& roGuard = pc_compat::ScarlettReadOnlyPageGuard::SharedInstance();
         if (rec->roSummaryAllCleanArmed && rec->roSummarySyncedEpoch > 0ull) {
             const uint64_t prevSeq = rec->roSummaryFaultSeq.load(std::memory_order_relaxed);
@@ -1512,11 +1805,23 @@ UmaBufferRefreshResult SyncBufferRangeNow(
         // Conservative fail-safe on OOM.
         gpuWhole = true;
     }
+    const UINT64 curCpuReclaimEpoch = binding.isProjectedBuffer ? gpuTracker.CpuReclaimEpoch() : 0ull;
+    const UINT64 curProjGpuShardEpoch = binding.isProjectedBuffer ? gpuTracker.ShardWriteEpoch(nativeBuffer) : 0ull;
+    static const std::vector<pc_compat::GpuWrittenResourceTracker::ByteRange> kEmptyGpuRanges;
+    const bool projectedGpuProtectionShrank = binding.isProjectedBuffer &&
+        rec->projectedLastReclaimEpoch != UINT64_MAX &&
+        rec->projectedLastReclaimEpoch != curCpuReclaimEpoch &&
+        rec->projectedLastGpuShardEpoch != curProjGpuShardEpoch &&
+        DidGpuProtectionShrink(
+            rec->projectedLastGpuWhole, rec->projectedLastGpuRanges,
+            gpuWhole && (hasAnyGpuWritten || FAILED(gpuSnapHr)),
+            hasAnyGpuWritten ? tls.gpuWrittenRanges : kEmptyGpuRanges);
     // Only the VERY FIRST landing of a CPU-initialized buffer (before it ever landed once)
     // overrides a MarkWritten recorded in the same initial deferred command list (PHASE7A-DS-01).
     // On ALL subsequent submits (including later unlanded blocks of >4 MiB shared buffers),
     // GPU-written ranges are ALWAYS respected so GPU output is never clobbered by stale CPU RAM.
-    const bool isFirstLandingOfCpuInitBuffer = (!wasLandedBeforeSync && !rec->initialWasGpuWritten);
+    const bool isFirstLandingOfCpuInitBuffer =
+        (!wasLandedBeforeSync && !rec->initialWasGpuWritten.load(std::memory_order_acquire));
     // A projected window can share an already-active native backing. Its first
     // landing cannot claim bytes written through another view of that backing.
     const bool respectGpuWritten = binding.isProjectedBuffer
@@ -1546,10 +1851,66 @@ UmaBufferRefreshResult SyncBufferRangeNow(
         size_t lastBlk = 0u;
         UINT64 epoch = 0ull;
     };
+    struct PendingProjectedBaselineCommit {
+        size_t page4kIdx = 0u;
+        size_t payloadOffset = 0u;
+        UINT64 pageLen = 0ull;
+        bool isNonZero = false;
+    };
+    struct PendingPartialGpuSubHashCommit {
+        size_t page4kIdx = 0u;
+        UINT64 rangeKey = 0ull;
+        UINT64 subHash = 0ull;
+        bool erase = false;
+    };
     std::vector<size_t> pendingUploadedPageBits;
     std::vector<PendingSubHashCommit> pendingSubHashes;
+    std::array<bool, 2> pendingBoundaryHashValid{};
+    std::array<UINT64, 2> pendingBoundaryHashVal{};
+    const size_t totalBufferPages4k =
+        static_cast<size_t>((rec->effectiveSpan + kSubPageBytes - 1ull) >> kSmallPageShift);
+    const size_t lastBufferPage4k = (totalBufferPages4k > 0u) ? (totalBufferPages4k - 1u) : 0u;
+    const bool hasUnalignedHeadPage =
+        !binding.isProjectedBuffer && ((rec->titleBaseAddr & (kSubPageBytes - 1ull)) != 0ull);
+    const bool hasUnalignedTailPage =
+        !binding.isProjectedBuffer &&
+        (((rec->titleBaseAddr + rec->effectiveSpan) & (kSubPageBytes - 1ull)) != 0ull);
+    const auto boundarySlotForPage = [&](size_t p) noexcept -> int {
+        if (p == 0u && (hasUnalignedHeadPage || (lastBufferPage4k == 0u && hasUnalignedTailPage))) {
+            return 0;
+        }
+        if (lastBufferPage4k > 0u && p == lastBufferPage4k && hasUnalignedTailPage) {
+            return 1;
+        }
+        return -1;
+    };
     std::vector<PendingRoCommit> pendingRoBlocks;
     std::vector<PendingBlockEpochCommit> pendingBlocksToAdvance;
+    std::vector<PendingProjectedBaselineCommit> pendingProjectedBaselines;
+    std::vector<std::byte> pendingProjectedBaselinePayload;
+    std::vector<PendingPartialGpuSubHashCommit> pendingPartialGpuSubHashes;
+    std::vector<pc_compat::GpuWrittenResourceTracker::ByteRange> pendingGpuClears;
+    const UINT64 nativeResourceWidth = (binding.isProjectedBuffer && hasAnyGpuWritten)
+        ? nativeBuffer->GetDesc().Width
+        : rec->effectiveSpan;
+    const bool supportsChangedRunsBaseline = binding.isProjectedBuffer;
+    const auto queueProjectedBaseline = [&](size_t p, const std::byte* data, UINT64 len, bool isNonZero) noexcept {
+        if (!supportsChangedRunsBaseline || len == 0ull) {
+            return;
+        }
+        try {
+            size_t payloadOff = 0u;
+            if (isNonZero && data) {
+                payloadOff = pendingProjectedBaselinePayload.size();
+                pendingProjectedBaselinePayload.insert(
+                    pendingProjectedBaselinePayload.end(),
+                    data, data + static_cast<size_t>(len));
+            }
+            pendingProjectedBaselines.push_back(
+                PendingProjectedBaselineCommit{p, payloadOff, len, isNonZero});
+        } catch (...) {
+        }
+    };
     PendingBlockRangeAdvance pendingRangeAdvance{};
     UINT64 pendingFloorEpoch = 0ull;
     bool advanceWholeEpoch = false;
@@ -1578,6 +1939,76 @@ UmaBufferRefreshResult SyncBufferRangeNow(
         return ReadTitleUmaRange(rec->titleBaseAddr + pageOff, tls.pageReadBuf.data(), static_cast<size_t>(pageLen));
     };
 
+    // Windows MEM_WRITE_WATCH marks virgin demand-zero PTEs dirty on the very first
+    // read (MiResolveDemandZeroFault). Pre-touching committed pages that
+    // scanInitial4kPage() is about to read BEFORE resetting/draining WriteWatch
+    // guarantees initial scans never leave false kernel WriteWatch dirty bits on
+    // untouched zero pages (which would otherwise overwrite subsequent GPU output
+    // with all-zeros on the very next submit), while staying 100% linearizable for
+    // any concurrent CPU write during scanInitial4kPage().
+    const auto preTouchDemandZeroPages = [&](size_t pFirst, size_t pLast,
+                                             size_t* outMaxReserveEndPage = nullptr) noexcept -> bool {
+        if (outMaxReserveEndPage) {
+            *outMaxReserveEndPage = 0u;
+        }
+        if ((rec->domain != SyncDomain::XmemWriteWatch && rec->domain != SyncDomain::NativeWriteWatch) ||
+            rec->cpuBaseAddr < 0x10000ull || pFirst > pLast) {
+            return false;
+        }
+        bool touchedAny = false;
+        for (size_t p = pFirst; p <= pLast; ++p) {
+            const UINT64 pageOff = static_cast<UINT64>(p) << kSmallPageShift;
+            if (pageOff >= rec->effectiveSpan || pageOff > UINT64_MAX - rec->cpuBaseAddr) {
+                break;
+            }
+            const UINT64 pageLen = (std::min)(kSubPageBytes, rec->effectiveSpan - pageOff);
+            const int bSlot = boundarySlotForPage(p);
+            const bool initialFullGpu = respectGpuWritten &&
+                ClassifyPageGpuWritten(pageOff, pageLen, gpuWhole, tls.gpuWrittenRanges) == PageGpuCoverage::Full;
+            if (initialFullGpu && !binding.isProjectedBuffer && bSlot < 0) {
+                continue;
+            }
+            const UINT64 pageCpu = rec->cpuBaseAddr + pageOff;
+            std::byte dummy{};
+            if (CopyCpuUmaRangeGuarded(pageCpu, &dummy, 1u)) {
+                touchedAny = true;
+                if (pageLen > 1ull && (pageLen - 1ull) <= UINT64_MAX - pageCpu) {
+                    const UINT64 lastByteCpu = pageCpu + (pageLen - 1ull);
+                    if ((lastByteCpu >> kSmallPageShift) != (pageCpu >> kSmallPageShift)) {
+                        static_cast<void>(CopyCpuUmaRangeGuarded(lastByteCpu, &dummy, 1u));
+                    }
+                }
+                continue;
+            }
+            if (rec->domain == SyncDomain::XmemWriteWatch) {
+                MEMORY_BASIC_INFORMATION mbi{};
+                if (::VirtualQuery(
+                        reinterpret_cast<LPCVOID>(static_cast<uintptr_t>(pageCpu)),
+                        &mbi, sizeof(mbi)) == sizeof(mbi) &&
+                    mbi.State == MEM_RESERVE && mbi.RegionSize > 0u) {
+                    const UINT64 regBase = static_cast<UINT64>(reinterpret_cast<uintptr_t>(mbi.BaseAddress));
+                    if (regBase <= pageCpu && mbi.RegionSize <= UINT64_MAX - regBase) {
+                        const UINT64 regEnd = regBase + static_cast<UINT64>(mbi.RegionSize);
+                        if (regEnd > pageCpu) {
+                            const UINT64 remPages = (regEnd - pageCpu) >> kSmallPageShift;
+                            if (remPages > 1ull) {
+                                const size_t skip = static_cast<size_t>(remPages - 1ull);
+                                if (outMaxReserveEndPage) {
+                                    const size_t resEnd = (skip <= SIZE_MAX - p) ? (p + skip) : SIZE_MAX;
+                                    if (resEnd > *outMaxReserveEndPage) {
+                                        *outMaxReserveEndPage = resEnd;
+                                    }
+                                }
+                                p += (std::min)(skip, pLast - p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return touchedAny;
+    };
+
     const auto scanInitial4kPage = [&](size_t p, bool& ioReadFailed, size_t* outSkipReservePages = nullptr) noexcept {
         if (outSkipReservePages) {
             *outSkipReservePages = 0u;
@@ -1585,12 +2016,24 @@ UmaBufferRefreshResult SyncBufferRangeNow(
         ++totalPagesInspected;
         const UINT64 pageOff = static_cast<UINT64>(p) << kSmallPageShift;
         const UINT64 pageLen = (std::min)(kSubPageBytes, rec->effectiveSpan - pageOff);
-        if (respectGpuWritten &&
-            ClassifyPageGpuWritten(pageOff, pageLen, gpuWhole, tls.gpuWrittenRanges) == PageGpuCoverage::Full) {
+        const int bSlot = boundarySlotForPage(p);
+        const bool initialFullGpu = respectGpuWritten &&
+            ClassifyPageGpuWritten(pageOff, pageLen, gpuWhole, tls.gpuWrittenRanges) == PageGpuCoverage::Full;
+        if (initialFullGpu && !binding.isProjectedBuffer) {
+            if (bSlot >= 0 && readDirectOrTitleUmaPage(pageOff, pageLen)) {
+                bool bNz = false;
+                pendingBoundaryHashVal[static_cast<size_t>(bSlot)] =
+                    HashAndProbePage(tls.pageReadBuf.data(), static_cast<size_t>(pageLen), bNz);
+                pendingBoundaryHashValid[static_cast<size_t>(bSlot)] = true;
+            }
             ++gpuSkippedPages;
             return;
         }
         if (!readDirectOrTitleUmaPage(pageOff, pageLen)) {
+            if (initialFullGpu) {
+                ++gpuSkippedPages;
+                return;
+            }
             // In partially committed MEM_WRITE_WATCH arenas, uncommitted MEM_RESERVE holes
             // are demand-zero and will be flagged automatically by GetWriteWatch once committed
             // and written by CPU; skip the entire reserved span without failing the scan.
@@ -1622,7 +2065,21 @@ UmaBufferRefreshResult SyncBufferRangeNow(
             ioReadFailed = true;
             return;
         }
-        const bool hasNonZero = HasNonZeroBytes(tls.pageReadBuf.data(), static_cast<size_t>(pageLen));
+        bool hasNonZero = false;
+        if (bSlot >= 0) {
+            pendingBoundaryHashVal[static_cast<size_t>(bSlot)] =
+                HashAndProbePage(tls.pageReadBuf.data(), static_cast<size_t>(pageLen), hasNonZero);
+            pendingBoundaryHashValid[static_cast<size_t>(bSlot)] = true;
+        } else {
+            hasNonZero = HasNonZeroBytes(tls.pageReadBuf.data(), static_cast<size_t>(pageLen));
+        }
+        if (initialFullGpu) {
+            // Seed projected CPU baseline WITHOUT uploading over GPU-owned bytes so
+            // subsequent CPU writes inside this page reclaim strictly changed byte runs.
+            queueProjectedBaseline(p, tls.pageReadBuf.data(), pageLen, hasNonZero);
+            ++gpuSkippedPages;
+            return;
+        }
         if (!binding.isProjectedBuffer && !hasNonZero && !rec->IsPageUploaded(p)) {
             g_stats.zeroPageSkips.fetch_add(1ull, std::memory_order_relaxed);
             return;
@@ -1637,6 +2094,9 @@ UmaBufferRefreshResult SyncBufferRangeNow(
             if (appended) {
                 pendingUploadedPageBits.push_back(p);
             }
+            if (binding.isProjectedBuffer) {
+                queueProjectedBaseline(p, tls.pageReadBuf.data(), pageLen, hasNonZero);
+            }
         } catch (...) {
         }
     };
@@ -1649,22 +2109,88 @@ UmaBufferRefreshResult SyncBufferRangeNow(
             ioReadFailed = true;
             return false;
         }
-        const bool hasNonZero = HasNonZeroBytes(tls.pageReadBuf.data(), static_cast<size_t>(pageLen));
-        const bool overlapsGpu = hasAnyGpuWritten &&
-            (ClassifyPageGpuWritten(pageOff, pageLen, gpuWhole, tls.gpuWrittenRanges) != PageGpuCoverage::None);
+        const int bSlot = boundarySlotForPage(p);
+        bool hasNonZero = false;
+        UINT64 boundaryHash = 0ull;
+        if (bSlot >= 0) {
+            boundaryHash = HashAndProbePage(tls.pageReadBuf.data(), static_cast<size_t>(pageLen), hasNonZero);
+        } else {
+            hasNonZero = HasNonZeroBytes(tls.pageReadBuf.data(), static_cast<size_t>(pageLen));
+        }
+        const PageGpuCoverage gpuCov = hasAnyGpuWritten
+            ? ClassifyPageGpuWritten(pageOff, pageLen, gpuWhole, tls.gpuWrittenRanges)
+            : PageGpuCoverage::None;
+        const bool overlapsGpu = (gpuCov != PageGpuCoverage::None);
+        if (!binding.isProjectedBuffer && respectGpuWritten && overlapsGpu &&
+            bSlot >= 0 && rec->hasBoundaryPageHash[static_cast<size_t>(bSlot)] &&
+            rec->boundaryPageHash[static_cast<size_t>(bSlot)] == boundaryHash) {
+            // Unaligned boundary OS 4 KiB page dirtied by an adjacent allocation outside
+            // this buffer: zero bytes inside [pageOff, pageOff + pageLen) changed, so
+            // preserve GPU-written ownership without uploading stale CPU bytes.
+            ++gpuSkippedPages;
+            return false;
+        }
         if (!binding.isProjectedBuffer && !hasNonZero && !rec->IsPageUploaded(p) && !overlapsGpu) {
+            if (bSlot >= 0) {
+                pendingBoundaryHashVal[static_cast<size_t>(bSlot)] = boundaryHash;
+                pendingBoundaryHashValid[static_cast<size_t>(bSlot)] = true;
+            }
             g_stats.zeroPageSkips.fetch_add(1ull, std::memory_order_relaxed);
             return false;
         }
         try {
-            if (binding.isProjectedBuffer && respectGpuWritten) {
-                if (!AppendPageExcludingGpuWritten(tls.dirtySlices, tls.dirtyPayload, pageOff,
-                        tls.pageReadBuf.data(), pageLen, gpuWhole, tls.gpuWrittenRanges, gpuSkippedPages)) return false;
-            } else {
-                AppendDirtySlice(tls.dirtySlices, tls.dirtyPayload, pageOff, tls.pageReadBuf.data(), pageLen);
+            if (binding.isProjectedBuffer) {
+                bool appended = false;
+                if (respectGpuWritten && overlapsGpu) {
+                    bool reclaimedAnyGpu = false;
+                    appended = AppendProjectedPageWithChangedRuns(
+                        tls.dirtySlices, tls.dirtyPayload, pendingGpuClears,
+                        nativeBaseOffset, pageOff, tls.pageReadBuf.data(), pageLen,
+                        rec->GetProjectedBaselineBytes(p), gpuWhole, tls.gpuWrittenRanges,
+                        /*includeNonGpuRanges=*/true, gpuSkippedPages, reclaimedAnyGpu);
+                    static_cast<void>(reclaimedAnyGpu);
+                } else {
+                    AppendDirtySlice(tls.dirtySlices, tls.dirtyPayload, pageOff, tls.pageReadBuf.data(), pageLen);
+                    appended = true;
+                }
+                queueProjectedBaseline(p, tls.pageReadBuf.data(), pageLen, hasNonZero);
+                if (!appended) {
+                    return false;
+                }
+                pendingUploadedPageBits.push_back(p);
+                return true;
             }
+            if (bSlot >= 0) {
+                pendingBoundaryHashVal[static_cast<size_t>(bSlot)] = boundaryHash;
+                pendingBoundaryHashValid[static_cast<size_t>(bSlot)] = true;
+            }
+            if (respectGpuWritten && gpuCov == PageGpuCoverage::Partial) {
+                UINT64 curRangeKey = 0ull;
+                UINT64 curSubHash = 0ull;
+                if (ComputePartialGpuSubrangeHash(
+                        tls.pageReadBuf.data(), pageOff, pageLen,
+                        tls.gpuWrittenRanges, curRangeKey, curSubHash)) {
+                    const auto pit = rec->partialGpuSubHashes.find(p);
+                    if (pit != rec->partialGpuSubHashes.end() &&
+                        pit->second.rangeKey == curRangeKey) {
+                        if (pit->second.subHash == curSubHash) {
+                            // CPU only modified the non-GPU half of this shared 4 KiB page.
+                            const bool appended = AppendPageExcludingGpuWritten(
+                                tls.dirtySlices, tls.dirtyPayload, pageOff,
+                                tls.pageReadBuf.data(), pageLen, gpuWhole, tls.gpuWrittenRanges, gpuSkippedPages);
+                            if (appended) {
+                                pendingUploadedPageBits.push_back(p);
+                            }
+                            return appended;
+                        }
+                        pendingPartialGpuSubHashes.push_back(
+                            PendingPartialGpuSubHashCommit{p, 0ull, 0ull, /*erase=*/true});
+                    }
+                }
+            }
+            AppendDirtySlice(tls.dirtySlices, tls.dirtyPayload, pageOff, tls.pageReadBuf.data(), pageLen);
             pendingUploadedPageBits.push_back(p);
-            if (!binding.isProjectedBuffer && clearGpuWritten && overlapsGpu) {
+            if (clearGpuWritten && overlapsGpu) {
                 static_cast<void>(gpuTracker.ClearWrittenRange(
                     nativeBuffer, pageOff, pageOff + pageLen, rec->effectiveSpan));
             }
@@ -1749,6 +2275,7 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                         return;
                     }
                     const UINT64 baseAligned = queryBase & ~(kSubPageBytes - 1ull);
+                    const bool baseUnaligned = (queryBase != baseAligned);
                     radix.ForEachDirtyPageSince(
                         queryBase, rec->effectiveSpan, rec->syncedEpoch,
                         [&](uint64_t dirtyPageVa, uint64_t pageEp) noexcept {
@@ -1757,6 +2284,9 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                             }
                             if (dirtyPageVa >= baseAligned) {
                                 const size_t p = static_cast<size_t>((dirtyPageVa - baseAligned) >> kSmallPageShift);
+                                if (baseUnaligned && p > 0u && (p - 1u) < totalPages4k) {
+                                    try { dirtyPages.push_back(p - 1u); } catch (...) {}
+                                }
                                 if (p < totalPages4k) {
                                     try { dirtyPages.push_back(p); } catch (...) {}
                                 }
@@ -1787,7 +2317,21 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                     advanceWholeEpoch = true;
                 }
             } else {
-                // Initial upload (or forceRescan): sample radix max BEFORE reading CPU bytes.
+                // Initial upload (or forceRescan): pre-touch demand-zero pages and drain
+                // WriteWatch BEFORE sampling initMaxEp & reading CPU bytes.
+                if (rec->cpuBaseAddr >= 0x10000ull && totalPages4k > 0u &&
+                    preTouchDemandZeroPages(0u, totalPages4k - 1u)) {
+                    const UINT64 spanStart = rec->cpuBaseAddr;
+                    const UINT64 spanEnd = (rec->effectiveSpan <= UINT64_MAX - spanStart)
+                        ? (spanStart + rec->effectiveSpan)
+                        : UINT64_MAX;
+                    const pc_compat::ScarlettWriteWatchJournal::XmemPageRange touchSpan{
+                        static_cast<uintptr_t>(spanStart),
+                        static_cast<uintptr_t>(spanEnd),
+                        static_cast<uintptr_t>(rec->xmemVadBase)};
+                    static_cast<void>(GetWriteWatchJournal().DrainXmemRangesToRadix(
+                        std::span<const pc_compat::ScarlettWriteWatchJournal::XmemPageRange>(&touchSpan, 1u)));
+                }
                 const UINT64 initMaxEp = QueryRangeRadixMax(
                     radix, rec->titleBaseAddr, rec->cpuBaseAddr, 0ull, rec->effectiveSpan);
                 bool anyReadFailed = false;
@@ -1852,11 +2396,19 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                         return;
                     }
                     const UINT64 baseAligned = baseVa & ~(kSubPageBytes - 1ull);
+                    const bool baseUnaligned = (baseVa != baseAligned);
                     radix.ForEachDirtyPageSince(
                         baseVa + spanBlkBegin, spanBlkEnd - spanBlkBegin, minBlkEp,
                         [&](uint64_t dirtyPageVa, uint64_t pageEp) noexcept {
                             if (dirtyPageVa >= baseAligned) {
                                 const size_t p = static_cast<size_t>((dirtyPageVa - baseAligned) >> kSmallPageShift);
+                                if (baseUnaligned && p > 0u) {
+                                    const size_t prevP = p - 1u;
+                                    if (prevP >= spanFirstPage && prevP <= spanLastPage &&
+                                        pageEp > rec->EffectiveBlockEpoch(prevP >> 4u)) {
+                                        try { tls.wwDirtyPages.emplace_back(prevP, pageEp); } catch (...) {}
+                                    }
+                                }
                                 if (p >= spanFirstPage && p <= spanLastPage) {
                                     const size_t b = p >> 4u;
                                     if (pageEp > rec->EffectiveBlockEpoch(b)) {
@@ -1936,6 +2488,58 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                     g_stats.writeWatchDirty.fetch_add(uploadedDirty, std::memory_order_relaxed);
                 }
             } else {
+                // Pre-touch committed pages in unlanded 64 KiB blocks and drain them ONCE
+                // before scanInitial4kPage() so demand-zero read faults never leave false
+                // kernel WriteWatch dirty bits on virgin zero pages.
+                if (rec->cpuBaseAddr >= 0x10000ull) {
+                    std::vector<pc_compat::ScarlettWriteWatchJournal::XmemPageRange> touchSpans;
+                    size_t skipReserveBlkEnd = 0u;
+                    for (size_t b = firstBlk; b <= lastBlk; ++b) {
+                        if (b < skipReserveBlkEnd) {
+                            continue;
+                        }
+                        if (!ctx.forceRescan && rec->EffectiveBlockEpoch(b) != 0ull) {
+                            continue;
+                        }
+                        const UINT64 blkOff = static_cast<UINT64>(b) << kLargePageShift;
+                        const UINT64 blkEnd = (std::min)(rec->effectiveSpan, blkOff + kTitlePageBytes);
+                        if (blkEnd <= blkOff || blkOff > UINT64_MAX - rec->cpuBaseAddr) {
+                            continue;
+                        }
+                        const size_t pFirst = static_cast<size_t>(blkOff >> kSmallPageShift);
+                        const size_t pLast = static_cast<size_t>((blkEnd - 1ull) >> kSmallPageShift);
+                        size_t maxResEndPage = 0u;
+                        if (preTouchDemandZeroPages(pFirst, pLast, &maxResEndPage)) {
+                            const UINT64 sStart = rec->cpuBaseAddr + blkOff;
+                            const UINT64 sEnd = (blkEnd <= UINT64_MAX - rec->cpuBaseAddr)
+                                ? (rec->cpuBaseAddr + blkEnd)
+                                : UINT64_MAX;
+                            try {
+                                if (!touchSpans.empty() &&
+                                    static_cast<uintptr_t>(sStart) <= touchSpans.back().end) {
+                                    if (static_cast<uintptr_t>(sEnd) > touchSpans.back().end) {
+                                        touchSpans.back().end = static_cast<uintptr_t>(sEnd);
+                                    }
+                                } else {
+                                    touchSpans.push_back(pc_compat::ScarlettWriteWatchJournal::XmemPageRange{
+                                        static_cast<uintptr_t>(sStart),
+                                        static_cast<uintptr_t>(sEnd),
+                                        static_cast<uintptr_t>(rec->xmemVadBase)});
+                                }
+                            } catch (...) {
+                            }
+                        }
+                        if (maxResEndPage > pLast) {
+                            const size_t resEndBlk = maxResEndPage >> 4u;
+                            if (resEndBlk > b) {
+                                skipReserveBlkEnd = (std::min)(lastBlk + 1u, resEndBlk);
+                            }
+                        }
+                    }
+                    if (!touchSpans.empty()) {
+                        static_cast<void>(GetWriteWatchJournal().DrainXmemRangesToRadix(touchSpans));
+                    }
+                }
                 UINT64 uploadedDirty = 0ull;
                 UINT64 cleanPagesSkipped = 0ull;
                 size_t cleanBumpMinBlk = SIZE_MAX;
@@ -2035,6 +2639,7 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                                 return;
                             }
                             const UINT64 baseAligned = baseVa & ~(kSubPageBytes - 1ull);
+                            const bool baseUnaligned = (baseVa != baseAligned);
                             radix.ForEachDirtyPageSince(
                                 baseVa + blkOff, blkLen, blkEp,
                                 [&](uint64_t dirtyPageVa, uint64_t pageEp) noexcept {
@@ -2043,6 +2648,9 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                                     }
                                     if (dirtyPageVa >= baseAligned) {
                                         const size_t p = static_cast<size_t>((dirtyPageVa - baseAligned) >> kSmallPageShift);
+                                        if (baseUnaligned && p > 0u && (p - 1u) >= pFirst && (p - 1u) <= pLast) {
+                                            try { tls.wwDirtyPages.emplace_back(p - 1u, pageEp); } catch (...) {}
+                                        }
                                         if (p >= pFirst && p <= pLast) {
                                             try { tls.wwDirtyPages.emplace_back(p, pageEp); } catch (...) {}
                                         }
@@ -2103,7 +2711,13 @@ UmaBufferRefreshResult SyncBufferRangeNow(
         tls.nativeWwDirty.clear();
         uint64_t obsEpoch = initialNativeWwEpoch;
         if (rec->syncedEpoch == 0ull || ctx.forceRescan) {
-            if (obsEpoch == 0ull) {
+            const size_t totalPages4k =
+                static_cast<size_t>((rec->effectiveSpan + kSubPageBytes - 1ull) >> kSmallPageShift);
+            const bool touchedDemandZero =
+                (rec->cpuBaseAddr >= 0x10000ull && totalPages4k > 0u) &&
+                preTouchDemandZeroPages(0u, totalPages4k - 1u);
+            if (obsEpoch == 0ull || touchedDemandZero) {
+                tls.nativeWwDirty.clear();
                 static_cast<void>(rec->nativeWwJournal->QueryDirtySubPagesDetailed(
                     reinterpret_cast<const void*>(static_cast<uintptr_t>(rec->cpuBaseAddr)),
                     static_cast<size_t>(rec->effectiveSpan),
@@ -2111,8 +2725,6 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                     tls.nativeWwDirty,
                     obsEpoch));
             }
-            const size_t totalPages4k =
-                static_cast<size_t>((rec->effectiveSpan + kSubPageBytes - 1ull) >> kSmallPageShift);
             bool anyReadFailed = false;
             for (size_t p = 0u; p < totalPages4k; ++p) {
                 scanInitial4kPage(p, anyReadFailed);
@@ -2177,9 +2789,10 @@ UmaBufferRefreshResult SyncBufferRangeNow(
             return result;
         }
         auto& roGuard = pc_compat::ScarlettReadOnlyPageGuard::SharedInstance();
-        // The private guard owns whole guest pages, which a projection need
-        // not own. Use the existing write-watch/hash paths for projected spans.
-        const bool roEnabled = !binding.isProjectedBuffer && roGuard.IsEnabled();
+        // Enable RO-guard on projected SectionOrNoWw buffers as well (teardown/revocation
+        // disarms armed pages cleanly, and DidGpuProtectionShrink detects external
+        // ClearWrittenRange without forcing brute-force WC hashing of clean 174 MiB heaps).
+        const bool roEnabled = roGuard.IsEnabled();
         const bool isStreaming = (rec->domain == SyncDomain::StreamingPool);
         ranRoDomain = true;
         preRoLoopFaultSeq = roGuard.CurrentFaultLogSeq();
@@ -2262,7 +2875,8 @@ UmaBufferRefreshResult SyncBufferRangeNow(
         UINT64 localRoCleanSkips = 0ull;
         size_t subsetHotBegin = 0u;
         size_t subsetHotEnd = 0u;
-        if (!isStreaming && !ctx.forceRescan && rec->roArmedSubsetValid &&
+        if (!isStreaming && !ctx.forceRescan && !projectedGpuProtectionShrank &&
+            rec->roArmedSubsetValid &&
             rec->radixLeavesPreAllocated && rec->roArmedSubsetMinEpoch > 0ull &&
             !rec->roUnarmedBlocks.empty() && firstBlk <= lastBlk &&
             (haveSpanRadixMax || haveSpanTitleRadixMax)) {
@@ -2454,7 +3068,7 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                     g_stats.profRoRevalTicks.fetch_add(UmaQpcNow() - singleRevalStart, std::memory_order_relaxed);
                 }
                 const bool radixClean = (blkSynced > 0ull && blkRadixMax <= blkSynced);
-                if (roClean && radixClean) {
+                if (roClean && radixClean && !projectedGpuProtectionShrank) {
                     ++localRoCleanSkips;
                     continue;
                 }
@@ -2480,8 +3094,14 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                         (peerSt.lastVehFaultEpoch > roBlk.roEpoch);
                     roBlk.armed = 0u;
                     roBlk.cleanHashStreak = 0u;
-                    if (roBlk.faultBackoff < 8u) {
-                        ++roBlk.faultBackoff;
+                    if (roFaultedThisBlock) {
+                        if (roBlk.faultBackoff < 8u) {
+                            ++roBlk.faultBackoff;
+                        }
+                    } else if (roBlk.faultBackoff == 0u) {
+                        // Sibling readback disarm (not a CPU VEH write fault) must not
+                        // escalate exponential backoff past 1 (2 clean passes).
+                        roBlk.faultBackoff = 1u;
                     }
                 }
             } else if (roBlk.armed == 2u) {
@@ -2492,9 +3112,11 @@ UmaBufferRefreshResult SyncBufferRangeNow(
 
             const bool radixWakeupThisBlock = (blkSynced > 0ull && blkRadixMax > blkSynced);
             const bool blockHasCpuReclaimEvent = roFaultedThisBlock || radixWakeupThisBlock;
-            const bool skipGpuWholeReadHash = isGpuWholeProtected && !blockHasCpuReclaimEvent;
+            const bool maySkipGpuWholeReadHash =
+                isGpuWholeProtected && !blockHasCpuReclaimEvent &&
+                (wasAlreadyArmedBeforeBlock || (roEnabled && !ctx.forceRescan && roBlk.faultBackoff == 0u));
 
-            if (!skipGpuWholeReadHash && !EnsureSubPageHashesAllocated(*rec)) {
+            if (!maySkipGpuWholeReadHash && !EnsureSubPageHashesAllocated(*rec)) {
                 g_stats.errors.fetch_add(1ull, std::memory_order_relaxed);
                 result.status = UmaBufferRefreshStatus::Error;
                 return result;
@@ -2504,7 +3126,8 @@ UmaBufferRefreshResult SyncBufferRangeNow(
             // non-streaming blocks, single-page fallback otherwise):
             const uint8_t reqStreak = requiredCleanStreakForBlock(roBlk);
             const bool roStabilityReady = (roBlk.cleanHashStreak >= reqStreak);
-            const bool roBudgetAllows = (!ioRoArmBudget || *ioRoArmBudget > 0u);
+            const bool roBudgetAllows = (!ioRoArmBudget ||
+                (roBlk.faultBackoff == 0u ? (*ioRoArmBudget > 0u) : (*ioRoArmBudget > 12u)));
             if (!armedBeforeRead && roEnabled && !ctx.forceRescan && roStabilityReady) {
                 if (b >= batchArmedBegin && b < batchArmedEnd) {
                     const auto& preArmed = batchArmedStates[b - batchArmedBegin];
@@ -2601,10 +3224,8 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                                 } else if (skipUnarmablePages > 0u) {
                                     // Contiguous uncommitted SEC_RESERVE / >2-alias / non-writable run:
                                     // back off all skipped blocks in O(1) without repeating single-page
-                                    // VirtualQuery + XMem lock probes on every block of every submit.
-                                    if (ioRoArmBudget && *ioRoArmBudget > 0u) {
-                                        --(*ioRoArmBudget);
-                                    }
+                                    // VirtualQuery + XMem lock probes on every block of every submit
+                                    // and without burning VirtualProtect budget for cold SectionOrNoWw blocks.
                                     g_stats.profRoArmFails.fetch_add(1ull, std::memory_order_relaxed);
                                     const size_t skipCount = (std::min)(skipUnarmablePages, lastBlk - b + 1u);
                                     for (size_t k = 0u; k < skipCount; ++k) {
@@ -2714,10 +3335,24 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                     : QueryBlockRadixMax(radix, titlePage, canonPage, cpuAliasPage),
                 1ull);
 
+            // When RO-guard was NOT continuously armed across the interval since the prior
+            // sync (e.g. block entered fault backoff/cooldown or remained unarmed), VEH could
+            // not fire on CPU writes. Never trust !roFaultedThisBlock to skip GPU-written
+            // pages; fall back to baseline-hash-diff reclaim so genuine CPU writes while
+            // RO-guard is disarmed are never silently dropped.
+            const bool roUnarmedWindow =
+                !wasAlreadyArmedBeforeBlock && (roBlk.faultBackoff > 0u || !armedBeforeRead);
+            const bool skipGpuWholeReadHash =
+                isGpuWholeProtected && !blockHasCpuReclaimEvent && !roUnarmedWindow;
+            if (!skipGpuWholeReadHash && !EnsureSubPageHashesAllocated(*rec)) {
+                g_stats.errors.fetch_add(1ull, std::memory_order_relaxed);
+                result.status = UmaBufferRefreshStatus::Error;
+                return result;
+            }
+
             // Whole-buffer GPU-written fast skip with ZERO CPU reads & ZERO CPU hashes:
             // GPU owns all bytes of this block and no CPU VEH fault / DirectStorage write
-            // occurred. Commit newly armed RO-guard (if armed above) so future CPU writes
-            // still fault VEH and reclaim cleanly.
+            // occurred while RO-guard remained continuously armed (or newly armed virgin).
             if (skipGpuWholeReadHash) {
                 const UINT64 blkPages4k =
                     ((blkBufEnd - 1ull) >> kSmallPageShift) - (blkBufBegin >> kSmallPageShift) + 1ull;
@@ -2744,7 +3379,7 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                         const UINT64 seedStartOff = static_cast<UINT64>(seedFirst) << kSmallPageShift;
                         const UINT64 seedEndOff = (std::min)(
                             rec->effectiveSpan, static_cast<UINT64>(seedLast + 1u) << kSmallPageShift);
-                        const bool useFastWbSeed = (!isStreaming && !rec->cpuPagesWriteCombined);
+                        const bool useFastWbSeed = !rec->cpuPagesWriteCombined;
                         pc_compat::uma_upload::UmaRangeProbeResult seedProbe{};
                         if (!isStreaming && rec->cpuBaseAddr >= 0x10000ull &&
                             seedStartOff <= UINT64_MAX - rec->cpuBaseAddr) {
@@ -2818,8 +3453,9 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                 continue;
             }
 
-            const UINT64 scanBegin = armedBeforeRead ? blkBufBegin : (std::max)(blkBufBegin, reqBegin);
-            const UINT64 scanEnd = armedBeforeRead ? blkBufEnd : (std::min)(blkBufEnd, reqEnd);
+            const bool scanWholeBlock = armedBeforeRead || radixWakeupThisBlock;
+            const UINT64 scanBegin = scanWholeBlock ? blkBufBegin : (std::max)(blkBufBegin, reqBegin);
+            const UINT64 scanEnd = scanWholeBlock ? blkBufEnd : (std::min)(blkBufEnd, reqEnd);
             if (scanEnd <= scanBegin) {
                 continue;
             }
@@ -2836,7 +3472,7 @@ UmaBufferRefreshResult SyncBufferRangeNow(
             const UINT64 scanSpanStartOff = static_cast<UINT64>(pFirst) << kSmallPageShift;
             const UINT64 scanSpanEndOff = (std::min)(
                 rec->effectiveSpan, static_cast<UINT64>(pLast + 1u) << kSmallPageShift);
-            const bool useFastWbHash = (!isStreaming && !rec->cpuPagesWriteCombined);
+            const bool useFastWbHash = !rec->cpuPagesWriteCombined;
             pc_compat::uma_upload::UmaRangeProbeResult blockProbe{};
             if (!isStreaming && rec->cpuBaseAddr >= 0x10000ull &&
                 scanSpanStartOff <= UINT64_MAX - rec->cpuBaseAddr) {
@@ -2934,12 +3570,12 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                             } catch (...) {
                             }
                             try {
-                                const bool appended = binding.isProjectedBuffer && respectGpuWritten
-                                    ? AppendPageExcludingGpuWritten(tls.dirtySlices, tls.dirtyPayload, pageOff,
-                                          tls.pageReadBuf.data(), pageLen, gpuWhole, tls.gpuWrittenRanges, gpuSkippedPages)
-                                    : (AppendDirtySlice(tls.dirtySlices, tls.dirtyPayload, pageOff,
-                                           tls.pageReadBuf.data(), pageLen), true);
-                                if (appended) pendingUploadedPageBits.push_back(p);
+                                AppendDirtySlice(tls.dirtySlices, tls.dirtyPayload, pageOff,
+                                                 tls.pageReadBuf.data(), pageLen);
+                                pendingUploadedPageBits.push_back(p);
+                                if (binding.isProjectedBuffer) {
+                                    queueProjectedBaseline(p, tls.pageReadBuf.data(), pageLen, stagedNz);
+                                }
                                 if (!binding.isProjectedBuffer && hasAnyGpuWritten &&
                                     (gpuWhole || ClassifyPageGpuWritten(pageOff, pageLen, false, tls.gpuWrittenRanges) != PageGpuCoverage::None)) {
                                     static_cast<void>(gpuTracker.ClearWrittenRange(
@@ -2968,32 +3604,67 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                 const bool pageRadixDirty = radixWakeupThisBlock &&
                     (QueryRangeRadixMax(radix, rec->titleBaseAddr, rec->cpuBaseAddr, pageOff, pageLen) > blkSynced);
                 const bool pageHasCpuReclaimEvent = roFaultedThisBlock || pageRadixDirty;
-                // Without a verified CPU reclaim event on THIS page (VEH RO fault on this
-                // block or per-4K DirectStorage radix mark), a fully GPU-written 4 KiB page
-                // must NEVER be overwritten with stale CPU bytes. When first arming RO-guard
-                // on <= 4 MiB buffers, record its baseline CPU hash once without uploading.
-                if (gpuCov == PageGpuCoverage::Full && !pageHasCpuReclaimEvent && !ctx.forceRescan) {
-                    if (armedBeforeRead && !wasAlreadyArmedBeforeBlock &&
-                        rec->effectiveSpan <= kWholeBufferSyncCapBytes && !rec->HasSubPageHash(p)) {
+                const bool hadHash = rec->HasSubPageHash(p);
+                // When RO-guard was disarmed for this block (backoff/cooldown/unarmable) and
+                // we already recorded a baseline CPU hash (plus exact 4 KiB baseline bytes
+                // for projected buffers), hash-diff proves a genuine CPU write without VEH
+                // and without clobbering untouched GPU-written pages.
+                const bool allowUnarmedHashDiffReclaim =
+                    roUnarmedWindow && hadHash &&
+                    (!binding.isProjectedBuffer || rec->GetProjectedBaselineBytes(p) != nullptr);
+                // Without a verified CPU reclaim event or baseline-hash-diff proof on THIS page,
+                // a fully GPU-written 4 KiB page must NEVER be overwritten with stale CPU bytes.
+                // Seed its baseline CPU hash (and exact 4 KiB bytes for projected buffers) once
+                // without uploading so subsequent genuine CPU writes reclaim cleanly.
+                if (gpuCov == PageGpuCoverage::Full && !pageHasCpuReclaimEvent &&
+                    !allowUnarmedHashDiffReclaim && !ctx.forceRescan) {
+                    const bool shouldSeedBaselineHash = !hadHash &&
+                        (roUnarmedWindow || (armedBeforeRead && !wasAlreadyArmedBeforeBlock));
+                    if (shouldSeedBaselineHash) {
                         UINT64 seedHash = 0ull;
                         bool seedNonZero = false;
                         bool seeded = false;
-                        if (blockProbe.readable && blockProbe.cpuVa >= 0x10000ull) {
-                            seeded = HashAndProbeCpuUmaRangeGuarded(
-                                blockProbe.cpuVa + (pageOff - scanSpanStartOff),
-                                static_cast<size_t>(pageLen), seedHash, seedNonZero, useFastWbHash);
-                        }
-                        if (!seeded &&
-                            ReadTitleUmaRange(
-                                rec->titleBaseAddr + pageOff, tls.pageReadBuf.data(),
-                                static_cast<size_t>(pageLen))) {
-                            seedHash = HashAndProbePageForDomain(
-                                tls.pageReadBuf.data(), static_cast<size_t>(pageLen), seedNonZero, useFastWbHash);
-                            seeded = true;
+                        if (binding.isProjectedBuffer) {
+                            // Capture exact 4 KiB CPU baseline bytes alongside the hash so
+                            // subsequent CPU writes inside this projected GPU-written page diff
+                            // and upload strictly changed byte runs without clobbering siblings.
+                            if (blockProbe.readable && blockProbe.cpuVa >= 0x10000ull) {
+                                seeded = CopyCpuUmaRangeGuarded(
+                                    blockProbe.cpuVa + (pageOff - scanSpanStartOff),
+                                    tls.pageReadBuf.data(), static_cast<size_t>(pageLen));
+                            }
+                            if (!seeded) {
+                                seeded = ReadTitleUmaRange(
+                                    rec->titleBaseAddr + pageOff, tls.pageReadBuf.data(),
+                                    static_cast<size_t>(pageLen));
+                            }
+                            if (seeded) {
+                                seedHash = HashAndProbePageForDomain(
+                                    tls.pageReadBuf.data(), static_cast<size_t>(pageLen), seedNonZero, useFastWbHash);
+                                queueProjectedBaseline(p, tls.pageReadBuf.data(), pageLen, seedNonZero);
+                            }
+                        } else {
+                            if (blockProbe.readable && blockProbe.cpuVa >= 0x10000ull) {
+                                seeded = HashAndProbeCpuUmaRangeGuarded(
+                                    blockProbe.cpuVa + (pageOff - scanSpanStartOff),
+                                    static_cast<size_t>(pageLen), seedHash, seedNonZero, useFastWbHash);
+                            }
+                            if (!seeded &&
+                                ReadTitleUmaRange(
+                                    rec->titleBaseAddr + pageOff, tls.pageReadBuf.data(),
+                                    static_cast<size_t>(pageLen))) {
+                                seedHash = HashAndProbePageForDomain(
+                                    tls.pageReadBuf.data(), static_cast<size_t>(pageLen), seedNonZero, useFastWbHash);
+                                seeded = true;
+                            }
                         }
                         if (seeded) {
+                            const UINT64 seedKey =
+                                (binding.isProjectedBuffer && rec->domain == SyncDomain::SectionOrNoWw)
+                                    ? UINT64_MAX
+                                    : 0ull;
                             try {
-                                pendingSubHashes.push_back(PendingSubHashCommit{p, seedHash});
+                                pendingSubHashes.push_back(PendingSubHashCommit{p, seedHash ^ seedKey});
                             } catch (...) {
                             }
                         }
@@ -3001,10 +3672,11 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                     ++gpuSkippedPages;
                     continue;
                 }
-                const bool hadHash = rec->HasSubPageHash(p);
                 const bool overlapsGpu = (gpuCov != PageGpuCoverage::None);
-                const UINT64 uploadHashKey = binding.isProjectedBuffer && rec->domain == SyncDomain::SectionOrNoWw
-                    ? ProjectedPageUploadHashKey(pageOff, pageLen, gpuCov, tls.gpuWrittenRanges) : 0ull;
+                const UINT64 uploadHashKey =
+                    (binding.isProjectedBuffer && rec->domain == SyncDomain::SectionOrNoWw)
+                        ? ProjectedPageUploadHashKey(pageOff, pageLen, gpuCov, tls.gpuWrittenRanges)
+                        : 0ull;
                 // Explicit per-4K DirectStorage / readback write over a GPU-written page
                 // must upload even if CPU RAM happens to match an older baseline hash.
                 const bool explicitDirectStorageOverGpu = overlapsGpu && pageRadixDirty && !isRealVehRoFault;
@@ -3103,26 +3775,87 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                     continue;
                 }
                 try {
-                    if ((!binding.isProjectedBuffer && pageHasCpuReclaimEvent) || !respectGpuWritten) {
-                        // Verified CPU mutation (VEH fault / per-4K DirectStorage wakeup) or CPU-only:
-                        // upload full page and surgically reclaim GPU ownership if overlapped.
-                        AppendDirtySlice(
-                            tls.dirtySlices, tls.dirtyPayload, pageOff, tls.pageReadBuf.data(), pageLen);
-                        pendingUploadedPageBits.push_back(p);
-                        if (!binding.isProjectedBuffer && hasAnyGpuWritten && (overlapsGpu || gpuWhole)) {
-                            static_cast<void>(gpuTracker.ClearWrittenRange(
-                                nativeBuffer, pageOff, pageOff + pageLen, rec->effectiveSpan));
+                    UINT64 commitUploadHash = uploadHash;
+                    if (binding.isProjectedBuffer) {
+                        bool appended = false;
+                        if (respectGpuWritten && overlapsGpu) {
+                            const size_t clearStartIdx = pendingGpuClears.size();
+                            bool reclaimedAnyGpu = false;
+                            appended = AppendProjectedPageWithChangedRuns(
+                                tls.dirtySlices, tls.dirtyPayload, pendingGpuClears,
+                                nativeBaseOffset, pageOff, tls.pageReadBuf.data(), pageLen,
+                                rec->GetProjectedBaselineBytes(p), gpuWhole, tls.gpuWrittenRanges,
+                                /*includeNonGpuRanges=*/true, gpuSkippedPages, reclaimedAnyGpu);
+                            if (reclaimedAnyGpu && rec->domain == SyncDomain::SectionOrNoWw) {
+                                commitUploadHash = h ^ ProjectedPageUploadHashKeyAfterClears(
+                                    nativeBaseOffset, pageOff, pageLen, gpuWhole,
+                                    tls.gpuWrittenRanges, pendingGpuClears, clearStartIdx);
+                            }
+                        } else {
+                            AppendDirtySlice(
+                                tls.dirtySlices, tls.dirtyPayload, pageOff, tls.pageReadBuf.data(), pageLen);
+                            appended = true;
                         }
-                    } else {
-                        // Respect partial GPU-written intervals when no reclaim event fired.
-                        const bool appended = AppendPageExcludingGpuWritten(
-                            tls.dirtySlices, tls.dirtyPayload, pageOff,
-                            tls.pageReadBuf.data(), pageLen, gpuWhole, tls.gpuWrittenRanges, gpuSkippedPages);
                         if (appended) {
                             pendingUploadedPageBits.push_back(p);
                         }
+                        queueProjectedBaseline(p, tls.pageReadBuf.data(), pageLen, hasNonZero);
+                    } else {
+                        bool allowFullPageGpuReclaim = false;
+                        if (explicitDirectStorageOverGpu) {
+                            allowFullPageGpuReclaim = true;
+                        } else if (respectGpuWritten && gpuCov == PageGpuCoverage::Partial) {
+                            UINT64 curRangeKey = 0ull;
+                            UINT64 curSubHash = 0ull;
+                            if (ComputePartialGpuSubrangeHash(
+                                    tls.pageReadBuf.data(), pageOff, pageLen,
+                                    tls.gpuWrittenRanges, curRangeKey, curSubHash)) {
+                                const auto pit = rec->partialGpuSubHashes.find(p);
+                                if (pit != rec->partialGpuSubHashes.end() &&
+                                    pit->second.rangeKey == curRangeKey) {
+                                    if (pit->second.subHash != curSubHash) {
+                                        // CPU genuinely mutated bytes inside the GPU-written
+                                        // subrange (e.g. ring wraparound): reclaim full 4 KiB
+                                        // page cleanly while preserving 0.0f DWORDs.
+                                        allowFullPageGpuReclaim = true;
+                                        pendingPartialGpuSubHashes.push_back(
+                                            PendingPartialGpuSubHashCommit{p, 0ull, 0ull, /*erase=*/true});
+                                    }
+                                } else {
+                                    // Seed baseline for this Partial GPU subrange without
+                                    // clobbering it; upload only non-GPU bytes below.
+                                    pendingPartialGpuSubHashes.push_back(
+                                        PendingPartialGpuSubHashCommit{p, curRangeKey, curSubHash, /*erase=*/false});
+                                }
+                            }
+                        } else {
+                            allowFullPageGpuReclaim =
+                                pageHasCpuReclaimEvent || allowUnarmedHashDiffReclaim;
+                        }
+                        if (!respectGpuWritten || !overlapsGpu || allowFullPageGpuReclaim) {
+                            // Verified CPU reclaim (full-page VEH/hash-diff, per-4K DirectStorage
+                            // wakeup, or verified CPU mutation inside a Partial GPU subrange) or
+                            // non-GPU page: upload full 4 KiB page and reclaim GPU ownership.
+                            AppendDirtySlice(
+                                tls.dirtySlices, tls.dirtyPayload, pageOff, tls.pageReadBuf.data(), pageLen);
+                            pendingUploadedPageBits.push_back(p);
+                            if (hasAnyGpuWritten && (overlapsGpu || gpuWhole)) {
+                                static_cast<void>(gpuTracker.ClearWrittenRange(
+                                    nativeBuffer, pageOff, pageOff + pageLen, rec->effectiveSpan));
+                                commitUploadHash = h;
+                            }
+                        } else {
+                            // Respect partial GPU-written intervals when CPU only wrote sibling
+                            // non-GPU bytes inside the same 4 KiB page.
+                            const bool appended = AppendPageExcludingGpuWritten(
+                                tls.dirtySlices, tls.dirtyPayload, pageOff,
+                                tls.pageReadBuf.data(), pageLen, gpuWhole, tls.gpuWrittenRanges, gpuSkippedPages);
+                            if (appended) {
+                                pendingUploadedPageBits.push_back(p);
+                            }
+                        }
                     }
-                    pendingSubHashes.push_back(PendingSubHashCommit{p, uploadHash});
+                    pendingSubHashes.push_back(PendingSubHashCommit{p, commitUploadHash});
                 } catch (...) {
                 }
             }
@@ -3173,11 +3906,14 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                 }
             } else {
                 anyRoUnarmedInLoop = true;
-                // Always advance blockSyncedEpoch to the pre-read radix watermark (even
-                // when RO-guard did not arm) so future DirectStorage marks wake this block.
-                try {
-                    pendingBlocksToAdvance.push_back(PendingBlockEpochCommit{b, postArmRadixEpoch});
-                } catch (...) {
+                // Advance blockSyncedEpoch ONLY when the full 64 KiB block was scanned
+                // so partial sub-block scans never swallow pending DirectStorage radix
+                // marks on sibling 4 KiB pages within the same block.
+                if (scanBegin <= blkBufBegin && scanEnd >= blkBufEnd) {
+                    try {
+                        pendingBlocksToAdvance.push_back(PendingBlockEpochCommit{b, postArmRadixEpoch});
+                    } catch (...) {
+                    }
                 }
                 if (!armedBeforeRead) {
                     if (!blockHadHashChange && blockPagesHashed > 0u) {
@@ -3210,6 +3946,72 @@ UmaBufferRefreshResult SyncBufferRangeNow(
         }
         for (const auto& sh : pendingSubHashes) {
             rec->SetSubPageHash(sh.page4kIdx, sh.hash);
+        }
+        for (size_t s = 0u; s < 2u; ++s) {
+            if (pendingBoundaryHashValid[s]) {
+                rec->boundaryPageHash[s] = pendingBoundaryHashVal[s];
+                rec->hasBoundaryPageHash[s] = true;
+            }
+        }
+        for (const auto& pb : pendingProjectedBaselines) {
+            const std::byte* src = (pb.isNonZero && pb.payloadOffset < pendingProjectedBaselinePayload.size())
+                ? (pendingProjectedBaselinePayload.data() + pb.payloadOffset)
+                : nullptr;
+            rec->StoreProjectedBaseline(pb.page4kIdx, src, static_cast<size_t>(pb.pageLen), pb.isNonZero);
+        }
+        for (const auto& psh : pendingPartialGpuSubHashes) {
+            if (psh.erase) {
+                rec->partialGpuSubHashes.erase(psh.page4kIdx);
+            } else {
+                try {
+                    if (rec->partialGpuSubHashes.size() >= BufferSyncRecord::kMaxPartialGpuSubHashes &&
+                        rec->partialGpuSubHashes.find(psh.page4kIdx) == rec->partialGpuSubHashes.end()) {
+                        rec->partialGpuSubHashes.clear();
+                    }
+                    rec->partialGpuSubHashes[psh.page4kIdx] =
+                        BufferSyncRecord::PartialGpuSubHashEntry{psh.rangeKey, psh.subHash};
+                } catch (...) {
+                }
+            }
+        }
+        for (const auto& clr : pendingGpuClears) {
+            if (clr.end > clr.begin) {
+                static_cast<void>(gpuTracker.ClearWrittenRange(
+                    nativeBuffer, clr.begin, clr.end, nativeResourceWidth));
+            }
+        }
+        if (binding.isProjectedBuffer) {
+            if (!pendingGpuClears.empty()) {
+                bool postWhole = false;
+                std::vector<pc_compat::GpuWrittenResourceTracker::ByteRange> postRanges;
+                const HRESULT postHr = gpuTracker.GetRangeSnapshot(nativeBuffer, postRanges, postWhole);
+                if (postHr == S_OK && !postWhole) {
+                    const UINT64 nativeEnd = nativeBaseOffset + rec->effectiveSpan;
+                    size_t cnt = 0u;
+                    for (const auto& r : postRanges) {
+                        if (r.end <= nativeBaseOffset) continue;
+                        if (r.begin >= nativeEnd) break;
+                        postRanges[cnt++] = {
+                            (std::max)(r.begin, nativeBaseOffset) - nativeBaseOffset,
+                            (std::min)(r.end, nativeEnd) - nativeBaseOffset};
+                    }
+                    postRanges.resize(cnt);
+                } else if (postHr != S_OK) {
+                    postWhole = FAILED(postHr);
+                    postRanges.clear();
+                }
+                rec->projectedLastGpuWhole = postWhole;
+                rec->projectedLastGpuRanges.swap(postRanges);
+            } else {
+                rec->projectedLastGpuWhole = gpuWhole && (hasAnyGpuWritten || FAILED(gpuSnapHr));
+                if (hasAnyGpuWritten && !gpuWhole) {
+                    rec->projectedLastGpuRanges = tls.gpuWrittenRanges;
+                } else {
+                    rec->projectedLastGpuRanges.clear();
+                }
+            }
+            rec->projectedLastReclaimEpoch = gpuTracker.CpuReclaimEpoch();
+            rec->projectedLastGpuShardEpoch = gpuTracker.ShardWriteEpoch(nativeBuffer);
         }
         size_t dirtyBlkMin = SIZE_MAX;
         size_t dirtyBlkMax = 0u;
@@ -3569,7 +4371,7 @@ UmaBufferRefreshResult SyncBufferRangeNow(
             g_stats.gpuWrittenSkips.fetch_add(gpuSkippedPages, std::memory_order_relaxed);
         }
         // Once initial sync completes, future dirty writes always override GPU-written ranges.
-        rec->initialWasGpuWritten = true;
+        rec->initialWasGpuWritten.store(true, std::memory_order_release);
     };
 
     if (guardedMappingGeneration &&
@@ -3642,13 +4444,23 @@ UmaBufferRefreshResult SyncBufferRangeNow(
 
     ID3D12Device* device = ctx.device;
     ComPtr<ID3D12Device> deviceHold;
+    if (FAILED(nativeBuffer->GetDevice(IID_PPV_ARGS(deviceHold.GetAddressOf()))) || !deviceHold) {
+        g_stats.errors.fetch_add(1ull, std::memory_order_relaxed);
+        result.status = UmaBufferRefreshStatus::Error;
+        return result;
+    }
     if (!device) {
-        if (FAILED(nativeBuffer->GetDevice(IID_PPV_ARGS(deviceHold.GetAddressOf()))) || !deviceHold) {
+        device = deviceHold.Get();
+    } else if (deviceHold.Get() != device) {
+        ComPtr<IUnknown> ctxDevUnk;
+        ComPtr<IUnknown> resDevUnk;
+        if (FAILED(device->QueryInterface(IID_PPV_ARGS(ctxDevUnk.GetAddressOf()))) ||
+            FAILED(deviceHold->QueryInterface(IID_PPV_ARGS(resDevUnk.GetAddressOf()))) ||
+            ctxDevUnk.Get() != resDevUnk.Get()) {
             g_stats.errors.fetch_add(1ull, std::memory_order_relaxed);
             result.status = UmaBufferRefreshStatus::Error;
             return result;
         }
-        device = deviceHold.Get();
     }
 
     ComPtr<ID3D12Resource> stagingRes;
@@ -3823,6 +4635,17 @@ UmaBufferRefreshResult RefreshUmaBufferRange(
         return result;
     }
     EnsureDirectStorageNotifyConnected();
+    ComPtr<ID3D12Resource> unwrappedNative;
+    if (nativeBuffer) {
+        bool wasWrapped = false;
+        if (!pc_compat::UnwrapScarlettNativeResource(nativeBuffer, unwrappedNative, &wasWrapped)) {
+            result.status = UmaBufferRefreshStatus::SkippedInvalid;
+            return result;
+        }
+        if (wasWrapped) {
+            nativeBuffer = unwrappedNative.Get();
+        }
+    }
     if (!nativeBuffer || titleBaseAddr < 0x10000ull || rangeBytes == 0ull ||
         (!isProjectedBuffer && nativeBaseOffset != 0ull) ||
         (isProjectedBuffer && (bindingToken == 0ull || backingBytes == 0ull ||
@@ -3874,11 +4697,17 @@ UmaBufferRefreshResult RefreshUmaBufferRange(
             if (!rec->initialized.load(std::memory_order_relaxed)) {
                 // Snapshot GPU-written ownership NOW (before any subsequent MarkWritten on
                 // this draw/dispatch) so CPU-initialized RW UAV buffers land cleanly at submit.
+                // Monotonic OR preserves any concurrent NoteSubmittedGpuWriteOnUmaBuffer(true).
                 auto& tracker = pc_compat::GpuWrittenResourceTracker::Instance();
-                rec->initialWasGpuWritten = ctx.requireGpuReadOnlyUpload ||
+                const bool alreadyGpuWritten =
+                    rec->initialWasGpuWritten.load(std::memory_order_acquire) ||
+                    ctx.requireGpuReadOnlyUpload ||
                     (isProjectedBuffer ? tracker.IsRangeWritten(nativeBuffer, nativeBaseOffset, backingBytes)
                                        : tracker.QueryOwnership(nativeBuffer).ownership !=
                                              pc_compat::GpuWrittenResourceTracker::ResourceOwnership::CpuOwned);
+                if (alreadyGpuWritten) {
+                    rec->initialWasGpuWritten.store(true, std::memory_order_release);
+                }
                 bool deferredLazy = false;
                 bool wholeGpuSkip = false;
                 if (!InitializeBufferRecordLocked(
@@ -3917,6 +4746,148 @@ UmaBufferRefreshResult RefreshUmaBufferRange(
     return SyncBufferRangeNow(
         ctx, rec, binding, nativeBuffer, titleBaseAddr, backingBytes, offsetBytes, rangeBytes,
         /*preDrainedRadixEpoch=*/0ull);
+}
+
+namespace {
+
+struct UmaXMemPageIdentityAbi {
+    UINT64 cpuVa;
+    UINT64 physicalPfn;
+};
+
+using PfnUmaQueryMappedIdentityRange = BOOL(WINAPI*)(
+    UINT64 startTitleVa, SIZE_T totalBytes,
+    UmaXMemPageIdentityAbi* outPages, UINT32 maxPages,
+    UINT32* outPageCount, UINT64* outMappingGen);
+
+PfnUmaQueryMappedIdentityRange ResolveUmaQueryMappedIdentityRange() noexcept
+{
+    static std::atomic<PfnUmaQueryMappedIdentityRange> s_fn{nullptr};
+    static std::atomic<HMODULE> s_checkedMod{nullptr};
+    auto fn = s_fn.load(std::memory_order_acquire);
+    if (!fn) {
+        if (const HMODULE mod = ::GetModuleHandleW(L"xmem.dll")) {
+            if (mod != s_checkedMod.load(std::memory_order_acquire)) {
+                fn = reinterpret_cast<PfnUmaQueryMappedIdentityRange>(
+                    ::GetProcAddress(mod, "XMemCompatQueryMappedIdentityRange"));
+                if (fn) {
+                    s_fn.store(fn, std::memory_order_release);
+                }
+                s_checkedMod.store(mod, std::memory_order_release);
+            }
+        }
+    }
+    return fn;
+}
+
+} // namespace
+
+bool CollectDeferredUmaSyncRangesForLists(
+    ID3D12Device* desktopDevice,
+    std::span<const UmaSubmittedListKey> submittedLists,
+    std::vector<DeferredUmaSyncRange>& outRanges) noexcept
+{
+    outRanges.clear();
+    if (!desktopDevice || !UmaBufferRefreshEnabled() || submittedLists.empty()) {
+        return false;
+    }
+    ThreadLocalScratch* const tlsPtr = TryGetTlsScratch();
+    if (!tlsPtr) {
+        return false;
+    }
+    auto& tls = *tlsPtr;
+    CollectDeferredBufferRefsForLists(desktopDevice, submittedLists, tls.submitBatchRefs);
+    if (tls.submitBatchRefs.empty()) {
+        return false;
+    }
+    const auto queryIdentityRange = ResolveUmaQueryMappedIdentityRange();
+    std::array<UmaXMemPageIdentityAbi, 64u> pageIdentities{};
+    std::vector<pc_compat::ReadbackPublicationRange> physScratch;
+    try {
+        outRanges.reserve(tls.submitBatchRefs.size() * 2u);
+        for (const auto& ref : tls.submitBatchRefs) {
+            if (ref.titleBaseAddr < 0x10000ull || ref.end <= ref.begin) {
+                continue;
+            }
+            const UINT64 span = ref.end - ref.begin;
+            if (ref.begin > UINT64_MAX - ref.titleBaseAddr ||
+                span > UINT64_MAX - (ref.titleBaseAddr + ref.begin)) {
+                continue;
+            }
+            const ID3D12Resource* const consumerNative = ref.nativeBuffer;
+            const UINT64 rawBegin = ref.titleBaseAddr + ref.begin;
+            outRanges.push_back(DeferredUmaSyncRange{
+                pc_compat::ReadbackPublicationRange{rawBegin, rawBegin + span}, consumerNative});
+            UINT64 cachedCpuBase = 0ull;
+            if (auto rec = ref.record.lock()) {
+                if (rec->initialized.load(std::memory_order_acquire)) {
+                    cachedCpuBase = rec->cpuBaseAddr;
+                }
+            }
+            if (cachedCpuBase >= 0x10000ull &&
+                cachedCpuBase != ref.titleBaseAddr &&
+                ref.begin <= UINT64_MAX - cachedCpuBase &&
+                span <= UINT64_MAX - (cachedCpuBase + ref.begin)) {
+                const UINT64 cpuBegin = cachedCpuBase + ref.begin;
+                outRanges.push_back(DeferredUmaSyncRange{
+                    pc_compat::ReadbackPublicationRange{cpuBegin, cpuBegin + span}, consumerNative});
+            }
+            // For <= 4 MiB spans (<= 64 x 64 KiB pages), include XMem physical PFN keys
+            // so cross-VA physical aliases match QueueWritebackTimeline::pendingReadbacks_.
+            if (queryIdentityRange && span <= kWholeBufferSyncCapBytes) {
+                UINT32 pageCount = 0u;
+                UINT64 mappingGen = 0ull;
+                if (queryIdentityRange(
+                        rawBegin, static_cast<SIZE_T>(span),
+                        pageIdentities.data(), static_cast<UINT32>(pageIdentities.size()),
+                        &pageCount, &mappingGen) != FALSE &&
+                    pageCount > 0u) {
+                    UINT64 curRaw = rawBegin;
+                    UINT64 rem = span;
+                    for (UINT32 pi = 0u; pi < pageCount && rem > 0ull; ++pi) {
+                        const UINT64 chunk = (std::min)(rem, kTitlePageBytes - (curRaw & (kTitlePageBytes - 1ull)));
+                        const auto& id = pageIdentities[pi];
+                        if (id.cpuVa >= 0x10000ull && id.cpuVa != curRaw && chunk <= UINT64_MAX - id.cpuVa) {
+                            outRanges.push_back(DeferredUmaSyncRange{
+                                pc_compat::ReadbackPublicationRange{id.cpuVa, id.cpuVa + chunk}, consumerNative});
+                        }
+                        if (id.physicalPfn != 0ull) {
+                            physScratch.clear();
+                            pc_compat::AppendReadbackPhysicalRange(
+                                physScratch, id.physicalPfn, id.cpuVa ? id.cpuVa : curRaw, chunk);
+                            for (const auto& pr : physScratch) {
+                                outRanges.push_back(DeferredUmaSyncRange{pr, consumerNative});
+                            }
+                        }
+                        curRaw += chunk;
+                        rem -= chunk;
+                    }
+                }
+            }
+        }
+    } catch (...) {
+        outRanges.clear();
+        return false;
+    }
+    if (outRanges.size() > 1u) {
+        std::sort(outRanges.begin(), outRanges.end(),
+            [](const DeferredUmaSyncRange& a, const DeferredUmaSyncRange& b) noexcept {
+                if (a.range.begin != b.range.begin) return a.range.begin < b.range.begin;
+                return a.nativeBuffer < b.nativeBuffer;
+            });
+        size_t used = 0u;
+        for (const auto& r : outRanges) {
+            if (used > 0u &&
+                outRanges[used - 1u].nativeBuffer == r.nativeBuffer &&
+                r.range.begin <= outRanges[used - 1u].range.end) {
+                outRanges[used - 1u].range.end = (std::max)(outRanges[used - 1u].range.end, r.range.end);
+            } else {
+                outRanges[used++] = r;
+            }
+        }
+        outRanges.resize(used);
+    }
+    return !outRanges.empty();
 }
 
 void SyncDeferredUmaBuffersForLists(
@@ -4071,21 +5042,18 @@ void SyncDeferredUmaBuffersForLists(
             const UINT64 spanEnd = (spanLen <= UINT64_MAX - spanStart)
                 ? (spanStart + spanLen)
                 : UINT64_MAX;
-            UINT64 bucketedVadKey = 0ull;
-            if (rec->xmemVadBase != 0ull && spanStart >= rec->xmemVadBase) {
-                constexpr UINT64 kVadBucketShift = 25u; // 32 MiB locality bucket
-                const UINT64 bucketIdx = (spanStart - rec->xmemVadBase) >> kVadBucketShift;
-                bucketedVadKey = rec->xmemVadBase ^ (bucketIdx * 0x9E3779B185EBCA87ull);
-                if (bucketedVadKey == 0ull) {
-                    bucketedVadKey = rec->xmemVadBase;
-                }
-            }
+            // Pass rec->xmemVadBase directly: DrainXmemRangesToRadix already caps
+            // same-VAD gap coalescing at kMaxSameVadGapBytes (4 MiB), so artificial
+            // 32 MiB bucket XOR splits only broke adjacent spans into extra syscalls.
+            const UINT64 vadKey = (rec->xmemVadBase != 0ull && spanStart >= rec->xmemVadBase)
+                ? rec->xmemVadBase
+                : 0ull;
             try {
                 const size_t xIdx = tlXmemRanges.size();
                 tlXmemRanges.push_back(pc_compat::ScarlettWriteWatchJournal::XmemPageRange{
                     static_cast<uintptr_t>(spanStart),
                     static_cast<uintptr_t>(spanEnd),
-                    static_cast<uintptr_t>(bucketedVadKey)});
+                    static_cast<uintptr_t>(vadKey)});
                 tlBatchToXmemIdx[i] = xIdx;
             } catch (...) {
             }
@@ -4132,9 +5100,9 @@ void SyncDeferredUmaBuffersForLists(
     batchCtx.device = desktopDevice;
     batchCtx.deferGpuCopyToPrologue = true;
     // Budget counts VirtualProtect SYSCALLS (each batched contiguous syscall arms up to
-    // 128 64-KiB pages = 8 MiB -> up to 96 MiB/submit with <= 12 syscalls, preventing
-    // Windows VAD/MM-lock contention with concurrent GetWriteWatch/VirtualQuery calls).
-    constexpr uint32_t kMaxRoArmSyscallsPerSubmit = 12u;
+    // 128 64-KiB pages = 8 MiB -> up to 192 MiB/submit with <= 24 syscalls; bottom 12
+    // syscalls are reserved for virgin cold blocks so faulting buffers never starve them).
+    constexpr uint32_t kMaxRoArmSyscallsPerSubmit = 24u;
     uint32_t submitRoArmBudget = kMaxRoArmSyscallsPerSubmit;
     for (size_t i = 0u; i < batch.size(); ++i) {
         const auto& ref = batch[i];

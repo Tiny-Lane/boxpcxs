@@ -179,8 +179,21 @@ UINT64 ResolveConfiguredMaxPoolBytes() noexcept
             return static_cast<UINT64>(mb) * 1024ull * 1024ull;
         }
     }
-    return 512ull * 1024ull * 1024ull;
+    return 112ull * 1024ull * 1024ull;
 }
+
+struct UmaRootPoolGlobalDiagAtomics {
+    std::atomic<UINT64> activeEntries{0ull};
+    std::atomic<UINT64> activeBytes{0ull};
+    std::atomic<UINT64> retiredEntries{0ull};
+    std::atomic<UINT64> retiredBytes{0ull};
+    std::atomic<UINT64> misses{0ull};
+    std::atomic<UINT64> evictions{0ull};
+    std::atomic<UINT64> inFlightEvictions{0ull};
+    std::atomic<UINT64> createdCount{0ull};
+    std::atomic<UINT64> createdBytes{0ull};
+};
+UmaRootPoolGlobalDiagAtomics g_umaRootDiag{};
 
 UINT64 ComputeZeroSpanHash(SIZE_T byteCount) noexcept
 {
@@ -209,10 +222,16 @@ bool CreateCommittedRootBuffer(
     const D3D12_RESOURCE_DESC desc{
         D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, widthBytes, 1u, 1u, 1u,
         DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, flags};
-    return SUCCEEDED(device->CreateCommittedResource(
-               &heap, D3D12_HEAP_FLAG_NONE, &desc, initialState, nullptr,
-               IID_PPV_ARGS(outBuf.GetAddressOf()))) &&
-           outBuf != nullptr;
+    if (FAILED(device->CreateCommittedResource(
+            &heap, D3D12_HEAP_FLAG_NONE, &desc, initialState, nullptr,
+            IID_PPV_ARGS(outBuf.GetAddressOf()))) || !outBuf) {
+        return false;
+    }
+    if (heapType == D3D12_HEAP_TYPE_DEFAULT) {
+        pc_compat::pool_core::AttachVramBudgetTag(
+            outBuf.Get(), widthBytes, pc_compat::pool_core::PoolBudgetKind::Internal);
+    }
+    return true;
 }
 
 template <typename EntryMapT, typename EntryPtrT>
@@ -246,7 +265,16 @@ EntryPtrT FindLivePoolEntryLocked(
         !cand->isDemandReserve &&
         cand->gpuWrittenMinOffset.load(std::memory_order_acquire) == UINT64_MAX &&
         cand->sizeBytes + tileBytes <= maxSpecMerge) {
-        return nullptr;
+        // In 1 MiB runtime tile mode, do not speculatively retire an in-flight
+        // keepAlive buffer just to extend lookahead while >= 256 KiB remain.
+        const bool skipInFlightSpec =
+            (tileBytes == (1ull * 1024ull * 1024ull)) &&
+            (remaining >= (256ull * 1024ull)) &&
+            cand->resource &&
+            !pc_compat::pool_core::IsComExclusivelyOwned(cand->resource.Get());
+        if (!skipInFlightSpec) {
+            return nullptr;
+        }
     }
     return cand;
 }
@@ -502,6 +530,7 @@ struct UmaRootBufferPool::PoolEntryData {
 
     UINT64 cpuBase = 0ull;
     UINT64 sizeBytes = 0ull;
+    UINT64 backingBytes = 0ull;
     D3D12_GPU_VIRTUAL_ADDRESS gpuVa = 0ull;
     D3D12_RESOURCE_DESC desc{};
     // Immutable after publication: in-flight shared_ptr readers may outlive eviction.
@@ -564,7 +593,10 @@ UmaRootBufferPool::TlsSet* UmaRootBufferPool::TlsSet::TryForAddress(
 UmaRootBufferPool::UmaRootBufferPool(
     UINT64 tileBytes,
     UINT64 maxPoolBytes) noexcept
-    : tileBytes_(NormalizeTileBytes(tileBytes)),
+    : tileBytes_(NormalizeTileBytes(
+          (maxPoolBytes == 0ull && tileBytes == kDefaultTileBytes)
+              ? (1ull * 1024ull * 1024ull)
+              : tileBytes)),
       maxPoolBytes_(maxPoolBytes == 0ull
           ? ResolveConfiguredMaxPoolBytes()
           : (maxPoolBytes >= kMinTileBytes ? maxPoolBytes : kMinTileBytes))
@@ -582,6 +614,12 @@ UmaRootBufferPool::~UmaRootBufferPool() noexcept
 UINT64 UmaRootBufferPool::ComputeSrvTileExtraTailBytes() const noexcept
 {
     const UINT64 availTail = (maxPoolBytes_ > tileBytes_) ? (maxPoolBytes_ - tileBytes_) : 0ull;
+    // In 1 MiB runtime tile mode, use a 512 KiB extra tail (1.5 MiB initial SRV tile
+    // instead of 2 MiB) to reduce cold-tile L1 VRAM while preserving 512 KiB lookahead
+    // and geometric expansion when walked.
+    if (tileBytes_ == (1ull * 1024ull * 1024ull) && maxPoolBytes_ >= (64ull * 1024ull * 1024ull)) {
+        return (std::min)(availTail, 512ull * 1024ull);
+    }
     constexpr UINT64 kDesiredExtraTail = 4ull * 1024ull * 1024ull;
     return (std::min)({tileBytes_, availTail, kDesiredExtraTail});
 }
@@ -589,15 +627,26 @@ UINT64 UmaRootBufferPool::ComputeSrvTileExtraTailBytes() const noexcept
 UINT64 UmaRootBufferPool::ComputeSrvMinLookaheadBytes() const noexcept
 {
     const UINT64 span = tileBytes_ + ComputeSrvTileExtraTailBytes();
+    // For 1 MiB runtime tiles, trigger speculative lookahead only in the final 512 KiB
+    // (instead of 1 MiB) to avoid premature keepAlive duplication on 2 MiB tiles.
+    if (tileBytes_ == (1ull * 1024ull * 1024ull) && maxPoolBytes_ >= (64ull * 1024ull * 1024ull)) {
+        return 512ull * 1024ull;
+    }
     constexpr UINT64 kDesiredLookahead = 3ull * 1024ull * 1024ull;
     return (std::max)(kMinTileBytes, (std::min)({tileBytes_, span / 2ull, kDesiredLookahead}));
 }
 
 UINT64 UmaRootBufferPool::ComputeMaxSpeculativeSrvMergeBytes() const noexcept
 {
-    constexpr UINT64 kCapBytes = 32ull * 1024ull * 1024ull;
+    // Scale speculative SRV merge ceiling with tile size (8 MiB for 1 MiB runtime
+    // tiles, preserving 32 MiB for 4 MiB explicit-tile callers/tests) so speculative
+    // coalescing never creates 32 MiB committed DEFAULT buffers that bloat keepAlive L1.
+    const UINT64 tileScaledCap = (tileBytes_ <= (4ull * 1024ull * 1024ull))
+        ? (tileBytes_ * 8ull)
+        : (32ull * 1024ull * 1024ull);
+    const UINT64 capBytes = (std::min)(tileScaledCap, 32ull * 1024ull * 1024ull);
     const UINT64 halfPool = maxPoolBytes_ / 2ull;
-    return (std::max)(tileBytes_, (std::min)(halfPool, kCapBytes));
+    return (std::max)(tileBytes_, (std::min)(halfPool, capBytes));
 }
 
 bool UmaRootBufferPool::NeedsSpeculativeSrvExpand(
@@ -610,6 +659,13 @@ bool UmaRootBufferPool::NeedsSpeculativeSrvExpand(
         !entry.truncatedAtTileEnd.load(std::memory_order_acquire) ||
         entry.isDemandReserve ||
         entry.gpuWrittenMinOffset.load(std::memory_order_acquire) != UINT64_MAX) {
+        return false;
+    }
+    if (tileBytes_ == (1ull * 1024ull * 1024ull) &&
+        maxPoolBytes_ >= (64ull * 1024ull * 1024ull) &&
+        remainingBytes >= (256ull * 1024ull) &&
+        entry.resource &&
+        !pc_compat::pool_core::IsComExclusivelyOwned(entry.resource.Get())) {
         return false;
     }
     return (entry.sizeBytes + tileBytes_) <= ComputeMaxSpeculativeSrvMergeBytes();
@@ -980,7 +1036,28 @@ bool UmaRootBufferPool::ResolveWithBounds(
         alignedReq);
     const UINT64 tileMask = tileBytes_ - 1ull;
     UINT64 tileBase = cpuVa & ~tileMask;
-    const UINT64 tileSpan = (std::max)(tileBytes_ + srvExtraTail, alignedReq);
+    UINT64 tileSpan = (std::max)(tileBytes_ + srvExtraTail, alignedReq);
+    // Geometric speculative expansion in 1 MiB runtime mode (2 -> 4 -> 8 MiB instead of
+    // 6 linear +1 MiB steps that pin 35 MiB of intermediate keepAlive buffers in VRAM).
+    if (isSpeculativeSrv &&
+        tileBytes_ == (1ull * 1024ull * 1024ull) &&
+        maxPoolBytes_ >= (64ull * 1024ull * 1024ull)) {
+        std::shared_lock<std::shared_mutex> peekLock(mutex_);
+        auto peekNext = entries_.upper_bound(cpuVa);
+        if (peekNext != entries_.begin()) {
+            const auto& prev = *std::prev(peekNext)->second;
+            if (cpuVa >= prev.cpuBase && cpuVa <= prev.cpuBase + prev.sizeBytes &&
+                prev.gpuWrittenMinOffset.load(std::memory_order_acquire) == UINT64_MAX &&
+                prev.sizeBytes >= tileSpan) {
+                const UINT64 maxSpecMerge = ComputeMaxSpeculativeSrvMergeBytes();
+                const UINT64 doubled = (std::min)(maxSpecMerge, prev.sizeBytes * 2ull);
+                if (doubled > prev.sizeBytes) {
+                    tileBase = prev.cpuBase;
+                    tileSpan = (std::max)(doubled, alignedReq);
+                }
+            }
+        }
+    }
     UINT64 tileEnd = (tileBase <= kMaxPtrVa - tileSpan) ? (tileBase + tileSpan) : kMaxPtrVa;
     if (tileEnd <= cpuVa || (tileEnd - cpuVa) < desiredAhead) {
         tileBase = cpuVa & ~(kMinTileBytes - 1ull);
@@ -1043,6 +1120,7 @@ bool UmaRootBufferPool::ResolveWithBounds(
         }
     };
 
+    UINT64 effectiveRegionBegin = regionBegin;
     UINT64 effectiveRegionEnd = regionEnd;
     if (!isDemandReserve) {
         mergeCommittedSpan(regionBegin, regionEnd);
@@ -1050,6 +1128,93 @@ bool UmaRootBufferPool::ResolveWithBounds(
     const UINT64 requiredEnd = cpuVa + effectiveMinBytes;
     const bool shouldWalkContiguous = isBoundsRecovery ||
         paramType == D3D12_ROOT_PARAMETER_TYPE_SRV;
+    // Walk backward across contiguous committed 64 KiB MEM_MAPPED views / RO-guard
+    // protection splits up to tileBase so mid-tile or descending root-SRV accesses
+    // map one full tile instead of creating fragmented <1 MiB buffers and triggering
+    // cascading in-flight coalesceOverlaps retirements.
+    if (shouldWalkContiguous && !isDemandReserve && regionBegin > tileBase) {
+        const UINT64 walkBackTarget = (std::max)(tileBase, kMinValidVa);
+        if (regionBegin > walkBackTarget) {
+            bool backXmemHandled = false;
+            if (mbi.Type == MEM_MAPPED) {
+                const UINT64 prefixBytes = regionBegin - walkBackTarget;
+                UINT64 probeCpu = 0ull;
+                const DWORD xmemState = pc_compat::mapped_identity::QueryUmaRange(
+                    walkBackTarget, static_cast<SIZE_T>(prefixBytes), &probeCpu);
+                if (xmemState == MEM_COMMIT && probeCpu == walkBackTarget) {
+                    mergeCommittedSpan(walkBackTarget, regionBegin);
+                    effectiveRegionBegin = walkBackTarget;
+                    backXmemHandled = true;
+                } else if (xmemState == MEM_RESERVE && (regionBegin & 0xFFFFull) == 0ull) {
+                    constexpr UINT64 kPage64k = 65536ull;
+                    UINT64 loChunks = 0ull;
+                    UINT64 hiChunks = prefixBytes / kPage64k;
+                    while (loChunks + 1ull < hiChunks) {
+                        const UINT64 midChunks = loChunks + ((hiChunks - loChunks) >> 1u);
+                        const UINT64 testLen = midChunks * kPage64k;
+                        const UINT64 testStart = regionBegin - testLen;
+                        UINT64 testCpu = 0ull;
+                        if (pc_compat::mapped_identity::QueryUmaRange(
+                                testStart, static_cast<SIZE_T>(testLen), &testCpu) == MEM_COMMIT &&
+                            testCpu == testStart) {
+                            loChunks = midChunks;
+                        } else {
+                            hiChunks = midChunks;
+                        }
+                    }
+                    if (loChunks > 0ull) {
+                        const UINT64 mappedLen = loChunks * kPage64k;
+                        effectiveRegionBegin = regionBegin - mappedLen;
+                        mergeCommittedSpan(effectiveRegionBegin, regionBegin);
+                    }
+                    backXmemHandled = true;
+                }
+            }
+            if (!backXmemHandled && mbi.AllocationBase != nullptr) {
+                UINT64 backAddr = regionBegin;
+                for (UINT step = 0u; step < 16u && backAddr > walkBackTarget; ++step) {
+                    MEMORY_BASIC_INFORMATION prevMbi{};
+                    if (!doVirtualQuery(backAddr - 1ull, prevMbi) ||
+                        prevMbi.State != MEM_COMMIT ||
+                        prevMbi.RegionSize == 0u ||
+                        prevMbi.AllocationBase != mbi.AllocationBase ||
+                        prevMbi.Type != mbi.Type) {
+                        break;
+                    }
+                    const UINT64 prevBegin = static_cast<UINT64>(reinterpret_cast<uintptr_t>(prevMbi.BaseAddress));
+                    if (prevMbi.RegionSize > kMaxPtrVa - prevBegin) {
+                        break;
+                    }
+                    const UINT64 prevEnd = prevBegin + static_cast<UINT64>(prevMbi.RegionSize);
+                    if (prevEnd != backAddr || prevBegin >= backAddr) {
+                        break;
+                    }
+                    bool prevWritable = uma_root_detail::IsWritableUmaProtect(prevMbi.Protect);
+                    if (!prevWritable &&
+                        (prevMbi.Type == MEM_MAPPED || prevMbi.Type == MEM_PRIVATE) &&
+                        uma_root_detail::IsReadableUmaProtect(prevMbi.Protect) &&
+                        uma_root_detail::IsWritableUmaProtect(prevMbi.AllocationProtect) &&
+                        pc_compat::ScarlettReadOnlyPageGuard::SharedInstance().QueryPageState(
+                            (backAddr - 1ull) & ~65535ull).armed != 0u) {
+                        prevWritable = true;
+                    }
+                    const bool prevOk = needWritable
+                        ? prevWritable
+                        : uma_root_detail::IsReadableUmaProtect(prevMbi.Protect);
+                    if (!prevOk) {
+                        break;
+                    }
+                    if (prevWritable) {
+                        isWritableMapping = true;
+                    }
+                    const UINT64 addBegin = (std::max)(prevBegin, walkBackTarget);
+                    mergeCommittedSpan(addBegin, backAddr);
+                    effectiveRegionBegin = addBegin;
+                    backAddr = addBegin;
+                }
+            }
+        }
+    }
     const UINT64 walkTargetEnd = shouldWalkContiguous
         ? (std::max)(requiredEnd, tileEnd)
         : requiredEnd;
@@ -1169,8 +1334,8 @@ bool UmaRootBufferPool::ResolveWithBounds(
     }
 
     UINT64 chunkBegin = (needWritable && !isBoundsRecovery)
-        ? (std::max)(regionBegin, cpuVa & ~15ull)
-        : (std::max)(tileBase, regionBegin);
+        ? (std::max)(effectiveRegionBegin, cpuVa & ~15ull)
+        : (std::max)(tileBase, effectiveRegionBegin);
     UINT64 chunkEnd = (std::min)(tileEnd, effectiveRegionEnd);
     bool expandedScratchTail = false;
     if (isBoundsRecovery && (chunkEnd <= cpuVa || (chunkEnd - cpuVa) < effectiveMinBytes)) {
@@ -1250,7 +1415,14 @@ bool UmaRootBufferPool::ResolveWithBounds(
             const UINT64 clampedAhead = (nextIt->second->cpuBase > cpuVa)
                 ? (nextIt->second->cpuBase - cpuVa)
                 : 0ull;
+            const bool skipInFlightNextMerge =
+                (tileBytes_ == (1ull * 1024ull * 1024ull)) &&
+                (maxPoolBytes_ >= (64ull * 1024ull * 1024ull)) &&
+                (clampedAhead >= (128ull * 1024ull)) &&
+                nextIt->second->resource &&
+                !pc_compat::pool_core::IsComExclusivelyOwned(nextIt->second->resource.Get());
             if (isSpeculativeSrv &&
+                !skipInFlightNextMerge &&
                 clampedAhead < srvMinLookahead &&
                 nextIt->second->gpuWrittenMinOffset.load(std::memory_order_acquire) == UINT64_MAX) {
                 const UINT64 nextEnd = nextIt->second->cpuBase + nextIt->second->sizeBytes;
@@ -1596,6 +1768,7 @@ bool UmaRootBufferPool::ResolveWithBounds(
         entry->sizeBytes = chunkSize;
         entry->gpuVa = baseGpuVa;
         entry->desc = buffer->GetDesc();
+        entry->backingBytes = (entry->desc.Width != 0ull) ? entry->desc.Width : chunkSize;
         entry->resource = std::move(buffer);
         entry->writable = isWritableMapping;
         entry->isDemandReserve = isDemandReserve && (entryCommittedSpanCount == 0u);
@@ -1707,6 +1880,8 @@ bool UmaRootBufferPool::ResolveWithBounds(
                     auto prefixEntry = std::make_shared<PoolEntryData>();
                     prefixEntry->cpuBase = prevBegin;
                     prefixEntry->sizeBytes = splitVa - prevBegin;
+                    prefixEntry->backingBytes =
+                        (prevEntry.backingBytes != 0ull) ? prevEntry.backingBytes : prevEntry.sizeBytes;
                     prefixEntry->gpuVa = prevEntry.gpuVa;
                     prefixEntry->desc = prevEntry.desc;
                     prefixEntry->resource = prevEntry.resource;
@@ -1734,10 +1909,12 @@ bool UmaRootBufferPool::ResolveWithBounds(
                     }
                     prefixEntry->committedSpanCount = prefixSpanCount;
                     prevIt->second->evicted.store(true, std::memory_order_release);
-                    totalBytes_ = (totalBytes_ >= prevEntry.sizeBytes)
-                        ? (totalBytes_ - prevEntry.sizeBytes)
+                    const UINT64 prevBackingBytes =
+                        (prevEntry.backingBytes != 0ull) ? prevEntry.backingBytes : prevEntry.sizeBytes;
+                    totalBytes_ = (totalBytes_ >= prevBackingBytes)
+                        ? (totalBytes_ - prevBackingBytes)
                         : 0ull;
-                    totalBytes_ += prefixEntry->sizeBytes;
+                    totalBytes_ += prefixEntry->backingBytes;
                     prevIt->second = std::move(prefixEntry);
                 } else {
                     auto victim = std::move(prevIt->second);
@@ -1891,20 +2068,81 @@ bool UmaRootBufferPool::ResolveWithBounds(
             }
         }
 
-        while (totalBytes_ + chunkSize > maxPoolBytes_ && !entries_.empty()) {
-            auto victimIt = entries_.begin();
-            UINT64 victimSeq = victimIt->second->lastUsedSeq.load(std::memory_order_relaxed);
+        const UINT64 entryBackingBytes =
+            (entry->backingBytes != 0ull) ? entry->backingBytes : chunkSize;
+        // Reap any GPU-idle retired entries immediately on miss so completed buffers
+        // return L1 VRAM right away rather than waiting for retiredEntries_.size() >= 4.
+        if (!retiredEntries_.empty()) {
+            size_t writePos = 0u;
+            for (size_t i = 0u; i < retiredEntries_.size(); ++i) {
+                auto& e = retiredEntries_[i];
+                if (!e.resource || pc_compat::pool_core::IsComExclusivelyOwned(e.resource.Get())) {
+                    retiredBytes_ = (retiredBytes_ >= e.sizeBytes) ? (retiredBytes_ - e.sizeBytes) : 0ull;
+                    continue;
+                }
+                if (writePos != i) {
+                    retiredEntries_[writePos] = std::move(e);
+                }
+                ++writePos;
+            }
+            retiredEntries_.resize(writePos);
+        }
+        // In 1 MiB runtime mode, allow a bounded +48 MiB in-flight burst above maxPoolBytes_
+        // before evicting live in-flight keepAlive buffers, while sweeping GPU-idle entries
+        // strictly back down to <= maxPoolBytes_ on every miss.
+        const bool isRuntime1mPool =
+            (tileBytes_ == (1ull * 1024ull * 1024ull) && maxPoolBytes_ >= (64ull * 1024ull * 1024ull));
+        constexpr UINT64 kMaxInFlightBurstBytes = 48ull * 1024ull * 1024ull;
+        const UINT64 inFlightHardCapBytes = isRuntime1mPool
+            ? ((maxPoolBytes_ <= UINT64_MAX - kMaxInFlightBurstBytes)
+                   ? (maxPoolBytes_ + kMaxInFlightBurstBytes)
+                   : UINT64_MAX)
+            : maxPoolBytes_;
+        while (totalBytes_ + entryBackingBytes > maxPoolBytes_ && !entries_.empty()) {
+            // Prefer evicting the oldest exclusively-owned (GPU-idle) entry so eviction
+            // actually releases L1 VRAM instead of displacing an in-flight keepAlive
+            // buffer and triggering duplicate CreateCommittedResource allocations.
+            // Never evict an entry carrying GPU UAV writes (gpuWrittenMinOffset != UINT64_MAX),
+            // as doing so permanently destroys GPU-written state and re-uploads stale CPU RAM.
+            auto victimIt = entries_.end();
+            UINT64 victimSeq = UINT64_MAX;
+            auto fallbackIt = entries_.end();
+            UINT64 fallbackSeq = UINT64_MAX;
             for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+                if (it->second->gpuWrittenMinOffset.load(std::memory_order_acquire) != UINT64_MAX) {
+                    continue;
+                }
                 const UINT64 seq = it->second->lastUsedSeq.load(std::memory_order_relaxed);
-                if (seq < victimSeq) {
+                if (seq < fallbackSeq) {
+                    fallbackIt = it;
+                    fallbackSeq = seq;
+                }
+                if (seq < victimSeq &&
+                    (!it->second->resource ||
+                     pc_compat::pool_core::IsComExclusivelyOwned(it->second->resource.Get()))) {
                     victimIt = it;
                     victimSeq = seq;
                 }
+            }
+            bool evictedInFlight = false;
+            if (victimIt == entries_.end()) {
+                if (fallbackIt == entries_.end() ||
+                    totalBytes_ + entryBackingBytes <= inFlightHardCapBytes) {
+                    break;
+                }
+                victimIt = fallbackIt;
+                evictedInFlight = true;
             }
             auto victim = std::move(victimIt->second);
             entries_.erase(victimIt);
             RetireEntryLocked(std::move(victim));
             ++evictions_;
+            if (isRuntime1mPool) {
+                g_umaRootDiag.evictions.fetch_add(1ull, std::memory_order_relaxed);
+                if (evictedInFlight) {
+                    g_umaRootDiag.inFlightEvictions.fetch_add(1ull, std::memory_order_relaxed);
+                }
+            }
         }
 
         entry->epoch = activeEpoch;
@@ -1916,8 +2154,17 @@ bool UmaRootBufferPool::ResolveWithBounds(
         if (!inserted) {
             return false;
         }
-        totalBytes_ += chunkSize;
+        totalBytes_ += entryBackingBytes;
         ++misses_;
+        if (isRuntime1mPool) {
+            g_umaRootDiag.activeEntries.store(static_cast<UINT64>(entries_.size()), std::memory_order_relaxed);
+            g_umaRootDiag.activeBytes.store(totalBytes_, std::memory_order_relaxed);
+            g_umaRootDiag.retiredEntries.store(static_cast<UINT64>(retiredEntries_.size()), std::memory_order_relaxed);
+            g_umaRootDiag.retiredBytes.store(retiredBytes_, std::memory_order_relaxed);
+            g_umaRootDiag.misses.fetch_add(1ull, std::memory_order_relaxed);
+            g_umaRootDiag.createdCount.fetch_add(1ull, std::memory_order_relaxed);
+            g_umaRootDiag.createdBytes.fetch_add(entryBackingBytes, std::memory_order_relaxed);
+        }
         if (uploadedInitial) {
             ++initialUploads_;
         }
@@ -2750,15 +2997,24 @@ void UmaRootBufferPool::RetireEntryLocked(std::shared_ptr<PoolEntryData>&& victi
         return;
     }
     victim->evicted.store(true, std::memory_order_release);
-    totalBytes_ = (totalBytes_ >= victim->sizeBytes) ? (totalBytes_ - victim->sizeBytes) : 0ull;
+    const UINT64 victimBytes =
+        (victim->backingBytes != 0ull) ? victim->backingBytes : victim->sizeBytes;
+    totalBytes_ = (totalBytes_ >= victimBytes) ? (totalBytes_ - victimBytes) : 0ull;
     if (victim->resource) {
+        // When no concurrent reader holds victim and no command list keepAlive holds
+        // the D3D12 resource, release it immediately to return L1 VRAM right away.
+        if (victim.use_count() == 1 &&
+            pc_compat::pool_core::IsComExclusivelyOwned(victim->resource.Get())) {
+            victim.reset();
+            return;
+        }
         try {
             // The eviction flag prevents new lookups, but existing shared_ptr readers
             // may still be resolving or refreshing this entry. Never move its COM
             // pointer out from under them. The retired queue owns a separate ref.
-            retiredEntries_.push_back(RetiredEntry{victim->resource, victim->sizeBytes});
-            retiredBytes_ += victim->sizeBytes;
-            if (retiredBytes_ > 32ull * 1024ull * 1024ull) {
+            retiredEntries_.push_back(RetiredEntry{victim->resource, victimBytes});
+            retiredBytes_ += victimBytes;
+            if (retiredEntries_.size() >= 4u || retiredBytes_ > 4ull * 1024ull * 1024ull) {
                 size_t writePos = 0u;
                 for (size_t i = 0u; i < retiredEntries_.size(); ++i) {
                     auto& e = retiredEntries_[i];
@@ -2773,9 +3029,9 @@ void UmaRootBufferPool::RetireEntryLocked(std::shared_ptr<PoolEntryData>&& victi
                 }
                 retiredEntries_.resize(writePos);
             }
-            const UINT64 maxRetireBytes = (std::max)(maxPoolBytes_, 64ull * 1024ull * 1024ull);
-            while (retiredEntries_.size() > kMaxRetiredHoldCount ||
-                   (retiredEntries_.size() > kMinRetiredHoldCount && retiredBytes_ > maxRetireBytes)) {
+            const UINT64 maxRetireBytes = (std::min)(maxPoolBytes_, 8ull * 1024ull * 1024ull);
+            while (!retiredEntries_.empty() &&
+                   (retiredEntries_.size() > kMaxRetiredHoldCount || retiredBytes_ > maxRetireBytes)) {
                 retiredBytes_ = (retiredBytes_ >= retiredEntries_.front().sizeBytes)
                     ? (retiredBytes_ - retiredEntries_.front().sizeBytes)
                     : 0ull;
@@ -3009,6 +3265,24 @@ void ComputePipelineRegistry::Clear() noexcept
     std::lock_guard<std::mutex> lock(mutex_);
     entries_.clear();
     umaRootBufferPool_.Clear();
+}
+
+void SnapshotUmaRootPoolGlobalDiag(
+    UINT64& activeEntries,
+    UINT64& activeBytes,
+    UINT64& retiredEntries,
+    UINT64& retiredBytes,
+    UINT64& misses,
+    UINT64& evictions,
+    UINT64& inFlightEvictions) noexcept
+{
+    activeEntries = g_umaRootDiag.activeEntries.load(std::memory_order_relaxed);
+    activeBytes = g_umaRootDiag.activeBytes.load(std::memory_order_relaxed);
+    retiredEntries = g_umaRootDiag.retiredEntries.load(std::memory_order_relaxed);
+    retiredBytes = g_umaRootDiag.retiredBytes.load(std::memory_order_relaxed);
+    misses = g_umaRootDiag.misses.load(std::memory_order_relaxed);
+    evictions = g_umaRootDiag.evictions.load(std::memory_order_relaxed);
+    inFlightEvictions = g_umaRootDiag.inFlightEvictions.load(std::memory_order_relaxed);
 }
 
 } // namespace pc_compat::scarlett_compute

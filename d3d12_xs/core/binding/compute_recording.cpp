@@ -3,6 +3,7 @@
 #include "../../translated/compute_resource_access.h"
 #include "uav_shadow_copy.h"
 #include "../../scarlett_gpu_written_tracker.h"
+#include "../uma/uma_buffer_refresh.h"
 #include "../../memory/scarlett_translated_page_directory.h"
 #include "../../srv_backing/srv_backing_formats.h"
 #include "../../../common/reserve_for_append.h"
@@ -167,7 +168,8 @@ bool RecordComputeShadowCopy(
         plan.uploadSource ? D3D12_RESOURCE_STATE_GENERIC_READ : sourceState,
         shadowUseState, bytes, !preDispatch);
     if (!preDispatch) {
-        GpuWrittenResourceTracker::Instance().MarkWritten(source, entry.srcByteOffset, entry.srcByteOffset + bytes);
+        d3d12_internal::RecordDeferredOrImmediateBufferGpuWrite(
+            source, entry.srcByteOffset, entry.srcByteOffset + bytes);
     }
     return true;
 }

@@ -7,6 +7,7 @@
 
 #include <windows.h>
 #include <d3d12.h>
+#include <dxgi1_4.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 
@@ -1228,6 +1229,50 @@ bool DeviceSupportsPcFsr3(ID3D12Device* device) noexcept
     return smOk && uavOk;
 }
 
+using PfnCreateDXGIFactory1 = HRESULT(WINAPI*)(REFIID, void**);
+
+PfnCreateDXGIFactory1 GetCreateDXGIFactory1Proc() noexcept
+{
+    static const PfnCreateDXGIFactory1 kProc = []() noexcept -> PfnCreateDXGIFactory1 {
+        HMODULE dxgiMod = nullptr;
+        constexpr wchar_t kDxgiSuffix[] = L"\\dxgi.dll";
+        if (FAILED(LoadPinnedSystem32Module(kDxgiSuffix, ARRAYSIZE(kDxgiSuffix), dxgiMod)) || !dxgiMod) {
+            return nullptr;
+        }
+        return std::bit_cast<PfnCreateDXGIFactory1>(::GetProcAddress(dxgiMod, "CreateDXGIFactory1"));
+    }();
+    return kProc;
+}
+
+bool IsSoftwareWarpAdapter(ID3D12Device* device) noexcept
+{
+    if (!device) {
+        return false;
+    }
+    const PfnCreateDXGIFactory1 createFactory = GetCreateDXGIFactory1Proc();
+    if (!createFactory) {
+        return false;
+    }
+    ComPtr<IDXGIFactory4> factory;
+    if (FAILED(createFactory(IID_PPV_ARGS(&factory))) || !factory) {
+        return false;
+    }
+    const LUID luid = device->GetAdapterLuid();
+    ComPtr<IDXGIAdapter1> adapter;
+    if (FAILED(factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adapter))) || !adapter) {
+        return false;
+    }
+    DXGI_ADAPTER_DESC1 desc{};
+    if (FAILED(adapter->GetDesc1(&desc))) {
+        return false;
+    }
+    if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0u) {
+        return true;
+    }
+    // Microsoft Basic Render Driver (WARP)
+    return desc.VendorId == 0x1414u && desc.DeviceId == 0x008Cu;
+}
+
 uint64_t EstimateUpscalerVramBytes(uint32_t renderW, uint32_t renderH, uint32_t upscaleW, uint32_t upscaleH) noexcept
 {
     const uint64_t displayPx = static_cast<uint64_t>(upscaleW) * static_cast<uint64_t>(upscaleH);
@@ -1384,6 +1429,8 @@ struct ShimUpscaleContext {
     uint64_t negotiatedVersionId = kFallbackProviderVersionId;
     std::string providerVersionName = kFallbackProviderVersionName;
     bool fallbackMode = false;
+    bool isWarpAdapter = false;
+    bool fallbackAllowed = false;
     bool createdWithMemCb = false;
     ffxAllocationCallbacks savedMemCb{};
 
@@ -1818,11 +1865,21 @@ ffxReturnCode_t ShimFfxCreateContext(
         wrapper->savedMemCb = *memCb;
     }
 
+    const bool forceFallback = IsForceFallbackEnabled();
+    const bool isWarpAdapter = IsSoftwareWarpAdapter(nativeDevice.Get());
+    const bool deviceSupportsPcFsr3 = DeviceSupportsPcFsr3(nativeDevice.Get());
+    // Fallback mode is strictly gated to explicit forceFallback, WARP software
+    // adapters, or GPUs lacking PC FSR 3.1.4 hardware prerequisites. Production
+    // HW GPUs must never silently fall back if amd_fidelityfx_dx12.dll fails.
+    const bool fallbackAllowed = forceFallback || isWarpAdapter || !deviceSupportsPcFsr3;
+    wrapper->isWarpAdapter = isWarpAdapter;
+    wrapper->fallbackAllowed = fallbackAllowed;
+
     const bool canTryPcSdk =
         wrapper->runtime != nullptr &&
         wrapper->runtime->IsReady() &&
-        !IsForceFallbackEnabled() &&
-        DeviceSupportsPcFsr3(nativeDevice.Get());
+        !forceFallback &&
+        deviceSupportsPcFsr3;
 
     if (canTryPcSdk) {
         auto& pcBackend = wrapper->pcBackendDesc;
@@ -1888,15 +1945,34 @@ ffxReturnCode_t ShimFfxCreateContext(
             return FFX_API_RETURN_OK;
         }
 
-        RecordTelemetryError(rc, "create_pc_sdk");
+        const ffxReturnCode_t errCode =
+            (rc != FFX_API_RETURN_OK) ? rc : FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+        if (!fallbackAllowed) {
+            TracePrintf(
+                "[pc_compat][ffx_xbox] PC ffxCreateContext failed rc=%u (%ux%u -> %ux%u) on HW GPU; fallback disabled in production.\n",
+                static_cast<unsigned>(errCode),
+                wrapper->maxRenderWidth, wrapper->maxRenderHeight,
+                wrapper->maxUpscaleWidth, wrapper->maxUpscaleHeight);
+            delete wrapper;
+            return failCreate(errCode, "create_pc_sdk");
+        }
+        RecordTelemetryError(errCode, "create_pc_sdk");
         TracePrintf(
-            "[pc_compat][ffx_xbox] PC ffxCreateContext returned rc=%u (%ux%u -> %ux%u); activating safe fallback mode.\n",
-            static_cast<unsigned>(rc),
+            "[pc_compat][ffx_xbox] PC ffxCreateContext returned rc=%u (%ux%u -> %ux%u); activating fallback mode (warp=%d).\n",
+            static_cast<unsigned>(errCode),
+            wrapper->maxRenderWidth, wrapper->maxRenderHeight,
+            wrapper->maxUpscaleWidth, wrapper->maxUpscaleHeight,
+            isWarpAdapter ? 1 : 0);
+    } else if (!fallbackAllowed) {
+        TracePrintf(
+            "[pc_compat][ffx_xbox] PC amd_fidelityfx_dx12.dll unavailable on HW GPU (%ux%u -> %ux%u); fallback disabled in production.\n",
             wrapper->maxRenderWidth, wrapper->maxRenderHeight,
             wrapper->maxUpscaleWidth, wrapper->maxUpscaleHeight);
+        delete wrapper;
+        return failCreate(FFX_API_RETURN_NO_PROVIDER, "create_no_pc_sdk");
     }
 
-    // Safe fallback mode (e.g. WARP adapter, SM < 6.2, or missing PC SDK DLL)
+    // Explicitly gated fallback mode (forceFallback, WARP adapter, or GPU lacking SM 6.2 / TypedUAVLoad)
     wrapper->fallbackMode = true;
     g_telemetry.createFallbackOk.fetch_add(1u, std::memory_order_relaxed);
     g_telemetry.lastRenderW.store(wrapper->maxRenderWidth, std::memory_order_relaxed);
@@ -2133,7 +2209,12 @@ ffxReturnCode_t ShimFfxQueryImpl(
             }
         }
 
-        if (rt && rt->IsReady() && (!nativeDev || DeviceSupportsPcFsr3(nativeDev.Get()))) {
+        const bool forceFallback = IsForceFallbackEnabled();
+        const bool isWarp = nativeDev ? IsSoftwareWarpAdapter(nativeDev.Get()) : false;
+        const bool supportsPc = !nativeDev || DeviceSupportsPcFsr3(nativeDev.Get());
+        const bool fallbackAllowed = forceFallback || isWarp || !supportsPc;
+
+        if (!forceFallback && rt && rt->IsReady() && supportsPc) {
             ffxQueryDescGetVersions pcQ = *q;
             pcQ.header.pNext = nullptr;
             pcQ.device = queryDevice;
@@ -2145,8 +2226,9 @@ ffxReturnCode_t ShimFfxQueryImpl(
             *q->outputCount = inputCap;
         }
 
-        // Fallback single version entry (e.g. WARP or missing PC DLL)
-        if (q->createDescType == FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE || q->createDescType == 0u) {
+        // Fallback single version entry is strictly gated to forceFallback / WARP / unsupported GPUs
+        if (fallbackAllowed &&
+            (q->createDescType == FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE || q->createDescType == 0u)) {
             const uint64_t cap = *q->outputCount;
             if (cap == 0u || (!q->versionIds && !q->versionNames)) {
                 *q->outputCount = 1u;
@@ -2612,6 +2694,8 @@ ffxReturnCode_t ShimFfxDispatch(
     bool usedPcSdk = false;
     bool usingScratchOutput = false;
     bool bypassUsed = false;
+    ffxReturnCode_t dispatchErr = FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+    const char* dispatchFailStage = "dispatch_fallback";
     ComPtr<ID3D12Resource> scratchKeepAlive;
     {
         std::lock_guard<std::mutex> ctxLock(ctx->mutex);
@@ -2685,148 +2769,171 @@ ffxReturnCode_t ShimFfxDispatch(
                                                : (src->enableSharpening && (clampedSharpness > 0.001f))) &&
             !bypassRequested;
 
-        if (!bypassRequested && !runtimeForceFallback &&
-            !ctx->fallbackMode && ctx->pcContext != nullptr &&
-            ctx->runtime && ctx->runtime->IsReady() &&
-            nativeDepth != nullptr && nativeMv != nullptr &&
-            colorDesc.SampleDesc.Count <= 1u && depthDesc.SampleDesc.Count <= 1u) {
+        const bool fallbackAllowedForDispatch =
+            runtimeForceFallback || ctx->fallbackMode || ctx->fallbackAllowed;
 
-            ffxDispatchDescUpscale pcDispatch{};
-            pcDispatch.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
-            pcDispatch.header.pNext = nullptr;
-            pcDispatch.commandList = nativeCmdList.Get();
+        if (!bypassRequested && !runtimeForceFallback && !ctx->fallbackMode) {
+            if (ctx->pcContext != nullptr &&
+                ctx->runtime && ctx->runtime->IsReady() &&
+                nativeDepth != nullptr && nativeMv != nullptr &&
+                colorDesc.SampleDesc.Count <= 1u && depthDesc.SampleDesc.Count <= 1u) {
 
-            pcDispatch.color = BuildRefreshedFfxResourceFromDesc(
-                nativeColor.Get(), colorDesc, colorFfxState, false, false, src->color.description.format);
-            pcDispatch.depth = BuildRefreshedFfxResourceFromDesc(
-                nativeDepth.Get(), depthDesc, depthFfxState, true, false, src->depth.description.format);
-            pcDispatch.motionVectors = BuildRefreshedFfxResourceFromDesc(
-                nativeMv.Get(), mvDesc, mvFfxState, false, false, src->motionVectors.description.format);
-            if (nativeExposure) {
-                pcDispatch.exposure = BuildRefreshedFfxResource(
-                    nativeExposure.Get(), exposureFfxState, false, false, src->exposure.description.format);
-            }
-            if (nativeReactive) {
-                pcDispatch.reactive = BuildRefreshedFfxResource(
-                    nativeReactive.Get(), reactiveFfxState, false, false, src->reactive.description.format);
-            }
-            if (nativeTc) {
-                pcDispatch.transparencyAndComposition = BuildRefreshedFfxResource(
-                    nativeTc.Get(), tcFfxState, false, false, src->transparencyAndComposition.description.format);
-            }
-            pcDispatch.output = BuildRefreshedFfxResourceFromDesc(
-                uavTarget, *uavTargetDesc, uavTargetFfxState, false, true, src->output.description.format);
+                ffxDispatchDescUpscale pcDispatch{};
+                pcDispatch.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
+                pcDispatch.header.pNext = nullptr;
+                pcDispatch.commandList = nativeCmdList.Get();
 
-            pcDispatch.jitterOffset.x = std::isfinite(src->jitterOffset.x) ? src->jitterOffset.x : 0.0f;
-            pcDispatch.jitterOffset.y = std::isfinite(src->jitterOffset.y) ? src->jitterOffset.y : 0.0f;
-            pcDispatch.motionVectorScale.x = std::isfinite(src->motionVectorScale.x) ? src->motionVectorScale.x : 1.0f;
-            pcDispatch.motionVectorScale.y = std::isfinite(src->motionVectorScale.y) ? src->motionVectorScale.y : 1.0f;
-            const uint32_t pcRenderW = (ctx->pcMaxRenderWidth > 0u)
-                ? std::min(renderW, std::min(ctx->pcMaxRenderWidth, upscaleW))
-                : std::min(renderW, upscaleW);
-            const uint32_t pcRenderH = (ctx->pcMaxRenderHeight > 0u)
-                ? std::min(renderH, std::min(ctx->pcMaxRenderHeight, upscaleH))
-                : std::min(renderH, upscaleH);
-            pcDispatch.renderSize = {std::max(1u, pcRenderW), std::max(1u, pcRenderH)};
-            pcDispatch.upscaleSize = {upscaleW, upscaleH};
-            pcDispatch.enableSharpening = enableSharpening;
-            pcDispatch.sharpness = clampedSharpness;
-            pcDispatch.frameTimeDelta = (std::isfinite(src->frameTimeDelta) && src->frameTimeDelta > 0.0f)
-                ? std::clamp(src->frameTimeDelta, 0.1f, 1000.0f)
-                : 16.6667f;
-            pcDispatch.preExposure = (std::isfinite(src->preExposure) && src->preExposure > 1e-4f)
-                ? src->preExposure
-                : 1.0f;
-            const bool autoFirstOrResizeReset =
-                !ctx->hasDispatchedPcSdk ||
-                ctx->lastDispatchedRenderW != pcDispatch.renderSize.width ||
-                ctx->lastDispatchedRenderH != pcDispatch.renderSize.height ||
-                ctx->lastDispatchedUpscaleW != pcDispatch.upscaleSize.width ||
-                ctx->lastDispatchedUpscaleH != pcDispatch.upscaleSize.height;
-            pcDispatch.reset = src->reset || historyResetOverride || autoFirstOrResizeReset;
-            auto sanitizePlane = [](float val, float fallback) noexcept -> float {
-                if (std::isfinite(val) && val > 0.0f) {
-                    return val;
+                pcDispatch.color = BuildRefreshedFfxResourceFromDesc(
+                    nativeColor.Get(), colorDesc, colorFfxState, false, false, src->color.description.format);
+                pcDispatch.depth = BuildRefreshedFfxResourceFromDesc(
+                    nativeDepth.Get(), depthDesc, depthFfxState, true, false, src->depth.description.format);
+                pcDispatch.motionVectors = BuildRefreshedFfxResourceFromDesc(
+                    nativeMv.Get(), mvDesc, mvFfxState, false, false, src->motionVectors.description.format);
+                if (nativeExposure) {
+                    pcDispatch.exposure = BuildRefreshedFfxResource(
+                        nativeExposure.Get(), exposureFfxState, false, false, src->exposure.description.format);
                 }
-                if (std::isinf(val) && val > 0.0f) {
-                    return FLT_MAX;
+                if (nativeReactive) {
+                    pcDispatch.reactive = BuildRefreshedFfxResource(
+                        nativeReactive.Get(), reactiveFfxState, false, false, src->reactive.description.format);
                 }
-                return fallback;
-            };
-            const bool depthInverted = (ctx->createFlags & FFX_UPSCALE_ENABLE_DEPTH_INVERTED) != 0u;
-            const bool depthInfinite = (ctx->createFlags & FFX_UPSCALE_ENABLE_DEPTH_INFINITE) != 0u;
-            const float defaultNear = depthInverted ? (depthInfinite ? FLT_MAX : 10000.0f) : 0.1f;
-            const float defaultFar = depthInverted ? 0.1f : (depthInfinite ? FLT_MAX : 10000.0f);
-            pcDispatch.cameraNear = sanitizePlane(src->cameraNear, defaultNear);
-            pcDispatch.cameraFar = sanitizePlane(src->cameraFar, defaultFar);
-            if (!depthInfinite && std::fabs(pcDispatch.cameraNear - pcDispatch.cameraFar) < 1e-5f) {
-                pcDispatch.cameraNear = defaultNear;
-                pcDispatch.cameraFar = defaultFar;
-            }
-            pcDispatch.cameraFovAngleVertical =
-                (std::isfinite(src->cameraFovAngleVertical) && src->cameraFovAngleVertical > 0.01f)
-                    ? std::clamp(src->cameraFovAngleVertical, 0.05f, 3.05f)
-                    : 1.0471976f;
-            pcDispatch.viewSpaceToMetersFactor =
-                (std::isfinite(src->viewSpaceToMetersFactor) && src->viewSpaceToMetersFactor > 0.0f)
-                    ? src->viewSpaceToMetersFactor
+                if (nativeTc) {
+                    pcDispatch.transparencyAndComposition = BuildRefreshedFfxResource(
+                        nativeTc.Get(), tcFfxState, false, false, src->transparencyAndComposition.description.format);
+                }
+                pcDispatch.output = BuildRefreshedFfxResourceFromDesc(
+                    uavTarget, *uavTargetDesc, uavTargetFfxState, false, true, src->output.description.format);
+
+                pcDispatch.jitterOffset.x = std::isfinite(src->jitterOffset.x) ? src->jitterOffset.x : 0.0f;
+                pcDispatch.jitterOffset.y = std::isfinite(src->jitterOffset.y) ? src->jitterOffset.y : 0.0f;
+                pcDispatch.motionVectorScale.x = std::isfinite(src->motionVectorScale.x) ? src->motionVectorScale.x : 1.0f;
+                pcDispatch.motionVectorScale.y = std::isfinite(src->motionVectorScale.y) ? src->motionVectorScale.y : 1.0f;
+                const uint32_t pcRenderW = (ctx->pcMaxRenderWidth > 0u)
+                    ? std::min(renderW, std::min(ctx->pcMaxRenderWidth, upscaleW))
+                    : std::min(renderW, upscaleW);
+                const uint32_t pcRenderH = (ctx->pcMaxRenderHeight > 0u)
+                    ? std::min(renderH, std::min(ctx->pcMaxRenderHeight, upscaleH))
+                    : std::min(renderH, upscaleH);
+                pcDispatch.renderSize = {std::max(1u, pcRenderW), std::max(1u, pcRenderH)};
+                pcDispatch.upscaleSize = {upscaleW, upscaleH};
+                pcDispatch.enableSharpening = enableSharpening;
+                pcDispatch.sharpness = clampedSharpness;
+                pcDispatch.frameTimeDelta = (std::isfinite(src->frameTimeDelta) && src->frameTimeDelta > 0.0f)
+                    ? std::clamp(src->frameTimeDelta, 0.1f, 1000.0f)
+                    : 16.6667f;
+                pcDispatch.preExposure = (std::isfinite(src->preExposure) && src->preExposure > 1e-4f)
+                    ? src->preExposure
                     : 1.0f;
-            pcDispatch.flags = src->flags & kFfxApiUpscaleDispatchFlagsPcMask;
-
-            g_telemetry.lastResetFlag.store(pcDispatch.reset ? 1u : 0u, std::memory_order_relaxed);
-            if (pcDispatch.reset) {
-                g_telemetry.resetCount.fetch_add(1u, std::memory_order_relaxed);
-            }
-            g_telemetry.lastPreExposureBits.store(
-                std::bit_cast<uint32_t>(pcDispatch.preExposure), std::memory_order_relaxed);
-            g_telemetry.lastCameraNearBits.store(
-                std::bit_cast<uint32_t>(pcDispatch.cameraNear), std::memory_order_relaxed);
-            g_telemetry.lastCameraFarBits.store(
-                std::bit_cast<uint32_t>(pcDispatch.cameraFar), std::memory_order_relaxed);
-            g_telemetry.lastMvScaleXBits.store(
-                std::bit_cast<uint32_t>(pcDispatch.motionVectorScale.x), std::memory_order_relaxed);
-            g_telemetry.lastMvScaleYBits.store(
-                std::bit_cast<uint32_t>(pcDispatch.motionVectorScale.y), std::memory_order_relaxed);
-            g_telemetry.lastJitterXBits.store(
-                std::bit_cast<uint32_t>(pcDispatch.jitterOffset.x), std::memory_order_relaxed);
-            g_telemetry.lastJitterYBits.store(
-                std::bit_cast<uint32_t>(pcDispatch.jitterOffset.y), std::memory_order_relaxed);
-            g_telemetry.lastFrameTimeDeltaBits.store(
-                std::bit_cast<uint32_t>(pcDispatch.frameTimeDelta), std::memory_order_relaxed);
-            g_telemetry.lastCameraFovBits.store(
-                std::bit_cast<uint32_t>(pcDispatch.cameraFovAngleVertical), std::memory_order_relaxed);
-            g_telemetry.lastEnableSharpening.store(
-                pcDispatch.enableSharpening ? 1u : 0u, std::memory_order_relaxed);
-            g_telemetry.lastSharpnessBits.store(
-                std::bit_cast<uint32_t>(pcDispatch.sharpness), std::memory_order_relaxed);
-
-            const ffxReturnCode_t rc = ctx->runtime->ffx.Dispatch(&ctx->pcContext, &pcDispatch.header);
-            if (rc == FFX_API_RETURN_OK) {
-                ctx->hasDispatchedPcSdk = true;
-                ctx->lastDispatchedRenderW = pcDispatch.renderSize.width;
-                ctx->lastDispatchedRenderH = pcDispatch.renderSize.height;
-                ctx->lastDispatchedUpscaleW = pcDispatch.upscaleSize.width;
-                ctx->lastDispatchedUpscaleH = pcDispatch.upscaleSize.height;
-                // When using scratch output, finishScratchCopyIfNeeded immediately emits a
-                // UAV -> COPY_SOURCE transition barrier which already synchronizes UAV writes.
-                if (!usingScratchOutput && uavTargetFfxState == FFX_API_RESOURCE_STATE_UNORDERED_ACCESS) {
-                    D3D12_RESOURCE_BARRIER uavDone{};
-                    uavDone.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-                    uavDone.UAV.pResource = uavTarget;
-                    nativeCmdList->ResourceBarrier(1u, &uavDone);
+                const bool autoFirstOrResizeReset =
+                    !ctx->hasDispatchedPcSdk ||
+                    ctx->lastDispatchedRenderW != pcDispatch.renderSize.width ||
+                    ctx->lastDispatchedRenderH != pcDispatch.renderSize.height ||
+                    ctx->lastDispatchedUpscaleW != pcDispatch.upscaleSize.width ||
+                    ctx->lastDispatchedUpscaleH != pcDispatch.upscaleSize.height;
+                pcDispatch.reset = src->reset || historyResetOverride || autoFirstOrResizeReset;
+                auto sanitizePlane = [](float val, float fallback) noexcept -> float {
+                    if (std::isfinite(val) && val > 0.0f) {
+                        return val;
+                    }
+                    if (std::isinf(val) && val > 0.0f) {
+                        return FLT_MAX;
+                    }
+                    return fallback;
+                };
+                const bool depthInverted = (ctx->createFlags & FFX_UPSCALE_ENABLE_DEPTH_INVERTED) != 0u;
+                const bool depthInfinite = (ctx->createFlags & FFX_UPSCALE_ENABLE_DEPTH_INFINITE) != 0u;
+                const float defaultNear = depthInverted ? (depthInfinite ? FLT_MAX : 10000.0f) : 0.1f;
+                const float defaultFar = depthInverted ? 0.1f : (depthInfinite ? FLT_MAX : 10000.0f);
+                pcDispatch.cameraNear = sanitizePlane(src->cameraNear, defaultNear);
+                pcDispatch.cameraFar = sanitizePlane(src->cameraFar, defaultFar);
+                if (!depthInfinite && std::fabs(pcDispatch.cameraNear - pcDispatch.cameraFar) < 1e-5f) {
+                    pcDispatch.cameraNear = defaultNear;
+                    pcDispatch.cameraFar = defaultFar;
                 }
-                finishScratchCopyIfNeeded();
-                dispatchSucceeded = true;
-                usedPcSdk = true;
-            } else {
-                RecordTelemetryError(rc, "dispatch_pc_sdk");
-                TracePrintf("[pc_compat][ffx_xbox] PC ffxDispatch failed rc=%u; falling back cleanly.\n",
-                            static_cast<unsigned>(rc));
+                pcDispatch.cameraFovAngleVertical =
+                    (std::isfinite(src->cameraFovAngleVertical) && src->cameraFovAngleVertical > 0.01f)
+                        ? std::clamp(src->cameraFovAngleVertical, 0.05f, 3.05f)
+                        : 1.0471976f;
+                pcDispatch.viewSpaceToMetersFactor =
+                    (std::isfinite(src->viewSpaceToMetersFactor) && src->viewSpaceToMetersFactor > 0.0f)
+                        ? src->viewSpaceToMetersFactor
+                        : 1.0f;
+                pcDispatch.flags = src->flags & kFfxApiUpscaleDispatchFlagsPcMask;
+
+                g_telemetry.lastResetFlag.store(pcDispatch.reset ? 1u : 0u, std::memory_order_relaxed);
+                if (pcDispatch.reset) {
+                    g_telemetry.resetCount.fetch_add(1u, std::memory_order_relaxed);
+                }
+                g_telemetry.lastPreExposureBits.store(
+                    std::bit_cast<uint32_t>(pcDispatch.preExposure), std::memory_order_relaxed);
+                g_telemetry.lastCameraNearBits.store(
+                    std::bit_cast<uint32_t>(pcDispatch.cameraNear), std::memory_order_relaxed);
+                g_telemetry.lastCameraFarBits.store(
+                    std::bit_cast<uint32_t>(pcDispatch.cameraFar), std::memory_order_relaxed);
+                g_telemetry.lastMvScaleXBits.store(
+                    std::bit_cast<uint32_t>(pcDispatch.motionVectorScale.x), std::memory_order_relaxed);
+                g_telemetry.lastMvScaleYBits.store(
+                    std::bit_cast<uint32_t>(pcDispatch.motionVectorScale.y), std::memory_order_relaxed);
+                g_telemetry.lastJitterXBits.store(
+                    std::bit_cast<uint32_t>(pcDispatch.jitterOffset.x), std::memory_order_relaxed);
+                g_telemetry.lastJitterYBits.store(
+                    std::bit_cast<uint32_t>(pcDispatch.jitterOffset.y), std::memory_order_relaxed);
+                g_telemetry.lastFrameTimeDeltaBits.store(
+                    std::bit_cast<uint32_t>(pcDispatch.frameTimeDelta), std::memory_order_relaxed);
+                g_telemetry.lastCameraFovBits.store(
+                    std::bit_cast<uint32_t>(pcDispatch.cameraFovAngleVertical), std::memory_order_relaxed);
+                g_telemetry.lastEnableSharpening.store(
+                    pcDispatch.enableSharpening ? 1u : 0u, std::memory_order_relaxed);
+                g_telemetry.lastSharpnessBits.store(
+                    std::bit_cast<uint32_t>(pcDispatch.sharpness), std::memory_order_relaxed);
+
+                const ffxReturnCode_t rc = ctx->runtime->ffx.Dispatch(&ctx->pcContext, &pcDispatch.header);
+                if (rc == FFX_API_RETURN_OK) {
+                    ctx->hasDispatchedPcSdk = true;
+                    ctx->lastDispatchedRenderW = pcDispatch.renderSize.width;
+                    ctx->lastDispatchedRenderH = pcDispatch.renderSize.height;
+                    ctx->lastDispatchedUpscaleW = pcDispatch.upscaleSize.width;
+                    ctx->lastDispatchedUpscaleH = pcDispatch.upscaleSize.height;
+                    // When using scratch output, finishScratchCopyIfNeeded immediately emits a
+                    // UAV -> COPY_SOURCE transition barrier which already synchronizes UAV writes.
+                    if (!usingScratchOutput && uavTargetFfxState == FFX_API_RESOURCE_STATE_UNORDERED_ACCESS) {
+                        D3D12_RESOURCE_BARRIER uavDone{};
+                        uavDone.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                        uavDone.UAV.pResource = uavTarget;
+                        nativeCmdList->ResourceBarrier(1u, &uavDone);
+                    }
+                    finishScratchCopyIfNeeded();
+                    dispatchSucceeded = true;
+                    usedPcSdk = true;
+                } else {
+                    dispatchErr = rc;
+                    dispatchFailStage = "dispatch_pc_sdk";
+                    RecordTelemetryError(rc, "dispatch_pc_sdk");
+                    TracePrintf("[pc_compat][ffx_xbox] PC ffxDispatch failed rc=%u%s.\n",
+                                static_cast<unsigned>(rc),
+                                fallbackAllowedForDispatch ? "; falling back (test/WARP mode)"
+                                                           : "; fallback disabled in production");
+                }
+            } else if (!fallbackAllowedForDispatch) {
+                if (ctx->pcContext == nullptr || !ctx->runtime || !ctx->runtime->IsReady()) {
+                    dispatchErr = FFX_API_RETURN_NO_PROVIDER;
+                    dispatchFailStage = "dispatch_no_pc_sdk";
+                } else {
+                    dispatchErr = FFX_API_RETURN_ERROR_PARAMETER;
+                    dispatchFailStage = "dispatch_missing_inputs";
+                }
+                TracePrintf(
+                    "[pc_compat][ffx_xbox] PC ffxDispatch rejected on HW GPU (%s; depth=%d mv=%d msaa=%u/%u); fallback disabled in production.\n",
+                    dispatchFailStage,
+                    nativeDepth ? 1 : 0,
+                    nativeMv ? 1 : 0,
+                    static_cast<unsigned>(colorDesc.SampleDesc.Count),
+                    static_cast<unsigned>(depthDesc.SampleDesc.Count));
             }
         }
 
-        if (!dispatchSucceeded) {
-            // Fallback compute upscale (WARP, missing depth/MV, or PC SDK runtime error)
+        if (!dispatchSucceeded && (bypassRequested || fallbackAllowedForDispatch)) {
+            // Explicit bypass mode (UpscalerMode=Off/Bypass) or gated fallback (forceFallback / WARP / unsupported GPU)
             const D3D12_RESOURCE_STATES colorRest = FfxStateToD3D12State(colorFfxState);
             const D3D12_RESOURCE_STATES uavRest = FfxStateToD3D12State(uavTargetFfxState);
             const bool emitTrailingUavBarrier =
@@ -2919,9 +3026,9 @@ ffxReturnCode_t ShimFfxDispatch(
     }
 
     g_telemetry.dispatchFail.fetch_add(1u, std::memory_order_relaxed);
-    RecordTelemetryError(FFX_API_RETURN_ERROR_RUNTIME_ERROR, "dispatch_fallback");
+    RecordTelemetryError(dispatchErr, dispatchFailStage);
     FlushAfterDispatch(true);
-    return FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+    return dispatchErr;
 }
 
 void LogShimTelemetrySummary(const char* reason) noexcept

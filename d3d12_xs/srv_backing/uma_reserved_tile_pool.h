@@ -106,8 +106,12 @@ private:
 class UmaReservedTilePool final {
 public:
     static constexpr UINT64 kTileBytes = 65536ull;
-    static constexpr UINT kTilesPerHeap = 256u; // 16 MiB tile heap
+    static constexpr UINT kTilesPerHeap = 256u; // 16 MiB demotable top-mip tile heap
+    static constexpr UINT kTailTilesPerHeap = 64u; // 4 MiB permanent packed mip-tail tile heap
     static constexpr UINT64 kTileHeapBytes = kTileBytes * UINT64{kTilesPerHeap};
+    static constexpr UINT64 kTailTileHeapBytes = kTileBytes * UINT64{kTailTilesPerHeap};
+    static_assert((kTilesPerHeap % 64u) == 0u && kTilesPerHeap <= 256u);
+    static_assert((kTailTilesPerHeap % 64u) == 0u && kTailTilesPerHeap <= kTilesPerHeap);
     static constexpr UINT64 kMinReservedTextureBytes = 128ull * 1024ull;
     static constexpr UINT64 kUnmapDelayFrames = 3ull;
 
@@ -228,14 +232,16 @@ public:
                 bool fail = false;
                 for (UINT s = 0u; s < slices && !fail; ++s) {
                     fail = !AllocateAndMapSubresourceLocked(*dev, res.Get(), s * mipLevels + tailBaseMip,
-                                                            tailTilesPerSlice, tracked->tailAllocs[s]);
+                                                            tailTilesPerSlice, tracked->tailAllocs[s],
+                                                            /*isTail=*/true);
                     if (!fail) totalMapped += UINT64{tailTilesPerSlice} * kTileBytes;
                 }
                 for (UINT m = effBase; m < tailBaseMip && !fail; ++m) {
                     const UINT need = tracked->mipTilesPerSlice[m];
                     for (UINT s = 0u; s < slices && !fail; ++s) {
                         fail = !AllocateAndMapSubresourceLocked(*dev, res.Get(), s * mipLevels + m, need,
-                                                                tracked->stdMipAllocs[size_t{m} * slices + s]);
+                                                                tracked->stdMipAllocs[size_t{m} * slices + s],
+                                                                /*isTail=*/false);
                         if (!fail) totalMapped += UINT64{need} * kTileBytes;
                     }
                 }
@@ -763,10 +769,15 @@ public:
             dev->pendingUnmaps.clear();
             dev->textures.clear();
             for (auto& h : dev->heaps) {
-                if (h.heap) droppedHeap += kTileHeapBytes;
+                if (h.heap) droppedHeap += UINT64{h.capacityTiles} * kTileBytes;
                 pool_core::SafeReleaseComOnTeardown(h.heap);
             }
             dev->heaps.clear();
+            for (auto& h : dev->tailHeaps) {
+                if (h.heap) droppedHeap += UINT64{h.capacityTiles} * kTileBytes;
+                pool_core::SafeReleaseComOnTeardown(h.heap);
+            }
+            dev->tailHeaps.clear();
             dev->neutralTiles.clear();
             pool_core::SafeReleaseComOnTeardown(dev->neutralTileHeap);
             pool_core::SafeReleaseComOnTeardown(dev->tileFence);
@@ -796,6 +807,7 @@ private:
         uint32_t heapId = 0u;
         Microsoft::WRL::ComPtr<ID3D12Heap> heap;
         std::array<uint64_t, 4u> usedBits{};
+        UINT capacityTiles = kTilesPerHeap;
         UINT freeTiles = kTilesPerHeap;
     };
     struct TrackedTexture {
@@ -841,6 +853,7 @@ private:
         std::atomic<UINT64> completedFenceCache{0ull};
         uint32_t nextHeapId = 1u;
         std::vector<TileHeapSlab> heaps;
+        std::vector<TileHeapSlab> tailHeaps;
         Microsoft::WRL::ComPtr<ID3D12Heap> neutralTileHeap;
         std::vector<NeutralTileEntry> neutralTiles;
         std::unordered_map<const ID3D12Resource*, std::shared_ptr<TrackedTexture>> textures;
@@ -1043,39 +1056,46 @@ private:
         dev.pendingTileFrees.resize(w);
     }
 
-    TileHeapSlab* FindOrCreateHeapWithFreeTilesLocked(DeviceState& dev, UINT neededTiles) noexcept
+    TileHeapSlab* FindOrCreateHeapWithFreeTilesLocked(
+        DeviceState& dev, UINT neededTiles, bool isTail) noexcept
     {
         if (neededTiles == 0u || neededTiles > kTilesPerHeap) return nullptr;
+        const bool useTailPool = isTail && neededTiles <= kTailTilesPerHeap;
+        auto& pool = useTailPool ? dev.tailHeaps : dev.heaps;
+        const UINT slabTiles = useTailPool ? kTailTilesPerHeap : kTilesPerHeap;
+        const UINT64 slabBytes = useTailPool ? kTailTileHeapBytes : kTileHeapBytes;
         TileHeapSlab* best = nullptr;
-        for (auto& s : dev.heaps) {
+        for (auto& s : pool) {
             if (s.heap && s.freeTiles >= neededTiles && (!best || s.freeTiles < best->freeTiles)) best = &s;
         }
         if (best) return best;
         D3D12_HEAP_DESC hd{};
-        hd.SizeInBytes = kTileHeapBytes;
+        hd.SizeInBytes = slabBytes;
         hd.Properties = {D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
         hd.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
         hd.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
         Microsoft::WRL::ComPtr<ID3D12Heap> heap;
         if (FAILED(dev.device->CreateHeap(&hd, IID_PPV_ARGS(heap.GetAddressOf()))) || !heap) return nullptr;
         try {
-            dev.heaps.push_back(TileHeapSlab{dev.nextHeapId++, std::move(heap), {}, kTilesPerHeap});
+            pool.push_back(TileHeapSlab{dev.nextHeapId++, std::move(heap), {}, slabTiles, slabTiles});
         } catch (...) {
             return nullptr;
         }
-        liveHeapBytes_.fetch_add(kTileHeapBytes, std::memory_order_acq_rel);
-        return &dev.heaps.back();
+        liveHeapBytes_.fetch_add(slabBytes, std::memory_order_acq_rel);
+        return &pool.back();
     }
 
     bool AllocateAndMapSubresourceLocked(
-        DeviceState& dev, ID3D12Resource* res, UINT sub, UINT neededTiles, SubresourceTileAlloc& outAlloc) noexcept
+        DeviceState& dev, ID3D12Resource* res, UINT sub, UINT neededTiles,
+        SubresourceTileAlloc& outAlloc, bool isTail = false) noexcept
     {
         outAlloc = {};
-        TileHeapSlab* slab = FindOrCreateHeapWithFreeTilesLocked(dev, neededTiles);
+        TileHeapSlab* slab = FindOrCreateHeapWithFreeTilesLocked(dev, neededTiles, isTail);
         if (!slab || !slab->heap) return false;
+        const UINT wordCount = (slab->capacityTiles + 63u) / 64u;
         std::vector<TileSpan> spans;
         UINT rem = neededTiles;
-        for (UINT w = 0u; w < 4u && rem > 0u; ++w) {
+        for (UINT w = 0u; w < wordCount && w < 4u && rem > 0u; ++w) {
             uint64_t freeMask = ~slab->usedBits[w];
             while (freeMask != 0ull && rem > 0u) {
                 const UINT bit = static_cast<UINT>(std::countr_zero(freeMask));
@@ -1135,12 +1155,18 @@ private:
     static void FreeMipAllocLocked(DeviceState& dev, SubresourceTileAlloc& alloc) noexcept
     {
         if (!alloc.spans.empty() && alloc.heapId != 0u) {
-            for (auto& slab : dev.heaps) {
-                if (slab.heapId == alloc.heapId) {
-                    for (const auto& sp : alloc.spans) ReleaseSpanBitsLocked(slab, sp);
-                    slab.freeTiles = (std::min)(kTilesPerHeap, slab.freeTiles + alloc.totalTiles);
-                    break;
+            auto releaseFrom = [&](std::vector<TileHeapSlab>& pool) noexcept -> bool {
+                for (auto& slab : pool) {
+                    if (slab.heapId == alloc.heapId) {
+                        for (const auto& sp : alloc.spans) ReleaseSpanBitsLocked(slab, sp);
+                        slab.freeTiles = (std::min)(slab.capacityTiles, slab.freeTiles + alloc.totalTiles);
+                        return true;
+                    }
                 }
+                return false;
+            };
+            if (!releaseFrom(dev.heaps)) {
+                static_cast<void>(releaseFrom(dev.tailHeaps));
             }
         }
         alloc = {};
@@ -1620,19 +1646,27 @@ private:
 
     void PruneEmptyHeapsLocked(DeviceState& dev, bool keepOne) noexcept
     {
-        UINT kept = 0u;
         UINT64 dropped = 0ull;
-        size_t w = 0u;
-        for (size_t i = 0u; i < dev.heaps.size(); ++i) {
-            auto& slab = dev.heaps[i];
-            if (slab.freeTiles == kTilesPerHeap) {
-                if (keepOne && kept == 0u) ++kept;
-                else { if (slab.heap) dropped += kTileHeapBytes; slab.heap.Reset(); continue; }
+        auto prunePool = [&](std::vector<TileHeapSlab>& pool) noexcept {
+            UINT kept = 0u;
+            size_t w = 0u;
+            for (size_t i = 0u; i < pool.size(); ++i) {
+                auto& slab = pool[i];
+                if (slab.freeTiles == slab.capacityTiles) {
+                    if (keepOne && kept == 0u) ++kept;
+                    else {
+                        if (slab.heap) dropped += UINT64{slab.capacityTiles} * kTileBytes;
+                        slab.heap.Reset();
+                        continue;
+                    }
+                }
+                if (w != i) pool[w] = std::move(slab);
+                ++w;
             }
-            if (w != i) dev.heaps[w] = std::move(slab);
-            ++w;
-        }
-        dev.heaps.resize(w);
+            pool.resize(w);
+        };
+        prunePool(dev.heaps);
+        prunePool(dev.tailHeaps);
         if (dropped > 0ull) SubAtomicSat(liveHeapBytes_, dropped);
     }
 

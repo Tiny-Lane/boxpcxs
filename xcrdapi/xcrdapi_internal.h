@@ -241,7 +241,7 @@ private:
     mutable std::mutex m_mutex;
     std::condition_variable m_available;
     UINT64 m_singleRequestLimit = DSTORAGE_STAGING_BUFFER_SIZE_32MB;
-    UINT64 m_concurrentLimit = 256ULL * 1024ULL * 1024ULL;
+    UINT64 m_concurrentLimit = 32ULL * 1024ULL * 1024ULL;
     UINT64 m_used = 0u;
     UINT64 m_peak = 0u;
     UINT64 m_nextTicket = 0u;

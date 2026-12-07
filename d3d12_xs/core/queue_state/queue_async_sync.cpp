@@ -856,6 +856,7 @@ HRESULT HeldQueueHub::WaitForRetained(
         return phase.closeCount.load() +
                phase.execListsCount.load(std::memory_order_relaxed) +
                phase.computeDispatchCount.load() +
+               g_unconditionalQueueWorkEpoch.load(std::memory_order_relaxed) +
                subProf.workerRetiredBatches.load(std::memory_order_relaxed) +
                subProf.asyncCallbacksExecuted.load(std::memory_order_relaxed) +
                subProf.workerCompletionTicks.load(std::memory_order_relaxed) +
@@ -1976,6 +1977,7 @@ HRESULT OrderedAsyncSubmitLane::WaitForSeqLocked(
         return phase.closeCount.load() +
                phase.execListsCount.load(std::memory_order_relaxed) +
                phase.computeDispatchCount.load() +
+               g_unconditionalQueueWorkEpoch.load(std::memory_order_relaxed) +
                subProf.workerRetiredBatches.load(std::memory_order_relaxed) +
                subProf.asyncCallbacksExecuted.load(std::memory_order_relaxed) +
                subProf.workerCompletionTicks.load(std::memory_order_relaxed) +
@@ -2517,7 +2519,12 @@ HRESULT QueueWritebackTimeline::ReadbackOrderGuard::Prepare(
     next.device = device;
     HRESULT hr = S_OK;
     for (const auto& rb : readbacks) {
+        const size_t beforeCount = next.ranges.size();
         rb.AppendPublicationRanges(next.ranges);
+        const ID3D12Resource* const srcNative = rb.source.Get();
+        for (size_t ri = beforeCount; ri < next.ranges.size(); ++ri) {
+            next.sourcedRanges.push_back(DeferredUmaSyncRange{next.ranges[ri], srcNative});
+        }
     }
     if (!readbacks.empty() && next.ranges.empty()) return E_INVALIDARG;
     std::sort(next.ranges.begin(), next.ranges.end(), [](const auto& a, const auto& b) {
@@ -2530,6 +2537,25 @@ HRESULT QueueWritebackTimeline::ReadbackOrderGuard::Prepare(
         else next.ranges[used++] = range;
     }
     next.ranges.resize(used);
+    if (next.sourcedRanges.size() > 1u) {
+        std::sort(next.sourcedRanges.begin(), next.sourcedRanges.end(),
+            [](const DeferredUmaSyncRange& a, const DeferredUmaSyncRange& b) noexcept {
+                if (a.range.begin != b.range.begin) return a.range.begin < b.range.begin;
+                return a.nativeBuffer < b.nativeBuffer;
+            });
+        size_t sUsed = 0u;
+        for (const auto& sr : next.sourcedRanges) {
+            if (sUsed > 0u &&
+                next.sourcedRanges[sUsed - 1u].nativeBuffer == sr.nativeBuffer &&
+                sr.range.begin <= next.sourcedRanges[sUsed - 1u].range.end) {
+                next.sourcedRanges[sUsed - 1u].range.end =
+                    (std::max)(next.sourcedRanges[sUsed - 1u].range.end, sr.range.end);
+            } else {
+                next.sourcedRanges[sUsed++] = sr;
+            }
+        }
+        next.sourcedRanges.resize(sUsed);
+    }
     lock = std::unique_lock<std::mutex>(timeline.readbackOrderMutex_);
     auto& pending = timeline.pendingReadbacks_;
     const UINT64 deadline = GetTickCount64() + 12000u;
@@ -2538,6 +2564,7 @@ HRESULT QueueWritebackTimeline::ReadbackOrderGuard::Prepare(
             return SUCCEEDED(item.error) && pc_compat::CheckFenceProgress(
                 item.point.fence.Get(), item.point.value, item.device.Get(), item.point.status.get()) == S_OK;
         });
+        timeline.pendingReadbackCount_.store(pending.size(), std::memory_order_release);
         // Arena upload currently covers any dirty page. Other
         // readbacks need only wait for overlapping physical ranges.
         Point waitPoint;
@@ -2604,9 +2631,98 @@ HRESULT QueueWritebackTimeline::ReadbackOrderGuard::Prepare(
     // but has no publication point of its own to insert in the ledger.
     if (!readbacks.empty()) {
         pending.push_back(std::move(next));
+        timeline.pendingReadbackCount_.store(pending.size(), std::memory_order_release);
         owner = &timeline;
     }
     return S_OK;
+}
+
+HRESULT QueueWritebackTimeline::WaitForOverlappingReadbacks(
+    ID3D12Device* device,
+    std::span<const DeferredUmaSyncRange> consumerRanges) noexcept
+{
+    if (!device || consumerRanges.empty() || !HasPendingReadbacks()) {
+        return S_OK;
+    }
+    std::unique_lock<std::mutex> lock(readbackOrderMutex_);
+    const UINT64 deadline = GetTickCount64() + 12000u;
+    for (;;) {
+        std::erase_if(pendingReadbacks_, [](const auto& item) {
+            return SUCCEEDED(item.error) && pc_compat::CheckFenceProgress(
+                item.point.fence.Get(), item.point.value, item.device.Get(), item.point.status.get()) == S_OK;
+        });
+        pendingReadbackCount_.store(pendingReadbacks_.size(), std::memory_order_release);
+        Point waitPoint;
+        for (const auto& item : pendingReadbacks_) {
+            ID3D12Device* const itemDev = item.device.Get();
+            if (itemDev != device) {
+                ComPtr<IUnknown> uItem;
+                ComPtr<IUnknown> uDev;
+                if (!itemDev ||
+                    FAILED(itemDev->QueryInterface(IID_PPV_ARGS(uItem.GetAddressOf()))) ||
+                    FAILED(device->QueryInterface(IID_PPV_ARGS(uDev.GetAddressOf()))) ||
+                    uItem.Get() != uDev.Get()) {
+                    continue;
+                }
+            }
+            // Match LARP touches_other: a deferred UMA refresh of consumerNative only
+            // conflicts with an in-flight readback produced by a DIFFERENT native resource
+            // (cross-resource/cross-alias GPU->CPU->GPU). Same-resource readbacks never
+            // need re-uploading onto the resource that already holds those GPU bytes.
+            bool overlaps = false;
+            for (const auto& now : consumerRanges) {
+                for (const auto& old : item.sourcedRanges) {
+                    if (old.range.begin >= now.range.end) {
+                        break;
+                    }
+                    if (old.range.end > now.range.begin &&
+                        (old.nativeBuffer == nullptr || now.nativeBuffer == nullptr ||
+                         old.nativeBuffer != now.nativeBuffer)) {
+                        overlaps = true;
+                        break;
+                    }
+                }
+                if (overlaps) {
+                    break;
+                }
+            }
+            if (!overlaps) {
+                continue;
+            }
+            if (FAILED(item.error)) {
+                return item.error;
+            }
+            const HRESULT hr = pc_compat::CheckFenceProgress(
+                item.point.fence.Get(), item.point.value, device, item.point.status.get());
+            if (IsDeviceRemovedHResult(hr)) {
+                MarkDeviceRemovedObserved(hr);
+            }
+            if (FAILED(hr)) {
+                return hr;
+            }
+            if (hr == S_FALSE) {
+                waitPoint = item.point;
+                break;
+            }
+        }
+        if (!waitPoint) {
+            return S_OK;
+        }
+        lock.unlock();
+        const UINT64 now = GetTickCount64();
+        if (now >= deadline) {
+            RecordSyncTimeout("DeferredUmaReadbackWait", 12000ull, 0ull, 0ull,
+                waitPoint.value, static_cast<UINT64>(consumerRanges.size()));
+            return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        }
+        const HRESULT waitHr = WaitFenceBoundedOrDeviceRemoved(
+            waitPoint.fence.Get(), waitPoint.value, device,
+            static_cast<DWORD>(deadline - now), waitPoint.status.get());
+        if (FAILED(waitHr)) {
+            return waitHr;
+        }
+        lock.lock();
+    }
 }
 
 void QueueWritebackTimeline::ReadbackOrderGuard::Finish(bool attached, HRESULT status) noexcept
@@ -2615,6 +2731,7 @@ void QueueWritebackTimeline::ReadbackOrderGuard::Finish(bool attached, HRESULT s
         if (!attached) {
             if (nativeExecuted) owner->pendingReadbacks_.back().error = FAILED(status) ? status : E_FAIL;
             else owner->pendingReadbacks_.pop_back();
+            owner->pendingReadbackCount_.store(owner->pendingReadbacks_.size(), std::memory_order_release);
         }
         owner = nullptr;
     }

@@ -213,6 +213,10 @@ struct ScarlettResourceLazyHandle {
 struct ScarlettResourceMaterialization {
     Microsoft::WRL::ComPtr<ID3D12Resource> native;
     std::optional<UINT64> nativeBufferOrigin;
+    std::optional<bool> isDefaultHeapOverride;
+    bool preserveTitleAddressIdentity = false;
+    bool isAliasedPoolResource = false;
+    std::shared_ptr<void> extraDestroyOwner;
 };
 
 using ScarlettResourceMaterializerFn = HRESULT (*)(
@@ -238,6 +242,7 @@ struct ScarlettResourceLazySpec {
     D3D12_RESOURCE_STATES initialState = D3D12_RESOURCE_STATE_COMMON;
     bool plannedPackedHdrCastable = false;
     bool mayMaterializeProjectedBuffer = false;
+    bool aliasedPoolCandidate = false;
     std::shared_ptr<ScarlettResourceAddressRegistry> registry;
 };
 
@@ -292,6 +297,48 @@ public:
         UINT64 lazyResourcesCreated = 0;
         UINT64 lazyResourcesMaterialized = 0;
     };
+
+    struct TexMapSample {
+        UINT64 width = 0;
+        UINT height = 0;
+        UINT format = 0;
+        UINT flags = 0;
+        UINT64 hits = 0;
+        UINT8 isDefault = 0;
+        UINT8 materialized = 0;
+        UINT8 readHint = 0;
+        UINT8 dimension = 0;
+        UINT16 depthOrArray = 1;
+        UINT16 subresource = 0;
+        UINT8 hasDataPtr = 0;
+        UINT8 offsetNonZero = 0;
+        UINT16 mipLevels = 1;
+    };
+
+    struct TexMapStats {
+        UINT64 totalCalls = 0;
+        UINT64 defaultHeapCalls = 0;
+        UINT64 gpuTargetCalls = 0;
+        UINT64 gpuTargetReadHintCalls = 0;
+        UINT32 sampleCount = 0;
+        TexMapSample samples[8]{};
+    };
+
+    using MappedTextureReadbackAcquireFn = void* (*)(
+        ID3D12Resource* nativeTexture,
+        const D3D12_RESOURCE_DESC& scarlettDesc,
+        UINT subresource,
+        const D3D12_RANGE* readRange,
+        bool hasReadRange) noexcept;
+    using MappedTextureReadbackForgetFn = void (*)(ID3D12Resource* nativeTexture) noexcept;
+
+    static void SetMappedTextureReadbackHooks(
+        MappedTextureReadbackAcquireFn acquireFn,
+        MappedTextureReadbackForgetFn forgetFn) noexcept
+    {
+        sMappedTexReadbackAcquireHook_.store(acquireFn, std::memory_order_release);
+        sMappedTexReadbackForgetHook_.store(forgetFn, std::memory_order_release);
+    }
 
     // Optional destroyHook.fn is invoked exactly once in ~ScarlettResource() (BEFORE
     // native_.Reset()) if and only if Wrap() succeeds.
@@ -552,6 +599,22 @@ public:
         };
     }
 
+    static TexMapStats SnapshotTexMapStats() noexcept
+    {
+        TexMapStats out{};
+        out.totalCalls = sTexMapTotal_.load(std::memory_order_relaxed);
+        out.defaultHeapCalls = sTexMapDefault_.load(std::memory_order_relaxed);
+        out.gpuTargetCalls = sTexMapGpuTarget_.load(std::memory_order_relaxed);
+        out.gpuTargetReadHintCalls = sTexMapGpuTargetReadHint_.load(std::memory_order_relaxed);
+        AcquireSRWLockShared(&sTexMapSampleLock_);
+        out.sampleCount = sTexMapSampleCount_.load(std::memory_order_acquire);
+        for (UINT32 i = 0u; i < out.sampleCount && i < 8u; ++i) {
+            out.samples[i] = sTexMapSamples_[i];
+        }
+        ReleaseSRWLockShared(&sTexMapSampleLock_);
+        return out;
+    }
+
     [[nodiscard]] bool IsMaterialized() const noexcept
     {
         return nativeMaterialized_.load(std::memory_order_acquire);
@@ -577,6 +640,47 @@ public:
             return proxy->IsPackedHdrCastable();
         }
         return IsResourcePackedHdrCastable(resource);
+    }
+
+    // Physical-PFN alias pool heap predicates for BarrierX ALIASING / DISCARD translation.
+    // Neither predicate forces lazy materialization.
+    static constexpr GUID kAliasedPoolResourceGuid = {
+        0x5f3c8d21u, 0x9b42u, 0x4e7au,
+        {0xa1u, 0x6cu, 0x38u, 0xd4u, 0x72u, 0x0eu, 0xb5u, 0x93u}};
+
+    static bool MarkNativeAliasedPoolResource(ID3D12Resource* native) noexcept
+    {
+        if (!native) return false;
+        const UINT8 tag = 1u;
+        return SUCCEEDED(native->SetPrivateData(kAliasedPoolResourceGuid, sizeof(tag), &tag));
+    }
+
+    [[nodiscard]] static bool IsNativeAliasedPoolResource(ID3D12Resource* native) noexcept
+    {
+        if (!native) return false;
+        UINT8 tag = 0u;
+        UINT sz = sizeof(tag);
+        return SUCCEEDED(native->GetPrivateData(kAliasedPoolResourceGuid, &sz, &tag)) &&
+               sz == sizeof(tag) && tag != 0u;
+    }
+
+    [[nodiscard]] bool IsAliasedPoolCandidate() const noexcept
+    {
+        return aliasedPoolCandidate_.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] bool IsAliasedPoolResource() const noexcept
+    {
+        return aliasedPoolResource_.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] static bool IsResourceOrProxyAliasedPool(ID3D12Resource* resource) noexcept
+    {
+        if (!resource) return false;
+        if (auto proxy = AcquireFromResource(resource)) {
+            return proxy->IsAliasedPoolResource();
+        }
+        return IsNativeAliasedPoolResource(resource);
     }
 
     [[nodiscard]] ID3D12Resource* NativeResourceIfMaterialized() const noexcept
@@ -616,15 +720,32 @@ public:
                 const D3D12_RESOURCE_DESC actualDesc = created.native->GetDesc();
                 const bool castable = IsResourcePackedHdrCastable(created.native.Get());
                 AcquireSRWLockExclusive(&backingLock_);
+                const bool effectiveIsDefaultHeap = created.isDefaultHeapOverride.value_or(
+                    isDefaultHeap_.load(std::memory_order_acquire));
                 // A private CPU shadow is a different memory identity. Never
                 // publish it as part of a title buffer's physical projection.
                 const bool validProjection = !created.nativeBufferOrigin ||
-                    (mayMaterializeProjectedBuffer_ && registry_ && isDefaultHeap_ && titleAddress_ &&
+                    (mayMaterializeProjectedBuffer_ && registry_ && effectiveIsDefaultHeap && titleAddress_ &&
                      !ownedBacking_.load(std::memory_order_relaxed) && !ownedRegistration_.Valid());
                 const bool attached = validProjection && (!registry_ || registry_->AttachNativeBindings(
                     registration_, &ownedRegistration_, created.native.Get(), &actualDesc,
                     /*retainProxyOwner=*/true, created.nativeBufferOrigin));
                 if (attached) {
+                    if (created.preserveTitleAddressIdentity) {
+                        preserveTitleAddressIdentity_.store(true, std::memory_order_release);
+                    }
+                    if (created.isDefaultHeapOverride.has_value()) {
+                        isDefaultHeap_.store(*created.isDefaultHeapOverride, std::memory_order_release);
+                        if (!*created.isDefaultHeapOverride) {
+                            mayMaterializeProjectedBuffer_ = false;
+                        }
+                    }
+                    if (created.isAliasedPoolResource) {
+                        aliasedPoolResource_.store(true, std::memory_order_release);
+                    }
+                    if (created.extraDestroyOwner) {
+                        extraDestroyOwner_ = std::move(created.extraDestroyOwner);
+                    }
                     nativeOwnerRegistered_ = registry_ != nullptr;
                     native_ = std::move(created.native);
                     nativeBufferOrigin_ = created.nativeBufferOrigin;
@@ -699,7 +820,7 @@ public:
         desc1.SamplerFeedbackMipRegion = {0u, 0u, 0u};
         return desc1;
     }
-    [[nodiscard]] bool IsDefaultHeap() const noexcept { return isDefaultHeap_; }
+    [[nodiscard]] bool IsDefaultHeap() const noexcept { return isDefaultHeap_.load(std::memory_order_acquire); }
 
     [[nodiscard]] bool MayMaterializeProjectedBuffer() const noexcept
     {
@@ -890,7 +1011,14 @@ public:
     HRESULT STDMETHODCALLTYPE Map(UINT subresource, const D3D12_RANGE* readRange, void** data) noexcept override
     {
         sMapCalls_.fetch_add(1, std::memory_order_relaxed);
-        if (!isDefaultHeap_) {
+        // Load isDefaultHeap_ (acquire) BEFORE preserveTitleAddressIdentity_ (acquire) to
+        // pair with EnsureNative()'s release-store order (preserveTitleAddressIdentity_ then isDefaultHeap_).
+        const bool isDefault = IsDefaultHeap();
+        if (scarlettDesc_.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+            RecordTexMapTelemetry(isDefault, subresource, readRange, data != nullptr);
+        }
+        const bool preserveTitleIdentity = preserveTitleAddressIdentity_.load(std::memory_order_acquire);
+        if (!isDefault && !preserveTitleIdentity) {
             if (IsMaterialized()) {
                 return native_->Map(subresource, readRange, data);
             }
@@ -906,9 +1034,25 @@ public:
         static_cast<void>(subresource);
         static_cast<void>(readRange);
         if (data) {
+            if (isDefault &&
+                scarlettDesc_.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
+                IsMaterialized()) {
+                if (auto* acquireFn = sMappedTexReadbackAcquireHook_.load(std::memory_order_acquire)) {
+                    D3D12_RANGE rr{};
+                    const bool hasRr = readRange &&
+                        scarlett_format_policy_detail::ReadStructSafePolicy(readRange, rr);
+                    if (void* rbPtr = acquireFn(native_.Get(), scarlettDesc_, subresource,
+                                                hasRr ? &rr : nullptr, hasRr)) {
+                        *data = rbPtr;
+                        return S_OK;
+                    }
+                }
+            }
             void* ptr = nullptr;
             const bool projected = HasBufferProjection();
-            if (IsRangeWritable(titleAddress_, projected ? scarlettDesc_.Width : mapBytes_)) {
+            if (preserveTitleIdentity && titleAddress_ != 0ull) {
+                ptr = reinterpret_cast<void*>(static_cast<UINT_PTR>(titleAddress_));
+            } else if (IsRangeWritable(titleAddress_, projected ? scarlettDesc_.Width : mapBytes_)) {
                 ptr = reinterpret_cast<void*>(static_cast<UINT_PTR>(titleAddress_));
             } else if (!projected) {
                 ptr = EnsureOwnedBacking();
@@ -923,7 +1067,7 @@ public:
 
     void STDMETHODCALLTYPE Unmap(UINT subresource, const D3D12_RANGE* writtenRange) noexcept override
     {
-        if (!isDefaultHeap_ && IsMaterialized()) {
+        if (!IsDefaultHeap() && !preserveTitleAddressIdentity_.load(std::memory_order_acquire) && IsMaterialized()) {
             native_->Unmap(subresource, writtenRange);
             return;
         }
@@ -944,7 +1088,7 @@ public:
     D3D12_GPU_VIRTUAL_ADDRESS STDMETHODCALLTYPE GetGPUVirtualAddress() noexcept override
     {
         sGpuVaCalls_.fetch_add(1, std::memory_order_relaxed);
-        if (!isDefaultHeap_ && IsMaterialized()) {
+        if (!IsDefaultHeap() && !preserveTitleAddressIdentity_.load(std::memory_order_acquire) && IsMaterialized()) {
             return native_->GetGPUVirtualAddress();
         }
         if (titleAddress_ != 0) {
@@ -1114,6 +1258,7 @@ private:
                      std::shared_ptr<ScarlettResourceLazyHandle> lazyHandle) noexcept
         : nativeMaterialized_(false),
           packedHdrCastable_(spec.plannedPackedHdrCastable),
+          aliasedPoolCandidate_(spec.aliasedPoolCandidate),
           desktopDevice_(spec.desktopDevice),
           plannedNativeDesc_(spec.nativeDesc),
           plannedHeap_(spec.plannedHeap),
@@ -1178,6 +1323,12 @@ private:
         }
         void* const hookCtx = destroyHook_.ctx ? destroyHook_.ctx : destroyHook_.owner.get();
         ReleaseDeferredCharge();
+        if (native_ && !retirement.hasSurvivingNativeBinding &&
+            scarlettDesc_.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+            if (auto* forgetFn = sMappedTexReadbackForgetHook_.load(std::memory_order_acquire)) {
+                forgetFn(native_.Get());
+            }
+        }
         if (destroyHook_.fn && native_) {
             destroyHook_.fn(hookCtx, native_.Get(), retirement);
         }
@@ -1194,6 +1345,7 @@ private:
         desktopDevice_.Reset();
         lazySpec_.owner.reset();
         destroyHook_.owner.reset();
+        extraDestroyOwner_.reset();
     }
 
     [[nodiscard]] bool TryAddRefNonZero() noexcept
@@ -1341,6 +1493,8 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Resource> native_;
     std::atomic<bool> nativeMaterialized_{false};
     std::atomic<bool> packedHdrCastable_{false};
+    std::atomic<bool> aliasedPoolCandidate_{false};
+    std::atomic<bool> aliasedPoolResource_{false};
     mutable SRWLOCK nativeLock_ = SRWLOCK_INIT;
     Microsoft::WRL::ComPtr<ID3D12Device> desktopDevice_;
     D3D12_RESOURCE_DESC plannedNativeDesc_{};
@@ -1356,7 +1510,8 @@ private:
     UINT64 titleAddress_{0};
     UINT64 mapBytes_{0};
     UINT64 backingBytes_{kMinBackingBytes};
-    bool isDefaultHeap_{true};
+    std::atomic<bool> isDefaultHeap_{true};
+    std::atomic<bool> preserveTitleAddressIdentity_{false};
     D3D12_RESOURCE_DESC scarlettDesc_{};
     std::atomic<void*> ownedBacking_{nullptr};
     std::atomic<bool> ownedBackingCommitted_{false};
@@ -1367,10 +1522,83 @@ private:
     ScarlettResourceAddressRegistry::Registration ownedRegistration_;
     bool nativeOwnerRegistered_ = false;
     ScarlettResourceDestroyHook destroyHook_{};
+    std::shared_ptr<void> extraDestroyOwner_;
     std::optional<UINT64> nativeBufferOrigin_;
     void (*retireJoinedProjection_)(ID3D12Resource&, UINT64) noexcept = nullptr;
     bool mayMaterializeProjectedBuffer_ = false;
 
+    void RecordTexMapTelemetry(
+        bool isDefault, UINT subresource, const D3D12_RANGE* readRange, bool hasDataPtr) const noexcept
+    {
+        sTexMapTotal_.fetch_add(1u, std::memory_order_relaxed);
+        if (isDefault) {
+            sTexMapDefault_.fetch_add(1u, std::memory_order_relaxed);
+        }
+        constexpr UINT kGpuTargetMask =
+            static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) |
+            static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) |
+            static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+        const bool gpuTarget = (static_cast<UINT>(scarlettDesc_.Flags) & kGpuTargetMask) != 0u;
+        if (!gpuTarget) {
+            return;
+        }
+        sTexMapGpuTarget_.fetch_add(1u, std::memory_order_relaxed);
+        D3D12_RANGE rr{};
+        const bool hasRr = readRange && scarlett_format_policy_detail::ReadStructSafePolicy(readRange, rr);
+        const bool readHint = !hasRr || rr.End > rr.Begin;
+        if (isDefault && readHint) {
+            sTexMapGpuTargetReadHint_.fetch_add(1u, std::memory_order_relaxed);
+        }
+        const UINT8 mat = IsMaterialized() ? 1u : 0u;
+        const UINT8 defU8 = isDefault ? 1u : 0u;
+        const UINT8 rhU8 = readHint ? 1u : 0u;
+        const UINT8 dimU8 = static_cast<UINT8>(scarlettDesc_.Dimension);
+        const UINT16 depthU16 = scarlettDesc_.DepthOrArraySize;
+        const UINT16 subU16 = static_cast<UINT16>(subresource > 0xFFFFu ? 0xFFFFu : subresource);
+        const UINT8 hasPtrU8 = hasDataPtr ? 1u : 0u;
+        const UINT8 offNzU8 = (hasRr && rr.Begin != 0u) ? 1u : 0u;
+        const UINT16 mipsU16 = scarlettDesc_.MipLevels;
+        const UINT fmt = static_cast<UINT>(scarlettDesc_.Format);
+        const UINT flg = static_cast<UINT>(scarlettDesc_.Flags);
+        AcquireSRWLockExclusive(&sTexMapSampleLock_);
+        const UINT32 cnt = sTexMapSampleCount_.load(std::memory_order_relaxed);
+        bool matched = false;
+        for (UINT32 i = 0u; i < cnt; ++i) {
+            auto& s = sTexMapSamples_[i];
+            if (s.width == scarlettDesc_.Width && s.height == scarlettDesc_.Height &&
+                s.format == fmt && s.flags == flg && s.isDefault == defU8 &&
+                s.materialized == mat && s.dimension == dimU8 && s.depthOrArray == depthU16 &&
+                s.subresource == subU16 && s.hasDataPtr == hasPtrU8 && s.offsetNonZero == offNzU8 &&
+                s.mipLevels == mipsU16) {
+                ++s.hits;
+                if (rhU8) s.readHint = 1u;
+                matched = true;
+                break;
+            }
+        }
+        if (!matched && cnt < 8u) {
+            auto& s = sTexMapSamples_[cnt];
+            s.width = scarlettDesc_.Width;
+            s.height = scarlettDesc_.Height;
+            s.format = fmt;
+            s.flags = flg;
+            s.hits = 1u;
+            s.isDefault = defU8;
+            s.materialized = mat;
+            s.readHint = rhU8;
+            s.dimension = dimU8;
+            s.depthOrArray = depthU16;
+            s.subresource = subU16;
+            s.hasDataPtr = hasPtrU8;
+            s.offsetNonZero = offNzU8;
+            s.mipLevels = mipsU16;
+            sTexMapSampleCount_.store(cnt + 1u, std::memory_order_release);
+        }
+        ReleaseSRWLockExclusive(&sTexMapSampleLock_);
+    }
+
+    inline static std::atomic<MappedTextureReadbackAcquireFn> sMappedTexReadbackAcquireHook_{nullptr};
+    inline static std::atomic<MappedTextureReadbackForgetFn> sMappedTexReadbackForgetHook_{nullptr};
     inline static std::atomic<UINT64> sGpuVaCalls_{0};
     inline static std::atomic<UINT64> sTitleAddressHits_{0};
     inline static std::atomic<UINT64> sLazyBackingAllocs_{0};
@@ -1378,6 +1606,13 @@ private:
     inline static std::atomic<UINT64> sMapCalls_{0};
     inline static std::atomic<UINT64> sLazyResourcesCreated_{0};
     inline static std::atomic<UINT64> sLazyResourcesMaterialized_{0};
+    inline static std::atomic<UINT64> sTexMapTotal_{0};
+    inline static std::atomic<UINT64> sTexMapDefault_{0};
+    inline static std::atomic<UINT64> sTexMapGpuTarget_{0};
+    inline static std::atomic<UINT64> sTexMapGpuTargetReadHint_{0};
+    inline static SRWLOCK sTexMapSampleLock_ = SRWLOCK_INIT;
+    inline static std::atomic<UINT32> sTexMapSampleCount_{0};
+    inline static TexMapSample sTexMapSamples_[8]{};
 };
 
 inline Microsoft::WRL::ComPtr<ScarlettResource> ScarlettResourceLazyHandle::AcquireStrong() noexcept

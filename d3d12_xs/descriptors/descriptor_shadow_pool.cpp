@@ -642,11 +642,10 @@ void ScarlettDescriptorBridge::Heap::ClearSlotViewMetadata(UINT index) noexcept
     if (!HasMetaBit(index)) return;
     std::unique_lock heapLock(heapMutex_);
     if (EraseUavShadowLocked(index)) SyncUavShadowCountLocked();
-    if (lazyUavSlots_.erase(index) != 0u) {
-        lazyUavCount_.store(static_cast<uint32_t>(lazyUavSlots_.size()), std::memory_order_release);
-    }
-    if (lazySrvSlots_.erase(index) != 0u) {
-        lazySrvCount_.store(static_cast<uint32_t>(lazySrvSlots_.size()), std::memory_order_release);
+    const bool erasedLazyUav = lazyUavSlots_.erase(index) != 0u;
+    const bool erasedLazySrv = lazySrvSlots_.erase(index) != 0u;
+    if (erasedLazyUav || erasedLazySrv) {
+        SyncLazySlotCountsLocked(false);
     }
     ClearMetaBit(index);
     InvalidateWriteMemo(index);
@@ -905,7 +904,6 @@ void ScarlettDescriptorBridge::ForgetMirroredResource(
     if (unwrapped && unwrapped != resource) {
         memory::ResourceAliasManager::Instance().EraseShadowTwinsForSource(unwrapped);
     }
-    const bool removedShadow = unalignedRawShadows_.ForgetResource(resource, unwrapped);
     bool removedMirror = false, removedPendingRawMirror = false;
     if (CpuMirrorRecordStore* store = cpuMirrorStorePtr_.load(std::memory_order_acquire)) {
         removedMirror = store->ForgetResource(resource, allowComDeref, &removedPendingRawMirror);
@@ -915,6 +913,9 @@ void ScarlettDescriptorBridge::ForgetMirroredResource(
         }
     }
     const bool removedNative = PurgeNativeViewResource(resource, allowComDeref, enqueueRebind);
+    // Forget unaligned shadows AFTER releasing mirror/native-view ComPtrs so
+    // IsComExclusivelyOwned succeeds and freed shadows recycle immediately.
+    const bool removedShadow = unalignedRawShadows_.ForgetResource(resource, unwrapped);
     if (!(removedShadow || removedMirror || removedNative)) return;
     // In CPU-copy mirror mode every PendingRaw cache lookup validates the cached
     // MirrorViewRecord generation via IsCpuMirrorTokenLive / IsRecordLiveWithKind,
@@ -2380,16 +2381,13 @@ HRESULT ScarlettDescriptorBridge::WriteDecodedBufferView(
         span, result.resource.Get(), nullptr, &result.srvDesc, result.uavShadow, result.encodedStride, projection);
 }
 
-void ScarlettDescriptorBridge::MaterializeRange(Heap& heap, UINT index, UINT count) const
+UINT ScarlettDescriptorBridge::FlushDirtySlotsInRange(Heap& heap, UINT index, UINT count) const noexcept
 {
-    if (count == 0u || index >= heap.LogicalCount()) return;
+    UINT flushed = 0u;
+    if (count == 0u || index >= heap.LogicalCount() || heap.dirtySlots_.empty()) return 0u;
     const UINT clampedCount = (std::min)(count, heap.LogicalCount() - index);
-    if (heap.type_ == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
-        heap.pendingRawDirtyCount_.load(std::memory_order_acquire) != 0ull) {
-        (void)MaterializePendingRawRangeLocked(heap, index, clampedCount);
-    }
     const UINT last = index + clampedCount - 1u;
-    if (!heap.dirtySlots_.empty()) {
+    try {
         for (UINT word = index >> 6u; word <= (last >> 6u); ++word) {
             uint64_t dirty = heap.dirtySlots_[word].load(std::memory_order_acquire);
             while (dirty) {
@@ -2426,14 +2424,28 @@ void ScarlettDescriptorBridge::MaterializeRange(Heap& heap, UINT index, UINT cou
                     AttachRawTwinShadowLocked(heap, slot, std::move(rawTwinShadow));
                 }
                 heap.SetDirty(slot, false);
+                ++flushed;
             }
         }
+    } catch (...) {
     }
+    return flushed;
+}
+
+void ScarlettDescriptorBridge::MaterializeRange(Heap& heap, UINT index, UINT count) const
+{
+    if (count == 0u || index >= heap.LogicalCount()) return;
+    const UINT clampedCount = (std::min)(count, heap.LogicalCount() - index);
+    if (heap.type_ == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
+        heap.pendingRawDirtyCount_.load(std::memory_order_acquire) != 0ull) {
+        (void)MaterializePendingRawRangeLocked(heap, index, clampedCount);
+    }
+    (void)FlushDirtySlotsInRange(heap, index, clampedCount);
     if (heap.type_ == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
         (heap.lazySrvCount_.load(std::memory_order_acquire) != 0u ||
          heap.lazyUavCount_.load(std::memory_order_acquire) != 0u) &&
         heap.HasAnyMetaBitInRange(index, clampedCount)) {
-        UpgradeMaterializedLazySlotsInRange(heap, index, clampedCount);
+        (void)UpgradeMaterializedLazySlotsInRange(heap, index, clampedCount);
     }
 }
 
@@ -2452,6 +2464,21 @@ void ScarlettDescriptorBridge::Unregister(Heap* heap)
         heap->visibleWorkEpochs_->directVisiblePendingRawEpoch_.fetch_add(1ull, std::memory_order_release);
         heap->visibleWorkEpochs_->bindlessDirectBufferEpoch_.fetch_add(1ull, std::memory_order_release);
     }
+    if (heap && heap->shaderVisibleDirectDirtyCounter_ != nullptr) {
+        if (const uint64_t rem = heap->directVisibleDirtyCount_.exchange(0ull, std::memory_order_acq_rel)) {
+            heap->shaderVisibleDirectDirtyCounter_->fetch_sub(rem, std::memory_order_release);
+        }
+        heap->shaderVisibleDirectDirtyCounter_ = nullptr;
+    }
+    if (heap && heap->shaderVisibleVaRebindCounter_ != nullptr) {
+        std::unique_lock rebindLock(heap->vaRebindDirtyMutex_);
+        if (const uint64_t rem = static_cast<uint64_t>(heap->vaRebindDirtySlots_.size())) {
+            heap->vaRebindDirtySlots_.clear();
+            heap->vaRebindDirtyCount_.store(0u, std::memory_order_release);
+            heap->shaderVisibleVaRebindCounter_->fetch_sub(rem, std::memory_order_release);
+        }
+        heap->shaderVisibleVaRebindCounter_ = nullptr;
+    }
     if (heap && heap->shaderVisibleDeferredTexCounter_ != nullptr) {
         if (const uint64_t rem = heap->deferredTexPendingCount_.exchange(0ull, std::memory_order_acq_rel)) {
             heap->shaderVisibleDeferredTexCounter_->fetch_sub(rem, std::memory_order_release);
@@ -2459,7 +2486,8 @@ void ScarlettDescriptorBridge::Unregister(Heap* heap)
         heap->shaderVisibleDeferredTexCounter_ = nullptr;
     }
     if (heap && (heap->bridgeUavShadowCounter_ != nullptr ||
-                 heap->bridgeRawTwinShadowEpoch_ != nullptr)) {
+                 heap->bridgeRawTwinShadowEpoch_ != nullptr ||
+                 heap->shaderVisibleLazyCounter_ != nullptr)) {
         std::unique_lock heapLock(heap->heapMutex_);
         if (heap->bridgeRawTwinShadowEpoch_ != nullptr && !heap->rawTwinShadowSlots_.empty()) {
             heap->bridgeRawTwinShadowEpoch_->fetch_add(1ull, std::memory_order_release);
@@ -2470,6 +2498,15 @@ void ScarlettDescriptorBridge::Unregister(Heap* heap)
                 heap->bridgeUavShadowCounter_->fetch_sub(static_cast<int64_t>(rem), std::memory_order_release);
             }
             heap->bridgeUavShadowCounter_ = nullptr;
+        }
+        if (heap->shaderVisibleLazyCounter_ != nullptr) {
+            const int64_t rem =
+                static_cast<int64_t>(heap->lazySrvCount_.exchange(0u, std::memory_order_acq_rel)) +
+                static_cast<int64_t>(heap->lazyUavCount_.exchange(0u, std::memory_order_acq_rel));
+            if (rem != 0) {
+                heap->shaderVisibleLazyCounter_->fetch_sub(rem, std::memory_order_release);
+            }
+            heap->shaderVisibleLazyCounter_ = nullptr;
         }
     }
     if (heap && heap->viewStripes_) {
@@ -2646,8 +2683,7 @@ void ScarlettDescriptorBridge::ClearInitialized(const Span& span) const
                 span.heap->ClearMetaBit(slotIdx);
             }
             if (erasedShadow) span.heap->SyncUavShadowCountLocked();
-            if (erasedLazyUav) span.heap->lazyUavCount_.store(static_cast<uint32_t>(span.heap->lazyUavSlots_.size()), std::memory_order_release);
-            if (erasedLazySrv) span.heap->lazySrvCount_.store(static_cast<uint32_t>(span.heap->lazySrvSlots_.size()), std::memory_order_release);
+            if (erasedLazyUav || erasedLazySrv) span.heap->SyncLazySlotCountsLocked(false);
         }
     }
 }
@@ -2803,8 +2839,9 @@ void ScarlettDescriptorBridge::CopyHeapMetadata(const Span& dest, const Span& so
             else dest.heap->ClearMetaBit(dstIdx);
         }
         if (uavModified) dest.heap->SyncUavShadowCountLocked();
-        if (lazyUavModified) dest.heap->lazyUavCount_.store(static_cast<uint32_t>(dest.heap->lazyUavSlots_.size()), std::memory_order_release);
-        if (lazySrvModified) dest.heap->lazySrvCount_.store(static_cast<uint32_t>(dest.heap->lazySrvSlots_.size()), std::memory_order_release);
+        if (lazyUavModified || lazySrvModified) {
+            dest.heap->SyncLazySlotCountsLocked(dest.index < dest.heap->DirectVisibleCount());
+        }
     };
     if (dest.heap == source.heap) {
         std::unique_lock lock(dest.heap->heapMutex_);
@@ -2941,11 +2978,10 @@ HRESULT ScarlettDescriptorBridge::PublishShadowUavSlotLocked(
     }
 
     const auto clearLazyViews = [&] {
-        if (heap.lazyUavSlots_.erase(slot) != 0u) {
-            heap.lazyUavCount_.store(static_cast<uint32_t>(heap.lazyUavSlots_.size()), std::memory_order_release);
-        }
-        if (heap.lazySrvSlots_.erase(slot) != 0u) {
-            heap.lazySrvCount_.store(static_cast<uint32_t>(heap.lazySrvSlots_.size()), std::memory_order_release);
+        const bool erasedUav = heap.lazyUavSlots_.erase(slot) != 0u;
+        const bool erasedSrv = heap.lazySrvSlots_.erase(slot) != 0u;
+        if (erasedUav || erasedSrv) {
+            heap.SyncLazySlotCountsLocked(false);
         }
     };
     const auto invalidate = [&] {

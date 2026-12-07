@@ -3,6 +3,7 @@
 #include "../core/d3d12_xs_internal.h"
 #include "../core/uma/uma_buffer_refresh.h"
 #include "../memory/scarlett_resource_pool_core.h"
+#include "../scarlett_vram_budget.h"
 #include "../translated/translated_runtime_helpers.h"
 #include "../uma_upload/uma_upload_memory.h"
 #include "../../common/pc_compat_config.h"
@@ -51,8 +52,19 @@ constexpr uint32_t kMaxSanitizeDispatchElements = 65535u * 64u;
 
 // Lease pool parameters (fence-retired via IsComExclusivelyOwned).
 constexpr uint64_t kMinLeaseBytes = 64ull * 1024ull;
-constexpr uint64_t kMaxLeaseSpareBytes = 128ull * 1024ull * 1024ull;
+constexpr uint64_t kMaxLeaseSpareBytes = 24ull * 1024ull * 1024ull;
+constexpr uint64_t kMaxUploadLeaseSpareBytes = 8ull * 1024ull * 1024ull;
+constexpr uint64_t kMaxTlasLeaseSpareBytes = 12ull * 1024ull * 1024ull;
 constexpr uint64_t kRetireHoldFrames = 4ull;
+constexpr uint64_t kIdleLeaseTrimFrames = 4ull;
+constexpr uint64_t kTlasStaleEvictFrames = 16ull;
+constexpr uint64_t kBlasStaleEvictFrames = 45ull;
+
+constexpr uint64_t AlignUp64K(uint64_t bytes) noexcept
+{
+    constexpr uint64_t kAlign = 65536ull;
+    return (bytes > (UINT64_MAX - (kAlign - 1ull))) ? bytes : ((bytes + (kAlign - 1ull)) & ~(kAlign - 1ull));
+}
 
 enum class HwRtBackingKind { Blas, Tlas, Scratch, Upload, Count };
 
@@ -89,14 +101,12 @@ HwRtBackingCounters& BackingCounters(HwRtBackingKind kind) noexcept
     return g_hwrtBackingCounters[static_cast<size_t>(kind)];
 }
 
-// Attach only at fresh committed allocation sites, like the native budget tag.
-// The tag holds no resource reference and does not participate in budgeting.
+// Attach at every committed HWRT allocation site so ScarlettVramBudget always
+// accounts for live BLAS/TLAS/Scratch L1 and Upload L0 footprint.
 class HwRtBackingTelemetryTag final : public IUnknown {
 public:
     static void Attach(ID3D12Device& device, ID3D12Resource& resource, HwRtBackingKind kind) noexcept
     {
-        if (!HwRtMemoryTelemetryEnabled()) return;
-
         const auto desc = resource.GetDesc();
         const uint64_t bytes = device.GetResourceAllocationInfo(1u, 1u, &desc).SizeInBytes;
         if (bytes == 0ull || bytes == UINT64_MAX) {
@@ -107,8 +117,9 @@ public:
         constexpr GUID key{0x0eb4b305u, 0xb98au, 0x4500u,
             {0x94u, 0x85u, 0x73u, 0x98u, 0xe1u, 0xafu, 0x4bu, 0x98u}};
         auto& counters = BackingCounters(kind);
+        auto budget = ScarlettVramBudget::GetPrimaryInstance();
         ComPtr<HwRtBackingTelemetryTag> tag;
-        tag.Attach(new (std::nothrow) HwRtBackingTelemetryTag(counters, bytes));
+        tag.Attach(new (std::nothrow) HwRtBackingTelemetryTag(counters, kind, bytes, budget));
         if (!tag || FAILED(resource.SetPrivateDataInterface(key, tag.Get()))) {
             g_hwrtMemoryTrackingFailures.fetch_add(1ull, std::memory_order_relaxed);
             return;
@@ -116,6 +127,14 @@ public:
 
         counters.allocatedBytes.fetch_add(bytes, std::memory_order_relaxed);
         counters.allocatedCount.fetch_add(1ull, std::memory_order_relaxed);
+        if (budget) {
+            if (kind == HwRtBackingKind::Upload) {
+                budget->RecordStagingAlloc(bytes);
+                budget->RecordStagingSubAlloc(ScarlettVramBudget::StagingSub::HwRt, bytes);
+            } else {
+                budget->RecordHwRtAlloc(bytes);
+            }
+        }
         tag->attached_ = true;
     }
 
@@ -142,18 +161,32 @@ public:
     }
 
 private:
-    HwRtBackingTelemetryTag(HwRtBackingCounters& counters, uint64_t bytes) noexcept
-        : counters_(counters), bytes_(bytes) {}
+    HwRtBackingTelemetryTag(
+        HwRtBackingCounters& counters,
+        HwRtBackingKind kind,
+        uint64_t bytes,
+        const std::shared_ptr<ScarlettVramBudget>& budget) noexcept
+        : counters_(counters), kind_(kind), bytes_(bytes), budgetWeak_(budget) {}
 
     ~HwRtBackingTelemetryTag() noexcept
     {
         if (!attached_) return;
         counters_.releasedBytes.fetch_add(bytes_, std::memory_order_release);
         counters_.releasedCount.fetch_add(1ull, std::memory_order_release);
+        if (auto budget = budgetWeak_.lock()) {
+            if (kind_ == HwRtBackingKind::Upload) {
+                budget->RecordStagingFree(bytes_);
+                budget->RecordStagingSubFree(ScarlettVramBudget::StagingSub::HwRt, bytes_);
+            } else {
+                budget->RecordHwRtFree(bytes_);
+            }
+        }
     }
 
     HwRtBackingCounters& counters_;
+    HwRtBackingKind kind_;
     uint64_t bytes_;
+    std::weak_ptr<ScarlettVramBudget> budgetWeak_;
     std::atomic<ULONG> refs_{1u};
     bool attached_ = false;
 };
@@ -824,27 +857,71 @@ bool UnwrapXboxCmdListSeh(
 
 class BufferLeasePool final {
 public:
-    explicit BufferLeasePool(D3D12_HEAP_TYPE heapType, D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES initState) noexcept
-        : heapType_(heapType), flags_(flags), initState_(initState)
+    explicit BufferLeasePool(
+        D3D12_HEAP_TYPE heapType,
+        D3D12_RESOURCE_FLAGS flags,
+        D3D12_RESOURCE_STATES initState,
+        uint64_t maxSpareBytes = kMaxLeaseSpareBytes,
+        bool allowRangeReuse = false,
+        HwRtBackingKind defaultKind = HwRtBackingKind::Scratch) noexcept
+        : heapType_(heapType),
+          flags_(flags),
+          initState_(initState),
+          maxSpareBytes_(maxSpareBytes),
+          allowRangeReuse_(allowRangeReuse),
+          defaultKind_(defaultKind)
     {
     }
 
-    ComPtr<ID3D12Resource> Acquire(ID3D12Device* device, uint64_t minBytes, uint64_t& outBucket) noexcept
+    template <typename ReclaimFn>
+    ComPtr<ID3D12Resource> AcquireWithBudget(
+        ID3D12Device* device,
+        uint64_t minBytes,
+        uint64_t& outBucket,
+        ReclaimFn&& reclaimFn) noexcept
     {
-        outBucket = NextLeaseBucket(minBytes);
+        outBucket = allowRangeReuse_ ? AlignUp256((std::max)(minBytes, kMinLeaseBytes))
+                                     : NextLeaseBucket(minBytes);
         if (!device) return {};
 
         {
             std::lock_guard<std::mutex> lock(mutex_);
             SweepCompletedLocked();
+            size_t bestIdx = ready_.size();
+            uint64_t bestBucket = UINT64_MAX;
             for (size_t i = ready_.size(); i > 0u; --i) {
-                if (ready_[i - 1u].bucket == outBucket &&
+                const uint64_t b = ready_[i - 1u].bucket;
+                const bool match = allowRangeReuse_
+                    ? (b >= outBucket && b <= outBucket * 2ull)
+                    : (b == outBucket);
+                if (match && b < bestBucket &&
                     pool_core::IsComExclusivelyOwned(ready_[i - 1u].res.Get())) {
-                    ComPtr<ID3D12Resource> res = std::move(ready_[i - 1u].res);
-                    readyBytes_ = (readyBytes_ >= outBucket) ? (readyBytes_ - outBucket) : 0ull;
-                    ready_[i - 1u] = std::move(ready_.back());
-                    ready_.pop_back();
-                    return res;
+                    bestIdx = i - 1u;
+                    bestBucket = b;
+                    if (!allowRangeReuse_) break;
+                }
+            }
+            if (bestIdx < ready_.size()) {
+                ComPtr<ID3D12Resource> res = std::move(ready_[bestIdx].res);
+                outBucket = ready_[bestIdx].bucket;
+                readyBytes_ = (readyBytes_ >= outBucket) ? (readyBytes_ - outBucket) : 0ull;
+                ready_[bestIdx] = std::move(ready_.back());
+                ready_.pop_back();
+                return res;
+            }
+        }
+
+        if (heapType_ == D3D12_HEAP_TYPE_DEFAULT) {
+            if (auto budget = ScarlettVramBudget::GetPrimaryInstance()) {
+                const uint64_t committedNeed = AlignUp64K(outBucket);
+                if (!budget->CanAllocateHwRt(committedNeed)) {
+                    TrimReadyTo(0ull);
+                }
+                if (!budget->CanAllocateHwRt(committedNeed)) {
+                    reclaimFn(committedNeed);
+                }
+                if (!budget->CanAllocateHwRt(committedNeed)) {
+                    return {};
                 }
             }
         }
@@ -870,10 +947,15 @@ public:
             return {};
         }
         if (created) {
-            const auto kind = heapType_ == D3D12_HEAP_TYPE_UPLOAD ? HwRtBackingKind::Upload : HwRtBackingKind::Scratch;
+            const auto kind = (heapType_ == D3D12_HEAP_TYPE_UPLOAD) ? HwRtBackingKind::Upload : defaultKind_;
             HwRtBackingTelemetryTag::Attach(*device, *created.Get(), kind);
         }
         return created;
+    }
+
+    ComPtr<ID3D12Resource> Acquire(ID3D12Device* device, uint64_t minBytes, uint64_t& outBucket) noexcept
+    {
+        return AcquireWithBudget(device, minBytes, outBucket, [](uint64_t) noexcept {});
     }
 
     void TrackInFlight(ComPtr<ID3D12Resource> res, uint64_t bucket) noexcept
@@ -885,16 +967,66 @@ public:
             InsertReadyLocked(std::move(res), bucket);
         } else if (inFlight_.size() < 512u) {
             try {
-                inFlight_.push_back(Entry{bucket, std::move(res)});
+                inFlight_.push_back(Entry{bucket, 0ull, std::move(res)});
             } catch (...) {
             }
         }
     }
 
-    void Sweep() noexcept
+    void Sweep(uint64_t curFrame = 0ull, uint64_t maxIdleFrames = 0ull) noexcept
     {
-        std::lock_guard<std::mutex> lock(mutex_);
-        SweepCompletedLocked();
+        std::vector<Entry> dropped;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            SweepCompletedLocked();
+            if (curFrame != 0ull && maxIdleFrames > 0ull && !ready_.empty()) {
+                size_t i = 0u;
+                while (i < ready_.size()) {
+                    auto& e = ready_[i];
+                    if (e.firstIdleFrame == 0ull) {
+                        e.firstIdleFrame = curFrame;
+                        ++i;
+                    } else if (curFrame >= e.firstIdleFrame + maxIdleFrames) {
+                        readyBytes_ = (readyBytes_ >= e.bucket) ? (readyBytes_ - e.bucket) : 0ull;
+                        try {
+                            dropped.push_back(std::move(e));
+                        } catch (...) {
+                        }
+                        ready_[i] = std::move(ready_.back());
+                        ready_.pop_back();
+                    } else {
+                        ++i;
+                    }
+                }
+            }
+        }
+        if (pool_core::IsProcessShuttingDown()) {
+            for (auto& e : dropped) static_cast<void>(e.res.Detach());
+        }
+    }
+
+    uint64_t TrimReadyTo(uint64_t targetBytes) noexcept
+    {
+        std::vector<Entry> dropped;
+        uint64_t droppedBytes = 0ull;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            SweepCompletedLocked();
+            while (readyBytes_ > targetBytes && !ready_.empty()) {
+                const uint64_t b = ready_.back().bucket;
+                readyBytes_ = (readyBytes_ >= b) ? (readyBytes_ - b) : 0ull;
+                droppedBytes += b;
+                try {
+                    dropped.push_back(std::move(ready_.back()));
+                } catch (...) {
+                }
+                ready_.pop_back();
+            }
+        }
+        if (pool_core::IsProcessShuttingDown()) {
+            for (auto& e : dropped) static_cast<void>(e.res.Detach());
+        }
+        return droppedBytes;
     }
 
     void Clear() noexcept
@@ -915,16 +1047,17 @@ public:
 private:
     struct Entry {
         uint64_t bucket = 0ull;
+        uint64_t firstIdleFrame = 0ull;
         ComPtr<ID3D12Resource> res;
     };
 
     void InsertReadyLocked(ComPtr<ID3D12Resource> res, uint64_t bucket) noexcept
     {
-        if (!res || bucket > kMaxLeaseSpareBytes || readyBytes_ + bucket > kMaxLeaseSpareBytes) {
+        if (!res || bucket > maxSpareBytes_ || readyBytes_ + bucket > maxSpareBytes_) {
             return;
         }
         try {
-            ready_.push_back(Entry{bucket, std::move(res)});
+            ready_.push_back(Entry{bucket, 0ull, std::move(res)});
             readyBytes_ += bucket;
         } catch (...) {
         }
@@ -948,6 +1081,9 @@ private:
     D3D12_HEAP_TYPE heapType_;
     D3D12_RESOURCE_FLAGS flags_;
     D3D12_RESOURCE_STATES initState_;
+    uint64_t maxSpareBytes_ = kMaxLeaseSpareBytes;
+    bool allowRangeReuse_ = false;
+    HwRtBackingKind defaultKind_ = HwRtBackingKind::Scratch;
     std::mutex mutex_;
     std::vector<Entry> ready_;
     std::vector<Entry> inFlight_;
@@ -964,7 +1100,7 @@ struct HostAsEntry {
     bool allowCompaction = false;
     uint32_t geomCount = 0u;
     uint32_t instanceCount = 0u;
-    uint64_t lastTouchedFrame = 0ull;
+    std::atomic<uint64_t> lastTouchedFrame{0ull};
     // Keeps every BLAS referenced in a TLAS remap table alive for the lifetime of the TLAS.
     std::vector<ComPtr<ID3D12Resource>> pinnedBlases;
     uint64_t pinnedVectorBytes = 0ull;
@@ -1499,6 +1635,8 @@ public:
             }
             if (it != asMap_.end() && it->second && it->second->isTlas &&
                 it->second->resource && it->second->gpuVa != 0ull) {
+                it->second->lastTouchedFrame.store(
+                    currentFrame_.load(std::memory_order_relaxed), std::memory_order_relaxed);
                 outGpuVa = it->second->gpuVa;
                 outKeepAlive = it->second->resource;
                 tlasResolveHits_.fetch_add(1ull, std::memory_order_relaxed);
@@ -1550,8 +1688,9 @@ public:
             budgetRefitsThisFrame_ = 0u;
         }
 
-        uavLeasePool_.Sweep();
-        uploadLeasePool_.Sweep();
+        uavLeasePool_.Sweep(curFrame, kIdleLeaseTrimFrames);
+        uploadLeasePool_.Sweep(curFrame, kIdleLeaseTrimFrames);
+        tlasLeasePool_.Sweep(curFrame, kIdleLeaseTrimFrames);
 
         std::vector<std::shared_ptr<HostAsEntry>> toRelease;
         {
@@ -1560,12 +1699,77 @@ public:
                 toRelease.push_back(std::move(retiredAs_.front().entry));
                 retiredAs_.pop_front();
             }
+            // Proactively retire stale TLAS entries so old TLASes and their pinnedBlases
+            // vectors cannot accumulate across frames or pin replaced BLASes indefinitely.
+            for (auto it = asMap_.begin(); it != asMap_.end();) {
+                const auto& entry = it->second;
+                if (entry && entry->isTlas) {
+                    const uint64_t lastFrame = entry->lastTouchedFrame.load(std::memory_order_relaxed);
+                    if (curFrame >= lastFrame + kTlasStaleEvictFrames) {
+                        if (entry->resource && pool_core::IsComExclusivelyOwned(entry->resource.Get())) {
+                            try {
+                                toRelease.push_back(std::move(it->second));
+                            } catch (...) {
+                            }
+                        } else {
+                            try {
+                                retiredAs_.push_back(RetiredAsRecord{curFrame + kRetireHoldFrames, std::move(it->second)});
+                            } catch (...) {
+                            }
+                        }
+                        it = asMap_.erase(it);
+                        continue;
+                    }
+                }
+                ++it;
+            }
         }
         if (pool_core::IsProcessShuttingDown()) {
             for (auto& e : toRelease) {
                 if (e) {
                     static_cast<void>(e->resource.Detach());
                     for (auto& p : e->pinnedBlases) static_cast<void>(p.Detach());
+                }
+            }
+        } else {
+            for (auto& e : toRelease) {
+                if (!e) continue;
+                e->pinnedBlases.clear();
+                if (e->isTlas && e->resource) {
+                    tlasLeasePool_.TrackInFlight(std::move(e->resource), e->sizeBytes);
+                }
+            }
+            toRelease.clear();
+            if (auto budget = ScarlettVramBudget::GetPrimaryInstance()) {
+                constexpr uint64_t kSoftBlasSweepFloorBytes = 256ull * 1024ull * 1024ull;
+                constexpr size_t kMaxSoftBlasEvictsPerFrame = 32u;
+                if (budget->LiveHwRtBytes() > kSoftBlasSweepFloorBytes) {
+                    std::vector<std::shared_ptr<HostAsEntry>> staleBlases;
+                    staleBlases.reserve(kMaxSoftBlasEvictsPerFrame);
+                    {
+                        std::unique_lock<std::shared_mutex> lock(asMutex_);
+                        for (auto it = asMap_.begin();
+                             it != asMap_.end() && staleBlases.size() < kMaxSoftBlasEvictsPerFrame;) {
+                            const auto& entry = it->second;
+                            if (entry && !entry->isTlas) {
+                                const uint64_t lastFrame =
+                                    entry->lastTouchedFrame.load(std::memory_order_relaxed);
+                                if (curFrame >= lastFrame + kBlasStaleEvictFrames &&
+                                    entry->resource &&
+                                    pool_core::IsComExclusivelyOwned(entry->resource.Get())) {
+                                    staleBlases.push_back(std::move(it->second));
+                                    it = asMap_.erase(it);
+                                    continue;
+                                }
+                            }
+                            ++it;
+                        }
+                    }
+                    staleBlases.clear();
+                }
+                const uint64_t softTarget = (budget->HwRtCeilingBytes() * 85ull) / 100ull;
+                if (budget->LiveHwRtBytes() > softTarget) {
+                    EvictColdAsForBudget(0ull);
                 }
             }
         }
@@ -1606,10 +1810,20 @@ public:
     catch (...) {
     }
 
+    uint64_t TrimIdleStaging(uint64_t targetBytes) noexcept
+    {
+        return uploadLeasePool_.TrimReadyTo(targetBytes);
+    }
+
 private:
     ScarlettHwRtManager() noexcept
-        : uavLeasePool_(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
-          uploadLeasePool_(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ)
+        : uavLeasePool_(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COMMON, kMaxLeaseSpareBytes, false, HwRtBackingKind::Scratch),
+          uploadLeasePool_(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE,
+                           D3D12_RESOURCE_STATE_GENERIC_READ, kMaxUploadLeaseSpareBytes, false, HwRtBackingKind::Upload),
+          tlasLeasePool_(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                         D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, kMaxTlasLeaseSpareBytes,
+                         true, HwRtBackingKind::Tlas)
     {
     }
 
@@ -1619,9 +1833,178 @@ private:
         static_cast<void>(scList->computeRecording.RetainExternalObject(res));
     }
 
-    static HRESULT CreateAsBuffer(
+    void EvictColdAsForBudget(uint64_t neededBytes) noexcept
+    try
+    {
+        const auto budget = ScarlettVramBudget::GetPrimaryInstance();
+        if (!budget) return;
+
+        static_cast<void>(uavLeasePool_.TrimReadyTo(0ull));
+        static_cast<void>(tlasLeasePool_.TrimReadyTo(0ull));
+        if (budget->StagingBytes() >= ScarlettVramBudget::kStagingTrimThresholdBytes) {
+            static_cast<void>(uploadLeasePool_.TrimReadyTo(0ull));
+        }
+
+        const uint64_t curFrame = currentFrame_.load(std::memory_order_relaxed);
+        auto releaseDropped = [](std::vector<std::shared_ptr<HostAsEntry>>& dropped) noexcept {
+            if (pool_core::IsProcessShuttingDown()) {
+                for (auto& e : dropped) {
+                    if (e) {
+                        static_cast<void>(e->resource.Detach());
+                        for (auto& p : e->pinnedBlases) static_cast<void>(p.Detach());
+                    }
+                }
+            } else {
+                for (auto& e : dropped) {
+                    if (e) e->pinnedBlases.clear();
+                }
+            }
+            dropped.clear();
+        };
+
+        // 1. Drain all expired or (under allocation pressure) exclusively-owned retired AS entries
+        //    without stopping at a single non-ready front entry.
+        std::vector<std::shared_ptr<HostAsEntry>> toDrop;
+        {
+            std::unique_lock<std::shared_mutex> lock(asMutex_);
+            for (auto it = retiredAs_.begin(); it != retiredAs_.end();) {
+                const bool readyToDrop =
+                    it->retireFrame <= curFrame ||
+                    (neededBytes > 0ull && it->entry && it->entry->resource &&
+                     pool_core::IsComExclusivelyOwned(it->entry->resource.Get()));
+                if (readyToDrop) {
+                    try {
+                        toDrop.push_back(std::move(it->entry));
+                    } catch (...) {
+                    }
+                    it = retiredAs_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        releaseDropped(toDrop);
+
+        const uint64_t softTarget = (budget->HwRtCeilingBytes() * 75ull) / 100ull;
+        const auto needsMoreHeadroom = [&]() noexcept -> bool {
+            if (!budget->CanAllocateHwRt(neededBytes)) return true;
+            return neededBytes == 0ull && budget->LiveHwRtBytes() > softTarget;
+        };
+        if (!needsMoreHeadroom()) {
+            return;
+        }
+
+        // 2. Evict stale TLAS entries FIRST and clear their pinnedBlases outside asMutex_
+        //    so COM refcounts on cold/retired BLASes drop to 1 before BLAS eviction runs.
+        {
+            std::vector<std::pair<uint64_t, uint64_t>> tlasCandidates;
+            std::unique_lock<std::shared_mutex> lock(asMutex_);
+            for (const auto& [va, entry] : asMap_) {
+                if (!entry || !entry->isTlas) continue;
+                const uint64_t lastFrame = entry->lastTouchedFrame.load(std::memory_order_relaxed);
+                if (neededBytes == 0ull && curFrame < lastFrame + kTlasStaleEvictFrames) continue;
+                if (neededBytes > 0ull && lastFrame >= curFrame) continue;
+                tlasCandidates.emplace_back(lastFrame, va);
+            }
+            std::sort(tlasCandidates.begin(), tlasCandidates.end(),
+                      [](const auto& a, const auto& b) noexcept { return a.first < b.first; });
+            for (const auto& [lastFrame, va] : tlasCandidates) {
+                (void)lastFrame;
+                auto it = asMap_.find(va);
+                if (it == asMap_.end() || !it->second) continue;
+                if (it->second->resource && pool_core::IsComExclusivelyOwned(it->second->resource.Get())) {
+                    try {
+                        toDrop.push_back(std::move(it->second));
+                    } catch (...) {
+                    }
+                } else {
+                    try {
+                        retiredAs_.push_back(RetiredAsRecord{curFrame + kRetireHoldFrames, std::move(it->second)});
+                    } catch (...) {
+                    }
+                }
+                asMap_.erase(it);
+            }
+        }
+        releaseDropped(toDrop);
+        if (!needsMoreHeadroom()) {
+            return;
+        }
+
+        // 3. Evict oldest cold BLASes only if still over budget after stale TLAS cleanup.
+        //    Count only immediately freed (exclusively owned) bytes toward stopping early.
+        std::vector<std::pair<uint64_t, uint64_t>> blasCandidates; // (lastTouchedFrame, consoleVa)
+        {
+            std::unique_lock<std::shared_mutex> lock(asMutex_);
+            blasCandidates.reserve(asMap_.size());
+            for (const auto& [va, entry] : asMap_) {
+                if (!entry || entry->isTlas) continue;
+                const uint64_t lastFrame = entry->lastTouchedFrame.load(std::memory_order_relaxed);
+                if (neededBytes == 0ull && curFrame < lastFrame + kBlasStaleEvictFrames) continue;
+                if (neededBytes > 0ull && lastFrame >= curFrame) continue;
+                blasCandidates.emplace_back(lastFrame, va);
+            }
+            std::sort(blasCandidates.begin(), blasCandidates.end(),
+                      [](const auto& a, const auto& b) noexcept { return a.first < b.first; });
+            const uint64_t liveAtStart = budget->LiveHwRtBytes();
+            const uint64_t ceiling = budget->HwRtCeilingBytes();
+            const uint64_t requiredFree =
+                (neededBytes > 0ull)
+                    ? ((liveAtStart + neededBytes > ceiling) ? (liveAtStart + neededBytes - ceiling) : 0ull)
+                    : ((liveAtStart > softTarget) ? (liveAtStart - softTarget) : 0ull);
+            uint64_t immediateFreed = 0ull;
+            for (const auto& [lastFrame, va] : blasCandidates) {
+                (void)lastFrame;
+                if (immediateFreed >= requiredFree) {
+                    break;
+                }
+                auto it = asMap_.find(va);
+                if (it == asMap_.end() || !it->second) continue;
+                const uint64_t entryBytes = AlignUp64K(it->second->sizeBytes);
+                if (it->second->resource && pool_core::IsComExclusivelyOwned(it->second->resource.Get())) {
+                    immediateFreed += entryBytes;
+                    try {
+                        toDrop.push_back(std::move(it->second));
+                    } catch (...) {
+                    }
+                } else {
+                    try {
+                        retiredAs_.push_back(RetiredAsRecord{curFrame + kRetireHoldFrames, std::move(it->second)});
+                    } catch (...) {
+                    }
+                }
+                asMap_.erase(it);
+            }
+        }
+        releaseDropped(toDrop);
+    }
+    catch (...) {
+    }
+
+    HRESULT CreateAsBuffer(
         ID3D12Device* device, uint64_t sizeBytes, HwRtBackingKind kind, ComPtr<ID3D12Resource>& out) noexcept
     {
+        const uint64_t alignedSize = AlignUp256(sizeBytes);
+        const uint64_t committedNeed = AlignUp64K(alignedSize);
+        if (auto budget = ScarlettVramBudget::GetPrimaryInstance()) {
+            if (!budget->CanAllocateHwRt(committedNeed)) {
+                EvictColdAsForBudget(committedNeed);
+            }
+            if (!budget->CanAllocateHwRt(committedNeed)) {
+                static std::atomic<uint64_t> s_hwrtCapLog{0ull};
+                if ((s_hwrtCapLog.fetch_add(1ull, std::memory_order_relaxed) & 31ull) == 0ull &&
+                    pc_compat::TraceEnabled()) {
+                    pc_compat::Trace(
+                        "[pc_compat][hwrt] HwRt ceiling reached live=%llu cap=%llu req=%llu kind=%u",
+                        static_cast<unsigned long long>(budget->LiveHwRtBytes()),
+                        static_cast<unsigned long long>(budget->HwRtCeilingBytes()),
+                        static_cast<unsigned long long>(committedNeed),
+                        static_cast<unsigned>(kind));
+                }
+                return E_OUTOFMEMORY;
+            }
+        }
+
         D3D12_HEAP_PROPERTIES heap{};
         heap.Type = D3D12_HEAP_TYPE_DEFAULT;
         heap.CreationNodeMask = 1u;
@@ -1629,7 +2012,7 @@ private:
 
         D3D12_RESOURCE_DESC desc{};
         desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        desc.Width = AlignUp256(sizeBytes);
+        desc.Width = alignedSize;
         desc.Height = 1u;
         desc.DepthOrArraySize = 1u;
         desc.MipLevels = 1u;
@@ -1878,6 +2261,7 @@ private:
         }
         uavLeasePool_.Clear();
         uploadLeasePool_.Clear();
+        tlasLeasePool_.Clear();
         if (pool_core::IsProcessShuttingDown()) {
             static_cast<void>(dummyTlas_.Detach());
             static_cast<void>(remapPso_.Detach());
@@ -1979,7 +2363,9 @@ private:
         std::vector<std::pair<ComPtr<ID3D12Resource>, uint64_t>>& leasedList) noexcept
     {
         uint64_t bucket = 0ull;
-        ComPtr<ID3D12Resource> buf = uavLeasePool_.Acquire(device, minBytes, bucket);
+        ComPtr<ID3D12Resource> buf = uavLeasePool_.AcquireWithBudget(
+            device, minBytes, bucket,
+            [this](uint64_t needed) noexcept { EvictColdAsForBudget(needed); });
         if (!buf) return {};
         RetainOnCmdList(scList, buf.Get());
         try {
@@ -2855,9 +3241,11 @@ private:
 
         ComPtr<ID3D12Resource> scratchBuf = LeaseUavBuffer(
             device, scList, (std::max)(prebuild.ScratchDataSizeInBytes, 256ull), leasedUavBuffers);
-        ComPtr<ID3D12Resource> tlasRes;
-        if (!scratchBuf ||
-            FAILED(CreateAsBuffer(device, prebuild.ResultDataMaxSizeInBytes, HwRtBackingKind::Tlas, tlasRes)) || !tlasRes) {
+        uint64_t tlasBucketBytes = AlignUp256(prebuild.ResultDataMaxSizeInBytes);
+        ComPtr<ID3D12Resource> tlasRes = tlasLeasePool_.AcquireWithBudget(
+            device, (std::max)(prebuild.ResultDataMaxSizeInBytes, 256ull), tlasBucketBytes,
+            [this](uint64_t needed) noexcept { EvictColdAsForBudget(needed); });
+        if (!scratchBuf || !tlasRes) {
             if (remappedInstBuf && remappedInstGpuVa != 0ull) {
                 const D3D12_RESOURCE_BARRIER restore = translated_detail::MakeTransitionBarrier(
                     remappedInstBuf.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
@@ -2894,13 +3282,13 @@ private:
 
         auto entry = std::make_shared<HostAsEntry>();
         entry->consoleVa = req.destVa;
-        entry->sizeBytes = AlignUp256(prebuild.ResultDataMaxSizeInBytes);
+        entry->sizeBytes = tlasBucketBytes;
         entry->gpuVa = tlasGpuVa;
         entry->resource = std::move(tlasRes);
         entry->isTlas = true;
         entry->allowUpdate = (inputs.Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE) != 0;
         entry->instanceCount = inputs.NumDescs;
-        entry->lastTouchedFrame = currentFrame_.load(std::memory_order_relaxed);
+        entry->lastTouchedFrame.store(currentFrame_.load(std::memory_order_relaxed), std::memory_order_relaxed);
         entry->SetPinnedBlases(std::move(pinnedBlases));
 
         {
@@ -2948,6 +3336,7 @@ private:
 
     BufferLeasePool uavLeasePool_;
     BufferLeasePool uploadLeasePool_;
+    BufferLeasePool tlasLeasePool_;
 
     mutable std::shared_mutex asMutex_;
     std::unordered_map<uint64_t, std::shared_ptr<HostAsEntry>> asMap_;
@@ -3154,6 +3543,11 @@ void NotifyHwRtFramePresented(uint64_t frameIndex) noexcept
 void NotifyHwRtRangeUnmapped(uint64_t consoleVa, uint64_t byteSize) noexcept
 {
     ScarlettHwRtManager::Instance().OnRangeUnmapped(consoleVa, byteSize);
+}
+
+uint64_t TrimHwRtIdleStaging(uint64_t targetBytes) noexcept
+{
+    return ScarlettHwRtManager::Instance().TrimIdleStaging(targetBytes);
 }
 
 void ReleaseHwRtResourcesForDevice(ID3D12Device* device) noexcept

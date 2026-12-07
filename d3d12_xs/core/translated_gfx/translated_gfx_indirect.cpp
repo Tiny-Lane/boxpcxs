@@ -167,25 +167,51 @@ const MeshProbeOperationFilter& StaticMeshProbeOperations() noexcept
     return filter;
 }
 
+enum class StaticMeshBatchMode : uint8_t {
+    Off = 0u,
+    DefaultShader = 1u,
+    AllMeshShaders = 2u,
+};
+
+StaticMeshBatchMode CaptureStaticMeshBatchMode() noexcept
+{
+    // Follow static Mesh draws during an armed scene:
+    //   "1"       -> default static Mesh shader (5dbc4bd373817984, up to 512 draws/frame)
+    //   "2"/"all" -> all non-terrain Mesh shaders (up to 2048 draws/frame) for object-verified tracing
+    // Per-draw DSV copies remain limited separately by the operation filter.
+    static const StaticMeshBatchMode mode = []() noexcept {
+        wchar_t value[8]{};
+        const DWORD len = GetEnvironmentVariableW(
+            L"PC_COMPAT_D3D12_INDIRECT_MESH_PROBE_STATIC_BATCH", value, 8u);
+        if (len == 1u && value[0] == L'1') {
+            return StaticMeshBatchMode::DefaultShader;
+        }
+        if ((len == 1u && value[0] == L'2') ||
+            (len == 3u &&
+                (value[0] == L'a' || value[0] == L'A') &&
+                (value[1] == L'l' || value[1] == L'L') &&
+                (value[2] == L'l' || value[2] == L'L'))) {
+            return StaticMeshBatchMode::AllMeshShaders;
+        }
+        return StaticMeshBatchMode::Off;
+    }();
+    return mode;
+}
+
 bool CaptureStaticMeshBatch() noexcept
 {
-    // Follow the static Mesh stage across materials during an armed scene.
-    // Per-draw DSV copies remain limited separately by the operation filter.
-    static const bool enabled = []() noexcept {
-        wchar_t value[2]{};
-        return GetEnvironmentVariableW(L"PC_COMPAT_D3D12_INDIRECT_MESH_PROBE_STATIC_BATCH", value, 2u) == 1u &&
-            value[0] == L'1';
-    }();
-    return enabled;
+    return CaptureStaticMeshBatchMode() != StaticMeshBatchMode::Off;
 }
 
 bool ReserveStaticMeshProbe(UINT scene, UINT operation) noexcept
 {
     const UINT sceneIndex = capture_frames::Index(scene);
     if (sceneIndex >= capture_frames::kMaxTargets) return false;
-    if (CaptureStaticMeshBatch()) {
+    const auto batchMode = CaptureStaticMeshBatchMode();
+    if (batchMode != StaticMeshBatchMode::Off) {
         static std::array<std::atomic<UINT>, capture_frames::kMaxTargets> captures{};
-        constexpr UINT maxDrawsPerFrame = 512u;
+        const UINT maxDrawsPerFrame =
+            batchMode == StaticMeshBatchMode::AllMeshShaders ? 2048u : 512u;
         return captures[sceneIndex].fetch_add(1u, std::memory_order_relaxed) < maxDrawsPerFrame;
     }
     constexpr UINT limitPerOperation = 4u;
@@ -1619,10 +1645,13 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
     const bool allowBatchForDraw = allInputsGpuImmutableUpload || !gfx::HasOpaqueGraphicsBufferUavAccess(plan);
     const auto shader = isMesh ? terrain::ShaderPrefix(plan.primarySha256.data()) : 0ull;
     const bool terrainRequested = terrain::MatchesShader(shader) && (terrain::Enabled() || terrain::SnapshotEnabled());
-    const bool staticRequested = shader == indirect_mesh_input_capture::kShaderPrefix &&
-        (CaptureStaticMeshBatch() || (plan.hasPs &&
-            terrain::ShaderPrefix(plan.psSha256.data()) == indirect_mesh_input_capture::kStaticPixelPrefix &&
-            StaticMeshProbeOperations().Index(recentOpTotal) != MeshProbeOperationFilter::kMaxOperations));
+    const auto staticBatchMode = CaptureStaticMeshBatchMode();
+    const bool staticRequested = isMesh && !terrain::MatchesShader(shader) && (
+        staticBatchMode == StaticMeshBatchMode::AllMeshShaders ||
+        (shader == indirect_mesh_input_capture::kShaderPrefix &&
+            (staticBatchMode == StaticMeshBatchMode::DefaultShader || (plan.hasPs &&
+                terrain::ShaderPrefix(plan.psSha256.data()) == indirect_mesh_input_capture::kStaticPixelPrefix &&
+                StaticMeshProbeOperations().Index(recentOpTotal) != MeshProbeOperationFilter::kMaxOperations))));
     const auto captureFrame = (terrainRequested || staticRequested) && activePassShared
         ? activePassShared->NextCaptureFrame() : ScarlettCaptureFrame{};
     const bool targetScene = captureFrame.present && ScarlettGbufferCapture::IsEnabled() &&
@@ -1702,6 +1731,15 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
             }
             const bool tryTerrainCapture = selectionStatus == nullptr;
             const bool tryGpuCapture = tryTerrainCapture || dedicatedStatic;
+            bool staticInputDump = false;
+            if (dedicatedStatic && !tryTerrainCapture &&
+                indirect_mesh_input_capture::IsStaticInputDumpShader(shader)) {
+                const UINT sceneIdx = capture_frames::Index(captureFrame.scene);
+                static std::array<std::atomic<UINT>, capture_frames::kMaxTargets> s_staticDumpCount{};
+                if (sceneIdx < s_staticDumpCount.size()) {
+                    staticInputDump = s_staticDumpCount[sceneIdx].fetch_add(1u, std::memory_order_relaxed) < 384u;
+                }
+            }
             bool argsCopied = false;
             HRESULT captureStatus = E_NOTIMPL;
             HRESULT dsvBeforeStatus = S_FALSE;
@@ -1727,7 +1765,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                     queryStatus = device->CreateQueryHeap(&desc, IID_PPV_ARGS(queryHeap.GetAddressOf()));
                     if (SUCCEEDED(queryStatus)) {
                         statsReadback = indirectClampPass->CreateBudgetProbe(/*withMeshStatistics=*/true,
-                            tryTerrainCapture ? terrain::kBufferBytes : 0u);
+                            (tryTerrainCapture || staticInputDump) ? terrain::kBufferBytes : 0u);
                         if (!statsReadback || !computeRecording.RetainExternalObject(queryHeap.Get()) ||
                             !computeRecording.RetainExternalObject(statsReadback.Get())) {
                             queryStatus = E_OUTOFMEMORY;
@@ -1795,8 +1833,19 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 const auto psoIdentity = terrain::ReadPsoIdentity(ctx.desktopPso);
                 HRESULT trackStatus = S_FALSE;
                 if (recorded && argsCopied && statistics.heap) {
+                    UINT dumpMask = 0u;
+                    UINT64 dumpRootVa = 0u, dumpRootOff = 0u, dumpT1S2Off = 0u;
+                    UINT dumpCompactFe = 0u;
+                    if (staticInputDump && descriptors && statsReadback) {
+                        dumpMask = indirect_mesh_input_capture::RecordStaticInputDumpReadback(
+                            ctx, *descriptors, dynamicTableLeases, *statsReadback.Get(),
+                            pc_compat::ScarlettIndirectClampPass::kMeshStatisticsBytes,
+                            [&](IUnknown* object) noexcept { return computeRecording.RetainExternalObject(object); },
+                            dumpRootVa, dumpRootOff, dumpT1S2Off, dumpCompactFe);
+                    }
                     const terrain::ReadbackIdentity identity{captureFrame.present, psoIdentity.descriptorFingerprint,
-                        shader, captureFrame.scene, operation, gpuCapture.copied, dedicatedStatic};
+                        shader, captureFrame.scene, operation, gpuCapture.copied || (dumpMask != 0u), dedicatedStatic,
+                        dumpMask != 0u, dumpMask, dumpRootVa, dumpRootOff, dumpT1S2Off, dumpCompactFe};
                     trackStatus = statsReadback->SetPrivateData(terrain::kReadbackGuid, sizeof(identity), &identity);
                     if (SUCCEEDED(trackStatus) && !indirectClampScratch->TrackMeshCaptureProbe(statsReadback.Get())) {
                         trackStatus = E_OUTOFMEMORY;

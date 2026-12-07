@@ -12,6 +12,7 @@
 #include <wrl/client.h>
 
 #include "../../scarlett_descriptor_bridge.h"
+#include "../../memory/scarlett_readback_ranges.h"
 #include "../../memory/scarlett_writable_buffer_use.h"
 
 #include <cstddef>
@@ -357,9 +358,79 @@ void FinishUmaBufferPrologueUpload(UmaBufferPrologueUpload& upload, bool nativeE
 // syncs deferred buffer references into PendingUmaBufferUploadHub (retaining each
 // list's references so command-list replay stays coherent), and runs completely
 // outside queue submission/writeback locks.
+struct DeferredUmaSyncRange {
+    pc_compat::ReadbackPublicationRange range{};
+    const ID3D12Resource* nativeBuffer = nullptr;
+};
+
+// Collects sorted title/CPU/physical ranges (tagged with their consumer nativeBuffer)
+// for deferred UMA buffers referenced by submittedLists so QueueWritebackTimeline can
+// wait for any overlapping in-flight GPU->CPU readback from a DIFFERENT native resource
+// (LARP touches_other rule) BEFORE CPU snapshots.
+[[nodiscard]] bool CollectDeferredUmaSyncRangesForLists(
+    ID3D12Device* desktopDevice,
+    std::span<const UmaSubmittedListKey> submittedLists,
+    std::vector<DeferredUmaSyncRange>& outRanges) noexcept;
 void SyncDeferredUmaBuffersForLists(
     ID3D12Device* desktopDevice,
     std::span<const UmaSubmittedListKey> submittedLists) noexcept;
+// Deferred per-command-list GPU buffer write publication (runs at submission time
+// immediately AFTER SyncDeferredUmaBuffersForLists so recording-time UAV bindings
+// never prematurely carve out CPU pre-dispatch zero-initialization on another batch).
+void RecordListDeferredGpuWriteRange(
+    ID3D12Device* device,
+    const void* listKey,
+    UINT64 listIdentity,
+    UINT64 listGeneration,
+    ID3D12Resource* nativeBuffer,
+    UINT64 begin,
+    UINT64 end) noexcept;
+void RecordListDeferredGpuUavWrite(
+    ID3D12Device* device,
+    const void* listKey,
+    UINT64 listIdentity,
+    UINT64 listGeneration,
+    ID3D12Resource* nativeBuffer,
+    const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc) noexcept;
+void RecordDeferredOrImmediateBufferGpuWrite(
+    ID3D12Resource* nativeBuffer,
+    UINT64 begin,
+    UINT64 end) noexcept;
+[[nodiscard]] bool HasListDeferredGpuWriteOverlap(
+    const void* listKey,
+    UINT64 listIdentity,
+    UINT64 listGeneration,
+    const ID3D12Resource* nativeBuffer,
+    UINT64 offset,
+    UINT64 bytes) noexcept;
+void PublishDeferredGpuWritesForLists(
+    ID3D12Device* desktopDevice,
+    std::span<const UmaSubmittedListKey> submittedLists) noexcept;
+// Notifies any tracked BufferSyncRecord that an already-submitted batch published
+// a GPU write on nativeBuffer (immediately protecting GPU output from any
+// later-submitting list's initial landing), and seeds baseline CPU sub-range hashes
+// for the at most 2 unaligned 4 KiB boundary pages of a bounded GPU-written range.
+void NoteSubmittedGpuWriteOnUmaBuffer(
+    ID3D12Resource* nativeBuffer,
+    UINT64 begin,
+    UINT64 end) noexcept;
+// RAII scope activating deferred buffer GPU write routing on the current recording thread.
+class ScopedDeferredGpuWriteList final {
+public:
+    ScopedDeferredGpuWriteList(
+        ID3D12Device* device,
+        const void* listKey,
+        UINT64 listIdentity,
+        UINT64 listGeneration) noexcept;
+    ~ScopedDeferredGpuWriteList() noexcept;
+    ScopedDeferredGpuWriteList(const ScopedDeferredGpuWriteList&) = delete;
+    ScopedDeferredGpuWriteList& operator=(const ScopedDeferredGpuWriteList&) = delete;
+private:
+    ID3D12Device* prevDevice_ = nullptr;
+    const void* prevListKey_ = nullptr;
+    UINT64 prevListIdentity_ = 0ull;
+    UINT64 prevListGeneration_ = 0ull;
+};
 void ForgetUmaListRefs(const void* listKey) noexcept;
 void NoteUmaBufferPrologueSubmitted(
     ID3D12Device* desktopDevice,
@@ -382,6 +453,15 @@ void ForgetUmaBufferPrologueDevice(ID3D12Device* device) noexcept;
 // dirty (required for GpuOnly pages where bit63=1, bit62=0) and disarms any armed
 // PAGE_READONLY guards covering that range.
 void MarkDirectStorageDirtyRange(UINT64 titleOrCpuVa, UINT64 sizeBytes) noexcept;
+
+// For WriteWatch-backed buffers, drains kernel MEM_WRITE_WATCH dirty bits into
+// UmaPageEpochRadix BEFORE a GPU-to-CPU readback writes into title RAM so genuine prior
+// CPU writes remain visible while the readback's own writes are cleanly drained after.
+// Returns true iff sourceNative is tracked in a WriteWatch domain.
+[[nodiscard]] bool PreDrainXmemWriteWatchForReadback(
+    ID3D12Resource* sourceNative,
+    UINT64 dstStartVa,
+    UINT64 dstBytes) noexcept;
 
 // Marks the exact changed byte range landed by a GPU-to-CPU placed-buffer readback
 // dirty for overlapping sibling placed buffers while keeping sourceNative itself from

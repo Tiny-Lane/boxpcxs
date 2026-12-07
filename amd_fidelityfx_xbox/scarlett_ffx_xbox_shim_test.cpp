@@ -798,6 +798,7 @@ void RunExportParityTest(const std::filesystem::path& buildDir)
             std::transform(lower.begin(), lower.end(), lower.begin(),
                            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
             CHECK(lower.find("d3d12") == std::string::npos);
+            CHECK(lower.find("dxgi") == std::string::npos);
             CHECK(lower.find("d3dcompiler") == std::string::npos);
             CHECK(lower.find("amd_fidelityfx") == std::string::npos);
         }
@@ -1321,6 +1322,76 @@ std::string ExtractTelemetryValue(const std::string& line, const std::string& ke
     return (end == std::string::npos) ? line.substr(start) : line.substr(start, end - start);
 }
 
+void RunHwRejectsSilentFallbackTest(
+    const char* label,
+    const LoadedShim& shim,
+    D3D12Harness& hwGpu,
+    const std::filesystem::path& telSiblingFile)
+{
+    std::printf("[TEST %s] verifying production HW GPU rejects silent fallback (missing depth/MV)...\n", label);
+    constexpr uint32_t kRenderW = 320u;
+    constexpr uint32_t kRenderH = 180u;
+    constexpr uint32_t kDisplayW = 480u;
+    constexpr uint32_t kDisplayH = 270u;
+
+    ComPtr<MockScarlettDevice> mockDev;
+    mockDev.Attach(new MockScarlettDevice(hwGpu.device.Get()));
+
+    ffxCreateBackendDX12Desc xboxBackend{};
+    xboxBackend.header.type = pc_compat::ffx_xbox::kFfxApiCreateContextDescTypeBackendDx12Xbox;
+    xboxBackend.device = reinterpret_cast<ID3D12Device*>(mockDev.Get());
+
+    ffxCreateContextDescUpscale createDesc{};
+    createDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
+    createDesc.header.pNext = &xboxBackend.header;
+    createDesc.flags = FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE | FFX_UPSCALE_ENABLE_DEPTH_INVERTED;
+    createDesc.maxRenderSize = {kRenderW, kRenderH};
+    createDesc.maxUpscaleSize = {kDisplayW, kDisplayH};
+
+    ffxContext ctx = nullptr;
+    CHECK(shim.CreateContext(&ctx, &createDesc.header, nullptr) == FFX_API_RETURN_OK);
+    CHECK(ctx != nullptr);
+
+    auto texColor = hwGpu.CreateTex2D(
+        kRenderW, kRenderH, DXGI_FORMAT_R16G16B16A16_FLOAT,
+        D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    auto texOutput = hwGpu.CreateTex2D(
+        kDisplayW, kDisplayH, DXGI_FORMAT_R16G16B16A16_FLOAT,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+
+    ComPtr<MockScarlettResource> mColor, mOutput;
+    mColor.Attach(new MockScarlettResource(texColor.Get()));
+    mOutput.Attach(new MockScarlettResource(texOutput.Get()));
+    ComPtr<MockScarlettCommandList> mCmd;
+    mCmd.Attach(new MockScarlettCommandList(hwGpu.cmdList.Get(), TRUE));
+
+    hwGpu.ResetList();
+    ffxDispatchDescUpscale disp{};
+    disp.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
+    disp.commandList = mCmd.Get();
+    disp.color.resource = mColor.Get();
+    disp.color.state = FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ;
+    disp.output.resource = mOutput.Get();
+    disp.output.state = FFX_API_RESOURCE_STATE_UNORDERED_ACCESS;
+    disp.renderSize = {kRenderW, kRenderH};
+    disp.upscaleSize = {kDisplayW, kDisplayH};
+    disp.frameTimeDelta = 16.6667f;
+    disp.preExposure = 1.0f;
+    disp.reset = true;
+
+    CHECK(shim.Dispatch(&ctx, &disp.header) == FFX_API_RETURN_ERROR_PARAMETER);
+    hwGpu.ExecuteAndWait();
+
+    const std::string tel = ReadTextFile(telSiblingFile);
+    CHECK(ExtractTelemetryValue(tel, "dispatch_fb_ok") == "0");
+    CHECK(ExtractTelemetryValue(tel, "dispatch_fail") == "1");
+    CHECK(ExtractTelemetryValue(tel, "last_fail_stage") == "dispatch_missing_inputs");
+
+    CHECK(shim.DestroyContext(&ctx, nullptr) == FFX_API_RETURN_OK);
+    CHECK(ctx == nullptr);
+    CHECK(hwGpu.DrainDebugErrors(label) == 0u);
+}
+
 void RunDynamicResFallbackAndConcurrencyTest(const LoadedShim& shim, D3D12Harness& warpGpu)
 {
     std::printf("[TEST 7] Dynamic-res fallback UV clamp & concurrent query/configure stress...\n");
@@ -1556,7 +1627,22 @@ int main()
             CHECK(telAfter3C.find("depth_fmt=19 ") != std::string::npos);
             CHECK(telAfter3C.find("used_scratch=0 ") != std::string::npos);
         }
-        RunUpscaleEndToEndTest("3D_HW_COLOR_ONLY_FALLBACK", loaderShim, hwGpu, true, false, true, true, false);
+        RunHwRejectsSilentFallbackTest("3D_HW_REJECTS_SILENT_FALLBACK", loaderShim, hwGpu, telSiblingFile);
+        {
+            pc_compat::ffx_xbox::FfxConfigureDescPcCompatControl forceOn{};
+            forceOn.header.type = pc_compat::ffx_xbox::kFfxApiConfigureDescTypePcCompatControl;
+            forceOn.structSize = sizeof(forceOn);
+            forceOn.updateMask = pc_compat::ffx_xbox::kFsrControlUpdateForceFallback;
+            forceOn.forceFallback = 1u;
+            CHECK(loaderShim.Configure(nullptr, &forceOn.header) == FFX_API_RETURN_OK);
+            RunUpscaleEndToEndTest("3E_HW_FORCE_FALLBACK_COLOR_ONLY", loaderShim, hwGpu, true, false, false, true, false);
+            pc_compat::ffx_xbox::FfxConfigureDescPcCompatControl forceOff{};
+            forceOff.header.type = pc_compat::ffx_xbox::kFfxApiConfigureDescTypePcCompatControl;
+            forceOff.structSize = sizeof(forceOff);
+            forceOff.updateMask = pc_compat::ffx_xbox::kFsrControlUpdateForceFallback;
+            forceOff.forceFallback = 0u;
+            CHECK(loaderShim.Configure(nullptr, &forceOff.header) == FFX_API_RETURN_OK);
+        }
     }
 
     // WARP Software Fallback + D3D12 Debug Layer
@@ -1586,18 +1672,19 @@ int main()
         const uint64_t dispatchReactOk = std::stoull(ExtractTelemetryValue(telFinal, "dispatch_react_ok"));
         const uint64_t dispatchFail = std::stoull(ExtractTelemetryValue(telFinal, "dispatch_fail"));
         CHECK(createSdkOk >= 4u);
-        CHECK(createSdkOk + createFbOk == 6u);
+        CHECK(createFbOk >= 1u);
+        CHECK(createSdkOk + createFbOk == 7u);
         CHECK(createFail == 0u);
-        CHECK(destroyOk == 6u);
+        CHECK(destroyOk == 7u);
         CHECK(queryOk >= 30u);
-        CHECK(configureOk == 4u);
+        CHECK(configureOk == 5u);
         CHECK(dispatchSdkOk >= 12u);
         CHECK(dispatchFbOk >= 8u);
         CHECK(dispatchSdkOk + dispatchFbOk == 24u);
         CHECK(dispatchReactOk == 0u);
-        CHECK(dispatchFail == 0u);
-        CHECK(ExtractTelemetryValue(telFinal, "last_error") == "0x0");
-        CHECK(ExtractTelemetryValue(telFinal, "last_fail_stage") == "none");
+        CHECK(dispatchFail == 1u);
+        CHECK(ExtractTelemetryValue(telFinal, "last_error") == "0x6");
+        CHECK(ExtractTelemetryValue(telFinal, "last_fail_stage") == "dispatch_missing_inputs");
         CHECK(ExtractTelemetryValue(telFinal, "render") == "320x180");
         CHECK(ExtractTelemetryValue(telFinal, "display") == "480x270");
         CHECK(ExtractTelemetryValue(telFinal, "depth_fmt") == "0");

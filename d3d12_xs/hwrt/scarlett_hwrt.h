@@ -167,6 +167,7 @@ struct HwRtTelemetrySnapshot {
 // Lifecycle hooks called on PresentX, XMem unmap eviction, and device teardown.
 void NotifyHwRtFramePresented(uint64_t frameIndex) noexcept;
 void NotifyHwRtRangeUnmapped(uint64_t consoleVa, uint64_t byteSize) noexcept;
+uint64_t TrimHwRtIdleStaging(uint64_t targetBytes) noexcept;
 void ReleaseHwRtResourcesForDevice(ID3D12Device* device) noexcept;
 
 } // namespace pc_compat::hwrt

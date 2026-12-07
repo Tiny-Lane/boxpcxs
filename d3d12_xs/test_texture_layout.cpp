@@ -3573,7 +3573,7 @@ int main(int argc, char** argv) {
                 CHECK(tilePool.TryGetMappedBaseMip(reservedTex.Get(), queriedBase) && queriedBase == mappedBase);
                 const auto statsCreated = tilePool.SnapshotStats();
                 CHECK(statsCreated.liveMappedBytes >= mappedBytes &&
-                      statsCreated.liveHeapBytes >= UmaReservedTilePool::kTileHeapBytes);
+                      statsCreated.liveHeapBytes >= UmaReservedTilePool::kTailTileHeapBytes);
 
                 // Upgrade from initial mappedBase -> mip 0 and commit LOD clamp notification.
                 const UINT physMappedBase = (std::min)(4u, tailBase);
@@ -3584,6 +3584,8 @@ int main(int argc, char** argv) {
                     CHECK(tilePool.MapMipsForUpgrade(
                         reservedTex.Get(), 0u, oldBase, addedBytes, needsUpload) == S_OK);
                     CHECK(oldBase == physMappedBase && addedBytes > 0ull && needsUpload);
+                    CHECK(tilePool.SnapshotStats().liveHeapBytes >=
+                          UmaReservedTilePool::kTailTileHeapBytes + UmaReservedTilePool::kTileHeapBytes);
                     CHECK(s_tileAsyncSubmits.load(std::memory_order_relaxed) > submitsAfterCreate);
                     CHECK(SUCCEEDED(tilePool.QueueGpuWaitForResource(reservedTex.Get(), consumerQueue.Get())));
                     CHECK(tilePool.TryGetMappedBaseMip(reservedTex.Get(), queriedBase) && queriedBase == mappedBase);

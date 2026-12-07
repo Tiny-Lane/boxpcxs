@@ -2,6 +2,7 @@
 #include "../../translated/terrain_pack_source_capture.h"
 #include "uma_sync_shared.h"
 
+#include "../../../common/scarlett_native_unwrap.h"
 #include "../../scarlett_resource_registry.h"
 #include "../../scarlett_sync_diagnostics.h"
 #include "../../memory/scarlett_resource_pool_core.h"
@@ -154,8 +155,14 @@ struct ListDeferredBucket {
         uint32_t refIdx = 0u;
         uint32_t gen = 0u;
     };
+    struct DeferredGpuWriteRange {
+        ID3D12Resource* resource = nullptr;
+        UINT64 begin = 0ull;
+        UINT64 end = 0ull;
+    };
     std::array<IndexSlot, kIndexSlots> index{};
     std::vector<uma_refresh_detail::DeferredBufferRef> refs;
+    std::vector<DeferredGpuWriteRange> gpuWrites;
 
     void ClearRefsLocked(ID3D12Device* newDevice, UINT64 newIdentity, UINT64 newGen) noexcept
     {
@@ -163,6 +170,7 @@ struct ListDeferredBucket {
         listIdentity = newIdentity;
         listGeneration = newGen;
         refs.clear();
+        gpuWrites.clear();
         ++indexGen;
         if (indexGen == 0u) {
             for (auto& s : index) {
@@ -170,6 +178,39 @@ struct ListDeferredBucket {
             }
             indexGen = 1u;
         }
+    }
+
+    void AddGpuWriteLocked(ID3D12Resource* resource, UINT64 begin, UINT64 end) noexcept
+    {
+        if (!resource || end <= begin) {
+            return;
+        }
+        for (size_t i = gpuWrites.size(); i > 0u; --i) {
+            auto& existing = gpuWrites[i - 1u];
+            if (existing.resource == resource && begin <= existing.end && end >= existing.begin) {
+                existing.begin = (std::min)(existing.begin, begin);
+                existing.end = (std::max)(existing.end, end);
+                return;
+            }
+        }
+        try {
+            gpuWrites.push_back(DeferredGpuWriteRange{resource, begin, end});
+        } catch (...) {
+        }
+    }
+
+    [[nodiscard]] bool HasGpuWriteOverlapLocked(
+        const ID3D12Resource* resource, UINT64 begin, UINT64 end) const noexcept
+    {
+        if (!resource || end <= begin) {
+            return false;
+        }
+        for (const auto& w : gpuWrites) {
+            if (w.resource == resource && begin < w.end && w.begin < end) {
+                return true;
+            }
+        }
+        return false;
     }
 
     void AddOrMergeLocked(
@@ -400,6 +441,73 @@ public:
         }
     }
 
+    void CollectGpuWritesForLists(
+        ID3D12Device* device,
+        std::span<const UmaSubmittedListKey> submittedLists,
+        std::vector<ListDeferredBucket::DeferredGpuWriteRange>& outWrites) noexcept
+    {
+        outWrites.clear();
+        if (submittedLists.empty()) {
+            return;
+        }
+        const UINT64 seq = touchSeq_.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
+        for (const auto& req : submittedLists) {
+            if (!req.listKey) {
+                continue;
+            }
+            std::shared_ptr<ListDeferredBucket> bucket;
+            AcquireSRWLockShared(&lock_);
+            if (const auto it = buckets_.find(req.listKey); it != buckets_.end()) {
+                bucket = it->second;
+            }
+            ReleaseSRWLockShared(&lock_);
+            if (!bucket) {
+                continue;
+            }
+            AcquireSRWLockShared(&bucket->lock);
+            const bool identityOk =
+                (req.listIdentity == 0ull || bucket->listIdentity == req.listIdentity);
+            const bool deviceOk = (!device || !bucket->device || bucket->device == device);
+            if (identityOk && deviceOk && !bucket->gpuWrites.empty()) {
+                bucket->lastTouchSeq = seq;
+                try {
+                    outWrites.insert(outWrites.end(), bucket->gpuWrites.begin(), bucket->gpuWrites.end());
+                } catch (...) {
+                }
+            }
+            ReleaseSRWLockShared(&bucket->lock);
+        }
+    }
+
+    [[nodiscard]] bool HasGpuWriteOverlap(
+        const void* listKey,
+        UINT64 listIdentity,
+        UINT64 listGeneration,
+        const ID3D12Resource* resource,
+        UINT64 begin,
+        UINT64 end) noexcept
+    {
+        if (!listKey || !resource || end <= begin) {
+            return false;
+        }
+        std::shared_ptr<ListDeferredBucket> bucket;
+        AcquireSRWLockShared(&lock_);
+        if (const auto it = buckets_.find(listKey); it != buckets_.end()) {
+            bucket = it->second;
+        }
+        ReleaseSRWLockShared(&lock_);
+        if (!bucket) {
+            return false;
+        }
+        AcquireSRWLockShared(&bucket->lock);
+        const bool match =
+            (listIdentity == 0ull || bucket->listIdentity == listIdentity) &&
+            (listGeneration == 0ull || bucket->listGeneration == listGeneration);
+        const bool hit = match && bucket->HasGpuWriteOverlapLocked(resource, begin, end);
+        ReleaseSRWLockShared(&bucket->lock);
+        return hit;
+    }
+
     void ForgetList(const void* listKey) noexcept
     {
         if (!listKey) {
@@ -521,7 +629,7 @@ XMemSectionEpochApi ResolveXMemSectionEpochApi() noexcept
 } // namespace
 
 bool QueryXMemSectionRangeEpochFast(
-    UINT64 startVa, UINT64 byteSize, XmemSectionRangeEpochToken& outToken) noexcept
+    UINT64 startVa, UINT64 byteSize, XmemMultiSectionRangeEpochToken& outToken) noexcept
 {
     outToken = {};
     if (startVa < 0x10000ull || byteSize == 0ull || byteSize > SIZE_MAX) {
@@ -531,19 +639,53 @@ bool QueryXMemSectionRangeEpochFast(
     if (!api.query) {
         return false;
     }
-    return api.query(startVa, static_cast<SIZE_T>(byteSize), &outToken) != FALSE;
+    constexpr UINT64 kSpanMax = XmemMultiSectionRangeEpochToken::kMaxSpanBytes;
+    if (byteSize <= kSpanMax) {
+        if (api.query(startVa, static_cast<SIZE_T>(byteSize), &outToken.spans[0]) != FALSE) {
+            outToken.count = 1u;
+            return true;
+        }
+        return false;
+    }
+    if (byteSize > kSpanMax * XmemMultiSectionRangeEpochToken::kMaxSpans) {
+        return false;
+    }
+    UINT64 offset = 0ull;
+    UINT32 count = 0u;
+    while (offset < byteSize && count < XmemMultiSectionRangeEpochToken::kMaxSpans) {
+        const UINT64 chunk = (std::min)(kSpanMax, byteSize - offset);
+        if (offset > UINT64_MAX - startVa ||
+            api.query(startVa + offset, static_cast<SIZE_T>(chunk), &outToken.spans[count]) == FALSE) {
+            outToken = {};
+            return false;
+        }
+        offset += chunk;
+        ++count;
+    }
+    if (offset < byteSize || count == 0u) {
+        outToken = {};
+        return false;
+    }
+    outToken.count = count;
+    return true;
 }
 
-bool IsXMemSectionRangeUnchangedFast(const XmemSectionRangeEpochToken& token) noexcept
+bool IsXMemSectionRangeUnchangedFast(const XmemMultiSectionRangeEpochToken& token) noexcept
 {
-    if (token.sectionSlotId == 0u || token.chunkCount == 0u) {
+    if (token.count == 0u || token.count > XmemMultiSectionRangeEpochToken::kMaxSpans) {
         return false;
     }
     const auto api = ResolveXMemSectionEpochApi();
     if (!api.isUnchanged) {
         return false;
     }
-    return api.isUnchanged(&token) != FALSE;
+    for (UINT32 i = 0u; i < token.count; ++i) {
+        if (token.spans[i].sectionSlotId == 0u || token.spans[i].chunkCount == 0u ||
+            api.isUnchanged(&token.spans[i]) == FALSE) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool ReadTitleUmaRange(UINT64 titleVa, std::byte* dst, size_t bytes) noexcept
@@ -1101,6 +1243,54 @@ bool CopyCpuUmaRangeGuarded(UINT64 cpuVa, std::byte* dst, size_t bytes) noexcept
         static_cast<SIZE_T>(bytes));
 }
 
+bool ComputePartialGpuSubrangeHash(
+    const std::byte* pageData,
+    UINT64 pageOff,
+    UINT64 pageLen,
+    const std::vector<pc_compat::GpuWrittenResourceTracker::ByteRange>& gpuRanges,
+    UINT64& outRangeKey,
+    UINT64& outSubHash) noexcept
+{
+    outRangeKey = 0ull;
+    outSubHash = 0ull;
+    if (!pageData || pageLen == 0ull || gpuRanges.empty()) {
+        return false;
+    }
+    const UINT64 pageEnd = pageOff + pageLen;
+    const auto first = std::upper_bound(
+        gpuRanges.begin(), gpuRanges.end(), pageOff,
+        [](UINT64 value, const pc_compat::GpuWrittenResourceTracker::ByteRange& r) noexcept {
+            return value < r.end;
+        });
+    UINT64 rangeKey = 0xCBF29CE484222325ull;
+    UINT64 subHash = 0x84222325CBF29CE4ull;
+    UINT64 coveredBytes = 0ull;
+    for (auto it = first; it != gpuRanges.end() && it->begin < pageEnd; ++it) {
+        const UINT64 b = (std::max)(it->begin, pageOff);
+        const UINT64 e = (std::min)(it->end, pageEnd);
+        if (e <= b) {
+            continue;
+        }
+        const UINT64 relB = b - pageOff;
+        const UINT64 relE = e - pageOff;
+        const UINT64 span = relE - relB;
+        coveredBytes += span;
+        rangeKey = (rangeKey ^ relB) * 0x100000001B3ull;
+        rangeKey = (rangeKey ^ relE) * 0x100000001B3ull;
+        bool nz = false;
+        const UINT64 segHash = HashAndProbePageForDomain(
+            pageData + static_cast<size_t>(relB), static_cast<size_t>(span), nz, /*fastWb=*/true);
+        subHash = (subHash ^ segHash) * 0x100000001B3ull;
+        subHash = (subHash ^ span) * 0x100000001B3ull;
+    }
+    if (coveredBytes == 0ull || coveredBytes >= pageLen) {
+        return false;
+    }
+    outRangeKey = (rangeKey == 0ull) ? 1ull : rangeKey;
+    outSubHash = subHash;
+    return true;
+}
+
 std::shared_ptr<BufferSyncRecord> FindBufferRecord(ID3D12Resource* nativeBuffer) noexcept
 {
     if (!nativeBuffer) {
@@ -1157,6 +1347,7 @@ std::shared_ptr<BufferSyncRecord> AcquireBufferRecord(
     }
 
     AcquireSRWLockExclusive(&shard.lock);
+    std::vector<std::shared_ptr<BufferSyncRecord>> evictedProjected;
     try {
         // A registry removal releases its writer lock before Forget takes this
         // shard. Reject an obsolete view here before publishing a fresh record.
@@ -1168,11 +1359,15 @@ std::shared_ptr<BufferSyncRecord> AcquireBufferRecord(
             found = findProjected();
             if (!found) {
                 // A remap can revoke the projection while keeping its parent alive.
-                // Projected records never arm the private page guard.
+                // Collect evicted records so armed RO-guard blocks are disarmed outside shard.lock.
                 const auto [first, last] = shard.projected.equal_range(nativeBuffer);
                 for (auto it = first; it != last;) {
                     if (!it->second->binding.IsCurrent(nativeBuffer)) {
                         it->second->alive.store(false, std::memory_order_release);
+                        try {
+                            evictedProjected.push_back(std::move(it->second));
+                        } catch (...) {
+                        }
                         it = shard.projected.erase(it);
                     } else {
                         ++it;
@@ -1182,6 +1377,27 @@ std::shared_ptr<BufferSyncRecord> AcquireBufferRecord(
                 found = std::move(created);
             }
             ReleaseSRWLockExclusive(&shard.lock);
+            if (!evictedProjected.empty()) {
+                auto& roGuard = pc_compat::ScarlettReadOnlyPageGuard::SharedInstance();
+                for (const auto& evRec : evictedProjected) {
+                    if (!evRec) continue;
+                    std::unique_lock<std::shared_mutex> stateLock(evRec->syncMutex);
+                    if (!evRec->roBlocks.empty() && evRec->roBasePage >= 0x10000ull) {
+                        for (size_t b = 0u; b < evRec->roBlocks.size(); ++b) {
+                            if (evRec->roBlocks[b].armed == 0u) continue;
+                            const UINT64 titlePage = evRec->roBasePage + (static_cast<UINT64>(b) << kLargePageShift);
+                            roGuard.DisarmRange(titlePage, kTitlePageBytes);
+                            const UINT64 cpuAlias = pc_compat::TranslateScarlettUmaAlias(titlePage);
+                            if (cpuAlias >= 0x10000ull) {
+                                const UINT64 aliasPage = cpuAlias & ~(kTitlePageBytes - 1ull);
+                                if (aliasPage != titlePage) {
+                                    roGuard.DisarmRange(aliasPage, kTitlePageBytes);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             return found;
         }
         auto [insIt, inserted] = shard.entries.try_emplace(nativeBuffer, created);
@@ -1244,6 +1460,7 @@ bool InitializeBufferRecordLocked(
             rec.roBlocks.clear();
             rec.subPageHashes.clear();
             rec.subPageHashValidBits.clear();
+            rec.ClearProjectedBaselines();
             rec.initialized.store(true, std::memory_order_release);
             return true;
         }
@@ -1279,6 +1496,7 @@ bool InitializeBufferRecordLocked(
         rec.isCpuWritableHeap = IsCpuWritableHeap(heap);
         rec.landed = false;
         rec.cachedNoGpuWriteEpoch.store(UINT64_MAX, std::memory_order_relaxed);
+        rec.fastCleanRadixEpoch.store(0ull, std::memory_order_relaxed);
         rec.radixLeavesPreAllocated = false;
         rec.syncedEpoch = 0ull;
         rec.ClearBlockEpochs();
@@ -1290,6 +1508,10 @@ bool InitializeBufferRecordLocked(
         rec.roBlocks.clear();
         rec.subPageHashes.clear();
         rec.subPageHashValidBits.clear();
+        rec.partialGpuSubHashes.clear();
+        rec.boundaryPageHash = {};
+        rec.hasBoundaryPageHash = {};
+        rec.ClearProjectedBaselines();
         rec.ClearRoSummariesLocked();
         rec.roSummaryFaultSeq.store(0ull, std::memory_order_relaxed);
         rec.roSummarySyncedEpoch = 0ull;
@@ -1360,7 +1582,8 @@ bool InitializeBufferRecordLocked(
     if (!rec.isCpuWritableHeap && !hasValidCmdListForDefault) {
         return true;
     }
-    if (!rec.isCpuWritableHeap && !rec.landed && rec.initialWasGpuWritten) {
+    if (!rec.binding.isProjectedBuffer && !rec.isCpuWritableHeap && !rec.landed &&
+        rec.initialWasGpuWritten.load(std::memory_order_acquire)) {
         if (pc_compat::GpuWrittenResourceTracker::Instance().IsWholeResourceWritten(nativeBuffer)) {
             outWholeGpuWrittenSkip = true;
             return true;
@@ -1882,11 +2105,16 @@ void ForgetUmaRefreshedBuffer(ID3D12Resource* nativeBuffer) noexcept
     }
 
     std::shared_ptr<BufferSyncRecord> removed;
+    std::vector<std::shared_ptr<BufferSyncRecord>> removedProjections;
     AcquireSRWLockExclusive(&shard.lock);
     const auto [first, last] = shard.projected.equal_range(nativeBuffer);
     const bool removedProjection = first != last;
     for (auto it = first; it != last; ++it) {
         it->second->alive.store(false, std::memory_order_release);
+        try {
+            removedProjections.push_back(std::move(it->second));
+        } catch (...) {
+        }
     }
     shard.projected.erase(first, last);
     if (const auto it = shard.entries.find(nativeBuffer); it != shard.entries.end()) {
@@ -1901,15 +2129,18 @@ void ForgetUmaRefreshedBuffer(ID3D12Resource* nativeBuffer) noexcept
     if (removed || removedProjection) {
         g_listForgetEpoch.fetch_add(1ull, std::memory_order_acq_rel);
     }
-    if (removed) {
-        std::unique_lock<std::shared_mutex> stateLock(removed->syncMutex);
-        if (!removed->roBlocks.empty() && removed->roBasePage >= 0x10000ull) {
+    const auto disarmRecordRoBlocks = [](const std::shared_ptr<BufferSyncRecord>& target) noexcept {
+        if (!target) {
+            return;
+        }
+        std::unique_lock<std::shared_mutex> stateLock(target->syncMutex);
+        if (!target->roBlocks.empty() && target->roBasePage >= 0x10000ull) {
             auto& roGuard = pc_compat::ScarlettReadOnlyPageGuard::SharedInstance();
-            for (size_t b = 0u; b < removed->roBlocks.size(); ++b) {
-                if (removed->roBlocks[b].armed == 0u) {
+            for (size_t b = 0u; b < target->roBlocks.size(); ++b) {
+                if (target->roBlocks[b].armed == 0u) {
                     continue;
                 }
-                const UINT64 titlePage = removed->roBasePage + (static_cast<UINT64>(b) << kLargePageShift);
+                const UINT64 titlePage = target->roBasePage + (static_cast<UINT64>(b) << kLargePageShift);
                 roGuard.DisarmRange(titlePage, kTitlePageBytes);
                 const UINT64 cpuAlias = pc_compat::TranslateScarlettUmaAlias(titlePage);
                 if (cpuAlias >= 0x10000ull) {
@@ -1920,9 +2151,322 @@ void ForgetUmaRefreshedBuffer(ID3D12Resource* nativeBuffer) noexcept
                 }
             }
         }
+    };
+    disarmRecordRoBlocks(removed);
+    for (const auto& projRec : removedProjections) {
+        disarmRecordRoBlocks(projRec);
     }
 
     ForgetUmaBufferPrologueBuffer(nativeBuffer);
+}
+
+namespace {
+
+struct ThreadActiveDeferredGpuWriteList {
+    ID3D12Device* device = nullptr;
+    const void* listKey = nullptr;
+    UINT64 listIdentity = 0ull;
+    UINT64 listGeneration = 0ull;
+};
+
+thread_local ThreadActiveDeferredGpuWriteList g_tlsDeferredGpuWriteList{};
+
+[[nodiscard]] bool ComputeDeferredBufferUavRange(
+    const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
+    UINT64& outBegin,
+    UINT64& outEnd) noexcept
+{
+    if (!desc || desc->ViewDimension != D3D12_UAV_DIMENSION_BUFFER) {
+        outBegin = 0ull;
+        outEnd = UINT64_MAX;
+        return true;
+    }
+    UINT64 elemBytes = 0ull;
+    if ((desc->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0) {
+        elemBytes = 4ull;
+    } else if (desc->Buffer.StructureByteStride > 0u) {
+        elemBytes = static_cast<UINT64>(desc->Buffer.StructureByteStride);
+    } else {
+        elemBytes = pc_compat::GpuWrittenResourceTracker::EstimateFormatElementBytes(desc->Format);
+    }
+    if (elemBytes == 0ull || desc->Buffer.NumElements == 0u ||
+        desc->Buffer.FirstElement > UINT64_MAX / elemBytes) {
+        return false;
+    }
+    const UINT64 begin = desc->Buffer.FirstElement * elemBytes;
+    const UINT64 numElements = static_cast<UINT64>(desc->Buffer.NumElements);
+    const UINT64 span = (numElements > UINT64_MAX / elemBytes)
+        ? UINT64_MAX
+        : (numElements * elemBytes);
+    constexpr UINT64 kMaxBoundedBufferUavSpanBytes = 64ull * 1024ull * 1024ull;
+    if (span >= kMaxBoundedBufferUavSpanBytes) {
+        return false;
+    }
+    outBegin = begin;
+    outEnd = (span > UINT64_MAX - begin) ? UINT64_MAX : (begin + span);
+    return outEnd > outBegin;
+}
+
+} // namespace
+
+ScopedDeferredGpuWriteList::ScopedDeferredGpuWriteList(
+    ID3D12Device* device,
+    const void* listKey,
+    UINT64 listIdentity,
+    UINT64 listGeneration) noexcept
+    : prevDevice_(g_tlsDeferredGpuWriteList.device)
+    , prevListKey_(g_tlsDeferredGpuWriteList.listKey)
+    , prevListIdentity_(g_tlsDeferredGpuWriteList.listIdentity)
+    , prevListGeneration_(g_tlsDeferredGpuWriteList.listGeneration)
+{
+    g_tlsDeferredGpuWriteList = {device, listKey, listIdentity, listGeneration};
+}
+
+ScopedDeferredGpuWriteList::~ScopedDeferredGpuWriteList() noexcept
+{
+    g_tlsDeferredGpuWriteList = {prevDevice_, prevListKey_, prevListIdentity_, prevListGeneration_};
+}
+
+void RecordListDeferredGpuWriteRange(
+    ID3D12Device* device,
+    const void* listKey,
+    UINT64 listIdentity,
+    UINT64 listGeneration,
+    ID3D12Resource* nativeBuffer,
+    UINT64 begin,
+    UINT64 end) noexcept
+{
+    if (!nativeBuffer || end <= begin) {
+        return;
+    }
+    if (!listKey) {
+        pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(nativeBuffer, begin, end);
+        return;
+    }
+    auto bucket = ListDeferredRefRegistry::Instance().GetOrCreateBucket(device, listKey, listIdentity);
+    if (!bucket) {
+        pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(nativeBuffer, begin, end);
+        return;
+    }
+    AcquireSRWLockExclusive(&bucket->lock);
+    if (bucket->listIdentity != listIdentity || bucket->listGeneration != listGeneration ||
+        (device && bucket->device && bucket->device != device)) {
+        bucket->ClearRefsLocked(device, listIdentity, listGeneration);
+    } else if (device && !bucket->device) {
+        bucket->device = device;
+    }
+    bucket->AddGpuWriteLocked(nativeBuffer, begin, end);
+    ReleaseSRWLockExclusive(&bucket->lock);
+}
+
+void RecordListDeferredGpuUavWrite(
+    ID3D12Device* device,
+    const void* listKey,
+    UINT64 listIdentity,
+    UINT64 listGeneration,
+    ID3D12Resource* nativeBuffer,
+    const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc) noexcept
+{
+    if (!nativeBuffer) {
+        return;
+    }
+    const bool isBufferView = desc
+        ? (desc->ViewDimension == D3D12_UAV_DIMENSION_BUFFER ||
+           (desc->ViewDimension == D3D12_UAV_DIMENSION_UNKNOWN &&
+            nativeBuffer->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER))
+        : (nativeBuffer->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
+    if (!isBufferView || !listKey) {
+        pc_compat::GpuWrittenResourceTracker::Instance().MarkUavWritten(nativeBuffer, desc);
+        return;
+    }
+    UINT64 begin = 0ull;
+    UINT64 end = 0ull;
+    const D3D12_UNORDERED_ACCESS_VIEW_DESC* effectiveDesc =
+        (desc && desc->ViewDimension == D3D12_UAV_DIMENSION_BUFFER) ? desc : nullptr;
+    if (!ComputeDeferredBufferUavRange(effectiveDesc, begin, end)) {
+        return;
+    }
+    RecordListDeferredGpuWriteRange(device, listKey, listIdentity, listGeneration, nativeBuffer, begin, end);
+}
+
+void RecordDeferredOrImmediateBufferGpuWrite(
+    ID3D12Resource* nativeBuffer,
+    UINT64 begin,
+    UINT64 end) noexcept
+{
+    if (!nativeBuffer || end <= begin) {
+        return;
+    }
+    if (g_tlsDeferredGpuWriteList.listKey != nullptr) {
+        RecordListDeferredGpuWriteRange(
+            g_tlsDeferredGpuWriteList.device,
+            g_tlsDeferredGpuWriteList.listKey,
+            g_tlsDeferredGpuWriteList.listIdentity,
+            g_tlsDeferredGpuWriteList.listGeneration,
+            nativeBuffer, begin, end);
+        return;
+    }
+    pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(nativeBuffer, begin, end);
+}
+
+bool HasListDeferredGpuWriteOverlap(
+    const void* listKey,
+    UINT64 listIdentity,
+    UINT64 listGeneration,
+    const ID3D12Resource* nativeBuffer,
+    UINT64 offset,
+    UINT64 bytes) noexcept
+{
+    if (!listKey || !nativeBuffer || bytes == 0ull) {
+        return false;
+    }
+    const UINT64 end = (bytes <= UINT64_MAX - offset) ? (offset + bytes) : UINT64_MAX;
+    return ListDeferredRefRegistry::Instance().HasGpuWriteOverlap(
+        listKey, listIdentity, listGeneration, nativeBuffer, offset, end);
+}
+
+void PublishDeferredGpuWritesForLists(
+    ID3D12Device* desktopDevice,
+    std::span<const UmaSubmittedListKey> submittedLists) noexcept
+{
+    if (submittedLists.empty()) {
+        return;
+    }
+    static thread_local std::vector<ListDeferredBucket::DeferredGpuWriteRange> tlWrites;
+    ListDeferredRefRegistry::Instance().CollectGpuWritesForLists(desktopDevice, submittedLists, tlWrites);
+    if (tlWrites.empty()) {
+        return;
+    }
+    if (tlWrites.size() > 1u) {
+        std::sort(tlWrites.begin(), tlWrites.end(), [](const auto& a, const auto& b) noexcept {
+            if (a.resource != b.resource) return a.resource < b.resource;
+            if (a.begin != b.begin) return a.begin < b.begin;
+            return a.end < b.end;
+        });
+        size_t wIdx = 0u;
+        for (size_t i = 0u; i < tlWrites.size(); ) {
+            auto cur = tlWrites[i++];
+            while (i < tlWrites.size() &&
+                   tlWrites[i].resource == cur.resource &&
+                   tlWrites[i].begin <= cur.end) {
+                if (tlWrites[i].end > cur.end) {
+                    cur.end = tlWrites[i].end;
+                }
+                ++i;
+            }
+            tlWrites[wIdx++] = cur;
+        }
+        tlWrites.resize(wIdx);
+    }
+    auto& tracker = pc_compat::GpuWrittenResourceTracker::Instance();
+    for (const auto& w : tlWrites) {
+        if (!w.resource || w.end <= w.begin) {
+            continue;
+        }
+        tracker.MarkWritten(w.resource, w.begin, w.end);
+        NoteSubmittedGpuWriteOnUmaBuffer(w.resource, w.begin, w.end);
+    }
+    tlWrites.clear();
+}
+
+void NoteSubmittedGpuWriteOnUmaBuffer(
+    ID3D12Resource* nativeBuffer,
+    UINT64 begin,
+    UINT64 end) noexcept
+{
+    if (!nativeBuffer || end <= begin) {
+        return;
+    }
+    auto rec = FindBufferRecord(nativeBuffer);
+    if (!rec || !rec->alive.load(std::memory_order_acquire)) {
+        return;
+    }
+    // An already-submitted batch wrote this buffer on the GPU; immediately prevent any
+    // later-submitting list whose recording snapshotted CpuOwned from bypassing
+    // respectGpuWritten during its initial UMA sync.
+    rec->initialWasGpuWritten.store(true, std::memory_order_release);
+    if (end == UINT64_MAX) {
+        return;
+    }
+    const bool beginUnaligned = (begin & (kSubPageBytes - 1ull)) != 0ull;
+    const bool endUnaligned = (end & (kSubPageBytes - 1ull)) != 0ull;
+    if (!beginUnaligned && !endUnaligned) {
+        return;
+    }
+    if (!rec->initialized.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::unique_lock<std::shared_mutex> lock(rec->syncMutex);
+    if (!rec->alive.load(std::memory_order_acquire) ||
+        !rec->initialized.load(std::memory_order_acquire) ||
+        rec->binding.isProjectedBuffer ||
+        rec->domain == SyncDomain::InPlaceOrReadback ||
+        rec->titleBaseAddr < 0x10000ull ||
+        rec->effectiveSpan == 0ull) {
+        return;
+    }
+    const UINT64 clampedEnd = (std::min)(end, rec->effectiveSpan);
+    if (clampedEnd <= begin) {
+        return;
+    }
+    size_t candPages[2]{};
+    size_t candCount = 0u;
+    if (beginUnaligned) {
+        candPages[candCount++] = static_cast<size_t>(begin >> kSmallPageShift);
+    }
+    if ((clampedEnd & (kSubPageBytes - 1ull)) != 0ull) {
+        const size_t pEnd = static_cast<size_t>((clampedEnd - 1ull) >> kSmallPageShift);
+        if (candCount == 0u || candPages[0] != pEnd) {
+            candPages[candCount++] = pEnd;
+        }
+    }
+    if (candCount == 0u) {
+        return;
+    }
+    static thread_local std::vector<pc_compat::GpuWrittenResourceTracker::ByteRange> tlSeedRanges;
+    tlSeedRanges.clear();
+    bool gpuWhole = false;
+    if (pc_compat::GpuWrittenResourceTracker::Instance().GetRangeSnapshot(
+            nativeBuffer, tlSeedRanges, gpuWhole) != S_OK ||
+        gpuWhole || tlSeedRanges.empty()) {
+        return;
+    }
+    std::array<std::byte, kSubPageBytes> tmpPage{};
+    for (size_t i = 0u; i < candCount; ++i) {
+        const size_t p = candPages[i];
+        const UINT64 pageOff = static_cast<UINT64>(p) << kSmallPageShift;
+        if (pageOff >= rec->effectiveSpan) {
+            continue;
+        }
+        const UINT64 pageLen = (std::min)(kSubPageBytes, rec->effectiveSpan - pageOff);
+        bool readOk = false;
+        if (rec->cpuBaseAddr >= 0x10000ull && pageOff <= UINT64_MAX - rec->cpuBaseAddr) {
+            readOk = CopyCpuUmaRangeGuarded(
+                rec->cpuBaseAddr + pageOff, tmpPage.data(), static_cast<size_t>(pageLen));
+        }
+        if (!readOk && pageOff <= UINT64_MAX - rec->titleBaseAddr) {
+            readOk = ReadTitleUmaRange(
+                rec->titleBaseAddr + pageOff, tmpPage.data(), static_cast<size_t>(pageLen));
+        }
+        if (!readOk) {
+            continue;
+        }
+        UINT64 rangeKey = 0ull;
+        UINT64 subHash = 0ull;
+        if (ComputePartialGpuSubrangeHash(
+                tmpPage.data(), pageOff, pageLen, tlSeedRanges, rangeKey, subHash)) {
+            try {
+                if (rec->partialGpuSubHashes.size() >= BufferSyncRecord::kMaxPartialGpuSubHashes &&
+                    rec->partialGpuSubHashes.find(p) == rec->partialGpuSubHashes.end()) {
+                    rec->partialGpuSubHashes.clear();
+                }
+                rec->partialGpuSubHashes[p] = BufferSyncRecord::PartialGpuSubHashEntry{rangeKey, subHash};
+            } catch (...) {
+            }
+        } else {
+            rec->partialGpuSubHashes.erase(p);
+        }
+    }
 }
 
 void ForgetUmaListRefs(const void* listKey) noexcept
@@ -2014,6 +2558,92 @@ void MarkDirectStorageDirtyRange(UINT64 titleOrCpuVa, UINT64 sizeBytes) noexcept
     g_stats.directStorageDirtyMarks.fetch_add(1ull, std::memory_order_relaxed);
 }
 
+bool PreDrainXmemWriteWatchForReadback(
+    ID3D12Resource* sourceNative,
+    UINT64 dstStartVa,
+    UINT64 dstBytes) noexcept
+{
+    if (!sourceNative || dstStartVa < 0x10000ull || dstBytes == 0ull) {
+        return false;
+    }
+    auto rec = FindBufferRecord(sourceNative);
+    if (!rec || !rec->alive.load(std::memory_order_acquire) ||
+        !rec->initialized.load(std::memory_order_acquire)) {
+        return false;
+    }
+    SyncDomain domain = SyncDomain::Unclassified;
+    UINT64 spanStart = 0ull;
+    UINT64 spanEnd = 0ull;
+    UINT64 vadKey = 0ull;
+    {
+        std::shared_lock<std::shared_mutex> sl(rec->syncMutex);
+        if (!rec->alive.load(std::memory_order_acquire) ||
+            !rec->initialized.load(std::memory_order_acquire) ||
+            !rec->landed ||
+            rec->effectiveSpan == 0ull ||
+            rec->titleBaseAddr < 0x10000ull) {
+            return false;
+        }
+        domain = rec->domain;
+        if (domain == SyncDomain::XmemWriteWatch) {
+            if (rec->cpuBaseAddr < 0x10000ull) {
+                return false;
+            }
+            const UINT64 chEnd = (dstBytes <= UINT64_MAX - dstStartVa)
+                ? (dstStartVa + dstBytes)
+                : UINT64_MAX;
+            const UINT64 recEnd = (rec->effectiveSpan <= UINT64_MAX - rec->titleBaseAddr)
+                ? (rec->titleBaseAddr + rec->effectiveSpan)
+                : UINT64_MAX;
+            const UINT64 ovBegin = (std::max)(dstStartVa, rec->titleBaseAddr);
+            const UINT64 ovEnd = (std::min)(chEnd, recEnd);
+            if (ovEnd <= ovBegin) {
+                return false;
+            }
+            const UINT64 relBegin = ovBegin - rec->titleBaseAddr;
+            const UINT64 relEnd = ovEnd - rec->titleBaseAddr;
+            if (relBegin > UINT64_MAX - rec->cpuBaseAddr ||
+                relEnd > UINT64_MAX - rec->cpuBaseAddr) {
+                return false;
+            }
+            spanStart = rec->cpuBaseAddr + relBegin;
+            spanEnd = rec->cpuBaseAddr + relEnd;
+            vadKey = (rec->xmemVadBase != 0ull && spanStart >= rec->xmemVadBase)
+                ? rec->xmemVadBase
+                : 0ull;
+        } else if (domain != SyncDomain::NativeWriteWatch || rec->nativeWwJournal == nullptr) {
+            return false;
+        }
+    }
+    if (domain == SyncDomain::XmemWriteWatch) {
+        const pc_compat::ScarlettWriteWatchJournal::XmemPageRange singleSpan{
+            static_cast<uintptr_t>(spanStart),
+            static_cast<uintptr_t>(spanEnd),
+            static_cast<uintptr_t>(vadKey)};
+        static_cast<void>(GetWriteWatchJournal().DrainXmemRangesToRadix(
+            std::span<const pc_compat::ScarlettWriteWatchJournal::XmemPageRange>(&singleSpan, 1u)));
+        return true;
+    }
+    std::unique_lock<std::shared_mutex> lock(rec->syncMutex);
+    if (rec->domain != SyncDomain::NativeWriteWatch || !rec->nativeWwJournal ||
+        rec->cpuBaseAddr < 0x10000ull || rec->effectiveSpan == 0ull || rec->effectiveSpan > SIZE_MAX) {
+        return false;
+    }
+    std::vector<pc_compat::ScarlettWriteWatchJournal::DirtyRange> preDirty;
+    uint64_t preObs = 0ull;
+    const auto st = rec->nativeWwJournal->QueryDirtySubPagesDetailed(
+        reinterpret_cast<const void*>(static_cast<uintptr_t>(rec->cpuBaseAddr)),
+        static_cast<size_t>(rec->effectiveSpan),
+        rec->nativeWwEpoch,
+        preDirty,
+        preObs);
+    rec->nativeWwPreReadbackCleanEpoch =
+        (st == pc_compat::ScarlettWriteWatchJournal::QueryStatus::Ok && preDirty.empty())
+            ? preObs
+            : 0ull;
+    return true;
+}
+
 void NoteGpuReadbackLandedIntoTitleRange(
     ID3D12Resource* sourceNative,
     UINT64 changedStartVa,
@@ -2022,10 +2652,100 @@ void NoteGpuReadbackLandedIntoTitleRange(
     if (changedStartVa < 0x10000ull || changedBytes == 0ull) {
         return;
     }
-    // GPU readback currently publishes to whole-backing bindings only. A
-    // projected window needs its native source offset and token validated by
-    // the readback planner before it can use this self-publication shortcut.
+    // Absorb sourceNative's own freshly-landed GPU readback bytes into any
+    // projected BufferSyncRecord attached to sourceNative so projected
+    // changed_runs CPU reclaim never mistakes sourceNative's own GPU readback
+    // bytes for a subsequent CPU write.
+    std::vector<std::shared_ptr<BufferSyncRecord>> projectedRecs;
+    if (sourceNative) {
+        {
+            auto& shard = GetBufferShards()[ShardIndexFor(sourceNative)];
+            AcquireSRWLockShared(&shard.lock);
+            const auto [first, last] = shard.projected.equal_range(sourceNative);
+            for (auto it = first; it != last; ++it) {
+                if (it->second && it->second->alive.load(std::memory_order_acquire)) {
+                    try {
+                        projectedRecs.push_back(it->second);
+                    } catch (...) {
+                    }
+                }
+            }
+            ReleaseSRWLockShared(&shard.lock);
+        }
+        if (!projectedRecs.empty()) {
+            const UINT64 chEnd = (changedBytes <= UINT64_MAX - changedStartVa)
+                ? (changedStartVa + changedBytes)
+                : UINT64_MAX;
+            std::array<std::byte, kSubPageBytes> tmpPage{};
+            for (const auto& projRec : projectedRecs) {
+                std::unique_lock<std::shared_mutex> pLock(projRec->syncMutex);
+                if (!projRec->initialized.load(std::memory_order_acquire) ||
+                    projRec->effectiveSpan == 0ull ||
+                    projRec->projectedBaselineSlots.empty() ||
+                    projRec->titleBaseAddr < 0x10000ull) {
+                    continue;
+                }
+                const UINT64 projEnd = (projRec->effectiveSpan <= UINT64_MAX - projRec->titleBaseAddr)
+                    ? (projRec->titleBaseAddr + projRec->effectiveSpan)
+                    : UINT64_MAX;
+                const UINT64 ovBegin = (std::max)(changedStartVa, projRec->titleBaseAddr);
+                const UINT64 ovEnd = (std::min)(chEnd, projEnd);
+                if (ovEnd <= ovBegin) {
+                    continue;
+                }
+                const size_t firstP = static_cast<size_t>((ovBegin - projRec->titleBaseAddr) >> kSmallPageShift);
+                const size_t lastP = static_cast<size_t>((ovEnd - 1ull - projRec->titleBaseAddr) >> kSmallPageShift);
+                for (size_t p = firstP; p <= lastP; ++p) {
+                    if (projRec->projectedBaselineSlots.find(p) == projRec->projectedBaselineSlots.end()) {
+                        continue;
+                    }
+                    const UINT64 pageOff = static_cast<UINT64>(p) << kSmallPageShift;
+                    if (pageOff >= projRec->effectiveSpan) {
+                        break;
+                    }
+                    const UINT64 pageLen = (std::min)(kSubPageBytes, projRec->effectiveSpan - pageOff);
+                    bool readOk = false;
+                    if (projRec->cpuBaseAddr >= 0x10000ull &&
+                        pageOff <= UINT64_MAX - projRec->cpuBaseAddr) {
+                        readOk = CopyCpuUmaRangeGuarded(
+                            projRec->cpuBaseAddr + pageOff, tmpPage.data(), static_cast<size_t>(pageLen));
+                    }
+                    if (!readOk) {
+                        readOk = ReadTitleUmaRange(
+                            projRec->titleBaseAddr + pageOff, tmpPage.data(), static_cast<size_t>(pageLen));
+                    }
+                    if (readOk) {
+                        const bool nz = HasNonZeroBytes(tmpPage.data(), static_cast<size_t>(pageLen));
+                        projRec->StoreProjectedBaseline(p, tmpPage.data(), static_cast<size_t>(pageLen), nz);
+                    } else {
+                        projRec->EraseProjectedBaseline(p);
+                    }
+                }
+            }
+        }
+    }
+    // Look up sourceNative's whole-buffer record first, falling back to an overlapping
+    // projected record on sourceNative so projected-only GPU readback targets still
+    // advance their own self-epoch and disarm RO blocks cleanly across the radix stamp.
     auto rec = sourceNative ? FindBufferRecord(sourceNative) : nullptr;
+    if (!rec && !projectedRecs.empty()) {
+        const UINT64 chEnd = (changedBytes <= UINT64_MAX - changedStartVa)
+            ? (changedStartVa + changedBytes)
+            : UINT64_MAX;
+        for (const auto& projRec : projectedRecs) {
+            if (!projRec || !projRec->initialized.load(std::memory_order_acquire) ||
+                projRec->effectiveSpan == 0ull || projRec->titleBaseAddr < 0x10000ull) {
+                continue;
+            }
+            const UINT64 projEnd = (projRec->effectiveSpan <= UINT64_MAX - projRec->titleBaseAddr)
+                ? (projRec->titleBaseAddr + projRec->effectiveSpan)
+                : UINT64_MAX;
+            if (changedStartVa < projEnd && chEnd > projRec->titleBaseAddr) {
+                rec = projRec;
+                break;
+            }
+        }
+    }
     if (!rec) {
         MarkDirectStorageDirtyRange(changedStartVa, changedBytes);
         return;
@@ -2127,6 +2847,61 @@ void NoteGpuReadbackLandedIntoTitleRange(
         postEpoch = radix.CurrentEpoch();
     }
 
+    // For WriteWatch-backed buffers, drain the kernel MEM_WRITE_WATCH dirty bits
+    // caused by our own readback Publish() memcpy into UmaPageEpochRadix now so
+    // sibling buffers stay notified while sourceNative advances past its own write
+    // instead of re-uploading stale N-1 readback bytes on the next submission.
+    if (trackSelf && rec->domain == SyncDomain::XmemWriteWatch &&
+        rec->cpuBaseAddr >= 0x10000ull && rec->titleBaseAddr >= 0x10000ull) {
+        const UINT64 chEnd = (changedBytes <= UINT64_MAX - changedStartVa)
+            ? (changedStartVa + changedBytes)
+            : UINT64_MAX;
+        const UINT64 recEnd = (rec->effectiveSpan <= UINT64_MAX - rec->titleBaseAddr)
+            ? (rec->titleBaseAddr + rec->effectiveSpan)
+            : UINT64_MAX;
+        const UINT64 ovBegin = (std::max)(changedStartVa, rec->titleBaseAddr);
+        const UINT64 ovEnd = (std::min)(chEnd, recEnd);
+        if (ovEnd > ovBegin) {
+            const UINT64 relBegin = ovBegin - rec->titleBaseAddr;
+            const UINT64 relEnd = ovEnd - rec->titleBaseAddr;
+            if (relBegin <= UINT64_MAX - rec->cpuBaseAddr &&
+                relEnd <= UINT64_MAX - rec->cpuBaseAddr) {
+                const UINT64 wwStart = rec->cpuBaseAddr + relBegin;
+                const UINT64 wwEnd = rec->cpuBaseAddr + relEnd;
+                const UINT64 vadKey = (rec->xmemVadBase != 0ull && wwStart >= rec->xmemVadBase)
+                    ? rec->xmemVadBase
+                    : 0ull;
+                const pc_compat::ScarlettWriteWatchJournal::XmemPageRange singleSpan{
+                    static_cast<uintptr_t>(wwStart),
+                    static_cast<uintptr_t>(wwEnd),
+                    static_cast<uintptr_t>(vadKey)};
+                const uint64_t wwPostEpoch = GetWriteWatchJournal().DrainXmemRangesToRadix(
+                    std::span<const pc_compat::ScarlettWriteWatchJournal::XmemPageRange>(&singleSpan, 1u));
+                if (wwPostEpoch > postEpoch) {
+                    postEpoch = wwPostEpoch;
+                }
+            }
+        }
+    } else if (trackSelf && rec->domain == SyncDomain::NativeWriteWatch &&
+               rec->nativeWwJournal != nullptr && rec->cpuBaseAddr >= 0x10000ull &&
+               rec->effectiveSpan > 0ull && rec->effectiveSpan <= SIZE_MAX) {
+        std::vector<pc_compat::ScarlettWriteWatchJournal::DirtyRange> postDirty;
+        uint64_t postObs = 0ull;
+        const auto st = rec->nativeWwJournal->QueryDirtySubPagesDetailed(
+            reinterpret_cast<const void*>(static_cast<uintptr_t>(rec->cpuBaseAddr)),
+            static_cast<size_t>(rec->effectiveSpan),
+            rec->nativeWwEpoch,
+            postDirty,
+            postObs);
+        if (st == pc_compat::ScarlettWriteWatchJournal::QueryStatus::Ok &&
+            rec->nativeWwPreReadbackCleanEpoch != 0ull &&
+            rec->nativeWwEpoch <= rec->nativeWwPreReadbackCleanEpoch &&
+            postObs > rec->nativeWwEpoch) {
+            rec->nativeWwEpoch = postObs;
+        }
+        rec->nativeWwPreReadbackCleanEpoch = 0ull;
+    }
+
     // Advance sourceNative's own synced epoch ONLY for ranges that were already clean
     // right before our own readback stamp so sourceNative never re-uploads its own
     // GPU output back over newer GPU writes or falsely clears GpuWritten ownership.
@@ -2137,10 +2912,151 @@ void NoteGpuReadbackLandedIntoTitleRange(
         if (wholeWasClean && rec->syncedEpoch < postEpoch) {
             rec->syncedEpoch = postEpoch;
         }
-        if (!rec->roBlocks.empty() && rec->roBasePage >= 0x10000ull) {
-            const UINT64 chEnd = (changedBytes <= UINT64_MAX - changedStartVa)
-                ? (changedStartVa + changedBytes)
+        const UINT64 chEnd = (changedBytes <= UINT64_MAX - changedStartVa)
+            ? (changedStartVa + changedBytes)
+            : UINT64_MAX;
+        // Re-hash touched 4 KiB sub-pages of non-projected sourceNative buffers so the next
+        // submit's hash-diff reclaim never mistakes freshly-landed GPU readback bytes for a
+        // CPU write (preventing stale N-1 re-uploads and false GpuWritten clears).
+        if (!rec->binding.isProjectedBuffer && !rec->subPageHashes.empty() && rec->titleBaseAddr >= 0x10000ull) {
+            const UINT64 recEnd = (rec->effectiveSpan <= UINT64_MAX - rec->titleBaseAddr)
+                ? (rec->titleBaseAddr + rec->effectiveSpan)
                 : UINT64_MAX;
+            const UINT64 ovBegin = (std::max)(changedStartVa, rec->titleBaseAddr);
+            const UINT64 ovEnd = (std::min)(chEnd, recEnd);
+            if (ovEnd > ovBegin) {
+                const size_t firstP = static_cast<size_t>((ovBegin - rec->titleBaseAddr) >> kSmallPageShift);
+                const size_t lastP = (std::min)(
+                    static_cast<size_t>((ovEnd - 1ull - rec->titleBaseAddr) >> kSmallPageShift),
+                    rec->subPageHashes.size() - 1u);
+                const bool useFastWb = !rec->cpuPagesWriteCombined;
+                std::array<std::byte, kSubPageBytes> tmpPage{};
+                for (size_t p = firstP; p <= lastP; ++p) {
+                    const UINT64 pageOff = static_cast<UINT64>(p) << kSmallPageShift;
+                    if (pageOff >= rec->effectiveSpan) {
+                        break;
+                    }
+                    const UINT64 pageLen = (std::min)(kSubPageBytes, rec->effectiveSpan - pageOff);
+                    UINT64 newHash = 0ull;
+                    bool newNz = false;
+                    bool hashed = false;
+                    if (rec->cpuBaseAddr >= 0x10000ull &&
+                        pageOff <= UINT64_MAX - rec->cpuBaseAddr) {
+                        hashed = HashAndProbeCpuUmaRangeGuarded(
+                            rec->cpuBaseAddr + pageOff, static_cast<size_t>(pageLen),
+                            newHash, newNz, useFastWb);
+                    }
+                    if (!hashed &&
+                        ReadTitleUmaRange(
+                            rec->titleBaseAddr + pageOff, tmpPage.data(), static_cast<size_t>(pageLen))) {
+                        newHash = HashAndProbePageForDomain(
+                            tmpPage.data(), static_cast<size_t>(pageLen), newNz, useFastWb);
+                        hashed = true;
+                    }
+                    if (hashed) {
+                        rec->SetSubPageHash(p, newHash);
+                    }
+                }
+            }
+        }
+        // Keep unaligned OS-page boundary hashes in sync after a GPU readback lands
+        // into sourceNative so subsequent sibling writes on the shared OS 4 KiB page
+        // still see an unchanged hash and never clobber GPU bytes.
+        if (!rec->binding.isProjectedBuffer &&
+            (rec->hasBoundaryPageHash[0] || rec->hasBoundaryPageHash[1]) &&
+            rec->titleBaseAddr >= 0x10000ull && rec->effectiveSpan > 0ull) {
+            const UINT64 recEnd = (rec->effectiveSpan <= UINT64_MAX - rec->titleBaseAddr)
+                ? (rec->titleBaseAddr + rec->effectiveSpan)
+                : UINT64_MAX;
+            const UINT64 ovBegin = (std::max)(changedStartVa, rec->titleBaseAddr);
+            const UINT64 ovEnd = (std::min)(chEnd, recEnd);
+            if (ovEnd > ovBegin) {
+                const size_t totalPages4k =
+                    static_cast<size_t>((rec->effectiveSpan + kSubPageBytes - 1ull) >> kSmallPageShift);
+                const size_t lastPageIdx = (totalPages4k > 0u) ? (totalPages4k - 1u) : 0u;
+                const size_t firstP = static_cast<size_t>((ovBegin - rec->titleBaseAddr) >> kSmallPageShift);
+                const size_t lastP = static_cast<size_t>((ovEnd - 1ull - rec->titleBaseAddr) >> kSmallPageShift);
+                std::array<std::byte, kSubPageBytes> tmpPage{};
+                const auto refreshBoundarySlot = [&](size_t slot, size_t pageIdx) noexcept {
+                    if (!rec->hasBoundaryPageHash[slot] || pageIdx < firstP || pageIdx > lastP) {
+                        return;
+                    }
+                    const UINT64 pageOff = static_cast<UINT64>(pageIdx) << kSmallPageShift;
+                    if (pageOff >= rec->effectiveSpan) {
+                        return;
+                    }
+                    const UINT64 pageLen = (std::min)(kSubPageBytes, rec->effectiveSpan - pageOff);
+                    bool readOk = false;
+                    if (rec->cpuBaseAddr >= 0x10000ull && pageOff <= UINT64_MAX - rec->cpuBaseAddr) {
+                        readOk = CopyCpuUmaRangeGuarded(
+                            rec->cpuBaseAddr + pageOff, tmpPage.data(), static_cast<size_t>(pageLen));
+                    }
+                    if (!readOk && pageOff <= UINT64_MAX - rec->titleBaseAddr) {
+                        readOk = ReadTitleUmaRange(
+                            rec->titleBaseAddr + pageOff, tmpPage.data(), static_cast<size_t>(pageLen));
+                    }
+                    if (readOk) {
+                        bool nz = false;
+                        rec->boundaryPageHash[slot] =
+                            HashAndProbePage(tmpPage.data(), static_cast<size_t>(pageLen), nz);
+                    }
+                };
+                refreshBoundarySlot(0u, 0u);
+                if (lastPageIdx > 0u) {
+                    refreshBoundarySlot(1u, lastPageIdx);
+                }
+            }
+        }
+        if (!rec->binding.isProjectedBuffer && !rec->partialGpuSubHashes.empty() &&
+            rec->titleBaseAddr >= 0x10000ull && sourceNative != nullptr) {
+            const UINT64 recEnd = (rec->effectiveSpan <= UINT64_MAX - rec->titleBaseAddr)
+                ? (rec->titleBaseAddr + rec->effectiveSpan)
+                : UINT64_MAX;
+            const UINT64 ovBegin = (std::max)(changedStartVa, rec->titleBaseAddr);
+            const UINT64 ovEnd = (std::min)(chEnd, recEnd);
+            if (ovEnd > ovBegin) {
+                std::vector<pc_compat::GpuWrittenResourceTracker::ByteRange> gpuRanges;
+                bool gpuWhole = false;
+                const HRESULT snapHr = pc_compat::GpuWrittenResourceTracker::Instance().GetRangeSnapshot(
+                    sourceNative, gpuRanges, gpuWhole);
+                const size_t firstP = static_cast<size_t>((ovBegin - rec->titleBaseAddr) >> kSmallPageShift);
+                const size_t lastP = static_cast<size_t>((ovEnd - 1ull - rec->titleBaseAddr) >> kSmallPageShift);
+                std::array<std::byte, kSubPageBytes> tmpPage{};
+                for (size_t p = firstP; p <= lastP; ++p) {
+                    const auto pit = rec->partialGpuSubHashes.find(p);
+                    if (pit == rec->partialGpuSubHashes.end()) {
+                        continue;
+                    }
+                    if (snapHr != S_OK || gpuWhole || gpuRanges.empty()) {
+                        rec->partialGpuSubHashes.erase(pit);
+                        continue;
+                    }
+                    const UINT64 pageOff = static_cast<UINT64>(p) << kSmallPageShift;
+                    if (pageOff >= rec->effectiveSpan) {
+                        break;
+                    }
+                    const UINT64 pageLen = (std::min)(kSubPageBytes, rec->effectiveSpan - pageOff);
+                    bool readOk = false;
+                    if (rec->cpuBaseAddr >= 0x10000ull && pageOff <= UINT64_MAX - rec->cpuBaseAddr) {
+                        readOk = CopyCpuUmaRangeGuarded(
+                            rec->cpuBaseAddr + pageOff, tmpPage.data(), static_cast<size_t>(pageLen));
+                    }
+                    if (!readOk) {
+                        readOk = ReadTitleUmaRange(
+                            rec->titleBaseAddr + pageOff, tmpPage.data(), static_cast<size_t>(pageLen));
+                    }
+                    UINT64 rk = 0ull;
+                    UINT64 sh = 0ull;
+                    if (readOk && ComputePartialGpuSubrangeHash(
+                            tmpPage.data(), pageOff, pageLen, gpuRanges, rk, sh)) {
+                        pit->second = BufferSyncRecord::PartialGpuSubHashEntry{rk, sh};
+                    } else {
+                        rec->partialGpuSubHashes.erase(pit);
+                    }
+                }
+            }
+        }
+        if (!rec->roBlocks.empty() && rec->roBasePage >= 0x10000ull) {
             const UINT64 chFirstPage = changedStartVa & ~(kTitlePageBytes - 1ull);
             const UINT64 chLastPage = (chEnd - 1ull) & ~(kTitlePageBytes - 1ull);
             if (chLastPage >= rec->roBasePage) {
@@ -2445,6 +3361,14 @@ public:
         if (record && !record->alive.load(std::memory_order_acquire)) {
             return false;
         }
+        D3D12_RESOURCE_DESC dstDesc{};
+        D3D12_RESOURCE_DESC srcDesc{};
+        if (!IsValidCopyResource(device, dstBuffer, /*isDestination=*/true, dstDesc) ||
+            !IsValidCopyResource(device, srcStaging, /*isDestination=*/false, srcDesc) ||
+            binding.nativeBaseOffset >= dstDesc.Width ||
+            stagingOffset > srcDesc.Width) {
+            return false;
+        }
         PendingCopies ready;
         try {
             ready.push_front(PendingUpload{device, record, binding, ComPtr<ID3D12Resource>(dstBuffer),
@@ -2585,6 +3509,7 @@ public:
             UINT recordedCopies = 0u;
             ID3D12Resource* lastStagingResource = nullptr;
             D3D12_RESOURCE_DESC lastStagingDesc{};
+            bool lastStagingValid = false;
             for (const auto* batch : prepared) {
                 const auto& c = *batch;
                 std::shared_lock<std::shared_mutex> recLock;
@@ -2596,16 +3521,20 @@ public:
                     }
                 }
                 if (!c.binding.IsCurrent(c.dst.Get())) continue;
-                const D3D12_RESOURCE_DESC dstDesc = c.dst->GetDesc();
+                D3D12_RESOURCE_DESC dstDesc{};
+                if (!IsValidCopyResource(desktopDevice, c.dst.Get(), /*isDestination=*/true, dstDesc)) {
+                    continue;
+                }
                 // Adjacent uploads often share a staging slab. Pending nodes own the
                 // source resources throughout recording, so their descriptors stay valid.
                 if (c.src.Get() != lastStagingResource) {
                     lastStagingResource = c.src.Get();
-                    lastStagingDesc = lastStagingResource->GetDesc();
+                    lastStagingValid = IsValidCopyResource(
+                        desktopDevice, lastStagingResource, /*isDestination=*/false, lastStagingDesc);
                 }
-                if (dstDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
-                    lastStagingDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
-                    c.binding.nativeBaseOffset >= dstDesc.Width) {
+                if (!lastStagingValid ||
+                    c.binding.nativeBaseOffset >= dstDesc.Width ||
+                    c.stagingOffset > lastStagingDesc.Width) {
                     continue;
                 }
                 if (traceCopies) {
@@ -2881,6 +3810,65 @@ public:
     }
 
 private:
+    static bool SameDeviceIdentity(ID3D12Device* expected, ID3D12Device* actual) noexcept
+    {
+        if (!expected || !actual) {
+            return false;
+        }
+        if (expected == actual) {
+            return true;
+        }
+        ComPtr<IUnknown> expectedUnk;
+        ComPtr<IUnknown> actualUnk;
+        return SUCCEEDED(expected->QueryInterface(IID_PPV_ARGS(expectedUnk.GetAddressOf()))) &&
+               SUCCEEDED(actual->QueryInterface(IID_PPV_ARGS(actualUnk.GetAddressOf()))) &&
+               expectedUnk.Get() == actualUnk.Get();
+    }
+
+    static bool IsValidCopyResource(
+        ID3D12Device* expectedDevice,
+        ID3D12Resource* resource,
+        bool isDestination,
+        D3D12_RESOURCE_DESC& outDesc) noexcept
+    {
+        outDesc = {};
+        if (!expectedDevice || !resource) {
+            return false;
+        }
+        void* wrappedNative = nullptr;
+        if (SUCCEEDED(resource->QueryInterface(pc_compat::kScarlettNativeResourceUnwrapIid, &wrappedNative)) &&
+            wrappedNative != nullptr) {
+            static_cast<IUnknown*>(wrappedNative)->Release();
+            return false;
+        }
+        ComPtr<ID3D12Device> resDevice;
+        if (FAILED(resource->GetDevice(IID_PPV_ARGS(resDevice.GetAddressOf()))) ||
+            !SameDeviceIdentity(expectedDevice, resDevice.Get())) {
+            return false;
+        }
+        outDesc = resource->GetDesc();
+        if (outDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || outDesc.Width == 0ull) {
+            return false;
+        }
+        if (resource->GetGPUVirtualAddress() == 0ull) {
+            return false;
+        }
+        if (isDestination) {
+            if (NativeResourceIsInPlace(resource)) {
+                return false;
+            }
+            D3D12_HEAP_PROPERTIES heap{};
+            D3D12_HEAP_FLAGS heapFlags{};
+            if (FAILED(GetBufferBackingHeapProperties(*resource, &heap, &heapFlags))) {
+                return false;
+            }
+            if (heap.Type != D3D12_HEAP_TYPE_DEFAULT && heap.Type != D3D12_HEAP_TYPE_CUSTOM) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     struct PendingUpload {
         ID3D12Device* device = nullptr;
         std::shared_ptr<uma_refresh_detail::BufferSyncRecord> record;

@@ -373,8 +373,8 @@ try
         D3D12_HEAP_PROPERTIES heap{};
         const bool nonLocal = SUCCEEDED(existing.native->GetHeapProperties(&heap, nullptr)) &&
             IsGpuOnlyNonLocalBufferHeap(heap);
-        if (nonLocal && !exactWindow) return S_FALSE;
-        const bool exactNonLocal = nonLocal && exactWindow;
+        if (nonLocal && !existing.isProjectedBuffer && !exactWindow) return S_FALSE;
+        const bool exactNonLocal = nonLocal && !existing.isProjectedBuffer && exactWindow;
         if (!existing.isProjectedBuffer && !exactNonLocal) return S_FALSE;
         if (exactNonLocal) {
             const auto* proxy = ScarlettResource::TryFromResource(existing.proxy.Get());

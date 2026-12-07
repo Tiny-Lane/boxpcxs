@@ -4,13 +4,19 @@
 #include "scarlett_write_watch_journal.h"
 #include "../scarlett_gpu_written_tracker.h"
 #include "../scarlett_resource_proxy.h"
+#include "../scarlett_vram_budget.h"
 #include "../uma_upload/uma_upload_memory.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <limits>
+#include <mutex>
+#include <new>
+#include <unordered_map>
 #if defined(_M_X64) || defined(__x86_64__)
 #include <emmintrin.h>
 #include <intrin.h>
@@ -207,6 +213,18 @@ struct ReadbackTelemetryAtomics {
     std::atomic<UINT64> profVerifyIdentityTicks{0ull};
     std::atomic<UINT64> profVerifyVqTicks{0ull};
     std::atomic<UINT64> profWriteTicks{0ull};
+    std::atomic<UINT64> profCapRevalOk{0ull};
+    std::atomic<UINT64> profCapRevalFail{0ull};
+    std::atomic<UINT64> profCapFp0Hits{0ull};
+    std::atomic<UINT64> profCapFp0ProbeFails{0ull};
+    std::atomic<UINT64> profCapFp1Ok{0ull};
+    std::atomic<UINT64> profCapFp1Priv{0ull};
+    std::atomic<UINT64> profCapFp1Alias{0ull};
+    std::atomic<UINT64> profCapSlowOk{0ull};
+    std::atomic<UINT64> profCapFp1IdTicks{0ull};
+    std::atomic<UINT64> profCapFp1VqTicks{0ull};
+    std::atomic<UINT64> profCapFp1SecEpTicks{0ull};
+    std::atomic<UINT64> profCapSlowTicks{0ull};
 };
 
 ReadbackTelemetryAtomics& GlobalReadbackTelemetry() noexcept
@@ -315,6 +333,31 @@ __declspec(noinline) bool ProbeWritablePages4kGuarded(UINT64 cpuStart, UINT64 by
         for (UINT64 page = firstPage; ; page += 0x1000ull) {
             static_cast<void>(_InterlockedOr8(
                 reinterpret_cast<volatile char*>(static_cast<UINT_PTR>(page)), 0));
+            if (page >= lastPage) {
+                break;
+            }
+        }
+        return true;
+    } __except (uma_upload_detail::FilterUmaAccessException(GetExceptionCode())) {
+        return false;
+    }
+}
+
+// Zero-syscall hardware PTE readability probe for already-verified direct XMem
+// physical pages. Reads one volatile byte per distinct 4 KiB page inside SEH
+// to catch VirtualProtect(PAGE_NOACCESS) without kernel AddressCreationLock stalls.
+__declspec(noinline) bool ProbeReadablePages4kGuarded(UINT64 cpuStart, UINT64 bytes) noexcept
+{
+    if (cpuStart < 0x10000ull || bytes == 0ull || bytes > UINTPTR_MAX - cpuStart) {
+        return false;
+    }
+    const UINT64 firstPage = cpuStart & ~0xFFFull;
+    const UINT64 lastPage = (cpuStart + bytes - 1ull) & ~0xFFFull;
+    __try {
+        for (UINT64 page = firstPage; ; page += 0x1000ull) {
+            const volatile unsigned char sink =
+                *reinterpret_cast<const volatile unsigned char*>(static_cast<UINT_PTR>(page));
+            (void)sink;
             if (page >= lastPage) {
                 break;
             }
@@ -447,6 +490,237 @@ ReadbackXmemExtraApi ResolveReadbackXmemExtraApi() noexcept
     return {wr, cm, qr, qse, isu};
 }
 
+// 64 KiB page-granular identity cache for direct-mapped XMem physical readback pages
+// (64 shards x 64 sets x 4 ways = 16,384 pages = 1 GiB VA coverage).
+// Sharding by 4 MiB chunk maps all 64 pages of a 4 MiB chunk into one shard with
+// zero set conflicts, and validation uses lock-free XMemCompatIsSectionRangeUnchanged
+// + zero-syscall SEH readability probes (~15 ns vs ~604 us XMem lock round-trips).
+class ReadbackPageIdentityCache final {
+public:
+    static constexpr size_t kShardCount = 64u;
+    static constexpr size_t kSetsPerShard = 64u;
+    static constexpr size_t kWaysPerSet = 4u;
+    static constexpr size_t kMaxRunPages = 64u;
+
+    static ReadbackPageIdentityCache& Instance() noexcept
+    {
+        static ReadbackPageIdentityCache s_inst;
+        return s_inst;
+    }
+
+    static bool SameSectionEpoch(
+        const ReadbackSectionRangeEpoch& a,
+        const ReadbackSectionRangeEpoch& b) noexcept
+    {
+        return a.sectionSlotId == b.sectionSlotId &&
+               a.firstChunk == b.firstChunk &&
+               a.chunkCount == b.chunkCount &&
+               a.expectedEpochSum == b.expectedEpochSum;
+    }
+
+    bool TryLookupRun(
+        UINT64 firstPage,
+        size_t pageCount,
+        IsSectionRangeUnchangedFn isUnchangedFn,
+        UINT64* outPfns,
+        ReadbackSectionRangeEpoch& outSharedSecEp,
+        bool& outHasSharedSecEp) noexcept
+    {
+        outSharedSecEp = {};
+        outHasSharedSecEp = false;
+        if (!isUnchangedFn || !outPfns || pageCount == 0u || pageCount > kMaxRunPages ||
+            (firstPage & 0xFFFFull) != 0ull) {
+            return false;
+        }
+        ReadbackSectionRangeEpoch localEpochs[kMaxRunPages]{};
+        for (size_t i = 0u; i < pageCount; ) {
+            const UINT64 curPage = firstPage + (static_cast<UINT64>(i) << 16u);
+            const size_t shardIdx = ShardIndex(curPage);
+            auto& shard = shards_[shardIdx];
+            ::AcquireSRWLockShared(&shard.lock);
+            bool hit = true;
+            while (i < pageCount) {
+                const UINT64 pg = firstPage + (static_cast<UINT64>(i) << 16u);
+                if (ShardIndex(pg) != shardIdx) {
+                    break;
+                }
+                const auto& set = shard.sets[SetIndex(pg)];
+                bool foundWay = false;
+                for (size_t w = 0u; w < kWaysPerSet; ++w) {
+                    const auto& e = set.ways[w];
+                    if (e.valid && e.page64k == pg && e.physicalPfn != 0ull &&
+                        e.sectionEpoch.sectionSlotId != 0u) {
+                        outPfns[i] = e.physicalPfn;
+                        localEpochs[i] = e.sectionEpoch;
+                        foundWay = true;
+                        break;
+                    }
+                }
+                if (!foundWay) {
+                    hit = false;
+                    break;
+                }
+                ++i;
+            }
+            ::ReleaseSRWLockShared(&shard.lock);
+            if (!hit) {
+                return false;
+            }
+        }
+
+        // Validate every distinct section-chunk epoch lock-free outside shard locks.
+        ReadbackSectionRangeEpoch checkedEpochs[kMaxRunPages]{};
+        size_t checkedCount = 0u;
+        bool allSameSingleChunk = (localEpochs[0].chunkCount == 1u);
+        for (size_t i = 0u; i < pageCount; ++i) {
+            const auto& ep = localEpochs[i];
+            if (i > 0u && !SameSectionEpoch(ep, localEpochs[0])) {
+                allSameSingleChunk = false;
+            }
+            bool alreadyChecked = false;
+            for (size_t c = 0u; c < checkedCount; ++c) {
+                if (SameSectionEpoch(ep, checkedEpochs[c])) {
+                    alreadyChecked = true;
+                    break;
+                }
+            }
+            if (alreadyChecked) {
+                continue;
+            }
+            if (isUnchangedFn(&ep) == FALSE) {
+                // Only evict on a genuine section-epoch change, not during a
+                // transient mapping-batch freeze where stable mappingGen fails.
+                UINT64 checkGen = 0ull;
+                if (mapped_identity::TryGetStableMappingGeneration(checkGen) &&
+                    isUnchangedFn(&ep) == FALSE) {
+                    InvalidateIfMatchingEpoch(firstPage + (static_cast<UINT64>(i) << 16u), ep);
+                }
+                return false;
+            }
+            checkedEpochs[checkedCount++] = ep;
+        }
+        if (allSameSingleChunk) {
+            outSharedSecEp = localEpochs[0];
+            outHasSharedSecEp = true;
+        }
+        return true;
+    }
+
+    void InsertRun(
+        UINT64 firstPage,
+        size_t pageCount,
+        const UINT64* pfns,
+        const ReadbackSectionRangeEpoch* epochs) noexcept
+    {
+        if (!pfns || !epochs || pageCount == 0u || pageCount > kMaxRunPages ||
+            (firstPage & 0xFFFFull) != 0ull) {
+            return;
+        }
+        for (size_t i = 0u; i < pageCount; ) {
+            const UINT64 curPage = firstPage + (static_cast<UINT64>(i) << 16u);
+            const size_t shardIdx = ShardIndex(curPage);
+            auto& shard = shards_[shardIdx];
+            ::AcquireSRWLockExclusive(&shard.lock);
+            while (i < pageCount) {
+                const UINT64 pg = firstPage + (static_cast<UINT64>(i) << 16u);
+                if (ShardIndex(pg) != shardIdx) {
+                    break;
+                }
+                if (pfns[i] != 0ull && epochs[i].sectionSlotId != 0u && epochs[i].chunkCount == 1u) {
+                    auto& set = shard.sets[SetIndex(pg)];
+                    size_t targetWay = kWaysPerSet;
+                    for (size_t w = 0u; w < kWaysPerSet; ++w) {
+                        if (set.ways[w].valid && set.ways[w].page64k == pg) {
+                            targetWay = w;
+                            break;
+                        }
+                        if (!set.ways[w].valid && targetWay == kWaysPerSet) {
+                            targetWay = w;
+                        }
+                    }
+                    if (targetWay == kWaysPerSet) {
+                        targetWay = set.nextVictim++ & (kWaysPerSet - 1u);
+                    }
+                    set.ways[targetWay] = Entry{pg, pfns[i], epochs[i], true};
+                }
+                ++i;
+            }
+            ::ReleaseSRWLockExclusive(&shard.lock);
+        }
+    }
+
+    void InvalidateRange(UINT64 firstPage, size_t pageCount) noexcept
+    {
+        if (pageCount == 0u || pageCount > kMaxRunPages || (firstPage & 0xFFFFull) != 0ull) {
+            return;
+        }
+        for (size_t i = 0u; i < pageCount; ) {
+            const UINT64 curPage = firstPage + (static_cast<UINT64>(i) << 16u);
+            const size_t shardIdx = ShardIndex(curPage);
+            auto& shard = shards_[shardIdx];
+            ::AcquireSRWLockExclusive(&shard.lock);
+            while (i < pageCount) {
+                const UINT64 pg = firstPage + (static_cast<UINT64>(i) << 16u);
+                if (ShardIndex(pg) != shardIdx) {
+                    break;
+                }
+                auto& set = shard.sets[SetIndex(pg)];
+                for (size_t w = 0u; w < kWaysPerSet; ++w) {
+                    if (set.ways[w].valid && set.ways[w].page64k == pg) {
+                        set.ways[w].valid = false;
+                        break;
+                    }
+                }
+                ++i;
+            }
+            ::ReleaseSRWLockExclusive(&shard.lock);
+        }
+    }
+
+private:
+    struct Entry {
+        UINT64 page64k = 0ull;
+        UINT64 physicalPfn = 0ull;
+        ReadbackSectionRangeEpoch sectionEpoch{};
+        bool valid = false;
+    };
+    struct Set {
+        Entry ways[kWaysPerSet]{};
+        uint8_t nextVictim = 0u;
+    };
+    struct Shard {
+        SRWLOCK lock = SRWLOCK_INIT;
+        Set sets[kSetsPerShard]{};
+    };
+
+    static size_t ShardIndex(UINT64 page64k) noexcept
+    {
+        return static_cast<size_t>((page64k >> 22u) & (kShardCount - 1u));
+    }
+
+    static size_t SetIndex(UINT64 page64k) noexcept
+    {
+        return static_cast<size_t>((page64k >> 16u) & (kSetsPerShard - 1u));
+    }
+
+    void InvalidateIfMatchingEpoch(UINT64 page64k, const ReadbackSectionRangeEpoch& staleEp) noexcept
+    {
+        auto& shard = shards_[ShardIndex(page64k)];
+        ::AcquireSRWLockExclusive(&shard.lock);
+        auto& set = shard.sets[SetIndex(page64k)];
+        for (size_t w = 0u; w < kWaysPerSet; ++w) {
+            if (set.ways[w].valid && set.ways[w].page64k == page64k &&
+                SameSectionEpoch(set.ways[w].sectionEpoch, staleEp)) {
+                set.ways[w].valid = false;
+                break;
+            }
+        }
+        ::ReleaseSRWLockExclusive(&shard.lock);
+    }
+
+    std::array<Shard, kShardCount> shards_{};
+};
+
 bool CapturePhysicalIdentityWithApi(
     const mapped_identity::Api& api,
     UINT64 raw,
@@ -482,7 +756,7 @@ bool VerifyReadbackSubSpanStillMappedWritable(
     }
     const UINT64 curMapGen = api.mappingGen ? static_cast<UINT64>(api.mappingGen()) : 0ull;
     const bool xmemGenUnchanged = (capturedMappingGen != 0ull && curMapGen == capturedMappingGen);
-    CachedCpuAccessRegion accessCache{};
+    (void)capturedAllPrivateMem;
 
     const auto checkCpuWritable = [&](UINT64 expectedVa, UINT64 chunk, UINT64 physicalPfn) noexcept -> bool {
         if (!requireWritable) {
@@ -490,15 +764,14 @@ bool VerifyReadbackSubSpanStillMappedWritable(
         }
         // XMem physical pages (physicalPfn != 0) are atomically identity-verified and
         // SEH-guarded inside XMemCompatWriteMappedChecked[Runs] (and RO-guard was just
-        // disarmed above). MEM_PRIVATE targets use a zero-syscall hardware PTE write probe
+        // disarmed above). Non-physical targets (physicalPfn == 0, MEM_PRIVATE or
+        // conventional MEM_MAPPED) use a zero-syscall hardware PTE write probe
         // (_InterlockedOr8(..., 0) per 4 KiB page) to eliminate ::VirtualQuery stalls.
         if (physicalPfn != 0ull && api.write != nullptr) {
             return true;
         }
         const UINT64 vqStart = (profEnabled && outVqTicks) ? ReadbackQpcNow() : 0ull;
-        const bool ok = (physicalPfn == 0ull && capturedAllPrivateMem)
-            ? ProbeWritablePages4kGuarded(expectedVa, chunk)
-            : VerifyCpuRangeAccessCached(expectedVa, chunk, /*requireWritable=*/true, accessCache);
+        const bool ok = ProbeWritablePages4kGuarded(expectedVa, chunk);
         if (profEnabled && outVqTicks) {
             *outVqTicks += (ReadbackQpcNow() - vqStart);
         }
@@ -745,7 +1018,110 @@ PlacedBufferReadbackProfTicks SnapshotPlacedBufferReadbackProfTicks() noexcept
     out.verifyIdentityTicks = s.profVerifyIdentityTicks.load(std::memory_order_relaxed);
     out.verifyVqTicks = s.profVerifyVqTicks.load(std::memory_order_relaxed);
     out.writeTicks = s.profWriteTicks.load(std::memory_order_relaxed);
+    out.capRevalOk = s.profCapRevalOk.load(std::memory_order_relaxed);
+    out.capRevalFail = s.profCapRevalFail.load(std::memory_order_relaxed);
+    out.capFp0Hits = s.profCapFp0Hits.load(std::memory_order_relaxed);
+    out.capFp0ProbeFails = s.profCapFp0ProbeFails.load(std::memory_order_relaxed);
+    out.capFp1Ok = s.profCapFp1Ok.load(std::memory_order_relaxed);
+    out.capFp1Priv = s.profCapFp1Priv.load(std::memory_order_relaxed);
+    out.capFp1Alias = s.profCapFp1Alias.load(std::memory_order_relaxed);
+    out.capSlowOk = s.profCapSlowOk.load(std::memory_order_relaxed);
+    out.capFp1IdTicks = s.profCapFp1IdTicks.load(std::memory_order_relaxed);
+    out.capFp1VqTicks = s.profCapFp1VqTicks.load(std::memory_order_relaxed);
+    out.capFp1SecEpTicks = s.profCapFp1SecEpTicks.load(std::memory_order_relaxed);
+    out.capSlowTicks = s.profCapSlowTicks.load(std::memory_order_relaxed);
     return out;
+}
+
+bool PlacedBufferReadback::RevalidateTemplateForCurrentGeneration(UINT64 expectedMappingGen) noexcept
+{
+    const bool profEnabled = IsReadbackProfEnabled();
+    if ((!hasCapturedSectionEpoch_ && !capturedAllPrivateMem_) ||
+        !resolvedCpuPages_ || resolvedCpuPages_->empty() ||
+        expectedMappingGen == 0ull || selectivePhysicalLayout_) {
+        if (profEnabled) {
+            GlobalReadbackTelemetry().profCapRevalFail.fetch_add(1ull, std::memory_order_relaxed);
+        }
+        return false;
+    }
+    const auto backing = static_cast<UINT64>(reinterpret_cast<UINT_PTR>(titleBacking));
+    const UINT64 span = DestinationSpan();
+    if (!backing || !span || destinationOffset > UINTPTR_MAX - backing ||
+        span > UINTPTR_MAX - backing - destinationOffset) {
+        if (profEnabled) {
+            GlobalReadbackTelemetry().profCapRevalFail.fetch_add(1ull, std::memory_order_relaxed);
+        }
+        return false;
+    }
+    const UINT64 startVa = backing + destinationOffset;
+    const auto extraApi = ResolveReadbackXmemExtraApi();
+    if (hasCapturedSectionEpoch_) {
+        if (!extraApi.isSectionRangeUnchanged ||
+            extraApi.isSectionRangeUnchanged(&capturedSectionEpoch_) == FALSE) {
+            if (profEnabled) {
+                GlobalReadbackTelemetry().profCapRevalFail.fetch_add(1ull, std::memory_order_relaxed);
+            }
+            return false;
+        }
+    } else {
+        // Non-pool MEM_PRIVATE template: confirm lock-free that the range is still
+        // direct-mapped outside XMem physical pools before reusing resolvedCpuPages_.
+        constexpr UINT32 kMaxRevalPages = 64u;
+        if (!extraApi.queryIdentityRange ||
+            resolvedCpuPages_->size() > kMaxRevalPages ||
+            span > (std::numeric_limits<SIZE_T>::max)()) {
+            if (profEnabled) {
+                GlobalReadbackTelemetry().profCapRevalFail.fetch_add(1ull, std::memory_order_relaxed);
+            }
+            return false;
+        }
+        XMemCompatPageIdentityEntryAbi batchEntries[kMaxRevalPages]{};
+        UINT32 gotPages = 0u;
+        UINT64 batchGen = 0ull;
+        if (!extraApi.queryIdentityRange(
+                startVa, static_cast<SIZE_T>(span),
+                batchEntries, kMaxRevalPages, &gotPages, &batchGen) ||
+            gotPages != static_cast<UINT32>(resolvedCpuPages_->size())) {
+            if (profEnabled) {
+                GlobalReadbackTelemetry().profCapRevalFail.fetch_add(1ull, std::memory_order_relaxed);
+            }
+            return false;
+        }
+        UINT64 cur = startVa;
+        UINT64 rem = span;
+        for (UINT32 i = 0u; i < gotPages; ++i) {
+            const UINT64 chunk = (std::min)(rem, 0x10000ull - (cur & 0xFFFFull));
+            if (batchEntries[i].cpuVa != cur || batchEntries[i].physicalPfn != 0ull) {
+                if (profEnabled) {
+                    GlobalReadbackTelemetry().profCapRevalFail.fetch_add(1ull, std::memory_order_relaxed);
+                }
+                return false;
+            }
+            cur += chunk;
+            rem -= chunk;
+        }
+    }
+    if (!ProbeReadablePages4kGuarded(startVa, span)) {
+        if (profEnabled) {
+            GlobalReadbackTelemetry().profCapRevalFail.fetch_add(1ull, std::memory_order_relaxed);
+        }
+        return false;
+    }
+    UINT64 postGen = 0ull;
+    if (!mapped_identity::TryGetStableMappingGeneration(postGen) || postGen != expectedMappingGen) {
+        if (profEnabled) {
+            GlobalReadbackTelemetry().profCapRevalFail.fetch_add(1ull, std::memory_order_relaxed);
+        }
+        return false;
+    }
+    capturedMappingGen_ = expectedMappingGen;
+    if (hasCapturedSectionEpoch_) {
+        capturedSectionEpoch_.mappingGen = expectedMappingGen;
+    }
+    if (profEnabled) {
+        GlobalReadbackTelemetry().profCapRevalOk.fetch_add(1ull, std::memory_order_relaxed);
+    }
+    return true;
 }
 
 bool PlacedBufferReadback::CaptureMappingGeneration() noexcept
@@ -768,22 +1144,81 @@ try
     const size_t expectedPages = static_cast<size_t>(
         (((startVa + span - 1ull) >> 16u) - (startVa >> 16u)) + 1ull);
     const auto extraApi = ResolveReadbackXmemExtraApi();
+    const bool profEnabled = IsReadbackProfEnabled();
     CachedCpuAccessRegion accessCache{};
 
-    // Fast path: capture all 64 KiB page identities + atomic mappingGen in ONE
+    // Fast path 0: lock-free 64 KiB page-identity cache for direct-mapped XMem physical pages.
+    // Validates section epochs via pure atomic loads + zero-syscall SEH readability probe,
+    // eliminating XMem mappingLock/physicalLock + VirtualQuery on transient sub-page slices.
+    constexpr UINT32 kMaxBatchCapturePages = 64u;
+    const UINT64 alignedStart = startVa & ~0xFFFFull;
+    const UINT64 alignedSpan = static_cast<UINT64>(expectedPages) << 16u;
+    if (extraApi.isSectionRangeUnchanged && api.write &&
+        expectedPages > 0u && expectedPages <= kMaxBatchCapturePages) {
+        UINT64 preGen = 0ull;
+        if (mapped_identity::TryGetStableMappingGeneration(preGen) && preGen != 0ull) {
+            UINT64 cachedPfns[kMaxBatchCapturePages]{};
+            ReadbackSectionRangeEpoch sharedSecEp{};
+            bool hasSharedSecEp = false;
+            if (ReadbackPageIdentityCache::Instance().TryLookupRun(
+                    alignedStart, expectedPages, extraApi.isSectionRangeUnchanged,
+                    cachedPfns, sharedSecEp, hasSharedSecEp)) {
+                if (ProbeReadablePages4kGuarded(startVa, span)) {
+                    UINT64 postGen = 0ull;
+                    if (mapped_identity::TryGetStableMappingGeneration(postGen) && postGen == preGen) {
+                        auto pages = std::make_shared<std::vector<ReadbackPageSnapshot>>();
+                        pages->reserve(expectedPages);
+                        UINT64 cur = startVa;
+                        UINT64 rem = span;
+                        for (size_t i = 0u; i < expectedPages; ++i) {
+                            const UINT64 chunk = (std::min)(rem, 0x10000ull - (cur & 0xFFFFull));
+                            const UINT64 subPageDelta = (cur & 0xFFFFull) >> 12u;
+                            pages->push_back({cur, cachedPfns[i] + subPageDelta});
+                            cur += chunk;
+                            rem -= chunk;
+                        }
+                        resolvedCpuPages_ = std::move(pages);
+                        capturedMappingGen_ = postGen;
+                        capturedAllPrivateMem_ = false;
+                        if (hasSharedSecEp) {
+                            sharedSecEp.mappingGen = postGen;
+                            capturedSectionEpoch_ = sharedSecEp;
+                            hasCapturedSectionEpoch_ = true;
+                        }
+                        if (profEnabled) {
+                            GlobalReadbackTelemetry().profCapFp0Hits.fetch_add(1ull, std::memory_order_relaxed);
+                        }
+                        return true;
+                    }
+                } else {
+                    if (profEnabled) {
+                        GlobalReadbackTelemetry().profCapFp0ProbeFails.fetch_add(1ull, std::memory_order_relaxed);
+                    }
+                    ReadbackPageIdentityCache::Instance().InvalidateRange(alignedStart, expectedPages);
+                }
+            }
+        }
+    }
+
+    // Fast path 1: capture all 64 KiB page identities + atomic mappingGen in ONE
     // XMemCompatQueryMappedIdentityRange call (0 locks for non-pool MEM_PRIVATE buffers,
     // 1 mappingLock + 1 lazy physicalLock for physical pool buffers, and no post-gen loop).
-    constexpr UINT32 kMaxBatchCapturePages = 64u;
     if (extraApi.queryIdentityRange && api.write &&
         expectedPages > 0u && expectedPages <= kMaxBatchCapturePages &&
         span <= (std::numeric_limits<SIZE_T>::max)()) {
         XMemCompatPageIdentityEntryAbi batchEntries[kMaxBatchCapturePages]{};
         UINT32 gotPages = 0u;
         UINT64 batchGen = 0ull;
-        if (extraApi.queryIdentityRange(
-                startVa, static_cast<SIZE_T>(span),
-                batchEntries, kMaxBatchCapturePages, &gotPages, &batchGen) &&
-            gotPages == static_cast<UINT32>(expectedPages)) {
+        const UINT64 idStart = profEnabled ? ReadbackQpcNow() : 0ull;
+        const BOOL idOk = extraApi.queryIdentityRange(
+            startVa, static_cast<SIZE_T>(span),
+            batchEntries, kMaxBatchCapturePages, &gotPages, &batchGen);
+        if (profEnabled) {
+            GlobalReadbackTelemetry().profCapFp1IdTicks.fetch_add(
+                ReadbackQpcNow() - idStart, std::memory_order_relaxed);
+        }
+        if (idOk && gotPages == static_cast<UINT32>(expectedPages)) {
+            const UINT64 vqStart = profEnabled ? ReadbackQpcNow() : 0ull;
             bool allReadable = true;
             bool allPrivateNoGuard = true;
             UINT64 cur = startVa;
@@ -796,14 +1231,33 @@ try
                     break;
                 }
                 bool segPrivate = true;
-                bool readable = VerifyCpuRangeAccessCached(
-                    resolved, chunk, /*requireWritable=*/false, accessCache, &segPrivate);
-                if (!readable && extraApi.commitMappedRange &&
-                    extraApi.commitMappedRange(resolved, static_cast<SIZE_T>(chunk)) != FALSE) {
-                    accessCache = {};
-                    segPrivate = true;
-                    readable = VerifyCpuRangeAccessCached(
-                        resolved, chunk, /*requireWritable=*/false, accessCache, &segPrivate);
+                bool readable = false;
+                if (batchEntries[i].physicalPfn != 0ull) {
+                    // XMemCompatQueryMappedIdentityRange already verified active mapping,
+                    // committed section pages, and live PFN; use zero-syscall PTE read
+                    // probe first to eliminate ::VirtualQuery AddressCreationLock stalls.
+                    segPrivate = false;
+                    readable = ProbeReadablePages4kGuarded(resolved, chunk);
+                    if (!readable && extraApi.commitMappedRange &&
+                        extraApi.commitMappedRange(resolved, static_cast<SIZE_T>(chunk)) != FALSE) {
+                        accessCache = {};
+                        readable = VerifyCpuRangeAccessCached(
+                            resolved, chunk, /*requireWritable=*/false, accessCache, &segPrivate);
+                    }
+                } else {
+                    // XMemCompatQueryMappedIdentityRange already proved this range is not
+                    // in any XMem physical pool; use zero-syscall SEH 4 KiB read probe
+                    // first (falling back to commit + ::VirtualQuery only on SEH fault)
+                    // to eliminate EPROCESS::AddressCreationLock storms on MEM_PRIVATE UAVs.
+                    segPrivate = (resolved == cur);
+                    readable = ProbeReadablePages4kGuarded(resolved, chunk);
+                    if (!readable && extraApi.commitMappedRange &&
+                        extraApi.commitMappedRange(resolved, static_cast<SIZE_T>(chunk)) != FALSE) {
+                        accessCache = {};
+                        segPrivate = true;
+                        readable = VerifyCpuRangeAccessCached(
+                            resolved, chunk, /*requireWritable=*/false, accessCache, &segPrivate);
+                    }
                 }
                 if (!readable) {
                     allReadable = false;
@@ -815,16 +1269,24 @@ try
                 cur += chunk;
                 remaining -= chunk;
             }
+            if (profEnabled) {
+                GlobalReadbackTelemetry().profCapFp1VqTicks.fetch_add(
+                    ReadbackQpcNow() - vqStart, std::memory_order_relaxed);
+            }
             if (allReadable) {
                 auto pages = std::make_shared<std::vector<ReadbackPageSnapshot>>();
                 pages->reserve(expectedPages);
-                bool allDirectPhysical = (gotPages > 1u);
+                bool allDirectPhysicalAnyCount = (gotPages > 0u);
+                bool anyPhysicalPfn = false;
                 UINT64 checkRaw = startVa;
                 UINT64 checkRem = span;
                 for (UINT32 i = 0u; i < gotPages; ++i) {
                     const UINT64 chunk = (std::min)(checkRem, 0x10000ull - (checkRaw & 0xffffull));
+                    if (batchEntries[i].physicalPfn != 0ull) {
+                        anyPhysicalPfn = true;
+                    }
                     if (batchEntries[i].physicalPfn == 0ull || batchEntries[i].cpuVa != checkRaw) {
-                        allDirectPhysical = false;
+                        allDirectPhysicalAnyCount = false;
                     }
                     pages->push_back({batchEntries[i].cpuVa, batchEntries[i].physicalPfn});
                     checkRaw += chunk;
@@ -833,12 +1295,67 @@ try
                 resolvedCpuPages_ = std::move(pages);
                 capturedMappingGen_ = batchGen;
                 capturedAllPrivateMem_ = allPrivateNoGuard;
-                if (allDirectPhysical && extraApi.querySectionEpoch) {
-                    ReadbackSectionRangeEpoch secEp{};
-                    if (extraApi.querySectionEpoch(startVa, static_cast<SIZE_T>(span), &secEp) != FALSE &&
-                        secEp.mappingGen == batchGen) {
-                        capturedSectionEpoch_ = secEp;
+                ReadbackSectionRangeEpoch rangeSecEp{};
+                bool haveRangeSecEp = false;
+                const UINT64 secStart = profEnabled ? ReadbackQpcNow() : 0ull;
+                if (allDirectPhysicalAnyCount && extraApi.querySectionEpoch &&
+                    span <= (std::numeric_limits<SIZE_T>::max)()) {
+                    if (extraApi.querySectionEpoch(startVa, static_cast<SIZE_T>(span), &rangeSecEp) != FALSE &&
+                        rangeSecEp.mappingGen == batchGen) {
+                        haveRangeSecEp = true;
+                        capturedSectionEpoch_ = rangeSecEp;
                         hasCapturedSectionEpoch_ = true;
+                    }
+                }
+                // Populate ReadbackPageIdentityCache directly from verified batchEntries:
+                // XMem physical pages are always >= 64 KiB aligned with contiguous 4 KiB PFNs,
+                // so basePfn = pfn - ((checkRaw & 0xFFFF) >> 12) avoids a failing second full-64K
+                // queryIdentityRange/VirtualQuery on partially-committed demand-commit sections.
+                // Subsequent lookups still run ProbeReadablePages4kGuarded on the exact sub-span.
+                if (allDirectPhysicalAnyCount && extraApi.querySectionEpoch && extraApi.isSectionRangeUnchanged &&
+                    alignedSpan <= (std::numeric_limits<SIZE_T>::max)() &&
+                    alignedSpan <= UINTPTR_MAX - alignedStart) {
+                    const bool useBulkEp = haveRangeSecEp && rangeSecEp.chunkCount == 1u;
+                    UINT64 insertPfns[kMaxBatchCapturePages]{};
+                    ReadbackSectionRangeEpoch insertEpochs[kMaxBatchCapturePages]{};
+                    bool anyInsert = false;
+                    UINT64 insRaw = startVa;
+                    UINT64 insRem = span;
+                    for (size_t i = 0u; i < expectedPages; ++i) {
+                        const UINT64 chunk = (std::min)(insRem, 0x10000ull - (insRaw & 0xffffull));
+                        const UINT64 subDelta = (insRaw & 0xffffull) >> 12u;
+                        const UINT64 pg = alignedStart + (static_cast<UINT64>(i) << 16u);
+                        if (batchEntries[i].physicalPfn > subDelta) {
+                            ReadbackSectionRangeEpoch pgEp{};
+                            if (useBulkEp) {
+                                pgEp = rangeSecEp;
+                                insertPfns[i] = batchEntries[i].physicalPfn - subDelta;
+                                insertEpochs[i] = pgEp;
+                                anyInsert = true;
+                            } else if (extraApi.querySectionEpoch(pg, 0x10000u, &pgEp) != FALSE &&
+                                       pgEp.mappingGen == batchGen && pgEp.chunkCount == 1u) {
+                                insertPfns[i] = batchEntries[i].physicalPfn - subDelta;
+                                insertEpochs[i] = pgEp;
+                                anyInsert = true;
+                            }
+                        }
+                        insRaw += chunk;
+                        insRem -= chunk;
+                    }
+                    if (anyInsert) {
+                        ReadbackPageIdentityCache::Instance().InsertRun(
+                            alignedStart, expectedPages, insertPfns, insertEpochs);
+                    }
+                }
+                if (profEnabled) {
+                    auto& stats = GlobalReadbackTelemetry();
+                    stats.profCapFp1SecEpTicks.fetch_add(
+                        ReadbackQpcNow() - secStart, std::memory_order_relaxed);
+                    stats.profCapFp1Ok.fetch_add(1ull, std::memory_order_relaxed);
+                    if (!anyPhysicalPfn) {
+                        stats.profCapFp1Priv.fetch_add(1ull, std::memory_order_relaxed);
+                    } else if (!allDirectPhysicalAnyCount) {
+                        stats.profCapFp1Alias.fetch_add(1ull, std::memory_order_relaxed);
                     }
                 }
                 return true;
@@ -847,6 +1364,7 @@ try
         }
     }
 
+    const UINT64 slowStart = profEnabled ? ReadbackQpcNow() : 0ull;
     const UINT64 mappingGeneration = api.mappingGen ? static_cast<UINT64>(api.mappingGen()) : 0ull;
     auto pages = std::make_shared<std::vector<ReadbackPageSnapshot>>();
     pages->reserve(expectedPages);
@@ -902,27 +1420,71 @@ try
     resolvedCpuPages_ = std::move(pages);
     capturedMappingGen_ = postGen;
     capturedAllPrivateMem_ = allPrivateNoGuard;
-    if (expectedPages > 1u && extraApi.querySectionEpoch && span <= (std::numeric_limits<SIZE_T>::max)()) {
-        bool allDirectPhysical = true;
+    if (extraApi.querySectionEpoch && span <= (std::numeric_limits<SIZE_T>::max)()) {
+        bool allDirectPhysicalAnyCount = !resolvedCpuPages_->empty();
         UINT64 checkRaw = startVa;
         UINT64 checkRem = span;
         for (const auto& saved : *resolvedCpuPages_) {
             const UINT64 chunk = (std::min)(checkRem, 0x10000ull - (checkRaw & 0xffffull));
             if (saved.physicalPfn == 0ull || saved.cpuVa != checkRaw) {
-                allDirectPhysical = false;
+                allDirectPhysicalAnyCount = false;
                 break;
             }
             checkRaw += chunk;
             checkRem -= chunk;
         }
-        if (allDirectPhysical) {
+        if (allDirectPhysicalAnyCount) {
             ReadbackSectionRangeEpoch secEp{};
-            if (extraApi.querySectionEpoch(startVa, static_cast<SIZE_T>(span), &secEp) != FALSE &&
-                secEp.mappingGen == postGen) {
+            const bool haveSecEp =
+                (extraApi.querySectionEpoch(startVa, static_cast<SIZE_T>(span), &secEp) != FALSE &&
+                 secEp.mappingGen == postGen);
+            if (haveSecEp) {
                 capturedSectionEpoch_ = secEp;
                 hasCapturedSectionEpoch_ = true;
             }
+            if (expectedPages > 0u && expectedPages <= kMaxBatchCapturePages &&
+                extraApi.isSectionRangeUnchanged &&
+                alignedSpan <= (std::numeric_limits<SIZE_T>::max)() &&
+                alignedSpan <= UINTPTR_MAX - alignedStart) {
+                const bool useBulkEp = haveSecEp && secEp.chunkCount == 1u;
+                UINT64 insertPfns[kMaxBatchCapturePages]{};
+                ReadbackSectionRangeEpoch insertEpochs[kMaxBatchCapturePages]{};
+                bool anyInsert = false;
+                UINT64 insRaw = startVa;
+                UINT64 insRem = span;
+                for (size_t i = 0u; i < expectedPages; ++i) {
+                    const UINT64 chunk = (std::min)(insRem, 0x10000ull - (insRaw & 0xffffull));
+                    const UINT64 subDelta = (insRaw & 0xffffull) >> 12u;
+                    const UINT64 pg = alignedStart + (static_cast<UINT64>(i) << 16u);
+                    const auto& saved = (*resolvedCpuPages_)[i];
+                    if (saved.physicalPfn > subDelta) {
+                        ReadbackSectionRangeEpoch pgEp{};
+                        if (useBulkEp) {
+                            pgEp = secEp;
+                            insertPfns[i] = saved.physicalPfn - subDelta;
+                            insertEpochs[i] = pgEp;
+                            anyInsert = true;
+                        } else if (extraApi.querySectionEpoch(pg, 0x10000u, &pgEp) != FALSE &&
+                                   pgEp.mappingGen == postGen && pgEp.chunkCount == 1u) {
+                            insertPfns[i] = saved.physicalPfn - subDelta;
+                            insertEpochs[i] = pgEp;
+                            anyInsert = true;
+                        }
+                    }
+                    insRaw += chunk;
+                    insRem -= chunk;
+                }
+                if (anyInsert) {
+                    ReadbackPageIdentityCache::Instance().InsertRun(
+                        alignedStart, expectedPages, insertPfns, insertEpochs);
+                }
+            }
         }
+    }
+    if (profEnabled) {
+        auto& stats = GlobalReadbackTelemetry();
+        stats.profCapSlowTicks.fetch_add(ReadbackQpcNow() - slowStart, std::memory_order_relaxed);
+        stats.profCapSlowOk.fetch_add(1ull, std::memory_order_relaxed);
     }
     return true;
 }
@@ -1550,10 +2112,11 @@ HRESULT PlacedBufferReadback::Publish(
     bool physicalDestinationWritable = true;
     if (preVerifiedOk && differential && exactBytes && api.write && !capturedAllPrivateMem_) {
         // The checked XMem writes validate identity one 64 KiB page at a time.
-        // Preflight every changed run after disarming guards so a later protected
-        // page cannot leave an earlier run published. Do not inspect unchanged gaps.
+        // Preflight every changed run after disarming guards using zero-syscall
+        // hardware PTE write probes (_InterlockedOr8(..., 0) per 4 KiB page) so a
+        // later PAGE_READONLY/unmapped page cannot leave an earlier run published,
+        // without ::VirtualQuery AddressCreationLock stalls on the submit thread.
         const UINT64 accessStart = profEnabled ? ReadbackQpcNow() : 0ull;
-        CachedCpuAccessRegion accessCache{};
         for (const auto& run : tlDiffRuns) {
             UINT64 raw = destRawStart + run.startByte;
             UINT64 remaining = run.runBytes;
@@ -1562,8 +2125,8 @@ HRESULT PlacedBufferReadback::Publish(
                 const UINT64 pageIdx = (raw >> 16u) - (destRawStart >> 16u);
                 const UINT64 pageStart = (std::max)(destRawStart, raw & ~0xffffull);
                 const auto& expected = (*resolvedCpuPages_)[static_cast<size_t>(pageIdx)];
-                if (expected.physicalPfn && !VerifyCpuRangeAccessCached(expected.cpuVa + (raw - pageStart), chunk,
-                        /*requireWritable=*/true, accessCache)) {
+                if (expected.physicalPfn &&
+                    !ProbeWritablePages4kGuarded(expected.cpuVa + (raw - pageStart), chunk)) {
                     physicalDestinationWritable = false;
                     break;
                 }
@@ -1803,6 +2366,720 @@ HRESULT PlacedBufferReadback::Publish(
     }
     GlobalReadbackTelemetry().failed.fetch_add(1ull, std::memory_order_relaxed);
     return HRESULT_FROM_WIN32(ERROR_NOACCESS);
+}
+
+namespace {
+
+DXGI_FORMAT ResolveConcreteMappedTextureCopyFormat(DXGI_FORMAT fmt) noexcept
+{
+    switch (fmt) {
+    case DXGI_FORMAT_UNKNOWN:
+    case DXGI_FORMAT_R32G8X24_TYPELESS:
+    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+    case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+    case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
+    case DXGI_FORMAT_D32_FLOAT:
+    case DXGI_FORMAT_R24G8_TYPELESS:
+    case DXGI_FORMAT_D24_UNORM_S8_UINT:
+    case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+    case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+    case DXGI_FORMAT_D16_UNORM:
+    case DXGI_FORMAT_NV12:
+    case DXGI_FORMAT_P010:
+    case DXGI_FORMAT_P016:
+    case DXGI_FORMAT_420_OPAQUE:
+    case DXGI_FORMAT_YUY2:
+    case DXGI_FORMAT_Y210:
+    case DXGI_FORMAT_Y216:
+    case DXGI_FORMAT_NV11:
+    case DXGI_FORMAT_AI44:
+    case DXGI_FORMAT_IA44:
+    case DXGI_FORMAT_P8:
+    case DXGI_FORMAT_A8P8:
+    case DXGI_FORMAT_P208:
+    case DXGI_FORMAT_V208:
+    case DXGI_FORMAT_V408:
+        return DXGI_FORMAT_UNKNOWN;
+    case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+        return DXGI_FORMAT_R32G32B32A32_UINT;
+    case DXGI_FORMAT_R32G32B32_TYPELESS:
+        return DXGI_FORMAT_R32G32B32_UINT;
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+        return DXGI_FORMAT_R16G16B16A16_UINT;
+    case DXGI_FORMAT_R32G32_TYPELESS:
+        return DXGI_FORMAT_R32G32_UINT;
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+        return DXGI_FORMAT_R10G10B10A2_UINT;
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+        return DXGI_FORMAT_R8G8B8A8_UINT;
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+        return DXGI_FORMAT_B8G8R8A8_UNORM;
+    case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+        return DXGI_FORMAT_B8G8R8X8_UNORM;
+    case DXGI_FORMAT_R16G16_TYPELESS:
+        return DXGI_FORMAT_R16G16_UINT;
+    case DXGI_FORMAT_R32_TYPELESS:
+        return DXGI_FORMAT_R32_UINT;
+    case DXGI_FORMAT_R8G8_TYPELESS:
+        return DXGI_FORMAT_R8G8_UINT;
+    case DXGI_FORMAT_R16_TYPELESS:
+        return DXGI_FORMAT_R16_UINT;
+    case DXGI_FORMAT_R8_TYPELESS:
+        return DXGI_FORMAT_R8_UINT;
+    case DXGI_FORMAT_BC1_TYPELESS:
+        return DXGI_FORMAT_BC1_UNORM;
+    case DXGI_FORMAT_BC2_TYPELESS:
+        return DXGI_FORMAT_BC2_UNORM;
+    case DXGI_FORMAT_BC3_TYPELESS:
+        return DXGI_FORMAT_BC3_UNORM;
+    case DXGI_FORMAT_BC4_TYPELESS:
+        return DXGI_FORMAT_BC4_UNORM;
+    case DXGI_FORMAT_BC5_TYPELESS:
+        return DXGI_FORMAT_BC5_UNORM;
+    case DXGI_FORMAT_BC6H_TYPELESS:
+        return DXGI_FORMAT_BC6H_UF16;
+    case DXGI_FORMAT_BC7_TYPELESS:
+        return DXGI_FORMAT_BC7_UNORM;
+    default:
+        return fmt;
+    }
+}
+
+struct MappedTexReadbackEntry {
+    ID3D12Device* deviceRaw = nullptr;
+    ID3D12Resource* nativeRaw = nullptr;
+    Microsoft::WRL::ComPtr<ID3D12Resource> readbackBuffer;
+    std::shared_ptr<ScarlettVramBudget> budget;
+    void* mappedPtr = nullptr;
+    UINT64 bufferBytes = 0ull;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+    UINT64 lastCopiedWriteEpoch = 0ull;
+    bool needsInitialCopy = true;
+    bool forgotten = false;
+
+    ~MappedTexReadbackEntry() noexcept
+    {
+        if (readbackBuffer && mappedPtr) {
+            const D3D12_RANGE emptyWritten{0u, 0u};
+            readbackBuffer->Unmap(0u, &emptyWritten);
+            mappedPtr = nullptr;
+        }
+        if (budget && bufferBytes > 0ull) {
+            budget->RecordStagingFree(bufferBytes);
+        }
+    }
+};
+
+class MappedTextureReadbackKeepAlive final : public IUnknown {
+public:
+    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> sources;
+    std::vector<std::shared_ptr<MappedTexReadbackEntry>> entries;
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) noexcept override
+    {
+        if (!ppvObject) {
+            return E_POINTER;
+        }
+        *ppvObject = nullptr;
+        if (riid == IID_IUnknown) {
+            *ppvObject = static_cast<IUnknown*>(this);
+            AddRef();
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() noexcept override
+    {
+        return refs_.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    }
+
+    ULONG STDMETHODCALLTYPE Release() noexcept override
+    {
+        const ULONG prev = refs_.fetch_sub(1u, std::memory_order_acq_rel);
+        if (prev == 1u) {
+            delete this;
+            return 0u;
+        }
+        return prev - 1u;
+    }
+
+private:
+    std::atomic<ULONG> refs_{1u};
+};
+
+void* MappedTextureReadbackAcquireCallback(
+    ID3D12Resource* nativeTexture,
+    const D3D12_RESOURCE_DESC& scarlettDesc,
+    UINT subresource,
+    const D3D12_RANGE* readRange,
+    bool hasReadRange) noexcept
+{
+    return MappedTextureReadbackHub::Instance().AcquireMappedPtr(
+        nativeTexture, scarlettDesc, subresource, readRange, hasReadRange);
+}
+
+void MappedTextureReadbackForgetCallback(ID3D12Resource* nativeTexture) noexcept
+{
+    MappedTextureReadbackHub::Instance().Forget(nativeTexture);
+}
+
+} // namespace
+
+struct MappedTextureReadbackHub::Impl {
+    static constexpr size_t kHotSlots = 32u;
+
+    mutable SRWLOCK lock = SRWLOCK_INIT;
+    std::unordered_map<const ID3D12Resource*, std::shared_ptr<MappedTexReadbackEntry>> entries;
+    std::array<std::atomic<const ID3D12Resource*>, kHotSlots> hotNative{};
+    std::atomic<UINT32> hotOverflowCount{0u};
+    UINT64 liveBytes = 0ull;
+
+    std::atomic<UINT64> enrolledTotal{0ull};
+    std::atomic<UINT64> mapHits{0ull};
+    std::atomic<UINT64> nonZeroMapReads{0ull};
+    std::atomic<UINT64> copiesRecorded{0ull};
+    std::atomic<UINT64> copiedBytes{0ull};
+    std::atomic<UINT64> skippedWriteOnly{0ull};
+    std::atomic<UINT64> skippedOffset{0ull};
+    std::atomic<UINT64> skippedSubresource{0ull};
+    std::atomic<UINT64> skippedNotTitleTarget{0ull};
+    std::atomic<UINT64> skippedTooLarge{0ull};
+    std::atomic<UINT64> skippedCap{0ull};
+    std::atomic<UINT64> skippedFormat{0ull};
+    std::atomic<UINT64> retiredCount{0ull};
+    std::array<std::atomic<UINT32>, 4u> lastTinyF32Bits{};
+};
+
+MappedTextureReadbackHub& MappedTextureReadbackHub::Instance() noexcept
+{
+    static auto* const s_inst = new MappedTextureReadbackHub();
+    return *s_inst;
+}
+
+MappedTextureReadbackHub::Impl& MappedTextureReadbackHub::State() noexcept
+{
+    static auto* const s_state = new Impl();
+    return *s_state;
+}
+
+bool MappedTextureReadbackHub::IsEnrolledFast(const ID3D12Resource* native) const noexcept
+{
+    if (!native || !HasEnrolledTextures()) {
+        return false;
+    }
+    const auto& st = State();
+    for (size_t i = 0u; i < Impl::kHotSlots; ++i) {
+        if (st.hotNative[i].load(std::memory_order_relaxed) == native) {
+            return true;
+        }
+    }
+    if (st.hotOverflowCount.load(std::memory_order_acquire) == 0u) {
+        return false;
+    }
+    AcquireSRWLockShared(&st.lock);
+    const bool found = (st.entries.find(native) != st.entries.end());
+    ReleaseSRWLockShared(&st.lock);
+    return found;
+}
+
+void MappedTextureReadbackHub::NoteCandidateWriteSlow(
+    std::vector<ID3D12Resource*>& listWrites,
+    ID3D12Resource* native) const noexcept
+{
+    if (!IsEnrolledFast(native)) {
+        return;
+    }
+    for (ID3D12Resource* existing : listWrites) {
+        if (existing == native) {
+            return;
+        }
+    }
+    try {
+        listWrites.push_back(native);
+    } catch (...) {
+    }
+}
+
+void* MappedTextureReadbackHub::AcquireMappedPtr(
+    ID3D12Resource* nativeTexture,
+    const D3D12_RESOURCE_DESC& scarlettDesc,
+    UINT subresource,
+    const D3D12_RANGE* readRange,
+    bool hasReadRange) noexcept
+{
+    if (!nativeTexture) {
+        return nullptr;
+    }
+    auto& st = State();
+    // Strictly require the title's own Scarlett resource flags to declare RT or UAV.
+    // BoxPCXS synthetically injects ALLOW_UNORDERED_ACCESS onto nativeDesc.Flags for
+    // non-BC/non-sRGB DEFAULT textures, including CPU-written textures (0x300000);
+    // checking nativeDesc.Flags would hijack CPU writes away from titleAddress_.
+    constexpr UINT kWriteTargetMask =
+        static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) |
+        static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    const bool scarlettIsWriteTarget = (static_cast<UINT>(scarlettDesc.Flags) & kWriteTargetMask) != 0u;
+    const bool scarlettIsDepthStencil =
+        (static_cast<UINT>(scarlettDesc.Flags) & static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0u;
+    if (!scarlettIsWriteTarget || scarlettIsDepthStencil) {
+        st.skippedNotTitleTarget.fetch_add(1ull, std::memory_order_relaxed);
+        return nullptr;
+    }
+    if (subresource != 0u) {
+        st.skippedSubresource.fetch_add(1ull, std::memory_order_relaxed);
+        return nullptr;
+    }
+    if (hasReadRange && readRange) {
+        if (readRange->End <= readRange->Begin) {
+            st.skippedWriteOnly.fetch_add(1ull, std::memory_order_relaxed);
+            return nullptr;
+        }
+        if (readRange->Begin != 0u) {
+            st.skippedOffset.fetch_add(1ull, std::memory_order_relaxed);
+            return nullptr;
+        }
+    }
+
+    // Fast path: already enrolled.
+    if (HasEnrolledTextures()) {
+        AcquireSRWLockShared(&st.lock);
+        const auto it = st.entries.find(nativeTexture);
+        if (it != st.entries.end() && it->second && !it->second->forgotten && it->second->mappedPtr) {
+            void* const ptr = it->second->mappedPtr;
+            const UINT64 bytes = it->second->bufferBytes;
+            const DXGI_FORMAT fmt = it->second->footprint.Footprint.Format;
+            ReleaseSRWLockShared(&st.lock);
+            st.mapHits.fetch_add(1ull, std::memory_order_relaxed);
+            const size_t probeBytes = static_cast<size_t>((std::min)(bytes, 16ull));
+            const auto* raw = static_cast<const uint8_t*>(ptr);
+            bool anyNz = false;
+            for (size_t i = 0u; i < probeBytes; ++i) {
+                if (raw[i] != 0u) {
+                    anyNz = true;
+                    break;
+                }
+            }
+            if (anyNz) {
+                st.nonZeroMapReads.fetch_add(1ull, std::memory_order_relaxed);
+            }
+            if (bytes == 256ull &&
+                (fmt == DXGI_FORMAT_R32G32B32A32_FLOAT || fmt == DXGI_FORMAT_R32G32B32A32_UINT)) {
+                UINT32 bits[4]{};
+                std::memcpy(bits, ptr, sizeof(bits));
+                for (size_t k = 0u; k < 4u; ++k) {
+                    st.lastTinyF32Bits[k].store(bits[k], std::memory_order_relaxed);
+                }
+            }
+            return ptr;
+        }
+        ReleaseSRWLockShared(&st.lock);
+    }
+
+    const D3D12_RESOURCE_DESC nativeDesc = nativeTexture->GetDesc();
+    if ((nativeDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE1D &&
+         nativeDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+         nativeDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D) ||
+        nativeDesc.SampleDesc.Count != 1u) {
+        return nullptr;
+    }
+    const bool nativeIsDepthStencil =
+        (static_cast<UINT>(nativeDesc.Flags) & static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0u;
+    if (nativeIsDepthStencil) {
+        return nullptr;
+    }
+
+    const DXGI_FORMAT copyFormat = ResolveConcreteMappedTextureCopyFormat(nativeDesc.Format);
+    if (copyFormat == DXGI_FORMAT_UNKNOWN) {
+        st.skippedFormat.fetch_add(1ull, std::memory_order_relaxed);
+        return nullptr;
+    }
+
+    Microsoft::WRL::ComPtr<ID3D12Device> device;
+    if (FAILED(nativeTexture->GetDevice(IID_PPV_ARGS(device.GetAddressOf()))) || !device) {
+        return nullptr;
+    }
+
+    D3D12_RESOURCE_DESC queryDesc = nativeDesc;
+    queryDesc.Format = copyFormat;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+    UINT numRows = 0u;
+    UINT64 totalBytes = 0ull;
+    device->GetCopyableFootprints(&queryDesc, 0u, 1u, 0ull, &fp, &numRows, nullptr, &totalBytes);
+    if (totalBytes == 0ull || totalBytes == UINT64_MAX || numRows == 0u || fp.Footprint.RowPitch == 0u) {
+        st.skippedFormat.fetch_add(1ull, std::memory_order_relaxed);
+        return nullptr;
+    }
+    const UINT64 depth = static_cast<UINT64>((std::max)(1u, fp.Footprint.Depth));
+    const UINT64 fullRowBytes =
+        static_cast<UINT64>(fp.Footprint.RowPitch) * static_cast<UINT64>(numRows) * depth;
+    const UINT64 rawBytes = (std::max)(totalBytes, fullRowBytes);
+    const UINT64 paddedBytes = (rawBytes + 255ull) & ~255ull;
+    if (paddedBytes == 0ull || paddedBytes > kMaxSingleTextureReadbackBytes) {
+        st.skippedTooLarge.fetch_add(1ull, std::memory_order_relaxed);
+        return nullptr;
+    }
+    fp.Offset = 0ull;
+    fp.Footprint.Format = copyFormat;
+
+    D3D12_HEAP_PROPERTIES rbHeap{};
+    rbHeap.Type = D3D12_HEAP_TYPE_READBACK;
+    rbHeap.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+    rbHeap.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
+    rbHeap.CreationNodeMask = 1u;
+    rbHeap.VisibleNodeMask = 1u;
+
+    D3D12_RESOURCE_DESC rbDesc{};
+    rbDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rbDesc.Alignment = 0ull;
+    rbDesc.Width = paddedBytes;
+    rbDesc.Height = 1u;
+    rbDesc.DepthOrArraySize = 1u;
+    rbDesc.MipLevels = 1u;
+    rbDesc.Format = DXGI_FORMAT_UNKNOWN;
+    rbDesc.SampleDesc = {1u, 0u};
+    rbDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    rbDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+
+    Microsoft::WRL::ComPtr<ID3D12Resource> rbBuf;
+    if (FAILED(device->CreateCommittedResource(
+            &rbHeap, D3D12_HEAP_FLAG_NONE, &rbDesc,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+            IID_PPV_ARGS(rbBuf.GetAddressOf()))) || !rbBuf) {
+        return nullptr;
+    }
+    void* mapped = nullptr;
+    if (FAILED(rbBuf->Map(0u, nullptr, &mapped)) || !mapped) {
+        return nullptr;
+    }
+    std::memset(mapped, 0, static_cast<size_t>(paddedBytes));
+
+    std::shared_ptr<MappedTexReadbackEntry> entry;
+    try {
+        entry = std::make_shared<MappedTexReadbackEntry>();
+    } catch (...) {
+        const D3D12_RANGE emptyWritten{0u, 0u};
+        rbBuf->Unmap(0u, &emptyWritten);
+        return nullptr;
+    }
+    entry->deviceRaw = device.Get();
+    entry->nativeRaw = nativeTexture;
+    entry->readbackBuffer = std::move(rbBuf);
+    entry->mappedPtr = mapped;
+    entry->bufferBytes = paddedBytes;
+    entry->footprint = fp;
+    entry->lastCopiedWriteEpoch = GpuWrittenResourceTracker::Instance().QueryWriteEpoch(nativeTexture);
+    entry->needsInitialCopy = true;
+    entry->forgotten = false;
+    if (auto budget = ScarlettVramBudget::GetPrimaryInstance()) {
+        budget->RecordStagingAlloc(paddedBytes);
+        entry->budget = std::move(budget);
+    }
+
+    void* resultPtr = nullptr;
+    bool inserted = false;
+    AcquireSRWLockExclusive(&st.lock);
+    const auto existingIt = st.entries.find(nativeTexture);
+    if (existingIt != st.entries.end() && existingIt->second && !existingIt->second->forgotten) {
+        resultPtr = existingIt->second->mappedPtr;
+    } else if (st.liveBytes <= kMaxTotalTextureReadbackBytes &&
+               paddedBytes <= kMaxTotalTextureReadbackBytes - st.liveBytes) {
+        try {
+            st.entries[nativeTexture] = entry;
+            st.liveBytes += paddedBytes;
+            bool placedHot = false;
+            for (size_t i = 0u; i < Impl::kHotSlots; ++i) {
+                const ID3D12Resource* expected = nullptr;
+                if (st.hotNative[i].compare_exchange_strong(
+                        expected, nativeTexture, std::memory_order_release, std::memory_order_relaxed)) {
+                    placedHot = true;
+                    break;
+                }
+            }
+            if (!placedHot) {
+                st.hotOverflowCount.fetch_add(1u, std::memory_order_release);
+            }
+            sLiveCount_.fetch_add(1u, std::memory_order_release);
+            inserted = true;
+            resultPtr = entry->mappedPtr;
+        } catch (...) {
+            resultPtr = nullptr;
+        }
+    } else {
+        st.skippedCap.fetch_add(1ull, std::memory_order_relaxed);
+    }
+    ReleaseSRWLockExclusive(&st.lock);
+
+    if (inserted) {
+        st.enrolledTotal.fetch_add(1ull, std::memory_order_relaxed);
+        st.mapHits.fetch_add(1ull, std::memory_order_relaxed);
+    } else if (resultPtr != nullptr) {
+        st.mapHits.fetch_add(1ull, std::memory_order_relaxed);
+    }
+    return resultPtr;
+}
+
+void MappedTextureReadbackHub::Forget(ID3D12Resource* nativeTexture) noexcept
+{
+    if (!nativeTexture || !HasEnrolledTextures()) {
+        return;
+    }
+    auto& st = State();
+    std::shared_ptr<MappedTexReadbackEntry> retired;
+    AcquireSRWLockExclusive(&st.lock);
+    const auto it = st.entries.find(nativeTexture);
+    if (it != st.entries.end()) {
+        retired = std::move(it->second);
+        st.entries.erase(it);
+        if (retired) {
+            retired->forgotten = true;
+            if (st.liveBytes >= retired->bufferBytes) {
+                st.liveBytes -= retired->bufferBytes;
+            } else {
+                st.liveBytes = 0ull;
+            }
+        }
+        bool clearedHot = false;
+        for (size_t i = 0u; i < Impl::kHotSlots; ++i) {
+            if (st.hotNative[i].load(std::memory_order_relaxed) == nativeTexture) {
+                st.hotNative[i].store(nullptr, std::memory_order_release);
+                clearedHot = true;
+                break;
+            }
+        }
+        if (!clearedHot) {
+            UINT32 ov = st.hotOverflowCount.load(std::memory_order_relaxed);
+            while (ov > 0u && !st.hotOverflowCount.compare_exchange_weak(
+                       ov, ov - 1u, std::memory_order_acq_rel, std::memory_order_relaxed)) {}
+        }
+        UINT32 lc = sLiveCount_.load(std::memory_order_relaxed);
+        while (lc > 0u && !sLiveCount_.compare_exchange_weak(
+                   lc, lc - 1u, std::memory_order_acq_rel, std::memory_order_relaxed)) {}
+        st.retiredCount.fetch_add(1ull, std::memory_order_relaxed);
+    }
+    ReleaseSRWLockExclusive(&st.lock);
+    // retired is destroyed outside lock (or kept alive by any in-flight GPU KeepAlive).
+}
+
+bool MappedTextureReadbackHub::HasPendingWorkForSubmit(
+    ID3D12Device* device,
+    std::span<ID3D12Resource* const> batchWrittenTextures,
+    bool includeInitialOrEpochWrites) const noexcept
+{
+    if (!device || !HasEnrolledTextures()) {
+        return false;
+    }
+    const auto& st = State();
+    const auto& tracker = GpuWrittenResourceTracker::Instance();
+    bool hasWork = false;
+    AcquireSRWLockShared(&st.lock);
+    if (!batchWrittenTextures.empty()) {
+        for (ID3D12Resource* tex : batchWrittenTextures) {
+            if (!tex) continue;
+            const auto it = st.entries.find(tex);
+            if (it != st.entries.end() && it->second && !it->second->forgotten &&
+                it->second->deviceRaw == device) {
+                hasWork = true;
+                break;
+            }
+        }
+    }
+    if (!hasWork && includeInitialOrEpochWrites) {
+        for (const auto& kv : st.entries) {
+            const auto& e = kv.second;
+            if (!e || e->forgotten || e->deviceRaw != device) continue;
+            if (e->needsInitialCopy || tracker.QueryWriteEpoch(e->nativeRaw) != e->lastCopiedWriteEpoch) {
+                hasWork = true;
+                break;
+            }
+        }
+    }
+    ReleaseSRWLockShared(&st.lock);
+    return hasWork;
+}
+
+HRESULT MappedTextureReadbackHub::RecordPendingCopies(
+    ID3D12GraphicsCommandList& list,
+    ID3D12Device* device,
+    D3D12_COMMAND_LIST_TYPE listType,
+    std::span<ID3D12Resource* const> batchWrittenTextures,
+    bool includeInitialOrEpochWrites,
+    Microsoft::WRL::ComPtr<IUnknown>& outKeepAlive,
+    UINT* outRecordedCount) noexcept
+{
+    outKeepAlive.Reset();
+    if (outRecordedCount) {
+        *outRecordedCount = 0u;
+    }
+    if (!device || !HasEnrolledTextures()) {
+        return S_FALSE;
+    }
+
+    Microsoft::WRL::ComPtr<MappedTextureReadbackKeepAlive> keepAlive;
+    keepAlive.Attach(new (std::nothrow) MappedTextureReadbackKeepAlive());
+    if (!keepAlive) {
+        return E_OUTOFMEMORY;
+    }
+
+    auto& st = State();
+    const auto& tracker = GpuWrittenResourceTracker::Instance();
+    HRESULT hr = S_OK;
+    AcquireSRWLockExclusive(&st.lock);
+    try {
+        const auto addEntryLocked = [&](const std::shared_ptr<MappedTexReadbackEntry>& e, UINT64 curEpoch) {
+            if (!e || e->forgotten || e->deviceRaw != device || !e->nativeRaw || !e->readbackBuffer) {
+                return;
+            }
+            for (const auto& existing : keepAlive->entries) {
+                if (existing.get() == e.get()) {
+                    return;
+                }
+            }
+            Microsoft::WRL::ComPtr<ID3D12Resource> strongSrc = e->nativeRaw;
+            keepAlive->sources.push_back(std::move(strongSrc));
+            keepAlive->entries.push_back(e);
+            e->needsInitialCopy = false;
+            e->lastCopiedWriteEpoch = curEpoch;
+        };
+
+        for (ID3D12Resource* tex : batchWrittenTextures) {
+            if (!tex) continue;
+            const auto it = st.entries.find(tex);
+            if (it != st.entries.end() && it->second) {
+                const UINT64 curEpoch = tracker.QueryWriteEpoch(it->second->nativeRaw);
+                addEntryLocked(it->second, curEpoch);
+            }
+        }
+        if (includeInitialOrEpochWrites) {
+            for (const auto& kv : st.entries) {
+                const auto& e = kv.second;
+                if (!e || e->forgotten || e->deviceRaw != device) continue;
+                const UINT64 curEpoch = tracker.QueryWriteEpoch(e->nativeRaw);
+                if (e->needsInitialCopy || curEpoch != e->lastCopiedWriteEpoch) {
+                    addEntryLocked(e, curEpoch);
+                }
+            }
+        }
+    } catch (...) {
+        hr = E_OUTOFMEMORY;
+    }
+    ReleaseSRWLockExclusive(&st.lock);
+
+    if (FAILED(hr)) {
+        return hr;
+    }
+    const size_t count = keepAlive->entries.size();
+    if (count == 0u) {
+        return S_FALSE;
+    }
+
+    std::vector<D3D12_RESOURCE_BARRIER> preBarriers;
+    std::vector<D3D12_RESOURCE_BARRIER> postBarriers;
+    try {
+        preBarriers.reserve(count + 1u);
+        postBarriers.reserve(count);
+        if (listType != D3D12_COMMAND_LIST_TYPE_COPY) {
+            D3D12_RESOURCE_BARRIER uav{};
+            uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            uav.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+            uav.UAV.pResource = nullptr;
+            preBarriers.push_back(uav);
+        }
+        for (size_t i = 0u; i < count; ++i) {
+            ID3D12Resource* const src = keepAlive->sources[i].Get();
+            D3D12_RESOURCE_BARRIER toCopy{};
+            toCopy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            toCopy.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+            toCopy.Transition.pResource = src;
+            toCopy.Transition.Subresource = 0u;
+            toCopy.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+            toCopy.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            preBarriers.push_back(toCopy);
+
+            D3D12_RESOURCE_BARRIER toCommon = toCopy;
+            toCommon.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            toCommon.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+            postBarriers.push_back(toCommon);
+        }
+    } catch (...) {
+        AcquireSRWLockExclusive(&st.lock);
+        for (const auto& e : keepAlive->entries) {
+            if (e && !e->forgotten) {
+                e->needsInitialCopy = true;
+            }
+        }
+        ReleaseSRWLockExclusive(&st.lock);
+        return E_OUTOFMEMORY;
+    }
+
+    if (!preBarriers.empty()) {
+        list.ResourceBarrier(static_cast<UINT>(preBarriers.size()), preBarriers.data());
+    }
+    UINT64 batchCopiedBytes = 0ull;
+    for (size_t i = 0u; i < count; ++i) {
+        const auto& e = keepAlive->entries[i];
+        D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+        dstLoc.pResource = e->readbackBuffer.Get();
+        dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        dstLoc.PlacedFootprint = e->footprint;
+
+        D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+        srcLoc.pResource = keepAlive->sources[i].Get();
+        srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        srcLoc.SubresourceIndex = 0u;
+
+        list.CopyTextureRegion(&dstLoc, 0u, 0u, 0u, &srcLoc, nullptr);
+        batchCopiedBytes += e->bufferBytes;
+    }
+    if (!postBarriers.empty()) {
+        list.ResourceBarrier(static_cast<UINT>(postBarriers.size()), postBarriers.data());
+    }
+
+    st.copiesRecorded.fetch_add(static_cast<UINT64>(count), std::memory_order_relaxed);
+    st.copiedBytes.fetch_add(batchCopiedBytes, std::memory_order_relaxed);
+    outKeepAlive = keepAlive;
+    if (outRecordedCount) {
+        *outRecordedCount = static_cast<UINT>(count);
+    }
+    return S_OK;
+}
+
+MappedTextureReadbackStats MappedTextureReadbackHub::SnapshotStats() const noexcept
+{
+    const auto& st = State();
+    MappedTextureReadbackStats out{};
+    out.enrolledTotal = st.enrolledTotal.load(std::memory_order_relaxed);
+    out.liveCount = static_cast<UINT64>(sLiveCount_.load(std::memory_order_acquire));
+    AcquireSRWLockShared(&st.lock);
+    out.liveBytes = st.liveBytes;
+    ReleaseSRWLockShared(&st.lock);
+    out.mapHits = st.mapHits.load(std::memory_order_relaxed);
+    out.nonZeroMapReads = st.nonZeroMapReads.load(std::memory_order_relaxed);
+    out.copiesRecorded = st.copiesRecorded.load(std::memory_order_relaxed);
+    out.copiedBytes = st.copiedBytes.load(std::memory_order_relaxed);
+    out.skippedWriteOnly = st.skippedWriteOnly.load(std::memory_order_relaxed);
+    out.skippedOffset = st.skippedOffset.load(std::memory_order_relaxed);
+    out.skippedSubresource = st.skippedSubresource.load(std::memory_order_relaxed);
+    out.skippedNotTitleTarget = st.skippedNotTitleTarget.load(std::memory_order_relaxed);
+    out.skippedTooLarge = st.skippedTooLarge.load(std::memory_order_relaxed);
+    out.skippedCap = st.skippedCap.load(std::memory_order_relaxed);
+    out.skippedFormat = st.skippedFormat.load(std::memory_order_relaxed);
+    out.retiredCount = st.retiredCount.load(std::memory_order_relaxed);
+    for (size_t k = 0u; k < 4u; ++k) {
+        const UINT32 bits = st.lastTinyF32Bits[k].load(std::memory_order_relaxed);
+        std::memcpy(&out.lastTinyF32[k], &bits, sizeof(float));
+    }
+    return out;
+}
+
+void InstallMappedTextureReadbackHooks() noexcept
+{
+    static std::once_flag s_once;
+    std::call_once(s_once, []() noexcept {
+        ScarlettResource::SetMappedTextureReadbackHooks(
+            &MappedTextureReadbackAcquireCallback,
+            &MappedTextureReadbackForgetCallback);
+    });
 }
 
 } // namespace pc_compat

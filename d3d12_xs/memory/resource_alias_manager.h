@@ -80,7 +80,10 @@ struct AliasResourceEntry {
     {
         static_cast<void>(registration.Reset());
         if (accountedInBudget && bytes > 0ull) {
-            if (auto b = budgetWeak.lock()) b->RecordInternalL1Free(bytes);
+            if (auto b = budgetWeak.lock()) {
+                b->RecordInternalL1Free(bytes);
+                b->RecordInternalL1SubFree(ScarlettVramBudget::InternalL1Sub::AliasMgr, bytes);
+            }
         }
         accountedInBudget = false;
         if (resource && mapped) {
@@ -169,6 +172,7 @@ public:
 
         {
             std::unique_lock<std::shared_mutex> lock(mutex_);
+            SweepDetachedLocked(evicted, true);
             if (auto it = entries_.find(key); it != entries_.end() && it->second.shadow) {
                 const uint64_t tick = clock_.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
                 it->second.lastUse.store(tick, std::memory_order_relaxed);
@@ -274,6 +278,12 @@ public:
             if (SUCCEEDED(device->CreatePlacedResource(
                     placedHeap.Get(), placedOffset, &desc,
                     D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(created.GetAddressOf()))) && created) {
+                static constexpr GUID kPlacedResourceParentHeapGuid{
+                    0x4ae1ef3au, 0x5e49u, 0x4e52u, {0x9du, 0x97u, 0x19u, 0x17u, 0x6du, 0xb3u, 0x08u, 0xe7u}};
+                if (FAILED(created->SetPrivateDataInterface(kPlacedResourceParentHeapGuid, placedHeap.Get()))) {
+                    created.Reset();
+                    return false;
+                }
                 createdIsPlaced = true;
                 statPlaced_.fetch_add(1ull, std::memory_order_relaxed);
             }
@@ -293,6 +303,7 @@ public:
         }
         {
             std::unique_lock<std::shared_mutex> lock(mutex_);
+            SweepDetachedLocked(evicted, true);
             if (auto it = entries_.find(key); it != entries_.end() && it->second.shadow) {
                 const uint64_t tick = clock_.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
                 it->second.lastUse.store(tick, std::memory_order_relaxed);
@@ -344,24 +355,33 @@ public:
         std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> dropped;
         {
             std::unique_lock<std::shared_mutex> lock(mutex_);
+            SweepDetachedLocked(dropped, true);
             for (auto it = entries_.begin(); it != entries_.end();) {
                 if (it->first.srcRes == srcRes || (unwrappedAlt && it->first.srcRes == unwrappedAlt)) {
-                    if (it->second.poolOwned.load(std::memory_order_acquire) && detached_.size() < kMaxEntries) {
-                        try {
-                            detached_.push_back(std::move(it->second.shadow));
-                        } catch (...) {
-                            liveBytes_.fetch_sub(it->first.alignedBytes, std::memory_order_release);
-                            try { dropped.push_back(std::move(it->second.shadow)); } catch (...) {}
-                        }
-                    } else {
-                        liveBytes_.fetch_sub(it->first.alignedBytes, std::memory_order_release);
-                        if (it->second.shadow && pool_core::IsComExclusivelyOwned(it->second.shadow.Get())) {
+                    const bool isPoolOwned = it->second.poolOwned.load(std::memory_order_acquire);
+                    const bool exclusive =
+                        !it->second.shadow || pool_core::IsComExclusivelyOwned(it->second.shadow.Get());
+                    if (exclusive) {
+                        SubLiveBytesLocked(it->first.alignedBytes);
+                        if (it->second.shadow) {
                             RecycleOrDropLocked(
                                 std::move(it->second.shadow), it->second.allocBytes,
                                 static_cast<size_t>(it->second.bucket), it->second.isPlaced, dropped);
-                        } else {
+                        }
+                    } else if ((isPoolOwned || it->second.isPlaced) && detached_.size() < kMaxEntries) {
+                        // Retain non-exclusive placed/poolOwned shadows until COM refcount drops to 1
+                        // so bump-allocated placed heap slots recycle back into freeBuckets_.
+                        try {
+                            detached_.push_back(DetachedEntry{
+                                std::move(it->second.shadow), it->first.alignedBytes,
+                                it->second.allocBytes, it->second.bucket, it->second.isPlaced});
+                        } catch (...) {
+                            SubLiveBytesLocked(it->first.alignedBytes);
                             try { dropped.push_back(std::move(it->second.shadow)); } catch (...) {}
                         }
+                    } else {
+                        SubLiveBytesLocked(it->first.alignedBytes);
+                        try { dropped.push_back(std::move(it->second.shadow)); } catch (...) {}
                     }
                     it = entries_.erase(it);
                     removed = true;
@@ -382,7 +402,15 @@ public:
         {
             std::unique_lock<std::shared_mutex> lock(mutex_);
             before = LiveBytes();
+            SweepDetachedLocked(retired, targetBytes != 0ull);
             if (targetBytes == 0ull) {
+                for (auto& d : detached_) {
+                    SubLiveBytesLocked(d.alignedBytes);
+                    if (d.shadow) {
+                        try { retired.push_back(std::move(d.shadow)); } catch (...) {}
+                    }
+                }
+                detached_.clear();
                 for (auto& vec : freeBuckets_) {
                     for (auto& fb : vec) {
                         try { retired.push_back(std::move(fb.res)); } catch (...) {}
@@ -465,11 +493,57 @@ private:
         Microsoft::WRL::ComPtr<ID3D12Resource> res;
         bool isPlaced = false;
     };
+    struct DetachedEntry {
+        Microsoft::WRL::ComPtr<ID3D12Resource> shadow;
+        UINT64 alignedBytes = 0ull;
+        UINT64 allocBytes = 0ull;
+        uint8_t bucket = 0u;
+        bool isPlaced = false;
+    };
     struct PlacedHeapChunk {
         Microsoft::WRL::ComPtr<ID3D12Heap> heap;
         UINT64 sizeBytes = 0ull;
         UINT64 offsetBytes = 0ull;
     };
+
+    void SubLiveBytesLocked(UINT64 bytes) noexcept
+    {
+        UINT64 cur = liveBytes_.load(std::memory_order_acquire);
+        while (cur > 0ull) {
+            const UINT64 next = (cur > bytes) ? (cur - bytes) : 0ull;
+            if (liveBytes_.compare_exchange_weak(
+                    cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                return;
+            }
+        }
+    }
+
+    void SweepDetachedLocked(
+        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& dropped,
+        bool recycleFreed) noexcept
+    {
+        if (detached_.empty()) return;
+        size_t dst = 0u;
+        for (size_t i = 0u; i < detached_.size(); ++i) {
+            auto& d = detached_[i];
+            if (!d.shadow || pool_core::IsComExclusivelyOwned(d.shadow.Get())) {
+                SubLiveBytesLocked(d.alignedBytes);
+                if (d.shadow) {
+                    if (recycleFreed) {
+                        RecycleOrDropLocked(
+                            std::move(d.shadow), d.allocBytes,
+                            static_cast<size_t>(d.bucket), d.isPlaced, dropped);
+                    } else {
+                        try { dropped.push_back(std::move(d.shadow)); } catch (...) {}
+                    }
+                }
+            } else {
+                if (dst != i) detached_[dst] = std::move(d);
+                ++dst;
+            }
+        }
+        detached_.resize(dst);
+    }
 
     void RecycleOrDropLocked(
         Microsoft::WRL::ComPtr<ID3D12Resource> res,
@@ -497,6 +571,7 @@ private:
                      std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& retired,
                      bool recycleFreed) noexcept
     {
+        SweepDetachedLocked(retired, recycleFreed);
         if (LiveBytes() <= targetBytes && entries_.size() + detached_.size() <= targetEntries) {
             return;
         }
@@ -529,7 +604,7 @@ private:
             } else {
                 try { retired.push_back(std::move(oldest->second.shadow)); } catch (...) {}
             }
-            liveBytes_.fetch_sub(oldest->first.alignedBytes, std::memory_order_release);
+            SubLiveBytesLocked(oldest->first.alignedBytes);
             entries_.erase(oldest);
         }
     }
@@ -543,7 +618,7 @@ private:
     uint64_t evictEmptyUntilClock_ = 0ull;
     std::array<std::vector<FreeBuf>, kNumBuckets> freeBuckets_{};
     std::unordered_map<Key, Entry, KeyHash> entries_;
-    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> detached_;
+    std::vector<DetachedEntry> detached_;
     std::atomic<UINT64> liveBytes_{0ull};
     std::atomic<uint64_t> clock_{0ull};
     std::atomic<uint64_t> statHits_{0ull};
@@ -610,7 +685,10 @@ public:
             [&](AliasResourceEntry& out) noexcept -> bool {
                 auto reg = registry->Register(titleAddr, allocBytes, created.Get(), &desc);
                 if (!reg.Valid()) return false;
-                if (budget) budget->RecordInternalL1Alloc(allocBytes);
+                if (budget) {
+                    budget->RecordInternalL1Alloc(allocBytes);
+                    budget->RecordInternalL1SubAlloc(ScarlettVramBudget::InternalL1Sub::AliasMgr, allocBytes);
+                }
                 out.desktopDevice = device; out.lifeWeak = lifeGuard; out.budgetWeak = budget;
                 out.resource = std::move(created); out.registration = std::move(reg);
                 out.bytes = allocBytes; out.accountedInBudget = (budget != nullptr);
@@ -658,7 +736,10 @@ public:
             key, allocBytes,
             [&](AliasResourceEntry* cur) noexcept { return (cur && cur->resource) ? (existing = cur->resource, true) : false; },
             [&](AliasResourceEntry& out) noexcept -> bool {
-                if (budget) budget->RecordInternalL1Alloc(allocBytes);
+                if (budget) {
+                    budget->RecordInternalL1Alloc(allocBytes);
+                    budget->RecordInternalL1SubAlloc(ScarlettVramBudget::InternalL1Sub::AliasMgr, allocBytes);
+                }
                 out.desktopDevice = device; out.lifeWeak = lifeGuard; out.budgetWeak = budget;
                 out.resource = created; out.bytes = allocBytes; out.accountedInBudget = (budget != nullptr);
                 return true;
@@ -787,6 +868,28 @@ public:
         return true;
     }
 
+    UINT64 TrimIdleInternalL1(UINT64 targetPerCacheBytes, bool onlyExclusive = true) noexcept
+    {
+        const auto canEvict = [onlyExclusive](const AliasResourceEntry& e) noexcept {
+            if (!onlyExclusive || !e.resource) return true;
+            return pool_core::IsComExclusivelyOwned(e.resource.Get());
+        };
+        UINT64 freed = 0ull;
+        freed += uavBufCache_.TrimTo(targetPerCacheBytes, canEvict);
+        freed += uavTexCache_.TrimTo(targetPerCacheBytes, canEvict);
+        freed += shadowTwinCache_.TrimTo(targetPerCacheBytes, canEvict);
+        return freed;
+    }
+
+    UINT64 TrimIdleNonLocalShadows(UINT64 targetBytes, bool onlyExclusive = true) noexcept
+    {
+        const auto canEvict = [onlyExclusive](const AliasResourceEntry& e) noexcept {
+            if (!onlyExclusive || !e.resource) return true;
+            return pool_core::IsComExclusivelyOwned(e.resource.Get());
+        };
+        return cpuRawShadowCache_.TrimTo(targetBytes, canEvict);
+    }
+
     void ReleaseForDevice(ID3D12Device* dev) noexcept
     {
         uavBufCache_.ReleaseForDevice(dev);
@@ -841,10 +944,10 @@ private:
     };
 
     pool_core::InFlightKeyGate<UINT64> uavBufGate_, uavTexGate_;
-    pool_core::KeyedResourceCache<DevAddrKey, AliasResourceEntry, DevAddrKeyHash> uavBufCache_{256u, 64ull * 1024ull * 1024ull};
-    pool_core::KeyedResourceCache<DevAddrKey, AliasResourceEntry, DevAddrKeyHash> uavTexCache_{128u, 128ull * 1024ull * 1024ull};
-    pool_core::KeyedResourceCache<TwinKey, AliasResourceEntry, TwinKeyHash> shadowTwinCache_{128u, 128ull * 1024ull * 1024ull};
-    pool_core::KeyedResourceCache<CpuShadowKey, AliasResourceEntry, CpuShadowKeyHash> cpuRawShadowCache_{1024u, 64ull * 1024ull * 1024ull};
+    pool_core::KeyedResourceCache<DevAddrKey, AliasResourceEntry, DevAddrKeyHash> uavBufCache_{256u, 16ull * 1024ull * 1024ull};
+    pool_core::KeyedResourceCache<DevAddrKey, AliasResourceEntry, DevAddrKeyHash> uavTexCache_{128u, 24ull * 1024ull * 1024ull};
+    pool_core::KeyedResourceCache<TwinKey, AliasResourceEntry, TwinKeyHash> shadowTwinCache_{128u, 24ull * 1024ull * 1024ull};
+    pool_core::KeyedResourceCache<CpuShadowKey, AliasResourceEntry, CpuShadowKeyHash> cpuRawShadowCache_{512u, 16ull * 1024ull * 1024ull};
 };
 
 } // namespace pc_compat::memory

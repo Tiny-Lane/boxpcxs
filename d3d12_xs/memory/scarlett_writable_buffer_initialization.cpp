@@ -1,4 +1,5 @@
 #include "scarlett_writable_buffer_initialization.h"
+#include "scarlett_writable_buffer_publication.h"
 #include "scarlett_writable_buffer_tiles.h"
 #include "../scarlett_command_submission.h"
 #include "../scarlett_gpu_written_tracker.h"
@@ -141,7 +142,7 @@ HRESULT AppendOwnedCopies(const WritableBufferFamilyPlan& plan, const WritableBu
     D3D12_HEAP_PROPERTIES heap{};
     const auto desc = native->GetDesc();
     const bool defaultHeap = SUCCEEDED(GetBufferBackingHeapProperties(*native, &heap, nullptr)) &&
-        heap.Type == D3D12_HEAP_TYPE_DEFAULT;
+        (heap.Type == D3D12_HEAP_TYPE_DEFAULT || IsGpuOnlyNonLocalBufferHeap(heap));
     if (!IsStandardBufferDesc(desc) || source.nativeBaseOffset > desc.Width ||
         logicalBytes > desc.Width - source.nativeBaseOffset || !defaultHeap)
         return DXGI_ERROR_UNSUPPORTED;
@@ -479,7 +480,8 @@ HRESULT PrepareWritableBufferReplacement(ID3D12Device& device,
 try
 {
     if (sources.empty()) return E_INVALIDARG;
-    return PrepareWritableBufferBacking(device, copyQueue, plan, compatibleDesc, sources, &reservation, out, waitBudgetMs);
+    return PrepareWritableBufferBacking(device, copyQueue, plan, compatibleDesc, sources, &reservation, out,
+                                        waitBudgetMs);
 } catch (const std::bad_alloc&) {
     return E_OUTOFMEMORY;
 } catch (const std::length_error&) {

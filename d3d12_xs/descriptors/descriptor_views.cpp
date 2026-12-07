@@ -1,5 +1,7 @@
 #include "../scarlett_descriptor_bridge.h"
+#include "../core/uma/uma_buffer_refresh.h"
 #include "../memory/scarlett_backing_budget.h"
+#include "../memory/scarlett_mapped_identity.h"
 #include "../uma_upload/uma_upload_memory.h"
 #include "../srv_backing/srv_backing_layout.h"
 #if defined(_M_X64) || defined(__x86_64__)
@@ -658,7 +660,7 @@ bool ScarlettDescriptorBridge::RecordUavShadowSyncImpl(
             emitTransitionPair(shadowRes, D3D12_RESOURCE_STATE_COPY_SOURCE, shadowCurrentState,
                                srcRes, D3D12_RESOURCE_STATE_COPY_DEST, sourceCurrentState);
             const UINT64 endOff = (srcOff <= (UINT64_MAX - copyBytes)) ? (srcOff + copyBytes) : UINT64_MAX;
-            GpuWrittenResourceTracker::Instance().MarkWritten(srcRes, srcOff, endOff);
+            d3d12_internal::RecordDeferredOrImmediateBufferGpuWrite(srcRes, srcOff, endOff);
         }
         retainBoth();
         return true;
@@ -1625,6 +1627,10 @@ bool ScarlettDescriptorBridge::PurgeNativeViewResource(
                             }
                         }
                         heap.StoreLastSyncedTokenSig(slot, evictedSig);
+                        if (isDirectBufView && evictedSig != 0ull && heap.mirrorXboxCpu_ &&
+                            slot < heap.DirectVisibleCount()) {
+                            SetEvictedDirectBufSlotHint(slot);
+                        }
                         heap.ClearDeferredTexPending(slot);
                     } else {
                         // Clear lastSyncedTokenSig_[slot] after kSlotStateUninitialized so any
@@ -1636,10 +1642,9 @@ bool ScarlettDescriptorBridge::PurgeNativeViewResource(
                     if (enqueueRebind && isDirectBufView) {
                         // Re-queue live direct-visible buffer SRVs/UAVs only on explicit
                         // replacement rebinds (enqueueRebind == true). Cold LRU and detached
-                        // slab evictions (enqueueRebind == false) already cleared
-                        // lastSyncedTokenSig_ and kSlotStateUninitialized above so on-demand
-                        // draw/table access rebinds cleanly without ping-ponging with
-                        // SyncPlacedMirroredHeaps.
+                        // slab evictions (enqueueRebind == false) already stamped
+                        // ComputeEvictedTokenSig above so detached dynamic slabs never
+                        // self-feed a rebind <-> dynDet livelock in SyncPlacedMirroredHeaps.
                         if (heap.mirrorXboxCpu_) {
                             heap.EnqueueVaRebindDirtySlot(slot);
                         }

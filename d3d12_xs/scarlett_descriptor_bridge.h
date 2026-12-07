@@ -1381,6 +1381,11 @@ public:
         void MarkDeferredTexPendingForTest(UINT slot) const noexcept {
             SetDeferredTexPending(slot);
         }
+        void MarkSlotDirtyForTest(UINT slot) noexcept {
+            if (slot < LogicalCount() && !dirtySlots_.empty()) {
+                SetDirty(slot, true);
+            }
+        }
 
     private:
         friend class ScarlettDescriptorBridge;
@@ -1578,9 +1583,24 @@ public:
             const auto bit = 1ull << (index & 63u);
             auto& word = dirtySlots_[index >> 6u];
             if (value) {
-                word.fetch_or(bit, std::memory_order_release);
+                const uint64_t prev = word.fetch_or(bit, std::memory_order_acq_rel);
+                if ((prev & bit) == 0ull && index < DirectVisibleCount()) {
+                    directVisibleDirtyCount_.fetch_add(1ull, std::memory_order_release);
+                    if (shaderVisibleDirectDirtyCounter_ != nullptr) {
+                        shaderVisibleDirectDirtyCounter_->fetch_add(1ull, std::memory_order_release);
+                    }
+                    if (visibleWorkEpochs_) {
+                        visibleWorkEpochs_->directVisiblePendingRawEpoch_.fetch_add(1ull, std::memory_order_release);
+                    }
+                }
             } else if (word.load(std::memory_order_relaxed) & bit) {
-                word.fetch_and(~bit, std::memory_order_release);
+                const uint64_t prev = word.fetch_and(~bit, std::memory_order_acq_rel);
+                if ((prev & bit) != 0ull && index < DirectVisibleCount()) {
+                    directVisibleDirtyCount_.fetch_sub(1ull, std::memory_order_release);
+                    if (shaderVisibleDirectDirtyCounter_ != nullptr) {
+                        shaderVisibleDirectDirtyCounter_->fetch_sub(1ull, std::memory_order_release);
+                    }
+                }
             }
         }
 
@@ -1719,13 +1739,35 @@ public:
             SyncUavShadowCountLocked();
         }
 
-        bool EnqueueVaRebindDirtySlot(UINT slot) const noexcept
+        void SyncLazySlotCountsLocked(bool bumpDirectEpoch = false) noexcept
+        {
+            const uint32_t newSrv = static_cast<uint32_t>(lazySrvSlots_.size());
+            const uint32_t newUav = static_cast<uint32_t>(lazyUavSlots_.size());
+            const uint32_t oldSrv = lazySrvCount_.exchange(newSrv, std::memory_order_acq_rel);
+            const uint32_t oldUav = lazyUavCount_.exchange(newUav, std::memory_order_acq_rel);
+            const int64_t delta = (static_cast<int64_t>(newSrv) + static_cast<int64_t>(newUav)) -
+                                  (static_cast<int64_t>(oldSrv) + static_cast<int64_t>(oldUav));
+            if (shaderVisibleLazyCounter_ != nullptr && delta != 0) {
+                shaderVisibleLazyCounter_->fetch_add(delta, std::memory_order_release);
+            }
+            if (bumpDirectEpoch && visibleWorkEpochs_) {
+                visibleWorkEpochs_->directVisiblePendingRawEpoch_.fetch_add(1ull, std::memory_order_release);
+            }
+        }
+
+        bool EnqueueVaRebindDirtySlot(UINT slot, bool bumpDirectEpoch = true) const noexcept
         {
             try {
                 std::unique_lock lock(vaRebindDirtyMutex_);
                 vaRebindDirtySlots_.push_back(slot);
                 vaRebindDirtyCount_.store(
                     static_cast<uint32_t>(vaRebindDirtySlots_.size()), std::memory_order_release);
+                if (shaderVisibleVaRebindCounter_ != nullptr) {
+                    shaderVisibleVaRebindCounter_->fetch_add(1ull, std::memory_order_release);
+                }
+                if (bumpDirectEpoch && visibleWorkEpochs_) {
+                    visibleWorkEpochs_->directVisiblePendingRawEpoch_.fetch_add(1ull, std::memory_order_release);
+                }
                 return true;
             } catch (const std::bad_alloc&) {
                 return false;
@@ -1741,6 +1783,10 @@ public:
             std::unique_lock lock(vaRebindDirtyMutex_);
             out.swap(vaRebindDirtySlots_);
             vaRebindDirtyCount_.store(0u, std::memory_order_release);
+            if (shaderVisibleVaRebindCounter_ != nullptr && !out.empty()) {
+                shaderVisibleVaRebindCounter_->fetch_sub(
+                    static_cast<uint64_t>(out.size()), std::memory_order_release);
+            }
         }
 
         std::atomic<uint64_t>* EnsureLastSyncedTokenSigs() const noexcept;
@@ -2006,6 +2052,10 @@ public:
         mutable std::atomic<uint64_t> directVisiblePendingRawDirtyCount_{0ull};
         uint8_t pendingDirtyPad2_[56]{};
         std::atomic<uint64_t>* shaderVisibleDirtyCounter_ = nullptr;
+        mutable std::atomic<uint64_t> directVisibleDirtyCount_{0ull};
+        std::atomic<uint64_t>* shaderVisibleDirectDirtyCounter_ = nullptr;
+        std::atomic<uint64_t>* shaderVisibleVaRebindCounter_ = nullptr;
+        std::atomic<int64_t>* shaderVisibleLazyCounter_ = nullptr;
         // Observations retain just these counters, so a lock-free read can
         // race heap unregistration without retaining the heap or native COM objects.
         struct VisibleWorkEpochs {
@@ -2032,6 +2082,7 @@ public:
         mutable descriptor_bridge_detail::SrwLock vaRebindDirtyMutex_;
         mutable std::vector<UINT> vaRebindDirtySlots_;
         mutable std::atomic<uint32_t> vaRebindDirtyCount_{0u};
+        mutable std::atomic<uint32_t> vaRebindInFlight_{0u};
 
         void ClearQueuedDirectBufferSlots() const noexcept
         {
@@ -2384,12 +2435,45 @@ public:
         return shaderVisiblePendingRawDirtyCount_.load(std::memory_order_acquire) != 0ull;
     }
 
+    bool HasAnyShaderVisibleDirectWork() const noexcept
+    {
+        return shaderVisiblePendingRawDirtyCount_.load(std::memory_order_acquire) != 0ull ||
+               shaderVisibleVaRebindDirtyCount_.load(std::memory_order_acquire) != 0ull ||
+               shaderVisibleDirectDirtyCount_.load(std::memory_order_acquire) != 0ull ||
+               shaderVisibleLazyCount_.load(std::memory_order_acquire) > 0;
+    }
+
     bool HasAnyShaderVisibleDeferredTexPending() const noexcept
     {
         return shaderVisibleDeferredTexPendingCount_.load(std::memory_order_acquire) != 0ull;
     }
 
     UINT MaterializeDirtyForVisibleHeap(ID3D12DescriptorHeap* visibleHeap) const noexcept;
+
+    struct DirectSlotInspection {
+        static constexpr uint8_t kSlotStateUninitialized = 0u;
+        static constexpr uint8_t kSlotStateNative = 1u;
+        static constexpr uint8_t kSlotStateLazyPlaceholder = 2u;
+        static constexpr uint8_t kSlotStatePendingRaw = 3u;
+        static constexpr uint8_t kSlotStateDeferredPlaceholder = 4u;
+
+        uint8_t slotState = kSlotStateUninitialized;
+        bool hasLazySrv = false;
+        bool hasLazyUav = false;
+        bool hasPendingRaw = false;
+        bool pendingRawDirty = false;
+        bool unordered = false;
+        UINT encodedStride = 0u;
+        ComPtr<ID3D12Resource> resource;
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+        CpuMirrorToken mirrorToken{};
+    };
+
+    bool InspectDirectVisibleSlot(
+        ID3D12DescriptorHeap* visibleHeap,
+        UINT slot,
+        DirectSlotInspection& out) const noexcept;
 
     void SetTitleHeapOwner(Heap& heap, d3d12_internal::ScarlettDescriptorHeap* owner) noexcept;
     ComPtr<IUnknown> AcquireTitleHeapOwner(ID3D12DescriptorHeap* visibleHeap) const noexcept;
@@ -2679,11 +2763,14 @@ private:
 
     void MaterializeRange(Heap& heap, UINT index, UINT count) const;
 
+    UINT FlushDirtySlotsInRange(Heap& heap, UINT index, UINT count) const noexcept;
+
     // Upgrades any lazy SRV/UAV slots in [index, index + count) whose underlying
     // ScarlettResource has already materialized (e.g. RT/DS/UAV rendered earlier).
     // Caller holds shared_lock(mutex_). Never forces VRAM allocation for unmaterialized
     // resources and never erases expired entries (preserving MaterializeHandle semantics).
-    void UpgradeMaterializedLazySlotsInRange(Heap& heap, UINT index, UINT count) const noexcept;
+    // Returns the number of lazy slots upgraded to native views.
+    UINT UpgradeMaterializedLazySlotsInRange(Heap& heap, UINT index, UINT count) const noexcept;
 
     static bool ValidType(D3D12_DESCRIPTOR_HEAP_TYPE type)
     {
@@ -3305,6 +3392,8 @@ private:
         uint32_t descLen = 0u;
         uint32_t eagerEncodedStride = 0u;
         BufferViewProjection projection{};
+        uint64_t shadowSrcOffset = 0ull;
+        uint64_t shadowCopyBytes = 0ull;
 
         bool operator==(const MirrorViewKey& other) const noexcept
         {
@@ -3314,6 +3403,8 @@ private:
                    counterPtr == other.counterPtr &&
                    eagerEncodedStride == other.eagerEncodedStride &&
                    projection == other.projection &&
+                   shadowSrcOffset == other.shadowSrcOffset &&
+                   shadowCopyBytes == other.shadowCopyBytes &&
                    descLen == other.descLen &&
                    (descLen == 0u || std::memcmp(descBytes.data(), other.descBytes.data(), descLen) == 0);
         }
@@ -3876,7 +3967,8 @@ private:
                                            UavShadowEntry* outRawTwinShadowEntry = nullptr,
                                            OverflowMatMeta* outOverflowMeta = nullptr,
                                            D3D12_UNORDERED_ACCESS_VIEW_DESC* outUavDesc = nullptr,
-                                           BufferViewProjection* outProjection = nullptr) const noexcept;
+                                           BufferViewProjection* outProjection = nullptr,
+                                           bool deferBufferUavMark = false) const noexcept;
 
     static uint64_t ComputeBufferRangeTitleVa(
         ID3D12Resource* source, UINT64 byteOffset,
@@ -3965,18 +4057,18 @@ private:
     class PendingRawHistoryStore final {
     public:
         static constexpr size_t kShardCount = 64u;
-        static constexpr size_t kInitialShardSlots = 2048u;
-        static constexpr size_t kShardSlots = 16384u;
+        static constexpr size_t kInitialShardSlots = 1024u;
+        static constexpr size_t kShardSlots = 8192u;
         static constexpr size_t kShardSlotMask = kShardSlots - 1u;
         static constexpr size_t kMaxProbe = 16u;
         static constexpr size_t kChunkShift = 12u;
         static constexpr size_t kChunkSize = size_t{1} << kChunkShift;
         static constexpr size_t kChunkMask = kChunkSize - 1u;
-        static constexpr size_t kMaxChunks = 512u; // Up to 2,097,152 active raw descriptors.
-        static constexpr uint32_t kSlotBits = 21u;
+        static constexpr size_t kMaxChunks = 128u; // Up to 524,288 active raw descriptors (~88 MiB max vs 352 MiB).
+        static constexpr uint32_t kSlotBits = 19u;
         static constexpr size_t kMaxSlots = size_t{1} << kSlotBits;
         static constexpr size_t kSlotMask = kMaxSlots - 1u;
-        static constexpr uint32_t kGenMask = 0x7FFu; // 11-bit non-zero generation [1..2047].
+        static constexpr uint32_t kGenMask = 0x1FFFu; // 13-bit non-zero generation [1..8191].
         static constexpr size_t kClockWords = kMaxSlots / 64u;
         static constexpr size_t kEntryStripes = 256u;
         static_assert(kMaxSlots == kMaxChunks * kChunkSize, "PendingRawHistoryStore slot geometry mismatch");
@@ -4081,13 +4173,15 @@ private:
         static constexpr size_t kShardCount = 16u;
         static constexpr size_t kMaxEntriesPerShard = 256u;
         static constexpr size_t kMaxEntries = kShardCount * kMaxEntriesPerShard;
+        static constexpr size_t kMaxRetiredBatch = kMaxEntriesPerShard * 2u;
         static constexpr UINT64 kMinLogicalBytes = 4096ull;
         static constexpr UINT64 kMinPlacedBytes = 65536ull; // D3D12 buffer placement alignment
         static constexpr UINT64 kMaxPlacedBufBytes = 8ull * 1024ull * 1024ull;
-        static constexpr UINT64 kMaxPlacedHeapBytes = 192ull * 1024ull * 1024ull;
+        static constexpr UINT64 kMaxPlacedHeapBytes = 120ull * 1024ull * 1024ull;
         static constexpr UINT64 kMaxSingleBytes = 16ull * 1024ull * 1024ull;
-        static constexpr UINT64 kMaxTotalBytes = 128ull * 1024ull * 1024ull;
-        static constexpr UINT64 kMaxIdlePoolBytes = 32ull * 1024ull * 1024ull;
+        static constexpr UINT64 kMaxTotalBytes = 120ull * 1024ull * 1024ull;
+        static constexpr UINT64 kMaxIdlePoolBytes = 16ull * 1024ull * 1024ull;
+        static constexpr UINT64 kLargePlacedClassBytes = 512ull * 1024ull;
         static constexpr size_t kBucketCount = 9u;  // 64 KiB .. 16 MiB
         static constexpr size_t kBloomWords = 4u;   // 256-bit lock-free filter per shard
 
@@ -4134,13 +4228,13 @@ private:
             if (TryPopFreeBucket(bucketIdx, allocWidth, created, createdIsPlaced)) {
                 recycled_.fetch_add(1ull, std::memory_order_relaxed);
             }
-            // Reclaim exclusively-owned detached poolOwned shadows into freeBuckets_ BEFORE
-            // creating new placed/committed resources so forgotten shadows recycle immediately.
+            // Reclaim exclusively-owned detached shadows (poolOwned or placed) into freeBuckets_
+            // BEFORE creating new placed/committed resources so forgotten shadows recycle immediately.
             if (!created && detachedTotal_.load(std::memory_order_acquire) != 0ull) {
                 for (size_t offset = 0u; offset < kShardCount && !created; ++offset) {
                     Shard& s = shards_[(shardIdx + offset) & (kShardCount - 1u)];
                     if (s.detachedCountAtomic.load(std::memory_order_acquire) == 0u) continue;
-                    std::array<RetiredItem, kMaxEntriesPerShard> reclaimed{};
+                    std::array<RetiredItem, kMaxRetiredBatch> reclaimed{};
                     size_t reclaimedCount = 0u;
                     {
                         std::unique_lock<descriptor_bridge_detail::SrwLock> slock(s.lock);
@@ -4161,7 +4255,20 @@ private:
                     placed_.fetch_add(1ull, std::memory_order_relaxed);
                 }
             }
-            // Fallback for > 4 MiB or when placed-heap budget is exhausted.
+            // Before falling back to WDDM CreateCommittedResource, recycle an idle
+            // exclusively-owned cached shadow of the same bucket width from shard.entries (~50 ns).
+            if (!created && TryRecycleExclusiveEntry(shardIdx, allocWidth, created, createdIsPlaced)) {
+                recycled_.fetch_add(1ull, std::memory_order_relaxed);
+            }
+            // If placed heaps are exhausted by idle entries of OTHER bucket sizes (bucket-mix shift),
+            // evict exclusively-owned non-poolOwned entries + reclaim unused heaps once, then retry placed.
+            if (!created && allocWidth <= kMaxPlacedBufBytes && EvictExclusiveEntriesForReclaim()) {
+                if (TryCreatePlacedBuffer(device, allocWidth, created)) {
+                    createdIsPlaced = true;
+                    placed_.fetch_add(1ull, std::memory_order_relaxed);
+                }
+            }
+            // Fallback for > 8 MiB or when placed-heap budget is exhausted.
             if (!created) {
                 const D3D12_HEAP_PROPERTIES heapProps{
                     D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
@@ -4174,6 +4281,8 @@ private:
                         D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(created.GetAddressOf()))) || !created) {
                     return false;
                 }
+                pc_compat::pool_core::AttachVramBudgetTag(
+                    created.Get(), allocWidth, pc_compat::pool_core::PoolBudgetKind::Internal);
                 createdIsPlaced = false;
                 committed_.fetch_add(1ull, std::memory_order_relaxed);
             }
@@ -4185,7 +4294,7 @@ private:
                     Shard& other = shards_[(shardIdx + offset) & (kShardCount - 1u)];
                     if (other.entryCount.load(std::memory_order_acquire) == 0u &&
                         other.detachedCountAtomic.load(std::memory_order_acquire) == 0u) continue;
-                    std::array<RetiredItem, kMaxEntriesPerShard> otherEvicted{};
+                    std::array<RetiredItem, kMaxRetiredBatch> otherEvicted{};
                     size_t otherEvictedCount = 0u;
                     {
                         std::unique_lock<descriptor_bridge_detail::SrwLock> otherLock(other.lock);
@@ -4196,7 +4305,7 @@ private:
                 }
             }
 
-            std::array<RetiredItem, kMaxEntriesPerShard> evicted{};
+            std::array<RetiredItem, kMaxRetiredBatch> evicted{};
             size_t evictedCount = 0u;
             bool returnExisting = false;
             bool failedPoolOwned = false;
@@ -4215,7 +4324,7 @@ private:
                     returnExisting = true;
                 } else {
                     EvictShardLocked(shard, budget, kMaxEntriesPerShard - 1u, true, true, evicted, evictedCount);
-                    if (shard.entries.size() + shard.detachedCount < kMaxEntriesPerShard &&
+                    if (shard.entries.size() + shard.poolOwnedDetachedCount < kMaxEntriesPerShard &&
                         LiveBytes() <= budget) {
                         try {
                             auto [insIt, inserted] = shard.entries.try_emplace(key);
@@ -4265,10 +4374,13 @@ private:
                     (!checkAlt || !ShardBloomMayContain(shard, unwrappedAlt))) {
                     continue;
                 }
-                std::array<RetiredItem, kMaxEntriesPerShard> dropped{};
+                std::array<RetiredItem, kMaxRetiredBatch> dropped{};
                 size_t dropCount = 0u;
                 {
                     std::unique_lock<descriptor_bridge_detail::SrwLock> writeLock(shard.lock);
+                    if (shard.detachedCount > 0u && dropCount < dropped.size()) {
+                        ReclaimDetachedShardLocked(shard, dropped, dropCount);
+                    }
                     bool erasedInShard = false;
                     for (auto it = shard.entries.begin(); it != shard.entries.end();) {
                         if (it->first.srcRes == srcRes ||
@@ -4277,16 +4389,28 @@ private:
                             const UINT64 lBytes = it->second.logicalBytes;
                             const UINT64 aWidth = it->second.allocWidth;
                             const bool placed = it->second.isPlaced;
-                            if (isPoolOwned && it->second.shadow &&
+                            if ((isPoolOwned || placed) && it->second.shadow &&
                                 pool_core::IsComExclusivelyOwned(it->second.shadow.Get())) {
                                 SubAtomicBytes(liveBytes_, lBytes);
                                 if (dropCount < dropped.size()) {
                                     dropped[dropCount++] = RetiredItem{
                                         std::move(it->second.shadow), aWidth, true, placed};
                                 }
-                            } else if (isPoolOwned && shard.detachedCount < kMaxEntriesPerShard) {
+                            } else if ((isPoolOwned || placed) && it->second.shadow &&
+                                       shard.detachedCount < kMaxEntriesPerShard) {
+                                // Retain non-exclusive placed/poolOwned shadows until COM refcount drops
+                                // to 1 so placed heap bump slots recycle back into freeBuckets_.
+                                if (!isPoolOwned) {
+                                    SubAtomicBytes(liveBytes_, lBytes);
+                                } else {
+                                    ++shard.poolOwnedDetachedCount;
+                                }
                                 shard.detached[shard.detachedCount++] = DetachedItem{
-                                    std::move(it->second.shadow), lBytes, aWidth, placed};
+                                    std::move(it->second.shadow),
+                                    isPoolOwned ? lBytes : 0ull,
+                                    aWidth,
+                                    placed,
+                                    isPoolOwned};
                                 shard.detachedCountAtomic.store(
                                     static_cast<uint32_t>(shard.detachedCount), std::memory_order_release);
                                 detachedTotal_.fetch_add(1ull, std::memory_order_release);
@@ -4304,9 +4428,6 @@ private:
                             ++it;
                         }
                     }
-                    if (shard.detachedCount > 0u && dropCount < dropped.size()) {
-                        ReclaimDetachedShardLocked(shard, dropped, dropCount);
-                    }
                     if (erasedInShard) {
                         RebuildSrcBloomLocked(shard);
                     }
@@ -4322,17 +4443,37 @@ private:
         {
             const UINT64 before = LiveBytes();
             const bool fullTeardown = (targetBytes == 0ull);
-            if (!fullTeardown && before <= targetBytes) return 0ull;
+            if (!fullTeardown && before <= targetBytes) {
+                ReclaimUnusedPlacedHeaps();
+                return 0ull;
+            }
             DrainFreeBucketsTo(targetBytes, fullTeardown);
             for (Shard& shard : shards_) {
                 if (!fullTeardown && LiveBytes() <= targetBytes) break;
                 if (shard.entryCount.load(std::memory_order_acquire) == 0u &&
                     shard.detachedCountAtomic.load(std::memory_order_acquire) == 0u) continue;
-                std::array<RetiredItem, kMaxEntriesPerShard> retired{};
+                std::array<RetiredItem, kMaxRetiredBatch> retired{};
                 size_t count = 0u;
                 {
                     std::unique_lock<descriptor_bridge_detail::SrwLock> writeLock(shard.lock);
                     EvictShardLocked(shard, targetBytes, kMaxEntriesPerShard, false, !fullTeardown, retired, count);
+                    if (fullTeardown && shard.detachedCount > 0u) {
+                        for (size_t i = 0u; i < shard.detachedCount; ++i) {
+                            auto& item = shard.detached[i];
+                            if (item.logicalBytes != 0ull) {
+                                SubAtomicBytes(liveBytes_, item.logicalBytes);
+                            }
+                            if (item.shadow && count < retired.size()) {
+                                retired[count++] = RetiredItem{
+                                    std::move(item.shadow), item.allocWidth, false, item.isPlaced};
+                            }
+                            item = {};
+                        }
+                        SubAtomicBytes(detachedTotal_, shard.detachedCount);
+                        shard.detachedCount = 0u;
+                        shard.poolOwnedDetachedCount = 0u;
+                        shard.detachedCountAtomic.store(0u, std::memory_order_release);
+                    }
                 }
                 if (!fullTeardown) {
                     RecycleOrReleaseRetired(retired, count);
@@ -4340,8 +4481,8 @@ private:
             }
             if (fullTeardown) {
                 DrainFreeBucketsTo(0ull, true);
-                ReclaimUnusedPlacedHeaps();
             }
+            ReclaimUnusedPlacedHeaps();
             const UINT64 after = LiveBytes();
             return (before > after) ? (before - after) : 0ull;
         }
@@ -4397,17 +4538,20 @@ private:
             UINT64 logicalBytes = 0ull;
             UINT64 allocWidth = 0ull;
             bool isPlaced = false;
+            bool poolOwned = false;
         };
         struct PlacedHeapChunk {
             ComPtr<ID3D12Heap> heap;
             UINT64 sizeBytes = 0ull;
             UINT64 offsetBytes = 0ull;
+            bool isLargeClass = false;
         };
         struct Shard {
             mutable descriptor_bridge_detail::SrwLock lock{};
             std::unordered_map<Key, Entry, KeyHash> entries;
             std::array<DetachedItem, kMaxEntriesPerShard> detached{};
             size_t detachedCount = 0u;
+            size_t poolOwnedDetachedCount = 0u;
             std::atomic<uint32_t> detachedCountAtomic{0u};
             mutable std::atomic<uint64_t> clock{1ull};
             std::atomic<uint32_t> entryCount{0u};
@@ -4440,11 +4584,13 @@ private:
         bool TryCreatePlacedBuffer(
             ID3D12Device* device, UINT64 allocWidth, ComPtr<ID3D12Resource>& outRes) noexcept
         {
+            const bool isLargeClass = (allocWidth >= kLargePlacedClassBytes);
             ComPtr<ID3D12Heap> heap;
             UINT64 offset = 0ull;
             bool needNewHeap = false;
             UINT64 newChunkBytes = 0ull;
-            {
+            auto tryReserveSlotOrPlanHeap = [&](bool& outBudgetExhausted) noexcept -> bool {
+                outBudgetExhausted = false;
                 std::unique_lock<descriptor_bridge_detail::SrwLock> lock(placedHeapLock_);
                 if (placedDevice_ == nullptr) {
                     placedDevice_ = device;
@@ -4453,27 +4599,53 @@ private:
                     return false;
                 }
                 for (auto& chunk : placedHeaps_) {
-                    if (chunk.heap && chunk.offsetBytes + allocWidth <= chunk.sizeBytes) {
+                    if (chunk.heap && chunk.isLargeClass == isLargeClass &&
+                        chunk.offsetBytes + allocWidth <= chunk.sizeBytes) {
                         heap = chunk.heap;
                         offset = chunk.offsetBytes;
                         chunk.offsetBytes += allocWidth;
-                        break;
+                        return true;
                     }
                 }
-                if (!heap && placedHeapBytes_ < kMaxPlacedHeapBytes) {
-                    const UINT64 geomSize = placedHeaps_.empty()
-                        ? (4ull * 1024ull * 1024ull)
-                        : (placedHeaps_.size() == 1u
-                               ? (8ull * 1024ull * 1024ull)
-                               : (placedHeaps_.size() == 2u
-                                      ? (16ull * 1024ull * 1024ull)
-                                      : (32ull * 1024ull * 1024ull)));
+                if (placedHeapBytes_ < kMaxPlacedHeapBytes) {
+                    // Segregate small (64..256 KiB -> 4 MiB heaps) from large (512 KiB..8 MiB
+                    // -> 8 MiB heaps) so tiny long-lived shadows never pin large heaps and
+                    // empty 8 MiB heaps reclaim cleanly inside the 120 MiB L1 shadow budget.
+                    const UINT64 geomSize = isLargeClass
+                        ? (8ull * 1024ull * 1024ull)
+                        : (4ull * 1024ull * 1024ull);
                     const UINT64 rem = kMaxPlacedHeapBytes - placedHeapBytes_;
                     if (rem >= allocWidth) {
                         newChunkBytes = (std::min)(geomSize, rem);
                         newChunkBytes = (std::max)(newChunkBytes, allocWidth);
                         newChunkBytes &= ~(kMinPlacedBytes - 1ull);
                         needNewHeap = (newChunkBytes >= allocWidth);
+                        return true;
+                    }
+                }
+                outBudgetExhausted = true;
+                return true;
+            };
+            bool budgetExhausted = false;
+            if (!tryReserveSlotOrPlanHeap(budgetExhausted)) {
+                return false;
+            }
+            if (!heap && !needNewHeap && budgetExhausted) {
+                // First reclaim any already-empty placed heaps without disturbing freeBuckets_.
+                ReclaimUnusedPlacedHeaps();
+                budgetExhausted = false;
+                if (!tryReserveSlotOrPlanHeap(budgetExhausted)) {
+                    return false;
+                }
+                // If still exhausted while >= 8 idle placed buffers are pinning heaps, drain
+                // ONLY placed free-bucket items (preserving idle committed buffers!) before fallback.
+                if (!heap && !needNewHeap && budgetExhausted &&
+                    freePlacedItemCount_.load(std::memory_order_acquire) >= 8ull) {
+                    DrainFreeBucketsPlacedOnly();
+                    ReclaimUnusedPlacedHeaps();
+                    budgetExhausted = false;
+                    if (!tryReserveSlotOrPlanHeap(budgetExhausted)) {
+                        return false;
                     }
                 }
             }
@@ -4486,10 +4658,12 @@ private:
                 hd.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
                 ComPtr<ID3D12Heap> freshHeap;
                 if (SUCCEEDED(device->CreateHeap(&hd, IID_PPV_ARGS(freshHeap.GetAddressOf()))) && freshHeap) {
+                    pc_compat::pool_core::AttachVramBudgetTag(
+                        freshHeap.Get(), newChunkBytes, pc_compat::pool_core::PoolBudgetKind::Internal);
                     std::unique_lock<descriptor_bridge_detail::SrwLock> lock(placedHeapLock_);
                     if (placedDevice_ == device && placedHeapBytes_ + newChunkBytes <= kMaxPlacedHeapBytes) {
                         try {
-                            placedHeaps_.push_back(PlacedHeapChunk{freshHeap, newChunkBytes, allocWidth});
+                            placedHeaps_.push_back(PlacedHeapChunk{freshHeap, newChunkBytes, allocWidth, isLargeClass});
                             placedHeapBytes_ += newChunkBytes;
                             heap = std::move(freshHeap);
                             offset = 0ull;
@@ -4504,15 +4678,26 @@ private:
                 D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, allocWidth, 1u, 1u, 1u,
                 DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
-            return SUCCEEDED(device->CreatePlacedResource(
-                       heap.Get(), offset, &resDesc,
-                       D3D12_RESOURCE_STATE_COMMON, nullptr,
-                       IID_PPV_ARGS(outRes.GetAddressOf()))) && outRes != nullptr;
+            ComPtr<ID3D12Resource> created;
+            if (FAILED(device->CreatePlacedResource(
+                    heap.Get(), offset, &resDesc,
+                    D3D12_RESOURCE_STATE_COMMON, nullptr,
+                    IID_PPV_ARGS(created.GetAddressOf()))) || !created) {
+                return false;
+            }
+            static constexpr GUID kPlacedResourceParentHeapGuid{
+                0x4ae1ef3au, 0x5e49u, 0x4e52u, {0x9du, 0x97u, 0x19u, 0x17u, 0x6du, 0xb3u, 0x08u, 0xe7u}};
+            if (FAILED(created->SetPrivateDataInterface(kPlacedResourceParentHeapGuid, heap.Get()))) {
+                return false;
+            }
+            outRes = std::move(created);
+            return true;
         }
 
-        void ReclaimUnusedPlacedHeaps() noexcept
+        bool ReclaimUnusedPlacedHeaps() noexcept
         {
             std::vector<ComPtr<ID3D12Heap>> retiredHeaps;
+            bool reclaimedAny = false;
             std::unique_lock<descriptor_bridge_detail::SrwLock> lock(placedHeapLock_);
             for (auto it = placedHeaps_.begin(); it != placedHeaps_.end();) {
                 if (!it->heap || pool_core::IsComExclusivelyOwned(it->heap.Get())) {
@@ -4520,10 +4705,110 @@ private:
                         ? (placedHeapBytes_ - it->sizeBytes) : 0ull;
                     try { retiredHeaps.push_back(std::move(it->heap)); } catch (...) {}
                     it = placedHeaps_.erase(it);
+                    reclaimedAny = true;
                 } else {
                     ++it;
                 }
             }
+            return reclaimedAny;
+        }
+
+        bool TryRecycleExclusiveEntry(
+            size_t startShard, UINT64 targetAllocWidth,
+            ComPtr<ID3D12Resource>& outRes, bool& outIsPlaced) noexcept
+        {
+            for (size_t offset = 0u; offset < kShardCount; ++offset) {
+                Shard& s = shards_[(startShard + offset) & (kShardCount - 1u)];
+                if (s.entryCount.load(std::memory_order_acquire) == 0u) continue;
+                std::unique_lock<descriptor_bridge_detail::SrwLock> slock(s.lock);
+                auto oldest = s.entries.end();
+                uint64_t oldestUse = UINT64_MAX;
+                for (auto it = s.entries.begin(); it != s.entries.end(); ++it) {
+                    if (it->second.allocWidth == targetAllocWidth &&
+                        !it->second.poolOwned.load(std::memory_order_acquire) &&
+                        it->second.shadow &&
+                        pool_core::IsComExclusivelyOwned(it->second.shadow.Get())) {
+                        const uint64_t u = it->second.lastUse.load(std::memory_order_relaxed);
+                        if (oldest == s.entries.end() || u < oldestUse) {
+                            oldest = it;
+                            oldestUse = u;
+                        }
+                    }
+                }
+                if (oldest != s.entries.end()) {
+                    outRes = std::move(oldest->second.shadow);
+                    outIsPlaced = oldest->second.isPlaced;
+                    SubAtomicBytes(liveBytes_, oldest->second.logicalBytes);
+                    s.entries.erase(oldest);
+                    RebuildSrcBloomLocked(s);
+                    s.entryCount.store(static_cast<uint32_t>(s.entries.size()),
+                                       std::memory_order_release);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        bool EvictExclusiveEntriesForReclaim() noexcept
+        {
+            // Throttle fruitless full-pool scans when all placed heaps are pinned by
+            // live buffers (retry every 32 misses or immediately if placed free items exist).
+            if (freePlacedItemCount_.load(std::memory_order_acquire) == 0ull) {
+                uint64_t skip = placedReclaimThrottle_.load(std::memory_order_relaxed);
+                while (skip != 0ull) {
+                    if (placedReclaimThrottle_.compare_exchange_weak(
+                            skip, skip - 1ull, std::memory_order_relaxed, std::memory_order_relaxed)) {
+                        if (skip > 1ull) {
+                            return false;
+                        }
+                        break;
+                    }
+                }
+            }
+            bool evictedAny = false;
+            for (Shard& s : shards_) {
+                if (s.entryCount.load(std::memory_order_acquire) == 0u) continue;
+                std::array<ComPtr<ID3D12Resource>, kMaxEntriesPerShard> toDrop{};
+                size_t dropCount = 0u;
+                {
+                    std::unique_lock<descriptor_bridge_detail::SrwLock> slock(s.lock);
+                    bool erasedInShard = false;
+                    for (auto it = s.entries.begin(); it != s.entries.end();) {
+                        // Only evict placed entries; destroying non-placed committed buffers
+                        // can never free a placed heap and would defeat committed recycling.
+                        if (it->second.isPlaced &&
+                            !it->second.poolOwned.load(std::memory_order_acquire) &&
+                            it->second.shadow &&
+                            pool_core::IsComExclusivelyOwned(it->second.shadow.Get())) {
+                            SubAtomicBytes(liveBytes_, it->second.logicalBytes);
+                            if (dropCount < toDrop.size()) {
+                                toDrop[dropCount++] = std::move(it->second.shadow);
+                            }
+                            it = s.entries.erase(it);
+                            erasedInShard = true;
+                            evictedAny = true;
+                        } else {
+                            ++it;
+                        }
+                    }
+                    if (erasedInShard) {
+                        RebuildSrcBloomLocked(s);
+                        s.entryCount.store(static_cast<uint32_t>(s.entries.size()),
+                                           std::memory_order_release);
+                    }
+                }
+            }
+            const bool hadPlacedFree = (freePlacedItemCount_.load(std::memory_order_acquire) != 0ull);
+            if (!evictedAny && !hadPlacedFree) {
+                placedReclaimThrottle_.store(32ull, std::memory_order_relaxed);
+                return false;
+            }
+            if (hadPlacedFree) {
+                DrainFreeBucketsPlacedOnly();
+            }
+            const bool reclaimed = ReclaimUnusedPlacedHeaps();
+            placedReclaimThrottle_.store(reclaimed ? 0ull : 32ull, std::memory_order_relaxed);
+            return reclaimed;
         }
 
         static void ComputeSrcBloomBits(
@@ -4600,7 +4885,9 @@ private:
             FreeItem popped = std::move(bucket.items.back());
             bucket.items.pop_back();
             SubAtomicBytes(freeItemCount_, 1ull);
-            if (!popped.isPlaced) {
+            if (popped.isPlaced) {
+                SubAtomicBytes(freePlacedItemCount_, 1ull);
+            } else {
                 SubAtomicBytes(idleCommittedBytes_, allocWidth);
                 SubAtomicBytes(liveBytes_, allocWidth);
             }
@@ -4634,14 +4921,16 @@ private:
                 return false;
             }
             freeItemCount_.fetch_add(1ull, std::memory_order_release);
-            if (!isPlaced) {
+            if (isPlaced) {
+                freePlacedItemCount_.fetch_add(1ull, std::memory_order_release);
+            } else {
                 idleCommittedBytes_.fetch_add(allocWidth, std::memory_order_release);
                 liveBytes_.fetch_add(allocWidth, std::memory_order_release);
             }
             return true;
         }
 
-        void RecycleOrReleaseRetired(std::array<RetiredItem, kMaxEntriesPerShard>& items, size_t count) noexcept
+        void RecycleOrReleaseRetired(std::array<RetiredItem, kMaxRetiredBatch>& items, size_t count) noexcept
         {
             for (size_t i = 0u; i < count; ++i) {
                 auto& item = items[i];
@@ -4651,6 +4940,31 @@ private:
                         BucketIndexFor(item.allocWidth), item.allocWidth, item.isPlaced, item.shadow));
                 }
                 item.shadow.Reset();
+            }
+        }
+
+        void DrainFreeBucketsPlacedOnly() noexcept
+        {
+            if (freePlacedItemCount_.load(std::memory_order_acquire) == 0ull) return;
+            for (size_t idx = 0u; idx < kBucketCount; ++idx) {
+                if (freePlacedItemCount_.load(std::memory_order_acquire) == 0ull) break;
+                std::vector<ComPtr<ID3D12Resource>> toRelease;
+                {
+                    auto& bucket = freeBuckets_[idx];
+                    std::unique_lock<descriptor_bridge_detail::SrwLock> lock(bucket.lock);
+                    size_t dst = 0u;
+                    for (size_t i = 0u; i < bucket.items.size(); ++i) {
+                        if (!bucket.items[i].isPlaced) {
+                            if (dst != i) bucket.items[dst] = std::move(bucket.items[i]);
+                            ++dst;
+                        } else {
+                            SubAtomicBytes(freeItemCount_, 1ull);
+                            SubAtomicBytes(freePlacedItemCount_, 1ull);
+                            try { toRelease.push_back(std::move(bucket.items[i].res)); } catch (...) {}
+                        }
+                    }
+                    bucket.items.resize(dst);
+                }
             }
         }
 
@@ -4674,7 +4988,9 @@ private:
                             FreeItem it = std::move(bucket.items.back());
                             bucket.items.pop_back();
                             SubAtomicBytes(freeItemCount_, 1ull);
-                            if (!it.isPlaced) {
+                            if (it.isPlaced) {
+                                SubAtomicBytes(freePlacedItemCount_, 1ull);
+                            } else {
                                 SubAtomicBytes(idleCommittedBytes_, allocWidth);
                                 SubAtomicBytes(liveBytes_, allocWidth);
                             }
@@ -4701,14 +5017,19 @@ private:
 
         void ReclaimDetachedShardLocked(
             Shard& shard,
-            std::array<RetiredItem, kMaxEntriesPerShard>& reclaimed,
+            std::array<RetiredItem, kMaxRetiredBatch>& reclaimed,
             size_t& reclaimedCount) noexcept
         {
             size_t i = 0u;
             while (i < shard.detachedCount && reclaimedCount < reclaimed.size()) {
                 auto& item = shard.detached[i];
                 if (!item.shadow || pool_core::IsComExclusivelyOwned(item.shadow.Get())) {
-                    SubAtomicBytes(liveBytes_, item.logicalBytes);
+                    if (item.logicalBytes != 0ull) {
+                        SubAtomicBytes(liveBytes_, item.logicalBytes);
+                    }
+                    if (item.poolOwned && shard.poolOwnedDetachedCount > 0u) {
+                        --shard.poolOwnedDetachedCount;
+                    }
                     if (item.shadow) {
                         reclaimed[reclaimedCount++] = RetiredItem{
                             std::move(item.shadow), item.allocWidth, true, item.isPlaced};
@@ -4729,7 +5050,7 @@ private:
 
         void EvictShardLocked(Shard& shard, UINT64 targetBytes, size_t targetEntries,
                               bool allowExternalOnSlotCap, bool allowRecycleOnSlotCap,
-                              std::array<RetiredItem, kMaxEntriesPerShard>& retired,
+                              std::array<RetiredItem, kMaxRetiredBatch>& retired,
                               size_t& retiredCount) noexcept
         {
             if (shard.detachedCount > 0u) {
@@ -4737,7 +5058,7 @@ private:
             }
             bool evictedAny = false;
             while (LiveBytes() > targetBytes ||
-                   shard.entries.size() + shard.detachedCount > targetEntries) {
+                   shard.entries.size() + shard.poolOwnedDetachedCount > targetEntries) {
                 auto oldest = shard.entries.end();
                 uint64_t oldestUse = UINT64_MAX;
                 bool isExclusive = false;
@@ -4755,7 +5076,7 @@ private:
                 }
                 if (oldest == shard.entries.end() && allowExternalOnSlotCap &&
                     LiveBytes() <= targetBytes &&
-                    shard.entries.size() + shard.detachedCount > targetEntries) {
+                    shard.entries.size() + shard.poolOwnedDetachedCount > targetEntries) {
                     for (auto it = shard.entries.begin(); it != shard.entries.end(); ++it) {
                         if (!it->second.poolOwned.load(std::memory_order_acquire) &&
                             it->second.shadow) {
@@ -4772,11 +5093,20 @@ private:
                 const UINT64 lBytes = oldest->second.logicalBytes;
                 const UINT64 aWidth = oldest->second.allocWidth;
                 const bool placed = oldest->second.isPlaced;
-                const bool canRecycle = allowRecycleOnSlotCap && isExclusive &&
-                    (placed || LiveBytes() <= targetBytes);
-                if (retiredCount < retired.size()) {
-                    retired[retiredCount++] = RetiredItem{
-                        std::move(oldest->second.shadow), aWidth, canRecycle, placed};
+                if (!isExclusive && placed && allowRecycleOnSlotCap &&
+                    oldest->second.shadow && shard.detachedCount < kMaxEntriesPerShard) {
+                    shard.detached[shard.detachedCount++] = DetachedItem{
+                        std::move(oldest->second.shadow), 0ull, aWidth, true, false};
+                    shard.detachedCountAtomic.store(
+                        static_cast<uint32_t>(shard.detachedCount), std::memory_order_release);
+                    detachedTotal_.fetch_add(1ull, std::memory_order_release);
+                } else {
+                    const bool canRecycle = allowRecycleOnSlotCap && isExclusive &&
+                        (placed || LiveBytes() <= targetBytes);
+                    if (retiredCount < retired.size()) {
+                        retired[retiredCount++] = RetiredItem{
+                            std::move(oldest->second.shadow), aWidth, canRecycle, placed};
+                    }
                 }
                 SubAtomicBytes(liveBytes_, lBytes);
                 shard.entries.erase(oldest);
@@ -4799,7 +5129,9 @@ private:
         std::atomic<UINT64> liveBytes_{0ull};
         std::atomic<UINT64> idleCommittedBytes_{0ull};
         std::atomic<UINT64> freeItemCount_{0ull};
+        std::atomic<UINT64> freePlacedItemCount_{0ull};
         std::atomic<UINT64> detachedTotal_{0ull};
+        std::atomic<uint64_t> placedReclaimThrottle_{0ull};
         mutable std::atomic<uint64_t> hits_{0ull};
         mutable std::atomic<uint64_t> recycled_{0ull};
         mutable std::atomic<uint64_t> placed_{0ull};
@@ -4817,7 +5149,7 @@ private:
     // Lock hierarchy (strict): stripes[s].lock -> purgeRingLock (shared leaf on rare slow path).
     // PurgeOverflowResource releases purgeRingLock BEFORE acquiring any stripes[s].lock.
     struct OverflowDescriptorCache final {
-        static constexpr uint32_t kSetCount = 16384u;
+        static constexpr uint32_t kSetCount = 4096u;
         static constexpr uint32_t kWays = 4u;
         static constexpr uint32_t kSlotCount = kSetCount * kWays;
         static constexpr uint32_t kStripeCount = 128u;
@@ -4829,7 +5161,7 @@ private:
         static_assert((kWays & (kWays - 1u)) == 0u, "kWays must be power of 2");
         static_assert((kStripeCount & (kStripeCount - 1u)) == 0u, "kStripeCount must be power of 2");
         static_assert(kStripeCount == 128u, "stripeMask[2] assumes 128 stripes");
-        static_assert(kSetsPerStripe == 128u, "stripe shift assumes 128 sets per stripe");
+        static_assert(kSetsPerStripe == 32u, "stripe shift assumes 32 sets per stripe");
         static_assert((kPurgeRingSize & (kPurgeRingSize - 1u)) == 0u, "kPurgeRingSize must be power of 2");
 
         static constexpr uint8_t kFlagValid              = 1u << 0u;
@@ -4881,7 +5213,7 @@ private:
             uintptr_t ptr1 = 0u;
         };
 
-        static constexpr uint32_t StripeForSet(uint32_t setIdx) noexcept { return setIdx >> 7u; }
+        static constexpr uint32_t StripeForSet(uint32_t setIdx) noexcept { return setIdx >> 5u; }
 
         static void ComputeBloomBits(
             const ID3D12Resource* res, uint32_t& w0, uint64_t& m0, uint32_t& w1, uint64_t& m1) noexcept
@@ -5245,7 +5577,10 @@ private:
                                 CpuMirrorToken& outRealToken,
                                 PendingRawMaterializeResult* outResult,
                                 std::shared_ptr<const MirrorViewRecord>* outRecord = nullptr,
-                                PendingRawEpochStamp* outStamp = nullptr) const noexcept;
+                                PendingRawEpochStamp* outStamp = nullptr,
+                                bool allowReviveOrigin = true) const noexcept;
+    void TryReviveEvictedDirectOriginSlot(
+        const CpuMirrorToken& pendingTok, const CpuMirrorToken& resolvedTok) const noexcept;
     std::shared_ptr<const MirrorViewRecord> LookupCpuMirrorViewRecord(const CpuMirrorToken& tok) const noexcept;
 
     std::mutex nullHeapMutex_;
@@ -5291,6 +5626,9 @@ private:
     uint8_t pendingRawSeqPad1_[56]{};
     mutable std::atomic<uint64_t> shaderVisiblePendingRawDirtyCount_{0ull};
     uint8_t pendingRawSeqPad2_[56]{};
+    mutable std::atomic<uint64_t> shaderVisibleVaRebindDirtyCount_{0ull};
+    mutable std::atomic<uint64_t> shaderVisibleDirectDirtyCount_{0ull};
+    mutable std::atomic<int64_t> shaderVisibleLazyCount_{0};
     mutable std::atomic<uint64_t> shaderVisibleDeferredTexPendingCount_{0ull};
     uint8_t pendingRawSeqPad4_[56]{};
     mutable std::atomic<int64_t> totalUavShadowCount_{0};
@@ -5316,6 +5654,35 @@ private:
     };
     mutable std::array<PendingRawVaShard, kPendingRawVaShardCount> pendingRawVaShards_{};
     mutable std::unique_ptr<std::atomic<uint64_t>[]> pendingRawVaPointMemo_;
+
+    // Lock-free 32 KiB per-slot hint bitmap (262,144 exact slots, >2x GTA6 maxDir)
+    // tracking direct-visible buffer SRV/UAV slots stamped with ComputeEvictedTokenSig.
+    // Lets ResolvePendingRawToken skip non-evicted slots in 1 atomic load (~1 ns) while
+    // reviving actively-drawn evicted bindless slots on demand without cold-slot livelock.
+    static constexpr uint32_t kEvictedDirectBufHintSlots = 262144u;
+    static constexpr uint32_t kEvictedDirectBufHintWords = kEvictedDirectBufHintSlots / 64u;
+    mutable std::array<std::atomic<uint64_t>, kEvictedDirectBufHintWords> evictedDirectBufHintBits_{};
+
+    void SetEvictedDirectBufSlotHint(UINT slot) const noexcept
+    {
+        const uint32_t idx = slot & (kEvictedDirectBufHintSlots - 1u);
+        evictedDirectBufHintBits_[idx >> 6u].fetch_or(
+            uint64_t{1} << (idx & 63u), std::memory_order_release);
+    }
+
+    bool HasEvictedDirectBufSlotHint(UINT slot) const noexcept
+    {
+        const uint32_t idx = slot & (kEvictedDirectBufHintSlots - 1u);
+        return (evictedDirectBufHintBits_[idx >> 6u].load(std::memory_order_acquire) &
+                (uint64_t{1} << (idx & 63u))) != 0ull;
+    }
+
+    void ClearEvictedDirectBufSlotHint(UINT slot) const noexcept
+    {
+        const uint32_t idx = slot & (kEvictedDirectBufHintSlots - 1u);
+        evictedDirectBufHintBits_[idx >> 6u].fetch_and(
+            ~(uint64_t{1} << (idx & 63u)), std::memory_order_release);
+    }
 
     static UINT64 ExtractPendingRawTitleVa(const void* viewBytes, uint8_t viewLen) noexcept
     {

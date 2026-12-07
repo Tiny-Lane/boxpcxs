@@ -4,6 +4,7 @@
 #include "queue_submission_packet.h"
 #include "queue_recorded_sync.h"
 #include "queue_value_index.h"
+#include "../uma/uma_buffer_refresh.h"
 #include "../../memory/scarlett_texture_readback.h"
 
 #include <atomic>
@@ -363,6 +364,7 @@ public:
         ComPtr<ID3D12Device> device;
         Point point;
         std::vector<pc_compat::ReadbackPublicationRange> ranges;
+        std::vector<DeferredUmaSyncRange> sourcedRanges;
         HRESULT error = S_OK;
     };
 
@@ -377,6 +379,19 @@ public:
         void Finish(bool attached, HRESULT status) noexcept;
         ~ReadbackOrderGuard();
     };
+
+    // Fast lock-free check before collecting consumer ranges for deferred UMA sync.
+    [[nodiscard]] bool HasPendingReadbacks() const noexcept
+    {
+        return pendingReadbackCount_.load(std::memory_order_acquire) != 0u;
+    }
+
+    // Waits for any in-flight GPU->CPU readback publication on `device` (same-queue
+    // OR cross-queue) produced by a DIFFERENT native resource whose physical/VA ranges
+    // overlap `consumerRanges` (LARP touches_other rule), without holding queue locks.
+    HRESULT WaitForOverlappingReadbacks(
+        ID3D12Device* device,
+        std::span<const DeferredUmaSyncRange> consumerRanges) noexcept;
 
     // Serialize native Execute/attach and title Signal on the same queue. The
     // retirement worker never takes this lock, so it can finish publication independently.
@@ -410,6 +425,7 @@ private:
 
     std::mutex readbackOrderMutex_;
     std::vector<PendingReadbacks> pendingReadbacks_;
+    std::atomic<size_t> pendingReadbackCount_{0u};
     std::mutex mutex_;
     std::unordered_map<ScarlettCommandQueue*, Entry> entries_;
 };

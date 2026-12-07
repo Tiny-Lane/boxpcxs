@@ -179,8 +179,10 @@ bool RunCoreAbiAndStreamingTests(PFN_DSTORAGE_GET_FACTORY pfnGetFactory, const s
         using SetStgFn = HRESULT(STDMETHODCALLTYPE*)(IDStorageFactoryX*, UINT32);
         if (!Check(reinterpret_cast<SetAffFn>(vt[0x30u / 8u])(factoryX.Get(), 0ULL) == S_OK &&
                    reinterpret_cast<SetStgFn>(vt[0x40u / 8u])(factoryX.Get(), 123u) ==
-                       E_DSTORAGE_INVALID_STAGING_BUFFER_SIZE,
-                   "IDStorageFactoryX vtable +0x30/+0x40 ABI")) return false;
+                       E_DSTORAGE_INVALID_STAGING_BUFFER_SIZE &&
+                   reinterpret_cast<SetStgFn>(vt[0x40u / 8u])(
+                       factoryX.Get(), DSTORAGE_STAGING_BUFFER_SIZE_32MB) == S_OK,
+                   "IDStorageFactoryX vtable +0x30/+0x40 ABI & 32 MiB staging size")) return false;
         reinterpret_cast<SetDbgFn>(vt[0x38u / 8u])(factoryX.Get(), DSTORAGE_DEBUG_SHOW_ERRORS);
     }
 

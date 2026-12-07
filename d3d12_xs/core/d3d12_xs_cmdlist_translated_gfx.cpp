@@ -12,6 +12,7 @@
 #include "cmdlist/cmdlist_core_internal.h"
 #include "uma/uma_buffer_refresh.h"
 #include "uma/uma_native_root_cbv.h"
+#include "../memory/scarlett_texture_readback.h"
 #include "../scarlett_gpu_written_tracker.h"
 #include "../scarlett_sync_diagnostics.h"
 #include "../hwrt/scarlett_hwrt.h"
@@ -854,7 +855,29 @@ void SyncBoundCrossFormatAliasTwinsForGfxDraw(
     }
 }
 
-void ApplyTableAliasAccess(TranslatedResolvers& state, const cmdlist_binding_detail::AliasTableAccess& access)
+void AppendUniqueBufferUavWriter(
+    std::vector<ComputeBufferAliasWriter>& dst,
+    const ComputeBufferAliasWriter& writer)
+{
+    if (!writer.resource || writer.begin >= writer.end) {
+        return;
+    }
+    for (const auto& existing : dst) {
+        if (existing.resource == writer.resource &&
+            existing.begin == writer.begin &&
+            existing.end == writer.end &&
+            existing.shadow == writer.shadow) {
+            return;
+        }
+    }
+    dst.push_back(writer);
+}
+
+void ApplyTableAliasAccess(
+    TranslatedResolvers& state,
+    const cmdlist_binding_detail::AliasTableAccess& access,
+    bool snapshotBounds,
+    bool tableMayAccessUav)
 {
     state.incompleteTableAccess |= !access.complete;
     SyncBoundCrossFormatAliasTwinsForGfxDraw(
@@ -864,6 +887,54 @@ void ApplyTableAliasAccess(TranslatedResolvers& state, const cmdlist_binding_det
         cmdlist_binding_detail::AppendUniqueResource(state.aliasTwinWrittenSources, writer);
     }
     state.aliasTwinWrittenSourceCount = static_cast<UINT>(state.aliasTwinWrittenSources.size());
+    if (tableMayAccessUav && gfx::MayWriteGraphicsBufferUav(state.plan) && !access.writerBounds.empty()) {
+        std::array<ComputeBufferAliasWriter, 16u> stackWriters{};
+        std::array<ID3D12Resource*, 16u> stackUnbounded{};
+        std::vector<ComputeBufferAliasWriter> heapWriters;
+        std::vector<ID3D12Resource*> heapUnbounded;
+        UINT writerCount = 0u;
+        UINT unboundedCount = 0u;
+        for (const auto& rawWriter : access.writerBounds) {
+            if (!rawWriter.resource) {
+                continue;
+            }
+            const ComputeBufferAliasWriter writer = snapshotBounds
+                ? rawWriter
+                : ComputeBufferAliasWriter{rawWriter.resource};
+            if (writer.begin >= writer.end) {
+                continue;
+            }
+            AppendUniqueBufferUavWriter(state.bufferUavWriters, writer);
+            if (writerCount < stackWriters.size()) {
+                stackWriters[writerCount++] = writer;
+            } else {
+                if (heapWriters.empty()) {
+                    heapWriters.assign(stackWriters.begin(), stackWriters.end());
+                }
+                heapWriters.push_back(writer);
+            }
+            if (writer.end == UINT64_MAX) {
+                if (unboundedCount < stackUnbounded.size()) {
+                    stackUnbounded[unboundedCount++] = writer.resource;
+                } else {
+                    if (heapUnbounded.empty()) {
+                        heapUnbounded.assign(stackUnbounded.begin(), stackUnbounded.end());
+                    }
+                    heapUnbounded.push_back(writer.resource);
+                }
+            }
+        }
+        const auto writerSpan = heapWriters.empty()
+            ? std::span<const ComputeBufferAliasWriter>{stackWriters.data(), writerCount}
+            : std::span<const ComputeBufferAliasWriter>{heapWriters.data(), heapWriters.size()};
+        const auto unboundedSpan = heapUnbounded.empty()
+            ? std::span<ID3D12Resource* const>{stackUnbounded.data(), unboundedCount}
+            : std::span<ID3D12Resource* const>{heapUnbounded.data(), heapUnbounded.size()};
+        if (!writerSpan.empty() || !unboundedSpan.empty()) {
+            PrepareSelectiveComputeUavReadbacks(&state.list, writerSpan, unboundedSpan);
+            state.recordedUmaUploads = true;
+        }
+    }
 }
 
 } // namespace
@@ -1199,6 +1270,7 @@ try
             if (active) {
                 active->aliasAccess.boundTwins.clear();
                 active->aliasAccess.writers.clear();
+                active->aliasAccess.writerBounds.clear();
                 active->aliasAccess.textures.clear();
             }
             if (tls) {
@@ -1336,7 +1408,10 @@ try
     }
     if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && (tableMayAccessTextureSrv || tableMayAccessUav)) {
         const UINT aliasSpan = lease ? (std::min)(resolvedCount, lease->Count()) : resolvedCount;
+        const bool snapshotBounds = lease && lease->HasPublishedUavBindings();
+        const bool hasPublishedUavs = snapshotBounds && !lease->PublishedUavBindings().empty();
         const bool aliasFreeFast =
+            !hasPublishedUavs &&
             !pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().HasActiveTwins() &&
             postScan && postScan->valid &&
             !postScan->hasNonTokenNonZero && !postScan->hasLazyToken &&
@@ -1345,8 +1420,9 @@ try
         if (!aliasFreeFast) {
             cmdlist_binding_detail::ScanTableAliasAccessInto(
                 state.list.descriptors.get(), titleHandle, aliasSpan,
-                postScan, true, false, postPreScanned, activeScratch->aliasAccess);
-            ApplyTableAliasAccess(state, activeScratch->aliasAccess);
+                postScan, true, false, postPreScanned, activeScratch->aliasAccess,
+                nullptr, lease.Get());
+            ApplyTableAliasAccess(state, activeScratch->aliasAccess, snapshotBounds, tableMayAccessUav);
         }
     }
     if (tableCount == 8u && TraceTranslatedGfxDrawsEnabled()) {
@@ -1593,7 +1669,8 @@ try
         try {
             ApplyTableAliasAccess(state, cmdlist_binding_detail::ScanTableAliasAccess(
                 state.list.descriptors.get(), rangeHandle, rangeCount,
-                rangeScan, true, false, rangePreScanned));
+                rangeScan, true, false, rangePreScanned),
+                /*snapshotBounds=*/false, /*tableMayAccessUav=*/true);
             return true;
         } catch (...) {
             state.lastTableResolveHr = E_OUTOFMEMORY;
@@ -1924,6 +2001,27 @@ bool ResolveRootVa(void* context, UINT64 titleVa, D3D12_ROOT_PARAMETER_TYPE type
             state.umaUavResources.resize(state.umaUavCount);
             cmdlist_binding_detail::AppendUniqueResource(state.umaUavResources, out.resource.Get());
             state.umaUavCount = static_cast<UINT>(state.umaUavResources.size());
+            if (gfx::MayWriteGraphicsBufferUav(state.plan)) {
+                ComputeBufferAliasWriter rootWriter{out.resource.Get()};
+                const UINT64 baseVa = out.resource->GetGPUVirtualAddress();
+                if (baseVa != 0ull && out.gpuVirtualAddress >= baseVa && out.remainingBytes != 0ull) {
+                    const UINT64 offset = out.gpuVirtualAddress - baseVa;
+                    const UINT64 bytes = out.remainingBytes & ~3ull;
+                    if (bytes != 0ull && offset <= UINT64_MAX - bytes) {
+                        rootWriter.begin = offset;
+                        rootWriter.end = offset + bytes;
+                    }
+                }
+                AppendUniqueBufferUavWriter(state.bufferUavWriters, rootWriter);
+                ID3D12Resource* const rawRes = out.resource.Get();
+                PrepareSelectiveComputeUavReadbacks(
+                    &state.list,
+                    std::span<const ComputeBufferAliasWriter>{&rootWriter, 1u},
+                    rootWriter.end == UINT64_MAX
+                        ? std::span<ID3D12Resource* const>{&rawRes, 1u}
+                        : std::span<ID3D12Resource* const>{});
+                state.recordedUmaUploads = true;
+            }
         } catch (...) {
             return false;
         }
@@ -2623,6 +2721,8 @@ void BindTranslatedOutputAndRasterStateImpl(
                 const auto& att = list.clearAttachments.color[i];
                 cache.boundRtvHandles[i] = rtvHandles[i];
                 cache.boundRtvResources[i] = activeRtvResources[i];
+                pc_compat::MappedTextureReadbackHub::NoteCandidateWrite(
+                    list.mappedTexReadbackWrites, activeRtvResources[i]);
                 cache.boundRtvFormats[i] = att.format;
                 cache.boundRtvRanges[i] = AttachmentViewRange(att);
             }
@@ -2794,7 +2894,38 @@ void BindTranslatedOutputAndRasterState(
     BindTranslatedOutputAndRasterStateImpl(list, plan, true);
 }
 
-// Merges post-draw UMA UAV barriers and RT/DS restore barriers into a single ResourceBarrier call.
+bool CollectUniquePostDrawUavs(
+    const TranslatedResolvers& resolvers,
+    std::array<ID3D12Resource*, 16u>& outUnique,
+    UINT& outCount) noexcept
+{
+    outCount = 0u;
+    bool overflow = false;
+    const auto addUav = [&](ID3D12Resource* res) noexcept {
+        if (!res || overflow) {
+            return;
+        }
+        for (UINT i = 0u; i < outCount; ++i) {
+            if (outUnique[i] == res) {
+                return;
+            }
+        }
+        if (outCount >= outUnique.size()) {
+            overflow = true;
+            return;
+        }
+        outUnique[outCount++] = res;
+    };
+    for (UINT i = 0u; i < resolvers.umaUavCount; ++i) {
+        addUav(resolvers.umaUavResources[i]);
+    }
+    for (UINT i = 0u; i < resolvers.aliasTwinWrittenSourceCount; ++i) {
+        addUav(resolvers.aliasTwinWrittenSources[i]);
+    }
+    return overflow;
+}
+
+// Merges post-draw UMA/table UAV barriers and RT/DS restore barriers into a single ResourceBarrier call.
 void EmitMergedPostDrawBarriers(
     ID3D12GraphicsCommandList* desktop,
     bool recorded,
@@ -2802,23 +2933,25 @@ void EmitMergedPostDrawBarriers(
     const D3D12_RESOURCE_BARRIER* postBarriers,
     UINT postBarrierCount) noexcept
 {
-    const UINT uavCount = recorded ? resolvers.umaUavCount : 0u;
-    if (uavCount == 0u && postBarrierCount == 0u) {
+    std::array<ID3D12Resource*, 16u> uniqueUavs{};
+    UINT uavCount = 0u;
+    const bool overflowUavs = recorded && CollectUniquePostDrawUavs(resolvers, uniqueUavs, uavCount);
+    if (uavCount == 0u && !overflowUavs && postBarrierCount == 0u) {
         return;
     }
-    if (uavCount == 0u) {
+    if (uavCount == 0u && !overflowUavs) {
         desktop->ResourceBarrier(postBarrierCount, postBarriers);
         return;
     }
     std::array<D3D12_RESOURCE_BARRIER, 16u + D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 2u> merged{};
     UINT total = 0u;
-    if (uavCount > 16u) {
+    if (overflowUavs) {
         // A global barrier covers the full writer set when it exceeds the small batch.
         merged[total++].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
     } else {
         for (UINT i = 0u; i < uavCount; ++i) {
             merged[total].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-            merged[total].UAV.pResource = resolvers.umaUavResources[i];
+            merged[total].UAV.pResource = uniqueUavs[i];
             ++total;
         }
     }
@@ -3312,14 +3445,14 @@ void InvalidateIndirectBatchAfterGraphics(
     }
     auto* const scratch = list.indirectClampScratch.get();
     if (scratch) {
-        if (resolvers.umaUavCount > 16u) {
+        std::array<ID3D12Resource*, 16u> uniqueUavs{};
+        UINT uavCount = 0u;
+        if (CollectUniquePostDrawUavs(resolvers, uniqueUavs, uavCount)) {
             scratch->NoteGlobalUavBarrierEmittedForGeneration(
                 list.recordingGeneration, list.indirectClampBarrierEpoch);
         } else if (scratch->RecordingGeneration() == list.recordingGeneration) {
-            for (UINT i = 0u; i < resolvers.umaUavCount; ++i) {
-                if (auto* resource = resolvers.umaUavResources[i]) {
-                    scratch->NoteResourceUavBarrierEmitted(resource);
-                }
+            for (UINT i = 0u; i < uavCount; ++i) {
+                scratch->NoteResourceUavBarrierEmitted(uniqueUavs[i]);
             }
         }
     }
@@ -3337,6 +3470,7 @@ void InvalidateIndirectBatchAfterGraphics(
         for (UINT i = 0u; i < resolvers.aliasTwinWrittenSourceCount; ++i) {
             if (auto* resource = resolvers.aliasTwinWrittenSources[i]) {
                 list.NotifyIndirectClampBarrierOrWrite(resource, /*marksUnrestoredDefaultWrite=*/false);
+                scratch->NoteResourceUavBarrierEmitted(resource);
             }
         }
         if (!scratch->HasOpenLiveBatch()) {
@@ -3356,12 +3490,33 @@ void InvalidateIndirectBatchAfterGraphics(
 }
 
 void MarkCrossFormatAliasSourcesAfterGfxDraw(
-    const ScarlettCommandList& list,
+    ScarlettCommandList& list,
     const cache::TranslatedGraphicsPlan& plan,
     const TranslatedResolvers& resolvers) noexcept
 {
     // Indirect producer diagnostics report candidate buffer writers.
     if (gfx::MayWriteGraphicsBufferUav(plan)) {
+        if (!resolvers.bufferUavWriters.empty()) {
+            ComPtr<ID3D12Device> devHold;
+            ID3D12Device* const dev = ResolveDesktopDevice(list, devHold);
+            for (const auto& writer : resolvers.bufferUavWriters) {
+                if (writer.resource && writer.begin < writer.end) {
+                    RecordListDeferredGpuWriteRange(
+                        dev, &list, list.bindingIdentity, list.recordingGeneration,
+                        writer.resource, writer.begin, writer.end);
+                }
+            }
+            try {
+                std::vector<ComputeBufferAliasCopy> aliasCopies;
+                if (SUCCEEDED(PrepareComputeUavCrossAliasCopies(&list, resolvers.bufferUavWriters, aliasCopies)) &&
+                    !aliasCopies.empty()) {
+                    ScopedDeferredGpuWriteList deferredAliasScope(
+                        dev, &list, list.bindingIdentity, list.recordingGeneration);
+                    PropagateSelectiveComputeUavCrossAliases(&list, aliasCopies);
+                }
+            } catch (...) {
+            }
+        }
         auto& gpuTracker = pc_compat::GpuWrittenResourceTracker::Instance();
         for (UINT i = 0u; i < resolvers.umaUavCount; ++i) {
             if (resolvers.umaUavResources[i]) {
@@ -3399,6 +3554,22 @@ void MarkCrossFormatAliasSourcesAfterGfxDraw(
         for (UINT i = 0; i < resolvers.aliasTwinWrittenSourceCount; ++i)
             emit(resolvers.aliasTwinWrittenSources[i], 4);
         if (gfx::HasUnknownGraphicsBufferUavWrites(plan, resolvers.incompleteTableAccess)) emit(nullptr, 1);
+    }
+    if (gfx::MayWriteGraphicsTextureUav(plan)) {
+        const auto noteTexUav = [&](ID3D12Resource* res) noexcept {
+            if (!res || res->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+                return;
+            }
+            pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(res);
+            pc_compat::MappedTextureReadbackHub::NoteCandidateWrite(
+                list.mappedTexReadbackWrites, res);
+        };
+        for (UINT u = 0u; u < resolvers.umaUavCount; ++u) {
+            noteTexUav(resolvers.umaUavResources[u]);
+        }
+        for (UINT u = 0u; u < resolvers.aliasTwinWrittenSourceCount; ++u) {
+            noteTexUav(resolvers.aliasTwinWrittenSources[u]);
+        }
     }
     auto& reg = pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance();
     if (gfx::HasUnknownGraphicsTextureUavWrites(plan, resolvers.incompleteTableAccess)) {

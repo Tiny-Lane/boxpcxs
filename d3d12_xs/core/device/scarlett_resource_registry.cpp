@@ -1896,7 +1896,7 @@ bool ScarlettResourceAddressRegistry::HasOverlappingBufferAlias(
     UINT64 rangeBytes,
     const ID3D12Resource* excludeNative) const noexcept
 {
-    if (rangeStart < 0x10000ull || rangeBytes == 0ull || !excludeNative) {
+    if (rangeStart < 0x10000ull || rangeBytes == 0ull) {
         return false;
     }
     const UINT64 rangeEnd = (rangeBytes > UINT64_MAX - rangeStart)

@@ -19,6 +19,259 @@
 namespace pc_compat {
 namespace {
 
+struct MirrorXMemSectionRangeEpoch {
+    UINT32 sectionSlotId = 0u;
+    UINT32 firstChunk = 0u;
+    UINT32 chunkCount = 0u;
+    UINT32 reserved = 0u;
+    UINT64 expectedEpochSum = 0ull;
+    UINT64 mappingGen = 0ull;
+};
+
+using PfnMirrorQueryXMemSectionRangeEpoch = BOOL(WINAPI*)(
+    UINT64 startVa, SIZE_T totalBytes, MirrorXMemSectionRangeEpoch* outEpoch);
+using PfnMirrorIsXMemSectionRangeUnchanged = BOOL(WINAPI*)(
+    const MirrorXMemSectionRangeEpoch* token);
+
+struct MirrorXMemSectionEpochApi {
+    PfnMirrorQueryXMemSectionRangeEpoch query = nullptr;
+    PfnMirrorIsXMemSectionRangeUnchanged isUnchanged = nullptr;
+};
+
+MirrorXMemSectionEpochApi ResolveMirrorXMemSectionEpochApi() noexcept
+{
+    static std::atomic<PfnMirrorQueryXMemSectionRangeEpoch> s_query{nullptr};
+    static std::atomic<PfnMirrorIsXMemSectionRangeUnchanged> s_isUnchanged{nullptr};
+    static std::atomic<HMODULE> s_checkedMod{nullptr};
+    auto q = s_query.load(std::memory_order_acquire);
+    auto u = s_isUnchanged.load(std::memory_order_acquire);
+    if (!q || !u) {
+        if (const HMODULE mod = ::GetModuleHandleW(L"xmem.dll")) {
+            if (mod != s_checkedMod.load(std::memory_order_acquire)) {
+                if (!q) {
+                    q = reinterpret_cast<PfnMirrorQueryXMemSectionRangeEpoch>(
+                        ::GetProcAddress(mod, "XMemCompatQuerySectionRangeEpoch"));
+                    if (q) s_query.store(q, std::memory_order_release);
+                }
+                if (!u) {
+                    u = reinterpret_cast<PfnMirrorIsXMemSectionRangeUnchanged>(
+                        ::GetProcAddress(mod, "XMemCompatIsSectionRangeUnchanged"));
+                    if (u) s_isUnchanged.store(u, std::memory_order_release);
+                }
+                s_checkedMod.store(mod, std::memory_order_release);
+            }
+        }
+    }
+    return {q, u};
+}
+
+bool QueryMirrorXMemSectionRangeEpoch(
+    uint64_t startVa, uint64_t bytes, MirrorXMemSectionRangeEpoch& out) noexcept
+{
+    out = {};
+    if (startVa < 0x10000ull || bytes == 0ull || bytes > SIZE_MAX) return false;
+    const auto api = ResolveMirrorXMemSectionEpochApi();
+    return api.query && api.query(startVa, static_cast<SIZE_T>(bytes), &out) != FALSE;
+}
+
+bool IsMirrorXMemSectionRangeUnchanged(const MirrorXMemSectionRangeEpoch& token) noexcept
+{
+    if (token.sectionSlotId == 0u || token.chunkCount == 0u) return false;
+    const auto api = ResolveMirrorXMemSectionEpochApi();
+    return api.isUnchanged && api.isUnchanged(&token) != FALSE;
+}
+
+class MirrorRoSectionEpochCache final {
+public:
+    static MirrorRoSectionEpochCache& Instance() noexcept
+    {
+        static MirrorRoSectionEpochCache s_inst;
+        return s_inst;
+    }
+
+    bool TryCheckUnchanged(uint64_t heapId, uint64_t basePage, uint64_t endPageExcl) noexcept
+    {
+        MirrorXMemSectionRangeEpoch tok{};
+        {
+            std::lock_guard lock(mutex_);
+            for (const auto& e : entries_) {
+                if (e.valid && e.heapId == heapId &&
+                    e.basePage == basePage && e.endPageExcl == endPageExcl) {
+                    tok = e.token;
+                    break;
+                }
+            }
+        }
+        if (tok.sectionSlotId == 0u) return false;
+        return IsMirrorXMemSectionRangeUnchanged(tok);
+    }
+
+    void Store(uint64_t heapId, uint64_t basePage, uint64_t endPageExcl,
+               const MirrorXMemSectionRangeEpoch& tok) noexcept
+    {
+        std::lock_guard lock(mutex_);
+        size_t target = entries_.size();
+        for (size_t i = 0u; i < entries_.size(); ++i) {
+            if (entries_[i].valid && entries_[i].heapId == heapId) {
+                target = i;
+                break;
+            }
+            if (!entries_[i].valid && target == entries_.size()) {
+                target = i;
+            }
+        }
+        if (target == entries_.size()) {
+            target = nextVictim_++ & (entries_.size() - 1u);
+        }
+        entries_[target] = Entry{heapId, basePage, endPageExcl, tok, true};
+    }
+
+    void Invalidate(uint64_t heapId) noexcept
+    {
+        std::lock_guard lock(mutex_);
+        for (auto& e : entries_) {
+            if (e.valid && e.heapId == heapId) {
+                e.valid = false;
+            }
+        }
+    }
+
+private:
+    struct Entry {
+        uint64_t heapId = 0ull;
+        uint64_t basePage = 0ull;
+        uint64_t endPageExcl = 0ull;
+        MirrorXMemSectionRangeEpoch token{};
+        bool valid = false;
+    };
+
+    std::mutex mutex_;
+    std::array<Entry, 8u> entries_{};
+    size_t nextVictim_ = 0u;
+};
+
+// Lock-free section-range epoch cache for armed XMem CBV backing pages in cbvRoPages_.
+// Keyed on (primaryPage, physicalId, sectionMapEpoch, aliasSetHash, aliasCount) so
+// unrelated XMem streaming mappingGen bumps advance observedGlobalMapGen in ~5 ns
+// without acquiring XMem SRWLocks.
+class CbvRoSectionEpochCache final {
+public:
+    static constexpr size_t kSetCount = 64u;
+    static constexpr size_t kWaysPerSet = 4u;
+
+    static CbvRoSectionEpochCache& Instance() noexcept
+    {
+        static CbvRoSectionEpochCache s_inst;
+        return s_inst;
+    }
+
+    bool TryCheckUnchanged(
+        uint64_t primaryPage,
+        uint64_t physicalId,
+        uint64_t sectionMapEpoch,
+        uint64_t aliasSetHash,
+        uint8_t aliasCount) noexcept
+    {
+        if (primaryPage < 0x10000ull || physicalId == 0ull || sectionMapEpoch == 0ull) {
+            return false;
+        }
+        MirrorXMemSectionRangeEpoch tok{};
+        bool found = false;
+        const size_t setIdx = SetIndex(primaryPage);
+        ::AcquireSRWLockShared(&lock_);
+        const auto& set = sets_[setIdx];
+        for (size_t w = 0u; w < kWaysPerSet; ++w) {
+            const auto& e = set.ways[w];
+            if (e.valid && e.primaryPage == primaryPage &&
+                e.physicalId == physicalId &&
+                e.sectionMapEpoch == sectionMapEpoch &&
+                e.aliasSetHash == aliasSetHash &&
+                e.aliasCount == aliasCount) {
+                tok = e.token;
+                found = true;
+                break;
+            }
+        }
+        ::ReleaseSRWLockShared(&lock_);
+        if (!found || tok.sectionSlotId == 0u) {
+            return false;
+        }
+        if (IsMirrorXMemSectionRangeUnchanged(tok)) {
+            return true;
+        }
+        ::AcquireSRWLockExclusive(&lock_);
+        auto& mutSet = sets_[setIdx];
+        for (size_t w = 0u; w < kWaysPerSet; ++w) {
+            auto& e = mutSet.ways[w];
+            if (e.valid && e.primaryPage == primaryPage &&
+                e.token.sectionSlotId == tok.sectionSlotId &&
+                e.token.firstChunk == tok.firstChunk &&
+                e.token.expectedEpochSum == tok.expectedEpochSum) {
+                e.valid = false;
+                break;
+            }
+        }
+        ::ReleaseSRWLockExclusive(&lock_);
+        return false;
+    }
+
+    void Store(
+        uint64_t primaryPage,
+        uint64_t physicalId,
+        uint64_t sectionMapEpoch,
+        uint64_t aliasSetHash,
+        uint8_t aliasCount,
+        const MirrorXMemSectionRangeEpoch& tok) noexcept
+    {
+        if (primaryPage < 0x10000ull || physicalId == 0ull || sectionMapEpoch == 0ull ||
+            tok.sectionSlotId == 0u || tok.chunkCount != 1u) {
+            return;
+        }
+        const size_t setIdx = SetIndex(primaryPage);
+        ::AcquireSRWLockExclusive(&lock_);
+        auto& set = sets_[setIdx];
+        size_t target = kWaysPerSet;
+        for (size_t w = 0u; w < kWaysPerSet; ++w) {
+            if (set.ways[w].valid && set.ways[w].primaryPage == primaryPage) {
+                target = w;
+                break;
+            }
+            if (!set.ways[w].valid && target == kWaysPerSet) {
+                target = w;
+            }
+        }
+        if (target == kWaysPerSet) {
+            target = set.nextVictim++ & (kWaysPerSet - 1u);
+        }
+        set.ways[target] = Entry{
+            primaryPage, physicalId, sectionMapEpoch, aliasSetHash, aliasCount, tok, true};
+        ::ReleaseSRWLockExclusive(&lock_);
+    }
+
+private:
+    struct Entry {
+        uint64_t primaryPage = 0ull;
+        uint64_t physicalId = 0ull;
+        uint64_t sectionMapEpoch = 0ull;
+        uint64_t aliasSetHash = 0ull;
+        uint8_t aliasCount = 0u;
+        MirrorXMemSectionRangeEpoch token{};
+        bool valid = false;
+    };
+    struct Set {
+        Entry ways[kWaysPerSet]{};
+        uint8_t nextVictim = 0u;
+    };
+
+    static size_t SetIndex(uint64_t primaryPage) noexcept
+    {
+        return static_cast<size_t>((primaryPage >> 16u) & (kSetCount - 1u));
+    }
+
+    SRWLOCK lock_ = SRWLOCK_INIT;
+    std::array<Set, kSetCount> sets_{};
+};
+
 template <typename Visit>
 bool VisitResetDescriptorPages(
     ScarlettDescriptorBridge::QueryWriteWatchFn queryFn, uintptr_t heapBase,
@@ -823,7 +1076,9 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
     using RawSrvProof = DynamicTableLease::PublishedRawSrvBinding;
     const bool captureRawSrv = RawSrvPublicationProbeEnabled();
     const auto wantRawProof = [&](UINT relativeSlot) noexcept {
-        return captureRawSrv && (relativeSlot == 1u || relativeSlot == 3u || relativeSlot == 86u || relativeSlot == 89u);
+        return captureRawSrv &&
+            (relativeSlot == 1u || relativeSlot == 2u || relativeSlot == 3u ||
+             relativeSlot == 4u || relativeSlot == 86u || relativeSlot == 89u);
     };
     const auto buildRawSrvProof = [](ID3D12Resource* native, const D3D12_SHADER_RESOURCE_VIEW_DESC& srv,
                                      const UavShadowEntry* rawShadow) noexcept -> RawSrvProof {
@@ -1466,10 +1721,19 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                         continue;
                                     }
                                     if ((hitFlags & OverflowDescriptorCache::kFlagHasUavWrittenRange) != 0u && hitResRaw) {
-                                        const UINT64 tMk0 = udProfEnabled ? static_cast<UINT64>(QpcNow()) : 0ull;
-                                        markUavRangeDedup(hitResRaw, hitUavBegin, hitUavEnd);
-                                        if (udProfEnabled) {
-                                            popProf.xrayHitPostMarkTicks += (static_cast<UINT64>(QpcNow()) - tMk0);
+                                        // Buffer UAV writes are published at ExecuteCommandLists time
+                                        // via lease->PublishedUavBindings() AFTER the batch's UMA
+                                        // prologue; only mark non-buffer (texture) UAVs immediately.
+                                        const bool isBufferUav =
+                                            (hitUavDesc.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) ||
+                                            (hitUavDesc.ViewDimension == D3D12_UAV_DIMENSION_UNKNOWN &&
+                                             hitResRaw->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
+                                        if (!isBufferUav) {
+                                            const UINT64 tMk0 = udProfEnabled ? static_cast<UINT64>(QpcNow()) : 0ull;
+                                            markUavRangeDedup(hitResRaw, hitUavBegin, hitUavEnd);
+                                            if (udProfEnabled) {
+                                                popProf.xrayHitPostMarkTicks += (static_cast<UINT64>(QpcNow()) - tMk0);
+                                            }
                                         }
                                     }
                                     if (hitRes) lease->PushResourceUnchecked(std::move(hitRes));
@@ -1588,7 +1852,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                 &extraRawShadowRes, &cbvSnapshot, mappedVa ? &chunkViewAddrs[i] : nullptr,
                                 &rawTwinShadowEntry, (scratchBit != UINT32_MAX || isRequiredBufferSrv ||
                                     (isPendingRaw && capturePendingPublications)) ? &ovMatMeta : nullptr,
-                                uavToken ? &publishedUavDesc : nullptr, needSrvProof ? &publishedSrvProjection : nullptr);
+                                uavToken ? &publishedUavDesc : nullptr, needSrvProof ? &publishedSrvProjection : nullptr,
+                                /*deferBufferUavMark=*/true);
                             if (udProfEnabled) {
                                 const UINT64 dt = static_cast<UINT64>(QpcNow()) - t0;
                                 popProf.syncTicks += dt;
@@ -3041,17 +3306,37 @@ try
     bool needRebuildCache = (heap.cbvSlotCacheTopologyEpoch_ != curTopoEpoch);
     bool anyArmStateChanged = false;
 
-    // Revalidate armed XMem CBV backing pages when XMem mapping generation advances
-    // (batched contiguous runs acquire XMem's mapping lock once per run instead of per page).
+    // Revalidate armed XMem CBV backing pages when XMem mapping generation advances:
+    // check lock-free RO-guard slot + 4 MiB section-chunk epoch first so unrelated
+    // texture streaming mappingGen bumps never acquire XMem SRWLocks, falling back to
+    // batched contiguous XMem verification only for cold or touched sections.
     if (roEnabled && heap.cbvRoArmedCount_ > 0ull && curXmemGen != 0ull &&
         heap.cbvRoVerifiedXmemGen_ < curXmemGen) {
         static thread_local std::vector<uint64_t> xmemCheckPages;
         xmemCheckPages.clear();
-        for (const auto& kv : heap.cbvRoPages_) {
-            const auto& blk = kv.second;
-            if (blk.armed == 1u && blk.physicalId != 0ull && blk.observedGlobalMapGen < curXmemGen) {
-                xmemCheckPages.push_back(kv.first);
+        auto& cbvSecCache = CbvRoSectionEpochCache::Instance();
+        for (auto& kv : heap.cbvRoPages_) {
+            auto& blk = kv.second;
+            if (blk.armed != 1u || blk.physicalId == 0ull || blk.observedGlobalMapGen >= curXmemGen) {
+                continue;
             }
+            const bool roSlotsStillClean =
+                roGuard.IsPageStillClean(blk.primaryPage, blk.pfnSlot, blk.roEpoch) &&
+                (blk.peerPage == 0ull || roGuard.IsPageStillClean(blk.peerPage, blk.pfnSlot, blk.roEpoch));
+            if (!roSlotsStillClean) {
+                blk.armed = 0u;
+                blk.quietStreak = 0u;
+                anyArmStateChanged = true;
+                needRebuildCache = true;
+                continue;
+            }
+            if (cbvSecCache.TryCheckUnchanged(
+                    blk.primaryPage, blk.physicalId, blk.sectionMapEpoch,
+                    blk.aliasSetHash, blk.aliasCount)) {
+                blk.observedGlobalMapGen = curXmemGen;
+                continue;
+            }
+            xmemCheckPages.push_back(kv.first);
         }
         if (xmemCheckPages.size() > 1u) {
             std::sort(xmemCheckPages.begin(), xmemCheckPages.end());
@@ -3105,19 +3390,52 @@ try
                         curXmemGen,
                         std::span<uint8_t>(chkStillClean.data(), runLen),
                         std::span<uint64_t>(chkNewGen.data(), runLen));
+                    bool allBatchClean = (checked == runLen);
+                    uint64_t uniformBatchGen = (runLen > 0u) ? chkNewGen[0] : 0ull;
                     for (size_t k = 0u; k < runLen; ++k) {
                         const auto nit = heap.cbvRoPages_.find(xmemCheckPages[pi + k]);
-                        if (nit == heap.cbvRoPages_.end()) continue;
+                        if (nit == heap.cbvRoPages_.end()) {
+                            allBatchClean = false;
+                            continue;
+                        }
                         auto& nb = nit->second;
                         if (k < checked && chkStillClean[k] != 0u) {
                             if (chkNewGen[k] > nb.observedGlobalMapGen) {
                                 nb.observedGlobalMapGen = chkNewGen[k];
                             }
+                            if (chkNewGen[k] != uniformBatchGen) {
+                                uniformBatchGen = 0ull;
+                            }
                         } else {
+                            allBatchClean = false;
                             nb.armed = 0u;
                             nb.quietStreak = 0u;
                             anyArmStateChanged = true;
                             needRebuildCache = true;
+                        }
+                    }
+                    MirrorXMemSectionRangeEpoch bulkTok{};
+                    const bool haveBulkTok =
+                        allBatchClean && uniformBatchGen != 0ull &&
+                        QueryMirrorXMemSectionRangeEpoch(runStart, uint64_t{runLen} << 16u, bulkTok) &&
+                        bulkTok.chunkCount == 1u && bulkTok.mappingGen == uniformBatchGen;
+                    for (size_t k = 0u; k < runLen; ++k) {
+                        if (k >= checked || chkStillClean[k] == 0u) continue;
+                        const auto nit = heap.cbvRoPages_.find(xmemCheckPages[pi + k]);
+                        if (nit == heap.cbvRoPages_.end()) continue;
+                        const auto& nb = nit->second;
+                        if (haveBulkTok) {
+                            cbvSecCache.Store(
+                                nb.primaryPage, nb.physicalId, nb.sectionMapEpoch,
+                                nb.aliasSetHash, nb.aliasCount, bulkTok);
+                        } else {
+                            MirrorXMemSectionRangeEpoch pgTok{};
+                            if (QueryMirrorXMemSectionRangeEpoch(nb.primaryPage, 0x10000ull, pgTok) &&
+                                pgTok.chunkCount == 1u && pgTok.mappingGen == chkNewGen[k]) {
+                                cbvSecCache.Store(
+                                    nb.primaryPage, nb.physicalId, nb.sectionMapEpoch,
+                                    nb.aliasSetHash, nb.aliasCount, pgTok);
+                            }
                         }
                     }
                     pi += runLen;
@@ -3136,6 +3454,14 @@ try
             if (clean) {
                 if (obsGen > blk.observedGlobalMapGen) {
                     blk.observedGlobalMapGen = obsGen;
+                }
+                MirrorXMemSectionRangeEpoch pgTok{};
+                if (obsGen != 0ull &&
+                    QueryMirrorXMemSectionRangeEpoch(blk.primaryPage, 0x10000ull, pgTok) &&
+                    pgTok.chunkCount == 1u && pgTok.mappingGen == obsGen) {
+                    cbvSecCache.Store(
+                        blk.primaryPage, blk.physicalId, blk.sectionMapEpoch,
+                        blk.aliasSetHash, blk.aliasCount, pgTok);
                 }
             } else {
                 blk.armed = 0u;
@@ -4031,9 +4357,12 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                             ++totalSynced;
                             cpuMirrorStats_.bindlessSlots.fetch_add(1ull, std::memory_order_relaxed);
                         } else {
-                            const bool queued = requeueDeferredIfSkipped(slot, tok, sig, allowTexCreate);
-                            if (!queued && !tokenHandled(
-                                    hasSig ? sigs[slot].load(std::memory_order_acquire) : 0ull)) {
+                            const bool queued = (sig != 0ull) &&
+                                requeueDeferredIfSkipped(slot, tok, sig, allowTexCreate);
+                            const uint64_t publishedAfter = hasSig
+                                ? sigs[slot].load(std::memory_order_acquire) : 0ull;
+                            if (!queued && !tokenHandled(publishedAfter) &&
+                                !heap->EnqueueVaRebindDirtySlot(slot)) {
                                 complete = false;
                             }
                         }
@@ -4721,6 +5050,7 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                 std::lock_guard<std::mutex> roLock(heap->mirrorRoMutex_);
                 if (heap->mirrorRoBlocks_.size() != roBlockCount ||
                     heap->mirrorRoBasePage_ != roFirstFullPage) {
+                    MirrorRoSectionEpochCache::Instance().Invalidate(heap->heapId_);
                     heap->DisarmMirrorRoGuardLocked();
                     try {
                         heap->mirrorRoBlocks_.assign(roBlockCount, Heap::MirrorRoBlockState{});
@@ -4803,86 +5133,113 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                     }
 
                     // Batched XMem mapping-generation revalidation for armed MEM_MAPPED blocks.
+                    // Use lock-free section-range epoch first so unrelated XMem texture streaming
+                    // bumps advance verified generations in O(1) without acquiring XMem SRWLocks.
                     if (heap->mirrorRoArmedCount_ > 0ull && curXmemGen != 0ull &&
                         heap->mirrorRoVerifiedXmemGen_ < curXmemGen) {
-                        constexpr size_t kCheckBatchMax = ScarlettReadOnlyPageGuard::kMaxBatchArmPages;
-                        std::array<ScarlettReadOnlyPageGuard::ContiguousXmemCheckBlock, kCheckBatchMax> chkBatch{};
-                        std::array<uint8_t, kCheckBatchMax> chkStillClean{};
-                        std::array<uint64_t, kCheckBatchMax> chkNewGen{};
-                        for (UINT bi = 0u; bi < roBlockCount; ) {
-                            auto& blk = heap->mirrorRoBlocks_[bi];
-                            if (blk.armed != 1u || blk.physicalId == 0ull ||
-                                blk.observedGlobalMapGen >= curXmemGen) {
-                                ++bi;
-                                continue;
-                            }
-                            const bool batchable =
-                                (blk.aliasCount == 1u && blk.peerPage == 0ull) ||
-                                (blk.aliasCount == 2u && blk.peerPage >= 0x10000ull);
-                            if (batchable && blk.aliasSetHash != 0ull) {
-                                size_t runLen = 0u;
-                                const uint64_t runStart = blk.primaryPage;
-                                while (bi + runLen < roBlockCount && runLen < kCheckBatchMax) {
-                                    const auto& nb = heap->mirrorRoBlocks_[bi + runLen];
-                                    const bool nbBatch =
-                                        (nb.aliasCount == 1u && nb.peerPage == 0ull) ||
-                                        (nb.aliasCount == 2u && nb.peerPage >= 0x10000ull);
-                                    if (nb.armed != 1u || nb.physicalId == 0ull ||
-                                        !nbBatch || nb.aliasSetHash == 0ull ||
-                                        nb.observedGlobalMapGen >= curXmemGen ||
-                                        nb.primaryPage != runStart + (uint64_t{runLen} << 16u)) {
-                                        break;
-                                    }
-                                    chkBatch[runLen] = ScarlettReadOnlyPageGuard::ContiguousXmemCheckBlock{
-                                        nb.primaryPage, nb.pfnSlot, nb.roEpoch,
-                                        nb.physicalId, nb.sectionMapEpoch, nb.aliasSetHash,
-                                        nb.observedGlobalMapGen, nb.peerPage, static_cast<uint32_t>(nb.aliasCount)};
-                                    ++runLen;
+                        if (MirrorRoSectionEpochCache::Instance().TryCheckUnchanged(
+                                heap->heapId_, roFirstFullPage, roLastFullPageExcl)) {
+                            for (UINT bi = 0u; bi < roBlockCount; ++bi) {
+                                auto& blk = heap->mirrorRoBlocks_[bi];
+                                if (blk.armed == 1u && blk.physicalId != 0ull &&
+                                    blk.observedGlobalMapGen < curXmemGen) {
+                                    blk.observedGlobalMapGen = curXmemGen;
                                 }
-                                if (runLen >= 2u) {
-                                    const size_t checked = roGuard.VerifyContiguousXmemSingleAliasRunClean(
-                                        std::span<const ScarlettReadOnlyPageGuard::ContiguousXmemCheckBlock>(
-                                            chkBatch.data(), runLen),
-                                        curXmemGen,
-                                        std::span<uint8_t>(chkStillClean.data(), runLen),
-                                        std::span<uint64_t>(chkNewGen.data(), runLen));
-                                    for (size_t k = 0u; k < runLen; ++k) {
-                                        auto& nb = heap->mirrorRoBlocks_[bi + k];
-                                        if (k < checked && chkStillClean[k] != 0u) {
-                                            if (chkNewGen[k] > nb.observedGlobalMapGen) {
-                                                nb.observedGlobalMapGen = chkNewGen[k];
-                                            }
-                                        } else {
-                                            nb.armed = 0u;
-                                            nb.quietStreak = 0u;
-                                            anyArmStateChanged = true;
-                                        }
-                                    }
-                                    bi += static_cast<UINT>(runLen);
+                            }
+                            heap->mirrorRoVerifiedXmemGen_ = curXmemGen;
+                        } else {
+                            bool anyXmemRevalDisarmed = false;
+                            constexpr size_t kCheckBatchMax = ScarlettReadOnlyPageGuard::kMaxBatchArmPages;
+                            std::array<ScarlettReadOnlyPageGuard::ContiguousXmemCheckBlock, kCheckBatchMax> chkBatch{};
+                            std::array<uint8_t, kCheckBatchMax> chkStillClean{};
+                            std::array<uint64_t, kCheckBatchMax> chkNewGen{};
+                            for (UINT bi = 0u; bi < roBlockCount; ) {
+                                auto& blk = heap->mirrorRoBlocks_[bi];
+                                if (blk.armed != 1u || blk.physicalId == 0ull ||
+                                    blk.observedGlobalMapGen >= curXmemGen) {
+                                    ++bi;
                                     continue;
                                 }
+                                const bool batchable =
+                                    (blk.aliasCount == 1u && blk.peerPage == 0ull) ||
+                                    (blk.aliasCount == 2u && blk.peerPage >= 0x10000ull);
+                                if (batchable && blk.aliasSetHash != 0ull) {
+                                    size_t runLen = 0u;
+                                    const uint64_t runStart = blk.primaryPage;
+                                    while (bi + runLen < roBlockCount && runLen < kCheckBatchMax) {
+                                        const auto& nb = heap->mirrorRoBlocks_[bi + runLen];
+                                        const bool nbBatch =
+                                            (nb.aliasCount == 1u && nb.peerPage == 0ull) ||
+                                            (nb.aliasCount == 2u && nb.peerPage >= 0x10000ull);
+                                        if (nb.armed != 1u || nb.physicalId == 0ull ||
+                                            !nbBatch || nb.aliasSetHash == 0ull ||
+                                            nb.observedGlobalMapGen >= curXmemGen ||
+                                            nb.primaryPage != runStart + (uint64_t{runLen} << 16u)) {
+                                            break;
+                                        }
+                                        chkBatch[runLen] = ScarlettReadOnlyPageGuard::ContiguousXmemCheckBlock{
+                                            nb.primaryPage, nb.pfnSlot, nb.roEpoch,
+                                            nb.physicalId, nb.sectionMapEpoch, nb.aliasSetHash,
+                                            nb.observedGlobalMapGen, nb.peerPage, static_cast<uint32_t>(nb.aliasCount)};
+                                        ++runLen;
+                                    }
+                                    if (runLen >= 2u) {
+                                        const size_t checked = roGuard.VerifyContiguousXmemSingleAliasRunClean(
+                                            std::span<const ScarlettReadOnlyPageGuard::ContiguousXmemCheckBlock>(
+                                                chkBatch.data(), runLen),
+                                            curXmemGen,
+                                            std::span<uint8_t>(chkStillClean.data(), runLen),
+                                            std::span<uint64_t>(chkNewGen.data(), runLen));
+                                        for (size_t k = 0u; k < runLen; ++k) {
+                                            auto& nb = heap->mirrorRoBlocks_[bi + k];
+                                            if (k < checked && chkStillClean[k] != 0u) {
+                                                if (chkNewGen[k] > nb.observedGlobalMapGen) {
+                                                    nb.observedGlobalMapGen = chkNewGen[k];
+                                                }
+                                            } else {
+                                                nb.armed = 0u;
+                                                nb.quietStreak = 0u;
+                                                anyArmStateChanged = true;
+                                                anyXmemRevalDisarmed = true;
+                                            }
+                                        }
+                                        bi += static_cast<UINT>(runLen);
+                                        continue;
+                                    }
+                                }
+                                uint64_t obsGen = blk.observedGlobalMapGen;
+                                const bool clean = (blk.aliasCount != 0u && blk.aliasSetHash != 0ull)
+                                    ? roGuard.IsXmemMappedPageStillClean(
+                                          blk.primaryPage, blk.pfnSlot, blk.roEpoch,
+                                          blk.physicalId, blk.sectionMapEpoch,
+                                          static_cast<uint32_t>(blk.aliasCount), blk.aliasSetHash, obsGen)
+                                    : roGuard.IsXmemMappedPageStillClean(
+                                          blk.primaryPage, blk.pfnSlot, blk.roEpoch,
+                                          blk.physicalId, blk.sectionMapEpoch, blk.peerPage, obsGen);
+                                if (clean) {
+                                    if (obsGen > blk.observedGlobalMapGen) {
+                                        blk.observedGlobalMapGen = obsGen;
+                                    }
+                                } else {
+                                    blk.armed = 0u;
+                                    blk.quietStreak = 0u;
+                                    anyArmStateChanged = true;
+                                    anyXmemRevalDisarmed = true;
+                                }
+                                ++bi;
                             }
-                            uint64_t obsGen = blk.observedGlobalMapGen;
-                            const bool clean = (blk.aliasCount != 0u && blk.aliasSetHash != 0ull)
-                                ? roGuard.IsXmemMappedPageStillClean(
-                                      blk.primaryPage, blk.pfnSlot, blk.roEpoch,
-                                      blk.physicalId, blk.sectionMapEpoch,
-                                      static_cast<uint32_t>(blk.aliasCount), blk.aliasSetHash, obsGen)
-                                : roGuard.IsXmemMappedPageStillClean(
-                                      blk.primaryPage, blk.pfnSlot, blk.roEpoch,
-                                      blk.physicalId, blk.sectionMapEpoch, blk.peerPage, obsGen);
-                            if (clean) {
-                                if (obsGen > blk.observedGlobalMapGen) {
-                                    blk.observedGlobalMapGen = obsGen;
+                            heap->mirrorRoVerifiedXmemGen_ = curXmemGen;
+                            if (!anyXmemRevalDisarmed) {
+                                MirrorXMemSectionRangeEpoch freshTok{};
+                                if (QueryMirrorXMemSectionRangeEpoch(
+                                        roFirstFullPage, roLastFullPageExcl - roFirstFullPage, freshTok)) {
+                                    MirrorRoSectionEpochCache::Instance().Store(
+                                        heap->heapId_, roFirstFullPage, roLastFullPageExcl, freshTok);
                                 }
                             } else {
-                                blk.armed = 0u;
-                                blk.quietStreak = 0u;
-                                anyArmStateChanged = true;
+                                MirrorRoSectionEpochCache::Instance().Invalidate(heap->heapId_);
                             }
-                            ++bi;
                         }
-                        heap->mirrorRoVerifiedXmemGen_ = curXmemGen;
                     }
 
                     // Rebuild the lightweight block summary (<= 512 entries) immediately whenever

@@ -514,9 +514,21 @@ try
                 }
                 const uint64_t mirrorSig = ComputeCpuMirrorTokenSig(mirrorTok);
                 CpuMirrorToken effTok = mirrorTok;
+                uint64_t effPendingSeq = 0ull;
                 if (IsPendingRawToken(mirrorTok)) {
-                    if (UnpackKind(mirrorTok.kindAndGen) != kCpuMirrorKindLazySrv ||
-                        !ResolvePendingRawToken(mirrorTok, /*allowMaterialize=*/false, effTok, nullptr)) {
+                    effPendingSeq = mirrorTok.view.reserved;
+                    if (UnpackKind(mirrorTok.kindAndGen) != kCpuMirrorKindLazySrv) {
+                        continue;
+                    }
+                    PendingRawEpochStamp resolveStamp{};
+                    bool resolved = ResolvePendingRawToken(
+                        mirrorTok, /*allowMaterialize=*/true, effTok, nullptr, nullptr, &resolveStamp);
+                    if (!resolved && resolveStamp.epoch == 0ull) {
+                        // Retry once if a concurrent VA shard mutation invalidated the decode mid-flight.
+                        resolved = ResolvePendingRawToken(
+                            mirrorTok, /*allowMaterialize=*/true, effTok, nullptr, nullptr, &resolveStamp);
+                    }
+                    if (!resolved) {
                         continue;
                     }
                 }
@@ -566,7 +578,7 @@ try
                         effTok, matRes, matSrv, &deferredTitleAddr, /*allowCreate=*/false);
                 }
                 if (deferredTitleAddr != 0ull) {
-                    TrackDeferredVaSlot(deferredTitleAddr, heap.heapId_, slot, 0ull, mirrorSig);
+                    TrackDeferredVaSlot(deferredTitleAddr, heap.heapId_, slot, effPendingSeq, mirrorSig);
                 }
                 std::shared_ptr<const NativeView> displacedMirrorView;
                 {

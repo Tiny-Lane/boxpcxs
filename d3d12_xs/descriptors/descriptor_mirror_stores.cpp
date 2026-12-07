@@ -432,6 +432,10 @@ uint64_t ScarlettDescriptorBridge::HashMirrorViewKey(const MirrorViewKey& key) n
         mix(key.projection.titleVa);
     }
     if (key.projection.counterToken) mix(key.projection.counterToken);
+    if (key.shadowCopyBytes) {
+        mix(key.shadowSrcOffset);
+        mix(key.shadowCopyBytes);
+    }
     const uint32_t fullWords = key.descLen / 8u;
     for (uint32_t i = 0u; i < fullWords; ++i) {
         uint64_t w = 0ull;
@@ -839,7 +843,7 @@ auto ScarlettDescriptorBridge::CpuMirrorRecordStore::Intern(const MirrorViewKey&
         rec->counterLazyHandle = counterLazyHandle;
         if (srvDesc) rec->srv = *srvDesc;
         if (uavDesc) rec->uav = *uavDesc;
-        if (uavShadow && uavShadow->shadowResource) rec->uavShadow = *uavShadow;
+        if (uavShadow && (uavShadow->shadowResource || uavShadow->sourceNativeResource)) rec->uavShadow = *uavShadow;
         rec->projection = key.projection;
         if (deferredUmaTex) rec->deferredUmaTex = std::make_shared<DeferredUmaTexMirrorDesc>(*deferredUmaTex);
         rec->contentHash = hash;
@@ -1757,7 +1761,31 @@ bool ScarlettDescriptorBridge::InternSrvMirrorToken(ID3D12Resource* resource,
     outToken = {};
     CpuMirrorRecordStore* store = cpuMirrorStorePtr_.load(std::memory_order_acquire);
     if (!store) return false;
-    MirrorViewKey key{kCpuMirrorKindSrv, desc == nullptr, reinterpret_cast<uintptr_t>(resource), 0u};
+    // Strip ephemeral read-only unaligned raw buffer shadowResource before interning
+    // into the 1M-slot CpuMirrorRecordStore so transient per-frame raw SRV offsets never
+    // pin thousands of shadow ID3D12Resources in VRAM; MaterializeCpuMirrorTokenIntoSlot
+    // re-acquires the shadow on demand from the bounded UnalignedRawBufferShadowPool.
+    ID3D12Resource* storeResource = resource;
+    UavShadowEntry ephemeralShadow{};
+    const UavShadowEntry* storeShadow = uavShadow;
+    const bool stripEphemeralRawShadow =
+        uavShadow != nullptr &&
+        uavShadow->readOnly && !uavShadow->rawTwin &&
+        uavShadow->shadowResource != nullptr &&
+        uavShadow->sourceNativeResource != nullptr &&
+        uavShadow->copyByteSize > 0ull &&
+        resource == uavShadow->shadowResource.Get();
+    if (stripEphemeralRawShadow) {
+        storeResource = uavShadow->sourceNativeResource.Get();
+        ephemeralShadow = *uavShadow;
+        ephemeralShadow.shadowResource.Reset();
+        storeShadow = &ephemeralShadow;
+    }
+    MirrorViewKey key{kCpuMirrorKindSrv, desc == nullptr, reinterpret_cast<uintptr_t>(storeResource), 0u};
+    if (stripEphemeralRawShadow) {
+        key.shadowSrcOffset = uavShadow->srcByteOffset;
+        key.shadowCopyBytes = uavShadow->copyByteSize;
+    }
     // A structured view can normalize to the same desktop RAW descriptor as
     // an explicit RAW view. Their shader-visible strides still differ.
     key.eagerEncodedStride = encodedStride;
@@ -1768,8 +1796,8 @@ bool ScarlettDescriptorBridge::InternSrvMirrorToken(ID3D12Resource* resource,
     // A title-visible eager buffer token has no PendingRaw bytes to decode after eviction.
     const bool protectFromCapacityEviction = encodedStride != 0u && usage != SrvMirrorTokenUsage::PendingRawCache;
     const auto res = store->Intern(
-        key, cpuMirrorRecordEvictionEpoch_, resource, nullptr, {}, {}, desc ? &norm : nullptr, nullptr,
-        encodedStride, nullptr, uavShadow, referencedByPendingRaw, umaFallbackBufTitleVa, initialTitleVa,
+        key, cpuMirrorRecordEvictionEpoch_, storeResource, nullptr, {}, {}, desc ? &norm : nullptr, nullptr,
+        encodedStride, nullptr, storeShadow, referencedByPendingRaw, umaFallbackBufTitleVa, initialTitleVa,
         protectFromCapacityEviction);
     return PublishInternedMirrorToken(
         PackKindAndGen(kCpuMirrorKindSrv, res.generation), encodedStride, res, directMirrorCacheEpoch_, outToken);
@@ -2449,7 +2477,8 @@ ScarlettDescriptorBridge::BufferProjectionRange ScarlettDescriptorBridge::GetBuf
     if (!record.projection.token) return {};
     BufferProjectionRange range{record.projection.titleVa, record.projection.token};
     if (!range.titleVa || record.useDefaultDesc) return range;
-    if (record.uavShadow.shadowResource) {
+    if (record.uavShadow.shadowResource ||
+        (record.uavShadow.readOnly && record.uavShadow.sourceNativeResource && record.uavShadow.copyByteSize > 0ull)) {
         range.spanBytes = record.uavShadow.copyByteSize;
     } else if (record.kind == kCpuMirrorKindUav && record.uav.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
         const auto& buf = record.uav.Buffer;
@@ -2898,19 +2927,31 @@ UINT ScarlettDescriptorBridge::MaterializeDirtyForVisibleHeap(ID3D12DescriptorHe
 try
 {
     // GPU ResourceDescriptorHeap[] can only index direct-visible slots of shader-visible heaps.
-    if (!visibleHeap || shaderVisiblePendingRawDirtyCount_.load(std::memory_order_acquire) == 0ull) return 0u;
+    if (!visibleHeap || !HasAnyShaderVisibleDirectWork()) return 0u;
     const uint64_t heapGeneration = descriptor_bridge_detail::HeapGeneration();
+    const auto readLazyMaterializedCount = []() noexcept -> uint64_t {
+        const uint64_t count = ScarlettResource::SnapshotStats().lazyResourcesMaterialized;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        return count;
+    };
+    const uint64_t vaTopoBefore = vaTopologyEpoch_.load(std::memory_order_acquire);
+    const uint64_t lazyMatBefore = readLazyMaterializedCount();
     struct CleanObservation {
         const ScarlettDescriptorBridge* bridge = nullptr;
         ID3D12DescriptorHeap* heap = nullptr;
         uint64_t epoch = 0ull;
+        uint64_t vaTopoEpoch = 0ull;
+        uint64_t lazyMaterialized = 0ull;
         uint64_t heapGeneration = 0ull;
         std::shared_ptr<const Heap::VisibleWorkEpochs> epochs;
     };
     static thread_local std::array<CleanObservation, 4u> cleanObservations{};
     auto& clean = cleanObservations[(reinterpret_cast<uintptr_t>(visibleHeap) >> 4u) & 3u];
     if (clean.bridge == this && clean.heap == visibleHeap && clean.heapGeneration == heapGeneration &&
+        clean.epochs != nullptr &&
         clean.epochs->directVisiblePendingRawEpoch_.load(std::memory_order_acquire) == clean.epoch &&
+        clean.vaTopoEpoch == vaTopoBefore &&
+        clean.lazyMaterialized == lazyMatBefore &&
         descriptor_bridge_detail::HeapGeneration() == heapGeneration) {
         return 0u;
     }
@@ -2918,23 +2959,154 @@ try
     Heap* boundHeap = FindVisibleViewHeap(
         heapsByType_[static_cast<size_t>(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)], visibleHeap);
     if (!boundHeap || !boundHeap->visibleWorkEpochs_) return 0u;
+    const UINT directCount = boundHeap->DirectVisibleCount();
+    if (directCount == 0u) return 0u;
     const auto& epochs = boundHeap->visibleWorkEpochs_;
-    uint64_t startEpoch = epochs->directVisiblePendingRawEpoch_.load(std::memory_order_acquire);
+    const uint64_t startEpoch = epochs->directVisiblePendingRawEpoch_.load(std::memory_order_acquire);
+    const uint64_t startVaTopo = vaTopologyEpoch_.load(std::memory_order_acquire);
+    const uint64_t startLazyMat = readLazyMaterializedCount();
     UINT total = 0u;
     if (boundHeap->directVisiblePendingRawDirtyCount_.load(std::memory_order_acquire) != 0ull) {
-        startEpoch = epochs->directVisiblePendingRawEpoch_.load(std::memory_order_acquire);
         total += MaterializePendingRawRangeLocked(
-            *boundHeap, 0u, boundHeap->DirectVisibleCount(), false, 0LL, 0u);
+            *boundHeap, 0u, directCount, false, 0LL, 0u);
+    }
+    if (boundHeap->vaRebindDirtyCount_.load(std::memory_order_acquire) != 0u) {
+        const UINT slotStride = boundHeap->cpuRanges_[0].increment;
+        const UINT64 baseAddr = boundHeap->cpuRanges_[0].base;
+        if (boundHeap->mirrorXboxCpu_ && slotStride >= sizeof(CpuMirrorToken) && baseAddr != 0ull) {
+            struct ScopedRebindInFlight {
+                std::atomic<uint32_t>& counter;
+                explicit ScopedRebindInFlight(std::atomic<uint32_t>& c) noexcept : counter(c)
+                {
+                    counter.fetch_add(1u, std::memory_order_acq_rel);
+                }
+                ~ScopedRebindInFlight() noexcept
+                {
+                    counter.fetch_sub(1u, std::memory_order_release);
+                }
+            } inFlightGuard(boundHeap->vaRebindInFlight_);
+            std::vector<UINT> rebindSlots;
+            boundHeap->DrainVaRebindDirtySlots(rebindSlots);
+            std::vector<UINT> requeueSlots;
+            for (UINT slot : rebindSlots) {
+                if (slot >= directCount) continue;
+                CpuMirrorToken tok{};
+                const void* srcPtr = reinterpret_cast<const void*>(
+                    static_cast<SIZE_T>(boundHeap->cpuRanges_[0].At(slot)));
+                const bool readOk = boundHeap->mirrorRangeValidated_
+                    ? (std::memcpy(&tok, srcPtr, sizeof(CpuMirrorToken)), true)
+                    : descriptor_bridge_detail::SehCopyMemory(&tok, srcPtr, sizeof(CpuMirrorToken));
+                if (!readOk) continue;
+                const uint64_t sig = (tok.magic == kCpuMirrorTokenMagic)
+                    ? ComputeCpuMirrorTokenSig(tok) : 0ull;
+                if (SyncDirectMirroredSlot(
+                        *boundHeap, slot, tok, /*allowForceCbvRestage=*/false, sig, 0ull,
+                        /*rematerializeIfUninit=*/true, /*allowDeferredTexCreate=*/false)) {
+                    ++total;
+                    cpuMirrorStats_.bindlessSlots.fetch_add(1ull, std::memory_order_relaxed);
+                } else if (sig != 0ull) {
+                    auto* const curSigs = boundHeap->lastSyncedTokenSigPtr_.load(std::memory_order_acquire);
+                    const uint64_t afterSig = (curSigs && slot < boundHeap->lastSyncedTokenSigCount_)
+                        ? curSigs[slot].load(std::memory_order_acquire) : 0ull;
+                    const UINT w = slot >> 6u;
+                    const bool deferredPending =
+                        boundHeap->deferredTexPendingBits_ != nullptr &&
+                        w < boundHeap->deferredTexPendingWordCount_ &&
+                        (boundHeap->deferredTexPendingBits_[w].load(std::memory_order_acquire) &
+                         (uint64_t{1} << (slot & 63u))) != 0ull;
+                    const bool publishedDeferredPlaceholder =
+                        deferredPending && afterSig == ComputeDeferredPlaceholderTokenSig(sig);
+                    if (!publishedDeferredPlaceholder &&
+                        !IsTokenSigMatched(tok, sig, afterSig) &&
+                        afterSig != ComputeFailedTokenSig(sig) &&
+                        afterSig != ComputeEvictedTokenSig(sig)) {
+                        requeueSlots.push_back(slot);
+                    }
+                }
+            }
+            for (UINT slot : requeueSlots) {
+                // Keep unresolved speculative slots queued for SyncVisibleHeapCpuMirror
+                // without bumping directVisiblePendingRawEpoch_ (avoids per-draw spin
+                // until vaTopologyEpoch_, lazyResourcesMaterialized, or a new write advances).
+                (void)boundHeap->EnqueueVaRebindDirtySlot(slot, /*bumpDirectEpoch=*/false);
+            }
+        }
+    }
+    if (boundHeap->directVisibleDirtyCount_.load(std::memory_order_acquire) != 0ull) {
+        total += FlushDirtySlotsInRange(*boundHeap, 0u, directCount);
+    }
+    if ((boundHeap->lazySrvCount_.load(std::memory_order_acquire) != 0u ||
+         boundHeap->lazyUavCount_.load(std::memory_order_acquire) != 0u) &&
+        boundHeap->HasAnyMetaBitInRange(0u, directCount)) {
+        total += UpgradeMaterializedLazySlotsInRange(*boundHeap, 0u, directCount);
     }
     if (boundHeap->directVisiblePendingRawDirtyCount_.load(std::memory_order_acquire) == 0ull &&
+        boundHeap->directVisibleDirtyCount_.load(std::memory_order_acquire) == 0ull &&
+        boundHeap->vaRebindInFlight_.load(std::memory_order_acquire) == 0u &&
         epochs->directVisiblePendingRawEpoch_.load(std::memory_order_acquire) == startEpoch &&
+        vaTopologyEpoch_.load(std::memory_order_acquire) == startVaTopo &&
+        readLazyMaterializedCount() == startLazyMat &&
         descriptor_bridge_detail::HeapGeneration() == heapGeneration) {
-        clean = {this, visibleHeap, startEpoch, heapGeneration, epochs};
+        clean = {this, visibleHeap, startEpoch, startVaTopo, startLazyMat, heapGeneration, epochs};
     }
     return total;
 }
 catch (...) {
     return 0u;
+}
+
+bool ScarlettDescriptorBridge::InspectDirectVisibleSlot(
+    ID3D12DescriptorHeap* visibleHeap,
+    UINT slot,
+    DirectSlotInspection& out) const noexcept
+try
+{
+    out = {};
+    if (!visibleHeap) return false;
+    BridgeSharedLockGuard lock(*this);
+    Heap* boundHeap = FindVisibleViewHeap(
+        heapsByType_[static_cast<size_t>(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)], visibleHeap);
+    if (!boundHeap || slot >= boundHeap->DirectVisibleCount()) return false;
+    std::unique_lock<std::recursive_mutex> viewLock;
+    if (boundHeap->viewStripes_) {
+        viewLock = std::unique_lock(boundHeap->ViewStripe(slot).mutex);
+    }
+    if (boundHeap->initialized_ && slot < boundHeap->initializedCount_) {
+        out.slotState = boundHeap->initialized_[slot].load(std::memory_order_acquire);
+    }
+    if (slot < boundHeap->slotEncodedStrides_.size()) {
+        out.encodedStride = boundHeap->slotEncodedStrides_[slot].load(std::memory_order_acquire);
+    }
+    if (boundHeap->viewStripes_) {
+        const auto& views = boundHeap->ViewStripe(slot).views;
+        if (const auto it = views.find(slot); it != views.end() && it->second) {
+            out.unordered = it->second->unordered;
+            out.resource = it->second->resource;
+            out.srv = it->second->srv;
+            out.uav = it->second->uav;
+        }
+    }
+    if (boundHeap->mirrorXboxCpu_ && boundHeap->cpuRanges_[0].increment >= sizeof(CpuMirrorToken)) {
+        (void)ReadCpuMirrorSlotToken(*boundHeap, slot, out.mirrorToken);
+    }
+    out.pendingRawDirty = boundHeap->IsPendingRawDirty(slot);
+    if (boundHeap->pendingRawStripes_) {
+        std::shared_lock pendingLock(boundHeap->PendingRawStripe(slot).lock);
+        const Heap::PendingRawSlot* const ps = boundHeap->GetPendingRawSlot(slot);
+        out.hasPendingRaw = (ps != nullptr && ps->state != Heap::kPendingStateEmpty);
+    }
+    {
+        std::shared_lock heapLock(boundHeap->heapMutex_);
+        out.hasLazySrv = !boundHeap->lazySrvSlots_.empty() &&
+            boundHeap->lazySrvSlots_.find(slot) != boundHeap->lazySrvSlots_.end();
+        out.hasLazyUav = !boundHeap->lazyUavSlots_.empty() &&
+            boundHeap->lazyUavSlots_.find(slot) != boundHeap->lazyUavSlots_.end();
+    }
+    return true;
+}
+catch (...) {
+    out = {};
+    return false;
 }
 
 UINT ScarlettDescriptorBridge::EnsureGpuRangeMaterialized(UINT64 gpuHandle, UINT count) const noexcept
@@ -2946,7 +3118,18 @@ UINT ScarlettDescriptorBridge::EnsureGpuRangeMaterialized(UINT64 gpuHandle, UINT
         UINT index = 0u;
         for (const auto& range : heap->gpuRanges_) {
             if (range.Index(gpuHandle, 1u, index) && index < heap->LogicalCount()) {
-                return MaterializePendingRawRangeLocked(*heap, index, (std::min)(count, heap->LogicalCount() - index));
+                const UINT clamped = (std::min)(count, heap->LogicalCount() - index);
+                UINT total = 0u;
+                if (heap->pendingRawDirtyCount_.load(std::memory_order_acquire) != 0ull) {
+                    total += MaterializePendingRawRangeLocked(*heap, index, clamped);
+                }
+                total += FlushDirtySlotsInRange(*heap, index, clamped);
+                if ((heap->lazySrvCount_.load(std::memory_order_acquire) != 0u ||
+                     heap->lazyUavCount_.load(std::memory_order_acquire) != 0u) &&
+                    heap->HasAnyMetaBitInRange(index, clamped)) {
+                    total += UpgradeMaterializedLazySlotsInRange(*heap, index, clamped);
+                }
+                return total;
             }
         }
     }

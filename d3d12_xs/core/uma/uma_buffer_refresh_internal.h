@@ -18,10 +18,12 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <span>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -39,6 +41,8 @@ inline constexpr UINT32 kLargePageShift = 16u; // 64 KiB
 inline constexpr UINT64 kSubPageBytes = 4096ull;
 inline constexpr UINT64 kTitlePageBytes = 64ull * 1024ull;
 inline constexpr UINT64 kWholeBufferSyncCapBytes = 4ull * 1024ull * 1024ull;
+inline constexpr size_t kMaxGlobalProjectedBaselinePages = 32768u; // 128 MiB global cap across all projected records
+inline std::atomic<size_t> g_globalProjectedBaselinePages{0u};
 
 struct RefreshStatsAtomics {
     std::atomic<UINT64> calls{0ull};
@@ -147,6 +151,13 @@ struct XmemSectionRangeEpochToken {
     UINT64 mappingGen = 0ull;
 };
 
+struct XmemMultiSectionRangeEpochToken {
+    static constexpr UINT32 kMaxSpans = 4u;
+    static constexpr UINT64 kMaxSpanBytes = 252ull * 1024ull * 1024ull; // <= 64 4-MiB chunks even unaligned
+    UINT32 count = 0u;
+    XmemSectionRangeEpochToken spans[kMaxSpans]{};
+};
+
 struct UmaBufferBinding {
     std::weak_ptr<const pc_compat::ScarlettResourceAddressRegistry> registry;
     UINT64 token = 0ull;
@@ -176,7 +187,7 @@ struct BufferSyncRecord {
     UINT64 xmemVadBase = 0ull; // Cached AllocationBase for same-VAD WriteWatch coalescing.
     std::atomic<UINT64> cachedXmemGen{0ull};
     UINT64 cachedStreamRemapEpoch = 0ull;
-    XmemSectionRangeEpochToken xmemSectionEpoch{};
+    XmemMultiSectionRangeEpochToken xmemSectionEpoch{};
     bool hasXmemSectionEpoch = false;
     D3D12_HEAP_TYPE heapType = D3D12_HEAP_TYPE_DEFAULT;
     bool isCpuWritableHeap = false;
@@ -188,7 +199,9 @@ struct BufferSyncRecord {
     std::atomic<UINT64> cachedNoGpuWriteEpoch{UINT64_MAX};
     // Captured on first deferred reference BEFORE the caller invokes MarkWritten,
     // so a CPU-initialized buffer bound as RW UAV still uploads its initial CPU contents.
-    bool initialWasGpuWritten = false;
+    // Flipped atomically to true as soon as ANY submitted batch publishes a GPU write
+    // on this native buffer so later-submitting SRV lists never bypass respectGpuWritten.
+    std::atomic<bool> initialWasGpuWritten{false};
     // True once UmaPageEpochRadix L2 leaves covering this buffer's VA(s) are pre-allocated,
     // allowing MarkDirectStorageDirtyRange to stamp existing leaves with zero allocations.
     bool radixLeavesPreAllocated = false;
@@ -369,6 +382,27 @@ struct BufferSyncRecord {
     // Caller-owned non-XMem VirtualAlloc(MEM_WRITE_WATCH) fallback (unit tests).
     pc_compat::ScarlettWriteWatchJournal* nativeWwJournal = nullptr;
     UINT64 nativeWwEpoch = 0ull;
+    UINT64 nativeWwPreReadbackCleanEpoch = 0ull;
+
+    // Baseline CPU hashes for strictly the GPU-written byte sub-intervals on
+    // non-projected Partial 4 KiB boundary pages (e.g. PackInstances outputs sharing
+    // a 4 KiB page with CPU frame data). Distinguishes sibling CPU-half writes
+    // (preserve GPU half via AppendPageExcludingGpuWritten) from genuine ring-wraparound
+    // writes into the GPU half (reclaim full 4 KiB page preserving 0.0f DWORDs).
+    struct PartialGpuSubHashEntry {
+        UINT64 rangeKey = 0ull;
+        UINT64 subHash = 0ull;
+    };
+    static constexpr size_t kMaxPartialGpuSubHashes = 4096u;
+    std::unordered_map<size_t, PartialGpuSubHashEntry> partialGpuSubHashes;
+
+    // Baseline CPU hashes for at most 2 unaligned 4 KiB OS-page boundaries
+    // (slot 0 = head page when titleBaseAddr is unaligned; slot 1 = tail page
+    // when titleBaseAddr + effectiveSpan is unaligned). Prevents WriteWatch false
+    // positives from sibling allocations sharing the same OS 4 KiB page from
+    // clobbering GPU-written bytes on XmemWriteWatch / NativeWriteWatch buffers.
+    std::array<UINT64, 2> boundaryPageHash{};
+    std::array<bool, 2> hasBoundaryPageHash{};
 
     // RO-Guard + lazy 4 KiB CRC32C fallback (allocated ONLY for StreamingPool / SectionOrNoWw).
     UINT64 roBasePage = 0ull;
@@ -460,6 +494,175 @@ struct BufferSyncRecord {
             if (byteIdx < subPageHashValidBits.size()) {
                 subPageHashValidBits[byteIdx] |= static_cast<uint8_t>(1u << (page4kIdx & 7u));
             }
+        }
+    }
+
+    // Sparse per-4KiB-page CPU baseline snapshots for projected buffers so CPU
+    // writes inside GPU-written intervals upload ONLY exact changed byte runs
+    // and reclaim GpuWrittenResourceTracker ownership strictly for those runs,
+    // preserving neighboring GPU-written bytes within the same 4 KiB page.
+    // Zeroed/erased pages recycle slots via free-list, and full pools use clock
+    // eviction under a strict global 128 MiB host RAM cap so active pages never
+    // permanently lose changed_runs reclaim.
+    static constexpr uint32_t kProjectedBaselineZeroSlot = UINT32_MAX - 1u;
+    static constexpr size_t kMaxProjectedBaselineNonZeroPages = 24576u; // 96 MiB per-record cap (within 128 MiB global cap)
+    std::unordered_map<size_t, uint32_t> projectedBaselineSlots;
+    std::vector<std::array<std::byte, kSubPageBytes>> projectedBaselinePool;
+    std::vector<size_t> projectedBaselineSlotOwner;
+    std::vector<uint32_t> projectedBaselineFreeSlots;
+    uint32_t projectedBaselineEvictCursor = 0u;
+    // Tracks projected buffer's last observed GPU-written protection so RO-guard
+    // clean skips stay O(1) across GPU MarkWritten and unrelated ClearWrittenRange,
+    // while still detecting when THIS buffer's own GPU protection shrinks.
+    UINT64 projectedLastReclaimEpoch = UINT64_MAX;
+    UINT64 projectedLastGpuShardEpoch = UINT64_MAX;
+    bool projectedLastGpuWhole = false;
+    std::vector<pc_compat::GpuWrittenResourceTracker::ByteRange> projectedLastGpuRanges;
+
+    ~BufferSyncRecord() noexcept
+    {
+        ClearProjectedBaselines();
+    }
+
+    void ClearProjectedBaselines() noexcept
+    {
+        const size_t ownedSlots = projectedBaselinePool.size();
+        if (ownedSlots > 0u) {
+            g_globalProjectedBaselinePages.fetch_sub(ownedSlots, std::memory_order_relaxed);
+        }
+        projectedBaselineSlots.clear();
+        projectedBaselinePool.clear();
+        projectedBaselineSlotOwner.clear();
+        projectedBaselineFreeSlots.clear();
+        projectedBaselineEvictCursor = 0u;
+        projectedLastReclaimEpoch = UINT64_MAX;
+        projectedLastGpuShardEpoch = UINT64_MAX;
+        projectedLastGpuWhole = false;
+        projectedLastGpuRanges.clear();
+        partialGpuSubHashes.clear();
+        nativeWwPreReadbackCleanEpoch = 0ull;
+    }
+
+    void EraseProjectedBaseline(size_t page4kIdx) noexcept
+    {
+        const auto it = projectedBaselineSlots.find(page4kIdx);
+        if (it == projectedBaselineSlots.end()) {
+            return;
+        }
+        const uint32_t slot = it->second;
+        projectedBaselineSlots.erase(it);
+        if (slot != kProjectedBaselineZeroSlot && slot < projectedBaselinePool.size()) {
+            projectedBaselineSlotOwner[slot] = SIZE_MAX;
+            try {
+                projectedBaselineFreeSlots.push_back(slot);
+            } catch (...) {
+            }
+        }
+    }
+
+    [[nodiscard]] const std::byte* GetProjectedBaselineBytes(size_t page4kIdx) const noexcept
+    {
+        const auto it = projectedBaselineSlots.find(page4kIdx);
+        if (it == projectedBaselineSlots.end()) {
+            return nullptr;
+        }
+        if (it->second == kProjectedBaselineZeroSlot) {
+            alignas(64) static const std::byte kZeroPage[kSubPageBytes]{};
+            return kZeroPage;
+        }
+        if (it->second < projectedBaselinePool.size()) {
+            return projectedBaselinePool[it->second].data();
+        }
+        return nullptr;
+    }
+
+    void StoreProjectedBaseline(size_t page4kIdx, const std::byte* data, size_t len, bool isNonZero) noexcept
+    {
+        const size_t clampedLen = (std::min)(len, static_cast<size_t>(kSubPageBytes));
+        try {
+            const auto it = projectedBaselineSlots.find(page4kIdx);
+            if (!isNonZero) {
+                if (it != projectedBaselineSlots.end() &&
+                    it->second != kProjectedBaselineZeroSlot &&
+                    it->second < projectedBaselinePool.size()) {
+                    const uint32_t oldSlot = it->second;
+                    it->second = kProjectedBaselineZeroSlot;
+                    projectedBaselineSlotOwner[oldSlot] = SIZE_MAX;
+                    projectedBaselineFreeSlots.push_back(oldSlot);
+                } else {
+                    projectedBaselineSlots[page4kIdx] = kProjectedBaselineZeroSlot;
+                }
+                return;
+            }
+            if (!data || clampedLen == 0u) {
+                return;
+            }
+            uint32_t slot = UINT32_MAX;
+            if (it != projectedBaselineSlots.end() &&
+                it->second != kProjectedBaselineZeroSlot &&
+                it->second < projectedBaselinePool.size()) {
+                slot = it->second;
+            } else if (!projectedBaselineFreeSlots.empty()) {
+                slot = projectedBaselineFreeSlots.back();
+                projectedBaselineSlots[page4kIdx] = slot;
+                projectedBaselineSlotOwner[slot] = page4kIdx;
+                projectedBaselineFreeSlots.pop_back();
+            } else {
+                bool canGrow = false;
+                if (projectedBaselinePool.size() < kMaxProjectedBaselineNonZeroPages) {
+                    const size_t prevGlobal =
+                        g_globalProjectedBaselinePages.fetch_add(1u, std::memory_order_relaxed);
+                    if (prevGlobal < kMaxGlobalProjectedBaselinePages) {
+                        canGrow = true;
+                    } else {
+                        g_globalProjectedBaselinePages.fetch_sub(1u, std::memory_order_relaxed);
+                    }
+                }
+                if (canGrow) {
+                    try {
+                        slot = static_cast<uint32_t>(projectedBaselinePool.size());
+                        projectedBaselinePool.emplace_back();
+                        projectedBaselineSlotOwner.push_back(page4kIdx);
+                        projectedBaselineSlots[page4kIdx] = slot;
+                    } catch (...) {
+                        if (projectedBaselinePool.size() > slot) {
+                            projectedBaselinePool.pop_back();
+                        }
+                        if (projectedBaselineSlotOwner.size() > slot) {
+                            projectedBaselineSlotOwner.pop_back();
+                        }
+                        g_globalProjectedBaselinePages.fetch_sub(1u, std::memory_order_relaxed);
+                        throw;
+                    }
+                } else if (!projectedBaselinePool.empty()) {
+                    // Pool or global cap reached: ring-evict one slot so hot active
+                    // pages continue to support exact changed_runs CPU reclaim.
+                    const uint32_t poolCount = static_cast<uint32_t>(projectedBaselinePool.size());
+                    slot = projectedBaselineEvictCursor % poolCount;
+                    projectedBaselineEvictCursor = (slot + 1u) % poolCount;
+                    const size_t evictedPage = projectedBaselineSlotOwner[slot];
+                    if (evictedPage != SIZE_MAX) {
+                        const auto evIt = projectedBaselineSlots.find(evictedPage);
+                        if (evIt != projectedBaselineSlots.end() && evIt->second == slot) {
+                            projectedBaselineSlots.erase(evIt);
+                        }
+                    }
+                    projectedBaselineSlotOwner[slot] = page4kIdx;
+                    projectedBaselineSlots[page4kIdx] = slot;
+                } else {
+                    if (it != projectedBaselineSlots.end()) {
+                        projectedBaselineSlots.erase(it);
+                    }
+                    return;
+                }
+            }
+            auto& dst = projectedBaselinePool[slot];
+            std::memcpy(dst.data(), data, clampedLen);
+            if (clampedLen < dst.size()) {
+                std::memset(dst.data() + clampedLen, 0, dst.size() - clampedLen);
+            }
+        } catch (...) {
+            EraseProjectedBaseline(page4kIdx);
         }
     }
 };
@@ -620,8 +823,8 @@ void EnsureDirectStorageNotifyConnected() noexcept;
 pc_compat::ScarlettWriteWatchJournal& GetWriteWatchJournal() noexcept;
 UINT64 QueryXMemMappingGenerationFast() noexcept;
 bool QueryXMemSectionRangeEpochFast(
-    UINT64 startVa, UINT64 byteSize, XmemSectionRangeEpochToken& outToken) noexcept;
-bool IsXMemSectionRangeUnchangedFast(const XmemSectionRangeEpochToken& token) noexcept;
+    UINT64 startVa, UINT64 byteSize, XmemMultiSectionRangeEpochToken& outToken) noexcept;
+bool IsXMemSectionRangeUnchangedFast(const XmemMultiSectionRangeEpochToken& token) noexcept;
 bool ReadTitleUmaRange(UINT64 titleVa, std::byte* dst, size_t bytes) noexcept;
 bool ResolveContiguousCpuRange(UINT64 titleStart, UINT64 bytes, UINT64& outCpuStart) noexcept;
 bool HasNonZeroBytes(const std::byte* data, size_t bytes) noexcept;
@@ -638,6 +841,13 @@ bool HashAndProbeBlockPagesGuarded(
     bool fastWb,
     UINT64* outHashes) noexcept;
 bool CopyCpuUmaRangeGuarded(UINT64 cpuVa, std::byte* dst, size_t bytes) noexcept;
+[[nodiscard]] bool ComputePartialGpuSubrangeHash(
+    const std::byte* pageData,
+    UINT64 pageOff,
+    UINT64 pageLen,
+    const std::vector<pc_compat::GpuWrittenResourceTracker::ByteRange>& gpuRanges,
+    UINT64& outRangeKey,
+    UINT64& outSubHash) noexcept;
 
 std::shared_ptr<BufferSyncRecord> AcquireBufferRecord(
     ID3D12Resource* nativeBuffer, const UmaBufferBinding& binding) noexcept;

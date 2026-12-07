@@ -240,10 +240,20 @@ bool IsReadFileBufferAccessError(HRESULT hr) noexcept {
            hr == E_DSTORAGE_ACCESS_VIOLATION;
 }
 
+inline std::atomic<size_t> g_totalRetainedRawScratchBytes{0u};
+
 struct RawScratchBuf {
-    static constexpr size_t kMaxRetainedBytes = 16u * 1024u * 1024u;
+    static constexpr size_t kMaxRetainedBytes = 4u * 1024u * 1024u;
+    static constexpr size_t kMaxGlobalRetainedBytes = 32u * 1024u * 1024u;
     std::unique_ptr<uint8_t[]> ptr;
     size_t cap = 0u;
+
+    ~RawScratchBuf() noexcept {
+        if (cap != 0u) {
+            g_totalRetainedRawScratchBytes.fetch_sub(cap, std::memory_order_relaxed);
+            cap = 0u;
+        }
+    }
 
     uint8_t* Ensure(size_t needed) noexcept {
         if (needed == 0u) {
@@ -259,13 +269,23 @@ struct RawScratchBuf {
         if (!next) {
             return nullptr;
         }
+        if (cap != 0u) {
+            g_totalRetainedRawScratchBytes.fetch_sub(cap, std::memory_order_relaxed);
+        }
+        g_totalRetainedRawScratchBytes.fetch_add(capacity, std::memory_order_relaxed);
         ptr = std::move(next);
         cap = capacity;
         return ptr.get();
     }
 
     void TrimAfterRequest() noexcept {
-        if (cap > kMaxRetainedBytes) {
+        if (cap == 0u) {
+            return;
+        }
+        const bool overGlobal =
+            g_totalRetainedRawScratchBytes.load(std::memory_order_relaxed) > kMaxGlobalRetainedBytes;
+        if (cap > kMaxRetainedBytes || overGlobal) {
+            g_totalRetainedRawScratchBytes.fetch_sub(cap, std::memory_order_relaxed);
             ptr.reset();
             cap = 0u;
         }

@@ -8,7 +8,9 @@
 #include <windows.h>
 #include "xmem_write_watch.h"
 #include "xmem_region_metadata.h"
+#include "xmem_defer_unmap.h"
 #include "../common/scarlett_page_mapping_abi.h"
+#include "../common/pc_compat_config.h"
 
 #include <algorithm>
 #include <bit>
@@ -2326,6 +2328,20 @@ bool TestPhase13aExternalMappingBoundsLockFree(HMODULE xmem, const XMemExports& 
     return true;
 }
 
+bool TestM1XssSpecsAndDeferCap() {
+    constexpr auto xss = pc_compat::GetConsoleHardwareSpecs(pc_compat::ConsoleProfile::XSS);
+    static_assert(xss.totalMemoryBytes == 10ULL * 1024ULL * 1024ULL * 1024ULL);
+    static_assert(xss.titleMemoryBytes == 8ULL * 1024ULL * 1024ULL * 1024ULL);
+    static_assert(xss.gpuComputeUnits == 20u);
+    static_assert(xss.defaultRenderWidth == 1280u && xss.defaultRenderHeight == 720u);
+    static_assert(pc_compat::xmem::kDefaultDeferUnmapMaxPendingBytes == 64u * 1024u * 1024u);
+    pc_compat::RuntimeConfig defaultCfg{};
+    CHECK(defaultCfg.consoleProfile == pc_compat::ConsoleProfile::XSS,
+          "Default RuntimeConfig consoleProfile must be XSS");
+    std::puts("PASS: M1 XSS hardware specs and 64 MiB deferred-unmap backlog cap verified");
+    return true;
+}
+
 int main() {
     if (!SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)) {
         std::fprintf(stderr, "FAIL: SetDefaultDllDirectories err=%lu\n", GetLastError());
@@ -2354,7 +2370,8 @@ int main() {
         TestPhase11aBatchedIdentityAndPageGuardV2(xmem, api) &&
         TestPhase12aLockFreeSectionChunkEpochs(xmem, api) &&
         TestDirectPhysicalLayoutLease(xmem, api) &&
-        TestPhase13aExternalMappingBoundsLockFree(xmem, api);
+        TestPhase13aExternalMappingBoundsLockFree(xmem, api) &&
+        TestM1XssSpecsAndDeferCap();
     FreeLibrary(xmem);
     if (ok) {
         std::puts("ALL XMEM TESTS PASSED");

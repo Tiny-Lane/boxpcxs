@@ -11,6 +11,197 @@ inline constexpr UINT64 kShaderPrefix = 0x5dbc4bd373817984ull;
 inline constexpr UINT64 kStaticPixelPrefix = 0xf66ef7959856e7feull;
 namespace terrain = translated_gfx::terrain_mesh_gpu_capture;
 
+inline bool IsStaticInputDumpShader(UINT64 prefix) noexcept
+{
+    return prefix == 0x5dbc4bd373817984ull ||
+        prefix == 0x94ffdd50760fe8e3ull ||
+        prefix == 0x810ce19e70b667c7ull ||
+        prefix == 0x59cfc00c8ea597c8ull ||
+        prefix == 0x59abb174bad7a1a6ull ||
+        prefix == 0x4f8bf693379d2811ull ||
+        prefix == 0xe319a52828540057ull ||
+        prefix == 0x5392a58d0cb619f7ull ||
+        prefix == 0x323c955b5d71118eull ||
+        prefix == 0xfac76e20421f9fb6ull;
+}
+
+inline bool ExtractDirectCompactList(
+    const UINT* words, UINT count, UINT& outHeapIdx, UINT& outFirstElem) noexcept
+{
+    outHeapIdx = 0u;
+    outFirstElem = 0u;
+    if (!words || count <= 11u) return false;
+    const UINT compactWord = (count > 13u) ? words[13] : words[11];
+    if (((compactWord >> 28u) & 1u) == 0u || ((compactWord >> 27u) & 1u) != 0u) {
+        return false;
+    }
+    outHeapIdx = compactWord & 1023u;
+    outFirstElem = (compactWord >> 6u) & 0x1ffff0u;
+    return true;
+}
+
+inline UINT StaticInputDumpElementBytes(DXGI_FORMAT fmt, UINT stride) noexcept
+{
+    if (stride > 0u) return stride;
+    switch (fmt) {
+    case DXGI_FORMAT_R8_TYPELESS:
+    case DXGI_FORMAT_R8_UNORM:
+    case DXGI_FORMAT_R8_UINT:
+    case DXGI_FORMAT_R8_SNORM:
+    case DXGI_FORMAT_R8_SINT:
+        return 1u;
+    case DXGI_FORMAT_R16_TYPELESS:
+    case DXGI_FORMAT_R16_FLOAT:
+    case DXGI_FORMAT_R16_UNORM:
+    case DXGI_FORMAT_R16_UINT:
+    case DXGI_FORMAT_R16_SNORM:
+    case DXGI_FORMAT_R16_SINT:
+        return 2u;
+    case DXGI_FORMAT_R32G32_TYPELESS:
+    case DXGI_FORMAT_R32G32_FLOAT:
+    case DXGI_FORMAT_R32G32_UINT:
+    case DXGI_FORMAT_R32G32_SINT:
+        return 8u;
+    case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+    case DXGI_FORMAT_R32G32B32A32_FLOAT:
+    case DXGI_FORMAT_R32G32B32A32_UINT:
+    case DXGI_FORMAT_R32G32B32A32_SINT:
+        return 16u;
+    default:
+        return 4u;
+    }
+}
+
+inline bool ResolvePublishedLeaseRawSrv(
+    const translated_gfx::TranslatedDrawContext& ctx,
+    std::span<const Microsoft::WRL::ComPtr<ScarlettDescriptorBridge::DynamicTableLease>> leases,
+    const UINT* cb0, UINT table, UINT slot,
+    ID3D12Resource*& outResource, UINT64& outBegin, UINT64& outBytes) noexcept
+{
+    outResource = nullptr;
+    outBegin = 0u;
+    outBytes = 0u;
+    if (!cb0 || !ctx.viewHeap) return false;
+    const UINT logical = (std::min)((cb0[8u + table] + 32u * slot) >> 5u, 499999u);
+    for (auto it = leases.rbegin(); it != leases.rend(); ++it) {
+        const auto* lease = it->Get();
+        if (!lease || lease->VisibleHeap() != ctx.viewHeap || logical < lease->BaseIndex() ||
+            logical - lease->BaseIndex() >= lease->Count()) continue;
+        const auto* published = lease->FindPublishedRawSrv(logical - lease->BaseIndex());
+        if (!published || !published->resource) return false;
+        if (published->desc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER ||
+            published->desc.Format != DXGI_FORMAT_R32_TYPELESS ||
+            (published->desc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) == 0u ||
+            published->desc.Buffer.FirstElement > UINT64_MAX / 4u) {
+            return false;
+        }
+        const auto desc = published->resource->GetDesc();
+        const UINT64 begin = published->desc.Buffer.FirstElement * 4u;
+        const UINT64 bytes = UINT64{published->desc.Buffer.NumElements} * 4u;
+        if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || !bytes ||
+            begin > desc.Width || bytes > desc.Width - begin) {
+            return false;
+        }
+        outResource = published->resource;
+        outBegin = begin;
+        outBytes = bytes;
+        return true;
+    }
+    return false;
+}
+
+template <typename Retain>
+inline UINT RecordStaticInputDumpReadback(
+    const translated_gfx::TranslatedDrawContext& ctx,
+    const ScarlettDescriptorBridge& descriptors,
+    std::span<const Microsoft::WRL::ComPtr<ScarlettDescriptorBridge::DynamicTableLease>> leases,
+    ID3D12Resource& readback, UINT64 readbackOffset, Retain&& retain,
+    UINT64& outRootTitleVa, UINT64& outRootOffset, UINT64& outT1S2Offset,
+    UINT& outCompactFirstElem) noexcept
+{
+    outRootTitleVa = 0u;
+    outRootOffset = 0u;
+    outT1S2Offset = 0u;
+    outCompactFirstElem = 0u;
+    const auto* cache = ctx.stateCache;
+    if (!ctx.cmdList || !ctx.plan || !cache || readbackOffset > readback.GetDesc().Width ||
+        readback.GetDesc().Width - readbackOffset < 288u) {
+        return 0u;
+    }
+    auto canCopyBuf = [&](ID3D12Resource* res, UINT64 off, UINT64 reqBytes, UINT64& copyBytes) noexcept -> bool {
+        copyBytes = 0u;
+        if (!res) return false;
+        const auto desc = res->GetDesc();
+        if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || off >= desc.Width) return false;
+        D3D12_HEAP_PROPERTIES heapProps{};
+        if (FAILED(res->GetHeapProperties(&heapProps, nullptr)) ||
+            heapProps.Type == D3D12_HEAP_TYPE_READBACK) {
+            return false;
+        }
+        copyBytes = ((std::min)(reqBytes, desc.Width - off)) & ~3ull;
+        return copyBytes > 0u && retain(res);
+    };
+
+    UINT mask = 0u;
+    if (ctx.rootDescriptors.size() > 3u && ctx.rootDescriptors[3].bound) {
+        outRootTitleVa = ctx.rootDescriptors[3].titleVa;
+    }
+    if (cache->lastRootSrv3Valid && cache->lastRootSrv3Resource) {
+        UINT64 copyBytes = 0u;
+        if (canCopyBuf(cache->lastRootSrv3Resource, cache->lastRootSrv3Offset, 128u, copyBytes)) {
+            ctx.cmdList->CopyBufferRegion(&readback, readbackOffset + 0u,
+                cache->lastRootSrv3Resource, cache->lastRootSrv3Offset, copyBytes);
+            outRootOffset = cache->lastRootSrv3Offset;
+            mask |= 1u;
+        }
+    }
+    const auto& ms = cache->stageConsts.front();
+    const bool nativeCb0 = cache->rootSigValid && cache->boundRootSig == ctx.translatedRoot &&
+        ms.valid && ms.count > 11u && ms.param == ctx.plan->ms.desktopUserDataParamIndex && ctx.meshStages.empty();
+    if (nativeCb0 && ctx.rawViewsBase == 500000u) {
+        if (ms.count > 13u) {
+            ID3D12Resource* res2 = nullptr;
+            UINT64 begin2 = 0u, bytes2 = 0u, copyBytes2 = 0u;
+            if (ResolvePublishedLeaseRawSrv(ctx, leases, ms.data.data(), 1u, 2u, res2, begin2, bytes2) &&
+                canCopyBuf(res2, begin2, (std::min)(UINT64{64u}, bytes2), copyBytes2)) {
+                ctx.cmdList->CopyBufferRegion(&readback, readbackOffset + 128u, res2, begin2, copyBytes2);
+                outT1S2Offset = begin2;
+                mask |= 2u;
+            }
+            ID3D12Resource* res4 = nullptr;
+            UINT64 begin4 = 0u, bytes4 = 0u, copyBytes4 = 0u;
+            if (ResolvePublishedLeaseRawSrv(ctx, leases, ms.data.data(), 1u, 4u, res4, begin4, bytes4) &&
+                canCopyBuf(res4, begin4, (std::min)(UINT64{64u}, bytes4), copyBytes4)) {
+                ctx.cmdList->CopyBufferRegion(&readback, readbackOffset + 192u, res4, begin4, copyBytes4);
+                mask |= 4u;
+            }
+        }
+        UINT heapIdx = 0u;
+        UINT firstElem = 0u;
+        if (ctx.viewHeap && ExtractDirectCompactList(ms.data.data(), ms.count, heapIdx, firstElem)) {
+            outCompactFirstElem = firstElem;
+            ScarlettDescriptorBridge::DirectSlotInspection info{};
+            if (descriptors.InspectDirectVisibleSlot(ctx.viewHeap, heapIdx, info) &&
+                !info.unordered && info.resource &&
+                info.srv.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
+                const UINT elemBytes = StaticInputDumpElementBytes(
+                    info.srv.Format, info.srv.Buffer.StructureByteStride);
+                const UINT64 totalElems = info.srv.Buffer.FirstElement + UINT64{firstElem};
+                if (elemBytes > 0u && totalElems <= UINT64_MAX / elemBytes) {
+                    const UINT64 clOff = totalElems * elemBytes;
+                    UINT64 copyBytesCl = 0u;
+                    if (canCopyBuf(info.resource.Get(), clOff, 32u, copyBytesCl)) {
+                        ctx.cmdList->CopyBufferRegion(&readback, readbackOffset + 256u,
+                            info.resource.Get(), clOff, copyBytesCl);
+                        mask |= 8u;
+                    }
+                }
+            }
+        }
+    }
+    return mask;
+}
+
 inline bool Requested(const uint8_t* shader) noexcept
 {
     static const bool enabled = []() noexcept {
@@ -220,22 +411,27 @@ inline void RecordMeshSnapshot(const translated_gfx::TranslatedDrawContext& ctx,
 
     const auto& ms = cache->stageConsts.front();
     const bool nativeCb0 = cache->rootSigValid && cache->boundRootSig == ctx.translatedRoot &&
-        ms.valid && ms.count == 16u && ms.param == ctx.plan->ms.desktopUserDataParamIndex && ctx.meshStages.empty();
+        ms.valid && ms.count > 0u && ms.param == ctx.plan->ms.desktopUserDataParamIndex && ctx.meshStages.empty();
     if (nativeCb0) {
-        const auto& w = ms.data;
+        std::array<uint32_t, 16u> w{};
+        const UINT copyWords = (std::min)(ms.count, static_cast<UINT>(w.size()));
+        for (UINT i = 0u; i < copyWords; ++i) {
+            w[i] = ms.data[i];
+        }
         present_capture_detail::WriteCaptureEvent(directory, scene,
-            "%s-cb0 list=%p recording=%llu op=%llu param=%u heap=%p raw-base=%u "
+            "%s-cb0 list=%p recording=%llu op=%llu param=%u count=%u heap=%p raw-base=%u "
             "words=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x",
-            probe, list, recordingGeneration, operation, ms.param, static_cast<void*>(ctx.viewHeap), ctx.rawViewsBase,
+            probe, list, recordingGeneration, operation, ms.param, ms.count, static_cast<void*>(ctx.viewHeap), ctx.rawViewsBase,
             w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13], w[14], w[15]);
-        if (staticProbe) {
-            // This shader takes the compacted typed-buffer path when CB0[13]
-            // bit 28 is set. The selected element advances by Mesh GroupId.x.
+        if (staticProbe && ms.count > 11u) {
+            // Compacted typed-buffer path uses CB0[13] (16-word CB0) or CB0[11] (12-word CB0)
+            // bit 28. The selected element advances by Mesh GroupId.x.
+            const UINT compactWord = (ms.count > 13u) ? w[13] : w[11];
             present_capture_detail::WriteCaptureEvent(directory, scene,
                 "static-mesh-compact-list list=%p recording=%llu op=%llu present=%llu enabled=%u "
                 "heap-index=%u first-element=%u",
-                list, recordingGeneration, operation, frame.present, (w[13] >> 28u) & 1u,
-                w[13] & 1023u, (w[13] >> 6u) & 0x1ffff0u);
+                list, recordingGeneration, operation, frame.present, (compactWord >> 28u) & 1u,
+                compactWord & 1023u, (compactWord >> 6u) & 0x1ffff0u);
         }
     } else {
         present_capture_detail::WriteCaptureEvent(directory, scene,
@@ -251,24 +447,67 @@ inline void RecordMeshSnapshot(const translated_gfx::TranslatedDrawContext& ctx,
         const bool nativeBound = cache->rootSigValid && cache->boundRootSig == ctx.translatedRoot &&
             param < cache->rootParamValues.size() && (cache->rootParamValidMask & (UINT64{1} << param));
         const bool titleBound = rd.titleSlot < ctx.rootDescriptors.size() && ctx.rootDescriptors[rd.titleSlot].bound;
+        const UINT64 titleVa = titleBound ? ctx.rootDescriptors[rd.titleSlot].titleVa : 0ull;
         present_capture_detail::WriteCaptureEvent(directory, scene,
             "%s-root-srv list=%p recording=%llu op=%llu slot=%u param=%u bounded=%u "
-            "title-bound=%u title-va=0x%llx native-bound=%u native-value=0x%llx",
+            "title-bound=%u title-va=0x%llx native-bound=%u native-value=0x%llx "
+            "res=%p off=0x%llx rem=%llu uma=%u",
             probe, list, recordingGeneration, operation, static_cast<UINT>(rd.titleSlot), param,
-            static_cast<UINT>(rd.boundedTable), static_cast<UINT>(titleBound),
-            titleBound ? ctx.rootDescriptors[rd.titleSlot].titleVa : 0ull,
-            static_cast<UINT>(nativeBound), nativeBound ? cache->rootParamValues[param] : 0ull);
+            static_cast<UINT>(rd.boundedTable), static_cast<UINT>(titleBound), titleVa,
+            static_cast<UINT>(nativeBound), nativeBound ? cache->rootParamValues[param] : 0ull,
+            cache->lastRootSrv3Valid ? static_cast<const void*>(cache->lastRootSrv3Resource) : nullptr,
+            cache->lastRootSrv3Valid ? cache->lastRootSrv3Offset : 0ull,
+            cache->lastRootSrv3Valid ? cache->lastRootSrv3Bytes : 0ull,
+            cache->lastRootSrv3Valid ? static_cast<UINT>(cache->lastRootSrv3UmaPool) : 0u);
+        if (staticProbe && titleBound && titleVa >= 0x10000ull && IsStaticInputDumpShader(prefix)) {
+            std::array<UINT32, 32u> cpuWords{};
+            const bool cpuCopied = binding_detail::CopyTitleTableBytes(
+                cpuWords.data(), reinterpret_cast<const void*>(static_cast<UINT_PTR>(titleVa)),
+                sizeof(cpuWords));
+            present_capture_detail::WriteCaptureEvent(directory, scene,
+                "static-mesh-root-cpu list=%p recording=%llu op=%llu ms=%016llx title-va=0x%llx "
+                "copied=%u dw0=%08x dw24_30=%08x,%08x,%08x,%08x,%08x,%08x,%08x",
+                list, recordingGeneration, operation, prefix, titleVa, static_cast<UINT>(cpuCopied),
+                cpuWords[0], cpuWords[24], cpuWords[25], cpuWords[26], cpuWords[27],
+                cpuWords[28], cpuWords[29], cpuWords[30]);
+        }
+    }
+
+    UINT compactHeapIdx = 0u;
+    UINT compactFirstElem = 0u;
+    if (staticProbe && nativeCb0 && ctx.viewHeap && IsStaticInputDumpShader(prefix) &&
+        ExtractDirectCompactList(ms.data.data(), ms.count, compactHeapIdx, compactFirstElem)) {
+        ScarlettDescriptorBridge::DirectSlotInspection info{};
+        const bool ok = descriptors.InspectDirectVisibleSlot(ctx.viewHeap, compactHeapIdx, info);
+        const bool isBufSrv = ok && !info.unordered && info.resource &&
+            info.srv.ViewDimension == D3D12_SRV_DIMENSION_BUFFER;
+        present_capture_detail::WriteCaptureEvent(directory, scene,
+            "static-mesh-compact-srv list=%p recording=%llu op=%llu heap-index=%u "
+            "ok=%u slot-state=%u lazy-srv=%u pending-raw=%u uav=%u inspect=%u resource=%p "
+            "format=%u first-element=%llu element-count=%u stride=%u flags=0x%x",
+            list, recordingGeneration, operation, compactHeapIdx, static_cast<UINT>(ok),
+            static_cast<UINT>(info.slotState), static_cast<UINT>(info.hasLazySrv),
+            static_cast<UINT>(info.hasPendingRaw), static_cast<UINT>(info.unordered),
+            static_cast<UINT>(isBufSrv ? 1u : 0u), static_cast<void*>(info.resource.Get()),
+            isBufSrv ? static_cast<UINT>(info.srv.Format) : 0u,
+            isBufSrv ? info.srv.Buffer.FirstElement : 0ull,
+            isBufSrv ? info.srv.Buffer.NumElements : 0u,
+            isBufSrv ? info.srv.Buffer.StructureByteStride : info.encodedStride,
+            isBufSrv ? static_cast<UINT>(info.srv.Buffer.Flags) : 0u);
     }
 
     // Native heap publication may restage these source tokens. Report their
     // logical descriptors separately from the bound CB0 and GPU payload.
     struct SourceSlot { UINT table; UINT slot; };
     constexpr SourceSlot terrainSlots[] = {{0u, 86u}, {0u, 89u}, {1u, 1u}, {1u, 3u}};
-    constexpr SourceSlot staticSlots[] = {{0u, 86u}, {0u, 89u}, {1u, 1u}, {1u, 2u}, {1u, 3u}};
+    constexpr SourceSlot staticSlots[] = {{0u, 86u}, {0u, 89u}, {1u, 0u}, {1u, 1u}, {1u, 2u}, {1u, 3u}, {1u, 4u}};
     const auto slots = staticProbe ? std::span<const SourceSlot>(staticSlots)
                                    : std::span<const SourceSlot>(terrainSlots);
     for (const auto [table, slot] : slots) {
-        if (!staticProbe && nativeCb0 && ctx.rawViewsBase == 500000u && pso.siblingStatus == S_OK) {
+        const bool wantNativeSrv = nativeCb0 && ms.count > 13u && ctx.rawViewsBase == 500000u &&
+            ((!staticProbe && pso.siblingStatus == S_OK) ||
+             (staticProbe && table == 1u && (slot == 2u || slot == 4u)));
+        if (wantNativeSrv) {
             RecordTerrainNativeSrv(ctx, leases, frame, recordingGeneration, operation, ms.data.data(), table, slot);
         }
         const UINT64 base = table < ctx.tables.size() && ctx.tables[table].bound ? ctx.tables[table].titleHandle : 0u;

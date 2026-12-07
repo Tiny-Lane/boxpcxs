@@ -263,6 +263,9 @@ HRESULT ScarlettDescriptorBridge::CreateHeap(const D3D12_DESCRIPTOR_HEAP_DESC& d
         typedHeaps.push_back(heap.get());
         if (heap->visibleWorkEpochs_) {
             heap->shaderVisibleDirtyCounter_ = &shaderVisiblePendingRawDirtyCount_;
+            heap->shaderVisibleDirectDirtyCounter_ = &shaderVisibleDirectDirtyCount_;
+            heap->shaderVisibleVaRebindCounter_ = &shaderVisibleVaRebindDirtyCount_;
+            heap->shaderVisibleLazyCounter_ = &shaderVisibleLazyCount_;
             heap->shaderVisibleDeferredTexCounter_ = &shaderVisibleDeferredTexPendingCount_;
             heap->directCbvActiveGen_.store(
                 directCbvActiveGen_.load(std::memory_order_acquire), std::memory_order_release);

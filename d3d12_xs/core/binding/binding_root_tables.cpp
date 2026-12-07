@@ -603,8 +603,14 @@ bool ResolveComputeRootGpuVa(
             (void)RefreshRegisteredUmaBufferAtVa(
                 refreshCtx, out.resource.Get(), titleVa, refreshBytes, projectionToken);
             if (paramType == D3D12_ROOT_PARAMETER_TYPE_UAV) {
-                pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(
-                    out.resource.Get(), offset, offset + remainingBytes);
+                if (refreshCtx.deferSyncToSubmit && refreshCtx.listKey != nullptr) {
+                    RecordListDeferredGpuWriteRange(
+                        refreshCtx.device, refreshCtx.listKey, refreshCtx.listIdentity,
+                        refreshCtx.listGeneration, out.resource.Get(), offset, offset + remainingBytes);
+                } else {
+                    pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(
+                        out.resource.Get(), offset, offset + remainingBytes);
+                }
             }
         }
         return true;

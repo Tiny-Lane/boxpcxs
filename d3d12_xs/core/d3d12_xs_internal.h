@@ -1227,6 +1227,7 @@ struct ScarlettCommandList {
     std::array<pc_compat::translated_gfx::StagedGraphicsRootDescriptor, kTranslatedGraphicsRootSlots>
         translatedGraphicsRootDescriptors{};
     std::vector<ComPtr<pc_compat::ScarlettDescriptorBridge::DynamicTableLease>> dynamicTableLeases;
+    std::vector<ID3D12Resource*> mappedTexReadbackWrites;
     UINT64 dynamicTableLeasesGeneration = 0ull;
 
     // All descriptor producers share the recording's lease owner. Queue
@@ -1238,6 +1239,11 @@ struct ScarlettCommandList {
                 decltype(dynamicTableLeases){}.swap(dynamicTableLeases);
             } else {
                 dynamicTableLeases.clear();
+            }
+            if (mappedTexReadbackWrites.capacity() > 64u) {
+                decltype(mappedTexReadbackWrites){}.swap(mappedTexReadbackWrites);
+            } else {
+                mappedTexReadbackWrites.clear();
             }
             dynamicTableLeasesGeneration = recordingGeneration;
         }

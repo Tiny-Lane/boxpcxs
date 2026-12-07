@@ -71,7 +71,7 @@ struct ConsoleHardwareSpecs
 struct RuntimeConfig
 {
     // Console profile (requires restart to take full effect across memory/device init).
-    ConsoleProfile consoleProfile = ConsoleProfile::XSX;
+    ConsoleProfile consoleProfile = ConsoleProfile::XSS;
 
     // Upscaler selection.
     UpscalerMode upscalerMode = UpscalerMode::Off;
@@ -99,8 +99,8 @@ inline constexpr ConsoleHardwareSpecs GetConsoleHardwareSpecs(ConsoleProfile pro
             10ULL * 1024ULL * 1024ULL * 1024ULL,
             8ULL * 1024ULL * 1024ULL * 1024ULL,
             20u,
-            2560u,
-            1440u,
+            1280u,
+            720u,
             "XSS",
             "Lockhart",
             "Windows.Xbox",

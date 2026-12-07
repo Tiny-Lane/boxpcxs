@@ -1348,6 +1348,7 @@ HRESULT PresentXImmediate(ScarlettCommandQueue* self, UINT count,
             hr = pc_compat::uma_upload::WaitPendingAsyncUploadsOnQueue(activeQueue.Get());
             if (FAILED(hr)) queue_sync_detail::RecordQueueDependencyFailure(self, hr);
         }
+        queue_state_detail::NoteUnconditionalQueueWork();
         if (SUCCEEDED(hr)) {
             // Scarlett present planes transition to COMMON (desktop PRESENT) before PresentX.
             hr = self->presenter.Present(
@@ -1755,6 +1756,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
             counters.execListsCount.fetch_add(1ull, std::memory_order_relaxed);
         }
     } execAccountant{phase, phaseProfileEnabled, execStart, trapTicks, subphasesAccounted, queryNowTicks};
+    queue_state_detail::NoteUnconditionalQueueWork();
     HRESULT result = self ? self->dependencyFailure.load(std::memory_order_acquire) : E_POINTER;
     if (SUCCEEDED(result)) result = E_INVALIDARG;
     if (self && SUCCEEDED(self->dependencyFailure.load(std::memory_order_acquire)) &&
@@ -1785,6 +1787,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 std::vector<pc_compat::PlacedBufferReadback> placedBufferReadbacks;
                 std::vector<ScarlettRecordedValueWrite> recordedValueWrites;
                 std::vector<ScarlettRecordedValueWrite> deferredWrites32;
+                std::vector<ID3D12Resource*> mappedTexWrites;
                 void BeginKeepAliveDedup()
                 {
                     keepAliveDedupActive = false;
@@ -1941,6 +1944,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     resetVec(placedBufferReadbacks, 64u);
                     resetVec(recordedValueWrites, 256u);
                     resetVec(deferredWrites32, 128u);
+                    resetVec(mappedTexWrites, 64u);
                 }
             };
             static thread_local ExecScratch tlExecScratch;
@@ -2205,7 +2209,21 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 UINT64 asyncWaitTicks = 0ull;
                 double mirrorElapsedMs = 0.0;
                 UINT syncedBindlessSlots = 0u;
-                if (execDescriptors && execDescriptors->CpuCopyMirrorEnabled()) {
+                bool batchNeedsMirrorSync = (queueType != D3D12_COMMAND_LIST_TYPE_COPY);
+                if (batchNeedsMirrorSync && !pc_compat::runtime_context::IsTestProcess()) {
+                    bool anyDescriptorList = false;
+                    for (const auto* list : guardedLists) {
+                        if (!list->boundDescriptorHeaps.empty() ||
+                            list->activeDesktopDescriptorHeapCount != 0u ||
+                            !list->recordingPrefixes.empty() ||
+                            list->externalNativeUsedInRecording) {
+                            anyDescriptorList = true;
+                            break;
+                        }
+                    }
+                    batchNeedsMirrorSync = anyDescriptorList;
+                }
+                if (batchNeedsMirrorSync && execDescriptors && execDescriptors->CpuCopyMirrorEnabled()) {
                     const auto queryWwFn = &BindlessWriteWatchAdapter::QueryWriteWatchCallback;
                     const auto hasWwFn = &BindlessWriteWatchAdapter::HasWriteWatchCallback;
                     static std::atomic<UINT64> s_lastDeferredPresent{UINT64_MAX};
@@ -2455,7 +2473,8 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         rawArenaReadbacks.records.clear();
                     }
                 }
-                ReadbackCopyRecording selectiveUavAfter{}, predicatedCopyBefore{};
+                ReadbackCopyRecording selectiveUavAfter{}, predicatedCopyBefore{}, mappedTexAfter{};
+                ComPtr<IUnknown> mappedTexAfterKeepAlive;
                 if (SUCCEEDED(result) && !placedBufferReadbacks.empty() && !IsDeviceRemovedObserved()) {
                     // Deduplicate identical deferred selective UAV after-copies recorded by multiple
                     // command lists inside the same ExecuteCommandLists batch: RecordSelectiveUavAfterList
@@ -2532,6 +2551,57 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         }
                     }
                 }
+                if (SUCCEEDED(result) && !IsDeviceRemovedObserved() && queueDesktopDevice &&
+                    (queueType == D3D12_COMMAND_LIST_TYPE_DIRECT ||
+                     queueType == D3D12_COMMAND_LIST_TYPE_COMPUTE) &&
+                    pc_compat::MappedTextureReadbackHub::HasEnrolledTextures()) {
+                    auto& mappedTexWrites = tlExecScratch.mappedTexWrites;
+                    mappedTexWrites.clear();
+                    for (const auto* list : guardedLists) {
+                        for (ID3D12Resource* tex : list->mappedTexReadbackWrites) {
+                            if (!tex) continue;
+                            if (std::find(mappedTexWrites.begin(), mappedTexWrites.end(), tex) ==
+                                mappedTexWrites.end()) {
+                                mappedTexWrites.push_back(tex);
+                            }
+                        }
+                    }
+                    auto& mappedTexHub = pc_compat::MappedTextureReadbackHub::Instance();
+                    if (mappedTexHub.HasPendingWorkForSubmit(
+                            queueDesktopDevice, mappedTexWrites, /*includeInitialOrEpochWrites=*/true)) {
+                        const HRESULT acqHr = AcquireReadbackCopyList(
+                            self, queueDesktopDevice, queueType, mappedTexAfter);
+                        if (SUCCEEDED(acqHr)) {
+                            UINT recordedCount = 0u;
+                            const HRESULT recHr = mappedTexHub.RecordPendingCopies(
+                                *mappedTexAfter.list.Get(), queueDesktopDevice, queueType,
+                                mappedTexWrites, /*includeInitialOrEpochWrites=*/true,
+                                mappedTexAfterKeepAlive, &recordedCount);
+                            if (recHr == S_OK && recordedCount > 0u) {
+                                const HRESULT closeHr = mappedTexAfter.list->Close();
+                                if (SUCCEEDED(closeHr)) {
+                                    mappedTexAfter.lease->MarkClosed(true);
+                                } else {
+                                    pc_compat::Trace(
+                                        "[pc_compat] MappedTextureReadbackHub close failed queue=%p hr=0x%08lX",
+                                        static_cast<void*>(self), static_cast<DWORD>(closeHr));
+                                    mappedTexAfter = {};
+                                    mappedTexAfterKeepAlive.Reset();
+                                }
+                            } else {
+                                if (SUCCEEDED(mappedTexAfter.list->Close())) {
+                                    mappedTexAfter.lease->MarkClosed(true);
+                                }
+                                mappedTexAfter = {};
+                                mappedTexAfterKeepAlive.Reset();
+                            }
+                        } else {
+                            pc_compat::Trace(
+                                "[pc_compat] MappedTextureReadbackHub acquire list failed queue=%p hr=0x%08lX",
+                                static_cast<void*>(self), static_cast<DWORD>(acqHr));
+                        }
+                    }
+                }
                 std::shared_ptr<std::vector<WritableBufferPredicateExecution>> predicatedCopies;
                 if (SUCCEEDED(result) && !IsDeviceRemovedObserved()) {
                     const auto collectPredicate = [&](const auto& predicate, bool tracksOwnership) {
@@ -2568,7 +2638,9 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 }
                 const bool hasRawArenaReadbacks = static_cast<bool>(rawArenaReadbacks.after.list);
                 const bool hasSelectiveUavAfter = static_cast<bool>(selectiveUavAfter.list);
-                const bool hasAnyAfterSnapshot = hasRawArenaReadbacks || hasSelectiveUavAfter;
+                const bool hasMappedTexAfter = static_cast<bool>(mappedTexAfter.list);
+                const bool hasAnyAfterSnapshot =
+                    hasRawArenaReadbacks || hasSelectiveUavAfter || hasMappedTexAfter;
                 const bool hasDeferredWrites = !deferredCompletionWrites.empty();
                 const bool hasDeferredWrites32 = !deferredWrites32.empty();
                 const bool hasPlacedReadbacks = !placedBufferReadbacks.empty();
@@ -2577,10 +2649,10 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 const UINT deferredWriteCount = static_cast<UINT>(deferredCompletionWrites.size());
                 const UINT64 firstDeferredAddr = hasDeferredWrites ? deferredCompletionWrites.front().address : 0ull;
                 const UINT64 firstDeferredVal = hasDeferredWrites ? deferredCompletionWrites.front().value : 0ull;
+                auto& writebackTimeline = QueueWritebackTimeline::Instance();
                 UINT64 umaSyncTicks = 0ull;
                 const auto syncDeferredUma = [&] {
                     if (FAILED(result) || !queueDesktopDevice || guardedLists.empty() || IsDeviceRemovedObserved()) return;
-                    const UINT64 umaSyncStart = phaseProfileEnabled ? queryNowTicks() : 0ull;
                     std::array<UmaSubmittedListKey, 32u> stackUmaLists{};
                     std::vector<UmaSubmittedListKey> heapUmaLists;
                     std::span<const UmaSubmittedListKey> submittedUmaLists;
@@ -2603,16 +2675,110 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                             result = E_OUTOFMEMORY;
                         }
                     }
-                    if (SUCCEEDED(result)) {
-                        SyncDeferredUmaBuffersForLists(queueDesktopDevice, submittedUmaLists);
+                    // For non-slotMemory submissions, wait for any in-flight GPU->CPU readback
+                    // publication (same-queue or cross-queue) whose physical/VA ranges overlap
+                    // this batch's deferred UMA buffers BEFORE snapshotting title RAM on CPU.
+                    if (SUCCEEDED(result) && !slotMemory && writebackTimeline.HasPendingReadbacks()) {
+                        thread_local std::vector<DeferredUmaSyncRange> tlDeferredUmaRanges;
+                        if (CollectDeferredUmaSyncRangesForLists(
+                                queueDesktopDevice, submittedUmaLists, tlDeferredUmaRanges) &&
+                            !tlDeferredUmaRanges.empty()) {
+                            const UINT64 waitStart = phaseProfileEnabled ? queryNowTicks() : 0ull;
+                            const HRESULT waitHr = writebackTimeline.WaitForOverlappingReadbacks(
+                                queueDesktopDevice, tlDeferredUmaRanges);
+                            if (phaseProfileEnabled && waitStart != 0ull) {
+                                const UINT64 waitEnd = queryNowTicks();
+                                if (waitEnd > waitStart) {
+                                    g_execRbOrderWaitTicks.fetch_add(
+                                        waitEnd - waitStart, std::memory_order_relaxed);
+                                }
+                            }
+                            if (FAILED(waitHr)) {
+                                result = waitHr;
+                            }
+                        }
                     }
-                    if (phaseProfileEnabled) {
-                        const UINT64 umaSyncEnd = queryNowTicks();
-                        umaSyncTicks = (umaSyncEnd >= umaSyncStart) ? (umaSyncEnd - umaSyncStart) : 0ull;
+                    if (SUCCEEDED(result)) {
+                        const UINT64 umaSyncStart = phaseProfileEnabled ? queryNowTicks() : 0ull;
+                        SyncDeferredUmaBuffersForLists(queueDesktopDevice, submittedUmaLists);
+                        // Publish deferred buffer GPU writes (root UAVs, direct/dynamic table UAVs,
+                        // shadow post-syncs, alias copies) AFTER this batch's UMA prologue finishes
+                        // snapshotting CPU pre-dispatch writes, and BEFORE the next batch's prologue.
+                        PublishDeferredGpuWritesForLists(queueDesktopDevice, submittedUmaLists);
+                        {
+                            struct PublishedBufRange {
+                                ID3D12Resource* res = nullptr;
+                                UINT64 begin = 0ull;
+                                UINT64 end = 0ull;
+                            };
+                            std::array<PublishedBufRange, 64u> seenRanges{};
+                            size_t seenCount = 0u;
+                            auto& tracker = pc_compat::GpuWrittenResourceTracker::Instance();
+                            const auto publishLeaseBufRange = [&](ID3D12Resource* res, UINT64 begin, UINT64 end) noexcept {
+                                if (!res || end <= begin) {
+                                    return;
+                                }
+                                for (size_t k = 0u; k < seenCount; ++k) {
+                                    if (seenRanges[k].res == res &&
+                                        seenRanges[k].begin <= begin &&
+                                        seenRanges[k].end >= end) {
+                                        return;
+                                    }
+                                }
+                                tracker.MarkWritten(res, begin, end);
+                                NoteSubmittedGpuWriteOnUmaBuffer(res, begin, end);
+                                if (seenCount < seenRanges.size()) {
+                                    seenRanges[seenCount++] = PublishedBufRange{res, begin, end};
+                                }
+                            };
+                            for (const auto* list : guardedLists) {
+                                if (!list) continue;
+                                for (const auto& lease : list->dynamicTableLeases) {
+                                    if (!lease || !lease->HasPublishedUavBindings()) continue;
+                                    for (const auto& binding : lease->PublishedUavBindings()) {
+                                        if (binding.resource) {
+                                            if (binding.desc.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
+                                                UINT64 elemBytes = 0ull;
+                                                if ((binding.desc.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0) {
+                                                    elemBytes = 4ull;
+                                                } else if (binding.desc.Buffer.StructureByteStride > 0u) {
+                                                    elemBytes = static_cast<UINT64>(binding.desc.Buffer.StructureByteStride);
+                                                } else {
+                                                    elemBytes = pc_compat::GpuWrittenResourceTracker::EstimateFormatElementBytes(
+                                                        binding.desc.Format);
+                                                }
+                                                if (elemBytes != 0ull && binding.desc.Buffer.NumElements != 0u &&
+                                                    binding.desc.Buffer.FirstElement <= UINT64_MAX / elemBytes) {
+                                                    const UINT64 begin = binding.desc.Buffer.FirstElement * elemBytes;
+                                                    const UINT64 numElems = static_cast<UINT64>(binding.desc.Buffer.NumElements);
+                                                    const UINT64 span = (numElems > UINT64_MAX / elemBytes)
+                                                        ? UINT64_MAX : (numElems * elemBytes);
+                                                    constexpr UINT64 kMaxBoundedBufferUavSpanBytes = 64ull * 1024ull * 1024ull;
+                                                    if (span < kMaxBoundedBufferUavSpanBytes) {
+                                                        const UINT64 end = (span > UINT64_MAX - begin)
+                                                            ? UINT64_MAX : (begin + span);
+                                                        publishLeaseBufRange(binding.resource, begin, end);
+                                                    }
+                                                }
+                                            } else if (binding.desc.ViewDimension == D3D12_UAV_DIMENSION_UNKNOWN &&
+                                                       binding.resource->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+                                                publishLeaseBufRange(binding.resource, 0ull, UINT64_MAX);
+                                            }
+                                        }
+                                        if (binding.counter) {
+                                            publishLeaseBufRange(binding.counter, 0ull, UINT64_MAX);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (phaseProfileEnabled) {
+                            const UINT64 umaSyncEnd = queryNowTicks();
+                            umaSyncTicks = (umaSyncEnd >= umaSyncStart) ? (umaSyncEnd - umaSyncStart) : 0ull;
+                        }
                     }
                 };
                 if (!slotMemory) syncDeferredUma();
-                auto& writebackTimeline = QueueWritebackTimeline::Instance();
                 std::unique_lock<std::mutex> writebackSubmitLock;
                 QueueWritebackTimeline::Point writebackPoint{};
                 bool writebackReserved = false;
@@ -2809,6 +2975,25 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                 const bool useBatchSlabMap = (readbacks.size() >= 2u);
                                 for (size_t i = 0; i < readbacks.size(); ++i) {
                                     const auto& readback = readbacks[i];
+                                    bool preDrainedWw = false;
+                                    if (!readback.rawArenaLease && readback.notifyUmaDirtyOnPublish &&
+                                        readback.destination && readback.titleBacking) {
+                                        const UINT64 rawStart =
+                                            static_cast<UINT64>(reinterpret_cast<uintptr_t>(readback.titleBacking)) +
+                                            readback.destinationOffset;
+                                        const UINT64 rawBytes =
+                                            (readback.hostFootprint.Footprint.Height > 1u && readback.titlePitch > 0u)
+                                                ? (static_cast<UINT64>(readback.hostFootprint.Footprint.Height - 1u) *
+                                                   static_cast<UINT64>(readback.titlePitch) +
+                                                   static_cast<UINT64>(readback.rowBytes))
+                                                : static_cast<UINT64>(readback.rowBytes);
+                                        if (pendingNotifyDest == readback.destination.Get() &&
+                                            pendingNotifyEnd > pendingNotifyBegin) {
+                                            flushUmaNotify();
+                                        }
+                                        preDrainedWw = PreDrainXmemWriteWatchForReadback(
+                                            readback.destination.Get(), rawStart, rawBytes);
+                                    }
                                     pc_compat::PlacedBufferPublishInfo pubInfo{};
                                     const UINT64 pubStart = profEnabled ? qpcNow() : 0ull;
                                     const std::byte* preMapped =
@@ -2830,19 +3015,30 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                         pubInfo.copiedBytes > 0ull &&
                                         pubInfo.maxChangedRawEnd > pubInfo.minChangedRawVa) {
                                         ID3D12Resource* const dst = readback.destination.Get();
-                                        const bool canMerge =
-                                            (pendingNotifyEnd > pendingNotifyBegin) &&
-                                            (pendingNotifyDest == dst) &&
-                                            (pubInfo.minChangedRawVa <= pendingNotifyEnd + 65536ull) &&
-                                            (pubInfo.maxChangedRawEnd + 65536ull >= pendingNotifyBegin);
-                                        if (canMerge) {
-                                            pendingNotifyBegin = (std::min)(pendingNotifyBegin, pubInfo.minChangedRawVa);
-                                            pendingNotifyEnd = (std::max)(pendingNotifyEnd, pubInfo.maxChangedRawEnd);
-                                        } else {
+                                        if (preDrainedWw) {
                                             flushUmaNotify();
-                                            pendingNotifyDest = dst;
-                                            pendingNotifyBegin = pubInfo.minChangedRawVa;
-                                            pendingNotifyEnd = pubInfo.maxChangedRawEnd;
+                                            const UINT64 ntStart = profEnabled ? qpcNow() : 0ull;
+                                            NoteGpuReadbackLandedIntoTitleRange(
+                                                dst, pubInfo.minChangedRawVa,
+                                                pubInfo.maxChangedRawEnd - pubInfo.minChangedRawVa);
+                                            if (profEnabled) {
+                                                batchNotifyTicks += qpcNow() - ntStart;
+                                            }
+                                        } else {
+                                            const bool canMerge =
+                                                (pendingNotifyEnd > pendingNotifyBegin) &&
+                                                (pendingNotifyDest == dst) &&
+                                                (pubInfo.minChangedRawVa <= pendingNotifyEnd + 65536ull) &&
+                                                (pubInfo.maxChangedRawEnd + 65536ull >= pendingNotifyBegin);
+                                            if (canMerge) {
+                                                pendingNotifyBegin = (std::min)(pendingNotifyBegin, pubInfo.minChangedRawVa);
+                                                pendingNotifyEnd = (std::max)(pendingNotifyEnd, pubInfo.maxChangedRawEnd);
+                                            } else {
+                                                flushUmaNotify();
+                                                pendingNotifyDest = dst;
+                                                pendingNotifyBegin = pubInfo.minChangedRawVa;
+                                                pendingNotifyEnd = pubInfo.maxChangedRawEnd;
+                                            }
                                         }
                                     }
                                     static std::atomic<uint64_t> s_placedFootprintReadbackTrace{0};
@@ -3000,7 +3196,9 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         }
                     }
                     const UINT appendSnapshotCount =
-                        static_cast<UINT>(hasRawArenaReadbacks) + static_cast<UINT>(hasSelectiveUavAfter);
+                        static_cast<UINT>(hasRawArenaReadbacks) +
+                        static_cast<UINT>(hasSelectiveUavAfter) +
+                        static_cast<UINT>(hasMappedTexAfter);
                     if (SUCCEEDED(result) && native.size() > UINT_MAX - prologueCount - appendSnapshotCount) {
                         result = E_OUTOFMEMORY;
                     }
@@ -3046,6 +3244,14 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                     tlExecScratch.PushUniqueKeepAlive(selectiveUavAfter.list.Get());
                                     tlExecScratch.PushUniqueKeepAlive(selectiveUavAfter.allocator.Get());
                                     tlExecScratch.PushUniqueKeepAlive(selectiveUavAfter.lease.Get());
+                                }
+                                if (hasMappedTexAfter) {
+                                    native.push_back(mappedTexAfter.list.Get());
+                                    decayAfter.push_back(1u);
+                                    tlExecScratch.PushUniqueKeepAlive(mappedTexAfter.list.Get());
+                                    tlExecScratch.PushUniqueKeepAlive(mappedTexAfter.allocator.Get());
+                                    tlExecScratch.PushUniqueKeepAlive(mappedTexAfter.lease.Get());
+                                    tlExecScratch.PushUniqueKeepAlive(mappedTexAfterKeepAlive.Get());
                                 }
                                 if (anyTimestamps) timestamps.insert(timestamps.end(), appendSnapshotCount, nullptr);
                             }
@@ -4192,6 +4398,71 @@ void AppendExecSubphaseAndVramTelemetryLines(std::string& out, double msPerTick)
             }
             inPlaceLine[pos] = '\0';
             out.append(inPlaceLine, pos);
+        }
+
+        {
+            const auto tm = pc_compat::ScarlettResource::SnapshotTexMapStats();
+            const auto rb = pc_compat::MappedTextureReadbackHub::Instance().SnapshotStats();
+            char tmLine[2048]{};
+            size_t pos = 0u;
+            auto appendTm = [&](int written) noexcept {
+                if (written > 0 && pos < sizeof(tmLine) - 1u) {
+                    const size_t avail = (sizeof(tmLine) - 1u) - pos;
+                    pos += (std::min<size_t>)(static_cast<size_t>(written), avail);
+                }
+            };
+            appendTm(std::snprintf(
+                tmLine + pos, sizeof(tmLine) - pos,
+                "[pc_compat][tex_map] total=%llu def=%llu gpuTgt=%llu gpuTgtRd=%llu samples=%u "
+                "rbHub(enr=%llu live=%llu/%lluKB cp=%llu/%lluKB nz=%llu/%llu sk=%llu/%llu/%llu/%llu/%llu/%llu/%llu f0=%.3f)",
+                static_cast<unsigned long long>(tm.totalCalls),
+                static_cast<unsigned long long>(tm.defaultHeapCalls),
+                static_cast<unsigned long long>(tm.gpuTargetCalls),
+                static_cast<unsigned long long>(tm.gpuTargetReadHintCalls),
+                static_cast<unsigned>(tm.sampleCount),
+                static_cast<unsigned long long>(rb.enrolledTotal),
+                static_cast<unsigned long long>(rb.liveCount),
+                static_cast<unsigned long long>(rb.liveBytes / 1024ull),
+                static_cast<unsigned long long>(rb.copiesRecorded),
+                static_cast<unsigned long long>(rb.copiedBytes / 1024ull),
+                static_cast<unsigned long long>(rb.nonZeroMapReads),
+                static_cast<unsigned long long>(rb.mapHits),
+                static_cast<unsigned long long>(rb.skippedWriteOnly),
+                static_cast<unsigned long long>(rb.skippedOffset),
+                static_cast<unsigned long long>(rb.skippedSubresource),
+                static_cast<unsigned long long>(rb.skippedNotTitleTarget),
+                static_cast<unsigned long long>(rb.skippedTooLarge),
+                static_cast<unsigned long long>(rb.skippedCap),
+                static_cast<unsigned long long>(rb.skippedFormat),
+                static_cast<double>(rb.lastTinyF32[0])));
+            for (UINT32 si = 0u; si < tm.sampleCount && si < 8u && pos + 96u < sizeof(tmLine); ++si) {
+                const auto& s = tm.samples[si];
+                appendTm(std::snprintf(
+                    tmLine + pos, sizeof(tmLine) - pos,
+                    " [%llux%ux%u D=%u mip=%u f=%u fl=0x%X d=%u m=%u r=%u s=%u p=%u o=%u n=%llu]",
+                    static_cast<unsigned long long>(s.width),
+                    static_cast<unsigned>(s.height),
+                    static_cast<unsigned>(s.depthOrArray),
+                    static_cast<unsigned>(s.dimension),
+                    static_cast<unsigned>(s.mipLevels),
+                    static_cast<unsigned>(s.format),
+                    static_cast<unsigned>(s.flags),
+                    static_cast<unsigned>(s.isDefault),
+                    static_cast<unsigned>(s.materialized),
+                    static_cast<unsigned>(s.readHint),
+                    static_cast<unsigned>(s.subresource),
+                    static_cast<unsigned>(s.hasDataPtr),
+                    static_cast<unsigned>(s.offsetNonZero),
+                    static_cast<unsigned long long>(s.hits)));
+            }
+            if (pos < sizeof(tmLine) - 1u) {
+                tmLine[pos++] = '\n';
+            } else {
+                tmLine[sizeof(tmLine) - 2u] = '\n';
+                pos = sizeof(tmLine) - 1u;
+            }
+            tmLine[pos] = '\0';
+            out.append(tmLine, pos);
         }
 
         const auto& pt = pc_compat::GetScarlettPresentPlaneTelemetry();

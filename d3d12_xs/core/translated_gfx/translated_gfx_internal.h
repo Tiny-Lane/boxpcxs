@@ -156,6 +156,7 @@ struct TranslatedResolvers {
     UINT umaUavCount = 0u;
     std::vector<ID3D12Resource*> aliasTwinWrittenSources;
     UINT aliasTwinWrittenSourceCount = 0u;
+    std::vector<ComputeBufferAliasWriter> bufferUavWriters;
     bool incompleteTableAccess = false;
     bool titleRootResolved = false;
     bool recordedUmaUploads = false;
@@ -368,7 +369,7 @@ bool PrepareTranslatedGraphicsState(
     TranslatedGraphicsReadyState& outReady,
     const char** outReason) noexcept;
 void MarkCrossFormatAliasSourcesAfterGfxDraw(
-    const ScarlettCommandList& list,
+    ScarlettCommandList& list,
     const pc_compat::translated_shader_cache::TranslatedGraphicsPlan& plan,
     const TranslatedResolvers& resolvers) noexcept;
 

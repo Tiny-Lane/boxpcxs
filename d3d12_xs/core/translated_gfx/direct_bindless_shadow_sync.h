@@ -89,6 +89,9 @@ struct CachedReadOnlyShadow {
     UINT64 copyBytes = 0ull;
     bool uploadSource = false;
     bool srcCanBeUavWritten = false;
+    UINT64 projectionTitleVa = 0ull;
+    UINT64 projectionToken = 0ull;
+    UINT64 projectionCounterToken = 0ull;
 };
 
 struct CachedHeapSnapshot {
@@ -307,7 +310,9 @@ inline void RecordCleanDirectShadow(
     for (auto& existing : shadows) {
         if (existing.shadowRes == candidate.shadowRes &&
             existing.srcRes == candidate.srcRes &&
-            existing.srcOffset == candidate.srcOffset) {
+            existing.srcOffset == candidate.srcOffset &&
+            existing.projectionToken == candidate.projectionToken &&
+            existing.projectionTitleVa == candidate.projectionTitleVa) {
             if (candidate.copyBytes > existing.copyBytes) {
                 existing.copyBytes = candidate.copyBytes;
             }
@@ -388,7 +393,8 @@ try
         }
         const CachedReadOnlyShadow candidate{
             shadowRes, srcRes,
-            entry.srcByteOffset, plan.bytes, plan.uploadSource, srcCanBeUavWritten};
+            entry.srcByteOffset, plan.bytes, plan.uploadSource, srcCanBeUavWritten,
+            entry.projection.titleVa, entry.projection.token, entry.projection.counterToken};
         if (MergeCachedReadOnlyShadow(tls.snapshot.shadows, candidate)) {
             continue;
         }
@@ -552,19 +558,22 @@ try
             return;
         }
 
-        // Schedule CPU UMA prologue refresh at most once per (list, recGen, shadow)
-        // for subranges not explicitly tracked as GPU-written. The submit prologue
-        // executes once before the command list begins; re-scheduling on later
-        // same-list GPU UAV re-syncs only duplicates prologue work.
+        // Schedule CPU UMA prologue refresh at most once per (list, recGen, shadow).
+        // RefreshBufferShadowSource -> RefreshUmaBufferRange handles per-page
+        // GPU-ownership subtraction and CPU-reclaim uploads accurately (including
+        // projected/aliased backings and shared graphics heaps where unrelated
+        // ranges were previously GPU-written).
         bool refreshedNow = alreadyUmaRefreshed;
-        if (!alreadyUmaRefreshed && !sh.uploadSource &&
-            !gpuTracker.IsRangeWritten(srcRes, sh.srcOffset, sh.copyBytes)) {
+        if (!alreadyUmaRefreshed && !sh.uploadSource) {
             pc_compat::ScarlettDescriptorBridge::UavShadowEntry refreshEntry{};
             refreshEntry.shadowResource = shadowRes;
             refreshEntry.sourceNativeResource = srcRes;
             refreshEntry.srcByteOffset = sh.srcOffset;
             refreshEntry.copyByteSize = sh.copyBytes;
             refreshEntry.readOnly = true;
+            refreshEntry.projection.titleVa = sh.projectionTitleVa;
+            refreshEntry.projection.token = sh.projectionToken;
+            refreshEntry.projection.counterToken = sh.projectionCounterToken;
             refreshSourceFn(refreshEntry, sh.copyBytes);
             refreshedNow = true;
         }

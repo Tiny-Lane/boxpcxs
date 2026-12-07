@@ -14,6 +14,7 @@
 #include "../translated/terrain_pack_source_capture.h"
 #include "uma/uma_buffer_refresh.h"
 #include "../memory/scarlett_mapped_identity.h"
+#include "../memory/scarlett_texture_readback.h"
 #include "../memory/scarlett_translated_page_directory.h"
 #include "../memory/scarlett_writable_buffer_publication.h"
 #include "../hwrt/scarlett_hwrt.h"
@@ -1356,62 +1357,85 @@ bool TryRecordTranslatedComputeOptimized(
                 recordViewAccess(titleHandle, resolvedCount, scan, preScannedTokens, storedLeasePtr,
                     tableMayAccessTextureSrv, tableMayAccessUav, scanGap);
                 if (tableMayAccessUav && publishedUavs) {
-                    auto& tracker = pc_compat::GpuWrittenResourceTracker::Instance();
-                    if (tracker.CpuReclaimEpoch() != 0ull) {
-                        for (const auto& binding : storedLeasePtr->PublishedUavBindings()) {
-                            if (binding.slot >= resolvedCount) break;
-                            if (binding.desc.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
-                                tracker.MarkUavWritten(binding.resource, &binding.desc);
-                            } else if (binding.desc.ViewDimension == D3D12_UAV_DIMENSION_UNKNOWN &&
-                                       binding.resource->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-                                tracker.MarkUavWritten(binding.resource, nullptr);
-                            }
+                    // Defer buffer UAV ownership to submission time (after this batch's UMA
+                    // prologue) so recording-time bindings never starve pre-dispatch CPU writes.
+                    for (const auto& binding : storedLeasePtr->PublishedUavBindings()) {
+                        if (binding.slot >= resolvedCount) break;
+                        if (binding.desc.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
+                            RecordListDeferredGpuUavWrite(
+                                tableRefreshCtx.device, self, self->bindingIdentity,
+                                self->recordingGeneration, binding.resource, &binding.desc);
+                        } else if (binding.desc.ViewDimension == D3D12_UAV_DIMENSION_UNKNOWN &&
+                                   binding.resource &&
+                                   binding.resource->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+                            RecordListDeferredGpuUavWrite(
+                                tableRefreshCtx.device, self, self->bindingIdentity,
+                                self->recordingGeneration, binding.resource, nullptr);
+                        }
+                        if (binding.counter) {
+                            RecordListDeferredGpuUavWrite(
+                                tableRefreshCtx.device, self, self->bindingIdentity,
+                                self->recordingGeneration, binding.counter, nullptr);
                         }
                     }
                 } else if (tableMayAccessUav && scan.valid && !scan.uavTokens.empty()) {
-                    auto& tracker = pc_compat::GpuWrittenResourceTracker::Instance();
-                    const uint64_t curReclaim = tracker.CpuReclaimEpoch();
-                    if (curReclaim != 0ull) {
-                        struct ReclaimSeenEntry {
-                            UINT64 handle = 0ull;
-                            UINT count = 0u;
-                            uint64_t reclaimEpoch = 0ull;
-                        };
-                        static thread_local std::array<ReclaimSeenEntry, 32u> s_reclaimSeen{};
-                        static thread_local uint32_t s_reclaimVictim = 0u;
-                        bool alreadyMarked = false;
-                        for (const auto& e : s_reclaimSeen) {
-                            if (e.handle == titleHandle && e.count == resolvedCount &&
-                                e.reclaimEpoch == curReclaim) {
-                                alreadyMarked = true;
-                                break;
-                            }
+                    struct DirectUavSeenEntry {
+                        const void* list = nullptr;
+                        UINT64 recGen = 0ull;
+                        UINT64 handle = 0ull;
+                        UINT count = 0u;
+                        uint64_t reclaimEpoch = 0ull;
+                        uint64_t mirrorEpoch = 0ull;
+                    };
+                    static thread_local std::array<DirectUavSeenEntry, 32u> s_directUavSeen{};
+                    static thread_local uint32_t s_directUavVictim = 0u;
+                    const uint64_t curReclaimEp = pc_compat::GpuWrittenResourceTracker::Instance().CpuReclaimEpoch();
+                    const uint64_t curMirrorEp = descriptors ? descriptors->DirectMirrorCacheEpoch() : 0ull;
+                    bool alreadyRecorded = false;
+                    for (const auto& e : s_directUavSeen) {
+                        if (e.list == self && e.recGen == self->recordingGeneration &&
+                            e.handle == titleHandle && e.count == resolvedCount &&
+                            e.reclaimEpoch == curReclaimEp && e.mirrorEpoch == curMirrorEp) {
+                            alreadyRecorded = true;
+                            break;
                         }
-                        if (!alreadyMarked) {
-                            for (const auto& uavTok : scan.uavTokens) {
-                                ComPtr<ID3D12Resource> uavRes;
-                                bool isNull = false;
-                                D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
-                                if (pc_compat::scarlett_compute::ResolveComputeUavTokenResource(
-                                        descriptors, uavTok, uavRes, isNull, &uavDesc) &&
-                                    !isNull && uavRes &&
-                                    uavDesc.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
-                                    tracker.MarkUavWritten(uavRes.Get(), &uavDesc);
+                    }
+                    if (!alreadyRecorded) {
+                        for (const auto& uavTok : scan.uavTokens) {
+                            ComPtr<ID3D12Resource> uavRes;
+                            bool isNull = false;
+                            bool mayHaveCounter = false;
+                            D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+                            if (pc_compat::scarlett_compute::ResolveComputeUavTokenResource(
+                                    descriptors, uavTok, uavRes, isNull, &uavDesc, &mayHaveCounter) &&
+                                !isNull && uavRes) {
+                                const bool isBufUav =
+                                    (uavDesc.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) ||
+                                    (uavDesc.ViewDimension == D3D12_UAV_DIMENSION_UNKNOWN &&
+                                     uavRes->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
+                                if (isBufUav) {
+                                    RecordListDeferredGpuUavWrite(
+                                        tableRefreshCtx.device, self, self->bindingIdentity,
+                                        self->recordingGeneration, uavRes.Get(),
+                                        uavDesc.ViewDimension == D3D12_UAV_DIMENSION_BUFFER ? &uavDesc : nullptr);
+                                }
+                                if (mayHaveCounter &&
+                                    pc_compat::ScarlettDescriptorBridge::IsPendingRawToken(uavTok)) {
+                                    pc_compat::ScarlettDescriptorBridge::CpuMirrorToken resolved{};
+                                    pc_compat::ScarlettDescriptorBridge::PendingRawMaterializeResult pendRes{};
+                                    if (descriptors->ResolvePendingRawTokenForExternal(
+                                            uavTok, resolved, &pendRes) &&
+                                        pendRes.ok && pendRes.counter) {
+                                        RecordListDeferredGpuUavWrite(
+                                            tableRefreshCtx.device, self, self->bindingIdentity,
+                                            self->recordingGeneration, pendRes.counter.Get(), nullptr);
+                                    }
                                 }
                             }
-                            bool updated = false;
-                            for (auto& e : s_reclaimSeen) {
-                                if (e.handle == titleHandle && e.count == resolvedCount) {
-                                    e.reclaimEpoch = curReclaim;
-                                    updated = true;
-                                    break;
-                                }
-                            }
-                            if (!updated) {
-                                s_reclaimSeen[s_reclaimVictim++ & 31u] =
-                                    ReclaimSeenEntry{titleHandle, resolvedCount, curReclaim};
-                            }
                         }
+                        s_directUavSeen[s_directUavVictim++ & 31u] = DirectUavSeenEntry{
+                            self, self->recordingGeneration, titleHandle, resolvedCount,
+                            curReclaimEp, curMirrorEp};
                     }
                 }
                 if (isDirectVis && (tableMayAccessUav || tableMayAccessTextureSrv)) {
@@ -1748,7 +1772,7 @@ bool TryRecordTranslatedComputeOptimized(
         // Only true bindless compute shaders dynamically index
         // ResourceDescriptorHeap[computed_idx] outside bound root tables; non-bindless
         // dispatches already materialize their exact bound table ranges above.
-        if (indexesGlobalHeap && descriptors->HasAnyShaderVisiblePendingRawDirty()) {
+        if (indexesGlobalHeap && descriptors->HasAnyShaderVisibleDirectWork()) {
             ScopedPhaseTimer subMatDirty(GetPhaseProfileCounters().computeSubMatDirtyTicks);
             if (descriptors->MaterializeDirtyForVisibleHeap(state.viewHeap) != 0u) {
                 translated_gfx_detail::NoteDirectBindlessShadowHeapMaterialized();
@@ -2129,8 +2153,12 @@ bool TryRecordTranslatedComputeOptimized(
     subNativeRec.Stop();
     const bool hasUnknownTextureWrites = access.HasUnknownTextureWrites(
         anyUnscannedViewTable, hasUnresolvedTableUav);
+    // Indirect compute dispatches only read grid dimensions (and optional root constants)
+    // from argBuffer; root descriptors and descriptor tables are CPU-bound identically to
+    // direct dispatches. Escalate to global UAV only if indirect constants mutate user data
+    // or if shader access/table scan requires opaque/unknown ordering.
     const bool needsGlobalUavBarrier = access.NeedsGlobalBarrier(
-        execIn.isIndirect, anyUnscannedViewTable, hasUnresolvedTableUav);
+        execIn.mutatesRootConstants, anyUnscannedViewTable, hasUnresolvedTableUav);
     auto enqueueBvhCompletion = [&](IUnknown* ticket, UINT64 address) noexcept {
         if (ticket && address != 0ull && self->computeRecording.RetainExternalObject(ticket)) {
             const auto marker = std::pair<UINT64, UINT64>{address, 1ull};
@@ -2172,14 +2200,35 @@ bool TryRecordTranslatedComputeOptimized(
             }
         }
     }
-    const bool deferPostDispatchUav = !self->textureStates.HasTrackedResources() &&
-        syncedUavEntries.empty() && smallReadbackIndex == SIZE_MAX && umaRestoreCount == 0u;
+    const bool hasWritableSyncedUav = std::any_of(
+        syncedUavEntries.begin(), syncedUavEntries.end(),
+        [](const auto& entry) noexcept { return !entry.readOnly; });
+    const bool hasWritableTrackedTexture = self->textureStates.HasTrackedResources() &&
+        (hasUnknownTextureWrites ||
+         std::any_of(textureViews.begin(), textureViews.end(),
+                     [](const auto& tv) noexcept { return tv.write; }));
+    bool hasUmaRootUav = false;
+    if (umaRestoreCount > 0u) {
+        for (size_t i = 0u; i < plan.rootDescriptors.size(); ++i) {
+            if (resolvedVas[i].isUmaPoolBacked &&
+                plan.rootDescriptors[i].paramType == D3D12_ROOT_PARAMETER_TYPE_UAV) {
+                hasUmaRootUav = true;
+                break;
+            }
+        }
+    }
+    const bool deferPostDispatchUav = !hasWritableTrackedTexture &&
+        !hasWritableSyncedUav && smallReadbackIndex == SIZE_MAX && !hasUmaRootUav;
     if (!deferPostDispatchUav) {
         self->EnqueuePostDispatchUavBarriers(uavBarrierResources, needsGlobalUavBarrier, /*defer=*/false);
     }
     if (access.mayWriteTextureUav) {
         for (const auto& texture : textureViews) {
-            if (texture.write) pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(texture.resource.Get());
+            if (texture.write) {
+                pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(texture.resource.Get());
+                pc_compat::MappedTextureReadbackHub::NoteCandidateWrite(
+                    self->mappedTexReadbackWrites, texture.resource.Get());
+            }
         }
     }
     if (access.mayWriteBufferUav) {
@@ -2207,6 +2256,8 @@ bool TryRecordTranslatedComputeOptimized(
     }
     bool copiedBackToLiveInput = false;
     if (!syncedUavEntries.empty() && descriptors) {
+        ScopedDeferredGpuWriteList deferredWriteScope(
+            tableRefreshCtx.device, self, self->bindingIdentity, self->recordingGeneration);
         bool anyDepthBlitClobbered = false;
         for (const auto& entry : syncedUavEntries) {
             if (entry.readOnly) {
@@ -2253,6 +2304,8 @@ bool TryRecordTranslatedComputeOptimized(
     }
     if (smallReadbackIndex != SIZE_MAX || !aliasCopies.empty()) {
         ScopedPhaseTimer subUavRbPost(GetPhaseProfileCounters().computeSubUavReadbackTicks);
+        ScopedDeferredGpuWriteList deferredAliasScope(
+            tableRefreshCtx.device, self, self->bindingIdentity, self->recordingGeneration);
         if (smallReadbackIndex != SIZE_MAX) {
             FinishSmallSlotMemoryReadback(self, smallReadbackIndex);
         }

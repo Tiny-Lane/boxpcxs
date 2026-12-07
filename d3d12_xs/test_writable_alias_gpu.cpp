@@ -2,11 +2,14 @@
 #include "core/cmdlist/cmdlist_core_internal.h"
 #include "core/queue_state/queue_state_internal.h"
 #include "core/uma/uma_buffer_refresh.h"
+#include "memory/resource_alias_manager.h"
+#include "memory/scarlett_alias_pool_heap.h"
 #include "memory/scarlett_texture_readback.h"
 #include "memory/scarlett_writable_buffer_initialization.h"
 #include "memory/scarlett_writable_buffer_publication.h"
 #include "memory/scarlett_writable_buffer_tiles.h"
 #include "memory/scarlett_writable_buffer_use.h"
+#include "srv_backing/uma_reserved_tile_pool.h"
 #include "../common/scarlett_page_mapping_abi.h"
 
 #include <algorithm>
@@ -1692,8 +1695,17 @@ bool RunTiledFamilyOracle(ID3D12Device& device, bool migrateLivePeer)
         UINT64 produced = 0ull;
         CHECK(writer.Close() && SUCCEEDED(writer.Submit(producer, {}, produced)) && produced &&
               SUCCEEDED(reservation.Acquire(source)));
-        CHECK(PrepareWritableBufferReplacement(device, *reader.submission, plan, old.binding.scarlettDesc,
-            {&old, 1u}, reservation, replacement) == S_OK && replacement);
+        const HRESULT prepHr = PrepareWritableBufferReplacement(device, *reader.submission, plan, old.binding.scarlettDesc,
+            {&old, 1u}, reservation, replacement);
+        if (prepHr != S_OK || !replacement) {
+            std::fprintf(stderr,
+                "PrepareWritableBufferReplacement failed hr=0x%08lX repl=%p devRemoved=0x%08lX unproven=%d lastUses=%zu\n",
+                static_cast<unsigned long>(prepHr), static_cast<void*>(replacement.Get()),
+                static_cast<unsigned long>(device.GetDeviceRemovedReason()),
+                GpuWrittenResourceTracker::Instance().HasUnprovenMigrationOwnership(oldBacking) ? 1 : 0,
+                reservation.LastUses().size());
+        }
+        CHECK(prepHr == S_OK && replacement);
         backing = replacement.Get();
         std::memcpy(expected.data() + 4ull * kPage + markerOffset, marker.data(), marker.size());
     } else {
@@ -2475,10 +2487,975 @@ bool RunMigrationAdmissionOracle(FamilyFixture& fixture)
     return true;
 }
 
+bool RunM1BudgetAndInPlaceSafetyChecks(ID3D12Device* optionalDevice) noexcept {
+    // 1. Verify ScarlettVramBudget constants and partitioned domain ceilings (R1).
+    static_assert(ScarlettVramBudget::kDxgiLocalTargetPercent == 82ull);
+    static_assert(ScarlettVramBudget::kDiscreteSrvLocalTargetPercent == 85ull);
+    static_assert(ScarlettVramBudget::kStagingTrimThresholdBytes == 128ull * 1024ull * 1024ull);
+    static_assert(ScarlettVramBudget::kStagingTrimTargetBytes == 48ull * 1024ull * 1024ull);
+    static_assert(ScarlettVramBudget::kStagingIdleTrimFrames == 8ull);
+    static_assert(ScarlettVramBudget::kXssUmaL1CeilingBytes == 1400ull * 1024ull * 1024ull);
+    static_assert(ScarlettVramBudget::kXssSrvTexCeilingBytes == 1800ull * 1024ull * 1024ull);
+    static_assert(ScarlettVramBudget::kXssHwRtCeilingBytes == 700ull * 1024ull * 1024ull);
+    static_assert(ScarlettVramBudget::kXssInternalL1CeilingBytes == 300ull * 1024ull * 1024ull);
+    static_assert(ScarlettVramBudget::kXssStagingCeilingBytes == 384ull * 1024ull * 1024ull);
+
+    auto budget = std::make_shared<ScarlettVramBudget>();
+    AdapterMemoryConfig cfg{};
+    cfg.isUma = false;
+    cfg.dedicatedVideoMemoryBytes = 8188ull * 1024ull * 1024ull;
+    cfg.sharedSystemMemoryBytes = 8192ull * 1024ull * 1024ull;
+    budget->Initialize(cfg);
+
+    if (budget->HwRtCeilingBytes() != ScarlettVramBudget::kXssHwRtCeilingBytes ||
+        budget->UmaL1CeilingBytes() != ScarlettVramBudget::kXssUmaL1CeilingBytes ||
+        budget->SrvTexCeilingBytes() != ScarlettVramBudget::kXssSrvTexCeilingBytes ||
+        budget->StagingCeilingBytes() != ScarlettVramBudget::kXssStagingCeilingBytes) {
+        std::fputs("FAIL: ScarlettVramBudget XSS/8GB ceilings mismatch\n", stderr);
+        return false;
+    }
+
+    // 2. Verify HwRt allocation/eviction accounting & 700 MiB cap enforcement.
+    budget->RecordHwRtAlloc(ScarlettVramBudget::kXssHwRtCeilingBytes);
+    if (budget->LiveHwRtBytes() != ScarlettVramBudget::kXssHwRtCeilingBytes ||
+        budget->CanAllocateHwRt(256ull)) {
+        std::fputs("FAIL: HwRt ceiling failed to block over-cap allocation\n", stderr);
+        return false;
+    }
+    budget->RecordHwRtFree(128ull * 1024ull * 1024ull);
+    if (!budget->CanAllocateHwRt(64ull * 1024ull * 1024ull)) {
+        std::fputs("FAIL: HwRt free failed to restore headroom\n", stderr);
+        return false;
+    }
+    budget->RecordHwRtFree(ScarlettVramBudget::kXssHwRtCeilingBytes - 128ull * 1024ull * 1024ull);
+
+    // 3. Verify staging trim trigger >= 128 MiB and SRV ceiling <= 1800 MiB.
+    budget->RecordStagingAlloc(130ull * 1024ull * 1024ull);
+    const auto plan = budget->ComputeSmoothColdTrimPlan(false);
+    if (!plan.shouldTrimIdleStaging) {
+        std::fputs("FAIL: staging >= 128 MiB failed to trigger smooth staging trim\n", stderr);
+        return false;
+    }
+    budget->RecordStagingFree(130ull * 1024ull * 1024ull);
+    if (budget->ComputeDynamicSrvTextureCapBytes(false) > ScarlettVramBudget::kXssSrvTexCeilingBytes) {
+        std::fputs("FAIL: dynamic SRV cap exceeded 1800 MiB XSS ceiling\n", stderr);
+        return false;
+    }
+
+    // 3a. Verify LiveSubBreakdown symmetric alloc/free accounting + RootPool 4-bucket histogram.
+    budget->RecordInternalL1SubAlloc(ScarlettVramBudget::InternalL1Sub::ShadowHeap, 16ull * 1024ull * 1024ull);
+    budget->RecordInternalL1SubAlloc(ScarlettVramBudget::InternalL1Sub::AliasMgr, 8ull * 1024ull * 1024ull);
+    budget->RecordInternalL1SubAlloc(ScarlettVramBudget::InternalL1Sub::RootPool, 512ull * 1024ull);
+    budget->RecordInternalL1SubAlloc(ScarlettVramBudget::InternalL1Sub::RootPool, 2ull * 1024ull * 1024ull);
+    budget->RecordInternalL1SubAlloc(ScarlettVramBudget::InternalL1Sub::RootPool, 12ull * 1024ull * 1024ull);
+    budget->RecordInternalL1SubAlloc(ScarlettVramBudget::InternalL1Sub::RootPool, 24ull * 1024ull * 1024ull);
+    budget->RecordInternalL1SubAlloc(ScarlettVramBudget::InternalL1Sub::DetileUav, 4ull * 1024ull * 1024ull);
+    budget->RecordStagingSubAlloc(ScarlettVramBudget::StagingSub::SlabPool, 24ull * 1024ull * 1024ull);
+    const auto subMid = budget->SnapshotLiveSubBreakdown();
+    if (subMid.intL1ShadowHeapBytes != 16ull * 1024ull * 1024ull ||
+        subMid.intL1AliasMgrBytes != 8ull * 1024ull * 1024ull ||
+        subMid.intL1RootPoolBytes != (512ull * 1024ull + 38ull * 1024ull * 1024ull) ||
+        subMid.rootPoolSmallBytes != 512ull * 1024ull ||
+        subMid.rootPoolMedBytes != 2ull * 1024ull * 1024ull ||
+        subMid.rootPoolLargeBytes != 12ull * 1024ull * 1024ull ||
+        subMid.rootPoolXLargeBytes != 24ull * 1024ull * 1024ull ||
+        subMid.rootPoolLiveCount != 4ull ||
+        subMid.intL1DetileUavBytes != 4ull * 1024ull * 1024ull ||
+        subMid.stgSlabPoolBytes != 24ull * 1024ull * 1024ull) {
+        std::fputs("FAIL: LiveSubBreakdown alloc/histogram tracking mismatch\n", stderr);
+        return false;
+    }
+    budget->RecordInternalL1SubFree(ScarlettVramBudget::InternalL1Sub::ShadowHeap, 16ull * 1024ull * 1024ull);
+    budget->RecordInternalL1SubFree(ScarlettVramBudget::InternalL1Sub::AliasMgr, 8ull * 1024ull * 1024ull);
+    budget->RecordInternalL1SubFree(ScarlettVramBudget::InternalL1Sub::RootPool, 512ull * 1024ull);
+    budget->RecordInternalL1SubFree(ScarlettVramBudget::InternalL1Sub::RootPool, 2ull * 1024ull * 1024ull);
+    budget->RecordInternalL1SubFree(ScarlettVramBudget::InternalL1Sub::RootPool, 12ull * 1024ull * 1024ull);
+    budget->RecordInternalL1SubFree(ScarlettVramBudget::InternalL1Sub::RootPool, 24ull * 1024ull * 1024ull);
+    budget->RecordInternalL1SubFree(ScarlettVramBudget::InternalL1Sub::DetileUav, 4ull * 1024ull * 1024ull);
+    budget->RecordStagingSubFree(ScarlettVramBudget::StagingSub::SlabPool, 24ull * 1024ull * 1024ull);
+    const auto subZero = budget->SnapshotLiveSubBreakdown();
+    if (subZero.intL1ShadowHeapBytes != 0ull || subZero.intL1AliasMgrBytes != 0ull ||
+        subZero.intL1RootPoolBytes != 0ull || subZero.rootPoolSmallBytes != 0ull ||
+        subZero.rootPoolMedBytes != 0ull || subZero.rootPoolLargeBytes != 0ull ||
+        subZero.rootPoolXLargeBytes != 0ull || subZero.rootPoolLiveCount != 0ull ||
+        subZero.intL1DetileUavBytes != 0ull || subZero.stgSlabPoolBytes != 0ull) {
+        std::fputs("FAIL: LiveSubBreakdown free tracking did not return to zero\n", stderr);
+        return false;
+    }
+
+    // 3b. Verify projected umaL1 ceiling (including RT/DS reserve for non-RT/DS spill)
+    //     and XSS Non-Local 1800 MiB ceiling enforcement.
+    const UINT64 nonRtCeiling = budget->UmaL1NonRtDsCeilingBytes();
+    if (nonRtCeiling != ScarlettVramBudget::kXssUmaL1CeilingBytes - ScarlettVramBudget::kXssUmaL1RtDsReserveBytes) {
+        std::fputs("FAIL: UmaL1NonRtDsCeilingBytes did not reserve RT/DS headroom\n", stderr);
+        return false;
+    }
+    budget->RecordUmaAlloc(nonRtCeiling - 32ull * 1024ull * 1024ull, true);
+    if (budget->WouldExceedUmaL1Ceiling(16ull * 1024ull * 1024ull, false) ||
+        !budget->WouldExceedUmaL1Ceiling(64ull * 1024ull * 1024ull, false) ||
+        budget->WouldExceedUmaL1Ceiling(64ull * 1024ull * 1024ull, true)) {
+        std::fputs("FAIL: WouldExceedUmaL1Ceiling RT/DS reserve mismatch\n", stderr);
+        return false;
+    }
+    budget->RecordUmaFree(nonRtCeiling - 32ull * 1024ull * 1024ull, true);
+
+    budget->RecordUmaAlloc(ScarlettVramBudget::kXssUmaL1CeilingBytes - 64ull * 1024ull * 1024ull, true);
+    if (budget->IsUmaL1OverCeiling() ||
+        budget->WouldExceedUmaL1Ceiling(32ull * 1024ull * 1024ull, true) ||
+        !budget->WouldExceedUmaL1Ceiling(128ull * 1024ull * 1024ull, true)) {
+        std::fputs("FAIL: WouldExceedUmaL1Ceiling failed projected L1 check\n", stderr);
+        return false;
+    }
+    budget->RecordUmaFree(ScarlettVramBudget::kXssUmaL1CeilingBytes - 64ull * 1024ull * 1024ull, true);
+
+    budget->RecordUmaAlloc(ScarlettVramBudget::kXssNonLocalTotalCeilingBytes - 64ull * 1024ull * 1024ull, false);
+    if (budget->IsNonLocalUnderPressure(32ull * 1024ull * 1024ull) ||
+        !budget->IsNonLocalUnderPressure(128ull * 1024ull * 1024ull)) {
+        std::fputs("FAIL: IsNonLocalUnderPressure failed 1800 MiB XSS L0 ceiling check\n", stderr);
+        return false;
+    }
+    budget->RecordUmaFree(ScarlettVramBudget::kXssNonLocalTotalCeilingBytes - 64ull * 1024ull * 1024ull, false);
+
+    // 4. Verify ScarlettResource::EnsureNative() atomic isDefaultHeap_ flip + preserveTitleAddressIdentity
+    //    (invariant GetGPUVirtualAddress + balanced Map/Unmap + extraDestroyOwner lifetime).
+    if (optionalDevice) {
+        struct OwnerProbe {
+            std::atomic<bool>* destroyedFlag = nullptr;
+            explicit OwnerProbe(std::atomic<bool>* flag) noexcept : destroyedFlag(flag) {}
+            OwnerProbe(const OwnerProbe&) = delete;
+            OwnerProbe& operator=(const OwnerProbe&) = delete;
+            ~OwnerProbe() noexcept {
+                if (destroyedFlag) destroyedFlag->store(true, std::memory_order_release);
+            }
+        };
+        std::atomic<bool> ownerDestroyed{false};
+        ComPtr<ID3D12Resource> nativeRes;
+        D3D12_HEAP_PROPERTIES uploadHeap{D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        D3D12_RESOURCE_DESC bufDesc{};
+        bufDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        bufDesc.Width = 65536ull;
+        bufDesc.Height = 1u;
+        bufDesc.DepthOrArraySize = 1u;
+        bufDesc.MipLevels = 1u;
+        bufDesc.SampleDesc = {1u, 0u};
+        bufDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(optionalDevice->CreateCommittedResource(
+                &uploadHeap, D3D12_HEAP_FLAG_NONE, &bufDesc,
+                D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(nativeRes.GetAddressOf())))) {
+            std::fputs("FAIL: CreateCommittedResource for EnsureNative probe failed\n", stderr);
+            return false;
+        }
+        void* const titleMem = VirtualAlloc(nullptr, 65536u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!titleMem) {
+            std::fputs("FAIL: VirtualAlloc for title backing failed\n", stderr);
+            return false;
+        }
+        const UINT64 titleVa = static_cast<UINT64>(reinterpret_cast<std::uintptr_t>(titleMem));
+        struct MatCtx {
+            ComPtr<ID3D12Resource> res;
+            std::shared_ptr<OwnerProbe> probe;
+        };
+        auto ctx = std::make_shared<MatCtx>();
+        ctx->res = std::move(nativeRes);
+        ctx->probe = std::make_shared<OwnerProbe>(&ownerDestroyed);
+        ScarlettResourceLazySpec spec{};
+        spec.fn = [](void* raw, ScarlettResource&, ScarlettResourceMaterialization& out) noexcept -> HRESULT {
+            auto* c = static_cast<MatCtx*>(raw);
+            out.native = c->res;
+            out.isDefaultHeapOverride = false;
+            out.preserveTitleAddressIdentity = true;
+            out.extraDestroyOwner = std::move(c->probe);
+            return S_OK;
+        };
+        spec.owner = ctx;
+        spec.ctx = ctx.get();
+        spec.desktopDevice = optionalDevice;
+        spec.nativeDesc = bufDesc;
+        spec.estBytes = 65536ull;
+        ComPtr<ID3D12Resource> proxyRes;
+        if (FAILED(ScarlettResource::CreateLazy(
+                spec, titleVa, 65536ull, /*isDefaultHeap=*/true,
+                IID_PPV_ARGS(proxyRes.GetAddressOf())))) {
+            VirtualFree(titleMem, 0u, MEM_RELEASE);
+            std::fputs("FAIL: ScarlettResource::CreateLazy failed\n", stderr);
+            return false;
+        }
+        ctx.reset();
+        auto sr = ScarlettResource::AcquireFromResource(proxyRes.Get());
+        void* preMapped = nullptr;
+        if (!sr || !sr->IsDefaultHeap() || proxyRes->GetGPUVirtualAddress() != titleVa ||
+            ownerDestroyed.load(std::memory_order_acquire) ||
+            FAILED(proxyRes->Map(0u, nullptr, &preMapped)) || preMapped != titleMem) {
+            VirtualFree(titleMem, 0u, MEM_RELEASE);
+            std::fputs("FAIL: lazy proxy pre-EnsureNative state mismatch\n", stderr);
+            return false;
+        }
+        ID3D12Resource* const natAfter = sr->EnsureNative();
+        if (!natAfter || sr->IsDefaultHeap() || sr->HasBufferProjection() ||
+            proxyRes->GetGPUVirtualAddress() != titleVa || ownerDestroyed.load(std::memory_order_acquire)) {
+            VirtualFree(titleMem, 0u, MEM_RELEASE);
+            std::fprintf(stderr,
+                "FAIL: EnsureNative state mismatch nat=%p isDef=%u proj=%u vaMatch=%u destroyed=%u\n",
+                static_cast<void*>(natAfter), sr->IsDefaultHeap() ? 1u : 0u,
+                sr->HasBufferProjection() ? 1u : 0u,
+                proxyRes->GetGPUVirtualAddress() == titleVa ? 1u : 0u,
+                ownerDestroyed.load(std::memory_order_acquire) ? 1u : 0u);
+            return false;
+        }
+        // Unmap matched to pre-EnsureNative Map must remain a no-op (no unmatched native_->Unmap),
+        // and subsequent Map must still return the title L0 address directly.
+        proxyRes->Unmap(0u, nullptr);
+        void* postMapped = nullptr;
+        if (FAILED(proxyRes->Map(0u, nullptr, &postMapped)) || postMapped != titleMem) {
+            VirtualFree(titleMem, 0u, MEM_RELEASE);
+            std::fputs("FAIL: post-EnsureNative Map did not return title L0 address\n", stderr);
+            return false;
+        }
+        proxyRes->Unmap(0u, nullptr);
+        sr.Reset();
+        proxyRes.Reset();
+        VirtualFree(titleMem, 0u, MEM_RELEASE);
+        if (!ownerDestroyed.load(std::memory_order_acquire)) {
+            std::fputs("FAIL: extraDestroyOwner leaked after proxy destruction\n", stderr);
+            return false;
+        }
+
+        // 5. Verify UmaReservedTilePool separates permanent packed mip-tail heaps (4 MiB)
+        //    from demotable top-mip heaps (16 MiB) so demotion actually releases top-mip heaps.
+        auto& tilePool = pc_compat::srv_backing::UmaReservedTilePool::Instance();
+        D3D12_RESOURCE_DESC tiledDesc{};
+        tiledDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        tiledDesc.Width = 1024ull;
+        tiledDesc.Height = 1024u;
+        tiledDesc.DepthOrArraySize = 1u;
+        tiledDesc.MipLevels = 11u;
+        tiledDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        tiledDesc.SampleDesc = {1u, 0u};
+        tiledDesc.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
+        if (tilePool.IsEligibleAndSupported(optionalDevice, tiledDesc, 6ull * 1024ull * 1024ull)) {
+            const UINT64 heapBefore = tilePool.LiveHeapCapacityBytes();
+            ComPtr<ID3D12Resource> reservedTex;
+            UINT mappedBase = 0u, tailBase = 0u;
+            UINT64 mappedBytes = 0ull;
+            if (SUCCEEDED(tilePool.CreateReservedTexture(
+                    optionalDevice, tiledDesc, 0u, reservedTex, mappedBase, tailBase, mappedBytes)) &&
+                reservedTex && tailBase > 0u) {
+                const UINT64 heapAfterCreate = tilePool.LiveHeapCapacityBytes();
+                const UINT64 expectedCreateDelta =
+                    pc_compat::srv_backing::UmaReservedTilePool::kTileHeapBytes +
+                    pc_compat::srv_backing::UmaReservedTilePool::kTailTileHeapBytes;
+                UINT newTail = 0u;
+                UINT64 demotedBytes = 0ull;
+                const bool demoted = tilePool.DemoteTopMipsToTail(reservedTex.Get(), 100ull, newTail, demotedBytes);
+                static_cast<void>(tilePool.DrainPendingUnmaps(optionalDevice, 200ull, /*forceImmediate=*/true, budget));
+                const UINT64 heapAfterDemote = tilePool.LiveHeapCapacityBytes();
+                static_cast<void>(tilePool.ReleaseTexture(reservedTex.Get(), budget));
+                reservedTex.Reset();
+                tilePool.ReleaseForDevice(optionalDevice);
+                const UINT64 heapAfterRelease = tilePool.LiveHeapCapacityBytes();
+                if (heapAfterCreate != heapBefore + expectedCreateDelta ||
+                    !demoted || demotedBytes == 0ull ||
+                    heapAfterDemote != heapBefore + pc_compat::srv_backing::UmaReservedTilePool::kTailTileHeapBytes ||
+                    heapAfterRelease != heapBefore) {
+                    std::fprintf(stderr,
+                        "FAIL: UmaReservedTilePool tail/top heap separation mismatch before=%llu afterCreate=%llu afterDemote=%llu afterRelease=%llu demoted=%u bytes=%llu\n",
+                        static_cast<unsigned long long>(heapBefore),
+                        static_cast<unsigned long long>(heapAfterCreate),
+                        static_cast<unsigned long long>(heapAfterDemote),
+                        static_cast<unsigned long long>(heapAfterRelease),
+                        demoted ? 1u : 0u,
+                        static_cast<unsigned long long>(demotedBytes));
+                    return false;
+                }
+            }
+        }
+
+        // 6. Verify UnalignedRawShadowCache detaches non-exclusive placed shadows on ForgetResource
+        //    and sweeps/recycles them once caller refs drop (no placed-heap loss or liveBytes_ leak).
+        {
+            ComPtr<ID3D12Resource> srcBuf;
+            if (FAILED(optionalDevice->CreateCommittedResource(
+                    &uploadHeap, D3D12_HEAP_FLAG_NONE, &bufDesc,
+                    D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(srcBuf.GetAddressOf()))) || !srcBuf) {
+                std::fputs("FAIL: CreateCommittedResource for UnalignedRawShadowCache probe failed\n", stderr);
+                return false;
+            }
+            pc_compat::memory::UnalignedRawShadowCache shadowCache;
+            ComPtr<ID3D12Resource> shA, shB;
+            if (!shadowCache.GetOrCreate(optionalDevice, srcBuf.Get(), 4ull, 4096ull, false, shA, false) || !shA) {
+                std::fputs("FAIL: UnalignedRawShadowCache initial GetOrCreate failed\n", stderr);
+                return false;
+            }
+            ID3D12Resource* const firstShadowPtr = shA.Get();
+            // Forget while caller still holds shA (non-exclusive) -> placed shadow moves to detached_.
+            if (!shadowCache.ForgetResource(srcBuf.Get())) {
+                std::fputs("FAIL: UnalignedRawShadowCache ForgetResource failed\n", stderr);
+                return false;
+            }
+            // Drop caller ref -> next GetOrCreate sweeps detached_ and recycles the exact placed buffer.
+            shA.Reset();
+            if (!shadowCache.GetOrCreate(optionalDevice, srcBuf.Get(), 20ull, 4096ull, false, shB, false) || !shB) {
+                std::fputs("FAIL: UnalignedRawShadowCache post-detach GetOrCreate failed\n", stderr);
+                return false;
+            }
+            const bool recycledSame = (shB.Get() == firstShadowPtr);
+            const auto st = shadowCache.SnapshotStats();
+            shB.Reset();
+            static_cast<void>(shadowCache.TrimTo(0ull));
+            if (!recycledSame || st.placed != 1ull || st.recycled < 1ull || st.committed != 0ull ||
+                shadowCache.LiveBytes() != 0ull) {
+                std::fprintf(stderr,
+                    "FAIL: UnalignedRawShadowCache detach-recycle mismatch same=%u placed=%llu rec=%llu com=%llu live=%llu\n",
+                    recycledSame ? 1u : 0u,
+                    static_cast<unsigned long long>(st.placed),
+                    static_cast<unsigned long long>(st.recycled),
+                    static_cast<unsigned long long>(st.committed),
+                    static_cast<unsigned long long>(shadowCache.LiveBytes()));
+                return false;
+            }
+        }
+
+        // 7. Verify ScarlettAliasPoolHeap PFN-overlap packing, non-overlapping disjoint
+        //    safety, explicit-target & same-VA guards, unrelated mapGen stability,
+        //    partial single-member remap isolation, incremental late placement,
+        //    hard global cap enforcement, and zero-leak teardown.
+        {
+            struct FakePfnTable {
+                struct Entry {
+                    UINT64 va = 0ull;
+                    UINT64 firstPfn = 0ull;
+                    UINT64 bytes = 0ull;
+                };
+                static std::vector<Entry>& Entries() noexcept
+                {
+                    static std::vector<Entry> s_entries;
+                    return s_entries;
+                }
+                static std::atomic<UINT64>& Gen() noexcept
+                {
+                    static std::atomic<UINT64> s_gen{42ull};
+                    return s_gen;
+                }
+                static BOOL WINAPI QueryGen(UINT64* outGen) noexcept
+                {
+                    if (!outGen) return FALSE;
+                    *outGen = Gen().load(std::memory_order_acquire);
+                    return TRUE;
+                }
+                static BOOL WINAPI QueryBatch(
+                    const XMemCompatPhysicalAliasQuery* queries, UINT32 queryCount,
+                    XMemCompatPhysicalLayoutSpan* outSpans, UINT32 maxSpans,
+                    XMemCompatPhysicalAliasSlice* outSlices, UINT32* requiredCount,
+                    UINT64* outMappingGen) noexcept
+                {
+                    if (!queries || !outSlices || !requiredCount || !outMappingGen) return FALSE;
+                    std::vector<XMemCompatPhysicalLayoutSpan> built;
+                    std::vector<XMemCompatPhysicalAliasSlice> slices(queryCount);
+                    const auto& table = Entries();
+                    for (UINT32 i = 0u; i < queryCount; ++i) {
+                        const UINT32 first = static_cast<UINT32>(built.size());
+                        for (const auto& e : table) {
+                            if (e.va == queries[i].startTitleVa) {
+                                XMemCompatPhysicalLayoutSpan sp{};
+                                sp.firstPfn = e.firstPfn;
+                                sp.bytes = e.bytes;
+                                built.push_back(sp);
+                            }
+                        }
+                        slices[i] = XMemCompatPhysicalAliasSlice{first, static_cast<UINT32>(built.size()) - first};
+                    }
+                    *requiredCount = static_cast<UINT32>(built.size());
+                    *outMappingGen = Gen().load(std::memory_order_acquire);
+                    if (!outSpans || maxSpans < built.size()) return FALSE;
+                    for (size_t i = 0u; i < built.size(); ++i) outSpans[i] = built[i];
+                    for (UINT32 i = 0u; i < queryCount; ++i) outSlices[i] = slices[i];
+                    return TRUE;
+                }
+            };
+
+            FakePfnTable::Gen().store(42ull, std::memory_order_release);
+            const UINT64 umaBefore = budget->LiveUmaL1Bytes();
+            auto aliasPool = std::make_shared<ScarlettAliasPoolHeap>();
+            aliasPool->SetPhysicalLayoutHooksForTesting(&FakePfnTable::QueryBatch, &FakePfnTable::QueryGen);
+
+            auto makeTexDesc = [](DXGI_FORMAT fmt, D3D12_RESOURCE_FLAGS flags) noexcept {
+                D3D12_RESOURCE_DESC d{};
+                d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                d.Width = 1024ull;
+                d.Height = 1024u;
+                d.DepthOrArraySize = 1u;
+                d.MipLevels = 1u;
+                d.Format = fmt;
+                d.SampleDesc = {1u, 0u};
+                d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+                d.Flags = flags;
+                return d;
+            };
+            const D3D12_RESOURCE_DESC rtA = makeTexDesc(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+            const D3D12_RESOURCE_DESC rtB = makeTexDesc(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+            const D3D12_RESOURCE_DESC uavF = makeTexDesc(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            const D3D12_RESOURCE_DESC dsC = makeTexDesc(DXGI_FORMAT_D32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+            const D3D12_RESOURCE_DESC roD = makeTexDesc(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE);
+            const D3D12_RESOURCE_DESC roE = makeTexDesc(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE);
+
+            // Layout topology:
+            // - A  (VA 0x10000000): PFNs [1000..2024) (4 MiB)
+            // - B  (VA 0x11000000): PFNs [1000..1512) (overlaps A, DISJOINT from C!)
+            // - C  (VA 0x12000000): PFNs [1512..2024) (overlaps A, DISJOINT from B and M4!)
+            // - M4 (VA 0x17000000): PFNs [1000..1512) (overlaps A/B, DISJOINT from C; remapped at gen=44!)
+            // - Iso (VA 0x13000000): PFNs [5000..6024) (isolated, degree 0)
+            // - D/E (VA 0x14000000/0x15000000): PFNs [8000..8512) but explicitGpuTarget=false
+            // - F_rt / F_uav (SAME VA 0x16000000): PFNs [1000..2024) -> primary F_rt packs into Layout0,
+            //   secondary same-VA view F_uav MUST be rejected so two same-VA views never overlap in heap!
+            FakePfnTable::Entries() = {
+                {0x10000000ull, 1000ull, 4ull * 1024ull * 1024ull},
+                {0x11000000ull, 1000ull, 2ull * 1024ull * 1024ull},
+                {0x12000000ull, 1512ull, 2ull * 1024ull * 1024ull},
+                {0x13000000ull, 5000ull, 4ull * 1024ull * 1024ull},
+                {0x14000000ull, 8000ull, 2ull * 1024ull * 1024ull},
+                {0x15000000ull, 8000ull, 2ull * 1024ull * 1024ull},
+                {0x16000000ull, 1000ull, 4ull * 1024ull * 1024ull},
+                {0x17000000ull, 1000ull, 2ull * 1024ull * 1024ull},
+            };
+
+            const uint64_t idA = aliasPool->RegisterCandidate(0x10000000ull, 4ull * 1024ull * 1024ull, rtA, rtA.Format, true);
+            const uint64_t idB = aliasPool->RegisterCandidate(0x11000000ull, 4ull * 1024ull * 1024ull, rtB, rtB.Format, true);
+            const uint64_t idC = aliasPool->RegisterCandidate(0x12000000ull, 4ull * 1024ull * 1024ull, dsC, dsC.Format, true);
+            const uint64_t idM4 = aliasPool->RegisterCandidate(0x17000000ull, 4ull * 1024ull * 1024ull, rtA, rtA.Format, true);
+            const uint64_t idIso = aliasPool->RegisterCandidate(0x13000000ull, 4ull * 1024ull * 1024ull, rtA, rtA.Format, true);
+            const uint64_t idD = aliasPool->RegisterCandidate(0x14000000ull, 4ull * 1024ull * 1024ull, roD, roD.Format, false);
+            const uint64_t idE = aliasPool->RegisterCandidate(0x15000000ull, 4ull * 1024ull * 1024ull, roE, roE.Format, false);
+            const uint64_t idFRt = aliasPool->RegisterCandidate(0x16000000ull, 4ull * 1024ull * 1024ull, rtA, rtA.Format, true);
+            const uint64_t idFUav = aliasPool->RegisterCandidate(0x16000000ull, 4ull * 1024ull * 1024ull, uavF, uavF.Format, true);
+            if (!idA || !idB || !idC || !idM4 || !idIso || !idD || !idE || !idFRt || !idFUav) {
+                std::fputs("FAIL: ScarlettAliasPoolHeap RegisterCandidate failed\n", stderr);
+                return false;
+            }
+
+            ComPtr<ID3D12Heap> hIso, hD, hFUav;
+            UINT64 offIso = 0ull, ownIso = 0ull, offD = 0ull, ownD = 0ull, offFUav = 0ull, ownFUav = 0ull;
+            if (aliasPool->TryAcquirePlacement(*optionalDevice, idIso, rtA, rtA.Format, budget, hIso, offIso, ownIso)) {
+                std::fputs("FAIL: isolated degree-0 candidate unexpectedly placed in alias heap\n", stderr);
+                return false;
+            }
+            if (aliasPool->TryAcquirePlacement(*optionalDevice, idD, roD, roD.Format, budget, hD, offD, ownD)) {
+                std::fputs("FAIL: non-target (explicitGpuTarget=false) pair unexpectedly merged in alias heap\n", stderr);
+                return false;
+            }
+            if (aliasPool->TryAcquirePlacement(*optionalDevice, idFUav, uavF, uavF.Format, budget, hFUav, offFUav, ownFUav) ||
+                aliasPool->SnapshotStats().sameVaRejectedCount < 1ull) {
+                std::fputs("FAIL: secondary same-VA UAV view was not rejected by ScarlettAliasPoolHeap\n", stderr);
+                return false;
+            }
+            aliasPool->UnregisterCandidate(idE);
+
+            D3D12_CLEAR_VALUE rtClear{};
+            rtClear.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            D3D12_CLEAR_VALUE dsClear{};
+            dsClear.Format = DXGI_FORMAT_D32_FLOAT;
+            dsClear.DepthStencil.Depth = 1.0f;
+
+            // Step 7a: Materialize A at gen=42 (builds Layout0, including primary F_rt!).
+            ComPtr<ID3D12Heap> hA, hB, hC, hFRt, hM4, hL1, hL2;
+            UINT64 offA = 0ull, ownA = 0ull, offB = 0ull, ownB = 0ull, offC = 0ull, ownC = 0ull;
+            UINT64 offFRt = 0ull, ownFRt = 0ull, offM4 = 0ull, ownM4 = 0ull;
+            UINT64 offL1 = 0ull, ownL1 = 0ull, offL2 = 0ull, ownL2 = 0ull;
+            ComPtr<ID3D12Resource> resA, resB, resC, resFRt, resL1;
+            if (!aliasPool->TryAcquirePlacement(*optionalDevice, idA, rtA, rtA.Format, budget, hA, offA, ownA) ||
+                FAILED(CreatePlacedResourcePreferPackedHdrCast(*optionalDevice, *hA.Get(), offA, rtA, D3D12_RESOURCE_STATE_COMMON, &rtClear, rtA.Format, IID_PPV_ARGS(resA.GetAddressOf()))) ||
+                !ScarlettAliasPoolHeap::AttachPlacedMetadata(resA.Get(), hA.Get()) ||
+                !ScarlettResource::IsNativeAliasedPoolResource(resA.Get())) {
+                std::fputs("FAIL: ScarlettAliasPoolHeap failed to place seed A at gen=42\n", stderr);
+                return false;
+            }
+            // Primary RT from the same-VA pair (F_rt) MUST pack into Layout0, while a late
+            // secondary same-VA UAV view at 0x16000000 MUST be rejected against Layout0!
+            if (!aliasPool->TryAcquirePlacement(*optionalDevice, idFRt, rtA, rtA.Format, budget, hFRt, offFRt, ownFRt) ||
+                hFRt.Get() != hA.Get() ||
+                FAILED(CreatePlacedResourcePreferPackedHdrCast(*optionalDevice, *hFRt.Get(), offFRt, rtA, D3D12_RESOURCE_STATE_COMMON, &rtClear, rtA.Format, IID_PPV_ARGS(resFRt.GetAddressOf()))) ||
+                !ScarlettAliasPoolHeap::AttachPlacedMetadata(resFRt.Get(), hFRt.Get())) {
+                std::fputs("FAIL: primary RT from same-VA cluster did not pack into Layout0\n", stderr);
+                return false;
+            }
+            const uint64_t idFUavLate = aliasPool->RegisterCandidate(0x16000000ull, 4ull * 1024ull * 1024ull, uavF, uavF.Format, true);
+            const UINT64 vaRejBeforeLate = aliasPool->SnapshotStats().sameVaRejectedCount;
+            if (!idFUavLate ||
+                aliasPool->TryAcquirePlacement(*optionalDevice, idFUavLate, uavF, uavF.Format, budget, hFUav, offFUav, ownFUav) ||
+                aliasPool->SnapshotStats().sameVaRejectedCount <= vaRejBeforeLate) {
+                std::fputs("FAIL: late same-VA secondary view at 0x16000000 was not rejected against Layout0\n", stderr);
+                return false;
+            }
+
+            // Step 7b: Unrelated global mapGen bump (42 -> 43) with unchanged PFNs -> B MUST reuse Layout0!
+            FakePfnTable::Gen().store(43ull, std::memory_order_release);
+            if (!aliasPool->TryAcquirePlacement(*optionalDevice, idB, rtB, rtB.Format, budget, hB, offB, ownB) ||
+                hB.Get() != hA.Get() ||
+                aliasPool->SnapshotStats().layoutsBuilt != 1ull ||
+                aliasPool->SnapshotStats().liveHeapCount != 1ull ||
+                FAILED(CreatePlacedResourcePreferPackedHdrCast(*optionalDevice, *hB.Get(), offB, rtB, D3D12_RESOURCE_STATE_COMMON, &rtClear, rtB.Format, IID_PPV_ARGS(resB.GetAddressOf()))) ||
+                !ScarlettAliasPoolHeap::AttachPlacedMetadata(resB.Get(), hB.Get()) ||
+                !ScarlettResource::IsNativeAliasedPoolResource(resB.Get())) {
+                std::fputs("FAIL: unrelated mapGen bump caused duplicate heap or failed reuse for B\n", stderr);
+                return false;
+            }
+
+            // Step 7c: Partial single-member remap at gen=44 (ONLY M4 moves to [9000..9512); A/B/C unchanged!).
+            // C (disjoint from M4) MUST still reuse Layout0; M4 MUST fall back to standalone without rebuilding!
+            for (auto& e : FakePfnTable::Entries()) {
+                if (e.va == 0x17000000ull) {
+                    e.firstPfn = 9000ull;
+                }
+            }
+            FakePfnTable::Gen().store(44ull, std::memory_order_release);
+            if (!aliasPool->TryAcquirePlacement(*optionalDevice, idC, dsC, dsC.Format, budget, hC, offC, ownC) ||
+                hC.Get() != hA.Get() ||
+                aliasPool->SnapshotStats().layoutsBuilt != 1ull ||
+                aliasPool->SnapshotStats().liveHeapCount != 1ull ||
+                FAILED(CreatePlacedResourcePreferPackedHdrCast(*optionalDevice, *hC.Get(), offC, dsC, D3D12_RESOURCE_STATE_COMMON, &dsClear, dsC.Format, IID_PPV_ARGS(resC.GetAddressOf()))) ||
+                !ScarlettAliasPoolHeap::AttachPlacedMetadata(resC.Get(), hC.Get()) ||
+                !ScarlettResource::IsNativeAliasedPoolResource(resC.Get())) {
+                std::fputs("FAIL: partial remap of unrelated M4 broke Layout0 reuse for C\n", stderr);
+                return false;
+            }
+            if (aliasPool->TryAcquirePlacement(*optionalDevice, idM4, rtA, rtA.Format, budget, hM4, offM4, ownM4) ||
+                aliasPool->SnapshotStats().layoutsBuilt != 1ull ||
+                aliasPool->SnapshotStats().liveHeapCount != 1ull) {
+                std::fputs("FAIL: remapped M4 unexpectedly placed or triggered duplicate heap build\n", stderr);
+                return false;
+            }
+            // B and C share ZERO PFNs with each other: they MUST be strictly non-overlapping in the heap!
+            if (hB.Get() == hC.Get() && !(offB + ownB <= offC || offC + ownC <= offB)) {
+                std::fprintf(stderr, "FAIL: PFN-disjoint B[%llu..%llu) and C[%llu..%llu) overlapped in alias heap\n",
+                    static_cast<unsigned long long>(offB), static_cast<unsigned long long>(offB + ownB),
+                    static_cast<unsigned long long>(offC), static_cast<unsigned long long>(offC + ownC));
+                return false;
+            }
+
+            // Step 7d: Incremental late same-VA pair (L1_rt + L2_uav at VA 0x18000000, registered
+            // AFTER Layout0 built & all initial places consumed!) sharing PFNs [1000..2024) with
+            // A/B/C: L2_uav defers (rejected), L1_rt packs into existing Layout0 heap (0 extra bytes)!
+            FakePfnTable::Entries().push_back({0x18000000ull, 1000ull, 4ull * 1024ull * 1024ull});
+            const uint64_t idL1 = aliasPool->RegisterCandidate(0x18000000ull, 4ull * 1024ull * 1024ull, rtA, rtA.Format, true);
+            const uint64_t idL2 = aliasPool->RegisterCandidate(0x18000000ull, 4ull * 1024ull * 1024ull, uavF, uavF.Format, true);
+            if (!idL1 || !idL2 ||
+                aliasPool->TryAcquirePlacement(*optionalDevice, idL2, uavF, uavF.Format, budget, hL2, offL2, ownL2) ||
+                !aliasPool->TryAcquirePlacement(*optionalDevice, idL1, rtA, rtA.Format, budget, hL1, offL1, ownL1) ||
+                hL1.Get() != hA.Get() ||
+                FAILED(CreatePlacedResourcePreferPackedHdrCast(*optionalDevice, *hL1.Get(), offL1, rtA, D3D12_RESOURCE_STATE_COMMON, &rtClear, rtA.Format, IID_PPV_ARGS(resL1.GetAddressOf()))) ||
+                !ScarlettAliasPoolHeap::AttachPlacedMetadata(resL1.Get(), hL1.Get())) {
+                std::fputs("FAIL: late same-VA pair failed primary-only incremental placement into existing Layout0 heap\n", stderr);
+                return false;
+            }
+
+            hA.Reset(); hB.Reset(); hC.Reset(); hFRt.Reset(); hL1.Reset();
+            const auto apMid = aliasPool->SnapshotStats();
+            const UINT64 umaMid = budget->LiveUmaL1Bytes();
+            if (apMid.layoutsBuilt != 1ull || apMid.placedCount != 5ull || apMid.latePlacedCount != 1ull ||
+                apMid.liveHeapCount != 1ull || apMid.liveHeapBytes == 0ull ||
+                apMid.liveHeapBytes >= (ownA + ownB + ownC) ||
+                umaMid != umaBefore + apMid.liveHeapBytes) {
+                std::fprintf(stderr,
+                    "FAIL: alias pool stats/budget mismatch lay=%llu pl=%llu late=%llu heaps=%llu live=%llu own=%llu umaDelta=%llu\n",
+                    static_cast<unsigned long long>(apMid.layoutsBuilt),
+                    static_cast<unsigned long long>(apMid.placedCount),
+                    static_cast<unsigned long long>(apMid.latePlacedCount),
+                    static_cast<unsigned long long>(apMid.liveHeapCount),
+                    static_cast<unsigned long long>(apMid.liveHeapBytes),
+                    static_cast<unsigned long long>(ownA + ownB + ownC),
+                    static_cast<unsigned long long>(umaMid - umaBefore));
+                return false;
+            }
+
+            // Step 7e: Zero-leak teardown when all placed resources (including F_rt and late L1) are destroyed.
+            resA.Reset(); resB.Reset(); resC.Reset(); resFRt.Reset();
+            if (aliasPool->SnapshotStats().liveHeapCount != 1ull) {
+                std::fputs("FAIL: alias pool heap dropped prematurely while late resL1 still alive\n", stderr);
+                return false;
+            }
+            resL1.Reset();
+            const auto apEnd = aliasPool->SnapshotStats();
+            const UINT64 umaEnd = budget->LiveUmaL1Bytes();
+            if (apEnd.liveHeapCount != 0ull || apEnd.liveHeapBytes != 0ull || umaEnd != umaBefore) {
+                std::fprintf(stderr,
+                    "FAIL: alias pool heap leaked after placed resources destroyed heaps=%llu live=%llu umaDelta=%llu\n",
+                    static_cast<unsigned long long>(apEnd.liveHeapCount),
+                    static_cast<unsigned long long>(apEnd.liveHeapBytes),
+                    static_cast<unsigned long long>(umaEnd - umaBefore));
+                return false;
+            }
+
+            // Step 7f: Hard global alias-heap cap enforcement.
+            aliasPool->SetMaxLiveHeapBytesForTesting(2ull * 1024ull * 1024ull);
+            FakePfnTable::Gen().store(45ull, std::memory_order_release);
+            FakePfnTable::Entries() = {
+                {0x20000000ull, 20000ull, 4ull * 1024ull * 1024ull},
+                {0x21000000ull, 20000ull, 4ull * 1024ull * 1024ull},
+            };
+            const uint64_t idP1 = aliasPool->RegisterCandidate(0x20000000ull, 4ull * 1024ull * 1024ull, rtA, rtA.Format, true);
+            const uint64_t idP2 = aliasPool->RegisterCandidate(0x21000000ull, 4ull * 1024ull * 1024ull, rtB, rtB.Format, true);
+            ComPtr<ID3D12Heap> hP1;
+            UINT64 offP1 = 0ull, ownP1 = 0ull;
+            if (!idP1 || !idP2 ||
+                aliasPool->TryAcquirePlacement(*optionalDevice, idP1, rtA, rtA.Format, budget, hP1, offP1, ownP1) ||
+                aliasPool->SnapshotStats().capRefusedCount < 1ull ||
+                aliasPool->SnapshotStats().liveHeapCount != 0ull ||
+                budget->LiveUmaL1Bytes() != umaBefore) {
+                std::fputs("FAIL: ScarlettAliasPoolHeap hard global cap was not enforced\n", stderr);
+                return false;
+            }
+            aliasPool->UnregisterCandidate(idP2);
+            aliasPool->SetMaxLiveHeapBytesForTesting(ScarlettAliasPoolHeap::kDefaultMaxLiveHeapBytes);
+            FakePfnTable::Entries().clear();
+        }
+    }
+    std::puts("PASS: M1 VRAM budget ceilings, HwRt accounting, reserved tile heap split, shadow detach-recycle, alias pool heap packing, and atomic EnsureNative ownership verified");
+    return true;
+}
+
+bool RunMappedTextureReadbackOracle(ID3D12Device& device)
+{
+    InstallMappedTextureReadbackHooks();
+
+    const D3D12_COMMAND_QUEUE_DESC qDesc{D3D12_COMMAND_LIST_TYPE_DIRECT, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
+    ComPtr<ID3D12CommandQueue> queue;
+    CHECK(SUCCEEDED(device.CreateCommandQueue(&qDesc, IID_PPV_ARGS(queue.GetAddressOf()))));
+
+    ComPtr<ID3D12Fence> fence;
+    CHECK(SUCCEEDED(device.CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf()))));
+    HANDLE fenceEv = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    CHECK(fenceEv != nullptr);
+    struct CloseHandleGuard {
+        HANDLE h = nullptr;
+        ~CloseHandleGuard() noexcept { if (h) ::CloseHandle(h); }
+    } evGuard{fenceEv};
+
+    ComPtr<ID3D12CommandAllocator> alloc;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    CHECK(SUCCEEDED(device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(alloc.GetAddressOf()))));
+    CHECK(SUCCEEDED(device.CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(list.GetAddressOf()))));
+    CHECK(SUCCEEDED(list->Close()));
+
+    D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc{};
+    rtvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+    rtvHeapDesc.NumDescriptors = 2u;
+    rtvHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+    ComPtr<ID3D12DescriptorHeap> rtvHeap;
+    CHECK(SUCCEEDED(device.CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(rtvHeap.GetAddressOf()))));
+    const UINT rtvStride = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    const D3D12_CPU_DESCRIPTOR_HANDLE rtv0 = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+    const D3D12_CPU_DESCRIPTOR_HANDLE rtv1{rtv0.ptr + rtvStride};
+
+    void* titleMem = ::VirtualAlloc(nullptr, kPage, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    CHECK(titleMem != nullptr);
+    struct VFreeGuard {
+        void* p = nullptr;
+        ~VFreeGuard() noexcept { if (p) ::VirtualFree(p, 0u, MEM_RELEASE); }
+    } memGuard{titleMem};
+
+    UINT64 fenceVal = 0ull;
+    const auto execAndWait = [&]() -> bool {
+        ID3D12CommandList* rawList = list.Get();
+        queue->ExecuteCommandLists(1u, &rawList);
+        ++fenceVal;
+        CHECK(SUCCEEDED(queue->Signal(fence.Get(), fenceVal)));
+        if (fence->GetCompletedValue() < fenceVal) {
+            CHECK(SUCCEEDED(fence->SetEventOnCompletion(fenceVal, fenceEv)));
+            CHECK(::WaitForSingleObject(fenceEv, 10000u) == WAIT_OBJECT_0);
+        }
+        return true;
+    };
+
+    const D3D12_HEAP_PROPERTIES defHeap{
+        D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+
+    // Test A: 5x1 RGBA32F GPU render/UAV target (mirrors GTA6 exposure readback texture).
+    D3D12_RESOURCE_DESC texDesc{};
+    texDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    texDesc.Width = 5ull;
+    texDesc.Height = 1u;
+    texDesc.DepthOrArraySize = 1u;
+    texDesc.MipLevels = 1u;
+    texDesc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    texDesc.SampleDesc = {1u, 0u};
+    texDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    texDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+    ComPtr<ID3D12Resource> tex;
+    CHECK(SUCCEEDED(device.CreateCommittedResource(
+        &defHeap, D3D12_HEAP_FLAG_NONE, &texDesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+        IID_PPV_ARGS(tex.GetAddressOf()))));
+    device.CreateRenderTargetView(tex.Get(), nullptr, rtv0);
+
+    ComPtr<ID3D12Resource> proxy;
+    CHECK(SUCCEEDED(ScarlettResource::Wrap(
+        tex.Get(), reinterpret_cast<UINT64>(titleMem), kPage, true,
+        IID_PPV_ARGS(proxy.GetAddressOf()), nullptr, &texDesc)));
+
+    auto& hub = MappedTextureReadbackHub::Instance();
+    const auto statsBefore = hub.SnapshotStats();
+
+    // Write-only range (End == Begin == 0) must NOT enroll; returns titleMem.
+    void* ptrWriteOnly = nullptr;
+    const D3D12_RANGE writeOnlyRange{0u, 0u};
+    CHECK(SUCCEEDED(proxy->Map(0u, &writeOnlyRange, &ptrWriteOnly)));
+    CHECK(ptrWriteOnly == titleMem);
+    CHECK(!hub.IsEnrolledFast(tex.Get()));
+    proxy->Unmap(0u, nullptr);
+
+    // Non-zero Begin range must NOT enroll; returns titleMem.
+    void* ptrOffset = nullptr;
+    const D3D12_RANGE offsetRange{16u, 32u};
+    CHECK(SUCCEEDED(proxy->Map(0u, &offsetRange, &ptrOffset)));
+    CHECK(ptrOffset == titleMem);
+    CHECK(!hub.IsEnrolledFast(tex.Get()));
+    proxy->Unmap(0u, nullptr);
+
+    // Read Map (nullptr readRange) enrolls and returns zero-initialized persistent READBACK pointer.
+    void* mappedPtr = nullptr;
+    CHECK(SUCCEEDED(proxy->Map(0u, nullptr, &mappedPtr)));
+    CHECK(mappedPtr != nullptr && mappedPtr != titleMem);
+    CHECK(MappedTextureReadbackHub::HasEnrolledTextures());
+    CHECK(hub.IsEnrolledFast(tex.Get()));
+    const auto* floats = static_cast<const float*>(mappedPtr);
+    for (UINT i = 0u; i < 20u; ++i) {
+        CHECK(floats[i] == 0.0f);
+    }
+    proxy->Unmap(0u, nullptr);
+
+    // Clear #1 on GPU + RecordPendingCopies (initial pending).
+    CHECK(SUCCEEDED(alloc->Reset()));
+    CHECK(SUCCEEDED(list->Reset(alloc.Get(), nullptr)));
+    D3D12_RESOURCE_BARRIER toRt{};
+    toRt.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    toRt.Transition = {tex.Get(), 0u, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET};
+    list->ResourceBarrier(1u, &toRt);
+    const float clear1[4] = {1.25f, 2.5f, 3.75f, 4.0f};
+    list->ClearRenderTargetView(rtv0, clear1, 0u, nullptr);
+    D3D12_RESOURCE_BARRIER toCommon = toRt;
+    toCommon.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    toCommon.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+    list->ResourceBarrier(1u, &toCommon);
+
+    CHECK(hub.HasPendingWorkForSubmit(&device, {}, true));
+    ComPtr<IUnknown> keepAlive1;
+    UINT recCount1 = 0u;
+    CHECK(hub.RecordPendingCopies(
+        *list.Get(), &device, D3D12_COMMAND_LIST_TYPE_DIRECT, {}, true, keepAlive1, &recCount1) == S_OK);
+    CHECK(recCount1 == 1u && keepAlive1 != nullptr);
+    CHECK(SUCCEEDED(list->Close()));
+    CHECK(execAndWait());
+
+    void* mappedPtr2 = nullptr;
+    CHECK(SUCCEEDED(proxy->Map(0u, nullptr, &mappedPtr2)));
+    CHECK(mappedPtr2 == mappedPtr);
+    for (UINT x = 0u; x < 5u; ++x) {
+        CHECK(floats[x * 4u + 0u] == 1.25f);
+        CHECK(floats[x * 4u + 1u] == 2.5f);
+        CHECK(floats[x * 4u + 2u] == 3.75f);
+        CHECK(floats[x * 4u + 3u] == 4.0f);
+    }
+    proxy->Unmap(0u, nullptr);
+    const auto statsMid = hub.SnapshotStats();
+    CHECK(statsMid.nonZeroMapReads >= statsBefore.nonZeroMapReads + 1ull);
+    CHECK(statsMid.lastTinyF32[0] == 1.25f && statsMid.lastTinyF32[1] == 2.5f &&
+          statsMid.lastTinyF32[2] == 3.75f && statsMid.lastTinyF32[3] == 4.0f);
+
+    // Non-zero subresource must NOT enroll/return readback buffer; returns titleMem.
+    void* ptrSub1 = nullptr;
+    CHECK(SUCCEEDED(proxy->Map(1u, nullptr, &ptrSub1)));
+    CHECK(ptrSub1 == titleMem);
+    proxy->Unmap(1u, nullptr);
+
+    // Idle submit with no writes must be a no-op.
+    CHECK(!hub.HasPendingWorkForSubmit(&device, {}, true));
+
+    // Clear #2 on GPU tracked via NoteCandidateWrite + RecordPendingCopies (persists past Unmap).
+    CHECK(SUCCEEDED(alloc->Reset()));
+    CHECK(SUCCEEDED(list->Reset(alloc.Get(), nullptr)));
+    list->ResourceBarrier(1u, &toRt);
+    const float clear2[4] = {0.5f, 0.25f, 0.125f, 1.0f};
+    list->ClearRenderTargetView(rtv0, clear2, 0u, nullptr);
+    list->ResourceBarrier(1u, &toCommon);
+
+    std::vector<ID3D12Resource*> batchWrites;
+    MappedTextureReadbackHub::NoteCandidateWrite(batchWrites, tex.Get());
+    MappedTextureReadbackHub::NoteCandidateWrite(batchWrites, tex.Get()); // deduplicates
+    CHECK(batchWrites.size() == 1u);
+    CHECK(hub.HasPendingWorkForSubmit(&device, batchWrites, false));
+
+    ComPtr<IUnknown> keepAlive2;
+    UINT recCount2 = 0u;
+    CHECK(hub.RecordPendingCopies(
+        *list.Get(), &device, D3D12_COMMAND_LIST_TYPE_DIRECT, batchWrites, false, keepAlive2, &recCount2) == S_OK);
+    CHECK(recCount2 == 1u && keepAlive2 != nullptr);
+    CHECK(SUCCEEDED(list->Close()));
+    CHECK(execAndWait());
+
+    // Persistent mapping reflects GPU Clear #2 immediately without calling Map() again.
+    for (UINT x = 0u; x < 5u; ++x) {
+        CHECK(floats[x * 4u + 0u] == 0.5f);
+        CHECK(floats[x * 4u + 1u] == 0.25f);
+        CHECK(floats[x * 4u + 2u] == 0.125f);
+        CHECK(floats[x * 4u + 3u] == 1.0f);
+    }
+
+    // Test B: 1x1 R32G32B32A32_TYPELESS texture (verifies typeless -> concrete bit-exact copy).
+    D3D12_RESOURCE_DESC tlDesc = texDesc;
+    tlDesc.Width = 1ull;
+    tlDesc.Format = DXGI_FORMAT_R32G32B32A32_TYPELESS;
+    ComPtr<ID3D12Resource> tlTex;
+    CHECK(SUCCEEDED(device.CreateCommittedResource(
+        &defHeap, D3D12_HEAP_FLAG_NONE, &tlDesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+        IID_PPV_ARGS(tlTex.GetAddressOf()))));
+    D3D12_RENDER_TARGET_VIEW_DESC tlRtvDesc{};
+    tlRtvDesc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    tlRtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+    device.CreateRenderTargetView(tlTex.Get(), &tlRtvDesc, rtv1);
+
+    ComPtr<ID3D12Resource> tlProxy;
+    CHECK(SUCCEEDED(ScarlettResource::Wrap(
+        tlTex.Get(), reinterpret_cast<UINT64>(titleMem) + 4096ull, kPage - 4096ull, true,
+        IID_PPV_ARGS(tlProxy.GetAddressOf()), nullptr, &tlDesc)));
+    void* tlPtr = nullptr;
+    CHECK(SUCCEEDED(tlProxy->Map(0u, nullptr, &tlPtr)));
+    CHECK(tlPtr != nullptr && tlPtr != static_cast<char*>(titleMem) + 4096u);
+    CHECK(hub.IsEnrolledFast(tlTex.Get()));
+    tlProxy->Unmap(0u, nullptr);
+
+    CHECK(SUCCEEDED(alloc->Reset()));
+    CHECK(SUCCEEDED(list->Reset(alloc.Get(), nullptr)));
+    D3D12_RESOURCE_BARRIER tlToRt{};
+    tlToRt.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    tlToRt.Transition = {tlTex.Get(), 0u, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET};
+    list->ResourceBarrier(1u, &tlToRt);
+    const float clearTl[4] = {2.0f, 4.0f, 8.0f, 16.0f};
+    list->ClearRenderTargetView(rtv1, clearTl, 0u, nullptr);
+    D3D12_RESOURCE_BARRIER tlToCommon = tlToRt;
+    tlToCommon.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    tlToCommon.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+    list->ResourceBarrier(1u, &tlToCommon);
+
+    ComPtr<IUnknown> tlKeepAlive;
+    UINT tlRecCount = 0u;
+    CHECK(hub.RecordPendingCopies(
+        *list.Get(), &device, D3D12_COMMAND_LIST_TYPE_DIRECT, {}, true, tlKeepAlive, &tlRecCount) == S_OK);
+    CHECK(tlRecCount == 1u && tlKeepAlive != nullptr);
+    CHECK(SUCCEEDED(list->Close()));
+    CHECK(execAndWait());
+
+    void* tlPtr2 = nullptr;
+    CHECK(SUCCEEDED(tlProxy->Map(0u, nullptr, &tlPtr2)));
+    CHECK(tlPtr2 == tlPtr);
+    const auto* tlFloats = static_cast<const float*>(tlPtr);
+    CHECK(tlFloats[0] == 2.0f && tlFloats[1] == 4.0f && tlFloats[2] == 8.0f && tlFloats[3] == 16.0f);
+    tlProxy->Unmap(0u, nullptr);
+    const auto statsAfterTl = hub.SnapshotStats();
+    CHECK(statsAfterTl.lastTinyF32[0] == 2.0f && statsAfterTl.lastTinyF32[1] == 4.0f &&
+          statsAfterTl.lastTinyF32[2] == 8.0f && statsAfterTl.lastTinyF32[3] == 16.0f);
+
+    // Test C: Regression guard - a CPU-written DEFAULT texture whose nativeDesc has
+    // synthetic ALLOW_UNORDERED_ACCESS (injected by BoxPCXS) but scarlettDesc.Flags
+    // has NO RT/UAV bits (e.g. 0x300000 DENY_COMPRESSION_DATA) MUST NOT be enrolled.
+    D3D12_RESOURCE_DESC cpuNativeDesc{};
+    cpuNativeDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    cpuNativeDesc.Width = 64ull;
+    cpuNativeDesc.Height = 64u;
+    cpuNativeDesc.DepthOrArraySize = 1u;
+    cpuNativeDesc.MipLevels = 1u;
+    cpuNativeDesc.Format = DXGI_FORMAT_R8_UNORM;
+    cpuNativeDesc.SampleDesc = {1u, 0u};
+    cpuNativeDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    cpuNativeDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    D3D12_RESOURCE_DESC cpuScarlettDesc = cpuNativeDesc;
+    cpuScarlettDesc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(0x300000u);
+    ComPtr<ID3D12Resource> cpuTex;
+    CHECK(SUCCEEDED(device.CreateCommittedResource(
+        &defHeap, D3D12_HEAP_FLAG_NONE, &cpuNativeDesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+        IID_PPV_ARGS(cpuTex.GetAddressOf()))));
+    ComPtr<ID3D12Resource> cpuProxy;
+    CHECK(SUCCEEDED(ScarlettResource::Wrap(
+        cpuTex.Get(), reinterpret_cast<UINT64>(titleMem) + 8192ull, kPage - 8192ull, true,
+        IID_PPV_ARGS(cpuProxy.GetAddressOf()), nullptr, &cpuScarlettDesc)));
+    void* cpuPtr = nullptr;
+    CHECK(SUCCEEDED(cpuProxy->Map(0u, nullptr, &cpuPtr)));
+    CHECK(cpuPtr == static_cast<char*>(titleMem) + 8192u);
+    CHECK(!hub.IsEnrolledFast(cpuTex.Get()));
+    cpuProxy->Unmap(0u, nullptr);
+    cpuProxy.Reset();
+    cpuTex.Reset();
+
+    // Test D: TEXTURE3D UAV target enrolls and records async readback cleanly.
+    D3D12_RESOURCE_DESC tex3dDesc{};
+    tex3dDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    tex3dDesc.Width = 4ull;
+    tex3dDesc.Height = 4u;
+    tex3dDesc.DepthOrArraySize = 2u;
+    tex3dDesc.MipLevels = 1u;
+    tex3dDesc.Format = DXGI_FORMAT_R32_UINT;
+    tex3dDesc.SampleDesc = {1u, 0u};
+    tex3dDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    tex3dDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    ComPtr<ID3D12Resource> tex3d;
+    CHECK(SUCCEEDED(device.CreateCommittedResource(
+        &defHeap, D3D12_HEAP_FLAG_NONE, &tex3dDesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+        IID_PPV_ARGS(tex3d.GetAddressOf()))));
+    ComPtr<ID3D12Resource> tex3dProxy;
+    CHECK(SUCCEEDED(ScarlettResource::Wrap(
+        tex3d.Get(), reinterpret_cast<UINT64>(titleMem) + 12288ull, kPage - 12288ull, true,
+        IID_PPV_ARGS(tex3dProxy.GetAddressOf()), nullptr, &tex3dDesc)));
+    void* ptr3d = nullptr;
+    CHECK(SUCCEEDED(tex3dProxy->Map(0u, nullptr, &ptr3d)));
+    CHECK(ptr3d != nullptr && ptr3d != static_cast<char*>(titleMem) + 12288u);
+    CHECK(hub.IsEnrolledFast(tex3d.Get()));
+    tex3dProxy->Unmap(0u, nullptr);
+    CHECK(SUCCEEDED(alloc->Reset()));
+    CHECK(SUCCEEDED(list->Reset(alloc.Get(), nullptr)));
+    ComPtr<IUnknown> keepAlive3d;
+    UINT recCount3d = 0u;
+    CHECK(hub.RecordPendingCopies(
+        *list.Get(), &device, D3D12_COMMAND_LIST_TYPE_DIRECT, {}, true, keepAlive3d, &recCount3d) == S_OK);
+    CHECK(recCount3d == 1u && keepAlive3d != nullptr);
+    CHECK(SUCCEEDED(list->Close()));
+    CHECK(execAndWait());
+
+    // Test E: Release proxies while keepAlives are still held -> Forget unregisters cleanly with zero UAF.
+    ID3D12Resource* const rawTexA = tex.Get();
+    ID3D12Resource* const rawTexB = tlTex.Get();
+    ID3D12Resource* const rawTex3d = tex3d.Get();
+    proxy.Reset();
+    tlProxy.Reset();
+    tex3dProxy.Reset();
+    tex.Reset();
+    tlTex.Reset();
+    tex3d.Reset();
+    CHECK(!hub.IsEnrolledFast(rawTexA));
+    CHECK(!hub.IsEnrolledFast(rawTexB));
+    CHECK(!hub.IsEnrolledFast(rawTex3d));
+    const auto statsAfter = hub.SnapshotStats();
+    CHECK(statsAfter.liveCount == statsBefore.liveCount);
+    CHECK(statsAfter.enrolledTotal >= statsBefore.enrolledTotal + 3ull);
+    CHECK(statsAfter.copiesRecorded >= statsBefore.copiesRecorded + 4ull);
+    CHECK(statsAfter.nonZeroMapReads >= statsBefore.nonZeroMapReads + 2ull);
+    CHECK(statsAfter.skippedWriteOnly >= statsBefore.skippedWriteOnly + 1ull);
+    CHECK(statsAfter.skippedOffset >= statsBefore.skippedOffset + 1ull);
+    CHECK(statsAfter.skippedSubresource >= statsBefore.skippedSubresource + 1ull);
+    CHECK(statsAfter.skippedNotTitleTarget >= statsBefore.skippedNotTitleTarget + 1ull);
+
+    keepAlive1.Reset();
+    keepAlive2.Reset();
+    tlKeepAlive.Reset();
+    keepAlive3d.Reset();
+
+    std::puts("PASS: MappedTextureReadbackHub GPU oracle (5x1 RGBA32F, persistent Map, typeless, synthetic-UAV guard, TEXTURE3D, Forget/keepAlive lifecycle) verified");
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
 try {
+    const bool m1Budget = argc == 2 && std::strcmp(argv[1], "--m1-budget") == 0;
+    const bool mappedTexReadback = argc == 2 && std::strcmp(argv[1], "--mapped-tex-readback") == 0;
     const bool lateJoin = argc == 2 && std::strcmp(argv[1], "--join") == 0;
     const bool exactStandaloneJoin = argc == 2 && std::strcmp(argv[1], "--exact-standalone-join") == 0;
     const bool skinningLayout = argc == 2 && std::strcmp(argv[1], "--skinning-layout") == 0;
@@ -2497,14 +3474,30 @@ try {
     const bool directHeap = argc == 3 && std::strcmp(argv[1], "--direct-heap") == 0;
     const bool standaloneHeap = argc == 3 && std::strcmp(argv[1], "--standalone-heap") == 0;
     const bool requireDependencies = argc == 2 && std::strcmp(argv[1], "--require") == 0;
-    if (argc != 1 && !lateJoin && !exactStandaloneJoin && !skinningLayout && !reservedBuffer && !tiledFamily && !joinedShader && !expand && !reserve && !indirect && !query && !titleQueue && !wholeCopy && !stagedCopy && !predicatedCopy && !busy && !directHeap &&
+    if (argc != 1 && !m1Budget && !mappedTexReadback && !lateJoin && !exactStandaloneJoin && !skinningLayout && !reservedBuffer && !tiledFamily && !joinedShader && !expand && !reserve && !indirect && !query && !titleQueue && !wholeCopy && !stagedCopy && !predicatedCopy && !busy && !directHeap &&
         !standaloneHeap && !requireDependencies) {
-        std::fputs("usage: d3d12_xs_writable_alias_gpu_test.exe [--require|--join|--skinning-layout|--reserved-buffer|--tiled-family|--join-shader|--expand|--reserve|--indirect|--query|--queue|--whole-copy|--staged-copy|--predicated-copy|--busy-admission|--direct-heap <dxcompiler.dll>|--standalone-heap <dxcompiler.dll>]\n", stderr);
+        std::fputs("usage: d3d12_xs_writable_alias_gpu_test.exe [--require|--m1-budget|--mapped-tex-readback|--join|--skinning-layout|--reserved-buffer|--tiled-family|--join-shader|--expand|--reserve|--indirect|--query|--queue|--whole-copy|--staged-copy|--predicated-copy|--busy-admission|--direct-heap <dxcompiler.dll>|--standalone-heap <dxcompiler.dll>]\n", stderr);
         return 2;
+    }
+    if (mappedTexReadback) {
+        ComPtr<ID3D12Device> dev;
+        if (!CreateNativeDevice(dev)) {
+            std::puts("SKIP: native D3D12 device unavailable");
+            return 0;
+        }
+        return RunMappedTextureReadbackOracle(*dev.Get()) ? 0 : 1;
+    }
+    if (m1Budget) {
+        ComPtr<ID3D12Device> optDev;
+        static_cast<void>(CreateNativeDevice(optDev));
+        if (!RunM1BudgetAndInPlaceSafetyChecks(optDev.Get())) return 1;
+        if (optDev && !RunMappedTextureReadbackOracle(*optDev.Get())) return 1;
+        return 0;
     }
     const bool strict = lateJoin || skinningLayout || joinedShader || expand || reserve || indirect || query || titleQueue || wholeCopy || stagedCopy || predicatedCopy || busy || directHeap ||
         standaloneHeap || requireDependencies;
     ComPtr<ID3D12Device> device;
+    if (!RunM1BudgetAndInPlaceSafetyChecks(nullptr)) return 1;
     if (reservedBuffer) return CreateNativeDevice(device) && RunReservedBufferAliasOracle(*device.Get()) ? 0 : 1;
     if (tiledFamily) {
         return CreateNativeDevice(device) && RunTiledFamilyOracle(*device.Get(), false) &&
@@ -2520,6 +3513,7 @@ try {
             "SKIP: XMem or a native D3D12 device unavailable");
         return (strict || exactStandaloneJoin) ? 2 : 0;
     }
+    if (!RunM1BudgetAndInPlaceSafetyChecks(device.Get())) return 1;
     FamilyFixture fixture{*device.Get(), physical};
     if (exactStandaloneJoin) return RunExactStandaloneJoinOracle(fixture) ? 0 : 1;
     if (wholeCopy || stagedCopy) return RunWholeBufferCopyOracle(fixture, stagedCopy) ? 0 : 1;

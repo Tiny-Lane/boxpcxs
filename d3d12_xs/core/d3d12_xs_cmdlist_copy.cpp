@@ -1,6 +1,7 @@
 #include "cmdlist/cmdlist_core_internal.h"
 #include "translated_gfx/direct_bindless_shadow_sync.h"
 #include "../memory/scarlett_memory_domains.h"
+#include "../memory/scarlett_texture_readback.h"
 #include "../scarlett_native_transfers.h"
 #include "../scarlett_gpu_written_tracker.h"
 #include "../srv_backing/srv_backing_formats.h"
@@ -847,6 +848,7 @@ void PropagateCopyToPlacedTwins(
         }
         if (anyCopied) {
             pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(sibNative, 0ull, UINT64_MAX);
+            pc_compat::MappedTextureReadbackHub::NoteCandidateWrite(self->mappedTexReadbackWrites, sibNative);
         }
     }
 }
@@ -1030,6 +1032,10 @@ void CopyTextureRegionCommon(
                         if (StageIntraSubresourceTextureCopy(
                                 self, side, dstNative, dstDesc, dstNativeLoc, dstX, dstY, dstZ,
                                 srcNativeLoc, hasBox ? &boxSnap : nullptr, hr)) {
+                            if (SUCCEEDED(hr)) {
+                                pc_compat::MappedTextureReadbackHub::NoteCandidateWrite(
+                                    self->mappedTexReadbackWrites, dstNative);
+                            }
                             return;
                         }
                     } else if (dstNative == srcNative &&
@@ -1089,6 +1095,8 @@ void CopyTextureRegionCommon(
                                     dstX, dstY, dstZ, srcNative, srcDesc, srcNativeLoc.SubresourceIndex,
                                     hasBox ? &boxSnap : nullptr, hr)) {
                                 pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(dstNative, 0ull, UINT64_MAX);
+                                pc_compat::MappedTextureReadbackHub::NoteCandidateWrite(
+                                    self->mappedTexReadbackWrites, dstNative);
                                 copy_detail::NoteTexSubSrc();
                                 D3D12_BOX twinBox{};
                                 PropagateCopyToPlacedTwins(
@@ -1145,6 +1153,8 @@ void CopyTextureRegionCommon(
                             } else {
                                 pc_compat::GpuWrittenResourceTracker::Instance().AdvanceWriteEpoch(dstNative);
                             }
+                            pc_compat::MappedTextureReadbackHub::NoteCandidateWrite(
+                                self->mappedTexReadbackWrites, dstNative);
                             if (dstNativeLoc.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) {
                                 D3D12_BOX twinBox{};
                                 PropagateCopyToPlacedTwins(
@@ -1201,6 +1211,7 @@ HRESULT RecordWholeTextureCopy(
             if (subCount && sub == subCount) {
                 self.NotifyIndirectClampBarrierOrWrite(&dst);
                 GpuWrittenResourceTracker::Instance().MarkWritten(&dst);
+                pc_compat::MappedTextureReadbackHub::NoteCandidateWrite(self.mappedTexReadbackWrites, &dst);
                 PropagateCopyToPlacedTwins(&self, side, &dst, dstDesc, 0u, 0u, 0u, 0u, nullptr, /*wholeResource=*/true);
                 return S_OK;
             }
@@ -1234,6 +1245,7 @@ HRESULT RecordWholeTextureCopy(
     if (SUCCEEDED(hr)) {
         self.NotifyIndirectClampBarrierOrWrite(&dst);
         GpuWrittenResourceTracker::Instance().MarkWritten(&dst);
+        pc_compat::MappedTextureReadbackHub::NoteCandidateWrite(self.mappedTexReadbackWrites, &dst);
         PropagateCopyToPlacedTwins(&self, side, &dst, dstDesc, 0u, 0u, 0u, 0u, nullptr, /*wholeResource=*/true);
     }
     return hr;
@@ -1678,6 +1690,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::ResolveSubresourceX(
         if (dest) {
             if (ID3D12Resource* const dstNat = pc_compat::ScarlettResource::UnwrapIfMaterialized(dest)) {
                 pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(dstNat, 0ull, UINT64_MAX);
+                pc_compat::MappedTextureReadbackHub::NoteCandidateWrite(self->mappedTexReadbackWrites, dstNat);
             }
         }
     } else {

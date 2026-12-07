@@ -13,6 +13,7 @@
 #include "../../memory/scarlett_upload_policy.h"
 #include "../../memory/scarlett_writable_buffer_publication.h"
 #include "../../memory/scarlett_writable_buffer_tiles.h"
+#include "../../memory/scarlett_write_watch_journal.h"
 #include "../../scarlett_gpu_written_tracker.h"
 #include "../../scarlett_native_transfers.h"
 
@@ -32,6 +33,17 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+namespace pc_compat::scarlett_compute {
+void SnapshotUmaRootPoolGlobalDiag(
+    UINT64& activeEntries,
+    UINT64& activeBytes,
+    UINT64& retiredEntries,
+    UINT64& retiredBytes,
+    UINT64& misses,
+    UINT64& evictions,
+    UINT64& inFlightEvictions) noexcept;
+} // namespace pc_compat::scarlett_compute
 
 namespace pc_compat::d3d12_internal {
 
@@ -207,31 +219,521 @@ struct FastXMemReadbackProbe {
     bool gpuOptimalFromReservation = false;
 };
 
-// Fast single-call XMem metadata lookup for readback eligibility/accessibility.
-// Avoids QueryScarlettXMemRegionMetadata's per-64KiB VirtualQuery + physical-identity loop.
-FastXMemReadbackProbe ProbeFastXMemRegionForReadback(UINT64 address, UINT64 bytes) noexcept
+struct CmdXMemSectionEpochToken {
+    UINT32 sectionSlotId = 0u;
+    UINT32 firstChunk = 0u;
+    UINT32 chunkCount = 0u;
+    UINT32 reserved = 0u;
+    UINT64 expectedEpochSum = 0ull;
+    UINT64 mappingGen = 0ull;
+};
+static_assert(sizeof(CmdXMemSectionEpochToken) == 32u);
+
+struct CmdXMemSectionEpochApi {
+    using PfnQuery = BOOL(WINAPI*)(UINT64, SIZE_T, CmdXMemSectionEpochToken*);
+    using PfnIsUnchanged = BOOL(WINAPI*)(const CmdXMemSectionEpochToken*);
+    PfnQuery query = nullptr;
+    PfnIsUnchanged isUnchanged = nullptr;
+};
+
+inline CmdXMemSectionEpochApi ResolveCmdXMemSectionEpochApi() noexcept
 {
+    static std::atomic<CmdXMemSectionEpochApi::PfnQuery> s_query{nullptr};
+    static std::atomic<CmdXMemSectionEpochApi::PfnIsUnchanged> s_isUnchanged{nullptr};
+    static std::atomic<HMODULE> s_checkedMod{nullptr};
+    auto q = s_query.load(std::memory_order_acquire);
+    auto u = s_isUnchanged.load(std::memory_order_acquire);
+    if (!q || !u) {
+        if (const HMODULE mod = ::GetModuleHandleW(L"xmem.dll")) {
+            if (mod != s_checkedMod.load(std::memory_order_acquire)) {
+                if (!q) {
+                    q = reinterpret_cast<CmdXMemSectionEpochApi::PfnQuery>(
+                        ::GetProcAddress(mod, "XMemCompatQuerySectionRangeEpoch"));
+                    if (q) {
+                        s_query.store(q, std::memory_order_release);
+                    }
+                }
+                if (!u) {
+                    u = reinterpret_cast<CmdXMemSectionEpochApi::PfnIsUnchanged>(
+                        ::GetProcAddress(mod, "XMemCompatIsSectionRangeUnchanged"));
+                    if (u) {
+                        s_isUnchanged.store(u, std::memory_order_release);
+                    }
+                }
+                s_checkedMod.store(mod, std::memory_order_release);
+            }
+        }
+    }
+    return {q, u};
+}
+
+inline bool QueryCmdXMemSectionEpoch(
+    UINT64 startVa, UINT64 byteSize, CmdXMemSectionEpochToken& outToken) noexcept
+{
+    outToken = {};
+    if (startVa < 0x10000ull || byteSize == 0ull || byteSize > SIZE_MAX) {
+        return false;
+    }
+    const auto api = ResolveCmdXMemSectionEpochApi();
+    return api.query && api.query(startVa, static_cast<SIZE_T>(byteSize), &outToken) != FALSE;
+}
+
+inline bool IsCmdXMemSectionUnchanged(const CmdXMemSectionEpochToken& token) noexcept
+{
+    if (token.sectionSlotId == 0u || token.chunkCount == 0u) {
+        return false;
+    }
+    const auto api = ResolveCmdXMemSectionEpochApi();
+    return api.isUnchanged && api.isUnchanged(&token) != FALSE;
+}
+
+// Multi-section/multi-range XMem epoch token set (up to 4 distinct tokens).
+// Certifies cross-section 4 MiB chunks, cross-section physical aliases across all 4
+// title XMem sections, and contiguous >256 MiB..1 GiB buffers completely lock-free.
+struct CmdXMemSectionEpochSet {
+    static constexpr size_t kMaxTokens = 4u;
+    std::array<CmdXMemSectionEpochToken, kMaxTokens> tokens{};
+    uint8_t count = 0u;
+
+    bool Empty() const noexcept { return count == 0u; }
+
+    bool TryAdd(const CmdXMemSectionEpochToken& tok) noexcept
+    {
+        if (tok.sectionSlotId == 0u || tok.chunkCount == 0u) {
+            return false;
+        }
+        for (uint8_t i = 0u; i < count; ++i) {
+            if (tokens[i].sectionSlotId == tok.sectionSlotId &&
+                tokens[i].firstChunk == tok.firstChunk &&
+                tokens[i].chunkCount == tok.chunkCount) {
+                return tokens[i].expectedEpochSum == tok.expectedEpochSum;
+            }
+        }
+        if (count >= kMaxTokens) {
+            return false;
+        }
+        tokens[count++] = tok;
+        return true;
+    }
+
+    bool TryMergeFrom(const CmdXMemSectionEpochSet& other) noexcept
+    {
+        for (uint8_t i = 0u; i < other.count; ++i) {
+            if (!TryAdd(other.tokens[i])) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool AllUnchanged() const noexcept
+    {
+        if (count == 0u) {
+            return false;
+        }
+        for (uint8_t i = 0u; i < count; ++i) {
+            if (!IsCmdXMemSectionUnchanged(tokens[i])) {
+                return false;
+            }
+        }
+        return true;
+    }
+};
+
+inline bool QueryCmdXMemSectionEpochSetSubrange(
+    UINT64 startVa, UINT64 byteSize, CmdXMemSectionEpochSet& ioSet, unsigned depth) noexcept
+{
+    if (byteSize == 0ull || startVa < 0x10000ull || byteSize > UINT64_MAX - startVa) {
+        return false;
+    }
+    CmdXMemSectionEpochToken tok{};
+    if (QueryCmdXMemSectionEpoch(startVa, byteSize, tok)) {
+        return ioSet.TryAdd(tok);
+    }
+    if (depth == 0u || byteSize <= 65536ull || ioSet.count >= CmdXMemSectionEpochSet::kMaxTokens) {
+        return false;
+    }
+    const UINT64 half = (byteSize >> 1u) & ~65535ull;
+    if (half == 0ull || half >= byteSize) {
+        return false;
+    }
+    return QueryCmdXMemSectionEpochSetSubrange(startVa, half, ioSet, depth - 1u) &&
+           QueryCmdXMemSectionEpochSetSubrange(startVa + half, byteSize - half, ioSet, depth - 1u);
+}
+
+inline bool QueryCmdXMemSectionEpochSet(
+    UINT64 startVa, UINT64 byteSize, CmdXMemSectionEpochSet& outSet) noexcept
+{
+    outSet = {};
+    if (startVa < 0x10000ull || byteSize == 0ull || byteSize > UINT64_MAX - startVa) {
+        return false;
+    }
+    constexpr UINT64 kMaxSingleTokenBytes = 256ull * 1024ull * 1024ull;
+    if (byteSize <= kMaxSingleTokenBytes) {
+        CmdXMemSectionEpochToken tok{};
+        if (QueryCmdXMemSectionEpoch(startVa, byteSize, tok)) {
+            return outSet.TryAdd(tok);
+        }
+        // Only split across section boundaries when the first 4 KiB page IS directly mapped
+        // in XMem (avoids extra mappingLock probes on MEM_PRIVATE or unmapped placeholder VAs).
+        if (byteSize <= (4ull * 1024ull * 1024ull) && byteSize > 65536ull) {
+            CmdXMemSectionEpochToken headProbe{};
+            if (QueryCmdXMemSectionEpoch(startVa, 4096ull, headProbe)) {
+                const UINT64 half = (byteSize >> 1u) & ~65535ull;
+                if (half > 0ull && half < byteSize &&
+                    QueryCmdXMemSectionEpochSetSubrange(startVa, half, outSet, 1u) &&
+                    QueryCmdXMemSectionEpochSetSubrange(startVa + half, byteSize - half, outSet, 1u)) {
+                    return !outSet.Empty();
+                }
+                outSet = {};
+            }
+        }
+        return false;
+    }
+    // Support contiguous >256 MiB..1 GiB direct-mapped buffers using up to 4 x 256 MiB tokens.
+    if (byteSize > kMaxSingleTokenBytes * CmdXMemSectionEpochSet::kMaxTokens) {
+        return false;
+    }
+    UINT64 cur = startVa;
+    UINT64 rem = byteSize;
+    while (rem > 0ull) {
+        const UINT64 step = (std::min)(rem, kMaxSingleTokenBytes);
+        CmdXMemSectionEpochToken tok{};
+        if (!QueryCmdXMemSectionEpoch(cur, step, tok) || !outSet.TryAdd(tok)) {
+            outSet = {};
+            return false;
+        }
+        cur += step;
+        rem -= step;
+    }
+    return !outSet.Empty();
+}
+
+// Region-scoped + demand-commit 64 KiB page cache for XMemCompatQueryRegionMetadata.
+// Eliminates tens of thousands of contended XMem mappingLock region queries across
+// shifting ring-buffer offsets inside the same XMem region (zero COM refs).
+class FastXMemRegionMetaCache final {
+public:
+    static constexpr size_t kRegionSlots = 64u;
+    static constexpr size_t kPageShards = 64u;
+    static constexpr size_t kPageSets = 64u; // 16,384 x 64 KiB pages = 1 GiB coverage
+    static constexpr size_t kPageWays = 4u;
+
+    static FastXMemRegionMetaCache& Instance() noexcept
+    {
+        static auto* s_inst = new FastXMemRegionMetaCache();
+        return *s_inst;
+    }
+
+    bool Lookup(
+        UINT64 address, UINT64 bytes, UINT64 curMapGen,
+        XMEM_COMPAT_REGION_METADATA& outMeta,
+        CmdXMemSectionEpochToken* outSecTok = nullptr,
+        bool* outHasSecTok = nullptr) const noexcept
+    {
+        if (outHasSecTok) *outHasSecTok = false;
+        if (address < 0x10000ull || bytes == 0ull || bytes > UINT64_MAX - address) {
+            return false;
+        }
+        const UINT64 endAddr = address + bytes;
+        // 1. Check non-demand-commit full regions (covers whole [regionBase, regionEnd)).
+        {
+            SrwSharedGuard lock(regionLock_);
+            for (const auto& e : regions_) {
+                if (!e.valid || address < e.regionBase || address >= e.regionEnd) {
+                    continue;
+                }
+                const bool ok = e.hasSectionEpoch
+                    ? IsCmdXMemSectionUnchanged(e.sectionEpoch)
+                    : (e.xmemMapGen == curMapGen && curMapGen != 0ull);
+                if (ok) {
+                    outMeta = e.meta;
+                    if (outSecTok && outHasSecTok && e.hasSectionEpoch && endAddr <= e.regionEnd) {
+                        *outSecTok = e.sectionEpoch;
+                        *outHasSecTok = true;
+                    }
+                    return true;
+                }
+            }
+        }
+        // 2. Check 64 KiB page cache for demand-commit regions.
+        const UINT64 pageBase = address & ~0xFFFFull;
+        const bool singlePage64k = ((endAddr - 1ull) & ~0xFFFFull) == pageBase;
+        const uint64_t h = (pageBase >> 16u) * 11400714819323198485ull;
+        auto& shard = pageShards_[static_cast<size_t>(h >> 58u) & (kPageShards - 1u)];
+        const size_t setIdx = static_cast<size_t>(h >> 52u) & (kPageSets - 1u);
+        SrwSharedGuard lock(shard.lock);
+        for (const auto& e : shard.sets[setIdx]) {
+            if (!e.valid || e.pageBase != pageBase) {
+                continue;
+            }
+            const bool ok = (e.liveCommitted && e.hasSectionEpoch)
+                ? IsCmdXMemSectionUnchanged(e.sectionEpoch)
+                : (e.xmemMapGen == curMapGen && curMapGen != 0ull);
+            if (ok) {
+                outMeta = e.meta;
+                if (outSecTok && outHasSecTok && e.liveCommitted && e.hasSectionEpoch && singlePage64k) {
+                    *outSecTok = e.sectionEpoch;
+                    *outHasSecTok = true;
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void Store(
+        UINT64 address, UINT64 bytes, UINT64 curMapGen,
+        const XMEM_COMPAT_REGION_METADATA& meta,
+        CmdXMemSectionEpochToken* outSecTok = nullptr,
+        bool* outHasSecTok = nullptr) noexcept
+    {
+        if (outHasSecTok) *outHasSecTok = false;
+        if (address < 0x10000ull || bytes == 0ull || bytes > UINT64_MAX - address ||
+            meta.regionSize == 0ull || meta.regionBase > address ||
+            meta.regionSize > UINT64_MAX - meta.regionBase) {
+            return;
+        }
+        const UINT64 endAddr = address + bytes;
+        const bool isDemandCommit = (meta.flags & XMEM_COMPAT_REGION_FLAG_DEMAND_COMMIT) != 0u;
+        const bool liveCommitted =
+            (meta.flags & XMEM_COMPAT_REGION_FLAG_COMMITTED) != 0u &&
+            (meta.flags & XMEM_COMPAT_REGION_FLAG_PENDING_UNMAP) == 0u;
+        if (!isDemandCommit) {
+            const UINT64 rBegin = meta.regionBase;
+            const UINT64 rEnd = meta.regionBase + meta.regionSize;
+            CmdXMemSectionEpochToken secTok{};
+            const bool hasSec = (meta.regionSize <= (256ull * 1024ull * 1024ull)) &&
+                QueryCmdXMemSectionEpoch(rBegin, meta.regionSize, secTok);
+            if (outSecTok && outHasSecTok && hasSec && endAddr <= rEnd) {
+                *outSecTok = secTok;
+                *outHasSecTok = true;
+            }
+            SrwExclusiveGuard lock(regionLock_);
+            size_t slot = kRegionSlots;
+            for (size_t i = 0u; i < kRegionSlots; ++i) {
+                if (regions_[i].valid && regions_[i].regionBase == rBegin && regions_[i].regionEnd == rEnd) {
+                    slot = i;
+                    break;
+                }
+                if (!regions_[i].valid && slot == kRegionSlots) {
+                    slot = i;
+                }
+            }
+            if (slot == kRegionSlots) {
+                slot = nextRegionVictim_++ & (kRegionSlots - 1u);
+            }
+            regions_[slot] = RegionEntry{rBegin, rEnd, curMapGen, secTok, meta, hasSec, true};
+            return;
+        }
+        if (!liveCommitted) {
+            // Demand-commit pages can be lazily committed via SectionBlock::CommitViewRange
+            // without bumping XMem mapping generation or section epoch, so never cache
+            // negative uncommitted state for demand-commit pages.
+            return;
+        }
+        const UINT64 pageBase = address & ~0xFFFFull;
+        const bool singlePage64k = ((endAddr - 1ull) & ~0xFFFFull) == pageBase;
+        CmdXMemSectionEpochToken secTok{};
+        const bool hasSec = QueryCmdXMemSectionEpoch(pageBase, 0x10000ull, secTok);
+        if (outSecTok && outHasSecTok && hasSec && singlePage64k) {
+            *outSecTok = secTok;
+            *outHasSecTok = true;
+        }
+        const uint64_t h = (pageBase >> 16u) * 11400714819323198485ull;
+        auto& shard = pageShards_[static_cast<size_t>(h >> 58u) & (kPageShards - 1u)];
+        const size_t setIdx = static_cast<size_t>(h >> 52u) & (kPageSets - 1u);
+        SrwExclusiveGuard lock(shard.lock);
+        auto& ways = shard.sets[setIdx];
+        for (size_t w = 0u; w < kPageWays; ++w) {
+            if (ways[w].valid && ways[w].pageBase == pageBase) {
+                ways[w] = PageEntry{pageBase, curMapGen, secTok, meta, hasSec, liveCommitted, true};
+                return;
+            }
+        }
+        const size_t victim = static_cast<size_t>(shard.nextWay[setIdx]++ & (kPageWays - 1u));
+        ways[victim] = PageEntry{pageBase, curMapGen, secTok, meta, hasSec, liveCommitted, true};
+    }
+
+private:
+    struct RegionEntry {
+        UINT64 regionBase = 0ull;
+        UINT64 regionEnd = 0ull;
+        UINT64 xmemMapGen = 0ull;
+        CmdXMemSectionEpochToken sectionEpoch{};
+        XMEM_COMPAT_REGION_METADATA meta{};
+        bool hasSectionEpoch = false;
+        bool valid = false;
+    };
+    struct PageEntry {
+        UINT64 pageBase = 0ull;
+        UINT64 xmemMapGen = 0ull;
+        CmdXMemSectionEpochToken sectionEpoch{};
+        XMEM_COMPAT_REGION_METADATA meta{};
+        bool hasSectionEpoch = false;
+        bool liveCommitted = false;
+        bool valid = false;
+    };
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable: 4324)
+#endif
+    struct alignas(64) PageShard {
+        mutable SRWLOCK lock = SRWLOCK_INIT;
+        std::array<std::array<PageEntry, kPageWays>, kPageSets> sets{};
+        std::array<uint8_t, kPageSets> nextWay{};
+    };
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+    mutable SRWLOCK regionLock_ = SRWLOCK_INIT;
+    std::array<RegionEntry, kRegionSlots> regions_{};
+    size_t nextRegionVictim_ = 0u;
+    mutable std::array<PageShard, kPageShards> pageShards_{};
+};
+
+// Sharded 64 KiB page writability cache (zero COM refs) to eliminate repeated
+// TranslateScarlettUmaAlias + VirtualQuery calls across shifting ring offsets
+// inside multi-page demand-commit sections.
+class VerifiedWritablePageCache final {
+public:
+    static constexpr size_t kShards = 64u;
+    static constexpr size_t kSets = 16u;
+    static constexpr size_t kWays = 4u;
+
+    static VerifiedWritablePageCache& Instance() noexcept
+    {
+        static auto* s_inst = new VerifiedWritablePageCache();
+        return *s_inst;
+    }
+
+    bool IsRangeVerified(UINT64 startVa, UINT64 len, UINT64 curMapGen) const noexcept
+    {
+        if (startVa < 0x10000ull || len == 0ull || len > UINT64_MAX - startVa) {
+            return false;
+        }
+        const UINT64 firstPage = startVa & ~0xFFFFull;
+        const UINT64 lastPage = (startVa + len - 1ull) & ~0xFFFFull;
+        if (((lastPage - firstPage) >> 16u) >= 64u) {
+            return false;
+        }
+        for (UINT64 p = firstPage; ; p += 0x10000ull) {
+            const uint64_t h = (p >> 16u) * 11400714819323198485ull;
+            auto& shard = shards_[static_cast<size_t>(h >> 58u) & (kShards - 1u)];
+            const size_t setIdx = static_cast<size_t>(h >> 54u) & (kSets - 1u);
+            bool hit = false;
+            {
+                SrwSharedGuard lock(shard.lock);
+                for (const auto& e : shard.sets[setIdx]) {
+                    if (!e.valid || e.pageBase != p) continue;
+                    const bool ok = e.hasSectionEpoch
+                        ? IsCmdXMemSectionUnchanged(e.sectionEpoch)
+                        : (e.xmemMapGen == curMapGen && curMapGen != 0ull);
+                    if (ok) {
+                        hit = true;
+                        break;
+                    }
+                }
+            }
+            if (!hit) {
+                return false;
+            }
+            if (p == lastPage) {
+                break;
+            }
+        }
+        return true;
+    }
+
+    void MarkPageVerified(UINT64 pageBase, UINT64 curMapGen, const CmdXMemSectionEpochToken* secTok) noexcept
+    {
+        if (pageBase < 0x10000ull) return;
+        pageBase &= ~0xFFFFull;
+        CmdXMemSectionEpochToken tok{};
+        bool hasTok = false;
+        if (secTok && secTok->sectionSlotId != 0u && secTok->chunkCount != 0u) {
+            tok = *secTok;
+            hasTok = true;
+        } else {
+            hasTok = QueryCmdXMemSectionEpoch(pageBase, 0x10000ull, tok);
+        }
+        const uint64_t h = (pageBase >> 16u) * 11400714819323198485ull;
+        auto& shard = shards_[static_cast<size_t>(h >> 58u) & (kShards - 1u)];
+        const size_t setIdx = static_cast<size_t>(h >> 54u) & (kSets - 1u);
+        SrwExclusiveGuard lock(shard.lock);
+        auto& ways = shard.sets[setIdx];
+        for (size_t w = 0u; w < kWays; ++w) {
+            if (ways[w].valid && ways[w].pageBase == pageBase) {
+                ways[w] = Entry{pageBase, curMapGen, tok, hasTok, true};
+                return;
+            }
+        }
+        const size_t victim = static_cast<size_t>(shard.nextWay[setIdx]++ & (kWays - 1u));
+        ways[victim] = Entry{pageBase, curMapGen, tok, hasTok, true};
+    }
+
+private:
+    struct Entry {
+        UINT64 pageBase = 0ull;
+        UINT64 xmemMapGen = 0ull;
+        CmdXMemSectionEpochToken sectionEpoch{};
+        bool hasSectionEpoch = false;
+        bool valid = false;
+    };
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable: 4324)
+#endif
+    struct alignas(64) Shard {
+        mutable SRWLOCK lock = SRWLOCK_INIT;
+        std::array<std::array<Entry, kWays>, kSets> sets{};
+        std::array<uint8_t, kSets> nextWay{};
+    };
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+    mutable std::array<Shard, kShards> shards_{};
+};
+
+// Fast single-call XMem metadata lookup for readback eligibility/accessibility.
+// Uses FastXMemRegionMetaCache to avoid repeated contended XMem mappingLock lookups
+// across ring-buffer offsets in the same XMem region.
+FastXMemReadbackProbe ProbeFastXMemRegionForReadback(
+    UINT64 address, UINT64 bytes,
+    CmdXMemSectionEpochToken* outSecTok = nullptr,
+    bool* outHasSecTok = nullptr) noexcept
+{
+    if (outHasSecTok) *outHasSecTok = false;
     FastXMemReadbackProbe out{};
     if (address < 0x10000ull || bytes == 0ull || bytes > UINT64_MAX - address) {
         return out;
     }
-    static std::atomic<PfnXMemCompatQueryRegionMetadata> s_cachedQuery{nullptr};
-    PfnXMemCompatQueryRegionMetadata query = s_cachedQuery.load(std::memory_order_acquire);
-    if (!query) {
-        if (const HMODULE mod = GetModuleHandleW(L"xmem.dll")) {
-            query = reinterpret_cast<PfnXMemCompatQueryRegionMetadata>(
-                GetProcAddress(mod, "XMemCompatQueryRegionMetadata"));
-            if (query) {
-                s_cachedQuery.store(query, std::memory_order_release);
+    const UINT64 curMapGen = pc_compat::mapped_identity::MappingGeneration();
+    XMEM_COMPAT_REGION_METADATA first{};
+    if (!FastXMemRegionMetaCache::Instance().Lookup(
+            address, bytes, curMapGen, first, outSecTok, outHasSecTok)) {
+        static std::atomic<PfnXMemCompatQueryRegionMetadata> s_cachedQuery{nullptr};
+        PfnXMemCompatQueryRegionMetadata query = s_cachedQuery.load(std::memory_order_acquire);
+        if (!query) {
+            if (const HMODULE mod = GetModuleHandleW(L"xmem.dll")) {
+                query = reinterpret_cast<PfnXMemCompatQueryRegionMetadata>(
+                    GetProcAddress(mod, "XMemCompatQueryRegionMetadata"));
+                if (query) {
+                    s_cachedQuery.store(query, std::memory_order_release);
+                }
             }
         }
-    }
-    if (!query) {
-        return out;
-    }
-    XMEM_COMPAT_REGION_METADATA first{};
-    if (!query(address, &first)) {
-        return out;
+        if (!query) {
+            return out;
+        }
+        if (!query(address, &first)) {
+            return out;
+        }
+        const UINT64 postMapGen = pc_compat::mapped_identity::MappingGeneration();
+        if (postMapGen == curMapGen && curMapGen != 0ull) {
+            FastXMemRegionMetaCache::Instance().Store(
+                address, bytes, curMapGen, first, outSecTok, outHasSecTok);
+        }
     }
     const auto category = pc_compat::ConvertXMemCompatMappingCategory(first.mappingCategory);
     pc_compat::ScarlettXMemRegionMetadata meta{};
@@ -310,7 +812,53 @@ FastXMemReadbackProbe ProbeFastXMemRegionForReadback(UINT64 address, UINT64 byte
 
 bool IsUmaCopyRangeAccessible(UINT64 base, UINT64 len, bool needWrite) noexcept
 {
-    return pc_compat::mapped_identity::VerifyCpuRangeAccess(base, len, needWrite);
+    if (pc_compat::mapped_identity::VerifyCpuRangeAccess(base, len, needWrite)) {
+        return true;
+    }
+    if (!needWrite || !pc_compat::ScarlettReadOnlyPageGuard::IsEnabled() ||
+        base < 0x10000ull || len == 0ull || len > UINTPTR_MAX - base) {
+        return false;
+    }
+    // A page temporarily armed PAGE_READONLY by our own ScarlettReadOnlyPageGuard is
+    // logically PAGE_READWRITE (the VEH restores PAGE_READWRITE on CPU writes, and
+    // PlacedBufferReadback::Publish explicitly disarms before writing back GPU data).
+    const auto& roGuard = pc_compat::ScarlettReadOnlyPageGuard::SharedInstance();
+    const UINT64 end = base + len;
+    for (UINT64 cur = base; cur < end; ) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!::VirtualQuery(reinterpret_cast<const void*>(static_cast<UINT_PTR>(cur)), &mbi, sizeof(mbi)) ||
+            mbi.State != MEM_COMMIT) {
+            return false;
+        }
+        const UINT64 mbiBase = reinterpret_cast<UINT_PTR>(mbi.BaseAddress);
+        if (mbi.RegionSize > UINTPTR_MAX - mbiBase || mbiBase + mbi.RegionSize <= cur) {
+            return false;
+        }
+        const UINT64 stepEnd = (std::min)(end, mbiBase + mbi.RegionSize);
+        if (!pc_compat::mapped_identity::IsProtectionWritable(mbi.Protect)) {
+            if ((mbi.Protect & (PAGE_GUARD | PAGE_NOCACHE)) != 0u ||
+                (mbi.Protect & 0xFFu) != PAGE_READONLY) {
+                return false;
+            }
+            const UINT64 firstPg = cur & ~0xFFFFull;
+            const UINT64 lastPg = (stepEnd - 1ull) & ~0xFFFFull;
+            for (UINT64 pg = firstPg; ; pg += 0x10000ull) {
+                if (!roGuard.QueryPageState(pg).armed) {
+                    MEMORY_BASIC_INFORMATION retryMbi{};
+                    if (!::VirtualQuery(reinterpret_cast<const void*>(static_cast<UINT_PTR>(pg)), &retryMbi, sizeof(retryMbi)) ||
+                        retryMbi.State != MEM_COMMIT ||
+                        !pc_compat::mapped_identity::IsProtectionWritable(retryMbi.Protect)) {
+                        return false;
+                    }
+                }
+                if (pg == lastPg) {
+                    break;
+                }
+            }
+        }
+        cur = stepEnd;
+    }
+    return true;
 }
 
 bool IsScarlettUmaRangeAccessible(UINT64 rawBase, UINT64 offset, UINT64 len, bool needWrite) noexcept
@@ -342,6 +890,472 @@ bool IsScarlettUmaRangeAccessible(UINT64 rawBase, UINT64 offset, UINT64 len, boo
     return true;
 }
 
+bool IsScarlettUmaRangeAccessibleCached(
+    UINT64 rawBase,
+    UINT64 offset,
+    UINT64 len,
+    UINT64 curMapGen,
+    const CmdXMemSectionEpochToken* secTok) noexcept
+{
+    if (rawBase == 0ull || len == 0ull ||
+        offset > UINTPTR_MAX - rawBase || len > UINTPTR_MAX - (rawBase + offset)) {
+        return false;
+    }
+    const UINT64 rawStart = rawBase + offset;
+    auto& cache = VerifiedWritablePageCache::Instance();
+    if (cache.IsRangeVerified(rawStart, len, curMapGen)) {
+        return true;
+    }
+    if (!IsScarlettUmaRangeAccessible(rawBase, offset, len, true)) {
+        return false;
+    }
+    const UINT64 rawEnd = rawStart + len;
+    const UINT64 firstPage = rawStart & ~0xFFFFull;
+    const UINT64 lastPage = (rawEnd - 1ull) & ~0xFFFFull;
+    if (((lastPage - firstPage) >> 16u) < 64u) {
+        for (UINT64 p = firstPage; ; p += 0x10000ull) {
+            const bool fullPageAlreadyChecked = (p >= rawStart) && (p + 0x10000ull <= rawEnd);
+            if (fullPageAlreadyChecked || IsScarlettUmaRangeAccessible(p, 0ull, 0x10000ull, true)) {
+                cache.MarkPageVerified(p, curMapGen, (firstPage == lastPage) ? secTok : nullptr);
+            }
+            if (p == lastPage) {
+                break;
+            }
+        }
+    }
+    return true;
+}
+
+// 4 MiB chunk-scoped cache proving that a live binding's canonical guest VA chunks
+// have ZERO XMem physical aliases (and optionally zero overlapping D3D12 registry buffers).
+// Works for BOTH single-binding and multi-binding/projected buffers across bounded ring
+// offsets AND full-buffer unbounded writes (up to 1 GiB) with zero COM refs.
+class XMemNoPhysicalAliasChunkCache final {
+public:
+    static constexpr UINT64 kChunkBytes = 4ull * 1024ull * 1024ull;
+    static constexpr size_t kMaxChunksPerQuery = 1024u; // 4 GiB
+    static constexpr size_t kMaxCachedSpansPerChunk = 512u;
+    static constexpr size_t kShards = 64u;
+    static constexpr size_t kSetsPerShard = 64u;
+    static constexpr size_t kWays = 4u;
+
+    using SpanList = std::vector<XMemCompatPhysicalAliasSpan>;
+    using SpanListPtr = std::shared_ptr<const SpanList>;
+
+    struct CheckResult {
+        bool allXmemCached = false;
+        bool xmemUnaliased = false;
+        bool hasKnownAlias = false;
+        bool hasCachedAliases = false;
+        bool registryUnaliased = false;
+        bool usedSectionEpoch = false;
+        bool sectionEpochsComplete = false;
+        CmdXMemSectionEpochSet sectionEpochs{};
+        SpanListPtr aliasSpans{};
+    };
+
+    static constexpr uint8_t kChunkEmpty = 0u;
+    static constexpr uint8_t kChunkUnaliased = 1u;
+    static constexpr uint8_t kChunkHasAlias = 2u;
+
+    static XMemNoPhysicalAliasChunkCache& Instance() noexcept
+    {
+        static auto* s_inst = new XMemNoPhysicalAliasChunkCache();
+        return *s_inst;
+    }
+
+    static bool AppendClippedChunkSpans(
+        UINT64 chunkBegin,
+        const SpanList& chunkSpans,
+        UINT64 queryStart,
+        UINT64 queryEnd,
+        SpanList& outSpans) noexcept
+    {
+        if (queryEnd <= queryStart) {
+            return true;
+        }
+        try {
+            for (const auto& s : chunkSpans) {
+                const UINT64 sLo = chunkBegin + s.sourceOffset;
+                const UINT64 sHi = sLo + s.bytes;
+                const UINT64 ovLo = (std::max)(sLo, queryStart);
+                const UINT64 ovHi = (std::min)(sHi, queryEnd);
+                if (ovLo < ovHi) {
+                    outSpans.push_back(XMemCompatPhysicalAliasSpan{
+                        ovLo - queryStart,
+                        s.aliasVa + (ovLo - sLo),
+                        ovHi - ovLo});
+                }
+            }
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    static bool ExtractChunkLocalSpans(
+        UINT64 chunkBegin,
+        UINT64 chunkEnd,
+        UINT64 queryStart,
+        std::span<const XMemCompatPhysicalAliasSpan> querySpans,
+        SpanList& outChunkSpans) noexcept
+    {
+        outChunkSpans.clear();
+        if (chunkEnd <= chunkBegin) {
+            return true;
+        }
+        try {
+            for (const auto& s : querySpans) {
+                const UINT64 sLo = queryStart + s.sourceOffset;
+                const UINT64 sHi = sLo + s.bytes;
+                const UINT64 ovLo = (std::max)(sLo, chunkBegin);
+                const UINT64 ovHi = (std::min)(sHi, chunkEnd);
+                if (ovLo < ovHi) {
+                    if (outChunkSpans.size() >= kMaxCachedSpansPerChunk) {
+                        outChunkSpans.clear();
+                        return false;
+                    }
+                    outChunkSpans.push_back(XMemCompatPhysicalAliasSpan{
+                        ovLo - chunkBegin,
+                        s.aliasVa + (ovLo - sLo),
+                        ovHi - ovLo});
+                }
+            }
+            return true;
+        } catch (...) {
+            outChunkSpans.clear();
+            return false;
+        }
+    }
+
+    static bool CollectAliasSectionEpochs(
+        const SpanList& chunkSpans,
+        const CmdXMemSectionEpochSet& srcSecEpochs,
+        CmdXMemSectionEpochSet& outEpochs) noexcept
+    {
+        outEpochs = srcSecEpochs;
+        if (outEpochs.Empty()) {
+            return false;
+        }
+        for (const auto& s : chunkSpans) {
+            CmdXMemSectionEpochSet aliasSet{};
+            if (!QueryCmdXMemSectionEpochSet(s.aliasVa, s.bytes, aliasSet) ||
+                !outEpochs.TryMergeFrom(aliasSet)) {
+                outEpochs = {};
+                return false;
+            }
+        }
+        return !outEpochs.Empty();
+    }
+
+    static bool ComputeSingleClampedChunk(
+        UINT64 titleStart, UINT64 bytes,
+        UINT64 bindingBase, UINT64 bindingWidth,
+        UINT64& outChunkBegin, UINT64& outChunkEnd) noexcept
+    {
+        if (bytes == 0ull || bytes > kChunkBytes || titleStart < bindingBase ||
+            bindingWidth == 0ull || bindingWidth > UINT64_MAX - bindingBase ||
+            bytes > UINT64_MAX - titleStart) {
+            return false;
+        }
+        const UINT64 titleEnd = titleStart + bytes;
+        const UINT64 bindEnd = bindingBase + bindingWidth;
+        if (titleEnd > bindEnd) {
+            return false;
+        }
+        const UINT64 alignedBegin = titleStart & ~(kChunkBytes - 1ull);
+        if (titleEnd - 1ull >= alignedBegin + kChunkBytes) {
+            return false;
+        }
+        outChunkBegin = (std::max)(alignedBegin, bindingBase);
+        outChunkEnd = (std::min)(alignedBegin + kChunkBytes, bindEnd);
+        return outChunkEnd > outChunkBegin && (outChunkEnd - outChunkBegin) <= kChunkBytes;
+    }
+
+    static bool ComputeChunkBounds(
+        UINT64 titleStart, UINT64 bytes,
+        UINT64 bindingBase, UINT64 bindingWidth,
+        UINT64& outFirstAligned, UINT64& outLastAligned,
+        UINT64& outBindEnd, size_t& outChunkCount) noexcept
+    {
+        if (bytes == 0ull || titleStart < bindingBase ||
+            bindingWidth == 0ull || bindingWidth > UINT64_MAX - bindingBase ||
+            bytes > UINT64_MAX - titleStart) {
+            return false;
+        }
+        const UINT64 titleEnd = titleStart + bytes;
+        const UINT64 bindEnd = bindingBase + bindingWidth;
+        if (titleEnd > bindEnd) {
+            return false;
+        }
+        const UINT64 firstAligned = titleStart & ~(kChunkBytes - 1ull);
+        const UINT64 lastAligned = (titleEnd - 1ull) & ~(kChunkBytes - 1ull);
+        const UINT64 spanChunks = ((lastAligned - firstAligned) / kChunkBytes) + 1ull;
+        if (spanChunks == 0ull || spanChunks > kMaxChunksPerQuery) {
+            return false;
+        }
+        outFirstAligned = firstAligned;
+        outLastAligned = lastAligned;
+        outBindEnd = bindEnd;
+        outChunkCount = static_cast<size_t>(spanChunks);
+        return true;
+    }
+
+    CheckResult LookupChunk(
+        UINT64 chunkBegin, UINT64 chunkEnd,
+        UINT64 bufMutEpoch, UINT64 curXmemMapGen,
+        const ID3D12Resource* excludeNative) const noexcept
+    {
+        CheckResult out{};
+        if (chunkEnd <= chunkBegin) {
+            return out;
+        }
+        const uint64_t h = HashKey(chunkBegin, chunkEnd);
+        auto& shard = shards_[static_cast<size_t>(h >> 58u) & (kShards - 1u)];
+        const size_t setIdx = static_cast<size_t>(h >> 52u) & (kSetsPerShard - 1u);
+        SrwSharedGuard lock(shard.lock);
+        for (const auto& e : shard.sets[setIdx]) {
+            if (e.status == kChunkEmpty || e.chunkBegin != chunkBegin || e.chunkEnd != chunkEnd) {
+                continue;
+            }
+            const bool xmemOk = e.hasSectionEpoch
+                ? e.sectionEpochs.AllUnchanged()
+                : (curXmemMapGen != 0ull && e.xmemMapGen == curXmemMapGen);
+            if (!xmemOk) {
+                continue;
+            }
+            out.usedSectionEpoch = e.hasSectionEpoch;
+            if (e.hasSectionEpoch) {
+                out.sectionEpochs = e.sectionEpochs;
+                out.sectionEpochsComplete = true;
+            }
+            if (e.status == kChunkHasAlias) {
+                out.hasKnownAlias = true;
+                if (e.hasCachedAliasSpans && e.aliasSpans) {
+                    out.allXmemCached = true;
+                    out.hasCachedAliases = true;
+                    out.aliasSpans = e.aliasSpans;
+                    if (excludeNative != nullptr &&
+                        e.noRegistryOverlap &&
+                        e.regBufMutEpoch == bufMutEpoch &&
+                        e.regExcludeNative == excludeNative) {
+                        out.registryUnaliased = true;
+                    }
+                }
+                return out;
+            }
+            out.allXmemCached = true;
+            out.xmemUnaliased = true;
+            if (excludeNative != nullptr &&
+                e.noRegistryOverlap &&
+                e.regBufMutEpoch == bufMutEpoch &&
+                e.regExcludeNative == excludeNative) {
+                out.registryUnaliased = true;
+            }
+            return out;
+        }
+        return out;
+    }
+
+    CheckResult LookupRange(
+        UINT64 firstAligned, UINT64 lastAligned,
+        UINT64 bindingBase, UINT64 bindEnd,
+        UINT64 bufMutEpoch, UINT64 curXmemMapGen,
+        const ID3D12Resource* excludeNative,
+        UINT64 queryStart = 0ull, UINT64 queryEnd = 0ull,
+        SpanList* outClippedSpans = nullptr) const noexcept
+    {
+        if (outClippedSpans) {
+            outClippedSpans->clear();
+        }
+        CheckResult agg{};
+        agg.allXmemCached = true;
+        agg.xmemUnaliased = true;
+        agg.registryUnaliased = (excludeNative != nullptr);
+        agg.usedSectionEpoch = true;
+        agg.sectionEpochsComplete = true;
+        for (UINT64 a = firstAligned; ; a += kChunkBytes) {
+            const UINT64 cBegin = (std::max)(a, bindingBase);
+            const UINT64 cEnd = (std::min)(a + kChunkBytes, bindEnd);
+            const auto hit = LookupChunk(cBegin, cEnd, bufMutEpoch, curXmemMapGen, excludeNative);
+            if (!hit.allXmemCached) {
+                if (outClippedSpans) {
+                    outClippedSpans->clear();
+                }
+                CheckResult miss{};
+                miss.hasKnownAlias = hit.hasKnownAlias;
+                return miss;
+            }
+            if (hit.hasCachedAliases) {
+                agg.xmemUnaliased = false;
+                agg.hasKnownAlias = true;
+                agg.hasCachedAliases = true;
+                if (outClippedSpans && hit.aliasSpans &&
+                    !AppendClippedChunkSpans(cBegin, *hit.aliasSpans, queryStart, queryEnd, *outClippedSpans)) {
+                    outClippedSpans->clear();
+                    CheckResult miss{};
+                    miss.hasKnownAlias = true;
+                    return miss;
+                }
+            }
+            if (!hit.registryUnaliased) {
+                agg.registryUnaliased = false;
+            }
+            if (!hit.usedSectionEpoch) {
+                agg.usedSectionEpoch = false;
+                agg.sectionEpochsComplete = false;
+                agg.sectionEpochs = {};
+            } else if (agg.sectionEpochsComplete && !agg.sectionEpochs.TryMergeFrom(hit.sectionEpochs)) {
+                agg.sectionEpochsComplete = false;
+                agg.sectionEpochs = {};
+            }
+            if (a == lastAligned) {
+                break;
+            }
+        }
+        return agg;
+    }
+
+    void StoreChunk(
+        UINT64 chunkBegin, UINT64 chunkEnd,
+        UINT64 curXmemMapGen,
+        const CmdXMemSectionEpochSet* secEpochs,
+        UINT64 regBufMutEpoch,
+        const ID3D12Resource* regExcludeNative,
+        bool noRegistryOverlap) noexcept
+    {
+        StoreChunkInternal(
+            chunkBegin, chunkEnd, kChunkUnaliased, curXmemMapGen, secEpochs,
+            regBufMutEpoch, regExcludeNative, noRegistryOverlap, {});
+    }
+
+    void StoreChunkHasAlias(
+        UINT64 chunkBegin, UINT64 chunkEnd,
+        UINT64 curXmemMapGen,
+        const CmdXMemSectionEpochSet* secEpochs) noexcept
+    {
+        StoreChunkInternal(
+            chunkBegin, chunkEnd, kChunkHasAlias, curXmemMapGen, secEpochs,
+            0ull, nullptr, false, {});
+    }
+
+    void StoreChunkWithAliases(
+        UINT64 chunkBegin, UINT64 chunkEnd,
+        UINT64 curXmemMapGen,
+        const CmdXMemSectionEpochSet* secEpochs,
+        UINT64 regBufMutEpoch,
+        const ID3D12Resource* regExcludeNative,
+        bool noRegistryOverlap,
+        SpanList&& chunkSpans) noexcept
+    {
+        if (chunkSpans.empty() || chunkSpans.size() > kMaxCachedSpansPerChunk) {
+            StoreChunkHasAlias(chunkBegin, chunkEnd, curXmemMapGen, secEpochs);
+            return;
+        }
+        SpanListPtr ptr;
+        try {
+            ptr = std::make_shared<const SpanList>(std::move(chunkSpans));
+        } catch (...) {
+            StoreChunkHasAlias(chunkBegin, chunkEnd, curXmemMapGen, secEpochs);
+            return;
+        }
+        StoreChunkInternal(
+            chunkBegin, chunkEnd, kChunkHasAlias, curXmemMapGen, secEpochs,
+            regBufMutEpoch, regExcludeNative, noRegistryOverlap, std::move(ptr));
+    }
+
+private:
+    void StoreChunkInternal(
+        UINT64 chunkBegin, UINT64 chunkEnd,
+        uint8_t status,
+        UINT64 curXmemMapGen,
+        const CmdXMemSectionEpochSet* secEpochs,
+        UINT64 regBufMutEpoch,
+        const ID3D12Resource* regExcludeNative,
+        bool noRegistryOverlap,
+        SpanListPtr aliasSpans) noexcept
+    {
+        if (chunkEnd <= chunkBegin || status == kChunkEmpty) {
+            return;
+        }
+        const bool hasSec = secEpochs && !secEpochs->Empty();
+        if (!hasSec && curXmemMapGen == 0ull) {
+            return;
+        }
+        const uint64_t h = HashKey(chunkBegin, chunkEnd);
+        auto& shard = shards_[static_cast<size_t>(h >> 58u) & (kShards - 1u)];
+        const size_t setIdx = static_cast<size_t>(h >> 52u) & (kSetsPerShard - 1u);
+        Entry entry{};
+        entry.chunkBegin = chunkBegin;
+        entry.chunkEnd = chunkEnd;
+        entry.xmemMapGen = curXmemMapGen;
+        if (hasSec) {
+            entry.sectionEpochs = *secEpochs;
+            entry.hasSectionEpoch = true;
+        }
+        entry.regBufMutEpoch = regBufMutEpoch;
+        entry.regExcludeNative = regExcludeNative;
+        const bool canCacheNoReg = (status == kChunkUnaliased) || (status == kChunkHasAlias && aliasSpans != nullptr);
+        entry.noRegistryOverlap = canCacheNoReg && (regExcludeNative != nullptr) && noRegistryOverlap;
+        entry.hasCachedAliasSpans = (status == kChunkHasAlias) && (aliasSpans != nullptr);
+        entry.aliasSpans = std::move(aliasSpans);
+        entry.status = status;
+
+        SrwExclusiveGuard lock(shard.lock);
+        auto& ways = shard.sets[setIdx];
+        for (size_t w = 0u; w < kWays; ++w) {
+            if (ways[w].status != kChunkEmpty && ways[w].chunkBegin == chunkBegin && ways[w].chunkEnd == chunkEnd) {
+                ways[w] = std::move(entry);
+                return;
+            }
+        }
+        const size_t victim = static_cast<size_t>(shard.nextWay[setIdx]++ & (kWays - 1u));
+        ways[victim] = std::move(entry);
+    }
+
+    struct Entry {
+        UINT64 chunkBegin = 0ull;
+        UINT64 chunkEnd = 0ull;
+        UINT64 xmemMapGen = 0ull;
+        CmdXMemSectionEpochSet sectionEpochs{};
+        UINT64 regBufMutEpoch = 0ull;
+        const ID3D12Resource* regExcludeNative = nullptr;
+        SpanListPtr aliasSpans{};
+        bool hasSectionEpoch = false;
+        bool noRegistryOverlap = false;
+        bool hasCachedAliasSpans = false;
+        uint8_t status = kChunkEmpty;
+    };
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable: 4324)
+#endif
+    struct alignas(64) Shard {
+        mutable SRWLOCK lock = SRWLOCK_INIT;
+        std::array<std::array<Entry, kWays>, kSetsPerShard> sets{};
+        std::array<uint8_t, kSetsPerShard> nextWay{};
+    };
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+    static uint64_t HashKey(UINT64 chunkBegin, UINT64 chunkEnd) noexcept
+    {
+        return ((chunkBegin >> 16u) * 11400714819323198485ull) ^
+               ((chunkEnd >> 16u) * 14029467366897019727ull);
+    }
+    mutable std::array<Shard, kShards> shards_{};
+};
+
+struct PlacedTexReadbackDiagCounters {
+    std::atomic<UINT64> calls{0ull};
+    std::atomic<UINT64> ok{0ull};
+    std::atomic<UINT64> rejNoProxy{0ull};
+    std::atomic<UINT64> rejPrelimHeap{0ull};
+    std::atomic<UINT64> rejUploadOrHeap{0ull};
+    std::atomic<UINT64> rejTooLarge{0ull};
+    std::atomic<UINT64> rejPrepare{0ull};
+};
+PlacedTexReadbackDiagCounters g_placedTexRbDiag{};
 
 bool TryRecordPlacedBufferReadback(
     ScarlettCommandList* list, CommandListCoreSideState* side,
@@ -355,14 +1369,17 @@ bool TryRecordPlacedBufferReadback(
         source.Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) {
         return false;
     }
+    g_placedTexRbDiag.calls.fetch_add(1ull, std::memory_order_relaxed);
     auto* const titleBuffer = pc_compat::ScarlettResource::TryFromResource(destination.pResource);
     if (!titleBuffer || !titleBuffer->ActiveCpuAddress()) {
+        g_placedTexRbDiag.rejNoProxy.fetch_add(1ull, std::memory_order_relaxed);
         return false;
     }
     if (!titleBuffer->IsDefaultHeap()) {
         D3D12_HEAP_PROPERTIES prelimDstHeap{};
         if (FAILED(titleBuffer->GetHeapProperties(&prelimDstHeap, nullptr)) ||
             prelimDstHeap.Type != D3D12_HEAP_TYPE_READBACK) {
+            g_placedTexRbDiag.rejPrelimHeap.fetch_add(1ull, std::memory_order_relaxed);
             return false;
         }
     }
@@ -396,6 +1413,7 @@ bool TryRecordPlacedBufferReadback(
         IsUploadHeapType(dstHeap.Type) ||
         (!titleBuffer->IsDefaultHeap() && dstHeap.Type != D3D12_HEAP_TYPE_READBACK) ||
         srcHeap.Type == D3D12_HEAP_TYPE_READBACK) {
+        g_placedTexRbDiag.rejUploadOrHeap.fetch_add(1ull, std::memory_order_relaxed);
         return false;
     }
     // Guard against over-allocating readback staging for large >= 1 MiB DEFAULT/WC buffers.
@@ -408,6 +1426,7 @@ bool TryRecordPlacedBufferReadback(
         if (estHeight > 0ull && fp.RowPitch > 0u &&
             (estHeight > kMaxDefaultPlacedTexReadbackBytes / static_cast<UINT64>(fp.RowPitch))) {
             pc_compat::NotePlacedBufferReadbackRejectedTooLarge();
+            g_placedTexRbDiag.rejTooLarge.fetch_add(1ull, std::memory_order_relaxed);
             return false;
         }
     }
@@ -417,6 +1436,7 @@ bool TryRecordPlacedBufferReadback(
         *srcDevice.Get(), *titleBuffer, *dstNative, *srcNative, destination.PlacedFootprint,
         dstX, dstY, dstZ, source.SubresourceIndex, sourceBox, readback);
     if (hr == S_FALSE) {
+        g_placedTexRbDiag.rejPrepare.fetch_add(1ull, std::memory_order_relaxed);
         return false;
     }
     if (FAILED(hr)) {
@@ -461,6 +1481,7 @@ bool TryRecordPlacedBufferReadback(
         return false;
     }
     if (!readback.CaptureMappingGeneration()) return false;
+    readback.notifyUmaDirtyOnPublish = true;
     try {
         side->placedBufferReadbacks.push_back(std::move(readback));
     } catch (const std::bad_alloc&) {
@@ -503,6 +1524,7 @@ bool TryRecordPlacedBufferReadback(
     }
     side->placedBufferReadbacks.back().destinationWriteEpoch = ownership.QueryWriteEpoch(dstNative);
     if (projected) list->NotifyIndirectClampBarrierOrWrite(dstNative);
+    g_placedTexRbDiag.ok.fetch_add(1ull, std::memory_order_relaxed);
     g_umaCopySyncTelemetry.texSubSrc.fetch_add(1ull, std::memory_order_relaxed);
     return true;
 }
@@ -577,8 +1599,8 @@ public:
     static constexpr UINT64 kMaxSlabBytes = 4ull * 1024ull * 1024ull;
     static constexpr UINT64 kSlabGranularityBytes = 64ull * 1024ull;
     static constexpr UINT64 kSliceAlignBytes = 256ull;
-    static constexpr size_t kMaxIdleSlabsToKeep = 12u;
-    static constexpr size_t kMaxTotalSlabs = 48u;
+    static constexpr size_t kMaxIdleSlabsToKeep = 16u;
+    static constexpr size_t kMaxTotalSlabs = 32u;
 
     static SmallReadbackStagingPool& Instance() noexcept
     {
@@ -1525,7 +2547,9 @@ bool TryCopyUmaBufferFromCpuSource(
         return false;
     }
     if (srcNativeMat &&
-        pc_compat::GpuWrittenResourceTracker::Instance().IsRangeWritten(srcNativeMat, sourceGpuOffset, bytes)) {
+        (pc_compat::GpuWrittenResourceTracker::Instance().IsRangeWritten(srcNativeMat, sourceGpuOffset, bytes) ||
+         HasListDeferredGpuWriteOverlap(
+             self, self->bindingIdentity, self->recordingGeneration, srcNativeMat, sourceGpuOffset, bytes))) {
         g_umaCopySyncTelemetry.bufRejGpuWr.fetch_add(1ull, std::memory_order_relaxed);
         return false;
     }
@@ -1688,7 +2712,9 @@ bool TryStageUmaPlacedTextureSource(
     // The projected caller already checked GPU ownership at each native row
     // involved in this copy. Read the CPU mirror at the original title offset.
     if (!checkedProjectedSpan && srcNativeMat &&
-        pc_compat::GpuWrittenResourceTracker::Instance().IsRangeWritten(srcNativeMat, srcOffset, copyBytes)) {
+        (pc_compat::GpuWrittenResourceTracker::Instance().IsRangeWritten(srcNativeMat, srcOffset, copyBytes) ||
+         HasListDeferredGpuWriteOverlap(
+             self, self->bindingIdentity, self->recordingGeneration, srcNativeMat, srcOffset, copyBytes))) {
         g_umaCopySyncTelemetry.texPlacedRejGpuWr.fetch_add(1ull, std::memory_order_relaxed);
         return false;
     }
@@ -2660,21 +3686,47 @@ __declspec(noinline) void RecordPostDispatchUavBarriers(
     desktop.ResourceBarrier(static_cast<UINT>(resources.size()), barriers);
 }
 
+struct PostDispatchUavBarrierProf {
+    std::atomic<UINT64> globalCalls{0ull};
+    std::atomic<UINT64> overflowGlobalCalls{0ull};
+    std::atomic<UINT64> targetedCalls{0ull};
+    std::atomic<UINT64> targetedBarriers{0ull};
+    std::atomic<UINT64> deferredCalls{0ull};
+    std::atomic<UINT64> immediateCalls{0ull};
+};
+PostDispatchUavBarrierProf g_postDispatchUavProf{};
+
 } // namespace
 
 void ScarlettCommandList::EnqueuePostDispatchUavBarriers(
     std::span<ID3D12Resource* const> resources, bool needsGlobal, bool defer) noexcept
 {
     ID3D12Resource* const global = nullptr;
-    if (needsGlobal || resources.size() > kMaxPostDispatchTargetedUavBarriers) {
+    const bool overflowGlobal = !needsGlobal && (resources.size() > kMaxPostDispatchTargetedUavBarriers);
+    if (needsGlobal || overflowGlobal) {
         // The existing global fallback covers the entire dispatch, including unknown UAVs.
         resources = std::span(&global, 1u);
     }
     if (resources.empty()) {
         return;
     }
+    const bool profEnabled = IsPhaseProfileEnabledFast();
+    if (profEnabled) {
+        if (needsGlobal) {
+            g_postDispatchUavProf.globalCalls.fetch_add(1ull, std::memory_order_relaxed);
+        } else if (overflowGlobal) {
+            g_postDispatchUavProf.overflowGlobalCalls.fetch_add(1ull, std::memory_order_relaxed);
+        } else {
+            g_postDispatchUavProf.targetedCalls.fetch_add(1ull, std::memory_order_relaxed);
+            g_postDispatchUavProf.targetedBarriers.fetch_add(
+                static_cast<UINT64>(resources.size()), std::memory_order_relaxed);
+        }
+    }
     // An exposed native list can be used without passing through the wrapper.
     if (auto* side = (defer && !externalNativeUnwrapActive) ? GetOrCreateSideState(this) : nullptr) {
+        if (profEnabled) {
+            g_postDispatchUavProf.deferredCalls.fetch_add(1ull, std::memory_order_relaxed);
+        }
         D3D12_RESOURCE_BARRIER barrier{};
         barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
         for (auto* resource : resources) {
@@ -2683,6 +3735,9 @@ void ScarlettCommandList::EnqueuePostDispatchUavBarriers(
             EnqueueNativeBarrier(this, *side, barrier, /*notifyIndirectClamp=*/false);
         }
         return;
+    }
+    if (profEnabled) {
+        g_postDispatchUavProf.immediateCalls.fetch_add(1ull, std::memory_order_relaxed);
     }
     FlushPendingBarriersIfAny(this);
     RecordPostDispatchUavBarriers(*desktop.Get(), resources);
@@ -2816,6 +3871,7 @@ struct SelectiveUavProfCounters {
     StripedAtomicU64<16u> boundedProbeTicks{}, boundedProbeCalls{};
     StripedAtomicU64<16u> boundedAliasTicks{}, boundedAliasCalls{};
     StripedAtomicU64<16u> boundedValidateTicks{}, boundedValidateCalls{};
+    StripedAtomicU64<16u> boundedValResolveTicks{}, boundedValAccTicks{}, boundedValCapTplTicks{}, boundedValCapMissTicks{};
     StripedAtomicU64<16u> boundedStageRecordTicks{}, boundedStageRecordCalls{};
     std::atomic<UINT64> aliasPlanTicks{0ull};
     std::atomic<UINT64> aliasPlanQueryTicks{0ull};
@@ -2839,9 +3895,36 @@ struct SelectiveUavProfCounters {
     std::atomic<UINT64> aliasCopyGroups{0ull};
     std::atomic<UINT64> aliasPlanRetries{0ull};
     std::atomic<UINT64> aliasPlanSnapshots{0ull};
+    std::atomic<UINT64> aliasQueryMcTicks{0ull};
+    std::atomic<UINT64> aliasQueryMcCalls{0ull};
+    std::atomic<UINT64> aliasQueryScTicks{0ull};
+    std::atomic<UINT64> aliasQueryScCalls{0ull};
+    std::atomic<UINT64> aliasQueryPrTicks{0ull};
+    std::atomic<UINT64> aliasQueryPrCalls{0ull};
+    std::atomic<UINT64> aliasQuerySnTicks{0ull};
+    std::atomic<UINT64> aliasQuerySnCalls{0ull};
+    std::atomic<UINT64> aliasNoChunkRange{0ull};
+    std::atomic<UINT64> aliasNoSecEpoch{0ull};
+    std::atomic<UINT64> aliasOverflowSpans{0ull};
+    std::atomic<UINT64> aliasMaxQueryBytes{0ull};
+    std::atomic<UINT64> aliasTargetsFound{0ull};
+    std::atomic<UINT64> aliasRejSrcHeap{0ull};
+    std::atomic<UINT64> aliasRejNonBuf{0ull};
+    std::atomic<UINT64> aliasRejSameStor{0ull};
+    std::atomic<UINT64> aliasRejNonTrans{0ull};
 };
 
 SelectiveUavProfCounters g_selectiveUavProf{};
+
+inline void RecordAliasMaxQueryBytes(UINT64 queryBytes) noexcept
+{
+    if (!IsPhaseProfileEnabledFast()) return;
+    UINT64 prev = g_selectiveUavProf.aliasMaxQueryBytes.load(std::memory_order_relaxed);
+    while (queryBytes > prev &&
+           !g_selectiveUavProf.aliasMaxQueryBytes.compare_exchange_weak(
+               prev, queryBytes, std::memory_order_relaxed, std::memory_order_relaxed)) {
+    }
+}
 
 inline UINT64 QueryUavProfQpc() noexcept
 {
@@ -3426,27 +4509,295 @@ void MergeEquivalentBufferAliasTargets(std::vector<BufferAliasTarget>& targets) 
 HRESULT CollectBufferAliasTargets(
     const pc_compat::ScarlettResourceAddressRegistry& registry,
     UINT64 titleStart, AliasWriteWindow window, const ID3D12Resource* excludeNative,
+    UINT64 bindingBase, UINT64 bindingWidth,
     UINT64 expectedRegistryEpoch, UINT64 expectedXmemMapGen, BufferAliasScratch& aliasScratch,
-    std::vector<BufferAliasTarget>& targets) noexcept
+    std::vector<BufferAliasTarget>& targets,
+    bool* outUsedGlobalXmemMapGen = nullptr,
+    CmdXMemSectionEpochSet* outSectionEpochs = nullptr) noexcept
 {
+    if (outUsedGlobalXmemMapGen) *outUsedGlobalXmemMapGen = false;
+    if (outSectionEpochs) *outSectionEpochs = {};
+    const bool profEnabled = IsPhaseProfileEnabledFast();
+    const UINT64 queryBytes = window.end - window.begin;
+    UINT64 firstAligned = 0ull;
+    UINT64 lastAligned = 0ull;
+    UINT64 bindEnd = 0ull;
+    size_t chunkCount = 0u;
+    const bool hasChunkRange = XMemNoPhysicalAliasChunkCache::ComputeChunkBounds(
+        titleStart, queryBytes, bindingBase, bindingWidth,
+        firstAligned, lastAligned, bindEnd, chunkCount);
+    if (!hasChunkRange && profEnabled) {
+        g_selectiveUavProf.aliasNoChunkRange.fetch_add(1ull, std::memory_order_relaxed);
+    }
+    auto& chunkCache = XMemNoPhysicalAliasChunkCache::Instance();
+
+    const UINT64 titleEnd = titleStart + queryBytes;
+    const auto computeNoRegOverlap = [&](
+        UINT64 cBegin, UINT64 cEnd,
+        const XMemNoPhysicalAliasChunkCache::SpanList& chunkSpans) noexcept -> bool {
+        if (excludeNative == nullptr ||
+            registry.HasOverlappingBufferAlias(cBegin, cEnd - cBegin, excludeNative)) {
+            return false;
+        }
+        for (const auto& s : chunkSpans) {
+            const UINT64 aliasEnd = (s.bytes <= UINT64_MAX - s.aliasVa) ? (s.aliasVa + s.bytes) : UINT64_MAX;
+            if ((s.aliasVa < bindEnd && aliasEnd > bindingBase) ||
+                registry.HasOverlappingBufferAlias(s.aliasVa, s.bytes, nullptr)) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    XMemNoPhysicalAliasChunkCache::CheckResult rangeHit{};
+    XMemNoPhysicalAliasChunkCache::SpanList cachedRangeSpans;
+    if (hasChunkRange && (expectedRegistryEpoch & 1ull) == 0ull &&
+        registry.BufferMutationEpoch() == expectedRegistryEpoch) {
+        rangeHit = chunkCache.LookupRange(
+            firstAligned, lastAligned, bindingBase, bindEnd,
+            expectedRegistryEpoch, expectedXmemMapGen, excludeNative,
+            titleStart, titleEnd, &cachedRangeSpans);
+        if (rangeHit.allXmemCached) {
+            if (!rangeHit.usedSectionEpoch && outUsedGlobalXmemMapGen) {
+                *outUsedGlobalXmemMapGen = true;
+            }
+            if (outSectionEpochs && rangeHit.usedSectionEpoch && rangeHit.sectionEpochsComplete) {
+                *outSectionEpochs = rangeHit.sectionEpochs;
+            }
+            if (rangeHit.registryUnaliased) {
+                if (registry.BufferMutationEpoch() != expectedRegistryEpoch ||
+                    (!rangeHit.usedSectionEpoch && TryGetStableAliasMappingGeneration() != expectedXmemMapGen)) {
+                    return HRESULT_FROM_WIN32(ERROR_RETRY);
+                }
+                return S_OK;
+            }
+            const HRESULT resolveHr = ResolveBufferAliasTargets(
+                registry, nullptr, titleStart, window, excludeNative, cachedRangeSpans, targets);
+            if (SUCCEEDED(resolveHr) &&
+                (registry.BufferMutationEpoch() != expectedRegistryEpoch ||
+                 (!rangeHit.usedSectionEpoch && TryGetStableAliasMappingGeneration() != expectedXmemMapGen))) {
+                targets.clear();
+                return HRESULT_FROM_WIN32(ERROR_RETRY);
+            }
+            if (SUCCEEDED(resolveHr) && excludeNative != nullptr && targets.empty() &&
+                chunkCount == 1u && rangeHit.xmemUnaliased &&
+                registry.BufferMutationEpoch() == expectedRegistryEpoch) {
+                const UINT64 cBegin = (std::max)(firstAligned, bindingBase);
+                const UINT64 cEnd = (std::min)(firstAligned + XMemNoPhysicalAliasChunkCache::kChunkBytes, bindEnd);
+                if (!registry.HasOverlappingBufferAlias(cBegin, cEnd - cBegin, excludeNative) &&
+                    registry.BufferMutationEpoch() == expectedRegistryEpoch) {
+                    CmdXMemSectionEpochSet secSet = rangeHit.usedSectionEpoch ? rangeHit.sectionEpochs : CmdXMemSectionEpochSet{};
+                    const bool hasSec = !secSet.Empty() ||
+                        QueryCmdXMemSectionEpochSet(cBegin, cEnd - cBegin, secSet);
+                    if (hasSec || expectedXmemMapGen != 0ull) {
+                        chunkCache.StoreChunk(
+                            cBegin, cEnd, expectedXmemMapGen,
+                            hasSec ? &secSet : nullptr, expectedRegistryEpoch, excludeNative, true);
+                    }
+                    if (outSectionEpochs && hasSec) {
+                        *outSectionEpochs = secSet;
+                    }
+                }
+            }
+            return resolveHr;
+        }
+    }
+
+    if (expectedXmemMapGen == 0ull) {
+        const auto stableGen = TryGetStableAliasMappingGeneration();
+        if (!stableGen) return HRESULT_FROM_WIN32(ERROR_RETRY);
+        expectedXmemMapGen = *stableGen;
+    }
+    if (outUsedGlobalXmemMapGen) *outUsedGlobalXmemMapGen = true;
+
     const auto snapshotMatches = [&]() noexcept {
         return (expectedRegistryEpoch & 1ull) == 0ull &&
                registry.BufferMutationEpoch() == expectedRegistryEpoch &&
                TryGetStableAliasMappingGeneration() == expectedXmemMapGen;
     };
     if (!snapshotMatches()) return HRESULT_FROM_WIN32(ERROR_RETRY);
+
+    const auto storeChunkSpans = [&](
+        UINT64 cBegin, UINT64 cEnd, UINT64 qStart,
+        std::span<const XMemCompatPhysicalAliasSpan> qSpans,
+        const CmdXMemSectionEpochSet* preQueriedSecSet = nullptr,
+        CmdXMemSectionEpochSet* outStoredSecSet = nullptr) noexcept {
+        if (outStoredSecSet) *outStoredSecSet = {};
+        XMemNoPhysicalAliasChunkCache::SpanList localSpans;
+        const bool extracted = XMemNoPhysicalAliasChunkCache::ExtractChunkLocalSpans(
+            cBegin, cEnd, qStart, qSpans, localSpans);
+        CmdXMemSectionEpochSet secSet{};
+        const bool hasSec = (preQueriedSecSet && !preQueriedSecSet->Empty())
+            ? ((secSet = *preQueriedSecSet), true)
+            : QueryCmdXMemSectionEpochSet(cBegin, cEnd - cBegin, secSet);
+        if (!extracted) {
+            if (profEnabled) {
+                g_selectiveUavProf.aliasOverflowSpans.fetch_add(1ull, std::memory_order_relaxed);
+            }
+            if (snapshotMatches()) {
+                chunkCache.StoreChunkHasAlias(
+                    cBegin, cEnd, expectedXmemMapGen, hasSec ? &secSet : nullptr);
+            }
+            return;
+        }
+        if (localSpans.empty()) {
+            if (!hasSec && profEnabled) {
+                g_selectiveUavProf.aliasNoSecEpoch.fetch_add(1ull, std::memory_order_relaxed);
+            }
+            const bool noRegOv = (excludeNative != nullptr) &&
+                !registry.HasOverlappingBufferAlias(cBegin, cEnd - cBegin, excludeNative);
+            if (snapshotMatches()) {
+                chunkCache.StoreChunk(
+                    cBegin, cEnd, expectedXmemMapGen,
+                    hasSec ? &secSet : nullptr, expectedRegistryEpoch, excludeNative, noRegOv);
+                if (outStoredSecSet && hasSec) {
+                    *outStoredSecSet = secSet;
+                }
+            }
+            return;
+        }
+        CmdXMemSectionEpochSet combinedSecSet{};
+        const bool secValidForAllAliases = hasSec &&
+            XMemNoPhysicalAliasChunkCache::CollectAliasSectionEpochs(localSpans, secSet, combinedSecSet);
+        if (!secValidForAllAliases && profEnabled) {
+            g_selectiveUavProf.aliasNoSecEpoch.fetch_add(1ull, std::memory_order_relaxed);
+        }
+        const bool noRegOv = computeNoRegOverlap(cBegin, cEnd, localSpans);
+        if (snapshotMatches()) {
+            chunkCache.StoreChunkWithAliases(
+                cBegin, cEnd, expectedXmemMapGen,
+                secValidForAllAliases ? &combinedSecSet : nullptr,
+                expectedRegistryEpoch, excludeNative, noRegOv, std::move(localSpans));
+            if (outStoredSecSet && secValidForAllAliases) {
+                *outStoredSecSet = combinedSecSet;
+            }
+        }
+    };
+
+    // Multi-chunk fast path: skip every 4 MiB chunk already cached (unaliased OR positive
+    // alias spans) in XMemNoPhysicalAliasChunkCache and capture ONLY uncached chunk runs.
+    if (hasChunkRange && chunkCount > 1u) {
+        std::vector<XMemCompatPhysicalAliasSpan> combinedSpans;
+        bool anyCaptureRan = false;
+        UINT64 runBegin = 0ull;
+        UINT64 runEnd = 0ull;
+        const auto flushRun = [&]() noexcept -> HRESULT {
+            if (runEnd <= runBegin) return S_OK;
+            const UINT64 subBegin = (std::max)(runBegin, titleStart);
+            const UINT64 subEnd = (std::min)(runEnd, titleEnd);
+            const UINT64 savedRunBegin = runBegin;
+            const UINT64 savedRunEnd = runEnd;
+            runBegin = runEnd = 0ull;
+            if (subEnd <= subBegin) return S_OK;
+            anyCaptureRan = true;
+            RecordAliasMaxQueryBytes(subEnd - subBegin);
+            {
+                const AliasPropagationTimer timer(g_selectiveUavProf.aliasPlanQueryTicks);
+                const AliasPropagationTimer subTimer(g_selectiveUavProf.aliasQueryMcTicks);
+                if (profEnabled) {
+                    g_selectiveUavProf.aliasQueryMcCalls.fetch_add(1ull, std::memory_order_relaxed);
+                }
+                const HRESULT captureHr = aliasScratch.Capture(
+                    subBegin, subEnd - subBegin, expectedXmemMapGen);
+                if (FAILED(captureHr)) return captureHr;
+            }
+            if (!snapshotMatches()) return HRESULT_FROM_WIN32(ERROR_RETRY);
+            const auto subSpans = aliasScratch.ObservedSpans();
+            const UINT64 relOffset = subBegin - titleStart;
+            const size_t baseCombinedIdx = combinedSpans.size();
+            try {
+                for (const auto& s : subSpans) {
+                    XMemCompatPhysicalAliasSpan adj = s;
+                    adj.sourceOffset += relOffset;
+                    combinedSpans.push_back(adj);
+                }
+            } catch (const std::bad_alloc&) {
+                return E_OUTOFMEMORY;
+            }
+            const auto runSpans = std::span{combinedSpans}.subspan(baseCombinedIdx);
+            for (UINT64 a = savedRunBegin & ~(XMemNoPhysicalAliasChunkCache::kChunkBytes - 1ull);
+                 a < savedRunEnd; a += XMemNoPhysicalAliasChunkCache::kChunkBytes) {
+                const UINT64 cBegin = (std::max)(a, bindingBase);
+                const UINT64 cEnd = (std::min)(a + XMemNoPhysicalAliasChunkCache::kChunkBytes, bindEnd);
+                if (cBegin < subBegin || cEnd > subEnd) continue;
+                storeChunkSpans(cBegin, cEnd, titleStart, runSpans);
+            }
+            return S_OK;
+        };
+        for (UINT64 a = firstAligned; ; a += XMemNoPhysicalAliasChunkCache::kChunkBytes) {
+            const UINT64 cBegin = (std::max)(a, bindingBase);
+            const UINT64 cEnd = (std::min)(a + XMemNoPhysicalAliasChunkCache::kChunkBytes, bindEnd);
+            const auto cHit = chunkCache.LookupChunk(
+                cBegin, cEnd, expectedRegistryEpoch, expectedXmemMapGen, excludeNative);
+            if (cHit.allXmemCached) {
+                const HRESULT hr = flushRun();
+                if (FAILED(hr)) return hr;
+                if (cHit.hasCachedAliases && cHit.aliasSpans &&
+                    !XMemNoPhysicalAliasChunkCache::AppendClippedChunkSpans(
+                        cBegin, *cHit.aliasSpans, titleStart, titleEnd, combinedSpans)) {
+                    return E_OUTOFMEMORY;
+                }
+            } else {
+                if (runEnd == 0ull) runBegin = cBegin;
+                runEnd = cEnd;
+            }
+            if (a == lastAligned) break;
+        }
+        const HRESULT flushHr = flushRun();
+        if (FAILED(flushHr)) return flushHr;
+        (void)anyCaptureRan;
+        const HRESULT resolveHr = ResolveBufferAliasTargets(
+            registry, nullptr, titleStart, window, excludeNative, combinedSpans, targets);
+        if (SUCCEEDED(resolveHr) && !snapshotMatches()) {
+            targets.clear();
+            return HRESULT_FROM_WIN32(ERROR_RETRY);
+        }
+        return resolveHr;
+    }
+
+    RecordAliasMaxQueryBytes(queryBytes);
     {
         const AliasPropagationTimer timer(g_selectiveUavProf.aliasPlanQueryTicks);
+        const AliasPropagationTimer subTimer(g_selectiveUavProf.aliasQueryScTicks);
+        if (profEnabled) {
+            g_selectiveUavProf.aliasQueryScCalls.fetch_add(1ull, std::memory_order_relaxed);
+        }
         const HRESULT captureHr = aliasScratch.Capture(
-            titleStart, window.end - window.begin, expectedXmemMapGen);
+            titleStart, queryBytes, expectedXmemMapGen);
         if (FAILED(captureHr)) return captureHr;
     }
 
+    const auto observedSpans = aliasScratch.ObservedSpans();
     const HRESULT resolveHr = ResolveBufferAliasTargets(registry, nullptr, titleStart, window,
-        excludeNative, aliasScratch.ObservedSpans(), targets);
+        excludeNative, observedSpans, targets);
     if (SUCCEEDED(resolveHr) && !snapshotMatches()) {
         targets.clear();
         return HRESULT_FROM_WIN32(ERROR_RETRY);
+    }
+    if (SUCCEEDED(resolveHr) && hasChunkRange && chunkCount == 1u) {
+        const UINT64 cBegin = (std::max)(firstAligned, bindingBase);
+        const UINT64 cEnd = (std::min)(firstAligned + XMemNoPhysicalAliasChunkCache::kChunkBytes, bindEnd);
+        if (cBegin >= titleStart && cEnd <= titleEnd) {
+            storeChunkSpans(cBegin, cEnd, titleStart, observedSpans, nullptr, outSectionEpochs);
+        } else if (observedSpans.empty() && !rangeHit.hasKnownAlias) {
+            // Only probe the enclosing 4 MiB chunk when it is directly section-epoch
+            // certifiable so we never waste milliseconds probing uncertifiable
+            // logical-pool/sparse chunks that would evict on the next xmemMapGen bump.
+            CmdXMemSectionEpochSet probeSecSet{};
+            if (QueryCmdXMemSectionEpochSet(cBegin, cEnd - cBegin, probeSecSet)) {
+                RecordAliasMaxQueryBytes(cEnd - cBegin);
+                const AliasPropagationTimer timer(g_selectiveUavProf.aliasPlanQueryTicks);
+                const AliasPropagationTimer subTimer(g_selectiveUavProf.aliasQueryPrTicks);
+                if (profEnabled) {
+                    g_selectiveUavProf.aliasQueryPrCalls.fetch_add(1ull, std::memory_order_relaxed);
+                }
+                if (SUCCEEDED(aliasScratch.Capture(cBegin, cEnd - cBegin, expectedXmemMapGen)) &&
+                    snapshotMatches()) {
+                    storeChunkSpans(cBegin, cEnd, cBegin, aliasScratch.ObservedSpans(),
+                                    &probeSecSet, outSectionEpochs);
+                }
+            }
+        }
     }
     return resolveHr;
 }
@@ -3466,6 +4817,43 @@ std::optional<bool> HasOverlappingBufferAliasPeek(
     if (registry.HasOverlappingBufferAlias(titleBase, width, selfNative)) {
         return true;
     }
+    UINT64 chunkBegin = 0ull;
+    UINT64 chunkEnd = 0ull;
+    if (XMemNoPhysicalAliasChunkCache::ComputeSingleClampedChunk(
+            titleBase, width, titleBase, width, chunkBegin, chunkEnd)) {
+        const auto hit = XMemNoPhysicalAliasChunkCache::Instance().LookupChunk(
+            chunkBegin, chunkEnd, registryEpoch, curXmemMapGen, selfNative);
+        if (hit.allXmemCached) {
+            if (hit.xmemUnaliased || hit.registryUnaliased) {
+                if (registry.BufferMutationEpoch() != registryEpoch ||
+                    (!hit.usedSectionEpoch && TryGetStableAliasMappingGeneration() != curXmemMapGen)) {
+                    return std::nullopt;
+                }
+                return false;
+            }
+            if (hit.hasCachedAliases && hit.aliasSpans) {
+                const UINT64 qEnd = titleBase + width;
+                bool found = false;
+                for (const auto& s : *hit.aliasSpans) {
+                    const UINT64 sLo = chunkBegin + s.sourceOffset;
+                    const UINT64 sHi = sLo + s.bytes;
+                    const UINT64 ovLo = (std::max)(sLo, titleBase);
+                    const UINT64 ovHi = (std::min)(sHi, qEnd);
+                    if (ovLo < ovHi &&
+                        registry.HasOverlappingBufferAlias(
+                            s.aliasVa + (ovLo - sLo), ovHi - ovLo, selfNative)) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (registry.BufferMutationEpoch() != registryEpoch ||
+                    (!hit.usedSectionEpoch && TryGetStableAliasMappingGeneration() != curXmemMapGen)) {
+                    return std::nullopt;
+                }
+                return found;
+            }
+        }
+    }
     if (TryGetStableAliasMappingGeneration() != curXmemMapGen ||
         FAILED(aliasScratch.Capture(titleBase, width, curXmemMapGen))) {
         return std::nullopt;
@@ -3477,6 +4865,13 @@ std::optional<bool> HasOverlappingBufferAliasPeek(
     if (registry.BufferMutationEpoch() != registryEpoch ||
         TryGetStableAliasMappingGeneration() != curXmemMapGen) {
         return std::nullopt;
+    }
+    if (spans.empty() && chunkEnd > chunkBegin) {
+        CmdXMemSectionEpochSet secSet{};
+        const bool hasSec = QueryCmdXMemSectionEpochSet(chunkBegin, chunkEnd - chunkBegin, secSet);
+        XMemNoPhysicalAliasChunkCache::Instance().StoreChunk(
+            chunkBegin, chunkEnd, curXmemMapGen,
+            hasSec ? &secSet : nullptr, registryEpoch, selfNative, !found);
     }
     return found;
 }
@@ -3555,6 +4950,339 @@ struct SelectiveUavListSeenCache {
     }
 };
 
+// Per-list POD seen filter (zero COM refs, 512x2 = 1024 entries) for PrepareBoundedComputeUavReadbacks.
+// Eliminates repeated TryPeekByNativeMetadata, XMem probes, and validation on repeated bounded dispatches.
+struct BoundedReadbackListSeenCache {
+    static constexpr size_t kSets = 512u;
+    static constexpr size_t kWays = 2u;
+    struct Entry {
+        const ScarlettCommandList* list = nullptr;
+        const ID3D12Resource* native = nullptr;
+        UINT64 begin = 0ull;
+        UINT64 end = 0ull;
+        UINT64 recordingGen = 0ull;
+        UINT64 prefixCount = 0ull;
+        UINT64 bufMutEpoch = 0ull;
+        UINT64 sideDestroyEpoch = 0ull;
+        UINT64 xmemMapGen = 0ull;
+        size_t minRbCount = 0u;
+        CmdXMemSectionEpochToken sectionEpoch{};
+        bool hasSectionEpoch = false;
+        bool checkBufMutEpoch = false;
+        bool checkXmemMapGen = false;
+        bool checkRbCount = false;
+    };
+    std::array<std::array<Entry, kWays>, kSets> sets{};
+    std::array<uint8_t, kSets> nextWay{};
+
+    static size_t SetIndex(
+        const ScarlettCommandList* list, const ID3D12Resource* native, UINT64 begin, UINT64 end) noexcept
+    {
+        const uint64_t h =
+            (reinterpret_cast<uintptr_t>(list) * 11400714819323198485ull) ^
+            (reinterpret_cast<uintptr_t>(native) * 14029467366897019727ull) ^
+            (begin * 0x9E3779B97F4A7C15ull) ^
+            (end * 0xBF58476D1CE4E5B9ull);
+        return static_cast<size_t>(h >> 55u) & (kSets - 1u);
+    }
+
+    bool Contains(
+        const ScarlettCommandList* list, const ID3D12Resource* native,
+        UINT64 begin, UINT64 end,
+        UINT64 recordingGen, UINT64 prefixCount,
+        UINT64 bufMutEpoch, UINT64 sideDestroyEpoch, UINT64 curXmemMapGen,
+        size_t curRbCount) const noexcept
+    {
+        const auto& ways = sets[SetIndex(list, native, begin, end)];
+        for (size_t w = 0u; w < kWays; ++w) {
+            const Entry& e = ways[w];
+            if (e.list == list && e.native == native &&
+                e.begin == begin && e.end == end &&
+                e.recordingGen == recordingGen && e.prefixCount == prefixCount &&
+                e.sideDestroyEpoch == sideDestroyEpoch &&
+                (!e.checkRbCount || curRbCount >= e.minRbCount) &&
+                (!e.checkBufMutEpoch || e.bufMutEpoch == bufMutEpoch) &&
+                (!e.checkXmemMapGen ||
+                 (e.hasSectionEpoch ? IsCmdXMemSectionUnchanged(e.sectionEpoch) : e.xmemMapGen == curXmemMapGen))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void Insert(const Entry& entry) noexcept
+    {
+        const size_t setIdx = SetIndex(entry.list, entry.native, entry.begin, entry.end);
+        auto& ways = sets[setIdx];
+        for (size_t w = 0u; w < kWays; ++w) {
+            auto& cur = ways[w];
+            if (cur.list == entry.list && cur.native == entry.native &&
+                cur.begin == entry.begin && cur.end == entry.end &&
+                cur.recordingGen == entry.recordingGen && cur.prefixCount == entry.prefixCount &&
+                cur.sideDestroyEpoch == entry.sideDestroyEpoch) {
+                cur = entry;
+                return;
+            }
+        }
+        const size_t victim = static_cast<size_t>(nextWay[setIdx]++ & 1u);
+        ways[victim] = entry;
+    }
+};
+
+// Cross-thread 64-shard metadata & eligibility cache for PrepareBoundedComputeUavReadbacks (zero COM refs).
+// Avoids repeated ProbeFastXMemRegionForReadback, HasOverlappingBufferAliasPeek, and GetHeapProperties calls
+// across worker threads and command lists.
+class SharedBoundedReadbackMetaCache final {
+public:
+    static constexpr size_t kShards = 64u;
+    static constexpr size_t kSetsPerShard = 128u;
+    static constexpr size_t kWays = 4u;
+
+    static constexpr uint8_t kStatusNone = 0u;
+    static constexpr uint8_t kSkipNotGpuWritable = 1u;
+    static constexpr uint8_t kSkipUnaliasedGpuOpt = 2u;
+    static constexpr uint8_t kSkipInvalidHeap = 3u;
+    static constexpr uint8_t kNeedsReadback = 4u;
+
+    struct LookupResult {
+        uint8_t status = kStatusNone;
+        bool confirmedCommittedWritable = false;
+        bool gpuOptSkip = false;
+        bool hasSectionEpoch = false;
+        CmdXMemSectionEpochToken sectionEpoch{};
+        bool hasTemplate = false;
+        bool isAllPrivateMem = false;
+        const void* templateBacking = nullptr;
+        UINT64 templateOffset = 0ull;
+        UINT64 templateBytes = 0ull;
+        UINT64 templateMappingGen = 0ull;
+        pc_compat::PlacedBufferReadback templateRb{};
+    };
+
+    static SharedBoundedReadbackMetaCache& Instance() noexcept
+    {
+        static auto* s_instance = new SharedBoundedReadbackMetaCache();
+        return *s_instance;
+    }
+
+    LookupResult Lookup(
+        const ID3D12Resource* native,
+        UINT64 token,
+        UINT64 titleStart,
+        UINT64 bytes,
+        UINT64 bufMutEpoch,
+        UINT64 curXmemMapGen) const noexcept
+    {
+        LookupResult out{};
+        if (!native || token == 0ull || bytes == 0ull) {
+            return out;
+        }
+        const uint64_t h = HashKey(native, token, titleStart, bytes);
+        auto& shard = shards_[static_cast<size_t>(h >> 58u) & (kShards - 1u)];
+        const size_t setIdx = static_cast<size_t>(h >> 53u) & (kSetsPerShard - 1u);
+
+        SrwSharedGuard lock(shard.lock);
+        const auto& ways = shard.sets[setIdx];
+        for (size_t w = 0u; w < kWays; ++w) {
+            const Entry& e = ways[w];
+            if (e.status == kStatusNone ||
+                e.native != native || e.token != token ||
+                e.titleStart != titleStart || e.bytes != bytes) {
+                continue;
+            }
+            if (e.status == kSkipInvalidHeap) {
+                if (e.bufMutEpoch == bufMutEpoch) {
+                    out.status = e.status;
+                    return out;
+                }
+                continue;
+            }
+            if (e.status != kSkipNotGpuWritable && e.status != kNeedsReadback &&
+                e.bufMutEpoch != bufMutEpoch) {
+                continue;
+            }
+            const bool sectionOrMapValid = e.hasSectionEpoch
+                ? IsCmdXMemSectionUnchanged(e.sectionEpoch)
+                : (e.xmemMapGen == curXmemMapGen ||
+                   (e.status == kNeedsReadback && e.hasTemplate && e.isAllPrivateMem));
+            if (!sectionOrMapValid) {
+                continue;
+            }
+            out.status = e.status;
+            out.confirmedCommittedWritable = e.confirmedCommittedWritable;
+            out.gpuOptSkip = e.gpuOptSkip;
+            out.hasSectionEpoch = e.hasSectionEpoch;
+            out.sectionEpoch = e.sectionEpoch;
+            if (e.status == kNeedsReadback && e.hasTemplate &&
+                (e.templateMappingGen == curXmemMapGen || e.hasSectionEpoch || e.isAllPrivateMem)) {
+                out.hasTemplate = true;
+                out.isAllPrivateMem = e.isAllPrivateMem;
+                out.templateBacking = e.templateBacking;
+                out.templateOffset = e.templateOffset;
+                out.templateBytes = e.templateBytes;
+                out.templateMappingGen = e.templateMappingGen;
+                out.templateRb = e.templateRb;
+            }
+            return out;
+        }
+        return out;
+    }
+
+    void Store(
+        const ID3D12Resource* native,
+        UINT64 token,
+        UINT64 titleStart,
+        UINT64 bytes,
+        UINT64 bufMutEpoch,
+        UINT64 curXmemMapGen,
+        const CmdXMemSectionEpochToken* sectionEpoch,
+        uint8_t status,
+        bool confirmedCommittedWritable,
+        bool gpuOptSkip) noexcept
+    {
+        if (!native || token == 0ull || bytes == 0ull || status == kStatusNone) {
+            return;
+        }
+        const uint64_t h = HashKey(native, token, titleStart, bytes);
+        auto& shard = shards_[static_cast<size_t>(h >> 58u) & (kShards - 1u)];
+        const size_t setIdx = static_cast<size_t>(h >> 53u) & (kSetsPerShard - 1u);
+
+        Entry entry{};
+        entry.native = native;
+        entry.token = token;
+        entry.titleStart = titleStart;
+        entry.bytes = bytes;
+        entry.bufMutEpoch = bufMutEpoch;
+        entry.xmemMapGen = curXmemMapGen;
+        if (sectionEpoch && sectionEpoch->sectionSlotId != 0u && sectionEpoch->chunkCount != 0u) {
+            entry.sectionEpoch = *sectionEpoch;
+            entry.hasSectionEpoch = true;
+        }
+        entry.status = status;
+        entry.confirmedCommittedWritable = confirmedCommittedWritable;
+        entry.gpuOptSkip = gpuOptSkip;
+
+        SrwExclusiveGuard lock(shard.lock);
+        auto& ways = shard.sets[setIdx];
+        for (size_t w = 0u; w < kWays; ++w) {
+            if (ways[w].native == native && ways[w].token == token &&
+                ways[w].titleStart == titleStart && ways[w].bytes == bytes) {
+                ways[w] = std::move(entry);
+                return;
+            }
+        }
+        const size_t victim = static_cast<size_t>(shard.nextWay[setIdx]++ & (kWays - 1u));
+        ways[victim] = std::move(entry);
+    }
+
+    void StoreTemplate(
+        const ID3D12Resource* native,
+        UINT64 token,
+        UINT64 titleStart,
+        UINT64 bytes,
+        UINT64 bufMutEpoch,
+        UINT64 curXmemMapGen,
+        const CmdXMemSectionEpochToken* sectionEpoch,
+        bool confirmedCommittedWritable,
+        const void* templateBacking,
+        UINT64 templateOffset,
+        const pc_compat::PlacedBufferReadback& capturedRb) noexcept
+    {
+        if (!native || token == 0ull || bytes == 0ull || !templateBacking || curXmemMapGen == 0ull) {
+            return;
+        }
+        pc_compat::PlacedBufferReadback tpl = capturedRb;
+        // Zero COM refs inside the global cache so resource lifetimes remain strictly owner-managed.
+        tpl.source.Reset();
+        tpl.destination.Reset();
+        tpl.titleBuffer.Reset();
+        tpl.readback.Reset();
+
+        const uint64_t h = HashKey(native, token, titleStart, bytes);
+        auto& shard = shards_[static_cast<size_t>(h >> 58u) & (kShards - 1u)];
+        const size_t setIdx = static_cast<size_t>(h >> 53u) & (kSetsPerShard - 1u);
+
+        Entry entry{};
+        entry.native = native;
+        entry.token = token;
+        entry.titleStart = titleStart;
+        entry.bytes = bytes;
+        entry.bufMutEpoch = bufMutEpoch;
+        entry.xmemMapGen = curXmemMapGen;
+        if (sectionEpoch && sectionEpoch->sectionSlotId != 0u && sectionEpoch->chunkCount != 0u) {
+            entry.sectionEpoch = *sectionEpoch;
+            entry.hasSectionEpoch = true;
+        }
+        entry.status = kNeedsReadback;
+        entry.confirmedCommittedWritable = confirmedCommittedWritable;
+        entry.hasTemplate = true;
+        entry.isAllPrivateMem = capturedRb.IsAllPrivateMem();
+        entry.templateBacking = templateBacking;
+        entry.templateOffset = templateOffset;
+        entry.templateBytes = bytes;
+        entry.templateMappingGen = curXmemMapGen;
+        entry.templateRb = std::move(tpl);
+
+        SrwExclusiveGuard lock(shard.lock);
+        auto& ways = shard.sets[setIdx];
+        for (size_t w = 0u; w < kWays; ++w) {
+            if (ways[w].native == native && ways[w].token == token &&
+                ways[w].titleStart == titleStart && ways[w].bytes == bytes) {
+                ways[w] = std::move(entry);
+                return;
+            }
+        }
+        const size_t victim = static_cast<size_t>(shard.nextWay[setIdx]++ & (kWays - 1u));
+        ways[victim] = std::move(entry);
+    }
+
+private:
+    struct Entry {
+        const ID3D12Resource* native = nullptr;
+        UINT64 token = 0ull;
+        UINT64 titleStart = 0ull;
+        UINT64 bytes = 0ull;
+        UINT64 bufMutEpoch = 0ull;
+        UINT64 xmemMapGen = 0ull;
+        CmdXMemSectionEpochToken sectionEpoch{};
+        bool hasSectionEpoch = false;
+        uint8_t status = kStatusNone;
+        bool confirmedCommittedWritable = false;
+        bool gpuOptSkip = false;
+        bool hasTemplate = false;
+        bool isAllPrivateMem = false;
+        const void* templateBacking = nullptr;
+        UINT64 templateOffset = 0ull;
+        UINT64 templateBytes = 0ull;
+        UINT64 templateMappingGen = 0ull;
+        pc_compat::PlacedBufferReadback templateRb{};
+    };
+
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable: 4324)
+#endif
+    struct alignas(64) Shard {
+        mutable SRWLOCK lock = SRWLOCK_INIT;
+        std::array<std::array<Entry, kWays>, kSetsPerShard> sets{};
+        std::array<uint8_t, kSetsPerShard> nextWay{};
+    };
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+
+    static uint64_t HashKey(
+        const ID3D12Resource* native, UINT64 token, UINT64 titleStart, UINT64 bytes) noexcept
+    {
+        return (reinterpret_cast<uintptr_t>(native) * 11400714819323198485ull) ^
+               (token * 14029467366897019727ull) ^
+               (titleStart * 0x9E3779B97F4A7C15ull) ^
+               (bytes * 0xBF58476D1CE4E5B9ull);
+    }
+
+    mutable std::array<Shard, kShards> shards_{};
+};
+
 // Per-list pre-registry skip filter (zero COM refs) for PropagateSelectiveComputeUavCrossAliases.
 // Eliminates TryPeekByNativeMetadata shared locks for textures and non-aliased buffers.
 struct CrossAliasListSkipCache {
@@ -3563,11 +5291,15 @@ struct CrossAliasListSkipCache {
     struct Entry {
         const ScarlettCommandList* list = nullptr;
         const ID3D12Resource* native = nullptr;
+        UINT64 windowBegin = 0ull;
+        UINT64 windowEnd = UINT64_MAX;
         UINT64 recordingGen = 0ull;
         UINT64 prefixCount = 0ull;
         UINT64 bufMutEpoch = 0ull;
         UINT64 sideDestroyEpoch = 0ull;
         UINT64 xmemMapGen = 0ull;
+        CmdXMemSectionEpochSet sectionEpochs{};
+        bool hasSectionEpoch = false;
         bool checkEpochs = false;
     };
     std::array<std::array<Entry, kWays>, kSets> sets{};
@@ -3583,17 +5315,33 @@ struct CrossAliasListSkipCache {
 
     bool Contains(
         const ScarlettCommandList* list, const ID3D12Resource* native,
+        UINT64 winBegin, UINT64 winEnd,
         UINT64 recordingGen, UINT64 prefixCount,
-        UINT64 bufMutEpoch, UINT64 sideDestroyEpoch, UINT64 xmemMapGen) const noexcept
+        UINT64 bufMutEpoch, UINT64 sideDestroyEpoch, UINT64 xmemMapGen,
+        bool* outUsedSectionEpoch = nullptr) const noexcept
     {
         const auto& ways = sets[SetIndex(list, native)];
         for (size_t w = 0u; w < kWays; ++w) {
             const Entry& e = ways[w];
             if (e.list == list && e.native == native &&
+                e.windowBegin <= winBegin && e.windowEnd >= winEnd &&
                 e.recordingGen == recordingGen && e.prefixCount == prefixCount &&
-                e.sideDestroyEpoch == sideDestroyEpoch &&
-                (!e.checkEpochs || (e.bufMutEpoch == bufMutEpoch && e.xmemMapGen == xmemMapGen))) {
-                return true;
+                e.sideDestroyEpoch == sideDestroyEpoch) {
+                if (!e.checkEpochs) {
+                    if (outUsedSectionEpoch) *outUsedSectionEpoch = true;
+                    return true;
+                }
+                if (e.bufMutEpoch == bufMutEpoch) {
+                    if (e.hasSectionEpoch) {
+                        if (e.sectionEpochs.AllUnchanged()) {
+                            if (outUsedSectionEpoch) *outUsedSectionEpoch = true;
+                            return true;
+                        }
+                    } else if (xmemMapGen != 0ull && e.xmemMapGen == xmemMapGen) {
+                        if (outUsedSectionEpoch) *outUsedSectionEpoch = false;
+                        return true;
+                    }
+                }
             }
         }
         return false;
@@ -3601,40 +5349,62 @@ struct CrossAliasListSkipCache {
 
     void Insert(
         const ScarlettCommandList* list, const ID3D12Resource* native,
+        UINT64 winBegin, UINT64 winEnd,
         UINT64 recordingGen, UINT64 prefixCount,
         UINT64 bufMutEpoch, UINT64 sideDestroyEpoch, UINT64 xmemMapGen,
-        bool checkEpochs) noexcept
+        bool checkEpochs, const CmdXMemSectionEpochSet* sectionEpochs = nullptr) noexcept
     {
+        const bool hasSec = sectionEpochs && !sectionEpochs->Empty();
+        if (checkEpochs && !hasSec && xmemMapGen == 0ull) {
+            return;
+        }
         const size_t setIdx = SetIndex(list, native);
         auto& ways = sets[setIdx];
         for (size_t w = 0u; w < kWays; ++w) {
             if (ways[w].list == list && ways[w].native == native &&
                 ways[w].recordingGen == recordingGen && ways[w].prefixCount == prefixCount &&
-                ways[w].sideDestroyEpoch == sideDestroyEpoch) {
+                ways[w].sideDestroyEpoch == sideDestroyEpoch &&
+                ((ways[w].windowBegin == winBegin && ways[w].windowEnd == winEnd) ||
+                 (winBegin <= ways[w].windowBegin && winEnd >= ways[w].windowEnd))) {
+                ways[w].windowBegin = winBegin;
+                ways[w].windowEnd = winEnd;
                 ways[w].bufMutEpoch = bufMutEpoch;
                 ways[w].xmemMapGen = xmemMapGen;
                 ways[w].checkEpochs = checkEpochs;
+                ways[w].hasSectionEpoch = hasSec;
+                ways[w].sectionEpochs = hasSec ? *sectionEpochs : CmdXMemSectionEpochSet{};
                 return;
             }
         }
         const size_t victim = static_cast<size_t>(nextWay[setIdx]++ & 1u);
         ways[victim] = Entry{
-            list, native, recordingGen, prefixCount, bufMutEpoch, sideDestroyEpoch, xmemMapGen, checkEpochs};
+            list, native, winBegin, winEnd, recordingGen, prefixCount, bufMutEpoch, sideDestroyEpoch,
+            xmemMapGen, hasSec ? *sectionEpochs : CmdXMemSectionEpochSet{}, hasSec, checkEpochs};
     }
 };
 
-// Cross-list positive + negative alias cache (zero COM refs) for PropagateSelectiveComputeUavCrossAliases.
-struct BufferAliasMetaCache {
-    static constexpr size_t kSets = 512u;
-    static constexpr size_t kWays = 2u;
+// Cross-thread 64-shard positive + negative alias cache (zero COM refs) for BuildComputeUavAliasPlan.
+// Supports both full-buffer and bounded-window observations with multi-section-range epoch validation
+// so hits survive unrelated texture streaming xmemMapGen bumps without taking xmem locks.
+class BufferAliasMetaCache final {
+public:
+    static constexpr size_t kShards = 64u;
+    static constexpr size_t kSetsPerShard = 32u;
+    static constexpr size_t kWays = 4u;
     static constexpr uint8_t kNoAlias = 1u;
     static constexpr uint8_t kHasAlias = 2u;
 
     struct Entry {
         const ID3D12Resource* srcNative = nullptr;
         UINT64 srcToken = 0ull;
+        UINT64 windowBegin = 0ull;
+        UINT64 windowEnd = UINT64_MAX;
         UINT64 bufMutEpoch = 0ull;
         UINT64 xmemMapGen = 0ull;
+        CmdXMemSectionEpochSet srcSectionEpochs{};
+        CmdXMemSectionEpochSet dstSectionEpochs{};
+        bool hasSrcSectionEpoch = false;
+        bool hasDstSectionEpoch = false;
         ID3D12Resource* dstNativeRaw = nullptr;
         UINT64 dstToken = 0ull;
         UINT64 dstBaseAddr = 0ull;
@@ -3644,55 +5414,140 @@ struct BufferAliasMetaCache {
         UINT64 ovBytes = 0ull;
         uint8_t status = 0u;
     };
-    std::array<std::array<Entry, kWays>, kSets> sets{};
-    std::array<uint8_t, kSets> nextWay{};
 
-    static size_t SetIndex(const ID3D12Resource* native, UINT64 token) noexcept
+    static BufferAliasMetaCache& Instance() noexcept
     {
-        const uint64_t h =
-            (reinterpret_cast<uintptr_t>(native) * 11400714819323198485ull) ^
-            (token * 14029467366897019727ull);
-        return static_cast<size_t>(h >> 55u) & (kSets - 1u);
+        static auto* s_instance = new BufferAliasMetaCache();
+        return *s_instance;
     }
 
-    const Entry* Lookup(
+    bool Lookup(
         const ID3D12Resource* srcNative, UINT64 srcToken,
-        UINT64 bufMutEpoch, UINT64 xmemMapGen) const noexcept
+        UINT64 winBegin, UINT64 winEnd,
+        UINT64 bufMutEpoch, UINT64 xmemMapGen, Entry& outEntry,
+        bool* outUsedSectionEpoch = nullptr) const noexcept
     {
-        const auto& ways = sets[SetIndex(srcNative, srcToken)];
-        for (size_t w = 0u; w < kWays; ++w) {
-            const Entry& e = ways[w];
-            if (e.status != 0u &&
-                e.srcNative == srcNative &&
-                e.srcToken == srcToken &&
-                e.bufMutEpoch == bufMutEpoch &&
-                e.xmemMapGen == xmemMapGen) {
-                return &e;
-            }
+        if (!srcNative || srcToken == 0ull) {
+            return false;
         }
-        return nullptr;
+        const auto probeSet = [&](uint64_t h) noexcept -> bool {
+            auto& shard = shards_[static_cast<size_t>(h >> 58u) & (kShards - 1u)];
+            const size_t setIdx = static_cast<size_t>(h >> 53u) & (kSetsPerShard - 1u);
+            SrwSharedGuard lock(shard.lock);
+            const auto& ways = shard.sets[setIdx];
+            for (size_t w = 0u; w < kWays; ++w) {
+                const Entry& e = ways[w];
+                if (e.status == 0u ||
+                    e.srcNative != srcNative ||
+                    e.srcToken != srcToken ||
+                    e.bufMutEpoch != bufMutEpoch) {
+                    continue;
+                }
+                const bool windowMatches = (e.status == kNoAlias)
+                    ? (e.windowBegin <= winBegin && e.windowEnd >= winEnd)
+                    : (e.windowBegin == winBegin && e.windowEnd == winEnd);
+                if (!windowMatches) {
+                    continue;
+                }
+                const bool srcValid = e.hasSrcSectionEpoch
+                    ? e.srcSectionEpochs.AllUnchanged()
+                    : (xmemMapGen != 0ull && e.xmemMapGen == xmemMapGen);
+                if (!srcValid) {
+                    continue;
+                }
+                if (e.status == kHasAlias) {
+                    const bool dstValid = e.hasDstSectionEpoch
+                        ? e.dstSectionEpochs.AllUnchanged()
+                        : (xmemMapGen != 0ull && e.xmemMapGen == xmemMapGen);
+                    if (!dstValid) {
+                        continue;
+                    }
+                }
+                if (outUsedSectionEpoch) {
+                    *outUsedSectionEpoch = e.hasSrcSectionEpoch &&
+                        (e.status != kHasAlias || e.hasDstSectionEpoch);
+                }
+                outEntry = e;
+                return true;
+            }
+            return false;
+        };
+        if (probeSet(HashKey(srcNative, srcToken))) {
+            return true;
+        }
+        if (winBegin != 0ull || winEnd != UINT64_MAX) {
+            return probeSet(HashKeyBounded(srcNative, srcToken, winBegin, winEnd));
+        }
+        return false;
     }
 
     void Insert(const Entry& entry) noexcept
     {
-        const size_t setIdx = SetIndex(entry.srcNative, entry.srcToken);
-        auto& ways = sets[setIdx];
+        if (!entry.srcNative || entry.srcToken == 0ull || entry.status == 0u) {
+            return;
+        }
+        if ((!entry.hasSrcSectionEpoch || (entry.status == kHasAlias && !entry.hasDstSectionEpoch)) &&
+            entry.xmemMapGen == 0ull) {
+            return;
+        }
+        const bool isFullBuffer = (entry.windowBegin == 0ull && entry.windowEnd == UINT64_MAX);
+        const uint64_t h = isFullBuffer
+            ? HashKey(entry.srcNative, entry.srcToken)
+            : HashKeyBounded(entry.srcNative, entry.srcToken, entry.windowBegin, entry.windowEnd);
+        auto& shard = shards_[static_cast<size_t>(h >> 58u) & (kShards - 1u)];
+        const size_t setIdx = static_cast<size_t>(h >> 53u) & (kSetsPerShard - 1u);
+
+        SrwExclusiveGuard lock(shard.lock);
+        auto& ways = shard.sets[setIdx];
         for (size_t w = 0u; w < kWays; ++w) {
-            if (ways[w].srcNative == entry.srcNative && ways[w].srcToken == entry.srcToken) {
+            if (ways[w].srcNative == entry.srcNative && ways[w].srcToken == entry.srcToken &&
+                ((ways[w].windowBegin == entry.windowBegin && ways[w].windowEnd == entry.windowEnd) ||
+                 (entry.status == kNoAlias && entry.windowBegin <= ways[w].windowBegin &&
+                  entry.windowEnd >= ways[w].windowEnd))) {
                 ways[w] = entry;
                 return;
             }
         }
-        const size_t victim = static_cast<size_t>(nextWay[setIdx]++ & 1u);
+        const size_t victim = static_cast<size_t>(shard.nextWay[setIdx]++ & (kWays - 1u));
         ways[victim] = entry;
     }
+
+private:
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable: 4324)
+#endif
+    struct alignas(64) Shard {
+        mutable SRWLOCK lock = SRWLOCK_INIT;
+        std::array<std::array<Entry, kWays>, kSetsPerShard> sets{};
+        std::array<uint8_t, kSetsPerShard> nextWay{};
+    };
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+
+    static uint64_t HashKey(const ID3D12Resource* native, UINT64 token) noexcept
+    {
+        return (reinterpret_cast<uintptr_t>(native) * 11400714819323198485ull) ^
+               (token * 14029467366897019727ull);
+    }
+
+    static uint64_t HashKeyBounded(
+        const ID3D12Resource* native, UINT64 token, UINT64 winBegin, UINT64 winEnd) noexcept
+    {
+        return HashKey(native, token) ^
+               ((winBegin >> 4u) * 0x9E3779B185EBCA87ull) ^
+               ((winEnd >> 4u) * 0xC2B2AE3D27D4EB4Full);
+    }
+
+    mutable std::array<Shard, kShards> shards_{};
 };
 
 struct SelectiveUavTlsCaches {
     BufferAliasScratch aliasScratch{};
     SelectiveUavListSeenCache listSeenCache{};
+    BoundedReadbackListSeenCache boundedListSeenCache{};
     CrossAliasListSkipCache crossAliasSkipCache{};
-    BufferAliasMetaCache bufferAliasMetaCache{};
     std::vector<pc_compat::GpuWrittenResourceTracker::ByteRange> writableRanges;
     std::vector<ScarlettResourceAddressRegistry::SpanMetadata> readbackBindings;
 };
@@ -3712,9 +5567,14 @@ constexpr UINT64 kMaxSmallWcReadbackBytes = 64ull * 1024ull;
 constexpr UINT64 kMaxAliasedReadbackBytes = 1024ull * 1024ull;
 constexpr size_t kMaxSelectiveEntriesPerList = 32u;
 constexpr UINT64 kMaxSelectiveBytesPerList = 4ull * 1024ull * 1024ull;
+// Dedicated reserve so tiny <= 4 KiB WC buffers (e.g. 64-256 B exposure/counter
+// readbacks) recorded late in a list are never starved by 32 earlier larger buffers.
+constexpr size_t kMaxTinySelectiveEntriesPerList = 64u;
+constexpr UINT64 kMaxTinySelectiveBytes = 4096ull;
 
 struct SelectiveReadbackBudget {
     size_t count = 0u;
+    size_t tinyCount = 0u;
     UINT64 bytes = 0ull;
 
     explicit SelectiveReadbackBudget(const CommandListCoreSideState* side) noexcept
@@ -3722,16 +5582,35 @@ struct SelectiveReadbackBudget {
         if (!side) return;
         for (const auto& rb : side->placedBufferReadbacks) {
             if (rb.deferAfterCopyToSubmit) {
-                ++count;
-                bytes += rb.rowBytes;
+                Record(rb.rowBytes);
             }
         }
     }
 
     bool Fits(UINT64 additionalBytes) const noexcept
     {
-        return count < kMaxSelectiveEntriesPerList && bytes < kMaxSelectiveBytesPerList &&
-            additionalBytes <= kMaxSelectiveBytesPerList - bytes;
+        if (additionalBytes == 0ull) {
+            return count < kMaxSelectiveEntriesPerList || tinyCount < kMaxTinySelectiveEntriesPerList;
+        }
+        if (count < kMaxSelectiveEntriesPerList && bytes < kMaxSelectiveBytesPerList &&
+            additionalBytes <= kMaxSelectiveBytesPerList - bytes) {
+            return true;
+        }
+        return additionalBytes <= kMaxTinySelectiveBytes && tinyCount < kMaxTinySelectiveEntriesPerList;
+    }
+
+    void Record(UINT64 addedBytes) noexcept
+    {
+        if (count < kMaxSelectiveEntriesPerList && bytes < kMaxSelectiveBytesPerList &&
+            addedBytes <= kMaxSelectiveBytesPerList - bytes) {
+            ++count;
+            bytes += addedBytes;
+        } else if (addedBytes <= kMaxTinySelectiveBytes) {
+            ++tinyCount;
+        } else {
+            ++count;
+            bytes += addedBytes;
+        }
     }
 };
 
@@ -4315,8 +6194,7 @@ try
         tlSeenCache.Insert(
             list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch, curXmemMapGen,
             /*checkBufMutEpoch=*/false, /*checkXmemMapGen=*/false);
-        ++budget.count;
-        budget.bytes += sliceBytes;
+        budget.Record(sliceBytes);
     }
 }
 catch (...) {}
@@ -4338,20 +6216,66 @@ void PrepareBoundedComputeUavReadbacks(
 
     auto& registry = *list.resourceRegistry;
     auto& bindings = tls->readbackBindings;
+    auto& sharedMetaCache = SharedBoundedReadbackMetaCache::Instance();
+    const UINT64 recGen = list.recordingGeneration;
+    const UINT64 prefixCount = static_cast<UINT64>(list.recordingPrefixes.size());
+    const UINT64 sideDestroyEpoch = g_sideStateDestroyEpoch.load(std::memory_order_acquire);
+    const UINT64 bufMutEpoch = registry.BufferMutationEpoch();
     ID3D12Device* device = list.cachedDesktopDevice.Get();
     ComPtr<ID3D12Device> holdDevice;
+
+    struct BindingOutcome {
+        bool allHandledCleanly = true;
+        bool checkBufMutEpoch = false;
+        bool checkXmemMapGen = false;
+        bool checkRbCount = false;
+        bool hasSectionEpoch = false;
+        bool multiSectionConflict = false;
+        CmdXMemSectionEpochToken sectionEpoch{};
+
+        void TrackSectionEpochToken(const CmdXMemSectionEpochToken* tok, bool hasTok) noexcept
+        {
+            checkXmemMapGen = true;
+            if (multiSectionConflict) {
+                return;
+            }
+            if (!hasTok || !tok || tok->sectionSlotId == 0u || tok->chunkCount == 0u) {
+                multiSectionConflict = true;
+                hasSectionEpoch = false;
+                sectionEpoch = {};
+                return;
+            }
+            if (!hasSectionEpoch) {
+                hasSectionEpoch = true;
+                sectionEpoch = *tok;
+            } else if (sectionEpoch.sectionSlotId != tok->sectionSlotId ||
+                       sectionEpoch.firstChunk != tok->firstChunk ||
+                       sectionEpoch.chunkCount != tok->chunkCount) {
+                multiSectionConflict = true;
+                hasSectionEpoch = false;
+                sectionEpoch = {};
+            }
+        }
+    };
+
     const auto recordBinding = [&](const ComputeBufferAliasWriter& writer,
-                                   const ScarlettResourceAddressRegistry::SpanMetadata& meta) {
+                                   const ScarlettResourceAddressRegistry::SpanMetadata& meta,
+                                   BindingOutcome& outcome) {
         if (!meta.hasProxy || !meta.token || meta.baseAddress < 0x10000ull ||
             meta.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
             meta.scarlettDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
-            meta.nativeBaseOffset >= meta.desc.Width) return;
+            meta.nativeBaseOffset >= meta.desc.Width) {
+            outcome.checkBufMutEpoch = true;
+            return;
+        }
         const UINT64 logicalBytes = (std::min)({meta.scarlettDesc.Width, meta.backingBytes,
                                               meta.desc.Width - meta.nativeBaseOffset});
         const UINT64 windowBegin = (std::max)(writer.begin, meta.nativeBaseOffset);
         const UINT64 windowEnd = (std::min)(writer.end, meta.nativeBaseOffset + logicalBytes);
         if (windowBegin >= windowEnd ||
-            windowEnd - meta.nativeBaseOffset > UINTPTR_MAX - meta.baseAddress) return;
+            windowEnd - meta.nativeBaseOffset > UINTPTR_MAX - meta.baseAddress) {
+            return;
+        }
 
         for (UINT64 begin = windowBegin; begin < windowEnd && budget.Fits(0ull);) {
             ScopedPhaseTimer coverageTimer(profile.boundedCoverageTicks, &profile.boundedCoverageCalls);
@@ -4373,6 +6297,7 @@ void PrepareBoundedComputeUavReadbacks(
             }
             coverageTimer.Stop();
             if (alreadyCoveredEnd > begin) {
+                outcome.checkRbCount = true;
                 begin = alreadyCoveredEnd;
                 continue;
             }
@@ -4382,36 +6307,105 @@ void PrepareBoundedComputeUavReadbacks(
             begin = next;
             if (bytes > kMaxCoherentReadbackBytes || !budget.Fits(bytes)) {
                 g_selectiveUavProf.budgetSkip.fetch_add(1ull, std::memory_order_relaxed);
+                outcome.allHandledCleanly = false;
                 continue;
             }
 
             const UINT64 titleStart = meta.baseAddress + titleOffset;
-            ScopedPhaseTimer probeTimer(profile.boundedProbeTicks, &profile.boundedProbeCalls);
-            const auto probe = ProbeFastXMemRegionForReadback(titleStart, bytes);
-            probeTimer.Stop();
-            if (probe.coversFullRange && !probe.fullRangeGpuWritable) continue;
-            const bool gpuOptimal = probe.hasMetadata && probe.sem.isGpuOptimalBandwidth &&
-                !probe.sem.gpuCoherentOrUncached;
-            if (bytes > kMaxSmallWcReadbackBytes && (gpuOptimal || probe.sem.cpuWriteCombine)) {
-                ScopedPhaseTimer aliasTimer(profile.boundedAliasTicks, &profile.boundedAliasCalls);
-                const auto aliased = HasOverlappingBufferAliasPeek(
-                    registry, titleStart, bytes, writer.resource, *mappingGen, tls->aliasScratch);
-                if (!aliased.value_or(false)) {
-                    if (gpuOptimal) g_selectiveUavProf.gpuOptSkip.fetch_add(1ull, std::memory_order_relaxed);
+            auto cachedMeta = sharedMetaCache.Lookup(
+                writer.resource, meta.token, titleStart, bytes, bufMutEpoch, *mappingGen);
+            bool confirmedCommittedWritable = cachedMeta.confirmedCommittedWritable;
+            if (cachedMeta.status == SharedBoundedReadbackMetaCache::kSkipNotGpuWritable) {
+                outcome.TrackSectionEpochToken(&cachedMeta.sectionEpoch, cachedMeta.hasSectionEpoch);
+                continue;
+            }
+            if (cachedMeta.status == SharedBoundedReadbackMetaCache::kSkipUnaliasedGpuOpt) {
+                if (cachedMeta.gpuOptSkip) {
+                    g_selectiveUavProf.gpuOptSkip.fetch_add(1ull, std::memory_order_relaxed);
+                }
+                outcome.checkBufMutEpoch = true;
+                outcome.TrackSectionEpochToken(&cachedMeta.sectionEpoch, cachedMeta.hasSectionEpoch);
+                continue;
+            }
+            if (cachedMeta.status == SharedBoundedReadbackMetaCache::kSkipInvalidHeap) {
+                outcome.checkBufMutEpoch = true;
+                continue;
+            }
+
+            CmdXMemSectionEpochToken activeSecTok = cachedMeta.sectionEpoch;
+            bool hasActiveSecTok = cachedMeta.hasSectionEpoch;
+            if (cachedMeta.status == SharedBoundedReadbackMetaCache::kStatusNone) {
+                ScopedPhaseTimer probeTimer(profile.boundedProbeTicks, &profile.boundedProbeCalls);
+                const auto probe = ProbeFastXMemRegionForReadback(
+                    titleStart, bytes, &activeSecTok, &hasActiveSecTok);
+                probeTimer.Stop();
+                if (!hasActiveSecTok) {
+                    hasActiveSecTok = QueryCmdXMemSectionEpoch(titleStart, bytes, activeSecTok);
+                }
+                if (probe.coversFullRange && !probe.fullRangeGpuWritable) {
+                    sharedMetaCache.Store(
+                        writer.resource, meta.token, titleStart, bytes, bufMutEpoch, *mappingGen,
+                        hasActiveSecTok ? &activeSecTok : nullptr,
+                        SharedBoundedReadbackMetaCache::kSkipNotGpuWritable, false, false);
+                    outcome.TrackSectionEpochToken(&activeSecTok, hasActiveSecTok);
                     continue;
                 }
+                const bool gpuOptimal = probe.hasMetadata && probe.sem.isGpuOptimalBandwidth &&
+                    !probe.sem.gpuCoherentOrUncached;
+                if (bytes > kMaxSmallWcReadbackBytes && (gpuOptimal || probe.sem.cpuWriteCombine)) {
+                    ScopedPhaseTimer aliasTimer(profile.boundedAliasTicks, &profile.boundedAliasCalls);
+                    const auto aliased = HasOverlappingBufferAliasPeek(
+                        registry, titleStart, bytes, writer.resource, *mappingGen, tls->aliasScratch);
+                    if (!aliased.value_or(false)) {
+                        if (aliased.has_value()) {
+                            sharedMetaCache.Store(
+                                writer.resource, meta.token, titleStart, bytes, bufMutEpoch, *mappingGen,
+                                hasActiveSecTok ? &activeSecTok : nullptr,
+                                SharedBoundedReadbackMetaCache::kSkipUnaliasedGpuOpt, false, gpuOptimal);
+                            outcome.checkBufMutEpoch = true;
+                            outcome.TrackSectionEpochToken(&activeSecTok, hasActiveSecTok);
+                        } else {
+                            outcome.allHandledCleanly = false;
+                        }
+                        if (gpuOptimal) g_selectiveUavProf.gpuOptSkip.fetch_add(1ull, std::memory_order_relaxed);
+                        continue;
+                    }
+                }
+                D3D12_HEAP_PROPERTIES heap{};
+                if (IsNativeResourceInPlaceTagged(writer.resource) ||
+                    FAILED(GetBufferBackingHeapProperties(*writer.resource, &heap, nullptr)) ||
+                    (heap.Type != D3D12_HEAP_TYPE_DEFAULT && heap.Type != D3D12_HEAP_TYPE_CUSTOM)) {
+                    sharedMetaCache.Store(
+                        writer.resource, meta.token, titleStart, bytes, bufMutEpoch, *mappingGen,
+                        hasActiveSecTok ? &activeSecTok : nullptr,
+                        SharedBoundedReadbackMetaCache::kSkipInvalidHeap, false, false);
+                    outcome.checkBufMutEpoch = true;
+                    continue;
+                }
+                confirmedCommittedWritable = probe.confirmedCommittedWritable;
+                sharedMetaCache.Store(
+                    writer.resource, meta.token, titleStart, bytes, bufMutEpoch, *mappingGen,
+                    hasActiveSecTok ? &activeSecTok : nullptr,
+                    SharedBoundedReadbackMetaCache::kNeedsReadback, confirmedCommittedWritable, false);
             }
 
             ScopedPhaseTimer validateTimer(profile.boundedValidateTicks, &profile.boundedValidateCalls);
+            ScopedPhaseTimer valResolveTimer(profile.boundedValResolveTicks);
             ScarlettResourceAddressRegistry::ResolvedEntry resolved{};
             if (!registry.ResolveBufferRegistration(meta.token, resolved) ||
                 resolved.native.Get() != writer.resource || resolved.baseAddress != meta.baseAddress ||
                 resolved.nativeBaseOffset != meta.nativeBaseOffset ||
                 resolved.scarlettDesc.Width < titleOffset + bytes ||
-                resolved.backingBytes < titleOffset + bytes) continue;
+                resolved.backingBytes < titleOffset + bytes) {
+                outcome.allHandledCleanly = false;
+                continue;
+            }
             auto* proxy = pc_compat::ScarlettResource::TryFromResource(resolved.proxy.Get());
             if (!proxy || proxy->TitleAddress() != resolved.baseAddress ||
-                !proxy->ActiveCpuAddress() || proxy->ActiveCpuBytes() < titleOffset + bytes) continue;
+                !proxy->ActiveCpuAddress() || proxy->ActiveCpuBytes() < titleOffset + bytes) {
+                outcome.allHandledCleanly = false;
+                continue;
+            }
 
             mapped_identity::PhysicalLayoutLease physicalLayout;
             if (HasWritableBufferBackingLayouts()) {
@@ -4419,36 +6413,95 @@ void PrepareBoundedComputeUavReadbacks(
                 physicalLayout = GetWritableBufferRegistrationLayout(resolved, &hasBackingLayout);
                 // A late join carries its own window lease on the same backing.
                 if (hasBackingLayout && (!physicalLayout ||
-                    reinterpret_cast<UINT64>(proxy->ActiveCpuAddress()) != resolved.baseAddress)) continue;
+                    reinterpret_cast<UINT64>(proxy->ActiveCpuAddress()) != resolved.baseAddress)) {
+                    outcome.allHandledCleanly = false;
+                    continue;
+                }
             }
+            valResolveTimer.Stop();
 
-            D3D12_HEAP_PROPERTIES heap{};
-            if (IsNativeResourceInPlaceTagged(writer.resource) ||
-                FAILED(GetBufferBackingHeapProperties(*writer.resource, &heap, nullptr)) ||
-                (heap.Type != D3D12_HEAP_TYPE_DEFAULT && heap.Type != D3D12_HEAP_TYPE_CUSTOM)) continue;
-
+            void* const cpuBacking = proxy->ActiveCpuAddress();
             pc_compat::PlacedBufferReadback rb{};
-            rb.source = resolved.native;
-            rb.destination = std::move(resolved.native);
-            rb.titleBuffer = std::move(resolved.proxy);
-            rb.titleBacking = proxy->ActiveCpuAddress();
-            rb.destinationOffset = titleOffset;
-            rb.rowBytes = rb.titlePitch = static_cast<UINT>(bytes);
-            rb.hostFootprint = {0ull, {DXGI_FORMAT_UNKNOWN, rb.rowBytes, 1u, 1u, rb.rowBytes}};
-            rb.deferAfterCopyToSubmit = true;
-            rb.notifyUmaDirtyOnPublish = true;
-            rb.selectiveRegistrationToken = meta.token;
-            rb.selectiveNativeOffset = sourceOffset;
-            if (!probe.confirmedCommittedWritable &&
-                !IsScarlettUmaRangeAccessible(reinterpret_cast<UINT_PTR>(rb.titleBacking), titleOffset, bytes, true)) {
-                g_selectiveUavProf.accFail.fetch_add(1ull, std::memory_order_relaxed);
-                continue;
+            const bool templateKeyMatches =
+                cachedMeta.hasTemplate &&
+                cachedMeta.templateBacking == cpuBacking &&
+                cachedMeta.templateOffset == titleOffset &&
+                cachedMeta.templateBytes == bytes;
+            bool reusedTemplate =
+                templateKeyMatches && cachedMeta.templateMappingGen == *mappingGen;
+            if (reusedTemplate) {
+                rb = std::move(cachedMeta.templateRb);
+            } else if (templateKeyMatches && (cachedMeta.hasSectionEpoch || cachedMeta.isAllPrivateMem)) {
+                ScopedPhaseTimer valCapTimer(profile.boundedValCapTplTicks);
+                pc_compat::PlacedBufferReadback candidate = std::move(cachedMeta.templateRb);
+                if (candidate.RevalidateTemplateForCurrentGeneration(*mappingGen)) {
+                    rb = std::move(candidate);
+                    sharedMetaCache.StoreTemplate(
+                        writer.resource, meta.token, titleStart, bytes, bufMutEpoch, *mappingGen,
+                        hasActiveSecTok ? &activeSecTok : nullptr, confirmedCommittedWritable,
+                        cpuBacking, titleOffset, rb);
+                    reusedTemplate = true;
+                } else if (cachedMeta.isAllPrivateMem) {
+                    confirmedCommittedWritable = false;
+                }
             }
-            if (!rb.CaptureMappingGeneration() || !rb.MatchesSelectiveRecording(writer.resource, meta.token, *mappingGen) ||
-                TryGetStableAliasMappingGeneration() != mappingGen ||
-                (physicalLayout && !rb.CaptureSelectivePhysicalLayout(std::move(physicalLayout)))) {
-                g_selectiveUavProf.capFail.fetch_add(1ull, std::memory_order_relaxed);
-                continue;
+            if (reusedTemplate) {
+                rb.source = resolved.native;
+                rb.destination = std::move(resolved.native);
+                rb.titleBuffer = std::move(resolved.proxy);
+                rb.deferAfterCopyToSubmit = true;
+                rb.notifyUmaDirtyOnPublish = true;
+                rb.selectiveRegistrationToken = meta.token;
+                rb.selectiveNativeOffset = sourceOffset;
+                if (physicalLayout) {
+                    ScopedPhaseTimer valCapTimer(profile.boundedValCapTplTicks);
+                    if (!rb.CaptureSelectivePhysicalLayout(std::move(physicalLayout))) {
+                        g_selectiveUavProf.capFail.fetch_add(1ull, std::memory_order_relaxed);
+                        outcome.allHandledCleanly = false;
+                        continue;
+                    }
+                }
+                g_selectiveUavProf.tplHit.fetch_add(1ull, std::memory_order_relaxed);
+            } else {
+                rb.source = resolved.native;
+                rb.destination = std::move(resolved.native);
+                rb.titleBuffer = std::move(resolved.proxy);
+                rb.titleBacking = cpuBacking;
+                rb.destinationOffset = titleOffset;
+                rb.rowBytes = rb.titlePitch = static_cast<UINT>(bytes);
+                rb.hostFootprint = {0ull, {DXGI_FORMAT_UNKNOWN, rb.rowBytes, 1u, 1u, rb.rowBytes}};
+                rb.deferAfterCopyToSubmit = true;
+                rb.notifyUmaDirtyOnPublish = true;
+                rb.selectiveRegistrationToken = meta.token;
+                rb.selectiveNativeOffset = sourceOffset;
+                if (!confirmedCommittedWritable) {
+                    ScopedPhaseTimer valAccTimer(profile.boundedValAccTicks);
+                    if (!IsScarlettUmaRangeAccessibleCached(
+                            reinterpret_cast<UINT_PTR>(rb.titleBacking), titleOffset, bytes,
+                            *mappingGen, hasActiveSecTok ? &activeSecTok : nullptr)) {
+                        g_selectiveUavProf.accFail.fetch_add(1ull, std::memory_order_relaxed);
+                        outcome.allHandledCleanly = false;
+                        continue;
+                    }
+                }
+                ScopedPhaseTimer valCapTimer(profile.boundedValCapMissTicks);
+                if (!rb.CaptureMappingGeneration() || !rb.MatchesSelectiveRecording(writer.resource, meta.token, *mappingGen) ||
+                    TryGetStableAliasMappingGeneration() != mappingGen) {
+                    g_selectiveUavProf.capFail.fetch_add(1ull, std::memory_order_relaxed);
+                    outcome.allHandledCleanly = false;
+                    continue;
+                }
+                // Cache template BEFORE attaching physicalLayout so the global cache holds
+                // zero layout leases while still serving projected buffers on hit.
+                sharedMetaCache.StoreTemplate(
+                    writer.resource, meta.token, titleStart, bytes, bufMutEpoch, *mappingGen,
+                    hasActiveSecTok ? &activeSecTok : nullptr, confirmedCommittedWritable,
+                    cpuBacking, titleOffset, rb);
+                if (physicalLayout && !rb.CaptureSelectivePhysicalLayout(std::move(physicalLayout))) {
+                    g_selectiveUavProf.capFail.fetch_add(1ull, std::memory_order_relaxed);
+                    outcome.allHandledCleanly = false;
+                    continue;
+                }
             }
             validateTimer.Stop();
             ScopedPhaseTimer stageRecordTimer(profile.boundedStageRecordTicks, &profile.boundedStageRecordCalls);
@@ -4461,27 +6514,54 @@ void PrepareBoundedComputeUavReadbacks(
             }
             UINT64 stagingOffset = 0ull;
             if (!device || !SmallReadbackStagingPool::Instance().AcquireSlice(
-                    device, 2ull * bytes, rb.readback, stagingOffset) || !rb.readback) continue;
+                    device, 2ull * bytes, rb.readback, stagingOffset) || !rb.readback) {
+                outcome.allHandledCleanly = false;
+                continue;
+            }
             rb.hostFootprint.Offset = stagingOffset + bytes;
             rb.compareBeforeOffset = stagingOffset;
             RecordSelectiveUavReadback(list, *side, std::move(rb));
-            ++budget.count;
-            budget.bytes += bytes;
+            budget.Record(bytes);
+            outcome.checkRbCount = true;
+            outcome.checkBufMutEpoch = true;
+            outcome.TrackSectionEpochToken(&activeSecTok, hasActiveSecTok);
         }
     };
 
     for (const auto& writer : writers) {
         if (!budget.Fits(0ull)) break;
         if (!writer.resource || writer.end == UINT64_MAX || writer.begin >= writer.end) continue;
+        const size_t curRbCount = side ? side->placedBufferReadbacks.size() : 0u;
+        if (tls->boundedListSeenCache.Contains(
+                &list, writer.resource, writer.begin, writer.end,
+                recGen, prefixCount, bufMutEpoch, sideDestroyEpoch, *mappingGen, curRbCount)) {
+            continue;
+        }
         ScopedPhaseTimer metadataTimer(profile.boundedMetadataTicks, &profile.boundedMetadataCalls);
         ScarlettResourceAddressRegistry::SpanMetadata meta{};
-        if (!registry.TryPeekByNativeMetadata(writer.resource, meta)) continue;
+        if (!registry.TryPeekByNativeMetadata(writer.resource, meta)) {
+            tls->boundedListSeenCache.Insert(BoundedReadbackListSeenCache::Entry{
+                &list, writer.resource, writer.begin, writer.end, recGen, prefixCount,
+                bufMutEpoch, sideDestroyEpoch, *mappingGen, 0u, {}, false, true, false, false});
+            continue;
+        }
+        BindingOutcome outcome{};
         if (!meta.hasOtherNativeBindings) {
             metadataTimer.Stop();
-            recordBinding(writer, meta);
+            recordBinding(writer, meta, outcome);
         } else if (SUCCEEDED(registry.CollectBufferMetadataByNative(writer.resource, bindings))) {
             metadataTimer.Stop();
-            for (const auto& binding : bindings) recordBinding(writer, binding);
+            for (const auto& binding : bindings) recordBinding(writer, binding, outcome);
+        } else {
+            outcome.allHandledCleanly = false;
+        }
+        if (outcome.allHandledCleanly && budget.Fits(0ull)) {
+            const size_t finalRbCount = side ? side->placedBufferReadbacks.size() : 0u;
+            tls->boundedListSeenCache.Insert(BoundedReadbackListSeenCache::Entry{
+                &list, writer.resource, writer.begin, writer.end, recGen, prefixCount,
+                bufMutEpoch, sideDestroyEpoch, *mappingGen, finalRbCount,
+                outcome.sectionEpoch, outcome.hasSectionEpoch,
+                outcome.checkBufMutEpoch, outcome.checkXmemMapGen, outcome.checkRbCount});
         }
     }
 }
@@ -4577,40 +6657,293 @@ struct ComputeAliasSnapshot {
         slices.resize(queries.size());
         if (queries.empty()) return S_OK;
 
-        // The caller already owns the registry read view. XMem captures every
-        // source under one mapping/physical read lock, in registry→XMem order.
-        const AliasPropagationTimer timer(g_selectiveUavProf.aliasPlanQueryTicks);
-        const HMODULE module = GetModuleHandleW(L"xmem.dll");
-        if (!module) return S_OK;
-        const auto query = reinterpret_cast<decltype(&XMemCompatQueryPhysicalAliasesBatch)>(
-            GetProcAddress(module, "XMemCompatQueryPhysicalAliasesBatch"));
-        if (!query) return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+        // Fast path: reuse section-epoch-validated (and stable-generation-validated) 4 MiB chunks
+        // from XMemNoPhysicalAliasChunkCache and batch-query ONLY uncached chunks,
+        // with a strict post-batch linearization check across all cached epochs.
+        auto& chunkCache = XMemNoPhysicalAliasChunkCache::Instance();
+        const auto preSnapGen = TryGetStableAliasMappingGeneration();
+        const UINT64 lookupGen = preSnapGen.value_or(0ull);
+        struct UncachedSubQuery {
+            size_t parentQueryIdx = 0u;
+            UINT64 parentRelOffset = 0ull;
+            UINT64 runBegin = 0ull;
+            UINT64 runEnd = 0ull;
+            UINT64 bindingBase = 0ull;
+            UINT64 bindEnd = 0ull;
+        };
+        std::vector<XMemCompatPhysicalAliasQuery> uncachedQueries;
+        std::vector<UncachedSubQuery> uncachedMeta;
+        std::vector<std::vector<XMemCompatPhysicalAliasSpan>> cachedSpansPerQuery(queries.size());
+        std::vector<CmdXMemSectionEpochToken> usedEpochs;
+        auto trackUsedEpoch = [&](const CmdXMemSectionEpochToken& tok) {
+            for (const auto& existing : usedEpochs) {
+                if (existing.sectionSlotId == tok.sectionSlotId &&
+                    existing.firstChunk == tok.firstChunk &&
+                    existing.chunkCount == tok.chunkCount &&
+                    existing.expectedEpochSum == tok.expectedEpochSum) {
+                    return;
+                }
+            }
+            usedEpochs.push_back(tok);
+        };
 
-        UINT32 required = 0u;
-        UINT64 generation = 0ull;
-        for (unsigned attempt = 0u; attempt < 3u; ++attempt) {
-            if (query(queries.data(), static_cast<UINT32>(queries.size()), spans.data(),
-                    static_cast<UINT32>(spans.size()), slices.data(), &required, &generation)) {
-                if (generation == 0ull || required > spans.size()) return E_UNEXPECTED;
-                spans.resize(required);
-                for (size_t i = 0u; i < slices.size(); ++i) {
-                    const auto slice = slices[i];
-                    if (slice.firstSpan > required || slice.spanCount > required - slice.firstSpan) {
-                        return E_UNEXPECTED;
+        bool anyChunkCached = false;
+        bool usedNonSectionChunk = false;
+        for (size_t qIdx = 0u; qIdx < queries.size(); ++qIdx) {
+            const UINT64 qStart = queries[qIdx].startTitleVa;
+            const UINT64 qBytes = static_cast<UINT64>(queries[qIdx].totalBytes);
+            const UINT64 qEnd = qStart + qBytes;
+            const auto& meta = bindings[qIdx];
+            const UINT64 bindingWidth = BufferAliasSourceWidth(meta);
+            UINT64 firstAligned = 0ull, lastAligned = 0ull, bindEnd = 0ull;
+            size_t chunkCount = 0u;
+            if (!XMemNoPhysicalAliasChunkCache::ComputeChunkBounds(
+                    qStart, qBytes, meta.baseAddress, bindingWidth,
+                    firstAligned, lastAligned, bindEnd, chunkCount)) {
+                uncachedQueries.push_back(queries[qIdx]);
+                uncachedMeta.push_back({qIdx, 0ull, qStart, qEnd, meta.baseAddress, meta.baseAddress + bindingWidth});
+                continue;
+            }
+            UINT64 runBegin = 0ull;
+            UINT64 runEnd = 0ull;
+            const auto flushUncached = [&]() {
+                if (runEnd <= runBegin) return;
+                const UINT64 subBegin = (std::max)(runBegin, qStart);
+                const UINT64 subEnd = (std::min)(runEnd, qEnd);
+                const UINT64 savedRunBegin = runBegin;
+                const UINT64 savedRunEnd = runEnd;
+                runBegin = runEnd = 0ull;
+                if (subEnd <= subBegin) return;
+                uncachedQueries.push_back({subBegin, static_cast<SIZE_T>(subEnd - subBegin)});
+                uncachedMeta.push_back({qIdx, subBegin - qStart, savedRunBegin, savedRunEnd, meta.baseAddress, bindEnd});
+            };
+            for (UINT64 a = firstAligned; ; a += XMemNoPhysicalAliasChunkCache::kChunkBytes) {
+                const UINT64 cBegin = (std::max)(a, meta.baseAddress);
+                const UINT64 cEnd = (std::min)(a + XMemNoPhysicalAliasChunkCache::kChunkBytes, bindEnd);
+                const auto cHit = chunkCache.LookupChunk(cBegin, cEnd, 0ull, lookupGen, nullptr);
+                if (cHit.allXmemCached) {
+                    flushUncached();
+                    anyChunkCached = true;
+                    if (cHit.usedSectionEpoch) {
+                        for (uint8_t ti = 0u; ti < cHit.sectionEpochs.count; ++ti) {
+                            trackUsedEpoch(cHit.sectionEpochs.tokens[ti]);
+                        }
+                    } else {
+                        usedNonSectionChunk = true;
                     }
-                    const UINT64 bytes = queries[i].totalBytes;
-                    for (const auto& span : std::span{spans}.subspan(slice.firstSpan, slice.spanCount)) {
-                        if (span.sourceOffset >= bytes || span.bytes == 0ull ||
-                            span.bytes > bytes - span.sourceOffset || span.aliasVa < 0x10000ull ||
-                            span.bytes > UINT64_MAX - span.aliasVa) return E_UNEXPECTED;
+                    if (cHit.hasCachedAliases && cHit.aliasSpans) {
+                        if (!XMemNoPhysicalAliasChunkCache::AppendClippedChunkSpans(
+                                cBegin, *cHit.aliasSpans, qStart, qEnd, cachedSpansPerQuery[qIdx])) {
+                            return E_OUTOFMEMORY;
+                        }
                     }
+                } else {
+                    if (runEnd == 0ull) runBegin = cBegin;
+                    runEnd = cEnd;
+                }
+                if (a == lastAligned) break;
+            }
+            flushUncached();
+        }
+
+        const bool profEnabled = IsPhaseProfileEnabledFast();
+        const auto runBatchQuery = [&](
+            const std::vector<XMemCompatPhysicalAliasQuery>& batchQueries,
+            std::vector<XMemCompatPhysicalAliasSpan>& outSpans,
+            std::vector<XMemCompatPhysicalAliasSlice>& outSlices,
+            UINT64& outGeneration) -> HRESULT {
+            outGeneration = 0ull;
+            outSlices.resize(batchQueries.size());
+            if (batchQueries.empty()) {
+                outSpans.clear();
+                return S_OK;
+            }
+            const AliasPropagationTimer timer(g_selectiveUavProf.aliasPlanQueryTicks);
+            const AliasPropagationTimer snTimer(g_selectiveUavProf.aliasQuerySnTicks);
+            if (profEnabled) {
+                g_selectiveUavProf.aliasQuerySnCalls.fetch_add(1ull, std::memory_order_relaxed);
+                for (const auto& bq : batchQueries) {
+                    RecordAliasMaxQueryBytes(static_cast<UINT64>(bq.totalBytes));
+                }
+            }
+            using BatchQueryFn = decltype(&XMemCompatQueryPhysicalAliasesBatch);
+            static std::atomic<BatchQueryFn> s_cachedBatchQuery{nullptr};
+            static std::atomic<HMODULE> s_checkedMod{nullptr};
+            auto query = s_cachedBatchQuery.load(std::memory_order_acquire);
+            if (!query) {
+                const HMODULE module = GetModuleHandleW(L"xmem.dll");
+                if (!module) {
+                    outSpans.clear();
+                    std::fill(outSlices.begin(), outSlices.end(), XMemCompatPhysicalAliasSlice{});
+                    return S_OK;
+                }
+                if (module != s_checkedMod.load(std::memory_order_acquire)) {
+                    query = reinterpret_cast<BatchQueryFn>(
+                        GetProcAddress(module, "XMemCompatQueryPhysicalAliasesBatch"));
+                    if (query) {
+                        s_cachedBatchQuery.store(query, std::memory_order_release);
+                    }
+                    s_checkedMod.store(module, std::memory_order_release);
+                }
+                if (!query) return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+            }
+            UINT32 required = 0u;
+            UINT64 generation = 0ull;
+            for (unsigned attempt = 0u; attempt < 3u; ++attempt) {
+                if (query(batchQueries.data(), static_cast<UINT32>(batchQueries.size()), outSpans.data(),
+                        static_cast<UINT32>(outSpans.size()), outSlices.data(), &required, &generation)) {
+                    if (generation == 0ull || required > outSpans.size()) return E_UNEXPECTED;
+                    outSpans.resize(required);
+                    for (size_t i = 0u; i < outSlices.size(); ++i) {
+                        const auto slice = outSlices[i];
+                        if (slice.firstSpan > required || slice.spanCount > required - slice.firstSpan) {
+                            return E_UNEXPECTED;
+                        }
+                        const UINT64 bytes = batchQueries[i].totalBytes;
+                        for (const auto& span : std::span{outSpans}.subspan(slice.firstSpan, slice.spanCount)) {
+                            if (span.sourceOffset >= bytes || span.bytes == 0ull ||
+                                span.bytes > bytes - span.sourceOffset || span.aliasVa < 0x10000ull ||
+                                span.bytes > UINT64_MAX - span.aliasVa) return E_UNEXPECTED;
+                        }
+                    }
+                    outGeneration = generation;
+                    return S_OK;
+                }
+                if (generation == 0ull || required <= outSpans.size()) return E_FAIL;
+                outSpans.resize(required);
+            }
+            return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+        };
+
+        if (anyChunkCached) {
+            std::vector<XMemCompatPhysicalAliasSpan> subSpans;
+            std::vector<XMemCompatPhysicalAliasSlice> subSlices;
+            UINT64 subGen = 0ull;
+            const HRESULT subHr = runBatchQuery(uncachedQueries, subSpans, subSlices, subGen);
+            if (FAILED(subHr)) return subHr;
+            // Strict linearization check: every cached section epoch must still be unchanged
+            // AND any non-section-epoch cached chunk must match the exact batch-capture generation.
+            bool allCachedStillValid = true;
+            if (usedNonSectionChunk) {
+                if (!preSnapGen.has_value()) {
+                    allCachedStillValid = false;
+                } else if (subGen != 0ull) {
+                    allCachedStillValid = (subGen == *preSnapGen);
+                } else {
+                    allCachedStillValid = (TryGetStableAliasMappingGeneration() == preSnapGen);
+                }
+            }
+            for (const auto& tok : usedEpochs) {
+                if (!allCachedStillValid) break;
+                if (!IsCmdXMemSectionUnchanged(tok)) {
+                    allCachedStillValid = false;
+                    break;
+                }
+            }
+            if (allCachedStillValid) {
+                for (size_t u = 0u; u < uncachedQueries.size(); ++u) {
+                    const auto& um = uncachedMeta[u];
+                    const auto sl = subSlices[u];
+                    const auto uSpans = std::span{subSpans}.subspan(sl.firstSpan, sl.spanCount);
+                    auto& dstVec = cachedSpansPerQuery[um.parentQueryIdx];
+                    for (const auto& s : uSpans) {
+                        XMemCompatPhysicalAliasSpan adj = s;
+                        adj.sourceOffset += um.parentRelOffset;
+                        dstVec.push_back(adj);
+                    }
+                    if (subGen != 0ull && TryGetStableAliasMappingGeneration() == subGen) {
+                        const UINT64 subBegin = uncachedQueries[u].startTitleVa;
+                        const UINT64 subEnd = subBegin + static_cast<UINT64>(uncachedQueries[u].totalBytes);
+                        for (UINT64 a = um.runBegin & ~(XMemNoPhysicalAliasChunkCache::kChunkBytes - 1ull);
+                             a < um.runEnd; a += XMemNoPhysicalAliasChunkCache::kChunkBytes) {
+                            const UINT64 cBegin = (std::max)(a, um.bindingBase);
+                            const UINT64 cEnd = (std::min)(a + XMemNoPhysicalAliasChunkCache::kChunkBytes, um.bindEnd);
+                            if (cBegin < subBegin || cEnd > subEnd) continue;
+                            XMemNoPhysicalAliasChunkCache::SpanList localSpans;
+                            const bool extracted = XMemNoPhysicalAliasChunkCache::ExtractChunkLocalSpans(
+                                cBegin, cEnd, subBegin, uSpans, localSpans);
+                            CmdXMemSectionEpochSet secSet{};
+                            const bool hasSec = QueryCmdXMemSectionEpochSet(cBegin, cEnd - cBegin, secSet);
+                            if (TryGetStableAliasMappingGeneration() != subGen) break;
+                            if (!extracted) {
+                                chunkCache.StoreChunkHasAlias(cBegin, cEnd, subGen, hasSec ? &secSet : nullptr);
+                            } else if (localSpans.empty()) {
+                                chunkCache.StoreChunk(cBegin, cEnd, subGen, hasSec ? &secSet : nullptr, 0ull, nullptr, false);
+                            } else {
+                                CmdXMemSectionEpochSet combinedSet{};
+                                const bool secAll = hasSec &&
+                                    XMemNoPhysicalAliasChunkCache::CollectAliasSectionEpochs(localSpans, secSet, combinedSet);
+                                if (TryGetStableAliasMappingGeneration() == subGen) {
+                                    chunkCache.StoreChunkWithAliases(
+                                        cBegin, cEnd, subGen, secAll ? &combinedSet : nullptr,
+                                        0ull, nullptr, false, std::move(localSpans));
+                                }
+                            }
+                        }
+                    }
+                }
+                spans.clear();
+                for (size_t qIdx = 0u; qIdx < queries.size(); ++qIdx) {
+                    const size_t first = spans.size();
+                    const auto& qSpans = cachedSpansPerQuery[qIdx];
+                    if (qSpans.size() > UINT32_MAX - first) return E_OUTOFMEMORY;
+                    spans.insert(spans.end(), qSpans.begin(), qSpans.end());
+                    slices[qIdx] = {static_cast<UINT32>(first), static_cast<UINT32>(qSpans.size())};
                 }
                 return S_OK;
             }
-            if (generation == 0ull || required <= spans.size()) return E_FAIL;
-            spans.resize(required);
         }
-        return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+
+        // Full atomic fallback when no chunk was cached or a cached epoch changed mid-capture.
+        UINT64 fullGen = 0ull;
+        const HRESULT fullHr = runBatchQuery(queries, spans, slices, fullGen);
+        if (SUCCEEDED(fullHr) && fullGen != 0ull && TryGetStableAliasMappingGeneration() == fullGen) {
+            for (size_t qIdx = 0u; qIdx < queries.size(); ++qIdx) {
+                const UINT64 qStart = queries[qIdx].startTitleVa;
+                const UINT64 qBytes = static_cast<UINT64>(queries[qIdx].totalBytes);
+                const UINT64 qEnd = qStart + qBytes;
+                const auto& meta = bindings[qIdx];
+                const UINT64 bindingWidth = BufferAliasSourceWidth(meta);
+                UINT64 firstAligned = 0ull, lastAligned = 0ull, bindEnd = 0ull;
+                size_t chunkCount = 0u;
+                if (!XMemNoPhysicalAliasChunkCache::ComputeChunkBounds(
+                        qStart, qBytes, meta.baseAddress, bindingWidth,
+                        firstAligned, lastAligned, bindEnd, chunkCount)) {
+                    continue;
+                }
+                const auto sl = slices[qIdx];
+                const auto qSpans = std::span{spans}.subspan(sl.firstSpan, sl.spanCount);
+                for (UINT64 a = firstAligned; ; a += XMemNoPhysicalAliasChunkCache::kChunkBytes) {
+                    const UINT64 cBegin = (std::max)(a, meta.baseAddress);
+                    const UINT64 cEnd = (std::min)(a + XMemNoPhysicalAliasChunkCache::kChunkBytes, bindEnd);
+                    if (cBegin >= qStart && cEnd <= qEnd) {
+                        XMemNoPhysicalAliasChunkCache::SpanList localSpans;
+                        const bool extracted = XMemNoPhysicalAliasChunkCache::ExtractChunkLocalSpans(
+                            cBegin, cEnd, qStart, qSpans, localSpans);
+                        CmdXMemSectionEpochSet secSet{};
+                        const bool hasSec = QueryCmdXMemSectionEpochSet(cBegin, cEnd - cBegin, secSet);
+                        if (TryGetStableAliasMappingGeneration() != fullGen) break;
+                        if (!extracted) {
+                            chunkCache.StoreChunkHasAlias(cBegin, cEnd, fullGen, hasSec ? &secSet : nullptr);
+                        } else if (localSpans.empty()) {
+                            chunkCache.StoreChunk(cBegin, cEnd, fullGen, hasSec ? &secSet : nullptr, 0ull, nullptr, false);
+                        } else {
+                            CmdXMemSectionEpochSet combinedSet{};
+                            const bool secAll = hasSec &&
+                                XMemNoPhysicalAliasChunkCache::CollectAliasSectionEpochs(localSpans, secSet, combinedSet);
+                            if (TryGetStableAliasMappingGeneration() == fullGen) {
+                                chunkCache.StoreChunkWithAliases(
+                                    cBegin, cEnd, fullGen, secAll ? &combinedSet : nullptr,
+                                    0ull, nullptr, false, std::move(localSpans));
+                            }
+                        }
+                    }
+                    if (a == lastAligned) break;
+                }
+                if (TryGetStableAliasMappingGeneration() != fullGen) break;
+            }
+        }
+        return fullHr;
     }
 
     std::span<const ScarlettResourceAddressRegistry::SpanMetadata> BindingsForWriter(size_t index) const noexcept
@@ -4632,9 +6965,12 @@ HRESULT BuildComputeUavAliasPlan(
     ScarlettCommandList* list, CommandListCoreSideState* side, SelectiveUavTlsCaches& tls,
     UINT64 bufMutEpoch, UINT64 curXmemMapGen, std::span<const ComputeBufferAliasWriter> writers,
     std::vector<ComputeBufferAliasCopy>& copies, ComputeBufferAliasFailure& failure,
-    const ComputeAliasSnapshot* snapshot = nullptr)
+    const ComputeAliasSnapshot* snapshot = nullptr,
+    bool* outUsedGlobalXmemMapGen = nullptr)
 {
+    if (outUsedGlobalXmemMapGen) *outUsedGlobalXmemMapGen = false;
     auto& registry = *list->resourceRegistry;
+    auto& sharedAliasCache = BufferAliasMetaCache::Instance();
     const UINT64 recGen = list->recordingGeneration;
     const UINT64 prefixCount = static_cast<UINT64>(list->recordingPrefixes.size());
     const UINT64 sideDestroyEpoch = g_sideStateDestroyEpoch.load(std::memory_order_acquire);
@@ -4657,19 +6993,28 @@ HRESULT BuildComputeUavAliasPlan(
         const auto matchesSource = [source](const ComputeBufferAliasWriter& writer) noexcept {
             return writer.resource == source;
         };
-        if (!source || std::any_of(previousWriters.begin(), previousWriters.end(), matchesSource) ||
-            (!snapshot && tls.crossAliasSkipCache.Contains(
-                list, source, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch, curXmemMapGen))) {
+        if (!source || std::any_of(previousWriters.begin(), previousWriters.end(), matchesSource)) {
             continue;
         }
         const auto window = snapshot ? snapshot->writerBindings[i].window
                                      : GetAliasWriteWindow(writers.subspan(i), source);
         if (window.Empty()) continue;
+        bool skipUsedSecEpoch = false;
+        if (!snapshot && tls.crossAliasSkipCache.Contains(
+                list, source, window.begin, window.end, recGen, prefixCount, bufMutEpoch,
+                sideDestroyEpoch, curXmemMapGen, &skipUsedSecEpoch)) {
+            if (!skipUsedSecEpoch && outUsedGlobalXmemMapGen) {
+                *outUsedGlobalXmemMapGen = true;
+            }
+            continue;
+        }
         pc_compat::ScarlettResourceAddressRegistry::SpanMetadata meta{};
-        const auto noAliasForList = [&](bool checkEpochs) noexcept {
+        const auto noAliasForList = [&](bool checkEpochs, UINT64 winBegin = 0ull, UINT64 winEnd = UINT64_MAX,
+                                        const CmdXMemSectionEpochSet* secEpochs = nullptr) noexcept {
             if (!snapshot) {
                 tls.crossAliasSkipCache.Insert(
-                    list, source, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch, curXmemMapGen, checkEpochs);
+                    list, source, winBegin, winEnd, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch,
+                    curXmemMapGen, checkEpochs, secEpochs);
             }
         };
         std::vector<ScarlettResourceAddressRegistry::SpanMetadata> multipleBindings;
@@ -4697,28 +7042,39 @@ HRESULT BuildComputeUavAliasPlan(
         }
 
         std::vector<BufferAliasTarget> targets;
-        // A newest-token cache entry only represents the complete source when
-        // it is the resource's sole registration.
-        const bool cacheable = !snapshot && !meta.hasOtherNativeBindings;
+        // BufferAliasMetaCache validates bufMutEpoch, so any registration added/removed on
+        // multi-binding resources invalidates cached entries cleanly.
+        const bool cacheable = !snapshot && meta.token != 0ull;
         const bool coversAllBindings = std::all_of(sourceBindings.begin(), sourceBindings.end(),
             [&](const auto& binding) {
                 return window.Covers(binding.nativeBaseOffset, BufferAliasSourceWidth(binding));
             });
-        const auto* cacheHit = cacheable ? tls.bufferAliasMetaCache.Lookup(
-            source, meta.token, bufMutEpoch, curXmemMapGen) : nullptr;
-        if (cacheHit) {
-            if (cacheHit->status == BufferAliasMetaCache::kNoAlias) {
-                noAliasForList(true);
+        const UINT64 cacheWinBegin = coversAllBindings ? 0ull : window.begin;
+        const UINT64 cacheWinEnd = coversAllBindings ? UINT64_MAX : window.end;
+        BufferAliasMetaCache::Entry cacheHit{};
+        bool cacheUsedSectionEpoch = false;
+        const bool hasCacheHit = cacheable && sharedAliasCache.Lookup(
+            source, meta.token, cacheWinBegin, cacheWinEnd, bufMutEpoch, curXmemMapGen,
+            cacheHit, &cacheUsedSectionEpoch);
+        if (hasCacheHit) {
+            if (!cacheUsedSectionEpoch && outUsedGlobalXmemMapGen) {
+                *outUsedGlobalXmemMapGen = true;
+            }
+            if (cacheHit.status == BufferAliasMetaCache::kNoAlias) {
+                noAliasForList(true, cacheHit.windowBegin, cacheHit.windowEnd,
+                    cacheHit.hasSrcSectionEpoch ? &cacheHit.srcSectionEpochs : nullptr);
                 continue;
             }
             pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry dst{};
-            if (cacheHit->status == BufferAliasMetaCache::kHasAlias && cacheHit->dstNativeRaw &&
-                registry.ResolveByNative(cacheHit->dstNativeRaw, dst) && dst.native.Get() == cacheHit->dstNativeRaw &&
-                dst.token == cacheHit->dstToken && dst.baseAddress == cacheHit->dstBaseAddr &&
-                dst.backingBytes == cacheHit->dstBackingBytes) {
-                targets.push_back({std::move(dst), cacheHit->srcOff, cacheHit->dstOff, cacheHit->ovBytes});
+            if (cacheHit.status == BufferAliasMetaCache::kHasAlias && cacheHit.dstNativeRaw &&
+                registry.ResolveByNative(cacheHit.dstNativeRaw, dst) && dst.native.Get() == cacheHit.dstNativeRaw &&
+                dst.token == cacheHit.dstToken && dst.baseAddress == cacheHit.dstBaseAddr &&
+                dst.backingBytes == cacheHit.dstBackingBytes) {
+                targets.push_back({std::move(dst), cacheHit.srcOff, cacheHit.dstOff, cacheHit.ovBytes});
             }
         }
+        CmdXMemSectionEpochSet srcSectionEpochs{};
+        bool hasSrcSectionEpochs = false;
         const bool resolvedFromCache = !targets.empty();
         if (!resolvedFromCache) {
             // Intersections on the same native resource may refer to the
@@ -4726,40 +7082,97 @@ HRESULT BuildComputeUavAliasPlan(
             const bool hasOtherBindings = snapshot ? snapshot->writerBindings[i].hasOtherBindings
                                                    : meta.hasOtherNativeBindings;
             const auto* const excluded = hasOtherBindings ? nullptr : source;
+            bool anyBindingUsedGlobalMapGen = false;
+            bool allBindingsHadSectionEpochs = true;
+            CmdXMemSectionEpochSet collectedBindingEpochs{};
+            size_t overlappedBindings = 0u;
+            size_t singleOverlappedIdx = 0u;
             for (size_t j = 0u; j < sourceBindings.size(); ++j) {
                 const auto& binding = sourceBindings[j];
-                const auto queryWindow = window.ClipTo(binding.nativeBaseOffset, BufferAliasSourceWidth(binding));
+                const UINT64 bindingWidth = BufferAliasSourceWidth(binding);
+                const auto queryWindow = window.ClipTo(binding.nativeBaseOffset, bindingWidth);
                 if (queryWindow.Empty()) continue;
+                ++overlappedBindings;
+                singleOverlappedIdx = j;
                 UINT64 titleStart = 0ull;
                 const HRESULT rangeHr = GetBufferAliasTitleStart(binding, queryWindow, titleStart);
                 if (FAILED(rangeHr)) {
                     failure = {"collect-targets", current};
                     return rangeHr;
                 }
+                bool bindingUsedGlobalMapGen = false;
+                CmdXMemSectionEpochSet bindingEpochs{};
                 const HRESULT collectHr = snapshot
                     ? ResolveBufferAliasTargets(registry, &snapshot->registry, titleStart, queryWindow,
                         excluded, snapshot->SpansForBinding(i, j), targets)
                     : CollectBufferAliasTargets(registry, titleStart, queryWindow,
-                        excluded, bufMutEpoch, curXmemMapGen, tls.aliasScratch, targets);
+                        excluded, binding.baseAddress, bindingWidth,
+                        bufMutEpoch, curXmemMapGen, tls.aliasScratch, targets, &bindingUsedGlobalMapGen,
+                        &bindingEpochs);
                 if (FAILED(collectHr)) {
                     failure = {"collect-targets", current};
                     return collectHr;
                 }
+                if (bindingUsedGlobalMapGen) {
+                    anyBindingUsedGlobalMapGen = true;
+                }
+                if (bindingEpochs.Empty() || !collectedBindingEpochs.TryMergeFrom(bindingEpochs)) {
+                    allBindingsHadSectionEpochs = false;
+                }
+            }
+            if (anyBindingUsedGlobalMapGen && outUsedGlobalXmemMapGen) {
+                *outUsedGlobalXmemMapGen = true;
+            }
+            if (cacheable) {
+                if (allBindingsHadSectionEpochs && !collectedBindingEpochs.Empty()) {
+                    srcSectionEpochs = collectedBindingEpochs;
+                    hasSrcSectionEpochs = true;
+                } else if (overlappedBindings == 1u) {
+                    const auto& binding = sourceBindings[singleOverlappedIdx];
+                    const auto secWindow = window.ClipTo(binding.nativeBaseOffset, BufferAliasSourceWidth(binding));
+                    UINT64 secTitleStart = 0ull;
+                    if (!secWindow.Empty() &&
+                        SUCCEEDED(GetBufferAliasTitleStart(binding, secWindow, secTitleStart))) {
+                        hasSrcSectionEpochs = QueryCmdXMemSectionEpochSet(
+                            secTitleStart, secWindow.end - secWindow.begin, srcSectionEpochs);
+                    }
+                }
             }
             MergeEquivalentBufferAliasTargets(targets);
+            // Strip no-op self-identity targets so multi-binding/projected resources with
+            // zero cross-alias peers populate both BufferAliasMetaCache and crossAliasSkipCache.
+            if (!targets.empty() && hasOtherBindings) {
+                const auto selfTiles = GetWritableBufferTileLayout(*source);
+                std::erase_if(targets, [&](const BufferAliasTarget& t) noexcept {
+                    auto* const dst = t.resolved.native.Get();
+                    if (!dst || t.ovBytes == 0ull) return true;
+                    if (dst == source) {
+                        if (t.srcOff == t.dstOff) return true;
+                        if (selfTiles && selfTiles->MapsSameStorage(t.srcOff, t.dstOff, t.ovBytes)) return true;
+                    }
+                    return false;
+                });
+            }
         }
-        // Both caches describe all registrations of a resource. A narrow
-        // observation must not suppress a later write outside its window.
-        if (cacheable && coversAllBindings && !resolvedFromCache) {
+        // Cache both full-buffer and bounded-window observations (bounded entries carry exact
+        // [windowBegin, windowEnd) so a narrow observation never suppresses writes outside it).
+        if (cacheable && !resolvedFromCache) {
             BufferAliasMetaCache::Entry cached{};
             cached.srcNative = source;
             cached.srcToken = meta.token;
+            cached.windowBegin = cacheWinBegin;
+            cached.windowEnd = cacheWinEnd;
             cached.bufMutEpoch = bufMutEpoch;
             cached.xmemMapGen = curXmemMapGen;
+            if (hasSrcSectionEpochs) {
+                cached.srcSectionEpochs = srcSectionEpochs;
+                cached.hasSrcSectionEpoch = true;
+            }
             if (targets.empty()) {
                 cached.status = BufferAliasMetaCache::kNoAlias;
-                tls.bufferAliasMetaCache.Insert(cached);
-                noAliasForList(true);
+                sharedAliasCache.Insert(cached);
+                noAliasForList(true, cacheWinBegin, cacheWinEnd,
+                    hasSrcSectionEpochs ? &srcSectionEpochs : nullptr);
                 continue;
             }
             if (targets.size() == 1u) {
@@ -4772,28 +7185,39 @@ HRESULT BuildComputeUavAliasPlan(
                 cached.srcOff = target.srcOff;
                 cached.dstOff = target.dstOff;
                 cached.ovBytes = target.ovBytes;
-                tls.bufferAliasMetaCache.Insert(cached);
+                if (target.resolved.baseAddress >= 0x10000ull && target.resolved.backingBytes > 0ull) {
+                    cached.hasDstSectionEpoch = QueryCmdXMemSectionEpochSet(
+                        target.resolved.baseAddress, target.resolved.backingBytes, cached.dstSectionEpochs);
+                }
+                sharedAliasCache.Insert(cached);
             }
         }
 
         if (targets.empty()) {
-            if (coversAllBindings) noAliasForList(true);
+            noAliasForList(true, cacheWinBegin, cacheWinEnd,
+                hasSrcSectionEpochs ? &srcSectionEpochs : nullptr);
             continue;
         }
+        g_selectiveUavProf.aliasTargetsFound.fetch_add(targets.size(), std::memory_order_relaxed);
         const auto sourceHeapClass = QueryHeapTransitionClassCached(source, side);
         if (sourceHeapClass == HeapTransitionClass::Readback || sourceHeapClass == HeapTransitionClass::Unknown) {
+            g_selectiveUavProf.aliasRejSrcHeap.fetch_add(targets.size(), std::memory_order_relaxed);
             noAliasForList(false);
             continue;
         }
         for (const auto& target : targets) {
             auto* const destination = target.resolved.native.Get();
             if (!destination || !target.ovBytes ||
-                (source == destination && target.srcOff == target.dstOff)) continue;
+                (source == destination && target.srcOff == target.dstOff)) {
+                g_selectiveUavProf.aliasRejSameStor.fetch_add(1ull, std::memory_order_relaxed);
+                continue;
+            }
             const auto& dstDesc = target.resolved.desc;
             const UINT64 sourceWidth = sourceBindings.front().desc.Width;
             if (dstDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
                 (dstDesc.Flags & D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE) != 0u ||
                 target.srcOff >= sourceWidth || target.dstOff >= dstDesc.Width) {
+                g_selectiveUavProf.aliasRejNonBuf.fetch_add(1ull, std::memory_order_relaxed);
                 continue;
             }
             const UINT64 overlapBytes = (std::min)({target.ovBytes, sourceWidth - target.srcOff,
@@ -4801,7 +7225,10 @@ HRESULT BuildComputeUavAliasPlan(
             const auto tiles = source == destination ? GetWritableBufferTileLayout(*source) : nullptr;
             // Once the complete target is proven to alias the same storage,
             // every writer's intersection with that target does as well.
-            if (tiles && tiles->MapsSameStorage(target.srcOff, target.dstOff, overlapBytes)) continue;
+            if (tiles && tiles->MapsSameStorage(target.srcOff, target.dstOff, overlapBytes)) {
+                g_selectiveUavProf.aliasRejSameStor.fetch_add(1ull, std::memory_order_relaxed);
+                continue;
+            }
             for (const auto& writer : writers.subspan(i)) {
                 if (!matchesSource(writer)) continue;
                 const UINT64 begin = (std::max)(writer.begin, target.srcOff);
@@ -4812,7 +7239,10 @@ HRESULT BuildComputeUavAliasPlan(
                 if (source == destination) {
                     // The enclosing range can span an unwritten hole with a
                     // different mapping. Check the actual writer in that case.
-                    if (tiles && tiles->MapsSameStorage(begin, dstBegin, end - begin)) continue;
+                    if (tiles && tiles->MapsSameStorage(begin, dstBegin, end - begin)) {
+                        g_selectiveUavProf.aliasRejSameStor.fetch_add(1ull, std::memory_order_relaxed);
+                        continue;
+                    }
                     // Different storage for the same guest bytes cannot be
                     // made coherent inside this dispatch by a later copy.
                     failure = {"same-native-offset-conflict", {source, begin, end, writer.shadow},
@@ -4831,7 +7261,10 @@ HRESULT BuildComputeUavAliasPlan(
                     failure = {"destination-writer", {source, begin, end, writer.shadow}, *competingWriter};
                     return DXGI_ERROR_UNSUPPORTED;
                 }
-                if (!CanTransitionCommonCopyResource(destination, side)) continue;
+                if (!CanTransitionCommonCopyResource(destination, side)) {
+                    g_selectiveUavProf.aliasRejNonTrans.fetch_add(1ull, std::memory_order_relaxed);
+                    continue;
+                }
 
                 bool duplicate = false;
                 for (const auto& copy : copies) {
@@ -4931,15 +7364,19 @@ try
     for (unsigned attempt = 0u; attempt < kOptimisticAttempts; ++attempt) {
         const UINT64 bufferEpoch = registry.BufferMutationEpoch();
         const auto mappingGeneration = TryGetStableAliasMappingGeneration();
-        if ((bufferEpoch & 1ull) != 0ull || !mappingGeneration) {
-            detail = {mappingGeneration ? "registry-writing" : "mapping-unstable"};
+        bool usedGlobalMapGen = false;
+        if ((bufferEpoch & 1ull) != 0ull) {
+            detail = {"registry-writing"};
             hr = kSnapshotChanged;
         } else {
-            hr = BuildComputeUavAliasPlan(list, side, *tls, bufferEpoch, *mappingGeneration, writers, copies, detail);
+            hr = BuildComputeUavAliasPlan(
+                list, side, *tls, bufferEpoch, mappingGeneration.value_or(0ull),
+                writers, copies, detail, nullptr, &usedGlobalMapGen);
         }
         if (SUCCEEDED(hr) || hr == DXGI_ERROR_UNSUPPORTED) {
             const bool registryChanged = registry.BufferMutationEpoch() != bufferEpoch;
-            const bool mappingChanged = TryGetStableAliasMappingGeneration() != mappingGeneration;
+            const bool mappingChanged = usedGlobalMapGen &&
+                (!mappingGeneration || TryGetStableAliasMappingGeneration() != mappingGeneration);
             if (registryChanged || mappingChanged) {
                 detail = {registryChanged ? "registry-changed" : "mapping-changed"};
                 hr = kSnapshotChanged;
@@ -5023,7 +7460,7 @@ void PropagateSelectiveComputeUavCrossAliases(
         barriers.Restore(list->desktop.Get());
         // Publish exactly the bytes covered by the recorded copies.
         for (const auto& copy : copies.subspan(first, next - first)) {
-            pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(
+            RecordDeferredOrImmediateBufferGpuWrite(
                 destination, copy.dstOffset, copy.dstOffset + copy.bytes);
         }
         // The command list invalidates the affected resource's live indirect
@@ -5050,6 +7487,11 @@ bool FormatSelectiveUavReadbackProfile(char* outBuf, size_t outBufBytes, double 
     };
     const double aliasPlanMs = loadMs(g_selectiveUavProf.aliasPlanTicks);
     const double aliasCopyMs = loadMs(g_selectiveUavProf.aliasCopyTicks);
+    const auto rbProf = pc_compat::SnapshotPlacedBufferReadbackProfTicks();
+    UINT64 urEnt = 0ull, urBytes = 0ull, urRetEnt = 0ull, urRetBytes = 0ull;
+    UINT64 urMiss = 0ull, urEv = 0ull, urIfEv = 0ull;
+    pc_compat::scarlett_compute::SnapshotUmaRootPoolGlobalDiag(
+        urEnt, urBytes, urRetEnt, urRetBytes, urMiss, urEv, urIfEv);
     const int n = std::snprintf(
         outBuf, outBufBytes,
         "[pc_compat][uav_rb_prof] prep=%.2fms(meta=%.2f acc=%.2f cap=%.2f stg=%.2f rec=%.2f) "
@@ -5060,8 +7502,14 @@ bool FormatSelectiveUavReadbackProfile(char* outBuf, size_t outBufBytes, double 
         "aliasPlanQueryMs=%.2f aliasPlanResolveMs=%.2f aliasPlanSnapshotMs=%.2f "
         // Bounded times are nested under prep. Each subphase counts its own attempts.
         "bounded=%llu(%.2fms) boundedMeta=%llu(%.2fms) boundedCoverage=%llu(%.2fms) "
-        "boundedProbe=%llu(%.2fms) boundedAlias=%llu(%.2fms) boundedValidate=%llu(%.2fms) "
-        "boundedStageRecord=%llu(%.2fms)\n",
+        "boundedProbe=%llu(%.2fms) boundedAlias=%llu(%.2fms) boundedValidate=%llu(%.2fms[res=%.2f acc=%.2f capTpl=%.2f capMiss=%.2f]) "
+        "boundedStageRecord=%llu(%.2fms) "
+        "capDet(reval=%llu/%llu fp0=%llu/%llu fp1=%llu[priv=%llu alias=%llu id=%.2f vq=%.2f sec=%.2f] slow=%llu[%.2f]) "
+        "postUav(g=%llu ov=%llu t=%llu/%llu def=%llu imm=%llu) "
+        "aq(mc=%llu/%.1f sc=%llu/%.1f pr=%llu/%.1f sn=%llu/%.1f nc=%llu ns=%llu ov=%llu mk=%llu) "
+        "aliasRej(t=%llu src=%llu nb=%llu sm=%llu nt=%llu) "
+        "uR(e=%llu m=%.1f r=%llu/%.1f mi=%llu ev=%llu if=%llu) "
+        "plRb(c=%llu ok=%llu noP=%llu h=%llu up=%llu big=%llu prep=%llu)\n",
         loadMs(g_selectiveUavProf.prepTicks),
         loadMs(g_selectiveUavProf.metaTicks),
         loadMs(g_selectiveUavProf.accessTicks),
@@ -5093,7 +7541,56 @@ bool FormatSelectiveUavReadbackProfile(char* outBuf, size_t outBufBytes, double 
         loadCount(g_selectiveUavProf.boundedProbeCalls), loadMs(g_selectiveUavProf.boundedProbeTicks),
         loadCount(g_selectiveUavProf.boundedAliasCalls), loadMs(g_selectiveUavProf.boundedAliasTicks),
         loadCount(g_selectiveUavProf.boundedValidateCalls), loadMs(g_selectiveUavProf.boundedValidateTicks),
-        loadCount(g_selectiveUavProf.boundedStageRecordCalls), loadMs(g_selectiveUavProf.boundedStageRecordTicks));
+        loadMs(g_selectiveUavProf.boundedValResolveTicks),
+        loadMs(g_selectiveUavProf.boundedValAccTicks),
+        loadMs(g_selectiveUavProf.boundedValCapTplTicks),
+        loadMs(g_selectiveUavProf.boundedValCapMissTicks),
+        loadCount(g_selectiveUavProf.boundedStageRecordCalls), loadMs(g_selectiveUavProf.boundedStageRecordTicks),
+        static_cast<unsigned long long>(rbProf.capRevalOk),
+        static_cast<unsigned long long>(rbProf.capRevalFail),
+        static_cast<unsigned long long>(rbProf.capFp0Hits),
+        static_cast<unsigned long long>(rbProf.capFp0ProbeFails),
+        static_cast<unsigned long long>(rbProf.capFp1Ok),
+        static_cast<unsigned long long>(rbProf.capFp1Priv),
+        static_cast<unsigned long long>(rbProf.capFp1Alias),
+        static_cast<double>(rbProf.capFp1IdTicks) * msPerTick,
+        static_cast<double>(rbProf.capFp1VqTicks) * msPerTick,
+        static_cast<double>(rbProf.capFp1SecEpTicks) * msPerTick,
+        static_cast<unsigned long long>(rbProf.capSlowOk),
+        static_cast<double>(rbProf.capSlowTicks) * msPerTick,
+        loadCount(g_postDispatchUavProf.globalCalls),
+        loadCount(g_postDispatchUavProf.overflowGlobalCalls),
+        loadCount(g_postDispatchUavProf.targetedCalls),
+        loadCount(g_postDispatchUavProf.targetedBarriers),
+        loadCount(g_postDispatchUavProf.deferredCalls),
+        loadCount(g_postDispatchUavProf.immediateCalls),
+        loadCount(g_selectiveUavProf.aliasQueryMcCalls), loadMs(g_selectiveUavProf.aliasQueryMcTicks),
+        loadCount(g_selectiveUavProf.aliasQueryScCalls), loadMs(g_selectiveUavProf.aliasQueryScTicks),
+        loadCount(g_selectiveUavProf.aliasQueryPrCalls), loadMs(g_selectiveUavProf.aliasQueryPrTicks),
+        loadCount(g_selectiveUavProf.aliasQuerySnCalls), loadMs(g_selectiveUavProf.aliasQuerySnTicks),
+        loadCount(g_selectiveUavProf.aliasNoChunkRange),
+        loadCount(g_selectiveUavProf.aliasNoSecEpoch),
+        loadCount(g_selectiveUavProf.aliasOverflowSpans),
+        static_cast<unsigned long long>(g_selectiveUavProf.aliasMaxQueryBytes.load(std::memory_order_relaxed) >> 10u),
+        loadCount(g_selectiveUavProf.aliasTargetsFound),
+        loadCount(g_selectiveUavProf.aliasRejSrcHeap),
+        loadCount(g_selectiveUavProf.aliasRejNonBuf),
+        loadCount(g_selectiveUavProf.aliasRejSameStor),
+        loadCount(g_selectiveUavProf.aliasRejNonTrans),
+        static_cast<unsigned long long>(urEnt),
+        static_cast<double>(urBytes) / (1024.0 * 1024.0),
+        static_cast<unsigned long long>(urRetEnt),
+        static_cast<double>(urRetBytes) / (1024.0 * 1024.0),
+        static_cast<unsigned long long>(urMiss),
+        static_cast<unsigned long long>(urEv),
+        static_cast<unsigned long long>(urIfEv),
+        loadCount(g_placedTexRbDiag.calls),
+        loadCount(g_placedTexRbDiag.ok),
+        loadCount(g_placedTexRbDiag.rejNoProxy),
+        loadCount(g_placedTexRbDiag.rejPrelimHeap),
+        loadCount(g_placedTexRbDiag.rejUploadOrHeap),
+        loadCount(g_placedTexRbDiag.rejTooLarge),
+        loadCount(g_placedTexRbDiag.rejPrepare));
     return n > 0;
 }
 

@@ -292,8 +292,42 @@ void ScarlettDescriptorBridge::WriteRawTwinToHandles(const Heap& heap, ID3D12Res
     // owner: without a pre-sync entry, RecordUavShadowPreSync never copies source bytes
     // into the DEFAULT-heap shadow and shaders read 100% zeros.
     const bool hasEntryOwner = (outEntry != nullptr && !outEntry->shadowResource);
-    if (!build() || (needsShadow && (!hasEntryOwner || !GetOrCreateUnalignedRawBufferShadow(
-            resource, start, bytes, uav, shadow, /*poolOwned=*/false)))) {
+    const bool builtOk = build();
+    const bool shadowFailed = builtOk && needsShadow &&
+        (!hasEntryOwner || !GetOrCreateUnalignedRawBufferShadow(
+            resource, start, bytes, uav, shadow, /*poolOwned=*/false));
+    if (!builtOk || shadowFailed) {
+        if (shadowFailed) {
+            static std::atomic<uint64_t> s_rawTwinShadowNullCount{0ull};
+            const uint64_t n = s_rawTwinShadowNullCount.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
+            if (n <= 16ull || (n & (n - 1ull)) == 0ull) {
+                char buf[256]{};
+                std::snprintf(
+                    buf, sizeof(buf),
+                    "[pc_compat] raw_twin_unaligned_shadow_null count=%llu uav=%u hasOwner=%u start=%llu bytes=%llu\r\n",
+                    static_cast<unsigned long long>(n),
+                    uav ? 1u : 0u,
+                    hasEntryOwner ? 1u : 0u,
+                    static_cast<unsigned long long>(start),
+                    static_cast<unsigned long long>(bytes));
+                ::OutputDebugStringA(buf);
+                wchar_t path[1024]{};
+                constexpr wchar_t kSuffix[] = L".descriptors.txt";
+                constexpr DWORD kCap = static_cast<DWORD>(std::size(path) - std::size(kSuffix));
+                const DWORD len = ::GetEnvironmentVariableW(L"PC_COMPAT_TELEMETRY_FILE", path, kCap);
+                if (len > 0u && len < kCap) {
+                    std::memcpy(path + len, kSuffix, sizeof(kSuffix));
+                    HANDLE file = ::CreateFileW(
+                        path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                    if (file != INVALID_HANDLE_VALUE) {
+                        DWORD written = 0u;
+                        ::WriteFile(file, buf, static_cast<DWORD>(std::strlen(buf)), &written, nullptr);
+                        ::CloseHandle(file);
+                    }
+                }
+            }
+        }
         CopyNullRawTwinToHandle(heap, staging);
         CopyNullRawTwinToHandle(heap, visible);
         return;

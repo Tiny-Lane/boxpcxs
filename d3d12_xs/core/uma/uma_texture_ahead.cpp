@@ -58,6 +58,7 @@ pc_compat::pool_core::PooledBufferRecycler::Config MakeAheadStagingPoolConfig() 
     cfg.policy.bucketAlignBytes = 64ull * 1024ull;
     cfg.policy.maxReuseMultiplier = 1u;
     cfg.policy.budgetKind = pc_compat::pool_core::PoolBudgetKind::Staging;
+    cfg.policy.stagingSub = pc_compat::ScarlettVramBudget::StagingSub::TexAhead;
     return cfg;
 }
 
@@ -879,6 +880,7 @@ UmaTextureAheadUploader::MappedUploadChunk::~MappedUploadChunk() noexcept
         if (trackedInBudget) {
             if (const auto budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance()) {
                 budget->RecordStagingFree(capacityBytes);
+                budget->RecordStagingSubFree(pc_compat::ScarlettVramBudget::StagingSub::TexAhead, capacityBytes);
             }
             trackedInBudget = false;
         }
@@ -1048,6 +1050,7 @@ HRESULT UmaTextureAheadUploader::AcquireStagingSlice(
     if (!chunk->pooled) {
         if (const auto budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance()) {
             budget->RecordStagingAlloc(chunk->capacityBytes);
+            budget->RecordStagingSubAlloc(pc_compat::ScarlettVramBudget::StagingSub::TexAhead, chunk->capacityBytes);
             chunk->trackedInBudget = true;
         }
     }
@@ -2578,7 +2581,8 @@ UINT64 TrimIdleTranslatedAsyncStaging(UINT64 keepFloorBytes) noexcept
 {
     UINT64 trimmed = 0ull;
     static_cast<void>(TranslatedAsyncUploadManager::Instance().VisitActive(
-        [&](pc_compat::Rdna2AsyncTextureUploader*, UmaTextureAheadUploader* copy) noexcept {
+        [&](pc_compat::Rdna2AsyncTextureUploader* det, UmaTextureAheadUploader* copy) noexcept {
+            if (det) trimmed += det->TrimIdleStaging(keepFloorBytes == 0ull);
             if (copy) trimmed += copy->TrimIdleStaging(keepFloorBytes);
             return S_OK;
         }));

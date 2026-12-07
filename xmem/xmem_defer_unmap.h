@@ -22,10 +22,10 @@ namespace pc_compat::xmem {
 struct SectionBlock;
 struct XMemState;
 
-// Default bounded backpressure threshold for background deferred unmaps (192 MiB).
+// Default bounded backpressure threshold for background deferred unmaps (64 MiB).
 // When pending deferred unmap bytes would exceed this cap, callers fall back to
 // synchronous UnmapViewOfFile2 so VA / commit never balloons.
-inline constexpr SIZE_T kDefaultDeferUnmapMaxPendingBytes = 192u * 1024u * 1024u;
+inline constexpr SIZE_T kDefaultDeferUnmapMaxPendingBytes = 64u * 1024u * 1024u;
 inline constexpr SIZE_T kMinDeferUnmapMaxPendingBytes = 16u * 1024u * 1024u;
 inline constexpr SIZE_T kMaxDeferUnmapMaxPendingBytes = 1024u * 1024u * 1024u;
 

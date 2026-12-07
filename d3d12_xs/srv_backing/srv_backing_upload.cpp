@@ -503,7 +503,9 @@ UINT64 ScarlettSrvBackingResolver::TrimUmaBuffersTo(UINT64 targetBytes) noexcept
     evictedKeepAlive.clear();
     srv_backing::UmaUploadRecyclePool::Instance().ForgetDropped(droppedRetired);
     srv_backing::UmaUploadRecyclePool::Instance().TrimTo(this, targetBytes == 0ull ? 0ull : (targetBytes / 2ull));
-    srv_backing::TrimUmaBufferSlabPoolForOwner(this);
+    const bool hardSlabTrim = (targetBytes == 0ull);
+    const bool urgentDetachedFlush = (targetBytes <= 32ull * 1024ull * 1024ull);
+    evictedBytes += srv_backing::TrimUmaBufferSlabPoolForOwner(this, false, hardSlabTrim, urgentDetachedFlush);
     droppedRetired.clear();
     if (budget) {
         if (droppedTexBytes) budget->RecordSrvTextureFree(droppedTexBytes);
