@@ -2176,6 +2176,8 @@ bool UmaRootBufferPool::ResolveWithBounds(
                 } else if (keepSuffix) {
                     suffixBackingBytes = prevBackingBytes;
                 }
+                const auto prevHold = prevIt->second;
+                std::unique_lock<std::mutex> prevCohLock(prevHold->coherencyMutex, std::try_to_lock);
                 if (keepSuffix) {
                     const UINT64 suffixOffset = suffixBegin - prevBegin;
                     auto suffixEntry = std::make_shared<PoolEntryData>();
@@ -2213,6 +2215,21 @@ bool UmaRootBufferPool::ResolveWithBounds(
                         }
                     }
                     suffixEntry->committedSpanCount = suffixSpanCount;
+                    if (prevCohLock.owns_lock() &&
+                        (suffixOffset & (kCoherencyPageBytes - 1ull)) == 0ull &&
+                        !prevEntry.pageHashes.empty() &&
+                        prevEntry.pageHashes.size() == prevEntry.pageHashValid.size()) {
+                        const size_t startPage = static_cast<size_t>(suffixOffset >> kCoherencyPageShift);
+                        const size_t sufPages = static_cast<size_t>(
+                            (suffixEntry->sizeBytes + kCoherencyPageBytes - 1ull) >> kCoherencyPageShift);
+                        if (startPage < prevEntry.pageHashes.size() && sufPages > 0u) {
+                            const size_t copyCount = (std::min)(sufPages, prevEntry.pageHashes.size() - startPage);
+                            suffixEntry->pageHashes.assign(sufPages, 0ull);
+                            suffixEntry->pageHashValid.assign(sufPages, 0u);
+                            std::copy_n(prevEntry.pageHashes.data() + startPage, copyCount, suffixEntry->pageHashes.data());
+                            std::copy_n(prevEntry.pageHashValid.data() + startPage, copyCount, suffixEntry->pageHashValid.data());
+                        }
+                    }
                     deferredSuffixEntry = std::move(suffixEntry);
                 }
                 if (keepPrefix) {
@@ -2249,6 +2266,25 @@ bool UmaRootBufferPool::ResolveWithBounds(
                         }
                     }
                     prefixEntry->committedSpanCount = prefixSpanCount;
+                    if (prevCohLock.owns_lock() &&
+                        !prevEntry.pageHashes.empty() &&
+                        prevEntry.pageHashes.size() == prevEntry.pageHashValid.size()) {
+                        const size_t prePages = static_cast<size_t>(
+                            (prefixEntry->sizeBytes + kCoherencyPageBytes - 1ull) >> kCoherencyPageShift);
+                        if (prePages > 0u) {
+                            const size_t copyCount = (std::min)(prePages, prevEntry.pageHashes.size());
+                            prefixEntry->pageHashes.assign(prePages, 0ull);
+                            prefixEntry->pageHashValid.assign(prePages, 0u);
+                            std::copy_n(prevEntry.pageHashes.data(), copyCount, prefixEntry->pageHashes.data());
+                            std::copy_n(prevEntry.pageHashValid.data(), copyCount, prefixEntry->pageHashValid.data());
+                            if ((prefixEntry->sizeBytes & (kCoherencyPageBytes - 1ull)) != 0ull) {
+                                prefixEntry->pageHashValid.back() = 0u;
+                            }
+                        }
+                    }
+                    if (prevCohLock.owns_lock()) {
+                        prevCohLock.unlock();
+                    }
                     prevIt->second->evicted.store(true, std::memory_order_release);
                     totalBytes_ = (totalBytes_ >= prevBackingBytes)
                         ? (totalBytes_ - prevBackingBytes)
@@ -2256,12 +2292,18 @@ bool UmaRootBufferPool::ResolveWithBounds(
                     totalBytes_ += prefixEntry->backingBytes;
                     prevIt->second = std::move(prefixEntry);
                 } else if (deferredSuffixEntry) {
+                    if (prevCohLock.owns_lock()) {
+                        prevCohLock.unlock();
+                    }
                     prevIt->second->evicted.store(true, std::memory_order_release);
                     entries_.erase(prevIt);
                     totalBytes_ = (totalBytes_ >= prevBackingBytes)
                         ? (totalBytes_ - prevBackingBytes)
                         : 0ull;
                 } else {
+                    if (prevCohLock.owns_lock()) {
+                        prevCohLock.unlock();
+                    }
                     auto victim = std::move(prevIt->second);
                     entries_.erase(prevIt);
                     RetireEntryLocked(std::move(victim));
@@ -2723,12 +2765,29 @@ void UmaRootBufferPool::RefreshCpuUpdatedSrvRange(
     std::array<PendingPageHash, 64u> pendingHashes{};
     size_t pendingHashCount = 0u;
 
+    const UINT64 resGpuBase = entry.resource->GetGPUVirtualAddress();
+    const UINT64 dstBaseOff = (resGpuBase != 0ull && entry.gpuVa > resGpuBase)
+        ? (entry.gpuVa - resGpuBase) : 0ull;
     auto flushDirtyBatch = [&]() noexcept {
         if (dirtySliceCount == 0u) {
             return;
         }
+        // UploadUmaSlices uses slice.offset for both chunkCpuBase + slice.offset and
+        // CopyBufferRegion dstOffset. For split suffixEntry / trimFront > 0 entries where
+        // entry.gpuVa > resource->GetGPUVirtualAddress(), shift chunkCpuBase down and
+        // slice.offset up by dstBaseOff so GPU writes land at dstBaseOff (never offset 0!).
+        if (dstBaseOff != 0ull) {
+            if (entry.cpuBase < dstBaseOff) {
+                dirtySliceCount = 0u;
+                pendingHashCount = 0u;
+                return;
+            }
+            for (size_t i = 0u; i < dirtySliceCount; ++i) {
+                dirtySlices[i].offset += dstBaseOff;
+            }
+        }
         if (UploadUmaSlices(
-                device, entry.resource.Get(), entry.cpuBase,
+                device, entry.resource.Get(), entry.cpuBase - dstBaseOff,
                 std::span<const UploadSlice>(dirtySlices.data(), dirtySliceCount))) {
             for (size_t i = 0u; i < pendingHashCount; ++i) {
                 entry.pageHashes[pendingHashes[i].pageIdx] = pendingHashes[i].hash;

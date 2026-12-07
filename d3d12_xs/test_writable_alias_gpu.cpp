@@ -2867,18 +2867,23 @@ bool RunM1BudgetAndInPlaceSafetyChecks(ID3D12Device* optionalDevice) noexcept {
             }
         }
 
-        // 3f. Verify LRU/FIFO cold-static-slab rotation at the 256 MiB static L0 ceiling:
-        //     rotates oldest cold static slab instead of spilling into the 64 MiB dynamic ring,
-        //     sets IsColdStaticSlabEvictionInProgress() during cold-static mirror eviction,
-        //     and recycles freed static slabs with zero dynamic detaches or spills.
+        // 3f. Verify cold-static-slab rotation at the 192 MiB (24-slab) static L0 ceiling:
+        //     - First 12 boot/global static slabs are pinned and NEVER rotated out.
+        //     - Rotation #1 rotates oldest non-pinned slab (slab 12), sets
+        //       IsColdStaticSlabEvictionInProgress() during mirror eviction, and recycles cleanly.
+        //     - Rotation #2 reuses the recycled slab with zero spills/dyn detaches and prioritizes
+        //       a partially-dead low-live-ratio slab (slab 18, 33% live) ahead of older 100%-live slab 13.
         if (slabOk) {
             if (pc_compat::srv_backing::IsColdStaticSlabEvictionInProgress()) {
                 std::fputs("FAIL: IsColdStaticSlabEvictionInProgress unexpectedly true before eviction\n", stderr);
                 slabOk = false;
             }
-            // 4 MiB - 4 KiB guarantees exactly 2 slices fit per 8 MiB slab even with
+            // 2.5 MiB guarantees exactly 3 slices fit per 8 MiB slab even with
             // <= 768 B congruence padding on arbitrary VirtualAlloc 64 KiB addresses.
-            constexpr SIZE_T kRotBufBytes = (4u * 1024u * 1024u) - 4096u;
+            constexpr SIZE_T kRotBufBytes = 2560u * 1024u;
+            constexpr uint32_t kSlicesPerSlab = 3u;
+            constexpr uint32_t kStaticL0SlabCap = 24u;
+            constexpr uint32_t kPinnedBootSlabs = 12u;
             auto* const rotMem = static_cast<std::byte*>(
                 VirtualAlloc(nullptr, 4u * 1024u * 1024u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
             if (!rotMem) {
@@ -2891,6 +2896,7 @@ bool RunM1BudgetAndInPlaceSafetyChecks(ID3D12Device* optionalDevice) noexcept {
                 std::vector<ComPtr<ID3D12Resource>> keptSlabs;
                 struct ColdEvictProbe {
                     std::vector<ComPtr<ID3D12Resource>>* kept = nullptr;
+                    std::vector<ID3D12Resource*> evicted;
                     std::atomic<uint32_t> calls{0u};
                     std::atomic<bool> sawColdFlag{false};
                 } evictProbe{&keptSlabs};
@@ -2901,6 +2907,9 @@ bool RunM1BudgetAndInPlaceSafetyChecks(ID3D12Device* optionalDevice) noexcept {
                             p->sawColdFlag.store(true, std::memory_order_relaxed);
                         }
                         p->calls.fetch_add(1u, std::memory_order_relaxed);
+                        if (res) {
+                            p->evicted.push_back(res);
+                        }
                         if (p->kept && res) {
                             for (auto& k : *p->kept) {
                                 if (k.Get() == res) {
@@ -2910,7 +2919,7 @@ bool RunM1BudgetAndInPlaceSafetyChecks(ID3D12Device* optionalDevice) noexcept {
                         }
                     },
                     &evictProbe);
-                const auto decodeFresh4M = [&](uint32_t tag, ComPtr<ID3D12Resource>& outRes) -> bool {
+                const auto decodeFreshSlice = [&](uint32_t tag, ComPtr<ID3D12Resource>& outRes) -> bool {
                     std::memcpy(rotMem, &tag, sizeof(tag));
                     pc_compat::srv_backing::InvalidateUmaBufferSlabPoolRanges(&rotRange, 1u);
                     ScarlettDescriptorBridge::NativeSrv srv{};
@@ -2920,18 +2929,30 @@ bool RunM1BudgetAndInPlaceSafetyChecks(ID3D12Device* optionalDevice) noexcept {
                     outRes = std::move(srv.resource);
                     return SUCCEEDED(hr) && outRes != nullptr;
                 };
-                // Fill all 32 static L0 slabs (32 x 8 MiB = 256 MiB ceiling, 2 x (4 MiB - 4 KiB) per slab).
-                for (uint32_t i = 0u; i < 64u && slabOk; ++i) {
+                // Fill all 24 static L0 slabs (24 x 8 MiB = 192 MiB ceiling, 3 x 2.5 MiB per slab).
+                for (uint32_t i = 0u; i < kStaticL0SlabCap * kSlicesPerSlab && slabOk; ++i) {
                     ComPtr<ID3D12Resource> r;
-                    if (!decodeFresh4M(0x1000u + i, r)) {
+                    if (!decodeFreshSlice(0x1000u + i, r)) {
                         slabOk = false;
                         break;
                     }
                     keptSlabs.push_back(std::move(r));
                 }
+                std::vector<ID3D12Resource*> pinnedBootPtrs;
+                ID3D12Resource* slab12Ptr = nullptr;
+                ID3D12Resource* slab13Ptr = nullptr;
+                ID3D12Resource* slab18Ptr = nullptr;
+                if (slabOk && keptSlabs.size() == kStaticL0SlabCap * kSlicesPerSlab) {
+                    for (uint32_t s = 0u; s < kPinnedBootSlabs; ++s) {
+                        pinnedBootPtrs.push_back(keptSlabs[s * kSlicesPerSlab].Get());
+                    }
+                    slab12Ptr = keptSlabs[12u * kSlicesPerSlab].Get();
+                    slab13Ptr = keptSlabs[13u * kSlicesPerSlab].Get();
+                    slab18Ptr = keptSlabs[18u * kSlicesPerSlab].Get();
+                }
                 const auto atFull = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
-                if (!slabOk || atFull.liveStaticSlabs != 32ull ||
-                    atFull.liveStaticL0Bytes != 256ull * 1024ull * 1024ull ||
+                if (!slabOk || atFull.liveStaticSlabs != kStaticL0SlabCap ||
+                    atFull.liveStaticL0Bytes != 192ull * 1024ull * 1024ull ||
                     atFull.staticRotated != 0ull ||
                     atFull.staticCapSpills != 0ull || atFull.totalDynDetached != 0ull) {
                     std::fprintf(stderr, "FAIL: cold-rotation setup mismatch (st=%llu l0=%llu rot=%llu sp=%llu dDet=%llu)\n",
@@ -2942,20 +2963,32 @@ bool RunM1BudgetAndInPlaceSafetyChecks(ID3D12Device* optionalDevice) noexcept {
                                  static_cast<unsigned long long>(atFull.totalDynDetached));
                     slabOk = false;
                 }
-                // Age all 32 slabs past kMinStaticRotateAgeMs (2000 ms), then trigger rotation #1.
+                const auto wasEvicted = [&](ID3D12Resource* ptr) -> bool {
+                    for (ID3D12Resource* e : evictProbe.evicted) {
+                        if (e == ptr) return true;
+                    }
+                    return false;
+                };
+                const auto flushColdDetached = [&]() {
+                    pc_compat::srv_backing::FlushUmaBufferSlabPoolDetachedForOwner(resolver.get(), 0ull);
+                    pc_compat::srv_backing::FlushUmaBufferSlabPoolDetachedForOwner(resolver.get(), 0ull);
+                    ::Sleep(160u);
+                    pc_compat::srv_backing::FlushUmaBufferSlabPoolDetachedForOwner(resolver.get(), 0ull);
+                };
+                // Age all 24 slabs past kMinStaticRotateAgeMs (2000 ms), then trigger rotation #1.
                 if (slabOk) {
                     ::Sleep(2050u);
-                    ComPtr<ID3D12Resource> rot1a;
-                    ComPtr<ID3D12Resource> rot1b;
-                    if (!decodeFresh4M(0x2001u, rot1a) || !decodeFresh4M(0x2002u, rot1b)) {
-                        slabOk = false;
-                    } else {
-                        keptSlabs.push_back(std::move(rot1a));
-                        keptSlabs.push_back(std::move(rot1b));
+                    for (uint32_t j = 0u; j < kSlicesPerSlab && slabOk; ++j) {
+                        ComPtr<ID3D12Resource> rot1;
+                        if (!decodeFreshSlice(0x2001u + j, rot1)) {
+                            slabOk = false;
+                        } else {
+                            keptSlabs.push_back(std::move(rot1));
+                        }
                     }
                     const auto afterRot1 = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
-                    if (!slabOk || afterRot1.liveStaticSlabs != 32ull ||
-                        afterRot1.liveStaticL0Bytes != 256ull * 1024ull * 1024ull ||
+                    if (!slabOk || afterRot1.liveStaticSlabs != kStaticL0SlabCap ||
+                        afterRot1.liveStaticL0Bytes != 192ull * 1024ull * 1024ull ||
                         afterRot1.staticRotated != 1ull ||
                         afterRot1.detachedStaticSlabs != 1ull ||
                         afterRot1.staticCapSpills != 0ull ||
@@ -2970,28 +3003,38 @@ bool RunM1BudgetAndInPlaceSafetyChecks(ID3D12Device* optionalDevice) noexcept {
                         slabOk = false;
                     }
                 }
-                // Mature detached cold static slab -> verify IsColdStaticSlabEvictionInProgress()
-                // inside callback and verify slab recycles cleanly into recycledStaticL0Slabs_.
+                // Mature detached cold static slab -> verify boot slabs 0..11 were skipped,
+                // slab 12 was rotated out with IsColdStaticSlabEvictionInProgress()==true, and recycled.
                 if (slabOk) {
-                    pc_compat::srv_backing::FlushUmaBufferSlabPoolDetachedForOwner(resolver.get(), 0ull);
-                    pc_compat::srv_backing::FlushUmaBufferSlabPoolDetachedForOwner(resolver.get(), 0ull);
-                    ::Sleep(160u);
-                    pc_compat::srv_backing::FlushUmaBufferSlabPoolDetachedForOwner(resolver.get(), 0ull);
+                    flushColdDetached();
                     const auto afterFlush = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
+                    bool evictedAnyPinned = false;
+                    for (ID3D12Resource* bp : pinnedBootPtrs) {
+                        if (wasEvicted(bp)) {
+                            evictedAnyPinned = true;
+                            break;
+                        }
+                    }
                     if (!evictProbe.sawColdFlag.load(std::memory_order_relaxed) ||
                         pc_compat::srv_backing::IsColdStaticSlabEvictionInProgress() ||
-                        afterFlush.detachedStaticSlabs != 0ull) {
-                        std::fprintf(stderr, "FAIL: cold static eviction flush mismatch (sawCold=%u sDet=%llu calls=%u)\n",
+                        afterFlush.detachedStaticSlabs != 0ull ||
+                        evictedAnyPinned ||
+                        !wasEvicted(slab12Ptr)) {
+                        std::fprintf(stderr, "FAIL: cold static eviction #1 mismatch (sawCold=%u sDet=%llu pinnedEvict=%u slab12Evict=%u)\n",
                                      evictProbe.sawColdFlag.load(std::memory_order_relaxed) ? 1u : 0u,
                                      static_cast<unsigned long long>(afterFlush.detachedStaticSlabs),
-                                     evictProbe.calls.load(std::memory_order_relaxed));
+                                     evictedAnyPinned ? 1u : 0u,
+                                     wasEvicted(slab12Ptr) ? 1u : 0u);
                         slabOk = false;
                     }
                 }
-                // Trigger rotation #2 -> must reuse recycled static slab with zero spills/dyn detaches.
+                // Drop 2 of 3 refs on slab 18 (33% live < 50%), then trigger rotation #2 ->
+                // must reuse recycled slab with zero spills/dyn detaches and evict slab 18 ahead of slab 13.
                 if (slabOk) {
+                    keptSlabs[18u * kSlicesPerSlab + 0u].Reset();
+                    keptSlabs[18u * kSlicesPerSlab + 1u].Reset();
                     ComPtr<ID3D12Resource> rot2;
-                    if (!decodeFresh4M(0x2003u, rot2)) {
+                    if (!decodeFreshSlice(0x2010u, rot2)) {
                         slabOk = false;
                     } else {
                         keptSlabs.push_back(std::move(rot2));
@@ -3004,6 +3047,28 @@ bool RunM1BudgetAndInPlaceSafetyChecks(ID3D12Device* optionalDevice) noexcept {
                                      static_cast<unsigned long long>(afterRot2.staticCapSpills),
                                      static_cast<unsigned long long>(afterRot2.totalDynDetached));
                         slabOk = false;
+                    }
+                    if (slabOk) {
+                        flushColdDetached();
+                        const auto afterFlush2 = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
+                        bool evictedAnyPinned = false;
+                        for (ID3D12Resource* bp : pinnedBootPtrs) {
+                            if (wasEvicted(bp)) {
+                                evictedAnyPinned = true;
+                                break;
+                            }
+                        }
+                        if (afterFlush2.detachedStaticSlabs != 0ull ||
+                            evictedAnyPinned ||
+                            !wasEvicted(slab18Ptr) ||
+                            wasEvicted(slab13Ptr)) {
+                            std::fprintf(stderr, "FAIL: low-live-ratio cold static eviction #2 mismatch (sDet=%llu pinnedEvict=%u slab18=%u slab13=%u)\n",
+                                         static_cast<unsigned long long>(afterFlush2.detachedStaticSlabs),
+                                         evictedAnyPinned ? 1u : 0u,
+                                         wasEvicted(slab18Ptr) ? 1u : 0u,
+                                         wasEvicted(slab13Ptr) ? 1u : 0u);
+                            slabOk = false;
+                        }
                     }
                 }
                 resolver->SetTextureEvictionCallback(nullptr, nullptr);

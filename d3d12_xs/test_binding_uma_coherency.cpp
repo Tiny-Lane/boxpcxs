@@ -15917,13 +15917,15 @@ static int TestPhase30R14UmaCoherencyFixes()
         }
     }
 
-    // Part I (R18 UmaRootBufferPool uavNeedsSplitOfSrv disjoint suffix & firstSrvCpuVa clamp):
+    // Part I (R18+R19 UmaRootBufferPool uavNeedsSplitOfSrv disjoint suffix, firstSrvCpuVa clamp,
+    // and real-GPU RefreshCpuUpdatedSrvRange dstBaseOff coherency):
     // When a pure-SRV resolve at +0x10000 walks backward to cover [+0x00000, +0x40000), a
     // subsequent UAV resolve at +0x08000 (< +0x10000) MUST:
     //   1) receive a disjoint ID3D12Resource* clamped to [+0x08000, +0x10000) (not swallowing +0x10000);
     //   2) preserve the disjoint pure-SRV suffix [+0x10000, +0x40000) reusing the original SRV resource;
-    //   3) keep subsequent SRV(+0x10000) and UAV(+0x08000) on distinct resources (0 root-view-alias)
-    //      with exact activeBytes accounting across Clear().
+    //   3) refresh CPU writes into suffixEntry at its exact GPU dstBaseOff (+0x10000) without
+    //      clobbering prefixEntry at resource offset 0 (verified via real GPU CopyBufferRegion readback!);
+    //   4) keep activeBytes exact across Clear().
     {
         constexpr SIZE_T kTileBytes = 256u * 1024u;
         constexpr SIZE_T kAllocBytes = 2u * kTileBytes;
@@ -15932,6 +15934,12 @@ static int TestPhase30R14UmaCoherencyFixes()
         if (!rawMem) return 2;
         std::memset(rawMem, 0x3C, kAllocBytes);
         const UINT64 baseVa = (reinterpret_cast<UINT64>(rawMem) + (kTileBytes - 1ull)) & ~(kTileBytes - 1ull);
+        auto* const baseBytes = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(baseVa));
+        constexpr uint32_t kPrefixSentinel = 0x11223344u;
+        constexpr uint32_t kSuffixInit = 0x55667788u;
+        constexpr uint32_t kSuffixUpdated = 0xCAFEBABEu;
+        std::memcpy(baseBytes + 0x00000u, &kPrefixSentinel, sizeof(kPrefixSentinel));
+        std::memcpy(baseBytes + 0x10000u, &kSuffixInit, sizeof(kSuffixInit));
 
         pc_compat::scarlett_compute::UmaRootBufferPool pool(
             kTileBytes, 4ull * 1024ull * 1024ull);
@@ -15939,6 +15947,10 @@ static int TestPhase30R14UmaCoherencyFixes()
         const bool okSrv1 = pool.Resolve(device.Get(), baseVa + 0x10000ull, D3D12_ROOT_PARAMETER_TYPE_SRV, srv1);
         const auto statsAfterSrv = pool.GetStats();
         const bool okUav1 = pool.Resolve(device.Get(), baseVa + 0x08000ull, D3D12_ROOT_PARAMETER_TYPE_UAV, uav1);
+        // Mutate suffix CPU memory AFTER split and resolve suffixEntry -> RefreshCpuUpdatedSrvRange
+        // MUST upload kSuffixUpdated to resource offset +0x10000 (NOT offset 0!).
+        std::memcpy(baseBytes + 0x10000u, &kSuffixUpdated, sizeof(kSuffixUpdated));
+        MarkDirectStorageDirtyRange(baseVa + 0x10000ull, 4096ull);
         const bool okSrv2 = pool.Resolve(device.Get(), baseVa + 0x10000ull, D3D12_ROOT_PARAMETER_TYPE_SRV, srv2);
         const bool okPre = pool.Resolve(device.Get(), baseVa + 0x02000ull, D3D12_ROOT_PARAMETER_TYPE_SRV, srvPre);
         const auto statsAfterSplit = pool.GetStats();
@@ -15968,6 +15980,40 @@ static int TestPhase30R14UmaCoherencyFixes()
                 static_cast<unsigned long long>(statsAfterSrv.activeBytes + uav1.desc.Width));
             return 1;
         }
+        // Real-GPU readback oracle: verify prefix offset 0 is STILL kPrefixSentinel (not clobbered!)
+        // and suffix offset +0x10000 received kSuffixUpdated!
+        ComPtr<ID3D12Resource> rbI;
+        ComPtr<ID3D12CommandAllocator> allocI;
+        ComPtr<ID3D12GraphicsCommandList> listI;
+        if (!makeBuf(64ull, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, rbI) ||
+            FAILED(device->CreateCommandAllocator(qd.Type, IID_PPV_ARGS(allocI.GetAddressOf()))) ||
+            FAILED(device->CreateCommandList(0u, qd.Type, allocI.Get(), nullptr, IID_PPV_ARGS(listI.GetAddressOf())))) {
+            return 2;
+        }
+        const UINT64 sufDstOff = srv2.gpuVirtualAddress - srv1.resource->GetGPUVirtualAddress();
+        listI->CopyBufferRegion(rbI.Get(), 0ull, srv1.resource.Get(), 0ull, sizeof(uint32_t));
+        listI->CopyBufferRegion(rbI.Get(), 16ull, srv1.resource.Get(), sufDstOff, sizeof(uint32_t));
+        if (FAILED(listI->Close())) return 2;
+        {
+            ID3D12CommandList* exec[]{listI.Get()};
+            queue->ExecuteCommandLists(1u, exec);
+            if (!waitQueue()) return 2;
+        }
+        void* rbMappedI = nullptr;
+        const D3D12_RANGE rdI{0u, 32u};
+        const D3D12_RANGE wrNoneI{0u, 0u};
+        if (FAILED(rbI->Map(0u, &rdI, &rbMappedI)) || !rbMappedI) return 2;
+        uint32_t gotPrefix = 0u, gotSuffix = 0u;
+        std::memcpy(&gotPrefix, static_cast<const uint8_t*>(rbMappedI) + 0u, sizeof(gotPrefix));
+        std::memcpy(&gotSuffix, static_cast<const uint8_t*>(rbMappedI) + 16u, sizeof(gotSuffix));
+        rbI->Unmap(0u, &wrNoneI);
+        if (gotPrefix != kPrefixSentinel || gotSuffix != kSuffixUpdated) {
+            std::printf("FAIL: PHASE30 Part I suffix RefreshCpuUpdatedSrvRange dstBaseOff mismatch "
+                "(prefix=0x%08X exp=0x%08X suffix=0x%08X exp=0x%08X sufDstOff=0x%llX)\n",
+                gotPrefix, kPrefixSentinel, gotSuffix, kSuffixUpdated,
+                static_cast<unsigned long long>(sufDstOff));
+            return 1;
+        }
         srv1 = {};
         uav1 = {};
         srv2 = {};
@@ -15979,7 +16025,7 @@ static int TestPhase30R14UmaCoherencyFixes()
         }
     }
 
-    std::puts("PASS: PHASE30 R15..R18 UMA coherency, dom=2 subPageHashes, direct-bindless revival, backward MEM_MAPPED walk, and UAV-SRV split suffix verified");
+    std::puts("PASS: PHASE30 R15..R19 UMA coherency, dom=2 subPageHashes, direct-bindless revival, backward MEM_MAPPED walk, and UAV-SRV split suffix GPU readback verified");
     return 0;
 }
 
