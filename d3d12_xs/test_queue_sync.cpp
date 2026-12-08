@@ -75,8 +75,10 @@ static bool TestTextureStateAndAliasEpoch(ID3D12Device& device)
     ID3D12Resource* const bound[]{twin.Get(), twin.Get()};
     const auto sync = [&]() {
         return aliases.SyncBoundTwins(&device, list.Get(), 1, bound, 2, &retained,
-            nullptr, 0, +[](void* ctx, ID3D12Resource* res) noexcept {
-                return static_cast<States*>(ctx)->Lookup(res);
+            nullptr, 0, +[](void* ctx, ID3D12Resource* res, std::span<const D3D12_RESOURCE_STATES>& subs) noexcept {
+                const auto view = static_cast<States*>(ctx)->LookupStates(res);
+                subs = view.subresources;
+                return view.uniform;
             }, &states);
     };
     auto& tracker = pc_compat::GpuWrittenResourceTracker::Instance();
@@ -116,6 +118,8 @@ static bool TestTextureStateAndAliasEpoch(ID3D12Device& device)
     ok &= SUCCEEDED(states.EnsureAttachments(*list.Get(), device, keepMipZero));
     states.Restore(*list.Get(), keepMipZero);
     ok &= states.Lookup(source.Get(), 0u) == copySource && states.Lookup(source.Get(), 1u) == common;
+    aliases.MarkSourceWritten(source.Get());
+    ok &= sync() == 1 && sync() == 0; // The next restore uses the tracker's original mixed states.
 
     states.RestoreResource(*list.Get(), source.Get());
     states.Restore(*list.Get());

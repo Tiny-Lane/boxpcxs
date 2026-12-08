@@ -670,8 +670,8 @@ void CheckRelaxedFormatCasting(ID3D12Device& device, ID3D12InfoQueue* iq)
 void CheckGpuLightingView(ID3D12Device& device, ID3D12InfoQueue* iq, HMODULE d3d12)
 {
     namespace fx = test_fixtures;
-    constexpr UINT16 slices = 257u;
-    static_assert(slices > srv_backing::CrossFormatAliasTwinRegistry::kMaxSubresources);
+    constexpr UINT16 largeArray = 257u;
+    static_assert(largeArray > srv_backing::CrossFormatAliasTwinRegistry::kMaxSubresources);
     static_assert(view_reconcile_detail::IsDirectTextureCopyPackedHdrPair(kUint, kRgb9e5));
     static_assert(view_reconcile_detail::IsDirectTextureCopyPackedHdrPair(kRgb9e5, kUint));
     static_assert(!view_reconcile_detail::IsDirectTextureCopyPackedHdrPair(DXGI_FORMAT_R32_TYPELESS, kRgb9e5));
@@ -730,10 +730,16 @@ void CheckGpuLightingView(ID3D12Device& device, ID3D12InfoQueue* iq, HMODULE d3d
                               (16u << 27) | (16u << 18) | (336u << 9) | 448u};
     constexpr float expected[2][4] = {{0.5f, 0.25f, 0.125f, 1.0f}, {1.75f, 1.3125f, 0.0625f, 1.0f}};
     auto& registry = srv_backing::CrossFormatAliasTwinRegistry::Instance();
-    for (const bool cast : {false, true}) {
+    enum class Path { TypedTwin, StagedTwin, Cast };
+    for (const auto path : {Path::TypedTwin, Path::StagedTwin, Path::Cast}) {
+        const bool cast = path == Path::Cast;
         if (cast && !SupportsRelaxedFormatCasting(device)) continue;
+        const bool staged = path == Path::StagedTwin;
+        const char* label = cast ? "cast" : staged ? "staged twin" : "typed twin";
+        const UINT16 slices = staged ? 3u : largeArray;
         const auto props = fx::HeapProps(D3D12_HEAP_TYPE_DEFAULT);
-        const auto desc = fx::Texture2DDesc(4u, 4u, kUint, 1u, slices, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        const auto desc = fx::Texture2DDesc(4u, 4u, staged ? DXGI_FORMAT_R32_TYPELESS : kUint,
+            1u, slices, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         ComPtr<ID3D12Resource> source, backing, output, readback;
         if (cast) {
             bool usedCast = false;
@@ -765,8 +771,9 @@ void CheckGpuLightingView(ID3D12Device& device, ID3D12InfoQueue* iq, HMODULE d3d
         fx::CommandQueueFixture commands;
         CHECK(SUCCEEDED(commands.Initialize(&device, D3D12_COMMAND_LIST_TYPE_COMPUTE, false)));
         auto* list = commands.List();
-        const auto transition = [&](ID3D12Resource* res, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
-            const auto barrier = fx::TransitionBarrier(res, from, to);
+        const auto transition = [&](ID3D12Resource* res, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to,
+                                    UINT sub = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES) {
+            const auto barrier = fx::TransitionBarrier(res, from, to, sub);
             list->ResourceBarrier(1u, &barrier);
         };
         ID3D12DescriptorHeap* heaps[]{heap.Get()};
@@ -783,11 +790,41 @@ void CheckGpuLightingView(ID3D12Device& device, ID3D12InfoQueue* iq, HMODULE d3d
             if (!cast) {
                 registry.MarkSourceWritten(source.Get());
                 ID3D12Resource* bound[]{backing.Get()};
-                const auto sync = [&] {
-                    return registry.SyncBoundTwins(&device, list, 1ull, bound, 1u, &retained, nullptr, 0u,
-                        +[](void*, ID3D12Resource*) noexcept { return D3D12_RESOURCE_STATE_UNORDERED_ACCESS; });
+                struct SourceStates {
+                    D3D12_RESOURCE_STATES uniform;
+                    std::span<const D3D12_RESOURCE_STATES> perSubresource;
                 };
-                CHECK(sync() == 1u && sync() == 0u);
+                const auto sync = [&](SourceStates query) {
+                    return registry.SyncBoundTwins(&device, list, 1ull, bound, 1u, &retained, nullptr, 0u,
+                        +[](void* ctx, ID3D12Resource*, std::span<const D3D12_RESOURCE_STATES>& states) noexcept {
+                            const auto& q = *static_cast<SourceStates*>(ctx);
+                            states = q.perSubresource;
+                            return q.uniform;
+                        }, &query);
+                };
+                constexpr auto uavState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                if (pass == 0u) {
+                    CHECK(sync({uavState, {}}) == 1u && sync({uavState, {}}) == 0u);
+                } else {
+                    const auto readBits = D3D12_RESOURCE_STATE_COPY_SOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                    transition(source.Get(), uavState, readBits, 0u);
+                    transition(source.Get(), uavState, D3D12_RESOURCE_STATE_COMMON, 1u);
+                    std::vector<D3D12_RESOURCE_STATES> actual(slices, uavState);
+                    actual[0] = readBits;
+                    actual[1] = D3D12_RESOURCE_STATE_COMMON;
+                    const auto full = std::span<const D3D12_RESOURCE_STATES>(actual);
+                    constexpr auto unknown = static_cast<D3D12_RESOURCE_STATES>(UINT_MAX);
+                    const auto unsupported = registry.GetStats().skippedUnsupported;
+                    CHECK(sync({unknown, {}}) == 0u && sync({unknown, full.first(slices - 1u)}) == 0u);
+                    actual.back() = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE; // illegal on this compute list
+                    CHECK(sync({unknown, full}) == 0u);
+                    CHECK(registry.GetStats().skippedUnsupported == unsupported + 3u);
+                    actual.back() = uavState;
+                    CHECK(sync({unknown, full}) == 1u && sync({unknown, full}) == 0u);
+                    // A guessed ALL_SUBRESOURCES barrier or failed restoration is a debug error.
+                    transition(source.Get(), readBits, uavState, 0u);
+                    transition(source.Get(), D3D12_RESOURCE_STATE_COMMON, uavState, 1u);
+                }
             }
             const auto before = cast ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_COMMON;
             transition(backing.Get(), before, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -797,6 +834,7 @@ void CheckGpuLightingView(ID3D12Device& device, ID3D12InfoQueue* iq, HMODULE d3d
             list->Dispatch(1u, 1u, 1u);
             transition(backing.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, before);
         }
+        transition(source.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
         transition(output.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
         list->CopyBufferRegion(readback.Get(), 0ull, output.Get(), 0ull, sizeof(expected));
         if (!cast) registry.OnCommandListClosing(list, 1ull);
@@ -806,14 +844,14 @@ void CheckGpuLightingView(ID3D12Device& device, ID3D12InfoQueue* iq, HMODULE d3d
         CHECK(SUCCEEDED(fx::ReadbackBufferBytes(readback.Get(), 0, seen, sizeof(seen))));
         for (UINT i = 0; i < 2; ++i) {
             if (!std::equal(std::begin(seen[i]), std::end(seen[i]), std::begin(expected[i]))) {
-                std::fprintf(stderr, "GPU HDR %s pass %u: RGBA = %g %g %g %g\n", cast ? "cast" : "twin",
+                std::fprintf(stderr, "GPU HDR %s pass %u: RGBA = %g %g %g %g\n", label,
                     i, seen[i][0], seen[i][1], seen[i][2], seen[i][3]);
                 CHECK(false);
             }
         }
         if (!cast) registry.OnSourceDestroyed(source.Get());
-        std::printf("PASS: GPU HDR %s, slice %u, two UAV writes sampled as expected RGBA.\n",
-            cast ? "cast" : "twin", unsigned(slices - 1u));
+        std::printf("PASS: GPU HDR %s, slice %u, two UAV writes sampled as expected RGBA%s.\n",
+            label, unsigned(slices - 1u), cast ? "" : "; mixed states restored, incomplete/illegal metadata rejected");
     }
 }
 

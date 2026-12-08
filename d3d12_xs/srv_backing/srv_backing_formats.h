@@ -628,7 +628,8 @@ public:
     static constexpr UINT64 kMaxStagingBytes = 64ull * 1024ull * 1024ull;
     static constexpr size_t kListShardCount = 64u;
 
-    using StateLookupFn = D3D12_RESOURCE_STATES (*)(void* ctx, ID3D12Resource* res) noexcept;
+    using StateLookupFn = D3D12_RESOURCE_STATES (*)(void* ctx, ID3D12Resource* res,
+        std::span<const D3D12_RESOURCE_STATES>& subresources) noexcept;
     using RetainExtraFn = void (*)(void* ctx, IUnknown* obj) noexcept;
 
     static CrossFormatAliasTwinRegistry& Instance() noexcept;
@@ -690,9 +691,9 @@ public:
     // deduplicated per open recording while the source write epoch is unchanged.
     // Cross-list skipping is unsafe because Close order can differ from GPU
     // execution order. Serialize recording and closing of each native list.
-    // A null state lookup requires known COMMON sources. A lookup must return a
-    // uniform legacy state. Exclusions apply with the
-    // lookup for active attachments. Pass no exclusions for compute UAVs.
+    // A null lookup requires a known COMMON source. Otherwise supply its uniform
+    // state, or borrow all mip/slice states until SyncBoundTwins returns; the
+    // scalar is ignored for a nonempty span. Exclude active graphics attachments.
     // Raw bindings only sync cache-owned twins.
     // If no transfer vector is supplied, the caller must retain the copy
     // operands through GPU completion.

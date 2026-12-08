@@ -1,6 +1,7 @@
 #include "binding_internal.h"
 #include "cmdlist_binding_internal.h"
 #include "root_buffer_range.h"
+#include "../cmdlist/cmdlist_core_internal.h"
 #include "../uma/uma_buffer_refresh.h"
 #include "../uma/uma_native_root_cbv.h"
 #include "../../scarlett_gpu_written_tracker.h"
@@ -126,8 +127,13 @@ UINT SyncBoundAliasTwins(ScarlettCommandList& list, ID3D12GraphicsCommandList* d
     }
     return registry.SyncBoundTwins(list.cachedDesktopDevice.Get(), desktop, list.recordingGeneration,
         twins, count, &list.transferResources, excluded.data(), static_cast<UINT>(excluded.size()),
-        +[](void* context, ID3D12Resource* resource) noexcept {
-            return static_cast<ScarlettCommandList*>(context)->textureStates.Lookup(resource);
+        +[](void* context, ID3D12Resource* resource, std::span<const D3D12_RESOURCE_STATES>& subresources) noexcept {
+            auto& owner = *static_cast<ScarlettCommandList*>(context);
+            // Only reached for a dirty, non-excluded source; do not flush a clean-table hit.
+            cmdlist_core_detail::FlushPendingBarriersIfAny(&owner);
+            const auto states = owner.textureStates.LookupStates(resource);
+            subresources = states.subresources;
+            return states.uniform;
         }, &list, retain, retain ? &list : nullptr);
 }
 

@@ -28,6 +28,37 @@ D3D12_RESOURCE_BARRIER AllSubresourcesTransition(
     return barrier;
 }
 
+// All registered pairs are single-plane. Volume depth is not an array slice.
+UINT SinglePlaneSubresourceCount(const D3D12_RESOURCE_DESC& desc) noexcept
+{
+    const UINT slices = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1u : desc.DepthOrArraySize;
+    return slices * desc.MipLevels;
+}
+
+// Mixed states cannot use an ALL_SUBRESOURCES barrier with a guessed before
+// state. Batch just the subresources that do not already allow a copy read.
+void TransitionMixedSource(ID3D12GraphicsCommandList& list, ID3D12Resource* source,
+    std::span<const D3D12_RESOURCE_STATES> states, bool restore) noexcept
+{
+    D3D12_RESOURCE_BARRIER barriers[32];
+    UINT count = 0u;
+    for (UINT sub = 0u; sub < states.size(); ++sub) {
+        const auto prior = states[sub];
+        if ((prior & D3D12_RESOURCE_STATE_COPY_SOURCE) != 0) continue;
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition = {source, sub,
+            restore ? D3D12_RESOURCE_STATE_COPY_SOURCE : prior,
+            restore ? prior : D3D12_RESOURCE_STATE_COPY_SOURCE};
+        barriers[count++] = barrier;
+        if (count == std::size(barriers)) {
+            list.ResourceBarrier(count, barriers);
+            count = 0u;
+        }
+    }
+    if (count != 0u) list.ResourceBarrier(count, barriers);
+}
+
 bool RetainTransferResourceUnique(
     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& vec,
     const Microsoft::WRL::ComPtr<ID3D12Resource>& res) noexcept
@@ -396,11 +427,7 @@ bool CrossFormatAliasTwinRegistry::GetOrCreateTwin(
             !HasSinglePlane(device, desiredFmt)) {
             return false;
         }
-        const UINT mipLevels = srcDesc.MipLevels;
-        const UINT depthOrArray = srcDesc.DepthOrArraySize;
-        const UINT totalSubresources = (srcDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
-            ? mipLevels
-            : (mipLevels * depthOrArray);
+        const UINT totalSubresources = SinglePlaneSubresourceCount(srcDesc);
         if (totalSubresources > kMaxSubresources) {
             return false;
         }
@@ -715,12 +742,28 @@ UINT CrossFormatAliasTwinRegistry::SyncTwins(
             continue;
         }
 
+        std::span<const D3D12_RESOURCE_STATES> subresources;
         const D3D12_RESOURCE_STATES sourceState = stateLookupFn
-            ? stateLookupFn(stateLookupCtx, source)
+            ? stateLookupFn(stateLookupCtx, source, subresources)
             : D3D12_RESOURCE_STATE_COMMON;
-        if (!CanCopyFromState(entry->srcDesc, sourceState, isComputeList)) {
-            ++skippedUnsupported;
-            continue;
+        bool hasCommon = sourceState == D3D12_RESOURCE_STATE_COMMON;
+        if (subresources.empty()) {
+            if (!CanCopyFromState(entry->srcDesc, sourceState, isComputeList)) {
+                ++skippedUnsupported;
+                continue;
+            }
+        } else {
+            // Validate the entire source before recording anything. A partial or
+            // queue-incompatible vector must not alter state or mark the twin clean.
+            hasCommon = false;
+            if (subresources.size() != SinglePlaneSubresourceCount(entry->srcDesc) ||
+                !std::all_of(subresources.begin(), subresources.end(), [&](auto state) noexcept {
+                    hasCommon |= state == D3D12_RESOURCE_STATE_COMMON;
+                    return CanCopyFromState(entry->srcDesc, state, isComputeList);
+                })) {
+                ++skippedUnsupported;
+                continue;
+            }
         }
 
         const auto makeSubLoc = [](ID3D12Resource* res, UINT sub) noexcept {
@@ -739,19 +782,20 @@ UINT CrossFormatAliasTwinRegistry::SyncTwins(
         };
         const auto emitSourceUavFlushAndBegin = [&](ID3D12Resource* copyDst) noexcept -> bool {
             if ((entry->srcDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0 &&
-                sourceState == D3D12_RESOURCE_STATE_COMMON) {
+                hasCommon) {
                 D3D12_RESOURCE_BARRIER uavFlush{};
                 uavFlush.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
                 uavFlush.UAV.pResource = source;
                 desktopList->ResourceBarrier(1u, &uavFlush);
             }
-            const bool transitionSource = (sourceState & D3D12_RESOURCE_STATE_COPY_SOURCE) == 0;
+            const bool transitionSource = subresources.empty() && (sourceState & D3D12_RESOURCE_STATE_COPY_SOURCE) == 0;
             D3D12_RESOURCE_BARRIER begin[2]{
                 AllSubresourcesTransition(copyDst, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)};
             if (transitionSource) {
                 begin[1] = AllSubresourcesTransition(source, sourceState, D3D12_RESOURCE_STATE_COPY_SOURCE);
             }
             desktopList->ResourceBarrier(transitionSource ? 2u : 1u, begin);
+            if (!subresources.empty()) TransitionMixedSource(*desktopList, source, subresources, false);
             return transitionSource;
         };
         if (entry->useDirectTextureCopy) {
@@ -850,6 +894,7 @@ UINT CrossFormatAliasTwinRegistry::SyncTwins(
                 AllSubresourcesTransition(staging, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)};
             desktopList->ResourceBarrier(2u, end);
         }
+        if (!subresources.empty()) TransitionMixedSource(*desktopList, source, subresources, true);
         ++copiedCount;
 
         try {
