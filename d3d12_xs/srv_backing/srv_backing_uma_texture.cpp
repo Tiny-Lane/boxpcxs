@@ -1519,31 +1519,12 @@ UINT64 ScarlettSrvBackingResolver::TrimKeptTexturesToBudget(
             // The fair cursor scans every binding over successive passes; an explicit
             // zero budget also examines recently touched bindings for dead VAs.
             const bool forceFullSweep = (keptCapBytes == 0ull);
-            const size_t totalNodes = umaTextureLru_.size();
-            const size_t maxScan = forceFullSweep ? totalNodes : (std::min)(totalNodes, size_t{4096u});
+            const size_t maxScan = forceFullSweep ? umaTextureLru_.size() : size_t{4096u};
             const size_t maxCands = forceFullSweep ? 2048u : 512u;
-            if (totalNodes > 0u) {
-                if (!deadVaSweepCursorValid_ || deadVaSweepCursor_ == umaTextureLru_.end()) {
-                    deadVaSweepCursor_ = umaTextureLru_.begin();
-                    deadVaSweepCursorValid_ = true;
-                }
-                size_t scanned = 0u;
-                while (scanned < maxScan && cands.size() < maxCands) {
-                    if (deadVaSweepCursor_ == umaTextureLru_.end()) {
-                        deadVaSweepCursor_ = umaTextureLru_.begin();
-                    }
-                    const UmaTextureKey curKey = *deadVaSweepCursor_;
-                    ++deadVaSweepCursor_;
-                    if (deadVaSweepCursor_ == umaTextureLru_.end()) {
-                        deadVaSweepCursorValid_ = false;
-                    }
-                    ++scanned;
-                    const auto vit = umaTextures_.find(curKey);
-                    (void)tryPushCand(vit, /*ignoreRecency=*/forceFullSweep);
-                }
-            } else {
-                deadVaSweepCursorValid_ = false;
-            }
+            deadVaSweepCursor_.Scan(umaTextureLru_, maxScan, [&](const UmaTextureKey& key) noexcept {
+                (void)tryPushCand(umaTextures_.find(key), /*ignoreRecency=*/forceFullSweep);
+                return cands.size() < maxCands;
+            });
         }
         struct ConfirmedDeadCand {
             UmaTextureKey key;
@@ -1932,7 +1913,7 @@ void ScarlettSrvBackingResolver::Clear() noexcept
         liveUmaBufferBytes_.store(0ull, std::memory_order_relaxed);
         oldUmaTextures.swap(umaTextures_);
         umaTextureLru_.clear();
-        deadVaSweepCursorValid_ = false;
+        deadVaSweepCursor_.Reset();
         umaTexturesByNative_.clear();
         srv_backing::UmaStreamingRecheckRegistry::Instance().EraseByOwner(this);
         srv_backing::PlacedUmaTextureRecheckRegistry::Instance().EraseByOwner(this);

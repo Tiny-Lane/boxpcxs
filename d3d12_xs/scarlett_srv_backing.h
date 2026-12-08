@@ -8,6 +8,7 @@
 #include "uma_upload/uma_upload_recorder.h"
 #include "scarlett_vram_budget.h"
 #include "../xg_xs/rdna2_tiling.h"
+#include "srv_backing/dead_va_sweep_cursor.h"
 #include "srv_backing/srv_backing_formats.h"
 #include "srv_backing/srv_backing_layout.h"
 
@@ -606,12 +607,7 @@ private:
     UINT64 umaUploadBytes_ = 0;
     void AdvanceDeadVaCursorPastLocked(std::list<UmaTextureKey>::iterator it) noexcept
     {
-        if (deadVaSweepCursorValid_ && deadVaSweepCursor_ == it) {
-            ++deadVaSweepCursor_;
-            if (deadVaSweepCursor_ == umaTextureLru_.end()) {
-                deadVaSweepCursorValid_ = false;
-            }
-        }
+        deadVaSweepCursor_.AdvancePast(it, umaTextureLru_);
     }
 
     void EraseUmaTextureNodeLocked(std::map<UmaTextureKey, UmaTextureCacheNode>::iterator it) noexcept
@@ -623,8 +619,7 @@ private:
     }
 
     std::list<UmaTextureKey> umaTextureLru_;
-    std::list<UmaTextureKey>::iterator deadVaSweepCursor_{};
-    bool deadVaSweepCursorValid_ = false;
+    srv_backing::DeadVaSweepCursor<UmaTextureKey> deadVaSweepCursor_;
     UINT64 nextTextureBindingToken_ = 1ull;
     std::map<UmaTextureKey, UmaTextureCacheNode> umaTextures_;
     std::unordered_map<ID3D12Resource*, UmaTextureMeta> umaTexturesByNative_;

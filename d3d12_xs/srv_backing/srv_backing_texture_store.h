@@ -706,39 +706,4 @@ inline bool MatchesDeadVaDetachIdentity(
            actualHosted == expectedHosted;
 }
 
-// Fair wrap-around incremental cursor over std::list<Key> (N08): guarantees every node
-// is visited in bounded passes without starvation by > 4096 cold live bindings, while
-// remaining iterator-safe across erasures and LRU touch-splices.
-template <typename Key>
-struct IncrementalListSweepCursor {
-    typename std::list<Key>::iterator pos{};
-    bool valid = false;
-
-    void Reset() noexcept { valid = false; }
-
-    void AdvancePast(typename std::list<Key>::iterator it, std::list<Key>& list) noexcept
-    {
-        if (valid && pos == it) {
-            ++pos;
-            if (pos == list.end()) valid = false;
-        }
-    }
-
-    bool Next(std::list<Key>& list, Key& outKey) noexcept
-    {
-        if (list.empty()) {
-            valid = false;
-            return false;
-        }
-        if (!valid || pos == list.end()) {
-            pos = list.begin();
-            valid = true;
-        }
-        outKey = *pos;
-        ++pos;
-        if (pos == list.end()) valid = false;
-        return true;
-    }
-};
-
 } // namespace pc_compat::srv_backing

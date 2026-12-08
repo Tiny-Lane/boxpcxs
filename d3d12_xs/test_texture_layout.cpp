@@ -5,6 +5,7 @@
 #include "srv_backing/srv_backing_resident_mips.h"
 #include "srv_backing/srv_backing_formats.h"
 #include "srv_backing/srv_backing_xcrdapi_notify.h"
+#include "srv_backing/dead_va_sweep_cursor.h"
 #include "srv_backing/srv_backing_texture_store.h"
 #include "uma_upload/uma_auxiliary_queue_wait.h"
 #include "d3d12_xs_abi.h"
@@ -3187,18 +3188,17 @@ static void CheckDeadVaProbeAbaAndCursor() {
             index.emplace(k, std::prev(lru.end()));
         }
 
-        IncrementalListSweepCursor<UINT64> cursor{};
+        DeadVaSweepCursor<UINT64> cursor{};
         size_t retiredDead = 0u;
         size_t passes = 0u;
         while (retiredDead < (kDeadLast - kDeadFirst + 1ull) && passes < 12u) {
             ++passes;
             std::vector<UINT64> batch;
             batch.reserve(kPassCap);
-            for (size_t i = 0u; i < kPassCap && i < lru.size(); ++i) {
-                UINT64 key = 0ull;
-                if (!cursor.Next(lru, key)) break;
+            cursor.Scan(lru, kPassCap, [&](UINT64 key) {
                 batch.push_back(key);
-            }
+                return true;
+            });
             for (UINT64 key : batch) {
                 const auto it = index.find(key);
                 CHECK(it != index.end());
@@ -3216,20 +3216,39 @@ static void CheckDeadVaProbeAbaAndCursor() {
         }
         CHECK(retiredDead == 10u && passes <= 10u && lru.size() == kTotalBindings - 10ull);
 
-        // Explicit edge check: AdvancePast on exact cursor target (middle and tail).
-        std::list<UINT64> tiny{10ull, 20ull, 30ull};
-        IncrementalListSweepCursor<UINT64> tinyCursor{};
-        UINT64 out = 0ull;
-        CHECK(tinyCursor.Next(tiny, out) && out == 10ull && tinyCursor.valid && *tinyCursor.pos == 20ull);
+        // A candidate cap can stop a batch AFTER it wraps (as in the resolver's 512
+        // candidates / 4096 scanned). The third batch must start at 2, not 1 again.
+        std::list<UINT64> ring{1ull, 2ull, 3ull, 4ull, 5ull};
+        DeadVaSweepCursor<UINT64> ringCursor;
+        std::array<UINT64, 9> visited{};
+        size_t written = 0u;
+        for (size_t batch = 0; batch < 3u; ++batch) {
+            ringCursor.Scan(ring, ring.size(), [&](UINT64 key) {
+                CHECK(written < visited.size());
+                visited[written++] = key;
+                return written % 3u != 0u;
+            });
+        }
+        const std::array<UINT64, 9> expected{1, 2, 3, 4, 5, 1, 2, 3, 4};
+        CHECK(written == expected.size() && visited == expected);
+
+        // Erase the cursor's next entry first in the middle and then at the tail.
+        std::list<UINT64> tiny{10ull, 20ull, 30ull, 40ull};
+        DeadVaSweepCursor<UINT64> tinyCursor;
+        const auto checkNext = [&](UINT64 expectedKey) {
+            UINT64 actual = 0ull;
+            tinyCursor.Scan(tiny, 1u, [&](UINT64 key) { actual = key; return false; });
+            CHECK(actual == expectedKey);
+        };
+        checkNext(10ull);
         auto it20 = std::next(tiny.begin());
         tinyCursor.AdvancePast(it20, tiny);
         tiny.erase(it20);
-        CHECK(tinyCursor.valid && *tinyCursor.pos == 30ull);
-        auto it30 = std::prev(tiny.end());
-        tinyCursor.AdvancePast(it30, tiny);
-        tiny.erase(it30);
-        CHECK(!tinyCursor.valid);
-        CHECK(tinyCursor.Next(tiny, out) && out == 10ull);
+        checkNext(30ull);
+        auto it40 = std::prev(tiny.end());
+        tinyCursor.AdvancePast(it40, tiny);
+        tiny.erase(it40);
+        checkNext(10ull);
     }
 
     std::puts("PASS: N07 full-span dead-VA probe + ABA guard and N08 fair >4096 sweep cursor verified.");
