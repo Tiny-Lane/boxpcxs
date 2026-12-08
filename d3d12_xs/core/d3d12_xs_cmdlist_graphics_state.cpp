@@ -1,9 +1,35 @@
 #include "binding/binding_internal.h"
+#include "cmdlist/cmdlist_barriers_state.h"
 #include "../scarlett_present_capture.h"
 
 namespace pc_compat::d3d12_internal {
 
 using namespace binding_detail;
+
+namespace {
+
+inline bool PrepareFixedFunctionDedupCache(
+    ScarlettCommandList& self,
+    ID3D12GraphicsCommandList& list) noexcept
+{
+    auto& cache = self.desktopGfxCache;
+    if (self.externalNativeUnwrapActive) {
+        cache.viewportValid = false;
+        cache.scissorValid = false;
+        cache.stencilValid = false;
+        cache.blendFactorValid = false;
+        cache.depthBoundsValid = false;
+        return false;
+    }
+    if (cache.cmdList != &list || cache.recordingGeneration != self.recordingGeneration) {
+        cache.InvalidateAll();
+        cache.cmdList = &list;
+        cache.recordingGeneration = self.recordingGeneration;
+    }
+    return true;
+}
+
+} // namespace
 
 void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsRootSignatureX(ScarlettCommandList* self, const void* titleRoot)
 {
@@ -157,8 +183,20 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsRoot32BitConstantsX(
 void STDMETHODCALLTYPE ScarlettCommandList::SetStencilRefX(ScarlettCommandList* self, UINT ref)
 {
     self->RecordGraphicsState("SetStencilRefX", 0xC0, _ReturnAddress(), [self, ref](ID3D12GraphicsCommandList& list) {
-        list.OMSetStencilRef(ref);
+        auto& stats = fixed_function_state::GetFixedFunctionDedupAtomics();
+        const bool canDedup = PrepareFixedFunctionDedupCache(*self, list);
+        auto& cache = self->desktopGfxCache;
         self->lastStencilRef = ref;
+        if (canDedup && cache.stencilValid && cache.boundStencilRef == ref) {
+            stats.stencilDeduped.fetch_add(1ull, std::memory_order_relaxed);
+            return S_OK;
+        }
+        list.OMSetStencilRef(ref);
+        stats.stencilEmitted.fetch_add(1ull, std::memory_order_relaxed);
+        if (canDedup) {
+            cache.boundStencilRef = ref;
+            cache.stencilValid = true;
+        }
         return S_OK;
     }, ref);
 }
@@ -175,10 +213,23 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetBlendFactorX(ScarlettCommandList*
                 v = 0.0f;
             }
         }
+        auto& stats = fixed_function_state::GetFixedFunctionDedupAtomics();
+        const bool canDedup = PrepareFixedFunctionDedupCache(*self, list);
+        auto& cache = self->desktopGfxCache;
+        self->lastBlendFactor = values;
+        if (canDedup && cache.blendFactorValid &&
+            fixed_function_state::FloatArrayBitEqual(cache.boundBlendFactor, values)) {
+            stats.blendDeduped.fetch_add(1ull, std::memory_order_relaxed);
+            return S_OK;
+        }
         // Represent the default blend factor explicitly. Some native
         // drivers dereference the argument even for the default state.
         list.OMSetBlendFactor(values.data());
-        self->lastBlendFactor = values;
+        stats.blendEmitted.fetch_add(1ull, std::memory_order_relaxed);
+        if (canDedup) {
+            cache.boundBlendFactor = values;
+            cache.blendFactorValid = true;
+        }
         return S_OK;
     }, TraceArgValue(factors));
 }
@@ -199,7 +250,6 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetScissorRectsX(ScarlettCommandList
             if (values[i].right < values[i].left) values[i].right = values[i].left;
             if (values[i].bottom < values[i].top) values[i].bottom = values[i].top;
         }
-        list.RSSetScissorRects(count, count ? values.data() : nullptr);
         self->scissorStateSet = true;
         self->hasLastScissor = count > 0;
         self->lastScissorCount = count;
@@ -208,6 +258,24 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetScissorRectsX(ScarlettCommandList
             for (UINT i = 0; i < count; ++i) {
                 self->lastScissors[i] = values[i];
             }
+        }
+        auto& stats = fixed_function_state::GetFixedFunctionDedupAtomics();
+        const bool canDedup = PrepareFixedFunctionDedupCache(*self, list);
+        auto& cache = self->desktopGfxCache;
+        if (canDedup && cache.scissorValid && cache.boundScissorCount == count &&
+            (count == 0u || fixed_function_state::RectsEqual(
+                                cache.boundScissors.data(), values.data(), count))) {
+            stats.scissorDeduped.fetch_add(1ull, std::memory_order_relaxed);
+            return S_OK;
+        }
+        list.RSSetScissorRects(count, count ? values.data() : nullptr);
+        stats.scissorEmitted.fetch_add(1ull, std::memory_order_relaxed);
+        if (canDedup) {
+            cache.boundScissorCount = count;
+            for (UINT i = 0; i < count; ++i) {
+                cache.boundScissors[i] = values[i];
+            }
+            cache.scissorValid = true;
         }
         return S_OK;
     }, count, TraceArgValue(rects));
@@ -236,7 +304,6 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetViewportsX(ScarlettCommandList* s
                 return E_INVALIDARG;
             }
         }
-        list.RSSetViewports(count, count ? values.data() : nullptr);
         self->viewportStateSet = true;
         self->hasLastViewport = count > 0;
         self->lastViewportCount = count;
@@ -245,6 +312,24 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetViewportsX(ScarlettCommandList* s
             for (UINT i = 0; i < count; ++i) {
                 self->lastViewports[i] = values[i];
             }
+        }
+        auto& stats = fixed_function_state::GetFixedFunctionDedupAtomics();
+        const bool canDedup = PrepareFixedFunctionDedupCache(*self, list);
+        auto& cache = self->desktopGfxCache;
+        if (canDedup && cache.viewportValid && cache.boundViewportCount == count &&
+            (count == 0u || fixed_function_state::ViewportsBitEqual(
+                                cache.boundViewports.data(), values.data(), count))) {
+            stats.viewportDeduped.fetch_add(1ull, std::memory_order_relaxed);
+            return S_OK;
+        }
+        list.RSSetViewports(count, count ? values.data() : nullptr);
+        stats.viewportEmitted.fetch_add(1ull, std::memory_order_relaxed);
+        if (canDedup) {
+            cache.boundViewportCount = count;
+            for (UINT i = 0; i < count; ++i) {
+                cache.boundViewports[i] = values[i];
+            }
+            cache.viewportValid = true;
         }
         return S_OK;
     }, count, TraceArgValue(viewports));
@@ -273,15 +358,34 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetDepthBoundsX(ScarlettCommandList*
             // full interval imposes no additional restriction.
             return minimum == 0 && maximum == 1 ? S_OK : DXGI_ERROR_UNSUPPORTED;
         }
-        ComPtr<ID3D12GraphicsCommandList1> list1;
-        const HRESULT hr = list.QueryInterface(IID_PPV_ARGS(list1.GetAddressOf()));
-        if (SUCCEEDED(hr)) {
-            list1->OMSetDepthBounds(minimum, maximum);
-            self->hasLastDepthBounds = true;
-            self->lastDepthBoundsMin = minimum;
-            self->lastDepthBoundsMax = maximum;
+        auto& stats = fixed_function_state::GetFixedFunctionDedupAtomics();
+        const bool alreadyQueriedList1 = self->desktopList1Queried;
+        ID3D12GraphicsCommandList1* const list1 = self->AcquireDesktopList1();
+        if (!list1) {
+            return E_NOINTERFACE;
         }
-        return hr;
+        if (alreadyQueriedList1) {
+            stats.depthBoundsList1CachedHits.fetch_add(1ull, std::memory_order_relaxed);
+        }
+        const bool canDedup = PrepareFixedFunctionDedupCache(*self, list);
+        auto& cache = self->desktopGfxCache;
+        self->hasLastDepthBounds = true;
+        self->lastDepthBoundsMin = minimum;
+        self->lastDepthBoundsMax = maximum;
+        if (canDedup && cache.depthBoundsValid &&
+            fixed_function_state::FloatBitEqual(cache.boundDepthBoundsMin, minimum) &&
+            fixed_function_state::FloatBitEqual(cache.boundDepthBoundsMax, maximum)) {
+            stats.depthBoundsDeduped.fetch_add(1ull, std::memory_order_relaxed);
+            return S_OK;
+        }
+        list1->OMSetDepthBounds(minimum, maximum);
+        stats.depthBoundsEmitted.fetch_add(1ull, std::memory_order_relaxed);
+        if (canDedup) {
+            cache.boundDepthBoundsMin = minimum;
+            cache.boundDepthBoundsMax = maximum;
+            cache.depthBoundsValid = true;
+        }
+        return S_OK;
     }, std::bit_cast<UINT32>(minimum), std::bit_cast<UINT32>(maximum));
 }
 
