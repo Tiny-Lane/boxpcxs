@@ -1554,21 +1554,15 @@ bool TryRecordTranslatedComputeOptimized(
                 dev = fallbackDev.Get();
             }
             D3D12_GPU_VIRTUAL_ADDRESS hostTlasVa = 0ull;
-            ComPtr<ID3D12Resource> hostTlasRes;
             if (!dev || !pc_compat::hwrt::ResolveTlasForShaderBind(
-                    dev, consoleTlasVa, hostTlasVa, hostTlasRes) ||
-                hostTlasVa == 0ull || !hostTlasRes) {
+                    dev, consoleTlasVa, self->computeRecording, hostTlasVa)) {
                 self->dynamicTableLeases.resize(leasesBefore);
                 translatedCounters.skipRootVa.fetch_add(1ull, std::memory_order_relaxed);
                 return rejectDispatch("translated-tlas-unavailable", &counters.skippedUnbackedRootVa,
                                       rd.titleSlot, rd.paramType, consoleTlasVa);
             }
-            pc_compat::scarlett_compute::ResolvedRootGpuVa tlasResolved{};
-            tlasResolved.resource = std::move(hostTlasRes);
-            tlasResolved.gpuVirtualAddress = hostTlasVa;
-            tlasResolved.remainingBytes = 0ull;
-            tlasResolved.isUmaPoolBacked = false;
-            resolvedVas[i] = std::move(tlasResolved);
+            // Resolve retained the version; this SRV is not a UMA buffer.
+            resolvedVas[i].gpuVirtualAddress = hostTlasVa;
             continue;
         }
         if (rd.titleSlot >= pc_compat::scarlett_compute::ComputeCommandRecording::kMaxTitleRootParams) {

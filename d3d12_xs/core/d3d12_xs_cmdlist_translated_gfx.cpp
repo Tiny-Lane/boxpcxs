@@ -2232,17 +2232,8 @@ bool ResolveGraphicsTlas(
     if (!dev) {
         return false;
     }
-    ComPtr<ID3D12Resource> hostTlasRes;
-    if (!pc_compat::hwrt::ResolveTlasForShaderBind(dev, consoleTlasVa, outHostGpuVa, hostTlasRes) ||
-        outHostGpuVa == 0ull || !hostTlasRes) {
-        outHostGpuVa = 0ull;
-        return false;
-    }
-    if (!RetainResource(list, hostTlasRes.Get())) {
-        outHostGpuVa = 0ull;
-        return false;
-    }
-    return true;
+    return pc_compat::hwrt::ResolveTlasForShaderBind(
+        dev, consoleTlasVa, list.computeRecording, outHostGpuVa);
 }
 
 bool StageTranslatedIndexBuffer(

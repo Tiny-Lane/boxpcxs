@@ -15,6 +15,8 @@
 #include <cstdint>
 #include <string_view>
 
+namespace pc_compat::scarlett_compute { class ComputeCommandRecording; }
+
 namespace pc_compat::hwrt {
 
 // Console ABI structures matching XboxBvhBuilder.dll x64 layout verbatim.
@@ -165,14 +167,14 @@ struct HwRtTelemetrySnapshot {
 [[nodiscard]] bool IsHwRtActiveForDevice(ID3D12Device* device) noexcept;
 [[nodiscard]] HwRtTelemetrySnapshot SnapshotHwRtTelemetry() noexcept;
 
-// Resolves a console TLAS VA to its host DXR 1.1 TLAS GPU VA (or the lazily
-// initialized 0-instance empty dummy TLAS if unbuilt/zero) and returns a
-// keep-alive reference the caller must retain on the command list.
+// Resolves and pins the exact TLAS version (including every BLAS slice in its
+// remap snapshot) on the recording before exposing its GPU VA. An unbuilt/zero
+// VA binds the empty TLAS, with no BLAS dependencies.
 [[nodiscard]] bool ResolveTlasForShaderBind(
     ID3D12Device* device,
     uint64_t consoleTlasVa,
-    D3D12_GPU_VIRTUAL_ADDRESS& outGpuVa,
-    Microsoft::WRL::ComPtr<ID3D12Resource>& outKeepAlive) noexcept;
+    scarlett_compute::ComputeCommandRecording& recording,
+    D3D12_GPU_VIRTUAL_ADDRESS& outGpuVa) noexcept;
 
 // Lifecycle hooks called on PresentX, XMem unmap eviction, and device teardown.
 void NotifyHwRtFramePresented(uint64_t frameIndex) noexcept;

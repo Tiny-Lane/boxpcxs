@@ -4042,6 +4042,156 @@ bool RunHwRtGpuOracle(ID3D12Device& device) noexcept {
         }
     }
 
+    // Delayed consumer of a real one-instance TLAS: replace the same title AS
+    // addresses, then prove that its specific BLAS slice survives recording and
+    // queue execution, and becomes reusable only after the consumer fence.
+    if (hwrt::IsHwRtActiveForDevice(&device)) {
+        using Info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_SERIALIZATION_DESC;
+        using Header = D3D12_SERIALIZED_RAYTRACING_ACCELERATION_STRUCTURE_HEADER;
+        constexpr UINT64 prefixBytes = sizeof(Header) + sizeof(UINT64);
+        struct ReleaseManager {
+            ID3D12Device* device;
+            ~ReleaseManager() { hwrt::ReleaseHwRtResourcesForDevice(device); }
+        } cleanup{&device};
+        hwrt::ReleaseHwRtResourcesForDevice(&device);
+        PhysicalFixture physical; // only the command recording and empty registry are used.
+        FamilyFixture fixture{device, physical};
+        Queue writer, reader;
+        CHECK(writer.Initialize(device, D3D12_COMMAND_LIST_TYPE_DIRECT) &&
+              reader.Initialize(device, D3D12_COMMAND_LIST_TYPE_DIRECT));
+        const auto* const api = BoxPcXsHwRtQueryApiV1();
+        CHECK(api && api->buildBatched2);
+        alignas(256) std::array<std::byte, 512u> titleKeys{};
+        const UINT64 blasTitle = reinterpret_cast<UINT64>(titleKeys.data());
+        const UINT64 tlasTitle = blasTitle + 256u;
+
+        auto submit = [](Recording& r, Queue& q, UINT64& value) {
+            bool executed = false;
+            ID3D12CommandList* const native[]{r.list->desktop.Get()};
+            std::vector<IUnknown*> refs{r.allocator.Get(), r.list->desktop.Get()};
+            r.list->computeRecording.AppendSubmissionObjects(refs);
+            for (const auto& res : r.list->transferResources) refs.push_back(res.Get());
+            CHECK(SUCCEEDED(q.submission->ExecuteWithCompletion(1u, native, {}, &value, refs,
+                      false, false, nullptr, &executed)) && executed && value);
+            // Drop the wrapper entirely: only the submitted references, not
+            // an accidentally live recording, can keep the old version alive.
+            r.list.reset();
+            r.allocator.Reset();
+            return true;
+        };
+        auto wait = [&](Queue& q, UINT64 value) {
+            const auto fence = q.submission->ReferenceCompletionFence();
+            CHECK(fence && S_OK == WaitForFenceProgress(fence.Get(), value, 5000u, &device) &&
+                  SUCCEEDED(q.submission->Wait(value)) && SUCCEEDED(q.submission->Collect()));
+            return true;
+        };
+        auto recordProbe = [&](Recording& r, bool measure, UINT64 bytes, ComPtr<ID3D12Resource>& rb) {
+            ComPtr<ID3D12GraphicsCommandList4> native;
+            ComPtr<ID3D12Resource> output;
+            D3D12_GPU_VIRTUAL_ADDRESS host = 0ull;
+            const UINT64 copy = measure ? sizeof(Info) : prefixBytes;
+            CHECK(bytes >= copy && SUCCEEDED(r.list->desktop.As(&native)) &&
+                  hwrt::ResolveTlasForShaderBind(&device, tlasTitle, r.list->computeRecording, host) && host &&
+                  SUCCEEDED(CreateBuffer(device, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        BufferDesc(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), output)) &&
+                  SUCCEEDED(CreateBuffer(device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
+                        BufferDesc(copy), rb)) &&
+                  r.list->computeRecording.RetainExternalObject(output.Get()) &&
+                  r.list->computeRecording.RetainExternalObject(rb.Get()));
+            if (measure) {
+                const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC post{
+                    output->GetGPUVirtualAddress(), D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_SERIALIZATION};
+                native->EmitRaytracingAccelerationStructurePostbuildInfo(&post, 1u, &host);
+            } else {
+                native->CopyRaytracingAccelerationStructure(output->GetGPUVirtualAddress(), host,
+                    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_SERIALIZE);
+            }
+            const auto b = translated_detail::MakeTransitionBarrier(output.Get(),
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            native->ResourceBarrier(1u, &b);
+            native->CopyBufferRegion(rb.Get(), 0ull, output.Get(), 0ull, copy);
+            return true;
+        };
+        auto readBytes = [](ID3D12Resource* rb, void* dst, size_t n) {
+            void* p = nullptr;
+            const D3D12_RANGE range{0u, n}, noWrite{};
+            CHECK(rb && SUCCEEDED(rb->Map(0u, &range, &p)) && p);
+            std::memcpy(dst, p, n);
+            rb->Unmap(0u, &noWrite);
+            return true;
+        };
+        auto build = [&](UINT id, UINT64& bytes) {
+            Recording r;
+            CHECK(r.Open(fixture, D3D12_COMMAND_LIST_TYPE_DIRECT));
+            const D3D12_RAYTRACING_AABB aabb{float(id), 0.f, 0.f, float(id + 1u), 1.f, 1.f};
+            hwrt::XboxGeometryDesc g{};
+            g.kind = 1u;
+            g.data[0] = 1u;
+            g.data[1] = reinterpret_cast<UINT64>(&aabb);
+            g.data[2] = sizeof(aabb);
+            D3D12_RAYTRACING_INSTANCE_DESC inst{};
+            inst.Transform[0][0] = inst.Transform[1][1] = inst.Transform[2][2] = 1.f;
+            inst.InstanceID = id;
+            inst.InstanceMask = 0xff;
+            inst.AccelerationStructure = blasTitle;
+            hwrt::XboxBatchedBuildDesc2 b[2]{};
+            b[0].desc = {blasTitle, {1u, 0u, 1u, 0u, reinterpret_cast<UINT64>(&g)}, 0u, 0u};
+            b[1].desc = {tlasTitle, {0u, 0u, 1u, 0u, reinterpret_cast<UINT64>(&inst)}, 0u, 0u};
+            api->buildBatched2(r.list.get(), 2u, b);
+            ComPtr<ID3D12Resource> rb;
+            UINT64 point = 0ull;
+            Info info{};
+            CHECK(recordProbe(r, true, sizeof(info), rb) && r.Close() &&
+                  submit(r, writer, point) && wait(writer, point) && readBytes(rb.Get(), &info, sizeof(info)));
+            CHECK(info.NumBottomLevelAccelerationStructurePointers >= 1ull &&
+                  info.SerializedSizeInBytes >= prefixBytes && info.SerializedSizeInBytes <= 16ull * 1024ull * 1024ull);
+            bytes = info.SerializedSizeInBytes;
+            return true;
+        };
+        auto firstBlasPointer = [&](ID3D12Resource* rb, UINT64& pointer) {
+            struct Prefix { Header header; UINT64 first; } data{};
+            static_assert(sizeof(data) == prefixBytes);
+            CHECK(readBytes(rb, &data, sizeof(data)) &&
+                  data.header.NumBottomLevelAccelerationStructurePointersAfterHeader >= 1ull && data.first);
+            pointer = data.first;
+            return true;
+        };
+        auto serializeNow = [&](UINT64 bytes, UINT64& pointer) {
+            Recording r;
+            ComPtr<ID3D12Resource> rb;
+            UINT64 point = 0ull;
+            CHECK(r.Open(fixture, D3D12_COMMAND_LIST_TYPE_DIRECT) && recordProbe(r, false, bytes, rb) &&
+                  r.Close() && submit(r, writer, point) && wait(writer, point) && firstBlasPointer(rb.Get(), pointer));
+            return true;
+        };
+
+        UINT64 bytesA = 0ull, bytesB = 0ull, bytesC = 0ull, pA = 0ull, pB = 0ull, pC = 0ull;
+        CHECK(build(1u, bytesA) && serializeNow(bytesA, pA));
+        const auto oneSlice = hwrt::SnapshotHwRtTelemetry().asSlabLiveBytes;
+        CHECK(oneSlice != 0ull);
+        Recording delayed;
+        ComPtr<ID3D12Resource> rb;
+        CHECK(delayed.Open(fixture, D3D12_COMMAND_LIST_TYPE_DIRECT) && recordProbe(delayed, false, bytesA, rb) &&
+              delayed.Close() && build(2u, bytesB) && serializeNow(bytesB, pB) && pB != pA);
+        for (UINT64 frame = 101; frame <= 110; ++frame) hwrt::NotifyHwRtFramePresented(frame);
+        CHECK(hwrt::SnapshotHwRtTelemetry().asSlabLiveBytes == 2ull * oneSlice);
+
+        GpuGate gate;
+        UINT64 delayedPoint = 0ull, observed = 0ull;
+        CHECK(SUCCEEDED(device.CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate.fence))) &&
+              SUCCEEDED(reader.native->Wait(gate.fence.Get(), 1ull)) && submit(delayed, reader, delayedPoint));
+        hwrt::NotifyHwRtFramePresented(120ull);
+        CHECK(reader.submission->ReferenceCompletionFence()->GetCompletedValue() < delayedPoint &&
+              hwrt::SnapshotHwRtTelemetry().asSlabLiveBytes == 2ull * oneSlice);
+        CHECK(SUCCEEDED(gate.fence->Signal(1ull)) && wait(reader, delayedPoint) &&
+              firstBlasPointer(rb.Get(), observed) && observed == pA &&
+              hwrt::SnapshotHwRtTelemetry().asSlabLiveBytes == oneSlice);
+        CHECK(build(3u, bytesC) && serializeNow(bytesC, pC) && pC == pA);
+        std::puts("PASS: delayed TLAS retained its original serialized BLAS VA and slab bytes through the fence; exact slice reused afterward");
+    } else {
+        std::puts("SKIP: delayed TLAS slice test requires enabled DXR tier 1.1");
+    }
+
     std::puts("PASS: HWRT GPU oracles (RemapInstances, ProjectedSlabResolve/Postbuild, CardBufferHeapPool/AsSlabPool/SparsePositions) verified");
     return true;
 }
