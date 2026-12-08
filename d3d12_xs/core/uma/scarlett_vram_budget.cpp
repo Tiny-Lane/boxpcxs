@@ -13,10 +13,14 @@ namespace pc_compat {
 namespace {
 
 using physical_budget::ClampU64;
+using physical_budget::PhysicalBackingConsumer;
+using physical_budget::PhysicalBackingConsumerName;
 using physical_budget::PhysicalMemoryAccount;
 using physical_budget::PhysicalMemoryPlace;
 using physical_budget::PhysicalMemoryPool;
 using physical_budget::PhysicalMemorySnapshot;
+using physical_budget::ResidencyPriorityForClass;
+using physical_budget::ResidencyPriorityForPool;
 using physical_budget::ResourceBudgetClass;
 using physical_budget::ResourceClassBreakdown;
 using physical_budget::SatAddU64;
@@ -141,6 +145,23 @@ int8_t QueryEnvAliasShareOverride() noexcept
     return kOverride;
 }
 
+bool QueryEnvResidencyPriorityEnabled() noexcept
+{
+    static const bool kEnabled = []() noexcept -> bool {
+        char buf[16]{};
+        const DWORD len = GetEnvironmentVariableA(
+            "PC_COMPAT_D3D12_RESIDENCY_PRIORITY", buf, static_cast<DWORD>(sizeof(buf)));
+        if (len > 0u && len < sizeof(buf)) {
+            if (buf[0] == '0' || buf[0] == 'f' || buf[0] == 'F' ||
+                buf[0] == 'n' || buf[0] == 'N') {
+                return false;
+            }
+        }
+        return true;
+    }();
+    return kEnabled;
+}
+
 constexpr double BytesToMiB(UINT64 bytes) noexcept
 {
     return static_cast<double>(bytes) / (1024.0 * 1024.0);
@@ -258,6 +279,12 @@ void ScarlettVramBudget::Initialize(const AdapterMemoryConfig& config)
         lastReclaimMs_.store(-1, std::memory_order_relaxed);
         lastReclaimExcessBytes_.store(0ull, std::memory_order_relaxed);
         lastReclaimNoProgress_.store(false, std::memory_order_relaxed);
+        lastPressureSampleMs_ = -1;
+        wasOverTarget_ = false;
+        wasOverBudget_ = false;
+        looksOverBudgetCount_.store(0ull, std::memory_order_relaxed);
+        overTargetMs_.store(0ull, std::memory_order_relaxed);
+        overBudgetMs_.store(0ull, std::memory_order_relaxed);
         hasTelemetrySource = config_.memoryProvider.IsValid() || (config_.adapter3 != nullptr);
         canPollDxgi_.store(hasTelemetrySource, std::memory_order_release);
     }
@@ -497,42 +524,215 @@ HRESULT ScarlettVramBudget::TagCommittedResource(
     ID3D12Resource* resource,
     const D3D12_HEAP_PROPERTIES& heapProps,
     PhysicalMemoryPool pool,
-    UINT64 knownBytes) const noexcept
+    UINT64 knownBytes,
+    PhysicalBackingConsumer consumer) const noexcept
 {
-    return PhysicalAllocationLeaseTag::TagCommittedResource(
-        account_, device, resource, heapProps, pool, knownBytes);
+    const HRESULT hr = PhysicalAllocationLeaseTag::TagCommittedResource(
+        account_, device, resource, heapProps, pool, knownBytes, consumer);
+    if (SUCCEEDED(hr) && resource != nullptr &&
+        ClassifyHeapPlace(heapProps) == PhysicalMemoryPlace::Card) {
+        (void)ApplyResidencyPriority(device, resource, pool);
+    }
+    return hr;
 }
 
 HRESULT ScarlettVramBudget::TagCommittedResource(
     ID3D12Device* device,
     ID3D12Resource* resource,
     PhysicalMemoryPool pool,
-    UINT64 knownBytes) const noexcept
+    UINT64 knownBytes,
+    PhysicalBackingConsumer consumer) const noexcept
 {
-    return PhysicalAllocationLeaseTag::TagCommittedResource(
-        account_, device, resource, pool, knownBytes);
+    if (!resource) {
+        return E_INVALIDARG;
+    }
+    D3D12_HEAP_PROPERTIES props{};
+    const HRESULT propHr = resource->GetHeapProperties(&props, nullptr);
+    if (FAILED(propHr)) {
+        return propHr;
+    }
+    return TagCommittedResource(device, resource, props, pool, knownBytes, consumer);
 }
 
 HRESULT ScarlettVramBudget::TagWholeHeap(
     ID3D12Heap* heap,
-    PhysicalMemoryPool pool) const noexcept
+    PhysicalMemoryPool pool,
+    PhysicalBackingConsumer consumer) const noexcept
 {
-    return PhysicalAllocationLeaseTag::TagWholeHeap(account_, heap, pool);
+    const HRESULT hr = PhysicalAllocationLeaseTag::TagWholeHeap(account_, heap, pool, consumer);
+    if (SUCCEEDED(hr) && heap != nullptr &&
+        ClassifyHeapPlace(heap->GetDesc().Properties) == PhysicalMemoryPlace::Card) {
+        (void)ApplyResidencyPriority(heap, pool);
+    }
+    return hr;
 }
 
 HRESULT ScarlettVramBudget::TagSubHeap(
     ID3D12Heap* heap,
     PhysicalMemoryPlace place,
-    UINT64 knownBytes) const noexcept
+    UINT64 knownBytes,
+    PhysicalBackingConsumer consumer) const noexcept
 {
-    return PhysicalAllocationLeaseTag::TagSubHeap(account_, heap, place, knownBytes);
+    const HRESULT hr = PhysicalAllocationLeaseTag::TagSubHeap(
+        account_, heap, place, knownBytes, consumer);
+    if (SUCCEEDED(hr) && heap != nullptr && place == PhysicalMemoryPlace::Card) {
+        (void)ApplyResidencyPriority(heap, ResourceBudgetClass::TitleDemand);
+    }
+    return hr;
 }
 
 HRESULT ScarlettVramBudget::TagStreamedSubHeap(
     ID3D12Heap* heap,
-    UINT64 knownBytes) const noexcept
+    UINT64 knownBytes,
+    PhysicalBackingConsumer consumer) const noexcept
 {
-    return PhysicalAllocationLeaseTag::TagStreamedSubHeap(account_, heap, knownBytes);
+    const HRESULT hr = PhysicalAllocationLeaseTag::TagStreamedSubHeap(
+        account_, heap, knownBytes, consumer);
+    if (SUCCEEDED(hr) && heap != nullptr) {
+        (void)ApplyResidencyPriority(heap, ResourceBudgetClass::TitleDemand);
+    }
+    return hr;
+}
+
+HRESULT ScarlettVramBudget::TagPrimaryCommittedResource(
+    ID3D12Device* device,
+    ID3D12Resource* resource,
+    const D3D12_HEAP_PROPERTIES& heapProps,
+    PhysicalMemoryPool pool,
+    PhysicalBackingConsumer consumer,
+    UINT64 knownBytes) noexcept
+{
+    const auto primary = GetPrimaryInstance();
+    if (!primary) {
+        return S_FALSE;
+    }
+    return primary->TagCommittedResource(device, resource, heapProps, pool, knownBytes, consumer);
+}
+
+HRESULT ScarlettVramBudget::TagPrimaryWholeHeap(
+    ID3D12Heap* heap,
+    PhysicalMemoryPool pool,
+    PhysicalBackingConsumer consumer) noexcept
+{
+    const auto primary = GetPrimaryInstance();
+    if (!primary) {
+        return S_FALSE;
+    }
+    return primary->TagWholeHeap(heap, pool, consumer);
+}
+
+HRESULT ScarlettVramBudget::TagPrimarySubHeap(
+    ID3D12Heap* heap,
+    PhysicalMemoryPlace place,
+    UINT64 knownBytes,
+    PhysicalBackingConsumer consumer,
+    ResourceBudgetClass residencyClass) noexcept
+{
+    const auto primary = GetPrimaryInstance();
+    if (!primary) {
+        return S_FALSE;
+    }
+    const HRESULT hr = PhysicalAllocationLeaseTag::TagSubHeap(
+        primary->account_, heap, place, knownBytes, consumer);
+    if (SUCCEEDED(hr) && heap != nullptr && place == PhysicalMemoryPlace::Card) {
+        (void)primary->ApplyResidencyPriority(heap, residencyClass);
+    }
+    return hr;
+}
+
+bool ScarlettVramBudget::IsResidencyPriorityEnvEnabled() noexcept
+{
+    return QueryEnvResidencyPriorityEnabled();
+}
+
+void ScarlettVramBudget::SetResidencyPriorityOverride(int8_t mode) noexcept
+{
+    const int8_t clamped = (mode < 0) ? static_cast<int8_t>(-1)
+                         : ((mode == 0) ? static_cast<int8_t>(0) : static_cast<int8_t>(1));
+    residencyPriorityOverride_.store(clamped, std::memory_order_release);
+}
+
+bool ScarlettVramBudget::IsResidencyPriorityActive() const noexcept
+{
+    const int8_t ovr = residencyPriorityOverride_.load(std::memory_order_acquire);
+    if (ovr >= 0) {
+        return ovr != 0;
+    }
+    return QueryEnvResidencyPriorityEnabled();
+}
+
+HRESULT ScarlettVramBudget::ApplyResidencyPriority(
+    ID3D12Device* device,
+    ID3D12Pageable* pageable,
+    ResourceBudgetClass cls) const noexcept
+{
+    if (!IsResidencyPriorityActive()) {
+        return S_FALSE;
+    }
+    if (!pageable) {
+        return E_INVALIDARG;
+    }
+    Microsoft::WRL::ComPtr<ID3D12Device1> dev1;
+    HRESULT qiHr = E_NOINTERFACE;
+    if (device != nullptr) {
+        qiHr = device->QueryInterface(IID_PPV_ARGS(dev1.GetAddressOf()));
+    }
+    if (FAILED(qiHr) || !dev1) {
+        qiHr = pageable->GetDevice(IID_PPV_ARGS(dev1.GetAddressOf()));
+    }
+    if (FAILED(qiHr) || !dev1) {
+        return S_FALSE;
+    }
+    const D3D12_RESIDENCY_PRIORITY priority = ResidencyPriorityForClass(cls);
+    const HRESULT hr = dev1->SetResidencyPriority(1u, &pageable, &priority);
+    if (SUCCEEDED(hr)) {
+        residencyPriorityApplied_.fetch_add(1ull, std::memory_order_relaxed);
+    } else {
+        residencyPriorityFailed_.fetch_add(1ull, std::memory_order_relaxed);
+    }
+    return hr;
+}
+
+HRESULT ScarlettVramBudget::ApplyResidencyPriority(
+    ID3D12Device* device,
+    ID3D12Pageable* pageable,
+    PhysicalMemoryPool pool) const noexcept
+{
+    return ApplyResidencyPriority(device, pageable, ClassifyPoolBudgetClass(pool));
+}
+
+HRESULT ScarlettVramBudget::ApplyResidencyPriority(
+    ID3D12Pageable* pageable,
+    ResourceBudgetClass cls) const noexcept
+{
+    return ApplyResidencyPriority(nullptr, pageable, cls);
+}
+
+HRESULT ScarlettVramBudget::ApplyResidencyPriority(
+    ID3D12Pageable* pageable,
+    PhysicalMemoryPool pool) const noexcept
+{
+    return ApplyResidencyPriority(nullptr, pageable, ClassifyPoolBudgetClass(pool));
+}
+
+void ScarlettVramBudget::RecordConsumerAlloc(
+    PhysicalBackingConsumer consumer,
+    PhysicalMemoryPlace place,
+    UINT64 bytes) noexcept
+{
+    if (account_ && bytes > 0ull) {
+        account_->AddConsumerBytes(consumer, place, bytes);
+    }
+}
+
+void ScarlettVramBudget::RecordConsumerFree(
+    PhysicalBackingConsumer consumer,
+    PhysicalMemoryPlace place,
+    UINT64 bytes) noexcept
+{
+    if (account_ && bytes > 0ull) {
+        account_->SubConsumerBytes(consumer, place, bytes);
+    }
 }
 
 void ScarlettVramBudget::RecordSubHeapPieceAlloc(
@@ -607,6 +807,9 @@ BudgetEventCounters ScarlettVramBudget::SnapshotEventCounters(bool reset) const 
     BudgetEventCounters out{};
     out.looks = readOrSwap(looksCount_);
     out.looksOverTarget = readOrSwap(looksOverTargetCount_);
+    out.looksOverBudget = readOrSwap(looksOverBudgetCount_);
+    out.overTargetMs = readOrSwap(overTargetMs_);
+    out.overBudgetMs = readOrSwap(overBudgetMs_);
     out.keptDroppedCount = readOrSwap(keptDroppedCount_);
     out.keptDroppedBytes = readOrSwap(keptDroppedBytes_);
     out.streamedPastTarget = readOrSwap(streamedPastTargetCount_);
@@ -614,6 +817,8 @@ BudgetEventCounters ScarlettVramBudget::SnapshotEventCounters(bool reset) const 
     out.streamedPlaced = readOrSwap(streamedPlacedCount_);
     out.streamedPlacedSmall4k = readOrSwap(streamedPlacedSmall4kCount_);
     out.streamedPlacedSmallSavedBytes = readOrSwap(streamedPlacedSmallSavedBytes_);
+    out.residencyPriorityApplied = readOrSwap(residencyPriorityApplied_);
+    out.residencyPriorityFailed = readOrSwap(residencyPriorityFailed_);
     return out;
 }
 
@@ -693,13 +898,77 @@ bool ScarlettVramBudget::FormatTelemetrySummary(
         outBuf[outBufBytes - 1u] = '\0';
         return false;
     }
-    if (p.untaggedObjects > 0ull) {
-        const size_t used = static_cast<size_t>(n);
-        const int extra = std::snprintf(
-            outBuf + used, outBufBytes - used,
-            " untag=%llu", static_cast<unsigned long long>(p.untaggedObjects));
+    size_t used = static_cast<size_t>(n);
+    const auto appendLiteral = [&](const char* lit) noexcept -> bool {
+        if (!lit || used >= outBufBytes) {
+            return false;
+        }
+        const size_t len = std::strlen(lit);
+        if (used + len >= outBufBytes) {
+            outBuf[outBufBytes - 1u] = '\0';
+            return false;
+        }
+        std::memcpy(outBuf + used, lit, len + 1u);
+        used += len;
+        return true;
+    };
+    const auto appendFmt = [&](const char* fmt, auto&&... args) noexcept -> bool {
+        if (used >= outBufBytes) {
+            return false;
+        }
+        const int extra = std::snprintf(outBuf + used, outBufBytes - used, fmt, args...);
         if (extra < 0 || used + static_cast<size_t>(extra) >= outBufBytes) {
             outBuf[outBufBytes - 1u] = '\0';
+            return false;
+        }
+        used += static_cast<size_t>(extra);
+        return true;
+    };
+    if (ev.overTargetMs > 0ull || ev.overBudgetMs > 0ull || ev.looksOverBudget > 0ull) {
+        if (!appendFmt(
+                " overMs=%llu/%llu overBdg=%llu",
+                static_cast<unsigned long long>(ev.overTargetMs),
+                static_cast<unsigned long long>(ev.overBudgetMs),
+                static_cast<unsigned long long>(ev.looksOverBudget))) {
+            return false;
+        }
+    }
+    if (ev.residencyPriorityApplied > 0ull || ev.residencyPriorityFailed > 0ull) {
+        if (!appendFmt(
+                " resPri=%llu/%llu",
+                static_cast<unsigned long long>(ev.residencyPriorityApplied),
+                static_cast<unsigned long long>(ev.residencyPriorityFailed))) {
+            return false;
+        }
+    }
+    bool anyConsumer = false;
+    for (size_t c = 1u; c < physical_budget::kPhysicalConsumerCount; ++c) {
+        const auto consumer = static_cast<PhysicalBackingConsumer>(c);
+        const UINT64 totalConsumer = SatAddU64(
+            p.ConsumerBytes(consumer, PhysicalMemoryPlace::Card),
+            p.ConsumerBytes(consumer, PhysicalMemoryPlace::Pc));
+        if (totalConsumer == 0ull) {
+            continue;
+        }
+        if (!anyConsumer) {
+            if (!appendLiteral(" own(")) {
+                return false;
+            }
+            anyConsumer = true;
+        } else {
+            if (!appendLiteral(" ")) {
+                return false;
+            }
+        }
+        if (!appendFmt("%s=%.1f", PhysicalBackingConsumerName(consumer), BytesToMiB(totalConsumer))) {
+            return false;
+        }
+    }
+    if (anyConsumer && !appendLiteral(")")) {
+        return false;
+    }
+    if (p.untaggedObjects > 0ull) {
+        if (!appendFmt(" untag=%llu", static_cast<unsigned long long>(p.untaggedObjects))) {
             return false;
         }
     }
@@ -708,7 +977,7 @@ bool ScarlettVramBudget::FormatTelemetrySummary(
 
 std::string ScarlettVramBudget::FormatTelemetrySummary(bool resetCounters) const
 {
-    char buf[1024]{};
+    char buf[1536]{};
     (void)FormatTelemetrySummary(buf, sizeof(buf), resetCounters);
     return std::string(buf);
 }
@@ -1159,9 +1428,14 @@ bool ScarlettVramBudget::RefreshMemoryInfoImpl(bool force) const
 
     const UINT64 streamedNow = account_ ? account_->StreamedHeapTotalBytes() : 0ull;
 
-    const auto checkOverTarget = [this](UINT64 sysBudget, UINT64 used) noexcept -> bool {
+    struct PressureState {
+        bool overTarget = false;
+        bool overBudget = false;
+    };
+    const auto checkPressure = [this](UINT64 sysBudget, UINT64 used) noexcept -> PressureState {
+        PressureState st{};
         if (sysBudget == 0ull) {
-            return false;
+            return st;
         }
         CardBudgetFigures fig{};
         fig.valid = true;
@@ -1180,12 +1454,30 @@ bool ScarlettVramBudget::RefreshMemoryInfoImpl(bool force) const
             fig.targetOverrideBytes = targetOvr;
         }
         fig.usedBytes = used;
-        return fig.IsOverTarget();
+        st.overTarget = fig.IsOverTarget();
+        st.overBudget = fig.valid && fig.usedBytes > fig.budgetBytes;
+        return st;
+    };
+    const auto recordPressureDurationLocked = [this](INT64 sampleMs, PressureState next) noexcept {
+        constexpr UINT64 kMaxIntervalMs = 5000ull;
+        if (lastPressureSampleMs_ >= 0 && sampleMs > lastPressureSampleMs_) {
+            const UINT64 dt = (std::min)(
+                static_cast<UINT64>(sampleMs - lastPressureSampleMs_), kMaxIntervalMs);
+            if (wasOverTarget_) {
+                overTargetMs_.fetch_add(dt, std::memory_order_relaxed);
+            }
+            if (wasOverBudget_) {
+                overBudgetMs_.fetch_add(dt, std::memory_order_relaxed);
+            }
+        }
+        lastPressureSampleMs_ = sampleMs;
+        wasOverTarget_ = next.overTarget;
+        wasOverBudget_ = next.overBudget;
     };
 
     // Fallback look refresh when no DXGI adapter is bound (e.g., unit tests).
     if (!canPollDxgi_.load(std::memory_order_acquire)) {
-        bool overTarget = false;
+        PressureState pressure{};
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (!force && hasLooked_.load(std::memory_order_relaxed)) {
@@ -1202,17 +1494,21 @@ bool ScarlettVramBudget::RefreshMemoryInfoImpl(bool force) const
             lastPollMs_.store(nowMs, std::memory_order_relaxed);
             hasLooked_.store(true, std::memory_order_release);
             if (dxgiLocalBudgetKnown_ && dxgiLocalBudgetBytes_ > 0ull) {
-                overTarget = checkOverTarget(dxgiLocalBudgetBytes_, dxgiLocalUsageBytes_);
+                pressure = checkPressure(dxgiLocalBudgetBytes_, dxgiLocalUsageBytes_);
             } else if (!config_.isUma && config_.dedicatedVideoMemoryBytes > 0ull) {
                 const UINT64 cardUsed = account_
                     ? account_->Snapshot().TotalBytes(PhysicalMemoryPlace::Card)
                     : 0ull;
-                overTarget = checkOverTarget(config_.dedicatedVideoMemoryBytes, cardUsed);
+                pressure = checkPressure(config_.dedicatedVideoMemoryBytes, cardUsed);
             }
+            recordPressureDurationLocked(nowMs, pressure);
         }
         looksCount_.fetch_add(1ull, std::memory_order_relaxed);
-        if (overTarget) {
+        if (pressure.overTarget) {
             looksOverTargetCount_.fetch_add(1ull, std::memory_order_relaxed);
+        }
+        if (pressure.overBudget) {
+            looksOverBudgetCount_.fetch_add(1ull, std::memory_order_relaxed);
         }
         return false;
     }
@@ -1268,7 +1564,7 @@ bool ScarlettVramBudget::RefreshMemoryInfoImpl(bool force) const
         queriedOk = sample.localValid || (!isUma && sample.nonLocalValid);
     }
 
-    bool overTarget = false;
+    PressureState pressure{};
     {
         std::lock_guard<std::mutex> lock(mutex_);
         const bool sameSource = customProvider.IsValid()
@@ -1296,18 +1592,23 @@ bool ScarlettVramBudget::RefreshMemoryInfoImpl(bool force) const
         streamedHeapsAtLookBytes_ = streamedNow;
         placedSinceLookBytes_.store(0ull, std::memory_order_release);
         hasPolledDxgi_ = true;
+        const INT64 sampleMs = NowMs();
         lastLookFrame_.store(curFrame, std::memory_order_relaxed);
-        lastPollMs_.store(NowMs(), std::memory_order_relaxed);
+        lastPollMs_.store(sampleMs, std::memory_order_relaxed);
         hasLooked_.store(true, std::memory_order_release);
 
         if (dxgiLocalBudgetKnown_ && dxgiLocalBudgetBytes_ > 0ull) {
-            overTarget = checkOverTarget(dxgiLocalBudgetBytes_, dxgiLocalUsageBytes_);
+            pressure = checkPressure(dxgiLocalBudgetBytes_, dxgiLocalUsageBytes_);
         }
+        recordPressureDurationLocked(sampleMs, pressure);
     }
 
     looksCount_.fetch_add(1ull, std::memory_order_relaxed);
-    if (overTarget) {
+    if (pressure.overTarget) {
         looksOverTargetCount_.fetch_add(1ull, std::memory_order_relaxed);
+    }
+    if (pressure.overBudget) {
+        looksOverBudgetCount_.fetch_add(1ull, std::memory_order_relaxed);
     }
     return queriedOk;
 }

@@ -272,6 +272,82 @@ private:
 struct ScarlettResourceAddressRegistry::ThreadLocalCache {
     static constexpr size_t kTlSetCount = 128u;
     static constexpr size_t kTlSetMask = kTlSetCount - 1u;
+    static constexpr size_t kTlTokenSetCount = 64u;
+    static constexpr size_t kTlTokenSetMask = kTlTokenSetCount - 1u;
+
+    static constexpr UINT8 kEpochGlobal = 0u;
+    static constexpr UINT8 kEpochBuffer = 1u;
+    static constexpr UINT8 kEpochTexture = 2u;
+
+    struct EpochTriplet {
+        UINT64 global = 0ull;
+        UINT64 buffer = 0ull;
+        UINT64 texture = 0ull;
+
+        [[nodiscard]] static EpochTriplet Load(const StripeBlock& block, std::memory_order order) noexcept
+        {
+            return EpochTriplet{
+                block.mutationEpoch.load(order),
+                block.bufferMutationEpoch.load(order),
+                block.textureMutationEpoch.load(order),
+            };
+        }
+
+        [[nodiscard]] UINT64 ForKind(UINT8 kind) const noexcept
+        {
+            switch (kind) {
+            case kEpochBuffer: return buffer;
+            case kEpochTexture: return texture;
+            default: return global;
+            }
+        }
+
+        [[nodiscard]] bool Matches(UINT8 kind, UINT64 cachedEpoch) const noexcept
+        {
+            const UINT64 cur = ForKind(kind);
+            return (cur & 1ull) == 0ull && cachedEpoch == cur;
+        }
+    };
+
+    [[nodiscard]] static UINT8 AddrEpochKind(
+        D3D12_RESOURCE_DIMENSION preferredDimension,
+        const Entry* entry,
+        bool exactBase) noexcept
+    {
+        // Only an exact-base match of the requested dimension is immune to
+        // cross-dimension registrations (interval/fallback/negative hits could be
+        // superseded by a new exact-base registration in the other dimension).
+        if (!entry || !exactBase) {
+            return kEpochGlobal;
+        }
+        if (preferredDimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+            entry->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+            entry->scarlettDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+            return kEpochBuffer;
+        }
+        if (IsTextureDimension(preferredDimension) &&
+            entry->desc.Dimension == preferredDimension &&
+            IsTextureDimension(entry->scarlettDesc.Dimension)) {
+            return kEpochTexture;
+        }
+        return kEpochGlobal;
+    }
+
+    [[nodiscard]] static UINT8 NativeEpochKind(const Entry* entry) noexcept
+    {
+        if (!entry) {
+            return kEpochGlobal;
+        }
+        if (entry->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+            entry->scarlettDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+            return kEpochBuffer;
+        }
+        if (IsTextureDimension(entry->desc.Dimension) &&
+            IsTextureDimension(entry->scarlettDesc.Dimension)) {
+            return kEpochTexture;
+        }
+        return kEpochGlobal;
+    }
 
     struct TlAddrSlot {
         UINT64 registryId = 0ull;
@@ -282,6 +358,7 @@ struct ScarlettResourceAddressRegistry::ThreadLocalCache {
         D3D12_RESOURCE_DIMENSION preferredDimension = D3D12_RESOURCE_DIMENSION_UNKNOWN;
         bool exactBase = false;
         UINT8 referenceFlags = 0u;
+        UINT8 epochKind = kEpochGlobal;
     };
     struct TlAddrSet {
         TlAddrSlot ways[2]{};
@@ -293,6 +370,7 @@ struct ScarlettResourceAddressRegistry::ThreadLocalCache {
         UINT64 epoch = 0ull;
         const ID3D12Resource* native = nullptr;
         const Entry* entry = nullptr;
+        UINT8 epochKind = kEpochGlobal;
     };
     struct TlNativeSet {
         TlNativeSlot ways[2]{};
@@ -306,7 +384,8 @@ struct ScarlettResourceAddressRegistry::ThreadLocalCache {
         UINT32 preferredDimension = D3D12_RESOURCE_DIMENSION_UNKNOWN;
         bool found = false;
         UINT8 nextVictim = 0u;
-        UINT8 pad[2]{};
+        UINT8 epochKind = kEpochGlobal;
+        UINT8 pad = 0u;
     };
     static_assert(sizeof(TlMetaTag) == 32u,
                   "TlMetaTag must be 32 bytes so 2 ways fill one 64-byte cache line");
@@ -322,7 +401,8 @@ struct ScarlettResourceAddressRegistry::ThreadLocalCache {
         const ID3D12Resource* native = nullptr;
         bool found = false;
         UINT8 nextVictim = 0u;
-        UINT8 pad[6]{};
+        UINT8 epochKind = kEpochGlobal;
+        UINT8 pad[5]{};
     };
     static_assert(sizeof(TlNativeMetaTag) == 32u,
                   "TlNativeMetaTag must be 32 bytes so 2 ways fill one 64-byte cache line");
@@ -331,23 +411,39 @@ struct ScarlettResourceAddressRegistry::ThreadLocalCache {
     };
     static_assert(sizeof(TlNativeMetaTagSet) == 64u,
                   "TlNativeMetaTagSet must be exactly one 64-byte cache line");
+
+    // Multi-binding (native, token) positive TLS cache for projected WritableBufferFamily lookups.
+    struct TlTokenTag {
+        UINT64 registryId = 0ull;
+        UINT64 epoch = 0ull;
+        const ID3D12Resource* native = nullptr;
+        UINT64 token = 0ull;
+        UINT8 epochKind = kEpochGlobal;
+        UINT8 nextVictim = 0u;
+        UINT8 pad[6]{};
+    };
+    struct TlTokenTagSet {
+        TlTokenTag ways[2]{};
+    };
     struct TlMetaPayloadSet {
         SpanMetadata metas[2]{};
     };
 
     std::array<TlMetaTagSet, kTlSetCount> metaTags{};
     std::array<TlNativeMetaTagSet, kTlSetCount> nativeMetaTags{};
+    std::array<TlTokenTagSet, kTlTokenSetCount> tokenTags{};
     std::array<TlAddrSet, kTlSetCount> addrSets{};
     std::array<TlNativeSet, kTlSetCount> nativeSets{};
     std::array<TlMetaPayloadSet, kTlSetCount> metaPayloads{};
     std::array<TlMetaPayloadSet, kTlSetCount> nativeMetaPayloads{};
+    std::array<TlMetaPayloadSet, kTlTokenSetCount> tokenPayloads{};
     UINT32 stripeIdxPlusOne = 0u;
 
     static ThreadLocalCache* TryGet() noexcept
     {
         static_assert(std::is_trivially_destructible_v<ThreadLocalCache>,
                       "ThreadLocalCache must remain trivially destructible");
-        // Allocate lazily on heap (8 B in .tls$ instead of ~122 KiB/thread) so
+        // Allocate lazily on heap (8 B in .tls$ instead of ~145 KiB/thread) so
         // non-recording OS/driver/worker threads pay zero .tls$ commit overhead.
         static thread_local std::unique_ptr<ThreadLocalCache> s_tl;
         if (!s_tl) [[unlikely]] {
@@ -375,11 +471,12 @@ struct ScarlettResourceAddressRegistry::ThreadLocalCache {
     }
 
     template <typename WayT>
-    static size_t PickTwoWayVictim(WayT (&ways)[2], UINT8& nextVictim, UINT64 registryId, UINT64 epoch) noexcept
+    static size_t PickTwoWayVictim(
+        WayT (&ways)[2], UINT8& nextVictim, UINT64 registryId, const EpochTriplet& epochs) noexcept
     {
         size_t victim = nextVictim & 1u;
         for (size_t w = 0u; w < 2u; ++w) {
-            if (ways[w].epoch != epoch || ways[w].registryId != registryId) {
+            if (ways[w].registryId != registryId || !epochs.Matches(ways[w].epochKind, ways[w].epoch)) {
                 victim = w;
                 break;
             }
@@ -398,95 +495,141 @@ struct ScarlettResourceAddressRegistry::ThreadLocalCache {
         return static_cast<size_t>(HashU64(static_cast<UINT64>(reinterpret_cast<uintptr_t>(native)))) & kTlSetMask;
     }
 
+    static size_t TokenSetIndex(const ID3D12Resource* native, UINT64 token) noexcept
+    {
+        const UINT64 key =
+            static_cast<UINT64>(reinterpret_cast<uintptr_t>(native)) ^ (token * 0x9E3779B97F4A7C15ull);
+        return static_cast<size_t>(HashU64(key)) & kTlTokenSetMask;
+    }
+
     static UINT8 ResolveReferenceFlags(const ResolveOptions& options) noexcept
     {
         return static_cast<UINT8>((options.includeProxy ? 1u : 0u) | (options.includeNative ? 2u : 0u));
     }
 
-    static TlAddrSlot* LookupTlAddrInSet(TlAddrSet& set, UINT64 registryId, UINT64 epoch,
-                                        UINT64 address, const ResolveOptions& options) noexcept
+    static TlAddrSlot* LookupTlAddrInSet(
+        TlAddrSet& set, UINT64 registryId, const EpochTriplet& epochs,
+        UINT64 address, const ResolveOptions& options) noexcept
     {
         const UINT8 referenceFlags = ResolveReferenceFlags(options);
         for (auto& s : set.ways) {
-            if (s.epoch == epoch && s.registryId == registryId &&
+            if (s.registryId == registryId && epochs.Matches(s.epochKind, s.epoch) &&
                 s.address == address && s.preferredDimension == options.preferredDimension &&
                 s.referenceFlags == referenceFlags) return &s;
         }
         return nullptr;
     }
 
-    static void StoreTlAddrInSet(TlAddrSet& set, UINT64 registryId, UINT64 epoch,
-                                 UINT64 address, const ResolveOptions& options,
-                                 const Entry* entry, UINT64 offset, bool exactBase) noexcept
+    static void StoreTlAddrInSet(
+        TlAddrSet& set, UINT64 registryId, const EpochTriplet& epochs, UINT8 epochKind,
+        UINT64 address, const ResolveOptions& options,
+        const Entry* entry, UINT64 offset, bool exactBase) noexcept
     {
-        const size_t victim = PickTwoWayVictim(set.ways, set.nextVictim, registryId, epoch);
-        set.ways[victim] = {registryId, epoch, address, offset, entry,
-                           options.preferredDimension, exactBase, ResolveReferenceFlags(options)};
+        const size_t victim = PickTwoWayVictim(set.ways, set.nextVictim, registryId, epochs);
+        set.ways[victim] = {registryId, epochs.ForKind(epochKind), address, offset, entry,
+                           options.preferredDimension, exactBase, ResolveReferenceFlags(options), epochKind};
     }
 
-    static TlNativeSlot* LookupTlNativeInSet(TlNativeSet& set, UINT64 registryId, UINT64 epoch,
-                                             const ID3D12Resource* native) noexcept
+    static TlNativeSlot* LookupTlNativeInSet(
+        TlNativeSet& set, UINT64 registryId, const EpochTriplet& epochs,
+        const ID3D12Resource* native) noexcept
     {
         for (auto& s : set.ways) {
-            if (s.epoch == epoch && s.registryId == registryId && s.native == native) return &s;
+            if (s.registryId == registryId && epochs.Matches(s.epochKind, s.epoch) &&
+                s.native == native) return &s;
         }
         return nullptr;
     }
 
-    static void StoreTlNativeInSet(TlNativeSet& set, UINT64 registryId, UINT64 epoch,
-                                   const ID3D12Resource* native, const Entry* entry) noexcept
+    static void StoreTlNativeInSet(
+        TlNativeSet& set, UINT64 registryId, const EpochTriplet& epochs, UINT8 epochKind,
+        const ID3D12Resource* native, const Entry* entry) noexcept
     {
-        const size_t victim = PickTwoWayVictim(set.ways, set.nextVictim, registryId, epoch);
-        set.ways[victim] = {registryId, epoch, native, entry};
+        const size_t victim = PickTwoWayVictim(set.ways, set.nextVictim, registryId, epochs);
+        set.ways[victim] = {registryId, epochs.ForKind(epochKind), native, entry, epochKind};
     }
 
-    static int LookupTlMetaWay(const TlMetaTagSet& tagSet, UINT64 registryId, UINT64 epoch,
-                               UINT64 address, D3D12_RESOURCE_DIMENSION prefDim) noexcept
+    static int LookupTlMetaWay(
+        const TlMetaTagSet& tagSet, UINT64 registryId, const EpochTriplet& epochs,
+        UINT64 address, D3D12_RESOURCE_DIMENSION prefDim) noexcept
     {
         const UINT32 dim = static_cast<UINT32>(prefDim);
         for (size_t w = 0u; w < 2u; ++w) {
             const TlMetaTag& s = tagSet.ways[w];
-            if (s.epoch == epoch && s.registryId == registryId &&
+            if (s.registryId == registryId && epochs.Matches(s.epochKind, s.epoch) &&
                 s.address == address && s.preferredDimension == dim) return static_cast<int>(w);
         }
         return -1;
     }
 
-    static void StoreTlMeta(TlMetaTagSet& tagSet, TlMetaPayloadSet& payloadSet,
-                            UINT64 registryId, UINT64 epoch, UINT64 address,
-                            D3D12_RESOURCE_DIMENSION prefDim, const SpanMetadata* meta) noexcept
+    static void StoreTlMeta(
+        TlMetaTagSet& tagSet, TlMetaPayloadSet& payloadSet,
+        UINT64 registryId, const EpochTriplet& epochs, UINT8 epochKind, UINT64 address,
+        D3D12_RESOURCE_DIMENSION prefDim, const SpanMetadata* meta) noexcept
     {
-        const size_t victim = PickTwoWayVictim(tagSet.ways, tagSet.ways[0].nextVictim, registryId, epoch);
+        const size_t victim = PickTwoWayVictim(tagSet.ways, tagSet.ways[0].nextVictim, registryId, epochs);
         TlMetaTag& s = tagSet.ways[victim];
         s.registryId = registryId;
-        s.epoch = epoch;
+        s.epoch = epochs.ForKind(epochKind);
         s.address = address;
         s.preferredDimension = static_cast<UINT32>(prefDim);
         s.found = (meta != nullptr);
+        s.epochKind = epochKind;
         if (meta) payloadSet.metas[victim] = *meta;
     }
 
-    static int LookupTlNativeMetaWay(const TlNativeMetaTagSet& tagSet, UINT64 registryId,
-                                     UINT64 epoch, const ID3D12Resource* native) noexcept
+    static int LookupTlNativeMetaWay(
+        const TlNativeMetaTagSet& tagSet, UINT64 registryId,
+        const EpochTriplet& epochs, const ID3D12Resource* native) noexcept
     {
         for (size_t w = 0u; w < 2u; ++w) {
             const TlNativeMetaTag& s = tagSet.ways[w];
-            if (s.epoch == epoch && s.registryId == registryId && s.native == native) return static_cast<int>(w);
+            if (s.registryId == registryId && epochs.Matches(s.epochKind, s.epoch) &&
+                s.native == native) return static_cast<int>(w);
         }
         return -1;
     }
 
-    static void StoreTlNativeMeta(TlNativeMetaTagSet& tagSet, TlMetaPayloadSet& payloadSet,
-                                  UINT64 registryId, UINT64 epoch, const ID3D12Resource* native,
-                                  const SpanMetadata* meta) noexcept
+    static void StoreTlNativeMeta(
+        TlNativeMetaTagSet& tagSet, TlMetaPayloadSet& payloadSet,
+        UINT64 registryId, const EpochTriplet& epochs, UINT8 epochKind, const ID3D12Resource* native,
+        const SpanMetadata* meta) noexcept
     {
-        const size_t victim = PickTwoWayVictim(tagSet.ways, tagSet.ways[0].nextVictim, registryId, epoch);
+        const size_t victim = PickTwoWayVictim(tagSet.ways, tagSet.ways[0].nextVictim, registryId, epochs);
         TlNativeMetaTag& s = tagSet.ways[victim];
         s.registryId = registryId;
-        s.epoch = epoch;
+        s.epoch = epochs.ForKind(epochKind);
         s.native = native;
         s.found = (meta != nullptr);
+        s.epochKind = epochKind;
         if (meta) payloadSet.metas[victim] = *meta;
+    }
+
+    static int LookupTlTokenWay(
+        const TlTokenTagSet& tagSet, UINT64 registryId, const EpochTriplet& epochs,
+        const ID3D12Resource* native, UINT64 token) noexcept
+    {
+        for (size_t w = 0u; w < 2u; ++w) {
+            const TlTokenTag& s = tagSet.ways[w];
+            if (s.registryId == registryId && epochs.Matches(s.epochKind, s.epoch) &&
+                s.native == native && s.token == token) return static_cast<int>(w);
+        }
+        return -1;
+    }
+
+    static void StoreTlToken(
+        TlTokenTagSet& tagSet, TlMetaPayloadSet& payloadSet,
+        UINT64 registryId, const EpochTriplet& epochs, UINT8 epochKind,
+        const ID3D12Resource* native, UINT64 token, const SpanMetadata& meta) noexcept
+    {
+        const size_t victim = PickTwoWayVictim(tagSet.ways, tagSet.ways[0].nextVictim, registryId, epochs);
+        TlTokenTag& s = tagSet.ways[victim];
+        s.registryId = registryId;
+        s.epoch = epochs.ForKind(epochKind);
+        s.native = native;
+        s.token = token;
+        s.epochKind = epochKind;
+        payloadSet.metas[victim] = meta;
     }
 };
 
@@ -541,6 +684,7 @@ struct ScarlettResourceAddressRegistry::TierWinners {
             if (!inserted) return {};
             Entry* entryPtr = &tokenIt->second;
             const SpanItem spanItem = MakeSpanItem(*entryPtr);
+            bool addedTokenTable = false;
             bool addedNative = false;
             bool addedNativeTable = false;
             bool addedLargeSpan = false;
@@ -548,10 +692,13 @@ struct ScarlettResourceAddressRegistry::TierWinners {
             bool addedExactBaseTex = false;
             bool addedLargeTex = false;
             try {
+                reg.tokenTable_.Upsert(token, entryPtr);
+                addedTokenTable = true;
                 if (native) {
-                    reg.entriesByNative_[native].entries.push_back(entryPtr);
+                    auto& vec = reg.entriesByNative_[native].entries;
+                    vec.push_back(entryPtr);
                     addedNative = true;
-                    reg.nativeTable_.Upsert(native, entryPtr);
+                    reg.nativeTable_.Upsert(native, entryPtr, static_cast<UINT32>(vec.size()));
                     addedNativeTable = true;
                 }
                 if (effectiveBytes > kLargeEntryThresholdBytes) {
@@ -593,14 +740,25 @@ struct ScarlettResourceAddressRegistry::TierWinners {
                     if (addedNativeTable) {
                         const auto nit = reg.entriesByNative_.find(native);
                         if (nit != reg.entriesByNative_.end() && !nit->second.entries.empty()) {
-                            reg.nativeTable_.UpdateExisting(native, nit->second.entries.back());
+                            reg.nativeTable_.UpdateExisting(
+                                native, nit->second.entries.back(),
+                                static_cast<UINT32>(nit->second.entries.size()));
                         } else {
                             reg.nativeTable_.Erase(native);
                         }
                     }
                 }
+                if (addedTokenTable) {
+                    reg.tokenTable_.Erase(token);
+                }
                 reg.entriesByToken_.erase(tokenIt);
                 throw;
+            }
+            if (native && desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && effectiveBytes > 0ull) {
+                reg.NoteNativeBufferInsertedLocked(baseAddress, effectiveBytes);
+            }
+            if (addedExactBaseTex) {
+                reg.NoteExactBaseTextureInsertedLocked(baseAddress);
             }
             if (native && retainProxyOwner) ++reg.entriesByNative_.find(native)->second.proxyOwners;
             ++reg.activeEntries_;
@@ -722,13 +880,13 @@ void ScarlettResourceAddressRegistry::FlatBucketTable::UpdateEntryBytes(
     }
 }
 
-const ScarlettResourceAddressRegistry::Entry*
+ScarlettResourceAddressRegistry::FlatNativeTable::LookupResult
 ScarlettResourceAddressRegistry::FlatNativeTable::Find(const ID3D12Resource* native) const noexcept
 {
-    if (!native) return nullptr;
+    if (!native) return {};
     const Slot* s = FindFlatSlot(
         slots_, slotMask_, static_cast<UINT64>(reinterpret_cast<uintptr_t>(native)), kEmptyKey);
-    return s ? s->latest : nullptr;
+    return s ? LookupResult{s->latest, s->bindingCount} : LookupResult{};
 }
 
 void ScarlettResourceAddressRegistry::FlatNativeTable::Rehash(size_t newCap)
@@ -736,7 +894,8 @@ void ScarlettResourceAddressRegistry::FlatNativeTable::Rehash(size_t newCap)
     RehashFlatTable(slots_, slotMask_, tombstoneCount_, newCap, kEmptyKey, kTombstoneKey);
 }
 
-void ScarlettResourceAddressRegistry::FlatNativeTable::Upsert(const ID3D12Resource* native, const Entry* latest)
+void ScarlettResourceAddressRegistry::FlatNativeTable::Upsert(
+    const ID3D12Resource* native, const Entry* latest, UINT32 bindingCount)
 {
     const UINT64 key = static_cast<UINT64>(reinterpret_cast<uintptr_t>(native));
     bool found = false;
@@ -744,21 +903,24 @@ void ScarlettResourceAddressRegistry::FlatNativeTable::Upsert(const ID3D12Resour
         slots_, slotMask_, activeCount_, tombstoneCount_, key, kEmptyKey, kTombstoneKey, found);
     if (found) {
         s.latest = latest;
+        s.bindingCount = bindingCount;
         return;
     }
     if (s.key == kTombstoneKey && tombstoneCount_ > 0u) --tombstoneCount_;
     s.key = key;
     s.latest = latest;
+    s.bindingCount = bindingCount;
     ++activeCount_;
 }
 
 void ScarlettResourceAddressRegistry::FlatNativeTable::UpdateExisting(
-    const ID3D12Resource* native, const Entry* latest) noexcept
+    const ID3D12Resource* native, const Entry* latest, UINT32 bindingCount) noexcept
 {
     if (!native) return;
     if (Slot* s = FindFlatSlot(
             slots_, slotMask_, static_cast<UINT64>(reinterpret_cast<uintptr_t>(native)), kEmptyKey)) {
         s->latest = latest;
+        s->bindingCount = bindingCount;
     }
 }
 
@@ -769,12 +931,60 @@ void ScarlettResourceAddressRegistry::FlatNativeTable::Erase(const ID3D12Resourc
             slots_, slotMask_, static_cast<UINT64>(reinterpret_cast<uintptr_t>(native)), kEmptyKey)) {
         s->key = kTombstoneKey;
         s->latest = nullptr;
+        s->bindingCount = 0u;
         if (activeCount_ > 0u) --activeCount_;
         ++tombstoneCount_;
     }
 }
 
 void ScarlettResourceAddressRegistry::FlatNativeTable::Clear() noexcept
+{
+    for (Slot& s : slots_) s = Slot{};
+    activeCount_ = 0u;
+    tombstoneCount_ = 0u;
+}
+
+const ScarlettResourceAddressRegistry::Entry*
+ScarlettResourceAddressRegistry::FlatTokenTable::Find(UINT64 token) const noexcept
+{
+    if (token == kEmptyKey || token == kTombstoneKey) return nullptr;
+    const Slot* s = FindFlatSlot(slots_, slotMask_, token, kEmptyKey);
+    return s ? s->entry : nullptr;
+}
+
+void ScarlettResourceAddressRegistry::FlatTokenTable::Rehash(size_t newCap)
+{
+    RehashFlatTable(slots_, slotMask_, tombstoneCount_, newCap, kEmptyKey, kTombstoneKey);
+}
+
+void ScarlettResourceAddressRegistry::FlatTokenTable::Upsert(UINT64 token, const Entry* entry)
+{
+    if (token == kEmptyKey || token == kTombstoneKey) return;
+    bool found = false;
+    Slot& s = ProbeFlatInsertSlot(
+        slots_, slotMask_, activeCount_, tombstoneCount_, token, kEmptyKey, kTombstoneKey, found);
+    if (found) {
+        s.entry = entry;
+        return;
+    }
+    if (s.key == kTombstoneKey && tombstoneCount_ > 0u) --tombstoneCount_;
+    s.key = token;
+    s.entry = entry;
+    ++activeCount_;
+}
+
+void ScarlettResourceAddressRegistry::FlatTokenTable::Erase(UINT64 token) noexcept
+{
+    if (token == kEmptyKey || token == kTombstoneKey) return;
+    if (Slot* s = FindFlatSlot(slots_, slotMask_, token, kEmptyKey)) {
+        s->key = kTombstoneKey;
+        s->entry = nullptr;
+        if (activeCount_ > 0u) --activeCount_;
+        ++tombstoneCount_;
+    }
+}
+
+void ScarlettResourceAddressRegistry::FlatTokenTable::Clear() noexcept
 {
     for (Slot& s : slots_) s = Slot{};
     activeCount_ = 0u;
@@ -819,6 +1029,99 @@ void ScarlettResourceAddressRegistry::RecomputeLargeBoundsLocked() noexcept
     largeMinBase_ = (std::numeric_limits<UINT64>::max)();
     largeMaxEnd_ = 0ull;
     for (const SpanItem& item : largeSpans_) UpdateLargeBoundsOnInsertLocked(item);
+}
+
+void ScarlettResourceAddressRegistry::NoteNativeBufferInsertedLocked(
+    UINT64 baseAddress, UINT64 backingBytes) noexcept
+{
+    if (backingBytes == 0ull) return;
+    ++activeNativeBufCount_;
+    if (baseAddress < bufMinBase_) bufMinBase_ = baseAddress;
+    const UINT64 end = ComputeClampedEnd(baseAddress, backingBytes);
+    if (end > bufMaxEnd_) bufMaxEnd_ = end;
+    sync_->bufBounds.PublishLocked(activeNativeBufCount_, bufMinBase_, bufMaxEnd_);
+}
+
+void ScarlettResourceAddressRegistry::NoteNativeBufferRemovedLocked(
+    UINT64 baseAddress, UINT64 backingBytes) noexcept
+{
+    if (activeNativeBufCount_ == 0ull) return;
+    --activeNativeBufCount_;
+    if (activeNativeBufCount_ == 0ull) {
+        bufMinBase_ = (std::numeric_limits<UINT64>::max)();
+        bufMaxEnd_ = 0ull;
+        sync_->bufBounds.PublishLocked(0ull, bufMinBase_, 0ull);
+        return;
+    }
+    const UINT64 end = ComputeClampedEnd(baseAddress, backingBytes);
+    if (baseAddress == bufMinBase_ || end == bufMaxEnd_) {
+        RecomputeNativeBufferBoundsLocked();
+    } else {
+        sync_->bufBounds.PublishLocked(activeNativeBufCount_, bufMinBase_, bufMaxEnd_);
+    }
+}
+
+void ScarlettResourceAddressRegistry::RecomputeNativeBufferBoundsLocked() noexcept
+{
+    UINT64 count = 0ull;
+    UINT64 mn = (std::numeric_limits<UINT64>::max)();
+    UINT64 mx = 0ull;
+    for (const auto& [tok, e] : entriesByToken_) {
+        if (e.native != nullptr && e.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+            e.backingBytes > 0ull) {
+            ++count;
+            if (e.baseAddress < mn) mn = e.baseAddress;
+            const UINT64 end = ComputeClampedEnd(e.baseAddress, e.backingBytes);
+            if (end > mx) mx = end;
+        }
+    }
+    activeNativeBufCount_ = count;
+    bufMinBase_ = mn;
+    bufMaxEnd_ = mx;
+    sync_->bufBounds.PublishLocked(count, mn, mx);
+}
+
+void ScarlettResourceAddressRegistry::NoteExactBaseTextureInsertedLocked(UINT64 baseAddress) noexcept
+{
+    ++activeExactTexCount_;
+    if (baseAddress < exactTexMinBase_) exactTexMinBase_ = baseAddress;
+    if (baseAddress > exactTexMaxBase_) exactTexMaxBase_ = baseAddress;
+    sync_->exactTexBounds.PublishLocked(activeExactTexCount_, exactTexMinBase_, exactTexMaxBase_);
+}
+
+void ScarlettResourceAddressRegistry::NoteExactBaseTextureRemovedLocked(UINT64 baseAddress) noexcept
+{
+    if (activeExactTexCount_ == 0ull) return;
+    --activeExactTexCount_;
+    if (activeExactTexCount_ == 0ull) {
+        exactTexMinBase_ = (std::numeric_limits<UINT64>::max)();
+        exactTexMaxBase_ = 0ull;
+        sync_->exactTexBounds.PublishLocked(0ull, exactTexMinBase_, 0ull);
+        return;
+    }
+    if (baseAddress == exactTexMinBase_ || baseAddress == exactTexMaxBase_) {
+        RecomputeExactBaseTextureBoundsLocked();
+    } else {
+        sync_->exactTexBounds.PublishLocked(activeExactTexCount_, exactTexMinBase_, exactTexMaxBase_);
+    }
+}
+
+void ScarlettResourceAddressRegistry::RecomputeExactBaseTextureBoundsLocked() noexcept
+{
+    UINT64 count = 0ull;
+    UINT64 mn = (std::numeric_limits<UINT64>::max)();
+    UINT64 mx = 0ull;
+    for (const auto& [tok, e] : entriesByToken_) {
+        if (IsTextureDimension(e.desc.Dimension) && e.baseAddress < FlatBucketTable::kTombstoneKey) {
+            ++count;
+            if (e.baseAddress < mn) mn = e.baseAddress;
+            if (e.baseAddress > mx) mx = e.baseAddress;
+        }
+    }
+    activeExactTexCount_ = count;
+    exactTexMinBase_ = mn;
+    exactTexMaxBase_ = mx;
+    sync_->exactTexBounds.PublishLocked(count, mn, mx);
 }
 
 void ScarlettResourceAddressRegistry::EraseFromSingleBucketLocked(UINT64 bucketKey, const Entry* entryPtr) noexcept
@@ -920,8 +1223,12 @@ void ScarlettResourceAddressRegistry::UpdateEntryDimensionLocked(
     if (entry.baseAddress < FlatBucketTable::kTombstoneKey) {
         if (wasTex && !nowTex) {
             exactBaseTextures_.EraseEntry(entry.baseAddress, &entry);
+            RecomputeExactBaseTextureBoundsLocked();
         } else if (!wasTex && nowTex) {
-            try { exactBaseTextures_.PushItem(entry.baseAddress, MakeSpanItem(entry)); } catch (...) {}
+            try {
+                exactBaseTextures_.PushItem(entry.baseAddress, MakeSpanItem(entry));
+                NoteExactBaseTextureInsertedLocked(entry.baseAddress);
+            } catch (...) {}
         } else if (wasTex && nowTex) {
             exactBaseTextures_.UpdateEntryTokenAndDim(entry.baseAddress, &entry, newTokenAndDim);
         }
@@ -1064,7 +1371,12 @@ ScarlettResourceAddressRegistry::Unregister(UINT64 baseAddress, UINT64 token,
     result.projectionToken = entryPtr->isProjectedBuffer ? token : 0ull;
     const UINT64 removedBytes = entryPtr->backingBytes;
 
-    if (wasTexture && baseAddress < FlatBucketTable::kTombstoneKey) {
+    const bool removedNativeBuf =
+        (removedNative != nullptr && entryPtr->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+         removedBytes > 0ull);
+    const bool removedExactTex = (wasTexture && baseAddress < FlatBucketTable::kTombstoneKey);
+
+    if (removedExactTex) {
         exactBaseTextures_.EraseEntry(baseAddress, entryPtr);
     }
     if (removedBytes > kLargeEntryThresholdBytes) {
@@ -1101,7 +1413,8 @@ ScarlettResourceAddressRegistry::Unregister(UINT64 baseAddress, UINT64 token,
         EraseEntryPtrPreserveOrderLocked(entriesByNative_, removedNative, entryPtr);
         if (nit != entriesByNative_.end() && !nit->second.entries.empty()) {
             const auto& entries = nit->second.entries;
-            nativeTable_.UpdateExisting(removedNative, entries.back());
+            nativeTable_.UpdateExisting(
+                removedNative, entries.back(), static_cast<UINT32>(entries.size()));
             result.remainingNativeBindings = entries.size();
             result.sameBaseStillBound = std::any_of(entries.begin(), entries.end(),
                 [baseAddress](const Entry* entry) { return entry->baseAddress == baseAddress; });
@@ -1112,7 +1425,14 @@ ScarlettResourceAddressRegistry::Unregister(UINT64 baseAddress, UINT64 token,
                  entryPtr->scarlettDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER);
         }
     }
+    tokenTable_.Erase(token);
     entriesByToken_.erase(tokenIt);
+    if (removedNativeBuf) {
+        NoteNativeBufferRemovedLocked(baseAddress, removedBytes);
+    }
+    if (removedExactTex) {
+        NoteExactBaseTextureRemovedLocked(baseAddress);
+    }
     if (activeEntries_ > 0ull) {
         --activeEntries_;
     }
@@ -1244,6 +1564,28 @@ bool ScarlettResourceAddressRegistry::AttachNativeBindings(
                 logicalBytes > actualDesc->Width - *nativeBufferOrigin) return false;
         }
 
+        // Mark domain epochs odd before any table mutation so lock-free domain-epoch
+        // TLS readers never observe a stale pre-attach bindingCount or Entry metadata.
+        bool anyBufferTarget = false;
+        for (size_t i = 0; i < count; ++i) {
+            const auto& target = *targets[i];
+            const bool isBuf =
+                target.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
+                target.scarlettDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
+                (actualDesc && actualDesc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
+            const bool isTex =
+                IsTextureDimension(target.desc.Dimension) ||
+                IsTextureDimension(target.scarlettDesc.Dimension) ||
+                (actualDesc && IsTextureDimension(actualDesc->Dimension));
+            if (isBuf || !isTex) {
+                lock.MarkBuffersMutated();
+                if (isBuf) anyBufferTarget = true;
+            }
+            if (isTex || !isBuf) {
+                lock.MarkTexturesMutated();
+            }
+        }
+
         // Finish all potentially allocating operations before publishing any
         // entry. Readers are excluded by the same registry write transaction.
         bool preparedBuckets = false;
@@ -1259,7 +1601,8 @@ bool ScarlettResourceAddressRegistry::AttachNativeBindings(
             auto& entries = record.entries;
             if (count) {
                 entries.reserve(entries.size() + count);
-                nativeTable_.Upsert(native, targets[count - 1]);
+                nativeTable_.Upsert(
+                    native, targets[count - 1], static_cast<UINT32>(entries.size() + count));
                 for (size_t i = 0; i < count; ++i) entries.push_back(targets[i]);
             }
             if (retainProxyOwner) ++record.proxyOwners;
@@ -1270,16 +1613,6 @@ bool ScarlettResourceAddressRegistry::AttachNativeBindings(
         }
         for (size_t i = 0; i < count; ++i) {
             auto& target = *targets[i];
-            if (target.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
-                target.scarlettDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
-                (actualDesc && actualDesc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)) {
-                lock.MarkBuffersMutated();
-            }
-            if (IsTextureDimension(target.desc.Dimension) ||
-                IsTextureDimension(target.scarlettDesc.Dimension) ||
-                (actualDesc && IsTextureDimension(actualDesc->Dimension))) {
-                lock.MarkTexturesMutated();
-            }
             const auto prevDimension = target.desc.Dimension;
             if (&target == projectedEntry) {
                 TrimBufferSpanLocked(target, logicalBytes);
@@ -1290,6 +1623,9 @@ bool ScarlettResourceAddressRegistry::AttachNativeBindings(
             target.holdsProxyOwner = retainProxyOwner && target.token == primary.token_;
             if (actualDesc) target.desc = *actualDesc;
             if (target.desc.Dimension != prevDimension) UpdateEntryDimensionLocked(target, prevDimension);
+        }
+        if (anyBufferTarget) {
+            RecomputeNativeBufferBoundsLocked();
         }
         for (size_t i = 0; i < count; ++i) {
             const bool isTexTarget = IsTextureDimension(targets[i]->desc.Dimension);
@@ -1435,7 +1771,7 @@ try
         // before acquiring XMem; readers still see the original bindings on rollback.
         record.entries.reserve(existingEntries + targets.size());
         if (!join) {
-            nativeTable_.Upsert(native, nullptr);
+            nativeTable_.Upsert(native, nullptr, 0u);
             nativeSlotPrepared = true;
         }
         for (const auto& target : targets) {
@@ -1486,7 +1822,9 @@ try
                 return a->token < b->token;
             });
         }
-        nativeTable_.UpdateExisting(native, record.entries.back());
+        nativeTable_.UpdateExisting(
+            native, record.entries.back(), static_cast<UINT32>(record.entries.size()));
+        RecomputeNativeBufferBoundsLocked();
         if (publication.publish) publication.publish(publication.context);
         return S_OK;
     };
@@ -1554,6 +1892,12 @@ HRESULT ScarlettResourceAddressRegistry::ResolveBuffer(
     }
     const UINT32 stripeIdx = ThreadLocalCache::ThreadStripeIndex();
     ReadStripe& stripe = sync_->stripes[stripeIdx];
+    AtomicRangeBounds::Snapshot bufBounds{};
+    if (sync_->bufBounds.TrySnapshot(bufBounds) &&
+        (bufBounds.count == 0ull || address < bufBounds.minBase || address >= bufBounds.maxEnd)) {
+        BumpStripeCounter(stripe.misses);
+        return E_NOTIMPL;
+    }
     ScopedReadLock lock(stripe);
 
     const Entry* best = nullptr;
@@ -1610,17 +1954,18 @@ bool ScarlettResourceAddressRegistry::ResolveAny(
     const UINT32 stripeIdx = ThreadLocalCache::GetStripeIndex(tl);
     ReadStripe& stripe = sync_->stripes[stripeIdx];
     const D3D12_RESOURCE_DIMENSION preferredDimension = options.preferredDimension;
-    const UINT64 preEpoch = sync_->mutationEpoch.load(std::memory_order_acquire);
+    const ThreadLocalCache::EpochTriplet preEpochs =
+        ThreadLocalCache::EpochTriplet::Load(*sync_, std::memory_order_acquire);
 
     // Single unified TLS lookup:
     //   - Cached negative hit (entry == nullptr): return false LOCK-FREE.
     //   - Cached positive hit (entry != nullptr): acquire own-stripe lock,
-    //     verify epoch unchanged, and directly TryFillResolved with zero table probes.
+    //     verify domain epoch unchanged, and directly TryFillResolved with zero table probes.
     // A proxy lookup can skip a dying exact entry. A lookup that does not
     // request the proxy reference can still use that entry's metadata.
     const size_t addrSetIdx = ThreadLocalCache::AddrSetIndex(address, preferredDimension);
-    ThreadLocalCache::TlAddrSlot* preCached = (tl && (preEpoch & 1ull) == 0ull)
-        ? ThreadLocalCache::LookupTlAddrInSet(tl->addrSets[addrSetIdx], registryId_, preEpoch,
+    ThreadLocalCache::TlAddrSlot* preCached = tl
+        ? ThreadLocalCache::LookupTlAddrInSet(tl->addrSets[addrSetIdx], registryId_, preEpochs,
                                               address, options)
         : nullptr;
     if (preCached != nullptr) {
@@ -1629,9 +1974,12 @@ bool ScarlettResourceAddressRegistry::ResolveAny(
             BumpStripeCounter(stripe.misses);
             return false;
         }
+        const UINT8 cachedKind = preCached->epochKind;
+        const UINT64 cachedEpoch = preCached->epoch;
         ScopedReadLock lock(stripe);
-        const UINT64 curEpoch = sync_->mutationEpoch.load(std::memory_order_relaxed);
-        if (curEpoch == preEpoch) {
+        const ThreadLocalCache::EpochTriplet curEpochs =
+            ThreadLocalCache::EpochTriplet::Load(*sync_, std::memory_order_relaxed);
+        if (curEpochs.ForKind(cachedKind) == cachedEpoch) {
             if (TryFillResolved(*preCached->entry, preCached->offset, preCached->exactBase, options, out)) {
                 BumpStripeCounter(preCached->exactBase ? stripe.exactHits : stripe.intervalHits);
                 return true;
@@ -1642,14 +1990,16 @@ bool ScarlettResourceAddressRegistry::ResolveAny(
     }
 
     ScopedReadLock lock(stripe);
-    const UINT64 curEpoch = sync_->mutationEpoch.load(std::memory_order_relaxed);
+    const ThreadLocalCache::EpochTriplet curEpochs =
+        ThreadLocalCache::EpochTriplet::Load(*sync_, std::memory_order_relaxed);
 
     const BucketView smallBucket = bucketTable_.Find(address >> kBucketShift);
     const bool checkLarge = !largeSpans_.empty() && address >= largeMinBase_ && address < largeMaxEnd_;
     if (smallBucket.count == 0u && !checkLarge) {
         if (tl) {
-            ThreadLocalCache::StoreTlAddrInSet(tl->addrSets[addrSetIdx], registryId_, curEpoch,
-                                               address, options, nullptr, 0ull, false);
+            ThreadLocalCache::StoreTlAddrInSet(
+                tl->addrSets[addrSetIdx], registryId_, curEpochs, ThreadLocalCache::kEpochGlobal,
+                address, options, nullptr, 0ull, false);
         }
         out = {};
         BumpStripeCounter(stripe.misses);
@@ -1664,8 +2014,11 @@ bool ScarlettResourceAddressRegistry::ResolveAny(
         if (!item) return false;
         if (TryFillResolved(*item->entry, offset, exact, options, out)) {
             if (tl) {
-                ThreadLocalCache::StoreTlAddrInSet(tl->addrSets[addrSetIdx], registryId_, curEpoch,
-                                                   address, options, item->entry, offset, exact);
+                const UINT8 epochKind = ThreadLocalCache::AddrEpochKind(
+                    preferredDimension, item->entry, exact);
+                ThreadLocalCache::StoreTlAddrInSet(
+                    tl->addrSets[addrSetIdx], registryId_, curEpochs, epochKind,
+                    address, options, item->entry, offset, exact);
             }
             BumpStripeCounter(hitCounter);
             return true;
@@ -1686,8 +2039,9 @@ bool ScarlettResourceAddressRegistry::ResolveAny(
 
     // Only cache negative hits when no dying candidate existed at this address.
     if (!winners.AnyFound() && tl) {
-        ThreadLocalCache::StoreTlAddrInSet(tl->addrSets[addrSetIdx], registryId_, curEpoch,
-                                           address, options, nullptr, 0ull, false);
+        ThreadLocalCache::StoreTlAddrInSet(
+            tl->addrSets[addrSetIdx], registryId_, curEpochs, ThreadLocalCache::kEpochGlobal,
+            address, options, nullptr, 0ull, false);
     }
     out = {};
     BumpStripeCounter(stripe.misses);
@@ -1711,6 +2065,11 @@ bool ScarlettResourceAddressRegistry::ResolveExactBaseGpuTarget(
     if (!address || address >= FlatBucketTable::kTombstoneKey ||
         dim == D3D12_RESOURCE_DIMENSION_UNKNOWN ||
         dim == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        return false;
+    }
+    AtomicRangeBounds::Snapshot texBounds{};
+    if (sync_->exactTexBounds.TrySnapshot(texBounds) &&
+        (texBounds.count == 0ull || address < texBounds.minBase || address > texBounds.maxEnd)) {
         return false;
     }
     const UINT32 stripeIdx = ThreadLocalCache::ThreadStripeIndex();
@@ -1798,6 +2157,11 @@ UINT ScarlettResourceAddressRegistry::ResolveExactBasePlacedTwins(
     if (!address || address >= FlatBucketTable::kTombstoneKey ||
         dim == D3D12_RESOURCE_DIMENSION_UNKNOWN ||
         dim == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        return 0u;
+    }
+    AtomicRangeBounds::Snapshot texBounds{};
+    if (sync_->exactTexBounds.TrySnapshot(texBounds) &&
+        (texBounds.count == 0ull || address < texBounds.minBase || address > texBounds.maxEnd)) {
         return 0u;
     }
     const UINT32 stripeIdx = ThreadLocalCache::ThreadStripeIndex();
@@ -1902,11 +2266,24 @@ bool ScarlettResourceAddressRegistry::HasOverlappingBufferAlias(
     const UINT64 rangeEnd = (rangeBytes > UINT64_MAX - rangeStart)
         ? UINT64_MAX
         : (rangeStart + rangeBytes);
+    AtomicRangeBounds::Snapshot bufBounds{};
+    if (sync_->bufBounds.TrySnapshot(bufBounds) &&
+        (bufBounds.count == 0ull || rangeEnd <= bufBounds.minBase || rangeStart >= bufBounds.maxEnd)) {
+        return false;
+    }
     const UINT32 stripeIdx = ThreadLocalCache::ThreadStripeIndex();
     ScopedReadLock lock(sync_->stripes[stripeIdx]);
+    if (activeNativeBufCount_ == 0ull || rangeEnd <= bufMinBase_ || rangeStart >= bufMaxEnd_) {
+        return false;
+    }
+    const UINT64 scanStart = (std::max)(rangeStart, bufMinBase_);
+    const UINT64 scanEnd = (std::min)(rangeEnd, bufMaxEnd_);
+    if (scanEnd <= scanStart) {
+        return false;
+    }
 
-    const UINT64 firstBucket = rangeStart >> kBucketShift;
-    const UINT64 lastBucket = (rangeEnd - 1ull) >> kBucketShift;
+    const UINT64 firstBucket = scanStart >> kBucketShift;
+    const UINT64 lastBucket = (scanEnd - 1ull) >> kBucketShift;
     constexpr UINT64 kMaxScanBuckets = 256ull;
     const UINT64 clampedLast = (lastBucket > firstBucket + kMaxScanBuckets)
         ? (firstBucket + kMaxScanBuckets)
@@ -1957,6 +2334,16 @@ HRESULT ScarlettResourceAddressRegistry::CollectOverlappingBufferAliases(
     UINT64 rangeStart, UINT64 rangeBytes, const ID3D12Resource* excludeNative,
     std::vector<ResolvedEntry>& outAliases) const noexcept
 {
+    if (rangeStart >= 0x10000ull && rangeBytes > 0ull) {
+        const UINT64 rangeEnd = (rangeBytes > UINT64_MAX - rangeStart)
+            ? UINT64_MAX
+            : (rangeStart + rangeBytes);
+        AtomicRangeBounds::Snapshot bufBounds{};
+        if (sync_->bufBounds.TrySnapshot(bufBounds) &&
+            (bufBounds.count == 0ull || rangeEnd <= bufBounds.minBase || rangeStart >= bufBounds.maxEnd)) {
+            return S_OK;
+        }
+    }
     ScopedReadLock lock(sync_->stripes[ThreadLocalCache::ThreadStripeIndex()]);
     return BufferAliasReadView(*this).CollectOverlappingBufferAliases(
         rangeStart, rangeBytes, excludeNative, outAliases);
@@ -1977,10 +2364,10 @@ bool ScarlettResourceAddressRegistry::ResolveBufferRegistration(UINT64 token, Re
     bool found = false;
     {
         ScopedReadLock lock(sync_->stripes[ThreadLocalCache::ThreadStripeIndex()]);
-        const auto it = entriesByToken_.find(token);
+        const Entry* const entry = tokenTable_.Find(token);
         const ResolveOptions options{D3D12_RESOURCE_DIMENSION_BUFFER};
-        found = it != entriesByToken_.end() && it->second.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
-            TryFillResolved(it->second, 0ull, true, options, resolved);
+        found = entry != nullptr && entry->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+            TryFillResolved(*entry, 0ull, true, options, resolved);
     }
     // Replacing an existing proxy can release its registration and acquire the writer.
     out = std::move(resolved);
@@ -2027,13 +2414,12 @@ HRESULT ScarlettResourceAddressRegistry::BufferAliasReadView::CollectOverlapping
 bool ScarlettResourceAddressRegistry::BufferAliasReadView::TryPeekBufferRegistration(
     UINT64 token, SpanMetadata& out) const noexcept
 {
-    const auto found = registry_.entriesByToken_.find(token);
-    if (found == registry_.entriesByToken_.end() ||
-        found->second.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+    const Entry* const entry = registry_.tokenTable_.Find(token);
+    if (!entry || entry->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
         out = {};
         return false;
     }
-    FillSpanMetadata(found->second, 0ull, true, out);
+    FillSpanMetadata(*entry, 0ull, true, out);
     return true;
 }
 
@@ -2101,6 +2487,14 @@ HRESULT ScarlettResourceAddressRegistry::CollectOverlappingBufferAliasesLocked(
     const UINT64 rangeEnd = (rangeBytes > UINT64_MAX - rangeStart)
         ? UINT64_MAX
         : (rangeStart + rangeBytes);
+    if (activeNativeBufCount_ == 0ull || rangeEnd <= bufMinBase_ || rangeStart >= bufMaxEnd_) {
+        return S_OK;
+    }
+    const UINT64 scanStart = (std::max)(rangeStart, bufMinBase_);
+    const UINT64 scanEnd = (std::min)(rangeEnd, bufMaxEnd_);
+    if (scanEnd <= scanStart) {
+        return S_OK;
+    }
 
     const ResolveOptions opts{
         D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -2125,7 +2519,7 @@ HRESULT ScarlettResourceAddressRegistry::CollectOverlappingBufferAliasesLocked(
     };
 
     try {
-        VisitOverlappingBufferSpansLocked(rangeStart, rangeEnd, visit);
+        VisitOverlappingBufferSpansLocked(scanStart, scanEnd, visit);
     } catch (...) {
         outAliases.resize(initialCount);
         return E_OUTOFMEMORY;
@@ -2140,19 +2534,19 @@ bool ScarlettResourceAddressRegistry::TryPeekAnyMetadata(
     ThreadLocalCache* const tl = ThreadLocalCache::TryGet();
     const size_t setIdx = ThreadLocalCache::AddrSetIndex(address, preferredDimension);
     if (tl) {
-        const UINT64 curEpoch = sync_->mutationEpoch.load(std::memory_order_acquire);
-        if ((curEpoch & 1ull) == 0ull) {
-            const int way = ThreadLocalCache::LookupTlMetaWay(
-                tl->metaTags[setIdx], registryId_, curEpoch, address, preferredDimension);
-            if (way >= 0) {
-                if (tl->metaTags[setIdx].ways[way].found) { out = tl->metaPayloads[setIdx].metas[way]; return true; }
-                out = {};
-                return false;
-            }
+        const ThreadLocalCache::EpochTriplet curEpochs =
+            ThreadLocalCache::EpochTriplet::Load(*sync_, std::memory_order_acquire);
+        const int way = ThreadLocalCache::LookupTlMetaWay(
+            tl->metaTags[setIdx], registryId_, curEpochs, address, preferredDimension);
+        if (way >= 0) {
+            if (tl->metaTags[setIdx].ways[way].found) { out = tl->metaPayloads[setIdx].metas[way]; return true; }
+            out = {};
+            return false;
         }
     }
     ScopedReadLock lock(sync_->stripes[ThreadLocalCache::GetStripeIndex(tl)]);
-    const UINT64 curEpoch = sync_->mutationEpoch.load(std::memory_order_relaxed);
+    const ThreadLocalCache::EpochTriplet curEpochs =
+        ThreadLocalCache::EpochTriplet::Load(*sync_, std::memory_order_relaxed);
     const BucketView smallBucket = bucketTable_.Find(address >> kBucketShift);
     const bool checkLarge = !largeSpans_.empty() && address >= largeMinBase_ && address < largeMaxEnd_;
     const SpanItem* chosen = nullptr;
@@ -2166,21 +2560,26 @@ bool ScarlettResourceAddressRegistry::TryPeekAnyMetadata(
     if (chosen) {
         FillSpanMetadata(*chosen->entry, chosenOffset, chosenExact, out);
         if (tl) {
-            ThreadLocalCache::StoreTlMeta(tl->metaTags[setIdx], tl->metaPayloads[setIdx],
-                                          registryId_, curEpoch, address, preferredDimension, &out);
+            const UINT8 epochKind = ThreadLocalCache::AddrEpochKind(
+                preferredDimension, chosen->entry, chosenExact);
+            ThreadLocalCache::StoreTlMeta(
+                tl->metaTags[setIdx], tl->metaPayloads[setIdx],
+                registryId_, curEpochs, epochKind, address, preferredDimension, &out);
             // A metadata peek does not establish that a proxy can be acquired.
             ResolveOptions nativeOptions{};
             nativeOptions.preferredDimension = preferredDimension;
             nativeOptions.includeProxy = false;
-            ThreadLocalCache::StoreTlAddrInSet(tl->addrSets[setIdx], registryId_, curEpoch,
-                                               address, nativeOptions, chosen->entry, chosenOffset, chosenExact);
+            ThreadLocalCache::StoreTlAddrInSet(
+                tl->addrSets[setIdx], registryId_, curEpochs, epochKind,
+                address, nativeOptions, chosen->entry, chosenOffset, chosenExact);
         }
         return true;
     }
     out = {};
     if (tl) {
-        ThreadLocalCache::StoreTlMeta(tl->metaTags[setIdx], tl->metaPayloads[setIdx],
-                                      registryId_, curEpoch, address, preferredDimension, nullptr);
+        ThreadLocalCache::StoreTlMeta(
+            tl->metaTags[setIdx], tl->metaPayloads[setIdx],
+            registryId_, curEpochs, ThreadLocalCache::kEpochGlobal, address, preferredDimension, nullptr);
     }
     return false;
 }
@@ -2192,36 +2591,43 @@ bool ScarlettResourceAddressRegistry::TryPeekByNativeMetadata(
     ThreadLocalCache* const tl = ThreadLocalCache::TryGet();
     const size_t setIdx = ThreadLocalCache::NativeSetIndex(native);
     if (tl) {
-        const UINT64 curEpoch = sync_->mutationEpoch.load(std::memory_order_acquire);
-        if ((curEpoch & 1ull) == 0ull) {
-            const int way = ThreadLocalCache::LookupTlNativeMetaWay(
-                tl->nativeMetaTags[setIdx], registryId_, curEpoch, native);
-            if (way >= 0) {
-                if (tl->nativeMetaTags[setIdx].ways[way].found) {
-                    out = tl->nativeMetaPayloads[setIdx].metas[way];
-                    return true;
-                }
-                out = {};
-                return false;
+        const ThreadLocalCache::EpochTriplet curEpochs =
+            ThreadLocalCache::EpochTriplet::Load(*sync_, std::memory_order_acquire);
+        const int way = ThreadLocalCache::LookupTlNativeMetaWay(
+            tl->nativeMetaTags[setIdx], registryId_, curEpochs, native);
+        if (way >= 0) {
+            if (tl->nativeMetaTags[setIdx].ways[way].found) {
+                out = tl->nativeMetaPayloads[setIdx].metas[way];
+                return true;
             }
+            out = {};
+            return false;
         }
     }
     ScopedReadLock lock(sync_->stripes[ThreadLocalCache::GetStripeIndex(tl)]);
-    const UINT64 curEpoch = sync_->mutationEpoch.load(std::memory_order_relaxed);
-    const Entry* latest = nativeTable_.Find(native);
-    if (!latest) {
+    const ThreadLocalCache::EpochTriplet curEpochs =
+        ThreadLocalCache::EpochTriplet::Load(*sync_, std::memory_order_relaxed);
+    const FlatNativeTable::LookupResult hit = nativeTable_.Find(native);
+    if (!hit.latest) {
         out = {};
         if (tl) {
-            ThreadLocalCache::StoreTlNativeMeta(tl->nativeMetaTags[setIdx], tl->nativeMetaPayloads[setIdx],
-                                                registryId_, curEpoch, native, nullptr);
+            ThreadLocalCache::StoreTlNativeMeta(
+                tl->nativeMetaTags[setIdx], tl->nativeMetaPayloads[setIdx],
+                registryId_, curEpochs, ThreadLocalCache::kEpochGlobal, native, nullptr);
         }
         return false;
     }
-    FillNativeSpanMetadataLocked(*latest, out);
+    FillSpanMetadata(*hit.latest, 0ull, true, out);
+    if (hit.latest->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        out.hasOtherNativeBindings = hit.bindingCount > 1u;
+    }
     if (tl) {
-        ThreadLocalCache::StoreTlNativeMeta(tl->nativeMetaTags[setIdx], tl->nativeMetaPayloads[setIdx],
-                                            registryId_, curEpoch, native, &out);
-        ThreadLocalCache::StoreTlNativeInSet(tl->nativeSets[setIdx], registryId_, curEpoch, native, latest);
+        const UINT8 epochKind = ThreadLocalCache::NativeEpochKind(hit.latest);
+        ThreadLocalCache::StoreTlNativeMeta(
+            tl->nativeMetaTags[setIdx], tl->nativeMetaPayloads[setIdx],
+            registryId_, curEpochs, epochKind, native, &out);
+        ThreadLocalCache::StoreTlNativeInSet(
+            tl->nativeSets[setIdx], registryId_, curEpochs, epochKind, native, hit.latest);
     }
     return true;
 }
@@ -2231,8 +2637,8 @@ void ScarlettResourceAddressRegistry::FillNativeSpanMetadataLocked(
 {
     FillSpanMetadata(entry, 0ull, true, out);
     if (entry.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-        const auto it = entriesByNative_.find(entry.native);
-        out.hasOtherNativeBindings = it != entriesByNative_.end() && it->second.entries.size() > 1u;
+        const FlatNativeTable::LookupResult hit = nativeTable_.Find(entry.native);
+        out.hasOtherNativeBindings = hit.bindingCount > 1u;
     }
 }
 
@@ -2265,20 +2671,55 @@ bool ScarlettResourceAddressRegistry::TryPeekUnprojectedBufferMetadata(
 bool ScarlettResourceAddressRegistry::TryPeekBufferMetadataAtAddress(
     const ID3D12Resource* native, UINT64 address, SpanMetadata& out, UINT64 expectedBindingToken) const noexcept
 {
+    if (!native) {
+        out = {};
+        return false;
+    }
+    ThreadLocalCache* const tl = ThreadLocalCache::TryGet();
+    if (expectedBindingToken != 0ull && tl) {
+        const ThreadLocalCache::EpochTriplet curEpochs =
+            ThreadLocalCache::EpochTriplet::Load(*sync_, std::memory_order_acquire);
+        const size_t tokSet = ThreadLocalCache::TokenSetIndex(native, expectedBindingToken);
+        const int tokWay = ThreadLocalCache::LookupTlTokenWay(
+            tl->tokenTags[tokSet], registryId_, curEpochs, native, expectedBindingToken);
+        if (tokWay >= 0) {
+            const SpanMetadata& cached = tl->tokenPayloads[tokSet].metas[tokWay];
+            if (cached.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+                address >= cached.baseAddress && address - cached.baseAddress < cached.backingBytes) {
+                out = cached;
+                out.offset = address - cached.baseAddress;
+                out.exactBase = (out.offset == 0ull);
+                return true;
+            }
+            out = {};
+            return false;
+        }
+    }
+
     if (!TryPeekByNativeMetadata(native, out) || out.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
         out = {};
         return false;
     }
     if (expectedBindingToken != 0ull && out.token != expectedBindingToken) {
-        ScopedReadLock lock(sync_->stripes[ThreadLocalCache::ThreadStripeIndex()]);
-        const auto found = entriesByToken_.find(expectedBindingToken);
-        if (found != entriesByToken_.end()) {
-            const auto& entry = found->second;
-            if (entry.native == native && entry.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
-                address >= entry.baseAddress && address - entry.baseAddress < entry.backingBytes) {
-                FillNativeSpanMetadataLocked(entry, out);
-                out.offset = address - entry.baseAddress;
-                out.exactBase = out.offset == 0ull;
+        ScopedReadLock lock(sync_->stripes[ThreadLocalCache::GetStripeIndex(tl)]);
+        const ThreadLocalCache::EpochTriplet curEpochs =
+            ThreadLocalCache::EpochTriplet::Load(*sync_, std::memory_order_relaxed);
+        const Entry* const entry = tokenTable_.Find(expectedBindingToken);
+        if (entry != nullptr && entry->native == native &&
+            entry->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+            SpanMetadata baseMeta{};
+            FillNativeSpanMetadataLocked(*entry, baseMeta);
+            if (tl) {
+                const size_t tokSet = ThreadLocalCache::TokenSetIndex(native, expectedBindingToken);
+                const UINT8 epochKind = ThreadLocalCache::NativeEpochKind(entry);
+                ThreadLocalCache::StoreTlToken(
+                    tl->tokenTags[tokSet], tl->tokenPayloads[tokSet],
+                    registryId_, curEpochs, epochKind, native, expectedBindingToken, baseMeta);
+            }
+            if (address >= entry->baseAddress && address - entry->baseAddress < entry->backingBytes) {
+                out = baseMeta;
+                out.offset = address - entry->baseAddress;
+                out.exactBase = (out.offset == 0ull);
                 return true;
             }
         }
@@ -2297,7 +2738,7 @@ bool ScarlettResourceAddressRegistry::TryPeekBufferMetadataAtAddress(
 
     // Map can add a newer private VA for the same resource. Match this address
     // against every binding of that resource without consulting unrelated backings.
-    ScopedReadLock lock(sync_->stripes[ThreadLocalCache::ThreadStripeIndex()]);
+    ScopedReadLock lock(sync_->stripes[ThreadLocalCache::GetStripeIndex(tl)]);
     const auto found = entriesByNative_.find(const_cast<ID3D12Resource*>(native));
     if (found == entriesByNative_.end()) {
         out = {};
@@ -2329,34 +2770,102 @@ bool ScarlettResourceAddressRegistry::IsNativeBindingCurrent(
     if (!native || token == 0ull) return false;
     ThreadLocalCache* const tl = ThreadLocalCache::TryGet();
     if (tl) {
-        const UINT64 epoch = sync_->mutationEpoch.load(std::memory_order_acquire);
-        if ((epoch & 1ull) == 0ull) {
-            const size_t set = ThreadLocalCache::NativeSetIndex(native);
-            const int way = ThreadLocalCache::LookupTlNativeMetaWay(
-                tl->nativeMetaTags[set], registryId_, epoch, native);
-            if (way >= 0 && tl->nativeMetaTags[set].ways[way].found &&
-                tl->nativeMetaPayloads[set].metas[way].token == token) {
-                return true;
-            }
+        const ThreadLocalCache::EpochTriplet curEpochs =
+            ThreadLocalCache::EpochTriplet::Load(*sync_, std::memory_order_acquire);
+        const size_t set = ThreadLocalCache::NativeSetIndex(native);
+        const int way = ThreadLocalCache::LookupTlNativeMetaWay(
+            tl->nativeMetaTags[set], registryId_, curEpochs, native);
+        if (way >= 0 && tl->nativeMetaTags[set].ways[way].found &&
+            tl->nativeMetaPayloads[set].metas[way].token == token) {
+            return true;
+        }
+        const size_t tokSet = ThreadLocalCache::TokenSetIndex(native, token);
+        if (ThreadLocalCache::LookupTlTokenWay(
+                tl->tokenTags[tokSet], registryId_, curEpochs, native, token) >= 0) {
+            return true;
         }
     }
     ScopedReadLock lock(sync_->stripes[ThreadLocalCache::GetStripeIndex(tl)]);
-    const auto found = entriesByToken_.find(token);
-    return found != entriesByToken_.end() && found->second.native == native;
+    const ThreadLocalCache::EpochTriplet curEpochs =
+        ThreadLocalCache::EpochTriplet::Load(*sync_, std::memory_order_relaxed);
+    const Entry* const entry = tokenTable_.Find(token);
+    if (entry != nullptr && entry->native == native) {
+        if (tl) {
+            SpanMetadata baseMeta{};
+            FillNativeSpanMetadataLocked(*entry, baseMeta);
+            const size_t tokSet = ThreadLocalCache::TokenSetIndex(native, token);
+            const UINT8 epochKind = ThreadLocalCache::NativeEpochKind(entry);
+            ThreadLocalCache::StoreTlToken(
+                tl->tokenTags[tokSet], tl->tokenPayloads[tokSet],
+                registryId_, curEpochs, epochKind, native, token, baseMeta);
+        }
+        return true;
+    }
+    return false;
 }
 
 bool ScarlettResourceAddressRegistry::IsNativeBindingPairCurrent(
     const ID3D12Resource* first, UINT64 firstToken, const ID3D12Resource* second, UINT64 secondToken) const noexcept
 {
     if (!first || !second || !firstToken || !secondToken) return false;
+    ThreadLocalCache* const tl = ThreadLocalCache::TryGet();
+    if (tl) {
+        // Validate both registrations against one shared quiescent epoch snapshot so
+        // an atomic multi-binding transaction can never mix pre- and post-commit state.
+        const ThreadLocalCache::EpochTriplet curEpochs =
+            ThreadLocalCache::EpochTriplet::Load(*sync_, std::memory_order_acquire);
+        constexpr UINT8 kMissKind = 0xFFu;
+        const auto tlHitKind = [&](const ID3D12Resource* native, UINT64 token) noexcept -> UINT8 {
+            const size_t tokSet = ThreadLocalCache::TokenSetIndex(native, token);
+            const int tokWay = ThreadLocalCache::LookupTlTokenWay(
+                tl->tokenTags[tokSet], registryId_, curEpochs, native, token);
+            if (tokWay >= 0) {
+                return tl->tokenTags[tokSet].ways[tokWay].epochKind;
+            }
+            const size_t natSet = ThreadLocalCache::NativeSetIndex(native);
+            const int way = ThreadLocalCache::LookupTlNativeMetaWay(
+                tl->nativeMetaTags[natSet], registryId_, curEpochs, native);
+            if (way >= 0 && tl->nativeMetaTags[natSet].ways[way].found &&
+                tl->nativeMetaPayloads[natSet].metas[way].token == token) {
+                return tl->nativeMetaTags[natSet].ways[way].epochKind;
+            }
+            return kMissKind;
+        };
+        const UINT8 k1 = tlHitKind(first, firstToken);
+        const UINT8 k2 = (k1 != kMissKind) ? tlHitKind(second, secondToken) : kMissKind;
+        if (k1 != kMissKind && k2 != kMissKind) {
+            // Matching epoch kinds validate against one scalar atomic epoch load;
+            // mixed kinds require verifying mutationEpoch remained quiescent across the triplet load.
+            if (k1 == k2 ||
+                ((curEpochs.global & 1ull) == 0ull &&
+                 sync_->mutationEpoch.load(std::memory_order_acquire) == curEpochs.global)) {
+                return true;
+            }
+        }
+    }
     // A writer can replace both registrations in one transaction. Checking
     // them separately could accept one from before and one from after it.
-    ScopedReadLock lock(sync_->stripes[ThreadLocalCache::GetStripeIndex(ThreadLocalCache::TryGet())]);
-    const auto matches = [&](const ID3D12Resource* native, UINT64 token) {
-        const auto found = entriesByToken_.find(token);
-        return found != entriesByToken_.end() && found->second.native == native;
-    };
-    return matches(first, firstToken) && matches(second, secondToken);
+    ScopedReadLock lock(sync_->stripes[ThreadLocalCache::GetStripeIndex(tl)]);
+    const ThreadLocalCache::EpochTriplet curEpochs =
+        ThreadLocalCache::EpochTriplet::Load(*sync_, std::memory_order_relaxed);
+    const Entry* const e1 = tokenTable_.Find(firstToken);
+    if (!e1 || e1->native != first) return false;
+    const Entry* const e2 = tokenTable_.Find(secondToken);
+    if (!e2 || e2->native != second) return false;
+    if (tl) {
+        auto cacheEntry = [&](const ID3D12Resource* native, UINT64 token, const Entry& entry) noexcept {
+            SpanMetadata baseMeta{};
+            FillNativeSpanMetadataLocked(entry, baseMeta);
+            const size_t tokSet = ThreadLocalCache::TokenSetIndex(native, token);
+            const UINT8 epochKind = ThreadLocalCache::NativeEpochKind(&entry);
+            ThreadLocalCache::StoreTlToken(
+                tl->tokenTags[tokSet], tl->tokenPayloads[tokSet],
+                registryId_, curEpochs, epochKind, native, token, baseMeta);
+        };
+        cacheEntry(first, firstToken, *e1);
+        cacheEntry(second, secondToken, *e2);
+    }
+    return true;
 }
 
 bool ScarlettResourceAddressRegistry::ResolveByNative(ID3D12Resource* native, ResolvedEntry& out) noexcept
@@ -2370,29 +2879,43 @@ bool ScarlettResourceAddressRegistry::ResolveByNative(
     if (!native) { out = {}; return false; }
     ThreadLocalCache* const tl = ThreadLocalCache::TryGet();
     ReadStripe& stripe = sync_->stripes[ThreadLocalCache::GetStripeIndex(tl)];
-    const UINT64 preEpoch = sync_->mutationEpoch.load(std::memory_order_acquire);
+    const ThreadLocalCache::EpochTriplet preEpochs =
+        ThreadLocalCache::EpochTriplet::Load(*sync_, std::memory_order_acquire);
     const size_t natSetIdx = ThreadLocalCache::NativeSetIndex(native);
-    ThreadLocalCache::TlNativeSlot* preCached = (tl && (preEpoch & 1ull) == 0ull)
-        ? ThreadLocalCache::LookupTlNativeInSet(tl->nativeSets[natSetIdx], registryId_, preEpoch, native)
+    ThreadLocalCache::TlNativeSlot* preCached = tl
+        ? ThreadLocalCache::LookupTlNativeInSet(tl->nativeSets[natSetIdx], registryId_, preEpochs, native)
         : nullptr;
     if (preCached) {
         if (!preCached->entry) { out = {}; return false; }
+        const UINT8 cachedKind = preCached->epochKind;
+        const UINT64 cachedEpoch = preCached->epoch;
         ScopedReadLock lock(stripe);
-        if (sync_->mutationEpoch.load(std::memory_order_relaxed) == preEpoch) {
+        const ThreadLocalCache::EpochTriplet curEpochs =
+            ThreadLocalCache::EpochTriplet::Load(*sync_, std::memory_order_relaxed);
+        if (curEpochs.ForKind(cachedKind) == cachedEpoch) {
             if (TryFillResolved(*preCached->entry, 0ull, true, options, out)) return true;
             preCached->epoch = 0ull;
         }
     }
     ScopedReadLock lock(stripe);
-    const UINT64 curEpoch = sync_->mutationEpoch.load(std::memory_order_relaxed);
-    const Entry* latest = nativeTable_.Find(native);
+    const ThreadLocalCache::EpochTriplet curEpochs =
+        ThreadLocalCache::EpochTriplet::Load(*sync_, std::memory_order_relaxed);
+    const Entry* latest = nativeTable_.Find(native).latest;
     if (!latest) {
-        if (tl) ThreadLocalCache::StoreTlNativeInSet(tl->nativeSets[natSetIdx], registryId_, curEpoch, native, nullptr);
+        if (tl) {
+            ThreadLocalCache::StoreTlNativeInSet(
+                tl->nativeSets[natSetIdx], registryId_, curEpochs, ThreadLocalCache::kEpochGlobal,
+                native, nullptr);
+        }
         out = {};
         return false;
     }
     if (TryFillResolved(*latest, 0ull, true, options, out)) {
-        if (tl) ThreadLocalCache::StoreTlNativeInSet(tl->nativeSets[natSetIdx], registryId_, curEpoch, native, latest);
+        if (tl) {
+            const UINT8 epochKind = ThreadLocalCache::NativeEpochKind(latest);
+            ThreadLocalCache::StoreTlNativeInSet(
+                tl->nativeSets[natSetIdx], registryId_, curEpochs, epochKind, native, latest);
+        }
         return true;
     }
     const auto nit = entriesByNative_.find(native);
@@ -2401,7 +2924,11 @@ bool ScarlettResourceAddressRegistry::ResolveByNative(
         for (size_t i = vec.size(); i > 0u; --i) {
             const Entry* cand = vec[i - 1u];
             if (cand && cand != latest && TryFillResolved(*cand, 0ull, true, options, out)) {
-                if (tl) ThreadLocalCache::StoreTlNativeInSet(tl->nativeSets[natSetIdx], registryId_, curEpoch, native, cand);
+                if (tl) {
+                    const UINT8 epochKind = ThreadLocalCache::NativeEpochKind(cand);
+                    ThreadLocalCache::StoreTlNativeInSet(
+                        tl->nativeSets[natSetIdx], registryId_, curEpochs, epochKind, native, cand);
+                }
                 return true;
             }
         }
@@ -2442,6 +2969,15 @@ void ScarlettResourceAddressRegistry::Clear() noexcept
     bucketTable_.Clear();
     exactBaseTextures_.Clear();
     nativeTable_.Clear();
+    tokenTable_.Clear();
+    activeNativeBufCount_ = 0ull;
+    bufMinBase_ = (std::numeric_limits<UINT64>::max)();
+    bufMaxEnd_ = 0ull;
+    sync_->bufBounds.PublishLocked(0ull, bufMinBase_, 0ull);
+    activeExactTexCount_ = 0ull;
+    exactTexMinBase_ = (std::numeric_limits<UINT64>::max)();
+    exactTexMaxBase_ = 0ull;
+    sync_->exactTexBounds.PublishLocked(0ull, exactTexMinBase_, 0ull);
     // Clear is normally teardown, but a cleanup token may still be alive.
     // Retain those gates until their callbacks return.
     for (auto it = entriesByNative_.begin(); it != entriesByNative_.end();) {

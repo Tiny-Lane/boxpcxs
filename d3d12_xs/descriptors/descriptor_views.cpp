@@ -1374,7 +1374,8 @@ try
         }
     }
     if (invalidated > 0u) {
-        if (overflowDescriptorCachePtr_.load(std::memory_order_acquire) != nullptr) {
+        if (overflowDescriptorCachePtr_.load(std::memory_order_acquire) != nullptr ||
+            bindingPlanCachePtr_.load(std::memory_order_acquire) != nullptr) {
             std::unordered_set<uint32_t> resetContentIds;
             try {
                 for (const auto& [va, slots] : refs) {

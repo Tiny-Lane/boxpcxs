@@ -2267,42 +2267,51 @@ HRESULT MaterializeLazyUmaResource(
 
     ComPtr<ID3D12Resource> created;
     bool placedInAliasPool = false;
+    bool attemptedAliasPool = false;
     bool spilledNonRtToL0 = false;
     uint64_t aliasHeapStorageId = 0ull;
     if (const uint64_t aliasCandId = ctx->aliasCandidateId.exchange(0ull, std::memory_order_acq_rel);
         aliasCandId != 0ull && ctx->aliasPool) {
+        attemptedAliasPool = true;
         if (heap.Type == D3D12_HEAP_TYPE_DEFAULT &&
             initialState == D3D12_RESOURCE_STATE_COMMON) {
             pc_compat::ScarlettAliasPoolHeap::BudgetHooks budgetHooks{};
             budgetHooks.allowShare = budget ? budget->ShouldShareAliasPool() : true;
-            if (budget) {
-                budgetHooks.ctx = budget.get();
-                budgetHooks.onHeapCreated = +[](void* bctx, ID3D12Heap* h) noexcept -> HRESULT {
-                    auto* b = static_cast<pc_compat::ScarlettVramBudget*>(bctx);
-                    return b ? b->TagWholeHeap(h, pc_compat::PhysicalMemoryPool::AliasPool) : S_OK;
-                };
-            }
-            ComPtr<ID3D12Heap> aliasHeap;
-            UINT64 aliasOffset = 0ull;
-            UINT64 aliasOwnBytes = 0ull;
-            if (ctx->aliasPool->TryAcquirePlacement(
-                    *ctx->desktopDevice.Get(), aliasCandId, native, ctx->scarlettDesc.Format,
-                    budgetHooks, aliasHeap, aliasOffset, aliasOwnBytes, &aliasHeapStorageId) && aliasHeap) {
-                const HRESULT placedHr = pc_compat::CreatePlacedResourcePreferPackedHdrCast(
-                    *ctx->desktopDevice.Get(), *aliasHeap.Get(), aliasOffset, native,
-                    initialState, isBuffer ? nullptr : effectiveClear, ctx->scarlettDesc.Format,
-                    IID_PPV_ARGS(created.GetAddressOf()));
-                if (SUCCEEDED(placedHr) && created &&
-                    pc_compat::ScarlettAliasPoolHeap::AttachPlacedMetadata(
-                        created.Get(), aliasHeap.Get(), aliasHeapStorageId, aliasOffset)) {
-                    placedInAliasPool = true;
-                    result.isAliasedPoolResource = true;
-                    result.aliasBackingTopology = pc_compat::AliasBackingTopology::AliasPoolGpuOwned;
-                    result.physicalStorageId = aliasHeapStorageId;
-                    result.aliasHeapOffset = aliasOffset;
-                } else {
-                    created.Reset();
-                    ctx->aliasPool->RecordRefused(aliasHeap.Get());
+            if (!budgetHooks.allowShare) {
+                ctx->aliasPool->UnregisterCandidate(aliasCandId);
+            } else {
+                if (budget) {
+                    budgetHooks.ctx = budget.get();
+                    budgetHooks.onHeapCreated = +[](void* bctx, ID3D12Heap* h) noexcept -> HRESULT {
+                        auto* b = static_cast<pc_compat::ScarlettVramBudget*>(bctx);
+                        return b ? b->TagWholeHeap(
+                                       h, pc_compat::PhysicalMemoryPool::AliasPool,
+                                       pc_compat::PhysicalBackingConsumer::AliasPool)
+                                 : S_OK;
+                    };
+                }
+                ComPtr<ID3D12Heap> aliasHeap;
+                UINT64 aliasOffset = 0ull;
+                UINT64 aliasOwnBytes = 0ull;
+                if (ctx->aliasPool->TryAcquirePlacement(
+                        *ctx->desktopDevice.Get(), aliasCandId, native, ctx->scarlettDesc.Format,
+                        budgetHooks, aliasHeap, aliasOffset, aliasOwnBytes, &aliasHeapStorageId) && aliasHeap) {
+                    const HRESULT placedHr = pc_compat::CreatePlacedResourcePreferPackedHdrCast(
+                        *ctx->desktopDevice.Get(), *aliasHeap.Get(), aliasOffset, native,
+                        initialState, isBuffer ? nullptr : effectiveClear, ctx->scarlettDesc.Format,
+                        IID_PPV_ARGS(created.GetAddressOf()));
+                    if (SUCCEEDED(placedHr) && created &&
+                        pc_compat::ScarlettAliasPoolHeap::AttachPlacedMetadata(
+                            created.Get(), aliasHeap.Get(), aliasHeapStorageId, aliasOffset)) {
+                        placedInAliasPool = true;
+                        result.isAliasedPoolResource = true;
+                        result.aliasBackingTopology = pc_compat::AliasBackingTopology::AliasPoolGpuOwned;
+                        result.physicalStorageId = aliasHeapStorageId;
+                        result.aliasHeapOffset = aliasOffset;
+                    } else {
+                        created.Reset();
+                        ctx->aliasPool->RecordRefused(aliasHeap.Get());
+                    }
                 }
             }
         } else {
@@ -2376,10 +2385,14 @@ HRESULT MaterializeLazyUmaResource(
     const HRESULT retireHr = pc_compat::ScarlettBackingBudgetTag::AttachResource(
         created.Get(), {}, 0ull, false, life, &RetireNativeResourceIdentity);
     if (FAILED(retireHr)) return retireHr;
+    if (attemptedAliasPool && !placedInAliasPool && ctx->aliasPool) {
+        ctx->aliasPool->RecordStandaloneFallback(actualBytes);
+    }
     if (!placedInAliasPool && budget && actualBytes > 0ull) {
         const auto pool = ClassifyCommittedBudgetPool(actualDesc, actualHeap, ctx->isGpuOwnedAliasPool);
         const HRESULT tagHr = budget->TagCommittedResource(
-            ctx->desktopDevice.Get(), created.Get(), actualHeap, pool, actualBytes);
+            ctx->desktopDevice.Get(), created.Get(), actualHeap, pool, actualBytes,
+            pc_compat::PhysicalBackingConsumer::TitleBacking);
         if (FAILED(tagHr)) return tagHr;
     }
     if (!placedInAliasPool && budget && actualBytes > 0ull) {
@@ -4453,9 +4466,11 @@ HRESULT ScarlettDevice::WrapScarlettResource(ScarlettDevice* self, ID3D12Resourc
             const auto pool = ClassifyCommittedBudgetPool(natDesc, actualHeap, isAliasPool);
             const HRESULT tagHr = gotHeap
                 ? self->vramBudget->TagCommittedResource(
-                      self->desktop.Get(), native, actualHeap, pool, nativeAllocationBytes)
+                      self->desktop.Get(), native, actualHeap, pool, nativeAllocationBytes,
+                      pc_compat::PhysicalBackingConsumer::TitleBacking)
                 : self->vramBudget->TagCommittedResource(
-                      self->desktop.Get(), native, pool, nativeAllocationBytes);
+                      self->desktop.Get(), native, pool, nativeAllocationBytes,
+                      pc_compat::PhysicalBackingConsumer::TitleBacking);
             if (FAILED(tagHr)) return tagHr;
         }
     }

@@ -90,6 +90,13 @@ public:
         UINT64 cumulativeOwnBytes = 0ull;
         UINT64 cumulativeHeapBytes = 0ull;
         UINT64 currentPlacementGen = 0ull;
+        UINT64 placedRtDsTextures = 0ull;
+        UINT64 placedNonRtTextures = 0ull;
+        UINT64 retiredHeapCount = 0ull;
+        UINT64 retiredHeapBytes = 0ull;
+        UINT64 standaloneFallbackCount = 0ull;
+        UINT64 standaloneFallbackBytes = 0ull;
+        UINT64 lastLayoutTier = 0ull;
     };
 
     static constexpr GUID kParentHeapGuid = {
@@ -152,12 +159,13 @@ public:
     {
         const Stats s = SnapshotPrimaryStats();
         constexpr double kInvMiB = 1.0 / (1024.0 * 1024.0);
-        char buf[512]{};
+        char buf[640]{};
         const int n = std::snprintf(
             buf, sizeof(buf),
             "[pc_compat][alias_pool_telemetry] gen=%llu resets=%llu lay=%llu mem=%llu "
             "pl=%llu(tex=%llu buf=%llu) late=%llu/%llu vaRej=%llu unl=%llu busy=%llu noH=%llu ref=%llu "
-            "heaps=%llu liveMB=%.1f last(n=%llu ownMB=%.1f heapMB=%.1f) cum(ownMB=%.1f heapMB=%.1f)\n",
+            "heaps=%llu liveMB=%.1f last(n=%llu ownMB=%.1f heapMB=%.1f) cum(ownMB=%.1f heapMB=%.1f) "
+            "rt=%llu nrt=%llu tier=%llu ret=%llu/%.1f fb=%llu/%.1f\n",
             static_cast<unsigned long long>(s.currentPlacementGen),
             static_cast<unsigned long long>(s.poolResets),
             static_cast<unsigned long long>(s.layoutsBuilt),
@@ -178,7 +186,14 @@ public:
             static_cast<double>(s.lastLayoutOwnBytes) * kInvMiB,
             static_cast<double>(s.lastLayoutHeapBytes) * kInvMiB,
             static_cast<double>(s.cumulativeOwnBytes) * kInvMiB,
-            static_cast<double>(s.cumulativeHeapBytes) * kInvMiB);
+            static_cast<double>(s.cumulativeHeapBytes) * kInvMiB,
+            static_cast<unsigned long long>(s.placedRtDsTextures),
+            static_cast<unsigned long long>(s.placedNonRtTextures),
+            static_cast<unsigned long long>(s.lastLayoutTier),
+            static_cast<unsigned long long>(s.retiredHeapCount),
+            static_cast<double>(s.retiredHeapBytes) * kInvMiB,
+            static_cast<unsigned long long>(s.standaloneFallbackCount),
+            static_cast<double>(s.standaloneFallbackBytes) * kInvMiB);
         if (n > 0) {
             try {
                 const size_t len = (std::min)(static_cast<size_t>(n), sizeof(buf) - 1u);
@@ -443,6 +458,14 @@ public:
         }
     }
 
+    void RecordStandaloneFallback(UINT64 ownBytes) noexcept
+    {
+        standaloneFallbackCount_.fetch_add(1ull, std::memory_order_relaxed);
+        if (ownBytes > 0ull) {
+            standaloneFallbackBytes_.fetch_add(ownBytes, std::memory_order_relaxed);
+        }
+    }
+
     [[nodiscard]] Stats SnapshotStats() const noexcept
     {
         return Stats{
@@ -467,6 +490,13 @@ public:
             cumulativeOwnBytes_.load(std::memory_order_relaxed),
             cumulativeHeapBytes_.load(std::memory_order_relaxed),
             currentPlacementGen_.load(std::memory_order_relaxed),
+            placedRtDsTextures_.load(std::memory_order_relaxed),
+            placedNonRtTextures_.load(std::memory_order_relaxed),
+            retiredHeapCount_.load(std::memory_order_relaxed),
+            retiredHeapBytes_.load(std::memory_order_relaxed),
+            standaloneFallbackCount_.load(std::memory_order_relaxed),
+            standaloneFallbackBytes_.load(std::memory_order_relaxed),
+            lastLayoutTier_.load(std::memory_order_relaxed),
         };
     }
 
@@ -749,6 +779,18 @@ private:
         UINT64 curB = liveHeapBytes_.load(std::memory_order_relaxed);
         while (!liveHeapBytes_.compare_exchange_weak(
             curB, (curB >= bytes) ? (curB - bytes) : 0ull, std::memory_order_acq_rel, std::memory_order_relaxed)) {}
+        retiredHeapCount_.fetch_add(1ull, std::memory_order_relaxed);
+        if (bytes > 0ull) {
+            retiredHeapBytes_.fetch_add(bytes, std::memory_order_relaxed);
+        }
+    }
+
+    void EraseCandidateUnlocked(uint64_t candidateId) noexcept
+    {
+        if (candidateId == 0ull) return;
+        std::lock_guard<std::mutex> lock(mutex_);
+        candidates_.erase(candidateId);
+        liveMemberCount_.store(static_cast<UINT64>(candidates_.size()), std::memory_order_relaxed);
     }
 
     static constexpr UINT64 AlignUpU64(UINT64 v, UINT64 align) noexcept
@@ -1047,6 +1089,11 @@ private:
             placedBuffers_.fetch_add(1ull, std::memory_order_relaxed);
         } else {
             placedTextures_.fetch_add(1ull, std::memory_order_relaxed);
+            if (IsRtOrDsTexture(desc)) {
+                placedRtDsTextures_.fetch_add(1ull, std::memory_order_relaxed);
+            } else {
+                placedNonRtTextures_.fetch_add(1ull, std::memory_order_relaxed);
+            }
         }
     }
 
@@ -1153,7 +1200,11 @@ private:
         PhysicalLayoutBatchFn batchFn = nullptr;
         StableMappingGenFn genFn = nullptr;
         ResolveXMemHooks(batchFn, genFn);
-        if (!batchFn || !genFn) return false;
+        if (!batchFn || !genFn) {
+            EraseCandidateUnlocked(seedCandidateId);
+            outHandledByExistingLayout = true;
+            return false;
+        }
 
         try {
             struct ProbeMember {
@@ -1168,6 +1219,7 @@ private:
             bool hasExistingLayout = false;
             bool allMembersRetired = true;
             bool vaConflictsWithCandidate = false;
+            bool vaConflictsWithExistingMember = false;
             std::vector<ProbeMember> probes;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
@@ -1198,6 +1250,12 @@ private:
                         if (probes.size() < 2u) {
                             probes.push_back(ProbeMember{m.query, m.pfnSigLo, m.pfnSigHi});
                         }
+                        if (!vaConflictsWithExistingMember &&
+                            PageAlignedRangesOverlapU64(
+                                seed.titleVa, seed.spanBytes,
+                                m.query.startTitleVa, m.query.totalBytes)) {
+                            vaConflictsWithExistingMember = true;
+                        }
                     }
                 }
                 for (const auto& [cid, other] : candidates_) {
@@ -1213,15 +1271,27 @@ private:
                 }
             }
             if (!hasExistingLayout) return false;
+            const bool vaConflictKnown = vaConflictsWithCandidate || vaConflictsWithExistingMember;
 
             UINT64 curMapGen = 0ull;
             if (!genFn(&curMapGen) || curMapGen == 0ull) {
-                busyCount_.fetch_add(1ull, std::memory_order_relaxed);
+                if (vaConflictKnown) {
+                    sameVaRejectedCount_.fetch_add(1ull, std::memory_order_relaxed);
+                } else {
+                    busyCount_.fetch_add(1ull, std::memory_order_relaxed);
+                }
+                EraseCandidateUnlocked(seedCandidateId);
                 outHandledByExistingLayout = true;
                 return false;
             }
 
             const bool shouldProbeRemap = (curMapGen != existingLayoutMapGen);
+            if (!shouldProbeRemap && vaConflictKnown) {
+                sameVaRejectedCount_.fetch_add(1ull, std::memory_order_relaxed);
+                EraseCandidateUnlocked(seedCandidateId);
+                outHandledByExistingLayout = true;
+                return false;
+            }
             std::vector<XMemCompatPhysicalAliasQuery> queries;
             queries.reserve(1u + (shouldProbeRemap ? probes.size() : 0u));
             queries.push_back(XMemCompatPhysicalAliasQuery{seed.titleVa, static_cast<SIZE_T>(seed.spanBytes)});
@@ -1233,7 +1303,12 @@ private:
             std::vector<XMemCompatPhysicalAliasSlice> slices;
             UINT64 obsGen = 0ull;
             if (!ExecuteLayoutBatch(batchFn, queries, spans, slices, obsGen)) {
-                busyCount_.fetch_add(1ull, std::memory_order_relaxed);
+                if (vaConflictKnown) {
+                    sameVaRejectedCount_.fetch_add(1ull, std::memory_order_relaxed);
+                } else {
+                    busyCount_.fetch_add(1ull, std::memory_order_relaxed);
+                }
+                EraseCandidateUnlocked(seedCandidateId);
                 outHandledByExistingLayout = true;
                 return false;
             }
@@ -1413,6 +1488,8 @@ private:
             }
             return false;
         } catch (...) {
+            EraseCandidateUnlocked(seedCandidateId);
+            outHandledByExistingLayout = true;
             return false;
         }
     }
@@ -1434,7 +1511,10 @@ private:
         PhysicalLayoutBatchFn batchFn = nullptr;
         StableMappingGenFn genFn = nullptr;
         ResolveXMemHooks(batchFn, genFn);
-        if (!batchFn || !genFn) return false;
+        if (!batchFn || !genFn) {
+            EraseCandidateUnlocked(seedCandidateId);
+            return false;
+        }
 
         try {
             UINT64 targetRegionBase = 0ull;
@@ -1546,6 +1626,7 @@ private:
             UINT64 mapGen = 0ull;
             if (!ExecuteLayoutBatch(batchFn, queries, spans, slices, mapGen)) {
                 busyCount_.fetch_add(1ull, std::memory_order_relaxed);
+                EraseCandidateUnlocked(seedCandidateId);
                 return false;
             }
             if (spans.empty()) {
@@ -1714,7 +1795,10 @@ private:
                         break;
                     }
                 }
-                if (!foundSpot) return false;
+                if (!foundSpot) {
+                    EraseCandidateUnlocked(seedCandidateId);
+                    return false;
+                }
                 offsets[a] = chosen;
                 const UINT64 endOff = chosen + node.size;
                 bucketPlaced.push_back(PlacedRange{chosen, endOff, a});
@@ -1739,7 +1823,10 @@ private:
                     if (nodes[pr.nodeIdx].align > maxAlign) maxAlign = nodes[pr.nodeIdx].align;
                 }
                 const UINT64 heapSz = AlignUpU64((std::max)(top, kPlacementGranularity), maxAlign);
-                if (heapSz == 0ull || heapSz == UINT64_MAX) return false;
+                if (heapSz == 0ull || heapSz == UINT64_MAX) {
+                    EraseCandidateUnlocked(seedCandidateId);
+                    return false;
+                }
                 bucketHeapSizes[b] = heapSz;
                 bucketHeapAligns[b] = maxAlign;
                 totalHeapBytes += heapSz;
@@ -1800,6 +1887,7 @@ private:
                 mtag.Attach(new (std::nothrow) LiveHeapMetricTag(
                     weak_from_this(), layoutLife, hd.SizeInBytes, storageId));
                 if (!mtag || FAILED(heap->SetPrivateDataInterface(kLiveHeapMetricGuid, mtag.Get()))) {
+                    EraseCandidateUnlocked(seedCandidateId);
                     return false;
                 }
                 mtag->Arm();
@@ -1814,7 +1902,10 @@ private:
             if (outHeapStorageId) {
                 *outHeapStorageId = createdStorageIds[seedPack.bucket];
             }
-            if (!outHeap) return false;
+            if (!outHeap) {
+                EraseCandidateUnlocked(seedCandidateId);
+                return false;
+            }
 
             Layout layout{};
             layout.layoutId = newLayoutId;
@@ -1891,8 +1982,10 @@ private:
             lastLayoutHeapBytes_.store(totalHeapBytes, std::memory_order_relaxed);
             cumulativeOwnBytes_.fetch_add(totalOwnBytes, std::memory_order_relaxed);
             cumulativeHeapBytes_.fetch_add(totalHeapBytes, std::memory_order_relaxed);
+            lastLayoutTier_.store(oneHeap ? 2ull : 1ull, std::memory_order_relaxed);
             return true;
         } catch (...) {
+            EraseCandidateUnlocked(seedCandidateId);
             return false;
         }
     }
@@ -1931,6 +2024,13 @@ private:
     std::atomic<UINT64> cumulativeOwnBytes_{0ull};
     std::atomic<UINT64> cumulativeHeapBytes_{0ull};
     std::atomic<UINT64> currentPlacementGen_{1ull};
+    std::atomic<UINT64> placedRtDsTextures_{0ull};
+    std::atomic<UINT64> placedNonRtTextures_{0ull};
+    std::atomic<UINT64> retiredHeapCount_{0ull};
+    std::atomic<UINT64> retiredHeapBytes_{0ull};
+    std::atomic<UINT64> standaloneFallbackCount_{0ull};
+    std::atomic<UINT64> standaloneFallbackBytes_{0ull};
+    std::atomic<UINT64> lastLayoutTier_{0ull};
 };
 
 } // namespace pc_compat

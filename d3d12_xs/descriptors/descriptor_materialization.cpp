@@ -2065,6 +2065,7 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
         return false;
     }
     if (outProjection) *outProjection = rec->projection;
+    if (outOverflowMeta) outOverflowMeta->recordLifetime = rec;
     const bool isEphemeralRawShadow =
         (kind == kCpuMirrorKindSrv) &&
         !rec->uavShadow.shadowResource &&

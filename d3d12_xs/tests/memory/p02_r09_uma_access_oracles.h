@@ -1,0 +1,813 @@
+#pragma once
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+
+#include "../../core/binding/binding_internal.h"
+#include "../../core/d3d12_xs_internal.h"
+#include "../../core/uma/uma_access_summary.h"
+#include "../../core/uma/uma_buffer_refresh.h"
+#include "../../memory/scarlett_texture_readback.h"
+#include "../../memory/scarlett_writable_buffer_tiles.h"
+#include "../../memory/scarlett_writable_buffer_use.h"
+#include "../../scarlett_descriptor_bridge.h"
+#include "../../scarlett_gpu_written_tracker.h"
+#include "../../scarlett_resource_proxy.h"
+#include "../../scarlett_resource_registry.h"
+#include "../../test_common_runner.h"
+
+#include <windows.h>
+#include <d3d12.h>
+#include <wrl/client.h>
+
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace pc_compat::tests::memory {
+
+namespace p02_r09_detail {
+
+using Microsoft::WRL::ComPtr;
+using pc_compat::test_runner::CaseResult;
+
+struct ScopedVirtualMem final {
+    void* ptr = nullptr;
+    SIZE_T bytes = 0u;
+
+    bool Allocate(SIZE_T sizeBytes) noexcept
+    {
+        Reset();
+        ptr = ::VirtualAlloc(nullptr, sizeBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!ptr) {
+            return false;
+        }
+        bytes = sizeBytes;
+        std::memset(ptr, 0xA5, bytes);
+        return true;
+    }
+
+    UINT64 Address() const noexcept
+    {
+        return static_cast<UINT64>(reinterpret_cast<uintptr_t>(ptr));
+    }
+
+    void Reset() noexcept
+    {
+        if (ptr) {
+            ::VirtualFree(ptr, 0u, MEM_RELEASE);
+            ptr = nullptr;
+            bytes = 0u;
+        }
+    }
+
+    ~ScopedVirtualMem() noexcept { Reset(); }
+    ScopedVirtualMem() = default;
+    ScopedVirtualMem(const ScopedVirtualMem&) = delete;
+    ScopedVirtualMem& operator=(const ScopedVirtualMem&) = delete;
+};
+
+inline bool CreateDefaultBuffer(
+    ID3D12Device* device,
+    UINT64 widthBytes,
+    D3D12_RESOURCE_FLAGS flags,
+    ComPtr<ID3D12Resource>& outBuf) noexcept
+{
+    outBuf.Reset();
+    if (!device || widthBytes == 0ull) {
+        return false;
+    }
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = widthBytes;
+    desc.Height = 1u;
+    desc.DepthOrArraySize = 1u;
+    desc.MipLevels = 1u;
+    desc.Format = DXGI_FORMAT_UNKNOWN;
+    desc.SampleDesc.Count = 1u;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    desc.Flags = flags;
+    return SUCCEEDED(device->CreateCommittedResource(
+        &hp, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
+        nullptr, IID_PPV_ARGS(outBuf.GetAddressOf()))) && outBuf != nullptr;
+}
+
+inline bool CreateDefaultTexture2D(
+    ID3D12Device* device,
+    UINT width,
+    UINT height,
+    ComPtr<ID3D12Resource>& outTex) noexcept
+{
+    outTex.Reset();
+    if (!device || width == 0u || height == 0u) {
+        return false;
+    }
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Width = width;
+    desc.Height = height;
+    desc.DepthOrArraySize = 1u;
+    desc.MipLevels = 1u;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1u;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    return SUCCEEDED(device->CreateCommittedResource(
+        &hp, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
+        nullptr, IID_PPV_ARGS(outTex.GetAddressOf()))) && outTex != nullptr;
+}
+
+} // namespace p02_r09_detail
+
+// P02 Oracle:
+// Verifies TableResourceAccessSummary-driven incremental UMA refresh:
+//  1. O(1) zero-read skip (summaryZeroReadSkips) with empty SubmissionUmaPlan.
+//  2. ResolvedBacking out-of-order span coalescing, GpuOwnedAliasPool O(1) skip,
+//     per-list summaryDedupHits, and cross-list summaryPlanCache reuse.
+//  3. Unresolved unprojected + projected buffer resolution against registry.
+//  4. Fail-closed summaryFallbacks on hasDynamicOrUnresolvedSlot, truncated
+//     coveredSlotCount, expired backingLifetimes, stale BufferMutationEpoch,
+//     and stale mirrorRecordsVersion.
+//  5. DeferredWriteDedupTls dedup + clean invalidation across ForgetUmaListRefs.
+inline pc_compat::test_runner::CaseResult RunP02UmaSummaryRefreshOracle(ID3D12Device* device)
+{
+    using namespace pc_compat::d3d12_internal;
+    using namespace p02_r09_detail;
+
+    if (!device) {
+        return CaseResult::Fail("P02 oracle requires a valid ID3D12Device");
+    }
+
+    constexpr SIZE_T kBufBytes = 64u * 1024u;
+    ScopedVirtualMem memA;
+    ScopedVirtualMem memB;
+    ScopedVirtualMem memAlias;
+    ScopedVirtualMem memProj;
+    ScopedVirtualMem memExtra;
+    if (!memA.Allocate(kBufBytes) || !memB.Allocate(kBufBytes) ||
+        !memAlias.Allocate(kBufBytes) || !memProj.Allocate(kBufBytes) ||
+        !memExtra.Allocate(kBufBytes)) {
+        return CaseResult::Fail("VirtualAlloc failed for P02 oracle backing memory");
+    }
+
+    ComPtr<ID3D12Resource> bufA;
+    ComPtr<ID3D12Resource> bufB;
+    ComPtr<ID3D12Resource> bufAlias;
+    ComPtr<ID3D12Resource> bufProj;
+    ComPtr<ID3D12Resource> bufExtra;
+    if (!CreateDefaultBuffer(device, kBufBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, bufA) ||
+        !CreateDefaultBuffer(device, kBufBytes, D3D12_RESOURCE_FLAG_NONE, bufB) ||
+        !CreateDefaultBuffer(device, kBufBytes, D3D12_RESOURCE_FLAG_NONE, bufAlias) ||
+        !CreateDefaultBuffer(device, kBufBytes * 2u, D3D12_RESOURCE_FLAG_NONE, bufProj) ||
+        !CreateDefaultBuffer(device, kBufBytes, D3D12_RESOURCE_FLAG_NONE, bufExtra)) {
+        return CaseResult::Fail("CreateCommittedResource failed for P02 oracle buffers");
+    }
+
+    auto registry = pc_compat::ScarlettResourceAddressRegistry::Create();
+    if (!registry) {
+        return CaseResult::Fail("ScarlettResourceAddressRegistry::Create failed");
+    }
+    auto regA = registry->Register(memA.Address(), kBufBytes, bufA.Get());
+    auto regB = registry->Register(memB.Address(), kBufBytes, bufB.Get());
+    auto regAlias = registry->Register(memAlias.Address(), kBufBytes, bufAlias.Get());
+    constexpr UINT64 kProjNativeBase = 64ull * 1024ull;
+    auto regProj = registry->RegisterProjectedBuffer(
+        memProj.Address(), kBufBytes, bufProj.Get(), kProjNativeBase);
+    if (!regA.Valid() || !regB.Valid() || !regAlias.Valid() || !regProj.Valid()) {
+        return CaseResult::Fail("Registry buffer registration failed in P02 oracle");
+    }
+
+    pc_compat::ScarlettDescriptorBridge bridge(device, registry);
+    bridge.SetCpuCopyMirrorEnabled(true);
+
+    int listKeyStorage1 = 1;
+    int listKeyStorage2 = 2;
+    int listKeyStorage3 = 3;
+    const void* const listKey1 = &listKeyStorage1;
+    const void* const listKey2 = &listKeyStorage2;
+    const void* const listKey3 = &listKeyStorage3;
+
+    auto cleanupState = [&]() noexcept {
+        ForgetUmaListRefs(listKey1);
+        ForgetUmaListRefs(listKey2);
+        ForgetUmaListRefs(listKey3);
+        ForgetUmaRefreshedBuffer(bufA.Get());
+        ForgetUmaRefreshedBuffer(bufB.Get());
+        ForgetUmaRefreshedBuffer(bufAlias.Get());
+        ForgetUmaRefreshedBuffer(bufProj.Get());
+        ForgetUmaRefreshedBuffer(bufExtra.Get());
+        pc_compat::GpuWrittenResourceTracker::Instance().ForgetResource(bufA.Get());
+        pc_compat::GpuWrittenResourceTracker::Instance().ForgetResource(bufB.Get());
+        pc_compat::GpuWrittenResourceTracker::Instance().ForgetResource(bufAlias.Get());
+        pc_compat::GpuWrittenResourceTracker::Instance().ForgetResource(bufProj.Get());
+        pc_compat::GpuWrittenResourceTracker::Instance().ForgetResource(bufExtra.Get());
+    };
+    cleanupState();
+    struct ExitGuard {
+        decltype(cleanupState)& fn;
+        ~ExitGuard() noexcept { fn(); }
+    } exitGuard{cleanupState};
+
+    UmaBufferRefreshContext ctx1{};
+    ctx1.device = device;
+    ctx1.resourceRegistry = registry.get();
+    ctx1.listKey = listKey1;
+    ctx1.listIdentity = 8101ull;
+    ctx1.listGeneration = 1ull;
+    ctx1.listRecordingGeneration = 1ull;
+    ctx1.deferGpuCopyToPrologue = true;
+    ctx1.deferSyncToSubmit = true;
+
+    const auto mirrorVer = bridge.ReadMirrorMetadataVersion();
+    const UINT64 bufEpoch = registry->BufferMutationEpoch();
+
+    // Subtest 1: Zero-read summary skips in O(1).
+    {
+        TableResourceAccessSummary zeroSum{};
+        zeroSum.summaryId = NextTableResourceAccessSummaryId();
+        zeroSum.mirrorTopologyVersion = mirrorVer.topology;
+        zeroSum.mirrorRecordsVersion = mirrorVer.records;
+        zeroSum.mirrorHistoryVersion = mirrorVer.history;
+        zeroSum.registryBufferMutationEpoch = bufEpoch;
+        zeroSum.coveredSlotCount = 8u;
+        zeroSum.bufferReadCount = 0u;
+
+        const auto stBefore = SnapshotUmaBufferRefreshStats();
+        UINT synced = 99u;
+        if (!TryRefreshTableUmaBuffersFromSummary(ctx1, &bridge, &zeroSum, 4u, &synced) || synced != 0u) {
+            return CaseResult::Fail("Zero-read summary did not succeed cleanly");
+        }
+        const auto stAfter = SnapshotUmaBufferRefreshStats();
+        if (stAfter.summaryZeroReadSkips <= stBefore.summaryZeroReadSkips) {
+            return CaseResult::Fail("Zero-read summary did not increment summaryZeroReadSkips");
+        }
+        SubmissionUmaPlan plan{};
+        const UmaSubmittedListKey keys[] = {{listKey1, 8101ull, 1ull}};
+        BuildSubmissionUmaPlan(device, keys, false, plan);
+        if (!plan.entries.empty()) {
+            return CaseResult::Fail("Zero-read summary unexpectedly populated SubmissionUmaPlan");
+        }
+    }
+
+    // Subtest 2: ResolvedBacking out-of-order coalescing + GpuOwnedAliasPool skip +
+    //            per-list summaryDedupHits + cross-list summaryPlanCache reuse.
+    {
+        auto liveSentinel = std::make_shared<int>(42);
+        TableResourceAccessSummary resolvedSum{};
+        resolvedSum.summaryId = NextTableResourceAccessSummaryId();
+        resolvedSum.mirrorTopologyVersion = mirrorVer.topology;
+        resolvedSum.mirrorRecordsVersion = mirrorVer.records;
+        resolvedSum.mirrorHistoryVersion = mirrorVer.history;
+        resolvedSum.registryBufferMutationEpoch = bufEpoch;
+        resolvedSum.coveredSlotCount = 8u;
+        resolvedSum.bufferReadCount = 4u;
+        resolvedSum.backingLifetimes.push_back(liveSentinel);
+
+        const uint16_t kResolvedRead =
+            ResourceAccessFlagBits(ResourceAccessFlags::ReadSrv) |
+            ResourceAccessFlagBits(ResourceAccessFlags::ResolvedBacking);
+
+        BufferAccessEntry e0{};
+        e0.nativeBuffer = bufA.Get();
+        e0.bindingToken = regA.Token();
+        e0.titleBaseAddr = memA.Address();
+        e0.backingBytes = kBufBytes;
+        e0.byteOffset = 0ull;
+        e0.byteLength = 8192ull;
+        e0.relativeSlot = 0u;
+        e0.flags = kResolvedRead;
+
+        BufferAccessEntry e1 = e0;
+        e1.byteOffset = 16384ull;
+        e1.byteLength = 8192ull;
+        e1.relativeSlot = 1u;
+
+        // Bridges e0 [0,8192) and e1 [16384,24576) while extending backwards past e1.begin!
+        BufferAccessEntry e2 = e0;
+        e2.byteOffset = 4096ull;
+        e2.byteLength = 16384ull;
+        e2.relativeSlot = 2u;
+
+        BufferAccessEntry eAlias{};
+        eAlias.nativeBuffer = bufAlias.Get();
+        eAlias.bindingToken = regAlias.Token();
+        eAlias.titleBaseAddr = memAlias.Address();
+        eAlias.backingBytes = kBufBytes;
+        eAlias.byteOffset = 0ull;
+        eAlias.byteLength = 4096ull;
+        eAlias.relativeSlot = 3u;
+        eAlias.flags = static_cast<uint16_t>(
+            kResolvedRead | ResourceAccessFlagBits(ResourceAccessFlags::GpuOwnedAliasPool));
+
+        resolvedSum.bufferEntries = {e0, e1, e2, eAlias};
+
+        const auto st0 = SnapshotUmaBufferRefreshStats();
+        if (!TryRefreshTableUmaBuffersFromSummary(ctx1, &bridge, &resolvedSum, 4u)) {
+            return CaseResult::Fail("ResolvedBacking summary first bind failed");
+        }
+        const auto st1 = SnapshotUmaBufferRefreshStats();
+        if (st1.summaryFirstBinds <= st0.summaryFirstBinds) {
+            return CaseResult::Fail("ResolvedBacking first bind did not increment summaryFirstBinds");
+        }
+
+        SubmissionUmaPlan plan1{};
+        const UmaSubmittedListKey keys1[] = {{listKey1, 8101ull, 1ull}};
+        BuildSubmissionUmaPlan(device, keys1, false, plan1);
+        if (plan1.entries.size() != 1u ||
+            plan1.entries[0].nativeBuffer != bufA.Get() ||
+            plan1.entries[0].begin != 0ull ||
+            plan1.entries[0].end != 24576ull) {
+            return CaseResult::Fail(
+                "ResolvedBacking coalescing or GpuOwnedAliasPool skip mismatch (entries=" +
+                std::to_string(plan1.entries.size()) + ")");
+        }
+
+        // Second bind on same list must hit O(1) summaryDedupHits.
+        if (!TryRefreshTableUmaBuffersFromSummary(ctx1, &bridge, &resolvedSum, 4u)) {
+            return CaseResult::Fail("ResolvedBacking summary repeat bind failed");
+        }
+        const auto st2 = SnapshotUmaBufferRefreshStats();
+        if (st2.summaryDedupHits <= st1.summaryDedupHits) {
+            return CaseResult::Fail("Repeat bind on same list did not hit summaryDedupHits");
+        }
+
+        // First bind on second list reuses cross-list summaryPlanCache cleanly.
+        UmaBufferRefreshContext ctx2 = ctx1;
+        ctx2.listKey = listKey2;
+        ctx2.listIdentity = 8102ull;
+        if (!TryRefreshTableUmaBuffersFromSummary(ctx2, &bridge, &resolvedSum, 4u)) {
+            return CaseResult::Fail("Cross-list summaryPlanCache reuse failed");
+        }
+        SubmissionUmaPlan plan2{};
+        const UmaSubmittedListKey keys2[] = {{listKey2, 8102ull, 1ull}};
+        BuildSubmissionUmaPlan(device, keys2, false, plan2);
+        if (plan2.entries.size() != 1u ||
+            plan2.entries[0].nativeBuffer != bufA.Get() ||
+            plan2.entries[0].begin != 0ull ||
+            plan2.entries[0].end != 24576ull) {
+            return CaseResult::Fail("Cross-list summaryPlanCache produced mismatched plan");
+        }
+    }
+
+    // Subtest 3: Unresolved unprojected + projected entries resolve via registry.
+    {
+        ForgetUmaListRefs(listKey2);
+        UmaBufferRefreshContext ctx2 = ctx1;
+        ctx2.listKey = listKey2;
+        ctx2.listIdentity = 8102ull;
+        ctx2.listGeneration = 2ull;
+        ctx2.listRecordingGeneration = 2ull;
+
+        TableResourceAccessSummary unresSum{};
+        unresSum.summaryId = NextTableResourceAccessSummaryId();
+        unresSum.mirrorTopologyVersion = mirrorVer.topology;
+        unresSum.mirrorRecordsVersion = mirrorVer.records;
+        unresSum.mirrorHistoryVersion = mirrorVer.history;
+        unresSum.registryBufferMutationEpoch = 0ull; // Unresolved mode
+        unresSum.coveredSlotCount = 4u;
+        unresSum.bufferReadCount = 2u;
+
+        BufferAccessEntry uUnproj{};
+        uUnproj.nativeBuffer = bufB.Get();
+        uUnproj.byteOffset = 4096ull;
+        uUnproj.byteLength = 4096ull;
+        uUnproj.relativeSlot = 0u;
+        uUnproj.flags = ResourceAccessFlagBits(ResourceAccessFlags::ReadSrv);
+
+        BufferAccessEntry uProj{};
+        uProj.nativeBuffer = bufProj.Get();
+        uProj.bindingToken = regProj.Token();
+        uProj.titleBaseAddr = memProj.Address();
+        uProj.byteOffset = 0ull;
+        uProj.byteLength = 4096ull;
+        uProj.relativeSlot = 1u;
+        uProj.flags = static_cast<uint16_t>(
+            ResourceAccessFlagBits(ResourceAccessFlags::ReadSrv) |
+            ResourceAccessFlagBits(ResourceAccessFlags::ProjectedBuffer));
+
+        unresSum.bufferEntries = {uUnproj, uProj};
+        if (!TryRefreshTableUmaBuffersFromSummary(ctx2, &bridge, &unresSum, 2u)) {
+            return CaseResult::Fail("Unresolved unprojected+projected summary failed");
+        }
+        SubmissionUmaPlan planUnres{};
+        const UmaSubmittedListKey keys2[] = {{listKey2, 8102ull, 2ull}};
+        BuildSubmissionUmaPlan(device, keys2, false, planUnres);
+        bool sawB = false;
+        bool sawProj = false;
+        for (const auto& ent : planUnres.entries) {
+            if (ent.nativeBuffer == bufB.Get() && ent.begin == 4096ull && ent.end == 8192ull) {
+                sawB = true;
+            }
+            if (ent.nativeBuffer == bufProj.Get() && ent.begin == 0ull && ent.end == 4096ull) {
+                sawProj = true;
+            }
+        }
+        if (!sawB || !sawProj) {
+            return CaseResult::Fail("Unresolved summary missed unprojected or projected buffer entry");
+        }
+    }
+
+    // Subtest 4: Fail-closed summaryFallbacks checks.
+    {
+        auto makeValidSummary = [&]() {
+            TableResourceAccessSummary s{};
+            s.summaryId = NextTableResourceAccessSummaryId();
+            s.mirrorTopologyVersion = mirrorVer.topology;
+            s.mirrorRecordsVersion = mirrorVer.records;
+            s.mirrorHistoryVersion = mirrorVer.history;
+            s.registryBufferMutationEpoch = bufEpoch;
+            s.coveredSlotCount = 4u;
+            s.bufferReadCount = 1u;
+            BufferAccessEntry e{};
+            e.nativeBuffer = bufA.Get();
+            e.bindingToken = regA.Token();
+            e.titleBaseAddr = memA.Address();
+            e.backingBytes = kBufBytes;
+            e.byteOffset = 0ull;
+            e.byteLength = 4096ull;
+            e.relativeSlot = 0u;
+            e.flags = static_cast<uint16_t>(
+                ResourceAccessFlagBits(ResourceAccessFlags::ReadSrv) |
+                ResourceAccessFlagBits(ResourceAccessFlags::ResolvedBacking));
+            s.bufferEntries.push_back(e);
+            return s;
+        };
+
+        auto checkFallback = [&](const TableResourceAccessSummary& s, UINT reqCount, const char* label) -> bool {
+            const auto b = SnapshotUmaBufferRefreshStats();
+            const bool handled = TryRefreshTableUmaBuffersFromSummary(ctx1, &bridge, &s, reqCount);
+            const auto a = SnapshotUmaBufferRefreshStats();
+            return !handled && (a.summaryFallbacks > b.summaryFallbacks) && label != nullptr;
+        };
+
+        auto sDyn = makeValidSummary();
+        sDyn.hasDynamicOrUnresolvedSlot = true;
+        if (!checkFallback(sDyn, 4u, "dynamic")) {
+            return CaseResult::Fail("hasDynamicOrUnresolvedSlot did not fail closed");
+        }
+
+        auto sShort = makeValidSummary();
+        if (!checkFallback(sShort, 8u, "coveredSlotCount")) {
+            return CaseResult::Fail("Insufficient coveredSlotCount did not fail closed");
+        }
+
+        auto sExpired = makeValidSummary();
+        {
+            auto doomed = std::make_shared<int>(7);
+            sExpired.backingLifetimes.push_back(doomed);
+        }
+        if (!checkFallback(sExpired, 4u, "expired-weak")) {
+            return CaseResult::Fail("Expired backingLifetimes weak_ptr did not fail closed");
+        }
+
+        auto sStaleMirror = makeValidSummary();
+        sStaleMirror.mirrorRecordsVersion = mirrorVer.records + 1ull;
+        if (!checkFallback(sStaleMirror, 4u, "stale-mirror")) {
+            return CaseResult::Fail("Stale mirrorRecordsVersion did not fail closed");
+        }
+
+        auto sStaleReg = makeValidSummary();
+        auto regExtra = registry->Register(memExtra.Address(), kBufBytes, bufExtra.Get());
+        if (!regExtra.Valid()) {
+            return CaseResult::Fail("Extra buffer registration failed");
+        }
+        if (!checkFallback(sStaleReg, 4u, "stale-reg-epoch")) {
+            return CaseResult::Fail("Stale registryBufferMutationEpoch did not fail closed");
+        }
+    }
+
+    // Subtest 5: DeferredWriteDedupTls dedup + ForgetUmaListRefs invalidation.
+    {
+        RecordListDeferredGpuWriteRange(device, listKey3, 8103ull, 1ull, bufA.Get(), 0ull, 4096ull);
+        RecordListDeferredGpuWriteRange(device, listKey3, 8103ull, 1ull, bufA.Get(), 0ull, 4096ull);
+        SubmissionUmaPlan pBefore{};
+        const UmaSubmittedListKey keys3[] = {{listKey3, 8103ull, 1ull}};
+        BuildSubmissionUmaPlan(device, keys3, false, pBefore);
+        if (pBefore.gpuWrites.size() != 1u ||
+            pBefore.gpuWrites[0].resource != bufA.Get() ||
+            pBefore.gpuWrites[0].begin != 0ull ||
+            pBefore.gpuWrites[0].end != 4096ull) {
+            return CaseResult::Fail("DeferredWriteDedupTls initial gpuWrites mismatch");
+        }
+
+        ForgetUmaListRefs(listKey3);
+        RecordListDeferredGpuWriteRange(device, listKey3, 8103ull, 1ull, bufA.Get(), 0ull, 4096ull);
+        SubmissionUmaPlan pAfter{};
+        BuildSubmissionUmaPlan(device, keys3, false, pAfter);
+        if (pAfter.gpuWrites.size() != 1u ||
+            pAfter.gpuWrites[0].resource != bufA.Get() ||
+            pAfter.gpuWrites[0].begin != 0ull ||
+            pAfter.gpuWrites[0].end != 4096ull) {
+            return CaseResult::Fail("DeferredWriteDedupTls failed to invalidate on ForgetUmaListRefs");
+        }
+    }
+
+    return CaseResult::Pass("P02 summary zero-read, coalescing, dedup, fail-closed, and deferred-write TLS verified");
+}
+
+// R09 Oracle:
+// Verifies:
+//  1. Tiled WritableBufferFamily self-aliases are pre-filtered inside
+//     ResolveBufferAliasTargets (zero spurious copies/errors), while untiled
+//     same-native offset conflicts STILL reject with DXGI_ERROR_UNSUPPORTED,
+//     and genuine cross-resource aliases STILL emit exact copy plans.
+//  2. >1 MiB bounded UAV writes cache in BoundedReadbackListSeenCache with
+//     exactRbCount=true so repeat writes skip in O(1), smaller <=1 MiB writes
+//     still record readbacks, and advancing placedBufferReadbacks invalidates
+//     the >1 MiB seen entry so newly <=1 MiB uncovered tails are captured!
+inline pc_compat::test_runner::CaseResult RunR09AliasPreFilterAndBoundedCapOracle(ID3D12Device* device)
+{
+    using namespace pc_compat::d3d12_internal;
+    using namespace p02_r09_detail;
+
+    if (!device) {
+        return CaseResult::Fail("R09 oracle requires a valid ID3D12Device");
+    }
+
+    constexpr SIZE_T kTileBytes = 64u * 1024u;
+    constexpr SIZE_T kDualTileBytes = 128u * 1024u;
+    constexpr SIZE_T kBigBytes = 1536u * 1024u; // 1.5 MiB (> 1 MiB coherent readback cap)
+    constexpr SIZE_T kOneMiB = 1024u * 1024u;
+
+    ScopedVirtualMem memTiled;
+    ScopedVirtualMem memConflict;
+    ScopedVirtualMem memPeer;
+    ScopedVirtualMem memBig;
+    if (!memTiled.Allocate(kTileBytes) ||
+        !memConflict.Allocate(kTileBytes) ||
+        !memPeer.Allocate(kTileBytes) ||
+        !memBig.Allocate(kBigBytes)) {
+        return CaseResult::Fail("VirtualAlloc failed in R09 oracle");
+    }
+
+    ComPtr<ID3D12Resource> tiledBuf;
+    ComPtr<ID3D12Resource> conflictBuf;
+    ComPtr<ID3D12Resource> peerSrcBuf;
+    ComPtr<ID3D12Resource> peerDstBuf;
+    ComPtr<ID3D12Resource> bigBuf;
+    if (!CreateDefaultBuffer(device, kDualTileBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, tiledBuf) ||
+        !CreateDefaultBuffer(device, kDualTileBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, conflictBuf) ||
+        !CreateDefaultBuffer(device, kTileBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, peerSrcBuf) ||
+        !CreateDefaultBuffer(device, kTileBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, peerDstBuf) ||
+        !CreateDefaultBuffer(device, kBigBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, bigBuf)) {
+        return CaseResult::Fail("CreateCommittedResource failed in R09 oracle");
+    }
+
+    auto cleanupState = [&]() noexcept {
+        ForgetUmaRefreshedBuffer(tiledBuf.Get());
+        ForgetUmaRefreshedBuffer(conflictBuf.Get());
+        ForgetUmaRefreshedBuffer(peerSrcBuf.Get());
+        ForgetUmaRefreshedBuffer(peerDstBuf.Get());
+        ForgetUmaRefreshedBuffer(bigBuf.Get());
+        pc_compat::GpuWrittenResourceTracker::Instance().ForgetResource(tiledBuf.Get());
+        pc_compat::GpuWrittenResourceTracker::Instance().ForgetResource(conflictBuf.Get());
+        pc_compat::GpuWrittenResourceTracker::Instance().ForgetResource(peerSrcBuf.Get());
+        pc_compat::GpuWrittenResourceTracker::Instance().ForgetResource(peerDstBuf.Get());
+        pc_compat::GpuWrittenResourceTracker::Instance().ForgetResource(bigBuf.Get());
+    };
+    cleanupState();
+    struct ExitGuard {
+        decltype(cleanupState)& fn;
+        ~ExitGuard() noexcept { fn(); }
+    } exitGuard{cleanupState};
+
+    auto registry = pc_compat::ScarlettResourceAddressRegistry::Create();
+    if (!registry) {
+        return CaseResult::Fail("ScarlettResourceAddressRegistry::Create failed in R09 oracle");
+    }
+
+    ComPtr<ID3D12CommandAllocator> alloc;
+    ComPtr<ID3D12GraphicsCommandList> desktopList;
+    if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE, IID_PPV_ARGS(alloc.GetAddressOf()))) ||
+        FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            alloc.Get(), nullptr, IID_PPV_ARGS(desktopList.GetAddressOf())))) {
+        return CaseResult::Fail("Compute command list creation failed in R09 oracle");
+    }
+
+    using CompatList = std::unique_ptr<ScarlettCommandList, decltype(&ScarlettCommandList::Release)>;
+    CompatList scList(
+        new ScarlettCommandList(std::move(desktopList), alloc.Get(), false, nullptr),
+        &ScarlettCommandList::Release);
+    if (!scList->stream.Initialize(GetScarlettCommandListVTable(false, true, false), 64u)) {
+        return CaseResult::Fail("ScarlettCommandList stream initialization failed in R09 oracle");
+    }
+    scList->resourceRegistry = registry;
+
+    // Attach tiled layout where native tile 0 [0,64K) and tile 1 [64K,128K) share heap tile 0.
+    auto tiles = std::make_shared<pc_compat::WritableBufferTileLayout>();
+    tiles->nativeOrigins = {0ull, kTileBytes};
+    tiles->heapTileOffsets = {0u, 0u};
+    tiles->uniqueTileCount = 1u;
+    tiles->aliasStarts = {0u, 2u};
+    tiles->aliasTiles = {0u, 1u};
+    if (FAILED(pc_compat::TrackWritableBufferUses(*tiledBuf.Get(), {}, tiles))) {
+        return CaseResult::Fail("TrackWritableBufferUses failed for tiledBuf");
+    }
+
+    // Subtest 1a: Tiled same-storage self-alias pre-filtered -> S_OK, 0 copies.
+    auto regTiled0 = registry->RegisterProjectedBuffer(memTiled.Address(), kTileBytes, tiledBuf.Get(), 0ull);
+    auto regTiled1 = registry->RegisterProjectedBuffer(memTiled.Address(), kTileBytes, tiledBuf.Get(), kTileBytes);
+    if (!regTiled0.Valid() || !regTiled1.Valid()) {
+        return CaseResult::Fail("Failed to register dual tiled views");
+    }
+    {
+        const ComputeBufferAliasWriter w{tiledBuf.Get(), 0ull, kTileBytes};
+        std::vector<ComputeBufferAliasCopy> copies;
+        ComputeBufferAliasFailure fail{};
+        const HRESULT hr = PrepareComputeUavCrossAliasCopies(scList.get(), {&w, 1u}, copies, &fail);
+        if (FAILED(hr) || !copies.empty()) {
+            return CaseResult::Fail(
+                "Tiled same-storage self-alias was not cleanly pre-filtered (copies=" +
+                std::to_string(copies.size()) + ")");
+        }
+    }
+
+    // Subtest 1b: Untiled same-native distinct-offset overlap MUST still fail with DXGI_ERROR_UNSUPPORTED.
+    auto regConf0 = registry->RegisterProjectedBuffer(memConflict.Address(), kTileBytes, conflictBuf.Get(), 0ull);
+    auto regConf1 = registry->RegisterProjectedBuffer(memConflict.Address(), kTileBytes, conflictBuf.Get(), kTileBytes);
+    if (!regConf0.Valid() || !regConf1.Valid()) {
+        return CaseResult::Fail("Failed to register untiled conflict views");
+    }
+    {
+        const ComputeBufferAliasWriter w{conflictBuf.Get(), 0ull, kTileBytes};
+        std::vector<ComputeBufferAliasCopy> copies;
+        ComputeBufferAliasFailure fail{};
+        const HRESULT hr = PrepareComputeUavCrossAliasCopies(scList.get(), {&w, 1u}, copies, &fail);
+        if (hr != DXGI_ERROR_UNSUPPORTED) {
+            return CaseResult::Fail("Untiled same-native offset conflict did not fail with DXGI_ERROR_UNSUPPORTED");
+        }
+    }
+
+    // Subtest 1c: Distinct cross-resource alias MUST still emit an exact copy.
+    auto regPeerSrc = registry->Register(memPeer.Address(), kTileBytes, peerSrcBuf.Get());
+    auto regPeerDst = registry->Register(memPeer.Address(), kTileBytes, peerDstBuf.Get());
+    if (!regPeerSrc.Valid() || !regPeerDst.Valid()) {
+        return CaseResult::Fail("Failed to register cross-resource alias peers");
+    }
+    {
+        const ComputeBufferAliasWriter w{peerSrcBuf.Get(), 0ull, 4096ull};
+        std::vector<ComputeBufferAliasCopy> copies;
+        ComputeBufferAliasFailure fail{};
+        const HRESULT hr = PrepareComputeUavCrossAliasCopies(scList.get(), {&w, 1u}, copies, &fail);
+        if (FAILED(hr) || copies.size() != 1u ||
+            copies[0].source != peerSrcBuf.Get() ||
+            copies[0].destination.Get() != peerDstBuf.Get() ||
+            copies[0].bytes != 4096ull) {
+            return CaseResult::Fail(
+                "Genuine cross-resource alias copy mismatch (copies=" +
+                std::to_string(copies.size()) + ")");
+        }
+    }
+
+    // Subtest 2: >1 MiB bounded UAV write seen-cache + exactRbCount invalidation soundness.
+    D3D12_RESOURCE_DESC bigDesc = bigBuf->GetDesc();
+    ComPtr<ID3D12Resource> bigProxy;
+    if (FAILED(pc_compat::ScarlettResource::Wrap(
+            bigBuf.Get(), memBig.Address(), kBigBytes, true,
+            IID_PPV_ARGS(bigProxy.GetAddressOf()), registry, &bigDesc))) {
+        return CaseResult::Fail("ScarlettResource::Wrap failed for 1.5 MiB buffer");
+    }
+    {
+        const ComputeBufferAliasWriter wBig{bigBuf.Get(), 0ull, kBigBytes};
+        const ComputeBufferAliasWriter wFirstMiB{bigBuf.Get(), 0ull, kOneMiB};
+
+        // Call 1 & 2: 1.5 MiB > 1 MiB cap -> 0 readbacks; call 2 hits boundedListSeenCache.
+        PrepareSelectiveComputeUavReadbacks(scList.get(), {&wBig, 1u}, {});
+        PrepareSelectiveComputeUavReadbacks(scList.get(), {&wBig, 1u}, {});
+        if (!pc_compat::d3d12_internal::RecordedPlacedBufferReadbacks(scList.get()).empty()) {
+            return CaseResult::Fail(">1 MiB bounded write unexpectedly recorded a readback");
+        }
+
+        // Call 3: [0, 1 MiB) fits <= 1 MiB -> must miss seen-cache and record 1 readback.
+        PrepareSelectiveComputeUavReadbacks(scList.get(), {&wFirstMiB, 1u}, {});
+        const auto afterFirst = pc_compat::d3d12_internal::RecordedPlacedBufferReadbacks(scList.get());
+        if (afterFirst.size() != 1u || afterFirst[0].rowBytes != kOneMiB) {
+            return CaseResult::Fail("<=1 MiB sub-range write failed to record 1 MiB readback");
+        }
+
+        // Call 4: Repeat [0, 1.5 MiB) -> exactRbCount invalidates cached >1 MiB entry because
+        // curRbCount advanced 0 -> 1, uncovering the 512 KiB tail [1 MiB, 1.5 MiB)!
+        PrepareSelectiveComputeUavReadbacks(scList.get(), {&wBig, 1u}, {});
+        const auto afterTail = pc_compat::d3d12_internal::RecordedPlacedBufferReadbacks(scList.get());
+        if (afterTail.size() != 2u || afterTail[1].rowBytes != (kBigBytes - kOneMiB)) {
+            return CaseResult::Fail(
+                "exactRbCount failed to uncover 512 KiB tail after 1 MiB readback (count=" +
+                std::to_string(afterTail.size()) + ")");
+        }
+    }
+    scList.reset();
+
+    return CaseResult::Pass("R09 tiled self-alias pre-filter, conflict soundness, cross-alias copy, and >1 MiB exactRbCount cache verified");
+}
+
+// P04 Oracle:
+// Verifies ResolveComputeRootGpuVa uses BufferMutationEpoch() so unrelated
+// texture registrations/evictions never flush nativeMicroCache or BindingDecisionCache,
+// while new buffer registrations invalidate cleanly.
+inline pc_compat::test_runner::CaseResult RunP04ComputeRootBufferEpochOracle(ID3D12Device* device)
+{
+    using namespace pc_compat::d3d12_internal;
+    using namespace p02_r09_detail;
+
+    if (!device) {
+        return CaseResult::Fail("P04 oracle requires a valid ID3D12Device");
+    }
+
+    constexpr SIZE_T kBufBytes = 64u * 1024u;
+    ScopedVirtualMem memBuf1;
+    ScopedVirtualMem memBuf2;
+    ScopedVirtualMem memTex;
+    if (!memBuf1.Allocate(kBufBytes) || !memBuf2.Allocate(kBufBytes) || !memTex.Allocate(kBufBytes)) {
+        return CaseResult::Fail("VirtualAlloc failed in P04 oracle");
+    }
+
+    ComPtr<ID3D12Resource> buf1;
+    ComPtr<ID3D12Resource> buf2;
+    ComPtr<ID3D12Resource> tex;
+    if (!CreateDefaultBuffer(device, kBufBytes, D3D12_RESOURCE_FLAG_NONE, buf1) ||
+        !CreateDefaultBuffer(device, kBufBytes, D3D12_RESOURCE_FLAG_NONE, buf2) ||
+        !CreateDefaultTexture2D(device, 64u, 64u, tex)) {
+        return CaseResult::Fail("Resource creation failed in P04 oracle");
+    }
+
+    auto registry = pc_compat::ScarlettResourceAddressRegistry::Create();
+    if (!registry) {
+        return CaseResult::Fail("ScarlettResourceAddressRegistry::Create failed in P04 oracle");
+    }
+    auto regBuf1 = registry->Register(memBuf1.Address(), kBufBytes, buf1.Get());
+    if (!regBuf1.Valid()) {
+        return CaseResult::Fail("Buffer 1 registration failed in P04 oracle");
+    }
+
+    auto cleanupBuffers = [&]() noexcept {
+        ForgetUmaRefreshedBuffer(buf1.Get());
+        ForgetUmaRefreshedBuffer(buf2.Get());
+        pc_compat::GpuWrittenResourceTracker::Instance().ForgetResource(buf1.Get());
+        pc_compat::GpuWrittenResourceTracker::Instance().ForgetResource(buf2.Get());
+    };
+    cleanupBuffers();
+    struct ExitGuard {
+        decltype(cleanupBuffers)& fn;
+        ~ExitGuard() noexcept { fn(); }
+    } exitGuard{cleanupBuffers};
+
+    ComputeRootVaResolveContext ctx{};
+    ctx.registry = registry.get();
+    ctx.desktopDevice = device;
+    ctx.registryEpoch = registry->BufferMutationEpoch();
+
+    const UINT64 bufEp0 = registry->BufferMutationEpoch();
+    const UINT64 mutEp0 = registry->MutationEpoch();
+
+    pc_compat::scarlett_compute::ResolvedRootGpuVa out1{};
+    if (!binding_detail::ResolveComputeRootGpuVa(&ctx, memBuf1.Address(), D3D12_ROOT_PARAMETER_TYPE_SRV, out1) ||
+        out1.resource.Get() != buf1.Get() ||
+        ctx.nativeMicroCount != 1u ||
+        ctx.registryEpoch != bufEp0) {
+        return CaseResult::Fail("Initial ResolveComputeRootGpuVa failed to populate nativeMicroCache");
+    }
+
+    // Register unrelated texture: bumps MutationEpoch() but NOT BufferMutationEpoch().
+    auto regTex = registry->Register(memTex.Address(), kBufBytes, tex.Get());
+    if (!regTex.Valid() || registry->MutationEpoch() <= mutEp0 || registry->BufferMutationEpoch() != bufEp0) {
+        return CaseResult::Fail("Texture registration did not isolate BufferMutationEpoch from MutationEpoch");
+    }
+
+    pc_compat::scarlett_compute::ResolvedRootGpuVa out2{};
+    if (!binding_detail::ResolveComputeRootGpuVa(&ctx, memBuf1.Address(), D3D12_ROOT_PARAMETER_TYPE_SRV, out2) ||
+        out2.gpuVirtualAddress != out1.gpuVirtualAddress ||
+        ctx.nativeMicroCount != 1u ||
+        ctx.registryEpoch != bufEp0) {
+        return CaseResult::Fail("Unrelated texture registration flushed ComputeRootVaResolveContext nativeMicroCache");
+    }
+
+    // Register second buffer: MUST bump BufferMutationEpoch() and flush/refresh micro-cache.
+    auto regBuf2 = registry->Register(memBuf2.Address(), kBufBytes, buf2.Get());
+    if (!regBuf2.Valid() || registry->BufferMutationEpoch() <= bufEp0) {
+        return CaseResult::Fail("Buffer 2 registration did not advance BufferMutationEpoch");
+    }
+
+    pc_compat::scarlett_compute::ResolvedRootGpuVa out3{};
+    if (!binding_detail::ResolveComputeRootGpuVa(&ctx, memBuf2.Address(), D3D12_ROOT_PARAMETER_TYPE_SRV, out3) ||
+        out3.resource.Get() != buf2.Get() ||
+        ctx.registryEpoch != registry->BufferMutationEpoch() ||
+        ctx.nativeMicroCount != 1u) {
+        return CaseResult::Fail("New buffer registration did not refresh ComputeRootVaResolveContext");
+    }
+
+    return CaseResult::Pass("P04 ResolveComputeRootGpuVa BufferMutationEpoch texture immunity and buffer invalidation verified");
+}
+
+} // namespace pc_compat::tests::memory

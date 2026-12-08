@@ -1116,6 +1116,17 @@ struct NeutralGrayUploadCtx {
     ID3D12CommandQueue* publishedQueueRaw = nullptr;
     Microsoft::WRL::ComPtr<ID3D12Fence> publishedFence;
     std::atomic<UINT64> latestSignaledFence{0ull};
+    mutable std::atomic<UINT64> lastKnownCompletedFence{0ull};
+
+    void AdvanceKnownCompleted(UINT64 completed) const noexcept
+    {
+        if (completed == 0ull || completed == UINT64_MAX) return;
+        if (latestSignaledFence.load(std::memory_order_acquire) < completed) return;
+        UINT64 prev = lastKnownCompletedFence.load(std::memory_order_relaxed);
+        while (prev < completed &&
+               !lastKnownCompletedFence.compare_exchange_weak(
+                   prev, completed, std::memory_order_release, std::memory_order_relaxed)) {}
+    }
 
     ~NeutralGrayUploadCtx() noexcept { ResetLocked(); }
 
@@ -1134,6 +1145,7 @@ struct NeutralGrayUploadCtx {
         if (!fence) return;
         const UINT64 completed = fence->GetCompletedValue();
         if (completed == UINT64_MAX) return;
+        AdvanceKnownCompleted(completed);
         for (auto& s : ringSlots) {
             if (s.fenceVal != 0ull && s.fenceVal <= completed) {
                 s.srcKeepAlive.Reset();
@@ -1146,6 +1158,7 @@ struct NeutralGrayUploadCtx {
     void ClearPublishedLocked() noexcept
     {
         latestSignaledFence.store(0ull, std::memory_order_release);
+        lastKnownCompletedFence.store(0ull, std::memory_order_release);
         Microsoft::WRL::ComPtr<ID3D12Fence> oldPublished;
         {
             ExclusiveSrwLockGuard g(publishLock);
@@ -1584,7 +1597,7 @@ struct NeutralGrayUploadCtx {
         hr = slot.cmdList->Close();
         if (FAILED(hr)) return hr;
 
-        hr = uma_upload::WaitPendingAsyncUploadsOnQueue(queue.Get());
+        hr = uma_upload::WaitPendingAsyncUploadsOnQueue(queue.Get(), uma_upload::kDomainTexture);
         if (FAILED(hr)) return hr;
 
         ID3D12CommandList* lists[] = {slot.cmdList.Get()};
@@ -1611,26 +1624,28 @@ struct NeutralGrayUploadCtx {
         return S_OK;
     }
 
-    HRESULT QueueGpuWaitIfPending(
-        ID3D12CommandQueue* consumerQueue,
-        ID3D12Device* consumerDevRaw) const noexcept
+    HRESULT QueueGpuWaitIfPending(ID3D12CommandQueue* consumerQueue) const noexcept
     {
         const UINT64 target = latestSignaledFence.load(std::memory_order_acquire);
         if (target == 0ull || !consumerQueue) return S_OK;
+        if (lastKnownCompletedFence.load(std::memory_order_acquire) >= target) return S_OK;
         Microsoft::WRL::ComPtr<ID3D12Device> producerDevice;
+        ID3D12CommandQueue* producerQueueRaw = nullptr;
         Microsoft::WRL::ComPtr<ID3D12Fence> f;
         {
             SharedSrwLockGuard g(publishLock);
             if (!publishedFence || publishedQueueRaw == consumerQueue) return S_OK;
             producerDevice = publishedDeviceRaw;
+            producerQueueRaw = publishedQueueRaw;
             f = publishedFence;
         }
         const UINT64 completed = f->GetCompletedValue();
-        if (completed != UINT64_MAX && completed >= target) return S_OK;
-        const HRESULT match = CheckFenceDeviceIdentity(consumerDevRaw, producerDevice.Get());
-        if (match != S_OK) return match;
-        if (completed == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
-        return consumerQueue->Wait(f.Get(), target);
+        if (completed != UINT64_MAX && completed >= target) {
+            AdvanceKnownCompleted(completed);
+            return S_OK;
+        }
+        return uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance().QueueGpuWaitOnce(
+            consumerQueue, f.Get(), target, producerDevice.Get(), producerQueueRaw, false);
     }
 
     void WaitForIdleIfDevice(ID3D12Device* targetDevRaw, const IUnknown* targetDevIdentity) noexcept
@@ -1657,7 +1672,8 @@ public:
     {
         if (!owner || pool_core::IsProcessShuttingDown()) return nullptr;
         if (!waitHookRegistered_.load(std::memory_order_acquire)) {
-            uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance().RegisterAuxiliaryQueueWait(&QueueNeutralGrayGpuWaitLatest);
+            uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance().RegisterAuxiliaryQueueWait(
+                &QueueNeutralGrayGpuWaitLatest, uma_upload::kDomainTexture);
             EnsureReservedTileAsyncSubmitHook();
             waitHookRegistered_.store(true, std::memory_order_release);
         }
@@ -1676,12 +1692,8 @@ public:
     HRESULT QueueGpuWaitLatest(ID3D12CommandQueue* consumerQueue) const noexcept
     {
         if (!consumerQueue || !g_neutralGrayAnySubmitted.load(std::memory_order_relaxed)) return S_OK;
-        Microsoft::WRL::ComPtr<ID3D12Device> consumerDev;
-        const HRESULT deviceHr = consumerQueue->GetDevice(IID_PPV_ARGS(consumerDev.GetAddressOf()));
-        if (FAILED(deviceHr)) return deviceHr;
-        if (!consumerDev) return E_UNEXPECTED;
         return owners_.Visit([&](NeutralGrayUploadCtx& ctx) noexcept {
-            return ctx.QueueGpuWaitIfPending(consumerQueue, consumerDev.Get());
+            return ctx.QueueGpuWaitIfPending(consumerQueue);
         });
     }
 

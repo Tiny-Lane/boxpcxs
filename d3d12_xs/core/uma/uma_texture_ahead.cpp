@@ -1160,8 +1160,12 @@ HRESULT UmaTextureAheadUploader::QueueGpuWait(
     if (!consumerQueue) {
         return E_POINTER;
     }
-    if (targetFenceValue == 0ull && lastSubmittedFence_.load(std::memory_order_acquire) == 0ull) return S_OK;
+    const UINT64 submittedNow = lastSubmittedFence_.load(std::memory_order_acquire);
+    const UINT64 fastTarget = (targetFenceValue != 0ull) ? targetFenceValue : submittedNow;
+    if (fastTarget == 0ull) return S_OK;
+    if (lastCompletedFence_.load(std::memory_order_acquire) >= fastTarget) return S_OK;
     ComPtr<ID3D12Device> device;
+    ComPtr<ID3D12CommandQueue> ownQueue;
     ComPtr<ID3D12Fence> fence;
     UINT64 waitVal = targetFenceValue;
     {
@@ -1171,23 +1175,22 @@ HRESULT UmaTextureAheadUploader::QueueGpuWait(
         if (waitVal == 0ull) waitVal = lastSubmittedFence_.load(std::memory_order_acquire);
         if (waitVal == 0ull) return S_OK;
         device = device_;
+        ownQueue = queue_;
         fence = fence_;
     }
     const UINT64 completed = fence->GetCompletedValue();
     if (completed != UINT64_MAX && completed >= waitVal) {
+        if (lastSubmittedFence_.load(std::memory_order_acquire) >= completed) {
+            UINT64 prev = lastCompletedFence_.load(std::memory_order_relaxed);
+            while (prev < completed &&
+                   !lastCompletedFence_.compare_exchange_weak(
+                       prev, completed, std::memory_order_release, std::memory_order_relaxed)) {}
+        }
         return S_OK;
     }
-    if (device) {
-        ComPtr<ID3D12Device> consumerDev;
-        const HRESULT hr = consumerQueue->GetDevice(IID_PPV_ARGS(consumerDev.GetAddressOf()));
-        if (FAILED(hr)) return hr;
-        if (!consumerDev) return E_UNEXPECTED;
-        const HRESULT match = CheckFenceDeviceIdentity(consumerDev.Get(), device.Get());
-        if (FAILED(match)) return match;
-        if (match == S_FALSE) return targetFenceValue == 0ull ? S_FALSE : E_INVALIDARG;
-    }
-    if (completed == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
-    return consumerQueue->Wait(fence.Get(), waitVal);
+    return pc_compat::uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance().QueueGpuWaitOnce(
+        consumerQueue, fence.Get(), waitVal, device.Get(), ownQueue.Get(),
+        /*strictDeviceMismatch=*/(targetFenceValue != 0ull));
 }
 
 HRESULT UmaTextureAheadUploader::SubmitCopyBatch(
@@ -1365,7 +1368,7 @@ HRESULT UmaTextureAheadUploader::SubmitCopyBatch(
             return E_UNEXPECTED;
         }
         const HRESULT auxWaitHr = pc_compat::uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance()
-            .QueueGpuWaitLatest(queue_.Get());
+            .QueueGpuWaitLatest(queue_.Get(), pc_compat::uma_upload::kDomainTexture);
         if (FAILED(auxWaitHr)) {
             if (outDependencyWaitFailed) *outDependencyWaitFailed = true;
             slot.retainedResources.clear();
@@ -2352,14 +2355,8 @@ HRESULT TranslatedTrySubmitAsyncTexture(
                         bool dependencyWaitFailed = false;
                         const auto budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance();
                         asyncDetiler->SetUnpacedLoadingMode(!(budget && budget->IsL1UnderPressure()));
-                        if (ID3D12CommandQueue* const detQueue = asyncDetiler->GetCommandQueue()) {
-                            const HRESULT tileWaitHr =
-                                pc_compat::uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance()
-                                    .QueueGpuWaitLatest(detQueue);
-                            if (FAILED(tileWaitHr)) {
-                                return failDependencyWait(tileWaitHr);
-                            }
-                        }
+                        // SubmitBatch issues QueueGpuWaitLatest(queue_, kDomainTexture) directly
+                        // before ExecuteCommandLists and propagates dependencyWaitFailed.
                         const HRESULT submitHr = asyncDetiler->SubmitBatch(
                             std::span<const pc_compat::Rdna2AsyncTextureUploader::TextureUploadJob>(
                                 jobs.data(), jobs.size()),

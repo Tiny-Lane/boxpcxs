@@ -87,12 +87,15 @@ UINT ComputeTableUmaBufferRefreshCount(
 
 // Consume the bound span of an existing table scan, falling back to the token
 // prefix if that scan cannot describe the full refresh window.
+// When accessSummary is supplied and valid, uses O(1) P02 summary dedup + direct
+// bufferEntries consumption before falling back to token scanning.
 UINT RefreshScannedTableUmaBuffers(
     const UmaBufferRefreshContext& context,
     const ScarlettDescriptorBridge* descriptors,
     UINT64 titleHandle,
     UINT refreshCount,
     const DescriptorTableScan* scan,
-    std::span<const ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens) noexcept;
+    std::span<const ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens,
+    const TableResourceAccessSummary* accessSummary = nullptr) noexcept;
 
 } // namespace pc_compat::d3d12_internal::cmdlist_binding_detail

@@ -1,5 +1,7 @@
 #include "scarlett_present.h"
 
+#include <utility>
+
 #include "scarlett_resource_proxy.h"
 #include "../common/pc_compat_config.h"
 
@@ -63,8 +65,10 @@ HRESULT ScarlettPresenter::Present(
     HRESULT hr = S_OK;
     D3D12_RESOURCE_DESC desc0{};
     D3D12_RESOURCE_DESC desc1{};
-    const uint32_t plane0ColorSpace = (planeCount >= 1u && planes) ? planes[0].colorSpace : 0u;
-    const uint32_t plane1ColorSpace = (planeCount == 2u && planes && source1) ? planes[1].colorSpace : 0u;
+    uint32_t plane0ColorSpace = (planeCount >= 1u && planes) ? planes[0].colorSpace : 0u;
+    uint32_t plane1ColorSpace = (planeCount == 2u && planes && source1) ? planes[1].colorSpace : 0u;
+    ScarlettPresentPlane orderedPlanes[2]{};
+    const ScarlettPresentPlane* activePlanes = planes;
     DXGI_COLOR_SPACE_TYPE desiredColorSpace = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
     if (source0) {
         desc0 = source0->GetDesc();
@@ -75,6 +79,21 @@ HRESULT ScarlettPresenter::Present(
             desc1 = source1->GetDesc();
             if (!ValidatePresentPlaneDesc(desc1)) {
                 return DXGI_ERROR_UNSUPPORTED;
+            }
+            // Under 2-plane HDR output mode, the title may supply the 8-bit SDR UI plane
+            // first and the HDR10/scRGB scene plane second. Make the HDR scene the base
+            // plane (source0) so the SDR UI blends over it cleanly with premultiplied alpha.
+            const DXGI_COLOR_SPACE_TYPE cs0 = DetermineDesiredSwapchainColorSpace(desc0.Format, plane0ColorSpace);
+            const DXGI_COLOR_SPACE_TYPE cs1 = DetermineDesiredSwapchainColorSpace(desc1.Format, plane1ColorSpace);
+            if (cs0 == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 &&
+                cs1 != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) {
+                std::swap(source0, source1);
+                std::swap(desc0, desc1);
+                std::swap(plane0ColorSpace, plane1ColorSpace);
+                std::swap(plane0InitialState, plane1InitialState);
+                orderedPlanes[0] = planes[1];
+                orderedPlanes[1] = planes[0];
+                activePlanes = orderedPlanes;
             }
         }
         desiredColorSpace = DetermineDesiredSwapchainColorSpace(desc0.Format, plane0ColorSpace);
@@ -151,7 +170,7 @@ HRESULT ScarlettPresenter::Present(
     ComposeTransferParams transferParams{};
     if (source0) {
         resolvedRects = ResolvePresentRects(
-            planes, planeCount, source0, desc0, source1, desc1, width_, height_);
+            activePlanes, planeCount, source0, desc0, source1, desc1, width_, height_);
         transferParams = ComputeComposeTransferParams(
             desc0.Format, plane0ColorSpace,
             source1 ? desc1.Format : DXGI_FORMAT_UNKNOWN, plane1ColorSpace,
@@ -274,16 +293,33 @@ HRESULT ScarlettPresenter::Present(
     // Diagnostic captures are bounded, disabled by default, and recorded on
     // the same queue as composition. Capture inputs and output without HUD.
     bool captureFrame = false;
-    if (is3dFrame && ScarlettPresentCapture::Directory()) {
+    bool probePresentFrame = false;
+    if (is3dFrame && (ScarlettPresentCapture::Directory() || ScarlettPassProbeCapture::IsEnabled())) {
         ++diagnostic3dCount_;
-        if (diagnostic3dCount_ <= 48u) {
-            captureFrame = ((diagnostic3dCount_ - 1u) % 4u == 0u);
-        } else if (diagnostic3dCount_ <= 480u) {
-            captureFrame = ((diagnostic3dCount_ - 49u) % 12u == 0u);
+        if (ScarlettPresentCapture::Directory()) {
+            if (diagnostic3dCount_ <= 48u) {
+                captureFrame = ((diagnostic3dCount_ - 1u) % 4u == 0u);
+            } else if (diagnostic3dCount_ <= 480u) {
+                captureFrame = ((diagnostic3dCount_ - 49u) % 12u == 0u);
+            }
         }
+        probePresentFrame = ScarlettPassProbeCapture::IsTarget3dFrame(diagnostic3dCount_);
     }
     const wchar_t* selectedDir = selectedFrame.present ? ScarlettGbufferCapture::OutputDir() : nullptr;
-    if (captureFrame) {
+    const wchar_t* probeDir = probePresentFrame ? ScarlettPassProbeCapture::OutputDir() : nullptr;
+    if (selectedDir) {
+        slot.captures[0].Record(device_.Get(), commands, source0, desiredSrcState, selectedFrame.scene, 0u,
+                                selectedDir, selectedFrame.present);
+        if (useCompose) {
+            slot.captures[1].Record(device_.Get(), commands, source1, desiredSrcState, selectedFrame.scene, 1u,
+                                    selectedDir, selectedFrame.present);
+        }
+    } else if (probeDir) {
+        slot.captures[0].Record(device_.Get(), commands, source0, desiredSrcState, diagnostic3dCount_, 0u, probeDir);
+        if (useCompose) {
+            slot.captures[1].Record(device_.Get(), commands, source1, desiredSrcState, diagnostic3dCount_, 1u, probeDir);
+        }
+    } else if (captureFrame) {
         slot.captures[0].Record(device_.Get(), commands, source0, desiredSrcState, diagnostic3dCount_, 0);
         if (useCompose) slot.captures[1].Record(device_.Get(), commands, source1, desiredSrcState, diagnostic3dCount_, 1);
     }
@@ -326,6 +362,8 @@ HRESULT ScarlettPresenter::Present(
     if (selectedDir) {
         slot.captures[2].Record(device_.Get(), commands, backbuffer.Get(), currentState, selectedFrame.scene, 2u,
                                 selectedDir, selectedFrame.present);
+    } else if (probeDir) {
+        slot.captures[2].Record(device_.Get(), commands, backbuffer.Get(), currentState, diagnostic3dCount_, 2u, probeDir);
     } else if (captureFrame) {
         slot.captures[2].Record(device_.Get(), commands, backbuffer.Get(), currentState, diagnostic3dCount_, 2u);
     }

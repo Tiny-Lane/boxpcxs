@@ -1088,6 +1088,222 @@ D3D12_RESOURCE_STATES FfxStateToD3D12State(uint32_t ffxState) noexcept
     return out;
 }
 
+bool IsD3D12StateComputeReadable(D3D12_RESOURCE_STATES st) noexcept
+{
+    constexpr D3D12_RESOURCE_STATES kWriteMask =
+        D3D12_RESOURCE_STATE_RENDER_TARGET |
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS |
+        D3D12_RESOURCE_STATE_DEPTH_WRITE |
+        D3D12_RESOURCE_STATE_STREAM_OUT |
+        D3D12_RESOURCE_STATE_COPY_DEST |
+        D3D12_RESOURCE_STATE_RESOLVE_DEST;
+    return (st & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) != 0 &&
+           (st & kWriteMask) == 0;
+}
+
+struct ScopedFfxResourceStates {
+    struct Entry {
+        ID3D12Resource* resource = nullptr;
+        D3D12_RESOURCE_STATES before = D3D12_RESOURCE_STATE_COMMON;
+        D3D12_RESOURCE_STATES during = D3D12_RESOURCE_STATE_COMMON;
+    };
+    std::array<Entry, 8u> transitions{};
+    UINT count = 0u;
+    ID3D12Resource* trailingUavResource = nullptr;
+    ID3D12GraphicsCommandList* enteredList = nullptr;
+
+    uint32_t PrepareInput(ID3D12Resource* res, uint32_t currentFfxState) noexcept
+    {
+        if (!res) {
+            return currentFfxState;
+        }
+        const D3D12_RESOURCE_STATES cur = FfxStateToD3D12State(currentFfxState);
+        if (IsD3D12StateComputeReadable(cur)) {
+            return currentFfxState;
+        }
+        for (UINT i = 0u; i < count; ++i) {
+            if (transitions[i].resource == res) {
+                return FFX_API_RESOURCE_STATE_COMPUTE_READ;
+            }
+        }
+        if (count < transitions.size()) {
+            transitions[count++] = {res, cur, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+        }
+        return FFX_API_RESOURCE_STATE_COMPUTE_READ;
+    }
+
+    uint32_t PrepareUavOutput(ID3D12Resource* res, uint32_t currentFfxState, bool emitTrailingUavIfAlreadyUav) noexcept
+    {
+        if (!res) {
+            return currentFfxState;
+        }
+        const D3D12_RESOURCE_STATES cur = FfxStateToD3D12State(currentFfxState);
+        if (cur == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+            if (emitTrailingUavIfAlreadyUav) {
+                trailingUavResource = res;
+            }
+            return FFX_API_RESOURCE_STATE_UNORDERED_ACCESS;
+        }
+        for (UINT i = 0u; i < count; ++i) {
+            if (transitions[i].resource == res) {
+                transitions[i].during = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                return FFX_API_RESOURCE_STATE_UNORDERED_ACCESS;
+            }
+        }
+        if (count < transitions.size()) {
+            transitions[count++] = {res, cur, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+        }
+        return FFX_API_RESOURCE_STATE_UNORDERED_ACCESS;
+    }
+
+    void Enter(ID3D12GraphicsCommandList* cmdList) noexcept
+    {
+        if (!cmdList || count == 0u) {
+            return;
+        }
+        std::array<D3D12_RESOURCE_BARRIER, 8u> barriers{};
+        for (UINT i = 0u; i < count; ++i) {
+            barriers[i].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            barriers[i].Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+            barriers[i].Transition = {
+                transitions[i].resource,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                transitions[i].before,
+                transitions[i].during,
+            };
+        }
+        cmdList->ResourceBarrier(count, barriers.data());
+        enteredList = cmdList;
+    }
+
+    void EmitTrailingUavIfNeeded(ID3D12GraphicsCommandList* cmdList) noexcept
+    {
+        if (cmdList && trailingUavResource) {
+            D3D12_RESOURCE_BARRIER uav{};
+            uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            uav.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+            uav.UAV.pResource = trailingUavResource;
+            cmdList->ResourceBarrier(1u, &uav);
+            trailingUavResource = nullptr;
+        }
+    }
+
+    void Exit() noexcept
+    {
+        if (!enteredList || count == 0u) {
+            enteredList = nullptr;
+            return;
+        }
+        std::array<D3D12_RESOURCE_BARRIER, 8u> barriers{};
+        for (UINT i = 0u; i < count; ++i) {
+            barriers[i].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            barriers[i].Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+            barriers[i].Transition = {
+                transitions[i].resource,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                transitions[i].during,
+                transitions[i].before,
+            };
+        }
+        enteredList->ResourceBarrier(count, barriers.data());
+        enteredList = nullptr;
+    }
+
+    ~ScopedFfxResourceStates() noexcept { Exit(); }
+};
+
+bool ResolvePassProbeLogPath(std::wstring& outPath) noexcept
+{
+    outPath.clear();
+    auto hasNonEmptyEnabled = [](const wchar_t* name) noexcept -> bool {
+        wchar_t val[128]{};
+        const DWORD n = ::GetEnvironmentVariableW(name, val, static_cast<DWORD>(ARRAYSIZE(val)));
+        if (n == 0u || n >= ARRAYSIZE(val)) {
+            return false;
+        }
+        val[n] = L'\0';
+        return _wcsicmp(val, L"0") != 0 && _wcsicmp(val, L"false") != 0 && _wcsicmp(val, L"off") != 0;
+    };
+    if (!hasNonEmptyEnabled(L"PC_COMPAT_D3D12_PASS_PROBE_FRAMES") &&
+        !hasNonEmptyEnabled(L"PC_COMPAT_FFX_PROBE_LOG")) {
+        return false;
+    }
+    auto tryDirEnv = [](const wchar_t* name, std::wstring& dirOut) noexcept -> bool {
+        wchar_t buf[512]{};
+        const DWORD n = ::GetEnvironmentVariableW(name, buf, static_cast<DWORD>(ARRAYSIZE(buf)));
+        if (n == 0u || n >= ARRAYSIZE(buf)) {
+            return false;
+        }
+        DWORD trimmed = n;
+        while (trimmed > 0u && (buf[trimmed - 1u] == L'\\' || buf[trimmed - 1u] == L'/')) {
+            --trimmed;
+        }
+        if (trimmed == 0u) {
+            return false;
+        }
+        buf[trimmed] = L'\0';
+        static_cast<void>(::CreateDirectoryW(buf, nullptr));
+        dirOut.assign(buf, trimmed);
+        return true;
+    };
+    std::wstring dir;
+    if (!tryDirEnv(L"PC_COMPAT_D3D12_PASS_PROBE_DIR", dir) &&
+        !tryDirEnv(L"PC_COMPAT_D3D12_CAPTURE_GBUFFER_DIR", dir) &&
+        !tryDirEnv(L"PC_COMPAT_D3D12_CAPTURE_PRESENT_DIR", dir)) {
+        wchar_t telBuf[512]{};
+        const DWORD tn = ::GetEnvironmentVariableW(
+            L"PC_COMPAT_TELEMETRY_FILE", telBuf, static_cast<DWORD>(ARRAYSIZE(telBuf)));
+        if (tn > 0u && tn < ARRAYSIZE(telBuf)) {
+            const std::filesystem::path p(std::wstring(telBuf, tn));
+            const auto parent = p.parent_path();
+            if (!parent.empty()) {
+                dir = parent.wstring();
+            }
+        }
+    }
+    if (dir.empty()) {
+        return false;
+    }
+    outPath = dir + L"\\ffx_dispatch_probe.log";
+    return true;
+}
+
+void AppendPassProbeLogLine(const std::wstring& path, const char* line) noexcept
+{
+    if (path.empty() || !line || line[0] == '\0') {
+        return;
+    }
+    static std::mutex s_probeLogMutex;
+    std::lock_guard<std::mutex> lock(s_probeLogMutex);
+    HANDLE file = ::CreateFileW(
+        path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    const DWORD len = static_cast<DWORD>(std::strlen(line));
+    DWORD written = 0u;
+    static_cast<void>(::WriteFile(file, line, len, &written, nullptr));
+    ::CloseHandle(file);
+}
+
+uint64_t QueryQpcNow() noexcept
+{
+    LARGE_INTEGER li{};
+    ::QueryPerformanceCounter(&li);
+    return li.QuadPart > 0 ? static_cast<uint64_t>(li.QuadPart) : 0ull;
+}
+
+double QpcDeltaToUs(uint64_t deltaTicks) noexcept
+{
+    static const double kTicksToUs = []() noexcept -> double {
+        LARGE_INTEGER freq{};
+        ::QueryPerformanceFrequency(&freq);
+        return freq.QuadPart > 0 ? (1000000.0 / static_cast<double>(freq.QuadPart)) : 0.0;
+    }();
+    return static_cast<double>(deltaTicks) * kTicksToUs;
+}
+
 FfxApiResource BuildRefreshedFfxResourceFromDesc(
     ID3D12Resource* nativeRes,
     const D3D12_RESOURCE_DESC& d,
@@ -1432,6 +1648,9 @@ struct ShimUpscaleContext {
     bool isWarpAdapter = false;
     bool fallbackAllowed = false;
     bool createdWithMemCb = false;
+    bool passProbeEnabled = false;
+    std::wstring passProbeLogPath;
+    std::atomic<uint64_t> passProbeSeq{0u};
     ffxAllocationCallbacks savedMemCb{};
 
     // Protected by mutex_
@@ -1622,8 +1841,7 @@ struct ShimUpscaleContext {
 
         std::array<D3D12_RESOURCE_BARRIER, 2> enterBarriers{};
         UINT enterCount = 0u;
-        if (srcRestingState != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE &&
-            (srcRestingState & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) == 0) {
+        if (!IsD3D12StateComputeReadable(srcRestingState)) {
             enterBarriers[enterCount].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
             enterBarriers[enterCount].Transition = {
                 srcColor, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
@@ -1853,6 +2071,7 @@ ffxReturnCode_t ShimFfxCreateContext(
         effectiveCreateFlags |= static_cast<uint32_t>(FFX_UPSCALE_ENABLE_DEBUG_CHECKING);
     }
     wrapper->createFlags = effectiveCreateFlags;
+    wrapper->passProbeEnabled = ResolvePassProbeLogPath(wrapper->passProbeLogPath);
     g_telemetry.lastRawCreateFlags.store(srcUpscale->flags, std::memory_order_relaxed);
     g_telemetry.lastCreateFlags.store(wrapper->createFlags, std::memory_order_relaxed);
     InitializeFsrControlConfig();
@@ -2486,26 +2705,57 @@ ffxReturnCode_t DispatchGenerateReactiveMask(
         ? FFX_API_RESOURCE_STATE_COMMON
         : (src->outReactive.state ? src->outReactive.state : FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
 
-    ffxDispatchDescUpscaleGenerateReactiveMask pcDesc = *src;
-    pcDesc.header.pNext = nullptr;
-    pcDesc.commandList = nativeCmdList.Get();
-    pcDesc.colorOpaqueOnly = BuildRefreshedFfxResource(
-        nativeOpaque.Get(), opaqueState, false, false, src->colorOpaqueOnly.description.format);
-    pcDesc.colorPreUpscale = BuildRefreshedFfxResource(
-        nativePre.Get(), preState, false, false, src->colorPreUpscale.description.format);
-    pcDesc.outReactive = BuildRefreshedFfxResource(
-        nativeOut.Get(), outState, false, true, src->outReactive.description.format);
-
     ffxReturnCode_t rc = FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+    uint32_t effOpaqueState = opaqueState;
+    uint32_t effPreState = preState;
+    uint32_t effOutState = outState;
+    const uint64_t probeStartTicks = ctx->passProbeEnabled ? QueryQpcNow() : 0ull;
     {
         std::lock_guard<std::mutex> ctxLock(ctx->mutex);
+        ScopedFfxResourceStates stateGuard;
+        effOpaqueState = stateGuard.PrepareInput(nativeOpaque.Get(), opaqueState);
+        effPreState = stateGuard.PrepareInput(nativePre.Get(), preState);
+        effOutState = stateGuard.PrepareUavOutput(nativeOut.Get(), outState, true);
+
+        ffxDispatchDescUpscaleGenerateReactiveMask pcDesc = *src;
+        pcDesc.header.pNext = nullptr;
+        pcDesc.commandList = nativeCmdList.Get();
+        pcDesc.colorOpaqueOnly = BuildRefreshedFfxResource(
+            nativeOpaque.Get(), effOpaqueState, false, false, src->colorOpaqueOnly.description.format);
+        pcDesc.colorPreUpscale = BuildRefreshedFfxResource(
+            nativePre.Get(), effPreState, false, false, src->colorPreUpscale.description.format);
+        pcDesc.outReactive = BuildRefreshedFfxResource(
+            nativeOut.Get(), effOutState, false, true, src->outReactive.description.format);
+
+        stateGuard.Enter(nativeCmdList.Get());
         rc = ctx->runtime->ffx.Dispatch(&ctx->pcContext, &pcDesc.header);
-        if (rc == FFX_API_RETURN_OK && outState == FFX_API_RESOURCE_STATE_UNORDERED_ACCESS) {
-            D3D12_RESOURCE_BARRIER uavDone{};
-            uavDone.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-            uavDone.UAV.pResource = nativeOut.Get();
-            nativeCmdList->ResourceBarrier(1u, &uavDone);
+        if (rc == FFX_API_RETURN_OK) {
+            stateGuard.EmitTrailingUavIfNeeded(nativeCmdList.Get());
         }
+        stateGuard.Exit();
+    }
+    if (ctx->passProbeEnabled) {
+        const uint64_t seq = ctx->passProbeSeq.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        const uint64_t endTicks = QueryQpcNow();
+        const double recUs = (endTicks >= probeStartTicks) ? QpcDeltaToUs(endTicks - probeStartTicks) : 0.0;
+        char line[512]{};
+        std::snprintf(
+            line, sizeof(line),
+            "seq=%llu kind=reactive rc=%u render=%ux%u force_common=%u "
+            "src_states=0x%X/0x%X/0x%X eff_states=0x%X/0x%X/0x%X "
+            "ptrs=%p/%p/%p rec_us=%.1f\n",
+            static_cast<unsigned long long>(seq),
+            static_cast<unsigned>(rc),
+            src->renderSize.width,
+            src->renderSize.height,
+            forceCommon ? 1u : 0u,
+            opaqueState, preState, outState,
+            effOpaqueState, effPreState, effOutState,
+            static_cast<const void*>(nativeOpaque.Get()),
+            static_cast<const void*>(nativePre.Get()),
+            static_cast<const void*>(nativeOut.Get()),
+            recUs);
+        AppendPassProbeLogLine(ctx->passProbeLogPath, line);
     }
     if (rc == FFX_API_RETURN_OK) {
         g_telemetry.dispatchReactiveOk.fetch_add(1u, std::memory_order_relaxed);
@@ -2697,6 +2947,20 @@ ffxReturnCode_t ShimFfxDispatch(
     ffxReturnCode_t dispatchErr = FFX_API_RETURN_ERROR_RUNTIME_ERROR;
     const char* dispatchFailStage = "dispatch_fallback";
     ComPtr<ID3D12Resource> scratchKeepAlive;
+    const uint64_t probeStartTicks = ctx->passProbeEnabled ? QueryQpcNow() : 0ull;
+    uint32_t probeEffColorState = colorFfxState;
+    uint32_t probeEffDepthState = depthFfxState;
+    uint32_t probeEffMvState = mvFfxState;
+    uint32_t probeEffOutState = outputFfxState;
+    bool probeResetUsed = src->reset;
+    float probePreExp = src->preExposure;
+    float probeDtMs = src->frameTimeDelta;
+    float probeNear = src->cameraNear;
+    float probeFar = src->cameraFar;
+    float probeJitterX = src->jitterOffset.x;
+    float probeJitterY = src->jitterOffset.y;
+    float probeMvScaleX = src->motionVectorScale.x;
+    float probeMvScaleY = src->motionVectorScale.y;
     {
         std::lock_guard<std::mutex> ctxLock(ctx->mutex);
 
@@ -2778,31 +3042,51 @@ ffxReturnCode_t ShimFfxDispatch(
                 nativeDepth != nullptr && nativeMv != nullptr &&
                 colorDesc.SampleDesc.Count <= 1u && depthDesc.SampleDesc.Count <= 1u) {
 
+                ScopedFfxResourceStates stateGuard;
+                const uint32_t effColorState = stateGuard.PrepareInput(nativeColor.Get(), colorFfxState);
+                const uint32_t effDepthState = stateGuard.PrepareInput(nativeDepth.Get(), depthFfxState);
+                const uint32_t effMvState = stateGuard.PrepareInput(nativeMv.Get(), mvFfxState);
+                const uint32_t effExposureState = nativeExposure
+                    ? stateGuard.PrepareInput(nativeExposure.Get(), exposureFfxState)
+                    : exposureFfxState;
+                const uint32_t effReactiveState = nativeReactive
+                    ? stateGuard.PrepareInput(nativeReactive.Get(), reactiveFfxState)
+                    : reactiveFfxState;
+                const uint32_t effTcState = nativeTc
+                    ? stateGuard.PrepareInput(nativeTc.Get(), tcFfxState)
+                    : tcFfxState;
+                const uint32_t effOutState = stateGuard.PrepareUavOutput(
+                    uavTarget, uavTargetFfxState, !usingScratchOutput);
+                probeEffColorState = effColorState;
+                probeEffDepthState = effDepthState;
+                probeEffMvState = effMvState;
+                probeEffOutState = effOutState;
+
                 ffxDispatchDescUpscale pcDispatch{};
                 pcDispatch.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
                 pcDispatch.header.pNext = nullptr;
                 pcDispatch.commandList = nativeCmdList.Get();
 
                 pcDispatch.color = BuildRefreshedFfxResourceFromDesc(
-                    nativeColor.Get(), colorDesc, colorFfxState, false, false, src->color.description.format);
+                    nativeColor.Get(), colorDesc, effColorState, false, false, src->color.description.format);
                 pcDispatch.depth = BuildRefreshedFfxResourceFromDesc(
-                    nativeDepth.Get(), depthDesc, depthFfxState, true, false, src->depth.description.format);
+                    nativeDepth.Get(), depthDesc, effDepthState, true, false, src->depth.description.format);
                 pcDispatch.motionVectors = BuildRefreshedFfxResourceFromDesc(
-                    nativeMv.Get(), mvDesc, mvFfxState, false, false, src->motionVectors.description.format);
+                    nativeMv.Get(), mvDesc, effMvState, false, false, src->motionVectors.description.format);
                 if (nativeExposure) {
                     pcDispatch.exposure = BuildRefreshedFfxResource(
-                        nativeExposure.Get(), exposureFfxState, false, false, src->exposure.description.format);
+                        nativeExposure.Get(), effExposureState, false, false, src->exposure.description.format);
                 }
                 if (nativeReactive) {
                     pcDispatch.reactive = BuildRefreshedFfxResource(
-                        nativeReactive.Get(), reactiveFfxState, false, false, src->reactive.description.format);
+                        nativeReactive.Get(), effReactiveState, false, false, src->reactive.description.format);
                 }
                 if (nativeTc) {
                     pcDispatch.transparencyAndComposition = BuildRefreshedFfxResource(
-                        nativeTc.Get(), tcFfxState, false, false, src->transparencyAndComposition.description.format);
+                        nativeTc.Get(), effTcState, false, false, src->transparencyAndComposition.description.format);
                 }
                 pcDispatch.output = BuildRefreshedFfxResourceFromDesc(
-                    uavTarget, *uavTargetDesc, uavTargetFfxState, false, true, src->output.description.format);
+                    uavTarget, *uavTargetDesc, effOutState, false, true, src->output.description.format);
 
                 pcDispatch.jitterOffset.x = std::isfinite(src->jitterOffset.x) ? src->jitterOffset.x : 0.0f;
                 pcDispatch.jitterOffset.y = std::isfinite(src->jitterOffset.y) ? src->jitterOffset.y : 0.0f;
@@ -2893,6 +3177,17 @@ ffxReturnCode_t ShimFfxDispatch(
                 g_telemetry.lastSharpnessBits.store(
                     std::bit_cast<uint32_t>(pcDispatch.sharpness), std::memory_order_relaxed);
 
+                probeResetUsed = pcDispatch.reset;
+                probePreExp = pcDispatch.preExposure;
+                probeDtMs = pcDispatch.frameTimeDelta;
+                probeNear = pcDispatch.cameraNear;
+                probeFar = pcDispatch.cameraFar;
+                probeJitterX = pcDispatch.jitterOffset.x;
+                probeJitterY = pcDispatch.jitterOffset.y;
+                probeMvScaleX = pcDispatch.motionVectorScale.x;
+                probeMvScaleY = pcDispatch.motionVectorScale.y;
+
+                stateGuard.Enter(nativeCmdList.Get());
                 const ffxReturnCode_t rc = ctx->runtime->ffx.Dispatch(&ctx->pcContext, &pcDispatch.header);
                 if (rc == FFX_API_RETURN_OK) {
                     ctx->hasDispatchedPcSdk = true;
@@ -2902,16 +3197,15 @@ ffxReturnCode_t ShimFfxDispatch(
                     ctx->lastDispatchedUpscaleH = pcDispatch.upscaleSize.height;
                     // When using scratch output, finishScratchCopyIfNeeded immediately emits a
                     // UAV -> COPY_SOURCE transition barrier which already synchronizes UAV writes.
-                    if (!usingScratchOutput && uavTargetFfxState == FFX_API_RESOURCE_STATE_UNORDERED_ACCESS) {
-                        D3D12_RESOURCE_BARRIER uavDone{};
-                        uavDone.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-                        uavDone.UAV.pResource = uavTarget;
-                        nativeCmdList->ResourceBarrier(1u, &uavDone);
-                    }
+                    // When direct UAV output rested in a non-UAV state, stateGuard.Exit() emits
+                    // UAV -> resting which also flushes UAV writes cleanly.
+                    stateGuard.EmitTrailingUavIfNeeded(nativeCmdList.Get());
+                    stateGuard.Exit();
                     finishScratchCopyIfNeeded();
                     dispatchSucceeded = true;
                     usedPcSdk = true;
                 } else {
+                    stateGuard.Exit();
                     dispatchErr = rc;
                     dispatchFailStage = "dispatch_pc_sdk";
                     RecordTelemetryError(rc, "dispatch_pc_sdk");
@@ -3004,6 +3298,60 @@ ffxReturnCode_t ShimFfxDispatch(
                 dispatchSucceeded = true;
             }
         }
+    }
+
+    if (ctx->passProbeEnabled) {
+        const uint64_t seq = ctx->passProbeSeq.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        const uint64_t endTicks = QueryQpcNow();
+        const double recUs = (endTicks >= probeStartTicks) ? QpcDeltaToUs(endTicks - probeStartTicks) : 0.0;
+        const char* modeLabel = dispatchSucceeded
+            ? (usedPcSdk ? "pc_sdk" : (bypassUsed ? "bypass" : "fallback"))
+            : "fail";
+        const D3D12_RESOURCE_DESC expDesc = nativeExposure ? nativeExposure->GetDesc() : D3D12_RESOURCE_DESC{};
+        const D3D12_RESOURCE_DESC reactDesc = nativeReactive ? nativeReactive->GetDesc() : D3D12_RESOURCE_DESC{};
+        char line[1024]{};
+        std::snprintf(
+            line, sizeof(line),
+            "seq=%llu kind=upscale mode=%s rc=%u render=%ux%u display=%ux%u "
+            "cflags=0x%X dflags=0x%X reset=%u pre_exp=%.4f dt_ms=%.2f near=%.3f far=%.3f "
+            "jitter=%.4f,%.4f mv_scale=%.2fx%.2f force_common=%u scratch=%u "
+            "fmts=%u/%u/%u/%u/%u/%u src_states=0x%X/0x%X/0x%X/0x%X eff_states=0x%X/0x%X/0x%X/0x%X "
+            "has_exp=%u has_react=%u has_tc=%u ptrs=%p/%p/%p/%p/%p rec_us=%.1f\n",
+            static_cast<unsigned long long>(seq),
+            modeLabel,
+            static_cast<unsigned>(dispatchSucceeded ? FFX_API_RETURN_OK : dispatchErr),
+            renderW, renderH, upscaleW, upscaleH,
+            ctx->createFlags,
+            src->flags & kFfxApiUpscaleDispatchFlagsPcMask,
+            probeResetUsed ? 1u : 0u,
+            static_cast<double>(probePreExp),
+            static_cast<double>(probeDtMs),
+            static_cast<double>(probeNear),
+            static_cast<double>(probeFar),
+            static_cast<double>(probeJitterX),
+            static_cast<double>(probeJitterY),
+            static_cast<double>(probeMvScaleX),
+            static_cast<double>(probeMvScaleY),
+            forceCommon ? 1u : 0u,
+            usingScratchOutput ? 1u : 0u,
+            static_cast<unsigned>(colorDesc.Format),
+            static_cast<unsigned>(depthDesc.Format),
+            static_cast<unsigned>(mvDesc.Format),
+            static_cast<unsigned>(expDesc.Format),
+            static_cast<unsigned>(reactDesc.Format),
+            static_cast<unsigned>(outputDesc.Format),
+            colorFfxState, depthFfxState, mvFfxState, outputFfxState,
+            probeEffColorState, probeEffDepthState, probeEffMvState, probeEffOutState,
+            nativeExposure ? 1u : 0u,
+            nativeReactive ? 1u : 0u,
+            nativeTc ? 1u : 0u,
+            static_cast<const void*>(nativeColor.Get()),
+            static_cast<const void*>(nativeDepth.Get()),
+            static_cast<const void*>(nativeMv.Get()),
+            static_cast<const void*>(nativeExposure.Get()),
+            static_cast<const void*>(nativeOutput.Get()),
+            recUs);
+        AppendPassProbeLogLine(ctx->passProbeLogPath, line);
     }
 
     if (dispatchSucceeded) {

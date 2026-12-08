@@ -5,6 +5,7 @@
 #include "../core/uma/uma_buffer_refresh.h"
 #include "../memory/scarlett_resource_pool_core.h"
 #include "../memory/scarlett_sparse_buffer_pool.h"
+#include "../memory/scarlett_writable_buffer_use.h"
 #include "../scarlett_vram_budget.h"
 #include "../translated/translated_runtime_helpers.h"
 #include "../uma_upload/uma_upload_memory.h"
@@ -53,12 +54,13 @@ constexpr uint32_t kMaxSanitizeDispatchElements = 65535u * 64u;
 
 // Lease pool parameters (fence-retired via IsComExclusivelyOwned).
 constexpr uint64_t kMinLeaseBytes = 64ull * 1024ull;
-constexpr uint64_t kMaxLeaseSpareBytes = 24ull * 1024ull * 1024ull;
+constexpr uint64_t kMaxLeaseSpareBytes = 12ull * 1024ull * 1024ull;
 constexpr uint64_t kMaxUploadLeaseSpareBytes = 4ull * 1024ull * 1024ull;
 constexpr uint64_t kMaxTlasLeaseSpareBytes = 12ull * 1024ull * 1024ull;
 constexpr uint64_t kRetireHoldFrames = 4ull;
 constexpr uint64_t kIdleLeaseTrimFrames = 4ull;
-constexpr uint64_t kTlasStaleEvictFrames = 16ull;
+constexpr uint64_t kTlasStaleEvictFrames = 64ull;
+constexpr ULONGLONG kMinHwRtFrameAdvanceMs = 8ull;
 
 constexpr uint64_t AlignUp64K(uint64_t bytes) noexcept
 {
@@ -1130,10 +1132,11 @@ private:
 
 struct HostAsEntry {
     uint64_t consoleVa = 0ull;
+    uint64_t aliasConsoleVa = 0ull;
     uint64_t sizeBytes = 0ull;
     D3D12_GPU_VIRTUAL_ADDRESS gpuVa = 0ull;
     ComPtr<ID3D12Resource> resource;
-    // P1-M4: 256-byte packed 4 MiB AsSlab lease (null for TLASes).
+    // P1-M4 / P08: 256-byte packed AsSlab lease (null for TLASes).
     std::shared_ptr<pc_compat::memory::AsSlabPool::Lease> asLease;
     bool isTlas = false;
     bool allowUpdate = false;
@@ -1173,6 +1176,7 @@ struct DeferredBlasEntry {
     OwnedBuildRequest req;
     bool isRefit = false;
     uint64_t inputBytes = 0ull;
+    uint64_t aliasConsoleVa = 0ull;
 };
 
 // ---------------------------------------------------------------------------
@@ -1298,11 +1302,19 @@ public:
         snap.tlasRemapTableDrops = tlasRemapTableDropCount_.load(std::memory_order_relaxed);
         snap.deferredBlasPending = deferredBlasPendingCount_.load(std::memory_order_relaxed);
         snap.slabResolved = slabResolvedCount_.load(std::memory_order_relaxed);
+        const auto slabStats = asSlabPool_.SnapshotStats();
+        snap.asSlabBackingBytes = slabStats.slabBackingBytes;
+        snap.asSlabLiveBytes = slabStats.packedUsedBytes;
+        snap.asSlabCount = slabStats.liveSlabs;
+        snap.asStandaloneBytes = slabStats.standaloneBytes;
+        snap.asStandaloneCount = slabStats.standaloneCount;
+        snap.unmapAliasEvicts = unmapAliasEvictCount_.load(std::memory_order_relaxed);
+        snap.tlasRemapCacheHits = tlasRemapCacheHitCount_.load(std::memory_order_relaxed);
+        snap.tlasRemapCacheRebuilds = tlasRemapCacheRebuildCount_.load(std::memory_order_relaxed);
         if (HwRtMemoryTelemetryEnabled()) {
             auto& memory = snap.memory;
             memory.enabled = true;
             memory.trackingFailures = g_hwrtMemoryTrackingFailures.load(std::memory_order_relaxed);
-            const auto slabStats = asSlabPool_.SnapshotStats();
             memory.blas.liveCount = slabStats.packedLeaseCount + slabStats.standaloneCount;
             memory.blas.liveBytes = slabStats.slabBackingBytes + slabStats.standaloneBytes;
             memory.blas.allocatedBytes = memory.blas.liveBytes;
@@ -1651,6 +1663,7 @@ public:
 
         auto dstEntry = std::make_shared<HostAsEntry>();
         dstEntry->consoleVa = destVa;
+        dstEntry->aliasConsoleVa = TryAliasConsoleVa(destVa);
         dstEntry->sizeBytes = dstLease ? dstLease->SizeBytes() : srcEntry->sizeBytes;
         dstEntry->gpuVa = dstGpuVa;
         dstEntry->resource = std::move(dstRes);
@@ -1739,15 +1752,25 @@ public:
             : (currentFrame_.load(std::memory_order_relaxed) + 1ull);
         currentFrame_.store(curFrame, std::memory_order_release);
 
-        // Advance TLAS staleness clock ONLY when HWRT actually built or resolved a TLAS
-        // so UI/loading/fade PresentX gaps never wipe live scene TLASes.
-        const uint64_t activitySum =
-            tlasBuildCount_.load(std::memory_order_relaxed) +
-            tlasResolveHits_.load(std::memory_order_relaxed);
-        const uint64_t prevActivity = lastObservedHwRtActivity_.exchange(activitySum, std::memory_order_relaxed);
+        // Advance TLAS staleness clock ONLY when HWRT actually built a new TLAS
+        // AND at least kMinHwRtFrameAdvanceMs elapsed since the prior advance so
+        // interleaved 1 ms UI PresentX bursts (and shader ResolveTlas hits) never
+        // multi-increment hwrtActiveFrame_ and evict live scene TLASes.
+        const uint64_t tlasBuildsNow = tlasBuildCount_.load(std::memory_order_relaxed);
+        uint64_t prevTlasBuilds = lastObservedTlasBuilds_.load(std::memory_order_relaxed);
+        bool advancedActiveHwRtFrame = false;
         uint64_t curActiveHwRtFrame = hwrtActiveFrame_.load(std::memory_order_relaxed);
-        if (activitySum > prevActivity) {
-            curActiveHwRtFrame = hwrtActiveFrame_.fetch_add(1ull, std::memory_order_acq_rel) + 1ull;
+        if (tlasBuildsNow > prevTlasBuilds) {
+            const ULONGLONG nowMs = ::GetTickCount64();
+            const ULONGLONG prevAdvanceMs = lastHwRtFrameAdvanceMs_.load(std::memory_order_relaxed);
+            if (prevAdvanceMs == 0ull || (nowMs >= prevAdvanceMs && (nowMs - prevAdvanceMs) >= kMinHwRtFrameAdvanceMs)) {
+                if (lastObservedTlasBuilds_.compare_exchange_strong(
+                        prevTlasBuilds, tlasBuildsNow, std::memory_order_acq_rel)) {
+                    lastHwRtFrameAdvanceMs_.store(nowMs, std::memory_order_relaxed);
+                    curActiveHwRtFrame = hwrtActiveFrame_.fetch_add(1ull, std::memory_order_acq_rel) + 1ull;
+                    advancedActiveHwRtFrame = true;
+                }
+            }
         }
 
         {
@@ -1771,7 +1794,7 @@ public:
             }
             // Proactively retire stale TLAS entries on active HWRT frames only so old TLASes
             // and their pinnedBlasLeases cannot accumulate or pin replaced BLASes indefinitely.
-            if (activitySum > prevActivity) {
+            if (advancedActiveHwRtFrame) {
                 for (auto it = asMap_.begin(); it != asMap_.end();) {
                     const auto& entry = it->second;
                     if (entry && entry->isTlas) {
@@ -1813,6 +1836,31 @@ public:
                 }
             }
             toRelease.clear();
+            // Drop stale remap cache snapshot promptly so retired BLAS leases can release
+            // their AsSlab slices without waiting for the next TLAS build.
+            if (cachedRemapBlasVersion_.load(std::memory_order_relaxed) !=
+                blasMapVersion_.load(std::memory_order_acquire)) {
+                ComPtr<ID3D12Resource> staleTable;
+                uint64_t staleBucket = 0ull;
+                std::vector<std::shared_ptr<pc_compat::memory::AsSlabPool::Lease>> stalePins;
+                {
+                    std::lock_guard<std::mutex> cacheLock(remapCacheMutex_);
+                    if (cachedRemapBlasVersion_.load(std::memory_order_relaxed) !=
+                        blasMapVersion_.load(std::memory_order_acquire)) {
+                        staleTable = std::move(cachedRemapTableBuf_);
+                        staleBucket = cachedRemapTableBucketBytes_;
+                        cachedRemapTableBucketBytes_ = 0ull;
+                        cachedRemapTableMask_ = 0u;
+                        cachedRemapBlasVersion_.store(0ull, std::memory_order_release);
+                        stalePins = std::move(cachedRemapPinnedBlases_);
+                        cachedRemapUniqueSlabs_.clear();
+                    }
+                }
+                stalePins.clear();
+                if (staleTable) {
+                    uploadLeasePool_.TrackInFlight(std::move(staleTable), staleBucket);
+                }
+            }
             // P1-M4: Trim excess empty AsSlabs (keep 1 spare) and empty CardBufferHeapPool heaps
             // (keep 1 spare). RayTracing is ResourceBudgetClass::Required - ZERO forced live BLAS eviction.
             asSlabPool_.TrimEmptySlabs(pc_compat::memory::AsSlabPool::kMaxSpareEmptySlabs);
@@ -1830,11 +1878,25 @@ public:
     {
         if (consoleVa == 0ull || byteSize == 0ull) return;
         const uint64_t endVa = (consoleVa <= UINT64_MAX - byteSize) ? (consoleVa + byteSize) : UINT64_MAX;
+        const auto inRange = [consoleVa, endVa](uint64_t va) noexcept -> bool {
+            return va >= consoleVa && va < endVa;
+        };
         const uint64_t curFrame = currentFrame_.load(std::memory_order_relaxed);
+        bool erasedBlas = false;
+        uint64_t aliasEvicts = 0ull;
         {
             std::unique_lock<std::shared_mutex> lock(asMutex_);
             for (auto it = asMap_.begin(); it != asMap_.end();) {
-                if (it->first >= consoleVa && it->first < endVa) {
+                const bool directHit = inRange(it->first);
+                const bool cachedAliasHit = !directHit && it->second && inRange(it->second->aliasConsoleVa);
+                const bool liveAliasHit = !directHit && !cachedAliasHit && inRange(TryAliasConsoleVa(it->first));
+                if (directHit || cachedAliasHit || liveAliasHit) {
+                    if (it->second && !it->second->isTlas) {
+                        erasedBlas = true;
+                    }
+                    if (!directHit) {
+                        ++aliasEvicts;
+                    }
                     retiredAs_.push_back(RetiredAsRecord{curFrame + kRetireHoldFrames, std::move(it->second)});
                     it = asMap_.erase(it);
                 } else {
@@ -1842,10 +1904,19 @@ public:
                 }
             }
         }
+        if (erasedBlas) {
+            blasMapVersion_.fetch_add(1ull, std::memory_order_acq_rel);
+        }
+        if (aliasEvicts != 0ull) {
+            unmapAliasEvictCount_.fetch_add(aliasEvicts, std::memory_order_relaxed);
+        }
         {
             std::lock_guard<std::mutex> lock(budgetMutex_);
             for (auto it = deferredBlasMap_.begin(); it != deferredBlasMap_.end();) {
-                if (it->first >= consoleVa && it->first < endVa) {
+                const bool directHit = inRange(it->first);
+                const bool cachedAliasHit = !directHit && inRange(it->second.aliasConsoleVa);
+                const bool liveAliasHit = !directHit && !cachedAliasHit && inRange(TryAliasConsoleVa(it->first));
+                if (directHit || cachedAliasHit || liveAliasHit) {
                     it = deferredBlasMap_.erase(it);
                 } else {
                     ++it;
@@ -1976,18 +2047,29 @@ private:
 
     void StoreAsLocked(uint64_t consoleVa, std::shared_ptr<HostAsEntry> entry) noexcept
     {
+        const bool isBlas = entry && !entry->isTlas;
+        if (entry && entry->aliasConsoleVa == 0ull) {
+            entry->aliasConsoleVa = TryAliasConsoleVa(consoleVa);
+        }
         const uint64_t curFrame = currentFrame_.load(std::memory_order_relaxed);
         auto it = asMap_.find(consoleVa);
         if (it != asMap_.end() && it->second) {
+            const bool prevWasBlas = !it->second->isTlas;
             try {
                 retiredAs_.push_back(RetiredAsRecord{curFrame + kRetireHoldFrames, std::move(it->second)});
             } catch (...) {
             }
             it->second = std::move(entry);
+            if (isBlas || prevWasBlas) {
+                blasMapVersion_.fetch_add(1ull, std::memory_order_acq_rel);
+            }
             return;
         }
         try {
             asMap_.emplace(consoleVa, std::move(entry));
+            if (isBlas) {
+                blasMapVersion_.fetch_add(1ull, std::memory_order_acq_rel);
+            }
         } catch (...) {
         }
     }
@@ -2212,6 +2294,23 @@ private:
             deferredBlasMap_.clear();
             deferredBlasPendingCount_.store(0ull, std::memory_order_relaxed);
         }
+        {
+            std::lock_guard<std::mutex> lock(remapCacheMutex_);
+            if (pool_core::IsProcessShuttingDown()) {
+                static_cast<void>(cachedRemapTableBuf_.Detach());
+                cachedRemapPinnedBlases_.clear();
+            } else {
+                cachedRemapTableBuf_.Reset();
+                cachedRemapPinnedBlases_.clear();
+            }
+            cachedRemapUniqueSlabs_.clear();
+            cachedRemapTableBucketBytes_ = 0ull;
+            cachedRemapTableMask_ = 0u;
+            cachedRemapBlasVersion_.store(0ull, std::memory_order_release);
+        }
+        blasMapVersion_.fetch_add(1ull, std::memory_order_acq_rel);
+        lastObservedTlasBuilds_.store(tlasBuildCount_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        lastHwRtFrameAdvanceMs_.store(0ull, std::memory_order_relaxed);
         ID3D12Device* const prevDev = device_.Get();
         uavLeasePool_.Clear();
         uploadLeasePool_.Clear();
@@ -2377,7 +2476,7 @@ public:
                 if (list2 && ResolveConsoleBuffer(device, scList, destVa, 8ull, resolved) &&
                     resolved.resource) {
                     D3D12_HEAP_PROPERTIES hp{};
-                    if (SUCCEEDED(resolved.resource->GetHeapProperties(&hp, nullptr)) &&
+                    if (SUCCEEDED(pc_compat::GetBufferBackingHeapProperties(*resolved.resource.Get(), &hp, nullptr)) &&
                         hp.Type != D3D12_HEAP_TYPE_UPLOAD && hp.Type != D3D12_HEAP_TYPE_GPU_UPLOAD) {
                         const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER params[2]{
                             {resolved.gpuVa + 0ull, static_cast<UINT32>(toldSize & 0xFFFFFFFFull)},
@@ -2397,7 +2496,7 @@ public:
                 ResolvedHostBuffer resolved{};
                 if (!ResolveConsoleBuffer(device, scList, destVa, 16ull, resolved) || !resolved.resource) continue;
                 D3D12_HEAP_PROPERTIES hp{};
-                if (FAILED(resolved.resource->GetHeapProperties(&hp, nullptr)) ||
+                if (FAILED(pc_compat::GetBufferBackingHeapProperties(*resolved.resource.Get(), &hp, nullptr)) ||
                     hp.Type == D3D12_HEAP_TYPE_UPLOAD || hp.Type == D3D12_HEAP_TYPE_GPU_UPLOAD) {
                     continue;
                 }
@@ -2526,12 +2625,13 @@ private:
                 }
                 if (!fits) {
                     const uint64_t key = req.destVa;
+                    const uint64_t aliasVa = TryAliasConsoleVa(key);
                     auto it = deferredBlasMap_.find(key);
                     if (it != deferredBlasMap_.end()) {
-                        it->second = DeferredBlasEntry{std::move(req), isRefit, estBytes};
+                        it->second = DeferredBlasEntry{std::move(req), isRefit, estBytes, aliasVa};
                     } else {
                         deferredBlasOrder_.push_back(key);
-                        deferredBlasMap_.emplace(key, DeferredBlasEntry{std::move(req), isRefit, estBytes});
+                        deferredBlasMap_.emplace(key, DeferredBlasEntry{std::move(req), isRefit, estBytes, aliasVa});
                     }
                     deferredBlasPendingCount_.store(
                         static_cast<uint64_t>(deferredBlasMap_.size()), std::memory_order_relaxed);
@@ -3032,6 +3132,7 @@ private:
             }
             destEntry = std::make_shared<HostAsEntry>();
             destEntry->consoleVa = req.destVa;
+            destEntry->aliasConsoleVa = TryAliasConsoleVa(req.destVa);
             destEntry->sizeBytes = destLease->SizeBytes();
             destEntry->gpuVa = destLease->GpuVa();
             destEntry->resource = destLease->ResourceComPtr();
@@ -3100,30 +3201,138 @@ private:
     {
         if (req.destVa == 0ull) return;
 
-        // Snapshot all live BLASes to construct the GPU remap hash table and pin their AsSlab leases.
-        std::vector<std::pair<uint64_t, D3D12_GPU_VIRTUAL_ADDRESS>> liveBlases;
+        // P08: Reuse the compiled GPU remap hash table & pinned BLAS lease snapshot across
+        // TLAS builds whenever no BLAS was added/replaced/evicted (avoids per-TLAS XMem alias
+        // queries, hash rebuild, and upload staging while preserving full BLAS lease pinning).
         std::vector<std::shared_ptr<pc_compat::memory::AsSlabPool::Lease>> pinnedBlasLeases;
         std::vector<ID3D12Resource*> uniqueSlabResources;
+        ComPtr<ID3D12Resource> tableBuf;
+        uint32_t tableMask = 0u;
+        const uint64_t blasVer = blasMapVersion_.load(std::memory_order_acquire);
+        bool remapCacheHit = false;
         {
-            std::shared_lock<std::shared_mutex> lock(asMutex_);
-            liveBlases.reserve(asMap_.size());
-            pinnedBlasLeases.reserve(asMap_.size());
-            for (const auto& [va, entry] : asMap_) {
-                if (entry && !entry->isTlas && entry->resource && entry->gpuVa != 0ull) {
-                    liveBlases.emplace_back(va, entry->gpuVa);
-                    if (entry->asLease) {
-                        pinnedBlasLeases.push_back(entry->asLease);
-                    }
-                    ID3D12Resource* const rawRes = entry->resource.Get();
-                    if (std::find(uniqueSlabResources.begin(), uniqueSlabResources.end(), rawRes) ==
-                        uniqueSlabResources.end()) {
-                        uniqueSlabResources.push_back(rawRes);
+            std::lock_guard<std::mutex> cacheLock(remapCacheMutex_);
+            if (cachedRemapBlasVersion_.load(std::memory_order_acquire) == blasVer && cachedRemapTableBuf_) {
+                tableBuf = cachedRemapTableBuf_;
+                tableMask = cachedRemapTableMask_;
+                pinnedBlasLeases = cachedRemapPinnedBlases_;
+                uniqueSlabResources = cachedRemapUniqueSlabs_;
+                remapCacheHit = true;
+            }
+        }
+
+        if (!remapCacheHit) {
+            std::vector<std::pair<uint64_t, D3D12_GPU_VIRTUAL_ADDRESS>> liveBlases;
+            std::vector<std::pair<uint64_t, D3D12_GPU_VIRTUAL_ADDRESS>> aliasBlases;
+            {
+                std::shared_lock<std::shared_mutex> lock(asMutex_);
+                liveBlases.reserve(asMap_.size());
+                aliasBlases.reserve(asMap_.size());
+                pinnedBlasLeases.reserve(asMap_.size());
+                for (const auto& [va, entry] : asMap_) {
+                    if (entry && !entry->isTlas && entry->resource && entry->gpuVa != 0ull) {
+                        liveBlases.emplace_back(va, entry->gpuVa);
+                        if (entry->aliasConsoleVa != 0ull) {
+                            aliasBlases.emplace_back(entry->aliasConsoleVa, entry->gpuVa);
+                        }
+                        if (entry->asLease) {
+                            pinnedBlasLeases.push_back(entry->asLease);
+                        }
+                        ID3D12Resource* const rawRes = entry->resource.Get();
+                        if (std::find(uniqueSlabResources.begin(), uniqueSlabResources.end(), rawRes) ==
+                            uniqueSlabResources.end()) {
+                            uniqueSlabResources.push_back(rawRes);
+                        }
                     }
                 }
             }
+
+            const size_t totalKeys = liveBlases.size() + aliasBlases.size();
+            uint32_t tableCap = 64u;
+            const size_t minSlots = (std::max)(static_cast<size_t>(64u), totalKeys * 4u + 32u);
+            while (static_cast<size_t>(tableCap) < minSlots && tableCap < (1u << 21u)) {
+                tableCap <<= 1u;
+            }
+            tableMask = tableCap - 1u;
+            std::vector<uint64_t> tableData(static_cast<size_t>(tableCap) * 2u, 0ull);
+            uint64_t tableDrops = 0ull;
+            auto insertKey = [&](uint64_t cVa, D3D12_GPU_VIRTUAL_ADDRESS hVa, bool allowOverwrite) noexcept {
+                const uint32_t slot = HashConsoleVaCpu(cVa) & tableMask;
+                for (uint32_t step = 0u; step < 128u; ++step) {
+                    const uint32_t at = (slot + step) & tableMask;
+                    const uint64_t existingKey = tableData[static_cast<size_t>(at) * 2u];
+                    if (existingKey == 0ull || (allowOverwrite && existingKey == cVa)) {
+                        tableData[static_cast<size_t>(at) * 2u + 0u] = cVa;
+                        tableData[static_cast<size_t>(at) * 2u + 1u] = hVa;
+                        return true;
+                    }
+                    if (existingKey == cVa) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            for (const auto& [cVa, hVa] : liveBlases) {
+                if (!insertKey(cVa, hVa, /*allowOverwrite=*/true)) {
+                    ++tableDrops;
+                }
+            }
+            for (const auto& [aliasVa, hVa] : aliasBlases) {
+                if (!insertKey(aliasVa, hVa, /*allowOverwrite=*/false)) {
+                    ++tableDrops;
+                }
+            }
+            if (tableDrops != 0ull) {
+                tlasRemapTableDropCount_.fetch_add(tableDrops, std::memory_order_relaxed);
+            }
+
+            const size_t tableBytes = tableData.size() * sizeof(uint64_t);
+            uint64_t newBucket = 0ull;
+            ComPtr<ID3D12Resource> newTableBuf = uploadLeasePool_.Acquire(
+                device, static_cast<uint64_t>(tableBytes), newBucket);
+            if (newTableBuf) {
+                D3D12_RANGE noRead{0u, 0u};
+                void* mapped = nullptr;
+                if (SUCCEEDED(newTableBuf->Map(0u, &noRead, &mapped)) && mapped) {
+                    std::memcpy(mapped, tableData.data(), tableBytes);
+                    newTableBuf->Unmap(0u, nullptr);
+                    tableBuf = newTableBuf;
+                    ComPtr<ID3D12Resource> oldCachedBuf;
+                    uint64_t oldCachedBucket = 0ull;
+                    {
+                        std::lock_guard<std::mutex> cacheLock(remapCacheMutex_);
+                        if (blasMapVersion_.load(std::memory_order_acquire) == blasVer) {
+                            oldCachedBuf = std::move(cachedRemapTableBuf_);
+                            oldCachedBucket = cachedRemapTableBucketBytes_;
+                            cachedRemapTableBuf_ = newTableBuf;
+                            cachedRemapTableBucketBytes_ = newBucket;
+                            cachedRemapTableMask_ = tableMask;
+                            cachedRemapBlasVersion_.store(blasVer, std::memory_order_release);
+                            cachedRemapPinnedBlases_ = pinnedBlasLeases;
+                            cachedRemapUniqueSlabs_ = uniqueSlabResources;
+                        } else {
+                            // BLAS map changed concurrently during rebuild; use once and retire immediately.
+                            oldCachedBuf = std::move(newTableBuf);
+                            oldCachedBucket = newBucket;
+                        }
+                    }
+                    if (oldCachedBuf) {
+                        uploadLeasePool_.TrackInFlight(std::move(oldCachedBuf), oldCachedBucket);
+                    }
+                    tlasRemapCacheRebuildCount_.fetch_add(1ull, std::memory_order_relaxed);
+                } else {
+                    uploadLeasePool_.TrackInFlight(std::move(newTableBuf), newBucket);
+                }
+            }
+        } else {
+            tlasRemapCacheHitCount_.fetch_add(1ull, std::memory_order_relaxed);
         }
+
         for (ID3D12Resource* slabRes : uniqueSlabResources) {
             RetainOnCmdList(scList, slabRes);
+        }
+        if (tableBuf) {
+            RetainOnCmdList(scList, tableBuf.Get());
         }
 
         const uint32_t numInstances = req.numDescs;
@@ -3131,7 +3340,7 @@ private:
         D3D12_GPU_VIRTUAL_ADDRESS remappedInstGpuVa = 0ull;
         ComPtr<ID3D12Resource> remappedInstBuf;
 
-        if (numInstances > 0u && req.instanceDescsVa >= 0x10000ull && remapPso_ && remapRoot_) {
+        if (numInstances > 0u && req.instanceDescsVa >= 0x10000ull && remapPso_ && remapRoot_ && tableBuf) {
             const uint64_t instBytes = static_cast<uint64_t>(numInstances) * 64ull;
             D3D12_GPU_VIRTUAL_ADDRESS srcInstVa = 0ull;
             ResolvedHostBuffer resolvedInst{};
@@ -3147,58 +3356,8 @@ private:
             }
 
             if (srcInstVa != 0ull) {
-                // Include dual-mapped Scarlett UMA alias keys after primary keys so instance
-                // descriptors referencing Pool A or Pool B VAs resolve to the same host BLAS.
-                std::vector<std::pair<uint64_t, D3D12_GPU_VIRTUAL_ADDRESS>> aliasBlases;
-                aliasBlases.reserve(liveBlases.size());
-                for (const auto& [cVa, hVa] : liveBlases) {
-                    if (const uint64_t aliasVa = TryAliasConsoleVa(cVa); aliasVa != 0ull) {
-                        aliasBlases.emplace_back(aliasVa, hVa);
-                    }
-                }
-                const size_t totalKeys = liveBlases.size() + aliasBlases.size();
-                // Build power-of-2 linear-probing remap table (load factor <= 0.25, 128-step probe).
-                uint32_t tableCap = 64u;
-                const size_t minSlots = (std::max)(static_cast<size_t>(64u), totalKeys * 4u + 32u);
-                while (static_cast<size_t>(tableCap) < minSlots && tableCap < (1u << 21u)) {
-                    tableCap <<= 1u;
-                }
-                const uint32_t tableMask = tableCap - 1u;
-                std::vector<uint64_t> tableData(static_cast<size_t>(tableCap) * 2u, 0ull);
-                uint64_t tableDrops = 0ull;
-                auto insertKey = [&](uint64_t cVa, D3D12_GPU_VIRTUAL_ADDRESS hVa, bool allowOverwrite) noexcept {
-                    const uint32_t slot = HashConsoleVaCpu(cVa) & tableMask;
-                    for (uint32_t step = 0u; step < 128u; ++step) {
-                        const uint32_t at = (slot + step) & tableMask;
-                        const uint64_t existingKey = tableData[static_cast<size_t>(at) * 2u];
-                        if (existingKey == 0ull || (allowOverwrite && existingKey == cVa)) {
-                            tableData[static_cast<size_t>(at) * 2u + 0u] = cVa;
-                            tableData[static_cast<size_t>(at) * 2u + 1u] = hVa;
-                            return true;
-                        }
-                        if (existingKey == cVa) {
-                            return true;
-                        }
-                    }
-                    return false;
-                };
-                for (const auto& [cVa, hVa] : liveBlases) {
-                    if (!insertKey(cVa, hVa, /*allowOverwrite=*/true)) {
-                        ++tableDrops;
-                    }
-                }
-                for (const auto& [aliasVa, hVa] : aliasBlases) {
-                    if (!insertKey(aliasVa, hVa, /*allowOverwrite=*/false)) {
-                        ++tableDrops;
-                    }
-                }
-                if (tableDrops != 0ull) {
-                    tlasRemapTableDropCount_.fetch_add(tableDrops, std::memory_order_relaxed);
-                }
-                ComPtr<ID3D12Resource> tableBuf = UploadCpuStage(
-                    device, scList, tableData.data(), tableData.size() * sizeof(uint64_t));
                 remappedInstBuf = LeaseUavBuffer(device, scList, instBytes, leasedUavBuffers);
-                if (tableBuf && remappedInstBuf) {
+                if (remappedInstBuf) {
                     const D3D12_RESOURCE_BARRIER preBars[2]{
                         translated_detail::MakeUavBarrier(nullptr),
                         translated_detail::MakeTransitionBarrier(
@@ -3284,6 +3443,7 @@ private:
 
         auto entry = std::make_shared<HostAsEntry>();
         entry->consoleVa = req.destVa;
+        entry->aliasConsoleVa = TryAliasConsoleVa(req.destVa);
         entry->sizeBytes = tlasBucketBytes;
         entry->gpuVa = tlasGpuVa;
         entry->resource = std::move(tlasRes);
@@ -3346,6 +3506,15 @@ private:
     mutable std::shared_mutex asMutex_;
     std::unordered_map<uint64_t, std::shared_ptr<HostAsEntry>> asMap_;
     std::deque<RetiredAsRecord> retiredAs_;
+    std::atomic<uint64_t> blasMapVersion_{1ull};
+
+    std::mutex remapCacheMutex_;
+    ComPtr<ID3D12Resource> cachedRemapTableBuf_;
+    uint64_t cachedRemapTableBucketBytes_ = 0ull;
+    uint32_t cachedRemapTableMask_ = 0u;
+    std::atomic<uint64_t> cachedRemapBlasVersion_{0ull};
+    std::vector<std::shared_ptr<pc_compat::memory::AsSlabPool::Lease>> cachedRemapPinnedBlases_;
+    std::vector<ID3D12Resource*> cachedRemapUniqueSlabs_;
 
     std::mutex budgetMutex_;
     uint64_t budgetFrame_ = 0ull;
@@ -3360,7 +3529,8 @@ private:
     std::atomic<uint64_t> initFailCount_{0ull};
     std::atomic<uint64_t> currentFrame_{1ull};
     std::atomic<uint64_t> hwrtActiveFrame_{1ull};
-    std::atomic<uint64_t> lastObservedHwRtActivity_{0ull};
+    std::atomic<uint64_t> lastObservedTlasBuilds_{0ull};
+    std::atomic<ULONGLONG> lastHwRtFrameAdvanceMs_{0ull};
     std::atomic<uint64_t> blasBuildCount_{0ull};
     std::atomic<uint64_t> blasRefitCount_{0ull};
     std::atomic<uint64_t> tlasBuildCount_{0ull};
@@ -3376,6 +3546,9 @@ private:
     std::atomic<uint64_t> tlasRemapTableDropCount_{0ull};
     std::atomic<uint64_t> deferredBlasPendingCount_{0ull};
     std::atomic<uint64_t> slabResolvedCount_{0ull};
+    std::atomic<uint64_t> unmapAliasEvictCount_{0ull};
+    std::atomic<uint64_t> tlasRemapCacheHitCount_{0ull};
+    std::atomic<uint64_t> tlasRemapCacheRebuildCount_{0ull};
 };
 
 // ---------------------------------------------------------------------------

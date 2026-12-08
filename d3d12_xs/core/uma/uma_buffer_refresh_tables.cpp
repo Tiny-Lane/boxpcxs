@@ -296,17 +296,415 @@ UmaBufferRefreshResult RefreshRegisteredUmaBufferAtVa(
         spanMeta.nativeBaseOffset, spanMeta.isProjectedBuffer);
 }
 
+bool TryRefreshTableUmaBuffersFromSummary(
+    const UmaBufferRefreshContext& ctx,
+    const pc_compat::ScarlettDescriptorBridge* descriptors,
+    const TableResourceAccessSummary* summary,
+    UINT refreshCount,
+    UINT* outSyncedCount) noexcept
+{
+    if (outSyncedCount) {
+        *outSyncedCount = 0u;
+    }
+    if (!UmaBufferRefreshEnabled() || ctx.isInPlace || refreshCount == 0u) {
+        return true;
+    }
+    if (!summary || !descriptors || !ctx.resourceRegistry || ctx.forceRescan ||
+        summary->summaryId == 0ull || summary->hasDynamicOrUnresolvedSlot) {
+        if (summary != nullptr) {
+            g_stats.summaryFallbacks.fetch_add(1ull, std::memory_order_relaxed);
+        }
+        return false;
+    }
+    const UINT requiredSpan = UmaTableScanLimit(refreshCount);
+    if (summary->coveredSlotCount < requiredSpan) {
+        g_stats.summaryFallbacks.fetch_add(1ull, std::memory_order_relaxed);
+        return false;
+    }
+    const UINT64 curRegEpoch = ctx.resourceRegistry->BufferMutationEpoch();
+    if ((curRegEpoch & 1ull) != 0ull) {
+        g_stats.summaryFallbacks.fetch_add(1ull, std::memory_order_relaxed);
+        return false;
+    }
+    if (summary->registryBufferMutationEpoch != 0ull &&
+        summary->registryBufferMutationEpoch != curRegEpoch) {
+        g_stats.summaryFallbacks.fetch_add(1ull, std::memory_order_relaxed);
+        return false;
+    }
+    using Bridge = pc_compat::ScarlettDescriptorBridge;
+    const auto matchesMirror = [&](const Bridge::MirrorMetadataVersion& v) noexcept -> bool {
+        if (v.topology != summary->mirrorTopologyVersion ||
+            v.records != summary->mirrorRecordsVersion) {
+            return false;
+        }
+        if (summary->vaInvalidationEpoch != 0ull && v.topology != summary->vaInvalidationEpoch) {
+            return false;
+        }
+        if (summary->recordEvictEpoch != 0ull && v.records != summary->recordEvictEpoch) {
+            return false;
+        }
+        if (summary->hasPendingRaw && v.history != summary->mirrorHistoryVersion) {
+            return false;
+        }
+        return true;
+    };
+    const auto curMirrorVer = descriptors->ReadMirrorMetadataVersion();
+    if (!matchesMirror(curMirrorVer)) {
+        g_stats.summaryFallbacks.fetch_add(1ull, std::memory_order_relaxed);
+        return false;
+    }
+
+    if (!summary->HasBufferReads()) {
+        if (!matchesMirror(descriptors->ReadMirrorMetadataVersion()) ||
+            ctx.resourceRegistry->BufferMutationEpoch() != curRegEpoch) {
+            g_stats.summaryFallbacks.fetch_add(1ull, std::memory_order_relaxed);
+            return false;
+        }
+        g_stats.summaryZeroReadSkips.fetch_add(1ull, std::memory_order_relaxed);
+        return true;
+    }
+
+    EnsureDirectStorageNotifyConnected();
+    ThreadLocalScratch* const tlsPtr = TryGetTlsScratch();
+    if (!tlsPtr) {
+        g_stats.summaryFallbacks.fetch_add(1ull, std::memory_order_relaxed);
+        return false;
+    }
+    auto& tls = *tlsPtr;
+
+    const UINT64 curResetEpoch = g_resetEpoch.load(std::memory_order_acquire);
+    const UINT64 curForgetEpoch = g_listForgetEpoch.load(std::memory_order_acquire);
+    const UINT64 curRegInstGen = tls.registryTracker.InstanceGenFor(ctx.resourceRegistry);
+    const bool useListDedup =
+        ctx.deferSyncToSubmit && ctx.listKey != nullptr && !ctx.requireGpuReadOnlyUpload;
+    ThreadLocalScratch::CmdListBindingCache::ListSlot* listSlot = nullptr;
+    size_t dedupSlotIdx = 0u;
+    if (useListDedup) {
+        const UINT64 bucketGeneration =
+            (ctx.listRecordingGeneration != 0ull) ? ctx.listRecordingGeneration : ctx.listGeneration;
+        listSlot = &tls.listBindingCache.AcquireListSlot(
+            ctx.device, ctx.listKey, ctx.listIdentity, bucketGeneration,
+            curResetEpoch, curForgetEpoch);
+        uint64_t dh = summary->summaryId * 0x9E3779B97F4A7C15ull;
+        dh ^= dh >> 33u;
+        dedupSlotIdx = static_cast<size_t>(dh) &
+            (ThreadLocalScratch::CmdListBindingCache::kSummaryDedupSlots - 1u);
+        const auto& sd = listSlot->summaryDedup[dedupSlotIdx];
+        if (sd.gen == listSlot->entryGen &&
+            sd.summaryId == summary->summaryId &&
+            sd.listGen == ctx.listGeneration &&
+            sd.coveredLimit >= requiredSpan &&
+            sd.registryInstanceGen == curRegInstGen &&
+            sd.registryEpoch == curRegEpoch &&
+            sd.mirrorTopologyVersion == curMirrorVer.topology &&
+            sd.mirrorRecordsVersion == curMirrorVer.records &&
+            (!sd.hasPendingRaw || sd.mirrorHistoryVersion == curMirrorVer.history)) {
+            if (matchesMirror(descriptors->ReadMirrorMetadataVersion()) &&
+                ctx.resourceRegistry->BufferMutationEpoch() == curRegEpoch &&
+                g_listForgetEpoch.load(std::memory_order_acquire) == curForgetEpoch &&
+                g_resetEpoch.load(std::memory_order_acquire) == curResetEpoch) {
+                g_stats.summaryDedupHits.fetch_add(1ull, std::memory_order_relaxed);
+                g_stats.tableMemoHits.fetch_add(1ull, std::memory_order_relaxed);
+                return true;
+            }
+            g_stats.summaryFallbacks.fetch_add(1ull, std::memory_order_relaxed);
+            return false;
+        }
+    }
+
+    // Pin weak backing lifetimes before touching any non-owning nativeBuffer pointer.
+    struct SummaryPinGuard {
+        std::vector<std::shared_ptr<const void>>& v;
+        ~SummaryPinGuard() noexcept { v.clear(); }
+    } pinGuard{tls.tablePinnedLifetimes};
+    tls.tablePinnedLifetimes.clear();
+    if (!summary->backingLifetimes.empty()) {
+        try {
+            if (tls.tablePinnedLifetimes.capacity() < summary->backingLifetimes.size()) {
+                tls.tablePinnedLifetimes.reserve(summary->backingLifetimes.size());
+            }
+            for (const auto& wk : summary->backingLifetimes) {
+                auto sp = wk.lock();
+                if (!sp) {
+                    g_stats.summaryFallbacks.fetch_add(1ull, std::memory_order_relaxed);
+                    return false;
+                }
+                tls.tablePinnedLifetimes.push_back(std::move(sp));
+            }
+        } catch (...) {
+            g_stats.summaryFallbacks.fetch_add(1ull, std::memory_order_relaxed);
+            return false;
+        }
+    }
+    if (!matchesMirror(descriptors->ReadMirrorMetadataVersion()) ||
+        ctx.resourceRegistry->BufferMutationEpoch() != curRegEpoch) {
+        g_stats.summaryFallbacks.fetch_add(1ull, std::memory_order_relaxed);
+        return false;
+    }
+
+    // Cross-list per-thread resolved plan cache keyed by monotonic summaryId + epochs.
+    struct SummaryBridgeTracker {
+        const Bridge* bridge = nullptr;
+        const ScarlettResourceAddressRegistry* registry = nullptr;
+        UINT64 topologyVersion = 0ull;
+        UINT64 recordsVersion = 0ull;
+        std::weak_ptr<const ScarlettResourceAddressRegistry> registryLifetime;
+        UINT64 bridgeGen = 0ull;
+    };
+    static thread_local SummaryBridgeTracker s_sumBridgeTracker{};
+    if (s_sumBridgeTracker.bridge != descriptors ||
+        s_sumBridgeTracker.registry != ctx.resourceRegistry ||
+        s_sumBridgeTracker.topologyVersion != curMirrorVer.topology ||
+        s_sumBridgeTracker.recordsVersion != curMirrorVer.records ||
+        s_sumBridgeTracker.registryLifetime.expired()) {
+        s_sumBridgeTracker.bridge = descriptors;
+        s_sumBridgeTracker.registry = ctx.resourceRegistry;
+        s_sumBridgeTracker.topologyVersion = curMirrorVer.topology;
+        s_sumBridgeTracker.recordsVersion = curMirrorVer.records;
+        s_sumBridgeTracker.registryLifetime = ctx.resourceRegistry->weak_from_this();
+        ++s_sumBridgeTracker.bridgeGen;
+    }
+    const UINT64 curBridgeGen = s_sumBridgeTracker.bridgeGen;
+
+    uint64_t ph = summary->summaryId ^ (static_cast<uint64_t>(requiredSpan) << 32u);
+    ph ^= ph >> 33u;
+    ph *= 0xFF51AFD7ED558CCDull;
+    ph ^= ph >> 33u;
+    const size_t planSetBase =
+        (static_cast<size_t>(ph) & (ThreadLocalScratch::kSummaryPlanCacheSets - 1u)) *
+        ThreadLocalScratch::kSummaryPlanCacheWays;
+
+    const std::vector<ThreadLocalScratch::CoalescedBufferSpan>* spansToDispatch = nullptr;
+    size_t hitWay = ThreadLocalScratch::kSummaryPlanCacheWays;
+    for (size_t w = 0u; w < ThreadLocalScratch::kSummaryPlanCacheWays; ++w) {
+        const auto& cand = tls.summaryPlanCache[planSetBase + w];
+        if (cand.valid &&
+            cand.summaryId == summary->summaryId &&
+            cand.coveredLimit == requiredSpan &&
+            cand.resetEpoch == curResetEpoch &&
+            cand.registryInstanceGen == curRegInstGen &&
+            cand.registryEpoch == curRegEpoch &&
+            cand.bridgeGeneration == curBridgeGen &&
+            (!cand.hasPendingRaw || cand.pendingHistoryEpoch == curMirrorVer.history)) {
+            hitWay = w;
+            break;
+        }
+    }
+    if (hitWay < ThreadLocalScratch::kSummaryPlanCacheWays) {
+        if (hitWay > 0u) {
+            std::swap(tls.summaryPlanCache[planSetBase], tls.summaryPlanCache[planSetBase + hitWay]);
+        }
+        spansToDispatch = &tls.summaryPlanCache[planSetBase].spans;
+    } else {
+        tls.tableSpans.clear();
+        bool needsSpanSort = false;
+        ID3D12Resource* prevRes = nullptr;
+        UINT64 prevToken = 0ull;
+        UINT64 prevBegin = 0ull;
+        try {
+            for (const auto& entry : summary->bufferEntries) {
+                if (!HasResourceAccessFlag(entry.flags, ResourceAccessFlags::ReadSrv) ||
+                    entry.relativeSlot >= requiredSpan ||
+                    !entry.nativeBuffer ||
+                    HasResourceAccessFlag(entry.flags, ResourceAccessFlags::GpuOwnedAliasPool)) {
+                    continue;
+                }
+                const bool isProjected =
+                    HasResourceAccessFlag(entry.flags, ResourceAccessFlags::ProjectedBuffer);
+                const bool isResolved =
+                    HasResourceAccessFlag(entry.flags, ResourceAccessFlags::ResolvedBacking);
+                const bool isUnbounded =
+                    HasResourceAccessFlag(entry.flags, ResourceAccessFlags::UnboundedSpan) ||
+                    entry.byteLength == 0ull;
+
+                UINT64 baseAddr = 0ull;
+                UINT64 backingBytes = 0ull;
+                UINT64 bindingToken = entry.bindingToken;
+                UINT64 nativeBaseOffset = entry.nativeBaseOffset;
+                UINT64 spanBegin = 0ull;
+                UINT64 spanEnd = 0ull;
+
+                if (isResolved) {
+                    if (summary->registryBufferMutationEpoch == 0ull ||
+                        entry.titleBaseAddr < 0x10000ull ||
+                        entry.backingBytes == 0ull ||
+                        (isProjected && entry.bindingToken == 0ull) ||
+                        entry.byteOffset >= entry.backingBytes) {
+                        g_stats.summaryFallbacks.fetch_add(1ull, std::memory_order_relaxed);
+                        return false;
+                    }
+                    baseAddr = entry.titleBaseAddr;
+                    backingBytes = entry.backingBytes;
+                    spanBegin = entry.byteOffset;
+                    const UINT64 avail = backingBytes - spanBegin;
+                    spanEnd = isUnbounded
+                        ? backingBytes
+                        : (spanBegin + (std::min)(entry.byteLength, avail));
+                } else if (isProjected) {
+                    ScarlettResourceAddressRegistry::SpanMetadata meta{};
+                    if (entry.bindingToken == 0ull || entry.titleBaseAddr < 0x10000ull ||
+                        !ctx.resourceRegistry->TryPeekBufferMetadataAtAddress(
+                            entry.nativeBuffer, entry.titleBaseAddr, meta, entry.bindingToken) ||
+                        !meta.isProjectedBuffer || meta.baseAddress == 0ull ||
+                        meta.backingBytes == 0ull || meta.offset >= meta.backingBytes) {
+                        g_stats.summaryFallbacks.fetch_add(1ull, std::memory_order_relaxed);
+                        return false;
+                    }
+                    baseAddr = meta.baseAddress;
+                    backingBytes = meta.backingBytes;
+                    bindingToken = meta.token;
+                    nativeBaseOffset = meta.nativeBaseOffset;
+                    spanBegin = meta.offset;
+                    const UINT64 avail = backingBytes - spanBegin;
+                    if (!isUnbounded && entry.byteLength > avail) {
+                        g_stats.summaryFallbacks.fetch_add(1ull, std::memory_order_relaxed);
+                        return false;
+                    }
+                    spanEnd = isUnbounded ? backingBytes : (spanBegin + entry.byteLength);
+                } else {
+                    ScarlettResourceAddressRegistry::SpanMetadata meta{};
+                    if (!ctx.resourceRegistry->TryPeekUnprojectedBufferMetadata(entry.nativeBuffer, meta) ||
+                        meta.baseAddress == 0ull || meta.backingBytes == 0ull) {
+                        continue;
+                    }
+                    baseAddr = meta.baseAddress;
+                    backingBytes = meta.backingBytes;
+                    bindingToken = meta.token;
+                    nativeBaseOffset = 0ull;
+                    if (entry.byteOffset >= backingBytes) {
+                        continue;
+                    }
+                    spanBegin = entry.byteOffset;
+                    const UINT64 avail = backingBytes - spanBegin;
+                    spanEnd = isUnbounded
+                        ? backingBytes
+                        : (spanBegin + (std::min)(entry.byteLength, avail));
+                }
+                if (spanEnd <= spanBegin) {
+                    continue;
+                }
+                if (!tls.tableSpans.empty()) {
+                    auto& back = tls.tableSpans.back();
+                    if (back.res == entry.nativeBuffer &&
+                        back.bindingToken == bindingToken &&
+                        back.baseAddress == baseAddr &&
+                        back.backingBytes == backingBytes &&
+                        back.nativeBaseOffset == nativeBaseOffset &&
+                        back.isProjectedBuffer == isProjected &&
+                        spanBegin <= back.end && spanEnd >= back.begin) {
+                        if (spanBegin < back.begin) {
+                            back.begin = spanBegin;
+                            if (tls.tableSpans.size() > 1u) {
+                                needsSpanSort = true;
+                            }
+                        }
+                        back.end = (std::max)(back.end, spanEnd);
+                        continue;
+                    }
+                    if (entry.nativeBuffer < prevRes ||
+                        (entry.nativeBuffer == prevRes &&
+                         (bindingToken < prevToken ||
+                          (bindingToken == prevToken && spanBegin < prevBegin)))) {
+                        needsSpanSort = true;
+                    }
+                }
+                tls.tableSpans.push_back(ThreadLocalScratch::CoalescedBufferSpan{
+                    entry.nativeBuffer, baseAddr, backingBytes, spanBegin, spanEnd,
+                    bindingToken, nativeBaseOffset, isProjected});
+                prevRes = entry.nativeBuffer;
+                prevToken = bindingToken;
+                prevBegin = spanBegin;
+            }
+        } catch (...) {
+            g_stats.summaryFallbacks.fetch_add(1ull, std::memory_order_relaxed);
+            return false;
+        }
+        if (!matchesMirror(descriptors->ReadMirrorMetadataVersion()) ||
+            ctx.resourceRegistry->BufferMutationEpoch() != curRegEpoch) {
+            g_stats.summaryFallbacks.fetch_add(1ull, std::memory_order_relaxed);
+            return false;
+        }
+        if (needsSpanSort && tls.tableSpans.size() > 1u) {
+            static_cast<void>(CoalesceBufferSpansInPlace(tls.tableSpans, true));
+        }
+        if (ThreadLocalScratch::kSummaryPlanCacheWays > 1u) {
+            std::swap(tls.summaryPlanCache[planSetBase], tls.summaryPlanCache[planSetBase + 1u]);
+        }
+        auto& dstPlan = tls.summaryPlanCache[planSetBase];
+        try {
+            dstPlan.spans = tls.tableSpans;
+            dstPlan.summaryId = summary->summaryId;
+            dstPlan.coveredLimit = requiredSpan;
+            dstPlan.resetEpoch = curResetEpoch;
+            dstPlan.registryInstanceGen = curRegInstGen;
+            dstPlan.registryEpoch = curRegEpoch;
+            dstPlan.bridgeGeneration = curBridgeGen;
+            dstPlan.pendingHistoryEpoch = curMirrorVer.history;
+            dstPlan.hasPendingRaw = summary->hasPendingRaw;
+            dstPlan.valid = true;
+            spansToDispatch = &dstPlan.spans;
+        } catch (...) {
+            dstPlan.valid = false;
+            spansToDispatch = &tls.tableSpans;
+        }
+    }
+
+    UINT syncedCount = 0u;
+    bool allRecordedOk = true;
+    for (const auto& sp : *spansToDispatch) {
+        const auto r = RefreshUmaBufferRange(
+            ctx, sp.res, sp.baseAddress, sp.backingBytes, sp.begin, sp.end - sp.begin,
+            sp.bindingToken, sp.nativeBaseOffset, sp.isProjectedBuffer);
+        if (r.DidSync()) {
+            ++syncedCount;
+        } else if (r.status == UmaBufferRefreshStatus::Error ||
+                   r.status == UmaBufferRefreshStatus::SkippedInvalid) {
+            allRecordedOk = false;
+        }
+    }
+    if (allRecordedOk && listSlot != nullptr &&
+        matchesMirror(descriptors->ReadMirrorMetadataVersion()) &&
+        ctx.resourceRegistry->BufferMutationEpoch() == curRegEpoch &&
+        g_listForgetEpoch.load(std::memory_order_acquire) == curForgetEpoch &&
+        g_resetEpoch.load(std::memory_order_acquire) == curResetEpoch) {
+        auto& sd = listSlot->summaryDedup[dedupSlotIdx];
+        sd.summaryId = summary->summaryId;
+        sd.listGen = ctx.listGeneration;
+        sd.registryInstanceGen = curRegInstGen;
+        sd.registryEpoch = curRegEpoch;
+        sd.mirrorTopologyVersion = curMirrorVer.topology;
+        sd.mirrorRecordsVersion = curMirrorVer.records;
+        sd.mirrorHistoryVersion = curMirrorVer.history;
+        sd.coveredLimit = requiredSpan;
+        sd.gen = listSlot->entryGen;
+        sd.hasPendingRaw = summary->hasPendingRaw;
+    }
+    g_stats.summaryFirstBinds.fetch_add(1ull, std::memory_order_relaxed);
+    if (outSyncedCount) {
+        *outSyncedCount = syncedCount;
+    }
+    return true;
+}
+
 UINT RefreshTranslatedTableUmaBuffers(
     const UmaBufferRefreshContext& ctx,
     const pc_compat::ScarlettDescriptorBridge* descriptors,
     UINT64 titleHandle,
     UINT tableCount,
     std::span<const ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens,
-    const PreScannedTableUmaHint* preScannedHint) noexcept
+    const PreScannedTableUmaHint* preScannedHint,
+    const TableResourceAccessSummary* accessSummary) noexcept
 {
     if (!UmaBufferRefreshEnabled() || !descriptors || !ctx.resourceRegistry ||
         !descriptors->CpuCopyMirrorEnabled() || titleHandle < 0x10000ull || tableCount == 0u || ctx.isInPlace) {
         return 0u;
+    }
+    if (accessSummary != nullptr) {
+        UINT syncedCount = 0u;
+        if (TryRefreshTableUmaBuffersFromSummary(
+                ctx, descriptors, accessSummary, tableCount, &syncedCount)) {
+            return syncedCount;
+        }
     }
     const UINT scanLimit = UmaTableScanLimit(tableCount);
     const bool useHint = preScannedHint != nullptr && preScannedHint->scanLimit == scanLimit &&
@@ -466,12 +864,20 @@ UINT RefreshTranslatedTableUmaBuffers(
             // Same-list deferred repeat skip: if every span in this exact table was
             // already recorded into (listKey, listIdentity, listGeneration) with no
             // intervening Forget/Reset/Registry/Mirror change, return 0 in O(1).
-            if (ctx.deferSyncToSubmit && ctx.listKey != nullptr &&
-                cacheEntry.lastRecordedListKey == ctx.listKey &&
-                cacheEntry.lastRecordedListIdentity == ctx.listIdentity &&
-                cacheEntry.lastRecordedListGen == ctx.listGeneration &&
-                cacheEntry.lastRecordedForgetEpoch == curForgetEpoch &&
-                cacheEntry.lastRecordedDevice == ctx.device &&
+            bool recordedOnThisList = false;
+            if (ctx.deferSyncToSubmit && ctx.listKey != nullptr) {
+                for (const auto& lr : cacheEntry.lastRecorded) {
+                    if (lr.listKey == ctx.listKey &&
+                        lr.listIdentity == ctx.listIdentity &&
+                        lr.listGen == ctx.listGeneration &&
+                        lr.forgetEpoch == curForgetEpoch &&
+                        lr.device == ctx.device) {
+                        recordedOnThisList = true;
+                        break;
+                    }
+                }
+            }
+            if (recordedOnThisList &&
                 isMirrorStillClean(descriptors->ReadMirrorMetadataVersion()) &&
                 ctx.resourceRegistry->BufferMutationEpoch() == curRegistryEpoch &&
                 g_listForgetEpoch.load(std::memory_order_acquire) == curForgetEpoch &&
@@ -526,11 +932,9 @@ UINT RefreshTranslatedTableUmaBuffers(
                     }
                 }
                 if (ctx.deferSyncToSubmit && ctx.listKey != nullptr && allRecordedOk) {
-                    cacheEntry.lastRecordedListKey = ctx.listKey;
-                    cacheEntry.lastRecordedListIdentity = ctx.listIdentity;
-                    cacheEntry.lastRecordedListGen = ctx.listGeneration;
-                    cacheEntry.lastRecordedForgetEpoch = curForgetEpoch;
-                    cacheEntry.lastRecordedDevice = ctx.device;
+                    const size_t lrIdx = cacheEntry.lastRecordedNext++ & 1u;
+                    cacheEntry.lastRecorded[lrIdx] = {
+                        ctx.listKey, ctx.listIdentity, ctx.listGeneration, curForgetEpoch, ctx.device};
                 }
                 return syncedCount;
             }
@@ -896,11 +1300,7 @@ UINT RefreshTranslatedTableUmaBuffers(
             dstEntry.registryMutationEpoch = curRegistryEpoch;
             dstEntry.pendingHistoryEpoch = curMirrorVer.history;
             dstEntry.hasPendingRaw = sawPendingRaw;
-            dstEntry.lastRecordedListKey = nullptr;
-            dstEntry.lastRecordedListIdentity = 0ull;
-            dstEntry.lastRecordedListGen = 0ull;
-            dstEntry.lastRecordedForgetEpoch = 0ull;
-            dstEntry.lastRecordedDevice = nullptr;
+            dstEntry.ClearLastRecorded();
             dstEntry.valid = true;
             insertedCacheEntry = &dstEntry;
         } catch (...) {
@@ -929,11 +1329,9 @@ UINT RefreshTranslatedTableUmaBuffers(
     }
     if (insertedCacheEntry != nullptr && ctx.deferSyncToSubmit && !ctx.forceRescan &&
         ctx.listKey != nullptr && allRecordedOk) {
-        insertedCacheEntry->lastRecordedListKey = ctx.listKey;
-        insertedCacheEntry->lastRecordedListIdentity = ctx.listIdentity;
-        insertedCacheEntry->lastRecordedListGen = ctx.listGeneration;
-        insertedCacheEntry->lastRecordedForgetEpoch = curForgetEpoch;
-        insertedCacheEntry->lastRecordedDevice = ctx.device;
+        const size_t lrIdx = insertedCacheEntry->lastRecordedNext++ & 1u;
+        insertedCacheEntry->lastRecorded[lrIdx] = {
+            ctx.listKey, ctx.listIdentity, ctx.listGeneration, curForgetEpoch, ctx.device};
     }
     return syncedCount;
 }

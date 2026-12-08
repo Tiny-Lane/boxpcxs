@@ -1560,6 +1560,347 @@ void RunDescriptorValidationTest(const LoadedShim& shim)
     CHECK(shim.Query(nullptr, &mem.header) == FFX_API_RETURN_ERROR_PARAMETER);
 }
 
+void RunNonCommonInputStateAndReactiveMaskTest(
+    const char* label,
+    const LoadedShim& shim,
+    D3D12Harness& hwGpu)
+{
+    std::printf("[TEST %s] non-COMMON input/output states, aliased reactive inputs, exposure 1x1 & exact state restore...\n",
+                label);
+    constexpr uint32_t kRenderW = 320u;
+    constexpr uint32_t kRenderH = 180u;
+    constexpr uint32_t kDisplayW = 480u;
+    constexpr uint32_t kDisplayH = 270u;
+
+    ComPtr<MockScarlettDevice> mockDev;
+    mockDev.Attach(new MockScarlettDevice(hwGpu.device.Get()));
+
+    ffxCreateBackendDX12Desc xboxBackend{};
+    xboxBackend.header.type = pc_compat::ffx_xbox::kFfxApiCreateContextDescTypeBackendDx12Xbox;
+    xboxBackend.device = static_cast<ID3D12Device*>(static_cast<void*>(mockDev.Get()));
+
+    ffxCreateContextDescUpscale createDesc{};
+    createDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
+    createDesc.header.pNext = &xboxBackend.header;
+    createDesc.flags =
+        FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE |
+        FFX_UPSCALE_ENABLE_DEPTH_INVERTED |
+        FFX_UPSCALE_ENABLE_DEPTH_INFINITE;
+    createDesc.maxRenderSize = {kRenderW, kRenderH};
+    createDesc.maxUpscaleSize = {kDisplayW, kDisplayH};
+
+    ffxContext ctx = nullptr;
+    CHECK(shim.CreateContext(&ctx, &createDesc.header, nullptr) == FFX_API_RETURN_OK);
+    CHECK(ctx != nullptr);
+
+    // Every input and output rests in a distinct non-COMMON, non-compute-readable (or non-UAV) state!
+    const D3D12_RESOURCE_STATES colorRest = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    const D3D12_RESOURCE_STATES depthRest = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    const D3D12_RESOURCE_STATES mvRest = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    const D3D12_RESOURCE_STATES expRest = D3D12_RESOURCE_STATE_COPY_DEST;
+    const D3D12_RESOURCE_STATES reactRest = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    const D3D12_RESOURCE_STATES outRest = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+
+    auto texColor = hwGpu.CreateTex2D(
+        kRenderW, kRenderH, DXGI_FORMAT_R16G16B16A16_FLOAT,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, colorRest);
+    auto texDepth = hwGpu.CreateTex2D(
+        kRenderW, kRenderH, DXGI_FORMAT_R32G8X24_TYPELESS,
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, depthRest);
+    auto texMv = hwGpu.CreateTex2D(
+        kRenderW, kRenderH, DXGI_FORMAT_R16G16_FLOAT,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, mvRest);
+    auto texExposure = hwGpu.CreateTex2D(
+        1u, 1u, DXGI_FORMAT_R32_FLOAT,
+        D3D12_RESOURCE_FLAG_NONE, expRest);
+    auto texReactive = hwGpu.CreateTex2D(
+        kRenderW, kRenderH, DXGI_FORMAT_R8_UNORM,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, reactRest);
+    auto texOutput = hwGpu.CreateTex2D(
+        kDisplayW, kDisplayH, DXGI_FORMAT_R16G16B16A16_FLOAT,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, outRest);
+
+    std::vector<uint16_t> hdrData, mvData;
+    std::vector<float> depthData;
+    std::vector<uint8_t> reactData;
+    BuildTestPatternData(kRenderW, kRenderH, hdrData, depthData, mvData, reactData);
+    hwGpu.UploadTex2D(texColor.Get(), colorRest, hdrData.data(), kRenderW * 8u, kRenderH);
+    hwGpu.UploadTex2D(texMv.Get(), mvRest, mvData.data(), kRenderW * 4u, kRenderH);
+    const float expVal = 1.0f;
+    hwGpu.UploadTex2D(texExposure.Get(), expRest, &expVal, sizeof(float), 1u);
+    hwGpu.UploadTex2D(texReactive.Get(), reactRest, reactData.data(), kRenderW, kRenderH);
+
+    // Clear D32S8 depth plane to 0.5f and return to depthRest (PIXEL_SHADER_RESOURCE).
+    {
+        D3D12_DESCRIPTOR_HEAP_DESC dsvHd{};
+        dsvHd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+        dsvHd.NumDescriptors = 1u;
+        ComPtr<ID3D12DescriptorHeap> dsvHeap;
+        CHECK(SUCCEEDED(hwGpu.device->CreateDescriptorHeap(&dsvHd, IID_PPV_ARGS(&dsvHeap))));
+        D3D12_DEPTH_STENCIL_VIEW_DESC dsvDesc{};
+        dsvDesc.Format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+        dsvDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+        hwGpu.device->CreateDepthStencilView(texDepth.Get(), &dsvDesc, dsvHeap->GetCPUDescriptorHandleForHeapStart());
+        hwGpu.ResetList();
+        D3D12_RESOURCE_BARRIER toDsv{};
+        toDsv.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        toDsv.Transition = {texDepth.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            depthRest, D3D12_RESOURCE_STATE_DEPTH_WRITE};
+        hwGpu.cmdList->ResourceBarrier(1u, &toDsv);
+        hwGpu.cmdList->ClearDepthStencilView(dsvHeap->GetCPUDescriptorHandleForHeapStart(),
+                                             D3D12_CLEAR_FLAG_DEPTH, 0.5f, 0u, 0u, nullptr);
+        std::swap(toDsv.Transition.StateBefore, toDsv.Transition.StateAfter);
+        hwGpu.cmdList->ResourceBarrier(1u, &toDsv);
+        hwGpu.ExecuteAndWait();
+    }
+
+    ComPtr<MockScarlettResource> mColor, mDepth, mMv, mExp, mReact, mOutput;
+    mColor.Attach(new MockScarlettResource(texColor.Get()));
+    mDepth.Attach(new MockScarlettResource(texDepth.Get()));
+    mMv.Attach(new MockScarlettResource(texMv.Get()));
+    mExp.Attach(new MockScarlettResource(texExposure.Get()));
+    mReact.Attach(new MockScarlettResource(texReactive.Get()));
+    mOutput.Attach(new MockScarlettResource(texOutput.Get()));
+
+    // commonResting=FALSE: notifier does NOT claim COMMON resting state; shim must transition & restore per-resource.
+    ComPtr<MockScarlettCommandList> mCmd;
+    mCmd.Attach(new MockScarlettCommandList(hwGpu.cmdList.Get(), FALSE));
+
+    // Step 1: GenerateReactiveMask with aliased colorOpaqueOnly == colorPreUpscale in RENDER_TARGET state.
+    hwGpu.ResetList();
+    ffxDispatchDescUpscaleGenerateReactiveMask reactDesc{};
+    reactDesc.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE_GENERATEREACTIVEMASK;
+    reactDesc.commandList = mCmd.Get();
+    reactDesc.colorOpaqueOnly.resource = mColor.Get();
+    reactDesc.colorOpaqueOnly.state = FFX_API_RESOURCE_STATE_RENDER_TARGET;
+    reactDesc.colorPreUpscale.resource = mColor.Get();
+    reactDesc.colorPreUpscale.state = FFX_API_RESOURCE_STATE_RENDER_TARGET;
+    reactDesc.outReactive.resource = mReact.Get();
+    reactDesc.outReactive.state = FFX_API_RESOURCE_STATE_UNORDERED_ACCESS;
+    reactDesc.renderSize = {kRenderW, kRenderH};
+    reactDesc.scale = 1.0f;
+    reactDesc.cutoffThreshold = 0.2f;
+    reactDesc.binaryValue = 0.9f;
+    reactDesc.flags = 0u;
+    CHECK(shim.Dispatch(&ctx, &reactDesc.header) == FFX_API_RETURN_OK);
+    hwGpu.ExecuteAndWait();
+
+    // Step 2: 3 frames of Upscale with all 6 resources in distinct non-COMMON states.
+    for (uint32_t frame = 0u; frame < 3u; ++frame) {
+        hwGpu.ResetList();
+        ffxDispatchDescUpscale disp{};
+        disp.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
+        disp.commandList = mCmd.Get();
+        disp.color.resource = mColor.Get();
+        disp.color.state = FFX_API_RESOURCE_STATE_RENDER_TARGET;
+        disp.depth.resource = mDepth.Get();
+        disp.depth.state = FFX_API_RESOURCE_STATE_PIXEL_READ;
+        disp.motionVectors.resource = mMv.Get();
+        disp.motionVectors.state = FFX_API_RESOURCE_STATE_UNORDERED_ACCESS;
+        disp.exposure.resource = mExp.Get();
+        disp.exposure.state = FFX_API_RESOURCE_STATE_COPY_DEST;
+        disp.reactive.resource = mReact.Get();
+        disp.reactive.state = FFX_API_RESOURCE_STATE_UNORDERED_ACCESS;
+        disp.output.resource = mOutput.Get();
+        disp.output.state = FFX_API_RESOURCE_STATE_PIXEL_READ;
+        disp.jitterOffset = {0.0f, 0.0f};
+        disp.motionVectorScale = {static_cast<float>(kRenderW), static_cast<float>(kRenderH)};
+        disp.renderSize = {kRenderW, kRenderH};
+        disp.upscaleSize = {kDisplayW, kDisplayH};
+        disp.enableSharpening = false;
+        disp.sharpness = 0.0f;
+        disp.frameTimeDelta = 16.6667f;
+        disp.preExposure = 1.0f;
+        disp.reset = (frame == 0u);
+        disp.cameraNear = 10000.0f;
+        disp.cameraFar = 0.15f;
+        disp.cameraFovAngleVertical = 1.0471976f;
+        disp.viewSpaceToMetersFactor = 1.0f;
+        CHECK(shim.Dispatch(&ctx, &disp.header) == FFX_API_RETURN_OK);
+        hwGpu.ExecuteAndWait();
+    }
+
+    // Step 3: Probe exact post-dispatch state restoration on every resource under active D3D12 Debug Layer.
+    {
+        hwGpu.ResetList();
+        D3D12_RESOURCE_BARRIER verifyEnter[6]{};
+        auto setT = [](D3D12_RESOURCE_BARRIER& b, ID3D12Resource* r, D3D12_RESOURCE_STATES before) {
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Transition = {r, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        };
+        setT(verifyEnter[0], texColor.Get(), colorRest);
+        setT(verifyEnter[1], texDepth.Get(), depthRest);
+        setT(verifyEnter[2], texMv.Get(), mvRest);
+        setT(verifyEnter[3], texExposure.Get(), expRest);
+        setT(verifyEnter[4], texReactive.Get(), reactRest);
+        setT(verifyEnter[5], texOutput.Get(), outRest);
+        hwGpu.cmdList->ResourceBarrier(6u, verifyEnter);
+        for (auto& b : verifyEnter) {
+            std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+        }
+        hwGpu.cmdList->ResourceBarrier(6u, verifyEnter);
+        hwGpu.ExecuteAndWait();
+    }
+
+    const std::vector<float> rgba = hwGpu.ReadbackRgba16f(texOutput.Get(), outRest, kDisplayW, kDisplayH);
+    const ImageStats stats = AnalyzeCheckerboardOutput(rgba, kDisplayW, kDisplayH);
+    std::printf("  Non-COMMON output stats: nonFinite=%u brightMean=%.3f darkMean=%.3f\n",
+                stats.nonFiniteCount, stats.brightMean, stats.darkMean);
+    CHECK(stats.nonFiniteCount == 0u);
+    CHECK(stats.brightMean > 1.0f);
+    CHECK(stats.darkMean < 0.30f);
+    CHECK(stats.brightMean > stats.darkMean * 5.0f);
+
+    CHECK(shim.DestroyContext(&ctx, nullptr) == FFX_API_RETURN_OK);
+    CHECK(ctx == nullptr);
+    const uint32_t dbgErrors = hwGpu.DrainDebugErrors(label);
+    std::printf("  D3D12 Debug Layer errors: %u\n", dbgErrors);
+    CHECK(dbgErrors == 0u);
+}
+
+void RunFsrVsBypassPixelParityAndProbeLogTest(
+    const char* label,
+    const LoadedShim& shim,
+    D3D12Harness& hwGpu,
+    const std::filesystem::path& probeDir)
+{
+    std::printf("[TEST %s] FSR 3.1.4 vs legal Bypass pixel parity & pass-probe log...\n", label);
+    constexpr uint32_t kRenderW = 320u;
+    constexpr uint32_t kRenderH = 180u;
+    constexpr uint32_t kDisplayW = 480u;
+    constexpr uint32_t kDisplayH = 270u;
+
+    const ScopedEnvVar guardFrames(L"PC_COMPAT_D3D12_PASS_PROBE_FRAMES");
+    const ScopedEnvVar guardDir(L"PC_COMPAT_D3D12_PASS_PROBE_DIR");
+    const std::filesystem::path probeLog = probeDir / L"ffx_dispatch_probe.log";
+    std::error_code ec;
+    std::filesystem::remove(probeLog, ec);
+    CHECK(::SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PASS_PROBE_FRAMES", L"1,2") != FALSE);
+    CHECK(::SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PASS_PROBE_DIR", probeDir.c_str()) != FALSE);
+
+    ComPtr<MockScarlettDevice> mockDev;
+    mockDev.Attach(new MockScarlettDevice(hwGpu.device.Get()));
+
+    ffxCreateBackendDX12Desc xboxBackend{};
+    xboxBackend.header.type = pc_compat::ffx_xbox::kFfxApiCreateContextDescTypeBackendDx12Xbox;
+    xboxBackend.device = static_cast<ID3D12Device*>(static_cast<void*>(mockDev.Get()));
+
+    ffxCreateContextDescUpscale createDesc{};
+    createDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
+    createDesc.header.pNext = &xboxBackend.header;
+    createDesc.flags =
+        FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE |
+        FFX_UPSCALE_ENABLE_DEPTH_INVERTED |
+        FFX_UPSCALE_ENABLE_DEPTH_INFINITE |
+        FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;
+    createDesc.maxRenderSize = {kRenderW, kRenderH};
+    createDesc.maxUpscaleSize = {kDisplayW, kDisplayH};
+
+    ffxContext ctx = nullptr;
+    CHECK(shim.CreateContext(&ctx, &createDesc.header, nullptr) == FFX_API_RETURN_OK);
+    CHECK(ctx != nullptr);
+
+    auto texColor = hwGpu.CreateTex2D(kRenderW, kRenderH, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                      D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    auto texDepth = hwGpu.CreateTex2D(kRenderW, kRenderH, DXGI_FORMAT_R32_FLOAT,
+                                      D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    auto texMv = hwGpu.CreateTex2D(kRenderW, kRenderH, DXGI_FORMAT_R16G16_FLOAT,
+                                   D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    auto texOutFsr = hwGpu.CreateTex2D(kDisplayW, kDisplayH, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                       D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+    auto texOutBypass = hwGpu.CreateTex2D(kDisplayW, kDisplayH, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                          D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+
+    std::vector<uint16_t> hdrData, mvData;
+    std::vector<float> depthData;
+    std::vector<uint8_t> reactData;
+    BuildTestPatternData(kRenderW, kRenderH, hdrData, depthData, mvData, reactData);
+    hwGpu.UploadTex2D(texColor.Get(), D3D12_RESOURCE_STATE_COMMON, hdrData.data(), kRenderW * 8u, kRenderH);
+    hwGpu.UploadTex2D(texDepth.Get(), D3D12_RESOURCE_STATE_COMMON, depthData.data(), kRenderW * 4u, kRenderH);
+    hwGpu.UploadTex2D(texMv.Get(), D3D12_RESOURCE_STATE_COMMON, mvData.data(), kRenderW * 4u, kRenderH);
+
+    ComPtr<MockScarlettResource> mColor, mDepth, mMv, mOutFsr, mOutBypass;
+    mColor.Attach(new MockScarlettResource(texColor.Get()));
+    mDepth.Attach(new MockScarlettResource(texDepth.Get()));
+    mMv.Attach(new MockScarlettResource(texMv.Get()));
+    mOutFsr.Attach(new MockScarlettResource(texOutFsr.Get()));
+    mOutBypass.Attach(new MockScarlettResource(texOutBypass.Get()));
+    ComPtr<MockScarlettCommandList> mCmd;
+    mCmd.Attach(new MockScarlettCommandList(hwGpu.cmdList.Get(), TRUE));
+
+    auto runTwoFrames = [&](MockScarlettResource* outRes) {
+        for (uint32_t f = 0u; f < 2u; ++f) {
+            hwGpu.ResetList();
+            ffxDispatchDescUpscale disp{};
+            disp.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
+            disp.commandList = mCmd.Get();
+            disp.color.resource = mColor.Get();
+            disp.color.state = FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ;
+            disp.depth.resource = mDepth.Get();
+            disp.depth.state = FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ;
+            disp.motionVectors.resource = mMv.Get();
+            disp.motionVectors.state = FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ;
+            disp.output.resource = outRes;
+            disp.output.state = FFX_API_RESOURCE_STATE_UNORDERED_ACCESS;
+            disp.jitterOffset = {0.0f, 0.0f};
+            disp.motionVectorScale = {static_cast<float>(kRenderW), static_cast<float>(kRenderH)};
+            disp.renderSize = {kRenderW, kRenderH};
+            disp.upscaleSize = {kDisplayW, kDisplayH};
+            disp.frameTimeDelta = 16.6667f;
+            disp.preExposure = 1.0f;
+            disp.reset = (f == 0u);
+            disp.cameraNear = 10000.0f;
+            disp.cameraFar = 0.15f;
+            disp.cameraFovAngleVertical = 1.0471976f;
+            CHECK(shim.Dispatch(&ctx, &disp.header) == FFX_API_RETURN_OK);
+            hwGpu.ExecuteAndWait();
+        }
+    };
+
+    // Pass A: Real PC FSR 3.1.4
+    runTwoFrames(mOutFsr.Get());
+
+    // Pass B: Legal Bypass
+    pc_compat::ffx_xbox::FfxConfigureDescPcCompatControl setBypass{};
+    setBypass.header.type = pc_compat::ffx_xbox::kFfxApiConfigureDescTypePcCompatControl;
+    setBypass.structSize = sizeof(setBypass);
+    setBypass.updateMask = pc_compat::ffx_xbox::kFsrControlUpdateMode;
+    setBypass.mode = static_cast<uint32_t>(pc_compat::ffx_xbox::FsrControlMode::Bypass);
+    CHECK(shim.Configure(nullptr, &setBypass.header) == FFX_API_RETURN_OK);
+    runTwoFrames(mOutBypass.Get());
+
+    // Restore FSR mode
+    pc_compat::ffx_xbox::FfxConfigureDescPcCompatControl setFsr = setBypass;
+    setFsr.mode = static_cast<uint32_t>(pc_compat::ffx_xbox::FsrControlMode::Fsr);
+    CHECK(shim.Configure(nullptr, &setFsr.header) == FFX_API_RETURN_OK);
+
+    const ImageStats fsrStats = AnalyzeCheckerboardOutput(
+        hwGpu.ReadbackRgba16f(texOutFsr.Get(), D3D12_RESOURCE_STATE_COMMON, kDisplayW, kDisplayH),
+        kDisplayW, kDisplayH);
+    const ImageStats bypassStats = AnalyzeCheckerboardOutput(
+        hwGpu.ReadbackRgba16f(texOutBypass.Get(), D3D12_RESOURCE_STATE_COMMON, kDisplayW, kDisplayH),
+        kDisplayW, kDisplayH);
+    const float ratio = fsrStats.brightMean / std::max(bypassStats.brightMean, 1e-4f);
+    std::printf("  FSR bright=%.3f dark=%.3f | Bypass bright=%.3f dark=%.3f | ratio=%.3f\n",
+                fsrStats.brightMean, fsrStats.darkMean,
+                bypassStats.brightMean, bypassStats.darkMean, ratio);
+    CHECK(fsrStats.nonFiniteCount == 0u && bypassStats.nonFiniteCount == 0u);
+    CHECK(fsrStats.brightMean > 1.0f && bypassStats.brightMean > 1.0f);
+    CHECK(fsrStats.darkMean < 0.30f && bypassStats.darkMean < 0.30f);
+    CHECK(ratio >= 0.65f && ratio <= 1.50f);
+
+    const std::string logText = ReadTextFile(probeLog);
+    CHECK(logText.find("kind=upscale mode=pc_sdk rc=0 ") != std::string::npos);
+    CHECK(logText.find("kind=upscale mode=bypass rc=0 ") != std::string::npos);
+    CHECK(logText.find("eff_states=0x4/0x4/0x4/0x2 ") != std::string::npos);
+
+    CHECK(shim.DestroyContext(&ctx, nullptr) == FFX_API_RETURN_OK);
+    CHECK(ctx == nullptr);
+    const uint32_t dbgErrors = hwGpu.DrainDebugErrors(label);
+    std::printf("  D3D12 Debug Layer errors: %u\n", dbgErrors);
+    CHECK(dbgErrors == 0u);
+}
+
 } // namespace
 
 int main()
@@ -1688,6 +2029,11 @@ int main()
 
     if (hasWarp) {
         RunDynamicResFallbackAndConcurrencyTest(loaderShim, warpGpu);
+    }
+
+    if (hasHw) {
+        RunNonCommonInputStateAndReactiveMaskTest("9A_HW_NON_COMMON_STATES_AND_REACTIVE", loaderShim, hwGpu);
+        RunFsrVsBypassPixelParityAndProbeLogTest("9B_HW_FSR_VS_BYPASS_PARITY_AND_PROBE", loaderShim, hwGpu, telDir);
     }
 
     RunDescriptorValidationTest(loaderShim);

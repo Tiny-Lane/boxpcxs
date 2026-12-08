@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <cwchar>
 #include <memory>
 #include <string>
@@ -2173,6 +2174,656 @@ test_runner::CaseResult TestAliasPoolStep2Regressions(const test_runner::CaseCon
         : test_runner::CaseResult::Fail(std::to_string(delta) + " check failure(s)");
 }
 
+test_runner::CaseResult TestAliasPoolC02GpuOracles(const test_runner::CaseContext& ctx) {
+    using namespace pc_compat;
+    const int before = g_failures;
+
+    auto device = TryCreateD3D12TestDevice();
+    if (!device) {
+        if (ctx.requireGpu) {
+            return test_runner::CaseResult::Fail("TryCreateD3D12TestDevice failed with --require-gpu");
+        }
+        return test_runner::CaseResult::Skip("D3D12 device unavailable");
+    }
+
+    // Overflow safety on AliasBackingTopologyInfo::SharesPhysicalBackingWith.
+    {
+        const uint64_t sid = ScarlettResource::AllocatePhysicalStorageId();
+        const AliasBackingTopologyInfo a{AliasBackingTopology::AliasPoolGpuOwned, sid, 1ull, 65536ull};
+        const AliasBackingTopologyInfo b{AliasBackingTopology::AliasPoolGpuOwned, sid, 1ull, 0ull};
+        CHECK(!a.SharesPhysicalBackingWith(b, UINT64_MAX, 65535ull));
+        CHECK(!b.SharesPhysicalBackingWith(a, 65535ull, UINT64_MAX));
+        CHECK(a.SharesPhysicalBackingWith(b, 0ull, 65536ull));
+    }
+
+    struct ScopedHandle {
+        HANDLE h = nullptr;
+        ~ScopedHandle() {
+            if (h) ::CloseHandle(h);
+        }
+    };
+
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+    CHECK(SUCCEEDED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(queue.GetAddressOf()))) && queue);
+    Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+    CHECK(SUCCEEDED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf()))) && fence);
+    ScopedHandle fenceEvent{::CreateEventW(nullptr, FALSE, FALSE, nullptr)};
+    CHECK(fenceEvent.h != nullptr);
+    if (!queue || !fence || !fenceEvent.h) {
+        return test_runner::CaseResult::Fail("Failed to create D3D12 command queue / fence");
+    }
+
+    UINT64 fenceValue = 0ull;
+    auto waitFence = [&](UINT64 target) -> bool {
+        if (fence->GetCompletedValue() >= target) return true;
+        if (FAILED(fence->SetEventOnCompletion(target, fenceEvent.h))) return false;
+        return ::WaitForSingleObject(fenceEvent.h, 15000u) == WAIT_OBJECT_0 &&
+               fence->GetCompletedValue() >= target;
+    };
+
+    constexpr UINT kTexW = 64u;
+    constexpr UINT kTexH = 64u;
+    auto makeTex2D = [](D3D12_RESOURCE_FLAGS flags) noexcept {
+        D3D12_RESOURCE_DESC d{};
+        d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        d.Width = kTexW;
+        d.Height = kTexH;
+        d.DepthOrArraySize = 1u;
+        d.MipLevels = 1u;
+        d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        d.SampleDesc = {1u, 0u};
+        d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        d.Flags = flags;
+        return d;
+    };
+    const D3D12_RESOURCE_DESC rtDesc = makeTex2D(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    const D3D12_RESOURCE_DESC uavDesc = makeTex2D(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    D3D12_CLEAR_VALUE rtClear{};
+    rtClear.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+    UINT numRows = 0u;
+    UINT64 rowBytes = 0ull;
+    UINT64 totalCopyBytes = 0ull;
+    device->GetCopyableFootprints(&rtDesc, 0u, 1u, 0ull, &fp, &numRows, &rowBytes, &totalCopyBytes);
+    CHECK(numRows == kTexH && rowBytes >= kTexW * 4ull && totalCopyBytes > 0ull);
+
+    auto makeCanaryPixel = [](uint32_t seed, UINT x, UINT y) noexcept -> uint32_t {
+        return ((seed * 0x9E3779B1u) ^ (x * 0x85EBCA77u) ^ (y * 0xC2B2AE3Du)) | 0xFF000000u;
+    };
+
+    auto createUploadWithCanary = [&](uint32_t seed) -> Microsoft::WRL::ComPtr<ID3D12Resource> {
+        D3D12_HEAP_PROPERTIES hp = MakeHeapProps(D3D12_HEAP_TYPE_UPLOAD);
+        D3D12_RESOURCE_DESC bd{};
+        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        bd.Width = totalCopyBytes;
+        bd.Height = 1u;
+        bd.DepthOrArraySize = 1u;
+        bd.MipLevels = 1u;
+        bd.Format = DXGI_FORMAT_UNKNOWN;
+        bd.SampleDesc = {1u, 0u};
+        bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        Microsoft::WRL::ComPtr<ID3D12Resource> buf;
+        if (FAILED(device->CreateCommittedResource(
+                &hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ,
+                nullptr, IID_PPV_ARGS(buf.GetAddressOf()))) || !buf) {
+            return {};
+        }
+        uint8_t* mapped = nullptr;
+        D3D12_RANGE noRead{0u, 0u};
+        if (FAILED(buf->Map(0u, &noRead, reinterpret_cast<void**>(&mapped))) || !mapped) {
+            return {};
+        }
+        for (UINT y = 0u; y < kTexH; ++y) {
+            auto* row = reinterpret_cast<uint32_t*>(mapped + fp.Offset + UINT64{y} * fp.Footprint.RowPitch);
+            for (UINT x = 0u; x < kTexW; ++x) {
+                row[x] = makeCanaryPixel(seed, x, y);
+            }
+        }
+        buf->Unmap(0u, nullptr);
+        return buf;
+    };
+
+    auto createReadback = [&]() -> Microsoft::WRL::ComPtr<ID3D12Resource> {
+        D3D12_HEAP_PROPERTIES hp = MakeHeapProps(D3D12_HEAP_TYPE_READBACK);
+        D3D12_RESOURCE_DESC bd{};
+        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        bd.Width = totalCopyBytes;
+        bd.Height = 1u;
+        bd.DepthOrArraySize = 1u;
+        bd.MipLevels = 1u;
+        bd.Format = DXGI_FORMAT_UNKNOWN;
+        bd.SampleDesc = {1u, 0u};
+        bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        Microsoft::WRL::ComPtr<ID3D12Resource> buf;
+        if (FAILED(device->CreateCommittedResource(
+                &hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST,
+                nullptr, IID_PPV_ARGS(buf.GetAddressOf()))) || !buf) {
+            return {};
+        }
+        return buf;
+    };
+
+    auto verifyReadbackCanary = [&](ID3D12Resource* rb, uint32_t seed) -> bool {
+        if (!rb) return false;
+        const uint8_t* mapped = nullptr;
+        D3D12_RANGE fullRead{0u, static_cast<SIZE_T>(totalCopyBytes)};
+        if (FAILED(rb->Map(0u, &fullRead, reinterpret_cast<void**>(const_cast<uint8_t**>(&mapped)))) || !mapped) {
+            return false;
+        }
+        bool ok = true;
+        for (UINT y = 0u; y < kTexH && ok; ++y) {
+            const auto* row = reinterpret_cast<const uint32_t*>(mapped + fp.Offset + UINT64{y} * fp.Footprint.RowPitch);
+            for (UINT x = 0u; x < kTexW; ++x) {
+                if (row[x] != makeCanaryPixel(seed, x, y)) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        D3D12_RANGE noWrite{0u, 0u};
+        rb->Unmap(0u, &noWrite);
+        return ok;
+    };
+
+    auto emitTransition = [](ID3D12GraphicsCommandList* cmd, ID3D12Resource* res,
+                             D3D12_RESOURCE_STATES beforeSt, D3D12_RESOURCE_STATES afterSt) noexcept {
+        if (beforeSt == afterSt) return;
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = res;
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b.Transition.StateBefore = beforeSt;
+        b.Transition.StateAfter = afterSt;
+        cmd->ResourceBarrier(1u, &b);
+    };
+
+    auto emitAliasing = [](ID3D12GraphicsCommandList* cmd, ID3D12Resource* beforeRes,
+                           ID3D12Resource* afterRes) noexcept {
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+        b.Aliasing.pResourceBefore = beforeRes;
+        b.Aliasing.pResourceAfter = afterRes;
+        cmd->ResourceBarrier(1u, &b);
+    };
+
+    auto copyUploadToTex = [&](ID3D12GraphicsCommandList* cmd, ID3D12Resource* up, ID3D12Resource* tex) noexcept {
+        D3D12_TEXTURE_COPY_LOCATION src{};
+        src.pResource = up;
+        src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        src.PlacedFootprint = fp;
+        D3D12_TEXTURE_COPY_LOCATION dst{};
+        dst.pResource = tex;
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        dst.SubresourceIndex = 0u;
+        cmd->CopyTextureRegion(&dst, 0u, 0u, 0u, &src, nullptr);
+    };
+
+    auto copyTexToReadback = [&](ID3D12GraphicsCommandList* cmd, ID3D12Resource* tex, ID3D12Resource* rb) noexcept {
+        D3D12_TEXTURE_COPY_LOCATION src{};
+        src.pResource = tex;
+        src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        src.SubresourceIndex = 0u;
+        D3D12_TEXTURE_COPY_LOCATION dst{};
+        dst.pResource = rb;
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        dst.PlacedFootprint = fp;
+        cmd->CopyTextureRegion(&dst, 0u, 0u, 0u, &src, nullptr);
+    };
+
+    struct C02FakePfn {
+        struct Entry {
+            UINT64 va = 0ull;
+            UINT64 firstPfn = 0ull;
+            UINT64 bytes = 0ull;
+        };
+        static std::vector<Entry>& Entries() noexcept {
+            static std::vector<Entry> s_entries;
+            return s_entries;
+        }
+        static std::atomic<UINT64>& Gen() noexcept {
+            static std::atomic<UINT64> s_gen{100ull};
+            return s_gen;
+        }
+        static std::atomic<uint32_t>& BatchCalls() noexcept {
+            static std::atomic<uint32_t> s_calls{0u};
+            return s_calls;
+        }
+        static std::atomic<bool>& ForceGenFail() noexcept {
+            static std::atomic<bool> s_fail{false};
+            return s_fail;
+        }
+        static std::atomic<bool>& ForceBatchFail() noexcept {
+            static std::atomic<bool> s_fail{false};
+            return s_fail;
+        }
+        static BOOL WINAPI QueryGen(UINT64* outGen) noexcept {
+            if (!outGen || ForceGenFail().load(std::memory_order_acquire)) return FALSE;
+            *outGen = Gen().load(std::memory_order_acquire);
+            return TRUE;
+        }
+        static BOOL WINAPI QueryBatch(
+            const XMemCompatPhysicalAliasQuery* queries, UINT32 queryCount,
+            XMemCompatPhysicalLayoutSpan* outSpans, UINT32 maxSpans,
+            XMemCompatPhysicalAliasSlice* outSlices, UINT32* requiredCount,
+            UINT64* outMappingGen) noexcept {
+            if (outSpans == nullptr) {
+                BatchCalls().fetch_add(1u, std::memory_order_relaxed);
+            }
+            if (!queries || !outSlices || !requiredCount || !outMappingGen ||
+                ForceBatchFail().load(std::memory_order_acquire)) {
+                return FALSE;
+            }
+            std::vector<XMemCompatPhysicalLayoutSpan> built;
+            std::vector<XMemCompatPhysicalAliasSlice> slices(queryCount);
+            for (UINT32 i = 0u; i < queryCount; ++i) {
+                const UINT32 first = static_cast<UINT32>(built.size());
+                for (const auto& e : Entries()) {
+                    if (e.va == queries[i].startTitleVa) {
+                        XMemCompatPhysicalLayoutSpan sp{};
+                        sp.cpuVa = e.va;
+                        sp.firstPfn = e.firstPfn;
+                        sp.bytes = e.bytes;
+                        built.push_back(sp);
+                    }
+                }
+                slices[i] = {first, static_cast<UINT32>(built.size() - first)};
+            }
+            *requiredCount = static_cast<UINT32>(built.size());
+            *outMappingGen = Gen().load(std::memory_order_acquire);
+            if (!outSpans || maxSpans < built.size()) return FALSE;
+            for (size_t i = 0u; i < built.size(); ++i) outSpans[i] = built[i];
+            for (UINT32 i = 0u; i < queryCount; ++i) outSlices[i] = slices[i];
+            return TRUE;
+        }
+    };
+
+    C02FakePfn::ForceGenFail().store(false, std::memory_order_release);
+    C02FakePfn::ForceBatchFail().store(false, std::memory_order_release);
+    C02FakePfn::BatchCalls().store(0u, std::memory_order_release);
+
+    // Subtest A: Real GPU bidirectional write/read + PFN-disjoint non-clobber + in-flight
+    // command list across same-region PFN remap and verified heap retirement symmetry.
+    {
+        constexpr UINT64 kPoolBase = 0x600000000ull;
+        constexpr UINT64 kPoolSize = 128ull * 1024ull * 1024ull;
+        constexpr UINT64 kVaA      = kPoolBase + 0x00000000ull; // PFNs [1000..1016)
+        constexpr UINT64 kVaAlias  = kPoolBase + 0x00100000ull; // PFNs [1000..1016) (overlaps A)
+        constexpr UINT64 kVaB      = kPoolBase + 0x00200000ull; // PFNs [2000..2016) (disjoint from A/Alias)
+        constexpr UINT64 kVaG2A    = kPoolBase + 0x00300000ull; // Gen-2 PFNs [9000..9016)
+        constexpr UINT64 kVaG2B    = kPoolBase + 0x00400000ull; // Gen-2 PFNs [9100..9116)
+
+        C02FakePfn::Gen().store(100ull, std::memory_order_release);
+        C02FakePfn::Entries() = {
+            {kVaA,     1000ull, 65536ull},
+            {kVaAlias, 1000ull, 65536ull},
+            {kVaB,     2000ull, 65536ull},
+        };
+
+        ScarlettAliasPoolHeap::Config cfg{};
+        cfg.physicalLayoutProvider = {&C02FakePfn::QueryBatch, &C02FakePfn::QueryGen};
+        auto pool = std::make_shared<ScarlettAliasPoolHeap>(cfg);
+
+        const uint64_t idA     = pool->RegisterCandidate(kPoolBase, kPoolSize, kVaA, 65536ull, rtDesc, rtDesc.Format);
+        const uint64_t idAlias = pool->RegisterCandidate(kPoolBase, kPoolSize, kVaAlias, 65536ull, rtDesc, rtDesc.Format);
+        const uint64_t idB     = pool->RegisterCandidate(kPoolBase, kPoolSize, kVaB, 65536ull, uavDesc, uavDesc.Format);
+        CHECK(idA && idAlias && idB);
+
+        auto placeTex = [&](uint64_t cid, const D3D12_RESOURCE_DESC& d, const D3D12_CLEAR_VALUE* cv,
+                            Microsoft::WRL::ComPtr<ID3D12Heap>& outH, UINT64& outOff, UINT64& outOwn,
+                            uint64_t& outSid, Microsoft::WRL::ComPtr<ID3D12Resource>& outRes) -> bool {
+            if (!pool->TryAcquirePlacement(*device.Get(), cid, d, d.Format, outH, outOff, outOwn, &outSid) || !outH) {
+                return false;
+            }
+            const HRESULT hr = device->CreatePlacedResource(
+                outH.Get(), outOff, &d, D3D12_RESOURCE_STATE_COMMON, cv, IID_PPV_ARGS(outRes.GetAddressOf()));
+            if (FAILED(hr) || !outRes) return false;
+            return ScarlettAliasPoolHeap::AttachPlacedMetadata(outRes.Get(), outH.Get(), outSid, outOff);
+        };
+
+        Microsoft::WRL::ComPtr<ID3D12Heap> hA, hAlias, hB;
+        UINT64 offA = 0, ownA = 0, offAlias = 0, ownAlias = 0, offB = 0, ownB = 0;
+        uint64_t sidA = 0, sidAlias = 0, sidB = 0;
+        Microsoft::WRL::ComPtr<ID3D12Resource> texA, texAlias, texB;
+        CHECK(placeTex(idA, rtDesc, &rtClear, hA, offA, ownA, sidA, texA));
+        CHECK(placeTex(idAlias, rtDesc, &rtClear, hAlias, offAlias, ownAlias, sidAlias, texAlias));
+        CHECK(placeTex(idB, uavDesc, nullptr, hB, offB, ownB, sidB, texB));
+        CHECK(hA.Get() == hAlias.Get() && offA == offAlias && sidA == sidAlias);
+        if (hA.Get() == hB.Get()) {
+            CHECK(offA + ownA <= offB || offB + ownB <= offA);
+        }
+        // Drop local heap refs immediately so PlacedResourceTag + layouts_ are sole owners.
+        hA.Reset(); hAlias.Reset(); hB.Reset();
+
+        const auto gen1Stats = pool->SnapshotStats();
+        const UINT64 h1Count = gen1Stats.liveHeapCount;
+        const UINT64 h1Bytes = gen1Stats.liveHeapBytes;
+        CHECK(h1Count >= 1ull && h1Bytes > 0ull);
+        CHECK(gen1Stats.placedRtDsTextures == 2ull && gen1Stats.placedNonRtTextures == 1ull);
+        CHECK(gen1Stats.retiredHeapCount == 0ull && gen1Stats.retiredHeapBytes == 0ull);
+        CHECK(gen1Stats.lastLayoutTier == 1ull || gen1Stats.lastLayoutTier == 2ull);
+
+        auto upA1    = createUploadWithCanary(0x1111u);
+        auto upAlias = createUploadWithCanary(0x2222u);
+        auto upA2    = createUploadWithCanary(0x3333u);
+        auto upB     = createUploadWithCanary(0x4444u);
+        auto upG2A   = createUploadWithCanary(0x5555u);
+        auto upG2B   = createUploadWithCanary(0x6666u);
+        auto rbA1    = createReadback();
+        auto rbAlias = createReadback();
+        auto rbA2    = createReadback();
+        auto rbB     = createReadback();
+        auto rbG2A   = createReadback();
+        auto rbG2B   = createReadback();
+        CHECK(upA1 && upAlias && upA2 && upB && upG2A && upG2B);
+        CHECK(rbA1 && rbAlias && rbA2 && rbB && rbG2A && rbG2B);
+
+        // Record cmdGen1 (bidirectional TexA <-> TexAlias aliasing + PFN-disjoint TexB preservation)
+        // WITHOUT submitting yet so cmdGen1 is still live across the Gen-1 -> Gen-2 pool remap!
+        Microsoft::WRL::ComPtr<ID3D12CommandAllocator> alloc1, alloc2;
+        Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> cmd1, cmd2;
+        CHECK(SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(alloc1.GetAddressOf()))));
+        CHECK(SUCCEEDED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc1.Get(), nullptr, IID_PPV_ARGS(cmd1.GetAddressOf()))));
+
+        emitAliasing(cmd1.Get(), nullptr, texB.Get());
+        emitTransition(cmd1.Get(), texB.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        copyUploadToTex(cmd1.Get(), upB.Get(), texB.Get());
+        emitTransition(cmd1.Get(), texB.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+
+        emitAliasing(cmd1.Get(), nullptr, texA.Get());
+        emitTransition(cmd1.Get(), texA.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        cmd1->DiscardResource(texA.Get(), nullptr);
+        emitTransition(cmd1.Get(), texA.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST);
+        copyUploadToTex(cmd1.Get(), upA1.Get(), texA.Get());
+        emitTransition(cmd1.Get(), texA.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        copyTexToReadback(cmd1.Get(), texA.Get(), rbA1.Get());
+        emitTransition(cmd1.Get(), texA.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+
+        emitAliasing(cmd1.Get(), texA.Get(), texAlias.Get());
+        emitTransition(cmd1.Get(), texAlias.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        cmd1->DiscardResource(texAlias.Get(), nullptr);
+        emitTransition(cmd1.Get(), texAlias.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST);
+        copyUploadToTex(cmd1.Get(), upAlias.Get(), texAlias.Get());
+        emitTransition(cmd1.Get(), texAlias.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        copyTexToReadback(cmd1.Get(), texAlias.Get(), rbAlias.Get());
+        emitTransition(cmd1.Get(), texAlias.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+
+        emitAliasing(cmd1.Get(), texAlias.Get(), texA.Get());
+        emitTransition(cmd1.Get(), texA.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        cmd1->DiscardResource(texA.Get(), nullptr);
+        emitTransition(cmd1.Get(), texA.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST);
+        copyUploadToTex(cmd1.Get(), upA2.Get(), texA.Get());
+        emitTransition(cmd1.Get(), texA.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        copyTexToReadback(cmd1.Get(), texA.Get(), rbA2.Get());
+        emitTransition(cmd1.Get(), texA.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+
+        // Read back PFN-disjoint neighbor texB AFTER all TexA <-> TexAlias writes.
+        copyTexToReadback(cmd1.Get(), texB.Get(), rbB.Get());
+        emitTransition(cmd1.Get(), texB.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+        CHECK(SUCCEEDED(cmd1->Close()));
+
+        // Trigger same-region PFN remap WHILE cmd1 (referencing Gen-1 heap H1) has not even executed!
+        C02FakePfn::Entries() = {
+            {kVaG2A, 9000ull, 65536ull},
+            {kVaG2B, 9100ull, 65536ull},
+        };
+        C02FakePfn::Gen().store(200ull, std::memory_order_release);
+        const uint64_t idG2A = pool->RegisterCandidate(kPoolBase, kPoolSize, kVaG2A, 65536ull, rtDesc, rtDesc.Format);
+        const uint64_t idG2B = pool->RegisterCandidate(kPoolBase, kPoolSize, kVaG2B, 65536ull, uavDesc, uavDesc.Format);
+        Microsoft::WRL::ComPtr<ID3D12Heap> hG2A, hG2B;
+        UINT64 offG2A = 0, ownG2A = 0, offG2B = 0, ownG2B = 0;
+        uint64_t sidG2A = 0, sidG2B = 0;
+        Microsoft::WRL::ComPtr<ID3D12Resource> texG2A, texG2B;
+        CHECK(placeTex(idG2A, rtDesc, &rtClear, hG2A, offG2A, ownG2A, sidG2A, texG2A));
+        CHECK(placeTex(idG2B, uavDesc, nullptr, hG2B, offG2B, ownG2B, sidG2B, texG2B));
+        CHECK(sidG2A != sidA && sidG2B != sidB);
+        hG2A.Reset(); hG2B.Reset();
+
+        const auto gen2Stats = pool->SnapshotStats();
+        CHECK(gen2Stats.currentPlacementGen == 2ull && gen2Stats.poolResets == 1ull);
+        CHECK(gen2Stats.liveHeapCount > h1Count && gen2Stats.liveHeapBytes > h1Bytes);
+        CHECK(gen2Stats.retiredHeapCount == 0ull);
+        const UINT64 h2Count = gen2Stats.liveHeapCount - h1Count;
+        const UINT64 h2Bytes = gen2Stats.liveHeapBytes - h1Bytes;
+
+        CHECK(SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(alloc2.GetAddressOf()))));
+        CHECK(SUCCEEDED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc2.Get(), nullptr, IID_PPV_ARGS(cmd2.GetAddressOf()))));
+        emitAliasing(cmd2.Get(), nullptr, texG2A.Get());
+        emitTransition(cmd2.Get(), texG2A.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        cmd2->DiscardResource(texG2A.Get(), nullptr);
+        emitTransition(cmd2.Get(), texG2A.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST);
+        copyUploadToTex(cmd2.Get(), upG2A.Get(), texG2A.Get());
+        emitTransition(cmd2.Get(), texG2A.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        copyTexToReadback(cmd2.Get(), texG2A.Get(), rbG2A.Get());
+        emitTransition(cmd2.Get(), texG2A.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+
+        emitAliasing(cmd2.Get(), nullptr, texG2B.Get());
+        emitTransition(cmd2.Get(), texG2B.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        copyUploadToTex(cmd2.Get(), upG2B.Get(), texG2B.Get());
+        emitTransition(cmd2.Get(), texG2B.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        copyTexToReadback(cmd2.Get(), texG2B.Get(), rbG2B.Get());
+        emitTransition(cmd2.Get(), texG2B.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+        CHECK(SUCCEEDED(cmd2->Close()));
+
+        // Execute BOTH Gen-1 (remapped-away) and Gen-2 lists on real GPU and fence-wait!
+        ID3D12CommandList* list1 = cmd1.Get();
+        queue->ExecuteCommandLists(1u, &list1);
+        const UINT64 f1 = ++fenceValue;
+        CHECK(SUCCEEDED(queue->Signal(fence.Get(), f1)));
+        ID3D12CommandList* list2 = cmd2.Get();
+        queue->ExecuteCommandLists(1u, &list2);
+        const UINT64 f2 = ++fenceValue;
+        CHECK(SUCCEEDED(queue->Signal(fence.Get(), f2)));
+        CHECK(waitFence(f2));
+
+        CHECK(verifyReadbackCanary(rbA1.Get(), 0x1111u));
+        CHECK(verifyReadbackCanary(rbAlias.Get(), 0x2222u));
+        CHECK(verifyReadbackCanary(rbA2.Get(), 0x3333u));
+        CHECK(verifyReadbackCanary(rbB.Get(), 0x4444u));
+        CHECK(verifyReadbackCanary(rbG2A.Get(), 0x5555u));
+        CHECK(verifyReadbackCanary(rbG2B.Get(), 0x6666u));
+
+        // Release Gen-1 list + resources after fence -> Gen-1 heap(s) retire cleanly while Gen-2 stays live!
+        cmd1.Reset(); alloc1.Reset();
+        texA.Reset(); texAlias.Reset(); texB.Reset();
+        const auto afterG1Retire = pool->SnapshotStats();
+        CHECK(afterG1Retire.liveHeapCount == h2Count);
+        CHECK(afterG1Retire.liveHeapBytes == h2Bytes);
+        CHECK(afterG1Retire.retiredHeapCount == h1Count);
+        CHECK(afterG1Retire.retiredHeapBytes == h1Bytes);
+
+        // Release Gen-2 list + resources -> 100% symmetric retirement!
+        cmd2.Reset(); alloc2.Reset();
+        texG2A.Reset(); texG2B.Reset();
+        const auto afterAllRetire = pool->SnapshotStats();
+        CHECK(afterAllRetire.liveHeapCount == 0ull);
+        CHECK(afterAllRetire.liveHeapBytes == 0ull);
+        CHECK(afterAllRetire.retiredHeapCount == h1Count + h2Count);
+        CHECK(afterAllRetire.retiredHeapBytes == h1Bytes + h2Bytes);
+        CHECK(afterAllRetire.retiredHeapBytes == afterAllRetire.cumulativeHeapBytes);
+    }
+
+    // Subtest B: Tier-1 forced 2-texture heap segregation real-GPU canary & retirement check.
+    {
+        constexpr UINT64 kT1Base = 0x700000000ull;
+        constexpr UINT64 kT1Size = 64ull * 1024ull * 1024ull;
+        constexpr UINT64 kVaRt   = kT1Base + 0x00000000ull;
+        constexpr UINT64 kVaNrt  = kT1Base + 0x00100000ull;
+        C02FakePfn::Gen().store(300ull, std::memory_order_release);
+        C02FakePfn::Entries() = {
+            {kVaRt,  12000ull, 65536ull},
+            {kVaNrt, 12000ull, 65536ull},
+        };
+        ScarlettAliasPoolHeap::Config t1Cfg{};
+        t1Cfg.physicalLayoutProvider = {&C02FakePfn::QueryBatch, &C02FakePfn::QueryGen};
+        t1Cfg.maxResourceHeapTier = D3D12_RESOURCE_HEAP_TIER_1;
+        auto t1Pool = std::make_shared<ScarlettAliasPoolHeap>(t1Cfg);
+        const uint64_t idRt  = t1Pool->RegisterCandidate(kT1Base, kT1Size, kVaRt, 65536ull, rtDesc, rtDesc.Format);
+        const uint64_t idNrt = t1Pool->RegisterCandidate(kT1Base, kT1Size, kVaNrt, 65536ull, uavDesc, uavDesc.Format);
+        Microsoft::WRL::ComPtr<ID3D12Heap> hRt, hNrt;
+        UINT64 oRt = 0, wRt = 0, oNrt = 0, wNrt = 0;
+        uint64_t sRt = 0, sNrt = 0;
+        Microsoft::WRL::ComPtr<ID3D12Resource> rRt, rNrt;
+        CHECK(t1Pool->TryAcquirePlacement(*device.Get(), idRt, rtDesc, rtDesc.Format, hRt, oRt, wRt, &sRt) && hRt);
+        CHECK(SUCCEEDED(device->CreatePlacedResource(hRt.Get(), oRt, &rtDesc, D3D12_RESOURCE_STATE_COMMON, &rtClear, IID_PPV_ARGS(rRt.GetAddressOf()))));
+        CHECK(ScarlettAliasPoolHeap::AttachPlacedMetadata(rRt.Get(), hRt.Get(), sRt, oRt));
+        CHECK(t1Pool->TryAcquirePlacement(*device.Get(), idNrt, uavDesc, uavDesc.Format, hNrt, oNrt, wNrt, &sNrt) && hNrt);
+        CHECK(SUCCEEDED(device->CreatePlacedResource(hNrt.Get(), oNrt, &uavDesc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(rNrt.GetAddressOf()))));
+        CHECK(ScarlettAliasPoolHeap::AttachPlacedMetadata(rNrt.Get(), hNrt.Get(), sNrt, oNrt));
+        CHECK(hRt.Get() != hNrt.Get() && sRt != sNrt);
+        hRt.Reset(); hNrt.Reset();
+
+        const auto st = t1Pool->SnapshotStats();
+        CHECK(st.lastLayoutTier == 1ull && st.liveHeapCount == 2ull);
+        CHECK(st.placedRtDsTextures == 1ull && st.placedNonRtTextures == 1ull);
+
+        auto upRt = createUploadWithCanary(0x7777u);
+        auto upNrt = createUploadWithCanary(0x8888u);
+        auto rbRt = createReadback();
+        auto rbNrt = createReadback();
+        Microsoft::WRL::ComPtr<ID3D12CommandAllocator> alloc;
+        Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> cmd;
+        CHECK(SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(alloc.GetAddressOf()))));
+        CHECK(SUCCEEDED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(cmd.GetAddressOf()))));
+        emitAliasing(cmd.Get(), nullptr, rRt.Get());
+        emitTransition(cmd.Get(), rRt.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        cmd->DiscardResource(rRt.Get(), nullptr);
+        emitTransition(cmd.Get(), rRt.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST);
+        emitAliasing(cmd.Get(), nullptr, rNrt.Get());
+        emitTransition(cmd.Get(), rNrt.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        copyUploadToTex(cmd.Get(), upRt.Get(), rRt.Get());
+        copyUploadToTex(cmd.Get(), upNrt.Get(), rNrt.Get());
+        emitTransition(cmd.Get(), rRt.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        emitTransition(cmd.Get(), rNrt.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        copyTexToReadback(cmd.Get(), rRt.Get(), rbRt.Get());
+        copyTexToReadback(cmd.Get(), rNrt.Get(), rbNrt.Get());
+        CHECK(SUCCEEDED(cmd->Close()));
+        ID3D12CommandList* list = cmd.Get();
+        queue->ExecuteCommandLists(1u, &list);
+        const UINT64 ft = ++fenceValue;
+        CHECK(SUCCEEDED(queue->Signal(fence.Get(), ft)));
+        CHECK(waitFence(ft));
+        CHECK(verifyReadbackCanary(rbRt.Get(), 0x7777u));
+        CHECK(verifyReadbackCanary(rbNrt.Get(), 0x8888u));
+        cmd.Reset(); alloc.Reset(); rRt.Reset(); rNrt.Reset();
+        const auto t1End = t1Pool->SnapshotStats();
+        CHECK(t1End.liveHeapCount == 0ull && t1End.liveHeapBytes == 0ull);
+        CHECK(t1End.retiredHeapCount == 2ull && t1End.retiredHeapBytes == t1End.cumulativeHeapBytes);
+    }
+
+    // Subtest C: Pre-batch same-VA partial/sub-page overlap reject (0 ExecuteLayoutBatch calls),
+    // ERROR_BUSY zero-candidate-leak, cross-pool distinct storage IDs, and M01 fallback stats.
+    {
+        constexpr UINT64 kP1Base = 0x800000000ull;
+        constexpr UINT64 kP1Size = 64ull * 1024ull * 1024ull;
+        constexpr UINT64 kP2Base = 0x900000000ull;
+        constexpr UINT64 kP2Size = 64ull * 1024ull * 1024ull;
+        constexpr UINT64 kVa1    = kP1Base + 0x00000000ull;
+        constexpr UINT64 kVa2    = kP1Base + 0x00100000ull;
+        C02FakePfn::Gen().store(500ull, std::memory_order_release);
+        C02FakePfn::Entries() = {
+            {kVa1, 30000ull, 65536ull},
+            {kVa2, 30000ull, 65536ull},
+        };
+        ScarlettAliasPoolHeap::Config cfg{};
+        cfg.physicalLayoutProvider = {&C02FakePfn::QueryBatch, &C02FakePfn::QueryGen};
+        auto pool = std::make_shared<ScarlettAliasPoolHeap>(cfg);
+        ScarlettAliasPoolHeap::RegisterPrimaryInstance(pool);
+
+        const uint64_t id1 = pool->RegisterCandidate(kP1Base, kP1Size, kVa1, 65536ull, rtDesc, rtDesc.Format);
+        const uint64_t id2 = pool->RegisterCandidate(kP1Base, kP1Size, kVa2, 65536ull, rtDesc, rtDesc.Format);
+        Microsoft::WRL::ComPtr<ID3D12Heap> h1, h2;
+        UINT64 o1 = 0, w1 = 0, o2 = 0, w2 = 0;
+        uint64_t sidP1 = 0, sidP1b = 0;
+        Microsoft::WRL::ComPtr<ID3D12Resource> r1, r2;
+        CHECK(pool->TryAcquirePlacement(*device.Get(), id1, rtDesc, rtDesc.Format, h1, o1, w1, &sidP1) && h1);
+        CHECK(SUCCEEDED(device->CreatePlacedResource(h1.Get(), o1, &rtDesc, D3D12_RESOURCE_STATE_COMMON, &rtClear, IID_PPV_ARGS(r1.GetAddressOf()))));
+        CHECK(ScarlettAliasPoolHeap::AttachPlacedMetadata(r1.Get(), h1.Get(), sidP1, o1));
+        CHECK(pool->TryAcquirePlacement(*device.Get(), id2, rtDesc, rtDesc.Format, h2, o2, w2, &sidP1b) && h2);
+        CHECK(SUCCEEDED(device->CreatePlacedResource(h2.Get(), o2, &rtDesc, D3D12_RESOURCE_STATE_COMMON, &rtClear, IID_PPV_ARGS(r2.GetAddressOf()))));
+        CHECK(ScarlettAliasPoolHeap::AttachPlacedMetadata(r2.Get(), h2.Get(), sidP1b, o2));
+        h1.Reset(); h2.Reset();
+        CHECK(pool->SnapshotStats().liveMemberCount == 0ull);
+
+        // Register 3 conflicting late candidates (exact same VA, partial overlap, sub-4K page share).
+        const uint64_t cExact   = pool->RegisterCandidate(kP1Base, kP1Size, kVa1, 65536ull, uavDesc, uavDesc.Format);
+        const uint64_t cPartial = pool->RegisterCandidate(kP1Base, kP1Size, kVa1 + 32768ull, 65536ull, uavDesc, uavDesc.Format);
+        const uint64_t cSubPage = pool->RegisterCandidate(kP1Base, kP1Size, kVa1 + 2048ull, 2048ull, uavDesc, uavDesc.Format);
+        C02FakePfn::BatchCalls().store(0u, std::memory_order_release);
+        Microsoft::WRL::ComPtr<ID3D12Heap> hDrop;
+        UINT64 oDrop = 0, wDrop = 0;
+        CHECK(!pool->TryAcquirePlacement(*device.Get(), cExact, uavDesc, uavDesc.Format, hDrop, oDrop, wDrop));
+        CHECK(!pool->TryAcquirePlacement(*device.Get(), cPartial, uavDesc, uavDesc.Format, hDrop, oDrop, wDrop));
+        CHECK(!pool->TryAcquirePlacement(*device.Get(), cSubPage, uavDesc, uavDesc.Format, hDrop, oDrop, wDrop));
+        CHECK(C02FakePfn::BatchCalls().load(std::memory_order_acquire) == 0u);
+        const auto afterPreRej = pool->SnapshotStats();
+        CHECK(afterPreRej.sameVaRejectedCount == 3ull);
+        CHECK(afterPreRej.busyCount == 0ull);
+        CHECK(afterPreRej.liveMemberCount == 0ull);
+
+        // Inject ERROR_BUSY on QueryGen for a non-conflicting late candidate -> zero candidate leak!
+        const uint64_t cBusyLate = pool->RegisterCandidate(kP1Base, kP1Size, kP1Base + 0x00300000ull, 65536ull, uavDesc, uavDesc.Format);
+        C02FakePfn::ForceGenFail().store(true, std::memory_order_release);
+        CHECK(!pool->TryAcquirePlacement(*device.Get(), cBusyLate, uavDesc, uavDesc.Format, hDrop, oDrop, wDrop));
+        C02FakePfn::ForceGenFail().store(false, std::memory_order_release);
+        CHECK(pool->SnapshotStats().busyCount == 1ull);
+        CHECK(pool->SnapshotStats().liveMemberCount == 0ull);
+
+        // Inject ERROR_BUSY on QueryBatch on a fresh reservation (Pool2) -> zero seed candidate leak!
+        C02FakePfn::Gen().store(600ull, std::memory_order_release);
+        C02FakePfn::Entries() = {
+            {kP2Base + 0x00000000ull, 40000ull, 65536ull},
+            {kP2Base + 0x00100000ull, 40000ull, 65536ull},
+        };
+        const uint64_t p2Busy1 = pool->RegisterCandidate(kP2Base, kP2Size, kP2Base + 0x00000000ull, 65536ull, rtDesc, rtDesc.Format);
+        const uint64_t p2Busy2 = pool->RegisterCandidate(kP2Base, kP2Size, kP2Base + 0x00100000ull, 65536ull, rtDesc, rtDesc.Format);
+        C02FakePfn::ForceBatchFail().store(true, std::memory_order_release);
+        CHECK(!pool->TryAcquirePlacement(*device.Get(), p2Busy1, rtDesc, rtDesc.Format, hDrop, oDrop, wDrop));
+        C02FakePfn::ForceBatchFail().store(false, std::memory_order_release);
+        CHECK(pool->SnapshotStats().busyCount == 2ull);
+        CHECK(pool->SnapshotStats().liveMemberCount == 1ull); // p2Busy1 erased; only p2Busy2 remains.
+
+        // Place fresh pair in Pool2 -> cross-pool distinct physicalStorageId!
+        const uint64_t p2Ok = pool->RegisterCandidate(kP2Base, kP2Size, kP2Base + 0x00000000ull, 65536ull, rtDesc, rtDesc.Format);
+        Microsoft::WRL::ComPtr<ID3D12Heap> hP2a, hP2b;
+        UINT64 oP2a = 0, wP2a = 0, oP2b = 0, wP2b = 0;
+        uint64_t sidP2a = 0, sidP2b = 0;
+        Microsoft::WRL::ComPtr<ID3D12Resource> rP2a, rP2b;
+        CHECK(pool->TryAcquirePlacement(*device.Get(), p2Ok, rtDesc, rtDesc.Format, hP2a, oP2a, wP2a, &sidP2a) && hP2a);
+        CHECK(SUCCEEDED(device->CreatePlacedResource(hP2a.Get(), oP2a, &rtDesc, D3D12_RESOURCE_STATE_COMMON, &rtClear, IID_PPV_ARGS(rP2a.GetAddressOf()))));
+        CHECK(ScarlettAliasPoolHeap::AttachPlacedMetadata(rP2a.Get(), hP2a.Get(), sidP2a, oP2a));
+        CHECK(pool->TryAcquirePlacement(*device.Get(), p2Busy2, rtDesc, rtDesc.Format, hP2b, oP2b, wP2b, &sidP2b) && hP2b);
+        CHECK(SUCCEEDED(device->CreatePlacedResource(hP2b.Get(), oP2b, &rtDesc, D3D12_RESOURCE_STATE_COMMON, &rtClear, IID_PPV_ARGS(rP2b.GetAddressOf()))));
+        CHECK(ScarlettAliasPoolHeap::AttachPlacedMetadata(rP2b.Get(), hP2b.Get(), sidP2b, oP2b));
+        CHECK(sidP2a != 0ull && sidP2a == sidP2b && sidP2a != sidP1);
+        hP2a.Reset(); hP2b.Reset();
+
+        pool->RecordStandaloneFallback(65536ull);
+        const auto m01Stats = pool->SnapshotStats();
+        CHECK(m01Stats.standaloneFallbackCount == 1ull && m01Stats.standaloneFallbackBytes == 65536ull);
+        std::string telLine;
+        ScarlettAliasPoolHeap::AppendAliasPoolTelemetryLine(telLine);
+        CHECK(telLine.find("rt=") != std::string::npos);
+        CHECK(telLine.find("nrt=") != std::string::npos);
+        CHECK(telLine.find("tier=") != std::string::npos);
+        CHECK(telLine.find("ret=") != std::string::npos);
+        CHECK(telLine.find("fb=1/") != std::string::npos);
+
+        r1.Reset(); r2.Reset(); rP2a.Reset(); rP2b.Reset();
+        CHECK(pool->SnapshotStats().liveHeapCount == 0ull);
+        CHECK(pool->SnapshotStats().liveMemberCount == 0ull);
+    }
+
+    C02FakePfn::Entries().clear();
+    std::puts("PASS: C02 alias-pool real-GPU oracles (bidirectional canary, in-flight remap/retire, Tier-1, pre-batch VA reject, zero-leak)");
+    const int delta = g_failures - before;
+    return delta == 0
+        ? test_runner::CaseResult::Pass()
+        : test_runner::CaseResult::Fail(std::to_string(delta) + " check failure(s)");
+}
+
 template <void (*Fn)() noexcept>
 test_runner::CaseResult WrapVoidCase(const test_runner::CaseContext&) {
     const int before = g_failures;
@@ -2217,7 +2868,9 @@ int wmain(int argc, wchar_t** argv) {
         {"alias_pool_gpu", "alias_pool", nullptr, kDepGpu, true, false, false,
          "ScarlettAliasPoolHeap GPU oracles (PFN, buffers, late, remap, Tier-1, topology)", &TestAliasPoolHeapGpuOracles},
         {"alias_pool_step2_regressions", "alias_pool", nullptr, kDepGpu, true, false, false,
-         "Step 2 M1-1..M1-3 regressions (page-aligned VA, ceil PFN, S_FALSE fallback, global ALIASING)", &TestAliasPoolStep2Regressions},
+         "Step 2 M1-1..M1-3 regressions (page-aligned VA, ceil PFN, direct WritableBufferFamily, global ALIASING)", &TestAliasPoolStep2Regressions},
+        {"alias_pool_c02_gpu_oracles", "alias_pool", nullptr, kDepGpu, true, false, false,
+         "C02 real-GPU bidirectional canary, in-flight remap retirement, Tier-1, pre-batch VA reject, zero-leak", &TestAliasPoolC02GpuOracles},
         {"live_xmem_metadata", "xmem", nullptr, kDepXmem, true, false, false,
          "Live xmem.dll metadata, remap, holes, and alias-pool reservation", &TestLiveXMemMetadata},
     };

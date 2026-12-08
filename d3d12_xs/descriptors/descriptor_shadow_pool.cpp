@@ -1,5 +1,6 @@
 // Out-of-line unaligned raw buffer shadow pool, UAV/clear-view, copy/clear, and Heap helpers.
 #include "../scarlett_descriptor_bridge.h"
+#include "descriptor_xmem_sec_epoch.h"
 #include "../memory/scarlett_mapped_identity.h"
 #include "../memory/scarlett_resource_pool_core.h"
 #include "../memory/scarlett_write_watch_journal.h"
@@ -230,8 +231,9 @@ bool ScarlettDescriptorBridge::PurgeOverflowResource(
     ID3D12Resource* resource, ID3D12Resource* unwrappedAlt) const noexcept
 {
     if (!resource) return false;
+    const bool purgedPlan = PurgeBindingPlanResource(resource, unwrappedAlt);
     auto* const ov = overflowDescriptorCachePtr_.load(std::memory_order_acquire);
-    if (!ov) return false;
+    if (!ov) return purgedPlan;
     const bool profOn = PhaseProfileRuntimeEnabled();
     if (profOn) cpuMirrorStats_.xrayOvPurgeCalls.fetch_add(1ull, std::memory_order_relaxed);
     // Record (resource, unwrappedAlt) into the bounded purge ring with seq_cst fence BEFORE
@@ -251,7 +253,7 @@ bool ScarlettDescriptorBridge::PurgeOverflowResource(
         }
     }
     if (stripeMask[0] == 0ull && stripeMask[1] == 0ull) {
-        return false;
+        return purgedPlan;
     }
     const auto matchesPtr = [&](const ID3D12Resource* p) noexcept -> bool {
         return p != nullptr && (p == resource || (altPtr != nullptr && p == altPtr));
@@ -266,15 +268,17 @@ bool ScarlettDescriptorBridge::PurgeOverflowResource(
                matchesPtr(e.rawTwinShadowEntry.sourceNativeResource.Get());
     }, stripeMask, /*bumpSweepSeq=*/false, /*pendingRawOnly=*/false);
     if (purged && profOn) cpuMirrorStats_.xrayOvPurgeHits.fetch_add(1ull, std::memory_order_relaxed);
-    return purged;
+    return purged || purgedPlan;
 }
 
 void ScarlettDescriptorBridge::InvalidateOverflowPendingContentIds(
     const std::unordered_set<uint32_t>& contentIds,
     UINT64 titleVa, UINT64 titleSizeBytes) const noexcept
 {
+    if (contentIds.empty() && titleVa == 0ull) return;
+    InvalidateBindingPlanPendingContentIds(contentIds, titleVa, titleSizeBytes);
     auto* const ov = overflowDescriptorCachePtr_.load(std::memory_order_acquire);
-    if (!ov || (contentIds.empty() && titleVa == 0ull)) return;
+    if (!ov) return;
     static_cast<void>(SweepOverflowCacheEntries(ov, [&](const OverflowDescriptorCache::Entry& e) noexcept {
         if ((e.flags & OverflowDescriptorCache::kFlagIsPendingRaw) != 0u && !contentIds.empty()) {
             const uint32_t cid = static_cast<uint32_t>(e.key0 & 0xFFFFFFFFull);
@@ -292,11 +296,201 @@ void ScarlettDescriptorBridge::InvalidateOverflowPendingContentIds(
 
 void ScarlettDescriptorBridge::ClearOverflowDescriptorCache() const noexcept
 {
+    ClearBindingPlanCache();
     auto* const ov = overflowDescriptorCachePtr_.load(std::memory_order_acquire);
     if (!ov) return;
     static_cast<void>(SweepOverflowCacheEntries(ov, [](const OverflowDescriptorCache::Entry&) noexcept {
         return true;
     }, nullptr, /*bumpSweepSeq=*/true, /*pendingRawOnly=*/false));
+}
+
+auto ScarlettDescriptorBridge::EnsureBindingPlanCache() const noexcept -> DescriptorBindingPlanCache*
+{
+    if (auto* existing = bindingPlanCachePtr_.load(std::memory_order_acquire)) {
+        return existing;
+    }
+    if (!device_) return nullptr;
+    std::lock_guard<std::mutex> lock(bindingPlanCacheMutex_);
+    if (auto* existing = bindingPlanCachePtr_.load(std::memory_order_acquire)) {
+        return existing;
+    }
+    std::unique_ptr<DescriptorBindingPlanCache> created(new (std::nothrow) DescriptorBindingPlanCache());
+    if (!created) return nullptr;
+    const UINT inc = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    if (inc == 0u) return nullptr;
+    const D3D12_DESCRIPTOR_HEAP_DESC mainDesc{
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        DescriptorBindingPlanCache::kPlanCount * DescriptorBindingPlanCache::kMaxPlanSlots,
+        D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0u};
+    const D3D12_DESCRIPTOR_HEAP_DESC scratchDesc{
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        DescriptorBindingPlanCache::kScratchTables * DescriptorBindingPlanCache::kMaxPlanSlots,
+        D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0u};
+    if (FAILED(device_->CreateDescriptorHeap(&mainDesc, IID_PPV_ARGS(created->stagingHeap.GetAddressOf()))) ||
+        !created->stagingHeap ||
+        FAILED(device_->CreateDescriptorHeap(&scratchDesc, IID_PPV_ARGS(created->scratchHeap.GetAddressOf()))) ||
+        !created->scratchHeap) {
+        return nullptr;
+    }
+    created->stagingStart = created->stagingHeap->GetCPUDescriptorHandleForHeapStart().ptr;
+    created->scratchStart = created->scratchHeap->GetCPUDescriptorHandleForHeapStart().ptr;
+    if (created->stagingStart == 0ull || created->scratchStart == 0ull) return nullptr;
+    created->descIncrement = inc;
+    created->preTags.reset(
+        new (std::nothrow) std::atomic<uint64_t>[DescriptorBindingPlanCache::kPlanCount]{});
+    created->setVictimToggle.reset(
+        new (std::nothrow) uint8_t[DescriptorBindingPlanCache::kSetCount]{});
+    created->entries.reset(
+        new (std::nothrow) DescriptorBindingPlanCache::PlanEntry[DescriptorBindingPlanCache::kPlanCount]{});
+    if (!created->preTags || !created->setVictimToggle || !created->entries) {
+        return nullptr;
+    }
+    DescriptorBindingPlanCache* const raw = created.get();
+    bindingPlanCache_ = std::move(created);
+    bindingPlanCachePtr_.store(raw, std::memory_order_release);
+    return raw;
+}
+
+template <typename PredFn>
+bool ScarlettDescriptorBridge::SweepBindingPlanEntries(
+    DescriptorBindingPlanCache* cache,
+    PredFn&& predicate,
+    uint64_t stripeMask,
+    bool bumpSweepSeq,
+    bool pendingRawOnly) noexcept
+{
+    if (!cache) return false;
+    struct SweepGuard {
+        DescriptorBindingPlanCache* ptr = nullptr;
+        ~SweepGuard() noexcept {
+            if (ptr) ptr->activeSweeps.fetch_sub(1u, std::memory_order_release);
+        }
+    } sweepGuard{};
+    if (bumpSweepSeq) {
+        cache->activeSweeps.fetch_add(1u, std::memory_order_seq_cst);
+        cache->sweepSeq.fetch_add(1ull, std::memory_order_seq_cst);
+        sweepGuard.ptr = cache;
+    }
+    using Cache = DescriptorBindingPlanCache;
+    constexpr uint32_t kPlansPerStripe = Cache::kSetsPerStripe * Cache::kWays;
+    bool purgedAny = false;
+    std::vector<Cache::PlanEntry> retired;
+    uint64_t bits = stripeMask;
+    while (bits != 0ull) {
+        const uint32_t s = static_cast<uint32_t>(std::countr_zero(bits));
+        bits &= bits - 1ull;
+        if (s >= Cache::kStripeCount) break;
+        auto& stripe = cache->stripes[s];
+        if (stripe.activeCount.load(std::memory_order_acquire) == 0u) continue;
+        if (pendingRawOnly && stripe.pendingRawCount.load(std::memory_order_acquire) == 0u) continue;
+        retired.clear();
+        const uint32_t firstPlan = s * kPlansPerStripe;
+        const uint32_t endPlan = firstPlan + kPlansPerStripe;
+        bool removedAnyInStripe = false;
+        {
+            std::unique_lock<descriptor_bridge_detail::SrwLock> writeLock(stripe.lock);
+            for (uint32_t p = firstPlan; p < endPlan; ++p) {
+                auto& e = cache->entries[p];
+                if ((e.flags & Cache::kFlagValid) == 0u) continue;
+                if (!predicate(e)) continue;
+                const bool wasPendingRaw = (e.flags & Cache::kFlagHasPendingRaw) != 0u;
+                cache->preTags[p].store(0ull, std::memory_order_release);
+                try {
+                    retired.push_back(std::move(e));
+                } catch (...) {
+                    // Destroy outside lock if possible; fallback in place on OOM.
+                }
+                e = Cache::PlanEntry{};
+                const uint32_t prev = stripe.activeCount.load(std::memory_order_relaxed);
+                if (prev > 0u) stripe.activeCount.store(prev - 1u, std::memory_order_release);
+                if (wasPendingRaw) {
+                    const uint32_t prevPr = stripe.pendingRawCount.load(std::memory_order_relaxed);
+                    if (prevPr > 0u) stripe.pendingRawCount.store(prevPr - 1u, std::memory_order_release);
+                }
+                removedAnyInStripe = true;
+                purgedAny = true;
+            }
+            if (removedAnyInStripe) {
+                cache->RebuildStripeBloomLocked(s);
+            }
+        }
+        retired.clear();
+    }
+    return purgedAny;
+}
+
+bool ScarlettDescriptorBridge::PurgeBindingPlanResource(
+    ID3D12Resource* resource, ID3D12Resource* unwrappedAlt) const noexcept
+{
+    if (!resource) return false;
+    auto* const cache = bindingPlanCachePtr_.load(std::memory_order_acquire);
+    if (!cache) return false;
+    const ID3D12Resource* const altPtr =
+        (unwrappedAlt != nullptr && unwrappedAlt != resource) ? unwrappedAlt : nullptr;
+    static_cast<void>(cache->RecordPurgedResource(resource, altPtr));
+    uint64_t stripeMask = 0ull;
+    for (uint32_t s = 0u; s < DescriptorBindingPlanCache::kStripeCount; ++s) {
+        const auto& stripe = cache->stripes[s];
+        if (stripe.activeCount.load(std::memory_order_acquire) == 0u) continue;
+        if (DescriptorBindingPlanCache::StripeBloomMayContain(stripe, resource) ||
+            (altPtr != nullptr && DescriptorBindingPlanCache::StripeBloomMayContain(stripe, altPtr))) {
+            stripeMask |= (uint64_t{1} << s);
+        }
+    }
+    if (stripeMask == 0ull) return false;
+    const auto matchesPtr = [&](const ID3D12Resource* p) noexcept -> bool {
+        return p != nullptr && (p == resource || (altPtr != nullptr && p == altPtr));
+    };
+    return SweepBindingPlanEntries(cache, [&](const DescriptorBindingPlanCache::PlanEntry& e) noexcept {
+        for (const auto& r : e.retainedResources) {
+            if (matchesPtr(r.Get())) return true;
+        }
+        return false;
+    }, stripeMask, /*bumpSweepSeq=*/false, /*pendingRawOnly=*/false);
+}
+
+void ScarlettDescriptorBridge::InvalidateBindingPlanPendingContentIds(
+    const std::unordered_set<uint32_t>& contentIds,
+    UINT64 titleVa, UINT64 titleSizeBytes) const noexcept
+{
+    auto* const cache = bindingPlanCachePtr_.load(std::memory_order_acquire);
+    if (!cache || (contentIds.empty() && titleVa == 0ull)) return;
+    static_cast<void>(SweepBindingPlanEntries(cache, [&](const DescriptorBindingPlanCache::PlanEntry& e) noexcept {
+        if ((e.flags & DescriptorBindingPlanCache::kFlagHasPendingRaw) != 0u && !contentIds.empty()) {
+            for (const auto& k : e.stableSlotKeys) {
+                if ((k.w2 >> 56u) == 4u) {
+                    const uint32_t cid = static_cast<uint32_t>(k.w0 >> 32u);
+                    if (cid != 0u && contentIds.find(cid) != contentIds.end()) return true;
+                }
+            }
+        }
+        if (titleVa != 0ull) {
+            for (const uint64_t va : e.viewAddrs) {
+                if (va == 0ull) continue;
+                if (titleSizeBytes == 0ull ? (va == titleVa)
+                                           : (va >= titleVa && va - titleVa < titleSizeBytes)) {
+                    return true;
+                }
+            }
+            for (const auto& pub : e.pendingRawPublications) {
+                if (pub.titleVa == 0ull) continue;
+                if (titleSizeBytes == 0ull ? (pub.titleVa == titleVa)
+                                           : (pub.titleVa >= titleVa && pub.titleVa - titleVa < titleSizeBytes)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }, ~0ull, /*bumpSweepSeq=*/true, /*pendingRawOnly=*/(titleVa == 0ull)));
+}
+
+void ScarlettDescriptorBridge::ClearBindingPlanCache() const noexcept
+{
+    auto* const cache = bindingPlanCachePtr_.load(std::memory_order_acquire);
+    if (!cache) return;
+    static_cast<void>(SweepBindingPlanEntries(cache, [](const DescriptorBindingPlanCache::PlanEntry&) noexcept {
+        return true;
+    }, ~0ull, /*bumpSweepSeq=*/true, /*pendingRawOnly=*/false));
 }
 
 // --- Heap lifecycle and non-trivial metadata helpers ---
@@ -356,6 +550,11 @@ void ScarlettDescriptorBridge::Heap::PublishMirrorRoProofsLocked() const noexcep
             dst.peerPage.store(blk.peerPage, std::memory_order_relaxed);
             dst.roEpoch.store(blk.roEpoch, std::memory_order_relaxed);
             dst.privateAllocBase.store(blk.privateAllocBase, std::memory_order_relaxed);
+            dst.secEpochExpectedSum.store(blk.secEpochExpectedSum, std::memory_order_relaxed);
+            dst.secEpochMappingGen.store(blk.secEpochMappingGen, std::memory_order_relaxed);
+            dst.secEpochSlotId.store(blk.secEpochSlotId, std::memory_order_relaxed);
+            dst.secEpochFirstChunk.store(blk.secEpochFirstChunk, std::memory_order_relaxed);
+            dst.secEpochChunkCount.store(blk.secEpochChunkCount, std::memory_order_relaxed);
             dst.pfnSlot.store(blk.pfnSlot, std::memory_order_relaxed);
             dst.armedKind.store(static_cast<uint32_t>(blk.armed), std::memory_order_relaxed);
             dst.ver.store(2ull, std::memory_order_relaxed);
@@ -372,7 +571,6 @@ void ScarlettDescriptorBridge::Heap::PublishMirrorRoProofsLocked() const noexcep
         mirrorRoBasePageAtomic_.store(0ull, std::memory_order_release);
         mirrorRoProofsPtr_.store(nullptr, std::memory_order_release);
     }
-    bool anyDisarmed = false;
     for (UINT bi = 0u; bi < count; ++bi) {
         const auto& blk = mirrorRoBlocks_[bi];
         auto& dst = proofs[bi];
@@ -384,11 +582,13 @@ void ScarlettDescriptorBridge::Heap::PublishMirrorRoProofsLocked() const noexcep
               dst.primaryPage.load(std::memory_order_relaxed) == blk.primaryPage &&
               dst.peerPage.load(std::memory_order_relaxed) == blk.peerPage &&
               dst.privateAllocBase.load(std::memory_order_relaxed) == blk.privateAllocBase &&
+              dst.secEpochSlotId.load(std::memory_order_relaxed) == blk.secEpochSlotId &&
+              dst.secEpochFirstChunk.load(std::memory_order_relaxed) == blk.secEpochFirstChunk &&
+              dst.secEpochChunkCount.load(std::memory_order_relaxed) == blk.secEpochChunkCount &&
+              dst.secEpochExpectedSum.load(std::memory_order_relaxed) == blk.secEpochExpectedSum &&
+              dst.secEpochMappingGen.load(std::memory_order_relaxed) == blk.secEpochMappingGen &&
               dst.pfnSlot.load(std::memory_order_relaxed) == blk.pfnSlot))) {
             continue;
-        }
-        if (prevKind != 0u && nextKind == 0u) {
-            anyDisarmed = true;
         }
         const uint64_t curVer = dst.ver.load(std::memory_order_relaxed);
         dst.ver.store(curVer + 1ull, std::memory_order_release);
@@ -396,6 +596,11 @@ void ScarlettDescriptorBridge::Heap::PublishMirrorRoProofsLocked() const noexcep
         dst.peerPage.store(blk.peerPage, std::memory_order_relaxed);
         dst.roEpoch.store(blk.roEpoch, std::memory_order_relaxed);
         dst.privateAllocBase.store(blk.privateAllocBase, std::memory_order_relaxed);
+        dst.secEpochExpectedSum.store(blk.secEpochExpectedSum, std::memory_order_relaxed);
+        dst.secEpochMappingGen.store(blk.secEpochMappingGen, std::memory_order_relaxed);
+        dst.secEpochSlotId.store(blk.secEpochSlotId, std::memory_order_relaxed);
+        dst.secEpochFirstChunk.store(blk.secEpochFirstChunk, std::memory_order_relaxed);
+        dst.secEpochChunkCount.store(blk.secEpochChunkCount, std::memory_order_relaxed);
         dst.pfnSlot.store(blk.pfnSlot, std::memory_order_relaxed);
         dst.armedKind.store(nextKind, std::memory_order_relaxed);
         dst.ver.store(curVer + 2ull, std::memory_order_release);
@@ -405,8 +610,6 @@ void ScarlettDescriptorBridge::Heap::PublishMirrorRoProofsLocked() const noexcep
         mirrorRoBlockCountAtomic_.store(count, std::memory_order_release);
         mirrorRoProofsPtr_.store(proofs, std::memory_order_release);
         mirrorRoDisarmEpoch_.fetch_add(1ull, std::memory_order_release);
-    } else if (anyDisarmed) {
-        mirrorRoDisarmEpoch_.fetch_add(2ull, std::memory_order_acq_rel);
     }
 }
 
@@ -446,8 +649,8 @@ auto ScarlettDescriptorBridge::Heap::SnapshotRangeRoProof(UINT startSlot, UINT c
     if (b1 >= blockCount || b1 > b0 + 1u) {
         return out;
     }
-    const auto readBlock = [&](UINT bi, uint8_t& kind, uint64_t& page, uint64_t& peerOrPrivBase,
-                               uint32_t& pfnSlot, uint64_t& roEpoch) noexcept -> bool {
+    const auto readBlock = [&](UINT bi, uint64_t& outVer, uint8_t& kind, uint64_t& page, uint64_t& peerOrPrivBase,
+                               uint32_t& pfnSlot, uint64_t& roEpoch, RoBlockSecEpoch& outSec) noexcept -> bool {
         const auto& src = proofs[bi];
         const uint64_t v1 = src.ver.load(std::memory_order_acquire);
         if (v1 == 0ull || (v1 & 1ull) != 0ull) return false;
@@ -458,8 +661,14 @@ auto ScarlettDescriptorBridge::Heap::SnapshotRangeRoProof(UINT startSlot, UINT c
         const uint64_t privBase = src.privateAllocBase.load(std::memory_order_relaxed);
         roEpoch = src.roEpoch.load(std::memory_order_relaxed);
         pfnSlot = src.pfnSlot.load(std::memory_order_relaxed);
+        outSec.expectedSum = src.secEpochExpectedSum.load(std::memory_order_relaxed);
+        outSec.mappingGen = src.secEpochMappingGen.load(std::memory_order_relaxed);
+        outSec.slotId = src.secEpochSlotId.load(std::memory_order_relaxed);
+        outSec.firstChunk = src.secEpochFirstChunk.load(std::memory_order_relaxed);
+        outSec.chunkCount = src.secEpochChunkCount.load(std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_acquire);
         if (src.ver.load(std::memory_order_relaxed) != v1) return false;
+        outVer = v1;
         kind = static_cast<uint8_t>(ak);
         peerOrPrivBase = (ak == 2u) ? privBase : peer;
         if (ak == 2u && privBase == 0ull) return false;
@@ -468,12 +677,14 @@ auto ScarlettDescriptorBridge::Heap::SnapshotRangeRoProof(UINT startSlot, UINT c
     out.disarmEpoch = disarmEpoch;
     out.xmemGen = mapped_identity::MappingGeneration();
     out.block0Idx = b0;
-    if (!readBlock(b0, out.block0Kind, out.block0Page, out.block0PeerOrPrivBase, out.block0PfnSlot, out.block0Epoch)) {
+    if (!readBlock(b0, out.block0Ver, out.block0Kind, out.block0Page, out.block0PeerOrPrivBase,
+                   out.block0PfnSlot, out.block0Epoch, out.block0Sec)) {
         return RangeRoProof{};
     }
     if (b1 != b0) {
         out.block1Idx = b1;
-        if (!readBlock(b1, out.block1Kind, out.block1Page, out.block1PeerOrPrivBase, out.block1PfnSlot, out.block1Epoch)) {
+        if (!readBlock(b1, out.block1Ver, out.block1Kind, out.block1Page, out.block1PeerOrPrivBase,
+                       out.block1PfnSlot, out.block1Epoch, out.block1Sec)) {
             return RangeRoProof{};
         }
     }
@@ -484,45 +695,92 @@ auto ScarlettDescriptorBridge::Heap::SnapshotRangeRoProof(UINT startSlot, UINT c
     return out;
 }
 
-bool ScarlettDescriptorBridge::Heap::VerifyRangeRoProof(const RangeRoProof& proof) const noexcept
+bool ScarlettDescriptorBridge::Heap::VerifyRangeRoProof(
+    const RangeRoProof& proof, uint8_t* outFailReason) const noexcept
 {
+    const auto fail = [&](RoProofFailReason r) noexcept -> bool {
+        if (outFailReason) *outFailReason = static_cast<uint8_t>(r);
+        return false;
+    };
+    if (outFailReason) *outFailReason = static_cast<uint8_t>(kRoFailNone);
     if (proof.valid == 2u) {
         return true;
     }
     if (proof.valid != 1u) {
-        return false;
+        return fail(kRoFailUnarmed);
     }
     if (mirrorRoDisarmEpoch_.load(std::memory_order_acquire) != proof.disarmEpoch) {
-        return false;
+        return fail(kRoFailGeom);
     }
-    auto& roGuard = ScarlettReadOnlyPageGuard::SharedInstance();
-    bool checkedXmem = false;
-    const auto checkBlock = [&](uint8_t kind, uint64_t page, uint64_t peerOrPrivBase,
-                                uint32_t pfnSlot, uint64_t roEpoch) noexcept -> bool {
-        if (kind == 1u) {
-            if (!checkedXmem) {
-                if (mapped_identity::MappingGeneration() != proof.xmemGen) return false;
-                checkedXmem = true;
-            }
-            if (!roGuard.IsPageStillClean(page, pfnSlot, roEpoch)) return false;
-            if (peerOrPrivBase >= 0x10000ull && !roGuard.IsPageStillClean(peerOrPrivBase, pfnSlot, roEpoch)) return false;
-            return true;
-        }
-        if (kind == 2u) {
-            return roGuard.IsPrivatePageStillClean(page, peerOrPrivBase, roEpoch);
-        }
-        return false;
-    };
-    if (!checkBlock(proof.block0Kind, proof.block0Page, proof.block0PeerOrPrivBase,
-                    proof.block0PfnSlot, proof.block0Epoch)) {
-        return false;
+    const AtomicRoBlockProof* const proofs = mirrorRoProofsPtr_.load(std::memory_order_acquire);
+    const UINT blockCount = mirrorRoBlockCountAtomic_.load(std::memory_order_acquire);
+    if (!proofs || proof.block0Idx >= blockCount ||
+        proofs[proof.block0Idx].ver.load(std::memory_order_acquire) != proof.block0Ver) {
+        return fail(kRoFailBlockVer);
     }
     if (proof.block1Kind != 0u &&
-        !checkBlock(proof.block1Kind, proof.block1Page, proof.block1PeerOrPrivBase,
-                    proof.block1PfnSlot, proof.block1Epoch)) {
-        return false;
+        (proof.block1Idx >= blockCount ||
+         proofs[proof.block1Idx].ver.load(std::memory_order_acquire) != proof.block1Ver)) {
+        return fail(kRoFailBlockVer);
     }
-    return mirrorRoDisarmEpoch_.load(std::memory_order_acquire) == proof.disarmEpoch;
+    auto& roGuard = ScarlettReadOnlyPageGuard::SharedInstance();
+    bool xmemGenLoaded = false;
+    uint64_t curXmemGen = 0ull;
+    const auto checkBlock = [&](uint8_t kind, uint64_t page, uint64_t peerOrPrivBase,
+                                uint32_t pfnSlot, uint64_t roEpoch,
+                                const RoBlockSecEpoch& sec) noexcept -> RoProofFailReason {
+        if (kind == 1u) {
+            if (!xmemGenLoaded) {
+                curXmemGen = mapped_identity::MappingGeneration();
+                xmemGenLoaded = true;
+            }
+            if (curXmemGen != proof.xmemGen) {
+                if (sec.slotId == 0u || sec.chunkCount == 0u) {
+                    return kRoFailXmem;
+                }
+                descriptor_xmem_detail::MirrorXMemSectionRangeEpoch tok{};
+                tok.sectionSlotId = sec.slotId;
+                tok.firstChunk = sec.firstChunk;
+                tok.chunkCount = sec.chunkCount;
+                tok.expectedEpochSum = sec.expectedSum;
+                tok.mappingGen = sec.mappingGen;
+                if (!descriptor_xmem_detail::IsMirrorXMemSectionRangeUnchanged(tok)) {
+                    return kRoFailXmem;
+                }
+            }
+            if (!roGuard.IsPageStillClean(page, pfnSlot, roEpoch)) return kRoFailPageFault;
+            if (peerOrPrivBase >= 0x10000ull && !roGuard.IsPageStillClean(peerOrPrivBase, pfnSlot, roEpoch)) {
+                return kRoFailPageFault;
+            }
+            return kRoFailNone;
+        }
+        if (kind == 2u) {
+            return roGuard.IsPrivatePageStillClean(page, peerOrPrivBase, roEpoch)
+                ? kRoFailNone : kRoFailPageFault;
+        }
+        return kRoFailUnarmed;
+    };
+    if (const auto r0 = checkBlock(proof.block0Kind, proof.block0Page, proof.block0PeerOrPrivBase,
+                                   proof.block0PfnSlot, proof.block0Epoch, proof.block0Sec);
+        r0 != kRoFailNone) {
+        return fail(r0);
+    }
+    if (proof.block1Kind != 0u) {
+        if (const auto r1 = checkBlock(proof.block1Kind, proof.block1Page, proof.block1PeerOrPrivBase,
+                                       proof.block1PfnSlot, proof.block1Epoch, proof.block1Sec);
+            r1 != kRoFailNone) {
+            return fail(r1);
+        }
+    }
+    if (proofs[proof.block0Idx].ver.load(std::memory_order_acquire) != proof.block0Ver ||
+        (proof.block1Kind != 0u &&
+         proofs[proof.block1Idx].ver.load(std::memory_order_acquire) != proof.block1Ver)) {
+        return fail(kRoFailBlockVer);
+    }
+    if (mirrorRoDisarmEpoch_.load(std::memory_order_acquire) != proof.disarmEpoch) {
+        return fail(kRoFailGeom);
+    }
+    return true;
 }
 
 void ScarlettDescriptorBridge::Heap::DisarmMirrorRoGuardLocked() const noexcept

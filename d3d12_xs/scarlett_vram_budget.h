@@ -22,11 +22,15 @@ using physical_budget::ClassifyHeapPlace;
 using physical_budget::ClassifyPoolBudgetClass;
 using physical_budget::IsLiveResourceEvictionAllowed;
 using physical_budget::PhysicalAllocationLeaseTag;
+using physical_budget::PhysicalBackingConsumer;
+using physical_budget::PhysicalBackingConsumerName;
 using physical_budget::PhysicalMemoryAccount;
 using physical_budget::PhysicalMemoryPlace;
 using physical_budget::PhysicalMemoryPool;
 using physical_budget::PhysicalMemoryPoolName;
 using physical_budget::PhysicalMemorySnapshot;
+using physical_budget::ResidencyPriorityForClass;
+using physical_budget::ResidencyPriorityForPool;
 using physical_budget::ResourceBudgetClass;
 using physical_budget::ResourceBudgetClassName;
 using physical_budget::ResourceClassBreakdown;
@@ -293,23 +297,80 @@ public:
         ID3D12Resource* resource,
         const D3D12_HEAP_PROPERTIES& heapProps,
         PhysicalMemoryPool pool,
-        UINT64 knownBytes = 0ull) const noexcept;
+        UINT64 knownBytes = 0ull,
+        PhysicalBackingConsumer consumer = PhysicalBackingConsumer::Unspecified) const noexcept;
     HRESULT TagCommittedResource(
         ID3D12Device* device,
         ID3D12Resource* resource,
         PhysicalMemoryPool pool,
-        UINT64 knownBytes = 0ull) const noexcept;
-    HRESULT TagWholeHeap(ID3D12Heap* heap, PhysicalMemoryPool pool) const noexcept;
+        UINT64 knownBytes = 0ull,
+        PhysicalBackingConsumer consumer = PhysicalBackingConsumer::Unspecified) const noexcept;
+    HRESULT TagWholeHeap(
+        ID3D12Heap* heap,
+        PhysicalMemoryPool pool,
+        PhysicalBackingConsumer consumer = PhysicalBackingConsumer::Unspecified) const noexcept;
     HRESULT TagSubHeap(
         ID3D12Heap* heap,
         PhysicalMemoryPlace place,
-        UINT64 knownBytes = 0ull) const noexcept;
+        UINT64 knownBytes = 0ull,
+        PhysicalBackingConsumer consumer = PhysicalBackingConsumer::Unspecified) const noexcept;
     // Tags a whole physical placed-texture ID3D12Heap backing allocation (COM
     // lease on streamedHeapTotal_). Distinct from logical RecordSrvTextureAlloc/Free;
     // PhysicalMemoryAccount::Snapshot() reconciles the two scopes with zero double-count.
     HRESULT TagStreamedSubHeap(
         ID3D12Heap* heap,
-        UINT64 knownBytes = 0ull) const noexcept;
+        UINT64 knownBytes = 0ull,
+        PhysicalBackingConsumer consumer = PhysicalBackingConsumer::StreamedTexture) const noexcept;
+
+    // Convenience one-line R08/P08 helpers targeting the primary budget instance
+    // (safe no-op returning S_FALSE when no primary budget instance is active).
+    static HRESULT TagPrimaryCommittedResource(
+        ID3D12Device* device,
+        ID3D12Resource* resource,
+        const D3D12_HEAP_PROPERTIES& heapProps,
+        PhysicalMemoryPool pool,
+        PhysicalBackingConsumer consumer = PhysicalBackingConsumer::Unspecified,
+        UINT64 knownBytes = 0ull) noexcept;
+    static HRESULT TagPrimaryWholeHeap(
+        ID3D12Heap* heap,
+        PhysicalMemoryPool pool,
+        PhysicalBackingConsumer consumer = PhysicalBackingConsumer::Unspecified) noexcept;
+    static HRESULT TagPrimarySubHeap(
+        ID3D12Heap* heap,
+        PhysicalMemoryPlace place,
+        UINT64 knownBytes = 0ull,
+        PhysicalBackingConsumer consumer = PhysicalBackingConsumer::Unspecified,
+        ResourceBudgetClass residencyClass = ResourceBudgetClass::TitleDemand) noexcept;
+
+    // Tiered WDDM residency priority helpers (P08). Controlled by
+    // PC_COMPAT_D3D12_RESIDENCY_PRIORITY (default enabled; set 0 to disable)
+    // and per-instance SetResidencyPriorityOverride (-1=env, 0=off, 1=on).
+    [[nodiscard]] static bool IsResidencyPriorityEnvEnabled() noexcept;
+    void SetResidencyPriorityOverride(int8_t mode) noexcept;
+    [[nodiscard]] bool IsResidencyPriorityActive() const noexcept;
+    HRESULT ApplyResidencyPriority(
+        ID3D12Device* device,
+        ID3D12Pageable* pageable,
+        ResourceBudgetClass cls) const noexcept;
+    HRESULT ApplyResidencyPriority(
+        ID3D12Device* device,
+        ID3D12Pageable* pageable,
+        PhysicalMemoryPool pool) const noexcept;
+    HRESULT ApplyResidencyPriority(
+        ID3D12Pageable* pageable,
+        ResourceBudgetClass cls) const noexcept;
+    HRESULT ApplyResidencyPriority(
+        ID3D12Pageable* pageable,
+        PhysicalMemoryPool pool) const noexcept;
+
+    void RecordConsumerAlloc(
+        PhysicalBackingConsumer consumer,
+        PhysicalMemoryPlace place,
+        UINT64 bytes) noexcept;
+    void RecordConsumerFree(
+        PhysicalBackingConsumer consumer,
+        PhysicalMemoryPlace place,
+        UINT64 bytes) noexcept;
 
     void RecordSubHeapPieceAlloc(
         PhysicalMemoryPool pool,
@@ -650,9 +711,19 @@ private:
     // Per-instance latched alias-pool sharing decision (once valid budget is observed).
     mutable std::atomic<int8_t> aliasShareDecision_{-1};
 
-    // Event telemetry counters (DXGI looks, kept-cache drops, streamed placements).
+    // Event telemetry counters (DXGI looks, over-target/over-budget duration,
+    // kept-cache drops, streamed placements, WDDM residency priorities).
     mutable std::atomic<UINT64> looksCount_{0ull};
     mutable std::atomic<UINT64> looksOverTargetCount_{0ull};
+    mutable std::atomic<UINT64> looksOverBudgetCount_{0ull};
+    mutable std::atomic<UINT64> overTargetMs_{0ull};
+    mutable std::atomic<UINT64> overBudgetMs_{0ull};
+    mutable INT64 lastPressureSampleMs_ = -1;
+    mutable bool wasOverTarget_ = false;
+    mutable bool wasOverBudget_ = false;
+    std::atomic<int8_t> residencyPriorityOverride_{-1};
+    mutable std::atomic<UINT64> residencyPriorityApplied_{0ull};
+    mutable std::atomic<UINT64> residencyPriorityFailed_{0ull};
     mutable std::atomic<UINT64> keptDroppedCount_{0ull};
     mutable std::atomic<UINT64> keptDroppedBytes_{0ull};
     mutable std::atomic<UINT64> streamedPastTargetCount_{0ull};

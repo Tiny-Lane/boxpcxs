@@ -646,7 +646,7 @@ struct UmaBufferSlabPoolStats {
     uint64_t staticReclaimed = 0ull;       // Static pieces freed via XMem unmap / mutation retire
     uint64_t staticCopiedBytes = 0ull;
     uint64_t dynamicCopiedBytes = 0ull;
-    // P0-M3 Sparse Geometry Buffer metrics (256 MiB Reserved arenas + 4 MiB chunks).
+    // P0-M3 / P08 Sparse Geometry Buffer metrics (256 MiB Reserved arenas + 1 MiB chunks).
     uint64_t sparseArenas = 0ull;
     uint64_t sparseMappedChunks = 0ull;
     uint64_t sparsePeakMappedChunks = 0ull;
@@ -661,6 +661,8 @@ struct UmaBufferSlabPoolStats {
     uint64_t sparseXmemReclaimed = 0ull;
     uint64_t sparseMutatedRetired = 0ull;
     uint64_t sparseHwFallback = 0ull;
+    uint64_t sparseDeferredUnmapsPending = 0ull;
+    uint64_t sparseImmediateRemapWaits = 0ull;
 };
 
 UINT64 TrimUmaBufferSlabPoolForOwner(

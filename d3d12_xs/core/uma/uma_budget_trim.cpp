@@ -640,7 +640,7 @@ void AppendUmaMaterialTelemetryFields(std::string& out) noexcept
         slabBuf, sizeof(slabBuf),
         "[pc_compat][buf_slab_telemetry] arenas=%llu mapChunks=%llu/%llu "
         "mapMB=%.1f usedMB=%.1f freeMB=%.1f heapMB=%.1f ringMB=%.1f "
-        "pcs=%llu rest=%llu unmap=%llu xmemRecl=%llu mutRet=%llu hwFb=%llu "
+        "pcs=%llu rest=%llu unmap=%llu defU=%llu rmW=%llu xmemRecl=%llu mutRet=%llu hwFb=%llu "
         "dynSlabs=%llu detNow=%llu detTot=%llu "
         "exHit=%llu covHit=%llu lCovHit=%llu mStat=%llu mDyn=%llu prom=%llu sMB=%.1f dMB=%.1f\n",
         static_cast<unsigned long long>(slabStats.sparseArenas),
@@ -654,6 +654,8 @@ void AppendUmaMaterialTelemetryFields(std::string& out) noexcept
         static_cast<unsigned long long>(slabStats.sparseLivePieces),
         static_cast<unsigned long long>(slabStats.sparseRestingPieces),
         static_cast<unsigned long long>(slabStats.sparseChunksUnmapped),
+        static_cast<unsigned long long>(slabStats.sparseDeferredUnmapsPending),
+        static_cast<unsigned long long>(slabStats.sparseImmediateRemapWaits),
         static_cast<unsigned long long>(slabStats.sparseXmemReclaimed),
         static_cast<unsigned long long>(slabStats.sparseMutatedRetired),
         static_cast<unsigned long long>(slabStats.sparseHwFallback),

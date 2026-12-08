@@ -313,8 +313,12 @@ struct CmdXMemSectionEpochSet {
     // Set when a MEM_PRIVATE range (zero section backing, zero physical aliases)
     // is certified lock-free via a LogicalPoolPeerGeneration guard on its regionBase.
     bool privateNoAliasGuard = false;
+    // Set when two distinct same-size fast placeholder pools guard each other via
+    // LogicalPoolPeerGeneration (each watches the other's poolMapGen + all same-size
+    // peers + g_placeholderPoolTopoGen + g_nonFastPoolMapGen + g_aliasTopologyMutationGen).
+    bool peerPairGuard = false;
 
-    bool Empty() const noexcept { return count == 0u && !privateNoAliasGuard; }
+    bool Empty() const noexcept { return count == 0u && !privateNoAliasGuard && !peerPairGuard; }
 
     bool TryAdd(const CmdXMemSectionEpochToken& tok) noexcept
     {
@@ -367,16 +371,20 @@ struct CmdXMemSectionEpochSet {
             }
         }
         merged.privateNoAliasGuard = merged.privateNoAliasGuard || other.privateNoAliasGuard;
+        merged.peerPairGuard = merged.peerPairGuard || other.peerPairGuard;
         *this = merged;
         return true;
     }
 
     bool AllUnchanged() const noexcept
     {
-        if (count == 0u && !privateNoAliasGuard) {
+        if (count == 0u && !privateNoAliasGuard && !peerPairGuard) {
             return false;
         }
         if (privateNoAliasGuard && peerGuardCount == 0u) {
+            return false;
+        }
+        if (peerPairGuard && peerGuardCount < 2u) {
             return false;
         }
         for (uint8_t i = 0u; i < count; ++i) {
@@ -1266,6 +1274,31 @@ public:
             return false;
         }
         for (const auto& s : chunkSpans) {
+            // Fast path: logical peer alias inside a same-size fast placeholder pool
+            // (ManagedPoolAlias or ManagedPoolDirect) is already covered by srcSecEpochs'
+            // own section tokens + PeerPoolGuard on the source pool (which sums every
+            // same-size peer's poolMapGen + topology + non-fast + alias-topology gens),
+            // avoiding kMaxTokens overflow on multi-tile 4 MiB chunks.
+            if (srcSecEpochs.peerGuardCount > 0u) {
+                UINT64 aliasPoolBase = 0ull;
+                UINT64 aliasPoolSize = 0ull;
+                const AliasRangeSafety aliasSafety =
+                    ClassifyAliasRange(s.aliasVa, s.bytes, aliasPoolBase, aliasPoolSize);
+                if (aliasSafety == AliasRangeSafety::ManagedPoolAlias ||
+                    aliasSafety == AliasRangeSafety::ManagedPoolDirect) {
+                    bool coveredBySrcPeerGuard = false;
+                    for (uint8_t gi = 0u; gi < srcSecEpochs.peerGuardCount; ++gi) {
+                        const auto& g = srcSecEpochs.peerGuards[gi];
+                        if (g.address != aliasPoolBase && g.poolSize == aliasPoolSize) {
+                            coveredBySrcPeerGuard = true;
+                            break;
+                        }
+                    }
+                    if (coveredBySrcPeerGuard) {
+                        continue;
+                    }
+                }
+            }
             CmdXMemSectionEpochSet aliasSet{};
             if (QueryCmdXMemSectionEpochSet(s.aliasVa, s.bytes, aliasSet)) {
                 if (!outEpochs.TryMergeFrom(aliasSet)) {
@@ -1273,27 +1306,6 @@ public:
                     return false;
                 }
                 continue;
-            }
-            // Logical peer alias inside a same-size placeholder pool: already certified by
-            // srcSecEpochs' own section tokens + PeerPoolGuard on the source pool (which
-            // bumps on any pool topology change OR any map/unmap/deferred-unmap anywhere
-            // inside any same-size peer pool, including aliasPoolBase).
-            UINT64 aliasPoolBase = 0ull;
-            UINT64 aliasPoolSize = 0ull;
-            if (srcSecEpochs.peerGuardCount > 0u &&
-                ClassifyAliasRange(s.aliasVa, s.bytes, aliasPoolBase, aliasPoolSize) ==
-                    AliasRangeSafety::ManagedPoolAlias) {
-                bool coveredBySrcPeerGuard = false;
-                for (uint8_t gi = 0u; gi < srcSecEpochs.peerGuardCount; ++gi) {
-                    const auto& g = srcSecEpochs.peerGuards[gi];
-                    if (g.address != aliasPoolBase && g.poolSize == aliasPoolSize) {
-                        coveredBySrcPeerGuard = true;
-                        break;
-                    }
-                }
-                if (coveredBySrcPeerGuard) {
-                    continue;
-                }
             }
             outEpochs = {};
             return false;
@@ -1343,14 +1355,16 @@ public:
         }
         UINT64 srcPoolBase = 0ull;
         UINT64 srcPoolSize = 0ull;
-        if (ClassifyAliasRange(rangeBegin, rangeBytes, srcPoolBase, srcPoolSize) !=
-            AliasRangeSafety::ManagedPoolAlias) {
-            // Sparse ManagedPoolAlias buffers whose leading page is PLACEHOLDER_UNMAPPED
+        const auto isManagedPoolSafety = [](AliasRangeSafety safety) noexcept {
+            return safety == AliasRangeSafety::ManagedPoolAlias ||
+                   safety == AliasRangeSafety::ManagedPoolDirect;
+        };
+        if (!isManagedPoolSafety(ClassifyAliasRange(rangeBegin, rangeBytes, srcPoolBase, srcPoolSize))) {
+            // Sparse managed-pool buffers whose leading page is PLACEHOLDER_UNMAPPED
             // can still be certified when their first live alias span sits inside an
-            // enclosing ManagedPoolAlias pool (directPeer's PeerGuard watches srcPoolBase).
+            // enclosing fast placeholder pool (directPeer's PeerGuard watches srcPoolBase).
             const UINT64 probeVa = rangeBegin + localSpans[0].sourceOffset;
-            if (ClassifyAliasRange(probeVa, 4096ull, srcPoolBase, srcPoolSize) !=
-                    AliasRangeSafety::ManagedPoolAlias ||
+            if (!isManagedPoolSafety(ClassifyAliasRange(probeVa, 4096ull, srcPoolBase, srcPoolSize)) ||
                 srcPoolBase > rangeBegin ||
                 rangeBytes > srcPoolSize ||
                 (rangeBegin - srcPoolBase) > (srcPoolSize - rangeBytes)) {
@@ -1368,6 +1382,26 @@ public:
         }
         bool hasOwnPoolMonitor = false;
         for (const auto& s : localSpans) {
+            // Pair PeerGuard(srcPoolBase) with PeerGuard(aliasPoolBase) whenever s.aliasVa
+            // sits inside a distinct same-size fast placeholder pool. Together those two
+            // guards monitor srcPoolBase.poolMapGen, aliasPoolBase.poolMapGen, every other
+            // same-size peer pool, pool topology, non-fast pools, and all cross-pool or
+            // external aliases (g_aliasTopologyMutationGen) without exhausting kMaxTokens=4.
+            UINT64 aliasPoolBase = 0ull;
+            UINT64 aliasPoolSize = 0ull;
+            if (isManagedPoolSafety(ClassifyAliasRange(s.aliasVa, s.bytes, aliasPoolBase, aliasPoolSize)) &&
+                aliasPoolBase != srcPoolBase && aliasPoolSize == srcPoolSize) {
+                if (!hasOwnPoolMonitor) {
+                    const UINT64 peerGen =
+                        pc_compat::mapped_identity::LogicalPoolPeerGeneration(aliasPoolBase);
+                    if (peerGen == 0ull || (peerGen & 0x8000000000000000ull) != 0ull ||
+                        !combined.TryAddPeerGuard(aliasPoolBase, aliasPoolSize, peerGen)) {
+                        return false;
+                    }
+                    hasOwnPoolMonitor = true;
+                }
+                continue;
+            }
             CmdXMemSectionEpochSet aliasSet{};
             if (QueryCmdXMemSectionEpochSet(s.aliasVa, s.bytes, aliasSet)) {
                 if (!combined.TryMergeFrom(aliasSet)) {
@@ -1381,15 +1415,10 @@ public:
                 }
                 continue;
             }
-            // Another same-size ManagedPoolAlias peer is already monitored by PeerGuard(srcPoolBase).
-            UINT64 aliasPoolBase = 0ull;
-            UINT64 aliasPoolSize = 0ull;
-            if (ClassifyAliasRange(s.aliasVa, s.bytes, aliasPoolBase, aliasPoolSize) ==
-                    AliasRangeSafety::ManagedPoolAlias &&
-                aliasPoolBase != srcPoolBase && aliasPoolSize == srcPoolSize) {
-                continue;
-            }
             return false;
+        }
+        if (hasOwnPoolMonitor && combined.peerGuardCount >= 2u) {
+            combined.peerPairGuard = true;
         }
         if (combined.Empty() || !hasOwnPoolMonitor) {
             return false;
@@ -4962,7 +4991,10 @@ HRESULT ResolveBufferAliasTargets(
     UINT64 titleStart, AliasWriteWindow window,
     const ID3D12Resource* excludeNative,
     std::span<const XMemCompatPhysicalAliasSpan> spans,
-    std::vector<BufferAliasTarget>& targets) noexcept
+    std::vector<BufferAliasTarget>& targets,
+    const ID3D12Resource* selfResource = nullptr,
+    const pc_compat::WritableBufferTileLayout* selfTiles = nullptr,
+    size_t* outSelfSkipped = nullptr) noexcept
 try
 {
     const AliasPropagationTimer timer(g_selectiveUavProf.aliasPlanResolveTicks);
@@ -4990,9 +5022,19 @@ try
             const UINT64 begin = (std::max)(aliasVa, entry.baseAddress);
             const UINT64 end = (std::min)(aliasVa + bytes, entry.baseAddress + dstBytes);
             if (begin < end) {
+                const UINT64 ovSrcOff = srcOff + (begin - aliasVa);
                 const UINT64 dstOff = entry.nativeBaseOffset + (begin - entry.baseAddress);
+                const UINT64 ovBytes = end - begin;
+                if (selfResource && entry.native.Get() == selfResource &&
+                    (ovSrcOff == dstOff ||
+                     (selfTiles && selfTiles->MapsSameStorage(ovSrcOff, dstOff, ovBytes)))) {
+                    if (outSelfSkipped) {
+                        ++(*outSelfSkipped);
+                    }
+                    continue;
+                }
                 targets.push_back(BufferAliasTarget{
-                    std::move(entry), srcOff + (begin - aliasVa), dstOff, end - begin});
+                    std::move(entry), ovSrcOff, dstOff, ovBytes});
             }
         }
         return S_OK;
@@ -5046,7 +5088,10 @@ HRESULT CollectBufferAliasTargets(
     UINT64 expectedRegistryEpoch, UINT64 expectedXmemMapGen, BufferAliasScratch& aliasScratch,
     std::vector<BufferAliasTarget>& targets,
     bool* outUsedGlobalXmemMapGen = nullptr,
-    CmdXMemSectionEpochSet* outSectionEpochs = nullptr) noexcept
+    CmdXMemSectionEpochSet* outSectionEpochs = nullptr,
+    const ID3D12Resource* selfResource = nullptr,
+    const pc_compat::WritableBufferTileLayout* selfTiles = nullptr,
+    size_t* outSelfSkipped = nullptr) noexcept
 {
     if (outUsedGlobalXmemMapGen) *outUsedGlobalXmemMapGen = false;
     if (outSectionEpochs) *outSectionEpochs = {};
@@ -5105,7 +5150,8 @@ HRESULT CollectBufferAliasTargets(
                 return S_OK;
             }
             const HRESULT resolveHr = ResolveBufferAliasTargets(
-                registry, nullptr, titleStart, window, excludeNative, cachedRangeSpans, targets);
+                registry, nullptr, titleStart, window, excludeNative, cachedRangeSpans, targets,
+                selfResource, selfTiles, outSelfSkipped);
             if (SUCCEEDED(resolveHr) &&
                 (registry.BufferMutationEpoch() != expectedRegistryEpoch ||
                  (!rangeHit.usedSectionEpoch && TryGetStableAliasMappingGeneration() != expectedXmemMapGen))) {
@@ -5304,7 +5350,8 @@ HRESULT CollectBufferAliasTargets(
         if (FAILED(flushHr)) return flushHr;
         (void)anyCaptureRan;
         const HRESULT resolveHr = ResolveBufferAliasTargets(
-            registry, nullptr, titleStart, window, excludeNative, combinedSpans, targets);
+            registry, nullptr, titleStart, window, excludeNative, combinedSpans, targets,
+            selfResource, selfTiles, outSelfSkipped);
         if (SUCCEEDED(resolveHr) && !snapshotMatches()) {
             targets.clear();
             return HRESULT_FROM_WIN32(ERROR_RETRY);
@@ -5361,7 +5408,8 @@ HRESULT CollectBufferAliasTargets(
                     return E_OUTOFMEMORY;
                 }
                 const HRESULT resolveHr = ResolveBufferAliasTargets(
-                    registry, nullptr, titleStart, window, excludeNative, clippedSpans, targets);
+                    registry, nullptr, titleStart, window, excludeNative, clippedSpans, targets,
+                    selfResource, selfTiles, outSelfSkipped);
                 if (SUCCEEDED(resolveHr) && !snapshotMatches()) {
                     targets.clear();
                     return HRESULT_FROM_WIN32(ERROR_RETRY);
@@ -5403,7 +5451,7 @@ HRESULT CollectBufferAliasTargets(
 
     const auto observedSpans = aliasScratch.ObservedSpans();
     const HRESULT resolveHr = ResolveBufferAliasTargets(registry, nullptr, titleStart, window,
-        excludeNative, observedSpans, targets);
+        excludeNative, observedSpans, targets, selfResource, selfTiles, outSelfSkipped);
     if (SUCCEEDED(resolveHr) && !snapshotMatches()) {
         targets.clear();
         return HRESULT_FROM_WIN32(ERROR_RETRY);
@@ -5635,6 +5683,7 @@ struct BoundedReadbackListSeenCache {
         bool checkBufMutEpoch = false;
         bool checkXmemMapGen = false;
         bool checkRbCount = false;
+        bool exactRbCount = false;
         UINT64 listIdentity = 0ull;
     };
     std::array<std::array<Entry, kWays>, kSets> sets{};
@@ -5666,7 +5715,7 @@ struct BoundedReadbackListSeenCache {
                 e.begin == begin && e.end == end &&
                 e.recordingGen == recordingGen && e.prefixCount == prefixCount &&
                 e.sideDestroyEpoch == sideDestroyEpoch &&
-                (!e.checkRbCount || curRbCount >= e.minRbCount) &&
+                (!e.checkRbCount || (e.exactRbCount ? curRbCount == e.minRbCount : curRbCount >= e.minRbCount)) &&
                 (!e.checkBufMutEpoch || e.bufMutEpoch == bufMutEpoch) &&
                 (!e.checkXmemMapGen ||
                  (e.hasSectionEpoch ? IsCmdXMemSectionUnchanged(e.sectionEpoch) : e.xmemMapGen == curXmemMapGen))) {
@@ -6985,6 +7034,7 @@ void PrepareBoundedComputeUavReadbacks(
         bool checkBufMutEpoch = false;
         bool checkXmemMapGen = false;
         bool checkRbCount = false;
+        bool exactRbCount = false;
         bool hasSectionEpoch = false;
         bool multiSectionConflict = false;
         CmdXMemSectionEpochToken sectionEpoch{};
@@ -7114,7 +7164,16 @@ void PrepareBoundedComputeUavReadbacks(
                     outcome.TrackSectionEpochToken(&activeSecTok, hasActiveSecTok);
                     continue;
                 }
-                if (bytes > kMaxCoherentReadbackBytes || !budget.Fits(bytes)) {
+                if (bytes > kMaxCoherentReadbackBytes) {
+                    g_selectiveUavProf.budgetSkip.fetch_add(1ull, std::memory_order_relaxed);
+                    // Size cap is invariant for exact (resource, begin, end) while
+                    // buffer registrations and list readback coverage remain unchanged.
+                    outcome.checkBufMutEpoch = true;
+                    outcome.checkRbCount = true;
+                    outcome.exactRbCount = true;
+                    continue;
+                }
+                if (!budget.Fits(bytes)) {
                     g_selectiveUavProf.budgetSkip.fetch_add(1ull, std::memory_order_relaxed);
                     outcome.allHandledCleanly = false;
                     continue;
@@ -7156,7 +7215,13 @@ void PrepareBoundedComputeUavReadbacks(
                     writer.resource, meta.token, titleStart, bytes, bufMutEpoch, *mappingGen,
                     hasActiveSecTok ? &activeSecTok : nullptr,
                     SharedBoundedReadbackMetaCache::kNeedsReadback, confirmedCommittedWritable, false);
-            } else if (bytes > kMaxCoherentReadbackBytes || !budget.Fits(bytes)) {
+            } else if (bytes > kMaxCoherentReadbackBytes) {
+                g_selectiveUavProf.budgetSkip.fetch_add(1ull, std::memory_order_relaxed);
+                outcome.checkBufMutEpoch = true;
+                outcome.checkRbCount = true;
+                outcome.exactRbCount = true;
+                continue;
+            } else if (!budget.Fits(bytes)) {
                 g_selectiveUavProf.budgetSkip.fetch_add(1ull, std::memory_order_relaxed);
                 outcome.allHandledCleanly = false;
                 continue;
@@ -7446,7 +7511,8 @@ void PrepareBoundedComputeUavReadbacks(
                 &list, writer.resource, writer.begin, writer.end, recGen, prefixCount,
                 bufMutEpoch, sideDestroyEpoch, *mappingGen, finalRbCount,
                 outcome.sectionEpoch, outcome.hasSectionEpoch,
-                outcome.checkBufMutEpoch, outcome.checkXmemMapGen, outcome.checkRbCount});
+                outcome.checkBufMutEpoch, outcome.checkXmemMapGen, outcome.checkRbCount,
+                outcome.exactRbCount});
         }
     }
 }
@@ -8001,6 +8067,8 @@ HRESULT BuildComputeUavAliasPlan(
             const bool hasOtherBindings = snapshot ? snapshot->writerBindings[i].hasOtherBindings
                                                    : meta.hasOtherNativeBindings;
             const auto* const excluded = hasOtherBindings ? nullptr : source;
+            const auto selfTiles = hasOtherBindings ? GetWritableBufferTileLayout(*source) : nullptr;
+            size_t selfPreSkipped = 0u;
             bool anyBindingUsedGlobalMapGen = false;
             bool allBindingsHadSectionEpochs = true;
             CmdXMemSectionEpochSet collectedBindingEpochs{};
@@ -8023,11 +8091,12 @@ HRESULT BuildComputeUavAliasPlan(
                 CmdXMemSectionEpochSet bindingEpochs{};
                 const HRESULT collectHr = snapshot
                     ? ResolveBufferAliasTargets(registry, &snapshot->registry, titleStart, queryWindow,
-                        excluded, snapshot->SpansForBinding(i, j), targets)
+                        excluded, snapshot->SpansForBinding(i, j), targets,
+                        source, selfTiles.get(), &selfPreSkipped)
                     : CollectBufferAliasTargets(registry, titleStart, queryWindow,
                         excluded, binding.baseAddress, bindingWidth,
                         bufMutEpoch, curXmemMapGen, tls.aliasScratch, targets, &bindingUsedGlobalMapGen,
-                        &bindingEpochs);
+                        &bindingEpochs, source, selfTiles.get(), &selfPreSkipped);
                 if (FAILED(collectHr)) {
                     failure = {"collect-targets", current};
                     return collectHr;
@@ -8038,6 +8107,9 @@ HRESULT BuildComputeUavAliasPlan(
                 if (bindingEpochs.Empty() || !collectedBindingEpochs.TryMergeFrom(bindingEpochs)) {
                     allBindingsHadSectionEpochs = false;
                 }
+            }
+            if (selfPreSkipped != 0u) {
+                g_selectiveUavProf.aliasSelfErased.fetch_add(selfPreSkipped, std::memory_order_relaxed);
             }
             if (anyBindingUsedGlobalMapGen && outUsedGlobalXmemMapGen) {
                 *outUsedGlobalXmemMapGen = true;
@@ -8069,7 +8141,6 @@ HRESULT BuildComputeUavAliasPlan(
             // exact while zero-distinct-peer pools still populate BufferAliasMetaCache::kNoAlias
             // and crossAliasSkipCache (bufMutEpoch-validated) for O(1) subsequent skips.
             if (!targets.empty() && (hasOtherBindings || srcIsAliasPool)) {
-                const auto selfTiles = hasOtherBindings ? GetWritableBufferTileLayout(*source) : nullptr;
                 const size_t beforeErase = targets.size();
                 size_t samePoolBackingErased = 0u;
                 std::erase_if(targets, [&](const BufferAliasTarget& t) noexcept {

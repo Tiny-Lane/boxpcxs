@@ -11,6 +11,7 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 
+#include "uma_access_summary.h"
 #include "../../scarlett_descriptor_bridge.h"
 #include "../../memory/scarlett_readback_ranges.h"
 #include "../../memory/scarlett_writable_buffer_use.h"
@@ -209,6 +210,10 @@ struct UmaBufferRefreshStats {
     UINT64 profRevalCalls = 0ull;
     UINT64 profTableMemoStores = 0ull;
     UINT64 profTableMemoSpanOvf = 0ull;
+    UINT64 summaryDedupHits = 0ull;
+    UINT64 summaryFirstBinds = 0ull;
+    UINT64 summaryZeroReadSkips = 0ull;
+    UINT64 summaryFallbacks = 0ull;
 };
 
 // Environment gate: PC_COMPAT_UMA_BUFFER_REFRESH (default enabled; "0" disables).
@@ -342,17 +347,31 @@ inline void FinalizeUmaSrvTokenDigest(UINT64& ioLo, UINT64& ioHi) noexcept
     ioHi ^= ioHi >> 31u;
 }
 
+// Incremental P02 UMA refresh driven directly by a P01 TableResourceAccessSummary.
+// Returns true if handled cleanly (including O(1) per-list summaryId dedup or zero-read
+// skip); returns false (fail-closed) when summary is null/unresolved/stale so the caller
+// falls back to exact token scanning.
+[[nodiscard]] bool TryRefreshTableUmaBuffersFromSummary(
+    const UmaBufferRefreshContext& ctx,
+    const pc_compat::ScarlettDescriptorBridge* descriptors,
+    const TableResourceAccessSummary* summary,
+    UINT refreshCount,
+    UINT* outSyncedCount = nullptr) noexcept;
+
 // Scans up to min(tableCount, 512) (or 256 when tableCount > 1024) CpuMirrorToken entries starting at titleHandle, refreshes
 // every D3D12_SRV_DIMENSION_BUFFER SRV/LazySrv slot via ComputeBufferSrvByteRange + RefreshUmaBufferRange, and returns the
 // number of buffer views that performed an upload/copy. A supplied token span
 // is a snapshot of the contiguous prefix starting at titleHandle.
+// When accessSummary is supplied and valid, uses O(1) summaryId dedup + direct bufferEntries
+// consumption before falling back to token scanning.
 UINT RefreshTranslatedTableUmaBuffers(
     const UmaBufferRefreshContext& ctx,
     const pc_compat::ScarlettDescriptorBridge* descriptors,
     UINT64 titleHandle,
     UINT tableCount,
     std::span<const ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens = {},
-    const PreScannedTableUmaHint* preScannedHint = nullptr) noexcept;
+    const PreScannedTableUmaHint* preScannedHint = nullptr,
+    const TableResourceAccessSummary* accessSummary = nullptr) noexcept;
 
 // Refreshes UMA backing memory for direct-visible BUFFER SRV views materialized in visibleHeap
 // (for shaders carrying kFeatSlotStrides that index ResourceDescriptorHeap outside bound tables).

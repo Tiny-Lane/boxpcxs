@@ -533,11 +533,25 @@ bool TryRecordTranslatedComputeOptimized(
                                     const DescriptorTableScan* scan,
                                     std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScanned = {},
                                     bool mayAccessBufSrv = true,
-                                    bool mayAccessTexSrv = true) noexcept {
+                                    bool mayAccessTexSrv = true,
+                                    const pc_compat::d3d12_internal::TableResourceAccessSummary* accessSummary = nullptr) noexcept {
         if (!tableRefreshCtx.resourceRegistry || !descriptors) {
             return;
         }
-        const bool runTexSync = mayAccessTexSrv &&
+        bool summaryNoTex = false;
+        if (accessSummary &&
+            accessSummary->summaryId != 0ull &&
+            !accessSummary->hasDynamicOrUnresolvedSlot &&
+            accessSummary->coveredSlotCount >= resolvedCount &&
+            !accessSummary->hasTextureSrvOrUav) {
+            const auto mirrorVer = descriptors->ReadMirrorMetadataVersion();
+            if (mirrorVer.topology == accessSummary->mirrorTopologyVersion &&
+                mirrorVer.records == accessSummary->mirrorRecordsVersion &&
+                mirrorVer.history == accessSummary->mirrorHistoryVersion) {
+                summaryNoTex = true;
+            }
+        }
+        const bool runTexSync = mayAccessTexSrv && !summaryNoTex &&
             (!scan || !scan->valid || scan->scannedCount < resolvedCount ||
              scan->hasNonTokenNonZero || scan->lastAnySrvSlot != 0u);
         const UINT refreshCount = mayAccessBufSrv
@@ -579,7 +593,7 @@ bool TryRecordTranslatedComputeOptimized(
             return;
         }
         (void)RefreshScannedTableUmaBuffers(
-            tableRefreshCtx, descriptors, titleHandle, refreshCount, scan, preScanned);
+            tableRefreshCtx, descriptors, titleHandle, refreshCount, scan, preScanned, accessSummary);
         if (profTblUma) {
             LARGE_INTEGER t2{};
             QueryPerformanceCounter(&t2);
@@ -1313,9 +1327,13 @@ bool TryRecordTranslatedComputeOptimized(
                 if (isDirectVis && (tableMayAccessUav || tableMayAccessTextureSrv)) {
                     addDirectUavShadowTable(titleHandle, resolvedCount);
                 }
+                const pc_compat::d3d12_internal::TableResourceAccessSummary* tableAccessSummary =
+                    (storedLeasePtr && storedLeasePtr->ResourceAccessSummary())
+                        ? storedLeasePtr->ResourceAccessSummary().get()
+                        : nullptr;
                 maybeRefreshTableUma(
                     titleHandle, resolvedCount, scan.valid ? &scan : nullptr, preScannedTokens,
-                    tableMayAccessBufferSrv, tableMayAccessTextureSrv);
+                    tableMayAccessBufferSrv, tableMayAccessTextureSrv, tableAccessSummary);
             }
             return commitResolvedTable(
                 heapIdx, isSampler, resolvedCount, cbvVerified, true);
@@ -2229,7 +2247,7 @@ struct ComputeDispatchContext {
         resolve.desktopList = list.desktop.Get();
         resolve.umaPool = list.computeRegistry ? &list.computeRegistry->UmaRootBuffers() : nullptr;
         resolve.ownerToken = list.computeRegistry;
-        resolve.registryEpoch = resolve.registry ? resolve.registry->MutationEpoch() : 0ull;
+        resolve.registryEpoch = resolve.registry ? resolve.registry->BufferMutationEpoch() : 0ull;
 
         refresh = MakeBindingUmaRefreshContext(list, resolve.desktopDevice);
     }

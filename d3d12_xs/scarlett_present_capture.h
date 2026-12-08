@@ -13,8 +13,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
+#include <limits>
 #include <mutex>
 #include <new>
+#include <utility>
 #include <vector>
 #include "../debug_trace.h"
 #include "scarlett_capture_frames.h"
@@ -278,7 +280,9 @@ struct ScarlettPresentCapture {
                fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
                fmt == DXGI_FORMAT_B8G8R8A8_UNORM ||
                fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
-               fmt == DXGI_FORMAT_R10G10B10A2_UNORM;
+               fmt == DXGI_FORMAT_R10G10B10A2_UNORM ||
+               fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ||
+               fmt == DXGI_FORMAT_R11G11B10_FLOAT;
     }
 
     bool Record(ID3D12Device* device, ID3D12GraphicsCommandList& list,
@@ -371,8 +375,9 @@ struct ScarlettPresentCapture {
         const int n = selectedPresent
             ? swprintf_s(path, L"%ls\\scene_f%04u_p%llu_color%u.bmp", outputDir, frame, selectedPresent, plane)
             : swprintf_s(path, L"%ls\\frame_%06u_p%u.bmp", outputDir, frame, plane);
-        uint64_t black = 0, white = 0, alphaZero = 0, alphaFull = 0, zeroAlphaRgb = 0;
+        uint64_t black = 0, white = 0, alphaZero = 0, alphaFull = 0, zeroAlphaRgb = 0, nonFinite = 0;
         uint64_t sums[4]{};
+        uint8_t maxRgb[3]{};
         std::vector<uint8_t> bgrBuf;
         try {
             bgrBuf.assign(static_cast<size_t>(rowStride) * oh, 0u);
@@ -380,13 +385,38 @@ struct ScarlettPresentCapture {
         }
         const bool isBgra = (format == DXGI_FORMAT_B8G8R8A8_UNORM || format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
         const bool is10Bit = (format == DXGI_FORMAT_R10G10B10A2_UNORM);
+        const bool isFp16 = (format == DXGI_FORMAT_R16G16B16A16_FLOAT);
+        const bool is111110 = (format == DXGI_FORMAT_R11G11B10_FLOAT);
+        const UINT bpp = isFp16 ? 8u : 4u;
         for (UINT y = 0; y < oh; ++y) {
             const auto* row = base + ((UINT64(y) * h) / oh) * stride;
             uint8_t* dstRow = bgrBuf.empty() ? nullptr : (bgrBuf.data() + static_cast<size_t>(y) * rowStride);
             for (UINT x = 0; x < ow; ++x) {
-                const auto* p = row + 4 * ((UINT64(x) * w) / ow);
+                const auto* p = row + UINT64(bpp) * ((UINT64(x) * w) / ow);
                 uint8_t r = 0u, g = 0u, b = 0u, a = 255u;
-                if (is10Bit) {
+                if (isFp16) {
+                    uint16_t h4[4]{};
+                    std::memcpy(h4, p, sizeof(h4));
+                    const float fr = present_capture_detail::HalfToFloat(h4[0]);
+                    const float fg = present_capture_detail::HalfToFloat(h4[1]);
+                    const float fb = present_capture_detail::HalfToFloat(h4[2]);
+                    const float fa = present_capture_detail::HalfToFloat(h4[3]);
+                    if (!std::isfinite(fr) || !std::isfinite(fg) || !std::isfinite(fb)) ++nonFinite;
+                    r = present_capture_detail::ToneMapToU8(fr);
+                    g = present_capture_detail::ToneMapToU8(fg);
+                    b = present_capture_detail::ToneMapToU8(fb);
+                    a = std::isfinite(fa) ? static_cast<uint8_t>((std::min)((std::max)(static_cast<int>(fa * 255.0f + 0.5f), 0), 255)) : 255u;
+                } else if (is111110) {
+                    uint32_t packed = 0u;
+                    std::memcpy(&packed, p, sizeof(packed));
+                    const uint32_t rRaw = packed & 0x7FFu;
+                    const uint32_t gRaw = (packed >> 11u) & 0x7FFu;
+                    const uint32_t bRaw = (packed >> 22u) & 0x3FFu;
+                    if ((rRaw >> 6u) == 31u || (gRaw >> 6u) == 31u || (bRaw >> 5u) == 31u) ++nonFinite;
+                    r = present_capture_detail::ToneMapToU8(present_capture_detail::UnpackUFloat(rRaw, 6u));
+                    g = present_capture_detail::ToneMapToU8(present_capture_detail::UnpackUFloat(gRaw, 6u));
+                    b = present_capture_detail::ToneMapToU8(present_capture_detail::UnpackUFloat(bRaw, 5u));
+                } else if (is10Bit) {
                     uint32_t packed = 0u;
                     std::memcpy(&packed, p, sizeof(packed));
                     r = static_cast<uint8_t>((packed & 0x3FFu) >> 2u);
@@ -399,6 +429,9 @@ struct ScarlettPresentCapture {
                     r = p[0]; g = p[1]; b = p[2]; a = p[3];
                 }
                 sums[0] += r; sums[1] += g; sums[2] += b; sums[3] += a;
+                if (r > maxRgb[0]) maxRgb[0] = r;
+                if (g > maxRgb[1]) maxRgb[1] = g;
+                if (b > maxRgb[2]) maxRgb[2] = b;
                 black += r <= 2 && g <= 2 && b <= 2;
                 white += r >= 253 && g >= 253 && b >= 253;
                 alphaZero += a == 0;
@@ -416,9 +449,11 @@ struct ScarlettPresentCapture {
         const bool saved = artifact.Saved();
         if (selectedPresent) {
             present_capture_detail::WriteCaptureEvent(outputDir, frame,
-                "present-readback present=%llu plane=%u size=%ux%u format=%u saved=%u "
+                "present-readback present=%llu plane=%u size=%ux%u format=%u saved=%u max=%u,%u,%u nonFinite=%llu "
                 "expectedBytes=%llu writtenBytes=%llu actualBytes=%llu status=%s",
                 selectedPresent, plane, w, h, static_cast<UINT>(format), saved ? 1u : 0u,
+                static_cast<UINT>(maxRgb[0]), static_cast<UINT>(maxRgb[1]), static_cast<UINT>(maxRgb[2]),
+                static_cast<unsigned long long>(nonFinite),
                 artifact.expected, artifact.written, artifact.actual, artifact.status);
         }
         const D3D12_RANGE noWrite{0, 0};
@@ -426,9 +461,11 @@ struct ScarlettPresentCapture {
         buffer.Reset();
         bytes = 0;
         const double count = double(ow) * oh;
-        Trace("[pc_compat][present_capture] frame=%u plane=%u size=%ux%u out=%ux%u mean=%.1f,%.1f,%.1f,%.1f black=%.3f white=%.3f alpha0=%.3f alpha255=%.3f alpha0Rgb=%.3f saved=%u",
+        Trace("[pc_compat][present_capture] frame=%u plane=%u size=%ux%u out=%ux%u mean=%.1f,%.1f,%.1f,%.1f black=%.3f white=%.3f alpha0=%.3f alpha255=%.3f alpha0Rgb=%.3f saved=%u max=%u,%u,%u nonFinite=%llu",
             frame, plane, w, h, ow, oh, sums[0]/count, sums[1]/count, sums[2]/count, sums[3]/count,
-            black/count, white/count, alphaZero/count, alphaFull/count, zeroAlphaRgb/count, saved ? 1u : 0u);
+            black/count, white/count, alphaZero/count, alphaFull/count, zeroAlphaRgb/count, saved ? 1u : 0u,
+            static_cast<UINT>(maxRgb[0]), static_cast<UINT>(maxRgb[1]), static_cast<UINT>(maxRgb[2]),
+            static_cast<unsigned long long>(nonFinite));
     }
 };
 
@@ -1194,6 +1231,498 @@ struct ScarlettGbufferCapture final {
             lease->frame.present, lease->snapIndex, submitFrame.scene, submitFrame.present,
             static_cast<void*>(queue), titleToken, sealed ? 1u : 0u, matchedSubmission ? 1u : 0u,
             lease->SnapshotTime(), static_cast<void*>(fence), value);
+    }
+};
+
+// {7E3B9A14-2C81-4D5A-9E6F-4B1C8D2A3F55}
+inline constexpr GUID kScarlettPassProbeLeaseIid = {
+    0x7E3B9A14u, 0x2C81u, 0x4D5Au,
+    {0x9Eu, 0x6Fu, 0x4Bu, 0x1Cu, 0x8Du, 0x2Au, 0x3Fu, 0x55u},
+};
+
+// Opt-in per-pass GPU readback probe for C05 black-screen / HDR / FSR forensics.
+// Controlled by PC_COMPAT_D3D12_PASS_PROBE_FRAMES (up to 16 comma-separated 3D
+// frame ordinals) and optional PC_COMPAT_D3D12_PASS_PROBE_DIR (falling back to
+// G-Buffer/Present capture dir). Zero overhead when unset.
+struct ScarlettPassProbeCapture final {
+    static constexpr UINT kMaxTargetFrames = 16u;
+    static constexpr UINT kMaxProbesPerFrame = 12u;
+
+    struct FrameConfig {
+        std::array<UINT, kMaxTargetFrames> frames{};
+        UINT count = 0u;
+    };
+
+    static const FrameConfig& Targets() noexcept {
+        static const FrameConfig cfg = []() noexcept -> FrameConfig {
+            FrameConfig out{};
+            wchar_t raw[256]{};
+            const DWORD len = GetEnvironmentVariableW(
+                L"PC_COMPAT_D3D12_PASS_PROBE_FRAMES", raw, static_cast<DWORD>(std::size(raw)));
+            if (!len || len >= std::size(raw)) return out;
+            const wchar_t* cur = raw;
+            while (*cur != L'\0' && out.count < kMaxTargetFrames) {
+                while (*cur == L' ' || *cur == L'\t' || *cur == L',') ++cur;
+                if (*cur == L'\0') break;
+                wchar_t* end = nullptr;
+                const unsigned long v = std::wcstoul(cur, &end, 10);
+                if (end == cur) break;
+                if (v > 0ul && v <= 1000000ul) {
+                    bool dup = false;
+                    for (UINT i = 0u; i < out.count; ++i) {
+                        if (out.frames[i] == static_cast<UINT>(v)) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) out.frames[out.count++] = static_cast<UINT>(v);
+                }
+                cur = end;
+            }
+            return out;
+        }();
+        return cfg;
+    }
+
+    static const wchar_t* OutputDir() noexcept {
+        static const wchar_t* s_dir = []() noexcept -> const wchar_t* {
+            static std::array<wchar_t, 512> s_buf{};
+            const wchar_t* d = present_capture_detail::ReadDirEnv(L"PC_COMPAT_D3D12_PASS_PROBE_DIR", s_buf);
+            if (d) return d;
+            return ScarlettGbufferCapture::OutputDir();
+        }();
+        return s_dir;
+    }
+
+    static bool IsEnabled() noexcept {
+        return Targets().count != 0u && OutputDir() != nullptr;
+    }
+
+    static UINT FrameSlot(UINT scene) noexcept {
+        if (scene == 0u) return kMaxTargetFrames;
+        const auto& cfg = Targets();
+        for (UINT i = 0u; i < cfg.count; ++i) {
+            if (cfg.frames[i] == scene) return i;
+        }
+        return kMaxTargetFrames;
+    }
+
+    static bool IsTarget3dFrame(UINT scene) noexcept {
+        return IsEnabled() && FrameSlot(scene) < kMaxTargetFrames;
+    }
+
+    static std::atomic<UINT>& ProbeCounter(UINT slot) noexcept {
+        static std::array<std::atomic<UINT>, kMaxTargetFrames + 1u> counters{};
+        return counters[(slot < kMaxTargetFrames) ? slot : kMaxTargetFrames];
+    }
+
+    static void WriteProbeLine(const wchar_t* directory, UINT scene, const char* fmt, ...) noexcept {
+        if (!directory) return;
+        wchar_t path[560]{};
+        if (swprintf_s(path, L"%ls\\pass_probe_f%04u.txt", directory, scene) <= 0) return;
+        static std::mutex s_lock;
+        std::lock_guard guard(s_lock);
+        FILE* f = nullptr;
+        if (_wfopen_s(&f, path, L"a") != 0 || !f) return;
+        va_list args;
+        va_start(args, fmt);
+        static_cast<void>(std::vfprintf(f, fmt, args));
+        va_end(args);
+        static_cast<void>(std::fputc('\n', f));
+        static_cast<void>(std::fclose(f));
+    }
+
+    struct ProbeTarget {
+        Microsoft::WRL::ComPtr<ID3D12Resource> readback;
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+        DXGI_FORMAT resFmt = DXGI_FORMAT_UNKNOWN;
+        DXGI_FORMAT viewFmt = DXGI_FORMAT_UNKNOWN;
+        UINT64 bytes = 0ull;
+        UINT subresource = 0u;
+        const char* tag = "";
+        bool isDepth = false;
+    };
+
+    struct ProbeLease final : public IUnknown {
+        std::atomic<ULONG> refs{1u};
+        std::array<ProbeTarget, 2u> targets{};
+        Microsoft::WRL::ComPtr<ID3D12Fence> retirementFence;
+        std::atomic<UINT64> retirementValue{0ull};
+        ScarlettCaptureFrame frame{};
+        UINT probeSeq = 0u;
+        UINT draws = 0u;
+        UINT rtCount = 0u;
+
+        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) noexcept override {
+            if (!out) return E_POINTER;
+            *out = nullptr;
+            if (IsEqualIID(iid, kScarlettPassProbeLeaseIid) || IsEqualIID(iid, __uuidof(IUnknown))) {
+                *out = static_cast<IUnknown*>(this);
+                AddRef();
+                return S_OK;
+            }
+            return E_NOINTERFACE;
+        }
+        ULONG STDMETHODCALLTYPE AddRef() noexcept override {
+            return refs.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        }
+        ULONG STDMETHODCALLTYPE Release() noexcept override {
+            const ULONG rem = refs.fetch_sub(1u, std::memory_order_acq_rel) - 1u;
+            if (rem == 0u) {
+                const UINT64 retireVal = retirementValue.load(std::memory_order_acquire);
+                const UINT64 completed = retirementFence ? retirementFence->GetCompletedValue() : 0ull;
+                if (retirementFence && retireVal && completed != UINT64_MAX && completed >= retireVal) {
+                    for (auto& t : targets) {
+                        if (t.readback) SaveProbeTarget(t);
+                    }
+                }
+                delete this;
+            }
+            return rem;
+        }
+
+        void SaveProbeTarget(ProbeTarget& t) noexcept {
+            const UINT w = t.fp.Footprint.Width;
+            const UINT h = t.fp.Footprint.Height;
+            const UINT stride = t.fp.Footprint.RowPitch;
+            const DXGI_FORMAT fpFmt = t.fp.Footprint.Format;
+            const DXGI_FORMAT ef = (t.viewFmt != DXGI_FORMAT_UNKNOWN) ? t.viewFmt : fpFmt;
+            D3D12_RANGE range{0u, static_cast<SIZE_T>(t.bytes)};
+            void* mapped = nullptr;
+            if (FAILED(t.readback->Map(0u, &range, &mapped)) || !mapped) {
+                t.readback.Reset();
+                return;
+            }
+            const auto* base = static_cast<const uint8_t*>(mapped) + t.fp.Offset;
+            const UINT ow = (std::min)(w, ScarlettPresentCapture::MaxOutputWidth());
+            const UINT oh = (std::max)(1u, static_cast<UINT>((UINT64{h} * ow) / (std::max)(w, 1u)));
+            const UINT rowStride = (ow * 3u + 3u) & ~3u;
+            std::vector<uint8_t> bgrBuf;
+            try {
+                bgrBuf.assign(static_cast<size_t>(rowStride) * oh, 0u);
+            } catch (...) {
+            }
+
+            const bool isFp16x4 = (ef == DXGI_FORMAT_R16G16B16A16_FLOAT || ef == DXGI_FORMAT_R16G16B16A16_TYPELESS ||
+                                   fpFmt == DXGI_FORMAT_R16G16B16A16_FLOAT || fpFmt == DXGI_FORMAT_R16G16B16A16_TYPELESS);
+            const bool is111110 = (ef == DXGI_FORMAT_R11G11B10_FLOAT || fpFmt == DXGI_FORMAT_R11G11B10_FLOAT);
+            const bool is10Bit = (ef == DXGI_FORMAT_R10G10B10A2_UNORM || ef == DXGI_FORMAT_R10G10B10A2_TYPELESS ||
+                                  fpFmt == DXGI_FORMAT_R10G10B10A2_UNORM);
+            const bool isBgra = (ef == DXGI_FORMAT_B8G8R8A8_UNORM || ef == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+                                 fpFmt == DXGI_FORMAT_B8G8R8A8_UNORM || fpFmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+            const bool isR32F = (fpFmt == DXGI_FORMAT_R32_FLOAT || fpFmt == DXGI_FORMAT_R32_TYPELESS ||
+                                 fpFmt == DXGI_FORMAT_D32_FLOAT);
+            const bool isD32S8 = (fpFmt == DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS ||
+                                  fpFmt == DXGI_FORMAT_D32_FLOAT_S8X24_UINT ||
+                                  fpFmt == DXGI_FORMAT_R32G8X24_TYPELESS);
+            const bool isD16 = (fpFmt == DXGI_FORMAT_R16_UNORM || fpFmt == DXGI_FORMAT_D16_UNORM ||
+                                fpFmt == DXGI_FORMAT_R16_TYPELESS);
+            const UINT bpp = (isFp16x4 || isD32S8) ? 8u : (isD16 ? 2u : 4u);
+
+            double sum[3]{};
+            double minV[3]{1e30, 1e30, 1e30};
+            double maxV[3]{-1e30, -1e30, -1e30};
+            uint64_t nzCnt = 0ull, zeroCnt = 0ull, ditherLowCnt = 0ull;
+            uint64_t nanCnt = 0ull, infCnt = 0ull, negCnt = 0ull;
+            const bool isHdrFloat = isFp16x4 || is111110 || isR32F || isD32S8;
+
+            for (UINT y = 0u; y < oh; ++y) {
+                const auto* row = base + ((UINT64(y) * h) / oh) * stride;
+                uint8_t* dstRow = bgrBuf.empty() ? nullptr : (bgrBuf.data() + static_cast<size_t>(y) * rowStride);
+                for (UINT x = 0u; x < ow; ++x) {
+                    const auto* p = row + UINT64(bpp) * ((UINT64(x) * w) / ow);
+                    float c[3]{0.0f, 0.0f, 0.0f};
+                    uint8_t u8[3]{0u, 0u, 0u};
+                    if (isFp16x4) {
+                        uint16_t h4[4]{};
+                        std::memcpy(h4, p, sizeof(h4));
+                        c[0] = present_capture_detail::HalfToFloat(h4[0]);
+                        c[1] = present_capture_detail::HalfToFloat(h4[1]);
+                        c[2] = present_capture_detail::HalfToFloat(h4[2]);
+                        u8[0] = present_capture_detail::ToneMapToU8(c[0]);
+                        u8[1] = present_capture_detail::ToneMapToU8(c[1]);
+                        u8[2] = present_capture_detail::ToneMapToU8(c[2]);
+                    } else if (is111110) {
+                        uint32_t pk = 0u;
+                        std::memcpy(&pk, p, sizeof(pk));
+                        const uint32_t rr = pk & 0x7FFu;
+                        const uint32_t gg = (pk >> 11u) & 0x7FFu;
+                        const uint32_t bb = (pk >> 22u) & 0x3FFu;
+                        const bool rBad = (rr >> 6u) == 31u;
+                        const bool gBad = (gg >> 6u) == 31u;
+                        const bool bBad = (bb >> 5u) == 31u;
+                        c[0] = rBad ? ((rr & 0x3Fu) ? std::numeric_limits<float>::quiet_NaN() : std::numeric_limits<float>::infinity())
+                                    : present_capture_detail::UnpackUFloat(rr, 6u);
+                        c[1] = gBad ? ((gg & 0x3Fu) ? std::numeric_limits<float>::quiet_NaN() : std::numeric_limits<float>::infinity())
+                                    : present_capture_detail::UnpackUFloat(gg, 6u);
+                        c[2] = bBad ? ((bb & 0x1Fu) ? std::numeric_limits<float>::quiet_NaN() : std::numeric_limits<float>::infinity())
+                                    : present_capture_detail::UnpackUFloat(bb, 5u);
+                        u8[0] = present_capture_detail::ToneMapToU8(c[0]);
+                        u8[1] = present_capture_detail::ToneMapToU8(c[1]);
+                        u8[2] = present_capture_detail::ToneMapToU8(c[2]);
+                    } else if (isR32F || isD32S8) {
+                        float d = 0.0f;
+                        std::memcpy(&d, p, sizeof(d));
+                        c[0] = c[1] = c[2] = d;
+                        const uint8_t g = std::isfinite(d)
+                            ? static_cast<uint8_t>((std::min)((std::max)(static_cast<int>(d * 255.0f + 0.5f), 0), 255))
+                            : 0u;
+                        u8[0] = u8[1] = u8[2] = g;
+                    } else if (isD16) {
+                        uint16_t d16 = 0u;
+                        std::memcpy(&d16, p, sizeof(d16));
+                        const float df = static_cast<float>(d16) / 65535.0f;
+                        c[0] = c[1] = c[2] = df;
+                        u8[0] = u8[1] = u8[2] = static_cast<uint8_t>(d16 >> 8u);
+                    } else if (is10Bit) {
+                        uint32_t pk = 0u;
+                        std::memcpy(&pk, p, sizeof(pk));
+                        u8[0] = static_cast<uint8_t>((pk & 0x3FFu) >> 2u);
+                        u8[1] = static_cast<uint8_t>(((pk >> 10u) & 0x3FFu) >> 2u);
+                        u8[2] = static_cast<uint8_t>(((pk >> 20u) & 0x3FFu) >> 2u);
+                        c[0] = static_cast<float>(u8[0]);
+                        c[1] = static_cast<float>(u8[1]);
+                        c[2] = static_cast<float>(u8[2]);
+                    } else if (isBgra) {
+                        u8[2] = p[0]; u8[1] = p[1]; u8[0] = p[2];
+                        c[0] = static_cast<float>(u8[0]);
+                        c[1] = static_cast<float>(u8[1]);
+                        c[2] = static_cast<float>(u8[2]);
+                    } else {
+                        u8[0] = p[0]; u8[1] = p[1]; u8[2] = p[2];
+                        c[0] = static_cast<float>(u8[0]);
+                        c[1] = static_cast<float>(u8[1]);
+                        c[2] = static_cast<float>(u8[2]);
+                    }
+
+                    bool anyNan = false, anyInf = false, anyNeg = false;
+                    for (int k = 0; k < 3; ++k) {
+                        if (std::isnan(c[k])) anyNan = true;
+                        else if (std::isinf(c[k])) anyInf = true;
+                        else {
+                            if (c[k] < 0.0f) anyNeg = true;
+                            sum[k] += static_cast<double>(c[k]);
+                            if (c[k] < minV[k]) minV[k] = c[k];
+                            if (c[k] > maxV[k]) maxV[k] = c[k];
+                        }
+                    }
+                    if (anyNan) ++nanCnt;
+                    if (anyInf) ++infCnt;
+                    if (anyNeg) ++negCnt;
+                    if (isHdrFloat) {
+                        const bool isNz = !anyNan && !anyInf &&
+                            (std::fabs(c[0]) > 1e-6f || std::fabs(c[1]) > 1e-6f || std::fabs(c[2]) > 1e-6f);
+                        if (isNz) ++nzCnt;
+                        else if (!anyNan && !anyInf) ++zeroCnt;
+                    } else {
+                        if (u8[0] > 2u || u8[1] > 2u || u8[2] > 2u) ++nzCnt;
+                        else ++ditherLowCnt;
+                        if (u8[0] == 0u && u8[1] == 0u && u8[2] == 0u) ++zeroCnt;
+                    }
+                    if (dstRow) {
+                        dstRow[3u * x + 0u] = u8[2];
+                        dstRow[3u * x + 1u] = u8[1];
+                        dstRow[3u * x + 2u] = u8[0];
+                    }
+                }
+            }
+            const D3D12_RANGE noWrite{0u, 0u};
+            t.readback->Unmap(0u, &noWrite);
+            t.readback.Reset();
+
+            wchar_t bmpPath[560]{};
+            const int pn = swprintf_s(bmpPath, L"%ls\\pass_f%04u_s%02u_%hs.bmp",
+                                      OutputDir(), frame.scene, probeSeq, t.tag);
+            const auto art = present_capture_detail::WriteTopDownBmp24(
+                pn > 0 ? bmpPath : nullptr, ow, oh, bgrBuf.empty() ? nullptr : bgrBuf.data(), rowStride);
+            const double cnt = static_cast<double>(UINT64(ow) * oh);
+            const double validCnt = (cnt > static_cast<double>(nanCnt + infCnt))
+                ? (cnt - static_cast<double>(nanCnt + infCnt)) : 1.0;
+            const double m0 = (minV[0] < 1e29) ? minV[0] : 0.0;
+            const double m1 = (minV[1] < 1e29) ? minV[1] : 0.0;
+            const double m2 = (minV[2] < 1e29) ? minV[2] : 0.0;
+            const double x0 = (maxV[0] > -1e29) ? maxV[0] : 0.0;
+            const double x1 = (maxV[1] > -1e29) ? maxV[1] : 0.0;
+            const double x2 = (maxV[2] > -1e29) ? maxV[2] : 0.0;
+            Trace("[pc_compat][pass_probe] frame=%u seq=%u tag=%s size=%ux%u resFmt=%u viewFmt=%u draws=%u rts=%u "
+                  "nz=%.4f zero=%.4f ditherLow=%.4f nan=%llu inf=%llu neg=%llu "
+                  "mean=%.4f,%.4f,%.4f min=%.4f,%.4f,%.4f max=%.4f,%.4f,%.4f saved=%u",
+                  frame.scene, probeSeq, t.tag, w, h, static_cast<UINT>(t.resFmt), static_cast<UINT>(t.viewFmt),
+                  draws, rtCount, nzCnt / cnt, zeroCnt / cnt, ditherLowCnt / cnt,
+                  static_cast<unsigned long long>(nanCnt), static_cast<unsigned long long>(infCnt),
+                  static_cast<unsigned long long>(negCnt),
+                  sum[0] / validCnt, sum[1] / validCnt, sum[2] / validCnt,
+                  m0, m1, m2, x0, x1, x2, art.Saved() ? 1u : 0u);
+            WriteProbeLine(OutputDir(), frame.scene,
+                "seq=%u present=%llu tag=%s size=%ux%u resFmt=%u fpFmt=%u viewFmt=%u draws=%u rts=%u "
+                "nz=%.4f zero=%.4f ditherLow=%.4f nan=%llu inf=%llu neg=%llu "
+                "mean=%.5f,%.5f,%.5f min=%.5f,%.5f,%.5f max=%.5f,%.5f,%.5f saved=%u",
+                probeSeq, frame.present, t.tag, w, h, static_cast<UINT>(t.resFmt),
+                static_cast<UINT>(fpFmt), static_cast<UINT>(t.viewFmt), draws, rtCount,
+                nzCnt / cnt, zeroCnt / cnt, ditherLowCnt / cnt,
+                static_cast<unsigned long long>(nanCnt), static_cast<unsigned long long>(infCnt),
+                static_cast<unsigned long long>(negCnt),
+                sum[0] / validCnt, sum[1] / validCnt, sum[2] / validCnt,
+                m0, m1, m2, x0, x1, x2, art.Saved() ? 1u : 0u);
+        }
+    };
+
+    static bool TryStampFence(IUnknown* unk, ID3D12Fence* fence, UINT64 value) noexcept {
+        if (!unk) return false;
+        void* raw = nullptr;
+        if (FAILED(unk->QueryInterface(kScarlettPassProbeLeaseIid, &raw)) || !raw) {
+            return false;
+        }
+        auto* lease = static_cast<ProbeLease*>(raw);
+        if (fence && value != 0ull) {
+            if (lease->retirementFence.Get() != fence) lease->retirementFence = fence;
+            lease->retirementValue.store(value, std::memory_order_release);
+        }
+        lease->Release();
+        return true;
+    }
+
+    static bool IsSupportedProbeFormat(DXGI_FORMAT fmt) noexcept {
+        switch (fmt) {
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+        case DXGI_FORMAT_R11G11B10_FLOAT:
+        case DXGI_FORMAT_R10G10B10A2_UNORM:
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+        case DXGI_FORMAT_R32_FLOAT:
+        case DXGI_FORMAT_R32_TYPELESS:
+        case DXGI_FORMAT_D32_FLOAT:
+        case DXGI_FORMAT_R32G8X24_TYPELESS:
+        case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+        case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+        case DXGI_FORMAT_R16_UNORM:
+        case DXGI_FORMAT_D16_UNORM:
+        case DXGI_FORMAT_R16_TYPELESS:
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    static HRESULT RecordOneTarget(
+        ID3D12Device& dev, ID3D12GraphicsCommandList& cmd,
+        ID3D12Resource& src, DXGI_FORMAT viewFmt,
+        const char* tag, bool isDepth, UINT subresource, ProbeTarget& out) noexcept
+    {
+        const auto desc = src.GetDesc();
+        if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1u ||
+            (!isDepth && desc.DepthOrArraySize != 1u) || desc.Width < 320u || desc.Height < 180u ||
+            desc.Width > 8192u || desc.Height > 8192u) {
+            return DXGI_ERROR_UNSUPPORTED;
+        }
+        if (!IsSupportedProbeFormat(desc.Format) && !IsSupportedProbeFormat(viewFmt)) {
+            return DXGI_ERROR_UNSUPPORTED;
+        }
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+        UINT64 req = 0ull;
+        UINT rows = 0u;
+        UINT64 rowBytes = 0ull;
+        dev.GetCopyableFootprints(&desc, subresource, 1u, 0ull, &fp, &rows, &rowBytes, &req);
+        if (!req || req > 128ull * 1024ull * 1024ull || rows != fp.Footprint.Height || !rowBytes ||
+            rowBytes > fp.Footprint.RowPitch || fp.Offset > req ||
+            UINT64{rows - 1u} * fp.Footprint.RowPitch + rowBytes > req - fp.Offset) {
+            return DXGI_ERROR_UNSUPPORTED;
+        }
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_READBACK;
+        heap.CreationNodeMask = heap.VisibleNodeMask = 1u;
+        D3D12_RESOURCE_DESC b{};
+        b.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        b.Width = req;
+        b.Height = b.DepthOrArraySize = b.MipLevels = 1u;
+        b.SampleDesc.Count = 1u;
+        b.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        const HRESULT hr = dev.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &b,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(out.readback.ReleaseAndGetAddressOf()));
+        if (FAILED(hr)) return hr;
+        out.fp = fp;
+        out.resFmt = desc.Format;
+        out.viewFmt = viewFmt;
+        out.bytes = req;
+        out.subresource = subresource;
+        out.tag = tag;
+        out.isDepth = isDepth;
+
+        D3D12_RESOURCE_BARRIER toSrc{};
+        toSrc.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        toSrc.Transition = {&src, subresource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        cmd.ResourceBarrier(1u, &toSrc);
+        D3D12_TEXTURE_COPY_LOCATION dstLoc{}, srcLoc{};
+        dstLoc.pResource = out.readback.Get();
+        dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        dstLoc.PlacedFootprint = fp;
+        srcLoc.pResource = &src;
+        srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        srcLoc.SubresourceIndex = subresource;
+        cmd.CopyTextureRegion(&dstLoc, 0u, 0u, 0u, &srcLoc, nullptr);
+        std::swap(toSrc.Transition.StateBefore, toSrc.Transition.StateAfter);
+        cmd.ResourceBarrier(1u, &toSrc);
+        return S_OK;
+    }
+
+    static Microsoft::WRL::ComPtr<IUnknown> TryRecordExternalUpscale(
+        ID3D12Device* dev, ID3D12GraphicsCommandList* cmd, ScarlettCaptureFrame frame,
+        ID3D12Resource* colorIn, ID3D12Resource* outputOut, DXGI_FORMAT outputFmt) noexcept
+    {
+        if (!dev || !cmd || !IsTarget3dFrame(frame.scene)) return {};
+        const UINT slot = FrameSlot(frame.scene);
+        const UINT seq = ProbeCounter(slot).fetch_add(1u, std::memory_order_relaxed);
+        if (seq >= kMaxProbesPerFrame) return {};
+        auto* lease = new (std::nothrow) ProbeLease();
+        if (!lease) return {};
+        lease->frame = frame;
+        lease->probeSeq = seq;
+        HRESULT hr0 = colorIn ? RecordOneTarget(*dev, *cmd, *colorIn, DXGI_FORMAT_UNKNOWN, "fsr_in", false, 0u, lease->targets[0]) : E_POINTER;
+        HRESULT hr1 = outputOut ? RecordOneTarget(*dev, *cmd, *outputOut, outputFmt, "fsr_out", false, 0u, lease->targets[1]) : E_POINTER;
+        if (FAILED(hr0) && FAILED(hr1)) {
+            delete lease;
+            return {};
+        }
+        Microsoft::WRL::ComPtr<IUnknown> out;
+        out.Attach(lease);
+        return out;
+    }
+
+    static Microsoft::WRL::ComPtr<IUnknown> TryRecordClosePass(
+        ID3D12Device* dev, ID3D12GraphicsCommandList* cmd, ScarlettCaptureFrame frame,
+        UINT draws, UINT rtCount, ID3D12Resource* rt0, DXGI_FORMAT rt0Fmt,
+        ID3D12Resource* dsv, DXGI_FORMAT dsvFmt, UINT depthSubresource) noexcept
+    {
+        if (!dev || !cmd || !IsTarget3dFrame(frame.scene) || !rt0) return {};
+        const UINT slot = FrameSlot(frame.scene);
+        const UINT seq = ProbeCounter(slot).fetch_add(1u, std::memory_order_relaxed);
+        if (seq >= kMaxProbesPerFrame) return {};
+        auto* lease = new (std::nothrow) ProbeLease();
+        if (!lease) return {};
+        lease->frame = frame;
+        lease->probeSeq = seq;
+        lease->draws = draws;
+        lease->rtCount = rtCount;
+        const bool isHdr = (rt0Fmt == DXGI_FORMAT_R16G16B16A16_FLOAT || rt0Fmt == DXGI_FORMAT_R16G16B16A16_TYPELESS ||
+                            rt0Fmt == DXGI_FORMAT_R11G11B10_FLOAT);
+        const char* tag0 = (rtCount >= 2u) ? "gb_rt0" : (isHdr ? "hdr_rt" : "sdr_rt");
+        HRESULT hr0 = RecordOneTarget(*dev, *cmd, *rt0, rt0Fmt, tag0, false, 0u, lease->targets[0]);
+        HRESULT hr1 = (dsv && depthSubresource != UINT_MAX && rtCount >= 2u)
+            ? RecordOneTarget(*dev, *cmd, *dsv, dsvFmt, "gb_depth", true, depthSubresource, lease->targets[1])
+            : E_POINTER;
+        if (FAILED(hr0) && FAILED(hr1)) {
+            delete lease;
+            return {};
+        }
+        Microsoft::WRL::ComPtr<IUnknown> out;
+        out.Attach(lease);
+        return out;
     }
 };
 

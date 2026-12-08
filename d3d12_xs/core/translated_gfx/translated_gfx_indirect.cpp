@@ -1,6 +1,7 @@
 #include "translated_gfx_internal.h"
 #include "../gpu_pass_profiler.h"
 #include "../binding/compute_pso_demand.h"
+#include "../binding/pre_resolved_binding.h"
 #include "../binding/root_buffer_range.h"
 #include "../binding/translated_ia.h"
 #include "../cmdlist/cmdlist_core_internal.h"
@@ -54,16 +55,29 @@ struct TranslatedComputeIndirectSigCache {
     static constexpr UINT kMaxRemappedDescs = 65u;
     static constexpr size_t kMaxCacheEntries = 256u;
 
+    struct CachedSig {
+        ComPtr<ID3D12CommandSignature> cmdSig;
+
+        ~CachedSig() noexcept
+        {
+            if (pc_compat::pool_core::IsProcessShuttingDown()) {
+                static_cast<void>(cmdSig.Detach());
+            }
+        }
+    };
+
     struct Entry {
         ID3D12Device* device = nullptr;
         ComPtr<ID3D12RootSignature> root;
         UINT byteStride = 0u;
         UINT descCount = 0u;
+        uint64_t descHash = 0ull;
         std::array<D3D12_INDIRECT_ARGUMENT_DESC, kMaxRemappedDescs> descs{};
-        ComPtr<ID3D12CommandSignature> cmdSig;
+        std::shared_ptr<const CachedSig> sig;
     };
 
     std::mutex mutex;
+    std::atomic<uint64_t> resetEpoch{1ull};
     ID3D12Device* cachedDevice = nullptr;
     std::vector<Entry> entries;
     size_t nextEvict = 0u;
@@ -72,10 +86,8 @@ struct TranslatedComputeIndirectSigCache {
     {
         if (pc_compat::pool_core::IsProcessShuttingDown()) {
             for (auto& e : dropped) {
-                static_cast<void>(e.cmdSig.Detach());
                 static_cast<void>(e.root.Detach());
             }
-            return;
         }
         dropped.clear();
     }
@@ -92,6 +104,7 @@ struct TranslatedComputeIndirectSigCache {
                 dropped.swap(entries);
                 cachedDevice = nullptr;
                 nextEvict = 0u;
+                resetEpoch.fetch_add(1ull, std::memory_order_release);
             }
         }
         ReleaseEntriesOutsideLock(dropped);
@@ -945,41 +958,57 @@ bool ClampIndirectChunk(
 
     // Pre-seed recent same-generation indirect arg/count buffers into unused root SRV
     // slots so alternating indirect buffers stay inside one live batch instead of
-    // reopening on InputLayoutChanged.
-    constexpr UINT kMaxPreseedExtraInputs = 6u;
+    // reopening on InputLayoutChanged. Pass 0 prioritizes same-domain inputs; Pass 1
+    // folds cross-domain already-synced or upload-heap inputs without adding barriers.
+    constexpr UINT kMaxPreseedExtraInputs = 8u;
     std::array<IndirectConversion::LiveBatchInputSpec, kMaxPreseedExtraInputs> extraInputs{};
     UINT extraInputCount = 0u;
     if (allowBatchOpen) {
         const auto recent = list.indirectClampScratch->RecentInputs();
-        for (const auto& entry : recent) {
-            if (extraInputCount >= kMaxPreseedExtraInputs) break;
-            if (entry.forCompute != ctx.isComputeDispatch ||
-                !entry.resource || entry.resource == list.indirectClampScratch->Arguments() ||
-                !entry.knownInfo.valid) {
-                continue;
-            }
-            if ((entry.resource == ctx.resolvedArg.resource.Get() && entry.baseShift == srcBaseShift) ||
-                (ctx.hasCount && entry.resource == ctx.resolvedCount.resource.Get() && entry.baseShift == cntBaseShift)) {
-                continue;
-            }
-            if (ctx.allInputsGpuImmutableUpload && !entry.knownInfo.isUploadHeap) {
-                continue;
-            }
-            if (list.computeRecording.UmaPoolStateBeforeCopy(entry.resource) != D3D12_RESOURCE_STATE_COMMON) {
-                continue;
-            }
-            const bool extraSynced = entry.knownInfo.isUploadHeap ||
-                list.indirectClampScratch->IsResourceUavSynced(
-                    list.indirectClampBarrierEpoch, list.externalNativeUnwrapActive, entry.resource);
-            if (!extraSynced) {
-                // Never introduce a new barrier or global drain for a speculative pre-seed.
-                if (!needAnyUavSync || !entry.knownInfo.allowUav) {
+        for (int pass = 0; pass < 2 && extraInputCount < kMaxPreseedExtraInputs; ++pass) {
+            const bool matchDomain = (pass == 0);
+            for (const auto& entry : recent) {
+                if (extraInputCount >= kMaxPreseedExtraInputs) break;
+                if ((entry.forCompute == ctx.isComputeDispatch) != matchDomain ||
+                    !entry.resource || entry.resource == list.indirectClampScratch->Arguments() ||
+                    !entry.knownInfo.valid) {
                     continue;
                 }
+                if ((entry.resource == ctx.resolvedArg.resource.Get() && entry.baseShift == srcBaseShift) ||
+                    (ctx.hasCount && entry.resource == ctx.resolvedCount.resource.Get() && entry.baseShift == cntBaseShift)) {
+                    continue;
+                }
+                bool duplicateExtra = false;
+                for (UINT ei = 0u; ei < extraInputCount; ++ei) {
+                    if (extraInputs[ei].resource == entry.resource &&
+                        extraInputs[ei].baseShift == entry.baseShift) {
+                        duplicateExtra = true;
+                        break;
+                    }
+                }
+                if (duplicateExtra) {
+                    continue;
+                }
+                if (ctx.allInputsGpuImmutableUpload && !entry.knownInfo.isUploadHeap) {
+                    continue;
+                }
+                if (list.computeRecording.UmaPoolStateBeforeCopy(entry.resource) != D3D12_RESOURCE_STATE_COMMON) {
+                    continue;
+                }
+                const bool extraSynced = entry.knownInfo.isUploadHeap ||
+                    list.indirectClampScratch->IsResourceUavSynced(
+                        list.indirectClampBarrierEpoch, list.externalNativeUnwrapActive, entry.resource);
+                if (!extraSynced) {
+                    // Never introduce a new barrier or global drain for a speculative pre-seed,
+                    // and never pull unsynced cross-domain buffers into a batch open.
+                    if (!matchDomain || !needAnyUavSync || !entry.knownInfo.allowUav) {
+                        continue;
+                    }
+                }
+                extraInputs[extraInputCount++] = IndirectConversion::LiveBatchInputSpec{
+                    entry.resource, entry.baseShift, !extraSynced, entry.knownInfo
+                };
             }
-            extraInputs[extraInputCount++] = IndirectConversion::LiveBatchInputSpec{
-                entry.resource, entry.baseShift, !extraSynced, entry.knownInfo
-            };
         }
     }
 
@@ -1196,23 +1225,89 @@ try
     descs[descCount++] = dispatchArg;
 
     auto& sigCache = GetTranslatedComputeIndirectSigCache();
+    uint64_t descHash = 14695981039346656037ull;
+    const auto* const descBytes = reinterpret_cast<const uint8_t*>(descs.data());
+    const size_t descByteCount = static_cast<size_t>(descCount) * sizeof(D3D12_INDIRECT_ARGUMENT_DESC);
+    for (size_t bi = 0u; bi < descByteCount; ++bi) {
+        descHash ^= static_cast<uint64_t>(descBytes[bi]);
+        descHash *= 1099511628211ull;
+    }
+
+    constexpr size_t kTlsSigCacheSlots = 8u;
+    struct TlsSigCache {
+        struct Slot {
+            uint64_t epoch = 0ull;
+            ID3D12Device* device = nullptr;
+            ID3D12RootSignature* root = nullptr;
+            UINT byteStride = 0u;
+            UINT descCount = 0u;
+            uint64_t descHash = 0ull;
+            std::array<D3D12_INDIRECT_ARGUMENT_DESC, kMaxRemappedDescs> descs{};
+            std::weak_ptr<const TranslatedComputeIndirectSigCache::CachedSig> sig;
+        };
+        std::array<Slot, kTlsSigCacheSlots> slots{};
+        uint32_t nextVictim = 0u;
+    };
+    static thread_local std::unique_ptr<TlsSigCache> s_tlsSigCache;
+    const uint64_t curResetEpoch = sigCache.resetEpoch.load(std::memory_order_acquire);
+    if (s_tlsSigCache) {
+        for (const auto& s : s_tlsSigCache->slots) {
+            if (s.epoch == curResetEpoch &&
+                s.device == device &&
+                s.root == translatedRoot &&
+                s.byteStride == sigMeta.byteStride &&
+                s.descCount == descCount &&
+                s.descHash == descHash &&
+                std::memcmp(s.descs.data(), descs.data(), descByteCount) == 0) {
+                if (auto sp = s.sig.lock(); sp && sp->cmdSig) {
+                    outCmdSig = sp->cmdSig;
+                    return true;
+                }
+            }
+        }
+    }
+    const auto rememberTls = [&](const std::shared_ptr<const TranslatedComputeIndirectSigCache::CachedSig>& holder,
+                                 uint64_t storeEpoch) noexcept {
+        if (!holder || !holder->cmdSig) return;
+        try {
+            if (!s_tlsSigCache) {
+                s_tlsSigCache = std::make_unique<TlsSigCache>();
+            }
+            auto& slot = s_tlsSigCache->slots[s_tlsSigCache->nextVictim++ & (kTlsSigCacheSlots - 1u)];
+            slot.epoch = storeEpoch;
+            slot.device = device;
+            slot.root = translatedRoot;
+            slot.byteStride = sigMeta.byteStride;
+            slot.descCount = descCount;
+            slot.descHash = descHash;
+            std::memcpy(slot.descs.data(), descs.data(), descByteCount);
+            slot.sig = holder;
+        } catch (...) {
+        }
+    };
+
     std::vector<TranslatedComputeIndirectSigCache::Entry> staleDeviceEntries;
-    bool hit = false;
+    std::shared_ptr<const TranslatedComputeIndirectSigCache::CachedSig> hitHolder;
+    uint64_t hitEpoch = curResetEpoch;
     {
         const std::lock_guard lock(sigCache.mutex);
         if (sigCache.cachedDevice != device) {
             staleDeviceEntries.swap(sigCache.entries);
             sigCache.nextEvict = 0u;
             sigCache.cachedDevice = device;
+            sigCache.resetEpoch.fetch_add(1ull, std::memory_order_release);
         }
+        hitEpoch = sigCache.resetEpoch.load(std::memory_order_acquire);
         for (const auto& e : sigCache.entries) {
             if (e.root.Get() == translatedRoot &&
                 e.byteStride == sigMeta.byteStride &&
                 e.descCount == descCount &&
-                std::memcmp(e.descs.data(), descs.data(),
-                            static_cast<size_t>(descCount) * sizeof(D3D12_INDIRECT_ARGUMENT_DESC)) == 0) {
-                outCmdSig = e.cmdSig;
-                hit = (outCmdSig != nullptr);
+                e.descHash == descHash &&
+                std::memcmp(e.descs.data(), descs.data(), descByteCount) == 0) {
+                if (e.sig && e.sig->cmdSig) {
+                    hitHolder = e.sig;
+                    outCmdSig = e.sig->cmdSig;
+                }
                 break;
             }
         }
@@ -1220,7 +1315,10 @@ try
     if (!staleDeviceEntries.empty()) {
         TranslatedComputeIndirectSigCache::ReleaseEntriesOutsideLock(staleDeviceEntries);
     }
-    if (hit) return true;
+    if (hitHolder && outCmdSig) {
+        rememberTls(hitHolder, hitEpoch);
+        return true;
+    }
 
     D3D12_COMMAND_SIGNATURE_DESC nativeDesc{};
     nativeDesc.ByteStride = sigMeta.byteStride;
@@ -1231,7 +1329,10 @@ try
             &nativeDesc, translatedRoot, IID_PPV_ARGS(created.GetAddressOf()))) || !created) {
         return false;
     }
+    auto createdHolder = std::make_shared<TranslatedComputeIndirectSigCache::CachedSig>();
+    createdHolder->cmdSig = created;
     std::vector<TranslatedComputeIndirectSigCache::Entry> evictedEntries;
+    uint64_t storedEpoch = 0ull;
     {
         const std::lock_guard lock(sigCache.mutex);
         if (sigCache.cachedDevice == device) {
@@ -1240,9 +1341,9 @@ try
             entry.root = translatedRoot;
             entry.byteStride = sigMeta.byteStride;
             entry.descCount = descCount;
-            std::memcpy(entry.descs.data(), descs.data(),
-                        static_cast<size_t>(descCount) * sizeof(D3D12_INDIRECT_ARGUMENT_DESC));
-            entry.cmdSig = created;
+            entry.descHash = descHash;
+            std::memcpy(entry.descs.data(), descs.data(), descByteCount);
+            entry.sig = createdHolder;
             if (sigCache.entries.size() < TranslatedComputeIndirectSigCache::kMaxCacheEntries) {
                 sigCache.entries.push_back(std::move(entry));
             } else {
@@ -1251,10 +1352,14 @@ try
                 sigCache.nextEvict =
                     (sigCache.nextEvict + 1u) % TranslatedComputeIndirectSigCache::kMaxCacheEntries;
             }
+            storedEpoch = sigCache.resetEpoch.load(std::memory_order_acquire);
         }
     }
     if (!evictedEntries.empty()) {
         TranslatedComputeIndirectSigCache::ReleaseEntriesOutsideLock(evictedEntries);
+    }
+    if (storedEpoch != 0ull) {
+        rememberTls(createdHolder, storedEpoch);
     }
     outCmdSig = std::move(created);
     return true;
@@ -1459,8 +1564,12 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         if (listType == D3D12_COMMAND_LIST_TYPE_DIRECT) RestoreTextureStates();
 
         const auto& computePlan = *activeComputePso->translatedPlan;
-        const auto computeAccess = pc_compat::scarlett_compute::ClassifyComputeResourceAccess(
-            computePlan, computePlan.cs.psv0);
+        const auto* const preResolvedCompute = binding_detail::AcquirePreResolvedComputeBinding(
+            activeComputePso->translatedPlan, computeRecording.ActiveRoot());
+        const auto computeAccess = preResolvedCompute
+            ? preResolvedCompute->access
+            : pc_compat::scarlett_compute::ClassifyComputeResourceAccess(
+                  computePlan, computePlan.cs.psv0);
         const bool allowBatchOpen = allInputsGpuImmutableUpload || !computeAccess.opaqueBufferUavAccess;
 
         IndirectSkipBucket computeFailBucket = IndirectSkipBucket::ExecFail;

@@ -482,10 +482,11 @@ struct UmaTextureLifecycleHelper {
                             HasAnyZeroOrUnreadableMipOrSlice(
                                 req.fullLayout, req.newResolvedVa, req.newBaseMip, req.cohEntry.allocatedBaseMip);
                         if (upHasZeroSubres) {
+                            // GPU-ordered via UmaAuxiliaryQueueWaitRegistry (kDomainTexture) on the
+                            // subsequent UploadNonZeroSubresourcesOnly queue wait -- zero CPU stall.
                             (void)UploadNeutralGrayTextureMips(
                                 &self, self.device_.Get(), upgradedTex.Get(), upgradedDesc,
                                 0u, newFineCount, /*waitReservedTilePool=*/false, upNeutralSemFmt);
-                            WaitForNeutralGrayIdle(self.device_.Get());
                             UINT sparseMinMip = UINT_MAX;
                             bool sparseUploadedAny = false;
                             if (req.newBaseMip == 0u) {
@@ -539,7 +540,6 @@ struct UmaTextureLifecycleHelper {
                     (void)UploadNeutralGrayTextureMips(
                         &self, self.device_.Get(), upgradedTex.Get(), upgradedDesc,
                         0u, upgradedDesc.MipLevels, /*waitReservedTilePool=*/false, upNeutralSemFmt);
-                    WaitForNeutralGrayIdle(self.device_.Get());
                     UINT sparseMinMip = UINT_MAX;
                     bool sparseUploadedAny = false;
                     if (req.newBaseMip == 0u) {
@@ -1258,9 +1258,6 @@ struct UmaTextureLifecycleHelper {
             (void)UploadNeutralGrayTextureMips(
                 &self, self.device_.Get(), created.Get(), allocNativeDesc,
                 0u, preSeededHeadMips, /*waitReservedTilePool=*/false, neutralGraySemFmt);
-            if (nonReservedHasZeroSubres) {
-                WaitForNeutralGrayIdle(self.device_.Get());
-            }
         }
 
         HRESULT uploadHr = (isReservedStreaming || deferMipClampedUpload || (allCommittedMipsZero && canSeedNeutralGray))
@@ -1362,7 +1359,6 @@ struct UmaTextureLifecycleHelper {
                     (void)UploadNeutralGrayTextureMips(
                         &self, self.device_.Get(), created.Get(), allocNativeDesc,
                         0u, preSeededHeadMips, /*waitReservedTilePool=*/false, neutralGraySemFmt);
-                    WaitForNeutralGrayIdle(self.device_.Get());
                     const HRESULT partHr = UploadNonZeroSubresourcesOnly(
                         *prodUploader, *created.Get(), req.resolvedScarlettDesc, req.layout,
                         residentVa, partialStartMip, req.layout.mipLevels, uploadedMinMip, uploadedAny);
@@ -1382,7 +1378,6 @@ struct UmaTextureLifecycleHelper {
                         (void)UploadNeutralGrayTextureMips(
                             &self, self.device_.Get(), created.Get(), allocNativeDesc,
                             0u, preSeededHeadMips, /*waitReservedTilePool=*/false, neutralGraySemFmt);
-                        WaitForNeutralGrayIdle(self.device_.Get());
                     }
                     const HRESULT partHr = UploadPlacedTextureMipRangeNow(
                         *prodUploader, *created.Get(), req.resolvedScarlettDesc, req.layout,

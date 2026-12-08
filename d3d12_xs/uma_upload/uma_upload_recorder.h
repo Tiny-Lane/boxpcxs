@@ -341,10 +341,13 @@ inline bool IsAsyncImmediateUploader(const ScarlettUmaUploader* uploader) noexce
     return false;
 }
 
-inline HRESULT WaitPendingAsyncUploadsOnQueue(ID3D12CommandQueue* consumerQueue) noexcept
+inline HRESULT WaitPendingAsyncUploadsOnQueue(
+    ID3D12CommandQueue* consumerQueue,
+    uint32_t domainMask = kDomainAll) noexcept
 {
-    if (!consumerQueue) return S_OK;
-    HRESULT hr = uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance().QueueGpuWaitLatest(consumerQueue);
+    if (!consumerQueue || domainMask == kDomainNone) return S_OK;
+    HRESULT hr = uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance().QueueGpuWaitLatest(
+        consumerQueue, domainMask);
     if (FAILED(hr)) return hr;
     auto& reg = uma_upload_detail::AsyncImmediateUploaderRegistry::Instance();
     const auto registered = reg.uploaders.load(std::memory_order_acquire);
@@ -356,9 +359,11 @@ inline HRESULT WaitPendingAsyncUploadsOnQueue(ID3D12CommandQueue* consumerQueue)
             }
         }
     }
-    TranslatedAsyncUploadHooks asyncHooks{};
-    if (SnapshotTranslatedAsyncUploadHooks(asyncHooks) && asyncHooks.waitPendingOnQueue) {
-        return asyncHooks.waitPendingOnQueue(consumerQueue);
+    if ((domainMask & kDomainTexture) != 0u) {
+        TranslatedAsyncUploadHooks asyncHooks{};
+        if (SnapshotTranslatedAsyncUploadHooks(asyncHooks) && asyncHooks.waitPendingOnQueue) {
+            return asyncHooks.waitPendingOnQueue(consumerQueue);
+        }
     }
     return S_OK;
 }
@@ -388,37 +393,42 @@ inline HRESULT ScarlettUmaUploader::SyncPendingImmediateUploadsOnQueue(
         !uma_upload_detail::GlobalAnyAsyncCopySubmittedFlag().load(std::memory_order_acquire)) {
         return S_OK;
     }
-    std::lock_guard<std::mutex> lock(immediateMutex_);
-    if (!immediateQueue_) return S_OK;
-    auto ring = uma_upload_detail::GetOrCreateImmediateAsyncRing(immediateQueue_.Get(), immediateFence_.Get());
-    if (ring) uma_upload_detail::SweepCompletedRingSlots(*ring.Get());
-
-    const auto fenceCompletion = [&](ID3D12CommandQueue* ownQueue, ID3D12Fence* f, UINT64 target) noexcept {
-        if (target == 0ull || !f || !ownQueue || ownQueue == consumerQueue) return target;
-        return f->GetCompletedValue();
-    };
-    const UINT64 latestDirect = latestAsyncSubmittedFenceValue_.load(std::memory_order_acquire);
-    const UINT64 latestCopy = ring ? ring->latestCopyFenceValue.load(std::memory_order_acquire) : 0ull;
-    const UINT64 directValue = fenceCompletion(immediateQueue_.Get(), immediateFence_.Get(), latestDirect);
-    const UINT64 copyValue = ring ? fenceCompletion(ring->copyQueue.Get(), ring->copyFence.Get(), latestCopy) : 0ull;
-    const bool directPending = directValue < latestDirect;
-    const bool copyPending = copyValue < latestCopy;
-    const bool fenceRemoved = directValue == UINT64_MAX || copyValue == UINT64_MAX;
-    if (!directPending && !copyPending && !fenceRemoved) return S_OK;
-    if (device_) {
-        Microsoft::WRL::ComPtr<ID3D12Device> consumerDevice;
-        const HRESULT hr = consumerQueue->GetDevice(IID_PPV_ARGS(consumerDevice.GetAddressOf()));
-        if (FAILED(hr)) return hr;
-        if (!consumerDevice) return E_UNEXPECTED;
-        const HRESULT match = CheckFenceDeviceIdentity(consumerDevice.Get(), device_.Get());
-        if (match != S_OK) return match;
+    Microsoft::WRL::ComPtr<ID3D12Device> dev;
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> directQ;
+    Microsoft::WRL::ComPtr<ID3D12Fence> directF;
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> copyQ;
+    Microsoft::WRL::ComPtr<ID3D12Fence> copyF;
+    UINT64 latestDirect = 0ull;
+    UINT64 latestCopy = 0ull;
+    {
+        std::lock_guard<std::mutex> lock(immediateMutex_);
+        if (!immediateQueue_) return S_OK;
+        auto ring = uma_upload_detail::GetOrCreateImmediateAsyncRing(immediateQueue_.Get(), immediateFence_.Get());
+        if (ring) uma_upload_detail::SweepCompletedRingSlots(*ring.Get());
+        latestDirect = latestAsyncSubmittedFenceValue_.load(std::memory_order_acquire);
+        latestCopy = ring ? ring->latestCopyFenceValue.load(std::memory_order_acquire) : 0ull;
+        if (latestDirect == 0ull && latestCopy == 0ull) return S_OK;
+        dev = device_;
+        if (latestDirect > 0ull) {
+            directQ = immediateQueue_;
+            directF = immediateFence_;
+        }
+        if (latestCopy > 0ull && ring) {
+            copyQ = ring->copyQueue;
+            copyF = ring->copyFence;
+        }
     }
-    if (fenceRemoved) return DXGI_ERROR_DEVICE_REMOVED;
-    if (directPending) {
-        const HRESULT hr = consumerQueue->Wait(immediateFence_.Get(), latestDirect);
-        if (FAILED(hr)) return hr;
+    auto& waitReg = uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance();
+    if (latestDirect > 0ull && directF) {
+        const HRESULT hr = waitReg.QueueGpuWaitOnce(
+            consumerQueue, directF.Get(), latestDirect, dev.Get(), directQ.Get(), false);
+        if (hr != S_OK) return hr;
     }
-    return copyPending ? consumerQueue->Wait(ring->copyFence.Get(), latestCopy) : S_OK;
+    if (latestCopy > 0ull && copyF) {
+        return waitReg.QueueGpuWaitOnce(
+            consumerQueue, copyF.Get(), latestCopy, dev.Get(), copyQ.Get(), false);
+    }
+    return S_OK;
 }
 
 inline HRESULT ScarlettUmaUploader::RecordTextureUpload(
@@ -780,7 +790,11 @@ inline HRESULT ScarlettUmaUploader::ExecuteImmediateLocked(
                 }
                 outHr = uma_upload_detail::RecordImmediateUpload(slot.allocator, slot.list, recordFn);
                 if (FAILED(outHr)) return true;
-                outHr = uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance().QueueGpuWaitLatest(q);
+                const uint32_t auxDomain =
+                    (destination.GetDesc().Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+                        ? uma_upload::kDomainTexture
+                        : uma_upload::kDomainAll;
+                outHr = uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance().QueueGpuWaitLatest(q, auxDomain);
                 if (FAILED(outHr)) return true;
                 if (fenceCounter >= UINT64_MAX - 1ull) {
                     outHr = E_BOUNDS;
@@ -848,8 +862,12 @@ inline HRESULT ScarlettUmaUploader::ExecuteImmediateLocked(
     hr = uma_upload_detail::RecordImmediateUpload(immediateAllocator_, immediateList_, recordFn);
     if (FAILED(hr)) return hr;
 
+    const uint32_t syncAuxDomain =
+        (destination.GetDesc().Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+            ? uma_upload::kDomainTexture
+            : uma_upload::kDomainAll;
     hr = uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance().QueueGpuWaitLatest(
-        immediateQueue_.Get());
+        immediateQueue_.Get(), syncAuxDomain);
     if (FAILED(hr)) return hr;
     if (immediateFenceValue_ >= UINT64_MAX - 1ull) return E_BOUNDS;
     const UINT64 targetValue = immediateFenceValue_ + 1ull;

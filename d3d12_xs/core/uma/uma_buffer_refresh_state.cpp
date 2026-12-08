@@ -456,14 +456,14 @@ public:
         if (!listKey) {
             return nullptr;
         }
-        // Fast 2-slot TLS cache avoids the global lock on 99.9% of draws/dispatches.
+        // Fast 4-slot TLS cache avoids the global lock on 99.9% of draws/dispatches.
         struct TlsBucketCache {
             struct Entry {
                 const void* key = nullptr;
                 UINT64 identity = 0ull;
                 std::weak_ptr<ListDeferredBucket> bucket;
             };
-            std::array<Entry, 2u> entries{};
+            std::array<Entry, 4u> entries{};
             size_t nextVictim = 0u;
         };
         static thread_local TlsBucketCache s_tlsCache{};
@@ -528,7 +528,7 @@ public:
             }
         }
         if (found) {
-            const size_t slot = s_tlsCache.nextVictim++ & 1u;
+            const size_t slot = s_tlsCache.nextVictim++ & 3u;
             s_tlsCache.entries[slot] = {listKey, listIdentity, found};
         }
         return found;
@@ -2598,6 +2598,85 @@ ScopedDeferredGpuWriteList::~ScopedDeferredGpuWriteList() noexcept
     g_tlsDeferredGpuWriteList = {prevDevice_, prevListKey_, prevListIdentity_, prevListGeneration_};
 }
 
+namespace {
+
+// Lock-free per-thread dedup for repeated deferred GPU write recordings on the same
+// open command list (eliminates repeated ListDeferredBucket exclusive locks on repeat
+// dispatches writing the same UAV buffer or reusing an immutable P01 DynamicTableLease).
+struct DeferredWriteDedupTls {
+    static constexpr size_t kListSlots = 4u;
+    static constexpr size_t kRangeSlots = 64u;
+    static constexpr size_t kLeaseSlots = 64u;
+
+    struct RangeEntry {
+        const ID3D12Resource* resource = nullptr;
+        UINT64 begin = 0ull;
+        UINT64 end = 0ull;
+        uint32_t gen = 0u;
+    };
+    struct LeaseEntry {
+        uint64_t summaryId = 0ull;
+        UINT maxSlotCount = 0u;
+        uint32_t gen = 0u;
+    };
+    struct ListState {
+        ID3D12Device* device = nullptr;
+        const void* listKey = nullptr;
+        UINT64 listIdentity = 0ull;
+        UINT64 listGeneration = 0ull;
+        UINT64 resetEpoch = 0ull;
+        UINT64 forgetEpoch = 0ull;
+        uint32_t entryGen = 0u;
+        std::array<RangeEntry, kRangeSlots> ranges{};
+        std::array<LeaseEntry, kLeaseSlots> leases{};
+
+        void Reset(ID3D12Device* dev, const void* key, UINT64 id, UINT64 gen,
+                   UINT64 resetEp, UINT64 forgetEp) noexcept
+        {
+            device = dev;
+            listKey = key;
+            listIdentity = id;
+            listGeneration = gen;
+            resetEpoch = resetEp;
+            forgetEpoch = forgetEp;
+            ++entryGen;
+            if (entryGen == 0u) {
+                for (auto& r : ranges) r.gen = 0u;
+                for (auto& l : leases) l.gen = 0u;
+                entryGen = 1u;
+            }
+        }
+    };
+
+    std::array<ListState, kListSlots> lists{};
+    size_t nextVictim = 0u;
+
+    ListState& Acquire(ID3D12Device* dev, const void* key, UINT64 id, UINT64 gen,
+                       UINT64 resetEp, UINT64 forgetEp) noexcept
+    {
+        for (auto& s : lists) {
+            if (s.listKey == key && s.listIdentity == id &&
+                s.listGeneration == gen && s.device == dev) {
+                if (s.resetEpoch != resetEp || s.forgetEpoch != forgetEp) {
+                    s.Reset(dev, key, id, gen, resetEp, forgetEp);
+                }
+                return s;
+            }
+        }
+        auto& victim = lists[nextVictim++ & (kListSlots - 1u)];
+        victim.Reset(dev, key, id, gen, resetEp, forgetEp);
+        return victim;
+    }
+};
+
+DeferredWriteDedupTls& GetDeferredWriteDedupTls() noexcept
+{
+    static thread_local DeferredWriteDedupTls s_dedup{};
+    return s_dedup;
+}
+
+} // namespace
+
 void RecordListDeferredGpuWriteRange(
     ID3D12Device* device,
     const void* listKey,
@@ -2614,6 +2693,25 @@ void RecordListDeferredGpuWriteRange(
         pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(nativeBuffer, begin, end);
         return;
     }
+    DeferredWriteDedupTls::ListState* dedupList = nullptr;
+    size_t dedupIdx = 0u;
+    const UINT64 curResetEp = g_resetEpoch.load(std::memory_order_acquire);
+    const UINT64 curForgetEp = g_listForgetEpoch.load(std::memory_order_acquire);
+    if (device != nullptr) {
+        dedupList = &GetDeferredWriteDedupTls().Acquire(
+            device, listKey, listIdentity, listGeneration, curResetEp, curForgetEp);
+        uint64_t h = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(nativeBuffer)) >> 4u;
+        h ^= begin * 0x9E3779B97F4A7C15ull;
+        h ^= h >> 33u;
+        dedupIdx = static_cast<size_t>(h) & (DeferredWriteDedupTls::kRangeSlots - 1u);
+        const auto& e = dedupList->ranges[dedupIdx];
+        if (e.gen == dedupList->entryGen && e.resource == nativeBuffer &&
+            begin >= e.begin && end <= e.end &&
+            g_listForgetEpoch.load(std::memory_order_acquire) == curForgetEp &&
+            g_resetEpoch.load(std::memory_order_acquire) == curResetEp) {
+            return;
+        }
+    }
     auto bucket = ListDeferredRefRegistry::Instance().GetOrCreateBucket(device, listKey, listIdentity);
     if (!bucket) {
         pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(nativeBuffer, begin, end);
@@ -2628,6 +2726,18 @@ void RecordListDeferredGpuWriteRange(
     }
     bucket->AddGpuWriteLocked(nativeBuffer, begin, end);
     ReleaseSRWLockExclusive(&bucket->lock);
+    if (dedupList != nullptr &&
+        g_listForgetEpoch.load(std::memory_order_acquire) == curForgetEp &&
+        g_resetEpoch.load(std::memory_order_acquire) == curResetEp) {
+        auto& e = dedupList->ranges[dedupIdx];
+        if (e.gen == dedupList->entryGen && e.resource == nativeBuffer &&
+            begin <= e.end && end >= e.begin) {
+            e.begin = (std::min)(e.begin, begin);
+            e.end = (std::max)(e.end, end);
+        } else {
+            e = DeferredWriteDedupTls::RangeEntry{nativeBuffer, begin, end, dedupList->entryGen};
+        }
+    }
 }
 
 void RecordListDeferredGpuUavWrite(
@@ -2677,6 +2787,27 @@ void RecordListDeferredLeaseUavWrites(
 {
     if (!lease || !lease->HasPublishedUavBindings()) {
         return;
+    }
+    const auto& accessSummary = lease->ResourceAccessSummary();
+    const uint64_t summaryId = accessSummary ? accessSummary->summaryId : 0ull;
+    DeferredWriteDedupTls::ListState* leaseDedupList = nullptr;
+    size_t leaseDedupIdx = 0u;
+    const UINT64 curResetEp = g_resetEpoch.load(std::memory_order_acquire);
+    const UINT64 curForgetEp = g_listForgetEpoch.load(std::memory_order_acquire);
+    if (listKey != nullptr && device != nullptr && summaryId != 0ull) {
+        leaseDedupList = &GetDeferredWriteDedupTls().Acquire(
+            device, listKey, listIdentity, listGeneration, curResetEp, curForgetEp);
+        uint64_t lh = summaryId * 0x9E3779B97F4A7C15ull;
+        lh ^= lh >> 33u;
+        leaseDedupIdx = static_cast<size_t>(lh) & (DeferredWriteDedupTls::kLeaseSlots - 1u);
+        const auto& le = leaseDedupList->leases[leaseDedupIdx];
+        if (le.gen == leaseDedupList->entryGen &&
+            le.summaryId == summaryId &&
+            le.maxSlotCount >= maxSlotCount &&
+            g_listForgetEpoch.load(std::memory_order_acquire) == curForgetEp &&
+            g_resetEpoch.load(std::memory_order_acquire) == curResetEp) {
+            return;
+        }
     }
     const auto bindings = lease->PublishedUavBindings();
     if (bindings.empty()) {
@@ -2757,6 +2888,12 @@ void RecordListDeferredLeaseUavWrites(
         bucket->AddGpuWriteLocked(r.resource, r.begin, r.end);
     }
     ReleaseSRWLockExclusive(&bucket->lock);
+    if (leaseDedupList != nullptr &&
+        g_listForgetEpoch.load(std::memory_order_acquire) == curForgetEp &&
+        g_resetEpoch.load(std::memory_order_acquire) == curResetEp) {
+        leaseDedupList->leases[leaseDedupIdx] = DeferredWriteDedupTls::LeaseEntry{
+            summaryId, maxSlotCount, leaseDedupList->entryGen};
+    }
 }
 
 void RecordDeferredOrImmediateBufferGpuWrite(
@@ -3804,6 +3941,10 @@ UmaBufferRefreshStats SnapshotUmaBufferRefreshStats() noexcept
     s.profRangeUploadTicks = g_stats.profRangeUploadTicks.load(std::memory_order_relaxed);
     s.profWwCalls = g_stats.profWwCalls.load(std::memory_order_relaxed);
     s.profRoArmCalls = g_stats.profRoArmCalls.load(std::memory_order_relaxed);
+    s.summaryDedupHits = g_stats.summaryDedupHits.load(std::memory_order_relaxed);
+    s.summaryFirstBinds = g_stats.summaryFirstBinds.load(std::memory_order_relaxed);
+    s.summaryZeroReadSkips = g_stats.summaryZeroReadSkips.load(std::memory_order_relaxed);
+    s.summaryFallbacks = g_stats.summaryFallbacks.load(std::memory_order_relaxed);
     return s;
 }
 
@@ -3820,7 +3961,7 @@ bool FormatUmaBufferRefreshTelemetry(char* outBuf, size_t outBufBytes) noexcept
         "skip(ww=%llu wwDirty=%llu gpuOnly=%llu roClean=%llu roFault=%llu hash=%llu memo=%llu lCache=%llu gpuWr=%llu zero=%llu) "
         "opt(lazy=%llu/%llu radixKB=%.1f) "
         "dsMarks=%llu tbl(scans=%llu bufSrvs=%llu) bindless(scans=%llu bufSrvs=%llu) err=%llu "
-        "tableOpt(memo=%llu dedup=%llu spans=%llu)",
+        "tableOpt(memo=%llu dedup=%llu spans=%llu) sum(dedup=%llu first=%llu zero=%llu fb=%llu)",
         static_cast<unsigned long long>(s.calls),
         static_cast<unsigned long long>(s.uploadHeapSyncs),
         static_cast<double>(s.uploadHeapBytes) / kMiB,
@@ -3847,7 +3988,11 @@ bool FormatUmaBufferRefreshTelemetry(char* outBuf, size_t outBufBytes) noexcept
         static_cast<unsigned long long>(s.errors),
         static_cast<unsigned long long>(s.tableMemoHits),
         static_cast<unsigned long long>(s.tableSrvDedup),
-        static_cast<unsigned long long>(s.tableRefreshSpans));
+        static_cast<unsigned long long>(s.tableRefreshSpans),
+        static_cast<unsigned long long>(s.summaryDedupHits),
+        static_cast<unsigned long long>(s.summaryFirstBinds),
+        static_cast<unsigned long long>(s.summaryZeroReadSkips),
+        static_cast<unsigned long long>(s.summaryFallbacks));
     if (n < 0 || static_cast<size_t>(n) >= outBufBytes) {
         outBuf[0] = 0;
         return false;

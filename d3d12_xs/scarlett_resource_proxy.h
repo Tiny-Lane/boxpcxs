@@ -221,6 +221,8 @@ struct AliasBackingTopologyInfo {
     {
         return physicalStorageId != 0ull &&
                physicalStorageId == other.physicalStorageId &&
+               selfByteOffset <= UINT64_MAX - aliasHeapOffset &&
+               otherByteOffset <= UINT64_MAX - other.aliasHeapOffset &&
                aliasHeapOffset + selfByteOffset == other.aliasHeapOffset + otherByteOffset;
     }
 };

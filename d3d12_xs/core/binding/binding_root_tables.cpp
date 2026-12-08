@@ -579,7 +579,7 @@ bool ResolveComputeRootGpuVa(
     }
 
     const UINT64 registryId = ctx->registry ? ctx->registry->RegistryId() : 0ull;
-    const UINT64 registryEpoch = ctx->registry ? ctx->registry->MutationEpoch() : 0ull;
+    const UINT64 registryEpoch = ctx->registry ? ctx->registry->BufferMutationEpoch() : 0ull;
     if (ctx->registryId != registryId || ctx->registryEpoch != registryEpoch) {
         ctx->nativeMicroCache = {};
         ctx->nativeMicroCount = 0u;
@@ -699,7 +699,7 @@ bool ResolveComputeRootGpuVa(
     const bool hasCachedVaDecision = canUseRegistryCache &&
         optCache.TryGetWithGeneration(vaOptKey, regEpochGen, cachedVaDecision);
     const auto rememberVaDecision = [&](uint32_t decision) noexcept {
-        if (canUseRegistryCache && ctx->registry->MutationEpoch() == registryEpoch &&
+        if (canUseRegistryCache && ctx->registry->BufferMutationEpoch() == registryEpoch &&
             (!out.hasProjectedBinding || decision != kRootVaDecision_RouteToUmaPool)) {
             optCache.Put(vaOptKey, decision, regEpochGen);
         }
@@ -767,7 +767,7 @@ bool ResolveComputeRootGpuVa(
     const D3D12_GPU_VIRTUAL_ADDRESS gpuVa = baseGpuVa + nativeOffset;
     const UINT64 projectionToken = resolved.isProjectedBuffer ? resolved.token : 0ull;
     if (canUseRegistryCache && ctx->nativeMicroCount < ctx->nativeMicroCache.size() &&
-        ctx->registry->MutationEpoch() == registryEpoch) {
+        ctx->registry->BufferMutationEpoch() == registryEpoch) {
         ctx->nativeMicroCache[ctx->nativeMicroCount++] = ComputeRootVaResolveContext::NativeRootMicroEntry{
             titleVa, paramType, nativeOffset, remainingBytes, gpuVa, resolved.desc, resolved.native, projectionToken};
     }

@@ -442,7 +442,9 @@ void TrackRecordedSideSubmission(const ScarlettCommandList* list,
         pc_compat::ScarlettGbufferCapture::StampLeaseFence(
             list->gbufferCaptureLease.Get(), fence, value, frame, queue, frameToken);
         for (const auto& lease : list->gbufferDrawBeforeLeases) {
-            pc_compat::ScarlettGbufferCapture::StampLeaseFence(lease.Get(), fence, value, frame, queue, frameToken);
+            if (!pc_compat::ScarlettPassProbeCapture::TryStampFence(lease.Get(), fence, value)) {
+                pc_compat::ScarlettGbufferCapture::StampLeaseFence(lease.Get(), fence, value, frame, queue, frameToken);
+            }
         }
     }
 }
@@ -727,6 +729,7 @@ public:
         }
         PrepareWorkAndMarkDirty(owner_, kDirtyDrawOrIndirect | kDirtyTransfers);
         if (owner_->desktop && !owner_->closed) {
+            FlushPendingBarriersIfAny(owner_);
             owner_->RestoreTextureStates();
         }
     }
@@ -781,6 +784,25 @@ public:
         }
         if (owner_->activePassShared && outputOut) {
             owner_->activePassShared->RecordExternalUpscaleOutput(colorIn, outputOut, outputFmt, outW, outH);
+            if (pc_compat::ScarlettPassProbeCapture::IsEnabled() &&
+                owner_->desktop && !owner_->closed &&
+                owner_->desktop->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+                const auto frame = owner_->activePassShared->NextCaptureFrame();
+                if (pc_compat::ScarlettPassProbeCapture::IsTarget3dFrame(frame.scene)) {
+                    ComPtr<ID3D12Device> devHold;
+                    ID3D12Device* dev = owner_->cachedDesktopDevice.Get();
+                    if (!dev && SUCCEEDED(owner_->desktop->GetDevice(IID_PPV_ARGS(devHold.GetAddressOf())))) {
+                        dev = devHold.Get();
+                    }
+                    if (auto probeLease = pc_compat::ScarlettPassProbeCapture::TryRecordExternalUpscale(
+                            dev, owner_->desktop.Get(), frame, colorIn, outputOut, outputFmt)) {
+                        try {
+                            owner_->gbufferDrawBeforeLeases.push_back(std::move(probeLease));
+                        } catch (...) {
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1040,6 +1062,63 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
                     self->transferResources.emplace_back(self->gbufferCaptureRt1);
                 }
                 self->transferResources.emplace_back(self->gbufferCaptureDsv);
+            }
+        }
+    }
+    if (pc_compat::ScarlettPassProbeCapture::IsEnabled() &&
+        self->activePassShared && self->desktop &&
+        self->desktop->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT &&
+        SUCCEEDED(self->recordingStatus)) {
+        const auto probeFrame = self->activePassShared->NextCaptureFrame();
+        if (pc_compat::ScarlettPassProbeCapture::IsTarget3dFrame(probeFrame.scene)) {
+            ID3D12Resource* probeRt0 = nullptr;
+            DXGI_FORMAT probeRt0Fmt = DXGI_FORMAT_UNKNOWN;
+            ID3D12Resource* probeDsv = nullptr;
+            DXGI_FORMAT probeDsvFmt = DXGI_FORMAT_UNKNOWN;
+            UINT probeDepthSub = UINT_MAX;
+            UINT probeDraws = 0u;
+            UINT probeRtCount = 0u;
+            if (self->gbufferCaptureDraws != 0u && self->gbufferCaptureRt0) {
+                probeRt0 = self->gbufferCaptureRt0.Get();
+                probeRt0Fmt = self->gbufferCaptureRt0Format;
+                probeDsv = self->gbufferCaptureDsv.Get();
+                probeDsvFmt = self->gbufferCaptureDsvView.format;
+                if (probeDsv) {
+                    probeDepthSub = pc_compat::ScarlettGbufferCapture::DsvSubresource(
+                        probeDsv->GetDesc(), self->gbufferCaptureDsvView, 0u);
+                }
+                probeDraws = self->gbufferCaptureDraws;
+                probeRtCount = self->gbufferCaptureRtCount;
+            } else if ((dirty & kDirtyDrawOrIndirect) != 0u &&
+                       self->clearAttachments.count >= 1u &&
+                       self->clearAttachments.color[0].resource) {
+                const auto rtDesc = self->clearAttachments.color[0].resource->GetDesc();
+                if (rtDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+                    rtDesc.Width >= 640u && rtDesc.Height >= 360u) {
+                    probeRt0 = self->clearAttachments.color[0].resource.Get();
+                    probeRt0Fmt = self->clearAttachments.color[0].format;
+                    probeDraws = 1u;
+                    probeRtCount = self->clearAttachments.count;
+                }
+            }
+            if (probeRt0) {
+                ComPtr<ID3D12Device> devHold;
+                ID3D12Device* dev = self->cachedDesktopDevice.Get();
+                if (!dev && SUCCEEDED(self->desktop->GetDevice(IID_PPV_ARGS(devHold.GetAddressOf())))) {
+                    dev = devHold.Get();
+                }
+                if (auto probeLease = pc_compat::ScarlettPassProbeCapture::TryRecordClosePass(
+                        dev, self->desktop.Get(), probeFrame, probeDraws, probeRtCount,
+                        probeRt0, probeRt0Fmt, probeDsv, probeDsvFmt, probeDepthSub)) {
+                    try {
+                        self->gbufferDrawBeforeLeases.push_back(std::move(probeLease));
+                        self->transferResources.emplace_back(probeRt0);
+                        if (probeDsv && probeDsv != probeRt0) {
+                            self->transferResources.emplace_back(probeDsv);
+                        }
+                    } catch (...) {
+                    }
+                }
             }
         }
     }

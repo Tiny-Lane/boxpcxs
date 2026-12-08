@@ -105,40 +105,58 @@ private:
                    tag->retireFn_ == retireFn ? S_FALSE : E_INVALIDARG;
         }
         if (queryHr != DXGI_ERROR_NOT_FOUND) return queryHr;
+        // R08/M05 double-count guard: if PhysicalAllocationLeaseTag already owns the
+        // physical byte lease on `backing`, keep retireFn_ active without re-charging.
+        const UINT64 chargeBytes =
+            (bytes > 0ull && !PhysicalAllocationLeaseTag::HasLeaseTag(backing)) ? bytes : 0ull;
         Microsoft::WRL::ComPtr<ScarlettBackingBudgetTag> tag;
         tag.Attach(new (std::nothrow) ScarlettBackingBudgetTag(
-            budget, bytes, isL1, resource, std::move(retireOwner), retireFn, internal));
+            budget, bytes, chargeBytes, isL1, resource, std::move(retireOwner), retireFn, internal));
         if (!tag) return E_OUTOFMEMORY;
         const HRESULT hr = backing->SetPrivateDataInterface(key, tag.Get());
         if (FAILED(hr)) return hr;
-        if (bytes) {
-            if (internal) budget->RecordInternalL1Alloc(bytes);
-            else budget->RecordUmaAlloc(bytes, isL1);
+        if (chargeBytes > 0ull && budget) {
+            const PhysicalMemoryPlace place = isL1 ? PhysicalMemoryPlace::Card : PhysicalMemoryPlace::Pc;
+            if (internal) {
+                budget->RecordInternalL1Alloc(chargeBytes);
+                budget->RecordConsumerAlloc(PhysicalBackingConsumer::Staging, place, chargeBytes);
+            } else {
+                budget->RecordUmaAlloc(chargeBytes, isL1);
+                budget->RecordConsumerAlloc(PhysicalBackingConsumer::TitleBacking, place, chargeBytes);
+            }
         }
         tag->active_ = true;
         return S_OK;
     }
 
     ScarlettBackingBudgetTag(std::shared_ptr<ScarlettVramBudget> budget,
-                             UINT64 bytes, bool isL1, ID3D12Resource* resource,
+                             UINT64 bytes, UINT64 chargedBytes, bool isL1, ID3D12Resource* resource,
                              std::shared_ptr<void> retireOwner, RetireResourceFn retireFn,
                              bool internal) noexcept
-        : budget_(std::move(budget)), bytes_(bytes), isL1_(isL1), internal_(internal),
-          resource_(resource), retireOwner_(std::move(retireOwner)), retireFn_(retireFn) {}
+        : budget_(std::move(budget)), bytes_(bytes), chargedBytes_(chargedBytes), isL1_(isL1),
+          internal_(internal), resource_(resource), retireOwner_(std::move(retireOwner)),
+          retireFn_(retireFn) {}
     ~ScarlettBackingBudgetTag() noexcept
     {
         if (!active_) return;
         // The callback may use the resource pointer as an identity only:
         // the native object is already being destroyed.
         if (retireFn_) retireFn_(retireOwner_.get(), resource_);
-        if (bytes_) {
-            if (internal_) budget_->RecordInternalL1Free(bytes_);
-            else budget_->RecordUmaFree(bytes_, isL1_);
+        if (chargedBytes_ > 0ull && budget_) {
+            const PhysicalMemoryPlace place = isL1_ ? PhysicalMemoryPlace::Card : PhysicalMemoryPlace::Pc;
+            if (internal_) {
+                budget_->RecordInternalL1Free(chargedBytes_);
+                budget_->RecordConsumerFree(PhysicalBackingConsumer::Staging, place, chargedBytes_);
+            } else {
+                budget_->RecordUmaFree(chargedBytes_, isL1_);
+                budget_->RecordConsumerFree(PhysicalBackingConsumer::TitleBacking, place, chargedBytes_);
+            }
         }
     }
     std::atomic<ULONG> refs_{1u};
     std::shared_ptr<ScarlettVramBudget> budget_;
     UINT64 bytes_ = 0;
+    UINT64 chargedBytes_ = 0;
     bool isL1_ = false;
     bool internal_ = false;
     bool active_ = false;

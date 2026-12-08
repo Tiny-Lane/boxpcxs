@@ -69,6 +69,66 @@ enum class ResourceBudgetClass : uint8_t {
 static constexpr size_t kResourceBudgetClassCount =
     static_cast<size_t>(ResourceBudgetClass::Count);
 
+// Per-consumer backing ownership category (R08) attached alongside pool leases so
+// physical ownership across title backing, tiled families, shadow/root/staging/recycler
+// pools, alias pool, sparse geometry, streamed textures, HWRT, and upscaler can be
+// measured directly without guessing from overlapping legacy counters.
+enum class PhysicalBackingConsumer : uint8_t {
+    Unspecified = 0u,
+    TitleBacking = 1u,
+    WritableFamily = 2u,
+    AliasPool = 3u,
+    ShadowPool = 4u,
+    RootPool = 5u,
+    SparseGeometry = 6u,
+    StreamedTexture = 7u,
+    HwRt = 8u,
+    Staging = 9u,
+    Recycler = 10u,
+    Upscaler = 11u,
+    Count = 12u,
+};
+
+static constexpr size_t kPhysicalConsumerCount =
+    static_cast<size_t>(PhysicalBackingConsumer::Count);
+
+constexpr const char* PhysicalBackingConsumerName(PhysicalBackingConsumer consumer) noexcept
+{
+    switch (consumer) {
+    case PhysicalBackingConsumer::TitleBacking: return "title";
+    case PhysicalBackingConsumer::WritableFamily: return "wbf";
+    case PhysicalBackingConsumer::AliasPool: return "alias";
+    case PhysicalBackingConsumer::ShadowPool: return "shadow";
+    case PhysicalBackingConsumer::RootPool: return "root";
+    case PhysicalBackingConsumer::SparseGeometry: return "sparse";
+    case PhysicalBackingConsumer::StreamedTexture: return "tex";
+    case PhysicalBackingConsumer::HwRt: return "hwrt";
+    case PhysicalBackingConsumer::Staging: return "stg";
+    case PhysicalBackingConsumer::Recycler: return "recyc";
+    case PhysicalBackingConsumer::Upscaler: return "upscale";
+    case PhysicalBackingConsumer::Unspecified:
+    default: return "unspec";
+    }
+}
+
+// Tiered WDDM residency priority mapping (P08): protects Required allocations
+// (RT/DS, AliasPool, HWRT TLAS/BLAS, Upscaler) ahead of TitleDemand, Placeable,
+// and reclaimable Cache heaps when local VRAM nears budget.
+constexpr D3D12_RESIDENCY_PRIORITY ResidencyPriorityForClass(ResourceBudgetClass cls) noexcept
+{
+    switch (cls) {
+    case ResourceBudgetClass::Required:
+        return D3D12_RESIDENCY_PRIORITY_HIGH;
+    case ResourceBudgetClass::TitleDemand:
+        return D3D12_RESIDENCY_PRIORITY_NORMAL;
+    case ResourceBudgetClass::Placeable:
+        return D3D12_RESIDENCY_PRIORITY_LOW;
+    case ResourceBudgetClass::Cache:
+    default:
+        return D3D12_RESIDENCY_PRIORITY_MINIMUM;
+    }
+}
+
 constexpr UINT64 SatAddU64(UINT64 a, UINT64 b) noexcept
 {
     return (a > (UINT64_MAX - b)) ? UINT64_MAX : (a + b);
@@ -134,6 +194,11 @@ constexpr ResourceBudgetClass ClassifyPoolBudgetClass(PhysicalMemoryPool pool) n
     }
 }
 
+constexpr D3D12_RESIDENCY_PRIORITY ResidencyPriorityForPool(PhysicalMemoryPool pool) noexcept
+{
+    return ResidencyPriorityForClass(ClassifyPoolBudgetClass(pool));
+}
+
 constexpr const char* PhysicalMemoryPoolName(PhysicalMemoryPool pool) noexcept
 {
     switch (pool) {
@@ -188,6 +253,7 @@ struct ResourceClassBreakdown {
 
 struct PhysicalMemorySnapshot {
     std::array<std::array<UINT64, kPhysicalPlaceCount>, kPhysicalPoolCount> poolBytes{};
+    std::array<std::array<UINT64, kPhysicalPlaceCount>, kPhysicalConsumerCount> consumerBytes{};
     std::array<UINT64, kPhysicalPlaceCount> subHeapTotalBytes{};
     std::array<UINT64, kPhysicalPlaceCount> subHeapUsedBytes{};
     std::array<UINT64, kPhysicalPlaceCount> subHeapFreeBytes{};
@@ -207,6 +273,18 @@ struct PhysicalMemorySnapshot {
             return 0ull;
         }
         return poolBytes[p][pl];
+    }
+
+    [[nodiscard]] UINT64 ConsumerBytes(
+        PhysicalBackingConsumer consumer,
+        PhysicalMemoryPlace place) const noexcept
+    {
+        const size_t c = static_cast<size_t>(consumer);
+        const size_t pl = static_cast<size_t>(place);
+        if (c >= kPhysicalConsumerCount || pl >= kPhysicalPlaceCount) {
+            return 0ull;
+        }
+        return consumerBytes[c][pl];
     }
 
     // All bytes held by the layer at `place`: every pool plus free space in sub-heaps.
@@ -362,6 +440,9 @@ struct CacheTrimDecision {
 struct BudgetEventCounters {
     UINT64 looks = 0ull;
     UINT64 looksOverTarget = 0ull;
+    UINT64 looksOverBudget = 0ull;
+    UINT64 overTargetMs = 0ull;
+    UINT64 overBudgetMs = 0ull;
     UINT64 keptDroppedCount = 0ull;
     UINT64 keptDroppedBytes = 0ull;
     UINT64 streamedPastTarget = 0ull;
@@ -369,6 +450,8 @@ struct BudgetEventCounters {
     UINT64 streamedPlaced = 0ull;
     UINT64 streamedPlacedSmall4k = 0ull;
     UINT64 streamedPlacedSmallSavedBytes = 0ull;
+    UINT64 residencyPriorityApplied = 0ull;
+    UINT64 residencyPriorityFailed = 0ull;
 };
 
 // Lock-free atomic physical memory account (instance-scoped via shared_ptr
@@ -417,6 +500,46 @@ public:
             return 0ull;
         }
         return poolBytes_[p][pl].load(std::memory_order_acquire);
+    }
+
+    void AddConsumerBytes(
+        PhysicalBackingConsumer consumer,
+        PhysicalMemoryPlace place,
+        UINT64 bytes) noexcept
+    {
+        const size_t c = static_cast<size_t>(consumer);
+        const size_t pl = static_cast<size_t>(place);
+        if (bytes == 0ull || consumer == PhysicalBackingConsumer::Unspecified ||
+            c >= kPhysicalConsumerCount || pl >= kPhysicalPlaceCount) {
+            return;
+        }
+        AtomicSatAdd(consumerBytes_[c][pl], bytes);
+    }
+
+    void SubConsumerBytes(
+        PhysicalBackingConsumer consumer,
+        PhysicalMemoryPlace place,
+        UINT64 bytes) noexcept
+    {
+        const size_t c = static_cast<size_t>(consumer);
+        const size_t pl = static_cast<size_t>(place);
+        if (bytes == 0ull || consumer == PhysicalBackingConsumer::Unspecified ||
+            c >= kPhysicalConsumerCount || pl >= kPhysicalPlaceCount) {
+            return;
+        }
+        AtomicSatSub(consumerBytes_[c][pl], bytes);
+    }
+
+    [[nodiscard]] UINT64 ConsumerBytes(
+        PhysicalBackingConsumer consumer,
+        PhysicalMemoryPlace place) const noexcept
+    {
+        const size_t c = static_cast<size_t>(consumer);
+        const size_t pl = static_cast<size_t>(place);
+        if (c >= kPhysicalConsumerCount || pl >= kPhysicalPlaceCount) {
+            return 0ull;
+        }
+        return consumerBytes_[c][pl].load(std::memory_order_acquire);
     }
 
     // General sub-allocated heaps (e.g. buffer piece heaps, sparse chunk heaps).
@@ -575,6 +698,11 @@ public:
                 out.poolBytes[p][pl] = poolBytes_[p][pl].load(std::memory_order_relaxed);
             }
         }
+        for (size_t c = 0u; c < kPhysicalConsumerCount; ++c) {
+            for (size_t pl = 0u; pl < kPhysicalPlaceCount; ++pl) {
+                out.consumerBytes[c][pl] = consumerBytes_[c][pl].load(std::memory_order_relaxed);
+            }
+        }
         for (size_t pl = 0u; pl < kPhysicalPlaceCount; ++pl) {
             out.subHeapTotalBytes[pl] = subHeapTotal_[pl].load(std::memory_order_relaxed);
             out.subHeapUsedBytes[pl] = subHeapUsed_[pl].load(std::memory_order_relaxed);
@@ -630,6 +758,8 @@ private:
 
     std::array<std::array<std::atomic<UINT64>, kPhysicalPlaceCount>, kPhysicalPoolCount>
         poolBytes_{};
+    std::array<std::array<std::atomic<UINT64>, kPhysicalPlaceCount>, kPhysicalConsumerCount>
+        consumerBytes_{};
     std::array<std::atomic<UINT64>, kPhysicalPlaceCount> subHeapTotal_{};
     std::array<std::atomic<UINT64>, kPhysicalPlaceCount> subHeapUsed_{};
     std::atomic<UINT64> streamedHeapTotal_{0ull};
@@ -655,13 +785,28 @@ public:
         StreamedSubHeap = 2u,
     };
 
+    [[nodiscard]] static bool HasLeaseTag(ID3D12Object* object) noexcept
+    {
+        if (!object) {
+            return false;
+        }
+        IUnknown* existing = nullptr;
+        UINT size = sizeof(existing);
+        if (FAILED(object->GetPrivateData(kLeaseTagGuid, &size, &existing)) || !existing) {
+            return false;
+        }
+        existing->Release();
+        return true;
+    }
+
     static HRESULT TagCommittedResource(
         const std::shared_ptr<PhysicalMemoryAccount>& account,
         ID3D12Device* device,
         ID3D12Resource* resource,
         const D3D12_HEAP_PROPERTIES& heapProps,
         PhysicalMemoryPool pool,
-        UINT64 knownBytes = 0ull) noexcept
+        UINT64 knownBytes = 0ull,
+        PhysicalBackingConsumer consumer = PhysicalBackingConsumer::Unspecified) noexcept
     {
         if (!account || !resource) {
             return E_INVALIDARG;
@@ -686,7 +831,8 @@ public:
             return S_OK;
         }
         return AttachTag(
-            account, resource, TagKind::PoolObject, pool, ClassifyHeapPlace(heapProps), bytes);
+            account, resource, TagKind::PoolObject, pool, ClassifyHeapPlace(heapProps),
+            consumer, bytes);
     }
 
     static HRESULT TagCommittedResource(
@@ -694,7 +840,8 @@ public:
         ID3D12Device* device,
         ID3D12Resource* resource,
         PhysicalMemoryPool pool,
-        UINT64 knownBytes = 0ull) noexcept
+        UINT64 knownBytes = 0ull,
+        PhysicalBackingConsumer consumer = PhysicalBackingConsumer::Unspecified) noexcept
     {
         if (!account || !resource) {
             return E_INVALIDARG;
@@ -704,13 +851,14 @@ public:
         if (FAILED(hr)) {
             return hr;
         }
-        return TagCommittedResource(account, device, resource, props, pool, knownBytes);
+        return TagCommittedResource(account, device, resource, props, pool, knownBytes, consumer);
     }
 
     static HRESULT TagWholeHeap(
         const std::shared_ptr<PhysicalMemoryAccount>& account,
         ID3D12Heap* heap,
-        PhysicalMemoryPool pool) noexcept
+        PhysicalMemoryPool pool,
+        PhysicalBackingConsumer consumer = PhysicalBackingConsumer::Unspecified) noexcept
     {
         if (!account || !heap) {
             return E_INVALIDARG;
@@ -721,14 +869,15 @@ public:
         }
         return AttachTag(
             account, heap, TagKind::PoolObject, pool,
-            ClassifyHeapPlace(desc.Properties), desc.SizeInBytes);
+            ClassifyHeapPlace(desc.Properties), consumer, desc.SizeInBytes);
     }
 
     static HRESULT TagSubHeap(
         const std::shared_ptr<PhysicalMemoryAccount>& account,
         ID3D12Heap* heap,
         PhysicalMemoryPlace place,
-        UINT64 knownBytes = 0ull) noexcept
+        UINT64 knownBytes = 0ull,
+        PhysicalBackingConsumer consumer = PhysicalBackingConsumer::Unspecified) noexcept
     {
         if (!account || !heap) {
             return E_INVALIDARG;
@@ -738,13 +887,15 @@ public:
             return S_OK;
         }
         return AttachTag(
-            account, heap, TagKind::GeneralSubHeap, PhysicalMemoryPool::Count, place, bytes);
+            account, heap, TagKind::GeneralSubHeap, PhysicalMemoryPool::Count, place,
+            consumer, bytes);
     }
 
     static HRESULT TagStreamedSubHeap(
         const std::shared_ptr<PhysicalMemoryAccount>& account,
         ID3D12Heap* heap,
-        UINT64 knownBytes = 0ull) noexcept
+        UINT64 knownBytes = 0ull,
+        PhysicalBackingConsumer consumer = PhysicalBackingConsumer::StreamedTexture) noexcept
     {
         if (!account || !heap) {
             return E_INVALIDARG;
@@ -755,7 +906,7 @@ public:
         }
         return AttachTag(
             account, heap, TagKind::StreamedSubHeap,
-            PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card, bytes);
+            PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card, consumer, bytes);
     }
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) noexcept override
@@ -793,10 +944,11 @@ private:
         TagKind kind,
         PhysicalMemoryPool pool,
         PhysicalMemoryPlace place,
+        PhysicalBackingConsumer consumer,
         UINT64 bytes) noexcept
     {
         auto* rawTag = new (std::nothrow) PhysicalAllocationLeaseTag(
-            account, kind, pool, place, bytes);
+            account, kind, pool, place, consumer, bytes);
         if (!rawTag) {
             return E_OUTOFMEMORY;
         }
@@ -819,11 +971,13 @@ private:
         TagKind kind,
         PhysicalMemoryPool pool,
         PhysicalMemoryPlace place,
+        PhysicalBackingConsumer consumer,
         UINT64 bytes) noexcept
         : account_(std::move(account))
         , kind_(kind)
         , pool_(pool)
         , place_(place)
+        , consumer_(consumer)
         , bytes_(bytes)
     {}
 
@@ -842,6 +996,9 @@ private:
         case TagKind::StreamedSubHeap:
             account_->RecordStreamedHeapFree(bytes_);
             break;
+        }
+        if (consumer_ != PhysicalBackingConsumer::Unspecified) {
+            account_->SubConsumerBytes(consumer_, place_, bytes_);
         }
     }
 
@@ -862,6 +1019,9 @@ private:
             account_->RecordStreamedHeapAlloc(bytes_);
             break;
         }
+        if (consumer_ != PhysicalBackingConsumer::Unspecified) {
+            account_->AddConsumerBytes(consumer_, place_, bytes_);
+        }
     }
 
     std::atomic<ULONG> refs_{1u};
@@ -869,6 +1029,7 @@ private:
     TagKind kind_ = TagKind::PoolObject;
     PhysicalMemoryPool pool_ = PhysicalMemoryPool::Count;
     PhysicalMemoryPlace place_ = PhysicalMemoryPlace::Card;
+    PhysicalBackingConsumer consumer_ = PhysicalBackingConsumer::Unspecified;
     bool credited_ = false;
     UINT64 bytes_ = 0ull;
 };

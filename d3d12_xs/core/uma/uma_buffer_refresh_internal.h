@@ -95,6 +95,10 @@ struct RefreshStatsAtomics {
     std::atomic<UINT64> profSyncLoop2Ticks{0ull};
     std::atomic<UINT64> profHashWbPages{0ull};
     std::atomic<UINT64> profHashWcPages{0ull};
+    std::atomic<UINT64> summaryDedupHits{0ull};
+    std::atomic<UINT64> summaryFirstBinds{0ull};
+    std::atomic<UINT64> summaryZeroReadSkips{0ull};
+    std::atomic<UINT64> summaryFallbacks{0ull};
 };
 
 [[nodiscard]] inline bool IsUmaPhaseProfileEnabled() noexcept
@@ -732,6 +736,13 @@ struct ThreadLocalScratch {
     static constexpr size_t kSimpleTableCacheEntries = kSimpleTableCacheSets * kSimpleTableCacheWays;
     static_assert((kSimpleTableCacheSets & (kSimpleTableCacheSets - 1u)) == 0u);
     struct SimpleTableCacheEntry {
+        struct RecordedListSlot {
+            const void* listKey = nullptr;
+            UINT64 listIdentity = 0ull;
+            UINT64 listGen = 0ull;
+            UINT64 forgetEpoch = 0ull;
+            ID3D12Device* device = nullptr;
+        };
         UINT64 resetEpoch = 0ull;
         UINT scanLimit = 0u;
         UINT srvTokenCount = 0u;
@@ -740,13 +751,33 @@ struct ThreadLocalScratch {
         UINT64 bridgeGeneration = 0ull;
         UINT64 registryMutationEpoch = 0ull;
         UINT64 pendingHistoryEpoch = 0ull;
-        const void* lastRecordedListKey = nullptr;
-        UINT64 lastRecordedListIdentity = 0ull;
-        UINT64 lastRecordedListGen = 0ull;
-        UINT64 lastRecordedForgetEpoch = 0ull;
-        ID3D12Device* lastRecordedDevice = nullptr;
+        std::array<RecordedListSlot, 2u> lastRecorded{};
+        uint8_t lastRecordedNext = 0u;
         std::vector<CoalescedBufferSpan> spans;
         std::vector<std::weak_ptr<const void>> lifetimes;
+        bool hasPendingRaw = false;
+        bool valid = false;
+
+        void ClearLastRecorded() noexcept
+        {
+            lastRecorded = {};
+            lastRecordedNext = 0u;
+        }
+    };
+
+    static constexpr size_t kSummaryPlanCacheSets = 256u;
+    static constexpr size_t kSummaryPlanCacheWays = 2u;
+    static constexpr size_t kSummaryPlanCacheEntries = kSummaryPlanCacheSets * kSummaryPlanCacheWays;
+    static_assert((kSummaryPlanCacheSets & (kSummaryPlanCacheSets - 1u)) == 0u);
+    struct SummaryPlanCacheEntry {
+        uint64_t summaryId = 0ull;
+        UINT coveredLimit = 0u;
+        UINT64 resetEpoch = 0ull;
+        UINT64 registryInstanceGen = 0ull;
+        UINT64 registryEpoch = 0ull;
+        UINT64 bridgeGeneration = 0ull;
+        UINT64 pendingHistoryEpoch = 0ull;
+        std::vector<CoalescedBufferSpan> spans;
         bool hasPendingRaw = false;
         bool valid = false;
     };
@@ -788,8 +819,12 @@ struct ThreadLocalScratch {
     };
 
     struct CmdListBindingCache {
-        static constexpr size_t kSlots = 128u;
+        static constexpr size_t kSlots = 256u;
+        static constexpr size_t kSummaryDedupSlots = 64u;
+        static constexpr size_t kListSlots = 4u;
         static_assert((kSlots & (kSlots - 1u)) == 0u);
+        static_assert((kSummaryDedupSlots & (kSummaryDedupSlots - 1u)) == 0u);
+        static_assert((kListSlots & (kListSlots - 1u)) == 0u);
         struct Entry {
             ID3D12Resource* inputResource = nullptr;
             ID3D12Resource* nativeBuffer = nullptr;
@@ -807,6 +842,18 @@ struct ThreadLocalScratch {
             bool isProjectedBuffer = false;
             bool requireGpuReadOnlyUpload = false;
         };
+        struct SummaryDedupEntry {
+            uint64_t summaryId = 0ull;
+            UINT64 listGen = 0ull;
+            UINT64 registryInstanceGen = 0ull;
+            UINT64 registryEpoch = 0ull;
+            UINT64 mirrorTopologyVersion = 0ull;
+            UINT64 mirrorRecordsVersion = 0ull;
+            UINT64 mirrorHistoryVersion = 0ull;
+            UINT coveredLimit = 0u;
+            uint32_t gen = 0u;
+            bool hasPendingRaw = false;
+        };
         struct ListSlot {
             ID3D12Device* device = nullptr;
             const void* listKey = nullptr;
@@ -818,6 +865,7 @@ struct ThreadLocalScratch {
             uint32_t entryGen = 0u;
             std::array<uint32_t, kSlots> slotGen{};
             std::array<Entry, kSlots> entries{};
+            std::array<SummaryDedupEntry, kSummaryDedupSlots> summaryDedup{};
 
             void ResetForList(
                 ID3D12Device* dev, const void* key, UINT64 id, UINT64 gen,
@@ -833,11 +881,14 @@ struct ThreadLocalScratch {
                 ++entryGen;
                 if (entryGen == 0u) {
                     slotGen.fill(0u);
+                    for (auto& sd : summaryDedup) {
+                        sd.gen = 0u;
+                    }
                     entryGen = 1u;
                 }
             }
         };
-        std::array<ListSlot, 2u> lists{};
+        std::array<ListSlot, kListSlots> lists{};
         size_t nextVictim = 0u;
 
         [[nodiscard]] ListSlot& AcquireListSlot(
@@ -853,7 +904,7 @@ struct ThreadLocalScratch {
                     return s;
                 }
             }
-            auto& victim = lists[nextVictim++ & 1u];
+            auto& victim = lists[nextVictim++ & (kListSlots - 1u)];
             victim.ResetForList(dev, key, id, gen, curResetEp, curForgetEp);
             return victim;
         }
@@ -888,6 +939,7 @@ struct ThreadLocalScratch {
     std::array<FastResAccumSlot, kFastResMapSlots> fastResMap{};
     uint32_t fastResMapGen = 0u;
     std::array<SimpleTableCacheEntry, kSimpleTableCacheEntries> tableCache{};
+    std::array<SummaryPlanCacheEntry, kSummaryPlanCacheEntries> summaryPlanCache{};
     std::array<TokenInspectCacheEntry, kTokenInspectCacheEntries> tokenInspectCache{};
     TlsRegistryInstanceTracker registryTracker{};
     CmdListBindingCache listBindingCache{};

@@ -23,6 +23,119 @@ struct DescriptorBridgeTestAccess {
             heap.SetDirty(slot, true);
         }
     }
+
+    static constexpr uint32_t CpuMirrorShardCount() noexcept
+    {
+        return ScarlettDescriptorBridge::CpuMirrorRecordStore::kShardCount;
+    }
+
+    static constexpr uint32_t CpuMirrorShardSoftCapacity() noexcept
+    {
+        return ScarlettDescriptorBridge::CpuMirrorRecordStore::kShardSoftCapacity;
+    }
+
+    [[nodiscard]] static uint64_t PendingRawCacheEvictionEpoch(
+        const ScarlettDescriptorBridge& bridge) noexcept
+    {
+        return bridge.pendingRawCacheEvictionEpoch_.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] static bool IsCpuMirrorTokenLive(
+        const ScarlettDescriptorBridge& bridge,
+        const ScarlettDescriptorBridge::CpuMirrorToken& token) noexcept
+    {
+        return bridge.IsCpuMirrorTokenLive(token);
+    }
+
+    [[nodiscard]] static bool InternTitleSrvToken(
+        const ScarlettDescriptorBridge& bridge,
+        ID3D12Resource* resource,
+        const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
+        UINT encodedStride,
+        ScarlettDescriptorBridge::CpuMirrorToken& outToken) noexcept
+    {
+        return bridge.InternSrvMirrorToken(
+            resource, desc, encodedStride, outToken, nullptr,
+            ScarlettDescriptorBridge::SrvMirrorTokenUsage::Title);
+    }
+
+    [[nodiscard]] static bool InternPendingRawCacheSrvToken(
+        const ScarlettDescriptorBridge& bridge,
+        ID3D12Resource* resource,
+        const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
+        UINT encodedStride,
+        ScarlettDescriptorBridge::CpuMirrorToken& outToken) noexcept
+    {
+        return bridge.InternSrvMirrorToken(
+            resource, desc, encodedStride, outToken, nullptr,
+            ScarlettDescriptorBridge::SrvMirrorTokenUsage::PendingRawCache);
+    }
+
+    [[nodiscard]] static bool InternTitleUavToken(
+        const ScarlettDescriptorBridge& bridge,
+        ID3D12Resource* resource,
+        const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
+        UINT encodedStride,
+        ScarlettDescriptorBridge::CpuMirrorToken& outToken) noexcept
+    {
+        return bridge.InternUavMirrorToken(
+            resource, nullptr, desc, encodedStride, outToken, nullptr,
+            /*referencedByPendingRaw=*/false, 0ull, 0ull, 0ull,
+            /*protectFromCapacityEviction=*/true);
+    }
+
+    [[nodiscard]] static bool InternPendingRawCacheUavToken(
+        const ScarlettDescriptorBridge& bridge,
+        ID3D12Resource* resource,
+        const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
+        UINT encodedStride,
+        ScarlettDescriptorBridge::CpuMirrorToken& outToken) noexcept
+    {
+        return bridge.InternUavMirrorToken(
+            resource, nullptr, desc, encodedStride, outToken, nullptr,
+            /*referencedByPendingRaw=*/true, 0ull, 0ull, 0ull,
+            /*protectFromCapacityEviction=*/false);
+    }
+
+    [[nodiscard]] static bool InternTitleLazySrvToken(
+        const ScarlettDescriptorBridge& bridge,
+        const std::shared_ptr<ScarlettResourceLazyHandle>& lazyHandle,
+        const D3D12_SHADER_RESOURCE_VIEW_DESC* rawDesc,
+        UINT encodedStride,
+        ScarlettDescriptorBridge::CpuMirrorToken& outToken) noexcept
+    {
+        return bridge.InternLazySrvMirrorToken(
+            lazyHandle, rawDesc, encodedStride, outToken, /*protectFromCapacityEviction=*/true);
+    }
+
+    [[nodiscard]] static bool InternTitleLazyUavToken(
+        const ScarlettDescriptorBridge& bridge,
+        const std::shared_ptr<ScarlettResourceLazyHandle>& lazyHandle,
+        const D3D12_UNORDERED_ACCESS_VIEW_DESC* rawDesc,
+        UINT encodedStride,
+        ScarlettDescriptorBridge::CpuMirrorToken& outToken) noexcept
+    {
+        return bridge.InternLazyUavMirrorToken(
+            lazyHandle, {}, nullptr, rawDesc, encodedStride, outToken,
+            /*protectFromCapacityEviction=*/true);
+    }
+
+    [[nodiscard]] static bool InternTitleDeferredUmaTexToken(
+        const ScarlettDescriptorBridge& bridge,
+        const ScarlettDescriptorBridge::DeferredUmaTexMirrorDesc& deferredDesc,
+        ScarlettDescriptorBridge::CpuMirrorToken& outToken) noexcept
+    {
+        return bridge.InternDeferredUmaTexMirrorToken(
+            deferredDesc, outToken, /*protectFromCapacityEviction=*/true);
+    }
+
+    [[nodiscard]] static bool ProtectTitleRecord(
+        const ScarlettDescriptorBridge& bridge,
+        const ScarlettDescriptorBridge::CpuMirrorToken& token) noexcept
+    {
+        auto* const store = bridge.cpuMirrorStorePtr_.load(std::memory_order_acquire);
+        return store != nullptr && store->ProtectTitleRecord(token);
+    }
 };
 
 } // namespace pc_compat

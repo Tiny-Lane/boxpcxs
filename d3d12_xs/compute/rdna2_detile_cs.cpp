@@ -1873,7 +1873,10 @@ HRESULT Rdna2AsyncTextureUploader::QueueGpuWait(ID3D12CommandQueue* consumerQueu
 {
     if (!consumerQueue) return E_POINTER;
     if (!IsReady()) return S_FALSE;
-    if (targetFenceValue == 0ull && lastSubmittedFence_.load(std::memory_order_acquire) == 0ull) return S_OK;
+    const UINT64 submittedNow = lastSubmittedFence_.load(std::memory_order_acquire);
+    const UINT64 fastTarget = (targetFenceValue != 0ull) ? targetFenceValue : submittedNow;
+    if (fastTarget == 0ull) return S_OK;
+    if (lastCompletedFence_.load(std::memory_order_acquire) >= fastTarget) return S_OK;
     ComPtr<ID3D12Device> dev;
     ComPtr<ID3D12CommandQueue> ownQueue;
     ComPtr<ID3D12Fence> fence;
@@ -1887,18 +1890,18 @@ HRESULT Rdna2AsyncTextureUploader::QueueGpuWait(ID3D12CommandQueue* consumerQueu
     }
     if (consumerQueue == ownQueue.Get()) return S_OK;
     const UINT64 completed = fence->GetCompletedValue();
-    if (completed != UINT64_MAX && completed >= waitVal) return S_OK;
-    if (dev) {
-        ComPtr<ID3D12Device> cDev;
-        const HRESULT hr = consumerQueue->GetDevice(IID_PPV_ARGS(cDev.GetAddressOf()));
-        if (FAILED(hr)) return hr;
-        if (!cDev) return E_UNEXPECTED;
-        const HRESULT match = CheckFenceDeviceIdentity(cDev.Get(), dev.Get());
-        if (FAILED(match)) return match;
-        if (match == S_FALSE) return targetFenceValue == 0ull ? S_FALSE : E_INVALIDARG;
+    if (completed != UINT64_MAX && completed >= waitVal) {
+        if (lastSubmittedFence_.load(std::memory_order_acquire) >= completed) {
+            UINT64 prev = lastCompletedFence_.load(std::memory_order_relaxed);
+            while (prev < completed &&
+                   !lastCompletedFence_.compare_exchange_weak(
+                       prev, completed, std::memory_order_release, std::memory_order_relaxed)) {}
+        }
+        return S_OK;
     }
-    if (completed == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
-    return consumerQueue->Wait(fence.Get(), waitVal);
+    return uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance().QueueGpuWaitOnce(
+        consumerQueue, fence.Get(), waitVal, dev.Get(), ownQueue.Get(),
+        /*strictDeviceMismatch=*/(targetFenceValue != 0ull));
 }
 
 void Rdna2AsyncTextureUploader::SetUnpacedLoadingMode(bool unpaced) noexcept
@@ -2038,7 +2041,7 @@ HRESULT Rdna2AsyncTextureUploader::SubmitBatch(
                         break;
                     }
                     hr = uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance().QueueGpuWaitLatest(
-                        queue_.Get());
+                        queue_.Get(), uma_upload::kDomainTexture);
                     if (FAILED(hr)) {
                         if (outDependencyWaitFailed) *outDependencyWaitFailed = true;
                         slot.retainedResources.clear();

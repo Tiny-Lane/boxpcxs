@@ -1381,14 +1381,15 @@ public:
         }
         const uint64_t requiredPurgeSeq = QueueDescriptorPurgeRanges(expanded);
 
-        // Retire intersecting live static sparse pieces into the 3D-frame/ms/fence/descriptor
-        // gated resting queue.
+        // Retire intersecting live static sparse pieces into the 3D-frame/ms/fence/descriptor/
+        // consumer-queue-fence gated resting queue (C04).
         const ULONGLONG nowMs = NowMs();
         ID3D12Device* const dev = ownerDevice_.load(std::memory_order_acquire);
         const auto copyQueue = dev ? pc_compat::memory::SparseCopyQueueRegistry::Instance().Find(dev) : nullptr;
         const UINT64 retireFence = copyQueue ? copyQueue->LatestSignaledFence() : 0ull;
         const uint64_t retire3dFrame =
             scene3dFrameEpoch_.load(std::memory_order_acquire) + kRetireGrace3dFrames;
+        const auto consumerFences = SnapshotActiveConsumerFences(dev);
 
         std::vector<IndexKey> retiredIndexKeys;
         {
@@ -1440,7 +1441,7 @@ public:
             for (const uint64_t pid : toRetire) {
                 IndexKey retiredKey{};
                 if (RetireStaticPieceLocked(
-                        pid, retire3dFrame, retireFence, nowMs, requiredPurgeSeq, &retiredKey)) {
+                        pid, retire3dFrame, retireFence, nowMs, requiredPurgeSeq, consumerFences, &retiredKey)) {
                     if (retiredKey.cpuAddr != 0ull && retiredKey.copyBytes != 0ull) {
                         try {
                             retiredIndexKeys.push_back(retiredKey);
@@ -1506,6 +1507,8 @@ public:
             stats.sparseHeapBytes = heapStats.liveHeapBytes;
             const auto cqStats = pc_compat::memory::SparseCopyQueueRegistry::Instance().SnapshotStats(dev);
             stats.sparseUploadRingBytes = cqStats.uploadRingBytes;
+            stats.sparseDeferredUnmapsPending = cqStats.deferredUnmapsPending;
+            stats.sparseImmediateRemapWaits = cqStats.immediateRemapConsumerWaits;
         }
         return stats;
     }
@@ -1679,13 +1682,16 @@ public:
             if (!restingPieces_.empty()) {
                 size_t wp = 0u;
                 for (size_t i = 0u; i < restingPieces_.size(); ++i) {
-                    const auto& rp = restingPieces_[i];
+                    auto& rp = restingPieces_[i];
                     const bool frameReady = (cur3dFrame >= rp.retire3dFrame);
                     const bool msReady = (nowMs >= rp.retireTickMs && (nowMs - rp.retireTickMs) >= kRetireGraceMs);
                     const bool fenceReady = (rp.retireCopyFence == 0ull || completedCopyFence >= rp.retireCopyFence);
                     const bool descReady =
                         (!purgeGateActive || rp.requiredPurgeSeq == 0ull || ackedPurge >= rp.requiredPurgeSeq);
-                    if (frameReady && msReady && fenceReady && descReady) {
+                    const bool consumerReady =
+                        (!rp.retireConsumerFences ||
+                         pc_compat::uma_upload::AreConsumerQueueFencesCompleted(*rp.retireConsumerFences));
+                    if (frameReady && msReady && fenceReady && descReady && consumerReady) {
                         if (rp.arenaIdx < arenas_.size() && arenas_[rp.arenaIdx] &&
                             arenas_[rp.arenaIdx]->generation.load(std::memory_order_acquire) == rp.arenaGen) {
                             arenas_[rp.arenaIdx]->freeList.Free(rp.arenaOffset, rp.allocBytes);
@@ -1696,7 +1702,7 @@ public:
                             }
                         }
                     } else {
-                        if (wp != i) restingPieces_[wp] = rp;
+                        if (wp != i) restingPieces_[wp] = std::move(rp);
                         ++wp;
                     }
                 }
@@ -1830,6 +1836,7 @@ public:
                 const uint64_t requiredPurgeSeq = QueueDescriptorPurgeRanges(expandedDead);
                 const UINT64 retireFence = copyQueue ? copyQueue->LatestSignaledFence() : 0ull;
                 const uint64_t retire3dFrame = cur3dFrame + kRetireGrace3dFrames;
+                const auto consumerFences = SnapshotActiveConsumerFences(dev);
                 std::vector<IndexKey> deadIndexKeys;
                 {
                     ExclusiveSrwLockGuard lock(allocLock_);
@@ -1837,7 +1844,7 @@ public:
                         IndexKey retiredKey{};
                         if (RetireStaticPieceLocked(
                                 item.pieceId, retire3dFrame, retireFence, nowMs,
-                                requiredPurgeSeq, &retiredKey)) {
+                                requiredPurgeSeq, consumerFences, &retiredKey)) {
                             if (retiredKey.cpuAddr != 0ull && retiredKey.copyBytes != 0ull) {
                                 try {
                                     deadIndexKeys.push_back(retiredKey);
@@ -1937,6 +1944,26 @@ private:
         bool mutatedSuperseded = false;
     };
 
+    using ConsumerFenceSnapshot = std::shared_ptr<const std::vector<pc_compat::uma_upload::ConsumerQueueFencePoint>>;
+
+    static ConsumerFenceSnapshot SnapshotActiveConsumerFences(ID3D12Device* dev) noexcept
+    {
+        if (!dev) {
+            return nullptr;
+        }
+        std::vector<pc_compat::uma_upload::ConsumerQueueFencePoint> fences;
+        pc_compat::uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance().CollectActiveConsumerQueueFences(
+            dev, fences);
+        if (fences.empty() || pc_compat::uma_upload::AreConsumerQueueFencesCompleted(fences)) {
+            return nullptr;
+        }
+        try {
+            return std::make_shared<std::vector<pc_compat::uma_upload::ConsumerQueueFencePoint>>(std::move(fences));
+        } catch (...) {
+            return nullptr;
+        }
+    }
+
     struct RestingPiece {
         uint32_t arenaIdx = 0u;
         uint64_t arenaGen = 0ull;
@@ -1946,6 +1973,7 @@ private:
         UINT64 retireCopyFence = 0ull;
         ULONGLONG retireTickMs = 0ull;
         uint64_t requiredPurgeSeq = 0ull;
+        ConsumerFenceSnapshot retireConsumerFences;
     };
 
     struct DynamicSlab {
@@ -2556,6 +2584,7 @@ private:
         UINT64 retireFence,
         ULONGLONG nowMs,
         uint64_t requiredPurgeSeq,
+        const ConsumerFenceSnapshot& consumerFences = nullptr,
         IndexKey* outRetiredKey = nullptr) noexcept
     {
         const auto it = livePieces_.find(pieceId);
@@ -2583,7 +2612,7 @@ private:
         try {
             restingPieces_.push_back(RestingPiece{
                 lp.arenaIdx, lp.arenaGen, lp.arenaOffset, lp.allocBytes,
-                retire3dFrame, retireFence, nowMs, requiredPurgeSeq});
+                retire3dFrame, retireFence, nowMs, requiredPurgeSeq, consumerFences});
         } catch (...) {
         }
         return true;
@@ -2626,8 +2655,9 @@ private:
         const UINT64 retireFence = cq ? cq->LatestSignaledFence() : 0ull;
         const uint64_t retire3dFrame =
             scene3dFrameEpoch_.load(std::memory_order_acquire) + kRetireGrace3dFrames;
+        const auto consumerFences = SnapshotActiveConsumerFences(dev);
         ExclusiveSrwLockGuard lock(allocLock_);
-        if (RetireStaticPieceLocked(pieceId, retire3dFrame, retireFence, nowMs, 0ull)) {
+        if (RetireStaticPieceLocked(pieceId, retire3dFrame, retireFence, nowMs, 0ull, consumerFences)) {
             staticReclaimed_.fetch_add(1ull, std::memory_order_relaxed);
         }
     }
@@ -2891,7 +2921,10 @@ private:
         }
         if (const auto budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance()) {
             static_cast<void>(budget->TagCommittedResource(
-                device, created.Get(), heap, pc_compat::PhysicalMemoryPool::Upload, kSlabBytes));
+                device, created.Get(), heap, pc_compat::PhysicalMemoryPool::Upload,
+                kSlabBytes, pc_compat::PhysicalBackingConsumer::SparseGeometry));
+            static_cast<void>(budget->ApplyResidencyPriority(
+                device, created.Get(), pc_compat::ResourceBudgetClass::Cache));
         }
         outRes = std::move(created);
         outMapped = static_cast<std::byte*>(mapped);
@@ -3583,7 +3616,9 @@ private:
         }
         livePieces_.clear();
         pageToPieces_.clear();
-        restingPieces_.clear();
+        if (!pc_compat::pool_core::IsProcessShuttingDown()) {
+            restingPieces_.clear();
+        }
         arenas_.clear();
 
         for (auto& s : dynamicSlabs_) DetachSlabLocked(s, dropped);

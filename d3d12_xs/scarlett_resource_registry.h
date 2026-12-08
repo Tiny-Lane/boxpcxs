@@ -507,7 +507,8 @@ private:
         size_t tombstoneCount_ = 0u;
     };
 
-    // Power-of-two open-addressed flat hash table mapping unwrapped native ID3D12Resource* -> newest Entry*.
+    // Power-of-two open-addressed flat hash table mapping unwrapped native ID3D12Resource* -> newest Entry*
+    // plus live bindingCount (eliminating secondary entriesByNative_ probes on hot misses).
     class FlatNativeTable {
     public:
         static constexpr UINT64 kEmptyKey = 0ull;
@@ -516,11 +517,18 @@ private:
         struct Slot {
             UINT64 key = kEmptyKey;
             const Entry* latest = nullptr;
+            UINT32 bindingCount = 0u;
+            UINT32 pad = 0u;
         };
 
-        [[nodiscard]] const Entry* Find(const ID3D12Resource* native) const noexcept;
-        void Upsert(const ID3D12Resource* native, const Entry* latest);
-        void UpdateExisting(const ID3D12Resource* native, const Entry* latest) noexcept;
+        struct LookupResult {
+            const Entry* latest = nullptr;
+            UINT32 bindingCount = 0u;
+        };
+
+        [[nodiscard]] LookupResult Find(const ID3D12Resource* native) const noexcept;
+        void Upsert(const ID3D12Resource* native, const Entry* latest, UINT32 bindingCount);
+        void UpdateExisting(const ID3D12Resource* native, const Entry* latest, UINT32 bindingCount) noexcept;
         void Erase(const ID3D12Resource* native) noexcept;
         void Clear() noexcept;
 
@@ -532,6 +540,78 @@ private:
         size_t activeCount_ = 0u;
         size_t tombstoneCount_ = 0u;
     };
+
+    // Power-of-two open-addressed flat hash table mapping registration token -> Entry*
+    // for zero-node-chase O(1) reads on IsNativeBindingCurrent / TryPeekBufferMetadataAtAddress.
+    class FlatTokenTable {
+    public:
+        static constexpr UINT64 kEmptyKey = 0ull;
+        static constexpr UINT64 kTombstoneKey = ~UINT64{0};
+
+        struct Slot {
+            UINT64 key = kEmptyKey;
+            const Entry* entry = nullptr;
+        };
+
+        [[nodiscard]] const Entry* Find(UINT64 token) const noexcept;
+        void Upsert(UINT64 token, const Entry* entry);
+        void Erase(UINT64 token) noexcept;
+        void Clear() noexcept;
+
+    private:
+        void Rehash(size_t newCap);
+
+        std::vector<Slot> slots_;
+        size_t slotMask_ = 0u;
+        size_t activeCount_ = 0u;
+        size_t tombstoneCount_ = 0u;
+    };
+
+    // Cache-line-aligned C++20 atomic seqlock range snapshot (zero non-atomic data races).
+    struct alignas(64) AtomicRangeBounds {
+        std::atomic<UINT64> seq{0ull};
+        std::atomic<UINT64> count{0ull};
+        std::atomic<UINT64> minBase{(std::numeric_limits<UINT64>::max)()};
+        std::atomic<UINT64> maxEnd{0ull};
+        UINT64 pad[4]{};
+
+        struct Snapshot {
+            UINT64 count = 0ull;
+            UINT64 minBase = (std::numeric_limits<UINT64>::max)();
+            UINT64 maxEnd = 0ull;
+        };
+
+        [[nodiscard]] bool TrySnapshot(Snapshot& out) const noexcept
+        {
+            const UINT64 s0 = seq.load(std::memory_order_acquire);
+            if ((s0 & 1ull) != 0ull) {
+                return false;
+            }
+            const UINT64 c = count.load(std::memory_order_acquire);
+            const UINT64 mn = minBase.load(std::memory_order_acquire);
+            const UINT64 mx = maxEnd.load(std::memory_order_acquire);
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const UINT64 s1 = seq.load(std::memory_order_acquire);
+            if (s0 != s1) {
+                return false;
+            }
+            out = Snapshot{c, mn, mx};
+            return true;
+        }
+
+        void PublishLocked(UINT64 newCount, UINT64 newMinBase, UINT64 newMaxEnd) noexcept
+        {
+            const UINT64 s = seq.load(std::memory_order_relaxed);
+            seq.store(s + 1ull, std::memory_order_release);
+            std::atomic_thread_fence(std::memory_order_release);
+            count.store(newCount, std::memory_order_relaxed);
+            minBase.store(newMinBase, std::memory_order_relaxed);
+            maxEnd.store(newMaxEnd, std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_release);
+            seq.store(s + 2ull, std::memory_order_release);
+        }
+    };
+    static_assert(sizeof(AtomicRangeBounds) == 64u, "AtomicRangeBounds must be exactly one 64-byte cache line");
 
     // Exactly 64 bytes per reader stripe so each thread operates on its own cache line.
     static constexpr UINT32 kStripeWriterBit = 0x80000000u;
@@ -555,11 +635,15 @@ private:
         UINT64 epochPad[5]{};
         SRWLOCK writerLock = SRWLOCK_INIT;
         UINT64 writerPad[7]{};
+        AtomicRangeBounds bufBounds{};
+        AtomicRangeBounds exactTexBounds{};
         ReadStripe stripes[kReadLockStripes]{};
     };
     static_assert(alignof(StripeBlock) == 64u, "StripeBlock must be 64-byte aligned");
     static_assert(offsetof(StripeBlock, writerLock) == 64u, "writerLock must be on its own cache line");
-    static_assert(offsetof(StripeBlock, stripes) == 128u, "stripes must start on a 64-byte cache line");
+    static_assert(offsetof(StripeBlock, bufBounds) == 128u, "bufBounds must start on a 64-byte cache line");
+    static_assert(offsetof(StripeBlock, exactTexBounds) == 192u, "exactTexBounds must start on a 64-byte cache line");
+    static_assert(offsetof(StripeBlock, stripes) == 256u, "stripes must start on a 64-byte cache line");
 
     class ScopedReadLock;
     class ScopedWriteLock;
@@ -572,6 +656,12 @@ private:
     static SpanItem MakeSpanItem(const Entry& e) noexcept;
     void UpdateLargeBoundsOnInsertLocked(const SpanItem& item) noexcept;
     void RecomputeLargeBoundsLocked() noexcept;
+    void NoteNativeBufferInsertedLocked(UINT64 baseAddress, UINT64 backingBytes) noexcept;
+    void NoteNativeBufferRemovedLocked(UINT64 baseAddress, UINT64 backingBytes) noexcept;
+    void RecomputeNativeBufferBoundsLocked() noexcept;
+    void NoteExactBaseTextureInsertedLocked(UINT64 baseAddress) noexcept;
+    void NoteExactBaseTextureRemovedLocked(UINT64 baseAddress) noexcept;
+    void RecomputeExactBaseTextureBoundsLocked() noexcept;
 
     template<typename MapT, typename KeyT>
     static void EraseIfEmptyLocked(MapT& map, const KeyT& key) noexcept
@@ -655,10 +745,17 @@ private:
     FlatBucketTable bucketTable_;
     FlatBucketTable exactBaseTextures_;
     FlatNativeTable nativeTable_;
+    FlatTokenTable tokenTable_;
     std::vector<SpanItem> largeSpans_;
     std::vector<SpanItem> largeTextures_;
     UINT64 largeMinBase_ = (std::numeric_limits<UINT64>::max)();
     UINT64 largeMaxEnd_ = 0ull;
+    UINT64 activeNativeBufCount_ = 0ull;
+    UINT64 bufMinBase_ = (std::numeric_limits<UINT64>::max)();
+    UINT64 bufMaxEnd_ = 0ull;
+    UINT64 activeExactTexCount_ = 0ull;
+    UINT64 exactTexMinBase_ = (std::numeric_limits<UINT64>::max)();
+    UINT64 exactTexMaxBase_ = 0ull;
     UINT64 nextToken_ = 0ull;
     UINT64 activeEntries_ = 0ull;
     UINT64 totalRegistered_ = 0ull;

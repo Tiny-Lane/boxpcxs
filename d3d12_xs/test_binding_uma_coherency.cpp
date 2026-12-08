@@ -11,6 +11,7 @@
 #include "core/uma/uma_buffer_refresh_internal.h"
 #include "core/uma/uma_native_root_cbv.h"
 #include "descriptors/descriptor_test_access.h"
+#include "tests/descriptors/crit1_mirror_eviction_oracle.h"
 #include "memory/page_directory_test_access.h"
 #include "memory/scarlett_write_watch_journal.h"
 #include "scarlett_resource_proxy.h"
@@ -13823,16 +13824,15 @@ static int TestMirroredEagerSrvCapacity()
     uav.Format = DXGI_FORMAT_R32_UINT;
     uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
     uav.Buffer.NumElements = 1u;
-    const auto pressureDesc = pressure->GetDesc();
     Bridge::CpuMirrorToken scratch{}, firstUavInShard{};
     bool recycled = false;
     UINT lastPressureIdx = 0u;
     for (UINT i = 0; i < kPressureViewLimit; ++i) {
-        // A unique, in-bounds view per write exercises the real record store
-        // while the same loose CPU slot avoids allocating a million heap slots.
+        // A unique, in-bounds PendingRawCache UAV per write exercises evictable
+        // record-store capacity without affecting protected title-visible records.
         uav.Buffer.FirstElement = i;
-        if (FAILED(bridge.CreateUnorderedAccessView(pressure.Get(), nullptr, &uav,
-                {reinterpret_cast<SIZE_T>(&scratch)}, &pressureDesc)) ||
+        if (!pc_compat::DescriptorBridgeTestAccess::InternPendingRawCacheUavToken(
+                bridge, pressure.Get(), &uav, 0u, scratch) ||
             scratch.magic != Bridge::kCpuMirrorTokenMagic || !scratch.view.recordId) {
             std::printf("FAIL: MIRROR-SRV-CAPACITY pressure UAV publication at view %u\n", i);
             return 1;
@@ -13857,24 +13857,25 @@ static int TestMirroredEagerSrvCapacity()
         std::puts("FAIL: MIRROR-SRV-CAPACITY missing same-shard capacity eviction or stale generation rejection");
         return 1;
     }
-    // P0-1C: verify batch eviction amortizes recordEvict epoch bumps once shards are at soft capacity.
+    // P0-1C: verify batch eviction amortizes pendingRawCacheEvictionEpoch bumps once shards are at soft capacity.
     {
-        const uint64_t epBeforeBatch = bridge.SnapshotMirrorEpochs().recordEvict;
+        const uint64_t epBeforeBatch = pc_compat::DescriptorBridgeTestAccess::PendingRawCacheEvictionEpoch(bridge);
         UINT batchSameShard = 0u;
         for (UINT j = 1u; j <= 4096u && (lastPressureIdx + j) < kPressureViewLimit; ++j) {
             uav.Buffer.FirstElement = lastPressureIdx + j;
             Bridge::CpuMirrorToken tmp{};
-            if (FAILED(bridge.CreateUnorderedAccessView(pressure.Get(), nullptr, &uav,
-                    {reinterpret_cast<SIZE_T>(&tmp)}, &pressureDesc)) ||
+            if (!pc_compat::DescriptorBridgeTestAccess::InternPendingRawCacheUavToken(
+                    bridge, pressure.Get(), &uav, 0u, tmp) ||
                 tmp.magic != Bridge::kCpuMirrorTokenMagic || !tmp.view.recordId) {
                 std::printf("FAIL: MIRROR-SRV-CAPACITY batch-evict probe UAV failed at +%u\n", j);
                 return 1;
             }
             if ((tmp.view.contentHash & (kShardCount - 1u)) == shard) ++batchSameShard;
         }
-        const uint64_t epDelta = bridge.SnapshotMirrorEpochs().recordEvict - epBeforeBatch;
+        const uint64_t epDelta =
+            pc_compat::DescriptorBridgeTestAccess::PendingRawCacheEvictionEpoch(bridge) - epBeforeBatch;
         if (batchSameShard < 16u || epDelta > uint64_t{kShardCount * 2u}) {
-            std::printf("FAIL: P0-1C CpuMirrorRecordStore batch eviction did not amortize recordEvict bumps "
+            std::printf("FAIL: P0-1C CpuMirrorRecordStore batch eviction did not amortize pendingRawCacheEvictionEpoch bumps "
                 "(sameShard=%u epDelta=%llu)\n", batchSameShard, static_cast<unsigned long long>(epDelta));
             return 1;
         }
@@ -20062,6 +20063,9 @@ int main(int argc, char** argv)
             "Mirrored eager stride publication", []() { return TestMirroredEagerStridePublication(); }),
         makeCase("mirror-eager-srv-capacity", "descriptors", kDepGpu, true, true, false,
             "Mirrored eager SRV capacity", []() { return TestMirroredEagerSrvCapacity(); }),
+        makeCase("crit1-mirror-capacity-eviction", "descriptors", kDepCpu, true, true, false,
+            "CRIT-1 title-visible mirror capacity eviction protection and PendingRawCache epoch isolation",
+            []() { return pc_compat::tests::descriptors::RunCrit1MirrorCapacityEvictionOracle(); }),
         makeCase("projected-buffer-view", "projected", kDepGpu, true, true, false,
             "Projected buffer view publication", []() { return TestProjectedBufferViewPublication(); }),
         makeCase("projected-pointer-view", "projected", kDepGpu, true, true, false,
@@ -20116,6 +20120,7 @@ int main(int argc, char** argv)
         makeLegacyFlag("--raw-uav-tail-alias", "raw-uav-tail-alias", true, false),
         makeLegacyFlag("--eager-stride-publication", "eager-stride-publication", true, false),
         makeLegacyFlag("--mirror-eager-srv-capacity", "mirror-eager-srv-capacity", true, false),
+        makeLegacyFlag("--crit1-mirror-capacity-eviction", "crit1-mirror-capacity-eviction", false, false),
         makeLegacyFlag("--projected-buffer-view", "projected-buffer-view", true, false),
         makeLegacyFlag("--projected-pointer-view", "projected-pointer-view", true, false),
         makeLegacyFlag("--step2d-aliaspool-wbf-skip", "step2d-aliaspool-wbf-skip", true, true),

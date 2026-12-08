@@ -1189,24 +1189,62 @@ HRESULT UploadNonZeroSubresourcesOnly(
     const void* srcPtr = reinterpret_cast<const void*>(static_cast<UINT_PTR>(srcBaseVa));
     const bool packedShared2DTail =
         !layout.volume && (layout.pattern2d != nullptr || layout.xorEquation != nullptr);
+    const auto isMipNonZeroAndReadable = [&](UINT s, UINT m) noexcept -> bool {
+        if (packedShared2DTail && m >= layout.firstTailMip) {
+            return ScanPackedTailMipHasNonZeroBytesSeh(layout, s, m, srcBaseVa);
+        }
+        const auto& mip = layout.mips[m];
+        const size_t sliceOff = static_cast<size_t>(s) * layout.arrayStrideBytes;
+        const size_t subBytes = layout.SubresourceBytes(mip);
+        if (subBytes == 0u || mip.offsetBytes > layout.totalSizeBytes ||
+            sliceOff > layout.totalSizeBytes - mip.offsetBytes) {
+            return false;
+        }
+        const size_t subOff = sliceOff + mip.offsetBytes;
+        const size_t subLen = (std::min)(subBytes, layout.totalSizeBytes - subOff);
+        if (static_cast<UINT64>(subOff) > UINT64_MAX - srcBaseVa) return false;
+        const auto probe = QueryUmaRangeStateFastCached(srcBaseVa + static_cast<UINT64>(subOff), subLen);
+        if (!probe.readable) return false;
+        const UINT64 readVa = (probe.cpuVa != 0ull) ? probe.cpuVa : (srcBaseVa + static_cast<UINT64>(subOff));
+        return ScanUmaSpanHasNonZeroBytesSeh(readVa, subLen);
+    };
+
     bool anyUploaded = false;
     UINT minMip = UINT_MAX;
     for (UINT s = 0u; s < slices; ++s) {
-        for (UINT m = startMip; m < endMipExclusive; ++m) {
-            // For packed 2D XOR/tiled tails sharing one 64 KiB tile, UploadTextureNow(skipIfAllZero=true)
-            // scans the whole 64 KiB tile and would upload an all-zero mip (e.g. mip 4) whenever
-            // another mip in the same tile (e.g. mip 8) is non-zero. Verify this specific mip first.
-            if (packedShared2DTail && m >= layout.firstTailMip &&
-                !ScanPackedTailMipHasNonZeroBytesSeh(layout, s, m, srcBaseVa)) {
+        UINT m = startMip;
+        while (m < endMipExclusive) {
+            if (!isMipNonZeroAndReadable(s, m)) {
+                ++m;
                 continue;
             }
-            const UINT sub = s * mipLevels + m;
+            const UINT runStart = m;
+            ++m;
+            while (m < endMipExclusive && isMipNonZeroAndReadable(s, m)) {
+                ++m;
+            }
+            const UINT runCount = m - runStart;
             const HRESULT hr = uploader.UploadTextureNow(
                 dstTex, scarlettDesc, srcPtr, D3D12_RESOURCE_STATE_COMMON,
-                /*skipIfAllZero=*/true, &layout, sub, 1u);
+                /*skipIfAllZero=*/false, &layout, s * mipLevels + runStart, runCount);
             if (hr == S_OK) {
                 anyUploaded = true;
-                if (m < minMip) minMip = m;
+                if (runStart < minMip) minMip = runStart;
+            } else if (hr == HRESULT_FROM_WIN32(ERROR_NOACCESS) && runCount > 1u) {
+                // Concurrent unmap mid-run: fall back per-mip so readable siblings still upload.
+                for (UINT subMip = runStart; subMip < runStart + runCount; ++subMip) {
+                    const HRESULT subHr = uploader.UploadTextureNow(
+                        dstTex, scarlettDesc, srcPtr, D3D12_RESOURCE_STATE_COMMON,
+                        /*skipIfAllZero=*/true, &layout, s * mipLevels + subMip, 1u);
+                    if (subHr == S_OK) {
+                        anyUploaded = true;
+                        if (subMip < minMip) minMip = subMip;
+                    } else if (subHr == S_FALSE || subHr == HRESULT_FROM_WIN32(ERROR_NOACCESS)) {
+                        continue;
+                    } else if (FAILED(subHr)) {
+                        return subHr;
+                    }
+                }
             } else if (hr == S_FALSE || hr == HRESULT_FROM_WIN32(ERROR_NOACCESS)) {
                 continue;
             } else if (FAILED(hr)) {
