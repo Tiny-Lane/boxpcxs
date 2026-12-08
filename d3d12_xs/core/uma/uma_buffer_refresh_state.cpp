@@ -1,9 +1,9 @@
 #include "uma_buffer_refresh_internal.h"
-#include "../../translated/terrain_pack_source_capture.h"
 #include "uma_sync_shared.h"
 
 #include "../../../common/scarlett_native_unwrap.h"
 #include "../../../xmem/xmem_region_metadata.h"
+#include "../../scarlett_resource_proxy.h"
 #include "../../scarlett_resource_registry.h"
 #include "../../scarlett_sync_diagnostics.h"
 #include "../../memory/scarlett_mapped_identity.h"
@@ -143,7 +143,9 @@ std::array<BufferShard, kShardCount>& GetBufferShards() noexcept
 // across submissions so command-list replay remains coherent.
 struct ListDeferredBucket {
     static constexpr size_t kIndexSlots = 128u;
+    static constexpr size_t kGpuWriteIndexSlots = 64u;
     static_assert((kIndexSlots & (kIndexSlots - 1u)) == 0u);
+    static_assert((kGpuWriteIndexSlots & (kGpuWriteIndexSlots - 1u)) == 0u);
 
     SRWLOCK lock = SRWLOCK_INIT;
     ID3D12Device* device = nullptr;
@@ -157,12 +159,8 @@ struct ListDeferredBucket {
         uint32_t refIdx = 0u;
         uint32_t gen = 0u;
     };
-    struct DeferredGpuWriteRange {
-        ID3D12Resource* resource = nullptr;
-        UINT64 begin = 0ull;
-        UINT64 end = 0ull;
-    };
     std::array<IndexSlot, kIndexSlots> index{};
+    std::array<IndexSlot, kGpuWriteIndexSlots> gpuWriteIndex{};
     std::vector<uma_refresh_detail::DeferredBufferRef> refs;
     std::vector<DeferredGpuWriteRange> gpuWrites;
 
@@ -178,6 +176,9 @@ struct ListDeferredBucket {
             for (auto& s : index) {
                 s.gen = 0u;
             }
+            for (auto& s : gpuWriteIndex) {
+                s.gen = 0u;
+            }
             indexGen = 1u;
         }
     }
@@ -187,7 +188,32 @@ struct ListDeferredBucket {
         if (!resource || end <= begin) {
             return;
         }
-        for (size_t i = gpuWrites.size(); i > 0u; --i) {
+        uint64_t h = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(resource)) >> 4u;
+        h ^= h >> 33u;
+        h *= 0xFF51AFD7ED558CCDull;
+        h ^= h >> 33u;
+        const size_t mask = kGpuWriteIndexSlots - 1u;
+        const size_t start = static_cast<size_t>(h) & mask;
+        size_t emptySlot = kGpuWriteIndexSlots;
+        for (size_t probe = 0u; probe < 8u; ++probe) {
+            auto& slot = gpuWriteIndex[(start + probe) & mask];
+            if (slot.gen != indexGen) {
+                if (emptySlot == kGpuWriteIndexSlots) {
+                    emptySlot = (start + probe) & mask;
+                }
+                break;
+            }
+            if (slot.res == resource && slot.refIdx < gpuWrites.size()) {
+                auto& existing = gpuWrites[slot.refIdx];
+                if (existing.resource == resource && begin <= existing.end && end >= existing.begin) {
+                    existing.begin = (std::min)(existing.begin, begin);
+                    existing.end = (std::max)(existing.end, end);
+                    return;
+                }
+            }
+        }
+        const size_t scanBack = (gpuWrites.size() > 16u) ? (gpuWrites.size() - 16u) : 0u;
+        for (size_t i = gpuWrites.size(); i > scanBack; --i) {
             auto& existing = gpuWrites[i - 1u];
             if (existing.resource == resource && begin <= existing.end && end >= existing.begin) {
                 existing.begin = (std::min)(existing.begin, begin);
@@ -196,7 +222,11 @@ struct ListDeferredBucket {
             }
         }
         try {
+            const uint32_t newIdx = static_cast<uint32_t>(gpuWrites.size());
             gpuWrites.push_back(DeferredGpuWriteRange{resource, begin, end});
+            if (emptySlot < kGpuWriteIndexSlots) {
+                gpuWriteIndex[emptySlot] = IndexSlot{resource, newIdx, indexGen};
+            }
         } catch (...) {
         }
     }
@@ -247,6 +277,7 @@ struct ListDeferredBucket {
             (backingBytes <= uma_refresh_detail::kWholeBufferSyncCapBytes &&
              (domSnap == static_cast<uint8_t>(uma_refresh_detail::SyncDomain::XmemWriteWatch) ||
               domSnap == static_cast<uint8_t>(uma_refresh_detail::SyncDomain::NativeWriteWatch))));
+        const uma_refresh_detail::BufferSyncRecord* const recRaw = record.get();
         for (size_t probe = 0u; probe < 8u; ++probe) {
             auto& slot = index[(start + probe) & mask];
             if (slot.gen != indexGen) {
@@ -262,7 +293,8 @@ struct ListDeferredBucket {
                     existing.backingBytes == backingBytes &&
                     existing.requireGpuReadOnlyUpload == requireGpuReadOnlyUpload &&
                     existing.binding == binding &&
-                    existing.record.lock().get() == record.get()) {
+                    existing.recordRaw == recRaw &&
+                    !existing.record.expired()) {
                     if (allowGapMerge || (begin <= existing.end && end >= existing.begin)) {
                         existing.begin = (std::min)(existing.begin, begin);
                         existing.end = (std::max)(existing.end, end);
@@ -284,7 +316,8 @@ struct ListDeferredBucket {
                     existing.backingBytes == backingBytes &&
                     existing.requireGpuReadOnlyUpload == requireGpuReadOnlyUpload &&
                     existing.binding == binding &&
-                    existing.record.lock().get() == record.get() &&
+                    existing.recordRaw == recRaw &&
+                    !existing.record.expired() &&
                     begin <= existing.end && end >= existing.begin) {
                     existing.begin = (std::min)(existing.begin, begin);
                     existing.end = (std::max)(existing.end, end);
@@ -295,7 +328,8 @@ struct ListDeferredBucket {
         try {
             const uint32_t newIdx = static_cast<uint32_t>(refs.size());
             refs.push_back(uma_refresh_detail::DeferredBufferRef{
-                record, nativeBuffer, titleBaseAddr, backingBytes, begin, end, requireGpuReadOnlyUpload, binding});
+                record, recRaw, nativeBuffer, titleBaseAddr, backingBytes, begin, end,
+                requireGpuReadOnlyUpload, binding});
             if (emptySlot < kIndexSlots) {
                 index[emptySlot] = IndexSlot{nativeBuffer, newIdx, indexGen};
             }
@@ -400,13 +434,19 @@ public:
         return found;
     }
 
-    void CollectForLists(
+    void CollectBatchForLists(
         ID3D12Device* device,
         std::span<const UmaSubmittedListKey> submittedLists,
-        std::vector<uma_refresh_detail::DeferredBufferRef>& outRefs) noexcept
+        std::vector<uma_refresh_detail::DeferredBufferRef>* outRefs,
+        std::vector<DeferredGpuWriteRange>* outGpuWrites) noexcept
     {
-        outRefs.clear();
-        if (submittedLists.empty()) {
+        if (outRefs) {
+            outRefs->clear();
+        }
+        if (outGpuWrites) {
+            outGpuWrites->clear();
+        }
+        if (submittedLists.empty() || (!outRefs && !outGpuWrites)) {
             return;
         }
         const UINT64 seq = touchSeq_.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
@@ -429,56 +469,30 @@ public:
             const bool genOk =
                 (req.listGeneration == 0ull || bucket->listGeneration == req.listGeneration);
             const bool deviceOk = (!device || !bucket->device || bucket->device == device);
-            if (identityOk && genOk && deviceOk && !bucket->refs.empty()) {
-                bucket->lastTouchSeq = seq;
-                try {
-                    outRefs.reserve(outRefs.size() + bucket->refs.size());
-                    for (const auto& r : bucket->refs) {
-                        if (!r.record.expired()) {
-                            outRefs.push_back(r);
+            if (identityOk && genOk && deviceOk) {
+                bool touched = false;
+                if (outRefs && !bucket->refs.empty()) {
+                    touched = true;
+                    try {
+                        outRefs->reserve(outRefs->size() + bucket->refs.size());
+                        for (const auto& r : bucket->refs) {
+                            if (!r.record.expired()) {
+                                outRefs->push_back(r);
+                            }
                         }
+                    } catch (...) {
                     }
-                } catch (...) {
                 }
-            }
-            ReleaseSRWLockShared(&bucket->lock);
-        }
-    }
-
-    void CollectGpuWritesForLists(
-        ID3D12Device* device,
-        std::span<const UmaSubmittedListKey> submittedLists,
-        std::vector<ListDeferredBucket::DeferredGpuWriteRange>& outWrites) noexcept
-    {
-        outWrites.clear();
-        if (submittedLists.empty()) {
-            return;
-        }
-        const UINT64 seq = touchSeq_.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
-        for (const auto& req : submittedLists) {
-            if (!req.listKey) {
-                continue;
-            }
-            std::shared_ptr<ListDeferredBucket> bucket;
-            AcquireSRWLockShared(&lock_);
-            if (const auto it = buckets_.find(req.listKey); it != buckets_.end()) {
-                bucket = it->second;
-            }
-            ReleaseSRWLockShared(&lock_);
-            if (!bucket) {
-                continue;
-            }
-            AcquireSRWLockShared(&bucket->lock);
-            const bool identityOk =
-                (req.listIdentity == 0ull || bucket->listIdentity == req.listIdentity);
-            const bool genOk =
-                (req.listGeneration == 0ull || bucket->listGeneration == req.listGeneration);
-            const bool deviceOk = (!device || !bucket->device || bucket->device == device);
-            if (identityOk && genOk && deviceOk && !bucket->gpuWrites.empty()) {
-                bucket->lastTouchSeq = seq;
-                try {
-                    outWrites.insert(outWrites.end(), bucket->gpuWrites.begin(), bucket->gpuWrites.end());
-                } catch (...) {
+                if (outGpuWrites && !bucket->gpuWrites.empty()) {
+                    touched = true;
+                    try {
+                        outGpuWrites->insert(
+                            outGpuWrites->end(), bucket->gpuWrites.begin(), bucket->gpuWrites.end());
+                    } catch (...) {
+                    }
+                }
+                if (touched) {
+                    bucket->lastTouchSeq = seq;
                 }
             }
             ReleaseSRWLockShared(&bucket->lock);
@@ -1402,13 +1416,6 @@ std::shared_ptr<BufferSyncRecord> FindBufferRecord(ID3D12Resource* nativeBuffer)
     return found;
 }
 
-bool UmaBufferBinding::IsCurrent(ID3D12Resource* nativeBuffer) const noexcept
-{
-    if (token == 0ull) return true; // Explicit backing without a title registry.
-    const auto owner = registry.lock();
-    return owner && owner->IsNativeBindingCurrent(nativeBuffer, token);
-}
-
 std::shared_ptr<BufferSyncRecord> AcquireBufferRecord(
     ID3D12Resource* nativeBuffer, const UmaBufferBinding& binding) noexcept
 {
@@ -1539,13 +1546,15 @@ bool InitializeBufferRecordLocked(
 
     if (!identityMatches) {
         const bool detectedInPlace = isInPlaceHint || NativeResourceIsInPlace(nativeBuffer);
-        if (detectedInPlace) {
+        const bool detectedAliasPoolGpuOwned =
+            !detectedInPlace && pc_compat::ScarlettResource::IsResourceOrProxyAliasPoolGpuOwned(nativeBuffer);
+        if (detectedInPlace || detectedAliasPoolGpuOwned) {
             rec.nativeBuffer = nativeBuffer;
             rec.titleBaseAddr = titleBaseAddr;
             rec.backingBytes = backingBytes;
             if (!binding.isProjectedBuffer) rec.binding = binding;
             rec.SetDomain(SyncDomain::InPlaceOrReadback);
-            rec.bindlessSkipKind.store(1u, std::memory_order_release);
+            rec.bindlessSkipKind.store(detectedAliasPoolGpuOwned ? 2u : 1u, std::memory_order_release);
             rec.landed = true;
             rec.lazyRegistered = false;
             rec.syncedEpoch = 0ull;
@@ -1711,7 +1720,8 @@ bool InitializeBufferRecordLocked(
     return true;
 }
 
-void RecordListDeferredBufferRef(
+void RecordListDeferredBufferRefWithBucket(
+    std::weak_ptr<void>& ioBucketOpaque,
     ID3D12Device* device,
     const void* listKey,
     UINT64 listIdentity,
@@ -1725,9 +1735,19 @@ void RecordListDeferredBufferRef(
     bool requireGpuReadOnlyUpload,
     const UmaBufferBinding& binding) noexcept
 {
-    auto bucket = ListDeferredRefRegistry::Instance().GetOrCreateBucket(device, listKey, listIdentity);
+    std::shared_ptr<ListDeferredBucket> bucket;
+    if (auto cached = ioBucketOpaque.lock()) {
+        auto typed = std::static_pointer_cast<ListDeferredBucket>(std::move(cached));
+        if (typed && typed->listKey == listKey) {
+            bucket = std::move(typed);
+        }
+    }
     if (!bucket) {
-        return;
+        bucket = ListDeferredRefRegistry::Instance().GetOrCreateBucket(device, listKey, listIdentity);
+        if (!bucket) {
+            return;
+        }
+        ioBucketOpaque = bucket;
     }
     AcquireSRWLockExclusive(&bucket->lock);
     if (bucket->listIdentity != listIdentity || bucket->listGeneration != listGeneration ||
@@ -1741,12 +1761,56 @@ void RecordListDeferredBufferRef(
     ReleaseSRWLockExclusive(&bucket->lock);
 }
 
-void CollectDeferredBufferRefsForLists(
+void CollectSubmissionBatchForLists(
     ID3D12Device* device,
     std::span<const UmaSubmittedListKey> submittedLists,
-    std::vector<DeferredBufferRef>& outRefs) noexcept
+    std::vector<DeferredBufferRef>* outRefs,
+    std::vector<DeferredGpuWriteRange>* outGpuWrites) noexcept
 {
-    ListDeferredRefRegistry::Instance().CollectForLists(device, submittedLists, outRefs);
+    ListDeferredRefRegistry::Instance().CollectBatchForLists(device, submittedLists, outRefs, outGpuWrites);
+}
+
+void MergeGpuWriteRangesInPlace(std::vector<DeferredGpuWriteRange>& writes) noexcept
+{
+    if (writes.size() <= 1u) {
+        return;
+    }
+    std::sort(writes.begin(), writes.end(), [](const auto& a, const auto& b) noexcept {
+        if (a.resource != b.resource) return a.resource < b.resource;
+        if (a.begin != b.begin) return a.begin < b.begin;
+        return a.end < b.end;
+    });
+    size_t wIdx = 0u;
+    for (size_t i = 0u; i < writes.size(); ) {
+        auto cur = writes[i++];
+        while (i < writes.size() &&
+               writes[i].resource == cur.resource &&
+               writes[i].begin <= cur.end) {
+            if (writes[i].end > cur.end) {
+                cur.end = writes[i].end;
+            }
+            ++i;
+        }
+        if (cur.resource && cur.end > cur.begin) {
+            writes[wIdx++] = cur;
+        }
+    }
+    writes.resize(wIdx);
+}
+
+void PublishMergedGpuWriteRanges(std::span<const DeferredGpuWriteRange> writes) noexcept
+{
+    if (writes.empty()) {
+        return;
+    }
+    auto& tracker = pc_compat::GpuWrittenResourceTracker::Instance();
+    for (const auto& w : writes) {
+        if (!w.resource || w.end <= w.begin) {
+            continue;
+        }
+        tracker.MarkWritten(w.resource, w.begin, w.end);
+        NoteSubmittedGpuWriteOnUmaBuffer(w.resource, w.begin, w.end);
+    }
 }
 
 void ForgetDeferredRefsForList(const void* listKey) noexcept
@@ -2000,6 +2064,24 @@ bool ThreadStagingBlock::Allocate(
     return true;
 }
 
+UINT64 ThreadLocalScratch::TlsRegistryInstanceTracker::InstanceGenFor(
+    const pc_compat::ScarlettResourceAddressRegistry* reg) noexcept
+{
+    if (!reg) {
+        return 0ull;
+    }
+    if (lastReg == reg && !lastLifetime.expired()) {
+        return instanceGen;
+    }
+    lastReg = reg;
+    lastLifetime = reg->weak_from_this();
+    ++instanceGen;
+    if (instanceGen == 0ull) {
+        instanceGen = 1ull;
+    }
+    return instanceGen;
+}
+
 uint32_t ThreadLocalScratch::NextFastResMapGen() noexcept
 {
     ++fastResMapGen;
@@ -2097,6 +2179,13 @@ bool RetainTransferResourceUnique(
 } // namespace uma_refresh_detail
 
 using namespace uma_refresh_detail;
+
+bool UmaBufferBinding::IsCurrent(ID3D12Resource* nativeBuffer) const noexcept
+{
+    if (token == 0ull) return true; // Explicit backing without a title registry.
+    const auto owner = registry.lock();
+    return owner && owner->IsNativeBindingCurrent(nativeBuffer, token);
+}
 
 bool UmaBufferRefreshEnabled() noexcept
 {
@@ -2400,6 +2489,98 @@ void RecordListDeferredGpuUavWrite(
     RecordListDeferredGpuWriteRange(device, listKey, listIdentity, listGeneration, nativeBuffer, begin, end);
 }
 
+void RecordListDeferredLeaseUavWrites(
+    ID3D12Device* device,
+    const void* listKey,
+    UINT64 listIdentity,
+    UINT64 listGeneration,
+    const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* lease,
+    UINT maxSlotCount) noexcept
+{
+    if (!lease || !lease->HasPublishedUavBindings()) {
+        return;
+    }
+    const auto bindings = lease->PublishedUavBindings();
+    if (bindings.empty()) {
+        return;
+    }
+    std::array<DeferredGpuWriteRange, 32u> stackRanges{};
+    size_t stackCount = 0u;
+    std::vector<DeferredGpuWriteRange> heapRanges;
+    const auto appendRange = [&](ID3D12Resource* res, UINT64 begin, UINT64 end) noexcept {
+        if (!res || end <= begin) {
+            return;
+        }
+        if (heapRanges.empty() && stackCount < stackRanges.size()) {
+            stackRanges[stackCount++] = DeferredGpuWriteRange{res, begin, end};
+            return;
+        }
+        try {
+            if (heapRanges.empty()) {
+                heapRanges.reserve(stackCount + 16u);
+                heapRanges.insert(heapRanges.end(), stackRanges.data(), stackRanges.data() + stackCount);
+            }
+            heapRanges.push_back(DeferredGpuWriteRange{res, begin, end});
+        } catch (...) {
+        }
+    };
+    for (const auto& binding : bindings) {
+        if (binding.slot >= maxSlotCount) {
+            break;
+        }
+        if (binding.resource) {
+            if (binding.desc.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
+                const D3D12_RESOURCE_DESC resDesc = binding.resource->GetDesc();
+                const UINT64 nativeWidth =
+                    (resDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) ? resDesc.Width : 0ull;
+                UINT64 begin = 0ull;
+                UINT64 end = 0ull;
+                if (ComputeDeferredBufferUavRange(&binding.desc, nativeWidth, begin, end)) {
+                    appendRange(binding.resource, begin, end);
+                }
+            } else if (binding.desc.ViewDimension == D3D12_UAV_DIMENSION_UNKNOWN &&
+                       binding.resource->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+                appendRange(binding.resource, 0ull, UINT64_MAX);
+            }
+        }
+        if (binding.counter) {
+            appendRange(binding.counter, 0ull, UINT64_MAX);
+        }
+    }
+    const std::span<const DeferredGpuWriteRange> collected = heapRanges.empty()
+        ? std::span<const DeferredGpuWriteRange>(stackRanges.data(), stackCount)
+        : std::span<const DeferredGpuWriteRange>(heapRanges.data(), heapRanges.size());
+    if (collected.empty()) {
+        return;
+    }
+    if (!listKey) {
+        auto& tracker = pc_compat::GpuWrittenResourceTracker::Instance();
+        for (const auto& r : collected) {
+            tracker.MarkWritten(r.resource, r.begin, r.end);
+        }
+        return;
+    }
+    auto bucket = ListDeferredRefRegistry::Instance().GetOrCreateBucket(device, listKey, listIdentity);
+    if (!bucket) {
+        auto& tracker = pc_compat::GpuWrittenResourceTracker::Instance();
+        for (const auto& r : collected) {
+            tracker.MarkWritten(r.resource, r.begin, r.end);
+        }
+        return;
+    }
+    AcquireSRWLockExclusive(&bucket->lock);
+    if (bucket->listIdentity != listIdentity || bucket->listGeneration != listGeneration ||
+        (device && bucket->device && bucket->device != device)) {
+        bucket->ClearRefsLocked(device, listIdentity, listGeneration);
+    } else if (device && !bucket->device) {
+        bucket->device = device;
+    }
+    for (const auto& r : collected) {
+        bucket->AddGpuWriteLocked(r.resource, r.begin, r.end);
+    }
+    ReleaseSRWLockExclusive(&bucket->lock);
+}
+
 void RecordDeferredOrImmediateBufferGpuWrite(
     ID3D12Resource* nativeBuffer,
     UINT64 begin,
@@ -2436,48 +2617,9 @@ bool HasListDeferredGpuWriteOverlap(
         listKey, listIdentity, listGeneration, nativeBuffer, offset, end);
 }
 
-void PublishDeferredGpuWritesForLists(
-    ID3D12Device* desktopDevice,
-    std::span<const UmaSubmittedListKey> submittedLists) noexcept
+void PublishSubmissionGpuWrites(const SubmissionUmaPlan& plan) noexcept
 {
-    if (submittedLists.empty()) {
-        return;
-    }
-    static thread_local std::vector<ListDeferredBucket::DeferredGpuWriteRange> tlWrites;
-    ListDeferredRefRegistry::Instance().CollectGpuWritesForLists(desktopDevice, submittedLists, tlWrites);
-    if (tlWrites.empty()) {
-        return;
-    }
-    if (tlWrites.size() > 1u) {
-        std::sort(tlWrites.begin(), tlWrites.end(), [](const auto& a, const auto& b) noexcept {
-            if (a.resource != b.resource) return a.resource < b.resource;
-            if (a.begin != b.begin) return a.begin < b.begin;
-            return a.end < b.end;
-        });
-        size_t wIdx = 0u;
-        for (size_t i = 0u; i < tlWrites.size(); ) {
-            auto cur = tlWrites[i++];
-            while (i < tlWrites.size() &&
-                   tlWrites[i].resource == cur.resource &&
-                   tlWrites[i].begin <= cur.end) {
-                if (tlWrites[i].end > cur.end) {
-                    cur.end = tlWrites[i].end;
-                }
-                ++i;
-            }
-            tlWrites[wIdx++] = cur;
-        }
-        tlWrites.resize(wIdx);
-    }
-    auto& tracker = pc_compat::GpuWrittenResourceTracker::Instance();
-    for (const auto& w : tlWrites) {
-        if (!w.resource || w.end <= w.begin) {
-            continue;
-        }
-        tracker.MarkWritten(w.resource, w.begin, w.end);
-        NoteSubmittedGpuWriteOnUmaBuffer(w.resource, w.begin, w.end);
-    }
-    tlWrites.clear();
+    PublishMergedGpuWriteRanges(plan.gpuWrites);
 }
 
 void NoteSubmittedGpuWriteOnUmaBuffer(
@@ -2597,7 +2739,11 @@ bool IsUmaBufferKnownSkipForBindless(const ID3D12Resource* nativeBuffer) noexcep
         skipKind = it->second->bindlessSkipKind.load(std::memory_order_acquire);
     }
     ReleaseSRWLockShared(&shard.lock);
-    return skipKind != 0u;
+    if (skipKind != 0u) {
+        return true;
+    }
+    return pc_compat::ScarlettResource::IsResourceOrProxyAliasPoolGpuOwned(
+        const_cast<ID3D12Resource*>(nativeBuffer));
 }
 
 namespace {
@@ -3353,6 +3499,7 @@ UmaBufferRefreshStats SnapshotUmaBufferRefreshStats() noexcept
     s.writeWatchDirty = g_stats.writeWatchDirty.load(std::memory_order_relaxed);
     s.hashSkips = g_stats.hashSkips.load(std::memory_order_relaxed);
     s.memoSkips = g_stats.memoSkips.load(std::memory_order_relaxed);
+    s.listCacheHits = g_stats.listCacheHits.load(std::memory_order_relaxed);
     s.gpuWrittenSkips = g_stats.gpuWrittenSkips.load(std::memory_order_relaxed);
     s.zeroPageSkips = g_stats.zeroPageSkips.load(std::memory_order_relaxed);
     s.gpuOnlySkips = g_stats.gpuOnlySkips.load(std::memory_order_relaxed);
@@ -3393,7 +3540,7 @@ bool FormatUmaBufferRefreshTelemetry(char* outBuf, size_t outBufBytes) noexcept
     const int n = std::snprintf(
         outBuf, outBufBytes,
         "calls=%llu upSync=%llu(%.2fMB) defSync=%llu(%.2fMB) "
-        "skip(ww=%llu wwDirty=%llu gpuOnly=%llu roClean=%llu roFault=%llu hash=%llu memo=%llu gpuWr=%llu zero=%llu) "
+        "skip(ww=%llu wwDirty=%llu gpuOnly=%llu roClean=%llu roFault=%llu hash=%llu memo=%llu lCache=%llu gpuWr=%llu zero=%llu) "
         "opt(lazy=%llu/%llu radixKB=%.1f) "
         "dsMarks=%llu tbl(scans=%llu bufSrvs=%llu) bindless(scans=%llu bufSrvs=%llu) err=%llu "
         "tableOpt(memo=%llu dedup=%llu spans=%llu)",
@@ -3409,6 +3556,7 @@ bool FormatUmaBufferRefreshTelemetry(char* outBuf, size_t outBufBytes) noexcept
         static_cast<unsigned long long>(s.roGuardFaults),
         static_cast<unsigned long long>(s.hashSkips),
         static_cast<unsigned long long>(s.memoSkips),
+        static_cast<unsigned long long>(s.listCacheHits),
         static_cast<unsigned long long>(s.gpuWrittenSkips),
         static_cast<unsigned long long>(s.zeroPageSkips),
         static_cast<unsigned long long>(s.lazyLandedBuffers),
@@ -3584,8 +3732,7 @@ public:
     HRESULT PrepareUpload(
         ID3D12Device* desktopDevice,
         D3D12_COMMAND_LIST_TYPE queueType,
-        UmaBufferPrologueUpload& outUpload,
-        UINT captureScene) noexcept
+        UmaBufferPrologueUpload& outUpload) noexcept
     {
         FinishUpload(outUpload, false);
         outUpload = {};
@@ -3637,7 +3784,6 @@ public:
         if (prepared.empty()) {
             return S_FALSE;
         }
-        const UINT stagingTargets = terrain_pack_source_capture::StagingTargetMask(captureScene);
 
         const bool traceCopies = sync_diag::ActiveRing() != nullptr;
         bool reusedRecorder = false;
@@ -3737,13 +3883,6 @@ public:
                     }
                     outUpload.list->CopyBufferRegion(
                         c.dst.Get(), dstOffset, c.src.Get(), srcOffset, slice.bytes);
-                    if (stagingTargets) {
-                        const UINT64 title = c.record && slice.dstOffset <= UINT64_MAX - c.record->titleBaseAddr
-                            ? c.record->titleBaseAddr + slice.dstOffset : 0ull;
-                        terrain_pack_source_capture::CaptureStaging(outUpload.stagingCapture, stagingTargets, captureScene,
-                            recordedCopies, *c.dst.Get(), dstOffset, *c.src.Get(), srcOffset, title,
-                            c.binding.token, slice.bytes, c.record ? static_cast<UINT>(c.record->domain) : 0u);
-                    }
                     if (trackOwnership) {
                         outUpload.writableBufferOwnership.push_back(
                             {c.dst.Get(), {dstOffset, dstOffset + slice.bytes}, WritableBufferOwner::CpuUpload});
@@ -4132,10 +4271,9 @@ bool HasPendingUmaBufferPrologueUploads() noexcept
 HRESULT PrepareUmaBufferPrologueUpload(
     ID3D12Device* desktopDevice,
     D3D12_COMMAND_LIST_TYPE queueType,
-    UmaBufferPrologueUpload& outUpload,
-    UINT captureScene) noexcept
+    UmaBufferPrologueUpload& outUpload) noexcept
 {
-    return PendingUmaBufferUploadHub::Instance().PrepareUpload(desktopDevice, queueType, outUpload, captureScene);
+    return PendingUmaBufferUploadHub::Instance().PrepareUpload(desktopDevice, queueType, outUpload);
 }
 
 std::unique_lock<std::mutex> LockUmaBufferPrologueSubmission()

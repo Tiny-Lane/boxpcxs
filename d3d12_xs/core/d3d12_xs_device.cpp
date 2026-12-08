@@ -467,21 +467,21 @@ D3D12_RESOURCE_ALLOCATION_INFO ComputeSingleScarlettAllocationInfo(
         };
         if (flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) {
             D3D12_FEATURE_DATA_FORMAT_SUPPORT dsSupport{};
-            const DXGI_FORMAT dsFormat = ResolveMockQueryFormat(desktopDesc.Format, true, false);
+            const DXGI_FORMAT dsFormat = ResolveFeatureQueryFormat(desktopDesc.Format, true, false);
             if (!querySupport(dsFormat, dsSupport) || !(dsSupport.Support1 & D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL)) {
                 flags &= ~static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
             }
         }
         if (flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) {
             D3D12_FEATURE_DATA_FORMAT_SUPPORT rtSupport{};
-            const DXGI_FORMAT rtFormat = ResolveMockQueryFormat(desktopDesc.Format, false, false);
+            const DXGI_FORMAT rtFormat = ResolveFeatureQueryFormat(desktopDesc.Format, false, false);
             if (!querySupport(rtFormat, rtSupport) || !(rtSupport.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET)) {
                 flags &= ~static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
             }
         }
         if (flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
             D3D12_FEATURE_DATA_FORMAT_SUPPORT uavSupport{};
-            const DXGI_FORMAT uavFormat = ResolveMockQueryFormat(desktopDesc.Format, false, true);
+            const DXGI_FORMAT uavFormat = ResolveFeatureQueryFormat(desktopDesc.Format, false, true);
             if (!querySupport(uavFormat, uavSupport) ||
                 !(uavSupport.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) ||
                 !(uavSupport.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE)) {
@@ -766,7 +766,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateDescriptorHeap(
     nativeDesc.Type = device_detail::TranslateScarlettDescriptorHeapType(desc->Type);
     D3D12_DESCRIPTOR_HEAP_DESC bridgeDesc = *desc;
     bridgeDesc.Type = nativeDesc.Type;
-    SIZE_T mockCpuStart = 0;
+    SIZE_T placedTitleCpuStart = 0;
     const UINT cachedIncrement = GetDescriptorIncrementX(self, nativeDesc.Type);
     if ((nativeDesc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) &&
         (nativeDesc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
@@ -821,7 +821,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateDescriptorHeap(
                 cursor = nextCursor;
             }
             if (allCommittedRw) {
-                mockCpuStart = range[0];
+                placedTitleCpuStart = range[0];
             }
         }
     }
@@ -859,8 +859,8 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateDescriptorHeap(
                 }
             }
         };
-        if (mockCpuStart) {
-            options.xboxCpu = options.xboxGpu = {mockCpuStart, cachedIncrement};
+        if (placedTitleCpuStart) {
+            options.xboxCpu = options.xboxGpu = {placedTitleCpuStart, cachedIncrement};
             options.mirrorXboxCpu = true;
             applyVisiblePrefixOptions();
         } else if (fast &&
@@ -958,7 +958,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateDescriptorHeap(
         return hr;
     }
     auto* view = new (std::nothrow) ScarlettDescriptorHeap{
-        GetScarlettDescriptorHeapVTable(), std::move(native), mockCpuStart};
+        GetScarlettDescriptorHeapVTable(), std::move(native), placedTitleCpuStart};
     if (!view) {
         return E_OUTOFMEMORY;
     }
@@ -1017,23 +1017,23 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandListX(
                              desktopType == D3D12_COMMAND_LIST_TYPE_COMPUTE;
     const bool standardView = desc->flags == 0u &&
         (startupType || desktopType == D3D12_COMMAND_LIST_TYPE_COPY || desktopType == D3D12_COMMAND_LIST_TYPE_BUNDLE);
-    const bool mockPoolFlags =
+    const bool xboxPoolCmdListFlags =
         IsEqualIID(iid, __uuidof(ID3D12GraphicsCommandList)) && desc->flags == 6;
     const bool standardBinding = standardView && startupType;
-    const bool poolView = mockPoolFlags || standardBinding;
+    const bool poolView = xboxPoolCmdListFlags || standardBinding;
     const bool graphicsBinding = self->pipelineRegistry && poolView && desktopType == D3D12_COMMAND_LIST_TYPE_DIRECT;
     const bool computeBinding = self->computeRegistry && poolView &&
         (desktopType == D3D12_COMMAND_LIST_TYPE_COMPUTE || graphicsBinding);
     const bool needsScarlettView = standardView || privateIid || poolView;
     const bool deferInitialStateBinding = (graphicsBinding || computeBinding) && initialState != nullptr;
-    const bool startupFlags = startupType && ((privateIid && desc->flags == 2) || mockPoolFlags);
+    const bool startupFlags = startupType && ((privateIid && desc->flags == 2) || xboxPoolCmdListFlags);
     if (desc->resourceBarrierBatchSize != 0 || (desc->flags != 0 && !startupFlags)) {
         return E_NOTIMPL;
     }
     if (standardView && !IsScarlettStandardCommandListIid(iid)) {
         return E_NOINTERFACE;
     }
-    if (mockPoolFlags && graphicsBinding && initialState) {
+    if (xboxPoolCmdListFlags && graphicsBinding && initialState) {
         return DXGI_ERROR_UNSUPPORTED;
     }
     pc_compat::ScarlettCommandAllocator::CloseDeferredOpenLists(allocator);
@@ -1547,7 +1547,7 @@ inline HRESULT FinalizeCreatedDesktopResource(
         MarkScarlettClearResource(nativeRes.Get());
     }
     const D3D12_RESOURCE_DESC& requestedDesc = pRequestedDesc ? *pRequestedDesc : nativeDesc;
-    const UINT64 backingBytes = ScarlettDevice::ComputeMockBackingBytes(
+    const UINT64 backingBytes = ScarlettDevice::ComputeResourceBackingBytes(
         *self->desktop.Get(), requestedDesc, nativeDesc);
     D3D12_HEAP_PROPERTIES nativeHeap{};
     bool isDefaultHeap = true;

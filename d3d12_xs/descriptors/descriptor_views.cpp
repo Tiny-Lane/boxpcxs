@@ -1398,112 +1398,6 @@ catch (const std::bad_alloc&) {
     return 0u;
 }
 
-UINT ScarlettDescriptorBridge::RefreshResourceMinLodClamp(
-    ID3D12Resource* resource,
-    UINT prevMappedBaseMip,
-    UINT newMappedBaseMip) const noexcept
-{
-    if (!device_ || !resource || prevMappedBaseMip == newMappedBaseMip) {
-        return 0u;
-    }
-    // Evict cached overflow descriptors referencing this reserved texture so subsequent
-    // overflow binds recreate SRVs with the updated ResourceMinLODClamp.
-    static_cast<void>(PurgeOverflowResource(resource, nullptr));
-    if (nativeViewResIndexTotal_.load(std::memory_order_acquire) == 0ull) {
-        return 0u;
-    }
-    std::vector<NativeViewResIndexEntry> entries;
-    BridgeSharedLockGuard bridgeLock(*this);
-    {
-        auto& shard = NativeViewResIndexShardFor(resource);
-        std::shared_lock idxLock(shard.lock);
-        const auto& index = NativeViewResources(shard, resource);
-        const auto idxIt = index.find(resource);
-        if (idxIt == index.end()) {
-            return 0u;
-        }
-        try {
-            const NativeViewSlotSet& slotSet = idxIt->second;
-            if (slotSet.large) {
-                entries.reserve(slotSet.large->size());
-                for (const auto& item : *slotSet.large) {
-                    entries.push_back(item);
-                }
-            } else {
-                entries.assign(
-                    slotSet.inlineItems.begin(),
-                    slotSet.inlineItems.begin() + static_cast<std::ptrdiff_t>(slotSet.smallCount));
-            }
-        } catch (...) {
-            return 0u;
-        }
-    }
-    if (entries.empty()) {
-        return 0u;
-    }
-    const float prevFloor = static_cast<float>(prevMappedBaseMip);
-    const float newFloor = static_cast<float>(newMappedBaseMip);
-    const auto updateMinLod = [prevFloor, newFloor](D3D12_SHADER_RESOURCE_VIEW_DESC& desc) noexcept -> bool {
-        auto apply = [prevFloor, newFloor](float& lod) noexcept -> bool {
-            const float target = (lod <= prevFloor + 0.001f)
-                ? newFloor
-                : (std::max)(lod, newFloor);
-            if (target == lod) {
-                return false;
-            }
-            lod = target;
-            return true;
-        };
-        switch (desc.ViewDimension) {
-        case D3D12_SRV_DIMENSION_TEXTURE1D:        return apply(desc.Texture1D.ResourceMinLODClamp);
-        case D3D12_SRV_DIMENSION_TEXTURE1DARRAY:   return apply(desc.Texture1DArray.ResourceMinLODClamp);
-        case D3D12_SRV_DIMENSION_TEXTURE2D:        return apply(desc.Texture2D.ResourceMinLODClamp);
-        case D3D12_SRV_DIMENSION_TEXTURE2DARRAY:   return apply(desc.Texture2DArray.ResourceMinLODClamp);
-        case D3D12_SRV_DIMENSION_TEXTURE3D:        return apply(desc.Texture3D.ResourceMinLODClamp);
-        case D3D12_SRV_DIMENSION_TEXTURECUBE:      return apply(desc.TextureCube.ResourceMinLODClamp);
-        case D3D12_SRV_DIMENSION_TEXTURECUBEARRAY: return apply(desc.TextureCubeArray.ResourceMinLODClamp);
-        default:                                   return false;
-        }
-    };
-
-    UINT updatedCount = 0u;
-    for (const auto& ref : entries) {
-        Heap* const heapPtr = ref.heap;
-        const UINT slot = ref.slot;
-        if (!heapPtr || !heapPtr->viewStripes_ || slot >= heapPtr->LogicalCount()) {
-            continue;
-        }
-        Heap& heap = *heapPtr;
-        std::shared_ptr<const NativeView> displaced;
-        {
-            auto& stripe = heap.ViewStripe(slot);
-            std::lock_guard viewLock(stripe.mutex);
-            const auto viewIt = stripe.views.find(slot);
-            if (viewIt == stripe.views.end() || !viewIt->second) {
-                continue;
-            }
-            const NativeView& cur = *viewIt->second;
-            if (cur.unordered || cur.resource.Get() != resource) {
-                continue;
-            }
-            D3D12_SHADER_RESOURCE_VIEW_DESC updatedSrv = cur.srv;
-            if (!updateMinLod(updatedSrv)) {
-                continue;
-            }
-            WriteDeferredSrvToSlotLocked(heap, slot, resource, updatedSrv);
-            try {
-                auto nextView = std::make_shared<NativeView>(cur);
-                nextView->srv = updatedSrv;
-                displaced = CommitNativeViewSlotLocked(heap, slot, viewIt, std::move(nextView));
-                ++updatedCount;
-            } catch (const std::bad_alloc&) {
-            }
-        }
-        displaced.reset();
-    }
-    return updatedCount;
-}
-
 bool ScarlettDescriptorBridge::PurgeNativeViewResource(
     ID3D12Resource* resource,
     bool allowComDeref,
@@ -1519,21 +1413,7 @@ bool ScarlettDescriptorBridge::PurgeNativeViewResource(
     if (nativeViewResIndexTotal_.load(std::memory_order_acquire) == 0ull) {
         return purgedAny;
     }
-    const bool isColdStaticEvict =
-        !enqueueRebind && pc_compat::srv_backing::IsColdStaticSlabEvictionInProgress();
-    const UINT64 slabBytes = pc_compat::srv_backing::GetUmaBufferSlabBytes();
-    // Adaptive whole-slab sparsity ceiling: 75% (3 MiB) of slab when no dynamic slabs are
-    // detached (preserving R24 hero character torso/hair/mesh compaction while still
-    // reclaiming >= 25% per rotation), tightening to 50% (2 MiB) under spill pressure.
-    UINT64 maxColdStaticCompactBytes = 0ull;
-    if (isColdStaticEvict) {
-        const auto slabStats = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
-        maxColdStaticCompactBytes = (slabStats.detachedSlabs == 0ull)
-            ? ((slabBytes * 3ull) >> 2u)
-            : (slabBytes >> 1u);
-    }
-    constexpr UINT64 kAlwaysCompactSmallDirectBufBytes = 64ull * 1024ull;
-    constexpr UINT64 kMaxSmallDirectCompactBytes = 1024ull * 1024ull;
+    constexpr UINT64 kMaxBackgroundReviveBufBytes = 4ull * 1024ull * 1024ull;
     const auto isTitleVaUnmapped = [](UINT64 titleVa) noexcept -> bool {
         if (titleVa < 0x10000ull) {
             return false;
@@ -1565,7 +1445,6 @@ bool ScarlettDescriptorBridge::PurgeNativeViewResource(
         return static_cast<UINT64>(b.NumElements) *
             static_cast<UINT64>(elemBytes != 0u ? elemBytes : 4u);
     };
-    static thread_local bool tlInColdCompactRebind = false;
     std::array<const ID3D12Resource*, 2u> targets{};
     size_t targetCount = 0u;
     targets[targetCount++] = resource;
@@ -1578,66 +1457,6 @@ bool ScarlettDescriptorBridge::PurgeNativeViewResource(
             if (projectionToken) RemoveNativeViewProjectionLocked(projectionToken, heap, slot);
             else RemoveNativeViewIndexEntryLocked(key, heap, slot);
         };
-        // Pre-scan whole slab sparsity BEFORE compacting any slot so dense slabs
-        // exceeding maxColdStaticCompactBytes never trigger partial-prefix churn.
-        bool allowSlabCompaction = false;
-        if (isColdStaticEvict && !tlInColdCompactRebind && !projectionToken &&
-            maxColdStaticCompactBytes > 0ull) {
-            std::vector<NativeViewResIndexEntry> preScanSlots;
-            {
-                BridgeSharedLockGuard preLock(*this);
-                {
-                    auto& shard = NativeViewResIndexShardFor(key);
-                    std::shared_lock idxLock(shard.lock);
-                    const auto& map = NativeViewResources(shard, key);
-                    if (const auto it = map.find(key); it != map.end()) {
-                        try { it->second.CopyAll(preScanSlots); } catch (...) { preScanSlots.clear(); }
-                    }
-                }
-                UINT64 totalMappedLiveDirectBytes = 0ull;
-                bool exceededBudget = false;
-                for (const auto& entry : preScanSlots) {
-                    Heap* const hp = entry.heap;
-                    const UINT sl = entry.slot;
-                    if (!hp || !hp->viewStripes_ || !hp->mirrorXboxCpu_ ||
-                        sl >= hp->DirectVisibleCount()) {
-                        continue;
-                    }
-                    auto& st = hp->ViewStripe(sl);
-                    std::lock_guard vl(st.mutex);
-                    const auto vit = st.views.find(sl);
-                    if (vit == st.views.end() || !vit->second) continue;
-                    const NativeView& v = *vit->second;
-                    if (v.unordered || v.srv.ViewDimension != D3D12_SRV_DIMENSION_BUFFER) continue;
-                    if (v.resource.Get() != key && v.counter.Get() != key &&
-                        v.viewAddressSource.Get() != key) {
-                        continue;
-                    }
-                    if (isTitleVaUnmapped(v.umaBackingTitleVa)) {
-                        continue;
-                    }
-                    const UINT64 vBytes = computeDirectBufViewBytes(v);
-                    if (vBytes == 0ull) continue;
-                    if (vBytes > maxColdStaticCompactBytes ||
-                        totalMappedLiveDirectBytes > (maxColdStaticCompactBytes - vBytes)) {
-                        exceededBudget = true;
-                        break;
-                    }
-                    totalMappedLiveDirectBytes += vBytes;
-                }
-                allowSlabCompaction = !exceededBudget && totalMappedLiveDirectBytes > 0ull;
-            }
-        }
-        struct CompactNowEntry {
-            Heap* heap = nullptr;
-            UINT slot = 0u;
-            bool isSmallDirectBuf = false;
-            UINT64 umaBackingTitleVa = 0ull;
-        };
-        UINT64 compactedDirectBytes = 0ull;
-        UINT64 smallCompactedDirectBytes = 0ull;
-        std::vector<CompactNowEntry> compactNowSlots;
-        std::vector<std::shared_ptr<const NativeView>> keptForCompact;
         for (;;) {
             std::array<NativeViewResIndexEntry, 64u> batch{};
             size_t batchCount = 0u;
@@ -1702,65 +1521,6 @@ bool ScarlettDescriptorBridge::PurgeNativeViewResource(
                         : 0ull;
                     const bool slotTitleVaUnmapped =
                         isDirectBufView && isTitleVaUnmapped(removed->umaBackingTitleVa);
-                    // Whole-slab sparse copying-compaction for cold static slabs within
-                    // maxColdStaticCompactBytes, PLUS unconditional atomic compaction of
-                    // small (<= 64 KiB, up to 1 MiB/slab) live mapped direct-bindless buffer
-                    // SRVs on BOTH dense cold static slabs and detached dynamic UMA slabs so
-                    // shader metadata buffers (e.g. Hi-Z dimensions at RawViewsBase=500000)
-                    // are never overwritten with a NULL descriptor or locked behind
-                    // ComputeEvictedTokenSig + EvictedDirectOriginSlotHint.
-                    const bool eligibleDirectBufCompact =
-                        !enqueueRebind && !tlInColdCompactRebind && !projectionToken &&
-                        slabBytes != 0ull && isDirectBufView && !removed->unordered &&
-                        !slotTitleVaUnmapped && heap.mirrorXboxCpu_ &&
-                        directBufViewBytes > 0ull &&
-                        (isColdStaticEvict || removed->umaBackingTitleVa >= 0x10000ull);
-                    const bool isSmallDirectBuf =
-                        eligibleDirectBufCompact &&
-                        directBufViewBytes <= kAlwaysCompactSmallDirectBufBytes;
-                    bool compactColdStaticBuf = false;
-                    bool countedAsSmallCompact = false;
-                    if (allowSlabCompaction && eligibleDirectBufCompact &&
-                        directBufViewBytes <= maxColdStaticCompactBytes &&
-                        compactedDirectBytes <= (maxColdStaticCompactBytes - directBufViewBytes)) {
-                        compactColdStaticBuf = true;
-                    } else if (isSmallDirectBuf &&
-                               smallCompactedDirectBytes <=
-                                   (kMaxSmallDirectCompactBytes - directBufViewBytes)) {
-                        compactColdStaticBuf = true;
-                        countedAsSmallCompact = true;
-                    }
-                    bool deferredAtomicSwap = false;
-                    if (compactColdStaticBuf) {
-                        try {
-                            compactNowSlots.push_back(CompactNowEntry{
-                                heapPtr, slot, isSmallDirectBuf, removed->umaBackingTitleVa});
-                            keptForCompact.push_back(removed);
-                            if (countedAsSmallCompact) {
-                                smallCompactedDirectBytes += directBufViewBytes;
-                            } else {
-                                compactedDirectBytes += directBufViewBytes;
-                            }
-                            deferredAtomicSwap = true;
-                        } catch (...) {
-                            if (compactNowSlots.size() > keptForCompact.size()) {
-                                compactNowSlots.pop_back();
-                            }
-                            compactColdStaticBuf = false;
-                        }
-                    }
-                    if (deferredAtomicSwap) {
-                        // Keep the old valid descriptor live in cpuRanges_[2] (backed by
-                        // keptForCompact + caller ComPtr) until immediate atomic overwrite
-                        // right after this loop; clear token sig so SyncDirectMirroredSlot
-                        // unconditionally replaces it with the new slab's SRV.
-                        heap.ClearSlotViewMetadata(slot);
-                        heap.StoreLastSyncedTokenSig(slot, 0ull);
-                        heap.InvalidateWriteMemo(slot);
-                        purgedAny = true;
-                        madeProgress = true;
-                        continue;
-                    }
                     if (isDirectTexSrv) {
                         // Install the 1x1 neutral gray placeholder instead of black NULL
                         // while the evicted texture awaits revival or rebind.
@@ -1783,10 +1543,6 @@ bool ScarlettDescriptorBridge::PurgeNativeViewResource(
                         std::memory_order_release);
                     const bool rebindDirectBuf = enqueueRebind && isDirectBufView && !slotTitleVaUnmapped;
                     if (!enqueueRebind && (isDirectTexSrv || isDirectBufView)) {
-                        // Mark only the token whose descriptor was cold-evicted (LRU texture,
-                        // >4 MiB upload buffer, dense static overflow, unmapped zombie, or
-                        // detached dynamic slab). ComputeEvictedTokenSig prevents rolling scan
-                        // from ping-ponging cold/unmapped slots.
                         uint64_t evictedSig = 0ull;
                         CpuMirrorToken token{};
                         if (auto* sigs = heap.lastSyncedTokenSigPtr_.load(std::memory_order_acquire);
@@ -1801,10 +1557,9 @@ bool ScarlettDescriptorBridge::PurgeNativeViewResource(
                         heap.StoreLastSyncedTokenSig(slot, evictedSig);
                         if (isDirectBufView && !slotTitleVaUnmapped && evictedSig != 0ull &&
                             heap.mirrorXboxCpu_ && slot < heap.DirectVisibleCount()) {
-                            // Cold-rotated static overflow and >slabBytes (>4 MiB) umaBuffers_
-                            // LRU evictions mark only the demand-revival origin bit (never
-                            // background revival, preventing rebind <-> bufUp ping-pong).
-                            if (isColdStaticEvict || (slabBytes != 0ull && directBufViewBytes > slabBytes)) {
+                            // Large (>4 MiB) buffer LRU evictions mark only the demand-revival
+                            // origin bit (never background revival, preventing rebind ping-pong).
+                            if (directBufViewBytes > kMaxBackgroundReviveBufBytes) {
                                 SetEvictedDirectOriginSlotHint(slot);
                             } else {
                                 SetEvictedDirectBufSlotHint(slot);
@@ -1845,89 +1600,6 @@ bool ScarlettDescriptorBridge::PurgeNativeViewResource(
                 break;
             }
         }
-        if (!compactNowSlots.empty()) {
-            struct ScopedCompactRebindGuard {
-                bool prev = false;
-                ScopedCompactRebindGuard() noexcept : prev(tlInColdCompactRebind) { tlInColdCompactRebind = true; }
-                ~ScopedCompactRebindGuard() noexcept { tlInColdCompactRebind = prev; }
-            } rebindGuard;
-            BridgeSharedLockGuard rebindLock(*this);
-            const auto& viewHeaps = heapsByType_[static_cast<size_t>(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)];
-            for (const auto& entry : compactNowSlots) {
-                Heap* const heapPtr = entry.heap;
-                const UINT slot = entry.slot;
-                if (!heapPtr ||
-                    std::find(viewHeaps.begin(), viewHeaps.end(), heapPtr) == viewHeaps.end() ||
-                    slot >= heapPtr->DirectVisibleCount()) {
-                    continue;
-                }
-                Heap& heap = *heapPtr;
-                CpuMirrorToken tok{};
-                const bool readOk = ReadCpuMirrorSlotToken(heap, slot, tok);
-                bool replacedOk = false;
-                if (readOk && tok.magic == kCpuMirrorTokenMagic) {
-                    const uint64_t sig = ComputeCpuMirrorTokenSig(tok);
-                    replacedOk = SyncDirectMirroredSlot(
-                        heap, slot, tok, /*allowForceCbvRestage=*/false, sig, 0ull,
-                        /*rematerializeIfUninit=*/true, /*allowDeferredTexCreate=*/false);
-                }
-                if (!replacedOk) {
-                    // Never leave oldSlab dangling in live cpuRanges_[2] when re-materialization
-                    // fails or the token changed/cleared. Check that no concurrent writer already
-                    // installed a new NativeView before clearing.
-                    auto& stripe = heap.ViewStripe(slot);
-                    std::lock_guard vl(stripe.mutex);
-                    if (stripe.views.find(slot) == stripe.views.end()) {
-                        const uint8_t curState =
-                            heap.initialized_[slot].load(std::memory_order_acquire);
-                        if (curState == Heap::kSlotStatePendingRaw) {
-                            // A concurrent pending-raw write staged a new descriptor without
-                            // overwriting cpuRanges_[2] yet: scrub oldSlab to NULL while
-                            // preserving kSlotStatePendingRaw so pending drain still commits it.
-                            if (heap.nullDescriptor_.ptr) {
-                                if (slot < heap.DirectVisibleCount()) {
-                                    device_->CopyDescriptorsSimple(
-                                        1u, {static_cast<SIZE_T>(heap.cpuRanges_[2].At(slot))},
-                                        heap.nullDescriptor_, heap.type_);
-                                    if (heap.HasRawTwinSlot(slot)) {
-                                        CopyNullRawTwinToHandle(heap, heap.RawTwinVisibleCpuAt(slot));
-                                    }
-                                }
-                                device_->CopyDescriptorsSimple(
-                                    1u, heap.CpuAt(slot), heap.nullDescriptor_, heap.type_);
-                                if (heap.HasRawTwinStaging()) {
-                                    CopyNullRawTwinToHandle(heap, heap.RawTwinStagingCpuAt(slot));
-                                }
-                            }
-                            heap.SetEncodedStride(slot, 0u);
-                            heap.InvalidateWriteMemo(slot);
-                        } else if (curState == Heap::kSlotStateNative ||
-                                   curState == Heap::kSlotStateLazyPlaceholder) {
-                            ClearNativeViewSlot(heap, slot);
-                            heap.SetEncodedStride(slot, 0u);
-                            heap.initialized_[slot].store(
-                                Heap::kSlotStateUninitialized, std::memory_order_release);
-                            if (readOk && tok.magic == kCpuMirrorTokenMagic) {
-                                if (entry.isSmallDirectBuf &&
-                                    !isTitleVaUnmapped(entry.umaBackingTitleVa)) {
-                                    // Transient rebind failure (e.g. concurrent syncEpochChanged)
-                                    // on a live mapped small direct-bindless buffer SRV: leave sig
-                                    // cleared and enqueue immediate vaRebindDirty retry instead of
-                                    // permanently stamping ComputeEvictedTokenSig.
-                                    heap.StoreLastSyncedTokenSig(slot, 0ull);
-                                    heap.EnqueueVaRebindDirtySlot(slot);
-                                } else {
-                                    const uint64_t sig = ComputeCpuMirrorTokenSig(tok);
-                                    heap.StoreLastSyncedTokenSig(slot, ComputeEvictedTokenSig(sig));
-                                    SetEvictedDirectOriginSlotHint(slot);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        keptForCompact.clear();
     }
     return purgedAny;
 }

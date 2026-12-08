@@ -16,6 +16,7 @@
 #include "../../memory/scarlett_write_watch_journal.h"
 #include "../../scarlett_gpu_written_tracker.h"
 #include "../../scarlett_native_transfers.h"
+#include "../../scarlett_resource_proxy.h"
 
 #include <algorithm>
 #include <array>
@@ -4256,6 +4257,7 @@ struct SelectiveUavProfCounters {
     std::atomic<UINT64> aliasCopyGroups{0ull};
     std::atomic<UINT64> aliasPlanRetries{0ull};
     std::atomic<UINT64> aliasPlanSnapshots{0ull};
+    std::atomic<UINT64> aliasFastSkip{0ull};
     std::atomic<UINT64> aliasQueryMcTicks{0ull};
     std::atomic<UINT64> aliasQueryMcCalls{0ull};
     std::atomic<UINT64> aliasQueryScTicks{0ull};
@@ -5540,6 +5542,7 @@ struct SelectiveUavListSeenCache {
     struct Entry {
         const ScarlettCommandList* list = nullptr;
         const ID3D12Resource* native = nullptr;
+        UINT64 listIdentity = 0ull;
         UINT64 recordingGen = 0ull;
         UINT64 prefixCount = 0ull;
         UINT64 bufMutEpoch = 0ull;
@@ -5564,10 +5567,11 @@ struct SelectiveUavListSeenCache {
         UINT64 recordingGen, UINT64 prefixCount,
         UINT64 bufMutEpoch, UINT64 sideDestroyEpoch, UINT64 curXmemMapGen) const noexcept
     {
+        const UINT64 listId = list ? list->bindingIdentity : 0ull;
         const auto& ways = sets[SetIndex(list, native)];
         for (size_t w = 0u; w < kWays; ++w) {
             const Entry& e = ways[w];
-            if (e.list == list && e.native == native &&
+            if (e.list == list && e.native == native && e.listIdentity == listId &&
                 e.recordingGen == recordingGen && e.prefixCount == prefixCount &&
                 e.sideDestroyEpoch == sideDestroyEpoch &&
                 (!e.checkBufMutEpoch || e.bufMutEpoch == bufMutEpoch) &&
@@ -5584,10 +5588,12 @@ struct SelectiveUavListSeenCache {
         UINT64 bufMutEpoch, UINT64 sideDestroyEpoch, UINT64 curXmemMapGen,
         bool checkBufMutEpoch = false, bool checkXmemMapGen = false) noexcept
     {
+        const UINT64 listId = list ? list->bindingIdentity : 0ull;
         const size_t setIdx = SetIndex(list, native);
         auto& ways = sets[setIdx];
         for (size_t w = 0u; w < kWays; ++w) {
             if (ways[w].list == list && ways[w].native == native &&
+                ways[w].listIdentity == listId &&
                 ways[w].recordingGen == recordingGen && ways[w].prefixCount == prefixCount &&
                 ways[w].sideDestroyEpoch == sideDestroyEpoch) {
                 ways[w].bufMutEpoch = bufMutEpoch;
@@ -5599,7 +5605,7 @@ struct SelectiveUavListSeenCache {
         }
         const size_t victim = static_cast<size_t>(nextWay[setIdx]++ & 1u);
         ways[victim] = Entry{
-            list, native, recordingGen, prefixCount, bufMutEpoch, sideDestroyEpoch,
+            list, native, listId, recordingGen, prefixCount, bufMutEpoch, sideDestroyEpoch,
             curXmemMapGen, checkBufMutEpoch, checkXmemMapGen};
     }
 };
@@ -5625,6 +5631,7 @@ struct BoundedReadbackListSeenCache {
         bool checkBufMutEpoch = false;
         bool checkXmemMapGen = false;
         bool checkRbCount = false;
+        UINT64 listIdentity = 0ull;
     };
     std::array<std::array<Entry, kWays>, kSets> sets{};
     std::array<uint8_t, kSets> nextWay{};
@@ -5647,10 +5654,11 @@ struct BoundedReadbackListSeenCache {
         UINT64 bufMutEpoch, UINT64 sideDestroyEpoch, UINT64 curXmemMapGen,
         size_t curRbCount) const noexcept
     {
+        const UINT64 listId = list ? list->bindingIdentity : 0ull;
         const auto& ways = sets[SetIndex(list, native, begin, end)];
         for (size_t w = 0u; w < kWays; ++w) {
             const Entry& e = ways[w];
-            if (e.list == list && e.native == native &&
+            if (e.list == list && e.native == native && e.listIdentity == listId &&
                 e.begin == begin && e.end == end &&
                 e.recordingGen == recordingGen && e.prefixCount == prefixCount &&
                 e.sideDestroyEpoch == sideDestroyEpoch &&
@@ -5666,20 +5674,23 @@ struct BoundedReadbackListSeenCache {
 
     void Insert(const Entry& entry) noexcept
     {
-        const size_t setIdx = SetIndex(entry.list, entry.native, entry.begin, entry.end);
+        Entry stored = entry;
+        stored.listIdentity = stored.list ? stored.list->bindingIdentity : 0ull;
+        const size_t setIdx = SetIndex(stored.list, stored.native, stored.begin, stored.end);
         auto& ways = sets[setIdx];
         for (size_t w = 0u; w < kWays; ++w) {
             auto& cur = ways[w];
-            if (cur.list == entry.list && cur.native == entry.native &&
-                cur.begin == entry.begin && cur.end == entry.end &&
-                cur.recordingGen == entry.recordingGen && cur.prefixCount == entry.prefixCount &&
-                cur.sideDestroyEpoch == entry.sideDestroyEpoch) {
-                cur = entry;
+            if (cur.list == stored.list && cur.native == stored.native &&
+                cur.listIdentity == stored.listIdentity &&
+                cur.begin == stored.begin && cur.end == stored.end &&
+                cur.recordingGen == stored.recordingGen && cur.prefixCount == stored.prefixCount &&
+                cur.sideDestroyEpoch == stored.sideDestroyEpoch) {
+                cur = stored;
                 return;
             }
         }
         const size_t victim = static_cast<size_t>(nextWay[setIdx]++ & 1u);
-        ways[victim] = entry;
+        ways[victim] = stored;
     }
 };
 
@@ -5945,6 +5956,7 @@ struct CrossAliasListSkipCache {
     struct Entry {
         const ScarlettCommandList* list = nullptr;
         const ID3D12Resource* native = nullptr;
+        UINT64 listIdentity = 0ull;
         UINT64 windowBegin = 0ull;
         UINT64 windowEnd = UINT64_MAX;
         UINT64 recordingGen = 0ull;
@@ -5974,10 +5986,11 @@ struct CrossAliasListSkipCache {
         UINT64 bufMutEpoch, UINT64 sideDestroyEpoch, UINT64 xmemMapGen,
         bool* outUsedSectionEpoch = nullptr) const noexcept
     {
+        const UINT64 listId = list ? list->bindingIdentity : 0ull;
         const auto& ways = sets[SetIndex(list, native)];
         for (size_t w = 0u; w < kWays; ++w) {
             const Entry& e = ways[w];
-            if (e.list == list && e.native == native &&
+            if (e.list == list && e.native == native && e.listIdentity == listId &&
                 e.windowBegin <= winBegin && e.windowEnd >= winEnd &&
                 e.recordingGen == recordingGen && e.prefixCount == prefixCount &&
                 e.sideDestroyEpoch == sideDestroyEpoch) {
@@ -6012,10 +6025,12 @@ struct CrossAliasListSkipCache {
         if (checkEpochs && !hasSec && xmemMapGen == 0ull) {
             return;
         }
+        const UINT64 listId = list ? list->bindingIdentity : 0ull;
         const size_t setIdx = SetIndex(list, native);
         auto& ways = sets[setIdx];
         for (size_t w = 0u; w < kWays; ++w) {
             if (ways[w].list == list && ways[w].native == native &&
+                ways[w].listIdentity == listId &&
                 ways[w].recordingGen == recordingGen && ways[w].prefixCount == prefixCount &&
                 ways[w].sideDestroyEpoch == sideDestroyEpoch &&
                 ((ways[w].windowBegin == winBegin && ways[w].windowEnd == winEnd) ||
@@ -6032,7 +6047,7 @@ struct CrossAliasListSkipCache {
         }
         const size_t victim = static_cast<size_t>(nextWay[setIdx]++ & 1u);
         ways[victim] = Entry{
-            list, native, winBegin, winEnd, recordingGen, prefixCount, bufMutEpoch, sideDestroyEpoch,
+            list, native, listId, winBegin, winEnd, recordingGen, prefixCount, bufMutEpoch, sideDestroyEpoch,
             xmemMapGen, hasSec ? *sectionEpochs : CmdXMemSectionEpochSet{}, hasSec, checkEpochs};
     }
 };
@@ -6355,6 +6370,10 @@ try
         }
         if (tlSeenCache.Contains(
                 list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch, curXmemMapGen)) {
+            continue;
+        }
+        if (pc_compat::ScarlettResource::IsResourceOrProxyAliasPoolGpuOwned(rawNative)) {
+            g_selectiveUavProf.gpuOptSkip.fetch_add(1ull, std::memory_order_relaxed);
             continue;
         }
         if (side) {
@@ -6907,6 +6926,28 @@ void PrepareBoundedComputeUavReadbacks(
     auto* side = FindSideState(&list);
     SelectiveReadbackBudget budget(side);
     if (!budget.Fits(0ull)) return;
+    const UINT64 recGen = list.recordingGeneration;
+    const UINT64 prefixCount = static_cast<UINT64>(list.recordingPrefixes.size());
+    const UINT64 sideDestroyEpoch = g_sideStateDestroyEpoch.load(std::memory_order_acquire);
+    // P0-R5 O(1) fast-skip: GPU-owned alias-pool writers never require CPU readback;
+    // avoid waiting on XMem mapping generation when every bounded writer skips cleanly.
+    {
+        bool anyCandidate = false;
+        for (const auto& writer : writers) {
+            if (!writer.resource || writer.end == UINT64_MAX || writer.begin >= writer.end) {
+                continue;
+            }
+            if (pc_compat::ScarlettResource::IsResourceOrProxyAliasPoolGpuOwned(writer.resource)) {
+                g_selectiveUavProf.gpuOptSkip.fetch_add(1ull, std::memory_order_relaxed);
+                continue;
+            }
+            anyCandidate = true;
+            break;
+        }
+        if (!anyCandidate) {
+            return;
+        }
+    }
     bool waitedEntry = false;
     const auto mappingGen = TryWaitStableAliasMappingGeneration(16ull, &waitedEntry);
     if (!mappingGen) {
@@ -6920,9 +6961,6 @@ void PrepareBoundedComputeUavReadbacks(
     auto& registry = *list.resourceRegistry;
     auto& bindings = tls->readbackBindings;
     auto& sharedMetaCache = SharedBoundedReadbackMetaCache::Instance();
-    const UINT64 recGen = list.recordingGeneration;
-    const UINT64 prefixCount = static_cast<UINT64>(list.recordingPrefixes.size());
-    const UINT64 sideDestroyEpoch = g_sideStateDestroyEpoch.load(std::memory_order_acquire);
     const UINT64 bufMutEpoch = registry.BufferMutationEpoch();
     ID3D12Device* device = list.cachedDesktopDevice.Get();
     ComPtr<ID3D12Device> holdDevice;
@@ -7346,6 +7384,10 @@ void PrepareBoundedComputeUavReadbacks(
         if (tls->boundedListSeenCache.Contains(
                 &list, writer.resource, writer.begin, writer.end,
                 recGen, prefixCount, bufMutEpoch, sideDestroyEpoch, *mappingGen, curRbCount)) {
+            continue;
+        }
+        if (pc_compat::ScarlettResource::IsResourceOrProxyAliasPoolGpuOwned(writer.resource)) {
+            g_selectiveUavProf.gpuOptSkip.fetch_add(1ull, std::memory_order_relaxed);
             continue;
         }
         ScopedPhaseTimer metadataTimer(profile.boundedMetadataTicks, &profile.boundedMetadataCalls);
@@ -7914,6 +7956,10 @@ HRESULT BuildComputeUavAliasPlan(
                 targets.push_back({std::move(dst), cacheHit.srcOff, cacheHit.dstOff, cacheHit.ovBytes});
             }
         }
+        const auto srcTopo = pc_compat::ScarlettResource::QueryResourceOrProxyAliasBackingTopology(source);
+        const bool srcIsAliasPool =
+            srcTopo.topology == pc_compat::AliasBackingTopology::AliasPoolGpuOwned &&
+            srcTopo.physicalStorageId != 0ull;
         CmdXMemSectionEpochSet srcSectionEpochs{};
         bool hasSrcSectionEpochs = false;
         const bool resolvedFromCache = !targets.empty();
@@ -7983,20 +8029,35 @@ HRESULT BuildComputeUavAliasPlan(
             if (!targets.empty()) {
                 g_selectiveUavProf.aliasRawTargets.fetch_add(targets.size(), std::memory_order_relaxed);
             }
-            // Strip no-op self-identity targets so multi-binding/projected resources with
-            // zero cross-alias peers populate both BufferAliasMetaCache and crossAliasSkipCache.
-            if (!targets.empty() && hasOtherBindings) {
-                const auto selfTiles = GetWritableBufferTileLayout(*source);
+            // Strip no-op self-identity and proven same-physical-backing AliasPool targets
+            // so resources with zero distinct-backing cross-alias peers populate both
+            // BufferAliasMetaCache::kNoAlias and crossAliasSkipCache for O(1) subsequent skips
+            // while staying bufMutEpoch-validated if a fallback/non-pool peer later registers.
+            if (!targets.empty() && (hasOtherBindings || srcIsAliasPool)) {
+                const auto selfTiles = hasOtherBindings ? GetWritableBufferTileLayout(*source) : nullptr;
                 const size_t beforeErase = targets.size();
+                size_t samePoolBackingErased = 0u;
                 std::erase_if(targets, [&](const BufferAliasTarget& t) noexcept {
                     auto* const dst = t.resolved.native.Get();
                     if (!dst || t.ovBytes == 0ull) return true;
                     if (dst == source) {
                         if (t.srcOff == t.dstOff) return true;
                         if (selfTiles && selfTiles->MapsSameStorage(t.srcOff, t.dstOff, t.ovBytes)) return true;
+                        return false;
+                    }
+                    if (srcIsAliasPool) {
+                        const auto dstTopo = pc_compat::ScarlettResource::QueryResourceOrProxyAliasBackingTopology(dst);
+                        if (dstTopo.topology == pc_compat::AliasBackingTopology::AliasPoolGpuOwned &&
+                            srcTopo.SharesPhysicalBackingWith(dstTopo, t.srcOff, t.dstOff)) {
+                            ++samePoolBackingErased;
+                            return true;
+                        }
                     }
                     return false;
                 });
+                if (samePoolBackingErased != 0u) {
+                    g_selectiveUavProf.aliasFastSkip.fetch_add(samePoolBackingErased, std::memory_order_relaxed);
+                }
                 if (targets.size() < beforeErase) {
                     g_selectiveUavProf.aliasSelfErased.fetch_add(
                         beforeErase - targets.size(), std::memory_order_relaxed);
@@ -8060,6 +8121,16 @@ HRESULT BuildComputeUavAliasPlan(
                 (source == destination && target.srcOff == target.dstOff)) {
                 g_selectiveUavProf.aliasRejSameStor.fetch_add(1ull, std::memory_order_relaxed);
                 continue;
+            }
+            if (srcIsAliasPool && destination != source) {
+                const auto dstTopo =
+                    pc_compat::ScarlettResource::QueryResourceOrProxyAliasBackingTopology(destination);
+                if (dstTopo.topology == pc_compat::AliasBackingTopology::AliasPoolGpuOwned &&
+                    srcTopo.SharesPhysicalBackingWith(dstTopo, target.srcOff, target.dstOff)) {
+                    g_selectiveUavProf.aliasFastSkip.fetch_add(1ull, std::memory_order_relaxed);
+                    g_selectiveUavProf.aliasRejSameStor.fetch_add(1ull, std::memory_order_relaxed);
+                    continue;
+                }
             }
             const auto& dstDesc = target.resolved.desc;
             const UINT64 sourceWidth = sourceBindings.front().desc.Width;
@@ -8211,7 +8282,13 @@ try
     // The common path uses generation-keyed caches. Discard the whole plan,
     // including conflicts, if either generation changes during its construction.
     for (unsigned attempt = 0u; attempt < kOptimisticAttempts; ++attempt) {
-        const UINT64 bufferEpoch = registry.BufferMutationEpoch();
+        UINT64 bufferEpoch = registry.BufferMutationEpoch();
+        if ((bufferEpoch & 1ull) != 0ull) {
+            for (unsigned spin = 0u; spin < 32u && (bufferEpoch & 1ull) != 0ull; ++spin) {
+                YieldProcessor();
+                bufferEpoch = registry.BufferMutationEpoch();
+            }
+        }
         const auto mappingGeneration = TryGetStableAliasMappingGeneration();
         bool usedGlobalMapGen = false;
         if ((bufferEpoch & 1ull) != 0ull) {
@@ -8346,7 +8423,7 @@ bool FormatSelectiveUavReadbackProfile(char* outBuf, size_t outBufBytes, double 
         "[pc_compat][uav_rb_prof] prep=%.2fms(meta=%.2f acc=%.2f cap=%.2f stg=%.2f rec=%.2f) "
         "alias=%.2fms queued=%llu tplHit=%llu fastConfirm=%llu gpuOptSkip=%llu "
         "accFail=%llu capFail=%llu capSub=%llu/%llu/%llu/%llu/%llu/%llu/%llu bdgSkip=%llu slabNew=%llu aliasCopies=%llu "
-        "aliasPlanRetries=%llu aliasPlanSnapshots=%llu aliasPlanMs=%.2f aliasRecordMs=%.2f "
+        "aliasPlanRetries=%llu aliasPlanSnapshots=%llu aliasFastSkip=%llu aliasPlanMs=%.2f aliasRecordMs=%.2f "
         "aliasCopyBytes=%llu aliasCopyGroups=%llu oneShot=%llu "
         "aliasPlanQueryMs=%.2f aliasPlanResolveMs=%.2f aliasPlanSnapshotMs=%.2f "
         // Bounded times are nested under prep. Each subphase counts its own attempts.
@@ -8386,6 +8463,7 @@ bool FormatSelectiveUavReadbackProfile(char* outBuf, size_t outBufBytes, double 
         static_cast<unsigned long long>(g_selectiveUavProf.aliasCopies.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(g_selectiveUavProf.aliasPlanRetries.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(g_selectiveUavProf.aliasPlanSnapshots.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(g_selectiveUavProf.aliasFastSkip.load(std::memory_order_relaxed)),
         aliasPlanMs, aliasCopyMs,
         static_cast<unsigned long long>(g_selectiveUavProf.aliasCopyBytes.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(g_selectiveUavProf.aliasCopyGroups.load(std::memory_order_relaxed)),

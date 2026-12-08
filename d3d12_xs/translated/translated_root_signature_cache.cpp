@@ -1,7 +1,6 @@
 #include "translated_root_signature_cache.h"
 #include "../scarlett_translated_shader_cache.h"
 #include "translated_runtime_helpers.h"
-#include "../../common/runtime_context.h"
 
 #include <algorithm>
 #include <array>
@@ -35,7 +34,7 @@ bool RootSigCacheEnabled() noexcept
             L"PC_COMPAT_D3D12_ROOT_SIG_CACHE", buf, static_cast<DWORD>(std::size(buf)));
         return !(len == 1u && buf[0] == L'0');
     };
-    if (pc_compat::runtime_context::IsTestProcess()) {
+    if (pc_compat::translated_detail::ShouldBypassTranslatedEnvCache()) {
         return readEnv();
     }
     static const bool enabled = readEnv();

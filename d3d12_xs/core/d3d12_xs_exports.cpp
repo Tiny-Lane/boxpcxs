@@ -1330,33 +1330,9 @@ HRESULT CreateXboxDevice(
             vramBudget->Initialize(budgetConfig);
         }
         pc_compat::ScarlettVramBudget::SetPrimaryInstance(vramBudget);
-        UINT64 umaTexBudgetBytes = vramBudget->ComputeDynamicSrvTextureCapBytes();
-        if (umaTexBudgetBytes == 0ull) {
-            umaTexBudgetBytes = 512ull * 1024ull * 1024ull;
-        }
-        {
-            wchar_t envBuf[32]{};
-            const DWORD envLen = GetEnvironmentVariableW(
-                L"PC_COMPAT_D3D12_MAX_UMA_TEXTURE_MB", envBuf, static_cast<DWORD>(std::size(envBuf)));
-            if (envLen > 0u && envLen < std::size(envBuf)) {
-                UINT64 parsedMb = 0ull;
-                bool validDigits = true;
-                for (DWORD i = 0u; i < envLen; ++i) {
-                    if (envBuf[i] < L'0' || envBuf[i] > L'9') {
-                        validDigits = false;
-                        break;
-                    }
-                    parsedMb = parsedMb * 10ull + static_cast<UINT64>(envBuf[i] - L'0');
-                }
-                if (validDigits && parsedMb >= 64ull && parsedMb <= 8192ull) {
-                    umaTexBudgetBytes = parsedMb * 1024ull * 1024ull;
-                }
-            }
-        }
         pc_compat::uma_upload::RegisterAsyncImmediateUploader(umaUploader);
         srvBacking->SetTextureUploader(&pc_compat::ScarlettUmaUploader::UploadTextureCallback, umaUploader.get());
         srvBacking->SetVramBudget(vramBudget);
-        srvBacking->SetMaxUmaTextureBytes(umaTexBudgetBytes);
         srvBacking->SetLazyWorldTextures(true);
         std::shared_ptr<ActivePassSharedState> activePassShared;
         std::shared_ptr<pc_compat::ScarlettIndirectClampPass> indirectClampPass;
@@ -1464,15 +1440,14 @@ HRESULT CreateXboxDevice(
         lifecycleState->srvBacking = srvBacking;
 
         const auto budgetStats = vramBudget->SnapshotStats();
-        pc_compat::Trace("[pc_compat] Scarlett runtime diagnostics translatedOnly=%u indirectClamp=%u lazyTex=%u uma=%u ccUma=%u vramMB=%llu sharedMB=%llu targetL1MB=%llu umaTexCapMB=%llu",
+        pc_compat::Trace("[pc_compat] Scarlett runtime diagnostics translatedOnly=%u indirectClamp=%u lazyTex=%u uma=%u ccUma=%u vramMB=%llu sharedMB=%llu targetL1MB=%llu",
             1u, indirectClampPass ? 1u : 0u,
             srvBacking->LazyWorldTextures() ? 1u : 0u,
             cachedFeatures.isUma ? 1u : 0u,
             cachedFeatures.isCacheCoherentUma ? 1u : 0u,
             static_cast<unsigned long long>(cachedFeatures.dedicatedVideoMemoryBytes / (1024ull * 1024ull)),
             static_cast<unsigned long long>(cachedFeatures.sharedSystemMemoryBytes / (1024ull * 1024ull)),
-            static_cast<unsigned long long>(budgetStats.targetL1Bytes / (1024ull * 1024ull)),
-            static_cast<unsigned long long>(umaTexBudgetBytes / (1024ull * 1024ull)));
+            static_cast<unsigned long long>(budgetStats.targetL1Bytes / (1024ull * 1024ull)));
         auto* view = new (std::nothrow) ScarlettDevice{
             pc_compat::d3d12_internal::GetScarlettDeviceVTable(),
             0u, 1u, 0ull, 0x1u, {},
@@ -1528,10 +1503,9 @@ HRESULT CreateXboxDevice(
                     }
                     auto* state = static_cast<ResourceLifecycleState*>(ctx);
                     if (auto backing = state->srvBacking.lock()) {
-                        backing->SetMaxUmaTextureBytes(targetSrvTexBytes);
                         const UINT64 trimTarget =
                             pc_compat::ScarlettVramBudget::ComputeReclaimTrimTargetBytes(targetSrvTexBytes);
-                        const UINT64 evictedTextureBytes = backing->TrimUmaTexturesTo(trimTarget);
+                        const UINT64 evictedTextureBytes = backing->TrimTextureCacheToTotalBudget(trimTarget);
                         const bool traceReclaim = pc_compat::TraceEnabled();
                         const UINT64 retiredTextureBytes =
                             traceReclaim ? backing->RetiredTextureBytes() : 0ull;

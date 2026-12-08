@@ -13,6 +13,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string_view>
 
 namespace pc_compat::hwrt {
 
@@ -171,8 +172,16 @@ void NotifyHwRtRangeUnmapped(uint64_t consoleVa, uint64_t byteSize) noexcept;
 uint64_t TrimHwRtIdleStaging(uint64_t targetBytes) noexcept;
 void ReleaseHwRtResourcesForDevice(ID3D12Device* device) noexcept;
 
-// Narrow self-test helpers for hardware regression tests (not part of BoxPcXsHwRtApiV1 ABI).
-[[nodiscard]] bool DecodeMeshletIndexBufferForTest(
+struct ResolvedHostBuffer {
+    Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+    D3D12_GPU_VIRTUAL_ADDRESS gpuVa = 0ull;
+    uint64_t offsetBytes = 0ull;
+    uint64_t remainingBytes = 0ull;
+};
+
+// Reusable production HWRT helpers (meshlet index decoding, instance remap shader/hash,
+// console buffer resolution, and postbuild info emission).
+[[nodiscard]] bool DecodeMeshletIndexBuffer(
     uint64_t ibVa,
     uint32_t indexCount,
     uint32_t vertexCount,
@@ -180,8 +189,22 @@ void ReleaseHwRtResourcesForDevice(ID3D12Device* device) noexcept;
     uint16_t* outIndices,
     uint32_t maxIndices,
     uint32_t& outIndexCount) noexcept;
-[[nodiscard]] bool VerifyRemapInstancesShaderGpuForTest(ID3D12Device* device) noexcept;
-[[nodiscard]] bool VerifyProjectedSlabResolveAndPostbuildGpuForTest(ID3D12Device* device) noexcept;
+[[nodiscard]] std::string_view RemapInstancesShaderHlsl() noexcept;
+[[nodiscard]] uint32_t HashConsoleAsVa(uint64_t consoleVa) noexcept;
+[[nodiscard]] bool ResolveConsoleBuffer(
+    ID3D12Device* device,
+    void* scarlettCmdList,
+    uint64_t consoleVa,
+    uint64_t requiredBytes,
+    ResolvedHostBuffer& out) noexcept;
+void EmitPostbuildInfos(
+    ID3D12Device* device,
+    void* scarlettCmdList,
+    ID3D12GraphicsCommandList4* list4,
+    D3D12_GPU_VIRTUAL_ADDRESS asGpuVa,
+    uint64_t resultMaxSize,
+    const XboxPostbuildDesc* descs,
+    uint32_t numDescs) noexcept;
 
 } // namespace pc_compat::hwrt
 

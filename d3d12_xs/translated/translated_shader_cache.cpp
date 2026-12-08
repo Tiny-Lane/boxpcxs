@@ -731,8 +731,7 @@ bool ParsePcshRecordHeaderLayout(
     const uint8_t* p = raw.data();
     out.version = detail::ReadU32(p + 4u);
     const uint32_t stageVal = detail::ReadU32(p + 8u);
-    if ((out.version != kFormatVersion &&
-         out.version != kTableSpanRecordVersion &&
+    if ((out.version != kTableSpanRecordVersion &&
          out.version != kHalfViewsRecordVersion &&
          out.version != kHwRtRecordVersion) ||
         stageVal != static_cast<uint32_t>(expectedStage)) {
@@ -780,7 +779,6 @@ bool ParsePcshRecordHeaderLayout(
             return false;
         }
     } else if ((out.featureMask & (kFeatHalfViews | kFeatHwRtRayQuery)) != 0u ||
-               (out.version == kFormatVersion && out.trailerBytes != 0u) ||
                out.trailerBytes % 8u != 0u || out.trailerBytes / 8u > 256u) {
         return false;
     }
@@ -1548,7 +1546,7 @@ try
             return S_FALSE;
         }
     }
-    // Victory primes the driver's process-local sampler table before compiling
+    // Prime the driver's process-local sampler table before compiling
     // pipelines. PCSH contains every sampler state, so sorting the normalized
     // states gives both the runtime and offline worker exactly the same order
     // for this pack, independently of worker scheduling or title draw order.

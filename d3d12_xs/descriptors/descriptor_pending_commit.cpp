@@ -120,6 +120,7 @@ void ScarlettDescriptorBridge::WriteDeferredSrvToSlotLocked(
         CopyNullRawTwinToHandle(heap, heap.RawTwinVisibleCpuAt(slot));
     }
     heap.InvalidateWriteMemo(slot);
+    heap.BumpTableMutationGen(slot, 1u);
 }
 
 std::shared_ptr<const ScarlettDescriptorBridge::NativeView>

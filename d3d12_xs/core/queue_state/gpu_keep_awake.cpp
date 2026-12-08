@@ -2,7 +2,6 @@
 #include "queue_state_internal.h"
 #include "../../translated/translated_runtime_helpers.h"
 #include "../../memory/scarlett_resource_pool_core.h"
-#include "../../../common/runtime_context.h"
 
 #include <wrl/client.h>
 
@@ -58,18 +57,33 @@ void Main(uint3 tid : SV_DispatchThreadID)
 }
 )hlsl";
 
-bool KeepAwakeEnabled() noexcept
+enum class KeepAwakeEnvPolicy : uint8_t {
+    Disabled = 0u,
+    AutoOnPresent = 1u,
+    ForceEnabled = 2u,
+};
+
+KeepAwakeEnvPolicy QueryKeepAwakePolicy() noexcept
 {
-    if (pc_compat::runtime_context::IsTestProcess()) {
-        return false;
-    }
-    static const bool s_enabled = []() noexcept -> bool {
+    // Uniform startup policy across all processes (zero exe-name branching):
+    //   PC_COMPAT_D3D12_GPU_KEEP_AWAKE=0 -> Disabled
+    //   PC_COMPAT_D3D12_GPU_KEEP_AWAKE=1 -> ForceEnabled (even before first Present)
+    //   unset (default)                  -> AutoOnPresent (activates only after a real
+    //                                       Present frame is observed, keeping headless
+    //                                       non-presenting workloads quiet automatically).
+    static const KeepAwakeEnvPolicy s_policy = []() noexcept -> KeepAwakeEnvPolicy {
         wchar_t buf[8]{};
         const DWORD len = GetEnvironmentVariableW(
             L"PC_COMPAT_D3D12_GPU_KEEP_AWAKE", buf, static_cast<DWORD>(std::size(buf)));
-        return !(len == 1u && buf[0] == L'0');
+        if (len == 1u && buf[0] == L'0') {
+            return KeepAwakeEnvPolicy::Disabled;
+        }
+        if (len == 1u && buf[0] == L'1') {
+            return KeepAwakeEnvPolicy::ForceEnabled;
+        }
+        return KeepAwakeEnvPolicy::AutoOnPresent;
     }();
-    return s_enabled;
+    return s_policy;
 }
 
 uint32_t ConfiguredKeepAwakeIterations() noexcept
@@ -110,10 +124,15 @@ public:
 
     void NotifySubmit(ID3D12Device* device, uint64_t frameIndex) noexcept
     {
-        if (!device || !KeepAwakeEnabled() ||
+        const KeepAwakeEnvPolicy policy = QueryKeepAwakePolicy();
+        if (!device || policy == KeepAwakeEnvPolicy::Disabled ||
             stopRequested_.load(std::memory_order_acquire) ||
             pc_compat::pool_core::IsProcessShuttingDown() ||
             queue_state_detail::IsDeviceRemovedObserved()) {
+            return;
+        }
+        if (policy == KeepAwakeEnvPolicy::AutoOnPresent &&
+            !observedPresent_.load(std::memory_order_acquire)) {
             return;
         }
 
@@ -152,6 +171,7 @@ public:
 
     void NotifyPresent(uint64_t frameIndex) noexcept
     {
+        observedPresent_.store(true, std::memory_order_release);
         const uint32_t count = submitsThisFrame_.exchange(0u, std::memory_order_relaxed);
         lastFrameSubmits_.store(count, std::memory_order_relaxed);
         if (frameIndex != 0ull) {
@@ -548,6 +568,7 @@ private:
     std::atomic<bool> deviceChanged_{false};
     std::atomic<bool> initFailed_{false};
     std::atomic<bool> stopRequested_{false};
+    std::atomic<bool> observedPresent_{false};
     std::atomic<bool> active3d_{false};
     std::atomic<bool> sleeping_{false};
     std::atomic<uint32_t> submitsThisFrame_{0u};

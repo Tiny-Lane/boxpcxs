@@ -311,16 +311,6 @@ public:
         uint64_t expectedAliasSetHash,
         uint64_t& inOutObservedGlobalMapGen) const noexcept;
 
-    // Legacy 1..2-alias overload kept for callers storing only peerPage.
-    [[nodiscard]] bool IsXmemMappedPageStillClean(
-        uint64_t primaryPage,
-        uint32_t expectedPfnSlot,
-        uint64_t expectedEpoch,
-        uint64_t expectedPhysicalId,
-        uint64_t expectedSectionMapEpoch,
-        uint64_t expectedPeerPage,
-        uint64_t& inOutObservedGlobalMapGen) const noexcept;
-
     struct ContiguousXmemCheckBlock {
         uint64_t primaryPage = 0ull;
         uint32_t pfnSlot = kUnknownPfnSlot;

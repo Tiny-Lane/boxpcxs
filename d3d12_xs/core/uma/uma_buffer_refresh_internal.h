@@ -54,6 +54,7 @@ struct RefreshStatsAtomics {
     std::atomic<UINT64> writeWatchDirty{0ull};
     std::atomic<UINT64> hashSkips{0ull};
     std::atomic<UINT64> memoSkips{0ull};
+    std::atomic<UINT64> listCacheHits{0ull};
     std::atomic<UINT64> gpuWrittenSkips{0ull};
     std::atomic<UINT64> zeroPageSkips{0ull};
     std::atomic<UINT64> gpuOnlySkips{0ull};
@@ -164,26 +165,12 @@ struct XmemMultiSectionRangeEpochToken {
     UINT64 peerGuardGen1 = 0ull;
 };
 
-struct UmaBufferBinding {
-    std::weak_ptr<const pc_compat::ScarlettResourceAddressRegistry> registry;
-    UINT64 token = 0ull;
-    UINT64 nativeBaseOffset = 0ull;
-    bool isProjectedBuffer = false;
-
-    [[nodiscard]] bool IsCurrent(ID3D12Resource* nativeBuffer) const noexcept;
-
-    [[nodiscard]] bool operator==(const UmaBufferBinding& other) const noexcept
-    {
-        return token == other.token && nativeBaseOffset == other.nativeBaseOffset &&
-            isProjectedBuffer == other.isProjectedBuffer &&
-            !registry.owner_before(other.registry) && !other.registry.owner_before(registry);
-    }
-};
+using pc_compat::d3d12_internal::UmaBufferBinding;
 
 struct BufferSyncRecord {
     mutable std::shared_mutex syncMutex;
     std::atomic<bool> alive{true};
-    std::atomic<uint8_t> bindlessSkipKind{0u}; // 1 = InPlace or Readback
+    std::atomic<uint8_t> bindlessSkipKind{0u}; // 1 = InPlace or Readback, 2 = AliasPoolGpuOwned
     ID3D12Resource* nativeBuffer = nullptr;
     UINT64 titleBaseAddr = 0ull;
     UINT64 backingBytes = 0ull;
@@ -685,6 +672,7 @@ struct DirtySlice {
 
 struct DeferredBufferRef {
     std::weak_ptr<BufferSyncRecord> record;
+    const BufferSyncRecord* recordRaw = nullptr;
     ID3D12Resource* nativeBuffer = nullptr;
     UINT64 titleBaseAddr = 0ull;
     UINT64 backingBytes = 0ull;
@@ -790,6 +778,108 @@ struct ThreadLocalScratch {
     static constexpr size_t kFastResMapSlots = 256u;
     static_assert((kFastResMapSlots & (kFastResMapSlots - 1u)) == 0u);
 
+    struct TlsRegistryInstanceTracker {
+        const pc_compat::ScarlettResourceAddressRegistry* lastReg = nullptr;
+        std::weak_ptr<const void> lastLifetime;
+        UINT64 instanceGen = 0ull;
+
+        [[nodiscard]] UINT64 InstanceGenFor(
+            const pc_compat::ScarlettResourceAddressRegistry* reg) noexcept;
+    };
+
+    struct CmdListBindingCache {
+        static constexpr size_t kSlots = 128u;
+        static_assert((kSlots & (kSlots - 1u)) == 0u);
+        struct Entry {
+            ID3D12Resource* inputResource = nullptr;
+            ID3D12Resource* nativeBuffer = nullptr;
+            UINT64 titleBaseAddr = 0ull;
+            UINT64 backingBytes = 0ull;
+            UINT64 bindingToken = 0ull;
+            UINT64 nativeBaseOffset = 0ull;
+            UINT64 clampedSpan = 0ull;
+            UINT64 coveredBegin = 0ull;
+            UINT64 coveredEnd = 0ull;
+            UINT64 registryInstanceGen = 0ull;
+            UINT64 registryEpoch = 0ull;
+            std::weak_ptr<BufferSyncRecord> record;
+            uint8_t skipKind = 0u;
+            bool isProjectedBuffer = false;
+            bool requireGpuReadOnlyUpload = false;
+        };
+        struct ListSlot {
+            ID3D12Device* device = nullptr;
+            const void* listKey = nullptr;
+            UINT64 listIdentity = 0ull;
+            UINT64 bucketGen = 0ull;
+            UINT64 resetEpoch = 0ull;
+            UINT64 forgetEpoch = 0ull;
+            std::weak_ptr<void> bucketOpaque;
+            uint32_t entryGen = 0u;
+            std::array<uint32_t, kSlots> slotGen{};
+            std::array<Entry, kSlots> entries{};
+
+            void ResetForList(
+                ID3D12Device* dev, const void* key, UINT64 id, UINT64 gen,
+                UINT64 curResetEp, UINT64 curForgetEp) noexcept
+            {
+                device = dev;
+                listKey = key;
+                listIdentity = id;
+                bucketGen = gen;
+                resetEpoch = curResetEp;
+                forgetEpoch = curForgetEp;
+                bucketOpaque.reset();
+                ++entryGen;
+                if (entryGen == 0u) {
+                    slotGen.fill(0u);
+                    entryGen = 1u;
+                }
+            }
+        };
+        std::array<ListSlot, 2u> lists{};
+        size_t nextVictim = 0u;
+
+        [[nodiscard]] ListSlot& AcquireListSlot(
+            ID3D12Device* dev, const void* key, UINT64 id, UINT64 gen,
+            UINT64 curResetEp, UINT64 curForgetEp) noexcept
+        {
+            for (auto& s : lists) {
+                if (s.listKey == key && s.listIdentity == id &&
+                    s.bucketGen == gen && s.device == dev) {
+                    if (s.resetEpoch != curResetEp || s.forgetEpoch != curForgetEp) {
+                        s.ResetForList(dev, key, id, gen, curResetEp, curForgetEp);
+                    }
+                    return s;
+                }
+            }
+            auto& victim = lists[nextVictim++ & 1u];
+            victim.ResetForList(dev, key, id, gen, curResetEp, curForgetEp);
+            return victim;
+        }
+    };
+
+    struct RootVaLookupCache {
+        static constexpr size_t kSlots = 64u;
+        static_assert((kSlots & (kSlots - 1u)) == 0u);
+        struct Entry {
+            const ID3D12Resource* nativeBuffer = nullptr;
+            UINT64 titleVa = 0ull;
+            UINT64 expectedBindingToken = 0ull;
+            UINT64 registryInstanceGen = 0ull;
+            UINT64 registryEpoch = 0ull;
+            UINT64 resetEpoch = 0ull;
+            UINT64 baseAddress = 0ull;
+            UINT64 backingBytes = 0ull;
+            UINT64 offset = 0ull;
+            UINT64 token = 0ull;
+            UINT64 nativeBaseOffset = 0ull;
+            bool isProjectedBuffer = false;
+            bool valid = false;
+        };
+        std::array<Entry, kSlots> entries{};
+    };
+
     std::array<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken, kMaxTableScanSlots> tableTokens{};
     std::array<uint16_t, kMaxTableScanSlots> tableSrvIndices{};
     std::array<uint16_t, kMaxTableScanSlots> inspectedSrvIndices{};
@@ -799,6 +889,9 @@ struct ThreadLocalScratch {
     uint32_t fastResMapGen = 0u;
     std::array<SimpleTableCacheEntry, kSimpleTableCacheEntries> tableCache{};
     std::array<TokenInspectCacheEntry, kTokenInspectCacheEntries> tokenInspectCache{};
+    TlsRegistryInstanceTracker registryTracker{};
+    CmdListBindingCache listBindingCache{};
+    RootVaLookupCache rootVaCache{};
     std::vector<CoalescedBufferSpan> tableSpans;
     std::vector<std::shared_ptr<const void>> tablePinnedLifetimes;
     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> tableHeldResources;
@@ -877,7 +970,8 @@ bool InitializeBufferRecordLocked(
     bool& outWholeGpuWrittenSkip) noexcept;
 
 // Deferred per-command-list reference recording (O(1) recording-time hot path).
-void RecordListDeferredBufferRef(
+void RecordListDeferredBufferRefWithBucket(
+    std::weak_ptr<void>& ioBucketOpaque,
     ID3D12Device* device,
     const void* listKey,
     UINT64 listIdentity,
@@ -891,10 +985,14 @@ void RecordListDeferredBufferRef(
     bool requireGpuReadOnlyUpload,
     const UmaBufferBinding& binding) noexcept;
 
-void CollectDeferredBufferRefsForLists(
+void CollectSubmissionBatchForLists(
     ID3D12Device* device,
     std::span<const UmaSubmittedListKey> submittedLists,
-    std::vector<DeferredBufferRef>& outRefs) noexcept;
+    std::vector<DeferredBufferRef>* outRefs,
+    std::vector<DeferredGpuWriteRange>* outGpuWrites) noexcept;
+
+void MergeGpuWriteRangesInPlace(std::vector<DeferredGpuWriteRange>& writes) noexcept;
+void PublishMergedGpuWriteRanges(std::span<const DeferredGpuWriteRange> writes) noexcept;
 
 void ForgetDeferredRefsForList(const void* listKey) noexcept;
 void ForgetDeferredRefsForDevice(ID3D12Device* device) noexcept;
@@ -948,7 +1046,7 @@ struct BatchStatDelta {
 };
 
 // Core buffer sync engine shared by immediate RefreshUmaBufferRange and
-// submission-grouped SyncDeferredUmaBuffersForLists.
+// submission-grouped ExecuteSubmissionUmaPlan.
 // When preDrainedRadixEpoch != 0, XMem WW was already bulk-drained once for the batch.
 UmaBufferRefreshResult SyncBufferRangeNow(
     const UmaBufferRefreshContext& ctx,

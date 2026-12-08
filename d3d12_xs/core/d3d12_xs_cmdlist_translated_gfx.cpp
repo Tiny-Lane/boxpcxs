@@ -1572,6 +1572,14 @@ try
         state.list.PrepareDynamicTableLeases();
         const auto* const leaseRaw = lease.Get();
         state.list.dynamicTableLeases.push_back(std::move(lease));
+        if (leaseRaw) {
+            RecordListDeferredLeaseUavWrites(
+                state.list.cachedDesktopDevice.Get(),
+                &state.list,
+                state.list.bindingIdentity,
+                state.list.recordingGeneration,
+                leaseRaw);
+        }
         if (leaseRaw && !leaseRaw->UavShadows().empty()) {
             if (!RecordUavShadowPreSyncForLease(state, leaseRaw)) {
                 return false;
@@ -1777,6 +1785,14 @@ try
             if (pendingLease) {
                 const auto* const rawLease = pendingLease.Get();
                 state.list.dynamicTableLeases.push_back(std::move(pendingLease));
+                if (rawLease) {
+                    RecordListDeferredLeaseUavWrites(
+                        state.list.cachedDesktopDevice.Get(),
+                        &state.list,
+                        state.list.bindingIdentity,
+                        state.list.recordingGeneration,
+                        rawLease);
+                }
                 retainedLease = rawLease;
             }
             return true;
@@ -2014,8 +2030,8 @@ try
         : SlotMemoryDispatchKind::ReadOnlyTraversal;
     auto binding = directory->PrepareForDispatch(req);
     if (binding.ready) {
-        if (!RetainResource(list, directory->DirectoryGpuResourceForTesting()) ||
-            !RetainResource(list, directory->FaultResourceForTesting())) {
+        if (!RetainResource(list, directory->DirectoryGpuResource()) ||
+            !RetainResource(list, directory->FaultResource())) {
             return {};
         }
         list.slotMemoryUsedInList = true;
@@ -3410,7 +3426,9 @@ bool PrepareTranslatedGraphicsState(
                 }
             }
         }
-        materializedNow += list.descriptors->MaterializeDirtyForVisibleHeap(boundViewHeap);
+        if (boundViewHeap && list.descriptors->HasAnyShaderVisibleDirectWork()) {
+            materializedNow += list.descriptors->MaterializeDirtyForVisibleHeap(boundViewHeap);
+        }
         if (materializedNow != 0u) {
             NoteDirectBindlessShadowHeapMaterialized();
         }

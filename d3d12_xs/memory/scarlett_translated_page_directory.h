@@ -438,11 +438,14 @@ public:
 
     [[nodiscard]] Stats SnapshotStats() const noexcept;
 
-    [[nodiscard]] ID3D12Resource* DirectoryGpuResourceForTesting() const noexcept;
-    [[nodiscard]] ID3D12Resource* FaultResourceForTesting() const noexcept;
-    [[nodiscard]] Microsoft::WRL::ComPtr<ID3D12Resource> ArenaResourceForTesting(uint64_t pageIndex) const noexcept;
+    [[nodiscard]] ID3D12Resource* DirectoryGpuResource() const noexcept;
+    [[nodiscard]] ID3D12Resource* FaultResource() const noexcept;
 
 private:
+    friend struct PageDirectoryTestAccess;
+    [[nodiscard]] Microsoft::WRL::ComPtr<ID3D12Resource> QueryArenaResource(
+        uint64_t pageIndex) const noexcept;
+
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

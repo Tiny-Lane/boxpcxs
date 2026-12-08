@@ -1066,6 +1066,10 @@ struct LazyUmaMaterializerContext {
     std::shared_ptr<pc_compat::ScarlettAliasPoolHeap> aliasPool;
     std::atomic<uint64_t> aliasCandidateId{0ull};
     UINT64 aliasXboxSpanBytes = 0ull;
+    UINT64 aliasRegionBase = 0ull;
+    UINT64 aliasRegionSize = 0ull;
+    bool isGpuOwnedAliasPool = false;
+    bool allowProjectedFallbackOnAliasDecline = false;
     D3D12_RESOURCE_DESC scarlettDesc{};
     D3D12_HEAP_PROPERTIES baseHeap{};
     D3D12_RESOURCE_STATES baseInitialState = D3D12_RESOURCE_STATE_COMMON;
@@ -1116,15 +1120,132 @@ private:
     std::atomic<ULONG> refs_{1u};
 };
 
-struct PrimaryAliasPoolSlot {
-    std::mutex mutex;
-    std::weak_ptr<pc_compat::ScarlettAliasPoolHeap> weak;
-};
-
-PrimaryAliasPoolSlot& GetPrimaryAliasPoolSlot() noexcept
+bool ResolveExactAliasPoolFormatElement(
+    DXGI_FORMAT fmt, UINT64& outElemBytes, UINT64& outBlockDim) noexcept
 {
-    static auto* s_slot = new PrimaryAliasPoolSlot();
-    return *s_slot;
+    outElemBytes = 0ull;
+    outBlockDim = 1ull;
+    switch (fmt) {
+    case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+    case DXGI_FORMAT_R32G32B32A32_FLOAT:
+    case DXGI_FORMAT_R32G32B32A32_UINT:
+    case DXGI_FORMAT_R32G32B32A32_SINT:
+        outElemBytes = 16ull;
+        return true;
+    case DXGI_FORMAT_R32G32B32_TYPELESS:
+    case DXGI_FORMAT_R32G32B32_FLOAT:
+    case DXGI_FORMAT_R32G32B32_UINT:
+    case DXGI_FORMAT_R32G32B32_SINT:
+        outElemBytes = 12ull;
+        return true;
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+    case DXGI_FORMAT_R16G16B16A16_UNORM:
+    case DXGI_FORMAT_R16G16B16A16_UINT:
+    case DXGI_FORMAT_R16G16B16A16_SNORM:
+    case DXGI_FORMAT_R16G16B16A16_SINT:
+    case DXGI_FORMAT_R32G32_TYPELESS:
+    case DXGI_FORMAT_R32G32_FLOAT:
+    case DXGI_FORMAT_R32G32_UINT:
+    case DXGI_FORMAT_R32G32_SINT:
+        outElemBytes = 8ull;
+        return true;
+    case DXGI_FORMAT_R32G8X24_TYPELESS:
+    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+    case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+    case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+    case DXGI_FORMAT_R10G10B10A2_UNORM:
+    case DXGI_FORMAT_R10G10B10A2_UINT:
+    case DXGI_FORMAT_R11G11B10_FLOAT:
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    case DXGI_FORMAT_R8G8B8A8_UINT:
+    case DXGI_FORMAT_R8G8B8A8_SNORM:
+    case DXGI_FORMAT_R8G8B8A8_SINT:
+    case DXGI_FORMAT_R16G16_TYPELESS:
+    case DXGI_FORMAT_R16G16_FLOAT:
+    case DXGI_FORMAT_R16G16_UNORM:
+    case DXGI_FORMAT_R16G16_UINT:
+    case DXGI_FORMAT_R16G16_SNORM:
+    case DXGI_FORMAT_R16G16_SINT:
+    case DXGI_FORMAT_R32_TYPELESS:
+    case DXGI_FORMAT_D32_FLOAT:
+    case DXGI_FORMAT_R32_FLOAT:
+    case DXGI_FORMAT_R32_UINT:
+    case DXGI_FORMAT_R32_SINT:
+    case DXGI_FORMAT_R24G8_TYPELESS:
+    case DXGI_FORMAT_D24_UNORM_S8_UINT:
+    case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+    case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+    case DXGI_FORMAT_R9G9B9E5_SHAREDEXP:
+    case DXGI_FORMAT_R8G8_B8G8_UNORM:
+    case DXGI_FORMAT_G8R8_G8B8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8X8_UNORM:
+    case DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+    case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+        outElemBytes = 4ull;
+        return true;
+    case DXGI_FORMAT_R8G8_TYPELESS:
+    case DXGI_FORMAT_R8G8_UNORM:
+    case DXGI_FORMAT_R8G8_UINT:
+    case DXGI_FORMAT_R8G8_SNORM:
+    case DXGI_FORMAT_R8G8_SINT:
+    case DXGI_FORMAT_R16_TYPELESS:
+    case DXGI_FORMAT_R16_FLOAT:
+    case DXGI_FORMAT_D16_UNORM:
+    case DXGI_FORMAT_R16_UNORM:
+    case DXGI_FORMAT_R16_UINT:
+    case DXGI_FORMAT_R16_SNORM:
+    case DXGI_FORMAT_R16_SINT:
+    case DXGI_FORMAT_B5G6R5_UNORM:
+    case DXGI_FORMAT_B5G5R5A1_UNORM:
+    case DXGI_FORMAT_B4G4R4A4_UNORM:
+        outElemBytes = 2ull;
+        return true;
+    case DXGI_FORMAT_R8_TYPELESS:
+    case DXGI_FORMAT_R8_UNORM:
+    case DXGI_FORMAT_R8_UINT:
+    case DXGI_FORMAT_R8_SNORM:
+    case DXGI_FORMAT_R8_SINT:
+    case DXGI_FORMAT_A8_UNORM:
+        outElemBytes = 1ull;
+        return true;
+    case DXGI_FORMAT_BC1_TYPELESS:
+    case DXGI_FORMAT_BC1_UNORM:
+    case DXGI_FORMAT_BC1_UNORM_SRGB:
+    case DXGI_FORMAT_BC4_TYPELESS:
+    case DXGI_FORMAT_BC4_UNORM:
+    case DXGI_FORMAT_BC4_SNORM:
+        outElemBytes = 8ull;
+        outBlockDim = 4ull;
+        return true;
+    case DXGI_FORMAT_BC2_TYPELESS:
+    case DXGI_FORMAT_BC2_UNORM:
+    case DXGI_FORMAT_BC2_UNORM_SRGB:
+    case DXGI_FORMAT_BC3_TYPELESS:
+    case DXGI_FORMAT_BC3_UNORM:
+    case DXGI_FORMAT_BC3_UNORM_SRGB:
+    case DXGI_FORMAT_BC5_TYPELESS:
+    case DXGI_FORMAT_BC5_UNORM:
+    case DXGI_FORMAT_BC5_SNORM:
+    case DXGI_FORMAT_BC6H_TYPELESS:
+    case DXGI_FORMAT_BC6H_UF16:
+    case DXGI_FORMAT_BC6H_SF16:
+    case DXGI_FORMAT_BC7_TYPELESS:
+    case DXGI_FORMAT_BC7_UNORM:
+    case DXGI_FORMAT_BC7_UNORM_SRGB:
+        outElemBytes = 16ull;
+        outBlockDim = 4ull;
+        return true;
+    default:
+        return false;
+    }
 }
 
 UINT64 ComputeExactAliasPoolXboxSpanBytes(
@@ -1134,40 +1255,17 @@ UINT64 ComputeExactAliasPoolXboxSpanBytes(
     UINT64 desktopEstBytes) noexcept
 {
     if (scarlettDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-        return 0ull;
+        return scarlettDesc.Width;
     }
     if (hasScarlettTexLayout && scarlettTexLayoutTotalBytes > 0ull) {
         return scarlettTexLayoutTotalBytes;
     }
-    // Depth/stencil textures skip ComputeScarlettTextureLayout (UnsupportedDepthOrMultiPlane):
-    // compute a strict lower bound (depth plane only, never overshooting into neighboring VAs).
-    const bool isDepth =
-        (scarlettDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0 ||
-        scarlettDesc.Format == DXGI_FORMAT_D16_UNORM ||
-        scarlettDesc.Format == DXGI_FORMAT_D24_UNORM_S8_UINT ||
-        scarlettDesc.Format == DXGI_FORMAT_D32_FLOAT ||
-        scarlettDesc.Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT ||
-        scarlettDesc.Format == DXGI_FORMAT_R24G8_TYPELESS ||
-        scarlettDesc.Format == DXGI_FORMAT_R32G8X24_TYPELESS;
-    if (!isDepth) {
-        return 0ull;
-    }
-    UINT64 bpp = 0ull;
-    switch (scarlettDesc.Format) {
-    case DXGI_FORMAT_D16_UNORM:
-    case DXGI_FORMAT_R16_TYPELESS:
-        bpp = 2ull;
-        break;
-    case DXGI_FORMAT_D32_FLOAT:
-    case DXGI_FORMAT_R32_TYPELESS:
-    case DXGI_FORMAT_D24_UNORM_S8_UINT:
-    case DXGI_FORMAT_R24G8_TYPELESS:
-    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
-    case DXGI_FORMAT_R32G8X24_TYPELESS:
-        bpp = 4ull;
-        break;
-    default:
-        return 0ull;
+    // Depth/stencil, MSAA, linear, and non-layout textures skip ComputeScarlettTextureLayout:
+    // compute a strict lower-bound mip-chain byte footprint (never overshooting neighbor VAs).
+    UINT64 elemBytes = 0ull;
+    UINT64 blockDim = 1ull;
+    if (!ResolveExactAliasPoolFormatElement(scarlettDesc.Format, elemBytes, blockDim)) {
+        return desktopEstBytes;
     }
     const UINT64 baseW = scarlettDesc.Width;
     const UINT64 baseH = (scarlettDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D)
@@ -1197,14 +1295,42 @@ UINT64 ComputeExactAliasPoolXboxSpanBytes(
         const UINT64 h = (std::max)(1ull, baseH >> m);
         const UINT64 d = (scarlettDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
             ? (std::max)(1ull, baseD >> m) : 1ull;
-        const UINT64 mipBytes = w * h * d * slices * samples * bpp;
+        const UINT64 bw = (w + blockDim - 1ull) / blockDim;
+        const UINT64 bh = (h + blockDim - 1ull) / blockDim;
+        const UINT64 mipBytes = bw * bh * d * slices * samples * elemBytes;
         if (mipBytes > UINT64_MAX - total) return 0ull;
         total += mipBytes;
     }
     if (desktopEstBytes > 0ull && total > desktopEstBytes) {
         total = desktopEstBytes;
     }
+    // Align non-layout texture spans (depth/stencil, MSAA, linear) up to Xbox
+    // 64 KiB physical pool page granularity to avoid underestimating VA footprint.
+    constexpr UINT64 kXboxPoolPageBytes = 65536ull;
+    if (total > 0ull && total <= UINT64_MAX - (kXboxPoolPageBytes - 1ull)) {
+        total = (total + (kXboxPoolPageBytes - 1ull)) & ~(kXboxPoolPageBytes - 1ull);
+    }
     return total;
+}
+
+pc_compat::PhysicalMemoryPool ClassifyCommittedBudgetPool(
+    const D3D12_RESOURCE_DESC& desc,
+    const D3D12_HEAP_PROPERTIES& heap,
+    bool isGpuOwnedAliasPool) noexcept
+{
+    if (isGpuOwnedAliasPool) {
+        return pc_compat::PhysicalMemoryPool::AliasPool;
+    }
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+        return pc_compat::PhysicalMemoryPool::Textures;
+    }
+    if (heap.Type == D3D12_HEAP_TYPE_READBACK) {
+        return pc_compat::PhysicalMemoryPool::ReadBack;
+    }
+    if (heap.Type == D3D12_HEAP_TYPE_UPLOAD) {
+        return pc_compat::PhysicalMemoryPool::Upload;
+    }
+    return pc_compat::PhysicalMemoryPool::Copies;
 }
 
 std::shared_ptr<pc_compat::ScarlettAliasPoolHeap> GetOrCreateAliasPoolForDevice(ID3D12Device* device) noexcept
@@ -1234,11 +1360,7 @@ std::shared_ptr<pc_compat::ScarlettAliasPoolHeap> GetOrCreateAliasPoolForDevice(
         if (!tag || FAILED(device->SetPrivateDataInterface(kDeviceAliasPoolGuid, tag.Get()))) {
             return nullptr;
         }
-        {
-            auto& slot = GetPrimaryAliasPoolSlot();
-            std::lock_guard<std::mutex> plock(slot.mutex);
-            slot.weak = pool;
-        }
+        pc_compat::ScarlettAliasPoolHeap::RegisterPrimaryInstance(pool);
         return pool;
     } catch (...) {
         return nullptr;
@@ -1625,7 +1747,7 @@ HRESULT CreateCommittedWithOomFallback(
     ID3D12Device& desktop, D3D12_HEAP_PROPERTIES& heap, D3D12_RESOURCE_STATES& initialState,
     const D3D12_HEAP_PROPERTIES& gpuUploadFallbackHeap, D3D12_RESOURCE_STATES gpuUploadFallbackState,
     const D3D12_RESOURCE_DESC& scarlettDesc, D3D12_RESOURCE_DESC& nativeDesc,
-    const D3D12_CLEAR_VALUE* effectiveClear, UINT64 estBytes, bool isUmaDevice,
+    const D3D12_CLEAR_VALUE* effectiveClear, UINT64 /*estBytes*/, bool isUmaDevice,
     pc_compat::ScarlettVramBudget* budget, pc_compat::ScarlettSrvBackingResolver* srvBacking,
     ComPtr<ID3D12Resource>& outCreated) noexcept
 {
@@ -1661,10 +1783,9 @@ HRESULT CreateCommittedWithOomFallback(
             if (!reclaimedForOom && budget) {
                 reclaimedForOom = true;
                 budget->RefreshMemoryInfo(true);
-                if (!budget->TriggerReclaimIfNeeded(estBytes) && srvBacking) {
-                    srvBacking->TrimUmaTexturesTo(
-                        srvBacking->LiveUmaTextureBytes() / 2ull,
-                        /*hardCeiling=*/true, /*allowEmergencyPhase2=*/true);
+                if (srvBacking) {
+                    // Cache-only trim on OOM (strictly unreferenced kept caches, zero live eviction).
+                    srvBacking->TrimKeptTexturesToBudget(0ull);
                     srvBacking->DrainRetiredResources();
                 }
                 outCreated.Reset();
@@ -1707,7 +1828,8 @@ void UploadInitialUmaCpuContents(
     UINT64 scarlettTexTotalBytes, UINT64 backingBytes) noexcept
 {
     if (!uploader || !titlePtr || !isDefaultHeap || actualDesc.SampleDesc.Count != 1u ||
-        (actualDesc.Flags != D3D12_RESOURCE_FLAG_NONE && actualDesc.Flags != D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) {
+        (actualDesc.Flags != D3D12_RESOURCE_FLAG_NONE && actualDesc.Flags != D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ||
+        pc_compat::ScarlettResource::IsResourceOrProxyAliasPoolGpuOwned(&res)) {
         return;
     }
     if (actualDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
@@ -2032,11 +2154,21 @@ HRESULT MaterializeLazyUmaResource(
     placeReq.requestedHeapProperties = ctx->requestedHeapProperties;
     placeReq.gpuWrite = isRtOrDs || explicitTitleUav;
     placeReq.isLongLivedPool = isBuffer && estBytes >= 256ull * 1024ull;
-    if (placeReq.hasTitleAddress && ctx->titleMetadataBytes) {
+    if (ctx->isGpuOwnedAliasPool) {
+        placeReq.xmem.hasOriginalAllocType = true;
+        placeReq.xmem.originalAllocType = pc_compat::kXMemAliasPoolAllocType;
+        placeReq.xmem.hasXMemFlags = true;
+        placeReq.xmem.xmemFlags = pc_compat::kXMemAliasPoolFlags;
+        placeReq.xmem.hasOriginalProtect = true;
+        placeReq.xmem.originalProtect = pc_compat::kXMemAliasPoolProtect;
+        placeReq.xmem.regionBase = ctx->aliasRegionBase;
+        placeReq.xmem.regionSize = ctx->aliasRegionSize;
+    } else if (placeReq.hasTitleAddress && ctx->titleMetadataBytes) {
         placeReq.xmem = pc_compat::QueryScarlettXMemRegionMetadata(self.TitleAddress(), ctx->titleMetadataBytes);
     }
     const bool allowLazyInPlace =
-        isBuffer && placeReq.hasTitleAddress && !isRtOrDs && !explicitTitleUav &&
+        isBuffer && placeReq.hasTitleAddress && !ctx->isGpuOwnedAliasPool &&
+        !isRtOrDs && !explicitTitleUav &&
         !self.HasBufferProjection() &&
         (!ctx->requestedHeapProperties.has_value() ||
          (ctx->requestedHeapProperties->Type != D3D12_HEAP_TYPE_UPLOAD &&
@@ -2124,7 +2256,6 @@ HRESULT MaterializeLazyUmaResource(
         native.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
             static_cast<UINT>(native.Flags) & ~static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
     }
-    if (placement.shouldReclaimL1 && budget) budget->TriggerReclaimIfNeeded(estBytes);
     if (placement.placement.primary.has_value()) {
         heap = *placement.placement.primary;
         initialState = placement.initialState;
@@ -2138,24 +2269,38 @@ HRESULT MaterializeLazyUmaResource(
     ComPtr<ID3D12Resource> created;
     bool placedInAliasPool = false;
     bool spilledNonRtToL0 = false;
+    uint64_t aliasHeapStorageId = 0ull;
     if (const uint64_t aliasCandId = ctx->aliasCandidateId.exchange(0ull, std::memory_order_acq_rel);
         aliasCandId != 0ull && ctx->aliasPool) {
-        if (!isBuffer && heap.Type == D3D12_HEAP_TYPE_DEFAULT &&
+        if (heap.Type == D3D12_HEAP_TYPE_DEFAULT &&
             initialState == D3D12_RESOURCE_STATE_COMMON) {
+            pc_compat::ScarlettAliasPoolHeap::BudgetHooks budgetHooks{};
+            budgetHooks.allowShare = budget ? budget->ShouldShareAliasPool() : true;
+            if (budget) {
+                budgetHooks.ctx = budget.get();
+                budgetHooks.onHeapCreated = +[](void* bctx, ID3D12Heap* h) noexcept -> HRESULT {
+                    auto* b = static_cast<pc_compat::ScarlettVramBudget*>(bctx);
+                    return b ? b->TagWholeHeap(h, pc_compat::PhysicalMemoryPool::AliasPool) : S_OK;
+                };
+            }
             ComPtr<ID3D12Heap> aliasHeap;
             UINT64 aliasOffset = 0ull;
             UINT64 aliasOwnBytes = 0ull;
             if (ctx->aliasPool->TryAcquirePlacement(
                     *ctx->desktopDevice.Get(), aliasCandId, native, ctx->scarlettDesc.Format,
-                    budget, aliasHeap, aliasOffset, aliasOwnBytes) && aliasHeap) {
+                    budgetHooks, aliasHeap, aliasOffset, aliasOwnBytes, &aliasHeapStorageId) && aliasHeap) {
                 const HRESULT placedHr = pc_compat::CreatePlacedResourcePreferPackedHdrCast(
                     *ctx->desktopDevice.Get(), *aliasHeap.Get(), aliasOffset, native,
-                    initialState, effectiveClear, ctx->scarlettDesc.Format,
+                    initialState, isBuffer ? nullptr : effectiveClear, ctx->scarlettDesc.Format,
                     IID_PPV_ARGS(created.GetAddressOf()));
                 if (SUCCEEDED(placedHr) && created &&
-                    pc_compat::ScarlettAliasPoolHeap::AttachPlacedMetadata(created.Get(), aliasHeap.Get())) {
+                    pc_compat::ScarlettAliasPoolHeap::AttachPlacedMetadata(
+                        created.Get(), aliasHeap.Get(), aliasHeapStorageId, aliasOffset)) {
                     placedInAliasPool = true;
                     result.isAliasedPoolResource = true;
+                    result.aliasBackingTopology = pc_compat::AliasBackingTopology::AliasPoolGpuOwned;
+                    result.physicalStorageId = aliasHeapStorageId;
+                    result.aliasHeapOffset = aliasOffset;
                 } else {
                     created.Reset();
                     ctx->aliasPool->RecordRefused(aliasHeap.Get());
@@ -2167,17 +2312,26 @@ HRESULT MaterializeLazyUmaResource(
     }
 
     if (!placedInAliasPool) {
-        if (heap.Type == D3D12_HEAP_TYPE_DEFAULT && budget &&
-            budget->WouldExceedUmaL1Ceiling(estBytes, isRtOrDs)) {
-            if (budget->WouldExceedUmaL1Ceiling(estBytes, true)) {
-                budget->TriggerReclaimIfNeeded(estBytes);
-            }
-            if (!isRtOrDs && !ctx->isUmaDevice && !budget->IsNonLocalUnderPressure(estBytes) &&
-                budget->WouldExceedUmaL1Ceiling(estBytes, false)) {
-                heap = kSharedL0HeapProps;
-                initialState = D3D12_RESOURCE_STATE_COMMON;
-                spilledNonRtToL0 = true;
-            }
+        if (isBuffer && ctx->allowProjectedFallbackOnAliasDecline) {
+            // AliasPool declined this candidate (vaRej / lateFallback): signal
+            // EnsureNative to attempt WritableBufferFamily projection before
+            // falling back to a standalone committed resource.
+            ctx->allowProjectedFallbackOnAliasDecline = false;
+            return S_FALSE;
+        }
+        // Non-placed fallbacks (vaRej / lateFallback / standalone) own independent
+        // backing storage and MUST stay SinglePhysicalBacking with a unique storage ID.
+        result.aliasBackingTopology = pc_compat::AliasBackingTopology::SinglePhysicalBacking;
+        result.physicalStorageId = pc_compat::ScarlettResource::AllocatePhysicalStorageId();
+        result.aliasHeapOffset = 0ull;
+        // Unified P1-M5 4-class policy: Required resources (Textures, AliasPool, RT/DS)
+        // never spill or refuse; Placeable Copies buffers spill to L0 when over 80% budget.
+        if (isBuffer && !ctx->isGpuOwnedAliasPool && !isRtOrDs &&
+            heap.Type == D3D12_HEAP_TYPE_DEFAULT && !ctx->isUmaDevice && budget &&
+            !budget->MayPlaceInL1(estBytes) && !budget->IsNonLocalUnderPressure(estBytes)) {
+            heap = kSharedL0HeapProps;
+            initialState = D3D12_RESOURCE_STATE_COMMON;
+            spilledNonRtToL0 = true;
         }
 
         D3D12_HEAP_PROPERTIES fallbackHeap = ctx->baseHeap;
@@ -2225,14 +2379,17 @@ HRESULT MaterializeLazyUmaResource(
         MarkScarlettClearResource(created.Get());
     }
     const bool actualIsL1 = IsLocalL1Heap(actualHeap);
-    // Placed alias-pool textures have their UmaL1 budget owned by their shared ID3D12Heap.
-    const HRESULT chargeHr = pc_compat::ScarlettBackingBudgetTag::AttachResource(
-        created.Get(),
-        placedInAliasPool ? std::shared_ptr<pc_compat::ScarlettVramBudget>{} : budget,
-        (placedInAliasPool || !budget) ? 0ull : actualBytes,
-        placedInAliasPool ? false : actualIsL1,
-        life, &RetireNativeResourceIdentity);
-    if (FAILED(chargeHr)) return chargeHr;
+    // Placed alias-pool resources have their PhysicalMemoryPool::AliasPool charge owned
+    // by their shared ID3D12Heap. Standalone committed resources tag via Unified Budget.
+    const HRESULT retireHr = pc_compat::ScarlettBackingBudgetTag::AttachResource(
+        created.Get(), {}, 0ull, false, life, &RetireNativeResourceIdentity);
+    if (FAILED(retireHr)) return retireHr;
+    if (!placedInAliasPool && budget && actualBytes > 0ull) {
+        const auto pool = ClassifyCommittedBudgetPool(actualDesc, actualHeap, ctx->isGpuOwnedAliasPool);
+        const HRESULT tagHr = budget->TagCommittedResource(
+            ctx->desktopDevice.Get(), created.Get(), actualHeap, pool, actualBytes);
+        if (FAILED(tagHr)) return tagHr;
+    }
     if (!placedInAliasPool && budget && actualBytes > 0ull) {
         auto& br = GetUmaL1PlacementBreakdown();
         if (actualIsL1) {
@@ -2258,7 +2415,7 @@ HRESULT MaterializeLazyUmaResource(
             GetUmaL1LiveTracker().Record(created.Get(), UmaLiveKind::L0Spill, actualBytes);
         }
     }
-    if (self.MayMaterializeProjectedBuffer() &&
+    if (!placedInAliasPool && self.MayMaterializeProjectedBuffer() &&
         (actualHeap.Type == D3D12_HEAP_TYPE_DEFAULT || pc_compat::IsGpuOnlyNonLocalBufferHeap(actualHeap)) &&
         initialState == D3D12_RESOURCE_STATE_COMMON) {
         const XMemCompatPhysicalAliasQuery window{self.TitleAddress(), ctx->scarlettDesc.Width};
@@ -2279,7 +2436,7 @@ HRESULT MaterializeLazyUmaResource(
             life->nativeBufferGpuVas.Register(created.Get(), gpuVa, actualDesc.Width);
         }
     }
-    if (!placedInAliasPool) {
+    if (!placedInAliasPool && !ctx->isGpuOwnedAliasPool) {
         if (const UINT64 titleVa = self.TitleAddress(); titleVa != 0ull) {
             if (auto uploader = ctx->umaUploader.lock()) {
                 auto reg = ctx->resourceRegistry.lock();
@@ -2989,13 +3146,12 @@ void FlushPendDecGapXrayIfDue(const pc_compat::ScarlettDescriptorBridge* descrip
     const auto mbVal = [](UINT64 v) noexcept -> double {
         return static_cast<double>(v) / (1024.0 * 1024.0);
     };
-    UINT64 intL1Total = 0ull, intL1Gup = 0ull, staticGeoBar = 0ull, stgTotal = 0ull, hwRtLive = 0ull;
+    UINT64 intL1Total = 0ull, intL1Gup = 0ull, geoCard = 0ull, stgTotal = 0ull, hwRtLive = 0ull;
     pc_compat::ScarlettVramBudget::LiveSubBreakdown subBr{};
     if (const auto budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance()) {
         intL1Total = budget->LiveInternalL1Bytes();
-        const UINT64 totalPooledGup = budget->LivePooledGpuUploadBytes();
-        staticGeoBar = budget->LiveStaticGeoGpuUploadBytes();
-        intL1Gup = (totalPooledGup > staticGeoBar) ? (totalPooledGup - staticGeoBar) : 0ull;
+        intL1Gup = budget->LivePooledGpuUploadBytes();
+        geoCard = budget->LiveGeometryCardBytes();
         stgTotal = budget->StagingBytes();
         hwRtLive = budget->LiveHwRtBytes();
         subBr = budget->SnapshotLiveSubBreakdown();
@@ -3012,7 +3168,7 @@ void FlushPendDecGapXrayIfDue(const pc_compat::ScarlettDescriptorBridge* descrip
         "shdPool(h=%llu r=%llu p=%llu c=%llu ef=%llu maxK=%llu) "
         "umaL1Alloc(rtDs=%.1fMB tex=%.1fMB buf=%.1fMB fam=%.1fMB l0Spill=%.1fMB) "
         "intL1(gup=%.1f shdH=%.1f alias=%.1f dir=%.1f root=%.1f(%.0f/%.0f/%.0f/%.0f#%llu) det=%.1f oth=%.1f) "
-        "geoBar=%.1f hwRt=%.1f stg(slab=%.1f statL0=%.1f ahead=%.1f hwrt=%.1f oth=%.1f)\n",
+        "geo=%.1f hwRt=%.1f stg(slab=%.1f ahead=%.1f hwrt=%.1f oth=%.1f)\n",
         ms(g.unalMissTicks), cnt(g.unalMissCnt),
         ms(g.rawCallTicks), cnt(g.rawCallCnt),
         ms(g.postAcqTicks), cnt(g.postAcqCnt),
@@ -3032,9 +3188,9 @@ void FlushPendDecGapXrayIfDue(const pc_compat::ScarlettDescriptorBridge* descrip
         static_cast<unsigned long long>(subBr.rootPoolLiveCount),
         mbVal(subBr.intL1DetileUavBytes),
         mbVal(intL1Other),
-        mbVal(staticGeoBar),
+        mbVal(geoCard),
         mbVal(hwRtLive),
-        mbVal(subBr.stgSlabPoolBytes), mbVal(subBr.stgStaticSlabL0Bytes), mbVal(subBr.stgTexAheadBytes),
+        mbVal(subBr.stgSlabPoolBytes), mbVal(subBr.stgTexAheadBytes),
         mbVal(subBr.stgHwRtBytes), mbVal(stgOther));
     if (n <= 0) return;
     ULONGLONG prevXrayMs = g.lastMemXrayMs.load(std::memory_order_relaxed);
@@ -3044,16 +3200,8 @@ void FlushPendDecGapXrayIfDue(const pc_compat::ScarlettDescriptorBridge* descrip
             std::array<UINT64, 5> liveByKind{};
             UmaL1LiveTracker::RtDsAliasSummary rtAlias{};
             GetUmaL1LiveTracker().Snapshot(liveByKind, rtAlias);
-            pc_compat::ScarlettAliasPoolHeap::Stats apStats{};
-            {
-                std::shared_ptr<pc_compat::ScarlettAliasPoolHeap> ap;
-                {
-                    auto& slot = GetPrimaryAliasPoolSlot();
-                    std::lock_guard<std::mutex> plock(slot.mutex);
-                    ap = slot.weak.lock();
-                }
-                if (ap) apStats = ap->SnapshotStats();
-            }
+            const pc_compat::ScarlettAliasPoolHeap::Stats apStats =
+                pc_compat::ScarlettAliasPoolHeap::SnapshotPrimaryStats();
             const PrivateCommitXray px = SnapshotPrivateCommitXray();
             const auto srStats = pc_compat::ScarlettResource::SnapshotStats();
             const auto tmStats = pc_compat::ScarlettResource::SnapshotTexMapStats();
@@ -3061,7 +3209,7 @@ void FlushPendDecGapXrayIfDue(const pc_compat::ScarlettDescriptorBridge* descrip
             char line2[2048]{};
             int len2 = std::snprintf(line2, sizeof(line2),
                 "[pc_compat][mem_xray] umaL1Live(rtDs=%.1f tex=%.1f buf=%.1f fam=%.1f l0=%.1f) "
-                "aliasPool(lay=%llu pl=%llu late=%llu/%llu vaRej=%llu capRej=%llu heaps=%llu live=%.1fMB own=%.1fMB ref=%llu) "
+                "aliasPool(gen=%llu rst=%llu lay=%llu pl=%llu(t=%llu b=%llu) late=%llu/%llu vaRej=%llu heaps=%llu live=%.1fMB own=%.1fMB ref=%llu) "
                 "rtDsAlias(cnt=%u live=%.1fMB pfnUniq=%.1fMB noPfn=%.1fMB ovl=%u) "
                 "texMap(tot=%llu def=%llu gpu=%llu rd=%llu rbEnr=%llu/%llu/%lluKB rbCp=%llu/%lluKB rbNz=%llu/%llu rbSk=%llu/%llu/%llu/%llu/%llu/%llu/%llu f0=%.3f) "
                 "priv(tot=%.1f xmem=%.1f sm=%.1f md=%.1f bg=%.1f hg=%.1f exec=%.1f band=%.0f/%.0f/%.0f "
@@ -3070,12 +3218,15 @@ void FlushPendDecGapXrayIfDue(const pc_compat::ScarlettDescriptorBridge* descrip
                 "hiTop=%.0f/%.0f@%llx,%.0f/%.0f@%llx,%.0f/%.0f@%llx,%.0f/%.0f@%llx#%llu lazyBak=%.1f map=%.1f img=%.1f)",
                 mbVal(liveByKind[0]), mbVal(liveByKind[1]), mbVal(liveByKind[2]),
                 mbVal(liveByKind[3]), mbVal(liveByKind[4]),
+                static_cast<unsigned long long>(apStats.currentPlacementGen),
+                static_cast<unsigned long long>(apStats.poolResets),
                 static_cast<unsigned long long>(apStats.layoutsBuilt),
                 static_cast<unsigned long long>(apStats.placedCount),
+                static_cast<unsigned long long>(apStats.placedTextures),
+                static_cast<unsigned long long>(apStats.placedBuffers),
                 static_cast<unsigned long long>(apStats.latePlacedCount),
                 static_cast<unsigned long long>(apStats.lateFallbackCount),
                 static_cast<unsigned long long>(apStats.sameVaRejectedCount),
-                static_cast<unsigned long long>(apStats.capRefusedCount),
                 static_cast<unsigned long long>(apStats.liveHeapCount),
                 mbVal(apStats.liveHeapBytes), mbVal(apStats.cumulativeOwnBytes),
                 static_cast<unsigned long long>(apStats.refusedCount),
@@ -4178,8 +4329,8 @@ void NoteSrvSlotInvalidatedShared(SIZE_T destination) noexcept
     }
 }
 
-UINT64 ScarlettDevice::ComputeMockBackingBytes(ID3D12Device& desktop, const D3D12_RESOURCE_DESC& requested,
-                                               const D3D12_RESOURCE_DESC& native) noexcept
+UINT64 ScarlettDevice::ComputeResourceBackingBytes(ID3D12Device& desktop, const D3D12_RESOURCE_DESC& requested,
+                                                   const D3D12_RESOURCE_DESC& native) noexcept
 {
     UINT64 bytes = 0;
     const auto info = desktop.GetResourceAllocationInfo(1, 1, &native);
@@ -4294,13 +4445,27 @@ HRESULT ScarlettDevice::WrapScarlettResource(ScarlettDevice* self, ID3D12Resourc
     if (outWrapped) {
         *outWrapped = false;
     }
+    static_cast<void>(nativeAllocationL1);
     pc_compat::InstallMappedTextureReadbackHooks();
     RegisterMappedTextureUnmapDevice(self);
     if (self && self->lifecycleState) {
-        const HRESULT chargeHr = pc_compat::ScarlettBackingBudgetTag::AttachResource(
-            native, self->vramBudget, self->vramBudget ? nativeAllocationBytes : 0ull,
-            nativeAllocationL1, self->lifecycleState, &RetireNativeResourceIdentity);
-        if (FAILED(chargeHr)) return chargeHr;
+        const HRESULT retireHr = pc_compat::ScarlettBackingBudgetTag::AttachResource(
+            native, {}, 0ull, false, self->lifecycleState, &RetireNativeResourceIdentity);
+        if (FAILED(retireHr)) return retireHr;
+        if (self->vramBudget && nativeAllocationBytes > 0ull) {
+            D3D12_HEAP_PROPERTIES actualHeap{};
+            const bool gotHeap = SUCCEEDED(native->GetHeapProperties(&actualHeap, nullptr));
+            const D3D12_RESOURCE_DESC natDesc = native->GetDesc();
+            const bool isAliasPool =
+                pc_compat::ScarlettResource::IsResourceOrProxyAliasPoolGpuOwned(native);
+            const auto pool = ClassifyCommittedBudgetPool(natDesc, actualHeap, isAliasPool);
+            const HRESULT tagHr = gotHeap
+                ? self->vramBudget->TagCommittedResource(
+                      self->desktop.Get(), native, actualHeap, pool, nativeAllocationBytes)
+                : self->vramBudget->TagCommittedResource(
+                      self->desktop.Get(), native, pool, nativeAllocationBytes);
+            if (FAILED(tagHr)) return tagHr;
+        }
     }
     const HRESULT wrapHr = pc_compat::ScarlettResource::Wrap(
         native, reinterpret_cast<UINT64>(titleAddress), backingBytes, isDefaultHeap, iid, out,
@@ -4418,9 +4583,26 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
     const UINT64 titleMetadataBytes = isBuffer ? desc->Width :
         (hasScarlettTexLayout ? static_cast<UINT64>(scarlettTexLayout.totalSizeBytes) : 0ull);
     pc_compat::ScarlettXMemRegionMetadata xmemMetadata{};
-    if (titleAddress != nullptr && titleMetadataBytes > 0ull) {
-        xmemMetadata = pc_compat::QueryScarlettXMemRegionMetadata(
-            static_cast<UINT64>(reinterpret_cast<std::uintptr_t>(titleAddress)), titleMetadataBytes);
+    pc_compat::ScarlettXMemReservationInfo xmemResInfo{};
+    if (titleAddress != nullptr) {
+        const UINT64 titleAddrU64 = static_cast<UINT64>(reinterpret_cast<std::uintptr_t>(titleAddress));
+        (void)pc_compat::QueryScarlettXMemReservationInfo(titleAddrU64, xmemResInfo);
+        if (titleMetadataBytes > 0ull) {
+            xmemMetadata = pc_compat::QueryScarlettXMemRegionMetadata(titleAddrU64, titleMetadataBytes);
+        }
+        if (xmemResInfo.isGpuOwnedAliasPool && !xmemMetadata.IsGpuOwnedAliasPoolReservation()) {
+            xmemMetadata.hasOriginalAllocType = true;
+            xmemMetadata.originalAllocType = xmemResInfo.originalAllocType;
+            xmemMetadata.hasXMemFlags = true;
+            xmemMetadata.xmemFlags = xmemResInfo.xmemFlags;
+            xmemMetadata.hasOriginalProtect = true;
+            xmemMetadata.originalProtect = xmemResInfo.originalProtect;
+            xmemMetadata.regionBase = xmemResInfo.regionBase;
+            xmemMetadata.regionSize = xmemResInfo.regionSize;
+            if (xmemMetadata.mappingCategory == pc_compat::ScarlettPhysicalMappingCategory::Unknown) {
+                xmemMetadata.mappingCategory = xmemResInfo.mappingCategory;
+            }
+        }
     }
 
     // Step 3: Build unified placement request and evaluate once with cached adapter features.
@@ -4674,30 +4856,32 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
             ? static_cast<UINT64>(scarlettTexLayout.totalSizeBytes) : 0ull;
         matCtx->backingBytes = backingBytes;
 
-        const bool aliasPoolMappingEligible =
-            xmemMetadata.mappingCategory != pc_compat::ScarlettPhysicalMappingCategory::PrivateCommitted;
+        const bool isGpuOwnedAliasPool = xmemResInfo.isGpuOwnedAliasPool;
+        matCtx->isGpuOwnedAliasPool = isGpuOwnedAliasPool;
+        matCtx->aliasRegionBase = xmemResInfo.regionBase;
+        matCtx->aliasRegionSize = xmemResInfo.regionSize;
+
+        // Register ALL CreateResourceFromAddressX members (RT/DS textures, non-RT/DS
+        // textures, AND pass-lifetime buffers; no 512 KiB floor) inside a GPU-owned
+        // alias-pool reservation (XMemVirtualAlloc 0x2040_2000, 0x23, 0x2404).
         const UINT64 aliasXboxSpanBytes =
-            (!isBuffer && isDefaultHeap && heap.Type == D3D12_HEAP_TYPE_DEFAULT &&
-             initialState == D3D12_RESOURCE_STATE_COMMON &&
-             (isRtOrDs || explicitTitleUav) && aliasPoolMappingEligible)
+            (isGpuOwnedAliasPool && isDefaultHeap && heap.Type == D3D12_HEAP_TYPE_DEFAULT &&
+             initialState == D3D12_RESOURCE_STATE_COMMON)
                 ? ComputeExactAliasPoolXboxSpanBytes(
                       *desc, hasScarlettTexLayout,
                       hasScarlettTexLayout ? static_cast<UINT64>(scarlettTexLayout.totalSizeBytes) : 0ull,
                       estBytes)
                 : 0ull;
         matCtx->aliasXboxSpanBytes = aliasXboxSpanBytes;
-        // Keep small <= 512 KiB targets (exposure/LUT/per-ped UAVs) as zero-initialized
-        // standalone committed resources to avoid aliased-heap reuse/DiscardResource
-        // hazards for negligible (< 1%) alias-pool VRAM savings.
-        constexpr UINT64 kMinAliasPoolSpanBytes = 512ull * 1024ull;
-        if (aliasXboxSpanBytes > kMinAliasPoolSpanBytes) {
+        if (isGpuOwnedAliasPool && aliasXboxSpanBytes > 0ull) {
             if (auto aliasPool = GetOrCreateAliasPoolForDevice(self->desktop.Get())) {
                 const uint64_t cid = aliasPool->RegisterCandidate(
+                    xmemResInfo.regionBase,
+                    xmemResInfo.regionSize,
                     reinterpret_cast<UINT64>(titleAddress),
                     aliasXboxSpanBytes,
                     native,
-                    desc->Format,
-                    /*explicitGpuTarget=*/true);
+                    desc->Format);
                 if (cid != 0ull) {
                     matCtx->aliasPool = std::move(aliasPool);
                     matCtx->aliasCandidateId.store(cid, std::memory_order_release);
@@ -4719,18 +4903,27 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
         spec.estBytes = estBytes;
         spec.initialState = initialState;
         spec.aliasedPoolCandidate = (matCtx->aliasCandidateId.load(std::memory_order_acquire) != 0ull);
+        // Start every lazy resource as SinglePhysicalBacking; AliasPoolGpuOwned is
+        // published ONLY when MaterializeLazyUmaResource actually places it in the
+        // shared alias heap (placedInAliasPool == true).
+        spec.aliasBackingTopology = pc_compat::AliasBackingTopology::SinglePhysicalBacking;
         spec.registry = self->resourceRegistry;
-        // Reserved title VAs may acquire their physical pages before first
-        // use. Family discovery validates the complete mapped windows then.
+        // Reserved title VAs may acquire their physical pages before first use.
+        // Alias-pool buffer candidates try AliasPool placement first and fall back
+        // to WritableBufferFamily only if declined (vaRej / lateFallback), keeping
+        // pool packing AND two-way coherency intact.
         using Mapping = pc_compat::ScarlettPhysicalMappingCategory;
         const auto mapping = xmemMetadata.mappingCategory;
-        spec.mayMaterializeProjectedBuffer = self->lifecycleState && self->lifecycleState->writableBufferFamilies &&
+        const bool eligibleProjectedBuffer =
+            self->lifecycleState && self->lifecycleState->writableBufferFamilies &&
             isBuffer && isDefaultHeap &&
             (heap.Type == D3D12_HEAP_TYPE_DEFAULT || pc_compat::IsGpuOnlyNonLocalBufferHeap(heap)) &&
             initialState == D3D12_RESOURCE_STATE_COMMON && native.Flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS &&
             (mapping == Mapping::DynamicPhysicalPool || mapping == Mapping::AliasedPhysicalSection ||
              mapping == Mapping::StaticGraphicsSection || mapping == Mapping::ReservedOrUnmapped);
-        if (spec.mayMaterializeProjectedBuffer) spec.familyFn = &MaterializeColdUmaBufferFamily;
+        matCtx->allowProjectedFallbackOnAliasDecline = eligibleProjectedBuffer && spec.aliasedPoolCandidate;
+        spec.mayMaterializeProjectedBuffer = eligibleProjectedBuffer && !spec.aliasedPoolCandidate;
+        if (eligibleProjectedBuffer) spec.familyFn = &MaterializeColdUmaBufferFamily;
         D3D12_BARRIER_LAYOUT plannedCastLayout = D3D12_BARRIER_LAYOUT_COMMON;
         spec.plannedPackedHdrCastable =
             pc_compat::TryMapLegacyStateToBarrierLayout(initialState, plannedCastLayout) &&
@@ -4783,22 +4976,14 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
         }
     }
 
-    if (placement.shouldReclaimL1 && self->vramBudget) {
-        self->vramBudget->TriggerReclaimIfNeeded(estBytes);
-    }
     bool spilledNonRtToL0 = false;
-    if (heap.Type == D3D12_HEAP_TYPE_DEFAULT && self->vramBudget &&
-        self->vramBudget->WouldExceedUmaL1Ceiling(estBytes, isRtOrDs)) {
-        if (self->vramBudget->WouldExceedUmaL1Ceiling(estBytes, true)) {
-            self->vramBudget->TriggerReclaimIfNeeded(estBytes);
-        }
-        if (!isRtOrDs && !self->cachedFeatures.isUma &&
-            !self->vramBudget->IsNonLocalUnderPressure(estBytes) &&
-            self->vramBudget->WouldExceedUmaL1Ceiling(estBytes, false)) {
-            heap = kSharedL0HeapProps;
-            initialState = D3D12_RESOURCE_STATE_COMMON;
-            spilledNonRtToL0 = true;
-        }
+    if (isBuffer && !isRtOrDs && !xmemResInfo.isGpuOwnedAliasPool &&
+        heap.Type == D3D12_HEAP_TYPE_DEFAULT && !self->cachedFeatures.isUma &&
+        self->vramBudget && !self->vramBudget->MayPlaceInL1(estBytes) &&
+        !self->vramBudget->IsNonLocalUnderPressure(estBytes)) {
+        heap = kSharedL0HeapProps;
+        initialState = D3D12_RESOURCE_STATE_COMMON;
+        spilledNonRtToL0 = true;
     }
 
     ComPtr<ID3D12Resource> nativeResource;
@@ -4859,7 +5044,7 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
             (isRtOrDs || (native.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0u)) {
             InvalidateUmaTextureCacheForVa(self, reinterpret_cast<UINT64>(titleAddress), (std::max)(backingBytes, estBytes));
         }
-        if (SUCCEEDED(hr)) {
+        if (SUCCEEDED(hr) && !xmemResInfo.isGpuOwnedAliasPool) {
             UploadInitialUmaCpuContents(
                 self->desktop.Get(), self->srvBacking.get(), self->resourceRegistry, self->umaUploader,
                 *nativeResource.Get(), native, *desc, titleAddress,
@@ -4911,7 +5096,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommittedResourceX(
                     ComPtr<ID3D12Resource> nativeRes;
                     if (SUCCEEDED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(nativeRes.GetAddressOf())))) {
                         const auto nativeDesc = nativeRes->GetDesc();
-                        const UINT64 backingBytes = ComputeMockBackingBytes(*self->desktop.Get(), *desc, nativeDesc);
+                        const UINT64 backingBytes = ComputeResourceBackingBytes(*self->desktop.Get(), *desc, nativeDesc);
                         const auto allocInfo = self->desktop->GetResourceAllocationInfo(0u, 1u, &nativeDesc);
                         const UINT64 accountedBytes =
                             (allocInfo.SizeInBytes != 0ull && allocInfo.SizeInBytes != UINT64_MAX)

@@ -383,7 +383,7 @@ ScarlettDescriptorHeap::ScarlettDescriptorHeap(const FARPROC* table, ComPtr<ID3D
     SIZE_T cpuStart, std::shared_ptr<void> mirrorLifetime,
     std::shared_ptr<pc_compat::ScarlettDescriptorBridge> descriptorBridge,
     std::unique_ptr<pc_compat::ScarlettDescriptorBridge::Heap> translatedHeap) noexcept
-    : vtable(table), desktop(std::move(native)), mockCpuStart(cpuStart),
+    : vtable(table), desktop(std::move(native)), placedTitleCpuStart(cpuStart),
       syntheticMirrorLifetime(std::move(mirrorLifetime)), bridge(std::move(descriptorBridge)),
       translated(std::move(translatedHeap))
 {
@@ -527,7 +527,7 @@ SIZE_T STDMETHODCALLTYPE ScarlettDescriptorHeap::CpuStart(ScarlettDescriptorHeap
     if (self->translated) {
         return self->translated->CpuStart();
     }
-    return self->mockCpuStart ? self->mockCpuStart : self->desktop->GetCPUDescriptorHandleForHeapStart().ptr;
+    return self->placedTitleCpuStart ? self->placedTitleCpuStart : self->desktop->GetCPUDescriptorHandleForHeapStart().ptr;
 }
 
 UINT64 STDMETHODCALLTYPE ScarlettDescriptorHeap::GpuStart(ScarlettDescriptorHeap* self)
@@ -535,7 +535,7 @@ UINT64 STDMETHODCALLTYPE ScarlettDescriptorHeap::GpuStart(ScarlettDescriptorHeap
     if (self->translated) {
         return self->translated->GpuStart();
     }
-    return self->mockCpuStart ? self->mockCpuStart : self->desktop->GetGPUDescriptorHandleForHeapStart().ptr;
+    return self->placedTitleCpuStart ? self->placedTitleCpuStart : self->desktop->GetGPUDescriptorHandleForHeapStart().ptr;
 }
 
 UINT STDMETHODCALLTYPE ScarlettDescriptorHeap::GetSamplerBorderColorTableX(

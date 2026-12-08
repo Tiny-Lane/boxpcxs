@@ -1098,14 +1098,10 @@ bool IsRoBlockStillClean(
                     roGuard.IsPageStillClean(blk.peerPage, blk.pfnSlot, blk.roEpoch));
         }
         uint64_t obsGen = blk.observedGlobalMapGen;
-        const bool clean = (blk.aliasCount != 0u && blk.aliasSetHash != 0ull)
-            ? roGuard.IsXmemMappedPageStillClean(
-                  blk.primaryPage, blk.pfnSlot, blk.roEpoch,
-                  blk.physicalId, blk.sectionMapEpoch,
-                  static_cast<uint32_t>(blk.aliasCount), blk.aliasSetHash, obsGen)
-            : roGuard.IsXmemMappedPageStillClean(
-                  blk.primaryPage, blk.pfnSlot, blk.roEpoch,
-                  blk.physicalId, blk.sectionMapEpoch, blk.peerPage, obsGen);
+        const bool clean = roGuard.IsXmemMappedPageStillClean(
+            blk.primaryPage, blk.pfnSlot, blk.roEpoch,
+            blk.physicalId, blk.sectionMapEpoch,
+            static_cast<uint32_t>(blk.aliasCount), blk.aliasSetHash, obsGen);
         if (clean && obsGen > blk.observedGlobalMapGen) {
             blk.observedGlobalMapGen = obsGen;
         }
@@ -4696,9 +4692,126 @@ UmaBufferRefreshResult RefreshUmaBufferRange(
         return result;
     }
     EnsureDirectStorageNotifyConnected();
+
+    ID3D12Resource* const inputResource = nativeBuffer;
+    const bool deferredHotPath =
+        ctx.deferSyncToSubmit && !ctx.forceRescan && ctx.listKey != nullptr && !ctx.isInPlace;
+    const UINT64 bucketGeneration =
+        (ctx.listRecordingGeneration != 0ull) ? ctx.listRecordingGeneration : ctx.listGeneration;
+    ThreadLocalScratch* tlsPtr = nullptr;
+    ThreadLocalScratch::CmdListBindingCache::ListSlot* listCacheSlot = nullptr;
+    size_t cacheSlotIdx = 0u;
+    UINT64 curRegInstGen = 0ull;
+    UINT64 curRegEpoch = 0ull;
+    bool regCacheEligible = (bindingToken == 0ull);
+    if (deferredHotPath && inputResource != nullptr && titleBaseAddr >= 0x10000ull &&
+        rangeBytes != 0ull &&
+        (isProjectedBuffer || nativeBaseOffset == 0ull) &&
+        (!isProjectedBuffer || (bindingToken != 0ull && backingBytes != 0ull &&
+            backingBytes <= UINT64_MAX - nativeBaseOffset &&
+            backingBytes <= UINT64_MAX - titleBaseAddr))) {
+        if (bindingToken != 0ull && ctx.resourceRegistry != nullptr) {
+            curRegEpoch = ctx.resourceRegistry->BufferMutationEpoch();
+            regCacheEligible = ((curRegEpoch & 1ull) == 0ull);
+        }
+        if (regCacheEligible) {
+            tlsPtr = TryGetTlsScratch();
+            if (tlsPtr) {
+                if (bindingToken != 0ull) {
+                    curRegInstGen = tlsPtr->registryTracker.InstanceGenFor(ctx.resourceRegistry);
+                }
+                const UINT64 curResetEp = g_resetEpoch.load(std::memory_order_acquire);
+                const UINT64 curForgetEp = g_listForgetEpoch.load(std::memory_order_acquire);
+                listCacheSlot = &tlsPtr->listBindingCache.AcquireListSlot(
+                    ctx.device, ctx.listKey, ctx.listIdentity, bucketGeneration,
+                    curResetEp, curForgetEp);
+                uint64_t h = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(inputResource)) >> 4u;
+                h ^= bindingToken * 0x9E3779B97F4A7C15ull;
+                h ^= nativeBaseOffset * 0xBF58476D1CE4E5B9ull;
+                h ^= h >> 33u;
+                h *= 0xFF51AFD7ED558CCDull;
+                h ^= h >> 33u;
+                cacheSlotIdx = static_cast<size_t>(h) &
+                    (ThreadLocalScratch::CmdListBindingCache::kSlots - 1u);
+                if (listCacheSlot->slotGen[cacheSlotIdx] == listCacheSlot->entryGen) {
+                    auto& e = listCacheSlot->entries[cacheSlotIdx];
+                    if (e.inputResource == inputResource &&
+                        e.titleBaseAddr == titleBaseAddr &&
+                        e.backingBytes == backingBytes &&
+                        e.bindingToken == bindingToken &&
+                        e.nativeBaseOffset == nativeBaseOffset &&
+                        e.isProjectedBuffer == isProjectedBuffer &&
+                        e.requireGpuReadOnlyUpload == ctx.requireGpuReadOnlyUpload &&
+                        (bindingToken == 0ull ||
+                         (e.registryInstanceGen == curRegInstGen && e.registryEpoch == curRegEpoch))) {
+                        if (e.skipKind != 0u) {
+                            g_stats.calls.fetch_add(1ull, std::memory_order_relaxed);
+                            g_stats.listCacheHits.fetch_add(1ull, std::memory_order_relaxed);
+                            result.status = UmaBufferRefreshStatus::UpToDate;
+                            return result;
+                        }
+                        if (e.clampedSpan == 0ull || offsetBytes >= e.clampedSpan) {
+                            g_stats.calls.fetch_add(1ull, std::memory_order_relaxed);
+                            result.status = UmaBufferRefreshStatus::SkippedInvalid;
+                            return result;
+                        }
+                        const UINT64 endBytes = (rangeBytes <= e.clampedSpan - offsetBytes)
+                            ? (offsetBytes + rangeBytes)
+                            : e.clampedSpan;
+                        if (offsetBytes >= e.coveredBegin && endBytes <= e.coveredEnd) {
+                            g_stats.calls.fetch_add(1ull, std::memory_order_relaxed);
+                            g_stats.memoSkips.fetch_add(1ull, std::memory_order_relaxed);
+                            g_stats.listCacheHits.fetch_add(1ull, std::memory_order_relaxed);
+                            result.status = UmaBufferRefreshStatus::UpToDate;
+                            return result;
+                        }
+                        if (auto rec = e.record.lock()) {
+                            if (rec->alive.load(std::memory_order_acquire) &&
+                                rec->nativeBuffer == e.nativeBuffer) {
+                                const uint8_t curSkip = rec->bindlessSkipKind.load(std::memory_order_acquire);
+                                if (curSkip != 0u) {
+                                    e.skipKind = curSkip;
+                                    g_stats.calls.fetch_add(1ull, std::memory_order_relaxed);
+                                    g_stats.listCacheHits.fetch_add(1ull, std::memory_order_relaxed);
+                                    result.status = UmaBufferRefreshStatus::UpToDate;
+                                    return result;
+                                }
+                                UmaBufferBinding fastBinding;
+                                fastBinding.token = bindingToken;
+                                fastBinding.nativeBaseOffset = nativeBaseOffset;
+                                fastBinding.isProjectedBuffer = isProjectedBuffer;
+                                if (bindingToken != 0ull && ctx.resourceRegistry) {
+                                    fastBinding.registry = ctx.resourceRegistry->weak_from_this();
+                                }
+                                RecordListDeferredBufferRefWithBucket(
+                                    listCacheSlot->bucketOpaque, ctx.device, ctx.listKey,
+                                    ctx.listIdentity, bucketGeneration,
+                                    rec, e.nativeBuffer, titleBaseAddr, backingBytes,
+                                    offsetBytes, endBytes, ctx.requireGpuReadOnlyUpload, fastBinding);
+                                if (offsetBytes <= e.coveredEnd && endBytes >= e.coveredBegin) {
+                                    e.coveredBegin = (std::min)(e.coveredBegin, offsetBytes);
+                                    e.coveredEnd = (std::max)(e.coveredEnd, endBytes);
+                                } else {
+                                    e.coveredBegin = offsetBytes;
+                                    e.coveredEnd = endBytes;
+                                }
+                                g_stats.calls.fetch_add(1ull, std::memory_order_relaxed);
+                                g_stats.memoSkips.fetch_add(1ull, std::memory_order_relaxed);
+                                g_stats.listCacheHits.fetch_add(1ull, std::memory_order_relaxed);
+                                result.status = UmaBufferRefreshStatus::UpToDate;
+                                return result;
+                            }
+                        }
+                        listCacheSlot->slotGen[cacheSlotIdx] = 0u;
+                    }
+                }
+            }
+        }
+    }
+
     ComPtr<ID3D12Resource> unwrappedNative;
+    bool wasWrapped = false;
     if (nativeBuffer) {
-        bool wasWrapped = false;
         if (!pc_compat::UnwrapScarlettNativeResource(nativeBuffer, unwrappedNative, &wasWrapped)) {
             result.status = UmaBufferRefreshStatus::SkippedInvalid;
             return result;
@@ -4740,7 +4853,34 @@ UmaBufferRefreshResult RefreshUmaBufferRange(
             ? UmaBufferRefreshStatus::Error : UmaBufferRefreshStatus::SkippedInvalid;
         return result;
     }
-    if (rec->bindlessSkipKind.load(std::memory_order_acquire) != 0u) {
+    const auto storeListCacheEntry = [&](uint8_t skipKindVal, UINT64 spanVal, UINT64 covBegin, UINT64 covEnd) noexcept {
+        if (!listCacheSlot || (wasWrapped && bindingToken == 0ull)) {
+            return;
+        }
+        if (bindingToken != 0ull &&
+            (!ctx.resourceRegistry || ctx.resourceRegistry->BufferMutationEpoch() != curRegEpoch)) {
+            return;
+        }
+        auto& dst = listCacheSlot->entries[cacheSlotIdx];
+        dst.inputResource = inputResource;
+        dst.nativeBuffer = nativeBuffer;
+        dst.titleBaseAddr = titleBaseAddr;
+        dst.backingBytes = backingBytes;
+        dst.bindingToken = bindingToken;
+        dst.nativeBaseOffset = nativeBaseOffset;
+        dst.clampedSpan = spanVal;
+        dst.coveredBegin = covBegin;
+        dst.coveredEnd = covEnd;
+        dst.registryInstanceGen = curRegInstGen;
+        dst.registryEpoch = curRegEpoch;
+        dst.record = rec;
+        dst.skipKind = skipKindVal;
+        dst.isProjectedBuffer = isProjectedBuffer;
+        dst.requireGpuReadOnlyUpload = ctx.requireGpuReadOnlyUpload;
+        listCacheSlot->slotGen[cacheSlotIdx] = listCacheSlot->entryGen;
+    };
+    if (const uint8_t skipKind = rec->bindlessSkipKind.load(std::memory_order_acquire); skipKind != 0u) {
+        storeListCacheEntry(skipKind, 0ull, 0ull, 0ull);
         result.status = UmaBufferRefreshStatus::UpToDate;
         return result;
     }
@@ -4780,7 +4920,8 @@ UmaBufferRefreshResult RefreshUmaBufferRange(
                 }
             }
         }
-        if (rec->bindlessSkipKind.load(std::memory_order_acquire) != 0u) {
+        if (const uint8_t skipKind = rec->bindlessSkipKind.load(std::memory_order_acquire); skipKind != 0u) {
+            storeListCacheEntry(skipKind, 0ull, 0ull, 0ull);
             result.status = UmaBufferRefreshStatus::UpToDate;
             return result;
         }
@@ -4793,12 +4934,13 @@ UmaBufferRefreshResult RefreshUmaBufferRange(
         const UINT64 endBytes = (rangeBytes <= clampedSpan - offsetBytes)
             ? (offsetBytes + rangeBytes)
             : clampedSpan;
-        const UINT64 bucketGeneration =
-            (ctx.listRecordingGeneration != 0ull) ? ctx.listRecordingGeneration : ctx.listGeneration;
-        RecordListDeferredBufferRef(
+        std::weak_ptr<void> fallbackBucket;
+        RecordListDeferredBufferRefWithBucket(
+            listCacheSlot ? listCacheSlot->bucketOpaque : fallbackBucket,
             ctx.device, ctx.listKey, ctx.listIdentity, bucketGeneration,
             rec, nativeBuffer, titleBaseAddr, backingBytes, offsetBytes, endBytes,
             ctx.requireGpuReadOnlyUpload, binding);
+        storeListCacheEntry(0u, clampedSpan, offsetBytes, endBytes);
         g_stats.memoSkips.fetch_add(1ull, std::memory_order_relaxed);
         result.status = UmaBufferRefreshStatus::UpToDate;
         result.recordedGpuCopy = false;
@@ -4847,143 +4989,37 @@ PfnUmaQueryMappedIdentityRange ResolveUmaQueryMappedIdentityRange() noexcept
 
 } // namespace
 
-bool CollectDeferredUmaSyncRangesForLists(
+void BuildSubmissionUmaPlan(
     ID3D12Device* desktopDevice,
     std::span<const UmaSubmittedListKey> submittedLists,
-    std::vector<DeferredUmaSyncRange>& outRanges) noexcept
+    bool buildReadbackWaitRanges,
+    SubmissionUmaPlan& outPlan) noexcept
 {
-    outRanges.clear();
-    if (!desktopDevice || !UmaBufferRefreshEnabled() || submittedLists.empty()) {
-        return false;
-    }
-    ThreadLocalScratch* const tlsPtr = TryGetTlsScratch();
-    if (!tlsPtr) {
-        return false;
-    }
-    auto& tls = *tlsPtr;
-    CollectDeferredBufferRefsForLists(desktopDevice, submittedLists, tls.submitBatchRefs);
-    if (tls.submitBatchRefs.empty()) {
-        return false;
-    }
-    const auto queryIdentityRange = ResolveUmaQueryMappedIdentityRange();
-    std::array<UmaXMemPageIdentityAbi, 64u> pageIdentities{};
-    std::vector<pc_compat::ReadbackPublicationRange> physScratch;
-    try {
-        outRanges.reserve(tls.submitBatchRefs.size() * 2u);
-        for (const auto& ref : tls.submitBatchRefs) {
-            if (ref.titleBaseAddr < 0x10000ull || ref.end <= ref.begin) {
-                continue;
-            }
-            const UINT64 span = ref.end - ref.begin;
-            if (ref.begin > UINT64_MAX - ref.titleBaseAddr ||
-                span > UINT64_MAX - (ref.titleBaseAddr + ref.begin)) {
-                continue;
-            }
-            const ID3D12Resource* const consumerNative = ref.nativeBuffer;
-            const UINT64 rawBegin = ref.titleBaseAddr + ref.begin;
-            outRanges.push_back(DeferredUmaSyncRange{
-                pc_compat::ReadbackPublicationRange{rawBegin, rawBegin + span}, consumerNative});
-            UINT64 cachedCpuBase = 0ull;
-            if (auto rec = ref.record.lock()) {
-                if (rec->initialized.load(std::memory_order_acquire)) {
-                    cachedCpuBase = rec->cpuBaseAddr;
-                }
-            }
-            if (cachedCpuBase >= 0x10000ull &&
-                cachedCpuBase != ref.titleBaseAddr &&
-                ref.begin <= UINT64_MAX - cachedCpuBase &&
-                span <= UINT64_MAX - (cachedCpuBase + ref.begin)) {
-                const UINT64 cpuBegin = cachedCpuBase + ref.begin;
-                outRanges.push_back(DeferredUmaSyncRange{
-                    pc_compat::ReadbackPublicationRange{cpuBegin, cpuBegin + span}, consumerNative});
-            }
-            // For <= 4 MiB spans (<= 64 x 64 KiB pages), include XMem physical PFN keys
-            // so cross-VA physical aliases match QueueWritebackTimeline::pendingReadbacks_.
-            if (queryIdentityRange && span <= kWholeBufferSyncCapBytes) {
-                UINT32 pageCount = 0u;
-                UINT64 mappingGen = 0ull;
-                if (queryIdentityRange(
-                        rawBegin, static_cast<SIZE_T>(span),
-                        pageIdentities.data(), static_cast<UINT32>(pageIdentities.size()),
-                        &pageCount, &mappingGen) != FALSE &&
-                    pageCount > 0u) {
-                    UINT64 curRaw = rawBegin;
-                    UINT64 rem = span;
-                    for (UINT32 pi = 0u; pi < pageCount && rem > 0ull; ++pi) {
-                        const UINT64 chunk = (std::min)(rem, kTitlePageBytes - (curRaw & (kTitlePageBytes - 1ull)));
-                        const auto& id = pageIdentities[pi];
-                        if (id.cpuVa >= 0x10000ull && id.cpuVa != curRaw && chunk <= UINT64_MAX - id.cpuVa) {
-                            outRanges.push_back(DeferredUmaSyncRange{
-                                pc_compat::ReadbackPublicationRange{id.cpuVa, id.cpuVa + chunk}, consumerNative});
-                        }
-                        if (id.physicalPfn != 0ull) {
-                            physScratch.clear();
-                            pc_compat::AppendReadbackPhysicalRange(
-                                physScratch, id.physicalPfn, id.cpuVa ? id.cpuVa : curRaw, chunk);
-                            for (const auto& pr : physScratch) {
-                                outRanges.push_back(DeferredUmaSyncRange{pr, consumerNative});
-                            }
-                        }
-                        curRaw += chunk;
-                        rem -= chunk;
-                    }
-                }
-            }
-        }
-    } catch (...) {
-        outRanges.clear();
-        return false;
-    }
-    if (outRanges.size() > 1u) {
-        std::sort(outRanges.begin(), outRanges.end(),
-            [](const DeferredUmaSyncRange& a, const DeferredUmaSyncRange& b) noexcept {
-                if (a.range.begin != b.range.begin) return a.range.begin < b.range.begin;
-                return a.nativeBuffer < b.nativeBuffer;
-            });
-        size_t used = 0u;
-        for (const auto& r : outRanges) {
-            if (used > 0u &&
-                outRanges[used - 1u].nativeBuffer == r.nativeBuffer &&
-                r.range.begin <= outRanges[used - 1u].range.end) {
-                outRanges[used - 1u].range.end = (std::max)(outRanges[used - 1u].range.end, r.range.end);
-            } else {
-                outRanges[used++] = r;
-            }
-        }
-        outRanges.resize(used);
-    }
-    return !outRanges.empty();
-}
-
-void SyncDeferredUmaBuffersForLists(
-    ID3D12Device* desktopDevice,
-    std::span<const UmaSubmittedListKey> submittedLists) noexcept
-{
-    if (!desktopDevice || !UmaBufferRefreshEnabled() || submittedLists.empty()) {
+    outPlan.Clear();
+    if (submittedLists.empty()) {
         return;
     }
-    EnsureDirectStorageNotifyConnected();
-    ThreadLocalScratch* const tlsPtr = TryGetTlsScratch();
-    if (!tlsPtr) {
-        return;
-    }
-    auto& tls = *tlsPtr;
     const bool profEnabled = IsUmaPhaseProfileEnabled();
     const UINT64 colStart = profEnabled ? UmaQpcNow() : 0ull;
-    CollectDeferredBufferRefsForLists(desktopDevice, submittedLists, tls.submitBatchRefs);
-    if (tls.submitBatchRefs.empty()) {
+    const bool collectUma = (desktopDevice != nullptr) && UmaBufferRefreshEnabled();
+    ThreadLocalScratch* const tlsPtr = collectUma ? TryGetTlsScratch() : nullptr;
+    std::vector<DeferredBufferRef>* const rawRefs = tlsPtr ? &tlsPtr->submitBatchRefs : nullptr;
+    // Single bucket-lock pass collects BOTH deferred UMA buffer refs and GPU buffer writes.
+    CollectSubmissionBatchForLists(desktopDevice, submittedLists, rawRefs, &outPlan.gpuWrites);
+    MergeGpuWriteRangesInPlace(outPlan.gpuWrites);
+
+    if (!rawRefs || rawRefs->empty()) {
         if (profEnabled) {
             g_stats.profSyncCollectTicks.fetch_add(UmaQpcNow() - colStart, std::memory_order_relaxed);
         }
         return;
     }
 
-    // Sort and coalesce duplicate/overlapping buffer ranges across all lists in the batch.
-    // Only gap-merge disjoint spans on <= 64 KiB buffers or WriteWatch domains (<= 4 MiB)
-    // so SectionOrNoWw / StreamingPool buffers never hash unreferenced gap pages.
-    if (tls.submitBatchRefs.size() > 1u) {
+    auto& refs = *rawRefs;
+    // Sort and coalesce duplicate/overlapping buffer ranges ONCE across the entire batch.
+    if (refs.size() > 1u) {
         std::sort(
-            tls.submitBatchRefs.begin(), tls.submitBatchRefs.end(),
+            refs.begin(), refs.end(),
             [](const DeferredBufferRef& a, const DeferredBufferRef& b) noexcept {
                 if (a.nativeBuffer != b.nativeBuffer) {
                     return a.nativeBuffer < b.nativeBuffer;
@@ -5000,10 +5036,11 @@ void SyncDeferredUmaBuffersForLists(
                 return a.end < b.end;
             });
         size_t writeIdx = 0u;
-        for (size_t i = 0u; i < tls.submitBatchRefs.size(); ) {
-            auto merged = std::move(tls.submitBatchRefs[i++]);
+        for (size_t i = 0u; i < refs.size(); ) {
+            auto merged = std::move(refs[i++]);
             bool allowGapMerge = !merged.requireGpuReadOnlyUpload && merged.backingBytes <= kTitlePageBytes;
-            if (!merged.requireGpuReadOnlyUpload && !allowGapMerge && merged.backingBytes <= kWholeBufferSyncCapBytes) {
+            if (!merged.requireGpuReadOnlyUpload && !allowGapMerge &&
+                merged.backingBytes <= kWholeBufferSyncCapBytes) {
                 if (auto mRec = merged.record.lock()) {
                     const uint8_t dom = mRec->domainSnapshot.load(std::memory_order_acquire);
                     allowGapMerge =
@@ -5011,68 +5048,191 @@ void SyncDeferredUmaBuffersForLists(
                          dom == static_cast<uint8_t>(SyncDomain::NativeWriteWatch));
                 }
             }
-            while (i < tls.submitBatchRefs.size() &&
-                   tls.submitBatchRefs[i].nativeBuffer == merged.nativeBuffer &&
-                   tls.submitBatchRefs[i].titleBaseAddr == merged.titleBaseAddr &&
-                   tls.submitBatchRefs[i].backingBytes == merged.backingBytes &&
-                   tls.submitBatchRefs[i].requireGpuReadOnlyUpload == merged.requireGpuReadOnlyUpload &&
-                   tls.submitBatchRefs[i].binding == merged.binding &&
-                   !tls.submitBatchRefs[i].record.owner_before(merged.record) &&
-                   !merged.record.owner_before(tls.submitBatchRefs[i].record) &&
-                   (allowGapMerge || tls.submitBatchRefs[i].begin <= merged.end)) {
-                merged.begin = (std::min)(merged.begin, tls.submitBatchRefs[i].begin);
-                merged.end = (std::max)(merged.end, tls.submitBatchRefs[i].end);
+            while (i < refs.size() &&
+                   refs[i].nativeBuffer == merged.nativeBuffer &&
+                   refs[i].titleBaseAddr == merged.titleBaseAddr &&
+                   refs[i].backingBytes == merged.backingBytes &&
+                   refs[i].requireGpuReadOnlyUpload == merged.requireGpuReadOnlyUpload &&
+                   refs[i].binding == merged.binding &&
+                   refs[i].recordRaw == merged.recordRaw &&
+                   !refs[i].record.owner_before(merged.record) &&
+                   !merged.record.owner_before(refs[i].record) &&
+                   (allowGapMerge || refs[i].begin <= merged.end)) {
+                merged.begin = (std::min)(merged.begin, refs[i].begin);
+                merged.end = (std::max)(merged.end, refs[i].end);
                 ++i;
             }
             if (merged.end > merged.begin) {
-                tls.submitBatchRefs[writeIdx++] = std::move(merged);
+                refs[writeIdx++] = std::move(merged);
             }
         }
-        tls.submitBatchRefs.resize(writeIdx);
+        refs.resize(writeIdx);
     }
 
-    // Snapshot batch list locally so SyncBufferRangeNow cannot clobber tls.submitBatchRefs.
-    std::vector<DeferredBufferRef> batch;
-    batch.swap(tls.submitBatchRefs);
-    const UINT64 l1Start = profEnabled ? UmaQpcNow() : 0ull;
+    // Pin each coalesced BufferSyncRecord ONCE and filter out dead/non-current/skip entries.
+    try {
+        outPlan.entries.reserve(refs.size());
+        for (auto& ref : refs) {
+            if (ref.end <= ref.begin || !ref.nativeBuffer) {
+                continue;
+            }
+            auto rec = ref.record.lock();
+            if (!rec || !rec->alive.load(std::memory_order_acquire) ||
+                rec->nativeBuffer != ref.nativeBuffer ||
+                rec->bindlessSkipKind.load(std::memory_order_acquire) != 0u ||
+                !ref.binding.IsCurrent(ref.nativeBuffer)) {
+                continue;
+            }
+            outPlan.entries.push_back(SubmissionUmaPlan::Entry{
+                std::move(rec),
+                ref.nativeBuffer,
+                ref.titleBaseAddr,
+                ref.backingBytes,
+                ref.begin,
+                ref.end,
+                ref.requireGpuReadOnlyUpload,
+                std::move(ref.binding)});
+        }
+    } catch (...) {
+        outPlan.entries.clear();
+    }
+    refs.clear();
+
+    outPlan.mappingGen = QueryXMemMappingGenerationFast();
+    if (buildReadbackWaitRanges && !outPlan.entries.empty()) {
+        const auto queryIdentityRange = ResolveUmaQueryMappedIdentityRange();
+        std::array<UmaXMemPageIdentityAbi, 64u> pageIdentities{};
+        std::vector<pc_compat::ReadbackPublicationRange> physScratch;
+        auto& outRanges = outPlan.readbackWaitRanges;
+        try {
+            outRanges.reserve(outPlan.entries.size() * 2u);
+            for (const auto& entry : outPlan.entries) {
+                if (entry.titleBaseAddr < 0x10000ull || entry.end <= entry.begin) {
+                    continue;
+                }
+                const UINT64 span = entry.end - entry.begin;
+                if (entry.begin > UINT64_MAX - entry.titleBaseAddr ||
+                    span > UINT64_MAX - (entry.titleBaseAddr + entry.begin)) {
+                    continue;
+                }
+                const ID3D12Resource* const consumerNative = entry.nativeBuffer;
+                const UINT64 rawBegin = entry.titleBaseAddr + entry.begin;
+                outRanges.push_back(DeferredUmaSyncRange{
+                    pc_compat::ReadbackPublicationRange{rawBegin, rawBegin + span}, consumerNative});
+                UINT64 cachedCpuBase = 0ull;
+                if (entry.record && entry.record->initialized.load(std::memory_order_acquire)) {
+                    cachedCpuBase = entry.record->cpuBaseAddr;
+                }
+                if (cachedCpuBase >= 0x10000ull &&
+                    cachedCpuBase != entry.titleBaseAddr &&
+                    entry.begin <= UINT64_MAX - cachedCpuBase &&
+                    span <= UINT64_MAX - (cachedCpuBase + entry.begin)) {
+                    const UINT64 cpuBegin = cachedCpuBase + entry.begin;
+                    outRanges.push_back(DeferredUmaSyncRange{
+                        pc_compat::ReadbackPublicationRange{cpuBegin, cpuBegin + span}, consumerNative});
+                }
+                if (queryIdentityRange && span <= kWholeBufferSyncCapBytes) {
+                    UINT32 pageCount = 0u;
+                    UINT64 mappingGen = 0ull;
+                    if (queryIdentityRange(
+                            rawBegin, static_cast<SIZE_T>(span),
+                            pageIdentities.data(), static_cast<UINT32>(pageIdentities.size()),
+                            &pageCount, &mappingGen) != FALSE &&
+                        pageCount > 0u) {
+                        UINT64 curRaw = rawBegin;
+                        UINT64 rem = span;
+                        for (UINT32 pi = 0u; pi < pageCount && rem > 0ull; ++pi) {
+                            const UINT64 chunk =
+                                (std::min)(rem, kTitlePageBytes - (curRaw & (kTitlePageBytes - 1ull)));
+                            const auto& id = pageIdentities[pi];
+                            if (id.cpuVa >= 0x10000ull && id.cpuVa != curRaw &&
+                                chunk <= UINT64_MAX - id.cpuVa) {
+                                outRanges.push_back(DeferredUmaSyncRange{
+                                    pc_compat::ReadbackPublicationRange{id.cpuVa, id.cpuVa + chunk},
+                                    consumerNative});
+                            }
+                            if (id.physicalPfn != 0ull) {
+                                physScratch.clear();
+                                pc_compat::AppendReadbackPhysicalRange(
+                                    physScratch, id.physicalPfn, id.cpuVa ? id.cpuVa : curRaw, chunk);
+                                for (const auto& pr : physScratch) {
+                                    outRanges.push_back(DeferredUmaSyncRange{pr, consumerNative});
+                                }
+                            }
+                            curRaw += chunk;
+                            rem -= chunk;
+                        }
+                    }
+                }
+            }
+        } catch (...) {
+            outRanges.clear();
+        }
+        if (outRanges.size() > 1u) {
+            std::sort(outRanges.begin(), outRanges.end(),
+                [](const DeferredUmaSyncRange& a, const DeferredUmaSyncRange& b) noexcept {
+                    if (a.range.begin != b.range.begin) return a.range.begin < b.range.begin;
+                    return a.nativeBuffer < b.nativeBuffer;
+                });
+            size_t used = 0u;
+            for (const auto& r : outRanges) {
+                if (used > 0u &&
+                    outRanges[used - 1u].nativeBuffer == r.nativeBuffer &&
+                    r.range.begin <= outRanges[used - 1u].range.end) {
+                    outRanges[used - 1u].range.end =
+                        (std::max)(outRanges[used - 1u].range.end, r.range.end);
+                } else {
+                    outRanges[used++] = r;
+                }
+            }
+            outRanges.resize(used);
+        }
+    }
+
     if (profEnabled) {
-        g_stats.profSyncCollectTicks.fetch_add(l1Start - colStart, std::memory_order_relaxed);
+        g_stats.profSyncCollectTicks.fetch_add(UmaQpcNow() - colStart, std::memory_order_relaxed);
     }
+}
 
-    // Phase 14 Locality-Bucketed (16 MiB) XMem WriteWatch Drain + Single-Pin Batch Records:
-    // Pin shared_ptr<BufferSyncRecord> ONCE in tlBatchRecs (eliminating duplicate weak_ptr
-    // locks in Loop 2), skip syncMutex completely for non-XmemWriteWatch domains in Loop 1 via
-    // lock-free domainSnapshot, and partition giant XMemVirtualAlloc heaps into 16 MiB vadBase
-    // buckets so disjoint buffers hundreds of MiB apart never drag unrelated CPU-dirty pages
-    // through kernel GetWriteWatch(RESET).
+void ExecuteSubmissionUmaPlan(
+    ID3D12Device* desktopDevice,
+    const SubmissionUmaPlan& plan,
+    bool waitedForReadbacks) noexcept
+{
+    if (!desktopDevice || !UmaBufferRefreshEnabled() || plan.entries.empty()) {
+        return;
+    }
+    EnsureDirectStorageNotifyConnected();
+    const bool profEnabled = IsUmaPhaseProfileEnabled();
+    const UINT64 l1Start = profEnabled ? UmaQpcNow() : 0ull;
+    const UINT64 curXmemGenNow = QueryXMemMappingGenerationFast();
+    const bool revalidateBindings = waitedForReadbacks && (curXmemGenNow != plan.mappingGen);
+
+    // Phase 14 Locality-Bucketed (16 MiB) XMem WriteWatch Drain over already-pinned entries.
     static thread_local std::vector<pc_compat::ScarlettWriteWatchJournal::XmemPageRange> tlXmemRanges;
     static thread_local std::vector<uint8_t> tlXmemSpanOk;
     static thread_local std::vector<size_t> tlBatchToXmemIdx;
-    static thread_local std::vector<std::shared_ptr<BufferSyncRecord>> tlBatchRecs;
-    struct BatchRecClearGuard {
-        std::vector<std::shared_ptr<BufferSyncRecord>>& recs;
-        ~BatchRecClearGuard() noexcept { recs.clear(); }
-    } batchRecGuard{tlBatchRecs};
+    static thread_local std::vector<uint8_t> tlEntryLive;
     tlXmemRanges.clear();
-    tlBatchRecs.clear();
     bool hasDrainMask = false;
     try {
-        tlBatchToXmemIdx.assign(batch.size(), SIZE_MAX);
-        tlBatchRecs.resize(batch.size());
+        tlBatchToXmemIdx.assign(plan.entries.size(), SIZE_MAX);
+        tlEntryLive.assign(plan.entries.size(), 0u);
         hasDrainMask = true;
     } catch (...) {
         tlBatchToXmemIdx.clear();
-        tlBatchRecs.clear();
+        tlEntryLive.clear();
     }
-    for (size_t i = 0u; hasDrainMask && i < batch.size(); ++i) {
-        const auto& ref = batch[i];
-        auto rec = ref.record.lock();
+    for (size_t i = 0u; hasDrainMask && i < plan.entries.size(); ++i) {
+        const auto& entry = plan.entries[i];
+        const auto& rec = entry.record;
         if (!rec || !rec->alive.load(std::memory_order_acquire) ||
-            rec->nativeBuffer != ref.nativeBuffer || ref.end <= ref.begin ||
-            !ref.binding.IsCurrent(ref.nativeBuffer)) {
+            rec->nativeBuffer != entry.nativeBuffer || entry.end <= entry.begin ||
+            rec->bindlessSkipKind.load(std::memory_order_acquire) != 0u ||
+            (revalidateBindings && !entry.binding.IsCurrent(entry.nativeBuffer))) {
             continue;
         }
-        tlBatchRecs[i] = rec;
+        tlEntryLive[i] = 1u;
         const uint8_t domSnap = rec->domainSnapshot.load(std::memory_order_acquire);
         if (domSnap != static_cast<uint8_t>(SyncDomain::XmemWriteWatch) &&
             domSnap != static_cast<uint8_t>(SyncDomain::Unclassified)) {
@@ -5080,8 +5240,8 @@ void SyncDeferredUmaBuffersForLists(
         }
         std::shared_lock<std::shared_mutex> sl(rec->syncMutex);
         if (!rec->alive.load(std::memory_order_acquire) ||
-            rec->nativeBuffer != ref.nativeBuffer ||
-            (ref.binding.token != 0ull && rec->binding != ref.binding) ||
+            rec->nativeBuffer != entry.nativeBuffer ||
+            (entry.binding.token != 0ull && rec->binding != entry.binding) ||
             rec->effectiveSpan == 0ull) {
             continue;
         }
@@ -5099,9 +5259,6 @@ void SyncDeferredUmaBuffersForLists(
                    rec->initialized.load(std::memory_order_acquire) &&
                    rec->titleBaseAddr >= 0x10000ull &&
                    rec->effectiveSpan <= SIZE_MAX) {
-            // Probe XMem WriteWatch read-only without mutating domain/roBlocks before
-            // Loop 2's InitializeBufferRecordLocked runs, so newly-seen XmemWriteWatch
-            // buffers join Loop 1's single batched DrainXmemRangesToRadix cleanly.
             UINT64 probeCpu = 0ull;
             if (ResolveContiguousCpuRange(rec->titleBaseAddr, rec->effectiveSpan, probeCpu) &&
                 probeCpu >= 0x10000ull &&
@@ -5130,8 +5287,8 @@ void SyncDeferredUmaBuffersForLists(
         UINT64 drainBegin = 0ull;
         UINT64 drainEnd = rec->effectiveSpan;
         if (useBlockSlice) {
-            const UINT64 reqBegin = (std::min)(ref.begin, rec->effectiveSpan);
-            const UINT64 reqEnd = (std::min)(ref.end, rec->effectiveSpan);
+            const UINT64 reqBegin = (std::min)(entry.begin, rec->effectiveSpan);
+            const UINT64 reqEnd = (std::min)(entry.end, rec->effectiveSpan);
             if (reqEnd <= reqBegin) {
                 continue;
             }
@@ -5154,9 +5311,6 @@ void SyncDeferredUmaBuffersForLists(
             const UINT64 spanEnd = (spanLen <= UINT64_MAX - spanStart)
                 ? (spanStart + spanLen)
                 : UINT64_MAX;
-            // Giant (>= 16 MiB) spans stay unmerged (vadKey=0) so they never drag
-            // neighboring small buffers into one huge GetWriteWatch probe; smaller
-            // spans pass xmemVadBase for bounded coalescing in DrainXmemRangesToRadix.
             constexpr UINT64 kMaxCoalescedSpanBytes = 16ull << 20u;
             const UINT64 vadKey =
                 (spanLen < kMaxCoalescedSpanBytes &&
@@ -5214,22 +5368,21 @@ void SyncDeferredUmaBuffersForLists(
     UmaBufferRefreshContext batchCtx{};
     batchCtx.device = desktopDevice;
     batchCtx.deferGpuCopyToPrologue = true;
-    // Budget counts VirtualProtect SYSCALLS (each batched contiguous syscall arms up to
-    // 128 64-KiB pages = 8 MiB -> up to 192 MiB/submit with <= 24 syscalls; bottom 12
-    // syscalls are reserved for virgin cold blocks so faulting buffers never starve them).
     constexpr uint32_t kMaxRoArmSyscallsPerSubmit = 24u;
     uint32_t submitRoArmBudget = kMaxRoArmSyscallsPerSubmit;
-    for (size_t i = 0u; i < batch.size(); ++i) {
-        const auto& ref = batch[i];
-        std::shared_ptr<BufferSyncRecord> rec = (hasDrainMask && i < tlBatchRecs.size())
-            ? tlBatchRecs[i]
-            : ref.record.lock();
-        if (!rec || !rec->alive.load(std::memory_order_acquire) ||
-            rec->nativeBuffer != ref.nativeBuffer || ref.end <= ref.begin) {
-            continue;
+    for (size_t i = 0u; i < plan.entries.size(); ++i) {
+        const auto& entry = plan.entries[i];
+        if (hasDrainMask && i < tlEntryLive.size()) {
+            if (tlEntryLive[i] == 0u) {
+                continue;
+            }
+        } else {
+            if (!entry.record || !entry.record->alive.load(std::memory_order_acquire) ||
+                entry.record->nativeBuffer != entry.nativeBuffer || entry.end <= entry.begin ||
+                (revalidateBindings && !entry.binding.IsCurrent(entry.nativeBuffer))) {
+                continue;
+            }
         }
-        // Pass preDrainedRadixEpoch for EVERY individual XMem span that drained cleanly
-        // above; only newly-classified or failed-probe spans pass 0 to re-drain/reclassify.
         uint64_t preDrained = 0ull;
         if (drainEpoch != 0ull && hasDrainMask && i < tlBatchToXmemIdx.size()) {
             const size_t xIdx = tlBatchToXmemIdx[i];
@@ -5237,10 +5390,10 @@ void SyncDeferredUmaBuffersForLists(
                 preDrained = drainEpoch;
             }
         }
-        batchCtx.requireGpuReadOnlyUpload = ref.requireGpuReadOnlyUpload;
+        batchCtx.requireGpuReadOnlyUpload = entry.requireGpuReadOnlyUpload;
         static_cast<void>(SyncBufferRangeNow(
-            batchCtx, rec, ref.binding, ref.nativeBuffer, ref.titleBaseAddr, ref.backingBytes,
-            ref.begin, ref.end - ref.begin, preDrained, &submitRoArmBudget,
+            batchCtx, entry.record, entry.binding, entry.nativeBuffer, entry.titleBaseAddr,
+            entry.backingBytes, entry.begin, entry.end - entry.begin, preDrained, &submitRoArmBudget,
             &batchSync, &batchStats));
     }
     if (batchStats.writeWatchSkips != 0ull) {

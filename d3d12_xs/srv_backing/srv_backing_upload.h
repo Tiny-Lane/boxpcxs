@@ -633,37 +633,63 @@ inline UINT64 RoundUploadRecycleBucketBytes(UINT64 allocBytes) noexcept
 }
 
 struct UmaBufferSlabPoolStats {
-    uint64_t liveStaticSlabs = 0ull;
-    uint64_t peakStaticSlabs = 0ull;
-    uint64_t maxStaticSlabs = 0ull;
-    uint64_t liveStaticBarBytes = 0ull;
-    uint64_t liveStaticL0Bytes = 0ull;
-    uint64_t liveDynamicSlabs = 0ull;
-    uint64_t detachedSlabs = 0ull;
-    uint64_t detachedStaticSlabs = 0ull;
+    // Dynamic-ring counters read by descriptor revival and telemetry.
+    uint64_t liveDynamicSlabs = 0ull;      // Active transient mutating UPLOAD slabs (<= 8 x 4 MiB)
+    uint64_t detachedSlabs = 0ull;         // Dynamic slabs awaiting mirror flush
     uint64_t totalDynDetached = 0ull;
-    uint64_t staticRotated = 0ull;
-    uint64_t staticRotatedLiveDirect = 0ull;
-    uint64_t staticCapSpills = 0ull;
-    uint64_t staticNonLocalRejects = 0ull;
     uint64_t exactHits = 0ull;
     uint64_t coverHits = 0ull;
     uint64_t largeCoverHits = 0ull;
     uint64_t missStatic = 0ull;
     uint64_t missDynamic = 0ull;
     uint64_t promotedPages = 0ull;
-    uint64_t staticReclaimed = 0ull;
+    uint64_t staticReclaimed = 0ull;       // Static pieces freed via XMem unmap / mutation retire
     uint64_t staticCopiedBytes = 0ull;
     uint64_t dynamicCopiedBytes = 0ull;
+    // P0-M3 Sparse Geometry Buffer metrics (256 MiB Reserved arenas + 4 MiB chunks).
+    uint64_t sparseArenas = 0ull;
+    uint64_t sparseMappedChunks = 0ull;
+    uint64_t sparsePeakMappedChunks = 0ull;
+    uint64_t sparseMappedBytes = 0ull;
+    uint64_t sparseUsedBytes = 0ull;
+    uint64_t sparseFreeBytes = 0ull;
+    uint64_t sparseLivePieces = 0ull;
+    uint64_t sparseRestingPieces = 0ull;
+    uint64_t sparseChunksUnmapped = 0ull;
+    uint64_t sparseHeapBytes = 0ull;
+    uint64_t sparseUploadRingBytes = 0ull;
+    uint64_t sparseXmemReclaimed = 0ull;
+    uint64_t sparseMutatedRetired = 0ull;
+    uint64_t sparseHwFallback = 0ull;
 };
 
 UINT64 TrimUmaBufferSlabPoolForOwner(
     const void* ownerResolver, bool fullReset = false, bool aggressive = false, bool urgentDetached = false) noexcept;
 void FlushUmaBufferSlabPoolDetachedForOwner(const void* ownerResolver, UINT64 curXmemGen = 0ull) noexcept;
+// Metadata-only invalidation (mapTitleRanges / unmapCpuRanges / CreateUmaResource):
+// clears CPU lookup caches ONLY and NEVER retires or frees live GPU sparse offsets.
 void InvalidateUmaBufferSlabPoolRanges(const std::pair<UINT64, UINT64>* ranges, size_t count) noexcept;
-bool IsColdStaticSlabEvictionInProgress() noexcept;
+// Confirmed XMem unmap retirement: clears lookup metadata AND retires intersecting
+// static sparse pieces into the 3D-frame + ms + descriptor-purge gated resting queue.
+// Call ONLY on confirmed unmapTitleRanges AFTER descBridge->PurgeUnmappedNativeViews(...).
+void RetireUnmappedUmaBufferSlabRanges(const std::pair<UINT64, UINT64>* ranges, size_t count) noexcept;
+// Advances the sparse geometry 3D scene-frame retirement clock.
+// Call ONLY on confirmed 3D scene presents (never on 1 ms UI-only PresentX frames).
+void NotifyUmaBufferSlab3dPresent(UINT64 scene3dFrameIndex = 0ull) noexcept;
+// Drains retired VA ranges awaiting descriptor-mirror purge:
+// - outUnmapPurgeRanges: dead XMem-unmapped ranges for PurgeUnmappedNativeViews ONLY.
+// - outMutationRebindRanges (optional): in-place CPU-mutated ranges still readable in XMem
+//   that need NotifyTitleVaResourceCreated so cached descriptors re-decode into dynamic tier.
+// Returns a monotonic batch token to pass to AcknowledgeUmaBufferSlabDescriptorPurge once purged.
+UINT64 DrainUmaBufferSlabDescriptorPurgeRanges(
+    std::vector<std::pair<UINT64, UINT64>>& outUnmapPurgeRanges,
+    std::vector<std::pair<UINT64, UINT64>>* outMutationRebindRanges = nullptr) noexcept;
+void AcknowledgeUmaBufferSlabDescriptorPurge(UINT64 purgeSeq) noexcept;
 UINT64 GetUmaBufferSlabBytes() noexcept;
 UmaBufferSlabPoolStats SnapshotUmaBufferSlabPoolStats() noexcept;
+HRESULT FlushSparseGeometryUploadsCpuWait(ID3D12Device* device) noexcept;
+using BufferSlabClockMsFn = ULONGLONG(*)() noexcept;
+void SetUmaBufferSlabPoolClock(BufferSlabClockMsFn fn) noexcept;
 
 // Bounded, persistently-mapped, size-bucketed recycle pool for large (>= 64 KiB)
 // UMA UPLOAD buffers evicted from GetOrCreateUploadBuffer.

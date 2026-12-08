@@ -90,9 +90,9 @@ struct TranslationCacheTelemetry {
 [[nodiscard]] bool DeviceSupportsRaytracingTier11Cached(ID3D12Device* device) noexcept;
 
 // Deterministic per-device static sampler priming registry.
-// Mirrors VIctory-NVIDIA's primed_places scheme: a static-sampler PSO may only
-// use a cross-process deterministic "_ss" PipelineLibrary key when every static
-// sampler in its root signature was primed in canonical order on this device.
+// A static-sampler PSO may only use a cross-process deterministic "_ss"
+// PipelineLibrary key when every static sampler in its root signature was
+// primed in canonical order on this device.
 void RecordPrimedStaticSamplersForDevice(
     ID3D12Device* device,
     std::span<const StaticSamplerWords> orderedWords) noexcept;

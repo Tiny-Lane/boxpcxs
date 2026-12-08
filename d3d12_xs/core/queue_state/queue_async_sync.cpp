@@ -2668,7 +2668,7 @@ HRESULT QueueWritebackTimeline::WaitForOverlappingReadbacks(
                     continue;
                 }
             }
-            // Match LARP touches_other: a deferred UMA refresh of consumerNative only
+            // Cross-resource overlap rule: a deferred UMA refresh of consumerNative only
             // conflicts with an in-flight readback produced by a DIFFERENT native resource
             // (cross-resource/cross-alias GPU->CPU->GPU). Same-resource readbacks never
             // need re-uploading onto the resource that already holds those GPU bytes.

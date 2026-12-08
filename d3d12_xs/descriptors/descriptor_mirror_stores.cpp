@@ -8,6 +8,23 @@ namespace pc_compat {
 
 namespace {
 
+inline LONGLONG QpcNowLocal() noexcept
+{
+    LARGE_INTEGER li{};
+    ::QueryPerformanceCounter(&li);
+    return li.QuadPart;
+}
+
+inline LONGLONG QpcTicksForTenthMsLocal(LONGLONG tenthsMs) noexcept
+{
+    static const LONGLONG s_freq = []() noexcept {
+        LARGE_INTEGER f{};
+        ::QueryPerformanceFrequency(&f);
+        return (f.QuadPart > 0LL) ? f.QuadPart : 10000000LL;
+    }();
+    return (s_freq * tenthsMs) / 10000LL;
+}
+
 UINT64 BufferViewFirstElementBytes(DXGI_FORMAT format, UINT structuredStride, bool isRaw) noexcept
 {
     if (structuredStride != 0u) return static_cast<UINT64>(structuredStride);
@@ -1119,6 +1136,7 @@ ScarlettDescriptorBridge::PendingRawHistoryStore::~PendingRawHistoryStore() noex
         shard.entryCount = 0u;
     }
     for (auto& chunk : chunks_) delete[] chunk.exchange(nullptr, std::memory_order_relaxed);
+    for (auto& fchunk : fastChunks_) delete[] fchunk.exchange(nullptr, std::memory_order_relaxed);
     delete[] clockBits_.exchange(nullptr, std::memory_order_relaxed);
 }
 
@@ -1228,12 +1246,23 @@ uint32_t ScarlettDescriptorBridge::PendingRawHistoryStore::InternContent(bool is
     const size_t idx = static_cast<size_t>(slotIdx);
     Heap::PendingRawSlot* chunk = EnsureChunk(idx >> kChunkShift);
     if (!chunk) return 0u;
+    FastResolvedEntry* fastChunk = EnsureFastChunk(idx >> kChunkShift);
     if (allocatedFresh) static_cast<void>(EnsureClockBits());
     uint32_t newId = 0u;
     auto writeSlotPayload = [&](Heap::PendingRawSlot& dst) noexcept {
         const uint32_t prevGen = DecodeGen(static_cast<uint32_t>(dst.seq >> 32u));
         const uint32_t nextGen = (prevGen == 0u || prevGen >= kGenMask) ? 1u : (prevGen + 1u);
         newId = EncodeContentId(slotIdx, nextGen);
+        if (fastChunk) {
+            FastResolvedEntry& fe = fastChunk[idx & kChunkMask];
+            const uint64_t v = fe.ver.load(std::memory_order_relaxed);
+            fe.ver.store(v + 1ull, std::memory_order_release);
+            fe.contentId.store(0u, std::memory_order_relaxed);
+            fe.metaPacked.store(0u, std::memory_order_relaxed);
+            fe.classPacked.store(0u, std::memory_order_relaxed);
+            fe.epoch.store(0ull, std::memory_order_relaxed);
+            fe.ver.store(v + 2ull, std::memory_order_release);
+        }
         std::memcpy(dst.resBytes, resBytes, resLen);
         if (resLen < sizeof(dst.resBytes)) std::memset(dst.resBytes + resLen, 0, sizeof(dst.resBytes) - resLen);
         std::memcpy(dst.viewBytes, viewBytes, viewLen);
@@ -1339,6 +1368,79 @@ bool ScarlettDescriptorBridge::PendingRawHistoryStore::TryLookupMaterializedStat
     if (outStamp) *outStamp = {};
     const uint32_t contentId = static_cast<uint32_t>(seq >> 32u);
     const size_t idx = DecodeSlotIdx(contentId);
+    if (contentId != 0u && DecodeGen(contentId) != 0u) {
+        const size_t chunkIdx = idx >> kChunkShift;
+        if (chunkIdx < fastChunks_.size()) {
+            if (const FastResolvedEntry* const fchunk = fastChunks_[chunkIdx].load(std::memory_order_acquire)) {
+                const FastResolvedEntry& fe = fchunk[idx & kChunkMask];
+                const uint64_t v1 = fe.ver.load(std::memory_order_acquire);
+                if (v1 != 0ull && (v1 & 1ull) == 0ull) {
+                    const uint32_t cid = fe.contentId.load(std::memory_order_relaxed);
+                    const uint32_t meta = fe.metaPacked.load(std::memory_order_relaxed);
+                    const uint32_t cls = fe.classPacked.load(std::memory_order_relaxed);
+                    const uint64_t ep = fe.epoch.load(std::memory_order_relaxed);
+                    const uint32_t kindGen = fe.kindAndGen.load(std::memory_order_relaxed);
+                    const uint32_t recId = fe.recordId.load(std::memory_order_relaxed);
+                    const uint32_t stride = fe.encodedStride.load(std::memory_order_relaxed);
+                    const uint64_t cHash = fe.contentHash.load(std::memory_order_relaxed);
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    if (fe.ver.load(std::memory_order_relaxed) == v1) {
+                        if (cid != contentId || ep == 0ull) return false;
+                        const uint8_t st = static_cast<uint8_t>((meta >> 28u) & 0xFu);
+                        if (st != Heap::kPendingStateMaterializedOk &&
+                            st != Heap::kPendingStateMaterializedNull) {
+                            return false;
+                        }
+                        const uint16_t gShard = static_cast<uint16_t>(meta & 0xFFFFu);
+                        const uint8_t epMode = static_cast<uint8_t>((meta >> 16u) & 0xFu);
+                        const uint8_t vShard = static_cast<uint8_t>((meta >> 20u) & 0xFFu);
+                        const uint8_t nullBucket = static_cast<uint8_t>((cls >> 8u) & 0xFFu);
+                        bool epCurrent = false;
+                        switch (epMode) {
+                        case kPendingRawEpochModeShardOk:
+                            epCurrent = bridge.ReadPendingRawVaEpoch(static_cast<uint16_t>(vShard)) == ep;
+                            break;
+                        case kPendingRawEpochModeShardNull:
+                            epCurrent = bridge.ReadPendingRawVaEpoch(static_cast<uint16_t>(vShard)) == ep &&
+                                        bridge.CurrentNullRetryBucket8() == nullBucket;
+                            break;
+                        case kPendingRawEpochModeZeroVa:
+                            epCurrent = bridge.ReadPendingRawVaEpoch(kPendingRawVaShardZeroVa) == ep;
+                            break;
+                        case kPendingRawEpochModeGlobalInv:
+                            epCurrent = bridge.vaInvalidationEpoch_.load(std::memory_order_acquire) == ep;
+                            break;
+                        default:
+                            epCurrent = bridge.vaTopologyEpoch_.load(std::memory_order_acquire) == ep;
+                            break;
+                        }
+                        if (!epCurrent) return false;
+                        if (st == Heap::kPendingStateMaterializedOk) {
+                            if (kindGen == 0u) return false;
+                            outState = Heap::kPendingStateMaterializedOk;
+                            outToken.magic = kCpuMirrorTokenMagic;
+                            outToken.kindAndGen = kindGen;
+                            outToken.view.recordId = recId;
+                            outToken.view.encodedStride = stride;
+                            outToken.view.contentHash = cHash;
+                            outToken.view.reserved = 0ull;
+                            if (outStamp) {
+                                *outStamp = PendingRawEpochStamp{ep, gShard, epMode, vShard, nullBucket};
+                            }
+                            TouchClockBit(idx);
+                            return true;
+                        }
+                        outState = Heap::kPendingStateMaterializedNull;
+                        if (outStamp) {
+                            *outStamp = PendingRawEpochStamp{ep, gShard, epMode, vShard, nullBucket};
+                        }
+                        TouchClockBit(idx);
+                        return true;
+                    }
+                }
+            }
+        }
+    }
     const auto* chunk = ResolvePendingChunk(chunks_, contentId, DecodeGen(contentId), idx, kChunkShift);
     if (!chunk) return false;
     std::shared_lock elock(entryStripes_[idx & (kEntryStripes - 1u)].lock);
@@ -1363,9 +1465,81 @@ bool ScarlettDescriptorBridge::PendingRawHistoryStore::TryLookupMaterializedStat
     return false;
 }
 
+bool ScarlettDescriptorBridge::PendingRawHistoryStore::TryFastInspectBufferSrv(
+    uint64_t seq, const ScarlettDescriptorBridge& bridge,
+    uint8_t& outFastClass, CpuMirrorToken& outToken, PendingRawEpochStamp* outStamp) const noexcept
+{
+    outFastClass = kFastClassUnknown;
+    outToken = {};
+    if (outStamp) *outStamp = {};
+    const uint32_t contentId = static_cast<uint32_t>(seq >> 32u);
+    if (contentId == 0u || DecodeGen(contentId) == 0u) return false;
+    const size_t idx = DecodeSlotIdx(contentId);
+    const size_t chunkIdx = idx >> kChunkShift;
+    if (chunkIdx >= fastChunks_.size()) return false;
+    const FastResolvedEntry* const fchunk = fastChunks_[chunkIdx].load(std::memory_order_acquire);
+    if (!fchunk) return false;
+    const FastResolvedEntry& fe = fchunk[idx & kChunkMask];
+    const uint64_t v1 = fe.ver.load(std::memory_order_acquire);
+    if (v1 == 0ull || (v1 & 1ull) != 0ull) return false;
+    const uint32_t cid = fe.contentId.load(std::memory_order_relaxed);
+    const uint32_t meta = fe.metaPacked.load(std::memory_order_relaxed);
+    const uint32_t cls = fe.classPacked.load(std::memory_order_relaxed);
+    const uint64_t ep = fe.epoch.load(std::memory_order_relaxed);
+    const uint32_t kindGen = fe.kindAndGen.load(std::memory_order_relaxed);
+    const uint32_t recId = fe.recordId.load(std::memory_order_relaxed);
+    const uint32_t stride = fe.encodedStride.load(std::memory_order_relaxed);
+    const uint64_t cHash = fe.contentHash.load(std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if (fe.ver.load(std::memory_order_relaxed) != v1) return false;
+    if (cid != contentId || ep == 0ull) return false;
+    const uint8_t fc = static_cast<uint8_t>(cls & 0xFFu);
+    if (fc == kFastClassUnknown) return false;
+    const uint16_t gShard = static_cast<uint16_t>(meta & 0xFFFFu);
+    const uint8_t epMode = static_cast<uint8_t>((meta >> 16u) & 0xFu);
+    const uint8_t vShard = static_cast<uint8_t>((meta >> 20u) & 0xFFu);
+    const uint8_t nullBucket = static_cast<uint8_t>((cls >> 8u) & 0xFFu);
+    bool epCurrent = false;
+    switch (epMode) {
+    case kPendingRawEpochModeShardOk:
+        epCurrent = bridge.ReadPendingRawVaEpoch(static_cast<uint16_t>(vShard)) == ep;
+        break;
+    case kPendingRawEpochModeShardNull:
+        epCurrent = bridge.ReadPendingRawVaEpoch(static_cast<uint16_t>(vShard)) == ep &&
+                    bridge.CurrentNullRetryBucket8() == nullBucket;
+        break;
+    case kPendingRawEpochModeZeroVa:
+        epCurrent = bridge.ReadPendingRawVaEpoch(kPendingRawVaShardZeroVa) == ep;
+        break;
+    case kPendingRawEpochModeGlobalInv:
+        epCurrent = bridge.vaInvalidationEpoch_.load(std::memory_order_acquire) == ep;
+        break;
+    default:
+        epCurrent = bridge.vaTopologyEpoch_.load(std::memory_order_acquire) == ep;
+        break;
+    }
+    if (!epCurrent) return false;
+    if (fc == kFastClassBufferSrv) {
+        if (kindGen == 0u) return false;
+        outToken.magic = kCpuMirrorTokenMagic;
+        outToken.kindAndGen = kindGen;
+        outToken.view.recordId = recId;
+        outToken.view.encodedStride = stride;
+        outToken.view.contentHash = cHash;
+        outToken.view.reserved = 0ull;
+    }
+    outFastClass = fc;
+    if (outStamp) {
+        *outStamp = PendingRawEpochStamp{ep, gShard, epMode, vShard, nullBucket};
+    }
+    TouchClockBit(idx);
+    return true;
+}
+
 bool ScarlettDescriptorBridge::PendingRawHistoryStore::UpdateMaterialized(
     uint64_t seq, bool ok, const CpuMirrorToken& realToken,
-    const ScarlettDescriptorBridge& bridge, const PendingRawEpochStamp& stamp) noexcept
+    const ScarlettDescriptorBridge& bridge, const PendingRawEpochStamp& stamp,
+    uint8_t fastClass) noexcept
 {
     const uint32_t contentId = static_cast<uint32_t>(seq >> 32u);
     if (contentId == 0u || DecodeGen(contentId) == 0u) {
@@ -1374,6 +1548,7 @@ bool ScarlettDescriptorBridge::PendingRawHistoryStore::UpdateMaterialized(
     const size_t idx = DecodeSlotIdx(contentId);
     auto* chunk = ResolvePendingChunk(chunks_, contentId, DecodeGen(contentId), idx, kChunkShift);
     if (!chunk) return false;
+    FastResolvedEntry* fchunk = EnsureFastChunk(idx >> kChunkShift);
     std::unique_lock elock(entryStripes_[idx & (kEntryStripes - 1u)].lock);
     // ResetToPending uses this same stripe; a stale decode must not resurrect an invalidated entry.
     if (!bridge.IsPendingRawGuardCurrent(stamp.guardShard, stamp.epoch)) return false;
@@ -1381,7 +1556,35 @@ bool ScarlettDescriptorBridge::PendingRawHistoryStore::UpdateMaterialized(
     if (static_cast<uint32_t>(dst.seq >> 32u) != contentId) return true;
     dst.cachedMirrorToken = realToken;
     dst.SetMaterializedEpoch(stamp.epoch, stamp.epochMode, stamp.vaShard, stamp.nullRetryBucket);
-    dst.state = ok ? Heap::kPendingStateMaterializedOk : Heap::kPendingStateMaterializedNull;
+    const uint8_t nextState = ok ? Heap::kPendingStateMaterializedOk : Heap::kPendingStateMaterializedNull;
+    dst.state = nextState;
+    if (fchunk) {
+        FastResolvedEntry& fe = fchunk[idx & kChunkMask];
+        const bool tokenUsable = ok && realToken.magic == kCpuMirrorTokenMagic &&
+            UnpackKind(realToken.kindAndGen) != kCpuMirrorKindCbv;
+        const uint8_t effectiveClass = !ok
+            ? kFastClassNull
+            : (fastClass != kFastClassUnknown ? fastClass : kFastClassUnknown);
+        const uint32_t metaPacked =
+            static_cast<uint32_t>(stamp.guardShard) |
+            ((static_cast<uint32_t>(stamp.epochMode) & 0xFu) << 16u) |
+            (static_cast<uint32_t>(stamp.vaShard) << 20u) |
+            ((static_cast<uint32_t>(nextState) & 0xFu) << 28u);
+        const uint32_t classPacked =
+            static_cast<uint32_t>(effectiveClass) |
+            (static_cast<uint32_t>(stamp.nullRetryBucket) << 8u);
+        const uint64_t v = fe.ver.load(std::memory_order_relaxed);
+        fe.ver.store(v + 1ull, std::memory_order_release);
+        fe.contentId.store(contentId, std::memory_order_relaxed);
+        fe.epoch.store(stamp.epoch, std::memory_order_relaxed);
+        fe.kindAndGen.store(tokenUsable ? realToken.kindAndGen : 0u, std::memory_order_relaxed);
+        fe.recordId.store(tokenUsable ? realToken.view.recordId : 0u, std::memory_order_relaxed);
+        fe.encodedStride.store(tokenUsable ? realToken.view.encodedStride : 0u, std::memory_order_relaxed);
+        fe.contentHash.store(tokenUsable ? realToken.view.contentHash : 0ull, std::memory_order_relaxed);
+        fe.metaPacked.store(metaPacked, std::memory_order_relaxed);
+        fe.classPacked.store(classPacked, std::memory_order_relaxed);
+        fe.ver.store(v + 2ull, std::memory_order_release);
+    }
     TouchClockBit(idx);
     return true;
 }
@@ -1400,9 +1603,21 @@ bool ScarlettDescriptorBridge::PendingRawHistoryStore::ResetToPending(uint64_t s
     const size_t idx = DecodeSlotIdx(contentId);
     auto* chunk = ResolvePendingChunk(chunks_, contentId, DecodeGen(contentId), idx, kChunkShift);
     if (!chunk) return false;
+    FastResolvedEntry* fchunk = ((idx >> kChunkShift) < fastChunks_.size())
+        ? fastChunks_[idx >> kChunkShift].load(std::memory_order_acquire) : nullptr;
     std::unique_lock elock(entryStripes_[idx & (kEntryStripes - 1u)].lock);
     Heap::PendingRawSlot& dst = chunk[idx & kChunkMask];
     if (dst.state == Heap::kPendingStateEmpty || static_cast<uint32_t>(dst.seq >> 32u) != contentId) return false;
+    if (fchunk) {
+        FastResolvedEntry& fe = fchunk[idx & kChunkMask];
+        const uint64_t v = fe.ver.load(std::memory_order_relaxed);
+        fe.ver.store(v + 1ull, std::memory_order_release);
+        fe.contentId.store(0u, std::memory_order_relaxed);
+        fe.metaPacked.store(0u, std::memory_order_relaxed);
+        fe.classPacked.store(0u, std::memory_order_relaxed);
+        fe.epoch.store(0ull, std::memory_order_relaxed);
+        fe.ver.store(v + 2ull, std::memory_order_release);
+    }
     dst.cachedMirrorToken = CpuMirrorToken{};
     dst.SetMaterializedEpoch(0ull);
     dst.state = Heap::kPendingStatePending;
@@ -1430,6 +1645,13 @@ bool ScarlettDescriptorBridge::PendingRawHistoryStore::MatchesContentId(uint32_t
 auto ScarlettDescriptorBridge::PendingRawHistoryStore::EnsureChunk(size_t chunkIdx) noexcept -> Heap::PendingRawSlot*
 {
     return EnsureAtomicArray(chunks_[chunkIdx], chunkAllocMutex_, kChunkSize);
+}
+
+auto ScarlettDescriptorBridge::PendingRawHistoryStore::EnsureFastChunk(size_t chunkIdx) noexcept -> FastResolvedEntry*
+{
+    return (chunkIdx < fastChunks_.size())
+        ? EnsureAtomicArray(fastChunks_[chunkIdx], chunkAllocMutex_, kChunkSize)
+        : nullptr;
 }
 
 std::atomic<uint64_t>* ScarlettDescriptorBridge::PendingRawHistoryStore::EnsureClockBits() noexcept
@@ -1774,6 +1996,7 @@ auto ScarlettDescriptorBridge::StoreNativeViewLocked(
 auto ScarlettDescriptorBridge::StoreNativeViewLocked(
     Heap& heap, UINT index, std::shared_ptr<const NativeView> newView) const -> std::shared_ptr<const NativeView>
 {
+    heap.BumpTableMutationGen(index, 1u);
     auto& stripe = heap.ViewStripe(index);
     auto [entry, inserted] = stripe.views.try_emplace(index);
     (void)inserted;
@@ -1783,6 +2006,7 @@ auto ScarlettDescriptorBridge::StoreNativeViewLocked(
 auto ScarlettDescriptorBridge::ResetNativeViewLocked(Heap& heap, UINT index) const noexcept -> std::shared_ptr<const NativeView>
 {
     std::shared_ptr<const NativeView> removed;
+    heap.BumpTableMutationGen(index, 1u);
     if (heap.slotQuickKeys_.empty()) return removed;
     heap.slotQuickKeys_[index].store(0u, std::memory_order_release);
     heap.SetDirty(index, false);
@@ -2633,7 +2857,26 @@ ScarlettDescriptorBridge::BufferSrvInspectStatus ScarlettDescriptorBridge::Inspe
     std::shared_ptr<const MirrorViewRecord> record;
     if (IsPendingRawToken(token)) {
         if (UnpackKind(token.kindAndGen) != kCpuMirrorKindLazySrv) return BufferSrvInspectStatus::NotBuffer;
-        if (!ResolvePendingRawToken(token, false, effectiveToken, nullptr, &record)) {
+        // Lock-free completed-materialization classification (P0-R4):
+        // already-materialized texture / deferred-tex / null entries never re-enter
+        // PendingRawHistoryStore locks, CpuMirrorRecordStore lookups, or MatHistoryHit.
+        uint8_t fastClass = PendingRawHistoryStore::kFastClassUnknown;
+        CpuMirrorToken fastTok{};
+        if (pendingRawHistory_.TryFastInspectBufferSrv(token.view.reserved, *this, fastClass, fastTok)) {
+            if (fastClass == PendingRawHistoryStore::kFastClassNotBuffer) {
+                cpuMirrorStats_.fastNotBufferSkips.fetch_add(1ull, std::memory_order_relaxed);
+                return BufferSrvInspectStatus::NotBuffer;
+            }
+            if (fastClass == PendingRawHistoryStore::kFastClassNull) {
+                return BufferSrvInspectStatus::UnresolvedLazy;
+            }
+            if (fastClass == PendingRawHistoryStore::kFastClassBufferSrv &&
+                fastTok.magic == kCpuMirrorTokenMagic) {
+                effectiveToken = fastTok;
+            } else if (!ResolvePendingRawToken(token, false, effectiveToken, nullptr, &record)) {
+                return BufferSrvInspectStatus::UnresolvedLazy;
+            }
+        } else if (!ResolvePendingRawToken(token, false, effectiveToken, nullptr, &record)) {
             return BufferSrvInspectStatus::UnresolvedLazy;
         }
     }
@@ -2689,7 +2932,10 @@ ScarlettDescriptorBridge::CpuMirrorStats ScarlettDescriptorBridge::GetCpuMirrorS
     COPY_STAT(lazyMirrored); COPY_STAT(nullSlots); COPY_STAT(bindlessPages); COPY_STAT(bindlessSlots);
     COPY_STAT(writeWatchActive); COPY_STAT(resolveOom); COPY_STAT(resolveInv); COPY_STAT(resolveDirectInPlace);
     COPY_STAT(resolveDynLease); COPY_STAT(srvTableReuseCandidates); COPY_STAT(srvTableReuseHits);
-    COPY_STAT(pendingSrvTableCandidates); COPY_STAT(pendingSrvTableReuseHits); COPY_STAT(bindlessSweepOverflow);
+    COPY_STAT(pendingSrvTableCandidates); COPY_STAT(pendingSrvTableReuseHits);
+    COPY_STAT(tableMutGenReuseHits); COPY_STAT(shardInvReuseHits);
+    COPY_STAT(fastNotBufferSkips); COPY_STAT(touchedHeapSyncSkips); COPY_STAT(bgTexUpgradeDrains);
+    COPY_STAT(bindlessSweepOverflow);
     COPY_STAT(bindlessSweepFrame); COPY_STAT(bindlessSweepZero); COPY_STAT(bindlessIncDrains);
     out.poolPressureDrains = DynamicTablePool::s_pressureDrainCount.load(std::memory_order_relaxed);
     COPY_STAT(profUdSetupTicks); COPY_STAT(profUdSyncTicks); COPY_STAT(profUdSyncDirTicks);
@@ -2719,7 +2965,7 @@ ScarlettDescriptorBridge::CpuMirrorStats ScarlettDescriptorBridge::GetCpuMirrorS
             const unsigned long long minOvfRaw = cnt(cpuMirrorStats_.xrayMinOverflowSlot);
             const unsigned long long minOvfOut = (minOvfRaw == UINT64_MAX) ? 0ull : minOvfRaw;
             const auto gpuTrkDiag = GpuWrittenResourceTracker::Instance().SnapshotDiag();
-            char buf[1600]{};
+            char buf[2048]{};
             const int n = std::snprintf(buf, sizeof(buf),
                 "[pc_compat][ud_xray] pop(hitLk=%.2fms hitPost=%.2fms[mark=%.2fms shd=%.2fms] fill=%.2fms disp=%.2fms) "
                 "mat(srv=%.2fms uav=%.2fms lazy=%.2fms[srv=%.2fms/%llu alias=%.2fms/%llu ens=%.2fms/%llu uav=%.2fms/%llu uMark=%.2fms] rawTwin=%.2fms) "
@@ -2728,7 +2974,8 @@ ScarlettDescriptorBridge::CpuMirrorStats ScarlettDescriptorBridge::GetCpuMirrorS
                 "gpuTrk(roP=%llu negP=%llu excl=%llu maxR=%llu) "
                 "neutral(init=%u 1d=%u 2d=%u 3d=%u) mirrorScan(pages=%llu skip=%llu loose=%llu dirCbv=%llu) "
                 "mirrorBreak(cbv=%.2fms[%llu/%llu/%llu roSkip=%llu reb=%llu] rebind=%.2fms pend=%.2fms defDrain=%.2fms scan=%.2fms[f=%llu/%llu fd=%llu fdb=%llu] samp=%.2fms roArm=%llu/%llu) "
-                "slots(maxDir=%llu minOvf=%llu maxOvf=%llu dirCnt=%llu ovfCnt=%llu)\n",
+                "slots(maxDir=%llu minOvf=%llu maxOvf=%llu dirCnt=%llu ovfCnt=%llu) "
+                "journal(mutGenReuse=%llu shardInvReuse=%llu fastNotBuf=%llu untouchedSkip=%llu bgTex=%llu)\n",
                 ms(cpuMirrorStats_.xrayPopHitLockTicks), ms(cpuMirrorStats_.xrayPopHitPostTicks),
                 ms(cpuMirrorStats_.xrayPopHitPostMarkTicks), ms(cpuMirrorStats_.xrayPopHitPostShdTicks),
                 ms(cpuMirrorStats_.xrayPopFillTicks), ms(cpuMirrorStats_.xrayPopDispTicks),
@@ -2770,7 +3017,10 @@ ScarlettDescriptorBridge::CpuMirrorStats ScarlettDescriptorBridge::GetCpuMirrorS
                 ms(cpuMirrorStats_.xrayMirrorSampTicks),
                 cnt(cpuMirrorStats_.xrayMirrorRoBlocksSkipped), cnt(cpuMirrorStats_.xrayMirrorRoBlocksVisited),
                 cnt(cpuMirrorStats_.xrayMaxDirectSlot), minOvfOut, cnt(cpuMirrorStats_.xrayMaxOverflowSlot),
-                cnt(cpuMirrorStats_.xrayDirectStageCount), cnt(cpuMirrorStats_.xrayOverflowStageCount));
+                cnt(cpuMirrorStats_.xrayDirectStageCount), cnt(cpuMirrorStats_.xrayOverflowStageCount),
+                cnt(cpuMirrorStats_.tableMutGenReuseHits), cnt(cpuMirrorStats_.shardInvReuseHits),
+                cnt(cpuMirrorStats_.fastNotBufferSkips), cnt(cpuMirrorStats_.touchedHeapSyncSkips),
+                cnt(cpuMirrorStats_.bgTexUpgradeDrains));
             if (n > 0) {
                 std::memcpy(path + len, kSuffix, sizeof(kSuffix));
                 HANDLE file = ::CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -3026,10 +3276,174 @@ catch (...)
     return 0u;
 }
 
+UINT ScarlettDescriptorBridge::DrainHeapDirectWorkLocked(
+    Heap& heap,
+    bool allowDeferredTexCreate,
+    bool isSubmission,
+    LONGLONG* outRebindTicks,
+    LONGLONG* outPendTicks) const noexcept
+try
+{
+    const UINT directCount = heap.DirectVisibleCount();
+    if (directCount == 0u) return 0u;
+    UINT total = 0u;
+
+    // 1. Drain pending-raw dirty slots in the direct-visible range.
+    if (heap.directVisiblePendingRawDirtyCount_.load(std::memory_order_acquire) != 0ull &&
+        heap.pendingRawDirtyBits_ != nullptr) {
+        const LONGLONG pendProfT0 = outPendTicks ? QpcNowLocal() : 0LL;
+        if (isSubmission) {
+            static const LONGLONG kBindlessPendingDrainTicks = QpcTicksForTenthMsLocal(5LL); // 0.5 ms
+            const LONGLONG drainStartQpc = allowDeferredTexCreate ? QpcNowLocal() : 0LL;
+            const UINT lastWord = (directCount - 1u) >> 6u;
+            UINT drained = 0u;
+            bool drainBudgetHit = !allowDeferredTexCreate;
+            const auto drainWord = [&](UINT w) noexcept {
+                const UINT wordBase = w << 6u;
+                if (wordBase >= directCount) return;
+                const UINT rem = directCount - wordBase;
+                const uint64_t mask = (rem >= 64u) ? ~0ull : ((uint64_t{1} << rem) - 1ull);
+                uint64_t pending = heap.ReadPendingRawDirtyWord(w, mask);
+                while (pending != 0ull) {
+                    const UINT slot = wordBase + static_cast<UINT>(std::countr_zero(pending));
+                    pending &= pending - 1ull;
+                    if (!heap.IsPendingRawDirty(slot)) continue;
+                    bool visited = false;
+                    if (MaterializePendingRawSlotLocked(heap, slot, true, nullptr, nullptr,
+                            !drainBudgetHit, nullptr, 0ull, &visited)) {
+                        ++total;
+                        cpuMirrorStats_.bindlessSlots.fetch_add(1ull, std::memory_order_relaxed);
+                    }
+                    if (!visited) continue;
+                    if (!drainBudgetHit && (++drained & 15u) == 0u &&
+                        (QpcNowLocal() - drainStartQpc) >= kBindlessPendingDrainTicks) {
+                        drainBudgetHit = true;
+                    }
+                }
+            };
+            if (heap.pendingRawDirtyL0Bits_ != nullptr && heap.pendingRawDirtyL0WordCount_ > 0u) {
+                const UINT lastL0 = (std::min)(lastWord >> 6u, heap.pendingRawDirtyL0WordCount_ - 1u);
+                for (UINT l0 = 0u; l0 <= lastL0; ++l0) {
+                    uint64_t l0Bits = heap.pendingRawDirtyL0Bits_[l0].load(std::memory_order_acquire);
+                    while (l0Bits != 0ull) {
+                        const UINT w = (l0 << 6u) + static_cast<UINT>(std::countr_zero(l0Bits));
+                        l0Bits &= l0Bits - 1ull;
+                        if (w <= lastWord) drainWord(w);
+                    }
+                }
+            } else {
+                for (UINT w = 0u; w <= lastWord; ++w) drainWord(w);
+            }
+            if (drained != 0u) {
+                descriptor_bridge_detail::CountRawDescriptorWork(
+                    descriptor_bridge_detail::RawDescriptorWork::MatVisit, drained);
+            }
+        } else {
+            total += MaterializePendingRawRangeLocked(heap, 0u, directCount, false, 0LL, 0u);
+        }
+        if (outPendTicks) *outPendTicks += (QpcNowLocal() - pendProfT0);
+    }
+
+    // 2. Drain deduplicated VA-rebind dirty slots.
+    if (heap.vaRebindDirtyCount_.load(std::memory_order_acquire) != 0u) {
+        const UINT slotStride = heap.cpuRanges_[0].increment;
+        const UINT64 baseAddr = heap.cpuRanges_[0].base;
+        if (heap.mirrorXboxCpu_ && slotStride >= sizeof(CpuMirrorToken) && baseAddr != 0ull) {
+            const LONGLONG rebindProfT0 = outRebindTicks ? QpcNowLocal() : 0LL;
+            struct ScopedRebindInFlight {
+                std::atomic<uint32_t>& counter;
+                explicit ScopedRebindInFlight(std::atomic<uint32_t>& c) noexcept : counter(c)
+                {
+                    counter.fetch_add(1u, std::memory_order_acq_rel);
+                }
+                ~ScopedRebindInFlight() noexcept
+                {
+                    counter.fetch_sub(1u, std::memory_order_release);
+                }
+            } inFlightGuard(heap.vaRebindInFlight_);
+            static const LONGLONG kRebindTexBudgetTicks = QpcTicksForTenthMsLocal(20LL); // 2.0 ms
+            const LONGLONG rebindStartQpc = (isSubmission && allowDeferredTexCreate) ? QpcNowLocal() : 0LL;
+            bool rebindTexBudgetHit = !(isSubmission && allowDeferredTexCreate);
+            UINT rebindSynced = 0u;
+            std::vector<UINT> rebindSlots;
+            heap.DrainVaRebindDirtySlots(rebindSlots);
+            std::vector<UINT> requeueSlots;
+            const auto isDeferredTexPending = [&](UINT slot) noexcept -> bool {
+                const UINT w = slot >> 6u;
+                return heap.deferredTexPendingBits_ != nullptr && w < heap.deferredTexPendingWordCount_ &&
+                    (heap.deferredTexPendingBits_[w].load(std::memory_order_acquire) &
+                     (uint64_t{1} << (slot & 63u))) != 0ull;
+            };
+            for (UINT slot : rebindSlots) {
+                if (slot >= directCount) continue;
+                CpuMirrorToken tok{};
+                const void* srcPtr = reinterpret_cast<const void*>(
+                    static_cast<SIZE_T>(heap.cpuRanges_[0].At(slot)));
+                const bool readOk = heap.mirrorRangeValidated_
+                    ? (std::memcpy(&tok, srcPtr, sizeof(CpuMirrorToken)), true)
+                    : descriptor_bridge_detail::SehCopyMemory(&tok, srcPtr, sizeof(CpuMirrorToken));
+                if (!readOk) continue;
+                const uint64_t sig = (tok.magic == kCpuMirrorTokenMagic)
+                    ? ComputeCpuMirrorTokenSig(tok) : 0ull;
+                const bool allowTexCreate = isSubmission && allowDeferredTexCreate && !rebindTexBudgetHit;
+                if (SyncDirectMirroredSlot(
+                        heap, slot, tok, /*allowForceCbvRestage=*/false, sig, 0ull,
+                        /*rematerializeIfUninit=*/true, allowTexCreate)) {
+                    ++total;
+                    cpuMirrorStats_.bindlessSlots.fetch_add(1ull, std::memory_order_relaxed);
+                } else if (sig != 0ull && !allowTexCreate) {
+                    auto* const curSigs = heap.lastSyncedTokenSigPtr_.load(std::memory_order_acquire);
+                    const uint64_t afterSig = (curSigs && slot < heap.lastSyncedTokenSigCount_)
+                        ? curSigs[slot].load(std::memory_order_acquire) : 0ull;
+                    const bool publishedDeferredPlaceholder =
+                        isDeferredTexPending(slot) && afterSig == ComputeDeferredPlaceholderTokenSig(sig);
+                    if (!publishedDeferredPlaceholder &&
+                        !IsTokenSigMatched(tok, sig, afterSig) &&
+                        afterSig != ComputeFailedTokenSig(sig) &&
+                        afterSig != ComputeEvictedTokenSig(sig)) {
+                        try { requeueSlots.push_back(slot); } catch (...) {}
+                    }
+                }
+                if (!rebindTexBudgetHit && (++rebindSynced & 15u) == 0u &&
+                    (QpcNowLocal() - rebindStartQpc) >= kRebindTexBudgetTicks) {
+                    rebindTexBudgetHit = true;
+                }
+            }
+            for (UINT slot : requeueSlots) {
+                (void)heap.EnqueueVaRebindDirtySlot(slot, /*bumpDirectEpoch=*/false);
+            }
+            if (outRebindTicks) *outRebindTicks += (QpcNowLocal() - rebindProfT0);
+        }
+    }
+
+    // 3. Flush dirty staging-to-visible slots (O(dirty words) via L0 summary bitmap).
+    if (heap.directVisibleDirtyCount_.load(std::memory_order_acquire) != 0ull) {
+        total += FlushDirtySlotsInRange(heap, 0u, directCount);
+    }
+
+    // 4. Upgrade any lazy SRV/UAV slots whose backing ScarlettResource has already materialized.
+    if ((heap.lazySrvCount_.load(std::memory_order_acquire) != 0u ||
+         heap.lazyUavCount_.load(std::memory_order_acquire) != 0u) &&
+        heap.HasAnyMetaBitInRange(0u, directCount)) {
+        total += UpgradeMaterializedLazySlotsInRange(heap, 0u, directCount);
+    }
+
+    if (total != 0u && heap.visibleWorkEpochs_) {
+        heap.visibleWorkEpochs_->materializedGen_.fetch_add(1ull, std::memory_order_release);
+    }
+    return total;
+}
+catch (...)
+{
+    return 0u;
+}
+
 UINT ScarlettDescriptorBridge::MaterializeDirtyForVisibleHeap(ID3D12DescriptorHeap* visibleHeap) const noexcept
 try
 {
     // GPU ResourceDescriptorHeap[] can only index direct-visible slots of shader-visible heaps.
+    // Recording handles ONLY current-command direct work (never background texture upgrades
+    // and never raw mirror scans of other heaps).
     if (!visibleHeap || !HasAnyShaderVisibleDirectWork()) return 0u;
     const uint64_t heapGeneration = descriptor_bridge_detail::HeapGeneration();
     const auto readLazyMaterializedCount = []() noexcept -> uint64_t {
@@ -3068,82 +3482,8 @@ try
     const uint64_t startEpoch = epochs->directVisiblePendingRawEpoch_.load(std::memory_order_acquire);
     const uint64_t startVaClear = vaGlobalClearEpoch_.load(std::memory_order_acquire);
     const uint64_t startLazyMat = readLazyMaterializedCount();
-    UINT total = 0u;
-    if (boundHeap->directVisiblePendingRawDirtyCount_.load(std::memory_order_acquire) != 0ull) {
-        total += MaterializePendingRawRangeLocked(
-            *boundHeap, 0u, directCount, false, 0LL, 0u);
-    }
-    if (boundHeap->vaRebindDirtyCount_.load(std::memory_order_acquire) != 0u) {
-        const UINT slotStride = boundHeap->cpuRanges_[0].increment;
-        const UINT64 baseAddr = boundHeap->cpuRanges_[0].base;
-        if (boundHeap->mirrorXboxCpu_ && slotStride >= sizeof(CpuMirrorToken) && baseAddr != 0ull) {
-            struct ScopedRebindInFlight {
-                std::atomic<uint32_t>& counter;
-                explicit ScopedRebindInFlight(std::atomic<uint32_t>& c) noexcept : counter(c)
-                {
-                    counter.fetch_add(1u, std::memory_order_acq_rel);
-                }
-                ~ScopedRebindInFlight() noexcept
-                {
-                    counter.fetch_sub(1u, std::memory_order_release);
-                }
-            } inFlightGuard(boundHeap->vaRebindInFlight_);
-            std::vector<UINT> rebindSlots;
-            boundHeap->DrainVaRebindDirtySlots(rebindSlots);
-            std::vector<UINT> requeueSlots;
-            for (UINT slot : rebindSlots) {
-                if (slot >= directCount) continue;
-                CpuMirrorToken tok{};
-                const void* srcPtr = reinterpret_cast<const void*>(
-                    static_cast<SIZE_T>(boundHeap->cpuRanges_[0].At(slot)));
-                const bool readOk = boundHeap->mirrorRangeValidated_
-                    ? (std::memcpy(&tok, srcPtr, sizeof(CpuMirrorToken)), true)
-                    : descriptor_bridge_detail::SehCopyMemory(&tok, srcPtr, sizeof(CpuMirrorToken));
-                if (!readOk) continue;
-                const uint64_t sig = (tok.magic == kCpuMirrorTokenMagic)
-                    ? ComputeCpuMirrorTokenSig(tok) : 0ull;
-                if (SyncDirectMirroredSlot(
-                        *boundHeap, slot, tok, /*allowForceCbvRestage=*/false, sig, 0ull,
-                        /*rematerializeIfUninit=*/true, /*allowDeferredTexCreate=*/false)) {
-                    ++total;
-                    cpuMirrorStats_.bindlessSlots.fetch_add(1ull, std::memory_order_relaxed);
-                } else if (sig != 0ull) {
-                    auto* const curSigs = boundHeap->lastSyncedTokenSigPtr_.load(std::memory_order_acquire);
-                    const uint64_t afterSig = (curSigs && slot < boundHeap->lastSyncedTokenSigCount_)
-                        ? curSigs[slot].load(std::memory_order_acquire) : 0ull;
-                    const UINT w = slot >> 6u;
-                    const bool deferredPending =
-                        boundHeap->deferredTexPendingBits_ != nullptr &&
-                        w < boundHeap->deferredTexPendingWordCount_ &&
-                        (boundHeap->deferredTexPendingBits_[w].load(std::memory_order_acquire) &
-                         (uint64_t{1} << (slot & 63u))) != 0ull;
-                    const bool publishedDeferredPlaceholder =
-                        deferredPending && afterSig == ComputeDeferredPlaceholderTokenSig(sig);
-                    if (!publishedDeferredPlaceholder &&
-                        !IsTokenSigMatched(tok, sig, afterSig) &&
-                        afterSig != ComputeFailedTokenSig(sig) &&
-                        afterSig != ComputeEvictedTokenSig(sig)) {
-                        requeueSlots.push_back(slot);
-                    }
-                }
-            }
-            for (UINT slot : requeueSlots) {
-                // Keep unresolved speculative slots queued for SyncVisibleHeapCpuMirror
-                // without bumping directVisiblePendingRawEpoch_ (avoids per-draw spin
-                // until vaGlobalClearEpoch_, NotifyTitleVaResourceCreated,
-                // lazyResourcesMaterialized, or a new write advances).
-                (void)boundHeap->EnqueueVaRebindDirtySlot(slot, /*bumpDirectEpoch=*/false);
-            }
-        }
-    }
-    if (boundHeap->directVisibleDirtyCount_.load(std::memory_order_acquire) != 0ull) {
-        total += FlushDirtySlotsInRange(*boundHeap, 0u, directCount);
-    }
-    if ((boundHeap->lazySrvCount_.load(std::memory_order_acquire) != 0u ||
-         boundHeap->lazyUavCount_.load(std::memory_order_acquire) != 0u) &&
-        boundHeap->HasAnyMetaBitInRange(0u, directCount)) {
-        total += UpgradeMaterializedLazySlotsInRange(*boundHeap, 0u, directCount);
-    }
+    const UINT total = DrainHeapDirectWorkLocked(
+        *boundHeap, /*allowDeferredTexCreate=*/false, /*isSubmission=*/false);
     const bool hasLazyNow =
         boundHeap->lazySrvCount_.load(std::memory_order_acquire) != 0u ||
         boundHeap->lazyUavCount_.load(std::memory_order_acquire) != 0u;

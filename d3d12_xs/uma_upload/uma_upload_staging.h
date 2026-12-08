@@ -76,6 +76,7 @@ inline HRESULT ScarlettUmaUploader::AcquireStaging(
     UINT64 bytes, StagingUsage usage, StagingAllocation& allocation) noexcept
 {
     if (bytes <= kMaxPooledStagingBytes && usage == StagingUsage::RecordedTexture) {
+        lastRecordedStagingUseMs_.store(::GetTickCount64(), std::memory_order_relaxed);
         auto releaseChunk = [](StagingAllocation& chunk) noexcept {
             if (!chunk.pooled) {
                 pool_core::SafeUnmapIfSoleOwner(chunk.resource.Get(), chunk.data);
@@ -145,6 +146,7 @@ inline HRESULT ScarlettUmaUploader::AcquireStaging(
     }
 
     if (bytes <= kMaxPooledStagingBytes && usage == StagingUsage::Immediate) {
+        lastImmediateStagingUseMs_.store(::GetTickCount64(), std::memory_order_relaxed);
         // The immediate mutex covers both filling the scratch and waiting for its copy.
         if (bytes > immediateStagingCapacity_) {
             constexpr UINT64 minCapacity = 64ull * 1024ull;
@@ -168,6 +170,59 @@ inline HRESULT ScarlettUmaUploader::AcquireStaging(
         allocation.dedicated = true;
     }
     return hr;
+}
+
+inline UINT64 ScarlettUmaUploader::TrimIdleStaging(UINT64 minIdleMs) noexcept
+{
+    UINT64 freedBytes = 0ull;
+    const UINT64 nowMs = ::GetTickCount64();
+    const UINT64 lastRecMs = lastRecordedStagingUseMs_.load(std::memory_order_relaxed);
+    if (minIdleMs == 0ull || (lastRecMs != 0ull && nowMs >= lastRecMs && (nowMs - lastRecMs) >= minIdleMs)) {
+        StagingAllocation droppedActive;
+        {
+            std::lock_guard<std::mutex> lock(recordedStagingMutex_);
+            if (recordedStagingChunk_.resource &&
+                uma_upload_detail::IsChunkUnusedExternally(
+                    recordedStagingChunk_.resource.Get(), recordedStagingChunk_.pooled)) {
+                droppedActive = std::move(recordedStagingChunk_);
+                recordedStagingChunk_ = {};
+                recordedStagingUsed_ = 0ull;
+            }
+        }
+        if (droppedActive.resource) {
+            if (!droppedActive.pooled) {
+                pool_core::SafeUnmapIfSoleOwner(droppedActive.resource.Get(), droppedActive.data);
+                freedBytes += kTextureStagingChunkBytes;
+            }
+            pool_core::SafeReleaseComOnTeardown(droppedActive.resource);
+            pool_core::SafeReleaseComOnTeardown(droppedActive.lease);
+        }
+        freedBytes += recordedStagingPool_.TrimToBytes(0ull);
+    }
+
+    const UINT64 lastImmMs = lastImmediateStagingUseMs_.load(std::memory_order_relaxed);
+    if (minIdleMs == 0ull || (lastImmMs != 0ull && nowMs >= lastImmMs && (nowMs - lastImmMs) >= minIdleMs)) {
+        StagingAllocation droppedImm;
+        UINT64 droppedCap = 0ull;
+        {
+            std::lock_guard<std::mutex> lock(immediateMutex_);
+            const bool fenceIdle = !immediateFence_ || immediateFenceValue_ == 0ull ||
+                immediateFence_->GetCompletedValue() >= immediateFenceValue_;
+            if (fenceIdle && immediateStaging_.resource &&
+                uma_upload_detail::IsChunkUnusedExternally(immediateStaging_.resource.Get(), false)) {
+                droppedImm = std::move(immediateStaging_);
+                immediateStaging_ = {};
+                droppedCap = immediateStagingCapacity_;
+                immediateStagingCapacity_ = 0ull;
+            }
+        }
+        if (droppedImm.resource) {
+            pool_core::SafeUnmapIfSoleOwner(droppedImm.resource.Get(), droppedImm.data);
+            pool_core::SafeReleaseComOnTeardown(droppedImm.resource);
+            freedBytes += droppedCap;
+        }
+    }
+    return freedBytes;
 }
 
 inline HRESULT ScarlettUmaUploader::PrepareBufferStaging(

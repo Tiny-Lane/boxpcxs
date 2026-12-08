@@ -1,8 +1,6 @@
 #include "translated_pipeline_library.h"
 #include "translated_pso_internal.h"
 #include "translated_root_signature_cache.h"
-#include "terrain_pack_instances_capture.h"
-#include "../../common/runtime_context.h"
 #include "../../common/compute_warm_manifest.h"
 #include "../scarlett_sync_diagnostics.h"
 
@@ -58,7 +56,7 @@ struct ScopedActiveColdPsoCompile final {
     ScopedActiveColdPsoCompile& operator=(const ScopedActiveColdPsoCompile&) = delete;
 };
 
-using pc_compat::runtime_context::IsTestProcess;
+using pc_compat::translated_detail::ShouldBypassTranslatedEnvCache;
 
 constexpr uint32_t kDefaultFramePsoWaitBudgetMs = 2000u;
 constexpr uint32_t kScreenPassPsoWaitBudgetMs = 2500u;
@@ -117,7 +115,7 @@ uint32_t ReadScreenPassPsoWaitBudgetEnvMs() noexcept
 
 uint32_t ConfiguredScreenPassPsoWaitBudgetMs() noexcept
 {
-    if (IsTestProcess()) {
+    if (ShouldBypassTranslatedEnvCache()) {
         return ReadScreenPassPsoWaitBudgetEnvMs();
     }
     static const uint32_t cached = ReadScreenPassPsoWaitBudgetEnvMs();
@@ -279,7 +277,7 @@ void ConsumeBucketBudgetDirectUs(PsoBudgetBucket bucket, uint64_t elapsedUs) noe
 
 uint32_t ConfiguredHeldFrameLimitMs() noexcept
 {
-    if (IsTestProcess()) {
+    if (ShouldBypassTranslatedEnvCache()) {
         return ReadClampedEnvMs(L"PC_COMPAT_D3D12_HELD_FRAME_MS", kDefaultHeldFrameLimitMs);
     }
     static const uint32_t cached =
@@ -347,7 +345,7 @@ namespace {
 using Microsoft::WRL::ComPtr;
 using Clock = pso_internal::Clock;
 using pso_internal::PipelineNameHash;
-using pc_compat::runtime_context::IsTestProcess;
+using pc_compat::translated_detail::ShouldBypassTranslatedEnvCache;
 
 constexpr auto kCommitPressurePoll = std::chrono::milliseconds(250);
 constexpr uint32_t kLargePrewarmRecordBytes = 128u * 1024u;
@@ -393,7 +391,7 @@ SlowThrottleOverride ReadSlowThrottleOverride() noexcept
         }
         return SlowThrottleOverride::Auto;
     };
-    if (IsTestProcess()) {
+    if (ShouldBypassTranslatedEnvCache()) {
         return read();
     }
     static const SlowThrottleOverride cached = read();
@@ -460,7 +458,7 @@ WorkerAllocation ComputeWorkerAllocation(
 
 bool BoostingEnabled() noexcept
 {
-    if (IsTestProcess()) {
+    if (ShouldBypassTranslatedEnvCache()) {
         return pso_internal::ReadDefaultEnabledEnvBool(L"PC_COMPAT_D3D12_PSO_WORKER_BOOST");
     }
     static const bool enabled =
@@ -470,7 +468,7 @@ bool BoostingEnabled() noexcept
 
 bool EarlyComputePrefetchEnabled() noexcept
 {
-    if (IsTestProcess()) {
+    if (ShouldBypassTranslatedEnvCache()) {
         return pso_internal::ReadDefaultEnabledEnvBool(L"PC_COMPAT_D3D12_PREFETCH_COMPUTE");
     }
     static const bool enabled =
@@ -547,7 +545,7 @@ bool SnapshotPrimaryPsoTelemetry(
 
 uint32_t ConfiguredFramePsoWaitBudgetMs() noexcept
 {
-    if (IsTestProcess()) {
+    if (ShouldBypassTranslatedEnvCache()) {
         return pso_internal::ReadFramePsoWaitBudgetEnvMs();
     }
     static const uint32_t cached = pso_internal::ReadFramePsoWaitBudgetEnvMs();
@@ -556,7 +554,7 @@ uint32_t ConfiguredFramePsoWaitBudgetMs() noexcept
 
 uint32_t ConfiguredFrameComputePsoBudgetMs() noexcept
 {
-    if (IsTestProcess()) {
+    if (ShouldBypassTranslatedEnvCache()) {
         return pso_internal::ReadClampedEnvMs(
             L"PC_COMPAT_D3D12_COMPUTE_PSO_BUDGET_MS", pso_internal::kDefaultFrameComputePsoBudgetMs);
     }
@@ -567,7 +565,7 @@ uint32_t ConfiguredFrameComputePsoBudgetMs() noexcept
 
 bool PrewarmComputePsoEnabled() noexcept
 {
-    if (IsTestProcess()) {
+    if (ShouldBypassTranslatedEnvCache()) {
         return pso_internal::ReadDefaultEnabledEnvBool(L"PC_COMPAT_D3D12_PREWARM_COMPUTE");
     }
     static const bool cached =
@@ -1014,8 +1012,8 @@ struct AsyncPsoCompiler::Impl {
             return true;
         case SlowThrottleOverride::Auto:
         default:
-            // Warm cache serving lifts historical slow PSO throttling
-            // (VIctory-NVIDIA pipeline/make.rs::serving()).
+            // Warm cache serving lifts historical slow PSO throttling once the
+            // pack cache is actively serving pipelines.
             return !(library && library->IsWarmCacheServing());
         }
     }
@@ -2620,7 +2618,6 @@ try
         *outLoadUs = pso_internal::ElapsedUs(loadBegin);
     }
     if (SUCCEEDED(hr) && outPso) {
-        terrain_pack_capture::PrepareSibling(prepared.sourceSha256.data(), desc, *outPso.Get());
         return S_OK;
     }
     outPso.Reset();
@@ -2670,7 +2667,6 @@ try
         outPso.Reset();
         return FAILED(hr) ? hr : E_FAIL;
     }
-    terrain_pack_capture::PrepareSibling(prepared.sourceSha256.data(), desc, *outPso.Get());
     if (library && storeToLibrary && !prepared.cacheKey.empty()) {
         const HRESULT storeHr = library->StorePipelineWithFingerprint(
             prepared.cacheKey.c_str(), outPso.Get(), prepared.descFingerprint);
@@ -3453,11 +3449,6 @@ try
                 result << "RESULT " << target.sha
                     << (built->loadedFromCache ? " cached " : " warmed ")
                     << static_cast<double>(built->nativeCompileUs) / 1000.0 << '\n' << std::flush;
-                if (terrain_pack_capture::Directory() && terrain_pack_capture::IsShader(target.entry->sourceSha256.data())) {
-                    const HRESULT probe = terrain_pack_capture::ReadProgramStatus(*built->pipeline.Get());
-                    result << "PROBE " << target.sha << (SUCCEEDED(probe) ? " ready " : " failed ")
-                        << static_cast<uint32_t>(probe) << '\n' << std::flush;
-                }
             } else if (FAILED(hr) && hr != E_PENDING) {
                 if (SUCCEEDED(firstFailure)) firstFailure = hr;
                 result << "RESULT " << target.sha << " failed 0\n" << std::flush;

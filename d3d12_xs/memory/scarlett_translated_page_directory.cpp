@@ -1950,7 +1950,7 @@ ScarlettTranslatedPageDirectory::Stats ScarlettTranslatedPageDirectory::Snapshot
     return s;
 }
 
-ID3D12Resource* ScarlettTranslatedPageDirectory::DirectoryGpuResourceForTesting() const noexcept
+ID3D12Resource* ScarlettTranslatedPageDirectory::DirectoryGpuResource() const noexcept
 {
     if (!impl_) {
         return nullptr;
@@ -1959,7 +1959,7 @@ ID3D12Resource* ScarlettTranslatedPageDirectory::DirectoryGpuResourceForTesting(
 }
 
 Microsoft::WRL::ComPtr<ID3D12Resource>
-ScarlettTranslatedPageDirectory::ArenaResourceForTesting(uint64_t pageIndex) const noexcept
+ScarlettTranslatedPageDirectory::QueryArenaResource(uint64_t pageIndex) const noexcept
 {
     if (!impl_) {
         return {};
@@ -1972,7 +1972,7 @@ ScarlettTranslatedPageDirectory::ArenaResourceForTesting(uint64_t pageIndex) con
     return impl_->arenas[it->second.arenaIndex].gpuBuffer;
 }
 
-ID3D12Resource* ScarlettTranslatedPageDirectory::FaultResourceForTesting() const noexcept
+ID3D12Resource* ScarlettTranslatedPageDirectory::FaultResource() const noexcept
 {
     if (!impl_) {
         return nullptr;

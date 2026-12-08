@@ -13,6 +13,7 @@
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 
+#include <atomic>
 #include <bit>
 #include <cstdint>
 #include <cstdio>
@@ -20,10 +21,61 @@
 #include <cwchar>
 #include <iterator>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace pc_compat::translated_detail {
+
+inline std::atomic<int>& TranslatedEnvCacheBypassOverrideStorage() noexcept
+{
+    // -1 = unset (follow startup PC_COMPAT_D3D12_DYNAMIC_CONFIG),
+    //  0 = force cached, 1 = force uncached/dynamic.
+    static std::atomic<int> s_override{-1};
+    return s_override;
+}
+
+inline void SetTranslatedEnvCacheBypassOverride(std::optional<bool> bypass) noexcept
+{
+    TranslatedEnvCacheBypassOverrideStorage().store(
+        bypass.has_value() ? (*bypass ? 1 : 0) : -1,
+        std::memory_order_release);
+}
+
+[[nodiscard]] inline bool ShouldBypassTranslatedEnvCache() noexcept
+{
+    const int forced = TranslatedEnvCacheBypassOverrideStorage().load(std::memory_order_acquire);
+    if (forced >= 0) {
+        return forced != 0;
+    }
+    // Cache env lookups uniformly across all processes (zero exe-name branching).
+    // Callers requiring mid-process env toggles opt in explicitly via
+    // SetTranslatedEnvCacheBypassOverride(true) or startup PC_COMPAT_D3D12_DYNAMIC_CONFIG=1.
+    static const bool s_dynamicConfig = []() noexcept -> bool {
+        wchar_t value[2]{};
+        return ::GetEnvironmentVariableW(L"PC_COMPAT_D3D12_DYNAMIC_CONFIG", value, 2u) == 1u &&
+               value[0] == L'1';
+    }();
+    return s_dynamicConfig;
+}
+
+class ScopedTranslatedDynamicEnvConfig {
+public:
+    explicit ScopedTranslatedDynamicEnvConfig(bool bypass = true) noexcept
+        : prev_(TranslatedEnvCacheBypassOverrideStorage().exchange(
+              bypass ? 1 : 0, std::memory_order_acq_rel))
+    {
+    }
+    ScopedTranslatedDynamicEnvConfig(const ScopedTranslatedDynamicEnvConfig&) = delete;
+    ScopedTranslatedDynamicEnvConfig& operator=(const ScopedTranslatedDynamicEnvConfig&) = delete;
+    ~ScopedTranslatedDynamicEnvConfig() noexcept
+    {
+        TranslatedEnvCacheBypassOverrideStorage().store(prev_, std::memory_order_release);
+    }
+
+private:
+    int prev_ = -1;
+};
 
 [[nodiscard]] inline HRESULT LoadPinnedSystem32Module(
     const wchar_t* suffix,

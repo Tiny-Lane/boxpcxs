@@ -1,5 +1,4 @@
 #include "translated_gfx_internal.h"
-#include "indirect_mesh_input_capture.h"
 #include "../gpu_pass_profiler.h"
 #include "../binding/compute_pso_demand.h"
 #include "../binding/root_buffer_range.h"
@@ -22,7 +21,6 @@ using namespace translated_ia;
 namespace {
 
 namespace gfx = pc_compat::translated_gfx;
-namespace terrain = gfx::terrain_mesh_gpu_capture;
 
 constexpr UINT kXboxDispatchXArgType = 0x68u;
 constexpr UINT kXboxDispatchMeshXArgType = 0x6Bu;
@@ -114,117 +112,6 @@ bool IndirectMeshProbeRequested() noexcept
             value[0] == L'1' && pc_compat::ScarlettGbufferCapture::IsEnabled();
     }();
     return enabled;
-}
-
-struct MeshProbeOperationFilter {
-    static constexpr size_t kMaxOperations = 8u;
-    std::array<UINT, kMaxOperations> operations{};
-    size_t count = 0u;
-    bool unrestricted = false;
-
-    size_t Index(UINT operation) const noexcept {
-        const auto end = operations.begin() + count;
-        const auto it = std::find(operations.begin(), end, operation);
-        return it == end ? kMaxOperations : static_cast<size_t>(it - operations.begin());
-    }
-};
-
-MeshProbeOperationFilter ReadMeshProbeOperations(const wchar_t* name, bool defaultUnrestricted) noexcept
-{
-    wchar_t value[96u]{};
-    const DWORD length = GetEnvironmentVariableW(name, value, static_cast<DWORD>(std::size(value)));
-    MeshProbeOperationFilter result{};
-    if (!length) {
-        result.unrestricted = defaultUnrestricted;
-        return result;
-    }
-    if (length >= std::size(value)) return {};
-    const wchar_t* cursor = value;
-    for (auto& op : result.operations) {
-        if (*cursor < L'0' || *cursor > L'9') return {};
-        wchar_t* end = nullptr;
-        const auto parsed = std::wcstoull(cursor, &end, 10);
-        if (parsed >= UINT_MAX) return {};
-        op = static_cast<UINT>(parsed);
-        ++result.count;
-        if (*end == L'\0') return result;
-        if (*end != L',') return {};
-        cursor = end + 1;
-    }
-    return {};
-}
-
-bool TerrainDsvProbeMatchesOperation(UINT operation, bool requireExplicit = false) noexcept
-{
-    // Bound the full-plane copies independently of the Mesh shader sidecars.
-    static const auto filter = ReadMeshProbeOperations(L"PC_COMPAT_D3D12_INDIRECT_MESH_PROBE_DSV_OPS", true);
-    return (filter.unrestricted && !requireExplicit) || filter.Index(operation) != MeshProbeOperationFilter::kMaxOperations;
-}
-
-const MeshProbeOperationFilter& StaticMeshProbeOperations() noexcept
-{
-    static const auto filter = ReadMeshProbeOperations(L"PC_COMPAT_D3D12_INDIRECT_MESH_PROBE_STATIC_OPS", false);
-    return filter;
-}
-
-enum class StaticMeshBatchMode : uint8_t {
-    Off = 0u,
-    DefaultShader = 1u,
-    AllMeshShaders = 2u,
-};
-
-StaticMeshBatchMode CaptureStaticMeshBatchMode() noexcept
-{
-    // Follow static Mesh draws during an armed scene:
-    //   "1"       -> default static Mesh shader (5dbc4bd373817984, up to 512 draws/frame)
-    //   "2"/"all" -> all non-terrain Mesh shaders (up to 2048 draws/frame) for object-verified tracing
-    // Per-draw DSV copies remain limited separately by the operation filter.
-    static const StaticMeshBatchMode mode = []() noexcept {
-        wchar_t value[8]{};
-        const DWORD len = GetEnvironmentVariableW(
-            L"PC_COMPAT_D3D12_INDIRECT_MESH_PROBE_STATIC_BATCH", value, 8u);
-        if (len == 1u && value[0] == L'1') {
-            return StaticMeshBatchMode::DefaultShader;
-        }
-        if ((len == 1u && value[0] == L'2') ||
-            (len == 3u &&
-                (value[0] == L'a' || value[0] == L'A') &&
-                (value[1] == L'l' || value[1] == L'L') &&
-                (value[2] == L'l' || value[2] == L'L'))) {
-            return StaticMeshBatchMode::AllMeshShaders;
-        }
-        return StaticMeshBatchMode::Off;
-    }();
-    return mode;
-}
-
-bool CaptureStaticMeshBatch() noexcept
-{
-    return CaptureStaticMeshBatchMode() != StaticMeshBatchMode::Off;
-}
-
-bool ReserveStaticMeshProbe(UINT scene, UINT operation) noexcept
-{
-    const UINT sceneIndex = capture_frames::Index(scene);
-    if (sceneIndex >= capture_frames::kMaxTargets) return false;
-    const auto batchMode = CaptureStaticMeshBatchMode();
-    if (batchMode != StaticMeshBatchMode::Off) {
-        static std::array<std::atomic<UINT>, capture_frames::kMaxTargets> captures{};
-        const UINT maxDrawsPerFrame =
-            batchMode == StaticMeshBatchMode::AllMeshShaders ? 2048u : 512u;
-        return captures[sceneIndex].fetch_add(1u, std::memory_order_relaxed) < maxDrawsPerFrame;
-    }
-    constexpr UINT limitPerOperation = 4u;
-    static std::array<std::array<std::atomic<UINT>, MeshProbeOperationFilter::kMaxOperations>,
-                      capture_frames::kMaxTargets> attempts{};
-    const size_t operationIndex = StaticMeshProbeOperations().Index(operation);
-    if (sceneIndex >= attempts.size() || operationIndex >= MeshProbeOperationFilter::kMaxOperations) return false;
-    auto& count = attempts[sceneIndex][operationIndex];
-    UINT observed = count.load(std::memory_order_relaxed);
-    do {
-        if (observed >= limitPerOperation) return false;
-    } while (!count.compare_exchange_weak(observed, observed + 1u, std::memory_order_relaxed));
-    return true;
 }
 
 bool IndirectMeshProbeMatchesShader(const uint8_t* sha) noexcept
@@ -799,7 +686,6 @@ bool ClampIndirectChunk(
     UINT chunkRecordBase,
     bool allowBatchOpen,
     bool sampleMesh,
-    bool dedicatedMeshProbe,
     UINT64& outClampedOffset,
     bool& outAppendedClamp) noexcept
 {
@@ -824,7 +710,7 @@ bool ClampIndirectChunk(
 
     const UINT clampFlags =
         ctx.sig.clampBaseFlags | (ctx.hasCount ? IndirectConversion::kFlagHasCountBuffer : 0u) |
-        (sampleMesh || dedicatedMeshProbe ? IndirectConversion::kFlagMeshProbe : 0u);
+        (sampleMesh ? IndirectConversion::kFlagMeshProbe : 0u);
     const UINT stride = ctx.sig.sigMeta.byteStride;
     const UINT64 clampArgBytes = static_cast<UINT64>(chunkRecords) * stride;
     const UINT64 clampReqBytes64 = clampArgBytes + ctx.countBytes;
@@ -900,7 +786,7 @@ bool ClampIndirectChunk(
 
     auto appendStatus = AppendStatus::InvalidOrFull;
     bool batchOverflowedScratch = false;
-    if (!dedicatedMeshProbe && chunkRecords > 0u &&
+    if (chunkRecords > 0u &&
         chunkRecords <= IndirectConversion::kMaxBatchTotalRecords &&
         clampRestoreCount == 0u &&
         list.indirectClampPass &&
@@ -1111,7 +997,7 @@ bool ClampIndirectChunk(
         list.desktop.Get(), *list.indirectClampScratch, openEpoch,
         list.recordingGeneration, ownerTid,
         extraInputCount > 0u ? extraInputs.data() : nullptr, extraInputCount,
-        firstJob, dedicatedMeshProbe);
+        firstJob, false);
     list.computeRecording.InvalidateDesktopPipeline();
     list.desktopGfxCache.InvalidatePso();
     if (FAILED(openHr)) return false;
@@ -1172,7 +1058,6 @@ bool ExecuteClampedIndirectChunks(
     UINT64 hardCapRecords64,
     bool allowBatchOpen,
     const uint8_t* meshSha,
-    bool dedicatedMeshProbe,
     ExecuteChunkFn&& executeChunk,
     IndirectSkipBucket& outFailureBucket) noexcept
 {
@@ -1189,9 +1074,7 @@ bool ExecuteClampedIndirectChunks(
         bool appendedClamp = false;
         // Take one sample per recording for the selected 3D frame. The conversion
         // shader sees the input at the same GPU command that writes the scratch record.
-        // The legacy probe holds the shared budget words through Close.
-        // Dedicated probes must instead be able to reuse them within the list.
-        const bool sampleMesh = !terrain::Enabled() && !StaticMeshProbeOperations().count && !CaptureStaticMeshBatch() &&
+        const bool sampleMesh =
             clampCtx.sig.kind == pc_compat::IndirectArgumentKind::DispatchMesh &&
             chunkCount == 1u && !clampCtx.hasCount && IndirectMeshProbeRequested() &&
             sync_diag::ActiveRing() && list.activePassShared &&
@@ -1199,11 +1082,9 @@ bool ExecuteClampedIndirectChunks(
             IndirectMeshProbeMatchesShader(meshSha) &&
             (!list.indirectClampScratch || list.indirectClampScratch->RecordingGeneration() != list.recordingGeneration ||
              !list.indirectClampScratch->HasMeshProbe());
-        // The live batch table remains writable while open. A dedicated sample
-        // must close its clamp before the next draw can overwrite the probe words.
         if (!ClampIndirectChunk(
                 list, clampCtx, chunkSrcOffset, chunkCount, static_cast<UINT>(chunkRecordBase),
-                allowBatchOpen && !dedicatedMeshProbe, sampleMesh, dedicatedMeshProbe,
+                allowBatchOpen, sampleMesh,
                 clampedOffset, appendedClamp)) {
             outFailureBucket = IndirectSkipBucket::ClampFail;
             return false;
@@ -1242,8 +1123,7 @@ try
     // The eager device, fast device and lazy command-list paths share one
     // configuration. Ordinary execution avoids budget atomics and readbacks.
     auto created = std::make_shared<pc_compat::ScarlettIndirectClampPass>(
-        device, sync_diag::ActiveRing() != nullptr, IndirectMeshProbeRequested() || terrain::Enabled() ||
-            ((StaticMeshProbeOperations().count || CaptureStaticMeshBatch()) && ScarlettGbufferCapture::IsEnabled()));
+        device, sync_diag::ActiveRing() != nullptr, IndirectMeshProbeRequested());
     cache.cachedDevice = device;
     cache.cachedPass = created;
     return created;
@@ -1585,7 +1465,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
 
         IndirectSkipBucket computeFailBucket = IndirectSkipBucket::ExecFail;
         const bool computeOk = ExecuteClampedIndirectChunks(
-            *this, clampCtx, totalRecords64, hardCapRecords64, allowBatchOpen, nullptr, false,
+            *this, clampCtx, totalRecords64, hardCapRecords64, allowBatchOpen, nullptr,
             [&](UINT chunkCount, UINT64, UINT64 chunkArgBytes, UINT64 clampedOffset,
                 bool appendedClamp, bool, IndirectSkipBucket& failBucket) noexcept -> bool {
                 bool mayMutateLiveBatchInputs = false;
@@ -1713,32 +1593,9 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
     }
 
     const bool allowBatchForDraw = allInputsGpuImmutableUpload || !gfx::HasOpaqueGraphicsBufferUavAccess(plan);
-    const auto shader = isMesh ? terrain::ShaderPrefix(plan.primarySha256.data()) : 0ull;
-    const bool terrainRequested = terrain::MatchesShader(shader) && (terrain::Enabled() || terrain::SnapshotEnabled());
-    const auto staticBatchMode = CaptureStaticMeshBatchMode();
-    const bool staticRequested = isMesh && !terrain::MatchesShader(shader) && (
-        staticBatchMode == StaticMeshBatchMode::AllMeshShaders ||
-        (shader == indirect_mesh_input_capture::kShaderPrefix &&
-            (staticBatchMode == StaticMeshBatchMode::DefaultShader || (plan.hasPs &&
-                terrain::ShaderPrefix(plan.psSha256.data()) == indirect_mesh_input_capture::kStaticPixelPrefix &&
-                StaticMeshProbeOperations().Index(recentOpTotal) != MeshProbeOperationFilter::kMaxOperations))));
-    const auto captureFrame = (terrainRequested || staticRequested) && activePassShared
-        ? activePassShared->NextCaptureFrame() : ScarlettCaptureFrame{};
-    const bool targetScene = captureFrame.present && ScarlettGbufferCapture::IsEnabled() &&
-        ScarlettGbufferCapture::IsTarget3dFrame(captureFrame.scene);
-    const bool captureTerrain = terrainRequested && targetScene;
-    const bool captureStatic = staticRequested && targetScene;
-    const bool gpuTerrain = captureTerrain && terrain::Enabled();
-    const bool eligibleSignature = totalRecords64 == 1u && !preparedSig.hasConstantArgs && !hasCount;
-    const bool dedicatedTerrain = gpuTerrain && eligibleSignature && sync_diag::ActiveRing() &&
-        terrain::MatchesOperation(recentOpTotal);
-    const bool dedicatedStatic = captureStatic && eligibleSignature && sync_diag::ActiveRing() &&
-        ReserveStaticMeshProbe(captureFrame.scene, recentOpTotal);
-    if (dedicatedStatic) ScarlettGbufferCapture::BeginTraceArchive(captureFrame);
-    const bool dedicatedMeshProbe = dedicatedTerrain || dedicatedStatic;
     IndirectSkipBucket gfxFailBucket = IndirectSkipBucket::ExecFail;
     const bool gfxOk = ExecuteClampedIndirectChunks(
-        *this, clampCtx, totalRecords64, hardCapRecords64, allowBatchForDraw, plan.primarySha256.data(), dedicatedMeshProbe,
+        *this, clampCtx, totalRecords64, hardCapRecords64, allowBatchForDraw, plan.primarySha256.data(),
         [&](UINT chunkCount, UINT64 chunkRecordBase, UINT64 chunkArgBytes, UINT64 clampedOffset,
             bool appendedClamp, bool sampleMesh, IndirectSkipBucket& failBucket) noexcept -> bool {
             if (chunkRecordBase > 0ull) {
@@ -1752,10 +1609,6 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
             UINT barrierCount = 0u;
             BindTranslatedOutputAndRasterState(*this, plan);
             if (FAILED(recordingStatus)) {
-                if (gpuTerrain) {
-                    terrain::NoteSelection(captureFrame, ctx.cmdList, recordingGeneration, recentOpTotal,
-                        shader, "raster-failed");
-                }
                 (void)FinishUavShadowPostSyncForDraw(desktop.Get(), descriptors.get(), /*recorded=*/false, resolvers);
                 failBucket = IndirectSkipBucket::GfxState;
                 return false;
@@ -1777,52 +1630,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
             ComPtr<ID3D12Resource> statsReadback;
             ComPtr<ID3D12Device> captureDevice;
             gfx::IndirectMeshStatistics statistics{};
-            terrain::DrawCapture gpuCapture{};
-            const UINT operation = recentOpTotal - 1u;
-            const char* selectionStatus = "disabled";
-            if (gpuTerrain) {
-                if (dedicatedTerrain) {
-                    selectionStatus = terrain::SelectRaster(ctx, shader, captureFrame, recordingGeneration);
-                } else if (!eligibleSignature) {
-                    selectionStatus = "unsupported-signature";
-                } else {
-                    selectionStatus = sync_diag::ActiveRing() ? "filtered" : "ring-unavailable";
-                }
-                terrain::NoteSelection(captureFrame, ctx.cmdList, recordingGeneration, operation, shader,
-                    selectionStatus ? selectionStatus : "selected");
-            }
-            const bool staticOperation = captureStatic && chunkRecordBase == 0ull;
-            if (staticOperation) {
-                const char* status = dedicatedStatic ? "selected" : !eligibleSignature ? "unsupported-signature"
-                    : sync_diag::ActiveRing() ? "quota" : "ring-unavailable";
-                present_capture_detail::WriteCaptureEvent(ScarlettGbufferCapture::OutputDir(), captureFrame.scene,
-                    "static-mesh-gpu-select list=%p recording=%llu op=%u ms=%016llx present=%llu status=%s",
-                    static_cast<void*>(ctx.cmdList), recordingGeneration, operation, shader, captureFrame.present, status);
-            }
-            const bool tryTerrainCapture = selectionStatus == nullptr;
-            const bool tryGpuCapture = tryTerrainCapture || dedicatedStatic;
-            bool staticInputDump = false;
-            if (dedicatedStatic && !tryTerrainCapture &&
-                indirect_mesh_input_capture::IsStaticInputDumpShader(shader)) {
-                const UINT sceneIdx = capture_frames::Index(captureFrame.scene);
-                static std::array<std::atomic<UINT>, capture_frames::kMaxTargets> s_staticDumpCount{};
-                if (sceneIdx < s_staticDumpCount.size()) {
-                    staticInputDump = s_staticDumpCount[sceneIdx].fetch_add(1u, std::memory_order_relaxed) < 384u;
-                }
-            }
-            bool argsCopied = false;
-            HRESULT captureStatus = E_NOTIMPL;
-            HRESULT dsvBeforeStatus = S_FALSE;
-            HRESULT dsvAfterStatus = S_FALSE;
-            struct BeforeDsvContext {
-                ScarlettCommandList& list;
-                const gfx::TranslatedDrawContext& draw;
-                ScarlettCaptureFrame frame;
-                UINT operation;
-                UINT64 shader;
-                ID3D12Device* device = nullptr;
-            } beforeDsv{*this, ctx, captureFrame, operation, shader};
-            if (tryGpuCapture || (sampleMesh && IndirectMeshStatisticsRequested())) {
+            if (sampleMesh && IndirectMeshStatisticsRequested()) {
                 ID3D12Device* device = ResolveDesktopDevice(*this, captureDevice);
                 D3D12_FEATURE_DATA_D3D12_OPTIONS9 options{};
                 HRESULT queryStatus = device
@@ -1834,8 +1642,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                     const D3D12_QUERY_HEAP_DESC desc{D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1, 1u, 0u};
                     queryStatus = device->CreateQueryHeap(&desc, IID_PPV_ARGS(queryHeap.GetAddressOf()));
                     if (SUCCEEDED(queryStatus)) {
-                        statsReadback = indirectClampPass->CreateBudgetProbe(/*withMeshStatistics=*/true,
-                            (tryTerrainCapture || staticInputDump) ? terrain::kBufferBytes : 0u);
+                        statsReadback = indirectClampPass->CreateBudgetProbe(/*withMeshStatistics=*/true, 0u);
                         if (!statsReadback || !computeRecording.RetainExternalObject(queryHeap.Get()) ||
                             !computeRecording.RetainExternalObject(statsReadback.Get())) {
                             queryStatus = E_OUTOFMEMORY;
@@ -1846,40 +1653,6 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                     statistics = {queryHeap.Get(), statsReadback.Get(),
                         pc_compat::ScarlettIndirectClampPass::kMeshStatisticsOffset};
                 }
-                if (tryGpuCapture) {
-                    captureStatus = queryStatus;
-                    if (statistics.heap) {
-                        // Snapshot these words before another clamp dispatch can overwrite them.
-                        argsCopied = indirectClampPass->CopyMeshProbe(*desktop.Get(),
-                            *indirectClampScratch, *statsReadback.Get());
-                        captureStatus = dedicatedStatic && argsCopied ? S_OK : E_FAIL;
-                        if (tryTerrainCapture && argsCopied && descriptors) {
-                            captureStatus = terrain::Arm(ctx, *device, *descriptors, *statsReadback.Get(),
-                                pc_compat::ScarlettIndirectClampPass::kMeshStatisticsBytes,
-                                [&](IUnknown* object) noexcept { return computeRecording.RetainExternalObject(object); },
-                                gpuCapture);
-                        }
-                        if (tryTerrainCapture && SUCCEEDED(captureStatus) &&
-                            TerrainDsvProbeMatchesOperation(operation)) {
-                            beforeDsv.device = device;
-                            gpuCapture.beforeDrawContext = &beforeDsv;
-                            gpuCapture.beforeDraw = [](void* raw) noexcept {
-                                const auto& capture = *static_cast<const BeforeDsvContext*>(raw);
-                                return indirect_mesh_input_capture::RecordDepthStencilBeforeDraw(
-                                    capture.list, capture.draw, *capture.device, capture.frame,
-                                    capture.operation, capture.shader);
-                            };
-                        }
-                        if (dedicatedStatic && argsCopied &&
-                            TerrainDsvProbeMatchesOperation(operation, CaptureStaticMeshBatch())) {
-                            beforeDsv.device = device;
-                            // OM state has already been bound. The bridge will bind
-                            // the unchanged native PSO and issue this ExecuteIndirect.
-                            dsvBeforeStatus = indirect_mesh_input_capture::RecordDepthStencilBeforeDraw(
-                                *this, ctx, *device, captureFrame, operation, shader);
-                        }
-                    }
-                }
             }
             const bool recorded = gfx::TryRecordTranslatedExecuteIndirect(
                 ctx, preparedSig.nativeCmdSig.Get(), chunkCount,
@@ -1888,69 +1661,9 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 hasCount ? clampedOffset + chunkArgBytes : 0ull,
                 isMesh, isIndexed, g_translatedIndirectGfxCounters, &reason,
                 /*clampDispatchedPso=*/!appendedClamp,
-                /*signatureMutatesState=*/false, statistics.heap ? &statistics : nullptr,
-                tryTerrainCapture && SUCCEEDED(captureStatus) ? &gpuCapture : nullptr);
-            if (tryTerrainCapture) dsvBeforeStatus = gpuCapture.beforeDrawStatus;
-            if (recorded && (dedicatedStatic || gpuCapture.copied) && dsvBeforeStatus == S_OK) {
-                // ResolveDesktopDevice can borrow the list's cached device without filling captureDevice.
-                dsvAfterStatus = ScarlettGbufferCapture::TryRecordDrawAfterDepthStencil(
-                    beforeDsv.device, ctx.cmdList, gbufferDrawBeforeLeases.back().Get());
-            }
+                /*signatureMutatesState=*/false, statistics.heap ? &statistics : nullptr);
             if (recorded && sampleMesh && statistics.heap) {
                 indirectClampScratch->SetMeshStatisticsProbe(statsReadback.Get());
-            }
-            if (tryGpuCapture) {
-                const auto psoIdentity = terrain::ReadPsoIdentity(ctx.desktopPso);
-                HRESULT trackStatus = S_FALSE;
-                if (recorded && argsCopied && statistics.heap) {
-                    UINT dumpMask = 0u;
-                    UINT64 dumpRootVa = 0u, dumpRootOff = 0u, dumpT1S2Off = 0u;
-                    UINT dumpCompactFe = 0u;
-                    if (staticInputDump && descriptors && statsReadback) {
-                        dumpMask = indirect_mesh_input_capture::RecordStaticInputDumpReadback(
-                            ctx, *descriptors, dynamicTableLeases, *statsReadback.Get(),
-                            pc_compat::ScarlettIndirectClampPass::kMeshStatisticsBytes,
-                            [&](IUnknown* object) noexcept { return computeRecording.RetainExternalObject(object); },
-                            dumpRootVa, dumpRootOff, dumpT1S2Off, dumpCompactFe);
-                    }
-                    const terrain::ReadbackIdentity identity{captureFrame.present, psoIdentity.descriptorFingerprint,
-                        shader, captureFrame.scene, operation, gpuCapture.copied || (dumpMask != 0u), dedicatedStatic,
-                        dumpMask != 0u, dumpMask, dumpRootVa, dumpRootOff, dumpT1S2Off, dumpCompactFe};
-                    trackStatus = statsReadback->SetPrivateData(terrain::kReadbackGuid, sizeof(identity), &identity);
-                    if (SUCCEEDED(trackStatus) && !indirectClampScratch->TrackMeshCaptureProbe(statsReadback.Get())) {
-                        trackStatus = E_OUTOFMEMORY;
-                    }
-                }
-                present_capture_detail::WriteCaptureEvent(ScarlettGbufferCapture::OutputDir(), captureFrame.scene,
-                    "%s-gpu-record list=%p recording=%llu op=%u ms=%016llx present=%llu "
-                    "pso-fingerprint=%016llx sibling-hr=0x%08lX arm-hr=0x%08lX recorded=%u copied=%u "
-                    "args-copied=%u track-hr=0x%08lX dsv-before-hr=0x%08lX dsv-after-hr=0x%08lX",
-                    dedicatedStatic ? "static-mesh" : "mesh",
-                    static_cast<void*>(ctx.cmdList), recordingGeneration, operation, shader, captureFrame.present,
-                    psoIdentity.descriptorFingerprint, static_cast<DWORD>(psoIdentity.siblingStatus),
-                    static_cast<DWORD>(captureStatus), static_cast<UINT>(recorded), static_cast<UINT>(gpuCapture.copied),
-                    static_cast<UINT>(argsCopied), static_cast<DWORD>(trackStatus),
-                    static_cast<DWORD>(dsvBeforeStatus), static_cast<DWORD>(dsvAfterStatus));
-            }
-            if (recorded && (captureTerrain || staticOperation) && descriptors) {
-                // Terrain bindings also identify draws left out of GPU sampling.
-                const UINT64 payloadOffset = clampCtx.resolvedArg.byteOffset +
-                    chunkRecordBase * preparedSig.sigMeta.byteStride + preparedSig.payloadOffset;
-                indirect_mesh_input_capture::RecordMeshSnapshot(
-                    ctx, *descriptors, captureFrame, recordingGeneration, operation,
-                    {clampCtx.resolvedArg.resource.Get(), payloadOffset,
-                     clampCtx.resolvedArg.TitleVaAtNativeOffset(payloadOffset),
-                     clampCtx.resolvedArg.bindingToken,
-                     hasCount ? clampCtx.resolvedCount.resource.Get() : nullptr,
-                     hasCount ? clampCtx.resolvedCount.byteOffset : 0ull, clampedOffset,
-                     chunkCount, preparedSig.sigMeta.byteStride, preparedSig.hasConstantArgs,
-                     scissorStateSet, scissorStateSet ? lastScissorCount : 0u,
-                     scissorStateSet && lastScissorCount ? lastScissors.front() : D3D12_RECT{}},
-                    dynamicTableLeases, staticOperation);
-            }
-            if (recorded && (dedicatedStatic || (sampleMesh && !preparedSig.hasConstantArgs &&
-                    indirect_mesh_input_capture::Requested(plan.primarySha256.data())))) {
-                indirect_mesh_input_capture::Record(ctx, recordingGeneration, operation);
             }
             (void)FinishUavShadowPostSyncForDraw(desktop.Get(), descriptors.get(), recorded, resolvers);
             EmitMergedPostDrawBarriers(desktop.Get(), recorded, resolvers, postBarriers.data(), barrierCount);
@@ -1986,14 +1699,6 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         },
         gfxFailBucket);
     if (!gfxOk) {
-        if (gpuTerrain && gfxFailBucket == IndirectSkipBucket::ClampFail) {
-            terrain::NoteSelection(captureFrame, ctx.cmdList, recordingGeneration, recentOpTotal, shader, "clamp-failed");
-        }
-        if (dedicatedStatic && gfxFailBucket == IndirectSkipBucket::ClampFail) {
-            present_capture_detail::WriteCaptureEvent(ScarlettGbufferCapture::OutputDir(), captureFrame.scene,
-                "static-mesh-gpu-select list=%p recording=%llu op=%u ms=%016llx present=%llu status=clamp-failed",
-                static_cast<void*>(ctx.cmdList), recordingGeneration, recentOpTotal, shader, captureFrame.present);
-        }
         return skipIndirect(gfxFailBucket);
     }
 

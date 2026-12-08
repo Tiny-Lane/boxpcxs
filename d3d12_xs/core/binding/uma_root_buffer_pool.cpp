@@ -6,8 +6,6 @@
 #include "../../memory/scarlett_write_watch_journal.h"
 #include "../../uma_upload/uma_upload_memory.h"
 
-#include "../../../common/runtime_context.h"
-
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -21,6 +19,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <shared_mutex>
 #include <span>
 #include <stdexcept>
@@ -30,6 +29,8 @@
 
 namespace pc_compat::scarlett_compute {
 namespace {
+
+std::atomic<int> g_dispatchThreadDimsOverride{-1};
 
 bool DispatchThreadDimensionsEnabledUncached() noexcept
 {
@@ -318,8 +319,9 @@ UINT64 NormalizeTileBytes(UINT64 requested) noexcept
 
 bool DispatchThreadDimensionsEnabled() noexcept
 {
-    if (pc_compat::runtime_context::IsTestProcess()) {
-        return DispatchThreadDimensionsEnabledUncached();
+    const int forced = g_dispatchThreadDimsOverride.load(std::memory_order_acquire);
+    if (forced >= 0) {
+        return forced != 0;
     }
     static const bool cached = DispatchThreadDimensionsEnabledUncached();
     return cached;

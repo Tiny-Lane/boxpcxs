@@ -804,8 +804,17 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
         matRes.deferredUmaTex.titleAddr != trackedReqVa) {
         TrackPendingRawVaAddress(matRes.deferredUmaTex.titleAddr, stamp.guardShard, stamp.epoch);
     }
+    const auto classifyFastPending = [](const PendingRawMaterializeResult& r) noexcept -> uint8_t {
+        if (!r.ok) return PendingRawHistoryStore::kFastClassNull;
+        if (r.isDeferredUmaTex || r.isUav) return PendingRawHistoryStore::kFastClassNotBuffer;
+        if (r.useDefaultDesc) return PendingRawHistoryStore::kFastClassUnknown;
+        return (r.srvDesc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER)
+            ? PendingRawHistoryStore::kFastClassBufferSrv
+            : PendingRawHistoryStore::kFastClassNotBuffer;
+    };
     const bool historyPublished = IsPendingRawGuardCurrent(stamp.guardShard, stamp.epoch) &&
-        pendingRawHistory_.UpdateMaterialized(snapSeq, matRes.ok, realTok, *this, stamp);
+        pendingRawHistory_.UpdateMaterialized(
+            snapSeq, matRes.ok, realTok, *this, stamp, classifyFastPending(matRes));
     bool seqMatched = false;
     {
         std::unique_lock stripeLock(heap.PendingRawStripe(slotIndex).lock);
@@ -1413,8 +1422,17 @@ bool ScarlettDescriptorBridge::ResolvePendingRawToken(const CpuMirrorToken& tok,
         matRes.deferredUmaTex.titleAddr != trackedReqVa) {
         TrackPendingRawVaAddress(matRes.deferredUmaTex.titleAddr, stamp.guardShard, stamp.epoch);
     }
+    const auto classifyFastPending = [](const PendingRawMaterializeResult& r) noexcept -> uint8_t {
+        if (!r.ok) return PendingRawHistoryStore::kFastClassNull;
+        if (r.isDeferredUmaTex || r.isUav) return PendingRawHistoryStore::kFastClassNotBuffer;
+        if (r.useDefaultDesc) return PendingRawHistoryStore::kFastClassUnknown;
+        return (r.srvDesc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER)
+            ? PendingRawHistoryStore::kFastClassBufferSrv
+            : PendingRawHistoryStore::kFastClassNotBuffer;
+    };
     if (!IsPendingRawGuardCurrent(stamp.guardShard, stamp.epoch) ||
-        !pendingRawHistory_.UpdateMaterialized(seq, matRes.ok, realTok, *this, stamp) ||
+        !pendingRawHistory_.UpdateMaterialized(
+            seq, matRes.ok, realTok, *this, stamp, classifyFastPending(matRes)) ||
         !IsPendingRawGuardCurrent(stamp.guardShard, stamp.epoch)) {
         return false;
     }

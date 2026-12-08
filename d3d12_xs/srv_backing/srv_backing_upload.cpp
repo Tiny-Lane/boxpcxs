@@ -1,5 +1,5 @@
 #include "../scarlett_srv_backing.h"
-#include "uma_reserved_tile_pool.h"
+#include "../uma_upload/uma_auxiliary_queue_wait.h"
 #include "../../common/pc_compat_hash.h"
 #include "../memory/scarlett_upload_policy.h"
 #include "../memory/scarlett_mapped_identity.h"
@@ -61,8 +61,17 @@ struct CbvUploadSlab {
             }
             return S_OK;
         };
+        ScarlettResourcePlacementRequest placementReq{};
+        placementReq.dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        placementReq.byteSize = capacityBytes;
+        placementReq.cpuWriteFrequent = true;
+        placementReq.isLongLivedPool = true;
+        placementReq.uploadPathOnly = true;
+        const auto placement = EvaluateScarlettResourcePlacement(
+            device, placementReq, budget.get(), capacityBytes);
         HRESULT hr = E_FAIL;
-        if (UseGpuUploadForDynamicBuffer(device) && (!budget || budget->HasLocalUploadRoom(capacityBytes))) {
+        if (placement.strategy == ScarlettBackingStrategy::DiscreteGpuUploadBar &&
+            (!budget || budget->HasLocalUploadRoom(capacityBytes))) {
             hr = create(D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_RESOURCE_STATE_COMMON);
             gpuUpload = SUCCEEDED(hr);
         }
@@ -1077,6 +1086,7 @@ struct NeutralGrayUploadCtx {
     struct RingSlot {
         Microsoft::WRL::ComPtr<ID3D12CommandAllocator> alloc;
         Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> cmdList;
+        Microsoft::WRL::ComPtr<ID3D12Resource> srcKeepAlive;
         Microsoft::WRL::ComPtr<ID3D12Resource> destKeepAlive;
         UINT64 fenceVal = 0ull;
     };
@@ -1126,6 +1136,7 @@ struct NeutralGrayUploadCtx {
         if (completed == UINT64_MAX) return;
         for (auto& s : ringSlots) {
             if (s.fenceVal != 0ull && s.fenceVal <= completed) {
+                s.srcKeepAlive.Reset();
                 s.destKeepAlive.Reset();
                 s.fenceVal = 0ull;
             }
@@ -1157,6 +1168,7 @@ struct NeutralGrayUploadCtx {
         if (!shuttingDown) {
             patternStagings.clear();
             for (auto& s : ringSlots) {
+                s.srcKeepAlive.Reset();
                 s.destKeepAlive.Reset();
                 s.cmdList.Reset();
                 s.alloc.Reset();
@@ -1168,6 +1180,7 @@ struct NeutralGrayUploadCtx {
             for (auto& p : patternStagings) (void)p.buffer.Detach();
             patternStagings.clear();
             for (auto& s : ringSlots) {
+                (void)s.srcKeepAlive.Detach();
                 (void)s.destKeepAlive.Detach();
                 (void)s.cmdList.Detach();
                 (void)s.alloc.Detach();
@@ -1443,10 +1456,7 @@ struct NeutralGrayUploadCtx {
         hr = slot.cmdList->Close();
         if (FAILED(hr)) return hr;
 
-        if (waitReservedTilePool) {
-            hr = UmaReservedTilePool::Instance().QueueGpuWaitForResource(tex, queue.Get());
-            if (FAILED(hr)) return hr;
-        }
+        static_cast<void>(waitReservedTilePool);
         ID3D12CommandList* lists[] = {slot.cmdList.Get()};
         queue->ExecuteCommandLists(1u, lists);
         const UINT64 targetVal = ++fenceVal;
@@ -1455,6 +1465,7 @@ struct NeutralGrayUploadCtx {
             slot.destKeepAlive = tex;
             return hr;
         }
+        slot.srcKeepAlive.Reset();
         slot.destKeepAlive = tex;
         slot.fenceVal = targetVal;
         nextRingSlot = (chosen + 1u) % kRingSlots;
@@ -1463,6 +1474,136 @@ struct NeutralGrayUploadCtx {
         // Advance the shared async copy epoch so ExecuteCommandLists never skips
         // WaitPendingAsyncUploadsOnQueue when only neutral-gray copies were submitted.
         uma_upload_detail::GlobalAsyncCopyQueueSubmittedCount().fetch_add(1ull, std::memory_order_release);
+        if (waitSynchronously) {
+            WaitFenceLocked(targetVal, INFINITE);
+            SweepCompletedSlotsLocked();
+        }
+        return S_OK;
+    }
+
+    HRESULT CopyOverlappingMipsLocked(
+        ID3D12Device* dev,
+        ID3D12Resource* srcTex,
+        UINT srcBaseMip,
+        ID3D12Resource* dstTex,
+        UINT dstBaseMip,
+        UINT fullMipLevels,
+        UINT slices,
+        bool isVolume,
+        bool waitSynchronously) noexcept
+    {
+        if (!dev || !srcTex || !dstTex || fullMipLevels == 0u ||
+            srcBaseMip >= fullMipLevels || dstBaseMip >= fullMipLevels) {
+            return S_FALSE;
+        }
+        const UINT overlapStart = (std::max)(srcBaseMip, dstBaseMip);
+        if (overlapStart >= fullMipLevels) return S_FALSE;
+        const UINT srcMips = fullMipLevels - srcBaseMip;
+        const UINT dstMips = fullMipLevels - dstBaseMip;
+        const UINT effSlices = isVolume ? 1u : (std::max)(1u, slices);
+        if (!EnsureInitializedLocked(dev)) return S_FALSE;
+
+        SweepCompletedSlotsLocked();
+        size_t chosen = kRingSlots;
+        for (size_t probe = 0u; probe < kRingSlots; ++probe) {
+            const size_t idx = (nextRingSlot + probe) % kRingSlots;
+            if (ringSlots[idx].fenceVal == 0ull) {
+                chosen = idx;
+                break;
+            }
+        }
+        if (chosen == kRingSlots) {
+            UINT64 oldestFence = UINT64_MAX;
+            for (size_t i = 0u; i < kRingSlots; ++i) {
+                if (ringSlots[i].fenceVal != 0ull && ringSlots[i].fenceVal < oldestFence) {
+                    oldestFence = ringSlots[i].fenceVal;
+                    chosen = i;
+                }
+            }
+            if (chosen == kRingSlots) chosen = nextRingSlot % kRingSlots;
+            WaitFenceLocked(ringSlots[chosen].fenceVal, INFINITE);
+            SweepCompletedSlotsLocked();
+            if (ringSlots[chosen].fenceVal != 0ull) {
+                return DXGI_ERROR_DEVICE_REMOVED;
+            }
+        }
+
+        RingSlot& slot = ringSlots[chosen];
+        if (!EnsureRingSlotLocked(slot)) return S_FALSE;
+
+        HRESULT hr = slot.alloc->Reset();
+        if (SUCCEEDED(hr)) hr = slot.cmdList->Reset(slot.alloc.Get(), nullptr);
+        if (FAILED(hr)) return hr;
+
+        if (queueType == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+            D3D12_RESOURCE_BARRIER pre[2]{};
+            pre[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            pre[0].Transition.pResource = srcTex;
+            pre[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            pre[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+            pre[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            pre[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            pre[1].Transition.pResource = dstTex;
+            pre[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            pre[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+            pre[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+            slot.cmdList->ResourceBarrier(2u, pre);
+        }
+
+        for (UINT s = 0u; s < effSlices; ++s) {
+            for (UINT m = overlapStart; m < fullMipLevels; ++m) {
+                D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+                srcLoc.pResource = srcTex;
+                srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                srcLoc.SubresourceIndex = s * srcMips + (m - srcBaseMip);
+
+                D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+                dstLoc.pResource = dstTex;
+                dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                dstLoc.SubresourceIndex = s * dstMips + (m - dstBaseMip);
+
+                slot.cmdList->CopyTextureRegion(&dstLoc, 0u, 0u, 0u, &srcLoc, nullptr);
+            }
+        }
+
+        if (queueType == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+            D3D12_RESOURCE_BARRIER post[2]{};
+            post[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            post[0].Transition.pResource = srcTex;
+            post[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            post[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            post[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+            post[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            post[1].Transition.pResource = dstTex;
+            post[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            post[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+            post[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+            slot.cmdList->ResourceBarrier(2u, post);
+        }
+
+        hr = slot.cmdList->Close();
+        if (FAILED(hr)) return hr;
+
+        hr = uma_upload::WaitPendingAsyncUploadsOnQueue(queue.Get());
+        if (FAILED(hr)) return hr;
+
+        ID3D12CommandList* lists[] = {slot.cmdList.Get()};
+        queue->ExecuteCommandLists(1u, lists);
+        const UINT64 targetVal = ++fenceVal;
+        hr = queue->Signal(fence.Get(), targetVal);
+        if (FAILED(hr)) {
+            slot.srcKeepAlive = srcTex;
+            slot.destKeepAlive = dstTex;
+            return hr;
+        }
+        slot.srcKeepAlive = srcTex;
+        slot.destKeepAlive = dstTex;
+        slot.fenceVal = targetVal;
+        nextRingSlot = (chosen + 1u) % kRingSlots;
+        latestSignaledFence.store(targetVal, std::memory_order_release);
+        g_neutralGrayAnySubmitted.store(true, std::memory_order_release);
+        uma_upload_detail::GlobalAsyncCopyQueueSubmittedCount().fetch_add(1ull, std::memory_order_release);
+        uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance().NotifyAsyncSubmit();
         if (waitSynchronously) {
             WaitFenceLocked(targetVal, INFINITE);
             SweepCompletedSlotsLocked();
@@ -1516,7 +1657,7 @@ public:
     {
         if (!owner || pool_core::IsProcessShuttingDown()) return nullptr;
         if (!waitHookRegistered_.load(std::memory_order_acquire)) {
-            UmaReservedTilePool::Instance().RegisterAuxiliaryQueueWait(&QueueNeutralGrayGpuWaitLatest);
+            uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance().RegisterAuxiliaryQueueWait(&QueueNeutralGrayGpuWaitLatest);
             EnsureReservedTileAsyncSubmitHook();
             waitHookRegistered_.store(true, std::memory_order_release);
         }
@@ -1809,11 +1950,39 @@ void EnsureReservedTileAsyncSubmitHook() noexcept
 {
     static std::atomic<bool> s_registered{false};
     if (!s_registered.load(std::memory_order_acquire)) {
-        UmaReservedTilePool::Instance().RegisterAsyncSubmitNotify([]() noexcept {
+        uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance().RegisterAsyncSubmitNotify([]() noexcept {
             uma_upload_detail::GlobalAsyncCopyQueueSubmittedCount().fetch_add(1ull, std::memory_order_release);
         });
         s_registered.store(true, std::memory_order_release);
     }
+}
+
+HRESULT CopyOverlappingTextureMips(
+    const void* ownerResolver,
+    ID3D12Device* device,
+    ID3D12Resource* srcTex,
+    UINT srcBaseMip,
+    ID3D12Resource* dstTex,
+    UINT dstBaseMip,
+    UINT fullMipLevels,
+    UINT slices,
+    bool isVolume,
+    bool waitSynchronously) noexcept
+{
+    if (!device || !srcTex || !dstTex || fullMipLevels == 0u ||
+        srcBaseMip >= fullMipLevels || dstBaseMip >= fullMipLevels) {
+        return S_FALSE;
+    }
+    if (ownerResolver) {
+        auto ctx = NeutralGrayUploaderPool::Instance().Acquire(ownerResolver);
+        if (!ctx) return S_FALSE;
+        std::lock_guard<std::mutex> lock(ctx->mutex);
+        return ctx->CopyOverlappingMipsLocked(
+            device, srcTex, srcBaseMip, dstTex, dstBaseMip, fullMipLevels, slices, isVolume, waitSynchronously);
+    }
+    NeutralGrayUploadCtx oneShot;
+    return oneShot.CopyOverlappingMipsLocked(
+        device, srcTex, srcBaseMip, dstTex, dstBaseMip, fullMipLevels, slices, isVolume, true);
 }
 
 void WaitForNeutralGrayIdle(ID3D12Device* device) noexcept

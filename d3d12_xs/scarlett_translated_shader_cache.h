@@ -221,7 +221,7 @@ inline constexpr uint32_t kRejectFeatureMaskWithMemoryAndRootIndexedViews =
             L"PC_COMPAT_D3D12_HW_RT", hwVal, static_cast<DWORD>(std::size(hwVal)));
         return !(hwLen == 1u && hwVal[0] == L'0');
     };
-    if (pc_compat::runtime_context::IsTestProcess()) {
+    if (pc_compat::translated_detail::ShouldBypassTranslatedEnvCache()) {
         return readEnv();
     }
     static const bool enabled = readEnv();
@@ -239,7 +239,7 @@ inline constexpr uint32_t kRejectFeatureMaskWithMemoryAndRootIndexedViews =
             L"PC_COMPAT_D3D12_BVH_ENABLED", value, static_cast<DWORD>(std::size(value)));
         return !(len == 1u && value[0] == L'0');
     };
-    if (pc_compat::runtime_context::IsTestProcess()) {
+    if (pc_compat::translated_detail::ShouldBypassTranslatedEnvCache()) {
         return readEnv();
     }
     static const bool enabled = readEnv();
@@ -279,7 +279,7 @@ inline constexpr uint32_t kRejectFeatureMaskWithMemoryAndRootIndexedViews =
             L"PC_COMPAT_D3D12_PRECISE_DIRECT_HEAP", value, static_cast<DWORD>(std::size(value)));
         return !(len == 1u && value[0] == L'0');
     };
-    if (pc_compat::runtime_context::IsTestProcess()) {
+    if (pc_compat::translated_detail::ShouldBypassTranslatedEnvCache()) {
         return readEnv();
     }
     static const bool enabled = readEnv();

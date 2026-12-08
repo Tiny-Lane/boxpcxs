@@ -198,7 +198,7 @@ const DesktopRuntime& Runtime() noexcept
     return runtime;
 }
 
-DXGI_FORMAT ResolveMockQueryFormat(DXGI_FORMAT format, bool forDepthStencil, bool forUav) noexcept
+DXGI_FORMAT ResolveFeatureQueryFormat(DXGI_FORMAT format, bool forDepthStencil, bool forUav) noexcept
 {
     switch (format) {
     case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:

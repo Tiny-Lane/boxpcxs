@@ -41,12 +41,41 @@ inline constexpr uint8_t kScarlettPsoFlagFrontClockwise  = 1u << 7u;
 
 namespace pc_compat::scarlett_pipeline {
 
+using PsoLruFrame3dProviderFn = uint64_t (*)(void* context) noexcept;
+
+struct PsoLruFrame3dProvider {
+    PsoLruFrame3dProviderFn readFrame3d = nullptr;
+    void* context = nullptr;
+};
+
 namespace lru_detail {
 
 inline std::atomic<uint64_t>& Frame3dCounter() noexcept
 {
     static std::atomic<uint64_t> s_frame3d{0ull};
     return s_frame3d;
+}
+
+struct Frame3dProviderState {
+    static constexpr size_t kMaxScopedDepth = 32u;
+    struct ScopedEntry {
+        uint64_t token = 0ull;
+        PsoLruFrame3dProvider provider{};
+    };
+
+    SRWLOCK lock = SRWLOCK_INIT;
+    std::atomic<bool> hasProvider{false};
+    PsoLruFrame3dProvider current{};
+    PsoLruFrame3dProvider baseProvider{};
+    std::array<ScopedEntry, kMaxScopedDepth> stack{};
+    size_t stackSize = 0u;
+    uint64_t nextToken = 1ull;
+};
+
+inline Frame3dProviderState& ProviderState() noexcept
+{
+    static Frame3dProviderState s_state;
+    return s_state;
 }
 
 inline std::atomic<uint64_t>& IdleFramesThreshold() noexcept
@@ -66,15 +95,101 @@ inline void ObservePsoLruFrame3d(uint64_t scene3dFrame) noexcept
     }
 }
 
-inline void SetPsoLruFrame3dForTest(uint64_t scene3dFrame) noexcept
+// Installs an optional scene-frame clock provider by value (readFrame3d == nullptr
+// restores the default monotonic counter driven by ObservePsoLruFrame3d).
+// Acquires the exclusive provider SRWLOCK to drain all concurrent
+// CurrentPsoLruFrame3d() readers before returning. Provider callbacks must be
+// non-reentrant leaf reads (must not invoke SetPsoLruFrame3dProvider).
+inline PsoLruFrame3dProvider SetPsoLruFrame3dProvider(
+    PsoLruFrame3dProvider provider) noexcept
 {
-    lru_detail::Frame3dCounter().store(scene3dFrame, std::memory_order_relaxed);
+    auto& state = lru_detail::ProviderState();
+    AcquireSRWLockExclusive(&state.lock);
+    const PsoLruFrame3dProvider previous = state.current;
+    state.current = provider;
+    if (state.stackSize == 0u) {
+        state.baseProvider = provider;
+    }
+    state.hasProvider.store(provider.readFrame3d != nullptr, std::memory_order_release);
+    ReleaseSRWLockExclusive(&state.lock);
+    return previous;
 }
 
 [[nodiscard]] inline uint64_t CurrentPsoLruFrame3d() noexcept
 {
-    return lru_detail::Frame3dCounter().load(std::memory_order_relaxed);
+    auto& state = lru_detail::ProviderState();
+    if (!state.hasProvider.load(std::memory_order_acquire)) {
+        return lru_detail::Frame3dCounter().load(std::memory_order_relaxed);
+    }
+    AcquireSRWLockShared(&state.lock);
+    const PsoLruFrame3dProvider active = state.current;
+    const uint64_t value = active.readFrame3d
+        ? active.readFrame3d(active.context)
+        : lru_detail::Frame3dCounter().load(std::memory_order_relaxed);
+    ReleaseSRWLockShared(&state.lock);
+    return value;
 }
+
+// RAII guard installing an injectable scene-frame clock provider by value.
+// Destroying the guard drains all concurrent CurrentPsoLruFrame3d() readers
+// under the exclusive SRWLOCK before returning and removes only its own token
+// so overlapping or out-of-order scopes never restore a destroyed provider.
+class ScopedPsoLruFrame3dProvider {
+public:
+    explicit ScopedPsoLruFrame3dProvider(PsoLruFrame3dProvider provider) noexcept
+    {
+        auto& state = lru_detail::ProviderState();
+        AcquireSRWLockExclusive(&state.lock);
+        if (state.stackSize < lru_detail::Frame3dProviderState::kMaxScopedDepth) {
+            token_ = state.nextToken++;
+            if (token_ == 0ull) {
+                token_ = state.nextToken++;
+            }
+            state.stack[state.stackSize++] = {token_, provider};
+            state.current = provider;
+            state.hasProvider.store(provider.readFrame3d != nullptr, std::memory_order_release);
+        }
+        ReleaseSRWLockExclusive(&state.lock);
+    }
+
+    ScopedPsoLruFrame3dProvider(const ScopedPsoLruFrame3dProvider&) = delete;
+    ScopedPsoLruFrame3dProvider& operator=(const ScopedPsoLruFrame3dProvider&) = delete;
+
+    ~ScopedPsoLruFrame3dProvider() noexcept
+    {
+        if (token_ == 0ull) {
+            return;
+        }
+        auto& state = lru_detail::ProviderState();
+        AcquireSRWLockExclusive(&state.lock);
+        size_t found = state.stackSize;
+        for (size_t i = state.stackSize; i > 0u; --i) {
+            if (state.stack[i - 1u].token == token_) {
+                found = i - 1u;
+                break;
+            }
+        }
+        if (found < state.stackSize) {
+            const bool wasTop = (found + 1u == state.stackSize);
+            for (size_t i = found + 1u; i < state.stackSize; ++i) {
+                state.stack[i - 1u] = state.stack[i];
+            }
+            --state.stackSize;
+            state.stack[state.stackSize] = {};
+            if (wasTop) {
+                state.current = (state.stackSize > 0u)
+                    ? state.stack[state.stackSize - 1u].provider
+                    : state.baseProvider;
+                state.hasProvider.store(
+                    state.current.readFrame3d != nullptr, std::memory_order_release);
+            }
+        }
+        ReleaseSRWLockExclusive(&state.lock);
+    }
+
+private:
+    uint64_t token_ = 0ull;
+};
 
 inline void SetPsoLruIdleThresholdFrames(uint64_t frames) noexcept
 {

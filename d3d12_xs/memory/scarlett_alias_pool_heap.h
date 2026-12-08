@@ -2,8 +2,6 @@
 
 #include "../scarlett_resource_format_policy.h"
 #include "../scarlett_resource_proxy.h"
-#include "../scarlett_vram_budget.h"
-#include "scarlett_backing_budget.h"
 #include "../../xmem/xmem_region_metadata.h"
 
 #include <d3d12.h>
@@ -13,34 +11,41 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <memory>
 #include <mutex>
 #include <new>
-#include <queue>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 namespace pc_compat {
 
-// Physical-PFN-aware placed resource heap packer for Xbox Scarlett alias-pool
-// transient textures (RT/DS + explicit UAV textures).
+// Physical-PFN-aware placed resource heap packer for Xbox Scarlett GPU-owned
+// alias-pool reservations (XMemVirtualAlloc 0x2040_2000, 0x23, 0x2404).
 //
-// Invariants:
-// 1. Two textures overlap in a shared D3D12 DEFAULT ID3D12Heap ONLY IF their
-//    Xbox virtual address ranges are strictly disjoint AND XMem's physical
-//    layout proves they share at least one live 4 KiB PFN. At most one primary
-//    texture per VA-overlap cluster enters the alias heap; secondary same-VA
-//    format-alias views stay standalone committed so they never corrupt each
-//    other or CrossFormatAliasTwins.
-// 2. Global XMem mapping-generation bumps from unrelated streaming maps refresh
-//    existing layouts in-place after per-member PFN revalidation -- never dropping
-//    a live heap to allocate duplicate overlapping heaps.
-// 3. Late-registered candidates sharing PFNs with a live layout are packed
-//    incrementally into that existing heap (0 extra bytes) or fall back to
-//    standalone committed -- two live layouts never cover overlapping PFNs.
-// 4. Total live alias-pool heap bytes are strictly bounded by maxLiveHeapBytes_
-//    (default 704 MiB).
+// Design invariants:
+// 1. Includes ALL CreateResourceFromAddressX members inside the alias-pool
+//    reservation: RT/DS textures, non-RT/DS textures, and pass-lifetime buffers
+//    (no 512 KiB floor, no 704 MiB cap).
+// 2. Layouts are scoped strictly by (regionBase, regionSize, placementGen).
+//    On first materialization in a reservation/placementGen, queries mapped PFNs
+//    once via XMemCompatQueryPhysicalLayoutBatch, builds shares[i][j] (true iff
+//    VA-disjoint and sharing >= 1 live 4 KiB PFN), and packs largest-first at
+//    the lowest aligned endpoint where every overlapping placed member shares a
+//    physical page. Uses 1 DEFAULT heap on Tier 2 or 3 heaps on Tier 1
+//    (RT/DS textures, non-RT/DS textures, buffers).
+// 3. Unrelated global XMem mappingGen bumps from texture/geometry streaming do
+//    not revalidate or evict planned slots (O(1) hot consumption).
+// 4. Late-registered candidates in an already-laid-out reservation pack
+//    incrementally into the existing heap (0 extra VRAM) or fall back to
+//    standalone committed without creating a duplicate overlapping heap.
+// 5. Pool resets (new reservation range, explicit NotifyPoolReset, or detected
+//    PFN remap of the pool's own pages) bump placementGen and drop obsolete
+//    layouts from layouts_; each placed resource holds its parent ID3D12Heap
+//    via SetPrivateDataInterface(kParentHeapGuid), so old heaps retire cleanly
+//    the instant their last placed resource is destroyed.
 class ScarlettAliasPoolHeap final : public std::enable_shared_from_this<ScarlettAliasPoolHeap> {
 public:
     using PhysicalLayoutBatchFn = BOOL(WINAPI*)(
@@ -53,17 +58,30 @@ public:
         UINT64* outMappingGen);
     using StableMappingGenFn = BOOL(WINAPI*)(UINT64* outGeneration);
 
-    static constexpr UINT64 kDefaultMaxLiveHeapBytes = 704ull * 1024ull * 1024ull;
+    struct BudgetHooks {
+        // When false (e.g. card budget >= 10 GiB or PC_COMPAT_ALIAS_SHARE=0),
+        // TryAcquirePlacement returns false so each resource uses its own memory.
+        bool allowShare = true;
+        // Optional callback invoked for each newly created ID3D12Heap (e.g. to
+        // tag PhysicalMemoryPool::AliasPool via ScarlettVramBudget::TagWholeHeap).
+        HRESULT (*onHeapCreated)(void* ctx, ID3D12Heap* heap) noexcept = nullptr;
+        void* ctx = nullptr;
+    };
 
     struct Stats {
         UINT64 layoutsBuilt = 0ull;
         UINT64 placedCount = 0ull;
+        UINT64 placedTextures = 0ull;
+        UINT64 placedBuffers = 0ull;
         UINT64 latePlacedCount = 0ull;
         UINT64 lateFallbackCount = 0ull;
         UINT64 sameVaRejectedCount = 0ull;
-        UINT64 capRefusedCount = 0ull;
         UINT64 unlikeCount = 0ull;
+        UINT64 busyCount = 0ull;
+        UINT64 noHeapCount = 0ull;
         UINT64 refusedCount = 0ull;
+        UINT64 poolResets = 0ull;
+        UINT64 liveMemberCount = 0ull;
         UINT64 liveHeapCount = 0ull;
         UINT64 liveHeapBytes = 0ull;
         UINT64 lastLayoutMembers = 0ull;
@@ -71,6 +89,7 @@ public:
         UINT64 lastLayoutHeapBytes = 0ull;
         UINT64 cumulativeOwnBytes = 0ull;
         UINT64 cumulativeHeapBytes = 0ull;
+        UINT64 currentPlacementGen = 0ull;
     };
 
     static constexpr GUID kParentHeapGuid = {
@@ -81,50 +100,140 @@ public:
         0x4c91a73bu, 0x2d08u, 0x4f19u,
         {0x8bu, 0x52u, 0x63u, 0xe1u, 0x90u, 0x47u, 0x1au, 0xd5u}};
 
+    struct PhysicalLayoutProvider {
+        PhysicalLayoutBatchFn queryBatch = nullptr;
+        StableMappingGenFn tryGetStableMappingGen = nullptr;
+    };
+
+    struct Config {
+        PhysicalLayoutProvider physicalLayoutProvider{};
+        // Optional upper bound on D3D12 resource heap tier (0 = auto-detect from device).
+        // Setting D3D12_RESOURCE_HEAP_TIER_1 selects 3-bucket heap segregation (RT/DS,
+        // non-RT/DS textures, buffers) regardless of device tier.
+        D3D12_RESOURCE_HEAP_TIER maxResourceHeapTier = static_cast<D3D12_RESOURCE_HEAP_TIER>(0);
+    };
+
     ScarlettAliasPoolHeap() noexcept = default;
+    explicit ScarlettAliasPoolHeap(const Config& config) noexcept
+        : maxResourceHeapTier_(config.maxResourceHeapTier)
+        , physicalLayoutProvider_(config.physicalLayoutProvider)
+    {
+    }
     ~ScarlettAliasPoolHeap() noexcept = default;
 
     ScarlettAliasPoolHeap(const ScarlettAliasPoolHeap&) = delete;
     ScarlettAliasPoolHeap& operator=(const ScarlettAliasPoolHeap&) = delete;
 
-    // Test-only overrides for deterministic GPU unit testing without xmem.dll.
-    void SetPhysicalLayoutHooksForTesting(
-        PhysicalLayoutBatchFn batchFn, StableMappingGenFn genFn) noexcept
+    // Process-wide primary instance registration (weakly held) so telemetry.txt
+    // reports [pc_compat][alias_pool_telemetry] without holding a lifetime cycle.
+    static void RegisterPrimaryInstance(const std::shared_ptr<ScarlettAliasPoolHeap>& pool) noexcept
     {
-        std::lock_guard<std::mutex> lock(mutex_);
-        testBatchFn_ = batchFn;
-        testGenFn_ = genFn;
+        auto& slot = PrimarySlot();
+        std::lock_guard<std::mutex> lock(slot.mutex);
+        slot.weak = pool;
     }
 
-    void SetMaxLiveHeapBytesForTesting(UINT64 maxBytes) noexcept
+    [[nodiscard]] static std::shared_ptr<ScarlettAliasPoolHeap> GetPrimaryInstance() noexcept
     {
-        maxLiveHeapBytes_.store(maxBytes, std::memory_order_relaxed);
+        auto& slot = PrimarySlot();
+        std::lock_guard<std::mutex> lock(slot.mutex);
+        return slot.weak.lock();
     }
 
-    // Registers a lazy alias-pool texture candidate created via CreateResourceFromAddressX.
-    // spanBytes MUST be <= the true Xbox allocation size (never expanded desktop bytes).
-    // explicitGpuTarget is true for RT/DS/explicit-UAV textures.
-    // Returns a non-zero candidateId on success, 0 on OOM/invalid input.
+    [[nodiscard]] static Stats SnapshotPrimaryStats() noexcept
+    {
+        if (auto pool = GetPrimaryInstance()) {
+            return pool->SnapshotStats();
+        }
+        return {};
+    }
+
+    static void AppendAliasPoolTelemetryLine(std::string& out) noexcept
+    {
+        const Stats s = SnapshotPrimaryStats();
+        constexpr double kInvMiB = 1.0 / (1024.0 * 1024.0);
+        char buf[512]{};
+        const int n = std::snprintf(
+            buf, sizeof(buf),
+            "[pc_compat][alias_pool_telemetry] gen=%llu resets=%llu lay=%llu mem=%llu "
+            "pl=%llu(tex=%llu buf=%llu) late=%llu/%llu vaRej=%llu unl=%llu busy=%llu noH=%llu ref=%llu "
+            "heaps=%llu liveMB=%.1f last(n=%llu ownMB=%.1f heapMB=%.1f) cum(ownMB=%.1f heapMB=%.1f)\n",
+            static_cast<unsigned long long>(s.currentPlacementGen),
+            static_cast<unsigned long long>(s.poolResets),
+            static_cast<unsigned long long>(s.layoutsBuilt),
+            static_cast<unsigned long long>(s.liveMemberCount),
+            static_cast<unsigned long long>(s.placedCount),
+            static_cast<unsigned long long>(s.placedTextures),
+            static_cast<unsigned long long>(s.placedBuffers),
+            static_cast<unsigned long long>(s.latePlacedCount),
+            static_cast<unsigned long long>(s.lateFallbackCount),
+            static_cast<unsigned long long>(s.sameVaRejectedCount),
+            static_cast<unsigned long long>(s.unlikeCount),
+            static_cast<unsigned long long>(s.busyCount),
+            static_cast<unsigned long long>(s.noHeapCount),
+            static_cast<unsigned long long>(s.refusedCount),
+            static_cast<unsigned long long>(s.liveHeapCount),
+            static_cast<double>(s.liveHeapBytes) * kInvMiB,
+            static_cast<unsigned long long>(s.lastLayoutMembers),
+            static_cast<double>(s.lastLayoutOwnBytes) * kInvMiB,
+            static_cast<double>(s.lastLayoutHeapBytes) * kInvMiB,
+            static_cast<double>(s.cumulativeOwnBytes) * kInvMiB,
+            static_cast<double>(s.cumulativeHeapBytes) * kInvMiB);
+        if (n > 0) {
+            try {
+                const size_t len = (std::min)(static_cast<size_t>(n), sizeof(buf) - 1u);
+                out.append(buf, len);
+            } catch (...) {
+            }
+        }
+    }
+
+    // Registers any CreateResourceFromAddressX member (RT/DS texture, non-RT/DS
+    // texture, or pass-lifetime buffer) inside an alias-pool reservation
+    // [regionBase, regionBase + regionSize).
+    // Passing a new (regionBase, regionSize) automatically bumps placementGen
+    // and drops obsolete layouts (whose heaps retire with their last placed resource).
     [[nodiscard]] uint64_t RegisterCandidate(
+        UINT64 regionBase,
+        UINT64 regionSize,
         UINT64 titleVa,
         UINT64 spanBytes,
         const D3D12_RESOURCE_DESC& plannedNativeDesc,
-        DXGI_FORMAT originalScarlettFormat,
-        bool explicitGpuTarget = true) noexcept
+        DXGI_FORMAT originalScarlettFormat) noexcept
     {
-        if (titleVa == 0ull || spanBytes == 0ull ||
-            plannedNativeDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        if (regionBase == 0ull || regionSize == 0ull ||
+            titleVa == 0ull || spanBytes == 0ull ||
+            titleVa < regionBase || (titleVa - regionBase) >= regionSize) {
             return 0ull;
         }
         const uint64_t id = nextCandidateId_.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
+        std::vector<Microsoft::WRL::ComPtr<ID3D12Heap>> droppedHeaps;
         try {
             std::lock_guard<std::mutex> lock(mutex_);
+            if (activeRegionBase_ == 0ull) {
+                activeRegionBase_ = regionBase;
+                activeRegionSize_ = regionSize;
+            } else if (activeRegionBase_ != regionBase || activeRegionSize_ != regionSize) {
+                // One alias pool reservation is live at a time: a new range means
+                // the previous reservation was freed. Drop obsolete layouts immediately
+                // (live placed resources keep old ID3D12Heaps alive via private data).
+                ++placementGen_;
+                currentPlacementGen_.store(placementGen_, std::memory_order_release);
+                poolResets_.fetch_add(1ull, std::memory_order_relaxed);
+                activeRegionBase_ = regionBase;
+                activeRegionSize_ = regionSize;
+                DropObsoleteLayoutsLocked(regionBase, regionSize, placementGen_, droppedHeaps);
+            }
             candidates_.emplace(id, Candidate{
-                id, titleVa, spanBytes, plannedNativeDesc, originalScarlettFormat, explicitGpuTarget, false});
-            return id;
+                id, regionBase, regionSize, placementGen_, titleVa, spanBytes,
+                plannedNativeDesc, originalScarlettFormat, false});
+            liveMemberCount_.store(static_cast<UINT64>(candidates_.size()), std::memory_order_relaxed);
         } catch (...) {
+            droppedHeaps.clear();
             return 0ull;
         }
+        droppedHeaps.clear();
+        return id;
     }
 
     // Removes a cold candidate on proxy destruction. Drops any Layout that has
@@ -136,6 +245,7 @@ public:
         {
             std::lock_guard<std::mutex> lock(mutex_);
             candidates_.erase(candidateId);
+            liveMemberCount_.store(static_cast<UINT64>(candidates_.size()), std::memory_order_relaxed);
             for (auto it = layouts_.begin(); it != layouts_.end();) {
                 const bool erasedPlace = (it->places.erase(candidateId) > 0u);
                 if (erasedPlace) {
@@ -155,79 +265,128 @@ public:
         droppedHeaps.clear();
     }
 
-    // Attempts to acquire a (heap, offset) placement in a shared PFN-overlap alias heap.
-    // Caller MUST call either AttachPlacedMetadata(placed, outHeap) on success or
-    // RecordRefused(outHeap) on CreatePlacedResource failure.
+    // Explicitly bumps placementGen and drops obsolete layouts (e.g. on an
+    // explicit reservation reset at the same address range). Live placed
+    // resources retain their old ID3D12Heap until destroyed.
+    uint64_t NotifyPoolReset(UINT64 regionBase = 0ull, UINT64 regionSize = 0ull) noexcept
+    {
+        std::vector<Microsoft::WRL::ComPtr<ID3D12Heap>> droppedHeaps;
+        uint64_t newGen = 0ull;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            ++placementGen_;
+            newGen = placementGen_;
+            currentPlacementGen_.store(newGen, std::memory_order_release);
+            poolResets_.fetch_add(1ull, std::memory_order_relaxed);
+            if (regionBase != 0ull && regionSize != 0ull) {
+                activeRegionBase_ = regionBase;
+                activeRegionSize_ = regionSize;
+            }
+            DropObsoleteLayoutsLocked(activeRegionBase_, activeRegionSize_, newGen, droppedHeaps);
+            for (auto& [id, cand] : candidates_) {
+                if (cand.regionBase == activeRegionBase_ && cand.regionSize == activeRegionSize_) {
+                    cand.placementGen = newGen;
+                    cand.assignedToLayout = false;
+                }
+            }
+        }
+        droppedHeaps.clear();
+        return newGen;
+    }
+
+    // Attempts to acquire a (heap, offset) placement in the reservation's shared
+    // PFN-overlap alias heap for a texture OR pass-lifetime buffer.
+    // Caller MUST call either AttachPlacedMetadata(placed, outHeap, heapStorageId)
+    // on success or RecordRefused(outHeap) on CreatePlacedResource failure.
     [[nodiscard]] bool TryAcquirePlacement(
         ID3D12Device& device,
         uint64_t candidateId,
         const D3D12_RESOURCE_DESC& nativeDesc,
         DXGI_FORMAT originalScarlettFormat,
-        const std::shared_ptr<ScarlettVramBudget>& budget,
+        const BudgetHooks& budgetHooks,
         Microsoft::WRL::ComPtr<ID3D12Heap>& outHeap,
         UINT64& outOffset,
-        UINT64& outOwnBytes) noexcept
+        UINT64& outOwnBytes,
+        uint64_t* outHeapStorageId = nullptr) noexcept
     {
         outHeap.Reset();
         outOffset = 0ull;
         outOwnBytes = 0ull;
-        if (candidateId == 0ull || nativeDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        if (outHeapStorageId) *outHeapStorageId = 0ull;
+        if (candidateId == 0ull || !budgetHooks.allowShare) {
             return false;
         }
 
-        UINT64 curMapGen = 0ull;
-        if (!TryGetStableMappingGen(curMapGen) || curMapGen == 0ull) {
-            return false;
-        }
-
-        // Fast path: O(1) hit when candidate is in a Layout already matching curMapGen.
+        // Fast path: O(1) hit in an active Layout matching (regionBase, regionSize, placementGen).
+        // Never re-queries XMem on unrelated global mappingGen bumps from streaming.
         bool needColdPath = false;
-        if (TryConsumePlannedPlace(candidateId, nativeDesc, curMapGen, outHeap, outOffset, outOwnBytes, needColdPath)) {
+        if (TryConsumePlannedPlace(
+                candidateId, nativeDesc, outHeap, outOffset, outOwnBytes, outHeapStorageId, needColdPath)) {
             return true;
         }
         if (!needColdPath) {
             return false;
         }
 
-        // Cold path: serialize layout validation, incremental late placement, and builds.
+        // Cold path: serialize layout build, late placement, and pool-remap detection.
         std::lock_guard<std::mutex> buildGuard(layoutBuildMutex_);
 
-        if (!TryGetStableMappingGen(curMapGen) || curMapGen == 0ull) {
-            return false;
-        }
-        RevalidateLayoutsOutsideLock(curMapGen);
-
-        if (TryConsumePlannedPlace(candidateId, nativeDesc, curMapGen, outHeap, outOffset, outOwnBytes, needColdPath)) {
+        if (TryConsumePlannedPlace(
+                candidateId, nativeDesc, outHeap, outOffset, outOwnBytes, outHeapStorageId, needColdPath)) {
             return true;
         }
         if (!needColdPath) {
             return false;
         }
 
-        // Check whether candidate belongs to an already-live layout's PFN pool:
-        // pack incrementally into its existing heap (0 extra VRAM) or fall back to standalone.
+        // If a Layout already exists for this candidate's (regionBase, regionSize, placementGen):
+        // either detect a same-range pool PFN remap (which bumps placementGen and drops the old
+        // layout so we build a fresh one below), OR pack the late candidate into the existing
+        // heap (0 extra VRAM) / fall back to standalone without duplicating the heap.
         bool handledByExistingLayout = false;
-        if (TryPlaceLateCandidateIntoExistingLayout(
-                device, candidateId, nativeDesc, originalScarlettFormat, curMapGen,
-                outHeap, outOffset, outOwnBytes, handledByExistingLayout)) {
+        if (TryHandleLateOrRemapCandidate(
+                device, candidateId, nativeDesc, originalScarlettFormat,
+                outHeap, outOffset, outOwnBytes, outHeapStorageId, handledByExistingLayout)) {
             return true;
         }
         if (handledByExistingLayout) {
             return false;
         }
 
-        return BuildComponentLayoutAndConsume(
-            device, candidateId, nativeDesc, originalScarlettFormat, budget,
-            outHeap, outOffset, outOwnBytes);
+        return BuildReservationLayoutAndConsume(
+            device, candidateId, nativeDesc, originalScarlettFormat, budgetHooks,
+            outHeap, outOffset, outOwnBytes, outHeapStorageId);
     }
 
-    // Attaches the parent ID3D12Heap lifetime tag (which tracks live placed count
-    // for zero-leak layout teardown) and aliased-pool marker tag to a placed ID3D12Resource.
-    static bool AttachPlacedMetadata(ID3D12Resource* placed, ID3D12Heap* heap) noexcept
+    // Convenience overload without BudgetHooks (defaults allowShare=true, no heap callback).
+    [[nodiscard]] bool TryAcquirePlacement(
+        ID3D12Device& device,
+        uint64_t candidateId,
+        const D3D12_RESOURCE_DESC& nativeDesc,
+        DXGI_FORMAT originalScarlettFormat,
+        Microsoft::WRL::ComPtr<ID3D12Heap>& outHeap,
+        UINT64& outOffset,
+        UINT64& outOwnBytes,
+        uint64_t* outHeapStorageId = nullptr) noexcept
+    {
+        return TryAcquirePlacement(
+            device, candidateId, nativeDesc, originalScarlettFormat, BudgetHooks{},
+            outHeap, outOffset, outOwnBytes, outHeapStorageId);
+    }
+
+    // Attaches the parent ID3D12Heap lifetime tag (which keeps the parent heap
+    // alive until the placed resource dies and drives zero-leak layout teardown),
+    // the aliased-pool marker tag, and AliasBackingTopology::AliasPoolGpuOwned.
+    static bool AttachPlacedMetadata(
+        ID3D12Resource* placed,
+        ID3D12Heap* heap,
+        uint64_t physicalStorageId = 0ull,
+        uint64_t aliasHeapOffset = 0ull) noexcept
     {
         if (!placed || !heap) return false;
         std::weak_ptr<ScarlettAliasPoolHeap> ownerWeak;
         std::shared_ptr<LayoutLifetime> layoutLife;
+        uint64_t resolvedStorageId = physicalStorageId;
         {
             IUnknown* raw = nullptr;
             UINT sz = sizeof(raw);
@@ -237,11 +396,24 @@ public:
                 auto* const mtag = static_cast<LiveHeapMetricTag*>(raw);
                 ownerWeak = mtag->OwnerWeak();
                 layoutLife = mtag->LayoutLife();
+                if (resolvedStorageId == 0ull) {
+                    resolvedStorageId = mtag->HeapStorageId();
+                }
             }
         }
         if (!ScarlettResource::MarkNativeAliasedPoolResource(placed)) {
             return false;
         }
+        if (resolvedStorageId == 0ull) {
+            resolvedStorageId = ScarlettResource::AllocatePhysicalStorageId();
+        }
+        (void)ScarlettResource::SetNativeAliasBackingTopology(
+            placed,
+            AliasBackingTopologyInfo{
+                AliasBackingTopology::AliasPoolGpuOwned,
+                resolvedStorageId,
+                1ull,
+                aliasHeapOffset});
         Microsoft::WRL::ComPtr<PlacedResourceTag> ptag;
         ptag.Attach(new (std::nothrow) PlacedResourceTag(heap, std::move(ownerWeak), std::move(layoutLife)));
         if (!ptag || FAILED(placed->SetPrivateDataInterface(kParentHeapGuid, ptag.Get()))) {
@@ -276,12 +448,17 @@ public:
         return Stats{
             layoutsBuilt_.load(std::memory_order_relaxed),
             placedCount_.load(std::memory_order_relaxed),
+            placedTextures_.load(std::memory_order_relaxed),
+            placedBuffers_.load(std::memory_order_relaxed),
             latePlacedCount_.load(std::memory_order_relaxed),
             lateFallbackCount_.load(std::memory_order_relaxed),
             sameVaRejectedCount_.load(std::memory_order_relaxed),
-            capRefusedCount_.load(std::memory_order_relaxed),
             unlikeCount_.load(std::memory_order_relaxed),
+            busyCount_.load(std::memory_order_relaxed),
+            noHeapCount_.load(std::memory_order_relaxed),
             refusedCount_.load(std::memory_order_relaxed),
+            poolResets_.load(std::memory_order_relaxed),
+            liveMemberCount_.load(std::memory_order_relaxed),
             liveHeapCount_.load(std::memory_order_relaxed),
             liveHeapBytes_.load(std::memory_order_relaxed),
             lastLayoutMembers_.load(std::memory_order_relaxed),
@@ -289,15 +466,39 @@ public:
             lastLayoutHeapBytes_.load(std::memory_order_relaxed),
             cumulativeOwnBytes_.load(std::memory_order_relaxed),
             cumulativeHeapBytes_.load(std::memory_order_relaxed),
+            currentPlacementGen_.load(std::memory_order_relaxed),
         };
     }
 
 private:
     static constexpr UINT64 kPlacementGranularity = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
 
+    struct PrimaryInstanceSlot {
+        std::mutex mutex;
+        std::weak_ptr<ScarlettAliasPoolHeap> weak;
+    };
+
+    static PrimaryInstanceSlot& PrimarySlot() noexcept
+    {
+        static auto* s_slot = new PrimaryInstanceSlot();
+        return *s_slot;
+    }
+
     struct PfnRun {
         UINT64 firstPfn = 0ull;
         UINT64 endPfn = 0ull; // exclusive
+    };
+
+    struct RefusedKey {
+        UINT64 regionBase = 0ull;
+        UINT64 regionSize = 0ull;
+        uint64_t placementGen = 0ull;
+
+        bool operator==(const RefusedKey& o) const noexcept
+        {
+            return regionBase == o.regionBase && regionSize == o.regionSize &&
+                   placementGen == o.placementGen;
+        }
     };
 
     struct LayoutLifetime {
@@ -308,11 +509,13 @@ private:
 
     struct Candidate {
         uint64_t id = 0ull;
+        UINT64 regionBase = 0ull;
+        UINT64 regionSize = 0ull;
+        uint64_t placementGen = 0ull;
         UINT64 titleVa = 0ull;
         UINT64 spanBytes = 0ull;
         D3D12_RESOURCE_DESC desc{};
         DXGI_FORMAT origScarlettFmt = DXGI_FORMAT_UNKNOWN;
-        bool explicitGpuTarget = true;
         bool assignedToLayout = false;
     };
 
@@ -338,11 +541,14 @@ private:
 
     struct Layout {
         uint64_t layoutId = 0ull;
+        UINT64 regionBase = 0ull;
+        UINT64 regionSize = 0ull;
+        uint64_t placementGen = 0ull;
         UINT64 mappingGen = 0ull;
         bool oneHeap = true;
-        bool acceptsLatePlacements = true;
         std::shared_ptr<LayoutLifetime> lifetime;
         std::vector<Microsoft::WRL::ComPtr<ID3D12Heap>> heaps;
+        std::vector<uint64_t> heapStorageIds;
         std::vector<UINT64> heapSizes;
         std::vector<UINT64> heapAligns;
         std::vector<std::vector<UINT64>> heapEnds;
@@ -355,7 +561,8 @@ private:
     static void DecrementSat(std::atomic<uint64_t>& a) noexcept
     {
         uint64_t cur = a.load(std::memory_order_relaxed);
-        while (cur > 0ull && !a.compare_exchange_weak(cur, cur - 1ull, std::memory_order_acq_rel, std::memory_order_relaxed)) {}
+        while (cur > 0ull && !a.compare_exchange_weak(
+            cur, cur - 1ull, std::memory_order_acq_rel, std::memory_order_relaxed)) {}
     }
 
     // Tracks live resident ID3D12Heap count/bytes until final COM destruction.
@@ -364,8 +571,12 @@ private:
         LiveHeapMetricTag(
             std::weak_ptr<ScarlettAliasPoolHeap> owner,
             std::shared_ptr<LayoutLifetime> layoutLife,
-            UINT64 bytes) noexcept
-            : owner_(std::move(owner)), layoutLife_(std::move(layoutLife)), bytes_(bytes) {}
+            UINT64 bytes,
+            uint64_t heapStorageId) noexcept
+            : owner_(std::move(owner)),
+              layoutLife_(std::move(layoutLife)),
+              bytes_(bytes),
+              heapStorageId_(heapStorageId) {}
         ~LiveHeapMetricTag() noexcept
         {
             if (armed_) {
@@ -383,6 +594,7 @@ private:
         }
         [[nodiscard]] const std::weak_ptr<ScarlettAliasPoolHeap>& OwnerWeak() const noexcept { return owner_; }
         [[nodiscard]] const std::shared_ptr<LayoutLifetime>& LayoutLife() const noexcept { return layoutLife_; }
+        [[nodiscard]] uint64_t HeapStorageId() const noexcept { return heapStorageId_; }
 
         HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) noexcept override
         {
@@ -408,11 +620,12 @@ private:
         std::weak_ptr<ScarlettAliasPoolHeap> owner_;
         std::shared_ptr<LayoutLifetime> layoutLife_;
         UINT64 bytes_ = 0ull;
+        uint64_t heapStorageId_ = 0ull;
         bool armed_ = false;
     };
 
     // Attached to every placed ID3D12Resource so its parent ID3D12Heap stays alive
-    // and its Layout drops immediately when the last placed resource is destroyed.
+    // until final resource destruction and its Layout drops immediately when drained.
     class PlacedResourceTag final : public IUnknown {
     public:
         PlacedResourceTag(
@@ -484,6 +697,28 @@ private:
         }
     }
 
+    void DropObsoleteLayoutsLocked(
+        UINT64 liveBase,
+        UINT64 liveSize,
+        uint64_t liveGen,
+        std::vector<Microsoft::WRL::ComPtr<ID3D12Heap>>& droppedHeaps) noexcept
+    {
+        for (auto it = layouts_.begin(); it != layouts_.end();) {
+            if (it->regionBase != liveBase || it->regionSize != liveSize ||
+                it->placementGen != liveGen) {
+                CollectHeapsForDrop(*it, droppedHeaps);
+                it = layouts_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        refused_.erase(
+            std::remove_if(refused_.begin(), refused_.end(), [&](const RefusedKey& k) noexcept {
+                return k.regionBase != liveBase || k.regionSize != liveSize || k.placementGen != liveGen;
+            }),
+            refused_.end());
+    }
+
     void OnLayoutPlacedDrained(uint64_t layoutId) noexcept
     {
         std::vector<Microsoft::WRL::ComPtr<ID3D12Heap>> droppedHeaps;
@@ -549,8 +784,18 @@ private:
 
     static bool IsRtOrDsTexture(const D3D12_RESOURCE_DESC& d) noexcept
     {
-        return (d.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+        return d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
+               (d.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
                            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
+    }
+
+    // Tier-2 uses 1 heap (bucket 0). Tier-1 uses 3 heaps:
+    //   0: RT/DS textures, 1: non-RT/DS textures, 2: buffers.
+    static size_t HeapBucketForDesc(const D3D12_RESOURCE_DESC& d, bool oneHeap) noexcept
+    {
+        if (oneHeap) return 0u;
+        if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return 2u;
+        return IsRtOrDsTexture(d) ? 0u : 1u;
     }
 
     static bool IsBetterVaPrimary(const Candidate& a, const Candidate& b) noexcept
@@ -602,6 +847,28 @@ private:
         NormalizePfnRuns(dst);
     }
 
+    static constexpr UINT64 kPfnPageBytes = 4096ull;
+
+    static void AlignVaRangeTo4KiB(
+        UINT64 va, UINT64 len, UINT64& outBegin, UINT64& outEnd) noexcept
+    {
+        outBegin = va & ~(kPfnPageBytes - 1ull);
+        const UINT64 rawEnd = (va <= UINT64_MAX - len) ? (va + len) : UINT64_MAX;
+        outEnd = (rawEnd <= UINT64_MAX - (kPfnPageBytes - 1ull))
+            ? ((rawEnd + (kPfnPageBytes - 1ull)) & ~(kPfnPageBytes - 1ull))
+            : UINT64_MAX;
+    }
+
+    static bool PageAlignedRangesOverlapU64(
+        UINT64 aStart, UINT64 aLen, UINT64 bStart, UINT64 bLen) noexcept
+    {
+        if (aLen == 0ull || bLen == 0ull) return false;
+        UINT64 aBegin = 0ull, aEnd = 0ull, bBegin = 0ull, bEnd = 0ull;
+        AlignVaRangeTo4KiB(aStart, aLen, aBegin, aEnd);
+        AlignVaRangeTo4KiB(bStart, bLen, bBegin, bEnd);
+        return aBegin < bEnd && bBegin < aEnd;
+    }
+
     static void ExtractNormalizedPfnRuns(
         const std::vector<XMemCompatPhysicalLayoutSpan>& spans,
         const XMemCompatPhysicalAliasSlice& sl,
@@ -611,8 +878,14 @@ private:
         outRuns.reserve(sl.spanCount);
         for (UINT32 si = 0u; si < sl.spanCount && (sl.firstSpan + si) < spans.size(); ++si) {
             const auto& sp = spans[sl.firstSpan + si];
-            if (sp.firstPfn != 0ull && sp.bytes >= 4096ull) {
-                const UINT64 pages4k = sp.bytes >> 12u;
+            if (sp.firstPfn != 0ull && sp.bytes > 0ull) {
+                const UINT64 offsetInPage = sp.cpuVa & (kPfnPageBytes - 1ull);
+                const UINT64 covered = (sp.bytes <= UINT64_MAX - offsetInPage)
+                    ? (sp.bytes + offsetInPage)
+                    : UINT64_MAX;
+                const UINT64 pages4k = (covered <= UINT64_MAX - (kPfnPageBytes - 1ull))
+                    ? ((covered + (kPfnPageBytes - 1ull)) >> 12u)
+                    : (covered >> 12u);
                 if (pages4k > 0ull && sp.firstPfn <= UINT64_MAX - pages4k) {
                     outRuns.push_back(PfnRun{sp.firstPfn, sp.firstPfn + pages4k});
                 }
@@ -655,6 +928,14 @@ private:
     {
         outSizeBytes = 0ull;
         outAlignBytes = kPlacementGranularity;
+        if (nativeDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+            const UINT64 width = (std::max)(nativeDesc.Width, UINT64{1ull});
+            const UINT64 size = AlignUpU64(width, kPlacementGranularity);
+            if (size == 0ull || size == UINT64_MAX) return false;
+            outSizeBytes = size;
+            outAlignBytes = kPlacementGranularity;
+            return true;
+        }
         const D3D12_RESOURCE_ALLOCATION_INFO baseInfo =
             device.GetResourceAllocationInfo(0u, 1u, &nativeDesc);
         if (baseInfo.SizeInBytes == 0ull || baseInfo.SizeInBytes == UINT64_MAX ||
@@ -695,13 +976,11 @@ private:
 
     void ResolveXMemHooks(PhysicalLayoutBatchFn& outBatch, StableMappingGenFn& outGen) const noexcept
     {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (testBatchFn_ != nullptr && testGenFn_ != nullptr) {
-                outBatch = testBatchFn_;
-                outGen = testGenFn_;
-                return;
-            }
+        if (physicalLayoutProvider_.queryBatch != nullptr &&
+            physicalLayoutProvider_.tryGetStableMappingGen != nullptr) {
+            outBatch = physicalLayoutProvider_.queryBatch;
+            outGen = physicalLayoutProvider_.tryGetStableMappingGen;
+            return;
         }
         static std::atomic<PhysicalLayoutBatchFn> s_batchFn{nullptr};
         static std::atomic<StableMappingGenFn> s_genFn{nullptr};
@@ -723,16 +1002,6 @@ private:
         }
     }
 
-    bool TryGetStableMappingGen(UINT64& outGen) const noexcept
-    {
-        outGen = 0ull;
-        PhysicalLayoutBatchFn batchFn = nullptr;
-        StableMappingGenFn genFn = nullptr;
-        ResolveXMemHooks(batchFn, genFn);
-        if (!batchFn || !genFn) return false;
-        return genFn(&outGen) != FALSE && outGen != 0ull;
-    }
-
     static bool ExecuteLayoutBatch(
         PhysicalLayoutBatchFn batchFn,
         const std::vector<XMemCompatPhysicalAliasQuery>& queries,
@@ -752,7 +1021,6 @@ private:
                     nullptr, 0u, outSlices.data(), &required, &mapGen);
             if (mapGen == 0ull || required > 524288u) return false;
             if (required == 0u) {
-                // All queries are currently unmapped (0 physical spans).
                 for (auto& sl : outSlices) sl = XMemCompatPhysicalAliasSlice{0u, 0u};
                 outObservedGen = mapGen;
                 return true;
@@ -772,189 +1040,25 @@ private:
         }
     }
 
-    // Must be called under layoutBuildMutex_ and OUTSIDE mutex_.
-    // Revalidates layouts per-member when global mappingGen bumps:
-    // - Unchanged members keep their slots in-place (0 duplicate heaps).
-    // - Only unconsumed slots whose own PFNs changed (or whose heap-overlapping partner
-    //   remapped to different PFNs) are individually evicted to standalone fallback.
-    void RevalidateLayoutsOutsideLock(UINT64 curMapGen) noexcept
+    void RecordPlacedCounters(const D3D12_RESOURCE_DESC& desc) noexcept
     {
-        PhysicalLayoutBatchFn batchFn = nullptr;
-        StableMappingGenFn genFn = nullptr;
-        ResolveXMemHooks(batchFn, genFn);
-        if (!batchFn || !genFn) return;
-
-        struct MemberSnap {
-            size_t memberIdx = 0u;
-            uint64_t candidateId = 0ull;
-            XMemCompatPhysicalAliasQuery query{};
-            uint64_t expectedLo = 0ull;
-            uint64_t expectedHi = 0ull;
-            size_t heapIndex = 0u;
-            UINT64 from = 0ull;
-            UINT64 to = 0ull;
-            bool consumed = false;
-        };
-        struct LayoutSnap {
-            uint64_t layoutId = 0ull;
-            std::vector<MemberSnap> members;
-        };
-
-        try {
-            std::vector<LayoutSnap> toCheck;
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                for (const auto& l : layouts_) {
-                    if (l.mappingGen == curMapGen) continue;
-                    LayoutSnap ls{};
-                    ls.layoutId = l.layoutId;
-                    ls.members.reserve(l.members.size());
-                    for (size_t i = 0u; i < l.members.size(); ++i) {
-                        const auto& m = l.members[i];
-                        if (m.retired) continue;
-                        ls.members.push_back(MemberSnap{
-                            i, m.candidateId, m.query, m.pfnSigLo, m.pfnSigHi,
-                            m.heapIndex, m.from, m.to, m.consumed});
-                    }
-                    if (!ls.members.empty()) {
-                        toCheck.push_back(std::move(ls));
-                    }
-                }
-            }
-            if (toCheck.empty()) return;
-
-            struct LayoutVerdict {
-                uint64_t layoutId = 0ull;
-                UINT64 obsGen = 0ull;
-                bool queryFailed = false;
-                bool disableLate = false;
-                std::vector<uint64_t> evictCandidateIds;
-                std::vector<size_t> retireMemberIndices;
-            };
-            std::vector<LayoutVerdict> verdicts;
-            verdicts.reserve(toCheck.size());
-
-            std::vector<XMemCompatPhysicalAliasQuery> queries;
-            std::vector<XMemCompatPhysicalLayoutSpan> spans;
-            std::vector<XMemCompatPhysicalAliasSlice> slices;
-            std::vector<PfnRun> runs;
-
-            for (const auto& ls : toCheck) {
-                LayoutVerdict v{};
-                v.layoutId = ls.layoutId;
-                queries.clear();
-                queries.reserve(ls.members.size());
-                for (const auto& ms : ls.members) queries.push_back(ms.query);
-
-                UINT64 obsGen = 0ull;
-                if (!ExecuteLayoutBatch(batchFn, queries, spans, slices, obsGen)) {
-                    v.queryFailed = true;
-                    verdicts.push_back(std::move(v));
-                    continue;
-                }
-                v.obsGen = obsGen;
-
-                const size_t n = ls.members.size();
-                std::vector<uint8_t> unchanged(n, 0u);
-                std::vector<uint8_t> remapped(n, 0u);
-                bool anyChanged = false;
-                for (size_t i = 0u; i < n; ++i) {
-                    ExtractNormalizedPfnRuns(spans, slices[i], runs);
-                    if (!runs.empty()) {
-                        uint64_t slo = 0ull, shi = 0ull;
-                        HashPfnRuns(runs, slo, shi);
-                        if (slo == ls.members[i].expectedLo && shi == ls.members[i].expectedHi) {
-                            unchanged[i] = 1u;
-                        } else {
-                            remapped[i] = 1u;
-                            anyChanged = true;
-                            if (ls.members[i].consumed) v.disableLate = true;
-                        }
-                    } else {
-                        anyChanged = true;
-                    }
-                }
-                if (anyChanged) {
-                    for (size_t i = 0u; i < n; ++i) {
-                        if (ls.members[i].consumed) continue;
-                        bool keep = (unchanged[i] != 0u);
-                        if (keep) {
-                            const auto& mi = ls.members[i];
-                            for (size_t j = 0u; j < n; ++j) {
-                                if (j == i || remapped[j] == 0u) continue;
-                                const auto& mj = ls.members[j];
-                                if (mj.heapIndex == mi.heapIndex &&
-                                    mj.from < mi.to && mi.from < mj.to) {
-                                    keep = false;
-                                    break;
-                                }
-                            }
-                        }
-                        if (!keep) {
-                            v.evictCandidateIds.push_back(ls.members[i].candidateId);
-                            v.retireMemberIndices.push_back(ls.members[i].memberIdx);
-                        }
-                    }
-                }
-                verdicts.push_back(std::move(v));
-            }
-
-            std::vector<Microsoft::WRL::ComPtr<ID3D12Heap>> droppedHeaps;
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                for (const auto& v : verdicts) {
-                    for (auto it = layouts_.begin(); it != layouts_.end(); ++it) {
-                        if (it->layoutId != v.layoutId) continue;
-                        if (v.queryFailed) {
-                            break;
-                        }
-                        if (v.disableLate) {
-                            it->acceptsLatePlacements = false;
-                        }
-                        for (size_t idx : v.retireMemberIndices) {
-                            if (idx < it->members.size() && !it->members[idx].consumed) {
-                                it->members[idx].retired = true;
-                            }
-                        }
-                        for (uint64_t cid : v.evictCandidateIds) {
-                            it->places.erase(cid);
-                        }
-                        it->mappingGen = v.obsGen;
-
-                        const bool coldAndDrained = IsLayoutDrainableLocked(*it);
-                        for (uint64_t cid : v.evictCandidateIds) {
-                            if (coldAndDrained) {
-                                // Layout had 0 live placed resources and 0 surviving places:
-                                // allow candidates to form a fresh layout on next use.
-                                if (auto cit = candidates_.find(cid); cit != candidates_.end()) {
-                                    cit->second.assignedToLayout = false;
-                                }
-                            } else {
-                                // Live heap still pinned in VRAM: fall back evicted slot to
-                                // standalone rather than building a duplicate overlapping heap.
-                                candidates_.erase(cid);
-                            }
-                        }
-                        if (coldAndDrained) {
-                            CollectHeapsForDrop(*it, droppedHeaps);
-                            layouts_.erase(it);
-                        }
-                        break;
-                    }
-                }
-            }
-            droppedHeaps.clear();
-        } catch (...) {
+        placedCount_.fetch_add(1ull, std::memory_order_relaxed);
+        if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+            placedBuffers_.fetch_add(1ull, std::memory_order_relaxed);
+        } else {
+            placedTextures_.fetch_add(1ull, std::memory_order_relaxed);
         }
     }
 
+    // Hot O(1) path: consumes a planned placement from the active reservation layout
+    // without re-querying XMem on unrelated global mappingGen bumps.
     bool TryConsumePlannedPlace(
         uint64_t candidateId,
         const D3D12_RESOURCE_DESC& nativeDesc,
-        UINT64 curMapGen,
         Microsoft::WRL::ComPtr<ID3D12Heap>& outHeap,
         UINT64& outOffset,
         UINT64& outOwnBytes,
+        uint64_t* outHeapStorageId,
         bool& outNeedColdPath) noexcept
     {
         outNeedColdPath = false;
@@ -966,10 +1070,6 @@ private:
             for (auto it = layouts_.begin(); it != layouts_.end(); ++it) {
                 const auto pit = it->places.find(candidateId);
                 if (pit == it->places.end()) continue;
-                if (it->mappingGen != curMapGen) {
-                    outNeedColdPath = true;
-                    return false;
-                }
                 found = true;
                 const Place p = pit->second;
                 descMatch = SamePlacementDesc(p.desc, nativeDesc) &&
@@ -980,6 +1080,9 @@ private:
                     outHeap = it->heaps[p.heapIndex];
                     outOffset = p.offset;
                     outOwnBytes = p.ownBytes;
+                    if (outHeapStorageId && p.heapIndex < it->heapStorageIds.size()) {
+                        *outHeapStorageId = it->heapStorageIds[p.heapIndex];
+                    }
                     if (it->lifetime) {
                         it->lifetime->pendingAttachCount.fetch_add(1ull, std::memory_order_acq_rel);
                     }
@@ -991,6 +1094,7 @@ private:
                 }
                 it->places.erase(pit);
                 candidates_.erase(candidateId);
+                liveMemberCount_.store(static_cast<UINT64>(candidates_.size()), std::memory_order_relaxed);
                 if (IsLayoutDrainableLocked(*it)) {
                     CollectHeapsForDrop(*it, droppedHeaps);
                     layouts_.erase(it);
@@ -998,13 +1102,25 @@ private:
                 break;
             }
             if (!found) {
-                outNeedColdPath = (candidates_.find(candidateId) != candidates_.end());
+                const auto cit = candidates_.find(candidateId);
+                if (cit != candidates_.end()) {
+                    // Only candidates belonging to the active reservation/placementGen
+                    // enter the cold build/late-placement path.
+                    outNeedColdPath =
+                        (cit->second.regionBase == activeRegionBase_ &&
+                         cit->second.regionSize == activeRegionSize_ &&
+                         cit->second.placementGen == placementGen_);
+                    if (!outNeedColdPath) {
+                        candidates_.erase(cit);
+                        liveMemberCount_.store(static_cast<UINT64>(candidates_.size()), std::memory_order_relaxed);
+                    }
+                }
             }
         }
         droppedHeaps.clear();
         if (found) {
             if (descMatch) {
-                placedCount_.fetch_add(1ull, std::memory_order_relaxed);
+                RecordPlacedCounters(nativeDesc);
                 return true;
             }
             unlikeCount_.fetch_add(1ull, std::memory_order_relaxed);
@@ -1014,18 +1130,23 @@ private:
     }
 
     // Must be called under layoutBuildMutex_ and OUTSIDE mutex_.
-    // If seedCandidate shares any physical PFN with an existing live Layout, tries to pack
-    // it directly into that existing Layout's ID3D12Heap (0 extra VRAM). Never allows a
-    // second overlapping heap to be created for the same physical PFN pool.
-    bool TryPlaceLateCandidateIntoExistingLayout(
+    // Handles a candidate in (regionBase, regionSize, placementGen) when a Layout
+    // already exists for that reservation:
+    //   1. If global XMem mappingGen bumped, probes up to 2 unretired layout members
+    //      to detect a same-range pool remap; on remap, bumps placementGen and drops
+    //      the old layout (returning outHandledByExistingLayout=false so a fresh
+    //      layout builds immediately).
+    //   2. Otherwise attempts incremental late placement into the existing heap
+    //      (0 extra VRAM), or falls back to standalone without duplicating the heap.
+    bool TryHandleLateOrRemapCandidate(
         ID3D12Device& device,
         uint64_t seedCandidateId,
         const D3D12_RESOURCE_DESC& seedNativeDesc,
         DXGI_FORMAT seedOrigScarlettFmt,
-        UINT64 curMapGen,
         Microsoft::WRL::ComPtr<ID3D12Heap>& outHeap,
         UINT64& outOffset,
         UINT64& outOwnBytes,
+        uint64_t* outHeapStorageId,
         bool& outHandledByExistingLayout) noexcept
     {
         outHandledByExistingLayout = false;
@@ -1035,197 +1156,280 @@ private:
         if (!batchFn || !genFn) return false;
 
         try {
+            struct ProbeMember {
+                XMemCompatPhysicalAliasQuery query{};
+                uint64_t sigLo = 0ull;
+                uint64_t sigHi = 0ull;
+            };
+
             Candidate seed{};
-            bool hasSeed = false;
-            bool hasAnyLayout = false;
+            uint64_t existingLayoutId = 0ull;
+            UINT64 existingLayoutMapGen = 0ull;
+            bool hasExistingLayout = false;
+            bool allMembersRetired = true;
             bool vaConflictsWithCandidate = false;
+            std::vector<ProbeMember> probes;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
-                hasAnyLayout = !layouts_.empty();
                 const auto cit = candidates_.find(seedCandidateId);
                 if (cit == candidates_.end() || cit->second.assignedToLayout) return false;
                 seed = cit->second;
                 seed.desc = seedNativeDesc;
                 seed.origScarlettFmt = seedOrigScarlettFmt;
-                hasSeed = true;
-                if (hasAnyLayout) {
-                    for (const auto& [cid, other] : candidates_) {
-                        if (cid != seedCandidateId &&
-                            RangesOverlapU64(seed.titleVa, seed.spanBytes, other.titleVa, other.spanBytes) &&
-                            (other.assignedToLayout || IsBetterVaPrimary(other, seed))) {
-                            vaConflictsWithCandidate = true;
-                            break;
+
+                const Layout* existing = nullptr;
+                for (const auto& l : layouts_) {
+                    if (l.regionBase == seed.regionBase &&
+                        l.regionSize == seed.regionSize &&
+                        l.placementGen == seed.placementGen) {
+                        existing = &l;
+                        break;
+                    }
+                }
+                if (!existing) {
+                    return false;
+                }
+                hasExistingLayout = true;
+                existingLayoutId = existing->layoutId;
+                existingLayoutMapGen = existing->mappingGen;
+                for (const auto& m : existing->members) {
+                    if (!m.retired) {
+                        allMembersRetired = false;
+                        if (probes.size() < 2u) {
+                            probes.push_back(ProbeMember{m.query, m.pfnSigLo, m.pfnSigHi});
                         }
                     }
                 }
+                for (const auto& [cid, other] : candidates_) {
+                    if (cid != seedCandidateId &&
+                        other.regionBase == seed.regionBase &&
+                        other.regionSize == seed.regionSize &&
+                        other.placementGen == seed.placementGen &&
+                        PageAlignedRangesOverlapU64(seed.titleVa, seed.spanBytes, other.titleVa, other.spanBytes) &&
+                        (other.assignedToLayout || IsBetterVaPrimary(other, seed))) {
+                        vaConflictsWithCandidate = true;
+                        break;
+                    }
+                }
             }
-            if (!hasSeed || !hasAnyLayout) return false;
+            if (!hasExistingLayout) return false;
 
-            std::vector<XMemCompatPhysicalAliasQuery> singleQ{
-                XMemCompatPhysicalAliasQuery{seed.titleVa, static_cast<SIZE_T>(seed.spanBytes)}};
-            std::vector<XMemCompatPhysicalLayoutSpan> spans;
-            std::vector<XMemCompatPhysicalAliasSlice> slices;
-            UINT64 obsGen = 0ull;
-            if (!ExecuteLayoutBatch(batchFn, singleQ, spans, slices, obsGen) || obsGen != curMapGen) {
-                return false;
-            }
-            std::vector<PfnRun> seedRuns;
-            ExtractNormalizedPfnRuns(spans, slices[0], seedRuns);
-            if (seedRuns.empty()) {
-                std::lock_guard<std::mutex> lock(mutex_);
-                candidates_.erase(seedCandidateId);
+            UINT64 curMapGen = 0ull;
+            if (!genFn(&curMapGen) || curMapGen == 0ull) {
+                busyCount_.fetch_add(1ull, std::memory_order_relaxed);
                 outHandledByExistingLayout = true;
                 return false;
             }
 
-            // Query alloc info before acquiring mutex_.
-            UINT64 sz = 0ull, al = kPlacementGranularity;
-            const bool hasAllocInfo = QueryPlacedResourceAllocInfo(
-                device, seedNativeDesc, seedOrigScarlettFmt, sz, al);
-            uint64_t seedSigLo = 0ull, seedSigHi = 0ull;
-            HashPfnRuns(seedRuns, seedSigLo, seedSigHi);
-
-            std::lock_guard<std::mutex> lock(mutex_);
-            size_t matchIdx = SIZE_MAX;
-            size_t matchCount = 0u;
-            for (size_t li = 0u; li < layouts_.size(); ++li) {
-                if (HasPfnOverlap(seedRuns, layouts_[li].unionPfnRuns)) {
-                    matchIdx = li;
-                    ++matchCount;
-                }
+            const bool shouldProbeRemap = (curMapGen != existingLayoutMapGen);
+            std::vector<XMemCompatPhysicalAliasQuery> queries;
+            queries.reserve(1u + (shouldProbeRemap ? probes.size() : 0u));
+            queries.push_back(XMemCompatPhysicalAliasQuery{seed.titleVa, static_cast<SIZE_T>(seed.spanBytes)});
+            if (shouldProbeRemap) {
+                for (const auto& p : probes) queries.push_back(p.query);
             }
-            if (matchCount == 0u) {
-                // Disjoint from all existing live layouts -> let BuildComponentLayoutAndConsume handle it.
+
+            std::vector<XMemCompatPhysicalLayoutSpan> spans;
+            std::vector<XMemCompatPhysicalAliasSlice> slices;
+            UINT64 obsGen = 0ull;
+            if (!ExecuteLayoutBatch(batchFn, queries, spans, slices, obsGen)) {
+                busyCount_.fetch_add(1ull, std::memory_order_relaxed);
+                outHandledByExistingLayout = true;
                 return false;
             }
 
-            // Overlaps an existing live layout's PFNs: NEVER build a duplicate heap.
-            outHandledByExistingLayout = true;
-            if (matchCount > 1u || !hasAllocInfo || vaConflictsWithCandidate) {
-                if (vaConflictsWithCandidate) sameVaRejectedCount_.fetch_add(1ull, std::memory_order_relaxed);
-                else lateFallbackCount_.fetch_add(1ull, std::memory_order_relaxed);
-                candidates_.erase(seedCandidateId);
-                return false;
-            }
+            std::vector<PfnRun> seedRuns;
+            ExtractNormalizedPfnRuns(spans, slices[0], seedRuns);
 
-            Layout& layout = layouts_[matchIdx];
-            if (!layout.acceptsLatePlacements || layout.mappingGen != curMapGen) {
-                lateFallbackCount_.fetch_add(1ull, std::memory_order_relaxed);
-                candidates_.erase(seedCandidateId);
-                return false;
-            }
-            const size_t bucket = layout.oneHeap ? 0u : (IsRtOrDsTexture(seedNativeDesc) ? 0u : 1u);
-            if (bucket >= layout.heaps.size() || !layout.heaps[bucket] ||
-                al > layout.heapAligns[bucket] || sz > layout.heapSizes[bucket]) {
-                lateFallbackCount_.fetch_add(1ull, std::memory_order_relaxed);
-                candidates_.erase(seedCandidateId);
-                return false;
-            }
-
-            // Check VA disjointness & PFN overlap against all active members of this layout.
-            std::vector<uint8_t> sharesMember(layout.members.size(), 0u);
-            bool anyBucketOrLayoutShare = false;
-            for (size_t j = 0u; j < layout.members.size(); ++j) {
-                const auto& m = layout.members[j];
-                if (m.retired) continue;
-                if (RangesOverlapU64(seed.titleVa, seed.spanBytes, m.query.startTitleVa, m.query.totalBytes)) {
-                    sameVaRejectedCount_.fetch_add(1ull, std::memory_order_relaxed);
-                    candidates_.erase(seedCandidateId);
-                    return false;
-                }
-                if (HasPfnOverlap(seedRuns, m.pfnRuns)) {
-                    sharesMember[j] = 1u;
-                    anyBucketOrLayoutShare = true;
-                }
-            }
-            if (!anyBucketOrLayoutShare) {
-                lateFallbackCount_.fetch_add(1ull, std::memory_order_relaxed);
-                candidates_.erase(seedCandidateId);
-                return false;
-            }
-
-            // Scan existing heap endpoints for a sound placement within layout.heapSizes[bucket].
-            UINT64 chosen = 0ull;
-            bool foundSpot = false;
-            const auto& bucketEnds = layout.heapEnds[bucket];
-            const UINT64 heapCap = layout.heapSizes[bucket];
-            for (UINT64 e : bucketEnds) {
-                const UINT64 at = AlignUpU64(e, al);
-                if (at == UINT64_MAX || sz > heapCap || at > heapCap - sz) continue;
-                const UINT64 atEnd = at + sz;
-                bool conflict = false;
-                for (size_t j = 0u; j < layout.members.size(); ++j) {
-                    const auto& m = layout.members[j];
-                    if (m.retired || m.heapIndex != bucket) continue;
-                    if (m.to <= at || m.from >= atEnd) continue;
-                    if (sharesMember[j] == 0u) {
-                        conflict = true;
+            bool poolRemapped = false;
+            if (shouldProbeRemap) {
+                std::vector<PfnRun> probeRuns;
+                for (size_t pi = 0u; pi < probes.size(); ++pi) {
+                    ExtractNormalizedPfnRuns(spans, slices[1u + pi], probeRuns);
+                    if (probeRuns.empty()) {
+                        poolRemapped = true;
+                        break;
+                    }
+                    uint64_t plo = 0ull, phi = 0ull;
+                    HashPfnRuns(probeRuns, plo, phi);
+                    if (plo != probes[pi].sigLo || phi != probes[pi].sigHi) {
+                        poolRemapped = true;
                         break;
                     }
                 }
-                if (!conflict) {
-                    chosen = at;
-                    foundSpot = true;
-                    break;
+            }
+
+            // Query alloc info before acquiring mutex_.
+            UINT64 sz = 0ull, al = kPlacementGranularity;
+            const bool hasAllocInfo = !seedRuns.empty() && QueryPlacedResourceAllocInfo(
+                device, seedNativeDesc, seedOrigScarlettFmt, sz, al);
+            uint64_t seedSigLo = 0ull, seedSigHi = 0ull;
+            if (!seedRuns.empty()) {
+                HashPfnRuns(seedRuns, seedSigLo, seedSigHi);
+            }
+
+            std::vector<Microsoft::WRL::ComPtr<ID3D12Heap>> droppedHeaps;
+            bool triggerFreshRebuild = false;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                auto lit = std::find_if(layouts_.begin(), layouts_.end(), [&](const Layout& l) noexcept {
+                    return l.layoutId == existingLayoutId;
+                });
+                if (lit == layouts_.end()) {
+                    return false;
+                }
+                if (!poolRemapped && shouldProbeRemap && allMembersRetired &&
+                    !seedRuns.empty() && !HasPfnOverlap(seedRuns, lit->unionPfnRuns)) {
+                    poolRemapped = true;
+                }
+                if (poolRemapped) {
+                    // Pool reservation was remapped in place with new physical pages:
+                    // bump placementGen, drop the old layout (live placed resources
+                    // retain old heaps until destroyed), and re-stamp cold candidates.
+                    ++placementGen_;
+                    currentPlacementGen_.store(placementGen_, std::memory_order_release);
+                    poolResets_.fetch_add(1ull, std::memory_order_relaxed);
+                    DropObsoleteLayoutsLocked(seed.regionBase, seed.regionSize, placementGen_, droppedHeaps);
+                    for (auto& [cid, cand] : candidates_) {
+                        if (cand.regionBase == seed.regionBase && cand.regionSize == seed.regionSize) {
+                            cand.placementGen = placementGen_;
+                            cand.assignedToLayout = false;
+                        }
+                    }
+                    triggerFreshRebuild = true;
+                } else {
+                    // Same pool, unchanged PFNs: refresh cached mappingGen and attempt
+                    // incremental late placement into the existing heap (0 extra VRAM).
+                    lit->mappingGen = obsGen;
+                    outHandledByExistingLayout = true;
+                    if (seedRuns.empty() || !hasAllocInfo || vaConflictsWithCandidate) {
+                        if (vaConflictsWithCandidate) {
+                            sameVaRejectedCount_.fetch_add(1ull, std::memory_order_relaxed);
+                        } else {
+                            lateFallbackCount_.fetch_add(1ull, std::memory_order_relaxed);
+                        }
+                        candidates_.erase(seedCandidateId);
+                        liveMemberCount_.store(static_cast<UINT64>(candidates_.size()), std::memory_order_relaxed);
+                        return false;
+                    }
+
+                    Layout& layout = *lit;
+                    const size_t bucket = HeapBucketForDesc(seedNativeDesc, layout.oneHeap);
+                    if (bucket >= layout.heaps.size() || !layout.heaps[bucket] ||
+                        al > layout.heapAligns[bucket] || sz > layout.heapSizes[bucket]) {
+                        lateFallbackCount_.fetch_add(1ull, std::memory_order_relaxed);
+                        candidates_.erase(seedCandidateId);
+                        liveMemberCount_.store(static_cast<UINT64>(candidates_.size()), std::memory_order_relaxed);
+                        return false;
+                    }
+
+                    std::vector<uint8_t> sharesMember(layout.members.size(), 0u);
+                    for (size_t j = 0u; j < layout.members.size(); ++j) {
+                        const auto& m = layout.members[j];
+                        if (m.retired) continue;
+                        if (PageAlignedRangesOverlapU64(seed.titleVa, seed.spanBytes, m.query.startTitleVa, m.query.totalBytes)) {
+                            sameVaRejectedCount_.fetch_add(1ull, std::memory_order_relaxed);
+                            candidates_.erase(seedCandidateId);
+                            liveMemberCount_.store(static_cast<UINT64>(candidates_.size()), std::memory_order_relaxed);
+                            return false;
+                        }
+                        if (HasPfnOverlap(seedRuns, m.pfnRuns)) {
+                            sharesMember[j] = 1u;
+                        }
+                    }
+
+                    UINT64 chosen = 0ull;
+                    bool foundSpot = false;
+                    const auto& bucketEnds = layout.heapEnds[bucket];
+                    const UINT64 heapCap = layout.heapSizes[bucket];
+                    for (UINT64 e : bucketEnds) {
+                        const UINT64 at = AlignUpU64(e, al);
+                        if (at == UINT64_MAX || sz > heapCap || at > heapCap - sz) continue;
+                        const UINT64 atEnd = at + sz;
+                        bool conflict = false;
+                        for (size_t j = 0u; j < layout.members.size(); ++j) {
+                            const auto& m = layout.members[j];
+                            if (m.retired || m.heapIndex != bucket) continue;
+                            if (m.to <= at || m.from >= atEnd) continue;
+                            if (sharesMember[j] == 0u) {
+                                conflict = true;
+                                break;
+                            }
+                        }
+                        if (!conflict) {
+                            chosen = at;
+                            foundSpot = true;
+                            break;
+                        }
+                    }
+                    if (!foundSpot) {
+                        lateFallbackCount_.fetch_add(1ull, std::memory_order_relaxed);
+                        candidates_.erase(seedCandidateId);
+                        liveMemberCount_.store(static_cast<UINT64>(candidates_.size()), std::memory_order_relaxed);
+                        return false;
+                    }
+
+                    const UINT64 endOff = chosen + sz;
+                    LayoutMember nm{};
+                    nm.candidateId = seedCandidateId;
+                    nm.query = queries[0];
+                    nm.pfnSigLo = seedSigLo;
+                    nm.pfnSigHi = seedSigHi;
+                    nm.pfnRuns = std::move(seedRuns);
+                    nm.heapIndex = bucket;
+                    nm.from = chosen;
+                    nm.to = endOff;
+                    nm.consumed = true;
+                    nm.retired = false;
+                    MergePfnRunsInto(layout.unionPfnRuns, nm.pfnRuns);
+                    const size_t newIdx = layout.members.size();
+                    layout.members.push_back(std::move(nm));
+                    layout.memberIndexByCandId[seedCandidateId] = newIdx;
+                    auto& endsMut = layout.heapEnds[bucket];
+                    const auto insIt = std::lower_bound(endsMut.begin(), endsMut.end(), endOff);
+                    if (insIt == endsMut.end() || *insIt != endOff) {
+                        endsMut.insert(insIt, endOff);
+                    }
+                    if (layout.lifetime) {
+                        layout.lifetime->pendingAttachCount.fetch_add(1ull, std::memory_order_acq_rel);
+                    }
+                    candidates_.erase(seedCandidateId);
+                    liveMemberCount_.store(static_cast<UINT64>(candidates_.size()), std::memory_order_relaxed);
+                    outHeap = layout.heaps[bucket];
+                    outOffset = chosen;
+                    outOwnBytes = sz;
+                    if (outHeapStorageId && bucket < layout.heapStorageIds.size()) {
+                        *outHeapStorageId = layout.heapStorageIds[bucket];
+                    }
+                    RecordPlacedCounters(seedNativeDesc);
+                    latePlacedCount_.fetch_add(1ull, std::memory_order_relaxed);
+                    cumulativeOwnBytes_.fetch_add(sz, std::memory_order_relaxed);
+                    return true;
                 }
             }
-            if (!foundSpot) {
-                lateFallbackCount_.fetch_add(1ull, std::memory_order_relaxed);
-                candidates_.erase(seedCandidateId);
-                return false;
+            droppedHeaps.clear();
+            if (triggerFreshRebuild) {
+                outHandledByExistingLayout = false;
             }
-
-            UINT64 verifyGen = 0ull;
-            if (!genFn(&verifyGen) || verifyGen != curMapGen) {
-                return false;
-            }
-
-            const UINT64 endOff = chosen + sz;
-            LayoutMember nm{};
-            nm.candidateId = seedCandidateId;
-            nm.query = singleQ[0];
-            nm.pfnSigLo = seedSigLo;
-            nm.pfnSigHi = seedSigHi;
-            nm.pfnRuns = std::move(seedRuns);
-            nm.heapIndex = bucket;
-            nm.from = chosen;
-            nm.to = endOff;
-            nm.consumed = true;
-            nm.retired = false;
-            MergePfnRunsInto(layout.unionPfnRuns, nm.pfnRuns);
-            const size_t newIdx = layout.members.size();
-            layout.members.push_back(std::move(nm));
-            layout.memberIndexByCandId[seedCandidateId] = newIdx;
-            auto& endsMut = layout.heapEnds[bucket];
-            const auto insIt = std::lower_bound(endsMut.begin(), endsMut.end(), endOff);
-            if (insIt == endsMut.end() || *insIt != endOff) {
-                endsMut.insert(insIt, endOff);
-            }
-            if (layout.lifetime) {
-                layout.lifetime->pendingAttachCount.fetch_add(1ull, std::memory_order_acq_rel);
-            }
-            candidates_.erase(seedCandidateId);
-            outHeap = layout.heaps[bucket];
-            outOffset = chosen;
-            outOwnBytes = sz;
-            placedCount_.fetch_add(1ull, std::memory_order_relaxed);
-            latePlacedCount_.fetch_add(1ull, std::memory_order_relaxed);
-            cumulativeOwnBytes_.fetch_add(sz, std::memory_order_relaxed);
-            return true;
+            return false;
         } catch (...) {
             return false;
         }
     }
 
-    bool BuildComponentLayoutAndConsume(
+    // Must be called under layoutBuildMutex_ and OUTSIDE mutex_.
+    // Lays out ALL mapped members of (regionBase, regionSize, placementGen) in one
+    // unified packing pass (1 heap on Tier 2, 3 heaps on Tier 1).
+    bool BuildReservationLayoutAndConsume(
         ID3D12Device& device,
         uint64_t seedCandidateId,
         const D3D12_RESOURCE_DESC& seedNativeDesc,
         DXGI_FORMAT seedOrigScarlettFmt,
-        const std::shared_ptr<ScarlettVramBudget>& budget,
+        const BudgetHooks& budgetHooks,
         Microsoft::WRL::ComPtr<ID3D12Heap>& outHeap,
         UINT64& outOffset,
-        UINT64& outOwnBytes) noexcept
+        UINT64& outOwnBytes,
+        uint64_t* outHeapStorageId) noexcept
     {
         PhysicalLayoutBatchFn batchFn = nullptr;
         StableMappingGenFn genFn = nullptr;
@@ -1233,15 +1437,34 @@ private:
         if (!batchFn || !genFn) return false;
 
         try {
+            UINT64 targetRegionBase = 0ull;
+            UINT64 targetRegionSize = 0ull;
+            uint64_t targetPlacementGen = 0ull;
             std::vector<Candidate> snapshot;
-            std::vector<PfnRun> existingLayoutUnionPfns;
-            std::vector<std::pair<UINT64, UINT64>> existingLayoutVas;
             size_t seedIdx = SIZE_MAX;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
+                const auto seedIt = candidates_.find(seedCandidateId);
+                if (seedIt == candidates_.end() || seedIt->second.assignedToLayout) {
+                    return false;
+                }
+                targetRegionBase = seedIt->second.regionBase;
+                targetRegionSize = seedIt->second.regionSize;
+                targetPlacementGen = seedIt->second.placementGen;
+                const RefusedKey rkey{targetRegionBase, targetRegionSize, targetPlacementGen};
+                if (std::find(refused_.begin(), refused_.end(), rkey) != refused_.end()) {
+                    candidates_.erase(seedIt);
+                    liveMemberCount_.store(static_cast<UINT64>(candidates_.size()), std::memory_order_relaxed);
+                    return false;
+                }
                 snapshot.reserve(candidates_.size());
-                for (auto& [id, cand] : candidates_) {
+                for (const auto& [id, cand] : candidates_) {
                     if (cand.assignedToLayout) continue;
+                    if (cand.regionBase != targetRegionBase ||
+                        cand.regionSize != targetRegionSize ||
+                        cand.placementGen != targetPlacementGen) {
+                        continue;
+                    }
                     Candidate copy = cand;
                     if (id == seedCandidateId) {
                         copy.desc = seedNativeDesc;
@@ -1250,62 +1473,45 @@ private:
                     }
                     snapshot.push_back(copy);
                 }
-                for (const auto& l : layouts_) {
-                    MergePfnRunsInto(existingLayoutUnionPfns, l.unionPfnRuns);
-                    for (const auto& m : l.members) {
-                        if (!m.retired) {
-                            existingLayoutVas.emplace_back(m.query.startTitleVa, static_cast<UINT64>(m.query.totalBytes));
-                        }
-                    }
-                }
             }
             if (seedIdx == SIZE_MAX || snapshot.size() < 2u) {
                 std::lock_guard<std::mutex> lock(mutex_);
                 candidates_.erase(seedCandidateId);
+                liveMemberCount_.store(static_cast<UINT64>(candidates_.size()), std::memory_order_relaxed);
                 return false;
             }
 
             const size_t nSnap = snapshot.size();
-            // Exclude candidates overlapping any already-live layout VA first, then group
-            // remaining overlapping-VA candidates into VA-overlap clusters and keep at most
-            // ONE primary winner per cluster (RT/DS > larger span > higher candidateId).
-            // Secondary same-VA format-alias views stay standalone committed.
+            // Keep at most ONE primary winner per 4 KiB page-aligned VA-overlap cluster
+            // (RT/DS > larger span > newest id) so secondary same-VA format-alias views
+            // and concurrently-live sub-page allocations sharing a 4 KiB page never
+            // falsely alias in the heap.
             std::vector<uint8_t> sameVaConflict(nSnap, 0u);
             {
-                if (!existingLayoutVas.empty()) {
-                    for (size_t i = 0u; i < nSnap; ++i) {
-                        for (const auto& [ev, es] : existingLayoutVas) {
-                            if (RangesOverlapU64(snapshot[i].titleVa, snapshot[i].spanBytes, ev, es)) {
-                                sameVaConflict[i] = 1u;
-                                break;
-                            }
-                        }
-                    }
-                }
-                std::vector<size_t> vaOrder;
-                vaOrder.reserve(nSnap);
+                std::vector<std::pair<UINT64, UINT64>> alignedVa(nSnap);
+                std::vector<size_t> vaOrder(nSnap);
                 for (size_t i = 0u; i < nSnap; ++i) {
-                    if (sameVaConflict[i] == 0u) vaOrder.push_back(i);
+                    vaOrder[i] = i;
+                    AlignVaRangeTo4KiB(
+                        snapshot[i].titleVa, snapshot[i].spanBytes,
+                        alignedVa[i].first, alignedVa[i].second);
                 }
                 std::sort(vaOrder.begin(), vaOrder.end(), [&](size_t a, size_t b) noexcept {
+                    if (alignedVa[a].first != alignedVa[b].first) return alignedVa[a].first < alignedVa[b].first;
+                    if (alignedVa[a].second != alignedVa[b].second) return alignedVa[a].second > alignedVa[b].second;
                     if (snapshot[a].titleVa != snapshot[b].titleVa) return snapshot[a].titleVa < snapshot[b].titleVa;
                     return snapshot[a].spanBytes > snapshot[b].spanBytes;
                 });
                 size_t clusterBegin = 0u;
                 while (clusterBegin < vaOrder.size()) {
                     const size_t firstIdx = vaOrder[clusterBegin];
-                    const UINT64 s0 = snapshot[firstIdx].titleVa;
-                    const UINT64 len0 = snapshot[firstIdx].spanBytes;
-                    UINT64 clusterMaxEnd = (s0 <= UINT64_MAX - len0) ? (s0 + len0) : UINT64_MAX;
+                    UINT64 clusterMaxEnd = alignedVa[firstIdx].second;
                     size_t bestIdx = firstIdx;
                     size_t clusterEnd = clusterBegin + 1u;
                     while (clusterEnd < vaOrder.size()) {
                         const size_t idx = vaOrder[clusterEnd];
-                        const UINT64 s = snapshot[idx].titleVa;
-                        if (s >= clusterMaxEnd) break;
-                        const UINT64 len = snapshot[idx].spanBytes;
-                        const UINT64 e = (s <= UINT64_MAX - len) ? (s + len) : UINT64_MAX;
-                        if (e > clusterMaxEnd) clusterMaxEnd = e;
+                        if (alignedVa[idx].first >= clusterMaxEnd) break;
+                        if (alignedVa[idx].second > clusterMaxEnd) clusterMaxEnd = alignedVa[idx].second;
                         if (IsBetterVaPrimary(snapshot[idx], snapshot[bestIdx])) {
                             bestIdx = idx;
                         }
@@ -1326,6 +1532,7 @@ private:
                 sameVaRejectedCount_.fetch_add(1ull, std::memory_order_relaxed);
                 std::lock_guard<std::mutex> lock(mutex_);
                 candidates_.erase(seedCandidateId);
+                liveMemberCount_.store(static_cast<UINT64>(candidates_.size()), std::memory_order_relaxed);
                 return false;
             }
 
@@ -1337,12 +1544,17 @@ private:
             std::vector<XMemCompatPhysicalLayoutSpan> spans;
             std::vector<XMemCompatPhysicalAliasSlice> slices;
             UINT64 mapGen = 0ull;
-            if (!ExecuteLayoutBatch(batchFn, queries, spans, slices, mapGen) || spans.empty()) {
+            if (!ExecuteLayoutBatch(batchFn, queries, spans, slices, mapGen)) {
+                busyCount_.fetch_add(1ull, std::memory_order_relaxed);
+                return false;
+            }
+            if (spans.empty()) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                candidates_.erase(seedCandidateId);
+                liveMemberCount_.store(static_cast<UINT64>(candidates_.size()), std::memory_order_relaxed);
                 return false;
             }
 
-            // Extract normalized PFN runs per eligible candidate; exclude VA-conflicting
-            // candidates and any candidate whose PFNs overlap an already-live layout.
             std::vector<std::vector<PfnRun>> snapRuns(nSnap);
             struct TaggedPfnRun {
                 UINT64 firstPfn = 0ull;
@@ -1351,23 +1563,24 @@ private:
             };
             std::vector<TaggedPfnRun> runs;
             runs.reserve(spans.size());
+            std::vector<uint32_t> mappedSnapIndices;
+            mappedSnapIndices.reserve(nSnap);
             for (uint32_t i = 0u; i < static_cast<uint32_t>(nSnap); ++i) {
                 if (sameVaConflict[i] != 0u) continue;
                 ExtractNormalizedPfnRuns(spans, slices[i], snapRuns[i]);
                 if (snapRuns[i].empty()) continue;
-                if (!existingLayoutUnionPfns.empty() && HasPfnOverlap(snapRuns[i], existingLayoutUnionPfns)) {
-                    snapRuns[i].clear();
-                    continue;
-                }
+                mappedSnapIndices.push_back(i);
                 for (const auto& r : snapRuns[i]) {
                     runs.push_back(TaggedPfnRun{r.firstPfn, r.endPfn, i});
                 }
             }
-            if (runs.empty() || snapRuns[seedIdx].empty()) {
+            if (snapRuns[seedIdx].empty() || mappedSnapIndices.size() < 2u) {
                 std::lock_guard<std::mutex> lock(mutex_);
                 candidates_.erase(seedCandidateId);
+                liveMemberCount_.store(static_cast<UINT64>(candidates_.size()), std::memory_order_relaxed);
                 return false;
             }
+
             std::sort(runs.begin(), runs.end(), [](const TaggedPfnRun& a, const TaggedPfnRun& b) noexcept {
                 if (a.firstPfn != b.firstPfn) return a.firstPfn < b.firstPfn;
                 if (a.endPfn != b.endPfn) return a.endPfn < b.endPfn;
@@ -1388,8 +1601,8 @@ private:
                         const uint32_t u = r.snapIdx;
                         const uint32_t v = active[k].snapIdx;
                         if (u != v &&
-                            !RangesOverlapU64(snapshot[u].titleVa, snapshot[u].spanBytes,
-                                              snapshot[v].titleVa, snapshot[v].spanBytes)) {
+                            !PageAlignedRangesOverlapU64(snapshot[u].titleVa, snapshot[u].spanBytes,
+                                                         snapshot[v].titleVa, snapshot[v].spanBytes)) {
                             adj[u].push_back(v);
                             adj[v].push_back(u);
                         }
@@ -1406,50 +1619,16 @@ private:
                     nb.erase(std::unique(nb.begin(), nb.end()), nb.end());
                 }
             }
-            if (adj[seedIdx].empty()) {
-                std::lock_guard<std::mutex> lock(mutex_);
-                candidates_.erase(seedCandidateId);
-                return false;
-            }
-
-            // Extract connected component of seedIdx.
-            std::vector<uint32_t> compSnapIndices;
-            std::vector<int32_t> snapToComp(nSnap, -1);
-            std::queue<uint32_t> q;
-            snapToComp[seedIdx] = 0;
-            compSnapIndices.push_back(static_cast<uint32_t>(seedIdx));
-            q.push(static_cast<uint32_t>(seedIdx));
-            while (!q.empty()) {
-                const uint32_t u = q.front();
-                q.pop();
-                for (uint32_t v : adj[u]) {
-                    if (snapToComp[v] < 0) {
-                        snapToComp[v] = static_cast<int32_t>(compSnapIndices.size());
-                        compSnapIndices.push_back(v);
-                        q.push(v);
-                    }
-                }
-            }
-
-            bool componentHasExplicitTarget = false;
-            for (uint32_t sIdx : compSnapIndices) {
-                if (snapshot[sIdx].explicitGpuTarget) {
-                    componentHasExplicitTarget = true;
-                    break;
-                }
-            }
-            if (!componentHasExplicitTarget) {
-                std::lock_guard<std::mutex> lock(mutex_);
-                candidates_.erase(seedCandidateId);
-                return false;
-            }
 
             D3D12_FEATURE_DATA_D3D12_OPTIONS opts{};
-            const bool oneHeap =
+            const bool tierCapAllowsOneHeap =
+                (maxResourceHeapTier_ == static_cast<D3D12_RESOURCE_HEAP_TIER>(0)) ||
+                (maxResourceHeapTier_ >= D3D12_RESOURCE_HEAP_TIER_2);
+            const bool oneHeap = tierCapAllowsOneHeap &&
                 SUCCEEDED(device.CheckFeatureSupport(
                     D3D12_FEATURE_D3D12_OPTIONS, &opts, static_cast<UINT>(sizeof(opts)))) &&
                 opts.ResourceHeapTier >= D3D12_RESOURCE_HEAP_TIER_2;
-            const size_t bucketCount = oneHeap ? 1u : 2u;
+            const size_t bucketCount = oneHeap ? 1u : 3u;
 
             struct PackNode {
                 uint32_t snapIdx = 0u;
@@ -1461,15 +1640,15 @@ private:
                 size_t bucket = 0u;
             };
             std::vector<PackNode> nodes;
-            nodes.reserve(compSnapIndices.size());
+            nodes.reserve(mappedSnapIndices.size());
             std::vector<int32_t> snapToNode(nSnap, -1);
-            for (uint32_t sIdx : compSnapIndices) {
+            for (uint32_t sIdx : mappedSnapIndices) {
                 const auto& c = snapshot[sIdx];
                 UINT64 sz = 0ull, al = kPlacementGranularity;
                 if (!QueryPlacedResourceAllocInfo(device, c.desc, c.origScarlettFmt, sz, al)) {
                     continue;
                 }
-                const size_t bucket = oneHeap ? 0u : (IsRtOrDsTexture(c.desc) ? 0u : 1u);
+                const size_t bucket = HeapBucketForDesc(c.desc, oneHeap);
                 snapToNode[sIdx] = static_cast<int32_t>(nodes.size());
                 nodes.push_back(PackNode{sIdx, c.id, c.titleVa, c.desc, sz, al, bucket});
             }
@@ -1478,25 +1657,19 @@ private:
             if (seedNode < 0 || nodes.size() < 2u) {
                 std::lock_guard<std::mutex> lock(mutex_);
                 candidates_.erase(seedCandidateId);
+                liveMemberCount_.store(static_cast<UINT64>(candidates_.size()), std::memory_order_relaxed);
                 return false;
             }
 
             const size_t m = nodes.size();
             std::vector<uint8_t> shares(m * m, 0u);
-            bool seedHasOverlap = false;
             for (size_t a = 0u; a < m; ++a) {
                 for (uint32_t nbSnap : adj[nodes[a].snapIdx]) {
                     const int32_t b = snapToNode[nbSnap];
                     if (b >= 0 && static_cast<size_t>(b) != a) {
                         shares[a * m + static_cast<size_t>(b)] = 1u;
-                        if (static_cast<int32_t>(a) == seedNode) seedHasOverlap = true;
                     }
                 }
-            }
-            if (!seedHasOverlap) {
-                std::lock_guard<std::mutex> lock(mutex_);
-                candidates_.erase(seedCandidateId);
-                return false;
             }
 
             std::vector<size_t> order(m);
@@ -1571,43 +1744,29 @@ private:
                 bucketHeapAligns[b] = maxAlign;
                 totalHeapBytes += heapSz;
             }
-            if (totalHeapBytes == 0ull || totalHeapBytes >= totalOwnBytes) {
+            if (totalHeapBytes == 0ull) {
                 std::lock_guard<std::mutex> lock(mutex_);
                 candidates_.erase(seedCandidateId);
+                liveMemberCount_.store(static_cast<UINT64>(candidates_.size()), std::memory_order_relaxed);
                 return false;
-            }
-
-            // Hard global cap on total live alias-pool heap bytes.
-            const UINT64 capBytes = maxLiveHeapBytes_.load(std::memory_order_relaxed);
-            const UINT64 curLiveBytes = liveHeapBytes_.load(std::memory_order_acquire);
-            if (capBytes > 0ull && (totalHeapBytes > capBytes || curLiveBytes > capBytes - totalHeapBytes)) {
-                capRefusedCount_.fetch_add(1ull, std::memory_order_relaxed);
-                std::lock_guard<std::mutex> lock(mutex_);
-                candidates_.erase(seedCandidateId);
-                return false;
-            }
-
-            // Re-verify mapping generation before committing D3D12 heaps.
-            UINT64 verifyGen = 0ull;
-            if (!genFn(&verifyGen) || verifyGen != mapGen) {
-                return false;
-            }
-
-            if (budget && budget->WouldExceedUmaL1Ceiling(totalHeapBytes, /*isRtOrDs=*/true)) {
-                budget->TriggerReclaimIfNeeded(totalHeapBytes);
             }
 
             const uint64_t newLayoutId = nextLayoutId_.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
             auto layoutLife = std::make_shared<LayoutLifetime>();
             layoutLife->layoutId = newLayoutId;
 
-            const std::array<D3D12_HEAP_FLAGS, 2> flags = oneHeap
-                ? std::array<D3D12_HEAP_FLAGS, 2>{D3D12_HEAP_FLAG_NONE, D3D12_HEAP_FLAG_NONE}
-                : std::array<D3D12_HEAP_FLAGS, 2>{
+            const std::array<D3D12_HEAP_FLAGS, 3> flags = oneHeap
+                ? std::array<D3D12_HEAP_FLAGS, 3>{
+                      D3D12_HEAP_FLAG_NONE,
+                      D3D12_HEAP_FLAG_NONE,
+                      D3D12_HEAP_FLAG_NONE}
+                : std::array<D3D12_HEAP_FLAGS, 3>{
                       D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES,
-                      D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES};
+                      D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
+                      D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS};
 
             std::vector<Microsoft::WRL::ComPtr<ID3D12Heap>> createdHeaps(bucketCount);
+            std::vector<uint64_t> createdStorageIds(bucketCount, 0ull);
             for (size_t b = 0u; b < bucketCount; ++b) {
                 if (bucketHeapSizes[b] == 0ull) continue;
                 D3D12_HEAP_DESC hd{};
@@ -1619,35 +1778,54 @@ private:
                 hd.Flags = flags[b];
                 Microsoft::WRL::ComPtr<ID3D12Heap> heap;
                 if (FAILED(device.CreateHeap(&hd, IID_PPV_ARGS(heap.GetAddressOf()))) || !heap) {
+                    noHeapCount_.fetch_add(1ull, std::memory_order_relaxed);
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    refused_.push_back(RefusedKey{targetRegionBase, targetRegionSize, targetPlacementGen});
+                    candidates_.erase(seedCandidateId);
+                    liveMemberCount_.store(static_cast<UINT64>(candidates_.size()), std::memory_order_relaxed);
                     return false;
                 }
                 (void)heap->SetName(L"ScarlettAliasPoolHeap");
-                if (budget && FAILED(ScarlettBackingBudgetTag::Attach(
-                        heap.Get(), budget, hd.SizeInBytes, /*isL1=*/true))) {
+                if (budgetHooks.onHeapCreated &&
+                    FAILED(budgetHooks.onHeapCreated(budgetHooks.ctx, heap.Get()))) {
+                    noHeapCount_.fetch_add(1ull, std::memory_order_relaxed);
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    refused_.push_back(RefusedKey{targetRegionBase, targetRegionSize, targetPlacementGen});
+                    candidates_.erase(seedCandidateId);
+                    liveMemberCount_.store(static_cast<UINT64>(candidates_.size()), std::memory_order_relaxed);
                     return false;
                 }
+                const uint64_t storageId = ScarlettResource::AllocatePhysicalStorageId();
                 Microsoft::WRL::ComPtr<LiveHeapMetricTag> mtag;
-                mtag.Attach(new (std::nothrow) LiveHeapMetricTag(weak_from_this(), layoutLife, hd.SizeInBytes));
+                mtag.Attach(new (std::nothrow) LiveHeapMetricTag(
+                    weak_from_this(), layoutLife, hd.SizeInBytes, storageId));
                 if (!mtag || FAILED(heap->SetPrivateDataInterface(kLiveHeapMetricGuid, mtag.Get()))) {
                     return false;
                 }
                 mtag->Arm();
                 createdHeaps[b] = std::move(heap);
+                createdStorageIds[b] = storageId;
             }
 
             const PackNode& seedPack = nodes[static_cast<size_t>(seedNode)];
             outHeap = createdHeaps[seedPack.bucket];
             outOffset = offsets[static_cast<size_t>(seedNode)];
             outOwnBytes = seedPack.size;
+            if (outHeapStorageId) {
+                *outHeapStorageId = createdStorageIds[seedPack.bucket];
+            }
             if (!outHeap) return false;
 
             Layout layout{};
             layout.layoutId = newLayoutId;
+            layout.regionBase = targetRegionBase;
+            layout.regionSize = targetRegionSize;
+            layout.placementGen = targetPlacementGen;
             layout.mappingGen = mapGen;
             layout.oneHeap = oneHeap;
-            layout.acceptsLatePlacements = true;
             layout.lifetime = std::move(layoutLife);
             layout.heaps = std::move(createdHeaps);
+            layout.heapStorageIds = std::move(createdStorageIds);
             layout.heapSizes = std::move(bucketHeapSizes);
             layout.heapAligns = std::move(bucketHeapAligns);
             layout.heapEnds = std::move(ends);
@@ -1672,27 +1850,42 @@ private:
                 layout.members.push_back(std::move(lm));
             }
 
+            std::vector<Microsoft::WRL::ComPtr<ID3D12Heap>> droppedHeaps;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
-                candidates_.erase(seedCandidateId);
-                layout.lifetime->pendingAttachCount.fetch_add(1ull, std::memory_order_acq_rel);
-                for (size_t a = 0u; a < m; ++a) {
-                    if (static_cast<int32_t>(a) == seedNode) continue;
-                    const uint64_t cid = nodes[a].candidateId;
-                    const auto cit = candidates_.find(cid);
-                    if (cit == candidates_.end() || cit->second.assignedToLayout) {
-                        layout.members[a].retired = true;
-                        continue;
+                if (activeRegionBase_ != targetRegionBase ||
+                    activeRegionSize_ != targetRegionSize ||
+                    placementGen_ != targetPlacementGen) {
+                    // Pool reset raced with our layout build: still honor seed's
+                    // placement (seed holds outHeap cleanly via PlacedResourceTag)
+                    // without storing an obsolete layout in layouts_.
+                    layout.lifetime->pendingAttachCount.fetch_add(1ull, std::memory_order_acq_rel);
+                    CollectHeapsForDrop(layout, droppedHeaps);
+                } else {
+                    DropObsoleteLayoutsLocked(targetRegionBase, targetRegionSize, targetPlacementGen, droppedHeaps);
+                    candidates_.erase(seedCandidateId);
+                    layout.lifetime->pendingAttachCount.fetch_add(1ull, std::memory_order_acq_rel);
+                    for (size_t a = 0u; a < m; ++a) {
+                        if (static_cast<int32_t>(a) == seedNode) continue;
+                        const uint64_t cid = nodes[a].candidateId;
+                        const auto cit = candidates_.find(cid);
+                        if (cit == candidates_.end() || cit->second.assignedToLayout ||
+                            cit->second.placementGen != targetPlacementGen) {
+                            layout.members[a].retired = true;
+                            continue;
+                        }
+                        cit->second.assignedToLayout = true;
+                        layout.places.emplace(cid, Place{
+                            nodes[a].bucket, offsets[a], nodes[a].size, nodes[a].desc});
                     }
-                    cit->second.assignedToLayout = true;
-                    layout.places.emplace(cid, Place{
-                        nodes[a].bucket, offsets[a], nodes[a].size, nodes[a].desc});
+                    liveMemberCount_.store(static_cast<UINT64>(candidates_.size()), std::memory_order_relaxed);
+                    layouts_.push_back(std::move(layout));
                 }
-                layouts_.push_back(std::move(layout));
             }
+            droppedHeaps.clear();
 
             layoutsBuilt_.fetch_add(1ull, std::memory_order_relaxed);
-            placedCount_.fetch_add(1ull, std::memory_order_relaxed);
+            RecordPlacedCounters(seedNativeDesc);
             lastLayoutMembers_.store(static_cast<UINT64>(m), std::memory_order_relaxed);
             lastLayoutOwnBytes_.store(totalOwnBytes, std::memory_order_relaxed);
             lastLayoutHeapBytes_.store(totalHeapBytes, std::memory_order_relaxed);
@@ -1704,24 +1897,32 @@ private:
         }
     }
 
+    const D3D12_RESOURCE_HEAP_TIER maxResourceHeapTier_ = static_cast<D3D12_RESOURCE_HEAP_TIER>(0);
+    const PhysicalLayoutProvider physicalLayoutProvider_{};
     std::atomic<uint64_t> nextCandidateId_{0ull};
     std::atomic<uint64_t> nextLayoutId_{0ull};
-    std::atomic<UINT64> maxLiveHeapBytes_{kDefaultMaxLiveHeapBytes};
     mutable std::mutex mutex_;
     std::mutex layoutBuildMutex_;
+    UINT64 activeRegionBase_ = 0ull;
+    UINT64 activeRegionSize_ = 0ull;
+    uint64_t placementGen_ = 1ull;
     std::unordered_map<uint64_t, Candidate> candidates_;
     std::vector<Layout> layouts_;
-    PhysicalLayoutBatchFn testBatchFn_ = nullptr;
-    StableMappingGenFn testGenFn_ = nullptr;
+    std::vector<RefusedKey> refused_;
 
     std::atomic<UINT64> layoutsBuilt_{0ull};
     std::atomic<UINT64> placedCount_{0ull};
+    std::atomic<UINT64> placedTextures_{0ull};
+    std::atomic<UINT64> placedBuffers_{0ull};
     std::atomic<UINT64> latePlacedCount_{0ull};
     std::atomic<UINT64> lateFallbackCount_{0ull};
     std::atomic<UINT64> sameVaRejectedCount_{0ull};
-    std::atomic<UINT64> capRefusedCount_{0ull};
     std::atomic<UINT64> unlikeCount_{0ull};
+    std::atomic<UINT64> busyCount_{0ull};
+    std::atomic<UINT64> noHeapCount_{0ull};
     std::atomic<UINT64> refusedCount_{0ull};
+    std::atomic<UINT64> poolResets_{0ull};
+    std::atomic<UINT64> liveMemberCount_{0ull};
     std::atomic<UINT64> liveHeapCount_{0ull};
     std::atomic<UINT64> liveHeapBytes_{0ull};
     std::atomic<UINT64> lastLayoutMembers_{0ull};
@@ -1729,6 +1930,7 @@ private:
     std::atomic<UINT64> lastLayoutHeapBytes_{0ull};
     std::atomic<UINT64> cumulativeOwnBytes_{0ull};
     std::atomic<UINT64> cumulativeHeapBytes_{0ull};
+    std::atomic<UINT64> currentPlacementGen_{1ull};
 };
 
 } // namespace pc_compat

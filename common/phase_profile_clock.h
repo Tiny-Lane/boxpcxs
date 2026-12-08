@@ -54,13 +54,6 @@ namespace detail {
     return (li.QuadPart > 0) ? static_cast<uint64_t>(li.QuadPart) : 0ull;
 }
 
-[[nodiscard]] inline int64_t QpcNowSigned() noexcept
-{
-    LARGE_INTEGER li{};
-    ::QueryPerformanceCounter(&li);
-    return li.QuadPart;
-}
-
 [[nodiscard]] inline uint64_t QpcFrequency() noexcept
 {
     static const uint64_t s_freq = []() noexcept -> uint64_t {
@@ -80,11 +73,6 @@ namespace detail {
     }
     const int64_t freq = static_cast<int64_t>(QpcFrequency());
     return (freq / 10000) * tenthsMs + ((freq % 10000) * tenthsMs) / 10000;
-}
-
-[[nodiscard]] inline double QpcTicksToMs(uint64_t ticks) noexcept
-{
-    return (static_cast<double>(ticks) * 1000.0) / static_cast<double>(QpcFrequency());
 }
 
 // Lightweight RAII QPC scope timer that accumulates elapsed ticks (and an

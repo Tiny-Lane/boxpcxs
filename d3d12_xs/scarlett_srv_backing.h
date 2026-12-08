@@ -63,6 +63,8 @@ struct FormatSupportHitShard {
 static_assert(sizeof(FormatSupportHitShard) == 64u);
 
 struct UmaTextureLifecycleHelper;
+struct HostedUmaTexture;
+struct TextureContentStoreStats;
 
 } // namespace srv_backing
 
@@ -218,6 +220,8 @@ public:
             committedTexBytes = umaTextureBytes_ + retiredTextureBytes_;
             committedStagingBytes = umaUploadBytes_ + retiredBufferBytes_;
         }
+        const UINT64 keptBytes = KeptTextureBytes();
+        committedTexBytes += keptBytes;
         if (oldBudget) {
             if (committedTexBytes > 0ull) {
                 oldBudget->RecordSrvTextureFree(committedTexBytes);
@@ -225,6 +229,7 @@ public:
             if (committedStagingBytes > 0ull) {
                 oldBudget->RecordStagingFree(committedStagingBytes);
             }
+            oldBudget->SetKeptCacheBytes(0ull);
         }
         if (newBudget) {
             if (committedTexBytes > 0ull) {
@@ -233,14 +238,7 @@ public:
             if (committedStagingBytes > 0ull) {
                 newBudget->RecordStagingAlloc(committedStagingBytes);
             }
-        }
-    }
-
-    void SetMaxUmaTextureBytes(UINT64 maxBytes) noexcept
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (maxBytes >= kMaxSingleUmaTextureBytes) {
-            maxTotalUmaTextureBytes_.store(maxBytes, std::memory_order_relaxed);
+            newBudget->SetKeptCacheBytes(keptBytes);
         }
     }
 
@@ -260,12 +258,23 @@ public:
         return liveUmaBufferBytes_.load(std::memory_order_relaxed);
     }
 
-    UINT64 TrimUmaTexturesTo(
-        UINT64 targetBytes, bool hardCeiling = false, bool allowEmergencyPhase2 = false) noexcept;
+    UINT64 TrimTextureCacheToTotalBudget(UINT64 targetBytes) noexcept;
+    // Lossless Class::Cache maintenance: detaches dead/unmapped VA bindings (including
+    // pinned/1D/cube/3D/HDR once unmapped) and trims ONLY unreferenced kept textures
+    // down to keptCapBytes. Pass precomputedDecision to reuse the caller's single
+    // ComputeKeptCacheTrimDecision evaluation without redundant budget queries.
+    UINT64 TrimKeptTexturesToBudget(
+        UINT64 keptCapBytes,
+        UINT64 curFrame = 0ull,
+        const CacheTrimDecision* precomputedDecision = nullptr) noexcept;
+    srv_backing::TextureContentStoreStats SnapshotTextureContentStoreStats() const noexcept;
+    UINT64 KeptTextureBytes() const noexcept;
     UINT64 TrimUmaBuffersTo(UINT64 targetBytes) noexcept;
     UINT64 DrainRetiredResources() noexcept;
-    UINT64 DrainPendingReservedUnmaps(UINT64 curFrame) noexcept;
     void NotifyUmaTextureCpuWrite(UINT64 titleAddr, UINT64 spanBytes) noexcept;
+    // Enqueues an unmapped/freed guest VA range (e.g. from XMem unmap/free notifications)
+    // for priority dead-VA retirement on the next TrimKeptTexturesToBudget pass.
+    void NotifyUmaTextureVaUnmapped(UINT64 titleAddr, UINT64 spanBytes = 0ull) noexcept;
 
     static std::shared_ptr<ScarlettSrvBackingResolver> Create(
         ID3D12Device* device,
@@ -358,8 +367,6 @@ private:
     static constexpr UINT64 kMaxSingleUmaBufferBytes = 32ull * 1024ull * 1024ull;
     static constexpr UINT64 kMaxTotalUmaBufferBytes = 128ull * 1024ull * 1024ull;
     static constexpr UINT64 kMaxSingleUmaTextureBytes = 32ull * 1024ull * 1024ull;
-    static constexpr UINT64 kMaxTotalUmaTextureBytes = 128ull * 1024ull * 1024ull;
-    static constexpr UINT64 kMaxPinnedUmaTextureBytes = 128ull * 1024ull * 1024ull;
     static constexpr UINT kMaxUmaTextureDimension = 16384u;   // D3D12_REQ_TEXTURE1D_U / TEXTURE2D_U_OR_V
     static constexpr UINT kMaxUmaTexture3DDimension = 2048u;  // D3D12_REQ_TEXTURE3D_U_V_OR_W
     static constexpr UINT kMaxUmaTextureDepthOrArray = 256u;
@@ -433,9 +440,18 @@ private:
 
     struct UmaTextureCacheNode {
         Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+        std::shared_ptr<srv_backing::HostedUmaTexture> hosted;
         UINT64 bytes = 0;
+        // Monotonic per-binding identity (closes same-key ABA across lock-free dead-VA probes).
+        UINT64 bindingToken = 0;
         std::list<UmaTextureKey>::iterator lruIt;
-        bool pinned = false;
+        // Non-downgradable while live; still participates in dead-VA retirement when unmapped.
+        bool nonDowngradable = false;
+    };
+
+    struct PendingDeadVaHint {
+        UINT64 base = 0ull;
+        UINT64 end = 0ull;
     };
 
     struct RetiredResource {
@@ -540,13 +556,11 @@ private:
         const D3D12_RESOURCE_DESC& nativeDesc,
         Microsoft::WRL::ComPtr<ID3D12Resource>& outCreated,
         const D3D12_RESOURCE_ALLOCATION_INFO* precomputedAllocInfo = nullptr,
-        bool skipPlacedPool = false,
         bool* outNeedsZeroClear = nullptr,
-        bool isPinned = false,
         UINT64* outPlacedBytes = nullptr) noexcept;
     void InsertOrReuseUmaTexture(const UmaTextureKey& key,
-                                 Microsoft::WRL::ComPtr<ID3D12Resource>&& created,
-                                 UINT64 vramBytes,
+                                 std::shared_ptr<srv_backing::HostedUmaTexture> hosted,
+                                 bool isNewlyAllocated,
                                  bool isPinned,
                                  const UmaTextureMeta& meta,
                                  Microsoft::WRL::ComPtr<ID3D12Resource>& outTex) noexcept;
@@ -598,15 +612,33 @@ private:
     std::list<UmaBufferKey> umaBufferLru_;
     std::map<UmaBufferKey, UmaBufferCacheNode> umaBuffers_;
     UINT64 umaUploadBytes_ = 0;
+    void AdvanceDeadVaCursorPastLocked(std::list<UmaTextureKey>::iterator it) noexcept
+    {
+        if (deadVaSweepCursorValid_ && deadVaSweepCursor_ == it) {
+            ++deadVaSweepCursor_;
+            if (deadVaSweepCursor_ == umaTextureLru_.end()) {
+                deadVaSweepCursorValid_ = false;
+            }
+        }
+    }
+
+    void EraseUmaTextureNodeLocked(std::map<UmaTextureKey, UmaTextureCacheNode>::iterator it) noexcept
+    {
+        if (it == umaTextures_.end()) return;
+        AdvanceDeadVaCursorPastLocked(it->second.lruIt);
+        umaTextureLru_.erase(it->second.lruIt);
+        umaTextures_.erase(it);
+    }
+
     std::list<UmaTextureKey> umaTextureLru_;
+    std::list<UmaTextureKey>::iterator deadVaSweepCursor_{};
+    bool deadVaSweepCursorValid_ = false;
+    std::deque<PendingDeadVaHint> pendingDeadVaHints_;
+    bool pendingDeadVaFullSweep_ = false;
+    UINT64 nextTextureBindingToken_ = 1ull;
     std::map<UmaTextureKey, UmaTextureCacheNode> umaTextures_;
     std::unordered_map<ID3D12Resource*, UmaTextureMeta> umaTexturesByNative_;
     UINT64 umaTextureBytes_ = 0;
-    UINT64 pinnedUmaTextureBytes_ = 0;
-    std::atomic<UINT64> maxTotalUmaTextureBytes_{kMaxTotalUmaTextureBytes};
-    std::atomic<UINT64> lastZeroHardPhase01Frame_{UINT64_MAX};
-    std::atomic<ULONGLONG> lastZeroHardPhase01Ms_{0ull};
-    UINT64 maxPinnedUmaTextureBytes_ = kMaxPinnedUmaTextureBytes;
     std::deque<RetiredResource> retiredResources_;
     UINT64 retiredBytes_ = 0;
     UINT64 retiredTextureBytes_ = 0;

@@ -246,22 +246,6 @@ void UmaStreamingRecheckRegistry::AdvancePostUploadWatch(
     }
 }
 
-void UmaStreamingRecheckRegistry::UpdateAfterDemote(
-    ID3D12Resource* resource, UINT newAllocatedBaseMip, UINT64 newHeldBytes,
-    UINT64 nextRecheckFrame) noexcept
-{
-    if (!resource) return;
-    ExclusiveSrwLockGuard guard(lock_);
-    if (const auto it = indexByRes_.find(resource); it != indexByRes_.end()) {
-        auto& e = entries_[it->second];
-        e.allocatedBaseMip = newAllocatedBaseMip;
-        e.heldBytes = newHeldBytes;
-        e.postUploadWatch = false;
-        e.recheckLooks = 0u;
-        e.nextRecheckFrame = nextRecheckFrame;
-    }
-}
-
 void UmaStreamingRecheckRegistry::EnqueuePendingRebindVa(void* owner, UINT64 titleVa, UINT64 aliasVa) noexcept
 {
     if (!owner || titleVa == 0ull) return;
@@ -512,6 +496,7 @@ bool PlacedPoolHeap::AllocateLocked(UINT64 alignedSize, UINT64& outOffset, bool&
         outIsRecycled = true;
         if (freeSpans[bestIdx].size == alignedSize) freeSpans.erase(freeSpans.begin() + static_cast<std::ptrdiff_t>(bestIdx));
         else { freeSpans[bestIdx].offset += alignedSize; freeSpans[bestIdx].size -= alignedSize; }
+        usedBytes.fetch_add(alignedSize, std::memory_order_relaxed);
         UpdateMaxFreeBytesLocked();
         return true;
     }
@@ -520,6 +505,7 @@ bool PlacedPoolHeap::AllocateLocked(UINT64 alignedSize, UINT64& outOffset, bool&
         outIsRecycled = (outOffset < highWaterOffset);
         bumpOffset += alignedSize;
         if (bumpOffset > highWaterOffset) highWaterOffset = bumpOffset;
+        usedBytes.fetch_add(alignedSize, std::memory_order_relaxed);
         UpdateMaxFreeBytesLocked();
         return true;
     }
@@ -546,6 +532,13 @@ void PlacedPoolHeap::Free(UINT64 offset, UINT64 alignedSize) noexcept
             freeSpans.pop_back();
         }
     } catch (...) {}
+    UINT64 prevUsed = usedBytes.load(std::memory_order_relaxed);
+    while (prevUsed > 0ull) {
+        const UINT64 nextUsed = (prevUsed >= alignedSize) ? (prevUsed - alignedSize) : 0ull;
+        if (usedBytes.compare_exchange_weak(prevUsed, nextUsed, std::memory_order_relaxed, std::memory_order_relaxed)) {
+            break;
+        }
+    }
     UpdateMaxFreeBytesLocked();
 }
 
@@ -633,15 +626,17 @@ bool PlacedUmaTextureHeapPool::IsEligibleForPlacedHeap(
 {
     outAlignedSize = 0ull;
     if (outPlacementAlignment) *outPlacementAlignment = kPlacedUmaPoolAlignment;
-    if (!device || nativeDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || !IsValidUmaTextureNativeDesc(nativeDesc)) return false;
+    if (!device || !IsValidUmaTextureNativeDesc(nativeDesc)) return false;
     const auto info = precomputedAllocInfo ? *precomputedAllocInfo : device->GetResourceAllocationInfo(0u, 1u, &nativeDesc);
     if (!info.SizeInBytes || info.SizeInBytes == UINT64_MAX || info.SizeInBytes > kMaxPlacedUmaTextureBytes ||
         !info.Alignment || info.Alignment > kPlacedUmaPoolAlignment ||
         (info.Alignment & (info.Alignment - 1ull)) || (kPlacedUmaPoolAlignment % info.Alignment)) {
         return false;
     }
-    if (allowSmall4k &&
-        nativeDesc.Format != DXGI_FORMAT_A8_UNORM &&
+    const bool dimSupportsSmall4k =
+        (nativeDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+         nativeDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D);
+    if (allowSmall4k && dimSupportsSmall4k &&
         info.SizeInBytes <= kPlacedUmaSmallEligibleMaxDefaultBytes &&
         nativeDesc.Alignment == 0ull &&
         nativeDesc.SampleDesc.Count == 1u &&
@@ -659,7 +654,7 @@ bool PlacedUmaTextureHeapPool::IsEligibleForPlacedHeap(
                 ~(kPlacedUmaSmallPoolAlignment - 1ull);
             if (smallAligned >= smallInfo.SizeInBytes &&
                 smallAligned > 0ull &&
-                smallAligned <= kPlacedUmaPinnedSmallPoolHeapBytes) {
+                smallAligned <= kPlacedUmaSmallPoolHeapBytes) {
                 outAlignedSize = smallAligned;
                 if (outPlacementAlignment) *outPlacementAlignment = kPlacedUmaSmallPoolAlignment;
                 return true;
@@ -676,7 +671,7 @@ bool PlacedUmaTextureHeapPool::IsEligibleForPlacedHeap(
 HRESULT PlacedUmaTextureHeapPool::TryCreatePlacedTexture(
     ID3D12Device* device, const D3D12_RESOURCE_DESC& nativeDesc, Microsoft::WRL::ComPtr<ID3D12Resource>& outCreated,
     const D3D12_RESOURCE_ALLOCATION_INFO* precomputedAllocInfo, bool* outNeedsZeroClear,
-    bool isPinned, UINT64* outPlacedBytes) noexcept
+    UINT64* outPlacedBytes) noexcept
 {
     outCreated.Reset();
     if (outNeedsZeroClear) *outNeedsZeroClear = false;
@@ -689,6 +684,7 @@ HRESULT PlacedUmaTextureHeapPool::TryCreatePlacedTexture(
         if (!deviceEntry) deviceEntry = GetOrCreateDeviceEntry(device);
         return deviceEntry.get();
     };
+    const UINT64 defaultSizeBytes = precomputedAllocInfo ? precomputedAllocInfo->SizeInBytes : 0ull;
 
     for (int attemptMode = 0; attemptMode < 2; ++attemptMode) {
         const bool allowSmall4k = (attemptMode == 0) &&
@@ -699,18 +695,8 @@ HRESULT PlacedUmaTextureHeapPool::TryCreatePlacedTexture(
             return S_FALSE;
         }
         const bool useSmall4k = (placementAlign == kPlacedUmaSmallPoolAlignment);
-        PoolKind poolKind = PoolKind::Evictable64K;
-        UINT64 heapBytes = kPlacedUmaPoolHeapBytes;
-        if (nativeDesc.Format == DXGI_FORMAT_A8_UNORM) {
-            poolKind = PoolKind::A8;
-            heapBytes = kPlacedUmaA8PoolHeapBytes;
-        } else if (useSmall4k) {
-            poolKind = isPinned ? PoolKind::Pinned4K : PoolKind::Evictable4K;
-            heapBytes = isPinned ? kPlacedUmaPinnedSmallPoolHeapBytes : kPlacedUmaSmallPoolHeapBytes;
-        } else {
-            poolKind = isPinned ? PoolKind::Pinned64K : PoolKind::Evictable64K;
-            heapBytes = isPinned ? kPlacedUmaPinnedPoolHeapBytes : kPlacedUmaPoolHeapBytes;
-        }
+        const PoolKind poolKind = useSmall4k ? PoolKind::Small4K : PoolKind::Std64K;
+        const UINT64 heapBytes = useSmall4k ? kPlacedUmaSmallPoolHeapBytes : kPlacedUmaPoolHeapBytes;
         const size_t poolIndex = static_cast<size_t>(poolKind);
 
         constexpr size_t kInlineCap = 64u;
@@ -744,8 +730,15 @@ HRESULT PlacedUmaTextureHeapPool::TryCreatePlacedTexture(
             }
         }
 
-        // Pack into the lowest-index heap first (pass 0 non-blocking TryAllocate, pass 1 blocking)
-        // rather than round-robin spraying across all heaps, so cold eviction empties whole heaps.
+        // Pack fullest-heap-first (highest usedBytes first) so sparser heaps empty and
+        // return whole 16/64 MiB heaps cleanly to WDDM.
+        if (inlineCount > 1u) {
+            std::sort(inlineCands.begin(), inlineCands.begin() + static_cast<std::ptrdiff_t>(inlineCount),
+                [](const std::shared_ptr<PlacedPoolHeap>& a, const std::shared_ptr<PlacedPoolHeap>& b) noexcept {
+                    return a->usedBytes.load(std::memory_order_relaxed) >
+                           b->usedBytes.load(std::memory_order_relaxed);
+                });
+        }
         std::shared_ptr<PlacedPoolHeap> chosenHeap;
         UINT64 chosenOffset = 0ull;
         bool isRecycled = true;
@@ -769,6 +762,7 @@ HRESULT PlacedUmaTextureHeapPool::TryCreatePlacedTexture(
         for (size_t i = 0u; i < inlineCount; ++i) inlineCands[i].reset();
         overflowCands.clear();
 
+        bool createdNewHeap = false;
         if (!chosenHeap) {
             const UINT64 nowMs = ::GetTickCount64();
             if (deviceEntry) {
@@ -787,16 +781,24 @@ HRESULT PlacedUmaTextureHeapPool::TryCreatePlacedTexture(
                 }
                 return FAILED(heapHr) ? heapHr : E_FAIL;
             }
+            if (const auto budget = ScarlettVramBudget::GetPrimaryInstance()) {
+                (void)budget->TagStreamedSubHeap(newHeap.Get(), heapBytes);
+            }
             try { chosenHeap = std::make_shared<PlacedPoolHeap>(); } catch (...) { return E_OUTOFMEMORY; }
             chosenHeap->device = device;
             chosenHeap->heap = std::move(newHeap);
             chosenHeap->capacity = heapBytes;
+            chosenHeap->isSmall4k = useSmall4k;
             chosenHeap->maxContiguousFreeBytes.store(heapBytes, std::memory_order_relaxed);
             if (!chosenHeap->Allocate(alignedSize, chosenOffset, isRecycled)) return E_OUTOFMEMORY;
             if (auto* e = ensureDev()) {
                 ExclusiveSrwLockGuard lock(lock_);
                 try { e->pools[poolIndex].push_back(chosenHeap); } catch (...) {}
+                if (!e->warmSpares[poolIndex]) {
+                    e->warmSpares[poolIndex] = chosenHeap;
+                }
             }
+            createdNewHeap = true;
         }
 
         if (chosenOffset > chosenHeap->capacity || alignedSize > chosenHeap->capacity - chosenOffset ||
@@ -828,6 +830,12 @@ HRESULT PlacedUmaTextureHeapPool::TryCreatePlacedTexture(
         if (!lease) { created.Reset(); chosenHeap->Free(chosenOffset, alignedSize); return E_OUTOFMEMORY; }
         const HRESULT privHr = created->SetPrivateDataInterface(kPlacedUmaHeapLeaseGuid, lease.Get());
         if (FAILED(privHr)) { created.Reset(); return privHr; }
+        if (const auto budget = ScarlettVramBudget::GetPrimaryInstance()) {
+            const UINT64 savedBytes = (useSmall4k && defaultSizeBytes > alignedSize)
+                ? (defaultSizeBytes - alignedSize) : 0ull;
+            const bool pastTarget = createdNewHeap && !budget->MayGrowStreamedHeaps(0ull);
+            budget->RecordStreamedPlacement(useSmall4k, savedBytes, pastTarget, false);
+        }
         outCreated = std::move(created);
         if (outNeedsZeroClear) *outNeedsZeroClear = isRecycled;
         if (outPlacedBytes) *outPlacedBytes = alignedSize;
@@ -839,25 +847,64 @@ HRESULT PlacedUmaTextureHeapPool::TryCreatePlacedTexture(
 void PlacedUmaTextureHeapPool::PruneExpired(ID3D12Device* device) noexcept
 {
     if (!device) return;
-    ExclusiveSrwLockGuard lock(lock_);
-    auto it = devices_.find(device);
-    if (it == devices_.end() || !it->second) return;
-    bool pruned = false;
-    bool allEmpty = true;
-    for (auto& wl : it->second->pools) {
-        const size_t before = wl.size();
-        std::erase_if(wl, [](const std::weak_ptr<PlacedPoolHeap>& w) noexcept { return w.expired(); });
-        pruned |= (wl.size() != before);
-        if (!wl.empty()) allEmpty = false;
+    std::array<std::shared_ptr<PlacedPoolHeap>, static_cast<size_t>(PoolKind::Count)> droppedSpares{};
+    {
+        ExclusiveSrwLockGuard lock(lock_);
+        auto it = devices_.find(device);
+        if (it == devices_.end() || !it->second) return;
+        bool pruned = false;
+        bool allEmpty = true;
+        for (size_t p = 0u; p < static_cast<size_t>(PoolKind::Count); ++p) {
+            auto& wl = it->second->pools[p];
+            const size_t before = wl.size();
+            std::erase_if(wl, [](const std::weak_ptr<PlacedPoolHeap>& w) noexcept { return w.expired(); });
+            pruned |= (wl.size() != before);
+            // Release warm spare when another non-empty heap already exists or when the spare itself is empty
+            // and excess empty heaps exist, keeping at most 1 spare per pool.
+            if (it->second->warmSpares[p] &&
+                it->second->warmSpares[p]->usedBytes.load(std::memory_order_acquire) == 0ull) {
+                size_t emptyCount = 0u;
+                for (const auto& w : wl) {
+                    if (const auto h = w.lock(); h && h->usedBytes.load(std::memory_order_acquire) == 0ull) {
+                        ++emptyCount;
+                    }
+                }
+                if (!ScarlettVramBudget::ShouldKeepSpareEmptySubHeap(emptyCount)) {
+                    droppedSpares[p] = std::move(it->second->warmSpares[p]);
+                    pruned = true;
+                }
+            }
+            if (!wl.empty()) allEmpty = false;
+        }
+        if (pruned) {
+            it->second->heapCreateOomCooldownUntilMs.store(0ull, std::memory_order_release);
+            it->second->l1CommittedOomCooldownUntilMs.store(0ull, std::memory_order_release);
+        }
+        const UINT64 nowMs = ::GetTickCount64();
+        const bool cool = it->second->heapCreateOomCooldownUntilMs.load(std::memory_order_relaxed) > nowMs ||
+                          it->second->l1CommittedOomCooldownUntilMs.load(std::memory_order_relaxed) > nowMs;
+        if (allEmpty && !cool) devices_.erase(it);
     }
-    if (pruned) {
-        it->second->heapCreateOomCooldownUntilMs.store(0ull, std::memory_order_release);
-        it->second->l1CommittedOomCooldownUntilMs.store(0ull, std::memory_order_release);
+    for (auto& sp : droppedSpares) sp.reset();
+}
+
+void PlacedUmaTextureHeapPool::TrimEmptySpares(ID3D12Device* device) noexcept
+{
+    if (!device) return;
+    std::array<std::shared_ptr<PlacedPoolHeap>, static_cast<size_t>(PoolKind::Count)> droppedSpares{};
+    {
+        ExclusiveSrwLockGuard lock(lock_);
+        const auto it = devices_.find(device);
+        if (it == devices_.end() || !it->second) return;
+        for (size_t p = 0u; p < static_cast<size_t>(PoolKind::Count); ++p) {
+            if (it->second->warmSpares[p] &&
+                it->second->warmSpares[p]->usedBytes.load(std::memory_order_acquire) == 0ull) {
+                droppedSpares[p] = std::move(it->second->warmSpares[p]);
+            }
+        }
     }
-    const UINT64 nowMs = ::GetTickCount64();
-    const bool cool = it->second->heapCreateOomCooldownUntilMs.load(std::memory_order_relaxed) > nowMs ||
-                      it->second->l1CommittedOomCooldownUntilMs.load(std::memory_order_relaxed) > nowMs;
-    if (allEmpty && !cool) devices_.erase(it);
+    for (auto& sp : droppedSpares) sp.reset();
+    PruneExpired(device);
 }
 
 void PlacedUmaTextureHeapPool::ReleaseForDevice(ID3D12Device* device) noexcept
@@ -874,20 +921,55 @@ void PlacedUmaTextureHeapPool::ReleaseForDevice(ID3D12Device* device) noexcept
         }
     }
     removed.reset();
-    UmaReservedTilePool::Instance().ReleaseForDevice(device);
 }
 
 UINT64 PlacedUmaTextureHeapPool::LiveHeapCapacityBytes() noexcept
+{
+    return LivePool4kHeapBytes() + LivePool64kHeapBytes();
+}
+
+UINT64 PlacedUmaTextureHeapPool::LivePool4kHeapBytes() noexcept
 {
     SharedSrwLockGuard lock(lock_);
     UINT64 bytes = 0ull;
     for (const auto& entry : devices_) {
         if (!entry.second) continue;
-        for (const auto& pool : entry.second->pools) {
-            for (const auto& w : pool) if (const auto h = w.lock()) bytes += h->capacity;
+        for (const auto& w : entry.second->pools[static_cast<size_t>(PoolKind::Small4K)]) {
+            if (const auto h = w.lock()) bytes += h->capacity;
         }
     }
-    return bytes + UmaReservedTilePool::Instance().LiveHeapCapacityBytes();
+    return bytes;
+}
+
+UINT64 PlacedUmaTextureHeapPool::LivePool64kHeapBytes() noexcept
+{
+    SharedSrwLockGuard lock(lock_);
+    UINT64 bytes = 0ull;
+    for (const auto& entry : devices_) {
+        if (!entry.second) continue;
+        for (const auto& w : entry.second->pools[static_cast<size_t>(PoolKind::Std64K)]) {
+            if (const auto h = w.lock()) bytes += h->capacity;
+        }
+    }
+    return bytes;
+}
+
+UINT64 PlacedUmaTextureHeapPool::LiveHeapFreeBytes() noexcept
+{
+    SharedSrwLockGuard lock(lock_);
+    UINT64 freeBytes = 0ull;
+    for (const auto& entry : devices_) {
+        if (!entry.second) continue;
+        for (const auto& pool : entry.second->pools) {
+            for (const auto& w : pool) {
+                if (const auto h = w.lock()) {
+                    const UINT64 used = h->usedBytes.load(std::memory_order_relaxed);
+                    if (h->capacity > used) freeBytes += (h->capacity - used);
+                }
+            }
+        }
+    }
+    return freeBytes;
 }
 
 bool PlacedUmaTextureHeapPool::DevicePoolEntry::IsFormatRejected(DXGI_FORMAT fmt) const noexcept
@@ -1021,8 +1103,6 @@ size_t CpuUmaPurgeRegistry::PurgeAtVa(UINT64 titleAddr) noexcept
             ScarlettDescriptorBridge::ScopedEvictionEpochBatch epochBatch;
             for (const auto& res : work.evictedKeepAlive) if (res) work.evictionFn(work.evictionCtx, res.Get());
         }
-        for (const auto& res : work.evictedKeepAlive) if (res) UmaReservedTilePool::Instance().ReleaseTexture(res.Get(), work.budget);
-        for (const auto& res : work.droppedRetired) if (res) UmaReservedTilePool::Instance().ReleaseTexture(res.Get(), work.budget);
         work.evictedKeepAlive.clear();
         work.droppedRetired.clear();
         if (work.droppedTexBytes > 0ull && work.pruneDevice) PlacedUmaTextureHeapPool::Instance().PruneExpired(work.pruneDevice);
@@ -1799,6 +1879,71 @@ void RecordTex1dTraceSample(
             static_cast<DWORD>(hr));
         ::OutputDebugStringA(buf);
     }
+}
+
+bool HashResidentMipRange128(
+    const ScarlettTextureLayout& layout,
+    UINT64 srcBaseVa,
+    UINT startMip,
+    UINT endMipExclusive,
+    uint64_t& outDigestLo,
+    uint64_t& outDigestHi) noexcept
+{
+    outDigestLo = 0ull;
+    outDigestHi = 0ull;
+    if (srcBaseVa == 0ull || layout.mipLevels == 0u || startMip >= endMipExclusive ||
+        endMipExclusive > layout.mipLevels) {
+        return false;
+    }
+    const UINT slices = layout.volume ? 1u : (std::max)(1u, layout.slices);
+    uint64_t accLo = 0xCBF29CE484222325ull ^ (static_cast<uint64_t>(startMip) << 32u) ^
+                     static_cast<uint64_t>(endMipExclusive);
+    uint64_t accHi = 0x9E3779B97F4A7C15ull ^ (static_cast<uint64_t>(slices) << 16u) ^
+                     static_cast<uint64_t>(layout.totalSizeBytes);
+    bool anyNonZero = false;
+    for (UINT s = 0u; s < slices; ++s) {
+        const size_t sliceOff = static_cast<size_t>(s) * layout.arrayStrideBytes;
+        for (UINT m = startMip; m < endMipExclusive; ++m) {
+            const size_t mipOff = sliceOff + layout.mips[m].offsetBytes;
+            const size_t mipLen = layout.mips[m].sizeBytes;
+            if (mipLen == 0u || mipOff >= layout.totalSizeBytes || mipLen > layout.totalSizeBytes - mipOff ||
+                static_cast<UINT64>(mipOff) > UINT64_MAX - srcBaseVa) {
+                return false;
+            }
+            const UINT64 subVa = srcBaseVa + static_cast<UINT64>(mipOff);
+            const auto probe = QueryUmaRangeStateFastCached(subVa, mipLen);
+            if (!probe.readable) return false;
+            const UINT64 readVa = probe.cpuVa ? probe.cpuVa : subVa;
+            bool subHasNz = false;
+            if (!uma_upload_detail::ScanUmaBytesGuarded(
+                    reinterpret_cast<const std::byte*>(static_cast<UINT_PTR>(readVa)), mipLen, subHasNz)) {
+                return false;
+            }
+            if (!subHasNz) {
+                // Any all-zero subresource means streaming is still incomplete; keep private until populated.
+                return false;
+            }
+            anyNonZero = true;
+            uint64_t subLo = 0ull, subHi = 0ull;
+            if (!SafeHashUmaBytes128(readVa, static_cast<UINT64>(mipLen), /*fullDigest=*/true, subLo, subHi)) {
+                return false;
+            }
+            const uint64_t tag = (static_cast<uint64_t>(s) << 32u) | static_cast<uint64_t>(m);
+            accLo = pc_compat::hash::SplitMix64(accLo ^ subLo ^ (tag * 0x9E3779B185EBCA87ull));
+            accHi = pc_compat::hash::SplitMix64(accHi ^ subHi ^ (static_cast<uint64_t>(mipLen) * 0xC2B2AE3D27D4EB4Full));
+        }
+    }
+    if (!anyNonZero) return false;
+    outDigestLo = accLo;
+    outDigestHi = accHi;
+    return true;
+}
+
+TextureContentStoreStats SnapshotGlobalTextureContentStoreStats() noexcept
+{
+    auto& pool = PlacedUmaTextureHeapPool::Instance();
+    return TextureContentStore::Instance().SnapshotStats(
+        nullptr, pool.LivePool4kHeapBytes(), pool.LivePool64kHeapBytes());
 }
 
 void AppendTex1dTelemetrySummary(std::string& out) noexcept

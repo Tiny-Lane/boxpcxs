@@ -990,24 +990,15 @@ bool ScarlettTranslatedPageDirectory::Impl::MapPageWithLock(
         bool preArmStillClean = false;
         uint64_t obsGen = capture->preArm.mappingGen;
         if (capture->preArm.isXmemMapped) {
-            preArmStillClean = (capture->preArm.aliasCount != 0u && capture->preArm.aliasSetHash != 0ull)
-                ? readOnlyPageGuard.IsXmemMappedPageStillClean(
-                      capture->preArm.primaryPage,
-                      capture->preArm.pfnSlot,
-                      capture->preArm.epoch,
-                      capture->preArm.physicalId,
-                      capture->preArm.sectionMapEpoch,
-                      capture->preArm.aliasCount,
-                      capture->preArm.aliasSetHash,
-                      obsGen)
-                : readOnlyPageGuard.IsXmemMappedPageStillClean(
-                      capture->preArm.primaryPage,
-                      capture->preArm.pfnSlot,
-                      capture->preArm.epoch,
-                      capture->preArm.physicalId,
-                      capture->preArm.sectionMapEpoch,
-                      capture->preArm.peerPage,
-                      obsGen);
+            preArmStillClean = readOnlyPageGuard.IsXmemMappedPageStillClean(
+                capture->preArm.primaryPage,
+                capture->preArm.pfnSlot,
+                capture->preArm.epoch,
+                capture->preArm.physicalId,
+                capture->preArm.sectionMapEpoch,
+                capture->preArm.aliasCount,
+                capture->preArm.aliasSetHash,
+                obsGen);
         } else {
             preArmStillClean = readOnlyPageGuard.IsPageStillClean(
                 capture->preArm.primaryPage, capture->preArm.pfnSlot, capture->preArm.epoch);
@@ -1193,24 +1184,15 @@ void ScarlettTranslatedPageDirectory::Impl::SamplePageOutsideLock(
                  job.readOnlyGuardPrimaryPage);
             uint64_t obsGen = job.lastMappingGen;
             const bool xmemClean = aliasStillMatches &&
-                ((job.readOnlyGuardAliasCount != 0u && job.readOnlyGuardAliasSetHash != 0ull)
-                    ? readOnlyPageGuard.IsXmemMappedPageStillClean(
-                          job.readOnlyGuardPrimaryPage,
-                          job.readOnlyGuardPfnSlot,
-                          job.readOnlyGuardEpoch,
-                          job.readOnlyGuardPhysicalId,
-                          job.readOnlyGuardSectionMapEpoch,
-                          job.readOnlyGuardAliasCount,
-                          job.readOnlyGuardAliasSetHash,
-                          obsGen)
-                    : readOnlyPageGuard.IsXmemMappedPageStillClean(
-                          job.readOnlyGuardPrimaryPage,
-                          job.readOnlyGuardPfnSlot,
-                          job.readOnlyGuardEpoch,
-                          job.readOnlyGuardPhysicalId,
-                          job.readOnlyGuardSectionMapEpoch,
-                          job.readOnlyGuardPeerPage,
-                          obsGen));
+                readOnlyPageGuard.IsXmemMappedPageStillClean(
+                    job.readOnlyGuardPrimaryPage,
+                    job.readOnlyGuardPfnSlot,
+                    job.readOnlyGuardEpoch,
+                    job.readOnlyGuardPhysicalId,
+                    job.readOnlyGuardSectionMapEpoch,
+                    job.readOnlyGuardAliasCount,
+                    job.readOnlyGuardAliasSetHash,
+                    obsGen);
             if (xmemClean) {
                 out.status = PageSampleStatus::SkippedCleanRoGuard;
                 out.roGuardFastGenSkip = true;
@@ -1881,24 +1863,15 @@ bool ScarlettTranslatedPageDirectory::Impl::CommitPageSampleLocked(
             bool stillClean = false;
             if (outcome.postIdentity.kind == 1) {
                 stillClean = outcome.roGuardArm.isXmemMapped
-                    ? ((outcome.roGuardArm.aliasCount != 0u && outcome.roGuardArm.aliasSetHash != 0ull)
-                           ? readOnlyPageGuard.IsXmemMappedPageStillClean(
-                                 outcome.roGuardArm.primaryPage,
-                                 outcome.roGuardArm.pfnSlot,
-                                 outcome.roGuardArm.epoch,
-                                 outcome.roGuardArm.physicalId,
-                                 outcome.roGuardArm.sectionMapEpoch,
-                                 outcome.roGuardArm.aliasCount,
-                                 outcome.roGuardArm.aliasSetHash,
-                                 obsGen)
-                           : readOnlyPageGuard.IsXmemMappedPageStillClean(
-                                 outcome.roGuardArm.primaryPage,
-                                 outcome.roGuardArm.pfnSlot,
-                                 outcome.roGuardArm.epoch,
-                                 outcome.roGuardArm.physicalId,
-                                 outcome.roGuardArm.sectionMapEpoch,
-                                 outcome.roGuardArm.peerPage,
-                                 obsGen))
+                    ? readOnlyPageGuard.IsXmemMappedPageStillClean(
+                          outcome.roGuardArm.primaryPage,
+                          outcome.roGuardArm.pfnSlot,
+                          outcome.roGuardArm.epoch,
+                          outcome.roGuardArm.physicalId,
+                          outcome.roGuardArm.sectionMapEpoch,
+                          outcome.roGuardArm.aliasCount,
+                          outcome.roGuardArm.aliasSetHash,
+                          obsGen)
                     : readOnlyPageGuard.IsPageStillClean(
                           outcome.roGuardArm.primaryPage,
                           outcome.roGuardArm.pfnSlot,

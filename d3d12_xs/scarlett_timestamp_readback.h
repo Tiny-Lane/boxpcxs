@@ -124,11 +124,14 @@ public:
     // and accesses through SubmitAndPublish. Page and value snapshots detect
     // changes but cannot identify a recycled heap slot with the same bytes.
     // nodeMask identifies the list's node when creating query and buffer objects.
+    // hostMonotonicFastPath records a non-blocking submission-boundary host-monotonic
+    // timestamp target (used in production for title WriteTimestampX to avoid per-submit
+    // GPU fence stalls); pass false to record a real ID3D12QueryHeap GPU timestamp.
     HRESULT Record(ID3D12GraphicsCommandList* list, std::uintptr_t titleAddress,
                    UINT64 word1, UINT64 word2, UINT selector, UINT nodeMask = 0,
-                   bool mockFastPath = false);
+                   bool hostMonotonicFastPath = false);
 
-    [[nodiscard]] bool HasTimestamps() const noexcept { return activeChunkCount_ > 0 || !mockTargets_.empty(); }
+    [[nodiscard]] bool HasTimestamps() const noexcept { return activeChunkCount_ > 0 || !hostMonotonicTargets_.empty(); }
 
     // Call after successful native Reset, or when discarding a list that
     // will never be submitted again. Reuses pooled query/readback chunks
@@ -150,7 +153,7 @@ public:
                                     std::span<ID3D12CommandList* const> lists,
                                     std::span<ScarlettTimestampReadback* const> batches,
                                     std::span<IUnknown* const> keepAlive = {},
-                                    bool allowMockFastPath = false,
+                                    bool allowHostMonotonicFastPath = false,
                                     bool listDevicesPrevalidated = false,
                                     bool keepAliveAlreadyDeduplicated = false,
                                     SubmissionTimings* timings = nullptr);
@@ -162,7 +165,7 @@ public:
                                     std::span<ID3D12CommandList* const> lists,
                                     std::span<ScarlettTimestampReadback* const> batches,
                                     std::vector<IUnknown*>& keepAliveInOut,
-                                    bool allowMockFastPath = false,
+                                    bool allowHostMonotonicFastPath = false,
                                     bool listDevicesPrevalidated = false,
                                     bool keepAliveAlreadyDeduplicated = false,
                                     SubmissionTimings* timings = nullptr,
@@ -179,7 +182,7 @@ private:
     static constexpr std::size_t kMaxPooledChunks = 4;
 
     static uint64_t QueryTicks() noexcept;
-    static UINT64 AllocateMonotonicMockTimestamps(std::size_t count) noexcept;
+    static UINT64 AllocateHostMonotonicTimestamps(std::size_t count) noexcept;
     static bool WriteTimestampGuarded(std::uintptr_t address, UINT64 value) noexcept;
 
     struct Target {
@@ -209,7 +212,7 @@ private:
 
     std::vector<Chunk> chunks_;
     std::size_t activeChunkCount_ = 0;
-    std::vector<std::uintptr_t> mockTargets_;
+    std::vector<std::uintptr_t> hostMonotonicTargets_;
     Microsoft::WRL::ComPtr<IUnknown> poolDeviceIdentity_;
     UINT poolNodeMask_ = 0;
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list_;

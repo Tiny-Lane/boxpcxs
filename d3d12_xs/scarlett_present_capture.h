@@ -486,21 +486,7 @@ struct ScarlettGbufferCapture final {
         BeginArchiveForTarget(frame.scene, frame);
     }
 
-    static void BeginProducerPreRoll(ScarlettCaptureFrame frame) noexcept {
-        if (!frame.scene || !frame.present) return;
-        constexpr UINT maxPriorScenes = 4u;
-        for (const UINT target : capture_frames::Targets()) {
-            if (target >= frame.scene && target - frame.scene <= maxPriorScenes) {
-                BeginArchiveForTarget(target, frame);
-            }
-        }
-    }
-
     static constexpr UINT kMaxSnapshots = 6u;
-    static constexpr UINT kMaxDrawSnapshots = 16u;
-    static constexpr UINT kDrawSnapshotsPerShader = 4u;
-    static constexpr UINT64 kMaxDrawSnapshotBytes = 128ull * 1024ull * 1024ull;
-    static constexpr UINT64 kMaxDrawAfterBytes = 48ull * 1024ull * 1024ull;
 
     // Accumulate rejected bindings without per-draw file I/O on the selected frame.
     struct SelectionCounts {
@@ -516,11 +502,7 @@ struct ScarlettGbufferCapture final {
         std::atomic<UINT> maxRtCount{0u};
         std::atomic<UINT> snapsRecorded{0u};
         std::mutex submitMutex;
-        std::array<Microsoft::WRL::ComPtr<IUnknown>, kMaxSnapshots + kMaxDrawSnapshots> submitted;
-        std::array<UINT64, kMaxDrawSnapshots> drawSnapshotShaders{};
-        UINT drawSnapshots = 0u;
-        UINT64 drawSnapshotBytes = 0ull;
-        UINT64 drawAfterBytes = 0ull;
+        std::array<Microsoft::WRL::ComPtr<IUnknown>, kMaxSnapshots> submitted;
         ScarlettCaptureFrame sealedFrame{};
         bool confirmed = false;
     };
@@ -593,32 +575,24 @@ struct ScarlettGbufferCapture final {
         UINT subresource = UINT_MAX;
         const char* tag = "";
         bool isDepth = false;
-        bool drawAfter = false;
     };
 
     struct Lease final : public IUnknown {
         std::atomic<ULONG> refs{1u};
         std::array<Target, 4u> targets{};
-        Microsoft::WRL::ComPtr<ID3D12Resource> drawBeforeSource;
         Microsoft::WRL::ComPtr<ID3D12Fence> retirementFence;
         std::atomic<UINT64> retirementValue{0ull};
         ScarlettCaptureFrame frame{};
         UINT snapIndex = 0u;
         UINT draws = 0u;
         UINT rtCount = 0u;
-        bool drawBefore = false;
-        ID3D12GraphicsCommandList* nativeList = nullptr; // Identity for the paired draw-after capture.
-        UINT64 listIdentity = 0u;
-        UINT64 recordingGeneration = 0u;
-        UINT operation = 0u;
-        std::array<D3D12_RESOURCE_STATES, 2u> priorStates{};
         bool matchedSubmission = false;
         bool matchedPresent = false;
         ID3D12CommandQueue* submitQueue = nullptr; // Identity only; never dereferenced.
         UINT64 submitToken = 0ull;
 
-        const char* SnapshotTime() const noexcept {
-            return drawBefore ? "draw-before" : "command-list-close";
+        static const char* SnapshotTime() noexcept {
+            return "command-list-close";
         }
 
         HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) noexcept override {
@@ -690,7 +664,7 @@ struct ScarlettGbufferCapture final {
         void SaveTargetProbePoints(const Target& target, const uint8_t* mapped) const noexcept {
             const auto& configured = present_capture_detail::ReadGbufferProbePoints();
             const auto& fp = target.fp.Footprint;
-            const char* const time = target.drawAfter ? "draw-after" : SnapshotTime();
+            const char* const time = SnapshotTime();
             for (UINT i = 0u; i < configured.count; ++i) {
                 const auto point = configured.points[i];
                 const UINT64 offset = target.fp.Offset + UINT64{point.y} * fp.RowPitch +
@@ -723,24 +697,22 @@ struct ScarlettGbufferCapture final {
             const UINT64 span = fp.Height ? UINT64{fp.Height - 1u} * fp.RowPitch + rowBytes : 0u;
             if (rowBytes && span && target.fp.Offset <= target.bytes && span <= target.bytes - target.fp.Offset) {
                 wchar_t path[560]{};
-                const int n = swprintf_s(path, L"%ls\\gbuffer_f%04u_p%llu_%c%u_%hs.raw",
-                    OutputDir(), frame.scene, frame.present,
-                    target.drawAfter ? L'a' : drawBefore ? L'b' : L's', snapIndex, target.tag);
+                const int n = swprintf_s(path, L"%ls\\gbuffer_f%04u_p%llu_s%u_%hs.raw",
+                    OutputDir(), frame.scene, frame.present, snapIndex, target.tag);
                 // The file contains only native plane bytes, in original row
                 // order, without D3D12 alignment padding or other planes.
                 artifact = present_capture_detail::WriteArtifact(n > 0 ? path : nullptr, nullptr, 0u,
                     mapped + target.fp.Offset, fp.Height, fp.RowPitch, rowBytes);
             }
             present_capture_detail::WriteCaptureEvent(OutputDir(), frame.scene,
-                "gbuffer-%s%s-raw present=%llu snap=%u plane=%u size=%ux%u rowBytes=%u "
+                "gbuffer-%s-raw present=%llu snap=%u plane=%u size=%ux%u rowBytes=%u "
                 "resourceFmt=%u footprintFmt=%u viewFmt=%u expectedBytes=%llu writtenBytes=%llu status=%s "
                 "actualBytes=%llu subresource=%u snapshot=%s pixelBytes=%u pitch=%u",
-                target.drawAfter ? "draw-after-" : drawBefore ? "draw-before-" : "",
                 target.tag, frame.present, snapIndex, target.plane,
                 fp.Width, fp.Height, rowBytes, static_cast<UINT>(target.resFmt),
                 static_cast<UINT>(fp.Format), static_cast<UINT>(target.viewFmt),
                 artifact.expected, artifact.written, artifact.status, artifact.actual,
-                target.subresource, target.drawAfter ? "draw-after" : SnapshotTime(), target.rawPixelBytes, fp.RowPitch);
+                target.subresource, SnapshotTime(), target.rawPixelBytes, fp.RowPitch);
         }
 
         void SaveTarget(Target& t) noexcept {
@@ -755,8 +727,7 @@ struct ScarlettGbufferCapture final {
             if (FAILED(mapHr) || !mapped) {
                 present_capture_detail::WriteCaptureEvent(OutputDir(), frame.scene,
                     "gbuffer-readback present=%llu snap=%u target=%s map-failed hr=0x%08lX snapshot=%s",
-                    frame.present, snapIndex, t.tag, static_cast<DWORD>(mapHr),
-                    t.drawAfter ? "draw-after" : SnapshotTime());
+                    frame.present, snapIndex, t.tag, static_cast<DWORD>(mapHr), SnapshotTime());
                 return;
             }
             const D3D12_RANGE noWrite{0u, 0u};
@@ -764,7 +735,7 @@ struct ScarlettGbufferCapture final {
             if (RawDepthRequested()) {
                 SaveRawPlane(t, static_cast<const uint8_t*>(mapped));
             }
-            if (drawBefore || t.plane != 0u) {
+            if (t.plane != 0u) {
                 t.readback->Unmap(0u, &noWrite);
                 return;
             }
@@ -1104,127 +1075,6 @@ struct ScarlettGbufferCapture final {
         return hr;
     }
 
-    static bool IsTrackedDsvState(D3D12_RESOURCE_STATES state) noexcept {
-        constexpr UINT readMask = D3D12_RESOURCE_STATE_DEPTH_READ |
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        return state == D3D12_RESOURCE_STATE_DEPTH_WRITE ||
-            ((state & D3D12_RESOURCE_STATE_DEPTH_READ) && !(static_cast<UINT>(state) & ~readMask));
-    }
-
-    static HRESULT TryRecordDrawBeforeDepthStencil(ID3D12Device* dev, ID3D12GraphicsCommandList* cmd,
-        ScarlettCaptureFrame frame, UINT64 listIdentity, UINT64 recordingGeneration, UINT operation,
-        UINT64 shader, ID3D12Resource* dsv, const DsvView& view,
-        D3D12_RESOURCE_STATES depthState, D3D12_RESOURCE_STATES stencilState,
-        std::vector<Microsoft::WRL::ComPtr<IUnknown>>& leases) noexcept
-    {
-        if (!IsEnabled() || !IsTarget3dFrame(frame.scene) || !RawDepthRequested()) return S_FALSE;
-        if (!dev || !cmd || !dsv || cmd->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT ||
-            !IsTrackedDsvState(depthState) || !IsTrackedDsvState(stencilState)) return E_INVALIDARG;
-        const auto desc = dsv->GetDesc();
-        const UINT depthSubresource = DsvSubresource(desc, view, 0u);
-        const UINT stencilSubresource = DsvSubresource(desc, view, 1u);
-        Target depth{}, stencil{};
-        HRESULT hr = DescribeTarget(*dev, desc, view.format, "depth", true, depthSubresource, 0u, depth);
-        if (FAILED(hr)) return hr;
-        hr = DescribeTarget(*dev, desc, view.format, "stencil", true, stencilSubresource, 1u, stencil);
-        if (FAILED(hr)) return hr;
-
-        auto& counts = Counts(frame.scene);
-        const UINT64 bytes = depth.bytes + stencil.bytes;
-        UINT snapIndex = 0u;
-        {
-            std::lock_guard guard(counts.submitMutex);
-            const auto& shaders = counts.drawSnapshotShaders;
-            if (frame == counts.sealedFrame || counts.drawSnapshots >= kMaxDrawSnapshots ||
-                bytes > kMaxDrawSnapshotBytes - counts.drawSnapshotBytes ||
-                std::count(shaders.begin(), shaders.begin() + counts.drawSnapshots, shader)
-                    >= kDrawSnapshotsPerShader) return S_FALSE;
-            snapIndex = counts.drawSnapshots++;
-            counts.drawSnapshotShaders[snapIndex] = shader;
-            counts.drawSnapshotBytes += bytes;
-        }
-        // Allocate both planes before touching native state. One full DSV
-        // subresource is mandatory for each CopyTextureRegion.
-        hr = AllocateTarget(*dev, depth);
-        if (SUCCEEDED(hr)) hr = AllocateTarget(*dev, stencil);
-        if (FAILED(hr)) return hr;
-        auto* lease = new (std::nothrow) Lease();
-        if (!lease) return E_OUTOFMEMORY;
-        try {
-            leases.emplace_back();
-        } catch (...) {
-            delete lease;
-            return E_OUTOFMEMORY;
-        }
-        leases.back().Attach(lease);
-        lease->frame = frame;
-        lease->snapIndex = snapIndex;
-        lease->drawBefore = true;
-        lease->nativeList = cmd;
-        lease->listIdentity = listIdentity;
-        lease->recordingGeneration = recordingGeneration;
-        lease->operation = operation;
-        lease->priorStates = {depthState, stencilState};
-        lease->drawBeforeSource = dsv;
-        lease->targets[0] = std::move(depth);
-        lease->targets[1] = std::move(stencil);
-        // Both planes return to the exact states tracked at the draw boundary.
-        // The caller's texture state cache therefore stays valid.
-        RecordTargetCopy(*cmd, *dsv, lease->targets[0], depthState);
-        RecordTargetCopy(*cmd, *dsv, lease->targets[1], stencilState);
-        present_capture_detail::WriteCaptureEvent(OutputDir(), frame.scene,
-            "gbuffer-draw-before-record present=%llu snap=%u native-list=%p list-id=%llu recording=%llu op=%u "
-            "shader=%016llx depth=0x00000000 stencil=0x00000000 snapshot=draw-before depth-resource=%p "
-            "dsvMip=%u dsvFirstArray=%u dsvArraySize=%u dsvFlags=%u dsvResourceFmt=%u dsvViewFmt=%u "
-            "depthSubresource=%u stencilSubresource=%u dsvHandle=0x%llX depthState=0x%X stencilState=0x%X "
-            "dsvResourceMips=%u dsvResourceArraySize=%u",
-            frame.present, snapIndex, static_cast<void*>(cmd), listIdentity, recordingGeneration, operation,
-            shader, static_cast<void*>(dsv), view.mipSlice, view.firstArraySlice, view.arraySize,
-            static_cast<UINT>(view.flags), static_cast<UINT>(desc.Format), static_cast<UINT>(view.format),
-            depthSubresource, stencilSubresource, static_cast<UINT64>(view.handle),
-            static_cast<UINT>(depthState), static_cast<UINT>(stencilState),
-            static_cast<UINT>(desc.MipLevels), static_cast<UINT>(desc.DepthOrArraySize));
-        return S_OK;
-    }
-
-    static HRESULT TryRecordDrawAfterDepthStencil(ID3D12Device* dev, ID3D12GraphicsCommandList* cmd,
-                                                  IUnknown* beforeLease) noexcept {
-        if (!dev || !cmd || !beforeLease) return E_INVALIDARG;
-        auto* lease = static_cast<Lease*>(beforeLease);
-        if (!lease->drawBefore || lease->nativeList != cmd || !lease->drawBeforeSource ||
-            lease->targets[2].readback || lease->targets[3].readback) return E_INVALIDARG;
-        auto& counts = Counts(lease->frame.scene);
-        Target depth = lease->targets[0];
-        Target stencil = lease->targets[1];
-        const UINT64 bytes = depth.bytes + stencil.bytes;
-        {
-            std::lock_guard guard(counts.submitMutex);
-            if (bytes > kMaxDrawAfterBytes - counts.drawAfterBytes ||
-                bytes > kMaxDrawSnapshotBytes - counts.drawSnapshotBytes) return S_FALSE;
-            counts.drawAfterBytes += bytes;
-            counts.drawSnapshotBytes += bytes;
-        }
-        depth.readback.Reset();
-        stencil.readback.Reset();
-        HRESULT hr = AllocateTarget(*dev, depth);
-        if (SUCCEEDED(hr)) hr = AllocateTarget(*dev, stencil);
-        if (FAILED(hr)) return hr;
-        depth.drawAfter = stencil.drawAfter = true;
-        lease->targets[2] = std::move(depth);
-        lease->targets[3] = std::move(stencil);
-        auto& dsv = *lease->drawBeforeSource.Get();
-        RecordTargetCopy(*cmd, dsv, lease->targets[2], lease->priorStates[0]);
-        RecordTargetCopy(*cmd, dsv, lease->targets[3], lease->priorStates[1]);
-        present_capture_detail::WriteCaptureEvent(OutputDir(), lease->frame.scene,
-            "gbuffer-draw-after-record present=%llu snap=%u native-list=%p list-id=%llu recording=%llu op=%u "
-            "snapshot=draw-after depth=0x00000000 stencil=0x00000000 depth-resource=%p "
-            "depthSubresource=%u stencilSubresource=%u",
-            lease->frame.present, lease->snapIndex, static_cast<void*>(cmd), lease->listIdentity,
-            lease->recordingGeneration, lease->operation, static_cast<void*>(&dsv),
-            lease->targets[2].subresource, lease->targets[3].subresource);
-        return S_OK;
-    }
-
     static Microsoft::WRL::ComPtr<IUnknown> TryRecordOnClose(
         ID3D12Device* dev, ID3D12GraphicsCommandList* cmd,
         ScarlettCaptureFrame frame, UINT64 listIdentity, UINT64 recordingGeneration,
@@ -1331,8 +1181,9 @@ struct ScarlettGbufferCapture final {
                 lease->submitQueue = queue;
                 lease->submitToken = titleToken;
                 // The submission can retire before PresentX confirms its frame.
-                const UINT slot = lease->drawBefore ? kMaxSnapshots + lease->snapIndex : lease->snapIndex;
-                counts.submitted[slot] = leaseUnk;
+                if (lease->snapIndex < kMaxSnapshots) {
+                    counts.submitted[lease->snapIndex] = leaseUnk;
+                }
             }
             if (lease->retirementFence.Get() != fence) lease->retirementFence = fence;
             lease->retirementValue.store(value, std::memory_order_release);

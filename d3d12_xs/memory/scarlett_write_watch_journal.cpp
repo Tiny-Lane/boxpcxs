@@ -3440,32 +3440,6 @@ bool ScarlettReadOnlyPageGuard::IsXmemMappedPageStillClean(
     return true;
 }
 
-bool ScarlettReadOnlyPageGuard::IsXmemMappedPageStillClean(
-    uint64_t primaryPage,
-    uint32_t expectedPfnSlot,
-    uint64_t expectedEpoch,
-    uint64_t expectedPhysicalId,
-    uint64_t expectedSectionMapEpoch,
-    uint64_t expectedPeerPage,
-    uint64_t& inOutObservedGlobalMapGen) const noexcept {
-    if (expectedPeerPage != 0ull &&
-        !IsPageStillClean(expectedPeerPage, expectedPfnSlot, expectedEpoch)) {
-        return false;
-    }
-    uint64_t aliases[2]{primaryPage, expectedPeerPage};
-    const uint32_t expectedAliasCount = (expectedPeerPage != 0ull) ? 2u : 1u;
-    const uint64_t expectedHash = ComputeAliasSetHash(aliases, expectedAliasCount);
-    return IsXmemMappedPageStillClean(
-        primaryPage,
-        expectedPfnSlot,
-        expectedEpoch,
-        expectedPhysicalId,
-        expectedSectionMapEpoch,
-        expectedAliasCount,
-        expectedHash,
-        inOutObservedGlobalMapGen);
-}
-
 size_t ScarlettReadOnlyPageGuard::VerifyContiguousXmemSingleAliasRunClean(
     std::span<const ContiguousXmemCheckBlock> blocks,
     uint64_t curXmemGen,

@@ -61,7 +61,7 @@ template<class Plan>
             psv.hasBufferUavWriteOp || psv.hasAtomicUavOp,
             psv.hasTextureUavWriteOp || psv.hasAtomicUavOp};
         // Unreflected writes cannot be assigned to the set of bound writers.
-        // With precise direct-heap classification, ordinary Victory table UAVs
+        // With precise direct-heap classification, ordinary translated table UAVs
         // (which lower through SM6.6 createHandleFromHeap with psv.uavCount == 0)
         // are accounted for via bound root tables unless directHeapUav is set.
         const bool unreflectedUav = preciseDirectHeap

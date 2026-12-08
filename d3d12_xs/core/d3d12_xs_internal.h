@@ -98,12 +98,37 @@ __declspec(noinline) inline bool FastSehCopyCurrentProcessMemory(
     }
 }
 
+inline std::atomic<int>& EnvVarCacheBypassOverrideStorage() noexcept
+{
+    // -1 = unset (follow startup PC_COMPAT_D3D12_DYNAMIC_CONFIG),
+    //  0 = force cached, 1 = force uncached/dynamic.
+    static std::atomic<int> s_override{-1};
+    return s_override;
+}
+
+inline void SetEnvVarCacheBypassOverride(std::optional<bool> bypass) noexcept
+{
+    EnvVarCacheBypassOverrideStorage().store(
+        bypass.has_value() ? (*bypass ? 1 : 0) : -1,
+        std::memory_order_release);
+}
+
 inline bool ShouldBypassEnvVarCache() noexcept
 {
-    // Unit/integration test binaries (*_test.exe) toggle PC_COMPAT_D3D12_* env vars at runtime
-    // via SetEnvironmentVariableW inside a single DLL load. In production processes, cache env
-    // lookups to eliminate per-call GetEnvironmentVariableW PEB-lock contention.
-    return pc_compat::runtime_context::IsTestProcess();
+    const int forced = EnvVarCacheBypassOverrideStorage().load(std::memory_order_acquire);
+    if (forced >= 0) {
+        return forced != 0;
+    }
+    // Cache env lookups uniformly across all processes (zero exe-name branching) to avoid
+    // per-call GetEnvironmentVariableW PEB-lock contention. Callers requiring runtime env
+    // toggles opt in explicitly via SetEnvVarCacheBypassOverride(true) or startup
+    // PC_COMPAT_D3D12_DYNAMIC_CONFIG=1.
+    static const bool s_dynamicConfig = []() noexcept -> bool {
+        wchar_t value[2]{};
+        return ::GetEnvironmentVariableW(L"PC_COMPAT_D3D12_DYNAMIC_CONFIG", value, 2u) == 1u &&
+               value[0] == L'1';
+    }();
+    return s_dynamicConfig;
 }
 
 constexpr uint64_t EnvVarNameHash(const wchar_t* s) noexcept
@@ -497,7 +522,7 @@ struct DesktopRuntime {
 
 const DesktopRuntime& Runtime() noexcept;
 
-DXGI_FORMAT ResolveMockQueryFormat(DXGI_FORMAT format, bool forDepthStencil, bool forUav) noexcept;
+DXGI_FORMAT ResolveFeatureQueryFormat(DXGI_FORMAT format, bool forDepthStencil, bool forUav) noexcept;
 DXGI_FORMAT TranslateScarlettFormatToDesktop(DXGI_FORMAT format, ScarlettFormatUse use) noexcept;
 void MarkScarlettClearResource(IUnknown* object);
 bool IsWritableCompletionQword(UINT64 resolvedAddress) noexcept;
@@ -1790,7 +1815,7 @@ struct ScarlettDescriptorHeap {
 
     const FARPROC* vtable;
     ComPtr<ID3D12DescriptorHeap> desktop;
-    SIZE_T mockCpuStart = 0;
+    SIZE_T placedTitleCpuStart = 0;
     std::atomic<ULONG> refs{1};
     // Declared before bridge/translated so the bridge unregisters cpuRanges_[0]
     // before the synthetic CPU staging mirror memory is released.
@@ -2126,8 +2151,8 @@ struct ScarlettDevice {
     static HRESULT STDMETHODCALLTYPE GetFrameStatisticsX(ScarlettDevice* self, UINT64 frameToken, UINT eventMask,
                                                      UINT* pInOutCount,
                                                      pc_compat::ScarlettFrameStatistics* pOutEvents);
-    static UINT64 ComputeMockBackingBytes(ID3D12Device& desktop, const D3D12_RESOURCE_DESC& requested,
-                                          const D3D12_RESOURCE_DESC& native) noexcept;
+    static UINT64 ComputeResourceBackingBytes(ID3D12Device& desktop, const D3D12_RESOURCE_DESC& requested,
+                                              const D3D12_RESOURCE_DESC& native) noexcept;
     static void OnScarlettResourceDestroyed(void* ctx, ID3D12Resource* nativeRes,
                                             const pc_compat::ScarlettResourceRetirement& retirement) noexcept;
     static void OnScarlettLazyResourceDestroyed(void* ctx, pc_compat::ScarlettResource* self,
@@ -2213,8 +2238,8 @@ struct ScarlettForward<Method> {
                                                       &snapshot, desc, sizeof(snapshot));
                     // Scarlett titles create a null CBV by passing
                     // a zeroed {0, 0} descriptor; Desktop D3D12 uses nullptr for null CBVs.
-                    const bool mockZeroNullCbv = readable &&
-                                                 snapshot.BufferLocation == 0u && snapshot.SizeInBytes == 0u;
+                    const bool isZeroNullCbvDesc = readable &&
+                                                   snapshot.BufferLocation == 0u && snapshot.SizeInBytes == 0u;
                     HRESULT hr = E_INVALIDARG;
                     if (desc && !readable) {
                         self->descriptors->Invalidate(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);
@@ -2274,7 +2299,7 @@ struct ScarlettForward<Method> {
                         }
                     } else {
                         const D3D12_CONSTANT_BUFFER_VIEW_DESC* effectiveDesc =
-                            (!desc || mockZeroNullCbv) ? nullptr : &snapshot;
+                            (!desc || isZeroNullCbvDesc) ? nullptr : &snapshot;
                         hr = self->descriptors->CreateConstantBufferView(effectiveDesc, dest);
                     }
                     if (FAILED(hr)) {

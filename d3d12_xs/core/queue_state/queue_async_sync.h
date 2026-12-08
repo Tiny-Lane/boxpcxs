@@ -388,7 +388,7 @@ public:
 
     // Waits for any in-flight GPU->CPU readback publication on `device` (same-queue
     // OR cross-queue) produced by a DIFFERENT native resource whose physical/VA ranges
-    // overlap `consumerRanges` (LARP touches_other rule), without holding queue locks.
+    // overlap `consumerRanges` (cross-resource overlap rule), without holding queue locks.
     HRESULT WaitForOverlappingReadbacks(
         ID3D12Device* device,
         std::span<const DeferredUmaSyncRange> consumerRanges) noexcept;

@@ -6,21 +6,19 @@
 
 #include "srv_backing_xcrdapi_notify.h"
 #include "srv_backing_resident_mips.h"
-#include "uma_reserved_tile_pool.h"
+#include "srv_backing_texture_store.h"
+#include "../uma_upload/uma_auxiliary_queue_wait.h"
 
 namespace pc_compat {
 
 namespace srv_backing {
 
-inline constexpr UINT64 kPlacedUmaPoolHeapBytes = 16ull * 1024ull * 1024ull;
-inline constexpr UINT64 kPlacedUmaPinnedPoolHeapBytes = 8ull * 1024ull * 1024ull;
-inline constexpr UINT64 kPlacedUmaSmallPoolHeapBytes = 4ull * 1024ull * 1024ull;
-inline constexpr UINT64 kPlacedUmaPinnedSmallPoolHeapBytes = 2ull * 1024ull * 1024ull;
-inline constexpr UINT64 kPlacedUmaA8PoolHeapBytes = 4ull * 1024ull * 1024ull;
+inline constexpr UINT64 kPlacedUmaPoolHeapBytes = 64ull * 1024ull * 1024ull;
+inline constexpr UINT64 kPlacedUmaSmallPoolHeapBytes = 16ull * 1024ull * 1024ull;
 inline constexpr UINT64 kPlacedUmaPoolAlignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
 inline constexpr UINT64 kPlacedUmaSmallPoolAlignment = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
 inline constexpr UINT64 kPlacedUmaSmallEligibleMaxDefaultBytes = 128ull * 1024ull;
-inline constexpr UINT64 kMaxPlacedUmaTextureBytes = 4ull * 1024ull * 1024ull;
+inline constexpr UINT64 kMaxPlacedUmaTextureBytes = 64ull * 1024ull * 1024ull;
 
 inline constexpr GUID kPlacedUmaHeapLeaseGuid = {
     0x4e7c2a19u, 0x8b35u, 0x4d6eu, {0x91u, 0x3cu, 0x72u, 0xa8u, 0x5fu, 0x04u, 0xd9u, 0x62u}};
@@ -474,11 +472,6 @@ public:
         uint64_t xcrdapiEpoch,
         UINT64 xmemGen,
         UINT64 tickMs) noexcept;
-    void UpdateAfterDemote(
-        ID3D12Resource* resource,
-        UINT newAllocatedBaseMip,
-        UINT64 newHeldBytes,
-        UINT64 nextRecheckFrame) noexcept;
     void EnqueuePendingRebindVa(void* owner, UINT64 titleVa, UINT64 aliasVa = 0ull) noexcept;
     void DrainPendingRebindVas(void* owner, std::vector<UINT64>& outRebindVas) noexcept;
     void EraseByResource(ID3D12Resource* resource) noexcept;
@@ -581,8 +574,6 @@ private:
 
 } // namespace srv_backing
 } // namespace pc_compat
-
-#include "srv_backing_reclaim_pool.h"
 
 namespace pc_compat {
 namespace srv_backing {
@@ -707,9 +698,11 @@ struct PlacedPoolHeap {
     ID3D12Device* device = nullptr; // Non-owning identity tag.
     Microsoft::WRL::ComPtr<ID3D12Heap> heap;
     UINT64 capacity = kPlacedUmaPoolHeapBytes;
+    bool isSmall4k = false;
     SRWLOCK lock = SRWLOCK_INIT;
     UINT64 bumpOffset = 0ull;
     UINT64 highWaterOffset = 0ull;
+    std::atomic<UINT64> usedBytes{0ull};
     std::atomic<UINT64> maxContiguousFreeBytes{kPlacedUmaPoolHeapBytes};
     std::vector<FreeSpan> freeSpans;
 
@@ -769,27 +762,28 @@ public:
         Microsoft::WRL::ComPtr<ID3D12Resource>& outCreated,
         const D3D12_RESOURCE_ALLOCATION_INFO* precomputedAllocInfo = nullptr,
         bool* outNeedsZeroClear = nullptr,
-        bool isPinned = false,
         UINT64* outPlacedBytes = nullptr) noexcept;
 
     void PruneExpired(ID3D12Device* device) noexcept;
+    void TrimEmptySpares(ID3D12Device* device) noexcept;
     void ReleaseForDevice(ID3D12Device* device) noexcept;
     UINT64 LiveHeapCapacityBytes() noexcept;
+    UINT64 LivePool4kHeapBytes() noexcept;
+    UINT64 LivePool64kHeapBytes() noexcept;
+    UINT64 LiveHeapFreeBytes() noexcept;
 
 private:
     enum class PoolKind : size_t {
-        Evictable64K = 0u,
-        Pinned64K = 1u,
-        Evictable4K = 2u,
-        Pinned4K = 3u,
-        A8 = 4u,
-        Count = 5u,
+        Std64K = 0u,
+        Small4K = 1u,
+        Count = 2u,
     };
 
     using HeapList = std::vector<std::weak_ptr<PlacedPoolHeap>>;
 
     struct DevicePoolEntry {
         std::array<HeapList, static_cast<size_t>(PoolKind::Count)> pools;
+        std::array<std::shared_ptr<PlacedPoolHeap>, static_cast<size_t>(PoolKind::Count)> warmSpares;
         std::atomic<UINT64> heapCreateOomCooldownUntilMs{0ull};
         std::atomic<UINT64> l1CommittedOomCooldownUntilMs{0ull};
         std::atomic<UINT64> lastPanicTrimMs{0ull};
@@ -1088,6 +1082,28 @@ void RecordTex1dTraceSample(
     UINT rawLayout,
     UINT resolvedLayout,
     HRESULT hr) noexcept;
+
+HRESULT CopyOverlappingTextureMips(
+    const void* ownerResolver,
+    ID3D12Device* device,
+    ID3D12Resource* srcTex,
+    UINT srcBaseMip,
+    ID3D12Resource* dstTex,
+    UINT dstBaseMip,
+    UINT fullMipLevels,
+    UINT slices,
+    bool isVolume,
+    bool waitSynchronously = false) noexcept;
+
+// Computes a full 128-bit content digest across all subresources in [startMip .. endMipExclusive).
+// Returns true iff every subresource in the range is readable and non-zero (safe for content sharing).
+bool HashResidentMipRange128(
+    const ScarlettTextureLayout& layout,
+    UINT64 srcBaseVa,
+    UINT startMip,
+    UINT endMipExclusive,
+    uint64_t& outDigestLo,
+    uint64_t& outDigestHi) noexcept;
 
 void AppendTex1dTelemetrySummary(std::string& out) noexcept;
 

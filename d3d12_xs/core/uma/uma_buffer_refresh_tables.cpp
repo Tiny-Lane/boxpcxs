@@ -220,10 +220,67 @@ UmaBufferRefreshResult RefreshRegisteredUmaBufferAtVa(
     }
 
     pc_compat::ScarlettResourceAddressRegistry::SpanMetadata spanMeta{};
-    if (!ctx.resourceRegistry->TryPeekBufferMetadataAtAddress(
-            nativeBuffer, titleVa, spanMeta, expectedBindingToken) || spanMeta.baseAddress == 0ull) {
-        result.status = UmaBufferRefreshStatus::SkippedInvalid;
-        return result;
+    bool resolvedFromCache = false;
+    ThreadLocalScratch* tlsPtr = nullptr;
+    size_t vaCacheIdx = 0u;
+    UINT64 curRegEpoch = 0ull;
+    UINT64 curResetEpoch = 0ull;
+    UINT64 curRegInstGen = 0ull;
+    if (!ctx.forceRescan) {
+        curRegEpoch = ctx.resourceRegistry->BufferMutationEpoch();
+        if ((curRegEpoch & 1ull) == 0ull) {
+            tlsPtr = TryGetTlsScratch();
+            if (tlsPtr) {
+                curResetEpoch = g_resetEpoch.load(std::memory_order_acquire);
+                curRegInstGen = tlsPtr->registryTracker.InstanceGenFor(ctx.resourceRegistry);
+                uint64_t h = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(nativeBuffer)) >> 4u;
+                h ^= titleVa * 0x9E3779B97F4A7C15ull;
+                h ^= expectedBindingToken * 0xBF58476D1CE4E5B9ull;
+                h ^= h >> 33u;
+                h *= 0xFF51AFD7ED558CCDull;
+                h ^= h >> 33u;
+                vaCacheIdx = static_cast<size_t>(h) & (ThreadLocalScratch::RootVaLookupCache::kSlots - 1u);
+                const auto& e = tlsPtr->rootVaCache.entries[vaCacheIdx];
+                if (e.valid &&
+                    e.nativeBuffer == nativeBuffer &&
+                    e.titleVa == titleVa &&
+                    e.expectedBindingToken == expectedBindingToken &&
+                    e.registryInstanceGen == curRegInstGen &&
+                    e.registryEpoch == curRegEpoch &&
+                    e.resetEpoch == curResetEpoch) {
+                    spanMeta.baseAddress = e.baseAddress;
+                    spanMeta.backingBytes = e.backingBytes;
+                    spanMeta.offset = e.offset;
+                    spanMeta.token = e.token;
+                    spanMeta.nativeBaseOffset = e.nativeBaseOffset;
+                    spanMeta.isProjectedBuffer = e.isProjectedBuffer;
+                    resolvedFromCache = true;
+                }
+            }
+        }
+    }
+    if (!resolvedFromCache) {
+        if (!ctx.resourceRegistry->TryPeekBufferMetadataAtAddress(
+                nativeBuffer, titleVa, spanMeta, expectedBindingToken) || spanMeta.baseAddress == 0ull) {
+            result.status = UmaBufferRefreshStatus::SkippedInvalid;
+            return result;
+        }
+        if (tlsPtr && ctx.resourceRegistry->BufferMutationEpoch() == curRegEpoch) {
+            auto& dst = tlsPtr->rootVaCache.entries[vaCacheIdx];
+            dst.nativeBuffer = nativeBuffer;
+            dst.titleVa = titleVa;
+            dst.expectedBindingToken = expectedBindingToken;
+            dst.registryInstanceGen = curRegInstGen;
+            dst.registryEpoch = curRegEpoch;
+            dst.resetEpoch = curResetEpoch;
+            dst.baseAddress = spanMeta.baseAddress;
+            dst.backingBytes = spanMeta.backingBytes;
+            dst.offset = spanMeta.offset;
+            dst.token = spanMeta.token;
+            dst.nativeBaseOffset = spanMeta.nativeBaseOffset;
+            dst.isProjectedBuffer = spanMeta.isProjectedBuffer;
+            dst.valid = true;
+        }
     }
     const UINT64 offset = spanMeta.offset;
     const UINT64 avail = spanMeta.backingBytes - offset;

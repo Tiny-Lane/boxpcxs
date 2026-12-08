@@ -325,7 +325,7 @@ void ScarlettGpuFrameTimestampTracker::DrainCompletedSlots() noexcept
 
 HRESULT ScarlettTimestampReadback::Record(ID3D12GraphicsCommandList* list, std::uintptr_t titleAddress,
                                           UINT64 word1, UINT64 word2, UINT selector, UINT nodeMask,
-                                          bool mockFastPath)
+                                          bool hostMonotonicFastPath)
 {
     (void)word1;
     if ((word2 != 0 && word2 != 0x800) || (selector != 0 && selector != 1)) {
@@ -341,7 +341,7 @@ HRESULT ScarlettTimestampReadback::Record(ID3D12GraphicsCommandList* list, std::
     if (list_ && nodeMask != nodeMask_) {
         return E_INVALIDARG;
     }
-    if (mockFastPath) {
+    if (hostMonotonicFastPath) {
         if (!titleAddress || titleAddress % alignof(UINT64) != 0 ||
             titleAddress > (std::numeric_limits<std::uintptr_t>::max)() - (sizeof(UINT64) - 1)) {
             return E_INVALIDARG;
@@ -352,7 +352,7 @@ HRESULT ScarlettTimestampReadback::Record(ID3D12GraphicsCommandList* list, std::
             return E_INVALIDARG;
         }
         try {
-            mockTargets_.push_back(resolved);
+            hostMonotonicTargets_.push_back(resolved);
         } catch (const std::bad_alloc&) {
             return E_OUTOFMEMORY;
         } catch (const std::length_error&) {
@@ -398,10 +398,10 @@ void ScarlettTimestampReadback::Reset(bool recycleActive) noexcept
         chunks_.resize(kMaxPooledChunks);
     }
     activeChunkCount_ = 0;
-    if (mockTargets_.capacity() > 256u) {
-        std::vector<std::uintptr_t>{}.swap(mockTargets_);
+    if (hostMonotonicTargets_.capacity() > 256u) {
+        std::vector<std::uintptr_t>{}.swap(hostMonotonicTargets_);
     } else {
-        mockTargets_.clear();
+        hostMonotonicTargets_.clear();
     }
     list_ = nullptr;
     nodeMask_ = 0;
@@ -412,7 +412,7 @@ HRESULT ScarlettTimestampReadback::SubmitAndPublish(ScarlettCommandSubmission& s
                                                     std::span<ID3D12CommandList* const> lists,
                                                     std::span<ScarlettTimestampReadback* const> batches,
                                                     std::span<IUnknown* const> keepAlive,
-                                                    bool allowMockFastPath,
+                                                    bool allowHostMonotonicFastPath,
                                                     bool listDevicesPrevalidated,
                                                     bool keepAliveAlreadyDeduplicated,
                                                     SubmissionTimings* timings)
@@ -450,7 +450,7 @@ HRESULT ScarlettTimestampReadback::SubmitAndPublish(ScarlettCommandSubmission& s
         lists,
         batches,
         retained,
-        allowMockFastPath,
+        allowHostMonotonicFastPath,
         listDevicesPrevalidated,
         keepAliveAlreadyDeduplicated,
         timings);
@@ -460,7 +460,7 @@ HRESULT ScarlettTimestampReadback::SubmitAndPublish(ScarlettCommandSubmission& s
                                                     std::span<ID3D12CommandList* const> lists,
                                                     std::span<ScarlettTimestampReadback* const> batches,
                                                     std::vector<IUnknown*>& keepAliveInOut,
-                                                    bool allowMockFastPath,
+                                                    bool allowHostMonotonicFastPath,
                                                     bool listDevicesPrevalidated,
                                                     bool keepAliveAlreadyDeduplicated,
                                                     SubmissionTimings* timings,
@@ -497,16 +497,16 @@ HRESULT ScarlettTimestampReadback::SubmitAndPublish(ScarlettCommandSubmission& s
 
     const std::size_t origKeepAliveSize = keepAliveInOut.size();
     // Never substitute a host timestamp for a recorded native query.
-    const bool mockOnly = std::none_of(batches.begin(), batches.end(), [](const auto* batch) {
+    const bool hostMonotonicOnly = std::none_of(batches.begin(), batches.end(), [](const auto* batch) {
         return batch && batch->activeChunkCount_ != 0;
     });
-    if (allowMockFastPath && mockOnly) {
+    if (allowHostMonotonicFastPath && hostMonotonicOnly) {
         const uint64_t gatherStart = timings ? QueryTicks() : 0ull;
-        static thread_local std::vector<std::uintptr_t> tlMockTargets;
-        tlMockTargets.clear();
-        struct MockTargetsGuard {
+        static thread_local std::vector<std::uintptr_t> tlHostMonotonicTargets;
+        tlHostMonotonicTargets.clear();
+        struct HostTargetsGuard {
             std::vector<std::uintptr_t>& targets;
-            ~MockTargetsGuard() noexcept
+            ~HostTargetsGuard() noexcept
             {
                 if (targets.capacity() > 1024u) {
                     std::vector<std::uintptr_t>{}.swap(targets);
@@ -514,7 +514,7 @@ HRESULT ScarlettTimestampReadback::SubmitAndPublish(ScarlettCommandSubmission& s
                     targets.clear();
                 }
             }
-        } mockGuard{tlMockTargets};
+        } hostGuard{tlHostMonotonicTargets};
         try {
             for (std::size_t i = 0; i < lists.size(); ++i) {
                 const auto* batch = batches[i];
@@ -532,10 +532,10 @@ HRESULT ScarlettTimestampReadback::SubmitAndPublish(ScarlettCommandSubmission& s
                     }
                     return E_INVALIDARG;
                 }
-                if (!batch->mockTargets_.empty()) {
-                    tlMockTargets.insert(tlMockTargets.end(),
-                                         batch->mockTargets_.begin(),
-                                         batch->mockTargets_.end());
+                if (!batch->hostMonotonicTargets_.empty()) {
+                    tlHostMonotonicTargets.insert(tlHostMonotonicTargets.end(),
+                                                  batch->hostMonotonicTargets_.begin(),
+                                                  batch->hostMonotonicTargets_.end());
                 }
             }
         } catch (const std::bad_alloc&) {
@@ -564,7 +564,7 @@ HRESULT ScarlettTimestampReadback::SubmitAndPublish(ScarlettCommandSubmission& s
             }
         }
 
-        if (tlMockTargets.empty()) {
+        if (tlHostMonotonicTargets.empty()) {
             return execute(completionValue);
         }
         const HRESULT hr = execute(completionValue);
@@ -573,9 +573,9 @@ HRESULT ScarlettTimestampReadback::SubmitAndPublish(ScarlettCommandSubmission& s
         }
 
         const uint64_t pubStart = timings ? QueryTicks() : 0ull;
-        UINT64 timestamp = AllocateMonotonicMockTimestamps(tlMockTargets.size());
+        UINT64 timestamp = AllocateHostMonotonicTimestamps(tlHostMonotonicTargets.size());
         HRESULT publishHr = S_OK;
-        for (const std::uintptr_t address : tlMockTargets) {
+        for (const std::uintptr_t address : tlHostMonotonicTargets) {
             if (!WriteTimestampGuarded(address, timestamp++)) {
                 publishHr = HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
                 break;
@@ -593,7 +593,7 @@ HRESULT ScarlettTimestampReadback::SubmitAndPublish(ScarlettCommandSubmission& s
 
     const uint64_t preVerifyStart = timings ? QueryTicks() : 0ull;
     std::vector<Publication> publications;
-    std::vector<std::uintptr_t> mockFallbackTargets;
+    std::vector<std::uintptr_t> hostMonotonicFallbackTargets;
     try {
         for (std::size_t i = 0; i < lists.size(); ++i) {
             const auto* batch = batches[i];
@@ -635,10 +635,10 @@ HRESULT ScarlettTimestampReadback::SubmitAndPublish(ScarlettCommandSubmission& s
                     publications.push_back({snapshot, 0});
                 }
             }
-            if (!batch->mockTargets_.empty()) {
-                mockFallbackTargets.insert(mockFallbackTargets.end(),
-                                           batch->mockTargets_.begin(),
-                                           batch->mockTargets_.end());
+            if (!batch->hostMonotonicTargets_.empty()) {
+                hostMonotonicFallbackTargets.insert(hostMonotonicFallbackTargets.end(),
+                                                    batch->hostMonotonicTargets_.begin(),
+                                                    batch->hostMonotonicTargets_.end());
             }
         }
     } catch (const std::bad_alloc&) {
@@ -667,7 +667,7 @@ HRESULT ScarlettTimestampReadback::SubmitAndPublish(ScarlettCommandSubmission& s
         }
     }
 
-    if (publications.empty() && mockFallbackTargets.empty()) {
+    if (publications.empty() && hostMonotonicFallbackTargets.empty()) {
         return execute(completionValue);
     }
     UINT64 fenceValue = 0;
@@ -757,9 +757,9 @@ HRESULT ScarlettTimestampReadback::SubmitAndPublish(ScarlettCommandSubmission& s
             gpuProfile.RecordReadbackDelta(submission.TimestampFrequencyHz(), maxTick - minTick);
         }
     }
-    if (!mockFallbackTargets.empty()) {
-        UINT64 timestamp = AllocateMonotonicMockTimestamps(mockFallbackTargets.size());
-        for (const std::uintptr_t address : mockFallbackTargets) {
+    if (!hostMonotonicFallbackTargets.empty()) {
+        UINT64 timestamp = AllocateHostMonotonicTimestamps(hostMonotonicFallbackTargets.size());
+        for (const std::uintptr_t address : hostMonotonicFallbackTargets) {
             if (!WriteTimestampGuarded(address, timestamp++)) {
                 recordPostTicks();
                 return HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
@@ -778,7 +778,7 @@ uint64_t ScarlettTimestampReadback::QueryTicks() noexcept
     return now.QuadPart > 0 ? static_cast<uint64_t>(now.QuadPart) : 0ull;
 }
 
-UINT64 ScarlettTimestampReadback::AllocateMonotonicMockTimestamps(std::size_t count) noexcept
+UINT64 ScarlettTimestampReadback::AllocateHostMonotonicTimestamps(std::size_t count) noexcept
 {
     static const UINT64 qpcFreq = []() noexcept {
         LARGE_INTEGER freq{};

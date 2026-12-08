@@ -17,6 +17,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -27,10 +28,29 @@ namespace pc_compat {
 class ScarlettResourceAddressRegistry;
 class ScarlettWriteWatchJournal;
 namespace scarlett_compute { class ComputeCommandRecording; }
-namespace terrain_pack_source_capture { struct StagingBatch; }
 } // namespace pc_compat
 
 namespace pc_compat::d3d12_internal {
+
+namespace uma_refresh_detail {
+struct BufferSyncRecord;
+} // namespace uma_refresh_detail
+
+struct UmaBufferBinding {
+    std::weak_ptr<const pc_compat::ScarlettResourceAddressRegistry> registry;
+    UINT64 token = 0ull;
+    UINT64 nativeBaseOffset = 0ull;
+    bool isProjectedBuffer = false;
+
+    [[nodiscard]] bool IsCurrent(ID3D12Resource* nativeBuffer) const noexcept;
+
+    [[nodiscard]] bool operator==(const UmaBufferBinding& other) const noexcept
+    {
+        return token == other.token && nativeBaseOffset == other.nativeBaseOffset &&
+            isProjectedBuffer == other.isProjectedBuffer &&
+            !registry.owner_before(other.registry) && !other.registry.owner_before(registry);
+    }
+};
 
 inline constexpr GUID kScarlettInPlaceBufferGuid = {
     0x4b53a1e9u, 0x72c4u, 0x4f90u, {0x9eu, 0x2bu, 0x8du, 0x6cu, 0x31u, 0xa0u, 0xf4u, 0x52u}
@@ -83,7 +103,7 @@ struct UmaBufferRefreshContext {
     // When true (submission-grouped Phase 7A mode), recording only tracks the referenced
     // (nativeBuffer, offset, end) span for listKey with O(1) dedup; all WriteWatch draining,
     // radix epoch checks, and staging execute once per ExecuteCommandLists submission batch
-    // inside SyncDeferredUmaBuffersForLists.
+    // inside BuildSubmissionUmaPlan / ExecuteSubmissionUmaPlan.
     bool deferSyncToSubmit = false;
     // A UAV-capable indirect buffer already has a GPU writer. Only refresh if
     // XMem proves the entire upload footprint is GPU-read-only at submission.
@@ -103,7 +123,6 @@ struct UmaBufferPrologueUpload {
     std::vector<Microsoft::WRL::ComPtr<IUnknown>> keepAliveRefs;
     std::vector<IUnknown*> keepAlive;
     std::vector<WritableBufferOwnershipChange> writableBufferOwnership;
-    std::shared_ptr<terrain_pack_source_capture::StagingBatch> stagingCapture;
     UINT copyCount = 0u;
     UINT64 pendingTicket = 0ull;
 };
@@ -141,6 +160,7 @@ struct UmaBufferRefreshStats {
     UINT64 writeWatchDirty = 0ull;
     UINT64 hashSkips = 0ull;
     UINT64 memoSkips = 0ull;
+    UINT64 listCacheHits = 0ull;
     UINT64 gpuWrittenSkips = 0ull;
     UINT64 zeroPageSkips = 0ull;
     UINT64 gpuOnlySkips = 0ull;
@@ -352,35 +372,71 @@ void ForgetUmaRefreshedBuffer(ID3D12Resource* nativeBuffer) noexcept;
 [[nodiscard]] HRESULT PrepareUmaBufferPrologueUpload(
     ID3D12Device* desktopDevice,
     D3D12_COMMAND_LIST_TYPE queueType,
-    UmaBufferPrologueUpload& outUpload,
-    UINT captureScene = 0u) noexcept;
+    UmaBufferPrologueUpload& outUpload) noexcept;
 // Serialize wait/prepare/handoff across queue types. Resource teardown uses a separate lock.
 [[nodiscard]] std::unique_lock<std::mutex> LockUmaBufferPrologueSubmission();
 // A recording failure can retry the original snapshots; only a native handoff consumes them.
 void FinishUmaBufferPrologueUpload(UmaBufferPrologueUpload& upload, bool nativeExecuted) noexcept;
-// Submission-grouped Phase 8A pre-lock sync: performs range-scoped coalesced XMem
-// WriteWatch draining ONLY for XmemWriteWatch buffers referenced by submittedLists,
-// syncs deferred buffer references into PendingUmaBufferUploadHub (retaining each
-// list's references so command-list replay stays coherent), and runs completely
-// outside queue submission/writeback locks.
+// Unified submission-time UMA sync & GPU-write publication plan (P0-R1 + P0-R2):
+// Built ONCE per ExecuteCommandLists batch under a single bucket lock per submitted
+// list so readback-wait range collection, coalesced XMem WriteWatch draining, CPU->GPU
+// upload staging, and GPU-write journal publication never re-collect, re-sort, or
+// re-pin records.
 struct DeferredUmaSyncRange {
     pc_compat::ReadbackPublicationRange range{};
     const ID3D12Resource* nativeBuffer = nullptr;
 };
 
-// Collects sorted title/CPU/physical ranges (tagged with their consumer nativeBuffer)
-// for deferred UMA buffers referenced by submittedLists so QueueWritebackTimeline can
-// wait for any overlapping in-flight GPU->CPU readback from a DIFFERENT native resource
-// (LARP touches_other rule) BEFORE CPU snapshots.
-[[nodiscard]] bool CollectDeferredUmaSyncRangesForLists(
+struct DeferredGpuWriteRange {
+    ID3D12Resource* resource = nullptr;
+    UINT64 begin = 0ull;
+    UINT64 end = 0ull;
+};
+
+struct SubmissionUmaPlan {
+    struct Entry {
+        std::shared_ptr<uma_refresh_detail::BufferSyncRecord> record;
+        ID3D12Resource* nativeBuffer = nullptr;
+        UINT64 titleBaseAddr = 0ull;
+        UINT64 backingBytes = 0ull;
+        UINT64 begin = 0ull;
+        UINT64 end = 0ull;
+        bool requireGpuReadOnlyUpload = false;
+        UmaBufferBinding binding;
+    };
+
+    std::vector<Entry> entries;
+    std::vector<DeferredUmaSyncRange> readbackWaitRanges;
+    std::vector<DeferredGpuWriteRange> gpuWrites;
+    UINT64 mappingGen = 0ull;
+
+    void Clear() noexcept
+    {
+        entries.clear();
+        readbackWaitRanges.clear();
+        gpuWrites.clear();
+        mappingGen = 0ull;
+    }
+
+    [[nodiscard]] bool Empty() const noexcept
+    {
+        return entries.empty() && gpuWrites.empty();
+    }
+};
+
+void BuildSubmissionUmaPlan(
     ID3D12Device* desktopDevice,
     std::span<const UmaSubmittedListKey> submittedLists,
-    std::vector<DeferredUmaSyncRange>& outRanges) noexcept;
-void SyncDeferredUmaBuffersForLists(
+    bool buildReadbackWaitRanges,
+    SubmissionUmaPlan& outPlan) noexcept;
+void ExecuteSubmissionUmaPlan(
     ID3D12Device* desktopDevice,
-    std::span<const UmaSubmittedListKey> submittedLists) noexcept;
+    const SubmissionUmaPlan& plan,
+    bool waitedForReadbacks = false) noexcept;
+void PublishSubmissionGpuWrites(const SubmissionUmaPlan& plan) noexcept;
+
 // Deferred per-command-list GPU buffer write publication (runs at submission time
-// immediately AFTER SyncDeferredUmaBuffersForLists so recording-time UAV bindings
+// immediately AFTER ExecuteSubmissionUmaPlan so recording-time UAV bindings
 // never prematurely carve out CPU pre-dispatch zero-initialization on another batch).
 void RecordListDeferredGpuWriteRange(
     ID3D12Device* device,
@@ -397,6 +453,13 @@ void RecordListDeferredGpuUavWrite(
     UINT64 listGeneration,
     ID3D12Resource* nativeBuffer,
     const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc) noexcept;
+void RecordListDeferredLeaseUavWrites(
+    ID3D12Device* device,
+    const void* listKey,
+    UINT64 listIdentity,
+    UINT64 listGeneration,
+    const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* lease,
+    UINT maxSlotCount = (std::numeric_limits<UINT>::max)()) noexcept;
 void RecordDeferredOrImmediateBufferGpuWrite(
     ID3D12Resource* nativeBuffer,
     UINT64 begin,
@@ -408,9 +471,6 @@ void RecordDeferredOrImmediateBufferGpuWrite(
     const ID3D12Resource* nativeBuffer,
     UINT64 offset,
     UINT64 bytes) noexcept;
-void PublishDeferredGpuWritesForLists(
-    ID3D12Device* desktopDevice,
-    std::span<const UmaSubmittedListKey> submittedLists) noexcept;
 // Notifies any tracked BufferSyncRecord that an already-submitted batch published
 // a GPU write on nativeBuffer (immediately protecting GPU output from any
 // later-submitting list's initial landing), and seeds baseline CPU sub-range hashes

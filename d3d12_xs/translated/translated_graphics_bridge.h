@@ -482,8 +482,6 @@ struct IndirectMeshStatistics {
     UINT64 offset;
 };
 
-namespace terrain_mesh_gpu_capture { struct DrawCapture; }
-
 [[nodiscard]] bool TryRecordTranslatedExecuteIndirect(
     const TranslatedDrawContext& ctx, ID3D12CommandSignature* cmdSig, UINT maxCommandCount,
     ID3D12Resource* argumentBuffer, UINT64 argumentBufferOffset,
@@ -492,8 +490,7 @@ namespace terrain_mesh_gpu_capture { struct DrawCapture; }
     const char** outSkipReason = nullptr,
     bool clampDispatchedPso = true,
     bool signatureMutatesState = true,
-    const IndirectMeshStatistics* statistics = nullptr,
-    terrain_mesh_gpu_capture::DrawCapture* capture = nullptr) noexcept;
+    const IndirectMeshStatistics* statistics = nullptr) noexcept;
 
 // Lightweight fixed-state + pack-entry snapshot stored when a Scarlett graphics/mesh
 // PSO is registered. Zero DXIL reads, zero root signature creation, and zero native

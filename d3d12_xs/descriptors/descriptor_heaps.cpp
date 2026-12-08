@@ -209,9 +209,21 @@ HRESULT ScarlettDescriptorBridge::CreateHeap(const D3D12_DESCRIPTOR_HEAP_DESC& d
         const UINT metaWords = ((desc.NumDescriptors - 1u) >> 6u) + 1u;
         heap->metaBits_ = std::make_unique<std::atomic<uint64_t>[]>(metaWords);
         heap->metaWordCount_ = metaWords;
+        if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
+            desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
+            const UINT mutBlocks = ((desc.NumDescriptors - 1u) >> Heap::kTableMutBlockShift) + 1u;
+            heap->tableBlockMutGen_ = std::make_unique<std::atomic<uint64_t>[]>(mutBlocks);
+            for (UINT b = 0u; b < mutBlocks; ++b) {
+                heap->tableBlockMutGen_[b].store(1ull, std::memory_order_relaxed);
+            }
+            heap->tableBlockMutGenCount_ = mutBlocks;
+        }
         if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
             heap->slotEncodedStrides_ = std::vector<std::atomic<uint32_t>>(desc.NumDescriptors);
             heap->dirtySlots_ = std::vector<std::atomic<uint64_t>>(metaWords);
+            const UINT pendingL0Words = ((metaWords - 1u) >> 6u) + 1u;
+            heap->dirtySlotsL0Bits_ = std::make_unique<std::atomic<uint64_t>[]>(pendingL0Words);
+            heap->dirtySlotsL0WordCount_ = pendingL0Words;
             heap->slotQuickKeys_ = std::vector<std::atomic<uint64_t>>(desc.NumDescriptors);
             heap->viewStripes_ = std::make_unique<NativeViewStripe[]>(kNativeViewStripeCount);
             const UINT pageCount = ((desc.NumDescriptors - 1u) >> Heap::kPendingPageShift) + 1u;
@@ -219,7 +231,6 @@ HRESULT ScarlettDescriptorBridge::CreateHeap(const D3D12_DESCRIPTOR_HEAP_DESC& d
             heap->pendingRawPageCount_ = pageCount;
             heap->pendingRawDirtyBits_ = std::make_unique<std::atomic<uint64_t>[]>(metaWords);
             heap->pendingRawDirtyWordCount_ = metaWords;
-            const UINT pendingL0Words = ((metaWords - 1u) >> 6u) + 1u;
             heap->pendingRawDirtyL0Bits_ = std::make_unique<std::atomic<uint64_t>[]>(pendingL0Words);
             heap->pendingRawDirtyL0WordCount_ = pendingL0Words;
             if (heap->IsShaderVisible()) {
@@ -531,9 +542,9 @@ HRESULT ScarlettDescriptorBridge::CreateVisibleHeap(const D3D12_DESCRIPTOR_HEAP_
             }
             return rawHr;
         } else if (cfgLimit != 0u) {
-            // Without raw twins, size the visible heap to cfgLimit + 1 (matching
-            // VIctory-NVIDIA) so medium title heaps keep 100% direct slots plus
-            // a dedicated dynamic pool and NULL clamp slot.
+            // Without raw twins, size the visible heap to cfgLimit + 1 so medium
+            // title heaps keep 100% direct slots plus a dedicated dynamic pool
+            // and NULL clamp slot.
             const UINT maxCap = limit ? (std::min)(guaranteedLimit, limit) : guaranteedLimit;
             const UINT64 requiredCount = UINT64{cfgLimit} + 1ull;
             if (requiredCount <= UINT64{maxCap}) {

@@ -26,6 +26,10 @@
 #include <string_view>
 #include <vector>
 
+namespace pc_compat::scarlett_pipeline {
+struct PsoLruFrame3dProvider;
+} // namespace pc_compat::scarlett_pipeline
+
 namespace pc_compat::translated_shader_cache {
 
 // Queries reboot-stable PCI hardware IDs (VendorId, DeviceId, SubSysId,
@@ -683,7 +687,8 @@ private:
 void AdvancePsoLruClockMs(uint64_t nowMs) noexcept;
 [[nodiscard]] uint64_t CurrentPsoLruClockMs() noexcept;
 void ObservePsoLruFrame3d(uint64_t scene3dFrame) noexcept;
-void SetPsoLruFrame3dForTest(uint64_t scene3dFrame) noexcept;
+pc_compat::scarlett_pipeline::PsoLruFrame3dProvider SetPsoLruFrame3dProvider(
+    pc_compat::scarlett_pipeline::PsoLruFrame3dProvider provider) noexcept;
 [[nodiscard]] uint64_t CurrentPsoLruFrame3d() noexcept;
 
 // Runtime policy toggles for cold graphics ID3D12PipelineState LRU eviction.

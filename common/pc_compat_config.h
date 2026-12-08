@@ -1039,15 +1039,4 @@ inline ConsoleHardwareSpecs GetActiveConsoleHardwareSpecs()
     }
 }
 
-[[nodiscard]] inline bool IsPhaseProfileEnvEnabled() noexcept
-{
-    return ReadEnvBoolFlag(L"PC_COMPAT_D3D12_PHASE_PROFILE", false);
-}
-
-[[nodiscard]] inline bool ResolvePsoCacheDirEnv(std::wstring& outDir) noexcept
-{
-    return ReadEnvString(L"PC_COMPAT_D3D12_PSO_CACHE_DIR", outDir) ||
-           ReadEnvString(L"PC_COMPAT_D3D12_SHADER_CACHE_DIR", outDir);
-}
-
 } // namespace pc_compat

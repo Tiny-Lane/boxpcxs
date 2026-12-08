@@ -228,6 +228,10 @@ public:
     // uploads are still in flight on this uploader's internal queue (zero CPU stall).
     HRESULT SyncPendingImmediateUploadsOnQueue(ID3D12CommandQueue* consumerQueue) noexcept;
 
+    // Releases idle recorded-staging arenas and immediate scratch buffers once unused
+    // for at least minIdleMs (5s default idle spare staging release).
+    UINT64 TrimIdleStaging(UINT64 minIdleMs = 5000ull) noexcept;
+
     Stats SnapshotStats() const noexcept
     {
         return Stats{
@@ -382,6 +386,8 @@ private:
     HANDLE immediateEvent_ = nullptr;
     UINT64 immediateFenceValue_ = 0ull;
     std::atomic<UINT64> latestAsyncSubmittedFenceValue_{0u};
+    std::atomic<UINT64> lastRecordedStagingUseMs_{0u};
+    std::atomic<UINT64> lastImmediateStagingUseMs_{0u};
 
     std::atomic<UINT64> buffersUploaded_{0u};
     std::atomic<UINT64> texturesUploaded_{0u};

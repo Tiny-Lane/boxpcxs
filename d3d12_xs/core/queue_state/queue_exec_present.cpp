@@ -10,9 +10,6 @@
 #include "../../scarlett_command_allocator.h"
 #include "../../scarlett_fence.h"
 #include "../../scarlett_gpu_written_tracker.h"
-#include "../../translated/terrain_mesh_gpu_capture.h"
-#include "../../translated/terrain_pack_instances_capture.h"
-#include "../../translated/terrain_pack_source_capture.h"
 #include "../../memory/scarlett_texture_readback.h"
 #include "../../memory/scarlett_resource_pool_core.h"
 #include "../../memory/scarlett_write_watch_journal.h"
@@ -62,6 +59,50 @@ std::shared_ptr<pc_compat::ScarlettDescriptorBridge> LockExecDescriptorBridge() 
     std::lock_guard<std::mutex> lock(g_presentDescBridgeMutex);
     return g_presentDescBridge.lock();
 }
+
+struct MirrorSyncCadenceState {
+    mutable SRWLOCK providerLock = SRWLOCK_INIT;
+    std::atomic<UINT64 (*)() noexcept> clockMsProvider{nullptr};
+    std::atomic<UINT64> lastDeferredPresent{UINT64_MAX};
+    std::atomic<UINT64> lastDeferredScanMs{0ull};
+    std::atomic<UINT64> last3dActiveMs{0ull};
+    std::atomic<uint32_t> emptyScanStreak{0u};
+    std::atomic<uint32_t> deferredCooldownScans{0u};
+    std::atomic<UINT64> slowScanExtraBackoffMs{0ull};
+    std::atomic<ULONGLONG> lastDeferredTexSyncMs{0ull};
+    std::atomic<UINT64> deferredDrainPresent{UINT64_MAX};
+    std::atomic<uint32_t> deferredDrainsThisPresent{0u};
+
+    [[nodiscard]] UINT64 QueryNowMs() const noexcept
+    {
+        // Fast path: production leaves clockMsProvider null (single atomic load, zero lock).
+        // When a provider is installed, take the shared SRWLOCK and re-load the function
+        // pointer so SetMirrorSyncClockMsProvider drains all in-flight readers before returning.
+        if (clockMsProvider.load(std::memory_order_acquire) != nullptr) {
+            AcquireSRWLockShared(&providerLock);
+            const auto fn = clockMsProvider.load(std::memory_order_acquire);
+            const UINT64 now = fn ? fn() : ::GetTickCount64();
+            ReleaseSRWLockShared(&providerLock);
+            return now;
+        }
+        return ::GetTickCount64();
+    }
+
+    void Reset() noexcept
+    {
+        lastDeferredPresent.store(UINT64_MAX, std::memory_order_release);
+        lastDeferredScanMs.store(0ull, std::memory_order_release);
+        last3dActiveMs.store(0ull, std::memory_order_release);
+        emptyScanStreak.store(0u, std::memory_order_release);
+        deferredCooldownScans.store(0u, std::memory_order_release);
+        slowScanExtraBackoffMs.store(0ull, std::memory_order_release);
+        lastDeferredTexSyncMs.store(0ull, std::memory_order_release);
+        deferredDrainPresent.store(UINT64_MAX, std::memory_order_release);
+        deferredDrainsThisPresent.store(0u, std::memory_order_release);
+    }
+};
+
+MirrorSyncCadenceState g_mirrorSyncCadence{};
 
 struct ReadbackCopyRecording {
     ComPtr<ID3D12CommandAllocator> allocator;
@@ -902,12 +943,12 @@ void ProcessFlushGpuPageTableInvalidations(FlushGpuPageTableScratch& scratch)
     }
     if (!unmapTitleRanges.empty()) {
         InvalidateUmaBufferPoolRanges(unmapTitleRanges.data(), unmapTitleRanges.size());
-        pc_compat::srv_backing::InvalidateUmaBufferSlabPoolRanges(
-            unmapTitleRanges.data(), unmapTitleRanges.size());
         if (auto descBridge = LockExecDescriptorBridge()) {
             (void)descBridge->PurgeUnmappedNativeViews(
                 unmapTitleRanges.data(), unmapTitleRanges.size());
         }
+        pc_compat::srv_backing::RetireUnmappedUmaBufferSlabRanges(
+            unmapTitleRanges.data(), unmapTitleRanges.size());
     }
     if (!mapTitleRanges.empty()) {
         InvalidateUmaBufferPoolRanges(mapTitleRanges.data(), mapTitleRanges.size());
@@ -1528,6 +1569,7 @@ HRESULT PresentXImmediate(ScarlettCommandQueue* self, UINT count,
             (trMeshForTelemetry > 0u) ? trMeshForTelemetry : tr3dForTelemetry;
         if (had3dActivityThisFrame) {
             const UINT scene = self->activePassShared->scene3dFramesPresented.fetch_add(1u, std::memory_order_relaxed) + 1u;
+            pc_compat::srv_backing::NotifyUmaBufferSlab3dPresent(scene);
             if (selectedCaptureFrame.present) {
                 confirmedCaptureFrame = {scene, self->activePassShared->frameIndex.load(std::memory_order_relaxed) + 1ull};
             }
@@ -2159,10 +2201,6 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     timestamps.resize(native.size(), nullptr);
                 }
                 native.push_back(list->desktop.Get());
-                if (pc_compat::terrain_pack_capture::Directory() &&
-                    list->submittedRecordingGeneration == list->recordingGeneration) {
-                    pc_compat::terrain_pack_capture::FlagReplay(*list->desktop.Get(), list->recordingGeneration);
-                }
                 decayAfter.push_back(RecordedCmdListNeedsDecayAfter(list) ? 1u : 0u);
                 if (anyTimestamps) {
                     timestamps.push_back(&list->timestamps);
@@ -2242,7 +2280,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 double mirrorElapsedMs = 0.0;
                 UINT syncedBindlessSlots = 0u;
                 bool batchNeedsMirrorSync = (queueType != D3D12_COMMAND_LIST_TYPE_COPY);
-                if (batchNeedsMirrorSync && !pc_compat::runtime_context::IsTestProcess()) {
+                if (batchNeedsMirrorSync) {
                     bool anyDescriptorList = false;
                     for (const auto* list : guardedLists) {
                         if (!list->boundDescriptorHeaps.empty() ||
@@ -2258,21 +2296,15 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 if (batchNeedsMirrorSync && execDescriptors && execDescriptors->CpuCopyMirrorEnabled()) {
                     const auto queryWwFn = &BindlessWriteWatchAdapter::QueryWriteWatchCallback;
                     const auto hasWwFn = &BindlessWriteWatchAdapter::HasWriteWatchCallback;
-                    static std::atomic<UINT64> s_lastDeferredPresent{UINT64_MAX};
-                    static std::atomic<UINT64> s_lastDeferredScanMs{0ull};
-                    static std::atomic<UINT64> s_last3dActiveMs{0ull};
-                    static std::atomic<uint32_t> s_emptyScanStreak{0u};
-                    static std::atomic<uint32_t> s_deferredCooldownScans{0u};
-                    static std::atomic<UINT64> s_slowScanExtraBackoffMs{0ull};
-                    const bool isTestProc = pc_compat::runtime_context::IsTestProcess();
+                    auto& cadence = g_mirrorSyncCadence;
                     bool is3dSessionActive = false;
                     bool presentTexCadenceDue = false;
-                    bool allowDeferredUmaTex = isTestProc;
-                    if (!isTestProc) {
+                    bool allowDeferredUmaTex = false;
+                    {
                         const UINT64 curPresent = self->activePassShared
                             ? static_cast<UINT64>(self->activePassShared->frameCounter.load(std::memory_order_relaxed))
                             : frameToken;
-                        const UINT64 nowMs = ::GetTickCount64();
+                        const UINT64 nowMs = cadence.QueryNowMs();
                         bool is3dNow = false;
                         if (const auto* shared = self->activePassShared.get()) {
                             is3dNow =
@@ -2280,40 +2312,40 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                 (shared->translated3dDrawsThisFrame.load(std::memory_order_relaxed) >= 8ull);
                         }
                         if (is3dNow) {
-                            s_last3dActiveMs.store(nowMs, std::memory_order_relaxed);
+                            cadence.last3dActiveMs.store(nowMs, std::memory_order_relaxed);
                         }
-                        const UINT64 last3dMs = s_last3dActiveMs.load(std::memory_order_relaxed);
+                        const UINT64 last3dMs = cadence.last3dActiveMs.load(std::memory_order_relaxed);
                         is3dSessionActive =
                             is3dNow || (last3dMs != 0ull && nowMs >= last3dMs && (nowMs - last3dMs) <= 2000ull);
 
-                        const UINT64 slowBackoff = s_slowScanExtraBackoffMs.load(std::memory_order_relaxed);
-                        if (s_lastDeferredPresent.load(std::memory_order_relaxed) != curPresent) {
+                        const UINT64 slowBackoff = cadence.slowScanExtraBackoffMs.load(std::memory_order_relaxed);
+                        if (cadence.lastDeferredPresent.load(std::memory_order_relaxed) != curPresent) {
                             if (is3dSessionActive) {
                                 // During active 3D, allow deferred UMA texture upgrades on every
                                 // new PresentX frame (VRAM pressure below remains the backpressure
                                 // gate) so streamed road/building albedo textures upgrade promptly.
-                                UINT64 prevPresent = s_lastDeferredPresent.load(std::memory_order_relaxed);
+                                UINT64 prevPresent = cadence.lastDeferredPresent.load(std::memory_order_relaxed);
                                 if (prevPresent != curPresent &&
-                                    s_lastDeferredPresent.compare_exchange_strong(
+                                    cadence.lastDeferredPresent.compare_exchange_strong(
                                         prevPresent, curPresent,
                                         std::memory_order_acq_rel, std::memory_order_relaxed)) {
-                                    s_lastDeferredScanMs.store(nowMs, std::memory_order_relaxed);
+                                    cadence.lastDeferredScanMs.store(nowMs, std::memory_order_relaxed);
                                     presentTexCadenceDue = true;
                                 }
                             } else {
-                                const uint32_t streak = s_emptyScanStreak.load(std::memory_order_relaxed);
+                                const uint32_t streak = cadence.emptyScanStreak.load(std::memory_order_relaxed);
                                 UINT64 minIntervalMs = (streak == 0u) ? 200ull
                                     : ((streak == 1u) ? 400ull
                                     : ((streak == 2u) ? 750ull : 1000ull));
                                 if (slowBackoff > 0ull) {
                                     minIntervalMs += slowBackoff;
                                 }
-                                UINT64 prevMs = s_lastDeferredScanMs.load(std::memory_order_relaxed);
+                                UINT64 prevMs = cadence.lastDeferredScanMs.load(std::memory_order_relaxed);
                                 if (prevMs == 0ull || (nowMs >= prevMs && (nowMs - prevMs) >= minIntervalMs)) {
-                                    if (s_lastDeferredScanMs.compare_exchange_strong(
+                                    if (cadence.lastDeferredScanMs.compare_exchange_strong(
                                             prevMs, nowMs,
                                             std::memory_order_acq_rel, std::memory_order_relaxed)) {
-                                        s_lastDeferredPresent.store(curPresent, std::memory_order_relaxed);
+                                        cadence.lastDeferredPresent.store(curPresent, std::memory_order_relaxed);
                                         presentTexCadenceDue = true;
                                     }
                                 }
@@ -2324,28 +2356,25 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         // cadence, capped per present frame during 3D so slow multi-submit frames
                         // upgrade textures promptly without starving submits.
                         if (!presentTexCadenceDue && execDescriptors->HasAnyShaderVisibleDeferredTexPending()) {
-                            static std::atomic<ULONGLONG> s_lastDeferredTexSyncMs{0ull};
-                            static std::atomic<UINT64> s_deferredDrainPresent{UINT64_MAX};
-                            static std::atomic<uint32_t> s_deferredDrainsThisPresent{0u};
-                            UINT64 trackedPresent = s_deferredDrainPresent.load(std::memory_order_relaxed);
+                            UINT64 trackedPresent = cadence.deferredDrainPresent.load(std::memory_order_relaxed);
                             if (trackedPresent != curPresent &&
-                                s_deferredDrainPresent.compare_exchange_strong(
+                                cadence.deferredDrainPresent.compare_exchange_strong(
                                     trackedPresent, curPresent,
                                     std::memory_order_acq_rel, std::memory_order_relaxed)) {
-                                s_deferredDrainsThisPresent.store(0u, std::memory_order_relaxed);
+                                cadence.deferredDrainsThisPresent.store(0u, std::memory_order_relaxed);
                             }
                             const uint32_t maxDrainsThisPresent = is3dSessionActive ? 4u : 8u;
-                            const uint32_t drainsSoFar = s_deferredDrainsThisPresent.load(std::memory_order_relaxed);
+                            const uint32_t drainsSoFar = cadence.deferredDrainsThisPresent.load(std::memory_order_relaxed);
                             if (drainsSoFar < maxDrainsThisPresent) {
                                 const ULONGLONG defIntervalMs = is3dSessionActive
                                     ? 32ull
                                     : (64ull + (std::min)(slowBackoff, UINT64{64ull}));
-                                ULONGLONG prevDefMs = s_lastDeferredTexSyncMs.load(std::memory_order_relaxed);
-                                if (nowMs >= prevDefMs + defIntervalMs &&
-                                    s_lastDeferredTexSyncMs.compare_exchange_strong(
+                                ULONGLONG prevDefMs = cadence.lastDeferredTexSyncMs.load(std::memory_order_relaxed);
+                                if ((prevDefMs == 0ull || (nowMs >= prevDefMs && (nowMs - prevDefMs) >= defIntervalMs)) &&
+                                    cadence.lastDeferredTexSyncMs.compare_exchange_strong(
                                         prevDefMs, nowMs,
                                         std::memory_order_acq_rel, std::memory_order_relaxed)) {
-                                    s_deferredDrainsThisPresent.fetch_add(1u, std::memory_order_relaxed);
+                                    cadence.deferredDrainsThisPresent.fetch_add(1u, std::memory_order_relaxed);
                                     deferredTexDue = true;
                                 }
                             }
@@ -2354,9 +2383,9 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         // Never starve deferred texture drains during active 3D via scan-time
                         // cooldown; VRAM pressure below is the sole 3D backpressure gate.
                         if (presentTexCadenceDue && allowDeferredUmaTex && !is3dSessionActive) {
-                            uint32_t cooldown = s_deferredCooldownScans.load(std::memory_order_relaxed);
+                            uint32_t cooldown = cadence.deferredCooldownScans.load(std::memory_order_relaxed);
                             while (cooldown > 0u) {
-                                if (s_deferredCooldownScans.compare_exchange_weak(
+                                if (cadence.deferredCooldownScans.compare_exchange_weak(
                                         cooldown, cooldown - 1u,
                                         std::memory_order_acq_rel, std::memory_order_relaxed)) {
                                     allowDeferredUmaTex = false;
@@ -2378,14 +2407,88 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         }
                     }
 
-                    // Always mirror raw-memcpy'd descriptor slots in placed shader-visible heaps
-                    // before EVERY ExecuteCommandLists submission (no per-Present throttle even
-                    // on MEM_MAPPED heaps without Win32 MEM_WRITE_WATCH), while keeping expensive
-                    // deferred UMA texture creation separately budgeted via allowDeferredUmaTex.
+                    // Mirror raw-memcpy'd descriptor slots ONLY in placed shader-visible heaps
+                    // touched by this batch (P0-R4), keeping deferred UMA texture upgrades
+                    // decoupled and budgeted via allowDeferredUmaTex.
                     constexpr UINT kUnthrottledDirectVisibleSlots = (std::numeric_limits<UINT>::max)();
+                    std::array<ID3D12DescriptorHeap*, 16u> stackTouchedHeaps{};
+                    size_t stackTouchedCount = 0u;
+                    std::vector<ID3D12DescriptorHeap*> heapTouchedHeaps;
+                    bool needSyncAllHeaps = false;
+                    const auto addUniqueTouchedHeap = [&](ID3D12DescriptorHeap* h) noexcept {
+                        if (!h || needSyncAllHeaps) {
+                            return;
+                        }
+                        if (heapTouchedHeaps.empty()) {
+                            for (size_t i = 0u; i < stackTouchedCount; ++i) {
+                                if (stackTouchedHeaps[i] == h) {
+                                    return;
+                                }
+                            }
+                            if (stackTouchedCount < stackTouchedHeaps.size()) {
+                                stackTouchedHeaps[stackTouchedCount++] = h;
+                                return;
+                            }
+                            try {
+                                heapTouchedHeaps.reserve(stackTouchedCount + 8u);
+                                heapTouchedHeaps.insert(
+                                    heapTouchedHeaps.end(),
+                                    stackTouchedHeaps.data(),
+                                    stackTouchedHeaps.data() + stackTouchedCount);
+                                heapTouchedHeaps.push_back(h);
+                            } catch (...) {
+                                needSyncAllHeaps = true;
+                            }
+                            return;
+                        }
+                        for (ID3D12DescriptorHeap* existing : heapTouchedHeaps) {
+                            if (existing == h) {
+                                return;
+                            }
+                        }
+                        try {
+                            heapTouchedHeaps.push_back(h);
+                        } catch (...) {
+                            needSyncAllHeaps = true;
+                        }
+                    };
+                    if (!needSyncAllHeaps) {
+                        for (const auto* list : guardedLists) {
+                            if (!list) {
+                                continue;
+                            }
+                            if (!list->recordingPrefixes.empty() || list->externalNativeUsedInRecording) {
+                                needSyncAllHeaps = true;
+                                break;
+                            }
+                            for (const auto& retainedHeap : list->boundDescriptorHeaps) {
+                                addUniqueTouchedHeap(retainedHeap.native);
+                            }
+                            const UINT activeCount = (std::min)(
+                                list->activeDesktopDescriptorHeapCount,
+                                static_cast<UINT>(list->activeDesktopDescriptorHeaps.size()));
+                            for (UINT hi = 0u; hi < activeCount; ++hi) {
+                                addUniqueTouchedHeap(list->activeDesktopDescriptorHeaps[hi]);
+                            }
+                        }
+                    }
+                    pc_compat::ScarlettDescriptorBridge::MirroredHeapSubmissionSyncOptions syncOpts{};
+                    syncOpts.queryWriteWatch = queryWwFn;
+                    syncOpts.hasWriteWatch = hasWwFn;
+                    syncOpts.maxFallbackPrefixSlots = kUnthrottledDirectVisibleSlots;
+                    syncOpts.allowDeferredUmaTex = allowDeferredUmaTex;
+                    if (needSyncAllHeaps) {
+                        syncOpts.touchedVisibleHeaps = {};
+                        syncOpts.syncAllWhenEmpty = true;
+                    } else {
+                        syncOpts.touchedVisibleHeaps = heapTouchedHeaps.empty()
+                            ? std::span<ID3D12DescriptorHeap* const>(stackTouchedHeaps.data(), stackTouchedCount)
+                            : std::span<ID3D12DescriptorHeap* const>(heapTouchedHeaps.data(), heapTouchedHeaps.size());
+                        syncOpts.syncAllWhenEmpty = false;
+                    }
+                    syncOpts.drainBackgroundTextureUpgrades = allowDeferredUmaTex;
                     const UINT64 mirrorStart = phaseProfileEnabled ? queryNowTicks() : ::GetTickCount64();
-                    syncedBindlessSlots = execDescriptors->SyncPlacedMirroredHeaps(
-                        queryWwFn, hasWwFn, kUnthrottledDirectVisibleSlots, allowDeferredUmaTex);
+                    syncedBindlessSlots = execDescriptors->SyncTouchedMirroredHeapsForSubmission(syncOpts);
                     NoteUnconditionalWorkHeartbeat();
                     const UINT64 mirrorEnd = phaseProfileEnabled ? queryNowTicks() : ::GetTickCount64();
                     if (mirrorEnd >= mirrorStart) {
@@ -2396,21 +2499,21 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                             mirrorElapsedMs = static_cast<double>(mirrorEnd - mirrorStart);
                         }
                     }
-                    if (!isTestProc && allowDeferredUmaTex) {
+                    if (allowDeferredUmaTex) {
                         if (presentTexCadenceDue) {
                             if (syncedBindlessSlots == 0u) {
-                                uint32_t prevStreak = s_emptyScanStreak.load(std::memory_order_relaxed);
+                                uint32_t prevStreak = cadence.emptyScanStreak.load(std::memory_order_relaxed);
                                 if (prevStreak < 8u) {
-                                    s_emptyScanStreak.compare_exchange_weak(
+                                    cadence.emptyScanStreak.compare_exchange_weak(
                                         prevStreak, prevStreak + 1u,
                                         std::memory_order_relaxed, std::memory_order_relaxed);
                                 }
                             } else if (syncedBindlessSlots >= 16u) {
-                                s_emptyScanStreak.store(0u, std::memory_order_relaxed);
+                                cadence.emptyScanStreak.store(0u, std::memory_order_relaxed);
                             } else {
-                                uint32_t prevStreak = s_emptyScanStreak.load(std::memory_order_relaxed);
+                                uint32_t prevStreak = cadence.emptyScanStreak.load(std::memory_order_relaxed);
                                 if (prevStreak > 1u) {
-                                    s_emptyScanStreak.compare_exchange_weak(
+                                    cadence.emptyScanStreak.compare_exchange_weak(
                                         prevStreak, prevStreak - 1u,
                                         std::memory_order_relaxed, std::memory_order_relaxed);
                                 }
@@ -2420,15 +2523,15 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         if (mirrorElapsedMs >= 5.0) {
                             const UINT64 nextBackoff = (std::min)(
                                 maxBackoffMs,
-                                s_slowScanExtraBackoffMs.load(std::memory_order_relaxed) + 16ull);
-                            s_slowScanExtraBackoffMs.store(nextBackoff, std::memory_order_relaxed);
+                                cadence.slowScanExtraBackoffMs.load(std::memory_order_relaxed) + 16ull);
+                            cadence.slowScanExtraBackoffMs.store(nextBackoff, std::memory_order_relaxed);
                             if (!is3dSessionActive && presentTexCadenceDue && mirrorElapsedMs >= 8.0) {
-                                s_deferredCooldownScans.store(1u, std::memory_order_relaxed);
+                                cadence.deferredCooldownScans.store(1u, std::memory_order_relaxed);
                             }
                         } else if (mirrorElapsedMs < 2.5) {
-                            const UINT64 curBackoff = s_slowScanExtraBackoffMs.load(std::memory_order_relaxed);
+                            const UINT64 curBackoff = cadence.slowScanExtraBackoffMs.load(std::memory_order_relaxed);
                             if (curBackoff > 0ull) {
-                                s_slowScanExtraBackoffMs.store(
+                                cadence.slowScanExtraBackoffMs.store(
                                     curBackoff >= 16ull ? (curBackoff - 16ull) : 0ull,
                                     std::memory_order_relaxed);
                             }
@@ -2709,17 +2812,32 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                             result = E_OUTOFMEMORY;
                         }
                     }
-                    // For non-slotMemory submissions, wait for any in-flight GPU->CPU readback
-                    // publication (same-queue or cross-queue) whose physical/VA ranges overlap
-                    // this batch's deferred UMA buffers BEFORE snapshotting title RAM on CPU.
-                    if (SUCCEEDED(result) && !slotMemory && writebackTimeline.HasPendingReadbacks()) {
-                        thread_local std::vector<DeferredUmaSyncRange> tlDeferredUmaRanges;
-                        if (CollectDeferredUmaSyncRangesForLists(
-                                queueDesktopDevice, submittedUmaLists, tlDeferredUmaRanges) &&
-                            !tlDeferredUmaRanges.empty()) {
+                    // P0-R1 + P0-R2: Build ONE unified SubmissionUmaPlan per ExecuteCommandLists
+                    // batch (single bucket lock per list collecting BOTH deferred UMA buffer refs
+                    // and deferred GPU buffer writes, coalesced & pinned once).
+                    if (SUCCEEDED(result)) {
+                        thread_local SubmissionUmaPlan tlUmaPlan;
+                        struct PlanClearGuard {
+                            SubmissionUmaPlan& plan;
+                            ~PlanClearGuard() noexcept { plan.Clear(); }
+                        } planClearGuard{tlUmaPlan};
+                        const bool needReadbackRanges = !slotMemory && writebackTimeline.HasPendingReadbacks();
+                        const UINT64 planBuildStart = phaseProfileEnabled ? queryNowTicks() : 0ull;
+                        BuildSubmissionUmaPlan(
+                            queueDesktopDevice, submittedUmaLists, needReadbackRanges, tlUmaPlan);
+                        const UINT64 planBuildEnd = phaseProfileEnabled ? queryNowTicks() : 0ull;
+                        if (phaseProfileEnabled && planBuildEnd >= planBuildStart) {
+                            umaSyncTicks += (planBuildEnd - planBuildStart);
+                        }
+                        bool waitedForReadbacks = false;
+                        // For non-slotMemory submissions, wait for any in-flight GPU->CPU readback
+                        // publication (same-queue or cross-queue) whose physical/VA ranges overlap
+                        // this batch's coalesced deferred UMA buffers BEFORE snapshotting title RAM.
+                        if (needReadbackRanges && !tlUmaPlan.readbackWaitRanges.empty()) {
                             const UINT64 waitStart = phaseProfileEnabled ? queryNowTicks() : 0ull;
                             const HRESULT waitHr = writebackTimeline.WaitForOverlappingReadbacks(
-                                queueDesktopDevice, tlDeferredUmaRanges);
+                                queueDesktopDevice, tlUmaPlan.readbackWaitRanges);
+                            waitedForReadbacks = true;
                             if (phaseProfileEnabled && waitStart != 0ull) {
                                 const UINT64 waitEnd = queryNowTicks();
                                 if (waitEnd > waitStart) {
@@ -2731,96 +2849,21 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                 result = waitHr;
                             }
                         }
-                    }
-                    if (SUCCEEDED(result)) {
-                        const UINT64 umaSyncStart = phaseProfileEnabled ? queryNowTicks() : 0ull;
-                        SyncDeferredUmaBuffersForLists(queueDesktopDevice, submittedUmaLists);
-                        // Publish deferred buffer GPU writes (root UAVs, direct/dynamic table UAVs,
-                        // shadow post-syncs, alias copies) AFTER this batch's UMA prologue finishes
-                        // snapshotting CPU pre-dispatch writes, and BEFORE the next batch's prologue.
-                        PublishDeferredGpuWritesForLists(queueDesktopDevice, submittedUmaLists);
-                        {
-                            struct PublishedBufRange {
-                                ID3D12Resource* res = nullptr;
-                                UINT64 begin = 0ull;
-                                UINT64 end = 0ull;
-                            };
-                            std::array<PublishedBufRange, 64u> seenRanges{};
-                            size_t seenCount = 0u;
-                            auto& tracker = pc_compat::GpuWrittenResourceTracker::Instance();
-                            const auto publishLeaseBufRange = [&](ID3D12Resource* res, UINT64 begin, UINT64 end) noexcept {
-                                if (!res || end <= begin) {
-                                    return;
-                                }
-                                for (size_t k = 0u; k < seenCount; ++k) {
-                                    if (seenRanges[k].res == res &&
-                                        seenRanges[k].begin <= begin &&
-                                        seenRanges[k].end >= end) {
-                                        return;
-                                    }
-                                }
-                                tracker.MarkWritten(res, begin, end);
-                                NoteSubmittedGpuWriteOnUmaBuffer(res, begin, end);
-                                if (seenCount < seenRanges.size()) {
-                                    seenRanges[seenCount++] = PublishedBufRange{res, begin, end};
-                                }
-                            };
-                            for (const auto* list : guardedLists) {
-                                if (!list) continue;
-                                for (const auto& lease : list->dynamicTableLeases) {
-                                    if (!lease || !lease->HasPublishedUavBindings()) continue;
-                                    for (const auto& binding : lease->PublishedUavBindings()) {
-                                        if (binding.resource) {
-                                            if (binding.desc.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
-                                                UINT64 elemBytes = 0ull;
-                                                if ((binding.desc.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0) {
-                                                    elemBytes = 4ull;
-                                                } else if (binding.desc.Buffer.StructureByteStride > 0u) {
-                                                    elemBytes = static_cast<UINT64>(binding.desc.Buffer.StructureByteStride);
-                                                } else {
-                                                    elemBytes = pc_compat::GpuWrittenResourceTracker::EstimateFormatElementBytes(
-                                                        binding.desc.Format);
-                                                }
-                                                if (elemBytes != 0ull && binding.desc.Buffer.NumElements != 0u &&
-                                                    binding.desc.Buffer.FirstElement <= UINT64_MAX / elemBytes) {
-                                                    const UINT64 begin = binding.desc.Buffer.FirstElement * elemBytes;
-                                                    const UINT64 numElems = static_cast<UINT64>(binding.desc.Buffer.NumElements);
-                                                    const UINT64 rawSpan = (numElems > UINT64_MAX / elemBytes)
-                                                        ? UINT64_MAX : (numElems * elemBytes);
-                                                    constexpr UINT64 kMaxBoundedBufferUavSpanBytes = 64ull * 1024ull * 1024ull;
-                                                    UINT64 span = rawSpan;
-                                                    if (rawSpan >= kMaxBoundedBufferUavSpanBytes) {
-                                                        const D3D12_RESOURCE_DESC rDesc = binding.resource->GetDesc();
-                                                        if (rDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
-                                                            begin < rDesc.Width) {
-                                                            span = (std::min)(rawSpan, rDesc.Width - begin);
-                                                        } else {
-                                                            span = 0ull;
-                                                        }
-                                                    }
-                                                    if (span > 0ull && span < kMaxBoundedBufferUavSpanBytes) {
-                                                        const UINT64 end = (span > UINT64_MAX - begin)
-                                                            ? UINT64_MAX : (begin + span);
-                                                        publishLeaseBufRange(binding.resource, begin, end);
-                                                    }
-                                                }
-                                            } else if (binding.desc.ViewDimension == D3D12_UAV_DIMENSION_UNKNOWN &&
-                                                       binding.resource->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-                                                publishLeaseBufRange(binding.resource, 0ull, UINT64_MAX);
-                                            }
-                                        }
-                                        if (binding.counter) {
-                                            publishLeaseBufRange(binding.counter, 0ull, UINT64_MAX);
-                                        }
-                                    }
+                        if (SUCCEEDED(result)) {
+                            const UINT64 umaSyncStart = phaseProfileEnabled ? queryNowTicks() : 0ull;
+                            ExecuteSubmissionUmaPlan(queueDesktopDevice, tlUmaPlan, waitedForReadbacks);
+                            // Publish the unified, already-merged GPU write journal (root UAVs,
+                            // direct/dynamic table UAVs, shadow post-syncs, alias copies) AFTER
+                            // this batch's UMA prologue finishes snapshotting CPU writes.
+                            PublishSubmissionGpuWrites(tlUmaPlan);
+                            if (phaseProfileEnabled) {
+                                const UINT64 umaSyncEnd = queryNowTicks();
+                                if (umaSyncEnd >= umaSyncStart) {
+                                    umaSyncTicks += (umaSyncEnd - umaSyncStart);
                                 }
                             }
+                            NoteUnconditionalWorkHeartbeat();
                         }
-                        if (phaseProfileEnabled) {
-                            const UINT64 umaSyncEnd = queryNowTicks();
-                            umaSyncTicks = (umaSyncEnd >= umaSyncStart) ? (umaSyncEnd - umaSyncStart) : 0ull;
-                        }
-                        NoteUnconditionalWorkHeartbeat();
                     }
                 };
                 if (!slotMemory) syncDeferredUma();
@@ -3166,21 +3209,12 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     } finishUmaOnExit{umaBufferUpload, readbackOrder.nativeExecuted};
                     const auto finishUmaHandoff = [&](UINT64 fenceValue) noexcept {
                         if (!umaSubmissionLock.owns_lock()) return;
-                        auto staging = std::move(umaBufferUpload.stagingCapture);
-                        // The log uses this native address as an identity only.
-                        auto* const stagedList = umaBufferUpload.list.Get();
-                        ID3D12Fence* stagedFence = nullptr;
                         if (readbackOrder.nativeExecuted && fenceValue != 0ull && umaBufferUpload.list) {
-                            stagedFence = ensureCurrentQueueFence();
                             NoteUmaBufferPrologueSubmitted(queueDesktopDevice, self->desktop.Get(),
-                                stagedFence, fenceValue);
+                                ensureCurrentQueueFence(), fenceValue);
                         }
                         FinishUmaBufferPrologueUpload(umaBufferUpload, readbackOrder.nativeExecuted);
                         umaSubmissionLock.unlock();
-                        if (staging && stagedFence) {
-                            pc_compat::terrain_pack_source_capture::PublishStaging(*staging, stagedList,
-                                self->desktop.Get(), stagedFence, fenceValue, frameToken);
-                        }
                     };
                     std::array<ID3D12CommandList*, 4> prologues{};
                     UINT prologueCount = 0;
@@ -3225,11 +3259,8 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     }
                     if (SUCCEEDED(result)) {
                         const UINT64 umaRecStart = phaseProfileEnabled ? queryNowTicks() : 0ull;
-                        const UINT stagingScene = self->activePassShared &&
-                            pc_compat::terrain_pack_source_capture::StagingSettings().Active()
-                            ? self->activePassShared->NextCaptureFrame().scene : 0u;
                         const HRESULT umaHr = PrepareUmaBufferPrologueUpload(
-                            queueDesktopDevice, queueType, umaBufferUpload, stagingScene);
+                            queueDesktopDevice, queueType, umaBufferUpload);
                         if (phaseProfileEnabled) {
                             const UINT64 umaRecEnd = queryNowTicks();
                             umaRecordTicks = (umaRecEnd >= umaRecStart) ? (umaRecEnd - umaRecStart) : 0ull;
@@ -3558,74 +3589,6 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                     (void)self->submission.AttachDeferredCompletion(completionFence, std::move(diag));
                                 }
                             }
-                            const auto meshProbes = list->indirectClampScratch->MeshCaptureProbes(generation);
-                            if (!meshProbes.empty()) {
-                                namespace terrain = pc_compat::translated_gfx::terrain_mesh_gpu_capture;
-                                using Clamp = pc_compat::ScarlettIndirectClampPass;
-                                const auto nativeList = sync_diag::Ptr(list->desktop.Get());
-                                HRESULT attachHr = E_INVALIDARG;
-                                if (completionFence) {
-                                    try {
-                                        // Keep all selected draws from this recording in one
-                                        // callback. Legacy budget diagnostics keep their own path.
-                                        auto probes = std::make_shared<std::vector<ComPtr<ID3D12Resource>>>(
-                                            meshProbes.begin(), meshProbes.end());
-                                        pc_compat::DeferredCompletionOptions diag{};
-                                        diag.onGpuComplete = pc_compat::CompletionCallback::Create(
-                                            [probes, nativeList, generation, frameToken, completionFence]
-                                            (HRESULT status) noexcept {
-                                                for (const auto& probe : *probes) {
-                                                    terrain::ReadbackIdentity identity{};
-                                                    if (!terrain::GetProbeIdentity(*probe.Get(), identity)) continue;
-                                                    if (FAILED(status)) {
-                                                        terrain::NoteRetirement(identity, nativeList, generation,
-                                                            frameToken, completionFence, "gpu-failed", status);
-                                                        continue;
-                                                    }
-                                                    const SIZE_T bytes = Clamp::kMeshStatisticsBytes +
-                                                        (identity.payloadCopied ? static_cast<SIZE_T>(terrain::kBufferBytes) : 0u);
-                                                    const D3D12_RANGE read{0u, bytes};
-                                                    void* mapped = nullptr;
-                                                    const HRESULT mapHr = probe->Map(0u, &read, &mapped);
-                                                    if (FAILED(mapHr) || !mapped) {
-                                                        terrain::NoteRetirement(identity, nativeList, generation,
-                                                            frameToken, completionFence, "map-failed",
-                                                            FAILED(mapHr) ? mapHr : E_POINTER);
-                                                        continue;
-                                                    }
-                                                    const auto* data = static_cast<const std::byte*>(mapped);
-                                                    std::array<UINT32, Clamp::kMeshProbeBytes / sizeof(UINT32)> words{};
-                                                    D3D12_QUERY_DATA_PIPELINE_STATISTICS1 stats{};
-                                                    std::memcpy(words.data(), data, Clamp::kMeshProbeBytes);
-                                                    std::memcpy(&stats, data + Clamp::kMeshStatisticsOffset, sizeof(stats));
-                                                    terrain::PublishReadback(identity, identity.payloadCopied
-                                                            ? data + Clamp::kMeshStatisticsBytes : nullptr,
-                                                        nativeList, generation, frameToken, completionFence, words, stats);
-                                                    const D3D12_RANGE written{};
-                                                    probe->Unmap(0u, &written);
-                                                }
-                                                return status;
-                                            });
-                                        attachHr = self->submission.AttachDeferredCompletion(completionFence, std::move(diag));
-                                    } catch (const std::bad_alloc&) {
-                                        attachHr = E_OUTOFMEMORY;
-                                    }
-                                }
-                                for (const auto& probe : meshProbes) {
-                                    terrain::ReadbackIdentity identity{};
-                                    if (!terrain::GetProbeIdentity(*probe.Get(), identity)) continue;
-                                    terrain::NoteRetirement(identity, nativeList, generation, frameToken, completionFence,
-                                        !completionFence ? "no-fence" : FAILED(attachHr) ? "attach-failed" : "attached", attachHr);
-                                }
-                            }
-                        }
-                        if (pc_compat::terrain_pack_capture::Directory() &&
-                            list->submittedRecordingGeneration != list->recordingGeneration) {
-                            const auto submitFrame = self->activePassShared
-                                ? self->activePassShared->NextCaptureFrame() : pc_compat::ScarlettCaptureFrame{};
-                            pc_compat::terrain_pack_capture::Attach(self->submission, *list->desktop.Get(),
-                                list->recordingGeneration, self->desktop.Get(), currentQueueFence,
-                                completionFence, frameToken, submitFrame.present);
                         }
                         UINT64 retirementValue = completionFence;
                         if (retirementValue) {
@@ -4599,5 +4562,24 @@ void ActivePassSharedState::InvalidateUmaTextureRange(UINT64 startVa, UINT64 end
             cpuRange.first, cpuRange.second));
     }
 }
+
+namespace queue_state_detail {
+
+using MirrorSyncClockMsFn = UINT64 (*)() noexcept;
+
+MirrorSyncClockMsFn SetMirrorSyncClockMsProvider(MirrorSyncClockMsFn fn) noexcept
+{
+    AcquireSRWLockExclusive(&g_mirrorSyncCadence.providerLock);
+    const auto prev = g_mirrorSyncCadence.clockMsProvider.exchange(fn, std::memory_order_acq_rel);
+    ReleaseSRWLockExclusive(&g_mirrorSyncCadence.providerLock);
+    return prev;
+}
+
+void ResetMirrorSyncCadenceState() noexcept
+{
+    g_mirrorSyncCadence.Reset();
+}
+
+} // namespace queue_state_detail
 
 } // namespace pc_compat::d3d12_internal

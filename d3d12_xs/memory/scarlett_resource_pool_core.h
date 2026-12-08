@@ -170,10 +170,7 @@ private:
 enum class PoolBudgetKind : uint8_t {
     None = 0u,
     Staging = 1u,
-    PooledGpuUpload = 2u,
-    Internal = 3u,
-    UmaL0 = 4u,
-    StaticGeoGpuUpload = 5u,
+    Internal = 2u,
 };
 
 struct PoolBudgetPolicy {
@@ -220,23 +217,11 @@ inline void RecordBudgetAlloc(
             budget->RecordStagingSubAlloc(stgSub, bytes);
         }
         break;
-    case PoolBudgetKind::PooledGpuUpload:
-        budget->RecordPooledGpuUploadAlloc(bytes);
-        break;
     case PoolBudgetKind::Internal:
         budget->RecordInternalL1Alloc(bytes);
         if (intSub != ScarlettVramBudget::InternalL1Sub::Other) {
             budget->RecordInternalL1SubAlloc(intSub, bytes);
         }
-        break;
-    case PoolBudgetKind::UmaL0:
-        budget->RecordUmaAlloc(bytes, /*isL1=*/false);
-        if (stgSub != ScarlettVramBudget::StagingSub::Other) {
-            budget->RecordStagingSubAlloc(stgSub, bytes);
-        }
-        break;
-    case PoolBudgetKind::StaticGeoGpuUpload:
-        budget->RecordStaticGeoGpuUploadAlloc(bytes);
         break;
     default:
         return;
@@ -266,23 +251,11 @@ inline void RecordBudgetFree(
                 budget->RecordStagingSubFree(stgSub, bytes);
             }
             break;
-        case PoolBudgetKind::PooledGpuUpload:
-            budget->RecordPooledGpuUploadFree(bytes);
-            break;
         case PoolBudgetKind::Internal:
             budget->RecordInternalL1Free(bytes);
             if (intSub != ScarlettVramBudget::InternalL1Sub::Other) {
                 budget->RecordInternalL1SubFree(intSub, bytes);
             }
-            break;
-        case PoolBudgetKind::UmaL0:
-            budget->RecordUmaFree(bytes, /*isL1=*/false);
-            if (stgSub != ScarlettVramBudget::StagingSub::Other) {
-                budget->RecordStagingSubFree(stgSub, bytes);
-            }
-            break;
-        case PoolBudgetKind::StaticGeoGpuUpload:
-            budget->RecordStaticGeoGpuUploadFree(bytes);
             break;
         default:
             break;
@@ -297,13 +270,14 @@ inline void RecordBudgetFree(
 // refcount drops to 0 (including after GPU keepAlive or mirror references end).
 inline void AttachVramBudgetTag(
     ID3D12Object* obj, UINT64 bytes, PoolBudgetKind kind,
-    ScarlettVramBudget::StagingSub stgSub = ScarlettVramBudget::StagingSub::Other) noexcept
+    ScarlettVramBudget::StagingSub stgSub = ScarlettVramBudget::StagingSub::Other,
+    ScarlettVramBudget::InternalL1Sub intSubOverride = ScarlettVramBudget::InternalL1Sub::Other) noexcept
 {
     if (!obj || bytes == 0ull || kind == PoolBudgetKind::None || IsProcessShuttingDown()) {
         return;
     }
-    ScarlettVramBudget::InternalL1Sub intSub = ScarlettVramBudget::InternalL1Sub::Other;
-    if (kind == PoolBudgetKind::Internal) {
+    ScarlettVramBudget::InternalL1Sub intSub = intSubOverride;
+    if (kind == PoolBudgetKind::Internal && intSub == ScarlettVramBudget::InternalL1Sub::Other) {
         Microsoft::WRL::ComPtr<ID3D12Heap> heapCheck;
         if (SUCCEEDED(obj->QueryInterface(IID_PPV_ARGS(heapCheck.GetAddressOf()))) && heapCheck) {
             intSub = ScarlettVramBudget::InternalL1Sub::ShadowHeap;
@@ -514,24 +488,22 @@ public:
                     entry.mapped = mappedPtr;
                     entry.capacityBytes = allocBytes;
                     entry.lastUsedSeq = ++useSeq_;
-                    entry.budgetKind = config_.policy.budgetKind;
-                    entry.stagingSub = config_.policy.stagingSub;
-                    const auto intSub = (entry.budgetKind == PoolBudgetKind::Internal)
+                    const auto intSub = (config_.policy.budgetKind == PoolBudgetKind::Internal)
                         ? ScarlettVramBudget::InternalL1Sub::DetileUav
                         : ScarlettVramBudget::InternalL1Sub::Other;
-                    RecordBudgetAlloc(
-                        entry.budgetKind, entry.capacityBytes,
-                        entry.budgetWeak, entry.accountedInBudget,
-                        intSub, entry.stagingSub);
                     try {
                         entries_.push_back(std::move(entry));
                         totalBytes_ += allocBytes;
                         out.pooled = true;
+                        // Attach COM lifetime budget tag directly to the native D3D12 resource so
+                        // bytes remain charged until the final GPU/caller reference retires.
+                        AttachVramBudgetTag(
+                            entries_.back().resource.Get(),
+                            allocBytes,
+                            config_.policy.budgetKind,
+                            config_.policy.stagingSub,
+                            intSub);
                     } catch (...) {
-                        RecordBudgetFree(
-                            entry.budgetKind, entry.capacityBytes,
-                            entry.budgetWeak, entry.accountedInBudget,
-                            intSub, entry.stagingSub);
                     }
                 }
             }
@@ -610,10 +582,6 @@ private:
         std::byte* mapped = nullptr;
         UINT64 capacityBytes = 0ull;
         UINT64 lastUsedSeq = 0ull;
-        PoolBudgetKind budgetKind = PoolBudgetKind::None;
-        ScarlettVramBudget::StagingSub stagingSub = ScarlettVramBudget::StagingSub::Other;
-        std::weak_ptr<ScarlettVramBudget> budgetWeak;
-        bool accountedInBudget = false;
     };
 
     [[nodiscard]] size_t FindOldestIdleLocked() const noexcept
@@ -663,11 +631,6 @@ private:
         for (auto& e : entries) {
             if (!shuttingDown) {
                 SafeUnmapIfSoleOwner(e.resource.Get(), e.mapped);
-                const auto intSub = (e.budgetKind == PoolBudgetKind::Internal)
-                    ? ScarlettVramBudget::InternalL1Sub::DetileUav
-                    : ScarlettVramBudget::InternalL1Sub::Other;
-                RecordBudgetFree(e.budgetKind, e.capacityBytes, e.budgetWeak, e.accountedInBudget,
-                                 intSub, e.stagingSub);
                 e.resource.Reset();
                 e.lease.Reset();
             } else {

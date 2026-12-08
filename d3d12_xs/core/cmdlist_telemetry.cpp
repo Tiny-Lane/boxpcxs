@@ -1145,14 +1145,18 @@ private:
                         "lazy=%llu null=%llu bindlessPages=%llu bindlessSlots=%llu ww=%llu "
                         "resOom=%llu resInv=%llu resDir=%llu resDyn=%llu poolDrain=%llu "
                         "bSweep(ovf=%llu frm=%llu z=%llu inc=%llu) "
-                        "srvReuse(cand=%llu hit=%llu pCand=%llu pHit=%llu)\n",
+                        "srvReuse(cand=%llu hit=%llu pCand=%llu pHit=%llu) "
+                        "journal(mutGenReuse=%llu shardInvReuse=%llu fastNotBuf=%llu untouchedSkip=%llu bgTex=%llu)\n",
                         ull(ms.tableSyncs), ull(ms.cbvMirrored), ull(ms.srvMirrored), ull(ms.uavMirrored),
                         ull(ms.lazyMirrored), ull(ms.nullSlots), ull(ms.bindlessPages), ull(ms.bindlessSlots),
                         ull(ms.writeWatchActive), ull(ms.resolveOom), ull(ms.resolveInv),
                         ull(ms.resolveDirectInPlace), ull(ms.resolveDynLease), ull(ms.poolPressureDrains),
                         ull(ms.bindlessSweepOverflow), ull(ms.bindlessSweepFrame), ull(ms.bindlessSweepZero),
                         ull(ms.bindlessIncDrains), ull(ms.srvTableReuseCandidates), ull(ms.srvTableReuseHits),
-                        ull(ms.pendingSrvTableCandidates), ull(ms.pendingSrvTableReuseHits)));
+                        ull(ms.pendingSrvTableCandidates), ull(ms.pendingSrvTableReuseHits),
+                        ull(ms.tableMutGenReuseHits), ull(ms.shardInvReuseHits),
+                        ull(ms.fastNotBufferSkips), ull(ms.touchedHeapSyncSkips),
+                        ull(ms.bgTexUpgradeDrains)));
                     if (IsPhaseProfileEnabledFast()) {
                         appendFmt(std::snprintf(line, sizeof(line),
                             "[pc_compat][ud_resolve_prof] setup=%.2fms sync=%.2fms(dir=%.2fms[pend=%.2fms defTex=%.2fms] cbv=%.2fms mat=%.2fms) copy=%.2fms popOther=%.2fms "

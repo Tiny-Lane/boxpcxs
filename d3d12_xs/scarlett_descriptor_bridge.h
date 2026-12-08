@@ -48,6 +48,7 @@
 namespace pc_compat {
 
 class ScarlettResourceAddressRegistry;
+struct DescriptorBridgeTestAccess;
 namespace d3d12_internal { struct ScarlettDescriptorHeap; }
 
 inline constexpr GUID kScarlettClearRestoreCommonGuid{
@@ -657,22 +658,12 @@ public:
                                              ULONG_PTR* inOutCount, LPDWORD outGranularity, BOOL reset);
     using HasWriteWatchFn = BOOL (WINAPI*)(LPCVOID addr, SIZE_T size);
 
-    static uint64_t HashCbvTitleBytesForTesting(
-        UINT64 titleAddr, UINT titleSize, bool* outUsedAlias = nullptr) noexcept {
-        return HashCbvTitleBytes(titleAddr, titleSize, outUsedAlias);
-    }
-    static uint64_t HashCbvCpuBytesDirectForTesting(
-        UINT64 titleAddr, UINT64 cpuAddr, UINT titleSize) noexcept {
-        return HashCbvCpuBytesDirect(titleAddr, cpuAddr, titleSize);
-    }
-    static D3D12_SHADER_RESOURCE_VIEW_DESC MakeNullDeferredTexSrvDescForTesting(
-        const DeferredUmaTexMirrorDesc& d) noexcept {
-        return MakeNullDeferredTexSrvDesc(d);
-    }
-    ID3D12Resource* ResolveNeutralDeferredTexResourceForTesting(
-        D3D12_SRV_DIMENSION dim, DXGI_FORMAT srvFmt = DXGI_FORMAT_R8G8B8A8_UNORM) const noexcept {
-        return ResolveNeutralDeferredTexResource(dim, srvFmt);
-    }
+    static uint64_t HashCbvTitleBytes(
+        UINT64 titleAddr, UINT titleSize, bool* outUsedAlias = nullptr) noexcept;
+    static uint64_t HashCbvCpuBytesDirect(
+        UINT64 titleAddr, UINT64 cpuAddr, UINT titleSize) noexcept;
+    static D3D12_SHADER_RESOURCE_VIEW_DESC MakeNullDeferredTexSrvDesc(
+        const DeferredUmaTexMirrorDesc& d) noexcept;
 
     struct CpuMirrorStats {
         UINT64 tableSyncs = 0;
@@ -692,6 +683,11 @@ public:
         UINT64 srvTableReuseHits = 0;
         UINT64 pendingSrvTableCandidates = 0;
         UINT64 pendingSrvTableReuseHits = 0;
+        UINT64 tableMutGenReuseHits = 0;
+        UINT64 shardInvReuseHits = 0;
+        UINT64 fastNotBufferSkips = 0;
+        UINT64 touchedHeapSyncSkips = 0;
+        UINT64 bgTexUpgradeDrains = 0;
         UINT64 bindlessSweepOverflow = 0;
         UINT64 bindlessSweepFrame = 0;
         UINT64 bindlessSweepZero = 0;
@@ -739,6 +735,30 @@ public:
 
     class DynamicTableLease;
 
+    struct TableMutationStamp {
+        uint64_t lo = 0ull;
+        uint64_t hi = 0ull;
+        bool operator==(const TableMutationStamp&) const noexcept = default;
+    };
+
+    struct RangeRoProof {
+        uint64_t disarmEpoch = 0ull;
+        uint64_t xmemGen = 0ull;
+        uint64_t block0Epoch = 0ull;
+        uint64_t block1Epoch = 0ull;
+        uint64_t block0Page = 0ull;
+        uint64_t block0PeerOrPrivBase = 0ull; // kind==1: peerPage; kind==2: privateAllocBase
+        uint64_t block1Page = 0ull;
+        uint64_t block1PeerOrPrivBase = 0ull; // kind==1: peerPage; kind==2: privateAllocBase
+        uint32_t block0PfnSlot = 0u;
+        uint32_t block1PfnSlot = 0u;
+        uint32_t block0Idx = 0u;
+        uint32_t block1Idx = 0u;
+        uint8_t block0Kind = 0u;
+        uint8_t block1Kind = 0u;
+        uint8_t valid = 0u; // 0 = unproven, 1 = RO-guarded mirror range, 2 = non-mirrored heap
+    };
+
     struct DynamicTablePool {
         // Zero-pin weak sharing index for currently live DynamicTableLeases.
         // Never holds strong references and never competes for pool capacity;
@@ -771,8 +791,12 @@ public:
             uint64_t recordEvictEpoch = 0ull;
             uint64_t texEvictEpoch = 0ull;
             uint64_t topologyEpoch = 0ull;
+            TableMutationStamp tableMutGen{};
+            RangeRoProof roProof{};
             UINT count = 0u;
             UINT maxUavShadowRelSlot = 0u;
+            UINT pendingRawCount = 0u;
+            uint8_t rawUavDwordMask = 0u;
             bool hasNonTokenSlot = false;
             bool hasViewRecord = false;
             bool hasPendingRaw = false;
@@ -780,6 +804,8 @@ public:
             bool hasDeferredUmaTex = false;
             bool hasUnresolvedSlot = false;
             bool hasHalfView = false;
+            bool hasTitleBackedCbv = false;
+            bool fastReuseEligible = false;
         };
 
         struct ActiveRootViewWay {
@@ -803,12 +829,12 @@ public:
             std::array<ActiveShareLockShard, kActiveShareLockShards> srcLocks{};
             std::array<ActiveShareLockShard, kActiveShareLockShards> contentLocks{};
             std::array<ActiveShareLockShard, kActiveShareLockShards> rootLocks{};
-            std::array<std::array<ActiveTableWay, kActiveWays>, kActiveSrcSets> srcSets{};
-            std::array<uint8_t, kActiveSrcSets> srcNextWay{};
-            std::array<std::array<ActiveTableWay, kActiveWays>, kActiveContentSets> contentSets{};
-            std::array<uint8_t, kActiveContentSets> contentNextWay{};
-            std::array<std::array<ActiveRootViewWay, kActiveWays>, kActiveRootViewSets> rootSets{};
-            std::array<uint8_t, kActiveRootViewSets> rootNextWay{};
+            std::unique_ptr<std::array<ActiveTableWay, kActiveWays>[]> srcSets;
+            std::unique_ptr<uint8_t[]> srcNextWay;
+            std::unique_ptr<std::array<ActiveTableWay, kActiveWays>[]> contentSets;
+            std::unique_ptr<uint8_t[]> contentNextWay;
+            std::unique_ptr<std::array<ActiveRootViewWay, kActiveWays>[]> rootSets;
+            std::unique_ptr<uint8_t[]> rootNextWay;
         };
 
         DynamicTablePool() = default;
@@ -828,11 +854,23 @@ public:
             if (auto* existing = activeSharePtr_.load(std::memory_order_acquire)) {
                 return existing;
             }
-            auto* created = new (std::nothrow) ActiveShareTables{};
+            std::unique_ptr<ActiveShareTables> created(new (std::nothrow) ActiveShareTables());
             if (!created) return nullptr;
-            activeShare_.reset(created);
-            activeSharePtr_.store(created, std::memory_order_release);
-            return created;
+            created->srcSets.reset(new (std::nothrow) std::array<ActiveTableWay, kActiveWays>[kActiveSrcSets]());
+            created->srcNextWay.reset(new (std::nothrow) uint8_t[kActiveSrcSets]());
+            created->contentSets.reset(new (std::nothrow) std::array<ActiveTableWay, kActiveWays>[kActiveContentSets]());
+            created->contentNextWay.reset(new (std::nothrow) uint8_t[kActiveContentSets]());
+            created->rootSets.reset(new (std::nothrow) std::array<ActiveRootViewWay, kActiveWays>[kActiveRootViewSets]());
+            created->rootNextWay.reset(new (std::nothrow) uint8_t[kActiveRootViewSets]());
+            if (!created->srcSets || !created->srcNextWay ||
+                !created->contentSets || !created->contentNextWay ||
+                !created->rootSets || !created->rootNextWay) {
+                return nullptr;
+            }
+            ActiveShareTables* const raw = created.get();
+            activeShare_ = std::move(created);
+            activeSharePtr_.store(raw, std::memory_order_release);
+            return raw;
         }
 
         mutable std::mutex mutex;
@@ -1083,20 +1121,6 @@ public:
             ID3D12Resource* counter = nullptr;
             D3D12_UNORDERED_ACCESS_VIEW_DESC desc{};
         };
-        struct PublishedRawSrvBinding {
-            UINT slot = 0u;
-            ID3D12Resource* resource = nullptr;
-            D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
-            ID3D12Resource* shadowCopySource = nullptr;
-            UINT64 shadowCopySourceOffset = 0ull;
-            UINT64 shadowCopyBytes = 0ull;
-        };
-        struct PublishedTypedSrvBinding {
-            ID3D12Resource* resource = nullptr;
-            D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
-            UINT64 projectionTitleVa = 0ull;
-            UINT64 projectionToken = 0ull;
-        };
         struct UnresolvedUavPublication {
             UINT slot = UINT_MAX;
             const char* origin = nullptr;
@@ -1110,23 +1134,11 @@ public:
         UINT Count() const noexcept { return count_; }
         ID3D12DescriptorHeap* VisibleHeap() const noexcept { return visible_.Get(); }
         bool HasUnresolvedSlot() const noexcept { return hasUnresolvedSlot_; }
+        bool HasDeferredUmaTex() const noexcept { return hasDeferredUmaTex_; }
+        bool HasDeferredPlaceholder() const noexcept { return hasDeferredPlaceholder_; }
+        bool HasLazySlot() const noexcept { return hasLazySlot_; }
         bool HasPublishedUavBindings() const noexcept { return hasPublishedUavBindings_; }
         std::span<const PublishedUavBinding> PublishedUavBindings() const noexcept { return publishedUavBindings_; }
-        const PublishedRawSrvBinding* FindPublishedRawSrv(UINT relativeSlot) const noexcept
-        {
-            for (const auto& binding : publishedRawSrvs_) {
-                if (binding.slot == relativeSlot) return &binding;
-            }
-            return nullptr;
-        }
-        const PublishedTypedSrvBinding* PublishedTypedSrvZero() const noexcept
-        {
-            return publishedTypedSrvZero_.get();
-        }
-        bool RawUavTailUsesDirectBacking(UINT relativeSlot) const noexcept
-        {
-            return relativeSlot < 64u && (directRawUavTailSlots_ & (UINT64{1} << relativeSlot)) != 0ull;
-        }
         const UnresolvedUavPublication& FirstUnresolvedUavPublication() const noexcept {
             return firstUnresolvedUavPublication_;
         }
@@ -1252,9 +1264,6 @@ public:
         std::vector<ComPtr<ID3D12Resource>> resources_;
         std::vector<UavShadowEntry> uavShadows_;
         std::vector<PublishedUavBinding> publishedUavBindings_;
-        std::vector<PublishedRawSrvBinding> publishedRawSrvs_;
-        std::unique_ptr<PublishedTypedSrvBinding> publishedTypedSrvZero_;
-        UINT64 directRawUavTailSlots_ = 0ull;
         std::vector<DynamicTablePool::ActiveSlotKey> activeSlotKeys_;
         struct PendingRawPublication {
             ID3D12Resource* resource = nullptr; // Retained by this lease.
@@ -1270,12 +1279,16 @@ public:
         std::atomic<int32_t> activeSrcSlot_{-1};
         std::atomic<int32_t> activeContentSlot_{-1};
         std::atomic<int32_t> activeRootSlot_{-1};
+        mutable std::atomic<uint64_t> verifiedRecordEvictEpoch_{0ull};
         UINT base_ = 0;
         UINT count_ = 0;
         UINT maxUavShadowRelSlot_ = 0u;
         UnresolvedUavPublication firstUnresolvedUavPublication_{};
         bool hasNonZeroStride_ = false;
         bool hasUnresolvedSlot_ = false;
+        bool hasDeferredUmaTex_ = false;
+        bool hasDeferredPlaceholder_ = false;
+        bool hasLazySlot_ = false;
         bool hasPublishedUavBindings_ = false;
     };
 
@@ -1385,17 +1398,10 @@ public:
         void ClearLastSyncedTokenSig(UINT slot, bool invalidateMirrorRo = true) const noexcept {
             StoreLastSyncedTokenSig(slot, 0ull, false, invalidateMirrorRo);
         }
-        void MarkDeferredTexPendingForTest(UINT slot) const noexcept {
-            SetDeferredTexPending(slot);
-        }
-        void MarkSlotDirtyForTest(UINT slot) noexcept {
-            if (slot < LogicalCount() && !dirtySlots_.empty()) {
-                SetDirty(slot, true);
-            }
-        }
 
     private:
         friend class ScarlettDescriptorBridge;
+        friend struct pc_compat::DescriptorBridgeTestAccess;
 
         static constexpr uint8_t kSlotStateUninitialized = 0u;
         static constexpr uint8_t kSlotStateNative = 1u;
@@ -1593,12 +1599,76 @@ public:
                 (dirtySlots_[index >> 6u].load(std::memory_order_acquire) & (1ull << (index & 63u)));
         }
 
+        static constexpr UINT kTableMutBlockShift = 6u; // 64 slots per block
+        static constexpr UINT kTableMutBlockSize = 1u << kTableMutBlockShift;
+
+        void BumpTableMutationGen(UINT startSlot, UINT count = 1u) const noexcept
+        {
+            if (count == 0u || !tableBlockMutGen_ || tableBlockMutGenCount_ == 0u) return;
+            const UINT logical = LogicalCount();
+            if (startSlot >= logical) return;
+            const UINT n = (std::min)(count, logical - startSlot);
+            const UINT firstBlk = startSlot >> kTableMutBlockShift;
+            const UINT lastBlk = (std::min)((startSlot + n - 1u) >> kTableMutBlockShift, tableBlockMutGenCount_ - 1u);
+            for (UINT b = firstBlk; b <= lastBlk; ++b) {
+                tableBlockMutGen_[b].fetch_add(1ull, std::memory_order_release);
+            }
+        }
+
+        void BumpWholeHeapTableMutationGen() const noexcept
+        {
+            heapTableMutGen_.fetch_add(1ull, std::memory_order_release);
+        }
+
+        TableMutationStamp SnapshotTableMutationStamp(UINT startSlot, UINT count) const noexcept
+        {
+            const uint64_t heapGen = heapTableMutGen_.load(std::memory_order_acquire);
+            if (count == 0u || !tableBlockMutGen_ || tableBlockMutGenCount_ == 0u) {
+                return TableMutationStamp{heapGen, 0ull};
+            }
+            const UINT logical = LogicalCount();
+            if (startSlot >= logical) {
+                return TableMutationStamp{heapGen, 0ull};
+            }
+            const UINT n = (std::min)(count, logical - startSlot);
+            const UINT firstBlk = startSlot >> kTableMutBlockShift;
+            const UINT lastBlk = (std::min)((startSlot + n - 1u) >> kTableMutBlockShift, tableBlockMutGenCount_ - 1u);
+            const auto mix64 = [](uint64_t x) noexcept -> uint64_t {
+                x += 0x9E3779B97F4A7C15ull;
+                x = (x ^ (x >> 30u)) * 0xBF58476D1CE4E5B9ull;
+                x = (x ^ (x >> 27u)) * 0x94D049BB133111EBull;
+                return x ^ (x >> 31u);
+            };
+            const uint64_t g0 = tableBlockMutGen_[firstBlk].load(std::memory_order_acquire);
+            if (firstBlk == lastBlk) {
+                return TableMutationStamp{g0, heapGen};
+            }
+            if (lastBlk == firstBlk + 1u) {
+                const uint64_t g1 = tableBlockMutGen_[lastBlk].load(std::memory_order_acquire);
+                return TableMutationStamp{g0 ^ mix64(heapGen), g1 ^ mix64(heapGen + 1ull)};
+            }
+            uint64_t lo = mix64(heapGen ^ uint64_t{firstBlk});
+            uint64_t hi = mix64(heapGen ^ (uint64_t{lastBlk} << 32u));
+            for (UINT b = firstBlk; b <= lastBlk; ++b) {
+                const uint64_t g = tableBlockMutGen_[b].load(std::memory_order_acquire);
+                lo = mix64(lo ^ g);
+                hi = mix64(hi ^ (g + uint64_t{b} * 0x9E3779B97F4A7C15ull));
+            }
+            return TableMutationStamp{lo, hi};
+        }
+
         void SetDirty(UINT index, bool value) noexcept
         {
+            const UINT wordIdx = index >> 6u;
             const auto bit = 1ull << (index & 63u);
-            auto& word = dirtySlots_[index >> 6u];
+            auto& word = dirtySlots_[wordIdx];
             if (value) {
                 const uint64_t prev = word.fetch_or(bit, std::memory_order_acq_rel);
+                if (dirtySlotsL0Bits_ != nullptr && dirtySlotsL0WordCount_ > 0u) {
+                    descriptor_bridge_detail::PublishDirtyWord(
+                        dirtySlotsL0Bits_.get(), dirtySlotsL0WordCount_, wordIdx);
+                }
+                BumpTableMutationGen(index, 1u);
                 if ((prev & bit) == 0ull && index < DirectVisibleCount()) {
                     directVisibleDirtyCount_.fetch_add(1ull, std::memory_order_release);
                     if (shaderVisibleDirectDirtyCounter_ != nullptr) {
@@ -1615,6 +1685,10 @@ public:
                     if (shaderVisibleDirectDirtyCounter_ != nullptr) {
                         shaderVisibleDirectDirtyCounter_->fetch_sub(1ull, std::memory_order_release);
                     }
+                }
+                if ((prev & ~bit) == 0ull && dirtySlotsL0Bits_ != nullptr && dirtySlotsL0WordCount_ > 0u) {
+                    descriptor_bridge_detail::PruneDirtyWord(
+                        dirtySlotsL0Bits_.get(), dirtySlotsL0WordCount_, wordIdx, word);
                 }
             }
         }
@@ -1777,6 +1851,31 @@ public:
         {
             try {
                 std::unique_lock lock(vaRebindDirtyMutex_);
+                const UINT wordIdx = slot >> 6u;
+                const uint64_t bit = uint64_t{1} << (slot & 63u);
+                if (wordIdx < vaRebindDirtyBits_.size()) {
+                    if ((vaRebindDirtyBits_[wordIdx] & bit) != 0ull) {
+                        if (bumpDirectEpoch && visibleWorkEpochs_) {
+                            visibleWorkEpochs_->directVisiblePendingRawEpoch_.fetch_add(1ull, std::memory_order_release);
+                        }
+                        return true;
+                    }
+                    vaRebindDirtyBits_[wordIdx] |= bit;
+                } else if (slot < LogicalCount()) {
+                    const size_t needWords = (static_cast<size_t>(LogicalCount() - 1u) >> 6u) + 1u;
+                    if (vaRebindDirtyBits_.size() < needWords) {
+                        vaRebindDirtyBits_.resize(needWords, 0ull);
+                    }
+                    if (wordIdx < vaRebindDirtyBits_.size()) {
+                        if ((vaRebindDirtyBits_[wordIdx] & bit) != 0ull) {
+                            if (bumpDirectEpoch && visibleWorkEpochs_) {
+                                visibleWorkEpochs_->directVisiblePendingRawEpoch_.fetch_add(1ull, std::memory_order_release);
+                            }
+                            return true;
+                        }
+                        vaRebindDirtyBits_[wordIdx] |= bit;
+                    }
+                }
                 vaRebindDirtySlots_.push_back(slot);
                 vaRebindDirtyCount_.store(
                     static_cast<uint32_t>(vaRebindDirtySlots_.size()), std::memory_order_release);
@@ -1800,6 +1899,12 @@ public:
             }
             std::unique_lock lock(vaRebindDirtyMutex_);
             out.swap(vaRebindDirtySlots_);
+            for (const UINT slot : out) {
+                const UINT wordIdx = slot >> 6u;
+                if (wordIdx < vaRebindDirtyBits_.size()) {
+                    vaRebindDirtyBits_[wordIdx] &= ~(uint64_t{1} << (slot & 63u));
+                }
+            }
             vaRebindDirtyCount_.store(0u, std::memory_order_release);
             if (shaderVisibleVaRebindCounter_ != nullptr && !out.empty()) {
                 shaderVisibleVaRebindCounter_->fetch_sub(
@@ -1914,6 +2019,20 @@ public:
             }
         };
 
+        struct AtomicRoBlockProof {
+            std::atomic<uint64_t> ver{0ull};
+            std::atomic<uint64_t> primaryPage{0ull};
+            std::atomic<uint64_t> peerPage{0ull};
+            std::atomic<uint64_t> roEpoch{0ull};
+            std::atomic<uint64_t> privateAllocBase{0ull};
+            std::atomic<uint32_t> pfnSlot{0xFFFFFFFFu};
+            std::atomic<uint32_t> armedKind{0u};
+        };
+
+        void PublishMirrorRoProofsLocked() const noexcept;
+        RangeRoProof SnapshotRangeRoProof(UINT startSlot, UINT count) const noexcept;
+        bool VerifyRangeRoProof(const RangeRoProof& proof) const noexcept;
+
         void DisarmMirrorRoGuardLocked() const noexcept;
 
         struct DirectCbvCacheEntry {
@@ -1961,6 +2080,11 @@ public:
         std::vector<std::atomic<uint32_t>> slotEncodedStrides_;
         std::atomic<uint64_t> strideGeneration_{0};
         std::vector<std::atomic<uint64_t>> dirtySlots_;
+        std::unique_ptr<std::atomic<uint64_t>[]> dirtySlotsL0Bits_;
+        UINT dirtySlotsL0WordCount_ = 0u;
+        std::unique_ptr<std::atomic<uint64_t>[]> tableBlockMutGen_;
+        UINT tableBlockMutGenCount_ = 0u;
+        mutable std::atomic<uint64_t> heapTableMutGen_{1ull};
         std::vector<std::atomic<uint64_t>> slotQuickKeys_;
         std::unique_ptr<NativeViewStripe[]> viewStripes_;
         UINT initializedCount_ = 0;
@@ -2058,6 +2182,13 @@ public:
         mutable std::unique_ptr<std::atomic<uint64_t>[]> mirrorRoForceDirtyBits_;
         mutable std::atomic<std::atomic<uint64_t>*> mirrorRoForceDirtyBitsPtr_{nullptr};
         mutable UINT mirrorRoForceDirtyWords_ = 0u;
+        mutable std::atomic<uint64_t> mirrorRoDisarmEpoch_{2ull};
+        mutable std::atomic<uint64_t> mirrorRoBasePageAtomic_{0ull};
+        mutable std::atomic<UINT> mirrorRoBlockCountAtomic_{0u};
+        mutable std::unique_ptr<AtomicRoBlockProof[]> mirrorRoProofs_;
+        mutable UINT mirrorRoProofsCapacity_ = 0u;
+        mutable std::vector<std::unique_ptr<AtomicRoBlockProof[]>> retiredMirrorRoProofs_;
+        mutable std::atomic<AtomicRoBlockProof*> mirrorRoProofsPtr_{nullptr};
         mutable std::mutex cbvRoMutex_;
         mutable std::vector<DirectCbvCacheEntry> cbvSlotCache_;
         mutable std::vector<UINT> cbvUnarmedSlotIndices_;
@@ -2103,6 +2234,8 @@ public:
         struct VisibleWorkEpochs {
             std::atomic<uint64_t> directVisiblePendingRawEpoch_{1ull};
             std::atomic<uint64_t> bindlessDirectBufferEpoch_{1ull};
+            std::atomic<uint64_t> materializedGen_{1ull};
+            std::atomic<uint64_t> backgroundTexQueueGen_{1ull};
         };
         std::shared_ptr<VisibleWorkEpochs> visibleWorkEpochs_;
         mutable std::unique_ptr<std::atomic<uint64_t>[]> deferredTexPendingBits_;
@@ -2135,6 +2268,7 @@ public:
         mutable std::atomic<bool> dirtyDirectBufferOverflow_{false};
         mutable descriptor_bridge_detail::SrwLock vaRebindDirtyMutex_;
         mutable std::vector<UINT> vaRebindDirtySlots_;
+        mutable std::vector<uint64_t> vaRebindDirtyBits_;
         mutable std::atomic<uint32_t> vaRebindDirtyCount_{0u};
         mutable std::atomic<uint32_t> vaRebindInFlight_{0u};
 
@@ -2297,7 +2431,7 @@ public:
         size_t count) noexcept;
 
     // Coalesces descriptor cache epoch bumps across bulk eviction/purge loops
-    // (e.g. TrimUmaTexturesTo) to at most +1 per batch instead of +1 per texture.
+    // (e.g. TrimKeptTexturesToBudget) to at most +1 per batch instead of +1 per texture.
     class ScopedEvictionEpochBatch final {
     public:
         ScopedEvictionEpochBatch() noexcept { ++CurrentThreadEvictionEpochBatch().depth; }
@@ -2477,9 +2611,20 @@ public:
         UINT64 frameKey,
         std::vector<DirectBufferSrvEntry>& outEntries) const noexcept;
 
-    UINT SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn, HasWriteWatchFn hasFn,
-                                 UINT maxFallbackPrefixSlots = 65536u,
-                                 bool allowDeferredUmaTex = true) const noexcept;
+    struct MirroredHeapSubmissionSyncOptions {
+        QueryWriteWatchFn queryWriteWatch = nullptr;
+        HasWriteWatchFn hasWriteWatch = nullptr;
+        UINT maxFallbackPrefixSlots = 65536u;
+        bool allowDeferredUmaTex = true;
+        std::span<ID3D12DescriptorHeap* const> touchedVisibleHeaps{};
+        bool syncAllWhenEmpty = true;
+        bool drainBackgroundTextureUpgrades = true;
+    };
+
+    UINT SyncTouchedMirroredHeapsForSubmission(
+        const MirroredHeapSubmissionSyncOptions& options) const noexcept;
+
+    UINT DrainBackgroundTextureUpgrades(bool allowCreate = true) const noexcept;
 
     // Write-time zero-decode staging for WriteShaderResourceViewX (0x230) and
     // WriteUnorderedAccessViewX (0x238). Records the raw Scarlett descriptor bytes into the
@@ -2726,8 +2871,6 @@ private:
                                   D3D12_CPU_DESCRIPTOR_HANDLE dstRawStaging,
                                   D3D12_CPU_DESCRIPTOR_HANDLE dstRawVis) const noexcept;
 
-    static bool RawSrvPublicationProbeEnabled() noexcept;
-
     void WriteRawTwinSrvToHandles(const Heap& heap,
                                   ID3D12Resource* resource,
                                   const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
@@ -2844,6 +2987,31 @@ private:
     // Returns the number of lazy slots upgraded to native views.
     UINT UpgradeMaterializedLazySlotsInRange(Heap& heap, UINT index, UINT count) const noexcept;
 
+    // Unified per-heap Descriptor Work Journal drains (P0-R4):
+    // - DrainHeapDirectWorkLocked serves both recording (MaterializeDirtyForVisibleHeap)
+    //   and submission (SyncTouchedMirroredHeapsForSubmission).
+    // - DrainBackgroundTextureUpgrades* pumps the decoupled deferred texture upgrade
+    //   queue without triggering raw mirror scans on untouched heaps.
+    UINT DrainHeapDirectWorkLocked(
+        Heap& heap,
+        bool allowDeferredTexCreate,
+        bool isSubmission,
+        LONGLONG* outRebindTicks = nullptr,
+        LONGLONG* outPendTicks = nullptr) const noexcept;
+
+    UINT DrainBackgroundTextureUpgradesForHeapLocked(
+        Heap& heap,
+        bool allowCreate,
+        LONGLONG* outDefDrainTicks = nullptr) const noexcept;
+
+    UINT DrainBackgroundTextureUpgradesLocked(
+        bool allowCreate,
+        LONGLONG* outDefDrainTicks = nullptr) const noexcept;
+
+    bool AreLeasePendingVaShardsCurrent(
+        const DynamicTableLease& lease,
+        UINT expectedPendingRawCount) const noexcept;
+
     static bool ValidType(D3D12_DESCRIPTOR_HEAP_TYPE type)
     {
         return static_cast<UINT>(type) < D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES;
@@ -2944,9 +3112,6 @@ private:
     D3D12_SHADER_RESOURCE_VIEW_DESC MakeNullSrvDesc(
         const D3D12_RESOURCE_DESC& plannedDesc,
         const D3D12_SHADER_RESOURCE_VIEW_DESC* reconciled) const noexcept;
-
-    static D3D12_SHADER_RESOURCE_VIEW_DESC MakeNullDeferredTexSrvDesc(
-        const DeferredUmaTexMirrorDesc& d) noexcept;
 
     HRESULT EnsureClearViewMaterialized(D3D12_DESCRIPTOR_HEAP_TYPE type, SIZE_T destination,
                                         ScarlettClearView& outView, const char** stage,
@@ -3100,8 +3265,6 @@ private:
         return true;
     }
 
-    static uint64_t HashCbvTitleBytes(UINT64 titleAddr, UINT titleSize, bool* outUsedAlias = nullptr) noexcept;
-    static uint64_t HashCbvCpuBytesDirect(UINT64 titleAddr, UINT64 cpuAddr, UINT titleSize) noexcept;
     UINT RefreshDirectTitleCbvsLocked(Heap& heap) const noexcept;
 
     template<auto Method, class... Args>
@@ -3264,6 +3427,11 @@ private:
         std::atomic<UINT64> srvTableReuseHits{0ull};
         std::atomic<UINT64> pendingSrvTableCandidates{0ull};
         std::atomic<UINT64> pendingSrvTableReuseHits{0ull};
+        std::atomic<UINT64> tableMutGenReuseHits{0ull};
+        std::atomic<UINT64> shardInvReuseHits{0ull};
+        std::atomic<UINT64> fastNotBufferSkips{0ull};
+        std::atomic<UINT64> touchedHeapSyncSkips{0ull};
+        std::atomic<UINT64> bgTexUpgradeDrains{0ull};
         std::atomic<UINT64> bindlessSweepOverflow{0ull};
         std::atomic<UINT64> bindlessSweepFrame{0ull};
         std::atomic<UINT64> bindlessSweepZero{0ull};
@@ -3898,14 +4066,6 @@ private:
 
     std::shared_ptr<const NativeView> ResetNativeViewLocked(Heap& heap, UINT index) const noexcept;
 
-    // In-place updates ResourceMinLODClamp on all live texture SRV slots referencing
-    // resource (without purging slots, installing placeholders, or bumping invalidation
-    // epochs). Used by D3D12 Reserved Resources on mip upgrades and VRAM demotions.
-    UINT RefreshResourceMinLodClamp(
-        ID3D12Resource* resource,
-        UINT prevMappedBaseMip,
-        UINT newMappedBaseMip) const noexcept;
-
     bool PurgeNativeViewResource(
         ID3D12Resource* resource,
         bool allowComDeref = true,
@@ -4158,6 +4318,25 @@ private:
         static constexpr size_t kEntryStripes = 256u;
         static_assert(kMaxSlots == kMaxChunks * kChunkSize, "PendingRawHistoryStore slot geometry mismatch");
 
+        enum FastResolvedClass : uint8_t {
+            kFastClassUnknown = 0u,
+            kFastClassNotBuffer = 1u,
+            kFastClassBufferSrv = 2u,
+            kFastClassNull = 3u,
+        };
+
+        struct FastResolvedEntry {
+            std::atomic<uint64_t> ver{0ull}; // even = quiescent, odd = writer active
+            std::atomic<uint64_t> epoch{0ull};
+            std::atomic<uint64_t> contentHash{0ull};
+            std::atomic<uint32_t> contentId{0u};
+            std::atomic<uint32_t> kindAndGen{0u};
+            std::atomic<uint32_t> recordId{0u};
+            std::atomic<uint32_t> encodedStride{0u};
+            std::atomic<uint32_t> metaPacked{0u}; // guardShard[0..15] | epochMode[16..19] | vaShard[20..27] | state[28..31]
+            std::atomic<uint32_t> classPacked{0u}; // fastClass[0..7] | nullRetryBucket[8..15]
+        };
+
         PendingRawHistoryStore() = default;
         ~PendingRawHistoryStore() noexcept;
         PendingRawHistoryStore(const PendingRawHistoryStore&) = delete;
@@ -4173,9 +4352,14 @@ private:
                                         uint8_t& outState, CpuMirrorToken& outToken,
                                         PendingRawEpochStamp* outStamp = nullptr) const noexcept;
 
+        bool TryFastInspectBufferSrv(uint64_t seq, const ScarlettDescriptorBridge& bridge,
+                                     uint8_t& outFastClass, CpuMirrorToken& outToken,
+                                     PendingRawEpochStamp* outStamp = nullptr) const noexcept;
+
         bool UpdateMaterialized(uint64_t seq, bool ok, const CpuMirrorToken& realToken,
                                 const ScarlettDescriptorBridge& bridge,
-                                const PendingRawEpochStamp& stamp) noexcept;
+                                const PendingRawEpochStamp& stamp,
+                                uint8_t fastClass = kFastClassUnknown) noexcept;
 
         uint8_t* AcquireDecodeClaimPtr(uint64_t seq) noexcept;
 
@@ -4227,6 +4411,7 @@ private:
                               const void* viewBytes, uint8_t viewLen) const noexcept;
 
         Heap::PendingRawSlot* EnsureChunk(size_t chunkIdx) noexcept;
+        FastResolvedEntry* EnsureFastChunk(size_t chunkIdx) noexcept;
         std::atomic<uint64_t>* EnsureClockBits() noexcept;
         void TouchClockBit(size_t slotIdx) const noexcept;
 
@@ -4239,6 +4424,7 @@ private:
         const uint64_t instanceId_ = s_nextInstanceId_.fetch_add(1ull, std::memory_order_relaxed);
         std::mutex chunkAllocMutex_;
         std::array<std::atomic<Heap::PendingRawSlot*>, kMaxChunks> chunks_{};
+        std::array<std::atomic<FastResolvedEntry*>, kMaxChunks> fastChunks_{};
         std::array<DedupShard, kShardCount> dedupShards_{};
         std::array<EntryStripe, kEntryStripes> entryStripes_{};
     };
@@ -5514,13 +5700,6 @@ private:
         std::unique_ptr<std::atomic<uint64_t>[]> preTags;
         std::unique_ptr<uint8_t[]> setVictimToggle;
         std::unique_ptr<Entry[]> entries;
-        // This optional sidecar shares the Entry's stripe lock and resource
-        // ownership, without changing the resident cache entry layout.
-        struct SrvProbe {
-            DynamicTableLease::PublishedRawSrvBinding raw;
-            DynamicTableLease::PublishedTypedSrvBinding primary;
-        };
-        std::unique_ptr<SrvProbe[]> publishedProbeSrvs;
     };
 
     template <typename PredFn>
@@ -5754,7 +5933,7 @@ private:
     // ~369k direct-visible slots with zero wraparound collisions) + 1 KiB L0 summary
     // bitmap tracking direct-visible buffer SRV/UAV slots stamped with
     // ComputeEvictedTokenSig. Lets ResolvePendingRawToken skip non-evicted slots in
-    // 1 atomic load (~1 ns) and lets SyncPlacedMirroredHeaps revive evicted direct-
+    // 1 atomic load (~1 ns) and lets submission sync revive evicted direct-
     // bindless buffer descriptors in O(evicted) once slab churn settles.
     static constexpr uint32_t kEvictedDirectBufHintSlots = 524288u;
     static constexpr uint32_t kEvictedDirectBufHintWords = kEvictedDirectBufHintSlots / 64u;
@@ -5943,6 +6122,8 @@ private:
     void TrackPendingRawVaAddress(UINT64 va, uint16_t ownerShard, uint64_t expectedOwnerEpoch) const noexcept;
     UINT64 TrackConcretePendingRawVa(const PendingRawWriteRequest& request,
                                      uint16_t ownerShard, uint64_t expectedOwnerEpoch) const noexcept;
+
+    friend struct DescriptorBridgeTestAccess;
 
     // Shared 1x1 neutral gray (0x80,0x80,0x80,0xFF) placeholder textures (or
     // magenta when PC_COMPAT_D3D12_NULL_MAGENTA=1) for in-flight deferred UMA

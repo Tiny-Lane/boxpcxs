@@ -1,9 +1,9 @@
 #pragma once
 
 #include "uma_upload_staging.h"
+#include "uma_auxiliary_queue_wait.h"
 #include "../scarlett_fence_wait.h"
 #include "../memory/scarlett_writable_buffer_use.h"
-#include "../srv_backing/uma_reserved_tile_pool.h"
 
 #include <array>
 #include <utility>
@@ -341,15 +341,10 @@ inline bool IsAsyncImmediateUploader(const ScarlettUmaUploader* uploader) noexce
     return false;
 }
 
-inline UINT64 GetGlobalAsyncCopyQueueSubmittedCount() noexcept
-{
-    return uma_upload_detail::GlobalAsyncCopyQueueSubmittedCount().load(std::memory_order_relaxed);
-}
-
 inline HRESULT WaitPendingAsyncUploadsOnQueue(ID3D12CommandQueue* consumerQueue) noexcept
 {
     if (!consumerQueue) return S_OK;
-    HRESULT hr = srv_backing::UmaReservedTilePool::Instance().QueueGpuWaitLatest(consumerQueue);
+    HRESULT hr = uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance().QueueGpuWaitLatest(consumerQueue);
     if (FAILED(hr)) return hr;
     auto& reg = uma_upload_detail::AsyncImmediateUploaderRegistry::Instance();
     const auto registered = reg.uploaders.load(std::memory_order_acquire);
@@ -366,6 +361,21 @@ inline HRESULT WaitPendingAsyncUploadsOnQueue(ID3D12CommandQueue* consumerQueue)
         return asyncHooks.waitPendingOnQueue(consumerQueue);
     }
     return S_OK;
+}
+
+inline UINT64 TrimIdleImmediateUploaders(UINT64 minIdleMs = 5000ull) noexcept
+{
+    UINT64 freed = 0ull;
+    auto& reg = uma_upload_detail::AsyncImmediateUploaderRegistry::Instance();
+    const auto registered = reg.uploaders.load(std::memory_order_acquire);
+    if (registered) {
+        for (const auto& entry : *registered) {
+            if (const auto uploader = entry.lock()) {
+                freed += uploader->TrimIdleStaging(minIdleMs);
+            }
+        }
+    }
+    return freed;
 }
 
 } // namespace uma_upload
@@ -770,7 +780,7 @@ inline HRESULT ScarlettUmaUploader::ExecuteImmediateLocked(
                 }
                 outHr = uma_upload_detail::RecordImmediateUpload(slot.allocator, slot.list, recordFn);
                 if (FAILED(outHr)) return true;
-                outHr = srv_backing::UmaReservedTilePool::Instance().QueueGpuWaitForResource(&destination, q);
+                outHr = uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance().QueueGpuWaitLatest(q);
                 if (FAILED(outHr)) return true;
                 if (fenceCounter >= UINT64_MAX - 1ull) {
                     outHr = E_BOUNDS;
@@ -838,8 +848,8 @@ inline HRESULT ScarlettUmaUploader::ExecuteImmediateLocked(
     hr = uma_upload_detail::RecordImmediateUpload(immediateAllocator_, immediateList_, recordFn);
     if (FAILED(hr)) return hr;
 
-    hr = srv_backing::UmaReservedTilePool::Instance().QueueGpuWaitForResource(
-        &destination, immediateQueue_.Get());
+    hr = uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance().QueueGpuWaitLatest(
+        immediateQueue_.Get());
     if (FAILED(hr)) return hr;
     if (immediateFenceValue_ >= UINT64_MAX - 1ull) return E_BOUNDS;
     const UINT64 targetValue = immediateFenceValue_ + 1ull;

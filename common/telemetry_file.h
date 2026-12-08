@@ -126,45 +126,4 @@ inline bool AppendTelemetryFile(std::string_view text) noexcept
     return AppendTelemetryFile(nullptr, text);
 }
 
-// Appends a single line to %PC_COMPAT_TELEMETRY_FILE% (+ optional suffix),
-// adding a trailing '\n' if not already present (single CreateFileW call).
-inline bool AppendTelemetryLine(
-    const wchar_t* suffix, std::string_view line) noexcept
-{
-    if (line.empty()) {
-        return false;
-    }
-    if (line.back() == '\n') {
-        return AppendTelemetryBytes(suffix, line.data(), line.size());
-    }
-    wchar_t path[1024]{};
-    if (!ResolveTelemetryFilePath(suffix, path, std::size(path))) {
-        return false;
-    }
-    const HANDLE file = ::CreateFileW(
-        path,
-        FILE_APPEND_DATA,
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
-        nullptr,
-        OPEN_ALWAYS,
-        FILE_ATTRIBUTE_NORMAL,
-        nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
-        return false;
-    }
-    bool ok = false;
-    if (line.size() <= 1023u) {
-        char buf[1024];
-        std::memcpy(buf, line.data(), line.size());
-        buf[line.size()] = '\n';
-        ok = detail::WriteAllHandleBytes(file, buf, line.size() + 1u);
-    } else {
-        static constexpr char kNewline = '\n';
-        ok = detail::WriteAllHandleBytes(file, line.data(), line.size()) &&
-             detail::WriteAllHandleBytes(file, &kNewline, 1u);
-    }
-    ::CloseHandle(file);
-    return ok;
-}
-
 } // namespace pc_compat

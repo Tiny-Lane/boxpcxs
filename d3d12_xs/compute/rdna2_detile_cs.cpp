@@ -3,7 +3,7 @@
 
 #include "../scarlett_fence_wait.h"
 #include "../scarlett_vram_budget.h"
-#include "../srv_backing/uma_reserved_tile_pool.h"
+#include "../uma_upload/uma_auxiliary_queue_wait.h"
 #include "../translated/translated_runtime_helpers.h"
 #include "../uma_upload/uma_subresource_transfer.h"
 #include "../uma_upload/uma_texture_transfer_plan.h"
@@ -1979,12 +1979,11 @@ HRESULT Rdna2AsyncTextureUploader::SubmitBatch(
                         slotIdx = cand;
                     }
                 }
-                // Backpressure async detile ring when InternalL1 nears its ceiling so
-                // concurrent batches drain and recycle UAVs instead of spiking over cap.
+                // Backpressure async detile ring when unified card memory is tight so
+                // concurrent batches drain and recycle UAVs instead of spiking over target.
                 if (slotIdx != SIZE_MAX && anyInFlight) {
                     if (const auto budget = ScarlettVramBudget::GetPrimaryInstance()) {
-                        const UINT64 internalSoftCap = (budget->InternalL1CeilingBytes() * 3ull) / 4ull;
-                        if (budget->LiveInternalL1Bytes() >= internalSoftCap) {
+                        if (budget->QueryCardFigures().IsVramTight()) {
                             slotIdx = SIZE_MAX;
                         }
                     }
@@ -2038,13 +2037,8 @@ HRESULT Rdna2AsyncTextureUploader::SubmitBatch(
                         result = hr;
                         break;
                     }
-                    for (size_t i = 0u; i < reqs.size(); ++i) {
-                        if (SUCCEEDED(jobResults[i]) && reqs[i].destTexture) {
-                            hr = srv_backing::UmaReservedTilePool::Instance().QueueGpuWaitForResource(
-                                reqs[i].destTexture, queue_.Get());
-                            if (FAILED(hr)) break;
-                        }
-                    }
+                    hr = uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance().QueueGpuWaitLatest(
+                        queue_.Get());
                     if (FAILED(hr)) {
                         if (outDependencyWaitFailed) *outDependencyWaitFailed = true;
                         slot.retainedResources.clear();

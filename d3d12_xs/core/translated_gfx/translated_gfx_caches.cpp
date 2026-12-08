@@ -1,6 +1,7 @@
 #include "translated_gfx_internal.h"
 #include "../binding/binding_internal.h"
 #include "../binding/cmdlist_binding_internal.h"
+#include "../uma/uma_buffer_refresh.h"
 #include "../uma/uma_budget_trim.h"
 #include "../../memory/scarlett_memory_domains.h"
 #include "../../scarlett_gpu_written_tracker.h"
@@ -676,8 +677,26 @@ try
         }
         effectiveBytes = 0ull;
     }
+    const auto recordDeferredRootUavWrite = [&]() noexcept {
+        if (!unordered || !resource) {
+            return;
+        }
+        const UINT64 uavEnd =
+            (effectiveBytes != 0ull && effectiveBytes <= (std::numeric_limits<UINT64>::max)() - offset)
+                ? (offset + effectiveBytes)
+                : (std::numeric_limits<UINT64>::max)();
+        RecordListDeferredGpuWriteRange(
+            list.cachedDesktopDevice.Get(),
+            &list,
+            list.bindingIdentity,
+            list.recordingGeneration,
+            resource,
+            offset,
+            uavEnd);
+    };
     if (LookupBoundedRootViewCached(
             list, heap, resource, offset, effectiveBytes, unordered, biased, outHandle, outByteBias)) {
+        recordDeferredRootUavWrite();
         if (outCacheHit) {
             *outCacheHit = true;
         }
@@ -697,6 +716,7 @@ try
     list.dynamicTableLeases.push_back(std::move(lease));
     StoreBoundedRootViewCached(list, heap, resource, offset, effectiveBytes, unordered, biased,
         handle, index, identity, bias);
+    recordDeferredRootUavWrite();
     outHandle = handle;
     outByteBias = bias;
     return true;
@@ -1506,11 +1526,11 @@ void SyncTranslatedTableUmaTextures(
             }
         };
 
-        // Streaming / Reserved / mip-clamped textures created by ScarlettSrvBackingResolver are
-        // owned by UmaReservedTilePool and UmaStreamingRecheckRegistry. Never bypass them with
-        // full-mip UploadTextureNow or repeated CPU hashing / VirtualQuery probes.
+        // Streaming / mip-clamped / shared content-store textures created by ScarlettSrvBackingResolver
+        // are owned by TextureContentStore and UmaStreamingRecheckRegistry. Never mutate shared
+        // immutable resources in place or bypass streaming mip-range management with full-mip UploadTextureNow.
         if (!fromResourceRegistry) {
-            if (pc_compat::srv_backing::UmaReservedTilePool::Instance().IsReservedTexture(rawRes) ||
+            if (pc_compat::srv_backing::TextureContentStore::Instance().IsResourceShared(rawRes) ||
                 (sameMeta && (cohEntry.allocatedBaseMip > 0u || cohEntry.minUploadedMip > 0u))) {
                 noteClean(true);
                 return;

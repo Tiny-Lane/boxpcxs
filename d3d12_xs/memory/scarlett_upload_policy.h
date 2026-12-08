@@ -162,20 +162,6 @@ inline GpuUploadHeadroomState QueryDynamicGpuUploadHeadroom(
     return state;
 }
 
-// Backward-compatible 1-arg check: respects hardware support and steps down
-// automatically once a live ScarlettVramBudget reports exhausted local upload headroom.
-inline bool UseGpuUploadForDynamicBuffer(ID3D12Device* device) noexcept
-{
-    const auto state = QueryDynamicGpuUploadHeadroom(device);
-    if (!state.hardwareSupported) {
-        return false;
-    }
-    if (!state.hasBudget) {
-        return true;
-    }
-    return !state.localVramUnderPressure && state.availableLocalUploadHeadroomBytes > 0ull;
-}
-
 // Builds the pure placement environment consumed by DecideScarlettResourcePlacement
 // from a queried GpuUploadHeadroomState and in-place policy mode.
 inline ScarlettPlacementEnvironment BuildPlacementEnvironmentFromHeadroom(

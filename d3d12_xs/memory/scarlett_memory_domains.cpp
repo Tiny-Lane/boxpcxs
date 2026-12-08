@@ -366,13 +366,8 @@ bool CanUseDirectGpuUploadHeap(const ScarlettResourcePlacementRequest& request,
     return request.byteSize <= limit;
 }
 
-} // namespace
-
-ScarlettXMemRegionMetadata QueryScarlettXMemRegionMetadata(UINT64 address, UINT64 bytes) noexcept
+PfnXMemCompatQueryRegionMetadata ResolveXMemQueryRegionMetadataFn() noexcept
 {
-    ScarlettXMemRegionMetadata rejected{};
-    rejected.mappingCategory = ScarlettPhysicalMappingCategory::ReservedOrUnmapped;
-    if (!address || !bytes || bytes > UINT64_MAX - address) return rejected;
     static std::atomic<PfnXMemCompatQueryRegionMetadata> s_cachedQuery{nullptr};
     PfnXMemCompatQueryRegionMetadata query = s_cachedQuery.load(std::memory_order_acquire);
     if (!query) {
@@ -384,11 +379,69 @@ ScarlettXMemRegionMetadata QueryScarlettXMemRegionMetadata(UINT64 address, UINT6
             }
         }
     }
+    return query;
+}
+
+void PopulateAliasPoolReservationFields(
+    const XMEM_COMPAT_REGION_METADATA& raw, ScarlettXMemRegionMetadata& out) noexcept
+{
+    if (!IsGpuOwnedAliasPoolSignature(raw.originalAllocType, raw.xmemFlags, raw.originalProtect) ||
+        raw.regionBase == 0ull || raw.regionSize == 0ull) {
+        return;
+    }
+    out.hasOriginalAllocType = true;
+    out.originalAllocType = raw.originalAllocType;
+    out.hasXMemFlags = true;
+    out.xmemFlags = raw.xmemFlags;
+    out.hasOriginalProtect = true;
+    out.originalProtect = raw.originalProtect;
+    out.regionBase = raw.regionBase;
+    out.regionSize = raw.regionSize;
+    out.regionFlags = raw.flags;
+}
+
+} // namespace
+
+bool QueryScarlettXMemReservationInfo(
+    UINT64 address, ScarlettXMemReservationInfo& outInfo) noexcept
+{
+    outInfo = {};
+    if (address == 0ull) {
+        return false;
+    }
+    const auto query = ResolveXMemQueryRegionMetadataFn();
+    if (!query) {
+        return false;
+    }
+    XMEM_COMPAT_REGION_METADATA raw{};
+    raw.structSize = sizeof(raw);
+    if (!query(address, &raw)) {
+        return false;
+    }
+    outInfo.regionBase = raw.regionBase;
+    outInfo.regionSize = raw.regionSize;
+    outInfo.originalAllocType = raw.originalAllocType;
+    outInfo.xmemFlags = raw.xmemFlags;
+    outInfo.originalProtect = raw.originalProtect;
+    outInfo.mappingCategory = ConvertXMemCompatMappingCategory(raw.mappingCategory);
+    outInfo.isGpuOwnedAliasPool =
+        outInfo.regionBase != 0ull && outInfo.regionSize != 0ull &&
+        IsGpuOwnedAliasPoolSignature(raw.originalAllocType, raw.xmemFlags, raw.originalProtect);
+    return true;
+}
+
+ScarlettXMemRegionMetadata QueryScarlettXMemRegionMetadata(UINT64 address, UINT64 bytes) noexcept
+{
+    ScarlettXMemRegionMetadata rejected{};
+    rejected.mappingCategory = ScarlettPhysicalMappingCategory::ReservedOrUnmapped;
+    if (!address || !bytes || bytes > UINT64_MAX - address) return rejected;
+    const auto query = ResolveXMemQueryRegionMetadataFn();
     if (!query) return {};
     const auto api = mapped_identity::Resolve();
     if (!api.mappingGen) return rejected;
     const UINT64 generation = api.mappingGen();
     XMEM_COMPAT_REGION_METADATA first{};
+    first.structSize = sizeof(first);
     if (!query(address, &first)) {
         // Untracked Win32 private allocations still have a separate full-span
         // committed/private validation at the import site.
@@ -397,6 +450,9 @@ ScarlettXMemRegionMetadata QueryScarlettXMemRegionMetadata(UINT64 address, UINT6
         unknown.mappingGeneration = generation;
         return unknown;
     }
+    // Always preserve GPU-owned alias-pool reservation identity even when pages in
+    // the span are currently unmapped or carry mixed physical flags.
+    PopulateAliasPoolReservationFields(first, rejected);
     const auto category = ConvertXMemCompatMappingCategory(first.mappingCategory);
     // Placement hints and import eligibility are separate contracts. Direct
     // managed physical mappings have authoritative flags/protection even though
@@ -418,6 +474,7 @@ ScarlettXMemRegionMetadata QueryScarlettXMemRegionMetadata(UINT64 address, UINT6
          bytes > first.regionSize - (address - first.regionBase))) return rejected;
     for (UINT64 cursor = address; cursor < end;) {
         XMEM_COMPAT_REGION_METADATA current{};
+        current.structSize = sizeof(current);
         if (cursor == address) {
             current = first;
         } else if (!query(cursor, &current)) {
@@ -473,9 +530,13 @@ ScarlettXMemRegionMetadata QueryScarlettXMemRegionMetadata(UINT64 address, UINT6
     result.physicalFlags = first.physicalFlags;
     result.hasOriginalProtect = first.originalProtect != 0;
     result.originalProtect = first.originalProtect;
+    result.hasOriginalAllocType = first.originalAllocType != 0;
+    result.originalAllocType = first.originalAllocType;
     result.hasMemoryType = first.memoryType != XMEM_COMPAT_MEMORY_TYPE_NONE;
     result.memoryType = static_cast<ScarlettXAllocMemoryType>(first.memoryType);
     result.regionFlags = first.flags;
+    result.regionBase = first.regionBase;
+    result.regionSize = first.regionSize;
     result.mappingCategory = category;
     result.mappingGeneration = generation;
     return result;
@@ -485,13 +546,16 @@ ScarlettXMemSemantics DecodeScarlettXMemSemantics(
     const ScarlettXMemRegionMetadata& metadata) noexcept {
     ScarlettXMemSemantics sem{};
     sem.mappingCategory = metadata.mappingCategory;
+    sem.isGpuOwnedAliasPool = metadata.IsGpuOwnedAliasPoolReservation();
     sem.hasPendingUnmap = (metadata.regionFlags & kXMemRegionFlagPendingUnmap) != 0u;
     sem.isDemandCommit = (metadata.regionFlags & kXMemRegionFlagDemandCommit) != 0u;
     sem.isCommittedKnown = (metadata.regionFlags & kXMemRegionFlagCommitted) != 0u;
     sem.inPlaceMappingEligible =
-        metadata.mappingCategory == ScarlettPhysicalMappingCategory::PrivateCommitted ||
-        metadata.mappingCategory == ScarlettPhysicalMappingCategory::StaticGraphicsSection;
+        !sem.isGpuOwnedAliasPool &&
+        (metadata.mappingCategory == ScarlettPhysicalMappingCategory::PrivateCommitted ||
+         metadata.mappingCategory == ScarlettPhysicalMappingCategory::StaticGraphicsSection);
     sem.inPlaceMappingForbidden =
+        sem.isGpuOwnedAliasPool ||
         metadata.mappingCategory == ScarlettPhysicalMappingCategory::DynamicPhysicalPool ||
         metadata.mappingCategory == ScarlettPhysicalMappingCategory::AliasedPhysicalSection ||
         metadata.mappingCategory == ScarlettPhysicalMappingCategory::ReservedOrUnmapped;
@@ -820,6 +884,23 @@ ScarlettPlacementDecision DecideScarlettResourcePlacement(
         return finishShared(
             ScarlettBackingStrategy::SystemReadbackHeap, MemoryPool::SharedTransfer,
             Heap(D3D12_HEAP_TYPE_READBACK, node), D3D12_RESOURCE_STATE_COPY_DEST, true);
+    }
+
+    // GPU-owned alias-pool reservation (XMemVirtualAlloc 0x2040_2000, 0x23, 0x2404):
+    // always GPU-private DEFAULT L1 (zero CPU upload, zero WriteWatch, zero readback,
+    // never InPlace L0, never spilled to non-local L0).
+    if (decision.xmemSemantics.isGpuOwnedAliasPool && !requestedUpload) {
+        decision.strategy = ScarlettBackingStrategy::DefaultL1;
+        decision.isDefaultHeap = true;
+        decision.initialState = D3D12_RESOURCE_STATE_COMMON;
+        decision.placement.domain = MemoryDomain::GpuPrivate;
+        decision.placement.primaryPool = MemoryPool::GpuPrivate;
+        decision.placement.primary = Heap(D3D12_HEAP_TYPE_DEFAULT, node);
+        decision.placement.trackCpuDirtyPages = false;
+        decision.allowCpuReadback = false;
+        decision.requiresStagingCopy = false;
+        decision.placement.deferGpuLanding = ShouldDeferScarlettResourceLanding(request);
+        return decision;
     }
 
     // 1. In-place zero-copy L0 heap when CPU-backed, eligible, and safe.

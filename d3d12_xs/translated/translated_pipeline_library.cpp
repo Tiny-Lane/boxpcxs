@@ -4,13 +4,13 @@
 #include "pipeline_cache_file.h"
 #include "../scarlett_pipeline_binding.h"
 #include "../../common/pc_compat_config.h"
-#include "../../common/runtime_context.h"
 #include "../../common/win32_file_path.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstring>
 #include <cwchar>
@@ -58,7 +58,9 @@ namespace {
 using Microsoft::WRL::ComPtr;
 using Clock = pso_internal::Clock;
 using pso_internal::PipelineNameHash;
-using pc_compat::runtime_context::IsTestProcess;
+using pc_compat::translated_detail::ShouldBypassTranslatedEnvCache;
+
+thread_local uint32_t t_inIdleTrimHookDepth = 0u;
 
 std::atomic<uint64_t> g_psoLruClockMs{0ull};
 
@@ -127,10 +129,10 @@ struct AtomicStageTiming {
 };
 
 // PackCache::PrimeStaticSamplers() deterministically populates the driver's
-// process-local static sampler table in canonical pack order at device startup
-// (matching VIctory-NVIDIA/pipeline/samplers.rs), so cross-process .psolib
-// reuse for static-sampler PSOs is safe on all verified adapters (including
-// NVIDIA) unless explicitly disabled via PC_COMPAT_D3D12_STATIC_SAMPLER_DISK_CACHE=0.
+// process-local static sampler table in canonical pack order at device startup,
+// so cross-process .psolib reuse for static-sampler PSOs is safe on all verified
+// adapters (including NVIDIA) unless explicitly disabled via
+// PC_COMPAT_D3D12_STATIC_SAMPLER_DISK_CACHE=0.
 bool IsStaticSamplerDiskCacheAllowedForVendor(uint32_t vendorId) noexcept
 {
     if (vendorId == 0u) {
@@ -139,7 +141,7 @@ bool IsStaticSamplerDiskCacheAllowedForVendor(uint32_t vendorId) noexcept
     const auto readEnv = []() noexcept {
         return pso_internal::ReadDefaultEnabledEnvBool(L"PC_COMPAT_D3D12_STATIC_SAMPLER_DISK_CACHE");
     };
-    if (IsTestProcess()) {
+    if (ShouldBypassTranslatedEnvCache()) {
         return readEnv();
     }
     static const bool allow = readEnv();
@@ -184,7 +186,7 @@ uint32_t ResolveConfiguredLibraryShardCount(size_t payloadBytes) noexcept
         }
         return policy;
     };
-    const ShardPolicy policy = IsTestProcess()
+    const ShardPolicy policy = ShouldBypassTranslatedEnvCache()
         ? compute()
         : [&]() noexcept -> const ShardPolicy& {
               static const ShardPolicy cached = compute();
@@ -802,6 +804,8 @@ struct TranslatedPipelineLibrary::Impl {
     AtomicStageTiming coldCompileTiming;
     AtomicStageTiming memoryThrottleTiming;
     std::mutex idleTrimHooksMutex;
+    std::condition_variable idleTrimHooksCv;
+    uint32_t activeIdleTrimCalls = 0u;
     std::vector<std::pair<const void*, IdleTrimHook>> idleTrimHooks;
     WarmPipelineUsageBook warmCompute;
     WarmPipelineUsageBook slowCompute;
@@ -1890,12 +1894,19 @@ void TranslatedPipelineLibrary::UnregisterIdleTrimHook(const void* tag) noexcept
     if (!tag) {
         return;
     }
-    const std::lock_guard lock(impl_->idleTrimHooksMutex);
+    std::unique_lock lock(impl_->idleTrimHooksMutex);
     auto& hooks = impl_->idleTrimHooks;
     hooks.erase(
         std::remove_if(hooks.begin(), hooks.end(),
             [tag](const auto& entry) { return entry.first == tag; }),
         hooks.end());
+    // Wait for any in-flight external TrimIdleState callback batch to finish
+    // before returning so callers can safely destroy state captured by hooks.
+    if (t_inIdleTrimHookDepth == 0u) {
+        impl_->idleTrimHooksCv.wait(lock, [&]() noexcept {
+            return impl_->activeIdleTrimCalls == 0u;
+        });
+    }
 }
 
 bool TranslatedPipelineLibrary::HasIdleTrimHook(const void* tag) const noexcept
@@ -1939,6 +1950,7 @@ void TranslatedPipelineLibrary::TrimIdleState(bool force) noexcept
     impl_->DrainPendingStores();
     if (SUCCEEDED(impl_->status)) {
         std::vector<IdleTrimHook> hooksSnapshot;
+        bool enteredTrim = false;
         try {
             const std::lock_guard lock(impl_->idleTrimHooksMutex);
             hooksSnapshot.reserve(impl_->idleTrimHooks.size());
@@ -1947,12 +1959,27 @@ void TranslatedPipelineLibrary::TrimIdleState(bool force) noexcept
                     hooksSnapshot.push_back(entry.second);
                 }
             }
+            if (!hooksSnapshot.empty()) {
+                ++impl_->activeIdleTrimCalls;
+                enteredTrim = true;
+            }
         } catch (...) {
         }
-        for (const auto& hook : hooksSnapshot) {
-            try {
-                hook(nowMs, force);
-            } catch (...) {
+        if (enteredTrim) {
+            ++t_inIdleTrimHookDepth;
+            for (const auto& hook : hooksSnapshot) {
+                try {
+                    hook(nowMs, force);
+                } catch (...) {
+                }
+            }
+            --t_inIdleTrimHookDepth;
+            const std::lock_guard lock(impl_->idleTrimHooksMutex);
+            if (impl_->activeIdleTrimCalls > 0u) {
+                --impl_->activeIdleTrimCalls;
+            }
+            if (impl_->activeIdleTrimCalls == 0u) {
+                impl_->idleTrimHooksCv.notify_all();
             }
         }
     }
@@ -1984,9 +2011,10 @@ void ObservePsoLruFrame3d(uint64_t scene3dFrame) noexcept
     pc_compat::scarlett_pipeline::ObservePsoLruFrame3d(scene3dFrame);
 }
 
-void SetPsoLruFrame3dForTest(uint64_t scene3dFrame) noexcept
+pc_compat::scarlett_pipeline::PsoLruFrame3dProvider SetPsoLruFrame3dProvider(
+    pc_compat::scarlett_pipeline::PsoLruFrame3dProvider provider) noexcept
 {
-    pc_compat::scarlett_pipeline::SetPsoLruFrame3dForTest(scene3dFrame);
+    return pc_compat::scarlett_pipeline::SetPsoLruFrame3dProvider(provider);
 }
 
 uint64_t CurrentPsoLruFrame3d() noexcept
@@ -1996,7 +2024,7 @@ uint64_t CurrentPsoLruFrame3d() noexcept
 
 bool ColdPsoLruEvictionEnabled() noexcept
 {
-    if (IsTestProcess()) {
+    if (ShouldBypassTranslatedEnvCache()) {
         return pso_internal::ReadDefaultEnabledEnvBool(L"PC_COMPAT_D3D12_PSO_LRU_EVICT");
     }
     static const bool enabled =
@@ -2006,7 +2034,7 @@ bool ColdPsoLruEvictionEnabled() noexcept
 
 uint64_t ColdPsoLruIdleThresholdMs() noexcept
 {
-    if (IsTestProcess()) {
+    if (ShouldBypassTranslatedEnvCache()) {
         return ReadClampedEnvU64(
             L"PC_COMPAT_D3D12_PSO_LRU_IDLE_MS",
             kDefaultColdPsoLruIdleMs, kMinColdPsoLruIdleMs, kMaxColdPsoLruIdleMs);
@@ -2019,7 +2047,7 @@ uint64_t ColdPsoLruIdleThresholdMs() noexcept
 
 uint64_t ColdPsoLruIdleThresholdFrames() noexcept
 {
-    if (IsTestProcess()) {
+    if (ShouldBypassTranslatedEnvCache()) {
         const uint64_t val = ReadClampedEnvU64(
             L"PC_COMPAT_D3D12_PSO_LRU_IDLE_FRAMES",
             kDefaultColdPsoLruIdleFrames, kMinColdPsoLruIdleFrames, kMaxColdPsoLruIdleFrames);
@@ -2044,7 +2072,7 @@ uint64_t ColdTemplateIdleThresholdFrames() noexcept
 
 size_t ColdPsoLruMinResidentSlots() noexcept
 {
-    if (IsTestProcess()) {
+    if (ShouldBypassTranslatedEnvCache()) {
         return static_cast<size_t>(ReadClampedEnvU64(
             L"PC_COMPAT_D3D12_PSO_LRU_MIN_RESIDENT",
             kDefaultColdPsoLruMinResident, 0ull, kMaxColdPsoLruMinResident));

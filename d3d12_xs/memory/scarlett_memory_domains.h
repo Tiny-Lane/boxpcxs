@@ -139,6 +139,21 @@ ConvertXMemCompatMappingCategory(uint8_t compatCategory) noexcept {
     }
 }
 
+// GDKX 261000 XMemVirtualAlloc signature for GPU-owned physical-PFN alias-pool reservations:
+// MEM_RESERVE (0x2000) | MEM_64K_PAGES (0x00400000) | MEM_LARGE_PAGES (0x20000000) = 0x20402000,
+// XMemFlags = kXMemFlagGraphics (0x03) | kXMemFlagMappable (0x20) = 0x23,
+// Protect = PAGE_READWRITE (0x04) | PAGE_WRITECOMBINE (0x0400) | kPageGraphicsReadWrite (0x2000) = 0x2404.
+inline constexpr uint32_t kXMemAliasPoolAllocType = 0x20402000u;
+inline constexpr uint64_t kXMemAliasPoolFlags = 0x23ull;
+inline constexpr uint32_t kXMemAliasPoolProtect = 0x2404u;
+
+[[nodiscard]] inline constexpr bool IsGpuOwnedAliasPoolSignature(
+    uint32_t originalAllocType, uint64_t xmemFlags, uint32_t originalProtect) noexcept {
+    return originalAllocType == kXMemAliasPoolAllocType &&
+           xmemFlags == kXMemAliasPoolFlags &&
+           originalProtect == kXMemAliasPoolProtect;
+}
+
 // Optional GDKX 261000 XMem region metadata supplied when known.
 // Leave default-initialized when metadata is unavailable to preserve legacy behavior.
 struct ScarlettXMemRegionMetadata {
@@ -148,16 +163,41 @@ struct ScarlettXMemRegionMetadata {
     uint64_t physicalFlags = 0ull;
     bool hasOriginalProtect = false;
     uint32_t originalProtect = 0u;
+    bool hasOriginalAllocType = false;
+    uint32_t originalAllocType = 0u;
     bool hasMemoryType = false;
     ScarlettXAllocMemoryType memoryType = ScarlettXAllocMemoryType::Unknown;
     uint32_t regionFlags = 0u;
+    uint64_t regionBase = 0ull;
+    uint64_t regionSize = 0ull;
     ScarlettPhysicalMappingCategory mappingCategory = ScarlettPhysicalMappingCategory::Unknown;
     // Only populated by a live full-span query. Compare before publishing an imported heap.
     std::optional<uint64_t> mappingGeneration;
+
+    [[nodiscard]] constexpr bool IsGpuOwnedAliasPoolReservation() const noexcept {
+        return hasOriginalAllocType && hasXMemFlags && hasOriginalProtect &&
+               IsGpuOwnedAliasPoolSignature(originalAllocType, xmemFlags, originalProtect) &&
+               regionBase != 0ull && regionSize != 0ull;
+    }
+};
+
+struct ScarlettXMemReservationInfo {
+    uint64_t regionBase = 0ull;
+    uint64_t regionSize = 0ull;
+    uint32_t originalAllocType = 0u;
+    uint64_t xmemFlags = 0ull;
+    uint32_t originalProtect = 0u;
+    ScarlettPhysicalMappingCategory mappingCategory = ScarlettPhysicalMappingCategory::Unknown;
+    bool isGpuOwnedAliasPool = false;
 };
 
 // Snapshot the metadata for the entire candidate span, not just its first page.
 [[nodiscard]] ScarlettXMemRegionMetadata QueryScarlettXMemRegionMetadata(UINT64 address, UINT64 bytes) noexcept;
+
+// Lightweight single-address XMem reservation metadata query (works for unmapped
+// placeholders and spans without a known texture byte layout).
+[[nodiscard]] bool QueryScarlettXMemReservationInfo(
+    UINT64 address, ScarlettXMemReservationInfo& outInfo) noexcept;
 
 struct ScarlettXMemSemantics {
     ScarlettXMemBandwidthHint bandwidthHint = ScarlettXMemBandwidthHint::Unspecified;
@@ -173,6 +213,7 @@ struct ScarlettXMemSemantics {
     bool cpuCacheable = false;
     bool cpuReadOnly = false;
     bool gpuCoherentOrUncached = false;
+    bool isGpuOwnedAliasPool = false;
     ScarlettPhysicalMappingCategory mappingCategory = ScarlettPhysicalMappingCategory::Unknown;
     bool inPlaceMappingEligible = false;
     bool inPlaceMappingForbidden = false;

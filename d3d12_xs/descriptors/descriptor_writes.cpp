@@ -810,6 +810,7 @@ bool ScarlettDescriptorBridge::Publish(const Span& span,
     bool rawMirrorSourceValidated) const
 {
     Heap& heap = *span.heap;
+    heap.BumpTableMutationGen(span.index, span.count);
     void* aliasDst = nullptr;
     if (heap.mirrorXboxCpu_) {
         const auto& alias = heap.cpuRanges_[0];

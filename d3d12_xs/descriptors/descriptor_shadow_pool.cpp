@@ -1,6 +1,6 @@
 // Out-of-line unaligned raw buffer shadow pool, UAV/clear-view, copy/clear, and Heap helpers.
 #include "../scarlett_descriptor_bridge.h"
-#include "../srv_backing/uma_reserved_tile_pool.h"
+#include "../memory/scarlett_mapped_identity.h"
 #include "../memory/scarlett_resource_pool_core.h"
 #include "../memory/scarlett_write_watch_journal.h"
 
@@ -90,13 +90,6 @@ UINT64 ScarlettDescriptorBridge::TrimUnalignedRawBufferShadows(UINT64 targetByte
     return unalignedRawShadows_.TrimTo(targetBytes);
 }
 
-bool ScarlettDescriptorBridge::RawSrvPublicationProbeEnabled() noexcept
-{
-    static const bool enabled =
-        GetEnvironmentVariableW(L"PC_COMPAT_D3D12_INDIRECT_MESH_PROBE_GPU_DIR", nullptr, 0u) > 1u;
-    return enabled;
-}
-
 ScarlettDescriptorBridge::OverflowDescriptorCache*
 ScarlettDescriptorBridge::EnsureOverflowDescriptorCache() const noexcept
 {
@@ -134,10 +127,6 @@ ScarlettDescriptorBridge::EnsureOverflowDescriptorCache() const noexcept
         new (std::nothrow) uint8_t[OverflowDescriptorCache::kSetCount]{});
     created->entries.reset(
         new (std::nothrow) OverflowDescriptorCache::Entry[OverflowDescriptorCache::kSlotCount]{});
-    if (RawSrvPublicationProbeEnabled()) {
-        created->publishedProbeSrvs.reset(new (std::nothrow)
-            OverflowDescriptorCache::SrvProbe[OverflowDescriptorCache::kSlotCount]{});
-    }
     if (!created->preTags || !created->setVictimToggle || !created->entries) {
         return nullptr;
     }
@@ -312,8 +301,236 @@ void ScarlettDescriptorBridge::ClearOverflowDescriptorCache() const noexcept
 
 // --- Heap lifecycle and non-trivial metadata helpers ---
 
+void ScarlettDescriptorBridge::Heap::PublishMirrorRoProofsLocked() const noexcept
+{
+    const UINT count = static_cast<UINT>(mirrorRoBlocks_.size());
+    if (count == 0u || mirrorRoBasePage_ == 0ull) {
+        mirrorRoDisarmEpoch_.fetch_add(1ull, std::memory_order_acq_rel);
+        mirrorRoBlockCountAtomic_.store(0u, std::memory_order_release);
+        mirrorRoBasePageAtomic_.store(0ull, std::memory_order_release);
+        mirrorRoProofsPtr_.store(nullptr, std::memory_order_release);
+        if (mirrorRoProofs_) {
+            for (UINT bi = 0u; bi < mirrorRoProofsCapacity_; ++bi) {
+                auto& dst = mirrorRoProofs_[bi];
+                const uint64_t curVer = dst.ver.load(std::memory_order_relaxed);
+                dst.ver.store(curVer + 1ull, std::memory_order_release);
+                dst.armedKind.store(0u, std::memory_order_relaxed);
+                dst.roEpoch.store(0ull, std::memory_order_relaxed);
+                dst.ver.store(curVer + 2ull, std::memory_order_release);
+            }
+        }
+        mirrorRoDisarmEpoch_.fetch_add(1ull, std::memory_order_release);
+        return;
+    }
+    AtomicRoBlockProof* proofs = mirrorRoProofs_.get();
+    const UINT prevCount = mirrorRoBlockCountAtomic_.load(std::memory_order_relaxed);
+    const uint64_t prevBase = mirrorRoBasePageAtomic_.load(std::memory_order_relaxed);
+    const bool geometryChanged = (mirrorRoProofsPtr_.load(std::memory_order_relaxed) == nullptr) ||
+        (prevCount != count) || (prevBase != mirrorRoBasePage_);
+    if (!proofs || mirrorRoProofsCapacity_ < count) {
+        mirrorRoDisarmEpoch_.fetch_add(1ull, std::memory_order_acq_rel);
+        mirrorRoBlockCountAtomic_.store(0u, std::memory_order_release);
+        mirrorRoBasePageAtomic_.store(0ull, std::memory_order_release);
+        mirrorRoProofsPtr_.store(nullptr, std::memory_order_release);
+        std::unique_ptr<AtomicRoBlockProof[]> created(new (std::nothrow) AtomicRoBlockProof[count]);
+        if (!created) {
+            mirrorRoDisarmEpoch_.fetch_add(1ull, std::memory_order_release);
+            return;
+        }
+        if (mirrorRoProofs_) {
+            try {
+                retiredMirrorRoProofs_.push_back(std::move(mirrorRoProofs_));
+            } catch (...) {
+                // Keep existing buffer alive until Heap destruction rather than risking UAF.
+                mirrorRoDisarmEpoch_.fetch_add(1ull, std::memory_order_release);
+                return;
+            }
+        }
+        proofs = created.get();
+        mirrorRoProofs_ = std::move(created);
+        mirrorRoProofsCapacity_ = count;
+        for (UINT bi = 0u; bi < count; ++bi) {
+            const auto& blk = mirrorRoBlocks_[bi];
+            auto& dst = proofs[bi];
+            dst.primaryPage.store(blk.primaryPage, std::memory_order_relaxed);
+            dst.peerPage.store(blk.peerPage, std::memory_order_relaxed);
+            dst.roEpoch.store(blk.roEpoch, std::memory_order_relaxed);
+            dst.privateAllocBase.store(blk.privateAllocBase, std::memory_order_relaxed);
+            dst.pfnSlot.store(blk.pfnSlot, std::memory_order_relaxed);
+            dst.armedKind.store(static_cast<uint32_t>(blk.armed), std::memory_order_relaxed);
+            dst.ver.store(2ull, std::memory_order_relaxed);
+        }
+        mirrorRoBasePageAtomic_.store(mirrorRoBasePage_, std::memory_order_release);
+        mirrorRoBlockCountAtomic_.store(count, std::memory_order_release);
+        mirrorRoProofsPtr_.store(proofs, std::memory_order_release);
+        mirrorRoDisarmEpoch_.fetch_add(1ull, std::memory_order_release);
+        return;
+    }
+    if (geometryChanged) {
+        mirrorRoDisarmEpoch_.fetch_add(1ull, std::memory_order_acq_rel);
+        mirrorRoBlockCountAtomic_.store(0u, std::memory_order_release);
+        mirrorRoBasePageAtomic_.store(0ull, std::memory_order_release);
+        mirrorRoProofsPtr_.store(nullptr, std::memory_order_release);
+    }
+    bool anyDisarmed = false;
+    for (UINT bi = 0u; bi < count; ++bi) {
+        const auto& blk = mirrorRoBlocks_[bi];
+        auto& dst = proofs[bi];
+        const uint32_t prevKind = dst.armedKind.load(std::memory_order_relaxed);
+        const uint32_t nextKind = static_cast<uint32_t>(blk.armed);
+        if (!geometryChanged && prevKind == nextKind &&
+            (nextKind == 0u ||
+             (dst.roEpoch.load(std::memory_order_relaxed) == blk.roEpoch &&
+              dst.primaryPage.load(std::memory_order_relaxed) == blk.primaryPage &&
+              dst.peerPage.load(std::memory_order_relaxed) == blk.peerPage &&
+              dst.privateAllocBase.load(std::memory_order_relaxed) == blk.privateAllocBase &&
+              dst.pfnSlot.load(std::memory_order_relaxed) == blk.pfnSlot))) {
+            continue;
+        }
+        if (prevKind != 0u && nextKind == 0u) {
+            anyDisarmed = true;
+        }
+        const uint64_t curVer = dst.ver.load(std::memory_order_relaxed);
+        dst.ver.store(curVer + 1ull, std::memory_order_release);
+        dst.primaryPage.store(blk.primaryPage, std::memory_order_relaxed);
+        dst.peerPage.store(blk.peerPage, std::memory_order_relaxed);
+        dst.roEpoch.store(blk.roEpoch, std::memory_order_relaxed);
+        dst.privateAllocBase.store(blk.privateAllocBase, std::memory_order_relaxed);
+        dst.pfnSlot.store(blk.pfnSlot, std::memory_order_relaxed);
+        dst.armedKind.store(nextKind, std::memory_order_relaxed);
+        dst.ver.store(curVer + 2ull, std::memory_order_release);
+    }
+    if (geometryChanged) {
+        mirrorRoBasePageAtomic_.store(mirrorRoBasePage_, std::memory_order_release);
+        mirrorRoBlockCountAtomic_.store(count, std::memory_order_release);
+        mirrorRoProofsPtr_.store(proofs, std::memory_order_release);
+        mirrorRoDisarmEpoch_.fetch_add(1ull, std::memory_order_release);
+    } else if (anyDisarmed) {
+        mirrorRoDisarmEpoch_.fetch_add(2ull, std::memory_order_acq_rel);
+    }
+}
+
+auto ScarlettDescriptorBridge::Heap::SnapshotRangeRoProof(UINT startSlot, UINT count) const noexcept -> RangeRoProof
+{
+    RangeRoProof out{};
+    if (!mirrorXboxCpu_) {
+        out.valid = 2u;
+        return out;
+    }
+    if (count == 0u || !mirrorRangeValidated_ || cpuRanges_[0].increment != sizeof(CpuMirrorToken) ||
+        startSlot >= cpuRanges_[0].count || count > cpuRanges_[0].count - startSlot) {
+        return out;
+    }
+    const uint64_t disarmEpoch = mirrorRoDisarmEpoch_.load(std::memory_order_acquire);
+    if ((disarmEpoch & 1ull) != 0ull) {
+        return out;
+    }
+    const AtomicRoBlockProof* const proofs = mirrorRoProofsPtr_.load(std::memory_order_acquire);
+    const uint64_t roBase = mirrorRoBasePageAtomic_.load(std::memory_order_acquire);
+    const UINT blockCount = mirrorRoBlockCountAtomic_.load(std::memory_order_acquire);
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if (mirrorRoDisarmEpoch_.load(std::memory_order_relaxed) != disarmEpoch) {
+        return out;
+    }
+    if (!proofs || roBase == 0ull || blockCount == 0u) {
+        return out;
+    }
+    const uint64_t startAddr = cpuRanges_[0].At(startSlot);
+    const uint64_t endAddrExcl = startAddr + uint64_t{count} * sizeof(CpuMirrorToken);
+    const uint64_t roEndExcl = roBase + (uint64_t{blockCount} << 16u);
+    if (startAddr < roBase || endAddrExcl > roEndExcl || endAddrExcl <= startAddr) {
+        return out;
+    }
+    const UINT b0 = static_cast<UINT>((startAddr - roBase) >> 16u);
+    const UINT b1 = static_cast<UINT>(((endAddrExcl - 1ull) - roBase) >> 16u);
+    if (b1 >= blockCount || b1 > b0 + 1u) {
+        return out;
+    }
+    const auto readBlock = [&](UINT bi, uint8_t& kind, uint64_t& page, uint64_t& peerOrPrivBase,
+                               uint32_t& pfnSlot, uint64_t& roEpoch) noexcept -> bool {
+        const auto& src = proofs[bi];
+        const uint64_t v1 = src.ver.load(std::memory_order_acquire);
+        if (v1 == 0ull || (v1 & 1ull) != 0ull) return false;
+        const uint32_t ak = src.armedKind.load(std::memory_order_relaxed);
+        if (ak != 1u && ak != 2u) return false;
+        page = src.primaryPage.load(std::memory_order_relaxed);
+        const uint64_t peer = src.peerPage.load(std::memory_order_relaxed);
+        const uint64_t privBase = src.privateAllocBase.load(std::memory_order_relaxed);
+        roEpoch = src.roEpoch.load(std::memory_order_relaxed);
+        pfnSlot = src.pfnSlot.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (src.ver.load(std::memory_order_relaxed) != v1) return false;
+        kind = static_cast<uint8_t>(ak);
+        peerOrPrivBase = (ak == 2u) ? privBase : peer;
+        if (ak == 2u && privBase == 0ull) return false;
+        return page >= 0x10000ull && roEpoch != 0ull;
+    };
+    out.disarmEpoch = disarmEpoch;
+    out.xmemGen = mapped_identity::MappingGeneration();
+    out.block0Idx = b0;
+    if (!readBlock(b0, out.block0Kind, out.block0Page, out.block0PeerOrPrivBase, out.block0PfnSlot, out.block0Epoch)) {
+        return RangeRoProof{};
+    }
+    if (b1 != b0) {
+        out.block1Idx = b1;
+        if (!readBlock(b1, out.block1Kind, out.block1Page, out.block1PeerOrPrivBase, out.block1PfnSlot, out.block1Epoch)) {
+            return RangeRoProof{};
+        }
+    }
+    out.valid = 1u;
+    if (!VerifyRangeRoProof(out)) {
+        return RangeRoProof{};
+    }
+    return out;
+}
+
+bool ScarlettDescriptorBridge::Heap::VerifyRangeRoProof(const RangeRoProof& proof) const noexcept
+{
+    if (proof.valid == 2u) {
+        return true;
+    }
+    if (proof.valid != 1u) {
+        return false;
+    }
+    if (mirrorRoDisarmEpoch_.load(std::memory_order_acquire) != proof.disarmEpoch) {
+        return false;
+    }
+    auto& roGuard = ScarlettReadOnlyPageGuard::SharedInstance();
+    bool checkedXmem = false;
+    const auto checkBlock = [&](uint8_t kind, uint64_t page, uint64_t peerOrPrivBase,
+                                uint32_t pfnSlot, uint64_t roEpoch) noexcept -> bool {
+        if (kind == 1u) {
+            if (!checkedXmem) {
+                if (mapped_identity::MappingGeneration() != proof.xmemGen) return false;
+                checkedXmem = true;
+            }
+            if (!roGuard.IsPageStillClean(page, pfnSlot, roEpoch)) return false;
+            if (peerOrPrivBase >= 0x10000ull && !roGuard.IsPageStillClean(peerOrPrivBase, pfnSlot, roEpoch)) return false;
+            return true;
+        }
+        if (kind == 2u) {
+            return roGuard.IsPrivatePageStillClean(page, peerOrPrivBase, roEpoch);
+        }
+        return false;
+    };
+    if (!checkBlock(proof.block0Kind, proof.block0Page, proof.block0PeerOrPrivBase,
+                    proof.block0PfnSlot, proof.block0Epoch)) {
+        return false;
+    }
+    if (proof.block1Kind != 0u &&
+        !checkBlock(proof.block1Kind, proof.block1Page, proof.block1PeerOrPrivBase,
+                    proof.block1PfnSlot, proof.block1Epoch)) {
+        return false;
+    }
+    return mirrorRoDisarmEpoch_.load(std::memory_order_acquire) == proof.disarmEpoch;
+}
+
 void ScarlettDescriptorBridge::Heap::DisarmMirrorRoGuardLocked() const noexcept
 {
+    mirrorRoDisarmEpoch_.fetch_add(1ull, std::memory_order_acq_rel);
+    mirrorRoBlockCountAtomic_.store(0u, std::memory_order_release);
+    mirrorRoBasePageAtomic_.store(0ull, std::memory_order_release);
+    mirrorRoProofsPtr_.store(nullptr, std::memory_order_release);
     if (!mirrorRoBlocks_.empty() && !pool_core::IsProcessShuttingDown()) {
         auto& roGuard = ScarlettReadOnlyPageGuard::SharedInstance();
         constexpr uint64_t kRoPageBytes = 65536ull;
@@ -348,6 +565,17 @@ void ScarlettDescriptorBridge::Heap::DisarmMirrorRoGuardLocked() const noexcept
     mirrorRoForceDirtyBitsPtr_.store(nullptr, std::memory_order_release);
     mirrorRoForceDirtyBits_.reset();
     mirrorRoForceDirtyWords_ = 0u;
+    if (mirrorRoProofs_) {
+        for (UINT bi = 0u; bi < mirrorRoProofsCapacity_; ++bi) {
+            auto& dst = mirrorRoProofs_[bi];
+            const uint64_t curVer = dst.ver.load(std::memory_order_relaxed);
+            dst.ver.store(curVer + 1ull, std::memory_order_release);
+            dst.armedKind.store(0u, std::memory_order_relaxed);
+            dst.roEpoch.store(0ull, std::memory_order_relaxed);
+            dst.ver.store(curVer + 2ull, std::memory_order_release);
+        }
+    }
+    mirrorRoDisarmEpoch_.fetch_add(1ull, std::memory_order_release);
 }
 
 void ScarlettDescriptorBridge::Heap::DisarmCbvRoGuardLocked() const noexcept
@@ -435,6 +663,7 @@ void ScarlettDescriptorBridge::Heap::SetPendingRawDirty(UINT index) const noexce
 {
     const UINT word = index >> 6u;
     if (!pendingRawDirtyBits_ || word >= pendingRawDirtyWordCount_) return;
+    BumpTableMutationGen(index, 1u);
     const uint64_t bit = uint64_t{1} << (index & 63u);
     const uint64_t prev = pendingRawDirtyBits_[word].fetch_or(bit, std::memory_order_acq_rel);
     descriptor_bridge_detail::PublishDirtyWord(pendingRawDirtyL0Bits_.get(), pendingRawDirtyL0WordCount_, word);
@@ -480,6 +709,9 @@ void ScarlettDescriptorBridge::Heap::SetDeferredTexPending(UINT index) const noe
     if ((prev & bit) == 0ull) {
         deferredTexPendingCount_.fetch_add(1ull, std::memory_order_release);
         if (shaderVisibleDeferredTexCounter_) shaderVisibleDeferredTexCounter_->fetch_add(1ull, std::memory_order_release);
+        if (visibleWorkEpochs_) {
+            visibleWorkEpochs_->backgroundTexQueueGen_.fetch_add(1ull, std::memory_order_release);
+        }
     }
 }
 
@@ -579,6 +811,9 @@ void ScarlettDescriptorBridge::Heap::SetDeferredTexNoAccess(UINT index) const no
         deferredTexNoAccessCount_.fetch_add(1ull, std::memory_order_release);
         if (shaderVisibleDeferredTexNoAccessCounter_) {
             shaderVisibleDeferredTexNoAccessCounter_->fetch_add(1ull, std::memory_order_release);
+        }
+        if (visibleWorkEpochs_) {
+            visibleWorkEpochs_->backgroundTexQueueGen_.fetch_add(1ull, std::memory_order_release);
         }
     }
 }
@@ -1200,15 +1435,10 @@ ScarlettDescriptorBridge::ScarlettDescriptorBridge(
         shadowTwinLifeGuard_ = std::make_shared<int>(0);
     } catch (...) {
     }
-    srv_backing::ReservedTextureLodRegistry::Instance().Register(
-        this, [](void* ctx, ID3D12Resource* res, UINT prevMip, UINT newMip) noexcept {
-            if (ctx && res) static_cast<ScarlettDescriptorBridge*>(ctx)->RefreshResourceMinLodClamp(res, prevMip, newMip);
-        });
 }
 
 ScarlettDescriptorBridge::~ScarlettDescriptorBridge() noexcept
 {
-    srv_backing::ReservedTextureLodRegistry::Instance().Unregister(this);
     UnregisterVisibleViewHeapsForBridge(this);
     descriptor_bridge_detail::NoteHeapChanged();
 }
@@ -2507,44 +2737,71 @@ UINT ScarlettDescriptorBridge::FlushDirtySlotsInRange(Heap& heap, UINT index, UI
     if (count == 0u || index >= heap.LogicalCount() || heap.dirtySlots_.empty()) return 0u;
     const UINT clampedCount = (std::min)(count, heap.LogicalCount() - index);
     const UINT last = index + clampedCount - 1u;
-    try {
-        for (UINT word = index >> 6u; word <= (last >> 6u); ++word) {
-            uint64_t dirty = heap.dirtySlots_[word].load(std::memory_order_acquire);
-            while (dirty) {
-                const UINT slot = (word << 6u) + static_cast<UINT>(std::countr_zero(dirty));
-                dirty &= dirty - 1u;
-                if (slot < index || slot > last) continue;
-                auto& stripe = heap.ViewStripe(slot);
-                std::lock_guard lock(stripe.mutex);
-                if (!heap.IsDirty(slot)) continue;
-                const auto found = stripe.views.find(slot);
-                if (found == stripe.views.end() || !found->second) {
-                    heap.SetDirty(slot, false);
-                    continue;
-                }
-                const auto& view = *found->second;
-                if (view.cbvSnapshot) device_->CreateConstantBufferView(&view.cbvSnapshot->desc, heap.CpuAt(slot));
-                else if (view.unordered) device_->CreateUnorderedAccessView(view.resource.Get(), view.counter.Get(), &view.uav, heap.CpuAt(slot));
-                else device_->CreateShaderResourceView(view.resource.Get(), &view.srv, heap.CpuAt(slot));
-                if (slot < heap.DirectVisibleCount()) {
-                    device_->CopyDescriptorsSimple(1u, {static_cast<SIZE_T>(heap.cpuRanges_[2].At(slot))},
-                                                   heap.CpuAt(slot), heap.type_);
-                }
-                if (heap.HasRawTwinStaging() || (slot < heap.DirectVisibleCount() && heap.HasRawTwinSlot(slot))) {
-                    const D3D12_CPU_DESCRIPTOR_HANDLE rawStg = heap.RawTwinStagingCpuAt(slot);
-                    const D3D12_CPU_DESCRIPTOR_HANDLE rawVis =
-                        (slot < heap.DirectVisibleCount()) ? heap.RawTwinVisibleCpuAt(slot) : D3D12_CPU_DESCRIPTOR_HANDLE{};
-                    UavShadowEntry rawTwinShadow{};
-                    if (view.cbvSnapshot) WriteRawTwinCbvToHandles(heap, &view.cbvSnapshot->desc, rawStg, rawVis);
-                    else if (view.unordered) WriteRawTwinUavToHandles(heap, view.resource.Get(), &view.uav, rawStg, rawVis, nullptr, &rawTwinShadow);
-                    else WriteRawTwinSrvToHandles(heap, view.resource.Get(), &view.srv, rawStg, rawVis, nullptr, &rawTwinShadow);
-                    if (rawTwinShadow.shadowResource && !view.viewAddressSource) {
-                        rawTwinShadow.projection = view.projection;
-                    }
-                    AttachRawTwinShadowLocked(heap, slot, std::move(rawTwinShadow));
-                }
+    const UINT firstWord = index >> 6u;
+    const UINT lastWord = last >> 6u;
+    const auto flushWord = [&](UINT word) {
+        uint64_t dirty = heap.dirtySlots_[word].load(std::memory_order_acquire);
+        if (dirty == 0ull) {
+            if (heap.dirtySlotsL0Bits_ != nullptr && heap.dirtySlotsL0WordCount_ > 0u) {
+                descriptor_bridge_detail::PruneDirtyWord(
+                    heap.dirtySlotsL0Bits_.get(), heap.dirtySlotsL0WordCount_, word, heap.dirtySlots_[word]);
+            }
+            return;
+        }
+        while (dirty) {
+            const UINT slot = (word << 6u) + static_cast<UINT>(std::countr_zero(dirty));
+            dirty &= dirty - 1u;
+            if (slot < index || slot > last) continue;
+            auto& stripe = heap.ViewStripe(slot);
+            std::lock_guard lock(stripe.mutex);
+            if (!heap.IsDirty(slot)) continue;
+            const auto found = stripe.views.find(slot);
+            if (found == stripe.views.end() || !found->second) {
                 heap.SetDirty(slot, false);
-                ++flushed;
+                continue;
+            }
+            const auto& view = *found->second;
+            if (view.cbvSnapshot) device_->CreateConstantBufferView(&view.cbvSnapshot->desc, heap.CpuAt(slot));
+            else if (view.unordered) device_->CreateUnorderedAccessView(view.resource.Get(), view.counter.Get(), &view.uav, heap.CpuAt(slot));
+            else device_->CreateShaderResourceView(view.resource.Get(), &view.srv, heap.CpuAt(slot));
+            if (slot < heap.DirectVisibleCount()) {
+                device_->CopyDescriptorsSimple(1u, {static_cast<SIZE_T>(heap.cpuRanges_[2].At(slot))},
+                                               heap.CpuAt(slot), heap.type_);
+            }
+            if (heap.HasRawTwinStaging() || (slot < heap.DirectVisibleCount() && heap.HasRawTwinSlot(slot))) {
+                const D3D12_CPU_DESCRIPTOR_HANDLE rawStg = heap.RawTwinStagingCpuAt(slot);
+                const D3D12_CPU_DESCRIPTOR_HANDLE rawVis =
+                    (slot < heap.DirectVisibleCount()) ? heap.RawTwinVisibleCpuAt(slot) : D3D12_CPU_DESCRIPTOR_HANDLE{};
+                UavShadowEntry rawTwinShadow{};
+                if (view.cbvSnapshot) WriteRawTwinCbvToHandles(heap, &view.cbvSnapshot->desc, rawStg, rawVis);
+                else if (view.unordered) WriteRawTwinUavToHandles(heap, view.resource.Get(), &view.uav, rawStg, rawVis, nullptr, &rawTwinShadow);
+                else WriteRawTwinSrvToHandles(heap, view.resource.Get(), &view.srv, rawStg, rawVis, nullptr, &rawTwinShadow);
+                if (rawTwinShadow.shadowResource && !view.viewAddressSource) {
+                    rawTwinShadow.projection = view.projection;
+                }
+                AttachRawTwinShadowLocked(heap, slot, std::move(rawTwinShadow));
+            }
+            heap.SetDirty(slot, false);
+            heap.BumpTableMutationGen(slot, 1u);
+            ++flushed;
+        }
+    };
+    try {
+        if (heap.dirtySlotsL0Bits_ != nullptr && heap.dirtySlotsL0WordCount_ > 0u &&
+            (lastWord - firstWord) >= 16u) {
+            const UINT firstL0 = firstWord >> 6u;
+            const UINT lastL0 = (std::min)(lastWord >> 6u, heap.dirtySlotsL0WordCount_ - 1u);
+            for (UINT l0 = firstL0; l0 <= lastL0; ++l0) {
+                uint64_t l0Bits = heap.dirtySlotsL0Bits_[l0].load(std::memory_order_acquire);
+                while (l0Bits != 0ull) {
+                    const UINT w = (l0 << 6u) + static_cast<UINT>(std::countr_zero(l0Bits));
+                    l0Bits &= l0Bits - 1ull;
+                    if (w >= firstWord && w <= lastWord) flushWord(w);
+                }
+            }
+        } else {
+            for (UINT word = firstWord; word <= lastWord; ++word) {
+                flushWord(word);
             }
         }
     } catch (...) {
@@ -2594,6 +2851,7 @@ void ScarlettDescriptorBridge::Unregister(Heap* heap)
         std::unique_lock rebindLock(heap->vaRebindDirtyMutex_);
         if (const uint64_t rem = static_cast<uint64_t>(heap->vaRebindDirtySlots_.size())) {
             heap->vaRebindDirtySlots_.clear();
+            heap->vaRebindDirtyBits_.clear();
             heap->vaRebindDirtyCount_.store(0u, std::memory_order_release);
             heap->shaderVisibleVaRebindCounter_->fetch_sub(rem, std::memory_order_release);
         }
@@ -2751,6 +3009,7 @@ void ScarlettDescriptorBridge::ClearNativeViewSlot(Heap& heap, UINT index) const
 void ScarlettDescriptorBridge::ClearInitialized(const Span& span) const
 {
     if (!span.heap) return;
+    span.heap->BumpTableMutationGen(span.index, span.count);
     const ViewRangeLocks viewLocks(span);
     ClearPendingRawRange(*span.heap, span.index, span.count);
     const bool isSampler = (span.heap->type_ == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
@@ -2984,6 +3243,7 @@ void ScarlettDescriptorBridge::CopyHeapMetadata(const Span& dest, const Span& so
 
 bool ScarlettDescriptorBridge::Copy(const Span& dest, const Span& source)
 {
+    if (dest.heap) dest.heap->BumpTableMutationGen(dest.index, dest.count);
     const bool isSampler = (dest.heap->type_ == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
     const bool preserveMirrorTokens = cpuCopyMirrorEnabled_.load(std::memory_order_acquire) &&
         (dest.heap->type_ == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || isSampler) &&

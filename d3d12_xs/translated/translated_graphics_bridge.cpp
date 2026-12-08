@@ -1,5 +1,4 @@
 #include "translated_graphics_bridge.h"
-#include "terrain_mesh_gpu_capture.h"
 #include "graphics_warm_record.h"
 #include "translated_pso_internal.h"
 #include "translated_root_signature_cache.h"
@@ -1195,8 +1194,7 @@ bool TryRecordTranslatedExecuteIndirect(
     const char** outSkipReason,
     bool clampDispatchedPso,
     bool signatureMutatesState,
-    const IndirectMeshStatistics* statistics,
-    terrain_mesh_gpu_capture::DrawCapture* capture) noexcept
+    const IndirectMeshStatistics* statistics) noexcept
 {
     if (!cmdSig || !maxCommandCount || !argumentBuffer) {
         return Skip(counters.skipInvalidDraw, "translated-invalid-execute-indirect", outSkipReason);
@@ -1230,12 +1228,6 @@ bool TryRecordTranslatedExecuteIndirect(
             BindIndexBuffer(ctx, ctx.indexBuffer);
         }
     }
-    UINT originalMeshWord = 0u;
-    const bool capturingMesh = capture && isMesh && maxCommandCount == 1u && !countBuffer &&
-        !signatureMutatesState && terrain_mesh_gpu_capture::Bind(ctx, *capture, originalMeshWord);
-    if (capturingMesh && capture->beforeDraw) {
-        capture->beforeDrawStatus = capture->beforeDraw(capture->beforeDrawContext);
-    }
     if (statistics) {
         ctx.cmdList->BeginQuery(statistics->heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, 0u);
     }
@@ -1246,7 +1238,6 @@ bool TryRecordTranslatedExecuteIndirect(
         ctx.cmdList->ResolveQueryData(statistics->heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1,
             0u, 1u, statistics->readback, statistics->offset);
     }
-    if (capturingMesh) terrain_mesh_gpu_capture::RestoreAndCopy(ctx, *capture, originalMeshWord);
     if (ctx.stateCache && signatureMutatesState) {
         // Indirect signatures with root/IA args may mutate root constants or IA views on the GPU.
         ctx.stateCache->InvalidateRootArguments();
@@ -2318,62 +2309,12 @@ const char* SelectLazyGraphicsContextTag(const PreparedGraphicsPso& prepared) no
         : "LazyTranslatedGraphicsPso";
 }
 
-HRESULT CreateTerrainProbePipeline(ID3D12Device* device, const PreparedGraphicsPso& prepared,
-                                   uint64_t packFingerprint, UINT64 shader,
-                                   ComPtr<ID3D12PipelineState>& sibling) noexcept
-{
-    using namespace terrain_mesh_gpu_capture;
-    if (!device || !prepared.isMesh || !MatchesShader(shader) || packFingerprint != kPackFingerprint) {
-        return E_INVALIDARG;
-    }
-    const auto diagnostic = DiagnosticBytecode(shader, prepared.desc.VS);
-    if (!diagnostic.BytecodeLength) return E_INVALIDARG;
-    auto desc = prepared.desc;
-    desc.VS = diagnostic;
-    desc.CachedPSO = {};
-    // Use the actual resolved graphics state and root in both the host validation
-    // and the game's private sibling. Never store the sibling in the PSO library.
-    return CreateNativeGraphicsPso(device, true, prepared.hasPs,
-        desc, prepared.depthStencil, sibling, {}, "TerrainMeshGpuCapture");
-}
-
 MaterializedGraphicsPso BuildMaterializedGraphicsPso(
     const PreparedGraphicsPso& prepared,
-    uint64_t packFingerprint,
     ComPtr<ID3D12PipelineState> built,
     bool loadedFromCache,
     bool loadedFromDedup) noexcept
 {
-    using namespace terrain_mesh_gpu_capture;
-    if (built && prepared.isMesh && prepared.plan && prepared.specOwner && (SnapshotEnabled() || Enabled())) {
-        const auto shader = ShaderPrefix(prepared.plan->primarySha256.data());
-        if (MatchesShader(shader)) {
-            PsoIdentity identity{prepared.descFingerprint};
-            try {
-                std::vector<uint8_t> bytes;
-                if (EncodeGraphicsWarmState(*prepared.specOwner, *prepared.plan, prepared.desc, prepared.depthStencil,
-                        prepared.isRectListVariant, prepared.rectListGsSignatureHash, bytes)) {
-                    identity.warmRecordSha = ComputeSha256Array(bytes.data(), bytes.size());
-                }
-                if (Enabled()) {
-                    ComPtr<ID3D12Device> device;
-                    identity.siblingStatus = built->GetDevice(IID_PPV_ARGS(device.GetAddressOf()));
-                    if (SUCCEEDED(identity.siblingStatus)) {
-                        ComPtr<ID3D12PipelineState> sibling;
-                        identity.siblingStatus =
-                            CreateTerrainProbePipeline(device.Get(), prepared, packFingerprint, shader, sibling);
-                        if (SUCCEEDED(identity.siblingStatus)) {
-                            identity.siblingStatus = sibling
-                                ? built->SetPrivateDataInterface(kSiblingGuid, sibling.Get()) : E_UNEXPECTED;
-                        }
-                    }
-                }
-            } catch (...) {
-                identity.siblingStatus = E_FAIL;
-            }
-            (void)built->SetPrivateData(kPsoIdentityGuid, sizeof(identity), &identity);
-        }
-    }
     MaterializedGraphicsPso mat{};
     mat.pipeline = std::move(built);
     mat.rootSignature = prepared.rootSignature;
@@ -2591,7 +2532,7 @@ void PublishLazyGraphicsOutcome(
     if (SUCCEEDED(hr) && built) {
         if (publish) {
             publish(S_OK, BuildMaterializedGraphicsPso(
-                prepared, pack.PackFingerprint(), std::move(built), loadedFromCache, loadedFromDedup));
+                prepared, std::move(built), loadedFromCache, loadedFromDedup));
         }
         pack.NoteExternalGraphicsPsoResult(prepared.isMesh, true, loadedFromCache);
         pack.NoteLazyMaterialized(loadedFromCache, loadedFromDedup);
@@ -2846,7 +2787,7 @@ struct LazyGraphicsPsoMaterializer::Impl {
                 library->NoteLazyMaterialized(effectiveCacheHit, loadedFromDedup);
             }
             outVariant = BuildMaterializedGraphicsPso(
-                prepared, pack.PackFingerprint(), std::move(built), effectiveCacheHit, loadedFromDedup);
+                prepared, std::move(built), effectiveCacheHit, loadedFromDedup);
         };
 
         const HRESULT execHr = cache::ExecutePsoBuildPhasesSync(
@@ -3562,9 +3503,6 @@ try
     result << "HOST_BEGIN pid=" << GetCurrentProcessId() << " targets=" << targets.size() << '\n' << std::flush;
     const auto start = std::chrono::steady_clock::now();
     HRESULT firstFailure = S_OK;
-    wchar_t validateProbe[2]{};
-    const bool validateTerrainProbe = GetEnvironmentVariableW(
-        L"PC_COMPAT_D3D12_HOST_VERIFY_TERRAIN_PROBE", validateProbe, 2u) == 1u && validateProbe[0] == L'1';
 
     auto compiler = std::make_shared<cache::AsyncPsoCompiler>(library, 0u);
     auto templateStore = std::make_shared<GraphicsTemplateStore>();
@@ -3594,20 +3532,10 @@ try
                     deviceKeep.Get(), *target, pack, std::move(tmpl),
                     activeLib ? activeLib : library.get(), allowCrossPackRebind);
             },
-            [target, elapsedMs, &doneMutex, &doneCv, &remaining, deviceKeep, validateTerrainProbe,
+            [target, elapsedMs, &doneMutex, &doneCv, &remaining,
              &firstFailure, &result, &streamOk, &pack, baseCacheDir, allowCrossPackRebind](
                 HRESULT hr, ComPtr<ID3D12PipelineState> pso,
                 bool loadedFromCache, bool) {
-                UINT64 terrainShader = 0ull;
-                if (validateTerrainProbe && SUCCEEDED(hr) && pso) {
-                    // The host warm replay owns the validated GPR identity even
-                    // when it does not publish a demand-side materialized plan.
-                    terrainShader = terrain_mesh_gpu_capture::ShaderPrefix(target->record.primary.data());
-                    ComPtr<ID3D12PipelineState> sibling;
-                    hr = CreateTerrainProbePipeline(
-                        deviceKeep.Get(), target->prepared, pack.PackFingerprint(), terrainShader, sibling);
-                    if (SUCCEEDED(hr) && !sibling) hr = E_UNEXPECTED;
-                }
                 if (SUCCEEDED(hr) && pso && allowCrossPackRebind &&
                     !baseCacheDir.empty() && target->prepared.tmpl &&
                     target->prepared.tmpl->basePlanTemplate) {
@@ -3620,10 +3548,6 @@ try
                 }
                 const std::lock_guard lock(doneMutex);
                 const double ms = elapsedMs->load(std::memory_order_relaxed);
-                if (validateTerrainProbe) {
-                    result << "PROBE_TERRAIN " << target->id << ' ' << std::hex << terrainShader
-                           << " hr=" << static_cast<uint32_t>(hr) << std::dec << '\n';
-                }
                 if (SUCCEEDED(hr) && pso) {
                     const char* status = loadedFromCache ? "cached" : "warmed";
                     result << "RESULT " << target->id << ' ' << status << ' ' << ms << '\n' << std::flush;

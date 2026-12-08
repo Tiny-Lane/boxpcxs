@@ -5,14 +5,23 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 
 namespace pc_compat {
 
 namespace {
 
-// Process-wide primary budget slot and low-level arithmetic/timing helpers live
-// in a single translation unit so static storage is never duplicated across TUs.
+using physical_budget::ClampU64;
+using physical_budget::PhysicalMemoryAccount;
+using physical_budget::PhysicalMemoryPlace;
+using physical_budget::PhysicalMemoryPool;
+using physical_budget::PhysicalMemorySnapshot;
+using physical_budget::ResourceBudgetClass;
+using physical_budget::ResourceClassBreakdown;
+using physical_budget::SatAddU64;
+using physical_budget::SatSubU64;
+
 struct PrimaryInstanceStorage {
     std::mutex mutex;
     std::weak_ptr<ScarlettVramBudget> instance;
@@ -37,52 +46,104 @@ UINT64 QueryHostTotalPhysicalMemoryBytes() noexcept
     return kTotalPhys;
 }
 
-constexpr UINT64 SatSub(UINT64 a, UINT64 b) noexcept
-{
-    return (a > b) ? (a - b) : 0ull;
-}
-
-constexpr UINT64 SatAdd(UINT64 a, UINT64 b) noexcept
-{
-    return (a > (UINT64_MAX - b)) ? UINT64_MAX : (a + b);
-}
-
-constexpr UINT64 ClampU64(UINT64 v, UINT64 lo, UINT64 hi) noexcept
-{
-    if (lo > hi) {
-        return hi;
-    }
-    return (std::max)(lo, (std::min)(v, hi));
-}
-
-void AtomicSatAdd(std::atomic<UINT64>& counter, UINT64 delta) noexcept
-{
-    UINT64 cur = counter.load(std::memory_order_relaxed);
-    for (;;) {
-        const UINT64 next = SatAdd(cur, delta);
-        if (counter.compare_exchange_weak(
-                cur, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
-            return;
-        }
-    }
-}
-
-void AtomicSatSub(std::atomic<UINT64>& counter, UINT64 delta) noexcept
-{
-    UINT64 cur = counter.load(std::memory_order_relaxed);
-    for (;;) {
-        const UINT64 next = SatSub(cur, delta);
-        if (counter.compare_exchange_weak(
-                cur, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
-            return;
-        }
-    }
-}
-
 INT64 NowMs() noexcept
 {
     const auto now = std::chrono::steady_clock::now().time_since_epoch();
     return std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
+}
+
+struct EnvU64Override {
+    bool set = false;
+    UINT64 bytes = 0ull;
+};
+
+EnvU64Override ParseEnvMiBOverride(const char* envName, UINT64 minMiB, UINT64 maxMiB) noexcept
+{
+    EnvU64Override out{};
+    char buf[64]{};
+    const DWORD len = GetEnvironmentVariableA(
+        envName, buf, static_cast<DWORD>(sizeof(buf)));
+    if (len == 0u || len >= sizeof(buf)) {
+        return out;
+    }
+    const char* p = buf;
+    while (*p == ' ' || *p == '\t') {
+        ++p;
+    }
+    if (*p < '0' || *p > '9') {
+        return out;
+    }
+    UINT64 value = 0ull;
+    while (*p >= '0' && *p <= '9') {
+        const UINT64 digit = static_cast<UINT64>(*p - '0');
+        if (value > (UINT64_MAX - digit) / 10ull) {
+            value = maxMiB;
+            break;
+        }
+        value = value * 10ull + digit;
+        ++p;
+    }
+    while (*p == ' ' || *p == '\t') {
+        ++p;
+    }
+    if (*p != '\0') {
+        return out;
+    }
+    if (value < minMiB) {
+        value = minMiB;
+    }
+    if (value > maxMiB) {
+        value = maxMiB;
+    }
+    out.set = true;
+    out.bytes = value * ScarlettVramBudget::kMiB;
+    return out;
+}
+
+UINT64 QueryEnvCardBudgetOverrideBytes() noexcept
+{
+    static const EnvU64Override kOverride =
+        ParseEnvMiBOverride("PC_COMPAT_CARD_BUDGET_MB", 256ull, 1024ull * 1024ull);
+    return kOverride.set ? kOverride.bytes : 0ull;
+}
+
+UINT64 QueryEnvTargetOverrideBytes() noexcept
+{
+    static const EnvU64Override kOverride =
+        ParseEnvMiBOverride("PC_COMPAT_VRAM_TARGET_MB", 256ull, 1024ull * 1024ull);
+    return kOverride.set ? kOverride.bytes : 0ull;
+}
+
+EnvU64Override QueryEnvKeptCacheLimitOverride() noexcept
+{
+    static const EnvU64Override kOverride =
+        ParseEnvMiBOverride("PC_COMPAT_KEPT_MIPS_MB", 0ull, 1024ull * 1024ull);
+    return kOverride;
+}
+
+// -1 = unset, 0 = force disabled, 1 = force enabled.
+int8_t QueryEnvAliasShareOverride() noexcept
+{
+    static const int8_t kOverride = []() noexcept -> int8_t {
+        char buf[16]{};
+        const DWORD len = GetEnvironmentVariableA(
+            "PC_COMPAT_ALIAS_SHARE", buf, static_cast<DWORD>(sizeof(buf)));
+        if (len == 1u) {
+            if (buf[0] == '1') {
+                return 1;
+            }
+            if (buf[0] == '0') {
+                return 0;
+            }
+        }
+        return -1;
+    }();
+    return kOverride;
+}
+
+constexpr double BytesToMiB(UINT64 bytes) noexcept
+{
+    return static_cast<double>(bytes) / (1024.0 * 1024.0);
 }
 
 }  // namespace
@@ -94,63 +155,48 @@ INT64 NowMs() noexcept
 struct ScarlettVramBudget::TelemetrySnapshot {
     bool isUma = false;
     bool isCacheCoherentUma = false;
-    UINT64 dedicatedBytes = 0;
-    UINT64 sharedBytes = 0;
+    UINT64 dedicatedBytes = 0ull;
+    UINT64 sharedBytes = 0ull;
     bool dxgiLocalBudgetKnown = false;
-    UINT64 dxgiLocalBudget = 0;
-    UINT64 dxgiLocalUsage = 0;
-    UINT64 liveSrvAtLocalPoll = 0;
+    UINT64 dxgiLocalBudget = 0ull;
+    UINT64 dxgiLocalUsage = 0ull;
+    UINT64 liveSrvAtLocalPoll = 0ull;
     bool dxgiNonLocalBudgetKnown = false;
-    UINT64 dxgiNonLocalBudget = 0;
-    UINT64 dxgiNonLocalUsage = 0;
-    UINT64 liveUmaL1 = 0;
-    UINT64 liveUmaL0 = 0;
-    UINT64 liveLazyDeferredUma = 0;
-    UINT64 liveSrvTexL1 = 0;
-    UINT64 liveInternalL1 = 0;
-    UINT64 liveStaticGeoGpuUpload = 0;
-    UINT64 liveStagingL0 = 0;
-    UINT64 liveInPlaceHeap = 0;
-    UINT64 liveHwRtL1 = 0;
+    UINT64 dxgiNonLocalBudget = 0ull;
+    UINT64 dxgiNonLocalUsage = 0ull;
+    UINT64 streamedHeapsAtLook = 0ull;
+    PhysicalMemorySnapshot physical{};
+    UINT64 liveUmaL1 = 0ull;
+    UINT64 liveUmaL0 = 0ull;
+    UINT64 liveLazyDeferredUma = 0ull;
+    UINT64 liveSrvTexL1 = 0ull;
+    UINT64 liveInternalL1 = 0ull;
+    UINT64 liveGeometryCard = 0ull;
+    UINT64 liveStagingL0 = 0ull;
+    UINT64 liveInPlaceHeap = 0ull;
+    UINT64 liveHwRtL1 = 0ull;
+    UINT64 liveAliasPoolCard = 0ull;
 
-    bool ShouldEnforceXssPartitionCeilings() const noexcept
+    UINT64 TrackedCardTotal() const noexcept
     {
-        static const bool s_envXss = []() noexcept -> bool {
-            char buf[32]{};
-            const DWORD len = GetEnvironmentVariableA(
-                "PC_COMPAT_CONSOLE_PROFILE", buf, static_cast<DWORD>(sizeof(buf)));
-            if (len > 0u && len < sizeof(buf)) {
-                return _stricmp(buf, "XSS") == 0 || _stricmp(buf, "Lockhart") == 0;
-            }
-            return false;
-        }();
-        if (s_envXss || isUma) {
-            return true;
-        }
-        return dedicatedBytes == 0ull || dedicatedBytes <= 8704ull * kMiB;
+        return physical.TotalBytes(PhysicalMemoryPlace::Card);
     }
 
-    UINT64 LiveUmaNonSrvTotal() const noexcept
+    UINT64 TrackedPcTotal() const noexcept
     {
-        return SatAdd(
-            SatAdd(SatAdd(SatAdd(SatAdd(liveUmaL1, liveUmaL0), liveStagingL0), liveInternalL1), liveHwRtL1),
-            liveStaticGeoGpuUpload);
+        return physical.TotalBytes(PhysicalMemoryPlace::Pc);
     }
 
     UINT64 EstimatedLocalNonSrv() const noexcept
     {
-        const UINT64 tracked = isUma
-            ? LiveUmaNonSrvTotal()
-            : SatAdd(SatAdd(SatAdd(liveUmaL1, liveInternalL1), liveHwRtL1), liveStaticGeoGpuUpload);
-        // Use SRV bytes from the same poll. A free between polls must not
-        // reclassify the released texture bytes as permanent non-SRV use.
-        const UINT64 sampledNonSrv = SatSub(dxgiLocalUsage, liveSrvAtLocalPoll);
-        return (std::max)(tracked, sampledNonSrv);
-    }
-
-    UINT64 EstimatedLocalUsage() const noexcept
-    {
-        return (std::max)(dxgiLocalUsage, SatAdd(EstimatedLocalNonSrv(), liveSrvTexL1));
+        const UINT64 trackedTotal = isUma
+            ? SatAddU64(TrackedCardTotal(), TrackedPcTotal())
+            : TrackedCardTotal();
+        const UINT64 trackedNonSrv = SatSubU64(trackedTotal, liveSrvTexL1);
+        // Use SRV bytes from the same DXGI poll so a free between polls does not
+        // reclassify released textures as permanent non-SRV usage.
+        const UINT64 sampledNonSrv = SatSubU64(dxgiLocalUsage, liveSrvAtLocalPoll);
+        return (std::max)(trackedNonSrv, sampledNonSrv);
     }
 };
 
@@ -158,7 +204,15 @@ struct ScarlettVramBudget::TelemetrySnapshot {
 // Lifecycle and primary instance registry
 // ---------------------------------------------------------------------------
 
-ScarlettVramBudget::ScarlettVramBudget() noexcept = default;
+ScarlettVramBudget::ScarlettVramBudget() noexcept
+{
+    try {
+        account_ = std::make_shared<PhysicalMemoryAccount>();
+    } catch (...) {
+        account_.reset();
+    }
+}
+
 ScarlettVramBudget::~ScarlettVramBudget() noexcept = default;
 
 void ScarlettVramBudget::SetPrimaryInstance(
@@ -177,35 +231,44 @@ std::shared_ptr<ScarlettVramBudget> ScarlettVramBudget::GetPrimaryInstance() noe
 }
 
 // ---------------------------------------------------------------------------
-// Initialization, DXGI refresh, and public budget queries
+// Initialization, frame boundary, overrides, and DXGI refresh
 // ---------------------------------------------------------------------------
 
 void ScarlettVramBudget::Initialize(const AdapterMemoryConfig& config)
 {
-    bool hasAdapter = false;
+    bool hasTelemetrySource = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         config_ = config;
         config_.isCacheCoherentUma = config.isUma && config.isCacheCoherentUma;
         dxgiLocalBudgetKnown_ = false;
-        dxgiLocalBudgetBytes_ = 0;
-        dxgiLocalUsageBytes_ = 0;
-        liveSrvAtLocalPollBytes_ = 0;
+        dxgiLocalBudgetBytes_ = 0ull;
+        dxgiLocalUsageBytes_ = 0ull;
+        liveSrvAtLocalPollBytes_ = 0ull;
         dxgiNonLocalBudgetKnown_ = false;
-        dxgiNonLocalBudgetBytes_ = 0;
-        dxgiNonLocalUsageBytes_ = 0;
+        dxgiNonLocalBudgetBytes_ = 0ull;
+        dxgiNonLocalUsageBytes_ = 0ull;
         hasPolledDxgi_ = false;
+        hasLooked_.store(false, std::memory_order_release);
+        lastLookFrame_.store(currentFrameIndex_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        streamedHeapsAtLookBytes_ = account_ ? account_->StreamedHeapTotalBytes() : 0ull;
         lastPollMs_.store(0, std::memory_order_relaxed);
+        placedSinceLookBytes_.store(0ull, std::memory_order_relaxed);
+        aliasShareDecision_.store(-1, std::memory_order_relaxed);
         lastReclaimMs_.store(-1, std::memory_order_relaxed);
-        lastReclaimSrvExcessBytes_.store(0ull, std::memory_order_relaxed);
-        lastReclaimWasDxgiCritical_.store(false, std::memory_order_relaxed);
+        lastReclaimExcessBytes_.store(0ull, std::memory_order_relaxed);
         lastReclaimNoProgress_.store(false, std::memory_order_relaxed);
-        hasAdapter = (config_.adapter3 != nullptr);
-        canPollDxgi_.store(hasAdapter, std::memory_order_release);
+        hasTelemetrySource = config_.memoryProvider.IsValid() || (config_.adapter3 != nullptr);
+        canPollDxgi_.store(hasTelemetrySource, std::memory_order_release);
     }
-    if (hasAdapter) {
+    if (hasTelemetrySource) {
         RefreshMemoryInfo(true);
     }
+}
+
+void ScarlettVramBudget::BeginFrame(UINT64 frameIndex) noexcept
+{
+    currentFrameIndex_.store(frameIndex, std::memory_order_release);
 }
 
 bool ScarlettVramBudget::RefreshMemoryInfo(bool force)
@@ -213,36 +276,477 @@ bool ScarlettVramBudget::RefreshMemoryInfo(bool force)
     return RefreshMemoryInfoImpl(force);
 }
 
+void ScarlettVramBudget::SetCardBudgetOverrideBytes(UINT64 budgetBytes) noexcept
+{
+    cardBudgetOverrideBytes_.store(budgetBytes, std::memory_order_release);
+    aliasShareDecision_.store(-1, std::memory_order_release);
+}
+
+void ScarlettVramBudget::SetTargetOverrideBytes(UINT64 targetBytes) noexcept
+{
+    targetOverrideBytes_.store(targetBytes, std::memory_order_release);
+}
+
+void ScarlettVramBudget::SetKeptCacheLimitOverrideBytes(UINT64 limitBytes) noexcept
+{
+    keptCacheLimitOverrideBytes_.store(limitBytes, std::memory_order_release);
+}
+
+void ScarlettVramBudget::SetMemoryInfoProvider(DxgiMemoryInfoProvider provider)
+{
+    bool hasTelemetrySource = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        config_.memoryProvider = provider;
+        dxgiLocalBudgetKnown_ = false;
+        dxgiLocalBudgetBytes_ = 0ull;
+        dxgiLocalUsageBytes_ = 0ull;
+        liveSrvAtLocalPollBytes_ = 0ull;
+        dxgiNonLocalBudgetKnown_ = false;
+        dxgiNonLocalBudgetBytes_ = 0ull;
+        dxgiNonLocalUsageBytes_ = 0ull;
+        hasPolledDxgi_ = false;
+        hasLooked_.store(false, std::memory_order_release);
+        streamedHeapsAtLookBytes_ = account_ ? account_->StreamedHeapTotalBytes() : 0ull;
+        lastPollMs_.store(0, std::memory_order_relaxed);
+        placedSinceLookBytes_.store(0ull, std::memory_order_release);
+        aliasShareDecision_.store(-1, std::memory_order_release);
+        hasTelemetrySource = config_.memoryProvider.IsValid() || (config_.adapter3 != nullptr);
+        canPollDxgi_.store(hasTelemetrySource, std::memory_order_release);
+    }
+    if (hasTelemetrySource) {
+        RefreshMemoryInfoImpl(true);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unified Physical Budget & 4-Class Policy API (P1-M5)
+// ---------------------------------------------------------------------------
+
+CardBudgetFigures ScarlettVramBudget::QueryCardFigures(bool forceDxgiRefresh) const
+{
+    RefreshMemoryInfoImpl(forceDxgiRefresh);
+    const TelemetrySnapshot snap = CaptureTelemetry();
+    return BuildFiguresFromSnapshot(snap);
+}
+
+UINT64 ScarlettVramBudget::UnifiedTargetBytes(bool forceDxgiRefresh) const
+{
+    return QueryCardFigures(forceDxgiRefresh).TargetBytes();
+}
+
+UINT64 ScarlettVramBudget::UnifiedReserveBytes(bool forceDxgiRefresh) const
+{
+    return QueryCardFigures(forceDxgiRefresh).ReserveBytes();
+}
+
+UINT64 ScarlettVramBudget::EffectiveKeptLimitOverrideBytes() const noexcept
+{
+    const UINT64 runtimeOverride = keptCacheLimitOverrideBytes_.load(std::memory_order_acquire);
+    if (runtimeOverride > 0ull) {
+        return runtimeOverride;
+    }
+    const EnvU64Override envOverride = QueryEnvKeptCacheLimitOverride();
+    return envOverride.set ? envOverride.bytes : 0ull;
+}
+
+UINT64 ScarlettVramBudget::ComputeKeptCacheLimitFromFigures(
+    const CardBudgetFigures& fig) const noexcept
+{
+    if (!fig.valid) {
+        return 0ull;
+    }
+    const UINT64 runtimeOverride = keptCacheLimitOverrideBytes_.load(std::memory_order_acquire);
+    if (runtimeOverride > 0ull) {
+        return runtimeOverride;
+    }
+    const EnvU64Override envOverride = QueryEnvKeptCacheLimitOverride();
+    if (envOverride.set) {
+        return envOverride.bytes;
+    }
+    return fig.KeptCacheLimitBytes();
+}
+
+UINT64 ScarlettVramBudget::ComputeKeptCacheLimitBytes(bool forceDxgiRefresh) const
+{
+    const CardBudgetFigures fig = QueryCardFigures(forceDxgiRefresh);
+    return ComputeKeptCacheLimitFromFigures(fig);
+}
+
+CacheTrimDecision ScarlettVramBudget::ComputeKeptCacheTrimDecision(
+    UINT64 currentKeptBytes,
+    UINT64 currentStreamedFreeBytes,
+    UINT64 goingBytes,
+    bool forceDxgiRefresh) const
+{
+    const CardBudgetFigures fig = QueryCardFigures(forceDxgiRefresh);
+    const UINT64 runtimeOverride = keptCacheLimitOverrideBytes_.load(std::memory_order_acquire);
+    if (runtimeOverride == 0ull) {
+        const EnvU64Override envOverride = QueryEnvKeptCacheLimitOverride();
+        if (envOverride.set && envOverride.bytes == 0ull) {
+            CacheTrimDecision d{};
+            d.keptCapBytes = 0ull;
+            d.excessOverCapBytes = currentKeptBytes;
+            d.pressureAskBytes = fig.CacheReclaimAskBytes();
+            d.totalDropBytes = currentKeptBytes;
+            d.targetKeptBytes = 0ull;
+            d.shouldTrimKept = (currentKeptBytes > 0ull);
+            d.shouldReleaseEmptySubHeaps = fig.IsVramTight() || fig.IsOverTarget();
+            return d;
+        }
+    }
+    return ComputeCacheTrimFromFigures(
+        fig,
+        EffectiveKeptLimitOverrideBytes(),
+        currentKeptBytes,
+        currentStreamedFreeBytes,
+        goingBytes);
+}
+
+bool ScarlettVramBudget::MayGrowStreamedHeaps(UINT64 upcomingHeapBytes) const
+{
+    RefreshMemoryInfoImpl(false);
+    const TelemetrySnapshot snap = CaptureTelemetry();
+    const CardBudgetFigures fig = BuildFiguresFromSnapshot(snap);
+    if (!fig.valid) {
+        return true;
+    }
+    const UINT64 currentStreamedHeaps = snap.physical.streamedHeapTotalBytes;
+    const UINT64 grownSinceLook = SatSubU64(currentStreamedHeaps, snap.streamedHeapsAtLook);
+    return SatAddU64(SatAddU64(fig.usedBytes, grownSinceLook), upcomingHeapBytes) <=
+           fig.TargetBytes();
+}
+
+bool ScarlettVramBudget::MayPlaceInL1(UINT64 bytes) const
+{
+    const CardBudgetFigures fig = QueryCardFigures(false);
+    if (!fig.valid) {
+        return true;
+    }
+    const UINT64 limit = fig.PlaceableL1LimitBytes();
+    UINT64 cur = placedSinceLookBytes_.load(std::memory_order_relaxed);
+    for (;;) {
+        const UINT64 projected = SatAddU64(SatAddU64(fig.usedBytes, cur), bytes);
+        if (projected > limit) {
+            return false;
+        }
+        const UINT64 next = SatAddU64(cur, bytes);
+        if (placedSinceLookBytes_.compare_exchange_weak(
+                cur, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            return true;
+        }
+    }
+}
+
+bool ScarlettVramBudget::CanPlaceInL1Peek(UINT64 bytes) const
+{
+    const CardBudgetFigures fig = QueryCardFigures(false);
+    if (!fig.valid) {
+        return true;
+    }
+    const UINT64 placedSince = placedSinceLookBytes_.load(std::memory_order_acquire);
+    return SatAddU64(SatAddU64(fig.usedBytes, placedSince), bytes) <= fig.PlaceableL1LimitBytes();
+}
+
+bool ScarlettVramBudget::MayAllocatePool(PhysicalMemoryPool pool, UINT64 bytes) const
+{
+    switch (ClassifyPoolBudgetClass(pool)) {
+    case ResourceBudgetClass::Required:
+    case ResourceBudgetClass::TitleDemand:
+        // Required is NEVER refused; TitleDemand is bounded by title streaming
+        // with ZERO forced eviction or allocation refusal.
+        return true;
+    case ResourceBudgetClass::Placeable:
+        return MayPlaceInL1(bytes);
+    case ResourceBudgetClass::Cache:
+        return MayGrowStreamedHeaps(bytes);
+    default:
+        return true;
+    }
+}
+
+bool ScarlettVramBudget::ShouldShareAliasPool() const
+{
+    const int8_t envOvr = QueryEnvAliasShareOverride();
+    if (envOvr >= 0) {
+        return envOvr != 0;
+    }
+    const int8_t latched = aliasShareDecision_.load(std::memory_order_acquire);
+    if (latched >= 0) {
+        return latched != 0;
+    }
+    const CardBudgetFigures fig = QueryCardFigures(false);
+    if (!fig.valid) {
+        return false;
+    }
+    const int8_t computed = (fig.budgetBytes < CardBudgetFigures::kAliasShareUnderBytes) ? 1 : 0;
+    int8_t expected = -1;
+    if (aliasShareDecision_.compare_exchange_strong(
+            expected, computed, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        return computed != 0;
+    }
+    return expected != 0;
+}
+
+// ---------------------------------------------------------------------------
+// Single True-Physical Accounting & COM Lease Tagging
+// ---------------------------------------------------------------------------
+
+HRESULT ScarlettVramBudget::TagCommittedResource(
+    ID3D12Device* device,
+    ID3D12Resource* resource,
+    const D3D12_HEAP_PROPERTIES& heapProps,
+    PhysicalMemoryPool pool,
+    UINT64 knownBytes) const noexcept
+{
+    return PhysicalAllocationLeaseTag::TagCommittedResource(
+        account_, device, resource, heapProps, pool, knownBytes);
+}
+
+HRESULT ScarlettVramBudget::TagCommittedResource(
+    ID3D12Device* device,
+    ID3D12Resource* resource,
+    PhysicalMemoryPool pool,
+    UINT64 knownBytes) const noexcept
+{
+    return PhysicalAllocationLeaseTag::TagCommittedResource(
+        account_, device, resource, pool, knownBytes);
+}
+
+HRESULT ScarlettVramBudget::TagWholeHeap(
+    ID3D12Heap* heap,
+    PhysicalMemoryPool pool) const noexcept
+{
+    return PhysicalAllocationLeaseTag::TagWholeHeap(account_, heap, pool);
+}
+
+HRESULT ScarlettVramBudget::TagSubHeap(
+    ID3D12Heap* heap,
+    PhysicalMemoryPlace place,
+    UINT64 knownBytes) const noexcept
+{
+    return PhysicalAllocationLeaseTag::TagSubHeap(account_, heap, place, knownBytes);
+}
+
+HRESULT ScarlettVramBudget::TagStreamedSubHeap(
+    ID3D12Heap* heap,
+    UINT64 knownBytes) const noexcept
+{
+    return PhysicalAllocationLeaseTag::TagStreamedSubHeap(account_, heap, knownBytes);
+}
+
+void ScarlettVramBudget::RecordSubHeapPieceAlloc(
+    PhysicalMemoryPool pool,
+    PhysicalMemoryPlace place,
+    UINT64 bytes) noexcept
+{
+    if (account_) {
+        account_->RecordSubHeapPieceAlloc(pool, place, bytes);
+    }
+}
+
+void ScarlettVramBudget::RecordSubHeapPieceFree(
+    PhysicalMemoryPool pool,
+    PhysicalMemoryPlace place,
+    UINT64 bytes) noexcept
+{
+    if (account_) {
+        account_->RecordSubHeapPieceFree(pool, place, bytes);
+    }
+}
+
+void ScarlettVramBudget::SetKeptCacheBytes(UINT64 bytes) noexcept
+{
+    if (account_) {
+        account_->SetKeptCacheBytes(bytes);
+    }
+}
+
+void ScarlettVramBudget::RecordKeptCacheDropped(UINT64 count, UINT64 bytes) noexcept
+{
+    if (count > 0ull) {
+        keptDroppedCount_.fetch_add(count, std::memory_order_relaxed);
+    }
+    if (bytes > 0ull) {
+        keptDroppedBytes_.fetch_add(bytes, std::memory_order_relaxed);
+    }
+}
+
+void ScarlettVramBudget::RecordStreamedPlacement(
+    bool small4k,
+    UINT64 savedBytes,
+    bool pastTarget,
+    bool ownHeap) noexcept
+{
+    streamedPlacedCount_.fetch_add(1ull, std::memory_order_relaxed);
+    if (small4k) {
+        streamedPlacedSmall4kCount_.fetch_add(1ull, std::memory_order_relaxed);
+        if (savedBytes > 0ull) {
+            streamedPlacedSmallSavedBytes_.fetch_add(savedBytes, std::memory_order_relaxed);
+        }
+    }
+    if (pastTarget) {
+        streamedPastTargetCount_.fetch_add(1ull, std::memory_order_relaxed);
+    }
+    if (ownHeap) {
+        streamedOwnHeapCount_.fetch_add(1ull, std::memory_order_relaxed);
+    }
+}
+
+PhysicalMemorySnapshot ScarlettVramBudget::SnapshotPhysicalAccount() const noexcept
+{
+    return account_ ? account_->Snapshot() : PhysicalMemorySnapshot{};
+}
+
+BudgetEventCounters ScarlettVramBudget::SnapshotEventCounters(bool reset) const noexcept
+{
+    const auto readOrSwap = [reset](std::atomic<UINT64>& c) noexcept -> UINT64 {
+        return reset ? c.exchange(0ull, std::memory_order_relaxed)
+                     : c.load(std::memory_order_relaxed);
+    };
+    BudgetEventCounters out{};
+    out.looks = readOrSwap(looksCount_);
+    out.looksOverTarget = readOrSwap(looksOverTargetCount_);
+    out.keptDroppedCount = readOrSwap(keptDroppedCount_);
+    out.keptDroppedBytes = readOrSwap(keptDroppedBytes_);
+    out.streamedPastTarget = readOrSwap(streamedPastTargetCount_);
+    out.streamedOwnHeap = readOrSwap(streamedOwnHeapCount_);
+    out.streamedPlaced = readOrSwap(streamedPlacedCount_);
+    out.streamedPlacedSmall4k = readOrSwap(streamedPlacedSmall4kCount_);
+    out.streamedPlacedSmallSavedBytes = readOrSwap(streamedPlacedSmallSavedBytes_);
+    return out;
+}
+
+bool ScarlettVramBudget::FormatTelemetrySummary(
+    char* outBuf,
+    size_t outBufBytes,
+    bool resetCounters) const noexcept
+{
+    if (!outBuf || outBufBytes == 0u) {
+        return false;
+    }
+    RefreshMemoryInfoImpl(false);
+    const TelemetrySnapshot snap = CaptureTelemetry();
+    const CardBudgetFigures fig = BuildFiguresFromSnapshot(snap);
+    const BudgetEventCounters ev = SnapshotEventCounters(resetCounters);
+    const ResourceClassBreakdown cls = snap.physical.ComputeCardClassBreakdown(fig.usedBytes);
+
+    const UINT64 target = fig.TargetBytes();
+    const UINT64 reserve = fig.ReserveBytes();
+    const UINT64 keptCap = ComputeKeptCacheLimitFromFigures(fig);
+    const bool over = fig.valid && fig.usedBytes > target;
+    const UINT64 delta = over ? SatSubU64(fig.usedBytes, target) : SatSubU64(target, fig.usedBytes);
+
+    const auto& p = snap.physical;
+    const UINT64 cardTotal = p.TotalBytes(PhysicalMemoryPlace::Card);
+    const UINT64 pcTotal = p.TotalBytes(PhysicalMemoryPlace::Pc);
+    const UINT64 cardFree = p.subHeapFreeBytes[static_cast<size_t>(PhysicalMemoryPlace::Card)];
+    const UINT64 pcFree = p.subHeapFreeBytes[static_cast<size_t>(PhysicalMemoryPlace::Pc)];
+
+    const int n = std::snprintf(
+        outBuf, outBufBytes,
+        "[pc_compat][vram_budget_telemetry] "
+        "dxgiLocal=%.1f/%.1fMB target=%.1fMB(%s%.1fMB) resv=%.1fMB "
+        "dxgiNonLocal=%.1f/%.1fMB "
+        "cls(cache=%.1f place=%.1f demand=%.1f req=%.1f unattr=%.1f) "
+        "card=%.1fMB(free=%.1f strm=%.1f tex=%.1f alias=%.1f geo=%.1f rt=%.1f cp=%.1f bind=%.1f fed=%.1f up=%.1f) "
+        "pc=%.1fMB(free=%.1f cp=%.1f up=%.1f rb=%.1f bind=%.1f fed=%.1f) "
+        "kept=%.1f/%.1fMB drop=%llu/%.1fMB looksOver=%llu/%llu",
+        BytesToMiB(fig.usedBytes),
+        BytesToMiB(fig.budgetBytes),
+        BytesToMiB(target),
+        over ? "+" : "-",
+        BytesToMiB(delta),
+        BytesToMiB(reserve),
+        BytesToMiB(fig.nonLocalUsedBytes),
+        BytesToMiB(fig.nonLocalBudgetBytes),
+        BytesToMiB(cls.cacheBytes),
+        BytesToMiB(cls.placeableBytes),
+        BytesToMiB(cls.titleDemandBytes),
+        BytesToMiB(cls.requiredBytes),
+        BytesToMiB(cls.unattributedCardBytes),
+        BytesToMiB(cardTotal),
+        BytesToMiB(cardFree),
+        BytesToMiB(p.PoolBytes(PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card)),
+        BytesToMiB(p.PoolBytes(PhysicalMemoryPool::Textures, PhysicalMemoryPlace::Card)),
+        BytesToMiB(p.PoolBytes(PhysicalMemoryPool::AliasPool, PhysicalMemoryPlace::Card)),
+        BytesToMiB(p.PoolBytes(PhysicalMemoryPool::Geometry, PhysicalMemoryPlace::Card)),
+        BytesToMiB(p.PoolBytes(PhysicalMemoryPool::RayTracing, PhysicalMemoryPlace::Card)),
+        BytesToMiB(p.PoolBytes(PhysicalMemoryPool::Copies, PhysicalMemoryPlace::Card)),
+        BytesToMiB(p.PoolBytes(PhysicalMemoryPool::Bind, PhysicalMemoryPlace::Card)),
+        BytesToMiB(p.PoolBytes(PhysicalMemoryPool::FedHeap, PhysicalMemoryPlace::Card)),
+        BytesToMiB(p.PoolBytes(PhysicalMemoryPool::Upload, PhysicalMemoryPlace::Card)),
+        BytesToMiB(pcTotal),
+        BytesToMiB(pcFree),
+        BytesToMiB(p.PoolBytes(PhysicalMemoryPool::Copies, PhysicalMemoryPlace::Pc)),
+        BytesToMiB(p.PoolBytes(PhysicalMemoryPool::Upload, PhysicalMemoryPlace::Pc)),
+        BytesToMiB(p.PoolBytes(PhysicalMemoryPool::ReadBack, PhysicalMemoryPlace::Pc)),
+        BytesToMiB(p.PoolBytes(PhysicalMemoryPool::Bind, PhysicalMemoryPlace::Pc)),
+        BytesToMiB(p.PoolBytes(PhysicalMemoryPool::FedHeap, PhysicalMemoryPlace::Pc)),
+        BytesToMiB(p.keptCacheBytes),
+        BytesToMiB(keptCap),
+        static_cast<unsigned long long>(ev.keptDroppedCount),
+        BytesToMiB(ev.keptDroppedBytes),
+        static_cast<unsigned long long>(ev.looksOverTarget),
+        static_cast<unsigned long long>(ev.looks));
+    if (n < 0 || static_cast<size_t>(n) >= outBufBytes) {
+        outBuf[outBufBytes - 1u] = '\0';
+        return false;
+    }
+    if (p.untaggedObjects > 0ull) {
+        const size_t used = static_cast<size_t>(n);
+        const int extra = std::snprintf(
+            outBuf + used, outBufBytes - used,
+            " untag=%llu", static_cast<unsigned long long>(p.untaggedObjects));
+        if (extra < 0 || used + static_cast<size_t>(extra) >= outBufBytes) {
+            outBuf[outBufBytes - 1u] = '\0';
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string ScarlettVramBudget::FormatTelemetrySummary(bool resetCounters) const
+{
+    char buf[1024]{};
+    (void)FormatTelemetrySummary(buf, sizeof(buf), resetCounters);
+    return std::string(buf);
+}
+
+// ---------------------------------------------------------------------------
+// Unified-target dynamic policy helpers
+// ---------------------------------------------------------------------------
+
 UINT64 ScarlettVramBudget::ComputeDynamicSrvTextureCapBytes(bool forceDxgiRefresh) const
 {
     RefreshMemoryInfoImpl(forceDxgiRefresh);
     const TelemetrySnapshot snap = CaptureTelemetry();
-    return ComputeSrvCapFromSnapshot(snap, 0ull);
-}
-
-UINT64 ScarlettVramBudget::ComputeSrvWorkingSetFloorBytes() const noexcept
-{
-    const TelemetrySnapshot snap = CaptureTelemetry();
-    if (snap.isUma) {
-        return kUmaSrvMinCapBytes;
-    }
-    const UINT64 target = ComputeSrvTargetL1FromSnapshot(snap);
-    return ComputeDiscreteSrvFloorFromSnapshot(snap, target);
+    const CardBudgetFigures fig = BuildFiguresFromSnapshot(snap);
+    return ComputeSrvCapFromSnapshot(snap, fig, 0ull);
 }
 
 bool ScarlettVramBudget::IsL1UnderPressure() const
 {
     RefreshMemoryInfoImpl(false);
     const TelemetrySnapshot snap = CaptureTelemetry();
-    return IsL1UnderPressureFromSnapshot(snap);
+    const CardBudgetFigures fig = BuildFiguresFromSnapshot(snap);
+    return fig.IsOverTarget();
 }
 
 bool ScarlettVramBudget::HasLocalUploadRoom(UINT64 allocationBytes) const
 {
     RefreshMemoryInfoImpl(false);
-    const auto snap = CaptureTelemetry();
-    const UINT64 uploadHeadroom = AvailableLocalUploadHeadroomFromSnapshot(snap);
-    return !snap.isUma && uploadHeadroom > 0ull && allocationBytes <= uploadHeadroom;
+    const TelemetrySnapshot snap = CaptureTelemetry();
+    if (snap.isUma) {
+        return false;
+    }
+    const CardBudgetFigures fig = BuildFiguresFromSnapshot(snap);
+    if (!fig.valid) {
+        return true;
+    }
+    const UINT64 placedSince = placedSinceLookBytes_.load(std::memory_order_acquire);
+    return SatAddU64(SatAddU64(fig.usedBytes, placedSince), allocationBytes) <=
+           fig.PlaceableL1LimitBytes();
 }
 
 ScarlettVramBudget::DynamicBudgetThresholds ScarlettVramBudget::ComputeDynamicBudgetThresholds(
@@ -251,15 +755,25 @@ ScarlettVramBudget::DynamicBudgetThresholds ScarlettVramBudget::ComputeDynamicBu
     bool forceDxgiRefresh) const
 {
     RefreshMemoryInfoImpl(forceDxgiRefresh);
-    const auto snap = CaptureTelemetry();
-    return ComputeDynamicBudgetThresholdsFromSnapshot(snap, barSlabBytes, hostPhysicalRamBytes);
+    const TelemetrySnapshot snap = CaptureTelemetry();
+    const CardBudgetFigures fig = BuildFiguresFromSnapshot(snap);
+    return ComputeDynamicBudgetThresholdsFromSnapshot(snap, fig, barSlabBytes, hostPhysicalRamBytes);
 }
 
 bool ScarlettVramBudget::IsSrvCacheUnderPressure() const
 {
     RefreshMemoryInfoImpl(false);
     const TelemetrySnapshot snap = CaptureTelemetry();
-    return IsSrvCacheUnderPressureFromSnapshot(snap);
+    const CardBudgetFigures fig = BuildFiguresFromSnapshot(snap);
+    return fig.IsVramTight();
+}
+
+bool ScarlettVramBudget::IsNonLocalUnderPressure(UINT64 upcomingL0Bytes) const
+{
+    RefreshMemoryInfoImpl(false);
+    const TelemetrySnapshot snap = CaptureTelemetry();
+    const CardBudgetFigures fig = BuildFiguresFromSnapshot(snap);
+    return IsL0UnderPressureFromSnapshot(snap, fig, upcomingL0Bytes);
 }
 
 ScarlettVramBudget::SmoothColdTrimPlan ScarlettVramBudget::ComputeSmoothColdTrimPlan(
@@ -267,34 +781,77 @@ ScarlettVramBudget::SmoothColdTrimPlan ScarlettVramBudget::ComputeSmoothColdTrim
 {
     RefreshMemoryInfoImpl(forceDxgiRefresh);
     const TelemetrySnapshot snap = CaptureTelemetry();
-    return ComputeSmoothColdTrimPlanFromSnapshot(snap);
+    const CardBudgetFigures fig = BuildFiguresFromSnapshot(snap);
+
+    SmoothColdTrimPlan plan{};
+    plan.pressurePercent = ComputeLocalPressurePercentFromSnapshot(snap, fig);
+    if (fig.valid && fig.budgetBytes > 0ull) {
+        const UINT64 usageKiB = fig.usedBytes / kKiB;
+        const UINT64 budgetKiB = (std::max)(1ull, fig.budgetBytes / kKiB);
+        plan.actualLocalPercent = (usageKiB >= budgetKiB)
+            ? 100ull
+            : ((usageKiB * 100ull) / budgetKiB);
+    } else {
+        plan.actualLocalPercent = plan.pressurePercent;
+    }
+    plan.nonLocalPressurePercent = ComputeNonLocalPressurePercentFromSnapshot(snap);
+    plan.nonLocalSpillActive =
+        !snap.isUma && plan.nonLocalPressurePercent >= kDxgiNonLocalPressurePercent;
+
+    // Class 1 (Cache) ONLY: kept unreferenced mip/texture caches + excess empty heaps.
+    // ZERO forced eviction of live TitleDemand/Placeable/Required resources.
+    plan.cacheTrim = ComputeCacheTrimFromFigures(
+        fig,
+        EffectiveKeptLimitOverrideBytes(),
+        snap.physical.keptCacheBytes,
+        snap.physical.streamedHeapFreeBytes,
+        0ull);
+    if (plan.cacheTrim.shouldTrimKept) {
+        plan.shouldTrimColdSrv = true;
+        plan.shouldDrainRetired = true;
+        plan.maxTrimStepBytes = plan.cacheTrim.totalDropBytes;
+        plan.targetSrvTexBytes = SatSubU64(snap.liveSrvTexL1, plan.cacheTrim.totalDropBytes);
+    } else if (plan.cacheTrim.shouldReleaseEmptySubHeaps) {
+        plan.shouldDrainRetired = true;
+    }
+
+    const bool l0Press = IsL0UnderPressureFromSnapshot(snap, fig, 0ull);
+    const UINT64 dynStagingTrimThreshold = ComputeDynamicStagingTrimThresholdFromSnapshot(snap, fig);
+    const UINT64 dynStagingTrimTarget = ComputeDynamicStagingTrimTargetFromSnapshot(snap, fig);
+    if (snap.liveStagingL0 >= dynStagingTrimThreshold ||
+        ((l0Press || plan.nonLocalSpillActive) && snap.liveStagingL0 > dynStagingTrimTarget)) {
+        plan.shouldTrimIdleStaging = true;
+        plan.shouldDrainRetired = true;
+        plan.targetStagingBufferBytes = dynStagingTrimTarget;
+    }
+    return plan;
 }
 
 // ---------------------------------------------------------------------------
-// Live resource accounting
+// Legacy pool-accounting adapters (single source of truth in account_)
 // ---------------------------------------------------------------------------
 
 void ScarlettVramBudget::RecordUmaAlloc(UINT64 bytes, bool isL1) noexcept
 {
-    if (bytes == 0) {
+    if (bytes == 0ull || !account_) {
         return;
     }
     if (isL1) {
-        AtomicSatAdd(liveUmaL1Bytes_, bytes);
+        account_->AddPoolBytes(PhysicalMemoryPool::Textures, PhysicalMemoryPlace::Card, bytes);
     } else {
-        AtomicSatAdd(liveUmaL0Bytes_, bytes);
+        account_->AddPoolBytes(PhysicalMemoryPool::Copies, PhysicalMemoryPlace::Pc, bytes);
     }
 }
 
 void ScarlettVramBudget::RecordUmaFree(UINT64 bytes, bool isL1) noexcept
 {
-    if (bytes == 0) {
+    if (bytes == 0ull || !account_) {
         return;
     }
     if (isL1) {
-        AtomicSatSub(liveUmaL1Bytes_, bytes);
+        account_->SubPoolBytes(PhysicalMemoryPool::Textures, PhysicalMemoryPlace::Card, bytes);
     } else {
-        AtomicSatSub(liveUmaL0Bytes_, bytes);
+        account_->SubPoolBytes(PhysicalMemoryPool::Copies, PhysicalMemoryPlace::Pc, bytes);
     }
 }
 
@@ -303,7 +860,7 @@ void ScarlettVramBudget::RecordLazyUmaAlloc(uint64_t bytes) noexcept
     if (bytes == 0u) {
         return;
     }
-    AtomicSatAdd(liveLazyDeferredUmaBytes_, bytes);
+    AtomicSatAddSub(liveLazyDeferredUmaBytes_, bytes);
 }
 
 void ScarlettVramBudget::RecordLazyUmaFree(uint64_t bytes) noexcept
@@ -311,199 +868,135 @@ void ScarlettVramBudget::RecordLazyUmaFree(uint64_t bytes) noexcept
     if (bytes == 0u) {
         return;
     }
-    AtomicSatSub(liveLazyDeferredUmaBytes_, bytes);
+    AtomicSatSubSub(liveLazyDeferredUmaBytes_, bytes);
 }
 
+// Logical resident SRV texture bytes (Pool::Streamed/Card). Distinct from
+// TagStreamedSubHeap physical heap leases (streamedHeapTotal_); Snapshot()
+// reconciles streamedHeapFreeBytes without double-counting placed textures.
 void ScarlettVramBudget::RecordSrvTextureAlloc(uint64_t bytes) noexcept
 {
-    if (bytes == 0u) {
+    if (bytes == 0u || !account_) {
         return;
     }
-    AtomicSatAdd(liveSrvTexL1Bytes_, static_cast<UINT64>(bytes));
+    account_->AddPoolBytes(
+        PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card, static_cast<UINT64>(bytes));
 }
 
 void ScarlettVramBudget::RecordSrvTextureFree(uint64_t bytes) noexcept
 {
-    if (bytes == 0u) {
+    if (bytes == 0u || !account_) {
         return;
     }
-    AtomicSatSub(liveSrvTexL1Bytes_, static_cast<UINT64>(bytes));
+    account_->SubPoolBytes(
+        PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card, static_cast<UINT64>(bytes));
 }
 
 void ScarlettVramBudget::RecordInternalL1Alloc(uint64_t bytes) noexcept
 {
-    if (bytes == 0u) {
+    if (bytes == 0u || !account_) {
         return;
     }
-    AtomicSatAdd(liveInternalL1Bytes_, static_cast<UINT64>(bytes));
+    account_->AddPoolBytes(
+        PhysicalMemoryPool::Bind, PhysicalMemoryPlace::Card, static_cast<UINT64>(bytes));
 }
 
 void ScarlettVramBudget::RecordInternalL1Free(uint64_t bytes) noexcept
 {
-    if (bytes == 0u) {
+    if (bytes == 0u || !account_) {
         return;
     }
-    AtomicSatSub(liveInternalL1Bytes_, static_cast<UINT64>(bytes));
+    account_->SubPoolBytes(
+        PhysicalMemoryPool::Bind, PhysicalMemoryPlace::Card, static_cast<UINT64>(bytes));
 }
 
 void ScarlettVramBudget::RecordStagingAlloc(UINT64 bytes) noexcept
 {
-    if (bytes == 0) {
+    if (bytes == 0ull || !account_) {
         return;
     }
-    AtomicSatAdd(liveStagingL0Bytes_, bytes);
-}
-
-void ScarlettVramBudget::RecordPooledGpuUploadAlloc(UINT64 bytes) noexcept
-{
-    RecordInternalL1Alloc(bytes);
-    AtomicSatAdd(livePooledGpuUploadBytes_, bytes);
-}
-
-void ScarlettVramBudget::RecordPooledGpuUploadFree(UINT64 bytes) noexcept
-{
-    AtomicSatSub(livePooledGpuUploadBytes_, bytes);
-    RecordInternalL1Free(bytes);
-}
-
-void ScarlettVramBudget::RecordStaticGeoGpuUploadAlloc(UINT64 bytes) noexcept
-{
-    if (bytes == 0ull) {
-        return;
-    }
-    AtomicSatAdd(liveStaticGeoGpuUploadBytes_, bytes);
-    AtomicSatAdd(livePooledGpuUploadBytes_, bytes);
-}
-
-void ScarlettVramBudget::RecordStaticGeoGpuUploadFree(UINT64 bytes) noexcept
-{
-    if (bytes == 0ull) {
-        return;
-    }
-    AtomicSatSub(liveStaticGeoGpuUploadBytes_, bytes);
-    AtomicSatSub(livePooledGpuUploadBytes_, bytes);
+    account_->AddPoolBytes(PhysicalMemoryPool::Upload, PhysicalMemoryPlace::Pc, bytes);
 }
 
 void ScarlettVramBudget::RecordStagingFree(UINT64 bytes) noexcept
 {
-    if (bytes == 0) {
+    if (bytes == 0ull || !account_) {
         return;
     }
-    AtomicSatSub(liveStagingL0Bytes_, bytes);
+    account_->SubPoolBytes(PhysicalMemoryPool::Upload, PhysicalMemoryPlace::Pc, bytes);
+}
+
+void ScarlettVramBudget::RecordPooledGpuUploadAlloc(UINT64 bytes) noexcept
+{
+    if (bytes == 0ull) {
+        return;
+    }
+    RecordInternalL1Alloc(bytes);
+    AtomicSatAddSub(livePooledGpuUploadBytes_, bytes);
+}
+
+void ScarlettVramBudget::RecordPooledGpuUploadFree(UINT64 bytes) noexcept
+{
+    if (bytes == 0ull) {
+        return;
+    }
+    AtomicSatSubSub(livePooledGpuUploadBytes_, bytes);
+    RecordInternalL1Free(bytes);
 }
 
 void ScarlettVramBudget::RecordInPlaceHeapAlloc(UINT64 bytes) noexcept
 {
-    if (bytes == 0) {
+    if (bytes == 0ull || !account_) {
         return;
     }
-    AtomicSatAdd(liveInPlaceHeapBytes_, bytes);
+    account_->AddPoolBytes(PhysicalMemoryPool::FedHeap, PhysicalMemoryPlace::Pc, bytes);
 }
 
 void ScarlettVramBudget::RecordInPlaceHeapFree(UINT64 bytes) noexcept
 {
-    if (bytes == 0) {
+    if (bytes == 0ull || !account_) {
         return;
     }
-    AtomicSatSub(liveInPlaceHeapBytes_, bytes);
+    account_->SubPoolBytes(PhysicalMemoryPool::FedHeap, PhysicalMemoryPlace::Pc, bytes);
 }
 
-void ScarlettVramBudget::RecordHwRtAlloc(UINT64 bytes) noexcept
+UINT64 ScarlettVramBudget::LiveHwRtBytes() const noexcept
 {
-    if (bytes == 0) {
-        return;
-    }
-    AtomicSatAdd(liveHwRtL1Bytes_, bytes);
+    return account_
+        ? account_->PoolBytes(PhysicalMemoryPool::RayTracing, PhysicalMemoryPlace::Card)
+        : 0ull;
 }
 
-void ScarlettVramBudget::RecordHwRtFree(UINT64 bytes) noexcept
+UINT64 ScarlettVramBudget::LiveInternalL1Bytes() const noexcept
 {
-    if (bytes == 0) {
-        return;
-    }
-    AtomicSatSub(liveHwRtL1Bytes_, bytes);
+    return account_
+        ? account_->PoolBytes(PhysicalMemoryPool::Bind, PhysicalMemoryPlace::Card)
+        : 0ull;
 }
 
-UINT64 ScarlettVramBudget::UmaL1CeilingBytes() const noexcept
+UINT64 ScarlettVramBudget::LiveGeometryCardBytes() const noexcept
 {
-    const auto snap = CaptureTelemetry();
-    if (snap.ShouldEnforceXssPartitionCeilings()) {
-        return kXssUmaL1CeilingBytes;
-    }
-    const UINT64 target = ComputeTargetL1FromSnapshot(snap);
-    return target > 0ull ? (std::max)(kXssUmaL1CeilingBytes, ScalePercent(target, 35ull)) : kXssUmaL1CeilingBytes;
+    return account_
+        ? account_->PoolBytes(PhysicalMemoryPool::Geometry, PhysicalMemoryPlace::Card)
+        : 0ull;
 }
 
-UINT64 ScarlettVramBudget::UmaL1NonRtDsCeilingBytes() const noexcept
+UINT64 ScarlettVramBudget::StagingBytes() const noexcept
 {
-    const UINT64 full = UmaL1CeilingBytes();
-    return (full > kXssUmaL1RtDsReserveBytes) ? (full - kXssUmaL1RtDsReserveBytes) : full;
+    return account_
+        ? account_->PoolBytes(PhysicalMemoryPool::Upload, PhysicalMemoryPlace::Pc)
+        : 0ull;
 }
 
-UINT64 ScarlettVramBudget::SrvTexCeilingBytes() const noexcept
+UINT64 ScarlettVramBudget::LiveSrvTextureBytes() const noexcept
 {
-    const auto snap = CaptureTelemetry();
-    if (snap.ShouldEnforceXssPartitionCeilings()) {
-        return kXssSrvTexCeilingBytes;
-    }
-    const UINT64 target = ComputeSrvTargetL1FromSnapshot(snap);
-    return target > 0ull ? (std::max)(kXssSrvTexCeilingBytes, ScalePercent(target, 45ull)) : kXssSrvTexCeilingBytes;
-}
-
-UINT64 ScarlettVramBudget::HwRtCeilingBytes() const noexcept
-{
-    const auto snap = CaptureTelemetry();
-    if (snap.ShouldEnforceXssPartitionCeilings()) {
-        return kXssHwRtCeilingBytes;
-    }
-    const UINT64 target = ComputeTargetL1FromSnapshot(snap);
-    return target > 0ull ? (std::max)(kXssHwRtCeilingBytes, ScalePercent(target, 15ull)) : kXssHwRtCeilingBytes;
-}
-
-UINT64 ScarlettVramBudget::InternalL1CeilingBytes() const noexcept
-{
-    const auto snap = CaptureTelemetry();
-    return snap.ShouldEnforceXssPartitionCeilings()
-        ? kXssInternalL1CeilingBytes
-        : (512ull * kMiB);
-}
-
-UINT64 ScarlettVramBudget::StagingCeilingBytes() const noexcept
-{
-    const auto snap = CaptureTelemetry();
-    return snap.ShouldEnforceXssPartitionCeilings()
-        ? kXssStagingCeilingBytes
-        : (512ull * kMiB);
-}
-
-bool ScarlettVramBudget::CanAllocateHwRt(UINT64 upcomingBytes) const noexcept
-{
-    const UINT64 ceiling = HwRtCeilingBytes();
-    const UINT64 live = liveHwRtL1Bytes_.load(std::memory_order_acquire);
-    return SatAdd(live, upcomingBytes) <= ceiling;
-}
-
-bool ScarlettVramBudget::IsUmaL1OverCeiling() const noexcept
-{
-    return liveUmaL1Bytes_.load(std::memory_order_acquire) >= UmaL1CeilingBytes();
-}
-
-bool ScarlettVramBudget::WouldExceedUmaL1Ceiling(UINT64 upcomingBytes, bool isRtOrDs) const noexcept
-{
-    const UINT64 ceiling = isRtOrDs ? UmaL1CeilingBytes() : UmaL1NonRtDsCeilingBytes();
-    const UINT64 live = liveUmaL1Bytes_.load(std::memory_order_acquire);
-    return live >= ceiling || SatAdd(live, upcomingBytes) > ceiling;
-}
-
-bool ScarlettVramBudget::IsNonLocalUnderPressure(UINT64 upcomingL0Bytes) const
-{
-    RefreshMemoryInfoImpl(false);
-    const TelemetrySnapshot snap = CaptureTelemetry();
-    return IsL0UnderPressureFromSnapshot(snap, upcomingL0Bytes);
+    return account_
+        ? account_->PoolBytes(PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card)
+        : 0ull;
 }
 
 // ---------------------------------------------------------------------------
-// Reclaim coordination, telemetry snapshot, and heap translation
+// Reclaim coordination and telemetry snapshots
 // ---------------------------------------------------------------------------
 
 void ScarlettVramBudget::RegisterReclaimCallback(ReclaimCallback fn, void* ctx)
@@ -517,25 +1010,29 @@ bool ScarlettVramBudget::TriggerReclaimIfNeeded(UINT64 upcomingL1Bytes)
 {
     RefreshMemoryInfoImpl(false);
     const TelemetrySnapshot snap = CaptureTelemetry();
-    const UINT64 srvTargetL1 = ComputeSrvTargetL1FromSnapshot(snap);
-    const UINT64 srvCapForUpcoming = ComputeSrvCapFromSnapshot(snap, upcomingL1Bytes);
-    const UINT64 srvFloor = snap.isUma
-        ? (std::min)(kUmaSrvMinCapBytes, srvCapForUpcoming)
-        : ComputeDiscreteSrvFloorFromSnapshot(snap, srvTargetL1);
-    const bool l0Press = IsL0UnderPressureFromSnapshot(snap);
-    const bool projectedExceedsTargetL1 =
-        (snap.dxgiLocalBudgetKnown || srvTargetL1 > 0ull) &&
-        SatAdd(snap.EstimatedLocalUsage(), upcomingL1Bytes) > srvTargetL1;
-    const UINT64 srvExcess = SatSub(snap.liveSrvTexL1, srvCapForUpcoming);
-    const bool dxgiCritical =
-        (snap.dxgiLocalBudget > 0 &&
-         snap.dxgiLocalUsage >= ScalePercent(snap.dxgiLocalBudget, kDxgiCriticalPressurePercent));
-    const bool needsL1Reclaim =
-        srvExcess > 0ull || (dxgiCritical && snap.liveSrvTexL1 > srvFloor);
-    // On discrete GPUs, pure L0 (non-local) pressure cannot be relieved by evicting
-    // L1 SRV textures and is already handled by Present-boundary staging/buffer trims.
-    // On UMA, L0 and L1 share the same physical pool, which needsL1Reclaim already tracks.
-    if (!needsL1Reclaim) {
+    const CardBudgetFigures fig = BuildFiguresFromSnapshot(snap);
+    if (!fig.valid) {
+        return false;
+    }
+    const UINT64 target = fig.TargetBytes();
+    const bool l0Press = IsL0UnderPressureFromSnapshot(snap, fig, 0ull);
+    const CacheTrimDecision cacheTrim = ComputeCacheTrimFromFigures(
+        fig,
+        EffectiveKeptLimitOverrideBytes(),
+        snap.physical.keptCacheBytes,
+        snap.physical.streamedHeapFreeBytes,
+        0ull);
+    const UINT64 projectedOver = SatSubU64(SatAddU64(fig.usedBytes, upcomingL1Bytes), target);
+    const UINT64 srvCapForUpcoming = ComputeSrvCapFromSnapshot(snap, fig, upcomingL1Bytes);
+    const UINT64 srvExcess = SatSubU64(snap.liveSrvTexL1, srvCapForUpcoming);
+    const UINT64 reclaimExcess = (std::max)(cacheTrim.totalDropBytes, (std::max)(projectedOver, srvExcess));
+
+    // Only trigger Cache-class reclaim when kept caches exceed cap/pressure or
+    // projected card usage exceeds the unified target. Never evict live TitleDemand
+    // on pure discrete L0 pressure.
+    const bool needsReclaim =
+        cacheTrim.shouldTrimKept || (projectedOver > 0ull && snap.liveSrvTexL1 > 0ull);
+    if (!needsReclaim) {
         return false;
     }
     if (reclaimInProgress_.exchange(true, std::memory_order_acq_rel)) {
@@ -546,7 +1043,7 @@ bool ScarlettVramBudget::TriggerReclaimIfNeeded(UINT64 upcomingL1Bytes)
         ~Guard() noexcept { flag.store(false, std::memory_order_release); }
     } guard{reclaimInProgress_};
 
-    const bool prevNoProgress = !dxgiCritical && lastReclaimNoProgress_.load(std::memory_order_acquire);
+    const bool prevNoProgress = lastReclaimNoProgress_.load(std::memory_order_acquire);
     const UINT64 cooldownMs = prevNoProgress
         ? (kDefaultReclaimCooldownMs * 10ull)
         : kDefaultReclaimCooldownMs;
@@ -554,18 +1051,13 @@ bool ScarlettVramBudget::TriggerReclaimIfNeeded(UINT64 upcomingL1Bytes)
     const INT64 nowMs = NowMs();
     if (cooldownMs > 0ull && lastMs >= 0 && nowMs >= lastMs &&
         static_cast<UINT64>(nowMs - lastMs) < cooldownMs) {
-        // A trim may leave committed bytes in the fence-retired list, or Phase 0+1
-        // may already be at its lossless floor under healthy (< 95%) Local VRAM.
-        // Back off repeated no-op reclaims unless VRAM becomes critical or excess
-        // grows by at least kReclaimSrvHysteresisBytes (64 MiB).
-        const UINT64 previousExcess = lastReclaimSrvExcessBytes_.load(std::memory_order_relaxed);
-        const UINT64 currentExcess = (std::min)(srvExcess, SatSub(SrvTextureBytes(), srvCapForUpcoming));
-        const bool newlyCritical = dxgiCritical &&
-            !lastReclaimWasDxgiCritical_.load(std::memory_order_relaxed);
-        const bool largerExcess = currentExcess > SatAdd(previousExcess, kReclaimSrvHysteresisBytes);
-        const bool urgentUpcomingAlloc =
-            !prevNoProgress && upcomingL1Bytes > 0 && projectedExceedsTargetL1 && currentExcess > previousExcess;
-        if (!newlyCritical && !largerExcess && !urgentUpcomingAlloc) {
+        const UINT64 previousExcess = lastReclaimExcessBytes_.load(std::memory_order_relaxed);
+        const bool largerExcess =
+            reclaimExcess > SatAddU64(previousExcess, kReclaimSrvHysteresisBytes);
+        const bool urgentUpcoming =
+            !prevNoProgress && upcomingL1Bytes > 0ull && projectedOver > 0ull &&
+            reclaimExcess > previousExcess;
+        if (!largerExcess && !urgentUpcoming) {
             return false;
         }
     }
@@ -580,16 +1072,17 @@ bool ScarlettVramBudget::TriggerReclaimIfNeeded(UINT64 upcomingL1Bytes)
 
     reclaimTriggers_.fetch_add(1ull, std::memory_order_relaxed);
 
-    const UINT64 srvBeforeReclaim = SrvTextureBytes();
+    const UINT64 keptBefore = account_ ? account_->KeptCacheBytes() : 0ull;
+    const UINT64 srvBefore = LiveSrvTextureBytes();
     if (fn != nullptr) {
         fn(ctx, srvCapForUpcoming, l0Press);
     }
-    const UINT64 srvAfterReclaim = SrvTextureBytes();
+    const UINT64 keptAfter = account_ ? account_->KeptCacheBytes() : 0ull;
+    const UINT64 srvAfter = LiveSrvTextureBytes();
     lastReclaimNoProgress_.store(
-        !dxgiCritical && (srvAfterReclaim >= srvBeforeReclaim),
+        (keptAfter >= keptBefore) && (srvAfter >= srvBefore),
         std::memory_order_release);
-    lastReclaimSrvExcessBytes_.store(srvExcess, std::memory_order_relaxed);
-    lastReclaimWasDxgiCritical_.store(dxgiCritical, std::memory_order_relaxed);
+    lastReclaimExcessBytes_.store(reclaimExcess, std::memory_order_relaxed);
     lastReclaimMs_.store(NowMs(), std::memory_order_release);
     return true;
 }
@@ -598,53 +1091,45 @@ ScarlettVramBudget::Stats ScarlettVramBudget::SnapshotStats() const
 {
     RefreshMemoryInfoImpl(false);
     const TelemetrySnapshot snap = CaptureTelemetry();
+    const CardBudgetFigures fig = BuildFiguresFromSnapshot(snap);
     Stats out{};
     out.isUma = snap.isUma;
     out.isCacheCoherentUma = snap.isCacheCoherentUma;
     out.dedicatedBytes = snap.dedicatedBytes;
-    out.targetL1Bytes = ComputeTargetL1FromSnapshot(snap);
+    out.unifiedTargetBytes = fig.TargetBytes();
+    out.unifiedReserveBytes = fig.ReserveBytes();
+    out.targetL1Bytes = out.unifiedTargetBytes;
+    out.keptCacheLimitBytes = ComputeKeptCacheLimitFromFigures(fig);
     out.liveUmaL1Bytes = snap.liveUmaL1;
     out.liveUmaL0Bytes = snap.liveUmaL0;
     out.liveLazyDeferredUmaBytes = snap.liveLazyDeferredUma;
     out.liveSrvTexL1Bytes = snap.liveSrvTexL1;
     out.liveInternalL1Bytes = snap.liveInternalL1;
     out.livePooledGpuUploadBytes = livePooledGpuUploadBytes_.load(std::memory_order_relaxed);
-    out.liveStaticGeoGpuUploadBytes = snap.liveStaticGeoGpuUpload;
+    out.liveGeometryCardBytes = snap.liveGeometryCard;
     out.liveStagingL0Bytes = snap.liveStagingL0;
     out.liveInPlaceHeapBytes = snap.liveInPlaceHeap;
+    out.liveHwRtL1Bytes = snap.liveHwRtL1;
+    out.liveAliasPoolCardBytes = snap.liveAliasPoolCard;
+    out.totalCardTrackedBytes = snap.TrackedCardTotal();
+    out.totalPcTrackedBytes = snap.TrackedPcTotal();
     out.dxgiLocalBudgetBytes = snap.dxgiLocalBudget;
     out.dxgiLocalUsageBytes = snap.dxgiLocalUsage;
     out.dxgiNonLocalBudgetBytes = snap.dxgiNonLocalBudget;
     out.dxgiNonLocalUsageBytes = snap.dxgiNonLocalUsage;
-    out.availableLocalHeadroomBytes = AvailableLocalHeadroomFromSnapshot(snap);
+    out.availableLocalHeadroomBytes = AvailableLocalHeadroomFromSnapshot(snap, fig);
     out.availableNonLocalHeadroomBytes = AvailableNonLocalHeadroomFromSnapshot(snap);
-    out.recommendedSrvTexCapBytes = ComputeSrvCapFromSnapshot(snap, 0ull);
-    out.adaptiveAvailableSrvCapBytes = ComputeAdaptiveAvailableSrvCapFromSnapshot(snap);
-    out.aheadUploadBudgetBytes = ComputeAheadUploadBudgetFromSnapshot(snap, 0ull);
-    out.tightStagingPoolCapBytes = ComputeTightStagingPoolCapFromSnapshot(snap);
-    out.dynamicLargeBufferSpillBytes = ComputeDynamicLargeBufferSpillFromSnapshot(snap);
-    out.dynamicStagingTrimThresholdBytes = ComputeDynamicStagingTrimThresholdFromSnapshot(snap);
-    out.dynamicStagingTrimTargetBytes = ComputeDynamicStagingTrimTargetFromSnapshot(snap);
+    out.recommendedSrvTexCapBytes = ComputeSrvCapFromSnapshot(snap, fig, 0ull);
+    out.adaptiveAvailableSrvCapBytes = ComputeAdaptiveAvailableSrvCapFromSnapshot(snap, fig);
+    out.aheadUploadBudgetBytes = ComputeAheadUploadBudgetFromSnapshot(snap, fig, 0ull);
+    out.tightStagingPoolCapBytes = ComputeTightStagingPoolCapFromSnapshot(snap, fig);
+    out.dynamicLargeBufferSpillBytes = ComputeDynamicLargeBufferSpillFromSnapshot(snap, fig);
+    out.dynamicStagingTrimThresholdBytes = ComputeDynamicStagingTrimThresholdFromSnapshot(snap, fig);
+    out.dynamicStagingTrimTargetBytes = ComputeDynamicStagingTrimTargetFromSnapshot(snap, fig);
     out.reclaimTriggers = reclaimTriggers_.load(std::memory_order_relaxed);
-    out.liveHwRtL1Bytes = snap.liveHwRtL1;
-    out.hwRtCeilingBytes = snap.ShouldEnforceXssPartitionCeilings()
-        ? kXssHwRtCeilingBytes
-        : (ComputeTargetL1FromSnapshot(snap) > 0ull
-               ? (std::max)(kXssHwRtCeilingBytes, ScalePercent(ComputeTargetL1FromSnapshot(snap), 15ull))
-               : kXssHwRtCeilingBytes);
-    out.umaL1CeilingBytes = snap.ShouldEnforceXssPartitionCeilings()
-        ? kXssUmaL1CeilingBytes
-        : (ComputeTargetL1FromSnapshot(snap) > 0ull
-               ? (std::max)(kXssUmaL1CeilingBytes, ScalePercent(ComputeTargetL1FromSnapshot(snap), 35ull))
-               : kXssUmaL1CeilingBytes);
-    out.srvTexCeilingBytes = snap.ShouldEnforceXssPartitionCeilings()
-        ? kXssSrvTexCeilingBytes
-        : (ComputeSrvTargetL1FromSnapshot(snap) > 0ull
-               ? (std::max)(kXssSrvTexCeilingBytes, ScalePercent(ComputeSrvTargetL1FromSnapshot(snap), 45ull))
-               : kXssSrvTexCeilingBytes);
-    out.stagingCeilingBytes = snap.ShouldEnforceXssPartitionCeilings()
-        ? kXssStagingCeilingBytes
-        : (512ull * kMiB);
+    out.figures = fig;
+    out.physical = snap.physical;
+    out.cardClasses = snap.physical.ComputeCardClassBreakdown(fig.usedBytes);
     return out;
 }
 
@@ -654,78 +1139,177 @@ ScarlettVramBudget::VramBudgetSnapshot ScarlettVramBudget::GetSnapshot() const
 }
 
 // ---------------------------------------------------------------------------
-// Internal DXGI polling and snapshot policy computations
+// Internal DXGI polling (once-per-frame, 50 ms during loads) and calculations
 // ---------------------------------------------------------------------------
 
 bool ScarlettVramBudget::RefreshMemoryInfoImpl(bool force) const
 {
-    if (!canPollDxgi_.load(std::memory_order_acquire)) {
-        return false;
-    }
-
+    const UINT64 curFrame = currentFrameIndex_.load(std::memory_order_acquire);
     const INT64 nowMs = NowMs();
-    if (!force) {
+
+    // Lock-free fast path: already looked during this frame and within 50 ms.
+    if (!force && hasLooked_.load(std::memory_order_acquire)) {
+        const UINT64 prevFrame = lastLookFrame_.load(std::memory_order_relaxed);
         const INT64 lastMs = lastPollMs_.load(std::memory_order_relaxed);
-        if (lastMs > 0 && nowMs >= lastMs &&
+        if (prevFrame == curFrame && nowMs >= lastMs &&
             static_cast<UINT64>(nowMs - lastMs) < kDxgiPollIntervalMs) {
             return false;
         }
     }
 
+    const UINT64 streamedNow = account_ ? account_->StreamedHeapTotalBytes() : 0ull;
+
+    const auto checkOverTarget = [this](UINT64 sysBudget, UINT64 used) noexcept -> bool {
+        if (sysBudget == 0ull) {
+            return false;
+        }
+        CardBudgetFigures fig{};
+        fig.valid = true;
+        fig.systemBudgetBytes = sysBudget;
+        UINT64 asked = cardBudgetOverrideBytes_.load(std::memory_order_acquire);
+        if (asked == 0ull) {
+            asked = QueryEnvCardBudgetOverrideBytes();
+        }
+        fig.budgetBytes = (asked > 0ull) ? (std::min)(sysBudget, asked) : sysBudget;
+        UINT64 targetOvr = targetOverrideBytes_.load(std::memory_order_acquire);
+        if (targetOvr == 0ull) {
+            targetOvr = QueryEnvTargetOverrideBytes();
+        }
+        if (targetOvr > 0ull) {
+            fig.hasTargetOverride = true;
+            fig.targetOverrideBytes = targetOvr;
+        }
+        fig.usedBytes = used;
+        return fig.IsOverTarget();
+    };
+
+    // Fallback look refresh when no DXGI adapter is bound (e.g., unit tests).
+    if (!canPollDxgi_.load(std::memory_order_acquire)) {
+        bool overTarget = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!force && hasLooked_.load(std::memory_order_relaxed)) {
+                const UINT64 prevFrame = lastLookFrame_.load(std::memory_order_relaxed);
+                const INT64 lastMs = lastPollMs_.load(std::memory_order_relaxed);
+                if (prevFrame == curFrame && nowMs >= lastMs &&
+                    static_cast<UINT64>(nowMs - lastMs) < kDxgiPollIntervalMs) {
+                    return false;
+                }
+            }
+            streamedHeapsAtLookBytes_ = streamedNow;
+            placedSinceLookBytes_.store(0ull, std::memory_order_release);
+            lastLookFrame_.store(curFrame, std::memory_order_relaxed);
+            lastPollMs_.store(nowMs, std::memory_order_relaxed);
+            hasLooked_.store(true, std::memory_order_release);
+            if (dxgiLocalBudgetKnown_ && dxgiLocalBudgetBytes_ > 0ull) {
+                overTarget = checkOverTarget(dxgiLocalBudgetBytes_, dxgiLocalUsageBytes_);
+            } else if (!config_.isUma && config_.dedicatedVideoMemoryBytes > 0ull) {
+                const UINT64 cardUsed = account_
+                    ? account_->Snapshot().TotalBytes(PhysicalMemoryPlace::Card)
+                    : 0ull;
+                overTarget = checkOverTarget(config_.dedicatedVideoMemoryBytes, cardUsed);
+            }
+        }
+        looksCount_.fetch_add(1ull, std::memory_order_relaxed);
+        if (overTarget) {
+            looksOverTargetCount_.fetch_add(1ull, std::memory_order_relaxed);
+        }
+        return false;
+    }
+
+    DxgiMemoryInfoProvider customProvider{};
     Microsoft::WRL::ComPtr<IDXGIAdapter3> adapter;
     bool isUma = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!config_.adapter3) {
-            return false;
-        }
-        if (!force && hasPolledDxgi_) {
+        if (!force && hasPolledDxgi_ && hasLooked_.load(std::memory_order_relaxed)) {
+            const UINT64 prevFrame = lastLookFrame_.load(std::memory_order_relaxed);
             const INT64 lastMs = lastPollMs_.load(std::memory_order_relaxed);
-            if (lastMs > 0 && nowMs >= lastMs &&
+            if (prevFrame == curFrame && nowMs >= lastMs &&
                 static_cast<UINT64>(nowMs - lastMs) < kDxgiPollIntervalMs) {
                 return false;
             }
         }
-        adapter = config_.adapter3;
+        customProvider = config_.memoryProvider;
+        if (!customProvider.IsValid()) {
+            adapter = config_.adapter3;
+        }
         isUma = config_.isUma;
     }
 
-    const UINT64 srvAtLocalPoll = SrvTextureBytes();
-    DXGI_QUERY_VIDEO_MEMORY_INFO localInfo{};
-    const HRESULT hrLocal = adapter->QueryVideoMemoryInfo(
-        0u, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &localInfo);
-
-    DXGI_QUERY_VIDEO_MEMORY_INFO nonLocalInfo{};
-    HRESULT hrNonLocal = E_FAIL;
-    if (!isUma) {
-        hrNonLocal = adapter->QueryVideoMemoryInfo(
-            0u, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &nonLocalInfo);
+    if (!customProvider.IsValid() && !adapter) {
+        return false;
     }
 
+    const UINT64 srvAtLocalPoll = LiveSrvTextureBytes();
+    DxgiVideoMemorySample sample{};
+    bool queriedOk = false;
+    if (customProvider.IsValid()) {
+        queriedOk = customProvider.queryFn(customProvider.ctx, isUma, sample);
+    } else {
+        DXGI_QUERY_VIDEO_MEMORY_INFO localInfo{};
+        const HRESULT hrLocal = adapter->QueryVideoMemoryInfo(
+            0u, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &localInfo);
+        if (SUCCEEDED(hrLocal)) {
+            sample.localValid = true;
+            sample.localBudgetBytes = localInfo.Budget;
+            sample.localUsageBytes = localInfo.CurrentUsage;
+        }
+        if (!isUma) {
+            DXGI_QUERY_VIDEO_MEMORY_INFO nonLocalInfo{};
+            const HRESULT hrNonLocal = adapter->QueryVideoMemoryInfo(
+                0u, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &nonLocalInfo);
+            if (SUCCEEDED(hrNonLocal)) {
+                sample.nonLocalValid = true;
+                sample.nonLocalBudgetBytes = nonLocalInfo.Budget;
+                sample.nonLocalUsageBytes = nonLocalInfo.CurrentUsage;
+            }
+        }
+        queriedOk = sample.localValid || (!isUma && sample.nonLocalValid);
+    }
+
+    bool overTarget = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (config_.adapter3.Get() != adapter.Get()) {
+        const bool sameSource = customProvider.IsValid()
+            ? (config_.memoryProvider.queryFn == customProvider.queryFn &&
+               config_.memoryProvider.ctx == customProvider.ctx)
+            : (!config_.memoryProvider.IsValid() && config_.adapter3.Get() == adapter.Get());
+        if (!sameSource) {
             return false;
         }
-        if (SUCCEEDED(hrLocal)) {
-            dxgiLocalBudgetKnown_ = true;
-            dxgiLocalBudgetBytes_ = localInfo.Budget;
-            dxgiLocalUsageBytes_ = localInfo.CurrentUsage;
+        if (queriedOk && sample.localValid) {
+            dxgiLocalBudgetKnown_ = (sample.localBudgetBytes > 0ull);
+            dxgiLocalBudgetBytes_ = sample.localBudgetBytes;
+            dxgiLocalUsageBytes_ = sample.localUsageBytes;
             liveSrvAtLocalPollBytes_ = srvAtLocalPoll;
         }
-        if (!isUma && SUCCEEDED(hrNonLocal)) {
-            dxgiNonLocalBudgetKnown_ = true;
-            dxgiNonLocalBudgetBytes_ = nonLocalInfo.Budget;
-            dxgiNonLocalUsageBytes_ = nonLocalInfo.CurrentUsage;
+        if (!isUma && queriedOk && sample.nonLocalValid) {
+            dxgiNonLocalBudgetKnown_ = (sample.nonLocalBudgetBytes > 0ull);
+            dxgiNonLocalBudgetBytes_ = sample.nonLocalBudgetBytes;
+            dxgiNonLocalUsageBytes_ = sample.nonLocalUsageBytes;
         } else if (isUma) {
             dxgiNonLocalBudgetKnown_ = false;
-            dxgiNonLocalBudgetBytes_ = 0;
-            dxgiNonLocalUsageBytes_ = 0;
+            dxgiNonLocalBudgetBytes_ = 0ull;
+            dxgiNonLocalUsageBytes_ = 0ull;
         }
+        streamedHeapsAtLookBytes_ = streamedNow;
+        placedSinceLookBytes_.store(0ull, std::memory_order_release);
         hasPolledDxgi_ = true;
-        lastPollMs_.store(NowMs(), std::memory_order_release);
+        lastLookFrame_.store(curFrame, std::memory_order_relaxed);
+        lastPollMs_.store(NowMs(), std::memory_order_relaxed);
+        hasLooked_.store(true, std::memory_order_release);
+
+        if (dxgiLocalBudgetKnown_ && dxgiLocalBudgetBytes_ > 0ull) {
+            overTarget = checkOverTarget(dxgiLocalBudgetBytes_, dxgiLocalUsageBytes_);
+        }
     }
-    return SUCCEEDED(hrLocal) || (!isUma && SUCCEEDED(hrNonLocal));
+
+    looksCount_.fetch_add(1ull, std::memory_order_relaxed);
+    if (overTarget) {
+        looksOverTargetCount_.fetch_add(1ull, std::memory_order_relaxed);
+    }
+    return queriedOk;
 }
 
 ScarlettVramBudget::TelemetrySnapshot ScarlettVramBudget::CaptureTelemetry() const
@@ -744,90 +1328,124 @@ ScarlettVramBudget::TelemetrySnapshot ScarlettVramBudget::CaptureTelemetry() con
         snap.dxgiNonLocalBudgetKnown = dxgiNonLocalBudgetKnown_;
         snap.dxgiNonLocalBudget = dxgiNonLocalBudgetBytes_;
         snap.dxgiNonLocalUsage = dxgiNonLocalUsageBytes_;
+        snap.streamedHeapsAtLook = streamedHeapsAtLookBytes_;
     }
-    snap.liveUmaL1 = liveUmaL1Bytes_.load(std::memory_order_acquire);
-    snap.liveUmaL0 = liveUmaL0Bytes_.load(std::memory_order_acquire);
+    snap.physical = SnapshotPhysicalAccount();
+    snap.liveAliasPoolCard =
+        snap.physical.PoolBytes(PhysicalMemoryPool::AliasPool, PhysicalMemoryPlace::Card);
+    snap.liveUmaL1 = SatAddU64(
+        snap.physical.PoolBytes(PhysicalMemoryPool::Textures, PhysicalMemoryPlace::Card),
+        snap.liveAliasPoolCard);
+    snap.liveUmaL0 =
+        snap.physical.PoolBytes(PhysicalMemoryPool::Copies, PhysicalMemoryPlace::Pc);
     snap.liveLazyDeferredUma = liveLazyDeferredUmaBytes_.load(std::memory_order_acquire);
-    snap.liveSrvTexL1 = liveSrvTexL1Bytes_.load(std::memory_order_acquire);
-    snap.liveInternalL1 = liveInternalL1Bytes_.load(std::memory_order_acquire);
-    snap.liveStaticGeoGpuUpload = liveStaticGeoGpuUploadBytes_.load(std::memory_order_acquire);
-    snap.liveStagingL0 = liveStagingL0Bytes_.load(std::memory_order_acquire);
-    snap.liveInPlaceHeap = liveInPlaceHeapBytes_.load(std::memory_order_acquire);
-    snap.liveHwRtL1 = liveHwRtL1Bytes_.load(std::memory_order_acquire);
+    snap.liveSrvTexL1 =
+        snap.physical.PoolBytes(PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card);
+    snap.liveInternalL1 =
+        snap.physical.PoolBytes(PhysicalMemoryPool::Bind, PhysicalMemoryPlace::Card);
+    snap.liveGeometryCard =
+        snap.physical.PoolBytes(PhysicalMemoryPool::Geometry, PhysicalMemoryPlace::Card);
+    snap.liveStagingL0 =
+        snap.physical.PoolBytes(PhysicalMemoryPool::Upload, PhysicalMemoryPlace::Pc);
+    snap.liveInPlaceHeap =
+        snap.physical.PoolBytes(PhysicalMemoryPool::FedHeap, PhysicalMemoryPlace::Pc);
+    snap.liveHwRtL1 =
+        snap.physical.PoolBytes(PhysicalMemoryPool::RayTracing, PhysicalMemoryPlace::Card);
     return snap;
 }
 
-UINT64 ScarlettVramBudget::ComputeTargetL1FromSnapshot(const TelemetrySnapshot& snap) noexcept
+CardBudgetFigures ScarlettVramBudget::BuildFiguresFromSnapshot(
+    const TelemetrySnapshot& snap) const noexcept
 {
-    // DXGI Budget is already the OS-assigned limit for this process.
-    if (snap.dxgiLocalBudgetKnown) {
-        return ScalePercent(snap.dxgiLocalBudget, kDxgiLocalTargetPercent);
-    }
-    if (snap.isUma) {
-        return ScalePercent(SatAdd(snap.dedicatedBytes, snap.sharedBytes), 60ull);
-    }
-    return ScalePercent(snap.dedicatedBytes, 72ull);
-}
+    CardBudgetFigures fig{};
+    fig.frameIndex = currentFrameIndex_.load(std::memory_order_acquire);
+    fig.nonLocalBudgetBytes = snap.dxgiNonLocalBudget;
+    fig.nonLocalUsedBytes = snap.dxgiNonLocalUsage;
 
-UINT64 ScarlettVramBudget::ComputeSrvTargetL1FromSnapshot(const TelemetrySnapshot& snap) noexcept
-{
-    if (snap.isUma) {
-        return ComputeTargetL1FromSnapshot(snap);
+    if (snap.dxgiLocalBudgetKnown && snap.dxgiLocalBudget > 0ull) {
+        fig.systemBudgetBytes = snap.dxgiLocalBudget;
+        fig.usedBytes = snap.dxgiLocalUsage;
+    } else if (!snap.isUma && snap.dedicatedBytes > 0ull) {
+        fig.systemBudgetBytes = snap.dedicatedBytes;
+        fig.usedBytes = snap.TrackedCardTotal();
+    } else if (snap.isUma) {
+        const UINT64 totalUma = SatAddU64(snap.dedicatedBytes, snap.sharedBytes);
+        if (totalUma > 0ull) {
+            fig.systemBudgetBytes = totalUma / 2ull;
+            fig.usedBytes = SatAddU64(snap.TrackedCardTotal(), snap.TrackedPcTotal());
+        }
     }
-    if (snap.dxgiLocalBudgetKnown) {
-        return ScalePercent(snap.dxgiLocalBudget, kDiscreteSrvLocalTargetPercent);
+
+    UINT64 asked = cardBudgetOverrideBytes_.load(std::memory_order_acquire);
+    if (asked == 0ull) {
+        asked = QueryEnvCardBudgetOverrideBytes();
     }
-    return ScalePercent(snap.dedicatedBytes, 84ull);
+    if (asked > 0ull) {
+        fig.hasBudgetOverride = true;
+        if (fig.systemBudgetBytes > 0ull) {
+            fig.budgetBytes = (std::min)(fig.systemBudgetBytes, asked);
+        } else {
+            fig.systemBudgetBytes = asked;
+            fig.budgetBytes = asked;
+            fig.usedBytes = snap.TrackedCardTotal();
+        }
+    } else {
+        fig.budgetBytes = fig.systemBudgetBytes;
+    }
+
+    UINT64 targetOvr = targetOverrideBytes_.load(std::memory_order_acquire);
+    if (targetOvr == 0ull) {
+        targetOvr = QueryEnvTargetOverrideBytes();
+    }
+    if (targetOvr > 0ull) {
+        fig.hasTargetOverride = true;
+        fig.targetOverrideBytes = targetOvr;
+    }
+
+    fig.valid = (fig.budgetBytes > 0ull);
+    return fig;
 }
 
 UINT64 ScarlettVramBudget::ComputeDiscreteSrvFloorFromSnapshot(
-    const TelemetrySnapshot& snap,
-    UINT64 target) noexcept
+    const TelemetrySnapshot& /*snap*/,
+    const CardBudgetFigures& fig) noexcept
 {
-    const UINT64 refBudget = snap.dxgiLocalBudgetKnown
-        ? snap.dxgiLocalBudget
-        : snap.dedicatedBytes;
-    const UINT64 scaledFloor = (refBudget > 0ull)
-        ? ClampU64(ScalePercent(refBudget, 10ull), kDiscreteSrvMinCapBytes, kDiscreteSrvFloorMaxBytes)
+    const UINT64 target = fig.TargetBytes();
+    const UINT64 scaledFloor = (fig.budgetBytes > 0ull)
+        ? ClampU64(ScalePercent(fig.budgetBytes, 10ull), kDiscreteSrvMinCapBytes, kDiscreteSrvFloorMaxBytes)
         : kDiscreteSrvMinCapBytes;
     return (target > 0ull) ? (std::min)(scaledFloor, target / 4ull) : scaledFloor;
 }
 
 UINT64 ScarlettVramBudget::ComputeSrvCapFromSnapshot(
     const TelemetrySnapshot& snap,
+    const CardBudgetFigures& fig,
     UINT64 upcomingUmaBytes) noexcept
 {
-    const UINT64 target = ComputeSrvTargetL1FromSnapshot(snap);
-    const UINT64 nonSrvLocal = SatAdd(snap.EstimatedLocalNonSrv(), upcomingUmaBytes);
-    const bool enforceXss = snap.ShouldEnforceXssPartitionCeilings();
+    const UINT64 target = fig.TargetBytes();
+    if (target == 0ull) {
+        return 0ull;
+    }
+    const UINT64 nonSrvLocal = SatAddU64(snap.EstimatedLocalNonSrv(), upcomingUmaBytes);
     if (snap.isUma) {
-        // D3D12 shares physical RAM with the title's CPU-side backing.
-        UINT64 cap = (std::min)(SatSub(SatSub(target, nonSrvLocal), kUmaSrvHeadroomBytes),
-                                ScalePercent(target, kUmaSrvMaxTargetPercent));
-        if (enforceXss) {
-            cap = (std::min)(cap, kXssSrvTexCeilingBytes);
-        }
-        return cap;
+        return (std::min)(
+            SatSubU64(SatSubU64(target, nonSrvLocal), kUmaSrvHeadroomBytes),
+            ScalePercent(target, kUmaSrvMaxTargetPercent));
     }
-    // Keep a healthy working set through soft pressure to avoid evicting
-    // recently streamed textures only to upload them again next frame.
-    const UINT64 floor = ComputeDiscreteSrvFloorFromSnapshot(snap, target);
-    UINT64 cap = (std::max)(floor, SatSub(target, nonSrvLocal));
-    if (enforceXss) {
-        cap = (std::min)(cap, kXssSrvTexCeilingBytes);
-    }
-    return cap;
+    const UINT64 floor = ComputeDiscreteSrvFloorFromSnapshot(snap, fig);
+    return (std::max)(floor, SatSubU64(target, nonSrvLocal));
 }
 
 UINT64 ScarlettVramBudget::ComputeAdaptiveAvailableSrvCapFromSnapshot(
-    const TelemetrySnapshot& snap) noexcept
+    const TelemetrySnapshot& snap,
+    const CardBudgetFigures& fig) noexcept
 {
-    const UINT64 steadyCap = ComputeSrvCapFromSnapshot(snap, 0ull);
+    const UINT64 steadyCap = ComputeSrvCapFromSnapshot(snap, fig, 0ull);
     if (!snap.isUma) {
         return steadyCap;
     }
-    const UINT64 available = SatSub(
-        SatSub(ComputeTargetL1FromSnapshot(snap), snap.EstimatedLocalNonSrv()), kUmaSrvHeadroomBytes);
+    const UINT64 available = SatSubU64(
+        SatSubU64(fig.TargetBytes(), snap.EstimatedLocalNonSrv()), kUmaSrvHeadroomBytes);
     const UINT64 adaptive = ScalePercent(available, kAdaptiveAvailableVramSmallPercent);
     const UINT64 minFloor = (std::min)(kUmaSrvMinCapBytes, steadyCap);
     return ClampU64(adaptive, minFloor, steadyCap);
@@ -835,6 +1453,7 @@ UINT64 ScarlettVramBudget::ComputeAdaptiveAvailableSrvCapFromSnapshot(
 
 UINT64 ScarlettVramBudget::ComputeAheadUploadBudgetFromSnapshot(
     const TelemetrySnapshot& snap,
+    const CardBudgetFigures& fig,
     UINT64 hostPhysicalRamBytes) noexcept
 {
     const UINT64 physRam = (hostPhysicalRamBytes > 0ull)
@@ -843,36 +1462,30 @@ UINT64 ScarlettVramBudget::ComputeAheadUploadBudgetFromSnapshot(
     const bool highRam = (physRam >= kHostHighRamThresholdBytes) ||
         (physRam == 0ull && snap.sharedBytes >= 12ull * kGiB);
     if (snap.isUma) {
-        // On UMA (iGPU), UPLOAD buffers share physical RAM with xmem and DEFAULT textures;
-        // scale in-flight Copy-Queue staging dynamically from live DXGI remaining local headroom.
         const UINT64 maxCap = highRam ? kUmaAheadHighRamBudgetBytes : kUmaAheadLowRamBudgetBytes;
-        if (IsL1UnderPressureFromSnapshot(snap)) {
+        if (fig.IsOverTarget()) {
             return kUmaAheadPressuredBudgetBytes;
         }
-        if (snap.dxgiLocalBudgetKnown) {
-            const UINT64 localRem = AvailableUmaHeadroomFromSnapshot(snap);
+        if (fig.valid) {
+            const UINT64 localRem = AvailableLocalHeadroomFromSnapshot(snap, fig);
             return ClampU64(ScalePercent(localRem, 4ull), kUmaAheadPressuredBudgetBytes, maxCap);
         }
         return maxCap;
     }
-    const UINT64 trimThreshold = ComputeDynamicStagingTrimThresholdFromSnapshot(snap);
-    if (IsL0UnderPressureFromSnapshot(snap) || snap.liveStagingL0 >= trimThreshold) {
+    const UINT64 trimThreshold = ComputeDynamicStagingTrimThresholdFromSnapshot(snap, fig);
+    if (IsL0UnderPressureFromSnapshot(snap, fig) || snap.liveStagingL0 >= trimThreshold) {
         return kDiscreteAheadPressuredBudgetBytes;
     }
-    const UINT64 ramCeiling = highRam
-        ? (128ull * kMiB)
-        : kDiscreteAheadLowRamBudgetBytes;
-    if (snap.dxgiLocalBudgetKnown || snap.dxgiNonLocalBudgetKnown) {
+    const UINT64 ramCeiling = highRam ? (128ull * kMiB) : kDiscreteAheadLowRamBudgetBytes;
+    if (fig.valid || snap.dxgiNonLocalBudgetKnown) {
         UINT64 dynCap = ramCeiling;
-        if (snap.dxgiLocalBudgetKnown) {
-            const UINT64 localRem = AvailableLocalHeadroomFromSnapshot(snap);
-            const UINT64 localBound = ScalePercent(localRem, 8ull);
-            dynCap = (std::min)(dynCap, localBound);
+        if (fig.valid) {
+            const UINT64 localRem = AvailableLocalHeadroomFromSnapshot(snap, fig);
+            dynCap = (std::min)(dynCap, ScalePercent(localRem, 8ull));
         }
         if (snap.dxgiNonLocalBudgetKnown) {
             const UINT64 nonLocalRem = AvailableNonLocalHeadroomFromSnapshot(snap);
-            const UINT64 nonLocalBound = ScalePercent(nonLocalRem, 6ull);
-            dynCap = (std::min)(dynCap, nonLocalBound);
+            dynCap = (std::min)(dynCap, ScalePercent(nonLocalRem, 6ull));
         }
         return ClampU64(dynCap, kMinDynamicStagingCapBytes, ramCeiling);
     }
@@ -880,82 +1493,58 @@ UINT64 ScarlettVramBudget::ComputeAheadUploadBudgetFromSnapshot(
 }
 
 UINT64 ScarlettVramBudget::ComputeTightStagingPoolCapFromSnapshot(
-    const TelemetrySnapshot& snap) noexcept
+    const TelemetrySnapshot& snap,
+    const CardBudgetFigures& fig) noexcept
 {
     if (snap.isUma) {
-        if (IsL1UnderPressureFromSnapshot(snap)) {
+        if (fig.IsOverTarget()) {
             return kUmaPressuredStagingCapBytes;
         }
-        if (snap.dxgiLocalBudgetKnown) {
-            const UINT64 localRem = AvailableUmaHeadroomFromSnapshot(snap);
-            return ClampU64(ScalePercent(localRem, 4ull),
-                            kUmaPressuredStagingCapBytes, kUmaTightStagingCapBytes);
+        if (fig.valid) {
+            const UINT64 localRem = AvailableLocalHeadroomFromSnapshot(snap, fig);
+            return ClampU64(
+                ScalePercent(localRem, 4ull),
+                kUmaPressuredStagingCapBytes,
+                kUmaTightStagingCapBytes);
         }
         return kUmaTightStagingCapBytes;
     }
-    const UINT64 trimThreshold = ComputeDynamicStagingTrimThresholdFromSnapshot(snap);
-    if (IsL0UnderPressureFromSnapshot(snap) || snap.liveStagingL0 >= trimThreshold) {
+    const UINT64 trimThreshold = ComputeDynamicStagingTrimThresholdFromSnapshot(snap, fig);
+    if (IsL0UnderPressureFromSnapshot(snap, fig) || snap.liveStagingL0 >= trimThreshold) {
         return kDiscretePressuredStagingCapBytes;
     }
     if (snap.dxgiNonLocalBudgetKnown) {
         const UINT64 nonLocalRem = AvailableNonLocalHeadroomFromSnapshot(snap);
-        const UINT64 maxCap = (std::max)(kDiscreteTightStagingCapBytes,
-                                         ScalePercent(snap.dxgiNonLocalBudget, 2ull));
+        const UINT64 maxCap = (std::max)(
+            kDiscreteTightStagingCapBytes,
+            ScalePercent(snap.dxgiNonLocalBudget, 2ull));
         const UINT64 boundedMax = (std::min)(maxCap, 160ull * kMiB);
-        return ClampU64(ScalePercent(nonLocalRem, 5ull), kDiscretePressuredStagingCapBytes, boundedMax);
+        return ClampU64(
+            ScalePercent(nonLocalRem, 5ull),
+            kDiscretePressuredStagingCapBytes,
+            boundedMax);
     }
     return kDiscreteTightStagingCapBytes;
 }
 
-bool ScarlettVramBudget::IsL1UnderPressureFromSnapshot(const TelemetrySnapshot& snap) noexcept
-{
-    const UINT64 target = ComputeTargetL1FromSnapshot(snap);
-    if ((snap.dxgiLocalBudgetKnown || target > 0ull) && snap.EstimatedLocalUsage() > target) {
-        return true;
-    }
-    if (snap.ShouldEnforceXssPartitionCeilings()) {
-        if (snap.liveUmaL1 > kXssUmaL1CeilingBytes ||
-            snap.liveSrvTexL1 > kXssSrvTexCeilingBytes ||
-            snap.liveHwRtL1 > kXssHwRtCeilingBytes) {
-            return true;
-        }
-    }
-    return false;
-}
-
 UINT64 ScarlettVramBudget::AvailableLocalHeadroomFromSnapshot(
-    const TelemetrySnapshot& snap) noexcept
+    const TelemetrySnapshot& /*snap*/,
+    const CardBudgetFigures& fig) noexcept
 {
-    if (snap.isUma) {
-        return 0ull;
-    }
-    const UINT64 target = ComputeTargetL1FromSnapshot(snap);
+    const UINT64 target = fig.TargetBytes();
     if (target == 0ull) {
         return 0ull;
     }
-    return SatSub(target, snap.EstimatedLocalUsage());
-}
-
-UINT64 ScarlettVramBudget::AvailableUmaHeadroomFromSnapshot(
-    const TelemetrySnapshot& snap) noexcept
-{
-    if (!snap.isUma) {
-        return 0ull;
-    }
-    const UINT64 target = ComputeTargetL1FromSnapshot(snap);
-    if (target == 0ull) {
-        return 0ull;
-    }
-    return SatSub(target, snap.EstimatedLocalUsage());
+    return SatSubU64(target, fig.usedBytes);
 }
 
 UINT64 ScarlettVramBudget::AvailableNonLocalHeadroomFromSnapshot(
     const TelemetrySnapshot& snap) noexcept
 {
     if (snap.isUma) {
-        return AvailableUmaHeadroomFromSnapshot(snap);
+        return 0ull;
     }
-    const UINT64 trackedL0 = SatAdd(snap.liveUmaL0, snap.liveStagingL0);
+    const UINT64 trackedL0 = snap.TrackedPcTotal();
     const UINT64 effectiveUsage = snap.dxgiNonLocalBudgetKnown
         ? (std::max)(snap.dxgiNonLocalUsage, trackedL0)
         : trackedL0;
@@ -965,25 +1554,18 @@ UINT64 ScarlettVramBudget::AvailableNonLocalHeadroomFromSnapshot(
     } else if (snap.sharedBytes > 0ull) {
         targetL0 = ScalePercent(snap.sharedBytes, 65ull);
     }
-    if (snap.ShouldEnforceXssPartitionCeilings()) {
-        targetL0 = (targetL0 > 0ull)
-            ? (std::min)(targetL0, kXssNonLocalTotalCeilingBytes)
-            : kXssNonLocalTotalCeilingBytes;
-    }
-    return (targetL0 > 0ull) ? SatSub(targetL0, effectiveUsage) : 0ull;
+    return (targetL0 > 0ull) ? SatSubU64(targetL0, effectiveUsage) : 0ull;
 }
 
 UINT64 ScarlettVramBudget::ComputeLocalPressurePercentFromSnapshot(
-    const TelemetrySnapshot& snap) noexcept
+    const TelemetrySnapshot& /*snap*/,
+    const CardBudgetFigures& fig) noexcept
 {
-    const UINT64 refBudget = snap.dxgiLocalBudgetKnown
-        ? snap.dxgiLocalBudget
-        : (snap.isUma ? ComputeTargetL1FromSnapshot(snap) : snap.dedicatedBytes);
-    if (refBudget == 0ull) {
+    if (!fig.valid || fig.budgetBytes == 0ull) {
         return 0ull;
     }
-    const UINT64 usageKiB = snap.EstimatedLocalUsage() / kKiB;
-    const UINT64 budgetKiB = (std::max)(1ull, refBudget / kKiB);
+    const UINT64 usageKiB = fig.usedBytes / kKiB;
+    const UINT64 budgetKiB = (std::max)(1ull, fig.budgetBytes / kKiB);
     return (usageKiB >= budgetKiB) ? 100ull : ((usageKiB * 100ull) / budgetKiB);
 }
 
@@ -991,9 +1573,9 @@ UINT64 ScarlettVramBudget::ComputeNonLocalPressurePercentFromSnapshot(
     const TelemetrySnapshot& snap) noexcept
 {
     if (snap.isUma) {
-        return ComputeLocalPressurePercentFromSnapshot(snap);
+        return 0ull;
     }
-    const UINT64 trackedL0 = SatAdd(snap.liveUmaL0, snap.liveStagingL0);
+    const UINT64 trackedL0 = snap.TrackedPcTotal();
     const UINT64 refBudget = snap.dxgiNonLocalBudgetKnown ? snap.dxgiNonLocalBudget : snap.sharedBytes;
     if (refBudget == 0ull) {
         return 0ull;
@@ -1007,30 +1589,30 @@ UINT64 ScarlettVramBudget::ComputeNonLocalPressurePercentFromSnapshot(
 }
 
 UINT64 ScarlettVramBudget::AvailableLocalUploadHeadroomFromSnapshot(
-    const TelemetrySnapshot& snap) noexcept
+    const TelemetrySnapshot& snap,
+    const CardBudgetFigures& fig) noexcept
 {
-    if (snap.isUma) {
+    if (snap.isUma || !fig.valid) {
         return 0ull;
     }
-    const UINT64 target = ComputeTargetL1FromSnapshot(snap);
-    if (target == 0ull) {
-        return 0ull;
-    }
-    const UINT64 rawHeadroom = SatSub(target, snap.EstimatedLocalUsage());
+    // Placeable GPU_UPLOAD / BAR headroom respects the 80% Placeable L1 ceiling.
+    const UINT64 placeableLimit = fig.PlaceableL1LimitBytes();
+    const UINT64 rawHeadroom = SatSubU64(placeableLimit, fig.usedBytes);
     const UINT64 safetyReserve = (std::min)(
         kDiscreteLocalUploadSafetyReserveBytes,
-        ScalePercent(target, kDiscreteLocalUploadSafetyReserveMaxPercent));
-    return SatSub(rawHeadroom, safetyReserve);
+        ScalePercent(placeableLimit, kDiscreteLocalUploadSafetyReserveMaxPercent));
+    return SatSubU64(rawHeadroom, safetyReserve);
 }
 
 UINT64 ScarlettVramBudget::ComputeDynamicDirectUploadMaxFromSnapshot(
-    const TelemetrySnapshot& snap) noexcept
+    const TelemetrySnapshot& snap,
+    const CardBudgetFigures& fig) noexcept
 {
-    const UINT64 uploadHeadroom = AvailableLocalUploadHeadroomFromSnapshot(snap);
-    if (uploadHeadroom == 0ull || IsL1UnderPressureFromSnapshot(snap)) {
+    const UINT64 uploadHeadroom = AvailableLocalUploadHeadroomFromSnapshot(snap, fig);
+    if (uploadHeadroom == 0ull || fig.IsOverTarget()) {
         return 0ull;
     }
-    const UINT64 localPct = ComputeLocalPressurePercentFromSnapshot(snap);
+    const UINT64 localPct = ComputeLocalPressurePercentFromSnapshot(snap, fig);
     const UINT64 pct = (localPct >= 70ull)
         ? kDiscreteDirectUploadPressuredHeadroomPercent
         : kDiscreteDirectUploadMaxHeadroomPercent;
@@ -1038,33 +1620,37 @@ UINT64 ScarlettVramBudget::ComputeDynamicDirectUploadMaxFromSnapshot(
 }
 
 UINT64 ScarlettVramBudget::ComputeDynamicBarStagingBudgetFromSnapshot(
-    const TelemetrySnapshot& snap) noexcept
+    const TelemetrySnapshot& snap,
+    const CardBudgetFigures& fig) noexcept
 {
-    const UINT64 uploadHeadroom = AvailableLocalUploadHeadroomFromSnapshot(snap);
-    if (uploadHeadroom == 0ull || IsL1UnderPressureFromSnapshot(snap)) {
+    const UINT64 uploadHeadroom = AvailableLocalUploadHeadroomFromSnapshot(snap, fig);
+    if (uploadHeadroom == 0ull || fig.IsOverTarget()) {
         return 0ull;
     }
-    const bool nonLocalPressured = IsL0UnderPressureFromSnapshot(snap);
+    const bool nonLocalPressured = IsL0UnderPressureFromSnapshot(snap, fig);
     const UINT64 headroomPct = (nonLocalPressured && uploadHeadroom >= 512ull * kMiB)
         ? kDiscreteBarStagingNonLocalReliefPercent
         : kDiscreteBarStagingBudgetHeadroomPercent;
-    const UINT64 dynamicCeiling = snap.dxgiLocalBudgetKnown
-        ? ClampU64(ScalePercent(snap.dxgiLocalBudget, kDiscreteBarStagingBudgetLocalBudgetPercent),
-                   64ull * kMiB, 1024ull * kMiB)
+    const UINT64 dynamicCeiling = fig.valid
+        ? ClampU64(
+              ScalePercent(fig.budgetBytes, kDiscreteBarStagingBudgetLocalBudgetPercent),
+              64ull * kMiB,
+              1024ull * kMiB)
         : kDiscreteBarStagingMaxBudgetBytes;
     return (std::min)(dynamicCeiling, ScalePercent(uploadHeadroom, headroomPct));
 }
 
 UINT64 ScarlettVramBudget::ComputeDynamicBarCopyMaxFromSnapshot(
     const TelemetrySnapshot& snap,
+    const CardBudgetFigures& fig,
     UINT64 slabBytes) noexcept
 {
-    const UINT64 uploadHeadroom = AvailableLocalUploadHeadroomFromSnapshot(snap);
+    const UINT64 uploadHeadroom = AvailableLocalUploadHeadroomFromSnapshot(snap, fig);
     if (uploadHeadroom < kDiscreteBarCopyMinHeadroomBytes || slabBytes == 0ull ||
-        IsL1UnderPressureFromSnapshot(snap)) {
+        fig.IsOverTarget()) {
         return 0ull;
     }
-    const bool nonLocalPressured = IsL0UnderPressureFromSnapshot(snap);
+    const bool nonLocalPressured = IsL0UnderPressureFromSnapshot(snap, fig);
     const UINT64 pct = (nonLocalPressured && uploadHeadroom >= 1024ull * kMiB)
         ? kDiscreteBarCopyNonLocalReliefPercent
         : kDiscreteBarCopyMaxHeadroomPercent;
@@ -1072,27 +1658,20 @@ UINT64 ScarlettVramBudget::ComputeDynamicBarCopyMaxFromSnapshot(
 }
 
 UINT64 ScarlettVramBudget::ComputeDynamicLargeBufferSpillFromSnapshot(
-    const TelemetrySnapshot& snap) noexcept
+    const TelemetrySnapshot& snap,
+    const CardBudgetFigures& fig) noexcept
 {
-    if (snap.isUma) {
+    if (snap.isUma || !fig.valid) {
         return kLargeBufferThresholdBytes;
     }
-    if (!snap.dxgiLocalBudgetKnown) {
-        return kLargeBufferThresholdBytes;
-    }
-    const UINT64 localRem = AvailableLocalHeadroomFromSnapshot(snap);
+    const UINT64 localRem = AvailableLocalHeadroomFromSnapshot(snap, fig);
     UINT64 spillBytes = ClampU64(
         ScalePercent(localRem, 2ull),
         kDiscreteLargeBufferSpillMinBytes,
         kDiscreteLargeBufferSpillMaxBytes);
     if (snap.dxgiNonLocalBudgetKnown) {
         const UINT64 nonLocalRem = AvailableNonLocalHeadroomFromSnapshot(snap);
-        const bool xssNonLocalTight =
-            snap.ShouldEnforceXssPartitionCeilings() &&
-            snap.dxgiNonLocalUsage >= kXssNonLocalSoftTrimBytes;
-        if (xssNonLocalTight && localRem >= 768ull * kMiB) {
-            spillBytes = kDiscreteLargeBufferSpillMaxBytes;
-        } else if (nonLocalRem < 512ull * kMiB && localRem >= 1024ull * kMiB) {
+        if (nonLocalRem < 512ull * kMiB && localRem >= 1024ull * kMiB) {
             spillBytes = (std::min)(kDiscreteLargeBufferSpillMaxBytes, spillBytes * 2ull);
         }
     }
@@ -1100,11 +1679,12 @@ UINT64 ScarlettVramBudget::ComputeDynamicLargeBufferSpillFromSnapshot(
 }
 
 UINT64 ScarlettVramBudget::ComputeDynamicStagingTrimThresholdFromSnapshot(
-    const TelemetrySnapshot& snap) noexcept
+    const TelemetrySnapshot& snap,
+    const CardBudgetFigures& fig) noexcept
 {
     if (snap.isUma) {
-        if (snap.dxgiLocalBudgetKnown) {
-            const UINT64 localRem = AvailableUmaHeadroomFromSnapshot(snap);
+        if (fig.valid) {
+            const UINT64 localRem = AvailableLocalHeadroomFromSnapshot(snap, fig);
             return ClampU64(
                 ScalePercent(localRem, 8ull),
                 kUmaStagingTrimTargetBytes,
@@ -1127,21 +1707,22 @@ UINT64 ScarlettVramBudget::ComputeDynamicStagingTrimThresholdFromSnapshot(
 }
 
 UINT64 ScarlettVramBudget::ComputeDynamicStagingTrimTargetFromSnapshot(
-    const TelemetrySnapshot& snap) noexcept
+    const TelemetrySnapshot& snap,
+    const CardBudgetFigures& fig) noexcept
 {
-    const UINT64 threshold = ComputeDynamicStagingTrimThresholdFromSnapshot(snap);
+    const UINT64 threshold = ComputeDynamicStagingTrimThresholdFromSnapshot(snap, fig);
     if (snap.isUma) {
         const UINT64 target = ClampU64(
             threshold / 3ull,
             kUmaPressuredStagingCapBytes,
             kUmaStagingTrimTargetBytes);
-        return IsL1UnderPressureFromSnapshot(snap) ? kUmaPressuredStagingCapBytes : target;
+        return fig.IsOverTarget() ? kUmaPressuredStagingCapBytes : target;
     }
     const UINT64 target = ClampU64(
         threshold / 3ull,
         kMinDynamicStagingCapBytes,
         kStagingTrimTargetBytes);
-    return IsL0UnderPressureFromSnapshot(snap)
+    return IsL0UnderPressureFromSnapshot(snap, fig)
         ? (std::min)(target, kDiscretePressuredStagingCapBytes)
         : target;
 }
@@ -1149,207 +1730,94 @@ UINT64 ScarlettVramBudget::ComputeDynamicStagingTrimTargetFromSnapshot(
 ScarlettVramBudget::DynamicBudgetThresholds
 ScarlettVramBudget::ComputeDynamicBudgetThresholdsFromSnapshot(
     const TelemetrySnapshot& snap,
+    const CardBudgetFigures& fig,
     UINT64 barSlabBytes,
     UINT64 hostPhysicalRamBytes) noexcept
 {
     DynamicBudgetThresholds t{};
     t.isUma = snap.isUma;
     t.isCacheCoherentUma = snap.isCacheCoherentUma;
-    t.hasLocalBudget = snap.dxgiLocalBudgetKnown || ComputeTargetL1FromSnapshot(snap) > 0ull;
+    t.hasLocalBudget = fig.valid;
     t.hasNonLocalBudget = snap.isUma
         ? t.hasLocalBudget
         : (snap.dxgiNonLocalBudgetKnown || snap.sharedBytes > 0ull);
-    t.localUnderPressure = IsL1UnderPressureFromSnapshot(snap);
-    t.nonLocalUnderPressure = IsL0UnderPressureFromSnapshot(snap);
-    t.localPressurePercent = ComputeLocalPressurePercentFromSnapshot(snap);
-    t.nonLocalPressurePercent = ComputeNonLocalPressurePercentFromSnapshot(snap);
-    t.availableLocalHeadroomBytes = snap.isUma
-        ? AvailableUmaHeadroomFromSnapshot(snap)
-        : AvailableLocalHeadroomFromSnapshot(snap);
-    t.availableLocalUploadHeadroomBytes = AvailableLocalUploadHeadroomFromSnapshot(snap);
-    t.availableNonLocalHeadroomBytes = AvailableNonLocalHeadroomFromSnapshot(snap);
-    t.directUploadMaxBytes = ComputeDynamicDirectUploadMaxFromSnapshot(snap);
-    t.barStagingBudgetBytes = ComputeDynamicBarStagingBudgetFromSnapshot(snap);
-    t.barCopyMaxBytes = ComputeDynamicBarCopyMaxFromSnapshot(snap, barSlabBytes);
-    t.largeBufferSpillBytes = ComputeDynamicLargeBufferSpillFromSnapshot(snap);
-    t.aheadUploadBudgetBytes = ComputeAheadUploadBudgetFromSnapshot(snap, hostPhysicalRamBytes);
-    t.tightStagingPoolCapBytes = ComputeTightStagingPoolCapFromSnapshot(snap);
-    t.stagingTrimThresholdBytes = ComputeDynamicStagingTrimThresholdFromSnapshot(snap);
-    t.stagingTrimTargetBytes = ComputeDynamicStagingTrimTargetFromSnapshot(snap);
+    t.localUnderPressure = fig.IsOverTarget();
+    t.nonLocalUnderPressure = IsL0UnderPressureFromSnapshot(snap, fig);
+    t.localPressurePercent = ComputeLocalPressurePercentFromSnapshot(snap, fig);
+    t.nonLocalPressurePercent = snap.isUma
+        ? t.localPressurePercent
+        : ComputeNonLocalPressurePercentFromSnapshot(snap);
+    t.availableLocalHeadroomBytes = AvailableLocalHeadroomFromSnapshot(snap, fig);
+    t.availableLocalUploadHeadroomBytes = AvailableLocalUploadHeadroomFromSnapshot(snap, fig);
+    t.availableNonLocalHeadroomBytes = snap.isUma
+        ? t.availableLocalHeadroomBytes
+        : AvailableNonLocalHeadroomFromSnapshot(snap);
+    t.directUploadMaxBytes = ComputeDynamicDirectUploadMaxFromSnapshot(snap, fig);
+    t.barStagingBudgetBytes = ComputeDynamicBarStagingBudgetFromSnapshot(snap, fig);
+    t.barCopyMaxBytes = ComputeDynamicBarCopyMaxFromSnapshot(snap, fig, barSlabBytes);
+    t.largeBufferSpillBytes = ComputeDynamicLargeBufferSpillFromSnapshot(snap, fig);
+    t.aheadUploadBudgetBytes = ComputeAheadUploadBudgetFromSnapshot(snap, fig, hostPhysicalRamBytes);
+    t.tightStagingPoolCapBytes = ComputeTightStagingPoolCapFromSnapshot(snap, fig);
+    t.stagingTrimThresholdBytes = ComputeDynamicStagingTrimThresholdFromSnapshot(snap, fig);
+    t.stagingTrimTargetBytes = ComputeDynamicStagingTrimTargetFromSnapshot(snap, fig);
     return t;
 }
 
-bool ScarlettVramBudget::IsSrvCacheUnderPressureFromSnapshot(
-    const TelemetrySnapshot& snap) noexcept
-{
-    const UINT64 srvTarget = ComputeSrvTargetL1FromSnapshot(snap);
-    if ((snap.dxgiLocalBudgetKnown || srvTarget > 0ull) &&
-        snap.EstimatedLocalUsage() > srvTarget) {
-        return true;
-    }
-    const UINT64 srvCap = ComputeSrvCapFromSnapshot(snap, 0ull);
-    if (srvCap > 0ull && snap.liveSrvTexL1 >= ScalePercent(srvCap, kSrvCachePressurePercent)) {
-        return true;
-    }
-    return false;
-}
-
 bool ScarlettVramBudget::IsL0UnderPressureFromSnapshot(
-    const TelemetrySnapshot& snap, UINT64 upcomingL0Bytes) noexcept
+    const TelemetrySnapshot& snap,
+    const CardBudgetFigures& fig,
+    UINT64 upcomingL0Bytes) noexcept
 {
     if (snap.isUma) {
-        return IsL1UnderPressureFromSnapshot(snap);
+        return fig.IsOverTarget();
     }
-
-    const UINT64 trackedL0 = SatAdd(SatAdd(snap.liveUmaL0, snap.liveStagingL0), upcomingL0Bytes);
-    if (snap.ShouldEnforceXssPartitionCeilings()) {
-        const UINT64 projectedDxgiL0 = snap.dxgiNonLocalBudgetKnown
-            ? SatAdd(snap.dxgiNonLocalUsage, upcomingL0Bytes)
-            : 0ull;
-        if (projectedDxgiL0 > kXssNonLocalTotalCeilingBytes ||
-            trackedL0 > kXssNonLocalTotalCeilingBytes) {
-            return true;
-        }
-    }
+    const UINT64 trackedL0 = SatAddU64(snap.TrackedPcTotal(), upcomingL0Bytes);
     if (snap.dxgiNonLocalBudgetKnown) {
-        return SatAdd(snap.dxgiNonLocalUsage, upcomingL0Bytes) >
-                   ScalePercent(snap.dxgiNonLocalBudget, 80ull) ||
-               trackedL0 > ScalePercent(snap.dxgiNonLocalBudget, 75ull);
+        return SatAddU64(snap.dxgiNonLocalUsage, upcomingL0Bytes) >
+                   ScalePercent(snap.dxgiNonLocalBudget, kDxgiNonLocalPressurePercent) ||
+               trackedL0 > ScalePercent(snap.dxgiNonLocalBudget, kDxgiNonLocalTargetPercent);
     }
     return snap.sharedBytes > 0ull && trackedL0 > ScalePercent(snap.sharedBytes, 65ull);
 }
 
-ScarlettVramBudget::SmoothColdTrimPlan
-ScarlettVramBudget::ComputeSmoothColdTrimPlanFromSnapshot(
-    const TelemetrySnapshot& snap) noexcept
+CacheTrimDecision ScarlettVramBudget::ComputeCacheTrimFromFigures(
+    const CardBudgetFigures& fig,
+    UINT64 explicitKeptOverrideBytes,
+    UINT64 currentKeptBytes,
+    UINT64 currentStreamedFreeBytes,
+    UINT64 goingBytes) noexcept
 {
-    SmoothColdTrimPlan plan{};
-    const UINT64 targetL1 = ComputeTargetL1FromSnapshot(snap);
-    const UINT64 srvTargetL1 = ComputeSrvTargetL1FromSnapshot(snap);
-    const UINT64 srvCap = ComputeSrvCapFromSnapshot(snap, 0ull);
-    const UINT64 baseMinCap = snap.isUma
-        ? kUmaSrvMinCapBytes
-        : ComputeDiscreteSrvFloorFromSnapshot(snap, srvTargetL1);
-    const UINT64 minCap = (std::min)(baseMinCap, srvCap);
-    const UINT64 refBudget = snap.dxgiLocalBudgetKnown ? snap.dxgiLocalBudget
-        : (snap.isUma ? targetL1 : snap.dedicatedBytes);
-    const UINT64 effectiveUsage = snap.EstimatedLocalUsage();
-    if (refBudget > 0ull) {
-        const UINT64 usageKiB = effectiveUsage / kKiB;
-        const UINT64 budgetKiB = (std::max)(1ull, refBudget / kKiB);
-        plan.pressurePercent = (usageKiB >= budgetKiB)
-            ? 100ull
-            : ((usageKiB * 100ull) / budgetKiB);
-    }
-    if (snap.dxgiLocalBudgetKnown && snap.dxgiLocalBudget > 0ull) {
-        const UINT64 dxgiUsageKiB = snap.dxgiLocalUsage / kKiB;
-        const UINT64 dxgiBudgetKiB = (std::max)(1ull, snap.dxgiLocalBudget / kKiB);
-        plan.actualLocalPercent = (dxgiUsageKiB >= dxgiBudgetKiB)
-            ? 100ull
-            : ((dxgiUsageKiB * 100ull) / dxgiBudgetKiB);
-    } else {
-        plan.actualLocalPercent = plan.pressurePercent;
-    }
-    plan.nonLocalPressurePercent = ComputeNonLocalPressurePercentFromSnapshot(snap);
-
-    const UINT64 nonLocalSoftThreshold = (std::max)(
-        kNonLocalSpillSoftMinBytes,
-        ScalePercent(snap.dxgiNonLocalBudget, kNonLocalSpillSoftPercent));
-    const UINT64 nonLocalHardThreshold = (std::max)(
-        kNonLocalSpillHardMinBytes,
-        ScalePercent(snap.dxgiNonLocalBudget, kNonLocalSpillHardPercent));
-    const bool nonLocalSpillByBudget =
-        !snap.isUma && snap.dxgiNonLocalBudgetKnown &&
-        ((snap.dxgiNonLocalUsage >= nonLocalSoftThreshold &&
-          plan.actualLocalPercent >= kColdSlotEvictNonLocalSpillMinLocalPercent) ||
-         snap.dxgiNonLocalUsage >= nonLocalHardThreshold);
-    const bool nonLocalSpillByPct =
-        !snap.isUma && plan.nonLocalPressurePercent >= kColdSlotEvictNonLocalTriggerPercent;
-    const UINT64 trackedL0Now = SatAdd(snap.liveUmaL0, snap.liveStagingL0);
-    const bool xssNonLocalSoftTrim =
-        !snap.isUma && snap.ShouldEnforceXssPartitionCeilings() &&
-        ((snap.dxgiNonLocalBudgetKnown && snap.dxgiNonLocalUsage >= kXssNonLocalSoftTrimBytes) ||
-         trackedL0Now >= kXssNonLocalSoftTrimBytes);
-    plan.nonLocalSpillActive = nonLocalSpillByBudget || nonLocalSpillByPct || xssNonLocalSoftTrim;
-
-    const bool local82Trigger =
-        (snap.dxgiLocalBudgetKnown || targetL1 > 0ull) &&
-        (plan.actualLocalPercent >= kColdSlotEvictLocalTriggerPercent ||
-         plan.pressurePercent >= kColdSlotEvictLocalTriggerPercent);
-    const bool localHighTrigger =
-        (snap.dxgiLocalBudgetKnown || srvTargetL1 > 0ull) &&
-        (plan.actualLocalPercent >= kColdSlotEvictHighLocalPercent ||
-         plan.pressurePercent >= kColdSlotEvictHighLocalPercent);
-
-    const bool budgetTrigger =
-        (snap.dxgiLocalBudgetKnown || srvTargetL1 > 0ull) && effectiveUsage > srvTargetL1;
-    const bool srvCapTrigger = snap.liveSrvTexL1 > srvCap;
-    const bool localTrimTrigger = snap.isUma
-        ? (budgetTrigger || srvCapTrigger || local82Trigger || plan.nonLocalSpillActive)
-        : (budgetTrigger || srvCapTrigger || localHighTrigger);
-
-    if (snap.liveSrvTexL1 > minCap && localTrimTrigger) {
-        UINT64 desiredReduction = SatSub(snap.liveSrvTexL1, srvCap);
-        if (budgetTrigger) {
-            // Leave a four percentage point gap below the policy target.
-            const UINT64 targetUsage = SatSub(srvTargetL1, ScalePercent(refBudget, kColdTrimHysteresisPercent));
-            desiredReduction = (std::max)(desiredReduction, SatSub(effectiveUsage, targetUsage));
-        }
-        if (localHighTrigger || (snap.isUma && local82Trigger)) {
-            desiredReduction = (std::max)(desiredReduction, ScalePercent(snap.liveSrvTexL1, 8ull));
-        } else if (snap.isUma && plan.nonLocalSpillActive) {
-            desiredReduction = (std::max)(desiredReduction, ScalePercent(snap.liveSrvTexL1, 4ull));
-        }
-        desiredReduction = (std::max)(desiredReduction, kColdTrimMinStepBytes);
-        const bool localOrHardPressure =
-            (plan.pressurePercent >= kDxgiPressurePercent ||
-             plan.actualLocalPercent >= kColdSlotEvictHighLocalPercent ||
-             plan.nonLocalPressurePercent >= kDxgiNonLocalPressurePercent);
-        const bool gentleNonLocalOnly =
-            plan.nonLocalSpillActive && !local82Trigger && !budgetTrigger && !srvCapTrigger &&
-            !localOrHardPressure;
-        const UINT64 stepCap = localOrHardPressure
-            ? kColdTrimHighPressureStepBytes
-            : (gentleNonLocalOnly ? kColdTrimNonLocalGentleStepBytes : kColdTrimMaxStepBytes);
-        const UINT64 stepBytes = (std::min)(desiredReduction, stepCap);
-        const UINT64 targetSrv = (std::max)(minCap, SatSub(snap.liveSrvTexL1, stepBytes));
-        if (targetSrv < snap.liveSrvTexL1) {
-            plan.shouldTrimColdSrv = true;
-            plan.shouldDrainRetired = true;
-            plan.maxTrimStepBytes = snap.liveSrvTexL1 - targetSrv;
-            plan.targetSrvTexBytes = targetSrv;
-        }
+    CacheTrimDecision d{};
+    if (!fig.valid) {
+        // Without a reported card budget, keep nothing in the unreferenced cache.
+        d.keptCapBytes = 0ull;
+        d.excessOverCapBytes = currentKeptBytes;
+        d.totalDropBytes = currentKeptBytes;
+        d.targetKeptBytes = 0ull;
+        d.shouldTrimKept = (currentKeptBytes > 0ull);
+        return d;
     }
 
-    const bool l0Press = IsL0UnderPressureFromSnapshot(snap);
-    const bool enforceXssCeilings = snap.ShouldEnforceXssPartitionCeilings();
-    const UINT64 rawStagingTrimThreshold = ComputeDynamicStagingTrimThresholdFromSnapshot(snap);
-    const UINT64 rawStagingTrimTarget = ComputeDynamicStagingTrimTargetFromSnapshot(snap);
-    const UINT64 dynStagingTrimThreshold = (!snap.isUma && enforceXssCeilings)
-        ? (std::min)(rawStagingTrimThreshold, kXssStagingSoftTrimThresholdBytes)
-        : rawStagingTrimThreshold;
-    const UINT64 dynStagingTrimTarget = (!snap.isUma && enforceXssCeilings)
-        ? (std::min)(rawStagingTrimTarget, kXssStagingSoftTrimTargetBytes)
-        : rawStagingTrimTarget;
-    const UINT64 stagingCeiling = enforceXssCeilings
-        ? kXssStagingCeilingBytes
-        : (512ull * kMiB);
-    if (snap.isUma) {
-        if (snap.liveStagingL0 >= dynStagingTrimThreshold ||
-            snap.liveStagingL0 >= stagingCeiling ||
-            (l0Press && snap.liveStagingL0 > dynStagingTrimTarget)) {
-            plan.shouldTrimIdleStaging = true;
-            plan.shouldDrainRetired = true;
-            plan.targetStagingBufferBytes = dynStagingTrimTarget;
-        }
-    } else if (snap.liveStagingL0 >= dynStagingTrimThreshold ||
-               snap.liveStagingL0 >= stagingCeiling ||
-               ((l0Press || plan.nonLocalSpillActive) && snap.liveStagingL0 > dynStagingTrimTarget)) {
-        plan.shouldTrimIdleStaging = true;
-        plan.shouldDrainRetired = true;
-        plan.targetStagingBufferBytes = dynStagingTrimTarget;
+    d.keptCapBytes = fig.KeptCacheLimitBytes(explicitKeptOverrideBytes);
+    d.excessOverCapBytes = SatSubU64(currentKeptBytes, d.keptCapBytes);
+    d.pressureAskBytes = fig.CacheReclaimAskBytes();
+
+    const UINT64 remainingAfterCap = (std::min)(currentKeptBytes, d.keptCapBytes);
+    const UINT64 freeAfterCap = SatAddU64(
+        SatAddU64(currentStreamedFreeBytes, goingBytes),
+        d.excessOverCapBytes);
+    if (d.pressureAskBytes > freeAfterCap) {
+        const UINT64 deficit = d.pressureAskBytes - freeAfterCap;
+        d.extraToDropBytes = (std::min)(remainingAfterCap, deficit);
     }
-    return plan;
+
+    d.totalDropBytes = (std::min)(
+        currentKeptBytes,
+        SatAddU64(d.excessOverCapBytes, d.extraToDropBytes));
+    d.targetKeptBytes = SatSubU64(currentKeptBytes, d.totalDropBytes);
+    d.shouldTrimKept = (d.totalDropBytes > 0ull);
+    d.shouldReleaseEmptySubHeaps = fig.IsVramTight() || fig.IsOverTarget();
+    return d;
 }
 
 }  // namespace pc_compat
