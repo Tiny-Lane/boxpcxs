@@ -894,10 +894,7 @@ public:
         if (nativeMaterialized_.load(std::memory_order_acquire)) {
             return native_.Get();
         }
-        auto tryMaterializeFamily = [&]() noexcept -> bool {
-            if (!lazySpec_.familyFn) {
-                return false;
-            }
+        if (lazySpec_.familyFn) {
             // Take a strong context reference before dropping the proxy lock.
             // Another first use can publish the family and release this spec.
             std::shared_ptr<void> owner;
@@ -905,140 +902,119 @@ public:
             ScarlettResourceFamilyMaterializerFn familyFn = nullptr;
             AcquireSRWLockExclusive(&nativeLock_);
             if (nativeMaterialized_.load(std::memory_order_relaxed)) {
+                ID3D12Resource* const existing = native_.Get();
                 ReleaseSRWLockExclusive(&nativeLock_);
-                return true;
+                return existing;
             }
             owner = lazySpec_.owner;
             context = lazySpec_.ctx ? lazySpec_.ctx : owner.get();
             familyFn = lazySpec_.familyFn;
             ReleaseSRWLockExclusive(&nativeLock_);
-            if (!familyFn) {
-                return false;
-            }
-            const HRESULT grouped = familyFn(context, *this);
-            return grouped != S_FALSE;
-        };
-        if (lazySpec_.familyFn && !aliasedPoolCandidate_.load(std::memory_order_acquire)) {
-            if (tryMaterializeFamily()) {
-                return NativeResourceIfMaterialized();
+            if (familyFn) {
+                const HRESULT grouped = familyFn(context, *this);
+                if (grouped != S_FALSE) {
+                    return NativeResourceIfMaterialized();
+                }
             }
         }
         std::shared_ptr<void> releasedSpecOwner;
-        for (int attempt = 0; attempt < 2; ++attempt) {
-            bool retryViaFamily = false;
-            AcquireSRWLockExclusive(&nativeLock_);
-            if (!nativeMaterialized_.load(std::memory_order_relaxed) && lazySpec_.fn) {
-                ScarlettResourceMaterialization created;
-                void* const ctx = lazySpec_.ctx ? lazySpec_.ctx : lazySpec_.owner.get();
-                const HRESULT hr = lazySpec_.fn(ctx, *this, created);
-                if (hr == S_FALSE && !created.native && attempt == 0 && lazySpec_.familyFn) {
-                    // AliasPool declined this candidate (vaRej / lateFallback): promote
-                    // to projected WritableBufferFamily fallback before standalone commit.
-                    aliasedPoolCandidate_.store(false, std::memory_order_release);
-                    AcquireSRWLockExclusive(&backingLock_);
-                    mayMaterializeProjectedBuffer_.store(true, std::memory_order_release);
-                    ReleaseSRWLockExclusive(&backingLock_);
-                    retryViaFamily = true;
-                } else if (SUCCEEDED(hr) && created.native) {
-                    const D3D12_RESOURCE_DESC actualDesc = created.native->GetDesc();
-                    const bool castable = IsResourcePackedHdrCastable(created.native.Get());
-                    AcquireSRWLockExclusive(&backingLock_);
-                    const bool effectiveIsDefaultHeap = created.isDefaultHeapOverride.value_or(
-                        isDefaultHeap_.load(std::memory_order_acquire));
-                    // A private CPU shadow is a different memory identity. Never
-                    // publish it as part of a title buffer's physical projection.
-                    const bool validProjection = !created.nativeBufferOrigin ||
-                        (mayMaterializeProjectedBuffer_.load(std::memory_order_acquire) && registry_ &&
-                         effectiveIsDefaultHeap && titleAddress_ &&
-                         !ownedBacking_.load(std::memory_order_relaxed) && !ownedRegistration_.Valid());
-                    const bool attached = validProjection && (!registry_ || registry_->AttachNativeBindings(
-                        registration_, &ownedRegistration_, created.native.Get(), &actualDesc,
-                        /*retainProxyOwner=*/true, created.nativeBufferOrigin));
-                    if (attached) {
-                        if (created.preserveTitleAddressIdentity) {
-                            preserveTitleAddressIdentity_.store(true, std::memory_order_release);
-                        }
-                        if (created.isDefaultHeapOverride.has_value()) {
-                            isDefaultHeap_.store(*created.isDefaultHeapOverride, std::memory_order_release);
-                            if (!*created.isDefaultHeapOverride) {
-                                mayMaterializeProjectedBuffer_.store(false, std::memory_order_release);
-                            }
-                        }
-                        if (created.isAliasedPoolResource) {
-                            aliasedPoolResource_.store(true, std::memory_order_release);
-                        }
-                        const auto resolvedTopology = created.aliasBackingTopology.value_or(
-                            created.isAliasedPoolResource
-                                ? AliasBackingTopology::AliasPoolGpuOwned
-                                : static_cast<AliasBackingTopology>(
-                                    aliasBackingTopology_.load(std::memory_order_relaxed)));
-                        const auto prevTopology = static_cast<AliasBackingTopology>(
-                            aliasBackingTopology_.load(std::memory_order_relaxed));
-                        const uint64_t prevStorageId = physicalStorageId_.load(std::memory_order_relaxed);
-                        const uint64_t prevHeapOffset = aliasHeapOffset_.load(std::memory_order_relaxed);
-                        uint64_t resolvedStorageId = created.physicalStorageId != 0ull
-                            ? created.physicalStorageId
-                            : prevStorageId;
-                        if (resolvedStorageId == 0ull) {
-                            resolvedStorageId = AllocatePhysicalStorageId();
-                        }
-                        const uint64_t resolvedHeapOffset =
-                            created.isAliasedPoolResource ? created.aliasHeapOffset : 0ull;
-                        aliasBackingTopology_.store(
-                            static_cast<uint8_t>(resolvedTopology), std::memory_order_release);
-                        physicalStorageId_.store(resolvedStorageId, std::memory_order_release);
-                        aliasHeapOffset_.store(resolvedHeapOffset, std::memory_order_release);
-                        uint64_t gen = aliasTopologyGen_.load(std::memory_order_relaxed);
-                        if (resolvedTopology != prevTopology ||
-                            resolvedStorageId != prevStorageId ||
-                            resolvedHeapOffset != prevHeapOffset) {
-                            gen = aliasTopologyGen_.fetch_add(1ull, std::memory_order_acq_rel) + 1ull;
-                        }
-                        AliasBackingTopologyInfo existingNativeInfo{};
-                        if (TryGetNativeAliasBackingTopology(created.native.Get(), existingNativeInfo) &&
-                            existingNativeInfo.aliasTopologyGen > gen) {
-                            gen = existingNativeInfo.aliasTopologyGen;
-                            aliasTopologyGen_.store(gen, std::memory_order_release);
-                        }
-                        const AliasBackingTopologyInfo publishedInfo{
-                            resolvedTopology, resolvedStorageId, gen, resolvedHeapOffset};
-                        (void)SetNativeAliasBackingTopology(created.native.Get(), publishedInfo);
-                        if (created.isAliasedPoolResource) {
-                            (void)MarkNativeAliasedPoolResource(created.native.Get());
-                        }
-                        if (created.extraDestroyOwner) {
-                            extraDestroyOwner_ = std::move(created.extraDestroyOwner);
-                        }
-                        nativeOwnerRegistered_ = registry_ != nullptr;
-                        native_ = std::move(created.native);
-                        nativeBufferOrigin_ = created.nativeBufferOrigin;
-                        packedHdrCastable_.store(castable, std::memory_order_release);
-                        nativeMaterialized_.store(true, std::memory_order_release);
+        AcquireSRWLockExclusive(&nativeLock_);
+        if (!nativeMaterialized_.load(std::memory_order_relaxed) && lazySpec_.fn) {
+            ScarlettResourceMaterialization created;
+            void* const ctx = lazySpec_.ctx ? lazySpec_.ctx : lazySpec_.owner.get();
+            const HRESULT hr = lazySpec_.fn(ctx, *this, created);
+            if (SUCCEEDED(hr) && created.native) {
+                const D3D12_RESOURCE_DESC actualDesc = created.native->GetDesc();
+                const bool castable = IsResourcePackedHdrCastable(created.native.Get());
+                AcquireSRWLockExclusive(&backingLock_);
+                const bool effectiveIsDefaultHeap = created.isDefaultHeapOverride.value_or(
+                    isDefaultHeap_.load(std::memory_order_acquire));
+                // A private CPU shadow is a different memory identity. Never
+                // publish it as part of a title buffer's physical projection.
+                const bool validProjection = !created.nativeBufferOrigin ||
+                    (mayMaterializeProjectedBuffer_.load(std::memory_order_acquire) && registry_ &&
+                     effectiveIsDefaultHeap && titleAddress_ &&
+                     !ownedBacking_.load(std::memory_order_relaxed) && !ownedRegistration_.Valid());
+                const bool attached = validProjection && (!registry_ || registry_->AttachNativeBindings(
+                    registration_, &ownedRegistration_, created.native.Get(), &actualDesc,
+                    /*retainProxyOwner=*/true, created.nativeBufferOrigin));
+                if (attached) {
+                    if (created.preserveTitleAddressIdentity) {
+                        preserveTitleAddressIdentity_.store(true, std::memory_order_release);
                     }
-                    ReleaseSRWLockExclusive(&backingLock_);
-                    if (attached) {
-                        ReleaseDeferredCharge();
-                        lazySpec_.fn = nullptr;
-                        lazySpec_.ctx = nullptr;
-                        releasedSpecOwner = std::move(lazySpec_.owner);
-                        sLazyResourcesMaterialized_.fetch_add(1ull, std::memory_order_relaxed);
+                    if (created.isDefaultHeapOverride.has_value()) {
+                        isDefaultHeap_.store(*created.isDefaultHeapOverride, std::memory_order_release);
+                        if (!*created.isDefaultHeapOverride) {
+                            mayMaterializeProjectedBuffer_.store(false, std::memory_order_release);
+                        }
                     }
-                    // Failed attachment keeps the deferred proxy retryable.
-                    // The candidate's native lifetime tag owns its charge.
+                    if (created.isAliasedPoolResource) {
+                        aliasedPoolResource_.store(true, std::memory_order_release);
+                    }
+                    const auto resolvedTopology = created.aliasBackingTopology.value_or(
+                        created.isAliasedPoolResource
+                            ? AliasBackingTopology::AliasPoolGpuOwned
+                            : static_cast<AliasBackingTopology>(
+                                aliasBackingTopology_.load(std::memory_order_relaxed)));
+                    const auto prevTopology = static_cast<AliasBackingTopology>(
+                        aliasBackingTopology_.load(std::memory_order_relaxed));
+                    const uint64_t prevStorageId = physicalStorageId_.load(std::memory_order_relaxed);
+                    const uint64_t prevHeapOffset = aliasHeapOffset_.load(std::memory_order_relaxed);
+                    uint64_t resolvedStorageId = created.physicalStorageId != 0ull
+                        ? created.physicalStorageId
+                        : prevStorageId;
+                    if (resolvedStorageId == 0ull) {
+                        resolvedStorageId = AllocatePhysicalStorageId();
+                    }
+                    const uint64_t resolvedHeapOffset =
+                        created.isAliasedPoolResource ? created.aliasHeapOffset : 0ull;
+                    aliasBackingTopology_.store(
+                        static_cast<uint8_t>(resolvedTopology), std::memory_order_release);
+                    physicalStorageId_.store(resolvedStorageId, std::memory_order_release);
+                    aliasHeapOffset_.store(resolvedHeapOffset, std::memory_order_release);
+                    uint64_t gen = aliasTopologyGen_.load(std::memory_order_relaxed);
+                    if (resolvedTopology != prevTopology ||
+                        resolvedStorageId != prevStorageId ||
+                        resolvedHeapOffset != prevHeapOffset) {
+                        gen = aliasTopologyGen_.fetch_add(1ull, std::memory_order_acq_rel) + 1ull;
+                    }
+                    AliasBackingTopologyInfo existingNativeInfo{};
+                    if (TryGetNativeAliasBackingTopology(created.native.Get(), existingNativeInfo) &&
+                        existingNativeInfo.aliasTopologyGen > gen) {
+                        gen = existingNativeInfo.aliasTopologyGen;
+                        aliasTopologyGen_.store(gen, std::memory_order_release);
+                    }
+                    const AliasBackingTopologyInfo publishedInfo{
+                        resolvedTopology, resolvedStorageId, gen, resolvedHeapOffset};
+                    (void)SetNativeAliasBackingTopology(created.native.Get(), publishedInfo);
+                    if (created.isAliasedPoolResource) {
+                        (void)MarkNativeAliasedPoolResource(created.native.Get());
+                    }
+                    if (created.extraDestroyOwner) {
+                        extraDestroyOwner_ = std::move(created.extraDestroyOwner);
+                    }
+                    nativeOwnerRegistered_ = registry_ != nullptr;
+                    native_ = std::move(created.native);
+                    nativeBufferOrigin_ = created.nativeBufferOrigin;
+                    packedHdrCastable_.store(castable, std::memory_order_release);
+                    nativeMaterialized_.store(true, std::memory_order_release);
                 }
-            }
-            ID3D12Resource* result = nativeMaterialized_.load(std::memory_order_acquire) ? native_.Get() : nullptr;
-            ReleaseSRWLockExclusive(&nativeLock_);
-            releasedSpecOwner.reset();
-            if (retryViaFamily) {
-                if (tryMaterializeFamily()) {
-                    return NativeResourceIfMaterialized();
+                ReleaseSRWLockExclusive(&backingLock_);
+                if (attached) {
+                    ReleaseDeferredCharge();
+                    lazySpec_.fn = nullptr;
+                    lazySpec_.ctx = nullptr;
+                    releasedSpecOwner = std::move(lazySpec_.owner);
+                    sLazyResourcesMaterialized_.fetch_add(1ull, std::memory_order_relaxed);
                 }
-                continue;
+                // Failed attachment keeps the deferred proxy retryable.
+                // The candidate's native lifetime tag owns its charge.
             }
-            return result;
         }
-        return NativeResourceIfMaterialized();
+        ID3D12Resource* result = nativeMaterialized_.load(std::memory_order_acquire) ? native_.Get() : nullptr;
+        ReleaseSRWLockExclusive(&nativeLock_);
+        releasedSpecOwner.reset();
+        return result;
     }
 
     [[nodiscard]] std::shared_ptr<ScarlettResourceLazyHandle> GetLazyHandle() const noexcept

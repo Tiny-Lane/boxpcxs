@@ -1772,6 +1772,18 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                 rec->cachedNoGpuWriteEpoch.store(UINT64_MAX, std::memory_order_release);
             }
         }
+        // Immediate inline refreshes during command-list recording (e.g. HWRT BLAS/TLAS
+        // ResolveConsoleBuffer) must also respect P0-R2 deferred UAV writes recorded earlier
+        // on the same command list (including across WritableBufferTileLayout alias tiles).
+        if (!gpuWhole && !ctx.deferGpuCopyToPrologue && !ctx.deferSyncToSubmit && ctx.listKey != nullptr) {
+            if (AppendListDeferredGpuWriteRanges(
+                    ctx.listKey, ctx.listIdentity, ctx.listRecordingGeneration,
+                    nativeBuffer, nativeBaseOffset, rec->effectiveSpan,
+                    tls.gpuWrittenRanges, gpuWhole)) {
+                gpuSnapHr = S_OK;
+                rec->cachedNoGpuWriteEpoch.store(UINT64_MAX, std::memory_order_release);
+            }
+        }
     }
     const bool hasAnyGpuWritten = (gpuSnapHr == S_OK);
     if (FAILED(gpuSnapHr)) {

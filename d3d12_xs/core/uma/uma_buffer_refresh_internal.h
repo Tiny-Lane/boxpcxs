@@ -1045,6 +1045,19 @@ struct BatchStatDelta {
     UINT64 sharedLockHits = 0ull;
 };
 
+// Appends any deferred GPU buffer writes recorded on listKey (expanded across
+// WritableBufferTileLayout aliases when tiled, clipped and rebased to
+// [0, effectiveSpan)) into outRanges/outWhole. Returns true iff any overlap was added.
+[[nodiscard]] bool AppendListDeferredGpuWriteRanges(
+    const void* listKey,
+    UINT64 listIdentity,
+    UINT64 listGeneration,
+    const ID3D12Resource* nativeBuffer,
+    UINT64 nativeBaseOffset,
+    UINT64 effectiveSpan,
+    std::vector<pc_compat::GpuWrittenResourceTracker::ByteRange>& outRanges,
+    bool& outWhole) noexcept;
+
 // Core buffer sync engine shared by immediate RefreshUmaBufferRange and
 // submission-grouped ExecuteSubmissionUmaPlan.
 // When preDrainedRadixEpoch != 0, XMem WW was already bulk-drained once for the batch.

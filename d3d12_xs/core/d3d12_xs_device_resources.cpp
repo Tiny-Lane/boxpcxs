@@ -1069,7 +1069,6 @@ struct LazyUmaMaterializerContext {
     UINT64 aliasRegionBase = 0ull;
     UINT64 aliasRegionSize = 0ull;
     bool isGpuOwnedAliasPool = false;
-    bool allowProjectedFallbackOnAliasDecline = false;
     D3D12_RESOURCE_DESC scarlettDesc{};
     D3D12_HEAP_PROPERTIES baseHeap{};
     D3D12_RESOURCE_STATES baseInitialState = D3D12_RESOURCE_STATE_COMMON;
@@ -2312,13 +2311,6 @@ HRESULT MaterializeLazyUmaResource(
     }
 
     if (!placedInAliasPool) {
-        if (isBuffer && ctx->allowProjectedFallbackOnAliasDecline) {
-            // AliasPool declined this candidate (vaRej / lateFallback): signal
-            // EnsureNative to attempt WritableBufferFamily projection before
-            // falling back to a standalone committed resource.
-            ctx->allowProjectedFallbackOnAliasDecline = false;
-            return S_FALSE;
-        }
         // Non-placed fallbacks (vaRej / lateFallback / standalone) own independent
         // backing storage and MUST stay SinglePhysicalBacking with a unique storage ID.
         result.aliasBackingTopology = pc_compat::AliasBackingTopology::SinglePhysicalBacking;
@@ -4861,11 +4853,13 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
         matCtx->aliasRegionBase = xmemResInfo.regionBase;
         matCtx->aliasRegionSize = xmemResInfo.regionSize;
 
-        // Register ALL CreateResourceFromAddressX members (RT/DS textures, non-RT/DS
-        // textures, AND pass-lifetime buffers; no 512 KiB floor) inside a GPU-owned
-        // alias-pool reservation (XMemVirtualAlloc 0x2040_2000, 0x23, 0x2404).
+        // Register GPU-owned alias-pool TEXTURES (RT/DS + non-RT/DS; no 512 KiB
+        // floor) inside a GPU-owned alias-pool reservation (0x2040_2000, 0x23,
+        // 0x2404). Buffers inside 0x2040_2000 route directly to 1:1 physical-PFN
+        // tiled WritableBufferFamily so live cross-VA shared-PFN GPU aliasing
+        // preserves hardware PFN identity with zero cross-alias copies.
         const UINT64 aliasXboxSpanBytes =
-            (isGpuOwnedAliasPool && isDefaultHeap && heap.Type == D3D12_HEAP_TYPE_DEFAULT &&
+            (!isBuffer && isGpuOwnedAliasPool && isDefaultHeap && heap.Type == D3D12_HEAP_TYPE_DEFAULT &&
              initialState == D3D12_RESOURCE_STATE_COMMON)
                 ? ComputeExactAliasPoolXboxSpanBytes(
                       *desc, hasScarlettTexLayout,
@@ -4909,9 +4903,8 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
         spec.aliasBackingTopology = pc_compat::AliasBackingTopology::SinglePhysicalBacking;
         spec.registry = self->resourceRegistry;
         // Reserved title VAs may acquire their physical pages before first use.
-        // Alias-pool buffer candidates try AliasPool placement first and fall back
-        // to WritableBufferFamily only if declined (vaRej / lateFallback), keeping
-        // pool packing AND two-way coherency intact.
+        // Route all eligible buffers (including 0x2040_2000 GPU buffers) directly
+        // through 1:1 physical-PFN tiled WritableBufferFamily.
         using Mapping = pc_compat::ScarlettPhysicalMappingCategory;
         const auto mapping = xmemMetadata.mappingCategory;
         const bool eligibleProjectedBuffer =
@@ -4921,8 +4914,7 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
             initialState == D3D12_RESOURCE_STATE_COMMON && native.Flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS &&
             (mapping == Mapping::DynamicPhysicalPool || mapping == Mapping::AliasedPhysicalSection ||
              mapping == Mapping::StaticGraphicsSection || mapping == Mapping::ReservedOrUnmapped);
-        matCtx->allowProjectedFallbackOnAliasDecline = eligibleProjectedBuffer && spec.aliasedPoolCandidate;
-        spec.mayMaterializeProjectedBuffer = eligibleProjectedBuffer && !spec.aliasedPoolCandidate;
+        spec.mayMaterializeProjectedBuffer = eligibleProjectedBuffer;
         if (eligibleProjectedBuffer) spec.familyFn = &MaterializeColdUmaBufferFamily;
         D3D12_BARRIER_LAYOUT plannedCastLayout = D3D12_BARRIER_LAYOUT_COMMON;
         spec.plannedPackedHdrCastable =

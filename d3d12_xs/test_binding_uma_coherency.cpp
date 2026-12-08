@@ -18,9 +18,12 @@
 #include "scarlett_fence_wait.h"
 #include "scarlett_gpu_written_tracker.h"
 #include "memory/scarlett_backing_budget.h"
+#include "memory/scarlett_memory_domains.h"
 #include "memory/scarlett_resource_pool_core.h"
 #include "memory/scarlett_texture_readback.h"
 #include "memory/scarlett_writable_buffer_publication.h"
+#include "memory/scarlett_writable_buffer_tiles.h"
+#include "memory/scarlett_writable_buffer_use.h"
 #include "scarlett_command_allocator.h"
 #include "scarlett_srv_backing.h"
 #include "translated/compute_resource_access.h"
@@ -18538,9 +18541,13 @@ static int TestPhaseBSubmissionPlanAndFastSkip()
         }
     } cleanup{device.Get(), listKeyA, listKeyB, listKeyC,
               bufA.Get(), uavBuf.Get(), aliasPoolBuf.Get(), peerBufA.Get(), peerBufB.Get()};
-    gpuTracker.ForgetResource(bufA.Get());
-    gpuTracker.ForgetResource(uavBuf.Get());
-    gpuTracker.ForgetResource(aliasPoolBuf.Get());
+    for (const void* l : {listKeyA, listKeyB, listKeyC}) {
+        ForgetUmaListRefs(l);
+    }
+    for (ID3D12Resource* r : {bufA.Get(), uavBuf.Get(), aliasPoolBuf.Get(), peerBufA.Get(), peerBufB.Get()}) {
+        ForgetUmaRefreshedBuffer(r);
+        gpuTracker.ForgetResource(r);
+    }
 
     // 1. P0-R1 + P0-R3: Deferred recording across two lists -> CmdListBindingCache full hit,
     //    range expansion, unified BuildSubmissionUmaPlan coalesce + readbackWaitRanges + Execute.
@@ -18716,22 +18723,27 @@ static int TestPhaseBSubmissionPlanAndFastSkip()
         return 1;
     }
 
-    // 4. P0-R5 Exact Two-Sided Storage Identity + shadow-overlap preservation + real alias copy.
-    ComPtr<ID3D12Resource> aliasPoolSameBuf, aliasPoolShiftedBuf, aliasPoolMismatchedBuf;
+    // 4. P0-R5 Same-Pool AliasPool Skip + Distinct-Pool/Fallback Two-Way Copies + shadow-overlap.
+    ComPtr<ID3D12Resource> aliasPoolSameBuf, aliasPoolShiftedBuf, aliasPoolDiffOffBuf, aliasPoolOtherHeapBuf;
     if (!makeBuf(kTitleBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, aliasPoolSameBuf) ||
         !makeBuf(kTitleBytes - 4096ull, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, aliasPoolShiftedBuf) ||
-        !makeBuf(kTitleBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, aliasPoolMismatchedBuf)) {
+        !makeBuf(kTitleBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, aliasPoolDiffOffBuf) ||
+        !makeBuf(kTitleBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, aliasPoolOtherHeapBuf)) {
         return ReturnTestBlocked("PhaseB P0-R5 extra alias pool buffers failed");
     }
+    const uint64_t otherPoolStorageId = ScarlettResource::AllocatePhysicalStorageId();
     const AliasBackingTopologyInfo aliasPoolSameTopo{
         AliasBackingTopology::AliasPoolGpuOwned, sharedPoolStorageId, 1ull, 0ull};
     const AliasBackingTopologyInfo aliasPoolShiftedTopo{
         AliasBackingTopology::AliasPoolGpuOwned, sharedPoolStorageId, 1ull, 4096ull};
-    const AliasBackingTopologyInfo aliasPoolMismatchedTopo{
+    const AliasBackingTopologyInfo aliasPoolDiffOffTopo{
         AliasBackingTopology::AliasPoolGpuOwned, sharedPoolStorageId, 1ull, 65536ull};
+    const AliasBackingTopologyInfo aliasPoolOtherHeapTopo{
+        AliasBackingTopology::AliasPoolGpuOwned, otherPoolStorageId, 1ull, 0ull};
     if (!ScarlettResource::SetNativeAliasBackingTopology(aliasPoolSameBuf.Get(), aliasPoolSameTopo) ||
         !ScarlettResource::SetNativeAliasBackingTopology(aliasPoolShiftedBuf.Get(), aliasPoolShiftedTopo) ||
-        !ScarlettResource::SetNativeAliasBackingTopology(aliasPoolMismatchedBuf.Get(), aliasPoolMismatchedTopo)) {
+        !ScarlettResource::SetNativeAliasBackingTopology(aliasPoolDiffOffBuf.Get(), aliasPoolDiffOffTopo) ||
+        !ScarlettResource::SetNativeAliasBackingTopology(aliasPoolOtherHeapBuf.Get(), aliasPoolOtherHeapTopo)) {
         std::puts("FAIL: PhaseB P0-R5 extra AliasPoolGpuOwned topology tagging failed");
         return 1;
     }
@@ -18802,13 +18814,35 @@ static int TestPhaseBSubmissionPlanAndFastSkip()
             return 1;
         }
     }
-    // 4a-4: Same storageId with mismatched aliasHeapOffset (0 vs 65536) -> MUST emit real copy.
+    // 4a-4a: Two both-AliasPoolGpuOwned buffers in the SAME pool (same physicalStorageId) at
+    //        different bin-packed aliasHeapOffsets (0 vs 65536) are temporally-disjoint transient
+    //        render-graph buffers managed by ALIASING barriers -> MUST emit 0 cross-alias copies.
     {
-        auto regMismatched = reg->Register(titleVaB, kTitleBytes, aliasPoolMismatchedBuf.Get(), &regDesc);
+        auto regDiffOff = reg->Register(titleVaB, kTitleBytes, aliasPoolDiffOffBuf.Get(), &regDesc);
         if (FAILED(PrepareComputeUavCrossAliasCopies(
                 compatCl.get(), std::span(&poolWriter, 1u), copies, &aliasFail)) ||
-            copies.size() != 1u || copies[0].destination.Get() != aliasPoolMismatchedBuf.Get()) {
-            std::printf("FAIL: PhaseB P0-R5 4a-4 mismatched aliasHeapOffset copy missing (copies=%zu)\n",
+            !copies.empty()) {
+            std::printf("FAIL: PhaseB P0-R5 4a-4a same-pool distinct-offset produced unexpected copies=%zu\n",
+                copies.size());
+            return 1;
+        }
+    }
+    // 4a-4b: Two AliasPoolGpuOwned buffers in DIFFERENT pools (distinct physicalStorageId) ->
+    //        MUST emit real cross-alias copies in BOTH directions.
+    {
+        auto regOtherHeap = reg->Register(titleVaB, kTitleBytes, aliasPoolOtherHeapBuf.Get(), &regDesc);
+        if (FAILED(PrepareComputeUavCrossAliasCopies(
+                compatCl.get(), std::span(&poolWriter, 1u), copies, &aliasFail)) ||
+            copies.size() != 1u || copies[0].destination.Get() != aliasPoolOtherHeapBuf.Get()) {
+            std::printf("FAIL: PhaseB P0-R5 4a-4b distinct-pool A->B copy missing (copies=%zu)\n",
+                copies.size());
+            return 1;
+        }
+        const ComputeBufferAliasWriter otherWriter{aliasPoolOtherHeapBuf.Get(), 0ull, 4096ull, nullptr};
+        if (FAILED(PrepareComputeUavCrossAliasCopies(
+                compatCl.get(), std::span(&otherWriter, 1u), copies, &aliasFail)) ||
+            copies.size() != 1u || copies[0].destination.Get() != aliasPoolBuf.Get()) {
+            std::printf("FAIL: PhaseB P0-R5 4a-4b distinct-pool B->A copy missing (copies=%zu)\n",
                 copies.size());
             return 1;
         }
@@ -19346,6 +19380,535 @@ static int TestT01SubmissionTouchedHeapAndCadencePolicy()
     return 0;
 }
 
+// Step 2D regression:
+// 1. 0x2040_2000 GPU-owned alias-pool XMem reservations placed on SinglePhysicalBacking
+//    (WritableBufferFamily, NOT tagged AliasPoolGpuOwned) skip UMA buffer refresh and
+//    both bounded (<=64 KiB and >1 MiB) and unbounded selective UAV readbacks, while
+//    non-pool 0x21 reservations and partially-contained spans are NOT skipped.
+// 2. NoteSubmittedGpuWriteOnUmaBuffer marks projected-only BufferSyncRecords.
+// 3. PreDrainXmemWriteWatchForReadback + NoteGpuReadbackLandedIntoTitleRange advance ALL
+//    overlapping projected BufferSyncRecords (deadlock-free sorted lock order, no break;).
+// 4. HasListDeferredGpuWriteOverlap and immediate inline SyncBufferRangeNow respect
+//    P0-R2 deferred UAV writes across WritableBufferTileLayout physical alias tiles.
+static int TestStep2dAliasPoolWbfSkipAndProjectedCoherency()
+{
+    using namespace pc_compat;
+    using namespace pc_compat::d3d12_internal;
+    using namespace pc_compat::d3d12_internal::uma_refresh_detail;
+    using Microsoft::WRL::ComPtr;
+
+    HMODULE xmem = AcquirePinnedXMemModuleForTest();
+    if (!xmem) {
+        return ReturnTestBlocked("Step 2D test requires the XMem build");
+    }
+    using AllocPhysFn = BOOL(WINAPI*)(ULONGLONG, PULONG_PTR, PULONG_PTR);
+    using FreePhysFn = BOOL(WINAPI*)(ULONG_PTR, PULONG_PTR);
+    using MapPhysFn = PVOID(WINAPI*)(PVOID, ULONG_PTR, PULONG_PTR);
+    const auto allocPhys = std::bit_cast<AllocPhysFn>(GetProcAddress(xmem, "XMemAllocatePhysicalPages"));
+    const auto freePhys = std::bit_cast<FreePhysFn>(GetProcAddress(xmem, "XMemFreePhysicalPages"));
+    const auto mapPhys = std::bit_cast<MapPhysFn>(GetProcAddress(xmem, "XMemMapPhysicalPages"));
+    const auto reserveXmem = std::bit_cast<XMemVirtualAllocFn>(GetProcAddress(xmem, "XMemVirtualAlloc"));
+    if (!allocPhys || !freePhys || !mapPhys || !reserveXmem) {
+        return ReturnTestBlocked("Step 2D XMem exports unavailable");
+    }
+
+    ComPtr<ID3D12Device> device;
+    if (!CreateOracleD3D12Device(device)) {
+        return ReturnTestBlocked("Step 2D D3D12 device unavailable");
+    }
+
+    constexpr UINT64 kPageBytes = 65536ull;
+    constexpr ULONG_PTR kAliasPoolPages = 33u; // 2 MiB + 64 KiB
+    constexpr UINT64 kAliasPoolBytes = kAliasPoolPages * kPageBytes;
+    constexpr UINT64 kAliasBufBytes = 2ull * 1024ull * 1024ull; // 2 MiB (> kMaxCoherentReadbackBytes)
+    constexpr ULONG_PTR kControlPages = 2u; // 128 KiB
+    constexpr UINT64 kControlBytes = kControlPages * kPageBytes;
+
+    struct XMemFixture {
+        FreePhysFn freePhys = nullptr;
+        MapPhysFn mapPhys = nullptr;
+        std::vector<ULONG_PTR> apPfns;
+        std::vector<ULONG_PTR> ctrlPfns;
+        void* aliasPoolVa = nullptr;
+        void* controlVa = nullptr;
+        void* wwMem = nullptr;
+        void* tileMem = nullptr;
+        ~XMemFixture()
+        {
+            if (aliasPoolVa) {
+                if (mapPhys) mapPhys(aliasPoolVa, kAliasPoolPages, nullptr);
+                VirtualFree(aliasPoolVa, 0u, MEM_RELEASE);
+            }
+            if (controlVa) {
+                if (mapPhys) mapPhys(controlVa, kControlPages, nullptr);
+                VirtualFree(controlVa, 0u, MEM_RELEASE);
+            }
+            if (!apPfns.empty() && freePhys) {
+                freePhys(static_cast<ULONG_PTR>(apPfns.size()), apPfns.data());
+            }
+            if (!ctrlPfns.empty() && freePhys) {
+                freePhys(static_cast<ULONG_PTR>(ctrlPfns.size()), ctrlPfns.data());
+            }
+            if (wwMem) VirtualFree(wwMem, 0u, MEM_RELEASE);
+            if (tileMem) VirtualFree(tileMem, 0u, MEM_RELEASE);
+        }
+    } mem{freePhys, mapPhys};
+
+    mem.apPfns.assign(kAliasPoolPages, 0u);
+    ULONG_PTR apAllocated = kAliasPoolPages;
+    if (!allocPhys(kXMemFlagGpuOptimalBandwidthRequired, &apAllocated, mem.apPfns.data()) ||
+        apAllocated != kAliasPoolPages) {
+        mem.apPfns.resize(apAllocated);
+        return ReturnTestBlocked("Step 2D could not allocate 33 alias-pool physical pages");
+    }
+    mem.aliasPoolVa = reserveXmem(
+        nullptr, static_cast<SIZE_T>(kAliasPoolBytes),
+        kXMemAliasPoolAllocType, kXMemAliasPoolFlags, kXMemAliasPoolProtect);
+    if (!mem.aliasPoolVa || !mapPhys(mem.aliasPoolVa, kAliasPoolPages, mem.apPfns.data())) {
+        return ReturnTestBlocked("Step 2D could not reserve/map 0x2040_2000 alias-pool VA");
+    }
+
+    mem.ctrlPfns.assign(kControlPages, 0u);
+    ULONG_PTR ctrlAllocated = kControlPages;
+    if (!allocPhys(0x180ull, &ctrlAllocated, mem.ctrlPfns.data()) ||
+        ctrlAllocated != kControlPages) {
+        mem.ctrlPfns.resize(ctrlAllocated);
+        return ReturnTestBlocked("Step 2D could not allocate control XMem physical pages");
+    }
+    mem.controlVa = reserveXmem(
+        nullptr, static_cast<SIZE_T>(kControlBytes),
+        MEM_RESERVE | 0x20400000u, 0x21ull, PAGE_READWRITE);
+    if (!mem.controlVa || !mapPhys(mem.controlVa, kControlPages, mem.ctrlPfns.data())) {
+        return ReturnTestBlocked("Step 2D could not reserve/map control XMem VA");
+    }
+    std::memset(mem.controlVa, 0x22, static_cast<size_t>(kControlBytes));
+
+    mem.wwMem = VirtualAlloc(
+        nullptr, static_cast<SIZE_T>(kControlBytes),
+        MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
+    mem.tileMem = VirtualAlloc(
+        nullptr, static_cast<SIZE_T>(kPageBytes),
+        MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
+    if (!mem.wwMem || !mem.tileMem) {
+        return ReturnTestBlocked("Step 2D could not allocate WriteWatch test pages");
+    }
+    std::memset(mem.wwMem, 0x11, static_cast<size_t>(kControlBytes));
+    std::memset(mem.tileMem, 0x33, static_cast<size_t>(kPageBytes));
+
+    const UINT64 aliasPoolBase = reinterpret_cast<UINT64>(mem.aliasPoolVa);
+    const UINT64 aliasWholeVa = aliasPoolBase + kAliasBufBytes;
+    const UINT64 controlBase = reinterpret_cast<UINT64>(mem.controlVa);
+    const UINT64 controlWholeVa = controlBase + kPageBytes;
+    const UINT64 wwVa = reinterpret_cast<UINT64>(mem.wwMem);
+    const UINT64 tileTitleVa = reinterpret_cast<UINT64>(mem.tileMem);
+
+    ScarlettXMemReservationInfo apResInfo{};
+    ScarlettXMemReservationInfo ctrlResInfo{};
+    if (!QueryScarlettXMemReservationInfo(aliasPoolBase, apResInfo) || !apResInfo.isGpuOwnedAliasPool ||
+        !QueryScarlettXMemReservationInfo(controlBase, ctrlResInfo) || ctrlResInfo.isGpuOwnedAliasPool) {
+        std::puts("FAIL: Step 2D XMem reservation classification mismatch");
+        return 1;
+    }
+
+    auto makeBuf = [&](UINT64 bytes, ComPtr<ID3D12Resource>& out) -> bool {
+        const D3D12_HEAP_PROPERTIES hp{
+            D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+            D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        const D3D12_RESOURCE_DESC rd{
+            D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, bytes, 1u, 1u, 1u,
+            DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+        return SUCCEEDED(device->CreateCommittedResource(
+            &hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON,
+            nullptr, IID_PPV_ARGS(out.GetAddressOf()))) && out != nullptr;
+    };
+
+    ComPtr<ID3D12Resource> aliasPoolWbfBuf, aliasPoolWholeBuf, spillBuf;
+    ComPtr<ID3D12Resource> controlWbfBuf, controlWholeBuf;
+    ComPtr<ID3D12Resource> projOnlyBuf, multiProjBuf, tiledBuf;
+    if (!makeBuf(kAliasBufBytes, aliasPoolWbfBuf) ||
+        !makeBuf(kPageBytes, aliasPoolWholeBuf) ||
+        !makeBuf(kControlBytes, spillBuf) ||
+        !makeBuf(kPageBytes, controlWbfBuf) ||
+        !makeBuf(kPageBytes, controlWholeBuf) ||
+        !makeBuf(kControlBytes, projOnlyBuf) ||
+        !makeBuf(kControlBytes, multiProjBuf) ||
+        !makeBuf(kControlBytes, tiledBuf)) {
+        return ReturnTestBlocked("Step 2D could not create D3D12 buffers");
+    }
+
+    int listKeyStorage1 = 1, listKeyStorage2 = 2, listKeyStorage3 = 3, listKeyStorageTile = 4;
+    const void* const listKey1 = &listKeyStorage1;
+    const void* const listKey2 = &listKeyStorage2;
+    const void* const listKey3 = &listKeyStorage3;
+    const void* const listKeyTile = &listKeyStorageTile;
+
+    ScarlettWriteWatchJournal wwJournal(/*allowNativeFallback=*/true);
+
+    struct CleanupGuard {
+        ID3D12Device* dev = nullptr;
+        std::array<const void*, 4u> lists{};
+        std::array<ID3D12Resource*, 8u> bufs{};
+        ~CleanupGuard()
+        {
+            for (const void* l : lists) ForgetUmaListRefs(l);
+            auto& tr = GpuWrittenResourceTracker::Instance();
+            for (ID3D12Resource* r : bufs) {
+                if (!r) continue;
+                ForgetUmaRefreshedBuffer(r);
+                tr.ForgetResource(r);
+            }
+            ForgetUmaBufferPrologueDevice(dev);
+        }
+    } cleanup{
+        device.Get(),
+        {listKey1, listKey2, listKey3, listKeyTile},
+        {aliasPoolWbfBuf.Get(), aliasPoolWholeBuf.Get(), spillBuf.Get(),
+         controlWbfBuf.Get(), controlWholeBuf.Get(),
+         projOnlyBuf.Get(), multiProjBuf.Get(), tiledBuf.Get()}};
+    // Clear any stale cross-case entries from recycled COM pointer addresses in multi-case runs.
+    for (const void* l : cleanup.lists) {
+        ForgetUmaListRefs(l);
+    }
+    for (ID3D12Resource* r : cleanup.bufs) {
+        ForgetUmaRefreshedBuffer(r);
+        GpuWrittenResourceTracker::Instance().ForgetResource(r);
+    }
+
+    const auto registry = ScarlettResourceAddressRegistry::Create();
+    if (!registry) return 2;
+
+    // Register buffers WITHOUT AliasPoolGpuOwned topology tagging (SinglePhysicalBacking),
+    // wrapped in real ScarlettResource proxies so PrepareBoundedComputeUavReadbacks and
+    // PrepareUnboundedComputeUavReadbacks execute their full XMem probe paths.
+    const D3D12_RESOURCE_DESC apBufDesc = aliasPoolWbfBuf->GetDesc();
+    const D3D12_RESOURCE_DESC wholeDesc = aliasPoolWholeBuf->GetDesc();
+    ComPtr<ID3D12Resource> apProjProxy, ctrlProjProxy, apWholeProxy, ctrlWholeProxy;
+    if (FAILED(ScarlettResource::Wrap(aliasPoolWbfBuf.Get(), aliasPoolBase, kAliasBufBytes, true,
+            IID_PPV_ARGS(&apProjProxy), registry, &apBufDesc, {}, 0ull)) ||
+        FAILED(ScarlettResource::Wrap(controlWbfBuf.Get(), controlBase, kPageBytes, true,
+            IID_PPV_ARGS(&ctrlProjProxy), registry, &wholeDesc, {}, 0ull)) ||
+        FAILED(ScarlettResource::Wrap(aliasPoolWholeBuf.Get(), aliasWholeVa, kPageBytes, true,
+            IID_PPV_ARGS(&apWholeProxy), registry, &wholeDesc)) ||
+        FAILED(ScarlettResource::Wrap(controlWholeBuf.Get(), controlWholeVa, kPageBytes, true,
+            IID_PPV_ARGS(&ctrlWholeProxy), registry, &wholeDesc))) {
+        return 2;
+    }
+    ScarlettResourceAddressRegistry::SpanMetadata apProjMeta{};
+    ScarlettResourceAddressRegistry::SpanMetadata ctrlProjMeta{};
+    if (!registry->TryPeekBufferMetadataAtAddress(aliasPoolWbfBuf.Get(), aliasPoolBase, apProjMeta) ||
+        !apProjMeta.hasProxy || !apProjMeta.isProjectedBuffer || apProjMeta.token == 0ull ||
+        !registry->TryPeekBufferMetadataAtAddress(controlWbfBuf.Get(), controlBase, ctrlProjMeta) ||
+        !ctrlProjMeta.hasProxy || !ctrlProjMeta.isProjectedBuffer || ctrlProjMeta.token == 0ull) {
+        std::puts("FAIL: Step 2D projected proxy metadata lookup failed");
+        return 1;
+    }
+    if (ScarlettResource::IsResourceOrProxyAliasPoolGpuOwned(aliasPoolWbfBuf.Get()) ||
+        ScarlettResource::IsResourceOrProxyAliasPoolGpuOwned(aliasPoolWholeBuf.Get())) {
+        std::puts("FAIL: Step 2D SinglePhysicalBacking fixture unexpectedly tagged AliasPoolGpuOwned");
+        return 1;
+    }
+
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> cmdList;
+    if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) ||
+        FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT,
+            allocator.Get(), nullptr, IID_PPV_ARGS(&cmdList)))) {
+        return 2;
+    }
+    std::vector<ComPtr<ID3D12Resource>> transfers;
+
+    // -------------------------------------------------------------------------
+    // Part 1: UMA refresh skip on 0x2040_2000 SinglePhysicalBacking (deferred & immediate),
+    //         non-skip on 0x21 control pool, and strict reservation containment guard.
+    // -------------------------------------------------------------------------
+    UmaBufferRefreshContext defCtx{};
+    defCtx.device = device.Get();
+    defCtx.resourceRegistry = registry.get();
+    defCtx.listKey = listKey1;
+    defCtx.listIdentity = 2401ull;
+    defCtx.listGeneration = 1ull;
+    defCtx.listRecordingGeneration = 1ull;
+    defCtx.deferSyncToSubmit = true;
+    defCtx.deferGpuCopyToPrologue = true;
+
+    const auto rApProjDef = RefreshRegisteredUmaBufferAtVa(
+        defCtx, aliasPoolWbfBuf.Get(), aliasPoolBase, 4096ull, apProjMeta.token);
+    const auto rApWholeDef = RefreshUmaBufferRange(
+        defCtx, aliasPoolWholeBuf.Get(), aliasWholeVa, kPageBytes, 0ull, 4096ull);
+    SubmissionUmaPlan planAp{};
+    const UmaSubmittedListKey listKeyArr1[] = {{listKey1, 2401ull, 1ull}};
+    BuildSubmissionUmaPlan(device.Get(), listKeyArr1, false, planAp);
+    if (rApProjDef.status != UmaBufferRefreshStatus::UpToDate || rApProjDef.recordedGpuCopy ||
+        rApWholeDef.status != UmaBufferRefreshStatus::UpToDate || rApWholeDef.recordedGpuCopy ||
+        !planAp.entries.empty()) {
+        std::printf("FAIL: Step 2D Part 1 deferred 0x2040_2000 WBF skip failed (proj=%u whole=%u plan=%zu)\n",
+            static_cast<unsigned>(rApProjDef.status), static_cast<unsigned>(rApWholeDef.status),
+            planAp.entries.size());
+        return 1;
+    }
+
+    UmaBufferRefreshContext immCtx{};
+    immCtx.device = device.Get();
+    immCtx.resourceRegistry = registry.get();
+    immCtx.cmdList = cmdList.Get();
+    immCtx.transferResources = &transfers;
+    const auto rApProjImm = RefreshRegisteredUmaBufferAtVa(
+        immCtx, aliasPoolWbfBuf.Get(), aliasPoolBase, 4096ull, apProjMeta.token);
+    const auto rApWholeImm = RefreshUmaBufferRange(
+        immCtx, aliasPoolWholeBuf.Get(), aliasWholeVa, kPageBytes, 0ull, 4096ull);
+    if (rApProjImm.status != UmaBufferRefreshStatus::UpToDate || rApProjImm.recordedGpuCopy ||
+        rApWholeImm.status != UmaBufferRefreshStatus::UpToDate || rApWholeImm.recordedGpuCopy) {
+        std::printf("FAIL: Step 2D Part 1 immediate 0x2040_2000 WBF skip failed (proj=%u/%u whole=%u/%u)\n",
+            static_cast<unsigned>(rApProjImm.status), static_cast<unsigned>(rApProjImm.recordedGpuCopy),
+            static_cast<unsigned>(rApWholeImm.status), static_cast<unsigned>(rApWholeImm.recordedGpuCopy));
+        return 1;
+    }
+
+    // Control 0x21 reservation MUST NOT be skipped.
+    UmaBufferRefreshContext ctrlCtx = defCtx;
+    ctrlCtx.listKey = listKey2;
+    ctrlCtx.listIdentity = 2402ull;
+    const auto rCtrlDef = RefreshRegisteredUmaBufferAtVa(
+        ctrlCtx, controlWbfBuf.Get(), controlBase, 4096ull, ctrlProjMeta.token);
+    SubmissionUmaPlan planCtrl{};
+    const UmaSubmittedListKey listKeyArr2[] = {{listKey2, 2402ull, 1ull}};
+    BuildSubmissionUmaPlan(device.Get(), listKeyArr2, false, planCtrl);
+    if (rCtrlDef.status != UmaBufferRefreshStatus::UpToDate || planCtrl.entries.size() != 1u) {
+        std::printf("FAIL: Step 2D Part 1 control 0x21 buffer was wrongly skipped (plan=%zu)\n",
+            planCtrl.entries.size());
+        return 1;
+    }
+
+    // Containment guard: a 128 KiB span starting 64 KiB before end of 0x2040_2000 reservation
+    // extends past regionBase + regionSize and MUST NOT be classified as AliasPoolGpuOwned.
+    UmaBufferRefreshContext spillCtx = defCtx;
+    spillCtx.listKey = listKey3;
+    spillCtx.listIdentity = 2403ull;
+    const auto rSpill = RefreshUmaBufferRange(
+        spillCtx, spillBuf.Get(), aliasWholeVa, kControlBytes, 0ull, 4096ull);
+    SubmissionUmaPlan planSpill{};
+    const UmaSubmittedListKey listKeyArr3[] = {{listKey3, 2403ull, 1ull}};
+    BuildSubmissionUmaPlan(device.Get(), listKeyArr3, false, planSpill);
+    if (rSpill.status != UmaBufferRefreshStatus::UpToDate || planSpill.entries.size() != 1u) {
+        std::printf("FAIL: Step 2D Part 1 partial-containment span wrongly skipped (plan=%zu)\n",
+            planSpill.entries.size());
+        return 1;
+    }
+
+    // -------------------------------------------------------------------------
+    // Part 2: PrepareSelectiveComputeUavReadbacks on 0x2040_2000 SinglePhysicalBacking:
+    //         skips <=64 KiB bounded, >1 MiB (2 MiB) bounded, and unbounded writes;
+    //         still captures control 0x21 bounded and unbounded writes.
+    // -------------------------------------------------------------------------
+    {
+        ComPtr<ID3D12CommandAllocator> computeAlloc;
+        ComPtr<ID3D12GraphicsCommandList> computeDesktop;
+        if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE, IID_PPV_ARGS(&computeAlloc))) ||
+            FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                computeAlloc.Get(), nullptr, IID_PPV_ARGS(&computeDesktop)))) {
+            return 2;
+        }
+        using CompatList = std::unique_ptr<ScarlettCommandList, decltype(&ScarlettCommandList::Release)>;
+        CompatList scList(new ScarlettCommandList(std::move(computeDesktop), computeAlloc.Get(), false, nullptr),
+            &ScarlettCommandList::Release);
+        if (!scList->stream.Initialize(GetScarlettCommandListVTable(false, true, false), 64u)) return 2;
+        scList->resourceRegistry = registry;
+
+        // 2a: 4 KiB bounded write into 0x2040_2000 projected WBF buffer -> 0 readbacks.
+        const ComputeBufferAliasWriter apSmallWriter{aliasPoolWbfBuf.Get(), 0ull, 4096ull};
+        ID3D12Resource* apProjRes[]{aliasPoolWbfBuf.Get()};
+        PrepareSelectiveComputeUavReadbacks(scList.get(), {&apSmallWriter, 1u}, apProjRes);
+        // 2b: 2 MiB (> kMaxCoherentReadbackBytes) bounded write into 0x2040_2000 WBF buffer -> 0 readbacks.
+        const ComputeBufferAliasWriter apLargeWriter{aliasPoolWbfBuf.Get(), 0ull, kAliasBufBytes};
+        PrepareSelectiveComputeUavReadbacks(scList.get(), {&apLargeWriter, 1u}, apProjRes);
+        // Repeat 2b to exercise hot SharedBoundedReadbackMetaCache + BoundedReadbackListSeenCache path.
+        PrepareSelectiveComputeUavReadbacks(scList.get(), {&apLargeWriter, 1u}, apProjRes);
+        // 2c: Unbounded write into 0x2040_2000 whole buffer -> 0 readbacks.
+        ID3D12Resource* apWholeRes[]{aliasPoolWholeBuf.Get()};
+        PrepareSelectiveComputeUavReadbacks(scList.get(), {}, apWholeRes);
+        if (!RecordedPlacedBufferReadbacks(scList.get()).empty()) {
+            std::printf("FAIL: Step 2D Part 2 queued %zu readbacks for 0x2040_2000 WBF buffers\n",
+                RecordedPlacedBufferReadbacks(scList.get()).size());
+            return 1;
+        }
+
+        // 2d: Control 0x21 bounded + unbounded writes MUST queue 2 readbacks.
+        const ComputeBufferAliasWriter ctrlWriter{controlWbfBuf.Get(), 0ull, 4096ull};
+        ID3D12Resource* ctrlProjRes[]{controlWbfBuf.Get()};
+        PrepareSelectiveComputeUavReadbacks(scList.get(), {&ctrlWriter, 1u}, ctrlProjRes);
+        const size_t afterCtrlBounded = RecordedPlacedBufferReadbacks(scList.get()).size();
+        ID3D12Resource* ctrlWholeRes[]{controlWholeBuf.Get()};
+        PrepareSelectiveComputeUavReadbacks(scList.get(), {}, ctrlWholeRes);
+        const size_t afterCtrlUnbounded = RecordedPlacedBufferReadbacks(scList.get()).size();
+        if (afterCtrlBounded != 1u || afterCtrlUnbounded != 2u) {
+            std::printf("FAIL: Step 2D Part 2 control 0x21 readbacks wrong (bounded=%zu unbounded=%zu)\n",
+                afterCtrlBounded, afterCtrlUnbounded);
+            return 1;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Part 3: NoteSubmittedGpuWriteOnUmaBuffer sets initialWasGpuWritten on
+    //         projected-only BufferSyncRecords (even when shard.entries has no whole rec).
+    // -------------------------------------------------------------------------
+    {
+        auto projOnlyReg = registry->RegisterProjectedBuffer(
+            controlBase, kPageBytes, projOnlyBuf.Get(), 0ull);
+        if (!projOnlyReg.Valid()) return 2;
+        UmaBufferRefreshContext projDefCtx = defCtx;
+        projDefCtx.listKey = listKey2;
+        projDefCtx.listIdentity = 2402ull;
+        const auto rInit = RefreshRegisteredUmaBufferAtVa(
+            projDefCtx, projOnlyBuf.Get(), controlBase, 4096ull, projOnlyReg.Token());
+        if (rInit.status != UmaBufferRefreshStatus::UpToDate) {
+            std::puts("FAIL: Step 2D Part 3 projected-only deferred init failed");
+            return 1;
+        }
+        UmaBufferBinding projBind{};
+        projBind.registry = registry;
+        projBind.token = projOnlyReg.Token();
+        projBind.nativeBaseOffset = 0ull;
+        projBind.isProjectedBuffer = true;
+        auto projRec = AcquireBufferRecord(projOnlyBuf.Get(), projBind);
+        if (!projRec || FindBufferRecord(projOnlyBuf.Get()) != nullptr ||
+            projRec->initialWasGpuWritten.load(std::memory_order_acquire)) {
+            std::puts("FAIL: Step 2D Part 3 projected-only record precondition mismatch");
+            return 1;
+        }
+        NoteSubmittedGpuWriteOnUmaBuffer(projOnlyBuf.Get(), 0ull, kPageBytes);
+        if (!projRec->initialWasGpuWritten.load(std::memory_order_acquire)) {
+            std::puts("FAIL: Step 2D Part 3 NoteSubmittedGpuWriteOnUmaBuffer missed projected-only record");
+            return 1;
+        }
+        ForgetUmaListRefs(listKey2);
+    }
+
+    // -------------------------------------------------------------------------
+    // Part 4: Multi-projRec PreDrainXmemWriteWatchForReadback +
+    //         NoteGpuReadbackLandedIntoTitleRange advance ALL overlapping projRecs.
+    // -------------------------------------------------------------------------
+    {
+        auto projA = registry->RegisterProjectedBuffer(wwVa, kPageBytes, multiProjBuf.Get(), 0ull);
+        auto projB = registry->RegisterProjectedBuffer(wwVa, kControlBytes, multiProjBuf.Get(), 0ull);
+        if (!projA.Valid() || !projB.Valid()) return 2;
+
+        UmaBufferRefreshContext wwImmCtx = immCtx;
+        wwImmCtx.writeWatchJournal = &wwJournal;
+        const auto landA = RefreshRegisteredUmaBufferAtVa(
+            wwImmCtx, multiProjBuf.Get(), wwVa, kPageBytes, projA.Token());
+        const auto landB = RefreshRegisteredUmaBufferAtVa(
+            wwImmCtx, multiProjBuf.Get(), wwVa, kControlBytes, projB.Token());
+        if (!landA.DidSync() || !landB.DidSync()) {
+            std::printf("FAIL: Step 2D Part 4 initial projected landing failed (%u/%u)\n",
+                static_cast<unsigned>(landA.status), static_cast<unsigned>(landB.status));
+            return 1;
+        }
+        // Verify both are clean before simulated GPU readback.
+        const auto cleanA = RefreshRegisteredUmaBufferAtVa(
+            wwImmCtx, multiProjBuf.Get(), wwVa, 4096ull, projA.Token());
+        const auto cleanB = RefreshRegisteredUmaBufferAtVa(
+            wwImmCtx, multiProjBuf.Get(), wwVa, 4096ull, projB.Token());
+        if (cleanA.recordedGpuCopy || cleanB.recordedGpuCopy) {
+            std::puts("FAIL: Step 2D Part 4 overlapping projections were not clean before readback");
+            return 1;
+        }
+        // Simulate GPU readback Publish() into [wwVa, wwVa + 4096).
+        if (!PreDrainXmemWriteWatchForReadback(multiProjBuf.Get(), wwVa, 4096ull)) {
+            std::puts("FAIL: Step 2D Part 4 PreDrainXmemWriteWatchForReadback missed projected records");
+            return 1;
+        }
+        std::memset(mem.wwMem, 0xAB, 4096u);
+        NoteGpuReadbackLandedIntoTitleRange(multiProjBuf.Get(), wwVa, 4096ull);
+
+        const auto postA = RefreshRegisteredUmaBufferAtVa(
+            wwImmCtx, multiProjBuf.Get(), wwVa, 4096ull, projA.Token());
+        const auto postB = RefreshRegisteredUmaBufferAtVa(
+            wwImmCtx, multiProjBuf.Get(), wwVa, 4096ull, projB.Token());
+        if (postA.recordedGpuCopy || postA.status != UmaBufferRefreshStatus::UpToDate ||
+            postB.recordedGpuCopy || postB.status != UmaBufferRefreshStatus::UpToDate) {
+            std::printf("FAIL: Step 2D Part 4 overlapping projRec falsely re-uploaded after readback "
+                        "(A=%u/%u B=%u/%u)\n",
+                static_cast<unsigned>(postA.status), static_cast<unsigned>(postA.recordedGpuCopy),
+                static_cast<unsigned>(postB.status), static_cast<unsigned>(postB.recordedGpuCopy));
+            return 1;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Part 5: Tile-aware HasListDeferredGpuWriteOverlap and immediate inline
+    //         SyncBufferRangeNow respecting P0-R2 deferred UAV writes across alias tiles.
+    // -------------------------------------------------------------------------
+    {
+        auto tileLayout = std::make_shared<WritableBufferTileLayout>();
+        tileLayout->nativeOrigins = {0ull, kPageBytes};
+        tileLayout->heapTileOffsets = {0u, 0u};
+        tileLayout->uniqueTileCount = 1u;
+        tileLayout->aliasStarts = {0u, 2u};
+        tileLayout->aliasTiles = {0u, 1u};
+        if (FAILED(TrackWritableBufferUses(*tiledBuf.Get(), {}, tileLayout))) {
+            return ReturnTestBlocked("Step 2D Part 5 TrackWritableBufferUses failed");
+        }
+        constexpr UINT64 kTileListId = 2405ull;
+        constexpr UINT64 kTileListGen = 7ull;
+        RecordListDeferredGpuWriteRange(
+            device.Get(), listKeyTile, kTileListId, kTileListGen,
+            tiledBuf.Get(), 0ull, 4096ull);
+
+        if (!HasListDeferredGpuWriteOverlap(
+                listKeyTile, kTileListId, kTileListGen, tiledBuf.Get(), kPageBytes, 4096ull) ||
+            HasListDeferredGpuWriteOverlap(
+                listKeyTile, kTileListId, kTileListGen, tiledBuf.Get(), kPageBytes + 4096ull, 4096ull)) {
+            std::puts("FAIL: Step 2D Part 5 tile-aware HasListDeferredGpuWriteOverlap mismatch");
+            return 1;
+        }
+
+        auto tileView1a = registry->RegisterProjectedBuffer(
+            tileTitleVa, 4096ull, tiledBuf.Get(), kPageBytes);
+        auto tileView1b = registry->RegisterProjectedBuffer(
+            tileTitleVa + 4096ull, 4096ull, tiledBuf.Get(), kPageBytes + 4096ull);
+        if (!tileView1a.Valid() || !tileView1b.Valid()) return 2;
+
+        // Exact HWRT ResolveConsoleBuffer inline-refresh context (listRecordingGeneration = 0).
+        UmaBufferRefreshContext inlineCtx{};
+        inlineCtx.device = device.Get();
+        inlineCtx.resourceRegistry = registry.get();
+        inlineCtx.cmdList = cmdList.Get();
+        inlineCtx.transferResources = &transfers;
+        inlineCtx.listKey = listKeyTile;
+        inlineCtx.listIdentity = kTileListId;
+        inlineCtx.listRecordingGeneration = 0ull;
+        inlineCtx.deferSyncToSubmit = false;
+        inlineCtx.deferGpuCopyToPrologue = false;
+
+        // tileView1a maps to native [65536, 69632) -> 100% physically aliased to
+        // deferred UAV write at native [0, 4096) -> MUST skip without overwriting GPU data!
+        const auto rAliasBlocked = RefreshRegisteredUmaBufferAtVa(
+            inlineCtx, tiledBuf.Get(), tileTitleVa, 4096ull, tileView1a.Token());
+        if (rAliasBlocked.recordedGpuCopy ||
+            rAliasBlocked.status != UmaBufferRefreshStatus::SkippedGpuWritten) {
+            std::printf("FAIL: Step 2D Part 5 immediate inline refresh overwrote tile-aliased deferred UAV write "
+                        "(status=%u copy=%u)\n",
+                static_cast<unsigned>(rAliasBlocked.status),
+                static_cast<unsigned>(rAliasBlocked.recordedGpuCopy));
+            return 1;
+        }
+
+        // tileView1b maps to native [69632, 73728) -> disjoint from deferred write -> MUST upload cleanly!
+        const auto rNonOverlap = RefreshRegisteredUmaBufferAtVa(
+            inlineCtx, tiledBuf.Get(), tileTitleVa + 4096ull, 4096ull, tileView1b.Token());
+        if (!rNonOverlap.recordedGpuCopy || !rNonOverlap.DidSync()) {
+            std::printf("FAIL: Step 2D Part 5 non-overlapping tile slice failed to upload (status=%u copy=%u)\n",
+                static_cast<unsigned>(rNonOverlap.status),
+                static_cast<unsigned>(rNonOverlap.recordedGpuCopy));
+            return 1;
+        }
+    }
+
+    std::puts("PASS: Step 2D 0x2040_2000 WBF skip, projected GPU-write/readback tracking, and tile-aware deferred overlap verified");
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     using namespace pc_compat::test_runner;
@@ -19503,6 +20066,8 @@ int main(int argc, char** argv)
             "Projected buffer view publication", []() { return TestProjectedBufferViewPublication(); }),
         makeCase("projected-pointer-view", "projected", kDepGpu, true, true, false,
             "Projected pointer view publication", []() { return TestProjectedBufferViewPublication(true); }),
+        makeCase("step2d-aliaspool-wbf-skip", "uma", kGpuXmem, true, true, false,
+            "Step 2D 0x2040_2000 WBF skip and projected/tiled coherency", []() { return TestStep2dAliasPoolWbfSkipAndProjectedCoherency(); }),
     };
 
     const auto makeLegacyFlag = [](const char* flag, const char* targetCases, bool reqGpu, bool reqXmem) -> LegacyFlagSpec {
@@ -19553,6 +20118,7 @@ int main(int argc, char** argv)
         makeLegacyFlag("--mirror-eager-srv-capacity", "mirror-eager-srv-capacity", true, false),
         makeLegacyFlag("--projected-buffer-view", "projected-buffer-view", true, false),
         makeLegacyFlag("--projected-pointer-view", "projected-pointer-view", true, false),
+        makeLegacyFlag("--step2d-aliaspool-wbf-skip", "step2d-aliaspool-wbf-skip", true, true),
     };
     cfg.beforeRun = [](const RunOptions& opts, uint32_t, const std::vector<size_t>&) -> CaseResult {
         g_xmemOverridePath = opts.xmemPath;

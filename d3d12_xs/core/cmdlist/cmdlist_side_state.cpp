@@ -964,9 +964,13 @@ FastXMemReadbackProbe ProbeFastXMemRegionForReadback(
     meta.physicalFlags = first.physicalFlags;
     meta.hasOriginalProtect = first.originalProtect != 0u;
     meta.originalProtect = first.originalProtect;
+    meta.hasOriginalAllocType = first.originalAllocType != 0u;
+    meta.originalAllocType = first.originalAllocType;
     meta.hasMemoryType = first.memoryType != XMEM_COMPAT_MEMORY_TYPE_NONE;
     meta.memoryType = static_cast<pc_compat::ScarlettXAllocMemoryType>(first.memoryType);
     meta.regionFlags = first.flags;
+    meta.regionBase = first.regionBase;
+    meta.regionSize = first.regionSize;
     meta.mappingCategory = category;
     out.sem = pc_compat::DecodeScarlettXMemSemantics(meta);
     out.mappingCategory = category;
@@ -6551,6 +6555,17 @@ try
                 const auto xmemProbe = ProbeFastXMemRegionForReadback(spanMeta.baseAddress, peekWidth);
                 const UINT64 postProbeMapGen = pc_compat::mapped_identity::MappingGeneration();
                 curXmemMapGen = postProbeMapGen;
+                if (xmemProbe.coversFullRange && xmemProbe.sem.isGpuOwnedAliasPool) {
+                    g_selectiveUavProf.gpuOptSkip.fetch_add(1ull, std::memory_order_relaxed);
+                    sharedCache.StoreStatus(
+                        rawNative, spanMeta.token, spanMeta.baseAddress, spanMeta.backingBytes,
+                        bufMutEpoch, postProbeMapGen, SharedCache::kRejectPermanent);
+                    finishMetaTimer();
+                    tlSeenCache.Insert(
+                        list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch, curXmemMapGen,
+                        /*checkBufMutEpoch=*/false, /*checkXmemMapGen=*/false);
+                    continue;
+                }
                 if (xmemProbe.coversFullRange && !xmemProbe.fullRangeGpuWritable) {
                     sharedCache.StoreStatus(
                         rawNative, spanMeta.token, spanMeta.baseAddress, spanMeta.backingBytes,
@@ -7046,12 +7061,10 @@ void PrepareBoundedComputeUavReadbacks(
             const UINT64 titleOffset = begin - meta.nativeBaseOffset;
             const UINT64 bytes = next - begin;
             begin = next;
-            if (bytes > kMaxCoherentReadbackBytes || !budget.Fits(bytes)) {
-                g_selectiveUavProf.budgetSkip.fetch_add(1ull, std::memory_order_relaxed);
-                outcome.allHandledCleanly = false;
-                continue;
-            }
 
+            // Check GPU-owned 0x2040_2000 alias-pool and non-GPU-writable skips BEFORE
+            // budget/cap checks so >1 MiB writes into WritableBufferFamily alias-pool buffers
+            // skip cleanly as gpuOptSkip without hitting budgetSkip or poisoning seen-caches.
             const UINT64 titleStart = meta.baseAddress + titleOffset;
             auto cachedMeta = sharedMetaCache.Lookup(
                 writer.resource, meta.token, titleStart, bytes, bufMutEpoch, *mappingGen);
@@ -7083,12 +7096,27 @@ void PrepareBoundedComputeUavReadbacks(
                 if (!hasActiveSecTok) {
                     hasActiveSecTok = QueryCmdXMemSectionEpoch(titleStart, bytes, activeSecTok);
                 }
+                if (probe.coversFullRange && probe.sem.isGpuOwnedAliasPool) {
+                    sharedMetaCache.Store(
+                        writer.resource, meta.token, titleStart, bytes, bufMutEpoch, *mappingGen,
+                        hasActiveSecTok ? &activeSecTok : nullptr,
+                        SharedBoundedReadbackMetaCache::kSkipUnaliasedGpuOpt, false, true);
+                    outcome.checkBufMutEpoch = true;
+                    outcome.TrackSectionEpochToken(&activeSecTok, hasActiveSecTok);
+                    g_selectiveUavProf.gpuOptSkip.fetch_add(1ull, std::memory_order_relaxed);
+                    continue;
+                }
                 if (probe.coversFullRange && !probe.fullRangeGpuWritable) {
                     sharedMetaCache.Store(
                         writer.resource, meta.token, titleStart, bytes, bufMutEpoch, *mappingGen,
                         hasActiveSecTok ? &activeSecTok : nullptr,
                         SharedBoundedReadbackMetaCache::kSkipNotGpuWritable, false, false);
                     outcome.TrackSectionEpochToken(&activeSecTok, hasActiveSecTok);
+                    continue;
+                }
+                if (bytes > kMaxCoherentReadbackBytes || !budget.Fits(bytes)) {
+                    g_selectiveUavProf.budgetSkip.fetch_add(1ull, std::memory_order_relaxed);
+                    outcome.allHandledCleanly = false;
                     continue;
                 }
                 const bool gpuOptimal = probe.hasMetadata && probe.sem.isGpuOptimalBandwidth &&
@@ -7128,6 +7156,10 @@ void PrepareBoundedComputeUavReadbacks(
                     writer.resource, meta.token, titleStart, bytes, bufMutEpoch, *mappingGen,
                     hasActiveSecTok ? &activeSecTok : nullptr,
                     SharedBoundedReadbackMetaCache::kNeedsReadback, confirmedCommittedWritable, false);
+            } else if (bytes > kMaxCoherentReadbackBytes || !budget.Fits(bytes)) {
+                g_selectiveUavProf.budgetSkip.fetch_add(1ull, std::memory_order_relaxed);
+                outcome.allHandledCleanly = false;
+                continue;
             }
 
             ScopedPhaseTimer validateTimer(profile.boundedValidateTicks, &profile.boundedValidateCalls);
@@ -8029,10 +8061,13 @@ HRESULT BuildComputeUavAliasPlan(
             if (!targets.empty()) {
                 g_selectiveUavProf.aliasRawTargets.fetch_add(targets.size(), std::memory_order_relaxed);
             }
-            // Strip no-op self-identity and proven same-physical-backing AliasPool targets
-            // so resources with zero distinct-backing cross-alias peers populate both
-            // BufferAliasMetaCache::kNoAlias and crossAliasSkipCache for O(1) subsequent skips
-            // while staying bufMutEpoch-validated if a fallback/non-pool peer later registers.
+            // Strip no-op self-identity and same-pool AliasPoolGpuOwned peers (same non-zero
+            // physicalStorageId, managed by D3D12_RESOURCE_BARRIER_TYPE_ALIASING as
+            // temporally-disjoint render-graph transient resources even at distinct heap
+            // offsets). Peers with distinct physicalStorageId or SinglePhysicalBacking
+            // (projected/standalone/non-pool) are kept so two-way cross-alias copies remain
+            // exact while zero-distinct-peer pools still populate BufferAliasMetaCache::kNoAlias
+            // and crossAliasSkipCache (bufMutEpoch-validated) for O(1) subsequent skips.
             if (!targets.empty() && (hasOtherBindings || srcIsAliasPool)) {
                 const auto selfTiles = hasOtherBindings ? GetWritableBufferTileLayout(*source) : nullptr;
                 const size_t beforeErase = targets.size();
@@ -8048,7 +8083,7 @@ HRESULT BuildComputeUavAliasPlan(
                     if (srcIsAliasPool) {
                         const auto dstTopo = pc_compat::ScarlettResource::QueryResourceOrProxyAliasBackingTopology(dst);
                         if (dstTopo.topology == pc_compat::AliasBackingTopology::AliasPoolGpuOwned &&
-                            srcTopo.SharesPhysicalBackingWith(dstTopo, t.srcOff, t.dstOff)) {
+                            srcTopo.physicalStorageId == dstTopo.physicalStorageId) {
                             ++samePoolBackingErased;
                             return true;
                         }
@@ -8126,7 +8161,7 @@ HRESULT BuildComputeUavAliasPlan(
                 const auto dstTopo =
                     pc_compat::ScarlettResource::QueryResourceOrProxyAliasBackingTopology(destination);
                 if (dstTopo.topology == pc_compat::AliasBackingTopology::AliasPoolGpuOwned &&
-                    srcTopo.SharesPhysicalBackingWith(dstTopo, target.srcOff, target.dstOff)) {
+                    srcTopo.physicalStorageId == dstTopo.physicalStorageId) {
                     g_selectiveUavProf.aliasFastSkip.fetch_add(1ull, std::memory_order_relaxed);
                     g_selectiveUavProf.aliasRejSameStor.fetch_add(1ull, std::memory_order_relaxed);
                     continue;

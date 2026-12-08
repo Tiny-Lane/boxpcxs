@@ -1989,9 +1989,9 @@ test_runner::CaseResult TestAliasPoolStep2Regressions(const test_runner::CaseCon
     hSubB.Reset(); hAnch.Reset(); hUnA.Reset(); hTail.Reset();
     Step2FakePfn::Entries().clear();
 
-    // 2. M1-1: Lazy alias-pool candidate that declines placement (S_FALSE) promotes cleanly
-    //    to WritableBufferFamily fallback BEFORE standalone committed fallback, and NEVER
-    //    stamps AliasPoolGpuOwned on the standalone fallback!
+    // 2. Step 2C: Buffers route directly to projected WritableBufferFamily (familyFn first,
+    //    single-pass standalone fallback on S_FALSE), while declined alias-pool textures stay
+    //    SinglePhysicalBacking and NEVER stamp AliasPoolGpuOwned.
     {
         struct FallbackCtx {
             ID3D12Device* dev = nullptr;
@@ -2012,22 +2012,19 @@ test_runner::CaseResult TestAliasPoolStep2Regressions(const test_runner::CaseCon
             D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
         spec.estBytes = 4096ull;
         spec.initialState = D3D12_RESOURCE_STATE_COMMON;
-        spec.aliasedPoolCandidate = true;
-        spec.mayMaterializeProjectedBuffer = false;
+        spec.aliasedPoolCandidate = false;
+        spec.mayMaterializeProjectedBuffer = true;
         spec.aliasBackingTopology = AliasBackingTopology::SinglePhysicalBacking;
         spec.familyFn = +[](void* raw, ScarlettResource& self) noexcept -> HRESULT {
             auto* c = static_cast<FallbackCtx*>(raw);
             ++c->familyCalls;
             c->fnOrderAtFamily = c->fnCalls;
             c->sawProjectedEnabledInFamily = self.MayMaterializeProjectedBuffer();
-            return S_FALSE;
+            return S_FALSE; // Simulate standalone non-family buffer -> single-pass fn fallback.
         };
         spec.fn = +[](void* raw, ScarlettResource&, ScarlettResourceMaterialization& out) noexcept -> HRESULT {
             auto* c = static_cast<FallbackCtx*>(raw);
             ++c->fnCalls;
-            if (c->fnCalls == 1) {
-                return S_FALSE; // Simulate AliasPool vaRej / lateFallback decline.
-            }
             D3D12_HEAP_PROPERTIES hp{
                 D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
                 D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
@@ -2058,19 +2055,99 @@ test_runner::CaseResult TestAliasPoolStep2Regressions(const test_runner::CaseCon
             IID_PPV_ARGS(lazyRes.GetAddressOf()), nullptr, &pageBuf)));
         auto proxy = ScarlettResource::AcquireFromResource(lazyRes.Get());
         CHECK(proxy != nullptr);
+        CHECK(!proxy->IsAliasedPoolCandidate());
         CHECK(proxy->BackingTopology() == AliasBackingTopology::SinglePhysicalBacking);
-        CHECK(!proxy->MayMaterializeProjectedBuffer());
+        CHECK(proxy->MayMaterializeProjectedBuffer());
         ID3D12Resource* nat = proxy->EnsureNative();
         CHECK(nat != nullptr);
-        CHECK(fctx->fnCalls == 2);
         CHECK(fctx->familyCalls == 1);
-        CHECK(fctx->fnOrderAtFamily == 1);
+        CHECK(fctx->fnOrderAtFamily == 0);
         CHECK(fctx->sawProjectedEnabledInFamily);
+        CHECK(fctx->fnCalls == 1);
         CHECK(!proxy->IsAliasedPoolResource());
         CHECK(proxy->BackingTopology() == AliasBackingTopology::SinglePhysicalBacking);
         CHECK(proxy->AliasHeapOffset() == 0ull);
         CHECK(!ScarlettResource::IsResourceOrProxyAliasPoolGpuOwned(lazyRes.Get()));
         CHECK(!ScarlettResource::IsResourceOrProxyAliasPoolGpuOwned(nat));
+        const auto fallbackTopo = ScarlettResource::QueryResourceOrProxyAliasBackingTopology(nat);
+        CHECK(fallbackTopo.topology == AliasBackingTopology::SinglePhysicalBacking);
+        CHECK(fallbackTopo.physicalStorageId != 0ull);
+        CHECK(fallbackTopo.aliasHeapOffset == 0ull);
+    }
+    {
+        // Declined alias-pool texture candidate stays SinglePhysicalBacking with unique storage ID.
+        struct TexFallbackCtx {
+            ID3D12Device* dev = nullptr;
+            int fnCalls = 0;
+        };
+        auto tctx = std::make_shared<TexFallbackCtx>();
+        tctx->dev = device.Get();
+        D3D12_RESOURCE_DESC texDesc{};
+        texDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        texDesc.Width = 64ull;
+        texDesc.Height = 64u;
+        texDesc.DepthOrArraySize = 1u;
+        texDesc.MipLevels = 1u;
+        texDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        texDesc.SampleDesc = {1u, 0u};
+        texDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        texDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+
+        ScarlettResourceLazySpec tspec{};
+        tspec.owner = tctx;
+        tspec.ctx = tctx.get();
+        tspec.desktopDevice = device.Get();
+        tspec.nativeDesc = texDesc;
+        tspec.plannedHeap = D3D12_HEAP_PROPERTIES{
+            D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+            D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        tspec.estBytes = 65536ull;
+        tspec.initialState = D3D12_RESOURCE_STATE_COMMON;
+        tspec.aliasedPoolCandidate = true;
+        tspec.mayMaterializeProjectedBuffer = false;
+        tspec.aliasBackingTopology = AliasBackingTopology::SinglePhysicalBacking;
+        tspec.fn = +[](void* raw, ScarlettResource&, ScarlettResourceMaterialization& out) noexcept -> HRESULT {
+            auto* c = static_cast<TexFallbackCtx*>(raw);
+            ++c->fnCalls;
+            D3D12_HEAP_PROPERTIES hp{
+                D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+            D3D12_RESOURCE_DESC td{};
+            td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            td.Width = 64ull;
+            td.Height = 64u;
+            td.DepthOrArraySize = 1u;
+            td.MipLevels = 1u;
+            td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            td.SampleDesc = {1u, 0u};
+            td.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+            td.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+            const HRESULT hr = c->dev->CreateCommittedResource(
+                &hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COMMON,
+                nullptr, IID_PPV_ARGS(out.native.GetAddressOf()));
+            if (FAILED(hr) || !out.native) return FAILED(hr) ? hr : E_FAIL;
+            out.isAliasedPoolResource = false;
+            out.aliasBackingTopology = AliasBackingTopology::SinglePhysicalBacking;
+            out.physicalStorageId = ScarlettResource::AllocatePhysicalStorageId();
+            out.aliasHeapOffset = 0ull;
+            return S_OK;
+        };
+
+        Microsoft::WRL::ComPtr<ID3D12Resource> lazyTex;
+        CHECK(SUCCEEDED(ScarlettResource::CreateLazy(
+            tspec, 0x510000000ull, 65536ull, true,
+            IID_PPV_ARGS(lazyTex.GetAddressOf()), nullptr, &texDesc)));
+        auto tproxy = ScarlettResource::AcquireFromResource(lazyTex.Get());
+        CHECK(tproxy != nullptr);
+        CHECK(tproxy->IsAliasedPoolCandidate());
+        CHECK(!tproxy->MayMaterializeProjectedBuffer());
+        ID3D12Resource* tnat = tproxy->EnsureNative();
+        CHECK(tnat != nullptr);
+        CHECK(tctx->fnCalls == 1);
+        CHECK(!tproxy->IsAliasedPoolResource());
+        CHECK(tproxy->BackingTopology() == AliasBackingTopology::SinglePhysicalBacking);
+        CHECK(!ScarlettResource::IsResourceOrProxyAliasPoolGpuOwned(lazyTex.Get()));
+        CHECK(!ScarlettResource::IsResourceOrProxyAliasPoolGpuOwned(tnat));
     }
 
     // 3. M1-3: Global ALIASING(nullptr, nullptr) barrier records cleanly on DIRECT and COMPUTE lists.
@@ -2089,7 +2166,7 @@ test_runner::CaseResult TestAliasPoolStep2Regressions(const test_runner::CaseCon
         CHECK(SUCCEEDED(cmd->Close()));
     }
 
-    std::puts("PASS: Step 2 M1-1..M1-3 regressions (sub-page VA guard, ceil PFN, S_FALSE fallback, global ALIASING)");
+    std::puts("PASS: Step 2C regressions (sub-page VA guard, ceil PFN, direct WritableBufferFamily, global ALIASING)");
     const int delta = g_failures - before;
     return delta == 0
         ? test_runner::CaseResult::Pass()

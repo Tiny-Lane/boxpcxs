@@ -95,12 +95,69 @@ constexpr D3D12_HEAP_PROPERTIES Heap(D3D12_HEAP_TYPE type) noexcept
     return {type, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
 }
 
+// Retire raw test-owned ID3D12Resource* pointers from process-global GpuWrittenResourceTracker
+// on exact COM destruction so multi-case runs never hit heap-pointer-reuse ABA (unproven=1).
+class TestTrackerRetireTag final : public IUnknown {
+public:
+    static void Attach(ID3D12Resource* res) noexcept
+    {
+        if (!res) return;
+        constexpr GUID kKey{0x94c12f8au, 0x38d4u, 0x4b91u,
+            {0xa7u, 0x51u, 0x2cu, 0x89u, 0x0eu, 0x44u, 0x62u, 0x1du}};
+        ComPtr<TestTrackerRetireTag> tag;
+        tag.Attach(new (std::nothrow) TestTrackerRetireTag(res));
+        if (!tag) return;
+        if (SUCCEEDED(res->SetPrivateDataInterface(kKey, tag.Get()))) {
+            tag->attached_ = true;
+        }
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) noexcept override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (!IsEqualIID(iid, __uuidof(IUnknown))) return E_NOINTERFACE;
+        *out = static_cast<IUnknown*>(this);
+        AddRef();
+        return S_OK;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() noexcept override
+    {
+        return refs_.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    }
+
+    ULONG STDMETHODCALLTYPE Release() noexcept override
+    {
+        const ULONG rem = refs_.fetch_sub(1u, std::memory_order_acq_rel) - 1u;
+        if (rem == 0u) delete this;
+        return rem;
+    }
+
+private:
+    explicit TestTrackerRetireTag(ID3D12Resource* native) noexcept : native_(native) {}
+    ~TestTrackerRetireTag() noexcept
+    {
+        if (attached_ && native_) {
+            GpuWrittenResourceTracker::Instance().RetireNativeResource(native_);
+        }
+    }
+
+    ID3D12Resource* const native_;
+    std::atomic<ULONG> refs_{1u};
+    bool attached_ = false;
+};
+
 HRESULT CreateBuffer(ID3D12Device& device, D3D12_HEAP_TYPE type, D3D12_RESOURCE_STATES state,
     const D3D12_RESOURCE_DESC& desc, ComPtr<ID3D12Resource>& out) noexcept
 {
     const auto heap = Heap(type);
-    return device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr,
+    const HRESULT hr = device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr,
         IID_PPV_ARGS(out.GetAddressOf()));
+    if (SUCCEEDED(hr) && out) {
+        TestTrackerRetireTag::Attach(out.Get());
+    }
+    return hr;
 }
 
 // Keep xmem.dll pinned once loaded so scarlett_mapped_identity's cached proc pointers remain
@@ -1520,6 +1577,7 @@ bool RunReservedBufferAliasOracle(ID3D12Device& device)
     ComPtr<ID3D12Resource> buffer, upload, readback;
     ComPtr<ID3D12Heap> heap;
     CHECK(AllocateWritableBufferTiles(device, desc, layout, buffer, heap) == S_OK);
+    TestTrackerRetireTag::Attach(buffer.Get());
     {
         const auto allocatedHeap = ReferenceWritableBufferTileHeap(*buffer.Get());
         CHECK(allocatedHeap && allocatedHeap->GetDesc().SizeInBytes == physicalBytes &&
