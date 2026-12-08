@@ -303,22 +303,6 @@ bool ScarlettVramBudget::RefreshMemoryInfo(bool force)
     return RefreshMemoryInfoImpl(force);
 }
 
-void ScarlettVramBudget::SetCardBudgetOverrideBytes(UINT64 budgetBytes) noexcept
-{
-    cardBudgetOverrideBytes_.store(budgetBytes, std::memory_order_release);
-    aliasShareDecision_.store(-1, std::memory_order_release);
-}
-
-void ScarlettVramBudget::SetTargetOverrideBytes(UINT64 targetBytes) noexcept
-{
-    targetOverrideBytes_.store(targetBytes, std::memory_order_release);
-}
-
-void ScarlettVramBudget::SetKeptCacheLimitOverrideBytes(UINT64 limitBytes) noexcept
-{
-    keptCacheLimitOverrideBytes_.store(limitBytes, std::memory_order_release);
-}
-
 void ScarlettVramBudget::SetMemoryInfoProvider(DxgiMemoryInfoProvider provider)
 {
     bool hasTelemetrySource = false;
@@ -357,22 +341,8 @@ CardBudgetFigures ScarlettVramBudget::QueryCardFigures(bool forceDxgiRefresh) co
     return BuildFiguresFromSnapshot(snap);
 }
 
-UINT64 ScarlettVramBudget::UnifiedTargetBytes(bool forceDxgiRefresh) const
-{
-    return QueryCardFigures(forceDxgiRefresh).TargetBytes();
-}
-
-UINT64 ScarlettVramBudget::UnifiedReserveBytes(bool forceDxgiRefresh) const
-{
-    return QueryCardFigures(forceDxgiRefresh).ReserveBytes();
-}
-
 UINT64 ScarlettVramBudget::EffectiveKeptLimitOverrideBytes() const noexcept
 {
-    const UINT64 runtimeOverride = keptCacheLimitOverrideBytes_.load(std::memory_order_acquire);
-    if (runtimeOverride > 0ull) {
-        return runtimeOverride;
-    }
     const EnvU64Override envOverride = QueryEnvKeptCacheLimitOverride();
     return envOverride.set ? envOverride.bytes : 0ull;
 }
@@ -382,10 +352,6 @@ UINT64 ScarlettVramBudget::ComputeKeptCacheLimitFromFigures(
 {
     if (!fig.valid) {
         return 0ull;
-    }
-    const UINT64 runtimeOverride = keptCacheLimitOverrideBytes_.load(std::memory_order_acquire);
-    if (runtimeOverride > 0ull) {
-        return runtimeOverride;
     }
     const EnvU64Override envOverride = QueryEnvKeptCacheLimitOverride();
     if (envOverride.set) {
@@ -407,24 +373,21 @@ CacheTrimDecision ScarlettVramBudget::ComputeKeptCacheTrimDecision(
     bool forceDxgiRefresh) const
 {
     const CardBudgetFigures fig = QueryCardFigures(forceDxgiRefresh);
-    const UINT64 runtimeOverride = keptCacheLimitOverrideBytes_.load(std::memory_order_acquire);
-    if (runtimeOverride == 0ull) {
-        const EnvU64Override envOverride = QueryEnvKeptCacheLimitOverride();
-        if (envOverride.set && envOverride.bytes == 0ull) {
-            CacheTrimDecision d{};
-            d.keptCapBytes = 0ull;
-            d.excessOverCapBytes = currentKeptBytes;
-            d.pressureAskBytes = fig.CacheReclaimAskBytes();
-            d.totalDropBytes = currentKeptBytes;
-            d.targetKeptBytes = 0ull;
-            d.shouldTrimKept = (currentKeptBytes > 0ull);
-            d.shouldReleaseEmptySubHeaps = fig.IsVramTight() || fig.IsOverTarget();
-            return d;
-        }
+    const EnvU64Override envOverride = QueryEnvKeptCacheLimitOverride();
+    if (envOverride.set && envOverride.bytes == 0ull) {
+        CacheTrimDecision d{};
+        d.keptCapBytes = 0ull;
+        d.excessOverCapBytes = currentKeptBytes;
+        d.pressureAskBytes = fig.CacheReclaimAskBytes();
+        d.totalDropBytes = currentKeptBytes;
+        d.targetKeptBytes = 0ull;
+        d.shouldTrimKept = (currentKeptBytes > 0ull);
+        d.shouldReleaseEmptySubHeaps = fig.IsVramTight() || fig.IsOverTarget();
+        return d;
     }
     return ComputeCacheTrimFromFigures(
         fig,
-        EffectiveKeptLimitOverrideBytes(),
+        envOverride.set ? envOverride.bytes : 0ull,
         currentKeptBytes,
         currentStreamedFreeBytes,
         goingBytes);
@@ -607,37 +570,6 @@ HRESULT ScarlettVramBudget::TagPrimaryCommittedResource(
         return S_FALSE;
     }
     return primary->TagCommittedResource(device, resource, heapProps, pool, knownBytes, consumer);
-}
-
-HRESULT ScarlettVramBudget::TagPrimaryWholeHeap(
-    ID3D12Heap* heap,
-    PhysicalMemoryPool pool,
-    PhysicalBackingConsumer consumer) noexcept
-{
-    const auto primary = GetPrimaryInstance();
-    if (!primary) {
-        return S_FALSE;
-    }
-    return primary->TagWholeHeap(heap, pool, consumer);
-}
-
-HRESULT ScarlettVramBudget::TagPrimarySubHeap(
-    ID3D12Heap* heap,
-    PhysicalMemoryPlace place,
-    UINT64 knownBytes,
-    PhysicalBackingConsumer consumer,
-    ResourceBudgetClass residencyClass) noexcept
-{
-    const auto primary = GetPrimaryInstance();
-    if (!primary) {
-        return S_FALSE;
-    }
-    const HRESULT hr = PhysicalAllocationLeaseTag::TagSubHeap(
-        primary->account_, heap, place, knownBytes, consumer);
-    if (SUCCEEDED(hr) && heap != nullptr && place == PhysicalMemoryPlace::Card) {
-        (void)primary->ApplyResidencyPriority(heap, residencyClass);
-    }
-    return hr;
 }
 
 bool ScarlettVramBudget::IsResidencyPriorityEnvEnabled() noexcept
@@ -985,14 +917,6 @@ std::string ScarlettVramBudget::FormatTelemetrySummary(bool resetCounters) const
 // ---------------------------------------------------------------------------
 // Unified-target dynamic policy helpers
 // ---------------------------------------------------------------------------
-
-UINT64 ScarlettVramBudget::ComputeDynamicSrvTextureCapBytes(bool forceDxgiRefresh) const
-{
-    RefreshMemoryInfoImpl(forceDxgiRefresh);
-    const TelemetrySnapshot snap = CaptureTelemetry();
-    const CardBudgetFigures fig = BuildFiguresFromSnapshot(snap);
-    return ComputeSrvCapFromSnapshot(snap, fig, 0ull);
-}
 
 bool ScarlettVramBudget::IsL1UnderPressure() const
 {
@@ -1432,7 +1356,7 @@ bool ScarlettVramBudget::RefreshMemoryInfoImpl(bool force) const
         bool overTarget = false;
         bool overBudget = false;
     };
-    const auto checkPressure = [this](UINT64 sysBudget, UINT64 used) noexcept -> PressureState {
+    const auto checkPressure = [](UINT64 sysBudget, UINT64 used) noexcept -> PressureState {
         PressureState st{};
         if (sysBudget == 0ull) {
             return st;
@@ -1440,15 +1364,9 @@ bool ScarlettVramBudget::RefreshMemoryInfoImpl(bool force) const
         CardBudgetFigures fig{};
         fig.valid = true;
         fig.systemBudgetBytes = sysBudget;
-        UINT64 asked = cardBudgetOverrideBytes_.load(std::memory_order_acquire);
-        if (asked == 0ull) {
-            asked = QueryEnvCardBudgetOverrideBytes();
-        }
+        const UINT64 asked = QueryEnvCardBudgetOverrideBytes();
         fig.budgetBytes = (asked > 0ull) ? (std::min)(sysBudget, asked) : sysBudget;
-        UINT64 targetOvr = targetOverrideBytes_.load(std::memory_order_acquire);
-        if (targetOvr == 0ull) {
-            targetOvr = QueryEnvTargetOverrideBytes();
-        }
+        const UINT64 targetOvr = QueryEnvTargetOverrideBytes();
         if (targetOvr > 0ull) {
             fig.hasTargetOverride = true;
             fig.targetOverrideBytes = targetOvr;
@@ -1677,10 +1595,7 @@ CardBudgetFigures ScarlettVramBudget::BuildFiguresFromSnapshot(
         }
     }
 
-    UINT64 asked = cardBudgetOverrideBytes_.load(std::memory_order_acquire);
-    if (asked == 0ull) {
-        asked = QueryEnvCardBudgetOverrideBytes();
-    }
+    const UINT64 asked = QueryEnvCardBudgetOverrideBytes();
     if (asked > 0ull) {
         fig.hasBudgetOverride = true;
         if (fig.systemBudgetBytes > 0ull) {
@@ -1694,10 +1609,7 @@ CardBudgetFigures ScarlettVramBudget::BuildFiguresFromSnapshot(
         fig.budgetBytes = fig.systemBudgetBytes;
     }
 
-    UINT64 targetOvr = targetOverrideBytes_.load(std::memory_order_acquire);
-    if (targetOvr == 0ull) {
-        targetOvr = QueryEnvTargetOverrideBytes();
-    }
+    const UINT64 targetOvr = QueryEnvTargetOverrideBytes();
     if (targetOvr > 0ull) {
         fig.hasTargetOverride = true;
         fig.targetOverrideBytes = targetOvr;

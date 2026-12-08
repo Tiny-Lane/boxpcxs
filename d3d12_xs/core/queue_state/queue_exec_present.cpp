@@ -1502,7 +1502,7 @@ HRESULT PresentXImmediate(ScarlettCommandQueue* self, UINT count,
             const uint64_t presentedFrameIdx = self->activePassShared
                 ? (self->activePassShared->frameIndex.load(std::memory_order_relaxed) + 1ull)
                 : 0ull;
-            NotifyGpuKeepAwakePresent(presentedFrameIdx);
+            NotifyGpuKeepAwakePresent();
             pc_compat::hwrt::NotifyHwRtFramePresented(presentedFrameIdx);
         }
         if (timePresent) {
@@ -3804,10 +3804,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     soloFastPathGuard.Release();
                     if (readbackOrder.nativeExecuted) {
                         HeldQueueHub::Instance().NoteProgress();
-                        const uint64_t keepAwakeFrame = self->activePassShared
-                            ? (self->activePassShared->frameIndex.load(std::memory_order_relaxed) + 1ull)
-                            : 0ull;
-                        NotifyGpuKeepAwakeSubmit(queueDesktopDevice, keepAwakeFrame);
+                        NotifyGpuKeepAwakeSubmit(queueDesktopDevice);
                     }
                     const HRESULT orderHr = crossQueueGuard.Finish(
                         readbackOrder.nativeExecuted, currentQueueFence, completionFence);

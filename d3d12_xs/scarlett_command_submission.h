@@ -350,21 +350,6 @@ public:
         return lastSignaledValueAtomic_.load(std::memory_order_acquire);
     }
 
-    UINT64 PendingBatchCountSnapshot() const noexcept
-    {
-        return pendingBatchCountAtomic_.load(std::memory_order_acquire);
-    }
-
-    D3D12_COMMAND_LIST_TYPE QueueTypeSnapshot() const noexcept
-    {
-        return queueType_;
-    }
-
-    ID3D12CommandQueue* NativeQueueRaw() const noexcept
-    {
-        return queue_.Get();
-    }
-
     // Lock-free per-queue snapshot across all live ScarlettCommandSubmission instances
     // (Direct, Compute, Copy). Never acquires per-queue mutex_ so crash/DRED/C04
     // consumers cannot deadlock behind a stalled or hung queue.

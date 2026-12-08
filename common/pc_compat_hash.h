@@ -45,23 +45,6 @@ template <typename T>
     return Fnv1a64Update(h, &value, sizeof(T), kFnv1a64Prime);
 }
 
-struct StreamFnv1a64 {
-    uint64_t state = kFnv1a64OffsetBasis;
-
-    void Update(const void* data, size_t bytes) noexcept
-    {
-        state = Fnv1a64Update(state, data, bytes, kFnv1a64Prime);
-    }
-
-    template <typename T>
-    void UpdateValue(const T& value) noexcept
-    {
-        state = Fnv1a64Value(state, value);
-    }
-
-    [[nodiscard]] uint64_t Digest() const noexcept { return state; }
-};
-
 [[nodiscard]] inline constexpr uint64_t SplitMix64(uint64_t x) noexcept
 {
     x += 0x9E3779B97F4A7C15ull;

@@ -242,11 +242,6 @@ public:
     void BeginFrame(UINT64 frameIndex) noexcept;
     bool RefreshMemoryInfo(bool force = false);
 
-    // Optional runtime overrides (0 reverts to system/env defaults).
-    void SetCardBudgetOverrideBytes(UINT64 budgetBytes) noexcept;
-    void SetTargetOverrideBytes(UINT64 targetBytes) noexcept;
-    void SetKeptCacheLimitOverrideBytes(UINT64 limitBytes) noexcept;
-
     // Injectable DXGI video memory provider (overrides IDXGIAdapter3 polling when valid;
     // used for custom host telemetry sources and deterministic OOM/budget simulation).
     void SetMemoryInfoProvider(DxgiMemoryInfoProvider provider);
@@ -256,8 +251,6 @@ public:
     // -----------------------------------------------------------------------
 
     [[nodiscard]] CardBudgetFigures QueryCardFigures(bool forceDxgiRefresh = false) const;
-    [[nodiscard]] UINT64 UnifiedTargetBytes(bool forceDxgiRefresh = false) const;
-    [[nodiscard]] UINT64 UnifiedReserveBytes(bool forceDxgiRefresh = false) const;
 
     // Class 1 (Cache): unreferenced kept mip/texture caches + excess empty sub-heaps.
     [[nodiscard]] UINT64 ComputeKeptCacheLimitBytes(bool forceDxgiRefresh = false) const;
@@ -331,16 +324,6 @@ public:
         PhysicalMemoryPool pool,
         PhysicalBackingConsumer consumer = PhysicalBackingConsumer::Unspecified,
         UINT64 knownBytes = 0ull) noexcept;
-    static HRESULT TagPrimaryWholeHeap(
-        ID3D12Heap* heap,
-        PhysicalMemoryPool pool,
-        PhysicalBackingConsumer consumer = PhysicalBackingConsumer::Unspecified) noexcept;
-    static HRESULT TagPrimarySubHeap(
-        ID3D12Heap* heap,
-        PhysicalMemoryPlace place,
-        UINT64 knownBytes = 0ull,
-        PhysicalBackingConsumer consumer = PhysicalBackingConsumer::Unspecified,
-        ResourceBudgetClass residencyClass = ResourceBudgetClass::TitleDemand) noexcept;
 
     // Tiered WDDM residency priority helpers (P08). Controlled by
     // PC_COMPAT_D3D12_RESIDENCY_PRIORITY (default enabled; set 0 to disable)
@@ -405,7 +388,6 @@ public:
     // Unified-target dynamic policy helpers (zero hardcoded XSS ceilings)
     // -----------------------------------------------------------------------
 
-    UINT64 ComputeDynamicSrvTextureCapBytes(bool forceDxgiRefresh = false) const;
     bool IsL1UnderPressure() const;
     bool HasLocalUploadRoom(UINT64 allocationBytes) const;
 
@@ -699,11 +681,6 @@ private:
     mutable std::atomic<INT64> lastPollMs_{0};
     std::atomic<bool> canPollDxgi_{false};
     std::atomic<UINT64> currentFrameIndex_{0ull};
-
-    // Runtime overrides (0 = fallback to env / derived defaults).
-    std::atomic<UINT64> cardBudgetOverrideBytes_{0ull};
-    std::atomic<UINT64> targetOverrideBytes_{0ull};
-    std::atomic<UINT64> keptCacheLimitOverrideBytes_{0ull};
 
     // Placeable bytes granted in L1 since the last DXGI look.
     mutable std::atomic<UINT64> placedSinceLookBytes_{0ull};

@@ -1150,7 +1150,6 @@ PackCache::PackCache(PackCache&& other) noexcept
       fileSize_(other.fileSize_),
       header_(other.header_),
       packFingerprint_(other.packFingerprint_),
-      packFilename_(std::move(other.packFilename_)),
       index_(std::move(other.index_)),
       audit_(std::move(other.audit_))
 {
@@ -1263,12 +1262,6 @@ try
         fp = detail::Fnv1a64Update(fp, &entry.recordSize, sizeof(entry.recordSize));
     }
     packFingerprint_ = fp ? fp : 1ull;
-    {
-        const std::wstring_view pathView(packPath);
-        const size_t sep = pathView.find_last_of(L"\\/");
-        packFilename_ = std::wstring(
-            sep == std::wstring_view::npos ? pathView : pathView.substr(sep + 1u));
-    }
     // Map the pack file read-only so concurrent PSO preparation workers avoid
     // kernel FILE_OBJECT serialization on synchronous ReadFile calls.
     if (totalBytes <= (std::numeric_limits<size_t>::max)()) {
@@ -1308,7 +1301,6 @@ void PackCache::Close() noexcept
     fileSize_ = 0ull;
     header_ = {};
     packFingerprint_ = 0ull;
-    packFilename_.clear();
     index_.clear();
     if (audit_) {
         std::lock_guard<std::mutex> lock(audit_->mutex);

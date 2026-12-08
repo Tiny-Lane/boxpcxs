@@ -1293,7 +1293,6 @@ struct ActivePassSharedState {
     ~ActivePassSharedState() noexcept;
     void InvalidateUmaTextureRange(UINT64 startVa, UINT64 endVa) noexcept;
     void ResetFrameCounters() noexcept;
-    bool IsScene3DActive() const noexcept;
     void RecordHdrSceneTarget(ID3D12Resource* resource, DXGI_FORMAT format) noexcept;
     ComPtr<ID3D12Resource> SnapshotHdrSceneTarget(DXGI_FORMAT* outFormat = nullptr) noexcept;
     void RecordExternalUpscaleOutput(

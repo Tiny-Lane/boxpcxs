@@ -10,8 +10,7 @@ namespace pc_compat::d3d12_internal {
 // compute queue during active 3D rendering (>= 8 submits/frame) so discrete GPU drivers
 // hold P0 clocks across CPU-side recording gaps, and auto-quiets on menus/idle.
 // Gated by PC_COMPAT_D3D12_GPU_KEEP_AWAKE (default ON; set 0 to disable).
-void NotifyGpuKeepAwakeSubmit(ID3D12Device* device, uint64_t frameIndex) noexcept;
-void NotifyGpuKeepAwakePresent(uint64_t frameIndex) noexcept;
-void ShutdownGpuKeepAwake() noexcept;
+void NotifyGpuKeepAwakeSubmit(ID3D12Device* device) noexcept;
+void NotifyGpuKeepAwakePresent() noexcept;
 
 } // namespace pc_compat::d3d12_internal

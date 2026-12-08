@@ -122,11 +122,10 @@ public:
         return s_inst;
     }
 
-    void NotifySubmit(ID3D12Device* device, uint64_t frameIndex) noexcept
+    void NotifySubmit(ID3D12Device* device) noexcept
     {
         const KeepAwakeEnvPolicy policy = QueryKeepAwakePolicy();
         if (!device || policy == KeepAwakeEnvPolicy::Disabled ||
-            stopRequested_.load(std::memory_order_acquire) ||
             pc_compat::pool_core::IsProcessShuttingDown() ||
             queue_state_detail::IsDeviceRemovedObserved()) {
             return;
@@ -138,9 +137,6 @@ public:
 
         const uint64_t nowMs = GetTickCount64();
         lastSubmitTickMs_.store(nowMs, std::memory_order_release);
-        if (frameIndex != 0ull) {
-            lastFrameIndex_.store(frameIndex, std::memory_order_relaxed);
-        }
 
         const uint32_t frameSubmits =
             submitsThisFrame_.fetch_add(1u, std::memory_order_relaxed) + 1u;
@@ -169,14 +165,11 @@ public:
         }
     }
 
-    void NotifyPresent(uint64_t frameIndex) noexcept
+    void NotifyPresent() noexcept
     {
         observedPresent_.store(true, std::memory_order_release);
         const uint32_t count = submitsThisFrame_.exchange(0u, std::memory_order_relaxed);
         lastFrameSubmits_.store(count, std::memory_order_relaxed);
-        if (frameIndex != 0ull) {
-            lastFrameIndex_.store(frameIndex, std::memory_order_relaxed);
-        }
         if (count < kMinSubmitsPer3dFrame) {
             const uint32_t streak = quietFrameStreak_.fetch_add(1u, std::memory_order_relaxed) + 1u;
             if (streak >= kQuietFramesToDeactivate3d) {
@@ -192,16 +185,6 @@ public:
                     ::SetEvent(wake);
                 }
             }
-        }
-    }
-
-    void Shutdown() noexcept
-    {
-        stopRequested_.store(true, std::memory_order_release);
-        active3d_.store(false, std::memory_order_release);
-        HANDLE wake = wakeEvent_.load(std::memory_order_acquire);
-        if (wake) {
-            ::SetEvent(wake);
         }
     }
 
@@ -412,8 +395,7 @@ private:
     void EnsureDeviceAndWorker(ID3D12Device* device) noexcept
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (stopRequested_.load(std::memory_order_acquire) ||
-            pc_compat::pool_core::IsProcessShuttingDown() ||
+        if (pc_compat::pool_core::IsProcessShuttingDown() ||
             initFailed_.load(std::memory_order_acquire)) {
             return;
         }
@@ -461,8 +443,7 @@ private:
     {
         DeviceResources res;
         for (;;) {
-            if (stopRequested_.load(std::memory_order_acquire) ||
-                pc_compat::pool_core::IsProcessShuttingDown() ||
+            if (pc_compat::pool_core::IsProcessShuttingDown() ||
                 queue_state_detail::IsDeviceRemovedObserved()) {
                 res.Reset();
                 return;
@@ -498,7 +479,6 @@ private:
                 const uint64_t recheckLast = lastSubmitTickMs_.load(std::memory_order_acquire);
                 const bool recheckWindow =
                     active3d_.load(std::memory_order_acquire) &&
-                    !stopRequested_.load(std::memory_order_acquire) &&
                     recheckLast != 0ull &&
                     recheckNow >= recheckLast &&
                     (recheckNow - recheckLast) < kQuietIdleTimeoutMs;
@@ -567,7 +547,6 @@ private:
     std::atomic<HANDLE> wakeEvent_{nullptr};
     std::atomic<bool> deviceChanged_{false};
     std::atomic<bool> initFailed_{false};
-    std::atomic<bool> stopRequested_{false};
     std::atomic<bool> observedPresent_{false};
     std::atomic<bool> active3d_{false};
     std::atomic<bool> sleeping_{false};
@@ -575,29 +554,21 @@ private:
     std::atomic<uint32_t> lastFrameSubmits_{0u};
     std::atomic<uint32_t> quietFrameStreak_{0u};
     std::atomic<uint64_t> lastSubmitTickMs_{0ull};
-    std::atomic<uint64_t> lastFrameIndex_{0ull};
 };
 
 } // namespace
 
-void NotifyGpuKeepAwakeSubmit(ID3D12Device* device, uint64_t frameIndex) noexcept
+void NotifyGpuKeepAwakeSubmit(ID3D12Device* device) noexcept
 {
     if (auto* svc = GpuKeepAwakeService::Instance()) {
-        svc->NotifySubmit(device, frameIndex);
+        svc->NotifySubmit(device);
     }
 }
 
-void NotifyGpuKeepAwakePresent(uint64_t frameIndex) noexcept
+void NotifyGpuKeepAwakePresent() noexcept
 {
     if (auto* svc = GpuKeepAwakeService::Instance()) {
-        svc->NotifyPresent(frameIndex);
-    }
-}
-
-void ShutdownGpuKeepAwake() noexcept
-{
-    if (auto* svc = GpuKeepAwakeService::Instance()) {
-        svc->Shutdown();
+        svc->NotifyPresent();
     }
 }
 

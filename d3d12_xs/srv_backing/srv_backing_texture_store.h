@@ -131,29 +131,7 @@ public:
         }
         auto hosted = it->second;
         auto& st = GetOrCreateOwnerLocked(key.owner);
-        const uint32_t prev = hosted->activeBindings.fetch_add(1u, std::memory_order_acq_rel);
-        hosted->lastActiveFrame = curFrame;
-        if (hosted->inKept) {
-            st.kept.erase(hosted->keptIt);
-            hosted->inKept = false;
-            st.keptCount = (st.keptCount > 0ull) ? (st.keptCount - 1ull) : 0ull;
-            st.keptBytes = (st.keptBytes >= hosted->vramBytes) ? (st.keptBytes - hosted->vramBytes) : 0ull;
-            ++st.liveHostedCount;
-            st.liveBytes += hosted->vramBytes;
-            ++st.dedupHitsKept;
-            outWasKept = true;
-        } else if (prev == 0u) {
-            ++st.liveHostedCount;
-            st.liveBytes += hosted->vramBytes;
-            ++st.dedupHitsKept;
-            outWasKept = true;
-        } else {
-            ++st.sharedBindingCount;
-            ++st.dedupHitsLive;
-            outWasKept = false;
-        }
-        ++st.liveBindingCount;
-        st.dedupBytesSaved += hosted->vramBytes;
+        outWasKept = BindHostedLocked(st, *hosted, curFrame);
         outHosted = std::move(hosted);
         return true;
     }
@@ -165,26 +143,7 @@ public:
         if (!hosted || !hosted->owner || !hosted->resource) return false;
         pc_compat::SrwExclusiveGuard guard(lock_);
         auto& st = GetOrCreateOwnerLocked(hosted->owner);
-        const uint32_t prev = hosted->activeBindings.fetch_add(1u, std::memory_order_acq_rel);
-        hosted->lastActiveFrame = curFrame;
-        if (hosted->inKept) {
-            st.kept.erase(hosted->keptIt);
-            hosted->inKept = false;
-            st.keptCount = (st.keptCount > 0ull) ? (st.keptCount - 1ull) : 0ull;
-            st.keptBytes = (st.keptBytes >= hosted->vramBytes) ? (st.keptBytes - hosted->vramBytes) : 0ull;
-            ++st.liveHostedCount;
-            st.liveBytes += hosted->vramBytes;
-            ++st.dedupHitsKept;
-        } else if (prev == 0u) {
-            ++st.liveHostedCount;
-            st.liveBytes += hosted->vramBytes;
-            ++st.dedupHitsKept;
-        } else {
-            ++st.sharedBindingCount;
-            ++st.dedupHitsLive;
-        }
-        ++st.liveBindingCount;
-        st.dedupBytesSaved += hosted->vramBytes;
+        (void)BindHostedLocked(st, *hosted, curFrame);
         return true;
     }
 
@@ -229,20 +188,6 @@ public:
         ++st.liveBindingCount;
         st.liveBytes += vramBytes;
         return hosted;
-    }
-
-    void IndexExistingHosted(
-        const std::shared_ptr<HostedUmaTexture>& hosted,
-        const TextureContentKey& contentKey,
-        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& outDroppedKept,
-        UINT64& outDroppedBytes) noexcept
-    {
-        if (!hosted || !hosted->owner || hosted->owner != contentKey.owner || !hosted->resource) return;
-        pc_compat::SrwExclusiveGuard guard(lock_);
-        auto itOwner = owners_.find(hosted->owner);
-        if (itOwner == owners_.end()) return;
-        UnindexHostedLocked(hosted);
-        IndexHostedLocked(itOwner->second, hosted, contentKey, outDroppedKept, outDroppedBytes);
     }
 
     void UnindexHosted(const std::shared_ptr<HostedUmaTexture>& hosted) noexcept
@@ -506,6 +451,32 @@ private:
     OwnerState& GetOrCreateOwnerLocked(const void* owner) noexcept
     {
         return owners_[owner];
+    }
+
+    // Both content-key and alias-VA hits must promote/account for the same binding.
+    // Caller holds lock_ exclusively. Return true for a previously unreferenced texture.
+    static bool BindHostedLocked(OwnerState& st, HostedUmaTexture& hosted, UINT64 curFrame) noexcept
+    {
+        const uint32_t prev = hosted.activeBindings.fetch_add(1u, std::memory_order_acq_rel);
+        hosted.lastActiveFrame = curFrame;
+        const bool wasKept = hosted.inKept || prev == 0u;
+        if (hosted.inKept) {
+            st.kept.erase(hosted.keptIt);
+            hosted.inKept = false;
+            st.keptCount = (st.keptCount > 0ull) ? (st.keptCount - 1ull) : 0ull;
+            st.keptBytes = (st.keptBytes >= hosted.vramBytes) ? (st.keptBytes - hosted.vramBytes) : 0ull;
+        }
+        if (wasKept) {
+            ++st.liveHostedCount;
+            st.liveBytes += hosted.vramBytes;
+            ++st.dedupHitsKept;
+        } else {
+            ++st.sharedBindingCount;
+            ++st.dedupHitsLive;
+        }
+        ++st.liveBindingCount;
+        st.dedupBytesSaved += hosted.vramBytes;
+        return wasKept;
     }
 
     void UnindexHostedLocked(const std::shared_ptr<HostedUmaTexture>& hosted) noexcept

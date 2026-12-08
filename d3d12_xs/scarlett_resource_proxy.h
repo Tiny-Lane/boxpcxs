@@ -767,16 +767,6 @@ public:
             aliasBackingTopology_.load(std::memory_order_acquire));
     }
 
-    [[nodiscard]] uint64_t PhysicalStorageId() const noexcept
-    {
-        return physicalStorageId_.load(std::memory_order_acquire);
-    }
-
-    [[nodiscard]] uint64_t AliasTopologyGen() const noexcept
-    {
-        return aliasTopologyGen_.load(std::memory_order_acquire);
-    }
-
     [[nodiscard]] uint64_t AliasHeapOffset() const noexcept
     {
         return aliasHeapOffset_.load(std::memory_order_acquire);
@@ -793,52 +783,6 @@ public:
             aliasHeapOffset_.load(std::memory_order_acquire)};
         ReleaseSRWLockShared(&backingLock_);
         return info;
-    }
-
-    uint64_t SetAliasBackingTopology(
-        AliasBackingTopology topology,
-        uint64_t physicalStorageId = 0ull,
-        bool bumpGen = true,
-        std::optional<uint64_t> aliasHeapOffset = std::nullopt) noexcept
-    {
-        AcquireSRWLockExclusive(&backingLock_);
-        if (physicalStorageId != 0ull) {
-            physicalStorageId_.store(physicalStorageId, std::memory_order_release);
-        }
-        if (aliasHeapOffset.has_value()) {
-            aliasHeapOffset_.store(*aliasHeapOffset, std::memory_order_release);
-        }
-        aliasBackingTopology_.store(static_cast<uint8_t>(topology), std::memory_order_release);
-        const uint64_t gen = bumpGen
-            ? (aliasTopologyGen_.fetch_add(1ull, std::memory_order_acq_rel) + 1ull)
-            : aliasTopologyGen_.load(std::memory_order_acquire);
-        if (nativeMaterialized_.load(std::memory_order_acquire) && native_) {
-            const AliasBackingTopologyInfo info{
-                topology,
-                physicalStorageId_.load(std::memory_order_relaxed),
-                gen,
-                aliasHeapOffset_.load(std::memory_order_relaxed)};
-            (void)SetNativeAliasBackingTopology(native_.Get(), info);
-        }
-        ReleaseSRWLockExclusive(&backingLock_);
-        return gen;
-    }
-
-    uint64_t BumpAliasTopologyGen() noexcept
-    {
-        AcquireSRWLockExclusive(&backingLock_);
-        const uint64_t gen = aliasTopologyGen_.fetch_add(1ull, std::memory_order_acq_rel) + 1ull;
-        if (nativeMaterialized_.load(std::memory_order_acquire) && native_) {
-            const AliasBackingTopologyInfo info{
-                static_cast<AliasBackingTopology>(
-                    aliasBackingTopology_.load(std::memory_order_relaxed)),
-                physicalStorageId_.load(std::memory_order_relaxed),
-                gen,
-                aliasHeapOffset_.load(std::memory_order_relaxed)};
-            (void)SetNativeAliasBackingTopology(native_.Get(), info);
-        }
-        ReleaseSRWLockExclusive(&backingLock_);
-        return gen;
     }
 
     [[nodiscard]] static AliasBackingTopologyInfo QueryResourceOrProxyAliasBackingTopology(

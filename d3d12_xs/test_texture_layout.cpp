@@ -3519,8 +3519,17 @@ static void CheckPinnedPolicyAndContentStoreGpu(ID3D12Device* dev) {
                       st.sharedBindingCount == 1ull && st.liveBytes == texBytes &&
                       st.dedupHitsLive == 1ull && st.dedupBytesSaved == texBytes);
 
-                // COW detach of first binding keeps second binding live & untouched.
+                // Alias-VA hits must account for a live binding exactly like a content hit.
+                CHECK(store.BindExistingHosted(hosted1, 11ull));
+                st = store.SnapshotStats(&ownerTag);
+                CHECK(st.liveHostedCount == 1ull && st.liveBindingCount == 3ull &&
+                      st.sharedBindingCount == 2ull && st.liveBytes == texBytes &&
+                      st.dedupHitsLive == 2ull && st.dedupBytesSaved == 2ull * texBytes);
                 bool unref = true, enteredKept = true;
+                store.ReleaseBinding(hosted1, 11ull, texBytes * 4ull, true, dropped, droppedBytes, unref, enteredKept);
+                CHECK(!unref && !enteredKept && hosted1->IsShared());
+
+                // COW detach of first binding keeps second binding live & untouched.
                 store.ReleaseBinding(hosted1, 12ull, texBytes * 4ull, true, dropped, droppedBytes, unref, enteredKept);
                 CHECK(!unref && !enteredKept && !hosted2->IsShared() && dropped.empty());
 
@@ -3537,6 +3546,16 @@ static void CheckPinnedPolicyAndContentStoreGpu(ID3D12Device* dev) {
                 CHECK(wasKept && hosted3->resource.Get() == nativeTex.Get());
                 st = store.SnapshotStats(&ownerTag);
                 CHECK(st.liveHostedCount == 1ull && st.keptCount == 0ull && st.dedupHitsKept == 1ull);
+
+                // The alias-VA path must also promote a kept resource without reallocating.
+                store.ReleaseBinding(hosted3, 15ull, texBytes * 4ull, true, dropped, droppedBytes, unref, enteredKept);
+                CHECK(unref && enteredKept);
+                CHECK(store.BindExistingHosted(hosted3, 16ull));
+                st = store.SnapshotStats(&ownerTag);
+                CHECK(st.liveHostedCount == 1ull && st.liveBindingCount == 1ull &&
+                      st.sharedBindingCount == 0ull && st.liveBytes == texBytes &&
+                      st.keptCount == 0ull && st.keptBytes == 0ull && st.dedupHitsKept == 2ull &&
+                      hosted3->resource.Get() == nativeTex.Get());
 
                 // Return to kept and verify safe-age TrimKeptForOwner drops aged entry cleanly.
                 store.ReleaseBinding(hosted3, 20ull, texBytes * 4ull, true, dropped, droppedBytes, unref, enteredKept);

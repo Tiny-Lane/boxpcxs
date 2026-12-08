@@ -1883,7 +1883,6 @@ public:
     [[nodiscard]] bool IsLoaded() const noexcept { return file_ != INVALID_HANDLE_VALUE && !index_.empty(); }
     [[nodiscard]] const PackHeader& Header() const noexcept { return header_; }
     [[nodiscard]] uint64_t PackFingerprint() const noexcept { return packFingerprint_; }
-    [[nodiscard]] const std::wstring& PackFilename() const noexcept { return packFilename_; }
     [[nodiscard]] size_t EntryCount() const noexcept { return index_.size(); }
     [[nodiscard]] const PackIndexEntry& EntryAt(size_t i) const noexcept { return index_[i]; }
 
@@ -1998,7 +1997,6 @@ private:
     uint64_t fileSize_ = 0ull;
     PackHeader header_{};
     uint64_t packFingerprint_ = 0ull;
-    std::wstring packFilename_;
     std::vector<PackIndexEntry> index_;
     mutable std::unique_ptr<AuditState> audit_;
     mutable std::atomic<uint64_t> lookupHits_{0ull};

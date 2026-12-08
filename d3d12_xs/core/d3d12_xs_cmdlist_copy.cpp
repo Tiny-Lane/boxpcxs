@@ -25,7 +25,6 @@ bool IsBufferCached(ID3D12Resource* resource, void* side) noexcept;
 bool HasClearRestoreTag(ID3D12Resource* resource, void* side) noexcept;
 bool CanTransitionCopyResource(ID3D12Resource* resource, void* side) noexcept;
 UINT MaxTextureSubresources(const D3D12_RESOURCE_DESC& desc) noexcept;
-void RetainTransferResource(std::vector<ComPtr<ID3D12Resource>>& retained, ID3D12Resource* resource) noexcept;
 bool TryCopyUmaBufferFromCpu(
     ScarlettCommandList* self,
     void* side,

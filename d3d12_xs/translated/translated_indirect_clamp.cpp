@@ -391,8 +391,7 @@ ScarlettIndirectClampPass::ListScratch::ListScratch(ListScratch&& other) noexcep
       syncedUavResourcesEpoch_(other.syncedUavResourcesEpoch_),
       recentInputs_(other.recentInputs_),
       recentInputCount_(other.recentInputCount_),
-      lastOpenEmittedGlobalUav_(other.lastOpenEmittedGlobalUav_),
-      lastOpenEmittedTargetedUav_(other.lastOpenEmittedTargetedUav_)
+      lastOpenEmittedGlobalUav_(other.lastOpenEmittedGlobalUav_)
 {
     other.batchJobTableMapped_ = nullptr;
     other.argumentsGpuVa_ = 0ull;
@@ -413,7 +412,6 @@ ScarlettIndirectClampPass::ListScratch::ListScratch(ListScratch&& other) noexcep
     other.syncedUavResourcesEpoch_ = 0ull;
     other.recentInputCount_ = 0u;
     other.lastOpenEmittedGlobalUav_ = false;
-    other.lastOpenEmittedTargetedUav_ = false;
     other.liveBatch_.reset();
 }
 
@@ -455,7 +453,6 @@ ScarlettIndirectClampPass::ListScratch::operator=(ListScratch&& other) noexcept
     recentInputs_ = other.recentInputs_;
     recentInputCount_ = other.recentInputCount_;
     lastOpenEmittedGlobalUav_ = other.lastOpenEmittedGlobalUav_;
-    lastOpenEmittedTargetedUav_ = other.lastOpenEmittedTargetedUav_;
     liveBatch_.reset();
 
     other.batchJobTableMapped_ = nullptr;
@@ -477,7 +474,6 @@ ScarlettIndirectClampPass::ListScratch::operator=(ListScratch&& other) noexcept
     other.syncedUavResourcesEpoch_ = 0ull;
     other.recentInputCount_ = 0u;
     other.lastOpenEmittedGlobalUav_ = false;
-    other.lastOpenEmittedTargetedUav_ = false;
     other.liveBatch_.reset();
     return *this;
 }
@@ -575,7 +571,6 @@ void ScarlettIndirectClampPass::ListScratch::ResetRecordingCursors(
     syncedUavResourcesEpoch_ = 0ull;
     recentInputCount_ = 0u;
     lastOpenEmittedGlobalUav_ = false;
-    lastOpenEmittedTargetedUav_ = false;
     recordingGeneration_ = recordingGeneration;
 }
 
@@ -1373,7 +1368,6 @@ bool ScarlettIndirectClampPass::BeginClampDispatch(
         }
     }
     scratch.lastOpenEmittedGlobalUav_ = emittedGlobalUav;
-    scratch.lastOpenEmittedTargetedUav_ = emittedTargetedUav;
     if (scratch.argumentState_ != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
         preBarriers[preBarrierCount++] = translated_detail::MakeTransitionBarrier(
             scratch.arguments_.Get(), scratch.argumentState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);

@@ -212,16 +212,6 @@ void ActivePassSharedState::ResetFrameCounters() noexcept
     translated3dDrawsThisFrame.store(0u, std::memory_order_relaxed);
 }
 
-bool ActivePassSharedState::IsScene3DActive() const noexcept
-{
-    if (translatedMeshDrawsThisFrame.load(std::memory_order_relaxed) > 0u ||
-        translated3dDrawsThisFrame.load(std::memory_order_relaxed) > 0u) {
-        return true;
-    }
-    std::lock_guard<std::mutex> lock(mutex);
-    return lastHdrSceneRt != nullptr || lastGBufferRt0 != nullptr;
-}
-
 void ActivePassSharedState::RecordHdrSceneTarget(ID3D12Resource* resource, DXGI_FORMAT format) noexcept
 {
     if (!resource) {

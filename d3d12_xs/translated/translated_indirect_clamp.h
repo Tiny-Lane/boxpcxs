@@ -173,7 +173,6 @@ public:
             recentInputs_ = previous.recentInputs_;
             recentInputCount_ = previous.recentInputCount_;
             lastOpenEmittedGlobalUav_ = previous.lastOpenEmittedGlobalUav_;
-            lastOpenEmittedTargetedUav_ = previous.lastOpenEmittedTargetedUav_;
             pendingGlobalUavGen_ = previous.pendingGlobalUavGen_;
             pendingGlobalUavEpoch_ = previous.pendingGlobalUavEpoch_;
         }
@@ -296,7 +295,6 @@ public:
             return {recentInputs_.data(), recentInputCount_};
         }
         bool LastOpenEmittedGlobalUav() const noexcept { return lastOpenEmittedGlobalUav_; }
-        bool LastOpenEmittedTargetedUav() const noexcept { return lastOpenEmittedTargetedUav_; }
 
         // Per-list UAV-sync tracking to avoid redundant global MakeUavBarrier(nullptr)
         // pipeline drains between consecutive read-only indirect mesh/graphics clamp batches.
@@ -405,18 +403,6 @@ public:
                 }
             }
             return false;
-        }
-        bool NeedsSourceUavSync(
-            UINT64 barrierEpoch,
-            bool externalNativeUnwrapActive,
-            const ID3D12Resource* src,
-            const ID3D12Resource* cnt,
-            bool& outNeedsGlobal) const noexcept
-        {
-            outNeedsGlobal = false;
-            const bool srcSynced = IsResourceUavSynced(barrierEpoch, externalNativeUnwrapActive, src);
-            const bool cntSynced = IsResourceUavSynced(barrierEpoch, externalNativeUnwrapActive, cnt);
-            return !srcSynced || !cntSynced;
         }
 
     private:
@@ -550,7 +536,6 @@ public:
         std::array<RecentInputEntry, kMaxRecentInputEntries> recentInputs_{};
         UINT recentInputCount_ = 0u;
         bool lastOpenEmittedGlobalUav_ = false;
-        bool lastOpenEmittedTargetedUav_ = false;
         std::unique_ptr<LiveBatchState> liveBatch_;
     };
 

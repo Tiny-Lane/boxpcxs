@@ -8687,11 +8687,6 @@ UINT MaxTextureSubresources(const D3D12_RESOURCE_DESC& desc) noexcept
     return ComputeMaxTextureSubresources(desc);
 }
 
-void RetainTransferResource(std::vector<ComPtr<ID3D12Resource>>& retained, ID3D12Resource* resource) noexcept
-{
-    RetainTransferResourceDedup(retained, resource);
-}
-
 bool TryCopyUmaBufferFromCpu(
     ScarlettCommandList* self,
     void* side,

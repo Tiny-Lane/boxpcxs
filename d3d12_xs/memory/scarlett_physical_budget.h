@@ -640,22 +640,6 @@ public:
         keptCacheBytes_.store(bytes, std::memory_order_release);
     }
 
-    void RecordKeptCacheAlloc(UINT64 bytes) noexcept
-    {
-        if (bytes == 0ull) {
-            return;
-        }
-        AtomicSatAdd(keptCacheBytes_, bytes);
-    }
-
-    void RecordKeptCacheFree(UINT64 bytes) noexcept
-    {
-        if (bytes == 0ull) {
-            return;
-        }
-        AtomicSatSub(keptCacheBytes_, bytes);
-    }
-
     [[nodiscard]] UINT64 KeptCacheBytes() const noexcept
     {
         return keptCacheBytes_.load(std::memory_order_acquire);
@@ -664,25 +648,6 @@ public:
     [[nodiscard]] UINT64 StreamedHeapTotalBytes() const noexcept
     {
         return streamedHeapTotal_.load(std::memory_order_acquire);
-    }
-
-    [[nodiscard]] UINT64 StreamedHeapTakenBytes() const noexcept
-    {
-        const UINT64 total = streamedHeapTotal_.load(std::memory_order_acquire);
-        const UINT64 explicitTaken = streamedHeapTaken_.load(std::memory_order_acquire);
-        if (hasExplicitStreamedPieceTracking_.load(std::memory_order_acquire) ||
-            explicitTaken > 0ull || total == 0ull) {
-            return explicitTaken;
-        }
-        const UINT64 streamedCard =
-            PoolBytes(PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card);
-        return (std::min)(total, streamedCard);
-    }
-
-    [[nodiscard]] UINT64 StreamedHeapFreeBytes() const noexcept
-    {
-        const UINT64 total = streamedHeapTotal_.load(std::memory_order_acquire);
-        return SatSubU64(total, StreamedHeapTakenBytes());
     }
 
     void RecordUntaggedObject() noexcept

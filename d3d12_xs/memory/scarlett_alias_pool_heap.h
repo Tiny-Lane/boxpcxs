@@ -802,14 +802,6 @@ private:
         return (v <= UINT64_MAX - add) ? (v + add) : UINT64_MAX;
     }
 
-    static constexpr bool RangesOverlapU64(UINT64 aStart, UINT64 aBytes, UINT64 bStart, UINT64 bBytes) noexcept
-    {
-        if (aBytes == 0ull || bBytes == 0ull) return false;
-        const UINT64 aEnd = (aStart <= UINT64_MAX - aBytes) ? (aStart + aBytes) : UINT64_MAX;
-        const UINT64 bEnd = (bStart <= UINT64_MAX - bBytes) ? (bStart + bBytes) : UINT64_MAX;
-        return aStart < bEnd && bStart < aEnd;
-    }
-
     static bool SamePlacementDesc(const D3D12_RESOURCE_DESC& a, const D3D12_RESOURCE_DESC& b) noexcept
     {
         return a.Dimension == b.Dimension &&
