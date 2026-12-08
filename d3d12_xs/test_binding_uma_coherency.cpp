@@ -12,11 +12,15 @@
 //   tests/integration/  uma_coherency_common.{h,cpp}, projected_and_alias_coherency.cpp
 
 #include "tests/integration/uma_coherency_common.h"
+#include "tests/rendering/compute_depth_twin_presync_oracle.h"
 
 int main(int argc, char** argv)
 {
     using namespace pc_compat::test_runner;
     using namespace pc_compat::uma_coherency_test;
+
+    if (argc == 2 && std::strcmp(argv[1], pc_compat::tests::kDepthPreSyncChild) == 0)
+        return pc_compat::tests::RunDepthPreSyncChild();
 
     std::vector<CaseSpec> cases;
     cases.reserve(80u);
@@ -28,6 +32,11 @@ int main(int argc, char** argv)
     RegisterDepthTwinsAndPsoIndirectCases(cases);
     RegisterRetirementAndSubmissionPlanCases(cases);
     RegisterProjectedAndAliasCoherencyCases(cases);
+
+    cases.push_back(CaseSpec{
+        pc_compat::tests::kDepthPreSyncCase, "rendering", "depth-twins,compute", kDepGpu, true, true, false,
+        "Compute pre-sync preserves mixed depth array states and seeds both slices",
+        &pc_compat::tests::RunIsolatedComputeDepthTwinPreSync});
 
     RunnerConfig cfg{};
     cfg.suiteName = "d3d12_xs_binding_uma_coherency_test";

@@ -7,6 +7,7 @@
 #include "../../translated/compute_resource_access.h"
 #include "binding_internal.h"
 #include "pre_resolved_binding.h"
+#include "../cmdlist/cmdlist_core_internal.h"
 #include "../uma/uma_buffer_refresh.h"
 #include "uav_shadow_copy.h"
 #include "../../scarlett_sync_diagnostics.h"
@@ -42,6 +43,24 @@ thread_local ScopedFallbackComputeUavShadowSync* g_currentFallbackUavShadowSync 
 thread_local std::vector<pc_compat::ScarlettDescriptorBridge::UavShadowEntry>
     g_fallbackUavShadowScratch{};
 
+bool PreSyncComputeShadow(
+    ScarlettCommandList& list, ID3D12GraphicsCommandList* desktop, const ScarlettDescriptorBridge& bridge,
+    const ScarlettDescriptorBridge::UavShadowEntry& entry, bool buffer, bool& clobbered) noexcept
+{
+    auto* const source = entry.sourceNativeResource.Get();
+    CommandListTextureStates::StateView states{};
+    if (buffer) {
+        states.uniform = list.computeRecording.UmaPoolStateBeforeCopy(source);
+    } else {
+        // A direct dispatch may follow a draw that kept only its bound depth/RT
+        // subresources active. The buffer pool does not track these transitions.
+        cmdlist_core_detail::FlushPendingBarriersIfAny(&list);
+        states = list.textureStates.LookupStates(source);
+    }
+    return scarlett_compute::RecordComputeShadowCopy(
+        bridge, desktop, entry, states.uniform, true,
+        list.transferResources, &clobbered, states.subresources);
+}
 
 void RetainExternalObjectForComputeTrampoline(void* ctx, IUnknown* obj) noexcept
 {
@@ -94,7 +113,6 @@ void ScopedFallbackComputeUavShadowSync::CollectAndPreSync(
     if (found == 0u) {
         return;
     }
-    ID3D12GraphicsCommandList* const desktop = list->desktop.Get();
     for (const auto& entry : g_fallbackUavShadowScratch) {
         ID3D12Resource* const shadowRes = entry.shadowResource.Get();
         ID3D12Resource* const srcRes = entry.sourceNativeResource.Get();
@@ -122,9 +140,7 @@ void ScopedFallbackComputeUavShadowSync::CollectAndPreSync(
             break;
         }
         bool clobbered = false;
-        if (!pc_compat::scarlett_compute::RecordComputeShadowCopy(
-                *bridge, desktop, entry, list->computeRecording.UmaPoolStateBeforeCopy(srcRes),
-                true, list->transferResources, &clobbered)) {
+        if (!PreSyncComputeShadow(*list, list->desktop.Get(), *bridge, entry, isBufShadow, clobbered)) {
             synced.pop_back();
             if (entry.isDepthStencil) list->recordingStatus = DXGI_ERROR_UNSUPPORTED;
         }
@@ -907,9 +923,8 @@ try
             }
         }
         bool clobbered = false;
-        if (pc_compat::scarlett_compute::RecordComputeShadowCopy(
-                *descriptors, desktop, entry, self->computeRecording.UmaPoolStateBeforeCopy(srcRes),
-                true, self->transferResources, &clobbered)) {
+        if (PreSyncComputeShadow(*self, desktop, *descriptors, entry,
+                shadowDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER, clobbered)) {
             if (!entry.readOnly) {
                 self->NotifyIndirectClampBarrierOrWrite(shadowRes);
             }

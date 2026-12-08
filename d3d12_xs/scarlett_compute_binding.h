@@ -56,7 +56,8 @@ bool RecordComputeShadowCopy(
     D3D12_RESOURCE_STATES sourceState,
     bool preDispatch,
     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& keepAlive,
-    bool* clobberedGraphics = nullptr) noexcept;
+    bool* clobberedGraphics = nullptr,
+    std::span<const D3D12_RESOURCE_STATES> sourceSubresourceStates = {}) noexcept;
 
 bool DispatchThreadDimensionsEnabled() noexcept;
 
