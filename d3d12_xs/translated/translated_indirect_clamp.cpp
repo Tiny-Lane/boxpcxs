@@ -381,7 +381,6 @@ ScarlettIndirectClampPass::ListScratch::ListScratch(ListScratch&& other) noexcep
       recordingGeneration_(other.recordingGeneration_),
       retainedGeneration_(other.retainedGeneration_),
       argumentState_(other.argumentState_),
-      pendingMergedExec_(other.pendingMergedExec_),
       hasGlobalUavSync_(other.hasGlobalUavSync_),
       dirtyUavSyncOverflow_(other.dirtyUavSyncOverflow_),
       syncedBarrierEpoch_(other.syncedBarrierEpoch_),
@@ -406,7 +405,6 @@ ScarlettIndirectClampPass::ListScratch::ListScratch(ListScratch&& other) noexcep
     other.recordingGeneration_ = 0ull;
     other.retainedGeneration_ = 0ull;
     other.argumentState_ = D3D12_RESOURCE_STATE_COMMON;
-    other.pendingMergedExec_ = {};
     other.hasGlobalUavSync_ = false;
     other.dirtyUavSyncOverflow_ = false;
     other.syncedBarrierEpoch_ = 0ull;
@@ -446,7 +444,6 @@ ScarlettIndirectClampPass::ListScratch::operator=(ListScratch&& other) noexcept
     recordingGeneration_ = other.recordingGeneration_;
     retainedGeneration_ = other.retainedGeneration_;
     argumentState_ = other.argumentState_;
-    pendingMergedExec_ = other.pendingMergedExec_;
     hasGlobalUavSync_ = other.hasGlobalUavSync_;
     dirtyUavSyncOverflow_ = other.dirtyUavSyncOverflow_;
     syncedBarrierEpoch_ = other.syncedBarrierEpoch_;
@@ -472,7 +469,6 @@ ScarlettIndirectClampPass::ListScratch::operator=(ListScratch&& other) noexcept
     other.recordingGeneration_ = 0ull;
     other.retainedGeneration_ = 0ull;
     other.argumentState_ = D3D12_RESOURCE_STATE_COMMON;
-    other.pendingMergedExec_ = {};
     other.hasGlobalUavSync_ = false;
     other.dirtyUavSyncOverflow_ = false;
     other.syncedBarrierEpoch_ = 0ull;
@@ -564,7 +560,6 @@ void ScarlettIndirectClampPass::ListScratch::ResetRecordingCursors(
     cursorBytes_ = 0u;
     batchJobTableCursorBytes_ = 0u;
     retainedBatchJobTable_ = nullptr;
-    pendingMergedExec_ = {};
     if (recordingGeneration != 0ull && pendingGlobalUavGen_ == recordingGeneration) {
         hasGlobalUavSync_ = true;
         syncedBarrierEpoch_ = pendingGlobalUavEpoch_;
@@ -981,55 +976,6 @@ void ScarlettIndirectClampPass::ListScratch::ClearWalkingWindow() noexcept
         liveBatch_->window = {};
         liveBatch_->lastSingle = {};
     }
-}
-
-bool ScarlettIndirectClampPass::ListScratch::TryAccumulateMergedExec(
-    ID3D12CommandSignature* cmdSig,
-    ID3D12Resource* argsBuffer,
-    UINT64 dstOffset,
-    UINT strideBytes,
-    UINT64 stateEpoch,
-    PendingMergedExec& outFlushed,
-    bool& outDidFlush) noexcept
-{
-    outFlushed = {};
-    outDidFlush = false;
-    if (!cmdSig || !argsBuffer || strideBytes == 0u) return false;
-
-    if (pendingMergedExec_.count > 0u) {
-        const UINT64 expectedNextOffset =
-            pendingMergedExec_.firstDstOffset +
-            static_cast<UINT64>(pendingMergedExec_.count) * pendingMergedExec_.strideBytes;
-        const bool canMerge =
-            pendingMergedExec_.cmdSig == cmdSig &&
-            pendingMergedExec_.argsBuffer == argsBuffer &&
-            pendingMergedExec_.strideBytes == strideBytes &&
-            pendingMergedExec_.stateEpoch == stateEpoch &&
-            pendingMergedExec_.count < kMaxMergedExecRecords &&
-            dstOffset == expectedNextOffset;
-        if (canMerge) {
-            ++pendingMergedExec_.count;
-            return true;
-        }
-        outFlushed = pendingMergedExec_;
-        outDidFlush = true;
-    }
-    pendingMergedExec_ = PendingMergedExec{
-        cmdSig, argsBuffer, dstOffset, strideBytes, 1u, stateEpoch
-    };
-    return true;
-}
-
-bool ScarlettIndirectClampPass::ListScratch::TakePendingMergedExec(
-    PendingMergedExec& outFlushed) noexcept
-{
-    if (pendingMergedExec_.count == 0u) {
-        outFlushed = {};
-        return false;
-    }
-    outFlushed = pendingMergedExec_;
-    pendingMergedExec_ = {};
-    return true;
 }
 
 // ---------------------------------------------------------------------------

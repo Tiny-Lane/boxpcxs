@@ -303,31 +303,20 @@ static pc_compat::test_runner::CaseResult CheckGpuXor(bool sdkOracle = false) {
     }
     // First case exercises the single-request path; the others exercise batch PSO
     // and per-slice root-constant changes across different GF(2) equations.
-    auto& first=cases[0];
-    const HRESULT single=detiler->RecordTextureDetileUpload(*list.Get(),*first.texture.Get(),first.desc,
-        first.tiled.data(),D3D12_RESOURCE_STATE_COPY_SOURCE,retained,0,UINT_MAX,false,&first.layout,0);
+    HRESULT singleResult = E_FAIL;
+    const HRESULT single = detiler->RecordTextureDetileUploadBatch(
+        *list.Get(), requests.data(), 1u, retained, &singleResult);
     if (FAILED(single)) std::fprintf(stderr,"GPU single HRESULT=%08lX\n",DWORD(single));
-    CHECK(SUCCEEDED(single));
-    // Exercise the prepacked upload path as well as live single/batch copies.
-    const size_t bakeStart = requests.size() / 2u;
-    std::vector<Rdna2DetileCs::BakedUploadInput> baked;
-    std::vector<HRESULT> bakeResults(requests.size() - bakeStart);
-    CHECK(SUCCEEDED(detiler->BakeUploadInputBatch(D3D12_COMMAND_LIST_TYPE_DIRECT,
-        requests.data() + bakeStart, requests.size() - bakeStart, baked, bakeResults.data())));
-    CHECK(baked.size() == bakeResults.size());
-    for (size_t i = 0; i < baked.size(); ++i) {
-        CHECK(SUCCEEDED(bakeResults[i]) && baked[i].IsValid());
-        requests[bakeStart + i].bakedInput = &baked[i];
-        requests[bakeStart + i].cpuSrc = nullptr;
-    }
-    // A baked snapshot with a misaligned SRV must not record a dispatch.
-    auto malformed = baked.front();
-    ++malformed.subresourceOffsets[0];
-    auto invalidReq = requests[bakeStart];
-    invalidReq.bakedInput = &malformed;
+    CHECK(SUCCEEDED(single) && SUCCEEDED(singleResult));
+    // Reject a missing live source before recording GPU work.
+    auto invalidReq = requests[1];
+    invalidReq.cpuSrc = nullptr;
+    Rdna2DetileCs::DetileRejectReason invalidReason{};
+    invalidReq.outRejectReason = &invalidReason;
     HRESULT invalidResult = S_OK;
-    CHECK(detiler->RecordTextureDetileUploadBatch(*list.Get(), &invalidReq, 1,
-        retained, &invalidResult) == E_INVALIDARG && invalidResult == E_INVALIDARG);
+    CHECK(detiler->RecordTextureDetileUploadBatch(*list.Get(), &invalidReq, 1u,
+        retained, &invalidResult) == E_POINTER && invalidResult == E_POINTER &&
+        invalidReason == Rdna2DetileCs::DetileRejectReason::UnreadableOrError);
     std::vector<HRESULT> results(requests.size()-1);
     CHECK(SUCCEEDED(detiler->RecordTextureDetileUploadBatch(*list.Get(),requests.data()+1,requests.size()-1,retained,results.data())));
     for (size_t i=0;i<results.size();++i) {
@@ -414,6 +403,7 @@ static pc_compat::test_runner::CaseResult CheckGpuXor(bool sdkOracle = false) {
     ComPtr<ID3D12Fence> gate;
     CHECK(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(gate.GetAddressOf()))));
     CHECK(SUCCEEDED(async->GetCommandQueue()->Wait(gate.Get(), 1)));
+    const auto& first = cases.front();
     Rdna2AsyncTextureUploader::TextureUploadJob job{};
     job.destTexture = first.texture.Get();
     job.scarlettDesc = &first.desc;

@@ -41,7 +41,6 @@ public:
     static constexpr UINT kMaxBatchInputBuffers = 20u;
     static constexpr UINT kMaxBatchTotalRecords = 65536u;
     static constexpr UINT kMaxWalkingWindowRecords = 64u;
-    static constexpr UINT kMaxMergedExecRecords = 64u;
     static constexpr UINT kLiveBatchHeaderBytes = 16u;
     static constexpr UINT kLiveBatchJobDescBytes = 64u;
     static constexpr UINT kLiveBatchTableBytes =
@@ -124,17 +123,6 @@ public:
         EpochChanged,
         InputLayoutChanged,
         InvalidOrFull,
-    };
-
-    // Contiguous 1-record ExecuteIndirect merge helper (used when caller guarantees
-    // no intervening pipeline/root/barrier/write state changes between adjacent calls).
-    struct PendingMergedExec {
-        ID3D12CommandSignature* cmdSig = nullptr;
-        ID3D12Resource* argsBuffer = nullptr;
-        UINT64 firstDstOffset = 0ull;
-        UINT strideBytes = 0u;
-        UINT count = 0u;
-        UINT64 stateEpoch = 0ull;
     };
 
     class ListScratch final {
@@ -270,18 +258,6 @@ public:
             UINT64 dstBase,
             UINT recordCount) noexcept;
         void ClearWalkingWindow() noexcept;
-
-        // Consecutive 1-record ExecuteIndirect merge accumulator (flushes on mismatch/cap/barrier).
-        bool TryAccumulateMergedExec(
-            ID3D12CommandSignature* cmdSig,
-            ID3D12Resource* argsBuffer,
-            UINT64 dstOffset,
-            UINT strideBytes,
-            UINT64 stateEpoch,
-            PendingMergedExec& outFlushed,
-            bool& outDidFlush) noexcept;
-        bool TakePendingMergedExec(PendingMergedExec& outFlushed) noexcept;
-        bool HasPendingMergedExec() const noexcept { return pendingMergedExec_.count > 0u; }
 
         struct RecentInputEntry {
             ID3D12Resource* resource = nullptr;
@@ -561,7 +537,6 @@ public:
         UINT64 recordingGeneration_ = 0ull;
         UINT64 retainedGeneration_ = 0ull;
         D3D12_RESOURCE_STATES argumentState_ = D3D12_RESOURCE_STATE_COMMON;
-        PendingMergedExec pendingMergedExec_{};
         bool hasGlobalUavSync_ = false;
         bool dirtyUavSyncOverflow_ = false;
         UINT64 syncedBarrierEpoch_ = 0ull;

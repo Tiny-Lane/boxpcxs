@@ -56,30 +56,6 @@ public:
         UINT64 psoSetCalls = 0;
         UINT64 psoCacheHits = 0;
         UINT64 psoCompilations = 0;
-        UINT64 bakedInputsUsed = 0;
-        UINT64 bakedInputBytes = 0;
-    };
-
-    struct BakedUploadInput {
-        Microsoft::WRL::ComPtr<ID3D12Resource> uploadResource;
-        D3D12_GPU_VIRTUAL_ADDRESS gpuBase = 0ull;
-        UINT64 totalPackedBytes = 0ull;
-        UINT64 totalRawSrcBytes = 0ull;
-        UINT firstSubresource = 0u;
-        UINT subresourceCount = 0u;
-        std::vector<UINT64> subresourceOffsets;
-        std::vector<UINT64> subresourceRawBytes;
-        std::shared_ptr<void> chunkKeepAlive;
-
-        bool IsValid() const noexcept
-        {
-            return uploadResource != nullptr &&
-                   gpuBase != 0ull &&
-                   totalPackedBytes > 0ull &&
-                   subresourceCount > 0u &&
-                   subresourceOffsets.size() == subresourceCount &&
-                   subresourceRawBytes.size() == subresourceCount;
-        }
     };
 
     struct DetileUploadRequest {
@@ -94,7 +70,6 @@ public:
         UINT64 minBytesThreshold = kDefaultMinGpuDetileBytes;
         const D3D12_RESOURCE_DESC* precomputedNativeDesc = nullptr;
         DetileRejectReason* outRejectReason = nullptr;
-        const BakedUploadInput* bakedInput = nullptr;
     };
 
     static bool IsEnvEnabled() noexcept;
@@ -110,33 +85,11 @@ public:
     HRESULT Initialize(ID3D12Device* device) noexcept;
     bool IsReady() const noexcept;
 
-    HRESULT RecordTextureDetileUpload(
-        ID3D12GraphicsCommandList& list,
-        ID3D12Resource& destTexture,
-        const D3D12_RESOURCE_DESC& scarlettDesc,
-        const void* cpuSrc,
-        D3D12_RESOURCE_STATES currentState,
-        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& retainedResources,
-        UINT firstSubresource = 0u,
-        UINT subresourceCount = UINT_MAX,
-        bool skipRangeValidation = false,
-        const ScarlettTextureLayout* precomputedLayout = nullptr,
-        UINT64 minBytesThreshold = kDefaultMinGpuDetileBytes,
-        const D3D12_RESOURCE_DESC* precomputedNativeDesc = nullptr,
-        DetileRejectReason* outRejectReason = nullptr) noexcept;
-
     HRESULT RecordTextureDetileUploadBatch(
         ID3D12GraphicsCommandList& list,
         const DetileUploadRequest* requests,
         size_t requestCount,
         std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& retainedResources,
-        HRESULT* outResults = nullptr) noexcept;
-
-    HRESULT BakeUploadInputBatch(
-        D3D12_COMMAND_LIST_TYPE targetListType,
-        const DetileUploadRequest* requests,
-        size_t requestCount,
-        std::vector<BakedUploadInput>& outBaked,
         HRESULT* outResults = nullptr) noexcept;
 
     UINT64 TrimIdleChunks(bool dropActiveIfIdle = false, UINT64* outFreedUavBytes = nullptr) noexcept;
@@ -178,8 +131,6 @@ private:
     std::atomic<UINT64> psoSetCalls_{0u};
     std::atomic<UINT64> psoCacheHits_{0u};
     std::atomic<UINT64> psoCompilations_{0u};
-    std::atomic<UINT64> bakedInputsUsed_{0u};
-    std::atomic<UINT64> bakedInputBytes_{0u};
 };
 
 class Rdna2DetilePsoWarmup final {
@@ -236,7 +187,6 @@ public:
         UINT64 minBytesThreshold = Rdna2DetileCs::kDefaultMinGpuDetileBytes;
         const D3D12_RESOURCE_DESC* precomputedNativeDesc = nullptr;
         uint64_t userTag = 0ull;
-        const Rdna2DetileCs::BakedUploadInput* bakedInput = nullptr;
     };
 
     struct BatchCompletion {

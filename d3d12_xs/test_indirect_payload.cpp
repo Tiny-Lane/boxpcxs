@@ -1595,7 +1595,7 @@ int TestIndirectPreservePrefixParityGpu(IndirectPayloadGpuFixture& fx)
     return 0;
 }
 
-int TestIndirectWriteLogAndMergeInvariantsGpu(IndirectPayloadGpuFixture& fx)
+int TestIndirectWriteLogAndWalkingWindowGpu(IndirectPayloadGpuFixture& fx)
 {
     ID3D12Device* const device = fx.Device();
     auto& pass = *fx.pass;
@@ -1673,36 +1673,6 @@ int TestIndirectWriteLogAndMergeInvariantsGpu(IndirectPayloadGpuFixture& fx)
     CHECK(!uScratch.TryLookupWalkingWindow(
         700u, 77u, thread, ringBuf.Get(), 1040u, rJob.options, oobDst));
     CHECK(!uScratch.HasOpenLiveBatch());
-
-    // Consecutive 1-record ExecuteIndirect merge state: contiguous merge up to 64,
-    // auto-flush on cap, non-contiguous gap, or stateEpoch change.
-    auto* fakeSig = reinterpret_cast<ID3D12CommandSignature*>(static_cast<uintptr_t>(0x1000u));
-    auto* fakeSig2 = reinterpret_cast<ID3D12CommandSignature*>(static_cast<uintptr_t>(0x2000u));
-    ScarlettIndirectClampPass::PendingMergedExec flushed{};
-    bool didFlush = false;
-    for (UINT k = 0u; k < ScarlettIndirectClampPass::kMaxMergedExecRecords; ++k) {
-        CHECK(uScratch.TryAccumulateMergedExec(
-            fakeSig, uScratch.Arguments(), UINT64{k} * 16u, 16u, 1u, flushed, didFlush));
-        CHECK(!didFlush);
-    }
-    // 65th contiguous draw flushes the 64-record run and starts a new 1-record run.
-    CHECK(uScratch.TryAccumulateMergedExec(
-        fakeSig, uScratch.Arguments(),
-        UINT64{ScarlettIndirectClampPass::kMaxMergedExecRecords} * 16u, 16u, 1u, flushed, didFlush));
-    CHECK(didFlush && flushed.count == ScarlettIndirectClampPass::kMaxMergedExecRecords &&
-          flushed.firstDstOffset == 0ull && flushed.cmdSig == fakeSig);
-    // State epoch change flushes immediately.
-    CHECK(uScratch.TryAccumulateMergedExec(
-        fakeSig, uScratch.Arguments(),
-        UINT64{ScarlettIndirectClampPass::kMaxMergedExecRecords + 1u} * 16u, 16u, 2u, flushed, didFlush));
-    CHECK(didFlush && flushed.count == 1u && flushed.stateEpoch == 1u);
-    // Signature change flushes immediately.
-    CHECK(uScratch.TryAccumulateMergedExec(
-        fakeSig2, uScratch.Arguments(), 2048u, 16u, 2u, flushed, didFlush));
-    CHECK(didFlush && flushed.count == 1u && flushed.cmdSig == fakeSig);
-    CHECK(uScratch.TakePendingMergedExec(flushed) && flushed.count == 1u &&
-          flushed.cmdSig == fakeSig2 && flushed.firstDstOffset == 2048u);
-    CHECK(!uScratch.HasPendingMergedExec());
 
     pass.FinalizeListToCommon(uList.Get(), uScratch);
     CHECK(SUCCEEDED(uList->Close()));
@@ -1902,9 +1872,9 @@ int main(int argc, char** argv)
         {"indirect_preserve_prefix_parity", "gpu", nullptr, kDepGpu, true, false, false,
          "kFlagPreservePrefix CONSTANT+DISPATCH/DispatchX single vs live-batch parity",
          &WrapGpuCase<TestIndirectPreservePrefixParityGpu>},
-        {"indirect_write_log_and_merge_invariants", "gpu", nullptr, kDepGpu, true, false, false,
-         "byte-range WriteLog, duplicate-job dedup, walking Window(<=64) and merged ExecuteIndirect invariants",
-         &WrapGpuCase<TestIndirectWriteLogAndMergeInvariantsGpu>},
+        {"indirect_write_log_and_walking_window", "gpu", nullptr, kDepGpu, true, false, false,
+         "byte-range WriteLog, duplicate-job dedup and walking Window(<=64) invariants",
+         &WrapGpuCase<TestIndirectWriteLogAndWalkingWindowGpu>},
         {"direct_bindless_shadow_gpu", "gpu", nullptr, kDepGpu, true, false, false,
          "batched unaligned +16B/+80B read-only buffer shadow copies with UAV barrier and GPU readback",
          &WrapGpuCase<TestDirectBindlessShadowGpuCopy>},
