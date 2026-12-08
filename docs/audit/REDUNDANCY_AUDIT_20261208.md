@@ -1,10 +1,36 @@
 # BoxPCXS 冗余与待解决问题审计
 
-- 最近复核：2026-12-08 19:54（项目机器 UTC+08:00），HEAD `4a7da72` + 当前未提交 Wave 1/2/3 清理（Wave 3 已于 19:53 全部源码冻结：`N01–N12`、`T03`、`T16`、`E09`、`H04`）。
+- 最近复核：2026-12-08 22:54（项目机器 UTC+08:00），HEAD `1b8f3e4`，生产改动 `3137064`，文档 `dba4007`；工作区另有其他代理正在处理的 Step 2c 后续差异。本轮复核仅修改文档。19:54 的 Wave 3 源码冻结是历史检查点。
 - 本清单追踪剩余未解决事项、Wave 3 源码收口（待 `V01`/`V02` 构建与门禁验收）及统一验收；已确认消除的早期条目及正常兼容边界保留在 Git 历史中，不重新编号未结项。
 - 验收口径：Wave 1/2 已有 33 项原问题完成静态收口；Wave 3 已对 19:31 复核列出的全部 16 项源码改造/核查项（`N01–N12`、`T03`、`T16`、`E09`、`H04`）完成静态收口并标记为 `CLOSED-SOURCE`（旧符号与废弃测试文件全局搜索零残留，`d3d12_xs` 代码 `IsTestProcess` 零残留，`git diff --check` 通过）。此处关闭的仅为静态源码问题；所有行为与门禁有效性必须通过 R35 Stage 2 之后的 `V01`/`V02`/`V03` 重新构建、全量 CPU/GPU/SDK 测试与实机验收，未当作回归通过。
-- 当前部署 DLL 仍为 18:46 构建（6,904,320 字节），尚未包含 Wave 1/2/3 源码改动；主代理仍在执行 R35 Stage 2（`.pcshp` 与 PSO 预热 -> 300s 实机），未干预构建。R34 仍是本报告引用的最近完整实机证据。
+- 当前部署 `d3d12_xs.dll` 已更新到 22:33（6,797,824 字节），多项测试 exe 更新到 22:33–22:34；生产清理与测试改造已分别进入 `3137064` / `1b8f3e4`。已有 R36 Step 1/2/2b/2c 实机与 22:47 手动运行证据，但不能据构建时间断定全部工作区差异均已部署。最新两次出现 `DXGI_ERROR_DEVICE_HUNG`，完整验收未通过。具体复核见下一节；新的 D3D12 正确性/性能方案见 [D3D12_RUNTIME_REWORK_20261208.md](D3D12_RUNTIME_REWORK_20261208.md)。
 - 源码范围：D3D12、XMem/UMA、Descriptor、Backing、HWRT、PSO、XGameRuntime、测试及相关 Runner/ViceBox。普通命名死代码已进行三仓库直接引用与导出/回调核查；完整 C++ 编译链接可达性与全量 GPU 回归待 `V01`/`V02` 验证。定位以符号为准。
+
+## 0. 22:54 复核结论：尚未全部完成
+
+以下覆盖本文件现存 54 个编号（包括 10 个重复职责矩阵项）。按现有状态与本次源码、产物和日志复核分类，不将同一任务在多个小节重复计数。
+
+| 范围 | 数量 | 当前结论 / 证据 |
+|---|---:|---|
+| `N01–N12`、`T03`、`T16`、`E09`、`H04` | 16 | 源码收口已提交；抽查旧测试分叉、孤立探针、pinned 字段及死 helper 无现役引用，合并 case 仍存在。保留 `CLOSED-SOURCE`，全量当前构建及门禁 receipt 待归档。N04 标明的 ViceBox CLWB hook 仍需独立确认是否有消费者。 |
+| `R01–R05`、`R07`、`M01–M05` | 11 | 已接入生产代码；R36 实机只提供部分验证，不能升级为 CLOSED。R05/M01 仍有 Step 2c 后续一致性调整与设备挂起回归；R01/R03/R04 热路径重复调用仍高。 |
+| `R06`、`H02`、`S01`、`S03–S09` | 10 | OPEN；源文件/旧说明仍在。R06 的现有 generation fast reuse 未产生运行命中；其后续方案对应新计划 P01/P02。 |
+| `H01` | 1 | MIGRATE；运行时迁移 helper 和 Runner 平铺/active 回退仍有调用者，先迁移再移除。 |
+| `R08`、`R09`、`M06` | 3 | INVESTIGATE；需要所有权/消费者证明和实测，不能直接删。 |
+| `D01–D09`、`D11` | 10 | 跨文件职责合并仍待完成；不把已有统一 case registry 等同于 fixture/测试 TU 去重。 |
+| `V01–V03` | 3 | V01 部分构建已有证据；V02 完整可复核门禁结果待归档；V03 已有实机与计数对比但未满足稳定性、固定场景和阶段性能采样要求。 |
+
+**具体尚存证据：**
+
+- H01：`translated_graphics_bridge.cpp:1520/1539/1566` 的 `PromoteLegacyGraphicsWarmFile`、`WritePackMigrationMarker`、`WritePackActivePointerOnce` 仍有调用；`boxpcxs-runner/pipeline/precompile_shaders/precompile_shaders.cpp:989` 仍使用平铺目录；同目录 `warm_processes.py` 与 `test_warm_processes.py:172–189` 仍保留兼容回退。不要直接删除有消费者的兼容入口。
+- H02：`translated_shader_cache.cpp:734–736` 仅接受 PCSH V2–V4 record，而 `vicebox/tools/shader_cache_transcoder/README.md:154` 仍写 runtime 支持 v1 record；这是文档待同步，不要求修改 Shader 转译器。
+- R06：Step 2b `totalAllocCount=1399864`、`tableSyncs=1298140`、`mutGenReuse=0`；UMA refresh=24709968。R09：`plRb(c=1214 ok=0 noP=1214)`，旧空查询尚有热路径工作量。
+- S01/S03/S04/S07/S08/S09：`test_binding_uma_coherency.cpp` 仍约 19594 行，`TestPhase30R14UmaCoherencyFixes`、`TestBugBComputePsoFailClosedAndIndirectGpuOracle`、`TestBugDDepthTwinsAndCrossQueueGpuOracles` 仍为大函数；`RunR23UmaMemOracle`、`RunR28P0VisualClosureOracle`、`CheckPageDirectoryCorePipeline`、`CheckNeutralGrayGpuParity`、`TestAllocatorFencesAndDescriptorsSuite` 均仍存在。S05/S06/D01–D09/D11 继续按下文迁移具体 fixture 与独立断言，不能只改 case 名称。
+- E09：`test_fault_backlog.cpp` 已从 git 和 build target 移除，三项 case 已在 `test_uma_write_watch_cpu.cpp:1539–1549`。本地 build_ninja 还残留 12-02 的旧 `d3d12_xs_fault_backlog_test.exe`，属无 target 的历史产物；待主代理清理构建目录时移除，避免误删当前运行/验收产物。
+- V01/V02：`1b8f3e4` 提交标题记载 gate 221/221，但提交消息不含完整逐项 receipt；本轮读取了现有 build manifest（14 test specs）、case 源码、DLL/import/export/test exe 时间戳。部分 exe 仍为 20:27–20:57 构建，且当前源码持续修改。未主动重跑全量构建或门禁（由主代理协调）；要求保存对应源码/产物指纹的 `CASE_RESULT/SUMMARY` 和 SDK ABI 结果，不能据提交标题判定当前全部通过。
+- V03：Step 2b 260 秒无崩溃、record/close fail=0、aliasCopies=79（35.08 MiB），但平均 1.1 FPS，GPU 平面第 181/193 帧近黑；Step 2c 139.75 秒后设备挂起，22:47 手动运行亦 `DXGI_ERROR_DEVICE_HUNG`，两次 DRED breadcrumb/page fault unavailable。证据见 `vicebox/runner/build/verify_xss720p_fsr_r36_step2{,b,c}/` 与 `play_sessions/launcher_20261208_224405_telemetry.txt.dred.txt`。当前不得宣布全部验收完成。
+
+后文保留 19:54 时的源码收口与既有 ID，凡“待 R35 Stage 2 后”均指尚需当前版本的完整验证，R36 已有部分实测不等于 V01–V03 全部完成。新性能/正确性工作详见 [D3D12 改造方案](D3D12_RUNTIME_REWORK_20261208.md)，关联旧 ID 而不复制冗余待办。
 
 ## 1. 状态与优先级
 
@@ -139,7 +165,7 @@ d3d12_xs/tests/
 | 2 | 历史兼容与死代码 | `H04`、`T03`、`T16`、`N04`、`N05`、`N12`：**`CLOSED-SOURCE`**（待 `V01`/`V02` 验收）；剩余 `OPEN/MIGRATE`：`H01`、`H02`（ViceBox README 文档同步） |
 | 3 | 合并测试与公共 runner | `N02`、`N11`、`E09`：**`CLOSED-SOURCE`**（待 `V01`/`V02` 验收）；剩余 `OPEN`：`S01`、`S03–S09`、`D01–D09`、`D11` |
 | 4 | 新资源架构与回收 | `N08`、`N09`、`N10`：**`CLOSED-SOURCE`**（待 `V01`/`V02` 验收）；`R06–R09`、`M01–M06`：按 `INTEGRATED`/`OPEN`/`INVESTIGATE` 待 `V03` 实机对比 |
-| 5 | 统一验收 | `V01–V03`：**待执行**（R35 Stage 2 后由 `@build-verify` 统一构建、全量门禁与实机验收） |
+| 5 | 统一验收 | `V01–V03`：**部分执行，未闭环**（22:33 已有新版构建；当前完整门禁 receipt 待归档；Step 2c/手动运行 Device Hung 与缺少固定场景性能采样是实机阻塞，见 §0） |
 
 | ID | 优先级/状态 | 统一验收要求 |
 |---|---|---|
@@ -168,4 +194,4 @@ d3d12_xs/tests/
 | N11 | P2 / CLOSED-SOURCE | 已将 `test_writable_alias_gpu.cpp` 的 6 项 `ShouldPinUmaTextureFromEviction` 策略断言合并至 `test_texture_layout.cpp` 唯一纯 CPU 参数化用例 `pinning_policy_table`（15 行，含 `TEXTURE1D`），并删除前者重复策略断言（保留所有 live/dead/fence GPU oracle）。待 `V02` 验证。 |
 | N12 | P1 / CLOSED-SOURCE | 三仓库零调用复核后删除 15 个确认死 helper（`-267`+ 行，全局 0 残留）：`TagObjectBytes`（`scarlett_physical_budget.h`，保留 3 个在用 `TagKind`）、`QpcNowSigned`/`QpcTicksToMs`（`phase_profile_clock.h`）、`AppendTelemetryLine`（`telemetry_file.h`）、`IsPhaseProfileEnvEnabled`/`ResolvePsoCacheDirEnv`（`pc_compat_config.h`）、`BeginProducerPreRoll`/`TryRecordDraw{Before,After}DepthStencil` 及独占死字段（`scarlett_present_capture.h`）、`GetMappedTexture{MapBegin,UnmapCommit}Hook`/`UpdateResourceOrProxyAliasBackingTopology`/`IsResourceOrProxyAliasedPool`（`scarlett_resource_proxy.h`）、`GetGlobalAsyncCopyQueueSubmittedCount`（`uma_upload_recorder.h`）、`ComputeDefaultKeptCapBytes`（`srv_backing_texture_store.h`）。按删除边界完整保留 `ffx_xbox_control.h` 热切换 ABI、现役 Map/Unmap hook 及 alias topology。待 `V01` 构建链接验证。 |
 
-本文件是现行唯一冗余审计清单，不恢复旧审计 ZIP 或历史计划；后续核对源码、回归与运行证据后直接更新对应 ID 状态，避免新增重复报告。
+本文件是现行唯一冗余审计清单，不恢复旧审计 ZIP 或历史计划；后续核对源码、回归与运行证据后直接更新对应 ID 状态，避免新增重复报告。新的 D3D12 实施方案另见 [D3D12_RUNTIME_REWORK_20261208.md](D3D12_RUNTIME_REWORK_20261208.md)，不另建冗余清理清单。
