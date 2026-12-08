@@ -675,7 +675,6 @@ private:
 inline constexpr UINT64 kPlacedHeapOomCooldownMs = 2000ull;
 inline constexpr UINT64 kL1CommittedOomCooldownMs = 1500ull;
 inline constexpr UINT64 kUmaOomPanicTrimCooldownMs = 1000ull;
-inline constexpr UINT64 kUmaColdTrimCooldownMs = 250ull;
 inline constexpr UINT64 kOomCooldownResetFreedBytes = 16ull * 1024ull * 1024ull;
 
 inline bool IsDeviceRemovedHr(HRESULT hr) noexcept
@@ -742,8 +741,6 @@ public:
     void NoteL1CommittedOom(ID3D12Device* device) noexcept;
     void ClearOomCooldownsOnFreedBytes(ID3D12Device* device, UINT64 freedBytes) noexcept;
     bool TryAcquirePanicTrimSlot(ID3D12Device* device) noexcept;
-    bool TryAcquireColdTrimSlot(ID3D12Device* device) noexcept;
-    static bool TryAcquireTrimSlot(std::atomic<UINT64>& lastTrimMs, UINT64 cooldownMs) noexcept;
     static bool IsEligibleForPlacedHeap(
         ID3D12Device* device,
         const D3D12_RESOURCE_DESC& nativeDesc,
@@ -787,7 +784,6 @@ private:
         std::atomic<UINT64> heapCreateOomCooldownUntilMs{0ull};
         std::atomic<UINT64> l1CommittedOomCooldownUntilMs{0ull};
         std::atomic<UINT64> lastPanicTrimMs{0ull};
-        std::atomic<UINT64> lastColdTrimMs{0ull};
         std::atomic<bool> small4kRejected{false};
         std::array<std::atomic<UINT64>, 4> rejectedPlacedFormats{};
 

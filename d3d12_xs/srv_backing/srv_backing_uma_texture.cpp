@@ -1457,25 +1457,6 @@ srv_backing::TextureContentStoreStats ScarlettSrvBackingResolver::SnapshotTextur
         this, pool.LivePool4kHeapBytes(), pool.LivePool64kHeapBytes());
 }
 
-void ScarlettSrvBackingResolver::NotifyUmaTextureVaUnmapped(UINT64 titleAddr, UINT64 spanBytes) noexcept
-{
-    if (titleAddr == 0ull) return;
-    constexpr size_t kMaxPendingHints = 4096u;
-    const UINT64 end = (spanBytes > 0ull && titleAddr <= UINT64_MAX - spanBytes)
-        ? (titleAddr + spanBytes) : titleAddr;
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (umaTextures_.empty()) return;
-    if (pendingDeadVaHints_.size() >= kMaxPendingHints) {
-        pendingDeadVaFullSweep_ = true;
-        return;
-    }
-    try {
-        pendingDeadVaHints_.push_back(PendingDeadVaHint{titleAddr, end});
-    } catch (...) {
-        pendingDeadVaFullSweep_ = true;
-    }
-}
-
 UINT64 ScarlettSrvBackingResolver::TrimKeptTexturesToBudget(
     UINT64 keptCapBytes,
     UINT64 curFrame,
@@ -1535,31 +1516,12 @@ UINT64 ScarlettSrvBackingResolver::TrimKeptTexturesToBudget(
                 }
             };
 
-            // 1A: Priority drain of explicit unmap/free invalidation hints (XMem unmap queue).
-            const bool forceFullSweep = (keptCapBytes == 0ull) || pendingDeadVaFullSweep_;
-            pendingDeadVaFullSweep_ = false;
-            std::deque<PendingDeadVaHint> drainedHints;
-            drainedHints.swap(pendingDeadVaHints_);
-            for (const auto& hint : drainedHints) {
-                if (umaTextures_.empty()) break;
-                UmaTextureKey low{};
-                low.address = hint.base;
-                for (auto it = umaTextures_.lower_bound(low); it != umaTextures_.end(); ++it) {
-                    if (hint.end > hint.base) {
-                        if (it->first.address >= hint.end) break;
-                    } else {
-                        if (it->first.address != hint.base) break;
-                    }
-                    (void)tryPushCand(it, /*ignoreRecency=*/true);
-                }
-            }
-
-            // 1B: Fair incremental cursor across ALL live bindings (N08) so cold live
-            // entries never starve dead bindings behind position 4096.
+            // The fair cursor scans every binding over successive passes; an explicit
+            // zero budget also examines recently touched bindings for dead VAs.
+            const bool forceFullSweep = (keptCapBytes == 0ull);
             const size_t totalNodes = umaTextureLru_.size();
             const size_t maxScan = forceFullSweep ? totalNodes : (std::min)(totalNodes, size_t{4096u});
-            const size_t maxCands = forceFullSweep ? (std::max)(size_t{2048u}, cands.size())
-                                                   : (std::max)(size_t{512u}, cands.size());
+            const size_t maxCands = forceFullSweep ? 2048u : 512u;
             if (totalNodes > 0u) {
                 if (!deadVaSweepCursorValid_ || deadVaSweepCursor_ == umaTextureLru_.end()) {
                     deadVaSweepCursor_ = umaTextureLru_.begin();
@@ -1971,8 +1933,6 @@ void ScarlettSrvBackingResolver::Clear() noexcept
         oldUmaTextures.swap(umaTextures_);
         umaTextureLru_.clear();
         deadVaSweepCursorValid_ = false;
-        pendingDeadVaHints_.clear();
-        pendingDeadVaFullSweep_ = false;
         umaTexturesByNative_.clear();
         srv_backing::UmaStreamingRecheckRegistry::Instance().EraseByOwner(this);
         srv_backing::PlacedUmaTextureRecheckRegistry::Instance().EraseByOwner(this);

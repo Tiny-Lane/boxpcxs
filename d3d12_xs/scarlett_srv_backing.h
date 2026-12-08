@@ -272,9 +272,6 @@ public:
     UINT64 TrimUmaBuffersTo(UINT64 targetBytes) noexcept;
     UINT64 DrainRetiredResources() noexcept;
     void NotifyUmaTextureCpuWrite(UINT64 titleAddr, UINT64 spanBytes) noexcept;
-    // Enqueues an unmapped/freed guest VA range (e.g. from XMem unmap/free notifications)
-    // for priority dead-VA retirement on the next TrimKeptTexturesToBudget pass.
-    void NotifyUmaTextureVaUnmapped(UINT64 titleAddr, UINT64 spanBytes = 0ull) noexcept;
 
     static std::shared_ptr<ScarlettSrvBackingResolver> Create(
         ID3D12Device* device,
@@ -447,11 +444,6 @@ private:
         std::list<UmaTextureKey>::iterator lruIt;
         // Non-downgradable while live; still participates in dead-VA retirement when unmapped.
         bool nonDowngradable = false;
-    };
-
-    struct PendingDeadVaHint {
-        UINT64 base = 0ull;
-        UINT64 end = 0ull;
     };
 
     struct RetiredResource {
@@ -633,8 +625,6 @@ private:
     std::list<UmaTextureKey> umaTextureLru_;
     std::list<UmaTextureKey>::iterator deadVaSweepCursor_{};
     bool deadVaSweepCursorValid_ = false;
-    std::deque<PendingDeadVaHint> pendingDeadVaHints_;
-    bool pendingDeadVaFullSweep_ = false;
     UINT64 nextTextureBindingToken_ = 1ull;
     std::map<UmaTextureKey, UmaTextureCacheNode> umaTextures_;
     std::unordered_map<ID3D12Resource*, UmaTextureMeta> umaTexturesByNative_;

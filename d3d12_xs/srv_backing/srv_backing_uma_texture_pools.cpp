@@ -600,20 +600,11 @@ void PlacedUmaTextureHeapPool::ClearOomCooldownsOnFreedBytes(ID3D12Device* devic
 bool PlacedUmaTextureHeapPool::TryAcquirePanicTrimSlot(ID3D12Device* device) noexcept
 {
     const auto entry = GetOrCreateDeviceEntry(device);
-    return entry && TryAcquireTrimSlot(entry->lastPanicTrimMs, kUmaOomPanicTrimCooldownMs);
-}
-
-bool PlacedUmaTextureHeapPool::TryAcquireColdTrimSlot(ID3D12Device* device) noexcept
-{
-    const auto entry = GetOrCreateDeviceEntry(device);
-    return entry && TryAcquireTrimSlot(entry->lastColdTrimMs, kUmaColdTrimCooldownMs);
-}
-
-bool PlacedUmaTextureHeapPool::TryAcquireTrimSlot(std::atomic<UINT64>& lastTrimMs, UINT64 cooldownMs) noexcept
-{
+    if (!entry) return false;
+    auto& lastTrimMs = entry->lastPanicTrimMs;
     const UINT64 nowMs = (std::max)(1ull, ::GetTickCount64());
     UINT64 prevMs = lastTrimMs.load(std::memory_order_relaxed);
-    while (nowMs >= prevMs && (prevMs == 0ull || nowMs - prevMs >= cooldownMs)) {
+    while (nowMs >= prevMs && (prevMs == 0ull || nowMs - prevMs >= kUmaOomPanicTrimCooldownMs)) {
         if (lastTrimMs.compare_exchange_weak(prevMs, nowMs, std::memory_order_relaxed, std::memory_order_relaxed)) return true;
     }
     return false;
