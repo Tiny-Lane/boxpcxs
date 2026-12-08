@@ -7958,24 +7958,23 @@ HRESULT BuildComputeUavAliasPlan(
     for (size_t i = 0; i < writers.size(); ++i) {
         const auto& current = writers[i];
         auto* const source = current.resource;
-        const auto previousWriters = writers.first(i);
-        const auto shadowConflict = std::find_if(previousWriters.begin(), previousWriters.end(),
-                [&](const ComputeBufferAliasWriter& other) {
-                    return source && other.resource == source && other.shadow != current.shadow &&
-                        current.begin < current.end && OverlapsComputeAliasWriter(other, current.begin, current.end);
-                });
-        if (shadowConflict != previousWriters.end()) {
-            // Separate UAV shadow copy-backs can conflict even when they land on
-            // the same native resource and the registry reports no alias peers.
-            failure = {"shadow-overlap", current, *shadowConflict};
-            return DXGI_ERROR_UNSUPPORTED;
+        if (!source) continue;
+        // Detect a repeated source and the first conflicting shadow in one pass.
+        // A repeated source must still check every earlier writer for conflict.
+        bool sourceSeen = false;
+        const bool hasRange = current.begin < current.end;
+        for (const auto& other : writers.first(i)) {
+            if (other.resource != source) continue;
+            sourceSeen = true;
+            if (hasRange && other.shadow != current.shadow &&
+                OverlapsComputeAliasWriter(other, current.begin, current.end)) {
+                // Shadow copy-backs can conflict on the same native resource
+                // even when the registry reports no alias peers.
+                failure = {"shadow-overlap", current, other};
+                return DXGI_ERROR_UNSUPPORTED;
+            }
         }
-        const auto matchesSource = [source](const ComputeBufferAliasWriter& writer) noexcept {
-            return writer.resource == source;
-        };
-        if (!source || std::any_of(previousWriters.begin(), previousWriters.end(), matchesSource)) {
-            continue;
-        }
+        if (sourceSeen) continue;
         const auto window = snapshot ? snapshot->writerBindings[i].window
                                      : GetAliasWriteWindow(writers.subspan(i), source);
         if (window.Empty()) continue;
@@ -8256,7 +8255,7 @@ HRESULT BuildComputeUavAliasPlan(
                 continue;
             }
             for (const auto& writer : writers.subspan(i)) {
-                if (!matchesSource(writer)) continue;
+                if (writer.resource != source) continue;
                 const UINT64 begin = (std::max)(writer.begin, target.srcOff);
                 const UINT64 end = (std::min)(writer.end, target.srcOff + overlapBytes);
                 if (begin >= end) continue;
