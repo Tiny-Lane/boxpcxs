@@ -776,7 +776,6 @@ bool VerifyReadbackSubSpanStillMappedWritable(
     UINT64 subSpanBytes,
     std::span<const ReadbackPageSnapshot> expectedCpuPages,
     UINT64 capturedMappingGen,
-    bool capturedAllPrivateMem = false,
     bool requireWritable = true,
     bool profEnabled = false,
     UINT64* outIdTicks = nullptr,
@@ -788,7 +787,6 @@ bool VerifyReadbackSubSpanStillMappedWritable(
     }
     const UINT64 curMapGen = api.mappingGen ? static_cast<UINT64>(api.mappingGen()) : 0ull;
     const bool xmemGenUnchanged = (capturedMappingGen != 0ull && curMapGen == capturedMappingGen);
-    (void)capturedAllPrivateMem;
 
     const auto checkCpuWritable = [&](UINT64 expectedVa, UINT64 chunk, UINT64 physicalPfn) noexcept -> bool {
         if (!requireWritable) {
@@ -2250,7 +2248,7 @@ HRESULT PlacedBufferReadback::Publish(
                 }
                 if (!VerifyReadbackSubSpanStillMappedWritable(
                         api, extraApi, destRawStart, runStart, runEnd - runStart,
-                        *resolvedCpuPages_, capturedMappingGen_, capturedAllPrivateMem_,
+                        *resolvedCpuPages_, capturedMappingGen_,
                         /*requireWritable=*/false,
                         profEnabled, &localIdTicks, &localVqTicks)) {
                     preVerifiedOk = false;
@@ -2279,7 +2277,7 @@ HRESULT PlacedBufferReadback::Publish(
         } else {
             preVerifiedOk = VerifyReadbackSubSpanStillMappedWritable(
                 api, extraApi, destRawStart, verifyStart, verifySpan,
-                *resolvedCpuPages_, capturedMappingGen_, capturedAllPrivateMem_,
+                *resolvedCpuPages_, capturedMappingGen_,
                 /*requireWritable=*/true,
                 profEnabled, &localIdTicks, &localVqTicks);
         }
