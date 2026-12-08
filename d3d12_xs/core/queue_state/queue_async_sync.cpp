@@ -1782,7 +1782,6 @@ bool OrderedAsyncSubmitLane::TryEnqueuePresent(
     }
     GetHeldQueueWakeState().SignalWake();
     workerCv_.notify_one();
-    enqueuedPresent_.fetch_add(1ull, std::memory_order_relaxed);
     return true;
 }
 
@@ -2173,9 +2172,6 @@ void OrderedAsyncSubmitLane::WorkerLoop() noexcept
                             op.seq = merged.seq;
                             coalescedShells.push_back(std::move(merged));
                             ++coalescedCount;
-                        }
-                        if (coalescedCount > 1ull) {
-                            coalescedExecOps_.fetch_add(coalescedCount - 1ull, std::memory_order_relaxed);
                         }
                     }
 

@@ -341,7 +341,6 @@ public:
 
     void RegisterIdleTrimHook(const void* tag, IdleTrimHook hook) noexcept;
     void UnregisterIdleTrimHook(const void* tag) noexcept;
-    [[nodiscard]] bool HasIdleTrimHook(const void* tag) const noexcept;
 
     void SaveUsageHistory() noexcept;
     // Releases idle read-only shards, exclusively-owned dedup entries, and

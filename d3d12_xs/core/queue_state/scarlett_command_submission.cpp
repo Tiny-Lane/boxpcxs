@@ -1497,31 +1497,6 @@ void ScarlettCommandSubmission::SnapshotActiveQueueFences(
     }
 }
 
-void ScarlettCommandSubmission::CollectActiveTitleQueueFences(
-    ID3D12Device* filterDevice,
-    std::vector<std::pair<Microsoft::WRL::ComPtr<ID3D12Fence>, UINT64>>& outFences) noexcept
-{
-    std::vector<ActiveQueueFenceSnapshot> snaps;
-    SnapshotActiveQueueFences(filterDevice, snaps);
-    for (auto& snap : snaps) {
-        if (!snap.fence || snap.lastSubmittedFence == 0ull) {
-            continue;
-        }
-        if (snap.queueType != D3D12_COMMAND_LIST_TYPE_DIRECT &&
-            snap.queueType != D3D12_COMMAND_LIST_TYPE_COMPUTE) {
-            continue;
-        }
-        if (!snap.isDeviceRemoved && snap.completedFence >= snap.lastSubmittedFence) {
-            continue;
-        }
-        try {
-            outFences.emplace_back(std::move(snap.fence), snap.lastSubmittedFence);
-        } catch (...) {
-            break;
-        }
-    }
-}
-
 std::atomic<UINT64>& ScarlettCommandSubmission::GlobalPendingDeferredWrites() noexcept
 {
     static std::atomic<UINT64> s_total{0ull};

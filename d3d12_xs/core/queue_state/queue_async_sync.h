@@ -293,8 +293,6 @@ private:
     bool workerFailed_ = false;
     uint32_t pendingPresents_ = 0u;
     std::atomic<uint64_t> pendingOrInFlight_{0ull};
-    std::atomic<uint64_t> coalescedExecOps_{0ull};
-    std::atomic<uint64_t> enqueuedPresent_{0ull};
     std::atomic<uint64_t> enqueuedExec_{0ull};
     std::atomic<uint64_t> enqueuedSignal_{0ull};
     std::atomic<uint64_t> enqueuedWait_{0ull};

@@ -372,13 +372,8 @@ public:
         ID3D12Device* filterDevice,
         std::vector<ActiveQueueFenceSnapshot>& out) noexcept;
 
-    // Collects active Direct/Compute title queue fence points (fence, lastSubmittedFence)
-    // for cross-subsystem synchronization (such as C04 sparse backing recycling).
-    static void CollectActiveTitleQueueFences(
-        ID3D12Device* filterDevice,
-        std::vector<std::pair<Microsoft::WRL::ComPtr<ID3D12Fence>, UINT64>>& outFences) noexcept;
-
-    // Template adapter matching ConsumerQueueFencePoint { ComPtr<ID3D12Fence> fence; UINT64 value; }.
+    // Collect active Direct/Compute title queue fences for cross-subsystem
+    // synchronization (e.g. sparse backing recycling). PointT carries fence and value.
     template <typename PointT>
     static void CollectActiveTitleQueueFencePoints(
         ID3D12Device* filterDevice,

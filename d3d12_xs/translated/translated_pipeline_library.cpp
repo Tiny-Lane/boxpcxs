@@ -1909,20 +1909,6 @@ void TranslatedPipelineLibrary::UnregisterIdleTrimHook(const void* tag) noexcept
     }
 }
 
-bool TranslatedPipelineLibrary::HasIdleTrimHook(const void* tag) const noexcept
-{
-    if (!tag) {
-        return false;
-    }
-    const std::lock_guard lock(impl_->idleTrimHooksMutex);
-    for (const auto& entry : impl_->idleTrimHooks) {
-        if (entry.first == tag) {
-            return true;
-        }
-    }
-    return false;
-}
-
 void TranslatedPipelineLibrary::SaveUsageHistory() noexcept
 {
     (void)impl_->warmCompute.Save();

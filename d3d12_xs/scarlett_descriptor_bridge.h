@@ -2309,7 +2309,6 @@ public:
             std::atomic<uint64_t> directVisiblePendingRawEpoch_{1ull};
             std::atomic<uint64_t> bindlessDirectBufferEpoch_{1ull};
             std::atomic<uint64_t> materializedGen_{1ull};
-            std::atomic<uint64_t> backgroundTexQueueGen_{1ull};
         };
         std::shared_ptr<VisibleWorkEpochs> visibleWorkEpochs_;
         mutable std::unique_ptr<std::atomic<uint64_t>[]> deferredTexPendingBits_;

@@ -179,16 +179,6 @@ struct RunOptions {
     std::string xmemPath;
     std::vector<std::string> selectedCases;
     std::vector<std::string> selectedGroups;
-    std::vector<std::string> activeLegacyFlags;
-    std::vector<std::string> positionalArgs;
-
-    [[nodiscard]] bool HasLegacyFlag(std::string_view flag) const noexcept
-    {
-        for (const auto& f : activeLegacyFlags) {
-            if (f == flag) return true;
-        }
-        return false;
-    }
 };
 
 struct CaseContext {
@@ -310,8 +300,6 @@ inline int RunSuiteArgs(
     const std::vector<std::string>& args)
 {
     RunOptions opts{};
-    bool positionalXmemUsed = false;
-
     for (size_t i = 0u; i < args.size(); ++i) {
         const std::string& arg = args[i];
         if (arg == "--list") {
@@ -383,7 +371,6 @@ inline int RunSuiteArgs(
             for (const auto& lf : cfg.legacyFlags) {
                 if (lf.flag && arg == lf.flag) {
                     matchedLegacy = true;
-                    opts.activeLegacyFlags.push_back(arg);
                     if (lf.impliesRequireGpu) opts.requireGpu = true;
                     if (lf.impliesRequireXmem) opts.requireXmem = true;
                     if (lf.impliesRequireSdk) opts.requireSdk = true;
@@ -401,10 +388,8 @@ inline int RunSuiteArgs(
             if (matchedLegacy) continue;
 
             if (cfg.acceptPositionalXmem && !arg.empty() && arg[0] != '-' &&
-                !positionalXmemUsed && opts.xmemPath.empty()) {
+                opts.xmemPath.empty()) {
                 opts.xmemPath = arg;
-                opts.positionalArgs.push_back(arg);
-                positionalXmemUsed = true;
                 continue;
             }
 

@@ -1783,7 +1783,6 @@ public:
 
         {
             std::lock_guard<std::mutex> lock(budgetMutex_);
-            budgetFrame_ = curFrame;
             budgetBuildsThisFrame_ = 0u;
             budgetBytesThisFrame_ = 0ull;
             budgetRefitsThisFrame_ = 0u;
@@ -3442,7 +3441,6 @@ private:
     std::shared_ptr<const BlasDependencies> cachedRemapDependencies_;
 
     std::mutex budgetMutex_;
-    uint64_t budgetFrame_ = 0ull;
     uint32_t budgetBuildsThisFrame_ = 0u;
     uint64_t budgetBytesThisFrame_ = 0ull;
     uint32_t budgetRefitsThisFrame_ = 0u;

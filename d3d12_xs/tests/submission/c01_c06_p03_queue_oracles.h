@@ -147,7 +147,7 @@ inline HRESULT CreateEmptyClosedList(
 
 // ---------------------------------------------------------------------------
 // 1. C01: Always-on submit + fence metadata ring across Direct, Compute, Copy
-//    + TDR registry query + CollectActiveTitleQueueFences snapshot
+//    + TDR registry query + CollectActiveTitleQueueFencePoints snapshot
 // ---------------------------------------------------------------------------
 inline pc_compat::test_runner::CaseResult RunC01AlwaysOnSubmitAndFenceRingOracle(
     ID3D12Device* existingDevice = nullptr) noexcept

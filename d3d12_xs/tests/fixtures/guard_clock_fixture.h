@@ -69,11 +69,6 @@ public:
         nowMs_.store(valueMs, std::memory_order_release);
     }
 
-    ULONGLONG Advance(ULONGLONG deltaMs) noexcept
-    {
-        return nowMs_.fetch_add(deltaMs, std::memory_order_acq_rel) + deltaMs;
-    }
-
 private:
     std::atomic<ULONGLONG> nowMs_;
 };
@@ -98,7 +93,6 @@ public:
 
     [[nodiscard]] ULONGLONG Now() const noexcept { return Clock().Now(); }
     void Set(ULONGLONG valueMs) noexcept { Clock().Set(valueMs); }
-    ULONGLONG Advance(ULONGLONG deltaMs) noexcept { return Clock().Advance(deltaMs); }
 
 private:
     static DeterministicTestClock& Clock() noexcept
@@ -153,9 +147,6 @@ public:
         return ok != FALSE;
     }
 
-    [[nodiscard]] DWORD PreviousProtect() const noexcept { return oldProtect_; }
-    [[nodiscard]] bool Active() const noexcept { return active_; }
-
 private:
     void* address_ = nullptr;
     size_t sizeBytes_ = 0u;
@@ -203,13 +194,6 @@ private:
     bool hadPrevious_ = false;
     bool active_ = false;
 };
-
-inline LARGE_INTEGER QueryQpcFrequency() noexcept
-{
-    LARGE_INTEGER freq{};
-    ::QueryPerformanceFrequency(&freq);
-    return freq;
-}
 
 inline double TicksToMs(LARGE_INTEGER start, LARGE_INTEGER end, LARGE_INTEGER freq) noexcept
 {

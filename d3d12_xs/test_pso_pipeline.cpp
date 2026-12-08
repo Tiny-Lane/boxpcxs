@@ -13,6 +13,7 @@
 #include "scarlett_pipeline_binding.h"
 #include "scarlett_translated_shader_cache.h"
 #include "test_common_runner.h"
+#include "tests/fixtures/guard_clock_fixture.h"
 #include "translated/graphics_warm_record.h"
 #include "translated/translated_pipeline_library.h"
 #include "translated/translated_pso_internal.h"
@@ -2984,31 +2985,11 @@ bool CheckComputeUrgentDemandTimeoutAndBudgetBypass(
         return false;
     }
 
-    struct ScopedEnvVar {
-        const wchar_t* name;
-        bool hadPrior = false;
-        std::wstring prior;
-        ScopedEnvVar(const wchar_t* n, const wchar_t* val) : name(n)
-        {
-            wchar_t buf[64]{};
-            const DWORD len = GetEnvironmentVariableW(n, buf, static_cast<DWORD>(std::size(buf)));
-            if (len > 0u && len < std::size(buf)) {
-                hadPrior = true;
-                prior.assign(buf, len);
-            }
-            SetEnvironmentVariableW(n, val);
-        }
-        ~ScopedEnvVar()
-        {
-            SetEnvironmentVariableW(name, hadPrior ? prior.c_str() : nullptr);
-        }
-    };
-
     // 1. Exhausted/zero per-frame compute PSO budget must NOT starve urgent demand
     //    (syncOnMiss=true waits directly on readyCv up to the wall-clock deadline).
     {
         const pc_compat::translated_detail::ScopedTranslatedDynamicEnvConfig dynamicComputeEnv(true);
-        ScopedEnvVar zeroComputeBudget(L"PC_COMPAT_D3D12_COMPUTE_PSO_BUDGET_MS", L"0");
+        pc_compat::test_fixtures::ScopedEnvVar zeroComputeBudget(L"PC_COMPAT_D3D12_COMPUTE_PSO_BUDGET_MS", L"0");
         NotifyPresentFrameEnd();
 
         auto compiler = std::make_shared<AsyncPsoCompiler>(lib, 1u);

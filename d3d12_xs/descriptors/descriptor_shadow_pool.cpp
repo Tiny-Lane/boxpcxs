@@ -967,9 +967,6 @@ void ScarlettDescriptorBridge::Heap::SetDeferredTexPending(UINT index) const noe
     if ((prev & bit) == 0ull) {
         deferredTexPendingCount_.fetch_add(1ull, std::memory_order_release);
         if (shaderVisibleDeferredTexCounter_) shaderVisibleDeferredTexCounter_->fetch_add(1ull, std::memory_order_release);
-        if (visibleWorkEpochs_) {
-            visibleWorkEpochs_->backgroundTexQueueGen_.fetch_add(1ull, std::memory_order_release);
-        }
     }
 }
 
@@ -1069,9 +1066,6 @@ void ScarlettDescriptorBridge::Heap::SetDeferredTexNoAccess(UINT index) const no
         deferredTexNoAccessCount_.fetch_add(1ull, std::memory_order_release);
         if (shaderVisibleDeferredTexNoAccessCounter_) {
             shaderVisibleDeferredTexNoAccessCounter_->fetch_add(1ull, std::memory_order_release);
-        }
-        if (visibleWorkEpochs_) {
-            visibleWorkEpochs_->backgroundTexQueueGen_.fetch_add(1ull, std::memory_order_release);
         }
     }
 }
