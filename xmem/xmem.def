@@ -22,6 +22,7 @@ EXPORTS
     XMemCompatQueryUmaRange
     XMemCompatGetMappingGeneration
     XMemCompatTryGetStableMappingGeneration
+    XMemCompatGetLogicalPoolPeerGeneration
     XMemCompatOpenStaticGraphicsView
     XMemCompatQueryMappedIdentity
     XMemCompatQueryMappedIdentityRange

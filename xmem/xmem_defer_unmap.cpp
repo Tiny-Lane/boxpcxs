@@ -367,6 +367,12 @@ void DeferredUnmapQueue::CompleteInFlightBatch(
     }
     ReleaseSRWLockExclusive(&lock_);
 
+    for (size_t i = 0u; i < count; ++i) {
+        if (items[i].ownerRegionBase != 0u) {
+            NotePlaceholderPoolMappingMutated(items[i].ownerRegionBase, -1);
+        }
+    }
+
     if (!fromWorker) {
         stolenCount_.fetch_add(removedCount, std::memory_order_relaxed);
     }

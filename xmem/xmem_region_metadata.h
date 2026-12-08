@@ -36,6 +36,7 @@ typedef enum XMemCompatMappingCategory {
 #define XMEM_COMPAT_REGION_FLAG_GPU_OPTIMAL     0x0008u
 #define XMEM_COMPAT_REGION_FLAG_PENDING_UNMAP   0x0010u
 #define XMEM_COMPAT_REGION_FLAG_COMMITTED       0x0020u
+#define XMEM_COMPAT_REGION_FLAG_HAS_LOGICAL_POOL_PEER 0x0040u
 
 typedef struct _XMEM_COMPAT_REGION_METADATA {
     UINT32 structSize;
@@ -68,6 +69,15 @@ BOOL WINAPI XMemCompatQueryRegionMetadata(
  * Returns FALSE without waiting if a batch is active or the sample crosses a
  * batch transition. On failure, stores zero when outGeneration is non-null. */
 BOOL WINAPI XMemCompatTryGetStableMappingGeneration(UINT64* outGeneration);
+
+/* Lock-free generation covering logical placeholder-pool aliases for `address`.
+ * Increments when placeholder-pool topology changes, when a non-fast pool
+ * mutates, or when any same-size PEER placeholder pool of `address`'s pool
+ * maps, unmaps, or completes a deferred unmap. Mappings/unmaps strictly inside
+ * `address`'s own pool do NOT bump this generation (they bump that range's
+ * XMemCompatSectionRangeEpoch). Returns 0 when an active batch or concurrent
+ * topology transition prevents a stable sample; callers must treat 0 as uncached. */
+UINT64 WINAPI XMemCompatGetLogicalPoolPeerGeneration(UINT64 address);
 
 /* One live physical alias interval. sourceOffset is relative to startTitleVa.
  * Each byte in the interval has the same physical identity at both addresses. */
@@ -215,6 +225,8 @@ BOOL WINAPI XMemCompatQueryMemoryAccounting(XMEM_COMPAT_MEMORY_ACCOUNTING* outAc
 typedef BOOL(WINAPI* PfnXMemCompatQueryRegionMetadata)(
     UINT64 address,
     XMEM_COMPAT_REGION_METADATA* outMetadata);
+typedef UINT64(WINAPI* PfnXMemCompatGetLogicalPoolPeerGeneration)(
+    UINT64 address);
 
 #ifdef __cplusplus
 static_assert(sizeof(XMEM_COMPAT_REGION_METADATA) == 48u,

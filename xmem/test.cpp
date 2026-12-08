@@ -2328,6 +2328,159 @@ bool TestPhase13aExternalMappingBoundsLockFree(HMODULE xmem, const XMemExports& 
     return true;
 }
 
+bool TestPhase21LogicalPoolPeerGenAndContiguousIdentity(HMODULE xmem, const XMemExports& api) {
+    struct PageIdentityEntry {
+        UINT64 cpuVa;
+        UINT64 physicalPfn;
+    };
+    using QueryIdentityRangeFn = BOOL(WINAPI*)(
+        UINT64 startTitleVa, SIZE_T totalBytes,
+        PageIdentityEntry* outPages, UINT32 maxPages,
+        UINT32* outPageCount, UINT64* outMappingGen);
+    using QueryMetaFn = PfnXMemCompatQueryRegionMetadata;
+    using PeerGenFn = PfnXMemCompatGetLogicalPoolPeerGeneration;
+
+    QueryIdentityRangeFn queryIdRange = nullptr;
+    QueryMetaFn queryMeta = nullptr;
+    PeerGenFn peerGen = nullptr;
+    CHECK(ResolveSymbol(xmem, "XMemCompatQueryMappedIdentityRange", queryIdRange) &&
+          ResolveSymbol(xmem, "XMemCompatQueryRegionMetadata", queryMeta) &&
+          ResolveSymbol(xmem, "XMemCompatGetLogicalPoolPeerGeneration", peerGen),
+          "Phase 21 missing XMemCompatGetLogicalPoolPeerGeneration / metadata / identity exports");
+
+    constexpr ULONG_PTR kPoolPages = 5u;
+    constexpr ULONG_PTR kOtherPages = 7u;
+    ULONG_PTR pfnsA[kPoolPages]{};
+    ULONG_PTR pfnsB[2]{};
+    ULONG_PTR pfnsC[2]{};
+    ULONG_PTR gotA = kPoolPages, gotB = 2u, gotC = 2u;
+    CHECK(api.XMemAllocatePhysicalPages(kXboxMem64kPages | PAGE_READWRITE, &gotA, pfnsA) && gotA == kPoolPages &&
+          api.XMemAllocatePhysicalPages(kXboxMem64kPages | PAGE_READWRITE, &gotB, pfnsB) && gotB == 2u &&
+          api.XMemAllocatePhysicalPages(kXboxMem64kPages | PAGE_READWRITE, &gotC, pfnsC) && gotC == 2u,
+          "Phase 21 physical page allocations failed");
+
+    auto* poolA = static_cast<uint8_t*>(api.XMemVirtualAlloc(
+        nullptr, kPoolPages * kPage64KiB, MEM_RESERVE | kXboxMem64kPages, 0x21ull, PAGE_READWRITE));
+    auto* poolB = static_cast<uint8_t*>(api.XMemVirtualAlloc(
+        nullptr, kPoolPages * kPage64KiB, MEM_RESERVE | kXboxMem64kPages, 0x03ull, PAGE_READWRITE));
+    auto* poolC = static_cast<uint8_t*>(api.XMemVirtualAlloc(
+        nullptr, kOtherPages * kPage64KiB, MEM_RESERVE | kXboxMem64kPages, 0x21ull, PAGE_READWRITE));
+    CHECK(poolA && poolB && poolC, "Phase 21 placeholder pool reservations failed");
+
+    const UINT64 vaA = reinterpret_cast<UINT64>(poolA);
+    const UINT64 vaB = reinterpret_cast<UINT64>(poolB);
+    const UINT64 vaC = reinterpret_cast<UINT64>(poolC);
+
+    // 1. Metadata flag XMEM_COMPAT_REGION_FLAG_HAS_LOGICAL_POOL_PEER distinguishes same-size peer pools.
+    XMEM_COMPAT_REGION_METADATA metaA{sizeof(metaA)}, metaB{sizeof(metaB)}, metaC{sizeof(metaC)};
+    CHECK(queryMeta(vaA, &metaA) == TRUE && (metaA.flags & XMEM_COMPAT_REGION_FLAG_HAS_LOGICAL_POOL_PEER) != 0u &&
+          queryMeta(vaB, &metaB) == TRUE && (metaB.flags & XMEM_COMPAT_REGION_FLAG_HAS_LOGICAL_POOL_PEER) != 0u &&
+          queryMeta(vaC, &metaC) == TRUE && (metaC.flags & XMEM_COMPAT_REGION_FLAG_HAS_LOGICAL_POOL_PEER) == 0u,
+          "Phase 21 HAS_LOGICAL_POOL_PEER metadata flag mismatch");
+
+    // 2. Peer generation ignores unrelated-size pools and own-pool maps, but bumps on peer map/unmap.
+    CHECK(api.XMemMapPhysicalPages(poolA, kPoolPages, pfnsA) == poolA, "Phase 21 poolA map failed");
+    const UINT64 genA0 = peerGen(vaA);
+    const UINT64 genB0 = peerGen(vaB);
+    CHECK(genA0 != 0ull && genB0 != 0ull, "Phase 21 peerGen returned zero while stable");
+
+    // Different-size pool C mapping/unmapping must NOT bump poolA's peer generation.
+    CHECK(api.XMemMapPhysicalPages(poolC, 2u, pfnsC) == poolC, "Phase 21 poolC map failed");
+    CHECK(peerGen(vaA) == genA0, "Phase 21 unrelated-size poolC map bumped poolA peerGen");
+    CHECK(api.XMemMapPhysicalPages(poolC, 2u, nullptr) == poolC, "Phase 21 poolC unmap failed");
+    CHECK(peerGen(vaA) == genA0, "Phase 21 unrelated-size poolC unmap bumped poolA peerGen");
+
+    // Same-size peer poolB mapping MUST bump poolA's peerGen without bumping poolB's own peerGen.
+    CHECK(api.XMemMapPhysicalPages(poolB, 2u, pfnsB) == poolB, "Phase 21 poolB map failed");
+    const UINT64 genA1 = peerGen(vaA);
+    CHECK(genA1 != 0ull && genA1 != genA0, "Phase 21 peer poolB map did not bump poolA peerGen");
+    CHECK(peerGen(vaB) == genB0, "Phase 21 own poolB map unexpectedly bumped poolB peerGen");
+
+    // Unmapping peer poolB MUST bump poolA's peerGen again.
+    CHECK(api.XMemMapPhysicalPages(poolB, 2u, nullptr) == poolB, "Phase 21 poolB unmap failed");
+    const UINT64 genA2 = peerGen(vaA);
+    CHECK(genA2 != 0ull && genA2 != genA1, "Phase 21 peer poolB unmap did not bump poolA peerGen");
+
+    // 2b. R24 soundness: cross-size alias, intra-pool double-alias, and external non-placeholder
+    //     views MUST bump poolA's peerGen, while unaliased own-pool maps MUST NOT false-bump it.
+    CHECK(api.XMemMapPhysicalPages(poolC, 1u, &pfnsA[0]) == poolC, "Phase 21 cross-size alias map failed");
+    const UINT64 genA3 = peerGen(vaA);
+    CHECK(genA3 != 0ull && genA3 != genA2, "Phase 21 cross-size poolC alias of pfnsA[0] did not bump poolA peerGen");
+    CHECK(api.XMemMapPhysicalPages(poolC, 1u, nullptr) == poolC, "Phase 21 cross-size alias unmap failed");
+    const UINT64 genA4 = peerGen(vaA);
+    CHECK(genA4 != 0ull && genA4 != genA3, "Phase 21 cross-size poolC alias unmap did not bump poolA peerGen");
+
+    // Unmap poolA[4] (distinct PFN) and map unaliased pfnsB[0] at poolA[4]: zero false bump.
+    CHECK(api.XMemMapPhysicalPages(poolA + 4u * kPage64KiB, 1u, nullptr) == poolA + 4u * kPage64KiB,
+          "Phase 21 poolA[4] unmap failed");
+    CHECK(peerGen(vaA) == genA4, "Phase 21 unaliased own-pool unmap unexpectedly bumped poolA peerGen");
+    CHECK(api.XMemMapPhysicalPages(poolA + 4u * kPage64KiB, 1u, &pfnsB[0]) == poolA + 4u * kPage64KiB,
+          "Phase 21 poolA[4] distinct map failed");
+    CHECK(peerGen(vaA) == genA4, "Phase 21 unaliased own-pool map unexpectedly bumped poolA peerGen");
+
+    // Intra-pool double-alias: map pfnsA[0] at poolA[4] while also mapped at poolA[0].
+    CHECK(api.XMemMapPhysicalPages(poolA + 4u * kPage64KiB, 1u, &pfnsA[0]) == poolA + 4u * kPage64KiB,
+          "Phase 21 intra-pool double-alias map failed");
+    const UINT64 genA5 = peerGen(vaA);
+    CHECK(genA5 != 0ull && genA5 != genA4, "Phase 21 intra-pool double-alias map did not bump poolA peerGen");
+    CHECK(api.XMemMapPhysicalPages(poolA + 4u * kPage64KiB, 1u, nullptr) == poolA + 4u * kPage64KiB,
+          "Phase 21 intra-pool double-alias unmap failed");
+    const UINT64 genA6 = peerGen(vaA);
+    CHECK(genA6 != 0ull && genA6 != genA5, "Phase 21 intra-pool double-alias unmap did not bump poolA peerGen");
+
+    // Restore poolA[4] -> pfnsA[4] so contiguous identity check below sees all 5 pages.
+    CHECK(api.XMemMapPhysicalPages(poolA + 4u * kPage64KiB, 1u, &pfnsA[4]) == poolA + 4u * kPage64KiB,
+          "Phase 21 poolA[4] restore failed");
+    CHECK(peerGen(vaA) == genA6, "Phase 21 unaliased own-pool restore unexpectedly bumped poolA peerGen");
+
+    // External non-placeholder view (ownerRegionBase == 0) MUST bump poolA's peerGen on map & unmap.
+    void* extPh = api.XMemVirtualAlloc(
+        nullptr, kPage64KiB, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, 1ull, PAGE_NOACCESS);
+    CHECK(extPh != nullptr, "Phase 21 external placeholder reserve failed");
+    CHECK(api.XMemMapPhysicalPages(extPh, 1u, &pfnsA[0]) == extPh, "Phase 21 external alias map failed");
+    const UINT64 genA7 = peerGen(vaA);
+    CHECK(genA7 != 0ull && genA7 != genA6, "Phase 21 external view map did not bump poolA peerGen");
+    CHECK(api.XMemMapPhysicalPages(extPh, 1u, nullptr) == extPh, "Phase 21 external alias unmap failed");
+    const UINT64 genA8 = peerGen(vaA);
+    CHECK(genA8 != 0ull && genA8 != genA7, "Phase 21 external view unmap did not bump poolA peerGen");
+    CHECK(VirtualFree(extPh, 0u, MEM_RELEASE) == TRUE, "Phase 21 external placeholder release failed");
+
+    // 3. Contiguous direct-mapping fast path in XMemCompatQueryMappedIdentityRange (aligned + sub-page).
+    PageIdentityEntry idBuf[8]{};
+    UINT32 pageCount = 0u;
+    UINT64 mapGen = 0ull;
+    CHECK(queryIdRange(vaA + 0x1234ull, 3u * kPage64KiB, idBuf, 8u, &pageCount, &mapGen) == TRUE &&
+          pageCount == 4u &&
+          idBuf[0].cpuVa == vaA + 0x1234ull && idBuf[0].physicalPfn == static_cast<UINT64>(pfnsA[0]) + 1ull &&
+          idBuf[1].cpuVa == vaA + kPage64KiB && idBuf[1].physicalPfn == static_cast<UINT64>(pfnsA[1]) &&
+          idBuf[2].cpuVa == vaA + 2u * kPage64KiB && idBuf[2].physicalPfn == static_cast<UINT64>(pfnsA[2]) &&
+          idBuf[3].cpuVa == vaA + 3u * kPage64KiB && idBuf[3].physicalPfn == static_cast<UINT64>(pfnsA[3]),
+          "Phase 21 contiguous direct XMemCompatQueryMappedIdentityRange mismatch");
+
+    // 4. Releasing peer poolB (and reconciling via working-set query) clears
+    //    HAS_LOGICAL_POOL_PEER on poolA and bumps poolA's peerGen.
+    CHECK(VirtualFree(poolB, 0u, MEM_RELEASE) == TRUE, "Phase 21 poolB release failed");
+    XMemWorkingSetStatistics ws{};
+    CHECK(api.XMemGetWorkingSetStatistics(kXMemWorkingSetTitle, &ws) == TRUE,
+          "Phase 21 working-set reconciliation failed");
+    XMEM_COMPAT_REGION_METADATA metaAAfter{sizeof(metaAAfter)};
+    CHECK(queryMeta(vaA, &metaAAfter) == TRUE &&
+          (metaAAfter.flags & XMEM_COMPAT_REGION_FLAG_HAS_LOGICAL_POOL_PEER) == 0u,
+          "Phase 21 HAS_LOGICAL_POOL_PEER did not clear after peer release");
+    CHECK(peerGen(vaA) != genA2, "Phase 21 peer release did not bump poolA peerGen");
+
+    CHECK(api.XMemMapPhysicalPages(poolA, kPoolPages, nullptr) == poolA &&
+          VirtualFree(poolA, 0u, MEM_RELEASE) == TRUE &&
+          VirtualFree(poolC, 0u, MEM_RELEASE) == TRUE &&
+          api.XMemFreePhysicalPages(kPoolPages, pfnsA) == TRUE &&
+          api.XMemFreePhysicalPages(2u, pfnsB) == TRUE &&
+          api.XMemFreePhysicalPages(2u, pfnsC) == TRUE,
+          "Phase 21 cleanup failed");
+
+    std::puts("PASS: Phase 21 XMemCompatGetLogicalPoolPeerGeneration, HAS_LOGICAL_POOL_PEER, and contiguous identity range verified");
+    return true;
+}
+
 bool TestM1XssSpecsAndDeferCap() {
     constexpr auto xss = pc_compat::GetConsoleHardwareSpecs(pc_compat::ConsoleProfile::XSS);
     static_assert(xss.totalMemoryBytes == 10ULL * 1024ULL * 1024ULL * 1024ULL);
@@ -2371,6 +2524,7 @@ int main() {
         TestPhase12aLockFreeSectionChunkEpochs(xmem, api) &&
         TestDirectPhysicalLayoutLease(xmem, api) &&
         TestPhase13aExternalMappingBoundsLockFree(xmem, api) &&
+        TestPhase21LogicalPoolPeerGenAndContiguousIdentity(xmem, api) &&
         TestM1XssSpecsAndDeferCap();
     FreeLibrary(xmem);
     if (ok) {

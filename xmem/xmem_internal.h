@@ -1032,6 +1032,9 @@ void ClearFastPoolMappedBitsLocked(
     int8_t slotHint = -1) noexcept;
 void ResetAllFastPlaceholderPoolsLocked() noexcept;
 bool HasNonFastPlaceholderPools() noexcept;
+void NotePlaceholderPoolMappingMutated(uintptr_t ownerRegionBase, int8_t slotHint = -1) noexcept;
+void NoteAliasTopologyMutated() noexcept;
+UINT64 QueryLogicalPoolPeerGenerationLockFree(UINT64 address) noexcept;
 void UpdateVirtualBoundsLocked(XMemState& state) noexcept;
 bool IsOutsideVirtualBoundsLockFree(const XMemState& state, uintptr_t addr) noexcept;
 // Lock-free: true when QueryUmaRangeSlowLocked could still change the fast-path answer

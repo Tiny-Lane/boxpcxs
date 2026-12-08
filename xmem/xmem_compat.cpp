@@ -1367,10 +1367,44 @@ BOOL WINAPI XMemCompatQueryMappedIdentityRange(
     } physLock{&state.physicalLock, false};
 
     const bool hasSlowPools = HasNonFastPlaceholderPools();
+    const bool anyDeferredOverlap = state.deferredUnmap.HasOverlappingPending(
+        static_cast<uintptr_t>(startTitleVa), static_cast<uintptr_t>(endTitleVa));
     UINT64 cur = startTitleVa;
     SIZE_T rem = totalBytes;
-    for (UINT32 i = 0u; i < pageCount; ++i) {
+    for (UINT32 i = 0u; i < pageCount; ) {
         const SIZE_T chunk = static_cast<SIZE_T>((std::min<UINT64>)(rem, 0x10000ull - (cur & 0xFFFFull)));
+        if (!anyDeferredOverlap) {
+            const auto directIt = FindMappingContainingLocked(state, static_cast<uintptr_t>(cur));
+            if (directIt != state.activeMappings.end() &&
+                IsCpuReadableProtect(directIt->second.viewProtect)) {
+                const ActiveMappingRecord& view = directIt->second;
+                const UINT64 viewEnd =
+                    static_cast<UINT64>(view.viewAddr) + static_cast<UINT64>(view.viewSize);
+                const UINT64 reqEnd = cur + static_cast<UINT64>(rem);
+                const UINT64 runEnd = (reqEnd <= viewEnd) ? reqEnd : (viewEnd & ~0xFFFFull);
+                if (runEnd >= cur + static_cast<UINT64>(chunk)) {
+                    const SIZE_T runBytes = static_cast<SIZE_T>(runEnd - cur);
+                    physLock.EnsureHeld();
+                    UINT64 runFirstPfn = 0ull;
+                    if (QueryMappedIdentityLocked(
+                            state, cur, cur, runBytes, runFirstPfn, /*physicalLockHeld=*/true,
+                            /*requireCommitted=*/true, &directIt) < 0) {
+                        return FALSE;
+                    }
+                    while (cur < runEnd && i < pageCount) {
+                        const SIZE_T pageChunk = static_cast<SIZE_T>(
+                            (std::min<UINT64>)(rem, 0x10000ull - (cur & 0xFFFFull)));
+                        outPages[i].cpuVa = cur;
+                        outPages[i].physicalPfn =
+                            view.pfn + ((cur - static_cast<UINT64>(view.viewAddr)) / kPage4KiB);
+                        cur += pageChunk;
+                        rem -= pageChunk;
+                        ++i;
+                    }
+                    continue;
+                }
+            }
+        }
         UINT64 resolved = cur;
         const DWORD umaState = QueryUmaRangeForSnapshotLocked(state, cur, chunk, hasSlowPools, resolved);
         if (umaState == MEM_RESERVE) {
@@ -1381,18 +1415,21 @@ BOOL WINAPI XMemCompatQueryMappedIdentityRange(
         } else if (!resolved) {
             return FALSE;
         }
-        if (!physLock.held &&
-            FindMappingContainingLocked(state, static_cast<uintptr_t>(resolved)) != state.activeMappings.end()) {
+        const auto resolvedIt = FindMappingContainingLocked(state, static_cast<uintptr_t>(resolved));
+        if (!physLock.held && resolvedIt != state.activeMappings.end()) {
             physLock.EnsureHeld();
         }
         UINT64 pfn = 0ull;
-        if (QueryMappedIdentityLocked(state, cur, resolved, chunk, pfn, physLock.held) < 0) {
+        if (QueryMappedIdentityLocked(
+                state, cur, resolved, chunk, pfn, physLock.held, /*requireCommitted=*/true,
+                &resolvedIt) < 0) {
             return FALSE;
         }
         outPages[i].cpuVa = resolved;
         outPages[i].physicalPfn = pfn;
         cur += chunk;
         rem -= chunk;
+        ++i;
     }
 
     *outPageCount = pageCount;
@@ -2026,6 +2063,26 @@ BOOL WINAPI XMemCompatTryGetStableMappingGeneration(UINT64* outGeneration) {
     }
     *outGeneration = 0ull;
     return TryObserveMappingGeneration(/*allowFrozen=*/false, *outGeneration) ? TRUE : FALSE;
+}
+
+UINT64 WINAPI XMemCompatGetLogicalPoolPeerGeneration(UINT64 address) {
+    const uint64_t seq0 = g_compatBatchSeq.load(std::memory_order_acquire);
+    if ((seq0 & 1ull) != 0ull) {
+        return 0ull;
+    }
+    const UINT64 peerGen = QueryLogicalPoolPeerGenerationLockFree(address);
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if (g_compatBatchSeq.load(std::memory_order_acquire) != seq0) {
+        return 0ull;
+    }
+    if (peerGen != 0ull) {
+        return peerGen;
+    }
+    UINT64 stableMapGen = 0ull;
+    if (!TryObserveMappingGeneration(/*allowFrozen=*/false, stableMapGen)) {
+        return 0ull;
+    }
+    return 0x8000000000000000ull | (stableMapGen & 0x7FFFFFFFFFFFFFFFull);
 }
 
 // Private inter-DLL ABI: output counts always describe 64 KiB backing pages.
@@ -2866,6 +2923,14 @@ BOOL WINAPI XMemCompatQueryRegionMetadata(
                 outMetadata->flags |= XMEM_COMPAT_REGION_FLAG_PENDING_UNMAP;
             }
 
+            if (ph) {
+                for (const auto& [peerBase, peer] : state.placeholderRegions) {
+                    if (peerBase != ph->baseAddr && peer.totalSize == ph->totalSize) {
+                        outMetadata->flags |= XMEM_COMPAT_REGION_FLAG_HAS_LOGICAL_POOL_PEER;
+                        break;
+                    }
+                }
+            }
             if (directMap) {
                 outMetadata->physicalFlags = directMap->originalFlags;
                 if (directMap->section && directMap->section->demandCommit) {

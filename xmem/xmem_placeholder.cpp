@@ -159,6 +159,30 @@ void EraseSectionViewLocked(
     }
 }
 
+bool HasOtherOverlappingSectionViewLocked(
+    const XMemState& state,
+    const SectionBlock* section,
+    UINT64 sectionOffset,
+    SIZE_T viewSize,
+    uintptr_t selfViewAddr) noexcept {
+    if (!section || viewSize == 0u) {
+        return false;
+    }
+    const auto idxIt = state.sectionViews.find(section);
+    if (idxIt == state.sectionViews.end() || idxIt->second.totalViews <= 1u) {
+        return false;
+    }
+    bool foundOther = false;
+    ForEachSectionViewLocked(
+        state, section, sectionOffset, static_cast<UINT64>(viewSize),
+        [selfViewAddr, &foundOther](UINT64 /*otherStart*/, SectionViewRef ref) noexcept {
+            if (ref.viewAddr != selfViewAddr) {
+                foundOther = true;
+            }
+        });
+    return foundOther;
+}
+
 } // namespace
 
 ActiveMappingRecord& RecordActiveMappingLocked(XMemState& state, ActiveMappingRecord record) {
@@ -167,6 +191,8 @@ ActiveMappingRecord& RecordActiveMappingLocked(XMemState& state, ActiveMappingRe
     auto mappingIt = state.activeMappings.find(key);
     const bool replacing = mappingIt != state.activeMappings.end();
     const bool oldWasExternal = replacing && (mappingIt->second.ownerRegionBase == 0u);
+    const uintptr_t oldOwnerRegionBase = replacing ? mappingIt->second.ownerRegionBase : 0u;
+    const int8_t oldFastPoolSlot = replacing ? mappingIt->second.fastPoolSlot : -1;
     const bool newIsExternal = (record.ownerRegionBase == 0u);
     const SectionBlock* const oldSection = replacing ? mappingIt->second.section.get() : nullptr;
     const UINT64 oldSectionOffset = replacing ? mappingIt->second.sectionOffset : 0u;
@@ -217,8 +243,26 @@ ActiveMappingRecord& RecordActiveMappingLocked(XMemState& state, ActiveMappingRe
     }
 
     ActiveMappingRecord& mapping = mappingIt->second;
+    bool aliasTopologyMutated = newIsExternal || oldWasExternal;
+    if (!aliasTopologyMutated && newSection) {
+        aliasTopologyMutated = HasOtherOverlappingSectionViewLocked(
+            state, newSection, newSectionOffset, newViewSize, key);
+    }
+    if (!aliasTopologyMutated && oldSection) {
+        aliasTopologyMutated = HasOtherOverlappingSectionViewLocked(
+            state, oldSection, oldSectionOffset, oldViewSize, key);
+    }
+    if (mapping.ownerRegionBase != 0u) {
+        NotePlaceholderPoolMappingMutated(mapping.ownerRegionBase, mapping.fastPoolSlot);
+    }
+    if (oldOwnerRegionBase != 0u && oldOwnerRegionBase != mapping.ownerRegionBase) {
+        NotePlaceholderPoolMappingMutated(oldOwnerRegionBase, oldFastPoolSlot);
+    }
     if (oldSection) {
         EraseSectionViewLocked(state, oldSection, oldSectionOffset, key, oldViewSize);
+    }
+    if (aliasTopologyMutated) {
+        NoteAliasTopologyMutated();
     }
     return mapping;
 }
@@ -226,14 +270,26 @@ ActiveMappingRecord& RecordActiveMappingLocked(XMemState& state, ActiveMappingRe
 void EraseActiveMappingLocked(
     XMemState& state, std::map<uintptr_t, ActiveMappingRecord>::iterator it) noexcept {
     const ActiveMappingRecord& mapping = it->second;
-    const bool wasExternal = (mapping.ownerRegionBase == 0u);
+    const uintptr_t ownerRegionBase = mapping.ownerRegionBase;
+    const int8_t fastPoolSlot = mapping.fastPoolSlot;
+    const bool wasExternal = (ownerRegionBase == 0u);
+    const bool aliasTopologyMutated =
+        wasExternal ||
+        HasOtherOverlappingSectionViewLocked(
+            state, mapping.section.get(), mapping.sectionOffset, mapping.viewSize, mapping.viewAddr);
     if (mapping.section) {
         EraseSectionViewLocked(
             state, mapping.section.get(), mapping.sectionOffset, mapping.viewAddr, mapping.viewSize);
     }
     state.activeMappings.erase(it);
+    if (ownerRegionBase != 0u) {
+        NotePlaceholderPoolMappingMutated(ownerRegionBase, fastPoolSlot);
+    }
     if (wasExternal) {
         RecomputeExternalActiveMappingBoundsLocked(state);
+    }
+    if (aliasTopologyMutated) {
+        NoteAliasTopologyMutated();
     }
 }
 

@@ -104,6 +104,7 @@ struct alignas(64) FastPlaceholderPoolSlot {
     std::atomic<size_t> wordCount{0};
     std::atomic<std::atomic<uint64_t>*> bits{nullptr};
     std::atomic<uint32_t> sameSizePeerMask{0u};
+    std::atomic<uint64_t> poolMapGen{1ull};
 };
 #pragma warning(pop)
 
@@ -116,6 +117,12 @@ std::atomic<uintptr_t> g_fastPoolMinBase{(std::numeric_limits<uintptr_t>::max)()
 std::atomic<uintptr_t> g_fastPoolMaxEnd{0u};
 // Even = stable fast-pool topology; odd = writer updating pool registration/retirement.
 std::atomic<uint64_t> g_fastPoolTopologyGen{2ull};
+// Monotonic logical-pool peer-alias generation components.
+std::atomic<uint64_t> g_placeholderPoolTopoGen{1ull};
+std::atomic<uint64_t> g_nonFastPoolMapGen{1ull};
+// Bumped only when a physical alias across pools, within the same pool, or via an
+// external non-placeholder view is created, replaced, or removed.
+std::atomic<uint64_t> g_aliasTopologyMutationGen{1ull};
 
 struct FastUmaMruCache {
     uint64_t topoGen = 0ull;
@@ -199,6 +206,7 @@ void RetireFastPoolSlotLocked(size_t idx) noexcept {
     }
     slot.seq.store(curSeq + 2ull, std::memory_order_release);
     RecomputeFastPoolBoundsLocked();
+    g_placeholderPoolTopoGen.fetch_add(1ull, std::memory_order_release);
     g_fastPoolTopologyGen.store(topo0 + 2ull, std::memory_order_release);
     BumpMappingGeneration();
 }
@@ -967,9 +975,11 @@ int8_t RegisterFastPlaceholderPoolLocked(
     slot.size.store(totalSize, std::memory_order_relaxed);
     slot.wordCount.store(wordCount, std::memory_order_relaxed);
     slot.bits.store(buf.get(), std::memory_order_relaxed);
+    slot.poolMapGen.fetch_add(1ull, std::memory_order_relaxed);
     g_fastPoolOwnedBuffers[freeIdx] = std::move(buf);
     slot.seq.store(curSeq + 2ull, std::memory_order_release);
     RecomputeFastPoolBoundsLocked();
+    g_placeholderPoolTopoGen.fetch_add(1ull, std::memory_order_release);
     g_fastPoolTopologyGen.store(topo0 + 2ull, std::memory_order_release);
     BumpMappingGeneration();
     return static_cast<int8_t>(freeIdx);
@@ -991,6 +1001,7 @@ void NoteNonFastPlaceholderPoolAddedLocked() noexcept {
     const uint64_t topo0 = g_fastPoolTopologyGen.load(std::memory_order_relaxed);
     g_fastPoolTopologyGen.store(topo0 + 1ull, std::memory_order_release);
     g_nonFastPlaceholderPoolCount.fetch_add(1u, std::memory_order_release);
+    g_placeholderPoolTopoGen.fetch_add(1ull, std::memory_order_release);
     g_fastPoolTopologyGen.store(topo0 + 2ull, std::memory_order_release);
 }
 
@@ -1002,6 +1013,7 @@ void NoteNonFastPlaceholderPoolRemovedLocked() noexcept {
            !g_nonFastPlaceholderPoolCount.compare_exchange_weak(
                cur, cur - 1u, std::memory_order_release, std::memory_order_relaxed)) {
     }
+    g_placeholderPoolTopoGen.fetch_add(1ull, std::memory_order_release);
     g_fastPoolTopologyGen.store(topo0 + 2ull, std::memory_order_release);
 }
 
@@ -1133,12 +1145,90 @@ void ResetAllFastPlaceholderPoolsLocked() noexcept {
     RecomputeFastPoolBoundsLocked();
     g_retiredFastPoolBuffers.clear();
     g_nonFastPlaceholderPoolCount.store(0u, std::memory_order_release);
+    g_placeholderPoolTopoGen.fetch_add(1ull, std::memory_order_release);
     BumpAllSectionEpochsBulk();
     BumpMappingGeneration();
 }
 
 bool HasNonFastPlaceholderPools() noexcept {
     return g_nonFastPlaceholderPoolCount.load(std::memory_order_acquire) != 0u;
+}
+
+void NotePlaceholderPoolMappingMutated(uintptr_t ownerRegionBase, int8_t slotHint) noexcept {
+    if (ownerRegionBase == 0u) {
+        return;
+    }
+    if (slotHint >= 0 && static_cast<size_t>(slotHint) < kMaxFastPlaceholderPools) {
+        auto& slot = g_fastPools[static_cast<size_t>(slotHint)];
+        if (slot.base.load(std::memory_order_acquire) == ownerRegionBase) {
+            slot.poolMapGen.fetch_add(1ull, std::memory_order_release);
+            return;
+        }
+    }
+    uint32_t mask = g_fastPoolActiveMask.load(std::memory_order_acquire);
+    while (mask != 0u) {
+        const unsigned idx = static_cast<unsigned>(std::countr_zero(mask));
+        mask &= (mask - 1u);
+        if (g_fastPools[idx].base.load(std::memory_order_acquire) == ownerRegionBase) {
+            g_fastPools[idx].poolMapGen.fetch_add(1ull, std::memory_order_release);
+            return;
+        }
+    }
+    // Non-fast placeholder pool (or racing pool retirement): bump global fallback component.
+    g_nonFastPoolMapGen.fetch_add(1ull, std::memory_order_release);
+}
+
+void NoteAliasTopologyMutated() noexcept {
+    g_aliasTopologyMutationGen.fetch_add(1ull, std::memory_order_release);
+}
+
+UINT64 QueryLogicalPoolPeerGenerationLockFree(UINT64 address) noexcept {
+    const uintptr_t addr = static_cast<uintptr_t>(address);
+    for (unsigned attempt = 0u; attempt < 4u; ++attempt) {
+        const uint64_t topo1 = g_fastPoolTopologyGen.load(std::memory_order_acquire);
+        if ((topo1 & 1ull) != 0ull) {
+            _mm_pause();
+            continue;
+        }
+        if (g_nonFastPlaceholderPoolCount.load(std::memory_order_acquire) != 0u) {
+            return 0ull;
+        }
+        const uint64_t baseGen =
+            g_placeholderPoolTopoGen.load(std::memory_order_acquire) +
+            g_nonFastPoolMapGen.load(std::memory_order_acquire) +
+            g_aliasTopologyMutationGen.load(std::memory_order_acquire);
+        uint64_t peerSum = 0ull;
+        const uint32_t activeMask = g_fastPoolActiveMask.load(std::memory_order_acquire);
+        if (activeMask != 0u && addr != 0u) {
+            const uintptr_t minB = g_fastPoolMinBase.load(std::memory_order_relaxed);
+            const uintptr_t maxE = g_fastPoolMaxEnd.load(std::memory_order_relaxed);
+            if (addr >= minB && addr < maxE) {
+                uint32_t m = activeMask;
+                while (m != 0u) {
+                    const unsigned idx = static_cast<unsigned>(std::countr_zero(m));
+                    m &= (m - 1u);
+                    const uintptr_t sBase = g_fastPools[idx].base.load(std::memory_order_relaxed);
+                    const SIZE_T sSize = g_fastPools[idx].size.load(std::memory_order_relaxed);
+                    if (sBase != 0u && sSize != 0u && addr >= sBase && (addr - sBase) < sSize) {
+                        uint32_t peers = g_fastPools[idx].sameSizePeerMask.load(std::memory_order_acquire);
+                        while (peers != 0u) {
+                            const unsigned peerIdx = static_cast<unsigned>(std::countr_zero(peers));
+                            peers &= (peers - 1u);
+                            peerSum += g_fastPools[peerIdx].poolMapGen.load(std::memory_order_acquire);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (g_fastPoolTopologyGen.load(std::memory_order_acquire) != topo1) {
+            continue;
+        }
+        const uint64_t masked = (baseGen + peerSum) & 0x7FFFFFFFFFFFFFFFull;
+        return masked ? masked : 1ull;
+    }
+    return 0ull;
 }
 
 void UpdateVirtualBoundsLocked(XMemState& state) noexcept {
