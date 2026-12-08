@@ -32,6 +32,20 @@
 
 后文保留 19:54 时的源码收口与既有 ID，凡“待 R35 Stage 2 后”均指尚需当前版本的完整验证，R36 已有部分实测不等于 V01–V03 全部完成。新性能/正确性工作详见 [D3D12 改造方案](D3D12_RUNTIME_REWORK_20261208.md)，关联旧 ID 而不复制冗余待办。
 
+- 2026-12-09 后续死代码扫描：删除 `scarlett_alias_pool_heap.h` 的 `RangesOverlapU64`，`scarlett_physical_budget.h` 中四个无调用的 Kept Cache 增减及 Streamed Heap taken/free 查询接口，`scarlett_command_submission.h` 的三个无调用队列状态访问器，以及 `translated_indirect_clamp.{h,cpp}` 的 `NeedsSourceUavSync`、`LastOpenEmittedTargetedUav` 和只写不读的 `lastOpenEmittedTargetedUav_`（保留实际 targeted/global UAV barrier 分支、同步状态和队列诊断快照）。五个源码文件净减 79 行；跨项目精确检索无外部调用，修改后精确符号检索零残留且 `git diff --check` 通过。Ninja 重新编译并链接 placement policy、indirect payload、allocator fences 三个测试，CPU/GPU/XMem 专项门禁共 42/42，0 失败、0 跳过、0 blocked。未重链、部署运行时 DLL，完整门禁及实机验收仍归 V01/V02/V03。
+
+- 2026-12-09 深层调用链复查：删除无调用的 VRAM override 写入口和由其独占的三个恒为零的 atomic 字段及分支，保留环境变量覆盖（含显式零 kept 限额）；移除五个旧预算访问/标记接口。删除无入口的 GPU Keep-Awake Shutdown -> stopRequested 链及只写帧编号，保留 worker 的实际退出/设备移除检查。删除未使用的资源拓扑接口、Pack 文件名存储、FNV wrapper、IsScene3DActive 和 RetainTransferResource 包装；合并 TextureContentStore 的内容命中及已有绑定共用记账，保留实用索引和别名路径。三个项目的符号调用与导出边界已核查；本次三批生产代码合计净减约 352 行，不含测试增补。重编译、重链 DLL 和门禁通过，未部署及启动游戏。
+
+- 门禁瘦身：旧严格门禁 285 项累计 case 时间 74.59 s，三个 15 s queue timeout 与一个 5 s PSO timeout 合计约 50.5 s。新增显式 `-Gate quick`，保留默认/strict 完整集合，拆分 PSO budget-bypass 与 timeout recovery。当前工作区同一轮构建后 quick 284/284（23.67 s）、strict 288/288（84.33 s），均为 14 个套件、0 fail/skip/blocked；逐项 ID 差集恰为 suspend/list reset/allocator reset/compute urgent demand 的四项真实长超时回归。未缩短生产超时。上述时间为 case 累计而非构建墙钟；日志位于 `%TEMP%/pi-bash-077dcc2e37efec9d.log` 与 `%TEMP%/pi-bash-497f73f3f46bc0ef.log`。
+
+- Descriptor 压测再减负：`descriptor_test_access.h` 复用生产规范化与哈希，仅对目标 shard 插入，逐个校验预测 hash 与真实 intern hash 一致。CPU CRIT-1 保留全部九类保护 token、每个目标 shard 18432 次插入和 stale/reclaim/epoch 断言；GPU eager SRV 用例真实插入 16385 次即复用记录（1044324 个候选），另 512 次同 shard 插入，断言确有批量淘汰且 epoch 增量不超过 4，保留真实 GPU 回读。最后一次 test-only 修改后重编译链接专项 2/2：GPU 404.70 ms、CPU 212.06 ms，合计 616.84 ms。前述整套 quick/strict 成绩属于这次 test-only 优化之前，最终实机、独立 SDK ABI 与性能验收仍保留。
+
+- 2026-12-09 本轮多层可达性清理：扫描 441 个 C/C++ 文件，并跨 BoxPCXS、ViceBox、Runner、Demo 及 Demo Runner 核对符号引用。删除无读取者的 `OrderedAsyncSubmitLane` 两个统计 atomic、Descriptor 后台纹理队列代次和 HWRT `budgetFrame_`；删除 `CollectActiveTitleQueueFences`（现用模板 `CollectActiveTitleQueueFencePoints` 保留）、`HasIdleTrimHook`，以及测试 runner/fixture 无消费者状态。进一步确认 `PendingMergedExec` 的构建、积累、flush 和状态复位仅由旧测试维持，删除整条路径并将用例收口为 `indirect_write_log_and_walking_window`，保留真实 LiveBatch、Walking Window 与写入失效断言。GPU Detile 的 `BakedUploadInput` 唯一写入者为历史测试，真实 `uma_texture_ahead.cpp` 创建的 Job 仅使用 CPU 源地址；删除预烘焙分支、单请求转发包装和专属统计，保留批量上传、队列和 Fence 保活、布局及范围检查。测试转入真实批量入口，仍覆盖单请求、多请求、空源拒绝和异步 ring 恢复。本轮 19 个源码/测试文件按实际编辑净减 433 行，不计其他并行修改。最终 DLL 重新编译链接，Quick 284/284（14 套件，结构化 case 累计 20.337 s），`gpu_xor` 与 `gpu_sdk` 各 1/1，分别验证 18 组布局、5,262,601 字节、200 次生产 dispatch，SDK 地址/CPU detile/GPU readback/逆向 tiling 一致且相邻 mip 与 padding 保持；`git diff --check` 通过。Quick 日志 `%TEMP%/pi-bash-ed332262bfc94af1.log`。本轮首次测试编译遗漏后续 ring fixture 的首纹理引用，修复后门禁通过。未重跑 Strict、独立 SDK ABI 或游戏；当前仍有并行未提交变更，未混合提交或部署。
+
+- 2026-12-09 07:44（北京时间）：将上段的 19 文件清理从已有和并行工作中剥离，[原 Quick 日志](../../../vicebox/runner/build/user_cleanup_20261208_2340/quick-original.log) 对应第一批 `2e28083`（13 文件，-110），[后续 Quick 日志](../../../vicebox/runner/build/user_cleanup_extra_20261208_2342/quick-original.log) 对应加入 Indirect/Detile 清理的工作区；新增提交 `a711517`（6 文件，-323）。两笔仅本地、原工作文件未改，索引为空。[私有产物专项复跑](../../../vicebox/runner/build/user_cleanup_extra_20261208_2342/spot-check/receipt.json) 3/3（Indirect write-log/walking window、gpu_xor、gpu_sdk），不把工作区构建当作干净提交重测，未跑游戏。另查到 `bakedJobs`、`bakedBytes` 仍只有零值声明，本次没有把额外修改混入提交。
+
+- 清理提交收口：早期生产路径与 TextureContentStore 计数归并、对应断言已单独提交 `3e9161a`（20 文件，+78/-411）；Quick 门禁及 Descriptor 容量测试减负已单独提交 `ece0bd3`（9 文件，+98/-47）。连同 `2e28083`、`a711517`，上述清理源码与测试均已进入本地 main。并行功能修改仍留在原工作区；提交基于已验收的集成工作区改动，未将其视为独立干净树重测结果。
+
 ## 1. 状态与优先级
 
 | 状态 | 含义 |
