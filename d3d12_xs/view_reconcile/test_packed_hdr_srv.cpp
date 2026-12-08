@@ -3,6 +3,7 @@
 #include "packed_hdr_backing.h"
 #include "uav.h"
 #include "../memory/resource_alias_manager.h"
+#include "../tests/fixtures/buffer_readback_fixture.h"
 
 #include <algorithm>
 #include <bit>
@@ -76,10 +77,18 @@ void CheckCast(ID3D12Device& device, DXGI_FORMAT sourceFormat, DXGI_FORMAT viewF
     CHECK(output.Texture2DArray.MostDetailedMip == 1u && output.Texture2DArray.MipLevels == 2u);
     CHECK(output.Texture2DArray.FirstArraySlice == 1u && output.Texture2DArray.ArraySize == 1u);
 
+    auto& registry = srv_backing::CrossFormatAliasTwinRegistry::Instance();
     ComPtr<ID3D12Resource> twin;
-    CHECK(view_reconcile_detail::TryCreatePackedHdrSrvTwin(device, source.Get(), viewFormat, twin));
-    const D3D12_RESOURCE_DESC twinDesc = twin->GetDesc();
+    D3D12_RESOURCE_DESC twinDesc{};
+    auto staleGeometry = source->GetDesc();
+    ++staleGeometry.Width;
+    CHECK(!registry.GetOrCreateTwin(&device, source.Get(), staleGeometry, viewFormat, twin, twinDesc));
+    bool direct = false;
+    CHECK(view_reconcile_detail::TryResolvePackedHdrSrvBacking(device, source.Get(), viewFormat, twin, direct));
+    CHECK(!direct && twin.Get() != source.Get());
+    twinDesc = twin->GetDesc();
     CHECK(twinDesc.Format == viewFormat && twinDesc.MipLevels == 3u && twinDesc.DepthOrArraySize == 2u);
+    registry.OnSourceDestroyed(source.Get());
 }
 
 void CheckStandInResource(
@@ -271,14 +280,8 @@ void ExecuteAndWait(ID3D12Device& device, ID3D12CommandQueue& queue, ID3D12Graph
     queue.ExecuteCommandLists(1u, lists);
     ComPtr<ID3D12Fence> fence;
     CHECK(SUCCEEDED(device.CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf()))));
-    HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    CHECK(ev != nullptr);
     CHECK(SUCCEEDED(queue.Signal(fence.Get(), 1ull)));
-    if (fence->GetCompletedValue() < 1ull) {
-        CHECK(SUCCEEDED(fence->SetEventOnCompletion(1ull, ev)));
-        CHECK(WaitForSingleObject(ev, 5000u) == WAIT_OBJECT_0);
-    }
-    CloseHandle(ev);
+    CHECK(SUCCEEDED(test_fixtures::WaitForNativeFence(fence.Get(), 1ull, 30000u, nullptr, &device)));
 }
 
 void CheckRelaxedFormatCasting(ID3D12Device& device, ID3D12InfoQueue* iq)
@@ -661,52 +664,157 @@ void CheckRelaxedFormatCasting(ID3D12Device& device, ID3D12InfoQueue* iq)
     CHECK(lazyCtx.materialized && lazyProxy->IsMaterialized() && lazyProxy->IsPackedHdrCastable());
 }
 
-void CheckDirectCopyTextureRegion(ID3D12Device& device, ID3D12InfoQueue* iq)
+// Complement gpu_hdr_alias (byte-level upload/twin/readback) with a real
+// integer UAV producer and a shader consuming the packed lighting SRV. The
+// last slice is deliberately beyond the staged-copy footprint limit.
+void CheckGpuLightingView(ID3D12Device& device, ID3D12InfoQueue* iq, HMODULE d3d12)
 {
-    // Empirically verify direct texture-to-texture CopyTextureRegion between R32_UINT and R9G9B9E5_SHAREDEXP
-    // (fallback when RelaxedFormatCasting is unavailable).
-    const auto srcUint = MakeTexture(device, kUint, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-    const auto dstRgb = MakeTexture(device, kRgb9e5, D3D12_RESOURCE_FLAG_NONE);
-    ComPtr<ID3D12CommandQueue> queue;
-    const D3D12_COMMAND_QUEUE_DESC qDesc{
-        D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL,
-        D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
-    CHECK(SUCCEEDED(device.CreateCommandQueue(&qDesc, IID_PPV_ARGS(queue.GetAddressOf()))));
-    ComPtr<ID3D12CommandAllocator> alloc;
-    ComPtr<ID3D12GraphicsCommandList> cl;
-    CHECK(SUCCEEDED(device.CreateCommandAllocator(
-        D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(alloc.GetAddressOf()))));
-    CHECK(SUCCEEDED(device.CreateCommandList(
-        0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(cl.GetAddressOf()))));
-    D3D12_RESOURCE_BARRIER b[2]{};
-    b[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    b[0].Transition = {srcUint.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                       D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE};
-    b[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    b[1].Transition = {dstRgb.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                       D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
-    cl->ResourceBarrier(2u, b);
-    D3D12_TEXTURE_COPY_LOCATION sl{};
-    sl.pResource = srcUint.Get();
-    sl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    sl.SubresourceIndex = 0u;
-    D3D12_TEXTURE_COPY_LOCATION dl{};
-    dl.pResource = dstRgb.Get();
-    dl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    dl.SubresourceIndex = 0u;
-    cl->CopyTextureRegion(&dl, 0u, 0u, 0u, &sl, nullptr);
-    CHECK(SUCCEEDED(cl->Close()));
-    const bool recordOk = !HasDebugErrors(iq, "CheckDirectCopyTextureRegion_Record");
-    bool execOk = false;
-    if (recordOk) {
-        ExecuteAndWait(device, *queue.Get(), *cl.Get());
-        execOk = !HasDebugErrors(iq, "CheckDirectCopyTextureRegion_Execute");
+    namespace fx = test_fixtures;
+    constexpr UINT16 slices = 257u;
+    static_assert(slices > srv_backing::CrossFormatAliasTwinRegistry::kMaxSubresources);
+    static_assert(view_reconcile_detail::IsDirectTextureCopyPackedHdrPair(kUint, kRgb9e5));
+    static_assert(view_reconcile_detail::IsDirectTextureCopyPackedHdrPair(kRgb9e5, kUint));
+    static_assert(!view_reconcile_detail::IsDirectTextureCopyPackedHdrPair(DXGI_FORMAT_R32_TYPELESS, kRgb9e5));
+    constexpr char shader[] = R"(
+        cbuffer Args : register(b0) { uint arg; }
+        RWTexture2DArray<uint> words : register(u0);
+        Texture2DArray<float4> light : register(t0);
+        RWByteAddressBuffer observed : register(u1);
+        [numthreads(1,1,1)] void Produce() { words[uint3(0,0,0)] = arg; }
+        [numthreads(1,1,1)] void Consume() { observed.Store4(arg, asuint(light.Load(int4(0,0,0,0)))); }
+    )";
+    const D3D12_DESCRIPTOR_RANGE ranges[] = {
+        {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1u, 0u, 0u, 0u},
+        {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1u, 0u, 0u, 0u}};
+    D3D12_ROOT_PARAMETER params[4]{};
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[0].Constants = {0u, 0u, 1u};
+    for (UINT i = 0u; i < 2u; ++i) {
+        params[1u + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[1u + i].DescriptorTable = {1u, &ranges[i]};
     }
-    std::printf("INFO: DirectCopyTextureRegion(R32_UINT->R9G9B9E5) record=%d exec=%d\n",
-                recordOk ? 1 : 0, execOk ? 1 : 0);
-    CHECK(view_reconcile_detail::IsDirectTextureCopyPackedHdrPair(kUint, kRgb9e5));
-    CHECK(view_reconcile_detail::IsDirectTextureCopyPackedHdrPair(kRgb9e5, kUint));
-    CHECK(!view_reconcile_detail::IsDirectTextureCopyPackedHdrPair(DXGI_FORMAT_R32_TYPELESS, kRgb9e5));
+    params[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    params[3].Descriptor = {1u, 0u};
+    const D3D12_ROOT_SIGNATURE_DESC rootDesc{4u, params, 0u, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    const auto serialize = std::bit_cast<decltype(&D3D12SerializeRootSignature)>(
+        GetProcAddress(d3d12, "D3D12SerializeRootSignature"));
+    ComPtr<ID3DBlob> blob;
+    CHECK(serialize && SUCCEEDED(serialize(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1,
+        blob.GetAddressOf(), nullptr)));
+    ComPtr<ID3D12RootSignature> root;
+    CHECK(SUCCEEDED(device.CreateRootSignature(0u, blob->GetBufferPointer(), blob->GetBufferSize(),
+        IID_PPV_ARGS(root.GetAddressOf()))));
+    const auto makePso = [&](const char* entry) {
+        std::vector<uint8_t> bytecode;
+        CHECK(fx::CompileHlslShaderDxbc(shader, entry, "cs_5_0", D3DCOMPILE_ENABLE_STRICTNESS, bytecode));
+        D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+        desc.pRootSignature = root.Get();
+        desc.CS = {bytecode.data(), bytecode.size()};
+        ComPtr<ID3D12PipelineState> pso;
+        CHECK(SUCCEEDED(device.CreateComputePipelineState(&desc, IID_PPV_ARGS(pso.GetAddressOf()))));
+        return pso;
+    };
+    const auto producer = makePso("Produce");
+    const auto consumer = makePso("Consume");
+    const UINT increment = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2u, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+    ComPtr<ID3D12DescriptorHeap> heap;
+    CHECK(SUCCEEDED(device.CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(heap.GetAddressOf()))));
+    auto cpuUav = heap->GetCPUDescriptorHandleForHeapStart(), cpuSrv = cpuUav;
+    auto gpuUav = heap->GetGPUDescriptorHandleForHeapStart(), gpuSrv = gpuUav;
+    cpuSrv.ptr += increment;
+    gpuSrv.ptr += increment;
+
+    constexpr UINT words[] = {(15u << 27) | (64u << 18) | (128u << 9) | 256u,
+                              (16u << 27) | (16u << 18) | (336u << 9) | 448u};
+    constexpr float expected[2][4] = {{0.5f, 0.25f, 0.125f, 1.0f}, {1.75f, 1.3125f, 0.0625f, 1.0f}};
+    auto& registry = srv_backing::CrossFormatAliasTwinRegistry::Instance();
+    for (const bool cast : {false, true}) {
+        if (cast && !SupportsRelaxedFormatCasting(device)) continue;
+        const auto props = fx::HeapProps(D3D12_HEAP_TYPE_DEFAULT);
+        const auto desc = fx::Texture2DDesc(4u, 4u, kUint, 1u, slices, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        ComPtr<ID3D12Resource> source, backing, output, readback;
+        if (cast) {
+            bool usedCast = false;
+            CHECK(SUCCEEDED(CreateCommittedResourcePreferPackedHdrCast(device, props, D3D12_HEAP_FLAG_NONE,
+                desc, D3D12_RESOURCE_STATE_COMMON, nullptr, kUint, IID_PPV_ARGS(source.GetAddressOf()),
+                &usedCast)) && usedCast);
+        } else {
+            CHECK(SUCCEEDED(device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc,
+                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(source.GetAddressOf()))));
+        }
+        bool direct = false;
+        CHECK(view_reconcile_detail::TryResolvePackedHdrSrvBacking(device, source.Get(), kRgb9e5, backing, direct));
+        CHECK(direct == cast && (source.Get() == backing.Get()) == cast);
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+        uav.Format = kUint;
+        uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+        uav.Texture2DArray = {0u, slices - 1u, 1u, 0u};
+        device.CreateUnorderedAccessView(source.Get(), nullptr, &uav, cpuUav);
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+        srv.Format = kRgb9e5;
+        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv.Texture2DArray = {0u, 1u, slices - 1u, 1u, 0u, 0.0f};
+        device.CreateShaderResourceView(backing.Get(), &srv, cpuSrv);
+        CHECK(SUCCEEDED(fx::CreateCommittedBuffer(&device, D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, sizeof(expected), output, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)));
+        CHECK(SUCCEEDED(fx::CreateCommittedBuffer(&device, D3D12_HEAP_TYPE_READBACK,
+            D3D12_RESOURCE_STATE_COPY_DEST, sizeof(expected), readback)));
+        fx::CommandQueueFixture commands;
+        CHECK(SUCCEEDED(commands.Initialize(&device, D3D12_COMMAND_LIST_TYPE_COMPUTE, false)));
+        auto* list = commands.List();
+        const auto transition = [&](ID3D12Resource* res, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
+            const auto barrier = fx::TransitionBarrier(res, from, to);
+            list->ResourceBarrier(1u, &barrier);
+        };
+        ID3D12DescriptorHeap* heaps[]{heap.Get()};
+        list->SetDescriptorHeaps(1u, heaps);
+        list->SetComputeRootSignature(root.Get());
+        list->SetComputeRootUnorderedAccessView(3u, output->GetGPUVirtualAddress());
+        transition(source.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        std::vector<ComPtr<ID3D12Resource>> retained;
+        for (UINT pass = 0u; pass < 2u; ++pass) {
+            list->SetPipelineState(producer.Get());
+            list->SetComputeRoot32BitConstant(0u, words[pass], 0u);
+            list->SetComputeRootDescriptorTable(1u, gpuUav);
+            list->Dispatch(1u, 1u, 1u);
+            if (!cast) {
+                registry.MarkSourceWritten(source.Get());
+                ID3D12Resource* bound[]{backing.Get()};
+                const auto sync = [&] {
+                    return registry.SyncBoundTwins(&device, list, 1ull, bound, 1u, &retained, nullptr, 0u,
+                        +[](void*, ID3D12Resource*) noexcept { return D3D12_RESOURCE_STATE_UNORDERED_ACCESS; });
+                };
+                CHECK(sync() == 1u && sync() == 0u);
+            }
+            const auto before = cast ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_COMMON;
+            transition(backing.Get(), before, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            list->SetPipelineState(consumer.Get());
+            list->SetComputeRootDescriptorTable(2u, gpuSrv);
+            list->SetComputeRoot32BitConstant(0u, pass * 16u, 0u);
+            list->Dispatch(1u, 1u, 1u);
+            transition(backing.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, before);
+        }
+        transition(output.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        list->CopyBufferRegion(readback.Get(), 0ull, output.Get(), 0ull, sizeof(expected));
+        if (!cast) registry.OnCommandListClosing(list, 1ull);
+        CHECK(SUCCEEDED(commands.SubmitAndWait(30000u)));
+        CHECK(!HasDebugErrors(iq, "CheckGpuLightingView"));
+        float seen[2][4]{};
+        CHECK(SUCCEEDED(fx::ReadbackBufferBytes(readback.Get(), 0, seen, sizeof(seen))));
+        for (UINT i = 0; i < 2; ++i) {
+            if (!std::equal(std::begin(seen[i]), std::end(seen[i]), std::begin(expected[i]))) {
+                std::fprintf(stderr, "GPU HDR %s pass %u: RGBA = %g %g %g %g\n", cast ? "cast" : "twin",
+                    i, seen[i][0], seen[i][1], seen[i][2], seen[i][3]);
+                CHECK(false);
+            }
+        }
+        if (!cast) registry.OnSourceDestroyed(source.Get());
+        std::printf("PASS: GPU HDR %s, slice %u, two UAV writes sampled as expected RGBA.\n",
+            cast ? "cast" : "twin", unsigned(slices - 1u));
+    }
 }
 
 void CheckExpandedTypelessAndClear(ID3D12Device& device)
@@ -875,7 +983,7 @@ int main()
     CheckCast(*device.Get(), kRgb9e5, kUint);
     CheckStandIn(*device.Get());
     CheckRelaxedFormatCasting(*device.Get(), iq.Get());
-    CheckDirectCopyTextureRegion(*device.Get(), iq.Get());
+    CheckGpuLightingView(*device.Get(), iq.Get(), d3d12);
     CheckExpandedTypelessAndClear(*device.Get());
     CheckProxyBackingAndLazyMap(*device.Get());
     iq.Reset();

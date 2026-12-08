@@ -5,25 +5,6 @@
 
 namespace pc_compat::view_reconcile_detail {
 
-// ReconcileDesktopSrvDesc supplies the requested format and normalized subresource
-// range. A successful twin has exactly the source geometry and uses that same range.
-[[nodiscard]] inline bool TryCreatePackedHdrSrvTwin(
-    ID3D12Device& device, ID3D12Resource* sourceNative, DXGI_FORMAT viewFormat,
-    Microsoft::WRL::ComPtr<ID3D12Resource>& outTwin) noexcept
-{
-    if (!sourceNative) {
-        return false;
-    }
-    const D3D12_RESOURCE_DESC sourceDesc = sourceNative->GetDesc();
-    if (!CanCopyPackedHdrSrv(sourceDesc) ||
-        ClassifyPackedHdrSrv(sourceDesc.Format, DXGI_FORMAT_UNKNOWN, viewFormat) != PackedHdrSrvMode::BitCopy) {
-        return false;
-    }
-    D3D12_RESOURCE_DESC twinDesc{};
-    return srv_backing::CrossFormatAliasTwinRegistry::Instance().GetOrCreateTwin(
-        &device, sourceNative, sourceDesc, viewFormat, outTwin, twinDesc);
-}
-
 // Resolves SRV backing for a packed HDR view, returning sourceNative directly
 // (zero alias twin, zero copy) when created with Relaxed Format Casting, and
 // falling back to CrossFormatAliasTwinRegistry otherwise.

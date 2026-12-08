@@ -70,9 +70,8 @@ enum class PackedHdrSrvMode {
     return PackedHdrSrvMode::Default;
 }
 
-// Returns true for packed HDR format pairs that D3D12 permits in direct
-// texture-to-texture CopyTextureRegion without an intermediate staging buffer
-// (fallback path when Relaxed Format Casting is unavailable).
+// The 1:1 reinterpret pairs explicitly supported by CopyResource. Typeless
+// R32 still uses its typed buffer footprints when direct casting is unavailable.
 [[nodiscard]] inline constexpr bool IsDirectTextureCopyPackedHdrPair(
     DXGI_FORMAT srcFormat, DXGI_FORMAT dstFormat) noexcept
 {

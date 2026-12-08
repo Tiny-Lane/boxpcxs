@@ -302,8 +302,8 @@ inline bool IsSrgbLinearFormatPair(DXGI_FORMAT a, DXGI_FORMAT b) noexcept
 // Returns true when a live native GPU-written texture and a requested SRV format
 // have identical texel or 4x4 BC block storage size but cannot be viewed directly
 // on desktop D3D12 (e.g. R32_UINT -> R9G9B9E5_SHAREDEXP, BC3 -> BC7, BC1 -> BC4,
-// or non-typeless UNORM <-> UNORM_SRGB fallback), requiring a buffer-mediated GPU
-// bit-copy to a typed alias twin texture.
+// or non-typeless UNORM <-> UNORM_SRGB fallback), requiring a GPU bit-copy
+// to a typed alias twin texture.
 inline bool NeedsCrossFormatGpuAliasTwin(
     DXGI_FORMAT nativeFmt,
     DXGI_FORMAT desiredSrvFmt,
@@ -618,8 +618,8 @@ struct CrossFormatAliasTwinStats {
 
 // Thread-safe registry of GPU cross-format alias twins (e.g., R32_UINT / R32_TYPELESS
 // UAV textures sampled via R9G9B9E5_SHAREDEXP SRV at the exact same Xbox GPU address).
-// Copies bits purely in VRAM via a reusable DEFAULT-heap staging buffer using
-// CopyTextureRegion across all mips and slices / 3D volume depth.
+// Typed packed HDR uses one whole-resource reinterpret copy. Other supported
+// pairs use matching buffer footprints across all mips, slices and volume depth.
 #pragma warning(push)
 #pragma warning(disable : 4324) // Intentional 64-byte cache-line alignment for per-list sync shards.
 class CrossFormatAliasTwinRegistry final {

@@ -342,6 +342,11 @@ bool CrossFormatAliasTwinRegistry::GetOrCreateTwin(
         }
     }
 
+    // Only the native resource defines the dimensions and layout copied below.
+    // A stale planned/title descriptor must not publish a twin for another shape.
+    if (!CopyDescsMatch(srcNative->GetDesc(), srcDesc)) {
+        return false;
+    }
     D3D12_HEAP_PROPERTIES srcHeap{};
     if (SUCCEEDED(srcNative->GetHeapProperties(&srcHeap, nullptr)) &&
         (srcHeap.Type == D3D12_HEAP_TYPE_UPLOAD || srcHeap.Type == D3D12_HEAP_TYPE_READBACK)) {
@@ -368,21 +373,6 @@ bool CrossFormatAliasTwinRegistry::GetOrCreateTwin(
     const DXGI_FORMAT srcCopyFmt = IsTypelessFormat(srcDesc.Format)
         ? selectBitExactTypelessCopyFmt(srcDesc.Format)
         : srcDesc.Format;
-    if (srcCopyFmt == DXGI_FORMAT_UNKNOWN || IsTypelessFormat(srcCopyFmt) ||
-        !HasSinglePlane(device, srcDesc.Format) ||
-        (srcCopyFmt != srcDesc.Format && !HasSinglePlane(device, srcCopyFmt)) ||
-        !HasSinglePlane(device, desiredFmt)) {
-        return false;
-    }
-    const UINT mipLevels = srcDesc.MipLevels;
-    const UINT depthOrArray = srcDesc.DepthOrArraySize;
-    const UINT totalSubresources = (srcDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
-        ? mipLevels
-        : (mipLevels * depthOrArray);
-    if (totalSubresources > kMaxSubresources) {
-        return false;
-    }
-
     const auto makeCopyDesc = [&](DXGI_FORMAT fmt) noexcept {
         D3D12_RESOURCE_DESC d = srcDesc;
         d.Alignment = 0ull;
@@ -393,31 +383,52 @@ bool CrossFormatAliasTwinRegistry::GetOrCreateTwin(
         return d;
     };
     const D3D12_RESOURCE_DESC twinDesc = makeCopyDesc(desiredFmt);
-    const D3D12_RESOURCE_DESC srcCopyDesc = makeCopyDesc(srcCopyFmt);
-
+    const bool useDirectCopy = view_reconcile_detail::IsDirectTextureCopyPackedHdrPair(
+        srcDesc.Format, desiredFmt);
     std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> srcFootprints, footprints;
-    try {
-        srcFootprints.resize(totalSubresources);
-        footprints.resize(totalSubresources);
-    } catch (...) {
-        return false;
-    }
-    UINT64 srcTotalBytes = 0ull, totalBytes = 0ull;
-    device->GetCopyableFootprints(
-        &srcCopyDesc, 0u, totalSubresources, 0ull, srcFootprints.data(), nullptr, nullptr, &srcTotalBytes);
-    device->GetCopyableFootprints(
-        &twinDesc, 0u, totalSubresources, 0ull, footprints.data(), nullptr, nullptr, &totalBytes);
-    if (totalBytes == 0ull || totalBytes == UINT64_MAX || totalBytes > kMaxStagingBytes ||
-        srcTotalBytes != totalBytes) {
-        return false;
-    }
-    for (UINT sub = 0u; sub < totalSubresources; ++sub) {
-        const auto& a = srcFootprints[sub];
-        const auto& b = footprints[sub];
-        if (a.Offset != b.Offset || a.Footprint.Format != srcCopyFmt || b.Footprint.Format != desiredFmt ||
-            a.Footprint.Width != b.Footprint.Width || a.Footprint.Height != b.Footprint.Height ||
-            a.Footprint.Depth != b.Footprint.Depth || a.Footprint.RowPitch != b.Footprint.RowPitch) {
+    UINT64 totalBytes = 0ull;
+    // A whole-resource packed HDR reinterpret uses no staging allocation. A
+    // footprint count/byte cap here would incorrectly reject large light atlases.
+    if (!useDirectCopy) {
+        if (srcCopyFmt == DXGI_FORMAT_UNKNOWN || IsTypelessFormat(srcCopyFmt) ||
+            !HasSinglePlane(device, srcDesc.Format) ||
+            (srcCopyFmt != srcDesc.Format && !HasSinglePlane(device, srcCopyFmt)) ||
+            !HasSinglePlane(device, desiredFmt)) {
             return false;
+        }
+        const UINT mipLevels = srcDesc.MipLevels;
+        const UINT depthOrArray = srcDesc.DepthOrArraySize;
+        const UINT totalSubresources = (srcDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+            ? mipLevels
+            : (mipLevels * depthOrArray);
+        if (totalSubresources > kMaxSubresources) {
+            return false;
+        }
+        const D3D12_RESOURCE_DESC srcCopyDesc = makeCopyDesc(srcCopyFmt);
+
+        try {
+            srcFootprints.resize(totalSubresources);
+            footprints.resize(totalSubresources);
+        } catch (...) {
+            return false;
+        }
+        UINT64 srcTotalBytes = 0ull;
+        device->GetCopyableFootprints(
+            &srcCopyDesc, 0u, totalSubresources, 0ull, srcFootprints.data(), nullptr, nullptr, &srcTotalBytes);
+        device->GetCopyableFootprints(
+            &twinDesc, 0u, totalSubresources, 0ull, footprints.data(), nullptr, nullptr, &totalBytes);
+        if (totalBytes == 0ull || totalBytes == UINT64_MAX || totalBytes > kMaxStagingBytes ||
+            srcTotalBytes != totalBytes) {
+            return false;
+        }
+        for (UINT sub = 0u; sub < totalSubresources; ++sub) {
+            const auto& a = srcFootprints[sub];
+            const auto& b = footprints[sub];
+            if (a.Offset != b.Offset || a.Footprint.Format != srcCopyFmt || b.Footprint.Format != desiredFmt ||
+                a.Footprint.Width != b.Footprint.Width || a.Footprint.Height != b.Footprint.Height ||
+                a.Footprint.Depth != b.Footprint.Depth || a.Footprint.RowPitch != b.Footprint.RowPitch) {
+                return false;
+            }
         }
     }
     const D3D12_HEAP_PROPERTIES defaultHeap{
@@ -439,8 +450,7 @@ bool CrossFormatAliasTwinRegistry::GetOrCreateTwin(
     entry.srcDesc = srcDesc;
     entry.twinDesc = createdTwin->GetDesc();
     entry.totalStagingBytes = totalBytes;
-    entry.useDirectTextureCopy = view_reconcile_detail::IsDirectTextureCopyPackedHdrPair(
-        srcDesc.Format, entry.twinDesc.Format);
+    entry.useDirectTextureCopy = useDirectCopy;
     entry.sourceFootprints = std::move(srcFootprints);
     entry.twinFootprints = std::move(footprints);
     const D3D12_RESOURCE_ALLOCATION_INFO twinAllocInfo = device->GetResourceAllocationInfo(0u, 1u, &entry.twinDesc);
@@ -744,11 +754,9 @@ UINT CrossFormatAliasTwinRegistry::SyncTwins(
             desktopList->ResourceBarrier(transitionSource ? 2u : 1u, begin);
             return transitionSource;
         };
-        const UINT subresourceCount = static_cast<UINT>(entry->sourceFootprints.size());
         if (entry->useDirectTextureCopy) {
-            // Fallback when Relaxed Format Casting is unavailable: D3D12 permits direct
-            // single-pass texture-to-texture CopyTextureRegion for typed 32-bit packed HDR
-            // pairs (R32_UINT/SINT <-> R9G9B9E5_SHAREDEXP) with zero staging buffer VRAM.
+            // D3D12 CopyResource documents this exact 1:1 reinterpret pair:
+            // every mip/slice is copied without converting the packed light bits.
             if (outTransferResources &&
                 (!RetainTransferResourceUnique(*outTransferResources, entry->sourceNative) ||
                  !RetainTransferResourceUnique(*outTransferResources, twinHold))) {
@@ -759,11 +767,7 @@ UINT CrossFormatAliasTwinRegistry::SyncTwins(
                 retainExtraFn(retainExtraCtx, twin);
             }
             const bool transitionSource = emitSourceUavFlushAndBegin(twin);
-            for (UINT sub = 0u; sub < subresourceCount; ++sub) {
-                const auto src = makeSubLoc(source, sub);
-                const auto dst = makeSubLoc(twin, sub);
-                desktopList->CopyTextureRegion(&dst, 0u, 0u, 0u, &src, nullptr);
-            }
+            desktopList->CopyResource(twin, source);
             D3D12_RESOURCE_BARRIER end[2]{
                 AllSubresourcesTransition(twin, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)};
             if (transitionSource) {
@@ -817,6 +821,7 @@ UINT CrossFormatAliasTwinRegistry::SyncTwins(
                 retainExtraFn(retainExtraCtx, staging);
             }
 
+            const UINT subresourceCount = static_cast<UINT>(entry->sourceFootprints.size());
             const bool transitionSource = emitSourceUavFlushAndBegin(staging);
             for (UINT sub = 0u; sub < subresourceCount; ++sub) {
                 const auto src = makeSubLoc(source, sub);
