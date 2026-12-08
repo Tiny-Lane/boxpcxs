@@ -155,7 +155,27 @@ $testSpecs = @(
     @{ Exe = 'd3d12_xs_indirect_payload_test.exe'; Src = '..\test_indirect_payload.cpp'; Gate = 'gpu'; Requires = @('gpu'); StructuredRunner = $true; Deps = @('obj\translated_indirect_clamp.obj', 'obj\scarlett_writable_buffer_use.obj', 'obj\scarlett_gpu_written_tracker.obj'); SysLibs = @() }
     @{ Exe = 'd3d12_xs_allocator_fences_test.exe'; Src = '..\test_allocator_fences.cpp'; Gate = 'gpu'; Requires = @('gpu'); StructuredRunner = $true; Deps = @('obj\vertex_upload.obj', 'obj\scarlett_command_submission.obj', 'obj\scarlett_timestamp_readback.obj', 'obj\scarlett_vram_budget.obj', 'obj\scarlett_writable_buffer_use.obj', 'obj\scarlett_gpu_written_tracker.obj'); SysLibs = @() }
     @{ Exe = 'd3d12_xs_queue_sync_test.exe'; Src = '..\test_queue_sync.cpp'; Gate = 'gpu'; Requires = @('gpu', 'xmem'); StructuredRunner = $true; RuntimeDll = $true; Deps = @('obj\scarlett_command_submission.obj', 'obj\scarlett_timestamp_readback.obj', 'obj\scarlett_vram_budget.obj', 'obj\scarlett_writable_buffer_use.obj', 'obj\scarlett_gpu_written_tracker.obj'); SysLibs = @() }
-    @{ Exe = 'd3d12_xs_binding_uma_coherency_test.exe'; Src = '..\test_binding_uma_coherency.cpp'; Gate = 'gpu'; Requires = @('gpu', 'xmem'); StructuredRunner = $true; LinkDllInputs = $true; Deps = @(); SysLibs = @('user32.lib') }
+    @{
+        Exe = 'd3d12_xs_binding_uma_coherency_test.exe'
+        Src = '..\test_binding_uma_coherency.cpp'
+        ExtraSrcs = @(
+            '..\tests\integration\uma_coherency_common.cpp',
+            '..\tests\memory\uma_journal_and_ranges.cpp',
+            '..\tests\memory\write_watch_and_ro_guard.cpp',
+            '..\tests\memory\gpu_ownership_and_readback.cpp',
+            '..\tests\descriptors\root_binding_and_descriptors.cpp',
+            '..\tests\descriptors\mirror_and_bindless_views.cpp',
+            '..\tests\rendering\depth_twins_and_pso_indirect.cpp',
+            '..\tests\submission\retirement_and_submission_plan.cpp',
+            '..\tests\integration\projected_and_alias_coherency.cpp'
+        )
+        Gate = 'gpu'
+        Requires = @('gpu', 'xmem')
+        StructuredRunner = $true
+        LinkDllInputs = $true
+        Deps = @()
+        SysLibs = @('user32.lib')
+    }
     @{ Exe = 'd3d12_xs_writable_alias_gpu_test.exe'; Src = '..\test_writable_alias_gpu.cpp'; Gate = 'gpu'; Requires = @('gpu', 'xmem'); StructuredRunner = $true; LinkDllInputs = $true; Deps = @(); SysLibs = @('user32.lib') }
     @{ Exe = 'd3d12_xs_test.exe'; Src = '..\test.cpp'; Gate = 'gpu'; Requires = @('gpu'); StructuredRunner = $true; RuntimeDll = $true; Deps = @(); SysLibs = @() }
 )
@@ -299,8 +319,14 @@ $dllInputs = @($dllDirectObjs) + $dllLinkLibs
 [void]$sbBody.AppendLine('')
 
 foreach ($spec in $testSpecs) {
-    $testObj = Add-CompileEdge -SrcRelPath $spec.Src
-    $inputs = if ($spec.ContainsKey('LinkDllInputs') -and $spec.LinkDllInputs) { @($testObj) + @($dllInputs) } else { @($testObj) + @($spec.Deps) }
+    $testObjs = [System.Collections.Generic.List[string]]::new()
+    $testObjs.Add((Add-CompileEdge -SrcRelPath $spec.Src))
+    if ($spec.ContainsKey('ExtraSrcs') -and $null -ne $spec['ExtraSrcs']) {
+        foreach ($extraSrc in @($spec['ExtraSrcs'])) {
+            $testObjs.Add((Add-CompileEdge -SrcRelPath $extraSrc))
+        }
+    }
+    $inputs = if ($spec.ContainsKey('LinkDllInputs') -and $spec.LinkDllInputs) { @($testObjs.ToArray()) + @($dllInputs) } else { @($testObjs.ToArray()) + @($spec.Deps) }
     # Tests that LoadLibrary the shim need a current DLL but do not link it.
     $runtimeInputs = if ($spec['RuntimeDll']) { ' || d3d12_xs.dll' } else { '' }
     [void]$sbBody.AppendLine("build $($spec.Exe): link_exe $($inputs -join ' ')$runtimeInputs")
