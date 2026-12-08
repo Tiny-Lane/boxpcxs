@@ -6,7 +6,7 @@ namespace pc_compat::uma_coherency_test {
 
 // Production title SRV/UAV writers, registry mutation notifications and translated
 // tables; the native queue is gated so a CPU-only lookup cannot pass this case.
-inline int RunPlacedTextureViewAba()
+inline int RunPlacedTextureViewAbaSpan(UINT width)
 {
     using Microsoft::WRL::ComPtr;
     using Bridge = ScarlettDescriptorBridge;
@@ -32,9 +32,10 @@ inline int RunPlacedTextureViewAba()
         ~DetachObserver() { registry.SetVaMutationCallback(nullptr, nullptr); }
     } observer{*writer.resourceRegistry};
     bridge.SetCpuCopyMirrorEnabled(true);
-    bridge.SetTranslatedHeapLayout(63u, 0u);
+    // All 385 source slots fit in the direct bank; two snapshots fit, not three.
+    bridge.SetTranslatedHeapLayout(1601u, 0u);
     const UINT stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    std::array<Bridge::CpuMirrorToken, 128> tokens{};
+    std::array<Bridge::CpuMirrorToken, 512> tokens{};
     const UINT64 base = reinterpret_cast<UINT64>(tokens.data());
     constexpr UINT start = 8u;
     Bridge::HeapOptions options{};
@@ -44,8 +45,10 @@ inline int RunPlacedTextureViewAba()
         static_cast<UINT>(tokens.size()), D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
     std::unique_ptr<Bridge::Heap> heap;
     if (stride != sizeof(tokens[0]) || FAILED(bridge.CreateHeap(hd, options, heap)) || !heap ||
-        start + 2u > heap->DirectVisibleCount()) return kTestRcBlocked;
+        start + width > heap->DirectVisibleCount()) return kTestRcBlocked;
     const UINT64 table = base + UINT64{start} * stride;
+    const UINT srvOffset = width - 2u;
+    const UINT uavOffset = width - 1u;
 
     // Two generations x (source, target). Each pair has exactly the same title
     // VAs, formats, shapes, and descriptor payloads, but disjoint GPU storage.
@@ -110,8 +113,8 @@ inline int RunPlacedTextureViewAba()
         "Texture2D<float> src:register(t0); RWTexture2D<float> dst:register(u0);"
         "[numthreads(1,1,1)] void main(){ dst[uint2(0,0)] = src.Load(int3(0,0,0)); }";
     const D3D12_DESCRIPTOR_RANGE ranges[]{
-        {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1u, 0u, 0u, 0u},
-        {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1u, 0u, 0u, 1u}};
+        {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1u, 0u, 0u, srvOffset},
+        {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1u, 0u, 0u, uavOffset}};
     D3D12_ROOT_PARAMETER param{};
     param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     param.DescriptorTable = {2u, ranges};
@@ -149,10 +152,18 @@ inline int RunPlacedTextureViewAba()
             reg = writer.resourceRegistry->Register(titleVa[i], 65536u, textures[2u * version + i].Get(), &desc);
             if (!reg.Valid()) return false;
         }
-        ScarlettDevice::WriteShaderResourceViewX(&writer, &desc, payload[0].data(), table);
-        ScarlettDevice::WriteUnorderedAccessViewX(&writer, &desc, payload[1].data(), table + stride);
-        return SUCCEEDED(bridge.ResolveGpuTableForTranslated(table, 2u, handles[version], nullptr, nullptr, nullptr,
-            &leases[version], true)) && leases[version] && !leases[version]->HasUnresolvedSlot();
+        ScarlettDevice::WriteShaderResourceViewX(&writer, &desc, payload[0].data(), table + UINT64{srvOffset} * stride);
+        ScarlettDevice::WriteUnorderedAccessViewX(&writer, &desc, payload[1].data(), table + UINT64{uavOffset} * stride);
+        UINT resolved = 0u;
+        const HRESULT hr = bridge.ResolveGpuTableForTranslated(table, width, handles[version], nullptr, nullptr, nullptr,
+            &leases[version], true, version != 0u, {}, &resolved, width);
+        if (FAILED(hr) || !leases[version] || leases[version]->BaseIndex() < heap->DirectVisibleCount() ||
+            leases[version]->Count() != width || resolved != width || leases[version]->HasUnresolvedSlot()) {
+            std::printf("FAIL: %u-slot generation %u did not receive a full retained table (hr=%08lx)\n",
+                width, version, static_cast<unsigned long>(hr));
+            return false;
+        }
+        return true;
     };
     const auto record = [&](UINT version) {
         auto* cl = lists[version + 1u].Get();
@@ -196,6 +207,21 @@ inline int RunPlacedTextureViewAba()
         std::puts("FAIL: replacement did not publish a distinct SRV/UAV table while the old list was in flight");
         return kTestRcFail;
     }
+    if (width == 385u) {
+        // Both snapshots remain live. Change the SRV so even a future exact-content
+        // cache cannot legally satisfy the third request by sharing an existing lease.
+        if (FAILED(bridge.CreateShaderResourceView(textures[1].Get(), &srv,
+                {static_cast<SIZE_T>(table + UINT64{srvOffset} * stride)}))) return kTestRcBlocked;
+        ComPtr<Bridge::DynamicTableLease> excess;
+        D3D12_GPU_DESCRIPTOR_HANDLE excessGpu{1ull};
+        UINT excessCount = UINT_MAX;
+        const HRESULT hr = bridge.ResolveGpuTableForTranslated(table, width, excessGpu, nullptr, nullptr, nullptr,
+            &excess, true, false, {}, &excessCount, width);
+        if (hr != E_OUTOFMEMORY || excess || excessGpu.ptr || excessCount) {
+            std::puts("FAIL: exhausted exact table published a handle or did not report out of memory");
+            return kTestRcFail;
+        }
+    }
     const D3D12_RANGE reads{0u, step + sizeof(float)};
     if (FAILED(readback->Map(0u, &reads, &data))) return kTestRcBlocked;
     std::array<float, 2> pixels{};
@@ -206,8 +232,14 @@ inline int RunPlacedTextureViewAba()
         std::printf("FAIL: placed-view ABA readback old=%f new=%f (expected 0.25/0.75)\n", pixels[0], pixels[1]);
         return kTestRcFail;
     }
-    std::puts("PASS: identical placed SRV/UAV creates preserve both texture generations across a gated GPU submission");
+    std::printf("PASS: %u-slot gated table readback old=%.2f new=%.2f\n", width, pixels[0], pixels[1]);
     return kTestRcPass;
+}
+
+inline int RunPlacedTextureViewAba()
+{
+    const int narrow = RunPlacedTextureViewAbaSpan(2u);
+    return narrow == kTestRcPass ? RunPlacedTextureViewAbaSpan(385u) : narrow;
 }
 
 } // namespace pc_compat::uma_coherency_test

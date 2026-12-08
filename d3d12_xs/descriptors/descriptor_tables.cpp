@@ -987,10 +987,10 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
         return S_OK;
     };
 
-    const auto leaseExactCbvTable = [&](UINT count, bool fromHighEnd = false) noexcept
+    const auto leaseExactTable = [&](UINT count) noexcept
         -> ComPtr<DynamicTableLease> {
         auto lease = LeaseDynamicViews(
-            *matchedHeap, count, /*allowPressureDrain=*/false, fromHighEnd,
+            *matchedHeap, count, /*allowPressureDrain=*/false, /*fromHighEnd=*/false,
             &allocationFailure, /*allowWideZoneSpill=*/allowFallbackShrink);
         if (!lease && allocationFailure.requested > 0u && count <= allocationFailure.capacity) {
             failedPoolLeaseReq = count;
@@ -1079,7 +1079,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
         return (prevSig == fullCbvSig && slotNative) || !slotBound;
     };
 
-    const auto tryPrepareDirectCbvs = [&](const CpuMirrorToken* toks, UINT count, UINT baseRelIdx,
+    const auto tryPrepareDirectCbvs = [&](const CpuMirrorToken* toks, UINT count,
                                           PreRestagedCbvSlot* outBuf, UINT maxBuf,
                                           UINT& ioCount) noexcept -> bool {
         std::atomic<uint64_t>* const directSigs = matchedHeap->EnsureLastSyncedTokenSigs();
@@ -1100,7 +1100,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             }
             if (ioCount >= maxBuf) return false;
             const uint64_t baseSig = ComputeCpuMirrorTokenSig(tok);
-            const UINT slot = index + baseRelIdx + i;
+            const UINT slot = index + i;
             const bool inDirectRange = (directSigs != nullptr && slot < directLimit && slot < directSigCount);
             const uint64_t prevSig = inDirectRange ? directSigs[slot].load(std::memory_order_acquire) : 0ull;
             const bool slotNative = inDirectRange &&
@@ -1110,11 +1110,11 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             const bool ok = SUCCEEDED(RestageCbv(tok.cbv.titleAddr, tok.cbv.titleSize, refreshed, snapshot)) &&
                 snapshot && IsValidCbvDesc(refreshed);
             if (!ok) {
-                outBuf[ioCount++] = PreRestagedCbvSlot{baseRelIdx + i, refreshed, false, 0ull, baseSig, {}};
+                outBuf[ioCount++] = PreRestagedCbvSlot{i, refreshed, false, 0ull, baseSig, {}};
                 return false;
             }
             const uint64_t fullCbvSig = ComputeCbvStateSig(tok, refreshed);
-            outBuf[ioCount++] = PreRestagedCbvSlot{baseRelIdx + i, refreshed, true, fullCbvSig, baseSig, snapshot};
+            outBuf[ioCount++] = PreRestagedCbvSlot{i, refreshed, true, fullCbvSig, baseSig, snapshot};
             if (!inDirectRange) return false;
             bool directSafe = (prevSig == fullCbvSig && slotNative);
             if (!directSafe) {
@@ -3356,7 +3356,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             }
         }
 
-        auto lease = leaseExactCbvTable(clampedCount);
+        auto lease = leaseExactTable(clampedCount);
         if (!lease) return recordResolveFailure(failureReason, E_OUTOFMEMORY, clampedCount);
 
         const UINT leaseBase = lease->BaseIndex();
@@ -3978,12 +3978,12 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
         return ok;
     };
 
-    const auto syncWideMirroredTable = [&](UINT syncCount) noexcept -> std::optional<HRESULT> {
+    const auto syncWideMirroredPrefix = [&](UINT syncCount) noexcept -> std::optional<HRESULT> {
         std::array<CpuMirrorToken, 64u> peekTokens{};
         std::array<PreRestagedCbvSlot, 64u> peekCbvs{};
         UINT tokenCount = 0u, cbvCount = 0u, populatedEnd = 0u;
         bool directSafe = true;
-        if (index > 0u && !requireFullSpan && matchedHeap->dynamicPool_ && outLease) {
+        if (index > 0u && matchedHeap->dynamicPool_ && outLease) {
             const UINT count = descriptor_bridge_detail::AvailableTableSpan(
                 index, (std::min)(clampedCount, static_cast<UINT>(peekTokens.size())),
                 matchedHeap->cpuRanges_[0].count);
@@ -3997,7 +3997,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                     }
                 }
                 directSafe = !hasCbv || (count <= syncCount && tryPrepareDirectCbvs(
-                    peekTokens.data(), count, 0u, peekCbvs.data(),
+                    peekTokens.data(), count, peekCbvs.data(),
                     static_cast<UINT>(peekCbvs.size()), cbvCount));
             }
         }
@@ -4006,8 +4006,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             return std::nullopt;
         }
         if (!outLease) return recordResolveFailure("wide_direct_sync_failed", E_FAIL);
-        const UINT conflictSpan = requireFullSpan ? clampedCount :
-            (std::min)(clampedCount, (std::max)(requiredSpan, populatedEnd ? populatedEnd : 64u));
+        const UINT conflictSpan = (std::min)(clampedCount, (std::max)(requiredSpan, populatedEnd ? populatedEnd : 64u));
         UINT leasedCount = 0u;
         auto lease = leaseWithProgressiveCap(conflictSpan, leasedCount);
         if (!lease) return recordResolveFailure("wide_cbv_conflict_oom", E_OUTOFMEMORY);
@@ -4160,55 +4159,28 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
         matchedHeap->mirrorXboxCpu_ &&
         matchedHeap->type_ == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
         matchedHeap->cpuRanges_[0].increment >= sizeof(CpuMirrorToken)) {
-        if (requireCbvSnapshot && clampedCount > kSmallMirroredTableMax) {
-            const bool canWideDirectCheck = (requireFullSpan && clampedCount <= 4096u &&
-                index < directLimit && clampedCount <= directLimit - index);
-            if (requireFullSpan || (clampedCount <= 1024u && index >= directLimit)) {
-                bool wideNeedsLease = !canWideDirectCheck;
-                std::vector<PreRestagedCbvSlot> widePreCbvs;
-                UINT widePreCbvCount = 0u;
-                if (!wideNeedsLease) {
-                    std::vector<CpuMirrorToken> scanChunk;
-                    bool scanOk = true;
-                    try {
-                        widePreCbvs.resize(64u);
-                        scanChunk.resize(256u);
-                    } catch (const std::bad_alloc&) {
-                        return recordResolveFailure("wide_cbv_scratch_oom", E_OUTOFMEMORY);
-                    }
-                    for (UINT off = 0u; off < clampedCount && !wideNeedsLease; off += 256u) {
-                        const UINT n = (std::min)(256u, clampedCount - off);
-                        if (!ReadCpuMirrorTokenRange(*matchedHeap, index + off, n, scanChunk.data())) {
-                            scanOk = false;
-                            break;
-                        }
-                        if (!tryPrepareDirectCbvs(scanChunk.data(), n, off, widePreCbvs.data(),
-                                                  static_cast<UINT>(widePreCbvs.size()), widePreCbvCount)) {
-                            wideNeedsLease = true;
-                        }
-                    }
-                    if (scanOk && !wideNeedsLease) {
-                        if (syncDirectMirroredRange(clampedCount, widePreCbvs.data(), widePreCbvCount)) {
-                            return returnDirectVisible(clampedCount);
-                        }
-                        wideNeedsLease = true;
-                    }
-                    if (!scanOk) wideNeedsLease = true;
-                }
-                if (outLease) {
-                    if (auto lease = leaseExactCbvTable(clampedCount)) {
-                        return populateMirroredLease(lease, clampedCount, nullptr, 0u,
-                            PreRestagedCbvView(widePreCbvs.empty() ? nullptr : widePreCbvs.data(), widePreCbvCount));
-                    }
-                }
-                if (requireFullSpan) return recordResolveFailure("cbv_wide_exact_oom", E_OUTOFMEMORY, clampedCount);
+        if (clampedCount > kSmallMirroredTableMax && requireFullSpan) {
+            // A root-relative table may be relocated, even when every source slot is
+            // direct-visible. Pinning only its CBVs cannot freeze its SRV/UAV slots.
+            // Never publish a mutable direct table or a shortened prefix on pressure.
+            if (!outLease) return recordResolveFailure("wide_exact_no_owner", E_INVALIDARG);
+            if (auto lease = leaseExactTable(clampedCount)) {
+                return populateMirroredLease(lease, clampedCount, nullptr, 0u);
             }
+            return recordResolveFailure("wide_exact_oom", E_OUTOFMEMORY, clampedCount);
+        }
+        if (requireCbvSnapshot && clampedCount > kSmallMirroredTableMax) {
             if (!matchedHeap->dynamicPool_ || !outLease) {
                 return recordResolveFailure("cbv_no_dynpool_overflow", E_OUTOFMEMORY);
             }
+            if (clampedCount <= 1024u && index >= directLimit) {
+                if (auto lease = leaseExactTable(clampedCount)) {
+                    return populateMirroredLease(lease, clampedCount, nullptr, 0u);
+                }
+            }
             if (index < directLimit) {
                 const UINT syncCount = (std::min)(clampedCount, directLimit - index);
-                if (const auto result = syncWideMirroredTable(syncCount)) return *result;
+                if (const auto result = syncWideMirroredPrefix(syncCount)) return *result;
                 if (syncCount >= requiredSpan) return returnDirectVisible(syncCount);
             }
             UINT leasedCount = 0u;
@@ -4290,7 +4262,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             }
             UINT smallPreCbvCount = 0u;
             const bool needsDynamicLease =
-                !tryPrepareDirectCbvs(tokenBuf, clampedCount, 0u, preCbvBuf, preCbvCap, smallPreCbvCount);
+                !tryPrepareDirectCbvs(tokenBuf, clampedCount, preCbvBuf, preCbvCap, smallPreCbvCount);
             if (needsDynamicLease) {
                 return resolveSmallMirroredLease(tokenBuf, preCbvBuf, smallPreCbvCount, "small_cbv_conflict_oom");
             }
@@ -4300,9 +4272,9 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             return returnDirectVisible(clampedCount, skipStripeCbvScan);
         } else if (index < directLimit) {
             const UINT syncCount = (std::min)(clampedCount, directLimit - index);
-            if (const auto result = syncWideMirroredTable(syncCount)) return *result;
+            if (const auto result = syncWideMirroredPrefix(syncCount)) return *result;
             const UINT poolCap = matchedHeap->dynamicPool_ ? matchedHeap->dynamicPool_->capacity : 0u;
-            if (clampedCount <= syncCount || (!requireFullSpan && syncCount >= (std::max)(requiredSpan, 64u)) ||
+            if (clampedCount <= syncCount || syncCount >= (std::max)(requiredSpan, 64u) ||
                 matchedHeap->dynamicPool_ == nullptr || outLease == nullptr || requiredSpan > poolCap) {
                 return returnDirectVisible(syncCount);
             }
