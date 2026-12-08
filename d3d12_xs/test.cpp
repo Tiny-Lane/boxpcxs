@@ -1,5 +1,6 @@
 #include "d3d12_xs_abi.h"
 #include "../common/scarlett_native_unwrap.h"
+#include "test_common_runner.h"
 
 #include <dxgi1_4.h>
 #include <d3dcompiler.h>
@@ -8,9 +9,11 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -1259,16 +1262,6 @@ bool TestScarlettCommandObjects(void* device, ID3D12Device* desktop, const FARPR
         std::puts("PASS: mixed wrapped/native multi-fence ALL and ANY events, GPU signal and synchronous wait");
     }
 
-    if (!TestScarlettFenceHeldRecordingGeneration(device, desktop, vtable, directQueue.Get())) return false;
-    if (!TestScarlettFutureFenceProducer(device, desktop, vtable, directQueue.Get(), computeQueue.Get())) return false;
-    if (!TestScarlettDelayedValueProducer(device, desktop, vtable, directQueue.Get(), computeQueue.Get())) return false;
-    if (!TestScarlettInterleavedValueSegments(device, desktop, vtable, computeQueue.Get(), directQueue.Get(),
-            D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT) ||
-        !TestScarlettInterleavedValueSegments(device, desktop, vtable, directQueue.Get(), computeQueue.Get(),
-            D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE)) return false;
-    if (!TestScarlettUnwrappedAndPrivateDataValueSplit(device, desktop, vtable, directQueue.Get(), computeQueue.Get())) return false;
-    if (!TestScarlettGpuOnlyIndexBufferView(device, vtable, directQueue.Get())) return false;
-
     ComPtr<ID3D12CommandAllocator> allocator;
     if (FAILED(desktop->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
                                               IID_PPV_ARGS(allocator.GetAddressOf())))) {
@@ -1573,14 +1566,26 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
     return passed;
 }
 
-bool TestScarlettDeviceAbi(const LoadedExports& api, ID3D12Device* desktop, ID3DBlob* rootBlob)
+bool TestScarlettDeviceAbi(const LoadedExports& api)
 {
+    D3D12XBOX_CREATE_DEVICE_PARAMETERS desktopParams{};
+    desktopParams.Version = D3D12_SDK_VERSION;
+    desktopParams.GraphicsCommandQueueRingSizeBytes = 1024u * 1024u;
+    ID3D12Device* desktop = nullptr;
+    HRESULT hr = api.createDevice(nullptr, &desktopParams, __uuidof(ID3D12Device),
+                                  reinterpret_cast<void**>(&desktop));
+    if (FAILED(hr) || !desktop) {
+        std::fprintf(stderr, "FAIL: Desktop device creation for Scarlett ABI test returned 0x%08lX\n", hr);
+        return false;
+    }
+
     D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
     params.Version = D3D12XBOX_SCARLETT_CREATE_VERSION;
     params.GraphicsCommandQueueRingSizeBytes = 1024u * 1024u;
     void* device = nullptr;
-    const HRESULT hr = api.createDevice(nullptr, &params, __uuidof(ID3D12Device11), &device);
+    hr = api.createDevice(nullptr, &params, __uuidof(ID3D12Device11), &device);
     if (FAILED(hr) || !device) {
+        desktop->Release();
         std::fprintf(stderr, "FAIL: Scarlett device creation returned 0x%08lX\n", hr);
         return false;
     }
@@ -1745,14 +1750,13 @@ bool TestScarlettDeviceAbi(const LoadedExports& api, ID3D12Device* desktop, ID3D
             }
         }
     }
-    const bool commandObjectsPassed = TestScarlettCommandObjects(device, desktop, vtable);
-    const bool pipelineStreamPassed = TestScarlettPipelineStream(device, vtable, rootBlob);
     passed &= release(device) == 0;
+    passed &= desktop->Release() == 0;
 
     std::puts(passed
         ? "PASS: Scarlett vtable returns native heap properties and allocation info using its result-first ABI"
         : "FAIL: Scarlett heap/allocation ABI or COM lifetime mismatch");
-    return passed && commandObjectsPassed && pipelineStreamPassed;
+    return passed;
 }
 
 bool TestXboxCreateDevice(
@@ -2024,11 +2028,7 @@ bool TestXboxCreateDevice(
         return false;
     }
 
-    const bool scarlettPassed = TestScarlettDeviceAbi(api, rawDevice, sanitizedRootSigBlob);
     const ULONG devRem = rawDevice->Release();
-    if (!scarlettPassed) {
-        return false;
-    }
     if (devRem != 0u) {
         std::fprintf(stderr, "FAIL: live ID3D12Device leaked (refcount=%lu)\n", devRem);
         return false;
@@ -3548,78 +3548,362 @@ bool TestScarlettCommittedClearAndReadback(const LoadedExports& api)
     return passed;
 }
 
+struct ScarlettQueueFixture {
+    ID3D12Device* desktop = nullptr;
+    void* scarlett = nullptr;
+    const FARPROC* vtable = nullptr;
+    ComPtr<IUnknown> directQueue;
+    ComPtr<IUnknown> computeQueue;
+
+    bool EnsureInitialized(const LoadedExports& api)
+    {
+        if (desktop && scarlett && vtable && directQueue && computeQueue) {
+            return true;
+        }
+        D3D12XBOX_CREATE_DEVICE_PARAMETERS desktopParams{};
+        desktopParams.Version = D3D12_SDK_VERSION;
+        desktopParams.GraphicsCommandQueueRingSizeBytes = 1024u * 1024u;
+        HRESULT hr = api.createDevice(nullptr, &desktopParams, __uuidof(ID3D12Device),
+                                      reinterpret_cast<void**>(&desktop));
+        if (FAILED(hr) || !desktop) {
+            std::fprintf(stderr, "FAIL: fixture Desktop ID3D12Device creation failed (0x%08lX)\n", hr);
+            return false;
+        }
+        D3D12XBOX_CREATE_DEVICE_PARAMETERS scarlettParams{};
+        scarlettParams.Version = D3D12XBOX_SCARLETT_CREATE_VERSION;
+        scarlettParams.GraphicsCommandQueueRingSizeBytes = 1024u * 1024u;
+        hr = api.createDevice(nullptr, &scarlettParams, __uuidof(ID3D12Device11), &scarlett);
+        if (FAILED(hr) || !scarlett) {
+            std::fprintf(stderr, "FAIL: fixture Scarlett ID3D12Device11 creation failed (0x%08lX)\n", hr);
+            desktop->Release();
+            desktop = nullptr;
+            return false;
+        }
+        vtable = *static_cast<const FARPROC* const*>(scarlett);
+
+        using CreateComputeQueue = HRESULT (STDMETHODCALLTYPE*)(void*, const ScarlettCommandQueueDesc*, REFIID, void**);
+        using CreateDirectQueue = HRESULT (STDMETHODCALLTYPE*)(void*, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void**);
+        const auto createCompute = std::bit_cast<CreateComputeQueue>(vtable[0x180 / sizeof(FARPROC)]);
+        const auto createDirect = std::bit_cast<CreateDirectQueue>(vtable[0x40 / sizeof(FARPROC)]);
+        const ScarlettCommandQueueDesc computeDesc{D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_QUEUE_FLAG_NONE, 3, 0};
+        const D3D12_COMMAND_QUEUE_DESC directDesc{};
+        if (FAILED(createCompute(scarlett, &computeDesc, __uuidof(ID3D12CommandQueue),
+                                 reinterpret_cast<void**>(computeQueue.GetAddressOf()))) || !computeQueue ||
+            FAILED(createDirect(scarlett, &directDesc, __uuidof(ID3D12CommandQueue),
+                                reinterpret_cast<void**>(directQueue.GetAddressOf()))) || !directQueue) {
+            std::fputs("FAIL: fixture queue creation failed\n", stderr);
+            (void)Teardown();
+            return false;
+        }
+        return true;
+    }
+
+    bool Active() const noexcept {
+        return desktop != nullptr || scarlett != nullptr || directQueue != nullptr || computeQueue != nullptr;
+    }
+
+    bool Teardown()
+    {
+        bool clean = true;
+        directQueue.Reset();
+        computeQueue.Reset();
+        if (scarlett) {
+            using Release = ULONG (STDMETHODCALLTYPE*)(void*);
+            const auto release = std::bit_cast<Release>(vtable[2]);
+            const ULONG rem = release(scarlett);
+            if (rem != 0u) {
+                std::fprintf(stderr, "FAIL: fixture Scarlett ID3D12Device11 leaked (refcount=%lu)\n", rem);
+                clean = false;
+            }
+            scarlett = nullptr;
+            vtable = nullptr;
+        }
+        if (desktop) {
+            const ULONG rem = desktop->Release();
+            if (rem != 0u) {
+                std::fprintf(stderr, "FAIL: fixture Desktop ID3D12Device leaked (refcount=%lu)\n", rem);
+                clean = false;
+            }
+            desktop = nullptr;
+        }
+        return clean;
+    }
+};
+
+struct TestRunState {
+    HMODULE dll = nullptr;
+    LoadedExports api{};
+    bool exportsReady = false;
+    bool vmReady = false;
+    D3D12XBOX_VIRTUAL_MEMORY_PARAMETERS expectedVm{};
+    ComPtr<ID3DBlob> sanitizedRootSigBlob;
+    ScarlettQueueFixture queueFixture{};
+
+    bool EnsureVmParams()
+    {
+        if (vmReady) return true;
+        if (!TestVirtualMemoryConfig(api, expectedVm)) return false;
+        vmReady = true;
+        return true;
+    }
+
+    bool EnsureRootSig()
+    {
+        if (sanitizedRootSigBlob) return true;
+        return TestRootSignatures(api, sanitizedRootSigBlob);
+    }
+};
+
+bool RunExportsAndPrewarmAbi(TestRunState& s)
+{
+    return s.exportsReady;
+}
+
+bool RunVirtualMemoryConfig(TestRunState& s)
+{
+    if (!TestVirtualMemoryConfig(s.api, s.expectedVm)) return false;
+    s.vmReady = true;
+    return true;
+}
+
+bool RunRootSignatures(TestRunState& s)
+{
+    return TestRootSignatures(s.api, s.sanitizedRootSigBlob);
+}
+
+bool RunXboxCreateDevice(TestRunState& s)
+{
+    if (!s.EnsureVmParams() || !s.EnsureRootSig()) return false;
+    return TestXboxCreateDevice(s.api, s.expectedVm, s.sanitizedRootSigBlob.Get());
+}
+
+bool RunScarlettDeviceAbi(TestRunState& s)
+{
+    return TestScarlettDeviceAbi(s.api);
+}
+
+bool RunScarlettCommandObjects(TestRunState& s)
+{
+    if (!s.queueFixture.EnsureInitialized(s.api)) return false;
+    return TestScarlettCommandObjects(s.queueFixture.scarlett, s.queueFixture.desktop, s.queueFixture.vtable);
+}
+
+bool RunScarlettFenceHeldRecording(TestRunState& s)
+{
+    if (!s.queueFixture.EnsureInitialized(s.api)) return false;
+    return TestScarlettFenceHeldRecordingGeneration(
+        s.queueFixture.scarlett, s.queueFixture.desktop, s.queueFixture.vtable, s.queueFixture.directQueue.Get());
+}
+
+bool RunScarlettFutureFenceProducer(TestRunState& s)
+{
+    if (!s.queueFixture.EnsureInitialized(s.api)) return false;
+    return TestScarlettFutureFenceProducer(
+        s.queueFixture.scarlett, s.queueFixture.desktop, s.queueFixture.vtable,
+        s.queueFixture.directQueue.Get(), s.queueFixture.computeQueue.Get());
+}
+
+bool RunScarlettDelayedValueProducer(TestRunState& s)
+{
+    if (!s.queueFixture.EnsureInitialized(s.api)) return false;
+    return TestScarlettDelayedValueProducer(
+        s.queueFixture.scarlett, s.queueFixture.desktop, s.queueFixture.vtable,
+        s.queueFixture.directQueue.Get(), s.queueFixture.computeQueue.Get());
+}
+
+bool RunScarlettInterleavedComputeDirect(TestRunState& s)
+{
+    if (!s.queueFixture.EnsureInitialized(s.api)) return false;
+    return TestScarlettInterleavedValueSegments(
+        s.queueFixture.scarlett, s.queueFixture.desktop, s.queueFixture.vtable,
+        s.queueFixture.computeQueue.Get(), s.queueFixture.directQueue.Get(),
+        D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT);
+}
+
+bool RunScarlettInterleavedDirectCompute(TestRunState& s)
+{
+    if (!s.queueFixture.EnsureInitialized(s.api)) return false;
+    return TestScarlettInterleavedValueSegments(
+        s.queueFixture.scarlett, s.queueFixture.desktop, s.queueFixture.vtable,
+        s.queueFixture.directQueue.Get(), s.queueFixture.computeQueue.Get(),
+        D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE);
+}
+
+bool RunScarlettUnwrappedPrivateDataValueSplit(TestRunState& s)
+{
+    if (!s.queueFixture.EnsureInitialized(s.api)) return false;
+    return TestScarlettUnwrappedAndPrivateDataValueSplit(
+        s.queueFixture.scarlett, s.queueFixture.desktop, s.queueFixture.vtable,
+        s.queueFixture.directQueue.Get(), s.queueFixture.computeQueue.Get());
+}
+
+bool RunScarlettGpuOnlyIbv(TestRunState& s)
+{
+    if (!s.queueFixture.EnsureInitialized(s.api)) return false;
+    return TestScarlettGpuOnlyIndexBufferView(
+        s.queueFixture.scarlett, s.queueFixture.vtable, s.queueFixture.directQueue.Get());
+}
+
+bool RunScarlettPipelineStream(TestRunState& s)
+{
+    if (!s.EnsureRootSig() || !s.queueFixture.EnsureInitialized(s.api)) return false;
+    return TestScarlettPipelineStream(
+        s.queueFixture.scarlett, s.queueFixture.vtable, s.sanitizedRootSigBlob.Get());
+}
+
+bool RunScarlettDebugLayer(TestRunState& s)
+{
+    return TestScarlettDebugLayer(s.api, true);
+}
+
+bool RunScarlettDebugLayerCopyState(TestRunState& s)
+{
+    return TestScarlettDebugLayer(s.api, false);
+}
+
+bool RunScarlettCommittedClearReadback(TestRunState& s)
+{
+    return TestScarlettCommittedClearAndReadback(s.api);
+}
+
+bool UsesScarlettQueueFixture(const char* caseId) noexcept
+{
+    if (!caseId) return false;
+    return std::strcmp(caseId, "scarlett_command_objects") == 0 ||
+           std::strcmp(caseId, "scarlett_fence_held_recording") == 0 ||
+           std::strcmp(caseId, "scarlett_future_fence_producer") == 0 ||
+           std::strcmp(caseId, "scarlett_delayed_value_producer") == 0 ||
+           std::strcmp(caseId, "scarlett_interleaved_value_compute_direct") == 0 ||
+           std::strcmp(caseId, "scarlett_interleaved_value_direct_compute") == 0 ||
+           std::strcmp(caseId, "scarlett_unwrapped_private_data_value_split") == 0 ||
+           std::strcmp(caseId, "scarlett_gpu_only_ibv") == 0 ||
+           std::strcmp(caseId, "scarlett_pipeline_stream") == 0;
+}
+
+pc_compat::test_runner::CaseResult BoolResult(bool ok, const char* failReason = "test case failed")
+{
+    return ok ? pc_compat::test_runner::CaseResult::Pass()
+              : pc_compat::test_runner::CaseResult::Fail(failReason);
+}
+
 } // namespace
 
 int main(int argc, char** argv)
 {
+    using namespace pc_compat::test_runner;
+
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::setvbuf(stderr, nullptr, _IONBF, 0);
 
-    if (!SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)) {
-        std::fprintf(stderr, "FAIL: SetDefaultDllDirectories failed (Win32 error %lu)\n",
-                     GetLastError());
-        return 1;
-    }
-
-    const HMODULE dll = LoadLibraryExW(
-        L"d3d12_xs.dll",
-        nullptr,
-        LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!dll) {
-        std::fprintf(stderr, "FAIL: could not load d3d12_xs.dll (Win32 error %lu)\n",
-                     GetLastError());
-        return 1;
-    }
-
-    LoadedExports api{};
-    bool passed = LoadAllExports(dll, api);
-
-    bool copyStateOnly = false;
-    for (int i = 1; i < argc; ++i) {
-        if (argv[i] && std::strcmp(argv[i], "--copy-state-only") == 0) {
-            copyStateOnly = true;
+    TestRunState state{};
+    RunnerConfig cfg{};
+    cfg.suiteName = "d3d12_xs_test";
+    cfg.legacyFlags = {
+        {"--copy-state-only", "scarlett_debug_layer_copy_state", nullptr,
+         true, false, false, false, "Run D3D12 Debug Layer copy-state regression only"},
+    };
+    cfg.beforeRun = [&](const RunOptions&, uint32_t, const std::vector<size_t>&) -> CaseResult {
+        if (!SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)) {
+            std::fprintf(stderr, "FAIL: SetDefaultDllDirectories failed (Win32 error %lu)\n",
+                         GetLastError());
+            return CaseResult::Blocked("SetDefaultDllDirectories failed");
         }
-    }
-
-    if (copyStateOnly) {
-        if (passed) {
-            passed = TestScarlettDebugLayer(api, false);
+        state.dll = LoadLibraryExW(
+            L"d3d12_xs.dll",
+            nullptr,
+            LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!state.dll) {
+            std::fprintf(stderr, "FAIL: could not load d3d12_xs.dll (Win32 error %lu)\n",
+                         GetLastError());
+            return CaseResult::Blocked("could not load d3d12_xs.dll");
         }
-        return passed ? 0 : 1;
-    }
+        state.exportsReady = LoadAllExports(state.dll, state.api);
+        if (!state.exportsReady) {
+            FreeLibrary(state.dll);
+            state.dll = nullptr;
+            return CaseResult::Fail("d3d12_xs.dll export/prewarm ABI validation failed");
+        }
+        return CaseResult::Pass();
+    };
+    cfg.beforeEachCase = [&](const CaseSpec& spec, const RunOptions&) -> CaseResult {
+        if (!UsesScarlettQueueFixture(spec.id) && state.queueFixture.Active()) {
+            if (!state.queueFixture.Teardown()) {
+                return CaseResult::Fail("scarlett_queue_fixture COM refcount leak");
+            }
+        }
+        return CaseResult::Pass();
+    };
+    cfg.afterRun = [&](const RunOptions&) -> CaseResult {
+        bool clean = true;
+        if (state.queueFixture.Active()) {
+            clean = state.queueFixture.Teardown();
+        }
+        state.sanitizedRootSigBlob.Reset();
+        return clean ? CaseResult::Pass()
+                     : CaseResult::Fail("scarlett_queue_fixture COM refcount leak on teardown");
+    };
 
-    D3D12XBOX_VIRTUAL_MEMORY_PARAMETERS expectedVm{};
-    if (passed) {
-        passed = TestVirtualMemoryConfig(api, expectedVm);
-    }
+    const std::vector<CaseSpec> cases = {
+        {"exports_and_prewarm_abi", "abi", nullptr, kDepDll, true, true, false,
+         "Xbox ABI exports and Compute/Graphics prewarm entries",
+         [&](const CaseContext&) { return BoolResult(RunExportsAndPrewarmAbi(state)); }},
+        {"virtual_memory_config", "abi", nullptr, kDepDll, true, true, false,
+         "D3D12ConfigureVirtualMemoryX validation and state persistence",
+         [&](const CaseContext&) { return BoolResult(RunVirtualMemoryConfig(state)); }},
+        {"root_signatures", "abi", nullptr, kDepDll, true, true, false,
+         "Versioned root signature sanitization and roundtrip",
+         [&](const CaseContext&) { return BoolResult(RunRootSignatures(state)); }},
+        {"xbox_create_device", "device", nullptr, kDepGpu | kDepDll, true, true, false,
+         "D3D12XboxCreateDevice Desktop + compat proxy validation and leak checks",
+         [&](const CaseContext&) { return BoolResult(RunXboxCreateDevice(state)); }},
+        {"scarlett_device_abi", "device", nullptr, kDepGpu | kDepDll, true, true, false,
+         "Scarlett ID3D12Device11 heap properties and 17 tiled allocation ABI checks",
+         [&](const CaseContext&) { return BoolResult(RunScarlettDeviceAbi(state)); }},
+        {"scarlett_command_objects", "command", nullptr, kDepGpu | kDepDll, true, true, false,
+         "Scarlett queue vtable, timestamps, Signal2X/WaitX, multi-fence, list/DispatchMeshX ABI",
+         [&](const CaseContext&) { return BoolResult(RunScarlettCommandObjects(state)); }},
+        {"scarlett_fence_held_recording", "queue", nullptr, kDepGpu | kDepDll, true, true, false,
+         "Scarlett fence-held recording generation ordering",
+         [&](const CaseContext&) { return BoolResult(RunScarlettFenceHeldRecording(state)); }},
+        {"scarlett_future_fence_producer", "queue", nullptr, kDepGpu | kDepDll, true, true, false,
+         "Scarlett future fence producer cross-queue completion",
+         [&](const CaseContext&) { return BoolResult(RunScarlettFutureFenceProducer(state)); }},
+        {"scarlett_delayed_value_producer", "queue", nullptr, kDepGpu | kDepDll, true, true, false,
+         "Scarlett delayed value producer queue wait and signal",
+         [&](const CaseContext&) { return BoolResult(RunScarlettDelayedValueProducer(state)); }},
+        {"scarlett_interleaved_value_compute_direct", "queue", nullptr, kDepGpu | kDepDll, true, true, false,
+         "Scarlett interleaved value segments (Compute -> Direct)",
+         [&](const CaseContext&) { return BoolResult(RunScarlettInterleavedComputeDirect(state)); }},
+        {"scarlett_interleaved_value_direct_compute", "queue", nullptr, kDepGpu | kDepDll, true, true, false,
+         "Scarlett interleaved value segments (Direct -> Compute)",
+         [&](const CaseContext&) { return BoolResult(RunScarlettInterleavedDirectCompute(state)); }},
+        {"scarlett_unwrapped_private_data_value_split", "queue", nullptr, kDepGpu | kDepDll, true, true, false,
+         "Scarlett unwrapped and private-data value split",
+         [&](const CaseContext&) { return BoolResult(RunScarlettUnwrappedPrivateDataValueSplit(state)); }},
+        {"scarlett_gpu_only_ibv", "queue", nullptr, kDepGpu | kDepDll, true, true, false,
+         "Scarlett GPU-only index buffer view draw and readback",
+         [&](const CaseContext&) { return BoolResult(RunScarlettGpuOnlyIbv(state)); }},
+        {"scarlett_pipeline_stream", "pipeline", nullptr, kDepGpu | kDepDll, true, true, false,
+         "Scarlett pipeline stream creation and subobject validation",
+         [&](const CaseContext&) { return BoolResult(RunScarlettPipelineStream(state)); }},
+        {"scarlett_debug_layer", "debug", nullptr, kDepGpu | kDepDll, true, true, false,
+         "D3D12 Debug Layer copy-state and standard/extended command lists",
+         [&](const CaseContext&) { return BoolResult(RunScarlettDebugLayer(state)); }},
+        {"scarlett_debug_layer_copy_state", "debug", nullptr, kDepGpu | kDepDll, false, true, true,
+         "D3D12 Debug Layer copy-state regression only (--copy-state-only)",
+         [&](const CaseContext&) { return BoolResult(RunScarlettDebugLayerCopyState(state)); }},
+        {"scarlett_committed_clear_readback", "readback", nullptr, kDepGpu | kDepDll, true, true, false,
+         "Scarlett committed resource clear and GPU readback",
+         [&](const CaseContext&) { return BoolResult(RunScarlettCommittedClearReadback(state)); }},
+    };
 
-    ComPtr<ID3DBlob> sanitizedRootSigBlob;
-    if (passed) {
-        passed = TestRootSignatures(api, sanitizedRootSigBlob);
-    }
-
-    if (passed) {
-        passed = TestXboxCreateDevice(api, expectedVm, sanitizedRootSigBlob.Get());
-    }
-
-    if (passed) {
-        passed = TestScarlettDebugLayer(api, true);
-    }
-
-    if (passed) {
-        passed = TestScarlettCommittedClearAndReadback(api);
-    }
-
-    sanitizedRootSigBlob.Reset();
-    // Do not explicitly FreeLibrary(d3d12_xs.dll) after running the Scarlett/debug-layer
-    // Scarlett device test: its process-lifetime singletons tear down safely on process exit.
-    if (!passed) {
-        FreeLibrary(dll);
-    }
-
-    if (passed) {
+    const int rc = RunSuite(cfg, cases, argc, argv);
+    if (rc != 0 && state.dll) {
+        // Do not explicitly FreeLibrary(d3d12_xs.dll) after a passing Scarlett/debug-layer run:
+        // process-lifetime singletons tear down safely on process exit.
+        FreeLibrary(state.dll);
+    } else if (rc == 0 && state.dll) {
         std::puts("ALL TESTS PASSED: Xbox ABI and host entry verified with 0 leaks");
-        return 0;
     }
-    return 1;
+    return rc;
 }

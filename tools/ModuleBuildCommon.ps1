@@ -345,23 +345,209 @@ function Invoke-BoxPcXsTests {
     <#
     .SYNOPSIS
         Runs one or more built test executables with working directory set to $BuildDir.
+        When -TestSpecs is provided, enforces the structured N03 gate contract
+        (CASE_RESULT / SUMMARY parsing, executed > 0, fail == 0, blocked == 0,
+        mandatory_skip == 0, and mandatory dependency gates).
     #>
     param(
         [Parameter(Mandatory)][string]$BuildDir,
-        [Parameter(Mandatory)][string[]]$Executables,
-        [string[]]$Arguments = @()
+        [string[]]$Executables = @(),
+        [hashtable[]]$TestSpecs = @(),
+        [string[]]$Arguments = @(),
+        [ValidateSet('default', 'cpu', 'gpu', 'full', 'strict')]
+        [string]$GateProfile = 'default',
+        [switch]$RequireGpu,
+        [switch]$RequireXmem,
+        [switch]$RequireSdk
     )
+
+    $resolvedSpecs = [System.Collections.Generic.List[hashtable]]::new()
+    if ($null -ne $TestSpecs -and @($TestSpecs).Count -gt 0) {
+        foreach ($spec in @($TestSpecs)) {
+            $resolvedSpecs.Add($spec)
+        }
+    } elseif ($null -ne $Executables -and @($Executables).Count -gt 0) {
+        foreach ($exeRel in @($Executables)) {
+            $resolvedSpecs.Add(@{
+                Exe              = $exeRel
+                StructuredRunner = $false
+                Requires         = @()
+            })
+        }
+    } else {
+        throw 'Invoke-BoxPcXsTests requires either -Executables or -TestSpecs.'
+    }
+
+    $callerArgs = @(if ($null -ne $Arguments) { $Arguments })
+    $isDiscoveryOnly = $false
+    foreach ($a in $callerArgs) {
+        if ($a -in @('--list', '--help', '-h')) {
+            $isDiscoveryOnly = $true
+            break
+        }
+    }
+
+    $totalSuites = 0
+    $totalExecuted = 0
+    $totalPass = 0
+    $totalFail = 0
+    $totalSkip = 0
+    $totalBlocked = 0
+    $totalMandatorySkip = 0
+    $structuredSuites = 0
 
     Push-Location -LiteralPath $BuildDir
     try {
-        foreach ($exeRel in $Executables) {
-            & (Join-Path $BuildDir $exeRel) @Arguments
-            if ($LASTEXITCODE -ne 0) {
-                throw "$exeRel failed with exit code $LASTEXITCODE."
+        foreach ($spec in $resolvedSpecs) {
+            $exeRel = [string]$spec['Exe']
+            $structured = ($spec.ContainsKey('StructuredRunner') -and [bool]$spec['StructuredRunner'])
+            $requires = @(if ($spec.ContainsKey('Requires') -and $null -ne $spec['Requires']) { $spec['Requires'] })
+
+            $effectiveArgs = [System.Collections.Generic.List[string]]::new()
+            foreach ($a in $callerArgs) {
+                $effectiveArgs.Add([string]$a)
             }
+
+            if ($structured -and -not $isDiscoveryOnly) {
+                $hasCallerArgs = ($callerArgs.Count -gt 0)
+                $addFlag = {
+                    param([string]$flag)
+                    if ($effectiveArgs -notcontains $flag) {
+                        $effectiveArgs.Add($flag)
+                    }
+                }
+                if ($GateProfile -eq 'strict') {
+                    & $addFlag '--require'
+                } else {
+                    if ($RequireGpu -or (($GateProfile -in @('default', 'gpu', 'full')) -and -not $hasCallerArgs -and ('gpu' -in $requires))) {
+                        & $addFlag '--require-gpu'
+                    }
+                    if ($RequireXmem -or (($GateProfile -eq 'full') -and -not $hasCallerArgs -and ('xmem' -in $requires))) {
+                        & $addFlag '--require-xmem'
+                    }
+                    if ($RequireSdk -or (-not $hasCallerArgs -and ('sdk' -in $requires))) {
+                        & $addFlag '--require-sdk'
+                    }
+                }
+            }
+
+            $exePath = Join-Path $BuildDir $exeRel
+            $capturedLines = [System.Collections.Generic.List[string]]::new()
+            $prevEap = $ErrorActionPreference
+            $exitCode = 0
+            try {
+                $ErrorActionPreference = 'Continue'
+                $argArray = @($effectiveArgs.ToArray())
+                & $exePath @argArray 2>&1 | ForEach-Object {
+                    $lineText = if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.ToString() } else { [string]$_ }
+                    $capturedLines.Add($lineText)
+                    Write-Host $lineText
+                }
+                $exitCode = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $prevEap
+            }
+
+            if ($exitCode -ne 0) {
+                throw "$exeRel failed with exit code $exitCode."
+            }
+
+            $totalSuites++
+            if (-not $structured -or $isDiscoveryOnly) {
+                continue
+            }
+
+            $structuredSuites++
+            $caseResults = [System.Collections.Generic.List[hashtable]]::new()
+            $summary = $null
+            foreach ($line in $capturedLines) {
+                if ($line -match '^CASE_RESULT:\s+id=(\S+)\s+outcome=(PASS|FAIL|SKIP|BLOCKED)\s+mandatory=([01])\s+deps=(\S+)\s+ms=([0-9.]+)\s+reason=(.*)$') {
+                    $caseResults.Add(@{
+                        Id        = $Matches[1]
+                        Outcome   = $Matches[2]
+                        Mandatory = ($Matches[3] -eq '1')
+                        Deps      = $Matches[4]
+                        Ms        = [double]$Matches[5]
+                        Reason    = $Matches[6]
+                    })
+                } elseif ($line -match '^SUMMARY:\s+suite=(\S+)\s+executed=(\d+)\s+pass=(\d+)\s+fail=(\d+)\s+skip=(\d+)\s+blocked=(\d+)\s+mandatory_skip=(\d+)\s+total_ms=([0-9.]+)$') {
+                    $summary = @{
+                        Suite         = $Matches[1]
+                        Executed      = [int]$Matches[2]
+                        Pass          = [int]$Matches[3]
+                        Fail          = [int]$Matches[4]
+                        Skip          = [int]$Matches[5]
+                        Blocked       = [int]$Matches[6]
+                        MandatorySkip = [int]$Matches[7]
+                        TotalMs       = [double]$Matches[8]
+                    }
+                }
+            }
+
+            if ($null -eq $summary) {
+                throw "$exeRel did not emit structured SUMMARY line (N03 gate contract violation)."
+            }
+            if ($summary['Executed'] -le 0) {
+                throw "$exeRel executed 0 cases (N03 gate contract violation)."
+            }
+            if ($summary['Fail'] -gt 0 -or $summary['Blocked'] -gt 0 -or $summary['MandatorySkip'] -gt 0) {
+                throw ("$exeRel failed N03 gate: fail=$($summary['Fail']) blocked=$($summary['Blocked']) " +
+                       "mandatory_skip=$($summary['MandatorySkip']).")
+            }
+
+            $badCases = [System.Collections.Generic.List[string]]::new()
+            $executedCaseRows = 0
+            foreach ($cr in $caseResults) {
+                if ($cr['Id'] -like '__fixture_*__') {
+                    if ($cr['Outcome'] -ne 'PASS') {
+                        $badCases.Add("$($cr['Id'])=$($cr['Outcome'])")
+                    }
+                    continue
+                }
+                $executedCaseRows++
+                if ($cr['Outcome'] -in @('FAIL', 'BLOCKED')) {
+                    $badCases.Add("$($cr['Id'])=$($cr['Outcome'])")
+                } elseif ($cr['Outcome'] -eq 'SKIP') {
+                    if ($cr['Mandatory'] -or $GateProfile -eq 'strict') {
+                        $badCases.Add("$($cr['Id'])=SKIP($($cr['Reason']))")
+                    } else {
+                        $depTokens = @($cr['Deps'] -split '\+')
+                        $blockedReq = @($depTokens | Where-Object {
+                            ($_ -eq 'gpu' -and ($RequireGpu -or $GateProfile -in @('gpu', 'full'))) -or
+                            ($_ -eq 'xmem' -and ($RequireXmem -or $GateProfile -eq 'full')) -or
+                            ($_ -eq 'sdk' -and $RequireSdk)
+                        })
+                        if ($blockedReq.Count -gt 0) {
+                            $badCases.Add("$($cr['Id'])=SKIP_REQUIRED[$($blockedReq -join ',')]")
+                        }
+                    }
+                }
+            }
+            if ($executedCaseRows -ne $summary['Executed']) {
+                throw "$exeRel CASE_RESULT count ($executedCaseRows) does not match SUMMARY executed=$($summary['Executed'])."
+            }
+            if ($badCases.Count -gt 0) {
+                throw "$exeRel failed N03 per-case gate: $($badCases -join ', ')."
+            }
+            if ($GateProfile -eq 'strict' -and $summary['Skip'] -gt 0) {
+                throw "$exeRel reported $($summary['Skip']) skipped case(s) under -Gate strict."
+            }
+
+            $totalExecuted += $summary['Executed']
+            $totalPass += $summary['Pass']
+            $totalFail += $summary['Fail']
+            $totalSkip += $summary['Skip']
+            $totalBlocked += $summary['Blocked']
+            $totalMandatorySkip += $summary['MandatorySkip']
         }
     } finally {
         Pop-Location
+    }
+
+    if ($structuredSuites -gt 0 -and -not $isDiscoveryOnly) {
+        Write-Host ("[gate:$GateProfile] suites=$totalSuites (structured=$structuredSuites) " +
+                    "executed=$totalExecuted pass=$totalPass fail=$totalFail skip=$totalSkip " +
+                    "blocked=$totalBlocked mandatory_skip=$totalMandatorySkip")
     }
 }
 

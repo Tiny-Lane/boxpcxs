@@ -3,6 +3,7 @@
 #include "d3d12_xs_abi.h"
 #include "memory/scarlett_mapped_identity.h"
 #include "translated/compute_resource_access.h"
+#include "test_common_runner.h"
 
 // The queue-sync executable links only the submission object. Exercise the
 // production recorders in this test TU without changing that build target.
@@ -11,9 +12,12 @@
 
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <thread>
+#include <vector>
 
 using Microsoft::WRL::ComPtr;
 
@@ -956,56 +960,199 @@ static bool TestPhysicalLayoutSubmission(ID3D12Device& device, HMODULE xmem)
         VirtualFree(writer, 0u, MEM_RELEASE) && free(1u, pfns + 1u) && free(1u, &replacement);
 }
 
+namespace {
+
+HMODULE TryLoadXMemDll(const std::wstring& explicitPath)
+{
+    if (!explicitPath.empty()) {
+        return ::LoadLibraryW(explicitPath.c_str());
+    }
+    if (HMODULE existing = ::GetModuleHandleW(L"xmem.dll")) {
+        return existing;
+    }
+    std::vector<std::wstring> candidates;
+    wchar_t exeBuf[MAX_PATH]{};
+    const DWORD exeLen = ::GetModuleFileNameW(nullptr, exeBuf, MAX_PATH);
+    if (exeLen > 0u && exeLen < MAX_PATH) {
+        std::wstring exeDir(exeBuf, exeLen);
+        const size_t slash = exeDir.find_last_of(L"\\/");
+        if (slash != std::wstring::npos) {
+            exeDir.resize(slash + 1u);
+            candidates.push_back(exeDir + L"xmem.dll");
+            candidates.push_back(exeDir + L"..\\bin\\xmem.dll");
+            candidates.push_back(exeDir + L"..\\..\\bin\\xmem.dll");
+            candidates.push_back(exeDir + L"..\\..\\xmem\\build\\xmem.dll");
+            candidates.push_back(exeDir + L"..\\..\\..\\xmem\\build\\xmem.dll");
+        }
+    }
+    candidates.push_back(L"..\\..\\xmem\\build\\xmem.dll");
+    candidates.push_back(L"xmem.dll");
+    candidates.push_back(L"..\\bin\\xmem.dll");
+    candidates.push_back(L"..\\..\\bin\\xmem.dll");
+    candidates.push_back(L"boxpcxs\\bin\\xmem.dll");
+    candidates.push_back(L"boxpcxs\\xmem\\build\\xmem.dll");
+    for (const auto& candidate : candidates) {
+        if (HMODULE mod = ::LoadLibraryW(candidate.c_str())) {
+            return mod;
+        }
+    }
+    return nullptr;
+}
+
+using pc_compat::test_runner::CaseContext;
+using pc_compat::test_runner::CaseResult;
+
+ID3D12Device* FixtureDevice(const CaseContext& ctx) noexcept
+{
+    return static_cast<ID3D12Device*>(ctx.userData);
+}
+
+CaseResult RunBoolCase(bool ok, const char* passMsg, const char* failMsg)
+{
+    std::puts(ok ? passMsg : failMsg);
+    return ok ? CaseResult::Pass() : CaseResult::Fail(failMsg);
+}
+
+CaseResult RunPhysicalLayoutSubmission(const CaseContext& ctx)
+{
+    const std::string& xmemUtf8 = ctx.options ? ctx.options->xmemPath : std::string{};
+    const std::wstring xmemWide = pc_compat::test_runner::Utf8ToWide(xmemUtf8);
+    HMODULE xmem = TryLoadXMemDll(xmemWide);
+    if (!xmem) {
+        if (!xmemUtf8.empty()) {
+            std::puts("FAIL: XMem alias admission or GPU fence retention (explicit xmem.dll failed)");
+            return CaseResult::Fail("failed to load explicit xmem.dll: " + xmemUtf8);
+        }
+        return CaseResult::Skip("xmem.dll not found (pass --xmem <path> or --require-xmem)");
+    }
+    const bool ok = TestPhysicalLayoutSubmission(*FixtureDevice(ctx), xmem);
+    // Keep xmem.dll loaded until process exit: mapped identity caches exported function pointers.
+    return RunBoolCase(ok,
+        "PASS: XMem alias admission, GPU fence retention, and timestamp batch snapshots",
+        "FAIL: XMem alias admission or GPU fence retention");
+}
+
+} // namespace
+
 int main(int argc, char** argv)
 {
-    const HMODULE d3d = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    const auto create = d3d ? std::bit_cast<decltype(&D3D12CreateDevice)>(
-        GetProcAddress(d3d, "D3D12CreateDevice")) : nullptr;
+    using namespace pc_compat::test_runner;
+
     ComPtr<ID3D12Device> device;
-    if (!create || FAILED(create(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.GetAddressOf()))))
-        return 1;
-    if (argc == 2 && std::strcmp(argv[1], "--physical-layout-submission") == 0) {
-        HMODULE xmem = LoadLibraryW(L"..\\..\\xmem\\build\\xmem.dll");
-        if (!xmem) xmem = LoadLibraryW(L"xmem.dll");
-        const bool layout = xmem && TestPhysicalLayoutSubmission(*device.Get(), xmem);
-        if (xmem) FreeLibrary(xmem);
-        std::puts(layout ? "PASS: XMem alias admission, GPU fence retention, and timestamp batch snapshots"
-                         : "FAIL: XMem alias admission or GPU fence retention");
-        return layout ? 0 : 1;
-    }
-    const bool textureState = TestTextureStateAndAliasEpoch(*device.Get());
-    std::puts(textureState ? "PASS: texture transitions and alias epoch reuse" : "FAIL: texture state or alias epoch");
-    const bool ownership = TestGpuOwnership(*device.Get());
-    std::puts(ownership ? "PASS: GPU ownership and bounded publication epoch" : "FAIL: GPU ownership or publication epoch");
-    const bool crossQueue = TestCrossQueuePublication(*device.Get());
-    std::puts(crossQueue ? "PASS: cross-queue CPU publication ordering and failure" : "FAIL: cross-queue publication");
-    const bool compute = TestDrainDependency(device.Get(), D3D12_COMMAND_LIST_TYPE_COMPUTE, false);
-    std::puts(compute ? "PASS: graphics drain permits delayed compute producer"
-                      : "FAIL: graphics drain / compute dependency");
-    const bool copy = TestDrainDependency(device.Get(), D3D12_COMMAND_LIST_TYPE_COPY, true);
-    std::puts(copy ? "PASS: graphics suspend permits delayed copy producer and resumes"
-                   : "FAIL: graphics suspend / copy dependency");
-    const bool publication = TestDeferredAddressProgress(device.Get(), false);
-    std::puts(publication ? "PASS: deferred address wait releases submission and progresses without title calls"
-                          : "FAIL: deferred address wait blocked or did not progress");
-    const bool signal = TestDeferredAddressProgress(device.Get(), true);
-    std::puts(signal ? "PASS: deferred title signals return promptly and preserve publication order"
-                     : "FAIL: title signal blocked or overtook publication");
-    const bool recovery = TestFenceWaitRecovery(device.Get());
-    std::puts(recovery ? "PASS: timeout and publication failure remain distinct; native fence wait recovers"
-                       : "FAIL: fence timeout classification or recovery");
-    const bool suspendTimeout = TestDeferredAddressProgress(device.Get(), false, HeldBoundary::Suspend);
-    std::puts(suspendTimeout ? "PASS: suspend timeout retains work and can be retried" : "FAIL: suspend timeout recovery");
-    const bool listTimeout = TestDeferredAddressProgress(device.Get(), false, HeldBoundary::ListReset);
-    std::puts(listTimeout ? "PASS: list reset timeout preserves recording and can be retried" : "FAIL: list reset timeout recovery");
-    const bool allocTimeout = TestDeferredAddressProgress(device.Get(), false, HeldBoundary::AllocatorReset);
-    std::puts(allocTimeout ? "PASS: allocator reset timeout preserves recording and can be retried" : "FAIL: allocator reset timeout recovery");
-    const bool heldEventWake = TestHeldTitleFenceEventDrivenHandoff(device.Get());
-    std::puts(heldEventWake ? "PASS: held title fence wakes via event and completes GPU copy promptly"
-                            : "FAIL: held title fence event-driven handoff");
-    const bool pressureWake = TestDescriptorPressureDrainEventWake(device.Get());
-    std::puts(pressureWake ? "PASS: descriptor pressure drain wakes via fence event without blocking on stalled queue"
-                           : "FAIL: descriptor pressure drain event wake");
-    return textureState && ownership && crossQueue && compute && copy && publication && signal &&
-        recovery && suspendTimeout && listTimeout && allocTimeout && heldEventWake && pressureWake ? 0 : 1;
+    RunnerConfig cfg{};
+    cfg.suiteName = "d3d12_xs_queue_sync_test";
+    cfg.acceptXmemFlag = true;
+    cfg.legacyFlags = {
+        {"--physical-layout-submission", "physical_layout_submission", nullptr,
+         false, true, false, false, "Run XMem physical layout submission gate"},
+    };
+    cfg.beforeRun = [&](const RunOptions&, uint32_t, const std::vector<size_t>&) -> CaseResult {
+        const HMODULE d3d = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        const auto create = d3d ? std::bit_cast<decltype(&D3D12CreateDevice)>(
+            GetProcAddress(d3d, "D3D12CreateDevice")) : nullptr;
+        if (!create || FAILED(create(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.GetAddressOf())))) {
+            return CaseResult::Blocked("failed to create D3D12 device");
+        }
+        cfg.userData = device.Get();
+        return CaseResult::Pass();
+    };
+
+    const std::vector<CaseSpec> cases = {
+        {"texture_state_alias_epoch", "sync", nullptr, kDepGpu, true, false, false,
+         "Texture transitions and cross-format alias epoch reuse",
+         [](const CaseContext& ctx) {
+             return RunBoolCase(TestTextureStateAndAliasEpoch(*FixtureDevice(ctx)),
+                 "PASS: texture transitions and alias epoch reuse",
+                 "FAIL: texture state or alias epoch");
+         }},
+        {"gpu_ownership", "sync", nullptr, kDepGpu, true, false, false,
+         "GPU ownership and bounded publication epoch",
+         [](const CaseContext& ctx) {
+             return RunBoolCase(TestGpuOwnership(*FixtureDevice(ctx)),
+                 "PASS: GPU ownership and bounded publication epoch",
+                 "FAIL: GPU ownership or publication epoch");
+         }},
+        {"cross_queue_publication", "sync", nullptr, kDepGpu, true, false, false,
+         "Cross-queue CPU publication ordering and failure",
+         [](const CaseContext& ctx) {
+             return RunBoolCase(TestCrossQueuePublication(*FixtureDevice(ctx)),
+                 "PASS: cross-queue CPU publication ordering and failure",
+                 "FAIL: cross-queue publication");
+         }},
+        {"drain_compute_dependency", "drain", nullptr, kDepGpu, true, false, false,
+         "Graphics drain permits delayed compute producer",
+         [](const CaseContext& ctx) {
+             return RunBoolCase(TestDrainDependency(FixtureDevice(ctx), D3D12_COMMAND_LIST_TYPE_COMPUTE, false),
+                 "PASS: graphics drain permits delayed compute producer",
+                 "FAIL: graphics drain / compute dependency");
+         }},
+        {"suspend_copy_dependency", "drain", nullptr, kDepGpu, true, false, false,
+         "Graphics suspend permits delayed copy producer and resumes",
+         [](const CaseContext& ctx) {
+             return RunBoolCase(TestDrainDependency(FixtureDevice(ctx), D3D12_COMMAND_LIST_TYPE_COPY, true),
+                 "PASS: graphics suspend permits delayed copy producer and resumes",
+                 "FAIL: graphics suspend / copy dependency");
+         }},
+        {"deferred_address_publication", "fence", nullptr, kDepGpu, true, false, false,
+         "Deferred address wait releases submission and progresses",
+         [](const CaseContext& ctx) {
+             return RunBoolCase(TestDeferredAddressProgress(FixtureDevice(ctx), false),
+                 "PASS: deferred address wait releases submission and progresses without title calls",
+                 "FAIL: deferred address wait blocked or did not progress");
+         }},
+        {"deferred_title_signal", "fence", nullptr, kDepGpu, true, false, false,
+         "Deferred title signals preserve publication order",
+         [](const CaseContext& ctx) {
+             return RunBoolCase(TestDeferredAddressProgress(FixtureDevice(ctx), true),
+                 "PASS: deferred title signals return promptly and preserve publication order",
+                 "FAIL: title signal blocked or overtook publication");
+         }},
+        {"fence_wait_recovery", "fence", nullptr, kDepGpu, true, false, false,
+         "Timeout and publication failure remain distinct; native wait recovers",
+         [](const CaseContext& ctx) {
+             return RunBoolCase(TestFenceWaitRecovery(FixtureDevice(ctx)),
+                 "PASS: timeout and publication failure remain distinct; native fence wait recovers",
+                 "FAIL: fence timeout classification or recovery");
+         }},
+        {"suspend_timeout_recovery", "timeout", nullptr, kDepGpu, true, false, false,
+         "Suspend timeout retains work and can be retried",
+         [](const CaseContext& ctx) {
+             return RunBoolCase(TestDeferredAddressProgress(FixtureDevice(ctx), false, HeldBoundary::Suspend),
+                 "PASS: suspend timeout retains work and can be retried",
+                 "FAIL: suspend timeout recovery");
+         }},
+        {"list_reset_timeout_recovery", "timeout", nullptr, kDepGpu, true, false, false,
+         "List reset timeout preserves recording and can be retried",
+         [](const CaseContext& ctx) {
+             return RunBoolCase(TestDeferredAddressProgress(FixtureDevice(ctx), false, HeldBoundary::ListReset),
+                 "PASS: list reset timeout preserves recording and can be retried",
+                 "FAIL: list reset timeout recovery");
+         }},
+        {"allocator_reset_timeout_recovery", "timeout", nullptr, kDepGpu, true, false, false,
+         "Allocator reset timeout preserves recording and can be retried",
+         [](const CaseContext& ctx) {
+             return RunBoolCase(TestDeferredAddressProgress(FixtureDevice(ctx), false, HeldBoundary::AllocatorReset),
+                 "PASS: allocator reset timeout preserves recording and can be retried",
+                 "FAIL: allocator reset timeout recovery");
+         }},
+        {"held_fence_event_wake", "event", nullptr, kDepGpu, true, false, false,
+         "Held title fence wakes via event and completes GPU copy",
+         [](const CaseContext& ctx) {
+             return RunBoolCase(TestHeldTitleFenceEventDrivenHandoff(FixtureDevice(ctx)),
+                 "PASS: held title fence wakes via event and completes GPU copy promptly",
+                 "FAIL: held title fence event-driven handoff");
+         }},
+        {"descriptor_pressure_event_wake", "event", nullptr, kDepGpu, true, false, false,
+         "Descriptor pressure drain wakes via fence event",
+         [](const CaseContext& ctx) {
+             return RunBoolCase(TestDescriptorPressureDrainEventWake(FixtureDevice(ctx)),
+                 "PASS: descriptor pressure drain wakes via fence event without blocking on stalled queue",
+                 "FAIL: descriptor pressure drain event wake");
+         }},
+        {"physical_layout_submission", "xmem", nullptr, kDepGpu | kDepXmem, true, false, false,
+         "XMem alias admission, GPU fence retention, and timestamp batch snapshots",
+         &RunPhysicalLayoutSubmission},
+    };
+
+    return RunSuite(cfg, cases, argc, argv);
 }

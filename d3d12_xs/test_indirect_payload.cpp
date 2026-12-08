@@ -3,13 +3,18 @@
 #include "translated/graphics_resource_access.h"
 #include "core/binding/root_buffer_range.h"
 #include "core/translated_gfx/direct_bindless_shadow_sync.h"
+#include "memory/scarlett_physical_budget.h"
 #include "scarlett_gpu_written_tracker.h"
+#include "test_common_runner.h"
 
 #include <array>
 #include <bit>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
 using Microsoft::WRL::ComPtr;
 using pc_compat::IndirectArgumentKind;
@@ -17,9 +22,12 @@ using pc_compat::ScarlettIndirectClampPass;
 
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); return 1; } } while (false)
 
-static HRESULT MakeBuffer(ID3D12Device* device, D3D12_HEAP_TYPE type,
-                          D3D12_RESOURCE_STATES state, UINT64 size,
-                          ID3D12Resource** out)
+namespace {
+
+HRESULT MakeBuffer(ID3D12Device* device, D3D12_HEAP_TYPE type,
+                   D3D12_RESOURCE_STATES state, UINT64 size,
+                   ID3D12Resource** out,
+                   D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE)
 {
     D3D12_HEAP_PROPERTIES heap{};
     heap.Type = type;
@@ -33,284 +41,158 @@ static HRESULT MakeBuffer(ID3D12Device* device, D3D12_HEAP_TYPE type,
     desc.MipLevels = 1;
     desc.SampleDesc.Count = 1;
     desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    desc.Flags = flags;
     return device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                                            state, nullptr, IID_PPV_ARGS(out));
+                                           state, nullptr, IID_PPV_ARGS(out));
 }
 
-static int TestPhase16DirectBindlessShadowSyncContracts(ID3D12Device* device, ID3D12CommandQueue* directQueue)
+HRESULT MakeSeededUploadBuffer(ID3D12Device* device, const void* data, UINT64 size,
+                               ID3D12Resource** out)
 {
-    namespace detail = pc_compat::d3d12_internal::translated_gfx_detail;
-
-    // 1. Source epoch policy: non-UAV static buffers ignore direct-bindless UAV
-    //    epochs while ALLOW_UNORDERED_ACCESS buffers invalidate on both known
-    //    per-resource writes and direct-bindless buffer UAV writes.
-    {
-        const uint64_t staticEp0 = detail::ComputeDirectBindlessShadowSourceEpoch(false, 7ull, 1ull);
-        const uint64_t staticEp1 = detail::ComputeDirectBindlessShadowSourceEpoch(false, 7ull, 99ull);
-        const uint64_t staticEp2 = detail::ComputeDirectBindlessShadowSourceEpoch(false, 8ull, 99ull);
-        CHECK(staticEp0 == staticEp1);
-        CHECK(staticEp2 != staticEp1);
-
-        const uint64_t dynEp0 = detail::ComputeDirectBindlessShadowSourceEpoch(true, 7ull, 1ull);
-        const uint64_t dynEp1 = detail::ComputeDirectBindlessShadowSourceEpoch(true, 7ull, 2ull);
-        const uint64_t dynEp2 = detail::ComputeDirectBindlessShadowSourceEpoch(true, 8ull, 2ull);
-        CHECK(dynEp1 != dynEp0);
-        CHECK(dynEp2 != dynEp1);
-
-        const auto& epochs = detail::GetDirectBindlessShadowSyncEpochs();
-        const uint64_t k0 = epochs.knownBufWriteEpoch.load(std::memory_order_acquire);
-        const uint64_t m0 = epochs.heapMaterializedEpoch.load(std::memory_order_acquire);
-        detail::NoteDirectBindlessKnownBufWrite();
-        detail::NoteDirectBindlessShadowHeapMaterialized();
-        CHECK(epochs.knownBufWriteEpoch.load(std::memory_order_acquire) == k0 + 1ull);
-        CHECK(epochs.heapMaterializedEpoch.load(std::memory_order_acquire) == m0 + 1ull);
-
-        // Retained shadow state is scoped to the recording, and writes invalidate across recordings.
-        auto& tls = detail::direct_bindless_shadow_detail::GetTls();
-        constexpr UINT64 listA = 0x18A00001ull;
-        constexpr UINT64 listB = 0x18B00002ull;
-        auto* const trackedSrc = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(0x18C00003u));
-        auto* const untrackedSrc = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(0x18D00004u));
-        auto* const fakeShadow = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(0x18E00005u));
-        // Known writes use the shared source set. Unknown writes are relevant
-        // once the heap publishes a shadow of a UAV-capable source.
-        {
-            auto& mutEpochs = detail::GetDirectBindlessShadowSyncEpochs();
-            std::array<uint64_t, detail::DirectBindlessShadowSyncEpochs::kTrackedSourceWords> savedMask{};
-            for (size_t w = 0u; w < savedMask.size(); ++w) {
-                savedMask[w] = mutEpochs.trackedSourceMask[w].exchange(0ull, std::memory_order_acq_rel);
-            }
-            const uint32_t savedHasUav = mutEpochs.hasAnyUavWritableShadow.exchange(0u, std::memory_order_acq_rel);
-
-            const uint64_t gk0 = mutEpochs.knownBufWriteEpoch.load(std::memory_order_acquire);
-            const uint64_t gd0 = mutEpochs.directBufUavWriteEpoch.load(std::memory_order_acquire);
-            detail::NoteDirectBindlessKnownBufWrites(&untrackedSrc, 1u);
-            CHECK(mutEpochs.knownBufWriteEpoch.load(std::memory_order_acquire) == gk0);
-            detail::NoteDirectBindlessBufUavWrite();
-            CHECK(mutEpochs.directBufUavWriteEpoch.load(std::memory_order_acquire) == gd0);
-
-            detail::direct_bindless_shadow_detail::MarkSourceTrackedGlobally(mutEpochs, trackedSrc);
-            CHECK(detail::direct_bindless_shadow_detail::MayTrackSourceGlobally(mutEpochs, trackedSrc));
-            detail::NoteDirectBindlessKnownBufWrites(&trackedSrc, 1u);
-            CHECK(mutEpochs.knownBufWriteEpoch.load(std::memory_order_acquire) == gk0 + 1ull);
-
-            mutEpochs.hasAnyUavWritableShadow.store(1u, std::memory_order_release);
-            detail::NoteDirectBindlessBufUavWrite();
-            CHECK(mutEpochs.directBufUavWriteEpoch.load(std::memory_order_acquire) == gd0 + 1ull);
-
-            mutEpochs.hasAnyUavWritableShadow.store(savedHasUav, std::memory_order_release);
-            for (size_t w = 0u; w < savedMask.size(); ++w) {
-                mutEpochs.trackedSourceMask[w].store(savedMask[w], std::memory_order_release);
-            }
-        }
-
-        // Once-per-list UMA prologue refresh sticky bit survives epoch change.
-        detail::direct_bindless_shadow_detail::RecordCleanDirectShadow(
-            tls, listA, 1ull, fakeShadow, trackedSrc, 16ull, 48ull, 100ull, /*umaRefreshed=*/true);
-        bool alreadyUma = false;
-        CHECK(detail::direct_bindless_shadow_detail::QueryCleanDirectShadow(
-            tls, listA, 1ull, fakeShadow, trackedSrc, 16ull, 48ull, 100ull, alreadyUma));
-        CHECK(alreadyUma);
-        alreadyUma = false;
-        CHECK(!detail::direct_bindless_shadow_detail::QueryCleanDirectShadow(
-            tls, listA, 1ull, fakeShadow, trackedSrc, 16ull, 48ull, 101ull, alreadyUma));
-        CHECK(alreadyUma);
-
-        // A new command list with the same local generation has never copied this range.
-        CHECK(!detail::direct_bindless_shadow_detail::QueryCleanDirectShadow(
-            tls, listB, 1ull, fakeShadow, trackedSrc, 16ull, 48ull, 100ull, alreadyUma));
-        CHECK(!alreadyUma);
-
-        // Phase 19 ShadowMetaCache hit/miss and directMirrorEp invalidation.
-        detail::direct_bindless_shadow_detail::StoreShadowMetaCache(
-            tls, fakeShadow, trackedSrc, 77ull, 4096ull, 1048576ull, false, true);
-        const auto* metaHit = detail::direct_bindless_shadow_detail::LookupShadowMetaCache(
-            tls, fakeShadow, trackedSrc, 77ull);
-        CHECK(metaHit != nullptr);
-        CHECK(metaHit->shadowWidth == 4096ull);
-        CHECK(metaHit->srcWidth == 1048576ull);
-        CHECK(!metaHit->uploadSource);
-        CHECK(metaHit->srcCanBeUavWritten);
-        CHECK(detail::direct_bindless_shadow_detail::LookupShadowMetaCache(
-            tls, fakeShadow, trackedSrc, 78ull) == nullptr);
-
-        // Phase 23: MergeCachedReadOnlyShadow expands copyBytes to the max span when
-        // multiple slots share a bucket-aligned shadow buffer at the same (src, offset),
-        // and never drops entries with distinct (src, offset).
-        {
-            using CachedShadow = detail::direct_bindless_shadow_detail::CachedReadOnlyShadow;
-            std::vector<CachedShadow> merged;
-            const CachedShadow smallSpan{fakeShadow, trackedSrc, 16ull, 12ull, false, true};
-            const CachedShadow largeSpan{fakeShadow, trackedSrc, 16ull, 48ull, false, true};
-            const CachedShadow diffOffset{fakeShadow, trackedSrc, 80ull, 24ull, false, true};
-            CHECK(!detail::direct_bindless_shadow_detail::MergeCachedReadOnlyShadow(merged, smallSpan));
-            merged.push_back(smallSpan);
-            CHECK(detail::direct_bindless_shadow_detail::MergeCachedReadOnlyShadow(merged, largeSpan));
-            CHECK(merged.size() == 1u);
-            CHECK(merged[0].copyBytes == 48ull);
-            CHECK(!detail::direct_bindless_shadow_detail::MergeCachedReadOnlyShadow(merged, diffOffset));
-            merged.push_back(diffOffset);
-            CHECK(merged.size() == 2u);
-        }
+    ComPtr<ID3D12Resource> buf;
+    HRESULT hr = MakeBuffer(device, D3D12_HEAP_TYPE_UPLOAD,
+                            D3D12_RESOURCE_STATE_GENERIC_READ, size, buf.GetAddressOf());
+    if (FAILED(hr)) {
+        return hr;
     }
-
-    // 2. Real GPU batched unaligned shadow copy (+16B and +80B slices sharing the
-    //    same DEFAULT ALLOW_UNORDERED_ACCESS source arena) using
-    //    RecordBatchedReadOnlyBufferShadowCopies with a global UAV barrier and
-    //    deduplicated source transition.
-    {
-        ComPtr<ID3D12Resource> uploadSrc;
-        ComPtr<ID3D12Resource> gpuSkinArena;
-        ComPtr<ID3D12Resource> shadowBufA;
-        ComPtr<ID3D12Resource> shadowBufB;
-        ComPtr<ID3D12Resource> readbackBuf;
-        CHECK(SUCCEEDED(MakeBuffer(device, D3D12_HEAP_TYPE_UPLOAD,
-            D3D12_RESOURCE_STATE_GENERIC_READ, 256ull, &uploadSrc)));
-        {
-            D3D12_HEAP_PROPERTIES defHeap{};
-            defHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
-            defHeap.CreationNodeMask = 1u;
-            defHeap.VisibleNodeMask = 1u;
-            D3D12_RESOURCE_DESC desc{};
-            desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-            desc.Width = 256ull;
-            desc.Height = 1u;
-            desc.DepthOrArraySize = 1u;
-            desc.MipLevels = 1u;
-            desc.SampleDesc.Count = 1u;
-            desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-            desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-            CHECK(SUCCEEDED(device->CreateCommittedResource(
-                &defHeap, D3D12_HEAP_FLAG_NONE, &desc,
-                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&gpuSkinArena))));
-            desc.Width = 48ull;
-            desc.Flags = D3D12_RESOURCE_FLAG_NONE;
-            CHECK(SUCCEEDED(device->CreateCommittedResource(
-                &defHeap, D3D12_HEAP_FLAG_NONE, &desc,
-                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&shadowBufA))));
-            CHECK(SUCCEEDED(device->CreateCommittedResource(
-                &defHeap, D3D12_HEAP_FLAG_NONE, &desc,
-                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&shadowBufB))));
-        }
-        CHECK(SUCCEEDED(MakeBuffer(device, D3D12_HEAP_TYPE_READBACK,
-            D3D12_RESOURCE_STATE_COPY_DEST, 96ull, &readbackBuf)));
-
-        void* mapped = nullptr;
-        CHECK(SUCCEEDED(uploadSrc->Map(0u, nullptr, &mapped)) && mapped != nullptr);
-        std::memset(mapped, 0, 256u);
-        const std::array<UINT32, 12> expectedVertsA = {
-            0x3F800000u, 0x40000000u, 0x40400000u,
-            0x40800000u, 0x40A00000u, 0x40C00000u,
-            0x40E00000u, 0x41000000u, 0x41100000u,
-            0x41200000u, 0x41300000u, 0x41400000u,
-        };
-        const std::array<UINT32, 12> expectedVertsB = {
-            0x41500000u, 0x41600000u, 0x41700000u,
-            0x41800000u, 0x41880000u, 0x41900000u,
-            0x41980000u, 0x41A00000u, 0x41A80000u,
-            0x41B00000u, 0x41B80000u, 0x41C00000u,
-        };
-        std::memcpy(static_cast<uint8_t*>(mapped) + 16u, expectedVertsA.data(), sizeof(expectedVertsA));
-        std::memcpy(static_cast<uint8_t*>(mapped) + 80u, expectedVertsB.data(), sizeof(expectedVertsB));
-        // Phase 23: store a non-zero stale-VRAM poison pattern at +192B to simulate
-        // recycled shadow buffers from free-lists before first sync.
-        std::array<UINT32, 12> stalePoison{};
-        stalePoison.fill(0xDEADBEEFu);
-        std::memcpy(static_cast<uint8_t*>(mapped) + 192u, stalePoison.data(), sizeof(stalePoison));
-        uploadSrc->Unmap(0u, nullptr);
-
-        ComPtr<ID3D12CommandAllocator> alloc;
-        ComPtr<ID3D12GraphicsCommandList> cmdList;
-        ComPtr<ID3D12Fence> fence;
-        CHECK(SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc))));
-        CHECK(SUCCEEDED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&cmdList))));
-        CHECK(SUCCEEDED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))));
-
-        // Seed GPU-written DEFAULT UAV arena at unaligned offsets +16B and +80B,
-        // and pre-poison both shadows with stale non-zero bytes to verify full overwrite.
-        D3D12_RESOURCE_BARRIER seedPre[3]{};
-        seedPre[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        seedPre[0].Transition = {gpuSkinArena.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
-        seedPre[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        seedPre[1].Transition = {shadowBufA.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
-        seedPre[2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        seedPre[2].Transition = {shadowBufB.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
-        cmdList->ResourceBarrier(3u, seedPre);
-        cmdList->CopyBufferRegion(gpuSkinArena.Get(), 0ull, uploadSrc.Get(), 0ull, 256ull);
-        cmdList->CopyBufferRegion(shadowBufA.Get(), 0ull, uploadSrc.Get(), 192ull, 48ull);
-        cmdList->CopyBufferRegion(shadowBufB.Get(), 0ull, uploadSrc.Get(), 192ull, 48ull);
-        D3D12_RESOURCE_BARRIER seedPost[3] = {seedPre[0], seedPre[1], seedPre[2]};
-        for (auto& b : seedPost) {
-            b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-            b.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
-        }
-        cmdList->ResourceBarrier(3u, seedPost);
-
-        // Sync both unaligned shadows in one batched call sharing gpuSkinArena.
-        const std::array<pc_compat::binding_common::PendingReadOnlyBufferShadowCopy, 2> copies = {{
-            {shadowBufA.Get(), gpuSkinArena.Get(), 16ull, 48ull, D3D12_RESOURCE_STATE_COMMON},
-            {shadowBufB.Get(), gpuSkinArena.Get(), 80ull, 48ull, D3D12_RESOURCE_STATE_COMMON},
-        }};
-        std::vector<D3D12_RESOURCE_BARRIER> preBarriers;
-        std::vector<D3D12_RESOURCE_BARRIER> postBarriers;
-        CHECK(SUCCEEDED(pc_compat::binding_common::RecordBatchedReadOnlyBufferShadowCopies(
-            cmdList.Get(), copies.data(), copies.size(), /*needUavBarrier=*/true,
-            preBarriers, postBarriers)));
-        // 1 UAV(nullptr) + 2 shadows + 1 deduplicated shared source = 4 pre, 3 post.
-        CHECK(preBarriers.size() == 4u);
-        CHECK(preBarriers[0].Type == D3D12_RESOURCE_BARRIER_TYPE_UAV);
-        CHECK(preBarriers[0].UAV.pResource == nullptr);
-        CHECK(postBarriers.size() == 3u);
-
-        // Read back both synced shadows to verify exact payloads.
-        D3D12_RESOURCE_BARRIER rbPre[2]{};
-        rbPre[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        rbPre[0].Transition = {shadowBufA.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE};
-        rbPre[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        rbPre[1].Transition = {shadowBufB.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE};
-        cmdList->ResourceBarrier(2u, rbPre);
-        cmdList->CopyBufferRegion(readbackBuf.Get(), 0ull, shadowBufA.Get(), 0ull, 48ull);
-        cmdList->CopyBufferRegion(readbackBuf.Get(), 48ull, shadowBufB.Get(), 0ull, 48ull);
-        D3D12_RESOURCE_BARRIER rbPost[2] = {rbPre[0], rbPre[1]};
-        rbPost[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
-        rbPost[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
-        rbPost[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
-        rbPost[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
-        cmdList->ResourceBarrier(2u, rbPost);
-
-        CHECK(SUCCEEDED(cmdList->Close()));
-        ID3D12CommandList* lists[] = {cmdList.Get()};
-        directQueue->ExecuteCommandLists(1u, lists);
-        CHECK(SUCCEEDED(directQueue->Signal(fence.Get(), 1ull)));
-        HANDLE ev = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        CHECK(ev != nullptr);
-        if (fence->GetCompletedValue() < 1ull) {
-            CHECK(SUCCEEDED(fence->SetEventOnCompletion(1ull, ev)));
-            CHECK(::WaitForSingleObject(ev, 10000u) == WAIT_OBJECT_0);
-        }
-        ::CloseHandle(ev);
-
-        void* rbMapped = nullptr;
-        D3D12_RANGE readRange{0u, 96u};
-        CHECK(SUCCEEDED(readbackBuf->Map(0u, &readRange, &rbMapped)) && rbMapped != nullptr);
-        std::array<UINT32, 12> actualVertsA{};
-        std::array<UINT32, 12> actualVertsB{};
-        std::memcpy(actualVertsA.data(), rbMapped, sizeof(actualVertsA));
-        std::memcpy(actualVertsB.data(), static_cast<const uint8_t*>(rbMapped) + 48u, sizeof(actualVertsB));
-        D3D12_RANGE emptyWrite{0u, 0u};
-        readbackBuf->Unmap(0u, &emptyWrite);
-        CHECK(actualVertsA == expectedVertsA);
-        CHECK(actualVertsB == expectedVertsB);
+    const D3D12_RANGE noRead{0u, 0u};
+    void* mapped = nullptr;
+    hr = buf->Map(0u, &noRead, &mapped);
+    if (FAILED(hr) || !mapped) {
+        return FAILED(hr) ? hr : E_FAIL;
     }
-    return 0;
+    std::memcpy(mapped, data, static_cast<size_t>(size));
+    buf->Unmap(0u, nullptr);
+    *out = buf.Detach();
+    return S_OK;
 }
 
-static int TestPhase15RootVaAndTrackerContracts()
+void CopyCommonToReadback(ID3D12GraphicsCommandList* list, ID3D12Resource* readback,
+                          ID3D12Resource* res, UINT dstOffset, UINT bytes)
+{
+    D3D12_RESOURCE_BARRIER transition{};
+    transition.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    transition.Transition = {res, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                             D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    list->ResourceBarrier(1u, &transition);
+    list->CopyBufferRegion(readback, dstOffset, res, 0u, bytes);
+    std::swap(transition.Transition.StateBefore, transition.Transition.StateAfter);
+    list->ResourceBarrier(1u, &transition);
+}
+
+struct IndirectPayloadGpuFixture {
+    HMODULE d3d12Dll = nullptr;
+    ComPtr<ID3D12Device> device;
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12Fence> fence;
+    std::unique_ptr<ScarlettIndirectClampPass> pass;
+    UINT64 nextFenceValue = 1ull;
+    bool initialized = false;
+    bool initAttempted = false;
+    bool listClosed = true;
+    pc_compat::test_runner::CaseResult initResult = pc_compat::test_runner::CaseResult::Pass();
+
+    void Reset() noexcept
+    {
+        pass.reset();
+        fence.Reset();
+        list.Reset();
+        allocator.Reset();
+        queue.Reset();
+        device.Reset();
+        if (d3d12Dll) {
+            FreeLibrary(d3d12Dll);
+            d3d12Dll = nullptr;
+        }
+        initialized = false;
+        listClosed = true;
+    }
+
+    ~IndirectPayloadGpuFixture()
+    {
+        Reset();
+    }
+
+    pc_compat::test_runner::CaseResult EnsureInitialized()
+    {
+        using pc_compat::test_runner::CaseResult;
+        if (initAttempted) {
+            return initResult;
+        }
+        initAttempted = true;
+        d3d12Dll = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        const auto create = d3d12Dll ? std::bit_cast<decltype(&D3D12CreateDevice)>(
+            GetProcAddress(d3d12Dll, "D3D12CreateDevice")) : nullptr;
+        if (!create || FAILED(create(nullptr, D3D_FEATURE_LEVEL_11_0,
+                                     IID_PPV_ARGS(device.GetAddressOf())))) {
+            Reset();
+            initResult = CaseResult::Skip("D3D12 device unavailable");
+            return initResult;
+        }
+        D3D12_COMMAND_QUEUE_DESC qd{};
+        if (FAILED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(queue.GetAddressOf()))) ||
+            FAILED(device->CreateCommandAllocator(
+                D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(allocator.GetAddressOf()))) ||
+            FAILED(device->CreateCommandList(
+                0u, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(),
+                nullptr, IID_PPV_ARGS(list.GetAddressOf()))) ||
+            FAILED(list->Close()) ||
+            FAILED(device->CreateFence(
+                0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf())))) {
+            Reset();
+            initResult = CaseResult::Fail("D3D12 fixture object creation failed");
+            return initResult;
+        }
+        listClosed = true;
+        pass = std::make_unique<ScarlettIndirectClampPass>(
+            device.Get(), /*diagnosticBudget=*/true, /*sampleMesh=*/true);
+        initialized = true;
+        initResult = CaseResult::Pass();
+        return initResult;
+    }
+
+    int BeginCommandList()
+    {
+        if (!listClosed) {
+            CHECK(SUCCEEDED(list->Close()));
+            listClosed = true;
+        }
+        CHECK(SUCCEEDED(allocator->Reset()));
+        CHECK(SUCCEEDED(list->Reset(allocator.Get(), nullptr)));
+        listClosed = false;
+        return 0;
+    }
+
+    int SubmitAndWait(DWORD timeoutMs = 30000u)
+    {
+        CHECK(!listClosed);
+        CHECK(SUCCEEDED(list->Close()));
+        listClosed = true;
+        ID3D12CommandList* lists[] = {list.Get()};
+        queue->ExecuteCommandLists(1u, lists);
+        const UINT64 target = nextFenceValue++;
+        CHECK(SUCCEEDED(queue->Signal(fence.Get(), target)));
+        if (fence->GetCompletedValue() < target) {
+            const HANDLE ev = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            CHECK(ev != nullptr);
+            const HRESULT hr = fence->SetEventOnCompletion(target, ev);
+            const DWORD wait = SUCCEEDED(hr) ? ::WaitForSingleObject(ev, timeoutMs) : WAIT_FAILED;
+            ::CloseHandle(ev);
+            CHECK(SUCCEEDED(hr) && wait == WAIT_OBJECT_0);
+        }
+        CHECK(fence->GetCompletedValue() >= target);
+        CHECK(SUCCEEDED(device->GetDeviceRemovedReason()));
+        return 0;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// CPU Cases (zero D3D12 device initialization)
+// ---------------------------------------------------------------------------
+
+int TestRootVaAndTrackerContracts()
 {
     // 1. Targeted buffer-UAV AdvanceWriteEpoch must not bump QueryAliasWriteEpoch
     //    on an unrelated read-only shadow source buffer (preserving compute cleanRo
@@ -364,21 +246,232 @@ static int TestPhase15RootVaAndTrackerContracts()
     return 0;
 }
 
-int main()
+int TestDirectBindlessShadowCpuContracts()
 {
-    const HMODULE dll = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    const auto create = dll ? std::bit_cast<decltype(&D3D12CreateDevice)>(
-        GetProcAddress(dll, "D3D12CreateDevice")) : nullptr;
-    ComPtr<ID3D12Device> device;
-    CHECK(create && SUCCEEDED(create(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.GetAddressOf()))));
-    ComPtr<ID3D12CommandQueue> queue;
-    D3D12_COMMAND_QUEUE_DESC qd{};
-    CHECK(SUCCEEDED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(queue.GetAddressOf()))));
-    ComPtr<ID3D12CommandAllocator> allocator;
-    ComPtr<ID3D12GraphicsCommandList> list;
-    CHECK(SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(allocator.GetAddressOf()))));
-    CHECK(SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(),
-                                             nullptr, IID_PPV_ARGS(list.GetAddressOf()))));
+    namespace detail = pc_compat::d3d12_internal::translated_gfx_detail;
+
+    // Source epoch policy: non-UAV static buffers ignore direct-bindless UAV
+    // epochs while ALLOW_UNORDERED_ACCESS buffers invalidate on both known
+    // per-resource writes and direct-bindless buffer UAV writes.
+    const uint64_t staticEp0 = detail::ComputeDirectBindlessShadowSourceEpoch(false, 7ull, 1ull);
+    const uint64_t staticEp1 = detail::ComputeDirectBindlessShadowSourceEpoch(false, 7ull, 99ull);
+    const uint64_t staticEp2 = detail::ComputeDirectBindlessShadowSourceEpoch(false, 8ull, 99ull);
+    CHECK(staticEp0 == staticEp1);
+    CHECK(staticEp2 != staticEp1);
+
+    const uint64_t dynEp0 = detail::ComputeDirectBindlessShadowSourceEpoch(true, 7ull, 1ull);
+    const uint64_t dynEp1 = detail::ComputeDirectBindlessShadowSourceEpoch(true, 7ull, 2ull);
+    const uint64_t dynEp2 = detail::ComputeDirectBindlessShadowSourceEpoch(true, 8ull, 2ull);
+    CHECK(dynEp1 != dynEp0);
+    CHECK(dynEp2 != dynEp1);
+
+    const auto& epochs = detail::GetDirectBindlessShadowSyncEpochs();
+    const uint64_t k0 = epochs.knownBufWriteEpoch.load(std::memory_order_acquire);
+    const uint64_t m0 = epochs.heapMaterializedEpoch.load(std::memory_order_acquire);
+    detail::NoteDirectBindlessKnownBufWrite();
+    detail::NoteDirectBindlessShadowHeapMaterialized();
+    CHECK(epochs.knownBufWriteEpoch.load(std::memory_order_acquire) == k0 + 1ull);
+    CHECK(epochs.heapMaterializedEpoch.load(std::memory_order_acquire) == m0 + 1ull);
+
+    // Retained shadow state is scoped to the recording, and writes invalidate across recordings.
+    auto& tls = detail::direct_bindless_shadow_detail::GetTls();
+    constexpr UINT64 listA = 0x18A00001ull;
+    constexpr UINT64 listB = 0x18B00002ull;
+    auto* const trackedSrc = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(0x18C00003u));
+    auto* const untrackedSrc = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(0x18D00004u));
+    auto* const fakeShadow = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(0x18E00005u));
+
+    // Known writes use the shared source set. Unknown writes are relevant
+    // once the heap publishes a shadow of a UAV-capable source.
+    {
+        auto& mutEpochs = detail::GetDirectBindlessShadowSyncEpochs();
+        std::array<uint64_t, detail::DirectBindlessShadowSyncEpochs::kTrackedSourceWords> savedMask{};
+        for (size_t w = 0u; w < savedMask.size(); ++w) {
+            savedMask[w] = mutEpochs.trackedSourceMask[w].exchange(0ull, std::memory_order_acq_rel);
+        }
+        const uint32_t savedHasUav = mutEpochs.hasAnyUavWritableShadow.exchange(0u, std::memory_order_acq_rel);
+
+        const uint64_t gk0 = mutEpochs.knownBufWriteEpoch.load(std::memory_order_acquire);
+        const uint64_t gd0 = mutEpochs.directBufUavWriteEpoch.load(std::memory_order_acquire);
+        detail::NoteDirectBindlessKnownBufWrites(&untrackedSrc, 1u);
+        CHECK(mutEpochs.knownBufWriteEpoch.load(std::memory_order_acquire) == gk0);
+        detail::NoteDirectBindlessBufUavWrite();
+        CHECK(mutEpochs.directBufUavWriteEpoch.load(std::memory_order_acquire) == gd0);
+
+        detail::direct_bindless_shadow_detail::MarkSourceTrackedGlobally(mutEpochs, trackedSrc);
+        CHECK(detail::direct_bindless_shadow_detail::MayTrackSourceGlobally(mutEpochs, trackedSrc));
+        detail::NoteDirectBindlessKnownBufWrites(&trackedSrc, 1u);
+        CHECK(mutEpochs.knownBufWriteEpoch.load(std::memory_order_acquire) == gk0 + 1ull);
+
+        mutEpochs.hasAnyUavWritableShadow.store(1u, std::memory_order_release);
+        detail::NoteDirectBindlessBufUavWrite();
+        CHECK(mutEpochs.directBufUavWriteEpoch.load(std::memory_order_acquire) == gd0 + 1ull);
+
+        mutEpochs.hasAnyUavWritableShadow.store(savedHasUav, std::memory_order_release);
+        for (size_t w = 0u; w < savedMask.size(); ++w) {
+            mutEpochs.trackedSourceMask[w].store(savedMask[w], std::memory_order_release);
+        }
+    }
+
+    // Once-per-list UMA prologue refresh sticky bit survives epoch change.
+    detail::direct_bindless_shadow_detail::RecordCleanDirectShadow(
+        tls, listA, 1ull, fakeShadow, trackedSrc, 16ull, 48ull, 100ull, /*umaRefreshed=*/true);
+    bool alreadyUma = false;
+    CHECK(detail::direct_bindless_shadow_detail::QueryCleanDirectShadow(
+        tls, listA, 1ull, fakeShadow, trackedSrc, 16ull, 48ull, 100ull, alreadyUma));
+    CHECK(alreadyUma);
+    alreadyUma = false;
+    CHECK(!detail::direct_bindless_shadow_detail::QueryCleanDirectShadow(
+        tls, listA, 1ull, fakeShadow, trackedSrc, 16ull, 48ull, 101ull, alreadyUma));
+    CHECK(alreadyUma);
+
+    // A new command list with the same local generation has never copied this range.
+    CHECK(!detail::direct_bindless_shadow_detail::QueryCleanDirectShadow(
+        tls, listB, 1ull, fakeShadow, trackedSrc, 16ull, 48ull, 100ull, alreadyUma));
+    CHECK(!alreadyUma);
+
+    // ShadowMetaCache hit/miss and directMirrorEp invalidation.
+    detail::direct_bindless_shadow_detail::StoreShadowMetaCache(
+        tls, fakeShadow, trackedSrc, 77ull, 4096ull, 1048576ull, false, true);
+    const auto* metaHit = detail::direct_bindless_shadow_detail::LookupShadowMetaCache(
+        tls, fakeShadow, trackedSrc, 77ull);
+    CHECK(metaHit != nullptr);
+    CHECK(metaHit->shadowWidth == 4096ull);
+    CHECK(metaHit->srcWidth == 1048576ull);
+    CHECK(!metaHit->uploadSource);
+    CHECK(metaHit->srcCanBeUavWritten);
+    CHECK(detail::direct_bindless_shadow_detail::LookupShadowMetaCache(
+        tls, fakeShadow, trackedSrc, 78ull) == nullptr);
+
+    // MergeCachedReadOnlyShadow expands copyBytes to the max span when multiple slots
+    // share a bucket-aligned shadow buffer at the same (src, offset), and preserves distinct offsets.
+    {
+        using CachedShadow = detail::direct_bindless_shadow_detail::CachedReadOnlyShadow;
+        std::vector<CachedShadow> merged;
+        const CachedShadow smallSpan{fakeShadow, trackedSrc, 16ull, 12ull, false, true};
+        const CachedShadow largeSpan{fakeShadow, trackedSrc, 16ull, 48ull, false, true};
+        const CachedShadow diffOffset{fakeShadow, trackedSrc, 80ull, 24ull, false, true};
+        CHECK(!detail::direct_bindless_shadow_detail::MergeCachedReadOnlyShadow(merged, smallSpan));
+        merged.push_back(smallSpan);
+        CHECK(detail::direct_bindless_shadow_detail::MergeCachedReadOnlyShadow(merged, largeSpan));
+        CHECK(merged.size() == 1u);
+        CHECK(merged[0].copyBytes == 48ull);
+        CHECK(!detail::direct_bindless_shadow_detail::MergeCachedReadOnlyShadow(merged, diffOffset));
+        merged.push_back(diffOffset);
+        CHECK(merged.size() == 2u);
+    }
+    return 0;
+}
+
+int TestPhysicalBudgetStreamedAccountingCpu()
+{
+    using namespace pc_compat::physical_budget;
+
+    // 1. H04 implicit reconciliation: whole placed texture heap tagged via
+    //    TagStreamedSubHeap (streamedHeapTotal_) + logical SRV texture bytes
+    //    recorded via RecordSrvTextureAlloc/Free (Pool::Streamed/Card) must
+    //    never double-count placed bytes as both Streamed usage and free heap space.
+    {
+        PhysicalMemoryAccount acct{};
+        acct.RecordStreamedHeapAlloc(64ull * kMiB);
+        acct.AddPoolBytes(PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card, 40ull * kMiB);
+
+        const PhysicalMemorySnapshot s1 = acct.Snapshot();
+        CHECK(s1.streamedHeapTotalBytes == 64ull * kMiB);
+        CHECK(s1.streamedHeapTakenBytes == 40ull * kMiB);
+        CHECK(s1.streamedHeapFreeBytes == 24ull * kMiB);
+        CHECK(s1.PoolBytes(PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card) == 40ull * kMiB);
+        CHECK(s1.TotalBytes(PhysicalMemoryPlace::Card) == 64ull * kMiB);
+
+        const ResourceClassBreakdown c1 =
+            s1.ComputeCardClassBreakdown(s1.TotalBytes(PhysicalMemoryPlace::Card));
+        CHECK(c1.titleDemandBytes == 40ull * kMiB);
+        CHECK(c1.cacheBytes == 24ull * kMiB);
+        CHECK(c1.placeableBytes == 0ull);
+        CHECK(c1.requiredBytes == 0ull);
+        CHECK(c1.unattributedCardBytes == 0ull);
+
+        // Standalone committed overflow past placed-heap capacity never underflows free space.
+        acct.AddPoolBytes(PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card, 36ull * kMiB);
+        const PhysicalMemorySnapshot s2 = acct.Snapshot();
+        CHECK(s2.streamedHeapTakenBytes == 64ull * kMiB);
+        CHECK(s2.streamedHeapFreeBytes == 0ull);
+        CHECK(s2.TotalBytes(PhysicalMemoryPlace::Card) == 76ull * kMiB);
+
+        // Symmetric free + OOM/underflow saturation back to exact zero.
+        acct.SubPoolBytes(PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card, 76ull * kMiB);
+        const PhysicalMemorySnapshot s3 = acct.Snapshot();
+        CHECK(s3.PoolBytes(PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card) == 0ull);
+        CHECK(s3.streamedHeapTakenBytes == 0ull);
+        CHECK(s3.streamedHeapFreeBytes == 64ull * kMiB);
+        CHECK(s3.TotalBytes(PhysicalMemoryPlace::Card) == 64ull * kMiB);
+
+        acct.RecordStreamedHeapFree(64ull * kMiB);
+        acct.SubPoolBytes(PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card, 16ull * kMiB);
+        acct.RecordStreamedHeapFree(16ull * kMiB);
+        const PhysicalMemorySnapshot s4 = acct.Snapshot();
+        CHECK(s4.streamedHeapTotalBytes == 0ull);
+        CHECK(s4.streamedHeapFreeBytes == 0ull);
+        CHECK(s4.TotalBytes(PhysicalMemoryPlace::Card) == 0ull);
+    }
+
+    // 2. H04 explicit piece tracking: mixed placed pieces (RecordStreamedPieceAlloc)
+    //    and standalone committed textures (AddPoolBytes) keep exact heap-free bytes
+    //    and exact total physical Card usage (64 MiB heap + 10 MiB standalone = 74 MiB).
+    {
+        PhysicalMemoryAccount acct{};
+        acct.RecordStreamedHeapAlloc(64ull * kMiB);
+        acct.RecordStreamedPieceAlloc(40ull * kMiB);
+        acct.AddPoolBytes(PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card, 10ull * kMiB);
+
+        const PhysicalMemorySnapshot s1 = acct.Snapshot();
+        CHECK(s1.PoolBytes(PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card) == 50ull * kMiB);
+        CHECK(s1.streamedHeapTakenBytes == 40ull * kMiB);
+        CHECK(s1.streamedHeapFreeBytes == 24ull * kMiB);
+        CHECK(s1.TotalBytes(PhysicalMemoryPlace::Card) == 74ull * kMiB);
+
+        acct.RecordStreamedPieceFree(40ull * kMiB);
+        acct.SubPoolBytes(PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card, 10ull * kMiB);
+        acct.RecordStreamedHeapFree(64ull * kMiB);
+        const PhysicalMemorySnapshot s2 = acct.Snapshot();
+        CHECK(s2.PoolBytes(PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card) == 0ull);
+        CHECK(s2.streamedHeapTakenBytes == 0ull);
+        CHECK(s2.streamedHeapFreeBytes == 0ull);
+        CHECK(s2.TotalBytes(PhysicalMemoryPlace::Card) == 0ull);
+    }
+
+    // 3. Kept-cache classification clamps strictly to Pool::Streamed/Card so Geometry
+    //    TitleDemand bytes are never misclassified as reclaimable Cache.
+    {
+        PhysicalMemoryAccount acct{};
+        acct.AddPoolBytes(PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card, 40ull * kMiB);
+        acct.AddPoolBytes(PhysicalMemoryPool::Geometry, PhysicalMemoryPlace::Card, 30ull * kMiB);
+        acct.SetKeptCacheBytes(80ull * kMiB);
+
+        const PhysicalMemorySnapshot snap = acct.Snapshot();
+        const ResourceClassBreakdown c =
+            snap.ComputeCardClassBreakdown(snap.TotalBytes(PhysicalMemoryPlace::Card));
+        CHECK(c.cacheBytes == 40ull * kMiB);
+        CHECK(c.titleDemandBytes == 30ull * kMiB);
+        CHECK(c.placeableBytes == 0ull);
+        CHECK(c.requiredBytes == 0ull);
+        CHECK(c.unattributedCardBytes == 0ull);
+    }
+
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// GPU Cases (lazy shared IndirectPayloadGpuFixture, independently runnable)
+// ---------------------------------------------------------------------------
+
+int TestIndirectDispatchAndGraphicsGpu(IndirectPayloadGpuFixture& fx)
+{
+    CHECK(fx.BeginCommandList() == 0);
+    ID3D12Device* const device = fx.device.Get();
+    ID3D12GraphicsCommandList* const list = fx.list.Get();
+    auto& pass = *fx.pass;
+    const UINT thread = GetCurrentThreadId();
 
     // Three 24-byte Xbox records. The second exceeds the protected group budget.
     // The third carries a DispatchX flag after the three dimensions.
@@ -386,32 +479,22 @@ int main()
     const UINT input[]{0xdeadbeefu, 0xffffffffu, 2u, 3u, 4u, 0xfeedfaceu,
                        0xcafebabeu, 0xffffffffu, 1024u, 1025u, 1u, 0xfeedfaceu,
                        0xabcdabcdu, 0xffffffffu, 65u, 9u, 1u, 0x20u};
+    const UINT actualCount = 2u;
     ComPtr<ID3D12Resource> upload, source, count, readback;
-    CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD,
-        D3D12_RESOURCE_STATE_GENERIC_READ, sizeof(input), upload.GetAddressOf())));
-    CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT,
-        D3D12_RESOURCE_STATE_COPY_DEST, sizeof(input), source.GetAddressOf())));
-    CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD,
-        D3D12_RESOURCE_STATE_GENERIC_READ, sizeof(UINT), count.GetAddressOf())));
-    CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_READBACK,
-        D3D12_RESOURCE_STATE_COPY_DEST, 32768u, readback.GetAddressOf())));
-    D3D12_RANGE noRead{0, 0};
-    void* cpu = nullptr;
-    CHECK(SUCCEEDED(upload->Map(0, &noRead, &cpu)));
-    std::memcpy(cpu, input, sizeof(input));
-    upload->Unmap(0, nullptr);
+    CHECK(SUCCEEDED(MakeSeededUploadBuffer(device, input, sizeof(input), upload.GetAddressOf())));
+    CHECK(SUCCEEDED(MakeBuffer(device, D3D12_HEAP_TYPE_DEFAULT,
+                               D3D12_RESOURCE_STATE_COPY_DEST, sizeof(input), source.GetAddressOf())));
+    CHECK(SUCCEEDED(MakeSeededUploadBuffer(device, &actualCount, sizeof(actualCount), count.GetAddressOf())));
+    CHECK(SUCCEEDED(MakeBuffer(device, D3D12_HEAP_TYPE_READBACK,
+                               D3D12_RESOURCE_STATE_COPY_DEST, 512u, readback.GetAddressOf())));
+
     list->CopyBufferRegion(source.Get(), 0u, upload.Get(), 0u, sizeof(input));
     D3D12_RESOURCE_BARRIER barrier{};
     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     barrier.Transition = {source.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                           D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
-    list->ResourceBarrier(1, &barrier);
-    CHECK(SUCCEEDED(count->Map(0, &noRead, &cpu)));
-    const UINT actualCount = 2u;
-    std::memcpy(cpu, &actualCount, sizeof(actualCount));
-    count->Unmap(0, nullptr);
+    list->ResourceBarrier(1u, &barrier);
 
-    ScarlettIndirectClampPass pass(device.Get(), /*diagnosticBudget=*/true, /*sampleMesh=*/true);
     ScarlettIndirectClampPass::ListScratch scratch;
     CHECK(SUCCEEDED(pass.AcquireListScratch(4096u, scratch)));
     CHECK(SUCCEEDED(pass.BeginList(scratch, 1u)));
@@ -422,7 +505,7 @@ int main()
     single.payloadOffsetBytes = 8u;
     single.maxRecords = 1u;
     single.syncSourceUavBeforeRead = true;
-    CHECK(SUCCEEDED(pass.Record(list.Get(), scratch, source.Get(), nullptr, single)));
+    CHECK(SUCCEEDED(pass.Record(list, scratch, source.Get(), nullptr, single)));
 
     // DispatchL2 takes USE_THREAD_DIMENSIONS from the signature. Its record
     // has no flags word, even when the stride includes trailing padding.
@@ -431,30 +514,28 @@ int main()
     dispatchL2.dstArgsOffsetBytes = 32u;
     dispatchL2.dispatchFlags = 0x20u;
     dispatchL2.threadGroupSize = {16u, 8u, 1u};
-    CHECK(SUCCEEDED(pass.Record(list.Get(), scratch, source.Get(), nullptr, dispatchL2)));
+    CHECK(SUCCEEDED(pass.Record(list, scratch, source.Get(), nullptr, dispatchL2)));
 
     auto multi = single;
     multi.maxRecords = 3u;
     multi.dstArgsOffsetBytes = 64u;
     multi.flags |= ScarlettIndirectClampPass::kFlagHasCountBuffer;
     multi.writeCountToScratch = true;
-    CHECK(SUCCEEDED(pass.Record(list.Get(), scratch, source.Get(), count.Get(), multi)));
+    CHECK(SUCCEEDED(pass.Record(list, scratch, source.Get(), count.Get(), multi)));
 
     auto countedChunk = multi;
     countedChunk.maxRecords = 1u;
     countedChunk.countRecordBase = 1u;
     countedChunk.srcArgsOffsetBytes = stride;
     countedChunk.dstArgsOffsetBytes = 224u;
-    CHECK(SUCCEEDED(pass.Record(list.Get(), scratch, source.Get(), count.Get(), countedChunk)));
+    CHECK(SUCCEEDED(pass.Record(list, scratch, source.Get(), count.Get(), countedChunk)));
 
     ScarlettIndirectClampPass::BatchJob first{};
     first.source = source.Get();
     first.options = single;
     first.options.srcArgsOffsetBytes = stride;
     first.options.dstArgsOffsetBytes = 160u;
-    const UINT thread = GetCurrentThreadId();
-    CHECK(SUCCEEDED(pass.OpenLiveBatch(list.Get(), scratch, 1u, 1u, thread,
-                                       nullptr, 0u, first)));
+    CHECK(SUCCEEDED(pass.OpenLiveBatch(list, scratch, 1u, 1u, thread, nullptr, 0u, first)));
     auto second = first;
     second.options.srcArgsOffsetBytes = 2u * stride;
     second.options.dstArgsOffsetBytes = 192u;
@@ -473,7 +554,7 @@ int main()
     constexpr UINT revisedOffset = drawBase + drawCount * drawStride;
     constexpr UINT indexedOffset = revisedOffset + drawStride;
     std::array<UINT, drawCount * 4u + 4u + 5u + 6u> draws{};
-    for (UINT i = 0; i < drawCount; ++i) {
+    for (UINT i = 0u; i < drawCount; ++i) {
         draws[i * 4u] = 3u + i;
         draws[i * 4u + 1u] = i + 1u;
         draws[i * 4u + 2u] = 17u + i * 2u;
@@ -486,28 +567,25 @@ int main()
     std::memcpy(draws.data() + drawCount * 4u, revised, sizeof(revised));
     std::memcpy(draws.data() + drawCount * 4u + 4u, indexed, sizeof(indexed));
     std::memcpy(draws.data() + drawCount * 4u + 4u + 5u, rejectedIndexed, sizeof(rejectedIndexed));
+
     ComPtr<ID3D12Resource> drawUpload, drawSource;
-    CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD,
-        D3D12_RESOURCE_STATE_GENERIC_READ, sizeof(draws), drawUpload.GetAddressOf())));
-    CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT,
-        D3D12_RESOURCE_STATE_COPY_DEST, sizeof(draws), drawSource.GetAddressOf())));
-    CHECK(SUCCEEDED(drawUpload->Map(0, &noRead, &cpu)));
-    std::memcpy(cpu, draws.data(), sizeof(draws));
-    drawUpload->Unmap(0, nullptr);
-    list->CopyBufferRegion(drawSource.Get(), 0, drawUpload.Get(), 0, sizeof(draws));
+    CHECK(SUCCEEDED(MakeSeededUploadBuffer(device, draws.data(), sizeof(draws), drawUpload.GetAddressOf())));
+    CHECK(SUCCEEDED(MakeBuffer(device, D3D12_HEAP_TYPE_DEFAULT,
+                               D3D12_RESOURCE_STATE_COPY_DEST, sizeof(draws), drawSource.GetAddressOf())));
+    list->CopyBufferRegion(drawSource.Get(), 0u, drawUpload.Get(), 0u, sizeof(draws));
     barrier.Transition = {drawSource.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                           D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
-    list->ResourceBarrier(1, &barrier);
+    list->ResourceBarrier(1u, &barrier);
 
     ScarlettIndirectClampPass::BatchJob draw{};
     draw.source = drawSource.Get();
     draw.options.kind = IndirectArgumentKind::DrawInstanced;
     draw.options.strideBytes = drawStride;
-    draw.options.maxRecords = 1;
+    draw.options.maxRecords = 1u;
     draw.options.syncSourceUavBeforeRead = true;
     draw.options.dstArgsOffsetBytes = drawBase;
-    CHECK(SUCCEEDED(pass.OpenLiveBatch(list.Get(), scratch, 2u, 1u, thread, nullptr, 0, draw)));
-    for (UINT i = 1; i < drawCount; ++i) {
+    CHECK(SUCCEEDED(pass.OpenLiveBatch(list, scratch, 2u, 1u, thread, nullptr, 0u, draw)));
+    for (UINT i = 1u; i < drawCount; ++i) {
         draw.options.srcArgsOffsetBytes = i * drawStride;
         draw.options.dstArgsOffsetBytes = drawBase + i * drawStride;
         CHECK(SUCCEEDED(pass.AppendLiveBatchJob(scratch, 2u, 1u, thread, draw)));
@@ -515,59 +593,105 @@ int main()
     scratch.CloseLiveBatch();
     barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
-    list->ResourceBarrier(1, &barrier);
-    list->CopyBufferRegion(drawSource.Get(), 0, drawUpload.Get(), drawCount * drawStride, sizeof(revised));
+    list->ResourceBarrier(1u, &barrier);
+    list->CopyBufferRegion(drawSource.Get(), 0u, drawUpload.Get(), drawCount * drawStride, sizeof(revised));
     barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
     barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-    list->ResourceBarrier(1, &barrier);
-    draw.options.srcArgsOffsetBytes = 0;
+    list->ResourceBarrier(1u, &barrier);
+    draw.options.srcArgsOffsetBytes = 0u;
     draw.options.dstArgsOffsetBytes = revisedOffset;
-    CHECK(SUCCEEDED(pass.Record(list.Get(), scratch, drawSource.Get(), nullptr, draw.options)));
+    CHECK(SUCCEEDED(pass.Record(list, scratch, drawSource.Get(), nullptr, draw.options)));
 
     draw.options.kind = IndirectArgumentKind::DrawIndexed;
     draw.options.strideBytes = sizeof(indexed);
     draw.options.srcArgsOffsetBytes = drawCount * drawStride + sizeof(revised);
     draw.options.dstArgsOffsetBytes = indexedOffset;
-    CHECK(SUCCEEDED(pass.Record(list.Get(), scratch, drawSource.Get(), nullptr, draw.options)));
+    CHECK(SUCCEEDED(pass.Record(list, scratch, drawSource.Get(), nullptr, draw.options)));
     draw.options.strideBytes = sizeof(rejectedIndexed);
     draw.options.srcArgsOffsetBytes += sizeof(indexed);
     draw.options.dstArgsOffsetBytes = rejectedIndexedOffset;
-    CHECK(SUCCEEDED(pass.Record(list.Get(), scratch, drawSource.Get(), nullptr, draw.options)));
+    CHECK(SUCCEEDED(pass.Record(list, scratch, drawSource.Get(), nullptr, draw.options)));
+
+    barrier.Transition.pResource = scratch.Arguments();
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    list->ResourceBarrier(1u, &barrier);
+    list->CopyBufferRegion(readback.Get(), 0u, scratch.Arguments(), 0u, 512u);
+
+    CHECK(fx.SubmitAndWait() == 0);
+
+    const D3D12_RANGE readRange{0u, 512u};
+    const D3D12_RANGE noWrite{0u, 0u};
+    void* cpu = nullptr;
+    CHECK(SUCCEEDED(readback->Map(0u, &readRange, &cpu)) && cpu != nullptr);
+    const auto* words = static_cast<const UINT*>(cpu);
+    const auto matches = [words](UINT offset, UINT x, UINT y, UINT z, UINT trail = 0u) {
+        const UINT expected[]{x, y, z, trail, 0u, 0u};
+        return std::memcmp(words + offset / sizeof(UINT), expected, sizeof(expected)) == 0;
+    };
+    CHECK(matches(0u, 2u, 3u, 4u, 0xfeedfaceu));
+    CHECK(matches(32u, 5u, 2u, 1u, 0x20u));
+    CHECK(matches(64u, 2u, 3u, 4u, 0xfeedfaceu));
+    CHECK(matches(64u + stride, 0u, 0u, 0u, 0xfeedfaceu));
+    CHECK(matches(64u + 2u * stride, 0u, 0u, 0u));
+    CHECK(words[(64u + 3u * stride) / sizeof(UINT)] == actualCount);
+    CHECK(matches(160u, 0u, 0u, 0u, 0xfeedfaceu));
+    CHECK(matches(192u, 9u, 3u, 1u, 0x20u));
+    CHECK(matches(224u, 0u, 0u, 0u, 0xfeedfaceu));
+    CHECK(words[(224u + stride) / sizeof(UINT)] == 1u);
+    CHECK(std::memcmp(words + drawBase / sizeof(UINT), draws.data(), drawCount * drawStride) == 0);
+    CHECK(std::memcmp(words + revisedOffset / sizeof(UINT), revised, sizeof(revised)) == 0);
+    CHECK(std::memcmp(words + indexedOffset / sizeof(UINT), indexed, sizeof(indexed)) == 0);
+    const UINT expectedRejectedIndexed[]{0u, 0u, 13u, 0xfffffffbu, 9u, 0x43210000u};
+    CHECK(std::memcmp(words + rejectedIndexedOffset / 4u, expectedRejectedIndexed, sizeof(expectedRejectedIndexed)) == 0);
+    readback->Unmap(0u, &noWrite);
+    return 0;
+}
+
+int TestIndirectQuotaGrowthAndResetGpu(IndirectPayloadGpuFixture& fx)
+{
+    CHECK(fx.BeginCommandList() == 0);
+    ID3D12Device* const device = fx.device.Get();
+    ID3D12GraphicsCommandList* const list = fx.list.Get();
+    auto& pass = *fx.pass;
+    const UINT thread = GetCurrentThreadId();
 
     // Exercise independent conversion across the former per-list quota.
     // Only convert parameters here; never actually launch the huge work.
     constexpr UINT guardInput[]{
         1u << 22, UINT_MAX, 5u, 9u,  // instance count clamps to 16: cost 2^26
-        1u << 23, 1u, 7u, 11u,      // invalid vertex count, with valid start fields
-        65536u, 1u, 1u, 0u,         // invalid mesh axis
+        1u << 23, 1u, 7u, 11u,       // invalid vertex count, with valid start fields
+        65536u, 1u, 1u, 0u,          // invalid mesh axis
         1024u, 1024u, 1u, 0u,        // compute cost 2^26
-        3u, 1u, 4u, 5u,             // remains valid after the former recording quota
+        3u, 1u, 4u, 5u,              // remains valid after the former recording quota
     };
-    ComPtr<ID3D12Resource> guardUpload;
-    CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD,
-        D3D12_RESOURCE_STATE_GENERIC_READ, sizeof(guardInput), guardUpload.GetAddressOf())));
-    CHECK(SUCCEEDED(guardUpload->Map(0, &noRead, &cpu)));
-    std::memcpy(cpu, guardInput, sizeof(guardInput));
-    guardUpload->Unmap(0, nullptr);
+    ComPtr<ID3D12Resource> guardUpload, readback;
+    CHECK(SUCCEEDED(MakeSeededUploadBuffer(device, guardInput, sizeof(guardInput), guardUpload.GetAddressOf())));
+    CHECK(SUCCEEDED(MakeBuffer(device, D3D12_HEAP_TYPE_READBACK,
+                               D3D12_RESOURCE_STATE_COPY_DEST, 256u, readback.GetAddressOf())));
+
     ScarlettIndirectClampPass::ListScratch guard, grown;
     CHECK(SUCCEEDED(pass.AcquireListScratch(4096u, guard)));
     CHECK(SUCCEEDED(pass.AcquireListScratch(8192u, grown)));
     CHECK(SUCCEEDED(pass.BeginList(guard, 2u)));
+
     ScarlettIndirectClampPass::Options guarded{};
     guarded.kind = IndirectArgumentKind::DrawInstanced;
     guarded.strideBytes = 16u;
     guarded.maxRecords = 1u;
-    CHECK(SUCCEEDED(pass.Record(list.Get(), guard, guardUpload.Get(), nullptr, guarded)));
+    CHECK(SUCCEEDED(pass.Record(list, guard, guardUpload.Get(), nullptr, guarded)));
     guarded.srcArgsOffsetBytes = 16u;
     guarded.dstArgsOffsetBytes = 16u;
-    CHECK(SUCCEEDED(pass.Record(list.Get(), guard, guardUpload.Get(), nullptr, guarded)));
+    CHECK(SUCCEEDED(pass.Record(list, guard, guardUpload.Get(), nullptr, guarded)));
     guarded.kind = IndirectArgumentKind::DispatchMesh;
     guarded.flags = ScarlettIndirectClampPass::kFlagMeshProbe;
     guarded.srcArgsOffsetBytes = 32u;
     guarded.dstArgsOffsetBytes = 32u;
-    CHECK(SUCCEEDED(pass.Record(list.Get(), guard, guardUpload.Get(), nullptr, guarded)));
+    CHECK(SUCCEEDED(pass.Record(list, guard, guardUpload.Get(), nullptr, guarded)));
     guarded.flags = 0u;
-    pass.FinalizeListToCommon(list.Get(), guard);
+    pass.FinalizeListToCommon(list, guard);
+
     CHECK(SUCCEEDED(pass.BeginList(grown, 2u)));
     auto* originalBudget = guard.Budget();
     grown.ContinueBudgetFrom(guard);
@@ -578,43 +702,78 @@ int main()
     budgetJob.options.kind = IndirectArgumentKind::Dispatch;
     budgetJob.options.srcArgsOffsetBytes = 48u;
     budgetJob.options.dstArgsOffsetBytes = 0u;
-    CHECK(SUCCEEDED(pass.OpenLiveBatch(list.Get(), grown, 3u, 2u, thread, nullptr, 0u, budgetJob)));
+    CHECK(SUCCEEDED(pass.OpenLiveBatch(list, grown, 3u, 2u, thread, nullptr, 0u, budgetJob)));
     grown.CloseLiveBatch();
     guarded.kind = IndirectArgumentKind::DrawInstanced;
     guarded.srcArgsOffsetBytes = 64u;
     guarded.dstArgsOffsetBytes = 16u;
-    CHECK(SUCCEEDED(pass.Record(list.Get(), grown, guardUpload.Get(), nullptr, guarded)));
+    CHECK(SUCCEEDED(pass.Record(list, grown, guardUpload.Get(), nullptr, guarded)));
     auto budgetProbe = pass.CreateBudgetProbe();
     CHECK(budgetProbe);
-    pass.FinalizeListToCommon(list.Get(), grown, budgetProbe.Get());
+    pass.FinalizeListToCommon(list, grown, budgetProbe.Get());
     CHECK(grown.BudgetProbe(2u) == budgetProbe.Get());
     // An empty recording can reuse the list without touching its cached clamp scratch.
     CHECK(grown.BudgetProbe(3u) == nullptr);
 
-    const auto copyCommon = [&](ID3D12Resource* res, UINT dst, UINT bytes) {
-        D3D12_RESOURCE_BARRIER transition{};
-        transition.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        transition.Transition = {res, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE};
-        list->ResourceBarrier(1u, &transition);
-        list->CopyBufferRegion(readback.Get(), dst, res, 0u, bytes);
-        std::swap(transition.Transition.StateBefore, transition.Transition.StateAfter);
-        list->ResourceBarrier(1u, &transition);
-    };
     // The original scratch and its replacement must both stay live.
-    copyCommon(guard.Arguments(), 512u, 48u);
-    copyCommon(grown.Arguments(), 560u, 32u);
-    copyCommon(grown.Budget(), 592u, 8u);
-    // The generation-3 reuse of `grown` runs in a second submission after the
-    // first list completes so BeginList resetting grown's upload job table cursor
-    // never overwrites unsubmitted generation-2 job descriptors on the same list.
+    CopyCommonToReadback(list, readback.Get(), guard.Arguments(), 0u, 48u);
+    CopyCommonToReadback(list, readback.Get(), grown.Arguments(), 48u, 32u);
+    CopyCommonToReadback(list, readback.Get(), grown.Budget(), 80u, 8u);
+    CHECK(fx.SubmitAndWait() == 0);
+
+    // A new recording resets the budget even if the scratch is reused after GPU completion.
+    CHECK(fx.BeginCommandList() == 0);
+    CHECK(SUCCEEDED(pass.BeginList(grown, 3u)));
+    CHECK(!grown.HasMeshProbe());
+    guarded.dstArgsOffsetBytes = 0u;
+    CHECK(SUCCEEDED(pass.Record(list, grown, guardUpload.Get(), nullptr, guarded)));
+    pass.FinalizeListToCommon(list, grown);
+    CopyCommonToReadback(list, readback.Get(), grown.Arguments(), 96u, 16u);
+    CopyCommonToReadback(list, readback.Get(), grown.Budget(), 112u, 8u);
+    CHECK(fx.SubmitAndWait() == 0);
+
+    const D3D12_RANGE readRange{0u, 128u};
+    const D3D12_RANGE noWrite{0u, 0u};
+    void* cpu = nullptr;
+    CHECK(SUCCEEDED(readback->Map(0u, &readRange, &cpu)) && cpu != nullptr);
+    const auto* words = static_cast<const UINT*>(cpu);
+
+    const UINT expectedGuard[]{1u << 22, 16u, 5u, 9u, 0u, 0u, 7u, 11u, 0u, 0u, 0u, 0u};
+    const UINT expectedGrown[]{1024u, 1024u, 1u, 0u, 3u, 1u, 4u, 5u};
+    const UINT expectedReset[]{3u, 1u, 4u, 5u};
+    CHECK(std::memcmp(words + 0u / 4u, expectedGuard, sizeof(expectedGuard)) == 0);
+    CHECK(std::memcmp(words + 48u / 4u, expectedGrown, sizeof(expectedGrown)) == 0);
+    CHECK(words[80u / 4u] == (1u << 27) + 3u && words[84u / 4u] == 3u);
+    {
+        void* probeData = nullptr;
+        const D3D12_RANGE probeRead{0u, ScarlettIndirectClampPass::kMeshProbeBytes};
+        CHECK(SUCCEEDED(budgetProbe->Map(0u, &probeRead, &probeData)) && probeData);
+        const bool same = std::memcmp(probeData, words + 80u / 4u, ScarlettIndirectClampPass::kBudgetBytes) == 0;
+        const UINT expectedMeshProbe[]{65536u, 0u, 0u, 0u};
+        const bool meshSame = std::memcmp(static_cast<const UINT*>(probeData) + 2u,
+                                          expectedMeshProbe, sizeof(expectedMeshProbe)) == 0;
+        budgetProbe->Unmap(0u, &noWrite);
+        CHECK(same && meshSame);
+    }
+    CHECK(std::memcmp(words + 96u / 4u, expectedReset, sizeof(expectedReset)) == 0);
+    CHECK(words[112u / 4u] == 3u && words[116u / 4u] == 0u);
+    readback->Unmap(0u, &noWrite);
+    return 0;
+}
+
+int TestIndirectWideComputeDispatchGpu(IndirectPayloadGpuFixture& fx)
+{
+    CHECK(fx.BeginCommandList() == 0);
+    ID3D12Device* const device = fx.device.Get();
+    ID3D12GraphicsCommandList* const list = fx.list.Get();
+    auto& pass = *fx.pass;
+    const UINT thread = GetCurrentThreadId();
 
     // Wide compute X dispatches (1440p/4K tiled lighting), per-axis clamping,
-    // zero-axis zeroing, and trailing-dword preservation for strides > 12 bytes.
+    // zero-axis zeroing, trailing-dword preservation, and kUseThreadDimensions parity.
     constexpr UINT wideStride = 20u;
     constexpr UINT wideRecords = 6u;
     constexpr UINT wideBytes = wideRecords * wideStride;
-    constexpr UINT wideReadAt = 640u;
     constexpr UINT wideInput[]{
         67440u, 1u, 1u, 0x11223344u, 0x55667788u,    // 1440p 8x4 tile lighting passes through
         259200u, 1u, 1u, 0xaabbccddu, 0xeeff0011u,   // 4K 8x4 tile lighting passes through
@@ -623,12 +782,20 @@ int main()
         1048577u, 1u, 1u, 0xdead0001u, 0xbeef0002u,  // X above the wide range falls back
         67440u, 0u, 1u, 0x01020304u, 0x05060708u,    // zero axis zeros dispatch
     };
-    ComPtr<ID3D12Resource> wideUpload;
-    CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD,
-        D3D12_RESOURCE_STATE_GENERIC_READ, sizeof(wideInput), wideUpload.GetAddressOf())));
-    CHECK(SUCCEEDED(wideUpload->Map(0, &noRead, &cpu)));
-    std::memcpy(cpu, wideInput, sizeof(wideInput));
-    wideUpload->Unmap(0, nullptr);
+    constexpr UINT wideThreadStride = 24u;
+    constexpr UINT wideThreadInput[]{
+        0x11111111u, 67440u * 4u, 2u, 1u, 0x20u, 0xfeed0001u,   // divides to 67440x1x1 (wide-X pass-through)
+        0x22222222u, 1048577u * 4u, 2u, 1u, 0x20u, 0xfeed0002u, // divides to 1048577x1x1 -> fallback 65535
+    };
+    ComPtr<ID3D12Resource> wideUpload, wideThreadUpload, readback;
+    CHECK(SUCCEEDED(MakeSeededUploadBuffer(device, wideInput, sizeof(wideInput), wideUpload.GetAddressOf())));
+    CHECK(SUCCEEDED(MakeSeededUploadBuffer(device, wideThreadInput, sizeof(wideThreadInput), wideThreadUpload.GetAddressOf())));
+    constexpr UINT wideBatchOutBytes = wideBytes + sizeof(wideThreadInput);
+    constexpr UINT rbTotal = wideBytes + 8u + wideBatchOutBytes + 8u;
+    CHECK(SUCCEEDED(MakeBuffer(device, D3D12_HEAP_TYPE_READBACK,
+                               D3D12_RESOURCE_STATE_COPY_DEST, rbTotal, readback.GetAddressOf())));
+
+    // Standalone Record path
     ScarlettIndirectClampPass::ListScratch wideScratch;
     CHECK(SUCCEEDED(pass.AcquireListScratch(4096u, wideScratch)));
     CHECK(SUCCEEDED(pass.BeginList(wideScratch, 6u)));
@@ -636,13 +803,90 @@ int main()
     wideOpts.kind = IndirectArgumentKind::Dispatch;
     wideOpts.strideBytes = wideStride;
     wideOpts.maxRecords = wideRecords;
-    CHECK(SUCCEEDED(pass.Record(list.Get(), wideScratch, wideUpload.Get(), nullptr, wideOpts)));
-    pass.FinalizeListToCommon(list.Get(), wideScratch);
-    copyCommon(wideScratch.Arguments(), wideReadAt, wideBytes);
-    copyCommon(wideScratch.Budget(), wideReadAt + wideBytes, 8u);
+    CHECK(SUCCEEDED(pass.Record(list, wideScratch, wideUpload.Get(), nullptr, wideOpts)));
+    pass.FinalizeListToCommon(list, wideScratch);
+    CopyCommonToReadback(list, readback.Get(), wideScratch.Arguments(), 0u, wideBytes);
+    CopyCommonToReadback(list, readback.Get(), wideScratch.Budget(), wideBytes, 8u);
+
+    // Live-batch path + kFlagXboxDispatchX thread-dimensions fallback parity
+    ScarlettIndirectClampPass::ListScratch wideBatchScratch;
+    CHECK(SUCCEEDED(pass.AcquireListScratch(4096u, wideBatchScratch)));
+    CHECK(SUCCEEDED(pass.BeginList(wideBatchScratch, 13u)));
+    const ScarlettIndirectClampPass::LiveBatchInputSpec wideExtras[]{
+        {wideThreadUpload.Get(), 0ull, false},
+    };
+    ScarlettIndirectClampPass::BatchJob wideJob{};
+    wideJob.source = wideUpload.Get();
+    wideJob.options.kind = IndirectArgumentKind::Dispatch;
+    wideJob.options.strideBytes = wideStride;
+    wideJob.options.maxRecords = 3u;
+    wideJob.options.srcArgsOffsetBytes = 0u;
+    wideJob.options.dstArgsOffsetBytes = 0u;
+    wideJob.options.syncSourceUavBeforeRead = false;
+    CHECK(SUCCEEDED(pass.OpenLiveBatch(list, wideBatchScratch, 400u, 13u, thread, wideExtras, 1u, wideJob)));
+    wideJob.options.srcArgsOffsetBytes = 3u * wideStride;
+    wideJob.options.dstArgsOffsetBytes = 3u * wideStride;
+    CHECK(SUCCEEDED(pass.AppendLiveBatchJob(wideBatchScratch, 400u, 13u, thread, wideJob)));
+    ScarlettIndirectClampPass::BatchJob wideThreadJob{};
+    wideThreadJob.source = wideThreadUpload.Get();
+    wideThreadJob.options.kind = IndirectArgumentKind::Dispatch;
+    wideThreadJob.options.strideBytes = wideThreadStride;
+    wideThreadJob.options.payloadOffsetBytes = 4u;
+    wideThreadJob.options.maxRecords = 2u;
+    wideThreadJob.options.flags = ScarlettIndirectClampPass::kFlagXboxDispatchX;
+    wideThreadJob.options.threadGroupSize = {4u, 2u, 1u};
+    wideThreadJob.options.srcArgsOffsetBytes = 0u;
+    wideThreadJob.options.dstArgsOffsetBytes = wideBytes;
+    wideThreadJob.options.syncSourceUavBeforeRead = false;
+    CHECK(SUCCEEDED(pass.AppendLiveBatchJob(wideBatchScratch, 400u, 13u, thread, wideThreadJob)));
+    pass.FinalizeListToCommon(list, wideBatchScratch);
+
+    constexpr UINT batchReadAt = wideBytes + 8u;
+    constexpr UINT batchBudgetAt = batchReadAt + wideBatchOutBytes;
+    CopyCommonToReadback(list, readback.Get(), wideBatchScratch.Arguments(), batchReadAt, wideBatchOutBytes);
+    CopyCommonToReadback(list, readback.Get(), wideBatchScratch.Budget(), batchBudgetAt, 8u);
+    CHECK(fx.SubmitAndWait() == 0);
+
+    const D3D12_RANGE readRange{0u, rbTotal};
+    const D3D12_RANGE noWrite{0u, 0u};
+    void* cpu = nullptr;
+    CHECK(SUCCEEDED(readback->Map(0u, &readRange, &cpu)) && cpu != nullptr);
+    const auto* words = static_cast<const UINT*>(cpu);
+
+    const UINT expectedWide[]{
+        67440u, 1u, 1u, 0x11223344u, 0x55667788u,
+        259200u, 1u, 1u, 0xaabbccddu, 0xeeff0011u,
+        2u, 65535u, 1u, 0x13579bdfu, 0x2468ace0u,
+        1048576u, 1u, 1u, 0x10203040u, 0x50607080u,
+        65535u, 1u, 1u, 0xdead0001u, 0xbeef0002u,
+        0u, 0u, 0u, 0x01020304u, 0x05060708u,
+    };
+    const UINT expectedWideThread[]{
+        67440u, 1u, 1u, 0x20u, 0xfeed0001u, 0u,
+        65535u, 1u, 1u, 0x20u, 0xfeed0002u, 0u,
+    };
+    const UINT expectedWideCost = (67440u + 259200u + 131070u + 1048576u + 65535u) * 64u;
+    CHECK(std::memcmp(words, expectedWide, sizeof(expectedWide)) == 0);
+    CHECK(words[wideBytes / 4u] == expectedWideCost && words[(wideBytes + 4u) / 4u] == 2u);
+    CHECK(std::memcmp(words + batchReadAt / 4u, expectedWide, sizeof(expectedWide)) == 0);
+    CHECK(std::memcmp(words + (batchReadAt + wideBytes) / 4u, expectedWideThread, sizeof(expectedWideThread)) == 0);
+    const UINT expectedWideBatchCost = expectedWideCost + (67440u + 65535u) * 64u;
+    CHECK(words[batchBudgetAt / 4u] == expectedWideBatchCost &&
+          words[(batchBudgetAt + 4u) / 4u] == 3u);
+    readback->Unmap(0u, &noWrite);
+    return 0;
+}
+
+int TestIndirectMeshLayoutsGpu(IndirectPayloadGpuFixture& fx)
+{
+    CHECK(fx.BeginCommandList() == 0);
+    ID3D12Device* const device = fx.device.Get();
+    ID3D12GraphicsCommandList* const list = fx.list.Get();
+    auto& pass = *fx.pass;
+    const UINT thread = GetCurrentThreadId();
 
     // Console mesh records use X only. Adjacent DWORDs can contain stale values.
-    // Exercise both source layouts with leading padding and a nonempty suffix.
+    // Exercise both source layouts with leading padding, nonempty suffix, and projected window bounds.
     constexpr UINT meshStride = 24u;
     constexpr UINT meshInput[]{
         0x11111111u, 65535u, UINT_MAX, 9u, 0x1234u, 0x5678u,
@@ -650,18 +894,27 @@ int main()
         0x33333333u, 7u, UINT_MAX, UINT_MAX, 0x3456u, 0x789au,
         0x44444444u, 0u, UINT_MAX, UINT_MAX, 0x4567u, 0x89abu,
     };
-    constexpr UINT meshSingleAt = wideReadAt + wideBytes + 8u;
-    constexpr UINT meshBatchAt = meshSingleAt + sizeof(meshInput) + 8u;
     constexpr UINT64 meshNativeOrigin = 64ull;
     constexpr UINT64 meshWindowEnd = meshNativeOrigin + sizeof(meshInput);
     const UINT adjacentMeshRecord[]{0x55555555u, 19u, 1u, 1u, 0x5555u, 0x6666u};
-    ComPtr<ID3D12Resource> meshUpload;
-    CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD,
-        D3D12_RESOURCE_STATE_GENERIC_READ, meshWindowEnd + sizeof(adjacentMeshRecord), meshUpload.GetAddressOf())));
-    CHECK(SUCCEEDED(meshUpload->Map(0, &noRead, &cpu)));
-    std::memcpy(static_cast<std::byte*>(cpu) + meshNativeOrigin, meshInput, sizeof(meshInput));
-    std::memcpy(static_cast<std::byte*>(cpu) + meshWindowEnd, adjacentMeshRecord, sizeof(adjacentMeshRecord));
-    meshUpload->Unmap(0, nullptr);
+
+    ComPtr<ID3D12Resource> meshUpload, readback;
+    CHECK(SUCCEEDED(MakeBuffer(device, D3D12_HEAP_TYPE_UPLOAD,
+                               D3D12_RESOURCE_STATE_GENERIC_READ,
+                               meshWindowEnd + sizeof(adjacentMeshRecord), meshUpload.GetAddressOf())));
+    {
+        const D3D12_RANGE noRead{0u, 0u};
+        void* cpu = nullptr;
+        CHECK(SUCCEEDED(meshUpload->Map(0u, &noRead, &cpu)) && cpu != nullptr);
+        std::memcpy(static_cast<std::byte*>(cpu) + meshNativeOrigin, meshInput, sizeof(meshInput));
+        std::memcpy(static_cast<std::byte*>(cpu) + meshWindowEnd, adjacentMeshRecord, sizeof(adjacentMeshRecord));
+        meshUpload->Unmap(0u, nullptr);
+    }
+    constexpr UINT meshSingleAt = 0u;
+    constexpr UINT meshBatchAt = sizeof(meshInput) + 8u;
+    constexpr UINT rbTotal = meshBatchAt + sizeof(meshInput) + 8u;
+    CHECK(SUCCEEDED(MakeBuffer(device, D3D12_HEAP_TYPE_READBACK,
+                               D3D12_RESOURCE_STATE_COPY_DEST, rbTotal, readback.GetAddressOf())));
 
     std::array<ScarlettIndirectClampPass::ListScratch, 2u> meshScratches;
     ComPtr<ID3D12Resource> appendedMeshProbe;
@@ -679,9 +932,9 @@ int main()
         mesh.options.srcArgsOffsetBytes = meshNativeOrigin;
         mesh.options.knownSource = {meshWindowEnd, meshUpload->GetGPUVirtualAddress(), false, true, true};
         if (batched) {
-            CHECK(SUCCEEDED(pass.OpenLiveBatch(list.Get(), meshScratch, 5u, generation, thread, nullptr, 0u, mesh)));
+            CHECK(SUCCEEDED(pass.OpenLiveBatch(list, meshScratch, 5u, generation, thread, nullptr, 0u, mesh)));
         } else {
-            CHECK(SUCCEEDED(pass.Record(list.Get(), meshScratch, mesh.source, nullptr, mesh.options)));
+            CHECK(SUCCEEDED(pass.Record(list, meshScratch, mesh.source, nullptr, mesh.options)));
         }
         mesh.options.srcArgsOffsetBytes = meshNativeOrigin + 2u * meshStride;
         mesh.options.dstArgsOffsetBytes = 2u * meshStride;
@@ -702,8 +955,8 @@ int main()
             appendedMeshProbe = pass.CreateBudgetProbe();
             CHECK(appendedMeshProbe && meshScratch.HasMeshProbe());
         } else {
-            CHECK(pass.Record(list.Get(), meshScratch, mesh.source, nullptr, truncated.options) == E_INVALIDARG);
-            CHECK(SUCCEEDED(pass.Record(list.Get(), meshScratch, mesh.source, nullptr, mesh.options)));
+            CHECK(pass.Record(list, meshScratch, mesh.source, nullptr, truncated.options) == E_INVALIDARG);
+            CHECK(SUCCEEDED(pass.Record(list, meshScratch, mesh.source, nullptr, mesh.options)));
         }
         // The neighboring record fits in the GPU resource. Both conversion
         // paths must reject reading it through this projected window.
@@ -714,13 +967,51 @@ int main()
         if (batched) {
             CHECK(pass.AppendLiveBatchJob(meshScratch, 5u, generation, thread, beyond) == E_INVALIDARG);
         } else {
-            CHECK(pass.Record(list.Get(), meshScratch, mesh.source, nullptr, beyond.options) == E_INVALIDARG);
+            CHECK(pass.Record(list, meshScratch, mesh.source, nullptr, beyond.options) == E_INVALIDARG);
         }
-        pass.FinalizeListToCommon(list.Get(), meshScratch, batched ? appendedMeshProbe.Get() : nullptr);
+        pass.FinalizeListToCommon(list, meshScratch, batched ? appendedMeshProbe.Get() : nullptr);
         const UINT readAt = batched ? meshBatchAt : meshSingleAt;
-        copyCommon(meshScratch.Arguments(), readAt, sizeof(meshInput));
-        copyCommon(meshScratch.Budget(), readAt + sizeof(meshInput), 8u);
+        CopyCommonToReadback(list, readback.Get(), meshScratch.Arguments(), readAt, sizeof(meshInput));
+        CopyCommonToReadback(list, readback.Get(), meshScratch.Budget(), readAt + sizeof(meshInput), 8u);
     }
+    CHECK(fx.SubmitAndWait() == 0);
+
+    const D3D12_RANGE readRange{0u, rbTotal};
+    const D3D12_RANGE noWrite{0u, 0u};
+    void* cpu = nullptr;
+    CHECK(SUCCEEDED(readback->Map(0u, &readRange, &cpu)) && cpu != nullptr);
+    const auto* words = static_cast<const UINT*>(cpu);
+    const UINT expectedMesh[]{
+        65535u, 1u, 1u, 0x1234u, 0x5678u, 0u,
+        0u, 0u, 0u, 0x2345u, 0x6789u, 0u,
+        7u, 1u, 1u, 0x3456u, 0x789au, 0u,
+        0u, 1u, 1u, 0x4567u, 0x89abu, 0u,
+    };
+    for (const UINT start : {meshSingleAt, meshBatchAt}) {
+        CHECK(std::memcmp(words + start / 4u, expectedMesh, sizeof(expectedMesh)) == 0);
+        CHECK(words[(start + sizeof(meshInput)) / 4u] == (65535u + 7u) * 128u);
+        CHECK(words[(start + sizeof(meshInput) + 4u) / 4u] == 1u);
+    }
+    readback->Unmap(0u, &noWrite);
+
+    void* probeData = nullptr;
+    const D3D12_RANGE probeRead{0u, ScarlettIndirectClampPass::kMeshProbeBytes};
+    CHECK(SUCCEEDED(appendedMeshProbe->Map(0u, &probeRead, &probeData)) && probeData != nullptr);
+    const UINT expectedAppendedMesh[]{7u, 7u, 1u, 1u};
+    const bool appendedMeshSame = std::memcmp(static_cast<const UINT*>(probeData) + 2u,
+                                              expectedAppendedMesh, sizeof(expectedAppendedMesh)) == 0;
+    appendedMeshProbe->Unmap(0u, &noWrite);
+    CHECK(appendedMeshSame);
+    return 0;
+}
+
+int TestIndirectCountedAggregateParityGpu(IndirectPayloadGpuFixture& fx)
+{
+    CHECK(fx.BeginCommandList() == 0);
+    ID3D12Device* const device = fx.device.Get();
+    ID3D12GraphicsCommandList* const list = fx.list.Get();
+    auto& pass = *fx.pass;
+    const UINT thread = GetCurrentThreadId();
 
     // A counted draw crosses both the 64-lane standalone group and the
     // 256-lane live-batch round. Saturation must not consume the unused tail,
@@ -730,12 +1021,12 @@ int main()
     constexpr UINT aggregateCost = (1u << 22) - 1u;
     constexpr UINT aggregateBytes = aggregateRecords * 16u;
     constexpr UINT aggregateSpan = aggregateBytes + 4u;
-    constexpr UINT aggregateSingleAt = 1024u;
-    static_assert(meshBatchAt + sizeof(meshInput) + 8u <= aggregateSingleAt);
+    constexpr UINT aggregateSingleAt = 0u;
     constexpr UINT aggregateBatchAt = aggregateSingleAt + aggregateSpan + 8u;
     constexpr UINT aggregateReadEnd = aggregateBatchAt + aggregateSpan + 8u;
+
     std::array<UINT, aggregateRecords * 4u> aggregateInput{};
-    for (UINT i = 0; i < aggregateRecords; ++i) {
+    for (UINT i = 0u; i < aggregateRecords; ++i) {
         aggregateInput[i * 4u] = aggregateCost;
         aggregateInput[i * 4u + 1u] = 1u;
         aggregateInput[i * 4u + 2u] = i + 1u;
@@ -743,57 +1034,82 @@ int main()
     }
     aggregateInput[4u] = 1u << 23; // malformed record, counted once
     aggregateInput[(aggregateActive - 1u) * 4u] = 3u;
-    ComPtr<ID3D12Resource> aggregateUpload, aggregateCount;
-    CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD,
-        D3D12_RESOURCE_STATE_GENERIC_READ, sizeof(aggregateInput), aggregateUpload.GetAddressOf())));
-    CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD,
-        D3D12_RESOURCE_STATE_GENERIC_READ, sizeof(UINT), aggregateCount.GetAddressOf())));
-    CHECK(SUCCEEDED(aggregateUpload->Map(0, &noRead, &cpu)));
-    std::memcpy(cpu, aggregateInput.data(), sizeof(aggregateInput));
-    aggregateUpload->Unmap(0, nullptr);
-    CHECK(SUCCEEDED(aggregateCount->Map(0, &noRead, &cpu)));
-    std::memcpy(cpu, &aggregateActive, sizeof(aggregateActive));
-    aggregateCount->Unmap(0, nullptr);
+
+    ComPtr<ID3D12Resource> aggregateUpload, aggregateCount, readback;
+    CHECK(SUCCEEDED(MakeSeededUploadBuffer(device, aggregateInput.data(), sizeof(aggregateInput), aggregateUpload.GetAddressOf())));
+    CHECK(SUCCEEDED(MakeSeededUploadBuffer(device, &aggregateActive, sizeof(aggregateActive), aggregateCount.GetAddressOf())));
+    CHECK(SUCCEEDED(MakeBuffer(device, D3D12_HEAP_TYPE_READBACK,
+                               D3D12_RESOURCE_STATE_COPY_DEST, aggregateReadEnd, readback.GetAddressOf())));
 
     ScarlettIndirectClampPass::ListScratch aggregateSingle, aggregateBatch;
     CHECK(SUCCEEDED(pass.AcquireListScratch(8192u, aggregateSingle)));
     CHECK(SUCCEEDED(pass.AcquireListScratch(8192u, aggregateBatch)));
     CHECK(SUCCEEDED(pass.BeginList(aggregateSingle, 4u)));
     CHECK(SUCCEEDED(pass.BeginList(aggregateBatch, 5u)));
+
     ScarlettIndirectClampPass::Options aggregate{};
     aggregate.kind = IndirectArgumentKind::DrawInstanced;
     aggregate.strideBytes = 16u;
     aggregate.maxRecords = aggregateRecords;
     aggregate.flags = ScarlettIndirectClampPass::kFlagHasCountBuffer;
     aggregate.writeCountToScratch = true;
-    CHECK(SUCCEEDED(pass.Record(list.Get(), aggregateSingle,
-        aggregateUpload.Get(), aggregateCount.Get(), aggregate)));
-    pass.FinalizeListToCommon(list.Get(), aggregateSingle);
-    copyCommon(aggregateSingle.Arguments(), aggregateSingleAt, aggregateSpan);
-    copyCommon(aggregateSingle.Budget(), aggregateSingleAt + aggregateSpan, 8u);
+    CHECK(SUCCEEDED(pass.Record(list, aggregateSingle, aggregateUpload.Get(), aggregateCount.Get(), aggregate)));
+    pass.FinalizeListToCommon(list, aggregateSingle);
+    CopyCommonToReadback(list, readback.Get(), aggregateSingle.Arguments(), aggregateSingleAt, aggregateSpan);
+    CopyCommonToReadback(list, readback.Get(), aggregateSingle.Budget(), aggregateSingleAt + aggregateSpan, 8u);
 
     ScarlettIndirectClampPass::BatchJob aggregateJob{};
     aggregateJob.source = aggregateUpload.Get();
     aggregateJob.count = aggregateCount.Get();
     aggregateJob.options = aggregate;
-    CHECK(SUCCEEDED(pass.OpenLiveBatch(list.Get(), aggregateBatch, 4u, 5u, thread,
-        nullptr, 0u, aggregateJob)));
+    CHECK(SUCCEEDED(pass.OpenLiveBatch(list, aggregateBatch, 4u, 5u, thread, nullptr, 0u, aggregateJob)));
     aggregateBatch.CloseLiveBatch();
-    pass.FinalizeListToCommon(list.Get(), aggregateBatch);
-    copyCommon(aggregateBatch.Arguments(), aggregateBatchAt, aggregateSpan);
-    copyCommon(aggregateBatch.Budget(), aggregateBatchAt + aggregateSpan, 8u);
+    pass.FinalizeListToCommon(list, aggregateBatch);
+    CopyCommonToReadback(list, readback.Get(), aggregateBatch.Arguments(), aggregateBatchAt, aggregateSpan);
+    CopyCommonToReadback(list, readback.Get(), aggregateBatch.Budget(), aggregateBatchAt + aggregateSpan, 8u);
 
-    // Allocate non-overlapping readback slices for live-batching regression tests.
-    constexpr UINT kReadbackBytes = 32768u;
-    UINT rbCursor = (aggregateReadEnd + 15u) & ~15u;
-    const auto allocReadback = [&](UINT bytes) -> UINT {
-        const UINT aligned = (bytes + 3u) & ~3u;
-        const UINT offset = rbCursor;
-        rbCursor += aligned;
-        return offset;
-    };
+    CHECK(fx.SubmitAndWait() == 0);
 
-    // Regression 1: Multi-record heterogeneous live batching with pre-bound extraInputs,
+    const D3D12_RANGE readRange{0u, aggregateReadEnd};
+    const D3D12_RANGE noWrite{0u, 0u};
+    void* cpu = nullptr;
+    CHECK(SUCCEEDED(readback->Map(0u, &readRange, &cpu)) && cpu != nullptr);
+    const auto* words = static_cast<const UINT*>(cpu);
+    for (const UINT start : {aggregateSingleAt, aggregateBatchAt}) {
+        const UINT zeros[4]{};
+        for (UINT i = 0u; i < aggregateRecords; ++i) {
+            const UINT* actual = words + start / 4u + i * 4u;
+            const UINT* expected = aggregateInput.data() + i * 4u;
+            if (i >= aggregateActive) {
+                CHECK(std::memcmp(actual, zeros, sizeof(zeros)) == 0);
+            } else if (i == 1u) {
+                // Existing individual record validation, not cumulative admission.
+                CHECK(actual[0] == 0u && actual[1] == 0u);
+                CHECK(actual[2] == expected[2] && actual[3] == expected[3]);
+            } else {
+                // Every individually valid record must survive regardless of
+                // previous group, batch round or recording work count.
+                CHECK(std::memcmp(actual, expected, sizeof(zeros)) == 0);
+            }
+        }
+        CHECK(words[(start + aggregateBytes) / 4u] == aggregateActive);
+        CHECK(words[(start + aggregateSpan) / 4u] == (aggregateActive - 2u) * aggregateCost + 3u);
+        CHECK(words[(start + aggregateSpan + 4u) / 4u] == 1u);
+    }
+    readback->Unmap(0u, &noWrite);
+    return 0;
+}
+
+int TestIndirectHeterogeneousBatchAndReclaimGpu(IndirectPayloadGpuFixture& fx)
+{
+    CHECK(fx.BeginCommandList() == 0);
+    ID3D12Device* const device = fx.device.Get();
+    ID3D12GraphicsCommandList* const list = fx.list.Get();
+    auto& pass = *fx.pass;
+    const UINT thread = GetCurrentThreadId();
+    using AppendStatus = ScarlettIndirectClampPass::LiveBatchAppendStatus;
+
+    // Multi-record heterogeneous live batching with pre-bound extraInputs,
     // inline single-group budget reset on a fresh recording, and job-table tail reclamation.
     constexpr UINT hetBufAData[]{
         // 2 DrawInstanced records (stride 16) at byte 0
@@ -811,19 +1127,18 @@ int main()
         0x11111111u, 5u, 0xdeadbeefu, 0xcafebabeu, 0xaaaa1111u, 0xbbbb2222u,
         0x22222222u, 65536u, 1u, 1u, 0xcccc3333u, 0xdddd4444u,
     };
-    ComPtr<ID3D12Resource> hetBufA, hetBufB, hetUnbound;
-    CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD,
-        D3D12_RESOURCE_STATE_GENERIC_READ, sizeof(hetBufAData), hetBufA.GetAddressOf())));
-    CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD,
-        D3D12_RESOURCE_STATE_GENERIC_READ, sizeof(hetBufBData), hetBufB.GetAddressOf())));
-    CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD,
-        D3D12_RESOURCE_STATE_GENERIC_READ, 64u, hetUnbound.GetAddressOf())));
-    CHECK(SUCCEEDED(hetBufA->Map(0, &noRead, &cpu)));
-    std::memcpy(cpu, hetBufAData, sizeof(hetBufAData));
-    hetBufA->Unmap(0, nullptr);
-    CHECK(SUCCEEDED(hetBufB->Map(0, &noRead, &cpu)));
-    std::memcpy(cpu, hetBufBData, sizeof(hetBufBData));
-    hetBufB->Unmap(0, nullptr);
+    ComPtr<ID3D12Resource> hetBufA, hetBufB, hetUnbound, readback;
+    CHECK(SUCCEEDED(MakeSeededUploadBuffer(device, hetBufAData, sizeof(hetBufAData), hetBufA.GetAddressOf())));
+    CHECK(SUCCEEDED(MakeSeededUploadBuffer(device, hetBufBData, sizeof(hetBufBData), hetBufB.GetAddressOf())));
+    CHECK(SUCCEEDED(MakeBuffer(device, D3D12_HEAP_TYPE_UPLOAD,
+                               D3D12_RESOURCE_STATE_GENERIC_READ, 64u, hetUnbound.GetAddressOf())));
+    constexpr UINT hetOutBytes = 176u;
+    constexpr UINT reclaimOutBytes = 8u * 16u;
+    constexpr UINT hetBudgetAt = hetOutBytes;
+    constexpr UINT reclaimReadAt = hetBudgetAt + 8u;
+    constexpr UINT rbTotal = reclaimReadAt + reclaimOutBytes;
+    CHECK(SUCCEEDED(MakeBuffer(device, D3D12_HEAP_TYPE_READBACK,
+                               D3D12_RESOURCE_STATE_COPY_DEST, rbTotal, readback.GetAddressOf())));
 
     ScarlettIndirectClampPass::ListScratch hetScratch;
     CHECK(SUCCEEDED(pass.AcquireListScratch(4096u, hetScratch)));
@@ -842,7 +1157,7 @@ int main()
     hetJob0.options.srcArgsOffsetBytes = 0u;
     hetJob0.options.dstArgsOffsetBytes = 0u;
     hetJob0.options.syncSourceUavBeforeRead = false;
-    CHECK(SUCCEEDED(pass.OpenLiveBatch(list.Get(), hetScratch, 10u, 9u, thread, hetExtras, 1u, hetJob0)));
+    CHECK(SUCCEEDED(pass.OpenLiveBatch(list, hetScratch, 10u, 9u, thread, hetExtras, 1u, hetJob0)));
     CHECK(hetScratch.IsLiveBatchGpuImmutableInputsOnly());
     CHECK(hetScratch.LiveBatchJobCount() == 1u && hetScratch.LiveBatchTotalRecords() == 2u);
     CHECK(hetScratch.BatchJobTableUsedBytes() == ScarlettIndirectClampPass::kLiveBatchTableBytes);
@@ -855,7 +1170,6 @@ int main()
     hetJob1.options.srcArgsOffsetBytes = 0u;
     hetJob1.options.dstArgsOffsetBytes = 32u;
     hetJob1.options.syncSourceUavBeforeRead = false;
-    using AppendStatus = ScarlettIndirectClampPass::LiveBatchAppendStatus;
     CHECK(hetScratch.CheckLiveBatchAppend(11u, 9u, thread, hetJob1) == AppendStatus::EpochChanged);
     auto hetUnboundJob = hetJob1;
     hetUnboundJob.source = hetUnbound.Get();
@@ -901,16 +1215,11 @@ int main()
     CHECK(hetScratch.BatchJobTableUsedBytes() ==
           ScarlettIndirectClampPass::kLiveBatchHeaderBytes +
           5u * ScarlettIndirectClampPass::kLiveBatchJobDescBytes);
-    pass.FinalizeListToCommon(list.Get(), hetScratch);
-    constexpr UINT hetOutBytes = 176u;
-    const UINT hetReadAt = allocReadback(hetOutBytes);
-    const UINT hetBudgetAt = allocReadback(8u);
-    copyCommon(hetScratch.Arguments(), hetReadAt, hetOutBytes);
-    copyCommon(hetScratch.Budget(), hetBudgetAt, 8u);
+    pass.FinalizeListToCommon(list, hetScratch);
+    CopyCommonToReadback(list, readback.Get(), hetScratch.Arguments(), 0u, hetOutBytes);
+    CopyCommonToReadback(list, readback.Get(), hetScratch.Budget(), hetBudgetAt, 8u);
 
     // Verify tail reclamation keeps 8 consecutive small batches inside the single 64 KiB upload table.
-    // Use a separate ListScratch because all tests submit in one command list and BeginList resets
-    // the upload table cursor for a fresh recording.
     ScarlettIndirectClampPass::ListScratch reclaimScratch;
     CHECK(SUCCEEDED(pass.AcquireListScratch(4096u, reclaimScratch)));
     CHECK(SUCCEEDED(pass.BeginList(reclaimScratch, 10u)));
@@ -929,7 +1238,7 @@ int main()
         tiny.options.srcArgsOffsetBytes = (b & 1u) * 16u;
         tiny.options.dstArgsOffsetBytes = b * 16u;
         tiny.options.syncSourceUavBeforeRead = false;
-        CHECK(SUCCEEDED(pass.OpenLiveBatch(list.Get(), reclaimScratch, 20u + b, 10u, thread, nullptr, 0u, tiny)));
+        CHECK(SUCCEEDED(pass.OpenLiveBatch(list, reclaimScratch, 20u + b, 10u, thread, nullptr, 0u, tiny)));
         reclaimScratch.CloseLiveBatch();
     }
     CHECK(reclaimScratch.BatchJobTable() == reclaimTableRes);
@@ -937,27 +1246,75 @@ int main()
     CHECK(reclaimScratch.BatchJobTableUsedBytes() ==
           8u * (ScarlettIndirectClampPass::kLiveBatchHeaderBytes +
                 ScarlettIndirectClampPass::kLiveBatchJobDescBytes));
-    pass.FinalizeListToCommon(list.Get(), reclaimScratch);
-    constexpr UINT reclaimOutBytes = 8u * 16u;
-    const UINT reclaimReadAt = allocReadback(reclaimOutBytes);
-    copyCommon(reclaimScratch.Arguments(), reclaimReadAt, reclaimOutBytes);
+    pass.FinalizeListToCommon(list, reclaimScratch);
+    CopyCommonToReadback(list, readback.Get(), reclaimScratch.Arguments(), reclaimReadAt, reclaimOutBytes);
+    CHECK(fx.SubmitAndWait() == 0);
 
-    // Regression 2: Hazard split boundary (mutable DEFAULT batch epoch split across GPU copy,
+    const D3D12_RANGE readRange{0u, rbTotal};
+    const D3D12_RANGE noWrite{0u, 0u};
+    void* cpu = nullptr;
+    CHECK(SUCCEEDED(readback->Map(0u, &readRange, &cpu)) && cpu != nullptr);
+    const auto* words = static_cast<const UINT*>(cpu);
+
+    const UINT expectedHet[]{
+        // Job 0: DrawInstanced x2
+        6u, 2u, 10u, 3u,
+        9u, 4u, 20u, 5u,
+        // Job 1: DrawIndexed x2 (with signed negative BaseVertex and trailing dword)
+        12u, 2u, 4u, 0xfffffffeu, 1u, 0x778899aau,
+        15u, 1u, 8u, 0xfffffffcu, 2u, 0x11223344u,
+        // Job 2 + 2b: Dispatch + DispatchX
+        3u, 2u, 1u, 0x12345678u, 0u, 0u,
+        2u, 2u, 1u, 0x20u, 0u, 0u,
+        // Job 3: DispatchMesh Xbox MeshX x2 (second exceeds 65535 -> suppressed)
+        5u, 1u, 1u, 0xaaaa1111u, 0xbbbb2222u, 0u,
+        0u, 0u, 0u, 0xcccc3333u, 0xdddd4444u, 0u,
+    };
+    static_assert(sizeof(expectedHet) == hetOutBytes);
+    CHECK(std::memcmp(words, expectedHet, sizeof(expectedHet)) == 0);
+    CHECK(words[hetBudgetAt / 4u] == 1367u && words[hetBudgetAt / 4u + 1u] == 1u);
+    for (UINT b = 0u; b < 8u; ++b) {
+        const UINT* expectedRec = ((b & 1u) == 0u) ? (expectedHet + 0u) : (expectedHet + 4u);
+        CHECK(std::memcmp(words + (reclaimReadAt + b * 16u) / 4u, expectedRec, 16u) == 0);
+    }
+    readback->Unmap(0u, &noWrite);
+    return 0;
+}
+
+int TestIndirectHazardSplitAndImmutableGpu(IndirectPayloadGpuFixture& fx)
+{
+    CHECK(fx.BeginCommandList() == 0);
+    ID3D12Device* const device = fx.device.Get();
+    ID3D12GraphicsCommandList* const list = fx.list.Get();
+    auto& pass = *fx.pass;
+    const UINT thread = GetCurrentThreadId();
+    using AppendStatus = ScarlettIndirectClampPass::LiveBatchAppendStatus;
+
+    // Hazard split boundary (mutable DEFAULT batch epoch split across GPU copy,
     // plus GPU-immutable UPLOAD-only batch rejecting DEFAULT-heap appends).
     constexpr UINT hazInitData[]{
         10u, 2u, 3u, 4u,
         20u, 3u, 5u, 6u,
         77u, 5u, 8u, 9u,
     };
-    ComPtr<ID3D12Resource> hazUpload, hazDefault;
-    CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD,
-        D3D12_RESOURCE_STATE_GENERIC_READ, sizeof(hazInitData), hazUpload.GetAddressOf())));
-    CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT,
-        D3D12_RESOURCE_STATE_COPY_DEST, 32u, hazDefault.GetAddressOf())));
-    CHECK(SUCCEEDED(hazUpload->Map(0, &noRead, &cpu)));
-    std::memcpy(cpu, hazInitData, sizeof(hazInitData));
-    hazUpload->Unmap(0, nullptr);
+    constexpr UINT immBufAData[]{6u, 2u, 10u, 3u};
+    constexpr UINT immBufBData[]{12u, 2u, 4u, 0xfffffffeu, 1u, 0x778899aau};
+
+    ComPtr<ID3D12Resource> hazUpload, hazDefault, disjointBuf, immBufA, immBufB, readback;
+    CHECK(SUCCEEDED(MakeSeededUploadBuffer(device, hazInitData, sizeof(hazInitData), hazUpload.GetAddressOf())));
+    CHECK(SUCCEEDED(MakeBuffer(device, D3D12_HEAP_TYPE_DEFAULT,
+                               D3D12_RESOURCE_STATE_COPY_DEST, 32u, hazDefault.GetAddressOf())));
+    CHECK(SUCCEEDED(MakeBuffer(device, D3D12_HEAP_TYPE_DEFAULT,
+                               D3D12_RESOURCE_STATE_COMMON, 64u, disjointBuf.GetAddressOf())));
+    CHECK(SUCCEEDED(MakeSeededUploadBuffer(device, immBufAData, sizeof(immBufAData), immBufA.GetAddressOf())));
+    CHECK(SUCCEEDED(MakeSeededUploadBuffer(device, immBufBData, sizeof(immBufBData), immBufB.GetAddressOf())));
+    constexpr UINT hazOutBytes = 88u;
+    CHECK(SUCCEEDED(MakeBuffer(device, D3D12_HEAP_TYPE_READBACK,
+                               D3D12_RESOURCE_STATE_COPY_DEST, hazOutBytes, readback.GetAddressOf())));
+
     list->CopyBufferRegion(hazDefault.Get(), 0u, hazUpload.Get(), 0u, 32u);
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     barrier.Transition = {hazDefault.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                           D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
     list->ResourceBarrier(1u, &barrier);
@@ -973,6 +1330,7 @@ int main()
     hazJob.options.syncSourceUavBeforeRead = true;
     hazJob.options.srcArgsOffsetBytes = 0u;
     hazJob.options.dstArgsOffsetBytes = 0u;
+
     namespace access_cache = pc_compat::translated_shader_cache;
     namespace access_gfx = pc_compat::translated_gfx;
     access_cache::TranslatedComputePlan textureWriterPlan{};
@@ -983,20 +1341,20 @@ int main()
     const auto textureWriter = pc_compat::scarlett_compute::ClassifyComputeResourceAccess(
         textureWriterPlan, csAccess);
     CHECK(textureWriter.opaqueTextureUavAccess && !textureWriter.opaqueBufferUavAccess);
-    CHECK(SUCCEEDED(pass.OpenLiveBatch(list.Get(), hazScratch, 100u, 11u, thread, nullptr, 0u, hazJob)));
+    CHECK(SUCCEEDED(pass.OpenLiveBatch(list, hazScratch, 100u, 11u, thread, nullptr, 0u, hazJob)));
     CHECK(!hazScratch.IsLiveBatchGpuImmutableInputsOnly());
     CHECK(!hazScratch.LiveBatchInputsMayBeWritten({}, textureWriter.HasUnknownBufferWrites(true, true)));
-    ID3D12Resource* disjointWriters[]{wideScratch.Arguments()};
+    ID3D12Resource* disjointWriters[]{disjointBuf.Get()};
     ID3D12Resource* argumentWriters[]{hazDefault.Get()};
 
-    pc_compat::translated_shader_cache::TranslatedGraphicsPlan graphicsPlan{};
+    access_cache::TranslatedGraphicsPlan graphicsPlan{};
     graphicsPlan.vs.psv0.parsed = true;
     graphicsPlan.vs.psv0.srvCount = 1u;
-    CHECK(!pc_compat::translated_gfx::MayWriteGraphicsUav(graphicsPlan));
+    CHECK(!access_gfx::MayWriteGraphicsUav(graphicsPlan));
     CHECK(!hazScratch.LiveBatchInputsMayBeWritten({},
-        pc_compat::translated_gfx::HasUnknownGraphicsUavWrites(graphicsPlan, true)));
+        access_gfx::HasUnknownGraphicsUavWrites(graphicsPlan, true)));
 
-    pc_compat::translated_shader_cache::TranslatedComputePlan computePlan{};
+    access_cache::TranslatedComputePlan computePlan{};
     computePlan.cs.psv0.parsed = true;
     computePlan.cs.psv0.srvCount = 1u;
     const auto readOnly = pc_compat::scarlett_compute::ClassifyComputeResourceAccess(computePlan, computePlan.cs.psv0);
@@ -1027,11 +1385,11 @@ int main()
     computePlan.cs.psv0.uavCount = 1u;
     const auto writer = pc_compat::scarlett_compute::ClassifyComputeResourceAccess(computePlan, computePlan.cs.psv0);
     graphicsPlan.vs.psv0.uavCount = 1u;
-    CHECK(pc_compat::translated_gfx::MayWriteGraphicsUav(graphicsPlan));
+    CHECK(access_gfx::MayWriteGraphicsUav(graphicsPlan));
     CHECK(writer.mayWriteUav && !writer.HasUnknownWrites(false, false));
     CHECK(hazScratch.LiveBatchInputsMayBeWritten(argumentWriters, writer.HasUnknownWrites(false, false)));
     CHECK(hazScratch.LiveBatchInputsMayBeWritten({},
-        pc_compat::translated_gfx::HasUnknownGraphicsUavWrites(graphicsPlan, true)));
+        access_gfx::HasUnknownGraphicsUavWrites(graphicsPlan, true)));
     hazJob.options.srcArgsOffsetBytes = 0u;
     hazJob.options.dstArgsOffsetBytes = 32u;
     CHECK(hazScratch.CheckLiveBatchAppend(101u, 11u, thread, hazJob) == AppendStatus::EpochChanged);
@@ -1048,17 +1406,20 @@ int main()
     barrier.Transition = {hazDefault.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                           D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
     list->ResourceBarrier(1u, &barrier);
-    CHECK(SUCCEEDED(pass.OpenLiveBatch(list.Get(), hazScratch, 101u, 11u, thread, nullptr, 0u, hazJob)));
+    CHECK(SUCCEEDED(pass.OpenLiveBatch(list, hazScratch, 101u, 11u, thread, nullptr, 0u, hazJob)));
     hazScratch.CloseLiveBatch();
 
+    const ScarlettIndirectClampPass::LiveBatchInputSpec immExtras[]{
+        {immBufB.Get(), 0ull, false},
+    };
     ScarlettIndirectClampPass::BatchJob immJob0{};
-    immJob0.source = hetBufA.Get();
+    immJob0.source = immBufA.Get();
     immJob0.options.kind = IndirectArgumentKind::DrawInstanced;
     immJob0.options.strideBytes = 16u;
     immJob0.options.maxRecords = 1u;
     immJob0.options.dstArgsOffsetBytes = 48u;
     immJob0.options.syncSourceUavBeforeRead = false;
-    CHECK(SUCCEEDED(pass.OpenLiveBatch(list.Get(), hazScratch, 200u, 11u, thread, hetExtras, 1u, immJob0)));
+    CHECK(SUCCEEDED(pass.OpenLiveBatch(list, hazScratch, 200u, 11u, thread, immExtras, 1u, immJob0)));
     CHECK(hazScratch.IsLiveBatchGpuImmutableInputsOnly());
     CHECK(!hazScratch.LiveBatchInputsMayBeWritten(argumentWriters, writer.HasUnknownWrites(true, false)));
     ScarlettIndirectClampPass::BatchJob badMutable{};
@@ -1072,7 +1433,7 @@ int main()
     CHECK(hazScratch.CheckLiveBatchAppend(200u, 11u, thread, badMutable) == AppendStatus::InputLayoutChanged);
     CHECK(pass.AppendLiveBatchJob(hazScratch, 200u, 11u, thread, badMutable) == E_INVALIDARG);
     ScarlettIndirectClampPass::BatchJob immJob1{};
-    immJob1.source = hetBufB.Get();
+    immJob1.source = immBufB.Get();
     immJob1.options.kind = IndirectArgumentKind::DrawIndexed;
     immJob1.options.strideBytes = 24u;
     immJob1.options.maxRecords = 1u;
@@ -1080,12 +1441,36 @@ int main()
     immJob1.options.syncSourceUavBeforeRead = false;
     CHECK(hazScratch.CheckLiveBatchAppend(200u, 11u, thread, immJob1) == AppendStatus::Ready);
     CHECK(SUCCEEDED(pass.AppendLiveBatchJob(hazScratch, 200u, 11u, thread, immJob1)));
-    pass.FinalizeListToCommon(list.Get(), hazScratch);
-    constexpr UINT hazOutBytes = 88u;
-    const UINT hazReadAt = allocReadback(hazOutBytes);
-    copyCommon(hazScratch.Arguments(), hazReadAt, hazOutBytes);
+    pass.FinalizeListToCommon(list, hazScratch);
+    CopyCommonToReadback(list, readback.Get(), hazScratch.Arguments(), 0u, hazOutBytes);
+    CHECK(fx.SubmitAndWait() == 0);
 
-    // Regression 3: Counted tail boundaries inside a single live batch
+    const D3D12_RANGE readRange{0u, hazOutBytes};
+    const D3D12_RANGE noWrite{0u, 0u};
+    void* cpu = nullptr;
+    CHECK(SUCCEEDED(readback->Map(0u, &readRange, &cpu)) && cpu != nullptr);
+    const UINT expectedHaz[]{
+        10u, 2u, 3u, 4u,
+        20u, 3u, 5u, 6u,
+        77u, 5u, 8u, 9u,
+        6u, 2u, 10u, 3u,
+        12u, 2u, 4u, 0xfffffffeu, 1u, 0x778899aau,
+    };
+    static_assert(sizeof(expectedHaz) == hazOutBytes);
+    CHECK(std::memcmp(cpu, expectedHaz, sizeof(expectedHaz)) == 0);
+    readback->Unmap(0u, &noWrite);
+    return 0;
+}
+
+int TestIndirectCountedTailBoundariesGpu(IndirectPayloadGpuFixture& fx)
+{
+    CHECK(fx.BeginCommandList() == 0);
+    ID3D12Device* const device = fx.device.Get();
+    ID3D12GraphicsCommandList* const list = fx.list.Get();
+    auto& pass = *fx.pass;
+    const UINT thread = GetCurrentThreadId();
+
+    // Counted tail boundaries inside a single live batch
     // (count < maxRecords, partial countRecordBase tail, countRecordBase >= count, count > maxRecords).
     constexpr UINT tailStride = 20u;
     constexpr UINT tailArgsData[]{
@@ -1095,18 +1480,13 @@ int main()
         40u, 4u, 400u, 4u, 0xa004u,
         1u << 23, 1u, 500u, 5u, 0xa005u, // inactive when count == 3; must not charge or count as limited
     };
-    ComPtr<ID3D12Resource> tailArgsUpload, tailCountUpload;
-    CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD,
-        D3D12_RESOURCE_STATE_GENERIC_READ, sizeof(tailArgsData), tailArgsUpload.GetAddressOf())));
-    CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD,
-        D3D12_RESOURCE_STATE_GENERIC_READ, sizeof(UINT), tailCountUpload.GetAddressOf())));
-    CHECK(SUCCEEDED(tailArgsUpload->Map(0, &noRead, &cpu)));
-    std::memcpy(cpu, tailArgsData, sizeof(tailArgsData));
-    tailArgsUpload->Unmap(0, nullptr);
-    CHECK(SUCCEEDED(tailCountUpload->Map(0, &noRead, &cpu)));
     const UINT tailActualCount = 3u;
-    std::memcpy(cpu, &tailActualCount, sizeof(tailActualCount));
-    tailCountUpload->Unmap(0, nullptr);
+    constexpr UINT tailOutBytes = 276u;
+    ComPtr<ID3D12Resource> tailArgsUpload, tailCountUpload, readback;
+    CHECK(SUCCEEDED(MakeSeededUploadBuffer(device, tailArgsData, sizeof(tailArgsData), tailArgsUpload.GetAddressOf())));
+    CHECK(SUCCEEDED(MakeSeededUploadBuffer(device, &tailActualCount, sizeof(tailActualCount), tailCountUpload.GetAddressOf())));
+    CHECK(SUCCEEDED(MakeBuffer(device, D3D12_HEAP_TYPE_READBACK,
+                               D3D12_RESOURCE_STATE_COPY_DEST, tailOutBytes + 8u, readback.GetAddressOf())));
 
     ScarlettIndirectClampPass::ListScratch tailScratch;
     CHECK(SUCCEEDED(pass.AcquireListScratch(4096u, tailScratch)));
@@ -1124,7 +1504,7 @@ int main()
     tailJob.options.countRecordBase = 0u;
     tailJob.options.srcArgsOffsetBytes = 0u;
     tailJob.options.dstArgsOffsetBytes = 0u;
-    CHECK(SUCCEEDED(pass.OpenLiveBatch(list.Get(), tailScratch, 300u, 12u, thread, nullptr, 0u, tailJob)));
+    CHECK(SUCCEEDED(pass.OpenLiveBatch(list, tailScratch, 300u, 12u, thread, nullptr, 0u, tailJob)));
     // Job 1: partial tail with countRecordBase = 1 -> 2 active, 2 zeroed tail records.
     tailJob.options.maxRecords = 4u;
     tailJob.options.countRecordBase = 1u;
@@ -1144,316 +1524,16 @@ int main()
     tailJob.options.dstArgsOffsetBytes = 232u;
     CHECK(SUCCEEDED(pass.AppendLiveBatchJob(tailScratch, 300u, 12u, thread, tailJob)));
     CHECK(tailScratch.LiveBatchJobCount() == 4u && tailScratch.LiveBatchTotalRecords() == 13u);
-    pass.FinalizeListToCommon(list.Get(), tailScratch);
-    constexpr UINT tailOutBytes = 276u;
-    const UINT tailReadAt = allocReadback(tailOutBytes);
-    const UINT tailBudgetAt = allocReadback(8u);
-    copyCommon(tailScratch.Arguments(), tailReadAt, tailOutBytes);
-    copyCommon(tailScratch.Budget(), tailBudgetAt, 8u);
+    pass.FinalizeListToCommon(list, tailScratch);
+    CopyCommonToReadback(list, readback.Get(), tailScratch.Arguments(), 0u, tailOutBytes);
+    CopyCommonToReadback(list, readback.Get(), tailScratch.Budget(), tailOutBytes, 8u);
+    CHECK(fx.SubmitAndWait() == 0);
 
-    // Regression 4: Wide-X compute and kUseThreadDimensions fallback parity in a live batch.
-    constexpr UINT wideThreadStride = 24u;
-    constexpr UINT wideThreadInput[]{
-        0x11111111u, 67440u * 4u, 2u, 1u, 0x20u, 0xfeed0001u,   // divides to 67440x1x1 (wide-X pass-through)
-        0x22222222u, 1048577u * 4u, 2u, 1u, 0x20u, 0xfeed0002u, // divides to 1048577x1x1 -> fallback 65535
-    };
-    ComPtr<ID3D12Resource> wideThreadUpload;
-    CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD,
-        D3D12_RESOURCE_STATE_GENERIC_READ, sizeof(wideThreadInput), wideThreadUpload.GetAddressOf())));
-    CHECK(SUCCEEDED(wideThreadUpload->Map(0, &noRead, &cpu)));
-    std::memcpy(cpu, wideThreadInput, sizeof(wideThreadInput));
-    wideThreadUpload->Unmap(0, nullptr);
-
-    ScarlettIndirectClampPass::ListScratch wideBatchScratch;
-    CHECK(SUCCEEDED(pass.AcquireListScratch(4096u, wideBatchScratch)));
-    CHECK(SUCCEEDED(pass.BeginList(wideBatchScratch, 13u)));
-    const ScarlettIndirectClampPass::LiveBatchInputSpec wideExtras[]{
-        {wideThreadUpload.Get(), 0ull, false},
-    };
-    ScarlettIndirectClampPass::BatchJob wideJob{};
-    wideJob.source = wideUpload.Get();
-    wideJob.options.kind = IndirectArgumentKind::Dispatch;
-    wideJob.options.strideBytes = wideStride;
-    wideJob.options.maxRecords = 3u;
-    wideJob.options.srcArgsOffsetBytes = 0u;
-    wideJob.options.dstArgsOffsetBytes = 0u;
-    wideJob.options.syncSourceUavBeforeRead = false;
-    CHECK(SUCCEEDED(pass.OpenLiveBatch(list.Get(), wideBatchScratch, 400u, 13u, thread, wideExtras, 1u, wideJob)));
-    wideJob.options.srcArgsOffsetBytes = 3u * wideStride;
-    wideJob.options.dstArgsOffsetBytes = 3u * wideStride;
-    CHECK(SUCCEEDED(pass.AppendLiveBatchJob(wideBatchScratch, 400u, 13u, thread, wideJob)));
-    ScarlettIndirectClampPass::BatchJob wideThreadJob{};
-    wideThreadJob.source = wideThreadUpload.Get();
-    wideThreadJob.options.kind = IndirectArgumentKind::Dispatch;
-    wideThreadJob.options.strideBytes = wideThreadStride;
-    wideThreadJob.options.payloadOffsetBytes = 4u;
-    wideThreadJob.options.maxRecords = 2u;
-    wideThreadJob.options.flags = ScarlettIndirectClampPass::kFlagXboxDispatchX;
-    wideThreadJob.options.threadGroupSize = {4u, 2u, 1u};
-    wideThreadJob.options.srcArgsOffsetBytes = 0u;
-    wideThreadJob.options.dstArgsOffsetBytes = wideBytes;
-    wideThreadJob.options.syncSourceUavBeforeRead = false;
-    CHECK(SUCCEEDED(pass.AppendLiveBatchJob(wideBatchScratch, 400u, 13u, thread, wideThreadJob)));
-    pass.FinalizeListToCommon(list.Get(), wideBatchScratch);
-    constexpr UINT wideBatchOutBytes = wideBytes + sizeof(wideThreadInput);
-    const UINT wideBatchReadAt = allocReadback(wideBatchOutBytes);
-    const UINT wideBatchBudgetAt = allocReadback(8u);
-    copyCommon(wideBatchScratch.Arguments(), wideBatchReadAt, wideBatchOutBytes);
-    copyCommon(wideBatchScratch.Budget(), wideBatchBudgetAt, 8u);
-
-    // Regression 5: kFlagPreservePrefix (CONSTANT + DISPATCH/DispatchX) single vs live-batch parity.
-    constexpr UINT prefixStride = 24u;
-    constexpr UINT prefixDispatchInput[]{
-        0x11110001u, 0x22220001u, 4u, 2u, 1u, 0xaaaa0001u,        // active normal record
-        0x11110002u, 0x22220002u, 1048577u, 1u, 1u, 0xaaaa0002u,  // active wide-X overflow -> fallback 65535
-        0x11110003u, 0x22220003u, 65535u, 65535u, 1u, 0xaaaa0003u,// active product overflow -> zeroed payload, preserved prefix/trail
-        0xdead0001u, 0xdead0002u, 8u, 8u, 1u, 0xdead0003u,        // inactive (record 3 >= count 3) -> full zero
-    };
-    constexpr UINT prefixDispatchXInput[]{
-        0x33330001u, 13u, 5u, 2u, 0x20u, 0xbbbb0001u,             // thread dimensions -> 4x3x2, keep prefix & flags/trail
-        0x33330002u, 0u, 5u, 1u, 0x20u, 0xbbbb0002u,              // zero axis -> 0x0x0, keep prefix & flags/trail
-    };
-    ComPtr<ID3D12Resource> prefixDispatchUpload, prefixDispatchXUpload, prefixCountUpload;
-    CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD,
-        D3D12_RESOURCE_STATE_GENERIC_READ, sizeof(prefixDispatchInput), prefixDispatchUpload.GetAddressOf())));
-    CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD,
-        D3D12_RESOURCE_STATE_GENERIC_READ, sizeof(prefixDispatchXInput), prefixDispatchXUpload.GetAddressOf())));
-    CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD,
-        D3D12_RESOURCE_STATE_GENERIC_READ, sizeof(UINT), prefixCountUpload.GetAddressOf())));
-    CHECK(SUCCEEDED(prefixDispatchUpload->Map(0, &noRead, &cpu)));
-    std::memcpy(cpu, prefixDispatchInput, sizeof(prefixDispatchInput));
-    prefixDispatchUpload->Unmap(0, nullptr);
-    CHECK(SUCCEEDED(prefixDispatchXUpload->Map(0, &noRead, &cpu)));
-    std::memcpy(cpu, prefixDispatchXInput, sizeof(prefixDispatchXInput));
-    prefixDispatchXUpload->Unmap(0, nullptr);
-    CHECK(SUCCEEDED(prefixCountUpload->Map(0, &noRead, &cpu)));
-    const UINT prefixActualCount = 3u;
-    std::memcpy(cpu, &prefixActualCount, sizeof(prefixActualCount));
-    prefixCountUpload->Unmap(0, nullptr);
-
-    ScarlettIndirectClampPass::BatchJob prefixJobA{};
-    prefixJobA.source = prefixDispatchUpload.Get();
-    prefixJobA.count = prefixCountUpload.Get();
-    prefixJobA.options.kind = IndirectArgumentKind::Dispatch;
-    prefixJobA.options.strideBytes = prefixStride;
-    prefixJobA.options.payloadOffsetBytes = 8u;
-    prefixJobA.options.maxRecords = 4u;
-    prefixJobA.options.flags =
-        ScarlettIndirectClampPass::kFlagPreservePrefix | ScarlettIndirectClampPass::kFlagHasCountBuffer;
-    prefixJobA.options.writeCountToScratch = true;
-    prefixJobA.options.dstArgsOffsetBytes = 0u;
-    prefixJobA.options.syncSourceUavBeforeRead = false;
-
-    constexpr UINT prefixJobABytes = sizeof(prefixDispatchInput) + sizeof(UINT);
-    ScarlettIndirectClampPass::BatchJob prefixJobB{};
-    prefixJobB.source = prefixDispatchXUpload.Get();
-    prefixJobB.options.kind = IndirectArgumentKind::Dispatch;
-    prefixJobB.options.strideBytes = prefixStride;
-    prefixJobB.options.payloadOffsetBytes = 4u;
-    prefixJobB.options.maxRecords = 2u;
-    prefixJobB.options.flags =
-        ScarlettIndirectClampPass::kFlagPreservePrefix | ScarlettIndirectClampPass::kFlagXboxDispatchX;
-    prefixJobB.options.threadGroupSize = {4u, 2u, 1u};
-    prefixJobB.options.dstArgsOffsetBytes = prefixJobABytes;
-    prefixJobB.options.syncSourceUavBeforeRead = false;
-
-    ScarlettIndirectClampPass::ListScratch prefixSingleScratch, prefixBatchScratch;
-    CHECK(SUCCEEDED(pass.AcquireListScratch(4096u, prefixSingleScratch)));
-    CHECK(SUCCEEDED(pass.BeginList(prefixSingleScratch, 14u)));
-    CHECK(SUCCEEDED(pass.Record(list.Get(), prefixSingleScratch, prefixJobA.source, prefixJobA.count, prefixJobA.options)));
-    CHECK(SUCCEEDED(pass.Record(list.Get(), prefixSingleScratch, prefixJobB.source, nullptr, prefixJobB.options)));
-    pass.FinalizeListToCommon(list.Get(), prefixSingleScratch);
-
-    CHECK(SUCCEEDED(pass.AcquireListScratch(4096u, prefixBatchScratch)));
-    CHECK(SUCCEEDED(pass.BeginList(prefixBatchScratch, 15u)));
-    const ScarlettIndirectClampPass::LiveBatchInputSpec prefixExtras[]{
-        {prefixDispatchXUpload.Get(), 0ull, false},
-    };
-    CHECK(SUCCEEDED(pass.OpenLiveBatch(list.Get(), prefixBatchScratch, 500u, 15u, thread, prefixExtras, 1u, prefixJobA)));
-    CHECK(SUCCEEDED(pass.AppendLiveBatchJob(prefixBatchScratch, 500u, 15u, thread, prefixJobB)));
-    pass.FinalizeListToCommon(list.Get(), prefixBatchScratch);
-
-    constexpr UINT prefixOutBytes = prefixJobABytes + sizeof(prefixDispatchXInput);
-    const UINT prefixSingleReadAt = allocReadback(prefixOutBytes);
-    const UINT prefixSingleBudgetAt = allocReadback(8u);
-    const UINT prefixBatchReadAt = allocReadback(prefixOutBytes);
-    const UINT prefixBatchBudgetAt = allocReadback(8u);
-    CHECK(rbCursor <= kReadbackBytes);
-    copyCommon(prefixSingleScratch.Arguments(), prefixSingleReadAt, prefixOutBytes);
-    copyCommon(prefixSingleScratch.Budget(), prefixSingleBudgetAt, 8u);
-    copyCommon(prefixBatchScratch.Arguments(), prefixBatchReadAt, prefixOutBytes);
-    copyCommon(prefixBatchScratch.Budget(), prefixBatchBudgetAt, 8u);
-
-    barrier.Transition.pResource = scratch.Arguments();
-    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
-    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
-    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    list->ResourceBarrier(1, &barrier);
-    list->CopyBufferRegion(readback.Get(), 0u, scratch.Arguments(), 0u, 512u);
-    CHECK(SUCCEEDED(list->Close()));
-    ID3D12CommandList* lists[]{list.Get()};
-    queue->ExecuteCommandLists(1, lists);
-    ComPtr<ID3D12Fence> fence;
-    CHECK(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf()))));
-    CHECK(SUCCEEDED(queue->Signal(fence.Get(), 1u)));
-    const HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    CHECK(event);
-    CHECK(SUCCEEDED(fence->SetEventOnCompletion(1u, event)));
-    const DWORD wait = WaitForSingleObject(event, 30000u);
-    CloseHandle(event);
-    CHECK(wait == WAIT_OBJECT_0 && fence->GetCompletedValue() == 1u);
-    CHECK(SUCCEEDED(device->GetDeviceRemovedReason()));
-
-    // A new recording resets the budget even if the scratch is reused after GPU completion.
-    CHECK(SUCCEEDED(allocator->Reset()));
-    CHECK(SUCCEEDED(list->Reset(allocator.Get(), nullptr)));
-    CHECK(SUCCEEDED(pass.BeginList(grown, 3u)));
-    CHECK(!grown.HasMeshProbe());
-    guarded.dstArgsOffsetBytes = 0u;
-    CHECK(SUCCEEDED(pass.Record(list.Get(), grown, guardUpload.Get(), nullptr, guarded)));
-    pass.FinalizeListToCommon(list.Get(), grown);
-    copyCommon(grown.Arguments(), 608u, 16u);
-    copyCommon(grown.Budget(), 624u, 8u);
-    CHECK(SUCCEEDED(list->Close()));
-    queue->ExecuteCommandLists(1, lists);
-    CHECK(SUCCEEDED(queue->Signal(fence.Get(), 2u)));
-    const HANDLE event2 = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    CHECK(event2);
-    CHECK(SUCCEEDED(fence->SetEventOnCompletion(2u, event2)));
-    const DWORD wait2 = WaitForSingleObject(event2, 30000u);
-    CloseHandle(event2);
-    CHECK(wait2 == WAIT_OBJECT_0 && fence->GetCompletedValue() == 2u);
-    CHECK(SUCCEEDED(device->GetDeviceRemovedReason()));
-
-    const D3D12_RANGE readRange{0, rbCursor};
-    CHECK(SUCCEEDED(readback->Map(0, &readRange, &cpu)));
+    const D3D12_RANGE readRange{0u, tailOutBytes + 8u};
+    const D3D12_RANGE noWrite{0u, 0u};
+    void* cpu = nullptr;
+    CHECK(SUCCEEDED(readback->Map(0u, &readRange, &cpu)) && cpu != nullptr);
     const auto* words = static_cast<const UINT*>(cpu);
-    const auto matches = [words](UINT offset, UINT x, UINT y, UINT z, UINT trail = 0u) {
-        const UINT expected[]{x, y, z, trail, 0u, 0u};
-        return std::memcmp(words + offset / sizeof(UINT), expected, sizeof(expected)) == 0;
-    };
-    CHECK(matches(0u, 2u, 3u, 4u, 0xfeedfaceu));
-    CHECK(matches(32u, 5u, 2u, 1u, 0x20u));
-    CHECK(matches(64u, 2u, 3u, 4u, 0xfeedfaceu));
-    CHECK(matches(64u + stride, 0u, 0u, 0u, 0xfeedfaceu));
-    CHECK(matches(64u + 2u * stride, 0u, 0u, 0u));
-    CHECK(words[(64u + 3u * stride) / sizeof(UINT)] == actualCount);
-    CHECK(matches(160u, 0u, 0u, 0u, 0xfeedfaceu));
-    CHECK(matches(192u, 9u, 3u, 1u, 0x20u));
-    CHECK(matches(224u, 0u, 0u, 0u, 0xfeedfaceu));
-    CHECK(words[(224u + stride) / sizeof(UINT)] == 1u);
-    CHECK(std::memcmp(words + drawBase / sizeof(UINT), draws.data(), drawCount * drawStride) == 0);
-    CHECK(std::memcmp(words + revisedOffset / sizeof(UINT), revised, sizeof(revised)) == 0);
-    CHECK(std::memcmp(words + indexedOffset / sizeof(UINT), indexed, sizeof(indexed)) == 0);
-    const UINT expectedRejectedIndexed[]{0u, 0u, 13u, 0xfffffffbu, 9u, 0x43210000u};
-    CHECK(std::memcmp(words + rejectedIndexedOffset / 4u, expectedRejectedIndexed, sizeof(expectedRejectedIndexed)) == 0);
-    const UINT expectedGuard[]{1u << 22, 16u, 5u, 9u, 0u, 0u, 7u, 11u, 0u, 0u, 0u, 0u};
-    const UINT expectedGrown[]{1024u, 1024u, 1u, 0u, 3u, 1u, 4u, 5u};
-    const UINT expectedReset[]{3u, 1u, 4u, 5u};
-    CHECK(std::memcmp(words + 512u / 4u, expectedGuard, sizeof(expectedGuard)) == 0);
-    CHECK(std::memcmp(words + 560u / 4u, expectedGrown, sizeof(expectedGrown)) == 0);
-    CHECK(words[592u / 4u] == (1u << 27) + 3u && words[596u / 4u] == 3u);
-    {
-        // The opt-in probe must report the same diagnostic counters.
-        void* probeData = nullptr;
-        const D3D12_RANGE probeRead{0u, ScarlettIndirectClampPass::kMeshProbeBytes};
-        CHECK(SUCCEEDED(budgetProbe->Map(0u, &probeRead, &probeData)) && probeData);
-        const bool same = std::memcmp(probeData, words + 592u / 4u, ScarlettIndirectClampPass::kBudgetBytes) == 0;
-        const UINT expectedMeshProbe[]{65536u, 0u, 0u, 0u};
-        const bool meshSame = std::memcmp(static_cast<const UINT*>(probeData) + 2u,
-                                          expectedMeshProbe, sizeof(expectedMeshProbe)) == 0;
-        const D3D12_RANGE noWrites{};
-        budgetProbe->Unmap(0u, &noWrites);
-        CHECK(same && meshSame);
-        CHECK(SUCCEEDED(appendedMeshProbe->Map(0u, &probeRead, &probeData)) && probeData);
-        const UINT expectedAppendedMesh[]{7u, 7u, 1u, 1u};
-        const bool appendedMeshSame = std::memcmp(static_cast<const UINT*>(probeData) + 2u,
-                                                  expectedAppendedMesh, sizeof(expectedAppendedMesh)) == 0;
-        appendedMeshProbe->Unmap(0u, &noWrites);
-        CHECK(appendedMeshSame);
-    }
-    CHECK(std::memcmp(words + 608u / 4u, expectedReset, sizeof(expectedReset)) == 0);
-    CHECK(words[624u / 4u] == 3u && words[628u / 4u] == 0u);
-    const UINT expectedWide[]{
-        67440u, 1u, 1u, 0x11223344u, 0x55667788u,
-        259200u, 1u, 1u, 0xaabbccddu, 0xeeff0011u,
-        2u, 65535u, 1u, 0x13579bdfu, 0x2468ace0u,
-        1048576u, 1u, 1u, 0x10203040u, 0x50607080u,
-        65535u, 1u, 1u, 0xdead0001u, 0xbeef0002u,
-        0u, 0u, 0u, 0x01020304u, 0x05060708u,
-    };
-    CHECK(std::memcmp(words + wideReadAt / 4u, expectedWide, sizeof(expectedWide)) == 0);
-    const UINT expectedWideCost = (67440u + 259200u + 131070u + 1048576u + 65535u) * 64u;
-    CHECK(words[(wideReadAt + wideBytes) / 4u] == expectedWideCost &&
-          words[(wideReadAt + wideBytes + 4u) / 4u] == 2u);
-    const UINT expectedMesh[]{
-        65535u, 1u, 1u, 0x1234u, 0x5678u, 0u,
-        0u, 0u, 0u, 0x2345u, 0x6789u, 0u,
-        7u, 1u, 1u, 0x3456u, 0x789au, 0u,
-        0u, 1u, 1u, 0x4567u, 0x89abu, 0u,
-    };
-    for (const UINT start : {meshSingleAt, meshBatchAt}) {
-        CHECK(std::memcmp(words + start / 4u, expectedMesh, sizeof(expectedMesh)) == 0);
-        CHECK(words[(start + sizeof(meshInput)) / 4u] == (65535u + 7u) * 128u);
-        CHECK(words[(start + sizeof(meshInput) + 4u) / 4u] == 1u);
-    }
-    for (const UINT start : {aggregateSingleAt, aggregateBatchAt}) {
-        const UINT zeros[4]{};
-        for (UINT i = 0; i < aggregateRecords; ++i) {
-            const UINT* actual = words + start / 4u + i * 4u;
-            const UINT* expected = aggregateInput.data() + i * 4u;
-            if (i >= aggregateActive) {
-                CHECK(std::memcmp(actual, zeros, sizeof(zeros)) == 0);
-            } else if (i == 1u) {
-                // Existing individual record validation, not cumulative admission.
-                CHECK(actual[0] == 0u && actual[1] == 0u);
-                CHECK(actual[2] == expected[2] && actual[3] == expected[3]);
-            } else {
-                // Every individually valid record must survive regardless of
-                // previous group, batch round or recording work count.
-                CHECK(std::memcmp(actual, expected, sizeof(zeros)) == 0);
-            }
-        }
-        CHECK(words[(start + aggregateBytes) / 4u] == aggregateActive);
-        CHECK(words[(start + aggregateSpan) / 4u] == (aggregateActive - 2u) * aggregateCost + 3u);
-        CHECK(words[(start + aggregateSpan + 4u) / 4u] == 1u);
-    }
-
-    // Verify Regression 1: heterogeneous multi-record batching + inline reset.
-    const UINT expectedHet[]{
-        // Job 0: DrawInstanced x2
-        6u, 2u, 10u, 3u,
-        9u, 4u, 20u, 5u,
-        // Job 1: DrawIndexed x2 (with signed negative BaseVertex and trailing dword)
-        12u, 2u, 4u, 0xfffffffeu, 1u, 0x778899aau,
-        15u, 1u, 8u, 0xfffffffcu, 2u, 0x11223344u,
-        // Job 2 + 2b: Dispatch + DispatchX
-        3u, 2u, 1u, 0x12345678u, 0u, 0u,
-        2u, 2u, 1u, 0x20u, 0u, 0u,
-        // Job 3: DispatchMesh Xbox MeshX x2 (second exceeds 65535 -> suppressed)
-        5u, 1u, 1u, 0xaaaa1111u, 0xbbbb2222u, 0u,
-        0u, 0u, 0u, 0xcccc3333u, 0xdddd4444u, 0u,
-    };
-    static_assert(sizeof(expectedHet) == hetOutBytes);
-    CHECK(std::memcmp(words + hetReadAt / 4u, expectedHet, sizeof(expectedHet)) == 0);
-    CHECK(words[hetBudgetAt / 4u] == 1367u && words[hetBudgetAt / 4u + 1u] == 1u);
-    for (UINT b = 0u; b < 8u; ++b) {
-        const UINT* expectedRec = ((b & 1u) == 0u) ? (expectedHet + 0u) : (expectedHet + 4u);
-        CHECK(std::memcmp(words + (reclaimReadAt + b * 16u) / 4u, expectedRec, 16u) == 0);
-    }
-
-    // Verify Regression 2: hazard split across GPU copy + UPLOAD-only batch isolation.
-    const UINT expectedHaz[]{
-        10u, 2u, 3u, 4u,
-        20u, 3u, 5u, 6u,
-        77u, 5u, 8u, 9u,
-        6u, 2u, 10u, 3u,
-        12u, 2u, 4u, 0xfffffffeu, 1u, 0x778899aau,
-    };
-    static_assert(sizeof(expectedHaz) == hazOutBytes);
-    CHECK(std::memcmp(words + hazReadAt / 4u, expectedHaz, sizeof(expectedHaz)) == 0);
-
-    // Verify Regression 3: counted tail boundaries in a single live batch.
     const UINT expectedTail[]{
         // Job 0: 3 active + 2 zeroed + count 3
         10u, 1u, 100u, 1u, 0xa001u,
@@ -1478,21 +1558,101 @@ int main()
         2u,
     };
     static_assert(sizeof(expectedTail) == tailOutBytes);
-    CHECK(std::memcmp(words + tailReadAt / 4u, expectedTail, sizeof(expectedTail)) == 0);
-    CHECK(words[tailBudgetAt / 4u] == 320u && words[tailBudgetAt / 4u + 1u] == 0u);
+    CHECK(std::memcmp(words, expectedTail, sizeof(expectedTail)) == 0);
+    CHECK(words[tailOutBytes / 4u] == 320u && words[tailOutBytes / 4u + 1u] == 0u);
+    readback->Unmap(0u, &noWrite);
+    return 0;
+}
 
-    // Verify Regression 4: wide-X compute and thread-dimension fallback parity in live batch.
-    const UINT expectedWideThread[]{
-        67440u, 1u, 1u, 0x20u, 0xfeed0001u, 0u,
-        65535u, 1u, 1u, 0x20u, 0xfeed0002u, 0u,
+int TestIndirectPreservePrefixParityGpu(IndirectPayloadGpuFixture& fx)
+{
+    CHECK(fx.BeginCommandList() == 0);
+    ID3D12Device* const device = fx.device.Get();
+    ID3D12GraphicsCommandList* const list = fx.list.Get();
+    auto& pass = *fx.pass;
+    const UINT thread = GetCurrentThreadId();
+
+    // kFlagPreservePrefix (CONSTANT + DISPATCH/DispatchX) single vs live-batch parity.
+    constexpr UINT prefixStride = 24u;
+    constexpr UINT prefixDispatchInput[]{
+        0x11110001u, 0x22220001u, 4u, 2u, 1u, 0xaaaa0001u,         // active normal record
+        0x11110002u, 0x22220002u, 1048577u, 1u, 1u, 0xaaaa0002u,   // active wide-X overflow -> fallback 65535
+        0x11110003u, 0x22220003u, 65535u, 65535u, 1u, 0xaaaa0003u, // active product overflow -> zeroed payload, preserved prefix/trail
+        0xdead0001u, 0xdead0002u, 8u, 8u, 1u, 0xdead0003u,         // inactive (record 3 >= count 3) -> full zero
     };
-    CHECK(std::memcmp(words + wideBatchReadAt / 4u, expectedWide, sizeof(expectedWide)) == 0);
-    CHECK(std::memcmp(words + (wideBatchReadAt + wideBytes) / 4u, expectedWideThread, sizeof(expectedWideThread)) == 0);
-    const UINT expectedWideBatchCost = expectedWideCost + (67440u + 65535u) * 64u;
-    CHECK(words[wideBatchBudgetAt / 4u] == expectedWideBatchCost &&
-          words[wideBatchBudgetAt / 4u + 1u] == 3u);
+    constexpr UINT prefixDispatchXInput[]{
+        0x33330001u, 13u, 5u, 2u, 0x20u, 0xbbbb0001u,              // thread dimensions -> 4x3x2, keep prefix & flags/trail
+        0x33330002u, 0u, 5u, 1u, 0x20u, 0xbbbb0002u,               // zero axis -> 0x0x0, keep prefix & flags/trail
+    };
+    const UINT prefixActualCount = 3u;
+    constexpr UINT prefixJobABytes = sizeof(prefixDispatchInput) + sizeof(UINT);
+    constexpr UINT prefixOutBytes = prefixJobABytes + sizeof(prefixDispatchXInput);
+    constexpr UINT prefixSingleReadAt = 0u;
+    constexpr UINT prefixSingleBudgetAt = prefixSingleReadAt + prefixOutBytes;
+    constexpr UINT prefixBatchReadAt = prefixSingleBudgetAt + 8u;
+    constexpr UINT prefixBatchBudgetAt = prefixBatchReadAt + prefixOutBytes;
+    constexpr UINT rbTotal = prefixBatchBudgetAt + 8u;
 
-    // Verify Regression 5: kFlagPreservePrefix single Record and live-batch parity.
+    ComPtr<ID3D12Resource> prefixDispatchUpload, prefixDispatchXUpload, prefixCountUpload, readback;
+    CHECK(SUCCEEDED(MakeSeededUploadBuffer(device, prefixDispatchInput, sizeof(prefixDispatchInput), prefixDispatchUpload.GetAddressOf())));
+    CHECK(SUCCEEDED(MakeSeededUploadBuffer(device, prefixDispatchXInput, sizeof(prefixDispatchXInput), prefixDispatchXUpload.GetAddressOf())));
+    CHECK(SUCCEEDED(MakeSeededUploadBuffer(device, &prefixActualCount, sizeof(prefixActualCount), prefixCountUpload.GetAddressOf())));
+    CHECK(SUCCEEDED(MakeBuffer(device, D3D12_HEAP_TYPE_READBACK,
+                               D3D12_RESOURCE_STATE_COPY_DEST, rbTotal, readback.GetAddressOf())));
+
+    ScarlettIndirectClampPass::BatchJob prefixJobA{};
+    prefixJobA.source = prefixDispatchUpload.Get();
+    prefixJobA.count = prefixCountUpload.Get();
+    prefixJobA.options.kind = IndirectArgumentKind::Dispatch;
+    prefixJobA.options.strideBytes = prefixStride;
+    prefixJobA.options.payloadOffsetBytes = 8u;
+    prefixJobA.options.maxRecords = 4u;
+    prefixJobA.options.flags =
+        ScarlettIndirectClampPass::kFlagPreservePrefix | ScarlettIndirectClampPass::kFlagHasCountBuffer;
+    prefixJobA.options.writeCountToScratch = true;
+    prefixJobA.options.dstArgsOffsetBytes = 0u;
+    prefixJobA.options.syncSourceUavBeforeRead = false;
+
+    ScarlettIndirectClampPass::BatchJob prefixJobB{};
+    prefixJobB.source = prefixDispatchXUpload.Get();
+    prefixJobB.options.kind = IndirectArgumentKind::Dispatch;
+    prefixJobB.options.strideBytes = prefixStride;
+    prefixJobB.options.payloadOffsetBytes = 4u;
+    prefixJobB.options.maxRecords = 2u;
+    prefixJobB.options.flags =
+        ScarlettIndirectClampPass::kFlagPreservePrefix | ScarlettIndirectClampPass::kFlagXboxDispatchX;
+    prefixJobB.options.threadGroupSize = {4u, 2u, 1u};
+    prefixJobB.options.dstArgsOffsetBytes = prefixJobABytes;
+    prefixJobB.options.syncSourceUavBeforeRead = false;
+
+    ScarlettIndirectClampPass::ListScratch prefixSingleScratch, prefixBatchScratch;
+    CHECK(SUCCEEDED(pass.AcquireListScratch(4096u, prefixSingleScratch)));
+    CHECK(SUCCEEDED(pass.BeginList(prefixSingleScratch, 14u)));
+    CHECK(SUCCEEDED(pass.Record(list, prefixSingleScratch, prefixJobA.source, prefixJobA.count, prefixJobA.options)));
+    CHECK(SUCCEEDED(pass.Record(list, prefixSingleScratch, prefixJobB.source, nullptr, prefixJobB.options)));
+    pass.FinalizeListToCommon(list, prefixSingleScratch);
+
+    CHECK(SUCCEEDED(pass.AcquireListScratch(4096u, prefixBatchScratch)));
+    CHECK(SUCCEEDED(pass.BeginList(prefixBatchScratch, 15u)));
+    const ScarlettIndirectClampPass::LiveBatchInputSpec prefixExtras[]{
+        {prefixDispatchXUpload.Get(), 0ull, false},
+    };
+    CHECK(SUCCEEDED(pass.OpenLiveBatch(list, prefixBatchScratch, 500u, 15u, thread, prefixExtras, 1u, prefixJobA)));
+    CHECK(SUCCEEDED(pass.AppendLiveBatchJob(prefixBatchScratch, 500u, 15u, thread, prefixJobB)));
+    pass.FinalizeListToCommon(list, prefixBatchScratch);
+
+    CopyCommonToReadback(list, readback.Get(), prefixSingleScratch.Arguments(), prefixSingleReadAt, prefixOutBytes);
+    CopyCommonToReadback(list, readback.Get(), prefixSingleScratch.Budget(), prefixSingleBudgetAt, 8u);
+    CopyCommonToReadback(list, readback.Get(), prefixBatchScratch.Arguments(), prefixBatchReadAt, prefixOutBytes);
+    CopyCommonToReadback(list, readback.Get(), prefixBatchScratch.Budget(), prefixBatchBudgetAt, 8u);
+    CHECK(fx.SubmitAndWait() == 0);
+
+    const D3D12_RANGE readRange{0u, rbTotal};
+    const D3D12_RANGE noWrite{0u, 0u};
+    void* cpu = nullptr;
+    CHECK(SUCCEEDED(readback->Map(0u, &readRange, &cpu)) && cpu != nullptr);
+    const auto* words = static_cast<const UINT*>(cpu);
+
     const UINT expectedPrefix[]{
         // Job A: 2-dword prefix + Dispatch + 1-dword trail, counted (3 of 4 active) + written count.
         0x11110001u, 0x22220001u, 4u, 2u, 1u, 0xaaaa0001u,
@@ -1511,134 +1671,324 @@ int main()
         CHECK(std::memcmp(words + readAt / 4u, expectedPrefix, sizeof(expectedPrefix)) == 0);
         CHECK(words[budgetAt / 4u] == expectedPrefixCost && words[budgetAt / 4u + 1u] == 2u);
     }
-
-    readback->Unmap(0, &noRead);
-
-    // Regression 6: Byte-range WriteLog, duplicate-job dedup, walking Window(<=64),
-    // and consecutive 1-record ExecuteIndirect merge state invariants.
-    {
-        ComPtr<ID3D12CommandAllocator> uAlloc;
-        ComPtr<ID3D12GraphicsCommandList> uList;
-        CHECK(SUCCEEDED(device->CreateCommandAllocator(
-            D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(uAlloc.GetAddressOf()))));
-        CHECK(SUCCEEDED(device->CreateCommandList(
-            0u, D3D12_COMMAND_LIST_TYPE_DIRECT, uAlloc.Get(), nullptr, IID_PPV_ARGS(uList.GetAddressOf()))));
-        ComPtr<ID3D12Resource> ringBuf;
-        CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT,
-            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, 4096u, ringBuf.GetAddressOf())));
-
-        ScarlettIndirectClampPass::ListScratch uScratch;
-        CHECK(SUCCEEDED(pass.AcquireListScratch(8192u, uScratch)));
-        CHECK(SUCCEEDED(pass.BeginList(uScratch, 77u)));
-
-        ScarlettIndirectClampPass::BatchJob rJob{};
-        rJob.source = ringBuf.Get();
-        rJob.options.kind = IndirectArgumentKind::DrawInstanced;
-        rJob.options.strideBytes = 16u;
-        rJob.options.maxRecords = 1u;
-        rJob.options.srcArgsOffsetBytes = 1024u;
-        rJob.options.dstArgsOffsetBytes = 0u;
-        rJob.options.syncSourceUavBeforeRead = true;
-        CHECK(SUCCEEDED(pass.OpenLiveBatch(uList.Get(), uScratch, 700u, 77u, thread, nullptr, 0u, rJob)));
-
-        // Duplicate-job dedup returns the existing scratch offset without allocating.
-        UINT64 dupDst = UINT64_MAX;
-        CHECK(uScratch.TryFindDuplicateLiveBatchJob(700u, 77u, thread, rJob, dupDst));
-        CHECK(dupDst == 0ull);
-
-        // Disjoint write [0, 256) keeps the open batch alive for reads at [1024, ...).
-        CHECK(!uScratch.InvalidateLiveBatchRange(ringBuf.Get(), 0ull, 256ull));
-        CHECK(uScratch.HasOpenLiveBatch());
-        CHECK(uScratch.TryFindDuplicateLiveBatchJob(700u, 77u, thread, rJob, dupDst) && dupDst == 0ull);
-
-        // Appending a job that reads inside the written [0, 256) range must report EpochChanged!
-        auto staleReadJob = rJob;
-        staleReadJob.options.srcArgsOffsetBytes = 64u;
-        staleReadJob.options.dstArgsOffsetBytes = 16u;
-        CHECK(uScratch.CheckLiveBatchAppend(700u, 77u, thread, staleReadJob) == AppendStatus::EpochChanged);
-        CHECK(pass.AppendLiveBatchJob(uScratch, 700u, 77u, thread, staleReadJob) == E_INVALIDARG);
-
-        // Appending a job reading disjoint bytes [1040, 1056) succeeds and triggers walking window.
-        uScratch.NoteSingleRecordClamped(ringBuf.Get(), 1024u, rJob.options);
-        auto walkJob = rJob;
-        walkJob.options.srcArgsOffsetBytes = 1040u;
-        walkJob.options.dstArgsOffsetBytes = 16u;
-        CHECK(uScratch.ShouldOpenWalkingWindow(ringBuf.Get(), 1040u, walkJob.options));
-        walkJob.options.maxRecords = ScarlettIndirectClampPass::kMaxWalkingWindowRecords;
-        CHECK(uScratch.CheckLiveBatchAppend(700u, 77u, thread, walkJob) == AppendStatus::Ready);
-        CHECK(SUCCEEDED(pass.AppendLiveBatchJob(uScratch, 700u, 77u, thread, walkJob)));
-        uScratch.RegisterWalkingWindow(
-            ringBuf.Get(), rJob.options, 1040u, 16u, ScarlettIndirectClampPass::kMaxWalkingWindowRecords);
-
-        // Verify walking window O(1) hits across all 64 slots and miss past end.
-        for (UINT k = 0u; k < ScarlettIndirectClampPass::kMaxWalkingWindowRecords; ++k) {
-            UINT64 winDst = UINT64_MAX;
-            CHECK(uScratch.TryLookupWalkingWindow(
-                700u, 77u, thread, ringBuf.Get(), 1040u + UINT64{k} * 16u, rJob.options, winDst));
-            CHECK(winDst == 16u + UINT64{k} * 16u);
-        }
-        UINT64 oobDst = 0ull;
-        CHECK(!uScratch.TryLookupWalkingWindow(
-            700u, 77u, thread, ringBuf.Get(),
-            1040u + UINT64{ScarlettIndirectClampPass::kMaxWalkingWindowRecords} * 16u,
-            rJob.options, oobDst));
-
-        // Overlapping write invalidates the walking window and evicts the overlapped slot.
-        CHECK(uScratch.InvalidateLiveBatchRange(ringBuf.Get(), 1100ull, 1120ull));
-        CHECK(!uScratch.TryLookupWalkingWindow(
-            700u, 77u, thread, ringBuf.Get(), 1040u, rJob.options, oobDst));
-        CHECK(!uScratch.HasOpenLiveBatch());
-
-        // Consecutive 1-record ExecuteIndirect merge state: contiguous merge up to 64,
-        // auto-flush on cap, non-contiguous gap, or stateEpoch change.
-        auto* fakeSig = reinterpret_cast<ID3D12CommandSignature*>(static_cast<uintptr_t>(0x1000u));
-        auto* fakeSig2 = reinterpret_cast<ID3D12CommandSignature*>(static_cast<uintptr_t>(0x2000u));
-        ScarlettIndirectClampPass::PendingMergedExec flushed{};
-        bool didFlush = false;
-        for (UINT k = 0u; k < ScarlettIndirectClampPass::kMaxMergedExecRecords; ++k) {
-            CHECK(uScratch.TryAccumulateMergedExec(
-                fakeSig, uScratch.Arguments(), UINT64{k} * 16u, 16u, 1u, flushed, didFlush));
-            CHECK(!didFlush);
-        }
-        // 65th contiguous draw flushes the 64-record run and starts a new 1-record run.
-        CHECK(uScratch.TryAccumulateMergedExec(
-            fakeSig, uScratch.Arguments(),
-            UINT64{ScarlettIndirectClampPass::kMaxMergedExecRecords} * 16u, 16u, 1u, flushed, didFlush));
-        CHECK(didFlush && flushed.count == ScarlettIndirectClampPass::kMaxMergedExecRecords &&
-              flushed.firstDstOffset == 0ull && flushed.cmdSig == fakeSig);
-        // State epoch change flushes immediately.
-        CHECK(uScratch.TryAccumulateMergedExec(
-            fakeSig, uScratch.Arguments(),
-            UINT64{ScarlettIndirectClampPass::kMaxMergedExecRecords + 1u} * 16u, 16u, 2u, flushed, didFlush));
-        CHECK(didFlush && flushed.count == 1u && flushed.stateEpoch == 1u);
-        // Signature change flushes immediately.
-        CHECK(uScratch.TryAccumulateMergedExec(
-            fakeSig2, uScratch.Arguments(), 2048u, 16u, 2u, flushed, didFlush));
-        CHECK(didFlush && flushed.count == 1u && flushed.cmdSig == fakeSig);
-        CHECK(uScratch.TakePendingMergedExec(flushed) && flushed.count == 1u &&
-              flushed.cmdSig == fakeSig2 && flushed.firstDstOffset == 2048u);
-        CHECK(!uScratch.HasPendingMergedExec());
-
-        pass.FinalizeListToCommon(uList.Get(), uScratch);
-        CHECK(SUCCEEDED(uList->Close()));
-    }
-
-    if (TestPhase15RootVaAndTrackerContracts() != 0) {
-        return 1;
-    }
-    if (TestPhase16DirectBindlessShadowSyncContracts(device.Get(), queue.Get()) != 0) {
-        return 1;
-    }
-
-    std::puts("PASS: console mesh record layouts, single/batch parity and wide-X fallback");
-    std::puts("PASS: all valid GPU indirect records preserved beyond former quota, standalone and batch; exact counted tail");
-    std::puts("PASS: independent record conversion and diagnostic counters across scratch growth and reset");
-    std::puts("PASS: 12 Graphics Indirect records, intervening GPU producer and signed indexed base vertex");
-    std::puts("PASS: GPU-written indirect payloads, large group counts, counted chunks and DispatchX flags");
-    std::puts("PASS: multi-record heterogeneous batching, tail reclamation, hazard split, counted tail and wide-X live-batch parity");
-    std::puts("PASS: kFlagPreservePrefix CONSTANT+DISPATCH/DispatchX single and live-batch parity");
-    std::puts("PASS: byte-range WriteLog, duplicate-job dedup, walking Window(<=64), and merged ExecuteIndirect invariants");
-    std::puts("PASS: Phase 15 targeted buffer-UAV epoch isolation and short-tail root CBV range contracts");
-    std::puts("PASS: Phase 16 direct-bindless buffer shadow epoch isolation and unaligned +16B GPU copy parity");
+    readback->Unmap(0u, &noWrite);
     return 0;
+}
+
+int TestIndirectWriteLogAndMergeInvariantsGpu(IndirectPayloadGpuFixture& fx)
+{
+    ID3D12Device* const device = fx.device.Get();
+    auto& pass = *fx.pass;
+    const UINT thread = GetCurrentThreadId();
+    using AppendStatus = ScarlettIndirectClampPass::LiveBatchAppendStatus;
+
+    ComPtr<ID3D12CommandAllocator> uAlloc;
+    ComPtr<ID3D12GraphicsCommandList> uList;
+    CHECK(SUCCEEDED(device->CreateCommandAllocator(
+        D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(uAlloc.GetAddressOf()))));
+    CHECK(SUCCEEDED(device->CreateCommandList(
+        0u, D3D12_COMMAND_LIST_TYPE_DIRECT, uAlloc.Get(), nullptr, IID_PPV_ARGS(uList.GetAddressOf()))));
+    ComPtr<ID3D12Resource> ringBuf;
+    CHECK(SUCCEEDED(MakeBuffer(device, D3D12_HEAP_TYPE_DEFAULT,
+                               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, 4096u, ringBuf.GetAddressOf())));
+
+    ScarlettIndirectClampPass::ListScratch uScratch;
+    CHECK(SUCCEEDED(pass.AcquireListScratch(8192u, uScratch)));
+    CHECK(SUCCEEDED(pass.BeginList(uScratch, 77u)));
+
+    ScarlettIndirectClampPass::BatchJob rJob{};
+    rJob.source = ringBuf.Get();
+    rJob.options.kind = IndirectArgumentKind::DrawInstanced;
+    rJob.options.strideBytes = 16u;
+    rJob.options.maxRecords = 1u;
+    rJob.options.srcArgsOffsetBytes = 1024u;
+    rJob.options.dstArgsOffsetBytes = 0u;
+    rJob.options.syncSourceUavBeforeRead = true;
+    CHECK(SUCCEEDED(pass.OpenLiveBatch(uList.Get(), uScratch, 700u, 77u, thread, nullptr, 0u, rJob)));
+
+    // Duplicate-job dedup returns the existing scratch offset without allocating.
+    UINT64 dupDst = UINT64_MAX;
+    CHECK(uScratch.TryFindDuplicateLiveBatchJob(700u, 77u, thread, rJob, dupDst));
+    CHECK(dupDst == 0ull);
+
+    // Disjoint write [0, 256) keeps the open batch alive for reads at [1024, ...).
+    CHECK(!uScratch.InvalidateLiveBatchRange(ringBuf.Get(), 0ull, 256ull));
+    CHECK(uScratch.HasOpenLiveBatch());
+    CHECK(uScratch.TryFindDuplicateLiveBatchJob(700u, 77u, thread, rJob, dupDst) && dupDst == 0ull);
+
+    // Appending a job that reads inside the written [0, 256) range must report EpochChanged.
+    auto staleReadJob = rJob;
+    staleReadJob.options.srcArgsOffsetBytes = 64u;
+    staleReadJob.options.dstArgsOffsetBytes = 16u;
+    CHECK(uScratch.CheckLiveBatchAppend(700u, 77u, thread, staleReadJob) == AppendStatus::EpochChanged);
+    CHECK(pass.AppendLiveBatchJob(uScratch, 700u, 77u, thread, staleReadJob) == E_INVALIDARG);
+
+    // Appending a job reading disjoint bytes [1040, 1056) succeeds and triggers walking window.
+    uScratch.NoteSingleRecordClamped(ringBuf.Get(), 1024u, rJob.options);
+    auto walkJob = rJob;
+    walkJob.options.srcArgsOffsetBytes = 1040u;
+    walkJob.options.dstArgsOffsetBytes = 16u;
+    CHECK(uScratch.ShouldOpenWalkingWindow(ringBuf.Get(), 1040u, walkJob.options));
+    walkJob.options.maxRecords = ScarlettIndirectClampPass::kMaxWalkingWindowRecords;
+    CHECK(uScratch.CheckLiveBatchAppend(700u, 77u, thread, walkJob) == AppendStatus::Ready);
+    CHECK(SUCCEEDED(pass.AppendLiveBatchJob(uScratch, 700u, 77u, thread, walkJob)));
+    uScratch.RegisterWalkingWindow(
+        ringBuf.Get(), rJob.options, 1040u, 16u, ScarlettIndirectClampPass::kMaxWalkingWindowRecords);
+
+    // Verify walking window O(1) hits across all 64 slots and miss past end.
+    for (UINT k = 0u; k < ScarlettIndirectClampPass::kMaxWalkingWindowRecords; ++k) {
+        UINT64 winDst = UINT64_MAX;
+        CHECK(uScratch.TryLookupWalkingWindow(
+            700u, 77u, thread, ringBuf.Get(), 1040u + UINT64{k} * 16u, rJob.options, winDst));
+        CHECK(winDst == 16u + UINT64{k} * 16u);
+    }
+    UINT64 oobDst = 0ull;
+    CHECK(!uScratch.TryLookupWalkingWindow(
+        700u, 77u, thread, ringBuf.Get(),
+        1040u + UINT64{ScarlettIndirectClampPass::kMaxWalkingWindowRecords} * 16u,
+        rJob.options, oobDst));
+
+    // Overlapping write invalidates the walking window and evicts the overlapped slot.
+    CHECK(uScratch.InvalidateLiveBatchRange(ringBuf.Get(), 1100ull, 1120ull));
+    CHECK(!uScratch.TryLookupWalkingWindow(
+        700u, 77u, thread, ringBuf.Get(), 1040u, rJob.options, oobDst));
+    CHECK(!uScratch.HasOpenLiveBatch());
+
+    // Consecutive 1-record ExecuteIndirect merge state: contiguous merge up to 64,
+    // auto-flush on cap, non-contiguous gap, or stateEpoch change.
+    auto* fakeSig = reinterpret_cast<ID3D12CommandSignature*>(static_cast<uintptr_t>(0x1000u));
+    auto* fakeSig2 = reinterpret_cast<ID3D12CommandSignature*>(static_cast<uintptr_t>(0x2000u));
+    ScarlettIndirectClampPass::PendingMergedExec flushed{};
+    bool didFlush = false;
+    for (UINT k = 0u; k < ScarlettIndirectClampPass::kMaxMergedExecRecords; ++k) {
+        CHECK(uScratch.TryAccumulateMergedExec(
+            fakeSig, uScratch.Arguments(), UINT64{k} * 16u, 16u, 1u, flushed, didFlush));
+        CHECK(!didFlush);
+    }
+    // 65th contiguous draw flushes the 64-record run and starts a new 1-record run.
+    CHECK(uScratch.TryAccumulateMergedExec(
+        fakeSig, uScratch.Arguments(),
+        UINT64{ScarlettIndirectClampPass::kMaxMergedExecRecords} * 16u, 16u, 1u, flushed, didFlush));
+    CHECK(didFlush && flushed.count == ScarlettIndirectClampPass::kMaxMergedExecRecords &&
+          flushed.firstDstOffset == 0ull && flushed.cmdSig == fakeSig);
+    // State epoch change flushes immediately.
+    CHECK(uScratch.TryAccumulateMergedExec(
+        fakeSig, uScratch.Arguments(),
+        UINT64{ScarlettIndirectClampPass::kMaxMergedExecRecords + 1u} * 16u, 16u, 2u, flushed, didFlush));
+    CHECK(didFlush && flushed.count == 1u && flushed.stateEpoch == 1u);
+    // Signature change flushes immediately.
+    CHECK(uScratch.TryAccumulateMergedExec(
+        fakeSig2, uScratch.Arguments(), 2048u, 16u, 2u, flushed, didFlush));
+    CHECK(didFlush && flushed.count == 1u && flushed.cmdSig == fakeSig);
+    CHECK(uScratch.TakePendingMergedExec(flushed) && flushed.count == 1u &&
+          flushed.cmdSig == fakeSig2 && flushed.firstDstOffset == 2048u);
+    CHECK(!uScratch.HasPendingMergedExec());
+
+    pass.FinalizeListToCommon(uList.Get(), uScratch);
+    CHECK(SUCCEEDED(uList->Close()));
+    return 0;
+}
+
+int TestDirectBindlessShadowGpuCopy(IndirectPayloadGpuFixture& fx)
+{
+    CHECK(fx.BeginCommandList() == 0);
+    ID3D12Device* const device = fx.device.Get();
+    ID3D12GraphicsCommandList* const cmdList = fx.list.Get();
+
+    // Real GPU batched unaligned shadow copy (+16B and +80B slices sharing the
+    // same DEFAULT ALLOW_UNORDERED_ACCESS source arena) using
+    // RecordBatchedReadOnlyBufferShadowCopies with a global UAV barrier and
+    // deduplicated source transition.
+    ComPtr<ID3D12Resource> uploadSrc, gpuSkinArena, shadowBufA, shadowBufB, readbackBuf;
+    CHECK(SUCCEEDED(MakeBuffer(device, D3D12_HEAP_TYPE_UPLOAD,
+                               D3D12_RESOURCE_STATE_GENERIC_READ, 256ull, uploadSrc.GetAddressOf())));
+    CHECK(SUCCEEDED(MakeBuffer(device, D3D12_HEAP_TYPE_DEFAULT,
+                               D3D12_RESOURCE_STATE_COMMON, 256ull, gpuSkinArena.GetAddressOf(),
+                               D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)));
+    CHECK(SUCCEEDED(MakeBuffer(device, D3D12_HEAP_TYPE_DEFAULT,
+                               D3D12_RESOURCE_STATE_COMMON, 48ull, shadowBufA.GetAddressOf())));
+    CHECK(SUCCEEDED(MakeBuffer(device, D3D12_HEAP_TYPE_DEFAULT,
+                               D3D12_RESOURCE_STATE_COMMON, 48ull, shadowBufB.GetAddressOf())));
+    CHECK(SUCCEEDED(MakeBuffer(device, D3D12_HEAP_TYPE_READBACK,
+                               D3D12_RESOURCE_STATE_COPY_DEST, 96ull, readbackBuf.GetAddressOf())));
+
+    const std::array<UINT32, 12> expectedVertsA = {
+        0x3F800000u, 0x40000000u, 0x40400000u,
+        0x40800000u, 0x40A00000u, 0x40C00000u,
+        0x40E00000u, 0x41000000u, 0x41100000u,
+        0x41200000u, 0x41300000u, 0x41400000u,
+    };
+    const std::array<UINT32, 12> expectedVertsB = {
+        0x41500000u, 0x41600000u, 0x41700000u,
+        0x41800000u, 0x41880000u, 0x41900000u,
+        0x41980000u, 0x41A00000u, 0x41A80000u,
+        0x41B00000u, 0x41B80000u, 0x41C00000u,
+    };
+    void* mapped = nullptr;
+    CHECK(SUCCEEDED(uploadSrc->Map(0u, nullptr, &mapped)) && mapped != nullptr);
+    std::memset(mapped, 0, 256u);
+    std::memcpy(static_cast<uint8_t*>(mapped) + 16u, expectedVertsA.data(), sizeof(expectedVertsA));
+    std::memcpy(static_cast<uint8_t*>(mapped) + 80u, expectedVertsB.data(), sizeof(expectedVertsB));
+    // Store non-zero stale-VRAM poison pattern at +192B to simulate recycled shadow buffers.
+    std::array<UINT32, 12> stalePoison{};
+    stalePoison.fill(0xDEADBEEFu);
+    std::memcpy(static_cast<uint8_t*>(mapped) + 192u, stalePoison.data(), sizeof(stalePoison));
+    uploadSrc->Unmap(0u, nullptr);
+
+    D3D12_RESOURCE_BARRIER seedPre[3]{};
+    seedPre[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    seedPre[0].Transition = {gpuSkinArena.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                             D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
+    seedPre[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    seedPre[1].Transition = {shadowBufA.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                             D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
+    seedPre[2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    seedPre[2].Transition = {shadowBufB.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                             D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
+    cmdList->ResourceBarrier(3u, seedPre);
+    cmdList->CopyBufferRegion(gpuSkinArena.Get(), 0ull, uploadSrc.Get(), 0ull, 256ull);
+    cmdList->CopyBufferRegion(shadowBufA.Get(), 0ull, uploadSrc.Get(), 192ull, 48ull);
+    cmdList->CopyBufferRegion(shadowBufB.Get(), 0ull, uploadSrc.Get(), 192ull, 48ull);
+    D3D12_RESOURCE_BARRIER seedPost[3] = {seedPre[0], seedPre[1], seedPre[2]};
+    for (auto& b : seedPost) {
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+    }
+    cmdList->ResourceBarrier(3u, seedPost);
+
+    // Sync both unaligned shadows in one batched call sharing gpuSkinArena.
+    const std::array<pc_compat::binding_common::PendingReadOnlyBufferShadowCopy, 2> copies = {{
+        {shadowBufA.Get(), gpuSkinArena.Get(), 16ull, 48ull, D3D12_RESOURCE_STATE_COMMON},
+        {shadowBufB.Get(), gpuSkinArena.Get(), 80ull, 48ull, D3D12_RESOURCE_STATE_COMMON},
+    }};
+    std::vector<D3D12_RESOURCE_BARRIER> preBarriers;
+    std::vector<D3D12_RESOURCE_BARRIER> postBarriers;
+    CHECK(SUCCEEDED(pc_compat::binding_common::RecordBatchedReadOnlyBufferShadowCopies(
+        cmdList, copies.data(), copies.size(), /*needUavBarrier=*/true,
+        preBarriers, postBarriers)));
+    // 1 UAV(nullptr) + 2 shadows + 1 deduplicated shared source = 4 pre, 3 post.
+    CHECK(preBarriers.size() == 4u);
+    CHECK(preBarriers[0].Type == D3D12_RESOURCE_BARRIER_TYPE_UAV);
+    CHECK(preBarriers[0].UAV.pResource == nullptr);
+    CHECK(postBarriers.size() == 3u);
+
+    // Read back both synced shadows to verify exact payloads.
+    D3D12_RESOURCE_BARRIER rbPre[2]{};
+    rbPre[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    rbPre[0].Transition = {shadowBufA.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                           D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    rbPre[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    rbPre[1].Transition = {shadowBufB.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                           D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    cmdList->ResourceBarrier(2u, rbPre);
+    cmdList->CopyBufferRegion(readbackBuf.Get(), 0ull, shadowBufA.Get(), 0ull, 48ull);
+    cmdList->CopyBufferRegion(readbackBuf.Get(), 48ull, shadowBufB.Get(), 0ull, 48ull);
+    D3D12_RESOURCE_BARRIER rbPost[2] = {rbPre[0], rbPre[1]};
+    rbPost[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    rbPost[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+    rbPost[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    rbPost[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+    cmdList->ResourceBarrier(2u, rbPost);
+
+    CHECK(fx.SubmitAndWait(10000u) == 0);
+
+    void* rbMapped = nullptr;
+    const D3D12_RANGE readRange{0u, 96u};
+    const D3D12_RANGE emptyWrite{0u, 0u};
+    CHECK(SUCCEEDED(readbackBuf->Map(0u, &readRange, &rbMapped)) && rbMapped != nullptr);
+    std::array<UINT32, 12> actualVertsA{};
+    std::array<UINT32, 12> actualVertsB{};
+    std::memcpy(actualVertsA.data(), rbMapped, sizeof(actualVertsA));
+    std::memcpy(actualVertsB.data(), static_cast<const uint8_t*>(rbMapped) + 48u, sizeof(actualVertsB));
+    readbackBuf->Unmap(0u, &emptyWrite);
+    CHECK(actualVertsA == expectedVertsA);
+    CHECK(actualVertsB == expectedVertsB);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Case Registry and Shared Test Runner Dispatch (N02 / E10)
+// ---------------------------------------------------------------------------
+
+template <int (*Fn)()>
+pc_compat::test_runner::CaseResult WrapCpuCase(const pc_compat::test_runner::CaseContext&)
+{
+    return Fn() == 0
+        ? pc_compat::test_runner::CaseResult::Pass()
+        : pc_compat::test_runner::CaseResult::Fail("assertion failed");
+}
+
+template <int (*Fn)(IndirectPayloadGpuFixture&)>
+pc_compat::test_runner::CaseResult WrapGpuCase(const pc_compat::test_runner::CaseContext& ctx)
+{
+    auto* const fx = static_cast<IndirectPayloadGpuFixture*>(ctx.userData);
+    if (!fx) {
+        return pc_compat::test_runner::CaseResult::Fail("missing GPU fixture");
+    }
+    const auto init = fx->EnsureInitialized();
+    if (init.outcome != pc_compat::test_runner::CaseOutcome::Pass) {
+        return init;
+    }
+    return Fn(*fx) == 0
+        ? pc_compat::test_runner::CaseResult::Pass()
+        : pc_compat::test_runner::CaseResult::Fail("assertion failed");
+}
+
+}  // namespace
+
+int main(int argc, char** argv)
+{
+    using namespace pc_compat::test_runner;
+
+    IndirectPayloadGpuFixture gpuFixture{};
+    RunnerConfig cfg{};
+    cfg.suiteName = "d3d12_xs_indirect_payload_test";
+    cfg.userData = &gpuFixture;
+
+    const std::vector<CaseSpec> cases = {
+        {"root_va_and_tracker", "cpu", nullptr, kDepCpu, true, false, false,
+         "targeted buffer-UAV epoch isolation and short-tail root CBV range contracts",
+         &WrapCpuCase<TestRootVaAndTrackerContracts>},
+        {"direct_bindless_shadow_cpu", "cpu", nullptr, kDepCpu, true, false, false,
+         "direct-bindless buffer shadow epoch isolation, TLS clean-shadow, meta cache, span merge",
+         &WrapCpuCase<TestDirectBindlessShadowCpuContracts>},
+        {"physical_budget_streamed_accounting_cpu", "cpu", nullptr, kDepCpu, true, false, false,
+         "H04 physical streamed-heap lease vs logical SRV texture accounting and zero double-count",
+         &WrapCpuCase<TestPhysicalBudgetStreamedAccountingCpu>},
+        {"indirect_dispatch_and_graphics", "gpu", nullptr, kDepGpu, true, false, false,
+         "GPU-written indirect payloads, DispatchL2/DispatchX, counted chunks, 12 DrawInstanced + producer + DrawIndexed",
+         &WrapGpuCase<TestIndirectDispatchAndGraphicsGpu>},
+        {"indirect_quota_growth_and_reset", "gpu", nullptr, kDepGpu, true, false, false,
+         "independent record conversion, diagnostic counters, scratch growth, mesh probe and generation reset",
+         &WrapGpuCase<TestIndirectQuotaGrowthAndResetGpu>},
+        {"indirect_wide_compute_dispatch", "gpu", nullptr, kDepGpu, true, false, false,
+         "wide-X 1440p/4K compute dispatches, per-axis clamp, fallback and thread-dimension live-batch parity",
+         &WrapGpuCase<TestIndirectWideComputeDispatchGpu>},
+        {"indirect_mesh_layouts", "gpu", nullptr, kDepGpu, true, false, false,
+         "console Xbox MeshX layouts, single/batch parity, probe enforcement and projected window rejection",
+         &WrapGpuCase<TestIndirectMeshLayoutsGpu>},
+        {"indirect_counted_aggregate_parity", "gpu", nullptr, kDepGpu, true, false, false,
+         "321-record counted draw across standalone 64-lane and live-batch 256-lane rounds",
+         &WrapGpuCase<TestIndirectCountedAggregateParityGpu>},
+        {"indirect_heterogeneous_batch_and_reclaim", "gpu", nullptr, kDepGpu, true, false, false,
+         "multi-record heterogeneous live batching, append checks and 64 KiB job-table tail reclamation",
+         &WrapGpuCase<TestIndirectHeterogeneousBatchAndReclaimGpu>},
+        {"indirect_hazard_split_and_immutable", "gpu", nullptr, kDepGpu, true, false, false,
+         "mutable DEFAULT hazard split across GPU copy, UAV access classification and UPLOAD-only batch isolation",
+         &WrapGpuCase<TestIndirectHazardSplitAndImmutableGpu>},
+        {"indirect_counted_tail_boundaries", "gpu", nullptr, kDepGpu, true, false, false,
+         "counted tail boundaries (<maxRecords, partial base, exhausted base, >maxRecords) in one live batch",
+         &WrapGpuCase<TestIndirectCountedTailBoundariesGpu>},
+        {"indirect_preserve_prefix_parity", "gpu", nullptr, kDepGpu, true, false, false,
+         "kFlagPreservePrefix CONSTANT+DISPATCH/DispatchX single vs live-batch parity",
+         &WrapGpuCase<TestIndirectPreservePrefixParityGpu>},
+        {"indirect_write_log_and_merge_invariants", "gpu", nullptr, kDepGpu, true, false, false,
+         "byte-range WriteLog, duplicate-job dedup, walking Window(<=64) and merged ExecuteIndirect invariants",
+         &WrapGpuCase<TestIndirectWriteLogAndMergeInvariantsGpu>},
+        {"direct_bindless_shadow_gpu", "gpu", nullptr, kDepGpu, true, false, false,
+         "batched unaligned +16B/+80B read-only buffer shadow copies with UAV barrier and GPU readback",
+         &WrapGpuCase<TestDirectBindlessShadowGpuCopy>},
+    };
+
+    return RunSuite(cfg, cases, argc, argv);
 }

@@ -10,6 +10,12 @@ param(
     [switch]$SkipBuild,
     [switch]$BuildTestsOnly,
     [switch]$ListTests,
+    [switch]$ShowManifest,
+    [ValidateSet('default', 'cpu', 'gpu', 'full', 'strict')]
+    [string]$Gate = 'default',
+    [switch]$RequireGpu,
+    [switch]$RequireXmem,
+    [switch]$RequireSdk,
     [string[]]$Tests,
     [string[]]$TestArgs = @(),
     [string]$VsInstallPath,
@@ -138,28 +144,35 @@ $extraCflagsBySrc = @{
 }
 
 $testSpecs = @(
-    @{ Exe = 'd3d12_xs_recording_cpu_test.exe'; Src = '..\test_recording_cpu.cpp'; Deps = @(); SysLibs = @() }
-    @{ Exe = 'd3d12_xs_uma_write_watch_cpu_test.exe'; Src = '..\test_uma_write_watch_cpu.cpp'; Deps = @('obj\scarlett_write_watch_journal.obj', 'obj\scarlett_memory_domains.obj'); SysLibs = @() }
-    @{ Exe = 'd3d12_xs_texture_layout_test.exe'; Src = '..\test_texture_layout.cpp'; RuntimeDll = $true; Deps = @('obj\rdna2_detile_cs.obj', 'obj\cross_format_alias_twins.obj', 'obj\scarlett_vram_budget.obj', 'obj\scarlett_writable_buffer_use.obj', 'obj\scarlett_gpu_written_tracker.obj'); SysLibs = @() }
-    @{ Exe = 'd3d12_xs_packed_hdr_srv_test.exe'; Src = '..\view_reconcile\test_packed_hdr_srv.cpp'; Deps = @('obj\scarlett_resource_registry.obj', 'obj\cross_format_alias_twins.obj', 'obj\scarlett_vram_budget.obj', 'obj\scarlett_writable_buffer_use.obj', 'obj\scarlett_gpu_written_tracker.obj'); SysLibs = @() }
-    @{ Exe = 'd3d12_xs_page_directory_refresh_test.exe'; Src = '..\test_page_directory_refresh.cpp'; Deps = @('obj\scarlett_translated_page_directory.obj', 'obj\scarlett_arena_residency.obj', 'obj\scarlett_arena_transfer.obj', 'obj\scarlett_write_watch_journal.obj', 'obj\scarlett_memory_domains.obj', 'obj\scarlett_texture_readback.obj', 'obj\scarlett_resource_registry.obj', 'obj\scarlett_vram_budget.obj', 'obj\scarlett_writable_buffer_family.obj', 'obj\scarlett_writable_buffer_initialization.obj', 'obj\scarlett_writable_buffer_publication.obj', 'obj\scarlett_writable_buffer_use.obj', 'obj\scarlett_gpu_written_tracker.obj', 'obj\scarlett_command_submission.obj'); SysLibs = @() }
-    @{ Exe = 'd3d12_xs_placement_policy_test.exe'; Src = '..\test_placement_policy.cpp'; Deps = @('obj\scarlett_memory_domains.obj'); SysLibs = @() }
-    @{ Exe = 'd3d12_xs_fault_backlog_test.exe'; Src = '..\test_fault_backlog.cpp'; Deps = @(); SysLibs = @() }
-    @{ Exe = 'd3d12_xs_pcsh_contract_test.exe'; Src = '..\test_pcsh_contract.cpp'; Deps = @('obj\translated_shader_cache.obj', 'obj\translated_root_signature_cache.obj'); SysLibs = @() }
-    @{ Exe = 'd3d12_xs_pso_pipeline_test.exe'; Src = '..\test_pso_pipeline.cpp'; Deps = @('obj\translated_shader_cache.obj', 'obj\translated_root_signature_cache.obj', 'obj\translated_pipeline_library.obj', 'obj\translated_pso_scheduler.obj'); SysLibs = @() }
-    @{ Exe = 'd3d12_xs_indirect_payload_test.exe'; Src = '..\test_indirect_payload.cpp'; Deps = @('obj\translated_indirect_clamp.obj', 'obj\scarlett_writable_buffer_use.obj', 'obj\scarlett_gpu_written_tracker.obj'); SysLibs = @() }
-    @{ Exe = 'd3d12_xs_allocator_fences_test.exe'; Src = '..\test_allocator_fences.cpp'; Deps = @('obj\vertex_upload.obj', 'obj\scarlett_command_submission.obj', 'obj\scarlett_timestamp_readback.obj', 'obj\scarlett_vram_budget.obj', 'obj\scarlett_writable_buffer_use.obj', 'obj\scarlett_gpu_written_tracker.obj'); SysLibs = @() }
-    @{ Exe = 'd3d12_xs_queue_sync_test.exe'; Src = '..\test_queue_sync.cpp'; RuntimeDll = $true; Deps = @('obj\scarlett_command_submission.obj', 'obj\scarlett_timestamp_readback.obj', 'obj\scarlett_vram_budget.obj', 'obj\scarlett_writable_buffer_use.obj', 'obj\scarlett_gpu_written_tracker.obj'); SysLibs = @() }
-    @{ Exe = 'd3d12_xs_binding_uma_coherency_test.exe'; Src = '..\test_binding_uma_coherency.cpp'; LinkDllInputs = $true; Deps = @(); SysLibs = @('user32.lib') }
-    @{ Exe = 'd3d12_xs_writable_alias_gpu_test.exe'; Src = '..\test_writable_alias_gpu.cpp'; LinkDllInputs = $true; Deps = @(); SysLibs = @('user32.lib') }
-    @{ Exe = 'd3d12_xs_test.exe'; Src = '..\test.cpp'; RuntimeDll = $true; Deps = @(); SysLibs = @() }
+    @{ Exe = 'd3d12_xs_recording_cpu_test.exe'; Src = '..\test_recording_cpu.cpp'; Gate = 'cpu'; Requires = @('cpu'); StructuredRunner = $false; Deps = @(); SysLibs = @() }
+    @{ Exe = 'd3d12_xs_uma_write_watch_cpu_test.exe'; Src = '..\test_uma_write_watch_cpu.cpp'; Gate = 'cpu'; Requires = @('cpu'); OptionalDeps = @('xmem'); StructuredRunner = $true; Deps = @('obj\scarlett_write_watch_journal.obj', 'obj\scarlett_memory_domains.obj'); SysLibs = @() }
+    @{ Exe = 'd3d12_xs_texture_layout_test.exe'; Src = '..\test_texture_layout.cpp'; Gate = 'gpu'; Requires = @('gpu'); OptionalDeps = @('xmem', 'sdk'); StructuredRunner = $true; RuntimeDll = $true; Deps = @('obj\rdna2_detile_cs.obj', 'obj\cross_format_alias_twins.obj', 'obj\scarlett_vram_budget.obj', 'obj\scarlett_writable_buffer_use.obj', 'obj\scarlett_gpu_written_tracker.obj'); SysLibs = @() }
+    @{ Exe = 'd3d12_xs_packed_hdr_srv_test.exe'; Src = '..\view_reconcile\test_packed_hdr_srv.cpp'; Gate = 'gpu'; Requires = @('gpu'); StructuredRunner = $false; Deps = @('obj\scarlett_resource_registry.obj', 'obj\cross_format_alias_twins.obj', 'obj\scarlett_vram_budget.obj', 'obj\scarlett_writable_buffer_use.obj', 'obj\scarlett_gpu_written_tracker.obj'); SysLibs = @() }
+    @{ Exe = 'd3d12_xs_page_directory_refresh_test.exe'; Src = '..\test_page_directory_refresh.cpp'; Gate = 'gpu'; Requires = @('gpu', 'xmem'); StructuredRunner = $true; Deps = @('obj\scarlett_translated_page_directory.obj', 'obj\scarlett_arena_residency.obj', 'obj\scarlett_arena_transfer.obj', 'obj\scarlett_write_watch_journal.obj', 'obj\scarlett_memory_domains.obj', 'obj\scarlett_texture_readback.obj', 'obj\scarlett_resource_registry.obj', 'obj\scarlett_vram_budget.obj', 'obj\scarlett_writable_buffer_family.obj', 'obj\scarlett_writable_buffer_initialization.obj', 'obj\scarlett_writable_buffer_publication.obj', 'obj\scarlett_writable_buffer_use.obj', 'obj\scarlett_gpu_written_tracker.obj', 'obj\scarlett_command_submission.obj'); SysLibs = @() }
+    @{ Exe = 'd3d12_xs_placement_policy_test.exe'; Src = '..\test_placement_policy.cpp'; Gate = 'gpu'; Requires = @('gpu', 'xmem'); StructuredRunner = $true; Deps = @('obj\scarlett_memory_domains.obj', 'obj\scarlett_resource_registry.obj', 'obj\scarlett_writable_buffer_use.obj', 'obj\scarlett_gpu_written_tracker.obj'); SysLibs = @() }
+    @{ Exe = 'd3d12_xs_pcsh_contract_test.exe'; Src = '..\test_pcsh_contract.cpp'; Gate = 'gpu'; Requires = @('gpu'); StructuredRunner = $true; Deps = @('obj\translated_shader_cache.obj', 'obj\translated_root_signature_cache.obj'); SysLibs = @() }
+    @{ Exe = 'd3d12_xs_pso_pipeline_test.exe'; Src = '..\test_pso_pipeline.cpp'; Gate = 'gpu'; Requires = @('gpu'); StructuredRunner = $true; Deps = @('obj\translated_shader_cache.obj', 'obj\translated_root_signature_cache.obj', 'obj\translated_pipeline_library.obj', 'obj\translated_pso_scheduler.obj'); SysLibs = @() }
+    @{ Exe = 'd3d12_xs_indirect_payload_test.exe'; Src = '..\test_indirect_payload.cpp'; Gate = 'gpu'; Requires = @('gpu'); StructuredRunner = $true; Deps = @('obj\translated_indirect_clamp.obj', 'obj\scarlett_writable_buffer_use.obj', 'obj\scarlett_gpu_written_tracker.obj'); SysLibs = @() }
+    @{ Exe = 'd3d12_xs_allocator_fences_test.exe'; Src = '..\test_allocator_fences.cpp'; Gate = 'gpu'; Requires = @('gpu'); StructuredRunner = $true; Deps = @('obj\vertex_upload.obj', 'obj\scarlett_command_submission.obj', 'obj\scarlett_timestamp_readback.obj', 'obj\scarlett_vram_budget.obj', 'obj\scarlett_writable_buffer_use.obj', 'obj\scarlett_gpu_written_tracker.obj'); SysLibs = @() }
+    @{ Exe = 'd3d12_xs_queue_sync_test.exe'; Src = '..\test_queue_sync.cpp'; Gate = 'gpu'; Requires = @('gpu', 'xmem'); StructuredRunner = $true; RuntimeDll = $true; Deps = @('obj\scarlett_command_submission.obj', 'obj\scarlett_timestamp_readback.obj', 'obj\scarlett_vram_budget.obj', 'obj\scarlett_writable_buffer_use.obj', 'obj\scarlett_gpu_written_tracker.obj'); SysLibs = @() }
+    @{ Exe = 'd3d12_xs_binding_uma_coherency_test.exe'; Src = '..\test_binding_uma_coherency.cpp'; Gate = 'gpu'; Requires = @('gpu', 'xmem'); StructuredRunner = $true; LinkDllInputs = $true; Deps = @(); SysLibs = @('user32.lib') }
+    @{ Exe = 'd3d12_xs_writable_alias_gpu_test.exe'; Src = '..\test_writable_alias_gpu.cpp'; Gate = 'gpu'; Requires = @('gpu', 'xmem'); StructuredRunner = $true; LinkDllInputs = $true; Deps = @(); SysLibs = @('user32.lib') }
+    @{ Exe = 'd3d12_xs_test.exe'; Src = '..\test.cpp'; Gate = 'gpu'; Requires = @('gpu'); StructuredRunner = $true; RuntimeDll = $true; Deps = @(); SysLibs = @() }
 )
 
-if ($PSBoundParameters.ContainsKey('TestArgs') -and ($ListTests -or $SkipTests -or $BuildTestsOnly)) {
-    throw '-TestArgs requires test execution and cannot be used with -ListTests, -SkipTests or -BuildTestsOnly.'
+if ($PSBoundParameters.ContainsKey('TestArgs') -and ($ListTests -or $ShowManifest -or $SkipTests -or $BuildTestsOnly)) {
+    throw '-TestArgs requires test execution and cannot be used with -ListTests, -ShowManifest, -SkipTests or -BuildTestsOnly.'
 }
 if ($ListTests) {
     $testSpecs.Exe
+    return
+}
+if ($ShowManifest) {
+    foreach ($spec in $testSpecs) {
+        $reqStr = ($spec['Requires'] -join ',')
+        $optStr = if ($spec.ContainsKey('OptionalDeps')) { ($spec['OptionalDeps'] -join ',') } else { '' }
+        Write-Output ("$($spec['Exe'])`tgate=$($spec['Gate'])`tstructured=$([int][bool]$spec['StructuredRunner'])`trequires=$reqStr`toptional=$optStr")
+    }
     return
 }
 if ($SkipTests -and ($Tests -or $BuildTestsOnly)) {
@@ -182,7 +195,13 @@ if ($Tests) {
     }
     $selectedTests = @($testSpecs | Where-Object { $_.Exe -in $requestedTests })
 } elseif (-not $SkipTests) {
-    $selectedTests = $testSpecs
+    if ($Gate -eq 'cpu') {
+        $selectedTests = @($testSpecs | Where-Object { $_['Gate'] -eq 'cpu' })
+    } elseif ($Gate -eq 'gpu') {
+        $selectedTests = @($testSpecs | Where-Object { $_['Gate'] -eq 'gpu' })
+    } else {
+        $selectedTests = $testSpecs
+    }
 }
 if ($PSBoundParameters.ContainsKey('TestArgs') -and (-not $Tests -or $selectedTests.Count -ne 1)) {
     throw '-TestArgs requires exactly one test target in -Tests.'
@@ -345,7 +364,7 @@ if (-not $BuildTestsOnly -and $selectedTests.Count -gt 0) {
     if ($testsNeedDll -and -not (Test-Path -LiteralPath (Join-Path $buildDir 'd3d12_xs.dll') -PathType Leaf)) {
         throw 'Selected D3D12 tests require d3d12_xs.dll in build_ninja.'
     }
-    Invoke-BoxPcXsTests -BuildDir $buildDir -Executables @($selectedTests | ForEach-Object { $_.Exe }) -Arguments $TestArgs
+    Invoke-BoxPcXsTests -BuildDir $buildDir -TestSpecs $selectedTests -Arguments $TestArgs -GateProfile $Gate -RequireGpu:$RequireGpu -RequireXmem:$RequireXmem -RequireSdk:$RequireSdk
 }
 if ($Deploy) {
     Copy-BoxPcXsArtifactsToBin -CompatRoot $compatRoot -BuildDir $buildDir -Artifacts @('d3d12_xs.dll') -OptionalArtifacts @('d3d12_xs.pdb') -ModuleName 'd3d12_xs'

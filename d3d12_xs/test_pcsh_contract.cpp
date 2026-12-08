@@ -3,12 +3,14 @@
 #include "scarlett_sha256.h"
 #include "translated/compute_resource_access.h"
 #include "translated/graphics_resource_access.h"
+#include "test_common_runner.h"
 
 #include <dxgi1_4.h>
 #include <array>
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -717,6 +719,29 @@ static bool TestPreciseDirectHeapClassification(const std::vector<uint8_t>& base
     }
 
     // Runtime classification helpers and compute/graphics UAV access.
+    // T03 contract: translated env cache bypass defaults OFF uniformly (no exe-name branching).
+    ok = !pc_compat::translated_detail::ShouldBypassTranslatedEnvCache() && ok;
+    const pc_compat::translated_detail::ScopedTranslatedDynamicEnvConfig dynamicEnv(true);
+    ok = pc_compat::translated_detail::ShouldBypassTranslatedEnvCache() && ok;
+    struct ScopedPreciseEnvRestore {
+        bool hadPrior = false;
+        std::wstring prior;
+        ScopedPreciseEnvRestore()
+        {
+            wchar_t buf[32]{};
+            const DWORD len = GetEnvironmentVariableW(
+                L"PC_COMPAT_D3D12_PRECISE_DIRECT_HEAP", buf, static_cast<DWORD>(std::size(buf)));
+            if (len > 0u && len < std::size(buf)) {
+                hadPrior = true;
+                prior.assign(buf, len);
+            }
+        }
+        ~ScopedPreciseEnvRestore()
+        {
+            SetEnvironmentVariableW(
+                L"PC_COMPAT_D3D12_PRECISE_DIRECT_HEAP", hadPrior ? prior.c_str() : nullptr);
+        }
+    } preciseEnvRestore;
     SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PRECISE_DIRECT_HEAP", L"1");
     const uint32_t tableOnly = kFeatDirectHeap | kFeatSlotStrides | kFeatPreciseDirectHeapClass;
     ok = !UsesDirectResourceHeap(tableOnly) && !UsesDirectResourceHeapUav(tableOnly) &&
@@ -775,7 +800,7 @@ static bool TestPreciseDirectHeapClassification(const std::vector<uint8_t>& base
     ok = !UsesDirectResourceHeap(sampOnly) && !UsesDirectResourceHeapUav(sampOnly) &&
          UsesDirectSamplerHeap(sampOnly) && !NeedsBindlessHeapUmaRefresh(sampOnly) && ok;
 
-    // Table-only Victory shader writing a UAV through a bound root table (psv.uavCount == 0,
+    // Table-only translated shader writing a UAV through a bound root table (psv.uavCount == 0,
     // psv.hasDirectHeapOp == true from SM6.6 createHandleFromHeap): must NOT be opaque.
     pc_compat::ComputePsv0Counts tableUavPsv{};
     tableUavPsv.parsed = true;
@@ -1143,12 +1168,8 @@ static bool CheckSlotViewAddressesContractAndGpuOracle(const std::vector<uint8_t
     return ok;
 }
 
-int main()
+bool CheckExactHostPsoIdentity()
 {
-    const auto baseline = MakePack();
-    bool ok = Check("valid structural pack", baseline, Expected::Load);
-    ok = CheckCanonicalLookup() && ok;
-    ok = CheckComputeViewBiasRootLayout() && ok;
     // Cache identity must survive allocations/processes, but change when
     // host code, root layout, shader stage, or fixed state changes.
     TranslatedShaderRecord a{}, b{};
@@ -1172,8 +1193,12 @@ int main()
     stable = stable && std::wstring_view(keyA) != std::wstring_view(keyB) &&
         std::wstring_view(keyA).ends_with(L"_ss");
     std::printf("%s exact host PSO identity\n", stable ? "PASS" : "FAIL");
-    ok = stable && ok;
-    ok = CheckStablePipelineLibraryContract() && ok;
+    return stable;
+}
+
+bool CheckPackAndRecordValidation(const std::vector<uint8_t>& baseline)
+{
+    bool ok = true;
     auto mutate = [&](const char* name, size_t offset, uint32_t value, Expected expected) {
         auto bytes = baseline;
         Put(bytes, offset, value);
@@ -1181,6 +1206,7 @@ int main()
     };
     mutate("unsupported target wave", 16u, 48u << 8u, Expected::RejectPack);
     mutate("unknown target flag", 16u, (32u << 8u) | (1u << 16u), Expected::RejectPack);
+    mutate("rejected legacy record v1", kPayload + 4u, 1u, Expected::RejectRecord);
     auto rawTail = baseline;
     constexpr size_t rawSpan = kPayload + kRecord;
     rawTail.insert(rawTail.begin() + rawSpan, 8u, uint8_t{0u});
@@ -1220,6 +1246,12 @@ int main()
     Put(unknown, kHeader + 52u, 1u << 31u);
     Put(unknown, kPayload + 104u, 1u << 31u);
     ok = Check("unknown feature even when index matches", unknown, Expected::RejectRecord) && ok;
+    return ok;
+}
+
+bool CheckComputeResourceAccess()
+{
+    bool ok = true;
     using pc_compat::scarlett_compute::ClassifyComputeResourceAccess;
     pc_compat::ComputePsv0Counts psv{};
     TranslatedComputePlan plan{};
@@ -1240,11 +1272,91 @@ int main()
     plan.featureMask = 0u;
     plan.memory.slotMemoryParamIndex = 0u;
     ok = ClassifyComputeResourceAccess(plan, psv).NeedsGlobalBarrier(false, false, false) && ok;
-    ok = TestPsv0ResourceTypes() && ok;
-    ok = TestDxilUavWrites() && ok;
-    ok = TestGraphicsResourceAccess() && ok;
-    ok = TestPreciseDirectHeapClassification(baseline) && ok;
-    ok = CheckSlotViewAddressesContractAndGpuOracle(baseline) && ok;
-    std::printf("PCSH contract and resource-access tests: %s\n", ok ? "PASS" : "FAIL");
-    return ok ? 0 : 1;
+    return ok;
+}
+
+int main(int argc, char** argv)
+{
+    namespace tr = pc_compat::test_runner;
+
+    std::vector<uint8_t> baseline;
+    auto ensureBaseline = [&]() -> const std::vector<uint8_t>& {
+        if (baseline.empty()) {
+            baseline = MakePack();
+        }
+        return baseline;
+    };
+    auto wrap = [](bool ok, const char* failReason) -> tr::CaseResult {
+        return ok ? tr::CaseResult::Pass() : tr::CaseResult::Fail(failReason);
+    };
+
+    const std::vector<tr::CaseSpec> cases = {
+        {"valid_structural_pack", "cpu", nullptr, tr::kDepCpu, true, true, false,
+         "Valid PCSH v2 structural pack loads cleanly",
+         [&](const tr::CaseContext&) {
+             return wrap(Check("valid structural pack", ensureBaseline(), Expected::Load),
+                         "valid structural pack failed");
+         }},
+        {"canonical_lookup", "cpu", nullptr, tr::kDepCpu, true, true, false,
+         "Canonical SHA and exact linked mesh lookup",
+         [&](const tr::CaseContext&) {
+             return wrap(CheckCanonicalLookup(), "canonical lookup failed");
+         }},
+        {"compute_view_bias_root_layout", "gpu", nullptr, tr::kDepGpu, true, true, false,
+         "Compute view-bias root signature synthesis on WARP",
+         [&](const tr::CaseContext&) {
+             return wrap(CheckComputeViewBiasRootLayout(), "compute view bias root layout failed");
+         }},
+        {"exact_host_pso_identity", "cpu", nullptr, tr::kDepCpu, true, true, false,
+         "Exact host PSO identity hash and cache key formatting",
+         [&](const tr::CaseContext&) {
+             return wrap(CheckExactHostPsoIdentity(), "exact host PSO identity failed");
+         }},
+        {"stable_pipeline_library_contract", "cpu", nullptr, tr::kDepCpu, true, true, false,
+         "Stable pipeline library header validation and stale temp sweep",
+         [&](const tr::CaseContext&) {
+             return wrap(CheckStablePipelineLibraryContract(), "stable pipeline library contract failed");
+         }},
+        {"pack_and_record_validation", "cpu", nullptr, tr::kDepCpu, true, true, false,
+         "PCSH pack header v1, record v1 rejection, and v2/v3/v4 trailer validation",
+         [&](const tr::CaseContext&) {
+             return wrap(CheckPackAndRecordValidation(ensureBaseline()), "pack and record validation failed");
+         }},
+        {"compute_resource_access", "cpu", nullptr, tr::kDepCpu, true, true, false,
+         "Compute UAV and resource-access classification",
+         [&](const tr::CaseContext&) {
+             return wrap(CheckComputeResourceAccess(), "compute resource access failed");
+         }},
+        {"psv0_resource_types", "cpu", nullptr, tr::kDepCpu, true, true, false,
+         "PSV0 resource type, extended binding, and large table parsing",
+         [&](const tr::CaseContext&) {
+             return wrap(TestPsv0ResourceTypes(), "PSV0 resource types failed");
+         }},
+        {"dxil_uav_writes", "cpu", nullptr, tr::kDepCpu, true, true, false,
+         "DXIL UAV write operation detection",
+         [&](const tr::CaseContext&) {
+             return wrap(TestDxilUavWrites(), "DXIL UAV writes failed");
+         }},
+        {"graphics_resource_access", "cpu", nullptr, tr::kDepCpu, true, true, false,
+         "Graphics UAV access classification",
+         [&](const tr::CaseContext&) {
+             return wrap(TestGraphicsResourceAccess(), "graphics resource access failed");
+         }},
+        {"precise_direct_heap_classification", "cpu", nullptr, tr::kDepCpu, true, true, false,
+         "Precise direct-heap feature flags, T03 dynamic config contract, and A/B fallback",
+         [&](const tr::CaseContext&) {
+             return wrap(TestPreciseDirectHeapClassification(ensureBaseline()),
+                         "precise direct heap classification failed");
+         }},
+        {"slot_view_addresses_gpu_oracle", "gpu", nullptr, tr::kDepGpu, true, true, false,
+         "kFeatSlotViewAddresses (t251, space1) PCSH contract and WARP GPU readback oracle",
+         [&](const tr::CaseContext&) {
+             return wrap(CheckSlotViewAddressesContractAndGpuOracle(ensureBaseline()),
+                         "slot view addresses GPU oracle failed");
+         }},
+    };
+
+    tr::RunnerConfig cfg{};
+    cfg.suiteName = "d3d12_xs_pcsh_contract_test";
+    return tr::RunSuite(cfg, cases, argc, argv);
 }

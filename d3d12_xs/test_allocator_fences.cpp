@@ -5,65 +5,258 @@
 #include "scarlett_timestamp_readback.h"
 #include "scarlett_vertex_binding.h"
 #include "memory/scarlett_resource_pool_core.h"
+#include "core/gpu_pass_profiler.h"
 #include "core/queue_state/queue_value_index.h"
+#include "test_common_runner.h"
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstdio>
+#include <cstring>
+#include <optional>
+#include <string>
 #include <thread>
+#include <vector>
 
 using Microsoft::WRL::ComPtr;
 
-int main() {
-    const HMODULE d3d = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    const auto create = d3d ? std::bit_cast<decltype(&D3D12CreateDevice)>(
-        GetProcAddress(d3d, "D3D12CreateDevice")) : nullptr;
-    ComPtr<ID3D12Device> dev;
-    if (!create || FAILED(create(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(dev.GetAddressOf()))))
-        return 1;
+namespace {
 
-    {
-        struct ReclaimRaceState {
-            std::atomic<UINT> calls{0u};
-        } state;
-        bool reclaimTokenOk = true;
-        for (UINT iteration = 0u; iteration < 256u && reclaimTokenOk; ++iteration) {
-            auto token = std::make_shared<pc_compat::ScarlettAllocatorReclaimToken>();
-            token->list = &state;
-            token->active = true;
-            token->swapAndReleaseFn.store(+[](SRWLOCK* lock, bool* active, void** list,
-                void** side, std::uint64_t, std::uint64_t* outCount) noexcept {
-                AcquireSRWLockExclusive(lock);
-                if (*active && *list) {
-                    auto* const raceState = static_cast<ReclaimRaceState*>(*list);
-                    raceState->calls.fetch_add(1u, std::memory_order_relaxed);
-                    *outCount = 1u;
-                    *active = false;
-                    *list = nullptr;
-                    *side = nullptr;
-                }
-                ReleaseSRWLockExclusive(lock);
-            }, std::memory_order_release);
-            std::atomic<bool> start{false};
-            std::thread reclaimer([&] {
-                while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
-                std::uint64_t released = 0u;
-                static_cast<void>(token->ReclaimIfActive(released));
-            });
-            std::thread detacher([&] {
-                while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
-                token->Detach();
-            });
-            start.store(true, std::memory_order_release);
-            reclaimer.join();
-            detacher.join();
-            reclaimTokenOk &= !token->active && token->list == nullptr && token->side == nullptr &&
-                state.calls.load(std::memory_order_relaxed) <= iteration + 1u;
-        }
-        std::puts(reclaimTokenOk
-            ? "PASS: allocator reclaim token detach races with callback safely"
-            : "FAIL: allocator reclaim token detach race");
-        if (!reclaimTokenOk) return 1;
+bool TestConfigCachingAndOverrides() {
+    wchar_t prevVal[16]{};
+    const DWORD prevLen = ::GetEnvironmentVariableW(
+        L"PC_COMPAT_D3D12_GPU_PASS_PROFILE", prevVal, static_cast<DWORD>(std::size(prevVal)));
+    const bool hadPrev = (prevLen > 0u && prevLen < std::size(prevVal));
+
+    // Query once to latch startup env cache (must NOT bypass cache based on exe name).
+    const bool initial = pc_compat::gpu_pass_profiler::IsEnabled();
+    ::SetEnvironmentVariableW(L"PC_COMPAT_D3D12_GPU_PASS_PROFILE", initial ? L"0" : L"1");
+    bool ok = (pc_compat::gpu_pass_profiler::IsEnabled() == initial);
+
+    // Explicit programmatic override must toggle cleanly without touching exe-name checks.
+    pc_compat::gpu_pass_profiler::SetEnabledOverride(true);
+    ok &= pc_compat::gpu_pass_profiler::IsEnabled();
+    pc_compat::gpu_pass_profiler::SetEnabledOverride(false);
+    ok &= !pc_compat::gpu_pass_profiler::IsEnabled();
+    pc_compat::gpu_pass_profiler::SetEnabledOverride(std::nullopt);
+    ok &= (pc_compat::gpu_pass_profiler::IsEnabled() == initial);
+
+    ::SetEnvironmentVariableW(L"PC_COMPAT_D3D12_GPU_PASS_PROFILE", hadPrev ? prevVal : nullptr);
+    std::puts(ok ? "PASS: runtime config caching is uniform across processes and honors explicit overrides"
+                 : "FAIL: runtime config caching or explicit overrides");
+    return ok;
+}
+
+bool TestReclaimTokenDetachRace() {
+    struct ReclaimRaceState {
+        std::atomic<UINT> calls{0u};
+    } state;
+    bool reclaimTokenOk = true;
+    for (UINT iteration = 0u; iteration < 256u && reclaimTokenOk; ++iteration) {
+        auto token = std::make_shared<pc_compat::ScarlettAllocatorReclaimToken>();
+        token->list = &state;
+        token->active = true;
+        token->swapAndReleaseFn.store(+[](SRWLOCK* lock, bool* active, void** list,
+            void** side, std::uint64_t, std::uint64_t* outCount) noexcept {
+            AcquireSRWLockExclusive(lock);
+            if (*active && *list) {
+                auto* const raceState = static_cast<ReclaimRaceState*>(*list);
+                raceState->calls.fetch_add(1u, std::memory_order_relaxed);
+                *outCount = 1u;
+                *active = false;
+                *list = nullptr;
+                *side = nullptr;
+            }
+            ReleaseSRWLockExclusive(lock);
+        }, std::memory_order_release);
+        std::atomic<bool> start{false};
+        std::thread reclaimer([&] {
+            while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+            std::uint64_t released = 0u;
+            static_cast<void>(token->ReclaimIfActive(released));
+        });
+        std::thread detacher([&] {
+            while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+            token->Detach();
+        });
+        start.store(true, std::memory_order_release);
+        reclaimer.join();
+        detacher.join();
+        reclaimTokenOk &= !token->active && token->list == nullptr && token->side == nullptr &&
+            state.calls.load(std::memory_order_relaxed) <= iteration + 1u;
     }
+    std::puts(reclaimTokenOk
+        ? "PASS: allocator reclaim token detach races with callback safely"
+        : "FAIL: allocator reclaim token detach race");
+    return reclaimTokenOk;
+}
+
+bool TestQueueValueIndex() {
+    using pc_compat::d3d12_internal::queue_state_detail::QueueValueIndex;
+    QueueValueIndex<unsigned> index;
+    index.Record(0x1000, 0x1122334455667788ull, true, 1u);
+    // More writes than the old 512-entry ring could preserve.
+    for (unsigned i = 0; i < 2048; ++i)
+        index.Record(0x2000ull + i * 4ull, i, false, 2u);
+    const auto* low = index.Find(0x1000);
+    const auto* high = index.Find(0x1004);
+    bool indexOk = low && high && low->value == 0x55667788u && high->value == 0x11223344u;
+    index.Record(0x1004, 0xaabbccddu, false, 3u);
+    low = index.Find(0x1000);
+    high = index.Find(0x1004);
+    indexOk &= low && high && low->producer == 1u && high->producer == 3u &&
+        high->value == 0xaabbccddu;
+    index.Invalidate(0x1005, 0x1006);
+    indexOk &= index.Find(0x1000) != nullptr && index.Find(0x1004) == nullptr;
+    // Incremental sweeps must preserve pending entries and tolerate mapping
+    // invalidation or replacement between passes without skipping the tail.
+    index.Sweep(2, [](unsigned producer) { return producer == 2u; });
+    indexOk &= index.Find(0x2000) == nullptr && index.Find(0x2004) != nullptr;
+    index.Invalidate(0x2004, 0x2008);
+    index.Record(0x2008, 7, false, 3u);
+    for (unsigned i = 0; i < 40; ++i)
+        index.Sweep(64, [](unsigned producer) { return producer == 2u; });
+    indexOk &= index.Find(0x2008) != nullptr && index.Find(0x2008)->producer == 3u &&
+        index.Find(0x1000) != nullptr && index.Find(0x3ffc) == nullptr;
+    index.EraseIf([](unsigned producer) { return producer == 3u; });
+    indexOk &= index.Find(0x2008) == nullptr && index.Find(0x1000) != nullptr;
+    std::puts(indexOk ? "PASS: value producer index retains pending writes, incrementally reclaims retired cells and handles invalidation"
+                      : "FAIL: value producer index");
+    return indexOk;
+}
+
+bool TestNativeTimestampGpuReplay(ID3D12Device* dev, pc_compat::ScarlettCommandSubmission& submission) {
+    // A closed native GPU timestamp query recording can execute twice without Reset,
+    // and passing allowHostMonotonicFastPath=true must NEVER substitute host ticks
+    // for a recorded native ID3D12QueryHeap query.
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    if (!dev ||
+        FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(allocator.GetAddressOf()))) ||
+        FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
+            IID_PPV_ARGS(list.GetAddressOf())))) {
+        std::puts("FAIL: native timestamp replay setup");
+        return false;
+    }
+    pc_compat::ScarlettTimestampReadback recording;
+    alignas(8) UINT64 ticks = 0;
+    if (FAILED(recording.Record(list.Get(), reinterpret_cast<UINT_PTR>(&ticks), 0, 0, 1, 0, false)) ||
+        FAILED(list->Close())) {
+        std::puts("FAIL: native timestamp record");
+        return false;
+    }
+    ID3D12CommandList* lists[]{list.Get()};
+    pc_compat::ScarlettTimestampReadback* batches[]{&recording};
+    std::vector<IUnknown*> keepAlive;
+    const HRESULT firstHr = pc_compat::ScarlettTimestampReadback::SubmitAndPublish(
+        submission, lists, batches, keepAlive, /*allowHostMonotonicFastPath=*/false);
+    const UINT64 firstTicks = ticks;
+    keepAlive.clear();
+    const HRESULT secondHr = pc_compat::ScarlettTimestampReadback::SubmitAndPublish(
+        submission, lists, batches, keepAlive, /*allowHostMonotonicFastPath=*/true);
+    const bool ok = SUCCEEDED(firstHr) && SUCCEEDED(secondHr) &&
+        firstTicks != 0 && ticks >= firstTicks && SUCCEEDED(submission.Drain());
+    std::puts(ok ? "PASS: closed native GPU timestamp recording replays and republishes GPU query data"
+                 : "FAIL: native GPU timestamp replay");
+    return ok;
+}
+
+bool TestHostMonotonicTimestampReplay(ID3D12Device* dev, pc_compat::ScarlettCommandSubmission& submission) {
+    // Separate contract for production WriteTimestampX non-blocking host-monotonic
+    // submission-boundary publication (avoids per-submission GPU fence stalls).
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    if (!dev ||
+        FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(allocator.GetAddressOf()))) ||
+        FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
+            IID_PPV_ARGS(list.GetAddressOf())))) {
+        std::puts("FAIL: host-monotonic timestamp replay setup");
+        return false;
+    }
+    pc_compat::ScarlettTimestampReadback recording;
+    alignas(8) UINT64 ticks = 0;
+    if (FAILED(recording.Record(list.Get(), reinterpret_cast<UINT_PTR>(&ticks), 0, 0, 1, 0, true)) ||
+        FAILED(list->Close())) {
+        std::puts("FAIL: host-monotonic timestamp record");
+        return false;
+    }
+    ID3D12CommandList* lists[]{list.Get()};
+    pc_compat::ScarlettTimestampReadback* batches[]{&recording};
+    std::vector<IUnknown*> keepAlive;
+    const HRESULT firstHr = pc_compat::ScarlettTimestampReadback::SubmitAndPublish(
+        submission, lists, batches, keepAlive, /*allowHostMonotonicFastPath=*/true);
+    const UINT64 firstTicks = ticks;
+    keepAlive.clear();
+    const HRESULT secondHr = pc_compat::ScarlettTimestampReadback::SubmitAndPublish(
+        submission, lists, batches, keepAlive, /*allowHostMonotonicFastPath=*/true);
+    const bool ok = SUCCEEDED(firstHr) && SUCCEEDED(secondHr) &&
+        firstTicks != 0 && ticks > firstTicks && SUCCEEDED(submission.Drain());
+    std::puts(ok ? "PASS: host-monotonic submission-boundary timestamp recording replays"
+                 : "FAIL: host-monotonic timestamp replay");
+    return ok;
+}
+
+bool TestTimestampWriteFaultPropagation(ID3D12Device* dev, pc_compat::ScarlettCommandSubmission& submission) {
+    // A title destination may lose write access between recording and publication.
+    // Verify BOTH the host-monotonic fast path (post-execute ERROR_WRITE_FAULT preserving
+    // execution marker) and the native GPU query path (pre-execute E_POINTER fail-closed).
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    if (!dev ||
+        FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(allocator.GetAddressOf()))) ||
+        FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
+            IID_PPV_ARGS(list.GetAddressOf())))) {
+        std::puts("FAIL: timestamp write-fault setup");
+        return false;
+    }
+    void* protectedTarget = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!protectedTarget) return false;
+    DWORD oldProtection = 0;
+
+    // 1. Host-monotonic fast path: submits native list, then faults cleanly on write.
+    pc_compat::ScarlettTimestampReadback recording;
+    const bool fastReady = SUCCEEDED(recording.Record(list.Get(),
+        reinterpret_cast<UINT_PTR>(protectedTarget), 0, 0, 1, 0, true)) &&
+        SUCCEEDED(list->Close()) && VirtualProtect(protectedTarget, 4096, PAGE_READONLY, &oldProtection);
+    ID3D12CommandList* lists[]{list.Get()};
+    pc_compat::ScarlettTimestampReadback* batches[]{&recording};
+    std::vector<IUnknown*> keepAlive;
+    UINT64 failedMarker = 0;
+    bool failedExecuted = false;
+    const HRESULT fastWriteHr = fastReady ? pc_compat::ScarlettTimestampReadback::SubmitAndPublish(
+        submission, lists, batches, keepAlive, /*allowHostMonotonicFastPath=*/true,
+        false, false, nullptr, &failedMarker, &failedExecuted) : E_FAIL;
+    bool ok = fastWriteHr == HRESULT_FROM_WIN32(ERROR_WRITE_FAULT) &&
+        failedExecuted && failedMarker != 0 && SUCCEEDED(submission.Drain());
+
+    // 2. Native GPU query path: pre-submission snapshot rejects read-only destination before Execute.
+    if (ok) {
+        VirtualProtect(protectedTarget, 4096, PAGE_READWRITE, &oldProtection);
+        recording.Reset();
+        if (FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(), nullptr))) {
+            ok = false;
+        } else {
+            const bool nativeReady = SUCCEEDED(recording.Record(list.Get(),
+                reinterpret_cast<UINT_PTR>(protectedTarget), 0, 0, 1, 0, false)) &&
+                SUCCEEDED(list->Close()) && VirtualProtect(protectedTarget, 4096, PAGE_READONLY, &oldProtection);
+            keepAlive.clear();
+            UINT64 nativeMarker = 0;
+            bool nativeExecuted = false;
+            const HRESULT nativeHr = nativeReady ? pc_compat::ScarlettTimestampReadback::SubmitAndPublish(
+                submission, lists, batches, keepAlive, /*allowHostMonotonicFastPath=*/false,
+                false, false, nullptr, &nativeMarker, &nativeExecuted) : E_FAIL;
+            ok &= (nativeHr == E_POINTER && !nativeExecuted && nativeMarker == 0 && SUCCEEDED(submission.Drain()));
+        }
+    }
+    VirtualFree(protectedTarget, 0, MEM_RELEASE);
+    std::puts(ok ? "PASS: timestamp publication failure preserves native execution marker and native query fails closed"
+                 : "FAIL: timestamp publication error propagation");
+    return ok;
+}
+
+bool TestAllocatorFencesAndDescriptorsSuite(ID3D12Device* dev, ID3D12CommandQueue* sharedQueue,
+                                            pc_compat::ScarlettCommandSubmission& submission) {
+    if (!dev || !sharedQueue) return false;
 
     // Use actual mapped upload resources, not a synthetic allocator.
     {
@@ -73,7 +266,7 @@ int main() {
         if (FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
                 IID_PPV_ARGS(iaAllocator.GetAddressOf()))) ||
             FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
-                iaAllocator.Get(), nullptr, IID_PPV_ARGS(iaList.GetAddressOf())))) return 1;
+                iaAllocator.Get(), nullptr, IID_PPV_ARGS(iaList.GetAddressOf())))) return false;
         VertexBufferStagingPool pool;
         const uint32_t vertices[]{11u, 22u, 33u, 44u};
         const D3D12_VERTEX_BUFFER_VIEW title{
@@ -81,21 +274,21 @@ int main() {
         D3D12_VERTEX_BUFFER_VIEW nativeView{};
         bool reused = false;
         if (pool.StageSingleView(iaList.Get(), title, nativeView, reused) != S_OK ||
-            reused || pool.activeMappedChunks.size() != 1u) return 1;
+            reused || pool.activeMappedChunks.size() != 1u) return false;
         const auto* mapped = pool.activeMappedChunks.front().mapped;
-        if (std::memcmp(mapped, vertices, sizeof(vertices)) != 0) return 1;
+        if (std::memcmp(mapped, vertices, sizeof(vertices)) != 0) return false;
         D3D12_INDEX_BUFFER_VIEW first{}, smallerView{}, grown{}, afterReset{};
         if (FAILED(pool.StageQuadListIndices(iaList.Get(), 2u, first)) ||
             FAILED(pool.StageQuadListIndices(iaList.Get(), 1u, smallerView)) ||
             first.BufferLocation != smallerView.BufferLocation || smallerView.SizeInBytes != 24u ||
             FAILED(pool.StageQuadListIndices(iaList.Get(), 300u, grown)) ||
             grown.BufferLocation == first.BufferLocation ||
-            pool.activeMappedChunks.size() != 1u) return 1;
+            pool.activeMappedChunks.size() != 1u) return false;
         const UINT64 base = pool.uploads.front()->GetGPUVirtualAddress();
         const uint32_t expected[]{0u,1u,2u,0u,2u,3u,4u,5u,6u,4u,6u,7u};
         if (std::memcmp(mapped + (first.BufferLocation - base), expected, sizeof(expected)) != 0 ||
             std::memcmp(mapped + (grown.BufferLocation - base), expected, sizeof(expected)) != 0 ||
-            std::memcmp(mapped, vertices, sizeof(vertices)) != 0) return 1;
+            std::memcmp(mapped, vertices, sizeof(vertices)) != 0) return false;
         ComPtr<ID3D12Resource> retained = pool.uploads.front();
         pool.Reset();
         if (pool.quadListIndexView.BufferLocation ||
@@ -103,36 +296,37 @@ int main() {
             pool.uploads.front().Get() == retained.Get() ||
             std::memcmp(mapped + (first.BufferLocation - base), expected, sizeof(expected)) != 0 ||
             SUCCEEDED(pool.StageQuadListIndices(iaList.Get(), 0u, afterReset)) ||
-            FAILED(iaList->Close())) return 1;
+            FAILED(iaList->Close())) return false;
         std::puts("PASS: shared IA upload slices, quad growth, and retained recording isolation");
     }
 
     ComPtr<ID3D12CommandAllocator> native, wrapper;
     if (FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(native.GetAddressOf()))) ||
         FAILED(pc_compat::ScarlettCommandAllocator::Wrap(native.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT,
-            IID_PPV_ARGS(wrapper.GetAddressOf())))) return 1;
+            IID_PPV_ARGS(wrapper.GetAddressOf())))) return false;
     D3D12_COMMAND_QUEUE_DESC desc{};
     desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     ComPtr<ID3D12CommandQueue> queues[2];
+    queues[0] = sharedQueue;
     ComPtr<ID3D12Fence> gates[2], done[2];
     ComPtr<ID3D12GraphicsCommandList> lists[2];
+    if (FAILED(dev->CreateCommandQueue(&desc, IID_PPV_ARGS(queues[1].GetAddressOf())))) return false;
     for (unsigned i = 0; i < 2; ++i) {
-        if (FAILED(dev->CreateCommandQueue(&desc, IID_PPV_ARGS(queues[i].GetAddressOf()))) ||
-            FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(gates[i].GetAddressOf()))) ||
+        if (FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(gates[i].GetAddressOf()))) ||
             FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(done[i].GetAddressOf()))) ||
             FAILED(dev->CreateCommandList(0, desc.Type, native.Get(), nullptr, IID_PPV_ARGS(lists[i].GetAddressOf()))) ||
-            FAILED(lists[i]->Close())) return 1;
+            FAILED(lists[i]->Close())) return false;
     }
     for (unsigned i = 0; i < 2; ++i) {
         if (FAILED(queues[i]->Wait(gates[i].Get(), 1))) {
             for (auto& gate : gates) gate->Signal(1);
-            return 1;
+            return false;
         }
         ID3D12CommandList* submitted[]{lists[i].Get()};
         queues[i]->ExecuteCommandLists(1, submitted);
         if (FAILED(queues[i]->Signal(done[i].Get(), 1))) {
             for (auto& gate : gates) gate->Signal(1);
-            return 1;
+            return false;
         }
         pc_compat::ScarlettCommandAllocator::TrackSubmissionFence(wrapper.Get(), done[i].Get(), 1);
     }
@@ -543,13 +737,14 @@ int main() {
     }
     std::puts(slotsOk ? "PASS: mixed-width descriptor leases preserve wide ranges and coalesce"
                       : "FAIL: mixed-width descriptor best-fit allocator");
-    // Exercise the actual deferred texture cache with real native resources.
-    // An outstanding recording/submission reference must prevent resurrection,
-    // and pressure on a second owner must not debit the first owner's budget.
-    using pc_compat::srv_backing::DeferredTextureReclaimPool;
-    using pc_compat::srv_backing::UmaTextureLookupKey;
-    using pc_compat::srv_backing::UmaTextureCoherencyEntry;
-    auto& texturePool = DeferredTextureReclaimPool::Instance();
+    // Exercise TextureContentStore with real native resources:
+    // live sharing keeps resources resident while activeBindings > 0, kept LRU
+    // promotes unreferenced resources on reload, and ownerB cap pressure never
+    // debits ownerA's kept cache.
+    using pc_compat::srv_backing::TextureContentStore;
+    using pc_compat::srv_backing::TextureContentKey;
+    using pc_compat::srv_backing::HostedUmaTexture;
+    auto& contentStore = TextureContentStore::Instance();
     int ownerA = 0, ownerB = 0;
     D3D12_HEAP_PROPERTIES textureHeap{};
     textureHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -563,46 +758,52 @@ int main() {
     const UINT64 textureBytes = dev->GetResourceAllocationInfo(0, 1, &textureDesc).SizeInBytes;
     std::vector<ComPtr<ID3D12Resource>> dropped;
     UINT64 droppedBytes = 0;
-    auto pushTexture = [&](void* owner, UINT64 address, ComPtr<ID3D12Resource>& hold) {
-        DeferredTextureReclaimPool::DeadTextureEntry entry{};
-        entry.owner = owner;
-        entry.device = dev.Get();
-        entry.lookupKey.owner = owner;
-        entry.lookupKey.address = address;
-        entry.nativeDesc = textureDesc;
-        entry.vramBytes = textureBytes;
-        if (FAILED(dev->CreateCommittedResource(&textureHeap, D3D12_HEAP_FLAG_NONE, &textureDesc,
-                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(entry.resource.GetAddressOf())))) return false;
-        hold = entry.resource;
-        texturePool.PushDead(std::move(entry), textureBytes, dropped, droppedBytes);
-        return true;
+    auto makeKey = [&](void* owner, uint64_t digestLo) noexcept {
+        TextureContentKey k{};
+        k.owner = owner;
+        k.dimension = static_cast<UINT>(textureDesc.Dimension);
+        k.width = static_cast<UINT>(textureDesc.Width);
+        k.height = textureDesc.Height;
+        k.depthOrArray = textureDesc.DepthOrArraySize;
+        k.fullMipLevels = textureDesc.MipLevels;
+        k.createFormat = static_cast<UINT>(textureDesc.Format);
+        k.scarlettFormat = static_cast<UINT>(textureDesc.Format);
+        k.digestLo = digestLo;
+        k.digestHi = digestLo ^ 0xA5A5A5A55A5A5A5Aull;
+        return k;
     };
-    ComPtr<ID3D12Resource> holdA, holdB, holdC, revived;
-    UINT64 revivedBytes = 0;
-    UINT revivedMip = 0;
-    UmaTextureLookupKey keyA{};
-    keyA.owner = &ownerA;
-    keyA.address = 0x1000;
-    UmaTextureCoherencyEntry revivedCoh{};
-    bool texturePoolOk = pushTexture(&ownerA, keyA.address, holdA);
-    texturePoolOk &= !texturePool.TryReviveByNativeDesc(&ownerA, dev.Get(), textureDesc, revived, revivedBytes);
-    texturePoolOk &= !texturePool.TryReviveExact(&ownerA, keyA, 0, revived, revivedBytes, revivedMip, revivedCoh);
-    texturePoolOk &= pushTexture(&ownerB, 0x2000, holdB);
-    texturePoolOk &= pushTexture(&ownerB, 0x3000, holdC);
-    texturePoolOk &= droppedBytes == textureBytes && dropped.size() == 1 && dropped[0].Get() == holdB.Get();
-    auto* originalA = holdA.Get();
-    holdA.Reset();
-    texturePoolOk &= texturePool.TryReviveExact(&ownerA, keyA, 0, revived, revivedBytes, revivedMip, revivedCoh) &&
-        revived.Get() == originalA && revivedBytes == textureBytes;
-    revived.Reset();
-    auto* originalC = holdC.Get();
-    holdC.Reset();
-    texturePoolOk &= texturePool.TryReviveByNativeDesc(&ownerB, dev.Get(), textureDesc, revived, revivedBytes) &&
-        revived.Get() == originalC && revivedBytes == textureBytes;
-    texturePool.DrainForOwner(&ownerA, dropped, droppedBytes);
-    texturePool.DrainForOwner(&ownerB, dropped, droppedBytes);
-    std::puts(texturePoolOk ? "PASS: texture pool gates reuse on ownership and isolates owner pressure"
-                            : "FAIL: deferred texture pool ownership or budget");
+    auto createAndPark = [&](void* owner, uint64_t digestLo, UINT64 keptCap, ComPtr<ID3D12Resource>& outRaw) {
+        ComPtr<ID3D12Resource> res;
+        if (FAILED(dev->CreateCommittedResource(&textureHeap, D3D12_HEAP_FLAG_NONE, &textureDesc,
+                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(res.GetAddressOf())))) return false;
+        outRaw = res;
+        const TextureContentKey ck = makeKey(owner, digestLo);
+        auto hosted = contentStore.RegisterNewHosted(
+            owner, dev, res, textureBytes, 0u, 1u, &ck, 10ull, dropped, droppedBytes);
+        if (!hosted) return false;
+        bool unref = false, enteredKept = false;
+        contentStore.ReleaseBinding(hosted, 10ull, keptCap, true, dropped, droppedBytes, unref, enteredKept);
+        return unref && enteredKept;
+    };
+    ComPtr<ID3D12Resource> rawA, rawB, rawC;
+    bool texturePoolOk = createAndPark(&ownerA, 0x1001ull, textureBytes, rawA);
+    texturePoolOk &= createAndPark(&ownerB, 0x2001ull, textureBytes, rawB);
+    texturePoolOk &= createAndPark(&ownerB, 0x2002ull, textureBytes, rawC);
+    // ownerB's second kept texture must evict ONLY ownerB's older kept texture (rawB), leaving ownerA intact.
+    texturePoolOk &= droppedBytes == textureBytes && dropped.size() == 1u && dropped[0].Get() == rawB.Get();
+    std::shared_ptr<HostedUmaTexture> promotedA, promotedC;
+    bool wasKeptA = false, wasKeptC = false;
+    texturePoolOk &= contentStore.AcquireByContentKey(makeKey(&ownerA, 0x1001ull), 11ull, promotedA, wasKeptA) &&
+        wasKeptA && promotedA && promotedA->resource.Get() == rawA.Get();
+    texturePoolOk &= contentStore.AcquireByContentKey(makeKey(&ownerB, 0x2002ull), 11ull, promotedC, wasKeptC) &&
+        wasKeptC && promotedC && promotedC->resource.Get() == rawC.Get();
+    promotedA.reset();
+    promotedC.reset();
+    contentStore.RemoveOwner(&ownerA);
+    contentStore.RemoveOwner(&ownerB);
+    dropped.clear();
+    std::puts(texturePoolOk ? "PASS: TextureContentStore promotes kept textures and isolates owner pressure"
+                            : "FAIL: TextureContentStore kept cache ownership or budget");
     // Real GPU retirement: a callback failure must not publish its fence.
     ComPtr<ID3D12CommandAllocator> publicationAllocator;
     ComPtr<ID3D12GraphicsCommandList> publicationList;
@@ -612,8 +813,7 @@ int main() {
             IID_PPV_ARGS(publicationList.GetAddressOf()))) ||
         FAILED(publicationList->Close()) ||
         FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(publicationFence.GetAddressOf()))))
-        return 1;
-    pc_compat::ScarlettCommandSubmission submission(queues[0].Get());
+        return false;
     auto status = std::make_shared<std::atomic<HRESULT>>(S_OK);
     std::atomic<bool> published{false};
     ID3D12CommandList* submitted[]{publicationList.Get()};
@@ -644,7 +844,7 @@ int main() {
     // publication. Exercise it with real blocked native GPU work.
     ComPtr<ID3D12Fence> retirementGate;
     if (FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(retirementGate.GetAddressOf()))) ||
-        FAILED(queues[0]->Wait(retirementGate.Get(), 1))) return 1;
+        FAILED(queues[0]->Wait(retirementGate.Get(), 1))) return false;
     UINT64 marker = 0, pendingMarker = 0;
     bool nativeExecuted = false;
     const HRESULT submitHr = submission.Execute(1, submitted, &marker, {}, false, false, nullptr, &nativeExecuted);
@@ -657,95 +857,6 @@ int main() {
     retirementOk &= !pendingFence && pendingMarker == 0;
     std::puts(retirementOk ? "PASS: native retirement point survives until GPU completion"
                            : "FAIL: native retirement point tracking");
-    // A closed native timestamp recording can execute twice without Reset.
-    ComPtr<ID3D12CommandAllocator> timestampAllocator;
-    ComPtr<ID3D12GraphicsCommandList> timestampList;
-    if (FAILED(dev->CreateCommandAllocator(desc.Type, IID_PPV_ARGS(timestampAllocator.GetAddressOf()))) ||
-        FAILED(dev->CreateCommandList(0, desc.Type, timestampAllocator.Get(), nullptr,
-            IID_PPV_ARGS(timestampList.GetAddressOf())))) return 1;
-    pc_compat::ScarlettTimestampReadback timestampRecording;
-    alignas(8) UINT64 ticks = 0;
-    if (FAILED(timestampRecording.Record(timestampList.Get(), reinterpret_cast<UINT_PTR>(&ticks), 0, 0, 1)) ||
-        FAILED(timestampList->Close())) return 1;
-    ID3D12CommandList* timestampLists[]{timestampList.Get()};
-    pc_compat::ScarlettTimestampReadback* timestampBatches[]{&timestampRecording};
-    std::vector<IUnknown*> timestampKeepAlive;
-    const HRESULT timestampFirst = pc_compat::ScarlettTimestampReadback::SubmitAndPublish(
-        submission, timestampLists, timestampBatches, timestampKeepAlive, true);
-    const UINT64 firstTicks = ticks;
-    timestampKeepAlive.clear();
-    const HRESULT timestampSecond = pc_compat::ScarlettTimestampReadback::SubmitAndPublish(
-        submission, timestampLists, timestampBatches, timestampKeepAlive, true);
-    bool timestampOk = SUCCEEDED(timestampFirst) && SUCCEEDED(timestampSecond) &&
-        firstTicks != 0 && ticks >= firstTicks;
-    std::puts(timestampOk ? "PASS: closed native timestamp recording replays and republishes GPU query data"
-                          : "FAIL: native timestamp replay");
-    if (FAILED(timestampAllocator->Reset()) || FAILED(timestampList->Reset(timestampAllocator.Get(), nullptr))) return 1;
-    timestampRecording.Reset();
-    ticks = 0;
-    if (FAILED(timestampRecording.Record(timestampList.Get(), reinterpret_cast<UINT_PTR>(&ticks), 0, 0, 1, 0, true)) ||
-        FAILED(timestampList->Close())) return 1;
-    timestampKeepAlive.clear();
-    const HRESULT mockFirst = pc_compat::ScarlettTimestampReadback::SubmitAndPublish(
-        submission, timestampLists, timestampBatches, timestampKeepAlive, true);
-    const UINT64 mockTicks = ticks;
-    timestampKeepAlive.clear();
-    const HRESULT mockSecond = pc_compat::ScarlettTimestampReadback::SubmitAndPublish(
-        submission, timestampLists, timestampBatches, timestampKeepAlive, true);
-    bool mockOk = SUCCEEDED(mockFirst) && SUCCEEDED(mockSecond) && mockTicks != 0 && ticks > mockTicks;
-    mockOk &= SUCCEEDED(submission.Drain());
-    std::puts(mockOk ? "PASS: explicit mock timestamp recording replays"
-                     : "FAIL: mock timestamp replay");
-    // A title destination may lose write access between recording and publication.
-    if (FAILED(timestampAllocator->Reset()) || FAILED(timestampList->Reset(timestampAllocator.Get(), nullptr))) return 1;
-    timestampRecording.Reset();
-    void* protectedTarget = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    if (!protectedTarget) return 1;
-    DWORD oldProtection = 0;
-    const bool protectedReady = SUCCEEDED(timestampRecording.Record(timestampList.Get(),
-        reinterpret_cast<UINT_PTR>(protectedTarget), 0, 0, 1, 0, true)) &&
-        SUCCEEDED(timestampList->Close()) && VirtualProtect(protectedTarget, 4096, PAGE_READONLY, &oldProtection);
-    timestampKeepAlive.clear();
-    UINT64 failedMarker = 0;
-    bool failedExecuted = false;
-    const HRESULT timestampWriteHr = protectedReady ? pc_compat::ScarlettTimestampReadback::SubmitAndPublish(
-        submission, timestampLists, timestampBatches, timestampKeepAlive, true,
-        false, false, nullptr, &failedMarker, &failedExecuted) : E_FAIL;
-    bool timestampFailureOk = timestampWriteHr == HRESULT_FROM_WIN32(ERROR_WRITE_FAULT) &&
-        failedExecuted && failedMarker != 0 && SUCCEEDED(submission.Drain());
-    VirtualFree(protectedTarget, 0, MEM_RELEASE);
-    std::puts(timestampFailureOk ? "PASS: timestamp publication failure preserves native execution marker"
-                                 : "FAIL: timestamp publication error propagation");
-    using pc_compat::d3d12_internal::queue_state_detail::QueueValueIndex;
-    QueueValueIndex<unsigned> index;
-    index.Record(0x1000, 0x1122334455667788ull, true, 1u);
-    // More writes than the old 512-entry ring could preserve.
-    for (unsigned i = 0; i < 2048; ++i)
-        index.Record(0x2000ull + i * 4ull, i, false, 2u);
-    const auto* low = index.Find(0x1000);
-    const auto* high = index.Find(0x1004);
-    bool indexOk = low && high && low->value == 0x55667788u && high->value == 0x11223344u;
-    index.Record(0x1004, 0xaabbccddu, false, 3u);
-    low = index.Find(0x1000);
-    high = index.Find(0x1004);
-    indexOk &= low && high && low->producer == 1u && high->producer == 3u &&
-        high->value == 0xaabbccddu;
-    index.Invalidate(0x1005, 0x1006);
-    indexOk &= index.Find(0x1000) != nullptr && index.Find(0x1004) == nullptr;
-    // Incremental sweeps must preserve pending entries and tolerate mapping
-    // invalidation or replacement between passes without skipping the tail.
-    index.Sweep(2, [](unsigned producer) { return producer == 2u; });
-    indexOk &= index.Find(0x2000) == nullptr && index.Find(0x2004) != nullptr;
-    index.Invalidate(0x2004, 0x2008);
-    index.Record(0x2008, 7, false, 3u);
-    for (unsigned i = 0; i < 40; ++i)
-        index.Sweep(64, [](unsigned producer) { return producer == 2u; });
-    indexOk &= index.Find(0x2008) != nullptr && index.Find(0x2008)->producer == 3u &&
-        index.Find(0x1000) != nullptr && index.Find(0x3ffc) == nullptr;
-    index.EraseIf([](unsigned producer) { return producer == 3u; });
-    indexOk &= index.Find(0x2008) == nullptr && index.Find(0x1000) != nullptr;
-    std::puts(indexOk ? "PASS: value producer index retains pending writes, incrementally reclaims retired cells and handles invalidation"
-                      : "FAIL: value producer index");
     // Verify DrainAllForDescriptorPoolPressure releases keepAlive objects strictly
     // outside LiveRegistry::mutex: a keepAlive destructor that tears down another
     // ScarlettCommandSubmission (UnregisterLiveInstance) must not AB-BA deadlock.
@@ -796,7 +907,7 @@ int main() {
         ComPtr<ID3D12Fence> stageGate, firstBatchDone;
         if (FAILED(dev->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(stageGate.GetAddressOf()))) ||
             FAILED(dev->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(firstBatchDone.GetAddressOf())))) {
-            return 1;
+            return false;
         }
         // The first batch completes before the drain. The predicate opens each
         // subsequent fence only after the previous run has actually been reclaimed.
@@ -857,7 +968,11 @@ int main() {
     }
     std::puts(pressureDrainOk ? "PASS: descriptor pressure drain retires outside registry lock and continues to contiguous fit"
                               : "FAIL: descriptor pressure drain retirement");
+    return ok && multiFrameOk && slotsOk && texturePoolOk && publicationOk && retirementOk && pressureDrainOk;
+}
 
+bool TestResourcePoolCoreSuite(ID3D12Device* dev, pc_compat::ScarlettCommandSubmission& submission) {
+    if (!dev) return false;
     // Unified resource pool core: lease token fence/keepAlive retirement,
     // CommandRecorderPool reuse & unclosed-list discard, PooledBufferRecycler
     // best-fit reuse / LRU eviction / trim, and VertexBufferStagingPool trim.
@@ -893,7 +1008,7 @@ int main() {
         ComPtr<ResourcePoolLeaseToken> recLeaseA, recLeaseB, recLeaseC;
         bool reusedA = true, reusedB = true, reusedC = false;
         resourcePoolCoreOk &= SUCCEEDED(recorderPool.Acquire(
-            dev.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT, recAllocA, recListA, recLeaseA, &reusedA));
+            dev, D3D12_COMMAND_LIST_TYPE_DIRECT, recAllocA, recListA, recLeaseA, &reusedA));
         resourcePoolCoreOk &= !reusedA && recAllocA && recListA && recLeaseA;
         resourcePoolCoreOk &= SUCCEEDED(recListA->Close());
         recLeaseA->MarkClosed(true);
@@ -907,7 +1022,7 @@ int main() {
         }
         // While recLeaseA is still held locally, a second Acquire MUST allocate a distinct recorder.
         resourcePoolCoreOk &= SUCCEEDED(recorderPool.Acquire(
-            dev.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT, recAllocB, recListB, recLeaseB, &reusedB));
+            dev, D3D12_COMMAND_LIST_TYPE_DIRECT, recAllocB, recListB, recLeaseB, &reusedB));
         resourcePoolCoreOk &= !reusedB && recAllocB.Get() != recAllocA.Get() && recListB.Get() != recListA.Get();
         // Leave recListB intentionally UNCLOSED (MarkClosed remains false) and drop it -> must be discarded!
         recAllocB.Reset();
@@ -924,7 +1039,7 @@ int main() {
 
         // Next Acquire must discard unclosed B and reuse retired A cleanly!
         resourcePoolCoreOk &= SUCCEEDED(recorderPool.Acquire(
-            dev.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT, recAllocC, recListC, recLeaseC, &reusedC));
+            dev, D3D12_COMMAND_LIST_TYPE_DIRECT, recAllocC, recListC, recLeaseC, &reusedC));
         resourcePoolCoreOk &= reusedC && recAllocC.Get() == savedAllocA && recListC.Get() == savedListA;
         resourcePoolCoreOk &= SUCCEEDED(recListC->Close());
         recLeaseC->MarkClosed(true);
@@ -949,7 +1064,7 @@ int main() {
         PooledBufferRecycler recycler(cfg);
 
         PooledBufferRecycler::AcquiredBuffer buf1{}, buf2{}, buf3{}, buf4{};
-        resourcePoolCoreOk &= SUCCEEDED(recycler.Acquire(dev.Get(), 4096ull, buf1));
+        resourcePoolCoreOk &= SUCCEEDED(recycler.Acquire(dev, 4096ull, buf1));
         resourcePoolCoreOk &= buf1.resource && buf1.mapped && buf1.pooled && !buf1.reused &&
                               buf1.capacityBytes == 64ull * 1024ull;
         ID3D12Resource* const firstPtr = buf1.resource.Get();
@@ -958,11 +1073,11 @@ int main() {
         resourcePoolCoreOk &= SUCCEEDED(dev->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(bufFence.GetAddressOf())));
         buf1.lease->AttachFence(bufFence.Get(), 1ull);
         buf1 = {};
-        resourcePoolCoreOk &= SUCCEEDED(recycler.Acquire(dev.Get(), 4096ull, buf2));
+        resourcePoolCoreOk &= SUCCEEDED(recycler.Acquire(dev, 4096ull, buf2));
         resourcePoolCoreOk &= !buf2.reused && buf2.resource.Get() != firstPtr;
         // Signal fence -> buf1 becomes reusable!
         resourcePoolCoreOk &= SUCCEEDED(bufFence->Signal(1ull));
-        resourcePoolCoreOk &= SUCCEEDED(recycler.Acquire(dev.Get(), 16384ull, buf3));
+        resourcePoolCoreOk &= SUCCEEDED(recycler.Acquire(dev, 16384ull, buf3));
         resourcePoolCoreOk &= buf3.reused && buf3.resource.Get() == firstPtr;
         // TrimToBytes(0) while buf2 & buf3 are active frees 0; after release frees all 128 KiB.
         resourcePoolCoreOk &= recycler.TrimToBytes(0ull) == 0ull;
@@ -973,7 +1088,7 @@ int main() {
                               recycler.Metrics().liveEntries == 0ull &&
                               recycler.Metrics().liveBytes == 0ull;
         // Oversized one-shot allocation (> maxEntryBytes) succeeds without polluting the pool.
-        resourcePoolCoreOk &= SUCCEEDED(recycler.Acquire(dev.Get(), 256ull * 1024ull, buf4));
+        resourcePoolCoreOk &= SUCCEEDED(recycler.Acquire(dev, 256ull * 1024ull, buf4));
         resourcePoolCoreOk &= buf4.resource && buf4.mapped && !buf4.pooled &&
                               recycler.Metrics().liveEntries == 0ull;
         buf4 = {};
@@ -1001,5 +1116,112 @@ int main() {
     std::puts(resourcePoolCoreOk
                   ? "PASS: unified resource pool core (lease fence gating, recorder reuse, buffer recycler trim, vertex trim)"
                   : "FAIL: unified resource pool core");
-    return ok && multiFrameOk && slotsOk && texturePoolOk && publicationOk && retirementOk && timestampOk && mockOk && timestampFailureOk && indexOk && pressureDrainOk && resourcePoolCoreOk ? 0 : 1;
+    return resourcePoolCoreOk;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    namespace tr = pc_compat::test_runner;
+
+    HMODULE d3d = nullptr;
+    ComPtr<ID3D12Device> dev;
+    ComPtr<ID3D12CommandQueue> sharedQueue;
+    std::unique_ptr<pc_compat::ScarlettCommandSubmission> submission;
+
+    auto wrap = [](bool ok, const char* failReason) -> tr::CaseResult {
+        return ok ? tr::CaseResult::Pass() : tr::CaseResult::Fail(failReason);
+    };
+
+    const std::vector<tr::CaseSpec> cases = {
+        {"config_caching_overrides", "cpu", nullptr, tr::kDepCpu, true, true, false,
+         "Uniform runtime config caching and explicit programmatic overrides (T03)",
+         [&](const tr::CaseContext&) {
+             return wrap(TestConfigCachingAndOverrides(), "config caching or overrides failed");
+         }},
+        {"reclaim_token_race", "cpu", nullptr, tr::kDepCpu, true, true, false,
+         "Concurrent reclaim token detach race safety",
+         [&](const tr::CaseContext&) {
+             return wrap(TestReclaimTokenDetachRace(), "reclaim token detach race failed");
+         }},
+        {"queue_value_index", "cpu", nullptr, tr::kDepCpu, true, true, false,
+         "Per-queue monotonic value index lookup and ordering",
+         [&](const tr::CaseContext&) {
+             return wrap(TestQueueValueIndex(), "queue value index failed");
+         }},
+        {"allocator_fences_and_descriptors", "gpu", nullptr, tr::kDepGpu, true, true, false,
+         "Scarlett command allocator fences, reset pacing, and descriptor bridge",
+         [&](const tr::CaseContext&) {
+             return wrap(TestAllocatorFencesAndDescriptorsSuite(dev.Get(), sharedQueue.Get(), *submission),
+                         "allocator fences and descriptors suite failed");
+         }},
+        {"native_timestamp_gpu_replay", "gpu", nullptr, tr::kDepGpu, true, true, false,
+         "Native GPU timestamp readback replay parity",
+         [&](const tr::CaseContext&) {
+             return wrap(TestNativeTimestampGpuReplay(dev.Get(), *submission),
+                         "native timestamp GPU replay failed");
+         }},
+        {"host_monotonic_timestamp_replay", "gpu", nullptr, tr::kDepGpu, true, true, false,
+         "Host monotonic fallback timestamp replay parity",
+         [&](const tr::CaseContext&) {
+             return wrap(TestHostMonotonicTimestampReplay(dev.Get(), *submission),
+                         "host monotonic timestamp replay failed");
+         }},
+        {"timestamp_write_fault", "gpu", nullptr, tr::kDepGpu, true, true, false,
+         "Timestamp readback write fault propagation",
+         [&](const tr::CaseContext&) {
+             return wrap(TestTimestampWriteFaultPropagation(dev.Get(), *submission),
+                         "timestamp write fault propagation failed");
+         }},
+        {"resource_pool_core", "gpu", nullptr, tr::kDepGpu, true, true, false,
+         "Unified resource pool core lease gating, recycler trim, and vertex staging trim",
+         [&](const tr::CaseContext&) {
+             return wrap(TestResourcePoolCoreSuite(dev.Get(), *submission),
+                         "resource pool core suite failed");
+         }},
+    };
+
+    tr::RunnerConfig cfg{};
+    cfg.suiteName = "d3d12_xs_allocator_fences_test";
+    cfg.beforeRun = [&](const tr::RunOptions&, uint32_t selectedDepsMask, const std::vector<size_t>&) -> tr::CaseResult {
+        if ((selectedDepsMask & tr::kDepGpu) == 0u) {
+            return tr::CaseResult::Pass();
+        }
+        d3d = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        const auto create = d3d ? std::bit_cast<decltype(&D3D12CreateDevice)>(
+            GetProcAddress(d3d, "D3D12CreateDevice")) : nullptr;
+        if (!create || FAILED(create(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(dev.GetAddressOf()))) || !dev) {
+            dev.Reset();
+            if (d3d) {
+                FreeLibrary(d3d);
+                d3d = nullptr;
+            }
+            return tr::CaseResult::Blocked("D3D12CreateDevice failed for GPU fixture");
+        }
+        D3D12_COMMAND_QUEUE_DESC qDesc{};
+        qDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        if (FAILED(dev->CreateCommandQueue(&qDesc, IID_PPV_ARGS(sharedQueue.GetAddressOf()))) || !sharedQueue) {
+            sharedQueue.Reset();
+            dev.Reset();
+            if (d3d) {
+                FreeLibrary(d3d);
+                d3d = nullptr;
+            }
+            return tr::CaseResult::Blocked("CreateCommandQueue failed for GPU fixture");
+        }
+        submission = std::make_unique<pc_compat::ScarlettCommandSubmission>(sharedQueue.Get());
+        return tr::CaseResult::Pass();
+    };
+    cfg.afterRun = [&](const tr::RunOptions&) -> tr::CaseResult {
+        submission.reset();
+        sharedQueue.Reset();
+        dev.Reset();
+        if (d3d) {
+            FreeLibrary(d3d);
+            d3d = nullptr;
+        }
+        return tr::CaseResult::Pass();
+    };
+
+    return tr::RunSuite(cfg, cases, argc, argv);
 }

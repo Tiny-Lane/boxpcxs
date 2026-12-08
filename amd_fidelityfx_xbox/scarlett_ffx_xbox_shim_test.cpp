@@ -856,9 +856,6 @@ void RunUpscalerEnvConfigTests(const std::filesystem::path& buildDir)
     const ScopedEnvVar guardMode(L"PC_COMPAT_UPSCALER_MODE");
     const ScopedEnvVar guardQuality(L"PC_COMPAT_UPSCALER_QUALITY");
     const ScopedEnvVar guardConfig(L"PC_COMPAT_UPSCALER_CONFIG");
-    const ScopedEnvVar guardLegacyMode(L"PC_COMPAT_FSR_MODE");
-    const ScopedEnvVar guardLegacyQuality(L"PC_COMPAT_FSR_QUALITY");
-    const ScopedEnvVar guardLegacyFfxMode(L"PC_COMPAT_FFX_MODE");
     const ScopedEnvVar guardForceFallback(L"PC_COMPAT_FSR_XBOX_FORCE_FALLBACK");
     const ScopedEnvVar guardBenchmarkOff(L"PC_COMPAT_BENCHMARK_UPSCALER_OFF");
     const ScopedEnvVar guardTelemetry(L"PC_COMPAT_TELEMETRY_FILE");
@@ -871,9 +868,6 @@ void RunUpscalerEnvConfigTests(const std::filesystem::path& buildDir)
         const wchar_t* upscalerMode;
         const wchar_t* upscalerQuality;
         const wchar_t* forceFallback;
-        const wchar_t* legacyFsrMode;
-        const wchar_t* legacyFsrQuality;
-        const wchar_t* legacyFfxMode;
         pc_compat::ffx_xbox::FsrControlMode expectedMode;
         pc_compat::ffx_xbox::FsrQualityPreset expectedQuality;
         uint32_t expectedForceFallback;
@@ -884,7 +878,6 @@ void RunUpscalerEnvConfigTests(const std::filesystem::path& buildDir)
         {
             "canonical_fsr_ultra_perf",
             L"FSR", L"UltraPerformance", nullptr,
-            nullptr, nullptr, nullptr,
             pc_compat::ffx_xbox::FsrControlMode::Fsr,
             pc_compat::ffx_xbox::FsrQualityPreset::UltraPerformance,
             0u, L"FSR",
@@ -892,7 +885,6 @@ void RunUpscalerEnvConfigTests(const std::filesystem::path& buildDir)
         {
             "case_insensitive_off_native_trimmed",
             L" off ", L" native ", nullptr,
-            nullptr, nullptr, nullptr,
             pc_compat::ffx_xbox::FsrControlMode::Off,
             pc_compat::ffx_xbox::FsrQualityPreset::NativeAA,
             0u, L" off ",
@@ -900,7 +892,6 @@ void RunUpscalerEnvConfigTests(const std::filesystem::path& buildDir)
         {
             "auto_resolves_to_fsr_and_balanced",
             L"auto", L"Balanced", nullptr,
-            nullptr, nullptr, nullptr,
             pc_compat::ffx_xbox::FsrControlMode::Auto,
             pc_compat::ffx_xbox::FsrQualityPreset::Balanced,
             0u, L"FSR",
@@ -908,15 +899,13 @@ void RunUpscalerEnvConfigTests(const std::filesystem::path& buildDir)
         {
             "bypass_preserved_with_perf_and_force_fallback",
             L"Bypass", L"Performance", L"1",
-            nullptr, nullptr, nullptr,
             pc_compat::ffx_xbox::FsrControlMode::Bypass,
             pc_compat::ffx_xbox::FsrQualityPreset::Performance,
             1u, L"Bypass",
         },
         {
-            "legacy_fsr_and_ffx_mode_vars_ignored",
+            "default_unset_resolves_to_auto_quality_fsr",
             nullptr, nullptr, nullptr,
-            L"off", L"Performance", L"fallback",
             pc_compat::ffx_xbox::FsrControlMode::Auto,
             pc_compat::ffx_xbox::FsrQualityPreset::Quality,
             0u, L"FSR",
@@ -931,9 +920,6 @@ void RunUpscalerEnvConfigTests(const std::filesystem::path& buildDir)
         CHECK(::SetEnvironmentVariableW(L"PC_COMPAT_UPSCALER_MODE", tc.upscalerMode) != FALSE);
         CHECK(::SetEnvironmentVariableW(L"PC_COMPAT_UPSCALER_QUALITY", tc.upscalerQuality) != FALSE);
         CHECK(::SetEnvironmentVariableW(L"PC_COMPAT_FSR_XBOX_FORCE_FALLBACK", tc.forceFallback) != FALSE);
-        CHECK(::SetEnvironmentVariableW(L"PC_COMPAT_FSR_MODE", tc.legacyFsrMode) != FALSE);
-        CHECK(::SetEnvironmentVariableW(L"PC_COMPAT_FSR_QUALITY", tc.legacyFsrQuality) != FALSE);
-        CHECK(::SetEnvironmentVariableW(L"PC_COMPAT_FFX_MODE", tc.legacyFfxMode) != FALSE);
 
         HMODULE mod = ::LoadLibraryExW(loaderPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
         CHECK(mod != nullptr);

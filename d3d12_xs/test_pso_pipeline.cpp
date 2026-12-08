@@ -12,6 +12,7 @@
 
 #include "scarlett_pipeline_binding.h"
 #include "scarlett_translated_shader_cache.h"
+#include "test_common_runner.h"
 #include "translated/graphics_warm_record.h"
 #include "translated/translated_pipeline_library.h"
 #include "translated/translated_pso_internal.h"
@@ -27,9 +28,12 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -498,7 +502,27 @@ bool CheckDecoupledSchedulerAndWarmLibrary(ID3D12Device* device, const std::vect
 
     // Phase B: Reopen warm .psolib with 2 read-only shards -> verify warm cache serving
     // lifts slow throttle automatically, disk load hits, and 128-shard dedup hits on 2nd load.
-    SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PSOLIB_SHARDS", L"2");
+    const pc_compat::translated_detail::ScopedTranslatedDynamicEnvConfig dynamicShardsEnv(true);
+    struct ScopedShardsEnvRestore {
+        bool hadPrior = false;
+        std::wstring prior;
+        explicit ScopedShardsEnvRestore(const wchar_t* val)
+        {
+            wchar_t buf[32]{};
+            const DWORD len = GetEnvironmentVariableW(
+                L"PC_COMPAT_D3D12_PSOLIB_SHARDS", buf, static_cast<DWORD>(std::size(buf)));
+            if (len > 0u && len < std::size(buf)) {
+                hadPrior = true;
+                prior.assign(buf, len);
+            }
+            SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PSOLIB_SHARDS", val);
+        }
+        ~ScopedShardsEnvRestore()
+        {
+            SetEnvironmentVariableW(
+                L"PC_COMPAT_D3D12_PSOLIB_SHARDS", hadPrior ? prior.c_str() : nullptr);
+        }
+    } shardsEnv(L"2");
     {
         auto warmLib = std::make_shared<TranslatedPipelineLibrary>(device, tempDir.path, 0u, 0u, true);
         if (FAILED(warmLib->Status()) || !warmLib->IsWarmLibrary() ||
@@ -590,7 +614,6 @@ bool CheckDecoupledSchedulerAndWarmLibrary(ID3D12Device* device, const std::vect
             return false;
         }
     }
-    SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PSOLIB_SHARDS", nullptr);
     return true;
 }
 
@@ -1614,6 +1637,7 @@ bool CheckGraphicsFourPhasePipeline(ID3D12Device* device)
         false, 0ull, false, root.Get(), true);
 
     // Ensure deterministic frame wait budget for bounded lazy-wait checks.
+    const pc_compat::translated_detail::ScopedTranslatedDynamicEnvConfig dynamicBudgetEnv(true);
     struct ScopedEnvRestore {
         const wchar_t* name = nullptr;
         bool hadValue = false;
@@ -2983,6 +3007,7 @@ bool CheckComputeUrgentDemandTimeoutAndBudgetBypass(
     // 1. Exhausted/zero per-frame compute PSO budget must NOT starve urgent demand
     //    (syncOnMiss=true waits directly on readyCv up to the wall-clock deadline).
     {
+        const pc_compat::translated_detail::ScopedTranslatedDynamicEnvConfig dynamicComputeEnv(true);
         ScopedEnvVar zeroComputeBudget(L"PC_COMPAT_D3D12_COMPUTE_PSO_BUDGET_MS", L"0");
         NotifyPresentFrameEnd();
 
@@ -3970,7 +3995,17 @@ bool CheckColdGraphicsPsoLruEvictionAndReload(ID3D12Device* device)
     // LRU ordering, minResidentSlots, and real COM destruction via TrimIdleState.
     // Mark slots 0 and 1 cold (frame=5/6, t=1000/2000), slots 2 and 3 hot
     // (frame=95/96, t=95000/96000).
-    SetPsoLruFrame3dForTest(0ull);
+    std::atomic<uint64_t> injectedFrame3d{0ull};
+    const auto readInjectedFrame3d = [](void* ctx) noexcept -> uint64_t {
+        return static_cast<const std::atomic<uint64_t>*>(ctx)->load(std::memory_order_acquire);
+    };
+    const pc_compat::scarlett_pipeline::PsoLruFrame3dProvider provider{
+        readInjectedFrame3d, &injectedFrame3d};
+    const pc_compat::scarlett_pipeline::ScopedPsoLruFrame3dProvider scopedFrame3d(provider);
+    if (CurrentPsoLruFrame3d() != 0ull) {
+        std::fprintf(stderr, "FAIL: cold LRU injected scene-frame provider did not report 0\n");
+        return false;
+    }
     slots[0].slot->Touch(1000ull, 5ull);
     slots[1].slot->Touch(2000ull, 6ull);
     slots[2].slot->Touch(95000ull, 95ull);
@@ -4070,7 +4105,11 @@ bool CheckColdGraphicsPsoLruEvictionAndReload(ID3D12Device* device)
 
     // Part 3: Transparent inline .psolib reload on re-demand (zero cold recompiles)
     // and 2x reload backoff preventing re-eviction at 1x threshold.
-    SetPsoLruFrame3dForTest(101ull);
+    injectedFrame3d.store(101ull, std::memory_order_release);
+    if (CurrentPsoLruFrame3d() != 101ull) {
+        std::fprintf(stderr, "FAIL: cold LRU injected scene-frame provider did not advance to 101\n");
+        return false;
+    }
     if (slots[0].slot->ResolveDemandedOverlay(500u, 5u) != S_OK ||
         slots[1].slot->ResolveDemandedOverlay(500u, 5u) != S_OK) {
         std::fprintf(stderr, "FAIL: cold LRU Part 3 re-demand reload failed\n");
@@ -4166,7 +4205,20 @@ bool CheckColdGraphicsPsoLruEvictionAndReload(ID3D12Device* device)
     stopTrimmer.store(true, std::memory_order_release);
     trimmer.join();
     lib->UnregisterIdleTrimHook(registry.get());
-    SetPsoLruFrame3dForTest(0ull);
+
+    // Verify translated_shader_cache::SetPsoLruFrame3dProvider forwarding restores cleanly.
+    {
+        std::atomic<uint64_t> altFrame{777ull};
+        const pc_compat::scarlett_pipeline::PsoLruFrame3dProvider altProvider{
+            readInjectedFrame3d, &altFrame};
+        const auto prev = pc_compat::translated_shader_cache::SetPsoLruFrame3dProvider(altProvider);
+        const bool sawAlt = (CurrentPsoLruFrame3d() == 777ull);
+        (void)pc_compat::translated_shader_cache::SetPsoLruFrame3dProvider(prev);
+        if (!sawAlt || CurrentPsoLruFrame3d() != 101ull) {
+            std::fprintf(stderr, "FAIL: SetPsoLruFrame3dProvider forwarding/restore mismatch\n");
+            return false;
+        }
+    }
 
     if (readerFailed.load(std::memory_order_acquire)) {
         std::fprintf(stderr, "FAIL: cold LRU Part 4 concurrent reader/evictor stress failed\n");
@@ -4175,43 +4227,246 @@ bool CheckColdGraphicsPsoLruEvictionAndReload(ID3D12Device* device)
     return true;
 }
 
+bool CheckPsoLruProviderLifetimeAndDynamicConfig()
+{
+    // 1. T03 contract: translated env cache bypass defaults OFF uniformly (zero exe-name branching).
+    if (pc_compat::translated_detail::ShouldBypassTranslatedEnvCache()) {
+        std::fprintf(stderr, "FAIL: T03 ShouldBypassTranslatedEnvCache defaulted to true without opt-in\n");
+        return false;
+    }
+    {
+        const pc_compat::translated_detail::ScopedTranslatedDynamicEnvConfig dyn(true);
+        if (!pc_compat::translated_detail::ShouldBypassTranslatedEnvCache()) {
+            std::fprintf(stderr, "FAIL: T03 ScopedTranslatedDynamicEnvConfig(true) did not enable bypass\n");
+            return false;
+        }
+    }
+    if (pc_compat::translated_detail::ShouldBypassTranslatedEnvCache()) {
+        std::fprintf(stderr, "FAIL: T03 ScopedTranslatedDynamicEnvConfig destructor did not restore cache mode\n");
+        return false;
+    }
+
+    const auto readAtomic = [](void* ctx) noexcept -> uint64_t {
+        return static_cast<const std::atomic<uint64_t>*>(ctx)->load(std::memory_order_acquire);
+    };
+
+    // 2. N10 out-of-order overlapping ScopedPsoLruFrame3dProvider scopes must never restore a
+    //    destroyed provider or corrupt the active top-of-stack provider.
+    const uint64_t baselineFrame = CurrentPsoLruFrame3d();
+    {
+        std::atomic<uint64_t> frameA{111ull};
+        std::atomic<uint64_t> frameB{222ull};
+        std::optional<pc_compat::scarlett_pipeline::ScopedPsoLruFrame3dProvider> scopeA;
+        std::optional<pc_compat::scarlett_pipeline::ScopedPsoLruFrame3dProvider> scopeB;
+        scopeA.emplace(pc_compat::scarlett_pipeline::PsoLruFrame3dProvider{readAtomic, &frameA});
+        if (CurrentPsoLruFrame3d() != 111ull) {
+            std::fprintf(stderr, "FAIL: N10 scopeA did not report 111\n");
+            return false;
+        }
+        scopeB.emplace(pc_compat::scarlett_pipeline::PsoLruFrame3dProvider{readAtomic, &frameB});
+        if (CurrentPsoLruFrame3d() != 222ull) {
+            std::fprintf(stderr, "FAIL: N10 scopeB did not report 222\n");
+            return false;
+        }
+        // Destroy outer scopeA BEFORE inner scopeB, then poison frameA.
+        scopeA.reset();
+        frameA.store(0xDEADDEADDEADDEADull, std::memory_order_release);
+        if (CurrentPsoLruFrame3d() != 222ull) {
+            std::fprintf(stderr, "FAIL: N10 out-of-order scopeA destroy corrupted active scopeB\n");
+            return false;
+        }
+        scopeB.reset();
+        frameB.store(0xDEADDEADDEADDEADull, std::memory_order_release);
+        if (CurrentPsoLruFrame3d() != baselineFrame) {
+            std::fprintf(stderr, "FAIL: N10 scopeB destroy did not restore baseline frame\n");
+            return false;
+        }
+    }
+
+    // 3. N10 concurrent reader + rapid scoped install/destroy drain verification:
+    //    ~ScopedPsoLruFrame3dProvider() must drain all active CurrentPsoLruFrame3d() readers
+    //    under its exclusive SRWLOCK before returning, so poisoning the context immediately
+    //    after destruction must never be observed by any concurrent reader.
+    constexpr uint64_t kPoison = 0xDEADDEADDEADDEADull;
+    constexpr int kReaderThreads = 4;
+    std::atomic<int> readyReaders{0};
+    std::atomic<bool> stopReaders{false};
+    std::atomic<bool> sawPoison{false};
+    std::atomic<uint64_t> totalReads{0ull};
+    std::vector<std::thread> readers;
+    readers.reserve(static_cast<size_t>(kReaderThreads));
+    for (int t = 0; t < kReaderThreads; ++t) {
+        readers.emplace_back([&]() {
+            readyReaders.fetch_add(1, std::memory_order_release);
+            uint64_t localReads = 0ull;
+            while (!stopReaders.load(std::memory_order_acquire)) {
+                const uint64_t v = CurrentPsoLruFrame3d();
+                ++localReads;
+                if (v == kPoison) {
+                    sawPoison.store(true, std::memory_order_release);
+                    break;
+                }
+            }
+            totalReads.fetch_add(localReads, std::memory_order_relaxed);
+        });
+    }
+    while (readyReaders.load(std::memory_order_acquire) < kReaderThreads) {
+        std::this_thread::yield();
+    }
+    for (uint64_t iter = 0ull; iter < 256ull; ++iter) {
+        std::atomic<uint64_t> scopedVal{1000ull + iter};
+        {
+            const pc_compat::scarlett_pipeline::ScopedPsoLruFrame3dProvider guard(
+                pc_compat::scarlett_pipeline::PsoLruFrame3dProvider{readAtomic, &scopedVal});
+            std::this_thread::yield();
+        }
+        // Immediately poison after guard destruction; if any reader were still inside the
+        // callback without SRWLOCK drain, it could observe kPoison (or UAF on stack exit).
+        scopedVal.store(kPoison, std::memory_order_release);
+    }
+    stopReaders.store(true, std::memory_order_release);
+    for (auto& th : readers) {
+        th.join();
+    }
+    if (sawPoison.load(std::memory_order_acquire)) {
+        std::fprintf(stderr, "FAIL: N10 concurrent reader observed poisoned provider context (reads=%llu)\n",
+                     static_cast<unsigned long long>(totalReads.load(std::memory_order_relaxed)));
+        return false;
+    }
+    if (totalReads.load(std::memory_order_relaxed) == 0ull) {
+        std::fprintf(stderr, "FAIL: N10 concurrent readers performed zero reads\n");
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
-    if (!CheckBvhDefaultEnabled()) {
-        return 1;
-    }
+    namespace tr = pc_compat::test_runner;
+
     ComPtr<ID3D12Device> device;
-    if (!CreateWarpDevice(device)) {
-        std::fprintf(stderr, "FAIL: could not initialize WARP D3D12 device\n");
-        return 1;
-    }
-    ScopedDeviceTranslationCacheCleanup cleanup(device.Get());
-
+    std::unique_ptr<ScopedDeviceTranslationCacheCleanup> cleanup;
     std::vector<uint8_t> csBytecode;
-    if (!CompileMinimalCs50(csBytecode)) {
-        std::fprintf(stderr, "FAIL: could not compile minimal cs_5_0 shader\n");
-        return 1;
-    }
 
-    bool ok = true;
-    ok = CheckStaticSamplerAndKeyDeterminism(device.Get()) && ok;
-    ok = CheckRootSigInternAndPlanReuse(device.Get()) && ok;
-    ok = CheckDecoupledSchedulerAndWarmLibrary(device.Get(), csBytecode) && ok;
-    ok = CheckFourPhaseContract(device.Get(), csBytecode) && ok;
-    ok = CheckGraphicsFixedStatePadding() && ok;
-    ok = CheckGraphicsFourPhasePipeline(device.Get()) && ok;
-    ok = CheckFingerprintAndKeyParity() && ok;
-    ok = CheckPublishRetryAndPersistenceEdgeCases(device.Get(), csBytecode) && ok;
-    ok = CheckUrgentDemandCoalescingAndTelemetryParity(device.Get(), csBytecode) && ok;
-    ok = CheckComputeUrgentDemandTimeoutAndBudgetBypass(device.Get(), csBytecode) && ok;
-    ok = CheckDormantReopenFailureInjectionAndFallback(device.Get(), csBytecode) && ok;
-    ok = CheckColdGraphicsPsoLruEvictionAndReload(device.Get()) && ok;
-    if (!ok) {
-        return 1;
-    }
-    std::printf("d3d12_xs_pso_pipeline_test PASS\n");
-    return 0;
+    auto ensureCs = [&]() -> bool {
+        if (!csBytecode.empty()) {
+            return true;
+        }
+        return CompileMinimalCs50(csBytecode);
+    };
+    auto wrap = [](bool ok, const char* failReason) -> tr::CaseResult {
+        return ok ? tr::CaseResult::Pass() : tr::CaseResult::Fail(failReason);
+    };
+
+    const std::vector<tr::CaseSpec> cases = {
+        {"bvh_default_enabled", "cpu", nullptr, tr::kDepCpu, true, true, false,
+         "BVH raytracing defaults to enabled when env is unset",
+         [&](const tr::CaseContext&) {
+             return wrap(CheckBvhDefaultEnabled(), "BVH default enabled check failed");
+         }},
+        {"lru_frame3d_provider_lifetime_and_t03_config", "cpu", nullptr, tr::kDepCpu, true, true, false,
+         "N10 concurrent reader-drained frame3d provider and T03 uniform env cache contract",
+         [&](const tr::CaseContext&) {
+             return wrap(CheckPsoLruProviderLifetimeAndDynamicConfig(),
+                         "N10/T03 provider lifetime or dynamic config check failed");
+         }},
+        {"static_sampler_and_key_determinism", "gpu", nullptr, tr::kDepGpu, true, true, false,
+         "Static sampler canonicalization, priming digest, and key determinism",
+         [&](const tr::CaseContext&) {
+             return wrap(CheckStaticSamplerAndKeyDeterminism(device.Get()),
+                         "static sampler and key determinism failed");
+         }},
+        {"root_sig_intern_and_plan_reuse", "gpu", nullptr, tr::kDepGpu, true, true, false,
+         "Root signature interning and compute plan reuse",
+         [&](const tr::CaseContext&) {
+             return wrap(CheckRootSigInternAndPlanReuse(device.Get()),
+                         "root sig intern and plan reuse failed");
+         }},
+        {"decoupled_scheduler_and_warm_library", "gpu", nullptr, tr::kDepGpu, true, true, false,
+         "Decoupled PSO scheduler, warm .psolib sharding, dedup, and dormancy",
+         [&](const tr::CaseContext&) {
+             if (!ensureCs()) return tr::CaseResult::Blocked("could not compile minimal cs_5_0 shader");
+             return wrap(CheckDecoupledSchedulerAndWarmLibrary(device.Get(), csBytecode),
+                         "decoupled scheduler and warm library failed");
+         }},
+        {"four_phase_contract", "gpu", nullptr, tr::kDepGpu, true, true, false,
+         "Four-phase compute PSO build contract",
+         [&](const tr::CaseContext&) {
+             if (!ensureCs()) return tr::CaseResult::Blocked("could not compile minimal cs_5_0 shader");
+             return wrap(CheckFourPhaseContract(device.Get(), csBytecode),
+                         "four-phase contract failed");
+         }},
+        {"graphics_fixed_state_padding", "cpu", nullptr, tr::kDepCpu, true, true, false,
+         "Graphics fixed-state deterministic padding and serialization",
+         [&](const tr::CaseContext&) {
+             return wrap(CheckGraphicsFixedStatePadding(), "graphics fixed-state padding failed");
+         }},
+        {"graphics_four_phase_pipeline", "gpu", nullptr, tr::kDepGpu, true, true, false,
+         "Graphics four-phase lazy materializer and frame wait budgets",
+         [&](const tr::CaseContext&) {
+             return wrap(CheckGraphicsFourPhasePipeline(device.Get()),
+                         "graphics four-phase pipeline failed");
+         }},
+        {"fingerprint_and_key_parity", "cpu", nullptr, tr::kDepCpu, true, true, false,
+         "PSO descriptor fingerprint and key parity",
+         [&](const tr::CaseContext&) {
+             return wrap(CheckFingerprintAndKeyParity(), "fingerprint and key parity failed");
+         }},
+        {"publish_retry_and_persistence_edge_cases", "gpu", nullptr, tr::kDepGpu, true, true, false,
+         "Library publish retry and persistence edge cases",
+         [&](const tr::CaseContext&) {
+             if (!ensureCs()) return tr::CaseResult::Blocked("could not compile minimal cs_5_0 shader");
+             return wrap(CheckPublishRetryAndPersistenceEdgeCases(device.Get(), csBytecode),
+                         "publish retry and persistence edge cases failed");
+         }},
+        {"urgent_demand_coalescing_and_telemetry_parity", "gpu", nullptr, tr::kDepGpu, true, true, false,
+         "Urgent PSO demand coalescing and telemetry parity",
+         [&](const tr::CaseContext&) {
+             if (!ensureCs()) return tr::CaseResult::Blocked("could not compile minimal cs_5_0 shader");
+             return wrap(CheckUrgentDemandCoalescingAndTelemetryParity(device.Get(), csBytecode),
+                         "urgent demand coalescing and telemetry parity failed");
+         }},
+        {"compute_urgent_demand_timeout_and_budget_bypass", "gpu", nullptr, tr::kDepGpu, true, true, false,
+         "Urgent compute PSO demand timeout and zero-budget bypass",
+         [&](const tr::CaseContext&) {
+             if (!ensureCs()) return tr::CaseResult::Blocked("could not compile minimal cs_5_0 shader");
+             return wrap(CheckComputeUrgentDemandTimeoutAndBudgetBypass(device.Get(), csBytecode),
+                         "compute urgent demand timeout and budget bypass failed");
+         }},
+        {"dormant_reopen_failure_injection_and_fallback", "gpu", nullptr, tr::kDepGpu, true, true, false,
+         "Dormant pipeline library reopen failure injection and cold fallback",
+         [&](const tr::CaseContext&) {
+             if (!ensureCs()) return tr::CaseResult::Blocked("could not compile minimal cs_5_0 shader");
+             return wrap(CheckDormantReopenFailureInjectionAndFallback(device.Get(), csBytecode),
+                         "dormant reopen failure injection and fallback failed");
+         }},
+        {"cold_graphics_pso_lru_eviction_and_reload", "gpu", nullptr, tr::kDepGpu, true, true, false,
+         "Cold graphics PSO LRU eviction, recording pin, .psolib reload, and concurrent stress",
+         [&](const tr::CaseContext&) {
+             return wrap(CheckColdGraphicsPsoLruEvictionAndReload(device.Get()),
+                         "cold graphics PSO LRU eviction and reload failed");
+         }},
+    };
+
+    tr::RunnerConfig cfg{};
+    cfg.suiteName = "d3d12_xs_pso_pipeline_test";
+    cfg.beforeRun = [&](const tr::RunOptions&, uint32_t selectedDepsMask,
+                        const std::vector<size_t>&) -> tr::CaseResult {
+        if ((selectedDepsMask & tr::kDepGpu) != 0u) {
+            if (!CreateWarpDevice(device)) {
+                return tr::CaseResult::Blocked("could not initialize WARP D3D12 device");
+            }
+            cleanup = std::make_unique<ScopedDeviceTranslationCacheCleanup>(device.Get());
+        }
+        return tr::CaseResult::Pass();
+    };
+    cfg.afterRun = [&](const tr::RunOptions&) -> tr::CaseResult {
+        cleanup.reset();
+        device.Reset();
+        return tr::CaseResult::Pass();
+    };
+    return tr::RunSuite(cfg, cases, argc, argv);
 }
 

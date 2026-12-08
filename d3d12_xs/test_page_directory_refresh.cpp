@@ -1,4 +1,5 @@
 #include "memory/scarlett_translated_page_directory.h"
+#include "memory/page_directory_test_access.h"
 #include "memory/scarlett_backing_budget.h"
 #include "memory/scarlett_buffer_alias_layout.h"
 #include "memory/scarlett_writable_buffer_family.h"
@@ -14,12 +15,16 @@
 #include "scarlett_resource_bridge.h"
 #include "memory/scarlett_mapped_identity.h"
 #include "../xmem/xmem_region_metadata.h"
+#include "test_common_runner.h"
 
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <thread>
+#include <vector>
 
 using Microsoft::WRL::ComPtr;
 using namespace pc_compat;
@@ -27,7 +32,61 @@ using translated_shader_cache::PageDirectoryEntry;
 
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); return 1; } } while (false)
 
-static bool IsRequireInPlaceHwEnabled() noexcept {
+constexpr int kCasePass = 0;
+constexpr int kCaseFail = 1;
+constexpr int kCaseSkip = 2;
+
+struct PageDirRunContext {
+    ID3D12Device* device = nullptr;
+    std::wstring xmemPath;
+    bool requireXmem = false;
+    bool requireInPlaceHw = false;
+    bool explicitTarget = false;
+};
+
+struct Allocation {
+    uint8_t* ptr = nullptr;
+    ~Allocation() { if (ptr) VirtualFree(ptr, 0, MEM_RELEASE); }
+};
+
+static HMODULE TryLoadXMemDll(const std::wstring& explicitPath) {
+    if (!explicitPath.empty()) {
+        return ::LoadLibraryW(explicitPath.c_str());
+    }
+    if (HMODULE existing = ::GetModuleHandleW(L"xmem.dll")) {
+        return existing;
+    }
+    std::vector<std::wstring> candidates;
+    wchar_t exeBuf[MAX_PATH]{};
+    const DWORD exeLen = ::GetModuleFileNameW(nullptr, exeBuf, MAX_PATH);
+    if (exeLen > 0u && exeLen < MAX_PATH) {
+        std::wstring exeDir(exeBuf, exeLen);
+        const size_t slash = exeDir.find_last_of(L"\\/");
+        if (slash != std::wstring::npos) {
+            exeDir.resize(slash + 1u);
+            candidates.push_back(exeDir + L"xmem.dll");
+            candidates.push_back(exeDir + L"..\\bin\\xmem.dll");
+            candidates.push_back(exeDir + L"..\\..\\bin\\xmem.dll");
+            candidates.push_back(exeDir + L"..\\..\\xmem\\build\\xmem.dll");
+            candidates.push_back(exeDir + L"..\\..\\..\\xmem\\build\\xmem.dll");
+        }
+    }
+    candidates.push_back(L"..\\..\\xmem\\build\\xmem.dll");
+    candidates.push_back(L"xmem.dll");
+    candidates.push_back(L"..\\bin\\xmem.dll");
+    candidates.push_back(L"..\\..\\bin\\xmem.dll");
+    candidates.push_back(L"boxpcxs\\bin\\xmem.dll");
+    candidates.push_back(L"boxpcxs\\xmem\\build\\xmem.dll");
+    for (const auto& candidate : candidates) {
+        if (HMODULE mod = ::LoadLibraryW(candidate.c_str())) {
+            return mod;
+        }
+    }
+    return nullptr;
+}
+
+static bool IsRequireInPlaceHwEnabled(const PageDirRunContext& ctx) noexcept {
+    if (ctx.requireInPlaceHw) return true;
     wchar_t value[8]{};
     const DWORD len = GetEnvironmentVariableW(L"PC_COMPAT_REQUIRE_INPLACE_HW", value, 8u);
     return len == 1u && value[0] == L'1';
@@ -35,12 +94,18 @@ static bool IsRequireInPlaceHwEnabled() noexcept {
 
 // Exercise the actual host import, not just CPU aliasing. A driver that
 // refuses existing-address heaps is a supported fallback, not a test failure.
-static int CheckStaticGraphicsNativeHeap(ID3D12Device* device) {
-    const bool requireHw = IsRequireInPlaceHwEnabled();
-    const HMODULE xmem = LoadLibraryW(L"..\\..\\xmem\\build\\xmem.dll");
+static int CheckStaticGraphicsNativeHeap(const PageDirRunContext& ctx, std::string* outDetail) {
+    ID3D12Device* const device = ctx.device;
+    const bool requireHw = IsRequireInPlaceHwEnabled(ctx);
+    const HMODULE xmem = TryLoadXMemDll(ctx.xmemPath);
     if (!xmem) {
+        if (!ctx.xmemPath.empty() || ctx.requireXmem || ctx.explicitTarget) {
+            if (outDetail) *outDetail = "xmem.dll unavailable (pass --xmem <path>)";
+            return kCaseFail;
+        }
         std::puts("SKIP: native static graphics heap (xmem unavailable)");
-        return 0;
+        if (outDetail) *outDetail = "xmem.dll not found (pass --xmem <path> or --require-xmem)";
+        return kCaseSkip;
     }
     using VaFn = PVOID(WINAPI*)(PVOID, SIZE_T, DWORD, ULONGLONG, DWORD);
     using AllocFn = BOOL(WINAPI*)(ULONGLONG, PULONG_PTR, PULONG_PTR);
@@ -144,8 +209,9 @@ static int CheckStaticGraphicsNativeHeap(ID3D12Device* device) {
 // FileMapping), deterministic failure-reason & telemetry classification, and
 // WC/readback/L0-UAV diagnostics while preserving host-unsupported paths as
 // SKIP classifications rather than reporting them as PASS.
-static int CheckInPlaceHeapCapabilityMatrix(ID3D12Device* device) {
-    const bool requireHw = IsRequireInPlaceHwEnabled();
+static int CheckInPlaceHeapCapabilityMatrix(const PageDirRunContext& ctx) {
+    ID3D12Device* const device = ctx.device;
+    const bool requireHw = IsRequireInPlaceHwEnabled(ctx);
     struct ModeOverrideGuard {
         ~ModeOverrideGuard() { ClearScarlettInPlaceHeapModeOverride(); }
     } modeGuard;
@@ -1005,12 +1071,17 @@ static int CheckArenaPressure(
 
 // Physical-alias workload: two 4 MiB title ranges, 8 MiB total physical
 // allocation, 128 arena pages, full GPU data readback after A-B-A remap.
-static int CheckPhysicalAliasArenaStress(ID3D12Device* device, bool requireXmem) {
-    const HMODULE xmem = LoadLibraryW(L"..\\..\\xmem\\build\\xmem.dll");
+static int CheckPhysicalAliasArenaStress(const PageDirRunContext& ctx, std::string* outDetail) {
+    ID3D12Device* const device = ctx.device;
+    const HMODULE xmem = TryLoadXMemDll(ctx.xmemPath);
     if (!xmem) {
-        CHECK(!requireXmem);
+        if (!ctx.xmemPath.empty() || ctx.requireXmem || ctx.explicitTarget) {
+            if (outDetail) *outDetail = "xmem.dll unavailable (pass --xmem <path>)";
+            return kCaseFail;
+        }
         std::puts("SKIP: physical alias stress (xmem unavailable)");
-        return 0;
+        if (outDetail) *outDetail = "xmem.dll not found (pass --xmem <path> or --require-xmem)";
+        return kCaseSkip;
     }
     using VaFn = PVOID(WINAPI*)(PVOID, SIZE_T, DWORD, ULONGLONG, DWORD);
     using AllocFn = BOOL(WINAPI*)(ULONGLONG, PULONG_PTR, PULONG_PTR);
@@ -1108,7 +1179,7 @@ static int CheckPhysicalAliasArenaStress(ID3D12Device* device, bool requireXmem)
             for (ULONG_PTR i = 0; i < pages; ++i) {
                 const UINT64 index = (side ? vaB : vaA) / page + i;
                 PageDirectoryEntry entry{};
-                auto native = dir.ArenaResourceForTesting(index);
+                auto native = PageDirectoryTestAccess::ArenaResource(dir, index);
                 if (!native || !dir.LookupPageEntry(index, entry)) return false;
                 if (std::none_of(sources.begin(), sources.end(), [&](const auto& s) { return s.Get() == native.Get(); })) {
                     D3D12_RESOURCE_BARRIER barrier{};
@@ -1166,7 +1237,7 @@ static int CheckPhysicalAliasArenaStress(ID3D12Device* device, bool requireXmem)
     // publishing a delta; a neighboring CPU write must remain intact.
     {
         const uint64_t pageA = vaA / page;
-        auto arena = dir.ArenaResourceForTesting(pageA);
+        auto arena = PageDirectoryTestAccess::ArenaResource(dir, pageA);
         PageDirectoryEntry entry{};
         CHECK(arena && dir.LookupPageEntry(pageA, entry));
         ScarlettTranslatedPageDirectory::ArenaReadbackBatch batch;
@@ -1318,13 +1389,21 @@ static int CheckWritableBufferAliasLayout() {
     return 0;
 }
 
-static int CheckWritableBufferAliasFamily(ID3D12Device& device, bool required, bool checkColdPublication = false) {
-    const HMODULE xmem = LoadLibraryW(L"..\\..\\xmem\\build\\xmem.dll");
+static int CheckWritableBufferAliasFamily(
+    const PageDirRunContext& ctx,
+    bool checkColdPublication,
+    std::string* outDetail)
+{
+    ID3D12Device& device = *ctx.device;
+    const HMODULE xmem = TryLoadXMemDll(ctx.xmemPath);
     if (!xmem || !GetProcAddress(xmem, "XMemCompatAcquireDirectPhysicalLayoutLease")) {
-        if (xmem) FreeLibrary(xmem);
-        CHECK(!required);
+        if (!ctx.xmemPath.empty() || ctx.requireXmem || ctx.explicitTarget) {
+            if (outDetail) *outDetail = "XMem physical layout lease export unavailable";
+            return kCaseFail;
+        }
         std::puts("SKIP: XMem physical layout lease unavailable");
-        return 0;
+        if (outDetail) *outDetail = "XMem physical layout lease unavailable (pass --xmem <path> or --require-xmem)";
+        return kCaseSkip;
     }
     using Reserve = PVOID(WINAPI*)(PVOID, SIZE_T, DWORD, ULONGLONG, DWORD);
     using Allocate = BOOL(WINAPI*)(ULONGLONG, PULONG_PTR, PULONG_PTR);
@@ -1564,39 +1643,19 @@ static int CheckWritableBufferAliasFamily(ID3D12Device& device, bool required, b
         CHECK(map(bases[i], pageCounts[i], nullptr) == bases[i] && VirtualFree(bases[i], 0u, MEM_RELEASE));
     }
     CHECK(free(count, pfns.data()));
-    FreeLibrary(xmem);
+    // Keep xmem.dll loaded: mapped_identity caches exported function pointers.
     std::puts(checkColdPublication ? "PASS: cold writable family publishes one seeded native and rejects stale atomic attach"
         : "PASS: writable physical family discovers transitive deferred and native windows and exact seed spans");
     return 0;
 }
 
-int main(int argc, char** argv) {
-    if (argc == 2 && std::strcmp(argv[1], "--writable-buffer-alias-layout") == 0)
-        return CheckWritableBufferAliasLayout();
+static int CheckPageDirectoryCorePipeline(const PageDirRunContext& ctx) {
+    ID3D12Device* const devicePtr = ctx.device;
+    ComPtr<ID3D12Device> device(devicePtr);
     constexpr size_t pageBytes = ScarlettTranslatedPageDirectory::kPageBytes;
-    const HMODULE d3d = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    const auto create = d3d ? std::bit_cast<decltype(&D3D12CreateDevice)>(
-        GetProcAddress(d3d, "D3D12CreateDevice")) : nullptr;
-    ComPtr<ID3D12Device> device;
-    CHECK(create && SUCCEEDED(create(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.GetAddressOf()))));
-    if (argc == 2 && std::strcmp(argv[1], "--writable-buffer-alias-family") == 0)
-        return CheckWritableBufferAliasFamily(*device.Get(), true);
-    if (argc == 2 && std::strcmp(argv[1], "--cold-writable-buffer-family") == 0)
-        return CheckWritableBufferAliasFamily(*device.Get(), true, true);
-    if (argc == 2 && std::strcmp(argv[1], "--physical-alias-stress") == 0)
-        return CheckPhysicalAliasArenaStress(device.Get(), true);
-    CHECK(CheckWritableBufferAliasLayout() == 0);
-    CHECK(CheckWritableBufferAliasFamily(*device.Get(), false) == 0);
-    CHECK(CheckWritableBufferAliasFamily(*device.Get(), false, true) == 0);
-    CHECK(CheckPhysicalAliasArenaStress(device.Get(), false) == 0);
-    CHECK(CheckStaticGraphicsNativeHeap(device.Get()) == 0);
-    CHECK(CheckInPlaceHeapCapabilityMatrix(device.Get()) == 0);
 
     // Reserve a real title-range WriteWatch allocation with an unmapped hole.
-    struct Allocation {
-        uint8_t* ptr = nullptr;
-        ~Allocation() { if (ptr) VirtualFree(ptr, 0, MEM_RELEASE); }
-    } memory;
+    Allocation memory;
     for (uintptr_t va = 0x1800000000ull; va < 0x1a00000000ull && !memory.ptr; va += 0x1000000ull) {
         memory.ptr = static_cast<uint8_t*>(VirtualAlloc(reinterpret_cast<void*>(va), 4 * pageBytes,
             MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE));
@@ -1724,7 +1783,7 @@ int main(int argc, char** argv) {
         D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(readback.GetAddressOf()))));
     D3D12_RESOURCE_BARRIER barrier{};
     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    barrier.Transition.pResource = directory.DirectoryGpuResourceForTesting();
+    barrier.Transition.pResource = directory.DirectoryGpuResource();
     barrier.Transition.StateBefore = state;
     barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
     barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
@@ -1796,7 +1855,7 @@ int main(int argc, char** argv) {
         listB->ResourceBarrier(1, &barrier);
         listB->CopyBufferRegion(readback.Get(), 0, barrier.Transition.pResource,
             (first + 1) * sizeof(PageDirectoryEntry), sizeof(PageDirectoryEntry));
-        auto arena = directory.ArenaResourceForTesting(first + 1);
+        auto arena = PageDirectoryTestAccess::ArenaResource(directory, first + 1);
         CHECK(arena);
         // No intervening journal sample: the streaming write arrives after
         // recording B, but before its upload prologue is prepared.
@@ -2218,7 +2277,7 @@ int main(int argc, char** argv) {
         CHECK(aliasUpload.list && waitAlias(aliasUpload.list.Get()));
         CHECK(SUCCEEDED(allocatorB->Reset()));
         CHECK(SUCCEEDED(listB->Reset(allocatorB.Get(), nullptr)));
-        barrier.Transition.pResource = directory.DirectoryGpuResourceForTesting();
+        barrier.Transition.pResource = directory.DirectoryGpuResource();
         barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
         barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
         listB->ResourceBarrier(1, &barrier);
@@ -2289,7 +2348,7 @@ int main(int argc, char** argv) {
         barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
         barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
         listB->ResourceBarrier(1, &barrier);
-        barrier.Transition.pResource = directory.DirectoryGpuResourceForTesting();
+        barrier.Transition.pResource = directory.DirectoryGpuResource();
         barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
         listB->ResourceBarrier(1, &barrier);
         listB->CopyBufferRegion(readback.Get(), 0, barrier.Transition.pResource,
@@ -2315,9 +2374,8 @@ int main(int argc, char** argv) {
         CHECK(!directory.MapPage(projectedPage + 1, false));
         std::puts("PASS: registry projection preserves the second page GPU address and both neighboring canaries");
 
-        // Optional cross-DLL regression; the xmem build is independent of
-        // this smoke target. Keep the module loaded for cached bridge pointers.
-        if (const HMODULE xmem = LoadLibraryW(L"..\\..\\xmem\\build\\xmem.dll")) {
+        // Optional cross-DLL regression; fails closed when --require/--require-xmem is set.
+        if (const HMODULE xmem = TryLoadXMemDll(ctx.xmemPath)) {
             using AllocFn = BOOL(WINAPI*)(ULONGLONG, PULONG_PTR, PULONG_PTR);
             using FreeFn = BOOL(WINAPI*)(ULONG_PTR, PULONG_PTR);
             using MapFn = PVOID(WINAPI*)(PVOID, ULONG_PTR, PULONG_PTR);
@@ -2343,7 +2401,7 @@ int main(int argc, char** argv) {
             CHECK(submitWait(upload.list.Get(), 13));
             PageDirectoryEntry rawEntry{};
             CHECK(fresh.LookupPageEntry(rawPage, rawEntry));
-            auto rawArena = fresh.ArenaResourceForTesting(rawPage);
+            auto rawArena = PageDirectoryTestAccess::ArenaResource(fresh, rawPage);
             CHECK(rawArena);
             ScarlettTranslatedPageDirectory::ArenaReadbackBatch staleBatch;
             CHECK(fresh.PrepareArenaReadback(qd.Type, {rawPage}, staleBatch) == S_OK);
@@ -2506,6 +2564,7 @@ int main(int argc, char** argv) {
             CHECK(map(raw, 1, nullptr) && VirtualFree(raw, 0, MEM_RELEASE) && free(2, pfns));
             std::puts("PASS: xmem A-B-A republish rejects old GPU snapshots and accepts the new submission");
         } else {
+            CHECK(!ctx.requireXmem && ctx.xmemPath.empty());
             std::puts("SKIP: xmem build not available for physical remap integration test");
         }
 
@@ -2723,7 +2782,7 @@ int main(int argc, char** argv) {
             CHECK(ok.load());
             const auto stats = parallelDirectory.SnapshotStats();
             CHECK(stats.arenaCount == 1 && stats.arenaPageCount == 4);
-            CHECK(parallelDirectory.ArenaResourceForTesting(first)->GetDesc().Width == 16 * pageBytes);
+            CHECK(PageDirectoryTestAccess::ArenaResource(parallelDirectory, first)->GetDesc().Width == 16 * pageBytes);
             std::puts("PASS: concurrent first-touch shares one committed GPU arena");
         }
 
@@ -2768,8 +2827,8 @@ int main(int argc, char** argv) {
         CHECK(tailDirectory.MapPage(first + 2));
         CHECK(tailDirectory.MapPage(first + 3));
         CHECK(tailDirectory.SnapshotStats().arenaCount == 2);
-        CHECK(tailDirectory.ArenaResourceForTesting(first)->GetDesc().Width == 2 * pageBytes);
-        CHECK(tailDirectory.ArenaResourceForTesting(first + 3)->GetDesc().Width == pageBytes);
+        CHECK(PageDirectoryTestAccess::ArenaResource(tailDirectory, first)->GetDesc().Width == 2 * pageBytes);
+        CHECK(PageDirectoryTestAccess::ArenaResource(tailDirectory, first + 3)->GetDesc().Width == pageBytes);
         for (unsigned i = 0; i < 64; ++i) {
             CHECK(tailDirectory.UnmapArenaPage(first));
             CHECK(tailDirectory.MapPage(first));
@@ -2845,7 +2904,7 @@ int main(int argc, char** argv) {
         CHECK(submitWait(upload.list.Get(), 29));
         CHECK(SUCCEEDED(allocatorB->Reset()));
         CHECK(SUCCEEDED(listB->Reset(allocatorB.Get(), nullptr)));
-        auto packedArena = packedDirectory.ArenaResourceForTesting(first + 3);
+        auto packedArena = PageDirectoryTestAccess::ArenaResource(packedDirectory, first + 3);
         CHECK(packedArena);
         barrier.Transition.pResource = packedArena.Get();
         barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
@@ -3140,7 +3199,7 @@ int main(int argc, char** argv) {
             CHECK(submitWait(occUpload.list.Get(), 31));
             CHECK(SUCCEEDED(allocatorB->Reset()));
             CHECK(SUCCEEDED(listB->Reset(allocatorB.Get(), nullptr)));
-            auto occArena = occDir.ArenaResourceForTesting(first);
+            auto occArena = PageDirectoryTestAccess::ArenaResource(occDir, first);
             CHECK(occArena);
             barrier.Transition.pResource = occArena.Get();
             barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
@@ -3172,7 +3231,7 @@ int main(int argc, char** argv) {
             std::puts("PASS: OCC pre-mirror validation rejects stale race bytes and retry exhaustion fails closed");
 
             // Case 3: Real XMem physical PFN A -> B mid-read remap and A-B-A reuse.
-            if (const HMODULE xmemMod = GetModuleHandleW(L"xmem.dll")) {
+            if (const HMODULE xmemMod = TryLoadXMemDll(ctx.xmemPath)) {
                 using VaFn = PVOID(WINAPI*)(PVOID, SIZE_T, DWORD, ULONGLONG, DWORD);
                 using AllocFn = BOOL(WINAPI*)(ULONGLONG, PULONG_PTR, PULONG_PTR);
                 using MapFn = PVOID(WINAPI*)(PVOID, ULONG_PTR, PULONG_PTR);
@@ -3245,7 +3304,7 @@ int main(int argc, char** argv) {
                     CHECK(abaDir.PrepareSubmissionUpload(qd.Type, abaUpload, nullptr, abaRecs) == S_OK);
                     CHECK(abaUpload.list && abaHook.readCalls.load() >= 2u);
                     CHECK(submitWait(abaUpload.list.Get(), 33));
-                    auto abaArena = abaDir.ArenaResourceForTesting(abaPage);
+                    auto abaArena = PageDirectoryTestAccess::ArenaResource(abaDir, abaPage);
                     CHECK(abaArena);
                     auto readAbaWord = [&](UINT64 fenceVal, uint32_t& outWord) {
                         if (FAILED(allocatorB->Reset())) return false;
@@ -3359,7 +3418,7 @@ int main(int argc, char** argv) {
                         const auto afterUnmapStats = unmapDir.SnapshotStats();
                         CHECK(afterUnmapStats.arenaInvalidIdentitySkips >= beforeUnmapStats.arenaInvalidIdentitySkips + 2ull);
                         CHECK(afterUnmapStats.gpuDirectorySynced);
-                        auto activeArena = unmapDir.ArenaResourceForTesting(activePage);
+                        auto activeArena = PageDirectoryTestAccess::ArenaResource(unmapDir, activePage);
                         CHECK(activeArena);
                         CHECK(SUCCEEDED(allocatorB->Reset()));
                         CHECK(SUCCEEDED(listB->Reset(allocatorB.Get(), nullptr)));
@@ -3408,7 +3467,7 @@ int main(int argc, char** argv) {
                         CHECK(unmapUpload.list && submitWait(unmapUpload.list.Get(), unmapFenceValue++));
                         PageDirectoryEntry neverEntry{};
                         CHECK(unmapDir.LookupPageEntry(neverPage, neverEntry));
-                        auto neverArena = unmapDir.ArenaResourceForTesting(neverPage);
+                        auto neverArena = PageDirectoryTestAccess::ArenaResource(unmapDir, neverPage);
                         CHECK(neverArena);
                         CHECK(SUCCEEDED(allocatorB->Reset()));
                         CHECK(SUCCEEDED(listB->Reset(allocatorB.Get(), nullptr)));
@@ -3437,6 +3496,9 @@ int main(int argc, char** argv) {
                         std::puts("PASS: real XMem unmap preserves Active snapshots, hides missing initial pages, and recovers after remap");
                     }
                 }
+            } else {
+                CHECK(!ctx.requireXmem && ctx.xmemPath.empty());
+                std::puts("SKIP: real XMem mid-read remap and unmap tests (xmem.dll unavailable)");
             }
         }
         uint64_t pressureFence = 41ull;
@@ -3552,7 +3614,7 @@ int main(int argc, char** argv) {
 
             // (c) Multi-point GPU fault drain within the same frameIndex.
             if (spanDir.SnapshotStats().faultBufferCpuMapped) {
-                ID3D12Resource* faultRes = spanDir.FaultResourceForTesting();
+                ID3D12Resource* faultRes = spanDir.FaultResource();
                 CHECK(faultRes != nullptr);
                 void* mappedFault = nullptr;
                 CHECK(SUCCEEDED(faultRes->Map(0u, nullptr, &mappedFault)) && mappedFault);
@@ -3689,6 +3751,10 @@ int main(int argc, char** argv) {
     }
     directory.UnregisterHeap(heap.Get());
     std::puts("PASS: native GPU page directory crosses an unmapped hole and refreshes a same-frame journal write");
+    return 0;
+}
+
+static int CheckRegistryVaMutationAndBudget(ID3D12Device* device) {
     {
         // Verify registry VA mutation callbacks fire on Register, RegisterLazy,
         // AttachNative, Unregister, and Clear, and stop cleanly once cleared.
@@ -3801,10 +3867,20 @@ int main(int argc, char** argv) {
         ScarlettResourceAddressRegistry::SetNativeUnregisterHook(priorHook);
         std::puts("PASS: shared native texture survives alias unregister; native budget charged once until last COM release");
     }
+    return 0;
+}
 
-    // Phase 6B SW-BVH correctness:
-    //  (2a) TLAS builder upload-buffer scan pre-maps 256B-aligned 40-bit BLAS root pages.
-    //  (2b) Packed dehydrated BVH VA reuse forces full 64 KiB re-upload in the same arena slot.
+// Phase 6B SW-BVH correctness:
+//  (2a) TLAS builder upload-buffer scan pre-maps 256B-aligned 40-bit BLAS root pages.
+//  (2b) Packed dehydrated BVH VA reuse forces full 64 KiB re-upload in the same arena slot.
+static int CheckSwBvhTlasAndVaReuse(ID3D12Device* device) {
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    CHECK(SUCCEEDED(device->CreateCommandAllocator(
+        D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(allocator.GetAddressOf()))));
+    CHECK(SUCCEEDED(device->CreateCommandList(
+        0u, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
+        IID_PPV_ARGS(list.GetAddressOf()))));
     {
         struct SwBvhMem {
             uint8_t* ptr = nullptr;
@@ -3847,7 +3923,7 @@ int main(int argc, char** argv) {
         bvhCfg.useSharedWriteWatchJournal = false;
         ScarlettTranslatedPageDirectory bvhDir;
         ScarlettWriteWatchJournal bvhJournal;
-        CHECK(SUCCEEDED(bvhDir.Initialize(device.Get(), {}, bvhRanges, &bvhJournal, bvhCfg)));
+        CHECK(SUCCEEDED(bvhDir.Initialize(device, {}, bvhRanges, &bvhJournal, bvhCfg)));
 
         D3D12_DESCRIPTOR_HEAP_DESC bvhHd{};
         bvhHd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
@@ -3911,8 +3987,11 @@ int main(int argc, char** argv) {
         bvhDir.Shutdown();
         std::puts("PASS: Phase 6B SW-BVH TLAS upload-memory BLAS scan and packed BVH VA reuse full re-upload");
     }
+    return 0;
+}
 
-    // Phase 10.5A: Startup RegisterTitleBuffer backfill on lazily-configured page directory.
+// Phase 10.5A: Startup RegisterTitleBuffer backfill on lazily-configured page directory.
+static int CheckConfigureLazyBackfill(ID3D12Device* device) {
     {
         constexpr uint64_t kLazyPage = ScarlettTranslatedPageDirectory::kPageBytes;
         D3D12_HEAP_PROPERTIES lazyDefHeap{
@@ -3945,7 +4024,7 @@ int main(int argc, char** argv) {
         CHECK(!lazyDir.RegisterTitleBuffer(bufKeep.Get(), kKeepVa, kLazyPage, true));
 
         // Lazily configured directory buffers startup UAV registrations and honors pre-materialize unregisters.
-        CHECK(SUCCEEDED(lazyDir.ConfigureLazy(device.Get(), {}, lazyRanges, &lazyJournal, lazyCfg)));
+        CHECK(SUCCEEDED(lazyDir.ConfigureLazy(device, {}, lazyRanges, &lazyJournal, lazyCfg)));
         CHECK(!lazyDir.IsInitialized());
         CHECK(lazyDir.RegisterTitleBuffer(bufKeep.Get(), kKeepVa, kLazyPage, false));
         CHECK(lazyDir.RegisterTitleBuffer(bufKeep.Get(), kKeepVa, kLazyPage, true)); // upgrades writable
@@ -3982,9 +4061,12 @@ int main(int argc, char** argv) {
         lazyDir.Shutdown();
         std::puts("PASS: Phase 10.5A ConfigureLazy buffers startup RegisterTitleBuffer calls and backfills on MaterializeLocked");
     }
+    return 0;
+}
 
-    // Phase 11A: Single-pass SSE4.1/SSE2 differential PlacedBufferReadback::Publish()
-    // across unaligned DWORD offsets, >64B clean runs, multi-run updates, and zero-change fast path.
+// Phase 11A: Single-pass SSE4.1/SSE2 differential PlacedBufferReadback::Publish()
+// across unaligned DWORD offsets, >64B clean runs, multi-run updates, and zero-change fast path.
+static int CheckReadbackSseDifferential(ID3D12Device* device) {
     {
         constexpr UINT kSpanBytes = 4096u;
         constexpr UINT kSpanWords = kSpanBytes / 4u;
@@ -4090,9 +4172,12 @@ int main(int argc, char** argv) {
               zeroAfter.published == zeroBefore.published + 1ull);
         std::puts("PASS: Phase 11A single-pass SSE differential PlacedBufferReadback::Publish and zero-change fast path");
     }
-    // Phase 12A: Differential PlacedBufferReadback::Publish verifies ONLY distinct touched
-    // 64 KiB pages (skipping untouched gap pages in [min, max) bounding box) and exposes
-    // verify sub-timers (da/id/vq).
+    return 0;
+}
+
+// Phase 12A + Phase 13A: Differential PlacedBufferReadback::Publish verifies ONLY distinct
+// touched 64 KiB pages (skipping untouched gap pages) and zero-VirtualQuery MEM_PRIVATE guard.
+static int CheckReadbackTouchedPagesAndGuard(ID3D12Device* device) {
     {
         constexpr UINT kGapPages = 3u;
         constexpr UINT kGapSpanBytes = kGapPages * 65536u;
@@ -4228,29 +4313,31 @@ int main(int argc, char** argv) {
         CHECK(subAfter[0] == 0x99u && subAfter[1] == 0x20u && subAfter[2] == 0x88u);
         std::puts("PASS: Phase 13A zero-VirtualQuery MEM_PRIVATE ProbeWritablePages4kGuarded verified");
     }
+    return 0;
+}
 
-    // Phase 15: Hybrid RO-guard placed mirror heap cold-page tracking contract
-    // (MEM_PRIVATE + XMem MEM_MAPPED): batched arming, O(1) clean skip,
-    // raw memcpy VEH recovery, hot-page cooldown (zero fault storm),
-    // cold armed read (StoreLastSyncedTokenSig(slot,0) rescan), XMem PFN remap
-    // invalidation, and clean teardown DisarmRange before unmap/free.
-    if (ScarlettReadOnlyPageGuard::IsEnabled()) {
-        auto& roGuard15 = ScarlettReadOnlyPageGuard::SharedInstance();
-        constexpr size_t kMirrorPages = 4u;
-        constexpr size_t kMirrorBytes = kMirrorPages * 65536u;
-        const uint8_t tokA[32]{
-            0x11u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u, 0x77u, 0x88u,
-            0x99u, 0xAAu, 0xBBu, 0xCCu, 0xDDu, 0xEEu, 0xFFu, 0x10u,
-            0x21u, 0x32u, 0x43u, 0x54u, 0x65u, 0x76u, 0x87u, 0x98u,
-            0xA9u, 0xBAu, 0xCBu, 0xDCu, 0xEDu, 0xFEu, 0x0Fu, 0x1Eu};
-        const uint8_t tokB[32]{
-            0xFEu, 0xEDu, 0xFAu, 0xCEu, 0xCAu, 0xFEu, 0xBAu, 0xBEu,
-            0x01u, 0x02u, 0x03u, 0x04u, 0x05u, 0x06u, 0x07u, 0x08u,
-            0x10u, 0x20u, 0x30u, 0x40u, 0x50u, 0x60u, 0x70u, 0x80u,
-            0x90u, 0xA0u, 0xB0u, 0xC0u, 0xD0u, 0xE0u, 0xF0u, 0xFFu};
+// Phase 15 Part 1: MEM_PRIVATE placed mirror heap cold-page RO-guard contract.
+static int CheckPhase15RoGuardPrivate(std::string* outDetail) {
+    if (!ScarlettReadOnlyPageGuard::IsEnabled()) {
+        if (outDetail) *outDetail = "ScarlettReadOnlyPageGuard disabled";
+        return kCaseSkip;
+    }
+    auto& roGuard15 = ScarlettReadOnlyPageGuard::SharedInstance();
+    constexpr size_t kMirrorPages = 4u;
+    constexpr size_t kMirrorBytes = kMirrorPages * 65536u;
+    const uint8_t tokA[32]{
+        0x11u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u, 0x77u, 0x88u,
+        0x99u, 0xAAu, 0xBBu, 0xCCu, 0xDDu, 0xEEu, 0xFFu, 0x10u,
+        0x21u, 0x32u, 0x43u, 0x54u, 0x65u, 0x76u, 0x87u, 0x98u,
+        0xA9u, 0xBAu, 0xCBu, 0xDCu, 0xEDu, 0xFEu, 0x0Fu, 0x1Eu};
+    const uint8_t tokB[32]{
+        0xFEu, 0xEDu, 0xFAu, 0xCEu, 0xCAu, 0xFEu, 0xBAu, 0xBEu,
+        0x01u, 0x02u, 0x03u, 0x04u, 0x05u, 0x06u, 0x07u, 0x08u,
+        0x10u, 0x20u, 0x30u, 0x40u, 0x50u, 0x60u, 0x70u, 0x80u,
+        0x90u, 0xA0u, 0xB0u, 0xC0u, 0xD0u, 0xE0u, 0xF0u, 0xFFu};
 
-        // Part 1: MEM_PRIVATE 4 x 64 KiB contiguous placed mirror heap.
-        {
+    // Part 1: MEM_PRIVATE 4 x 64 KiB contiguous placed mirror heap.
+    {
             Allocation privMirror;
             for (uintptr_t va = 0x1d00000000ull; va < 0x1d3f000000ull && !privMirror.ptr; va += 0x1000000ull) {
                 bool virgin = true;
@@ -4334,9 +4421,40 @@ int main(int argc, char** argv) {
             }
             std::puts("PASS: Phase 15 MEM_PRIVATE placed mirror RO-guard arm, VEH write, cooldown, and teardown disarm");
         }
+    return 0;
+}
 
-        // Part 2: XMem MEM_MAPPED 4 x 64 KiB contiguous placed mirror heap.
-        if (const HMODULE xmem15 = LoadLibraryW(L"..\\..\\xmem\\build\\xmem.dll")) {
+// Phase 15 Part 2: XMem MEM_MAPPED 4 x 64 KiB contiguous placed mirror heap RO-guard contract.
+static int CheckPhase15RoGuardXmem(const PageDirRunContext& ctx, std::string* outDetail) {
+    if (!ScarlettReadOnlyPageGuard::IsEnabled()) {
+        if (outDetail) *outDetail = "ScarlettReadOnlyPageGuard disabled";
+        return kCaseSkip;
+    }
+    const HMODULE xmem15 = TryLoadXMemDll(ctx.xmemPath);
+    if (!xmem15) {
+        if (!ctx.xmemPath.empty() || ctx.requireXmem || ctx.explicitTarget) {
+            if (outDetail) *outDetail = "xmem.dll unavailable (pass --xmem <path>)";
+            return kCaseFail;
+        }
+        std::puts("SKIP: Phase 15 XMem MEM_MAPPED mirror RO-guard test (xmem.dll unavailable)");
+        if (outDetail) *outDetail = "xmem.dll not found (pass --xmem <path> or --require-xmem)";
+        return kCaseSkip;
+    }
+    auto& roGuard15 = ScarlettReadOnlyPageGuard::SharedInstance();
+    constexpr size_t kMirrorPages = 4u;
+    constexpr size_t kMirrorBytes = kMirrorPages * 65536u;
+    const uint8_t tokA[32]{
+        0x11u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u, 0x77u, 0x88u,
+        0x99u, 0xAAu, 0xBBu, 0xCCu, 0xDDu, 0xEEu, 0xFFu, 0x10u,
+        0x21u, 0x32u, 0x43u, 0x54u, 0x65u, 0x76u, 0x87u, 0x98u,
+        0xA9u, 0xBAu, 0xCBu, 0xDCu, 0xEDu, 0xFEu, 0x0Fu, 0x1Eu};
+    const uint8_t tokB[32]{
+        0xFEu, 0xEDu, 0xFAu, 0xCEu, 0xCAu, 0xFEu, 0xBAu, 0xBEu,
+        0x01u, 0x02u, 0x03u, 0x04u, 0x05u, 0x06u, 0x07u, 0x08u,
+        0x10u, 0x20u, 0x30u, 0x40u, 0x50u, 0x60u, 0x70u, 0x80u,
+        0x90u, 0xA0u, 0xB0u, 0xC0u, 0xD0u, 0xE0u, 0xF0u, 0xFFu};
+    {
+        if (xmem15) {
             using VaFn = PVOID(WINAPI*)(PVOID, SIZE_T, DWORD, ULONGLONG, DWORD);
             using AllocFn = BOOL(WINAPI*)(ULONGLONG, PULONG_PTR, PULONG_PTR);
             using MapFn = PVOID(WINAPI*)(PVOID, ULONG_PTR, PULONG_PTR);
@@ -4445,11 +4563,146 @@ int main(int argc, char** argv) {
                       VirtualFree(xmemMirror, 0, MEM_RELEASE) &&
                       freePages(kMirrorPages + 1u, pfns));
                 std::puts("PASS: Phase 15 XMem MEM_MAPPED placed mirror RO-guard arm, VEH write, cooldown, remap check, and teardown disarm");
+            } else {
+                if (outDetail) *outDetail = "XMem virtual/physical exports missing";
+                return kCaseFail;
             }
-            FreeLibrary(xmem15);
-        } else {
-            std::puts("SKIP: Phase 15 XMem MEM_MAPPED mirror RO-guard test (xmem.dll unavailable)");
         }
     }
     return 0;
+}
+
+namespace {
+
+pc_compat::test_runner::CaseResult ToCaseResult(int rc, const std::string& detail) {
+    using pc_compat::test_runner::CaseResult;
+    if (rc == kCasePass) return CaseResult::Pass(detail);
+    if (rc == kCaseSkip) return CaseResult::Skip(detail);
+    return CaseResult::Fail(detail.empty() ? std::string("assertion failed") : detail);
+}
+
+PageDirRunContext MakePageDirCtx(const pc_compat::test_runner::CaseContext& ctx, ID3D12Device* device) {
+    PageDirRunContext pd{};
+    pd.device = device;
+    if (ctx.options) {
+        pd.xmemPath = pc_compat::test_runner::Utf8ToWide(ctx.options->xmemPath);
+        pd.explicitTarget = ctx.options->explicitCaseSelection;
+    }
+    pd.requireXmem = ctx.requireXmem;
+    pd.requireInPlaceHw = ctx.requireHwOpt;
+    return pd;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    using namespace pc_compat::test_runner;
+
+    ComPtr<ID3D12Device> device;
+    RunnerConfig cfg{};
+    cfg.suiteName = "d3d12_xs_page_directory_refresh_test";
+    cfg.acceptXmemFlag = true;
+    cfg.acceptRequireInPlaceHw = true;
+    cfg.legacyFlags = {
+        {"--writable-buffer-alias-layout", "writable_buffer_alias_layout", nullptr,
+         false, false, false, false, "Run writable buffer alias scatter layout checks"},
+        {"--writable-buffer-alias-family", "writable_buffer_alias_family", nullptr,
+         true, true, false, false, "Run writable physical alias family test"},
+        {"--cold-writable-buffer-family", "cold_writable_buffer_family", nullptr,
+         true, true, false, false, "Run cold writable alias family publication test"},
+        {"--physical-alias-stress", "physical_alias_stress", nullptr,
+         true, true, false, false, "Run physical alias A-B-A remap stress test"},
+    };
+    cfg.beforeRun = [&](const RunOptions&, uint32_t selectedDepsMask, const std::vector<size_t>&) -> CaseResult {
+        if ((selectedDepsMask & kDepGpu) != 0u) {
+            const HMODULE d3d = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+            const auto create = d3d ? std::bit_cast<decltype(&D3D12CreateDevice)>(
+                GetProcAddress(d3d, "D3D12CreateDevice")) : nullptr;
+            if (!create || FAILED(create(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.GetAddressOf())))) {
+                return CaseResult::Blocked("failed to create D3D12 device");
+            }
+        }
+        return CaseResult::Pass();
+    };
+
+    const std::vector<CaseSpec> cases = {
+        {"writable_buffer_alias_layout", "alias", nullptr, kDepCpu, true, false, false,
+         "Writable buffer alias scatter layout and conflicting variants",
+         [&](const CaseContext&) {
+             return ToCaseResult(CheckWritableBufferAliasLayout(), {});
+         }},
+        {"writable_buffer_alias_family", "alias", nullptr, kDepGpu | kDepXmem, true, false, false,
+         "Writable physical alias family discovery and seed spans",
+         [&](const CaseContext& ctx) {
+             std::string detail;
+             return ToCaseResult(CheckWritableBufferAliasFamily(MakePageDirCtx(ctx, device.Get()), false, &detail), detail);
+         }},
+        {"cold_writable_buffer_family", "alias", nullptr, kDepGpu | kDepXmem, true, false, false,
+         "Cold writable alias family publication and stale attach rejection",
+         [&](const CaseContext& ctx) {
+             std::string detail;
+             return ToCaseResult(CheckWritableBufferAliasFamily(MakePageDirCtx(ctx, device.Get()), true, &detail), detail);
+         }},
+        {"physical_alias_stress", "alias", nullptr, kDepGpu | kDepXmem, true, false, false,
+         "Physical alias 8 MiB A-B-A remap stress with GPU readback",
+         [&](const CaseContext& ctx) {
+             std::string detail;
+             return ToCaseResult(CheckPhysicalAliasArenaStress(MakePageDirCtx(ctx, device.Get()), &detail), detail);
+         }},
+        {"static_graphics_native_heap", "inplace", nullptr, kDepGpu | kDepXmem, true, false, false,
+         "Native static graphics in-place heap import and live reads",
+         [&](const CaseContext& ctx) {
+             std::string detail;
+             return ToCaseResult(CheckStaticGraphicsNativeHeap(MakePageDirCtx(ctx, device.Get()), &detail), detail);
+         }},
+        {"inplace_heap_capability_matrix", "inplace", nullptr, kDepGpu, true, false, false,
+         "Three-API in-place heap capability matrix and telemetry",
+         [&](const CaseContext& ctx) {
+             return ToCaseResult(CheckInPlaceHeapCapabilityMatrix(MakePageDirCtx(ctx, device.Get())), {});
+         }},
+        {"page_directory_core_pipeline", "directory", nullptr, kDepGpu | kDepXmem, true, false, false,
+         "Page directory refresh, BVH pinning, readback, OCC, XMem remap/unmap, pressure, TitleBuffer perms",
+         [&](const CaseContext& ctx) {
+             return ToCaseResult(CheckPageDirectoryCorePipeline(MakePageDirCtx(ctx, device.Get())), {});
+         }},
+        {"registry_va_mutation_and_budget", "registry", nullptr, kDepGpu, true, false, false,
+         "Registry VA mutation callbacks and shared native texture budget",
+         [&](const CaseContext&) {
+             return ToCaseResult(CheckRegistryVaMutationAndBudget(device.Get()), {});
+         }},
+        {"sw_bvh_tlas_and_va_reuse", "bvh", nullptr, kDepGpu, true, false, false,
+         "Phase 6B SW-BVH TLAS upload scan and packed BVH VA reuse",
+         [&](const CaseContext&) {
+             return ToCaseResult(CheckSwBvhTlasAndVaReuse(device.Get()), {});
+         }},
+        {"configure_lazy_backfill", "directory", nullptr, kDepGpu, true, false, false,
+         "Phase 10.5A ConfigureLazy startup TitleBuffer backfill",
+         [&](const CaseContext&) {
+             return ToCaseResult(CheckConfigureLazyBackfill(device.Get()), {});
+         }},
+        {"readback_sse_differential", "readback", nullptr, kDepGpu, true, false, false,
+         "Phase 11A single-pass SSE differential PlacedBufferReadback::Publish",
+         [&](const CaseContext&) {
+             return ToCaseResult(CheckReadbackSseDifferential(device.Get()), {});
+         }},
+        {"readback_touched_pages_and_guard", "readback", nullptr, kDepGpu, true, false, false,
+         "Phase 12A touched-page publish and Phase 13A MEM_PRIVATE RO-guard",
+         [&](const CaseContext&) {
+             return ToCaseResult(CheckReadbackTouchedPagesAndGuard(device.Get()), {});
+         }},
+        {"phase15_ro_guard_private", "ro_guard", nullptr, kDepCpu, true, false, false,
+         "Phase 15 MEM_PRIVATE placed mirror RO-guard arm, VEH, cooldown, disarm",
+         [&](const CaseContext&) {
+             std::string detail;
+             return ToCaseResult(CheckPhase15RoGuardPrivate(&detail), detail);
+         }},
+        {"phase15_ro_guard_xmem", "ro_guard", nullptr, kDepXmem, true, false, false,
+         "Phase 15 XMem MEM_MAPPED placed mirror RO-guard arm, VEH, remap, disarm",
+         [&](const CaseContext& ctx) {
+             std::string detail;
+             return ToCaseResult(CheckPhase15RoGuardXmem(MakePageDirCtx(ctx, device.Get()), &detail), detail);
+         }},
+    };
+
+    return RunSuite(cfg, cases, argc, argv);
 }

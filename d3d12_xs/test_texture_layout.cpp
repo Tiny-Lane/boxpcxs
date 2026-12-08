@@ -5,37 +5,50 @@
 #include "srv_backing/srv_backing_resident_mips.h"
 #include "srv_backing/srv_backing_formats.h"
 #include "srv_backing/srv_backing_xcrdapi_notify.h"
-#include "srv_backing/uma_reserved_tile_pool.h"
+#include "srv_backing/srv_backing_texture_store.h"
+#include "uma_upload/uma_auxiliary_queue_wait.h"
 #include "d3d12_xs_abi.h"
 #include <d3d12sdklayers.h>
 #include <d3dcompiler.h>
+#include "test_common_runner.h"
 #include "compute/rdna2_detile_cs.h"
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <list>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #expr); std::exit(1); } } while (0)
 
 // Independent address oracle: fill the original SDK tiled allocation, then
 // compare every decoded element against the SDK's per-element byte address.
-static void CheckSdkLayouts(UINT kind = 0u) {
+static pc_compat::test_runner::CaseResult CheckSdkLayouts(UINT kind = 0u) {
     const bool linearOnly = kind == 1u;
     using namespace pc_compat;
+    using pc_compat::test_runner::CaseResult;
     wchar_t root[32768]{};
     const DWORD n = GetEnvironmentVariableW(L"GameDKXboxLatest", root, ARRAYSIZE(root));
-    CHECK(n && n < ARRAYSIZE(root));
+    if (n == 0u || n >= ARRAYSIZE(root)) {
+        return CaseResult::Skip("GameDKXboxLatest environment variable unavailable");
+    }
     std::wstring path(root, n);
     if (path.back() != L'\\' && path.back() != L'/') path += L'\\';
     path += L"xbox\\bin\\devpctools\\gen9\\xg_xs.dll";
     HMODULE dll = LoadLibraryExW(path.c_str(), nullptr,
         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-    CHECK(dll != nullptr);
+    if (dll == nullptr) {
+        return CaseResult::Skip("GDKX gen9 xg_xs.dll unavailable");
+    }
     const auto create = std::bit_cast<decltype(&XGCreateTextureComputer)>(GetProcAddress(dll, "XGCreateTextureComputer"));
-    CHECK(create != nullptr);
+    if (create == nullptr) {
+        FreeLibrary(dll);
+        return CaseResult::Fail("XGCreateTextureComputer export missing from xg_xs.dll");
+    }
     UINT cases = 0u;
     size_t compared = 0u;
     for (const bool volume : {false, true}) {
@@ -169,34 +182,44 @@ static void CheckSdkLayouts(UINT kind = 0u) {
     }
     FreeLibrary(dll);
     std::printf("PASS: %u SDK %s texture cases, %zu exact element comparisons.\n", cases, linearOnly ? "linear" : kind == 2u ? "additive" : "XOR", compared);
+    return CaseResult::Pass();
 }
 
 // Run the production GPU detiler (including PSO selection, packed slab uploads,
 // root constants, batched dispatch and texture readback) on the native device.
-static void CheckGpuXor(bool sdkOracle = false) {
+static pc_compat::test_runner::CaseResult CheckGpuXor(bool sdkOracle = false) {
     using namespace pc_compat;
     using Microsoft::WRL::ComPtr;
+    using pc_compat::test_runner::CaseResult;
     HMODULE sdkDll = nullptr;
     decltype(&XGCreateTextureComputer) sdkCreate = nullptr;
     if (sdkOracle) {
         wchar_t root[32768]{};
         const DWORD n = GetEnvironmentVariableW(L"GameDKXboxLatest", root, ARRAYSIZE(root));
-        CHECK(n && n < ARRAYSIZE(root));
+        if (n == 0u || n >= ARRAYSIZE(root)) {
+            return CaseResult::Skip("GameDKXboxLatest environment variable unavailable");
+        }
         std::wstring path(root, n);
         if (path.back() != L'\\' && path.back() != L'/') path += L'\\';
         path += L"xbox\\bin\\devpctools\\gen9\\xg_xs.dll";
         sdkDll = LoadLibraryExW(path.c_str(), nullptr,
             LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-        CHECK(sdkDll);
+        if (!sdkDll) {
+            return CaseResult::Skip("GDKX gen9 xg_xs.dll unavailable");
+        }
         sdkCreate = std::bit_cast<decltype(&XGCreateTextureComputer)>(GetProcAddress(sdkDll, "XGCreateTextureComputer"));
-        CHECK(sdkCreate);
+        if (!sdkCreate) {
+            FreeLibrary(sdkDll);
+            return CaseResult::Fail("XGCreateTextureComputer export missing from xg_xs.dll");
+        }
     }
     HMODULE dll = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    CHECK(dll);
-    const auto create = std::bit_cast<decltype(&D3D12CreateDevice)>(GetProcAddress(dll, "D3D12CreateDevice"));
-    CHECK(create);
+    const auto create = dll ? std::bit_cast<decltype(&D3D12CreateDevice)>(GetProcAddress(dll, "D3D12CreateDevice")) : nullptr;
     ComPtr<ID3D12Device> device;
-    CHECK(SUCCEEDED(create(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.GetAddressOf()))));
+    if (!create || FAILED(create(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.GetAddressOf()))) || !device) {
+        if (sdkDll) FreeLibrary(sdkDll);
+        return CaseResult::Blocked("D3D12CreateDevice failed");
+    }
     ComPtr<ID3D12CommandQueue> queue;
     D3D12_COMMAND_QUEUE_DESC queueDesc{};
     CHECK(SUCCEEDED(device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(queue.GetAddressOf()))));
@@ -405,15 +428,15 @@ static void CheckGpuXor(bool sdkOracle = false) {
         ++callbacks;
     };
     const auto jobs = std::span<const Rdna2AsyncTextureUploader::TextureUploadJob>(&job, 1);
-    auto& tilePool = srv_backing::UmaReservedTilePool::Instance();
+    auto& auxReg = uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance();
     const UINT64 executesBeforeReject = async->SnapshotStats().executeCalls;
-    const auto previousWait = tilePool.RegisterAuxiliaryQueueWait(
-        [](ID3D12CommandQueue*) noexcept { return DXGI_ERROR_INVALID_CALL; });
+    const auto rejectWaitFn = +[](ID3D12CommandQueue*) noexcept { return DXGI_ERROR_INVALID_CALL; };
+    CHECK(auxReg.RegisterAuxiliaryQueueWait(rejectWaitFn));
     UINT64 dependencyFence = 99;
     bool dependencyWaitFailed = false;
     const HRESULT dependencyHr = async->SubmitBatch(
         jobs, callback, &dependencyFence, nullptr, &dependencyWaitFailed);
-    tilePool.RegisterAuxiliaryQueueWait(previousWait);
+    auxReg.UnregisterAuxiliaryQueueWait(rejectWaitFn);
     CHECK(dependencyHr == DXGI_ERROR_INVALID_CALL && dependencyWaitFailed);
     CHECK(dependencyFence == 0 && callbacks == 0);
     CHECK(async->SnapshotStats().executeCalls == executesBeforeReject);
@@ -446,6 +469,7 @@ static void CheckGpuXor(bool sdkOracle = false) {
         cases.size(),checked,stats.dispatches);
     if (sdkOracle) std::puts("PASS: SDK addresses, CPU detile, GPU readback and inverse tiling agree; adjacent mip and padding bytes preserved.");
     // Keep the system DLL pinned for the lifetime of the COM objects.
+    return CaseResult::Pass();
 }
 
 // Real page protections: mip 1 is resident in two separated depth slices,
@@ -768,12 +792,50 @@ static void CheckHdrAliasTwin() {
     std::printf("PASS: HDR alias twin, %zu exact packed texels, 2 writes, 2 formats, 0 debug errors.\n", checked);
 }
 
-static void CheckMixedUmaRead() {
+static pc_compat::test_runner::CaseResult CheckMixedUmaRead(const pc_compat::test_runner::CaseContext& ctx) {
+    using pc_compat::test_runner::CaseResult;
     // Use real xmem physical mappings, not a simulated alias resolver.
-    const HMODULE xmem = LoadLibraryW(L"..\\..\\xmem\\build\\xmem.dll");
-    if (!xmem) {
-        std::puts("SKIP: mixed UMA read (xmem build unavailable)");
-        return;
+    HMODULE xmem = nullptr;
+    if (ctx.options && !ctx.options->xmemPath.empty()) {
+        const std::wstring explicitPath = pc_compat::test_runner::Utf8ToWide(ctx.options->xmemPath);
+        xmem = LoadLibraryW(explicitPath.c_str());
+        if (!xmem) {
+            return CaseResult::Fail("failed to load explicit --xmem DLL: " + ctx.options->xmemPath);
+        }
+    } else {
+        xmem = GetModuleHandleW(L"xmem.dll");
+        if (!xmem) {
+            std::wstring exeDir;
+            wchar_t exeBuf[MAX_PATH]{};
+            const DWORD exeLen = GetModuleFileNameW(nullptr, exeBuf, ARRAYSIZE(exeBuf));
+            if (exeLen > 0u && exeLen < ARRAYSIZE(exeBuf)) {
+                exeDir.assign(exeBuf, exeLen);
+                const size_t slash = exeDir.find_last_of(L"\\/");
+                if (slash != std::wstring::npos) {
+                    exeDir.resize(slash + 1u);
+                } else {
+                    exeDir.clear();
+                }
+            }
+            std::vector<std::wstring> candidates;
+            if (!exeDir.empty()) {
+                candidates.push_back(exeDir + L"xmem.dll");
+                candidates.push_back(exeDir + L"..\\..\\bin\\xmem.dll");
+                candidates.push_back(exeDir + L"..\\..\\xmem\\build_ninja\\xmem.dll");
+                candidates.push_back(exeDir + L"..\\..\\xmem\\build\\xmem.dll");
+            }
+            candidates.push_back(L"xmem.dll");
+            candidates.push_back(L"..\\..\\bin\\xmem.dll");
+            candidates.push_back(L"..\\..\\xmem\\build_ninja\\xmem.dll");
+            candidates.push_back(L"..\\..\\xmem\\build\\xmem.dll");
+            for (const auto& candidate : candidates) {
+                xmem = LoadLibraryW(candidate.c_str());
+                if (xmem) break;
+            }
+        }
+        if (!xmem) {
+            return CaseResult::Skip("xmem.dll unavailable");
+        }
     }
     using AllocFn = BOOL(WINAPI*)(ULONGLONG,PULONG_PTR,PULONG_PTR);
     using FreeFn = BOOL(WINAPI*)(ULONG_PTR,PULONG_PTR);
@@ -811,9 +873,31 @@ static void CheckMixedUmaRead() {
     CHECK(map(b,2,nullptr));
     CHECK(VirtualFree(a,0,MEM_RELEASE));
     CHECK(VirtualFree(b,0,MEM_RELEASE));
+
+    // N07: XMem full-span liveness probe keeps a 3-page placeholder alive when ONLY the
+    // middle 64 KiB page is mapped (head & tail MEM_RESERVE), and marks dead once unmapped.
+    {
+        auto* c = static_cast<uint8_t*>(reserve(nullptr, 3u * page, MEM_RESERVE | mem64k, 0x21ull, PAGE_READWRITE));
+        CHECK(c != nullptr);
+        const auto mappedApi = pc_compat::mapped_identity::Resolve();
+        CHECK(mappedApi.queryUmaRange != nullptr);
+        CHECK(map(c + page, 1u, pfns + 1));
+        bool allFree = true;
+        bool allReserveOrFree = true;
+        CHECK(pc_compat::srv_backing::ProbeFullSpanHasCommittedBytes(
+            reinterpret_cast<UINT64>(c), 3u * page, mappedApi, allFree, allReserveOrFree));
+        CHECK(!allFree && !allReserveOrFree);
+        CHECK(map(c + page, 1u, nullptr));
+        CHECK(!pc_compat::srv_backing::ProbeFullSpanHasCommittedBytes(
+            reinterpret_cast<UINT64>(c), 3u * page, mappedApi, allFree, allReserveOrFree));
+        CHECK(!allFree && allReserveOrFree);
+        CHECK(VirtualFree(c, 0, MEM_RELEASE));
+    }
+
     CHECK(free(3,pfns));
     // Keep xmem loaded: the UMA probe caches its export pointers.
-    std::puts("PASS: mixed direct/peer UMA read preserves both PFNs and rejects real holes before copying");
+    std::puts("PASS: mixed direct/peer UMA read and XMem middle-page full-span probe verified");
+    return CaseResult::Pass();
 }
 
 static void CheckMultiRegionUmaIntervalCache() {
@@ -2968,12 +3052,7 @@ static void CheckPhase14DecodeAndResidencyHelpers() {
     std::puts("PASS: multi-64KiB cached UMA range probes and ReadResidentMipsIntoBuffer exact firstNonZeroMip");
 }
 
-int main(int argc, char** argv) {
-    CheckMixedUmaRead();
-    CheckMultiRegionUmaIntervalCache();
-    CheckStreamingDigest();
-    CheckSparseResidentVolume();
-    CheckPhase14DecodeAndResidencyHelpers();
+static void CheckLayoutArrayLinearAndXor() {
     using namespace pc_compat;
     D3D12_RESOURCE_DESC desc{};
     desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -3124,198 +3203,349 @@ int main(int argc, char** argv) {
         }
     }
     std::puts("PASS: UMA/SRV array and clamped offsets, linear mip order, XOR layout and invalid swizzle handling.");
+}
 
-    // Verify the shared Texture Transfer Plan & CPU staging executor on a live D3D12 device:
-    // linear 2D array, swizzled 64KB_S_X with mip tail, B4G4R4A4->RGBA8 expansion, exact
-    // zero-TOCTOU 128-bit digest parity, all-zero skipping, and boundary rejections.
+// Verify the shared Texture Transfer Plan & CPU staging executor on a live D3D12 device:
+// linear 2D array, swizzled 64KB_S_X with mip tail, B4G4R4A4->RGBA8 expansion, exact
+// zero-TOCTOU 128-bit digest parity, all-zero skipping, and boundary rejections.
+static void CheckTextureTransferPlanGpu(ID3D12Device* dev) {
+    using namespace pc_compat;
+    CHECK(dev != nullptr);
+    const D3D12_HEAP_PROPERTIES defaultHeap{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                                            D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    const D3D12_HEAP_PROPERTIES uploadHeap{D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                                           D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+
+    // 1. Swizzled 64KB_S_X 2D array with mip tail + exact digest parity + subset range
+    D3D12_RESOURCE_DESC swizNative{};
+    swizNative.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    swizNative.Width = 131u;
+    swizNative.Height = 67u;
+    swizNative.DepthOrArraySize = 2u;
+    swizNative.MipLevels = 4u;
+    swizNative.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    swizNative.SampleDesc = {1u, 0u};
+    swizNative.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    Microsoft::WRL::ComPtr<ID3D12Resource> swizTex;
+    CHECK(SUCCEEDED(dev->CreateCommittedResource(
+        &defaultHeap, D3D12_HEAP_FLAG_NONE, &swizNative, D3D12_RESOURCE_STATE_COMMON,
+        nullptr, IID_PPV_ARGS(swizTex.GetAddressOf()))));
+
+    D3D12_RESOURCE_DESC swizScarlett = swizNative;
+    swizScarlett.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(0x100u | static_cast<UINT>(XG_SWIZZLE_MODE_64KB_S_X));
+    uma_upload_detail::UmaTextureTransferPlan plan{};
+    CHECK(SUCCEEDED(uma_upload_detail::BuildUmaTextureTransferPlan(
+        *dev, *swizTex.Get(), swizScarlett, &swizNative, nullptr,
+        1u, 5u, kMaxSingleUploadBytes, /*allowRenderTargetOrUav=*/false,
+        /*requireStrictDeviceHeap=*/true, plan)));
+    CHECK(!plan.linear && plan.subresourceCount == 5u && plan.firstSubresource == 1u);
+    CHECK(plan.layout != nullptr && plan.totalStagingBytes > 0ull);
+
+    std::vector<std::byte> zeroUma(plan.layout->totalSizeBytes, std::byte{0});
+    CHECK(SUCCEEDED(uma_upload_detail::BindUmaTransferPlanSource(
+        plan, zeroUma.data(), /*skipRangeValidation=*/true, /*probeAffineLinearAlias=*/false)));
+    CHECK(uma_upload_detail::ScanUmaTransferPlanNonZero(plan, zeroUma.data(), true) == S_FALSE);
+
+    std::vector<std::byte> filledUma(plan.layout->totalSizeBytes);
+    uint32_t rng = 0x51A7BEEFu;
+    for (auto& b : filledUma) {
+        rng ^= rng << 13u; rng ^= rng >> 17u; rng ^= rng << 5u;
+        b = static_cast<std::byte>(rng & 0xFFu);
+    }
+    CHECK(SUCCEEDED(uma_upload_detail::BindUmaTransferPlanSource(
+        plan, filledUma.data(), /*skipRangeValidation=*/true, /*probeAffineLinearAlias=*/false)));
+    CHECK(uma_upload_detail::ScanUmaTransferPlanNonZero(plan, filledUma.data(), true) == S_OK);
+
+    std::vector<std::byte> stagingBuf(static_cast<size_t>(plan.totalStagingBytes), std::byte{0});
+    std::unique_ptr<std::byte[]> scratch;
+    size_t scratchCap = 0u;
+    std::vector<uma_upload_detail::SubresourceDigestOutput> digests;
+    bool unreadable = false;
+    CHECK(uma_upload_detail::StageUmaTextureTransferPlan(
+        plan, filledUma.data(), stagingBuf.data(), plan.totalStagingBytes,
+        /*skipRangeValidation=*/true, scratch, scratchCap, &digests, unreadable));
+    CHECK(!unreadable && digests.size() == 5u);
+    for (size_t i = 0u; i < digests.size(); ++i) {
+        uint64_t expLo = 0ull, expHi = 0ull;
+        bool nonZero = false;
+        const UINT64 spanAddr = reinterpret_cast<UINT64>(filledUma.data()) + plan.spans[i].umaOffsetBytes;
+        CHECK(uma_upload_detail::ComputeStorageDigestGuarded(
+            plan.spans[i].storage, spanAddr, expLo, expHi, nonZero));
+        CHECK(digests[i].subresource == plan.spans[i].subresource);
+        CHECK(digests[i].digestLo == expLo && digests[i].digestHi == expHi);
+    }
+
+    // 2. B4G4R4A4 -> R8G8B8A8 linear expansion check
+    D3D12_RESOURCE_DESC b4Native = swizNative;
+    b4Native.Width = 16u; b4Native.Height = 8u; b4Native.DepthOrArraySize = 1u; b4Native.MipLevels = 1u;
+    Microsoft::WRL::ComPtr<ID3D12Resource> b4Tex;
+    CHECK(SUCCEEDED(dev->CreateCommittedResource(
+        &defaultHeap, D3D12_HEAP_FLAG_NONE, &b4Native, D3D12_RESOURCE_STATE_COMMON,
+        nullptr, IID_PPV_ARGS(b4Tex.GetAddressOf()))));
+    D3D12_RESOURCE_DESC b4Scarlett = b4Native;
+    b4Scarlett.Format = DXGI_FORMAT_B4G4R4A4_UNORM;
+    b4Scarlett.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    uma_upload_detail::UmaTextureTransferPlan b4Plan{};
+    CHECK(SUCCEEDED(uma_upload_detail::BuildUmaTextureTransferPlan(
+        *dev, *b4Tex.Get(), b4Scarlett, &b4Native, nullptr,
+        0u, UINT_MAX, kMaxSingleUploadBytes, true, true, b4Plan)));
+    CHECK(b4Plan.linear && b4Plan.validation.expandB4G4R4A4);
+    std::vector<std::byte> b4Src(b4Plan.layout->totalSizeBytes, std::byte{0});
+    const uint16_t pixel = 0xF840u; // A=15(0xFF), R=8(0x88), G=4(0x44), B=0(0x00)
+    std::memcpy(b4Src.data() + b4Plan.spans[0].umaOffsetBytes, &pixel, sizeof(pixel));
+    CHECK(SUCCEEDED(uma_upload_detail::BindUmaTransferPlanSource(b4Plan, b4Src.data(), true, false)));
+    std::vector<std::byte> b4Dst(static_cast<size_t>(b4Plan.totalStagingBytes), std::byte{0});
+    CHECK(uma_upload_detail::StageUmaTextureTransferPlan(
+        b4Plan, b4Src.data(), b4Dst.data(), b4Plan.totalStagingBytes,
+        true, scratch, scratchCap, nullptr, unreadable));
+    CHECK(static_cast<uint8_t>(b4Dst[0]) == 0x88u && static_cast<uint8_t>(b4Dst[1]) == 0x44u &&
+          static_cast<uint8_t>(b4Dst[2]) == 0x00u && static_cast<uint8_t>(b4Dst[3]) == 0xFFu);
+
+    // 3. Boundary rejections: mismatched width, out-of-range subresource, upload heap dest
+    D3D12_RESOURCE_DESC badWidth = swizScarlett;
+    badWidth.Width = swizScarlett.Width + 1u;
+    uma_upload_detail::UmaTextureTransferPlan badPlan{};
+    CHECK(uma_upload_detail::BuildUmaTextureTransferPlan(
+        *dev, *swizTex.Get(), badWidth, &swizNative, nullptr,
+        0u, UINT_MAX, kMaxSingleUploadBytes, true, true, badPlan) == E_INVALIDARG);
+    CHECK(uma_upload_detail::BuildUmaTextureTransferPlan(
+        *dev, *swizTex.Get(), swizScarlett, &swizNative, nullptr,
+        8u, 1u, kMaxSingleUploadBytes, true, true, badPlan) == E_INVALIDARG);
+    D3D12_RESOURCE_DESC bufDesc{};
+    bufDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bufDesc.Width = 256u; bufDesc.Height = 1u; bufDesc.DepthOrArraySize = 1u;
+    bufDesc.MipLevels = 1u; bufDesc.SampleDesc = {1u, 0u};
+    bufDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    Microsoft::WRL::ComPtr<ID3D12Resource> uploadBuf;
+    CHECK(SUCCEEDED(dev->CreateCommittedResource(
+        &uploadHeap, D3D12_HEAP_FLAG_NONE, &bufDesc, D3D12_RESOURCE_STATE_GENERIC_READ,
+        nullptr, IID_PPV_ARGS(uploadBuf.GetAddressOf()))));
+    CHECK(!uma_upload_detail::IsUploadableTextureDestinationHeap(*uploadBuf.Get(), false));
+    CHECK(!uma_upload_detail::IsUploadableTextureDestinationHeap(*uploadBuf.Get(), true));
+
+    uploadBuf.Reset();
+    b4Tex.Reset();
+    swizTex.Reset();
+    std::puts("PASS: unified Texture Transfer Plan, staging digests, B4G4R4A4 expansion and boundary rejections.");
+}
+
+// N11: Single canonical pure-CPU parameterized pinning & deferral policy oracle.
+static void CheckPinningPolicyTable() {
+    using namespace pc_compat::srv_backing;
+
+    // Deferral bypass: A8_UNORM glyph atlases and 1D LUTs bypass lazy deferral.
+    CHECK(IsImmediateUmaDeferralBypassFormat(DXGI_FORMAT_A8_UNORM, DXGI_FORMAT_A8_UNORM));
+    CHECK(!IsImmediateUmaDeferralBypassFormat(DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_BC4_TYPELESS));
+    CHECK(!IsImmediateUmaDeferralBypassFormat(DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16_TYPELESS));
+    CHECK(!IsImmediateUmaDeferralBypassFormat(DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT));
+    CHECK(!IsImmediateUmaDeferralBypassFormat(DXGI_FORMAT_R8G8B8A8_UINT, DXGI_FORMAT_R8G8B8A8_UINT));
+    CHECK(!IsImmediateUmaDeferralBypassFormat(DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC7_TYPELESS));
+    CHECK(IsPinnedUmaTextureDimension(D3D12_RESOURCE_DIMENSION_TEXTURE1D));
+    CHECK(!IsPinnedUmaTextureDimension(D3D12_RESOURCE_DIMENSION_TEXTURE2D));
+    CHECK(IsImmediateUmaDeferralBypassTexture(
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM));
+
+    // Unconditionally non-downgradable formats (glyphs & integer tables/masks).
+    CHECK(IsPinnedUmaTextureFormat(DXGI_FORMAT_A8_UNORM, DXGI_FORMAT_A8_UNORM));
+    CHECK(IsPinnedUmaTextureFormat(DXGI_FORMAT_R8G8B8A8_UINT, DXGI_FORMAT_R8G8B8A8_UINT));
+    CHECK(IsPinnedUmaTextureFormat(DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_TYPELESS));
+    CHECK(!IsPinnedUmaTextureFormat(DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_BC4_TYPELESS));
+    CHECK(!IsPinnedUmaTextureFormat(DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16_FLOAT));
+    CHECK(!IsPinnedUmaTextureFormat(DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC7_TYPELESS));
+
+    // Data / mask / LUT classification.
+    CHECK(IsDataOrMaskUmaFormat(DXGI_FORMAT_R8_UNORM));
+    CHECK(IsDataOrMaskUmaFormat(DXGI_FORMAT_R16_UNORM));
+    CHECK(IsDataOrMaskUmaFormat(DXGI_FORMAT_R16_FLOAT));
+    CHECK(IsDataOrMaskUmaFormat(DXGI_FORMAT_R32_FLOAT));
+    CHECK(IsDataOrMaskUmaFormat(DXGI_FORMAT_R8G8_UNORM));
+    CHECK(IsDataOrMaskUmaFormat(DXGI_FORMAT_R16G16_FLOAT));
+    CHECK(IsDataOrMaskUmaFormat(DXGI_FORMAT_BC4_UNORM));
+    CHECK(IsDataOrMaskUmaFormat(DXGI_FORMAT_R9G9B9E5_SHAREDEXP));
+    CHECK(IsDataOrMaskUmaFormat(DXGI_FORMAT_R16G16B16A16_FLOAT));
+    CHECK(!IsDataOrMaskUmaFormat(DXGI_FORMAT_BC7_UNORM));
+    CHECK(!IsDataOrMaskUmaFormat(DXGI_FORMAT_BC1_UNORM));
+    CHECK(!IsDataOrMaskUmaFormat(DXGI_FORMAT_BC3_UNORM));
+    CHECK(!IsDataOrMaskUmaFormat(DXGI_FORMAT_BC5_UNORM));
+    CHECK(!IsDataOrMaskUmaFormat(DXGI_FORMAT_R8G8B8A8_UNORM));
+
+    // Small critical thresholds (<=256 KiB uncompressed, <=64 KiB BC).
+    CHECK(IsSmallCriticalUmaTexture(256u, 256u, 1u, 4u, 1u, false));
+    CHECK(!IsSmallCriticalUmaTexture(512u, 512u, 1u, 4u, 1u, false));
+    CHECK(IsSmallCriticalUmaTexture(256u, 256u, 1u, 16u, 4u, true));
+    CHECK(!IsSmallCriticalUmaTexture(1024u, 1024u, 1u, 16u, 4u, true));
+
+    // Unified parameterized ShouldPinUmaTextureFromEviction matrix covering integer,
+    // small data/mask, small BC, 1D LUT, 3D volume, CubeMap, HDR IBL, and large 2D maps.
+    struct PinPolicyRow {
+        DXGI_FORMAT createFmt;
+        DXGI_FORMAT scarlettFmt;
+        UINT64 totalLayoutBytes;
+        UINT64 width;
+        UINT height;
+        UINT16 depthOrArray;
+        UINT elemBytes;
+        UINT texels;
+        bool isBc;
+        D3D12_RESOURCE_DIMENSION expectedDim;
+        bool expectedPinned;
+    };
+    static constexpr PinPolicyRow kRows[] = {
+        {DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_UINT, 4ull << 20u, 1024u, 1024u, 1u, 4u, 1u, false, D3D12_RESOURCE_DIMENSION_UNKNOWN, true},
+        {DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16_TYPELESS, 128ull << 10u, 256u, 256u, 1u, 2u, 1u, false, D3D12_RESOURCE_DIMENSION_UNKNOWN, true},
+        {DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_BC4_TYPELESS, 128ull << 10u, 512u, 512u, 1u, 8u, 4u, true, D3D12_RESOURCE_DIMENSION_UNKNOWN, true},
+        {DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC7_TYPELESS, 64ull << 10u, 256u, 256u, 1u, 16u, 4u, true, D3D12_RESOURCE_DIMENSION_UNKNOWN, true},
+        {DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_BC4_TYPELESS, 512ull << 10u, 1024u, 1024u, 1u, 8u, 4u, true, D3D12_RESOURCE_DIMENSION_UNKNOWN, false},
+        {DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, 8ull << 20u, 1024u, 1024u, 1u, 8u, 1u, false, D3D12_RESOURCE_DIMENSION_UNKNOWN, false},
+        {DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16_TYPELESS, 2ull << 20u, 1024u, 1024u, 1u, 2u, 1u, false, D3D12_RESOURCE_DIMENSION_UNKNOWN, false},
+        {DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC7_TYPELESS, 1ull << 20u, 1024u, 1024u, 1u, 16u, 4u, true, D3D12_RESOURCE_DIMENSION_UNKNOWN, false},
+        {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, 2ull << 20u, 64u, 64u, 64u, 4u, 1u, false, D3D12_RESOURCE_DIMENSION_TEXTURE3D, true},
+        {DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC7_UNORM, 1ull << 20u, 256u, 256u, 6u, 16u, 4u, true, D3D12_RESOURCE_DIMENSION_TEXTURE2D, true},
+        {DXGI_FORMAT_BC6H_UF16, DXGI_FORMAT_BC6H_UF16, 2ull << 20u, 1024u, 1024u, 1u, 16u, 4u, true, D3D12_RESOURCE_DIMENSION_TEXTURE2D, true},
+        {DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, 2ull << 20u, 512u, 512u, 1u, 8u, 1u, false, D3D12_RESOURCE_DIMENSION_TEXTURE2D, true},
+        {DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC7_UNORM, 4ull << 20u, 2048u, 2048u, 1u, 16u, 4u, true, D3D12_RESOURCE_DIMENSION_TEXTURE2D, false},
+        {DXGI_FORMAT_BC6H_UF16, DXGI_FORMAT_BC6H_UF16, 8ull << 20u, 2048u, 2048u, 1u, 16u, 4u, true, D3D12_RESOURCE_DIMENSION_TEXTURE2D, false},
+        {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, 4ull << 10u, 1024u, 1u, 1u, 4u, 1u, false, D3D12_RESOURCE_DIMENSION_TEXTURE1D, true},
+    };
+    for (const auto& row : kRows) {
+        CHECK(ShouldPinUmaTextureFromEviction(
+            row.createFmt, row.scarlettFmt, row.totalLayoutBytes,
+            row.width, row.height, row.depthOrArray,
+            row.elemBytes, row.texels, row.isBc, row.expectedDim) == row.expectedPinned);
+    }
+    std::printf("PASS: N11 consolidated pinning policy table (%zu rows).\n", std::size(kRows));
+}
+
+// N07 + N08: Pure-CPU regression for full-span dead-VA probe (middle page committed),
+// same-key ABA / generation validation, and fair wrap-around sweep cursor beyond 4096.
+static void CheckDeadVaProbeAbaAndCursor() {
+    using namespace pc_compat;
+    using namespace pc_compat::srv_backing;
+
+    // 1. N07 Win32 full-span liveness probe: 3x64 KiB reserve with ONLY middle page committed.
     {
-        HMODULE d3d12Mod = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        const auto createDevice = d3d12Mod
-            ? std::bit_cast<PFN_D3D12_CREATE_DEVICE>(GetProcAddress(d3d12Mod, "D3D12CreateDevice"))
-            : nullptr;
-        Microsoft::WRL::ComPtr<ID3D12Device> dev;
-        CHECK(createDevice != nullptr &&
-              SUCCEEDED(createDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(dev.GetAddressOf()))) &&
-              dev != nullptr);
+        constexpr UINT64 kPage64K = 65536ull;
+        constexpr UINT64 kSpanBytes = 3ull * kPage64K;
+        auto* base = static_cast<uint8_t*>(
+            VirtualAlloc(nullptr, static_cast<SIZE_T>(kSpanBytes), MEM_RESERVE, PAGE_NOACCESS));
+        CHECK(base != nullptr);
+        const UINT64 va = reinterpret_cast<UINT64>(base);
+        const mapped_identity::Api emptyApi{};
+        bool allFree = true;
+        bool allReserveOrFree = true;
 
-        const D3D12_HEAP_PROPERTIES defaultHeap{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
-                                                D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
-        const D3D12_HEAP_PROPERTIES uploadHeap{D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
-                                               D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        // All MEM_RESERVE -> dead, !allFree, allReserveOrFree.
+        CHECK(!ProbeFullSpanHasCommittedBytes(va, kSpanBytes, emptyApi, allFree, allReserveOrFree));
+        CHECK(!allFree && allReserveOrFree);
 
-        // 1. Swizzled 64KB_S_X 2D array with mip tail + exact digest parity + subset range
-        D3D12_RESOURCE_DESC swizNative{};
-        swizNative.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        swizNative.Width = 131u;
-        swizNative.Height = 67u;
-        swizNative.DepthOrArraySize = 2u;
-        swizNative.MipLevels = 4u;
-        swizNative.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        swizNative.SampleDesc = {1u, 0u};
-        swizNative.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-        Microsoft::WRL::ComPtr<ID3D12Resource> swizTex;
-        CHECK(SUCCEEDED(dev->CreateCommittedResource(
-            &defaultHeap, D3D12_HEAP_FLAG_NONE, &swizNative, D3D12_RESOURCE_STATE_COMMON,
-            nullptr, IID_PPV_ARGS(swizTex.GetAddressOf()))));
+        // Commit ONLY the middle 64 KiB page while head & tail remain MEM_RESERVE -> MUST stay alive!
+        CHECK(VirtualAlloc(base + kPage64K, static_cast<SIZE_T>(kPage64K),
+                           MEM_COMMIT, PAGE_READWRITE) == base + kPage64K);
+        CHECK(ProbeFullSpanHasCommittedBytes(va, kSpanBytes, emptyApi, allFree, allReserveOrFree));
+        CHECK(!allFree && !allReserveOrFree);
 
-        D3D12_RESOURCE_DESC swizScarlett = swizNative;
-        swizScarlett.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(0x100u | static_cast<UINT>(XG_SWIZZLE_MODE_64KB_S_X));
-        uma_upload_detail::UmaTextureTransferPlan plan{};
-        CHECK(SUCCEEDED(uma_upload_detail::BuildUmaTextureTransferPlan(
-            *dev.Get(), *swizTex.Get(), swizScarlett, &swizNative, nullptr,
-            1u, 5u, kMaxSingleUploadBytes, /*allowRenderTargetOrUav=*/false,
-            /*requireStrictDeviceHeap=*/true, plan)));
-        CHECK(!plan.linear && plan.subresourceCount == 5u && plan.firstSubresource == 1u);
-        CHECK(plan.layout != nullptr && plan.totalStagingBytes > 0ull);
+        // Committed middle page with PAGE_NOACCESS still has MEM_COMMIT backing -> MUST stay alive!
+        DWORD oldProt = 0u;
+        CHECK(VirtualProtect(base + kPage64K, static_cast<SIZE_T>(kPage64K), PAGE_NOACCESS, &oldProt));
+        CHECK(ProbeFullSpanHasCommittedBytes(va, kSpanBytes, emptyApi, allFree, allReserveOrFree));
+        CHECK(!allFree && !allReserveOrFree);
 
-        std::vector<std::byte> zeroUma(plan.layout->totalSizeBytes, std::byte{0});
-        CHECK(SUCCEEDED(uma_upload_detail::BindUmaTransferPlanSource(
-            plan, zeroUma.data(), /*skipRangeValidation=*/true, /*probeAffineLinearAlias=*/false)));
-        CHECK(uma_upload_detail::ScanUmaTransferPlanNonZero(plan, zeroUma.data(), true) == S_FALSE);
+        // Decommit middle page -> back to all MEM_RESERVE -> dead.
+        CHECK(VirtualFree(base + kPage64K, static_cast<SIZE_T>(kPage64K), MEM_DECOMMIT));
+        CHECK(!ProbeFullSpanHasCommittedBytes(va, kSpanBytes, emptyApi, allFree, allReserveOrFree));
+        CHECK(!allFree && allReserveOrFree);
 
-        std::vector<std::byte> filledUma(plan.layout->totalSizeBytes);
-        uint32_t rng = 0x51A7BEEFu;
-        for (auto& b : filledUma) {
-            rng ^= rng << 13u; rng ^= rng >> 17u; rng ^= rng << 5u;
-            b = static_cast<std::byte>(rng & 0xFFu);
-        }
-        CHECK(SUCCEEDED(uma_upload_detail::BindUmaTransferPlanSource(
-            plan, filledUma.data(), /*skipRangeValidation=*/true, /*probeAffineLinearAlias=*/false)));
-        CHECK(uma_upload_detail::ScanUmaTransferPlanNonZero(plan, filledUma.data(), true) == S_OK);
+        // Release whole reservation -> MEM_FREE -> dead with allFree == true.
+        CHECK(VirtualFree(base, 0u, MEM_RELEASE));
+        CHECK(!ProbeFullSpanHasCommittedBytes(va, kSpanBytes, emptyApi, allFree, allReserveOrFree));
+        CHECK(allFree && allReserveOrFree);
+    }
 
-        std::vector<std::byte> stagingBuf(static_cast<size_t>(plan.totalStagingBytes), std::byte{0});
-        std::unique_ptr<std::byte[]> scratch;
-        size_t scratchCap = 0u;
-        std::vector<uma_upload_detail::SubresourceDigestOutput> digests;
-        bool unreadable = false;
-        CHECK(uma_upload_detail::StageUmaTextureTransferPlan(
-            plan, filledUma.data(), stagingBuf.data(), plan.totalStagingBytes,
-            /*skipRangeValidation=*/true, scratch, scratchCap, &digests, unreadable));
-        CHECK(!unreadable && digests.size() == 5u);
-        for (size_t i = 0u; i < digests.size(); ++i) {
-            uint64_t expLo = 0ull, expHi = 0ull;
-            bool nonZero = false;
-            const UINT64 spanAddr = reinterpret_cast<UINT64>(filledUma.data()) + plan.spans[i].umaOffsetBytes;
-            CHECK(uma_upload_detail::ComputeStorageDigestGuarded(
-                plan.spans[i].storage, spanAddr, expLo, expHi, nonZero));
-            CHECK(digests[i].subresource == plan.spans[i].subresource);
-            CHECK(digests[i].digestLo == expLo && digests[i].digestHi == expHi);
+    // 2. N07 same-key ABA token, resource/hosted identity, and XMem mapGen verification.
+    {
+        const auto* resA = reinterpret_cast<const ID3D12Resource*>(uintptr_t{0x1000u});
+        const auto* resB = reinterpret_cast<const ID3D12Resource*>(uintptr_t{0x2000u});
+        const auto* hostA = reinterpret_cast<const HostedUmaTexture*>(uintptr_t{0x3000u});
+        const auto* hostB = reinterpret_cast<const HostedUmaTexture*>(uintptr_t{0x4000u});
+        CHECK(MatchesDeadVaDetachIdentity(101ull, 101ull, resA, resA, hostA, hostA, 7ull, 7ull));
+        CHECK(!MatchesDeadVaDetachIdentity(0ull, 0ull, resA, resA, hostA, hostA, 7ull, 7ull));
+        CHECK(!MatchesDeadVaDetachIdentity(101ull, 101ull, nullptr, nullptr, hostA, hostA, 7ull, 7ull));
+        CHECK(!MatchesDeadVaDetachIdentity(101ull, 102ull, resA, resA, hostA, hostA, 7ull, 7ull));
+        CHECK(!MatchesDeadVaDetachIdentity(101ull, 101ull, resA, resB, hostA, hostA, 7ull, 7ull));
+        CHECK(!MatchesDeadVaDetachIdentity(101ull, 101ull, resA, resA, hostA, hostB, 7ull, 7ull));
+        CHECK(!MatchesDeadVaDetachIdentity(101ull, 101ull, resA, resA, hostA, hostA, 7ull, 8ull));
+    }
+
+    // 3. N08 fair incremental wrap-around cursor across > 4096 live bindings + splice/erase safety.
+    {
+        constexpr UINT64 kTotalBindings = 5000ull;
+        constexpr UINT64 kDeadFirst = 4501ull;
+        constexpr UINT64 kDeadLast = 4510ull;
+        constexpr size_t kPassCap = 512u;
+
+        std::list<UINT64> lru;
+        std::unordered_map<UINT64, std::list<UINT64>::iterator> index;
+        index.reserve(static_cast<size_t>(kTotalBindings));
+        for (UINT64 k = 1ull; k <= kTotalBindings; ++k) {
+            lru.push_back(k);
+            index.emplace(k, std::prev(lru.end()));
         }
 
-        // 2. B4G4R4A4 -> R8G8B8A8 linear expansion check
-        D3D12_RESOURCE_DESC b4Native = swizNative;
-        b4Native.Width = 16u; b4Native.Height = 8u; b4Native.DepthOrArraySize = 1u; b4Native.MipLevels = 1u;
-        Microsoft::WRL::ComPtr<ID3D12Resource> b4Tex;
-        CHECK(SUCCEEDED(dev->CreateCommittedResource(
-            &defaultHeap, D3D12_HEAP_FLAG_NONE, &b4Native, D3D12_RESOURCE_STATE_COMMON,
-            nullptr, IID_PPV_ARGS(b4Tex.GetAddressOf()))));
-        D3D12_RESOURCE_DESC b4Scarlett = b4Native;
-        b4Scarlett.Format = DXGI_FORMAT_B4G4R4A4_UNORM;
-        b4Scarlett.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        uma_upload_detail::UmaTextureTransferPlan b4Plan{};
-        CHECK(SUCCEEDED(uma_upload_detail::BuildUmaTextureTransferPlan(
-            *dev.Get(), *b4Tex.Get(), b4Scarlett, &b4Native, nullptr,
-            0u, UINT_MAX, kMaxSingleUploadBytes, true, true, b4Plan)));
-        CHECK(b4Plan.linear && b4Plan.validation.expandB4G4R4A4);
-        std::vector<std::byte> b4Src(b4Plan.layout->totalSizeBytes, std::byte{0});
-        const uint16_t pixel = 0xF840u; // A=15(0xFF), R=8(0x88), G=4(0x44), B=0(0x00)
-        std::memcpy(b4Src.data() + b4Plan.spans[0].umaOffsetBytes, &pixel, sizeof(pixel));
-        CHECK(SUCCEEDED(uma_upload_detail::BindUmaTransferPlanSource(b4Plan, b4Src.data(), true, false)));
-        std::vector<std::byte> b4Dst(static_cast<size_t>(b4Plan.totalStagingBytes), std::byte{0});
-        CHECK(uma_upload_detail::StageUmaTextureTransferPlan(
-            b4Plan, b4Src.data(), b4Dst.data(), b4Plan.totalStagingBytes,
-            true, scratch, scratchCap, nullptr, unreadable));
-        CHECK(static_cast<uint8_t>(b4Dst[0]) == 0x88u && static_cast<uint8_t>(b4Dst[1]) == 0x44u &&
-              static_cast<uint8_t>(b4Dst[2]) == 0x00u && static_cast<uint8_t>(b4Dst[3]) == 0xFFu);
+        IncrementalListSweepCursor<UINT64> cursor{};
+        size_t retiredDead = 0u;
+        size_t passes = 0u;
+        while (retiredDead < (kDeadLast - kDeadFirst + 1ull) && passes < 12u) {
+            ++passes;
+            std::vector<UINT64> batch;
+            batch.reserve(kPassCap);
+            for (size_t i = 0u; i < kPassCap && i < lru.size(); ++i) {
+                UINT64 key = 0ull;
+                if (!cursor.Next(lru, key)) break;
+                batch.push_back(key);
+            }
+            for (UINT64 key : batch) {
+                const auto it = index.find(key);
+                CHECK(it != index.end());
+                if (key >= kDeadFirst && key <= kDeadLast) {
+                    cursor.AdvancePast(it->second, lru);
+                    lru.erase(it->second);
+                    index.erase(it);
+                    ++retiredDead;
+                } else if ((key % 257ull) == 0ull) {
+                    // Simulate concurrent hot LRU touch-splice while cursor is active.
+                    cursor.AdvancePast(it->second, lru);
+                    lru.splice(lru.begin(), lru, it->second);
+                }
+            }
+        }
+        CHECK(retiredDead == 10u && passes <= 10u && lru.size() == kTotalBindings - 10ull);
 
-        // 3. Boundary rejections: mismatched width, out-of-range subresource, upload heap dest
-        D3D12_RESOURCE_DESC badWidth = swizScarlett;
-        badWidth.Width = swizScarlett.Width + 1u;
-        uma_upload_detail::UmaTextureTransferPlan badPlan{};
-        CHECK(uma_upload_detail::BuildUmaTextureTransferPlan(
-            *dev.Get(), *swizTex.Get(), badWidth, &swizNative, nullptr,
-            0u, UINT_MAX, kMaxSingleUploadBytes, true, true, badPlan) == E_INVALIDARG);
-        CHECK(uma_upload_detail::BuildUmaTextureTransferPlan(
-            *dev.Get(), *swizTex.Get(), swizScarlett, &swizNative, nullptr,
-            8u, 1u, kMaxSingleUploadBytes, true, true, badPlan) == E_INVALIDARG);
-        D3D12_RESOURCE_DESC bufDesc{};
-        bufDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        bufDesc.Width = 256u; bufDesc.Height = 1u; bufDesc.DepthOrArraySize = 1u;
-        bufDesc.MipLevels = 1u; bufDesc.SampleDesc = {1u, 0u};
-        bufDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        Microsoft::WRL::ComPtr<ID3D12Resource> uploadBuf;
-        CHECK(SUCCEEDED(dev->CreateCommittedResource(
-            &uploadHeap, D3D12_HEAP_FLAG_NONE, &bufDesc, D3D12_RESOURCE_STATE_GENERIC_READ,
-            nullptr, IID_PPV_ARGS(uploadBuf.GetAddressOf()))));
-        CHECK(!uma_upload_detail::IsUploadableTextureDestinationHeap(*uploadBuf.Get(), false));
-        CHECK(!uma_upload_detail::IsUploadableTextureDestinationHeap(*uploadBuf.Get(), true));
+        // Explicit edge check: AdvancePast on exact cursor target (middle and tail).
+        std::list<UINT64> tiny{10ull, 20ull, 30ull};
+        IncrementalListSweepCursor<UINT64> tinyCursor{};
+        UINT64 out = 0ull;
+        CHECK(tinyCursor.Next(tiny, out) && out == 10ull && tinyCursor.valid && *tinyCursor.pos == 20ull);
+        auto it20 = std::next(tiny.begin());
+        tinyCursor.AdvancePast(it20, tiny);
+        tiny.erase(it20);
+        CHECK(tinyCursor.valid && *tinyCursor.pos == 30ull);
+        auto it30 = std::prev(tiny.end());
+        tinyCursor.AdvancePast(it30, tiny);
+        tiny.erase(it30);
+        CHECK(!tinyCursor.valid);
+        CHECK(tinyCursor.Next(tiny, out) && out == 10ull);
+    }
 
-        uploadBuf.Reset();
-        b4Tex.Reset();
-        swizTex.Reset();
-        std::puts("PASS: unified Texture Transfer Plan, staging digests, B4G4R4A4 expansion and boundary rejections.");
+    std::puts("PASS: N07 full-span dead-VA probe + ABA guard and N08 fair >4096 sweep cursor verified.");
+}
 
-        // 4. V1 pinned format / small critical texture policy, V2 per-mip foreign overlap guard,
-        //    and real-GPU D3D12 Tier 2+ Reserved Resource 64 KiB tiled streaming lifecycle.
-        {
+static void CheckPinnedPolicyAndContentStoreGpu(ID3D12Device* dev) {
+    using namespace pc_compat;
+    CHECK(dev != nullptr);
+    // 4. V2 per-mip foreign overlap guard, stand-in SRV format mapping,
+    //    UmaAuxiliaryQueueWaitRegistry, TextureContentStore, and N06 dead 1D/Cube/3D/HDR retirement.
+    {
             using namespace pc_compat::srv_backing;
-
-            // V1 deferral bypass: Phase 6 parity -- only A8_UNORM glyph atlases bypass lazyWorldTextures_.
-            CHECK(IsImmediateUmaDeferralBypassFormat(DXGI_FORMAT_A8_UNORM, DXGI_FORMAT_A8_UNORM));
-            CHECK(!IsImmediateUmaDeferralBypassFormat(DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_BC4_TYPELESS));
-            CHECK(!IsImmediateUmaDeferralBypassFormat(DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16_TYPELESS));
-            CHECK(!IsImmediateUmaDeferralBypassFormat(DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT));
-            CHECK(!IsImmediateUmaDeferralBypassFormat(DXGI_FORMAT_R8G8B8A8_UINT, DXGI_FORMAT_R8G8B8A8_UINT));
-            CHECK(!IsImmediateUmaDeferralBypassFormat(DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC7_TYPELESS));
-
-            // V1 eviction pinning: A8_UNORM & integer formats are unconditionally pinned;
-            // data/heightmap/mask/LUT formats are pinned only when small (<= 256 KiB total),
-            // while multi-MB world maps stream via 64 KiB Reserved tiles (zero gray).
-            CHECK(IsPinnedUmaTextureFormat(DXGI_FORMAT_A8_UNORM, DXGI_FORMAT_A8_UNORM));
-            CHECK(IsPinnedUmaTextureFormat(DXGI_FORMAT_R8G8B8A8_UINT, DXGI_FORMAT_R8G8B8A8_UINT));
-            CHECK(IsPinnedUmaTextureFormat(DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_TYPELESS));
-            CHECK(!IsPinnedUmaTextureFormat(DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_BC4_TYPELESS));
-            CHECK(!IsPinnedUmaTextureFormat(DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16_FLOAT));
-            CHECK(!IsPinnedUmaTextureFormat(DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC7_TYPELESS));
-
-            CHECK(IsDataOrMaskUmaFormat(DXGI_FORMAT_R8_UNORM));
-            CHECK(IsDataOrMaskUmaFormat(DXGI_FORMAT_R16_UNORM));
-            CHECK(IsDataOrMaskUmaFormat(DXGI_FORMAT_R16_FLOAT));
-            CHECK(IsDataOrMaskUmaFormat(DXGI_FORMAT_R32_FLOAT));
-            CHECK(IsDataOrMaskUmaFormat(DXGI_FORMAT_R8G8_UNORM));
-            CHECK(IsDataOrMaskUmaFormat(DXGI_FORMAT_R16G16_FLOAT));
-            CHECK(IsDataOrMaskUmaFormat(DXGI_FORMAT_BC4_UNORM));
-            CHECK(IsDataOrMaskUmaFormat(DXGI_FORMAT_R9G9B9E5_SHAREDEXP));
-            CHECK(IsDataOrMaskUmaFormat(DXGI_FORMAT_R16G16B16A16_FLOAT));
-            CHECK(!IsDataOrMaskUmaFormat(DXGI_FORMAT_BC7_UNORM));
-            CHECK(!IsDataOrMaskUmaFormat(DXGI_FORMAT_BC1_UNORM));
-            CHECK(!IsDataOrMaskUmaFormat(DXGI_FORMAT_BC3_UNORM));
-            CHECK(!IsDataOrMaskUmaFormat(DXGI_FORMAT_BC5_UNORM));
-            CHECK(!IsDataOrMaskUmaFormat(DXGI_FORMAT_R8G8B8A8_UNORM));
-
-            // Small critical textures (<=256 KiB uncompressed, <=64 KiB BC) stay pinned.
-            CHECK(IsSmallCriticalUmaTexture(256u, 256u, 1u, 4u, 1u, false));
-            CHECK(!IsSmallCriticalUmaTexture(512u, 512u, 1u, 4u, 1u, false));
-            CHECK(IsSmallCriticalUmaTexture(256u, 256u, 1u, 16u, 4u, true));
-            CHECK(!IsSmallCriticalUmaTexture(1024u, 1024u, 1u, 16u, 4u, true));
-
-            // Combined eviction policy: small data/masks pinned, multi-MB world maps NOT pinned.
-            CHECK(ShouldPinUmaTextureFromEviction(
-                DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_UINT, 4ull << 20u, 1024u, 1024u, 1u, 4u, 1u, false));
-            CHECK(ShouldPinUmaTextureFromEviction(
-                DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16_TYPELESS, 128ull << 10u, 256u, 256u, 1u, 2u, 1u, false));
-            CHECK(ShouldPinUmaTextureFromEviction(
-                DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_BC4_TYPELESS, 128ull << 10u, 512u, 512u, 1u, 8u, 4u, true));
-            CHECK(ShouldPinUmaTextureFromEviction(
-                DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC7_TYPELESS, 64ull << 10u, 256u, 256u, 1u, 16u, 4u, true));
-            CHECK(!ShouldPinUmaTextureFromEviction(
-                DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_BC4_TYPELESS, 512ull << 10u, 1024u, 1024u, 1u, 8u, 4u, true));
-            CHECK(!ShouldPinUmaTextureFromEviction(
-                DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, 8ull << 20u, 1024u, 1024u, 1u, 8u, 1u, false));
-            CHECK(!ShouldPinUmaTextureFromEviction(
-                DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16_TYPELESS, 2ull << 20u, 1024u, 1024u, 1u, 2u, 1u, false));
-            CHECK(!ShouldPinUmaTextureFromEviction(
-                DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC7_TYPELESS, 1ull << 20u, 1024u, 1024u, 1u, 16u, 4u, true));
 
             // V2: per-mip foreign overlap guard skips overlapped top mips without rejecting resident tail.
             D3D12_RESOURCE_DESC streamDesc{};
@@ -3491,158 +3721,209 @@ int main(int argc, char** argv) {
                 }
             }
 
-            // Real D3D12 Tier 2+ Reserved Resource 64 KiB tiled streaming lifecycle.
-            D3D12_FEATURE_DATA_D3D12_OPTIONS d3dOpts{};
-            const bool hasTier2 = SUCCEEDED(dev->CheckFeatureSupport(
-                D3D12_FEATURE_D3D12_OPTIONS, &d3dOpts, sizeof(d3dOpts))) &&
-                d3dOpts.TiledResourcesTier >= D3D12_TILED_RESOURCES_TIER_2;
-            if (!hasTier2 || !UmaReservedTilePool::IsEnvEnabled()) {
-                std::puts("SKIP: adapter lacks TiledResourcesTier2 or PC_COMPAT_D3D12_RESERVED_TEXTURES=0.");
-            } else {
-                struct LodListener {
-                    UINT calls = 0u;
-                    ID3D12Resource* lastRes = nullptr;
-                    UINT lastPrev = 0u;
-                    UINT lastNew = 0u;
-                } listener{};
-                ReservedTextureLodRegistry::Instance().Register(
-                    &listener,
-                    +[](void* ctx, ID3D12Resource* res, UINT prevMip, UINT newMip) noexcept {
-                        auto& l = *static_cast<LodListener*>(ctx);
-                        ++l.calls;
-                        l.lastRes = res;
-                        l.lastPrev = prevMip;
-                        l.lastNew = newMip;
-                    });
-
-                auto& tilePool = UmaReservedTilePool::Instance();
-                D3D12_RESOURCE_DESC nativeTexDesc{};
-                nativeTexDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-                nativeTexDesc.Width = 1024u;
-                nativeTexDesc.Height = 1024u;
-                nativeTexDesc.DepthOrArraySize = 1u;
-                nativeTexDesc.MipLevels = 11u;
-                nativeTexDesc.Format = DXGI_FORMAT_BC7_UNORM;
-                nativeTexDesc.SampleDesc = {1u, 0u};
-                nativeTexDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-                nativeTexDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
-                CHECK(tilePool.IsEligibleAndSupported(dev.Get(), nativeTexDesc, streamLay.totalSizeBytes));
-
+            // P0-M2: Verify UmaAuxiliaryQueueWaitRegistry fan-out + TextureContentStore
+            // live dedup, COW detach, unreferenced kept LRU promotion, and kept-only trim.
+            {
+                auto& auxReg = uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance();
                 Microsoft::WRL::ComPtr<ID3D12CommandQueue> consumerQueue;
                 const D3D12_COMMAND_QUEUE_DESC cqd{
                     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL,
                     D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
                 CHECK(SUCCEEDED(dev->CreateCommandQueue(&cqd, IID_PPV_ARGS(consumerQueue.GetAddressOf()))));
 
-                // Auxiliary queue-wait hook must fire on QueueGpuWaitLatest and
-                // QueueGpuWaitForResource even before any Reserved texture is created.
-                {
-                    static ID3D12CommandQueue* s_lastAuxQueue = nullptr;
-                    static UINT s_auxWaitCalls = 0u;
-                    s_lastAuxQueue = nullptr;
-                    s_auxWaitCalls = 0u;
-                    const auto previous = tilePool.RegisterAuxiliaryQueueWait([](ID3D12CommandQueue* q) noexcept {
-                        s_lastAuxQueue = q;
-                        ++s_auxWaitCalls;
-                        return S_OK;
-                    });
-                    CHECK(SUCCEEDED(tilePool.QueueGpuWaitLatest(consumerQueue.Get())));
-                    CHECK(s_auxWaitCalls == 1u && s_lastAuxQueue == consumerQueue.Get());
-                    CHECK(SUCCEEDED(tilePool.QueueGpuWaitForResource(nullptr, consumerQueue.Get())));
-                    CHECK(s_auxWaitCalls == 2u && s_lastAuxQueue == consumerQueue.Get());
-                    tilePool.RegisterAuxiliaryQueueWait(previous);
+                static ID3D12CommandQueue* s_auxQueueA = nullptr;
+                static UINT s_auxCallsA = 0u;
+                static UINT s_auxCallsB = 0u;
+                static std::atomic<UINT> s_submitCalls{0u};
+                s_auxQueueA = nullptr;
+                s_auxCallsA = 0u;
+                s_auxCallsB = 0u;
+                s_submitCalls.store(0u, std::memory_order_relaxed);
+                const auto waitFnA = +[](ID3D12CommandQueue* q) noexcept {
+                    s_auxQueueA = q;
+                    ++s_auxCallsA;
+                    return S_OK;
+                };
+                const auto waitFnB = +[](ID3D12CommandQueue*) noexcept {
+                    ++s_auxCallsB;
+                    return S_OK;
+                };
+                const auto submitFn = +[]() noexcept {
+                    s_submitCalls.fetch_add(1u, std::memory_order_relaxed);
+                };
+                CHECK(auxReg.RegisterAuxiliaryQueueWait(waitFnA));
+                CHECK(auxReg.RegisterAuxiliaryQueueWait(waitFnA)); // idempotent dedup
+                CHECK(auxReg.RegisterAuxiliaryQueueWait(waitFnB));
+                CHECK(auxReg.RegisterAsyncSubmitNotify(submitFn));
+                CHECK(SUCCEEDED(auxReg.QueueGpuWaitLatest(consumerQueue.Get())));
+                CHECK(s_auxQueueA == consumerQueue.Get() && s_auxCallsA == 1u && s_auxCallsB == 1u);
+                auxReg.NotifyAsyncSubmit();
+                CHECK(s_submitCalls.load(std::memory_order_relaxed) == 1u);
+                auxReg.UnregisterAuxiliaryQueueWait(waitFnA);
+                auxReg.UnregisterAuxiliaryQueueWait(waitFnB);
+                auxReg.UnregisterAsyncSubmitNotify(submitFn);
+
+                auto& store = srv_backing::TextureContentStore::Instance();
+                int ownerTag = 0;
+                const D3D12_HEAP_PROPERTIES defHeap{
+                    D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                    D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+                D3D12_RESOURCE_DESC texDesc{};
+                texDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                texDesc.Width = 256u;
+                texDesc.Height = 256u;
+                texDesc.DepthOrArraySize = 1u;
+                texDesc.MipLevels = 9u;
+                texDesc.Format = DXGI_FORMAT_BC7_UNORM;
+                texDesc.SampleDesc = {1u, 0u};
+                const UINT64 texBytes = dev->GetResourceAllocationInfo(0u, 1u, &texDesc).SizeInBytes;
+                Microsoft::WRL::ComPtr<ID3D12Resource> nativeTex;
+                CHECK(SUCCEEDED(dev->CreateCommittedResource(
+                    &defHeap, D3D12_HEAP_FLAG_NONE, &texDesc, D3D12_RESOURCE_STATE_COMMON,
+                    nullptr, IID_PPV_ARGS(nativeTex.GetAddressOf()))));
+
+                srv_backing::TextureContentKey ck{};
+                ck.owner = &ownerTag;
+                ck.dimension = static_cast<UINT>(texDesc.Dimension);
+                ck.width = static_cast<UINT>(texDesc.Width);
+                ck.height = texDesc.Height;
+                ck.depthOrArray = texDesc.DepthOrArraySize;
+                ck.fullMipLevels = texDesc.MipLevels;
+                ck.createFormat = static_cast<UINT>(texDesc.Format);
+                ck.scarlettFormat = static_cast<UINT>(texDesc.Format);
+                ck.allocatedBaseMip = 0u;
+                ck.digestLo = 0x1122334455667788ull;
+                ck.digestHi = 0x99AABBCCDDEEFF00ull;
+
+                std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> dropped;
+                UINT64 droppedBytes = 0ull;
+                auto hosted1 = store.RegisterNewHosted(
+                    &ownerTag, dev, nativeTex, texBytes, 0u, texDesc.MipLevels,
+                    &ck, 10ull, dropped, droppedBytes);
+                CHECK(hosted1 && !hosted1->IsShared() && dropped.empty() && droppedBytes == 0ull);
+                CHECK(!store.IsResourceShared(nativeTex.Get()));
+
+                // Live dedup: second VA with identical content shares ONE GPU resource.
+                std::shared_ptr<srv_backing::HostedUmaTexture> hosted2;
+                bool wasKept = true;
+                CHECK(store.AcquireByContentKey(ck, 11ull, hosted2, wasKept));
+                CHECK(!wasKept && hosted2.get() == hosted1.get() && hosted1->IsShared());
+                CHECK(store.IsResourceShared(nativeTex.Get()));
+                auto st = store.SnapshotStats(&ownerTag);
+                CHECK(st.liveHostedCount == 1ull && st.liveBindingCount == 2ull &&
+                      st.sharedBindingCount == 1ull && st.liveBytes == texBytes &&
+                      st.dedupHitsLive == 1ull && st.dedupBytesSaved == texBytes);
+
+                // COW detach of first binding keeps second binding live & untouched.
+                bool unref = true, enteredKept = true;
+                store.ReleaseBinding(hosted1, 12ull, texBytes * 4ull, true, dropped, droppedBytes, unref, enteredKept);
+                CHECK(!unref && !enteredKept && !hosted2->IsShared() && dropped.empty());
+
+                // Detach of final binding moves resource into unreferenced kept LRU (0 live bytes).
+                store.ReleaseBinding(hosted2, 13ull, texBytes * 4ull, true, dropped, droppedBytes, unref, enteredKept);
+                CHECK(unref && enteredKept && dropped.empty());
+                st = store.SnapshotStats(&ownerTag);
+                CHECK(st.liveHostedCount == 0ull && st.liveBytes == 0ull &&
+                      st.keptCount == 1ull && st.keptBytes == texBytes);
+
+                // Reload at new VA promotes directly from kept LRU with zero allocation.
+                std::shared_ptr<srv_backing::HostedUmaTexture> hosted3;
+                CHECK(store.AcquireByContentKey(ck, 14ull, hosted3, wasKept));
+                CHECK(wasKept && hosted3->resource.Get() == nativeTex.Get());
+                st = store.SnapshotStats(&ownerTag);
+                CHECK(st.liveHostedCount == 1ull && st.keptCount == 0ull && st.dedupHitsKept == 1ull);
+
+                // Return to kept and verify safe-age TrimKeptForOwner drops aged entry cleanly.
+                store.ReleaseBinding(hosted3, 20ull, texBytes * 4ull, true, dropped, droppedBytes, unref, enteredKept);
+                CHECK(unref && enteredKept);
+                std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> immDrops;
+                std::vector<std::pair<Microsoft::WRL::ComPtr<ID3D12Resource>, UINT64>> retireDrops;
+                UINT64 immDropBytes = 0ull;
+                store.TrimKeptForOwner(&ownerTag, 0ull, 25ull, 4ull, immDrops, immDropBytes, retireDrops);
+                CHECK(immDrops.size() == 1u && immDropBytes == texBytes && retireDrops.empty());
+                immDrops.clear();
+
+                // N06: Dead unmapped 1D / CubeMap / 3D / HDR (nonDowngradable) textures preserve
+                // live siblings while shared, and retire into kept/free when their final VA detaches.
+                struct NonDowngradableRetireCase {
+                    D3D12_RESOURCE_DIMENSION dim;
+                    UINT64 width;
+                    UINT height;
+                    UINT16 depthOrArray;
+                    DXGI_FORMAT fmt;
+                    UINT64 digestSeed;
+                };
+                static constexpr NonDowngradableRetireCase kRetireCases[] = {
+                    {D3D12_RESOURCE_DIMENSION_TEXTURE1D, 256u, 1u, 1u, DXGI_FORMAT_R8G8B8A8_UNORM, 0x101ull},
+                    {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 64u, 64u, 6u, DXGI_FORMAT_BC7_UNORM, 0x202ull},
+                    {D3D12_RESOURCE_DIMENSION_TEXTURE3D, 16u, 16u, 16u, DXGI_FORMAT_R8G8B8A8_UNORM, 0x303ull},
+                    {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 64u, 64u, 1u, DXGI_FORMAT_BC6H_UF16, 0x404ull},
+                };
+                for (const auto& rc : kRetireCases) {
+                    D3D12_RESOURCE_DESC d{};
+                    d.Dimension = rc.dim;
+                    d.Width = rc.width;
+                    d.Height = rc.height;
+                    d.DepthOrArraySize = rc.depthOrArray;
+                    d.MipLevels = 1u;
+                    d.Format = rc.fmt;
+                    d.SampleDesc = {1u, 0u};
+                    const UINT64 bytes = dev->GetResourceAllocationInfo(0u, 1u, &d).SizeInBytes;
+                    CHECK(bytes > 0ull);
+                    Microsoft::WRL::ComPtr<ID3D12Resource> res;
+                    CHECK(SUCCEEDED(dev->CreateCommittedResource(
+                        &defHeap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COMMON,
+                        nullptr, IID_PPV_ARGS(res.GetAddressOf()))));
+                    srv_backing::TextureContentKey key{};
+                    key.owner = &ownerTag;
+                    key.dimension = static_cast<UINT>(d.Dimension);
+                    key.width = static_cast<UINT>(d.Width);
+                    key.height = d.Height;
+                    key.depthOrArray = d.DepthOrArraySize;
+                    key.fullMipLevels = d.MipLevels;
+                    key.createFormat = static_cast<UINT>(d.Format);
+                    key.scarlettFormat = static_cast<UINT>(d.Format);
+                    key.allocatedBaseMip = 0u;
+                    key.digestLo = rc.digestSeed;
+                    key.digestHi = rc.digestSeed ^ 0xA5A5A5A5A5A5A5A5ull;
+
+                    dropped.clear();
+                    droppedBytes = 0ull;
+                    auto hA = store.RegisterNewHosted(&ownerTag, dev, res, bytes, 0u, 1u, &key, 30ull, dropped, droppedBytes);
+                    CHECK(hA != nullptr && dropped.empty());
+                    std::shared_ptr<srv_backing::HostedUmaTexture> hB;
+                    CHECK(store.AcquireByContentKey(key, 31ull, hB, wasKept) && !wasKept && hB.get() == hA.get());
+                    // First dead VA detaches -> sibling VA stays live.
+                    store.ReleaseBinding(hA, 32ull, bytes * 2ull, true, dropped, droppedBytes, unref, enteredKept);
+                    CHECK(!unref && !enteredKept && !hB->IsShared());
+                    auto stMid = store.SnapshotStats(&ownerTag);
+                    CHECK(stMid.liveHostedCount == 1ull && stMid.liveBytes == bytes && stMid.keptCount == 0ull);
+                    // Final dead VA detaches -> retires cleanly into kept and trims to 0 bytes.
+                    store.ReleaseBinding(hB, 33ull, bytes * 2ull, true, dropped, droppedBytes, unref, enteredKept);
+                    CHECK(unref && enteredKept);
+                    auto stAfter = store.SnapshotStats(&ownerTag);
+                    CHECK(stAfter.liveHostedCount == 0ull && stAfter.liveBytes == 0ull &&
+                          stAfter.keptCount == 1ull && stAfter.keptBytes == bytes);
+                    immDrops.clear();
+                    retireDrops.clear();
+                    immDropBytes = 0ull;
+                    store.TrimKeptForOwner(&ownerTag, 0ull, 40ull, 4ull, immDrops, immDropBytes, retireDrops);
+                    CHECK(immDrops.size() == 1u && immDropBytes == bytes && retireDrops.empty());
+                    immDrops.clear();
                 }
 
-                // Async-submit notifications follow successfully signaled tile mappings.
-                static std::atomic<UINT> s_tileAsyncSubmits{0u};
-                s_tileAsyncSubmits.store(0u, std::memory_order_relaxed);
-                tilePool.RegisterAsyncSubmitNotify([]() noexcept {
-                    s_tileAsyncSubmits.fetch_add(1u, std::memory_order_relaxed);
-                });
-
-                Microsoft::WRL::ComPtr<ID3D12Resource> reservedTex;
-                UINT mappedBase = 0u, tailBase = 0u;
-                UINT64 mappedBytes = 0ull;
-                CHECK(SUCCEEDED(tilePool.CreateReservedTexture(
-                    dev.Get(), nativeTexDesc, 4u, reservedTex, mappedBase, tailBase, mappedBytes)));
-                const UINT submitsAfterCreate = s_tileAsyncSubmits.load(std::memory_order_relaxed);
-                CHECK(submitsAfterCreate >= 1u);
-                CHECK(reservedTex != nullptr && tailBase > 0u && tailBase < nativeTexDesc.MipLevels);
-                CHECK(mappedBase == 4u && mappedBytes >= UmaReservedTilePool::kTileBytes);
-                CHECK(tilePool.IsReservedTexture(reservedTex.Get()));
-                CHECK(SUCCEEDED(tilePool.QueueGpuWaitForResource(reservedTex.Get(), consumerQueue.Get())));
-                CHECK(SUCCEEDED(tilePool.QueueGpuWaitLatest(consumerQueue.Get())));
-                UINT queriedBase = 99u;
-                CHECK(tilePool.TryGetMappedBaseMip(reservedTex.Get(), queriedBase) && queriedBase == mappedBase);
-                const auto statsCreated = tilePool.SnapshotStats();
-                CHECK(statsCreated.liveMappedBytes >= mappedBytes &&
-                      statsCreated.liveHeapBytes >= UmaReservedTilePool::kTailTileHeapBytes);
-
-                // Upgrade from initial mappedBase -> mip 0 and commit LOD clamp notification.
-                const UINT physMappedBase = (std::min)(4u, tailBase);
-                if (physMappedBase > 0u) {
-                    UINT oldBase = 99u;
-                    UINT64 addedBytes = 0ull;
-                    bool needsUpload = false;
-                    CHECK(tilePool.MapMipsForUpgrade(
-                        reservedTex.Get(), 0u, oldBase, addedBytes, needsUpload) == S_OK);
-                    CHECK(oldBase == physMappedBase && addedBytes > 0ull && needsUpload);
-                    CHECK(tilePool.SnapshotStats().liveHeapBytes >=
-                          UmaReservedTilePool::kTailTileHeapBytes + UmaReservedTilePool::kTileHeapBytes);
-                    CHECK(s_tileAsyncSubmits.load(std::memory_order_relaxed) > submitsAfterCreate);
-                    CHECK(SUCCEEDED(tilePool.QueueGpuWaitForResource(reservedTex.Get(), consumerQueue.Get())));
-                    CHECK(tilePool.TryGetMappedBaseMip(reservedTex.Get(), queriedBase) && queriedBase == mappedBase);
-                    tilePool.CommitUpgradedLod(reservedTex.Get(), mappedBase, 0u);
-                    CHECK(listener.calls == 1u && listener.lastRes == reservedTex.Get() &&
-                          listener.lastPrev == mappedBase && listener.lastNew == 0u);
-                    CHECK(tilePool.TryGetMappedBaseMip(reservedTex.Get(), queriedBase) && queriedBase == 0u);
-
-                    // Demote to tail, then cancel pending unmap before the 3-frame grace window expires.
-                    UINT demotedTail = 0u;
-                    UINT64 demotedBytes = 0ull;
-                    CHECK(tilePool.DemoteTopMipsToTail(reservedTex.Get(), 10ull, demotedTail, demotedBytes));
-                    CHECK(demotedTail == tailBase && demotedBytes > 0ull);
-                    CHECK(listener.calls == 2u && listener.lastPrev == 0u && listener.lastNew == tailBase);
-                    CHECK(tilePool.TryGetMappedBaseMip(reservedTex.Get(), queriedBase) && queriedBase == tailBase);
-                    CHECK(tilePool.DrainPendingUnmaps(dev.Get(), 11ull, false) == 0ull);
-
-                    UINT cancelOld = 0u;
-                    UINT64 cancelAdded = 0ull;
-                    bool cancelNeedsUpload = true;
-                    CHECK(tilePool.MapMipsForUpgrade(
-                        reservedTex.Get(), 0u, cancelOld, cancelAdded, cancelNeedsUpload) == S_OK);
-                    CHECK(!cancelNeedsUpload && cancelAdded == demotedBytes);
-                    CHECK(tilePool.TryGetMappedBaseMip(reservedTex.Get(), queriedBase) && queriedBase == 0u);
-
-                    // Demote again and verify non-blocking COPY-queue drain frees top tiles at frame +3.
-                    CHECK(tilePool.DemoteTopMipsToTail(reservedTex.Get(), 20ull, demotedTail, demotedBytes));
-                    CHECK(tilePool.DrainPendingUnmaps(dev.Get(), 22ull, false) == 0ull);
-                    UINT64 drainedAsync = tilePool.DrainPendingUnmaps(dev.Get(), 23ull, false);
-                    if (drainedAsync < demotedBytes) {
-                        CHECK(SUCCEEDED(tilePool.WaitForTileQueueIdle(dev.Get())));
-                        drainedAsync += tilePool.DrainPendingUnmaps(dev.Get(), 23ull, false);
-                    }
-                    CHECK(drainedAsync == demotedBytes);
-                    CHECK(tilePool.TryGetMappedBaseMip(reservedTex.Get(), queriedBase) && queriedBase == tailBase);
-                }
-
-                tilePool.RegisterAsyncSubmitNotify(nullptr);
-                CHECK(tilePool.ReleaseTexture(reservedTex.Get()) >= UmaReservedTilePool::kTileBytes);
-                CHECK(!tilePool.IsReservedTexture(reservedTex.Get()));
-                CHECK(SUCCEEDED(tilePool.WaitForTileQueueIdle(dev.Get())));
-                reservedTex.Reset();
-                consumerQueue.Reset();
-                tilePool.ReleaseForDevice(dev.Get());
-                const auto statsClean = tilePool.SnapshotStats();
-                CHECK(statsClean.liveHeapBytes == 0ull && statsClean.liveMappedBytes == 0ull);
-                ReservedTextureLodRegistry::Instance().Unregister(&listener);
-                std::puts("PASS: V1/V2 texture residency policy and Tier 2+ Reserved Resource 64 KiB tile streaming.");
+                store.RemoveOwner(&ownerTag);
+                std::puts("PASS: P0-M2 UmaAuxiliaryQueueWaitRegistry, TextureContentStore, and N06 1D/Cube/3D/HDR retirement.");
             }
         }
+}
 
-        // Verify async pooled UploadBufferNow with non-zero staging sub-allocation offsets.
+// Verify async pooled UploadBufferNow with non-zero staging sub-allocation offsets.
+static void CheckAsyncImmediateUploaderGpu(ID3D12Device* dev) {
+    using namespace pc_compat;
+    CHECK(dev != nullptr);
         {
-            auto uploader = ScarlettUmaUploader::Create(dev.Get());
+            auto uploader = ScarlettUmaUploader::Create(dev);
             CHECK(uploader != nullptr);
             uma_upload::RegisterAsyncImmediateUploader(uploader);
 
@@ -3677,14 +3958,14 @@ int main(int argc, char** argv) {
                 }
             }
 
-            auto& pool = srv_backing::UmaReservedTilePool::Instance();
+            auto& auxPool = uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance();
             static ID3D12CommandQueue* observedQueue = nullptr;
             static HRESULT injectedWait = S_OK;
             const auto observeWait = +[](ID3D12CommandQueue* queue) noexcept {
                 observedQueue = queue;
                 return injectedWait;
             };
-            const auto previousWait = pool.RegisterAuxiliaryQueueWait(observeWait);
+            CHECK(auxPool.RegisterAuxiliaryQueueWait(observeWait));
             const auto upload = [&](UINT index, const uint8_t* bytes, UINT64 offset, UINT64 size) {
                 observedQueue = nullptr;
                 return uploader->UploadBufferNow(
@@ -3750,7 +4031,7 @@ int main(int argc, char** argv) {
             CHECK(ring.nextCopySlot == nextCopySlot && ring.copySlots[nextCopySlot].list);
             const HRESULT rejectedWait = uma_upload::WaitPendingAsyncUploadsOnQueue(verifyQ.Get());
             injectedWait = S_OK;
-            pool.RegisterAuxiliaryQueueWait(previousWait);
+            auxPool.UnregisterAuxiliaryQueueWait(observeWait);
             const auto finalDirectRetained = retainedSlots(ring.slots);
             const auto finalCopyRetained = retainedSlots(ring.copySlots);
             const UINT64 finalHeldBytes = uma_upload_detail::ComputeUniqueRetainedStagingBytes(
@@ -3769,16 +4050,16 @@ int main(int argc, char** argv) {
             CHECK(ring.maxSubmittedFenceValue > directFence && ring.maxSubmittedCopyFenceValue > copyFence);
 
             // The unregistered uploader exercises the separate synchronous recorder.
-            const auto syncUploader = ScarlettUmaUploader::Create(dev.Get());
+            const auto syncUploader = ScarlettUmaUploader::Create(dev);
             CHECK(syncUploader);
             const UINT64 syncUploaded = syncUploader->SnapshotStats().buffersUploaded;
-            const auto previousSyncWait = pool.RegisterAuxiliaryQueueWait(observeWait);
+            CHECK(auxPool.RegisterAuxiliaryQueueWait(observeWait));
             observedQueue = nullptr;
             injectedWait = DXGI_ERROR_INVALID_CALL;
             const HRESULT syncReject = syncUploader->UploadBufferNow(*dstBufs[2].Get(),
                 rejectedBytes.data(), kBufBytes, 0ull, D3D12_RESOURCE_STATE_COMMON);
             injectedWait = S_OK;
-            pool.RegisterAuxiliaryQueueWait(previousSyncWait);
+            auxPool.UnregisterAuxiliaryQueueWait(observeWait);
             CHECK(syncReject == DXGI_ERROR_INVALID_CALL);
             CHECK(syncUploader->SnapshotStats().buffersUploaded == syncUploaded);
             CHECK(observedQueue && observedQueue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT);
@@ -3817,9 +4098,12 @@ int main(int argc, char** argv) {
             }
             std::puts("PASS: immediate Direct and Copy rings preserve retention after a failed wait, and all upload paths preserve buffer bytes.");
         }
+}
 
-        // Verify ForEachWcStreamBlock produces identical byte/block streams when split on
-        // 4 KiB chunk boundaries vs single whole-span traversal across aligned and unaligned sizes.
+// Verify ForEachWcStreamBlock produces identical byte/block streams when split on
+// 4 KiB chunk boundaries vs single whole-span traversal across aligned and unaligned sizes.
+static void CheckChunkedWcStreamingDigest() {
+    using namespace pc_compat;
         {
             std::vector<std::byte> srcBuf(65536u + 64u);
             uint32_t seed = 0x5A3C96E1u;
@@ -3905,9 +4189,12 @@ int main(int argc, char** argv) {
             }
             std::puts("PASS: 4 KiB chunked WC streaming digest matches whole-span traversal bit-for-bit");
         }
+}
 
-        // Verify R28 tiled TEXTURE1D layout + detile parity against thin TEXTURE2D (Height==1, y==0)
-        // across all 14 verified Standard and XOR swizzle modes, 5 BPEs, mip chains, and array slices.
+// Verify R28 tiled TEXTURE1D layout + detile parity against thin TEXTURE2D (Height==1, y==0)
+// across all 14 verified Standard and XOR swizzle modes, 5 BPEs, mip chains, and array slices.
+static void CheckTiled1dParity() {
+    using namespace pc_compat;
         {
             const D3D12_RESOURCE_DESC undef1d{
                 D3D12_RESOURCE_DIMENSION_TEXTURE1D, 0ull, 256ull, 1u, 1u, 1u,
@@ -4012,16 +4299,144 @@ int main(int argc, char** argv) {
             }
             std::printf("PASS: R28 tiled TEXTURE1D layout + detile parity verified (%u cases, 100%% 2D H=1 match)\n", checked1d);
         }
+}
 
+int main(int argc, char** argv) {
+    namespace tr = pc_compat::test_runner;
+
+    HMODULE d3d12Mod = nullptr;
+    Microsoft::WRL::ComPtr<ID3D12Device> dev;
+
+    auto wrapVoid = [](auto fn) {
+        return [fn](const tr::CaseContext&) -> tr::CaseResult {
+            fn();
+            return tr::CaseResult::Pass();
+        };
+    };
+
+    const std::vector<tr::CaseSpec> cases = {
+        {"mixed_uma_read", "xmem", nullptr, tr::kDepXmem, true, false, false,
+         "Mixed direct/peer XMem UMA read and XMem middle-page full-span probe",
+         [](const tr::CaseContext& ctx) { return CheckMixedUmaRead(ctx); }},
+        {"multi_region_uma_interval_cache", "cpu", nullptr, tr::kDepCpu, true, true, false,
+         "Multi-region RO/RW UMA interval cache hit and SEH fault invalidation",
+         wrapVoid(CheckMultiRegionUmaIntervalCache)},
+        {"streaming_digest", "cpu", nullptr, tr::kDepCpu, true, true, false,
+         "Chunk-invariant streaming UMA payload digest parity",
+         wrapVoid(CheckStreamingDigest)},
+        {"sparse_resident_volume", "cpu", nullptr, tr::kDepCpu, true, true, false,
+         "Sparse volume packed transfer excluding guarded inter-mip holes",
+         wrapVoid(CheckSparseResidentVolume)},
+        {"decode_and_residency_helpers", "cpu", nullptr, tr::kDepCpu, true, true, false,
+         "Decode, residency, format, and XCRDAPI helper contracts",
+         wrapVoid(CheckPhase14DecodeAndResidencyHelpers)},
+        {"layout_array_linear_xor", "cpu", nullptr, tr::kDepCpu, true, true, false,
+         "Scarlett array, linear, and XOR texture layout parity",
+         wrapVoid(CheckLayoutArrayLinearAndXor)},
+        {"chunked_wc_streaming_digest", "cpu", nullptr, tr::kDepCpu, true, true, false,
+         "Chunked write-combined streaming digest parity",
+         wrapVoid(CheckChunkedWcStreamingDigest)},
+        {"tiled_1d_parity", "cpu", nullptr, tr::kDepCpu, true, true, false,
+         "Tiled TEXTURE1D layout and detile parity against 2D H=1",
+         wrapVoid(CheckTiled1dParity)},
+        {"pinning_policy_table", "cpu", nullptr, tr::kDepCpu, true, true, false,
+         "Consolidated non-downgradable texture pinning policy table (N11)",
+         wrapVoid(CheckPinningPolicyTable)},
+        {"dead_va_probe_aba_cursor", "cpu", nullptr, tr::kDepCpu, true, true, false,
+         "Full-span dead-VA probe, ABA guard, and fair >4096 sweep cursor (N07/N08)",
+         wrapVoid(CheckDeadVaProbeAbaAndCursor)},
+        {"texture_transfer_plan_gpu", "gpu", nullptr, tr::kDepGpu, true, true, false,
+         "Unified texture transfer plan, staging digests, and B4G4R4A4 expansion",
+         [&](const tr::CaseContext&) {
+             CheckTextureTransferPlanGpu(dev.Get());
+             return tr::CaseResult::Pass();
+         }},
+        {"pinned_policy_and_content_store_gpu", "gpu", nullptr, tr::kDepGpu, true, true, false,
+         "Mip-on-demand overlap guard, content store lifecycle, and N06 1D/Cube/3D/HDR retirement",
+         [&](const tr::CaseContext&) {
+             CheckPinnedPolicyAndContentStoreGpu(dev.Get());
+             return tr::CaseResult::Pass();
+         }},
+        {"async_immediate_uploader_gpu", "gpu", nullptr, tr::kDepGpu, true, true, false,
+         "Async pooled immediate uploader with non-zero staging offsets",
+         [&](const tr::CaseContext&) {
+             CheckAsyncImmediateUploaderGpu(dev.Get());
+             return tr::CaseResult::Pass();
+         }},
+        {"unaligned_raw_shadow_gpu", "gpu", nullptr, tr::kDepGpu | tr::kDepDll, true, true, false,
+         "Real-GPU unaligned raw and 12-byte typed buffer SRV shadow parity",
+         wrapVoid(CheckUnalignedRawShadowGpuParity)},
+        {"neutral_gray_gpu", "gpu", nullptr, tr::kDepGpu | tr::kDepDll, true, true, false,
+         "Real-GPU neutral mid-gray placeholder and deferred texture sampling parity",
+         wrapVoid(CheckNeutralGrayGpuParity)},
+        {"sdk_xor", "sdk", nullptr, tr::kDepSdk, false, false, false,
+         "GDKX xg_xs.dll XOR swizzle layout address oracle",
+         [](const tr::CaseContext&) { return CheckSdkLayouts(0u); }},
+        {"sdk_linear", "sdk", nullptr, tr::kDepSdk, false, false, false,
+         "GDKX xg_xs.dll linear layout address oracle",
+         [](const tr::CaseContext&) { return CheckSdkLayouts(1u); }},
+        {"sdk_additive", "sdk", nullptr, tr::kDepSdk, false, false, false,
+         "GDKX xg_xs.dll additive swizzle layout address oracle",
+         [](const tr::CaseContext&) { return CheckSdkLayouts(2u); }},
+        {"gpu_xor", "gpu-special", nullptr, tr::kDepGpu, false, false, false,
+         "Native GPU XOR/additive compute detile and async ring backpressure oracle",
+         [](const tr::CaseContext&) { return CheckGpuXor(false); }},
+        {"gpu_sdk", "sdk", nullptr, tr::kDepGpu | tr::kDepSdk, false, false, false,
+         "Native GPU detile cross-checked against GDKX xg_xs.dll element addresses",
+         [](const tr::CaseContext&) { return CheckGpuXor(true); }},
+        {"gpu_hdr_alias", "gpu-special", nullptr, tr::kDepGpu, false, false, false,
+         "Native GPU cross-format HDR alias twin oracle with D3D12 debug layer",
+         wrapVoid(CheckHdrAliasTwin)},
+    };
+
+    tr::RunnerConfig cfg{};
+    cfg.suiteName = "d3d12_xs_texture_layout_test";
+    cfg.acceptXmemFlag = true;
+    cfg.legacyFlags = {
+        {"--sdk-xor", "sdk_xor", nullptr, false, false, true, false, "GDKX xg_xs.dll XOR layout oracle"},
+        {"--sdk-linear", "sdk_linear", nullptr, false, false, true, false, "GDKX xg_xs.dll linear layout oracle"},
+        {"--sdk-additive", "sdk_additive", nullptr, false, false, true, false, "GDKX xg_xs.dll additive layout oracle"},
+        {"--gpu-xor", "gpu_xor", nullptr, true, false, false, false, "Native GPU XOR/additive detile oracle"},
+        {"--gpu-sdk", "gpu_sdk", nullptr, true, false, true, false, "Native GPU + GDKX SDK detile oracle"},
+        {"--gpu-hdr-alias", "gpu_hdr_alias", nullptr, true, false, false, false, "Native GPU HDR alias twin oracle"},
+    };
+    cfg.beforeRun = [&](const tr::RunOptions&, uint32_t, const std::vector<size_t>& selectedIndices) -> tr::CaseResult {
+        bool needsSharedDevice = false;
+        for (size_t idx : selectedIndices) {
+            const char* id = cases[idx].id;
+            if (std::strcmp(id, "texture_transfer_plan_gpu") == 0 ||
+                std::strcmp(id, "pinned_policy_and_content_store_gpu") == 0 ||
+                std::strcmp(id, "async_immediate_uploader_gpu") == 0) {
+                needsSharedDevice = true;
+                break;
+            }
+        }
+        if (!needsSharedDevice) {
+            return tr::CaseResult::Pass();
+        }
+        d3d12Mod = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        const auto createDevice = d3d12Mod
+            ? std::bit_cast<PFN_D3D12_CREATE_DEVICE>(GetProcAddress(d3d12Mod, "D3D12CreateDevice"))
+            : nullptr;
+        if (!createDevice ||
+            FAILED(createDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(dev.GetAddressOf()))) ||
+            !dev) {
+            if (d3d12Mod) {
+                FreeLibrary(d3d12Mod);
+                d3d12Mod = nullptr;
+            }
+            return tr::CaseResult::Blocked("D3D12CreateDevice failed for shared GPU fixture");
+        }
+        return tr::CaseResult::Pass();
+    };
+    cfg.afterRun = [&](const tr::RunOptions&) -> tr::CaseResult {
         dev.Reset();
-        FreeLibrary(d3d12Mod);
-        CheckUnalignedRawShadowGpuParity();
-        CheckNeutralGrayGpuParity();
-    }
-    if (argc == 2 && std::strcmp(argv[1], "--sdk-xor") == 0) CheckSdkLayouts();
-    if (argc == 2 && std::strcmp(argv[1], "--gpu-xor") == 0) CheckGpuXor();
-    if (argc == 2 && std::strcmp(argv[1], "--gpu-sdk") == 0) CheckGpuXor(true);
-    if (argc == 2 && std::strcmp(argv[1], "--gpu-hdr-alias") == 0) CheckHdrAliasTwin();
-    if (argc == 2 && std::strcmp(argv[1], "--sdk-linear") == 0) CheckSdkLayouts(1u);
-    if (argc == 2 && std::strcmp(argv[1], "--sdk-additive") == 0) CheckSdkLayouts(2u);
+        if (d3d12Mod) {
+            FreeLibrary(d3d12Mod);
+            d3d12Mod = nullptr;
+        }
+        return tr::CaseResult::Pass();
+    };
+
+    return tr::RunSuite(cfg, cases, argc, argv);
 }
