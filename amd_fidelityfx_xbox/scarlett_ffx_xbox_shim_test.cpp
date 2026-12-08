@@ -1047,7 +1047,8 @@ void RunUpscaleEndToEndTest(
     bool nonUavOutputRt,
     bool expectRealPcSdk,
     bool omitDepthAndMv = false,
-    bool useTypelessDepthStencil = false)
+    bool useTypelessDepthStencil = false,
+    float frameTimeDeltaMs = 16.6667f)
 {
     std::printf("[TEST %s] adapter='%ls' mocks=%d nonUavRt=%d omitDepthMv=%d typelessDS=%d...\n",
                 label, gpu.adapterName.c_str(), useScarlettMocks ? 1 : 0, nonUavOutputRt ? 1 : 0,
@@ -1239,7 +1240,7 @@ void RunUpscaleEndToEndTest(
         disp.upscaleSize = {kDisplayW, kDisplayH};
         disp.enableSharpening = true;
         disp.sharpness = 0.5f;
-        disp.frameTimeDelta = 16.6667f;
+        disp.frameTimeDelta = frameTimeDeltaMs;
         disp.preExposure = 1.0f;
         disp.reset = (frame == 0u);
         // Reverse-Z depth contract: near holds far plane, far holds near plane
@@ -1620,12 +1621,14 @@ int main()
             CHECK(telAfter3B.find("used_scratch=1 ") != std::string::npos);
             CHECK(telAfter3B.find("last_error=0x0 ") != std::string::npos);
             CHECK(telAfter3B.find("last_fail_stage=none ") != std::string::npos);
+            CHECK(ExtractTelemetryValue(telAfter3B, "dt_ms") == "16.67");
         }
-        RunUpscaleEndToEndTest("3C_HW_UPSCALER_COMPANION_TYPELESS_DS", upscalerShim, hwGpu, true, false, true, false, true);
+        RunUpscaleEndToEndTest("3C_HW_UPSCALER_COMPANION_TYPELESS_DS", upscalerShim, hwGpu, true, false, true, false, true, 989.11f);
         {
             const std::string telAfter3C = ReadTextFile(telSiblingFile);
             CHECK(telAfter3C.find("depth_fmt=19 ") != std::string::npos);
             CHECK(telAfter3C.find("used_scratch=0 ") != std::string::npos);
+            CHECK(ExtractTelemetryValue(telAfter3C, "dt_ms") == "66.70");
         }
         RunHwRejectsSilentFallbackTest("3D_HW_REJECTS_SILENT_FALLBACK", loaderShim, hwGpu, telSiblingFile);
         {

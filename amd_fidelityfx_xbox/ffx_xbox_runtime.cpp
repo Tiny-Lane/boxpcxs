@@ -2818,8 +2818,14 @@ ffxReturnCode_t ShimFfxDispatch(
                 pcDispatch.upscaleSize = {upscaleW, upscaleH};
                 pcDispatch.enableSharpening = enableSharpening;
                 pcDispatch.sharpness = clampedSharpness;
+                // Clamp frameTimeDelta to [0.1, 66.7] ms (>= 15 FPS real-time ceiling).
+                // AMD FSR 3.1.4 takes milliseconds and decays temporal lock lifetimes and
+                // auto-exposure smoothing by frameTimeDelta * 0.001 s; passing ~1000 ms on
+                // slow frames expires temporal locks every frame and snaps auto-exposure,
+                // while <= 66.7 ms is a no-op at >= 15 FPS.
+                constexpr float kMaxRealTimeFrameTimeDeltaMs = 66.7f;
                 pcDispatch.frameTimeDelta = (std::isfinite(src->frameTimeDelta) && src->frameTimeDelta > 0.0f)
-                    ? std::clamp(src->frameTimeDelta, 0.1f, 1000.0f)
+                    ? std::clamp(src->frameTimeDelta, 0.1f, kMaxRealTimeFrameTimeDeltaMs)
                     : 16.6667f;
                 pcDispatch.preExposure = (std::isfinite(src->preExposure) && src->preExposure > 1e-4f)
                     ? src->preExposure

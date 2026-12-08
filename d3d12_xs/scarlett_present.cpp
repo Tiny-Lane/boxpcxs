@@ -1,6 +1,7 @@
 #include "scarlett_present.h"
 
 #include "scarlett_resource_proxy.h"
+#include "../common/pc_compat_config.h"
 
 namespace pc_compat {
 
@@ -87,6 +88,8 @@ HRESULT ScarlettPresenter::Present(
         } else if (desiredColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) {
             targetFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
         }
+        const UINT sceneWidth = targetWidth;
+        const UINT sceneHeight = targetHeight;
         if (source1) {
             const UINT w1 = static_cast<UINT>(desc1.Width);
             const UINT h1 = desc1.Height;
@@ -95,6 +98,23 @@ HRESULT ScarlettPresenter::Present(
             }
             if (h1 > targetHeight) {
                 targetHeight = h1;
+            }
+            // Match Xbox Series S implicit 1080p display discipline: prevent a 4K UI
+            // overlay plane (plane 1) from inflating a <=1080p XSS scene swapchain to
+            // 3840x2160 (saves ~71 MiB DXGI Local VRAM across 3 backbuffers and cuts
+            // compose2/overlay fillrate 4x while keeping plane 0 1:1 and scaling plane 1
+            // cleanly via normalized [0..1] GDKX view rects).
+            if (sceneWidth <= 1920u && sceneHeight <= 1080u &&
+                (targetWidth > 1920u || targetHeight > 1080u)) {
+                static const bool kIsXssProfile = (GetActiveConsoleProfile() == ConsoleProfile::XSS);
+                if (kIsXssProfile) {
+                    if (targetWidth > 1920u) {
+                        targetWidth = 1920u;
+                    }
+                    if (targetHeight > 1080u) {
+                        targetHeight = 1080u;
+                    }
+                }
             }
         }
         // If presenting scRGB FP16 onto an already-known SDR display, target SDR UNORM directly
