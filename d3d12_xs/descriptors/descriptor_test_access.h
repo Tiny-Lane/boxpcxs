@@ -34,6 +34,20 @@ struct DescriptorBridgeTestAccess {
         return ScarlettDescriptorBridge::CpuMirrorRecordStore::kShardSoftCapacity;
     }
 
+    // Select pressure inputs for the no-counter, no-projection UAV fixture.
+    // Tests still intern each selected descriptor through the production path.
+    [[nodiscard]] static uint64_t PredictPendingRawCacheUavHash(
+        ID3D12Resource* resource, const D3D12_UNORDERED_ACCESS_VIEW_DESC& desc) noexcept
+    {
+        using Bridge = ScarlettDescriptorBridge;
+        Bridge::MirrorViewKey key{Bridge::kCpuMirrorKindUav, false,
+                                  reinterpret_cast<uintptr_t>(resource), 0u};
+        const auto norm = Bridge::NormalizeUavDesc(desc);
+        key.descLen = static_cast<uint32_t>(sizeof(norm));
+        std::memcpy(key.descBytes.data(), &norm, sizeof(norm));
+        return Bridge::HashMirrorViewKey(key);
+    }
+
     [[nodiscard]] static uint64_t PendingRawCacheEvictionEpoch(
         const ScarlettDescriptorBridge& bridge) noexcept
     {

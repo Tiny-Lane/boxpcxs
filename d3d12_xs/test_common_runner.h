@@ -251,6 +251,8 @@ inline bool MatchesGroupToken(const CaseSpec& spec, std::string_view token) noex
 {
     if (token == "all") return !spec.excludeFromAllGroup;
     if (token == "default") return spec.defaultRun;
+    // Quick is the default regression set minus explicitly tagged wall-clock/stress cases.
+    if (token == "quick") return spec.defaultRun && !MatchesGroupToken(spec, "slow");
     if (spec.group && token == spec.group) return true;
     if (spec.extraGroups && spec.extraGroups[0] != '\0') {
         std::string_view view(spec.extraGroups);
@@ -279,7 +281,7 @@ inline void PrintUsage(const RunnerConfig& cfg, FILE* stream) noexcept
 {
     const char* name = (cfg.suiteName && cfg.suiteName[0] != '\0') ? cfg.suiteName : "test";
     std::fprintf(stream,
-        "Usage: %s%s [--list] [--help] [--case <id>] [--group <name|all|default>]\n"
+        "Usage: %s%s [--list] [--help] [--case <id>] [--group <name|all|default|quick|slow>]\n"
         "       [--require] [--require-gpu] [--require-xmem] [--require-sdk]%s%s\n",
         name,
         cfg.acceptPositionalXmem ? " [xmem.dll]" : "",

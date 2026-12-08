@@ -1796,10 +1796,11 @@ int RunMirroredEagerSrvCapacity()
     using Microsoft::WRL::ComPtr;
     using pc_compat::translated_detail::CreateDefaultBuffer;
 
-    // Records are distributed across 64 shards, each with a 16,384-slot
-    // eviction threshold. Allow hash distribution headroom and stop at verified reuse.
-    constexpr UINT kShardCount = 64u;
-    constexpr UINT kPressureViewLimit = kShardCount * (16384u + 2048u);
+    using Access = pc_compat::DescriptorBridgeTestAccess;
+    // Select candidates for the protected SRV's shard without populating
+    // unrelated shards. Use the actual production capacity and hash.
+    constexpr UINT kShardCount = Access::CpuMirrorShardCount();
+    constexpr UINT kPressureViewLimit = kShardCount * (Access::CpuMirrorShardSoftCapacity() + 2048u);
     constexpr UINT kLogicalSlots = 128u;
     constexpr UINT kOverflowSlot = 80u;
     constexpr auto kHeapType = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
@@ -1877,24 +1878,28 @@ int RunMirroredEagerSrvCapacity()
     Bridge::CpuMirrorToken scratch{}, firstUavInShard{};
     bool recycled = false;
     UINT lastPressureIdx = 0u;
+    UINT inserted = 0u;
     for (UINT i = 0; i < kPressureViewLimit; ++i) {
         // A unique, in-bounds PendingRawCache UAV per write exercises evictable
         // record-store capacity without affecting protected title-visible records.
         uav.Buffer.FirstElement = i;
-        if (!pc_compat::DescriptorBridgeTestAccess::InternPendingRawCacheUavToken(
+        const uint64_t hash = Access::PredictPendingRawCacheUavHash(pressure.Get(), uav);
+        if ((hash & (kShardCount - 1u)) != shard) continue;
+        if (!Access::InternPendingRawCacheUavToken(
                 bridge, pressure.Get(), &uav, 0u, scratch) ||
-            scratch.magic != Bridge::kCpuMirrorTokenMagic || !scratch.view.recordId) {
-            std::printf("FAIL: MIRROR-SRV-CAPACITY pressure UAV publication at view %u\n", i);
+            scratch.magic != Bridge::kCpuMirrorTokenMagic || !scratch.view.recordId ||
+            scratch.view.contentHash != hash) {
+            std::printf("FAIL: MIRROR-SRV-CAPACITY pressure UAV publication/hash mismatch at view %u\n", i);
             return 1;
         }
-        if ((scratch.view.contentHash & (kShardCount - 1u)) != shard) continue;
+        ++inserted;
         if (!firstUavInShard.view.recordId) firstUavInShard = scratch;
         if (scratch.view.recordId == firstUavInShard.view.recordId &&
             scratch.kindAndGen != firstUavInShard.kindAndGen) {
             recycled = true;
             lastPressureIdx = i;
-            std::printf("MIRROR-SRV-CAPACITY shard %u recycled UAV record %u after %u writes\n",
-                shard, scratch.view.recordId, i + 1u);
+            std::printf("MIRROR-SRV-CAPACITY shard %u recycled UAV record %u after %u inserts (%u candidates)\n",
+                shard, scratch.view.recordId, inserted, i + 1u);
             break;
         }
     }
@@ -1910,21 +1915,27 @@ int RunMirroredEagerSrvCapacity()
     // P0-1C: verify batch eviction amortizes pendingRawCacheEvictionEpoch bumps once shards are at soft capacity.
     {
         const uint64_t epBeforeBatch = pc_compat::DescriptorBridgeTestAccess::PendingRawCacheEvictionEpoch(bridge);
+        constexpr UINT kBatchProbeWrites = 512u;
         UINT batchSameShard = 0u;
-        for (UINT j = 1u; j <= 4096u && (lastPressureIdx + j) < kPressureViewLimit; ++j) {
-            uav.Buffer.FirstElement = lastPressureIdx + j;
+        for (UINT i = lastPressureIdx + 1u;
+             i < kPressureViewLimit && batchSameShard < kBatchProbeWrites; ++i) {
+            uav.Buffer.FirstElement = i;
+            const uint64_t hash = Access::PredictPendingRawCacheUavHash(pressure.Get(), uav);
+            if ((hash & (kShardCount - 1u)) != shard) continue;
             Bridge::CpuMirrorToken tmp{};
-            if (!pc_compat::DescriptorBridgeTestAccess::InternPendingRawCacheUavToken(
+            if (!Access::InternPendingRawCacheUavToken(
                     bridge, pressure.Get(), &uav, 0u, tmp) ||
-                tmp.magic != Bridge::kCpuMirrorTokenMagic || !tmp.view.recordId) {
-                std::printf("FAIL: MIRROR-SRV-CAPACITY batch-evict probe UAV failed at +%u\n", j);
+                tmp.magic != Bridge::kCpuMirrorTokenMagic || !tmp.view.recordId ||
+                tmp.view.contentHash != hash) {
+                std::printf("FAIL: MIRROR-SRV-CAPACITY batch-evict probe UAV failed at %u\n", i);
                 return 1;
             }
-            if ((tmp.view.contentHash & (kShardCount - 1u)) == shard) ++batchSameShard;
+            ++batchSameShard;
         }
-        const uint64_t epDelta =
-            pc_compat::DescriptorBridgeTestAccess::PendingRawCacheEvictionEpoch(bridge) - epBeforeBatch;
-        if (batchSameShard < 16u || epDelta > uint64_t{kShardCount * 2u}) {
+        const uint64_t epDelta = Access::PendingRawCacheEvictionEpoch(bridge) - epBeforeBatch;
+        // 512 real same-shard inserts must trigger eviction, but not per-record
+        // epoch invalidation. Production evicts up to 256 records per batch.
+        if (batchSameShard != kBatchProbeWrites || epDelta == 0u || epDelta > 4u) {
             std::printf("FAIL: P0-1C CpuMirrorRecordStore batch eviction did not amortize pendingRawCacheEvictionEpoch bumps "
                 "(sameShard=%u epDelta=%llu)\n", batchSameShard, static_cast<unsigned long long>(epDelta));
             return 1;

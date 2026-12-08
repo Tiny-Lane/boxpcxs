@@ -2925,9 +2925,10 @@ bool CheckUrgentDemandCoalescingAndTelemetryParity(
     return true;
 }
 
-bool CheckComputeUrgentDemandTimeoutAndBudgetBypass(
+bool CheckComputeUrgentDemand(
     ID3D12Device* device,
-    const std::vector<uint8_t>& csBytecode)
+    const std::vector<uint8_t>& csBytecode,
+    bool checkTimeoutRecovery)
 {
     D3D12_VERSIONED_ROOT_SIGNATURE_DESC emptyDesc{};
     emptyDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
@@ -2987,7 +2988,7 @@ bool CheckComputeUrgentDemandTimeoutAndBudgetBypass(
 
     // 1. Exhausted/zero per-frame compute PSO budget must NOT starve urgent demand
     //    (syncOnMiss=true waits directly on readyCv up to the wall-clock deadline).
-    {
+    if (!checkTimeoutRecovery) {
         const pc_compat::translated_detail::ScopedTranslatedDynamicEnvConfig dynamicComputeEnv(true);
         pc_compat::test_fixtures::ScopedEnvVar zeroComputeBudget(L"PC_COMPAT_D3D12_COMPUTE_PSO_BUDGET_MS", L"0");
         NotifyPresentFrameEnd();
@@ -3061,12 +3062,10 @@ bool CheckComputeUrgentDemandTimeoutAndBudgetBypass(
                 static_cast<long long>(elapsedMs));
             return false;
         }
-    }
-
-    // 2. Non-blocking Resolve(syncOnMiss=false) returns E_PENDING immediately, whereas
-    //    urgent Resolve(syncOnMiss=true) waits for the 5000ms wall-clock deadline and
-    //    returns HRESULT_FROM_WIN32(ERROR_TIMEOUT) without permanently poisoning the handle.
-    {
+    } else {
+        // Non-blocking Resolve(syncOnMiss=false) returns E_PENDING immediately, whereas
+        // urgent Resolve(syncOnMiss=true) waits for the 5000ms wall-clock deadline and
+        // returns ERROR_TIMEOUT without permanently poisoning the handle.
         auto compiler = std::make_shared<AsyncPsoCompiler>(lib, 1u);
         std::mutex gm;
         std::condition_variable gcv;
@@ -4409,12 +4408,19 @@ int main(int argc, char** argv)
              return wrap(CheckUrgentDemandCoalescingAndTelemetryParity(device.Get(), csBytecode),
                          "urgent demand coalescing and telemetry parity failed");
          }},
-        {"compute_urgent_demand_timeout_and_budget_bypass", "gpu", nullptr, tr::kDepGpu, true, true, false,
-         "Urgent compute PSO demand timeout and zero-budget bypass",
+        {"compute_urgent_demand_budget_bypass", "gpu", nullptr, tr::kDepGpu, true, true, false,
+         "Urgent compute PSO demand bypasses zero frame budget",
          [&](const tr::CaseContext&) {
              if (!ensureCs()) return tr::CaseResult::Blocked("could not compile minimal cs_5_0 shader");
-             return wrap(CheckComputeUrgentDemandTimeoutAndBudgetBypass(device.Get(), csBytecode),
-                         "compute urgent demand timeout and budget bypass failed");
+             return wrap(CheckComputeUrgentDemand(device.Get(), csBytecode, false),
+                         "compute urgent demand budget bypass failed");
+         }},
+        {"compute_urgent_demand_timeout_recovery", "timeout", "slow", tr::kDepGpu, true, true, false,
+         "Urgent compute PSO demand wall-clock timeout and recovery",
+         [&](const tr::CaseContext&) {
+             if (!ensureCs()) return tr::CaseResult::Blocked("could not compile minimal cs_5_0 shader");
+             return wrap(CheckComputeUrgentDemand(device.Get(), csBytecode, true),
+                         "compute urgent demand timeout recovery failed");
          }},
         {"dormant_reopen_failure_injection_and_fallback", "gpu", nullptr, tr::kDepGpu, true, true, false,
          "Dormant pipeline library reopen failure injection and cold fallback",

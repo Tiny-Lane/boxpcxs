@@ -1050,21 +1050,21 @@ int main(int argc, char** argv)
                  "PASS: timeout and publication failure remain distinct; native fence wait recovers",
                  "FAIL: fence timeout classification or recovery");
          }},
-        {"suspend_timeout_recovery", "timeout", nullptr, kDepGpu, true, false, false,
+        {"suspend_timeout_recovery", "timeout", "slow", kDepGpu, true, false, false,
          "Suspend timeout retains work and can be retried",
          [](const CaseContext& ctx) {
              return RunBoolCase(TestDeferredAddressProgress(FixtureDevice(ctx), false, HeldBoundary::Suspend),
                  "PASS: suspend timeout retains work and can be retried",
                  "FAIL: suspend timeout recovery");
          }},
-        {"list_reset_timeout_recovery", "timeout", nullptr, kDepGpu, true, false, false,
+        {"list_reset_timeout_recovery", "timeout", "slow", kDepGpu, true, false, false,
          "List reset timeout preserves recording and can be retried",
          [](const CaseContext& ctx) {
              return RunBoolCase(TestDeferredAddressProgress(FixtureDevice(ctx), false, HeldBoundary::ListReset),
                  "PASS: list reset timeout preserves recording and can be retried",
                  "FAIL: list reset timeout recovery");
          }},
-        {"allocator_reset_timeout_recovery", "timeout", nullptr, kDepGpu, true, false, false,
+        {"allocator_reset_timeout_recovery", "timeout", "slow", kDepGpu, true, false, false,
          "Allocator reset timeout preserves recording and can be retried",
          [](const CaseContext& ctx) {
              return RunBoolCase(TestDeferredAddressProgress(FixtureDevice(ctx), false, HeldBoundary::AllocatorReset),

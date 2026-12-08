@@ -11,7 +11,7 @@ param(
     [switch]$BuildTestsOnly,
     [switch]$ListTests,
     [switch]$ShowManifest,
-    [ValidateSet('default', 'cpu', 'gpu', 'full', 'strict')]
+    [ValidateSet('default', 'quick', 'cpu', 'gpu', 'full', 'strict')]
     [string]$Gate = 'default',
     [switch]$RequireGpu,
     [switch]$RequireXmem,

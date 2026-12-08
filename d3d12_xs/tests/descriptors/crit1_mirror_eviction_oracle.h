@@ -204,10 +204,8 @@ inline int RunCrit1MirrorCapacityEvictionOracle() noexcept
     constexpr uint32_t kSoftCap = Access::CpuMirrorShardSoftCapacity();
     const uint32_t targetShard = static_cast<uint32_t>(tokEagerUav.view.contentHash) & (kShardCount - 1u);
 
-    // Ensure all protected tokens have distinct shards noted; flood targetShard AND every shard
-    // touched by our 9 protected tokens past kSoftCap + 2048 evictable PendingRawCache records.
-    // To keep runtime fast (<50ms), collect the exact set of distinct shards occupied by our
-    // 9 protected tokens (at most 9 shards) and flood ONLY those shards past kSoftCap + 2048!
+    // Flood only the distinct shards occupied by the nine protected tokens.
+    // Each must cross the real soft capacity; unrelated shards need no records.
     uint64_t targetShardMask = 0ull;
     const Bridge::CpuMirrorToken protectedTokens[9] = {
         tokTexSrv, tokRawSrv, tokTypedSrv, tokEagerUav,
@@ -235,12 +233,15 @@ inline int RunCrit1MirrorCapacityEvictionOracle() noexcept
 
     for (uint32_t seq = 1u; remainingShardMask != 0ull && seq < 4000000u; ++seq) {
         floodUav.Buffer.FirstElement = seq;
+        const uint64_t hash = Access::PredictPendingRawCacheUavHash(floodRes.Get(), floodUav);
+        const uint32_t sh = static_cast<uint32_t>(hash) & (kShardCount - 1u);
+        if (!(remainingShardMask & (uint64_t{1} << sh))) continue;
         Bridge::CpuMirrorToken tmp{};
-        if (!Access::InternPendingRawCacheUavToken(bridge, floodRes.Get(), &floodUav, 0u, tmp)) {
-            std::printf("FAIL: crit1-mirror-eviction flood intern failed at seq=%u\n", seq);
+        if (!Access::InternPendingRawCacheUavToken(bridge, floodRes.Get(), &floodUav, 0u, tmp) ||
+            tmp.view.contentHash != hash) {
+            std::printf("FAIL: crit1-mirror-eviction flood intern/hash mismatch at seq=%u\n", seq);
             return 1;
         }
-        const uint32_t sh = static_cast<uint32_t>(tmp.view.contentHash) & (kShardCount - 1u);
         const uint32_t cnt = ++shardWrites[sh];
         if (cnt >= kNeedPerTargetShard) {
             remainingShardMask &= ~(uint64_t{1} << sh);

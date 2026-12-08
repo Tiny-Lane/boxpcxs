@@ -15,9 +15,12 @@ pwsh -NoProfile -File ./d3d12_xs/build.ps1 -SkipTests -Jobs 6
 pwsh -NoProfile -File ./d3d12_xs/build.ps1 -ListTests
 pwsh -NoProfile -File ./d3d12_xs/build.ps1 -Tests d3d12_xs_indirect_payload_test.exe -Jobs 6
 
+# Daily iteration: default cases without the long wall-clock timeout tests
+pwsh -NoProfile -File ./d3d12_xs/build.ps1 -Gate quick -Jobs 4
+
 # Compile the full suite, then run the existing suite separately
 pwsh -NoProfile -File ./d3d12_xs/build.ps1 -BuildTestsOnly -Jobs 6
-pwsh -NoProfile -File ./d3d12_xs/build.ps1 -SkipBuild
+pwsh -NoProfile -File ./d3d12_xs/build.ps1 -SkipBuild -Gate strict
 
 # Audit and stage an already-built DLL and its PDB in bin/
 pwsh -NoProfile -File ./d3d12_xs/build.ps1 -SkipBuild -SkipTests -Deploy
@@ -30,6 +33,15 @@ loads the shim also builds the DLL and runs its dependency and static import
 checks. A plain module build and `build_all.ps1 -Modules d3d12_xs` still build
 and run the full suite. DLL checks keep the MSVC/Ninja header dependencies and
 the restricted desktop static imports in the build and staging paths.
+
+`-Gate quick` runs the normal default cases except those explicitly marked
+`slow`. The four slow cases exercise the real suspend, command-list reset,
+allocator reset and urgent compute PSO timeout/recovery deadlines. Quick still
+runs the urgent compute budget-bypass test and enforces mandatory GPU cases.
+Default and strict retain the four long cases; strict also enforces required
+dependencies. Explicit test arguments take precedence over quick selection.
+Use `--group slow` with a selected queue-sync or PSO-pipeline test executable
+to run only its long timeout cases. Run strict before accepting a change.
 
 Pass `-TestArgs` with exactly one selected test to run a specific mode. Use the
 quoted `'-TestArgs:--option'` form for a single flag with `pwsh -File`. When a

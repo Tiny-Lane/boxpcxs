@@ -354,7 +354,7 @@ function Invoke-BoxPcXsTests {
         [string[]]$Executables = @(),
         [hashtable[]]$TestSpecs = @(),
         [string[]]$Arguments = @(),
-        [ValidateSet('default', 'cpu', 'gpu', 'full', 'strict')]
+        [ValidateSet('default', 'quick', 'cpu', 'gpu', 'full', 'strict')]
         [string]$GateProfile = 'default',
         [switch]$RequireGpu,
         [switch]$RequireXmem,
@@ -419,7 +419,12 @@ function Invoke-BoxPcXsTests {
                 if ($GateProfile -eq 'strict') {
                     & $addFlag '--require'
                 } else {
-                    if ($RequireGpu -or (($GateProfile -in @('default', 'gpu', 'full')) -and -not $hasCallerArgs -and ('gpu' -in $requires))) {
+                    # Explicit case/group requests always take precedence over the quick selection.
+                    if ($GateProfile -eq 'quick' -and -not $hasCallerArgs) {
+                        $effectiveArgs.Add('--group')
+                        $effectiveArgs.Add('quick')
+                    }
+                    if ($RequireGpu -or (($GateProfile -in @('default', 'quick', 'gpu', 'full')) -and -not $hasCallerArgs -and ('gpu' -in $requires))) {
                         & $addFlag '--require-gpu'
                     }
                     if ($RequireXmem -or (($GateProfile -eq 'full') -and -not $hasCallerArgs -and ('xmem' -in $requires))) {
