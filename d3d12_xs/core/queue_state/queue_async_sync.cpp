@@ -750,7 +750,12 @@ bool HeldQueueHub::TryEnqueueExecBatch(
             auto& op = prepared.emplace_back();
             op.frameToken = frameToken;
             op.flags = flags;
-            hr = op.CaptureLists(end - start, lists + start);
+            D3D12_COMMAND_LIST_TYPE heldQType = D3D12_COMMAND_LIST_TYPE_DIRECT;
+            ID3D12Device* heldDev = nullptr;
+            if (!queue->submission.TryGetCachedDeviceAndType(heldDev, heldQType) && queue->desktop) {
+                heldQType = queue->desktop->GetDesc().Type;
+            }
+            hr = op.CaptureLists(end - start, lists + start, heldQType);
             if (FAILED(hr)) break;
             const auto waits = RecordedCmdListValueWaits(static_cast<const ScarlettCommandList*>(lists[start]));
             op.waits.assign(waits.begin(), waits.end());
@@ -1531,7 +1536,12 @@ bool OrderedAsyncSubmitLane::TryEnqueueExec(
     op.kind = OrderedAsyncOp::Kind::Exec;
     op.frameToken = frameToken;
     op.flags = flags;
-    if (FAILED(op.CaptureLists(count, lists))) {
+    D3D12_COMMAND_LIST_TYPE asyncQType = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    ID3D12Device* asyncDev = nullptr;
+    if (!self->submission.TryGetCachedDeviceAndType(asyncDev, asyncQType) && self->desktop) {
+        asyncQType = self->desktop->GetDesc().Type;
+    }
+    if (FAILED(op.CaptureLists(count, lists, asyncQType))) {
         syncFallback_.fetch_add(1ull, std::memory_order_relaxed);
         return false;
     }
@@ -2114,19 +2124,11 @@ void OrderedAsyncSubmitLane::WorkerLoop() noexcept
                     // Coalesce consecutive same-queue Exec packets with compatible
                     // flags/frameToken, distinct lists, and zero GPU value waits so
                     // back-to-back submissions share a single native dispatch batch.
+                    // Uses pre-captured QueueSubmissionPacket wait flags (zero guest-list walk).
                     constexpr size_t kMaxCoalescedLists = 64u;
-                    const auto hasAnyValueWait = [](const std::vector<void*>& rawLists) noexcept -> bool {
-                        for (void* raw : rawLists) {
-                            const auto* list = static_cast<const ScarlettCommandList*>(raw);
-                            if (list && !RecordedCmdListValueWaits(list).empty()) {
-                                return true;
-                            }
-                        }
-                        return false;
-                    };
                     if (!op.isPresent && op.kind == OrderedAsyncOp::Kind::Exec &&
                         !op.lists.empty() && op.lists.size() < kMaxCoalescedLists &&
-                        !hasAnyValueWait(op.lists)) {
+                        !op.hasValueWaits) {
                         while (!ops_.empty()) {
                             const auto& next = ops_.front();
                             if (next.isPresent ||
@@ -2141,7 +2143,7 @@ void OrderedAsyncSubmitLane::WorkerLoop() noexcept
                                 next.frameToken != op.frameToken) {
                                 break;
                             }
-                            if (hasAnyValueWait(next.lists)) {
+                            if (next.hasValueWaits) {
                                 break;
                             }
                             bool duplicateList = false;
@@ -2155,25 +2157,16 @@ void OrderedAsyncSubmitLane::WorkerLoop() noexcept
                                 break;
                             }
                             try {
-                                op.lists.reserve(op.lists.size() + next.lists.size());
-                                op.allocators.reserve(op.allocators.size() + next.allocators.size());
-                                op.recordingOwners.reserve(
-                                    op.recordingOwners.size() + next.recordingOwners.size());
                                 coalescedShells.reserve(coalescedShells.size() + 1u);
                             } catch (...) {
                                 break;
                             }
                             OrderedAsyncOp merged = std::move(ops_.front());
                             ops_.pop_front();
-                            op.lists.insert(op.lists.end(), merged.lists.begin(), merged.lists.end());
-                            merged.lists.clear();
-                            op.allocators.insert(
-                                op.allocators.end(), merged.allocators.begin(), merged.allocators.end());
-                            merged.allocators.clear();
-                            for (auto& owner : merged.recordingOwners) {
-                                op.recordingOwners.push_back(std::move(owner));
+                            if (!op.MergeFrom(std::move(merged))) {
+                                ops_.push_front(std::move(merged));
+                                break;
                             }
-                            merged.recordingOwners.clear();
                             if (op.frameToken == 0ull) {
                                 op.frameToken = merged.frameToken;
                             }
@@ -2408,6 +2401,44 @@ void OrderedAsyncSubmitLane::WorkerLoop() noexcept
     }
 }
 
+namespace {
+
+// Lock-free solo-queue fast-path tracker for CrossQueueWriteSerializer.
+// Only BeginSubmit/ForgetQueue (holding CrossQueueWriteSerializer::mutex_)
+// mutate device/soloQueue/multiQueueActive/soloBlocked/soloDrainPending.
+// TryBeginCrossQueueSoloFastPath is a pure lock-free reader of the established
+// solo queue: once BeginSubmit establishes a solo Direct/Compute queue on a
+// device, subsequent non-slotMemory batches on that exact queue bypass mutex_
+// whenever multiQueueActive, soloBlocked, and orderingFailed are all false.
+// Any BeginSubmit (slotMemory or second queue) sets soloBlocked=true and drains
+// soloInFlight before proceeding, and keeps soloDrainPending sticky until all
+// active Direct/Compute producer fences are waited on and Finish(true) lands.
+struct CrossQueueSoloTracker {
+    std::atomic<ID3D12Device*> device{nullptr};
+    std::atomic<ID3D12CommandQueue*> soloQueue{nullptr};
+    std::atomic<bool> multiQueueActive{false};
+    std::atomic<bool> soloBlocked{false};
+    std::atomic<bool> soloEverSubmitted{false};
+    std::atomic<uint32_t> soloInFlight{0u};
+    std::atomic<bool> orderingFailed{false};
+    bool soloDrainPending = false; // Guarded by CrossQueueWriteSerializer::mutex_.
+};
+
+CrossQueueSoloTracker& GetCrossQueueSoloTracker() noexcept
+{
+    static CrossQueueSoloTracker s_tracker{};
+    return s_tracker;
+}
+
+void WaitForSoloFastPathDrain(CrossQueueSoloTracker& tracker) noexcept
+{
+    while (tracker.soloInFlight.load(std::memory_order_acquire) != 0u) {
+        ::SwitchToThread();
+    }
+}
+
+} // namespace
+
 CrossQueueWriteSerializer& CrossQueueWriteSerializer::Instance() noexcept
 {
     static CrossQueueWriteSerializer* s_inst = new CrossQueueWriteSerializer();
@@ -2419,6 +2450,7 @@ HRESULT CrossQueueWriteSerializer::ScopedSubmit::Finish(bool submitted, ID3D12Fe
     if (!lock.owns_lock()) {
         return status;
     }
+    auto& tracker = GetCrossQueueSoloTracker();
     ComPtr<ID3D12Fence> oldFence;
     if (submitted) {
         if (fence && value) {
@@ -2430,11 +2462,14 @@ HRESULT CrossQueueWriteSerializer::ScopedSubmit::Finish(bool submitted, ID3D12Fe
             }
             owner->lastSignaledValue_ = value;
             owner->lastWriterQueue_ = queue->desktop.Get();
+            tracker.soloDrainPending = false;
         } else {
             status = E_FAIL;
             owner->orderingFailure_ = status;
+            tracker.orderingFailed.store(true, std::memory_order_release);
         }
     }
+    tracker.soloBlocked.store(false, std::memory_order_release);
     lock.unlock();
     return status;
 }
@@ -2458,16 +2493,82 @@ CrossQueueWriteSerializer::ScopedSubmit CrossQueueWriteSerializer::BeginSubmit(
         return guard;
     }
     std::unique_lock lock(mutex_);
+    auto& tracker = GetCrossQueueSoloTracker();
+    // Block new solo fast-path entries across the entire BeginSubmit..Finish
+    // window and drain any in-flight solo submissions before touching queue
+    // fences or slot-memory state.
+    tracker.soloBlocked.store(true, std::memory_order_seq_cst);
+    struct SoloBlockGuard {
+        CrossQueueSoloTracker* t = nullptr;
+        void Dismiss() noexcept { t = nullptr; }
+        ~SoloBlockGuard() noexcept
+        {
+            if (t) {
+                t->soloBlocked.store(false, std::memory_order_release);
+            }
+        }
+    } soloBlockGuard{&tracker};
+    WaitForSoloFastPathDrain(tracker);
+
+    if (tracker.soloEverSubmitted.exchange(false, std::memory_order_acq_rel)) {
+        tracker.soloDrainPending = true;
+    }
     if (device_ != device) {
         fence_.Reset();
         device_ = device;
         lastWriterQueue_ = nullptr;
         lastSignaledValue_ = 0ull;
         orderingFailure_ = S_OK;
+        tracker.orderingFailed.store(false, std::memory_order_release);
+        const ID3D12Device* const prevTrackedDev = tracker.device.load(std::memory_order_acquire);
+        const ID3D12CommandQueue* const prevSoloQ = tracker.soloQueue.load(std::memory_order_acquire);
+        if (prevTrackedDev == device && prevSoloQ != nullptr && prevSoloQ != queue->desktop.Get()) {
+            tracker.multiQueueActive.store(true, std::memory_order_seq_cst);
+            tracker.soloDrainPending = true;
+        } else {
+            tracker.device.store(device, std::memory_order_release);
+            tracker.soloQueue.store(queue->desktop.Get(), std::memory_order_release);
+            tracker.multiQueueActive.store(false, std::memory_order_release);
+            tracker.soloDrainPending = false;
+        }
+    } else {
+        const ID3D12CommandQueue* const prevSoloQ = tracker.soloQueue.load(std::memory_order_acquire);
+        if (prevSoloQ == nullptr) {
+            tracker.soloQueue.store(queue->desktop.Get(), std::memory_order_release);
+        } else if (prevSoloQ != queue->desktop.Get()) {
+            if (!tracker.multiQueueActive.exchange(true, std::memory_order_seq_cst)) {
+                tracker.soloDrainPending = true;
+            }
+        }
     }
     if (FAILED(orderingFailure_)) {
         guard.status = orderingFailure_;
         return guard;
+    }
+    if (tracker.soloDrainPending) {
+        // Prior work submitted under the lock-free solo fast path without
+        // populating lastWriterQueue_/fence_. Wait on every other active
+        // Direct/Compute queue on this device; keep soloDrainPending true
+        // until a serialized submit completes Finish(true) so a failed wait
+        // never drops cross-queue ordering on retry.
+        std::vector<pc_compat::ActiveQueueFenceSnapshot> snaps;
+        pc_compat::ScarlettCommandSubmission::SnapshotActiveQueueFences(device, snaps);
+        for (const auto& snap : snaps) {
+            if (!snap.fence || snap.lastSubmittedFence == 0ull || snap.queue == queue->desktop.Get()) {
+                continue;
+            }
+            if (snap.queueType != D3D12_COMMAND_LIST_TYPE_DIRECT &&
+                snap.queueType != D3D12_COMMAND_LIST_TYPE_COMPUTE) {
+                continue;
+            }
+            if (!snap.isDeviceRemoved && snap.completedFence >= snap.lastSubmittedFence) {
+                continue;
+            }
+            guard.status = WaitForSubmittedProducer(*queue, snap.fence.Get(), snap.lastSubmittedFence);
+            if (FAILED(guard.status)) {
+                return guard;
+            }
+        }
     }
     if (lastWriterQueue_ != queue->desktop.Get() &&
         lastSignaledValue_ > 0ull) {
@@ -2476,6 +2577,7 @@ CrossQueueWriteSerializer::ScopedSubmit CrossQueueWriteSerializer::BeginSubmit(
             return guard;
         }
     }
+    soloBlockGuard.Dismiss();
     guard.owner = this;
     guard.queue = queue;
     guard.lock = std::move(lock);
@@ -2489,16 +2591,59 @@ void CrossQueueWriteSerializer::ForgetQueue(ID3D12CommandQueue* queue) noexcept
     ComPtr<ID3D12Fence> retired;
     {
         std::lock_guard lock(mutex_);
-        if (!queue || lastWriterQueue_ != queue) return;
-        // Do not confuse a later queue allocated at the same address with
-        // the old writer, even on an unsuccessful teardown.
-        lastWriterQueue_ = nullptr;
-        if (!fence_ || FAILED(orderingFailure_)) return;
-        const UINT64 completed = fence_->GetCompletedValue();
-        if (completed == UINT64_MAX || completed < lastSignaledValue_) return;
-        retired = std::move(fence_);
-        device_ = nullptr;
-        lastSignaledValue_ = 0;
+        auto& tracker = GetCrossQueueSoloTracker();
+        tracker.soloBlocked.store(true, std::memory_order_seq_cst);
+        struct SoloBlockGuard {
+            CrossQueueSoloTracker* t = nullptr;
+            ~SoloBlockGuard() noexcept
+            {
+                if (t) {
+                    t->soloBlocked.store(false, std::memory_order_release);
+                }
+            }
+        } soloBlockGuard{&tracker};
+        WaitForSoloFastPathDrain(tracker);
+
+        if (queue && lastWriterQueue_ == queue) {
+            // Do not confuse a later queue allocated at the same address with
+            // the old writer, even on an unsuccessful teardown.
+            lastWriterQueue_ = nullptr;
+            if (fence_ && SUCCEEDED(orderingFailure_)) {
+                const UINT64 completed = fence_->GetCompletedValue();
+                if (completed != UINT64_MAX && completed >= lastSignaledValue_) {
+                    retired = std::move(fence_);
+                    device_ = nullptr;
+                    lastSignaledValue_ = 0;
+                }
+            }
+        }
+        ID3D12Device* const trackedDev = tracker.device.load(std::memory_order_acquire);
+        if (queue && trackedDev) {
+            bool otherLiveDirectCompute = false;
+            std::vector<pc_compat::ActiveQueueFenceSnapshot> snaps;
+            pc_compat::ScarlettCommandSubmission::SnapshotActiveQueueFences(trackedDev, snaps);
+            for (const auto& snap : snaps) {
+                if (snap.queue != queue &&
+                    (snap.queueType == D3D12_COMMAND_LIST_TYPE_DIRECT ||
+                     snap.queueType == D3D12_COMMAND_LIST_TYPE_COMPUTE)) {
+                    otherLiveDirectCompute = true;
+                    break;
+                }
+            }
+            if (!otherLiveDirectCompute && !fence_ && device_ == nullptr) {
+                tracker.device.store(nullptr, std::memory_order_release);
+                tracker.soloQueue.store(nullptr, std::memory_order_release);
+                tracker.multiQueueActive.store(false, std::memory_order_release);
+                tracker.soloEverSubmitted.store(false, std::memory_order_release);
+                tracker.soloDrainPending = false;
+            } else if (tracker.soloQueue.load(std::memory_order_acquire) == queue) {
+                tracker.multiQueueActive.store(true, std::memory_order_seq_cst);
+                tracker.soloQueue.store(nullptr, std::memory_order_release);
+                if (tracker.soloEverSubmitted.exchange(false, std::memory_order_acq_rel)) {
+                    tracker.soloDrainPending = true;
+                }
+            }
+        }
     }
     // Release the COM fence outside the ordering lock.
 }
@@ -3015,6 +3160,59 @@ size_t FormatLastSyncTimeoutForCrash(char* out, size_t capacity) noexcept
         static_cast<unsigned long long>(snap.arg5));
     if (n <= 0) return 0u;
     return static_cast<size_t>(n) >= capacity ? (capacity - 1u) : static_cast<size_t>(n);
+}
+
+bool HasObservedMultiQueueDirectCompute(ID3D12Device* device) noexcept
+{
+    const auto& tracker = queue_sync_detail::GetCrossQueueSoloTracker();
+    if (!device) {
+        return tracker.multiQueueActive.load(std::memory_order_acquire);
+    }
+    if (tracker.device.load(std::memory_order_acquire) != device) {
+        return false;
+    }
+    return tracker.multiQueueActive.load(std::memory_order_acquire);
+}
+
+bool TryBeginCrossQueueSoloFastPath(
+    ID3D12Device* device,
+    ID3D12CommandQueue* nativeQueue,
+    D3D12_COMMAND_LIST_TYPE queueType) noexcept
+{
+    if (!device || !nativeQueue) {
+        return false;
+    }
+    if (queueType != D3D12_COMMAND_LIST_TYPE_DIRECT &&
+        queueType != D3D12_COMMAND_LIST_TYPE_COMPUTE) {
+        return false;
+    }
+    auto& tracker = queue_sync_detail::GetCrossQueueSoloTracker();
+    // Pure lock-free reader: only BeginSubmit/ForgetQueue (holding mutex_)
+    // establish or clear device/soloQueue, eliminating concurrent CAS races.
+    if (tracker.multiQueueActive.load(std::memory_order_acquire) ||
+        tracker.soloBlocked.load(std::memory_order_acquire) ||
+        tracker.orderingFailed.load(std::memory_order_acquire) ||
+        tracker.device.load(std::memory_order_acquire) != device ||
+        tracker.soloQueue.load(std::memory_order_acquire) != nativeQueue) {
+        return false;
+    }
+    tracker.soloInFlight.fetch_add(1u, std::memory_order_seq_cst);
+    if (tracker.multiQueueActive.load(std::memory_order_seq_cst) ||
+        tracker.soloBlocked.load(std::memory_order_seq_cst) ||
+        tracker.orderingFailed.load(std::memory_order_acquire) ||
+        tracker.device.load(std::memory_order_acquire) != device ||
+        tracker.soloQueue.load(std::memory_order_acquire) != nativeQueue) {
+        tracker.soloInFlight.fetch_sub(1u, std::memory_order_acq_rel);
+        return false;
+    }
+    tracker.soloEverSubmitted.store(true, std::memory_order_release);
+    return true;
+}
+
+void EndCrossQueueSoloFastPath() noexcept
+{
+    auto& tracker = queue_sync_detail::GetCrossQueueSoloTracker();
+    tracker.soloInFlight.fetch_sub(1u, std::memory_order_acq_rel);
 }
 
 } // namespace pc_compat::d3d12_internal

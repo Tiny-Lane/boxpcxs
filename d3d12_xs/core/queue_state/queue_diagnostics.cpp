@@ -459,12 +459,87 @@ void DumpSingleSubmitHistoryRing(DeviceFailChunkWriter& writer, const char* sect
     }
 }
 
+constexpr size_t kAlwaysOnSubmitRingCapacity = 32u;
+
+struct AlwaysOnSubmitRing {
+    std::mutex mutex;
+    uint64_t totalSubmits = 0ull;
+    size_t writeIndex = 0u;
+    size_t count = 0u;
+    std::array<AlwaysOnSubmitEntry, kAlwaysOnSubmitRingCapacity> slots{};
+};
+
+struct AlwaysOnSubmitRings {
+    AlwaysOnSubmitRing directRing;
+    AlwaysOnSubmitRing computeRing;
+    AlwaysOnSubmitRing copyRing;
+    AlwaysOnSubmitRing otherRing;
+
+    AlwaysOnSubmitRing& Select(D3D12_COMMAND_LIST_TYPE type) noexcept
+    {
+        switch (type) {
+        case D3D12_COMMAND_LIST_TYPE_DIRECT: return directRing;
+        case D3D12_COMMAND_LIST_TYPE_COMPUTE: return computeRing;
+        case D3D12_COMMAND_LIST_TYPE_COPY: return copyRing;
+        default: return otherRing;
+        }
+    }
+};
+
+AlwaysOnSubmitRings& GetAlwaysOnSubmitRings() noexcept
+{
+    static AlwaysOnSubmitRings* const s_rings = new AlwaysOnSubmitRings();
+    return *s_rings;
+}
+
+void AppendDiagFlagsAndTdrText(std::string& out) noexcept
+{
+    try {
+        const TdrRegistrySnapshot tdr = QueryTdrRegistrySettings();
+        char line[384]{};
+        const int n = std::snprintf(
+            line, sizeof(line),
+            "[pc_compat][c01_diag_flags] dred_env=%u dred_settings_active=%u dred_enabled=%u "
+            "sync_diag_enabled=%u tdr(queried=%u TdrLevel=%s:%lu TdrDelay=%s:%lu TdrDdiDelay=%s:%lu)\r\n",
+            DredDiagnosticsEnabled() ? 1u : 0u,
+            IsDredSettingsActive() ? 1u : 0u,
+            IsEffectiveDredEnabled() ? 1u : 0u,
+            IsEffectiveSyncDiagEnabled() ? 1u : 0u,
+            tdr.queried ? 1u : 0u,
+            tdr.hasTdrLevel ? "reg" : "default", static_cast<unsigned long>(tdr.tdrLevel),
+            tdr.hasTdrDelay ? "reg" : "default", static_cast<unsigned long>(tdr.tdrDelay),
+            tdr.hasTdrDdiDelay ? "reg" : "default", static_cast<unsigned long>(tdr.tdrDdiDelay));
+        if (n > 0) {
+            out.append(line, (std::min<size_t>)(static_cast<size_t>(n), sizeof(line) - 1u));
+        }
+    } catch (...) {
+    }
+}
+
 void DumpSubmissionHistoryOnce() noexcept
 {
     if (g_submissionHistoryDumped.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
     DeviceFailChunkWriter writer;
+    try {
+        std::string alwaysOnText;
+        alwaysOnText.reserve(4096u);
+        AppendDiagFlagsAndTdrText(alwaysOnText);
+        FormatAlwaysOnSubmitAndFenceForensics(nullptr, alwaysOnText);
+        size_t offset = 0u;
+        while (offset < alwaysOnText.size()) {
+            const size_t nl = alwaysOnText.find('\n', offset);
+            const size_t end = (nl == std::string::npos) ? alwaysOnText.size() : (nl + 1u);
+            const size_t len = end - offset;
+            if (len > 0u) {
+                writer.AppendFmt("%.*s", static_cast<int>((std::min<size_t>)(len, 480u)),
+                                 alwaysOnText.data() + offset);
+            }
+            offset = end;
+        }
+    } catch (...) {
+    }
     DumpSingleSubmitHistoryRing<
         kDirectSubmitHistoryCapacity, kDirectSubmitHistoryMaxLists, kDirectSubmitHistoryMaxOps>(
         writer, "exec_device_removed_direct_history");
@@ -543,9 +618,12 @@ void LogFirstExecuteDeviceRemovedTrap(
         }
     };
 
+    const TdrRegistrySnapshot tdr = QueryTdrRegistrySettings();
     appendFmt(
         "[pc_compat][exec_device_removed_trap] tid=%lu queue=%p dev=%p submitHr=0x%08lX "
         "removedReason=0x%08lX(%s) token=%llu count=%u frames3d=%llu presents=%llu "
+        "diag(dredEnv=%u dredActive=%u dredEff=%u syncDiag=%u) "
+        "tdr(q=%u lvl=%s:%lu del=%s:%lu ddi=%s:%lu) "
         "gfx(idx=%llu inst=%llu mesh=%llu skip=%llu noOv=%llu) "
         "ind(draw=%llu idx=%llu disp=%llu mesh=%llu skip=%llu) "
         "cs(rec=%llu skip=%llu) clearUav(u=%llu f=%llu fRaw=%llu skip=%llu)\r\n",
@@ -559,6 +637,14 @@ void LogFirstExecuteDeviceRemovedTrap(
         count,
         static_cast<unsigned long long>(framesPresented),
         static_cast<unsigned long long>(frameCounter),
+        DredDiagnosticsEnabled() ? 1u : 0u,
+        IsDredSettingsActive() ? 1u : 0u,
+        IsEffectiveDredEnabled() ? 1u : 0u,
+        IsEffectiveSyncDiagEnabled() ? 1u : 0u,
+        tdr.queried ? 1u : 0u,
+        tdr.hasTdrLevel ? "reg" : "default", static_cast<unsigned long>(tdr.tdrLevel),
+        tdr.hasTdrDelay ? "reg" : "default", static_cast<unsigned long>(tdr.tdrDelay),
+        tdr.hasTdrDdiDelay ? "reg" : "default", static_cast<unsigned long>(tdr.tdrDdiDelay),
         static_cast<unsigned long long>(gfxIdx),
         static_cast<unsigned long long>(gfxInst),
         static_cast<unsigned long long>(gfxMesh),
@@ -575,6 +661,27 @@ void LogFirstExecuteDeviceRemovedTrap(
         static_cast<unsigned long long>(clrUavFloat),
         static_cast<unsigned long long>(clrUavFloatRaw),
         static_cast<unsigned long long>(clrUavSkip));
+
+    {
+        std::vector<pc_compat::ActiveQueueFenceSnapshot> qSnaps;
+        pc_compat::ScarlettCommandSubmission::SnapshotActiveQueueFences(effectiveDev, qSnaps);
+        for (size_t qi = 0u; qi < qSnaps.size(); ++qi) {
+            const auto& qs = qSnaps[qi];
+            const UINT64 lag = (!qs.isDeviceRemoved && qs.lastSubmittedFence > qs.completedFence)
+                ? (qs.lastSubmittedFence - qs.completedFence) : 0ull;
+            appendFmt(
+                "  queue_fence[%zu] type=%s queue=%p fence=%p lastSubmitted=%llu completed=%llu lag=%llu pending=%llu removed=%u\r\n",
+                qi,
+                CommandListTypeTag(static_cast<UINT>(qs.queueType)),
+                static_cast<const void*>(qs.queue),
+                static_cast<const void*>(qs.fence.Get()),
+                static_cast<unsigned long long>(qs.lastSubmittedFence),
+                static_cast<unsigned long long>(qs.completedFence),
+                static_cast<unsigned long long>(lag),
+                static_cast<unsigned long long>(qs.pendingBatches),
+                qs.isDeviceRemoved ? 1u : 0u);
+        }
+    }
 
 #if defined(__ID3D12DeviceRemovedExtendedData_INTERFACE_DEFINED__)
     {
@@ -679,26 +786,249 @@ void LogDeviceRemovedOnce(
     const uint64_t frameCounter = self->activePassShared
         ? static_cast<uint64_t>(self->activePassShared->frameCounter.load(std::memory_order_relaxed))
         : 0ull;
-    char msg[320]{};
-    std::snprintf(
-        msg,
-        sizeof(msg),
-        "[pc_compat][device_removed] op=%s hr=0x%08lX reason=0x%08lX queue=%p count=%u token=%llu frames3d=%llu presents=%llu\n",
+    const TdrRegistrySnapshot tdr = QueryTdrRegistrySettings();
+    char msg[2048]{};
+    size_t pos = 0u;
+    auto appendMsg = [&](const char* fmt, auto... args) noexcept {
+        if (pos >= sizeof(msg) - 1u) {
+            return;
+        }
+        const int n = std::snprintf(msg + pos, sizeof(msg) - pos, fmt, args...);
+        if (n > 0) {
+            const size_t avail = (sizeof(msg) - 1u) - pos;
+            pos += (static_cast<size_t>(n) < avail) ? static_cast<size_t>(n) : avail;
+        }
+    };
+    appendMsg(
+        "[pc_compat][device_removed] op=%s hr=0x%08lX reason=0x%08lX(%s) queue=%p count=%u token=%llu "
+        "frames3d=%llu presents=%llu diag(dredEnv=%u dredActive=%u dredEff=%u syncDiag=%u) "
+        "tdr(q=%u lvl=%s:%lu del=%s:%lu ddi=%s:%lu)\r\n",
         op ? op : "unknown",
         static_cast<DWORD>(opHr),
         static_cast<DWORD>(reason),
+        dred_dump::DeviceRemovedReasonName(reason),
         static_cast<void*>(self->desktop.Get()),
         count,
         static_cast<unsigned long long>(frameToken),
         static_cast<unsigned long long>(framesPresented),
-        static_cast<unsigned long long>(frameCounter));
+        static_cast<unsigned long long>(frameCounter),
+        DredDiagnosticsEnabled() ? 1u : 0u,
+        IsDredSettingsActive() ? 1u : 0u,
+        IsEffectiveDredEnabled() ? 1u : 0u,
+        IsEffectiveSyncDiagEnabled() ? 1u : 0u,
+        tdr.queried ? 1u : 0u,
+        tdr.hasTdrLevel ? "reg" : "default", static_cast<unsigned long>(tdr.tdrLevel),
+        tdr.hasTdrDelay ? "reg" : "default", static_cast<unsigned long>(tdr.tdrDelay),
+        tdr.hasTdrDdiDelay ? "reg" : "default", static_cast<unsigned long>(tdr.tdrDdiDelay));
+    {
+        std::vector<pc_compat::ActiveQueueFenceSnapshot> qSnaps;
+        pc_compat::ScarlettCommandSubmission::SnapshotActiveQueueFences(dev.Get(), qSnaps);
+        for (size_t qi = 0u; qi < qSnaps.size(); ++qi) {
+            const auto& qs = qSnaps[qi];
+            const UINT64 lag = (!qs.isDeviceRemoved && qs.lastSubmittedFence > qs.completedFence)
+                ? (qs.lastSubmittedFence - qs.completedFence) : 0ull;
+            appendMsg(
+                "  queue_fence[%zu] type=%s queue=%p fence=%p lastSubmitted=%llu completed=%llu lag=%llu pending=%llu removed=%u\r\n",
+                qi,
+                CommandListTypeTag(static_cast<UINT>(qs.queueType)),
+                static_cast<const void*>(qs.queue),
+                static_cast<const void*>(qs.fence.Get()),
+                static_cast<unsigned long long>(qs.lastSubmittedFence),
+                static_cast<unsigned long long>(qs.completedFence),
+                static_cast<unsigned long long>(lag),
+                static_cast<unsigned long long>(qs.pendingBatches),
+                qs.isDeviceRemoved ? 1u : 0u);
+        }
+    }
     pc_compat::Trace("%s", msg);
     if (!pc_compat::TraceEnabled()) {
         OutputDebugStringA(msg);
     }
-    if (!op || std::strcmp(op, "ExecuteCommandListsX") != 0) {
+    const bool isExecOp = (op && std::strcmp(op, "ExecuteCommandListsX") == 0);
+    if (!isExecOp) {
+        if (!g_firstExecDeviceRemovedTrapped.exchange(true, std::memory_order_acq_rel)) {
+            WriteDeviceRemovedTrapFile(msg, pos);
+        }
+        AppendToDeviceFailFile(msg, pos);
         DumpSubmissionHistoryOnce();
+        if (dev) {
+            DumpDeviceRemovedForensics(dev.Get(), op ? op : "queue_device_removed");
+        }
     }
 }
 
 } // namespace pc_compat::d3d12_internal::queue_state_detail
+
+namespace pc_compat::d3d12_internal {
+
+void RecordAlwaysOnQueueSubmit(
+    const void* queueWrapperPtr,
+    const void* queueNativePtr,
+    D3D12_COMMAND_LIST_TYPE queueType,
+    UINT64 lastSubmittedFence,
+    UINT64 completedFenceAtSubmit,
+    UINT count,
+    ID3D12CommandList* const* nativeLists,
+    const UINT64* recordingGenerations,
+    UINT64 frameToken,
+    UINT flags) noexcept
+{
+    auto& ring = queue_state_detail::GetAlwaysOnSubmitRings().Select(queueType);
+    std::lock_guard<std::mutex> lock(ring.mutex);
+    auto& slot = ring.slots[ring.writeIndex];
+    ring.writeIndex = (ring.writeIndex + 1u) % queue_state_detail::kAlwaysOnSubmitRingCapacity;
+    if (ring.count < queue_state_detail::kAlwaysOnSubmitRingCapacity) {
+        ++ring.count;
+    }
+    slot.submitSeq = ++ring.totalSubmits;
+    slot.tid = ::GetCurrentThreadId();
+    slot.tickMs = ::GetTickCount64();
+    slot.queueWrapperPtr = queueWrapperPtr;
+    slot.queueNativePtr = queueNativePtr;
+    slot.queueType = static_cast<UINT>(queueType);
+    slot.lastSubmittedFence = lastSubmittedFence;
+    slot.completedFenceAtSubmit = completedFenceAtSubmit;
+    slot.frameToken = frameToken;
+    slot.flags = flags;
+    slot.totalLists = count;
+    const UINT cap = (count < static_cast<UINT>(AlwaysOnSubmitEntry::kMaxCapturedLists))
+        ? count
+        : static_cast<UINT>(AlwaysOnSubmitEntry::kMaxCapturedLists);
+    slot.capturedLists = cap;
+    for (UINT i = 0u; i < cap; ++i) {
+        slot.nativeListPtrs[i] = nativeLists ? static_cast<const void*>(nativeLists[i]) : nullptr;
+        slot.recordingGenerations[i] = recordingGenerations ? recordingGenerations[i] : 0ull;
+    }
+}
+
+AlwaysOnSubmitQueueTotals SnapshotAlwaysOnSubmitTotals() noexcept
+{
+    auto& rings = queue_state_detail::GetAlwaysOnSubmitRings();
+    AlwaysOnSubmitQueueTotals totals{};
+    {
+        std::lock_guard<std::mutex> lock(rings.directRing.mutex);
+        totals.directSubmits = rings.directRing.totalSubmits;
+    }
+    {
+        std::lock_guard<std::mutex> lock(rings.computeRing.mutex);
+        totals.computeSubmits = rings.computeRing.totalSubmits;
+    }
+    {
+        std::lock_guard<std::mutex> lock(rings.copyRing.mutex);
+        totals.copySubmits = rings.copyRing.totalSubmits;
+    }
+    {
+        std::lock_guard<std::mutex> lock(rings.otherRing.mutex);
+        totals.otherSubmits = rings.otherRing.totalSubmits;
+    }
+    return totals;
+}
+
+size_t CopyRecentAlwaysOnSubmits(
+    D3D12_COMMAND_LIST_TYPE queueType,
+    AlwaysOnSubmitEntry* outEntries,
+    size_t maxEntries,
+    uint64_t* outTotalForType) noexcept
+{
+    auto& ring = queue_state_detail::GetAlwaysOnSubmitRings().Select(queueType);
+    std::lock_guard<std::mutex> lock(ring.mutex);
+    if (outTotalForType) {
+        *outTotalForType = ring.totalSubmits;
+    }
+    if (!outEntries || maxEntries == 0u || ring.count == 0u) {
+        return 0u;
+    }
+    const size_t copyCount = (std::min)(ring.count, maxEntries);
+    const size_t oldestIdx =
+        (ring.count == queue_state_detail::kAlwaysOnSubmitRingCapacity) ? ring.writeIndex : 0u;
+    const size_t skip = ring.count - copyCount;
+    for (size_t i = 0u; i < copyCount; ++i) {
+        outEntries[i] = ring.slots[(oldestIdx + skip + i) % queue_state_detail::kAlwaysOnSubmitRingCapacity];
+    }
+    return copyCount;
+}
+
+void FormatAlwaysOnSubmitAndFenceForensics(ID3D12Device* filterDevice, std::string& out) noexcept
+{
+    try {
+        char line[512]{};
+        auto appendLine = [&](int n) {
+            if (n > 0) {
+                out.append(line, (std::min<size_t>)(static_cast<size_t>(n), sizeof(line) - 1u));
+            }
+        };
+
+        std::vector<pc_compat::ActiveQueueFenceSnapshot> snaps;
+        pc_compat::ScarlettCommandSubmission::SnapshotActiveQueueFences(filterDevice, snaps);
+        appendLine(std::snprintf(
+            line, sizeof(line),
+            "[pc_compat][queue_fences] liveQueues=%zu\r\n", snaps.size()));
+        for (size_t i = 0u; i < snaps.size(); ++i) {
+            const auto& s = snaps[i];
+            const UINT64 lag = (!s.isDeviceRemoved && s.lastSubmittedFence > s.completedFence)
+                ? (s.lastSubmittedFence - s.completedFence) : 0ull;
+            appendLine(std::snprintf(
+                line, sizeof(line),
+                "  queue[%zu] type=%s queue=%p fence=%p lastSubmitted=%llu completed=%llu lag=%llu pending=%llu removed=%u\r\n",
+                i,
+                queue_state_detail::CommandListTypeTag(static_cast<UINT>(s.queueType)),
+                static_cast<const void*>(s.queue),
+                static_cast<const void*>(s.fence.Get()),
+                static_cast<unsigned long long>(s.lastSubmittedFence),
+                static_cast<unsigned long long>(s.completedFence),
+                static_cast<unsigned long long>(lag),
+                static_cast<unsigned long long>(s.pendingBatches),
+                s.isDeviceRemoved ? 1u : 0u));
+        }
+
+        const AlwaysOnSubmitQueueTotals totals = SnapshotAlwaysOnSubmitTotals();
+        appendLine(std::snprintf(
+            line, sizeof(line),
+            "[pc_compat][always_on_submit_ring] totalSubmits=%llu direct=%llu compute=%llu copy=%llu other=%llu\r\n",
+            static_cast<unsigned long long>(
+                totals.directSubmits + totals.computeSubmits + totals.copySubmits + totals.otherSubmits),
+            static_cast<unsigned long long>(totals.directSubmits),
+            static_cast<unsigned long long>(totals.computeSubmits),
+            static_cast<unsigned long long>(totals.copySubmits),
+            static_cast<unsigned long long>(totals.otherSubmits)));
+
+        const D3D12_COMMAND_LIST_TYPE kTypes[3]{
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            D3D12_COMMAND_LIST_TYPE_COPY
+        };
+        std::array<AlwaysOnSubmitEntry, 8u> recent{};
+        for (D3D12_COMMAND_LIST_TYPE qType : kTypes) {
+            uint64_t totalForType = 0ull;
+            const size_t n = CopyRecentAlwaysOnSubmits(qType, recent.data(), recent.size(), &totalForType);
+            appendLine(std::snprintf(
+                line, sizeof(line),
+                "[pc_compat][always_on_%s_submits] totalSubmits=%llu recent=%zu\r\n",
+                queue_state_detail::CommandListTypeTag(static_cast<UINT>(qType)),
+                static_cast<unsigned long long>(totalForType), n));
+            for (size_t i = 0u; i < n; ++i) {
+                const auto& e = recent[i];
+                appendLine(std::snprintf(
+                    line, sizeof(line),
+                    "  submit[%zu] seq=%llu tid=%lu tickMs=%llu queue=%p wrap=%p fence=%llu/%llu token=%llu flags=0x%X lists=%u/%u firstNative=%p(gen=%llu)\r\n",
+                    i,
+                    static_cast<unsigned long long>(e.submitSeq),
+                    static_cast<unsigned long>(e.tid),
+                    static_cast<unsigned long long>(e.tickMs),
+                    e.queueNativePtr,
+                    e.queueWrapperPtr,
+                    static_cast<unsigned long long>(e.lastSubmittedFence),
+                    static_cast<unsigned long long>(e.completedFenceAtSubmit),
+                    static_cast<unsigned long long>(e.frameToken),
+                    e.flags,
+                    e.capturedLists,
+                    e.totalLists,
+                    e.capturedLists > 0u ? e.nativeListPtrs[0] : nullptr,
+                    static_cast<unsigned long long>(e.capturedLists > 0u ? e.recordingGenerations[0] : 0ull)));
+            }
+        }
+    } catch (...) {
+    }
+}
+
+} // namespace pc_compat::d3d12_internal

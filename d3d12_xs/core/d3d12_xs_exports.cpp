@@ -1217,9 +1217,23 @@ HRESULT CreateXboxDevice(
     // Frame telemetry is used during play. Force DRED only for an explicit device-removal investigation.
     if (DredDiagnosticsEnabled() && rt.getDebugInterface &&
         SafeEnableDredSettings(rt.getDebugInterface)) {
+        SetDredSettingsActive(true);
         pc_compat::Trace("[pc_compat][dred] enabled auto-breadcrumbs and page-fault reporting");
     }
 #endif
+    {
+        const auto tdr = QueryTdrRegistrySettings();
+        pc_compat::Trace(
+            "[pc_compat][diag_init] dred_env=%u dred_settings_active=%u sync_diag_enabled=%u "
+            "tdr(queried=%u level=%s:%lu delay=%s:%lu ddiDelay=%s:%lu)",
+            DredDiagnosticsEnabled() ? 1u : 0u,
+            IsDredSettingsActive() ? 1u : 0u,
+            IsEffectiveSyncDiagEnabled() ? 1u : 0u,
+            tdr.queried ? 1u : 0u,
+            tdr.hasTdrLevel ? "set" : "default", static_cast<unsigned long>(tdr.tdrLevel),
+            tdr.hasTdrDelay ? "set" : "default", static_cast<unsigned long>(tdr.tdrDelay),
+            tdr.hasTdrDdiDelay ? "set" : "default", static_cast<unsigned long>(tdr.tdrDdiDelay));
+    }
 
     ComPtr<ID3D12Device> desktopDevice;
     D3D_FEATURE_LEVEL negotiatedLevel = D3D_FEATURE_LEVEL_11_0;

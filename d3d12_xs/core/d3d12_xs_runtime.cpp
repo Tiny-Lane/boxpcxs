@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <exception>
 #include <tlhelp32.h>
+#include <winreg.h>
 
 namespace pc_compat::d3d12_internal {
 
@@ -1130,6 +1131,85 @@ void EnsureCrashContinueHandlerInstalled() noexcept
 
 } // namespace
 
+std::atomic<bool> g_dredSettingsActive{false};
+
+void SetDredSettingsActive(bool active) noexcept
+{
+    g_dredSettingsActive.store(active, std::memory_order_release);
+}
+
+bool IsDredSettingsActive() noexcept
+{
+    return g_dredSettingsActive.load(std::memory_order_acquire);
+}
+
+bool IsEffectiveDredEnabled() noexcept
+{
+    return DredDiagnosticsEnabled() && IsDredSettingsActive();
+}
+
+bool IsEffectiveSyncDiagEnabled() noexcept
+{
+    return pc_compat::sync_diag::IsActive();
+}
+
+TdrRegistrySnapshot QueryTdrRegistrySettings() noexcept
+{
+    using RegOpenKeyExWFn = LSTATUS(WINAPI*)(HKEY, LPCWSTR, DWORD, REGSAM, PHKEY);
+    using RegQueryValueExWFn = LSTATUS(WINAPI*)(HKEY, LPCWSTR, LPDWORD, LPDWORD, LPBYTE, LPDWORD);
+    using RegCloseKeyFn = LSTATUS(WINAPI*)(HKEY);
+
+    TdrRegistrySnapshot snap{};
+    HMODULE regMod = ::GetModuleHandleW(L"KernelBase.dll");
+    RegOpenKeyExWFn openFn = regMod
+        ? reinterpret_cast<RegOpenKeyExWFn>(::GetProcAddress(regMod, "RegOpenKeyExW"))
+        : nullptr;
+    RegQueryValueExWFn queryFn = regMod
+        ? reinterpret_cast<RegQueryValueExWFn>(::GetProcAddress(regMod, "RegQueryValueExW"))
+        : nullptr;
+    RegCloseKeyFn closeFn = regMod
+        ? reinterpret_cast<RegCloseKeyFn>(::GetProcAddress(regMod, "RegCloseKey"))
+        : nullptr;
+    if (!openFn || !queryFn || !closeFn) {
+        regMod = ::GetModuleHandleW(L"advapi32.dll");
+        if (regMod) {
+            openFn = reinterpret_cast<RegOpenKeyExWFn>(::GetProcAddress(regMod, "RegOpenKeyExW"));
+            queryFn = reinterpret_cast<RegQueryValueExWFn>(::GetProcAddress(regMod, "RegQueryValueExW"));
+            closeFn = reinterpret_cast<RegCloseKeyFn>(::GetProcAddress(regMod, "RegCloseKey"));
+        }
+    }
+    if (!openFn || !queryFn || !closeFn) {
+        return snap;
+    }
+
+    HKEY hKey = nullptr;
+    const LSTATUS openStatus = openFn(
+        HKEY_LOCAL_MACHINE,
+        L"SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers",
+        0u,
+        KEY_READ,
+        &hKey);
+    if (openStatus != ERROR_SUCCESS || !hKey) {
+        return snap;
+    }
+    snap.queried = true;
+    auto readDword = [&](const wchar_t* name, bool& hasOut, DWORD& valOut) noexcept {
+        DWORD type = 0u;
+        DWORD val = 0u;
+        DWORD cb = sizeof(val);
+        if (queryFn(hKey, name, nullptr, &type, reinterpret_cast<LPBYTE>(&val), &cb) == ERROR_SUCCESS &&
+            type == REG_DWORD && cb == sizeof(val)) {
+            hasOut = true;
+            valOut = val;
+        }
+    };
+    readDword(L"TdrLevel", snap.hasTdrLevel, snap.tdrLevel);
+    readDword(L"TdrDelay", snap.hasTdrDelay, snap.tdrDelay);
+    readDword(L"TdrDdiDelay", snap.hasTdrDdiDelay, snap.tdrDdiDelay);
+    closeFn(hKey);
+    return snap;
+}
+
 void DumpDeviceRemovedForensics(ID3D12Device* dev, const char* contextTag) noexcept
 {
     if (!dev) {
@@ -1169,6 +1249,37 @@ void DumpDeviceRemovedForensics(ID3D12Device* dev, const char* contextTag) noexc
         static_cast<DWORD>(reason),
         dred_dump::DeviceRemovedReasonName(reason),
         queriedReason ? 1u : 0u);
+
+    {
+        const TdrRegistrySnapshot tdr = QueryTdrRegistrySettings();
+        sink.AppendFmt(
+            "DIAG_FLAGS: dred_env=%u dred_settings_active=%u dred_enabled=%u sync_diag_enabled=%u\r\n",
+            DredDiagnosticsEnabled() ? 1u : 0u,
+            IsDredSettingsActive() ? 1u : 0u,
+            IsEffectiveDredEnabled() ? 1u : 0u,
+            IsEffectiveSyncDiagEnabled() ? 1u : 0u);
+        sink.AppendFmt(
+            "TDR_REGISTRY: key_queried=%u TdrLevel=%s(%lu) TdrDelay=%s(%lu) TdrDdiDelay=%s(%lu)\r\n",
+            tdr.queried ? 1u : 0u,
+            tdr.hasTdrLevel ? "reg" : "default", static_cast<unsigned long>(tdr.tdrLevel),
+            tdr.hasTdrDelay ? "reg" : "default", static_cast<unsigned long>(tdr.tdrDelay),
+            tdr.hasTdrDdiDelay ? "reg" : "default", static_cast<unsigned long>(tdr.tdrDdiDelay));
+        try {
+            std::string queueForensics;
+            queueForensics.reserve(4096u);
+            FormatAlwaysOnSubmitAndFenceForensics(dev, queueForensics);
+            if (!queueForensics.empty()) {
+                size_t offset = 0u;
+                while (offset < queueForensics.size()) {
+                    const size_t chunk = (std::min<size_t>)(queueForensics.size() - offset, 1024u);
+                    sink.AppendFmt("%.*s", static_cast<int>(chunk), queueForensics.data() + offset);
+                    offset += chunk;
+                }
+            }
+        } catch (...) {
+            sink.AppendFmt("QUEUE_FENCES: formatting failed (OOM)\r\n");
+        }
+    }
 
 #if defined(__ID3D12DeviceRemovedExtendedData_INTERFACE_DEFINED__)
     dred_dump::SafeDumpDredData(dev, &sink);

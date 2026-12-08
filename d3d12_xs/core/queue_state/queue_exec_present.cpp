@@ -20,7 +20,11 @@
 #include "../uma/uma_budget_trim.h"
 #include "../uma/uma_buffer_refresh.h"
 #include "../uma/uma_sync_shared.h"
+#include "../cmdlist/cmdlist_core_internal.h"
 #include "../gpu_pass_profiler.h"
+#if __has_include("../../uma_upload/uma_auxiliary_queue_wait.h")
+#include "../../uma_upload/uma_auxiliary_queue_wait.h"
+#endif
 
 namespace pc_compat::scarlett_compute {
 UINT64 SweepIdleUmaRootPoolsToBudget(bool trimActiveToBudget, UINT64 pressureTargetBytes = 0ull) noexcept;
@@ -291,6 +295,58 @@ catch (...)
     return E_FAIL;
 }
 
+// Thread-local suppression so title-queue submissions record once with full
+// metadata (wrapper ptr, frameToken, flags, recordingGenerations) while raw
+// ScarlettCommandSubmission::Execute callers (e.g. Copy queues) record via observer.
+thread_local bool g_suppressSubmissionAlwaysOnObserver = false;
+
+void ObserveRawSubmissionAlwaysOn(
+    const void* queueNative,
+    D3D12_COMMAND_LIST_TYPE queueType,
+    UINT64 submittedFence,
+    UINT64 completedFence,
+    UINT listCount,
+    ID3D12CommandList* const* lists) noexcept
+{
+    if (g_suppressSubmissionAlwaysOnObserver) {
+        return;
+    }
+    RecordAlwaysOnQueueSubmit(
+        nullptr, queueNative, queueType, submittedFence, completedFence,
+        listCount, lists, nullptr, 0ull, 0u);
+}
+
+#if __has_include("../../uma_upload/uma_auxiliary_queue_wait.h")
+template <typename FnMemPtr>
+struct ConsumerFencePointExtractor;
+
+template <typename Reg, typename PointT>
+struct ConsumerFencePointExtractor<
+    bool (Reg::*)(void (*)(ID3D12Device*, std::vector<PointT>&) noexcept) noexcept> {
+    using Point = PointT;
+};
+
+template <typename Reg, typename PointT>
+struct ConsumerFencePointExtractor<
+    bool (Reg::*)(void (*)(ID3D12Device*, std::vector<PointT>&) noexcept)> {
+    using Point = PointT;
+};
+
+template <typename RegistryT>
+void TryRegisterConsumerFenceProviderIfSupported(RegistryT& registry) noexcept
+{
+    if constexpr (requires { &RegistryT::RegisterConsumerQueueFenceProvider; }) {
+        using FnMemPtr = decltype(&RegistryT::RegisterConsumerQueueFenceProvider);
+        using PointT = typename ConsumerFencePointExtractor<FnMemPtr>::Point;
+        registry.RegisterConsumerQueueFenceProvider(
+            [](ID3D12Device* device, std::vector<PointT>& outFences) noexcept {
+                pc_compat::ScarlettCommandSubmission::CollectActiveTitleQueueFencePoints(
+                    device, outFences);
+            });
+    }
+}
+#endif
+
 // Dynamic descriptor-table pool slots only return when fence-tracked keepAlive
 // batches retire. Register the queue-side drain once so a near-exhausted pool
 // can harvest completed batches and wait for enough contiguous slots to fit.
@@ -298,6 +354,11 @@ void RegisterDescriptorPoolPressureDrainOnce() noexcept
 {
     static std::once_flag s_once;
     std::call_once(s_once, []() noexcept {
+        pc_compat::ScarlettCommandSubmission::SetAlwaysOnSubmitObserver(&ObserveRawSubmissionAlwaysOn);
+#if __has_include("../../uma_upload/uma_auxiliary_queue_wait.h")
+        TryRegisterConsumerFenceProviderIfSupported(
+            pc_compat::uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance());
+#endif
         pc_compat::ScarlettDescriptorBridge::DynamicTablePool::s_pressureDrainCtx.store(
             nullptr, std::memory_order_release);
         pc_compat::ScarlettDescriptorBridge::DynamicTablePool::s_pressureDrainFn.store(
@@ -904,6 +965,9 @@ void ProcessFlushGpuPageTableInvalidations(FlushGpuPageTableScratch& scratch)
         return;
     }
 
+    // Any map or unmap invalidates cached writable-completion OS regions across all threads.
+    BumpWritableCompletionCacheGlobalEpoch();
+
     auto buildCpuAndCoalesce = [](std::vector<UmaTextureRange>& titleVec,
                                   std::vector<UmaTextureRange>& cpuVec) {
         if (titleVec.empty()) {
@@ -928,17 +992,22 @@ void ProcessFlushGpuPageTableInvalidations(FlushGpuPageTableScratch& scratch)
     for (const auto& range : unmapTitleRanges) InvalidateRecordedValueProducers(range.first, range.second);
     for (const auto& range : unmapCpuRanges) InvalidateRecordedValueProducers(range.first, range.second);
     auto& roGuard = pc_compat::ScarlettReadOnlyPageGuard::SharedInstance();
+    uint64_t totalCancelledDeferredWrites = 0ull;
     for (const auto& range : unmapTitleRanges) {
         if (range.first < range.second) {
             roGuard.DisarmRange(range.first, range.second - range.first);
             pc_compat::hwrt::NotifyHwRtRangeUnmapped(range.first, range.second - range.first);
-            static_cast<void>(pc_compat::ScarlettCommandSubmission::CancelAllDeferredWritesInRange(
-                range.first, range.second));
+            totalCancelledDeferredWrites +=
+                pc_compat::ScarlettCommandSubmission::CancelAllDeferredWritesInRange(
+                    range.first, range.second);
         }
     }
     for (const auto& range : mapTitleRanges) {
         if (range.first < range.second) {
             roGuard.DisarmRange(range.first, range.second - range.first);
+            totalCancelledDeferredWrites +=
+                pc_compat::ScarlettCommandSubmission::CancelAllDeferredWritesInRange(
+                    range.first, range.second);
         }
     }
     if (!unmapTitleRanges.empty()) {
@@ -961,9 +1030,21 @@ void ProcessFlushGpuPageTableInvalidations(FlushGpuPageTableScratch& scratch)
     }
     for (const auto& range : unmapCpuRanges) {
         if (range.first < range.second) {
-            static_cast<void>(pc_compat::ScarlettCommandSubmission::CancelAllDeferredWritesInRange(
-                range.first, range.second));
+            totalCancelledDeferredWrites +=
+                pc_compat::ScarlettCommandSubmission::CancelAllDeferredWritesInRange(
+                    range.first, range.second);
         }
+    }
+    for (const auto& range : mapCpuRanges) {
+        if (range.first < range.second) {
+            totalCancelledDeferredWrites +=
+                pc_compat::ScarlettCommandSubmission::CancelAllDeferredWritesInRange(
+                    range.first, range.second);
+        }
+    }
+    if (totalCancelledDeferredWrites != 0ull) {
+        GetSubmissionSoundnessCounters().deferredWriteCancelledOnRemap.fetch_add(
+            totalCancelledDeferredWrites, std::memory_order_relaxed);
     }
 }
 
@@ -1780,6 +1861,7 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::CopyPageMappingsBatchX(
 }
 catch (const std::bad_alloc&) {
     // The mappings are already applied. Drop cached UMA contents if the batch could not be built.
+    BumpWritableCompletionCacheGlobalEpoch();
     InvalidateUmaBufferPoolRanges(nullptr, 1u);
     pc_compat::hwrt::NotifyHwRtRangeUnmapped(0ull, (std::numeric_limits<UINT64>::max)());
     InvalidateRecordedValueProducers(0ull, UINT64_MAX);
@@ -1845,13 +1927,17 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 std::vector<ID3D12CommandList*> native;
                 std::vector<uint8_t> decayAfter;
                 std::vector<ScarlettCommandList*> guardedLists;
+                std::vector<ScarlettCommandList*> submittedLists;
+                std::vector<UINT64> submittedRecGens;
                 std::vector<std::unique_lock<std::mutex>> listLocks;
                 std::vector<IUnknown*> keepAlive;
+                std::vector<IUnknown*> transientLeases;
                 std::vector<IUnknown*> tempAppend;
                 std::vector<IUnknown*> layoutObjects;
                 std::vector<mapped_identity::PhysicalLayoutLease> physicalLayouts;
                 std::vector<DirectDescriptorHeapBinding> directHeaps;
                 std::vector<WritableBufferOwnershipChange> writableBufferOwnership;
+                SubmissionAccessEnvelope accessEnvelope;
                 std::vector<KeepAliveDedupSlot> keepAliveDedup;
                 uint32_t keepAliveDedupGen = 0u;
                 size_t keepAliveDedupUsed = 0u;
@@ -1959,6 +2045,20 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     }
                     tempAppend.clear();
                 }
+                void PushUniqueTransientLease(IUnknown* ptr)
+                {
+                    if (!ptr) {
+                        return;
+                    }
+                    if (transientLeases.size() < 32u) {
+                        for (IUnknown* existing : transientLeases) {
+                            if (existing == ptr) {
+                                return;
+                            }
+                        }
+                    }
+                    transientLeases.push_back(ptr);
+                }
                 void RetainRecordingObjects(ScarlettCommandList& list)
                 {
                     if (list.recordingOwner) {
@@ -1970,7 +2070,9 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     if (list.hasFrameWrites) {
                         for (auto* object : list.frameWrites.SubmissionObjects()) PushUniqueKeepAlive(object);
                     }
-                    for (const auto& block : list.scratchArenaBlocks) PushUniqueKeepAlive(block.lifetime.Get());
+                    if (!list.scratchArenaBlocks.empty()) {
+                        for (const auto& block : list.scratchArenaBlocks) PushUniqueKeepAlive(block.lifetime.Get());
+                    }
                     const auto retain = [&](const auto& objects) {
                         for (const auto& object : objects) PushUniqueKeepAlive(object.Get());
                     };
@@ -1979,9 +2081,17 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     for (const auto& heap : list.boundDescriptorHeaps) PushUniqueKeepAlive(heap.owner.Get());
                     retain(list.clearResources);
                     if (list.dynamicTableLeasesGeneration == list.recordingGeneration) {
-                        retain(list.dynamicTableLeases);
+                        // Separate lightweight dynamic descriptor leases from heavy COM
+                        // resources so fence-completed leases retire immediately without
+                        // waiting behind heavy resource destruction on ReleaseWorkerLoop,
+                        // while replayable lists keep their own refs until Reset/Release.
+                        for (const auto& lease : list.dynamicTableLeases) {
+                            PushUniqueTransientLease(lease.Get());
+                        }
                     }
-                    PushUniqueKeepAlive(list.slotMemoryReferences.Get());
+                    if (list.slotMemoryReferences) {
+                        PushUniqueKeepAlive(list.slotMemoryReferences.Get());
+                    }
                     list.vertexBufferStaging.AppendSubmissionObjects(tempAppend);
                     list.graphicsRecording.AppendSubmissionObjects(tempAppend);
                     list.computeRecording.AppendSubmissionObjects(tempAppend);
@@ -2001,12 +2111,19 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     resetVec(decayAfter, 256u);
                     resetVec(listLocks, 256u);
                     resetVec(guardedLists, 256u);
+                    resetVec(submittedLists, 256u);
+                    resetVec(submittedRecGens, 256u);
                     resetVec(keepAlive, 4096u);
+                    resetVec(transientLeases, 2048u);
                     resetVec(tempAppend, 2048u);
                     resetVec(layoutObjects, 4096u);
                     resetVec(physicalLayouts, 64u);
                     resetVec(directHeaps, 64u);
                     resetVec(writableBufferOwnership, 256u);
+                    accessEnvelope.Clear();
+                    if (accessEnvelope.touchedMirroredHeaps.capacity() > 64u) {
+                        std::vector<ID3D12DescriptorHeap*>{}.swap(accessEnvelope.touchedMirroredHeaps);
+                    }
                     if (keepAliveDedup.capacity() > 16384u) {
                         std::vector<KeepAliveDedupSlot>{}.swap(keepAliveDedup);
                         keepAliveDedupGen = 0u;
@@ -2162,13 +2279,47 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 }
             }
             const UINT64 retainLoopStart = phaseProfileEnabled ? queryNowTicks() : 0ull;
-            for (UINT i = 0; SUCCEEDED(result) && i < count; ++i) {
-                const auto vtable = lists[i] ? *static_cast<const void* const*>(lists[i]) : nullptr;
-                if (!IsScarlettCommandListVTable(vtable)) {
-                    result = E_NOINTERFACE;
-                    break;
+            auto& submittedLists = tlExecScratch.submittedLists;
+            auto& submittedRecGens = tlExecScratch.submittedRecGens;
+            auto& accessEnvelope = tlExecScratch.accessEnvelope;
+            submittedLists.clear();
+            submittedRecGens.clear();
+            if (submittedLists.capacity() < count) submittedLists.reserve(count);
+            if (submittedRecGens.capacity() < count) submittedRecGens.reserve(count);
+            accessEnvelope.Clear();
+            accessEnvelope.queueDomainMask = QueueSubmissionPacket::QueueDomainBit(queueType);
+            bool anyDescriptorList = false;
+            bool needSyncAllHeaps = false;
+            bool hasSubmittedListInEnvelope = false;
+            std::shared_ptr<pc_compat::ScarlettTranslatedPageDirectory> slotMemoryOwner;
+            pc_compat::ScarlettTranslatedPageDirectory* slotMemory = nullptr;
+            std::vector<pc_compat::ScarlettTranslatedPageDirectory::RecordingReferences*> slotRecordings;
+            std::unordered_set<uint64_t> rawWritePages;
+            auto& mappedTexWrites = tlExecScratch.mappedTexWrites;
+            mappedTexWrites.clear();
+            const bool collectMappedTexWrites =
+                (queueType == D3D12_COMMAND_LIST_TYPE_DIRECT ||
+                 queueType == D3D12_COMMAND_LIST_TYPE_COMPUTE) &&
+                pc_compat::MappedTextureReadbackHub::HasEnrolledTextures();
+            const bool trackWritableUses = HasTrackedWritableBufferUses();
+            auto& layoutObjects = tlExecScratch.layoutObjects;
+            auto& physicalLayouts = tlExecScratch.physicalLayouts;
+            auto& directHeaps = tlExecScratch.directHeaps;
+            auto addUniqueEnvelopeHeap = [&](ID3D12DescriptorHeap* h) {
+                if (!h || needSyncAllHeaps) {
+                    return;
                 }
-                const auto list = static_cast<ScarlettCommandList*>(lists[i]);
+                auto& touched = accessEnvelope.touchedMirroredHeaps;
+                if (std::find(touched.begin(), touched.end(), h) == touched.end()) {
+                    touched.push_back(h);
+                }
+            };
+            // Single-pass submission prep: vtables were already validated when building
+            // guardedLists, so collect native lists, SubmissionAccessEnvelope, leases,
+            // readbacks, sync records, slot memory, mapped textures, layouts, and
+            // incomplete UAV scan diagnostics in ONE pass without redundant walks.
+            for (UINT i = 0; SUCCEEDED(result) && i < count; ++i) {
+                auto* const list = static_cast<ScarlettCommandList*>(lists[i]);
                 if (!execDescriptors && list->descriptors) {
                     execDescriptors = list->descriptors.get();
                     RememberExecDescriptorBridge(list->descriptors);
@@ -2195,20 +2346,232 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 if (list->cachedDesktopDevice.Get() != queueDesktopDevice) {
                     allListDevicesValidated = false;
                 }
+                const UINT64 recGen = list->recordingGeneration;
+                const auto* const side = cmdlist_core_detail::FindSideState(list);
+                const bool sideStateClean = (!side || (
+                    side->dirtyFlags == 0u &&
+                    side->pendingBarrierCount == 0u &&
+                    !side->pendingRegistered &&
+                    side->openNativeQueries == 0u &&
+                    !side->activeQueryLease &&
+                    side->activeQuerySlot == UINT32_MAX &&
+                    !side->activeQueryResolved &&
+                    !side->predicationBuffer &&
+                    !side->hasShadingRate &&
+                    side->retainedQueryHeaps.empty() &&
+                    side->retainedClearLeases.empty() &&
+                    side->placedBufferReadbacks.empty() &&
+                    side->recordedValueWaits.empty() &&
+                    side->recordedValueWrites.empty() &&
+                    side->verifiedResCount == 0u &&
+                    side->verifiedHeapCount == 0u &&
+                    !side->sealingValuePrefix));
+                const bool listNeedsDecayAfter = RecordedCmdListNeedsDecayAfter(list);
+
+                // Provably empty native command list skip (P03):
+                // Evaluate BEFORE RetainRecordingObjects, RecordedPlacedBufferReadbacks
+                // (which closes deferredOpenToken), and accessEnvelope mutation so a
+                // skipped empty list retains zero keep-alive objects and never pollutes
+                // accessEnvelope. Skip ONLY when a translated Direct/Compute list has
+                // zero commands, barriers, queries, timestamps, sync/readback/deferred
+                // side effects, side-state dirty/resource state, or standard/external unwraps.
+                bool provablyEmpty =
+                    !list->standardView &&
+                    (list->titleListType == D3D12_COMMAND_LIST_TYPE_DIRECT ||
+                     list->titleListType == D3D12_COMMAND_LIST_TYPE_COMPUTE) &&
+                    !list->externalNativeUsedInRecording &&
+                    !list->desktopEverUnwrapped &&
+                    list->recordingOwner == nullptr &&
+                    list->segmentObjects.empty() &&
+                    list->recordingPrefixes.empty() &&
+                    list->desktopGfxCache.fastDirtyFlagsSet == 0u &&
+                    sideStateClean &&
+                    !listNeedsDecayAfter &&
+                    list->recentOpTotal == 0u &&
+                    !list->hasFrameWrites &&
+                    !list->slotMemoryUsedInList &&
+                    !list->hasUnrestoredDefaultWrite &&
+                    list->implicitTexReadStageMask == 0u &&
+                    list->restoredAttachmentTargetHash == 0ull &&
+                    !list->timestamps.HasTimestamps() &&
+                    list->deferredCompletionWrites.empty() &&
+                    list->writableBufferOwnership.empty() &&
+                    list->dynamicTableLeases.empty() &&
+                    list->transferResources.empty() &&
+                    list->frameMarkerUploads.empty() &&
+                    list->clearResources.empty() &&
+                    list->scratchArenaBlocks.empty() &&
+                    list->mappedTexReadbackWrites.empty() &&
+                    list->recordedJoinedLayouts.empty() &&
+                    !list->gpuPassProfileLease &&
+                    !list->gbufferCaptureLease &&
+                    list->gbufferDrawBeforeLeases.empty() &&
+                    !list->viewportStateSet &&
+                    !list->scissorStateSet &&
+                    list->topology == D3D_PRIMITIVE_TOPOLOGY_UNDEFINED &&
+                    !list->lastPipelineWasCompute &&
+                    list->graphicsPipelineIdentity == nullptr &&
+                    list->lastBoundTitleRoot == nullptr &&
+                    list->boundDescriptorHeaps.empty() &&
+                    list->activeDesktopDescriptorHeapCount == 0u &&
+                    !list->computeRecording.HasRetainedObjects() &&
+                    list->vertexBufferStaging.recycledChunks.empty() &&
+                    list->clearAttachments.count == 0u &&
+                    list->clearAttachments.depth.resource == nullptr &&
+                    list->indirectClampScratch == nullptr &&
+                    !list->bvhRaytracingActive;
+                if (provablyEmpty) {
+                    const size_t probeBefore = tlExecScratch.tempAppend.size();
+                    list->vertexBufferStaging.AppendSubmissionObjects(tlExecScratch.tempAppend);
+                    list->graphicsRecording.AppendSubmissionObjects(tlExecScratch.tempAppend);
+                    list->computeRecording.AppendSubmissionObjects(tlExecScratch.tempAppend);
+                    AppendRecordedSideSubmissionObjects(list, tlExecScratch.tempAppend);
+                    if (tlExecScratch.tempAppend.size() != probeBefore) {
+                        provablyEmpty = false;
+                        tlExecScratch.tempAppend.resize(probeBefore);
+                    }
+                }
+                if (provablyEmpty) {
+                    GetSubmissionSoundnessCounters().emptyListsSkipped.fetch_add(
+                        1ull, std::memory_order_relaxed);
+                    list->submittedRecordingGeneration = recGen;
+                    continue;
+                }
+
+                if (!hasSubmittedListInEnvelope) {
+                    accessEnvelope.recordingGeneration = recGen;
+                    hasSubmittedListInEnvelope = true;
+                } else {
+                    accessEnvelope.recordingGeneration ^= (recGen + 0x9E3779B97F4A7C15ull +
+                        (accessEnvelope.recordingGeneration << 6u) + (accessEnvelope.recordingGeneration >> 2u));
+                }
+                accessEnvelope.queueDomainMask |= QueueSubmissionPacket::QueueDomainBit(list->titleListType);
+                accessEnvelope.isReplayableRecording =
+                    accessEnvelope.isReplayableRecording || (list->recordingOwner == nullptr);
+
+                const auto listPlacedReadbacks = RecordedPlacedBufferReadbacks(list);
+                const auto listValueWrites = RecordedCmdListValueWrites(list);
+                const auto listValueWaits = RecordedCmdListValueWaits(list);
+                tlExecScratch.RetainRecordingObjects(*list);
+
                 if (!anyTimestamps && list->timestamps.HasTimestamps()) {
                     anyTimestamps = true;
                     // Preserve the native-list index for timestamps that first appear mid-batch.
                     timestamps.resize(native.size(), nullptr);
                 }
                 native.push_back(list->desktop.Get());
-                decayAfter.push_back(RecordedCmdListNeedsDecayAfter(list) ? 1u : 0u);
+                submittedLists.push_back(list);
+                submittedRecGens.push_back(recGen);
+                decayAfter.push_back(listNeedsDecayAfter ? 1u : 0u);
                 if (anyTimestamps) {
                     timestamps.push_back(&list->timestamps);
                 }
-                tlExecScratch.RetainRecordingObjects(*list);
+                if (listNeedsDecayAfter || list->hasUnrestoredDefaultWrite ||
+                    list->hasFrameWrites || list->slotMemoryUsedInList ||
+                    !list->writableBufferOwnership.empty() || !list->mappedTexReadbackWrites.empty()) {
+                    accessEnvelope.hasDeferredGpuWrites = true;
+                }
+                if (!list->boundDescriptorHeaps.empty() ||
+                    list->activeDesktopDescriptorHeapCount != 0u ||
+                    !list->recordingPrefixes.empty() ||
+                    list->externalNativeUsedInRecording) {
+                    anyDescriptorList = true;
+                    if (!list->recordingPrefixes.empty() || list->externalNativeUsedInRecording) {
+                        needSyncAllHeaps = true;
+                        accessEnvelope.touchedMirroredHeaps.clear();
+                    } else if (!needSyncAllHeaps) {
+                        for (const auto& retainedHeap : list->boundDescriptorHeaps) {
+                            addUniqueEnvelopeHeap(retainedHeap.native);
+                        }
+                        const UINT activeCount = (std::min)(
+                            list->activeDesktopDescriptorHeapCount,
+                            static_cast<UINT>(list->activeDesktopDescriptorHeaps.size()));
+                        for (UINT hi = 0u; hi < activeCount; ++hi) {
+                            addUniqueEnvelopeHeap(list->activeDesktopDescriptorHeaps[hi]);
+                        }
+                    }
+                }
+                if (list->slotMemoryUsedInList && list->translatedPageDirectory) {
+                    auto* dir = list->translatedPageDirectory.get();
+                    if (slotMemory && slotMemory != dir) {
+                        result = E_INVALIDARG;
+                        break;
+                    }
+                    slotMemoryOwner = list->translatedPageDirectory;
+                    slotMemory = dir;
+                    if (list->slotMemoryReferences) slotRecordings.push_back(list->slotMemoryReferences.Get());
+                    rawWritePages.insert(list->slotMemoryRawWritePages.begin(), list->slotMemoryRawWritePages.end());
+                    accessEnvelope.hasCrossQueueHazard = true;
+                }
+                if (collectMappedTexWrites && !list->mappedTexReadbackWrites.empty()) {
+                    for (ID3D12Resource* tex : list->mappedTexReadbackWrites) {
+                        if (!tex) continue;
+                        if (std::find(mappedTexWrites.begin(), mappedTexWrites.end(), tex) ==
+                            mappedTexWrites.end()) {
+                            mappedTexWrites.push_back(tex);
+                        }
+                    }
+                }
+                for (const auto& layout : list->recordedJoinedLayouts) {
+                    if (std::find(physicalLayouts.begin(), physicalLayouts.end(), layout) == physicalLayouts.end()) {
+                        physicalLayouts.push_back(layout);
+                    }
+                }
+                if (list->descriptors) {
+                    for (const auto& heap : list->boundDescriptorHeaps) {
+                        if (!heap.directlyIndexed) continue;
+                        const DirectDescriptorHeapBinding binding{list->descriptors.get(), heap.native};
+                        if (std::find(directHeaps.begin(), directHeaps.end(), binding) == directHeaps.end()) {
+                            directHeaps.push_back(binding);
+                        }
+                    }
+                }
+                if (list->dynamicTableLeasesGeneration == recGen && !list->dynamicTableLeases.empty()) {
+                    for (const auto& table : list->dynamicTableLeases) {
+                        if (!table) continue;
+                        // C06: Never silently drop incomplete UAV scan / unresolved UAV
+                        // writer diagnostics recorded on a submitted descriptor table lease.
+                        const auto& unresolved = table->FirstUnresolvedUavPublication();
+                        if (table->HasUnresolvedSlot() || unresolved.slot != UINT_MAX) {
+                            GetSubmissionSoundnessCounters().unscannedUavWritersObserved.fetch_add(
+                                1ull, std::memory_order_relaxed);
+                            sync_diag::Note(
+                                sync_diag::UnscannedUavWriter,
+                                sync_diag::Ptr(list),
+                                recGen,
+                                unresolved.slot,
+                                unresolved.tokenKindAndGen,
+                                unresolved.slotState,
+                                table->BaseIndex(),
+                                table->Count());
+                            static std::atomic<uint64_t> s_unscannedUavTrace{0ull};
+                            if (pc_compat::ShouldSampleHotTrace(s_unscannedUavTrace, true)) {
+                                pc_compat::Trace(
+                                    "[pc_compat][c06_unscanned_uav_writer] list=%p recGen=%llu "
+                                    "tableBase=%u tableCount=%u unresolvedSlot=%u origin=%s "
+                                    "tokenKindGen=0x%08X slotState=%u",
+                                    static_cast<const void*>(list),
+                                    static_cast<unsigned long long>(recGen),
+                                    table->BaseIndex(),
+                                    table->Count(),
+                                    unresolved.slot,
+                                    unresolved.origin ? unresolved.origin : "unresolved-slot",
+                                    unresolved.tokenKindAndGen,
+                                    unresolved.slotState);
+                            }
+                        }
+                        if (trackWritableUses) {
+                            table->AppendRetainedResources(layoutObjects);
+                        }
+                    }
+                }
+                if (trackWritableUses && list->recordingOwner) {
+                    for (const auto& object : list->segmentObjects) layoutObjects.push_back(object.Get());
+                    list->computeRecording.AppendSubmissionObjects(layoutObjects);
+                }
                 tlExecScratch.writableBufferOwnership.insert(tlExecScratch.writableBufferOwnership.end(),
                     list->writableBufferOwnership.begin(), list->writableBufferOwnership.end());
-                for (const auto& readback : RecordedPlacedBufferReadbacks(list)) {
+                for (const auto& readback : listPlacedReadbacks) {
                     placedBufferReadbacks.push_back(readback);
                     tlExecScratch.PushUniqueKeepAlive(readback.source.Get());
                     tlExecScratch.PushUniqueKeepAlive(readback.destination.Get());
@@ -2224,10 +2587,10 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         deferredCompletionWrites.push_back(pc_compat::DeferredCompletionWrite64{addr, val});
                     }
                 }
-                {
+                if (!listValueWrites.empty()) {
                     const size_t beforeWrites = recordedValueWrites.size();
-                    const auto writes = RecordedCmdListValueWrites(list);
-                    recordedValueWrites.insert(recordedValueWrites.end(), writes.begin(), writes.end());
+                    recordedValueWrites.insert(
+                        recordedValueWrites.end(), listValueWrites.begin(), listValueWrites.end());
                     for (size_t wi = beforeWrites; wi < recordedValueWrites.size(); ++wi) {
                         if (recordedValueWrites[wi].needsDeferredPublish && !recordedValueWrites[wi].is64Bit) {
                             deferredWrites32.push_back(recordedValueWrites[wi]);
@@ -2241,21 +2604,41 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     g_execRetainTicks.fetch_add(retainLoopEnd - retainLoopStart, std::memory_order_relaxed);
                 }
             }
-            if (SUCCEEDED(result) && count > 1u && decayAfter.size() == count) {
+            if (SUCCEEDED(result) && native.empty() &&
+                deferredCompletionWrites.empty() && deferredWrites32.empty() &&
+                placedBufferReadbacks.empty() && recordedValueWrites.empty() && !slotMemory) {
+                // Every list in this submission was provably empty with zero side effects.
+                HRESULT removedCheck = S_OK;
+                if (IsDeviceRemovedObserved(&removedCheck)) {
+                    result = removedCheck;
+                } else {
+                    const UINT64 lastFence = self->submission.LastSignaledValueSnapshot();
+                    const UINT64 completedFence = currentQueueFence ? currentQueueFence->GetCompletedValue() : 0ull;
+                    RecordAlwaysOnQueueSubmit(
+                        self, self->desktop.Get(), queueType, lastFence, completedFence,
+                        0u, nullptr, nullptr, frameToken, flags);
+                    if (DredDiagnosticsEnabled()) {
+                        RecordQueueSubmission(self, queueType, count, lists, frameToken, flags);
+                    }
+                    tlExecScratch.listLocks.clear();
+                    scratchGuard.Finish();
+                }
+            } else {
+            if (SUCCEEDED(result) && submittedLists.size() > 1u && decayAfter.size() == submittedLists.size()) {
                 // Pairwise implicit-decay check for read-only translated graphics lists:
                 // lists without unrestored DEFAULT writes (decayAfter == 0) that implicitly
                 // promoted SRV textures may coalesce with the next list ONLY when the next
                 // list neither writes a different RTV/DSV set nor crosses texture read-stage
                 // domains (PS vs non-PS) on non-simultaneous-access textures.
-                for (UINT i = 0u; i + 1u < count; ++i) {
+                for (size_t i = 0u; i + 1u < submittedLists.size(); ++i) {
                     if (decayAfter[i] != 0u) {
                         continue;
                     }
-                    const auto* cur = static_cast<const ScarlettCommandList*>(lists[i]);
+                    const auto* cur = submittedLists[i];
                     if (cur->implicitTexReadStageMask == 0u) {
                         continue;
                     }
-                    const auto* next = static_cast<const ScarlettCommandList*>(lists[i + 1u]);
+                    const auto* next = submittedLists[i + 1u];
                     const bool nextHasWrite = (decayAfter[i + 1u] != 0u);
                     const bool sameOrNoTargets =
                         (next->restoredAttachmentTargetHash == 0ull) ||
@@ -2279,20 +2662,8 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 UINT64 asyncWaitTicks = 0ull;
                 double mirrorElapsedMs = 0.0;
                 UINT syncedBindlessSlots = 0u;
-                bool batchNeedsMirrorSync = (queueType != D3D12_COMMAND_LIST_TYPE_COPY);
-                if (batchNeedsMirrorSync) {
-                    bool anyDescriptorList = false;
-                    for (const auto* list : guardedLists) {
-                        if (!list->boundDescriptorHeaps.empty() ||
-                            list->activeDesktopDescriptorHeapCount != 0u ||
-                            !list->recordingPrefixes.empty() ||
-                            list->externalNativeUsedInRecording) {
-                            anyDescriptorList = true;
-                            break;
-                        }
-                    }
-                    batchNeedsMirrorSync = anyDescriptorList;
-                }
+                const bool batchNeedsMirrorSync =
+                    (queueType != D3D12_COMMAND_LIST_TYPE_COPY) && anyDescriptorList;
                 if (batchNeedsMirrorSync && execDescriptors && execDescriptors->CpuCopyMirrorEnabled()) {
                     const auto queryWwFn = &BindlessWriteWatchAdapter::QueryWriteWatchCallback;
                     const auto hasWwFn = &BindlessWriteWatchAdapter::HasWriteWatchCallback;
@@ -2408,70 +2779,9 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     }
 
                     // Mirror raw-memcpy'd descriptor slots ONLY in placed shader-visible heaps
-                    // touched by this batch (P0-R4), keeping deferred UMA texture upgrades
-                    // decoupled and budgeted via allowDeferredUmaTex.
+                    // collected in the single-pass SubmissionAccessEnvelope (P03), keeping
+                    // deferred UMA texture upgrades decoupled and budgeted via allowDeferredUmaTex.
                     constexpr UINT kUnthrottledDirectVisibleSlots = (std::numeric_limits<UINT>::max)();
-                    std::array<ID3D12DescriptorHeap*, 16u> stackTouchedHeaps{};
-                    size_t stackTouchedCount = 0u;
-                    std::vector<ID3D12DescriptorHeap*> heapTouchedHeaps;
-                    bool needSyncAllHeaps = false;
-                    const auto addUniqueTouchedHeap = [&](ID3D12DescriptorHeap* h) noexcept {
-                        if (!h || needSyncAllHeaps) {
-                            return;
-                        }
-                        if (heapTouchedHeaps.empty()) {
-                            for (size_t i = 0u; i < stackTouchedCount; ++i) {
-                                if (stackTouchedHeaps[i] == h) {
-                                    return;
-                                }
-                            }
-                            if (stackTouchedCount < stackTouchedHeaps.size()) {
-                                stackTouchedHeaps[stackTouchedCount++] = h;
-                                return;
-                            }
-                            try {
-                                heapTouchedHeaps.reserve(stackTouchedCount + 8u);
-                                heapTouchedHeaps.insert(
-                                    heapTouchedHeaps.end(),
-                                    stackTouchedHeaps.data(),
-                                    stackTouchedHeaps.data() + stackTouchedCount);
-                                heapTouchedHeaps.push_back(h);
-                            } catch (...) {
-                                needSyncAllHeaps = true;
-                            }
-                            return;
-                        }
-                        for (ID3D12DescriptorHeap* existing : heapTouchedHeaps) {
-                            if (existing == h) {
-                                return;
-                            }
-                        }
-                        try {
-                            heapTouchedHeaps.push_back(h);
-                        } catch (...) {
-                            needSyncAllHeaps = true;
-                        }
-                    };
-                    if (!needSyncAllHeaps) {
-                        for (const auto* list : guardedLists) {
-                            if (!list) {
-                                continue;
-                            }
-                            if (!list->recordingPrefixes.empty() || list->externalNativeUsedInRecording) {
-                                needSyncAllHeaps = true;
-                                break;
-                            }
-                            for (const auto& retainedHeap : list->boundDescriptorHeaps) {
-                                addUniqueTouchedHeap(retainedHeap.native);
-                            }
-                            const UINT activeCount = (std::min)(
-                                list->activeDesktopDescriptorHeapCount,
-                                static_cast<UINT>(list->activeDesktopDescriptorHeaps.size()));
-                            for (UINT hi = 0u; hi < activeCount; ++hi) {
-                                addUniqueTouchedHeap(list->activeDesktopDescriptorHeaps[hi]);
-                            }
-                        }
-                    }
                     pc_compat::ScarlettDescriptorBridge::MirroredHeapSubmissionSyncOptions syncOpts{};
                     syncOpts.queryWriteWatch = queryWwFn;
                     syncOpts.hasWriteWatch = hasWwFn;
@@ -2481,9 +2791,9 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         syncOpts.touchedVisibleHeaps = {};
                         syncOpts.syncAllWhenEmpty = true;
                     } else {
-                        syncOpts.touchedVisibleHeaps = heapTouchedHeaps.empty()
-                            ? std::span<ID3D12DescriptorHeap* const>(stackTouchedHeaps.data(), stackTouchedCount)
-                            : std::span<ID3D12DescriptorHeap* const>(heapTouchedHeaps.data(), heapTouchedHeaps.size());
+                        syncOpts.touchedVisibleHeaps = std::span<ID3D12DescriptorHeap* const>(
+                            accessEnvelope.touchedMirroredHeaps.data(),
+                            accessEnvelope.touchedMirroredHeaps.size());
                         syncOpts.syncAllWhenEmpty = false;
                     }
                     syncOpts.drainBackgroundTextureUpgrades = allowDeferredUmaTex;
@@ -2566,25 +2876,8 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 pc_compat::SubmissionTimings subTimings{};
                 pc_compat::SubmissionTimings* const subTimingsPtr =
                     phaseProfileEnabled ? &subTimings : nullptr;
-                // Resolve raw output candidates at submission, not at recording:
-                // each replay needs fresh GPU snapshots and current VA identities.
-                std::shared_ptr<pc_compat::ScarlettTranslatedPageDirectory> slotMemoryOwner;
-                pc_compat::ScarlettTranslatedPageDirectory* slotMemory = nullptr;
-                std::vector<pc_compat::ScarlettTranslatedPageDirectory::RecordingReferences*> slotRecordings;
-                std::unordered_set<uint64_t> rawWritePages;
-                for (auto* list : guardedLists) {
-                    if (FAILED(result)) break;
-                    if (!list->slotMemoryUsedInList || !list->translatedPageDirectory) continue;
-                    auto* dir = list->translatedPageDirectory.get();
-                    if (slotMemory && slotMemory != dir) {
-                        result = E_INVALIDARG;
-                        break;
-                    }
-                    slotMemoryOwner = list->translatedPageDirectory;
-                    slotMemory = dir;
-                    if (list->slotMemoryReferences) slotRecordings.push_back(list->slotMemoryReferences.Get());
-                    rawWritePages.insert(list->slotMemoryRawWritePages.begin(), list->slotMemoryRawWritePages.end());
-                }
+                // slotMemory, slotRecordings, and rawWritePages were collected in
+                // the single-pass prep loop above.
                 pc_compat::ScarlettTranslatedPageDirectory::ArenaReadbackBatch rawArenaReadbacks;
                 size_t rawArenaReadbackCount = 0u;
                 bool batchHasBvhSizeQuery = false;
@@ -2688,20 +2981,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     }
                 }
                 if (SUCCEEDED(result) && !IsDeviceRemovedObserved() && queueDesktopDevice &&
-                    (queueType == D3D12_COMMAND_LIST_TYPE_DIRECT ||
-                     queueType == D3D12_COMMAND_LIST_TYPE_COMPUTE) &&
-                    pc_compat::MappedTextureReadbackHub::HasEnrolledTextures()) {
-                    auto& mappedTexWrites = tlExecScratch.mappedTexWrites;
-                    mappedTexWrites.clear();
-                    for (const auto* list : guardedLists) {
-                        for (ID3D12Resource* tex : list->mappedTexReadbackWrites) {
-                            if (!tex) continue;
-                            if (std::find(mappedTexWrites.begin(), mappedTexWrites.end(), tex) ==
-                                mappedTexWrites.end()) {
-                                mappedTexWrites.push_back(tex);
-                            }
-                        }
-                    }
+                    collectMappedTexWrites) {
                     auto& mappedTexHub = pc_compat::MappedTextureReadbackHub::Instance();
                     if (mappedTexHub.HasPendingWorkForSubmit(
                             queueDesktopDevice, mappedTexWrites, /*includeInitialOrEpochWrites=*/true)) {
@@ -2788,22 +3068,22 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 auto& writebackTimeline = QueueWritebackTimeline::Instance();
                 UINT64 umaSyncTicks = 0ull;
                 const auto syncDeferredUma = [&] {
-                    if (FAILED(result) || !queueDesktopDevice || guardedLists.empty() || IsDeviceRemovedObserved()) return;
+                    if (FAILED(result) || !queueDesktopDevice || submittedLists.empty() || IsDeviceRemovedObserved()) return;
                     std::array<UmaSubmittedListKey, 32u> stackUmaLists{};
                     std::vector<UmaSubmittedListKey> heapUmaLists;
                     std::span<const UmaSubmittedListKey> submittedUmaLists;
-                    if (guardedLists.size() <= stackUmaLists.size()) {
-                        for (size_t li = 0u; li < guardedLists.size(); ++li) {
+                    if (submittedLists.size() <= stackUmaLists.size()) {
+                        for (size_t li = 0u; li < submittedLists.size(); ++li) {
                             stackUmaLists[li] = UmaSubmittedListKey{
-                                guardedLists[li], guardedLists[li]->bindingIdentity,
-                                guardedLists[li]->recordingGeneration};
+                                submittedLists[li], submittedLists[li]->bindingIdentity,
+                                submittedLists[li]->recordingGeneration};
                         }
                         submittedUmaLists = std::span<const UmaSubmittedListKey>(
-                            stackUmaLists.data(), guardedLists.size());
+                            stackUmaLists.data(), submittedLists.size());
                     } else {
                         try {
-                            heapUmaLists.reserve(guardedLists.size());
-                            for (const auto* list : guardedLists) {
+                            heapUmaLists.reserve(submittedLists.size());
+                            for (const auto* list : submittedLists) {
                                 heapUmaLists.push_back(UmaSubmittedListKey{
                                     list, list->bindingIdentity, list->recordingGeneration});
                             }
@@ -2927,10 +3207,34 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                     ? tracker.QueryWriteEpoch(readback.source.Get()) : 0ull);
                             }
                         }
+                        // Capture per-readback live identity (binding token, active backing VA,
+                        // XMem mapping generation, and PFN) at submission time so GPU completion
+                        // verifies target validity before writing back into title RAM (C06).
+                        std::vector<pc_compat::ReadbackPublicationTargetSnapshot> readbackTargetSnapshots;
+                        readbackTargetSnapshots.reserve(readbacksToPublish.size());
+                        for (const auto& rb : readbacksToPublish) {
+                            pc_compat::ReadbackPublicationTargetSnapshot snap{};
+                            if (!rb.rawArenaLease) {
+                                snap.titleBuffer = rb.titleBuffer.Get();
+                                snap.expectedNative = rb.destination.Get();
+                                snap.expectedToken = rb.selectiveRegistrationToken;
+                                snap.expectedTitleBacking = rb.titleBacking;
+                                snap.destinationOffset = rb.destinationOffset;
+                                snap.spanBytes =
+                                    (rb.hostFootprint.Footprint.Height > 1u && rb.titlePitch > 0u)
+                                        ? (static_cast<UINT64>(rb.hostFootprint.Footprint.Height - 1u) *
+                                           static_cast<UINT64>(rb.titlePitch) +
+                                           static_cast<UINT64>(rb.rowBytes))
+                                        : static_cast<UINT64>(rb.rowBytes);
+                                pc_compat::CaptureReadbackPublicationIdentity(snap);
+                            }
+                            readbackTargetSnapshots.push_back(snap);
+                        }
                         std::vector<ScarlettRecordedValueWrite> writes32ToPublish;
                         writes32ToPublish.swap(deferredWrites32);
                         completionOpts.onGpuComplete = pc_compat::CompletionCallback::Create(
                             [readbacks = std::move(readbacksToPublish),
+                             readbackSnapshots = std::move(readbackTargetSnapshots),
                              predicatedCopies,
                              writeEpochs = std::move(arenaWriteEpochs),
                              writes32 = std::move(writes32ToPublish),
@@ -3063,6 +3367,46 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                 const bool useBatchSlabMap = (readbacks.size() >= 2u);
                                 for (size_t i = 0; i < readbacks.size(); ++i) {
                                     const auto& readback = readbacks[i];
+                                    if (!readback.rawArenaLease && i < readbackSnapshots.size()) {
+                                        // C06: Verify generation, binding token, target VA/PFN mapping,
+                                        // OS page protection, and alive proxy state BEFORE writeback so
+                                        // stale hashes or concurrent remaps never overwrite remapped RAM.
+                                        const auto check = pc_compat::ValidateReadbackPublicationTarget(
+                                            readbackSnapshots[i]);
+                                        if (check.roGuardReconciled) {
+                                            BumpWritableCompletionCacheGlobalEpoch();
+                                            GetSubmissionSoundnessCounters().roGuardExternalProtectReconciled.fetch_add(
+                                                1ull, std::memory_order_relaxed);
+                                        }
+                                        if (!check.valid) {
+                                            GetSubmissionSoundnessCounters().readbackStaleDropped.fetch_add(
+                                                1ull, std::memory_order_relaxed);
+                                            sync_diag::Note(
+                                                sync_diag::ReadbackStaleDrop,
+                                                sync_diag::Ptr(readbackSnapshots[i].titleBuffer),
+                                                readbackSnapshots[i].expectedToken,
+                                                check.observedToken,
+                                                readbackSnapshots[i].capturedMappingGen,
+                                                check.observedMappingGen,
+                                                readbackSnapshots[i].capturedPfn,
+                                                check.observedPfn);
+                                            static std::atomic<uint64_t> s_staleRbDropTrace{0ull};
+                                            if (pc_compat::ShouldSampleHotTrace(s_staleRbDropTrace, true)) {
+                                                pc_compat::Trace(
+                                                    "[pc_compat][c06_readback_stale_drop] reason=%s titleBuf=%p "
+                                                    "tok=%llu->%llu mapGen=%llu->%llu pfn=0x%llX->0x%llX",
+                                                    check.rejectReason ? check.rejectReason : "unknown",
+                                                    static_cast<const void*>(readbackSnapshots[i].titleBuffer),
+                                                    static_cast<unsigned long long>(readbackSnapshots[i].expectedToken),
+                                                    static_cast<unsigned long long>(check.observedToken),
+                                                    static_cast<unsigned long long>(readbackSnapshots[i].capturedMappingGen),
+                                                    static_cast<unsigned long long>(check.observedMappingGen),
+                                                    static_cast<unsigned long long>(readbackSnapshots[i].capturedPfn),
+                                                    static_cast<unsigned long long>(check.observedPfn));
+                                            }
+                                            continue;
+                                        }
+                                    }
                                     bool preDrainedWw = false;
                                     if (!readback.rawArenaLease && readback.notifyUmaDirtyOnPublish &&
                                         readback.destination && readback.titleBacking) {
@@ -3189,8 +3533,36 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     result = preExecRemoved;
                 } else if (SUCCEEDED(result)) {
                     const UINT64 cqStart = phaseProfileEnabled ? queryNowTicks() : 0ull;
-                    auto crossQueueGuard = CrossQueueWriteSerializer::Instance().BeginSubmit(
-                        queueDesktopDevice, self, queueType);
+                    const bool trySoloFastPath =
+                        (queueType == D3D12_COMMAND_LIST_TYPE_DIRECT ||
+                         queueType == D3D12_COMMAND_LIST_TYPE_COMPUTE) &&
+                        !slotMemory &&
+                        !accessEnvelope.hasCrossQueueHazard &&
+                        !HasObservedMultiQueueDirectCompute(queueDesktopDevice);
+                    bool usedSoloFastPath = false;
+                    if (trySoloFastPath) {
+                        usedSoloFastPath = TryBeginCrossQueueSoloFastPath(
+                            queueDesktopDevice, self->desktop.Get(), queueType);
+                        if (usedSoloFastPath) {
+                            GetSubmissionSoundnessCounters().crossQueueFastPathSkips.fetch_add(
+                                1ull, std::memory_order_relaxed);
+                        }
+                    }
+                    struct SoloFastPathGuard {
+                        bool active = false;
+                        void Release() noexcept {
+                            if (active) {
+                                EndCrossQueueSoloFastPath();
+                                active = false;
+                            }
+                        }
+                        ~SoloFastPathGuard() noexcept { Release(); }
+                    } soloFastPathGuard{usedSoloFastPath};
+                    CrossQueueWriteSerializer::ScopedSubmit crossQueueGuard{};
+                    if (!usedSoloFastPath) {
+                        crossQueueGuard = CrossQueueWriteSerializer::Instance().BeginSubmit(
+                            queueDesktopDevice, self, queueType);
+                    }
                     if (phaseProfileEnabled) {
                         const UINT64 cqEnd = queryNowTicks();
                         crossQueueWaitTicks = (cqEnd >= cqStart) ? (cqEnd - cqStart) : 0ull;
@@ -3341,36 +3713,9 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         try {
                             auto& objects = tlExecScratch.layoutObjects;
                             auto& layouts = tlExecScratch.physicalLayouts;
-                            const bool trackUses = HasTrackedWritableBufferUses();
-                            for (const auto* list : guardedLists) {
-                                for (const auto& layout : list->recordedJoinedLayouts) {
-                                    if (std::find(layouts.begin(), layouts.end(), layout) == layouts.end()) {
-                                        layouts.push_back(layout);
-                                    }
-                                }
-                                if (list->descriptors) {
-                                    for (const auto& heap : list->boundDescriptorHeaps) {
-                                        if (!heap.directlyIndexed) continue;
-                                        const DirectDescriptorHeapBinding binding{list->descriptors.get(), heap.native};
-                                        auto& heaps = tlExecScratch.directHeaps;
-                                        if (std::find(heaps.begin(), heaps.end(), binding) == heaps.end()) {
-                                            heaps.push_back(binding);
-                                        }
-                                    }
-                                }
-                                if (!trackUses) continue;
-                                if (list->recordingOwner) {
-                                    for (const auto& object : list->segmentObjects) objects.push_back(object.Get());
-                                    list->computeRecording.AppendSubmissionObjects(objects);
-                                }
-                                if (list->dynamicTableLeasesGeneration == list->recordingGeneration) {
-                                    for (const auto& table : list->dynamicTableLeases) {
-                                        if (table) table->AppendRetainedResources(objects);
-                                    }
-                                }
-                            }
-                            // These include the actual UMA prologue destinations
-                            // selected during preparation, not every pending upload.
+                            // Per-list recordedJoinedLayouts, directHeaps, and lease-retained
+                            // layoutObjects were already collected in the single-pass prep loop.
+                            // Append the actual UMA prologue destinations selected above.
                             AppendWritableBufferBackingLayouts(keepAlive, layouts);
                             AppendWritableBufferBackingLayouts(objects, layouts);
                         } catch (const std::bad_alloc&) {
@@ -3385,14 +3730,32 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     admission.extraWritableBufferUses = tlExecScratch.layoutObjects;
                     admission.writableBufferOwnership = tlExecScratch.writableBufferOwnership;
                     if (predicatedCopies) admission.writableBufferPredicates = *predicatedCopies;
+                    struct ScopedSuppressAlwaysOnObserver {
+                        bool prev = false;
+                        ScopedSuppressAlwaysOnObserver() noexcept
+                            : prev(g_suppressSubmissionAlwaysOnObserver)
+                        {
+                            g_suppressSubmissionAlwaysOnObserver = true;
+                        }
+                        ~ScopedSuppressAlwaysOnObserver() noexcept
+                        {
+                            g_suppressSubmissionAlwaysOnObserver = prev;
+                        }
+                    } suppressObserver;
                     if (SUCCEEDED(result) && !anyTimestamps) {
                         result = self->submission.ExecuteWithCompletion(
                             static_cast<UINT>(native.size()), native.data(), std::move(completionOpts),
                             completionFenceOut, keepAlive, allListDevicesValidated,
                             /*keepAliveAlreadyDeduplicated=*/true, subTimingsPtr,
-                            &readbackOrder.nativeExecuted, prologueCount, decayAfter, layouts, admission);
+                            &readbackOrder.nativeExecuted, prologueCount, decayAfter, layouts, admission,
+                            tlExecScratch.transientLeases);
                         completionAttached = hasAsyncCompletionWork && SUCCEEDED(result) && completionFence != 0ull;
                     } else if (SUCCEEDED(result)) {
+                        // Timestamp submissions route through ScarlettTimestampReadback::SubmitAndPublish;
+                        // merge transient leases into keepAlive so they remain alive for GPU execution.
+                        for (IUnknown* lease : tlExecScratch.transientLeases) {
+                            tlExecScratch.PushUniqueKeepAlive(lease);
+                        }
                         result = pc_compat::ScarlettTimestampReadback::SubmitAndPublish(
                             self->submission, native, timestamps, keepAlive, true, allListDevicesValidated,
                             /*keepAliveAlreadyDeduplicated=*/true, subTimingsPtr,
@@ -3415,7 +3778,30 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     if (readbackOrder.nativeExecuted && completionFence != 0ull) {
                         ensureCurrentQueueFence();
                     }
+                    if (readbackOrder.nativeExecuted) {
+                        const UINT64 reportedFence =
+                            completionFence != 0ull ? completionFence : self->submission.LastSignaledValueSnapshot();
+                        const UINT64 observedCompleted =
+                            currentQueueFence ? currentQueueFence->GetCompletedValue() : 0ull;
+                        ID3D12CommandList* const* titleNativePtrs =
+                            (native.size() >= static_cast<size_t>(prologueCount) + submittedLists.size() &&
+                             !submittedLists.empty())
+                                ? (native.data() + prologueCount)
+                                : nullptr;
+                        RecordAlwaysOnQueueSubmit(
+                            self,
+                            self->desktop.Get(),
+                            queueType,
+                            reportedFence,
+                            observedCompleted,
+                            static_cast<UINT>(submittedLists.size()),
+                            titleNativePtrs,
+                            submittedRecGens.empty() ? nullptr : submittedRecGens.data(),
+                            frameToken,
+                            flags);
+                    }
                     finishUmaHandoff(completionFence);
+                    soloFastPathGuard.Release();
                     if (readbackOrder.nativeExecuted) {
                         HeldQueueHub::Instance().NoteProgress();
                         const uint64_t keepAwakeFrame = self->activePassShared
@@ -3531,9 +3917,11 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 }
                 const UINT64 submitEnd = phaseProfileEnabled ? queryNowTicks() : 0ull;
 
+                ID3D12Fence* fallbackCbvFence = nullptr;
+                UINT64 fallbackCbvValue = 0ull;
                 if (submitted) {
                     ensureCurrentQueueFence();
-                    for (auto* list : guardedLists) {
+                    for (auto* list : submittedLists) {
                         // Map only after the native retirement fence and leave title publication alone.
                         if (list->indirectClampScratch &&
                             list->submittedRecordingGeneration != list->recordingGeneration) {
@@ -3600,6 +3988,10 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                             // marker still protects this list and its allocator.
                             list->translatedSubmitFence = self->submission.ReferencePendingListRetirement(
                                 list->desktop.Get(), retirementValue);
+                            if (list->translatedSubmitFence && retirementValue > fallbackCbvValue) {
+                                fallbackCbvFence = list->translatedSubmitFence.Get();
+                                fallbackCbvValue = retirementValue;
+                            }
                         }
                         list->translatedSubmitValue = retirementValue;
                         list->submittedRecordingGeneration = list->recordingGeneration;
@@ -3638,11 +4030,18 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     }
                 }
                 const UINT64 valueEnd = phaseProfileEnabled ? queryNowTicks() : 0ull;
-                if (submitted && execDescriptors && completionFence > 0ull) {
-                    if (ensureCurrentQueueFence()) {
-                        execDescriptors->TrackDirectCbvSubmittedFence(currentQueueFence, completionFence);
+                if (submitted && execDescriptors) {
+                    const UINT64 cbvFenceValue = completionFence > 0ull ? completionFence : fallbackCbvValue;
+                    ID3D12Fence* const cbvFence =
+                        completionFence > 0ull ? ensureCurrentQueueFence() : fallbackCbvFence;
+                    if (cbvFence && cbvFenceValue > 0ull) {
+                        if (completionFence == 0ull) {
+                            GetSubmissionSoundnessCounters().directCbvFallbackFenceTracked.fetch_add(
+                                1ull, std::memory_order_relaxed);
+                        }
+                        execDescriptors->TrackDirectCbvSubmittedFence(cbvFence, cbvFenceValue);
+                        execDescriptors->RetireCompletedDirectCbvBounds(/*allowFlip=*/false);
                     }
-                    execDescriptors->RetireCompletedDirectCbvBounds(/*allowFlip=*/false);
                 }
                 const UINT64 descriptorEnd = phaseProfileEnabled ? queryNowTicks() : 0ull;
                 static std::atomic<uint64_t> s_execRemovedCheckSeq{0ull};
@@ -3746,6 +4145,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         subTimings.deferredCompletionTicks, std::memory_order_relaxed);
                     subphasesAccounted = true;
                 }
+            }
             }
         } catch (const std::bad_alloc&) {
             result = E_OUTOFMEMORY;
@@ -4265,14 +4665,81 @@ void AppendExecSubphaseAndVramTelemetryLines(std::string& out, double msPerTick)
         const auto& retire = pc_compat::GetScarlettSubmissionWaitProfile();
         appendFmt(std::snprintf(line, sizeof(line),
             "[pc_compat][phase_profile_retire] workerBatches=%llu workerObjects=%llu peakChunks=%llu "
-            "inlineBatches=%llu completion=%.2fms comRelease=%.2fms recycle=%.2fms\n",
+            "inlineBatches=%llu transientLeasesImmediate=%llu completion=%.2fms comRelease=%.2fms recycle=%.2fms\n",
             static_cast<unsigned long long>(retire.workerRetiredBatches.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(retire.workerRetiredObjects.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(retire.workerRetirePeakChunks.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(retire.inlineRetiredBatches.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(retire.transientLeasesRetiredImmediate.load(std::memory_order_relaxed)),
             static_cast<double>(retire.workerCompletionTicks.load(std::memory_order_relaxed)) * msPerTick,
             static_cast<double>(retire.workerReleaseTicks.load(std::memory_order_relaxed)) * msPerTick,
             static_cast<double>(retire.workerRecycleTicks.load(std::memory_order_relaxed)) * msPerTick));
+
+        {
+            const TdrRegistrySnapshot tdr = QueryTdrRegistrySettings();
+            const AlwaysOnSubmitQueueTotals aoTotals = SnapshotAlwaysOnSubmitTotals();
+            std::vector<pc_compat::ActiveQueueFenceSnapshot> qSnaps;
+            pc_compat::ScarlettCommandSubmission::SnapshotActiveQueueFences(nullptr, qSnaps);
+            UINT64 maxLag = 0ull;
+            UINT64 directSubmitted = 0ull, directCompleted = 0ull;
+            UINT64 computeSubmitted = 0ull, computeCompleted = 0ull;
+            UINT64 copySubmitted = 0ull, copyCompleted = 0ull;
+            for (const auto& qs : qSnaps) {
+                if (!qs.isDeviceRemoved && qs.lastSubmittedFence > qs.completedFence) {
+                    maxLag = (std::max)(maxLag, qs.lastSubmittedFence - qs.completedFence);
+                }
+                if (qs.queueType == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+                    directSubmitted = (std::max)(directSubmitted, qs.lastSubmittedFence);
+                    directCompleted = (std::max)(directCompleted, qs.completedFence);
+                } else if (qs.queueType == D3D12_COMMAND_LIST_TYPE_COMPUTE) {
+                    computeSubmitted = (std::max)(computeSubmitted, qs.lastSubmittedFence);
+                    computeCompleted = (std::max)(computeCompleted, qs.completedFence);
+                } else if (qs.queueType == D3D12_COMMAND_LIST_TYPE_COPY) {
+                    copySubmitted = (std::max)(copySubmitted, qs.lastSubmittedFence);
+                    copyCompleted = (std::max)(copyCompleted, qs.completedFence);
+                }
+            }
+            appendFmt(std::snprintf(
+                line, sizeof(line),
+                "[pc_compat][c01_diag_meta] dred_env=%u dred_settings_active=%u dred_enabled=%u "
+                "sync_diag_enabled=%u tdr(q=%u TdrLevel=%s:%lu TdrDelay=%s:%lu TdrDdiDelay=%s:%lu) "
+                "alwaysOnSubmits(direct=%llu compute=%llu copy=%llu) liveQueues=%zu "
+                "fences(direct=%llu/%llu compute=%llu/%llu copy=%llu/%llu maxLag=%llu)\n",
+                DredDiagnosticsEnabled() ? 1u : 0u,
+                IsDredSettingsActive() ? 1u : 0u,
+                IsEffectiveDredEnabled() ? 1u : 0u,
+                IsEffectiveSyncDiagEnabled() ? 1u : 0u,
+                tdr.queried ? 1u : 0u,
+                tdr.hasTdrLevel ? "reg" : "default", static_cast<unsigned long>(tdr.tdrLevel),
+                tdr.hasTdrDelay ? "reg" : "default", static_cast<unsigned long>(tdr.tdrDelay),
+                tdr.hasTdrDdiDelay ? "reg" : "default", static_cast<unsigned long>(tdr.tdrDdiDelay),
+                static_cast<unsigned long long>(aoTotals.directSubmits),
+                static_cast<unsigned long long>(aoTotals.computeSubmits),
+                static_cast<unsigned long long>(aoTotals.copySubmits),
+                qSnaps.size(),
+                static_cast<unsigned long long>(directSubmitted),
+                static_cast<unsigned long long>(directCompleted),
+                static_cast<unsigned long long>(computeSubmitted),
+                static_cast<unsigned long long>(computeCompleted),
+                static_cast<unsigned long long>(copySubmitted),
+                static_cast<unsigned long long>(copyCompleted),
+                static_cast<unsigned long long>(maxLag)));
+
+            const auto& c06 = GetSubmissionSoundnessCounters();
+            appendFmt(std::snprintf(
+                line, sizeof(line),
+                "[pc_compat][c06_p03_queue_stats] staleRbDrop=%llu remapCancelW64=%llu "
+                "roGuardReconcile=%llu unscannedUavWriters=%llu emptyListsSkipped=%llu "
+                "transientLeasesImmediate=%llu crossQueueFastPath=%llu directCbvFallbackFence=%llu\n",
+                static_cast<unsigned long long>(c06.readbackStaleDropped.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(c06.deferredWriteCancelledOnRemap.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(c06.roGuardExternalProtectReconciled.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(c06.unscannedUavWritersObserved.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(c06.emptyListsSkipped.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(retire.transientLeasesRetiredImmediate.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(c06.crossQueueFastPathSkips.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(c06.directCbvFallbackFenceTracked.load(std::memory_order_relaxed))));
+        }
 
         const auto asyncTel = SnapshotOrderedAsyncSubmitTelemetry();
         if (OrderedAsyncSubmitEnabled() ||
@@ -4544,6 +5011,7 @@ void ActivePassSharedState::InvalidateUmaTextureRange(UINT64 startVa, UINT64 end
     }
     const bool isFullFallback =
         (startVa == 0ull && endVa == (std::numeric_limits<UINT64>::max)());
+    BumpWritableCompletionCacheGlobalEpoch();
     const UmaTextureRange titleRange{startVa, endVa};
     const auto cpuRange = TranslateUmaTextureRange(titleRange);
     if (!isFullFallback) {
@@ -4555,11 +5023,15 @@ void ActivePassSharedState::InvalidateUmaTextureRange(UINT64 startVa, UINT64 end
         pc_compat::hwrt::NotifyHwRtRangeUnmapped(0ull, (std::numeric_limits<UINT64>::max)());
     }
     InvalidateRecordedValueProducers(startVa, endVa);
-    static_cast<void>(pc_compat::ScarlettCommandSubmission::CancelAllDeferredWritesInRange(startVa, endVa));
+    uint64_t cancelled = pc_compat::ScarlettCommandSubmission::CancelAllDeferredWritesInRange(startVa, endVa);
     if (cpuRange.first < cpuRange.second && (cpuRange.first != startVa || cpuRange.second != endVa)) {
         InvalidateRecordedValueProducers(cpuRange.first, cpuRange.second);
-        static_cast<void>(pc_compat::ScarlettCommandSubmission::CancelAllDeferredWritesInRange(
-            cpuRange.first, cpuRange.second));
+        cancelled += pc_compat::ScarlettCommandSubmission::CancelAllDeferredWritesInRange(
+            cpuRange.first, cpuRange.second);
+    }
+    if (cancelled != 0ull) {
+        GetSubmissionSoundnessCounters().deferredWriteCancelledOnRemap.fetch_add(
+            cancelled, std::memory_order_relaxed);
     }
 }
 

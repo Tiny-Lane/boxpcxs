@@ -54,4 +54,35 @@ bool HasJoinedWritableBufferLayouts() noexcept;
 void AppendWritableBufferBackingLayouts(std::span<IUnknown* const> retainedObjects,
     std::vector<mapped_identity::PhysicalLayoutLease>& layouts, bool joinedOnly = false);
 
+struct ReadbackPublicationTargetSnapshot {
+    ID3D12Resource* titleBuffer = nullptr;
+    ID3D12Resource* expectedNative = nullptr;
+    UINT64 expectedToken = 0ull;
+    const void* expectedTitleBacking = nullptr;
+    UINT64 capturedMappingGen = 0ull;
+    UINT64 capturedPfn = 0ull;
+    UINT64 destinationOffset = 0ull;
+    UINT64 spanBytes = 0ull;
+    bool hasCapturedPfn = false;
+};
+
+struct ReadbackPublicationValidationResult {
+    bool valid = false;
+    const char* rejectReason = nullptr;
+    UINT64 observedToken = 0ull;
+    UINT64 observedCpuVa = 0ull;
+    UINT64 observedMappingGen = 0ull;
+    UINT64 observedPfn = 0ull;
+    bool roGuardReconciled = false;
+};
+
+// Captures live proxy token, XMem mapping generation, and target VA/PFN
+// identity at submission time so GPU completion can validate before writeback.
+void CaptureReadbackPublicationIdentity(ReadbackPublicationTargetSnapshot& snapshot) noexcept;
+
+// Verifies alive proxy state, binding token, target VA/PFN mapping, generation,
+// and CPU protection immediately before writing GPU readback bytes into title RAM.
+ReadbackPublicationValidationResult ValidateReadbackPublicationTarget(
+    const ReadbackPublicationTargetSnapshot& snapshot) noexcept;
+
 } // namespace pc_compat

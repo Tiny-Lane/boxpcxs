@@ -38,7 +38,8 @@ enum Kind : UINT32 {
     RecordValue64 = 73, CommandListFailure = 74, CaptureCullWriteScope = 75,
     IndirectMeshStatistics = 76, IndirectMeshRasterStatistics = 77,
     IndirectMeshUserData = 78, IndirectMeshTitleDescriptor = 79,
-    CaptureTitleScissorSet = 80
+    CaptureTitleScissorSet = 80,
+    ReadbackStaleDrop = 81, UnscannedUavWriter = 82
 };
 
 // Native submission history must retain the producer of a stalled marker
@@ -109,6 +110,7 @@ inline Ring* Open() noexcept
 
 inline UINT64 Ptr(const void* p) noexcept { return reinterpret_cast<UINT64>(p); }
 inline Ring* ActiveRing() noexcept { static Ring* const ring = Open(); return ring; }
+inline bool IsActive() noexcept { return ActiveRing() != nullptr; }
 
 inline bool WriteEntry(Entry& row, LONG64 seq, UINT64 tick, UINT32 tid, UINT32 kind,
                        const UINT64 (&args)[7]) noexcept

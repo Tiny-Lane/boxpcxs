@@ -20,6 +20,7 @@
 #include "../scarlett_srv_backing.h"
 #include "../scarlett_sync_diagnostics.h"
 #include "../scarlett_timestamp_readback.h"
+#include "../memory/scarlett_mapped_identity.h"
 #include "../memory/scarlett_translated_page_directory.h"
 #include "../memory/scarlett_writable_buffer_use.h"
 #include "../memory/scarlett_write_watch_journal.h"
@@ -212,6 +213,94 @@ inline bool RecentOpTraceEnabled() noexcept
     static const bool enabled = DredDiagnosticsEnabled() || sync_diag::ActiveRing() != nullptr;
     return enabled;
 }
+
+// Effective runtime diagnostic state (actual enabled capabilities, not just env intent).
+void SetDredSettingsActive(bool active) noexcept;
+bool IsDredSettingsActive() noexcept;
+bool IsEffectiveDredEnabled() noexcept;
+bool IsEffectiveSyncDiagEnabled() noexcept;
+
+struct TdrRegistrySnapshot {
+    bool queried = false;
+    bool hasTdrLevel = false;
+    DWORD tdrLevel = 0u;
+    bool hasTdrDelay = false;
+    DWORD tdrDelay = 0u;
+    bool hasTdrDdiDelay = false;
+    DWORD tdrDdiDelay = 0u;
+};
+
+TdrRegistrySnapshot QueryTdrRegistrySettings() noexcept;
+
+// Always-on lightweight submit + fence metadata ring (independent of PC_COMPAT_D3D12_DRED).
+struct AlwaysOnSubmitEntry {
+    static constexpr size_t kMaxCapturedLists = 8u;
+    uint64_t submitSeq = 0ull;
+    DWORD tid = 0u;
+    UINT64 tickMs = 0ull;
+    const void* queueWrapperPtr = nullptr;
+    const void* queueNativePtr = nullptr;
+    UINT queueType = 99u;
+    UINT64 lastSubmittedFence = 0ull;
+    UINT64 completedFenceAtSubmit = 0ull;
+    UINT64 frameToken = 0ull;
+    UINT flags = 0u;
+    UINT totalLists = 0u;
+    UINT capturedLists = 0u;
+    std::array<const void*, kMaxCapturedLists> nativeListPtrs{};
+    std::array<UINT64, kMaxCapturedLists> recordingGenerations{};
+};
+
+struct AlwaysOnSubmitQueueTotals {
+    uint64_t directSubmits = 0ull;
+    uint64_t computeSubmits = 0ull;
+    uint64_t copySubmits = 0ull;
+    uint64_t otherSubmits = 0ull;
+};
+
+void RecordAlwaysOnQueueSubmit(
+    const void* queueWrapperPtr,
+    const void* queueNativePtr,
+    D3D12_COMMAND_LIST_TYPE queueType,
+    UINT64 lastSubmittedFence,
+    UINT64 completedFenceAtSubmit,
+    UINT count,
+    ID3D12CommandList* const* nativeLists,
+    const UINT64* recordingGenerations,
+    UINT64 frameToken,
+    UINT flags) noexcept;
+AlwaysOnSubmitQueueTotals SnapshotAlwaysOnSubmitTotals() noexcept;
+size_t CopyRecentAlwaysOnSubmits(
+    D3D12_COMMAND_LIST_TYPE queueType,
+    AlwaysOnSubmitEntry* outEntries,
+    size_t maxEntries,
+    uint64_t* outTotalForType = nullptr) noexcept;
+void FormatAlwaysOnSubmitAndFenceForensics(ID3D12Device* filterDevice, std::string& out) noexcept;
+
+struct SubmissionSoundnessCounters {
+    std::atomic<uint64_t> readbackStaleDropped{0ull};
+    std::atomic<uint64_t> deferredWriteCancelledOnRemap{0ull};
+    std::atomic<uint64_t> roGuardExternalProtectReconciled{0ull};
+    std::atomic<uint64_t> unscannedUavWritersObserved{0ull};
+    std::atomic<uint64_t> emptyListsSkipped{0ull};
+    std::atomic<uint64_t> crossQueueFastPathSkips{0ull};
+    std::atomic<uint64_t> directCbvFallbackFenceTracked{0ull};
+};
+
+inline SubmissionSoundnessCounters& GetSubmissionSoundnessCounters() noexcept
+{
+    static SubmissionSoundnessCounters s_counters{};
+    return s_counters;
+}
+
+// Lazy cross-queue hazard detection and lock-free solo-queue fast path for
+// Direct/Compute serialization (implemented in queue_async_sync.cpp).
+bool HasObservedMultiQueueDirectCompute(ID3D12Device* device) noexcept;
+bool TryBeginCrossQueueSoloFastPath(
+    ID3D12Device* device,
+    ID3D12CommandQueue* nativeQueue,
+    D3D12_COMMAND_LIST_TYPE queueType) noexcept;
+void EndCrossQueueSoloFastPath() noexcept;
 
 void RegisterTelemetryDescriptorBridge(const std::shared_ptr<pc_compat::ScarlettDescriptorBridge>& bridge) noexcept;
 void FormatTranslatedRtvMismatchSummary(char* outBuf, size_t outBufSize) noexcept;
@@ -532,10 +621,24 @@ struct WritableCompletionRegionCacheEntry {
     UINT64 regionEnd = 0ull;
     SIZE_T regionSize = 0u;
     uint32_t hitsRemaining = 0u;
+    uint64_t cacheEpoch = 0ull;
+    uint64_t mappingGen = 0ull;
+    uint64_t roFaultSeq = 0ull;
 };
 
 inline constexpr size_t kWritableCompletionCacheSize = 256u;
 inline constexpr uint32_t kWritableCompletionCacheMaxHits = 4096u;
+
+inline std::atomic<uint64_t>& WritableCompletionCacheGlobalEpoch() noexcept
+{
+    static std::atomic<uint64_t> s_epoch{1ull};
+    return s_epoch;
+}
+
+inline void BumpWritableCompletionCacheGlobalEpoch() noexcept
+{
+    WritableCompletionCacheGlobalEpoch().fetch_add(1ull, std::memory_order_acq_rel);
+}
 
 inline WritableCompletionRegionCacheEntry* ThreadWritableCompletionCache(
     bool createIfMissing = true) noexcept
@@ -563,12 +666,85 @@ inline void InvalidateWritableCompletionCache(UINT64 resolvedAddress) noexcept
     entry.regionEnd = 0ull;
     entry.regionSize = 0u;
     entry.hitsRemaining = 0u;
+    entry.cacheEpoch = 0ull;
+    entry.mappingGen = 0ull;
+    entry.roFaultSeq = 0ull;
+}
+
+// Re-verifies OS virtual memory protection and reconciles ScarlettReadOnlyPageGuard
+// when an external VirtualProtect or remap altered protection without going through VEH.
+inline bool VerifyAndReconcileCpuPageProtection(
+    UINT64 resolvedAddress,
+    SIZE_T bytes,
+    bool requireWritable) noexcept
+{
+    if (resolvedAddress == 0ull || bytes == 0u) {
+        return false;
+    }
+    const UINT64 maxAddr = static_cast<UINT64>((std::numeric_limits<UINT_PTR>::max)());
+    if (resolvedAddress > maxAddr || bytes > (maxAddr - resolvedAddress) + 1ull) {
+        return false;
+    }
+    UINT64 cursor = resolvedAddress;
+    SIZE_T remaining = bytes;
+    auto& roGuard = pc_compat::ScarlettReadOnlyPageGuard::SharedInstance();
+    while (remaining > 0u) {
+        MEMORY_BASIC_INFORMATION region{};
+        if (!VirtualQuery(reinterpret_cast<const void*>(static_cast<UINT_PTR>(cursor)),
+                          &region, sizeof(region))) {
+            return false;
+        }
+        if (region.State != MEM_COMMIT || (region.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u) {
+            roGuard.DisarmRange(cursor & ~65535ull, 65536ull);
+            return false;
+        }
+        const DWORD baseProtect = region.Protect & 0xFFu;
+        const bool isWritableNow =
+            (baseProtect == PAGE_READWRITE || baseProtect == PAGE_EXECUTE_READWRITE);
+        const bool isReadableNow =
+            isWritableNow || (baseProtect == PAGE_READONLY || baseProtect == PAGE_EXECUTE_READ);
+        const UINT64 segBase = static_cast<UINT64>(reinterpret_cast<UINT_PTR>(region.BaseAddress));
+        const UINT64 segEnd = segBase + region.RegionSize;
+        const UINT64 page64k = cursor & ~65535ull;
+        const UINT64 granuleEnd = (page64k <= ((std::numeric_limits<UINT64>::max)() - 65536ull))
+            ? (page64k + 65536ull) : (std::numeric_limits<UINT64>::max)();
+        const UINT64 boundEnd = (std::min)(segEnd, granuleEnd);
+        if (boundEnd <= cursor) {
+            return false;
+        }
+        const SIZE_T step = static_cast<SIZE_T>((std::min<UINT64>)(remaining, boundEnd - cursor));
+        const auto roState = roGuard.QueryPageState(page64k);
+        if (roState.armed && isWritableNow) {
+            // External VirtualProtect restored write access without triggering VEH;
+            // disarm the stale RO-guard entry and invalidate cached writable regions.
+            roGuard.DisarmRange(cursor, step);
+            BumpWritableCompletionCacheGlobalEpoch();
+            GetSubmissionSoundnessCounters().roGuardExternalProtectReconciled.fetch_add(
+                1ull, std::memory_order_relaxed);
+        }
+        if (requireWritable) {
+            if (!isWritableNow) {
+                const DWORD allocProtect = region.AllocationProtect & 0xFFu;
+                const bool writableAlloc =
+                    (allocProtect == PAGE_READWRITE || allocProtect == PAGE_EXECUTE_READWRITE);
+                if (!(isReadableNow && writableAlloc && roState.armed)) {
+                    return false;
+                }
+            }
+        } else if (!isReadableNow) {
+            return false;
+        }
+        cursor += step;
+        remaining -= step;
+    }
+    return true;
 }
 
 // Lock-free fast-path validator for completion QWORD writes:
 //   Tier 1: xmem.dll O(1) placeholder pool bitmap via XMemCompatQueryUmaRange (zero VirtualQuery).
-//   Tier 2: Thread-local 256-slot direct-mapped writable-region cache for non-placeholder pages.
-//   Tier 3: VirtualQuery slow-path only on first-seen/evicted non-placeholder pages.
+//   Tier 2: Thread-local 256-slot direct-mapped writable-region cache invalidated by global
+//           remap/VirtualProtect epoch, XMem mapping generation, and RO-guard fault sequence.
+//   Tier 3: VirtualQuery slow-path only on first-seen/evicted/invalidated non-placeholder pages.
 inline bool FastQueryWritableCompletionQword(
     UINT64 resolvedAddress,
     SIZE_T* outRegionSize = nullptr,
@@ -609,11 +785,21 @@ inline bool FastQueryWritableCompletionQword(
         }
     }
 
+    const uint64_t curEpoch = WritableCompletionCacheGlobalEpoch().load(std::memory_order_acquire);
+    const uint64_t curMapGen = pc_compat::mapped_identity::MappingGeneration();
+    auto& roGuard = pc_compat::ScarlettReadOnlyPageGuard::SharedInstance();
+    const uint64_t curRoSeq = roGuard.CurrentFaultLogSeq();
+    const bool pageRoArmed = roGuard.QueryPageState(resolvedAddress & ~65535ull).armed;
+
     auto* cache = ThreadWritableCompletionCache();
     WritableCompletionRegionCacheEntry* const entry =
         cache ? &cache[WritableCompletionCacheIndex(resolvedAddress)] : nullptr;
     if (entry &&
+        !pageRoArmed &&
         entry->hitsRemaining > 0u &&
+        entry->cacheEpoch == curEpoch &&
+        entry->mappingGen == curMapGen &&
+        entry->roFaultSeq == curRoSeq &&
         resolvedAddress >= entry->regionBase &&
         entry->regionEnd >= entry->regionBase &&
         (entry->regionEnd - resolvedAddress) >= sizeof(UINT64)) {
@@ -633,6 +819,9 @@ inline bool FastQueryWritableCompletionQword(
         return false;
     }
     if (region.State != MEM_COMMIT || (region.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u) {
+        if (pageRoArmed) {
+            roGuard.DisarmRange(resolvedAddress & ~65535ull, 65536ull);
+        }
         if (entry && resolvedAddress >= entry->regionBase && resolvedAddress < entry->regionEnd) {
             InvalidateWritableCompletionCache(resolvedAddress);
         }
@@ -646,9 +835,7 @@ inline bool FastQueryWritableCompletionQword(
             (baseProtect == PAGE_READONLY || baseProtect == PAGE_EXECUTE_READ);
         const bool writableAlloc =
             (allocProtect == PAGE_READWRITE || allocProtect == PAGE_EXECUTE_READWRITE);
-        if (readableNow && writableAlloc &&
-            pc_compat::ScarlettReadOnlyPageGuard::SharedInstance().QueryPageState(
-                resolvedAddress & ~65535ull).armed) {
+        if (readableNow && writableAlloc && pageRoArmed) {
             roGuarded = true;
         } else {
             if (entry && resolvedAddress >= entry->regionBase && resolvedAddress < entry->regionEnd) {
@@ -656,6 +843,13 @@ inline bool FastQueryWritableCompletionQword(
             }
             return false;
         }
+    } else if (pageRoArmed) {
+        // External VirtualProtect flipped an armed RO-guard page back to writable;
+        // disarm the stale guard state so readback/write-watch coherency stays sound.
+        roGuard.DisarmRange(resolvedAddress & ~65535ull, 65536ull);
+        BumpWritableCompletionCacheGlobalEpoch();
+        GetSubmissionSoundnessCounters().roGuardExternalProtectReconciled.fetch_add(
+            1ull, std::memory_order_relaxed);
     }
     const UINT64 segBase = static_cast<UINT64>(reinterpret_cast<UINT_PTR>(region.BaseAddress));
     const UINT64 segEnd = segBase + region.RegionSize;
@@ -669,6 +863,9 @@ inline bool FastQueryWritableCompletionQword(
         entry->regionEnd = segEnd;
         entry->regionSize = region.RegionSize;
         entry->hitsRemaining = kWritableCompletionCacheMaxHits;
+        entry->cacheEpoch = WritableCompletionCacheGlobalEpoch().load(std::memory_order_acquire);
+        entry->mappingGen = curMapGen;
+        entry->roFaultSeq = roGuard.CurrentFaultLogSeq();
     }
     if (outRegionSize) {
         *outRegionSize = region.RegionSize;

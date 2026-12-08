@@ -1,6 +1,7 @@
 #include "scarlett_writable_buffer_publication.h"
 #include "scarlett_writable_buffer_initialization.h"
 #include "scarlett_writable_buffer_use.h"
+#include "scarlett_write_watch_journal.h"
 #include "../scarlett_command_submission.h"
 #include "../scarlett_resource_proxy.h"
 #include "../../common/srw_lock.h"
@@ -43,6 +44,7 @@ public:
         // Standalone title registrations retain their original allocation
         // extent. A joined projection trims that extent to logicalBytes.
         UINT64 standaloneBackingBytes = 0ull;
+        UINT64 mappingGeneration = 0ull;
     };
     struct JoinedProjection {
         Projection projection;
@@ -128,7 +130,8 @@ public:
     {
         const auto* proxy = ScarlettResource::TryFromResource(binding.proxy.Get());
         if (!proxy || proxy->TitleRegistrationRegistryId() != registryId_ ||
-            proxy->TitleRegistrationToken() != binding.token) return {};
+            proxy->TitleRegistrationToken() != binding.token ||
+            proxy->ActiveCpuAddress() == nullptr) return {};
         const auto matches = [&](const Projection& member) noexcept {
             const bool standalone = member.standaloneBackingBytes != 0ull;
             const UINT64 backingBytes = standalone ? member.standaloneBackingBytes : member.logicalBytes;
@@ -306,7 +309,8 @@ try
             !proxy.lazySpec_.fn || proxy.ownedBacking_.load(std::memory_order_relaxed) ||
             proxy.ownedRegistration_.Valid()) return HRESULT_FROM_WIN32(ERROR_RETRY);
         attachments.push_back({&proxy.registration_, member.nativeOrigin});
-        projections.push_back({member.token, proxy.TitleAddress(), proxy.ScarlettDesc().Width, member.nativeOrigin});
+        projections.push_back({member.token, proxy.TitleAddress(), proxy.ScarlettDesc().Width,
+            member.nativeOrigin, 0ull, plan.mappingGeneration});
     }
 
     Microsoft::WRL::ComPtr<WritableBufferLayoutTag> tag;
@@ -432,7 +436,8 @@ try
 
     const XMemCompatPhysicalAliasQuery window{TitleAddress(), logicalBytes};
     auto joined = std::make_unique<WritableBufferLayoutTag::JoinedProjection>();
-    joined->projection = {registration_.Token(), window.startTitleVa, logicalBytes, nativeOrigin};
+    joined->projection = {registration_.Token(), window.startTitleVa, logicalBytes, nativeOrigin,
+        0ull, plan.mappingGeneration};
     const HRESULT capture = mapped_identity::AcquireDirectPhysicalLayoutLease({&window, 1u},
         plan.mappingGeneration, joined->lease);
     if (FAILED(capture)) return capture;
@@ -568,6 +573,166 @@ try
     return E_OUTOFMEMORY;
 } catch (const std::length_error&) {
     return E_OUTOFMEMORY;
+}
+
+void CaptureReadbackPublicationIdentity(ReadbackPublicationTargetSnapshot& snapshot) noexcept
+{
+    snapshot.capturedMappingGen = mapped_identity::MappingGeneration();
+    snapshot.capturedPfn = 0ull;
+    snapshot.hasCapturedPfn = false;
+    if (snapshot.titleBuffer && snapshot.expectedToken == 0ull) {
+        if (const auto* proxy = ScarlettResource::TryFromResource(snapshot.titleBuffer)) {
+            snapshot.expectedToken = proxy->TitleRegistrationToken();
+        }
+    }
+    if (!snapshot.expectedTitleBacking || snapshot.spanBytes == 0ull) {
+        return;
+    }
+    const UINT64 baseVa = static_cast<UINT64>(reinterpret_cast<uintptr_t>(snapshot.expectedTitleBacking));
+    const UINT64 maxVa = static_cast<UINT64>((std::numeric_limits<UINT_PTR>::max)());
+    if (snapshot.destinationOffset > maxVa - baseVa) {
+        return;
+    }
+    const UINT64 rawStart = baseVa + snapshot.destinationOffset;
+    const auto api = mapped_identity::Resolve();
+    if (api.query) {
+        const SIZE_T probeBytes = static_cast<SIZE_T>((std::min<UINT64>)(snapshot.spanBytes, 4096ull));
+        UINT64 pfn = 0ull;
+        if (api.query(rawStart, rawStart, probeBytes, &pfn) == 1 && pfn != 0ull) {
+            snapshot.capturedPfn = pfn;
+            snapshot.hasCapturedPfn = true;
+        }
+    }
+}
+
+ReadbackPublicationValidationResult ValidateReadbackPublicationTarget(
+    const ReadbackPublicationTargetSnapshot& snapshot) noexcept
+{
+    ReadbackPublicationValidationResult res{};
+    res.observedMappingGen = mapped_identity::MappingGeneration();
+
+    if (snapshot.titleBuffer) {
+        const auto* proxy = ScarlettResource::TryFromResource(snapshot.titleBuffer);
+        if (proxy) {
+            res.observedToken = proxy->TitleRegistrationToken();
+            const void* const curCpu = proxy->ActiveCpuAddress();
+            res.observedCpuVa = static_cast<UINT64>(reinterpret_cast<uintptr_t>(curCpu));
+            if (snapshot.expectedNative) {
+                if (!proxy->IsMaterialized()) {
+                    res.rejectReason = "proxy-not-materialized";
+                    return res;
+                }
+                ID3D12Resource* const curNative =
+                    ScarlettResource::UnwrapIfMaterialized(snapshot.titleBuffer);
+                if (curNative != snapshot.expectedNative) {
+                    res.rejectReason = "native-backing-changed";
+                    return res;
+                }
+            }
+            if (snapshot.expectedToken != 0ull && res.observedToken != snapshot.expectedToken) {
+                res.rejectReason = "stale-binding-token";
+                return res;
+            }
+            if (snapshot.expectedTitleBacking && curCpu != snapshot.expectedTitleBacking) {
+                res.rejectReason = "stale-title-backing-va";
+                return res;
+            }
+        }
+    }
+
+    if (snapshot.expectedTitleBacking && snapshot.spanBytes > 0ull) {
+        const UINT64 baseVa = static_cast<UINT64>(reinterpret_cast<uintptr_t>(snapshot.expectedTitleBacking));
+        const UINT64 maxVa = static_cast<UINT64>((std::numeric_limits<UINT_PTR>::max)());
+        if (snapshot.destinationOffset > maxVa - baseVa) {
+            res.rejectReason = "va-offset-overflow";
+            return res;
+        }
+        const UINT64 rawStart = baseVa + snapshot.destinationOffset;
+        if (snapshot.spanBytes > (maxVa - rawStart) + 1ull) {
+            res.rejectReason = "va-span-overflow";
+            return res;
+        }
+        const SIZE_T probeBytes = static_cast<SIZE_T>((std::min<UINT64>)(snapshot.spanBytes, 4096ull));
+        const auto api = mapped_identity::Resolve();
+        if (snapshot.hasCapturedPfn && snapshot.capturedPfn != 0ull) {
+            if (res.observedMappingGen != snapshot.capturedMappingGen) {
+                UINT64 curPfn = 0ull;
+                if (!api.query || api.query(rawStart, rawStart, probeBytes, &curPfn) != 1 ||
+                    curPfn != snapshot.capturedPfn) {
+                    res.observedPfn = curPfn;
+                    res.rejectReason = "stale-pfn-remap";
+                    return res;
+                }
+                res.observedPfn = curPfn;
+            } else {
+                res.observedPfn = snapshot.capturedPfn;
+            }
+        } else if (snapshot.capturedMappingGen != 0ull &&
+                   res.observedMappingGen != snapshot.capturedMappingGen) {
+            if (api.queryUmaRange) {
+                UINT64 resolvedCpu = rawStart;
+                const DWORD state = api.queryUmaRange(rawStart, probeBytes, &resolvedCpu);
+                if (state != MEM_COMMIT || resolvedCpu != rawStart) {
+                    res.rejectReason = "stale-mapping-generation";
+                    return res;
+                }
+            }
+        }
+
+        // Re-verify live OS virtual memory protection (detecting external VirtualProtect /
+        // unmap / remap) and reconcile ScarlettReadOnlyPageGuard when protection changed
+        // without triggering VEH.
+        UINT64 cursor = rawStart;
+        UINT64 remaining = snapshot.spanBytes;
+        auto& roGuard = ScarlettReadOnlyPageGuard::SharedInstance();
+        while (remaining > 0ull) {
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (!::VirtualQuery(reinterpret_cast<const void*>(static_cast<UINT_PTR>(cursor)),
+                                &mbi, sizeof(mbi))) {
+                res.rejectReason = "virtual-query-failed";
+                return res;
+            }
+            if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u) {
+                roGuard.DisarmRange(cursor & ~65535ull, 65536ull);
+                res.rejectReason = "page-unmapped-or-noaccess";
+                return res;
+            }
+            const DWORD baseProtect = mbi.Protect & 0xFFu;
+            const bool isWritableNow =
+                (baseProtect == PAGE_READWRITE || baseProtect == PAGE_EXECUTE_READWRITE);
+            const UINT64 segBase = static_cast<UINT64>(reinterpret_cast<UINT_PTR>(mbi.BaseAddress));
+            const UINT64 segEnd = segBase + mbi.RegionSize;
+            const UINT64 granuleBase = cursor & ~65535ull;
+            const UINT64 granuleEnd = (granuleBase <= ((std::numeric_limits<UINT64>::max)() - 65536ull))
+                ? (granuleBase + 65536ull) : (std::numeric_limits<UINT64>::max)();
+            const UINT64 boundEnd = (std::min)(segEnd, granuleEnd);
+            if (boundEnd <= cursor) {
+                res.rejectReason = "virtual-query-empty-region";
+                return res;
+            }
+            const UINT64 step = (std::min<UINT64>)(remaining, boundEnd - cursor);
+            const auto roState = roGuard.QueryPageState(granuleBase);
+            if (roState.armed && isWritableNow) {
+                roGuard.DisarmRange(cursor, step);
+                res.roGuardReconciled = true;
+            } else if (!isWritableNow) {
+                const DWORD allocProtect = mbi.AllocationProtect & 0xFFu;
+                const bool readableNow =
+                    (baseProtect == PAGE_READONLY || baseProtect == PAGE_EXECUTE_READ);
+                const bool writableAlloc =
+                    (allocProtect == PAGE_READWRITE || allocProtect == PAGE_EXECUTE_READWRITE);
+                if (!(readableNow && writableAlloc && roState.armed)) {
+                    res.rejectReason = "protection-not-writable";
+                    return res;
+                }
+            }
+            cursor += step;
+            remaining -= step;
+        }
+    }
+
+    res.valid = true;
+    return res;
 }
 
 } // namespace pc_compat

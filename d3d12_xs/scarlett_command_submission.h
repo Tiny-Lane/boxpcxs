@@ -204,6 +204,7 @@ struct ScarlettSubmissionWaitProfile {
     std::atomic<UINT64> workerRecycleTicks{0};
     std::atomic<UINT64> workerRetirePeakChunks{0};
     std::atomic<UINT64> inlineRetiredBatches{0};
+    std::atomic<UINT64> transientLeasesRetiredImmediate{0};
 
     static void Record(std::atomic<UINT64>& count, std::atomic<UINT64>& sum,
                        std::atomic<UINT64>& max, UINT64 elapsed) noexcept
@@ -219,6 +220,17 @@ struct ScarlettSubmissionWaitProfile {
 
 ScarlettSubmissionWaitProfile& GetScarlettSubmissionWaitProfile() noexcept;
 
+struct ActiveQueueFenceSnapshot {
+    ID3D12CommandQueue* queue = nullptr;
+    Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+    ID3D12Device* device = nullptr;
+    D3D12_COMMAND_LIST_TYPE queueType = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    UINT64 lastSubmittedFence = 0ull;
+    UINT64 completedFence = 0ull;
+    UINT64 pendingBatches = 0ull;
+    bool isDeviceRemoved = false;
+};
+
 // Xbox GDK queue extensions:
 //   0x118 ExecuteCommandListsX(count, lists, frameToken, flags)
 //   0xB8  SuspendX(flags=0) / 0xC0 ResumeX()
@@ -226,6 +238,13 @@ ScarlettSubmissionWaitProfile& GetScarlettSubmissionWaitProfile() noexcept;
 class ScarlettCommandSubmission {
 public:
     using SubmissionTimings = pc_compat::SubmissionTimings;
+    using AlwaysOnSubmitObserverFn = void (*)(
+        const void* queueNative,
+        D3D12_COMMAND_LIST_TYPE queueType,
+        UINT64 submittedFence,
+        UINT64 completedFence,
+        UINT listCount,
+        ID3D12CommandList* const* lists) noexcept;
 
     explicit ScarlettCommandSubmission(ID3D12CommandQueue* queue, bool decayBetweenLists = false) noexcept;
     ~ScarlettCommandSubmission();
@@ -234,6 +253,9 @@ public:
     // Supply any allocator/resource COM references whose ownership is handed
     // to this queue in keepAlive. A retained allocator must also stay unreset
     // until completion. The optional value belongs to this helper's fence.
+    // transientLeases carries lightweight descriptor-table leases that can be
+    // released immediately upon GPU fence retirement rather than waiting behind
+    // heavy COM resource destruction on the background release worker.
     HRESULT Execute(UINT count, ID3D12CommandList* const* lists,
                     UINT64* completionValue = nullptr,
                     std::span<IUnknown* const> keepAlive = {},
@@ -244,7 +266,8 @@ public:
                     UINT commonPrologueCount = 0,
                     std::span<const std::uint8_t> listNeedsDecayAfter = {},
                     std::span<const std::shared_ptr<XMemCompatPhysicalLayoutLease>> physicalLayouts = {},
-                    SubmissionLayoutAdmission admission = {});
+                    SubmissionLayoutAdmission admission = {},
+                    std::span<IUnknown* const> transientLeases = {});
 
     // Submit translated lists with optional GPU-completion callbacks and deferred
     // 64-bit writebacks. By default (waitForCpuVisibility == false), completion work
@@ -265,7 +288,8 @@ public:
                                   UINT commonPrologueCount = 0,
                                   std::span<const std::uint8_t> listNeedsDecayAfter = {},
                                   std::span<const std::shared_ptr<XMemCompatPhysicalLayoutLease>> physicalLayouts = {},
-                                  SubmissionLayoutAdmission admission = {});
+                                  SubmissionLayoutAdmission admission = {},
+                                  std::span<IUnknown* const> transientLeases = {});
 
     // Attaches deferred GPU-completion work (callbacks + 64-bit writebacks) to an
     // already-submitted batch identified by completionValue (for example after
@@ -321,6 +345,71 @@ public:
         return deviceReady_.load(std::memory_order_acquire) ? fence_.Get() : nullptr;
     }
 
+    UINT64 LastSignaledValueSnapshot() const noexcept
+    {
+        return lastSignaledValueAtomic_.load(std::memory_order_acquire);
+    }
+
+    UINT64 PendingBatchCountSnapshot() const noexcept
+    {
+        return pendingBatchCountAtomic_.load(std::memory_order_acquire);
+    }
+
+    D3D12_COMMAND_LIST_TYPE QueueTypeSnapshot() const noexcept
+    {
+        return queueType_;
+    }
+
+    ID3D12CommandQueue* NativeQueueRaw() const noexcept
+    {
+        return queue_.Get();
+    }
+
+    // Lock-free per-queue snapshot across all live ScarlettCommandSubmission instances
+    // (Direct, Compute, Copy). Never acquires per-queue mutex_ so crash/DRED/C04
+    // consumers cannot deadlock behind a stalled or hung queue.
+    static void SnapshotActiveQueueFences(
+        ID3D12Device* filterDevice,
+        std::vector<ActiveQueueFenceSnapshot>& out) noexcept;
+
+    // Collects active Direct/Compute title queue fence points (fence, lastSubmittedFence)
+    // for cross-subsystem synchronization (such as C04 sparse backing recycling).
+    static void CollectActiveTitleQueueFences(
+        ID3D12Device* filterDevice,
+        std::vector<std::pair<Microsoft::WRL::ComPtr<ID3D12Fence>, UINT64>>& outFences) noexcept;
+
+    // Template adapter matching ConsumerQueueFencePoint { ComPtr<ID3D12Fence> fence; UINT64 value; }.
+    template <typename PointT>
+    static void CollectActiveTitleQueueFencePoints(
+        ID3D12Device* filterDevice,
+        std::vector<PointT>& outFences) noexcept
+    {
+        std::vector<ActiveQueueFenceSnapshot> snaps;
+        SnapshotActiveQueueFences(filterDevice, snaps);
+        for (auto& snap : snaps) {
+            if (!snap.fence || snap.lastSubmittedFence == 0ull) {
+                continue;
+            }
+            if (snap.queueType != D3D12_COMMAND_LIST_TYPE_DIRECT &&
+                snap.queueType != D3D12_COMMAND_LIST_TYPE_COMPUTE) {
+                continue;
+            }
+            if (!snap.isDeviceRemoved && snap.completedFence >= snap.lastSubmittedFence) {
+                continue;
+            }
+            try {
+                PointT pt{};
+                pt.fence = std::move(snap.fence);
+                pt.value = snap.lastSubmittedFence;
+                outFences.push_back(std::move(pt));
+            } catch (...) {
+                break;
+            }
+        }
+    }
+
+    static void SetAlwaysOnSubmitObserver(AlwaysOnSubmitObserverFn fn) noexcept;
+
     // ExecuteCommandLists is void: a failed marker does not undo execution.
     // Return the reserved retirement point even if Signal did not succeed.
     // A later successful marker covers it; until then callers must not reset
@@ -367,6 +456,7 @@ private:
         HRESULT completionStatus = S_OK;
         Microsoft::WRL::ComPtr<IUnknown> singleObject;
         std::vector<Microsoft::WRL::ComPtr<IUnknown>> objects;
+        std::vector<Microsoft::WRL::ComPtr<IUnknown>> transientLeases;
         std::vector<std::shared_ptr<XMemCompatPhysicalLayoutLease>> physicalLayouts;
         std::vector<DeferredCompletionWrite64> deferredWrites;
         DeferredCompletionPublishFn publishWrite = nullptr;
@@ -380,7 +470,7 @@ private:
 
         std::size_t KeepAliveCount() const noexcept
         {
-            return objects.size() + (singleObject ? 1u : 0u);
+            return objects.size() + transientLeases.size() + (singleObject ? 1u : 0u);
         }
     };
 
@@ -429,7 +519,8 @@ private:
                                               bool profileWorker) noexcept;
     void EnqueueRetiredInOrderLocked(std::vector<Batch>&& retired,
                                      std::vector<Batch>& inlineFallback,
-                                     SubmissionTimings* timings = nullptr) noexcept;
+                                     SubmissionTimings* timings = nullptr,
+                                     std::vector<Microsoft::WRL::ComPtr<IUnknown>>* immediateTransientLeases = nullptr) noexcept;
     UINT64 ComputeDesiredWatchFenceLocked() const noexcept;
     bool SyncFenceWatcherLocked(bool isProactiveRetire) noexcept;
     void WakeFenceWatcher() noexcept;
@@ -448,7 +539,8 @@ private:
                          bool listDevicesPrevalidated,
                          bool keepAliveAlreadyDeduplicated,
                          std::span<const DeferredCompletionWrite64> deferredWrites = {},
-                         DeferredCompletionPublishFn publishWrite = nullptr) const noexcept;
+                         DeferredCompletionPublishFn publishWrite = nullptr,
+                         std::span<IUnknown* const> transientLeases = {}) const noexcept;
     HRESULT EnsureFence();
     bool EnsureDiagnosticProgressFence() noexcept;
     HRESULT SignalMarker();
@@ -459,7 +551,8 @@ private:
                               HRESULT completionStatus = S_OK) noexcept;
     HRESULT CollectLocked(std::vector<Batch>& inlineFallback,
                           bool checkDeviceRemoved = true,
-                          SubmissionTimings* timings = nullptr);
+                          SubmissionTimings* timings = nullptr,
+                          std::vector<Microsoft::WRL::ComPtr<IUnknown>>* immediateTransientLeases = nullptr);
     HRESULT DrainLocked(std::unique_lock<std::mutex>& lock, std::vector<Batch>& inlineFallback,
                         DWORD timeout = INFINITE);
     std::deque<Batch>& Pending();
@@ -484,6 +577,8 @@ private:
     std::unordered_map<IUnknown*, UINT64> inFlightLists_;
     UINT64 lastAttemptedValue_ = 0;
     UINT64 lastSignaledValue_ = 0;
+    std::atomic<UINT64> lastSignaledValueAtomic_{0ull};
+    std::atomic<UINT64> pendingBatchCountAtomic_{0ull};
     UINT64 lastSyncedDesiredFence_ = 0;
     std::size_t pendingKeepAliveObjects_ = 0;
     std::size_t unmarkedExternalFences_ = 0;

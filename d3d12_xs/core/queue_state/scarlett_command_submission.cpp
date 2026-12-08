@@ -28,6 +28,12 @@ namespace pc_compat {
 
 namespace {
 
+std::atomic<ScarlettCommandSubmission::AlwaysOnSubmitObserverFn>& AlwaysOnSubmitObserverStorage() noexcept
+{
+    static std::atomic<ScarlettCommandSubmission::AlwaysOnSubmitObserverFn> s_observer{nullptr};
+    return s_observer;
+}
+
 template <typename Operation>
 struct InlineRetirement {
     Operation retire;
@@ -232,6 +238,9 @@ ScarlettCommandSubmission::~ScarlettCommandSubmission()
                     for (auto& object : batch.objects) {
                         static_cast<void>(object.Detach());
                     }
+                    for (auto& lease : batch.transientLeases) {
+                        static_cast<void>(lease.Detach());
+                    }
                 }
                 pendingKeepAliveObjects_ = 0;
                 unmarkedExternalFences_ = 0;
@@ -256,13 +265,15 @@ HRESULT ScarlettCommandSubmission::Execute(UINT count, ID3D12CommandList* const*
                                            UINT commonPrologueCount,
                                            std::span<const std::uint8_t> listNeedsDecayAfter,
                                            std::span<const mapped_identity::PhysicalLayoutLease> physicalLayouts,
-                                           SubmissionLayoutAdmission admission)
+                                           SubmissionLayoutAdmission admission,
+                                           std::span<IUnknown* const> transientLeases)
 {
     DeferredCompletionOptions noCompletion{};
     return ExecuteWithCompletion(
         count, lists, std::move(noCompletion), completionValue,
         keepAlive, listDevicesPrevalidated, keepAliveAlreadyDeduplicated, timings,
-        nativeExecuted, commonPrologueCount, listNeedsDecayAfter, physicalLayouts, admission);
+        nativeExecuted, commonPrologueCount, listNeedsDecayAfter, physicalLayouts, admission,
+        transientLeases);
 }
 
 HRESULT ScarlettCommandSubmission::ExecuteWithCompletion(UINT count, ID3D12CommandList* const* lists,
@@ -276,7 +287,8 @@ HRESULT ScarlettCommandSubmission::ExecuteWithCompletion(UINT count, ID3D12Comma
                                                          UINT commonPrologueCount,
                                                          std::span<const std::uint8_t> listNeedsDecayAfter,
                                                          std::span<const mapped_identity::PhysicalLayoutLease> physicalLayouts,
-                                                         SubmissionLayoutAdmission admission)
+                                                         SubmissionLayoutAdmission admission,
+                                                         std::span<IUnknown* const> transientLeases)
 {
     if (nativeExecuted) *nativeExecuted = false;
     if (completionValue) {
@@ -296,7 +308,11 @@ HRESULT ScarlettCommandSubmission::ExecuteWithCompletion(UINT count, ID3D12Comma
 
     // Any batches that could not be handed off to the background worker are
     // processed and released after mutex_ is unlocked.
+    // Transient descriptor leases from fence-completed batches without pending
+    // completion work are released immediately outside mutex_ (bypassing heavy
+    // resource COM destruction queued on ReleaseWorkerLoop).
     std::vector<Batch> inlineFallback;
+    std::vector<Microsoft::WRL::ComPtr<IUnknown>> immediateTransientLeases;
     Batch batch;
     std::vector<const XMemCompatPhysicalLayoutLease*> layoutHandles;
     if (!physicalLayouts.empty()) {
@@ -327,7 +343,7 @@ HRESULT ScarlettCommandSubmission::ExecuteWithCompletion(UINT count, ID3D12Comma
         const HRESULT prepHr =
             PrepareBatch(count, lists, keepAlive, batch,
                          listDevicesPrevalidated, keepAliveAlreadyDeduplicated,
-                         completion.writes, completion.publishWrite);
+                         completion.writes, completion.publishWrite, transientLeases);
         if (timings) {
             const uint64_t prepEnd = QueryTicks();
             if (prepEnd >= prepStart) {
@@ -357,6 +373,9 @@ HRESULT ScarlettCommandSubmission::ExecuteWithCompletion(UINT count, ID3D12Comma
     }
 
     InlineRetirement fallbackGuard{[&]() noexcept {
+        if (!immediateTransientLeases.empty()) {
+            immediateTransientLeases.clear();
+        }
         if (!inlineFallback.empty()) {
             const auto start = timings ? QueryTicks() : 0ull;
             ExecuteAndReleaseBatches(inlineFallback);
@@ -388,7 +407,7 @@ HRESULT ScarlettCommandSubmission::ExecuteWithCompletion(UINT count, ID3D12Comma
     if (FAILED(hr)) {
         return hr;
     }
-    hr = CollectLocked(inlineFallback, /*checkDeviceRemoved=*/false, timings);
+    hr = CollectLocked(inlineFallback, /*checkDeviceRemoved=*/false, timings, &immediateTransientLeases);
     if (FAILED(hr)) {
         return hr;
     }
@@ -400,7 +419,7 @@ HRESULT ScarlettCommandSubmission::ExecuteWithCompletion(UINT count, ID3D12Comma
         const uint64_t prepStart = timings ? QueryTicks() : 0ull;
         hr = PrepareBatch(count, lists, keepAlive, batch,
                           listDevicesPrevalidated, keepAliveAlreadyDeduplicated,
-                          completion.writes, completion.publishWrite);
+                          completion.writes, completion.publishWrite, transientLeases);
         if (timings) {
             const uint64_t prepEnd = QueryTicks();
             if (prepEnd >= prepStart) {
@@ -451,7 +470,7 @@ HRESULT ScarlettCommandSubmission::ExecuteWithCompletion(UINT count, ID3D12Comma
             if (FAILED(hr)) {
                 return hr;
             }
-            hr = CollectLocked(inlineFallback, /*checkDeviceRemoved=*/false, timings);
+            hr = CollectLocked(inlineFallback, /*checkDeviceRemoved=*/false, timings, &immediateTransientLeases);
             if (FAILED(hr)) {
                 return hr;
             }
@@ -596,6 +615,7 @@ HRESULT ScarlettCommandSubmission::ExecuteWithCompletion(UINT count, ID3D12Comma
                 if (useInlineSlots) inFlightSlots[i] = &it->second;
             }
             Pending().push_back(std::move(batch));
+            pendingBatchCountAtomic_.store(pending_->size(), std::memory_order_release);
         } catch (const std::bad_alloc&) {
             EraseUnsubmittedLists(count, lists);
             return E_OUTOFMEMORY;
@@ -615,6 +635,7 @@ HRESULT ScarlettCommandSubmission::ExecuteWithCompletion(UINT count, ID3D12Comma
             // prepared batch back in local ownership before releasing mutex_.
             batch = std::move(Pending().back());
             Pending().pop_back();
+            pendingBatchCountAtomic_.store(pending_ ? pending_->size() : 0ull, std::memory_order_release);
             pendingKeepAliveObjects_ -= addedKeepAlive;
             SubPendingDeferredWrites(addedDeferredWrites);
             EraseUnsubmittedLists(count, lists);
@@ -646,7 +667,7 @@ HRESULT ScarlettCommandSubmission::ExecuteWithCompletion(UINT count, ID3D12Comma
         Sleep(1u);
         lock.lock();
         hr = ActiveStatus();
-        if (SUCCEEDED(hr)) hr = CollectLocked(inlineFallback, /*checkDeviceRemoved=*/false, timings);
+        if (SUCCEEDED(hr)) hr = CollectLocked(inlineFallback, /*checkDeviceRemoved=*/false, timings, &immediateTransientLeases);
         if (FAILED(hr)) break;
         if (lastAttemptedValue_ == kMaxFenceValue) {
             hr = E_BOUNDS;
@@ -700,8 +721,18 @@ HRESULT ScarlettCommandSubmission::ExecuteWithCompletion(UINT count, ID3D12Comma
     }
     const bool needWakeWatcher = SyncFenceWatcherLocked(!hasCompletionWork);
     const UINT64 marker = lastAttemptedValue_;
+    const UINT64 observedCompleted = fence_ ? fence_->GetCompletedValue() : 0ull;
+    const D3D12_COMMAND_LIST_TYPE observedQueueType = queueType_;
+    const void* const observedQueuePtr = queue_.Get();
     releaseEnqueueTurn();
     lock.unlock();
+    if (!immediateTransientLeases.empty()) {
+        immediateTransientLeases.clear();
+    }
+    if (const auto observer = AlwaysOnSubmitObserverStorage().load(std::memory_order_acquire)) {
+        observer(observedQueuePtr, observedQueueType, submittedValue ? submittedValue : marker,
+                 observedCompleted, count, lists);
+    }
     if (needWakeWatcher) {
         WakeFenceWatcher();
     }
@@ -750,7 +781,11 @@ HRESULT ScarlettCommandSubmission::AttachDeferredCompletion(UINT64 completionVal
     }
 
     std::vector<Batch> inlineFallback;
+    std::vector<Microsoft::WRL::ComPtr<IUnknown>> immediateTransientLeases;
     InlineRetirement fallbackGuard{[&]() noexcept {
+        if (!immediateTransientLeases.empty()) {
+            immediateTransientLeases.clear();
+        }
         if (!inlineFallback.empty()) {
             const auto start = timings ? QueryTicks() : 0ull;
             ExecuteAndReleaseBatches(inlineFallback);
@@ -816,7 +851,8 @@ HRESULT ScarlettCommandSubmission::AttachDeferredCompletion(UINT64 completionVal
         }
 
         if (attachedToPending) {
-            const HRESULT collectHr = CollectLocked(inlineFallback, /*checkDeviceRemoved=*/false, timings);
+            const HRESULT collectHr = CollectLocked(
+                inlineFallback, /*checkDeviceRemoved=*/false, timings, &immediateTransientLeases);
             needWakeWatcher = SyncFenceWatcherLocked(/*isProactiveRetire=*/false);
             if (FAILED(collectHr)) {
                 return collectHr;
@@ -890,6 +926,7 @@ HRESULT ScarlettCommandSubmission::AttachDeferredCompletion(UINT64 completionVal
 HRESULT ScarlettCommandSubmission::Collect()
 {
     std::vector<Batch> inlineFallback;
+    std::vector<Microsoft::WRL::ComPtr<IUnknown>> immediateTransientLeases;
     HRESULT hr = S_OK;
     {
         std::lock_guard lock(mutex_);
@@ -902,8 +939,9 @@ HRESULT ScarlettCommandSubmission::Collect()
                 return sigHr;
             }
         }
-        hr = CollectLocked(inlineFallback);
+        hr = CollectLocked(inlineFallback, /*checkDeviceRemoved=*/true, nullptr, &immediateTransientLeases);
     }
+    immediateTransientLeases.clear();
     ExecuteAndReleaseBatches(inlineFallback);
     DrainAsyncRetired();
     return hr;
@@ -1124,6 +1162,7 @@ HRESULT ScarlettCommandSubmission::EnqueueExternalFence(ID3D12Fence* fence, UINT
         Batch batch;
         batch.singleObject = fence;
         Pending().push_back(std::move(batch));
+        pendingBatchCountAtomic_.store(pending_->size(), std::memory_order_release);
     } catch (const std::bad_alloc&) {
         return E_OUTOFMEMORY;
     } catch (const std::length_error&) {
@@ -1142,6 +1181,7 @@ HRESULT ScarlettCommandSubmission::EnqueueExternalFence(ID3D12Fence* fence, UINT
     hr = (queue_.Get()->*Operation)(fence, value);
     if (FAILED(hr)) {
         Pending().pop_back();
+        pendingBatchCountAtomic_.store(pending_ ? pending_->size() : 0ull, std::memory_order_release);
         if (pendingKeepAliveObjects_ > 0u) {
             --pendingKeepAliveObjects_;
         }
@@ -1406,6 +1446,82 @@ ScarlettCommandSubmission::LiveRegistry& ScarlettCommandSubmission::GetLiveRegis
     return *s_registry;
 }
 
+void ScarlettCommandSubmission::SetAlwaysOnSubmitObserver(AlwaysOnSubmitObserverFn fn) noexcept
+{
+    AlwaysOnSubmitObserverStorage().store(fn, std::memory_order_release);
+}
+
+void ScarlettCommandSubmission::SnapshotActiveQueueFences(
+    ID3D12Device* filterDevice,
+    std::vector<ActiveQueueFenceSnapshot>& out) noexcept
+{
+    if (IsProcessShuttingDown()) {
+        return;
+    }
+    auto& reg = GetLiveRegistry();
+    std::lock_guard<std::mutex> lock(reg.mutex);
+    try {
+        out.reserve(out.size() + reg.instances.size());
+    } catch (...) {
+        return;
+    }
+    for (ScarlettCommandSubmission* inst : reg.instances) {
+        if (!inst) {
+            continue;
+        }
+        if (!inst->deviceReady_.load(std::memory_order_acquire)) {
+            continue;
+        }
+        ID3D12Device* const dev = inst->device_.Get();
+        if (filterDevice && dev != filterDevice) {
+            continue;
+        }
+        ID3D12Fence* const rawFence = inst->fence_.Get();
+        if (!rawFence) {
+            continue;
+        }
+        ActiveQueueFenceSnapshot snap{};
+        snap.queue = inst->queue_.Get();
+        snap.fence = rawFence;
+        snap.device = dev;
+        snap.queueType = inst->queueType_;
+        snap.lastSubmittedFence = inst->lastSignaledValueAtomic_.load(std::memory_order_acquire);
+        snap.completedFence = rawFence->GetCompletedValue();
+        snap.pendingBatches = inst->pendingBatchCountAtomic_.load(std::memory_order_acquire);
+        snap.isDeviceRemoved = (snap.completedFence == kRemovedFenceValue);
+        try {
+            out.push_back(std::move(snap));
+        } catch (...) {
+            break;
+        }
+    }
+}
+
+void ScarlettCommandSubmission::CollectActiveTitleQueueFences(
+    ID3D12Device* filterDevice,
+    std::vector<std::pair<Microsoft::WRL::ComPtr<ID3D12Fence>, UINT64>>& outFences) noexcept
+{
+    std::vector<ActiveQueueFenceSnapshot> snaps;
+    SnapshotActiveQueueFences(filterDevice, snaps);
+    for (auto& snap : snaps) {
+        if (!snap.fence || snap.lastSubmittedFence == 0ull) {
+            continue;
+        }
+        if (snap.queueType != D3D12_COMMAND_LIST_TYPE_DIRECT &&
+            snap.queueType != D3D12_COMMAND_LIST_TYPE_COMPUTE) {
+            continue;
+        }
+        if (!snap.isDeviceRemoved && snap.completedFence >= snap.lastSubmittedFence) {
+            continue;
+        }
+        try {
+            outFences.emplace_back(std::move(snap.fence), snap.lastSubmittedFence);
+        } catch (...) {
+            break;
+        }
+    }
+}
+
 std::atomic<UINT64>& ScarlettCommandSubmission::GlobalPendingDeferredWrites() noexcept
 {
     static std::atomic<UINT64> s_total{0ull};
@@ -1519,6 +1635,9 @@ void ScarlettCommandSubmission::RecycleObjectVectors(AsyncRetireState* st, std::
         batch.deferredWrites.clear();
         batch.onGpuComplete.Reset();
         batch.publication = {};
+        if (!batch.transientLeases.empty()) {
+            batch.transientLeases.clear();
+        }
         const UINT64 objectsStart = profileWorker ? QueryTicks() : 0ull;
         batch.objects.clear();
         if (profileWorker) releaseTicks += QueryTicks() - objectsStart;
@@ -1623,6 +1742,12 @@ void ScarlettCommandSubmission::CompleteBatch(ScarlettCommandSubmission* owner, 
     if (batch.publication) sync_diag::Note(sync_diag::PublicationEnd,
         sync_diag::Ptr(batch.publication.fence.Get()), batch.publication.value,
         static_cast<UINT32>(batch.completionStatus), batch.value);
+    if (!batch.transientLeases.empty()) {
+        const UINT64 retiredCount = static_cast<UINT64>(batch.transientLeases.size());
+        batch.transientLeases.clear();
+        GetScarlettSubmissionWaitProfile().transientLeasesRetiredImmediate.fetch_add(
+            retiredCount, std::memory_order_relaxed);
+    }
 }
 
 void ScarlettCommandSubmission::ExecuteAndReleaseBatches(std::vector<Batch>& batches) noexcept
@@ -1743,9 +1868,11 @@ void ScarlettCommandSubmission::EnqueueOrRecycleReleasedChunk(AsyncRetireState* 
 // Called while holding mutex_ so retired chunks enter retireQueue strictly in
 // submission FIFO order. Only acquires retireMutex briefly (never releases COM
 // refs or executes completion callbacks while holding either lock).
-void ScarlettCommandSubmission::EnqueueRetiredInOrderLocked(std::vector<Batch>&& retired,
-                                                            std::vector<Batch>& inlineFallback,
-                                                            SubmissionTimings* timings) noexcept
+void ScarlettCommandSubmission::EnqueueRetiredInOrderLocked(
+    std::vector<Batch>&& retired,
+    std::vector<Batch>& inlineFallback,
+    SubmissionTimings* timings,
+    std::vector<Microsoft::WRL::ComPtr<IUnknown>>* immediateTransientLeases) noexcept
 {
     if (retired.empty()) {
         return;
@@ -1756,17 +1883,37 @@ void ScarlettCommandSubmission::EnqueueRetiredInOrderLocked(std::vector<Batch>&&
     bool hasCompletion = false;
     bool hasComObjects = false;
     UINT64 retiredObjects = 0ull;
+    UINT64 extractedTransientLeases = 0ull;
     const bool profileWorker = RetireProfileEnabled();
-    for (const auto& b : retired) {
+    for (auto& b : retired) {
         if (profileWorker) {
             retiredObjects += b.KeepAliveCount();
         }
-        if (b.HasCompletionWork()) {
+        const bool batchHasCompletion = b.HasCompletionWork();
+        if (batchHasCompletion) {
             hasCompletion = true;
+        } else if (immediateTransientLeases && !b.transientLeases.empty()) {
+            // Immediately extract fence-completed transient descriptor leases so
+            // they are released outside mutex_ without waiting behind heavy COM
+            // resource destruction queued on ReleaseWorkerLoop.
+            try {
+                immediateTransientLeases->reserve(
+                    immediateTransientLeases->size() + b.transientLeases.size());
+                for (auto& lease : b.transientLeases) {
+                    immediateTransientLeases->push_back(std::move(lease));
+                }
+                extractedTransientLeases += static_cast<UINT64>(b.transientLeases.size());
+                b.transientLeases.clear();
+            } catch (...) {
+            }
         }
-        if (b.singleObject || !b.objects.empty()) {
+        if (b.singleObject || !b.objects.empty() || !b.transientLeases.empty()) {
             hasComObjects = true;
         }
+    }
+    if (extractedTransientLeases != 0ull) {
+        GetScarlettSubmissionWaitProfile().transientLeasesRetiredImmediate.fetch_add(
+            extractedTransientLeases, std::memory_order_relaxed);
     }
     if (st && !IsProcessShuttingDown()) {
         if (!hasCompletion) {
@@ -1860,6 +2007,7 @@ UINT64 ScarlettCommandSubmission::ComputeDesiredWatchFenceLocked() const noexcep
             return 0ull;
         }
         if (batch.HasCompletionWork() || !batch.physicalLayouts.empty() ||
+            !batch.transientLeases.empty() ||
             pendingKeepAliveObjects_ >= kProactiveRetireKeepAliveThreshold ||
             1u >= kProactiveRetireBatchThreshold) {
             return batch.value;
@@ -1867,7 +2015,8 @@ UINT64 ScarlettCommandSubmission::ComputeDesiredWatchFenceLocked() const noexcep
         return 0ull;
     }
     for (const auto& batch : *pending_) {
-        if (batch.value != 0 && (batch.HasCompletionWork() || !batch.physicalLayouts.empty())) {
+        if (batch.value != 0 &&
+            (batch.HasCompletionWork() || !batch.physicalLayouts.empty() || !batch.transientLeases.empty())) {
             return batch.value;
         }
     }
@@ -1943,11 +2092,14 @@ void ScarlettCommandSubmission::HarvestCompletedFromWorker() noexcept
         }
     }
     std::vector<Batch> inlineFallback;
+    std::vector<Microsoft::WRL::ComPtr<IUnknown>> immediateTransientLeases;
     {
         std::lock_guard<std::mutex> qlock(mutex_);
-        static_cast<void>(CollectLocked(inlineFallback, /*checkDeviceRemoved=*/false));
+        static_cast<void>(CollectLocked(
+            inlineFallback, /*checkDeviceRemoved=*/false, nullptr, &immediateTransientLeases));
         static_cast<void>(SyncFenceWatcherLocked(/*isProactiveRetire=*/false));
     }
+    immediateTransientLeases.clear();
     if (!inlineFallback.empty()) {
         ExecuteAndReleaseBatches(inlineFallback);
     }
@@ -2349,7 +2501,8 @@ HRESULT ScarlettCommandSubmission::PrepareBatch(UINT count, ID3D12CommandList* c
                                                 bool listDevicesPrevalidated,
                                                 bool keepAliveAlreadyDeduplicated,
                                                 std::span<const DeferredCompletionWrite64> deferredWrites,
-                                                DeferredCompletionPublishFn publishWrite) const noexcept
+                                                DeferredCompletionPublishFn publishWrite,
+                                                std::span<IUnknown* const> transientLeases) const noexcept
 {
     try {
         const std::size_t totalInput = static_cast<std::size_t>(count) + keepAlive.size();
@@ -2397,6 +2550,16 @@ HRESULT ScarlettCommandSubmission::PrepareBatch(UINT count, ID3D12CommandList* c
             }
             if (!dedup || dedup->Insert(object)) {
                 batch.objects.emplace_back(object);
+            }
+        }
+        if (!transientLeases.empty()) {
+            batch.transientLeases.clear();
+            batch.transientLeases.reserve(transientLeases.size());
+            for (auto* lease : transientLeases) {
+                if (!lease) {
+                    return E_POINTER;
+                }
+                batch.transientLeases.emplace_back(lease);
             }
         }
         if (!deferredWrites.empty()) {
@@ -2465,6 +2628,7 @@ HRESULT ScarlettCommandSubmission::SignalMarker()
         return hr;
     }
     lastSignaledValue_ = value;
+    lastSignaledValueAtomic_.store(value, std::memory_order_release);
     if (writableBufferFence_) {
         writableBufferFence_->lastSignalEnqueued.store(value, std::memory_order_release);
     }
@@ -2509,12 +2673,15 @@ bool ScarlettCommandSubmission::MoveBatchesToRetired(std::deque<Batch>& source,
         retired.push_back(std::move(front));
         source.pop_front();
     }
+    pendingBatchCountAtomic_.store(source.size(), std::memory_order_release);
     return true;
 }
 
-HRESULT ScarlettCommandSubmission::CollectLocked(std::vector<Batch>& inlineFallback,
-                                                 bool checkDeviceRemoved,
-                                                 SubmissionTimings* timings)
+HRESULT ScarlettCommandSubmission::CollectLocked(
+    std::vector<Batch>& inlineFallback,
+    bool checkDeviceRemoved,
+    SubmissionTimings* timings,
+    std::vector<Microsoft::WRL::ComPtr<IUnknown>>* immediateTransientLeases)
 {
     // Handoff is nested in collection: account only the exclusive collection time.
     struct CollectTimer {
@@ -2539,7 +2706,8 @@ HRESULT ScarlettCommandSubmission::CollectLocked(std::vector<Batch>& inlineFallb
             if (pending_) {
                 std::vector<Batch> retired;
                 MoveBatchesToRetired(*pending_, pending_->end(), retired, deviceStatus);
-                EnqueueRetiredInOrderLocked(std::move(retired), inlineFallback, timings);
+                EnqueueRetiredInOrderLocked(
+                    std::move(retired), inlineFallback, timings, immediateTransientLeases);
             }
             return deviceStatus;
         }
@@ -2553,7 +2721,8 @@ HRESULT ScarlettCommandSubmission::CollectLocked(std::vector<Batch>& inlineFallb
         if (pending_) {
             std::vector<Batch> retired;
             MoveBatchesToRetired(*pending_, pending_->end(), retired, DXGI_ERROR_DEVICE_REMOVED);
-            EnqueueRetiredInOrderLocked(std::move(retired), inlineFallback, timings);
+            EnqueueRetiredInOrderLocked(
+                std::move(retired), inlineFallback, timings, immediateTransientLeases);
         }
         return DXGI_ERROR_DEVICE_REMOVED;
     }
@@ -2575,7 +2744,7 @@ HRESULT ScarlettCommandSubmission::CollectLocked(std::vector<Batch>& inlineFallb
             }
         }
     }
-    EnqueueRetiredInOrderLocked(std::move(retired), inlineFallback, timings);
+    EnqueueRetiredInOrderLocked(std::move(retired), inlineFallback, timings, immediateTransientLeases);
     return S_OK;
 }
 
