@@ -442,7 +442,8 @@ void TrackRecordedSideSubmission(const ScarlettCommandList* list,
         pc_compat::ScarlettGbufferCapture::StampLeaseFence(
             list->gbufferCaptureLease.Get(), fence, value, frame, queue, frameToken);
         for (const auto& lease : list->gbufferDrawBeforeLeases) {
-            if (!pc_compat::ScarlettPassProbeCapture::TryStampFence(lease.Get(), fence, value)) {
+            if (!pc_compat::ScarlettPassProbeCapture::TryStampFence(lease.Get(), fence, value,
+                    frame, queue, frameToken, list->bindingIdentity, list->recordingGeneration)) {
                 pc_compat::ScarlettGbufferCapture::StampLeaseFence(lease.Get(), fence, value, frame, queue, frameToken);
             }
         }

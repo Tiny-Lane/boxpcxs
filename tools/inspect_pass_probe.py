@@ -1,0 +1,190 @@
+"""Join opt-in pass probe readbacks to a confirmed Present and, if available, a G-buffer close.
+
+Set PC_COMPAT_D3D12_PASS_PROBE_FRAMES and PC_COMPAT_D3D12_CAPTURE_GBUFFER_FRAME
+to the same 3D frame and PC_COMPAT_D3D12_CAPTURE_GBUFFER_DIR to one fresh
+directory (leave PASS_PROBE_DIR unset). Sequence numbers are recording slots,
+not GPU order; a close/HDR image alone does not identify a lighting shader.
+Run: python tools/inspect_pass_probe.py CAPTURE_DIRECTORY --frame 84
+"""
+
+import argparse
+from collections import defaultdict
+import json
+from pathlib import Path
+import struct
+
+
+TAGS = {
+    "command-list-close": {"gb_rt0", "gb_depth", "sdr_rt", "hdr_rt"},
+    "external-upscale-post": {"fsr_in", "fsr_out"},
+}
+U64_MAX = (1 << 64) - 1
+
+
+def rows(path, names):
+    if not path.is_file():
+        return
+    with path.open(encoding="utf-8-sig", errors="replace") as stream:
+        for line in stream:
+            first, _, rest = line.strip().partition(" ")
+            name = "target" if first.startswith("seq=") else first
+            if name in names:
+                yield name, dict(item.split("=", 1) for item in
+                                 ((first + " " + rest) if name == "target" else rest).split()
+                                 if "=" in item)
+
+
+def number(row, key, base=10):
+    try:
+        value = int(row[key], base)
+        return value if 0 <= value <= U64_MAX else None
+    except (KeyError, ValueError):
+        return None
+
+
+def bitmap_ok(path, size):
+    # These previews use WriteTopDownBmp24; verify the file, not just saved=1.
+    try:
+        src_w, src_h = map(int, size.split("x"))
+        with path.open("rb") as f:
+            head = f.read(54)
+            length = f.seek(0, 2)
+        if len(head) != 54 or src_w <= 0 or src_h <= 0:
+            return False
+        magic, advertised, _, offset, dib, w, h, planes, bits, compression = struct.unpack_from(
+            "<2sIIIIiiHHI", head)
+        return (magic == b"BM" and offset == 54 and dib == 40 and planes == 1 and bits == 24
+                and compression == 0 and 0 < w <= src_w and -h == max(1, src_h * w // src_w)
+                and advertised == length == 54 + ((w * 3 + 3) & ~3) * -h)
+    except (ValueError, OSError):
+        return False
+
+
+def present_problem(scene, present, meta, confirmations):
+    if number(meta, "submissions") != 1:
+        return "missing or replayed submission"
+    if not present or number(meta, "submit-scene") != scene or number(meta, "submit-present") != present:
+        return "recording and submission refer to different or unknown frames"
+    if not all(number(meta, field, base) for field, base in
+               (("list-id", 10), ("recording", 10), ("native-list", 16),
+                ("queue", 16), ("token", 10), ("fence", 16), ("value", 10))):
+        return "incomplete recording, queue, token or fence identity"
+    completed = number(meta, "completed")
+    if completed is None or completed == U64_MAX or completed < number(meta, "value"):
+        return "fence completion not proven"
+    if len(confirmations) != 1:
+        return "missing or non-unique Present confirmation"
+    p = confirmations[0]
+    if (number(p, "hr", 16) != 0 or number(p, "confirmed-scene") != scene or
+            number(p, "present") != present or number(p, "confirmed-present") != present or
+            number(p, "queue", 16) != number(meta, "queue", 16)):
+        return "successful Present frame/queue mismatch"
+    try:
+        t0, t1 = map(int, p["tokens"].split("/"))
+    except (KeyError, ValueError):
+        return "invalid Present plane tokens"
+    if number(meta, "token") not in (t0, t1):
+        return "Present does not name the submitted title token"
+    return None
+
+
+def gbuffer_snapshot(meta, present, captures, targets):
+    """Identify the exact attachment cut, never join solely on resource pointer or dimensions."""
+    if meta.get("phase") != "command-list-close" or not (targets.keys() & {"gb_rt0", "gb_depth"}):
+        return None
+    matches = []
+    for rec in captures["gbuffer-record"]:
+        snap = number(rec, "snap")
+        if (snap is None or rec.get("snapshot") != "command-list-close" or number(rec, "present") != present
+                or any(number(rec, k, b) != number(meta, k, b) for k, b in
+                       (("native-list", 16), ("list-id", 10), ("recording", 10)))):
+            continue
+        expected = {"gb_rt0": (number(rec, "rt0-resource", 16), 0),
+                    "gb_depth": (number(rec, "depth-resource", 16), number(rec, "depthSubresource"))}
+        if any((number(t, "source-resource", 16), number(t, "subresource")) != expected.get(tag)
+               for tag, t in targets.items()):
+            continue
+        submits = [s for s in captures["gbuffer-submit"]
+                   if number(s, "present") == present and number(s, "snap") == snap]
+        if len(submits) == 1 and submits[0].get("matched") == "1" and all(
+                number(submits[0], k, b) == number(meta, k, b) for k, b in
+                (("queue", 16), ("token", 10), ("fence", 16), ("value", 10),
+                 ("submit-scene", 10), ("submit-present", 10))):
+            matches.append(snap)
+    return matches[0] if len(matches) == 1 else None
+
+
+def inspect(directory, scene):
+    groups, captures, slots = defaultdict(lambda: defaultdict(list)), defaultdict(list), defaultdict(set)
+    invalid = 0
+    for name, r in rows(directory / f"capture_f{scene:04}.txt", {"present", "gbuffer-record", "gbuffer-submit"}):
+        captures[name].append(r)
+    for name, r in rows(directory / f"pass_probe_f{scene:04}.txt", {"probe-retire", "target"}):
+        seq, present = number(r, "seq"), number(r, "present")
+        if seq is None:
+            invalid += 1
+            continue
+        slots[seq].add(present)
+        groups[seq, present][name].append(r)
+    probes = []
+    for (seq, present), events in groups.items():
+        retired = events["probe-retire"]
+        meta = retired[0] if len(retired) == 1 else {}
+        phase = meta.get("phase")
+        issues = []
+        if invalid:
+            issues.append("manifest has unassigned probe records")
+        if len(slots[seq]) != 1:
+            # The original BMP name contains the scene and sequence but not the Present.
+            issues.append("multiple Present intervals share this BMP name")
+        if not meta:
+            issues.append("missing/duplicate probe identity (legacy or incomplete capture)")
+        elif issue := present_problem(scene, present, meta, captures["present"]):
+            issues.append(issue)
+        targets = {}
+        for r in events["target"]:
+            tag = r.get("tag", "")
+            if tag not in TAGS.get(phase, set()):
+                issues.append(f"unidentified target or recording phase: {tag}")
+                continue
+            if tag in targets:
+                issues.append(f"duplicate target: {tag}")
+            targets[tag] = r
+            file = directory / f"pass_f{scene:04}_s{seq:02}_{tag}.bmp"
+            if (not number(r, "source-resource", 16) or number(r, "subresource") is None or
+                    r.get("saved") != "1" or not bitmap_ok(file, r.get("size", ""))):
+                issues.append(f"missing resource identity or incomplete BMP: {tag}")
+        if not targets:
+            issues.append("no attributable readback target")
+        snap = None if issues else gbuffer_snapshot(meta, present, captures, targets)
+        probes.append({"seq": seq, "present": present, "phase": phase,
+                       "present_matched": not issues,
+                       "recording": [meta.get("list-id"), meta.get("recording")],
+                       "fence": [meta.get("fence"), meta.get("value")],
+                       "same_gbuffer_close_snap": snap,
+                       "targets": [{k: t[k] for k in ("tag", "source-resource", "subresource", "size",
+                                   "viewFmt", "nz", "zero", "nan", "inf", "mean") if k in t}
+                                   for t in targets.values()], "issues": issues})
+    return {"frame": scene, "unassigned_probe_records": invalid, "present_confirmations": len(captures["present"]),
+            "gbuffer_records": len(captures["gbuffer-record"]), "probes": sorted(probes, key=lambda p: p["seq"]),
+            "coverage": "Readback correlation only. Shader-specific GI, shadow, exposure, autofocus, "
+                        "DoF and GPU constant inputs are not recorded by these hooks. "
+                        "Sequence is not GPU order. A matched close is not a unique draw."}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("--frame", type=int, required=True)
+    args = parser.parse_args()
+    if not args.directory.is_dir() or not 1 <= args.frame <= 1_000_000:
+        parser.error("expected an existing capture directory and positive 3D frame ordinal")
+    report = inspect(args.directory, args.frame)
+    print(json.dumps(report, indent=2))
+    # Fail closed for automated use: absence, partial results and historical
+    # manifests without proof must not turn a rendering check green.
+    return 0 if report["probes"] and all(p["present_matched"] for p in report["probes"]) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1335,6 +1335,7 @@ struct ScarlettPassProbeCapture final {
     struct ProbeTarget {
         Microsoft::WRL::ComPtr<ID3D12Resource> readback;
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+        uintptr_t sourceObject = 0u; // Diagnostic identity only, never dereferenced.
         DXGI_FORMAT resFmt = DXGI_FORMAT_UNKNOWN;
         DXGI_FORMAT viewFmt = DXGI_FORMAT_UNKNOWN;
         UINT64 bytes = 0ull;
@@ -1348,6 +1349,15 @@ struct ScarlettPassProbeCapture final {
         std::array<ProbeTarget, 2u> targets{};
         Microsoft::WRL::ComPtr<ID3D12Fence> retirementFence;
         std::atomic<UINT64> retirementValue{0ull};
+        // Replaying a recording overwrites the same readback. Report it as
+        // ambiguous rather than attributing that image to any one submission.
+        std::mutex stampMutex;
+        UINT stampCount = 0u;
+        ScarlettCaptureFrame submitFrame{};
+        uintptr_t submitQueue = 0u;
+        UINT64 submitToken = 0ull, listId = 0ull, recording = 0ull;
+        uintptr_t nativeList = 0u;
+        const char* phase = "";
         ScarlettCaptureFrame frame{};
         UINT probeSeq = 0u;
         UINT draws = 0u;
@@ -1371,6 +1381,15 @@ struct ScarlettPassProbeCapture final {
             if (rem == 0u) {
                 const UINT64 retireVal = retirementValue.load(std::memory_order_acquire);
                 const UINT64 completed = retirementFence ? retirementFence->GetCompletedValue() : 0ull;
+                // Last COM reference: all calls stamping this lease have released
+                // their QI reference. No file writes occur on the submission path.
+                WriteProbeLine(OutputDir(), frame.scene,
+                    "probe-retire seq=%u present=%llu phase=%s native-list=0x%llx list-id=%llu recording=%llu "
+                    "submissions=%u submit-scene=%u submit-present=%llu queue=0x%llx token=%llu "
+                    "fence=%p value=%llu completed=%llu",
+                    probeSeq, frame.present, phase, static_cast<unsigned long long>(nativeList), listId, recording,
+                    stampCount, submitFrame.scene, submitFrame.present, static_cast<unsigned long long>(submitQueue),
+                    submitToken, static_cast<void*>(retirementFence.Get()), retireVal, completed);
                 if (retirementFence && retireVal && completed != UINT64_MAX && completed >= retireVal) {
                     for (auto& t : targets) {
                         if (t.readback) SaveProbeTarget(t);
@@ -1556,27 +1575,40 @@ struct ScarlettPassProbeCapture final {
             WriteProbeLine(OutputDir(), frame.scene,
                 "seq=%u present=%llu tag=%s size=%ux%u resFmt=%u fpFmt=%u viewFmt=%u draws=%u rts=%u "
                 "nz=%.4f zero=%.4f ditherLow=%.4f nan=%llu inf=%llu neg=%llu "
-                "mean=%.5f,%.5f,%.5f min=%.5f,%.5f,%.5f max=%.5f,%.5f,%.5f saved=%u",
+                "mean=%.5f,%.5f,%.5f min=%.5f,%.5f,%.5f max=%.5f,%.5f,%.5f saved=%u "
+                "source-resource=0x%llx subresource=%u",
                 probeSeq, frame.present, t.tag, w, h, static_cast<UINT>(t.resFmt),
                 static_cast<UINT>(fpFmt), static_cast<UINT>(t.viewFmt), draws, rtCount,
                 nzCnt / cnt, zeroCnt / cnt, ditherLowCnt / cnt,
                 static_cast<unsigned long long>(nanCnt), static_cast<unsigned long long>(infCnt),
                 static_cast<unsigned long long>(negCnt),
                 sum[0] / validCnt, sum[1] / validCnt, sum[2] / validCnt,
-                m0, m1, m2, x0, x1, x2, art.Saved() ? 1u : 0u);
+                m0, m1, m2, x0, x1, x2, art.Saved() ? 1u : 0u,
+                static_cast<unsigned long long>(t.sourceObject), t.subresource);
         }
     };
 
-    static bool TryStampFence(IUnknown* unk, ID3D12Fence* fence, UINT64 value) noexcept {
+    static bool TryStampFence(IUnknown* unk, ID3D12Fence* fence, UINT64 value,
+        ScarlettCaptureFrame submitFrame = {}, ID3D12CommandQueue* queue = nullptr, UINT64 titleToken = 0ull,
+        UINT64 listId = 0ull, UINT64 recording = 0ull) noexcept {
         if (!unk) return false;
         void* raw = nullptr;
         if (FAILED(unk->QueryInterface(kScarlettPassProbeLeaseIid, &raw)) || !raw) {
             return false;
         }
         auto* lease = static_cast<ProbeLease*>(raw);
-        if (fence && value != 0ull) {
-            if (lease->retirementFence.Get() != fence) lease->retirementFence = fence;
-            lease->retirementValue.store(value, std::memory_order_release);
+        {
+            std::lock_guard guard(lease->stampMutex);
+            ++lease->stampCount;
+            lease->submitFrame = submitFrame;
+            lease->submitQueue = reinterpret_cast<uintptr_t>(queue);
+            lease->submitToken = titleToken;
+            lease->listId = listId;
+            lease->recording = recording;
+            if (fence && value != 0ull) {
+                if (lease->retirementFence.Get() != fence) lease->retirementFence = fence;
+                lease->retirementValue.store(value, std::memory_order_release);
+            }
         }
         lease->Release();
         return true;
@@ -1651,6 +1683,7 @@ struct ScarlettPassProbeCapture final {
         out.viewFmt = viewFmt;
         out.bytes = req;
         out.subresource = subresource;
+        out.sourceObject = reinterpret_cast<uintptr_t>(&src);
         out.tag = tag;
         out.isDepth = isDepth;
 
@@ -1683,6 +1716,8 @@ struct ScarlettPassProbeCapture final {
         if (!lease) return {};
         lease->frame = frame;
         lease->probeSeq = seq;
+        lease->nativeList = reinterpret_cast<uintptr_t>(cmd);
+        lease->phase = "external-upscale-post";
         HRESULT hr0 = colorIn ? RecordOneTarget(*dev, *cmd, *colorIn, DXGI_FORMAT_UNKNOWN, "fsr_in", false, 0u, lease->targets[0]) : E_POINTER;
         HRESULT hr1 = outputOut ? RecordOneTarget(*dev, *cmd, *outputOut, outputFmt, "fsr_out", false, 0u, lease->targets[1]) : E_POINTER;
         if (FAILED(hr0) && FAILED(hr1)) {
@@ -1707,6 +1742,8 @@ struct ScarlettPassProbeCapture final {
         if (!lease) return {};
         lease->frame = frame;
         lease->probeSeq = seq;
+        lease->nativeList = reinterpret_cast<uintptr_t>(cmd);
+        lease->phase = "command-list-close";
         lease->draws = draws;
         lease->rtCount = rtCount;
         const bool isHdr = (rt0Fmt == DXGI_FORMAT_R16G16B16A16_FLOAT || rt0Fmt == DXGI_FORMAT_R16G16B16A16_TYPELESS ||
