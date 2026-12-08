@@ -1,6 +1,7 @@
 #include "d3d12_xs_abi.h"
 #include "../common/scarlett_native_unwrap.h"
 #include "test_common_runner.h"
+#include "tests/fixtures/buffer_readback_fixture.h"
 
 #include <dxgi1_4.h>
 #include <d3dcompiler.h>
@@ -20,8 +21,6 @@
 using Microsoft::WRL::ComPtr;
 
 namespace {
-
-using PFN_CREATE_DXGI_FACTORY_1 = HRESULT(WINAPI*)(REFIID riid, void** ppFactory);
 
 struct LoadedExports {
     PFN_D3D12_SERIALIZE_VERSIONED_ROOT_SIGNATURE serialize = nullptr;
@@ -359,24 +358,8 @@ bool CreateTexture2DAndVerify(
     UINT height,
     const char* label)
 {
-    D3D12_HEAP_PROPERTIES heapProps{};
-    heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
-    heapProps.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
-    heapProps.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
-    heapProps.CreationNodeMask = 1u;
-    heapProps.VisibleNodeMask = 1u;
-
-    D3D12_RESOURCE_DESC desc{};
-    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    desc.Alignment = 0;
-    desc.Width = width;
-    desc.Height = height;
-    desc.DepthOrArraySize = 1u;
-    desc.MipLevels = 1u;
-    desc.Format = format;
-    desc.SampleDesc = {1u, 0u};
-    desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-    desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    const D3D12_HEAP_PROPERTIES heapProps = pc_compat::test_fixtures::HeapProps(D3D12_HEAP_TYPE_DEFAULT);
+    const D3D12_RESOURCE_DESC desc = pc_compat::test_fixtures::Texture2DDesc(width, height, format);
 
     ID3D12Resource* rawTex = nullptr;
     const HRESULT hr = device->CreateCommittedResource(
@@ -409,33 +392,7 @@ bool CreateTexture2DAndVerify(
 
 bool AcquireSystemWarpAdapter(ComPtr<IDXGIAdapter1>& outWarp)
 {
-    wchar_t path[MAX_PATH];
-    const UINT len = GetSystemDirectoryW(path, ARRAYSIZE(path));
-    constexpr wchar_t suffix[] = L"\\dxgi.dll";
-    if (len == 0 || len > ARRAYSIZE(path) - ARRAYSIZE(suffix)) {
-        return false;
-    }
-    std::wmemcpy(path + len, suffix, ARRAYSIZE(suffix));
-    HMODULE dxgi = LoadLibraryExW(path, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!dxgi) {
-        return false;
-    }
-    const auto createFactory1 = std::bit_cast<PFN_CREATE_DXGI_FACTORY_1>(
-        GetProcAddress(dxgi, "CreateDXGIFactory1"));
-    bool ok = false;
-    if (createFactory1) {
-        ComPtr<IDXGIFactory4> factory4;
-        if (SUCCEEDED(createFactory1(__uuidof(IDXGIFactory4),
-                                     reinterpret_cast<void**>(factory4.GetAddressOf()))) &&
-            factory4) {
-            ok = SUCCEEDED(factory4->EnumWarpAdapter(
-                     __uuidof(IDXGIAdapter1),
-                     reinterpret_cast<void**>(outWarp.GetAddressOf()))) &&
-                 (outWarp != nullptr);
-        }
-    }
-    FreeLibrary(dxgi);
-    return ok;
+    return pc_compat::test_fixtures::AcquireSystemWarpAdapter(outWarp);
 }
 
 bool TestScarlettGpuOnlyIndexBufferView(void* device, const FARPROC* deviceVtable, IUnknown* queue)
@@ -1459,26 +1416,19 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
     }
 
     // Exercise the real host PSO path with valid shaders rather than a mock identity.
-    const HMODULE compiler = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    const auto compile = compiler ? std::bit_cast<decltype(&D3DCompile)>(
-        GetProcAddress(compiler, "D3DCompile")) : nullptr;
-    if (!compile) {
-        if (compiler) FreeLibrary(compiler);
-        std::fputs("FAIL: system shader compiler unavailable\n", stderr);
-        return false;
-    }
     constexpr char source[] =
         "float4 vs(uint id : SV_VertexID) : SV_Position { return float4(0, 0, 0, 1); }\n"
         "float4 ps() : SV_Target { return float4(1, 0, 0, 1); }";
-    ComPtr<ID3DBlob> vs, ps;
-    const HRESULT vsHr = compile(source, sizeof(source) - 1, nullptr, nullptr, nullptr,
-        "vs", "vs_5_0", 0, 0, vs.GetAddressOf(), nullptr);
-    const HRESULT psHr = compile(source, sizeof(source) - 1, nullptr, nullptr, nullptr,
-        "ps", "ps_5_0", 0, 0, ps.GetAddressOf(), nullptr);
+    std::vector<uint8_t> vsBytes;
+    std::vector<uint8_t> psBytes;
+    const bool vsOk = pc_compat::test_fixtures::CompileHlslShaderDxbc(
+        std::string_view(source, sizeof(source) - 1u), "vs", "vs_5_0", 0u, vsBytes);
+    const bool psOk = pc_compat::test_fixtures::CompileHlslShaderDxbc(
+        std::string_view(source, sizeof(source) - 1u), "ps", "ps_5_0", 0u, psBytes);
     HRESULT hr = E_FAIL;
-    if (SUCCEEDED(vsHr) && SUCCEEDED(psHr)) {
-        put(0x18, D3D12_SHADER_BYTECODE{vs->GetBufferPointer(), vs->GetBufferSize()});
-        put(0x30, D3D12_SHADER_BYTECODE{ps->GetBufferPointer(), ps->GetBufferSize()});
+    if (vsOk && psOk) {
+        put(0x18, D3D12_SHADER_BYTECODE{vsBytes.data(), vsBytes.size()});
+        put(0x30, D3D12_SHADER_BYTECODE{psBytes.data(), psBytes.size()});
         hr = create(device, &stream, IID_PPV_ARGS(pipeline.GetAddressOf()));
     }
     const bool streamPassed = hr == S_OK && pipeline;
@@ -1495,11 +1445,11 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
     const auto createGraphicsX = std::bit_cast<CreateGraphicsX>(vtable[0x1E0 / sizeof(FARPROC)]);
     const auto createComputeX = std::bit_cast<CreateComputeX>(vtable[0x1F0 / sizeof(FARPROC)]);
     bool graphicsXPassed = false, computeXPassed = false;
-    if (SUCCEEDED(vsHr) && SUCCEEDED(psHr)) {
+    if (vsOk && psOk) {
         D3D12_GRAPHICS_PIPELINE_STATE_DESC graphics{};
         graphics.pRootSignature = root.Get();
-        graphics.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
-        graphics.PS = {ps->GetBufferPointer(), ps->GetBufferSize()};
+        graphics.VS = {vsBytes.data(), vsBytes.size()};
+        graphics.PS = {psBytes.data(), psBytes.size()};
         graphics.BlendState = blend;
         graphics.SampleMask = UINT_MAX;
         graphics.RasterizerState = raster;
@@ -1525,12 +1475,12 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
     }
 
     constexpr char computeSource[] = "[numthreads(1,1,1)] void cs() {}";
-    ComPtr<ID3DBlob> cs;
-    if (SUCCEEDED(compile(computeSource, sizeof(computeSource) - 1, nullptr, nullptr, nullptr,
-        "cs", "cs_5_0", 0, 0, cs.GetAddressOf(), nullptr))) {
+    std::vector<uint8_t> csBytes;
+    if (pc_compat::test_fixtures::CompileHlslShaderDxbc(
+        std::string_view(computeSource, sizeof(computeSource) - 1u), "cs", "cs_5_0", 0u, csBytes)) {
         D3D12_COMPUTE_PIPELINE_STATE_DESC compute{};
         compute.pRootSignature = root.Get();
-        compute.CS = {cs->GetBufferPointer(), cs->GetBufferSize()};
+        compute.CS = {csBytes.data(), csBytes.size()};
         std::array<UINT, 7> extension{};
         const HRESULT defaultHr = createComputeX(device, &compute, 1u, extension.data(),
             IID_PPV_ARGS(pipeline.GetAddressOf()));
@@ -1551,10 +1501,6 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
                 IID_PPV_ARGS(pipeline.GetAddressOf())) == E_NOTIMPL && !pipeline;
     }
     pipeline.Reset();
-    cs.Reset();
-    vs.Reset();
-    ps.Reset();
-    FreeLibrary(compiler);
     std::puts(graphicsXPassed ? "PASS: GDKX graphics extension validation" : "FAIL: GDKX graphics extension validation");
     std::puts(computeXPassed ? "PASS: GDKX compute extension round trip" : "FAIL: GDKX compute extension round trip");
     const bool passed = streamPassed && graphicsXPassed && computeXPassed;
@@ -2216,26 +2162,20 @@ bool TestScarlettStandardCommandLists(const LoadedExports& api, ID3D12Device* de
 
     // A dispatch after Reset requires the actual initial PSO to be bound.
     ComPtr<ID3D12PipelineState> pso;
-    const HMODULE compiler = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    const auto compile = compiler ? std::bit_cast<decltype(&D3DCompile)>(
-        GetProcAddress(compiler, "D3DCompile")) : nullptr;
     bool psoCreated = false;
-    if (compile) {
+    {
         constexpr char source[] = "[numthreads(1,1,1)] void cs() {}";
-        ComPtr<ID3DBlob> cs;
-        if (check(compile(source, sizeof(source) - 1, nullptr, nullptr, nullptr, "cs", "cs_5_0",
-                          0, 0, cs.GetAddressOf(), nullptr), "compile compute shader")) {
+        std::vector<uint8_t> csBytes;
+        if (pc_compat::test_fixtures::CompileHlslShaderDxbc(
+                std::string_view(source, sizeof(source) - 1u), "cs", "cs_5_0", 0u, csBytes)) {
             D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc{};
             psoDesc.pRootSignature = root.Get();
-            psoDesc.CS = {cs->GetBufferPointer(), cs->GetBufferSize()};
+            psoDesc.CS = {csBytes.data(), csBytes.size()};
             psoCreated = check(createComputeX(device, &psoDesc, 0, nullptr,
                                              IID_PPV_ARGS(pso.GetAddressOf())), "create Scarlett compute PSO");
+        } else {
+            std::fputs("FAIL: DEMO-LIST-01 system shader compiler failed\n", stderr);
         }
-    } else {
-        std::fputs("FAIL: DEMO-LIST-01 system shader compiler unavailable\n", stderr);
-    }
-    if (compiler) {
-        FreeLibrary(compiler);
     }
     if (!psoCreated) {
         return false;

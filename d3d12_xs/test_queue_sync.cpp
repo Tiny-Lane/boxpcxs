@@ -4,6 +4,8 @@
 #include "memory/scarlett_mapped_identity.h"
 #include "translated/compute_resource_access.h"
 #include "test_common_runner.h"
+#include "tests/fixtures/buffer_readback_fixture.h"
+#include "tests/fixtures/guard_clock_fixture.h"
 
 // The queue-sync executable links only the submission object. Exercise the
 // production recorders in this test TU without changing that build target.
@@ -30,25 +32,10 @@ static bool TestTextureStateAndAliasEpoch(ID3D12Device& device)
     constexpr auto copyDest = D3D12_RESOURCE_STATE_COPY_DEST;
     constexpr auto copySource = D3D12_RESOURCE_STATE_COPY_SOURCE;
     constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-    D3D12_RESOURCE_DESC desc{};
-    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    desc.Width = 16;
-    desc.Height = 16;
-    desc.DepthOrArraySize = 1;
-    desc.MipLevels = 2;
-    desc.Format = DXGI_FORMAT_R32_UINT;
-    desc.SampleDesc.Count = 1;
-    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
-        D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
-    D3D12_RESOURCE_DESC bufferDesc{};
-    bufferDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    bufferDesc.Width = 256u;
-    bufferDesc.Height = 1u;
-    bufferDesc.DepthOrArraySize = 1u;
-    bufferDesc.MipLevels = 1u;
-    bufferDesc.SampleDesc.Count = 1u;
-    bufferDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    const D3D12_RESOURCE_DESC desc = pc_compat::test_fixtures::Texture2DDesc(
+        16u, 16u, DXGI_FORMAT_R32_UINT, 2u, 1u, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    const D3D12_HEAP_PROPERTIES heap = pc_compat::test_fixtures::HeapProps(D3D12_HEAP_TYPE_DEFAULT);
+    const D3D12_RESOURCE_DESC bufferDesc = pc_compat::test_fixtures::BufferDesc(256u);
     ComPtr<ID3D12Resource> source, other, twin, buffer;
     ComPtr<ID3D12CommandAllocator> allocator;
     ComPtr<ID3D12GraphicsCommandList> list;
@@ -469,23 +456,8 @@ static bool TestFenceWaitRecovery(ID3D12Device* device)
     return ok && done->GetCompletedValue() == 2 && device->GetDeviceRemovedReason() == S_OK;
 }
 
-static double TicksToMs(LARGE_INTEGER start, LARGE_INTEGER end, LARGE_INTEGER freq) noexcept
-{
-    if (freq.QuadPart <= 0 || end.QuadPart <= start.QuadPart) return 0.0;
-    return static_cast<double>(end.QuadPart - start.QuadPart) * 1000.0 / static_cast<double>(freq.QuadPart);
-}
-
-static void SpinMicroseconds(double us, LARGE_INTEGER freq) noexcept
-{
-    if (freq.QuadPart <= 0 || us <= 0.0) return;
-    LARGE_INTEGER t0{}, now{};
-    QueryPerformanceCounter(&t0);
-    const LONGLONG targetTicks = static_cast<LONGLONG>(us * static_cast<double>(freq.QuadPart) / 1000000.0);
-    do {
-        YieldProcessor();
-        QueryPerformanceCounter(&now);
-    } while (now.QuadPart - t0.QuadPart < targetTicks);
-}
+using pc_compat::test_fixtures::SpinMicroseconds;
+using pc_compat::test_fixtures::TicksToMs;
 
 // Regression for 15.6ms frame-time lock under cross-queue title fence Wait:
 // Direct queue waits on a Compute queue title fence (entering HeldQueueHub),
@@ -962,43 +934,6 @@ static bool TestPhysicalLayoutSubmission(ID3D12Device& device, HMODULE xmem)
 
 namespace {
 
-HMODULE TryLoadXMemDll(const std::wstring& explicitPath)
-{
-    if (!explicitPath.empty()) {
-        return ::LoadLibraryW(explicitPath.c_str());
-    }
-    if (HMODULE existing = ::GetModuleHandleW(L"xmem.dll")) {
-        return existing;
-    }
-    std::vector<std::wstring> candidates;
-    wchar_t exeBuf[MAX_PATH]{};
-    const DWORD exeLen = ::GetModuleFileNameW(nullptr, exeBuf, MAX_PATH);
-    if (exeLen > 0u && exeLen < MAX_PATH) {
-        std::wstring exeDir(exeBuf, exeLen);
-        const size_t slash = exeDir.find_last_of(L"\\/");
-        if (slash != std::wstring::npos) {
-            exeDir.resize(slash + 1u);
-            candidates.push_back(exeDir + L"xmem.dll");
-            candidates.push_back(exeDir + L"..\\bin\\xmem.dll");
-            candidates.push_back(exeDir + L"..\\..\\bin\\xmem.dll");
-            candidates.push_back(exeDir + L"..\\..\\xmem\\build\\xmem.dll");
-            candidates.push_back(exeDir + L"..\\..\\..\\xmem\\build\\xmem.dll");
-        }
-    }
-    candidates.push_back(L"..\\..\\xmem\\build\\xmem.dll");
-    candidates.push_back(L"xmem.dll");
-    candidates.push_back(L"..\\bin\\xmem.dll");
-    candidates.push_back(L"..\\..\\bin\\xmem.dll");
-    candidates.push_back(L"boxpcxs\\bin\\xmem.dll");
-    candidates.push_back(L"boxpcxs\\xmem\\build\\xmem.dll");
-    for (const auto& candidate : candidates) {
-        if (HMODULE mod = ::LoadLibraryW(candidate.c_str())) {
-            return mod;
-        }
-    }
-    return nullptr;
-}
-
 using pc_compat::test_runner::CaseContext;
 using pc_compat::test_runner::CaseResult;
 
@@ -1017,7 +952,7 @@ CaseResult RunPhysicalLayoutSubmission(const CaseContext& ctx)
 {
     const std::string& xmemUtf8 = ctx.options ? ctx.options->xmemPath : std::string{};
     const std::wstring xmemWide = pc_compat::test_runner::Utf8ToWide(xmemUtf8);
-    HMODULE xmem = TryLoadXMemDll(xmemWide);
+    HMODULE xmem = pc_compat::test_fixtures::TryLoadXMemModule(xmemWide);
     if (!xmem) {
         if (!xmemUtf8.empty()) {
             std::puts("FAIL: XMem alias admission or GPU fence retention (explicit xmem.dll failed)");
@@ -1038,7 +973,7 @@ int main(int argc, char** argv)
 {
     using namespace pc_compat::test_runner;
 
-    ComPtr<ID3D12Device> device;
+    pc_compat::test_fixtures::NativeDeviceFixture deviceFixture;
     RunnerConfig cfg{};
     cfg.suiteName = "d3d12_xs_queue_sync_test";
     cfg.acceptXmemFlag = true;
@@ -1047,13 +982,10 @@ int main(int argc, char** argv)
          false, true, false, false, "Run XMem physical layout submission gate"},
     };
     cfg.beforeRun = [&](const RunOptions&, uint32_t, const std::vector<size_t>&) -> CaseResult {
-        const HMODULE d3d = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        const auto create = d3d ? std::bit_cast<decltype(&D3D12CreateDevice)>(
-            GetProcAddress(d3d, "D3D12CreateDevice")) : nullptr;
-        if (!create || FAILED(create(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.GetAddressOf())))) {
+        if (FAILED(deviceFixture.Initialize(D3D_FEATURE_LEVEL_11_0, /*keepDllPinned=*/true))) {
             return CaseResult::Blocked("failed to create D3D12 device");
         }
-        cfg.userData = device.Get();
+        cfg.userData = deviceFixture.Device();
         return CaseResult::Pass();
     };
 

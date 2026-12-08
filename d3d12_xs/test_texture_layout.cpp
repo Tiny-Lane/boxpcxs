@@ -11,6 +11,8 @@
 #include <d3d12sdklayers.h>
 #include <d3dcompiler.h>
 #include "test_common_runner.h"
+#include "tests/fixtures/buffer_readback_fixture.h"
+#include "tests/fixtures/guard_clock_fixture.h"
 #include "compute/rdna2_detile_cs.h"
 #include <array>
 #include <bit>
@@ -213,10 +215,8 @@ static pc_compat::test_runner::CaseResult CheckGpuXor(bool sdkOracle = false) {
             return CaseResult::Fail("XGCreateTextureComputer export missing from xg_xs.dll");
         }
     }
-    HMODULE dll = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    const auto create = dll ? std::bit_cast<decltype(&D3D12CreateDevice)>(GetProcAddress(dll, "D3D12CreateDevice")) : nullptr;
     ComPtr<ID3D12Device> device;
-    if (!create || FAILED(create(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.GetAddressOf()))) || !device) {
+    if (FAILED(pc_compat::test_fixtures::CreateNativeD3D12Device(device))) {
         if (sdkDll) FreeLibrary(sdkDll);
         return CaseResult::Blocked("D3D12CreateDevice failed");
     }
@@ -342,11 +342,9 @@ static pc_compat::test_runner::CaseResult CheckGpuXor(bool sdkOracle = false) {
         }
     CHECK(SUCCEEDED(list->Close()));
     ID3D12CommandList* lists[]={list.Get()}; queue->ExecuteCommandLists(1,lists);
-    CHECK(SUCCEEDED(queue->Signal(fence.Get(),1)));
-    HANDLE event=CreateEventW(nullptr,FALSE,FALSE,nullptr); CHECK(event);
-    CHECK(SUCCEEDED(fence->SetEventOnCompletion(1,event)));
-    CHECK(WaitForSingleObject(event,30000)==WAIT_OBJECT_0); CloseHandle(event);
-    CHECK(SUCCEEDED(device->GetDeviceRemovedReason()));
+    CHECK(SUCCEEDED(queue->Signal(fence.Get(), 1)));
+    CHECK(SUCCEEDED(pc_compat::test_fixtures::WaitForNativeFence(
+        fence.Get(), 1ull, 30000u, nullptr, device.Get())));
     size_t checked=0;
     for (size_t i=0;i<cases.size();++i) {
         auto& c=cases[i]; void* raw=nullptr;
@@ -754,11 +752,8 @@ static void CheckHdrAliasTwin() {
     ID3D12CommandList* lists[]{list.Get()};
     queue->ExecuteCommandLists(1, lists);
     CHECK(SUCCEEDED(queue->Signal(fence.Get(), 1)));
-    HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    CHECK(event && SUCCEEDED(fence->SetEventOnCompletion(1, event)));
-    CHECK(WaitForSingleObject(event, 30000) == WAIT_OBJECT_0);
-    CloseHandle(event);
-    CHECK(SUCCEEDED(device->GetDeviceRemovedReason()));
+    CHECK(SUCCEEDED(pc_compat::test_fixtures::WaitForNativeFence(
+        fence.Get(), 1ull, 30000u, nullptr, device.Get())));
     size_t checked = 0;
     for (const auto& c : cases) for (UINT pass = 0; pass < 2; ++pass) {
         void* raw = nullptr;
@@ -798,41 +793,12 @@ static pc_compat::test_runner::CaseResult CheckMixedUmaRead(const pc_compat::tes
     HMODULE xmem = nullptr;
     if (ctx.options && !ctx.options->xmemPath.empty()) {
         const std::wstring explicitPath = pc_compat::test_runner::Utf8ToWide(ctx.options->xmemPath);
-        xmem = LoadLibraryW(explicitPath.c_str());
+        xmem = pc_compat::test_fixtures::TryLoadXMemModule(explicitPath);
         if (!xmem) {
             return CaseResult::Fail("failed to load explicit --xmem DLL: " + ctx.options->xmemPath);
         }
     } else {
-        xmem = GetModuleHandleW(L"xmem.dll");
-        if (!xmem) {
-            std::wstring exeDir;
-            wchar_t exeBuf[MAX_PATH]{};
-            const DWORD exeLen = GetModuleFileNameW(nullptr, exeBuf, ARRAYSIZE(exeBuf));
-            if (exeLen > 0u && exeLen < ARRAYSIZE(exeBuf)) {
-                exeDir.assign(exeBuf, exeLen);
-                const size_t slash = exeDir.find_last_of(L"\\/");
-                if (slash != std::wstring::npos) {
-                    exeDir.resize(slash + 1u);
-                } else {
-                    exeDir.clear();
-                }
-            }
-            std::vector<std::wstring> candidates;
-            if (!exeDir.empty()) {
-                candidates.push_back(exeDir + L"xmem.dll");
-                candidates.push_back(exeDir + L"..\\..\\bin\\xmem.dll");
-                candidates.push_back(exeDir + L"..\\..\\xmem\\build_ninja\\xmem.dll");
-                candidates.push_back(exeDir + L"..\\..\\xmem\\build\\xmem.dll");
-            }
-            candidates.push_back(L"xmem.dll");
-            candidates.push_back(L"..\\..\\bin\\xmem.dll");
-            candidates.push_back(L"..\\..\\xmem\\build_ninja\\xmem.dll");
-            candidates.push_back(L"..\\..\\xmem\\build\\xmem.dll");
-            for (const auto& candidate : candidates) {
-                xmem = LoadLibraryW(candidate.c_str());
-                if (xmem) break;
-            }
-        }
+        xmem = pc_compat::test_fixtures::TryLoadXMemModule();
         if (!xmem) {
             return CaseResult::Skip("xmem.dll unavailable");
         }
@@ -947,71 +913,9 @@ static void CheckMultiRegionUmaIntervalCache() {
     std::puts("PASS: multi-region RO/RW UMA interval cache hits cleanly and invalidates on SEH fault");
 }
 
-// Real-GPU end-to-end verification through d3d12_xs.dll proving that unaligned
-// raw buffer SRV shadows (both direct-written and CPU-mirror-copied via
-// CopyDescriptorsSimple) and unaligned 12-byte typed R32G32B32_UINT buffer SRVs
-// (with raw-twin unaligned shadows) pre-sync real live GPU source bytes (never
-// all-zero shadows) and refresh across live GPU source buffer mutations.
-static void CheckUnalignedRawShadowGpuParity() {
-    using Microsoft::WRL::ComPtr;
-    const HMODULE xsMod = LoadLibraryExW(
-        L"d3d12_xs.dll", nullptr,
-        LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
-    CHECK(xsMod != nullptr);
-    const auto createDevice = std::bit_cast<PFN_D3D12_XBOX_CREATE_DEVICE>(
-        GetProcAddress(xsMod, "D3D12XboxCreateDevice"));
-    const auto serializeRoot = std::bit_cast<PFN_D3D12_SERIALIZE_VERSIONED_ROOT_SIGNATURE>(
-        GetProcAddress(xsMod, "D3D12SerializeVersionedRootSignature"));
-    CHECK(createDevice != nullptr && serializeRoot != nullptr);
-
-    const HMODULE compiler = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    const auto compile = compiler
-        ? std::bit_cast<decltype(&D3DCompile)>(GetProcAddress(compiler, "D3DCompile"))
-        : nullptr;
-    CHECK(compile != nullptr);
-
-    constexpr char kRawCsSrc[] =
-        "ByteAddressBuffer srcRaw : register(t0);\n"
-        "RWBuffer<uint> dstOut : register(u0);\n"
-        "[numthreads(16, 1, 1)]\n"
-        "void main(uint3 tid : SV_DispatchThreadID) {\n"
-        "    dstOut[tid.x] = srcRaw.Load(tid.x * 4);\n"
-        "}\n";
-    constexpr char kTyped3CsSrc[] =
-        "Buffer<uint3> srcTyped : register(t0);\n"
-        "RWBuffer<uint> dstOut : register(u0);\n"
-        "[numthreads(4, 1, 1)]\n"
-        "void main(uint3 tid : SV_DispatchThreadID) {\n"
-        "    uint3 v = srcTyped[tid.x];\n"
-        "    dstOut[tid.x * 3 + 0] = v.x;\n"
-        "    dstOut[tid.x * 3 + 1] = v.y;\n"
-        "    dstOut[tid.x * 3 + 2] = v.z;\n"
-        "}\n";
-    std::vector<uint8_t> csRawBytes;
-    std::vector<uint8_t> csTyped3Bytes;
-    {
-        ComPtr<ID3DBlob> csRawBlob;
-        ComPtr<ID3DBlob> csTyped3Blob;
-        CHECK(SUCCEEDED(compile(kRawCsSrc, sizeof(kRawCsSrc) - 1u, nullptr, nullptr, nullptr,
-                                "main", "cs_5_0", 0u, 0u, csRawBlob.GetAddressOf(), nullptr)) && csRawBlob);
-        CHECK(SUCCEEDED(compile(kTyped3CsSrc, sizeof(kTyped3CsSrc) - 1u, nullptr, nullptr, nullptr,
-                                "main", "cs_5_0", 0u, 0u, csTyped3Blob.GetAddressOf(), nullptr)) && csTyped3Blob);
-        csRawBytes.assign(
-            static_cast<const uint8_t*>(csRawBlob->GetBufferPointer()),
-            static_cast<const uint8_t*>(csRawBlob->GetBufferPointer()) + csRawBlob->GetBufferSize());
-        csTyped3Bytes.assign(
-            static_cast<const uint8_t*>(csTyped3Blob->GetBufferPointer()),
-            static_cast<const uint8_t*>(csTyped3Blob->GetBufferPointer()) + csTyped3Blob->GetBufferSize());
-    }
-    FreeLibrary(compiler);
-
-    D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
-    params.Version = D3D12XBOX_SCARLETT_CREATE_VERSION;
-    params.ProcessDebugFlags = D3D12XBOX_PROCESS_DEBUG_FLAG_NONE;
-    params.GraphicsCommandQueueRingSizeBytes = 1024u * 1024u;
-    void* rawDev = nullptr;
-    CHECK(SUCCEEDED(createDevice(nullptr, &params, __uuidof(ID3D12Device11), &rawDev)) && rawDev != nullptr);
-
+// Shared Scarlett d3d12_xs.dll compute-dispatch harness used by the decomposed
+// unaligned raw shadow and neutral mid-gray GPU parity suites.
+struct ScarlettComputeHarness final {
     using ReleaseFn = ULONG(STDMETHODCALLTYPE*)(void*);
     using CreateQueueFn = HRESULT(STDMETHODCALLTYPE*)(void*, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void**);
     using CreateAllocFn = HRESULT(STDMETHODCALLTYPE*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**);
@@ -1052,52 +956,249 @@ static void CheckUnalignedRawShadowGpuParity() {
     using SetComputeRootSigFn = void(STDMETHODCALLTYPE*)(void*, ID3D12RootSignature*);
     using SetComputeTableFn = void(STDMETHODCALLTYPE*)(void*, UINT, UINT64);
 
-    const FARPROC* devVt = *static_cast<const FARPROC* const*>(rawDev);
-    const auto devRelease = std::bit_cast<ReleaseFn>(devVt[2]);
-    const auto createQueue = std::bit_cast<CreateQueueFn>(devVt[0x40 / sizeof(FARPROC)]);
-    const auto createAlloc = std::bit_cast<CreateAllocFn>(devVt[0x48 / sizeof(FARPROC)]);
-    const auto createComputePso = std::bit_cast<CreateComputePsoFn>(devVt[0x58 / sizeof(FARPROC)]);
-    const auto createDescHeap = std::bit_cast<CreateDescHeapFn>(devVt[0x70 / sizeof(FARPROC)]);
-    const auto getDescInc = std::bit_cast<GetDescIncFn>(devVt[0x78 / sizeof(FARPROC)]);
-    const auto createRootSig = std::bit_cast<CreateRootSigFn>(devVt[0x80 / sizeof(FARPROC)]);
-    const auto createSrv = std::bit_cast<CreateSrvFn>(devVt[0x90 / sizeof(FARPROC)]);
-    const auto createUav = std::bit_cast<CreateUavFn>(devVt[0x98 / sizeof(FARPROC)]);
-    const auto copyDescSimple = std::bit_cast<CopyDescSimpleFn>(devVt[0xC0 / sizeof(FARPROC)]);
-    const auto createCommitted = std::bit_cast<CreateCommittedFn>(devVt[0xD8 / sizeof(FARPROC)]);
-    const auto createPlacedX = std::bit_cast<CreatePlacedXFn>(devVt[0x160 / sizeof(FARPROC)]);
-    const auto writeSrvX = std::bit_cast<WriteSrvXFn>(devVt[0x230 / sizeof(FARPROC)]);
-    const auto createListX = std::bit_cast<CreateListXFn>(devVt[0x248 / sizeof(FARPROC)]);
+    PFN_D3D12_SERIALIZE_VERSIONED_ROOT_SIGNATURE serializeRoot = nullptr;
+    void* rawDev = nullptr;
+    ReleaseFn devRelease = nullptr;
+    CreateQueueFn createQueue = nullptr;
+    CreateAllocFn createAlloc = nullptr;
+    CreateComputePsoFn createComputePso = nullptr;
+    CreateDescHeapFn createDescHeap = nullptr;
+    GetDescIncFn getDescInc = nullptr;
+    CreateRootSigFn createRootSig = nullptr;
+    CreateSrvFn createSrv = nullptr;
+    CreateUavFn createUav = nullptr;
+    CopyDescSimpleFn copyDescSimple = nullptr;
+    CreateCommittedFn createCommitted = nullptr;
+    CreatePlacedXFn createPlacedX = nullptr;
+    WriteSrvXFn writeSrvX = nullptr;
+    CreateListXFn createListX = nullptr;
 
-    void* const lazyUavMem = ::VirtualAlloc(nullptr, 65536u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    void* const staticCoalesceMem = ::VirtualAlloc(nullptr, 256u * 1024u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    CHECK(lazyUavMem != nullptr && staticCoalesceMem != nullptr);
-    {
-        auto* words = static_cast<uint32_t*>(staticCoalesceMem);
-        for (uint32_t i = 0u; i < (256u * 1024u) / sizeof(uint32_t); ++i) {
-            words[i] = 0xC0A10000u | i;
-        }
-    }
+    Microsoft::WRL::ComPtr<ID3D12CommandAllocator> alloc;
+    Microsoft::WRL::ComPtr<ID3D12Device> desktopDev;
+    Microsoft::WRL::ComPtr<IUnknown> queueUnk;
+    ExecListsFn execLists = nullptr;
+    SignalFn signalQ = nullptr;
+    Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+    UINT64 fenceVal = 0ull;
 
-    {
-        ComPtr<ID3D12CommandAllocator> alloc;
+    Microsoft::WRL::ComPtr<IUnknown> cpuHeapUnk;
+    Microsoft::WRL::ComPtr<IUnknown> visHeapUnk;
+    UINT inc = 0u;
+    SIZE_T cpuStart = 0u;
+    SIZE_T visCpuStart = 0u;
+    UINT64 visGpuStart = 0ull;
+
+    void* rawList = nullptr;
+    ReleaseFn clRelease = nullptr;
+    CloseFn clClose = nullptr;
+    ResetListFn clReset = nullptr;
+    DispatchFn clDispatch = nullptr;
+    CopyBufFn clCopyBuf = nullptr;
+    SetPsoFn clSetPso = nullptr;
+    BarrierFn clBarrier = nullptr;
+    SetHeapsFn clSetHeaps = nullptr;
+    SetComputeRootSigFn clSetRoot = nullptr;
+    SetComputeTableFn clSetTable = nullptr;
+
+    void Initialize(UINT visHeapCount, UINT cpuHeapCount = 0u, bool closeInitialList = false) {
+        const HMODULE xsMod = LoadLibraryExW(
+            L"d3d12_xs.dll", nullptr,
+            LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+        CHECK(xsMod != nullptr);
+        const auto createDevice = std::bit_cast<PFN_D3D12_XBOX_CREATE_DEVICE>(
+            GetProcAddress(xsMod, "D3D12XboxCreateDevice"));
+        serializeRoot = std::bit_cast<PFN_D3D12_SERIALIZE_VERSIONED_ROOT_SIGNATURE>(
+            GetProcAddress(xsMod, "D3D12SerializeVersionedRootSignature"));
+        CHECK(createDevice != nullptr && serializeRoot != nullptr);
+
+        D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
+        params.Version = D3D12XBOX_SCARLETT_CREATE_VERSION;
+        params.ProcessDebugFlags = D3D12XBOX_PROCESS_DEBUG_FLAG_NONE;
+        params.GraphicsCommandQueueRingSizeBytes = 1024u * 1024u;
+        CHECK(SUCCEEDED(createDevice(nullptr, &params, __uuidof(ID3D12Device11), &rawDev)) && rawDev != nullptr);
+
+        const FARPROC* devVt = *static_cast<const FARPROC* const*>(rawDev);
+        devRelease = std::bit_cast<ReleaseFn>(devVt[2]);
+        createQueue = std::bit_cast<CreateQueueFn>(devVt[0x40 / sizeof(FARPROC)]);
+        createAlloc = std::bit_cast<CreateAllocFn>(devVt[0x48 / sizeof(FARPROC)]);
+        createComputePso = std::bit_cast<CreateComputePsoFn>(devVt[0x58 / sizeof(FARPROC)]);
+        createDescHeap = std::bit_cast<CreateDescHeapFn>(devVt[0x70 / sizeof(FARPROC)]);
+        getDescInc = std::bit_cast<GetDescIncFn>(devVt[0x78 / sizeof(FARPROC)]);
+        createRootSig = std::bit_cast<CreateRootSigFn>(devVt[0x80 / sizeof(FARPROC)]);
+        createSrv = std::bit_cast<CreateSrvFn>(devVt[0x90 / sizeof(FARPROC)]);
+        createUav = std::bit_cast<CreateUavFn>(devVt[0x98 / sizeof(FARPROC)]);
+        copyDescSimple = std::bit_cast<CopyDescSimpleFn>(devVt[0xC0 / sizeof(FARPROC)]);
+        createCommitted = std::bit_cast<CreateCommittedFn>(devVt[0xD8 / sizeof(FARPROC)]);
+        createPlacedX = std::bit_cast<CreatePlacedXFn>(devVt[0x160 / sizeof(FARPROC)]);
+        writeSrvX = std::bit_cast<WriteSrvXFn>(devVt[0x230 / sizeof(FARPROC)]);
+        createListX = std::bit_cast<CreateListXFn>(devVt[0x248 / sizeof(FARPROC)]);
+
         CHECK(SUCCEEDED(createAlloc(rawDev, D3D12_COMMAND_LIST_TYPE_DIRECT,
                                     IID_PPV_ARGS(alloc.GetAddressOf()))) && alloc);
-        ComPtr<ID3D12Device> desktopDev;
         CHECK(SUCCEEDED(alloc->GetDevice(IID_PPV_ARGS(desktopDev.GetAddressOf()))) && desktopDev);
 
         const D3D12_COMMAND_QUEUE_DESC qDesc{
             D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL,
             D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
-        ComPtr<IUnknown> queueUnk;
         CHECK(SUCCEEDED(createQueue(rawDev, &qDesc, __uuidof(ID3D12CommandQueue),
                                     reinterpret_cast<void**>(queueUnk.GetAddressOf()))) && queueUnk);
         const FARPROC* qVt = *reinterpret_cast<const FARPROC* const*>(queueUnk.Get());
-        const auto execLists = std::bit_cast<ExecListsFn>(qVt[0x50 / sizeof(FARPROC)]);
-        const auto signalQ = std::bit_cast<SignalFn>(qVt[0x80 / sizeof(FARPROC)]);
-
-        ComPtr<ID3D12Fence> fence;
+        execLists = std::bit_cast<ExecListsFn>(qVt[0x50 / sizeof(FARPROC)]);
+        signalQ = std::bit_cast<SignalFn>(qVt[0x80 / sizeof(FARPROC)]);
         CHECK(SUCCEEDED(desktopDev->CreateFence(0ull, D3D12_FENCE_FLAG_NONE,
                                                 IID_PPV_ARGS(fence.GetAddressOf()))) && fence);
+
+        inc = getDescInc(rawDev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        CHECK(inc != 0u);
+        if (cpuHeapCount > 0u) {
+            const D3D12_DESCRIPTOR_HEAP_DESC cpuHeapDesc{
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, cpuHeapCount, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0u};
+            CHECK(SUCCEEDED(createDescHeap(rawDev, &cpuHeapDesc, __uuidof(ID3D12DescriptorHeap),
+                                           reinterpret_cast<void**>(cpuHeapUnk.GetAddressOf()))) && cpuHeapUnk);
+            const FARPROC* cpuHeapVt = *reinterpret_cast<const FARPROC* const*>(cpuHeapUnk.Get());
+            cpuStart = std::bit_cast<HeapCpuStartFn>(cpuHeapVt[9])(cpuHeapUnk.Get());
+            CHECK(cpuStart != 0u);
+        }
+        const D3D12_DESCRIPTOR_HEAP_DESC visHeapDesc{
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, visHeapCount, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+        CHECK(SUCCEEDED(createDescHeap(rawDev, &visHeapDesc, __uuidof(ID3D12DescriptorHeap),
+                                       reinterpret_cast<void**>(visHeapUnk.GetAddressOf()))) && visHeapUnk);
+        const FARPROC* visHeapVt = *reinterpret_cast<const FARPROC* const*>(visHeapUnk.Get());
+        visCpuStart = std::bit_cast<HeapCpuStartFn>(visHeapVt[9])(visHeapUnk.Get());
+        visGpuStart = std::bit_cast<HeapGpuStartFn>(visHeapVt[10])(visHeapUnk.Get());
+        CHECK(visCpuStart != 0u && visGpuStart != 0ull);
+
+        const ScarlettCommandListDesc listDesc{D3D12_COMMAND_LIST_TYPE_DIRECT, 6u, 1u, 0u};
+        CHECK(SUCCEEDED(createListX(rawDev, &listDesc, alloc.Get(), nullptr,
+                                    __uuidof(ID3D12GraphicsCommandList), &rawList)) && rawList != nullptr);
+        const FARPROC* clVt = *static_cast<const FARPROC* const*>(rawList);
+        clRelease = std::bit_cast<ReleaseFn>(clVt[2]);
+        clClose = std::bit_cast<CloseFn>(clVt[0x48 / sizeof(FARPROC)]);
+        clReset = std::bit_cast<ResetListFn>(clVt[0x50 / sizeof(FARPROC)]);
+        clDispatch = std::bit_cast<DispatchFn>(clVt[0x70 / sizeof(FARPROC)]);
+        clCopyBuf = std::bit_cast<CopyBufFn>(clVt[0x78 / sizeof(FARPROC)]);
+        clSetPso = std::bit_cast<SetPsoFn>(clVt[0xC8 / sizeof(FARPROC)]);
+        clBarrier = std::bit_cast<BarrierFn>(clVt[0xD0 / sizeof(FARPROC)]);
+        clSetHeaps = std::bit_cast<SetHeapsFn>(clVt[0x100 / sizeof(FARPROC)]);
+        clSetRoot = std::bit_cast<SetComputeRootSigFn>(clVt[0x108 / sizeof(FARPROC)]);
+        clSetTable = std::bit_cast<SetComputeTableFn>(clVt[0x118 / sizeof(FARPROC)]);
+        if (closeInitialList) {
+            CHECK(SUCCEEDED(clClose(rawList)));
+        }
+    }
+
+    D3D12_CPU_DESCRIPTOR_HANDLE CpuAt(UINT s) const noexcept {
+        return D3D12_CPU_DESCRIPTOR_HANDLE{cpuStart + SIZE_T{s} * inc};
+    }
+    D3D12_CPU_DESCRIPTOR_HANDLE VisCpuAt(UINT s) const noexcept {
+        return D3D12_CPU_DESCRIPTOR_HANDLE{visCpuStart + SIZE_T{s} * inc};
+    }
+    UINT64 VisGpuAt(UINT s) const noexcept { return visGpuStart + UINT64{s} * inc; }
+    ID3D12DescriptorHeap* VisHeapArg() const noexcept {
+        return reinterpret_cast<ID3D12DescriptorHeap*>(visHeapUnk.Get());
+    }
+
+    void MakeBuffer(D3D12_HEAP_TYPE heapType, UINT64 bytes, D3D12_RESOURCE_FLAGS flags,
+                    D3D12_RESOURCE_STATES initState, Microsoft::WRL::ComPtr<ID3D12Resource>& outRes) const {
+        const D3D12_HEAP_PROPERTIES hp = pc_compat::test_fixtures::HeapProps(heapType);
+        const D3D12_RESOURCE_DESC rd = pc_compat::test_fixtures::BufferDesc(bytes, flags);
+        CHECK(SUCCEEDED(createCommitted(rawDev, &hp, D3D12_HEAP_FLAG_NONE, &rd, initState,
+                                        nullptr, IID_PPV_ARGS(outRes.GetAddressOf()))) && outRes);
+    }
+
+    void CreateRootSig(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC& desc,
+                       Microsoft::WRL::ComPtr<ID3D12RootSignature>& outSig) const {
+        Microsoft::WRL::ComPtr<ID3DBlob> blob;
+        CHECK(SUCCEEDED(serializeRoot(&desc, blob.GetAddressOf(), nullptr)) && blob);
+        CHECK(SUCCEEDED(createRootSig(rawDev, 0u, blob->GetBufferPointer(), blob->GetBufferSize(),
+                                      IID_PPV_ARGS(outSig.GetAddressOf()))) && outSig);
+    }
+
+    void CreateComputePso(ID3D12RootSignature* rootSig, const std::vector<uint8_t>& csBytes,
+                          Microsoft::WRL::ComPtr<ID3D12PipelineState>& outPso) const {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc{};
+        psoDesc.pRootSignature = rootSig;
+        psoDesc.CS = {csBytes.data(), csBytes.size()};
+        CHECK(SUCCEEDED(createComputePso(rawDev, &psoDesc, IID_PPV_ARGS(outPso.GetAddressOf()))) && outPso);
+    }
+
+    void ResetRecording() const {
+        CHECK(SUCCEEDED(alloc->Reset()));
+        CHECK(SUCCEEDED(clReset(rawList, alloc.Get(), nullptr)));
+    }
+
+    void CloseExecuteAndWait() {
+        CHECK(SUCCEEDED(clClose(rawList)));
+        ID3D12CommandList* execArr[1]{reinterpret_cast<ID3D12CommandList*>(rawList)};
+        execLists(queueUnk.Get(), 1u, execArr);
+        ++fenceVal;
+        CHECK(SUCCEEDED(signalQ(queueUnk.Get(), fence.Get(), fenceVal)));
+        CHECK(SUCCEEDED(pc_compat::WaitForFenceProgress(fence.Get(), fenceVal, 5000u)));
+    }
+
+    void ReleaseList() {
+        if (rawList) {
+            clRelease(rawList);
+            rawList = nullptr;
+        }
+    }
+
+    void TeardownAndCheckZeroLeaks() {
+        ReleaseList();
+        visHeapUnk.Reset();
+        cpuHeapUnk.Reset();
+        fence.Reset();
+        queueUnk.Reset();
+        desktopDev.Reset();
+        alloc.Reset();
+        if (rawDev) {
+            CHECK(devRelease(rawDev) == 0u);
+            rawDev = nullptr;
+        }
+    }
+};
+
+// Shared fixture for the 3 decomposed unaligned raw / 12-byte typed shadow GPU parity cases.
+struct RawShadowComputeEnv final {
+    static constexpr UINT64 kSrcBytes = 4096ull;
+    static constexpr UINT64 kOutBytes = 256ull;
+
+    ScarlettComputeHarness h;
+    Microsoft::WRL::ComPtr<ID3D12RootSignature> rootSig;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> psoRaw;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> psoTyped3;
+    Microsoft::WRL::ComPtr<ID3D12Resource> uploadBuf;
+    Microsoft::WRL::ComPtr<ID3D12Resource> srcBuf;
+    Microsoft::WRL::ComPtr<ID3D12Resource> outBuf;
+    Microsoft::WRL::ComPtr<ID3D12Resource> rbBuf;
+    D3D12_RESOURCE_BARRIER uavBarrier{};
+
+    void Initialize(bool closeInitialList = false) {
+        constexpr char kRawCsSrc[] =
+            "ByteAddressBuffer srcRaw : register(t0);\n"
+            "RWBuffer<uint> dstOut : register(u0);\n"
+            "[numthreads(16, 1, 1)]\n"
+            "void main(uint3 tid : SV_DispatchThreadID) {\n"
+            "    dstOut[tid.x] = srcRaw.Load(tid.x * 4);\n"
+            "}\n";
+        constexpr char kTyped3CsSrc[] =
+            "Buffer<uint3> srcTyped : register(t0);\n"
+            "RWBuffer<uint> dstOut : register(u0);\n"
+            "[numthreads(4, 1, 1)]\n"
+            "void main(uint3 tid : SV_DispatchThreadID) {\n"
+            "    uint3 v = srcTyped[tid.x];\n"
+            "    dstOut[tid.x * 3 + 0] = v.x;\n"
+            "    dstOut[tid.x * 3 + 1] = v.y;\n"
+            "    dstOut[tid.x * 3 + 2] = v.z;\n"
+            "}\n";
+        std::vector<uint8_t> csRawBytes;
+        std::vector<uint8_t> csTyped3Bytes;
+        CHECK(pc_compat::test_fixtures::CompileHlslShaderDxbc(
+            std::string_view(kRawCsSrc, sizeof(kRawCsSrc) - 1u), "main", "cs_5_0", 0u, csRawBytes));
+        CHECK(pc_compat::test_fixtures::CompileHlslShaderDxbc(
+            std::string_view(kTyped3CsSrc, sizeof(kTyped3CsSrc) - 1u), "main", "cs_5_0", 0u, csTyped3Bytes));
+
+        h.Initialize(64u, 16u, closeInitialList);
 
         D3D12_DESCRIPTOR_RANGE ranges[2]{};
         ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
@@ -1116,805 +1217,519 @@ static void CheckUnalignedRawShadowGpuParity() {
         rootDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_0;
         rootDesc.Desc_1_0.NumParameters = 2u;
         rootDesc.Desc_1_0.pParameters = rootParams;
-        ComPtr<ID3DBlob> rootBlob;
-        ComPtr<ID3D12RootSignature> rootSig;
-        CHECK(SUCCEEDED(serializeRoot(&rootDesc, rootBlob.GetAddressOf(), nullptr)) && rootBlob);
-        CHECK(SUCCEEDED(createRootSig(rawDev, 0u, rootBlob->GetBufferPointer(), rootBlob->GetBufferSize(),
-                                      IID_PPV_ARGS(rootSig.GetAddressOf()))) && rootSig);
+        h.CreateRootSig(rootDesc, rootSig);
+        h.CreateComputePso(rootSig.Get(), csRawBytes, psoRaw);
+        h.CreateComputePso(rootSig.Get(), csTyped3Bytes, psoTyped3);
 
-        D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc{};
-        psoDesc.pRootSignature = rootSig.Get();
-        psoDesc.CS = {csRawBytes.data(), csRawBytes.size()};
-        ComPtr<ID3D12PipelineState> psoRaw;
-        CHECK(SUCCEEDED(createComputePso(rawDev, &psoDesc, IID_PPV_ARGS(psoRaw.GetAddressOf()))) && psoRaw);
+        h.MakeBuffer(D3D12_HEAP_TYPE_UPLOAD, kSrcBytes, D3D12_RESOURCE_FLAG_NONE,
+                     D3D12_RESOURCE_STATE_GENERIC_READ, uploadBuf);
+        h.MakeBuffer(D3D12_HEAP_TYPE_DEFAULT, kSrcBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                     D3D12_RESOURCE_STATE_COMMON, srcBuf);
+        h.MakeBuffer(D3D12_HEAP_TYPE_DEFAULT, kOutBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                     D3D12_RESOURCE_STATE_COMMON, outBuf);
+        h.MakeBuffer(D3D12_HEAP_TYPE_READBACK, kOutBytes, D3D12_RESOURCE_FLAG_NONE,
+                     D3D12_RESOURCE_STATE_COPY_DEST, rbBuf);
 
-        psoDesc.CS = {csTyped3Bytes.data(), csTyped3Bytes.size()};
-        ComPtr<ID3D12PipelineState> psoTyped3;
-        CHECK(SUCCEEDED(createComputePso(rawDev, &psoDesc, IID_PPV_ARGS(psoTyped3.GetAddressOf()))) && psoTyped3);
-
-        auto makeBuf = [&](D3D12_HEAP_TYPE heapType, UINT64 bytes, D3D12_RESOURCE_FLAGS flags,
-                           D3D12_RESOURCE_STATES initState, ComPtr<ID3D12Resource>& outRes) {
-            const D3D12_HEAP_PROPERTIES hp{
-                heapType, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
-            const D3D12_RESOURCE_DESC rd{
-                D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, bytes, 1u, 1u, 1u,
-                DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, flags};
-            CHECK(SUCCEEDED(createCommitted(rawDev, &hp, D3D12_HEAP_FLAG_NONE, &rd, initState,
-                                            nullptr, IID_PPV_ARGS(outRes.GetAddressOf()))) && outRes);
-        };
-        constexpr UINT64 kSrcBytes = 4096ull;
-        constexpr UINT64 kOutBytes = 256ull;
-        ComPtr<ID3D12Resource> uploadBuf, srcBuf, outBuf, rbBuf;
-        makeBuf(D3D12_HEAP_TYPE_UPLOAD, kSrcBytes, D3D12_RESOURCE_FLAG_NONE,
-                D3D12_RESOURCE_STATE_GENERIC_READ, uploadBuf);
-        makeBuf(D3D12_HEAP_TYPE_DEFAULT, kSrcBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_COMMON, srcBuf);
-        makeBuf(D3D12_HEAP_TYPE_DEFAULT, kOutBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_COMMON, outBuf);
-        makeBuf(D3D12_HEAP_TYPE_READBACK, kOutBytes, D3D12_RESOURCE_FLAG_NONE,
-                D3D12_RESOURCE_STATE_COPY_DEST, rbBuf);
-
-        auto writeUploadPattern = [&](uint32_t tag) {
-            void* mapped = nullptr;
-            const D3D12_RANGE noRead{0u, 0u};
-            CHECK(SUCCEEDED(uploadBuf->Map(0u, &noRead, &mapped)) && mapped != nullptr);
-            auto* words = static_cast<uint32_t*>(mapped);
-            for (uint32_t k = 0u; k < static_cast<uint32_t>(kSrcBytes / sizeof(uint32_t)); ++k) {
-                words[k] = tag | k;
-            }
-            const D3D12_RANGE written{0u, static_cast<SIZE_T>(kSrcBytes)};
-            uploadBuf->Unmap(0u, &written);
-        };
-        writeUploadPattern(0xA55A0000u);
-
-        const D3D12_DESCRIPTOR_HEAP_DESC cpuHeapDesc{
-            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 16u, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0u};
-        const D3D12_DESCRIPTOR_HEAP_DESC visHeapDesc{
-            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 64u, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
-        ComPtr<IUnknown> cpuHeapUnk, visHeapUnk;
-        CHECK(SUCCEEDED(createDescHeap(rawDev, &cpuHeapDesc, __uuidof(ID3D12DescriptorHeap),
-                                       reinterpret_cast<void**>(cpuHeapUnk.GetAddressOf()))) && cpuHeapUnk);
-        CHECK(SUCCEEDED(createDescHeap(rawDev, &visHeapDesc, __uuidof(ID3D12DescriptorHeap),
-                                       reinterpret_cast<void**>(visHeapUnk.GetAddressOf()))) && visHeapUnk);
-        const UINT inc = getDescInc(rawDev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        CHECK(inc != 0u);
-        const FARPROC* cpuHeapVt = *reinterpret_cast<const FARPROC* const*>(cpuHeapUnk.Get());
-        const FARPROC* visHeapVt = *reinterpret_cast<const FARPROC* const*>(visHeapUnk.Get());
-        const SIZE_T cpuStart = std::bit_cast<HeapCpuStartFn>(cpuHeapVt[9])(cpuHeapUnk.Get());
-        const SIZE_T visCpuStart = std::bit_cast<HeapCpuStartFn>(visHeapVt[9])(visHeapUnk.Get());
-        const UINT64 visGpuStart = std::bit_cast<HeapGpuStartFn>(visHeapVt[10])(visHeapUnk.Get());
-        CHECK(cpuStart != 0u && visCpuStart != 0u && visGpuStart != 0ull);
-
-        const auto cpuAt = [&](UINT s) noexcept { return D3D12_CPU_DESCRIPTOR_HANDLE{cpuStart + SIZE_T{s} * inc}; };
-        const auto visCpuAt = [&](UINT s) noexcept { return D3D12_CPU_DESCRIPTOR_HANDLE{visCpuStart + SIZE_T{s} * inc}; };
-        const auto visGpuAt = [&](UINT s) noexcept { return visGpuStart + UINT64{s} * inc; };
-
-        // Slot 0 (direct write): unaligned raw buffer SRV at byte offset 20 (FirstElement=5, not 16B aligned).
-        D3D12_SHADER_RESOURCE_VIEW_DESC rawSrv0{};
-        rawSrv0.Format = DXGI_FORMAT_R32_TYPELESS;
-        rawSrv0.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-        rawSrv0.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        rawSrv0.Buffer.FirstElement = 5u;
-        rawSrv0.Buffer.NumElements = 16u;
-        rawSrv0.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
-        createSrv(rawDev, srcBuf.Get(), &rawSrv0, visCpuAt(0u));
-
-        // Slot 2 (CPU-mirror copied via CopyDescriptorsSimple): unaligned raw buffer SRV at byte offset 28.
-        D3D12_SHADER_RESOURCE_VIEW_DESC rawSrv1 = rawSrv0;
-        rawSrv1.Buffer.FirstElement = 7u;
-        createSrv(rawDev, srcBuf.Get(), &rawSrv1, cpuAt(0u));
-        copyDescSimple(rawDev, 1u, visCpuAt(2u), cpuAt(0u), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-
-        // Slot 3 (CPU-mirror copied): 12-byte typed R32G32B32_UINT SRV at byte offset 12 (unaligned raw twin).
-        D3D12_SHADER_RESOURCE_VIEW_DESC typedSrv0{};
-        typedSrv0.Format = DXGI_FORMAT_R32G32B32_UINT;
-        typedSrv0.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-        typedSrv0.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        typedSrv0.Buffer.FirstElement = 1u;
-        typedSrv0.Buffer.NumElements = 4u;
-        createSrv(rawDev, srcBuf.Get(), &typedSrv0, cpuAt(1u));
-        copyDescSimple(rawDev, 1u, visCpuAt(3u), cpuAt(1u), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-
-        // Slot 4 (direct write): 12-byte typed R32G32B32_UINT SRV at byte offset 36 (unaligned raw twin).
-        D3D12_SHADER_RESOURCE_VIEW_DESC typedSrv1 = typedSrv0;
-        typedSrv1.Buffer.FirstElement = 3u;
-        createSrv(rawDev, srcBuf.Get(), &typedSrv1, visCpuAt(4u));
-
-        // Output UAV slices in slots 1, 5, 6, 7.
-        auto writeOutUav = [&](UINT slot, UINT firstElem, UINT numElems) {
-            D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
-            uav.Format = DXGI_FORMAT_R32_UINT;
-            uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-            uav.Buffer.FirstElement = firstElem;
-            uav.Buffer.NumElements = numElems;
-            createUav(rawDev, outBuf.Get(), nullptr, &uav, visCpuAt(slot));
-        };
-        writeOutUav(1u, 0u, 16u);
-        writeOutUav(5u, 16u, 16u);
-        writeOutUav(6u, 32u, 12u);
-        writeOutUav(7u, 44u, 12u);
-
-        // Use CreateCommandListX(flags=6) so the list binds the full Scarlett compute/graphics
-        // recording vtable (VTableSetComputeRootDescriptorTableX + VTableDispatchX -> RecordUavShadowPreSync).
-        const ScarlettCommandListDesc listDesc{D3D12_COMMAND_LIST_TYPE_DIRECT, 6u, 1u, 0u};
-        void* rawList = nullptr;
-        CHECK(SUCCEEDED(createListX(rawDev, &listDesc, alloc.Get(), nullptr,
-                                    __uuidof(ID3D12GraphicsCommandList), &rawList)) && rawList != nullptr);
-        const FARPROC* clVt = *static_cast<const FARPROC* const*>(rawList);
-        const auto clRelease = std::bit_cast<ReleaseFn>(clVt[2]);
-        const auto clClose = std::bit_cast<CloseFn>(clVt[0x48 / sizeof(FARPROC)]);
-        const auto clReset = std::bit_cast<ResetListFn>(clVt[0x50 / sizeof(FARPROC)]);
-        const auto clDispatch = std::bit_cast<DispatchFn>(clVt[0x70 / sizeof(FARPROC)]);
-        const auto clCopyBuf = std::bit_cast<CopyBufFn>(clVt[0x78 / sizeof(FARPROC)]);
-        const auto clSetPso = std::bit_cast<SetPsoFn>(clVt[0xC8 / sizeof(FARPROC)]);
-        const auto clBarrier = std::bit_cast<BarrierFn>(clVt[0xD0 / sizeof(FARPROC)]);
-        const auto clSetHeaps = std::bit_cast<SetHeapsFn>(clVt[0x100 / sizeof(FARPROC)]);
-        const auto clSetRoot = std::bit_cast<SetComputeRootSigFn>(clVt[0x108 / sizeof(FARPROC)]);
-        const auto clSetTable = std::bit_cast<SetComputeTableFn>(clVt[0x118 / sizeof(FARPROC)]);
-
-        auto* visHeapArg = reinterpret_cast<ID3D12DescriptorHeap*>(visHeapUnk.Get());
-        D3D12_RESOURCE_BARRIER uavBarrier{};
+        uavBarrier = {};
         uavBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
         uavBarrier.UAV.pResource = outBuf.Get();
-
-        // Pass 1: upload 0xA55A0000|k -> dispatch all 4 views -> verify non-zero exact bytes.
-        clCopyBuf(rawList, srcBuf.Get(), 0ull, uploadBuf.Get(), 0ull, kSrcBytes);
-        clSetHeaps(rawList, 1u, &visHeapArg);
-        clSetRoot(rawList, rootSig.Get());
-        clSetPso(rawList, psoRaw.Get());
-        clSetTable(rawList, 0u, visGpuAt(0u));
-        clSetTable(rawList, 1u, visGpuAt(1u));
-        clDispatch(rawList, 1u, 1u, 1u);
-        clSetTable(rawList, 0u, visGpuAt(2u));
-        clSetTable(rawList, 1u, visGpuAt(5u));
-        clDispatch(rawList, 1u, 1u, 1u);
-        clSetPso(rawList, psoTyped3.Get());
-        clSetTable(rawList, 0u, visGpuAt(3u));
-        clSetTable(rawList, 1u, visGpuAt(6u));
-        clDispatch(rawList, 1u, 1u, 1u);
-        clSetTable(rawList, 0u, visGpuAt(4u));
-        clSetTable(rawList, 1u, visGpuAt(7u));
-        clDispatch(rawList, 1u, 1u, 1u);
-        clBarrier(rawList, 1u, &uavBarrier);
-        clCopyBuf(rawList, rbBuf.Get(), 0ull, outBuf.Get(), 0ull, kOutBytes);
-        CHECK(SUCCEEDED(clClose(rawList)));
-
-        ID3D12CommandList* execArr[1]{reinterpret_cast<ID3D12CommandList*>(rawList)};
-        execLists(queueUnk.Get(), 1u, execArr);
-        CHECK(SUCCEEDED(signalQ(queueUnk.Get(), fence.Get(), 1ull)));
-        CHECK(SUCCEEDED(pc_compat::WaitForFenceProgress(fence.Get(), 1ull, 5000u)));
-
-        auto readbackWords = [&](std::vector<uint32_t>& outWords) {
-            void* mapped = nullptr;
-            const D3D12_RANGE rd{0u, static_cast<SIZE_T>(kOutBytes)};
-            CHECK(SUCCEEDED(rbBuf->Map(0u, &rd, &mapped)) && mapped != nullptr);
-            outWords.resize(static_cast<size_t>(kOutBytes / sizeof(uint32_t)));
-            std::memcpy(outWords.data(), mapped, static_cast<size_t>(kOutBytes));
-            const D3D12_RANGE noWrite{0u, 0u};
-            rbBuf->Unmap(0u, &noWrite);
-        };
-        std::vector<uint32_t> pass1;
-        readbackWords(pass1);
-        for (uint32_t k = 0u; k < 16u; ++k) {
-            CHECK(pass1[0u + k] == (0xA55A0000u | (5u + k)));
-            CHECK(pass1[16u + k] == (0xA55A0000u | (7u + k)));
-        }
-        for (uint32_t k = 0u; k < 12u; ++k) {
-            CHECK(pass1[32u + k] == (0xA55A0000u | (3u + k)));
-            CHECK(pass1[44u + k] == (0xA55A0000u | (9u + k)));
-        }
-
-        // Pass 2: mutate live GPU srcBuf to 0xBEEF0000|k and re-dispatch with the exact same
-        // descriptors to prove RecordUavShadowPreSync re-syncs updated source bytes into shadows.
-        writeUploadPattern(0xBEEF0000u);
-        CHECK(SUCCEEDED(alloc->Reset()));
-        CHECK(SUCCEEDED(clReset(rawList, alloc.Get(), nullptr)));
-        clCopyBuf(rawList, srcBuf.Get(), 0ull, uploadBuf.Get(), 0ull, kSrcBytes);
-        clSetHeaps(rawList, 1u, &visHeapArg);
-        clSetRoot(rawList, rootSig.Get());
-        clSetPso(rawList, psoRaw.Get());
-        clSetTable(rawList, 0u, visGpuAt(0u));
-        clSetTable(rawList, 1u, visGpuAt(1u));
-        clDispatch(rawList, 1u, 1u, 1u);
-        clSetTable(rawList, 0u, visGpuAt(2u));
-        clSetTable(rawList, 1u, visGpuAt(5u));
-        clDispatch(rawList, 1u, 1u, 1u);
-        clBarrier(rawList, 1u, &uavBarrier);
-        clCopyBuf(rawList, rbBuf.Get(), 0ull, outBuf.Get(), 0ull, kOutBytes);
-        CHECK(SUCCEEDED(clClose(rawList)));
-
-        execLists(queueUnk.Get(), 1u, execArr);
-        CHECK(SUCCEEDED(signalQ(queueUnk.Get(), fence.Get(), 2ull)));
-        CHECK(SUCCEEDED(pc_compat::WaitForFenceProgress(fence.Get(), 2ull, 5000u)));
-
-        std::vector<uint32_t> pass2;
-        readbackWords(pass2);
-        for (uint32_t k = 0u; k < 16u; ++k) {
-            CHECK(pass2[0u + k] == (0xBEEF0000u | (5u + k)));
-            CHECK(pass2[16u + k] == (0xBEEF0000u | (7u + k)));
-        }
-
-        // Pass 3: overflow ring heap (1,000,000 logical descriptors -> dynamicPool_ splits
-        // directLimit to 606,783, so slots >= 700,000 are guaranteed overflow slots >= directLimit)
-        // exercising:
-        // (a) OverflowDescriptorCache miss + cross-slot ring-buffer content-keyed hit,
-        // (b) live GPU source mutation coherence on cached overflow shadow entries, and
-        // (c) >512 simultaneous unaligned raw buffer shadows (600 distinct unaligned offsets)
-        //     in the 16-shard 4,096-entry UnalignedRawBufferShadowPool.
-        {
-            const D3D12_DESCRIPTOR_HEAP_DESC ovHeapDesc{
-                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_2,
-                D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
-            ComPtr<IUnknown> ovHeapUnk;
-            CHECK(SUCCEEDED(createDescHeap(rawDev, &ovHeapDesc, __uuidof(ID3D12DescriptorHeap),
-                                           reinterpret_cast<void**>(ovHeapUnk.GetAddressOf()))) && ovHeapUnk);
-            const FARPROC* ovHeapVt = *reinterpret_cast<const FARPROC* const*>(ovHeapUnk.Get());
-            const SIZE_T ovCpuStart = std::bit_cast<HeapCpuStartFn>(ovHeapVt[9])(ovHeapUnk.Get());
-            const UINT64 ovGpuStart = std::bit_cast<HeapGpuStartFn>(ovHeapVt[10])(ovHeapUnk.Get());
-            CHECK(ovCpuStart != 0u && ovGpuStart != 0ull);
-            const auto ovCpuAt = [&](UINT s) noexcept {
-                return D3D12_CPU_DESCRIPTOR_HANDLE{ovCpuStart + SIZE_T{s} * inc};
-            };
-            const auto ovGpuAt = [&](UINT s) noexcept {
-                return ovGpuStart + UINT64{s} * inc;
-            };
-            auto writeOvOutUav = [&](UINT slot, UINT firstElem, UINT numElems) {
-                D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
-                uav.Format = DXGI_FORMAT_R32_UINT;
-                uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-                uav.Buffer.FirstElement = firstElem;
-                uav.Buffer.NumElements = numElems;
-                createUav(rawDev, outBuf.Get(), nullptr, &uav, ovCpuAt(slot));
-            };
-
-            // Copy identical unaligned raw SRV (offset 28) and 12B typed SRV (offset 12)
-            // into two disjoint overflow slots to verify cross-slot content-keyed reuse.
-            constexpr UINT kOvSlotRawA = 700000u;
-            constexpr UINT kOvSlotRawB = 700100u;
-            constexpr UINT kOvSlotTypA = 700002u;
-            constexpr UINT kOvSlotTypB = 700102u;
-            copyDescSimple(rawDev, 1u, ovCpuAt(kOvSlotRawA), cpuAt(0u), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            copyDescSimple(rawDev, 1u, ovCpuAt(kOvSlotRawB), cpuAt(0u), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            copyDescSimple(rawDev, 1u, ovCpuAt(kOvSlotTypA), cpuAt(1u), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            copyDescSimple(rawDev, 1u, ovCpuAt(kOvSlotTypB), cpuAt(1u), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            writeOvOutUav(kOvSlotRawA + 1u, 0u, 16u);
-            writeOvOutUav(kOvSlotRawB + 1u, 16u, 16u);
-            writeOvOutUav(kOvSlotTypA + 1u, 32u, 12u);
-            writeOvOutUav(kOvSlotTypB + 1u, 44u, 12u);
-
-            // Populate 600 distinct unaligned raw buffer SRVs (> old 512-entry cap) in overflow slots.
-            constexpr UINT kOvStressBase = 701000u;
-            constexpr UINT kOvStressCount = 600u;
-            for (UINT s = 0u; s < kOvStressCount; ++s) {
-                D3D12_SHADER_RESOURCE_VIEW_DESC stressSrv = rawSrv0;
-                stressSrv.Buffer.FirstElement = 1u + (s % 3u) + 4u * (s / 3u);
-                stressSrv.Buffer.NumElements = 16u;
-                createSrv(rawDev, srcBuf.Get(), &stressSrv, ovCpuAt(kOvStressBase + s));
-            }
-            writeOvOutUav(kOvStressBase + kOvStressCount, 0u, 16u);
-            writeOvOutUav(kOvStressBase + kOvStressCount + 1u, 16u, 16u);
-
-            auto* ovHeapArg = reinterpret_cast<ID3D12DescriptorHeap*>(ovHeapUnk.Get());
-            auto runOverflowPass = [&](uint32_t tag, UINT64 fenceVal) {
-                writeUploadPattern(tag);
-                CHECK(SUCCEEDED(alloc->Reset()));
-                CHECK(SUCCEEDED(clReset(rawList, alloc.Get(), nullptr)));
-                clCopyBuf(rawList, srcBuf.Get(), 0ull, uploadBuf.Get(), 0ull, kSrcBytes);
-                clSetHeaps(rawList, 1u, &ovHeapArg);
-                clSetRoot(rawList, rootSig.Get());
-                clSetPso(rawList, psoRaw.Get());
-                clSetTable(rawList, 0u, ovGpuAt(kOvSlotRawA));
-                clSetTable(rawList, 1u, ovGpuAt(kOvSlotRawA + 1u));
-                clDispatch(rawList, 1u, 1u, 1u);
-                clSetTable(rawList, 0u, ovGpuAt(kOvSlotRawB));
-                clSetTable(rawList, 1u, ovGpuAt(kOvSlotRawB + 1u));
-                clDispatch(rawList, 1u, 1u, 1u);
-                clSetPso(rawList, psoTyped3.Get());
-                clSetTable(rawList, 0u, ovGpuAt(kOvSlotTypA));
-                clSetTable(rawList, 1u, ovGpuAt(kOvSlotTypA + 1u));
-                clDispatch(rawList, 1u, 1u, 1u);
-                clSetTable(rawList, 0u, ovGpuAt(kOvSlotTypB));
-                clSetTable(rawList, 1u, ovGpuAt(kOvSlotTypB + 1u));
-                clDispatch(rawList, 1u, 1u, 1u);
-                clBarrier(rawList, 1u, &uavBarrier);
-                clCopyBuf(rawList, rbBuf.Get(), 0ull, outBuf.Get(), 0ull, kOutBytes);
-                CHECK(SUCCEEDED(clClose(rawList)));
-                execLists(queueUnk.Get(), 1u, execArr);
-                CHECK(SUCCEEDED(signalQ(queueUnk.Get(), fence.Get(), fenceVal)));
-                CHECK(SUCCEEDED(pc_compat::WaitForFenceProgress(fence.Get(), fenceVal, 5000u)));
-                std::vector<uint32_t> words;
-                readbackWords(words);
-                for (uint32_t k = 0u; k < 16u; ++k) {
-                    CHECK(words[0u + k] == (tag | (7u + k)));
-                    CHECK(words[16u + k] == (tag | (7u + k)));
-                }
-                for (uint32_t k = 0u; k < 12u; ++k) {
-                    CHECK(words[32u + k] == (tag | (3u + k)));
-                    CHECK(words[44u + k] == (tag | (3u + k)));
-                }
-            };
-            runOverflowPass(0xCAFE0000u, 3ull);
-            runOverflowPass(0x51500000u, 4ull);
-
-            // Verify first (FirstElement=1) and last (FirstElement=799) of the 600 unaligned shadows.
-            CHECK(SUCCEEDED(alloc->Reset()));
-            CHECK(SUCCEEDED(clReset(rawList, alloc.Get(), nullptr)));
-            clSetHeaps(rawList, 1u, &ovHeapArg);
-            clSetRoot(rawList, rootSig.Get());
-            clSetPso(rawList, psoRaw.Get());
-            clSetTable(rawList, 0u, ovGpuAt(kOvStressBase));
-            clSetTable(rawList, 1u, ovGpuAt(kOvStressBase + kOvStressCount));
-            clDispatch(rawList, 1u, 1u, 1u);
-            clSetTable(rawList, 0u, ovGpuAt(kOvStressBase + kOvStressCount - 1u));
-            clSetTable(rawList, 1u, ovGpuAt(kOvStressBase + kOvStressCount + 1u));
-            clDispatch(rawList, 1u, 1u, 1u);
-            clBarrier(rawList, 1u, &uavBarrier);
-            clCopyBuf(rawList, rbBuf.Get(), 0ull, outBuf.Get(), 0ull, kOutBytes);
-            CHECK(SUCCEEDED(clClose(rawList)));
-            execLists(queueUnk.Get(), 1u, execArr);
-            CHECK(SUCCEEDED(signalQ(queueUnk.Get(), fence.Get(), 5ull)));
-            CHECK(SUCCEEDED(pc_compat::WaitForFenceProgress(fence.Get(), 5ull, 5000u)));
-            std::vector<uint32_t> stressWords;
-            readbackWords(stressWords);
-            for (uint32_t k = 0u; k < 16u; ++k) {
-                CHECK(stressWords[0u + k] == (0x51500000u | (1u + k)));
-                CHECK(stressWords[16u + k] == (0x51500000u | (799u + k)));
-            }
-
-            // Pass 3(d): verify O(1) PurgeOverflowResource selective purge + power-of-2
-            // UnalignedRawBufferShadowPool idle-bucket recycling across buffer destruction.
-            constexpr UINT kOvTmpSlot = 702000u;
-            writeOvOutUav(kOvTmpSlot + 1u, 0u, 16u);
-            writeOvOutUav(kOvTmpSlot + 2u, 16u, 16u);
-            {
-                ComPtr<ID3D12Resource> tmpBufA;
-                makeBuf(D3D12_HEAP_TYPE_DEFAULT, kSrcBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                        D3D12_RESOURCE_STATE_COMMON, tmpBufA);
-                D3D12_SHADER_RESOURCE_VIEW_DESC tmpSrvA = rawSrv0;
-                tmpSrvA.Buffer.FirstElement = 9u;
-                tmpSrvA.Buffer.NumElements = 16u;
-                createSrv(rawDev, tmpBufA.Get(), &tmpSrvA, ovCpuAt(kOvTmpSlot));
-                writeUploadPattern(0x77110000u);
-                CHECK(SUCCEEDED(alloc->Reset()));
-                CHECK(SUCCEEDED(clReset(rawList, alloc.Get(), nullptr)));
-                clCopyBuf(rawList, tmpBufA.Get(), 0ull, uploadBuf.Get(), 0ull, kSrcBytes);
-                clSetHeaps(rawList, 1u, &ovHeapArg);
-                clSetRoot(rawList, rootSig.Get());
-                clSetPso(rawList, psoRaw.Get());
-                clSetTable(rawList, 0u, ovGpuAt(kOvTmpSlot));
-                clSetTable(rawList, 1u, ovGpuAt(kOvTmpSlot + 1u));
-                clDispatch(rawList, 1u, 1u, 1u);
-                clBarrier(rawList, 1u, &uavBarrier);
-                clCopyBuf(rawList, rbBuf.Get(), 0ull, outBuf.Get(), 0ull, kOutBytes);
-                CHECK(SUCCEEDED(clClose(rawList)));
-                execLists(queueUnk.Get(), 1u, execArr);
-                CHECK(SUCCEEDED(signalQ(queueUnk.Get(), fence.Get(), 6ull)));
-                CHECK(SUCCEEDED(pc_compat::WaitForFenceProgress(fence.Get(), 6ull, 5000u)));
-                std::vector<uint32_t> tmpWordsA;
-                readbackWords(tmpWordsA);
-                for (uint32_t k = 0u; k < 16u; ++k) {
-                    CHECK(tmpWordsA[0u + k] == (0x77110000u | (9u + k)));
-                }
-            } // Destroying tmpBufA triggers ForgetMirroredResource -> O(1) PurgeOverflowResource + shadow recycle.
-
-            {
-                ComPtr<ID3D12Resource> tmpBufB;
-                makeBuf(D3D12_HEAP_TYPE_DEFAULT, kSrcBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                        D3D12_RESOURCE_STATE_COMMON, tmpBufB);
-                D3D12_SHADER_RESOURCE_VIEW_DESC tmpSrvB = rawSrv0;
-                tmpSrvB.Buffer.FirstElement = 11u;
-                tmpSrvB.Buffer.NumElements = 16u;
-                createSrv(rawDev, tmpBufB.Get(), &tmpSrvB, ovCpuAt(kOvTmpSlot));
-                writeUploadPattern(0x88220000u);
-                CHECK(SUCCEEDED(alloc->Reset()));
-                CHECK(SUCCEEDED(clReset(rawList, alloc.Get(), nullptr)));
-                clCopyBuf(rawList, tmpBufB.Get(), 0ull, uploadBuf.Get(), 0ull, kSrcBytes);
-                clSetHeaps(rawList, 1u, &ovHeapArg);
-                clSetRoot(rawList, rootSig.Get());
-                clSetPso(rawList, psoRaw.Get());
-                clSetTable(rawList, 0u, ovGpuAt(kOvTmpSlot));
-                clSetTable(rawList, 1u, ovGpuAt(kOvTmpSlot + 1u));
-                clDispatch(rawList, 1u, 1u, 1u);
-                // Re-dispatch unrelated cached overflow slot (srcBuf) to verify selective purge.
-                clSetTable(rawList, 0u, ovGpuAt(kOvSlotRawA));
-                clSetTable(rawList, 1u, ovGpuAt(kOvTmpSlot + 2u));
-                clDispatch(rawList, 1u, 1u, 1u);
-                clBarrier(rawList, 1u, &uavBarrier);
-                clCopyBuf(rawList, rbBuf.Get(), 0ull, outBuf.Get(), 0ull, kOutBytes);
-                CHECK(SUCCEEDED(clClose(rawList)));
-                execLists(queueUnk.Get(), 1u, execArr);
-                CHECK(SUCCEEDED(signalQ(queueUnk.Get(), fence.Get(), 7ull)));
-                CHECK(SUCCEEDED(pc_compat::WaitForFenceProgress(fence.Get(), 7ull, 5000u)));
-                std::vector<uint32_t> tmpWordsB;
-                readbackWords(tmpWordsB);
-                for (uint32_t k = 0u; k < 16u; ++k) {
-                    CHECK(tmpWordsB[0u + k] == (0x88220000u | (11u + k)));
-                    CHECK(tmpWordsB[16u + k] == (0x51500000u | (7u + k)));
-                }
-            }
-        }
-
-        // Pass 4 (Phase 16): raw WriteShaderResourceViewX at an unaligned 12B-typed offset (+20B,
-        // 20 % 12 != 0) inside an unmaterialized lazy ALLOW_UNORDERED_ACCESS CreatePlacedResourceX
-        // buffer whose CPU RAM stays all zeros. DecodeBufferSrv must materialize the lazy proxy
-        // and emit a 4B-aligned RAW shadow view on the live GPU-written buffer rather than falling
-        // through to CPU-zero UmaBufferSlabPool.
-        {
-            D3D12_RESOURCE_DESC lazyDesc{};
-            lazyDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-            lazyDesc.Width = kSrcBytes;
-            lazyDesc.Height = 1u;
-            lazyDesc.DepthOrArraySize = 1u;
-            lazyDesc.MipLevels = 1u;
-            lazyDesc.Format = DXGI_FORMAT_UNKNOWN;
-            lazyDesc.SampleDesc = {1u, 0u};
-            lazyDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-            lazyDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-            ComPtr<ID3D12Resource> lazyUavBuf;
-            CHECK(SUCCEEDED(createPlacedX(
-                rawDev, reinterpret_cast<D3D12_GPU_VIRTUAL_ADDRESS>(lazyUavMem),
-                &lazyDesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
-                IID_PPV_ARGS(lazyUavBuf.GetAddressOf()))) && lazyUavBuf);
-
-            D3D12_RESOURCE_DESC rawBufDesc{};
-            rawBufDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-            rawBufDesc.Width = 1024ull;
-            rawBufDesc.Height = 1u;
-            rawBufDesc.DepthOrArraySize = 1u;
-            rawBufDesc.MipLevels = 1u;
-            rawBufDesc.Format = DXGI_FORMAT_UNKNOWN;
-            rawBufDesc.SampleDesc = {1u, 0u};
-            rawBufDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-            alignas(8) uint8_t rawView[64u]{};
-            D3D12_SHADER_RESOURCE_VIEW_DESC rawTyped{};
-            rawTyped.Format = DXGI_FORMAT_R32G32B32_UINT;
-            rawTyped.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-            rawTyped.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-            rawTyped.Buffer = {0ull, 6u, 0u, D3D12_BUFFER_SRV_FLAG_NONE};
-            const UINT64 unalignedAddr = reinterpret_cast<UINT64>(lazyUavMem) + 20ull;
-            std::memcpy(rawView, &rawTyped, sizeof(rawTyped));
-            std::memcpy(rawView + 0x28u, &unalignedAddr, sizeof(unalignedAddr));
-            writeSrvX(rawDev, &rawBufDesc, rawView, visCpuAt(8u).ptr);
-
-            // Dispatch 1 runs BEFORE CopyBufferRegion while lazyUavBuf is still an unmaterialized
-            // lazy proxy, forcing DecodeBufferSrv through the resolved.proxy + canUnalignedRawShadow
-            // path. Dispatch 2 then GPU-copies 0xFACE0000|k into lazyUavBuf (CPU RAM stays all 0)
-            // and re-dispatches the exact same descriptor slot to prove it bound the live GPU buffer.
-            CHECK(SUCCEEDED(alloc->Reset()));
-            CHECK(SUCCEEDED(clReset(rawList, alloc.Get(), nullptr)));
-            clSetHeaps(rawList, 1u, &visHeapArg);
-            clSetRoot(rawList, rootSig.Get());
-            clSetPso(rawList, psoTyped3.Get());
-            clSetTable(rawList, 0u, visGpuAt(8u));
-            clSetTable(rawList, 1u, visGpuAt(1u));
-            clDispatch(rawList, 1u, 1u, 1u);
-            CHECK(SUCCEEDED(clClose(rawList)));
-            execLists(queueUnk.Get(), 1u, execArr);
-            CHECK(SUCCEEDED(signalQ(queueUnk.Get(), fence.Get(), 8ull)));
-            CHECK(SUCCEEDED(pc_compat::WaitForFenceProgress(fence.Get(), 8ull, 5000u)));
-
-            writeUploadPattern(0xFACE0000u);
-            CHECK(SUCCEEDED(alloc->Reset()));
-            CHECK(SUCCEEDED(clReset(rawList, alloc.Get(), nullptr)));
-            clCopyBuf(rawList, lazyUavBuf.Get(), 0ull, uploadBuf.Get(), 0ull, kSrcBytes);
-            clSetHeaps(rawList, 1u, &visHeapArg);
-            clSetRoot(rawList, rootSig.Get());
-            clSetPso(rawList, psoTyped3.Get());
-            clSetTable(rawList, 0u, visGpuAt(8u));
-            clSetTable(rawList, 1u, visGpuAt(1u));
-            clDispatch(rawList, 1u, 1u, 1u);
-            clBarrier(rawList, 1u, &uavBarrier);
-            clCopyBuf(rawList, rbBuf.Get(), 0ull, outBuf.Get(), 0ull, kOutBytes);
-            CHECK(SUCCEEDED(clClose(rawList)));
-            execLists(queueUnk.Get(), 1u, execArr);
-            CHECK(SUCCEEDED(signalQ(queueUnk.Get(), fence.Get(), 9ull)));
-            CHECK(SUCCEEDED(pc_compat::WaitForFenceProgress(fence.Get(), 9ull, 5000u)));
-            std::vector<uint32_t> pass4;
-            readbackWords(pass4);
-            for (uint32_t k = 0u; k < 12u; ++k) {
-                CHECK(pass4[k] == (0xFACE0000u | (5u + k)));
-            }
-        }
-
-        // Pass 5 (Phase 18): UmaBufferSlabPool coarse 64 KiB static page promotion + multi-page
-        // (128 KiB) LargeStaticSpan covering-span reuse across sibling & cross-64KiB-boundary views.
-        {
-            auto writeRawBufSlice = [&](UINT slot, UINT64 byteOffset, UINT64 spanBytes) {
-                D3D12_RESOURCE_DESC rbd{};
-                rbd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-                rbd.Width = spanBytes;
-                rbd.Height = 1u;
-                rbd.DepthOrArraySize = 1u;
-                rbd.MipLevels = 1u;
-                rbd.Format = DXGI_FORMAT_UNKNOWN;
-                rbd.SampleDesc = {1u, 0u};
-                rbd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-                alignas(8) uint8_t rawView[64u]{};
-                D3D12_SHADER_RESOURCE_VIEW_DESC rsrv{};
-                rsrv.Format = DXGI_FORMAT_R32_TYPELESS;
-                rsrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-                rsrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-                rsrv.Buffer = {0ull, static_cast<UINT>(spanBytes / 4ull), 0u, D3D12_BUFFER_SRV_FLAG_RAW};
-                const UINT64 va = reinterpret_cast<UINT64>(staticCoalesceMem) + byteOffset;
-                std::memcpy(rawView, &rsrv, sizeof(rsrv));
-                std::memcpy(rawView + 0x28u, &va, sizeof(va));
-                writeSrvX(rawDev, &rbd, rawView, visCpuAt(slot).ptr);
-            };
-            // Slots 9, 10, 11 share page 0 (slot 10 promotes page 0 to 64 KiB, slot 11 hits cover).
-            // Slot 12 uploads a 128 KiB multi-page span [64K..192K), slot 13 straddles the 128K boundary.
-            writeRawBufSlice(9u, 0ull, 1024ull);
-            writeRawBufSlice(10u, 4096ull, 1024ull);
-            writeRawBufSlice(11u, 16384ull, 1024ull);
-            writeRawBufSlice(12u, 65536ull, 131072ull);
-            writeRawBufSlice(13u, 65536ull + 61440ull, 8192ull);
-
-            struct SliceExpect { UINT slot; uint32_t firstDwordIdx; UINT64 fenceTarget; };
-            const SliceExpect checks[] = {
-                {9u, 0u, 10ull},
-                {10u, 1024u, 11ull},
-                {11u, 4096u, 12ull},
-                {12u, 16384u, 13ull},
-                {13u, 16384u + 15360u, 14ull},
-            };
-            for (const auto& c : checks) {
-                CHECK(SUCCEEDED(alloc->Reset()));
-                CHECK(SUCCEEDED(clReset(rawList, alloc.Get(), nullptr)));
-                clSetHeaps(rawList, 1u, &visHeapArg);
-                clSetRoot(rawList, rootSig.Get());
-                clSetPso(rawList, psoRaw.Get());
-                clSetTable(rawList, 0u, visGpuAt(c.slot));
-                clSetTable(rawList, 1u, visGpuAt(1u));
-                clDispatch(rawList, 1u, 1u, 1u);
-                clBarrier(rawList, 1u, &uavBarrier);
-                clCopyBuf(rawList, rbBuf.Get(), 0ull, outBuf.Get(), 0ull, kOutBytes);
-                CHECK(SUCCEEDED(clClose(rawList)));
-                execLists(queueUnk.Get(), 1u, execArr);
-                CHECK(SUCCEEDED(signalQ(queueUnk.Get(), fence.Get(), c.fenceTarget)));
-                CHECK(SUCCEEDED(pc_compat::WaitForFenceProgress(fence.Get(), c.fenceTarget, 5000u)));
-                std::vector<uint32_t> words;
-                readbackWords(words);
-                for (uint32_t k = 0u; k < 16u; ++k) {
-                    CHECK(words[k] == (0xC0A10000u | (c.firstDwordIdx + k)));
-                }
-            }
-        }
-
-        clRelease(rawList);
     }
 
-    CHECK(devRelease(rawDev) == 0u);
-    CHECK(::VirtualFree(lazyUavMem, 0u, MEM_RELEASE) != FALSE);
-    CHECK(::VirtualFree(staticCoalesceMem, 0u, MEM_RELEASE) != FALSE);
+    void WriteUploadPattern(uint32_t tag) const {
+        void* mapped = nullptr;
+        constexpr D3D12_RANGE noRead{0u, 0u};
+        CHECK(SUCCEEDED(uploadBuf->Map(0u, &noRead, &mapped)) && mapped != nullptr);
+        auto* words = static_cast<uint32_t*>(mapped);
+        for (uint32_t k = 0u; k < static_cast<uint32_t>(kSrcBytes / sizeof(uint32_t)); ++k) {
+            words[k] = tag | k;
+        }
+        const D3D12_RANGE written{0u, static_cast<SIZE_T>(kSrcBytes)};
+        uploadBuf->Unmap(0u, &written);
+    }
+
+    void WriteOutUav(D3D12_CPU_DESCRIPTOR_HANDLE dst, UINT firstElem, UINT numElems) const {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+        uav.Format = DXGI_FORMAT_R32_UINT;
+        uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        uav.Buffer.FirstElement = firstElem;
+        uav.Buffer.NumElements = numElems;
+        h.createUav(h.rawDev, outBuf.Get(), nullptr, &uav, dst);
+    }
+
+    void ReadbackWords(std::vector<uint32_t>& outWords) const {
+        outWords.resize(static_cast<size_t>(kOutBytes / sizeof(uint32_t)));
+        CHECK(SUCCEEDED(pc_compat::test_fixtures::ReadbackBufferBytes(
+            rbBuf.Get(), 0ull, outWords.data(), static_cast<size_t>(kOutBytes))));
+    }
+
+    void Teardown() {
+        h.ReleaseList();
+        rbBuf.Reset();
+        outBuf.Reset();
+        srcBuf.Reset();
+        uploadBuf.Reset();
+        psoTyped3.Reset();
+        psoRaw.Reset();
+        rootSig.Reset();
+        h.TeardownAndCheckZeroLeaks();
+    }
+};
+
+// Decomposed from CheckUnalignedRawShadowGpuParity (Passes 1 & 2): direct-written and
+// CPU-mirror-copied unaligned raw buffer SRVs + 12-byte typed R32G32B32_UINT SRVs and live mutation sync.
+static void CheckUnalignedRawAndTypedShadowGpu() {
+    RawShadowComputeEnv env;
+    env.Initialize(false);
+    auto& h = env.h;
+
+    env.WriteUploadPattern(0xA55A0000u);
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC rawSrv0{};
+    rawSrv0.Format = DXGI_FORMAT_R32_TYPELESS;
+    rawSrv0.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    rawSrv0.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    rawSrv0.Buffer.FirstElement = 5u;
+    rawSrv0.Buffer.NumElements = 16u;
+    rawSrv0.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+    h.createSrv(h.rawDev, env.srcBuf.Get(), &rawSrv0, h.VisCpuAt(0u));
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC rawSrv1 = rawSrv0;
+    rawSrv1.Buffer.FirstElement = 7u;
+    h.createSrv(h.rawDev, env.srcBuf.Get(), &rawSrv1, h.CpuAt(0u));
+    h.copyDescSimple(h.rawDev, 1u, h.VisCpuAt(2u), h.CpuAt(0u), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC typedSrv0{};
+    typedSrv0.Format = DXGI_FORMAT_R32G32B32_UINT;
+    typedSrv0.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    typedSrv0.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    typedSrv0.Buffer.FirstElement = 1u;
+    typedSrv0.Buffer.NumElements = 4u;
+    h.createSrv(h.rawDev, env.srcBuf.Get(), &typedSrv0, h.CpuAt(1u));
+    h.copyDescSimple(h.rawDev, 1u, h.VisCpuAt(3u), h.CpuAt(1u), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC typedSrv1 = typedSrv0;
+    typedSrv1.Buffer.FirstElement = 3u;
+    h.createSrv(h.rawDev, env.srcBuf.Get(), &typedSrv1, h.VisCpuAt(4u));
+
+    env.WriteOutUav(h.VisCpuAt(1u), 0u, 16u);
+    env.WriteOutUav(h.VisCpuAt(5u), 16u, 16u);
+    env.WriteOutUav(h.VisCpuAt(6u), 32u, 12u);
+    env.WriteOutUav(h.VisCpuAt(7u), 44u, 12u);
+
+    auto* visHeapArg = h.VisHeapArg();
+
+    // Pass 1: upload 0xA55A0000|k -> dispatch all 4 views -> verify non-zero exact bytes.
+    h.clCopyBuf(h.rawList, env.srcBuf.Get(), 0ull, env.uploadBuf.Get(), 0ull, env.kSrcBytes);
+    h.clSetHeaps(h.rawList, 1u, &visHeapArg);
+    h.clSetRoot(h.rawList, env.rootSig.Get());
+    h.clSetPso(h.rawList, env.psoRaw.Get());
+    h.clSetTable(h.rawList, 0u, h.VisGpuAt(0u));
+    h.clSetTable(h.rawList, 1u, h.VisGpuAt(1u));
+    h.clDispatch(h.rawList, 1u, 1u, 1u);
+    h.clSetTable(h.rawList, 0u, h.VisGpuAt(2u));
+    h.clSetTable(h.rawList, 1u, h.VisGpuAt(5u));
+    h.clDispatch(h.rawList, 1u, 1u, 1u);
+    h.clSetPso(h.rawList, env.psoTyped3.Get());
+    h.clSetTable(h.rawList, 0u, h.VisGpuAt(3u));
+    h.clSetTable(h.rawList, 1u, h.VisGpuAt(6u));
+    h.clDispatch(h.rawList, 1u, 1u, 1u);
+    h.clSetTable(h.rawList, 0u, h.VisGpuAt(4u));
+    h.clSetTable(h.rawList, 1u, h.VisGpuAt(7u));
+    h.clDispatch(h.rawList, 1u, 1u, 1u);
+    h.clBarrier(h.rawList, 1u, &env.uavBarrier);
+    h.clCopyBuf(h.rawList, env.rbBuf.Get(), 0ull, env.outBuf.Get(), 0ull, env.kOutBytes);
+    h.CloseExecuteAndWait();
+
+    std::vector<uint32_t> pass1;
+    env.ReadbackWords(pass1);
+    for (uint32_t k = 0u; k < 16u; ++k) {
+        CHECK(pass1[0u + k] == (0xA55A0000u | (5u + k)));
+        CHECK(pass1[16u + k] == (0xA55A0000u | (7u + k)));
+    }
+    for (uint32_t k = 0u; k < 12u; ++k) {
+        CHECK(pass1[32u + k] == (0xA55A0000u | (3u + k)));
+        CHECK(pass1[44u + k] == (0xA55A0000u | (9u + k)));
+    }
+
+    // Pass 2: mutate live GPU srcBuf to 0xBEEF0000|k and re-dispatch with identical descriptors.
+    env.WriteUploadPattern(0xBEEF0000u);
+    h.ResetRecording();
+    h.clCopyBuf(h.rawList, env.srcBuf.Get(), 0ull, env.uploadBuf.Get(), 0ull, env.kSrcBytes);
+    h.clSetHeaps(h.rawList, 1u, &visHeapArg);
+    h.clSetRoot(h.rawList, env.rootSig.Get());
+    h.clSetPso(h.rawList, env.psoRaw.Get());
+    h.clSetTable(h.rawList, 0u, h.VisGpuAt(0u));
+    h.clSetTable(h.rawList, 1u, h.VisGpuAt(1u));
+    h.clDispatch(h.rawList, 1u, 1u, 1u);
+    h.clSetTable(h.rawList, 0u, h.VisGpuAt(2u));
+    h.clSetTable(h.rawList, 1u, h.VisGpuAt(5u));
+    h.clDispatch(h.rawList, 1u, 1u, 1u);
+    h.clBarrier(h.rawList, 1u, &env.uavBarrier);
+    h.clCopyBuf(h.rawList, env.rbBuf.Get(), 0ull, env.outBuf.Get(), 0ull, env.kOutBytes);
+    h.CloseExecuteAndWait();
+
+    std::vector<uint32_t> pass2;
+    env.ReadbackWords(pass2);
+    for (uint32_t k = 0u; k < 16u; ++k) {
+        CHECK(pass2[0u + k] == (0xBEEF0000u | (5u + k)));
+        CHECK(pass2[16u + k] == (0xBEEF0000u | (7u + k)));
+    }
+
+    env.Teardown();
     std::puts("PASS: real-GPU unaligned raw/raw-twin & 12B typed buffer SRV shadows read exact live source bytes");
 }
 
-// End-to-end real-GPU verification on discrete GPUs that:
-// (1) GetOrCreatePlaceholderTexture (RGBA8/BC1/BC2/BC3/BC4/BC5/BC7),
-// (2) ResolveNeutralDeferredTexResource (lazy unmaterialized Texture2D SRV), and
-// (3) uncommitted MEM_RESERVE streaming textures (Reserved BC7 + committed RGBA8)
-// all sample neutral mid-gray (~0.5, 0.5, 0.5, 1.0) so BT.601 YCbCr shaders never
-// decode (0,0,0) as bright green, while committed real pixels and committed all-black
-// non-streaming masks remain untouched.
-static void CheckNeutralGrayGpuParity() {
-    using Microsoft::WRL::ComPtr;
-    const HMODULE xsMod = LoadLibraryExW(
-        L"d3d12_xs.dll", nullptr,
-        LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
-    CHECK(xsMod != nullptr);
-    const auto createDevice = std::bit_cast<PFN_D3D12_XBOX_CREATE_DEVICE>(
-        GetProcAddress(xsMod, "D3D12XboxCreateDevice"));
-    const auto serializeRoot = std::bit_cast<PFN_D3D12_SERIALIZE_VERSIONED_ROOT_SIGNATURE>(
-        GetProcAddress(xsMod, "D3D12SerializeVersionedRootSignature"));
-    CHECK(createDevice != nullptr && serializeRoot != nullptr);
+// Decomposed from CheckUnalignedRawShadowGpuParity (Pass 3a/b/c/d): 1M-slot overflow ring heap
+// content-keyed reuse, live source mutation coherence, 600 simultaneous shadows, and O(1) selective purge.
+static void CheckOverflowRingShadowCacheAndPurgeGpu() {
+    RawShadowComputeEnv env;
+    env.Initialize(true);
+    auto& h = env.h;
 
-    const HMODULE compiler = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    const auto compile = compiler
-        ? std::bit_cast<decltype(&D3DCompile)>(GetProcAddress(compiler, "D3DCompile"))
-        : nullptr;
-    CHECK(compile != nullptr);
+    D3D12_SHADER_RESOURCE_VIEW_DESC rawSrv0{};
+    rawSrv0.Format = DXGI_FORMAT_R32_TYPELESS;
+    rawSrv0.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    rawSrv0.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    rawSrv0.Buffer.FirstElement = 7u;
+    rawSrv0.Buffer.NumElements = 16u;
+    rawSrv0.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+    h.createSrv(h.rawDev, env.srcBuf.Get(), &rawSrv0, h.CpuAt(0u));
 
-    constexpr char kSampleCsSrc[] =
-        "Texture2D<float4> srcTex : register(t0);\n"
-        "SamplerState samp : register(s0);\n"
-        "RWBuffer<uint> dstOut : register(u0);\n"
-        "[numthreads(1, 1, 1)]\n"
-        "void main() {\n"
-        "    float4 v = srcTex.SampleLevel(samp, float2(0.5, 0.5), 0.0);\n"
-        "    dstOut[0] = (uint)(saturate(v.r) * 255.0 + 0.5);\n"
-        "    dstOut[1] = (uint)(saturate(v.g) * 255.0 + 0.5);\n"
-        "    dstOut[2] = (uint)(saturate(v.b) * 255.0 + 0.5);\n"
-        "    dstOut[3] = (uint)(saturate(v.a) * 255.0 + 0.5);\n"
-        "    float yr = saturate(v.r + 1.402 * (v.b - 0.5));\n"
-        "    float yg = saturate(v.r - 0.344136 * (v.g - 0.5) - 0.714136 * (v.b - 0.5));\n"
-        "    float yb = saturate(v.r + 1.772 * (v.g - 0.5));\n"
-        "    dstOut[4] = (uint)(yr * 255.0 + 0.5);\n"
-        "    dstOut[5] = (uint)(yg * 255.0 + 0.5);\n"
-        "    dstOut[6] = (uint)(yb * 255.0 + 0.5);\n"
-        "}\n";
-    constexpr char kBindlessSampleCsSrc[] =
-        "Texture2D<float4> bindlessTex[] : register(t0);\n"
-        "SamplerState samp : register(s0);\n"
-        "RWBuffer<uint> dstOut : register(u0);\n"
-        "[numthreads(1, 1, 1)]\n"
-        "void main() {\n"
-        "    float4 v = bindlessTex[699].SampleLevel(samp, float2(0.5, 0.5), 0.0);\n"
-        "    dstOut[0] = (uint)(saturate(v.r) * 255.0 + 0.5);\n"
-        "    dstOut[1] = (uint)(saturate(v.g) * 255.0 + 0.5);\n"
-        "    dstOut[2] = (uint)(saturate(v.b) * 255.0 + 0.5);\n"
-        "    dstOut[3] = (uint)(saturate(v.a) * 255.0 + 0.5);\n"
-        "    float yr = saturate(v.r + 1.402 * (v.b - 0.5));\n"
-        "    float yg = saturate(v.r - 0.344136 * (v.g - 0.5) - 0.714136 * (v.b - 0.5));\n"
-        "    float yb = saturate(v.r + 1.772 * (v.g - 0.5));\n"
-        "    dstOut[4] = (uint)(yr * 255.0 + 0.5);\n"
-        "    dstOut[5] = (uint)(yg * 255.0 + 0.5);\n"
-        "    dstOut[6] = (uint)(yb * 255.0 + 0.5);\n"
-        "}\n";
-    std::vector<uint8_t> csBytes;
-    std::vector<uint8_t> csBindlessBytes;
+    D3D12_SHADER_RESOURCE_VIEW_DESC typedSrv0{};
+    typedSrv0.Format = DXGI_FORMAT_R32G32B32_UINT;
+    typedSrv0.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    typedSrv0.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    typedSrv0.Buffer.FirstElement = 1u;
+    typedSrv0.Buffer.NumElements = 4u;
+    h.createSrv(h.rawDev, env.srcBuf.Get(), &typedSrv0, h.CpuAt(1u));
+
     {
-        ComPtr<ID3DBlob> csBlob;
-        ComPtr<ID3DBlob> csBindlessBlob;
-        CHECK(SUCCEEDED(compile(kSampleCsSrc, sizeof(kSampleCsSrc) - 1u, nullptr, nullptr, nullptr,
-                                "main", "cs_5_0", 0u, 0u, csBlob.GetAddressOf(), nullptr)) && csBlob);
-        CHECK(SUCCEEDED(compile(kBindlessSampleCsSrc, sizeof(kBindlessSampleCsSrc) - 1u, nullptr, nullptr, nullptr,
-                                "main", "cs_5_1", D3DCOMPILE_ENABLE_UNBOUNDED_DESCRIPTOR_TABLES, 0u,
-                                csBindlessBlob.GetAddressOf(), nullptr)) && csBindlessBlob);
-        csBytes.assign(
-            static_cast<const uint8_t*>(csBlob->GetBufferPointer()),
-            static_cast<const uint8_t*>(csBlob->GetBufferPointer()) + csBlob->GetBufferSize());
-        csBindlessBytes.assign(
-            static_cast<const uint8_t*>(csBindlessBlob->GetBufferPointer()),
-            static_cast<const uint8_t*>(csBindlessBlob->GetBufferPointer()) + csBindlessBlob->GetBufferSize());
-    }
-    FreeLibrary(compiler);
+        const D3D12_DESCRIPTOR_HEAP_DESC ovHeapDesc{
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_2,
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+        Microsoft::WRL::ComPtr<IUnknown> ovHeapUnk;
+        CHECK(SUCCEEDED(h.createDescHeap(h.rawDev, &ovHeapDesc, __uuidof(ID3D12DescriptorHeap),
+                                         reinterpret_cast<void**>(ovHeapUnk.GetAddressOf()))) && ovHeapUnk);
+        const FARPROC* ovHeapVt = *reinterpret_cast<const FARPROC* const*>(ovHeapUnk.Get());
+        const SIZE_T ovCpuStart = std::bit_cast<ScarlettComputeHarness::HeapCpuStartFn>(ovHeapVt[9])(ovHeapUnk.Get());
+        const UINT64 ovGpuStart = std::bit_cast<ScarlettComputeHarness::HeapGpuStartFn>(ovHeapVt[10])(ovHeapUnk.Get());
+        CHECK(ovCpuStart != 0u && ovGpuStart != 0ull);
+        const auto ovCpuAt = [&](UINT s) noexcept {
+            return D3D12_CPU_DESCRIPTOR_HANDLE{ovCpuStart + SIZE_T{s} * h.inc};
+        };
+        const auto ovGpuAt = [&](UINT s) noexcept { return ovGpuStart + UINT64{s} * h.inc; };
 
-    D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
-    params.Version = D3D12XBOX_SCARLETT_CREATE_VERSION;
-    params.ProcessDebugFlags = D3D12XBOX_PROCESS_DEBUG_FLAG_NONE;
-    params.GraphicsCommandQueueRingSizeBytes = 1024u * 1024u;
-    void* rawDev = nullptr;
-    CHECK(SUCCEEDED(createDevice(nullptr, &params, __uuidof(ID3D12Device11), &rawDev)) && rawDev != nullptr);
+        constexpr UINT kOvSlotRawA = 700000u;
+        constexpr UINT kOvSlotRawB = 700100u;
+        constexpr UINT kOvSlotTypA = 700002u;
+        constexpr UINT kOvSlotTypB = 700102u;
+        h.copyDescSimple(h.rawDev, 1u, ovCpuAt(kOvSlotRawA), h.CpuAt(0u), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        h.copyDescSimple(h.rawDev, 1u, ovCpuAt(kOvSlotRawB), h.CpuAt(0u), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        h.copyDescSimple(h.rawDev, 1u, ovCpuAt(kOvSlotTypA), h.CpuAt(1u), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        h.copyDescSimple(h.rawDev, 1u, ovCpuAt(kOvSlotTypB), h.CpuAt(1u), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        env.WriteOutUav(ovCpuAt(kOvSlotRawA + 1u), 0u, 16u);
+        env.WriteOutUav(ovCpuAt(kOvSlotRawB + 1u), 16u, 16u);
+        env.WriteOutUav(ovCpuAt(kOvSlotTypA + 1u), 32u, 12u);
+        env.WriteOutUav(ovCpuAt(kOvSlotTypB + 1u), 44u, 12u);
 
-    using ReleaseFn = ULONG(STDMETHODCALLTYPE*)(void*);
-    using CreateQueueFn = HRESULT(STDMETHODCALLTYPE*)(void*, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void**);
-    using CreateAllocFn = HRESULT(STDMETHODCALLTYPE*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**);
-    using CreateComputePsoFn = HRESULT(STDMETHODCALLTYPE*)(
-        void*, const D3D12_COMPUTE_PIPELINE_STATE_DESC*, REFIID, void**);
-    using CreateListXFn = HRESULT(STDMETHODCALLTYPE*)(
-        void*, const ScarlettCommandListDesc*, ID3D12CommandAllocator*, ID3D12PipelineState*, REFIID, void**);
-    using CreateDescHeapFn = HRESULT(STDMETHODCALLTYPE*)(
-        void*, const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID, void**);
-    using GetDescIncFn = UINT(STDMETHODCALLTYPE*)(void*, D3D12_DESCRIPTOR_HEAP_TYPE);
-    using CreateRootSigFn = HRESULT(STDMETHODCALLTYPE*)(void*, UINT, const void*, SIZE_T, REFIID, void**);
-    using CreateSrvFn = void(STDMETHODCALLTYPE*)(
-        void*, ID3D12Resource*, const D3D12_SHADER_RESOURCE_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE);
-    using CreateUavFn = void(STDMETHODCALLTYPE*)(
-        void*, ID3D12Resource*, ID3D12Resource*, const D3D12_UNORDERED_ACCESS_VIEW_DESC*,
-        D3D12_CPU_DESCRIPTOR_HANDLE);
-    using CreateCommittedFn = HRESULT(STDMETHODCALLTYPE*)(
-        void*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*,
-        D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**);
-    using CreatePlacedXFn = HRESULT(STDMETHODCALLTYPE*)(
-        void*, D3D12_GPU_VIRTUAL_ADDRESS, const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES,
-        const D3D12_CLEAR_VALUE*, REFIID, void**);
-    using WriteSrvXFn = void(STDMETHODCALLTYPE*)(void*, const void*, const void*, SIZE_T);
-    using HeapCpuStartFn = SIZE_T(STDMETHODCALLTYPE*)(void*);
-    using HeapGpuStartFn = UINT64(STDMETHODCALLTYPE*)(void*);
-    using ExecListsFn = void(STDMETHODCALLTYPE*)(void*, UINT, ID3D12CommandList* const*);
-    using SignalFn = HRESULT(STDMETHODCALLTYPE*)(void*, ID3D12Fence*, UINT64);
-    using CloseFn = HRESULT(STDMETHODCALLTYPE*)(void*);
-    using ResetListFn = HRESULT(STDMETHODCALLTYPE*)(void*, ID3D12CommandAllocator*, ID3D12PipelineState*);
-    using DispatchFn = void(STDMETHODCALLTYPE*)(void*, UINT, UINT, UINT);
-    using CopyBufFn = void(STDMETHODCALLTYPE*)(
-        void*, ID3D12Resource*, UINT64, ID3D12Resource*, UINT64, UINT64);
-    using SetPsoFn = void(STDMETHODCALLTYPE*)(void*, ID3D12PipelineState*);
-    using BarrierFn = void(STDMETHODCALLTYPE*)(void*, UINT, const D3D12_RESOURCE_BARRIER*);
-    using SetHeapsFn = void(STDMETHODCALLTYPE*)(void*, UINT, ID3D12DescriptorHeap* const*);
-    using SetComputeRootSigFn = void(STDMETHODCALLTYPE*)(void*, ID3D12RootSignature*);
-    using SetComputeTableFn = void(STDMETHODCALLTYPE*)(void*, UINT, UINT64);
+        constexpr UINT kOvStressBase = 701000u;
+        constexpr UINT kOvStressCount = 600u;
+        for (UINT s = 0u; s < kOvStressCount; ++s) {
+            D3D12_SHADER_RESOURCE_VIEW_DESC stressSrv = rawSrv0;
+            stressSrv.Buffer.FirstElement = 1u + (s % 3u) + 4u * (s / 3u);
+            stressSrv.Buffer.NumElements = 16u;
+            h.createSrv(h.rawDev, env.srcBuf.Get(), &stressSrv, ovCpuAt(kOvStressBase + s));
+        }
+        env.WriteOutUav(ovCpuAt(kOvStressBase + kOvStressCount), 0u, 16u);
+        env.WriteOutUav(ovCpuAt(kOvStressBase + kOvStressCount + 1u), 16u, 16u);
 
-    const FARPROC* devVt = *static_cast<const FARPROC* const*>(rawDev);
-    const auto devRelease = std::bit_cast<ReleaseFn>(devVt[2]);
-    const auto createQueue = std::bit_cast<CreateQueueFn>(devVt[0x40 / sizeof(FARPROC)]);
-    const auto createAlloc = std::bit_cast<CreateAllocFn>(devVt[0x48 / sizeof(FARPROC)]);
-    const auto createComputePso = std::bit_cast<CreateComputePsoFn>(devVt[0x58 / sizeof(FARPROC)]);
-    const auto createDescHeap = std::bit_cast<CreateDescHeapFn>(devVt[0x70 / sizeof(FARPROC)]);
-    const auto getDescInc = std::bit_cast<GetDescIncFn>(devVt[0x78 / sizeof(FARPROC)]);
-    const auto createRootSig = std::bit_cast<CreateRootSigFn>(devVt[0x80 / sizeof(FARPROC)]);
-    const auto createSrv = std::bit_cast<CreateSrvFn>(devVt[0x90 / sizeof(FARPROC)]);
-    const auto createUav = std::bit_cast<CreateUavFn>(devVt[0x98 / sizeof(FARPROC)]);
-    const auto createCommitted = std::bit_cast<CreateCommittedFn>(devVt[0xD8 / sizeof(FARPROC)]);
-    const auto createPlacedX = std::bit_cast<CreatePlacedXFn>(devVt[0x160 / sizeof(FARPROC)]);
-    const auto writeSrvX = std::bit_cast<WriteSrvXFn>(devVt[0x230 / sizeof(FARPROC)]);
-    const auto createListX = std::bit_cast<CreateListXFn>(devVt[0x248 / sizeof(FARPROC)]);
+        auto* ovHeapArg = reinterpret_cast<ID3D12DescriptorHeap*>(ovHeapUnk.Get());
+        auto runOverflowPass = [&](uint32_t tag) {
+            env.WriteUploadPattern(tag);
+            h.ResetRecording();
+            h.clCopyBuf(h.rawList, env.srcBuf.Get(), 0ull, env.uploadBuf.Get(), 0ull, env.kSrcBytes);
+            h.clSetHeaps(h.rawList, 1u, &ovHeapArg);
+            h.clSetRoot(h.rawList, env.rootSig.Get());
+            h.clSetPso(h.rawList, env.psoRaw.Get());
+            h.clSetTable(h.rawList, 0u, ovGpuAt(kOvSlotRawA));
+            h.clSetTable(h.rawList, 1u, ovGpuAt(kOvSlotRawA + 1u));
+            h.clDispatch(h.rawList, 1u, 1u, 1u);
+            h.clSetTable(h.rawList, 0u, ovGpuAt(kOvSlotRawB));
+            h.clSetTable(h.rawList, 1u, ovGpuAt(kOvSlotRawB + 1u));
+            h.clDispatch(h.rawList, 1u, 1u, 1u);
+            h.clSetPso(h.rawList, env.psoTyped3.Get());
+            h.clSetTable(h.rawList, 0u, ovGpuAt(kOvSlotTypA));
+            h.clSetTable(h.rawList, 1u, ovGpuAt(kOvSlotTypA + 1u));
+            h.clDispatch(h.rawList, 1u, 1u, 1u);
+            h.clSetTable(h.rawList, 0u, ovGpuAt(kOvSlotTypB));
+            h.clSetTable(h.rawList, 1u, ovGpuAt(kOvSlotTypB + 1u));
+            h.clDispatch(h.rawList, 1u, 1u, 1u);
+            h.clBarrier(h.rawList, 1u, &env.uavBarrier);
+            h.clCopyBuf(h.rawList, env.rbBuf.Get(), 0ull, env.outBuf.Get(), 0ull, env.kOutBytes);
+            h.CloseExecuteAndWait();
+            std::vector<uint32_t> words;
+            env.ReadbackWords(words);
+            for (uint32_t k = 0u; k < 16u; ++k) {
+                CHECK(words[0u + k] == (tag | (7u + k)));
+                CHECK(words[16u + k] == (tag | (7u + k)));
+            }
+            for (uint32_t k = 0u; k < 12u; ++k) {
+                CHECK(words[32u + k] == (tag | (3u + k)));
+                CHECK(words[44u + k] == (tag | (3u + k)));
+            }
+        };
+        runOverflowPass(0xCAFE0000u);
+        runOverflowPass(0x51500000u);
 
-    void* const reservePlacedPtr = ::VirtualAlloc(nullptr, 256u * 1024u, MEM_RESERVE, PAGE_NOACCESS);
-    void* const reserveStreamPtr = ::VirtualAlloc(nullptr, 256u * 1024u, MEM_RESERVE, PAGE_NOACCESS);
-    void* const reserveSrgbStreamPtr = ::VirtualAlloc(nullptr, 256u * 1024u, MEM_RESERVE, PAGE_NOACCESS);
-    void* const commitPtr = ::VirtualAlloc(nullptr, 131072u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    void* const commitZeroStreamPtr = ::VirtualAlloc(nullptr, 4096u * 1024u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    CHECK(reservePlacedPtr != nullptr && reserveStreamPtr != nullptr &&
-          reserveSrgbStreamPtr != nullptr &&
-          commitPtr != nullptr && commitZeroStreamPtr != nullptr);
+        // Verify first (FirstElement=1) and last (FirstElement=799) of the 600 unaligned shadows.
+        h.ResetRecording();
+        h.clSetHeaps(h.rawList, 1u, &ovHeapArg);
+        h.clSetRoot(h.rawList, env.rootSig.Get());
+        h.clSetPso(h.rawList, env.psoRaw.Get());
+        h.clSetTable(h.rawList, 0u, ovGpuAt(kOvStressBase));
+        h.clSetTable(h.rawList, 1u, ovGpuAt(kOvStressBase + kOvStressCount));
+        h.clDispatch(h.rawList, 1u, 1u, 1u);
+        h.clSetTable(h.rawList, 0u, ovGpuAt(kOvStressBase + kOvStressCount - 1u));
+        h.clSetTable(h.rawList, 1u, ovGpuAt(kOvStressBase + kOvStressCount + 1u));
+        h.clDispatch(h.rawList, 1u, 1u, 1u);
+        h.clBarrier(h.rawList, 1u, &env.uavBarrier);
+        h.clCopyBuf(h.rawList, env.rbBuf.Get(), 0ull, env.outBuf.Get(), 0ull, env.kOutBytes);
+        h.CloseExecuteAndWait();
+        std::vector<uint32_t> stressWords;
+        env.ReadbackWords(stressWords);
+        for (uint32_t k = 0u; k < 16u; ++k) {
+            CHECK(stressWords[0u + k] == (0x51500000u | (1u + k)));
+            CHECK(stressWords[16u + k] == (0x51500000u | (799u + k)));
+        }
 
-    D3D12_RESOURCE_DESC partialBc1Desc{};
-    partialBc1Desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    partialBc1Desc.Width = 512u;
-    partialBc1Desc.Height = 512u;
-    partialBc1Desc.DepthOrArraySize = 1u;
-    partialBc1Desc.MipLevels = 10u;
-    partialBc1Desc.Format = DXGI_FORMAT_BC1_UNORM;
-    partialBc1Desc.SampleDesc = {1u, 0u};
-    partialBc1Desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-    pc_compat::ScarlettTextureLayout partialBc1Layout{};
-    CHECK(pc_compat::ComputeScarlettTextureLayout(partialBc1Desc, partialBc1Layout) == S_OK);
-    CHECK(partialBc1Layout.firstTailMip > 0u && partialBc1Layout.firstTailMip < partialBc1Layout.mipLevels);
-    CHECK(partialBc1Layout.MinResidentBytes() > 0u && partialBc1Layout.MinResidentBytes() < partialBc1Layout.totalSizeBytes);
-    for (UINT m = 0u; m < partialBc1Layout.firstTailMip; ++m) {
-        CHECK(partialBc1Layout.mips[m].offsetBytes >= partialBc1Layout.MinResidentBytes());
-    }
-    const size_t partialAllocBytes = (partialBc1Layout.totalSizeBytes + 65535u) & ~size_t{65535u};
-    void* const partialCommitPtr = ::VirtualAlloc(nullptr, partialAllocBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    CHECK(partialCommitPtr != nullptr);
-    {
-        // Populate ONLY the packed mip tail [0 .. MinResidentBytes) with solid-red BC1 blocks
-        // (RGB565 0xF800 > 0xF000, index 0 -> opaque red (255, 0, 0, 255)); leave top mips 0.
-        static constexpr uint8_t kBc1Red[8u] = {0x00u, 0xF8u, 0x00u, 0xF0u, 0x00u, 0x00u, 0x00u, 0x00u};
-        auto* dst = static_cast<uint8_t*>(partialCommitPtr);
-        for (size_t off = 0u; off + 8u <= partialBc1Layout.MinResidentBytes(); off += 8u) {
-            std::memcpy(dst + off, kBc1Red, 8u);
+        // Pass 3(d): O(1) PurgeOverflowResource selective purge + idle-bucket recycling across destruction.
+        constexpr UINT kOvTmpSlot = 702000u;
+        env.WriteOutUav(ovCpuAt(kOvTmpSlot + 1u), 0u, 16u);
+        env.WriteOutUav(ovCpuAt(kOvTmpSlot + 2u), 16u, 16u);
+        {
+            Microsoft::WRL::ComPtr<ID3D12Resource> tmpBufA;
+            h.MakeBuffer(D3D12_HEAP_TYPE_DEFAULT, env.kSrcBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                         D3D12_RESOURCE_STATE_COMMON, tmpBufA);
+            D3D12_SHADER_RESOURCE_VIEW_DESC tmpSrvA = rawSrv0;
+            tmpSrvA.Buffer.FirstElement = 9u;
+            tmpSrvA.Buffer.NumElements = 16u;
+            h.createSrv(h.rawDev, tmpBufA.Get(), &tmpSrvA, ovCpuAt(kOvTmpSlot));
+            env.WriteUploadPattern(0x77110000u);
+            h.ResetRecording();
+            h.clCopyBuf(h.rawList, tmpBufA.Get(), 0ull, env.uploadBuf.Get(), 0ull, env.kSrcBytes);
+            h.clSetHeaps(h.rawList, 1u, &ovHeapArg);
+            h.clSetRoot(h.rawList, env.rootSig.Get());
+            h.clSetPso(h.rawList, env.psoRaw.Get());
+            h.clSetTable(h.rawList, 0u, ovGpuAt(kOvTmpSlot));
+            h.clSetTable(h.rawList, 1u, ovGpuAt(kOvTmpSlot + 1u));
+            h.clDispatch(h.rawList, 1u, 1u, 1u);
+            h.clBarrier(h.rawList, 1u, &env.uavBarrier);
+            h.clCopyBuf(h.rawList, env.rbBuf.Get(), 0ull, env.outBuf.Get(), 0ull, env.kOutBytes);
+            h.CloseExecuteAndWait();
+            std::vector<uint32_t> tmpWordsA;
+            env.ReadbackWords(tmpWordsA);
+            for (uint32_t k = 0u; k < 16u; ++k) {
+                CHECK(tmpWordsA[0u + k] == (0x77110000u | (9u + k)));
+            }
+        }
+        {
+            Microsoft::WRL::ComPtr<ID3D12Resource> tmpBufB;
+            h.MakeBuffer(D3D12_HEAP_TYPE_DEFAULT, env.kSrcBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                         D3D12_RESOURCE_STATE_COMMON, tmpBufB);
+            D3D12_SHADER_RESOURCE_VIEW_DESC tmpSrvB = rawSrv0;
+            tmpSrvB.Buffer.FirstElement = 11u;
+            tmpSrvB.Buffer.NumElements = 16u;
+            h.createSrv(h.rawDev, tmpBufB.Get(), &tmpSrvB, ovCpuAt(kOvTmpSlot));
+            env.WriteUploadPattern(0x88220000u);
+            h.ResetRecording();
+            h.clCopyBuf(h.rawList, tmpBufB.Get(), 0ull, env.uploadBuf.Get(), 0ull, env.kSrcBytes);
+            h.clSetHeaps(h.rawList, 1u, &ovHeapArg);
+            h.clSetRoot(h.rawList, env.rootSig.Get());
+            h.clSetPso(h.rawList, env.psoRaw.Get());
+            h.clSetTable(h.rawList, 0u, ovGpuAt(kOvTmpSlot));
+            h.clSetTable(h.rawList, 1u, ovGpuAt(kOvTmpSlot + 1u));
+            h.clDispatch(h.rawList, 1u, 1u, 1u);
+            h.clSetTable(h.rawList, 0u, ovGpuAt(kOvSlotRawA));
+            h.clSetTable(h.rawList, 1u, ovGpuAt(kOvTmpSlot + 2u));
+            h.clDispatch(h.rawList, 1u, 1u, 1u);
+            h.clBarrier(h.rawList, 1u, &env.uavBarrier);
+            h.clCopyBuf(h.rawList, env.rbBuf.Get(), 0ull, env.outBuf.Get(), 0ull, env.kOutBytes);
+            h.CloseExecuteAndWait();
+            std::vector<uint32_t> tmpWordsB;
+            env.ReadbackWords(tmpWordsB);
+            for (uint32_t k = 0u; k < 16u; ++k) {
+                CHECK(tmpWordsB[0u + k] == (0x88220000u | (11u + k)));
+                CHECK(tmpWordsB[16u + k] == (0x51500000u | (7u + k)));
+            }
         }
     }
-    UINT64 unmappedFreeVa = 0ull;
-    for (UINT64 probe = 0x0000500000000000ull; probe < 0x0000600000000000ull; probe += 0x1000000ull) {
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (::VirtualQuery(reinterpret_cast<const void*>(static_cast<uintptr_t>(probe)), &mbi, sizeof(mbi)) == sizeof(mbi) &&
-            mbi.State == MEM_FREE && mbi.RegionSize >= 1024u * 1024u) {
-            unmappedFreeVa = probe;
-            break;
+
+    env.Teardown();
+    std::puts("PASS: real-GPU overflow ring shadow cache, 600-shadow stress & O(1) selective purge verified");
+}
+
+// Decomposed from CheckUnalignedRawShadowGpuParity (Passes 4 & 5): unaligned 12B-typed
+// WriteShaderResourceViewX on lazy UAV CreatePlacedResourceX buffer + UmaBufferSlabPool
+// 64 KiB page promotion and 128 KiB LargeStaticSpan covering-span reuse.
+static void CheckLazyUavUnalignedShadowAndSlabCoalesceGpu() {
+    pc_compat::test_fixtures::ScopedVirtualAlloc lazyUavMem;
+    pc_compat::test_fixtures::ScopedVirtualAlloc staticCoalesceMem;
+    CHECK(lazyUavMem.Allocate(65536u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    CHECK(staticCoalesceMem.Allocate(256u * 1024u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    {
+        auto* words = staticCoalesceMem.As<uint32_t>();
+        for (uint32_t i = 0u; i < (256u * 1024u) / sizeof(uint32_t); ++i) {
+            words[i] = 0xC0A10000u | i;
         }
     }
-    CHECK(unmappedFreeVa != 0ull);
+
+    RawShadowComputeEnv env;
+    env.Initialize(true);
+    auto& h = env.h;
+    env.WriteOutUav(h.VisCpuAt(1u), 0u, 16u);
+    auto* visHeapArg = h.VisHeapArg();
+
+    // Pass 4 (Phase 16): raw WriteShaderResourceViewX at +20B on unmaterialized lazy UAV buffer.
     {
-        auto* p = static_cast<uint8_t*>(commitPtr);
-        for (size_t i = 0u; i < 65536u; i += 4u) {
-            p[i + 0u] = 0xE0u;
-            p[i + 1u] = 0x20u;
-            p[i + 2u] = 0x40u;
-            p[i + 3u] = 0xFFu;
+        const D3D12_RESOURCE_DESC lazyDesc = pc_compat::test_fixtures::BufferDesc(
+            env.kSrcBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        Microsoft::WRL::ComPtr<ID3D12Resource> lazyUavBuf;
+        CHECK(SUCCEEDED(h.createPlacedX(
+            h.rawDev, static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(lazyUavMem.Address()),
+            &lazyDesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+            IID_PPV_ARGS(lazyUavBuf.GetAddressOf()))) && lazyUavBuf);
+
+        const D3D12_RESOURCE_DESC rawBufDesc = pc_compat::test_fixtures::BufferDesc(1024ull);
+        alignas(8) uint8_t rawView[64u]{};
+        D3D12_SHADER_RESOURCE_VIEW_DESC rawTyped{};
+        rawTyped.Format = DXGI_FORMAT_R32G32B32_UINT;
+        rawTyped.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        rawTyped.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        rawTyped.Buffer = {0ull, 6u, 0u, D3D12_BUFFER_SRV_FLAG_NONE};
+        const UINT64 unalignedAddr = lazyUavMem.Address() + 20ull;
+        std::memcpy(rawView, &rawTyped, sizeof(rawTyped));
+        std::memcpy(rawView + 0x28u, &unalignedAddr, sizeof(unalignedAddr));
+        h.writeSrvX(h.rawDev, &rawBufDesc, rawView, h.VisCpuAt(8u).ptr);
+
+        h.ResetRecording();
+        h.clSetHeaps(h.rawList, 1u, &visHeapArg);
+        h.clSetRoot(h.rawList, env.rootSig.Get());
+        h.clSetPso(h.rawList, env.psoTyped3.Get());
+        h.clSetTable(h.rawList, 0u, h.VisGpuAt(8u));
+        h.clSetTable(h.rawList, 1u, h.VisGpuAt(1u));
+        h.clDispatch(h.rawList, 1u, 1u, 1u);
+        h.CloseExecuteAndWait();
+
+        env.WriteUploadPattern(0xFACE0000u);
+        h.ResetRecording();
+        h.clCopyBuf(h.rawList, lazyUavBuf.Get(), 0ull, env.uploadBuf.Get(), 0ull, env.kSrcBytes);
+        h.clSetHeaps(h.rawList, 1u, &visHeapArg);
+        h.clSetRoot(h.rawList, env.rootSig.Get());
+        h.clSetPso(h.rawList, env.psoTyped3.Get());
+        h.clSetTable(h.rawList, 0u, h.VisGpuAt(8u));
+        h.clSetTable(h.rawList, 1u, h.VisGpuAt(1u));
+        h.clDispatch(h.rawList, 1u, 1u, 1u);
+        h.clBarrier(h.rawList, 1u, &env.uavBarrier);
+        h.clCopyBuf(h.rawList, env.rbBuf.Get(), 0ull, env.outBuf.Get(), 0ull, env.kOutBytes);
+        h.CloseExecuteAndWait();
+        std::vector<uint32_t> pass4;
+        env.ReadbackWords(pass4);
+        for (uint32_t k = 0u; k < 12u; ++k) {
+            CHECK(pass4[k] == (0xFACE0000u | (5u + k)));
         }
-        std::memset(p + 65536u, 0, 65536u);
     }
 
-    void* npPtr = nullptr;
-    void* npPlacedPtr = nullptr;
-    void* smallPtr = nullptr;
-    void* bc5TailZeroPtr = nullptr;
-    void* bc5UpgradeZeroTailPtr = nullptr;
-    void* bc5PartialTailMipPtr = nullptr;
-    void* typelessChromaZeroPtr = nullptr;
-
+    // Pass 5 (Phase 18): UmaBufferSlabPool 64 KiB static page promotion + 128 KiB LargeStaticSpan reuse.
     {
-        ComPtr<ID3D12CommandAllocator> alloc;
-        CHECK(SUCCEEDED(createAlloc(rawDev, D3D12_COMMAND_LIST_TYPE_DIRECT,
-                                    IID_PPV_ARGS(alloc.GetAddressOf()))) && alloc);
-        ComPtr<ID3D12Device> desktopDev;
-        CHECK(SUCCEEDED(alloc->GetDevice(IID_PPV_ARGS(desktopDev.GetAddressOf()))) && desktopDev);
+        auto writeRawBufSlice = [&](UINT slot, UINT64 byteOffset, UINT64 spanBytes) {
+            const D3D12_RESOURCE_DESC rbd = pc_compat::test_fixtures::BufferDesc(spanBytes);
+            alignas(8) uint8_t rawView[64u]{};
+            D3D12_SHADER_RESOURCE_VIEW_DESC rsrv{};
+            rsrv.Format = DXGI_FORMAT_R32_TYPELESS;
+            rsrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+            rsrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            rsrv.Buffer = {0ull, static_cast<UINT>(spanBytes / 4ull), 0u, D3D12_BUFFER_SRV_FLAG_RAW};
+            const UINT64 va = staticCoalesceMem.Address() + byteOffset;
+            std::memcpy(rawView, &rsrv, sizeof(rsrv));
+            std::memcpy(rawView + 0x28u, &va, sizeof(va));
+            h.writeSrvX(h.rawDev, &rbd, rawView, h.VisCpuAt(slot).ptr);
+        };
+        writeRawBufSlice(9u, 0ull, 1024ull);
+        writeRawBufSlice(10u, 4096ull, 1024ull);
+        writeRawBufSlice(11u, 16384ull, 1024ull);
+        writeRawBufSlice(12u, 65536ull, 131072ull);
+        writeRawBufSlice(13u, 65536ull + 61440ull, 8192ull);
 
-        const D3D12_COMMAND_QUEUE_DESC qDesc{
-            D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL,
-            D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
-        ComPtr<IUnknown> queueUnk;
-        CHECK(SUCCEEDED(createQueue(rawDev, &qDesc, __uuidof(ID3D12CommandQueue),
-                                    reinterpret_cast<void**>(queueUnk.GetAddressOf()))) && queueUnk);
-        const FARPROC* qVt = *reinterpret_cast<const FARPROC* const*>(queueUnk.Get());
-        const auto execLists = std::bit_cast<ExecListsFn>(qVt[0x50 / sizeof(FARPROC)]);
-        const auto signalQ = std::bit_cast<SignalFn>(qVt[0x80 / sizeof(FARPROC)]);
+        struct SliceExpect { UINT slot; uint32_t firstDwordIdx; };
+        const SliceExpect checks[] = {
+            {9u, 0u},
+            {10u, 1024u},
+            {11u, 4096u},
+            {12u, 16384u},
+            {13u, 16384u + 15360u},
+        };
+        for (const auto& c : checks) {
+            h.ResetRecording();
+            h.clSetHeaps(h.rawList, 1u, &visHeapArg);
+            h.clSetRoot(h.rawList, env.rootSig.Get());
+            h.clSetPso(h.rawList, env.psoRaw.Get());
+            h.clSetTable(h.rawList, 0u, h.VisGpuAt(c.slot));
+            h.clSetTable(h.rawList, 1u, h.VisGpuAt(1u));
+            h.clDispatch(h.rawList, 1u, 1u, 1u);
+            h.clBarrier(h.rawList, 1u, &env.uavBarrier);
+            h.clCopyBuf(h.rawList, env.rbBuf.Get(), 0ull, env.outBuf.Get(), 0ull, env.kOutBytes);
+            h.CloseExecuteAndWait();
+            std::vector<uint32_t> words;
+            env.ReadbackWords(words);
+            for (uint32_t k = 0u; k < 16u; ++k) {
+                CHECK(words[k] == (0xC0A10000u | (c.firstDwordIdx + k)));
+            }
+        }
+    }
 
-        ComPtr<ID3D12Fence> fence;
-        CHECK(SUCCEEDED(desktopDev->CreateFence(0ull, D3D12_FENCE_FLAG_NONE,
-                                                IID_PPV_ARGS(fence.GetAddressOf()))) && fence);
+    env.Teardown();
+    std::puts("PASS: real-GPU lazy UAV unaligned raw shadow & UmaBufferSlabPool 64K/128K coalesce verified");
+}
+
+// Shared fixture for the 4 decomposed neutral mid-gray GPU parity cases.
+struct NeutralGraySampleEnv final {
+    static constexpr UINT64 kOutBytes = 64ull;
+
+    ScarlettComputeHarness h;
+    Microsoft::WRL::ComPtr<ID3D12RootSignature> rootSig;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
+    Microsoft::WRL::ComPtr<ID3D12RootSignature> bindlessRootSig;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> bindlessPso;
+    Microsoft::WRL::ComPtr<ID3D12Resource> outBuf;
+    Microsoft::WRL::ComPtr<ID3D12Resource> rbBuf;
+    D3D12_RESOURCE_BARRIER uavBarrier{};
+    UINT nextSlot = 1u;
+
+    void Initialize(bool withBindless = false) {
+        constexpr char kSampleCsSrc[] =
+            "Texture2D<float4> srcTex : register(t0);\n"
+            "SamplerState samp : register(s0);\n"
+            "RWBuffer<uint> dstOut : register(u0);\n"
+            "[numthreads(1, 1, 1)]\n"
+            "void main() {\n"
+            "    float4 v = srcTex.SampleLevel(samp, float2(0.5, 0.5), 0.0);\n"
+            "    dstOut[0] = (uint)(saturate(v.r) * 255.0 + 0.5);\n"
+            "    dstOut[1] = (uint)(saturate(v.g) * 255.0 + 0.5);\n"
+            "    dstOut[2] = (uint)(saturate(v.b) * 255.0 + 0.5);\n"
+            "    dstOut[3] = (uint)(saturate(v.a) * 255.0 + 0.5);\n"
+            "    float yr = saturate(v.r + 1.402 * (v.b - 0.5));\n"
+            "    float yg = saturate(v.r - 0.344136 * (v.g - 0.5) - 0.714136 * (v.b - 0.5));\n"
+            "    float yb = saturate(v.r + 1.772 * (v.g - 0.5));\n"
+            "    dstOut[4] = (uint)(yr * 255.0 + 0.5);\n"
+            "    dstOut[5] = (uint)(yg * 255.0 + 0.5);\n"
+            "    dstOut[6] = (uint)(yb * 255.0 + 0.5);\n"
+            "}\n";
+        std::vector<uint8_t> csBytes;
+        CHECK(pc_compat::test_fixtures::CompileHlslShaderDxbc(
+            std::string_view(kSampleCsSrc, sizeof(kSampleCsSrc) - 1u), "main", "cs_5_0", 0u, csBytes));
+
+        h.Initialize(withBindless ? 4096u : 256u, 0u, true);
 
         D3D12_DESCRIPTOR_RANGE ranges[2]{};
         ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
@@ -1942,978 +1757,859 @@ static void CheckNeutralGrayGpuParity() {
         staticSamp.ShaderRegister = 0u;
         staticSamp.RegisterSpace = 0u;
         staticSamp.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
         D3D12_VERSIONED_ROOT_SIGNATURE_DESC rootDesc{};
         rootDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_0;
         rootDesc.Desc_1_0.NumParameters = 2u;
         rootDesc.Desc_1_0.pParameters = rootParams;
         rootDesc.Desc_1_0.NumStaticSamplers = 1u;
         rootDesc.Desc_1_0.pStaticSamplers = &staticSamp;
-        ComPtr<ID3DBlob> rootBlob;
-        ComPtr<ID3D12RootSignature> rootSig;
-        CHECK(SUCCEEDED(serializeRoot(&rootDesc, rootBlob.GetAddressOf(), nullptr)) && rootBlob);
-        CHECK(SUCCEEDED(createRootSig(rawDev, 0u, rootBlob->GetBufferPointer(), rootBlob->GetBufferSize(),
-                                      IID_PPV_ARGS(rootSig.GetAddressOf()))) && rootSig);
+        h.CreateRootSig(rootDesc, rootSig);
+        h.CreateComputePso(rootSig.Get(), csBytes, pso);
 
-        D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc{};
-        psoDesc.pRootSignature = rootSig.Get();
-        psoDesc.CS = {csBytes.data(), csBytes.size()};
-        ComPtr<ID3D12PipelineState> pso;
-        CHECK(SUCCEEDED(createComputePso(rawDev, &psoDesc, IID_PPV_ARGS(pso.GetAddressOf()))) && pso);
+        if (withBindless) {
+            constexpr char kBindlessSampleCsSrc[] =
+                "Texture2D<float4> bindlessTex[] : register(t0);\n"
+                "SamplerState samp : register(s0);\n"
+                "RWBuffer<uint> dstOut : register(u0);\n"
+                "[numthreads(1, 1, 1)]\n"
+                "void main() {\n"
+                "    float4 v = bindlessTex[699].SampleLevel(samp, float2(0.5, 0.5), 0.0);\n"
+                "    dstOut[0] = (uint)(saturate(v.r) * 255.0 + 0.5);\n"
+                "    dstOut[1] = (uint)(saturate(v.g) * 255.0 + 0.5);\n"
+                "    dstOut[2] = (uint)(saturate(v.b) * 255.0 + 0.5);\n"
+                "    dstOut[3] = (uint)(saturate(v.a) * 255.0 + 0.5);\n"
+                "    float yr = saturate(v.r + 1.402 * (v.b - 0.5));\n"
+                "    float yg = saturate(v.r - 0.344136 * (v.g - 0.5) - 0.714136 * (v.b - 0.5));\n"
+                "    float yb = saturate(v.r + 1.772 * (v.g - 0.5));\n"
+                "    dstOut[4] = (uint)(yr * 255.0 + 0.5);\n"
+                "    dstOut[5] = (uint)(yg * 255.0 + 0.5);\n"
+                "    dstOut[6] = (uint)(yb * 255.0 + 0.5);\n"
+                "}\n";
+            std::vector<uint8_t> csBindlessBytes;
+            CHECK(pc_compat::test_fixtures::CompileHlslShaderDxbc(
+                std::string_view(kBindlessSampleCsSrc, sizeof(kBindlessSampleCsSrc) - 1u),
+                "main", "cs_5_1", D3DCOMPILE_ENABLE_UNBOUNDED_DESCRIPTOR_TABLES, csBindlessBytes));
 
-        D3D12_DESCRIPTOR_RANGE bindlessRanges[2]{};
-        bindlessRanges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-        bindlessRanges[0].NumDescriptors = UINT_MAX;
-        bindlessRanges[0].BaseShaderRegister = 0u;
-        bindlessRanges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
-        bindlessRanges[1].NumDescriptors = 1u;
-        bindlessRanges[1].BaseShaderRegister = 0u;
-        D3D12_ROOT_PARAMETER bindlessParams[2]{};
-        for (UINT p = 0u; p < 2u; ++p) {
-            bindlessParams[p].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-            bindlessParams[p].DescriptorTable.NumDescriptorRanges = 1u;
-            bindlessParams[p].DescriptorTable.pDescriptorRanges = &bindlessRanges[p];
+            D3D12_DESCRIPTOR_RANGE bindlessRanges[2]{};
+            bindlessRanges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+            bindlessRanges[0].NumDescriptors = UINT_MAX;
+            bindlessRanges[0].BaseShaderRegister = 0u;
+            bindlessRanges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+            bindlessRanges[1].NumDescriptors = 1u;
+            bindlessRanges[1].BaseShaderRegister = 0u;
+            D3D12_ROOT_PARAMETER bindlessParams[2]{};
+            for (UINT p = 0u; p < 2u; ++p) {
+                bindlessParams[p].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                bindlessParams[p].DescriptorTable.NumDescriptorRanges = 1u;
+                bindlessParams[p].DescriptorTable.pDescriptorRanges = &bindlessRanges[p];
+            }
+            D3D12_VERSIONED_ROOT_SIGNATURE_DESC bindlessRootDesc{};
+            bindlessRootDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_0;
+            bindlessRootDesc.Desc_1_0.NumParameters = 2u;
+            bindlessRootDesc.Desc_1_0.pParameters = bindlessParams;
+            bindlessRootDesc.Desc_1_0.NumStaticSamplers = 1u;
+            bindlessRootDesc.Desc_1_0.pStaticSamplers = &staticSamp;
+            h.CreateRootSig(bindlessRootDesc, bindlessRootSig);
+            h.CreateComputePso(bindlessRootSig.Get(), csBindlessBytes, bindlessPso);
         }
-        D3D12_VERSIONED_ROOT_SIGNATURE_DESC bindlessRootDesc{};
-        bindlessRootDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_0;
-        bindlessRootDesc.Desc_1_0.NumParameters = 2u;
-        bindlessRootDesc.Desc_1_0.pParameters = bindlessParams;
-        bindlessRootDesc.Desc_1_0.NumStaticSamplers = 1u;
-        bindlessRootDesc.Desc_1_0.pStaticSamplers = &staticSamp;
-        ComPtr<ID3DBlob> bindlessRootBlob;
-        ComPtr<ID3D12RootSignature> bindlessRootSig;
-        CHECK(SUCCEEDED(serializeRoot(&bindlessRootDesc, bindlessRootBlob.GetAddressOf(), nullptr)) && bindlessRootBlob);
-        CHECK(SUCCEEDED(createRootSig(rawDev, 0u, bindlessRootBlob->GetBufferPointer(),
-                                      bindlessRootBlob->GetBufferSize(),
-                                      IID_PPV_ARGS(bindlessRootSig.GetAddressOf()))) && bindlessRootSig);
-        D3D12_COMPUTE_PIPELINE_STATE_DESC bindlessPsoDesc{};
-        bindlessPsoDesc.pRootSignature = bindlessRootSig.Get();
-        bindlessPsoDesc.CS = {csBindlessBytes.data(), csBindlessBytes.size()};
-        ComPtr<ID3D12PipelineState> bindlessPso;
-        CHECK(SUCCEEDED(createComputePso(rawDev, &bindlessPsoDesc, IID_PPV_ARGS(bindlessPso.GetAddressOf()))) && bindlessPso);
 
-        constexpr UINT64 kOutBytes = 64ull;
-        ComPtr<ID3D12Resource> outBuf, rbBuf;
-        const D3D12_HEAP_PROPERTIES defHp{
-            D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
-        const D3D12_HEAP_PROPERTIES rbHp{
-            D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
-        const D3D12_RESOURCE_DESC outDesc{
-            D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, kOutBytes, 1u, 1u, 1u,
-            DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
-        const D3D12_RESOURCE_DESC rbDesc{
-            D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, kOutBytes, 1u, 1u, 1u,
-            DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
-        CHECK(SUCCEEDED(createCommitted(rawDev, &defHp, D3D12_HEAP_FLAG_NONE, &outDesc,
-                                        D3D12_RESOURCE_STATE_COMMON, nullptr,
-                                        IID_PPV_ARGS(outBuf.GetAddressOf()))) && outBuf);
-        CHECK(SUCCEEDED(createCommitted(rawDev, &rbHp, D3D12_HEAP_FLAG_NONE, &rbDesc,
-                                        D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                        IID_PPV_ARGS(rbBuf.GetAddressOf()))) && rbBuf);
-
-        const D3D12_DESCRIPTOR_HEAP_DESC visHeapDesc{
-            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4096u, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
-        ComPtr<IUnknown> visHeapUnk;
-        CHECK(SUCCEEDED(createDescHeap(rawDev, &visHeapDesc, __uuidof(ID3D12DescriptorHeap),
-                                       reinterpret_cast<void**>(visHeapUnk.GetAddressOf()))) && visHeapUnk);
-        const UINT inc = getDescInc(rawDev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        CHECK(inc != 0u);
-        const FARPROC* visHeapVt = *reinterpret_cast<const FARPROC* const*>(visHeapUnk.Get());
-        const SIZE_T visCpuStart = std::bit_cast<HeapCpuStartFn>(visHeapVt[9])(visHeapUnk.Get());
-        const UINT64 visGpuStart = std::bit_cast<HeapGpuStartFn>(visHeapVt[10])(visHeapUnk.Get());
-        const auto visCpuAt = [&](UINT s) noexcept { return D3D12_CPU_DESCRIPTOR_HANDLE{visCpuStart + SIZE_T{s} * inc}; };
-        const auto visGpuAt = [&](UINT s) noexcept { return visGpuStart + UINT64{s} * inc; };
+        h.MakeBuffer(D3D12_HEAP_TYPE_DEFAULT, kOutBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                     D3D12_RESOURCE_STATE_COMMON, outBuf);
+        h.MakeBuffer(D3D12_HEAP_TYPE_READBACK, kOutBytes, D3D12_RESOURCE_FLAG_NONE,
+                     D3D12_RESOURCE_STATE_COPY_DEST, rbBuf);
 
         D3D12_UNORDERED_ACCESS_VIEW_DESC outUav{};
         outUav.Format = DXGI_FORMAT_R32_UINT;
         outUav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
         outUav.Buffer.FirstElement = 0u;
         outUav.Buffer.NumElements = 16u;
-        createUav(rawDev, outBuf.Get(), nullptr, &outUav, visCpuAt(0u));
+        h.createUav(h.rawDev, outBuf.Get(), nullptr, &outUav, h.VisCpuAt(0u));
 
-        const ScarlettCommandListDesc listDesc{D3D12_COMMAND_LIST_TYPE_DIRECT, 6u, 1u, 0u};
-        void* rawList = nullptr;
-        CHECK(SUCCEEDED(createListX(rawDev, &listDesc, alloc.Get(), nullptr,
-                                    __uuidof(ID3D12GraphicsCommandList), &rawList)) && rawList != nullptr);
-        const FARPROC* clVt = *static_cast<const FARPROC* const*>(rawList);
-        const auto clRelease = std::bit_cast<ReleaseFn>(clVt[2]);
-        const auto clClose = std::bit_cast<CloseFn>(clVt[0x48 / sizeof(FARPROC)]);
-        const auto clReset = std::bit_cast<ResetListFn>(clVt[0x50 / sizeof(FARPROC)]);
-        const auto clDispatch = std::bit_cast<DispatchFn>(clVt[0x70 / sizeof(FARPROC)]);
-        const auto clCopyBuf = std::bit_cast<CopyBufFn>(clVt[0x78 / sizeof(FARPROC)]);
-        const auto clSetPso = std::bit_cast<SetPsoFn>(clVt[0xC8 / sizeof(FARPROC)]);
-        const auto clBarrier = std::bit_cast<BarrierFn>(clVt[0xD0 / sizeof(FARPROC)]);
-        const auto clSetHeaps = std::bit_cast<SetHeapsFn>(clVt[0x100 / sizeof(FARPROC)]);
-        const auto clSetRoot = std::bit_cast<SetComputeRootSigFn>(clVt[0x108 / sizeof(FARPROC)]);
-        const auto clSetTable = std::bit_cast<SetComputeTableFn>(clVt[0x118 / sizeof(FARPROC)]);
-        CHECK(SUCCEEDED(clClose(rawList)));
-
-        auto* visHeapArg = reinterpret_cast<ID3D12DescriptorHeap*>(visHeapUnk.Get());
-        D3D12_RESOURCE_BARRIER uavBarrier{};
+        uavBarrier = {};
         uavBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
         uavBarrier.UAV.pResource = outBuf.Get();
-        UINT64 fenceVal = 0ull;
-
-        auto runSample = [&](UINT srvSlot, uint32_t outVals[7]) {
-            CHECK(SUCCEEDED(alloc->Reset()));
-            CHECK(SUCCEEDED(clReset(rawList, alloc.Get(), nullptr)));
-            clSetHeaps(rawList, 1u, &visHeapArg);
-            clSetRoot(rawList, rootSig.Get());
-            clSetPso(rawList, pso.Get());
-            clSetTable(rawList, 0u, visGpuAt(srvSlot));
-            clSetTable(rawList, 1u, visGpuAt(0u));
-            clDispatch(rawList, 1u, 1u, 1u);
-            clBarrier(rawList, 1u, &uavBarrier);
-            clCopyBuf(rawList, rbBuf.Get(), 0ull, outBuf.Get(), 0ull, kOutBytes);
-            CHECK(SUCCEEDED(clClose(rawList)));
-            ID3D12CommandList* execArr[1]{reinterpret_cast<ID3D12CommandList*>(rawList)};
-            execLists(queueUnk.Get(), 1u, execArr);
-            ++fenceVal;
-            CHECK(SUCCEEDED(signalQ(queueUnk.Get(), fence.Get(), fenceVal)));
-            CHECK(SUCCEEDED(pc_compat::WaitForFenceProgress(fence.Get(), fenceVal, 5000u)));
-            void* mapped = nullptr;
-            const D3D12_RANGE rd{0u, static_cast<SIZE_T>(kOutBytes)};
-            CHECK(SUCCEEDED(rbBuf->Map(0u, &rd, &mapped)) && mapped != nullptr);
-            std::memcpy(outVals, mapped, sizeof(uint32_t) * 7u);
-            const D3D12_RANGE noWrite{0u, 0u};
-            rbBuf->Unmap(0u, &noWrite);
-        };
-
-        auto writeRawTex2dSrv = [&](UINT slot, DXGI_FORMAT resFmt, UINT width, UINT height,
-                                    UINT16 mips, UINT64 titleAddr,
-                                    DXGI_FORMAT viewFmt = DXGI_FORMAT_UNKNOWN,
-                                    UINT mostDetailedMip = 0u,
-                                    UINT srvMipLevels = 0u) {
-            D3D12_RESOURCE_DESC rdesc{};
-            rdesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-            rdesc.Width = width;
-            rdesc.Height = height;
-            rdesc.DepthOrArraySize = 1u;
-            rdesc.MipLevels = mips;
-            rdesc.Format = resFmt;
-            rdesc.SampleDesc = {1u, 0u};
-            rdesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-            alignas(8) uint8_t rawView[64u]{};
-            D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
-            srv.Format = (viewFmt != DXGI_FORMAT_UNKNOWN) ? viewFmt : resFmt;
-            srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-            srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-            const UINT effSrvMips = (srvMipLevels != 0u) ? srvMipLevels : (static_cast<UINT>(mips) - mostDetailedMip);
-            srv.Texture2D = {mostDetailedMip, effSrvMips, 0u, 0.0f};
-            std::memcpy(rawView, &srv, sizeof(srv));
-            std::memcpy(rawView + 0x28u, &titleAddr, sizeof(titleAddr));
-            writeSrvX(rawDev, &rdesc, rawView, visCpuAt(slot).ptr);
-        };
-
-        auto assertNeutralGrayRgb = [&](const char* label, const uint32_t v[7], uint32_t expectedAlpha = 0u) {
-            const bool ok =
-                (v[0] >= 126u && v[0] <= 132u) &&
-                (v[1] >= 126u && v[1] <= 132u) &&
-                (v[2] >= 126u && v[2] <= 132u) &&
-                (v[3] == expectedAlpha) &&
-                (v[4] >= 124u && v[4] <= 134u) &&
-                (v[5] >= 124u && v[5] <= 134u) &&
-                (v[6] >= 124u && v[6] <= 134u);
-            if (!ok) {
-                std::fprintf(stderr, "CheckNeutralGrayGpuParity[%s]: rgba=(%u,%u,%u,%u expA=%u) ycbcr=(%u,%u,%u)\n",
-                             label, v[0], v[1], v[2], v[3], expectedAlpha, v[4], v[5], v[6]);
-            }
-            CHECK(ok);
-        };
-
-        // 1) Shared placeholder textures (unmapped MEM_FREE address) across RGBA8/BC1/BC2/BC3/BC4/BC5/BC7.
-        UINT nextSlot = 1u;
-        struct ColorPhCase { DXGI_FORMAT fmt; const char* name; };
-        const ColorPhCase colorPhFmts[] = {
-            {DXGI_FORMAT_R8G8B8A8_UNORM, "placeholder_RGBA8"},
-            {DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, "placeholder_RGBA8_SRGB"},
-            {DXGI_FORMAT_BC1_UNORM, "placeholder_BC1"},
-            {DXGI_FORMAT_BC1_UNORM_SRGB, "placeholder_BC1_SRGB"},
-            {DXGI_FORMAT_BC2_UNORM, "placeholder_BC2"},
-            {DXGI_FORMAT_BC2_UNORM_SRGB, "placeholder_BC2_SRGB"},
-            {DXGI_FORMAT_BC3_UNORM, "placeholder_BC3"},
-            {DXGI_FORMAT_BC3_UNORM_SRGB, "placeholder_BC3_SRGB"},
-            {DXGI_FORMAT_BC7_UNORM, "placeholder_BC7"},
-            {DXGI_FORMAT_BC7_UNORM_SRGB, "placeholder_BC7_SRGB"},
-        };
-        for (const auto& tc : colorPhFmts) {
-            const UINT slot = nextSlot++;
-            writeRawTex2dSrv(slot, tc.fmt, 256u, 256u, 1u, unmappedFreeVa);
-            uint32_t vals[7]{};
-            runSample(slot, vals);
-            const uint32_t expA =
-                (tc.fmt == DXGI_FORMAT_BC1_UNORM || tc.fmt == DXGI_FORMAT_BC1_UNORM_SRGB) ? 255u : 0u;
-            assertNeutralGrayRgb(tc.name, vals, expA);
-        }
-        {
-            const UINT bc4Slot = nextSlot++;
-            writeRawTex2dSrv(bc4Slot, DXGI_FORMAT_BC4_UNORM, 256u, 256u, 1u, unmappedFreeVa);
-            uint32_t vals[7]{};
-            runSample(bc4Slot, vals);
-            if (!(vals[0] >= 126u && vals[0] <= 130u)) {
-                std::fprintf(stderr, "CheckNeutralGrayGpuParity[placeholder_BC4]: r=%u\n", vals[0]);
-            }
-            CHECK(vals[0] >= 126u && vals[0] <= 130u);
-
-            const UINT bc5Slot = nextSlot++;
-            writeRawTex2dSrv(bc5Slot, DXGI_FORMAT_BC5_UNORM, 256u, 256u, 1u, unmappedFreeVa);
-            runSample(bc5Slot, vals);
-            if (!(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u)) {
-                std::fprintf(stderr, "CheckNeutralGrayGpuParity[placeholder_BC5]: rg=(%u,%u)\n", vals[0], vals[1]);
-            }
-            CHECK(vals[0] >= 126u && vals[0] <= 130u);
-            CHECK(vals[1] >= 126u && vals[1] <= 130u);
-        }
-
-        // 2) Lazy unmaterialized CreatePlacedResourceX Texture2D SRV (ResolveNeutralDeferredTexResource)
-        // sampled via unbounded SM 5.1 bindless descriptor table beyond the root-table sync prefix
-        // (matching direct bindless ResourceDescriptorHeap access without force-materializing the RT).
-        {
-            D3D12_RESOURCE_DESC placedDesc{};
-            placedDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-            placedDesc.Width = 256ull;
-            placedDesc.Height = 256u;
-            placedDesc.DepthOrArraySize = 1u;
-            placedDesc.MipLevels = 1u;
-            placedDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-            placedDesc.SampleDesc = {1u, 0u};
-            placedDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-            placedDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-            ComPtr<ID3D12Resource> placedTex;
-            CHECK(SUCCEEDED(createPlacedX(
-                rawDev, reinterpret_cast<D3D12_GPU_VIRTUAL_ADDRESS>(reservePlacedPtr),
-                &placedDesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
-                IID_PPV_ARGS(placedTex.GetAddressOf()))) && placedTex);
-            D3D12_SHADER_RESOURCE_VIEW_DESC placedSrv{};
-            placedSrv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-            placedSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-            placedSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-            placedSrv.Texture2D = {0u, 1u, 0u, 0.0f};
-            constexpr UINT kBindlessLazySlot = 700u;
-            createSrv(rawDev, placedTex.Get(), &placedSrv, visCpuAt(kBindlessLazySlot));
-            CHECK(SUCCEEDED(alloc->Reset()));
-            CHECK(SUCCEEDED(clReset(rawList, alloc.Get(), nullptr)));
-            clSetHeaps(rawList, 1u, &visHeapArg);
-            clSetRoot(rawList, bindlessRootSig.Get());
-            clSetPso(rawList, bindlessPso.Get());
-            clSetTable(rawList, 0u, visGpuAt(1u));
-            clSetTable(rawList, 1u, visGpuAt(0u));
-            clDispatch(rawList, 1u, 1u, 1u);
-            clBarrier(rawList, 1u, &uavBarrier);
-            clCopyBuf(rawList, rbBuf.Get(), 0ull, outBuf.Get(), 0ull, kOutBytes);
-            CHECK(SUCCEEDED(clClose(rawList)));
-            ID3D12CommandList* execArr[1]{reinterpret_cast<ID3D12CommandList*>(rawList)};
-            execLists(queueUnk.Get(), 1u, execArr);
-            ++fenceVal;
-            CHECK(SUCCEEDED(signalQ(queueUnk.Get(), fence.Get(), fenceVal)));
-            CHECK(SUCCEEDED(pc_compat::WaitForFenceProgress(fence.Get(), fenceVal, 5000u)));
-            uint32_t vals[7]{};
-            void* mapped = nullptr;
-            const D3D12_RANGE rd{0u, static_cast<SIZE_T>(kOutBytes)};
-            CHECK(SUCCEEDED(rbBuf->Map(0u, &rd, &mapped)) && mapped != nullptr);
-            std::memcpy(vals, mapped, sizeof(uint32_t) * 7u);
-            const D3D12_RANGE noWrite{0u, 0u};
-            rbBuf->Unmap(0u, &noWrite);
-            assertNeutralGrayRgb("lazy_placed_ResolveNeutralDeferredTex", vals);
-        }
-
-        // 3) Uncommitted MEM_RESERVE streaming textures (Reserved BC7 + non-Reserved RGBA8).
-        {
-            const UINT bc7StreamSlot = nextSlot++;
-            writeRawTex2dSrv(bc7StreamSlot, DXGI_FORMAT_BC7_UNORM, 256u, 256u, 9u,
-                             reinterpret_cast<UINT64>(reserveStreamPtr));
-            uint32_t vals[7]{};
-            runSample(bc7StreamSlot, vals);
-            assertNeutralGrayRgb("mem_reserve_BC7_reserved", vals);
-
-            const UINT rgbaStreamSlot = nextSlot++;
-            writeRawTex2dSrv(rgbaStreamSlot, DXGI_FORMAT_R8G8B8A8_UNORM, 32u, 32u, 1u,
-                             reinterpret_cast<UINT64>(reserveStreamPtr) + 131072ull);
-            runSample(rgbaStreamSlot, vals);
-            assertNeutralGrayRgb("mem_reserve_RGBA8_committed", vals);
-        }
-
-        // 4) Committed real pixels and genuine committed all-black non-streaming masks stay exact.
-        {
-            const UINT realSlot = nextSlot++;
-            writeRawTex2dSrv(realSlot, DXGI_FORMAT_R8G8B8A8_UNORM, 32u, 32u, 1u,
-                             reinterpret_cast<UINT64>(commitPtr));
-            uint32_t vals[7]{};
-            runSample(realSlot, vals);
-            CHECK(vals[0] == 0xE0u && vals[1] == 0x20u && vals[2] == 0x40u && vals[3] == 0xFFu);
-
-            const UINT blackSlot = nextSlot++;
-            writeRawTex2dSrv(blackSlot, DXGI_FORMAT_R8G8B8A8_UNORM, 32u, 32u, 1u,
-                             reinterpret_cast<UINT64>(commitPtr) + 65536ull);
-            runSample(blackSlot, vals);
-            CHECK(vals[0] == 0u && vals[1] == 0u && vals[2] == 0u && vals[3] == 0u);
-        }
-
-        // 5) Committed (MEM_COMMIT) all-zero streaming/BC textures (Reserved multi-mip BC7,
-        //    typeless BC5_TYPELESS/BC5_UNORM view hint, and non-Reserved 1-mip BC7) seed neutral gray.
-        {
-            uint32_t vals[7]{};
-            const UINT64 zBase = reinterpret_cast<UINT64>(commitZeroStreamPtr);
-
-            const UINT commitZeroBc7MipsSlot = nextSlot++;
-            writeRawTex2dSrv(commitZeroBc7MipsSlot, DXGI_FORMAT_BC7_UNORM, 256u, 256u, 9u, zBase);
-            runSample(commitZeroBc7MipsSlot, vals);
-            assertNeutralGrayRgb("mem_commit_zero_BC7_reserved", vals);
-
-            const UINT commitZeroBc5TypelessSlot = nextSlot++;
-            writeRawTex2dSrv(commitZeroBc5TypelessSlot, DXGI_FORMAT_BC5_TYPELESS, 256u, 256u, 9u,
-                             zBase + 262144ull, DXGI_FORMAT_BC5_UNORM);
-            runSample(commitZeroBc5TypelessSlot, vals);
-            if (!(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u)) {
-                std::fprintf(stderr, "CheckNeutralGrayGpuParity[mem_commit_zero_BC5_TYPELESS]: rg=(%u,%u)\n",
-                             vals[0], vals[1]);
-            }
-            CHECK(vals[0] >= 126u && vals[0] <= 130u);
-            CHECK(vals[1] >= 126u && vals[1] <= 130u);
-
-            const UINT commitZeroBc7SingleSlot = nextSlot++;
-            writeRawTex2dSrv(commitZeroBc7SingleSlot, DXGI_FORMAT_BC7_UNORM, 256u, 256u, 1u,
-                             zBase + 524288ull);
-            runSample(commitZeroBc7SingleSlot, vals);
-            assertNeutralGrayRgb("mem_commit_zero_BC7_1mip", vals);
-
-            const UINT commitZeroRg8SmallSlot = nextSlot++;
-            writeRawTex2dSrv(commitZeroRg8SmallSlot, DXGI_FORMAT_R8G8_UNORM, 32u, 32u, 1u,
-                             zBase + 655360ull);
-            runSample(commitZeroRg8SmallSlot, vals);
-            if (!(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u)) {
-                std::fprintf(stderr, "CheckNeutralGrayGpuParity[mem_commit_zero_RG8_small]: rg=(%u,%u)\n",
-                             vals[0], vals[1]);
-            }
-            CHECK(vals[0] >= 126u && vals[0] <= 130u);
-            CHECK(vals[1] >= 126u && vals[1] <= 130u);
-
-            const UINT commitZeroBc1SmallSlot = nextSlot++;
-            writeRawTex2dSrv(commitZeroBc1SmallSlot, DXGI_FORMAT_BC1_UNORM, 32u, 32u, 1u,
-                             zBase + 720896ull);
-            runSample(commitZeroBc1SmallSlot, vals);
-            assertNeutralGrayRgb("mem_commit_zero_BC1_small_1mip", vals, 255u);
-
-            const UINT commitZeroRg16SmallSlot = nextSlot++;
-            writeRawTex2dSrv(commitZeroRg16SmallSlot, DXGI_FORMAT_R16G16_UNORM, 32u, 32u, 1u,
-                             zBase + 753664ull);
-            runSample(commitZeroRg16SmallSlot, vals);
-            if (!(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u)) {
-                std::fprintf(stderr, "CheckNeutralGrayGpuParity[mem_commit_zero_RG16_small]: rg=(%u,%u)\n",
-                             vals[0], vals[1]);
-            }
-            CHECK(vals[0] >= 126u && vals[0] <= 130u);
-            CHECK(vals[1] >= 126u && vals[1] <= 130u);
-        }
-
-        // 6) Committed partial-zero multi-mip BC1 streaming texture (all-zero top mips,
-        //    solid-red mip tail) clamps MinLOD to the resident tail instead of exposing (0,0,0).
-        {
-            uint32_t vals[7]{};
-            const UINT partialSlot = nextSlot++;
-            writeRawTex2dSrv(partialSlot, DXGI_FORMAT_BC1_UNORM, 512u, 512u, 10u,
-                             reinterpret_cast<UINT64>(partialCommitPtr));
-            runSample(partialSlot, vals);
-            if (!(vals[0] >= 245u && vals[1] <= 10u && vals[2] <= 10u && vals[3] == 255u)) {
-                std::fprintf(stderr, "CheckNeutralGrayGpuParity[partial_zero_top_mips_BC1]: rgba=(%u,%u,%u,%u)\n",
-                             vals[0], vals[1], vals[2], vals[3]);
-            }
-            CHECK(vals[0] >= 245u && vals[1] <= 10u && vals[2] <= 10u && vals[3] == 255u);
-        }
-
-        // 7) Placed non-RT/DS BC7 texture over committed all-zero RAM (UploadInitialUmaCpuContents)
-        //    seeds neutral mid-gray instead of leaving (0,0,0,0) before async XCRDAPI writes arrive.
-        {
-            D3D12_RESOURCE_DESC placedBc7Desc{};
-            placedBc7Desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-            placedBc7Desc.Width = 256ull;
-            placedBc7Desc.Height = 256u;
-            placedBc7Desc.DepthOrArraySize = 1u;
-            placedBc7Desc.MipLevels = 9u;
-            placedBc7Desc.Format = DXGI_FORMAT_BC7_UNORM;
-            placedBc7Desc.SampleDesc = {1u, 0u};
-            placedBc7Desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-            placedBc7Desc.Flags = D3D12_RESOURCE_FLAG_NONE;
-            ComPtr<ID3D12Resource> placedBc7;
-            CHECK(SUCCEEDED(createPlacedX(
-                rawDev, reinterpret_cast<D3D12_GPU_VIRTUAL_ADDRESS>(commitZeroStreamPtr) + 786432ull,
-                &placedBc7Desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
-                IID_PPV_ARGS(placedBc7.GetAddressOf()))) && placedBc7);
-            D3D12_SHADER_RESOURCE_VIEW_DESC placedBc7Srv{};
-            placedBc7Srv.Format = DXGI_FORMAT_BC7_UNORM;
-            placedBc7Srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-            placedBc7Srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-            placedBc7Srv.Texture2D = {0u, 9u, 0u, 0.0f};
-            const UINT placedBc7Slot = nextSlot++;
-            createSrv(rawDev, placedBc7.Get(), &placedBc7Srv, visCpuAt(placedBc7Slot));
-            uint32_t vals[7]{};
-            runSample(placedBc7Slot, vals);
-            assertNeutralGrayRgb("placed_commit_zero_BC7", vals);
-
-            // Placed BC5_TYPELESS and BC4_TYPELESS (typeless desc, no typed view hint at creation):
-            // ResolveNeutralGrayCopyFormat must default to BC5_UNORM / BC4_UNORM so placed YCbCr
-            // chroma and octahedral atlases seed neutral gray instead of reading (0,0) -> neon green.
-            D3D12_RESOURCE_DESC placedBc5Desc = placedBc7Desc;
-            placedBc5Desc.Format = DXGI_FORMAT_BC5_TYPELESS;
-            ComPtr<ID3D12Resource> placedBc5;
-            CHECK(SUCCEEDED(createPlacedX(
-                rawDev, reinterpret_cast<D3D12_GPU_VIRTUAL_ADDRESS>(commitZeroStreamPtr) + 1024ull * 1024ull,
-                &placedBc5Desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
-                IID_PPV_ARGS(placedBc5.GetAddressOf()))) && placedBc5);
-            D3D12_SHADER_RESOURCE_VIEW_DESC placedBc5Srv = placedBc7Srv;
-            placedBc5Srv.Format = DXGI_FORMAT_BC5_UNORM;
-            const UINT placedBc5Slot = nextSlot++;
-            createSrv(rawDev, placedBc5.Get(), &placedBc5Srv, visCpuAt(placedBc5Slot));
-            runSample(placedBc5Slot, vals);
-            if (!(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u)) {
-                std::fprintf(stderr, "CheckNeutralGrayGpuParity[placed_commit_zero_BC5_TYPELESS]: rg=(%u,%u)\n",
-                             vals[0], vals[1]);
-            }
-            CHECK(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u);
-
-            D3D12_RESOURCE_DESC placedBc4Desc = placedBc7Desc;
-            placedBc4Desc.Format = DXGI_FORMAT_BC4_TYPELESS;
-            ComPtr<ID3D12Resource> placedBc4;
-            CHECK(SUCCEEDED(createPlacedX(
-                rawDev, reinterpret_cast<D3D12_GPU_VIRTUAL_ADDRESS>(commitZeroStreamPtr) + 1280ull * 1024ull,
-                &placedBc4Desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
-                IID_PPV_ARGS(placedBc4.GetAddressOf()))) && placedBc4);
-            D3D12_SHADER_RESOURCE_VIEW_DESC placedBc4Srv = placedBc7Srv;
-            placedBc4Srv.Format = DXGI_FORMAT_BC4_UNORM;
-            const UINT placedBc4Slot = nextSlot++;
-            createSrv(rawDev, placedBc4.Get(), &placedBc4Srv, visCpuAt(placedBc4Slot));
-            runSample(placedBc4Slot, vals);
-            if (!(vals[0] >= 126u && vals[0] <= 130u)) {
-                std::fprintf(stderr, "CheckNeutralGrayGpuParity[placed_commit_zero_BC4_TYPELESS]: r=%u\n",
-                             vals[0]);
-            }
-            CHECK(vals[0] >= 126u && vals[0] <= 130u);
-        }
-
-        // 8) Multi-pattern async neutral-gray burst: queue 8 distinct-format placed textures
-        //    back-to-back without any intermediate CPU flush, then verify cross-queue GPU ordering
-        //    delivers exact neutral gray for every format (zero staging overwrite or race).
-        {
-            struct AsyncBurstCase {
-                DXGI_FORMAT resFmt;
-                DXGI_FORMAT srvFmt;
-                UINT channels;
-                const char* label;
-            };
-            const AsyncBurstCase cases[] = {
-                {DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC7_UNORM, 4u, "async_burst_BC7_0"},
-                {DXGI_FORMAT_BC5_TYPELESS, DXGI_FORMAT_BC5_UNORM, 2u, "async_burst_BC5_TYPELESS"},
-                {DXGI_FORMAT_BC4_TYPELESS, DXGI_FORMAT_BC4_UNORM, 1u, "async_burst_BC4_TYPELESS"},
-                {DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC1_UNORM, 4u, "async_burst_BC1"},
-                {DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8G8_UNORM, 2u, "async_burst_RG8"},
-                {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, 4u, "async_burst_RGBA8"},
-                {DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_BC3_UNORM, 4u, "async_burst_BC3"},
-                {DXGI_FORMAT_BC7_TYPELESS, DXGI_FORMAT_BC7_UNORM, 4u, "async_burst_BC7_TYPELESS"},
-            };
-            constexpr size_t kBurstCount = sizeof(cases) / sizeof(cases[0]);
-            ComPtr<ID3D12Resource> burstRes[kBurstCount];
-            UINT burstSlots[kBurstCount]{};
-            for (size_t i = 0u; i < kBurstCount; ++i) {
-                D3D12_RESOURCE_DESC bd{};
-                bd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-                bd.Width = 64ull;
-                bd.Height = 64u;
-                bd.DepthOrArraySize = 1u;
-                bd.MipLevels = 7u;
-                bd.Format = cases[i].resFmt;
-                bd.SampleDesc = {1u, 0u};
-                bd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-                bd.Flags = D3D12_RESOURCE_FLAG_NONE;
-                const UINT64 va = reinterpret_cast<UINT64>(commitZeroStreamPtr) +
-                    (1536ull + static_cast<UINT64>(i) * 256ull) * 1024ull;
-                CHECK(SUCCEEDED(createPlacedX(
-                    rawDev, va, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr,
-                    IID_PPV_ARGS(burstRes[i].GetAddressOf()))) && burstRes[i]);
-                D3D12_SHADER_RESOURCE_VIEW_DESC bsrv{};
-                bsrv.Format = cases[i].srvFmt;
-                bsrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-                bsrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-                bsrv.Texture2D = {0u, 7u, 0u, 0.0f};
-                burstSlots[i] = nextSlot++;
-                createSrv(rawDev, burstRes[i].Get(), &bsrv, visCpuAt(burstSlots[i]));
-            }
-            for (size_t i = 0u; i < kBurstCount; ++i) {
-                uint32_t vals[7]{};
-                runSample(burstSlots[i], vals);
-                if (cases[i].channels == 4u) {
-                    const uint32_t expA = (cases[i].resFmt == DXGI_FORMAT_BC1_UNORM) ? 255u : 0u;
-                    assertNeutralGrayRgb(cases[i].label, vals, expA);
-                } else if (cases[i].channels == 2u) {
-                    CHECK(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u);
-                } else {
-                    CHECK(vals[0] >= 126u && vals[0] <= 130u);
-                }
-            }
-        }
-
-        // 9) Non-pow2 300x300 9-mip BC7 streaming texture with all-zero mip 0 and solid-red
-        //    mips [1..8] (mip 1 is 150x150, non-multiple-of-4 BC): verifies neither Reserved
-        //    Resource streaming nor placed non-Reserved creation exposes zero mip 0 as neon green.
-        {
-            D3D12_RESOURCE_DESC npDesc{};
-            npDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-            npDesc.Width = 300ull;
-            npDesc.Height = 300u;
-            npDesc.DepthOrArraySize = 1u;
-            npDesc.MipLevels = 9u;
-            npDesc.Format = DXGI_FORMAT_BC7_UNORM;
-            npDesc.SampleDesc = {1u, 0u};
-            npDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-            npDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
-            pc_compat::ScarlettTextureLayout npLayout{};
-            CHECK(pc_compat::ComputeScarlettTextureLayout(npDesc, npLayout) == S_OK);
-            CHECK(!npLayout.mips[0].inMipTail && npLayout.mips[0].offsetBytes > 0u &&
-                  npLayout.mips[0].offsetBytes >= npLayout.MinResidentBytes());
-            const size_t npAllocBytes = (npLayout.totalSizeBytes + 65535u) & ~size_t{65535u};
-            npPtr = ::VirtualAlloc(nullptr, npAllocBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-            CHECK(npPtr != nullptr);
-
-            // BC7 Mode 6 solid red: R0=R1=127, G0=G1=0, B0=B1=0, A0=A1=127, P0=P1=1 -> (255, 1, 1, 255).
-            std::array<uint8_t, 16u> bc7Red{};
-            UINT bitPos = 0u;
-            const auto writeBits = [&](uint32_t value, UINT count) noexcept {
-                for (UINT b = 0u; b < count; ++b, ++bitPos) {
-                    if ((value >> b) & 1u) {
-                        bc7Red[bitPos >> 3u] = static_cast<uint8_t>(bc7Red[bitPos >> 3u] | (1u << (bitPos & 7u)));
-                    }
-                }
-            };
-            writeBits(0x40u, 7u);
-            writeBits(127u, 7u); writeBits(127u, 7u);
-            writeBits(0u, 7u);   writeBits(0u, 7u);
-            writeBits(0u, 7u);   writeBits(0u, 7u);
-            writeBits(127u, 7u); writeBits(127u, 7u);
-            writeBits(1u, 1u);   writeBits(1u, 1u);
-
-            auto* dst = static_cast<uint8_t*>(npPtr);
-            for (size_t off = 0u; off + 16u <= npLayout.mips[0].offsetBytes; off += 16u) {
-                std::memcpy(dst + off, bc7Red.data(), 16u);
-            }
-
-            // (a) Raw UMA streaming path (Reserved on Tier 2+, partialZeroHeadSplit fallback otherwise):
-            //     must sample either solid red mip 1 or neutral gray mip 0, NEVER (0,0,0) green.
-            const UINT npRawSlot = nextSlot++;
-            writeRawTex2dSrv(npRawSlot, DXGI_FORMAT_BC7_UNORM, 300u, 300u, 9u,
-                             reinterpret_cast<UINT64>(npPtr));
-            uint32_t vals[7]{};
-            runSample(npRawSlot, vals);
-            const bool isRed = (vals[0] >= 245u && vals[1] <= 10u && vals[2] <= 10u && vals[3] == 255u);
-            const bool isGray = (vals[0] >= 120u && vals[0] <= 136u &&
-                                 vals[1] >= 120u && vals[1] <= 136u &&
-                                 vals[2] >= 120u && vals[2] <= 136u);
-            if (!isRed && !isGray) {
-                std::fprintf(stderr, "CheckNeutralGrayGpuParity[nonpow2_300_BC7_raw]: rgba=(%u,%u,%u,%u)\n",
-                             vals[0], vals[1], vals[2], vals[3]);
-            }
-            CHECK(isRed || isGray);
-
-            // (b) Placed resource path at a distinct VA: mip 0 must be seeded neutral gray while
-            //     mips [1..8] carry solid red (never zero-overwritten).
-            npPlacedPtr = ::VirtualAlloc(nullptr, npAllocBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-            CHECK(npPlacedPtr != nullptr);
-            std::memcpy(npPlacedPtr, npPtr, npLayout.mips[0].offsetBytes);
-            ComPtr<ID3D12Resource> npPlaced;
-            CHECK(SUCCEEDED(createPlacedX(
-                rawDev, reinterpret_cast<D3D12_GPU_VIRTUAL_ADDRESS>(npPlacedPtr),
-                &npDesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
-                IID_PPV_ARGS(npPlaced.GetAddressOf()))) && npPlaced);
-            D3D12_SHADER_RESOURCE_VIEW_DESC npSrv{};
-            npSrv.Format = DXGI_FORMAT_BC7_UNORM;
-            npSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-            npSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-            npSrv.Texture2D = {0u, 9u, 0u, 0.0f};
-            const UINT npPlacedSlot = nextSlot++;
-            createSrv(rawDev, npPlaced.Get(), &npSrv, visCpuAt(npPlacedSlot));
-            runSample(npPlacedSlot, vals);
-            assertNeutralGrayRgb("nonpow2_300_BC7_placed_mip0", vals);
-
-            D3D12_SHADER_RESOURCE_VIEW_DESC npSrvMip1 = npSrv;
-            npSrvMip1.Texture2D = {1u, 8u, 0u, 0.0f};
-            const UINT npPlacedMip1Slot = nextSlot++;
-            createSrv(rawDev, npPlaced.Get(), &npSrvMip1, visCpuAt(npPlacedMip1Slot));
-            runSample(npPlacedMip1Slot, vals);
-            CHECK(vals[0] >= 245u && vals[1] <= 10u && vals[2] <= 10u && vals[3] == 255u);
-
-            npPlaced.Reset();
-        }
-
-        // 10) Small (< 128 KiB) multi-mip 128x128 8-mip BC7 texture with all-zero mip 0 and
-        //     solid-red mips [1..7]: verifies partialZeroHeadSplit seeds neutral gray into mip 0
-        //     instead of uploading (0,0,0) neon green, and a second sample preserves neutral gray.
-        {
-            D3D12_RESOURCE_DESC smallDesc{};
-            smallDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-            smallDesc.Width = 128ull;
-            smallDesc.Height = 128u;
-            smallDesc.DepthOrArraySize = 1u;
-            smallDesc.MipLevels = 8u;
-            smallDesc.Format = DXGI_FORMAT_BC7_UNORM;
-            smallDesc.SampleDesc = {1u, 0u};
-            smallDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-            smallDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
-            pc_compat::ScarlettTextureLayout smallLayout{};
-            CHECK(pc_compat::ComputeScarlettTextureLayout(smallDesc, smallLayout) == S_OK);
-            CHECK(smallLayout.totalSizeBytes < 128u * 1024u &&
-                  !smallLayout.mips[0].inMipTail && smallLayout.mips[0].offsetBytes > 0u);
-            const size_t smallAllocBytes = (smallLayout.totalSizeBytes + 65535u) & ~size_t{65535u};
-            smallPtr = ::VirtualAlloc(nullptr, smallAllocBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-            CHECK(smallPtr != nullptr);
-
-            // Populate ONLY mips [1..7] [0 .. mips[0].offsetBytes) with BC7 Mode 6 solid red;
-            // leave mip 0 all-zero to mimic streamed small foliage/chroma atlases.
-            std::array<uint8_t, 16u> bc7Red{};
-            UINT bitPos = 0u;
-            const auto writeBits = [&](uint32_t value, UINT count) noexcept {
-                for (UINT b = 0u; b < count; ++b, ++bitPos) {
-                    if ((value >> b) & 1u) {
-                        bc7Red[bitPos >> 3u] = static_cast<uint8_t>(bc7Red[bitPos >> 3u] | (1u << (bitPos & 7u)));
-                    }
-                }
-            };
-            writeBits(0x40u, 7u);
-            writeBits(127u, 7u); writeBits(127u, 7u);
-            writeBits(0u, 7u);   writeBits(0u, 7u);
-            writeBits(0u, 7u);   writeBits(0u, 7u);
-            writeBits(127u, 7u); writeBits(127u, 7u);
-            writeBits(1u, 1u);   writeBits(1u, 1u);
-            auto* dst = static_cast<uint8_t*>(smallPtr);
-            for (size_t off = 0u; off + 16u <= smallLayout.mips[0].offsetBytes; off += 16u) {
-                std::memcpy(dst + off, bc7Red.data(), 16u);
-            }
-
-            const UINT smallSlot = nextSlot++;
-            writeRawTex2dSrv(smallSlot, DXGI_FORMAT_BC7_UNORM, 128u, 128u, 8u,
-                             reinterpret_cast<UINT64>(smallPtr));
-            uint32_t vals[7]{};
-            runSample(smallSlot, vals);
-            assertNeutralGrayRgb("small_multimip_zero_head_BC7_first", vals);
-            runSample(smallSlot, vals);
-            assertNeutralGrayRgb("small_multimip_zero_head_BC7_recheck", vals);
-        }
-
-        // 11) Phase 18: 256x256 9-mip BC5_UNORM texture with populated mip 0 (RG=255) and
-        //     all-zero coarser mips/tail [1..8]: verifies HasAnyZeroOrUnreadableMipOrSlice
-        //     pre-seeds neutral gray before UploadTextureNow(skipZero=true) so mip 0 reads real
-        //     pixels while distant mip 4 reads neutral mid-gray RG (128,128), NEVER (0,0) green.
-        {
-            D3D12_RESOURCE_DESC bc5Desc{};
-            bc5Desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-            bc5Desc.Width = 256ull;
-            bc5Desc.Height = 256u;
-            bc5Desc.DepthOrArraySize = 1u;
-            bc5Desc.MipLevels = 9u;
-            bc5Desc.Format = DXGI_FORMAT_BC5_UNORM;
-            bc5Desc.SampleDesc = {1u, 0u};
-            bc5Desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-            bc5Desc.Flags = D3D12_RESOURCE_FLAG_NONE;
-            pc_compat::ScarlettTextureLayout bc5Layout{};
-            CHECK(pc_compat::ComputeScarlettTextureLayout(bc5Desc, bc5Layout) == S_OK);
-            CHECK(!bc5Layout.mips[0].inMipTail && bc5Layout.mips[0].offsetBytes > 0u);
-            const size_t bc5AllocBytes = (bc5Layout.totalSizeBytes + 65535u) & ~size_t{65535u};
-            bc5TailZeroPtr = ::VirtualAlloc(nullptr, bc5AllocBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-            CHECK(bc5TailZeroPtr != nullptr);
-
-            // Populate ONLY mip 0 [mips[0].offsetBytes .. totalSizeBytes) with solid-max BC5 blocks.
-            static constexpr uint8_t kBc5Max[16u] = {
-                0xFFu, 0xFFu, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
-                0xFFu, 0xFFu, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u};
-            auto* dst = static_cast<uint8_t*>(bc5TailZeroPtr);
-            for (size_t off = bc5Layout.mips[0].offsetBytes; off + 16u <= bc5Layout.totalSizeBytes; off += 16u) {
-                std::memcpy(dst + off, kBc5Max, 16u);
-            }
-
-            const UINT bc5Mip0Slot = nextSlot++;
-            const UINT bc5Mip4Slot = nextSlot++;
-            writeRawTex2dSrv(bc5Mip0Slot, DXGI_FORMAT_BC5_UNORM, 256u, 256u, 9u,
-                             reinterpret_cast<UINT64>(bc5TailZeroPtr), DXGI_FORMAT_UNKNOWN, 0u);
-            writeRawTex2dSrv(bc5Mip4Slot, DXGI_FORMAT_BC5_UNORM, 256u, 256u, 9u,
-                             reinterpret_cast<UINT64>(bc5TailZeroPtr), DXGI_FORMAT_UNKNOWN, 4u);
-            uint32_t vals[7]{};
-            runSample(bc5Mip0Slot, vals);
-            if (!(vals[0] >= 250u && vals[1] >= 250u)) {
-                std::fprintf(stderr, "CheckNeutralGrayGpuParity[bc5_zero_tail_mip0]: rg=(%u,%u)\n", vals[0], vals[1]);
-            }
-            CHECK(vals[0] >= 250u && vals[1] >= 250u);
-
-            runSample(bc5Mip4Slot, vals);
-            if (!(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u)) {
-                std::fprintf(stderr, "CheckNeutralGrayGpuParity[bc5_zero_tail_mip4]: rg=(%u,%u)\n", vals[0], vals[1]);
-            }
-            CHECK(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u);
-        }
-
-        // 12) Phase 19: Clamped-to-full streaming upgrade (TryUpgradeClampedTexture) on a
-        //     256x256 9-mip BC5_UNORM texture where initially ONLY the packed tail is committed
-        //     all-zero (mip 0..3 MEM_RESERVE), then mip 0..3 commit with ONLY mip 0 populated
-        //     (RG=255) and mip 1..8 still all-zero: mip 0 must upgrade to RG>=250 while mip 4
-        //     MUST stay neutral mid-gray RG (128,128), NEVER (0,0) neon green.
-        {
-            D3D12_RESOURCE_DESC upDesc{};
-            upDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-            upDesc.Width = 256ull;
-            upDesc.Height = 256u;
-            upDesc.DepthOrArraySize = 1u;
-            upDesc.MipLevels = 9u;
-            upDesc.Format = DXGI_FORMAT_BC5_UNORM;
-            upDesc.SampleDesc = {1u, 0u};
-            upDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-            upDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
-            pc_compat::ScarlettTextureLayout upLayout{};
-            CHECK(pc_compat::ComputeScarlettTextureLayout(upDesc, upLayout) == S_OK);
-            CHECK(!upLayout.mips[0].inMipTail && upLayout.mips[0].offsetBytes > 0u);
-            const size_t upAllocBytes = (upLayout.totalSizeBytes + 65535u) & ~size_t{65535u};
-            const size_t tailCommitBytes = (upLayout.MinResidentBytes() + 65535u) & ~size_t{65535u};
-            CHECK(tailCommitBytes > 0u && tailCommitBytes < upAllocBytes);
-            bc5UpgradeZeroTailPtr = ::VirtualAlloc(nullptr, upAllocBytes, MEM_RESERVE, PAGE_NOACCESS);
-            CHECK(bc5UpgradeZeroTailPtr != nullptr);
-            CHECK(::VirtualAlloc(bc5UpgradeZeroTailPtr, tailCommitBytes, MEM_COMMIT, PAGE_READWRITE) != nullptr);
-
-            const UINT upInitMip4Slot = nextSlot++;
-            writeRawTex2dSrv(upInitMip4Slot, DXGI_FORMAT_BC5_UNORM, 256u, 256u, 9u,
-                             reinterpret_cast<UINT64>(bc5UpgradeZeroTailPtr), DXGI_FORMAT_UNKNOWN, 4u);
-            uint32_t vals[7]{};
-            runSample(upInitMip4Slot, vals);
-            if (!(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u)) {
-                std::fprintf(stderr, "CheckNeutralGrayGpuParity[bc5_upgrade_init_mip4]: rg=(%u,%u)\n", vals[0], vals[1]);
-            }
-            CHECK(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u);
-
-            // Commit top mips and populate ONLY mip 0 with solid-max BC5 blocks (leaving mip 1..8 zero).
-            auto* upBase = static_cast<uint8_t*>(bc5UpgradeZeroTailPtr);
-            CHECK(::VirtualAlloc(upBase + tailCommitBytes, upAllocBytes - tailCommitBytes,
-                                 MEM_COMMIT, PAGE_READWRITE) != nullptr);
-            static constexpr uint8_t kBc5MaxUp[16u] = {
-                0xFFu, 0xFFu, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
-                0xFFu, 0xFFu, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u};
-            for (size_t off = upLayout.mips[0].offsetBytes; off + 16u <= upLayout.totalSizeBytes; off += 16u) {
-                std::memcpy(upBase + off, kBc5MaxUp, 16u);
-            }
-
-            const UINT upPostMip0Slot = nextSlot++;
-            const UINT upPostMip4Slot = nextSlot++;
-            writeRawTex2dSrv(upPostMip0Slot, DXGI_FORMAT_BC5_UNORM, 256u, 256u, 9u,
-                             reinterpret_cast<UINT64>(bc5UpgradeZeroTailPtr), DXGI_FORMAT_UNKNOWN, 0u);
-            writeRawTex2dSrv(upPostMip4Slot, DXGI_FORMAT_BC5_UNORM, 256u, 256u, 9u,
-                             reinterpret_cast<UINT64>(bc5UpgradeZeroTailPtr), DXGI_FORMAT_UNKNOWN, 4u);
-            runSample(upPostMip0Slot, vals);
-            if (!(vals[0] >= 250u && vals[1] >= 250u)) {
-                std::fprintf(stderr, "CheckNeutralGrayGpuParity[bc5_upgrade_post_mip0]: rg=(%u,%u)\n", vals[0], vals[1]);
-            }
-            CHECK(vals[0] >= 250u && vals[1] >= 250u);
-
-            runSample(upPostMip4Slot, vals);
-            if (!(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u)) {
-                std::fprintf(stderr, "CheckNeutralGrayGpuParity[bc5_upgrade_post_mip4]: rg=(%u,%u)\n", vals[0], vals[1]);
-            }
-            CHECK(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u);
-        }
-
-        // 13) Phase 20: 256x256 9-mip BC5_UNORM where mip 0 AND mip 8 (1x1 inside the shared
-        //     64 KiB packed XOR mip tail) are populated with RG=255 while mip 4 (also inside
-        //     that same 64 KiB packed tail) is all-zero: verifies per-mip packed-tail scanning
-        //     keeps mip 4 at neutral mid-gray RG (128,128) instead of overwriting with (0,0).
-        {
-            D3D12_RESOURCE_DESC ptDesc{};
-            ptDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-            ptDesc.Width = 256ull;
-            ptDesc.Height = 256u;
-            ptDesc.DepthOrArraySize = 1u;
-            ptDesc.MipLevels = 9u;
-            ptDesc.Format = DXGI_FORMAT_BC5_UNORM;
-            ptDesc.SampleDesc = {1u, 0u};
-            ptDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-            ptDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
-            pc_compat::ScarlettTextureLayout ptLayout{};
-            CHECK(pc_compat::ComputeScarlettTextureLayout(ptDesc, ptLayout) == S_OK);
-            CHECK(ptLayout.firstTailMip <= 4u && ptLayout.mipLevels == 9u);
-            const size_t ptAllocBytes = (ptLayout.totalSizeBytes + 65535u) & ~size_t{65535u};
-            bc5PartialTailMipPtr = ::VirtualAlloc(nullptr, ptAllocBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-            CHECK(bc5PartialTailMipPtr != nullptr);
-
-            static constexpr uint8_t kBc5MaxPt[16u] = {
-                0xFFu, 0xFFu, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
-                0xFFu, 0xFFu, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u};
-            auto* ptBase = static_cast<std::byte*>(bc5PartialTailMipPtr);
-            for (size_t off = ptLayout.mips[0].offsetBytes; off + 16u <= ptLayout.totalSizeBytes; off += 16u) {
-                std::memcpy(ptBase + off, kBc5MaxPt, 16u);
-            }
-            // Also populate ONLY mip 8 (1x1 = 1 BC5 block) inside the shared 64 KiB packed tail tile.
-            std::byte mip8Linear[16u]{};
-            std::memcpy(mip8Linear, kBc5MaxPt, 16u);
-            CHECK(pc_compat::uma_upload_detail::TransferSubresource<true>(
-                ptLayout, 8u, ptBase + ptLayout.mips[8].offsetBytes,
-                ptLayout.SubresourceBytes(ptLayout.mips[8]),
-                mip8Linear, sizeof(mip8Linear), 16u, 1u, 1u, 16u, false, 0u,
-                pc_compat::uma_upload_detail::SubresourceSource::Physical));
-
-            const UINT ptMip0Slot = nextSlot++;
-            const UINT ptMip4Slot = nextSlot++;
-            writeRawTex2dSrv(ptMip0Slot, DXGI_FORMAT_BC5_UNORM, 256u, 256u, 9u,
-                             reinterpret_cast<UINT64>(bc5PartialTailMipPtr), DXGI_FORMAT_UNKNOWN, 0u);
-            writeRawTex2dSrv(ptMip4Slot, DXGI_FORMAT_BC5_UNORM, 256u, 256u, 9u,
-                             reinterpret_cast<UINT64>(bc5PartialTailMipPtr), DXGI_FORMAT_UNKNOWN, 4u);
-            uint32_t vals[7]{};
-            runSample(ptMip0Slot, vals);
-            if (!(vals[0] >= 250u && vals[1] >= 250u)) {
-                std::fprintf(stderr, "CheckNeutralGrayGpuParity[bc5_partial_tail_mip0]: rg=(%u,%u)\n", vals[0], vals[1]);
-            }
-            CHECK(vals[0] >= 250u && vals[1] >= 250u);
-
-            runSample(ptMip4Slot, vals);
-            if (!(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u)) {
-                std::fprintf(stderr, "CheckNeutralGrayGpuParity[bc5_partial_tail_mip4]: rg=(%u,%u)\n", vals[0], vals[1]);
-            }
-            CHECK(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u);
-        }
-
-        // 13) Phase 21: _UNORM_SRGB neutral mid-gray parity across typeless-promoted streaming
-        //     textures (Reserved MEM_RESERVE with REUSE_SINGLE_TILE neutral top mips, committed-zero
-        //     BC7_TYPELESS/BC7_UNORM_SRGB & BC3_UNORM_SRGB). Hardware sRGB->linear decoding must yield
-        //     ~0.50 (127..131/255) instead of 0x80 -> 0.216 (which YCbCr turns into (0,190,0) green).
-        {
-            uint32_t vals[7]{};
-            // 13a) Reserved MEM_RESERVE BC7_UNORM_SRGB (promoted internally to BC7_TYPELESS):
-            //      both packed mip-tail and unmapped top-mip REUSE_SINGLE_TILE neutral tile must sample ~0.50 linear.
-            const UINT64 srgbReserveVa = reinterpret_cast<UINT64>(reserveSrgbStreamPtr);
-            const UINT srgbResTailSlot = nextSlot++;
-            writeRawTex2dSrv(srgbResTailSlot, DXGI_FORMAT_BC7_UNORM_SRGB, 256u, 256u, 9u, srgbReserveVa);
-            runSample(srgbResTailSlot, vals);
-            assertNeutralGrayRgb("mem_reserve_BC7_SRGB_reserved_tail", vals);
-
-            // Force sampling mip 0 directly via a 1-mip SRV (hits REUSE_SINGLE_TILE top mip).
-            const UINT srgbResTopSlot = nextSlot++;
-            writeRawTex2dSrv(srgbResTopSlot, DXGI_FORMAT_BC7_UNORM_SRGB, 256u, 256u, 9u, srgbReserveVa,
-                             DXGI_FORMAT_BC7_UNORM_SRGB, 0u, 1u);
-            runSample(srgbResTopSlot, vals);
-            assertNeutralGrayRgb("mem_reserve_BC7_SRGB_reserved_top", vals);
-
-            // 13b) Committed all-zero BC7/BC1/RGBA8_TYPELESS viewed as _UNORM_SRGB + BC3_UNORM_SRGB.
-            const UINT64 zSrgbBase = reinterpret_cast<UINT64>(commitZeroStreamPtr) + 1048576ull;
-            const UINT srgbZeroBc7Slot = nextSlot++;
-            writeRawTex2dSrv(srgbZeroBc7Slot, DXGI_FORMAT_BC7_TYPELESS, 256u, 256u, 9u,
-                             zSrgbBase, DXGI_FORMAT_BC7_UNORM_SRGB);
-            runSample(srgbZeroBc7Slot, vals);
-            assertNeutralGrayRgb("mem_commit_zero_BC7_TYPELESS_SRGB", vals);
-
-            const UINT srgbZeroBc3Slot = nextSlot++;
-            writeRawTex2dSrv(srgbZeroBc3Slot, DXGI_FORMAT_BC3_UNORM_SRGB, 256u, 256u, 1u,
-                             zSrgbBase + 262144ull);
-            runSample(srgbZeroBc3Slot, vals);
-            assertNeutralGrayRgb("mem_commit_zero_BC3_SRGB_1mip", vals);
-
-            const UINT srgbZeroBc1Slot = nextSlot++;
-            writeRawTex2dSrv(srgbZeroBc1Slot, DXGI_FORMAT_BC1_TYPELESS, 256u, 256u, 1u,
-                             zSrgbBase + 393216ull, DXGI_FORMAT_BC1_UNORM_SRGB);
-            runSample(srgbZeroBc1Slot, vals);
-            assertNeutralGrayRgb("mem_commit_zero_BC1_TYPELESS_SRGB", vals, 255u);
-
-            const UINT srgbZeroRgbaSlot = nextSlot++;
-            writeRawTex2dSrv(srgbZeroRgbaSlot, DXGI_FORMAT_R8G8B8A8_TYPELESS, 256u, 256u, 9u,
-                             reinterpret_cast<UINT64>(commitZeroStreamPtr) + 3584ull * 1024ull,
-                             DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
-            runSample(srgbZeroRgbaSlot, vals);
-            assertNeutralGrayRgb("mem_commit_zero_RGBA8_TYPELESS_SRGB", vals);
-        }
-
-        // 14) Phase 22/24: Placed 1/2-channel typeless chroma/luma textures (R8G8_TYPELESS,
-        //     R16G16_TYPELESS, R8_TYPELESS, R16_TYPELESS, BC5_TYPELESS) created on all-zero
-        //     committed memory before any typed view hint must seed neutral 0x80/0x8000 mid-gray,
-        //     while a deferred WriteShaderResourceViewX R8G8_TYPELESS texture with real non-zero
-        //     pixels in RAM must materialize and sample its real pixels (never placeholder/green).
-        {
-            typelessChromaZeroPtr = ::VirtualAlloc(
-                nullptr, 768u * 1024u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-            CHECK(typelessChromaZeroPtr != nullptr);
-            const UINT64 baseVa = reinterpret_cast<UINT64>(typelessChromaZeroPtr);
-            struct PlacedTypelessChromaCase {
-                DXGI_FORMAT resFmt;
-                DXGI_FORMAT srvFmt;
-                UINT channels;
-                UINT64 offsetBytes;
-                const char* label;
-            };
-            const PlacedTypelessChromaCase chromaCases[] = {
-                {DXGI_FORMAT_R8G8_TYPELESS, DXGI_FORMAT_R8G8_UNORM, 2u, 0ull, "placed_commit_zero_RG8_TYPELESS"},
-                {DXGI_FORMAT_R16G16_TYPELESS, DXGI_FORMAT_R16G16_UNORM, 2u, 131072ull, "placed_commit_zero_RG16_TYPELESS"},
-                {DXGI_FORMAT_R8_TYPELESS, DXGI_FORMAT_R8_UNORM, 1u, 327680ull, "placed_commit_zero_R8_TYPELESS"},
-                {DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_R16_UNORM, 1u, 393216ull, "placed_commit_zero_R16_TYPELESS"},
-                {DXGI_FORMAT_BC5_TYPELESS, DXGI_FORMAT_BC5_UNORM, 2u, 524288ull, "placed_commit_zero_BC5_TYPELESS"},
-            };
-            for (const auto& tc : chromaCases) {
-                D3D12_RESOURCE_DESC td{};
-                td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-                td.Width = 64ull;
-                td.Height = 64u;
-                td.DepthOrArraySize = 1u;
-                td.MipLevels = 7u;
-                td.Format = tc.resFmt;
-                td.SampleDesc = {1u, 0u};
-                td.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-                td.Flags = D3D12_RESOURCE_FLAG_NONE;
-                ComPtr<ID3D12Resource> placedTex;
-                CHECK(SUCCEEDED(createPlacedX(
-                    rawDev, baseVa + tc.offsetBytes, &td, D3D12_RESOURCE_STATE_COMMON, nullptr,
-                    IID_PPV_ARGS(placedTex.GetAddressOf()))) && placedTex);
-                D3D12_SHADER_RESOURCE_VIEW_DESC tsrv{};
-                tsrv.Format = tc.srvFmt;
-                tsrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-                tsrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-                tsrv.Texture2D = {0u, 7u, 0u, 0.0f};
-                const UINT slot = nextSlot++;
-                createSrv(rawDev, placedTex.Get(), &tsrv, visCpuAt(slot));
-                uint32_t vals[7]{};
-                runSample(slot, vals);
-                const bool ok = (tc.channels == 2u)
-                    ? (vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u)
-                    : (vals[0] >= 126u && vals[0] <= 130u);
-                if (!ok) {
-                    std::fprintf(stderr, "CheckNeutralGrayGpuParity[%s]: rg=(%u,%u)\n",
-                                 tc.label, vals[0], vals[1]);
-                }
-                CHECK(ok);
-            }
-            // Real non-zero R8G8_TYPELESS chroma texture (constant 0xC0, 0x40 = 192, 64)
-            // written via WriteShaderResourceViewX must upload and sample its exact RAM pixels.
-            auto* const realChromaPtr = static_cast<uint8_t*>(typelessChromaZeroPtr) + 655360u;
-            for (size_t b = 0u; b + 1u < 114688u; b += 2u) {
-                realChromaPtr[b] = 0xC0u;
-                realChromaPtr[b + 1u] = 0x40u;
-            }
-            const UINT realChromaSlot = nextSlot++;
-            writeRawTex2dSrv(realChromaSlot, DXGI_FORMAT_R8G8_TYPELESS, 64u, 64u, 7u,
-                             baseVa + 655360ull, DXGI_FORMAT_R8G8_UNORM);
-            uint32_t realVals[7]{};
-            runSample(realChromaSlot, realVals);
-            if (!(realVals[0] >= 190u && realVals[0] <= 194u && realVals[1] >= 62u && realVals[1] <= 66u)) {
-                std::fprintf(stderr, "CheckNeutralGrayGpuParity[deferred_real_RG8_TYPELESS]: rg=(%u,%u)\n",
-                             realVals[0], realVals[1]);
-            }
-            CHECK(realVals[0] >= 190u && realVals[0] <= 194u && realVals[1] >= 62u && realVals[1] <= 66u);
-        }
-
-        clRelease(rawList);
+        nextSlot = 1u;
     }
 
-    CHECK(devRelease(rawDev) == 0u);
-    CHECK(::VirtualFree(reservePlacedPtr, 0u, MEM_RELEASE) != FALSE);
-    CHECK(::VirtualFree(reserveStreamPtr, 0u, MEM_RELEASE) != FALSE);
-    CHECK(::VirtualFree(reserveSrgbStreamPtr, 0u, MEM_RELEASE) != FALSE);
-    CHECK(::VirtualFree(commitPtr, 0u, MEM_RELEASE) != FALSE);
-    CHECK(::VirtualFree(commitZeroStreamPtr, 0u, MEM_RELEASE) != FALSE);
-    CHECK(::VirtualFree(partialCommitPtr, 0u, MEM_RELEASE) != FALSE);
-    CHECK(::VirtualFree(npPlacedPtr, 0u, MEM_RELEASE) != FALSE);
-    CHECK(::VirtualFree(npPtr, 0u, MEM_RELEASE) != FALSE);
-    CHECK(::VirtualFree(smallPtr, 0u, MEM_RELEASE) != FALSE);
-    CHECK(::VirtualFree(bc5TailZeroPtr, 0u, MEM_RELEASE) != FALSE);
-    CHECK(::VirtualFree(bc5UpgradeZeroTailPtr, 0u, MEM_RELEASE) != FALSE);
-    CHECK(::VirtualFree(bc5PartialTailMipPtr, 0u, MEM_RELEASE) != FALSE);
-    CHECK(::VirtualFree(typelessChromaZeroPtr, 0u, MEM_RELEASE) != FALSE);
-    std::puts("PASS: real-GPU neutral mid-gray placeholders, deferred textures, committed-zero/partial-zero BC streaming, and MEM_RESERVE tails eliminate YCbCr green");
+    void RunSample(UINT srvSlot, uint32_t outVals[7]) {
+        auto* visHeapArg = h.VisHeapArg();
+        h.ResetRecording();
+        h.clSetHeaps(h.rawList, 1u, &visHeapArg);
+        h.clSetRoot(h.rawList, rootSig.Get());
+        h.clSetPso(h.rawList, pso.Get());
+        h.clSetTable(h.rawList, 0u, h.VisGpuAt(srvSlot));
+        h.clSetTable(h.rawList, 1u, h.VisGpuAt(0u));
+        h.clDispatch(h.rawList, 1u, 1u, 1u);
+        h.clBarrier(h.rawList, 1u, &uavBarrier);
+        h.clCopyBuf(h.rawList, rbBuf.Get(), 0ull, outBuf.Get(), 0ull, kOutBytes);
+        h.CloseExecuteAndWait();
+        CHECK(SUCCEEDED(pc_compat::test_fixtures::ReadbackBufferBytes(
+            rbBuf.Get(), 0ull, outVals, sizeof(uint32_t) * 7u)));
+    }
+
+    void WriteRawTex2dSrv(UINT slot, DXGI_FORMAT resFmt, UINT width, UINT height,
+                          UINT16 mips, UINT64 titleAddr,
+                          DXGI_FORMAT viewFmt = DXGI_FORMAT_UNKNOWN,
+                          UINT mostDetailedMip = 0u,
+                          UINT srvMipLevels = 0u) const {
+        const D3D12_RESOURCE_DESC rdesc = pc_compat::test_fixtures::Texture2DDesc(
+            width, height, resFmt, mips, 1u, D3D12_RESOURCE_FLAG_NONE, D3D12_TEXTURE_LAYOUT_UNKNOWN);
+        alignas(8) uint8_t rawView[64u]{};
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+        srv.Format = (viewFmt != DXGI_FORMAT_UNKNOWN) ? viewFmt : resFmt;
+        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        const UINT effSrvMips = (srvMipLevels != 0u) ? srvMipLevels : (static_cast<UINT>(mips) - mostDetailedMip);
+        srv.Texture2D = {mostDetailedMip, effSrvMips, 0u, 0.0f};
+        std::memcpy(rawView, &srv, sizeof(srv));
+        std::memcpy(rawView + 0x28u, &titleAddr, sizeof(titleAddr));
+        h.writeSrvX(h.rawDev, &rdesc, rawView, h.VisCpuAt(slot).ptr);
+    }
+
+    static void AssertNeutralGrayRgb(const char* label, const uint32_t v[7], uint32_t expectedAlpha = 0u) {
+        const bool ok =
+            (v[0] >= 126u && v[0] <= 132u) &&
+            (v[1] >= 126u && v[1] <= 132u) &&
+            (v[2] >= 126u && v[2] <= 132u) &&
+            (v[3] == expectedAlpha) &&
+            (v[4] >= 124u && v[4] <= 134u) &&
+            (v[5] >= 124u && v[5] <= 134u) &&
+            (v[6] >= 124u && v[6] <= 134u);
+        if (!ok) {
+            std::fprintf(stderr, "NeutralGrayGpuParity[%s]: rgba=(%u,%u,%u,%u expA=%u) ycbcr=(%u,%u,%u)\n",
+                         label, v[0], v[1], v[2], v[3], expectedAlpha, v[4], v[5], v[6]);
+        }
+        CHECK(ok);
+    }
+
+    static std::array<uint8_t, 16u> MakeBc7Mode6SolidRedBlock() noexcept {
+        // BC7 Mode 6 solid red: R0=R1=127, G0=G1=0, B0=B1=0, A0=A1=127, P0=P1=1 -> (255, 1, 1, 255).
+        std::array<uint8_t, 16u> block{};
+        UINT bitPos = 0u;
+        const auto writeBits = [&](uint32_t value, UINT count) noexcept {
+            for (UINT b = 0u; b < count; ++b, ++bitPos) {
+                if ((value >> b) & 1u) {
+                    block[bitPos >> 3u] = static_cast<uint8_t>(block[bitPos >> 3u] | (1u << (bitPos & 7u)));
+                }
+            }
+        };
+        writeBits(0x40u, 7u);
+        writeBits(127u, 7u); writeBits(127u, 7u);
+        writeBits(0u, 7u);   writeBits(0u, 7u);
+        writeBits(0u, 7u);   writeBits(0u, 7u);
+        writeBits(127u, 7u); writeBits(127u, 7u);
+        writeBits(1u, 1u);   writeBits(1u, 1u);
+        return block;
+    }
+
+    static constexpr uint8_t kBc5SolidMaxBlock[16u] = {
+        0xFFu, 0xFFu, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+        0xFFu, 0xFFu, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u};
+
+    void Teardown() {
+        h.ReleaseList();
+        rbBuf.Reset();
+        outBuf.Reset();
+        bindlessPso.Reset();
+        bindlessRootSig.Reset();
+        pso.Reset();
+        rootSig.Reset();
+        h.TeardownAndCheckZeroLeaks();
+    }
+};
+
+// Decomposed from CheckNeutralGrayGpuParity (Subtests 1-4): shared placeholder textures across
+// RGBA8/BC1/BC2/BC3/BC4/BC5/BC7 + sRGB, unbounded SM 5.1 bindless lazy CreatePlacedResourceX RT SRV,
+// uncommitted MEM_RESERVE streaming textures, and exact committed real pixel / all-black preservation.
+static void CheckNeutralGrayPlaceholdersAndBindlessLazyGpu() {
+    pc_compat::test_fixtures::ScopedVirtualAlloc reservePlacedPtr;
+    pc_compat::test_fixtures::ScopedVirtualAlloc reserveStreamPtr;
+    pc_compat::test_fixtures::ScopedVirtualAlloc commitPtr;
+    CHECK(reservePlacedPtr.Allocate(256u * 1024u, MEM_RESERVE, PAGE_NOACCESS));
+    CHECK(reserveStreamPtr.Allocate(256u * 1024u, MEM_RESERVE, PAGE_NOACCESS));
+    CHECK(commitPtr.Allocate(131072u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+
+    UINT64 unmappedFreeVa = 0ull;
+    for (UINT64 probe = 0x0000500000000000ull; probe < 0x0000600000000000ull; probe += 0x1000000ull) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (::VirtualQuery(reinterpret_cast<const void*>(static_cast<uintptr_t>(probe)), &mbi, sizeof(mbi)) == sizeof(mbi) &&
+            mbi.State == MEM_FREE && mbi.RegionSize >= 1024u * 1024u) {
+            unmappedFreeVa = probe;
+            break;
+        }
+    }
+    CHECK(unmappedFreeVa != 0ull);
+    {
+        auto* p = commitPtr.Bytes();
+        for (size_t i = 0u; i < 65536u; i += 4u) {
+            p[i + 0u] = 0xE0u;
+            p[i + 1u] = 0x20u;
+            p[i + 2u] = 0x40u;
+            p[i + 3u] = 0xFFu;
+        }
+        std::memset(p + 65536u, 0, 65536u);
+    }
+
+    NeutralGraySampleEnv env;
+    env.Initialize(/*withBindless=*/true);
+
+    // 1) Shared placeholder textures (unmapped MEM_FREE address) across RGBA8/BC1/BC2/BC3/BC4/BC5/BC7.
+    struct ColorPhCase { DXGI_FORMAT fmt; const char* name; };
+    const ColorPhCase colorPhFmts[] = {
+        {DXGI_FORMAT_R8G8B8A8_UNORM, "placeholder_RGBA8"},
+        {DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, "placeholder_RGBA8_SRGB"},
+        {DXGI_FORMAT_BC1_UNORM, "placeholder_BC1"},
+        {DXGI_FORMAT_BC1_UNORM_SRGB, "placeholder_BC1_SRGB"},
+        {DXGI_FORMAT_BC2_UNORM, "placeholder_BC2"},
+        {DXGI_FORMAT_BC2_UNORM_SRGB, "placeholder_BC2_SRGB"},
+        {DXGI_FORMAT_BC3_UNORM, "placeholder_BC3"},
+        {DXGI_FORMAT_BC3_UNORM_SRGB, "placeholder_BC3_SRGB"},
+        {DXGI_FORMAT_BC7_UNORM, "placeholder_BC7"},
+        {DXGI_FORMAT_BC7_UNORM_SRGB, "placeholder_BC7_SRGB"},
+    };
+    for (const auto& tc : colorPhFmts) {
+        const UINT slot = env.nextSlot++;
+        env.WriteRawTex2dSrv(slot, tc.fmt, 256u, 256u, 1u, unmappedFreeVa);
+        uint32_t vals[7]{};
+        env.RunSample(slot, vals);
+        const uint32_t expA =
+            (tc.fmt == DXGI_FORMAT_BC1_UNORM || tc.fmt == DXGI_FORMAT_BC1_UNORM_SRGB) ? 255u : 0u;
+        NeutralGraySampleEnv::AssertNeutralGrayRgb(tc.name, vals, expA);
+    }
+    {
+        const UINT bc4Slot = env.nextSlot++;
+        env.WriteRawTex2dSrv(bc4Slot, DXGI_FORMAT_BC4_UNORM, 256u, 256u, 1u, unmappedFreeVa);
+        uint32_t vals[7]{};
+        env.RunSample(bc4Slot, vals);
+        if (!(vals[0] >= 126u && vals[0] <= 130u)) {
+            std::fprintf(stderr, "NeutralGrayGpuParity[placeholder_BC4]: r=%u\n", vals[0]);
+        }
+        CHECK(vals[0] >= 126u && vals[0] <= 130u);
+
+        const UINT bc5Slot = env.nextSlot++;
+        env.WriteRawTex2dSrv(bc5Slot, DXGI_FORMAT_BC5_UNORM, 256u, 256u, 1u, unmappedFreeVa);
+        env.RunSample(bc5Slot, vals);
+        if (!(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u)) {
+            std::fprintf(stderr, "NeutralGrayGpuParity[placeholder_BC5]: rg=(%u,%u)\n", vals[0], vals[1]);
+        }
+        CHECK(vals[0] >= 126u && vals[0] <= 130u);
+        CHECK(vals[1] >= 126u && vals[1] <= 130u);
+    }
+
+    // 2) Lazy unmaterialized CreatePlacedResourceX Texture2D SRV sampled via unbounded SM 5.1 bindless table.
+    {
+        const D3D12_RESOURCE_DESC placedDesc = pc_compat::test_fixtures::Texture2DDesc(
+            256ull, 256u, DXGI_FORMAT_R8G8B8A8_UNORM, 1u, 1u,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_TEXTURE_LAYOUT_UNKNOWN);
+        Microsoft::WRL::ComPtr<ID3D12Resource> placedTex;
+        CHECK(SUCCEEDED(env.h.createPlacedX(
+            env.h.rawDev, static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(reservePlacedPtr.Address()),
+            &placedDesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+            IID_PPV_ARGS(placedTex.GetAddressOf()))) && placedTex);
+        D3D12_SHADER_RESOURCE_VIEW_DESC placedSrv{};
+        placedSrv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        placedSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        placedSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        placedSrv.Texture2D = {0u, 1u, 0u, 0.0f};
+        constexpr UINT kBindlessLazySlot = 700u;
+        env.h.createSrv(env.h.rawDev, placedTex.Get(), &placedSrv, env.h.VisCpuAt(kBindlessLazySlot));
+
+        auto* visHeapArg = env.h.VisHeapArg();
+        env.h.ResetRecording();
+        env.h.clSetHeaps(env.h.rawList, 1u, &visHeapArg);
+        env.h.clSetRoot(env.h.rawList, env.bindlessRootSig.Get());
+        env.h.clSetPso(env.h.rawList, env.bindlessPso.Get());
+        env.h.clSetTable(env.h.rawList, 0u, env.h.VisGpuAt(1u));
+        env.h.clSetTable(env.h.rawList, 1u, env.h.VisGpuAt(0u));
+        env.h.clDispatch(env.h.rawList, 1u, 1u, 1u);
+        env.h.clBarrier(env.h.rawList, 1u, &env.uavBarrier);
+        env.h.clCopyBuf(env.h.rawList, env.rbBuf.Get(), 0ull, env.outBuf.Get(), 0ull, env.kOutBytes);
+        env.h.CloseExecuteAndWait();
+        uint32_t vals[7]{};
+        CHECK(SUCCEEDED(pc_compat::test_fixtures::ReadbackBufferBytes(
+            env.rbBuf.Get(), 0ull, vals, sizeof(uint32_t) * 7u)));
+        NeutralGraySampleEnv::AssertNeutralGrayRgb("lazy_placed_ResolveNeutralDeferredTex", vals);
+    }
+
+    // 3) Uncommitted MEM_RESERVE streaming textures (Reserved BC7 + non-Reserved RGBA8).
+    {
+        const UINT bc7StreamSlot = env.nextSlot++;
+        env.WriteRawTex2dSrv(bc7StreamSlot, DXGI_FORMAT_BC7_UNORM, 256u, 256u, 9u, reserveStreamPtr.Address());
+        uint32_t vals[7]{};
+        env.RunSample(bc7StreamSlot, vals);
+        NeutralGraySampleEnv::AssertNeutralGrayRgb("mem_reserve_BC7_reserved", vals);
+
+        const UINT rgbaStreamSlot = env.nextSlot++;
+        env.WriteRawTex2dSrv(rgbaStreamSlot, DXGI_FORMAT_R8G8B8A8_UNORM, 32u, 32u, 1u,
+                             reserveStreamPtr.Address() + 131072ull);
+        env.RunSample(rgbaStreamSlot, vals);
+        NeutralGraySampleEnv::AssertNeutralGrayRgb("mem_reserve_RGBA8_committed", vals);
+    }
+
+    // 4) Committed real pixels and genuine committed all-black non-streaming masks stay exact.
+    {
+        const UINT realSlot = env.nextSlot++;
+        env.WriteRawTex2dSrv(realSlot, DXGI_FORMAT_R8G8B8A8_UNORM, 32u, 32u, 1u, commitPtr.Address());
+        uint32_t vals[7]{};
+        env.RunSample(realSlot, vals);
+        CHECK(vals[0] == 0xE0u && vals[1] == 0x20u && vals[2] == 0x40u && vals[3] == 0xFFu);
+
+        const UINT blackSlot = env.nextSlot++;
+        env.WriteRawTex2dSrv(blackSlot, DXGI_FORMAT_R8G8B8A8_UNORM, 32u, 32u, 1u, commitPtr.Address() + 65536ull);
+        env.RunSample(blackSlot, vals);
+        CHECK(vals[0] == 0u && vals[1] == 0u && vals[2] == 0u && vals[3] == 0u);
+    }
+
+    env.Teardown();
+    std::puts("PASS: real-GPU neutral gray placeholders, bindless lazy placed RT, MEM_RESERVE & exact committed pixels verified");
+}
+
+// Decomposed from CheckNeutralGrayGpuParity (Subtests 5-8): committed all-zero streaming/BC/RG8/RG16
+// textures, partial-zero BC1 MinLOD clamping to solid-red tail, placed non-RT/DS zero textures, and
+// 8-format back-to-back async neutral-gray burst ordering.
+static void CheckNeutralGrayCommittedZeroAndAsyncBurstGpu() {
+    pc_compat::test_fixtures::ScopedVirtualAlloc commitZeroStreamPtr;
+    CHECK(commitZeroStreamPtr.Allocate(4096u * 1024u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+
+    const D3D12_RESOURCE_DESC partialBc1Desc = pc_compat::test_fixtures::Texture2DDesc(
+        512ull, 512u, DXGI_FORMAT_BC1_UNORM, 10u, 1u,
+        D3D12_RESOURCE_FLAG_NONE, D3D12_TEXTURE_LAYOUT_UNKNOWN);
+    pc_compat::ScarlettTextureLayout partialBc1Layout{};
+    CHECK(pc_compat::ComputeScarlettTextureLayout(partialBc1Desc, partialBc1Layout) == S_OK);
+    CHECK(partialBc1Layout.firstTailMip > 0u && partialBc1Layout.firstTailMip < partialBc1Layout.mipLevels);
+    CHECK(partialBc1Layout.MinResidentBytes() > 0u && partialBc1Layout.MinResidentBytes() < partialBc1Layout.totalSizeBytes);
+    for (UINT m = 0u; m < partialBc1Layout.firstTailMip; ++m) {
+        CHECK(partialBc1Layout.mips[m].offsetBytes >= partialBc1Layout.MinResidentBytes());
+    }
+    const size_t partialAllocBytes = (partialBc1Layout.totalSizeBytes + 65535u) & ~size_t{65535u};
+    pc_compat::test_fixtures::ScopedVirtualAlloc partialCommitPtr;
+    CHECK(partialCommitPtr.Allocate(partialAllocBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    {
+        static constexpr uint8_t kBc1Red[8u] = {0x00u, 0xF8u, 0x00u, 0xF0u, 0x00u, 0x00u, 0x00u, 0x00u};
+        auto* dst = partialCommitPtr.Bytes();
+        for (size_t off = 0u; off + 8u <= partialBc1Layout.MinResidentBytes(); off += 8u) {
+            std::memcpy(dst + off, kBc1Red, 8u);
+        }
+    }
+
+    NeutralGraySampleEnv env;
+    env.Initialize(false);
+
+    // 5) Committed all-zero streaming/BC textures seed neutral gray.
+    {
+        uint32_t vals[7]{};
+        const UINT64 zBase = commitZeroStreamPtr.Address();
+
+        const UINT commitZeroBc7MipsSlot = env.nextSlot++;
+        env.WriteRawTex2dSrv(commitZeroBc7MipsSlot, DXGI_FORMAT_BC7_UNORM, 256u, 256u, 9u, zBase);
+        env.RunSample(commitZeroBc7MipsSlot, vals);
+        NeutralGraySampleEnv::AssertNeutralGrayRgb("mem_commit_zero_BC7_reserved", vals);
+
+        const UINT commitZeroBc5TypelessSlot = env.nextSlot++;
+        env.WriteRawTex2dSrv(commitZeroBc5TypelessSlot, DXGI_FORMAT_BC5_TYPELESS, 256u, 256u, 9u,
+                             zBase + 262144ull, DXGI_FORMAT_BC5_UNORM);
+        env.RunSample(commitZeroBc5TypelessSlot, vals);
+        if (!(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u)) {
+            std::fprintf(stderr, "NeutralGrayGpuParity[mem_commit_zero_BC5_TYPELESS]: rg=(%u,%u)\n", vals[0], vals[1]);
+        }
+        CHECK(vals[0] >= 126u && vals[0] <= 130u);
+        CHECK(vals[1] >= 126u && vals[1] <= 130u);
+
+        const UINT commitZeroBc7SingleSlot = env.nextSlot++;
+        env.WriteRawTex2dSrv(commitZeroBc7SingleSlot, DXGI_FORMAT_BC7_UNORM, 256u, 256u, 1u, zBase + 524288ull);
+        env.RunSample(commitZeroBc7SingleSlot, vals);
+        NeutralGraySampleEnv::AssertNeutralGrayRgb("mem_commit_zero_BC7_1mip", vals);
+
+        const UINT commitZeroRg8SmallSlot = env.nextSlot++;
+        env.WriteRawTex2dSrv(commitZeroRg8SmallSlot, DXGI_FORMAT_R8G8_UNORM, 32u, 32u, 1u, zBase + 655360ull);
+        env.RunSample(commitZeroRg8SmallSlot, vals);
+        if (!(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u)) {
+            std::fprintf(stderr, "NeutralGrayGpuParity[mem_commit_zero_RG8_small]: rg=(%u,%u)\n", vals[0], vals[1]);
+        }
+        CHECK(vals[0] >= 126u && vals[0] <= 130u);
+        CHECK(vals[1] >= 126u && vals[1] <= 130u);
+
+        const UINT commitZeroBc1SmallSlot = env.nextSlot++;
+        env.WriteRawTex2dSrv(commitZeroBc1SmallSlot, DXGI_FORMAT_BC1_UNORM, 32u, 32u, 1u, zBase + 720896ull);
+        env.RunSample(commitZeroBc1SmallSlot, vals);
+        NeutralGraySampleEnv::AssertNeutralGrayRgb("mem_commit_zero_BC1_small_1mip", vals, 255u);
+
+        const UINT commitZeroRg16SmallSlot = env.nextSlot++;
+        env.WriteRawTex2dSrv(commitZeroRg16SmallSlot, DXGI_FORMAT_R16G16_UNORM, 32u, 32u, 1u, zBase + 753664ull);
+        env.RunSample(commitZeroRg16SmallSlot, vals);
+        if (!(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u)) {
+            std::fprintf(stderr, "NeutralGrayGpuParity[mem_commit_zero_RG16_small]: rg=(%u,%u)\n", vals[0], vals[1]);
+        }
+        CHECK(vals[0] >= 126u && vals[0] <= 130u);
+        CHECK(vals[1] >= 126u && vals[1] <= 130u);
+    }
+
+    // 6) Committed partial-zero multi-mip BC1 clamps MinLOD to resident solid-red mip tail.
+    {
+        uint32_t vals[7]{};
+        const UINT partialSlot = env.nextSlot++;
+        env.WriteRawTex2dSrv(partialSlot, DXGI_FORMAT_BC1_UNORM, 512u, 512u, 10u, partialCommitPtr.Address());
+        env.RunSample(partialSlot, vals);
+        if (!(vals[0] >= 245u && vals[1] <= 10u && vals[2] <= 10u && vals[3] == 255u)) {
+            std::fprintf(stderr, "NeutralGrayGpuParity[partial_zero_top_mips_BC1]: rgba=(%u,%u,%u,%u)\n",
+                         vals[0], vals[1], vals[2], vals[3]);
+        }
+        CHECK(vals[0] >= 245u && vals[1] <= 10u && vals[2] <= 10u && vals[3] == 255u);
+    }
+
+    // 7) Placed non-RT/DS BC7, BC5_TYPELESS, and BC4_TYPELESS over committed all-zero RAM.
+    {
+        const D3D12_RESOURCE_DESC placedBc7Desc = pc_compat::test_fixtures::Texture2DDesc(
+            256ull, 256u, DXGI_FORMAT_BC7_UNORM, 9u, 1u,
+            D3D12_RESOURCE_FLAG_NONE, D3D12_TEXTURE_LAYOUT_UNKNOWN);
+        Microsoft::WRL::ComPtr<ID3D12Resource> placedBc7;
+        CHECK(SUCCEEDED(env.h.createPlacedX(
+            env.h.rawDev, commitZeroStreamPtr.Address() + 786432ull,
+            &placedBc7Desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+            IID_PPV_ARGS(placedBc7.GetAddressOf()))) && placedBc7);
+        D3D12_SHADER_RESOURCE_VIEW_DESC placedBc7Srv{};
+        placedBc7Srv.Format = DXGI_FORMAT_BC7_UNORM;
+        placedBc7Srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        placedBc7Srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        placedBc7Srv.Texture2D = {0u, 9u, 0u, 0.0f};
+        const UINT placedBc7Slot = env.nextSlot++;
+        env.h.createSrv(env.h.rawDev, placedBc7.Get(), &placedBc7Srv, env.h.VisCpuAt(placedBc7Slot));
+        uint32_t vals[7]{};
+        env.RunSample(placedBc7Slot, vals);
+        NeutralGraySampleEnv::AssertNeutralGrayRgb("placed_commit_zero_BC7", vals);
+
+        D3D12_RESOURCE_DESC placedBc5Desc = placedBc7Desc;
+        placedBc5Desc.Format = DXGI_FORMAT_BC5_TYPELESS;
+        Microsoft::WRL::ComPtr<ID3D12Resource> placedBc5;
+        CHECK(SUCCEEDED(env.h.createPlacedX(
+            env.h.rawDev, commitZeroStreamPtr.Address() + 1024ull * 1024ull,
+            &placedBc5Desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+            IID_PPV_ARGS(placedBc5.GetAddressOf()))) && placedBc5);
+        D3D12_SHADER_RESOURCE_VIEW_DESC placedBc5Srv = placedBc7Srv;
+        placedBc5Srv.Format = DXGI_FORMAT_BC5_UNORM;
+        const UINT placedBc5Slot = env.nextSlot++;
+        env.h.createSrv(env.h.rawDev, placedBc5.Get(), &placedBc5Srv, env.h.VisCpuAt(placedBc5Slot));
+        env.RunSample(placedBc5Slot, vals);
+        if (!(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u)) {
+            std::fprintf(stderr, "NeutralGrayGpuParity[placed_commit_zero_BC5_TYPELESS]: rg=(%u,%u)\n",
+                         vals[0], vals[1]);
+        }
+        CHECK(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u);
+
+        D3D12_RESOURCE_DESC placedBc4Desc = placedBc7Desc;
+        placedBc4Desc.Format = DXGI_FORMAT_BC4_TYPELESS;
+        Microsoft::WRL::ComPtr<ID3D12Resource> placedBc4;
+        CHECK(SUCCEEDED(env.h.createPlacedX(
+            env.h.rawDev, commitZeroStreamPtr.Address() + 1280ull * 1024ull,
+            &placedBc4Desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+            IID_PPV_ARGS(placedBc4.GetAddressOf()))) && placedBc4);
+        D3D12_SHADER_RESOURCE_VIEW_DESC placedBc4Srv = placedBc7Srv;
+        placedBc4Srv.Format = DXGI_FORMAT_BC4_UNORM;
+        const UINT placedBc4Slot = env.nextSlot++;
+        env.h.createSrv(env.h.rawDev, placedBc4.Get(), &placedBc4Srv, env.h.VisCpuAt(placedBc4Slot));
+        env.RunSample(placedBc4Slot, vals);
+        if (!(vals[0] >= 126u && vals[0] <= 130u)) {
+            std::fprintf(stderr, "NeutralGrayGpuParity[placed_commit_zero_BC4_TYPELESS]: r=%u\n", vals[0]);
+        }
+        CHECK(vals[0] >= 126u && vals[0] <= 130u);
+    }
+
+    // 8) Multi-pattern async neutral-gray burst: 8 distinct-format placed textures back-to-back.
+    {
+        struct AsyncBurstCase {
+            DXGI_FORMAT resFmt;
+            DXGI_FORMAT srvFmt;
+            UINT channels;
+            const char* label;
+        };
+        const AsyncBurstCase burstCases[] = {
+            {DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC7_UNORM, 4u, "async_burst_BC7_0"},
+            {DXGI_FORMAT_BC5_TYPELESS, DXGI_FORMAT_BC5_UNORM, 2u, "async_burst_BC5_TYPELESS"},
+            {DXGI_FORMAT_BC4_TYPELESS, DXGI_FORMAT_BC4_UNORM, 1u, "async_burst_BC4_TYPELESS"},
+            {DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC1_UNORM, 4u, "async_burst_BC1"},
+            {DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8G8_UNORM, 2u, "async_burst_RG8"},
+            {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, 4u, "async_burst_RGBA8"},
+            {DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_BC3_UNORM, 4u, "async_burst_BC3"},
+            {DXGI_FORMAT_BC7_TYPELESS, DXGI_FORMAT_BC7_UNORM, 4u, "async_burst_BC7_TYPELESS"},
+        };
+        constexpr size_t kBurstCount = sizeof(burstCases) / sizeof(burstCases[0]);
+        Microsoft::WRL::ComPtr<ID3D12Resource> burstRes[kBurstCount];
+        UINT burstSlots[kBurstCount]{};
+        for (size_t i = 0u; i < kBurstCount; ++i) {
+            const D3D12_RESOURCE_DESC bd = pc_compat::test_fixtures::Texture2DDesc(
+                64ull, 64u, burstCases[i].resFmt, 7u, 1u,
+                D3D12_RESOURCE_FLAG_NONE, D3D12_TEXTURE_LAYOUT_UNKNOWN);
+            const UINT64 va = commitZeroStreamPtr.Address() +
+                (1536ull + static_cast<UINT64>(i) * 256ull) * 1024ull;
+            CHECK(SUCCEEDED(env.h.createPlacedX(
+                env.h.rawDev, va, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                IID_PPV_ARGS(burstRes[i].GetAddressOf()))) && burstRes[i]);
+            D3D12_SHADER_RESOURCE_VIEW_DESC bsrv{};
+            bsrv.Format = burstCases[i].srvFmt;
+            bsrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            bsrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            bsrv.Texture2D = {0u, 7u, 0u, 0.0f};
+            burstSlots[i] = env.nextSlot++;
+            env.h.createSrv(env.h.rawDev, burstRes[i].Get(), &bsrv, env.h.VisCpuAt(burstSlots[i]));
+        }
+        for (size_t i = 0u; i < kBurstCount; ++i) {
+            uint32_t vals[7]{};
+            env.RunSample(burstSlots[i], vals);
+            if (burstCases[i].channels == 4u) {
+                const uint32_t expA = (burstCases[i].resFmt == DXGI_FORMAT_BC1_UNORM) ? 255u : 0u;
+                NeutralGraySampleEnv::AssertNeutralGrayRgb(burstCases[i].label, vals, expA);
+            } else if (burstCases[i].channels == 2u) {
+                CHECK(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u);
+            } else {
+                CHECK(vals[0] >= 126u && vals[0] <= 130u);
+            }
+        }
+    }
+
+    env.Teardown();
+    std::puts("PASS: real-GPU committed-zero BC/RG textures, partial-zero BC1 MinLOD & 8-format async burst verified");
+}
+
+// Decomposed from CheckNeutralGrayGpuParity (Subtests 9, 10, 11, 12, 13a/Phase 20):
+// non-pow2 300x300 BC7 raw+placed zero mip 0, small 128x128 BC7 zero head, BC5 zero coarser tail,
+// clamped-to-full BC5 streaming upgrade, and BC5 per-mip packed XOR tail scanning.
+static void CheckNeutralGrayPartialMipAndStreamingUpgradeGpu() {
+    NeutralGraySampleEnv env;
+    env.Initialize(false);
+    const auto bc7Red = NeutralGraySampleEnv::MakeBc7Mode6SolidRedBlock();
+
+    // 9) Non-pow2 300x300 9-mip BC7 with all-zero mip 0 and solid-red mips [1..8].
+    pc_compat::test_fixtures::ScopedVirtualAlloc npPtr;
+    pc_compat::test_fixtures::ScopedVirtualAlloc npPlacedPtr;
+    {
+        const D3D12_RESOURCE_DESC npDesc = pc_compat::test_fixtures::Texture2DDesc(
+            300ull, 300u, DXGI_FORMAT_BC7_UNORM, 9u, 1u,
+            D3D12_RESOURCE_FLAG_NONE, D3D12_TEXTURE_LAYOUT_UNKNOWN);
+        pc_compat::ScarlettTextureLayout npLayout{};
+        CHECK(pc_compat::ComputeScarlettTextureLayout(npDesc, npLayout) == S_OK);
+        CHECK(!npLayout.mips[0].inMipTail && npLayout.mips[0].offsetBytes > 0u &&
+              npLayout.mips[0].offsetBytes >= npLayout.MinResidentBytes());
+        const size_t npAllocBytes = (npLayout.totalSizeBytes + 65535u) & ~size_t{65535u};
+        CHECK(npPtr.Allocate(npAllocBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        for (size_t off = 0u; off + 16u <= npLayout.mips[0].offsetBytes; off += 16u) {
+            std::memcpy(npPtr.Bytes() + off, bc7Red.data(), 16u);
+        }
+
+        const UINT npRawSlot = env.nextSlot++;
+        env.WriteRawTex2dSrv(npRawSlot, DXGI_FORMAT_BC7_UNORM, 300u, 300u, 9u, npPtr.Address());
+        uint32_t vals[7]{};
+        env.RunSample(npRawSlot, vals);
+        const bool isRed = (vals[0] >= 245u && vals[1] <= 10u && vals[2] <= 10u && vals[3] == 255u);
+        const bool isGray = (vals[0] >= 120u && vals[0] <= 136u &&
+                             vals[1] >= 120u && vals[1] <= 136u &&
+                             vals[2] >= 120u && vals[2] <= 136u);
+        if (!isRed && !isGray) {
+            std::fprintf(stderr, "NeutralGrayGpuParity[nonpow2_300_BC7_raw]: rgba=(%u,%u,%u,%u)\n",
+                         vals[0], vals[1], vals[2], vals[3]);
+        }
+        CHECK(isRed || isGray);
+
+        CHECK(npPlacedPtr.Allocate(npAllocBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        std::memcpy(npPlacedPtr.Get(), npPtr.Get(), npLayout.mips[0].offsetBytes);
+        Microsoft::WRL::ComPtr<ID3D12Resource> npPlaced;
+        CHECK(SUCCEEDED(env.h.createPlacedX(
+            env.h.rawDev, npPlacedPtr.Address(), &npDesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+            IID_PPV_ARGS(npPlaced.GetAddressOf()))) && npPlaced);
+        D3D12_SHADER_RESOURCE_VIEW_DESC npSrv{};
+        npSrv.Format = DXGI_FORMAT_BC7_UNORM;
+        npSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        npSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        npSrv.Texture2D = {0u, 9u, 0u, 0.0f};
+        const UINT npPlacedSlot = env.nextSlot++;
+        env.h.createSrv(env.h.rawDev, npPlaced.Get(), &npSrv, env.h.VisCpuAt(npPlacedSlot));
+        env.RunSample(npPlacedSlot, vals);
+        NeutralGraySampleEnv::AssertNeutralGrayRgb("nonpow2_300_BC7_placed_mip0", vals);
+
+        D3D12_SHADER_RESOURCE_VIEW_DESC npSrvMip1 = npSrv;
+        npSrvMip1.Texture2D = {1u, 8u, 0u, 0.0f};
+        const UINT npPlacedMip1Slot = env.nextSlot++;
+        env.h.createSrv(env.h.rawDev, npPlaced.Get(), &npSrvMip1, env.h.VisCpuAt(npPlacedMip1Slot));
+        env.RunSample(npPlacedMip1Slot, vals);
+        CHECK(vals[0] >= 245u && vals[1] <= 10u && vals[2] <= 10u && vals[3] == 255u);
+    }
+
+    // 10) Small (< 128 KiB) multi-mip 128x128 8-mip BC7 with all-zero mip 0 and solid-red mips [1..7].
+    pc_compat::test_fixtures::ScopedVirtualAlloc smallPtr;
+    {
+        const D3D12_RESOURCE_DESC smallDesc = pc_compat::test_fixtures::Texture2DDesc(
+            128ull, 128u, DXGI_FORMAT_BC7_UNORM, 8u, 1u,
+            D3D12_RESOURCE_FLAG_NONE, D3D12_TEXTURE_LAYOUT_UNKNOWN);
+        pc_compat::ScarlettTextureLayout smallLayout{};
+        CHECK(pc_compat::ComputeScarlettTextureLayout(smallDesc, smallLayout) == S_OK);
+        CHECK(smallLayout.totalSizeBytes < 128u * 1024u &&
+              !smallLayout.mips[0].inMipTail && smallLayout.mips[0].offsetBytes > 0u);
+        const size_t smallAllocBytes = (smallLayout.totalSizeBytes + 65535u) & ~size_t{65535u};
+        CHECK(smallPtr.Allocate(smallAllocBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        for (size_t off = 0u; off + 16u <= smallLayout.mips[0].offsetBytes; off += 16u) {
+            std::memcpy(smallPtr.Bytes() + off, bc7Red.data(), 16u);
+        }
+
+        const UINT smallSlot = env.nextSlot++;
+        env.WriteRawTex2dSrv(smallSlot, DXGI_FORMAT_BC7_UNORM, 128u, 128u, 8u, smallPtr.Address());
+        uint32_t vals[7]{};
+        env.RunSample(smallSlot, vals);
+        NeutralGraySampleEnv::AssertNeutralGrayRgb("small_multimip_zero_head_BC7_first", vals);
+        env.RunSample(smallSlot, vals);
+        NeutralGraySampleEnv::AssertNeutralGrayRgb("small_multimip_zero_head_BC7_recheck", vals);
+    }
+
+    // 11) Phase 18: 256x256 9-mip BC5_UNORM with populated mip 0 (RG=255) and zero mips [1..8].
+    pc_compat::test_fixtures::ScopedVirtualAlloc bc5TailZeroPtr;
+    {
+        const D3D12_RESOURCE_DESC bc5Desc = pc_compat::test_fixtures::Texture2DDesc(
+            256ull, 256u, DXGI_FORMAT_BC5_UNORM, 9u, 1u,
+            D3D12_RESOURCE_FLAG_NONE, D3D12_TEXTURE_LAYOUT_UNKNOWN);
+        pc_compat::ScarlettTextureLayout bc5Layout{};
+        CHECK(pc_compat::ComputeScarlettTextureLayout(bc5Desc, bc5Layout) == S_OK);
+        CHECK(!bc5Layout.mips[0].inMipTail && bc5Layout.mips[0].offsetBytes > 0u);
+        const size_t bc5AllocBytes = (bc5Layout.totalSizeBytes + 65535u) & ~size_t{65535u};
+        CHECK(bc5TailZeroPtr.Allocate(bc5AllocBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        for (size_t off = bc5Layout.mips[0].offsetBytes; off + 16u <= bc5Layout.totalSizeBytes; off += 16u) {
+            std::memcpy(bc5TailZeroPtr.Bytes() + off, NeutralGraySampleEnv::kBc5SolidMaxBlock, 16u);
+        }
+
+        const UINT bc5Mip0Slot = env.nextSlot++;
+        const UINT bc5Mip4Slot = env.nextSlot++;
+        env.WriteRawTex2dSrv(bc5Mip0Slot, DXGI_FORMAT_BC5_UNORM, 256u, 256u, 9u,
+                             bc5TailZeroPtr.Address(), DXGI_FORMAT_UNKNOWN, 0u);
+        env.WriteRawTex2dSrv(bc5Mip4Slot, DXGI_FORMAT_BC5_UNORM, 256u, 256u, 9u,
+                             bc5TailZeroPtr.Address(), DXGI_FORMAT_UNKNOWN, 4u);
+        uint32_t vals[7]{};
+        env.RunSample(bc5Mip0Slot, vals);
+        if (!(vals[0] >= 250u && vals[1] >= 250u)) {
+            std::fprintf(stderr, "NeutralGrayGpuParity[bc5_zero_tail_mip0]: rg=(%u,%u)\n", vals[0], vals[1]);
+        }
+        CHECK(vals[0] >= 250u && vals[1] >= 250u);
+
+        env.RunSample(bc5Mip4Slot, vals);
+        if (!(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u)) {
+            std::fprintf(stderr, "NeutralGrayGpuParity[bc5_zero_tail_mip4]: rg=(%u,%u)\n", vals[0], vals[1]);
+        }
+        CHECK(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u);
+    }
+
+    // 12) Phase 19: Clamped-to-full streaming upgrade (TryUpgradeClampedTexture) on BC5_UNORM.
+    pc_compat::test_fixtures::ScopedVirtualAlloc bc5UpgradeZeroTailPtr;
+    {
+        const D3D12_RESOURCE_DESC upDesc = pc_compat::test_fixtures::Texture2DDesc(
+            256ull, 256u, DXGI_FORMAT_BC5_UNORM, 9u, 1u,
+            D3D12_RESOURCE_FLAG_NONE, D3D12_TEXTURE_LAYOUT_UNKNOWN);
+        pc_compat::ScarlettTextureLayout upLayout{};
+        CHECK(pc_compat::ComputeScarlettTextureLayout(upDesc, upLayout) == S_OK);
+        CHECK(!upLayout.mips[0].inMipTail && upLayout.mips[0].offsetBytes > 0u);
+        const size_t upAllocBytes = (upLayout.totalSizeBytes + 65535u) & ~size_t{65535u};
+        const size_t tailCommitBytes = (upLayout.MinResidentBytes() + 65535u) & ~size_t{65535u};
+        CHECK(tailCommitBytes > 0u && tailCommitBytes < upAllocBytes);
+        CHECK(bc5UpgradeZeroTailPtr.Allocate(upAllocBytes, MEM_RESERVE, PAGE_NOACCESS));
+        CHECK(::VirtualAlloc(bc5UpgradeZeroTailPtr.Get(), tailCommitBytes, MEM_COMMIT, PAGE_READWRITE) != nullptr);
+
+        const UINT upInitMip4Slot = env.nextSlot++;
+        env.WriteRawTex2dSrv(upInitMip4Slot, DXGI_FORMAT_BC5_UNORM, 256u, 256u, 9u,
+                             bc5UpgradeZeroTailPtr.Address(), DXGI_FORMAT_UNKNOWN, 4u);
+        uint32_t vals[7]{};
+        env.RunSample(upInitMip4Slot, vals);
+        if (!(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u)) {
+            std::fprintf(stderr, "NeutralGrayGpuParity[bc5_upgrade_init_mip4]: rg=(%u,%u)\n", vals[0], vals[1]);
+        }
+        CHECK(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u);
+
+        auto* upBase = bc5UpgradeZeroTailPtr.Bytes();
+        CHECK(::VirtualAlloc(upBase + tailCommitBytes, upAllocBytes - tailCommitBytes,
+                             MEM_COMMIT, PAGE_READWRITE) != nullptr);
+        for (size_t off = upLayout.mips[0].offsetBytes; off + 16u <= upLayout.totalSizeBytes; off += 16u) {
+            std::memcpy(upBase + off, NeutralGraySampleEnv::kBc5SolidMaxBlock, 16u);
+        }
+
+        const UINT upPostMip0Slot = env.nextSlot++;
+        const UINT upPostMip4Slot = env.nextSlot++;
+        env.WriteRawTex2dSrv(upPostMip0Slot, DXGI_FORMAT_BC5_UNORM, 256u, 256u, 9u,
+                             bc5UpgradeZeroTailPtr.Address(), DXGI_FORMAT_UNKNOWN, 0u);
+        env.WriteRawTex2dSrv(upPostMip4Slot, DXGI_FORMAT_BC5_UNORM, 256u, 256u, 9u,
+                             bc5UpgradeZeroTailPtr.Address(), DXGI_FORMAT_UNKNOWN, 4u);
+        env.RunSample(upPostMip0Slot, vals);
+        if (!(vals[0] >= 250u && vals[1] >= 250u)) {
+            std::fprintf(stderr, "NeutralGrayGpuParity[bc5_upgrade_post_mip0]: rg=(%u,%u)\n", vals[0], vals[1]);
+        }
+        CHECK(vals[0] >= 250u && vals[1] >= 250u);
+
+        env.RunSample(upPostMip4Slot, vals);
+        if (!(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u)) {
+            std::fprintf(stderr, "NeutralGrayGpuParity[bc5_upgrade_post_mip4]: rg=(%u,%u)\n", vals[0], vals[1]);
+        }
+        CHECK(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u);
+    }
+
+    // 13) Phase 20: Per-mip packed XOR tail scanning with populated mip 0 + mip 8 and zero mip 4.
+    pc_compat::test_fixtures::ScopedVirtualAlloc bc5PartialTailMipPtr;
+    {
+        const D3D12_RESOURCE_DESC ptDesc = pc_compat::test_fixtures::Texture2DDesc(
+            256ull, 256u, DXGI_FORMAT_BC5_UNORM, 9u, 1u,
+            D3D12_RESOURCE_FLAG_NONE, D3D12_TEXTURE_LAYOUT_UNKNOWN);
+        pc_compat::ScarlettTextureLayout ptLayout{};
+        CHECK(pc_compat::ComputeScarlettTextureLayout(ptDesc, ptLayout) == S_OK);
+        CHECK(ptLayout.firstTailMip <= 4u && ptLayout.mipLevels == 9u);
+        const size_t ptAllocBytes = (ptLayout.totalSizeBytes + 65535u) & ~size_t{65535u};
+        CHECK(bc5PartialTailMipPtr.Allocate(ptAllocBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+
+        auto* ptBase = bc5PartialTailMipPtr.StdBytes();
+        for (size_t off = ptLayout.mips[0].offsetBytes; off + 16u <= ptLayout.totalSizeBytes; off += 16u) {
+            std::memcpy(ptBase + off, NeutralGraySampleEnv::kBc5SolidMaxBlock, 16u);
+        }
+        std::byte mip8Linear[16u]{};
+        std::memcpy(mip8Linear, NeutralGraySampleEnv::kBc5SolidMaxBlock, 16u);
+        CHECK(pc_compat::uma_upload_detail::TransferSubresource<true>(
+            ptLayout, 8u, ptBase + ptLayout.mips[8].offsetBytes,
+            ptLayout.SubresourceBytes(ptLayout.mips[8]),
+            mip8Linear, sizeof(mip8Linear), 16u, 1u, 1u, 16u, false, 0u,
+            pc_compat::uma_upload_detail::SubresourceSource::Physical));
+
+        const UINT ptMip0Slot = env.nextSlot++;
+        const UINT ptMip4Slot = env.nextSlot++;
+        env.WriteRawTex2dSrv(ptMip0Slot, DXGI_FORMAT_BC5_UNORM, 256u, 256u, 9u,
+                             bc5PartialTailMipPtr.Address(), DXGI_FORMAT_UNKNOWN, 0u);
+        env.WriteRawTex2dSrv(ptMip4Slot, DXGI_FORMAT_BC5_UNORM, 256u, 256u, 9u,
+                             bc5PartialTailMipPtr.Address(), DXGI_FORMAT_UNKNOWN, 4u);
+        uint32_t vals[7]{};
+        env.RunSample(ptMip0Slot, vals);
+        if (!(vals[0] >= 250u && vals[1] >= 250u)) {
+            std::fprintf(stderr, "NeutralGrayGpuParity[bc5_partial_tail_mip0]: rg=(%u,%u)\n", vals[0], vals[1]);
+        }
+        CHECK(vals[0] >= 250u && vals[1] >= 250u);
+
+        env.RunSample(ptMip4Slot, vals);
+        if (!(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u)) {
+            std::fprintf(stderr, "NeutralGrayGpuParity[bc5_partial_tail_mip4]: rg=(%u,%u)\n", vals[0], vals[1]);
+        }
+        CHECK(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u);
+    }
+
+    env.Teardown();
+    std::puts("PASS: real-GPU non-pow2/small zero-head BC7, BC5 zero-tail, streaming upgrade & partial XOR tail verified");
+}
+
+// Decomposed from CheckNeutralGrayGpuParity (Subtests 13b/Phase 21 & 14/Phase 22/24):
+// _UNORM_SRGB neutral mid-gray parity across Reserved REUSE_SINGLE_TILE & typeless streaming,
+// plus placed 1/2-channel typeless chroma/luma textures and deferred real non-zero RG8_TYPELESS pixels.
+static void CheckNeutralGraySrgbAndTypelessChromaGpu() {
+    pc_compat::test_fixtures::ScopedVirtualAlloc reserveSrgbStreamPtr;
+    pc_compat::test_fixtures::ScopedVirtualAlloc commitZeroStreamPtr;
+    pc_compat::test_fixtures::ScopedVirtualAlloc typelessChromaZeroPtr;
+    CHECK(reserveSrgbStreamPtr.Allocate(256u * 1024u, MEM_RESERVE, PAGE_NOACCESS));
+    CHECK(commitZeroStreamPtr.Allocate(4096u * 1024u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    CHECK(typelessChromaZeroPtr.Allocate(768u * 1024u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+
+    NeutralGraySampleEnv env;
+    env.Initialize(false);
+
+    // 13b) Phase 21: _UNORM_SRGB neutral mid-gray parity across Reserved & committed-zero typeless textures.
+    {
+        uint32_t vals[7]{};
+        const UINT64 srgbReserveVa = reserveSrgbStreamPtr.Address();
+        const UINT srgbResTailSlot = env.nextSlot++;
+        env.WriteRawTex2dSrv(srgbResTailSlot, DXGI_FORMAT_BC7_UNORM_SRGB, 256u, 256u, 9u, srgbReserveVa);
+        env.RunSample(srgbResTailSlot, vals);
+        NeutralGraySampleEnv::AssertNeutralGrayRgb("mem_reserve_BC7_SRGB_reserved_tail", vals);
+
+        const UINT srgbResTopSlot = env.nextSlot++;
+        env.WriteRawTex2dSrv(srgbResTopSlot, DXGI_FORMAT_BC7_UNORM_SRGB, 256u, 256u, 9u, srgbReserveVa,
+                             DXGI_FORMAT_BC7_UNORM_SRGB, 0u, 1u);
+        env.RunSample(srgbResTopSlot, vals);
+        NeutralGraySampleEnv::AssertNeutralGrayRgb("mem_reserve_BC7_SRGB_reserved_top", vals);
+
+        const UINT64 zSrgbBase = commitZeroStreamPtr.Address() + 1048576ull;
+        const UINT srgbZeroBc7Slot = env.nextSlot++;
+        env.WriteRawTex2dSrv(srgbZeroBc7Slot, DXGI_FORMAT_BC7_TYPELESS, 256u, 256u, 9u,
+                             zSrgbBase, DXGI_FORMAT_BC7_UNORM_SRGB);
+        env.RunSample(srgbZeroBc7Slot, vals);
+        NeutralGraySampleEnv::AssertNeutralGrayRgb("mem_commit_zero_BC7_TYPELESS_SRGB", vals);
+
+        const UINT srgbZeroBc3Slot = env.nextSlot++;
+        env.WriteRawTex2dSrv(srgbZeroBc3Slot, DXGI_FORMAT_BC3_UNORM_SRGB, 256u, 256u, 1u,
+                             zSrgbBase + 262144ull);
+        env.RunSample(srgbZeroBc3Slot, vals);
+        NeutralGraySampleEnv::AssertNeutralGrayRgb("mem_commit_zero_BC3_SRGB_1mip", vals);
+
+        const UINT srgbZeroBc1Slot = env.nextSlot++;
+        env.WriteRawTex2dSrv(srgbZeroBc1Slot, DXGI_FORMAT_BC1_TYPELESS, 256u, 256u, 1u,
+                             zSrgbBase + 393216ull, DXGI_FORMAT_BC1_UNORM_SRGB);
+        env.RunSample(srgbZeroBc1Slot, vals);
+        NeutralGraySampleEnv::AssertNeutralGrayRgb("mem_commit_zero_BC1_TYPELESS_SRGB", vals, 255u);
+
+        const UINT srgbZeroRgbaSlot = env.nextSlot++;
+        env.WriteRawTex2dSrv(srgbZeroRgbaSlot, DXGI_FORMAT_R8G8B8A8_TYPELESS, 256u, 256u, 9u,
+                             commitZeroStreamPtr.Address() + 3584ull * 1024ull,
+                             DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+        env.RunSample(srgbZeroRgbaSlot, vals);
+        NeutralGraySampleEnv::AssertNeutralGrayRgb("mem_commit_zero_RGBA8_TYPELESS_SRGB", vals);
+    }
+
+    // 14) Phase 22/24: Placed 1/2-channel typeless chroma/luma zero seed & real non-zero RG8_TYPELESS pixels.
+    {
+        const UINT64 baseVa = typelessChromaZeroPtr.Address();
+        struct PlacedTypelessChromaCase {
+            DXGI_FORMAT resFmt;
+            DXGI_FORMAT srvFmt;
+            UINT channels;
+            UINT64 offsetBytes;
+            const char* label;
+        };
+        const PlacedTypelessChromaCase chromaCases[] = {
+            {DXGI_FORMAT_R8G8_TYPELESS, DXGI_FORMAT_R8G8_UNORM, 2u, 0ull, "placed_commit_zero_RG8_TYPELESS"},
+            {DXGI_FORMAT_R16G16_TYPELESS, DXGI_FORMAT_R16G16_UNORM, 2u, 131072ull, "placed_commit_zero_RG16_TYPELESS"},
+            {DXGI_FORMAT_R8_TYPELESS, DXGI_FORMAT_R8_UNORM, 1u, 327680ull, "placed_commit_zero_R8_TYPELESS"},
+            {DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_R16_UNORM, 1u, 393216ull, "placed_commit_zero_R16_TYPELESS"},
+            {DXGI_FORMAT_BC5_TYPELESS, DXGI_FORMAT_BC5_UNORM, 2u, 524288ull, "placed_commit_zero_BC5_TYPELESS"},
+        };
+        for (const auto& tc : chromaCases) {
+            const D3D12_RESOURCE_DESC td = pc_compat::test_fixtures::Texture2DDesc(
+                64ull, 64u, tc.resFmt, 7u, 1u, D3D12_RESOURCE_FLAG_NONE, D3D12_TEXTURE_LAYOUT_UNKNOWN);
+            Microsoft::WRL::ComPtr<ID3D12Resource> placedTex;
+            CHECK(SUCCEEDED(env.h.createPlacedX(
+                env.h.rawDev, baseVa + tc.offsetBytes, &td, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                IID_PPV_ARGS(placedTex.GetAddressOf()))) && placedTex);
+            D3D12_SHADER_RESOURCE_VIEW_DESC tsrv{};
+            tsrv.Format = tc.srvFmt;
+            tsrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            tsrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            tsrv.Texture2D = {0u, 7u, 0u, 0.0f};
+            const UINT slot = env.nextSlot++;
+            env.h.createSrv(env.h.rawDev, placedTex.Get(), &tsrv, env.h.VisCpuAt(slot));
+            uint32_t vals[7]{};
+            env.RunSample(slot, vals);
+            const bool ok = (tc.channels == 2u)
+                ? (vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u)
+                : (vals[0] >= 126u && vals[0] <= 130u);
+            if (!ok) {
+                std::fprintf(stderr, "NeutralGrayGpuParity[%s]: rg=(%u,%u)\n", tc.label, vals[0], vals[1]);
+            }
+            CHECK(ok);
+        }
+
+        auto* const realChromaPtr = typelessChromaZeroPtr.Bytes() + 655360u;
+        for (size_t b = 0u; b + 1u < 114688u; b += 2u) {
+            realChromaPtr[b] = 0xC0u;
+            realChromaPtr[b + 1u] = 0x40u;
+        }
+        const UINT realChromaSlot = env.nextSlot++;
+        env.WriteRawTex2dSrv(realChromaSlot, DXGI_FORMAT_R8G8_TYPELESS, 64u, 64u, 7u,
+                             baseVa + 655360ull, DXGI_FORMAT_R8G8_UNORM);
+        uint32_t realVals[7]{};
+        env.RunSample(realChromaSlot, realVals);
+        if (!(realVals[0] >= 190u && realVals[0] <= 194u && realVals[1] >= 62u && realVals[1] <= 66u)) {
+            std::fprintf(stderr, "NeutralGrayGpuParity[deferred_real_RG8_TYPELESS]: rg=(%u,%u)\n",
+                         realVals[0], realVals[1]);
+        }
+        CHECK(realVals[0] >= 190u && realVals[0] <= 194u && realVals[1] >= 62u && realVals[1] <= 66u);
+    }
+
+    env.Teardown();
+    std::puts("PASS: real-GPU sRGB neutral mid-gray & 1/2-channel typeless chroma/luma parity verified");
 }
 
 static void CheckPhase14DecodeAndResidencyHelpers() {
@@ -3918,6 +3614,89 @@ static void CheckPinnedPolicyAndContentStoreGpu(ID3D12Device* dev) {
         }
 }
 
+// D07 consolidation (moved from test_allocator_fences.cpp):
+// Exercise TextureContentStore with real native resources: live sharing keeps
+// resources resident while activeBindings > 0, kept LRU promotes unreferenced
+// resources on reload, and ownerB cap pressure never debits ownerA's kept cache.
+static void CheckTextureContentStoreOwnerIsolationGpu(ID3D12Device* dev) {
+    using Microsoft::WRL::ComPtr;
+    using pc_compat::srv_backing::TextureContentStore;
+    using pc_compat::srv_backing::TextureContentKey;
+    using pc_compat::srv_backing::HostedUmaTexture;
+    CHECK(dev != nullptr);
+
+    auto& contentStore = TextureContentStore::Instance();
+    int ownerA = 0;
+    int ownerB = 0;
+    const auto ownerCleanup = pc_compat::test_fixtures::MakeScopeExit([&]() noexcept {
+        contentStore.RemoveOwner(&ownerA);
+        contentStore.RemoveOwner(&ownerB);
+    });
+
+    const D3D12_HEAP_PROPERTIES textureHeap = pc_compat::test_fixtures::HeapProps(D3D12_HEAP_TYPE_DEFAULT);
+    const D3D12_RESOURCE_DESC textureDesc = pc_compat::test_fixtures::Texture2DDesc(
+        64ull, 64u, DXGI_FORMAT_R8G8B8A8_UNORM, 1u, 1u);
+    const UINT64 textureBytes = dev->GetResourceAllocationInfo(0u, 1u, &textureDesc).SizeInBytes;
+    CHECK(textureBytes > 0ull);
+
+    std::vector<ComPtr<ID3D12Resource>> dropped;
+    UINT64 droppedBytes = 0ull;
+    auto makeKey = [&](void* owner, uint64_t digestLo) noexcept {
+        TextureContentKey k{};
+        k.owner = owner;
+        k.dimension = static_cast<UINT>(textureDesc.Dimension);
+        k.width = static_cast<UINT>(textureDesc.Width);
+        k.height = textureDesc.Height;
+        k.depthOrArray = textureDesc.DepthOrArraySize;
+        k.fullMipLevels = textureDesc.MipLevels;
+        k.createFormat = static_cast<UINT>(textureDesc.Format);
+        k.scarlettFormat = static_cast<UINT>(textureDesc.Format);
+        k.digestLo = digestLo;
+        k.digestHi = digestLo ^ 0xA5A5A5A55A5A5A5Aull;
+        return k;
+    };
+    auto createAndPark = [&](void* owner, uint64_t digestLo, UINT64 keptCap, ComPtr<ID3D12Resource>& outRaw) {
+        ComPtr<ID3D12Resource> res;
+        if (FAILED(dev->CreateCommittedResource(&textureHeap, D3D12_HEAP_FLAG_NONE, &textureDesc,
+                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(res.GetAddressOf())))) {
+            return false;
+        }
+        outRaw = res;
+        const TextureContentKey ck = makeKey(owner, digestLo);
+        auto hosted = contentStore.RegisterNewHosted(
+            owner, dev, res, textureBytes, 0u, 1u, &ck, 10ull, dropped, droppedBytes);
+        if (!hosted) {
+            return false;
+        }
+        bool unref = false;
+        bool enteredKept = false;
+        contentStore.ReleaseBinding(hosted, 10ull, keptCap, true, dropped, droppedBytes, unref, enteredKept);
+        return unref && enteredKept;
+    };
+
+    ComPtr<ID3D12Resource> rawA;
+    ComPtr<ID3D12Resource> rawB;
+    ComPtr<ID3D12Resource> rawC;
+    CHECK(createAndPark(&ownerA, 0x1001ull, textureBytes, rawA));
+    CHECK(createAndPark(&ownerB, 0x2001ull, textureBytes, rawB));
+    CHECK(createAndPark(&ownerB, 0x2002ull, textureBytes, rawC));
+    // ownerB's second kept texture must evict ONLY ownerB's older kept texture (rawB), leaving ownerA intact.
+    CHECK(droppedBytes == textureBytes && dropped.size() == 1u && dropped[0].Get() == rawB.Get());
+
+    std::shared_ptr<HostedUmaTexture> promotedA;
+    std::shared_ptr<HostedUmaTexture> promotedC;
+    bool wasKeptA = false;
+    bool wasKeptC = false;
+    CHECK(contentStore.AcquireByContentKey(makeKey(&ownerA, 0x1001ull), 11ull, promotedA, wasKeptA) &&
+          wasKeptA && promotedA && promotedA->resource.Get() == rawA.Get());
+    CHECK(contentStore.AcquireByContentKey(makeKey(&ownerB, 0x2002ull), 11ull, promotedC, wasKeptC) &&
+          wasKeptC && promotedC && promotedC->resource.Get() == rawC.Get());
+    promotedA.reset();
+    promotedC.reset();
+    dropped.clear();
+    std::puts("PASS: TextureContentStore promotes kept textures and isolates owner pressure");
+}
+
 // Verify async pooled UploadBufferNow with non-zero staging sub-allocation offsets.
 static void CheckAsyncImmediateUploaderGpu(ID3D12Device* dev) {
     using namespace pc_compat;
@@ -4304,8 +4083,7 @@ static void CheckTiled1dParity() {
 int main(int argc, char** argv) {
     namespace tr = pc_compat::test_runner;
 
-    HMODULE d3d12Mod = nullptr;
-    Microsoft::WRL::ComPtr<ID3D12Device> dev;
+    pc_compat::test_fixtures::NativeDeviceFixture deviceFixture;
 
     auto wrapVoid = [](auto fn) {
         return [fn](const tr::CaseContext&) -> tr::CaseResult {
@@ -4348,27 +4126,48 @@ int main(int argc, char** argv) {
         {"texture_transfer_plan_gpu", "gpu", nullptr, tr::kDepGpu, true, true, false,
          "Unified texture transfer plan, staging digests, and B4G4R4A4 expansion",
          [&](const tr::CaseContext&) {
-             CheckTextureTransferPlanGpu(dev.Get());
+             CheckTextureTransferPlanGpu(deviceFixture.Device());
              return tr::CaseResult::Pass();
          }},
         {"pinned_policy_and_content_store_gpu", "gpu", nullptr, tr::kDepGpu, true, true, false,
          "Mip-on-demand overlap guard, content store lifecycle, and N06 1D/Cube/3D/HDR retirement",
          [&](const tr::CaseContext&) {
-             CheckPinnedPolicyAndContentStoreGpu(dev.Get());
+             CheckPinnedPolicyAndContentStoreGpu(deviceFixture.Device());
+             return tr::CaseResult::Pass();
+         }},
+        {"texture_content_store_owner_isolation_gpu", "gpu", nullptr, tr::kDepGpu, true, true, false,
+         "TextureContentStore kept-cache promotion and multi-owner eviction isolation (D07)",
+         [&](const tr::CaseContext&) {
+             CheckTextureContentStoreOwnerIsolationGpu(deviceFixture.Device());
              return tr::CaseResult::Pass();
          }},
         {"async_immediate_uploader_gpu", "gpu", nullptr, tr::kDepGpu, true, true, false,
          "Async pooled immediate uploader with non-zero staging offsets",
          [&](const tr::CaseContext&) {
-             CheckAsyncImmediateUploaderGpu(dev.Get());
+             CheckAsyncImmediateUploaderGpu(deviceFixture.Device());
              return tr::CaseResult::Pass();
          }},
-        {"unaligned_raw_shadow_gpu", "gpu", nullptr, tr::kDepGpu | tr::kDepDll, true, true, false,
-         "Real-GPU unaligned raw and 12-byte typed buffer SRV shadow parity",
-         wrapVoid(CheckUnalignedRawShadowGpuParity)},
-        {"neutral_gray_gpu", "gpu", nullptr, tr::kDepGpu | tr::kDepDll, true, true, false,
-         "Real-GPU neutral mid-gray placeholder and deferred texture sampling parity",
-         wrapVoid(CheckNeutralGrayGpuParity)},
+        {"unaligned_raw_and_typed_shadow_gpu", "gpu", "unaligned_raw_shadow_gpu", tr::kDepGpu | tr::kDepDll, true, true, false,
+         "Real-GPU unaligned raw and 12-byte typed buffer SRV shadow parity and live mutation refresh",
+         wrapVoid(CheckUnalignedRawAndTypedShadowGpu)},
+        {"overflow_ring_shadow_cache_and_purge_gpu", "gpu", "unaligned_raw_shadow_gpu", tr::kDepGpu | tr::kDepDll, true, true, false,
+         "Real-GPU 1M-slot overflow ring shadow cache reuse, 600-shadow stress, and O(1) selective purge",
+         wrapVoid(CheckOverflowRingShadowCacheAndPurgeGpu)},
+        {"lazy_uav_unaligned_shadow_and_slab_coalesce_gpu", "gpu", "unaligned_raw_shadow_gpu", tr::kDepGpu | tr::kDepDll, true, true, false,
+         "Real-GPU lazy UAV unaligned raw shadow and UmaBufferSlabPool 64K/128K coalescing",
+         wrapVoid(CheckLazyUavUnalignedShadowAndSlabCoalesceGpu)},
+        {"neutral_gray_placeholders_and_bindless_lazy_gpu", "gpu", "neutral_gray_gpu", tr::kDepGpu | tr::kDepDll, true, true, false,
+         "Real-GPU neutral mid-gray placeholders, bindless lazy placed RT, MEM_RESERVE, and exact committed pixels",
+         wrapVoid(CheckNeutralGrayPlaceholdersAndBindlessLazyGpu)},
+        {"neutral_gray_committed_zero_and_async_burst_gpu", "gpu", "neutral_gray_gpu", tr::kDepGpu | tr::kDepDll, true, true, false,
+         "Real-GPU committed all-zero BC/RG textures, partial-zero BC1 MinLOD, and 8-format async burst",
+         wrapVoid(CheckNeutralGrayCommittedZeroAndAsyncBurstGpu)},
+        {"neutral_gray_partial_mip_and_streaming_upgrade_gpu", "gpu", "neutral_gray_gpu", tr::kDepGpu | tr::kDepDll, true, true, false,
+         "Real-GPU non-pow2/small zero-head BC7, BC5 zero-tail, streaming upgrade, and per-mip XOR tail",
+         wrapVoid(CheckNeutralGrayPartialMipAndStreamingUpgradeGpu)},
+        {"neutral_gray_srgb_and_typeless_chroma_gpu", "gpu", "neutral_gray_gpu", tr::kDepGpu | tr::kDepDll, true, true, false,
+         "Real-GPU sRGB neutral mid-gray and 1/2-channel typeless chroma/luma sampling parity",
+         wrapVoid(CheckNeutralGraySrgbAndTypelessChromaGpu)},
         {"sdk_xor", "sdk", nullptr, tr::kDepSdk, false, false, false,
          "GDKX xg_xs.dll XOR swizzle layout address oracle",
          [](const tr::CaseContext&) { return CheckSdkLayouts(0u); }},
@@ -4406,6 +4205,7 @@ int main(int argc, char** argv) {
             const char* id = cases[idx].id;
             if (std::strcmp(id, "texture_transfer_plan_gpu") == 0 ||
                 std::strcmp(id, "pinned_policy_and_content_store_gpu") == 0 ||
+                std::strcmp(id, "texture_content_store_owner_isolation_gpu") == 0 ||
                 std::strcmp(id, "async_immediate_uploader_gpu") == 0) {
                 needsSharedDevice = true;
                 break;
@@ -4414,27 +4214,13 @@ int main(int argc, char** argv) {
         if (!needsSharedDevice) {
             return tr::CaseResult::Pass();
         }
-        d3d12Mod = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        const auto createDevice = d3d12Mod
-            ? std::bit_cast<PFN_D3D12_CREATE_DEVICE>(GetProcAddress(d3d12Mod, "D3D12CreateDevice"))
-            : nullptr;
-        if (!createDevice ||
-            FAILED(createDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(dev.GetAddressOf()))) ||
-            !dev) {
-            if (d3d12Mod) {
-                FreeLibrary(d3d12Mod);
-                d3d12Mod = nullptr;
-            }
+        if (FAILED(deviceFixture.Initialize())) {
             return tr::CaseResult::Blocked("D3D12CreateDevice failed for shared GPU fixture");
         }
         return tr::CaseResult::Pass();
     };
     cfg.afterRun = [&](const tr::RunOptions&) -> tr::CaseResult {
-        dev.Reset();
-        if (d3d12Mod) {
-            FreeLibrary(d3d12Mod);
-            d3d12Mod = nullptr;
-        }
+        deviceFixture.Reset();
         return tr::CaseResult::Pass();
     };
 

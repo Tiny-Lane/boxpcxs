@@ -8,6 +8,8 @@
 #include "core/gpu_pass_profiler.h"
 #include "core/queue_state/queue_value_index.h"
 #include "test_common_runner.h"
+#include "tests/fixtures/device_fixture.h"
+#include "tests/fixtures/guard_clock_fixture.h"
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -254,52 +256,55 @@ bool TestTimestampWriteFaultPropagation(ID3D12Device* dev, pc_compat::ScarlettCo
     return ok;
 }
 
-bool TestAllocatorFencesAndDescriptorsSuite(ID3D12Device* dev, ID3D12CommandQueue* sharedQueue,
-                                            pc_compat::ScarlettCommandSubmission& submission) {
+// Decomposed from TestAllocatorFencesAndDescriptorsSuite: shared IA upload slices,
+// quad-list index growth, and retained recording isolation across pool resets.
+bool TestIaVertexStagingPool(ID3D12Device* dev) {
+    if (!dev) return false;
+    using namespace pc_compat::scarlett_pipeline;
+    ComPtr<ID3D12CommandAllocator> iaAllocator;
+    ComPtr<ID3D12GraphicsCommandList> iaList;
+    if (FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+            IID_PPV_ARGS(iaAllocator.GetAddressOf()))) ||
+        FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+            iaAllocator.Get(), nullptr, IID_PPV_ARGS(iaList.GetAddressOf())))) return false;
+    VertexBufferStagingPool pool;
+    const uint32_t vertices[]{11u, 22u, 33u, 44u};
+    const D3D12_VERTEX_BUFFER_VIEW title{
+        reinterpret_cast<UINT64>(vertices), sizeof(vertices), sizeof(uint32_t)};
+    D3D12_VERTEX_BUFFER_VIEW nativeView{};
+    bool reused = false;
+    if (pool.StageSingleView(iaList.Get(), title, nativeView, reused) != S_OK ||
+        reused || pool.activeMappedChunks.size() != 1u) return false;
+    const auto* mapped = pool.activeMappedChunks.front().mapped;
+    if (std::memcmp(mapped, vertices, sizeof(vertices)) != 0) return false;
+    D3D12_INDEX_BUFFER_VIEW first{}, smallerView{}, grown{}, afterReset{};
+    if (FAILED(pool.StageQuadListIndices(iaList.Get(), 2u, first)) ||
+        FAILED(pool.StageQuadListIndices(iaList.Get(), 1u, smallerView)) ||
+        first.BufferLocation != smallerView.BufferLocation || smallerView.SizeInBytes != 24u ||
+        FAILED(pool.StageQuadListIndices(iaList.Get(), 300u, grown)) ||
+        grown.BufferLocation == first.BufferLocation ||
+        pool.activeMappedChunks.size() != 1u) return false;
+    const UINT64 base = pool.uploads.front()->GetGPUVirtualAddress();
+    const uint32_t expected[]{0u,1u,2u,0u,2u,3u,4u,5u,6u,4u,6u,7u};
+    if (std::memcmp(mapped + (first.BufferLocation - base), expected, sizeof(expected)) != 0 ||
+        std::memcmp(mapped + (grown.BufferLocation - base), expected, sizeof(expected)) != 0 ||
+        std::memcmp(mapped, vertices, sizeof(vertices)) != 0) return false;
+    ComPtr<ID3D12Resource> retained = pool.uploads.front();
+    pool.Reset();
+    if (pool.quadListIndexView.BufferLocation ||
+        FAILED(pool.StageQuadListIndices(iaList.Get(), 2u, afterReset)) ||
+        pool.uploads.front().Get() == retained.Get() ||
+        std::memcmp(mapped + (first.BufferLocation - base), expected, sizeof(expected)) != 0 ||
+        SUCCEEDED(pool.StageQuadListIndices(iaList.Get(), 0u, afterReset)) ||
+        FAILED(iaList->Close())) return false;
+    std::puts("PASS: shared IA upload slices, quad growth, and retained recording isolation");
+    return true;
+}
+
+// Decomposed from TestAllocatorFencesAndDescriptorsSuite: physical allocator multi-queue
+// fence waiting on Reset (including older queue) and 639 multi-queue reuse cycles.
+bool TestAllocatorMultiQueueFencesAndReuse(ID3D12Device* dev, ID3D12CommandQueue* sharedQueue) {
     if (!dev || !sharedQueue) return false;
-
-    // Use actual mapped upload resources, not a synthetic allocator.
-    {
-        using namespace pc_compat::scarlett_pipeline;
-        ComPtr<ID3D12CommandAllocator> iaAllocator;
-        ComPtr<ID3D12GraphicsCommandList> iaList;
-        if (FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
-                IID_PPV_ARGS(iaAllocator.GetAddressOf()))) ||
-            FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
-                iaAllocator.Get(), nullptr, IID_PPV_ARGS(iaList.GetAddressOf())))) return false;
-        VertexBufferStagingPool pool;
-        const uint32_t vertices[]{11u, 22u, 33u, 44u};
-        const D3D12_VERTEX_BUFFER_VIEW title{
-            reinterpret_cast<UINT64>(vertices), sizeof(vertices), sizeof(uint32_t)};
-        D3D12_VERTEX_BUFFER_VIEW nativeView{};
-        bool reused = false;
-        if (pool.StageSingleView(iaList.Get(), title, nativeView, reused) != S_OK ||
-            reused || pool.activeMappedChunks.size() != 1u) return false;
-        const auto* mapped = pool.activeMappedChunks.front().mapped;
-        if (std::memcmp(mapped, vertices, sizeof(vertices)) != 0) return false;
-        D3D12_INDEX_BUFFER_VIEW first{}, smallerView{}, grown{}, afterReset{};
-        if (FAILED(pool.StageQuadListIndices(iaList.Get(), 2u, first)) ||
-            FAILED(pool.StageQuadListIndices(iaList.Get(), 1u, smallerView)) ||
-            first.BufferLocation != smallerView.BufferLocation || smallerView.SizeInBytes != 24u ||
-            FAILED(pool.StageQuadListIndices(iaList.Get(), 300u, grown)) ||
-            grown.BufferLocation == first.BufferLocation ||
-            pool.activeMappedChunks.size() != 1u) return false;
-        const UINT64 base = pool.uploads.front()->GetGPUVirtualAddress();
-        const uint32_t expected[]{0u,1u,2u,0u,2u,3u,4u,5u,6u,4u,6u,7u};
-        if (std::memcmp(mapped + (first.BufferLocation - base), expected, sizeof(expected)) != 0 ||
-            std::memcmp(mapped + (grown.BufferLocation - base), expected, sizeof(expected)) != 0 ||
-            std::memcmp(mapped, vertices, sizeof(vertices)) != 0) return false;
-        ComPtr<ID3D12Resource> retained = pool.uploads.front();
-        pool.Reset();
-        if (pool.quadListIndexView.BufferLocation ||
-            FAILED(pool.StageQuadListIndices(iaList.Get(), 2u, afterReset)) ||
-            pool.uploads.front().Get() == retained.Get() ||
-            std::memcmp(mapped + (first.BufferLocation - base), expected, sizeof(expected)) != 0 ||
-            SUCCEEDED(pool.StageQuadListIndices(iaList.Get(), 0u, afterReset)) ||
-            FAILED(iaList->Close())) return false;
-        std::puts("PASS: shared IA upload slices, quad growth, and retained recording isolation");
-    }
-
     ComPtr<ID3D12CommandAllocator> native, wrapper;
     if (FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(native.GetAddressOf()))) ||
         FAILED(pc_compat::ScarlettCommandAllocator::Wrap(native.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -356,9 +361,8 @@ bool TestAllocatorFencesAndDescriptorsSuite(ID3D12Device* dev, ID3D12CommandQueu
           done[1]->GetCompletedValue() == 1 && SUCCEEDED(wrapper->Reset());
     std::puts(ok ? "PASS: allocator Reset waits for both real queue fences, including older queue"
                  : "FAIL: allocator reset or multi-queue retirement");
-    // Reuse two native recordings over many frames, crossing the default
-    // allocator rebuild threshold. A newer queue finishing cannot retire the
-    // other queue's memory; each iteration checks both actual GPU markers.
+
+    // Reuse two native recordings over many frames, crossing the default allocator rebuild threshold.
     bool multiFrameOk = ok;
     for (UINT64 frame = 2; multiFrameOk && frame <= 640; ++frame) {
         auto* activeAllocator = pc_compat::ScarlettCommandAllocator::Unwrap(wrapper.Get());
@@ -386,8 +390,12 @@ bool TestAllocatorFencesAndDescriptorsSuite(ID3D12Device* dev, ID3D12CommandQueu
     }
     std::puts(multiFrameOk ? "PASS: 639 multi-queue allocator reuse cycles"
                            : "FAIL: multi-frame allocator reuse");
-    // Use the production slot allocator, including non-FIFO retirement,
-    // exact release validation and coalescing of neighboring free runs.
+    return ok && multiFrameOk;
+}
+
+// Decomposed from TestAllocatorFencesAndDescriptorsSuite (D01): descriptor slot allocator
+// exhaustion diagnostics, exact release validation, coalescing, pressure retry, and 1024 reuse cycles.
+bool TestDescriptorPoolExhaustionCoalescingAndPressure() {
     using DescriptorPool = pc_compat::ScarlettDescriptorBridge::DynamicTablePool;
     DescriptorPool slots;
     slots.Init(500, 130);
@@ -412,6 +420,10 @@ bool TestAllocatorFencesAndDescriptorsSuite(ID3D12Device* dev, ID3D12CommandQueu
     slotsOk &= !slots.AllocateDynamicSlice(1, a);
     struct PressureContext { DescriptorPool* pool; UINT base; bool unlocked; };
     PressureContext pressure{&slots, d, false};
+    auto clearPressureHook = pc_compat::test_fixtures::MakeScopeExit([]() noexcept {
+        DescriptorPool::s_pressureDrainFn.store(nullptr);
+        DescriptorPool::s_pressureDrainCtx.store(nullptr);
+    });
     DescriptorPool::s_pressureDrainCtx.store(&pressure);
     DescriptorPool::s_pressureDrainFn.store(+[](void* ctx, UINT, DescriptorPool::CanSatisfyFn, void*) noexcept {
         auto& p = *static_cast<PressureContext*>(ctx);
@@ -424,6 +436,7 @@ bool TestAllocatorFencesAndDescriptorsSuite(ID3D12Device* dev, ID3D12CommandQueu
     slotsOk &= slots.AllocateDynamicSlice(64, a) && a == 500 && pressure.unlocked;
     DescriptorPool::s_pressureDrainFn.store(nullptr);
     DescriptorPool::s_pressureDrainCtx.store(nullptr);
+    clearPressureHook.Dismiss();
     slots.ReleaseDynamicSlice(a, 64);
     slots.ReleaseDynamicSlice(e, 30);
     slotsOk &= slots.freeCount.load() == 130;
@@ -437,51 +450,131 @@ bool TestAllocatorFencesAndDescriptorsSuite(ID3D12Device* dev, ID3D12CommandQueu
     }
     std::puts(slotsOk ? "PASS: descriptor exhaustion, coalescing, pressure retry and 1024 reuse cycles"
                       : "FAIL: descriptor pool reuse or accounting");
-    // Reproduce an uneven, nearly-full descriptor pool. Best fit must keep
-    // the large contiguous interval intact while smaller holes are available.
-    DescriptorPool fragmented;
-    fragmented.Init(0, 262144);
-    std::vector<std::pair<UINT, UINT>> held;
-    for (UINT i = 0; i < 1024u && slotsOk; ++i) {
-        UINT offset = 0;
-        const UINT count = (i % 2u == 0) ? 179u : 65u;
-        slotsOk &= fragmented.AllocateDynamicSlice(count, offset);
-        held.emplace_back(offset, count);
-    }
-    UINT filler = 0;
-    const UINT fillerCount = fragmented.freeCount.load() - 512u;
-    slotsOk &= fragmented.AllocateDynamicSlice(fillerCount, filler);
-    // Keep the filler live so the last freed short table does not merge
-    // with the remaining wide run.
-    for (size_t i = 1; i < held.size(); i += 2)
-        fragmented.ReleaseDynamicSlice(held[i].first, held[i].second);
-    const UINT beforeLarge = fragmented.LargestFreeRunLocked();
-    slotsOk &= beforeLarge == 512u;
-    // Capture a real fragmented allocation under the allocator lock. Later retirement
-    // must not rewrite the evidence or classify this as capacity exhaustion.
-    DescriptorPool::AllocationFailure fragmentFailure{};
-    UINT failedBase = 0u;
-    slotsOk &= !fragmented.AllocateDynamicSlice(513u, failedBase, false, false, &fragmentFailure) &&
-        fragmentFailure.requested == 513u && fragmentFailure.capacity == 262144u &&
-        fragmentFailure.freeSlots >= 513u && fragmentFailure.largestFreeRun == 512u &&
-        fragmentFailure.liveLeases > 0u && fragmentFailure.freeRuns > 1u;
-    for (UINT i = 0; i < 512u && slotsOk; ++i) {
-        UINT offset = 0;
-        slotsOk &= fragmented.AllocateDynamicSlice(64u, offset);
-        held[i * 2 + 1] = {offset, 64u};
-    }
-    slotsOk &= fragmented.LargestFreeRunLocked() == beforeLarge;
-    UINT wide = 0;
-    slotsOk &= fragmented.AllocateDynamicSlice(258u, wide);
-    fragmented.ReleaseDynamicSlice(wide, 258u);
-    // Non-FIFO releases must coalesce to the original single range.
-    for (const auto& [offset, count] : held) fragmented.ReleaseDynamicSlice(offset, count);
-    fragmented.ReleaseDynamicSlice(filler, fillerCount);
-    slotsOk &= fragmented.freeCount.load() == fragmented.capacity &&
-        fragmented.LargestFreeRunLocked() == fragmented.capacity;
+    return slotsOk;
+}
 
-    // High-end isolation for permanent tail runs and 1-slot raw views must keep
-    // low-end wide tables coalescing into one contiguous range with zero nails.
+// Decomposed from TestAllocatorFencesAndDescriptorsSuite (D01): fragmented 262k best-fit preservation
+// and parameterized wide-run remainder preference cases.
+bool TestDescriptorPoolFragmentationAndBestFit() {
+    using DescriptorPool = pc_compat::ScarlettDescriptorBridge::DynamicTablePool;
+    bool slotsOk = true;
+
+    // 1. Reproduce an uneven, nearly-full 262,144-slot descriptor pool: best fit preserves
+    //    the large contiguous interval while smaller holes satisfy 64-slot requests.
+    {
+        DescriptorPool fragmented;
+        fragmented.Init(0u, 262144u);
+        std::vector<std::pair<UINT, UINT>> held;
+        for (UINT i = 0u; i < 1024u && slotsOk; ++i) {
+            UINT offset = 0u;
+            const UINT count = (i % 2u == 0u) ? 179u : 65u;
+            slotsOk &= fragmented.AllocateDynamicSlice(count, offset);
+            held.emplace_back(offset, count);
+        }
+        UINT filler = 0u;
+        const UINT fillerCount = fragmented.freeCount.load() - 512u;
+        slotsOk &= fragmented.AllocateDynamicSlice(fillerCount, filler);
+        for (size_t i = 1u; i < held.size(); i += 2u) {
+            fragmented.ReleaseDynamicSlice(held[i].first, held[i].second);
+        }
+        const UINT beforeLarge = fragmented.LargestFreeRunLocked();
+        slotsOk &= beforeLarge == 512u;
+        DescriptorPool::AllocationFailure fragmentFailure{};
+        UINT failedBase = 0u;
+        slotsOk &= !fragmented.AllocateDynamicSlice(513u, failedBase, false, false, &fragmentFailure) &&
+            fragmentFailure.requested == 513u && fragmentFailure.capacity == 262144u &&
+            fragmentFailure.freeSlots >= 513u && fragmentFailure.largestFreeRun == 512u &&
+            fragmentFailure.liveLeases > 0u && fragmentFailure.freeRuns > 1u;
+        for (UINT i = 0u; i < 512u && slotsOk; ++i) {
+            UINT offset = 0u;
+            slotsOk &= fragmented.AllocateDynamicSlice(64u, offset);
+            held[i * 2u + 1u] = {offset, 64u};
+        }
+        slotsOk &= fragmented.LargestFreeRunLocked() == beforeLarge;
+        UINT wide = 0u;
+        slotsOk &= fragmented.AllocateDynamicSlice(258u, wide);
+        fragmented.ReleaseDynamicSlice(wide, 258u);
+        for (const auto& [offset, count] : held) fragmented.ReleaseDynamicSlice(offset, count);
+        fragmented.ReleaseDynamicSlice(filler, fillerCount);
+        slotsOk &= fragmented.freeCount.load() == fragmented.capacity &&
+            fragmented.LargestFreeRunLocked() == fragmented.capacity;
+    }
+
+    // 2. Small high-end lease chooses exact-fitting short hole over larger low-end wide hole.
+    {
+        DescriptorPool pressured;
+        pressured.Init(2000u, 512u);
+        UINT largeA = 0u, dividerA = 0u, shortRun = 0u, dividerB = 0u, largeB = 0u, tail = 0u;
+        slotsOk &= pressured.AllocateDynamicSlice(181u, largeA, false, false) &&
+            pressured.AllocateDynamicSlice(1u, dividerA, false, false) &&
+            pressured.AllocateDynamicSlice(4u, shortRun, false, false) &&
+            pressured.AllocateDynamicSlice(1u, dividerB, false, false) &&
+            pressured.AllocateDynamicSlice(181u, largeB, false, false) &&
+            pressured.AllocateDynamicSlice(144u, tail, false, false);
+        pressured.ReleaseDynamicSlice(largeA, 181u);
+        pressured.ReleaseDynamicSlice(shortRun, 4u);
+        UINT smallLease = 0u, restoredLarge = 0u;
+        slotsOk &= pressured.AllocateDynamicSlice(4u, smallLease, false, true) &&
+            smallLease == shortRun &&
+            pressured.AllocateDynamicSlice(181u, restoredLarge, false, false) &&
+            restoredLarge == largeA;
+        pressured.ReleaseDynamicSlice(smallLease, 4u);
+        pressured.ReleaseDynamicSlice(restoredLarge, 181u);
+        pressured.ReleaseDynamicSlice(dividerA, 1u);
+        pressured.ReleaseDynamicSlice(dividerB, 1u);
+        pressured.ReleaseDynamicSlice(largeB, 181u);
+        pressured.ReleaseDynamicSlice(tail, 144u);
+        slotsOk &= pressured.freeCount.load() == pressured.capacity &&
+            pressured.LargestFreeRunLocked() == pressured.capacity;
+    }
+
+    // 3. Parameterized low-end wide allocation (>128) remainder preference:
+    //    (a) prefer exact fit (rem == 0) over carving 256 into a 71-slot orphan hole;
+    //    (b) prefer rem >= count (400 -> 219) over leaving a 169-slot hole (350 -> 169).
+    struct WidePrefSpec {
+        UINT baseOffset;
+        UINT capacity;
+        UINT holeASize;
+        UINT holeBSize;
+        UINT requestSize;
+        bool expectHoleB;
+    };
+    static constexpr WidePrefSpec kWidePrefSpecs[] = {
+        {3000u, 1024u, 256u, 185u, 185u, true},
+        {3000u, 2048u, 350u, 400u, 181u, true},
+    };
+    for (const auto& spec : kWidePrefSpecs) {
+        DescriptorPool pool;
+        pool.Init(spec.baseOffset, spec.capacity);
+        UINT holeA = 0u, guardA = 0u, holeB = 0u, guardB = 0u;
+        slotsOk &= pool.AllocateDynamicSlice(spec.holeASize, holeA, false, false) &&
+            pool.AllocateDynamicSlice(16u, guardA, false, false) &&
+            pool.AllocateDynamicSlice(spec.holeBSize, holeB, false, false) &&
+            pool.AllocateDynamicSlice(16u, guardB, false, false);
+        pool.ReleaseDynamicSlice(holeA, spec.holeASize);
+        pool.ReleaseDynamicSlice(holeB, spec.holeBSize);
+        UINT picked = 0u;
+        slotsOk &= pool.AllocateDynamicSlice(spec.requestSize, picked, false, false) &&
+            picked == (spec.expectHoleB ? holeB : holeA);
+        pool.ReleaseDynamicSlice(picked, spec.requestSize);
+        pool.ReleaseDynamicSlice(guardA, 16u);
+        pool.ReleaseDynamicSlice(guardB, 16u);
+        slotsOk &= pool.freeCount.load() == pool.capacity &&
+            pool.LargestFreeRunLocked() == pool.capacity;
+    }
+    std::puts(slotsOk ? "PASS: descriptor pool fragmentation and parameterized best-fit remainder preference"
+                      : "FAIL: descriptor pool fragmentation or best-fit allocator");
+    return slotsOk;
+}
+
+// Decomposed from TestAllocatorFencesAndDescriptorsSuite (D01): high-end spatial isolation,
+// telemetry snapshots, pinned-tail 181-slot hole preservation, and 65,536-slot 85% utilization stress.
+bool TestDescriptorPoolHighEndIsolationAnd65kStress() {
+    using DescriptorPool = pc_compat::ScarlettDescriptorBridge::DynamicTablePool;
+    bool slotsOk = true;
+
+    // 1. High-end isolation for permanent tail runs and 1-slot raw views in 262k pool,
+    //    plus allowPressureDrain=false/true callback & telemetry accounting.
     {
         DescriptorPool isolated;
         isolated.Init(1000u, 262144u);
@@ -498,14 +591,17 @@ bool TestAllocatorFencesAndDescriptorsSuite(ID3D12Device* dev, ID3D12CommandQueu
             wideLeases.emplace_back(wBase, 185u);
             singleLeases.push_back(sBase);
         }
-        // Release all wide tables while 1-slot raw views and permanent tail stay live.
         for (const auto& [wBase, wCount] : wideLeases) {
             isolated.ReleaseDynamicSlice(wBase, wCount);
         }
         const UINT expectedContig = 262144u - 32u - 512u;
         slotsOk &= isolated.LargestFreeRunLocked() == expectedContig;
-        // allowPressureDrain=false must never invoke the pressure drain callback.
+
         std::atomic<UINT> drainCalls{0u};
+        auto clearDrainHook = pc_compat::test_fixtures::MakeScopeExit([]() noexcept {
+            DescriptorPool::s_pressureDrainFn.store(nullptr);
+            DescriptorPool::s_pressureDrainCtx.store(nullptr);
+        });
         DescriptorPool::s_pressureDrainCtx.store(&drainCalls);
         DescriptorPool::s_pressureDrainFn.store(+[](void* ctx, UINT, DescriptorPool::CanSatisfyFn, void*) noexcept {
             static_cast<std::atomic<UINT>*>(ctx)->fetch_add(1u, std::memory_order_relaxed);
@@ -520,6 +616,7 @@ bool TestAllocatorFencesAndDescriptorsSuite(ID3D12Device* dev, ID3D12CommandQueu
             drainStats.pressureDrainFailed == 1ull && drainStats.pressureDrainSucceeded == 0ull;
         DescriptorPool::s_pressureDrainFn.store(nullptr);
         DescriptorPool::s_pressureDrainCtx.store(nullptr);
+        clearDrainHook.Dismiss();
         for (UINT sBase : singleLeases) {
             isolated.ReleaseDynamicSlice(sBase, 1u);
         }
@@ -527,6 +624,8 @@ bool TestAllocatorFencesAndDescriptorsSuite(ID3D12Device* dev, ID3D12CommandQueu
         slotsOk &= isolated.freeCount.load() == isolated.capacity &&
             isolated.LargestFreeRunLocked() == isolated.capacity;
     }
+
+    // 2. High-end address ordering & telemetry counters in a 32-slot pool.
     {
         DescriptorPool isolated;
         isolated.Init(1000u, 32u);
@@ -535,8 +634,6 @@ bool TestAllocatorFencesAndDescriptorsSuite(ID3D12Device* dev, ID3D12CommandQueu
         slotsOk &= isolated.AllocateDynamicSlice(7u, divider);
         slotsOk &= isolated.AllocateDynamicSlice(4u, tail, false, true) && tail == 1028u;
         isolated.ReleaseDynamicSlice(gap, 1u);
-        // High-end address ordering keeps small leases packed against the top
-        // of the pool rather than invading low-end gaps.
         slotsOk &= isolated.AllocateDynamicSlice(1u, view, false, true) && view == 1027u;
         slotsOk &= isolated.AllocateDynamicSlice(5u, reusedSrv, false, true) && reusedSrv == 1022u;
         const auto fragmentedStats = isolated.SnapshotTelemetry();
@@ -554,91 +651,16 @@ bool TestAllocatorFencesAndDescriptorsSuite(ID3D12Device* dev, ID3D12CommandQueu
             coalescedStats.liveLeaseCount == 3u && coalescedStats.peakLiveLeaseCount == 4u &&
             coalescedStats.peakUsedSlots == 17u;
         isolated.ReleaseDynamicSlice(tail, 4u);
-        // A fitting tail wins even when there is a larger free run below it.
         UINT tailView = 0u;
         slotsOk &= isolated.AllocateDynamicSlice(1u, tailView, false, true) && tailView == 1031u;
         isolated.ReleaseDynamicSlice(tailView, 1u);
         isolated.ReleaseDynamicSlice(view, 1u);
         isolated.ReleaseDynamicSlice(reusedSrv, 5u);
     }
+
+    // 3. Pinned permanent tail with alternating freed 181-slot low-end holes: small high-end leases
+    //    must carve from the right edge of the bulk run rather than shrinking 181-slot holes.
     {
-        DescriptorPool pressured;
-        pressured.Init(2000u, 512u);
-        UINT largeA = 0u;
-        UINT dividerA = 0u;
-        UINT shortRun = 0u;
-        UINT dividerB = 0u;
-        UINT largeB = 0u;
-        UINT tail = 0u;
-        slotsOk &= pressured.AllocateDynamicSlice(181u, largeA, false, false) &&
-            pressured.AllocateDynamicSlice(1u, dividerA, false, false) &&
-            pressured.AllocateDynamicSlice(4u, shortRun, false, false) &&
-            pressured.AllocateDynamicSlice(1u, dividerB, false, false) &&
-            pressured.AllocateDynamicSlice(181u, largeB, false, false) &&
-            pressured.AllocateDynamicSlice(144u, tail, false, false);
-        pressured.ReleaseDynamicSlice(largeA, 181u);
-        pressured.ReleaseDynamicSlice(shortRun, 4u);
-        UINT smallLease = 0u;
-        UINT restoredLarge = 0u;
-        slotsOk &= pressured.AllocateDynamicSlice(4u, smallLease, false, true) &&
-            smallLease == shortRun &&
-            pressured.AllocateDynamicSlice(181u, restoredLarge, false, false) &&
-            restoredLarge == largeA;
-        pressured.ReleaseDynamicSlice(smallLease, 4u);
-        pressured.ReleaseDynamicSlice(restoredLarge, 181u);
-        pressured.ReleaseDynamicSlice(dividerA, 1u);
-        pressured.ReleaseDynamicSlice(dividerB, 1u);
-        pressured.ReleaseDynamicSlice(largeB, 181u);
-        pressured.ReleaseDynamicSlice(tail, 144u);
-        slotsOk &= pressured.freeCount.load() == pressured.capacity &&
-            pressured.LargestFreeRunLocked() == pressured.capacity;
-    }
-    {
-        // Low-end wide allocations (>128) prefer a run leaving 0 or >=129 remainder
-        // inside the same bucket rather than carving a 256-slot run into a 71-slot hole.
-        DescriptorPool noOrphan;
-        noOrphan.Init(3000u, 1024u);
-        UINT run256 = 0u, guardA = 0u, run185 = 0u, guardB = 0u;
-        slotsOk &= noOrphan.AllocateDynamicSlice(256u, run256, false, false) &&
-            noOrphan.AllocateDynamicSlice(16u, guardA, false, false) &&
-            noOrphan.AllocateDynamicSlice(185u, run185, false, false) &&
-            noOrphan.AllocateDynamicSlice(16u, guardB, false, false);
-        noOrphan.ReleaseDynamicSlice(run256, 256u);
-        noOrphan.ReleaseDynamicSlice(run185, 185u);
-        UINT picked = 0u;
-        slotsOk &= noOrphan.AllocateDynamicSlice(185u, picked, false, false) &&
-            picked == run185;
-        noOrphan.ReleaseDynamicSlice(picked, 185u);
-        noOrphan.ReleaseDynamicSlice(guardA, 16u);
-        noOrphan.ReleaseDynamicSlice(guardB, 16u);
-        slotsOk &= noOrphan.freeCount.load() == noOrphan.capacity &&
-            noOrphan.LargestFreeRunLocked() == noOrphan.capacity;
-    }
-    {
-        // Low-end wide allocations (>128) must prefer a run leaving rem >= count
-        // (can still hold another same-width table) over leaving a 169-slot hole.
-        DescriptorPool sameWidthPref;
-        sameWidthPref.Init(3000u, 2048u);
-        UINT run350 = 0u, guardA = 0u, run400 = 0u, guardB = 0u;
-        slotsOk &= sameWidthPref.AllocateDynamicSlice(350u, run350, false, false) &&
-            sameWidthPref.AllocateDynamicSlice(16u, guardA, false, false) &&
-            sameWidthPref.AllocateDynamicSlice(400u, run400, false, false) &&
-            sameWidthPref.AllocateDynamicSlice(16u, guardB, false, false);
-        sameWidthPref.ReleaseDynamicSlice(run350, 350u);
-        sameWidthPref.ReleaseDynamicSlice(run400, 400u);
-        UINT picked = 0u;
-        slotsOk &= sameWidthPref.AllocateDynamicSlice(181u, picked, false, false) &&
-            picked == run400;
-        sameWidthPref.ReleaseDynamicSlice(picked, 181u);
-        sameWidthPref.ReleaseDynamicSlice(guardA, 16u);
-        sameWidthPref.ReleaseDynamicSlice(guardB, 16u);
-        slotsOk &= sameWidthPref.freeCount.load() == sameWidthPref.capacity &&
-            sameWidthPref.LargestFreeRunLocked() == sameWidthPref.capacity;
-    }
-    {
-        // Regression: once a permanent reservation pins capacity-1, high-end
-        // small leases (1..16 slots) must NOT chew into freed 181-slot low-end
-        // wide-table holes when a larger bulk free run is available.
         DescriptorPool pinnedTail;
         pinnedTail.Init(3000u, 2048u);
         UINT permanentTail = 0u;
@@ -650,20 +672,16 @@ bool TestAllocatorFencesAndDescriptorsSuite(ID3D12Device* dev, ID3D12CommandQueu
             slotsOk &= pinnedTail.AllocateDynamicSlice(181u, wb, false, false);
             wideBases.push_back(wb);
         }
-        // Release alternating 181-slot tables to create isolated 181-slot holes.
         pinnedTail.ReleaseDynamicSlice(wideBases[0], 181u);
         pinnedTail.ReleaseDynamicSlice(wideBases[2], 181u);
         pinnedTail.ReleaseDynamicSlice(wideBases[4], 181u);
-        // Allocate 64 small high-end leases (1..8 slots); they must carve from
-        // the right edge of the bulk run rather than shrinking any 181-slot hole.
         std::vector<std::pair<UINT, UINT>> smallLeases;
-        for (UINT i = 0; i < 64u; ++i) {
+        for (UINT i = 0u; i < 64u; ++i) {
             const UINT sz = (i & 3u) == 0u ? 1u : ((i & 3u) == 1u ? 4u : 8u);
             UINT sb = 0u;
             slotsOk &= pinnedTail.AllocateDynamicSlice(sz, sb, false, true);
             smallLeases.emplace_back(sb, sz);
         }
-        // All 3 freed 181-slot holes must still accept 181-slot allocations!
         UINT reA = 0u, reB = 0u, reC = 0u;
         slotsOk &= pinnedTail.AllocateDynamicSlice(181u, reA, false, false) &&
             pinnedTail.AllocateDynamicSlice(181u, reB, false, false) &&
@@ -685,10 +703,8 @@ bool TestAllocatorFencesAndDescriptorsSuite(ID3D12Device* dev, ID3D12CommandQueu
         slotsOk &= pinnedTail.freeCount.load() == pinnedTail.capacity &&
             pinnedTail.LargestFreeRunLocked() == pinnedTail.capacity;
     }
-    // Stress spatial segregation at high utilization (~85% full) with a pinned
-    // permanent tail, thousands of churned small high-end leases (1..16), and
-    // wide low-end tables (130..185): high-end leases must stay glued near the
-    // top of the pool so wide low-end allocations never OOM on fragmentation.
+
+    // 4. Spatial segregation stress at ~85% utilization in a 65,536-slot pool (24 churn waves).
     {
         DescriptorPool stress;
         stress.Init(10000u, 65536u);
@@ -717,7 +733,6 @@ bool TestAllocatorFencesAndDescriptorsSuite(ID3D12Device* dev, ID3D12CommandQueu
                 const UINT newSz = 1u + ((wave * 7u + static_cast<UINT>(i)) % 16u);
                 UINT slotBase = 0u;
                 slotsOk &= stress.AllocateDynamicSlice(newSz, slotBase, false, true);
-                // High-end small leases must remain strictly above low-end wide tables.
                 slotsOk &= (slotBase >= 10000u + 32000u);
                 smallRing[i] = {slotBase, newSz};
             }
@@ -737,79 +752,22 @@ bool TestAllocatorFencesAndDescriptorsSuite(ID3D12Device* dev, ID3D12CommandQueu
     }
     std::puts(slotsOk ? "PASS: mixed-width descriptor leases preserve wide ranges and coalesce"
                       : "FAIL: mixed-width descriptor best-fit allocator");
-    // Exercise TextureContentStore with real native resources:
-    // live sharing keeps resources resident while activeBindings > 0, kept LRU
-    // promotes unreferenced resources on reload, and ownerB cap pressure never
-    // debits ownerA's kept cache.
-    using pc_compat::srv_backing::TextureContentStore;
-    using pc_compat::srv_backing::TextureContentKey;
-    using pc_compat::srv_backing::HostedUmaTexture;
-    auto& contentStore = TextureContentStore::Instance();
-    int ownerA = 0, ownerB = 0;
-    D3D12_HEAP_PROPERTIES textureHeap{};
-    textureHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
-    textureHeap.CreationNodeMask = textureHeap.VisibleNodeMask = 1;
-    D3D12_RESOURCE_DESC textureDesc{};
-    textureDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    textureDesc.Width = textureDesc.Height = 64;
-    textureDesc.DepthOrArraySize = textureDesc.MipLevels = 1;
-    textureDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    textureDesc.SampleDesc.Count = 1;
-    const UINT64 textureBytes = dev->GetResourceAllocationInfo(0, 1, &textureDesc).SizeInBytes;
-    std::vector<ComPtr<ID3D12Resource>> dropped;
-    UINT64 droppedBytes = 0;
-    auto makeKey = [&](void* owner, uint64_t digestLo) noexcept {
-        TextureContentKey k{};
-        k.owner = owner;
-        k.dimension = static_cast<UINT>(textureDesc.Dimension);
-        k.width = static_cast<UINT>(textureDesc.Width);
-        k.height = textureDesc.Height;
-        k.depthOrArray = textureDesc.DepthOrArraySize;
-        k.fullMipLevels = textureDesc.MipLevels;
-        k.createFormat = static_cast<UINT>(textureDesc.Format);
-        k.scarlettFormat = static_cast<UINT>(textureDesc.Format);
-        k.digestLo = digestLo;
-        k.digestHi = digestLo ^ 0xA5A5A5A55A5A5A5Aull;
-        return k;
-    };
-    auto createAndPark = [&](void* owner, uint64_t digestLo, UINT64 keptCap, ComPtr<ID3D12Resource>& outRaw) {
-        ComPtr<ID3D12Resource> res;
-        if (FAILED(dev->CreateCommittedResource(&textureHeap, D3D12_HEAP_FLAG_NONE, &textureDesc,
-                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(res.GetAddressOf())))) return false;
-        outRaw = res;
-        const TextureContentKey ck = makeKey(owner, digestLo);
-        auto hosted = contentStore.RegisterNewHosted(
-            owner, dev, res, textureBytes, 0u, 1u, &ck, 10ull, dropped, droppedBytes);
-        if (!hosted) return false;
-        bool unref = false, enteredKept = false;
-        contentStore.ReleaseBinding(hosted, 10ull, keptCap, true, dropped, droppedBytes, unref, enteredKept);
-        return unref && enteredKept;
-    };
-    ComPtr<ID3D12Resource> rawA, rawB, rawC;
-    bool texturePoolOk = createAndPark(&ownerA, 0x1001ull, textureBytes, rawA);
-    texturePoolOk &= createAndPark(&ownerB, 0x2001ull, textureBytes, rawB);
-    texturePoolOk &= createAndPark(&ownerB, 0x2002ull, textureBytes, rawC);
-    // ownerB's second kept texture must evict ONLY ownerB's older kept texture (rawB), leaving ownerA intact.
-    texturePoolOk &= droppedBytes == textureBytes && dropped.size() == 1u && dropped[0].Get() == rawB.Get();
-    std::shared_ptr<HostedUmaTexture> promotedA, promotedC;
-    bool wasKeptA = false, wasKeptC = false;
-    texturePoolOk &= contentStore.AcquireByContentKey(makeKey(&ownerA, 0x1001ull), 11ull, promotedA, wasKeptA) &&
-        wasKeptA && promotedA && promotedA->resource.Get() == rawA.Get();
-    texturePoolOk &= contentStore.AcquireByContentKey(makeKey(&ownerB, 0x2002ull), 11ull, promotedC, wasKeptC) &&
-        wasKeptC && promotedC && promotedC->resource.Get() == rawC.Get();
-    promotedA.reset();
-    promotedC.reset();
-    contentStore.RemoveOwner(&ownerA);
-    contentStore.RemoveOwner(&ownerB);
-    dropped.clear();
-    std::puts(texturePoolOk ? "PASS: TextureContentStore promotes kept textures and isolates owner pressure"
-                            : "FAIL: TextureContentStore kept cache ownership or budget");
-    // Real GPU retirement: a callback failure must not publish its fence.
+    return slotsOk;
+}
+
+// Note (D07): TextureContentStore owner isolation and kept-cache promotion assertions moved to
+// test_texture_layout.cpp (texture_content_store_owner_isolation_gpu).
+
+// Decomposed from TestAllocatorFencesAndDescriptorsSuite: deferred GPU publication fence/status
+// error propagation and native pending retirement point tracking.
+bool TestDeferredPublicationAndPendingRetirement(
+    ID3D12Device* dev, ID3D12CommandQueue* sharedQueue, pc_compat::ScarlettCommandSubmission& submission) {
+    if (!dev || !sharedQueue) return false;
     ComPtr<ID3D12CommandAllocator> publicationAllocator;
     ComPtr<ID3D12GraphicsCommandList> publicationList;
     ComPtr<ID3D12Fence> publicationFence;
-    if (FAILED(dev->CreateCommandAllocator(desc.Type, IID_PPV_ARGS(publicationAllocator.GetAddressOf()))) ||
-        FAILED(dev->CreateCommandList(0, desc.Type, publicationAllocator.Get(), nullptr,
+    if (FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(publicationAllocator.GetAddressOf()))) ||
+        FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, publicationAllocator.Get(), nullptr,
             IID_PPV_ARGS(publicationList.GetAddressOf()))) ||
         FAILED(publicationList->Close()) ||
         FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(publicationFence.GetAddressOf()))))
@@ -840,11 +798,11 @@ bool TestAllocatorFencesAndDescriptorsSuite(ID3D12Device* dev, ID3D12CommandQueu
         publicationFence->GetCompletedValue() == 1;
     std::puts(publicationOk ? "PASS: GPU retirement publishes success and preserves failed publication"
                             : "FAIL: deferred publication fence/status");
-    // A pending retirement point remains available independently of CPU
-    // publication. Exercise it with real blocked native GPU work.
+
+    // A pending retirement point remains available independently of CPU publication.
     ComPtr<ID3D12Fence> retirementGate;
     if (FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(retirementGate.GetAddressOf()))) ||
-        FAILED(queues[0]->Wait(retirementGate.Get(), 1))) return false;
+        FAILED(sharedQueue->Wait(retirementGate.Get(), 1))) return false;
     UINT64 marker = 0, pendingMarker = 0;
     bool nativeExecuted = false;
     const HRESULT submitHr = submission.Execute(1, submitted, &marker, {}, false, false, nullptr, &nativeExecuted);
@@ -857,118 +815,131 @@ bool TestAllocatorFencesAndDescriptorsSuite(ID3D12Device* dev, ID3D12CommandQueu
     retirementOk &= !pendingFence && pendingMarker == 0;
     std::puts(retirementOk ? "PASS: native retirement point survives until GPU completion"
                            : "FAIL: native retirement point tracking");
-    // Verify DrainAllForDescriptorPoolPressure releases keepAlive objects strictly
-    // outside LiveRegistry::mutex: a keepAlive destructor that tears down another
-    // ScarlettCommandSubmission (UnregisterLiveInstance) must not AB-BA deadlock.
-    bool pressureDrainOk = false;
-    {
-        struct QueueReleaser final : IUnknown {
-            std::atomic<ULONG> refs{1};
-            std::unique_ptr<pc_compat::ScarlettCommandSubmission> nested;
-            std::atomic<bool>* destroyed = nullptr;
-            std::shared_ptr<DescriptorPool> pool;
-            UINT baseSlot = 0u;
-            HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
-                if (!out) return E_POINTER;
-                *out = nullptr;
-                if (iid != __uuidof(IUnknown)) return E_NOINTERFACE;
-                *out = static_cast<IUnknown*>(this);
-                AddRef();
-                return S_OK;
-            }
-            ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
-            ULONG STDMETHODCALLTYPE Release() override {
-                const ULONG rem = --refs;
-                if (rem == 0u) {
-                    nested.reset();
-                    if (destroyed) destroyed->store(true, std::memory_order_release);
-                    if (pool) pool->ReleaseDynamicSlice(baseSlot, 4u);
-                    delete this;
-                }
-                return rem;
-            }
-        };
-        std::atomic<bool> destroyed{false};
-        auto nestedSub = std::make_unique<pc_compat::ScarlettCommandSubmission>(queues[0].Get());
-        auto* releaser = new QueueReleaser();
-        releaser->nested = std::move(nestedSub);
-        releaser->destroyed = &destroyed;
-        IUnknown* ka[]{releaser};
-        UINT64 drainVal = 0ull;
-        const HRESULT execHr = submission.Execute(1u, submitted, &drainVal, ka);
-        releaser->Release();
-        if (SUCCEEDED(execHr)) {
-            pc_compat::ScarlettCommandSubmission::DrainAllForDescriptorPoolPressure(2000u);
-            pressureDrainOk = destroyed.load(std::memory_order_acquire);
-        }
+    return publicationOk && retirementOk;
+}
 
-        const auto pressurePool = std::make_shared<DescriptorPool>();
-        pressurePool->Init(0u, 12u);
-        ComPtr<ID3D12Fence> stageGate, firstBatchDone;
-        if (FAILED(dev->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(stageGate.GetAddressOf()))) ||
-            FAILED(dev->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(firstBatchDone.GetAddressOf())))) {
-            return false;
+// Decomposed from TestAllocatorFencesAndDescriptorsSuite: DrainAllForDescriptorPoolPressure
+// releases keepAlive objects strictly outside LiveRegistry::mutex (anti-AB-BA deadlock) and
+// progressively reclaims gated batches until a contiguous descriptor slice fits.
+bool TestDescriptorPressureDrainRetirement(
+    ID3D12Device* dev, ID3D12CommandQueue* sharedQueue, pc_compat::ScarlettCommandSubmission& submission) {
+    if (!dev || !sharedQueue) return false;
+    using DescriptorPool = pc_compat::ScarlettDescriptorBridge::DynamicTablePool;
+    ComPtr<ID3D12CommandAllocator> nativeAlloc, wrapper;
+    ComPtr<ID3D12GraphicsCommandList> seedList;
+    if (FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(nativeAlloc.GetAddressOf()))) ||
+        FAILED(pc_compat::ScarlettCommandAllocator::Wrap(nativeAlloc.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT,
+            IID_PPV_ARGS(wrapper.GetAddressOf()))) ||
+        FAILED(dev->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, nativeAlloc.Get(), nullptr,
+            IID_PPV_ARGS(seedList.GetAddressOf()))) ||
+        FAILED(seedList->Close())) return false;
+
+    struct QueueReleaser final : IUnknown {
+        std::atomic<ULONG> refs{1};
+        std::unique_ptr<pc_compat::ScarlettCommandSubmission> nested;
+        std::atomic<bool>* destroyed = nullptr;
+        std::shared_ptr<DescriptorPool> pool;
+        UINT baseSlot = 0u;
+        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+            if (!out) return E_POINTER;
+            *out = nullptr;
+            if (iid != __uuidof(IUnknown)) return E_NOINTERFACE;
+            *out = static_cast<IUnknown*>(this);
+            AddRef();
+            return S_OK;
         }
-        // The first batch completes before the drain. The predicate opens each
-        // subsequent fence only after the previous run has actually been reclaimed.
-        bool staged = true;
-        for (UINT i = 0u; i < 3u && staged; ++i) {
-            ComPtr<ID3D12GraphicsCommandList> list;
-            staged = SUCCEEDED(dev->CreateCommandList(0u, desc.Type,
-                pc_compat::ScarlettCommandAllocator::Unwrap(wrapper.Get()), nullptr,
-                IID_PPV_ARGS(list.GetAddressOf()))) && SUCCEEDED(list->Close());
-            if (!staged) break;
-            auto* lease = new QueueReleaser();
-            staged = pressurePool->AllocateDynamicSlice(4u, lease->baseSlot, false);
-            if (staged) {
-                lease->pool = pressurePool;
-                ID3D12CommandList* batch[]{list.Get()};
-                IUnknown* keepAlive[]{lease};
-                staged = (i == 0u || SUCCEEDED(queues[0]->Wait(stageGate.Get(), i))) &&
-                    SUCCEEDED(submission.Execute(1u, batch, nullptr, keepAlive));
-                if (staged && i == 0u) {
-                    staged = SUCCEEDED(queues[0]->Signal(firstBatchDone.Get(), 1ull));
-                }
+        ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+        ULONG STDMETHODCALLTYPE Release() override {
+            const ULONG rem = --refs;
+            if (rem == 0u) {
+                nested.reset();
+                if (destroyed) destroyed->store(true, std::memory_order_release);
+                if (pool) pool->ReleaseDynamicSlice(baseSlot, 4u);
+                delete this;
             }
-            lease->Release();
+            return rem;
         }
-        const UINT64 firstWait = GetTickCount64();
-        while (staged && firstBatchDone->GetCompletedValue() == 0ull &&
-               GetTickCount64() - firstWait < 2000ull) {
-            Sleep(1u);
-        }
-        staged &= firstBatchDone->GetCompletedValue() == 1ull;
-        struct PressureRequest {
-            DescriptorPool& pool;
-            ID3D12Fence* gate;
-            bool satisfied = false;
-        } request{*pressurePool, stageGate.Get()};
-        if (staged) {
-            pc_compat::ScarlettCommandSubmission::DrainAllForDescriptorPoolPressure(
-                2000ull, +[](void* ctx) noexcept {
-                    auto& req = *static_cast<PressureRequest*>(ctx);
-                    const auto stats = req.pool.SnapshotTelemetry();
-                    const UINT64 retired = stats.totalReleaseCount;
-                    if (retired > req.gate->GetCompletedValue() && retired < 3ull) {
-                        (void)req.gate->Signal(retired);
-                    }
-                    req.satisfied = stats.largestFreeRun == 12u;
-                    return req.satisfied;
-                }, &request);
-        }
-        UINT recoveredBase = 0u;
-        const bool recovered = staged && request.satisfied &&
-            pressurePool->SnapshotTelemetry().freeRunCount == 1u &&
-            pressurePool->AllocateDynamicSlice(12u, recoveredBase, false);
-        pressureDrainOk &= recovered && recoveredBase == 0u;
-        if (recovered) pressurePool->ReleaseDynamicSlice(recoveredBase, 12u);
-        // Open all gates even on a failed assertion before the keepAlive pool dies.
-        (void)stageGate->Signal(2ull);
-        pressureDrainOk &= SUCCEEDED(submission.Drain());
+    };
+
+    bool pressureDrainOk = false;
+    std::atomic<bool> destroyed{false};
+    auto nestedSub = std::make_unique<pc_compat::ScarlettCommandSubmission>(sharedQueue);
+    auto* releaser = new QueueReleaser();
+    releaser->nested = std::move(nestedSub);
+    releaser->destroyed = &destroyed;
+    ID3D12CommandList* submitted[]{seedList.Get()};
+    IUnknown* ka[]{releaser};
+    UINT64 drainVal = 0ull;
+    const HRESULT execHr = submission.Execute(1u, submitted, &drainVal, ka);
+    releaser->Release();
+    if (SUCCEEDED(execHr)) {
+        pc_compat::ScarlettCommandSubmission::DrainAllForDescriptorPoolPressure(2000u);
+        pressureDrainOk = destroyed.load(std::memory_order_acquire);
     }
+
+    const auto pressurePool = std::make_shared<DescriptorPool>();
+    pressurePool->Init(0u, 12u);
+    ComPtr<ID3D12Fence> stageGate, firstBatchDone;
+    if (FAILED(dev->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(stageGate.GetAddressOf()))) ||
+        FAILED(dev->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(firstBatchDone.GetAddressOf())))) {
+        return false;
+    }
+    bool staged = true;
+    for (UINT i = 0u; i < 3u && staged; ++i) {
+        ComPtr<ID3D12GraphicsCommandList> list;
+        staged = SUCCEEDED(dev->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT,
+            pc_compat::ScarlettCommandAllocator::Unwrap(wrapper.Get()), nullptr,
+            IID_PPV_ARGS(list.GetAddressOf()))) && SUCCEEDED(list->Close());
+        if (!staged) break;
+        auto* lease = new QueueReleaser();
+        staged = pressurePool->AllocateDynamicSlice(4u, lease->baseSlot, false);
+        if (staged) {
+            lease->pool = pressurePool;
+            ID3D12CommandList* batch[]{list.Get()};
+            IUnknown* keepAlive[]{lease};
+            staged = (i == 0u || SUCCEEDED(sharedQueue->Wait(stageGate.Get(), i))) &&
+                SUCCEEDED(submission.Execute(1u, batch, nullptr, keepAlive));
+            if (staged && i == 0u) {
+                staged = SUCCEEDED(sharedQueue->Signal(firstBatchDone.Get(), 1ull));
+            }
+        }
+        lease->Release();
+    }
+    const UINT64 firstWait = GetTickCount64();
+    while (staged && firstBatchDone->GetCompletedValue() == 0ull &&
+           GetTickCount64() - firstWait < 2000ull) {
+        Sleep(1u);
+    }
+    staged &= firstBatchDone->GetCompletedValue() == 1ull;
+    struct PressureRequest {
+        DescriptorPool& pool;
+        ID3D12Fence* gate;
+        bool satisfied = false;
+    } request{*pressurePool, stageGate.Get()};
+    if (staged) {
+        pc_compat::ScarlettCommandSubmission::DrainAllForDescriptorPoolPressure(
+            2000ull, +[](void* ctx) noexcept {
+                auto& req = *static_cast<PressureRequest*>(ctx);
+                const auto stats = req.pool.SnapshotTelemetry();
+                const UINT64 retired = stats.totalReleaseCount;
+                if (retired > req.gate->GetCompletedValue() && retired < 3ull) {
+                    (void)req.gate->Signal(retired);
+                }
+                req.satisfied = stats.largestFreeRun == 12u;
+                return req.satisfied;
+            }, &request);
+    }
+    UINT recoveredBase = 0u;
+    const bool recovered = staged && request.satisfied &&
+        pressurePool->SnapshotTelemetry().freeRunCount == 1u &&
+        pressurePool->AllocateDynamicSlice(12u, recoveredBase, false);
+    pressureDrainOk &= recovered && recoveredBase == 0u;
+    if (recovered) pressurePool->ReleaseDynamicSlice(recoveredBase, 12u);
+    (void)stageGate->Signal(2ull);
+    pressureDrainOk &= SUCCEEDED(submission.Drain());
     std::puts(pressureDrainOk ? "PASS: descriptor pressure drain retires outside registry lock and continues to contiguous fit"
                               : "FAIL: descriptor pressure drain retirement");
-    return ok && multiFrameOk && slotsOk && texturePoolOk && publicationOk && retirementOk && pressureDrainOk;
+    return pressureDrainOk;
 }
 
 bool TestResourcePoolCoreSuite(ID3D12Device* dev, pc_compat::ScarlettCommandSubmission& submission) {
@@ -1124,8 +1095,7 @@ bool TestResourcePoolCoreSuite(ID3D12Device* dev, pc_compat::ScarlettCommandSubm
 int main(int argc, char** argv) {
     namespace tr = pc_compat::test_runner;
 
-    HMODULE d3d = nullptr;
-    ComPtr<ID3D12Device> dev;
+    pc_compat::test_fixtures::NativeDeviceFixture deviceFixture;
     ComPtr<ID3D12CommandQueue> sharedQueue;
     std::unique_ptr<pc_compat::ScarlettCommandSubmission> submission;
 
@@ -1149,34 +1119,77 @@ int main(int argc, char** argv) {
          [&](const tr::CaseContext&) {
              return wrap(TestQueueValueIndex(), "queue value index failed");
          }},
-        {"allocator_fences_and_descriptors", "gpu", nullptr, tr::kDepGpu, true, true, false,
-         "Scarlett command allocator fences, reset pacing, and descriptor bridge",
+        {"descriptor_pool_exhaustion_coalescing_pressure", "cpu", "descriptors,allocator_fences_and_descriptors",
+         tr::kDepCpu, true, true, false,
+         "Descriptor slot exhaustion diagnostics, release validation, coalescing, pressure retry & 1024 cycles (D01)",
          [&](const tr::CaseContext&) {
-             return wrap(TestAllocatorFencesAndDescriptorsSuite(dev.Get(), sharedQueue.Get(), *submission),
-                         "allocator fences and descriptors suite failed");
+             return wrap(TestDescriptorPoolExhaustionCoalescingAndPressure(),
+                         "descriptor pool exhaustion or coalescing failed");
+         }},
+        {"descriptor_pool_fragmentation_and_best_fit", "cpu", "descriptors,allocator_fences_and_descriptors",
+         tr::kDepCpu, true, true, false,
+         "Fragmented 262k descriptor pool best-fit preservation and parameterized remainder preference (D01)",
+         [&](const tr::CaseContext&) {
+             return wrap(TestDescriptorPoolFragmentationAndBestFit(),
+                         "descriptor pool fragmentation or best-fit failed");
+         }},
+        {"descriptor_pool_high_end_isolation_and_65k_stress", "cpu", "descriptors,allocator_fences_and_descriptors",
+         tr::kDepCpu, true, true, false,
+         "High-end tail isolation, telemetry accounting, pinned-tail preservation & 65k 85%-full stress (D01)",
+         [&](const tr::CaseContext&) {
+             return wrap(TestDescriptorPoolHighEndIsolationAnd65kStress(),
+                         "descriptor pool high-end isolation or 65k stress failed");
+         }},
+        {"ia_vertex_staging_pool", "gpu", "allocator_fences_and_descriptors",
+         tr::kDepGpu, true, true, false,
+         "Shared IA upload staging slices, quad index growth, and retained recording isolation",
+         [&](const tr::CaseContext&) {
+             return wrap(TestIaVertexStagingPool(deviceFixture.Device()),
+                         "IA vertex staging pool failed");
+         }},
+        {"allocator_multiqueue_fences_and_reuse", "gpu", "submission,allocator_fences_and_descriptors",
+         tr::kDepGpu, true, true, false,
+         "Scarlett command allocator multi-queue fence Reset wait and 639 reuse cycles",
+         [&](const tr::CaseContext&) {
+             return wrap(TestAllocatorMultiQueueFencesAndReuse(deviceFixture.Device(), sharedQueue.Get()),
+                         "allocator multi-queue fences or reuse failed");
+         }},
+        {"deferred_publication_and_pending_retirement", "gpu", "submission,allocator_fences_and_descriptors",
+         tr::kDepGpu, true, true, false,
+         "Deferred GPU completion fence publication error preservation and pending retirement points",
+         [&](const tr::CaseContext&) {
+             return wrap(TestDeferredPublicationAndPendingRetirement(deviceFixture.Device(), sharedQueue.Get(), *submission),
+                         "deferred publication or pending retirement failed");
+         }},
+        {"descriptor_pressure_drain_retirement", "gpu", "submission,descriptors,allocator_fences_and_descriptors",
+         tr::kDepGpu, true, true, false,
+         "Descriptor pressure drain anti-AB-BA deadlock retirement and progressive contiguous fit recovery",
+         [&](const tr::CaseContext&) {
+             return wrap(TestDescriptorPressureDrainRetirement(deviceFixture.Device(), sharedQueue.Get(), *submission),
+                         "descriptor pressure drain retirement failed");
          }},
         {"native_timestamp_gpu_replay", "gpu", nullptr, tr::kDepGpu, true, true, false,
          "Native GPU timestamp readback replay parity",
          [&](const tr::CaseContext&) {
-             return wrap(TestNativeTimestampGpuReplay(dev.Get(), *submission),
+             return wrap(TestNativeTimestampGpuReplay(deviceFixture.Device(), *submission),
                          "native timestamp GPU replay failed");
          }},
         {"host_monotonic_timestamp_replay", "gpu", nullptr, tr::kDepGpu, true, true, false,
          "Host monotonic fallback timestamp replay parity",
          [&](const tr::CaseContext&) {
-             return wrap(TestHostMonotonicTimestampReplay(dev.Get(), *submission),
+             return wrap(TestHostMonotonicTimestampReplay(deviceFixture.Device(), *submission),
                          "host monotonic timestamp replay failed");
          }},
         {"timestamp_write_fault", "gpu", nullptr, tr::kDepGpu, true, true, false,
          "Timestamp readback write fault propagation",
          [&](const tr::CaseContext&) {
-             return wrap(TestTimestampWriteFaultPropagation(dev.Get(), *submission),
+             return wrap(TestTimestampWriteFaultPropagation(deviceFixture.Device(), *submission),
                          "timestamp write fault propagation failed");
          }},
         {"resource_pool_core", "gpu", nullptr, tr::kDepGpu, true, true, false,
          "Unified resource pool core lease gating, recycler trim, and vertex staging trim",
          [&](const tr::CaseContext&) {
-             return wrap(TestResourcePoolCoreSuite(dev.Get(), *submission),
+             return wrap(TestResourcePoolCoreSuite(deviceFixture.Device(), *submission),
                          "resource pool core suite failed");
          }},
     };
@@ -1187,26 +1200,14 @@ int main(int argc, char** argv) {
         if ((selectedDepsMask & tr::kDepGpu) == 0u) {
             return tr::CaseResult::Pass();
         }
-        d3d = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        const auto create = d3d ? std::bit_cast<decltype(&D3D12CreateDevice)>(
-            GetProcAddress(d3d, "D3D12CreateDevice")) : nullptr;
-        if (!create || FAILED(create(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(dev.GetAddressOf()))) || !dev) {
-            dev.Reset();
-            if (d3d) {
-                FreeLibrary(d3d);
-                d3d = nullptr;
-            }
+        if (FAILED(deviceFixture.Initialize(D3D_FEATURE_LEVEL_11_0, /*keepDllPinned=*/false))) {
             return tr::CaseResult::Blocked("D3D12CreateDevice failed for GPU fixture");
         }
         D3D12_COMMAND_QUEUE_DESC qDesc{};
         qDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-        if (FAILED(dev->CreateCommandQueue(&qDesc, IID_PPV_ARGS(sharedQueue.GetAddressOf()))) || !sharedQueue) {
+        if (FAILED(deviceFixture.Device()->CreateCommandQueue(&qDesc, IID_PPV_ARGS(sharedQueue.GetAddressOf()))) || !sharedQueue) {
             sharedQueue.Reset();
-            dev.Reset();
-            if (d3d) {
-                FreeLibrary(d3d);
-                d3d = nullptr;
-            }
+            deviceFixture.Reset();
             return tr::CaseResult::Blocked("CreateCommandQueue failed for GPU fixture");
         }
         submission = std::make_unique<pc_compat::ScarlettCommandSubmission>(sharedQueue.Get());
@@ -1215,11 +1216,7 @@ int main(int argc, char** argv) {
     cfg.afterRun = [&](const tr::RunOptions&) -> tr::CaseResult {
         submission.reset();
         sharedQueue.Reset();
-        dev.Reset();
-        if (d3d) {
-            FreeLibrary(d3d);
-            d3d = nullptr;
-        }
+        deviceFixture.Reset();
         return tr::CaseResult::Pass();
     };
 

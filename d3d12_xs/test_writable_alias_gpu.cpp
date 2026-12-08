@@ -16,6 +16,8 @@
 #include "srv_backing/srv_backing_uma_texture.h"
 #include "srv_backing/srv_backing_xcrdapi_notify.h"
 #include "test_common_runner.h"
+#include "tests/fixtures/buffer_readback_fixture.h"
+#include "tests/fixtures/guard_clock_fixture.h"
 #include "translated/translated_runtime_helpers.h"
 #include "uma_upload/uma_auxiliary_queue_wait.h"
 #include "../common/scarlett_page_mapping_abi.h"
@@ -84,15 +86,11 @@ constexpr std::array kWindows{
     PhysicalWindowDesc{{1u, 0u, 0u, 0u}, 1u, kPage, 0ull},
 };
 
-D3D12_RESOURCE_DESC BufferDesc(UINT64 bytes, D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE) noexcept
-{
-    return {D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, bytes, 1u, 1u, 1u, DXGI_FORMAT_UNKNOWN,
-            {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, flags};
-}
+using test_fixtures::BufferDesc;
 
 constexpr D3D12_HEAP_PROPERTIES Heap(D3D12_HEAP_TYPE type) noexcept
 {
-    return {type, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    return test_fixtures::HeapProps(type);
 }
 
 // Retire raw test-owned ID3D12Resource* pointers from process-global GpuWrittenResourceTracker
@@ -167,15 +165,12 @@ HMODULE AcquirePinnedXMemModule(const char* explicitPath = nullptr) noexcept
     static HMODULE s_module = nullptr;
     if (explicitPath && explicitPath[0] != '\0') {
         const std::wstring wpath = pc_compat::test_runner::Utf8ToWide(explicitPath);
-        HMODULE loaded = LoadLibraryW(wpath.c_str());
+        HMODULE loaded = test_fixtures::TryLoadXMemModule(wpath);
         if (loaded && !s_module) s_module = loaded;
         return loaded;
     }
     if (s_module) return s_module;
-    s_module = GetModuleHandleW(L"xmem.dll");
-    if (!s_module) s_module = LoadLibraryW(L"..\\..\\xmem\\build\\xmem.dll");
-    if (!s_module) s_module = LoadLibraryW(L"..\\bin\\xmem.dll");
-    if (!s_module) s_module = LoadLibraryW(L"xmem.dll");
+    s_module = test_fixtures::TryLoadXMemModule();
     return s_module;
 }
 
@@ -437,20 +432,16 @@ bool MakeUpload(ID3D12Device& device, std::span<const std::byte> payload, ComPtr
 
 bool CheckReadback(ID3D12Resource& readback, std::span<const std::byte> expected)
 {
-    const D3D12_RANGE range{0u, expected.size()};
-    void* mapped = nullptr;
-    CHECK(SUCCEEDED(readback.Map(0u, &range, &mapped)) && mapped);
-    const bool same = std::memcmp(mapped, expected.data(), expected.size()) == 0;
-    if (!same) {
-        const auto* actual = static_cast<const std::byte*>(mapped);
-        size_t first = 0u;
-        while (actual[first] == expected[first]) ++first;
+    size_t first = 0u;
+    unsigned expByte = 0u;
+    unsigned actByte = 0u;
+    const HRESULT hr = test_fixtures::CompareReadbackBufferBytes(&readback, expected, &first, &expByte, &actByte);
+    CHECK(SUCCEEDED(hr));
+    if (hr == S_FALSE) {
         std::fprintf(stderr, "GPU readback mismatch at byte %zu (expected %02x, got %02x)\n",
-            first, std::to_integer<unsigned>(expected[first]), std::to_integer<unsigned>(actual[first]));
+            first, expByte, actByte);
+        CHECK(false);
     }
-    constexpr D3D12_RANGE noWrite{};
-    readback.Unmap(0u, &noWrite);
-    CHECK(same);
     return true;
 }
 
@@ -2074,10 +2065,7 @@ bool RunProjectedIndirectOracle(FamilyFixture& fixture, Queue& producer)
 
 bool CreateNativeDevice(ComPtr<ID3D12Device>& out)
 {
-    const HMODULE module = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    const auto create = module ? std::bit_cast<decltype(&D3D12CreateDevice)>(
-        GetProcAddress(module, "D3D12CreateDevice")) : nullptr;
-    return create && SUCCEEDED(create(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(out.GetAddressOf()))) && out;
+    return SUCCEEDED(test_fixtures::CreateNativeD3D12Device(out)) && out;
 }
 
 bool CheckExpansionPublication(FamilyFixture& fixture, Queue& reader, const WritableBufferFamilyPlan& plan,
@@ -2804,17 +2792,7 @@ bool RunHwRtMeshletDecodeCpuOracle() noexcept {
 bool RunSparseGeometryGpuOracle(ID3D12Device& device) noexcept {
     // T02: Deterministic monotonic clock verifying exact production grace (4 frames & 200 ms)
     // and 2000 ms idle-chunk unmap policy without IsTestProcess shortcuts.
-    static std::atomic<ULONGLONG> s_sparseTestClockMs{100000ull};
-    s_sparseTestClockMs.store(100000ull, std::memory_order_release);
-    struct ScopedSparseClockGuard {
-        ScopedSparseClockGuard() noexcept {
-            pc_compat::srv_backing::SetUmaBufferSlabPoolClock(
-                []() noexcept -> ULONGLONG { return s_sparseTestClockMs.load(std::memory_order_acquire); });
-        }
-        ~ScopedSparseClockGuard() noexcept {
-            pc_compat::srv_backing::SetUmaBufferSlabPoolClock(nullptr);
-        }
-    } clockGuard;
+    test_fixtures::ScopedTestClockOverride<&pc_compat::srv_backing::SetUmaBufferSlabPoolClock> clockGuard{100000ull};
 
     // 1. Verify UmaSparseGeometryPool sparse & disjoint non-promotion, overlap-only 64 KiB promotion
     //    with congruence-preserving 12 B stride alignment, and range invalidation non-dynamic reset.
@@ -3148,7 +3126,7 @@ bool RunSparseGeometryGpuOracle(ID3D12Device& device) noexcept {
                 // retire live pieces, then RetireUnmappedUmaBufferSlabRanges enforces ALL 4 gates:
                 // >= 6 3D frames (NOT UI PresentX), >= 2000 ms, copy fence, and descriptor purge ack.
                 if (slabOk) {
-                    const ULONGLONG tRetire = s_sparseTestClockMs.load(std::memory_order_acquire);
+                    const ULONGLONG tRetire = clockGuard.Now();
                     const std::pair<UINT64, UINT64> invAll{geoVa0, geoVa0 + kGeoBufBytes * 2ull};
                     pc_compat::srv_backing::InvalidateUmaBufferSlabPoolRanges(&invAll, 1u);
                     const auto stAfterMetaInv = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
@@ -3177,7 +3155,7 @@ bool RunSparseGeometryGpuOracle(ID3D12Device& device) noexcept {
                     }
                     static_cast<void>(pc_compat::srv_backing::FlushSparseGeometryUploadsCpuWait(&device));
                     // 32 UI-only PresentX calls at +10,000 ms with 0 3D frames: MUST stay resting (Bug G1).
-                    s_sparseTestClockMs.store(tRetire + 10000ull, std::memory_order_release);
+                    clockGuard.Set(tRetire + 10000ull);
                     for (int ui = 0; ui < 32; ++ui) {
                         pc_compat::srv_backing::FlushUmaBufferSlabPoolDetachedForOwner(resolver.get(), 0ull);
                     }
@@ -3197,7 +3175,7 @@ bool RunSparseGeometryGpuOracle(ID3D12Device& device) noexcept {
                         slabOk = false;
                     }
                     // 6th 3D frame at +1500 ms (< 2000 ms): MUST still remain resting.
-                    s_sparseTestClockMs.store(tRetire + 1500ull, std::memory_order_release);
+                    clockGuard.Set(tRetire + 1500ull);
                     pc_compat::srv_backing::NotifyUmaBufferSlab3dPresent(6ull);
                     pc_compat::srv_backing::FlushUmaBufferSlabPoolDetachedForOwner(resolver.get(), 0ull);
                     const auto stTooEarlyMs = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
@@ -3207,7 +3185,7 @@ bool RunSparseGeometryGpuOracle(ID3D12Device& device) noexcept {
                     }
                     // 6 3D frames AND +2100 ms, WITHOUT descriptor purge ack: MUST still remain resting (Bug G2).
                     const ULONGLONG tUnpin = tRetire + 2100ull;
-                    s_sparseTestClockMs.store(tUnpin, std::memory_order_release);
+                    clockGuard.Set(tUnpin);
                     pc_compat::srv_backing::FlushUmaBufferSlabPoolDetachedForOwner(resolver.get(), 0ull);
                     const auto stNoDescAck = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
                     if (slabOk && stNoDescAck.sparseRestingPieces < 2ull) {
@@ -3226,7 +3204,7 @@ bool RunSparseGeometryGpuOracle(ID3D12Device& device) noexcept {
                         slabOk = false;
                     }
                     // Normal Present at +1000 ms (< 2000 ms idle cooldown): chunk MUST stay mapped.
-                    s_sparseTestClockMs.store(tUnpin + 1000ull, std::memory_order_release);
+                    clockGuard.Set(tUnpin + 1000ull);
                     pc_compat::srv_backing::FlushUmaBufferSlabPoolDetachedForOwner(resolver.get(), 0ull);
                     static_cast<void>(pc_compat::srv_backing::FlushSparseGeometryUploadsCpuWait(&device));
                     const auto stBeforeIdleCooldown = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
@@ -3236,7 +3214,7 @@ bool RunSparseGeometryGpuOracle(ID3D12Device& device) noexcept {
                         slabOk = false;
                     }
                     // Normal Present at +2100 ms (>= 2000 ms): production Present unmaps idle chunk cleanly.
-                    s_sparseTestClockMs.store(tUnpin + 2100ull, std::memory_order_release);
+                    clockGuard.Set(tUnpin + 2100ull);
                     pc_compat::srv_backing::FlushUmaBufferSlabPoolDetachedForOwner(resolver.get(), 0ull);
                     static_cast<void>(pc_compat::srv_backing::FlushSparseGeometryUploadsCpuWait(&device));
                     const auto stUnmapped = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
@@ -3338,12 +3316,12 @@ bool RunSparseGeometryGpuOracle(ID3D12Device& device) noexcept {
                                 slabOk = false;
                             } else {
                                 spanSrv.resource.Reset();
-                                const ULONGLONG tSpan0 = s_sparseTestClockMs.load(std::memory_order_acquire);
+                                const ULONGLONG tSpan0 = clockGuard.Now();
                                 // Decommit ONLY the first 64 KiB page while the second 64 KiB page stays committed.
                                 if (!VirtualFree(spanMem, 65536u, MEM_DECOMMIT)) {
                                     slabOk = false;
                                 } else {
-                                    s_sparseTestClockMs.store(tSpan0 + 700ull, std::memory_order_release);
+                                    clockGuard.Set(tSpan0 + 700ull);
                                     pc_compat::srv_backing::FlushUmaBufferSlabPoolDetachedForOwner(resolver.get(), 1ull);
                                     const auto stPartial = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
                                     if (stPartial.sparseRestingPieces != 0ull || stPartial.sparseXmemReclaimed != 0ull) {
@@ -3367,7 +3345,7 @@ bool RunSparseGeometryGpuOracle(ID3D12Device& device) noexcept {
                                         !VirtualFree(spanMem + 65536u, 65536u, MEM_DECOMMIT)) {
                                         slabOk = false;
                                     } else {
-                                        s_sparseTestClockMs.store(tSpan0 + 1400ull, std::memory_order_release);
+                                        clockGuard.Set(tSpan0 + 1400ull);
                                         pc_compat::srv_backing::FlushUmaBufferSlabPoolDetachedForOwner(resolver.get(), 2ull);
                                         const auto stFullDead = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
                                         if (stFullDead.sparseRestingPieces < 1ull || stFullDead.sparseXmemReclaimed < 1ull) {
@@ -4561,181 +4539,72 @@ bool RunMappedTextureReadbackOracle(ID3D12Device& device)
     return true;
 }
 
-bool RunR23UmaMemOracle(ID3D12Device& device)
-{
-    // 0) ScarlettReadOnlyPageGuard::DisarmRangeForReadback must disarm without escalating
-    //    to kRoStateBackedOff or imposing a re-arm cooldown across repeated readback hits.
-    if (ScarlettReadOnlyPageGuard::IsEnabled()) {
-        auto& roGuard = ScarlettReadOnlyPageGuard::SharedInstance();
-        void* const rbPage = ::VirtualAlloc(nullptr, kPage, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        CHECK(rbPage != nullptr);
-        struct RbPageGuard {
-            void* p = nullptr;
-            ~RbPageGuard() noexcept { if (p) ::VirtualFree(p, 0u, MEM_RELEASE); }
-        } rbGuard{rbPage};
-        const uint64_t rbVa = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(rbPage));
-        for (int pass = 0; pass < 3; ++pass) {
-            uint64_t armedEp = 0ull;
-            CHECK(roGuard.TryArmPage(rbVa, 0ull, ScarlettReadOnlyPageGuard::kUnknownPfnSlot, armedEp));
-            CHECK(roGuard.QueryPageState(rbVa).armed);
-            roGuard.DisarmRangeForReadback(rbVa, kPage);
-            const auto st = roGuard.QueryPageState(rbVa);
-            CHECK(!st.armed && !st.backedOff && !st.faultCooldownActive && st.lastVehFaultEpoch <= armedEp);
-        }
-        roGuard.DisarmRange(rbVa, kPage);
+// Shared end-to-end GPU fixture for mapped UMA texture Map/Unmap & readback oracles
+// (covers historical R23 UMA texture coherency regressions).
+struct UmaMappedTextureFixture final {
+    ID3D12Device* device = nullptr;
+    ScarlettDevice titleDevice{};
+    test_fixtures::CommandQueueFixture qf;
+    D3D12_RESOURCE_DESC nativeTexDesc{};
+    D3D12_RESOURCE_DESC scarlettTexDesc{};
+    ScarlettTextureLayout layout4{};
+    SIZE_T backing4Bytes = 0u;
+
+    bool Initialize(ID3D12Device& dev)
+    {
+        device = &dev;
+        titleDevice = {};
+        titleDevice.desktop = &dev;
+        titleDevice.umaUploader = ScarlettUmaUploader::Create(&dev);
+        titleDevice.srvBacking = ScarlettSrvBackingResolver::Create(&dev, nullptr);
+        CHECK(titleDevice.umaUploader != nullptr && titleDevice.srvBacking != nullptr);
+        CHECK(SUCCEEDED(qf.Initialize(&dev, D3D12_COMMAND_LIST_TYPE_DIRECT, true)));
+
+        // 64x64 2-Mip x 2-Slice RGBA8 texture (4 subresources: (s0,m0)=0, (s0,m1)=1, (s1,m0)=2, (s1,m1)=3).
+        nativeTexDesc = test_fixtures::Texture2DDesc(
+            64ull, 64u, DXGI_FORMAT_R8G8B8A8_UNORM, 2u, 2u,
+            D3D12_RESOURCE_FLAG_NONE, D3D12_TEXTURE_LAYOUT_UNKNOWN);
+        scarlettTexDesc = nativeTexDesc;
+        scarlettTexDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+        CHECK(ComputeScarlettTextureLayout(scarlettTexDesc, layout4) == S_OK);
+        CHECK(layout4.mipLevels == 2u && layout4.slices == 2u && layout4.totalSizeBytes > 0u);
+        backing4Bytes = ((layout4.totalSizeBytes + kPage - 1u) / kPage) * kPage;
+        return true;
     }
 
-    // Real end-to-end GPU infrastructure exercising production ScarlettDevice::WrapScarlettResource ->
-    // ScarlettResource::Map/Unmap -> OnMappedTextureMapBegin/OnMappedTextureUnmapCommit ->
-    // ScarlettUmaUploader::UploadTextureNow -> D3D12 GPU CopyTextureRegion readback (ZERO mocks!).
-    ScarlettDevice titleDevice{};
-    titleDevice.desktop = &device;
-    titleDevice.umaUploader = ScarlettUmaUploader::Create(&device);
-    titleDevice.srvBacking = ScarlettSrvBackingResolver::Create(&device, nullptr);
-    CHECK(titleDevice.umaUploader != nullptr && titleDevice.srvBacking != nullptr);
-
-    const D3D12_COMMAND_QUEUE_DESC qDesc{
-        D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL, D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
-    ComPtr<ID3D12CommandQueue> queue;
-    CHECK(SUCCEEDED(device.CreateCommandQueue(&qDesc, IID_PPV_ARGS(queue.GetAddressOf()))));
-    ComPtr<ID3D12CommandAllocator> alloc;
-    CHECK(SUCCEEDED(device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(alloc.GetAddressOf()))));
-    ComPtr<ID3D12GraphicsCommandList> list;
-    CHECK(SUCCEEDED(device.CreateCommandList(
-        0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(list.GetAddressOf()))));
-    CHECK(SUCCEEDED(list->Close()));
-    ComPtr<ID3D12Fence> fence;
-    CHECK(SUCCEEDED(device.CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf()))));
-    HANDLE fenceEv = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    CHECK(fenceEv != nullptr);
-    struct EvGuard {
-        HANDLE h = nullptr;
-        ~EvGuard() noexcept { if (h) ::CloseHandle(h); }
-    } evGuard{fenceEv};
-    UINT64 fenceVal = 0ull;
-
-    const auto execAndWait = [&]() -> bool {
-        ID3D12CommandList* raw = list.Get();
-        queue->ExecuteCommandLists(1u, &raw);
-        ++fenceVal;
-        CHECK(SUCCEEDED(queue->Signal(fence.Get(), fenceVal)));
-        if (fence->GetCompletedValue() < fenceVal) {
-            CHECK(SUCCEEDED(fence->SetEventOnCompletion(fenceVal, fenceEv)));
-            CHECK(::WaitForSingleObject(fenceEv, 10000u) == WAIT_OBJECT_0);
-        }
+    bool CreateWrapped(
+        const D3D12_RESOURCE_DESC& nativeDesc,
+        const D3D12_RESOURCE_DESC& scarlettDesc,
+        void* cpuMem,
+        SIZE_T backingBytes,
+        ComPtr<ID3D12Resource>& outNative,
+        ComPtr<ID3D12Resource>& outProxy)
+    {
+        const D3D12_HEAP_PROPERTIES defHeap = test_fixtures::HeapProps(D3D12_HEAP_TYPE_DEFAULT);
+        CHECK(SUCCEEDED(device->CreateCommittedResource(
+            &defHeap, D3D12_HEAP_FLAG_NONE, &nativeDesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+            IID_PPV_ARGS(outNative.GetAddressOf()))));
+        CHECK(SUCCEEDED(ScarlettDevice::WrapScarlettResource(
+            &titleDevice, outNative.Get(), cpuMem, backingBytes,
+            IID_PPV_ARGS(outProxy.GetAddressOf()), &scarlettDesc, true)));
         return true;
-    };
+    }
 
-    const D3D12_HEAP_PROPERTIES defHeap{
-        D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
-    const D3D12_HEAP_PROPERTIES upHeap{
-        D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
-    const D3D12_HEAP_PROPERTIES rbHeap{
-        D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    bool SeedSub(ID3D12Resource* tex, UINT sub, uint32_t word)
+    {
+        return test_fixtures::SeedTextureSubresourceU32(qf, tex, sub, word);
+    }
 
-    const auto seedGpuSub = [&](ID3D12Resource* tex, UINT sub, uint32_t word) -> bool {
-        const D3D12_RESOURCE_DESC nd = tex->GetDesc();
-        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
-        UINT numRows = 0u;
-        UINT64 rowBytes = 0ull, totalBytes = 0ull;
-        device.GetCopyableFootprints(&nd, sub, 1u, 0ull, &fp, &numRows, &rowBytes, &totalBytes);
-        CHECK(totalBytes > 0ull && numRows > 0u && rowBytes >= 4ull);
-        ComPtr<ID3D12Resource> stg;
-        const D3D12_RESOURCE_DESC bd = BufferDesc(totalBytes);
-        CHECK(SUCCEEDED(device.CreateCommittedResource(
-            &upHeap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-            IID_PPV_ARGS(stg.GetAddressOf()))));
-        void* p = nullptr;
-        const D3D12_RANGE noRead{0u, 0u};
-        CHECK(SUCCEEDED(stg->Map(0u, &noRead, &p)) && p);
-        auto* bytes = static_cast<std::byte*>(p);
-        for (UINT r = 0u; r < numRows; ++r) {
-            auto* rowWords = reinterpret_cast<uint32_t*>(bytes + fp.Offset + static_cast<SIZE_T>(r) * fp.Footprint.RowPitch);
-            for (UINT x = 0u; x < fp.Footprint.Width; ++x) {
-                rowWords[x] = word;
-            }
-        }
-        stg->Unmap(0u, nullptr);
+    bool VerifySub(ID3D12Resource* tex, UINT sub, uint32_t expectedWord)
+    {
+        CHECK(SUCCEEDED(titleDevice.umaUploader->SyncPendingImmediateUploadsOnQueue(qf.Queue())));
+        return test_fixtures::VerifyTextureSubresourceU32(qf, tex, sub, expectedWord, "uma_mapped_tex");
+    }
 
-        CHECK(SUCCEEDED(alloc->Reset()));
-        CHECK(SUCCEEDED(list->Reset(alloc.Get(), nullptr)));
-        D3D12_RESOURCE_BARRIER b{};
-        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        b.Transition = {tex, sub, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
-        list->ResourceBarrier(1u, &b);
-        D3D12_TEXTURE_COPY_LOCATION dstLoc{};
-        dstLoc.pResource = tex;
-        dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        dstLoc.SubresourceIndex = sub;
-        D3D12_TEXTURE_COPY_LOCATION srcLoc{};
-        srcLoc.pResource = stg.Get();
-        srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-        srcLoc.PlacedFootprint = fp;
-        list->CopyTextureRegion(&dstLoc, 0u, 0u, 0u, &srcLoc, nullptr);
-        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
-        list->ResourceBarrier(1u, &b);
-        CHECK(SUCCEEDED(list->Close()));
-        return execAndWait();
-    };
-
-    const auto verifyGpuSub = [&](ID3D12Resource* tex, UINT sub, uint32_t expectedWord) -> bool {
-        CHECK(SUCCEEDED(titleDevice.umaUploader->SyncPendingImmediateUploadsOnQueue(queue.Get())));
-        const D3D12_RESOURCE_DESC nd = tex->GetDesc();
-        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
-        UINT numRows = 0u;
-        UINT64 rowBytes = 0ull, totalBytes = 0ull;
-        device.GetCopyableFootprints(&nd, sub, 1u, 0ull, &fp, &numRows, &rowBytes, &totalBytes);
-        CHECK(totalBytes > 0ull && numRows > 0u);
-        ComPtr<ID3D12Resource> rb;
-        const D3D12_RESOURCE_DESC bd = BufferDesc(totalBytes);
-        CHECK(SUCCEEDED(device.CreateCommittedResource(
-            &rbHeap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-            IID_PPV_ARGS(rb.GetAddressOf()))));
-
-        CHECK(SUCCEEDED(alloc->Reset()));
-        CHECK(SUCCEEDED(list->Reset(alloc.Get(), nullptr)));
-        D3D12_RESOURCE_BARRIER b{};
-        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        b.Transition = {tex, sub, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE};
-        list->ResourceBarrier(1u, &b);
-        D3D12_TEXTURE_COPY_LOCATION dstLoc{};
-        dstLoc.pResource = rb.Get();
-        dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-        dstLoc.PlacedFootprint = fp;
-        D3D12_TEXTURE_COPY_LOCATION srcLoc{};
-        srcLoc.pResource = tex;
-        srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        srcLoc.SubresourceIndex = sub;
-        list->CopyTextureRegion(&dstLoc, 0u, 0u, 0u, &srcLoc, nullptr);
-        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
-        list->ResourceBarrier(1u, &b);
-        CHECK(SUCCEEDED(list->Close()));
-        if (!execAndWait()) return false;
-
-        void* p = nullptr;
-        CHECK(SUCCEEDED(rb->Map(0u, nullptr, &p)) && p);
-        const auto* bytes = static_cast<const std::byte*>(p);
-        bool allOk = true;
-        for (UINT r = 0u; r < numRows && allOk; ++r) {
-            const auto* rowWords = reinterpret_cast<const uint32_t*>(
-                bytes + fp.Offset + static_cast<SIZE_T>(r) * fp.Footprint.RowPitch);
-            for (UINT x = 0u; x < fp.Footprint.Width; ++x) {
-                if (rowWords[x] != expectedWord) {
-                    std::fprintf(stderr,
-                        "FAIL R23 GPU readback sub=%u (%u,%u) got=0x%08X expected=0x%08X\n",
-                        sub, x, r, rowWords[x], expectedWord);
-                    allOk = false;
-                    break;
-                }
-            }
-        }
-        const D3D12_RANGE noWrite{0u, 0u};
-        rb->Unmap(0u, &noWrite);
-        return allOk;
-    };
-
-    const auto fillCpuSubLinear = [](
-        std::byte* base, const ScarlettTextureLayout& layout, UINT sub, uint32_t word) noexcept {
+    static void FillCpuSubLinear(
+        std::byte* base, const ScarlettTextureLayout& layout, UINT sub, uint32_t word) noexcept
+    {
         const UINT slice = sub / layout.mipLevels;
         const UINT mip = sub % layout.mipLevels;
         const auto& ml = layout.mips[mip];
@@ -4746,143 +4615,172 @@ bool RunR23UmaMemOracle(ID3D12Device& device)
                 row[x] = word;
             }
         }
-    };
+    }
 
-    const auto subByteRange = [](
-        const ScarlettTextureLayout& layout, UINT sub, UINT64& outOff, UINT64& outSpan) noexcept {
+    static void SubByteRange(
+        const ScarlettTextureLayout& layout, UINT sub, UINT64& outOff, UINT64& outSpan) noexcept
+    {
         const UINT slice = sub / layout.mipLevels;
         const UINT mip = sub % layout.mipLevels;
         const auto& ml = layout.mips[mip];
         outOff = static_cast<UINT64>(slice) * static_cast<UINT64>(layout.arrayStrideBytes) +
                  static_cast<UINT64>(ml.offsetBytes);
         outSpan = static_cast<UINT64>(layout.SubresourceBytes(ml));
-    };
+    }
+};
 
-    // Build a 64x64 2-Mip x 2-Slice RGBA8 texture (4 subresources: (s0,m0)=0, (s0,m1)=1, (s1,m0)=2, (s1,m1)=3).
-    D3D12_RESOURCE_DESC nativeTexDesc{};
-    nativeTexDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    nativeTexDesc.Width = 64ull;
-    nativeTexDesc.Height = 64u;
-    nativeTexDesc.DepthOrArraySize = 2u;
-    nativeTexDesc.MipLevels = 2u;
-    nativeTexDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    nativeTexDesc.SampleDesc = {1u, 0u};
-    nativeTexDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-    nativeTexDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+// Historical R23 Subtest 0 + (i): RO-guard DisarmRangeForReadback non-escalation and
+// multi-Mip/Slice partial Map/Unmap isolation preserving untouched subresources.
+bool RunUmaTexturePartialMapUnmapOracle(ID3D12Device& device)
+{
+    if (ScarlettReadOnlyPageGuard::IsEnabled()) {
+        auto& roGuard = ScarlettReadOnlyPageGuard::SharedInstance();
+        test_fixtures::ScopedVirtualAlloc rbPage;
+        CHECK(rbPage.Allocate(kPage, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        const uint64_t rbVa = rbPage.Address();
+        auto disarmOnExit = test_fixtures::MakeScopeExit([&]() noexcept {
+            roGuard.DisarmRange(rbVa, kPage);
+        });
+        for (int pass = 0; pass < 3; ++pass) {
+            uint64_t armedEp = 0ull;
+            CHECK(roGuard.TryArmPage(rbVa, 0ull, ScarlettReadOnlyPageGuard::kUnknownPfnSlot, armedEp));
+            CHECK(roGuard.QueryPageState(rbVa).armed);
+            roGuard.DisarmRangeForReadback(rbVa, kPage);
+            const auto st = roGuard.QueryPageState(rbVa);
+            CHECK(!st.armed && !st.backedOff && !st.faultCooldownActive && st.lastVehFaultEpoch <= armedEp);
+        }
+    }
 
-    D3D12_RESOURCE_DESC scarlettTexDesc = nativeTexDesc;
-    scarlettTexDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    UmaMappedTextureFixture env;
+    CHECK(env.Initialize(device));
 
-    ScarlettTextureLayout layout4{};
-    CHECK(ComputeScarlettTextureLayout(scarlettTexDesc, layout4) == S_OK);
-    CHECK(layout4.mipLevels == 2u && layout4.slices == 2u && layout4.totalSizeBytes > 0u);
-    const SIZE_T backing4Bytes = ((layout4.totalSizeBytes + kPage - 1u) / kPage) * kPage;
-
-    struct VFreeGuard {
-        void* p = nullptr;
-        ~VFreeGuard() noexcept { if (p) ::VirtualFree(p, 0u, MEM_RELEASE); }
-    };
-
-    // 1) Subtest (i): Multi-Mip + Array Slice partial Map/Unmap preserves untouched Mips/Slices.
-    void* mem1 = ::VirtualAlloc(nullptr, backing4Bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    CHECK(mem1 != nullptr);
-    VFreeGuard mem1Guard{mem1};
-    auto* bytes1 = static_cast<std::byte*>(mem1);
+    test_fixtures::ScopedVirtualAlloc mem1;
+    CHECK(mem1.Allocate(env.backing4Bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    auto* const bytes1 = mem1.StdBytes();
 
     ComPtr<ID3D12Resource> natTex1, proxy1;
-    CHECK(SUCCEEDED(device.CreateCommittedResource(
-        &defHeap, D3D12_HEAP_FLAG_NONE, &nativeTexDesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
-        IID_PPV_ARGS(natTex1.GetAddressOf()))));
-    CHECK(SUCCEEDED(ScarlettDevice::WrapScarlettResource(
-        &titleDevice, natTex1.Get(), mem1, backing4Bytes,
-        IID_PPV_ARGS(proxy1.GetAddressOf()), &scarlettTexDesc, true)));
+    CHECK(env.CreateWrapped(env.nativeTexDesc, env.scarlettTexDesc, mem1.Get(), env.backing4Bytes, natTex1, proxy1));
 
-    CHECK(seedGpuSub(natTex1.Get(), 0u, 0xAA000001u));
-    CHECK(seedGpuSub(natTex1.Get(), 1u, 0xAA000002u));
-    CHECK(seedGpuSub(natTex1.Get(), 2u, 0xAA000003u));
-    CHECK(seedGpuSub(natTex1.Get(), 3u, 0xAA000004u));
+    CHECK(env.SeedSub(natTex1.Get(), 0u, 0xAA000001u));
+    CHECK(env.SeedSub(natTex1.Get(), 1u, 0xAA000002u));
+    CHECK(env.SeedSub(natTex1.Get(), 2u, 0xAA000003u));
+    CHECK(env.SeedSub(natTex1.Get(), 3u, 0xAA000004u));
 
     // Pre-populate ALL 4 CPU subresources with conflicting values BEFORE Map.
-    fillCpuSubLinear(bytes1, layout4, 0u, 0xBB000001u);
-    fillCpuSubLinear(bytes1, layout4, 1u, 0xBB000002u);
-    fillCpuSubLinear(bytes1, layout4, 2u, 0xBB000003u);
-    fillCpuSubLinear(bytes1, layout4, 3u, 0xBB000004u);
+    UmaMappedTextureFixture::FillCpuSubLinear(bytes1, env.layout4, 0u, 0xBB000001u);
+    UmaMappedTextureFixture::FillCpuSubLinear(bytes1, env.layout4, 1u, 0xBB000002u);
+    UmaMappedTextureFixture::FillCpuSubLinear(bytes1, env.layout4, 2u, 0xBB000003u);
+    UmaMappedTextureFixture::FillCpuSubLinear(bytes1, env.layout4, 3u, 0xBB000004u);
 
-    UINT64 sub0Off = 0ull, sub0Span = 0ull, sub1Off = 0ull, sub1Span = 0ull;
-    UINT64 sub2Off = 0ull, sub2Span = 0ull, sub3Off = 0ull, sub3Span = 0ull;
-    subByteRange(layout4, 0u, sub0Off, sub0Span);
-    subByteRange(layout4, 1u, sub1Off, sub1Span);
-    subByteRange(layout4, 2u, sub2Off, sub2Span);
-    subByteRange(layout4, 3u, sub3Off, sub3Span);
+    UINT64 sub2Off = 0ull, sub2Span = 0ull;
+    UmaMappedTextureFixture::SubByteRange(env.layout4, 2u, sub2Off, sub2Span);
 
     auto& xcrdapi = srv_backing::XcrdapiDirtyRangeTracker::Instance();
     const uint64_t epBeforeSub2 = xcrdapi.CurrentEpoch();
 
-    // (i-a) Map/Unmap ONLY Slice 1 Mip 0 (sub 2) -> ONLY sub 2 updates on GPU; subs 0,1,3 preserved!
+    // (a) Map/Unmap ONLY Slice 1 Mip 0 (sub 2) -> ONLY sub 2 updates on GPU; subs 0,1,3 preserved!
     void* mappedPtr = nullptr;
     const D3D12_RANGE wrSub2{0u, static_cast<SIZE_T>(sub2Span)};
-    CHECK(SUCCEEDED(proxy1->Map(2u, nullptr, &mappedPtr)) && mappedPtr == mem1);
-    fillCpuSubLinear(bytes1, layout4, 2u, 0xCC222222u);
+    CHECK(SUCCEEDED(proxy1->Map(2u, nullptr, &mappedPtr)) && mappedPtr == mem1.Get());
+    UmaMappedTextureFixture::FillCpuSubLinear(bytes1, env.layout4, 2u, 0xCC222222u);
     proxy1->Unmap(2u, &wrSub2);
-    CHECK(verifyGpuSub(natTex1.Get(), 0u, 0xAA000001u));
-    CHECK(verifyGpuSub(natTex1.Get(), 1u, 0xAA000002u));
-    CHECK(verifyGpuSub(natTex1.Get(), 2u, 0xCC222222u));
-    CHECK(verifyGpuSub(natTex1.Get(), 3u, 0xAA000004u));
-    const UINT64 mem1Va = static_cast<UINT64>(reinterpret_cast<uintptr_t>(mem1));
+    CHECK(env.VerifySub(natTex1.Get(), 0u, 0xAA000001u));
+    CHECK(env.VerifySub(natTex1.Get(), 1u, 0xAA000002u));
+    CHECK(env.VerifySub(natTex1.Get(), 2u, 0xCC222222u));
+    CHECK(env.VerifySub(natTex1.Get(), 3u, 0xAA000004u));
+    const UINT64 mem1Va = mem1.Address();
     CHECK(xcrdapi.CurrentEpoch() > epBeforeSub2);
     CHECK(xcrdapi.WasRangeWrittenSince(mem1Va + sub2Off, sub2Span, epBeforeSub2));
 
-    // (i-b) Explicit sub-0 byte range [0, 64) updates ONLY sub 0; subs 1,2,3 preserved!
+    // (b) Explicit sub-0 byte range [0, 64) updates ONLY sub 0; subs 1,2,3 preserved!
     const D3D12_RANGE wrSub0Small{0u, 64u};
-    CHECK(SUCCEEDED(proxy1->Map(0u, nullptr, &mappedPtr)) && mappedPtr == mem1);
-    fillCpuSubLinear(bytes1, layout4, 0u, 0xCC000000u);
+    CHECK(SUCCEEDED(proxy1->Map(0u, nullptr, &mappedPtr)) && mappedPtr == mem1.Get());
+    UmaMappedTextureFixture::FillCpuSubLinear(bytes1, env.layout4, 0u, 0xCC000000u);
     proxy1->Unmap(0u, &wrSub0Small);
-    CHECK(verifyGpuSub(natTex1.Get(), 0u, 0xCC000000u));
-    CHECK(verifyGpuSub(natTex1.Get(), 1u, 0xAA000002u));
-    CHECK(verifyGpuSub(natTex1.Get(), 2u, 0xCC222222u));
-    CHECK(verifyGpuSub(natTex1.Get(), 3u, 0xAA000004u));
+    CHECK(env.VerifySub(natTex1.Get(), 0u, 0xCC000000u));
+    CHECK(env.VerifySub(natTex1.Get(), 1u, 0xAA000002u));
+    CHECK(env.VerifySub(natTex1.Get(), 2u, 0xCC222222u));
+    CHECK(env.VerifySub(natTex1.Get(), 3u, 0xAA000004u));
 
-    // (i-c) Explicit empty read-only range {0,0} on sub 1 MUST NOT upload!
+    // (c) Explicit empty read-only range {0,0} on sub 1 MUST NOT upload!
     const D3D12_RANGE emptyRange{0u, 0u};
-    CHECK(SUCCEEDED(proxy1->Map(1u, nullptr, &mappedPtr)) && mappedPtr == mem1);
-    fillCpuSubLinear(bytes1, layout4, 1u, 0xDEADBEEFu);
+    CHECK(SUCCEEDED(proxy1->Map(1u, nullptr, &mappedPtr)) && mappedPtr == mem1.Get());
+    UmaMappedTextureFixture::FillCpuSubLinear(bytes1, env.layout4, 1u, 0xDEADBEEFu);
     proxy1->Unmap(1u, &emptyRange);
-    CHECK(verifyGpuSub(natTex1.Get(), 1u, 0xAA000002u));
+    CHECK(env.VerifySub(natTex1.Get(), 1u, 0xAA000002u));
 
-    // (i-d) Unbounded Unmap(0, nullptr) after editing ONLY sub 0 MUST NOT upload untouched sub 1 (0xDEADBEEF)!
-    CHECK(SUCCEEDED(proxy1->Map(0u, nullptr, &mappedPtr)) && mappedPtr == mem1);
-    fillCpuSubLinear(bytes1, layout4, 0u, 0xDD000000u);
+    // (d) Unbounded Unmap(0, nullptr) after editing ONLY sub 0 MUST NOT upload untouched sub 1 (0xDEADBEEF)!
+    CHECK(SUCCEEDED(proxy1->Map(0u, nullptr, &mappedPtr)) && mappedPtr == mem1.Get());
+    UmaMappedTextureFixture::FillCpuSubLinear(bytes1, env.layout4, 0u, 0xDD000000u);
     proxy1->Unmap(0u, nullptr);
-    CHECK(verifyGpuSub(natTex1.Get(), 0u, 0xDD000000u));
-    CHECK(verifyGpuSub(natTex1.Get(), 1u, 0xAA000002u));
-    CHECK(verifyGpuSub(natTex1.Get(), 2u, 0xCC222222u));
-    CHECK(verifyGpuSub(natTex1.Get(), 3u, 0xAA000004u));
+    CHECK(env.VerifySub(natTex1.Get(), 0u, 0xDD000000u));
+    CHECK(env.VerifySub(natTex1.Get(), 1u, 0xAA000002u));
+    CHECK(env.VerifySub(natTex1.Get(), 2u, 0xCC222222u));
+    CHECK(env.VerifySub(natTex1.Get(), 3u, 0xAA000004u));
 
-    // 2) Subtest (ii): Explicit CPU zero-fill overwrites stale non-zero GPU data vs unbacked streaming zero skip.
-    // (ii-a) Untouched zero sub 3 with Unmap(3, nullptr) MUST skip upload and preserve GPU 0xAA000004!
-    fillCpuSubLinear(bytes1, layout4, 3u, 0x00000000u);
-    CHECK(SUCCEEDED(proxy1->Map(3u, nullptr, &mappedPtr)) && mappedPtr == mem1);
+    std::puts("PASS: UMA texture partial multi-Mip/Slice Map/Unmap & RO-guard DisarmRangeForReadback verified");
+    return true;
+}
+
+// Historical R23 Subtest (ii): Explicit CPU zero-fill overwrites stale non-zero GPU data
+// while untouched zero subresources and unbacked MEM_RESERVE streaming pages skip upload safely.
+bool RunUmaTextureExplicitZeroAndReserveSkipOracle(ID3D12Device& device)
+{
+    UmaMappedTextureFixture env;
+    CHECK(env.Initialize(device));
+
+    test_fixtures::ScopedVirtualAlloc mem1;
+    CHECK(mem1.Allocate(env.backing4Bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    auto* const bytes1 = mem1.StdBytes();
+
+    ComPtr<ID3D12Resource> natTex1, proxy1;
+    CHECK(env.CreateWrapped(env.nativeTexDesc, env.scarlettTexDesc, mem1.Get(), env.backing4Bytes, natTex1, proxy1));
+
+    CHECK(env.SeedSub(natTex1.Get(), 0u, 0xAA000001u));
+    CHECK(env.SeedSub(natTex1.Get(), 1u, 0xAA000002u));
+    CHECK(env.SeedSub(natTex1.Get(), 2u, 0xAA000003u));
+    CHECK(env.SeedSub(natTex1.Get(), 3u, 0xAA000004u));
+
+    UINT64 sub2Off = 0ull, sub2Span = 0ull, sub3Off = 0ull, sub3Span = 0ull;
+    UmaMappedTextureFixture::SubByteRange(env.layout4, 2u, sub2Off, sub2Span);
+    UmaMappedTextureFixture::SubByteRange(env.layout4, 3u, sub3Off, sub3Span);
+    (void)sub2Off;
+    (void)sub3Off;
+
+    // Seed CPU-uploaded non-zero state on sub 0 and sub 2 before testing zero transitions.
+    void* mappedPtr = nullptr;
+    const D3D12_RANGE wrSub2{0u, static_cast<SIZE_T>(sub2Span)};
+    CHECK(SUCCEEDED(proxy1->Map(2u, nullptr, &mappedPtr)) && mappedPtr == mem1.Get());
+    UmaMappedTextureFixture::FillCpuSubLinear(bytes1, env.layout4, 2u, 0xCC222222u);
+    proxy1->Unmap(2u, &wrSub2);
+    CHECK(SUCCEEDED(proxy1->Map(0u, nullptr, &mappedPtr)) && mappedPtr == mem1.Get());
+    UmaMappedTextureFixture::FillCpuSubLinear(bytes1, env.layout4, 0u, 0xDD000000u);
+    proxy1->Unmap(0u, nullptr);
+
+    // (a) Untouched zero sub 3 with Unmap(3, nullptr) MUST skip upload and preserve GPU 0xAA000004!
+    UmaMappedTextureFixture::FillCpuSubLinear(bytes1, env.layout4, 3u, 0x00000000u);
+    CHECK(SUCCEEDED(proxy1->Map(3u, nullptr, &mappedPtr)) && mappedPtr == mem1.Get());
     proxy1->Unmap(3u, nullptr);
-    CHECK(verifyGpuSub(natTex1.Get(), 3u, 0xAA000004u));
+    CHECK(env.VerifySub(natTex1.Get(), 3u, 0xAA000004u));
 
-    // (ii-b) Explicit written range on zero-filled sub 3 MUST overwrite stale GPU 0xAA000004 with 0x00000000!
+    // (b) Explicit written range on zero-filled sub 3 MUST overwrite stale GPU 0xAA000004 with 0x00000000!
     const D3D12_RANGE wrSub3{0u, static_cast<SIZE_T>(sub3Span)};
-    CHECK(SUCCEEDED(proxy1->Map(3u, nullptr, &mappedPtr)) && mappedPtr == mem1);
-    fillCpuSubLinear(bytes1, layout4, 3u, 0x00000000u);
+    CHECK(SUCCEEDED(proxy1->Map(3u, nullptr, &mappedPtr)) && mappedPtr == mem1.Get());
+    UmaMappedTextureFixture::FillCpuSubLinear(bytes1, env.layout4, 3u, 0x00000000u);
     proxy1->Unmap(3u, &wrSub3);
-    CHECK(verifyGpuSub(natTex1.Get(), 0u, 0xDD000000u));
-    CHECK(verifyGpuSub(natTex1.Get(), 1u, 0xAA000002u));
-    CHECK(verifyGpuSub(natTex1.Get(), 2u, 0xCC222222u));
-    CHECK(verifyGpuSub(natTex1.Get(), 3u, 0x00000000u));
+    CHECK(env.VerifySub(natTex1.Get(), 0u, 0xDD000000u));
+    CHECK(env.VerifySub(natTex1.Get(), 1u, 0xAA000002u));
+    CHECK(env.VerifySub(natTex1.Get(), 2u, 0xCC222222u));
+    CHECK(env.VerifySub(natTex1.Get(), 3u, 0x00000000u));
 
-    // (ii-c) Transitioning previously CPU-uploaded non-zero sub 2 -> all-zero via Unmap(2, nullptr) MUST upload zeros!
-    CHECK(SUCCEEDED(proxy1->Map(2u, nullptr, &mappedPtr)) && mappedPtr == mem1);
-    fillCpuSubLinear(bytes1, layout4, 2u, 0x00000000u);
+    // (c) Transitioning previously CPU-uploaded non-zero sub 2 -> all-zero via Unmap(2, nullptr) MUST upload zeros!
+    CHECK(SUCCEEDED(proxy1->Map(2u, nullptr, &mappedPtr)) && mappedPtr == mem1.Get());
+    UmaMappedTextureFixture::FillCpuSubLinear(bytes1, env.layout4, 2u, 0x00000000u);
     proxy1->Unmap(2u, nullptr);
-    CHECK(verifyGpuSub(natTex1.Get(), 2u, 0x00000000u));
+    CHECK(env.VerifySub(natTex1.Get(), 2u, 0x00000000u));
 
-    // (ii-d) Unbacked MEM_RESERVE streaming page skip: Slice 0 is MEM_RESERVE (unbacked), Slice 1 is MEM_COMMIT.
-    D3D12_RESOURCE_DESC streamNativeDesc = nativeTexDesc;
+    // (d) Unbacked MEM_RESERVE streaming page skip: Slice 0 is MEM_RESERVE (unbacked), Slice 1 is MEM_COMMIT.
+    D3D12_RESOURCE_DESC streamNativeDesc = env.nativeTexDesc;
     streamNativeDesc.Width = 128ull;
     streamNativeDesc.Height = 128u;
     streamNativeDesc.DepthOrArraySize = 2u;
@@ -4893,53 +4791,62 @@ bool RunR23UmaMemOracle(ID3D12Device& device)
     CHECK(ComputeScarlettTextureLayout(streamScarlettDesc, streamLayout) == S_OK);
     CHECK(streamLayout.arrayStrideBytes == kPage && streamLayout.totalSizeBytes == 2u * kPage);
 
-    void* sparseMem = ::VirtualAlloc(nullptr, 2u * kPage, MEM_RESERVE, PAGE_NOACCESS);
-    CHECK(sparseMem != nullptr);
-    VFreeGuard sparseGuard{sparseMem};
+    test_fixtures::ScopedVirtualAlloc sparseMem;
+    CHECK(sparseMem.Allocate(2u * kPage, MEM_RESERVE, PAGE_NOACCESS));
     // Commit ONLY Slice 1 [kPage .. 2*kPage), leaving Slice 0 [0 .. kPage) as MEM_RESERVE unbacked!
-    CHECK(::VirtualAlloc(static_cast<std::byte*>(sparseMem) + kPage, kPage, MEM_COMMIT, PAGE_READWRITE) != nullptr);
+    CHECK(::VirtualAlloc(sparseMem.StdBytes() + kPage, kPage, MEM_COMMIT, PAGE_READWRITE) != nullptr);
 
     ComPtr<ID3D12Resource> natStreamTex, streamProxy;
-    CHECK(SUCCEEDED(device.CreateCommittedResource(
-        &defHeap, D3D12_HEAP_FLAG_NONE, &streamNativeDesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
-        IID_PPV_ARGS(natStreamTex.GetAddressOf()))));
-    CHECK(SUCCEEDED(ScarlettDevice::WrapScarlettResource(
-        &titleDevice, natStreamTex.Get(), sparseMem, 2u * kPage,
-        IID_PPV_ARGS(streamProxy.GetAddressOf()), &streamScarlettDesc, true)));
-    CHECK(seedGpuSub(natStreamTex.Get(), 0u, 0x55550001u));
-    CHECK(seedGpuSub(natStreamTex.Get(), 1u, 0x55550002u));
+    CHECK(env.CreateWrapped(streamNativeDesc, streamScarlettDesc, sparseMem.Get(), 2u * kPage, natStreamTex, streamProxy));
+    CHECK(env.SeedSub(natStreamTex.Get(), 0u, 0x55550001u));
+    CHECK(env.SeedSub(natStreamTex.Get(), 1u, 0x55550002u));
 
     // Unmap on unbacked MEM_RESERVE Slice 0 must NOT crash and must preserve GPU 0x55550001!
     const D3D12_RANGE wrPage{0u, static_cast<SIZE_T>(kPage)};
-    CHECK(SUCCEEDED(streamProxy->Map(0u, nullptr, &mappedPtr)) && mappedPtr == sparseMem);
+    CHECK(SUCCEEDED(streamProxy->Map(0u, nullptr, &mappedPtr)) && mappedPtr == sparseMem.Get());
     streamProxy->Unmap(0u, &wrPage);
-    CHECK(verifyGpuSub(natStreamTex.Get(), 0u, 0x55550001u));
+    CHECK(env.VerifySub(natStreamTex.Get(), 0u, 0x55550001u));
 
     // Map/Unmap on committed Slice 1 MUST upload 0x66660002 while unbacked Slice 0 stays 0x55550001!
-    CHECK(SUCCEEDED(streamProxy->Map(1u, nullptr, &mappedPtr)) && mappedPtr == sparseMem);
-    fillCpuSubLinear(static_cast<std::byte*>(sparseMem), streamLayout, 1u, 0x66660002u);
+    CHECK(SUCCEEDED(streamProxy->Map(1u, nullptr, &mappedPtr)) && mappedPtr == sparseMem.Get());
+    UmaMappedTextureFixture::FillCpuSubLinear(sparseMem.StdBytes(), streamLayout, 1u, 0x66660002u);
     streamProxy->Unmap(1u, &wrPage);
-    CHECK(verifyGpuSub(natStreamTex.Get(), 0u, 0x55550001u));
-    CHECK(verifyGpuSub(natStreamTex.Get(), 1u, 0x66660002u));
+    CHECK(env.VerifySub(natStreamTex.Get(), 0u, 0x55550001u));
+    CHECK(env.VerifySub(natStreamTex.Get(), 1u, 0x66660002u));
 
-    // 3) Subtest (iii): Concurrent Map/Unmap across subresources and threads + nested Map/Unmap ranges.
-    void* memConc = ::VirtualAlloc(nullptr, backing4Bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    CHECK(memConc != nullptr);
-    VFreeGuard memConcGuard{memConc};
-    auto* bytesConc = static_cast<std::byte*>(memConc);
+    std::puts("PASS: UMA texture explicit zero-fill vs untouched-zero and MEM_RESERVE streaming skip verified");
+    return true;
+}
+
+// Historical R23 Subtest (iii): Concurrent Map/Unmap across subresources and threads + nested Map/Unmap ranges.
+bool RunUmaTextureConcurrentMapUnmapOracle(ID3D12Device& device)
+{
+    UmaMappedTextureFixture env;
+    CHECK(env.Initialize(device));
+
+    test_fixtures::ScopedVirtualAlloc memConc;
+    CHECK(memConc.Allocate(env.backing4Bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    auto* const bytesConc = memConc.StdBytes();
 
     ComPtr<ID3D12Resource> natConcTex, concProxy;
-    CHECK(SUCCEEDED(device.CreateCommittedResource(
-        &defHeap, D3D12_HEAP_FLAG_NONE, &nativeTexDesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
-        IID_PPV_ARGS(natConcTex.GetAddressOf()))));
-    CHECK(SUCCEEDED(ScarlettDevice::WrapScarlettResource(
-        &titleDevice, natConcTex.Get(), memConc, backing4Bytes,
-        IID_PPV_ARGS(concProxy.GetAddressOf()), &scarlettTexDesc, true)));
-    CHECK(seedGpuSub(natConcTex.Get(), 0u, 0x11110000u));
-    CHECK(seedGpuSub(natConcTex.Get(), 1u, 0x11110001u));
-    CHECK(seedGpuSub(natConcTex.Get(), 2u, 0x11110002u));
-    CHECK(seedGpuSub(natConcTex.Get(), 3u, 0x11110003u));
+    CHECK(env.CreateWrapped(env.nativeTexDesc, env.scarlettTexDesc, memConc.Get(), env.backing4Bytes, natConcTex, concProxy));
+    CHECK(env.SeedSub(natConcTex.Get(), 0u, 0x11110000u));
+    CHECK(env.SeedSub(natConcTex.Get(), 1u, 0x11110001u));
+    CHECK(env.SeedSub(natConcTex.Get(), 2u, 0x11110002u));
+    CHECK(env.SeedSub(natConcTex.Get(), 3u, 0x11110003u));
 
+    UINT64 sub0Off = 0ull, sub0Span = 0ull, sub1Off = 0ull, sub1Span = 0ull;
+    UINT64 sub2Off = 0ull, sub2Span = 0ull, sub3Off = 0ull, sub3Span = 0ull;
+    UmaMappedTextureFixture::SubByteRange(env.layout4, 0u, sub0Off, sub0Span);
+    UmaMappedTextureFixture::SubByteRange(env.layout4, 1u, sub1Off, sub1Span);
+    UmaMappedTextureFixture::SubByteRange(env.layout4, 2u, sub2Off, sub2Span);
+    UmaMappedTextureFixture::SubByteRange(env.layout4, 3u, sub3Off, sub3Span);
+    (void)sub0Off;
+    (void)sub1Off;
+    (void)sub2Off;
+    (void)sub3Off;
+
+    const D3D12_RANGE emptyRange{0u, 0u};
     std::atomic<int> startGate{0};
     std::atomic<bool> t2Opened{false};
     std::atomic<bool> t0DoneUnbounded{false};
@@ -4950,15 +4857,15 @@ bool RunR23UmaMemOracle(ID3D12Device& device)
     threads[2] = std::thread([&]() {
         while (startGate.load(std::memory_order_acquire) == 0) {}
         void* p = nullptr;
-        if (FAILED(concProxy->Map(2u, nullptr, &p)) || p != memConc) {
+        if (FAILED(concProxy->Map(2u, nullptr, &p)) || p != memConc.Get()) {
             concOk.store(false, std::memory_order_relaxed);
             t2Opened.store(true, std::memory_order_release);
             return;
         }
-        fillCpuSubLinear(bytesConc, layout4, 2u, 0xBAD22222u);
+        UmaMappedTextureFixture::FillCpuSubLinear(bytesConc, env.layout4, 2u, 0xBAD22222u);
         t2Opened.store(true, std::memory_order_release);
         while (!t0DoneUnbounded.load(std::memory_order_acquire)) {}
-        fillCpuSubLinear(bytesConc, layout4, 2u, 0x72000002u);
+        UmaMappedTextureFixture::FillCpuSubLinear(bytesConc, env.layout4, 2u, 0x72000002u);
         const D3D12_RANGE wr{0u, static_cast<SIZE_T>(sub2Span)};
         concProxy->Unmap(2u, &wr);
     });
@@ -4966,20 +4873,20 @@ bool RunR23UmaMemOracle(ID3D12Device& device)
         while (startGate.load(std::memory_order_acquire) == 0) {}
         while (!t2Opened.load(std::memory_order_acquire)) {}
         void* p = nullptr;
-        if (FAILED(concProxy->Map(0u, nullptr, &p)) || p != memConc) {
+        if (FAILED(concProxy->Map(0u, nullptr, &p)) || p != memConc.Get()) {
             concOk.store(false, std::memory_order_relaxed);
             t0DoneUnbounded.store(true, std::memory_order_release);
             return;
         }
-        fillCpuSubLinear(bytesConc, layout4, 0u, 0x70000000u);
+        UmaMappedTextureFixture::FillCpuSubLinear(bytesConc, env.layout4, 0u, 0x70000000u);
         concProxy->Unmap(0u, nullptr);
         t0DoneUnbounded.store(true, std::memory_order_release);
         for (uint32_t iter = 1u; iter <= 3u; ++iter) {
-            if (FAILED(concProxy->Map(0u, nullptr, &p)) || p != memConc) {
+            if (FAILED(concProxy->Map(0u, nullptr, &p)) || p != memConc.Get()) {
                 concOk.store(false, std::memory_order_relaxed);
                 return;
             }
-            fillCpuSubLinear(bytesConc, layout4, 0u, 0x70000000u | iter);
+            UmaMappedTextureFixture::FillCpuSubLinear(bytesConc, env.layout4, 0u, 0x70000000u | iter);
             const D3D12_RANGE wr{0u, static_cast<SIZE_T>(sub0Span)};
             concProxy->Unmap(0u, &wr);
         }
@@ -4990,11 +4897,11 @@ bool RunR23UmaMemOracle(ID3D12Device& device)
         void* pA = nullptr;
         void* pB = nullptr;
         if (FAILED(concProxy->Map(1u, nullptr, &pA)) || FAILED(concProxy->Map(1u, nullptr, &pB)) ||
-            pA != memConc || pB != memConc) {
+            pA != memConc.Get() || pB != memConc.Get()) {
             concOk.store(false, std::memory_order_relaxed);
             return;
         }
-        fillCpuSubLinear(bytesConc, layout4, 1u, 0x71000001u);
+        UmaMappedTextureFixture::FillCpuSubLinear(bytesConc, env.layout4, 1u, 0x71000001u);
         const D3D12_RANGE wr{0u, static_cast<SIZE_T>(sub1Span)};
         concProxy->Unmap(1u, &wr);
         concProxy->Unmap(1u, &emptyRange);
@@ -5003,11 +4910,11 @@ bool RunR23UmaMemOracle(ID3D12Device& device)
         while (startGate.load(std::memory_order_acquire) == 0) {}
         void* p = nullptr;
         for (uint32_t iter = 0u; iter <= 3u; ++iter) {
-            if (FAILED(concProxy->Map(3u, nullptr, &p)) || p != memConc) {
+            if (FAILED(concProxy->Map(3u, nullptr, &p)) || p != memConc.Get()) {
                 concOk.store(false, std::memory_order_relaxed);
                 return;
             }
-            fillCpuSubLinear(bytesConc, layout4, 3u, 0x73000000u | iter);
+            UmaMappedTextureFixture::FillCpuSubLinear(bytesConc, env.layout4, 3u, 0x73000000u | iter);
             const D3D12_RANGE wr{0u, static_cast<SIZE_T>(sub3Span)};
             concProxy->Unmap(3u, &wr);
         }
@@ -5015,122 +4922,126 @@ bool RunR23UmaMemOracle(ID3D12Device& device)
     startGate.store(1, std::memory_order_release);
     for (auto& th : threads) th.join();
     CHECK(concOk.load(std::memory_order_acquire));
-    CHECK(verifyGpuSub(natConcTex.Get(), 0u, 0x70000003u));
-    CHECK(verifyGpuSub(natConcTex.Get(), 1u, 0x71000001u));
-    CHECK(verifyGpuSub(natConcTex.Get(), 2u, 0x72000002u));
-    CHECK(verifyGpuSub(natConcTex.Get(), 3u, 0x73000003u));
+    CHECK(env.VerifySub(natConcTex.Get(), 0u, 0x70000003u));
+    CHECK(env.VerifySub(natConcTex.Get(), 1u, 0x71000001u));
+    CHECK(env.VerifySub(natConcTex.Get(), 2u, 0x72000002u));
+    CHECK(env.VerifySub(natConcTex.Get(), 3u, 0x73000003u));
 
-    // 4) Subtest (iv): GPU-owned subresource protection (no clobber from unbounded Unmap OR
-    //    from explicitWriteRange on an unrelated subresource; surgical ClearWrittenRange on whole-resource mark).
-    void* memGpu = ::VirtualAlloc(nullptr, backing4Bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    CHECK(memGpu != nullptr);
-    VFreeGuard memGpuGuard{memGpu};
-    auto* bytesGpu = static_cast<std::byte*>(memGpu);
+    std::puts("PASS: UMA texture concurrent multi-thread and nested Map/Unmap GPU readback verified");
+    return true;
+}
+
+// Historical R23 Subtest (iv): GPU-owned subresource protection (no clobber from unbounded Unmap OR
+// from explicitWriteRange on an unrelated subresource; surgical ClearWrittenRange on whole-resource mark;
+// ALLOW_RENDER_TARGET Map/Unmap upload suppression).
+bool RunUmaTextureGpuOwnedProtectionOracle(ID3D12Device& device)
+{
+    UmaMappedTextureFixture env;
+    CHECK(env.Initialize(device));
+
+    test_fixtures::ScopedVirtualAlloc memGpu;
+    CHECK(memGpu.Allocate(env.backing4Bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    auto* const bytesGpu = memGpu.StdBytes();
 
     ComPtr<ID3D12Resource> natGpuTex, gpuProxy;
-    CHECK(SUCCEEDED(device.CreateCommittedResource(
-        &defHeap, D3D12_HEAP_FLAG_NONE, &nativeTexDesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
-        IID_PPV_ARGS(natGpuTex.GetAddressOf()))));
-    CHECK(SUCCEEDED(ScarlettDevice::WrapScarlettResource(
-        &titleDevice, natGpuTex.Get(), memGpu, backing4Bytes,
-        IID_PPV_ARGS(gpuProxy.GetAddressOf()), &scarlettTexDesc, true)));
-    CHECK(seedGpuSub(natGpuTex.Get(), 0u, 0x90000000u));
-    CHECK(seedGpuSub(natGpuTex.Get(), 1u, 0x90000001u));
-    CHECK(seedGpuSub(natGpuTex.Get(), 2u, 0x90000002u));
-    CHECK(seedGpuSub(natGpuTex.Get(), 3u, 0x90000003u));
+    CHECK(env.CreateWrapped(env.nativeTexDesc, env.scarlettTexDesc, memGpu.Get(), env.backing4Bytes, natGpuTex, gpuProxy));
+    CHECK(env.SeedSub(natGpuTex.Get(), 0u, 0x90000000u));
+    CHECK(env.SeedSub(natGpuTex.Get(), 1u, 0x90000001u));
+    CHECK(env.SeedSub(natGpuTex.Get(), 2u, 0x90000002u));
+    CHECK(env.SeedSub(natGpuTex.Get(), 3u, 0x90000003u));
+
+    UINT64 sub0Off = 0ull, sub0Span = 0ull, sub1Off = 0ull, sub1Span = 0ull;
+    UINT64 sub2Off = 0ull, sub2Span = 0ull, sub3Off = 0ull, sub3Span = 0ull;
+    UmaMappedTextureFixture::SubByteRange(env.layout4, 0u, sub0Off, sub0Span);
+    UmaMappedTextureFixture::SubByteRange(env.layout4, 1u, sub1Off, sub1Span);
+    UmaMappedTextureFixture::SubByteRange(env.layout4, 2u, sub2Off, sub2Span);
+    UmaMappedTextureFixture::SubByteRange(env.layout4, 3u, sub3Off, sub3Span);
 
     auto& gpuTracker = GpuWrittenResourceTracker::Instance();
-    struct TrackerRetireGuard {
-        ID3D12Resource* res = nullptr;
-        ~TrackerRetireGuard() noexcept {
-            if (res) GpuWrittenResourceTracker::Instance().RetireNativeResource(res);
-        }
-    } gpuTexRetire{natGpuTex.Get()};
+    gpuTracker.RetireNativeResource(natGpuTex.Get());
+    auto gpuTexRetire = test_fixtures::MakeScopeExit([&]() noexcept {
+        gpuTracker.RetireNativeResource(natGpuTex.Get());
+    });
     gpuTracker.MarkWritten(natGpuTex.Get(), sub1Off, sub1Off + sub1Span);
 
-    // (iv-a) Unbounded Unmap(1, nullptr) on GPU-owned sub 1 MUST NOT overwrite GPU 0x90000001!
-    CHECK(SUCCEEDED(gpuProxy->Map(1u, nullptr, &mappedPtr)) && mappedPtr == memGpu);
-    fillCpuSubLinear(bytesGpu, layout4, 1u, 0xBAD00001u);
+    // (a) Unbounded Unmap(1, nullptr) on GPU-owned sub 1 MUST NOT overwrite GPU 0x90000001!
+    void* mappedPtr = nullptr;
+    CHECK(SUCCEEDED(gpuProxy->Map(1u, nullptr, &mappedPtr)) && mappedPtr == memGpu.Get());
+    UmaMappedTextureFixture::FillCpuSubLinear(bytesGpu, env.layout4, 1u, 0xBAD00001u);
     gpuProxy->Unmap(1u, nullptr);
-    CHECK(verifyGpuSub(natGpuTex.Get(), 1u, 0x90000001u));
+    CHECK(env.VerifySub(natGpuTex.Get(), 1u, 0x90000001u));
     CHECK(gpuTracker.IsRangeWritten(natGpuTex.Get(), sub1Off, sub1Span));
 
-    // (iv-b) Explicit written range on sub 0 spanning the WHOLE texture MUST upload CPU-owned subs 0,2
-    //        while NEVER bypassing GPU ownership on unrelated GPU-owned sub 1!
-    const D3D12_RANGE wrAll{0u, static_cast<SIZE_T>(layout4.totalSizeBytes)};
-    CHECK(SUCCEEDED(gpuProxy->Map(0u, nullptr, &mappedPtr)) && mappedPtr == memGpu);
-    fillCpuSubLinear(bytesGpu, layout4, 0u, 0x44440000u);
-    fillCpuSubLinear(bytesGpu, layout4, 1u, 0xBAD00001u);
-    fillCpuSubLinear(bytesGpu, layout4, 2u, 0x44440002u);
-    fillCpuSubLinear(bytesGpu, layout4, 3u, 0x44440003u);
+    // (b) Explicit written range on sub 0 spanning the WHOLE texture MUST upload CPU-owned subs 0,2,3
+    //     while NEVER bypassing GPU ownership on unrelated GPU-owned sub 1!
+    const D3D12_RANGE wrAll{0u, static_cast<SIZE_T>(env.layout4.totalSizeBytes)};
+    CHECK(SUCCEEDED(gpuProxy->Map(0u, nullptr, &mappedPtr)) && mappedPtr == memGpu.Get());
+    UmaMappedTextureFixture::FillCpuSubLinear(bytesGpu, env.layout4, 0u, 0x44440000u);
+    UmaMappedTextureFixture::FillCpuSubLinear(bytesGpu, env.layout4, 1u, 0xBAD00001u);
+    UmaMappedTextureFixture::FillCpuSubLinear(bytesGpu, env.layout4, 2u, 0x44440002u);
+    UmaMappedTextureFixture::FillCpuSubLinear(bytesGpu, env.layout4, 3u, 0x44440003u);
     gpuProxy->Unmap(0u, &wrAll);
-    CHECK(verifyGpuSub(natGpuTex.Get(), 0u, 0x44440000u));
-    CHECK(verifyGpuSub(natGpuTex.Get(), 1u, 0x90000001u));
-    CHECK(verifyGpuSub(natGpuTex.Get(), 2u, 0x44440002u));
-    CHECK(verifyGpuSub(natGpuTex.Get(), 3u, 0x44440003u));
+    CHECK(env.VerifySub(natGpuTex.Get(), 0u, 0x44440000u));
+    CHECK(env.VerifySub(natGpuTex.Get(), 1u, 0x90000001u));
+    CHECK(env.VerifySub(natGpuTex.Get(), 2u, 0x44440002u));
+    CHECK(env.VerifySub(natGpuTex.Get(), 3u, 0x44440003u));
     CHECK(gpuTracker.IsRangeWritten(natGpuTex.Get(), sub1Off, sub1Span));
 
-    // (iv-c) Whole-resource GPU-written mark: explicit write directly on sub 0 reclaims ONLY sub 0,
-    //        leaving subs 1,2,3 GPU-owned and untouched!
-    CHECK(seedGpuSub(natGpuTex.Get(), 0u, 0x88000000u));
-    CHECK(seedGpuSub(natGpuTex.Get(), 1u, 0x88000001u));
-    CHECK(seedGpuSub(natGpuTex.Get(), 2u, 0x88000002u));
-    CHECK(seedGpuSub(natGpuTex.Get(), 3u, 0x88000003u));
+    // (c) Whole-resource GPU-written mark: explicit write directly on sub 0 reclaims ONLY sub 0,
+    //     leaving subs 1,2,3 GPU-owned and untouched!
+    CHECK(env.SeedSub(natGpuTex.Get(), 0u, 0x88000000u));
+    CHECK(env.SeedSub(natGpuTex.Get(), 1u, 0x88000001u));
+    CHECK(env.SeedSub(natGpuTex.Get(), 2u, 0x88000002u));
+    CHECK(env.SeedSub(natGpuTex.Get(), 3u, 0x88000003u));
     gpuTracker.MarkWritten(natGpuTex.Get(), 0ull, UINT64_MAX);
     const D3D12_RANGE wrSub0{0u, static_cast<SIZE_T>(sub0Span)};
-    CHECK(SUCCEEDED(gpuProxy->Map(0u, nullptr, &mappedPtr)) && mappedPtr == memGpu);
-    fillCpuSubLinear(bytesGpu, layout4, 0u, 0x55550000u);
+    CHECK(SUCCEEDED(gpuProxy->Map(0u, nullptr, &mappedPtr)) && mappedPtr == memGpu.Get());
+    UmaMappedTextureFixture::FillCpuSubLinear(bytesGpu, env.layout4, 0u, 0x55550000u);
     gpuProxy->Unmap(0u, &wrSub0);
-    CHECK(verifyGpuSub(natGpuTex.Get(), 0u, 0x55550000u));
-    CHECK(verifyGpuSub(natGpuTex.Get(), 1u, 0x88000001u));
-    CHECK(verifyGpuSub(natGpuTex.Get(), 2u, 0x88000002u));
-    CHECK(verifyGpuSub(natGpuTex.Get(), 3u, 0x88000003u));
+    CHECK(env.VerifySub(natGpuTex.Get(), 0u, 0x55550000u));
+    CHECK(env.VerifySub(natGpuTex.Get(), 1u, 0x88000001u));
+    CHECK(env.VerifySub(natGpuTex.Get(), 2u, 0x88000002u));
+    CHECK(env.VerifySub(natGpuTex.Get(), 3u, 0x88000003u));
     CHECK(!gpuTracker.IsRangeWritten(natGpuTex.Get(), sub0Off, sub0Span));
     CHECK(gpuTracker.IsRangeWritten(natGpuTex.Get(), sub1Off, sub1Span));
     CHECK(gpuTracker.IsRangeWritten(natGpuTex.Get(), sub2Off, sub2Span));
     CHECK(gpuTracker.IsRangeWritten(natGpuTex.Get(), sub3Off, sub3Span));
 
-    // (iv-d) GPU render target (ALLOW_RENDER_TARGET) Map/Unmap MUST NEVER upload CPU bytes over GPU data!
-    D3D12_RESOURCE_DESC rtNativeDesc = nativeTexDesc;
+    // (d) GPU render target (ALLOW_RENDER_TARGET) Map/Unmap MUST NEVER upload CPU bytes over GPU data!
+    D3D12_RESOURCE_DESC rtNativeDesc = env.nativeTexDesc;
     rtNativeDesc.DepthOrArraySize = 1u;
     rtNativeDesc.MipLevels = 1u;
     rtNativeDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     D3D12_RESOURCE_DESC rtScarlettDesc = rtNativeDesc;
     rtScarlettDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     ComPtr<ID3D12Resource> natRtTex, rtProxy;
-    CHECK(SUCCEEDED(device.CreateCommittedResource(
-        &defHeap, D3D12_HEAP_FLAG_NONE, &rtNativeDesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
-        IID_PPV_ARGS(natRtTex.GetAddressOf()))));
-    CHECK(SUCCEEDED(ScarlettDevice::WrapScarlettResource(
-        &titleDevice, natRtTex.Get(), memGpu, kPage,
-        IID_PPV_ARGS(rtProxy.GetAddressOf()), &rtScarlettDesc, true)));
-    CHECK(seedGpuSub(natRtTex.Get(), 0u, 0x77777777u));
-    std::memset(memGpu, 0x33, kPage);
-    CHECK(SUCCEEDED(rtProxy->Map(0u, &emptyRange, &mappedPtr)) && mappedPtr == memGpu);
+    CHECK(env.CreateWrapped(rtNativeDesc, rtScarlettDesc, memGpu.Get(), kPage, natRtTex, rtProxy));
+    gpuTracker.RetireNativeResource(natRtTex.Get());
+    auto rtTexRetire = test_fixtures::MakeScopeExit([&]() noexcept {
+        gpuTracker.RetireNativeResource(natRtTex.Get());
+    });
+    CHECK(env.SeedSub(natRtTex.Get(), 0u, 0x77777777u));
+    std::memset(memGpu.Get(), 0x33, kPage);
+    const D3D12_RANGE emptyRange{0u, 0u};
+    const D3D12_RANGE wrPage{0u, static_cast<SIZE_T>(kPage)};
+    CHECK(SUCCEEDED(rtProxy->Map(0u, &emptyRange, &mappedPtr)) && mappedPtr == memGpu.Get());
     rtProxy->Unmap(0u, &wrPage);
-    CHECK(verifyGpuSub(natRtTex.Get(), 0u, 0x77777777u));
+    CHECK(env.VerifySub(natRtTex.Get(), 0u, 0x77777777u));
 
-    std::puts("PASS: R23 UMA memory end-to-end GPU oracle (DisarmRangeForReadback, partial multi-Mip/Slice Map/Unmap, explicit zero-fill vs MEM_RESERVE/streaming skip, concurrent subresource Map/Unmap, GPU-owned subresource protection) verified");
+    std::puts("PASS: UMA texture GPU-owned subresource protection, surgical reclaim & RT suppression verified");
     return true;
 }
 
-bool RunR24PlacedPoolOracle(ID3D12Device& device) noexcept {
+// Historical R24: Unified PlacedUmaTextureHeapPool 4K/64K placement & empty-spare trim.
+bool RunPlacedTextureHeapPoolOracle(ID3D12Device& device) {
     auto& pool = srv_backing::PlacedUmaTextureHeapPool::Instance();
     pool.ReleaseForDevice(&device);
     CHECK(pool.LiveHeapCapacityBytes() == 0ull);
 
     // 1. Small 16x16 RGBA8 textures: verify 4 KiB small placement into unified 16 MiB Small4K heap.
-    D3D12_RESOURCE_DESC smallDesc{};
-    smallDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    smallDesc.Alignment = 0ull;
-    smallDesc.Width = 16ull;
-    smallDesc.Height = 16u;
-    smallDesc.DepthOrArraySize = 1u;
-    smallDesc.MipLevels = 1u;
-    smallDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    smallDesc.SampleDesc = {1u, 0u};
-    smallDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-    smallDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    const D3D12_RESOURCE_DESC smallDesc = test_fixtures::Texture2DDesc(
+        16ull, 16u, DXGI_FORMAT_R8G8B8A8_UNORM, 1u, 1u,
+        D3D12_RESOURCE_FLAG_NONE, D3D12_TEXTURE_LAYOUT_UNKNOWN);
 
     D3D12_RESOURCE_DESC probeSmallDesc = smallDesc;
     probeSmallDesc.Alignment = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
@@ -5166,17 +5077,9 @@ bool RunR24PlacedPoolOracle(ID3D12Device& device) noexcept {
     CHECK(pool.LiveHeapCapacityBytes() == expectedSmallHeapBytes);
 
     // 2. Standard 64 KiB pool (64 MiB heaps) for >= 256 KiB BC7 textures.
-    D3D12_RESOURCE_DESC largeDesc{};
-    largeDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    largeDesc.Alignment = 0ull;
-    largeDesc.Width = 512ull;
-    largeDesc.Height = 512u;
-    largeDesc.DepthOrArraySize = 1u;
-    largeDesc.MipLevels = 1u;
-    largeDesc.Format = DXGI_FORMAT_BC7_UNORM;
-    largeDesc.SampleDesc = {1u, 0u};
-    largeDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-    largeDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    const D3D12_RESOURCE_DESC largeDesc = test_fixtures::Texture2DDesc(
+        512ull, 512u, DXGI_FORMAT_BC7_UNORM, 1u, 1u,
+        D3D12_RESOURCE_FLAG_NONE, D3D12_TEXTURE_LAYOUT_UNKNOWN);
     const auto largeInfo = device.GetResourceAllocationInfo(0u, 1u, &largeDesc);
 
     std::vector<ComPtr<ID3D12Resource>> largeTexes;
@@ -5200,36 +5103,29 @@ bool RunR24PlacedPoolOracle(ID3D12Device& device) noexcept {
     pool.TrimEmptySpares(&device);
     CHECK(pool.LiveHeapCapacityBytes() == 0ull);
 
-    std::printf("PASS: R24 unified PlacedUmaTextureHeapPool oracle (hwSupports4k=%d, 4K/64K placement & spare trim) verified\n",
+    std::printf("PASS: unified PlacedUmaTextureHeapPool oracle (hwSupports4k=%d, 4K/64K placement & spare trim) verified\n",
                 hwSupports4k ? 1 : 0);
     return true;
 }
 
-bool RunR25LosslessKeptCacheOracle(ID3D12Device& device) noexcept {
-    // Verify P0-M2 lossless texture lifecycle: live textures are NEVER forcefully evicted,
-    // while unmapped MEM_FREE VAs detach into kept LRU and TrimKeptTexturesToBudget reclaims them.
+// Historical R25: Lossless kept-only texture cache & dead-VA detach (P0-M2, zero forced live evictions).
+bool RunLosslessKeptTextureCacheOracle(ID3D12Device& device) {
     constexpr UINT64 kTexBytes = 1024ull * 1024ull; // 512x512 RGBA8 = 1 MiB
     constexpr UINT kCount = 4u;
-    std::vector<void*> allocs(kCount, nullptr);
-    struct MultiFreeGuard {
-        std::vector<void*>* ptrs = nullptr;
-        ~MultiFreeGuard() noexcept {
-            if (!ptrs) return;
-            for (void* p : *ptrs) {
-                if (p) ::VirtualFree(p, 0u, MEM_RELEASE);
-            }
-        }
-    } freeGuard{&allocs};
+    std::array<test_fixtures::ScopedVirtualAlloc, kCount> allocs;
     for (UINT i = 0u; i < kCount; ++i) {
-        allocs[i] = ::VirtualAlloc(nullptr, static_cast<SIZE_T>(kTexBytes), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        CHECK(allocs[i] != nullptr);
-        std::memset(allocs[i], static_cast<int>(0x30u + i), static_cast<SIZE_T>(kTexBytes));
+        CHECK(allocs[i].Allocate(static_cast<SIZE_T>(kTexBytes), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        std::memset(allocs[i].Get(), static_cast<int>(0x30u + i), static_cast<SIZE_T>(kTexBytes));
     }
 
     auto reg = ScarlettResourceAddressRegistry::Create();
     CHECK(reg != nullptr);
     auto resolver = ScarlettSrvBackingResolver::Create(&device, reg);
     CHECK(resolver != nullptr);
+    auto cleanup = test_fixtures::MakeScopeExit([&]() noexcept {
+        if (resolver) resolver->Clear();
+        srv_backing::PlacedUmaTextureHeapPool::Instance().ReleaseForDevice(&device);
+    });
     resolver->SetTextureUploader(
         [](void*, ID3D12Device&, ID3D12Resource&, const D3D12_RESOURCE_DESC&, const void*) noexcept -> HRESULT {
             return S_OK;
@@ -5239,16 +5135,11 @@ bool RunR25LosslessKeptCacheOracle(ID3D12Device& device) noexcept {
     for (UINT i = 0u; i < kCount; ++i) {
         ScarlettSrvBackingResolver::DeferredUmaTextureDesc d{};
         d.isDeferred = true;
-        d.titleAddr = static_cast<UINT64>(reinterpret_cast<std::uintptr_t>(allocs[i]));
+        d.titleAddr = allocs[i].Address();
         d.backingBytes = kTexBytes;
-        d.scarlettDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        d.scarlettDesc.Width = 512ull;
-        d.scarlettDesc.Height = 512u;
-        d.scarlettDesc.DepthOrArraySize = 1u;
-        d.scarlettDesc.MipLevels = 1u;
-        d.scarlettDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        d.scarlettDesc.SampleDesc = {1u, 0u};
-        d.scarlettDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        d.scarlettDesc = test_fixtures::Texture2DDesc(
+            512ull, 512u, DXGI_FORMAT_R8G8B8A8_UNORM, 1u, 1u,
+            D3D12_RESOURCE_FLAG_NONE, D3D12_TEXTURE_LAYOUT_ROW_MAJOR);
         d.createFmt = DXGI_FORMAT_R8G8B8A8_UNORM;
         d.viewFmt = DXGI_FORMAT_R8G8B8A8_UNORM;
         d.expectedDim = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -5269,61 +5160,45 @@ bool RunR25LosslessKeptCacheOracle(ID3D12Device& device) noexcept {
     CHECK(resolver->LiveUmaTextureBytes() == liveBefore);
 
     // Free 2 VAs (MEM_FREE) -> TrimKeptTexturesToBudget detaches dead VAs & trims unreferenced kept entries.
-    CHECK(::VirtualFree(allocs[0], 0u, MEM_RELEASE) != FALSE);
-    allocs[0] = nullptr;
-    CHECK(::VirtualFree(allocs[1], 0u, MEM_RELEASE) != FALSE);
-    allocs[1] = nullptr;
+    allocs[0].Reset();
+    allocs[1].Reset();
     const UINT64 trimmedDead = resolver->TrimKeptTexturesToBudget(0ull, 200ull);
     CHECK(trimmedDead >= 2ull * kTexBytes);
     CHECK(resolver->LiveUmaTextureBytes() < liveBefore);
 
-    resolver->Clear();
-    srv_backing::PlacedUmaTextureHeapPool::Instance().ReleaseForDevice(&device);
-    std::puts("PASS: R25 lossless kept-only texture cache & dead-VA detach oracle verified (0 forced live evictions)");
+    std::puts("PASS: lossless kept-only texture cache & dead-VA detach oracle verified (0 forced live evictions)");
     return true;
 }
 
-bool RunR26PerfAndRingSoundnessOracle(ID3D12Device& device) {
+// Historical R26: Partial-overlap transient ring routing & zero-TTL non-XMem probe soundness.
+bool RunTransientRingAndNonXmemProbeOracle(ID3D12Device& device) {
     using namespace pc_compat;
     auto registry = ScarlettResourceAddressRegistry::Create();
     auto resolver = ScarlettSrvBackingResolver::Create(&device, registry);
     CHECK(resolver != nullptr);
 
     constexpr SIZE_T kTotalRegionBytes = 2u * 1024u * 1024u;
-    auto* const mem = static_cast<std::byte*>(
-        VirtualAlloc(nullptr, kTotalRegionBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
-    CHECK(mem != nullptr);
-    struct R26CleanupGuard {
-        std::shared_ptr<ScarlettSrvBackingResolver> res;
-        void* p = nullptr;
-        ~R26CleanupGuard() noexcept {
-            if (res) {
-                res->SetLiveNativeViewCountsCallback(nullptr, nullptr);
-                res->SetTextureEvictionCallback(nullptr, nullptr);
-                res->Clear();
-            }
-            if (p) ::VirtualFree(p, 0u, MEM_RELEASE);
+    test_fixtures::ScopedVirtualAlloc memAlloc;
+    CHECK(memAlloc.Allocate(kTotalRegionBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    auto* const mem = memAlloc.StdBytes();
+    auto cleanup = test_fixtures::MakeScopeExit([&]() noexcept {
+        if (resolver) {
+            resolver->SetLiveNativeViewCountsCallback(nullptr, nullptr);
+            resolver->SetTextureEvictionCallback(nullptr, nullptr);
+            resolver->Clear();
         }
-    } cleanupGuard{resolver, mem};
+    });
     for (SIZE_T i = 0u; i < kTotalRegionBytes; i += 64u) {
         mem[i] = static_cast<std::byte>(((i >> 6u) * 37u + 11u) & 0xFFu);
     }
 
-    const UINT64 baseVa = static_cast<UINT64>(reinterpret_cast<std::uintptr_t>(mem));
+    const UINT64 baseVa = memAlloc.Address();
     const UINT64 vaSlidePage = baseVa;
     const UINT64 vaGrowPage = vaSlidePage + 65536ull;
     const UINT64 vaLargeRing = vaSlidePage + 256ull * 1024ull;
 
     const auto decodeRaw = [&](UINT64 addr, UINT numDwords, ComPtr<ID3D12Resource>& outRes) -> bool {
-        D3D12_RESOURCE_DESC resDesc{};
-        resDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        resDesc.Width = static_cast<UINT64>(numDwords) * 4ull;
-        resDesc.Height = 1u;
-        resDesc.DepthOrArraySize = 1u;
-        resDesc.MipLevels = 1u;
-        resDesc.SampleDesc = {1u, 0u};
-        resDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-
+        const D3D12_RESOURCE_DESC resDesc = test_fixtures::BufferDesc(static_cast<UINT64>(numDwords) * 4ull);
         std::array<std::byte, 64u> viewBuf{};
         const auto writeU32 = [&](size_t off, UINT v) { std::memcpy(viewBuf.data() + off, &v, sizeof(v)); };
         const auto writeU64 = [&](size_t off, UINT64 v) { std::memcpy(viewBuf.data() + off, &v, sizeof(v)); };
@@ -5380,347 +5255,316 @@ bool RunR26PerfAndRingSoundnessOracle(ID3D12Device& device) {
     // 2) QueryUmaRangeStateFastCached non-XMem zero-TTL immediate VirtualProtect(PAGE_NOACCESS) soundness.
     {
         constexpr SIZE_T kProbeBytes = 256u * 1024u;
-        auto* const probeMem = static_cast<std::byte*>(
-            ::VirtualAlloc(nullptr, kProbeBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
-        CHECK(probeMem != nullptr);
-        struct ProbeFreeGuard {
-            void* p = nullptr;
-            ~ProbeFreeGuard() noexcept { if (p) ::VirtualFree(p, 0u, MEM_RELEASE); }
-        } probeFree{probeMem};
-        const UINT64 probeVa = static_cast<UINT64>(reinterpret_cast<std::uintptr_t>(probeMem));
+        test_fixtures::ScopedVirtualAlloc probeAlloc;
+        CHECK(probeAlloc.Allocate(kProbeBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        const UINT64 probeVa = probeAlloc.Address();
         const auto p0 = srv_backing::QueryUmaRangeStateFastCached(probeVa, kProbeBytes);
         CHECK(p0.readable && p0.state == MEM_COMMIT && p0.cpuVa == probeVa);
         const auto p1 = srv_backing::QueryUmaRangeStateFastCached(probeVa + 65536ull, 128u * 1024u);
         CHECK(p1.readable && p1.state == MEM_COMMIT && p1.cpuVa == probeVa + 65536ull);
-        DWORD oldProt = 0u;
-        CHECK(::VirtualProtect(probeMem + 131072u, 4096u, PAGE_NOACCESS, &oldProt) != FALSE);
+        test_fixtures::ScopedVirtualProtect noAccGuard;
+        CHECK(noAccGuard.Apply(probeAlloc.StdBytes() + 131072u, 4096u, PAGE_NOACCESS));
         const auto pNoAcc = srv_backing::QueryUmaRangeStateFastCached(probeVa + 65536ull, 128u * 1024u);
         CHECK(!pNoAcc.readable);
-        CHECK(::VirtualProtect(probeMem + 131072u, 4096u, oldProt, &oldProt) != FALSE);
+        CHECK(noAccGuard.Restore());
         const auto pRestored = srv_backing::QueryUmaRangeStateFastCached(probeVa + 65536ull, 128u * 1024u);
         CHECK(pRestored.readable && pRestored.state == MEM_COMMIT);
     }
 
-    std::puts("PASS: R26 partial-overlap transient ring routing & zero-TTL non-XMem probe soundness verified");
+    std::puts("PASS: partial-overlap transient ring routing & zero-TTL non-XMem probe soundness verified");
     return true;
 }
 
-bool RunR28P0VisualClosureOracle(ID3D12Device& device)
+// Historical R28 P0-3A: Tiled TEXTURE1D immediate materialization, height normalization,
+// TEXTURE2D(H=1)-as-TEXTURE1D, 64KB_UNDEFINED_SWIZZLE, unconditional eviction pinning,
+// and bit-for-bit GPU tint palette readback.
+bool RunTiledTexture1dLayoutAndReadbackOracle(ID3D12Device& device)
 {
     using namespace pc_compat;
 
-    // 1. P0-3A: Tiled TEXTURE1D immediate materialization, height normalization,
-    //    TEXTURE2D(H=1)-as-TEXTURE1D, 64KB_UNDEFINED_SWIZZLE, unconditional eviction
-    //    pinning, and bit-for-bit GPU tint palette readback.
+    auto reg = ScarlettResourceAddressRegistry::Create();
+    auto resolver = ScarlettSrvBackingResolver::Create(&device, reg);
+    auto uploader = ScarlettUmaUploader::Create(&device);
+    CHECK(reg != nullptr && resolver != nullptr && uploader != nullptr);
+    resolver->SetLazyWorldTextures(true);
+    resolver->SetTextureUploader(&ScarlettUmaUploader::UploadTextureCallback, uploader.get());
+
+    struct EvictTracker {
+        UINT64 count = 0ull;
+        static void OnEvict(void* ctx, ID3D12Resource*) noexcept {
+            ++static_cast<EvictTracker*>(ctx)->count;
+        }
+    } evictTracker{};
+    resolver->SetTextureEvictionCallback(&EvictTracker::OnEvict, &evictTracker);
+
+    constexpr UINT kPaletteWidth = 256u;
+    constexpr UINT kRowBytes = kPaletteWidth * 4u;
+    std::vector<std::byte> linearPalette(kRowBytes);
+    for (UINT x = 0u; x < kPaletteWidth; ++x) {
+        linearPalette[x * 4u + 0u] = static_cast<std::byte>(x & 0xFFu);
+        linearPalette[x * 4u + 1u] = static_cast<std::byte>((255u - x) & 0xFFu);
+        linearPalette[x * 4u + 2u] = static_cast<std::byte>(((x * 3u) ^ 0x5Au) & 0xFFu);
+        linearPalette[x * 4u + 3u] = std::byte{0xFFu};
+    }
+
+    constexpr SIZE_T kUmaArenaBytes = 1024u * 1024u;
+    test_fixtures::ScopedVirtualAlloc arena;
+    CHECK(arena.Allocate(kUmaArenaBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    auto cleanup = test_fixtures::MakeScopeExit([&]() noexcept {
+        if (resolver) {
+            resolver->SetTextureEvictionCallback(nullptr, nullptr);
+            resolver->Clear();
+        }
+        srv_backing::PlacedUmaTextureHeapPool::Instance().ReleaseForDevice(&device);
+    });
+    std::memset(arena.Get(), 0, kUmaArenaBytes);
+
+    const auto decode1dCase = [&](
+        SIZE_T arenaOffset, D3D12_RESOURCE_DIMENSION resDim, UINT resHeight,
+        D3D12_TEXTURE_LAYOUT layoutEnum, ScarlettDescriptorBridge::NativeSrv& outSrv) -> bool
     {
-        auto reg = ScarlettResourceAddressRegistry::Create();
-        auto resolver = ScarlettSrvBackingResolver::Create(&device, reg);
-        auto uploader = ScarlettUmaUploader::Create(&device);
-        CHECK(reg != nullptr && resolver != nullptr && uploader != nullptr);
-        resolver->SetLazyWorldTextures(true);
-        resolver->SetTextureUploader(&ScarlettUmaUploader::UploadTextureCallback, uploader.get());
-
-        struct EvictTracker {
-            UINT64 count = 0ull;
-            static void OnEvict(void* ctx, ID3D12Resource*) noexcept {
-                ++static_cast<EvictTracker*>(ctx)->count;
-            }
-        } evictTracker{};
-        resolver->SetTextureEvictionCallback(&EvictTracker::OnEvict, &evictTracker);
-
-        constexpr UINT kPaletteWidth = 256u;
-        constexpr UINT kRowBytes = kPaletteWidth * 4u;
-        std::vector<std::byte> linearPalette(kRowBytes);
-        for (UINT x = 0u; x < kPaletteWidth; ++x) {
-            linearPalette[x * 4u + 0u] = static_cast<std::byte>(x & 0xFFu);
-            linearPalette[x * 4u + 1u] = static_cast<std::byte>((255u - x) & 0xFFu);
-            linearPalette[x * 4u + 2u] = static_cast<std::byte>(((x * 3u) ^ 0x5Au) & 0xFFu);
-            linearPalette[x * 4u + 3u] = std::byte{0xFFu};
+        D3D12_RESOURCE_DESC layoutDesc{};
+        layoutDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE1D;
+        layoutDesc.Width = kPaletteWidth;
+        layoutDesc.Height = 1u;
+        layoutDesc.DepthOrArraySize = 1u;
+        layoutDesc.MipLevels = 1u;
+        layoutDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        layoutDesc.SampleDesc = {1u, 0u};
+        layoutDesc.Layout = layoutEnum;
+        ScarlettTextureLayout lay{};
+        CHECK(ComputeScarlettTextureLayout(layoutDesc, lay) == S_OK);
+        CHECK(arenaOffset + lay.totalSizeBytes <= kUmaArenaBytes);
+        std::byte* const dstBase = arena.StdBytes() + arenaOffset;
+        if (lay.pattern2d) {
+            const size_t spanBytes = lay.SubresourceBytes(lay.mips[0]);
+            CHECK(uma_upload_detail::TileSubresourceFromLinear(
+                lay, 0u, dstBase + lay.mips[0].offsetBytes, spanBytes,
+                linearPalette.data(), linearPalette.size(), kRowBytes, 1u, 1u, 0u));
+        } else {
+            std::memcpy(dstBase + lay.mips[0].offsetBytes, linearPalette.data(), linearPalette.size());
         }
 
-        constexpr SIZE_T kUmaArenaBytes = 1024u * 1024u;
-        auto* const arena = static_cast<std::byte*>(
-            ::VirtualAlloc(nullptr, kUmaArenaBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
-        CHECK(arena != nullptr);
-        struct ArenaGuard {
-            std::shared_ptr<ScarlettSrvBackingResolver> res;
-            ID3D12Device* dev = nullptr;
-            void* p = nullptr;
-            ~ArenaGuard() noexcept {
-                if (res) {
-                    res->SetTextureEvictionCallback(nullptr, nullptr);
-                    res->Clear();
-                }
-                if (dev) srv_backing::PlacedUmaTextureHeapPool::Instance().ReleaseForDevice(dev);
-                if (p) ::VirtualFree(p, 0u, MEM_RELEASE);
-            }
-        } guard{resolver, &device, arena};
-        std::memset(arena, 0, kUmaArenaBytes);
+        D3D12_RESOURCE_DESC rawResDesc = layoutDesc;
+        rawResDesc.Dimension = resDim;
+        rawResDesc.Height = resHeight;
+        std::array<std::byte, 64u> viewBuf{};
+        const auto writeU32 = [&](size_t off, UINT v) { std::memcpy(viewBuf.data() + off, &v, sizeof(v)); };
+        const auto writeU64 = [&](size_t off, UINT64 v) { std::memcpy(viewBuf.data() + off, &v, sizeof(v)); };
+        writeU32(0x00u, static_cast<UINT>(DXGI_FORMAT_R8G8B8A8_UNORM));
+        writeU32(0x04u, static_cast<UINT>(D3D12_SRV_DIMENSION_TEXTURE1D));
+        writeU32(0x08u, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
+        writeU32(0x10u, 0u);  // MostDetailedMip
+        writeU32(0x14u, 1u);  // MipLevels
+        writeU32(0x18u, 0u);  // ResourceMinLODClamp = 0.0f
+        writeU64(0x28u, static_cast<UINT64>(reinterpret_cast<std::uintptr_t>(dstBase)));
 
-        const auto decode1dCase = [&](
-            SIZE_T arenaOffset, D3D12_RESOURCE_DIMENSION resDim, UINT resHeight,
-            D3D12_TEXTURE_LAYOUT layoutEnum, ScarlettDescriptorBridge::NativeSrv& outSrv) -> bool
-        {
-            D3D12_RESOURCE_DESC layoutDesc{};
-            layoutDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE1D;
-            layoutDesc.Width = kPaletteWidth;
-            layoutDesc.Height = 1u;
-            layoutDesc.DepthOrArraySize = 1u;
-            layoutDesc.MipLevels = 1u;
-            layoutDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-            layoutDesc.SampleDesc = {1u, 0u};
-            layoutDesc.Layout = layoutEnum;
-            ScarlettTextureLayout lay{};
-            CHECK(ComputeScarlettTextureLayout(layoutDesc, lay) == S_OK);
-            CHECK(arenaOffset + lay.totalSizeBytes <= kUmaArenaBytes);
-            std::byte* const dstBase = arena + arenaOffset;
-            if (lay.pattern2d) {
-                const size_t spanBytes = lay.SubresourceBytes(lay.mips[0]);
-                CHECK(uma_upload_detail::TileSubresourceFromLinear(
-                    lay, 0u, dstBase + lay.mips[0].offsetBytes, spanBytes,
-                    linearPalette.data(), linearPalette.size(), kRowBytes, 1u, 1u, 0u));
-            } else {
-                std::memcpy(dstBase + lay.mips[0].offsetBytes, linearPalette.data(), linearPalette.size());
-            }
+        ScarlettSrvBackingResolver::DeferredUmaTextureDesc def{};
+        outSrv = {};
+        const HRESULT hr = resolver->Decode(&rawResDesc, viewBuf.data(), outSrv, nullptr, &def);
+        CHECK(SUCCEEDED(hr));
+        CHECK(!def.isDeferred);
+        CHECK(outSrv.resource != nullptr);
+        const D3D12_RESOURCE_DESC nativeDesc = outSrv.resource->GetDesc();
+        CHECK(nativeDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D);
+        CHECK(nativeDesc.Width == kPaletteWidth && nativeDesc.Height == 1u);
+        return true;
+    };
 
-            D3D12_RESOURCE_DESC rawResDesc = layoutDesc;
-            rawResDesc.Dimension = resDim;
-            rawResDesc.Height = resHeight;
-            std::array<std::byte, 64u> viewBuf{};
-            const auto writeU32 = [&](size_t off, UINT v) { std::memcpy(viewBuf.data() + off, &v, sizeof(v)); };
-            const auto writeU64 = [&](size_t off, UINT64 v) { std::memcpy(viewBuf.data() + off, &v, sizeof(v)); };
-            writeU32(0x00u, static_cast<UINT>(DXGI_FORMAT_R8G8B8A8_UNORM));
-            writeU32(0x04u, static_cast<UINT>(D3D12_SRV_DIMENSION_TEXTURE1D));
-            writeU32(0x08u, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
-            writeU32(0x10u, 0u);  // MostDetailedMip
-            writeU32(0x14u, 1u);  // MipLevels
-            writeU32(0x18u, 0u);  // ResourceMinLODClamp = 0.0f
-            writeU64(0x28u, static_cast<UINT64>(reinterpret_cast<std::uintptr_t>(dstBase)));
+    ScarlettDescriptorBridge::NativeSrv srvSx{}, srvStdPaddedH{}, srv2dAs1d{}, srvUndef{};
+    CHECK(decode1dCase(0u, D3D12_RESOURCE_DIMENSION_TEXTURE1D, 1u,
+                       static_cast<D3D12_TEXTURE_LAYOUT>(0x100u | XG_SWIZZLE_MODE_64KB_S_X), srvSx));
+    CHECK(decode1dCase(128u * 1024u, D3D12_RESOURCE_DIMENSION_TEXTURE1D, 4u,
+                       static_cast<D3D12_TEXTURE_LAYOUT>(0x100u | XG_SWIZZLE_MODE_64KB_S), srvStdPaddedH));
+    CHECK(decode1dCase(256u * 1024u, D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1u,
+                       static_cast<D3D12_TEXTURE_LAYOUT>(0x100u | XG_SWIZZLE_MODE_64KB_R_X), srv2dAs1d));
+    CHECK(decode1dCase(384u * 1024u, D3D12_RESOURCE_DIMENSION_TEXTURE1D, 1u,
+                       D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, srvUndef));
 
-            ScarlettSrvBackingResolver::DeferredUmaTextureDesc def{};
-            outSrv = {};
-            const HRESULT hr = resolver->Decode(&rawResDesc, viewBuf.data(), outSrv, nullptr, &def);
-            CHECK(SUCCEEDED(hr));
-            CHECK(!def.isDeferred);
-            CHECK(outSrv.resource != nullptr);
-            const D3D12_RESOURCE_DESC nativeDesc = outSrv.resource->GetDesc();
-            CHECK(nativeDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D);
-            CHECK(nativeDesc.Width == kPaletteWidth && nativeDesc.Height == 1u);
-            return true;
-        };
-
-        ScarlettDescriptorBridge::NativeSrv srvSx{}, srvStdPaddedH{}, srv2dAs1d{}, srvUndef{};
-        CHECK(decode1dCase(0u, D3D12_RESOURCE_DIMENSION_TEXTURE1D, 1u,
-                           static_cast<D3D12_TEXTURE_LAYOUT>(0x100u | XG_SWIZZLE_MODE_64KB_S_X), srvSx));
-        CHECK(decode1dCase(128u * 1024u, D3D12_RESOURCE_DIMENSION_TEXTURE1D, 4u,
-                           static_cast<D3D12_TEXTURE_LAYOUT>(0x100u | XG_SWIZZLE_MODE_64KB_S), srvStdPaddedH));
-        CHECK(decode1dCase(256u * 1024u, D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1u,
-                           static_cast<D3D12_TEXTURE_LAYOUT>(0x100u | XG_SWIZZLE_MODE_64KB_R_X), srv2dAs1d));
-        CHECK(decode1dCase(384u * 1024u, D3D12_RESOURCE_DIMENSION_TEXTURE1D, 1u,
-                           D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, srvUndef));
-
-        // Verify GPU contents of tiled 64KB_S_X TEXTURE1D match linearPalette bit-for-bit!
-        {
-            const D3D12_RESOURCE_DESC nativeDesc = srvSx.resource->GetDesc();
-            D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
-            UINT numRows = 0u;
-            UINT64 rowBytesOut = 0ull, totalBytes = 0ull;
-            device.GetCopyableFootprints(&nativeDesc, 0u, 1u, 0ull, &fp, &numRows, &rowBytesOut, &totalBytes);
-            CHECK(numRows == 1u && rowBytesOut == kRowBytes && totalBytes >= kRowBytes);
-
-            const D3D12_HEAP_PROPERTIES rbHeap{
-                D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
-            const D3D12_RESOURCE_DESC rbDesc{
-                D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, totalBytes, 1u, 1u, 1u,
-                DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
-            ComPtr<ID3D12Resource> rbBuf;
-            CHECK(SUCCEEDED(device.CreateCommittedResource(
-                &rbHeap, D3D12_HEAP_FLAG_NONE, &rbDesc, D3D12_RESOURCE_STATE_COPY_DEST,
-                nullptr, IID_PPV_ARGS(rbBuf.GetAddressOf()))));
-
-            const D3D12_COMMAND_QUEUE_DESC qDesc{D3D12_COMMAND_LIST_TYPE_DIRECT, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
-            ComPtr<ID3D12CommandQueue> queue;
-            ComPtr<ID3D12CommandAllocator> alloc;
-            ComPtr<ID3D12GraphicsCommandList> list;
-            ComPtr<ID3D12Fence> fence;
-            CHECK(SUCCEEDED(device.CreateCommandQueue(&qDesc, IID_PPV_ARGS(queue.GetAddressOf()))));
-            CHECK(SUCCEEDED(device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(alloc.GetAddressOf()))));
-            CHECK(SUCCEEDED(device.CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(list.GetAddressOf()))));
-            CHECK(SUCCEEDED(device.CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf()))));
-            HANDLE ev = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
-            CHECK(ev != nullptr);
-            struct EvGuard { HANDLE h = nullptr; ~EvGuard() noexcept { if (h) ::CloseHandle(h); } } evG{ev};
-
-            D3D12_RESOURCE_BARRIER toSrc{};
-            toSrc.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            toSrc.Transition = {srvSx.resource.Get(), 0u, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE};
-            list->ResourceBarrier(1u, &toSrc);
-            D3D12_TEXTURE_COPY_LOCATION dstLoc{}, srcLoc{};
-            dstLoc.pResource = rbBuf.Get();
-            dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-            dstLoc.PlacedFootprint = fp;
-            srcLoc.pResource = srvSx.resource.Get();
-            srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-            srcLoc.SubresourceIndex = 0u;
-            list->CopyTextureRegion(&dstLoc, 0u, 0u, 0u, &srcLoc, nullptr);
-            std::swap(toSrc.Transition.StateBefore, toSrc.Transition.StateAfter);
-            list->ResourceBarrier(1u, &toSrc);
-            CHECK(SUCCEEDED(list->Close()));
-            CHECK(SUCCEEDED(uploader->SyncPendingImmediateUploadsOnQueue(queue.Get())));
-            ID3D12CommandList* rawList = list.Get();
-            queue->ExecuteCommandLists(1u, &rawList);
-            CHECK(SUCCEEDED(queue->Signal(fence.Get(), 1ull)));
-            if (fence->GetCompletedValue() < 1ull) {
-                CHECK(SUCCEEDED(fence->SetEventOnCompletion(1ull, ev)));
-                CHECK(::WaitForSingleObject(ev, 10000u) == WAIT_OBJECT_0);
-            }
-            void* mapped = nullptr;
-            const D3D12_RANGE readRng{0u, static_cast<SIZE_T>(totalBytes)};
-            CHECK(SUCCEEDED(rbBuf->Map(0u, &readRng, &mapped)) && mapped != nullptr);
-            CHECK(std::memcmp(mapped, linearPalette.data(), kRowBytes) == 0);
-            const D3D12_RANGE emptyW{0u, 0u};
-            rbBuf->Unmap(0u, &emptyW);
-        }
-
-        // A live TEXTURE1D must survive cache trimming even after a long idle period.
-        auto& recency = srv_backing::UmaTextureRecencyTracker::Instance();
-        recency.UpdateCurrentFrame(recency.CurrentFrame() + 100ull);
-        const UINT64 bytesBeforePinTrim = resolver->LiveUmaTextureBytes();
-        CHECK(bytesBeforePinTrim > 0ull);
-        const UINT64 evictedPinned = resolver->TrimTextureCacheToTotalBudget(1ull);
-        CHECK(evictedPinned == 0ull && evictTracker.count == 0ull);
-        CHECK(resolver->LiveUmaTextureBytes() == bytesBeforePinTrim);
-    }
-
-    // A budget below live demand must preserve live bindless textures,
-    // including when OOM recovery requests a zero-byte cache budget.
+    // Verify GPU contents of tiled 64KB_S_X TEXTURE1D match linearPalette bit-for-bit!
     {
-        auto budget = std::make_shared<ScarlettVramBudget>();
-        AdapterMemoryConfig cfg{};
-        cfg.isUma = false;
-        cfg.dedicatedVideoMemoryBytes = 8188ull * 1024ull * 1024ull;
-        cfg.sharedSystemMemoryBytes = 8192ull * 1024ull * 1024ull;
-        budget->Initialize(cfg);
+        const D3D12_RESOURCE_DESC nativeDesc = srvSx.resource->GetDesc();
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+        UINT numRows = 0u;
+        UINT64 rowBytesOut = 0ull, totalBytes = 0ull;
+        device.GetCopyableFootprints(&nativeDesc, 0u, 1u, 0ull, &fp, &numRows, &rowBytesOut, &totalBytes);
+        CHECK(numRows == 1u && rowBytesOut == kRowBytes && totalBytes >= kRowBytes);
 
-        auto reg = ScarlettResourceAddressRegistry::Create();
-        auto resolver = ScarlettSrvBackingResolver::Create(&device, reg);
-        CHECK(reg != nullptr && resolver != nullptr);
-        resolver->SetVramBudget(budget);
-        resolver->SetTextureUploader(
-            [](void*, ID3D12Device&, ID3D12Resource&, const D3D12_RESOURCE_DESC&, const void*) noexcept -> HRESULT {
-                return S_OK;
-            },
-            nullptr);
+        ComPtr<ID3D12Resource> rbBuf;
+        CHECK(SUCCEEDED(test_fixtures::CreateCommittedBuffer(
+            &device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, totalBytes, rbBuf)));
 
-        constexpr SIZE_T kTex2dBytes = 1024u * 1024u; // 512x512 RGBA8
-        void* texMem = ::VirtualAlloc(nullptr, kTex2dBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        CHECK(texMem != nullptr);
-        struct MemG {
-            std::shared_ptr<ScarlettSrvBackingResolver> res;
-            ID3D12Device* dev = nullptr;
-            void* p = nullptr;
-            ~MemG() noexcept {
-                if (res) res->Clear();
-                if (dev) srv_backing::PlacedUmaTextureHeapPool::Instance().ReleaseForDevice(dev);
-                if (p) ::VirtualFree(p, 0u, MEM_RELEASE);
-            }
-        } mg{resolver, &device, texMem};
-        std::memset(texMem, 0x3C, kTex2dBytes);
+        test_fixtures::CommandQueueFixture qf;
+        CHECK(SUCCEEDED(qf.Initialize(&device, D3D12_COMMAND_LIST_TYPE_DIRECT, false)));
 
-        ScarlettSrvBackingResolver::DeferredUmaTextureDesc d{};
-        d.isDeferred = true;
-        d.titleAddr = static_cast<UINT64>(reinterpret_cast<std::uintptr_t>(texMem));
-        d.backingBytes = kTex2dBytes;
-        d.scarlettDesc = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0ull, 512ull, 512u, 1u, 1u,
-                          DXGI_FORMAT_R8G8B8A8_UNORM, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
-        d.createFmt = d.viewFmt = DXGI_FORMAT_R8G8B8A8_UNORM;
-        d.expectedDim = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        d.viewDim = D3D12_SRV_DIMENSION_TEXTURE2D;
-        d.width = 512u; d.height = 512u; d.depthOrArray = 1u; d.mipLevels = 1u; d.srvMipLevels = 1u;
-        ComPtr<ID3D12Resource> live2d;
-        CHECK(SUCCEEDED(resolver->MaterializeDeferredUmaTextureAndUpload(d, live2d)) && live2d != nullptr);
+        D3D12_RESOURCE_BARRIER toSrc = test_fixtures::TransitionBarrier(
+            srvSx.resource.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE, 0u);
+        qf.List()->ResourceBarrier(1u, &toSrc);
+        D3D12_TEXTURE_COPY_LOCATION dstLoc{}, srcLoc{};
+        dstLoc.pResource = rbBuf.Get();
+        dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        dstLoc.PlacedFootprint = fp;
+        srcLoc.pResource = srvSx.resource.Get();
+        srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        srcLoc.SubresourceIndex = 0u;
+        qf.List()->CopyTextureRegion(&dstLoc, 0u, 0u, 0u, &srcLoc, nullptr);
+        std::swap(toSrc.Transition.StateBefore, toSrc.Transition.StateAfter);
+        qf.List()->ResourceBarrier(1u, &toSrc);
+        CHECK(SUCCEEDED(qf.CloseIfOpen()));
+        CHECK(SUCCEEDED(uploader->SyncPendingImmediateUploadsOnQueue(qf.Queue())));
+        CHECK(SUCCEEDED(qf.SubmitAndWait(10000u)));
 
-        auto& recency = srv_backing::UmaTextureRecencyTracker::Instance();
-        recency.UpdateCurrentFrame(recency.CurrentFrame() + 100ull);
-        const UINT64 liveBeforeTrim = resolver->LiveUmaTextureBytes();
-        CHECK(liveBeforeTrim >= kTex2dBytes);
-        CHECK(resolver->TrimTextureCacheToTotalBudget(1ull) == 0ull);
-        CHECK(resolver->TrimTextureCacheToTotalBudget(0ull) == 0ull);
-        CHECK(resolver->TrimKeptTexturesToBudget(0ull) == 0ull);
-        CHECK(resolver->LiveUmaTextureBytes() == liveBeforeTrim);
-        ComPtr<ID3D12Resource> retained2d;
-        CHECK(SUCCEEDED(resolver->MaterializeDeferredUmaTextureAndUpload(d, retained2d)) &&
-              retained2d.Get() == live2d.Get());
-        // N11: ShouldPinUmaTextureFromEviction policy matrix lives in test_texture_layout.cpp.
+        std::vector<std::byte> actualRow(kRowBytes);
+        CHECK(SUCCEEDED(test_fixtures::ReadbackBufferBytes(rbBuf.Get(), 0ull, actualRow.data(), kRowBytes)));
+        CHECK(std::memcmp(actualRow.data(), linearPalette.data(), kRowBytes) == 0);
     }
 
-    // 3. P0-3C / R29 Fix C: MappedTextureReadbackHub rejects multi-texel tiled/UNKNOWN Scarlett
-    //    TEXTURE3D (prevents linear-pitch corruption) while accepting verified Scarlett LINEAR
-    //    TEXTURE3D (ROW_MAJOR / 0x100) and 1x1x1 single-texel targets, and schedules bindless UAV re-copy.
-    {
-        InstallMappedTextureReadbackHooks();
-        const D3D12_HEAP_PROPERTIES defHeap{
-            D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
-        D3D12_RESOURCE_DESC desc3d{};
-        desc3d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-        desc3d.Width = 32ull;
-        desc3d.Height = 32u;
-        desc3d.DepthOrArraySize = 4u;
-        desc3d.MipLevels = 1u;
-        desc3d.Format = DXGI_FORMAT_R32_UINT;
-        desc3d.SampleDesc = {1u, 0u};
-        desc3d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-        desc3d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    // A live TEXTURE1D must survive cache trimming even after a long idle period.
+    auto& recency = srv_backing::UmaTextureRecencyTracker::Instance();
+    recency.UpdateCurrentFrame(recency.CurrentFrame() + 100ull);
+    const UINT64 bytesBeforePinTrim = resolver->LiveUmaTextureBytes();
+    CHECK(bytesBeforePinTrim > 0ull);
+    const UINT64 evictedPinned = resolver->TrimTextureCacheToTotalBudget(1ull);
+    CHECK(evictedPinned == 0ull && evictTracker.count == 0ull);
+    CHECK(resolver->LiveUmaTextureBytes() == bytesBeforePinTrim);
 
-        ComPtr<ID3D12Resource> tex3d;
-        CHECK(SUCCEEDED(device.CreateCommittedResource(
-            &defHeap, D3D12_HEAP_FLAG_NONE, &desc3d, D3D12_RESOURCE_STATE_COMMON,
-            nullptr, IID_PPV_ARGS(tex3d.GetAddressOf()))));
-        auto& hub = MappedTextureReadbackHub::Instance();
+    std::puts("PASS: tiled TEXTURE1D materialization, GPU palette readback & live eviction pinning verified");
+    return true;
+}
 
-        // Tiled/UNKNOWN Scarlett 32x32x4 3D UAV MUST be rejected (no linear copy corruption).
-        void* rejectedTiled = hub.AcquireMappedPtr(tex3d.Get(), desc3d, 0u, nullptr, false);
-        CHECK(rejectedTiled == nullptr && !hub.IsEnrolledFast(tex3d.Get()));
-        std::string layoutDiag;
-        AppendMappedTextureReadbackLayoutDiag(layoutDiag);
-        CHECK(layoutDiag.find("[pc_compat][rbhub_layout_diag]") != std::string::npos);
-        CHECK(layoutDiag.find("SKIP") != std::string::npos);
+// Historical R28 P0-3B: Live bindless 2D textures survive trim under zero-byte OOM cache budgets.
+bool RunZeroBudgetLiveTextureRetentionOracle(ID3D12Device& device)
+{
+    using namespace pc_compat;
 
-        // Verified Scarlett LINEAR (ROW_MAJOR) 32x32x4 3D UAV MUST enroll and schedule bindless re-copy.
-        D3D12_RESOURCE_DESC scarlettLinear3d = desc3d;
-        scarlettLinear3d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        void* mapped3d = hub.AcquireMappedPtr(tex3d.Get(), scarlettLinear3d, 0u, nullptr, false);
-        CHECK(mapped3d != nullptr && hub.IsEnrolledFast(tex3d.Get()));
-        struct ForgetGuard {
-            ID3D12Resource* r = nullptr;
-            ~ForgetGuard() noexcept { if (r) MappedTextureReadbackHub::Instance().Forget(r); }
-        } fg{tex3d.Get()};
+    auto budget = std::make_shared<ScarlettVramBudget>();
+    AdapterMemoryConfig cfg{};
+    cfg.isUma = false;
+    cfg.dedicatedVideoMemoryBytes = 8188ull * 1024ull * 1024ull;
+    cfg.sharedSystemMemoryBytes = 8192ull * 1024ull * 1024ull;
+    budget->Initialize(cfg);
 
-        ComPtr<ID3D12CommandAllocator> alloc;
-        ComPtr<ID3D12GraphicsCommandList> list;
-        CHECK(SUCCEEDED(device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(alloc.GetAddressOf()))));
-        CHECK(SUCCEEDED(device.CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(list.GetAddressOf()))));
+    auto reg = ScarlettResourceAddressRegistry::Create();
+    auto resolver = ScarlettSrvBackingResolver::Create(&device, reg);
+    CHECK(reg != nullptr && resolver != nullptr);
+    resolver->SetVramBudget(budget);
+    resolver->SetTextureUploader(
+        [](void*, ID3D12Device&, ID3D12Resource&, const D3D12_RESOURCE_DESC&, const void*) noexcept -> HRESULT {
+            return S_OK;
+        },
+        nullptr);
 
-        // Initial enrollment copy drains needsInitialCopy.
-        CHECK(hub.HasPendingWorkForSubmit(&device, {}, true));
-        ComPtr<IUnknown> ka0;
-        UINT rec0 = 0u;
-        CHECK(hub.RecordPendingCopies(*list.Get(), &device, D3D12_COMMAND_LIST_TYPE_DIRECT, {}, true, ka0, &rec0) == S_OK);
-        CHECK(rec0 >= 1u);
-        CHECK(!hub.HasPendingWorkForSubmit(&device, {}, true));
+    constexpr SIZE_T kTex2dBytes = 1024u * 1024u; // 512x512 RGBA8
+    test_fixtures::ScopedVirtualAlloc texMem;
+    CHECK(texMem.Allocate(kTex2dBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    auto cleanup = test_fixtures::MakeScopeExit([&]() noexcept {
+        if (resolver) resolver->Clear();
+        srv_backing::PlacedUmaTextureHeapPool::Instance().ReleaseForDevice(&device);
+    });
+    std::memset(texMem.Get(), 0x3C, kTex2dBytes);
 
-        // Bindless texture UAV write notification (no explicit batchWrittenTextures) MUST schedule copy.
-        srv_backing::CrossFormatAliasTwinRegistry::Instance().MarkAllActiveSourcesWritten();
-        CHECK(hub.HasPendingWorkForSubmit(&device, {}, true));
-        ComPtr<IUnknown> ka1;
-        UINT rec1 = 0u;
-        CHECK(hub.RecordPendingCopies(*list.Get(), &device, D3D12_COMMAND_LIST_TYPE_DIRECT, {}, true, ka1, &rec1) == S_OK);
-        CHECK(rec1 >= 1u);
-        CHECK(!hub.HasPendingWorkForSubmit(&device, {}, true));
-        CHECK(SUCCEEDED(list->Close()));
-    }
+    ScarlettSrvBackingResolver::DeferredUmaTextureDesc d{};
+    d.isDeferred = true;
+    d.titleAddr = texMem.Address();
+    d.backingBytes = kTex2dBytes;
+    d.scarlettDesc = test_fixtures::Texture2DDesc(
+        512ull, 512u, DXGI_FORMAT_R8G8B8A8_UNORM, 1u, 1u,
+        D3D12_RESOURCE_FLAG_NONE, D3D12_TEXTURE_LAYOUT_ROW_MAJOR);
+    d.createFmt = d.viewFmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+    d.expectedDim = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    d.viewDim = D3D12_SRV_DIMENSION_TEXTURE2D;
+    d.width = 512u;
+    d.height = 512u;
+    d.depthOrArray = 1u;
+    d.mipLevels = 1u;
+    d.srvMipLevels = 1u;
+    ComPtr<ID3D12Resource> live2d;
+    CHECK(SUCCEEDED(resolver->MaterializeDeferredUmaTextureAndUpload(d, live2d)) && live2d != nullptr);
 
-    std::puts("PASS: R28/R29 P0-3A tiled TEXTURE1D, P0-3B/Fix-A IBL+soft-trim protection & P0-3C/Fix-C linear-only 3D UAV readback verified");
+    auto& recency = srv_backing::UmaTextureRecencyTracker::Instance();
+    recency.UpdateCurrentFrame(recency.CurrentFrame() + 100ull);
+    const UINT64 liveBeforeTrim = resolver->LiveUmaTextureBytes();
+    CHECK(liveBeforeTrim >= kTex2dBytes);
+    CHECK(resolver->TrimTextureCacheToTotalBudget(1ull) == 0ull);
+    CHECK(resolver->TrimTextureCacheToTotalBudget(0ull) == 0ull);
+    CHECK(resolver->TrimKeptTexturesToBudget(0ull) == 0ull);
+    CHECK(resolver->LiveUmaTextureBytes() == liveBeforeTrim);
+    ComPtr<ID3D12Resource> retained2d;
+    CHECK(SUCCEEDED(resolver->MaterializeDeferredUmaTextureAndUpload(d, retained2d)) &&
+          retained2d.Get() == live2d.Get());
+    // N11: ShouldPinUmaTextureFromEviction policy matrix lives in test_texture_layout.cpp.
+
+    std::puts("PASS: live bindless texture zero-budget retention & handle preservation verified");
+    return true;
+}
+
+// Historical R28 P0-3C / R29 Fix C: MappedTextureReadbackHub rejects multi-texel tiled/UNKNOWN
+// Scarlett TEXTURE3D while accepting verified LINEAR TEXTURE3D and scheduling bindless UAV re-copy.
+bool RunLinearOnly3dUavReadbackOracle(ID3D12Device& device)
+{
+    using namespace pc_compat;
+
+    InstallMappedTextureReadbackHooks();
+    const D3D12_HEAP_PROPERTIES defHeap = test_fixtures::HeapProps(D3D12_HEAP_TYPE_DEFAULT);
+    D3D12_RESOURCE_DESC desc3d{};
+    desc3d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    desc3d.Width = 32ull;
+    desc3d.Height = 32u;
+    desc3d.DepthOrArraySize = 4u;
+    desc3d.MipLevels = 1u;
+    desc3d.Format = DXGI_FORMAT_R32_UINT;
+    desc3d.SampleDesc = {1u, 0u};
+    desc3d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    desc3d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+    ComPtr<ID3D12Resource> tex3d;
+    CHECK(SUCCEEDED(device.CreateCommittedResource(
+        &defHeap, D3D12_HEAP_FLAG_NONE, &desc3d, D3D12_RESOURCE_STATE_COMMON,
+        nullptr, IID_PPV_ARGS(tex3d.GetAddressOf()))));
+    auto& hub = MappedTextureReadbackHub::Instance();
+    hub.Forget(tex3d.Get());
+    auto forgetGuard = test_fixtures::MakeScopeExit([&]() noexcept {
+        hub.Forget(tex3d.Get());
+    });
+
+    // Tiled/UNKNOWN Scarlett 32x32x4 3D UAV MUST be rejected (no linear copy corruption).
+    void* rejectedTiled = hub.AcquireMappedPtr(tex3d.Get(), desc3d, 0u, nullptr, false);
+    CHECK(rejectedTiled == nullptr && !hub.IsEnrolledFast(tex3d.Get()));
+    std::string layoutDiag;
+    AppendMappedTextureReadbackLayoutDiag(layoutDiag);
+    CHECK(layoutDiag.find("[pc_compat][rbhub_layout_diag]") != std::string::npos);
+    CHECK(layoutDiag.find("SKIP") != std::string::npos);
+
+    // Verified Scarlett LINEAR (ROW_MAJOR) 32x32x4 3D UAV MUST enroll and schedule bindless re-copy.
+    D3D12_RESOURCE_DESC scarlettLinear3d = desc3d;
+    scarlettLinear3d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    void* mapped3d = hub.AcquireMappedPtr(tex3d.Get(), scarlettLinear3d, 0u, nullptr, false);
+    CHECK(mapped3d != nullptr && hub.IsEnrolledFast(tex3d.Get()));
+
+    ComPtr<ID3D12CommandAllocator> alloc;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    CHECK(SUCCEEDED(device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(alloc.GetAddressOf()))));
+    CHECK(SUCCEEDED(device.CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(list.GetAddressOf()))));
+
+    // Initial enrollment copy drains needsInitialCopy.
+    CHECK(hub.HasPendingWorkForSubmit(&device, {}, true));
+    ComPtr<IUnknown> ka0;
+    UINT rec0 = 0u;
+    CHECK(hub.RecordPendingCopies(*list.Get(), &device, D3D12_COMMAND_LIST_TYPE_DIRECT, {}, true, ka0, &rec0) == S_OK);
+    CHECK(rec0 >= 1u);
+    CHECK(!hub.HasPendingWorkForSubmit(&device, {}, true));
+
+    // Bindless texture UAV write notification (no explicit batchWrittenTextures) MUST schedule copy.
+    srv_backing::CrossFormatAliasTwinRegistry::Instance().MarkAllActiveSourcesWritten();
+    CHECK(hub.HasPendingWorkForSubmit(&device, {}, true));
+    ComPtr<IUnknown> ka1;
+    UINT rec1 = 0u;
+    CHECK(hub.RecordPendingCopies(*list.Get(), &device, D3D12_COMMAND_LIST_TYPE_DIRECT, {}, true, ka1, &rec1) == S_OK);
+    CHECK(rec1 >= 1u);
+    CHECK(!hub.HasPendingWorkForSubmit(&device, {}, true));
+    CHECK(SUCCEEDED(list->Close()));
+
+    std::puts("PASS: linear-only 3D UAV readback hub enrollment & bindless re-copy verified");
     return true;
 }
 
@@ -5789,16 +5633,17 @@ bool RunFreshAliasCase(
 std::vector<CaseSpec> BuildCaseRegistry()
 {
     std::vector<CaseSpec> cases;
-    cases.reserve(30u);
+    cases.reserve(36u);
 
     const auto makeCpu = [](const char* id, const char* desc, std::function<bool()> fn) -> CaseSpec {
         return CaseSpec{
             id, "cpu", nullptr, kDepCpu, true, true, false, desc,
             [fn = std::move(fn)](const CaseContext&) { return WrapBoolResult(fn()); }};
     };
-    const auto makeGpu = [](const char* id, const char* desc, std::function<bool(ID3D12Device&)> fn) -> CaseSpec {
+    const auto makeGpu = [](const char* id, const char* desc, std::function<bool(ID3D12Device&)> fn,
+                            const char* extraGroups = nullptr) -> CaseSpec {
         return CaseSpec{
-            id, "gpu", nullptr, kDepGpu, true, false, false, desc,
+            id, "gpu", extraGroups, kDepGpu, true, false, false, desc,
             [fn = std::move(fn)](const CaseContext& ctx) {
                 auto& state = *static_cast<SuiteFixtureState*>(ctx.userData);
                 if (const auto dep = CheckDepsForCase(ctx, state); dep.outcome != CaseOutcome::Pass) return dep;
@@ -5840,17 +5685,34 @@ std::vector<CaseSpec> BuildCaseRegistry()
     cases.push_back(makeGpu("proxy-shadow-pool-gpu", "Atomic EnsureNative proxy ownership & UnalignedRawShadowCache recycle",
         [](ID3D12Device& dev) { return RunResourceProxyAndShadowPoolGpuOracle(dev); }));
     cases.push_back(makeGpu("mapped-tex-readback", "MappedTextureReadbackHub GPU readback & Forget lifecycle",
-        [](ID3D12Device& dev) { return RunMappedTextureReadbackOracle(dev); }));
-    cases.push_back(makeGpu("uma-mem-reclaim", "UMA texture Map/Unmap, explicit zero vs MEM_RESERVE skip & GPU protection",
-        [](ID3D12Device& dev) { return RunR23UmaMemOracle(dev); }));
-    cases.push_back(makeGpu("placed-tex-pool", "Unified PlacedUmaTextureHeapPool placement & empty-spare trim",
-        [](ID3D12Device& dev) { return RunR24PlacedPoolOracle(dev); }));
+        [](ID3D12Device& dev) { return RunMappedTextureReadbackOracle(dev); }, "gpu-readback"));
+    cases.push_back(makeGpu("uma-tex-map-unmap-partial",
+        "UMA texture partial multi-Mip/Slice Map/Unmap & RO-guard DisarmRangeForReadback",
+        [](ID3D12Device& dev) { return RunUmaTexturePartialMapUnmapOracle(dev); }, "uma-mem-reclaim,texture-map"));
+    cases.push_back(makeGpu("uma-tex-explicit-zero-and-sparse-skip",
+        "UMA texture explicit zero-fill overwrite vs untouched-zero and MEM_RESERVE streaming skip",
+        [](ID3D12Device& dev) { return RunUmaTextureExplicitZeroAndReserveSkipOracle(dev); }, "uma-mem-reclaim,texture-map"));
+    cases.push_back(makeGpu("uma-tex-concurrent-map-unmap",
+        "UMA texture concurrent multi-thread and nested Map/Unmap GPU readback",
+        [](ID3D12Device& dev) { return RunUmaTextureConcurrentMapUnmapOracle(dev); }, "uma-mem-reclaim,texture-map"));
+    cases.push_back(makeGpu("uma-tex-gpu-owned-protection",
+        "UMA texture GPU-owned subresource protection, surgical reclaim & RT suppression",
+        [](ID3D12Device& dev) { return RunUmaTextureGpuOwnedProtectionOracle(dev); }, "uma-mem-reclaim,gpu-readback"));
+    cases.push_back(makeGpu("placed-tex-pool", "Unified PlacedUmaTextureHeapPool 4K/64K placement & empty-spare trim",
+        [](ID3D12Device& dev) { return RunPlacedTextureHeapPoolOracle(dev); }, "texture-layout"));
     cases.push_back(makeGpu("lossless-kept-cache", "Lossless kept-only texture cache & dead-VA detach",
-        [](ID3D12Device& dev) { return RunR25LosslessKeptCacheOracle(dev); }));
+        [](ID3D12Device& dev) { return RunLosslessKeptTextureCacheOracle(dev); }, "lossless-reclaim"));
     cases.push_back(makeGpu("transient-ring-probe", "Partial-overlap transient ring routing & zero-TTL non-XMem probe",
-        [](ID3D12Device& dev) { return RunR26PerfAndRingSoundnessOracle(dev); }));
-    cases.push_back(makeGpu("tiled-tex1d-visual", "Tiled TEXTURE1D readback, zero-budget live retention & linear 3D UAV",
-        [](ID3D12Device& dev) { return RunR28P0VisualClosureOracle(dev); }));
+        [](ID3D12Device& dev) { return RunTransientRingAndNonXmemProbeOracle(dev); }, "texture-layout"));
+    cases.push_back(makeGpu("tiled-tex1d-layout-and-readback",
+        "Tiled TEXTURE1D materialization, GPU palette readback & live eviction pinning",
+        [](ID3D12Device& dev) { return RunTiledTexture1dLayoutAndReadbackOracle(dev); }, "tiled-tex1d-visual,texture-layout"));
+    cases.push_back(makeGpu("zero-budget-live-tex-retention",
+        "Live bindless texture retention under zero-byte OOM cache trim budgets",
+        [](ID3D12Device& dev) { return RunZeroBudgetLiveTextureRetentionOracle(dev); }, "tiled-tex1d-visual,lossless-reclaim"));
+    cases.push_back(makeGpu("linear-only-3d-uav-readback",
+        "MappedTextureReadbackHub linear-only 3D UAV enrollment & bindless re-copy",
+        [](ID3D12Device& dev) { return RunLinearOnly3dUavReadbackOracle(dev); }, "tiled-tex1d-visual,gpu-readback"));
     cases.push_back(makeGpu("reserved-buffer", "Reserved tiled buffer alias oracle",
         [](ID3D12Device& dev) { return RunReservedBufferAliasOracle(dev); }));
 
@@ -6002,7 +5864,10 @@ try {
     cfg.legacyFlags = {
         {"--m1-budget",
          "physical-budget-cpu,hwrt-meshlet-cpu,sparse-geometry-gpu,hwrt-gpu,proxy-shadow-pool-gpu,"
-         "mapped-tex-readback,uma-mem-reclaim,placed-tex-pool,lossless-kept-cache,transient-ring-probe,tiled-tex1d-visual",
+         "mapped-tex-readback,uma-tex-map-unmap-partial,uma-tex-explicit-zero-and-sparse-skip,"
+         "uma-tex-concurrent-map-unmap,uma-tex-gpu-owned-protection,placed-tex-pool,"
+         "lossless-kept-cache,transient-ring-probe,tiled-tex1d-layout-and-readback,"
+         "zero-budget-live-tex-retention,linear-only-3d-uav-readback",
          nullptr, true, false, false, false, "Budget, sparse geometry, HWRT & UMA texture GPU suite"},
         {"--mapped-tex-readback", "mapped-tex-readback", nullptr, true, false, false, false, "MappedTextureReadbackHub GPU oracle"},
         {"--reserved-buffer", "reserved-buffer", nullptr, true, false, false, false, "Reserved tiled buffer alias oracle"},

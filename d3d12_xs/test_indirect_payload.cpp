@@ -6,6 +6,7 @@
 #include "memory/scarlett_physical_budget.h"
 #include "scarlett_gpu_written_tracker.h"
 #include "test_common_runner.h"
+#include "tests/fixtures/buffer_readback_fixture.h"
 
 #include <array>
 #include <bit>
@@ -29,91 +30,45 @@ HRESULT MakeBuffer(ID3D12Device* device, D3D12_HEAP_TYPE type,
                    ID3D12Resource** out,
                    D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE)
 {
-    D3D12_HEAP_PROPERTIES heap{};
-    heap.Type = type;
-    heap.CreationNodeMask = 1;
-    heap.VisibleNodeMask = 1;
-    D3D12_RESOURCE_DESC desc{};
-    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    desc.Width = size;
-    desc.Height = 1;
-    desc.DepthOrArraySize = 1;
-    desc.MipLevels = 1;
-    desc.SampleDesc.Count = 1;
-    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    desc.Flags = flags;
-    return device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                                           state, nullptr, IID_PPV_ARGS(out));
+    return pc_compat::test_fixtures::CreateCommittedBuffer(device, type, state, size, out, flags);
 }
 
 HRESULT MakeSeededUploadBuffer(ID3D12Device* device, const void* data, UINT64 size,
                                ID3D12Resource** out)
 {
-    ComPtr<ID3D12Resource> buf;
-    HRESULT hr = MakeBuffer(device, D3D12_HEAP_TYPE_UPLOAD,
-                            D3D12_RESOURCE_STATE_GENERIC_READ, size, buf.GetAddressOf());
-    if (FAILED(hr)) {
-        return hr;
-    }
-    const D3D12_RANGE noRead{0u, 0u};
-    void* mapped = nullptr;
-    hr = buf->Map(0u, &noRead, &mapped);
-    if (FAILED(hr) || !mapped) {
-        return FAILED(hr) ? hr : E_FAIL;
-    }
-    std::memcpy(mapped, data, static_cast<size_t>(size));
-    buf->Unmap(0u, nullptr);
-    *out = buf.Detach();
-    return S_OK;
+    return pc_compat::test_fixtures::CreateSeededUploadBuffer(device, data, size, out);
 }
 
 void CopyCommonToReadback(ID3D12GraphicsCommandList* list, ID3D12Resource* readback,
                           ID3D12Resource* res, UINT dstOffset, UINT bytes)
 {
-    D3D12_RESOURCE_BARRIER transition{};
-    transition.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    transition.Transition = {res, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                             D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE};
-    list->ResourceBarrier(1u, &transition);
-    list->CopyBufferRegion(readback, dstOffset, res, 0u, bytes);
-    std::swap(transition.Transition.StateBefore, transition.Transition.StateAfter);
-    list->ResourceBarrier(1u, &transition);
+    pc_compat::test_fixtures::RecordCopyCommonBufferToReadback(
+        list, readback, dstOffset, res, 0ull, bytes);
 }
 
 struct IndirectPayloadGpuFixture {
-    HMODULE d3d12Dll = nullptr;
-    ComPtr<ID3D12Device> device;
-    ComPtr<ID3D12CommandQueue> queue;
-    ComPtr<ID3D12CommandAllocator> allocator;
-    ComPtr<ID3D12GraphicsCommandList> list;
-    ComPtr<ID3D12Fence> fence;
+    pc_compat::test_fixtures::NativeDeviceFixture deviceFixture;
+    pc_compat::test_fixtures::CommandQueueFixture queueFixture;
     std::unique_ptr<ScarlettIndirectClampPass> pass;
-    UINT64 nextFenceValue = 1ull;
     bool initialized = false;
     bool initAttempted = false;
-    bool listClosed = true;
     pc_compat::test_runner::CaseResult initResult = pc_compat::test_runner::CaseResult::Pass();
 
     void Reset() noexcept
     {
         pass.reset();
-        fence.Reset();
-        list.Reset();
-        allocator.Reset();
-        queue.Reset();
-        device.Reset();
-        if (d3d12Dll) {
-            FreeLibrary(d3d12Dll);
-            d3d12Dll = nullptr;
-        }
+        queueFixture.Reset();
+        deviceFixture.Reset();
         initialized = false;
-        listClosed = true;
     }
 
     ~IndirectPayloadGpuFixture()
     {
         Reset();
     }
+
+    [[nodiscard]] ID3D12Device* Device() const noexcept { return deviceFixture.Device(); }
+    [[nodiscard]] ID3D12GraphicsCommandList* List() const noexcept { return queueFixture.List(); }
 
     pc_compat::test_runner::CaseResult EnsureInitialized()
     {
@@ -122,32 +77,18 @@ struct IndirectPayloadGpuFixture {
             return initResult;
         }
         initAttempted = true;
-        d3d12Dll = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        const auto create = d3d12Dll ? std::bit_cast<decltype(&D3D12CreateDevice)>(
-            GetProcAddress(d3d12Dll, "D3D12CreateDevice")) : nullptr;
-        if (!create || FAILED(create(nullptr, D3D_FEATURE_LEVEL_11_0,
-                                     IID_PPV_ARGS(device.GetAddressOf())))) {
+        if (FAILED(deviceFixture.Initialize(D3D_FEATURE_LEVEL_11_0))) {
             Reset();
             initResult = CaseResult::Skip("D3D12 device unavailable");
             return initResult;
         }
-        D3D12_COMMAND_QUEUE_DESC qd{};
-        if (FAILED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(queue.GetAddressOf()))) ||
-            FAILED(device->CreateCommandAllocator(
-                D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(allocator.GetAddressOf()))) ||
-            FAILED(device->CreateCommandList(
-                0u, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(),
-                nullptr, IID_PPV_ARGS(list.GetAddressOf()))) ||
-            FAILED(list->Close()) ||
-            FAILED(device->CreateFence(
-                0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf())))) {
+        if (FAILED(queueFixture.Initialize(deviceFixture.Device(), D3D12_COMMAND_LIST_TYPE_DIRECT, true))) {
             Reset();
             initResult = CaseResult::Fail("D3D12 fixture object creation failed");
             return initResult;
         }
-        listClosed = true;
         pass = std::make_unique<ScarlettIndirectClampPass>(
-            device.Get(), /*diagnosticBudget=*/true, /*sampleMesh=*/true);
+            deviceFixture.Device(), /*diagnosticBudget=*/true, /*sampleMesh=*/true);
         initialized = true;
         initResult = CaseResult::Pass();
         return initResult;
@@ -155,35 +96,14 @@ struct IndirectPayloadGpuFixture {
 
     int BeginCommandList()
     {
-        if (!listClosed) {
-            CHECK(SUCCEEDED(list->Close()));
-            listClosed = true;
-        }
-        CHECK(SUCCEEDED(allocator->Reset()));
-        CHECK(SUCCEEDED(list->Reset(allocator.Get(), nullptr)));
-        listClosed = false;
+        CHECK(SUCCEEDED(queueFixture.BeginRecording()));
         return 0;
     }
 
     int SubmitAndWait(DWORD timeoutMs = 30000u)
     {
-        CHECK(!listClosed);
-        CHECK(SUCCEEDED(list->Close()));
-        listClosed = true;
-        ID3D12CommandList* lists[] = {list.Get()};
-        queue->ExecuteCommandLists(1u, lists);
-        const UINT64 target = nextFenceValue++;
-        CHECK(SUCCEEDED(queue->Signal(fence.Get(), target)));
-        if (fence->GetCompletedValue() < target) {
-            const HANDLE ev = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
-            CHECK(ev != nullptr);
-            const HRESULT hr = fence->SetEventOnCompletion(target, ev);
-            const DWORD wait = SUCCEEDED(hr) ? ::WaitForSingleObject(ev, timeoutMs) : WAIT_FAILED;
-            ::CloseHandle(ev);
-            CHECK(SUCCEEDED(hr) && wait == WAIT_OBJECT_0);
-        }
-        CHECK(fence->GetCompletedValue() >= target);
-        CHECK(SUCCEEDED(device->GetDeviceRemovedReason()));
+        CHECK(!queueFixture.IsListClosed());
+        CHECK(SUCCEEDED(queueFixture.SubmitAndWait(timeoutMs)));
         return 0;
     }
 };
@@ -468,8 +388,8 @@ int TestPhysicalBudgetStreamedAccountingCpu()
 int TestIndirectDispatchAndGraphicsGpu(IndirectPayloadGpuFixture& fx)
 {
     CHECK(fx.BeginCommandList() == 0);
-    ID3D12Device* const device = fx.device.Get();
-    ID3D12GraphicsCommandList* const list = fx.list.Get();
+    ID3D12Device* const device = fx.Device();
+    ID3D12GraphicsCommandList* const list = fx.List();
     auto& pass = *fx.pass;
     const UINT thread = GetCurrentThreadId();
 
@@ -652,8 +572,8 @@ int TestIndirectDispatchAndGraphicsGpu(IndirectPayloadGpuFixture& fx)
 int TestIndirectQuotaGrowthAndResetGpu(IndirectPayloadGpuFixture& fx)
 {
     CHECK(fx.BeginCommandList() == 0);
-    ID3D12Device* const device = fx.device.Get();
-    ID3D12GraphicsCommandList* const list = fx.list.Get();
+    ID3D12Device* const device = fx.Device();
+    ID3D12GraphicsCommandList* const list = fx.List();
     auto& pass = *fx.pass;
     const UINT thread = GetCurrentThreadId();
 
@@ -764,8 +684,8 @@ int TestIndirectQuotaGrowthAndResetGpu(IndirectPayloadGpuFixture& fx)
 int TestIndirectWideComputeDispatchGpu(IndirectPayloadGpuFixture& fx)
 {
     CHECK(fx.BeginCommandList() == 0);
-    ID3D12Device* const device = fx.device.Get();
-    ID3D12GraphicsCommandList* const list = fx.list.Get();
+    ID3D12Device* const device = fx.Device();
+    ID3D12GraphicsCommandList* const list = fx.List();
     auto& pass = *fx.pass;
     const UINT thread = GetCurrentThreadId();
 
@@ -880,8 +800,8 @@ int TestIndirectWideComputeDispatchGpu(IndirectPayloadGpuFixture& fx)
 int TestIndirectMeshLayoutsGpu(IndirectPayloadGpuFixture& fx)
 {
     CHECK(fx.BeginCommandList() == 0);
-    ID3D12Device* const device = fx.device.Get();
-    ID3D12GraphicsCommandList* const list = fx.list.Get();
+    ID3D12Device* const device = fx.Device();
+    ID3D12GraphicsCommandList* const list = fx.List();
     auto& pass = *fx.pass;
     const UINT thread = GetCurrentThreadId();
 
@@ -1008,8 +928,8 @@ int TestIndirectMeshLayoutsGpu(IndirectPayloadGpuFixture& fx)
 int TestIndirectCountedAggregateParityGpu(IndirectPayloadGpuFixture& fx)
 {
     CHECK(fx.BeginCommandList() == 0);
-    ID3D12Device* const device = fx.device.Get();
-    ID3D12GraphicsCommandList* const list = fx.list.Get();
+    ID3D12Device* const device = fx.Device();
+    ID3D12GraphicsCommandList* const list = fx.List();
     auto& pass = *fx.pass;
     const UINT thread = GetCurrentThreadId();
 
@@ -1103,8 +1023,8 @@ int TestIndirectCountedAggregateParityGpu(IndirectPayloadGpuFixture& fx)
 int TestIndirectHeterogeneousBatchAndReclaimGpu(IndirectPayloadGpuFixture& fx)
 {
     CHECK(fx.BeginCommandList() == 0);
-    ID3D12Device* const device = fx.device.Get();
-    ID3D12GraphicsCommandList* const list = fx.list.Get();
+    ID3D12Device* const device = fx.Device();
+    ID3D12GraphicsCommandList* const list = fx.List();
     auto& pass = *fx.pass;
     const UINT thread = GetCurrentThreadId();
     using AppendStatus = ScarlettIndirectClampPass::LiveBatchAppendStatus;
@@ -1284,8 +1204,8 @@ int TestIndirectHeterogeneousBatchAndReclaimGpu(IndirectPayloadGpuFixture& fx)
 int TestIndirectHazardSplitAndImmutableGpu(IndirectPayloadGpuFixture& fx)
 {
     CHECK(fx.BeginCommandList() == 0);
-    ID3D12Device* const device = fx.device.Get();
-    ID3D12GraphicsCommandList* const list = fx.list.Get();
+    ID3D12Device* const device = fx.Device();
+    ID3D12GraphicsCommandList* const list = fx.List();
     auto& pass = *fx.pass;
     const UINT thread = GetCurrentThreadId();
     using AppendStatus = ScarlettIndirectClampPass::LiveBatchAppendStatus;
@@ -1465,8 +1385,8 @@ int TestIndirectHazardSplitAndImmutableGpu(IndirectPayloadGpuFixture& fx)
 int TestIndirectCountedTailBoundariesGpu(IndirectPayloadGpuFixture& fx)
 {
     CHECK(fx.BeginCommandList() == 0);
-    ID3D12Device* const device = fx.device.Get();
-    ID3D12GraphicsCommandList* const list = fx.list.Get();
+    ID3D12Device* const device = fx.Device();
+    ID3D12GraphicsCommandList* const list = fx.List();
     auto& pass = *fx.pass;
     const UINT thread = GetCurrentThreadId();
 
@@ -1567,8 +1487,8 @@ int TestIndirectCountedTailBoundariesGpu(IndirectPayloadGpuFixture& fx)
 int TestIndirectPreservePrefixParityGpu(IndirectPayloadGpuFixture& fx)
 {
     CHECK(fx.BeginCommandList() == 0);
-    ID3D12Device* const device = fx.device.Get();
-    ID3D12GraphicsCommandList* const list = fx.list.Get();
+    ID3D12Device* const device = fx.Device();
+    ID3D12GraphicsCommandList* const list = fx.List();
     auto& pass = *fx.pass;
     const UINT thread = GetCurrentThreadId();
 
@@ -1677,7 +1597,7 @@ int TestIndirectPreservePrefixParityGpu(IndirectPayloadGpuFixture& fx)
 
 int TestIndirectWriteLogAndMergeInvariantsGpu(IndirectPayloadGpuFixture& fx)
 {
-    ID3D12Device* const device = fx.device.Get();
+    ID3D12Device* const device = fx.Device();
     auto& pass = *fx.pass;
     const UINT thread = GetCurrentThreadId();
     using AppendStatus = ScarlettIndirectClampPass::LiveBatchAppendStatus;
@@ -1792,8 +1712,8 @@ int TestIndirectWriteLogAndMergeInvariantsGpu(IndirectPayloadGpuFixture& fx)
 int TestDirectBindlessShadowGpuCopy(IndirectPayloadGpuFixture& fx)
 {
     CHECK(fx.BeginCommandList() == 0);
-    ID3D12Device* const device = fx.device.Get();
-    ID3D12GraphicsCommandList* const cmdList = fx.list.Get();
+    ID3D12Device* const device = fx.Device();
+    ID3D12GraphicsCommandList* const cmdList = fx.List();
 
     // Real GPU batched unaligned shadow copy (+16B and +80B slices sharing the
     // same DEFAULT ALLOW_UNORDERED_ACCESS source arena) using
