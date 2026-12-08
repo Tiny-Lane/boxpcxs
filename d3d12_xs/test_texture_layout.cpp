@@ -2021,18 +2021,18 @@ static void CheckNeutralGrayGpuParity() {
             writeSrvX(rawDev, &rdesc, rawView, visCpuAt(slot).ptr);
         };
 
-        auto assertNeutralGrayRgb = [&](const char* label, const uint32_t v[7]) {
+        auto assertNeutralGrayRgb = [&](const char* label, const uint32_t v[7], uint32_t expectedAlpha = 0u) {
             const bool ok =
                 (v[0] >= 126u && v[0] <= 132u) &&
                 (v[1] >= 126u && v[1] <= 132u) &&
                 (v[2] >= 126u && v[2] <= 132u) &&
-                (v[3] == 255u) &&
+                (v[3] == expectedAlpha) &&
                 (v[4] >= 124u && v[4] <= 134u) &&
                 (v[5] >= 124u && v[5] <= 134u) &&
                 (v[6] >= 124u && v[6] <= 134u);
             if (!ok) {
-                std::fprintf(stderr, "CheckNeutralGrayGpuParity[%s]: rgba=(%u,%u,%u,%u) ycbcr=(%u,%u,%u)\n",
-                             label, v[0], v[1], v[2], v[3], v[4], v[5], v[6]);
+                std::fprintf(stderr, "CheckNeutralGrayGpuParity[%s]: rgba=(%u,%u,%u,%u expA=%u) ycbcr=(%u,%u,%u)\n",
+                             label, v[0], v[1], v[2], v[3], expectedAlpha, v[4], v[5], v[6]);
             }
             CHECK(ok);
         };
@@ -2057,7 +2057,9 @@ static void CheckNeutralGrayGpuParity() {
             writeRawTex2dSrv(slot, tc.fmt, 256u, 256u, 1u, unmappedFreeVa);
             uint32_t vals[7]{};
             runSample(slot, vals);
-            assertNeutralGrayRgb(tc.name, vals);
+            const uint32_t expA =
+                (tc.fmt == DXGI_FORMAT_BC1_UNORM || tc.fmt == DXGI_FORMAT_BC1_UNORM_SRGB) ? 255u : 0u;
+            assertNeutralGrayRgb(tc.name, vals, expA);
         }
         {
             const UINT bc4Slot = nextSlot++;
@@ -2206,7 +2208,7 @@ static void CheckNeutralGrayGpuParity() {
             writeRawTex2dSrv(commitZeroBc1SmallSlot, DXGI_FORMAT_BC1_UNORM, 32u, 32u, 1u,
                              zBase + 720896ull);
             runSample(commitZeroBc1SmallSlot, vals);
-            assertNeutralGrayRgb("mem_commit_zero_BC1_small_1mip", vals);
+            assertNeutralGrayRgb("mem_commit_zero_BC1_small_1mip", vals, 255u);
 
             const UINT commitZeroRg16SmallSlot = nextSlot++;
             writeRawTex2dSrv(commitZeroRg16SmallSlot, DXGI_FORMAT_R16G16_UNORM, 32u, 32u, 1u,
@@ -2355,7 +2357,8 @@ static void CheckNeutralGrayGpuParity() {
                 uint32_t vals[7]{};
                 runSample(burstSlots[i], vals);
                 if (cases[i].channels == 4u) {
-                    assertNeutralGrayRgb(cases[i].label, vals);
+                    const uint32_t expA = (cases[i].resFmt == DXGI_FORMAT_BC1_UNORM) ? 255u : 0u;
+                    assertNeutralGrayRgb(cases[i].label, vals, expA);
                 } else if (cases[i].channels == 2u) {
                     CHECK(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u);
                 } else {
@@ -2723,7 +2726,7 @@ static void CheckNeutralGrayGpuParity() {
             writeRawTex2dSrv(srgbZeroBc1Slot, DXGI_FORMAT_BC1_TYPELESS, 256u, 256u, 1u,
                              zSrgbBase + 393216ull, DXGI_FORMAT_BC1_UNORM_SRGB);
             runSample(srgbZeroBc1Slot, vals);
-            assertNeutralGrayRgb("mem_commit_zero_BC1_TYPELESS_SRGB", vals);
+            assertNeutralGrayRgb("mem_commit_zero_BC1_TYPELESS_SRGB", vals, 255u);
 
             const UINT srgbZeroRgbaSlot = nextSlot++;
             writeRawTex2dSrv(srgbZeroRgbaSlot, DXGI_FORMAT_R8G8B8A8_TYPELESS, 256u, 256u, 9u,
@@ -3901,6 +3904,113 @@ int main(int argc, char** argv) {
                 }
             }
             std::puts("PASS: 4 KiB chunked WC streaming digest matches whole-span traversal bit-for-bit");
+        }
+
+        // Verify R28 tiled TEXTURE1D layout + detile parity against thin TEXTURE2D (Height==1, y==0)
+        // across all 14 verified Standard and XOR swizzle modes, 5 BPEs, mip chains, and array slices.
+        {
+            const D3D12_RESOURCE_DESC undef1d{
+                D3D12_RESOURCE_DIMENSION_TEXTURE1D, 0ull, 256ull, 1u, 1u, 1u,
+                DXGI_FORMAT_R8G8B8A8_UNORM, {1u, 0u}, D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
+                D3D12_RESOURCE_FLAG_NONE};
+            CHECK(ResolveScarlettSwizzleMode(undef1d, rdna2::describe(undef1d.Format)) == XG_SWIZZLE_MODE_LINEAR);
+            ScarlettTextureLayout undefLay{};
+            CHECK(ComputeScarlettTextureLayout(undef1d, undefLay) == S_OK);
+            CHECK(undefLay.swizzleMode == XG_SWIZZLE_MODE_LINEAR && undefLay.pattern2d == nullptr && undefLay.totalSizeBytes == 1024u);
+
+            const D3D12_RESOURCE_DESC std1d{
+                D3D12_RESOURCE_DIMENSION_TEXTURE1D, 0ull, 256ull, 1u, 1u, 1u,
+                DXGI_FORMAT_R8G8B8A8_UNORM, {1u, 0u}, D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE,
+                D3D12_RESOURCE_FLAG_NONE};
+            CHECK(ResolveScarlettSwizzleMode(std1d, rdna2::describe(std1d.Format)) == XG_SWIZZLE_MODE_64KB_S);
+
+            const XG_SWIZZLE_MODE modes1d[] = {
+                XG_SWIZZLE_MODE_256B_S, XG_SWIZZLE_MODE_256B_D,
+                XG_SWIZZLE_MODE_4KB_S, XG_SWIZZLE_MODE_4KB_D,
+                XG_SWIZZLE_MODE_64KB_S, XG_SWIZZLE_MODE_64KB_D,
+                XG_SWIZZLE_MODE_64KB_S_T, XG_SWIZZLE_MODE_64KB_D_T,
+                XG_SWIZZLE_MODE_4KB_S_X, XG_SWIZZLE_MODE_4KB_D_X,
+                XG_SWIZZLE_MODE_64KB_Z_X, XG_SWIZZLE_MODE_64KB_S_X,
+                XG_SWIZZLE_MODE_64KB_D_X, XG_SWIZZLE_MODE_64KB_R_X,
+            };
+            const DXGI_FORMAT fmts1d[] = {
+                DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R16_FLOAT,
+                DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                DXGI_FORMAT_R32G32B32A32_FLOAT,
+            };
+            UINT checked1d = 0u;
+            for (XG_SWIZZLE_MODE mode : modes1d) {
+                for (DXGI_FORMAT fmt : fmts1d) {
+                    const rdna2::Format fi = rdna2::describe(fmt);
+                    if (mode == XG_SWIZZLE_MODE_64KB_Z_X && fi.bytes == 16u) {
+                        D3D12_RESOURCE_DESC bad16{
+                            D3D12_RESOURCE_DIMENSION_TEXTURE1D, 0ull, 256ull, 1u, 1u, 1u,
+                            fmt, {1u, 0u}, static_cast<D3D12_TEXTURE_LAYOUT>(0x100u | static_cast<UINT>(mode)),
+                            D3D12_RESOURCE_FLAG_NONE};
+                        ScarlettTextureLayout badLay{};
+                        CHECK(ComputeScarlettTextureLayout(bad16, badLay) == DXGI_ERROR_UNSUPPORTED);
+                        continue;
+                    }
+                    for (UINT width : {256u, 512u}) {
+                        const UINT16 mips = (width == 512u) ? 4u : 1u;
+                        const UINT16 slices = (width == 512u) ? 2u : 1u;
+                        D3D12_RESOURCE_DESC d1{
+                            D3D12_RESOURCE_DIMENSION_TEXTURE1D, 0ull, width, 1u, slices, mips,
+                            fmt, {1u, 0u}, static_cast<D3D12_TEXTURE_LAYOUT>(0x100u | static_cast<UINT>(mode)),
+                            D3D12_RESOURCE_FLAG_NONE};
+                        D3D12_RESOURCE_DESC d2 = d1;
+                        d2.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                        ScarlettTextureLayout l1{}, l2{};
+                        CHECK(ComputeScarlettTextureLayout(d1, l1) == S_OK);
+                        CHECK(ComputeScarlettTextureLayout(d2, l2) == S_OK);
+                        CHECK(l1.totalSizeBytes == l2.totalSizeBytes);
+                        CHECK(l1.arrayStrideBytes == l2.arrayStrideBytes);
+                        CHECK(l1.baseAlignmentBytes == l2.baseAlignmentBytes);
+                        CHECK(l1.firstTailMip == l2.firstTailMip);
+                        CHECK(l1.pattern2d == l2.pattern2d && l1.pattern2d != nullptr);
+                        CHECK(l1.xorEquation == l2.xorEquation);
+                        std::vector<std::byte> tiled1(l1.totalSizeBytes, std::byte{0xCCu});
+                        std::vector<std::byte> tiled2(l2.totalSizeBytes, std::byte{0xCCu});
+                        for (UINT s = 0u; s < slices; ++s) {
+                            for (UINT m = 0u; m < mips; ++m) {
+                                CHECK(l1.mips[m].offsetBytes == l2.mips[m].offsetBytes);
+                                CHECK(l1.mips[m].widthElements == l2.mips[m].widthElements);
+                                CHECK(l1.mips[m].heightElements == 1u && l2.mips[m].heightElements == 1u);
+                                CHECK(l1.mips[m].tailX == l2.mips[m].tailX && l1.mips[m].tailY == l2.mips[m].tailY);
+                                const UINT rowBytes = l1.mips[m].widthElements * fi.bytes;
+                                std::vector<std::byte> palette(rowBytes);
+                                for (UINT b = 0u; b < rowBytes; ++b) {
+                                    palette[b] = static_cast<std::byte>((b * 37u + s * 13u + m * 7u + 0x21u) & 0xFFu);
+                                }
+                                const size_t spanBase = static_cast<size_t>(s) * l1.arrayStrideBytes + l1.mips[m].offsetBytes;
+                                const size_t spanBytes = l1.SubresourceBytes(l1.mips[m]);
+                                CHECK(uma_upload_detail::TileSubresourceFromLinear(
+                                    l1, m, tiled1.data() + spanBase, spanBytes,
+                                    palette.data(), palette.size(), rowBytes, 1u, 1u, s));
+                                CHECK(uma_upload_detail::TileSubresourceFromLinear(
+                                    l2, m, tiled2.data() + spanBase, spanBytes,
+                                    palette.data(), palette.size(), rowBytes, 1u, 1u, s));
+                                std::vector<std::byte> decoded(rowBytes, std::byte{0u});
+                                CHECK(uma_upload_detail::DetileSubresourceToStaging(
+                                    l1, m, tiled1.data() + spanBase, spanBytes,
+                                    decoded.data(), decoded.size(), rowBytes, 1u, 1u, fi.bytes, false, s));
+                                CHECK(decoded == palette);
+                            }
+                        }
+                        CHECK(tiled1 == tiled2);
+                        ++checked1d;
+                    }
+                }
+            }
+            for (UINT badMode : {3u, 4u, 7u, 8u, 11u, 28u, 31u}) {
+                D3D12_RESOURCE_DESC bad1d{
+                    D3D12_RESOURCE_DIMENSION_TEXTURE1D, 0ull, 256ull, 1u, 1u, 1u,
+                    DXGI_FORMAT_R8G8B8A8_UNORM, {1u, 0u}, static_cast<D3D12_TEXTURE_LAYOUT>(0x100u | badMode),
+                    D3D12_RESOURCE_FLAG_NONE};
+                ScarlettTextureLayout badLay{};
+                CHECK(ComputeScarlettTextureLayout(bad1d, badLay) == DXGI_ERROR_UNSUPPORTED);
+            }
+            std::printf("PASS: R28 tiled TEXTURE1D layout + detile parity verified (%u cases, 100%% 2D H=1 match)\n", checked1d);
         }
 
         dev.Reset();

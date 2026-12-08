@@ -10,6 +10,7 @@
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 
+#include "scarlett_pipeline_binding.h"
 #include "scarlett_translated_shader_cache.h"
 #include "translated/graphics_warm_record.h"
 #include "translated/translated_pipeline_library.h"
@@ -531,6 +532,51 @@ bool CheckDecoupledSchedulerAndWarmLibrary(ID3D12Device* device, const std::vect
         const auto warmTel = warmLib->Telemetry();
         if (warmTel.cacheLoad.count < 2ull) {
             std::fprintf(stderr, "FAIL: cacheLoad timing counter did not record loads\n");
+            return false;
+        }
+
+        // Phase B2: Idle trim releases the primary ID3D12PipelineLibrary1 + mapped
+        // .psolib snapshot while keeping active dedup hits warm without reopening,
+        // then transparently reopens on demand after dedup entries are pruned.
+        warmLib->TrimIdleState(/*force=*/true);
+        if (!warmLib->IsPrimaryLibraryDormant() || warmLib->Telemetry().libraryShardCount != 0u) {
+            std::fprintf(stderr, "FAIL: TrimIdleState(true) did not transition primary library dormant (dormant=%u shards=%u)\n",
+                         warmLib->IsPrimaryLibraryDormant() ? 1u : 0u,
+                         warmLib->Telemetry().libraryShardCount);
+            return false;
+        }
+        ComPtr<ID3D12PipelineState> loaded3;
+        bool dedup3 = false;
+        if (FAILED(warmLib->TryLoadCompute(kKey, csDesc, IID_PPV_ARGS(loaded3.GetAddressOf()), &dedup3)) ||
+            !loaded3 || !dedup3 || !warmLib->IsPrimaryLibraryDormant()) {
+            std::fprintf(stderr, "FAIL: dormant dedup hit failed or reopened primary library unnecessarily\n");
+            return false;
+        }
+        loaded1.Reset();
+        loaded2.Reset();
+        loaded3.Reset();
+        warmLib->TrimIdleState(/*force=*/true);
+        if (warmLib->Telemetry().activeDedupEntries != 0ull || !warmLib->IsPrimaryLibraryDormant()) {
+            std::fprintf(stderr, "FAIL: TrimIdleState(true) did not prune unreferenced dedup entry while dormant (entries=%llu)\n",
+                         static_cast<unsigned long long>(warmLib->Telemetry().activeDedupEntries));
+            return false;
+        }
+        ComPtr<ID3D12PipelineState> loaded4;
+        bool dedup4 = true;
+        if (FAILED(warmLib->TryLoadCompute(kKey, csDesc, IID_PPV_ARGS(loaded4.GetAddressOf()), &dedup4)) ||
+            !loaded4 || dedup4 || warmLib->IsPrimaryLibraryDormant() ||
+            warmLib->Telemetry().libraryShardCount != 1u) {
+            std::fprintf(stderr, "FAIL: transparent primary library reopen on TryLoadCompute failed (dedup=%u dormant=%u shards=%u)\n",
+                         dedup4 ? 1u : 0u,
+                         warmLib->IsPrimaryLibraryDormant() ? 1u : 0u,
+                         warmLib->Telemetry().libraryShardCount);
+            return false;
+        }
+        warmLib->TrimIdleState(/*force=*/true);
+        if (!warmLib->IsPrimaryLibraryDormant() ||
+            warmLib->SaveIfDirty(/*force=*/false) != S_FALSE ||
+            !warmLib->IsPrimaryLibraryDormant()) {
+            std::fprintf(stderr, "FAIL: clean dormant SaveIfDirty(false) unexpectedly failed or reopened library\n");
             return false;
         }
         (void)warmCompiler->Shutdown();
@@ -3109,6 +3155,1026 @@ bool CheckComputeUrgentDemandTimeoutAndBudgetBypass(
     return true;
 }
 
+class FailInjectingDevice1 final : public ID3D12Device1 {
+public:
+    explicit FailInjectingDevice1(ComPtr<ID3D12Device1> inner) noexcept
+        : inner_(std::move(inner))
+    {
+    }
+
+    std::atomic<bool> failCreateLibrary{false};
+    std::atomic<uint32_t> injectedFailures{0u};
+    std::atomic<uint32_t> createLibraryCalls{0u};
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override
+    {
+        if (!ppvObject) {
+            return E_POINTER;
+        }
+        *ppvObject = nullptr;
+        if (IsEqualIID(riid, __uuidof(IUnknown)) ||
+            IsEqualIID(riid, __uuidof(ID3D12Object)) ||
+            IsEqualIID(riid, __uuidof(ID3D12Device)) ||
+            IsEqualIID(riid, __uuidof(ID3D12Device1))) {
+            *ppvObject = static_cast<ID3D12Device1*>(this);
+            AddRef();
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override
+    {
+        return refCount_.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    }
+
+    ULONG STDMETHODCALLTYPE Release() override
+    {
+        const ULONG remaining = refCount_.fetch_sub(1u, std::memory_order_acq_rel) - 1u;
+        if (remaining == 0u) {
+            delete this;
+        }
+        return remaining;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID guid, UINT* pDataSize, void* pData) override
+    {
+        return inner_->GetPrivateData(guid, pDataSize, pData);
+    }
+    HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID guid, UINT DataSize, const void* pData) override
+    {
+        return inner_->SetPrivateData(guid, DataSize, pData);
+    }
+    HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID guid, const IUnknown* pData) override
+    {
+        return inner_->SetPrivateDataInterface(guid, pData);
+    }
+    HRESULT STDMETHODCALLTYPE SetName(LPCWSTR Name) override
+    {
+        return inner_->SetName(Name);
+    }
+
+    UINT STDMETHODCALLTYPE GetNodeCount() override { return inner_->GetNodeCount(); }
+    HRESULT STDMETHODCALLTYPE CreateCommandQueue(
+        const D3D12_COMMAND_QUEUE_DESC* pDesc, REFIID riid, void** ppCommandQueue) override
+    {
+        return inner_->CreateCommandQueue(pDesc, riid, ppCommandQueue);
+    }
+    HRESULT STDMETHODCALLTYPE CreateCommandAllocator(
+        D3D12_COMMAND_LIST_TYPE type, REFIID riid, void** ppCommandAllocator) override
+    {
+        return inner_->CreateCommandAllocator(type, riid, ppCommandAllocator);
+    }
+    HRESULT STDMETHODCALLTYPE CreateGraphicsPipelineState(
+        const D3D12_GRAPHICS_PIPELINE_STATE_DESC* pDesc, REFIID riid, void** ppPipelineState) override
+    {
+        return inner_->CreateGraphicsPipelineState(pDesc, riid, ppPipelineState);
+    }
+    HRESULT STDMETHODCALLTYPE CreateComputePipelineState(
+        const D3D12_COMPUTE_PIPELINE_STATE_DESC* pDesc, REFIID riid, void** ppPipelineState) override
+    {
+        return inner_->CreateComputePipelineState(pDesc, riid, ppPipelineState);
+    }
+    HRESULT STDMETHODCALLTYPE CreateCommandList(
+        UINT nodeMask, D3D12_COMMAND_LIST_TYPE type, ID3D12CommandAllocator* pCommandAllocator,
+        ID3D12PipelineState* pInitialState, REFIID riid, void** ppCommandList) override
+    {
+        return inner_->CreateCommandList(nodeMask, type, pCommandAllocator, pInitialState, riid, ppCommandList);
+    }
+    HRESULT STDMETHODCALLTYPE CheckFeatureSupport(
+        D3D12_FEATURE Feature, void* pFeatureSupportData, UINT FeatureSupportDataSize) override
+    {
+        return inner_->CheckFeatureSupport(Feature, pFeatureSupportData, FeatureSupportDataSize);
+    }
+    HRESULT STDMETHODCALLTYPE CreateDescriptorHeap(
+        const D3D12_DESCRIPTOR_HEAP_DESC* pDescriptorHeapDesc, REFIID riid, void** ppvHeap) override
+    {
+        return inner_->CreateDescriptorHeap(pDescriptorHeapDesc, riid, ppvHeap);
+    }
+    UINT STDMETHODCALLTYPE GetDescriptorHandleIncrementSize(
+        D3D12_DESCRIPTOR_HEAP_TYPE DescriptorHeapType) override
+    {
+        return inner_->GetDescriptorHandleIncrementSize(DescriptorHeapType);
+    }
+    HRESULT STDMETHODCALLTYPE CreateRootSignature(
+        UINT nodeMask, const void* pBlobWithRootSignature, SIZE_T blobLengthInBytes,
+        REFIID riid, void** ppvRootSignature) override
+    {
+        return inner_->CreateRootSignature(nodeMask, pBlobWithRootSignature, blobLengthInBytes, riid, ppvRootSignature);
+    }
+    void STDMETHODCALLTYPE CreateConstantBufferView(
+        const D3D12_CONSTANT_BUFFER_VIEW_DESC* pDesc, D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor) override
+    {
+        inner_->CreateConstantBufferView(pDesc, DestDescriptor);
+    }
+    void STDMETHODCALLTYPE CreateShaderResourceView(
+        ID3D12Resource* pResource, const D3D12_SHADER_RESOURCE_VIEW_DESC* pDesc,
+        D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor) override
+    {
+        inner_->CreateShaderResourceView(pResource, pDesc, DestDescriptor);
+    }
+    void STDMETHODCALLTYPE CreateUnorderedAccessView(
+        ID3D12Resource* pResource, ID3D12Resource* pCounterResource,
+        const D3D12_UNORDERED_ACCESS_VIEW_DESC* pDesc, D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor) override
+    {
+        inner_->CreateUnorderedAccessView(pResource, pCounterResource, pDesc, DestDescriptor);
+    }
+    void STDMETHODCALLTYPE CreateRenderTargetView(
+        ID3D12Resource* pResource, const D3D12_RENDER_TARGET_VIEW_DESC* pDesc,
+        D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor) override
+    {
+        inner_->CreateRenderTargetView(pResource, pDesc, DestDescriptor);
+    }
+    void STDMETHODCALLTYPE CreateDepthStencilView(
+        ID3D12Resource* pResource, const D3D12_DEPTH_STENCIL_VIEW_DESC* pDesc,
+        D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor) override
+    {
+        inner_->CreateDepthStencilView(pResource, pDesc, DestDescriptor);
+    }
+    void STDMETHODCALLTYPE CreateSampler(
+        const D3D12_SAMPLER_DESC* pDesc, D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor) override
+    {
+        inner_->CreateSampler(pDesc, DestDescriptor);
+    }
+    void STDMETHODCALLTYPE CopyDescriptors(
+        UINT NumDestDescriptorRanges, const D3D12_CPU_DESCRIPTOR_HANDLE* pDestDescriptorRangeStarts,
+        const UINT* pDestDescriptorRangeSizes, UINT NumSrcDescriptorRanges,
+        const D3D12_CPU_DESCRIPTOR_HANDLE* pSrcDescriptorRangeStarts, const UINT* pSrcDescriptorRangeSizes,
+        D3D12_DESCRIPTOR_HEAP_TYPE DescriptorHeapsType) override
+    {
+        inner_->CopyDescriptors(
+            NumDestDescriptorRanges, pDestDescriptorRangeStarts, pDestDescriptorRangeSizes,
+            NumSrcDescriptorRanges, pSrcDescriptorRangeStarts, pSrcDescriptorRangeSizes, DescriptorHeapsType);
+    }
+    void STDMETHODCALLTYPE CopyDescriptorsSimple(
+        UINT NumDescriptors, D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptorRangeStart,
+        D3D12_CPU_DESCRIPTOR_HANDLE SrcDescriptorRangeStart,
+        D3D12_DESCRIPTOR_HEAP_TYPE DescriptorHeapsType) override
+    {
+        inner_->CopyDescriptorsSimple(
+            NumDescriptors, DestDescriptorRangeStart, SrcDescriptorRangeStart, DescriptorHeapsType);
+    }
+    D3D12_RESOURCE_ALLOCATION_INFO STDMETHODCALLTYPE GetResourceAllocationInfo(
+        UINT visibleMask, UINT numResourceDescs, const D3D12_RESOURCE_DESC* pResourceDescs) override
+    {
+        return inner_->GetResourceAllocationInfo(visibleMask, numResourceDescs, pResourceDescs);
+    }
+    D3D12_HEAP_PROPERTIES STDMETHODCALLTYPE GetCustomHeapProperties(
+        UINT nodeMask, D3D12_HEAP_TYPE heapType) override
+    {
+        return inner_->GetCustomHeapProperties(nodeMask, heapType);
+    }
+    HRESULT STDMETHODCALLTYPE CreateCommittedResource(
+        const D3D12_HEAP_PROPERTIES* pHeapProperties, D3D12_HEAP_FLAGS HeapFlags,
+        const D3D12_RESOURCE_DESC* pDesc, D3D12_RESOURCE_STATES InitialResourceState,
+        const D3D12_CLEAR_VALUE* pOptimizedClearValue, REFIID riidResource, void** ppvResource) override
+    {
+        return inner_->CreateCommittedResource(
+            pHeapProperties, HeapFlags, pDesc, InitialResourceState, pOptimizedClearValue, riidResource, ppvResource);
+    }
+    HRESULT STDMETHODCALLTYPE CreateHeap(
+        const D3D12_HEAP_DESC* pDesc, REFIID riid, void** ppvHeap) override
+    {
+        return inner_->CreateHeap(pDesc, riid, ppvHeap);
+    }
+    HRESULT STDMETHODCALLTYPE CreatePlacedResource(
+        ID3D12Heap* pHeap, UINT64 HeapOffset, const D3D12_RESOURCE_DESC* pDesc,
+        D3D12_RESOURCE_STATES InitialState, const D3D12_CLEAR_VALUE* pOptimizedClearValue,
+        REFIID riid, void** ppvResource) override
+    {
+        return inner_->CreatePlacedResource(
+            pHeap, HeapOffset, pDesc, InitialState, pOptimizedClearValue, riid, ppvResource);
+    }
+    HRESULT STDMETHODCALLTYPE CreateReservedResource(
+        const D3D12_RESOURCE_DESC* pDesc, D3D12_RESOURCE_STATES InitialState,
+        const D3D12_CLEAR_VALUE* pOptimizedClearValue, REFIID riid, void** ppvResource) override
+    {
+        return inner_->CreateReservedResource(pDesc, InitialState, pOptimizedClearValue, riid, ppvResource);
+    }
+    HRESULT STDMETHODCALLTYPE CreateSharedHandle(
+        ID3D12DeviceChild* pObject, const SECURITY_ATTRIBUTES* pAttributes,
+        DWORD Access, LPCWSTR Name, HANDLE* pHandle) override
+    {
+        return inner_->CreateSharedHandle(pObject, pAttributes, Access, Name, pHandle);
+    }
+    HRESULT STDMETHODCALLTYPE OpenSharedHandle(
+        HANDLE NTHandle, REFIID riid, void** ppvObj) override
+    {
+        return inner_->OpenSharedHandle(NTHandle, riid, ppvObj);
+    }
+    HRESULT STDMETHODCALLTYPE OpenSharedHandleByName(
+        LPCWSTR Name, DWORD Access, HANDLE* pNTHandle) override
+    {
+        return inner_->OpenSharedHandleByName(Name, Access, pNTHandle);
+    }
+    HRESULT STDMETHODCALLTYPE MakeResident(
+        UINT NumObjects, ID3D12Pageable* const* ppObjects) override
+    {
+        return inner_->MakeResident(NumObjects, ppObjects);
+    }
+    HRESULT STDMETHODCALLTYPE Evict(
+        UINT NumObjects, ID3D12Pageable* const* ppObjects) override
+    {
+        return inner_->Evict(NumObjects, ppObjects);
+    }
+    HRESULT STDMETHODCALLTYPE CreateFence(
+        UINT64 InitialValue, D3D12_FENCE_FLAGS Flags, REFIID riid, void** ppFence) override
+    {
+        return inner_->CreateFence(InitialValue, Flags, riid, ppFence);
+    }
+    HRESULT STDMETHODCALLTYPE GetDeviceRemovedReason() override
+    {
+        return inner_->GetDeviceRemovedReason();
+    }
+    void STDMETHODCALLTYPE GetCopyableFootprints(
+        const D3D12_RESOURCE_DESC* pResourceDesc, UINT FirstSubresource, UINT NumSubresources,
+        UINT64 BaseOffset, D3D12_PLACED_SUBRESOURCE_FOOTPRINT* pLayouts, UINT* pNumRows,
+        UINT64* pRowSizeInBytes, UINT64* pTotalBytes) override
+    {
+        inner_->GetCopyableFootprints(
+            pResourceDesc, FirstSubresource, NumSubresources, BaseOffset,
+            pLayouts, pNumRows, pRowSizeInBytes, pTotalBytes);
+    }
+    HRESULT STDMETHODCALLTYPE CreateQueryHeap(
+        const D3D12_QUERY_HEAP_DESC* pDesc, REFIID riid, void** ppvHeap) override
+    {
+        return inner_->CreateQueryHeap(pDesc, riid, ppvHeap);
+    }
+    HRESULT STDMETHODCALLTYPE SetStablePowerState(BOOL Enable) override
+    {
+        return inner_->SetStablePowerState(Enable);
+    }
+    HRESULT STDMETHODCALLTYPE CreateCommandSignature(
+        const D3D12_COMMAND_SIGNATURE_DESC* pDesc, ID3D12RootSignature* pRootSignature,
+        REFIID riid, void** ppvCommandSignature) override
+    {
+        return inner_->CreateCommandSignature(pDesc, pRootSignature, riid, ppvCommandSignature);
+    }
+    void STDMETHODCALLTYPE GetResourceTiling(
+        ID3D12Resource* pTiledResource, UINT* pNumTilesForEntireResource,
+        D3D12_PACKED_MIP_INFO* pPackedMipDesc, D3D12_TILE_SHAPE* pStandardTileShapeForNonPackedMips,
+        UINT* pNumSubresourceTilings, UINT FirstSubresourceTilingToGet,
+        D3D12_SUBRESOURCE_TILING* pSubresourceTilingsForNonPackedMips) override
+    {
+        inner_->GetResourceTiling(
+            pTiledResource, pNumTilesForEntireResource, pPackedMipDesc,
+            pStandardTileShapeForNonPackedMips, pNumSubresourceTilings,
+            FirstSubresourceTilingToGet, pSubresourceTilingsForNonPackedMips);
+    }
+    LUID STDMETHODCALLTYPE GetAdapterLuid() override
+    {
+        return inner_->GetAdapterLuid();
+    }
+
+    HRESULT STDMETHODCALLTYPE CreatePipelineLibrary(
+        const void* pLibraryBlob, SIZE_T BlobLength, REFIID riid, void** ppPipelineLibrary) override
+    {
+        createLibraryCalls.fetch_add(1u, std::memory_order_relaxed);
+        if (failCreateLibrary.load(std::memory_order_acquire)) {
+            if (ppPipelineLibrary) {
+                *ppPipelineLibrary = nullptr;
+            }
+            injectedFailures.fetch_add(1u, std::memory_order_relaxed);
+            return E_OUTOFMEMORY;
+        }
+        return inner_->CreatePipelineLibrary(pLibraryBlob, BlobLength, riid, ppPipelineLibrary);
+    }
+    HRESULT STDMETHODCALLTYPE SetEventOnMultipleFenceCompletion(
+        ID3D12Fence* const* ppFences, const UINT64* pFenceValues, UINT NumFences,
+        D3D12_MULTIPLE_FENCE_WAIT_FLAGS Flags, HANDLE hEvent) override
+    {
+        return inner_->SetEventOnMultipleFenceCompletion(ppFences, pFenceValues, NumFences, Flags, hEvent);
+    }
+    HRESULT STDMETHODCALLTYPE SetResidencyPriority(
+        UINT NumObjects, ID3D12Pageable* const* ppObjects, const D3D12_RESIDENCY_PRIORITY* pPriorities) override
+    {
+        return inner_->SetResidencyPriority(NumObjects, ppObjects, pPriorities);
+    }
+
+private:
+    ComPtr<ID3D12Device1> inner_;
+    std::atomic<ULONG> refCount_{1u};
+};
+
+bool CheckDormantReopenFailureInjectionAndFallback(
+    ID3D12Device* device,
+    const std::vector<uint8_t>& csBytecode)
+{
+    ComPtr<ID3D12RootSignature> root;
+    ComPtr<ID3D12PipelineState> realPso;
+    D3D12_COMPUTE_PIPELINE_STATE_DESC csDesc{};
+    if (!CreateMinimalComputeFixture(device, csBytecode, root, realPso, csDesc)) {
+        std::fprintf(stderr, "FAIL: dormant reopen failure-injection fixture creation failed\n");
+        return false;
+    }
+
+    const wchar_t* kKeyA = L"C_reopen_fallback_key_a_0000000000000001";
+    const wchar_t* kKeyB = L"C_reopen_fallback_key_b_0000000000000002";
+
+    // Part 1: Disk reopen fails (corrupt .psolib) -> empty-library fallback must clear
+    // names, reset snapshotPublishedOnDisk/blobBytes/generation/savedGeneration so old
+    // keys can be re-stored (S_OK, not S_FALSE) and re-persisted cleanly.
+    {
+        TempDirGuard tempDir;
+        if (tempDir.path.empty()) {
+            std::fprintf(stderr, "FAIL: Part 1 tempDir creation failed\n");
+            return false;
+        }
+        auto lib = std::make_shared<TranslatedPipelineLibrary>(device, tempDir.path, 0u, 0u, false);
+        if (FAILED(lib->Status())) {
+            std::fprintf(stderr, "FAIL: Part 1 cold library init failed\n");
+            return false;
+        }
+        if (lib->StorePipeline(kKeyA, realPso.Get()) != S_OK ||
+            lib->StorePipeline(kKeyB, realPso.Get()) != S_OK) {
+            std::fprintf(stderr, "FAIL: Part 1 initial StorePipeline failed\n");
+            return false;
+        }
+        if (lib->SaveIfDirty(/*force=*/true, /*forceRewrite=*/true) != S_OK) {
+            std::fprintf(stderr, "FAIL: Part 1 initial SaveIfDirty failed\n");
+            return false;
+        }
+        lib->TrimIdleState(/*force=*/true);
+        if (!lib->IsPrimaryLibraryDormant() || lib->Telemetry().libraryShardCount != 0u) {
+            std::fprintf(stderr, "FAIL: Part 1 library did not enter dormancy\n");
+            return false;
+        }
+
+        // Corrupt the on-disk .psolib so EnsurePrimaryLibraryLocked falls back to emptyLib.
+        {
+            std::ofstream corrupt(lib->Path(), std::ios::binary | std::ios::trunc);
+            const char junk[] = "CORRUPTED_PSOLIB_HEADER_FOR_FALLBACK_TEST";
+            corrupt.write(junk, sizeof(junk) - 1u);
+            corrupt.flush();
+            if (!corrupt) {
+                std::fprintf(stderr, "FAIL: Part 1 failed to corrupt .psolib on disk\n");
+                return false;
+            }
+        }
+
+        ComPtr<ID3D12PipelineState> missPso;
+        bool missDedup = true;
+        const HRESULT missHr = lib->TryLoadCompute(
+            kKeyA, csDesc, IID_PPV_ARGS(missPso.GetAddressOf()), &missDedup);
+        if (SUCCEEDED(missHr) || missPso != nullptr || lib->IsPrimaryLibraryDormant() ||
+            lib->Telemetry().blobBytes != 0ull) {
+            std::fprintf(stderr,
+                "FAIL: Part 1 corrupt-disk fallback did not cleanly miss/reset state "
+                "(hr=0x%08lX dormant=%u blobBytes=%llu)\n",
+                static_cast<unsigned long>(missHr),
+                lib->IsPrimaryLibraryDormant() ? 1u : 0u,
+                static_cast<unsigned long long>(lib->Telemetry().blobBytes));
+            return false;
+        }
+
+        // With snapshotPublishedOnDisk reset to false, TrimIdleState must NOT discard
+        // the fallback empty library back to dormancy.
+        lib->TrimIdleState(/*force=*/true);
+        if (lib->IsPrimaryLibraryDormant()) {
+            std::fprintf(stderr, "FAIL: Part 1 library re-entered dormancy without valid on-disk snapshot\n");
+            return false;
+        }
+
+        // Old key kKeyA must be accepted as a fresh store (S_OK, not S_FALSE from stale names).
+        const HRESULT restoreHr = lib->StorePipeline(kKeyA, realPso.Get());
+        if (restoreHr != S_OK) {
+            std::fprintf(stderr,
+                "FAIL: Part 1 StorePipeline(kKeyA) after empty fallback returned 0x%08lX (expected S_OK)\n",
+                static_cast<unsigned long>(restoreHr));
+            return false;
+        }
+
+        // Load kKeyA directly from the reopened fallback library (no dedup fingerprint stored).
+        ComPtr<ID3D12PipelineState> reloadedPso;
+        bool reloadedDedup = true;
+        const HRESULT reloadHr = lib->TryLoadCompute(
+            kKeyA, csDesc, IID_PPV_ARGS(reloadedPso.GetAddressOf()), &reloadedDedup);
+        if (FAILED(reloadHr) || !reloadedPso || reloadedDedup) {
+            std::fprintf(stderr,
+                "FAIL: Part 1 TryLoadCompute(kKeyA) after re-store failed (hr=0x%08lX dedup=%u)\n",
+                static_cast<unsigned long>(reloadHr), reloadedDedup ? 1u : 0u);
+            return false;
+        }
+
+        // SaveIfDirty without forceRewrite must observe generation != savedGeneration and persist.
+        const HRESULT resaveHr = lib->SaveIfDirty(/*force=*/true, /*forceRewrite=*/false);
+        if (resaveHr != S_OK || lib->Telemetry().blobBytes == 0ull) {
+            std::fprintf(stderr,
+                "FAIL: Part 1 SaveIfDirty after fallback re-store failed (hr=0x%08lX blobBytes=%llu)\n",
+                static_cast<unsigned long>(resaveHr),
+                static_cast<unsigned long long>(lib->Telemetry().blobBytes));
+            return false;
+        }
+
+        // Fresh process reopen must warm-load kKeyA from the re-persisted .psolib.
+        auto reopened = std::make_shared<TranslatedPipelineLibrary>(device, tempDir.path, 0u, 0u, true);
+        ComPtr<ID3D12PipelineState> persistedPso;
+        bool persistedDedup = true;
+        if (FAILED(reopened->Status()) || !reopened->IsWarmLibrary() ||
+            FAILED(reopened->TryLoadCompute(
+                kKeyA, csDesc, IID_PPV_ARGS(persistedPso.GetAddressOf()), &persistedDedup)) ||
+            !persistedPso || persistedDedup) {
+            std::fprintf(stderr, "FAIL: Part 1 fresh reopen did not warm-load re-persisted kKeyA\n");
+            return false;
+        }
+    }
+
+    // Part 2: Concurrent empty-library fallback when .psolib is deleted while dormant
+    // under simultaneous TryLoadCompute + StorePipeline traffic.
+    {
+        TempDirGuard tempDir;
+        if (tempDir.path.empty()) {
+            std::fprintf(stderr, "FAIL: Part 2 tempDir creation failed\n");
+            return false;
+        }
+        auto lib = std::make_shared<TranslatedPipelineLibrary>(device, tempDir.path, 0u, 0u, false);
+        if (FAILED(lib->Status()) ||
+            lib->StorePipeline(kKeyA, realPso.Get()) != S_OK ||
+            lib->SaveIfDirty(/*force=*/true, /*forceRewrite=*/true) != S_OK) {
+            std::fprintf(stderr, "FAIL: Part 2 setup failed\n");
+            return false;
+        }
+        lib->TrimIdleState(/*force=*/true);
+        if (!lib->IsPrimaryLibraryDormant()) {
+            std::fprintf(stderr, "FAIL: Part 2 dormancy entry failed\n");
+            return false;
+        }
+        std::error_code delEc;
+        std::filesystem::remove(lib->Path(), delEc);
+        if (delEc || std::filesystem::exists(lib->Path(), delEc)) {
+            std::fprintf(stderr, "FAIL: Part 2 failed to delete dormant .psolib\n");
+            return false;
+        }
+
+        std::atomic<bool> start{false};
+        std::atomic<bool> badError{false};
+        std::vector<std::thread> workers;
+        for (int t = 0; t < 6; ++t) {
+            workers.emplace_back([&, t] {
+                while (!start.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                for (int i = 0; i < 64; ++i) {
+                    ComPtr<ID3D12PipelineState> outPso;
+                    const wchar_t* key = ((i + t) & 1) ? kKeyB : kKeyA;
+                    (void)lib->TryLoadCompute(key, csDesc, IID_PPV_ARGS(outPso.GetAddressOf()));
+                }
+            });
+        }
+        for (int t = 0; t < 2; ++t) {
+            workers.emplace_back([&, t] {
+                while (!start.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                for (int i = 0; i < 32; ++i) {
+                    const std::wstring key = L"C_conc_fallback_" + std::to_wstring(t) +
+                        L"_" + std::to_wstring(i);
+                    const HRESULT hr = lib->StorePipeline(key.c_str(), realPso.Get());
+                    if (FAILED(hr)) {
+                        badError.store(true, std::memory_order_relaxed);
+                    }
+                }
+            });
+        }
+        start.store(true, std::memory_order_release);
+        for (auto& th : workers) {
+            th.join();
+        }
+        if (badError.load(std::memory_order_relaxed) || lib->IsPrimaryLibraryDormant()) {
+            std::fprintf(stderr, "FAIL: Part 2 concurrent empty-library fallback failed\n");
+            return false;
+        }
+        const HRESULT restoreHr = lib->StorePipeline(kKeyA, realPso.Get());
+        if (FAILED(restoreHr)) {
+            std::fprintf(stderr, "FAIL: Part 2 re-store of kKeyA failed (0x%08lX)\n",
+                         static_cast<unsigned long>(restoreHr));
+            return false;
+        }
+        if (lib->SaveIfDirty(/*force=*/true, /*forceRewrite=*/false) != S_OK) {
+            std::fprintf(stderr, "FAIL: Part 2 SaveIfDirty after concurrent fallback failed\n");
+            return false;
+        }
+        auto reopened = std::make_shared<TranslatedPipelineLibrary>(device, tempDir.path, 0u, 0u, true);
+        ComPtr<ID3D12PipelineState> persistedPso;
+        if (FAILED(reopened->Status()) || !reopened->IsWarmLibrary() ||
+            FAILED(reopened->TryLoadCompute(kKeyA, csDesc, IID_PPV_ARGS(persistedPso.GetAddressOf()))) ||
+            !persistedPso) {
+            std::fprintf(stderr, "FAIL: Part 2 fresh reopen missed re-persisted kKeyA\n");
+            return false;
+        }
+    }
+
+    // Part 3: Inject EnsurePrimaryLibraryLocked() failure (CreatePipelineLibrary -> E_OUTOFMEMORY)
+    // under concurrent loads, stores (mutating names), and TrimIdleState(true) to verify
+    // zero unlocked library/snapshot/names access and clean recovery once failures clear.
+    {
+        ComPtr<ID3D12Device1> innerDev1;
+        if (FAILED(device->QueryInterface(IID_PPV_ARGS(innerDev1.GetAddressOf()))) || !innerDev1) {
+            std::fprintf(stderr, "FAIL: Part 3 ID3D12Device1 QI failed\n");
+            return false;
+        }
+        ComPtr<FailInjectingDevice1> failDev;
+        failDev.Attach(new FailInjectingDevice1(innerDev1));
+
+        TempDirGuard tempDir;
+        if (tempDir.path.empty()) {
+            std::fprintf(stderr, "FAIL: Part 3 tempDir creation failed\n");
+            return false;
+        }
+        auto lib = std::make_shared<TranslatedPipelineLibrary>(failDev.Get(), tempDir.path, 0u, 0u, false);
+        if (FAILED(lib->Status()) ||
+            lib->StorePipeline(kKeyA, realPso.Get()) != S_OK ||
+            lib->SaveIfDirty(/*force=*/true, /*forceRewrite=*/true) != S_OK) {
+            std::fprintf(stderr, "FAIL: Part 3 setup failed\n");
+            return false;
+        }
+        lib->TrimIdleState(/*force=*/true);
+        if (!lib->IsPrimaryLibraryDormant()) {
+            std::fprintf(stderr, "FAIL: Part 3 dormancy entry failed\n");
+            return false;
+        }
+
+        // Deterministic single-thread check while EnsurePrimaryLibraryLocked fails.
+        failDev->failCreateLibrary.store(true, std::memory_order_release);
+        {
+            ComPtr<ID3D12PipelineState> outPso;
+            const HRESULT loadHr = lib->TryLoadCompute(kKeyA, csDesc, IID_PPV_ARGS(outPso.GetAddressOf()));
+            if (loadHr != E_INVALIDARG || outPso != nullptr || !lib->IsPrimaryLibraryDormant() ||
+                failDev->injectedFailures.load(std::memory_order_relaxed) == 0u) {
+                std::fprintf(stderr,
+                    "FAIL: Part 3 injected reopen failure on TryLoadCompute unexpected "
+                    "(hr=0x%08lX dormant=%u inj=%u)\n",
+                    static_cast<unsigned long>(loadHr),
+                    lib->IsPrimaryLibraryDormant() ? 1u : 0u,
+                    failDev->injectedFailures.load(std::memory_order_relaxed));
+                return false;
+            }
+            const HRESULT storeHr = lib->StorePipeline(kKeyB, realPso.Get());
+            if (storeHr != E_OUTOFMEMORY || !lib->IsPrimaryLibraryDormant()) {
+                std::fprintf(stderr,
+                    "FAIL: Part 3 injected reopen failure on StorePipeline unexpected "
+                    "(hr=0x%08lX dormant=%u)\n",
+                    static_cast<unsigned long>(storeHr),
+                    lib->IsPrimaryLibraryDormant() ? 1u : 0u);
+                return false;
+            }
+        }
+
+        // Concurrent storm: readers hit EnsurePrimaryLibraryLocked failure path while
+        // writers mutate names and toggler cycles save -> dormant -> fault-injected reopen.
+        std::atomic<bool> start{false};
+        std::atomic<bool> stopToggle{false};
+        std::vector<std::thread> workers;
+        for (int t = 0; t < 6; ++t) {
+            workers.emplace_back([&] {
+                while (!start.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                for (int i = 0; i < 200; ++i) {
+                    ComPtr<ID3D12PipelineState> outPso;
+                    const HRESULT hr = lib->TryLoadCompute(kKeyA, csDesc, IID_PPV_ARGS(outPso.GetAddressOf()));
+                    (void)hr;
+                }
+            });
+        }
+        for (int t = 0; t < 2; ++t) {
+            workers.emplace_back([&, t] {
+                while (!start.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                for (int i = 0; i < 64; ++i) {
+                    const std::wstring key = L"C_fail_inj_" + std::to_wstring(t) +
+                        L"_" + std::to_wstring(i);
+                    (void)lib->StorePipeline(key.c_str(), realPso.Get());
+                }
+            });
+        }
+        std::thread toggler([&] {
+            while (!start.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            uint32_t step = 0u;
+            while (!stopToggle.load(std::memory_order_acquire)) {
+                if ((step & 1u) == 0u) {
+                    failDev->failCreateLibrary.store(false, std::memory_order_release);
+                    (void)lib->SaveIfDirty(/*force=*/true, /*forceRewrite=*/false);
+                    lib->TrimIdleState(/*force=*/true);
+                    failDev->failCreateLibrary.store(true, std::memory_order_release);
+                } else {
+                    failDev->failCreateLibrary.store(false, std::memory_order_release);
+                }
+                ++step;
+                std::this_thread::yield();
+            }
+        });
+
+        start.store(true, std::memory_order_release);
+        for (auto& th : workers) {
+            th.join();
+        }
+        stopToggle.store(true, std::memory_order_release);
+        toggler.join();
+
+        // Clear fault injection and verify full recovery from dormant/reopened state.
+        failDev->failCreateLibrary.store(false, std::memory_order_release);
+        if (failDev->injectedFailures.load(std::memory_order_relaxed) < 2u) {
+            std::fprintf(stderr, "FAIL: Part 3 fault injection did not exercise failure path\n");
+            return false;
+        }
+        ComPtr<ID3D12PipelineState> recoveredPso;
+        HRESULT recoverHr = lib->TryLoadCompute(
+            kKeyA, csDesc, IID_PPV_ARGS(recoveredPso.GetAddressOf()));
+        if (FAILED(recoverHr) || !recoveredPso) {
+            // If a fault flip occurred between disk reopen and empty-library fallback,
+            // fallback reset must allow immediate re-store and reload of kKeyA.
+            if (lib->StorePipeline(kKeyA, realPso.Get()) != S_OK) {
+                std::fprintf(stderr, "FAIL: Part 3 post-storm re-store of kKeyA failed\n");
+                return false;
+            }
+            recoverHr = lib->TryLoadCompute(
+                kKeyA, csDesc, IID_PPV_ARGS(recoveredPso.GetAddressOf()));
+        }
+        if (FAILED(recoverHr) || !recoveredPso || lib->IsPrimaryLibraryDormant()) {
+            std::fprintf(stderr,
+                "FAIL: Part 3 recovery TryLoadCompute(kKeyA) failed after clearing fault "
+                "(hr=0x%08lX dormant=%u)\n",
+                static_cast<unsigned long>(recoverHr),
+                lib->IsPrimaryLibraryDormant() ? 1u : 0u);
+            return false;
+        }
+    }
+
+    return true;
+}
+
+// Verifies cold graphics ID3D12PipelineState LRU eviction, active-recording
+// retention safety, COM destruction via PruneUnreferencedDedupPsos, inline
+// .psolib reload on re-demand, and concurrent reader/evictor stress safety.
+bool CheckColdGraphicsPsoLruEvictionAndReload(ID3D12Device* device)
+{
+    using Registry = pc_compat::scarlett_pipeline::GraphicsPipelineRegistry;
+    using Recording = pc_compat::scarlett_pipeline::GraphicsPipelineRecording;
+
+    struct DestructionObserver final : public IUnknown {
+        std::atomic<ULONG> refs{1u};
+        std::atomic<uint32_t>* destroyed = nullptr;
+
+        explicit DestructionObserver(std::atomic<uint32_t>* counter) noexcept
+            : destroyed(counter) {}
+        ~DestructionObserver()
+        {
+            if (destroyed) {
+                destroyed->fetch_add(1u, std::memory_order_acq_rel);
+            }
+        }
+        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override
+        {
+            if (!ppv) return E_POINTER;
+            *ppv = nullptr;
+            if (riid == __uuidof(IUnknown)) {
+                *ppv = static_cast<IUnknown*>(this);
+                AddRef();
+                return S_OK;
+            }
+            return E_NOINTERFACE;
+        }
+        ULONG STDMETHODCALLTYPE AddRef() override
+        {
+            return refs.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        }
+        ULONG STDMETHODCALLTYPE Release() override
+        {
+            const ULONG next = refs.fetch_sub(1u, std::memory_order_acq_rel) - 1u;
+            if (next == 0u) {
+                delete this;
+            }
+            return next;
+        }
+    };
+
+    static constexpr GUID kObserverGuid = {
+        0x7f3a11c2u, 0x4b9du, 0x42e1u, {0xa8u, 0x13u, 0x5cu, 0x9eu, 0x71u, 0x04u, 0xd2u, 0x6bu}};
+
+    std::vector<uint8_t> vsBytecode;
+    std::vector<uint8_t> psBytecode;
+    if (!CompileMinimalVs50(vsBytecode) || !CompileMinimalPs50(psBytecode)) {
+        std::fprintf(stderr, "FAIL: cold LRU test could not compile vs_5_0/ps_5_0\n");
+        return false;
+    }
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC emptyDesc{};
+    emptyDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+    ComPtr<ID3D12RootSignature> root;
+    std::shared_ptr<const std::vector<uint8_t>> rootBlob;
+    if (FAILED(InternTranslatedRootSignature(device, emptyDesc, root, rootBlob)) || !root) {
+        std::fprintf(stderr, "FAIL: cold LRU test root signature intern failed\n");
+        return false;
+    }
+
+    TempDirGuard tempDir;
+    if (tempDir.path.empty()) {
+        std::fprintf(stderr, "FAIL: cold LRU test temp dir failed\n");
+        return false;
+    }
+    auto lib = std::make_shared<TranslatedPipelineLibrary>(device, tempDir.path);
+    if (FAILED(lib->Status())) {
+        std::fprintf(stderr, "FAIL: cold LRU test library open failed\n");
+        return false;
+    }
+
+    auto registry = std::make_shared<Registry>();
+    constexpr size_t kSlotCount = 4u;
+    static constexpr DXGI_FORMAT kFormats[kSlotCount] = {
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_FORMAT_R16G16B16A16_FLOAT,
+        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+        DXGI_FORMAT_B8G8R8A8_UNORM,
+    };
+
+    struct TestSlotState {
+        Registry::Registration reg;
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
+        uint64_t fp = 0ull;
+        std::wstring key;
+        std::shared_ptr<const TranslatedGraphicsPlan> plan;
+        std::shared_ptr<Registry::TranslatedOverlaySlot> slot;
+        std::atomic<uint32_t> coldCompiles{0u};
+        std::atomic<uint32_t> cacheReloads{0u};
+        std::atomic<uint32_t> destroyed{0u};
+    };
+    std::array<TestSlotState, kSlotCount> slots{};
+
+    for (size_t i = 0u; i < kSlotCount; ++i) {
+        auto& s = slots[i];
+        s.desc = MakeMinimalGraphicsDesc(root.Get(), vsBytecode, psBytecode, kFormats[i]);
+        s.fp = TranslatedPipelineLibrary::FingerprintGraphicsDesc(s.desc);
+        s.key = L"G_cold_lru_test_" + std::to_wstring(i);
+        s.plan = PackCache::CloneGraphicsPlanWithFixedState({}, s.desc, false);
+        const void* titleKey = &s.reg;
+        if (!s.plan ||
+            FAILED(registry->RegisterCreatedPipeline(titleKey, nullptr, root.Get(), root.Get(), s.reg))) {
+            std::fprintf(stderr, "FAIL: cold LRU test RegisterCreatedPipeline[%zu] failed\n", i);
+            return false;
+        }
+        const auto binding = registry->Find(titleKey);
+        if (!binding || !binding->translatedOverlay.Slot()) {
+            std::fprintf(stderr, "FAIL: cold LRU test Find[%zu] failed\n", i);
+            return false;
+        }
+        s.slot = binding->translatedOverlay.Slot();
+        std::weak_ptr<Registry::TranslatedOverlaySlot> weakSlot = s.slot;
+        const bool armed = registry->AttachTranslatedLazyCompile(
+            titleKey,
+            [device, root, lib, weakSlot, &s](uint64_t attempt) -> HRESULT {
+                ComPtr<ID3D12PipelineState> pso;
+                bool fromDedup = false;
+                HRESULT hr = lib->TryLoadGraphics(
+                    s.key.c_str(), s.desc, IID_PPV_ARGS(pso.GetAddressOf()), &fromDedup);
+                if (SUCCEEDED(hr) && pso) {
+                    s.cacheReloads.fetch_add(1u, std::memory_order_acq_rel);
+                } else {
+                    hr = device->CreateGraphicsPipelineState(&s.desc, IID_PPV_ARGS(pso.GetAddressOf()));
+                    if (FAILED(hr) || !pso) {
+                        return FAILED(hr) ? hr : E_FAIL;
+                    }
+                    s.coldCompiles.fetch_add(1u, std::memory_order_acq_rel);
+                    (void)lib->StorePipelineWithFingerprint(s.key.c_str(), pso.Get(), s.fp);
+                }
+                ComPtr<DestructionObserver> obs;
+                obs.Attach(new (std::nothrow) DestructionObserver(&s.destroyed));
+                if (obs) {
+                    (void)pso->SetPrivateDataInterface(kObserverGuid, obs.Get());
+                }
+                if (const auto target = weakSlot.lock()) {
+                    Registry::TranslatedOverlay ov{};
+                    ov.pipeline = std::move(pso);
+                    ov.root = root;
+                    ov.plan = s.plan;
+                    target->PublishLazyOverlay(attempt, std::move(ov));
+                }
+                return S_OK;
+            },
+            s.slot.get());
+        if (!armed || s.slot->ResolveDemandedOverlay(500u, 5u) != S_OK || !s.slot->HasOverlay()) {
+            std::fprintf(stderr, "FAIL: cold LRU test initial materialize[%zu] failed\n", i);
+            return false;
+        }
+    }
+
+    // Persist all 4 PSOs into .psolib so post-eviction reloads hit the library.
+    if (FAILED(lib->SaveIfDirty(/*force=*/true, /*forceRewrite=*/false))) {
+        std::fprintf(stderr, "FAIL: cold LRU test SaveIfDirty failed\n");
+        return false;
+    }
+
+    // Part 1: Menu/boot guard (curFrame3d == 0 never evicts), 3D-frame + wall
+    // LRU ordering, minResidentSlots, and real COM destruction via TrimIdleState.
+    // Mark slots 0 and 1 cold (frame=5/6, t=1000/2000), slots 2 and 3 hot
+    // (frame=95/96, t=95000/96000).
+    SetPsoLruFrame3dForTest(0ull);
+    slots[0].slot->Touch(1000ull, 5ull);
+    slots[1].slot->Touch(2000ull, 6ull);
+    slots[2].slot->Touch(95000ull, 95ull);
+    slots[3].slot->Touch(96000ull, 96ull);
+
+    std::atomic<uint64_t> hookNowMs{100000ull};
+    std::atomic<uint64_t> hookCurFrame3d{0ull};
+    std::atomic<uint64_t> hookIdleFrames{45ull};
+    std::atomic<size_t> hookMinResident{2u};
+    std::atomic<uint64_t> hookIdleMs{30000ull};
+    lib->RegisterIdleTrimHook(registry.get(), [&](uint64_t, bool) {
+        (void)registry->EvictColdOverlays(
+            hookNowMs.load(std::memory_order_acquire),
+            hookIdleMs.load(std::memory_order_acquire),
+            hookMinResident.load(std::memory_order_acquire),
+            128u,
+            hookCurFrame3d.load(std::memory_order_acquire),
+            hookIdleFrames.load(std::memory_order_acquire));
+    });
+
+    // Menu/boot check: curFrame3d == 0 must NEVER evict even when wall age >> 30s.
+    lib->TrimIdleState(/*force=*/true);
+    for (size_t i = 0u; i < kSlotCount; ++i) {
+        if (!slots[i].slot->HasOverlay() || slots[i].destroyed.load(std::memory_order_acquire) != 0u) {
+            std::fprintf(stderr,
+                "FAIL: cold LRU Part 1 menu guard evicted slot %zu while curFrame3d == 0\n", i);
+            return false;
+        }
+    }
+
+    // Slow-FPS check: wall age >= 30s (t=1000 -> 100000) but only 20 3D frames
+    // elapsed (frame 5 -> 25 < 45) must NOT evict active-scene PSOs.
+    hookCurFrame3d.store(25ull, std::memory_order_release);
+    lib->TrimIdleState(/*force=*/true);
+    for (size_t i = 0u; i < kSlotCount; ++i) {
+        if (!slots[i].slot->HasOverlay() || slots[i].destroyed.load(std::memory_order_acquire) != 0u) {
+            std::fprintf(stderr,
+                "FAIL: cold LRU Part 1 slow-FPS guard evicted slot %zu before 45 3D frames elapsed\n", i);
+            return false;
+        }
+    }
+
+    // Advance to 3D frame 100 (>= 45 frames and >= 30s past slots 0/1).
+    hookCurFrame3d.store(100ull, std::memory_order_release);
+
+    // Pin slot 1 via an active GraphicsPipelineRecording so Part 2 verifies
+    // in-flight recording protection before releasing it.
+    Recording recording;
+    {
+        auto pinned = slots[1].slot->LoadShared(2000ull, 6ull);
+        if (!pinned || !recording.RetainOverlay(pinned)) {
+            std::fprintf(stderr, "FAIL: cold LRU test RetainOverlay(slot 1) failed\n");
+            return false;
+        }
+    }
+
+    lib->TrimIdleState(/*force=*/true);
+    if (slots[0].slot->HasOverlay() || slots[0].destroyed.load(std::memory_order_acquire) == 0u) {
+        std::fprintf(stderr,
+            "FAIL: cold LRU Part 1 did not evict and destroy unreferenced cold slot 0 "
+            "(has=%u destroyed=%u)\n",
+            slots[0].slot->HasOverlay() ? 1u : 0u,
+            slots[0].destroyed.load(std::memory_order_acquire));
+        return false;
+    }
+    if (!slots[1].slot->HasOverlay() || slots[1].destroyed.load(std::memory_order_acquire) != 0u) {
+        std::fprintf(stderr,
+            "FAIL: cold LRU Part 2 evicted slot 1 while pinned by active Recording "
+            "(has=%u destroyed=%u)\n",
+            slots[1].slot->HasOverlay() ? 1u : 0u,
+            slots[1].destroyed.load(std::memory_order_acquire));
+        return false;
+    }
+    if (!slots[2].slot->HasOverlay() || !slots[3].slot->HasOverlay()) {
+        std::fprintf(stderr, "FAIL: cold LRU Part 1 evicted hot slots 2/3\n");
+        return false;
+    }
+
+    // Verify AppendSubmissionObjects retains slot 1's pipeline for GPU fence safety,
+    // then reset the recording and confirm slot 1 is now evicted and destroyed.
+    std::vector<IUnknown*> keepAlive;
+    recording.AppendSubmissionObjects(keepAlive);
+    if (keepAlive.empty()) {
+        std::fprintf(stderr, "FAIL: cold LRU Part 2 AppendSubmissionObjects missed retained overlay\n");
+        return false;
+    }
+    recording.Reset();
+    lib->TrimIdleState(/*force=*/true);
+    if (slots[1].slot->HasOverlay() || slots[1].destroyed.load(std::memory_order_acquire) == 0u) {
+        std::fprintf(stderr,
+            "FAIL: cold LRU Part 2 did not evict slot 1 after recording Reset "
+            "(has=%u destroyed=%u)\n",
+            slots[1].slot->HasOverlay() ? 1u : 0u,
+            slots[1].destroyed.load(std::memory_order_acquire));
+        return false;
+    }
+
+    // Part 3: Transparent inline .psolib reload on re-demand (zero cold recompiles)
+    // and 2x reload backoff preventing re-eviction at 1x threshold.
+    SetPsoLruFrame3dForTest(101ull);
+    if (slots[0].slot->ResolveDemandedOverlay(500u, 5u) != S_OK ||
+        slots[1].slot->ResolveDemandedOverlay(500u, 5u) != S_OK) {
+        std::fprintf(stderr, "FAIL: cold LRU Part 3 re-demand reload failed\n");
+        return false;
+    }
+    auto reloaded0 = slots[0].slot->LoadShared(101000ull, 101ull);
+    auto reloaded1 = slots[1].slot->LoadShared(101000ull, 101ull);
+    if (!reloaded0 || !reloaded0->pipeline || !reloaded1 || !reloaded1->pipeline ||
+        slots[0].coldCompiles.load(std::memory_order_acquire) != 1u ||
+        slots[1].coldCompiles.load(std::memory_order_acquire) != 1u ||
+        slots[0].cacheReloads.load(std::memory_order_acquire) < 1u ||
+        slots[1].cacheReloads.load(std::memory_order_acquire) < 1u ||
+        slots[0].slot->EvictCount() != 1u ||
+        slots[1].slot->EvictCount() != 1u) {
+        std::fprintf(stderr,
+            "FAIL: cold LRU Part 3 did not reload cleanly from .psolib "
+            "(cold=%u/%u reloads=%u/%u evicts=%u/%u)\n",
+            slots[0].coldCompiles.load(), slots[1].coldCompiles.load(),
+            slots[0].cacheReloads.load(), slots[1].cacheReloads.load(),
+            slots[0].slot->EvictCount(), slots[1].slot->EvictCount());
+        return false;
+    }
+    reloaded0.reset();
+    reloaded1.reset();
+
+    // Reload backoff verification: slots 0/1 have evictCount == 1, so they need
+    // 2x thresholds (90 3D frames and 60s). At +50 frames / +40s (1x passed, 2x not),
+    // slots 0/1 must stay resident while slots 2/3 stay hot.
+    slots[2].slot->Touch(150000ull, 150ull);
+    slots[3].slot->Touch(150000ull, 150ull);
+    hookNowMs.store(141000ull, std::memory_order_release);
+    hookCurFrame3d.store(151ull, std::memory_order_release);
+    lib->TrimIdleState(/*force=*/true);
+    if (!slots[0].slot->HasOverlay() || !slots[1].slot->HasOverlay()) {
+        std::fprintf(stderr, "FAIL: cold LRU Part 3b reload backoff evicted slots 0/1 at 1x threshold\n");
+        return false;
+    }
+    // At +95 frames / +70s (>= 2x), slots 0/1 become eligible again.
+    slots[2].slot->Touch(195000ull, 195ull);
+    slots[3].slot->Touch(195000ull, 195ull);
+    hookNowMs.store(171000ull, std::memory_order_release);
+    hookCurFrame3d.store(196ull, std::memory_order_release);
+    lib->TrimIdleState(/*force=*/true);
+    if (slots[0].slot->HasOverlay() || slots[1].slot->HasOverlay() ||
+        slots[0].slot->EvictCount() != 2u || slots[1].slot->EvictCount() != 2u) {
+        std::fprintf(stderr, "FAIL: cold LRU Part 3b did not evict slots 0/1 after 2x backoff elapsed\n");
+        return false;
+    }
+
+    // Part 4: Concurrent reader + evictor stress across all 4 slots.
+    hookMinResident.store(0u, std::memory_order_release);
+    hookIdleMs.store(0ull, std::memory_order_release);
+    hookIdleFrames.store(0ull, std::memory_order_release);
+    std::atomic<bool> start{false};
+    std::atomic<bool> stopTrimmer{false};
+    std::atomic<bool> readerFailed{false};
+    std::vector<std::thread> readers;
+    for (int t = 0; t < 4; ++t) {
+        readers.emplace_back([&, t] {
+            while (!start.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            for (int iter = 0; iter < 64; ++iter) {
+                auto& s = slots[static_cast<size_t>((t + iter) & 3)];
+                auto ov = s.slot->LoadShared(200000ull + static_cast<uint64_t>(iter), 200ull + static_cast<uint64_t>(iter));
+                if (!ov) {
+                    if (s.slot->ResolveDemandedOverlay(1000u, 2u) != S_OK) {
+                        readerFailed.store(true, std::memory_order_release);
+                        return;
+                    }
+                    ov = s.slot->LoadShared(200000ull + static_cast<uint64_t>(iter), 200ull + static_cast<uint64_t>(iter));
+                }
+                if (ov && !ov->pipeline) {
+                    readerFailed.store(true, std::memory_order_release);
+                    return;
+                }
+            }
+        });
+    }
+    std::thread trimmer([&] {
+        while (!start.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        while (!stopTrimmer.load(std::memory_order_acquire)) {
+            lib->TrimIdleState(/*force=*/false);
+            std::this_thread::yield();
+        }
+    });
+    start.store(true, std::memory_order_release);
+    for (auto& th : readers) {
+        th.join();
+    }
+    stopTrimmer.store(true, std::memory_order_release);
+    trimmer.join();
+    lib->UnregisterIdleTrimHook(registry.get());
+    SetPsoLruFrame3dForTest(0ull);
+
+    if (readerFailed.load(std::memory_order_acquire)) {
+        std::fprintf(stderr, "FAIL: cold LRU Part 4 concurrent reader/evictor stress failed\n");
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -3140,6 +4206,8 @@ int main()
     ok = CheckPublishRetryAndPersistenceEdgeCases(device.Get(), csBytecode) && ok;
     ok = CheckUrgentDemandCoalescingAndTelemetryParity(device.Get(), csBytecode) && ok;
     ok = CheckComputeUrgentDemandTimeoutAndBudgetBypass(device.Get(), csBytecode) && ok;
+    ok = CheckDormantReopenFailureInjectionAndFallback(device.Get(), csBytecode) && ok;
+    ok = CheckColdGraphicsPsoLruEvictionAndReload(device.Get()) && ok;
     if (!ok) {
         return 1;
     }

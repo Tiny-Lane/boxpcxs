@@ -2437,10 +2437,13 @@ int main(int argc, char** argv) {
                 const auto roInit = fresh.SnapshotStats();
                 CHECK(roInit.arenaGuardPreArms >= 1u);
                 CHECK(roInit.arenaGuardNonStreamArms >= 1u);
-                // PublishArenaReadback disarms with applyCooldown=true to prevent
-                // Disarm(RW)<->Arm(RO) ping-pong; wait for cooldown before verifying re-arm.
-                CHECK(ScarlettReadOnlyPageGuard::SharedInstance().QueryPageState(rawVa).faultCooldownActive);
-                Sleep(static_cast<DWORD>(ScarlettReadOnlyPageGuard::kReArmCooldownMs + 30ull));
+                // PublishArenaReadback disarms via DisarmRangeForReadback (0ms cooldown,
+                // no kRoStateBackedOff escalation) so GPU-written pages re-arm immediately
+                // on the next submission without per-submit WB content re-hashing.
+                const auto rbGuardState =
+                    ScarlettReadOnlyPageGuard::SharedInstance().QueryPageState(rawVa);
+                CHECK(!rbGuardState.armed && !rbGuardState.backedOff &&
+                      !rbGuardState.faultCooldownActive);
                 CHECK(SUCCEEDED(fresh.PrepareSubmissionUpload(qd.Type, upload, &rawReferences)));
                 if (upload.list) CHECK(submitWaitRo(upload.list.Get(), 1));
                 const auto beforeFast = fresh.SnapshotStats();

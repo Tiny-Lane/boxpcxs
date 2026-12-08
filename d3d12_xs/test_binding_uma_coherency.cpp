@@ -7488,6 +7488,52 @@ static int TestPhase12aSiblingDisarmNoClobberAndLargeRingQuiescent()
         return 1;
     }
 
+    // Trigger E (R24 non-VEH DisarmRangeForReadback window coherency):
+    // Re-arm sharedPageVa on a GPU-written buffer, disarm via non-VEH DisarmRangeForReadback
+    // (no VEH fault recorded), then write CPU RAM (77 -> 88) inside the disarm window WITHOUT
+    // MarkDirectStorageDirtyRange. Submit MUST catch the CPU write via baseline-hash-diff
+    // (disarmedThisSubmit) instead of skipping under maySkipGpuWholeReadHash!
+    list->ResourceBarrier(1u, &toDest);
+    list->CopyBufferRegion(bufB.Get(), kArgOffInBufB, gpuSrcBuf.Get(), 0ull, 12ull);
+    list->ResourceBarrier(1u, &toSrc);
+    list->CopyBufferRegion(rbBuf.Get(), 0ull, bufB.Get(), kArgOffInBufB, 12ull);
+    if (FAILED(list->Close())) return 1;
+    gpuTracker.MarkWritten(bufB.Get(), kArgOffInBufB, kBufBBytes);
+    if (!submitAndReadArg0(12049ull, phr, gotArg0) || gotArg0 != 128u) {
+        std::printf("FAIL: PHASE12A Trigger E GPU setup failed (got=%u)\n", gotArg0);
+        return 1;
+    }
+    Sleep(static_cast<DWORD>(pc_compat::ScarlettReadOnlyPageGuard::kReArmCooldownMs + 60ull));
+    for (uint32_t q = 0u; q < 6u && !roGuard.QueryPageState(sharedPageVa).armed; ++q) {
+        ctx.listIdentity = 12050ull + q;
+        ctx.listGeneration = 50ull + q;
+        (void)RefreshUmaBufferRange(ctx, bufB.Get(), bufBTitleVa, kBufBBytes, 0ull, kBufBBytes);
+        list->CopyBufferRegion(rbBuf.Get(), 0ull, bufB.Get(), kArgOffInBufB, 12ull);
+        if (FAILED(list->Close())) return 1;
+        if (!submitAndReadArg0(12050ull + q, phr, gotArg0) || phr != S_FALSE || gotArg0 != 128u) {
+            std::printf("FAIL: PHASE12A Trigger E re-arm pass %u failed (hr=0x%08lX got=%u)\n",
+                q, static_cast<unsigned long>(phr), gotArg0);
+            return 1;
+        }
+    }
+    if (!roGuard.QueryPageState(sharedPageVa).armed) {
+        std::puts("FAIL: PHASE12A Trigger E shared page did not re-arm");
+        return 1;
+    }
+    roGuard.DisarmRangeForReadback(sharedPageVa, kSharedPageBytes);
+    sharedWords[((kBufBOffInPage + kArgOffInBufB) / 4u) + 0u] = 88u;
+    ctx.listIdentity = 12060ull;
+    ctx.listGeneration = 60ull;
+    (void)RefreshUmaBufferRange(ctx, bufB.Get(), bufBTitleVa, kBufBBytes, 0ull, kBufBBytes);
+    list->CopyBufferRegion(rbBuf.Get(), 0ull, bufB.Get(), kArgOffInBufB, 12ull);
+    if (FAILED(list->Close())) return 1;
+    if (!submitAndReadArg0(12060ull, phr, gotArg0) || phr != S_OK || gotArg0 != 88u ||
+        gpuTracker.IsRangeWritten(bufB.Get(), kArgOffInBufB, 4096ull)) {
+        std::printf("FAIL: PHASE12A Trigger E CPU write during non-VEH disarm window missed! (hr=0x%08lX got=%u)\n",
+            static_cast<unsigned long>(phr), gotArg0);
+        return 1;
+    }
+
     // Part 2: >4 MiB XmemWriteWatch quiescent block epoch catch-up restores O(1) shared-lock fast path.
     HMODULE xmem = GetModuleHandleW(L"xmem.dll");
     bool loadedXmemHere = false;
@@ -9191,7 +9237,41 @@ static int TestPendingRawActiveLeaseEviction()
             values[0], values[1], values[2], values[3]);
         return 1;
     }
-    std::puts("PASS: pending raw active lease survives unrelated eviction and preserves each GPU publication across source changes");
+    // P0-1C: a shorter prefix request against an active PendingRaw lease MUST
+    // still share that lease across an unrelated recordEvict epoch bump.
+    {
+        const SIZE_T prefixTable = base + SIZE_T{tableSlot + 10u} * increment;
+        if (FAILED(bridge.StagePendingRawWrite(prefixTable, false, &resourceDesc,
+                static_cast<uint8_t>(sizeof(resourceDesc)), viewBytes.data(), static_cast<uint8_t>(viewBytes.size()))) ||
+            FAILED(bridge.StagePendingRawWrite(prefixTable + increment, false, &resourceDesc,
+                static_cast<uint8_t>(sizeof(resourceDesc)), viewBytes.data(), static_cast<uint8_t>(viewBytes.size()))) ||
+            FAILED(bridge.CreateShaderResourceView(unrelated.Get(), &raw, {base + increment}, true))) {
+            return 2;
+        }
+        D3D12_GPU_DESCRIPTOR_HANDLE hFull{}, hPrefix{};
+        ComPtr<Bridge::DynamicTableLease> leaseFull, leasePrefix;
+        if (FAILED(bridge.ResolveGpuTableForTranslated(prefixTable, 2u, hFull, nullptr, nullptr, nullptr,
+                &leaseFull, true)) || !leaseFull || hFull.ptr == 0ull || leaseFull->Count() != 2u) {
+            std::puts("FAIL: P0-1C pending raw prefix fixture did not publish 2-slot lease");
+            return 1;
+        }
+        const auto epBefore = bridge.SnapshotMirrorEpochs();
+        const auto stBefore = bridge.GetCpuMirrorStats();
+        bridge.ForgetMirroredResource(unrelated.Get());
+        const auto epAfter = bridge.SnapshotMirrorEpochs();
+        if (epAfter.recordEvict == epBefore.recordEvict || epAfter.vaInvalidation != epBefore.vaInvalidation) {
+            std::puts("FAIL: P0-1C pending raw prefix fixture did not isolate recordEvict bump");
+            return 1;
+        }
+        if (FAILED(bridge.ResolveGpuTableForTranslated(prefixTable, 1u, hPrefix, nullptr, nullptr, nullptr,
+                &leasePrefix, true)) || !leasePrefix || leasePrefix.Get() != leaseFull.Get() ||
+            hPrefix.ptr != hFull.ptr ||
+            bridge.GetCpuMirrorStats().pendingSrvTableReuseHits != stBefore.pendingSrvTableReuseHits + 1ull) {
+            std::puts("FAIL: P0-1C shorter PendingRaw prefix did not share active lease across recordEvict bump");
+            return 1;
+        }
+    }
+    std::puts("PASS: pending raw active lease survives unrelated eviction (exact & prefix) and preserves each GPU publication across source changes");
     return 0;
 }
 
@@ -13657,6 +13737,7 @@ static int TestMirroredEagerSrvCapacity()
     const auto pressureDesc = pressure->GetDesc();
     Bridge::CpuMirrorToken scratch{}, firstUavInShard{};
     bool recycled = false;
+    UINT lastPressureIdx = 0u;
     for (UINT i = 0; i < kPressureViewLimit; ++i) {
         // A unique, in-bounds view per write exercises the real record store
         // while the same loose CPU slot avoids allocating a million heap slots.
@@ -13672,6 +13753,7 @@ static int TestMirroredEagerSrvCapacity()
         if (scratch.view.recordId == firstUavInShard.view.recordId &&
             scratch.kindAndGen != firstUavInShard.kindAndGen) {
             recycled = true;
+            lastPressureIdx = i;
             std::printf("MIRROR-SRV-CAPACITY shard %u recycled UAV record %u after %u writes\n",
                 shard, scratch.view.recordId, i + 1u);
             break;
@@ -13685,6 +13767,28 @@ static int TestMirroredEagerSrvCapacity()
         inspected.Get() != pressure.Get() || inspectedUav.Buffer.FirstElement != uav.Buffer.FirstElement) {
         std::puts("FAIL: MIRROR-SRV-CAPACITY missing same-shard capacity eviction or stale generation rejection");
         return 1;
+    }
+    // P0-1C: verify batch eviction amortizes recordEvict epoch bumps once shards are at soft capacity.
+    {
+        const uint64_t epBeforeBatch = bridge.SnapshotMirrorEpochs().recordEvict;
+        UINT batchSameShard = 0u;
+        for (UINT j = 1u; j <= 4096u && (lastPressureIdx + j) < kPressureViewLimit; ++j) {
+            uav.Buffer.FirstElement = lastPressureIdx + j;
+            Bridge::CpuMirrorToken tmp{};
+            if (FAILED(bridge.CreateUnorderedAccessView(pressure.Get(), nullptr, &uav,
+                    {reinterpret_cast<SIZE_T>(&tmp)}, &pressureDesc)) ||
+                tmp.magic != Bridge::kCpuMirrorTokenMagic || !tmp.view.recordId) {
+                std::printf("FAIL: MIRROR-SRV-CAPACITY batch-evict probe UAV failed at +%u\n", j);
+                return 1;
+            }
+            if ((tmp.view.contentHash & (kShardCount - 1u)) == shard) ++batchSameShard;
+        }
+        const uint64_t epDelta = bridge.SnapshotMirrorEpochs().recordEvict - epBeforeBatch;
+        if (batchSameShard < 16u || epDelta > uint64_t{kShardCount * 2u}) {
+            std::printf("FAIL: P0-1C CpuMirrorRecordStore batch eviction did not amortize recordEvict bumps "
+                "(sameShard=%u epDelta=%llu)\n", batchSameShard, static_cast<unsigned long long>(epDelta));
+            return 1;
+        }
     }
 
     // This first copy back into a title heap has no bridge-maintained native
@@ -15705,7 +15809,8 @@ static int TestPhase30R14UmaCoherencyFixes()
             ID3D12Resource* activeBuf = nullptr;
         } decoderG{slab1.Get()};
 
-        Bridge bridge(device.Get());
+        auto bridgePtr = std::make_unique<Bridge>(device.Get());
+        Bridge& bridge = *bridgePtr;
         bridge.SetCpuCopyMirrorEnabled(true);
         bridge.SetPendingRawMaterializeCallback(
             [](void* context, const Bridge::PendingRawWriteRequest& req, bool,
@@ -16147,7 +16252,1764 @@ static int TestPhase30R14UmaCoherencyFixes()
         (void)ScarlettCommandList::Close(scListJ.get());
     }
 
-    std::puts("PASS: PHASE30 R15..R20 UMA coherency, dom=2 subPageHashes, direct-bindless revival, backward MEM_MAPPED walk, UAV-SRV split suffix GPU readback, and cmdlist Reset/allocator retention release verified");
+    // Part K (Round 21/23 DESC_POOL OOM): Verify 500k split-heap ResolveDynamicSlotCount
+    // reserves 294,912 dynamic slots (DirectVisibleCount = 205,087), high-end
+    // small leases refuse to invade the low-end wide zone [0, 3*capacity/8) before
+    // PressureDrain, TriggerPressureDrain's canSatisfy waits for high-zone headroom,
+    // and post-drain spillover prefers <=128 holes over splitting 258-slot wide holes.
+    {
+        using Pool = pc_compat::ScarlettDescriptorBridge::DynamicTablePool;
+        const UINT resolved500k =
+            pc_compat::ScarlettDescriptorBridge::ResolveDynamicSlotCount(500000u, 1245184u);
+        if (resolved500k != 294912u) {
+            std::printf("FAIL: PHASE30 Part K1 ResolveDynamicSlotCount(500000)=%u (expected 294912)\n",
+                resolved500k);
+            return 1;
+        }
+
+        Pool pool;
+        constexpr UINT kBase = 205087u;
+        constexpr UINT kCap = 294912u;
+        constexpr UINT kWideEnd = ((kCap * 3u) >> 3u) & ~255u; // 110,592
+        pool.Init(kBase, kCap);
+
+        // 1) Populate low-end wide zone with 180 x 258-slot wide leases and free every
+        // other wide lease (90 x 258-slot holes = 23,220 free slots in [0, kWideEnd)).
+        std::vector<std::pair<UINT, UINT>> wideLeases;
+        wideLeases.reserve(180u);
+        for (UINT i = 0u; i < 180u; ++i) {
+            UINT b = 0u;
+            if (!pool.AllocateDynamicSlice(258u, b, /*allowPressureDrain=*/false, /*fromHighEnd=*/false) ||
+                b >= kBase + kWideEnd) {
+                std::printf("FAIL: PHASE30 Part K2 wide alloc %u failed (b=%u)\n", i, b);
+                return 1;
+            }
+            wideLeases.emplace_back(b, 258u);
+        }
+        // Also place a 64-slot small hole inside the wide zone (guarded by live wide runs).
+        UINT smallGuardHole = 0u;
+        UINT wideGuardAfter = 0u;
+        if (!pool.AllocateDynamicSlice(64u, smallGuardHole, false, false) ||
+            !pool.AllocateDynamicSlice(258u, wideGuardAfter, false, false) ||
+            wideGuardAfter >= kBase + kWideEnd) {
+            std::puts("FAIL: PHASE30 Part K2 wide-zone small hole setup failed");
+            return 1;
+        }
+        wideLeases.emplace_back(wideGuardAfter, 258u);
+        for (size_t i = 0u; i < 180u; i += 2u) {
+            pool.ReleaseDynamicSlice(wideLeases[i].first, wideLeases[i].second);
+            wideLeases[i].second = 0u;
+        }
+        pool.ReleaseDynamicSlice(smallGuardHole, 64u);
+
+        // 2) Fill the entire high zone [kWideEnd, kCap) = 172,032 slots with 32-slot leases.
+        const UINT highZoneSlots = kCap - kWideEnd;
+        const UINT highCount = highZoneSlots / 32u;
+        std::vector<UINT> highLeases;
+        highLeases.reserve(highCount);
+        for (UINT i = 0u; i < highCount; ++i) {
+            UINT b = 0u;
+            if (!pool.AllocateDynamicSlice(32u, b, /*allowPressureDrain=*/false,
+                    /*fromHighEnd=*/true, nullptr, /*allowWideZoneSpill=*/false) ||
+                b < kBase + kWideEnd) {
+                std::printf("FAIL: PHASE30 Part K2 high fill %u failed (b=%u)\n", i, b);
+                return 1;
+            }
+            highLeases.push_back(b);
+        }
+
+        // 3) High zone is now 100% full while wide zone has >23k free slots.
+        // A 26-slot fromHighEnd request with allowWideZoneSpill=false MUST fail instead of
+        // jumping into [0, kWideEnd) and chewing a 258-slot wide hole down to 232!
+        UINT probeBase = 0u;
+        if (pool.AllocateDynamicSlice(26u, probeBase, /*allowPressureDrain=*/false,
+                /*fromHighEnd=*/true, nullptr, /*allowWideZoneSpill=*/false)) {
+            std::printf("FAIL: PHASE30 Part K2 pass-1 high-end alloc invaded wide zone at %u\n", probeBase);
+            return 1;
+        }
+
+        // 4) With allowPressureDrain=true, PressureDrain MUST be invoked, canSatisfy MUST
+        // initially report false (wide zone alone does not satisfy high-zone protection),
+        // and freeing one 32-slot high-zone lease MUST make canSatisfy flip true and place
+        // the 26-slot lease cleanly in the high zone without touching any wide hole.
+        struct DrainProbeCtx {
+            Pool* pool = nullptr;
+            UINT releaseBase = 0u;
+            bool called = false;
+            bool canSatisfyBefore = true;
+            bool canSatisfyAfter = false;
+        } drainCtx{&pool, highLeases.back(), false, true, false};
+        Pool::s_pressureDrainCtx.store(&drainCtx, std::memory_order_release);
+        Pool::s_pressureDrainFn.store(
+            +[](void* ctx, UINT, Pool::CanSatisfyFn canSat, void* canSatCtx) noexcept {
+                auto& d = *static_cast<DrainProbeCtx*>(ctx);
+                d.called = true;
+                d.canSatisfyBefore = canSat ? canSat(canSatCtx) : false;
+                d.pool->ReleaseDynamicSlice(d.releaseBase, 32u);
+                d.canSatisfyAfter = canSat ? canSat(canSatCtx) : false;
+            },
+            std::memory_order_release);
+        UINT drainedBase = 0u;
+        const bool drainedOk = pool.AllocateDynamicSlice(
+            26u, drainedBase, /*allowPressureDrain=*/true, /*fromHighEnd=*/true);
+        Pool::s_pressureDrainFn.store(nullptr, std::memory_order_release);
+        Pool::s_pressureDrainCtx.store(nullptr, std::memory_order_release);
+        if (!drainedOk || !drainCtx.called || drainCtx.canSatisfyBefore || !drainCtx.canSatisfyAfter ||
+            drainedBase < kBase + kWideEnd) {
+            std::printf("FAIL: PHASE30 Part K2 pressure drain guard failed "
+                "(ok=%u called=%u before=%u after=%u base=%u)\n",
+                drainedOk ? 1u : 0u, drainCtx.called ? 1u : 0u,
+                drainCtx.canSatisfyBefore ? 1u : 0u, drainCtx.canSatisfyAfter ? 1u : 0u, drainedBase);
+            return 1;
+        }
+        highLeases.back() = drainedBase; // 26 slots live, 6-slot remainder in high zone
+
+        // 5) Post-drain spillover (allowWideZoneSpill=true) MUST pick the 64-slot small hole
+        // (<=128) in the wide zone instead of splitting a 258-slot wide hole!
+        UINT spillBase = 0u;
+        if (!pool.AllocateDynamicSlice(26u, spillBase, /*allowPressureDrain=*/false,
+                /*fromHighEnd=*/true, nullptr, /*allowWideZoneSpill=*/true) ||
+            spillBase < smallGuardHole || spillBase + 26u > smallGuardHole + 64u) {
+            std::printf("FAIL: PHASE30 Part K2 spillover split wide run instead of 64-slot hole "
+                "(spillBase=%u expected within [%u,%u))\n",
+                spillBase, smallGuardHole, smallGuardHole + 64u);
+            return 1;
+        }
+        // Verify all 90 x 258-slot wide holes are STILL 100% intact!
+        std::vector<UINT> reallocatedWide;
+        reallocatedWide.reserve(90u);
+        for (UINT i = 0u; i < 90u; ++i) {
+            UINT wb = 0u;
+            if (!pool.AllocateDynamicSlice(258u, wb, false, false) || wb >= kBase + kWideEnd) {
+                std::printf("FAIL: PHASE30 Part K2 wide hole %u damaged (wb=%u)\n", i, wb);
+                return 1;
+            }
+            reallocatedWide.push_back(wb);
+        }
+
+        // Release everything and verify full coalescing.
+        pool.ReleaseDynamicSlice(spillBase, 26u);
+        for (UINT wb : reallocatedWide) pool.ReleaseDynamicSlice(wb, 258u);
+        for (const auto& [b, cnt] : wideLeases) {
+            if (cnt != 0u) pool.ReleaseDynamicSlice(b, cnt);
+        }
+        for (size_t i = 0u; i + 1u < highLeases.size(); ++i) {
+            pool.ReleaseDynamicSlice(highLeases[i], 32u);
+        }
+        pool.ReleaseDynamicSlice(highLeases.back(), 26u);
+        const auto finalSnap = pool.SnapshotTelemetry();
+        if (finalSnap.freeSlots != kCap || finalSnap.largestFreeRun != kCap || finalSnap.liveLeaseCount != 0u) {
+            std::printf("FAIL: PHASE30 Part K2 coalescing mismatch (free=%u maxRun=%u live=%u)\n",
+                finalSnap.freeSlots, finalSnap.largestFreeRun, finalSnap.liveLeaseCount);
+            return 1;
+        }
+    }
+
+    // Part L (R21 O(1) QueryLiveNativeViewCounts + dead-slab reclaim proof):
+    // Verify NativeViewSlotSet::directCount and TotalCount() stay exact across small->large
+    // set promotion (>4 slots), direct-visible vs non-visible CPU staging heaps, and slot
+    // overwrites; verify that once all NativeView slots on slabA are overwritten,
+    // QueryLiveNativeViewCounts(slabA) reports (0, 0) EVEN WHILE stale CpuMirrorRecordStore
+    // entries still hold external COM refs on slabA, and ForgetMirroredResource(slabA) drops
+    // those stale refs back to exclusive COM ownership without touching slabB's live slots.
+    {
+        using Bridge = pc_compat::ScarlettDescriptorBridge;
+        constexpr UINT kVisSlots = 512u;
+        constexpr UINT kCpuSlots = 32u;
+        constexpr UINT64 kBufBytes = 4096ull;
+        constexpr UINT kMirrorStride = static_cast<UINT>(sizeof(Bridge::CpuMirrorToken));
+        const SIZE_T visMirrorBytes = SIZE_T{kVisSlots} * kMirrorStride;
+        const SIZE_T cpuMirrorBytes = SIZE_T{kCpuSlots} * kMirrorStride;
+        void* rawVis = VirtualAlloc(nullptr, visMirrorBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        void* rawCpu = VirtualAlloc(nullptr, cpuMirrorBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        struct MemGuardL {
+            void* a; void* b;
+            ~MemGuardL() {
+                if (a) VirtualFree(a, 0, MEM_RELEASE);
+                if (b) VirtualFree(b, 0, MEM_RELEASE);
+            }
+        } mgL{rawVis, rawCpu};
+        if (!rawVis || !rawCpu) return 2;
+        auto* const visTokens = static_cast<Bridge::CpuMirrorToken*>(rawVis);
+        const SIZE_T visBase = reinterpret_cast<SIZE_T>(visTokens);
+        const SIZE_T cpuBase = reinterpret_cast<SIZE_T>(rawCpu);
+
+        ComPtr<ID3D12Resource> slabA, slabB;
+        if (!makeBuf(kBufBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, slabA) ||
+            !makeBuf(kBufBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, slabB)) {
+            return 2;
+        }
+        auto queryComRefCount = [](ID3D12Resource* res) noexcept -> ULONG {
+            res->AddRef();
+            return res->Release();
+        };
+
+        struct LiveDecoderL {
+            ID3D12Resource* resA = nullptr;
+            ID3D12Resource* resB = nullptr;
+        } decoderL{slabA.Get(), slabB.Get()};
+
+        auto bridgePtr = std::make_unique<Bridge>(device.Get());
+        Bridge& bridge = *bridgePtr;
+        bridge.SetCpuCopyMirrorEnabled(true);
+        bridge.SetPendingRawMaterializeCallback(
+            [](void* context, const Bridge::PendingRawWriteRequest& req, bool,
+               Bridge::PendingRawMaterializeResult& out) noexcept {
+                auto& d = *static_cast<LiveDecoderL*>(context);
+                D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+                if (req.isUav || req.viewLen < sizeof(srv) || req.resLen < sizeof(uint32_t)) return false;
+                uint32_t tag = 0u;
+                std::memcpy(&tag, req.resBytes, sizeof(tag));
+                std::memcpy(&srv, req.viewBytes, sizeof(srv));
+                out.ok = true;
+                out.isUav = false;
+                out.resource = (tag == 1u) ? d.resA : d.resB;
+                out.resourceIsNativeUnwrapped = true;
+                out.srvDesc = srv;
+                return out.resource != nullptr;
+            }, &decoderL);
+
+        Bridge::HeapOptions visOpts{};
+        visOpts.xboxCpu = {visBase, kMirrorStride};
+        visOpts.xboxGpu = {visBase, kMirrorStride};
+        visOpts.mirrorXboxCpu = true;
+        D3D12_DESCRIPTOR_HEAP_DESC visHd{
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kVisSlots,
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+        std::unique_ptr<Bridge::Heap> visHeap;
+        if (FAILED(bridge.CreateHeap(visHd, visOpts, visHeap)) || !visHeap ||
+            visHeap->DirectVisibleCount() <= 110u) {
+            bridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
+            std::puts("FAIL: PHASE30 Part L CreateHeap(vis) failed");
+            return 1;
+        }
+        ID3D12DescriptorHeap* const visibleNative = visHeap->NativeVisibleHeap();
+
+        Bridge::HeapOptions cpuOpts{};
+        cpuOpts.xboxCpu = {cpuBase, kMirrorStride};
+        cpuOpts.mirrorXboxCpu = true;
+        D3D12_DESCRIPTOR_HEAP_DESC cpuHd{
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kCpuSlots,
+            D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0u};
+        std::unique_ptr<Bridge::Heap> cpuHeap;
+        if (FAILED(bridge.CreateHeap(cpuHd, cpuOpts, cpuHeap)) || !cpuHeap ||
+            cpuHeap->DirectVisibleCount() != 0u) {
+            bridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
+            std::puts("FAIL: PHASE30 Part L CreateHeap(cpu) failed");
+            return 1;
+        }
+
+        D3D12_SHADER_RESOURCE_VIEW_DESC rawSrv{};
+        rawSrv.Format = DXGI_FORMAT_R32_TYPELESS;
+        rawSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        rawSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        rawSrv.Buffer.FirstElement = 0ull;
+        rawSrv.Buffer.NumElements = static_cast<UINT>(kBufBytes / 4ull);
+        rawSrv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+
+        auto makeLooseTok = [&](uint32_t tag, UINT firstElem, Bridge::CpuMirrorToken& outTok) -> bool {
+            D3D12_SHADER_RESOURCE_VIEW_DESC srv = rawSrv;
+            srv.Buffer.FirstElement = firstElem;
+            srv.Buffer.NumElements = static_cast<UINT>(kBufBytes / 4ull) - firstElem;
+            return SUCCEEDED(bridge.StagePendingRawWrite(
+                       reinterpret_cast<SIZE_T>(&outTok), false,
+                       &tag, static_cast<uint8_t>(sizeof(tag)),
+                       &srv, static_cast<uint8_t>(sizeof(srv)))) &&
+                   Bridge::IsPendingRawToken(outTok);
+        };
+
+        // 1) Materialize 6 direct slots (100..105 -> crosses kSmallCap=4 into large set) + 2 CPU-only slots on slabA.
+        for (UINT i = 0u; i < 6u; ++i) {
+            Bridge::CpuMirrorToken tok{};
+            if (!makeLooseTok(1u, i * 4u, tok)) {
+                bridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
+                std::puts("FAIL: PHASE30 Part L StagePendingRawWrite(A) failed");
+                return 1;
+            }
+            std::memcpy(&visTokens[100u + i], &tok, sizeof(tok));
+        }
+        (void)bridge.SyncPlacedMirroredHeaps(nullptr, nullptr, kVisSlots, /*allowDeferredUmaTex=*/false);
+        for (UINT i = 0u; i < 2u; ++i) {
+            D3D12_SHADER_RESOURCE_VIEW_DESC srv = rawSrv;
+            srv.Buffer.FirstElement = i * 4u;
+            srv.Buffer.NumElements = static_cast<UINT>(kBufBytes / 4ull) - i * 4u;
+            if (FAILED(bridge.CreateShaderResourceView(
+                    slabA.Get(), &srv, {cpuBase + SIZE_T{i} * kMirrorStride}))) {
+                bridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
+                std::puts("FAIL: PHASE30 Part L CreateSRV(cpu, A) failed");
+                return 1;
+            }
+        }
+        uint32_t dirA = 99u, totA = 99u, dirB = 99u, totB = 99u;
+        bridge.QueryLiveNativeViewCounts(slabA.Get(), dirA, totA);
+        bridge.QueryLiveNativeViewCounts(slabB.Get(), dirB, totB);
+        if (dirA != 6u || totA != 8u || dirB != 0u || totB != 0u) {
+            bridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
+            std::printf("FAIL: PHASE30 Part L initial counts mismatch (A=%u/%u B=%u/%u)\n",
+                dirA, totA, dirB, totB);
+            return 1;
+        }
+
+        // 2) Overwrite all 6 direct slots with slabB -> slabA drops to direct=0, total=2 (Priority 1).
+        for (UINT i = 0u; i < 6u; ++i) {
+            Bridge::CpuMirrorToken tok{};
+            if (!makeLooseTok(2u, i * 4u, tok)) {
+                bridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
+                std::puts("FAIL: PHASE30 Part L StagePendingRawWrite(B) failed");
+                return 1;
+            }
+            std::memcpy(&visTokens[100u + i], &tok, sizeof(tok));
+        }
+        (void)bridge.SyncPlacedMirroredHeaps(nullptr, nullptr, kVisSlots, /*allowDeferredUmaTex=*/false);
+        bridge.QueryLiveNativeViewCounts(slabA.Get(), dirA, totA);
+        bridge.QueryLiveNativeViewCounts(slabB.Get(), dirB, totB);
+        if (dirA != 0u || totA != 2u || dirB != 6u || totB != 6u) {
+            bridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
+            std::printf("FAIL: PHASE30 Part L post-direct-overwrite counts mismatch (A=%u/%u B=%u/%u)\n",
+                dirA, totA, dirB, totB);
+            return 1;
+        }
+
+        // 3) Overwrite the 2 CPU-only slots with slabB -> slabA drops to (0, 0) (Priority 0),
+        //    yet slabA STILL has external COM refs held by stale CpuMirrorRecordStore entries!
+        for (UINT i = 0u; i < 2u; ++i) {
+            D3D12_SHADER_RESOURCE_VIEW_DESC srv = rawSrv;
+            srv.Buffer.FirstElement = i * 4u;
+            srv.Buffer.NumElements = static_cast<UINT>(kBufBytes / 4ull) - i * 4u;
+            if (FAILED(bridge.CreateShaderResourceView(
+                    slabB.Get(), &srv, {cpuBase + SIZE_T{i} * kMirrorStride}))) {
+                bridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
+                std::puts("FAIL: PHASE30 Part L CreateSRV(cpu, B) failed");
+                return 1;
+            }
+        }
+        bridge.QueryLiveNativeViewCounts(slabA.Get(), dirA, totA);
+        bridge.QueryLiveNativeViewCounts(slabB.Get(), dirB, totB);
+        const ULONG refsBeforeForget = queryComRefCount(slabA.Get());
+        if (dirA != 0u || totA != 0u || dirB != 6u || totB != 8u || refsBeforeForget <= 1u) {
+            bridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
+            std::printf("FAIL: PHASE30 Part L pre-reclaim state mismatch (A=%u/%u B=%u/%u refsA=%lu)\n",
+                dirA, totA, dirB, totB, static_cast<unsigned long>(refsBeforeForget));
+            return 1;
+        }
+
+        // 4) ForgetMirroredResource(slabA) releases stale CpuMirrorRecordStore refs back to refcount==1
+        //    while leaving ALL 6 direct slots on slabB completely intact!
+        bridge.ForgetMirroredResource(slabA.Get(), /*allowComDeref=*/true, /*enqueueRebind=*/false);
+        const ULONG refsAfterForget = queryComRefCount(slabA.Get());
+        bridge.QueryLiveNativeViewCounts(slabB.Get(), dirB, totB);
+        bool allBIntact = (dirB == 6u && totB == 8u);
+        for (UINT i = 0u; i < 6u && allBIntact; ++i) {
+            Bridge::DirectSlotInspection info{};
+            allBIntact = bridge.InspectDirectVisibleSlot(visibleNative, 100u + i, info) &&
+                info.slotState == Bridge::DirectSlotInspection::kSlotStateNative &&
+                info.resource.Get() == slabB.Get();
+        }
+        bridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
+        if (refsAfterForget != 1u || !allBIntact) {
+            std::printf("FAIL: PHASE30 Part L post-reclaim failed (refsA=%lu allBIntact=%u B=%u/%u)\n",
+                static_cast<unsigned long>(refsAfterForget), allBIntact ? 1u : 0u, dirB, totB);
+            return 1;
+        }
+    }
+
+    // Part M (R22 >slabBytes umaBuffers_ LRU eviction must NOT enter background EvictedDirectBufSlotHint):
+    // When a direct-visible buffer SRV larger than GetUmaBufferSlabBytes() (>4 MiB) is evicted
+    // via ForgetMirroredResource(..., enqueueRebind=false), PurgeNativeViewResource MUST mark only
+    // the demand-revival origin hint (NOT EvictedDirectBufSlotHint) so SyncPlacedMirroredHeaps does
+    // not ping-pong >4 MiB upload buffers through GetOrCreateUploadBuffer (bufUp).
+    {
+        using Bridge = pc_compat::ScarlettDescriptorBridge;
+        constexpr UINT kNumSlots = 512u;
+        constexpr UINT kSlotBig = 185u;
+        const UINT64 slabBytes = pc_compat::srv_backing::GetUmaBufferSlabBytes();
+        const UINT64 bigBufBytes = (slabBytes > 0ull ? slabBytes : (4ull * 1024ull * 1024ull)) + (1024ull * 1024ull);
+        constexpr UINT kMirrorStride = static_cast<UINT>(sizeof(Bridge::CpuMirrorToken));
+        void* rawMirror = VirtualAlloc(
+            nullptr, SIZE_T{kNumSlots} * kMirrorStride, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        struct MirrorGuardM { void* p; ~MirrorGuardM() { if (p) VirtualFree(p, 0, MEM_RELEASE); } } mgM{rawMirror};
+        if (!rawMirror) return 2;
+        auto* const tokens = static_cast<Bridge::CpuMirrorToken*>(rawMirror);
+        const SIZE_T visBase = reinterpret_cast<SIZE_T>(tokens);
+
+        ComPtr<ID3D12Resource> bigBuf1, bigBuf2;
+        if (!makeBuf(bigBufBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, bigBuf1) ||
+            !makeBuf(bigBufBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, bigBuf2)) {
+            return 2;
+        }
+        struct BigDecoderM {
+            ID3D12Resource* activeBuf = nullptr;
+            uint32_t calls = 0u;
+        } decoderM{bigBuf1.Get(), 0u};
+
+        auto bridgePtr = std::make_unique<Bridge>(device.Get());
+        Bridge& bridge = *bridgePtr;
+        bridge.SetCpuCopyMirrorEnabled(true);
+        bridge.SetPendingRawMaterializeCallback(
+            [](void* context, const Bridge::PendingRawWriteRequest& req, bool,
+               Bridge::PendingRawMaterializeResult& out) noexcept {
+                auto& d = *static_cast<BigDecoderM*>(context);
+                D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+                if (req.isUav || !d.activeBuf || req.viewLen < sizeof(srv)) return false;
+                std::memcpy(&srv, req.viewBytes, sizeof(srv));
+                ++d.calls;
+                out.ok = true;
+                out.isUav = false;
+                out.resource = d.activeBuf;
+                out.resourceIsNativeUnwrapped = true;
+                out.srvDesc = srv;
+                return true;
+            }, &decoderM);
+
+        Bridge::HeapOptions visOpts{};
+        visOpts.xboxCpu = {visBase, kMirrorStride};
+        visOpts.xboxGpu = {visBase, kMirrorStride};
+        visOpts.mirrorXboxCpu = true;
+        D3D12_DESCRIPTOR_HEAP_DESC visHd{
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kNumSlots,
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+        std::unique_ptr<Bridge::Heap> visHeap;
+        if (FAILED(bridge.CreateHeap(visHd, visOpts, visHeap)) || !visHeap ||
+            kSlotBig >= visHeap->DirectVisibleCount()) {
+            bridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
+            std::puts("FAIL: PHASE30 Part M CreateHeap failed");
+            return 1;
+        }
+        ID3D12DescriptorHeap* const visibleNative = visHeap->NativeVisibleHeap();
+
+        D3D12_RESOURCE_DESC bigResDesc{
+            D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, bigBufBytes, 1u, 1u, 1u,
+            DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+        D3D12_SHADER_RESOURCE_VIEW_DESC bigRawSrv{};
+        bigRawSrv.Format = DXGI_FORMAT_R32_TYPELESS;
+        bigRawSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        bigRawSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        bigRawSrv.Buffer.FirstElement = 0ull;
+        bigRawSrv.Buffer.NumElements = static_cast<UINT>(bigBufBytes / 4ull);
+        bigRawSrv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+
+        Bridge::CpuMirrorToken bigTok{};
+        if (FAILED(bridge.StagePendingRawWrite(
+                reinterpret_cast<SIZE_T>(&bigTok), false,
+                &bigResDesc, static_cast<uint8_t>(sizeof(bigResDesc)),
+                &bigRawSrv, static_cast<uint8_t>(sizeof(bigRawSrv)))) ||
+            !Bridge::IsPendingRawToken(bigTok)) {
+            bridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
+            std::puts("FAIL: PHASE30 Part M StagePendingRawWrite failed");
+            return 1;
+        }
+        std::memcpy(&tokens[kSlotBig], &bigTok, sizeof(bigTok));
+        (void)bridge.SyncPlacedMirroredHeaps(nullptr, nullptr, kNumSlots, /*allowDeferredUmaTex=*/false);
+        const uint32_t callsAfterInit = decoderM.calls;
+        decoderM.activeBuf = bigBuf2.Get();
+        bridge.ForgetMirroredResource(bigBuf1.Get(), /*allowComDeref=*/true, /*enqueueRebind=*/false);
+        // SyncPlacedMirroredHeaps MUST NOT background-revive the >slabBytes evicted upload buffer!
+        (void)bridge.SyncPlacedMirroredHeaps(nullptr, nullptr, kNumSlots, /*allowDeferredUmaTex=*/false);
+        Bridge::DirectSlotInspection info{};
+        const bool inspected = bridge.InspectDirectVisibleSlot(visibleNative, kSlotBig, info);
+        bridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
+        if (callsAfterInit != 1u || decoderM.calls != 1u || !inspected ||
+            info.slotState == Bridge::DirectSlotInspection::kSlotStateNative) {
+            std::printf("FAIL: PHASE30 Part M >slabBytes buffer unexpectedly background-revived "
+                "(initCalls=%u calls=%u state=%u)\n",
+                callsAfterInit, decoderM.calls, inspected ? static_cast<unsigned>(info.slotState) : 99u);
+            return 1;
+        }
+    }
+
+    // Part N (Round 23 Track 2 & Static Audit regressions):
+    // N1: PurgeUnmappedNativeViews drops zombie NativeViews on XMem-decommitted title VAs
+    //     so QueryLiveNativeViewCounts reaches (0, 0) while keeping live sibling slots intact.
+    // N2: Transient ERROR_NOACCESS deferred textures enqueue in deferredTexNoAccessBits_ and
+    //     revive cleanly via FlushDeferredTexturesForBake once backing memory becomes readable.
+    // N3: MaterializeDirtyForVisibleHeap stays clean across unrelated vaTopologyEpoch_ bumps.
+    // N4: InPlaceSlotArray / PreRestagedCbvView resolve 0, 4, and 10 title-backed CBVs across
+    //     both small dynamic leases (localPreCbvs + share-hit) and wide direct/conflict tables
+    //     (inlineDirectCbvs + overflowDirectCbvs + widePreCbvs).
+    // N5: Direct descriptor overwrite via CreateShaderResourceView clears stale
+    //     deferredTexNoAccessBits_ even when deferredTexPendingCount_ == 0.
+    {
+        using Bridge = pc_compat::ScarlettDescriptorBridge;
+        constexpr UINT kNumSlots = 512u;
+        constexpr UINT kSlotLive = 10u;
+        constexpr UINT kSlotDead = 11u;
+        constexpr UINT kSlotTex = 20u;
+        constexpr UINT kSlotTex2 = 21u;
+        constexpr UINT kSlotCbvBase = 32u;
+        constexpr UINT kCbvTestCount = 10u;
+        constexpr UINT kSlotSrvBase = 160u;
+        constexpr UINT kMirrorStride = static_cast<UINT>(sizeof(Bridge::CpuMirrorToken));
+        const SIZE_T mirrorBytes = SIZE_T{kNumSlots} * kMirrorStride;
+        void* rawVis = VirtualAlloc(nullptr, mirrorBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        void* pageLive = VirtualAlloc(nullptr, 4096u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        void* pageDead = VirtualAlloc(nullptr, 4096u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        void* pageTex = VirtualAlloc(nullptr, 4096u, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+        void* pageCbv = VirtualAlloc(nullptr, 4096u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!rawVis || !pageLive || !pageDead || !pageTex || !pageCbv) {
+            if (rawVis) VirtualFree(rawVis, 0u, MEM_RELEASE);
+            if (pageLive) VirtualFree(pageLive, 0u, MEM_RELEASE);
+            if (pageDead) VirtualFree(pageDead, 0u, MEM_RELEASE);
+            if (pageTex) VirtualFree(pageTex, 0u, MEM_RELEASE);
+            if (pageCbv) VirtualFree(pageCbv, 0u, MEM_RELEASE);
+            return 2;
+        }
+        struct PartNMemGuard {
+            void* a; void* b; void* c; void* d; void* e;
+            ~PartNMemGuard() noexcept {
+                if (a) VirtualFree(a, 0u, MEM_RELEASE);
+                if (b) VirtualFree(b, 0u, MEM_RELEASE);
+                if (c) VirtualFree(c, 0u, MEM_RELEASE);
+                if (d) VirtualFree(d, 0u, MEM_RELEASE);
+                if (e) VirtualFree(e, 0u, MEM_RELEASE);
+            }
+        } memGuardN{rawVis, pageLive, pageDead, pageTex, pageCbv};
+        std::memset(pageCbv, 0x5A, 4096u);
+        auto* const tokens = static_cast<Bridge::CpuMirrorToken*>(rawVis);
+        const SIZE_T visBase = reinterpret_cast<SIZE_T>(tokens);
+
+        ComPtr<ID3D12Resource> slabBuf;
+        ComPtr<ID3D12Resource> texRes;
+        if (!makeBuf(65536ull, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, slabBuf)) {
+            return 2;
+        }
+        {
+            const D3D12_HEAP_PROPERTIES texHp{
+                D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+            const D3D12_RESOURCE_DESC texDesc{
+                D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0ull, 64u, 64u, 1u, 1u,
+                DXGI_FORMAT_R8G8B8A8_UNORM, {1u, 0u}, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_NONE};
+            if (FAILED(device->CreateCommittedResource(
+                    &texHp, D3D12_HEAP_FLAG_NONE, &texDesc, D3D12_RESOURCE_STATE_COMMON,
+                    nullptr, IID_PPV_ARGS(&texRes)))) {
+                return 2;
+            }
+        }
+
+        const UINT64 vaLive = reinterpret_cast<UINT64>(pageLive);
+        const UINT64 vaDead = reinterpret_cast<UINT64>(pageDead);
+        const UINT64 vaTex = reinterpret_cast<UINT64>(pageTex);
+        struct DecoderN {
+            ID3D12Resource* slab = nullptr;
+            ID3D12Resource* tex = nullptr;
+            UINT64 vaLive = 0ull;
+            UINT64 vaDead = 0ull;
+            UINT64 vaTex = 0ull;
+            bool texReady = false;
+        } decoderN{slabBuf.Get(), texRes.Get(), vaLive, vaDead, vaTex, false};
+
+        auto bridgePtr = std::make_unique<Bridge>(device.Get());
+        Bridge& bridge = *bridgePtr;
+        bridge.SetCpuCopyMirrorEnabled(true);
+        bridge.SetPendingRawMaterializeCallback(
+            [](void* context, const Bridge::PendingRawWriteRequest& req, bool,
+               Bridge::PendingRawMaterializeResult& out) noexcept {
+                auto& d = *static_cast<DecoderN*>(context);
+                D3D12_RESOURCE_DESC rdesc{};
+                D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+                if (req.isUav || req.resLen < sizeof(rdesc) || req.viewLen < sizeof(srv)) return false;
+                std::memcpy(&rdesc, req.resBytes, sizeof(rdesc));
+                std::memcpy(&srv, req.viewBytes, sizeof(srv));
+                if (srv.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
+                    out.ok = true;
+                    out.resource = d.slab;
+                    out.resourceIsNativeUnwrapped = true;
+                    out.srvDesc = srv;
+                    out.umaFallbackBufTitleVa = (srv.Buffer.FirstElement == 0ull) ? d.vaLive : d.vaDead;
+                    return true;
+                }
+                if (srv.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D) {
+                    out.ok = true;
+                    out.isDeferredUmaTex = true;
+                    auto& t = out.deferredUmaTex;
+                    t.titleAddr = d.vaTex;
+                    t.backingBytes = 4096ull;
+                    t.scarlettDesc = rdesc;
+                    t.createFmt = t.viewFmt = srv.Format;
+                    t.expectedDim = rdesc.Dimension;
+                    t.viewDim = srv.ViewDimension;
+                    t.width = static_cast<UINT>(rdesc.Width);
+                    t.height = rdesc.Height;
+                    return true;
+                }
+                return false;
+            }, &decoderN);
+        bridge.SetDeferredUmaTexMaterializeCallback(
+            [](void* context, const Bridge::DeferredUmaTexMirrorDesc& desc, bool allowCreate,
+               ComPtr<ID3D12Resource>& outRes, D3D12_SHADER_RESOURCE_VIEW_DESC& outSrv) noexcept -> HRESULT {
+                auto& d = *static_cast<DecoderN*>(context);
+                if (!allowCreate) return S_FALSE;
+                if (!d.texReady) return HRESULT_FROM_WIN32(ERROR_NOACCESS);
+                outRes = d.tex;
+                outSrv = {};
+                outSrv.Format = desc.viewFmt;
+                outSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                outSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                outSrv.Texture2D.MipLevels = 1u;
+                return S_OK;
+            }, &decoderN);
+
+        Bridge::HeapOptions visOpts{};
+        visOpts.xboxCpu = {visBase, kMirrorStride};
+        visOpts.xboxGpu = {visBase, kMirrorStride};
+        visOpts.mirrorXboxCpu = true;
+        D3D12_DESCRIPTOR_HEAP_DESC visHd{
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kNumSlots,
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+        std::unique_ptr<Bridge::Heap> visHeap;
+        if (FAILED(bridge.CreateHeap(visHd, visOpts, visHeap)) || !visHeap ||
+            kSlotTex >= visHeap->DirectVisibleCount()) {
+            bridge.SetDeferredUmaTexMaterializeCallback(nullptr, nullptr);
+            bridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
+            std::puts("FAIL: PHASE30 Part N CreateHeap failed");
+            return 1;
+        }
+        ID3D12DescriptorHeap* const visibleNative = visHeap->NativeVisibleHeap();
+
+        // N1: Stage two raw buffer SRVs backed by slabBuf (slot 10 -> vaLive, slot 11 -> vaDead).
+        const D3D12_RESOURCE_DESC bufDesc{
+            D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, 4096ull, 1u, 1u, 1u,
+            DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+        D3D12_SHADER_RESOURCE_VIEW_DESC srvLive{};
+        srvLive.Format = DXGI_FORMAT_R32_TYPELESS;
+        srvLive.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        srvLive.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srvLive.Buffer = {0ull, 1024u, 0u, D3D12_BUFFER_SRV_FLAG_RAW};
+        D3D12_SHADER_RESOURCE_VIEW_DESC srvDead = srvLive;
+        srvDead.Buffer.FirstElement = 16ull;
+
+        if (FAILED(bridge.StagePendingRawWrite(visBase + SIZE_T{kSlotLive} * kMirrorStride, false,
+                &bufDesc, static_cast<uint8_t>(sizeof(bufDesc)), &srvLive, static_cast<uint8_t>(sizeof(srvLive)))) ||
+            FAILED(bridge.StagePendingRawWrite(visBase + SIZE_T{kSlotDead} * kMirrorStride, false,
+                &bufDesc, static_cast<uint8_t>(sizeof(bufDesc)), &srvDead, static_cast<uint8_t>(sizeof(srvDead))))) {
+            bridge.SetDeferredUmaTexMaterializeCallback(nullptr, nullptr);
+            bridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
+            std::puts("FAIL: PHASE30 Part N1 StagePendingRawWrite failed");
+            return 1;
+        }
+        (void)bridge.SyncPlacedMirroredHeaps(nullptr, nullptr, kNumSlots, /*allowDeferredUmaTex=*/false);
+        uint32_t directBeforeUnmap = 0u, totalBeforeUnmap = 0u;
+        bridge.QueryLiveNativeViewCounts(slabBuf.Get(), directBeforeUnmap, totalBeforeUnmap);
+        if (totalBeforeUnmap != 2u || directBeforeUnmap != 2u) {
+            bridge.SetDeferredUmaTexMaterializeCallback(nullptr, nullptr);
+            bridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
+            std::printf("FAIL: PHASE30 Part N1 initial counts=(%u,%u) expected (2,2)\n",
+                totalBeforeUnmap, directBeforeUnmap);
+            return 1;
+        }
+        VirtualFree(pageDead, 4096u, MEM_DECOMMIT);
+        const std::pair<UINT64, UINT64> unmapDead{vaDead, vaDead + 4096ull};
+        const UINT purgedDead = bridge.PurgeUnmappedNativeViews(&unmapDead, 1u);
+        uint32_t directAfterDead = 0u, totalAfterDead = 0u;
+        bridge.QueryLiveNativeViewCounts(slabBuf.Get(), directAfterDead, totalAfterDead);
+        Bridge::DirectSlotInspection liveInfo{}, deadInfo{};
+        (void)bridge.InspectDirectVisibleSlot(visibleNative, kSlotLive, liveInfo);
+        (void)bridge.InspectDirectVisibleSlot(visibleNative, kSlotDead, deadInfo);
+        if (purgedDead == 0u || totalAfterDead != 1u || directAfterDead != 1u ||
+            liveInfo.slotState != Bridge::DirectSlotInspection::kSlotStateNative ||
+            deadInfo.slotState == Bridge::DirectSlotInspection::kSlotStateNative) {
+            bridge.SetDeferredUmaTexMaterializeCallback(nullptr, nullptr);
+            bridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
+            std::printf("FAIL: PHASE30 Part N1 unmap purge failed (purged=%u counts=(%u,%u) liveSt=%u deadSt=%u)\n",
+                purgedDead, totalAfterDead, directAfterDead,
+                static_cast<unsigned>(liveInfo.slotState), static_cast<unsigned>(deadInfo.slotState));
+            return 1;
+        }
+        VirtualFree(pageLive, 4096u, MEM_DECOMMIT);
+        const std::pair<UINT64, UINT64> unmapLive{vaLive, vaLive + 4096ull};
+        (void)bridge.PurgeUnmappedNativeViews(&unmapLive, 1u);
+        uint32_t directAfterAll = 0u, totalAfterAll = 0u;
+        bridge.QueryLiveNativeViewCounts(slabBuf.Get(), directAfterAll, totalAfterAll);
+        if (totalAfterAll != 0u || directAfterAll != 0u) {
+            bridge.SetDeferredUmaTexMaterializeCallback(nullptr, nullptr);
+            bridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
+            std::printf("FAIL: PHASE30 Part N1 full unmap counts=(%u,%u) expected (0,0)\n",
+                totalAfterAll, directAfterAll);
+            return 1;
+        }
+
+        // N2: Deferred UMA texture hitting ERROR_NOACCESS queues in deferredTexNoAccessBits_
+        //     and revives cleanly via FlushDeferredTexturesForBake once backing memory is readable.
+        const D3D12_RESOURCE_DESC texResDesc{
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0ull, 64u, 64u, 1u, 1u,
+            DXGI_FORMAT_R8G8B8A8_UNORM, {1u, 0u}, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_NONE};
+        D3D12_SHADER_RESOURCE_VIEW_DESC texSrv{};
+        texSrv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        texSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        texSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        texSrv.Texture2D.MipLevels = 1u;
+        if (FAILED(bridge.StagePendingRawWrite(visBase + SIZE_T{kSlotTex} * kMirrorStride, false,
+                &texResDesc, static_cast<uint8_t>(sizeof(texResDesc)),
+                &texSrv, static_cast<uint8_t>(sizeof(texSrv))))) {
+            bridge.SetDeferredUmaTexMaterializeCallback(nullptr, nullptr);
+            bridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
+            std::puts("FAIL: PHASE30 Part N2 StagePendingRawWrite failed");
+            return 1;
+        }
+        (void)bridge.SyncPlacedMirroredHeaps(nullptr, nullptr, kNumSlots, /*allowDeferredUmaTex=*/true);
+        Bridge::DirectSlotInspection texInfoBefore{};
+        (void)bridge.InspectDirectVisibleSlot(visibleNative, kSlotTex, texInfoBefore);
+        if (!bridge.HasAnyShaderVisibleDeferredTexNoAccess() ||
+            texInfoBefore.slotState != Bridge::DirectSlotInspection::kSlotStateDeferredPlaceholder) {
+            bridge.SetDeferredUmaTexMaterializeCallback(nullptr, nullptr);
+            bridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
+            std::printf("FAIL: PHASE30 Part N2 ERROR_NOACCESS not tracked (hasNoAcc=%u st=%u)\n",
+                bridge.HasAnyShaderVisibleDeferredTexNoAccess() ? 1u : 0u,
+                static_cast<unsigned>(texInfoBefore.slotState));
+            return 1;
+        }
+        DWORD oldProt = 0u;
+        VirtualProtect(pageTex, 4096u, PAGE_READWRITE, &oldProt);
+        decoderN.texReady = true;
+        const UINT bakeSynced = bridge.FlushDeferredTexturesForBake(visibleNative, 192u);
+        Bridge::DirectSlotInspection texInfoAfter{};
+        (void)bridge.InspectDirectVisibleSlot(visibleNative, kSlotTex, texInfoAfter);
+        if (bakeSynced == 0u || bridge.HasAnyShaderVisibleDeferredTexNoAccess() ||
+            texInfoAfter.slotState != Bridge::DirectSlotInspection::kSlotStateNative ||
+            texInfoAfter.resource.Get() != texRes.Get()) {
+            bridge.SetDeferredUmaTexMaterializeCallback(nullptr, nullptr);
+            bridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
+            std::printf("FAIL: PHASE30 Part N2 FlushDeferredTexturesForBake failed to revive ERROR_NOACCESS "
+                "(synced=%u hasNoAcc=%u st=%u resMatch=%u)\n",
+                bakeSynced, bridge.HasAnyShaderVisibleDeferredTexNoAccess() ? 1u : 0u,
+                static_cast<unsigned>(texInfoAfter.slotState),
+                (texInfoAfter.resource.Get() == texRes.Get()) ? 1u : 0u);
+            return 1;
+        }
+
+        // N3: MaterializeDirtyForVisibleHeap stays clean across unrelated vaTopologyEpoch_ bumps.
+        (void)bridge.MaterializeDirtyForVisibleHeap(visibleNative);
+        const auto epBefore = bridge.SnapshotMirrorEpochs();
+        bridge.NotifyRegistryVaMutated(0x9900000000ull, 4096ull, /*isClear=*/false);
+        const auto epAfter = bridge.SnapshotMirrorEpochs();
+        const UINT workAfterUnrelTopo = bridge.MaterializeDirtyForVisibleHeap(visibleNative);
+        if (epAfter.vaTopology == epBefore.vaTopology || workAfterUnrelTopo != 0u) {
+            bridge.SetDeferredUmaTexMaterializeCallback(nullptr, nullptr);
+            bridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
+            std::printf("FAIL: PHASE30 Part N3 unrelated topo bump check failed (top %llu->%llu work=%u)\n",
+                static_cast<unsigned long long>(epBefore.vaTopology),
+                static_cast<unsigned long long>(epAfter.vaTopology),
+                workAfterUnrelTopo);
+            return 1;
+        }
+
+        // N4: Exercise InPlaceSlotArray / PreRestagedCbvView across 0, 4, and 10 title-backed CBVs
+        //     (small dynamic leases + share-hit + wide direct inline/overflow pins + conflict lease).
+        if (kSlotSrvBase + 4u > visHeap->DirectVisibleCount() ||
+            kSlotCbvBase + 80u > visHeap->DirectVisibleCount()) {
+            bridge.SetDeferredUmaTexMaterializeCallback(nullptr, nullptr);
+            bridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
+            std::puts("FAIL: PHASE30 Part N4 unexpected DirectVisibleCount");
+            return 1;
+        }
+        for (UINT i = 0u; i < 4u; ++i) {
+            if (FAILED(bridge.CreateShaderResourceView(
+                    slabBuf.Get(), &srvLive,
+                    D3D12_CPU_DESCRIPTOR_HANDLE{visBase + SIZE_T{kSlotSrvBase + i} * kMirrorStride}))) {
+                bridge.SetDeferredUmaTexMaterializeCallback(nullptr, nullptr);
+                bridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
+                std::puts("FAIL: PHASE30 Part N4 CreateShaderResourceView failed");
+                return 1;
+            }
+        }
+        const UINT64 cbvBaseVa = reinterpret_cast<UINT64>(pageCbv);
+        for (UINT i = 0u; i < kCbvTestCount; ++i) {
+            D3D12_CONSTANT_BUFFER_VIEW_DESC cbvDesc{};
+            cbvDesc.BufferLocation = slabBuf->GetGPUVirtualAddress() + UINT64{i} * 256ull;
+            cbvDesc.SizeInBytes = 256u;
+            if (FAILED(bridge.CreateConstantBufferView(
+                    &cbvDesc,
+                    D3D12_CPU_DESCRIPTOR_HANDLE{visBase + SIZE_T{kSlotCbvBase + i} * kMirrorStride},
+                    cbvBaseVa + UINT64{i} * 256ull, 256u))) {
+                bridge.SetDeferredUmaTexMaterializeCallback(nullptr, nullptr);
+                bridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
+                std::printf("FAIL: PHASE30 Part N4 CreateConstantBufferView[%u] failed\n", i);
+                return 1;
+            }
+        }
+        auto checkResolveTable = [&](UINT baseSlot, UINT spanCount,
+                                     ComPtr<Bridge::DynamicTableLease>& outLease) -> bool {
+            D3D12_GPU_DESCRIPTOR_HANDLE outGpu{};
+            ID3D12DescriptorHeap* outHeap = nullptr;
+            UINT resolvedCount = 0u;
+            const HRESULT hr = bridge.ResolveGpuTableForTranslated(
+                visBase + SIZE_T{baseSlot} * kMirrorStride, spanCount, outGpu, &outHeap,
+                nullptr, nullptr, &outLease, /*requireFullSpan=*/true, /*requireCbvSnapshot=*/true,
+                {}, &resolvedCount);
+            return SUCCEEDED(hr) && outGpu.ptr != 0ull && outHeap == visibleNative &&
+                resolvedCount == spanCount && outLease != nullptr;
+        };
+        ComPtr<Bridge::DynamicTableLease> lease0, lease4, lease10a, lease10b, leaseWideDirect, leaseWideConflict;
+        bool n4Ok =
+            checkResolveTable(kSlotSrvBase, 4u, lease0) &&
+            checkResolveTable(kSlotCbvBase, 4u, lease4) &&
+            checkResolveTable(kSlotCbvBase, kCbvTestCount, lease10a) &&
+            checkResolveTable(kSlotCbvBase, kCbvTestCount, lease10b) &&
+            checkResolveTable(kSlotCbvBase, 80u, leaseWideDirect);
+        if (n4Ok) {
+            // Mutate CBV payload while leaseWideDirect pins slots 32..41 so the second wide
+            // resolve deterministically hits the widePreCbvs -> PreRestagedCbvView conflict lease.
+            std::memset(pageCbv, 0xA5, 4096u);
+            n4Ok = checkResolveTable(kSlotCbvBase, 80u, leaseWideConflict);
+        }
+        if (!n4Ok) {
+            bridge.SetDeferredUmaTexMaterializeCallback(nullptr, nullptr);
+            bridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
+            std::puts("FAIL: PHASE30 Part N4 InPlaceSlotArray/PreRestagedCbvView resolve failed");
+            return 1;
+        }
+        leaseWideConflict.Reset();
+        leaseWideDirect.Reset();
+        lease10b.Reset();
+        lease10a.Reset();
+        lease4.Reset();
+        lease0.Reset();
+
+        // N5: Direct descriptor overwrite clears stale deferredTexNoAccessBits_ even when
+        //     deferredTexPendingCount_ == 0.
+        VirtualProtect(pageTex, 4096u, PAGE_NOACCESS, &oldProt);
+        decoderN.texReady = false;
+        if (FAILED(bridge.StagePendingRawWrite(visBase + SIZE_T{kSlotTex2} * kMirrorStride, false,
+                &texResDesc, static_cast<uint8_t>(sizeof(texResDesc)),
+                &texSrv, static_cast<uint8_t>(sizeof(texSrv))))) {
+            bridge.SetDeferredUmaTexMaterializeCallback(nullptr, nullptr);
+            bridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
+            std::puts("FAIL: PHASE30 Part N5 StagePendingRawWrite failed");
+            return 1;
+        }
+        (void)bridge.SyncPlacedMirroredHeaps(nullptr, nullptr, kNumSlots, /*allowDeferredUmaTex=*/true);
+        const bool noAccSet = bridge.HasAnyShaderVisibleDeferredTexNoAccess();
+        const bool pendEmpty = !bridge.HasAnyShaderVisibleDeferredTexPending();
+        const HRESULT overwriteHr = bridge.CreateShaderResourceView(
+            slabBuf.Get(), &srvLive,
+            D3D12_CPU_DESCRIPTOR_HANDLE{visBase + SIZE_T{kSlotTex2} * kMirrorStride});
+        const bool noAccAfterOverwrite = bridge.HasAnyShaderVisibleDeferredTexNoAccess();
+        bridge.SetDeferredUmaTexMaterializeCallback(nullptr, nullptr);
+        bridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
+        if (!noAccSet || !pendEmpty || FAILED(overwriteHr) || noAccAfterOverwrite) {
+            std::printf("FAIL: PHASE30 Part N5 overwrite did not clear deferredTexNoAccessBits_ "
+                "(before=%u pendEmpty=%u hr=0x%08X after=%u)\n",
+                noAccSet ? 1u : 0u, pendEmpty ? 1u : 0u,
+                static_cast<unsigned>(overwriteHr), noAccAfterOverwrite ? 1u : 0u);
+            return 1;
+        }
+
+        // N6 (R24): FlushDeferredTexturesForBake(visHeap, 0u) drains >1,024 pending deferred
+        //     textures in one call (no premature 1,024 hard-cap cutoff on rare composite bakes).
+        {
+            constexpr UINT kBakeHeapSlots = 4096u;
+            constexpr UINT kBakeTexCount = 1100u;
+            void* rawBakeVis = VirtualAlloc(
+                nullptr, SIZE_T{kBakeHeapSlots} * kMirrorStride, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            struct BakeMemGuard { void* p; ~BakeMemGuard() { if (p) VirtualFree(p, 0, MEM_RELEASE); } } bmg{rawBakeVis};
+            if (!rawBakeVis) return 2;
+            const SIZE_T bakeVisBase = reinterpret_cast<SIZE_T>(rawBakeVis);
+            VirtualProtect(pageTex, 4096u, PAGE_READWRITE, &oldProt);
+            decoderN.texReady = true;
+            auto bakeBridgePtr = std::make_unique<Bridge>(device.Get());
+            Bridge& bakeBridge = *bakeBridgePtr;
+            bakeBridge.SetCpuCopyMirrorEnabled(true);
+            bakeBridge.SetPendingRawMaterializeCallback(
+                [](void* context, const Bridge::PendingRawWriteRequest& req, bool,
+                   Bridge::PendingRawMaterializeResult& out) noexcept {
+                    auto& d = *static_cast<DecoderN*>(context);
+                    D3D12_RESOURCE_DESC rdesc{};
+                    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+                    if (req.isUav || req.resLen < sizeof(rdesc) || req.viewLen < sizeof(srv)) return false;
+                    std::memcpy(&rdesc, req.resBytes, sizeof(rdesc));
+                    std::memcpy(&srv, req.viewBytes, sizeof(srv));
+                    if (srv.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D) return false;
+                    out.ok = true;
+                    out.isDeferredUmaTex = true;
+                    auto& t = out.deferredUmaTex;
+                    t.titleAddr = d.vaTex;
+                    t.backingBytes = 4096ull;
+                    t.scarlettDesc = rdesc;
+                    t.createFmt = t.viewFmt = srv.Format;
+                    t.expectedDim = rdesc.Dimension;
+                    t.viewDim = srv.ViewDimension;
+                    t.width = static_cast<UINT>(rdesc.Width);
+                    t.height = rdesc.Height;
+                    return true;
+                }, &decoderN);
+            bakeBridge.SetDeferredUmaTexMaterializeCallback(
+                [](void* context, const Bridge::DeferredUmaTexMirrorDesc& desc, bool allowCreate,
+                   ComPtr<ID3D12Resource>& outRes, D3D12_SHADER_RESOURCE_VIEW_DESC& outSrv) noexcept -> HRESULT {
+                    auto& d = *static_cast<DecoderN*>(context);
+                    if (!allowCreate) return S_FALSE;
+                    outRes = d.tex;
+                    outSrv = {};
+                    outSrv.Format = desc.viewFmt;
+                    outSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                    outSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                    outSrv.Texture2D.MipLevels = 1u;
+                    return S_OK;
+                }, &decoderN);
+            Bridge::HeapOptions bakeOpts{};
+            bakeOpts.xboxCpu = {bakeVisBase, kMirrorStride};
+            bakeOpts.xboxGpu = {bakeVisBase, kMirrorStride};
+            bakeOpts.mirrorXboxCpu = true;
+            D3D12_DESCRIPTOR_HEAP_DESC bakeHd{
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kBakeHeapSlots,
+                D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+            std::unique_ptr<Bridge::Heap> bakeHeap;
+            const HRESULT bakeHeapHr = bakeBridge.CreateHeap(bakeHd, bakeOpts, bakeHeap);
+            if (FAILED(bakeHeapHr) || !bakeHeap ||
+                kBakeTexCount > bakeHeap->DirectVisibleCount()) {
+                bakeBridge.SetDeferredUmaTexMaterializeCallback(nullptr, nullptr);
+                bakeBridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
+                std::printf("FAIL: PHASE30 Part N6 CreateHeap failed (hr=0x%08lX dir=%u need=%u)\n",
+                    static_cast<unsigned long>(bakeHeapHr),
+                    bakeHeap ? bakeHeap->DirectVisibleCount() : 0u, kBakeTexCount);
+                return 1;
+            }
+            for (UINT si = 0u; si < kBakeTexCount; ++si) {
+                if (FAILED(bakeBridge.StagePendingRawWrite(
+                        bakeVisBase + SIZE_T{si} * kMirrorStride, false,
+                        &texResDesc, static_cast<uint8_t>(sizeof(texResDesc)),
+                        &texSrv, static_cast<uint8_t>(sizeof(texSrv))))) {
+                    bakeBridge.SetDeferredUmaTexMaterializeCallback(nullptr, nullptr);
+                    bakeBridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
+                    std::printf("FAIL: PHASE30 Part N6 StagePendingRawWrite[%u] failed\n", si);
+                    return 1;
+                }
+            }
+            // Materialize pending-raw slots WITHOUT creating textures so all 1,100 enter deferredTexPendingBits_.
+            (void)bakeBridge.SyncPlacedMirroredHeaps(nullptr, nullptr, kBakeHeapSlots, /*allowDeferredUmaTex=*/false);
+            const bool pendBeforeBake = bakeBridge.HasAnyShaderVisibleDeferredTexPending();
+            const UINT drainedBake = bakeBridge.FlushDeferredTexturesForBake(bakeHeap->NativeVisibleHeap(), 0u);
+            const bool pendAfterBake = bakeBridge.HasAnyShaderVisibleDeferredTexPending();
+            Bridge::DirectSlotInspection lastBakeSlot{};
+            (void)bakeBridge.InspectDirectVisibleSlot(bakeHeap->NativeVisibleHeap(), kBakeTexCount - 1u, lastBakeSlot);
+            bakeBridge.SetDeferredUmaTexMaterializeCallback(nullptr, nullptr);
+            bakeBridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
+            if (!pendBeforeBake || drainedBake < kBakeTexCount || pendAfterBake ||
+                lastBakeSlot.slotState != Bridge::DirectSlotInspection::kSlotStateNative ||
+                lastBakeSlot.resource.Get() != texRes.Get()) {
+                std::printf("FAIL: PHASE30 Part N6 unlimited bake drain failed "
+                    "(pendBefore=%u drained=%u/%u pendAfter=%u lastSt=%u resMatch=%u)\n",
+                    pendBeforeBake ? 1u : 0u, drainedBake, kBakeTexCount,
+                    pendAfterBake ? 1u : 0u, static_cast<unsigned>(lastBakeSlot.slotState),
+                    (lastBakeSlot.resource.Get() == texRes.Get()) ? 1u : 0u);
+                return 1;
+            }
+        }
+
+        // N7 (R25): (a) FlushDeferredTexturesForBake scopes to ped-sized TEXTURE2D (<= 2 MiB Tier-1
+        //     and <= 6 MiB Tier-2) while leaving > 6 MiB world TEXTURE2D and TEXTURE3D volumes
+        //     cleanly pending; (b) UmaRootBufferPool evicts unmapped dead gpuWritten entries under
+        //     capacity pressure while preserving live mapped gpuWritten entries.
+        {
+            constexpr UINT kFilterHeapSlots = 1024u;
+            void* rawFiltVis = VirtualAlloc(
+                nullptr, SIZE_T{kFilterHeapSlots} * kMirrorStride, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            struct FiltMemGuard { void* p; ~FiltMemGuard() { if (p) VirtualFree(p, 0, MEM_RELEASE); } } fmg{rawFiltVis};
+            if (!rawFiltVis) return 2;
+            const SIZE_T filtVisBase = reinterpret_cast<SIZE_T>(rawFiltVis);
+            auto filtBridgePtr = std::make_unique<Bridge>(device.Get());
+            Bridge& filtBridge = *filtBridgePtr;
+            filtBridge.SetCpuCopyMirrorEnabled(true);
+            filtBridge.SetPendingRawMaterializeCallback(
+                [](void* context, const Bridge::PendingRawWriteRequest& req, bool,
+                   Bridge::PendingRawMaterializeResult& out) noexcept {
+                    auto& d = *static_cast<DecoderN*>(context);
+                    D3D12_RESOURCE_DESC rdesc{};
+                    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+                    if (req.isUav || req.resLen < sizeof(rdesc) || req.viewLen < sizeof(srv)) return false;
+                    std::memcpy(&rdesc, req.resBytes, sizeof(rdesc));
+                    std::memcpy(&srv, req.viewBytes, sizeof(srv));
+                    out.ok = true;
+                    out.isDeferredUmaTex = true;
+                    auto& t = out.deferredUmaTex;
+                    t.titleAddr = d.vaTex;
+                    t.backingBytes = rdesc.Width * UINT64{rdesc.Height} * 4ull;
+                    t.scarlettDesc = rdesc;
+                    t.createFmt = t.viewFmt = srv.Format;
+                    t.expectedDim = rdesc.Dimension;
+                    t.viewDim = srv.ViewDimension;
+                    t.width = static_cast<UINT>(rdesc.Width);
+                    t.height = rdesc.Height;
+                    return true;
+                }, &decoderN);
+            struct FilterCtx {
+                DecoderN* dec = nullptr;
+                UINT allowCreateCalls = 0u;
+            } filterCtx{&decoderN, 0u};
+            filtBridge.SetDeferredUmaTexMaterializeCallback(
+                [](void* context, const Bridge::DeferredUmaTexMirrorDesc& desc, bool allowCreate,
+                   ComPtr<ID3D12Resource>& outRes, D3D12_SHADER_RESOURCE_VIEW_DESC& outSrv) noexcept -> HRESULT {
+                    auto& fc = *static_cast<FilterCtx*>(context);
+                    if (!allowCreate) return S_FALSE;
+                    ++fc.allowCreateCalls;
+                    outRes = fc.dec->tex;
+                    outSrv = {};
+                    outSrv.Format = desc.viewFmt;
+                    outSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                    outSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                    outSrv.Texture2D.MipLevels = 1u;
+                    return S_OK;
+                }, &filterCtx);
+            Bridge::HeapOptions filtOpts{};
+            filtOpts.xboxCpu = {filtVisBase, kMirrorStride};
+            filtOpts.xboxGpu = {filtVisBase, kMirrorStride};
+            filtOpts.mirrorXboxCpu = true;
+            D3D12_DESCRIPTOR_HEAP_DESC filtHd{
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kFilterHeapSlots,
+                D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+            std::unique_ptr<Bridge::Heap> filtHeap;
+            if (FAILED(filtBridge.CreateHeap(filtHd, filtOpts, filtHeap)) || !filtHeap ||
+                filtHeap->DirectVisibleCount() < 8u) {
+                filtBridge.SetDeferredUmaTexMaterializeCallback(nullptr, nullptr);
+                filtBridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
+                std::puts("FAIL: PHASE30 Part N7 CreateHeap failed");
+                return 1;
+            }
+            D3D12_RESOURCE_DESC dSmall2d = texResDesc; // 64x64 -> 16 KiB (Tier 1 <= 2 MiB)
+            dSmall2d.Width = 64u;
+            dSmall2d.Height = 64u;
+            D3D12_RESOURCE_DESC dPed2k = texResDesc; // 1024x1024 -> 4 MiB (Tier 2 <= 6 MiB)
+            dPed2k.Width = 1024u;
+            dPed2k.Height = 1024u;
+            D3D12_RESOURCE_DESC dGiantWorld = texResDesc; // 2048x2048 -> 16 MiB (> 6 MiB, skipped!)
+            dGiantWorld.Width = 2048u;
+            dGiantWorld.Height = 2048u;
+            D3D12_RESOURCE_DESC dVol3d = texResDesc; // TEXTURE3D -> skipped!
+            dVol3d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+            dVol3d.Width = 64u;
+            dVol3d.Height = 64u;
+            dVol3d.DepthOrArraySize = 16u;
+            D3D12_SHADER_RESOURCE_VIEW_DESC srv3d = texSrv;
+            srv3d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+            srv3d.Texture3D = {0u, 1u, 0.0f};
+            const bool stagedN7 =
+                SUCCEEDED(filtBridge.StagePendingRawWrite(filtVisBase + 0u * kMirrorStride, false,
+                    &dSmall2d, static_cast<uint8_t>(sizeof(dSmall2d)), &texSrv, static_cast<uint8_t>(sizeof(texSrv)))) &&
+                SUCCEEDED(filtBridge.StagePendingRawWrite(filtVisBase + 1u * kMirrorStride, false,
+                    &dPed2k, static_cast<uint8_t>(sizeof(dPed2k)), &texSrv, static_cast<uint8_t>(sizeof(texSrv)))) &&
+                SUCCEEDED(filtBridge.StagePendingRawWrite(filtVisBase + 2u * kMirrorStride, false,
+                    &dGiantWorld, static_cast<uint8_t>(sizeof(dGiantWorld)), &texSrv, static_cast<uint8_t>(sizeof(texSrv)))) &&
+                SUCCEEDED(filtBridge.StagePendingRawWrite(filtVisBase + 3u * kMirrorStride, false,
+                    &dVol3d, static_cast<uint8_t>(sizeof(dVol3d)), &srv3d, static_cast<uint8_t>(sizeof(srv3d))));
+            // Do NOT pre-sync; FlushDeferredTexturesForBake itself must decode pending-raw
+            // with allowDeferredTexCreate=false so giant/3D textures cannot bypass the bake filter.
+            const UINT filtDrained = stagedN7
+                ? filtBridge.FlushDeferredTexturesForBake(filtHeap->NativeVisibleHeap(), 0u)
+                : 0u;
+            const bool filtStillPending = filtBridge.HasAnyShaderVisibleDeferredTexPending();
+            Bridge::DirectSlotInspection s0{}, s1{}, s2{}, s3{};
+            (void)filtBridge.InspectDirectVisibleSlot(filtHeap->NativeVisibleHeap(), 0u, s0);
+            (void)filtBridge.InspectDirectVisibleSlot(filtHeap->NativeVisibleHeap(), 1u, s1);
+            (void)filtBridge.InspectDirectVisibleSlot(filtHeap->NativeVisibleHeap(), 2u, s2);
+            (void)filtBridge.InspectDirectVisibleSlot(filtHeap->NativeVisibleHeap(), 3u, s3);
+            filtBridge.SetDeferredUmaTexMaterializeCallback(nullptr, nullptr);
+            filtBridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
+            if (!stagedN7 || filtDrained < 2u || filterCtx.allowCreateCalls != 2u || !filtStillPending ||
+                s0.slotState != Bridge::DirectSlotInspection::kSlotStateNative ||
+                s1.slotState != Bridge::DirectSlotInspection::kSlotStateNative ||
+                s2.slotState == Bridge::DirectSlotInspection::kSlotStateNative ||
+                s3.slotState == Bridge::DirectSlotInspection::kSlotStateNative) {
+                std::printf("FAIL: PHASE30 Part N7a scoped bake filter mismatch "
+                    "(staged=%u drained=%u creates=%u stillPend=%u states=%u,%u,%u,%u)\n",
+                    stagedN7 ? 1u : 0u, filtDrained, filterCtx.allowCreateCalls,
+                    filtStillPending ? 1u : 0u,
+                    static_cast<unsigned>(s0.slotState), static_cast<unsigned>(s1.slotState),
+                    static_cast<unsigned>(s2.slotState), static_cast<unsigned>(s3.slotState));
+                return 1;
+            }
+        }
+        {
+            using pc_compat::scarlett_compute::ResolvedRootGpuVa;
+            using pc_compat::scarlett_compute::UmaRootBufferPool;
+            constexpr UINT64 kTile = UmaRootBufferPool::kMinTileBytes;
+            void* blkDead = VirtualAlloc(nullptr, static_cast<SIZE_T>(kTile), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            void* blkLive = VirtualAlloc(nullptr, static_cast<SIZE_T>(kTile), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            void* blkNew = VirtualAlloc(nullptr, static_cast<SIZE_T>(kTile), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            struct DeadUavGuard {
+                void* a; void* b; void* c;
+                ~DeadUavGuard() {
+                    if (a) VirtualFree(a, 0, MEM_RELEASE);
+                    if (b) VirtualFree(b, 0, MEM_RELEASE);
+                    if (c) VirtualFree(c, 0, MEM_RELEASE);
+                }
+            } deadGuard{blkDead, blkLive, blkNew};
+            if (!blkDead || !blkLive || !blkNew) return 2;
+
+            // Each 64 KiB tile allocates 64 KiB + 64 KiB guard tail = 128 KiB (2 * kTile),
+            // so 4 * kTile holds exactly 2 entries before evicting on the 3rd resolve.
+            constexpr UINT64 kPoolCap = 4ull * kTile;
+            UmaRootBufferPool pool(kTile, kPoolCap);
+            ID3D12Resource* livePtr = nullptr;
+            {
+                ResolvedRootGpuVa outDead{};
+                ResolvedRootGpuVa outLive{};
+                if (!pool.Resolve(device.Get(), reinterpret_cast<UINT64>(blkDead),
+                        D3D12_ROOT_PARAMETER_TYPE_UAV, outDead) || !outDead.resource ||
+                    !pool.Resolve(device.Get(), reinterpret_cast<UINT64>(blkLive),
+                        D3D12_ROOT_PARAMETER_TYPE_UAV, outLive) || !outLive.resource) {
+                    std::puts("FAIL: PHASE30 Part N7b initial UAV resolves failed");
+                    return 1;
+                }
+                livePtr = outLive.resource.Get();
+            }
+            // Unmap blkDead so it is a dead unmapped gpuWritten entry, then force capacity pressure.
+            VirtualFree(blkDead, 0, MEM_RELEASE);
+            deadGuard.a = nullptr;
+            {
+                ResolvedRootGpuVa outNew{};
+                if (!pool.Resolve(device.Get(), reinterpret_cast<UINT64>(blkNew),
+                        D3D12_ROOT_PARAMETER_TYPE_UAV, outNew) || !outNew.resource) {
+                    std::puts("FAIL: PHASE30 Part N7b third UAV resolve failed");
+                    return 1;
+                }
+            }
+            const auto st = pool.GetStats();
+            ResolvedRootGpuVa checkLive{};
+            const bool liveOk = pool.Resolve(device.Get(), reinterpret_cast<UINT64>(blkLive),
+                D3D12_ROOT_PARAMETER_TYPE_SRV, checkLive) && checkLive.resource.Get() == livePtr;
+            if (!liveOk || st.activeBuffers != 2ull || st.activeBytes > kPoolCap || st.evictions < 1ull) {
+                std::printf("FAIL: PHASE30 Part N7b dead unmapped gpuWritten eviction failed "
+                    "(liveOk=%u active=%llu bytes=%llu cap=%llu evict=%llu)\n",
+                    liveOk ? 1u : 0u,
+                    static_cast<unsigned long long>(st.activeBuffers),
+                    static_cast<unsigned long long>(st.activeBytes),
+                    static_cast<unsigned long long>(kPoolCap),
+                    static_cast<unsigned long long>(st.evictions));
+                return 1;
+            }
+        }
+        {
+            // Part N7c (R25c UmaRootBufferPool 1 MiB runtime SRV initial tile cap + centered
+            // >= 768 KiB forward lookahead + >= 192 KiB backward walk).
+            using pc_compat::scarlett_compute::ResolvedRootGpuVa;
+            using pc_compat::scarlett_compute::UmaRootBufferPool;
+            constexpr SIZE_T kAllocBytes = 3u * 1024u * 1024u;
+            void* blk3m = VirtualAlloc(nullptr, kAllocBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            struct Blk3mGuard {
+                void* p;
+                ~Blk3mGuard() { if (p) VirtualFree(p, 0, MEM_RELEASE); }
+            } blk3mGuard{blk3m};
+            if (!blk3m) return 2;
+            std::memset(blk3m, 0x3C, kAllocBytes);
+
+            const UINT64 baseVa = reinterpret_cast<UINT64>(blk3m);
+            const UINT64 first1m = (baseVa + (1ull << 20) - 1ull) & ~((1ull << 20) - 1ull);
+            const UINT64 probeVa = first1m + 0x90000ull; // 576 KiB into a 1 MiB tile -> forces centered window
+            UmaRootBufferPool pool(1ull * 1024ull * 1024ull, 64ull * 1024ull * 1024ull);
+            ResolvedRootGpuVa r1{}, r2{};
+            const bool ok1 = pool.Resolve(device.Get(), probeVa, D3D12_ROOT_PARAMETER_TYPE_SRV, r1);
+            const bool ok2 = pool.Resolve(device.Get(), probeVa - 0x2E000ull, D3D12_ROOT_PARAMETER_TYPE_SRV, r2);
+            const auto st = pool.GetStats();
+            const bool widthOk = ok1 && r1.desc.Width <= (1ull * 1024ull * 1024ull + 65536ull);
+            const bool aheadOk = ok1 && r1.remainingBytes >= (768ull * 1024ull);
+            const bool backOk = ok2 && r2.resource && r1.resource && r2.resource.Get() == r1.resource.Get();
+            if (!widthOk || !aheadOk || !backOk || st.misses != 1ull) {
+                std::printf("FAIL: PHASE30 Part N7c 1MiB runtime SRV centered window failed "
+                    "(ok1=%u ok2=%u width=0x%llX rem=0x%llX same=%u misses=%llu)\n",
+                    ok1 ? 1u : 0u, ok2 ? 1u : 0u,
+                    static_cast<unsigned long long>(r1.desc.Width),
+                    static_cast<unsigned long long>(r1.remainingBytes),
+                    backOk ? 1u : 0u,
+                    static_cast<unsigned long long>(st.misses));
+                return 1;
+            }
+        }
+        {
+            // Part N7d (R25c FastQueryWritableCompletionQword RO-guard hardening +
+            // unconditional work heartbeat monotonicity).
+            const UINT64 hbBefore =
+                pc_compat::d3d12_internal::GetPhaseProfileCounters().unconditionalWorkHeartbeat.load();
+            pc_compat::d3d12_internal::NoteUnconditionalWorkHeartbeat(3ull);
+            const UINT64 hbAfter =
+                pc_compat::d3d12_internal::GetPhaseProfileCounters().unconditionalWorkHeartbeat.load();
+            if (hbAfter < hbBefore + 3ull) {
+                std::printf("FAIL: PHASE30 Part N7d unconditionalWorkHeartbeat did not advance (%llu -> %llu)\n",
+                    static_cast<unsigned long long>(hbBefore),
+                    static_cast<unsigned long long>(hbAfter));
+                return 1;
+            }
+
+            void* pagePtr = VirtualAlloc(nullptr, 65536u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            struct PageGuard {
+                void* p;
+                ~PageGuard() {
+                    if (p) {
+                        DWORD oldP = 0u;
+                        VirtualProtect(p, 65536u, PAGE_READWRITE, &oldP);
+                        pc_compat::ScarlettReadOnlyPageGuard::SharedInstance().DisarmRange(
+                            reinterpret_cast<UINT64>(p), 65536u);
+                        VirtualFree(p, 0, MEM_RELEASE);
+                    }
+                }
+            } pageGuard{pagePtr};
+            if (!pagePtr) return 2;
+            const UINT64 pageVa = reinterpret_cast<UINT64>(pagePtr);
+            pc_compat::d3d12_internal::InvalidateWritableCompletionCache(pageVa);
+            const bool rwOk = pc_compat::d3d12_internal::FastQueryWritableCompletionQword(pageVa);
+            bool roGuardOk = true;
+            if (pc_compat::ScarlettReadOnlyPageGuard::IsEnabled()) {
+                uint64_t armedEpoch = 0ull;
+                if (pc_compat::ScarlettReadOnlyPageGuard::SharedInstance().TryArmPage(
+                        pageVa, 0ull, pc_compat::ScarlettReadOnlyPageGuard::kUnknownPfnSlot, armedEpoch)) {
+                    pc_compat::d3d12_internal::InvalidateWritableCompletionCache(pageVa);
+                    roGuardOk = pc_compat::d3d12_internal::FastQueryWritableCompletionQword(pageVa);
+                    pc_compat::ScarlettReadOnlyPageGuard::SharedInstance().DisarmRange(pageVa, 65536u);
+                }
+            }
+            DWORD n7dOldProt = 0u;
+            const bool protRo = VirtualProtect(pagePtr, 65536u, PAGE_READONLY, &n7dOldProt) != 0;
+            pc_compat::d3d12_internal::InvalidateWritableCompletionCache(pageVa);
+            const bool plainRoRejected = protRo &&
+                !pc_compat::d3d12_internal::FastQueryWritableCompletionQword(pageVa);
+            if (!rwOk || !roGuardOk || !plainRoRejected) {
+                std::printf("FAIL: PHASE30 Part N7d FastQueryWritableCompletionQword RO-guard check failed "
+                    "(rwOk=%u roGuardOk=%u plainRoRejected=%u)\n",
+                    rwOk ? 1u : 0u, roGuardOk ? 1u : 0u, plainRoRejected ? 1u : 0u);
+                return 1;
+            }
+        }
+        {
+            // Part N7e (R25d):
+            // 1) PurgeNativeViewResource MUST atomically compact small (<= 64 KiB, e.g. 16 B
+            //    Hi-Z metadata %51) live mapped direct-bindless raw buffer SRVs in-place even on
+            //    dense/dynamic slabs where allowSlabCompaction is false, retry cleanly via
+            //    vaRebindDirty on transient epoch races instead of stamping ComputeEvictedTokenSig,
+            //    and still evict large (>64 KiB) or unmapped views cleanly.
+            // 2) UmaRootBufferPool MUST NEVER evict live mapped or MEM_RESERVE/isDemandReserve
+            //    gpuWritten entries (even after >10k useSeq advances and tight runtime budget
+            //    sweeps) while still reclaiming genuinely MEM_FREE dead gpuWritten scratch.
+            using Bridge = pc_compat::ScarlettDescriptorBridge;
+            constexpr UINT kN7eSlots = 512u;
+            constexpr UINT kN7eSlotSmall = 210u;
+            constexpr UINT kN7eSlotLarge = 212u;
+            constexpr UINT64 kN7eLargeBytes = 3ull * 1024ull * 1024ull;
+            constexpr UINT64 kN7eSmallBytes = 16ull;
+            constexpr UINT kN7eStride = static_cast<UINT>(sizeof(Bridge::CpuMirrorToken));
+            void* n7eMirror = VirtualAlloc(nullptr, SIZE_T{kN7eSlots} * kN7eStride,
+                MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            void* n7eMetaTitle = VirtualAlloc(nullptr, 4096u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            struct N7eMemGuard {
+                void* m; void* t;
+                ~N7eMemGuard() {
+                    if (m) VirtualFree(m, 0, MEM_RELEASE);
+                    if (t) VirtualFree(t, 0, MEM_RELEASE);
+                }
+            } n7eGuard{n7eMirror, n7eMetaTitle};
+            if (!n7eMirror || !n7eMetaTitle) return 2;
+            const uint32_t initMeta[4] = {1280u, 720u, 512u, 256u};
+            std::memcpy(n7eMetaTitle, initMeta, sizeof(initMeta));
+
+            ComPtr<ID3D12Resource> n7eSlab1, n7eSlab2, n7eSlab3;
+            if (!makeBuf(kN7eLargeBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, n7eSlab1) ||
+                !makeBuf(kN7eLargeBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, n7eSlab2) ||
+                !makeBuf(kN7eLargeBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, n7eSlab3)) {
+                return 2;
+            }
+            auto n7eBridgePtr = std::make_unique<Bridge>(device.Get());
+            Bridge& n7eBridge = *n7eBridgePtr;
+            struct N7eDecoder {
+                Bridge* bridge = nullptr;
+                ID3D12Resource* activeBuf = nullptr;
+                UINT64 titleVa = 0ull;
+                bool simulateEpochRaceOnce = false;
+            } n7eDec{&n7eBridge, n7eSlab1.Get(), reinterpret_cast<UINT64>(n7eMetaTitle), false};
+            n7eBridge.SetCpuCopyMirrorEnabled(true);
+            n7eBridge.SetPendingRawMaterializeCallback(
+                [](void* context, const Bridge::PendingRawWriteRequest& req, bool,
+                   Bridge::PendingRawMaterializeResult& out) noexcept {
+                    auto& d = *static_cast<N7eDecoder*>(context);
+                    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+                    if (req.isUav || !d.activeBuf || req.viewLen < sizeof(srv)) return false;
+                    std::memcpy(&srv, req.viewBytes, sizeof(srv));
+                    if (srv.ViewDimension != D3D12_SRV_DIMENSION_BUFFER) return false;
+                    if (d.simulateEpochRaceOnce && d.bridge) {
+                        d.simulateEpochRaceOnce = false;
+                        d.bridge->NotifyRegistryVaMutated(0ull, 0ull, true);
+                    }
+                    out.ok = true;
+                    out.isUav = false;
+                    out.resource = d.activeBuf;
+                    out.resourceIsNativeUnwrapped = true;
+                    out.srvDesc = srv;
+                    out.umaFallbackBufTitleVa = d.titleVa;
+                    return true;
+                }, &n7eDec);
+
+            auto* const n7eTokens = static_cast<Bridge::CpuMirrorToken*>(n7eMirror);
+            const SIZE_T n7eVisBase = reinterpret_cast<SIZE_T>(n7eTokens);
+            Bridge::HeapOptions n7eOpts{};
+            n7eOpts.xboxCpu = {n7eVisBase, kN7eStride};
+            n7eOpts.xboxGpu = {n7eVisBase, kN7eStride};
+            n7eOpts.mirrorXboxCpu = true;
+            D3D12_DESCRIPTOR_HEAP_DESC n7eHd{
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kN7eSlots,
+                D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+            std::unique_ptr<Bridge::Heap> n7eHeap;
+            if (FAILED(n7eBridge.CreateHeap(n7eHd, n7eOpts, n7eHeap)) || !n7eHeap ||
+                kN7eSlotLarge >= n7eHeap->DirectVisibleCount()) {
+                n7eBridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
+                std::puts("FAIL: PHASE30 Part N7e CreateHeap failed");
+                return 1;
+            }
+            ID3D12DescriptorHeap* const n7eVisNative = n7eHeap->NativeVisibleHeap();
+
+            D3D12_RESOURCE_DESC n7eSmallRes{
+                D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, kN7eSmallBytes, 1u, 1u, 1u,
+                DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+            D3D12_SHADER_RESOURCE_VIEW_DESC n7eSmallSrv{};
+            n7eSmallSrv.Format = DXGI_FORMAT_R32_TYPELESS;
+            n7eSmallSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+            n7eSmallSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            n7eSmallSrv.Buffer.FirstElement = 0ull;
+            n7eSmallSrv.Buffer.NumElements = 4u; // 16 B raw metadata buffer (%51)
+            n7eSmallSrv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+
+            D3D12_RESOURCE_DESC n7eLargeRes = n7eSmallRes;
+            n7eLargeRes.Width = kN7eLargeBytes;
+            D3D12_SHADER_RESOURCE_VIEW_DESC n7eLargeSrv = n7eSmallSrv;
+            n7eLargeSrv.Buffer.NumElements = static_cast<UINT>(kN7eLargeBytes / 4ull);
+
+            Bridge::CpuMirrorToken tokSmall{}, tokLarge{};
+            if (FAILED(n7eBridge.StagePendingRawWrite(
+                    reinterpret_cast<SIZE_T>(&tokSmall), false,
+                    &n7eSmallRes, static_cast<uint8_t>(sizeof(n7eSmallRes)),
+                    &n7eSmallSrv, static_cast<uint8_t>(sizeof(n7eSmallSrv)))) ||
+                FAILED(n7eBridge.StagePendingRawWrite(
+                    reinterpret_cast<SIZE_T>(&tokLarge), false,
+                    &n7eLargeRes, static_cast<uint8_t>(sizeof(n7eLargeRes)),
+                    &n7eLargeSrv, static_cast<uint8_t>(sizeof(n7eLargeSrv))))) {
+                n7eBridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
+                std::puts("FAIL: PHASE30 Part N7e StagePendingRawWrite failed");
+                return 1;
+            }
+            std::memcpy(&n7eTokens[kN7eSlotSmall], &tokSmall, sizeof(tokSmall));
+            std::memcpy(&n7eTokens[kN7eSlotLarge], &tokLarge, sizeof(tokLarge));
+            (void)n7eBridge.SyncPlacedMirroredHeaps(nullptr, nullptr, kN7eSlots, false);
+
+            // Evict dense/dynamic slab1: 16 B live mapped view MUST compact atomically to slab2
+            // BEFORE any SyncPlacedMirroredHeaps, while >64 KiB view is evicted cleanly.
+            n7eDec.activeBuf = n7eSlab2.Get();
+            n7eBridge.ForgetMirroredResource(n7eSlab1.Get(), true, false);
+            Bridge::DirectSlotInspection insSmall{}, insLarge{};
+            const bool atomicSmallOk =
+                n7eBridge.InspectDirectVisibleSlot(n7eVisNative, kN7eSlotSmall, insSmall) &&
+                insSmall.slotState == Bridge::DirectSlotInspection::kSlotStateNative &&
+                insSmall.resource.Get() == n7eSlab2.Get();
+            const bool largeEvictedOk =
+                n7eBridge.InspectDirectVisibleSlot(n7eVisNative, kN7eSlotLarge, insLarge) &&
+                insLarge.slotState == Bridge::DirectSlotInspection::kSlotStateUninitialized &&
+                insLarge.resource == nullptr;
+
+            // Transient epoch race during atomic compaction of live mapped 16 B view MUST
+            // enqueue vaRebindDirty instead of permanently stamping ComputeEvictedTokenSig.
+            n7eDec.activeBuf = n7eSlab3.Get();
+            n7eDec.simulateEpochRaceOnce = true;
+            n7eBridge.ForgetMirroredResource(n7eSlab2.Get(), true, false);
+            Bridge::DirectSlotInspection insRetryPre{}, insRetryPost{};
+            const bool retryPreCleared =
+                n7eBridge.InspectDirectVisibleSlot(n7eVisNative, kN7eSlotSmall, insRetryPre) &&
+                insRetryPre.slotState == Bridge::DirectSlotInspection::kSlotStateUninitialized &&
+                insRetryPre.resource == nullptr;
+            (void)n7eBridge.SyncPlacedMirroredHeaps(nullptr, nullptr, kN7eSlots, false);
+            const bool retryPostOk =
+                n7eBridge.InspectDirectVisibleSlot(n7eVisNative, kN7eSlotSmall, insRetryPost) &&
+                insRetryPost.slotState == Bridge::DirectSlotInspection::kSlotStateNative &&
+                insRetryPost.resource.Get() == n7eSlab3.Get();
+
+            // Once the title VA is genuinely unmapped, eviction MUST clear the slot cleanly.
+            VirtualFree(n7eMetaTitle, 0, MEM_RELEASE);
+            n7eGuard.t = nullptr;
+            n7eBridge.ForgetMirroredResource(n7eSlab3.Get(), true, false);
+            Bridge::DirectSlotInspection insUnmapped{};
+            const bool unmappedCleared =
+                n7eBridge.InspectDirectVisibleSlot(n7eVisNative, kN7eSlotSmall, insUnmapped) &&
+                insUnmapped.slotState == Bridge::DirectSlotInspection::kSlotStateUninitialized &&
+                insUnmapped.resource == nullptr;
+            n7eBridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
+            if (!atomicSmallOk || !largeEvictedOk || !retryPreCleared || !retryPostOk || !unmappedCleared) {
+                std::printf("FAIL: PHASE30 Part N7e small direct-bindless compaction failed "
+                    "(atomic=%u largeEv=%u retryPre=%u retryPost=%u unmapClr=%u)\n",
+                    atomicSmallOk ? 1u : 0u, largeEvictedOk ? 1u : 0u,
+                    retryPreCleared ? 1u : 0u, retryPostOk ? 1u : 0u, unmappedCleared ? 1u : 0u);
+                return 1;
+            }
+        }
+        {
+            using pc_compat::scarlett_compute::ResolvedRootGpuVa;
+            using pc_compat::scarlett_compute::UmaRootBufferPool;
+            constexpr SIZE_T kN7eAlloc2m = 2u * 1024u * 1024u;
+            constexpr UINT64 kN7eTile1m = 1ull * 1024ull * 1024ull;
+            const auto alignUp1m = [](void* p) noexcept -> UINT64 {
+                const UINT64 v = reinterpret_cast<UINT64>(p);
+                return (v + (kN7eTile1m - 1ull)) & ~(kN7eTile1m - 1ull);
+            };
+            void* n7eLive = VirtualAlloc(nullptr, kN7eAlloc2m, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            void* n7eDemand = VirtualAlloc(nullptr, kN7eAlloc2m, MEM_RESERVE, PAGE_READWRITE);
+            void* n7eDecommit = VirtualAlloc(nullptr, kN7eAlloc2m, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            void* n7eFreed = VirtualAlloc(nullptr, kN7eAlloc2m, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            void* n7eSrv = VirtualAlloc(nullptr, kN7eAlloc2m, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            struct N7ePoolGuard {
+                void* a; void* b; void* c; void* d; void* e;
+                ~N7ePoolGuard() {
+                    if (a) VirtualFree(a, 0, MEM_RELEASE);
+                    if (b) VirtualFree(b, 0, MEM_RELEASE);
+                    if (c) VirtualFree(c, 0, MEM_RELEASE);
+                    if (d) VirtualFree(d, 0, MEM_RELEASE);
+                    if (e) VirtualFree(e, 0, MEM_RELEASE);
+                }
+            } n7ePoolGuard{n7eLive, n7eDemand, n7eDecommit, n7eFreed, n7eSrv};
+            if (!n7eLive || !n7eDemand || !n7eDecommit || !n7eFreed || !n7eSrv) return 2;
+
+            const UINT64 n7eVaLive = alignUp1m(n7eLive);
+            const UINT64 n7eVaDemand = alignUp1m(n7eDemand);
+            const UINT64 n7eVaDecommit = alignUp1m(n7eDecommit);
+            const UINT64 n7eVaFreed = alignUp1m(n7eFreed);
+            const UINT64 n7eVaSrv = alignUp1m(n7eSrv);
+
+            UmaRootBufferPool rtPool(kN7eTile1m, 64ull * 1024ull * 1024ull);
+            ID3D12Resource* liveResPtr = nullptr;
+            ID3D12Resource* demandResPtr = nullptr;
+            ID3D12Resource* decommitResPtr = nullptr;
+            {
+                ResolvedRootGpuVa rLive{}, rDemand{}, rDecommit{}, rFreed{}, rSrv{};
+                const bool okInit =
+                    rtPool.Resolve(device.Get(), n7eVaLive,
+                        D3D12_ROOT_PARAMETER_TYPE_UAV, rLive) && rLive.resource &&
+                    rtPool.ResolveWithBounds(nullptr, 0ull, device.Get(), n7eVaDemand,
+                        D3D12_ROOT_PARAMETER_TYPE_UAV, 4096ull, rDemand) && rDemand.resource &&
+                    rtPool.Resolve(device.Get(), n7eVaDecommit,
+                        D3D12_ROOT_PARAMETER_TYPE_UAV, rDecommit) && rDecommit.resource &&
+                    rtPool.Resolve(device.Get(), n7eVaFreed,
+                        D3D12_ROOT_PARAMETER_TYPE_UAV, rFreed) && rFreed.resource &&
+                    rtPool.Resolve(device.Get(), n7eVaSrv,
+                        D3D12_ROOT_PARAMETER_TYPE_SRV, rSrv) && rSrv.resource;
+                if (!okInit || rtPool.GetStats().activeBuffers != 5ull) {
+                    std::printf("FAIL: PHASE30 Part N7e runtime root pool initial resolves failed (ok=%u active=%llu)\n",
+                        okInit ? 1u : 0u, static_cast<unsigned long long>(rtPool.GetStats().activeBuffers));
+                    return 1;
+                }
+                liveResPtr = rLive.resource.Get();
+                demandResPtr = rDemand.resource.Get();
+                decommitResPtr = rDecommit.resource.Get();
+                // Advance useSeq_ by > 10,000 hits (exceeding old buggy 8192 age threshold).
+                for (UINT iter = 0u; iter < 10000u; ++iter) {
+                    ResolvedRootGpuVa rBump{};
+                    (void)rtPool.Resolve(device.Get(), n7eVaSrv,
+                        D3D12_ROOT_PARAMETER_TYPE_SRV, rBump);
+                }
+            }
+            // Transition n7eVaDecommit -> MEM_RESERVE (must survive!) and n7eFreed -> MEM_FREE (must evict!).
+            VirtualFree(reinterpret_cast<void*>(static_cast<uintptr_t>(n7eVaDecommit)),
+                static_cast<SIZE_T>(kN7eTile1m), MEM_DECOMMIT);
+            VirtualFree(n7eFreed, 0, MEM_RELEASE);
+            n7ePoolGuard.d = nullptr;
+
+            (void)pc_compat::scarlett_compute::SweepIdleUmaRootPoolsToBudget(true, kN7eTile1m);
+            const auto rtStats = rtPool.GetStats();
+
+            ResolvedRootGpuVa chkLive{}, chkDemand{}, chkDecommit{};
+            const bool liveKept = rtPool.Resolve(device.Get(), n7eVaLive,
+                D3D12_ROOT_PARAMETER_TYPE_SRV, chkLive) && chkLive.resource.Get() == liveResPtr;
+            const bool demandKept = rtPool.ResolveWithBounds(nullptr, 0ull, device.Get(), n7eVaDemand,
+                D3D12_ROOT_PARAMETER_TYPE_UAV, 4096ull, chkDemand) && chkDemand.resource.Get() == demandResPtr;
+            const bool decommitKept = rtPool.ResolveWithBounds(nullptr, 0ull, device.Get(), n7eVaDecommit,
+                D3D12_ROOT_PARAMETER_TYPE_UAV, 4096ull, chkDecommit) && chkDecommit.resource.Get() == decommitResPtr;
+            if (!liveKept || !demandKept || !decommitKept ||
+                rtStats.activeBuffers != 3ull || rtStats.evictions < 2ull) {
+                std::printf("FAIL: PHASE30 Part N7e runtime gpuWritten survival failed "
+                    "(live=%u demand=%u decommit=%u active=%llu evict=%llu)\n",
+                    liveKept ? 1u : 0u, demandKept ? 1u : 0u, decommitKept ? 1u : 0u,
+                    static_cast<unsigned long long>(rtStats.activeBuffers),
+                    static_cast<unsigned long long>(rtStats.evictions));
+                return 1;
+            }
+        }
+        {
+            // Part N8 (R26):
+            // UmaRootBufferPool warm pure-SRV floor: when non-evictable gpuWritten
+            // entries exceed targetBytes, SweepIdleUmaRootPoolsToBudget(true, target)
+            // MUST preserve warm pure-SRV entries up to min(target, 48 MiB) instead of
+            // collapsing pure-SRVs to 0 MiB (~186/frame miss storm).
+            using pc_compat::scarlett_compute::ResolvedRootGpuVa;
+            using pc_compat::scarlett_compute::UmaRootBufferPool;
+            constexpr SIZE_T kN8Alloc2m = 2u * 1024u * 1024u;
+            constexpr UINT64 kN8Tile1m = 1ull * 1024ull * 1024ull;
+            const auto alignUp1mN8 = [](void* p) noexcept -> UINT64 {
+                const UINT64 v = reinterpret_cast<UINT64>(p);
+                return (v + (kN8Tile1m - 1ull)) & ~(kN8Tile1m - 1ull);
+            };
+            void* n8Uav0 = VirtualAlloc(nullptr, kN8Alloc2m, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            void* n8Uav1 = VirtualAlloc(nullptr, kN8Alloc2m, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            void* n8Uav2 = VirtualAlloc(nullptr, kN8Alloc2m, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            void* n8Srv0 = VirtualAlloc(nullptr, kN8Alloc2m, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            void* n8Srv1 = VirtualAlloc(nullptr, kN8Alloc2m, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            struct N8PoolGuard {
+                void* a; void* b; void* c; void* d; void* e;
+                ~N8PoolGuard() {
+                    if (a) VirtualFree(a, 0, MEM_RELEASE);
+                    if (b) VirtualFree(b, 0, MEM_RELEASE);
+                    if (c) VirtualFree(c, 0, MEM_RELEASE);
+                    if (d) VirtualFree(d, 0, MEM_RELEASE);
+                    if (e) VirtualFree(e, 0, MEM_RELEASE);
+                }
+            } n8Guard{n8Uav0, n8Uav1, n8Uav2, n8Srv0, n8Srv1};
+            if (!n8Uav0 || !n8Uav1 || !n8Uav2 || !n8Srv0 || !n8Srv1) return 2;
+
+            const UINT64 n8VaUav0 = alignUp1mN8(n8Uav0);
+            const UINT64 n8VaUav1 = alignUp1mN8(n8Uav1);
+            const UINT64 n8VaUav2 = alignUp1mN8(n8Uav2);
+            const UINT64 n8VaSrv0 = alignUp1mN8(n8Srv0);
+            const UINT64 n8VaSrv1 = alignUp1mN8(n8Srv1);
+
+            UmaRootBufferPool n8Pool(kN8Tile1m, 64ull * 1024ull * 1024ull);
+            ID3D12Resource* n8Srv1Ptr = nullptr;
+            {
+                ResolvedRootGpuVa o0{}, o1{}, o2{}, s0{}, s1{};
+                const bool okN8 =
+                    n8Pool.Resolve(device.Get(), n8VaUav0, D3D12_ROOT_PARAMETER_TYPE_UAV, o0) && o0.resource &&
+                    n8Pool.Resolve(device.Get(), n8VaUav1, D3D12_ROOT_PARAMETER_TYPE_UAV, o1) && o1.resource &&
+                    n8Pool.Resolve(device.Get(), n8VaUav2, D3D12_ROOT_PARAMETER_TYPE_UAV, o2) && o2.resource &&
+                    n8Pool.Resolve(device.Get(), n8VaSrv0, D3D12_ROOT_PARAMETER_TYPE_SRV, s0) && s0.resource &&
+                    n8Pool.Resolve(device.Get(), n8VaSrv1, D3D12_ROOT_PARAMETER_TYPE_SRV, s1) && s1.resource;
+                if (!okN8 || n8Pool.GetStats().activeBuffers != 5ull) {
+                    std::printf("FAIL: PHASE30 Part N8 initial resolves failed (ok=%u active=%llu)\n",
+                        okN8 ? 1u : 0u, static_cast<unsigned long long>(n8Pool.GetStats().activeBuffers));
+                    return 1;
+                }
+                n8Srv1Ptr = s1.resource.Get();
+            }
+            // Sweep with target = 2 MiB: 3x ~1.06 MiB gpuWritten (~3.19 MiB) > 2 MiB, while
+            // 2x ~1.06 MiB pure-SRVs (~2.13 MiB) > minWarmPureSrvBytes (2 MiB). Exactly 1
+            // older pure-SRV (n8Srv0) evicts; n8Srv1 MUST survive warm (never collapsed to 0!).
+            (void)pc_compat::scarlett_compute::SweepIdleUmaRootPoolsToBudget(true, 2ull * kN8Tile1m);
+            const auto n8St = n8Pool.GetStats();
+            ResolvedRootGpuVa chkSrv1{};
+            const bool srv1Preserved =
+                n8Pool.Resolve(device.Get(), n8VaSrv1, D3D12_ROOT_PARAMETER_TYPE_SRV, chkSrv1) &&
+                chkSrv1.resource.Get() == n8Srv1Ptr;
+            if (!srv1Preserved || n8St.activeBuffers != 4ull || n8St.evictions != 1ull) {
+                std::printf("FAIL: PHASE30 Part N8 warm pure-SRV floor failed "
+                    "(srv1Preserved=%u active=%llu evict=%llu)\n",
+                    srv1Preserved ? 1u : 0u,
+                    static_cast<unsigned long long>(n8St.activeBuffers),
+                    static_cast<unsigned long long>(n8St.evictions));
+                return 1;
+            }
+        }
+        {
+            // Part N9 (R28 P0-1):
+            // 1) Multi-4K-page MEM_PRIVATE decommitted-tail guard: PrepareSelectiveComputeUavReadbacks
+            //    must NOT falsely confirm writability or stale-cache MEM_PRIVATE across VirtualFree(MEM_DECOMMIT)
+            //    into capFail; decommitted tail rejects cleanly with deltaCapFail == 0 and resumes after re-commit.
+            // 2) FlushDeferredTexturesForBake drains Tier 1 (<= 2 MiB) & Tier 2 (<= 6 MiB) ped/UI 2D textures
+            //    even when LiveSrvTextureBytes() is at 1,795 MiB (no premature 1,760/1,790 MiB abort before
+            //    EnforceHardSrvTextureCeiling can evict cold prior-scene textures), while still keeping > 6 MiB pending.
+            constexpr SIZE_T kN9Bytes = 128u * 1024u;
+            void* n9Mem = VirtualAlloc(nullptr, kN9Bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            struct N9MemGuard {
+                void* p;
+                ~N9MemGuard() { if (p) VirtualFree(p, 0, MEM_RELEASE); }
+            } n9MemGuard{n9Mem};
+            if (!n9Mem) return 2;
+
+            const D3D12_HEAP_PROPERTIES n9Hp{
+                D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+            const D3D12_RESOURCE_DESC n9Bd{
+                D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, kN9Bytes, 1u, 1u, 1u,
+                DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+            ComPtr<ID3D12Resource> n9Native;
+            ComPtr<ID3D12Resource> n9Title;
+            ComPtr<ID3D12CommandAllocator> n9Alloc1, n9Alloc2, n9Alloc3;
+            ComPtr<ID3D12GraphicsCommandList> n9Cl1, n9Cl2, n9Cl3;
+            auto n9Reg = pc_compat::ScarlettResourceAddressRegistry::Create();
+            if (!n9Reg) return 2;
+            const UINT64 n9Va = reinterpret_cast<UINT64>(n9Mem);
+            if (FAILED(device->CreateCommittedResource(&n9Hp, D3D12_HEAP_FLAG_NONE, &n9Bd,
+                    D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&n9Native))) ||
+                FAILED(ScarlettResource::Wrap(n9Native.Get(), n9Va, kN9Bytes, true,
+                    IID_PPV_ARGS(&n9Title), n9Reg, &n9Bd, {}, 0ull)) ||
+                FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&n9Alloc1))) ||
+                FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, n9Alloc1.Get(), nullptr, IID_PPV_ARGS(&n9Cl1))) ||
+                FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&n9Alloc2))) ||
+                FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, n9Alloc2.Get(), nullptr, IID_PPV_ARGS(&n9Cl2))) ||
+                FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&n9Alloc3))) ||
+                FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, n9Alloc3.Get(), nullptr, IID_PPV_ARGS(&n9Cl3)))) {
+                return 2;
+            }
+            struct N9TrkGuard {
+                ID3D12Resource* res;
+                ~N9TrkGuard() { if (res) pc_compat::GpuWrittenResourceTracker::Instance().ForgetResource(res); }
+            } n9TrkGuard{n9Native.Get()};
+            const auto readCapFailCount = []() noexcept -> UINT64 {
+                char buf[1024]{};
+                if (!pc_compat::d3d12_internal::FormatSelectiveUavReadbackProfile(buf, sizeof(buf), 1.0)) {
+                    return UINT64_MAX;
+                }
+                const char* p = std::strstr(buf, "capFail=");
+                if (!p) return UINT64_MAX;
+                p += 8u;
+                UINT64 val = 0ull;
+                while (*p >= '0' && *p <= '9') {
+                    val = val * 10ull + static_cast<UINT64>(*p - '0');
+                    ++p;
+                }
+                return val;
+            };
+            const auto makeN9List = [&](ComPtr<ID3D12GraphicsCommandList> cl, ID3D12CommandAllocator* alloc) {
+                std::unique_ptr<ScarlettCommandList, decltype(&ScarlettCommandList::Release)> l(
+                    new ScarlettCommandList(std::move(cl), alloc, false, nullptr),
+                    &ScarlettCommandList::Release);
+                l->resourceRegistry = n9Reg;
+                l->cachedDesktopDevice = device;
+                return l;
+            };
+            const UINT64 capFailBefore = readCapFailCount();
+            const pc_compat::d3d12_internal::ComputeBufferAliasWriter n9Writer{n9Native.Get(), 0ull, kN9Bytes};
+            ID3D12Resource* const n9ResArr[1]{n9Native.Get()};
+            auto n9L1 = makeN9List(n9Cl1, n9Alloc1.Get());
+            pc_compat::d3d12_internal::PrepareSelectiveComputeUavReadbacks(
+                n9L1.get(), {&n9Writer, 1u}, n9ResArr, 0x1122334455667788ull);
+            const auto* n9S1 = cmdlist_core_detail::FindSideState(n9L1.get());
+            const size_t q1 = n9S1 ? n9S1->placedBufferReadbacks.size() : 0u;
+            static_cast<void>(ScarlettCommandList::Close(n9L1.get()));
+            // Decommit upper 64 KiB page while lower 64 KiB page stays MEM_COMMIT.
+            if (!VirtualFree(static_cast<uint8_t*>(n9Mem) + 65536u, 65536u, MEM_DECOMMIT)) {
+                return 2;
+            }
+            auto n9L2 = makeN9List(n9Cl2, n9Alloc2.Get());
+            pc_compat::d3d12_internal::PrepareSelectiveComputeUavReadbacks(
+                n9L2.get(), {&n9Writer, 1u}, n9ResArr, 0x1122334455667788ull);
+            const auto* n9S2 = cmdlist_core_detail::FindSideState(n9L2.get());
+            const size_t q2 = n9S2 ? n9S2->placedBufferReadbacks.size() : 0u;
+            static_cast<void>(ScarlettCommandList::Close(n9L2.get()));
+            const UINT64 capFailAfterDecommit = readCapFailCount();
+            // Re-commit upper 64 KiB page and verify readback resumes cleanly with 0 capFail.
+            if (!VirtualAlloc(static_cast<uint8_t*>(n9Mem) + 65536u, 65536u, MEM_COMMIT, PAGE_READWRITE)) {
+                return 2;
+            }
+            auto n9L3 = makeN9List(n9Cl3, n9Alloc3.Get());
+            pc_compat::d3d12_internal::PrepareSelectiveComputeUavReadbacks(
+                n9L3.get(), {&n9Writer, 1u}, n9ResArr, 0x1122334455667788ull);
+            const auto* n9S3 = cmdlist_core_detail::FindSideState(n9L3.get());
+            const size_t q3 = n9S3 ? n9S3->placedBufferReadbacks.size() : 0u;
+            static_cast<void>(ScarlettCommandList::Close(n9L3.get()));
+            const UINT64 capFailAfterRecommit = readCapFailCount();
+            if (capFailBefore == UINT64_MAX || capFailAfterDecommit != capFailBefore ||
+                capFailAfterRecommit != capFailBefore || q1 != 1u || q2 != 0u || q3 != 1u) {
+                std::printf("FAIL: PHASE30 Part N9a MEM_PRIVATE decommit capFail guard failed "
+                    "(q=%zu,%zu,%zu capFail=%llu->%llu->%llu)\n",
+                    q1, q2, q3,
+                    static_cast<unsigned long long>(capFailBefore),
+                    static_cast<unsigned long long>(capFailAfterDecommit),
+                    static_cast<unsigned long long>(capFailAfterRecommit));
+                return 1;
+            }
+
+            // Part N9b: FlushDeferredTexturesForBake drains Tier 1 (<=2 MiB) & Tier 2 (<=6 MiB)
+            // even when LiveSrvTextureBytes() == 1,795 MiB (no premature 1,760/1,790 MiB abort).
+            auto n9Budget = std::make_shared<ScarlettVramBudget>();
+            n9Budget->RecordSrvTextureAlloc(1795ull * 1024ull * 1024ull);
+            struct N9BudgetScope {
+                std::shared_ptr<ScarlettVramBudget> prev = ScarlettVramBudget::GetPrimaryInstance();
+                ~N9BudgetScope() { ScarlettVramBudget::SetPrimaryInstance(prev); }
+            } n9BudgetScope{};
+            ScarlettVramBudget::SetPrimaryInstance(n9Budget);
+
+            constexpr UINT kN9BakeSlots = 64u;
+            void* n9BakeVis = VirtualAlloc(
+                nullptr, SIZE_T{kN9BakeSlots} * kMirrorStride, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            struct N9BakeMemGuard { void* p; ~N9BakeMemGuard() { if (p) VirtualFree(p, 0, MEM_RELEASE); } } n9Bmg{n9BakeVis};
+            if (!n9BakeVis) return 2;
+            const SIZE_T n9VisBase = reinterpret_cast<SIZE_T>(n9BakeVis);
+            auto n9BridgePtr = std::make_unique<Bridge>(device.Get());
+            Bridge& n9Bridge = *n9BridgePtr;
+            n9Bridge.SetCpuCopyMirrorEnabled(true);
+            n9Bridge.SetPendingRawMaterializeCallback(
+                [](void* context, const Bridge::PendingRawWriteRequest& req, bool,
+                   Bridge::PendingRawMaterializeResult& out) noexcept {
+                    auto& d = *static_cast<DecoderN*>(context);
+                    D3D12_RESOURCE_DESC rdesc{};
+                    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+                    if (req.isUav || req.resLen < sizeof(rdesc) || req.viewLen < sizeof(srv)) return false;
+                    std::memcpy(&rdesc, req.resBytes, sizeof(rdesc));
+                    std::memcpy(&srv, req.viewBytes, sizeof(srv));
+                    out.ok = true;
+                    out.isDeferredUmaTex = true;
+                    auto& t = out.deferredUmaTex;
+                    t.titleAddr = d.vaTex;
+                    t.backingBytes = rdesc.Width * UINT64{rdesc.Height} * 4ull;
+                    t.scarlettDesc = rdesc;
+                    t.createFmt = t.viewFmt = srv.Format;
+                    t.expectedDim = rdesc.Dimension;
+                    t.viewDim = srv.ViewDimension;
+                    t.width = static_cast<UINT>(rdesc.Width);
+                    t.height = rdesc.Height;
+                    return true;
+                }, &decoderN);
+            struct N9BakeCtx { DecoderN* dec = nullptr; UINT creates = 0u; } n9BakeCtx{&decoderN, 0u};
+            n9Bridge.SetDeferredUmaTexMaterializeCallback(
+                [](void* context, const Bridge::DeferredUmaTexMirrorDesc& desc, bool allowCreate,
+                   ComPtr<ID3D12Resource>& outRes, D3D12_SHADER_RESOURCE_VIEW_DESC& outSrv) noexcept -> HRESULT {
+                    auto& c = *static_cast<N9BakeCtx*>(context);
+                    if (!allowCreate) return S_FALSE;
+                    ++c.creates;
+                    outRes = c.dec->tex;
+                    outSrv = {};
+                    outSrv.Format = desc.viewFmt;
+                    outSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                    outSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                    outSrv.Texture2D.MipLevels = 1u;
+                    return S_OK;
+                }, &n9BakeCtx);
+            Bridge::HeapOptions n9Opts{};
+            n9Opts.xboxCpu = {n9VisBase, kMirrorStride};
+            n9Opts.xboxGpu = {n9VisBase, kMirrorStride};
+            n9Opts.mirrorXboxCpu = true;
+            D3D12_DESCRIPTOR_HEAP_DESC n9Hd{
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kN9BakeSlots,
+                D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+            std::unique_ptr<Bridge::Heap> n9Heap;
+            if (FAILED(n9Bridge.CreateHeap(n9Hd, n9Opts, n9Heap)) || !n9Heap ||
+                n9Heap->DirectVisibleCount() < 8u) {
+                n9Bridge.SetDeferredUmaTexMaterializeCallback(nullptr, nullptr);
+                n9Bridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
+                return 1;
+            }
+            D3D12_RESOURCE_DESC n9Eye = texResDesc; n9Eye.Width = 64u; n9Eye.Height = 64u;
+            D3D12_RESOURCE_DESC n9Hoodie = texResDesc; n9Hoodie.Width = 1024u; n9Hoodie.Height = 1024u;
+            D3D12_RESOURCE_DESC n9World = texResDesc; n9World.Width = 2048u; n9World.Height = 2048u;
+            const bool n9Staged =
+                SUCCEEDED(n9Bridge.StagePendingRawWrite(n9VisBase + 0u * kMirrorStride, false,
+                    &n9Eye, static_cast<uint8_t>(sizeof(n9Eye)), &texSrv, static_cast<uint8_t>(sizeof(texSrv)))) &&
+                SUCCEEDED(n9Bridge.StagePendingRawWrite(n9VisBase + 1u * kMirrorStride, false,
+                    &n9Hoodie, static_cast<uint8_t>(sizeof(n9Hoodie)), &texSrv, static_cast<uint8_t>(sizeof(texSrv)))) &&
+                SUCCEEDED(n9Bridge.StagePendingRawWrite(n9VisBase + 2u * kMirrorStride, false,
+                    &n9World, static_cast<uint8_t>(sizeof(n9World)), &texSrv, static_cast<uint8_t>(sizeof(texSrv))));
+            const UINT n9Drained = n9Staged
+                ? n9Bridge.FlushDeferredTexturesForBake(n9Heap->NativeVisibleHeap(), 0u)
+                : 0u;
+            Bridge::DirectSlotInspection n9I0{}, n9I1{}, n9I2{};
+            (void)n9Bridge.InspectDirectVisibleSlot(n9Heap->NativeVisibleHeap(), 0u, n9I0);
+            (void)n9Bridge.InspectDirectVisibleSlot(n9Heap->NativeVisibleHeap(), 1u, n9I1);
+            (void)n9Bridge.InspectDirectVisibleSlot(n9Heap->NativeVisibleHeap(), 2u, n9I2);
+            n9Bridge.SetDeferredUmaTexMaterializeCallback(nullptr, nullptr);
+            n9Bridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
+            if (!n9Staged || n9Drained < 2u || n9BakeCtx.creates != 2u ||
+                n9I0.slotState != Bridge::DirectSlotInspection::kSlotStateNative ||
+                n9I1.slotState != Bridge::DirectSlotInspection::kSlotStateNative ||
+                n9I2.slotState == Bridge::DirectSlotInspection::kSlotStateNative) {
+                std::printf("FAIL: PHASE30 Part N9b high-srvTex bake drain failed "
+                    "(staged=%u drained=%u creates=%u states=%u,%u,%u)\n",
+                    n9Staged ? 1u : 0u, n9Drained, n9BakeCtx.creates,
+                    static_cast<unsigned>(n9I0.slotState),
+                    static_cast<unsigned>(n9I1.slotState),
+                    static_cast<unsigned>(n9I2.slotState));
+                return 1;
+            }
+        }
+    }
+
+    std::puts("PASS: PHASE30 R15..R28 UMA coherency, dom=2 subPageHashes, direct-bindless revival, backward MEM_MAPPED walk, UAV-SRV split suffix GPU readback, cmdlist Reset/allocator retention release, DESC_POOL wide-zone isolation, O(1) live native-view counts, >slabBytes non-ping-pong guard, XMem-unmap zombie purge, ERROR_NOACCESS deferred-tex revival & overwrite clear, vaTopologyEpoch decoupling, InPlaceSlotArray/PreRestagedCbvView CBV resolution, >1024 bake drain, scoped ped-tex bake filtering, dead unmapped gpuWritten eviction, 1MiB runtime SRV centered tile cap, RO-guarded completion/heartbeat, small direct-bindless atomic compaction, runtime gpuWritten MEM_RESERVE survival, warm pure-SRV floor, MEM_PRIVATE decommit capFail guard, and high-srvTex composite bake drain verification passed");
     return 0;
 }
 

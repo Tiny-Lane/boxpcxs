@@ -10,6 +10,10 @@
 #include "memory/scarlett_writable_buffer_publication.h"
 #include "memory/scarlett_writable_buffer_tiles.h"
 #include "memory/scarlett_writable_buffer_use.h"
+#include "memory/scarlett_write_watch_journal.h"
+#include "srv_backing/srv_backing_layout.h"
+#include "srv_backing/srv_backing_uma_texture.h"
+#include "srv_backing/srv_backing_xcrdapi_notify.h"
 #include "srv_backing/uma_reserved_tile_pool.h"
 #include "../common/scarlett_page_mapping_abi.h"
 
@@ -2674,11 +2678,36 @@ bool RunM1BudgetAndInPlaceSafetyChecks(ID3D12Device* optionalDevice) noexcept {
         budget->RecordSrvTextureAlloc(excessSrvL1);
         const bool triggeredOnL1Excess = budget->TriggerReclaimIfNeeded(0ull);
         const uint32_t callsAfterL1 = probe.calls.load(std::memory_order_relaxed);
+        // R31: When ReclaimCallback made zero progress (Phase 0+1 floor under healthy VRAM),
+        // subsequent small upcomingL1Bytes allocations must back off instead of spinning.
+        const bool spunAfterNoProgress = budget->TriggerReclaimIfNeeded(16ull * 1024ull * 1024ull);
+        const uint32_t callsAfterBackoff = probe.calls.load(std::memory_order_relaxed);
         budget->RecordSrvTextureFree(healthySrvL1 + excessSrvL1);
         budget->RecordUmaFree(excessL0, false);
         budget->RegisterReclaimCallback(nullptr, nullptr);
-        if (!triggeredOnL1Excess || callsAfterL1 != 1u || !probe.lastL0Press) {
-            std::fputs("FAIL: genuine L1 SRV excess did not trigger reclaim callback\n", stderr);
+        if (!triggeredOnL1Excess || callsAfterL1 != 1u || !probe.lastL0Press ||
+            spunAfterNoProgress || callsAfterBackoff != 1u) {
+            std::fputs("FAIL: genuine L1 SRV excess or no-progress reclaim backoff check failed\n", stderr);
+            return false;
+        }
+    }
+
+    // 3d-2. Verify R24 XSS Non-Local soft trim (1152 MiB) & staging soft trim (80 -> 24 MiB)
+    //       trim staging/shadows cleanly without triggering discrete L1 SRV texture eviction.
+    {
+        budget->RecordUmaAlloc(ScarlettVramBudget::kXssNonLocalSoftTrimBytes, false);
+        const auto nlPlan = budget->ComputeSmoothColdTrimPlan(false);
+        budget->RecordUmaFree(ScarlettVramBudget::kXssNonLocalSoftTrimBytes, false);
+        if (!nlPlan.nonLocalSpillActive || nlPlan.shouldTrimColdSrv) {
+            std::fputs("FAIL: XSS Non-Local soft trim threshold mismatch or unexpectedly evicted L1 SRV\n", stderr);
+            return false;
+        }
+        budget->RecordStagingAlloc(ScarlettVramBudget::kXssStagingSoftTrimThresholdBytes);
+        const auto stgPlan = budget->ComputeSmoothColdTrimPlan(false);
+        budget->RecordStagingFree(ScarlettVramBudget::kXssStagingSoftTrimThresholdBytes);
+        if (!stgPlan.shouldTrimIdleStaging ||
+            stgPlan.targetStagingBufferBytes > ScarlettVramBudget::kXssStagingSoftTrimTargetBytes) {
+            std::fputs("FAIL: XSS staging soft trim threshold/target mismatch\n", stderr);
             return false;
         }
     }
@@ -2868,23 +2897,26 @@ bool RunM1BudgetAndInPlaceSafetyChecks(ID3D12Device* optionalDevice) noexcept {
             }
         }
 
-        // 3f. Verify cold-static-slab rotation at the 192 MiB (24-slab) static L0 ceiling:
-        //     - First 12 boot/global static slabs are pinned and NEVER rotated out.
-        //     - Rotation #1 rotates oldest non-pinned slab (slab 12), sets
+        // 3f. Verify cold-static-slab rotation at the 192 MiB (48 x 4 MiB) static L0 ceiling:
+        //     - First 24 boot/global static slabs (96 MiB) are pinned and NEVER rotated out.
+        //     - Rotation #1 rotates oldest non-pinned slab (slab 24), sets
         //       IsColdStaticSlabEvictionInProgress() during mirror eviction, and recycles cleanly.
         //     - Rotation #2 reuses the recycled slab with zero spills/dyn detaches and prioritizes
-        //       a partially-dead low-live-ratio slab (slab 18, 33% live) ahead of older 100%-live slab 13.
+        //       a partially-dead low-live-ratio slab (slab 30, 33% live) ahead of older 100%-live slab 25.
         if (slabOk) {
             if (pc_compat::srv_backing::IsColdStaticSlabEvictionInProgress()) {
                 std::fputs("FAIL: IsColdStaticSlabEvictionInProgress unexpectedly true before eviction\n", stderr);
                 slabOk = false;
             }
-            // 2.5 MiB guarantees exactly 3 slices fit per 8 MiB slab even with
+            // 1.25 MiB guarantees exactly 3 slices fit per 4 MiB slab even with
             // <= 768 B congruence padding on arbitrary VirtualAlloc 64 KiB addresses.
-            constexpr SIZE_T kRotBufBytes = 2560u * 1024u;
+            constexpr SIZE_T kRotBufBytes = 1280u * 1024u;
             constexpr uint32_t kSlicesPerSlab = 3u;
-            constexpr uint32_t kStaticL0SlabCap = 24u;
-            constexpr uint32_t kPinnedBootSlabs = 12u;
+            constexpr uint32_t kStaticL0SlabCap = 48u;
+            constexpr uint32_t kPinnedBootSlabs = 24u;
+            constexpr uint32_t kFirstRotSlab = kPinnedBootSlabs;
+            constexpr uint32_t kSecondRotSlab = kPinnedBootSlabs + 1u;
+            constexpr uint32_t kLowLiveSlab = kPinnedBootSlabs + 6u;
             auto* const rotMem = static_cast<std::byte*>(
                 VirtualAlloc(nullptr, 4u * 1024u * 1024u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
             if (!rotMem) {
@@ -2898,6 +2930,8 @@ bool RunM1BudgetAndInPlaceSafetyChecks(ID3D12Device* optionalDevice) noexcept {
                 struct ColdEvictProbe {
                     std::vector<ComPtr<ID3D12Resource>>* kept = nullptr;
                     std::vector<ID3D12Resource*> evicted;
+                    std::vector<uint64_t> sDetOnCall;
+                    bool trackSDet = false;
                     std::atomic<uint32_t> calls{0u};
                     std::atomic<bool> sawColdFlag{false};
                 } evictProbe{&keptSlabs};
@@ -2906,6 +2940,10 @@ bool RunM1BudgetAndInPlaceSafetyChecks(ID3D12Device* optionalDevice) noexcept {
                         auto* p = static_cast<ColdEvictProbe*>(raw);
                         if (pc_compat::srv_backing::IsColdStaticSlabEvictionInProgress()) {
                             p->sawColdFlag.store(true, std::memory_order_relaxed);
+                        }
+                        if (p->trackSDet) {
+                            p->sDetOnCall.push_back(
+                                pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats().detachedStaticSlabs);
                         }
                         p->calls.fetch_add(1u, std::memory_order_relaxed);
                         if (res) {
@@ -2930,7 +2968,7 @@ bool RunM1BudgetAndInPlaceSafetyChecks(ID3D12Device* optionalDevice) noexcept {
                     outRes = std::move(srv.resource);
                     return SUCCEEDED(hr) && outRes != nullptr;
                 };
-                // Fill all 24 static L0 slabs (24 x 8 MiB = 192 MiB ceiling, 3 x 2.5 MiB per slab).
+                // Fill all 48 static L0 slabs (48 x 4 MiB = 192 MiB ceiling, 3 x 1.25 MiB per slab).
                 for (uint32_t i = 0u; i < kStaticL0SlabCap * kSlicesPerSlab && slabOk; ++i) {
                     ComPtr<ID3D12Resource> r;
                     if (!decodeFreshSlice(0x1000u + i, r)) {
@@ -2940,16 +2978,16 @@ bool RunM1BudgetAndInPlaceSafetyChecks(ID3D12Device* optionalDevice) noexcept {
                     keptSlabs.push_back(std::move(r));
                 }
                 std::vector<ID3D12Resource*> pinnedBootPtrs;
-                ID3D12Resource* slab12Ptr = nullptr;
-                ID3D12Resource* slab13Ptr = nullptr;
-                ID3D12Resource* slab18Ptr = nullptr;
+                ID3D12Resource* slabFirstRotPtr = nullptr;
+                ID3D12Resource* slabSecondRotPtr = nullptr;
+                ID3D12Resource* slabLowLivePtr = nullptr;
                 if (slabOk && keptSlabs.size() == kStaticL0SlabCap * kSlicesPerSlab) {
                     for (uint32_t s = 0u; s < kPinnedBootSlabs; ++s) {
                         pinnedBootPtrs.push_back(keptSlabs[s * kSlicesPerSlab].Get());
                     }
-                    slab12Ptr = keptSlabs[12u * kSlicesPerSlab].Get();
-                    slab13Ptr = keptSlabs[13u * kSlicesPerSlab].Get();
-                    slab18Ptr = keptSlabs[18u * kSlicesPerSlab].Get();
+                    slabFirstRotPtr = keptSlabs[kFirstRotSlab * kSlicesPerSlab].Get();
+                    slabSecondRotPtr = keptSlabs[kSecondRotSlab * kSlicesPerSlab].Get();
+                    slabLowLivePtr = keptSlabs[kLowLiveSlab * kSlicesPerSlab].Get();
                 }
                 const auto atFull = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
                 if (!slabOk || atFull.liveStaticSlabs != kStaticL0SlabCap ||
@@ -2976,7 +3014,7 @@ bool RunM1BudgetAndInPlaceSafetyChecks(ID3D12Device* optionalDevice) noexcept {
                     ::Sleep(160u);
                     pc_compat::srv_backing::FlushUmaBufferSlabPoolDetachedForOwner(resolver.get(), 0ull);
                 };
-                // Age all 24 slabs past kMinStaticRotateAgeMs (2000 ms), then trigger rotation #1.
+                // Age all 48 slabs past kMinStaticRotateAgeMs (2000 ms), then trigger rotation #1.
                 if (slabOk) {
                     ::Sleep(2050u);
                     for (uint32_t j = 0u; j < kSlicesPerSlab && slabOk; ++j) {
@@ -3004,8 +3042,8 @@ bool RunM1BudgetAndInPlaceSafetyChecks(ID3D12Device* optionalDevice) noexcept {
                         slabOk = false;
                     }
                 }
-                // Mature detached cold static slab -> verify boot slabs 0..11 were skipped,
-                // slab 12 was rotated out with IsColdStaticSlabEvictionInProgress()==true, and recycled.
+                // Mature detached cold static slab -> verify boot slabs 0..23 were skipped,
+                // slab 24 was rotated out with IsColdStaticSlabEvictionInProgress()==true, and recycled.
                 if (slabOk) {
                     flushColdDetached();
                     const auto afterFlush = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
@@ -3020,20 +3058,20 @@ bool RunM1BudgetAndInPlaceSafetyChecks(ID3D12Device* optionalDevice) noexcept {
                         pc_compat::srv_backing::IsColdStaticSlabEvictionInProgress() ||
                         afterFlush.detachedStaticSlabs != 0ull ||
                         evictedAnyPinned ||
-                        !wasEvicted(slab12Ptr)) {
-                        std::fprintf(stderr, "FAIL: cold static eviction #1 mismatch (sawCold=%u sDet=%llu pinnedEvict=%u slab12Evict=%u)\n",
+                        !wasEvicted(slabFirstRotPtr)) {
+                        std::fprintf(stderr, "FAIL: cold static eviction #1 mismatch (sawCold=%u sDet=%llu pinnedEvict=%u slab24Evict=%u)\n",
                                      evictProbe.sawColdFlag.load(std::memory_order_relaxed) ? 1u : 0u,
                                      static_cast<unsigned long long>(afterFlush.detachedStaticSlabs),
                                      evictedAnyPinned ? 1u : 0u,
-                                     wasEvicted(slab12Ptr) ? 1u : 0u);
+                                     wasEvicted(slabFirstRotPtr) ? 1u : 0u);
                         slabOk = false;
                     }
                 }
-                // Drop 2 of 3 refs on slab 18 (33% live < 50%), then trigger rotation #2 ->
-                // must reuse recycled slab with zero spills/dyn detaches and evict slab 18 ahead of slab 13.
+                // Drop 2 of 3 refs on slab 30 (33% live < 50%), then trigger rotation #2 ->
+                // must reuse recycled slab with zero spills/dyn detaches and evict slab 30 ahead of slab 25.
                 if (slabOk) {
-                    keptSlabs[18u * kSlicesPerSlab + 0u].Reset();
-                    keptSlabs[18u * kSlicesPerSlab + 1u].Reset();
+                    keptSlabs[kLowLiveSlab * kSlicesPerSlab + 0u].Reset();
+                    keptSlabs[kLowLiveSlab * kSlicesPerSlab + 1u].Reset();
                     ComPtr<ID3D12Resource> rot2;
                     if (!decodeFreshSlice(0x2010u, rot2)) {
                         slabOk = false;
@@ -3061,13 +3099,50 @@ bool RunM1BudgetAndInPlaceSafetyChecks(ID3D12Device* optionalDevice) noexcept {
                         }
                         if (afterFlush2.detachedStaticSlabs != 0ull ||
                             evictedAnyPinned ||
-                            !wasEvicted(slab18Ptr) ||
-                            wasEvicted(slab13Ptr)) {
-                            std::fprintf(stderr, "FAIL: low-live-ratio cold static eviction #2 mismatch (sDet=%llu pinnedEvict=%u slab18=%u slab13=%u)\n",
+                            !wasEvicted(slabLowLivePtr) ||
+                            wasEvicted(slabSecondRotPtr)) {
+                            std::fprintf(stderr, "FAIL: low-live-ratio cold static eviction #2 mismatch (sDet=%llu pinnedEvict=%u slab30=%u slab25=%u)\n",
                                          static_cast<unsigned long long>(afterFlush2.detachedStaticSlabs),
                                          evictedAnyPinned ? 1u : 0u,
-                                         wasEvicted(slab18Ptr) ? 1u : 0u,
-                                         wasEvicted(slab13Ptr) ? 1u : 0u);
+                                         wasEvicted(slabLowLivePtr) ? 1u : 0u,
+                                         wasEvicted(slabSecondRotPtr) ? 1u : 0u);
+                            slabOk = false;
+                        }
+                    }
+                    // R33 Fix 1: trigger 2 simultaneous detached cold static slabs and verify
+                    // FlushDetachedEvictions evicts & recycles one slab at a time so sDet drops
+                    // strictly between consecutive eviction callbacks with zero spills.
+                    if (slabOk) {
+                        // Fill remaining 2 slices of active slab + 3 slices (rot3) + 1 slice (rot4).
+                        for (uint32_t j = 0u; j < (kSlicesPerSlab - 1u) + kSlicesPerSlab + 1u && slabOk; ++j) {
+                            ComPtr<ID3D12Resource> rotBatch;
+                            if (!decodeFreshSlice(0x2100u + j, rotBatch)) {
+                                slabOk = false;
+                            } else {
+                                keptSlabs.push_back(std::move(rotBatch));
+                            }
+                        }
+                        const auto beforeBatchFlush = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
+                        evictProbe.sDetOnCall.clear();
+                        evictProbe.trackSDet = true;
+                        flushColdDetached();
+                        evictProbe.trackSDet = false;
+                        const auto afterBatchFlush = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
+                        if (!slabOk ||
+                            beforeBatchFlush.detachedStaticSlabs != 2ull ||
+                            evictProbe.sDetOnCall.size() != 2u ||
+                            evictProbe.sDetOnCall[0] != 2ull ||
+                            evictProbe.sDetOnCall[1] != 1ull ||
+                            afterBatchFlush.detachedStaticSlabs != 0ull ||
+                            afterBatchFlush.staticCapSpills != 0ull) {
+                            std::fprintf(stderr,
+                                "FAIL: R33 one-at-a-time cold static reclaim mismatch (preSDet=%llu calls=%zu s0=%llu s1=%llu postSDet=%llu sp=%llu)\n",
+                                static_cast<unsigned long long>(beforeBatchFlush.detachedStaticSlabs),
+                                evictProbe.sDetOnCall.size(),
+                                static_cast<unsigned long long>(evictProbe.sDetOnCall.size() > 0u ? evictProbe.sDetOnCall[0] : 99ull),
+                                static_cast<unsigned long long>(evictProbe.sDetOnCall.size() > 1u ? evictProbe.sDetOnCall[1] : 99ull),
+                                static_cast<unsigned long long>(afterBatchFlush.detachedStaticSlabs),
+                                static_cast<unsigned long long>(afterBatchFlush.staticCapSpills));
                             slabOk = false;
                         }
                     }
@@ -3137,6 +3212,10 @@ bool RunM1BudgetAndInPlaceSafetyChecks(ID3D12Device* optionalDevice) noexcept {
         }
         if (optionalDevice && !pc_compat::hwrt::VerifyRemapInstancesShaderGpuForTest(optionalDevice)) {
             std::fputs("FAIL: HWRT-2 RemapInstancesMain GPU d3.y &= 0x0FFFFFFFu mask check failed\n", stderr);
+            return false;
+        }
+        if (optionalDevice && !pc_compat::hwrt::VerifyProjectedSlabResolveAndPostbuildGpuForTest(optionalDevice)) {
+            std::fputs("FAIL: HWRT-3 ResolveConsoleBuffer projected slab nativeBaseOffset / EmitPostbuildInfos GPU check failed\n", stderr);
             return false;
         }
     }
@@ -3269,27 +3348,44 @@ bool RunM1BudgetAndInPlaceSafetyChecks(ID3D12Device* optionalDevice) noexcept {
                 const UINT64 expectedCreateDelta =
                     pc_compat::srv_backing::UmaReservedTilePool::kTileHeapBytes +
                     pc_compat::srv_backing::UmaReservedTilePool::kTailTileHeapBytes;
+                const bool canDemoteAfterCreate = tilePool.CanDemoteTopMips(reservedTex.Get());
+                const UINT64 pendingBefore = tilePool.PendingDemoteBytes();
                 UINT newTail = 0u;
                 UINT64 demotedBytes = 0ull;
                 const bool demoted = tilePool.DemoteTopMipsToTail(reservedTex.Get(), 100ull, newTail, demotedBytes);
+                const bool canDemoteAfterDemote = tilePool.CanDemoteTopMips(reservedTex.Get());
+                const UINT64 pendingAfterDemote = tilePool.PendingDemoteBytes();
                 static_cast<void>(tilePool.DrainPendingUnmaps(optionalDevice, 200ull, /*forceImmediate=*/true, budget));
+                const bool canDemoteAfterDrain = tilePool.CanDemoteTopMips(reservedTex.Get());
+                const UINT64 pendingAfterDrain = tilePool.PendingDemoteBytes();
                 const UINT64 heapAfterDemote = tilePool.LiveHeapCapacityBytes();
                 static_cast<void>(tilePool.ReleaseTexture(reservedTex.Get(), budget));
                 reservedTex.Reset();
                 tilePool.ReleaseForDevice(optionalDevice);
                 const UINT64 heapAfterRelease = tilePool.LiveHeapCapacityBytes();
                 if (heapAfterCreate != heapBefore + expectedCreateDelta ||
+                    !canDemoteAfterCreate ||
                     !demoted || demotedBytes == 0ull ||
+                    canDemoteAfterDemote ||
+                    pendingAfterDemote != pendingBefore + demotedBytes ||
+                    canDemoteAfterDrain ||
+                    pendingAfterDrain != pendingBefore ||
                     heapAfterDemote != heapBefore + pc_compat::srv_backing::UmaReservedTilePool::kTailTileHeapBytes ||
                     heapAfterRelease != heapBefore) {
                     std::fprintf(stderr,
-                        "FAIL: UmaReservedTilePool tail/top heap separation mismatch before=%llu afterCreate=%llu afterDemote=%llu afterRelease=%llu demoted=%u bytes=%llu\n",
+                        "FAIL: UmaReservedTilePool tail/top heap separation mismatch before=%llu afterCreate=%llu afterDemote=%llu afterRelease=%llu demoted=%u bytes=%llu canDem=(%u,%u,%u) pend=(%llu,%llu,%llu)\n",
                         static_cast<unsigned long long>(heapBefore),
                         static_cast<unsigned long long>(heapAfterCreate),
                         static_cast<unsigned long long>(heapAfterDemote),
                         static_cast<unsigned long long>(heapAfterRelease),
                         demoted ? 1u : 0u,
-                        static_cast<unsigned long long>(demotedBytes));
+                        static_cast<unsigned long long>(demotedBytes),
+                        canDemoteAfterCreate ? 1u : 0u,
+                        canDemoteAfterDemote ? 1u : 0u,
+                        canDemoteAfterDrain ? 1u : 0u,
+                        static_cast<unsigned long long>(pendingBefore),
+                        static_cast<unsigned long long>(pendingAfterDemote),
+                        static_cast<unsigned long long>(pendingAfterDrain));
                     return false;
                 }
             }
@@ -3632,6 +3728,92 @@ bool RunM1BudgetAndInPlaceSafetyChecks(ID3D12Device* optionalDevice) noexcept {
             aliasPool->SetMaxLiveHeapBytesForTesting(ScarlettAliasPoolHeap::kDefaultMaxLiveHeapBytes);
             FakePfnTable::Entries().clear();
         }
+
+        // 8. Verify ScarlettSrvBackingResolver LiveNativeViewCountsCallback + UmaBufferSlabPool
+        //    allocation, range invalidation, and clean full-reset teardown.
+        {
+            auto reg = ScarlettResourceAddressRegistry::Create();
+            if (!reg) {
+                std::fputs("FAIL: ScarlettResourceAddressRegistry::Create failed\n", stderr);
+                return false;
+            }
+            auto resolver = ScarlettSrvBackingResolver::Create(optionalDevice, reg);
+            if (!resolver) {
+                std::fputs("FAIL: ScarlettSrvBackingResolver::Create failed\n", stderr);
+                return false;
+            }
+            struct SlabProbeCtx {
+                std::atomic<uint32_t> liveCountQueries{0u};
+                std::atomic<uint32_t> evictions{0u};
+            } probeCtx{};
+            resolver->SetTextureEvictionCallback(
+                [](void* ctx, ID3D12Resource*) {
+                    if (ctx) {
+                        static_cast<SlabProbeCtx*>(ctx)->evictions.fetch_add(1u, std::memory_order_relaxed);
+                    }
+                },
+                &probeCtx);
+            resolver->SetLiveNativeViewCountsCallback(
+                [](void* ctx, const ID3D12Resource*, uint32_t& outDirect, uint32_t& outTotal) noexcept -> bool {
+                    if (ctx) {
+                        static_cast<SlabProbeCtx*>(ctx)->liveCountQueries.fetch_add(1u, std::memory_order_relaxed);
+                    }
+                    outDirect = 0u;
+                    outTotal = 0u;
+                    return true;
+                },
+                &probeCtx);
+
+            std::vector<uint8_t> cpuBuf(65536u, 0x5Au);
+            const UINT64 bufVa = static_cast<UINT64>(reinterpret_cast<uintptr_t>(cpuBuf.data()));
+            D3D12_RESOURCE_DESC rDesc{};
+            rDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            rDesc.Width = cpuBuf.size();
+            rDesc.Height = 1u;
+            rDesc.DepthOrArraySize = 1u;
+            rDesc.MipLevels = 1u;
+            rDesc.Format = DXGI_FORMAT_UNKNOWN;
+            rDesc.SampleDesc = {1u, 0u};
+            rDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            rDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+
+            std::array<std::byte, 64u> viewBytes{};
+            D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+            srvDesc.Format = DXGI_FORMAT_R32_TYPELESS;
+            srvDesc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+            srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            srvDesc.Buffer.FirstElement = 0ull;
+            srvDesc.Buffer.NumElements = static_cast<UINT>(cpuBuf.size() / 4u);
+            srvDesc.Buffer.StructureByteStride = 0u;
+            srvDesc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+            std::memcpy(viewBytes.data(), &srvDesc, sizeof(srvDesc));
+            std::memcpy(viewBytes.data() + 0x28u, &bufVa, sizeof(bufVa));
+
+            ScarlettDescriptorBridge::NativeSrv decoded{};
+            const HRESULT decHr = pc_compat::srv_backing::DecodeWithTrustedOption(
+                *resolver, &rDesc, sizeof(rDesc), viewBytes.data(), viewBytes.size(),
+                decoded, nullptr, nullptr, /*trustedLocalBuffer=*/true, /*allowUmaBufferSlab=*/true);
+            const auto slabMid = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
+            const std::pair<UINT64, UINT64> invRange{bufVa, bufVa + cpuBuf.size()};
+            pc_compat::srv_backing::InvalidateUmaBufferSlabPoolRanges(&invRange, 1u);
+            decoded.resource.Reset();
+            resolver->SetLiveNativeViewCountsCallback(nullptr, nullptr);
+            resolver->SetTextureEvictionCallback(nullptr, nullptr);
+            static_cast<void>(pc_compat::srv_backing::TrimUmaBufferSlabPoolForOwner(
+                resolver.get(), /*fullReset=*/true));
+            const auto slabEnd = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
+            const UINT64 slabUnitBytes = pc_compat::srv_backing::GetUmaBufferSlabBytes();
+            if (FAILED(decHr) || slabUnitBytes != 4ull * 1024ull * 1024ull ||
+                slabMid.liveStaticSlabs < 1ull || slabEnd.liveStaticSlabs != 0ull) {
+                std::fprintf(stderr,
+                    "FAIL: UmaBufferSlabPool lifecycle check failed hr=0x%08lX unit=%llu midSlabs=%llu endSlabs=%llu\n",
+                    static_cast<unsigned long>(decHr),
+                    static_cast<unsigned long long>(slabUnitBytes),
+                    static_cast<unsigned long long>(slabMid.liveStaticSlabs),
+                    static_cast<unsigned long long>(slabEnd.liveStaticSlabs));
+                return false;
+            }
+        }
     }
     std::puts("PASS: M1 VRAM budget ceilings, HwRt accounting, reserved tile heap split, shadow detach-recycle, alias pool heap packing, and atomic EnsureNative ownership verified");
     return true;
@@ -3711,10 +3893,13 @@ bool RunMappedTextureReadbackOracle(ID3D12Device& device)
         IID_PPV_ARGS(tex.GetAddressOf()))));
     device.CreateRenderTargetView(tex.Get(), nullptr, rtv0);
 
+    D3D12_RESOURCE_DESC scarlettTexDesc = texDesc;
+    scarlettTexDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
     ComPtr<ID3D12Resource> proxy;
     CHECK(SUCCEEDED(ScarlettResource::Wrap(
         tex.Get(), reinterpret_cast<UINT64>(titleMem), kPage, true,
-        IID_PPV_ARGS(proxy.GetAddressOf()), nullptr, &texDesc)));
+        IID_PPV_ARGS(proxy.GetAddressOf()), nullptr, &scarlettTexDesc)));
 
     auto& hub = MappedTextureReadbackHub::Instance();
     const auto statsBefore = hub.SnapshotStats();
@@ -3924,10 +4109,12 @@ bool RunMappedTextureReadbackOracle(ID3D12Device& device)
     CHECK(SUCCEEDED(device.CreateCommittedResource(
         &defHeap, D3D12_HEAP_FLAG_NONE, &tex3dDesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
         IID_PPV_ARGS(tex3d.GetAddressOf()))));
+    D3D12_RESOURCE_DESC scarlettTex3dDesc = tex3dDesc;
+    scarlettTex3dDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     ComPtr<ID3D12Resource> tex3dProxy;
     CHECK(SUCCEEDED(ScarlettResource::Wrap(
         tex3d.Get(), reinterpret_cast<UINT64>(titleMem) + 12288ull, kPage - 12288ull, true,
-        IID_PPV_ARGS(tex3dProxy.GetAddressOf()), nullptr, &tex3dDesc)));
+        IID_PPV_ARGS(tex3dProxy.GetAddressOf()), nullptr, &scarlettTex3dDesc)));
     void* ptr3d = nullptr;
     CHECK(SUCCEEDED(tex3dProxy->Map(0u, nullptr, &ptr3d)));
     CHECK(ptr3d != nullptr && ptr3d != static_cast<char*>(titleMem) + 12288u);
@@ -3975,6 +4162,1575 @@ bool RunMappedTextureReadbackOracle(ID3D12Device& device)
     return true;
 }
 
+bool RunR23UmaMemOracle(ID3D12Device& device)
+{
+    // 0) ScarlettReadOnlyPageGuard::DisarmRangeForReadback must disarm without escalating
+    //    to kRoStateBackedOff or imposing a re-arm cooldown across repeated readback hits.
+    if (ScarlettReadOnlyPageGuard::IsEnabled()) {
+        auto& roGuard = ScarlettReadOnlyPageGuard::SharedInstance();
+        void* const rbPage = ::VirtualAlloc(nullptr, kPage, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        CHECK(rbPage != nullptr);
+        struct RbPageGuard {
+            void* p = nullptr;
+            ~RbPageGuard() noexcept { if (p) ::VirtualFree(p, 0u, MEM_RELEASE); }
+        } rbGuard{rbPage};
+        const uint64_t rbVa = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(rbPage));
+        for (int pass = 0; pass < 3; ++pass) {
+            uint64_t armedEp = 0ull;
+            CHECK(roGuard.TryArmPage(rbVa, 0ull, ScarlettReadOnlyPageGuard::kUnknownPfnSlot, armedEp));
+            CHECK(roGuard.QueryPageState(rbVa).armed);
+            roGuard.DisarmRangeForReadback(rbVa, kPage);
+            const auto st = roGuard.QueryPageState(rbVa);
+            CHECK(!st.armed && !st.backedOff && !st.faultCooldownActive && st.lastVehFaultEpoch <= armedEp);
+        }
+        roGuard.DisarmRange(rbVa, kPage);
+    }
+
+    // Real end-to-end GPU infrastructure exercising production ScarlettDevice::WrapScarlettResource ->
+    // ScarlettResource::Map/Unmap -> OnMappedTextureMapBegin/OnMappedTextureUnmapCommit ->
+    // ScarlettUmaUploader::UploadTextureNow -> D3D12 GPU CopyTextureRegion readback (ZERO mocks!).
+    ScarlettDevice titleDevice{};
+    titleDevice.desktop = &device;
+    titleDevice.umaUploader = ScarlettUmaUploader::Create(&device);
+    titleDevice.srvBacking = ScarlettSrvBackingResolver::Create(&device, nullptr);
+    CHECK(titleDevice.umaUploader != nullptr && titleDevice.srvBacking != nullptr);
+
+    const D3D12_COMMAND_QUEUE_DESC qDesc{
+        D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL, D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
+    ComPtr<ID3D12CommandQueue> queue;
+    CHECK(SUCCEEDED(device.CreateCommandQueue(&qDesc, IID_PPV_ARGS(queue.GetAddressOf()))));
+    ComPtr<ID3D12CommandAllocator> alloc;
+    CHECK(SUCCEEDED(device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(alloc.GetAddressOf()))));
+    ComPtr<ID3D12GraphicsCommandList> list;
+    CHECK(SUCCEEDED(device.CreateCommandList(
+        0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(list.GetAddressOf()))));
+    CHECK(SUCCEEDED(list->Close()));
+    ComPtr<ID3D12Fence> fence;
+    CHECK(SUCCEEDED(device.CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf()))));
+    HANDLE fenceEv = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    CHECK(fenceEv != nullptr);
+    struct EvGuard {
+        HANDLE h = nullptr;
+        ~EvGuard() noexcept { if (h) ::CloseHandle(h); }
+    } evGuard{fenceEv};
+    UINT64 fenceVal = 0ull;
+
+    const auto execAndWait = [&]() -> bool {
+        ID3D12CommandList* raw = list.Get();
+        queue->ExecuteCommandLists(1u, &raw);
+        ++fenceVal;
+        CHECK(SUCCEEDED(queue->Signal(fence.Get(), fenceVal)));
+        if (fence->GetCompletedValue() < fenceVal) {
+            CHECK(SUCCEEDED(fence->SetEventOnCompletion(fenceVal, fenceEv)));
+            CHECK(::WaitForSingleObject(fenceEv, 10000u) == WAIT_OBJECT_0);
+        }
+        return true;
+    };
+
+    const D3D12_HEAP_PROPERTIES defHeap{
+        D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    const D3D12_HEAP_PROPERTIES upHeap{
+        D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    const D3D12_HEAP_PROPERTIES rbHeap{
+        D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+
+    const auto seedGpuSub = [&](ID3D12Resource* tex, UINT sub, uint32_t word) -> bool {
+        const D3D12_RESOURCE_DESC nd = tex->GetDesc();
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+        UINT numRows = 0u;
+        UINT64 rowBytes = 0ull, totalBytes = 0ull;
+        device.GetCopyableFootprints(&nd, sub, 1u, 0ull, &fp, &numRows, &rowBytes, &totalBytes);
+        CHECK(totalBytes > 0ull && numRows > 0u && rowBytes >= 4ull);
+        ComPtr<ID3D12Resource> stg;
+        const D3D12_RESOURCE_DESC bd = BufferDesc(totalBytes);
+        CHECK(SUCCEEDED(device.CreateCommittedResource(
+            &upHeap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+            IID_PPV_ARGS(stg.GetAddressOf()))));
+        void* p = nullptr;
+        const D3D12_RANGE noRead{0u, 0u};
+        CHECK(SUCCEEDED(stg->Map(0u, &noRead, &p)) && p);
+        auto* bytes = static_cast<std::byte*>(p);
+        for (UINT r = 0u; r < numRows; ++r) {
+            auto* rowWords = reinterpret_cast<uint32_t*>(bytes + fp.Offset + static_cast<SIZE_T>(r) * fp.Footprint.RowPitch);
+            for (UINT x = 0u; x < fp.Footprint.Width; ++x) {
+                rowWords[x] = word;
+            }
+        }
+        stg->Unmap(0u, nullptr);
+
+        CHECK(SUCCEEDED(alloc->Reset()));
+        CHECK(SUCCEEDED(list->Reset(alloc.Get(), nullptr)));
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition = {tex, sub, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
+        list->ResourceBarrier(1u, &b);
+        D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+        dstLoc.pResource = tex;
+        dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        dstLoc.SubresourceIndex = sub;
+        D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+        srcLoc.pResource = stg.Get();
+        srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        srcLoc.PlacedFootprint = fp;
+        list->CopyTextureRegion(&dstLoc, 0u, 0u, 0u, &srcLoc, nullptr);
+        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+        list->ResourceBarrier(1u, &b);
+        CHECK(SUCCEEDED(list->Close()));
+        return execAndWait();
+    };
+
+    const auto verifyGpuSub = [&](ID3D12Resource* tex, UINT sub, uint32_t expectedWord) -> bool {
+        CHECK(SUCCEEDED(titleDevice.umaUploader->SyncPendingImmediateUploadsOnQueue(queue.Get())));
+        const D3D12_RESOURCE_DESC nd = tex->GetDesc();
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+        UINT numRows = 0u;
+        UINT64 rowBytes = 0ull, totalBytes = 0ull;
+        device.GetCopyableFootprints(&nd, sub, 1u, 0ull, &fp, &numRows, &rowBytes, &totalBytes);
+        CHECK(totalBytes > 0ull && numRows > 0u);
+        ComPtr<ID3D12Resource> rb;
+        const D3D12_RESOURCE_DESC bd = BufferDesc(totalBytes);
+        CHECK(SUCCEEDED(device.CreateCommittedResource(
+            &rbHeap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+            IID_PPV_ARGS(rb.GetAddressOf()))));
+
+        CHECK(SUCCEEDED(alloc->Reset()));
+        CHECK(SUCCEEDED(list->Reset(alloc.Get(), nullptr)));
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition = {tex, sub, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        list->ResourceBarrier(1u, &b);
+        D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+        dstLoc.pResource = rb.Get();
+        dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        dstLoc.PlacedFootprint = fp;
+        D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+        srcLoc.pResource = tex;
+        srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        srcLoc.SubresourceIndex = sub;
+        list->CopyTextureRegion(&dstLoc, 0u, 0u, 0u, &srcLoc, nullptr);
+        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+        list->ResourceBarrier(1u, &b);
+        CHECK(SUCCEEDED(list->Close()));
+        if (!execAndWait()) return false;
+
+        void* p = nullptr;
+        CHECK(SUCCEEDED(rb->Map(0u, nullptr, &p)) && p);
+        const auto* bytes = static_cast<const std::byte*>(p);
+        bool allOk = true;
+        for (UINT r = 0u; r < numRows && allOk; ++r) {
+            const auto* rowWords = reinterpret_cast<const uint32_t*>(
+                bytes + fp.Offset + static_cast<SIZE_T>(r) * fp.Footprint.RowPitch);
+            for (UINT x = 0u; x < fp.Footprint.Width; ++x) {
+                if (rowWords[x] != expectedWord) {
+                    std::fprintf(stderr,
+                        "FAIL R23 GPU readback sub=%u (%u,%u) got=0x%08X expected=0x%08X\n",
+                        sub, x, r, rowWords[x], expectedWord);
+                    allOk = false;
+                    break;
+                }
+            }
+        }
+        const D3D12_RANGE noWrite{0u, 0u};
+        rb->Unmap(0u, &noWrite);
+        return allOk;
+    };
+
+    const auto fillCpuSubLinear = [](
+        std::byte* base, const ScarlettTextureLayout& layout, UINT sub, uint32_t word) noexcept {
+        const UINT slice = sub / layout.mipLevels;
+        const UINT mip = sub % layout.mipLevels;
+        const auto& ml = layout.mips[mip];
+        const size_t subOff = static_cast<size_t>(slice) * layout.arrayStrideBytes + ml.offsetBytes;
+        for (UINT y = 0u; y < ml.heightElements; ++y) {
+            auto* row = reinterpret_cast<uint32_t*>(base + subOff + static_cast<size_t>(y) * ml.rowPitchBytes);
+            for (UINT x = 0u; x < ml.widthElements; ++x) {
+                row[x] = word;
+            }
+        }
+    };
+
+    const auto subByteRange = [](
+        const ScarlettTextureLayout& layout, UINT sub, UINT64& outOff, UINT64& outSpan) noexcept {
+        const UINT slice = sub / layout.mipLevels;
+        const UINT mip = sub % layout.mipLevels;
+        const auto& ml = layout.mips[mip];
+        outOff = static_cast<UINT64>(slice) * static_cast<UINT64>(layout.arrayStrideBytes) +
+                 static_cast<UINT64>(ml.offsetBytes);
+        outSpan = static_cast<UINT64>(layout.SubresourceBytes(ml));
+    };
+
+    // Build a 64x64 2-Mip x 2-Slice RGBA8 texture (4 subresources: (s0,m0)=0, (s0,m1)=1, (s1,m0)=2, (s1,m1)=3).
+    D3D12_RESOURCE_DESC nativeTexDesc{};
+    nativeTexDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    nativeTexDesc.Width = 64ull;
+    nativeTexDesc.Height = 64u;
+    nativeTexDesc.DepthOrArraySize = 2u;
+    nativeTexDesc.MipLevels = 2u;
+    nativeTexDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    nativeTexDesc.SampleDesc = {1u, 0u};
+    nativeTexDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    nativeTexDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+
+    D3D12_RESOURCE_DESC scarlettTexDesc = nativeTexDesc;
+    scarlettTexDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+    ScarlettTextureLayout layout4{};
+    CHECK(ComputeScarlettTextureLayout(scarlettTexDesc, layout4) == S_OK);
+    CHECK(layout4.mipLevels == 2u && layout4.slices == 2u && layout4.totalSizeBytes > 0u);
+    const SIZE_T backing4Bytes = ((layout4.totalSizeBytes + kPage - 1u) / kPage) * kPage;
+
+    struct VFreeGuard {
+        void* p = nullptr;
+        ~VFreeGuard() noexcept { if (p) ::VirtualFree(p, 0u, MEM_RELEASE); }
+    };
+
+    // 1) Subtest (i): Multi-Mip + Array Slice partial Map/Unmap preserves untouched Mips/Slices.
+    void* mem1 = ::VirtualAlloc(nullptr, backing4Bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(mem1 != nullptr);
+    VFreeGuard mem1Guard{mem1};
+    auto* bytes1 = static_cast<std::byte*>(mem1);
+
+    ComPtr<ID3D12Resource> natTex1, proxy1;
+    CHECK(SUCCEEDED(device.CreateCommittedResource(
+        &defHeap, D3D12_HEAP_FLAG_NONE, &nativeTexDesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+        IID_PPV_ARGS(natTex1.GetAddressOf()))));
+    CHECK(SUCCEEDED(ScarlettDevice::WrapScarlettResource(
+        &titleDevice, natTex1.Get(), mem1, backing4Bytes,
+        IID_PPV_ARGS(proxy1.GetAddressOf()), &scarlettTexDesc, true)));
+
+    CHECK(seedGpuSub(natTex1.Get(), 0u, 0xAA000001u));
+    CHECK(seedGpuSub(natTex1.Get(), 1u, 0xAA000002u));
+    CHECK(seedGpuSub(natTex1.Get(), 2u, 0xAA000003u));
+    CHECK(seedGpuSub(natTex1.Get(), 3u, 0xAA000004u));
+
+    // Pre-populate ALL 4 CPU subresources with conflicting values BEFORE Map.
+    fillCpuSubLinear(bytes1, layout4, 0u, 0xBB000001u);
+    fillCpuSubLinear(bytes1, layout4, 1u, 0xBB000002u);
+    fillCpuSubLinear(bytes1, layout4, 2u, 0xBB000003u);
+    fillCpuSubLinear(bytes1, layout4, 3u, 0xBB000004u);
+
+    UINT64 sub0Off = 0ull, sub0Span = 0ull, sub1Off = 0ull, sub1Span = 0ull;
+    UINT64 sub2Off = 0ull, sub2Span = 0ull, sub3Off = 0ull, sub3Span = 0ull;
+    subByteRange(layout4, 0u, sub0Off, sub0Span);
+    subByteRange(layout4, 1u, sub1Off, sub1Span);
+    subByteRange(layout4, 2u, sub2Off, sub2Span);
+    subByteRange(layout4, 3u, sub3Off, sub3Span);
+
+    auto& xcrdapi = srv_backing::XcrdapiDirtyRangeTracker::Instance();
+    const uint64_t epBeforeSub2 = xcrdapi.CurrentEpoch();
+
+    // (i-a) Map/Unmap ONLY Slice 1 Mip 0 (sub 2) -> ONLY sub 2 updates on GPU; subs 0,1,3 preserved!
+    void* mappedPtr = nullptr;
+    const D3D12_RANGE wrSub2{0u, static_cast<SIZE_T>(sub2Span)};
+    CHECK(SUCCEEDED(proxy1->Map(2u, nullptr, &mappedPtr)) && mappedPtr == mem1);
+    fillCpuSubLinear(bytes1, layout4, 2u, 0xCC222222u);
+    proxy1->Unmap(2u, &wrSub2);
+    CHECK(verifyGpuSub(natTex1.Get(), 0u, 0xAA000001u));
+    CHECK(verifyGpuSub(natTex1.Get(), 1u, 0xAA000002u));
+    CHECK(verifyGpuSub(natTex1.Get(), 2u, 0xCC222222u));
+    CHECK(verifyGpuSub(natTex1.Get(), 3u, 0xAA000004u));
+    const UINT64 mem1Va = static_cast<UINT64>(reinterpret_cast<uintptr_t>(mem1));
+    CHECK(xcrdapi.CurrentEpoch() > epBeforeSub2);
+    CHECK(xcrdapi.WasRangeWrittenSince(mem1Va + sub2Off, sub2Span, epBeforeSub2));
+
+    // (i-b) Explicit sub-0 byte range [0, 64) updates ONLY sub 0; subs 1,2,3 preserved!
+    const D3D12_RANGE wrSub0Small{0u, 64u};
+    CHECK(SUCCEEDED(proxy1->Map(0u, nullptr, &mappedPtr)) && mappedPtr == mem1);
+    fillCpuSubLinear(bytes1, layout4, 0u, 0xCC000000u);
+    proxy1->Unmap(0u, &wrSub0Small);
+    CHECK(verifyGpuSub(natTex1.Get(), 0u, 0xCC000000u));
+    CHECK(verifyGpuSub(natTex1.Get(), 1u, 0xAA000002u));
+    CHECK(verifyGpuSub(natTex1.Get(), 2u, 0xCC222222u));
+    CHECK(verifyGpuSub(natTex1.Get(), 3u, 0xAA000004u));
+
+    // (i-c) Explicit empty read-only range {0,0} on sub 1 MUST NOT upload!
+    const D3D12_RANGE emptyRange{0u, 0u};
+    CHECK(SUCCEEDED(proxy1->Map(1u, nullptr, &mappedPtr)) && mappedPtr == mem1);
+    fillCpuSubLinear(bytes1, layout4, 1u, 0xDEADBEEFu);
+    proxy1->Unmap(1u, &emptyRange);
+    CHECK(verifyGpuSub(natTex1.Get(), 1u, 0xAA000002u));
+
+    // (i-d) Unbounded Unmap(0, nullptr) after editing ONLY sub 0 MUST NOT upload untouched sub 1 (0xDEADBEEF)!
+    CHECK(SUCCEEDED(proxy1->Map(0u, nullptr, &mappedPtr)) && mappedPtr == mem1);
+    fillCpuSubLinear(bytes1, layout4, 0u, 0xDD000000u);
+    proxy1->Unmap(0u, nullptr);
+    CHECK(verifyGpuSub(natTex1.Get(), 0u, 0xDD000000u));
+    CHECK(verifyGpuSub(natTex1.Get(), 1u, 0xAA000002u));
+    CHECK(verifyGpuSub(natTex1.Get(), 2u, 0xCC222222u));
+    CHECK(verifyGpuSub(natTex1.Get(), 3u, 0xAA000004u));
+
+    // 2) Subtest (ii): Explicit CPU zero-fill overwrites stale non-zero GPU data vs unbacked streaming zero skip.
+    // (ii-a) Untouched zero sub 3 with Unmap(3, nullptr) MUST skip upload and preserve GPU 0xAA000004!
+    fillCpuSubLinear(bytes1, layout4, 3u, 0x00000000u);
+    CHECK(SUCCEEDED(proxy1->Map(3u, nullptr, &mappedPtr)) && mappedPtr == mem1);
+    proxy1->Unmap(3u, nullptr);
+    CHECK(verifyGpuSub(natTex1.Get(), 3u, 0xAA000004u));
+
+    // (ii-b) Explicit written range on zero-filled sub 3 MUST overwrite stale GPU 0xAA000004 with 0x00000000!
+    const D3D12_RANGE wrSub3{0u, static_cast<SIZE_T>(sub3Span)};
+    CHECK(SUCCEEDED(proxy1->Map(3u, nullptr, &mappedPtr)) && mappedPtr == mem1);
+    fillCpuSubLinear(bytes1, layout4, 3u, 0x00000000u);
+    proxy1->Unmap(3u, &wrSub3);
+    CHECK(verifyGpuSub(natTex1.Get(), 0u, 0xDD000000u));
+    CHECK(verifyGpuSub(natTex1.Get(), 1u, 0xAA000002u));
+    CHECK(verifyGpuSub(natTex1.Get(), 2u, 0xCC222222u));
+    CHECK(verifyGpuSub(natTex1.Get(), 3u, 0x00000000u));
+
+    // (ii-c) Transitioning previously CPU-uploaded non-zero sub 2 -> all-zero via Unmap(2, nullptr) MUST upload zeros!
+    CHECK(SUCCEEDED(proxy1->Map(2u, nullptr, &mappedPtr)) && mappedPtr == mem1);
+    fillCpuSubLinear(bytes1, layout4, 2u, 0x00000000u);
+    proxy1->Unmap(2u, nullptr);
+    CHECK(verifyGpuSub(natTex1.Get(), 2u, 0x00000000u));
+
+    // (ii-d) Unbacked MEM_RESERVE streaming page skip: Slice 0 is MEM_RESERVE (unbacked), Slice 1 is MEM_COMMIT.
+    D3D12_RESOURCE_DESC streamNativeDesc = nativeTexDesc;
+    streamNativeDesc.Width = 128ull;
+    streamNativeDesc.Height = 128u;
+    streamNativeDesc.DepthOrArraySize = 2u;
+    streamNativeDesc.MipLevels = 1u;
+    D3D12_RESOURCE_DESC streamScarlettDesc = streamNativeDesc;
+    streamScarlettDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ScarlettTextureLayout streamLayout{};
+    CHECK(ComputeScarlettTextureLayout(streamScarlettDesc, streamLayout) == S_OK);
+    CHECK(streamLayout.arrayStrideBytes == kPage && streamLayout.totalSizeBytes == 2u * kPage);
+
+    void* sparseMem = ::VirtualAlloc(nullptr, 2u * kPage, MEM_RESERVE, PAGE_NOACCESS);
+    CHECK(sparseMem != nullptr);
+    VFreeGuard sparseGuard{sparseMem};
+    // Commit ONLY Slice 1 [kPage .. 2*kPage), leaving Slice 0 [0 .. kPage) as MEM_RESERVE unbacked!
+    CHECK(::VirtualAlloc(static_cast<std::byte*>(sparseMem) + kPage, kPage, MEM_COMMIT, PAGE_READWRITE) != nullptr);
+
+    ComPtr<ID3D12Resource> natStreamTex, streamProxy;
+    CHECK(SUCCEEDED(device.CreateCommittedResource(
+        &defHeap, D3D12_HEAP_FLAG_NONE, &streamNativeDesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+        IID_PPV_ARGS(natStreamTex.GetAddressOf()))));
+    CHECK(SUCCEEDED(ScarlettDevice::WrapScarlettResource(
+        &titleDevice, natStreamTex.Get(), sparseMem, 2u * kPage,
+        IID_PPV_ARGS(streamProxy.GetAddressOf()), &streamScarlettDesc, true)));
+    CHECK(seedGpuSub(natStreamTex.Get(), 0u, 0x55550001u));
+    CHECK(seedGpuSub(natStreamTex.Get(), 1u, 0x55550002u));
+
+    // Unmap on unbacked MEM_RESERVE Slice 0 must NOT crash and must preserve GPU 0x55550001!
+    const D3D12_RANGE wrPage{0u, static_cast<SIZE_T>(kPage)};
+    CHECK(SUCCEEDED(streamProxy->Map(0u, nullptr, &mappedPtr)) && mappedPtr == sparseMem);
+    streamProxy->Unmap(0u, &wrPage);
+    CHECK(verifyGpuSub(natStreamTex.Get(), 0u, 0x55550001u));
+
+    // Map/Unmap on committed Slice 1 MUST upload 0x66660002 while unbacked Slice 0 stays 0x55550001!
+    CHECK(SUCCEEDED(streamProxy->Map(1u, nullptr, &mappedPtr)) && mappedPtr == sparseMem);
+    fillCpuSubLinear(static_cast<std::byte*>(sparseMem), streamLayout, 1u, 0x66660002u);
+    streamProxy->Unmap(1u, &wrPage);
+    CHECK(verifyGpuSub(natStreamTex.Get(), 0u, 0x55550001u));
+    CHECK(verifyGpuSub(natStreamTex.Get(), 1u, 0x66660002u));
+
+    // 3) Subtest (iii): Concurrent Map/Unmap across subresources and threads + nested Map/Unmap ranges.
+    void* memConc = ::VirtualAlloc(nullptr, backing4Bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(memConc != nullptr);
+    VFreeGuard memConcGuard{memConc};
+    auto* bytesConc = static_cast<std::byte*>(memConc);
+
+    ComPtr<ID3D12Resource> natConcTex, concProxy;
+    CHECK(SUCCEEDED(device.CreateCommittedResource(
+        &defHeap, D3D12_HEAP_FLAG_NONE, &nativeTexDesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+        IID_PPV_ARGS(natConcTex.GetAddressOf()))));
+    CHECK(SUCCEEDED(ScarlettDevice::WrapScarlettResource(
+        &titleDevice, natConcTex.Get(), memConc, backing4Bytes,
+        IID_PPV_ARGS(concProxy.GetAddressOf()), &scarlettTexDesc, true)));
+    CHECK(seedGpuSub(natConcTex.Get(), 0u, 0x11110000u));
+    CHECK(seedGpuSub(natConcTex.Get(), 1u, 0x11110001u));
+    CHECK(seedGpuSub(natConcTex.Get(), 2u, 0x11110002u));
+    CHECK(seedGpuSub(natConcTex.Get(), 3u, 0x11110003u));
+
+    std::atomic<int> startGate{0};
+    std::atomic<bool> t2Opened{false};
+    std::atomic<bool> t0DoneUnbounded{false};
+    std::atomic<bool> concOk{true};
+    std::thread threads[4];
+
+    // Thread 2 holds sub 2 mapped while Thread 0 runs Unmap(0, nullptr) (must NOT upload partial sub 2).
+    threads[2] = std::thread([&]() {
+        while (startGate.load(std::memory_order_acquire) == 0) {}
+        void* p = nullptr;
+        if (FAILED(concProxy->Map(2u, nullptr, &p)) || p != memConc) {
+            concOk.store(false, std::memory_order_relaxed);
+            t2Opened.store(true, std::memory_order_release);
+            return;
+        }
+        fillCpuSubLinear(bytesConc, layout4, 2u, 0xBAD22222u);
+        t2Opened.store(true, std::memory_order_release);
+        while (!t0DoneUnbounded.load(std::memory_order_acquire)) {}
+        fillCpuSubLinear(bytesConc, layout4, 2u, 0x72000002u);
+        const D3D12_RANGE wr{0u, static_cast<SIZE_T>(sub2Span)};
+        concProxy->Unmap(2u, &wr);
+    });
+    threads[0] = std::thread([&]() {
+        while (startGate.load(std::memory_order_acquire) == 0) {}
+        while (!t2Opened.load(std::memory_order_acquire)) {}
+        void* p = nullptr;
+        if (FAILED(concProxy->Map(0u, nullptr, &p)) || p != memConc) {
+            concOk.store(false, std::memory_order_relaxed);
+            t0DoneUnbounded.store(true, std::memory_order_release);
+            return;
+        }
+        fillCpuSubLinear(bytesConc, layout4, 0u, 0x70000000u);
+        concProxy->Unmap(0u, nullptr);
+        t0DoneUnbounded.store(true, std::memory_order_release);
+        for (uint32_t iter = 1u; iter <= 3u; ++iter) {
+            if (FAILED(concProxy->Map(0u, nullptr, &p)) || p != memConc) {
+                concOk.store(false, std::memory_order_relaxed);
+                return;
+            }
+            fillCpuSubLinear(bytesConc, layout4, 0u, 0x70000000u | iter);
+            const D3D12_RANGE wr{0u, static_cast<SIZE_T>(sub0Span)};
+            concProxy->Unmap(0u, &wr);
+        }
+    });
+    // Thread 1 tests nested Map(1)/Map(1) -> Unmap(1, &wr) -> Unmap(1, &emptyRange).
+    threads[1] = std::thread([&]() {
+        while (startGate.load(std::memory_order_acquire) == 0) {}
+        void* pA = nullptr;
+        void* pB = nullptr;
+        if (FAILED(concProxy->Map(1u, nullptr, &pA)) || FAILED(concProxy->Map(1u, nullptr, &pB)) ||
+            pA != memConc || pB != memConc) {
+            concOk.store(false, std::memory_order_relaxed);
+            return;
+        }
+        fillCpuSubLinear(bytesConc, layout4, 1u, 0x71000001u);
+        const D3D12_RANGE wr{0u, static_cast<SIZE_T>(sub1Span)};
+        concProxy->Unmap(1u, &wr);
+        concProxy->Unmap(1u, &emptyRange);
+    });
+    threads[3] = std::thread([&]() {
+        while (startGate.load(std::memory_order_acquire) == 0) {}
+        void* p = nullptr;
+        for (uint32_t iter = 0u; iter <= 3u; ++iter) {
+            if (FAILED(concProxy->Map(3u, nullptr, &p)) || p != memConc) {
+                concOk.store(false, std::memory_order_relaxed);
+                return;
+            }
+            fillCpuSubLinear(bytesConc, layout4, 3u, 0x73000000u | iter);
+            const D3D12_RANGE wr{0u, static_cast<SIZE_T>(sub3Span)};
+            concProxy->Unmap(3u, &wr);
+        }
+    });
+    startGate.store(1, std::memory_order_release);
+    for (auto& th : threads) th.join();
+    CHECK(concOk.load(std::memory_order_acquire));
+    CHECK(verifyGpuSub(natConcTex.Get(), 0u, 0x70000003u));
+    CHECK(verifyGpuSub(natConcTex.Get(), 1u, 0x71000001u));
+    CHECK(verifyGpuSub(natConcTex.Get(), 2u, 0x72000002u));
+    CHECK(verifyGpuSub(natConcTex.Get(), 3u, 0x73000003u));
+
+    // 4) Subtest (iv): GPU-owned subresource protection (no clobber from unbounded Unmap OR
+    //    from explicitWriteRange on an unrelated subresource; surgical ClearWrittenRange on whole-resource mark).
+    void* memGpu = ::VirtualAlloc(nullptr, backing4Bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(memGpu != nullptr);
+    VFreeGuard memGpuGuard{memGpu};
+    auto* bytesGpu = static_cast<std::byte*>(memGpu);
+
+    ComPtr<ID3D12Resource> natGpuTex, gpuProxy;
+    CHECK(SUCCEEDED(device.CreateCommittedResource(
+        &defHeap, D3D12_HEAP_FLAG_NONE, &nativeTexDesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+        IID_PPV_ARGS(natGpuTex.GetAddressOf()))));
+    CHECK(SUCCEEDED(ScarlettDevice::WrapScarlettResource(
+        &titleDevice, natGpuTex.Get(), memGpu, backing4Bytes,
+        IID_PPV_ARGS(gpuProxy.GetAddressOf()), &scarlettTexDesc, true)));
+    CHECK(seedGpuSub(natGpuTex.Get(), 0u, 0x90000000u));
+    CHECK(seedGpuSub(natGpuTex.Get(), 1u, 0x90000001u));
+    CHECK(seedGpuSub(natGpuTex.Get(), 2u, 0x90000002u));
+    CHECK(seedGpuSub(natGpuTex.Get(), 3u, 0x90000003u));
+
+    auto& gpuTracker = GpuWrittenResourceTracker::Instance();
+    struct TrackerRetireGuard {
+        ID3D12Resource* res = nullptr;
+        ~TrackerRetireGuard() noexcept {
+            if (res) GpuWrittenResourceTracker::Instance().RetireNativeResource(res);
+        }
+    } gpuTexRetire{natGpuTex.Get()};
+    gpuTracker.MarkWritten(natGpuTex.Get(), sub1Off, sub1Off + sub1Span);
+
+    // (iv-a) Unbounded Unmap(1, nullptr) on GPU-owned sub 1 MUST NOT overwrite GPU 0x90000001!
+    CHECK(SUCCEEDED(gpuProxy->Map(1u, nullptr, &mappedPtr)) && mappedPtr == memGpu);
+    fillCpuSubLinear(bytesGpu, layout4, 1u, 0xBAD00001u);
+    gpuProxy->Unmap(1u, nullptr);
+    CHECK(verifyGpuSub(natGpuTex.Get(), 1u, 0x90000001u));
+    CHECK(gpuTracker.IsRangeWritten(natGpuTex.Get(), sub1Off, sub1Span));
+
+    // (iv-b) Explicit written range on sub 0 spanning the WHOLE texture MUST upload CPU-owned subs 0,2
+    //        while NEVER bypassing GPU ownership on unrelated GPU-owned sub 1!
+    const D3D12_RANGE wrAll{0u, static_cast<SIZE_T>(layout4.totalSizeBytes)};
+    CHECK(SUCCEEDED(gpuProxy->Map(0u, nullptr, &mappedPtr)) && mappedPtr == memGpu);
+    fillCpuSubLinear(bytesGpu, layout4, 0u, 0x44440000u);
+    fillCpuSubLinear(bytesGpu, layout4, 1u, 0xBAD00001u);
+    fillCpuSubLinear(bytesGpu, layout4, 2u, 0x44440002u);
+    fillCpuSubLinear(bytesGpu, layout4, 3u, 0x44440003u);
+    gpuProxy->Unmap(0u, &wrAll);
+    CHECK(verifyGpuSub(natGpuTex.Get(), 0u, 0x44440000u));
+    CHECK(verifyGpuSub(natGpuTex.Get(), 1u, 0x90000001u));
+    CHECK(verifyGpuSub(natGpuTex.Get(), 2u, 0x44440002u));
+    CHECK(verifyGpuSub(natGpuTex.Get(), 3u, 0x44440003u));
+    CHECK(gpuTracker.IsRangeWritten(natGpuTex.Get(), sub1Off, sub1Span));
+
+    // (iv-c) Whole-resource GPU-written mark: explicit write directly on sub 0 reclaims ONLY sub 0,
+    //        leaving subs 1,2,3 GPU-owned and untouched!
+    CHECK(seedGpuSub(natGpuTex.Get(), 0u, 0x88000000u));
+    CHECK(seedGpuSub(natGpuTex.Get(), 1u, 0x88000001u));
+    CHECK(seedGpuSub(natGpuTex.Get(), 2u, 0x88000002u));
+    CHECK(seedGpuSub(natGpuTex.Get(), 3u, 0x88000003u));
+    gpuTracker.MarkWritten(natGpuTex.Get(), 0ull, UINT64_MAX);
+    const D3D12_RANGE wrSub0{0u, static_cast<SIZE_T>(sub0Span)};
+    CHECK(SUCCEEDED(gpuProxy->Map(0u, nullptr, &mappedPtr)) && mappedPtr == memGpu);
+    fillCpuSubLinear(bytesGpu, layout4, 0u, 0x55550000u);
+    gpuProxy->Unmap(0u, &wrSub0);
+    CHECK(verifyGpuSub(natGpuTex.Get(), 0u, 0x55550000u));
+    CHECK(verifyGpuSub(natGpuTex.Get(), 1u, 0x88000001u));
+    CHECK(verifyGpuSub(natGpuTex.Get(), 2u, 0x88000002u));
+    CHECK(verifyGpuSub(natGpuTex.Get(), 3u, 0x88000003u));
+    CHECK(!gpuTracker.IsRangeWritten(natGpuTex.Get(), sub0Off, sub0Span));
+    CHECK(gpuTracker.IsRangeWritten(natGpuTex.Get(), sub1Off, sub1Span));
+    CHECK(gpuTracker.IsRangeWritten(natGpuTex.Get(), sub2Off, sub2Span));
+    CHECK(gpuTracker.IsRangeWritten(natGpuTex.Get(), sub3Off, sub3Span));
+
+    // (iv-d) GPU render target (ALLOW_RENDER_TARGET) Map/Unmap MUST NEVER upload CPU bytes over GPU data!
+    D3D12_RESOURCE_DESC rtNativeDesc = nativeTexDesc;
+    rtNativeDesc.DepthOrArraySize = 1u;
+    rtNativeDesc.MipLevels = 1u;
+    rtNativeDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    D3D12_RESOURCE_DESC rtScarlettDesc = rtNativeDesc;
+    rtScarlettDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ComPtr<ID3D12Resource> natRtTex, rtProxy;
+    CHECK(SUCCEEDED(device.CreateCommittedResource(
+        &defHeap, D3D12_HEAP_FLAG_NONE, &rtNativeDesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+        IID_PPV_ARGS(natRtTex.GetAddressOf()))));
+    CHECK(SUCCEEDED(ScarlettDevice::WrapScarlettResource(
+        &titleDevice, natRtTex.Get(), memGpu, kPage,
+        IID_PPV_ARGS(rtProxy.GetAddressOf()), &rtScarlettDesc, true)));
+    CHECK(seedGpuSub(natRtTex.Get(), 0u, 0x77777777u));
+    std::memset(memGpu, 0x33, kPage);
+    CHECK(SUCCEEDED(rtProxy->Map(0u, &emptyRange, &mappedPtr)) && mappedPtr == memGpu);
+    rtProxy->Unmap(0u, &wrPage);
+    CHECK(verifyGpuSub(natRtTex.Get(), 0u, 0x77777777u));
+
+    std::puts("PASS: R23 UMA memory end-to-end GPU oracle (DisarmRangeForReadback, partial multi-Mip/Slice Map/Unmap, explicit zero-fill vs MEM_RESERVE/streaming skip, concurrent subresource Map/Unmap, GPU-owned subresource protection) verified");
+    return true;
+}
+
+bool RunR24PlacedPoolOracle(ID3D12Device& device) noexcept {
+    auto& pool = srv_backing::PlacedUmaTextureHeapPool::Instance();
+    pool.ReleaseForDevice(&device);
+    CHECK(pool.LiveHeapCapacityBytes() == 0ull);
+
+    // 1. Small 16x16 RGBA8 textures: verify 4 KiB small placement when supported by hardware
+    //    and lowest-index packing into a single 4 MiB small heap.
+    D3D12_RESOURCE_DESC smallDesc{};
+    smallDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    smallDesc.Alignment = 0ull;
+    smallDesc.Width = 16ull;
+    smallDesc.Height = 16u;
+    smallDesc.DepthOrArraySize = 1u;
+    smallDesc.MipLevels = 1u;
+    smallDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    smallDesc.SampleDesc = {1u, 0u};
+    smallDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    smallDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+
+    D3D12_RESOURCE_DESC probeSmallDesc = smallDesc;
+    probeSmallDesc.Alignment = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
+    const auto defInfo = device.GetResourceAllocationInfo(0u, 1u, &smallDesc);
+    const auto smallInfo = device.GetResourceAllocationInfo(0u, 1u, &probeSmallDesc);
+    const bool hwSupports4k =
+        smallInfo.SizeInBytes > 0ull &&
+        smallInfo.SizeInBytes != UINT64_MAX &&
+        smallInfo.Alignment == D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT &&
+        smallInfo.SizeInBytes < defInfo.SizeInBytes;
+
+    std::vector<ComPtr<ID3D12Resource>> evictableSmall;
+    evictableSmall.reserve(16u);
+    for (size_t i = 0u; i < 16u; ++i) {
+        ComPtr<ID3D12Resource> tex;
+        bool needsZero = false;
+        UINT64 placedBytes = 0ull;
+        CHECK(pool.TryCreatePlacedTexture(
+            &device, smallDesc, tex, &defInfo, &needsZero, /*isPinned=*/false, &placedBytes) == S_OK);
+        CHECK(tex != nullptr);
+        if (hwSupports4k) {
+            CHECK(placedBytes < D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
+            CHECK((placedBytes & (D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT - 1ull)) == 0ull);
+            CHECK(tex->GetDesc().Alignment == D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT);
+        } else {
+            CHECK(placedBytes == D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
+        }
+        evictableSmall.push_back(std::move(tex));
+    }
+    const UINT64 expectedSmallHeapBytes = hwSupports4k
+        ? srv_backing::kPlacedUmaSmallPoolHeapBytes
+        : srv_backing::kPlacedUmaPoolHeapBytes;
+    CHECK(pool.LiveHeapCapacityBytes() == expectedSmallHeapBytes);
+
+    // 2. Pinned vs evictable 64 KiB pool segregation: pinned textures MUST live in a separate
+    //    heap so releasing all evictable textures reclaims 100% of evictable heap capacity.
+    D3D12_RESOURCE_DESC largeDesc{};
+    largeDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    largeDesc.Alignment = 0ull;
+    largeDesc.Width = 512ull;
+    largeDesc.Height = 512u;
+    largeDesc.DepthOrArraySize = 1u;
+    largeDesc.MipLevels = 1u;
+    largeDesc.Format = DXGI_FORMAT_BC7_UNORM;
+    largeDesc.SampleDesc = {1u, 0u};
+    largeDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    largeDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    const auto largeInfo = device.GetResourceAllocationInfo(0u, 1u, &largeDesc);
+
+    ComPtr<ID3D12Resource> pinnedTex;
+    UINT64 pinnedPlacedBytes = 0ull;
+    CHECK(pool.TryCreatePlacedTexture(
+        &device, largeDesc, pinnedTex, &largeInfo, nullptr, /*isPinned=*/true, &pinnedPlacedBytes) == S_OK);
+    CHECK(pinnedTex != nullptr && pinnedPlacedBytes >= 256ull * 1024ull);
+
+    std::vector<ComPtr<ID3D12Resource>> evictableLarge;
+    evictableLarge.reserve(4u);
+    for (size_t i = 0u; i < 4u; ++i) {
+        ComPtr<ID3D12Resource> tex;
+        UINT64 placedBytes = 0ull;
+        CHECK(pool.TryCreatePlacedTexture(
+            &device, largeDesc, tex, &largeInfo, nullptr, /*isPinned=*/false, &placedBytes) == S_OK);
+        CHECK(tex != nullptr && placedBytes == pinnedPlacedBytes);
+        evictableLarge.push_back(std::move(tex));
+    }
+
+    const UINT64 expectedCombinedBytes =
+        expectedSmallHeapBytes +
+        srv_backing::kPlacedUmaPinnedPoolHeapBytes +
+        (hwSupports4k ? srv_backing::kPlacedUmaPoolHeapBytes : 0ull);
+    CHECK(pool.LiveHeapCapacityBytes() == expectedCombinedBytes);
+
+    // Drop ALL evictable textures (both small-4K and 64K) and prune: ONLY pinned 8 MiB heap remains!
+    evictableSmall.clear();
+    evictableLarge.clear();
+    pool.PruneExpired(&device);
+    CHECK(pool.LiveHeapCapacityBytes() == srv_backing::kPlacedUmaPinnedPoolHeapBytes);
+
+    // Drop pinned texture and prune: 0 live heap capacity!
+    pinnedTex.Reset();
+    pool.PruneExpired(&device);
+    CHECK(pool.LiveHeapCapacityBytes() == 0ull);
+
+    std::printf("PASS: R24 PlacedUmaTextureHeapPool oracle (hwSupports4k=%d, 4K small placement, pinned/evictable isolation, full heap reclaim) verified\n",
+                hwSupports4k ? 1 : 0);
+    return true;
+}
+
+bool RunR25HardSrvCeilingOracle(ID3D12Device& device) noexcept {
+    // 1. Verify R25 dead-pool and XSS high-private-commit constants.
+    CHECK(srv_backing::kDefaultMaxDeadPoolBytes == 24ull * 1024ull * 1024ull);
+    CHECK(ScarlettVramBudget::kXssHighCommitPrivateTriggerBytes == 9728ull * 1024ull * 1024ull);
+    CHECK(ScarlettVramBudget::kXssHighCommitSrvSoftTargetBytes == 1450ull * 1024ull * 1024ull);
+
+    // 2. Verify EnforceHardSrvTextureCeiling + hardCeiling=true TrimUmaTexturesTo bypass
+    //    the 250 ms cold-trim cooldown and 16-frame recency window during rapid burst creation.
+    constexpr UINT64 kHardCapBytes = 32ull * 1024ull * 1024ull;
+    constexpr UINT64 kTexBytes = 1024ull * 1024ull; // 512x512 RGBA8 = 1 MiB
+    constexpr UINT kBurstCount = 20u;
+    constexpr SIZE_T kTotalUmaBytes = static_cast<SIZE_T>(kTexBytes) * (kBurstCount * 2u);
+
+    void* rawUma = ::VirtualAlloc(nullptr, kTotalUmaBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(rawUma != nullptr);
+    struct VFreeGuardLocal {
+        void* p = nullptr;
+        ~VFreeGuardLocal() noexcept { if (p) ::VirtualFree(p, 0u, MEM_RELEASE); }
+    } umaGuard{rawUma};
+    std::memset(rawUma, 0x5A, kTotalUmaBytes);
+    const UINT64 baseTitleVa = static_cast<UINT64>(reinterpret_cast<std::uintptr_t>(rawUma));
+
+    auto reg = ScarlettResourceAddressRegistry::Create();
+    CHECK(reg != nullptr);
+    auto resolver = ScarlettSrvBackingResolver::Create(&device, reg);
+    CHECK(resolver != nullptr);
+    resolver->SetMaxUmaTextureBytes(kHardCapBytes);
+    resolver->SetTextureUploader(
+        [](void*, ID3D12Device&, ID3D12Resource&, const D3D12_RESOURCE_DESC&, const void*) noexcept -> HRESULT {
+            return S_OK;
+        },
+        nullptr);
+
+    const auto materializeTex = [&](UINT idx) -> bool {
+        ScarlettSrvBackingResolver::DeferredUmaTextureDesc d{};
+        d.isDeferred = true;
+        d.titleAddr = baseTitleVa + static_cast<UINT64>(idx) * kTexBytes;
+        d.backingBytes = kTexBytes;
+        d.scarlettDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        d.scarlettDesc.Width = 512ull;
+        d.scarlettDesc.Height = 512u;
+        d.scarlettDesc.DepthOrArraySize = 1u;
+        d.scarlettDesc.MipLevels = 1u;
+        d.scarlettDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        d.scarlettDesc.SampleDesc = {1u, 0u};
+        d.scarlettDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        d.scarlettDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+        d.createFmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+        d.viewFmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+        d.expectedDim = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        d.viewDim = D3D12_SRV_DIMENSION_TEXTURE2D;
+        d.width = 512u;
+        d.height = 512u;
+        d.depthOrArray = 1u;
+        d.mipLevels = 1u;
+        d.srvMipLevels = 1u;
+        ComPtr<ID3D12Resource> tex;
+        const HRESULT hr = resolver->MaterializeDeferredUmaTextureAndUpload(d, tex);
+        return SUCCEEDED(hr) && tex != nullptr;
+    };
+
+    auto& recency = srv_backing::UmaTextureRecencyTracker::Instance();
+    const UINT64 baseFrame = recency.CurrentFrame() + 100ull;
+
+    // Frame F: create 20 x 1 MiB textures (20 MiB <= 32 MiB cap).
+    recency.UpdateCurrentFrame(baseFrame);
+    for (UINT i = 0u; i < kBurstCount; ++i) {
+        CHECK(materializeTex(i));
+    }
+    CHECK(resolver->LiveUmaTextureBytes() >= kBurstCount * kTexBytes);
+    CHECK(resolver->LiveUmaTextureBytes() <= kHardCapBytes);
+
+    // Frame F+1 (< 5 ms later, inside 250 ms cooldown and < 16-frame window):
+    // burst 20 MORE x 1 MiB textures (40 MiB cumulative > 32 MiB cap).
+    // Hard ceiling MUST hold after every single allocation.
+    recency.UpdateCurrentFrame(baseFrame + 1ull);
+    for (UINT i = 0u; i < kBurstCount; ++i) {
+        CHECK(materializeTex(kBurstCount + i));
+        CHECK(resolver->LiveUmaTextureBytes() <= kHardCapBytes);
+    }
+    const auto burstStats = resolver->SnapshotStats();
+    CHECK(burstStats.umaTextureEvictions >= 8ull);
+
+    // Frame F+2: consecutive back-to-back hardCeiling=true trims within < 1 ms must both run.
+    recency.UpdateCurrentFrame(baseFrame + 2ull);
+    const UINT64 trimmed1 = resolver->TrimUmaTexturesTo(16ull * 1024ull * 1024ull, /*hardCeiling=*/true);
+    CHECK(trimmed1 > 0ull);
+    CHECK(resolver->LiveUmaTextureBytes() <= 16ull * 1024ull * 1024ull);
+
+    const UINT64 trimmed2 = resolver->TrimUmaTexturesTo(8ull * 1024ull * 1024ull, /*hardCeiling=*/true);
+    CHECK(trimmed2 > 0ull);
+    CHECK(resolver->LiveUmaTextureBytes() <= 8ull * 1024ull * 1024ull);
+
+    resolver->Clear();
+    srv_backing::PlacedUmaTextureHeapPool::Instance().ReleaseForDevice(&device);
+    std::puts("PASS: R25 hard srvTex ceiling burst-eviction, cooldown bypass, dead-pool cap & high-commit constants verified");
+    return true;
+}
+
+bool RunR25dSmallMetaAndSparseVictimOracle(ID3D12Device& device) {
+    using namespace pc_compat;
+    auto registry = ScarlettResourceAddressRegistry::Create();
+    auto resolver = ScarlettSrvBackingResolver::Create(&device, registry);
+    CHECK(resolver != nullptr);
+
+    constexpr SIZE_T kRotBufBytes = 1280u * 1024u;
+    constexpr SIZE_T kTotalRegionBytes = 6u * 1024u * 1024u;
+    constexpr uint32_t kSlicesPerSlab = 3u;
+    constexpr uint32_t kStaticL0SlabCap = 48u;
+    constexpr uint32_t kGeneralSlabs = kStaticL0SlabCap - 1u; // 1 small-meta + 47 general = 48 (192 MiB)
+    constexpr uint32_t kPinnedBootSlabs = 24u;
+    constexpr uint32_t kDenseInvGenIdx = kPinnedBootSlabs;       // oldest non-pinned general slab (invBytes > 0, dense)
+    constexpr uint32_t kSparseGenIdx = kPinnedBootSlabs + 6u;    // newer non-pinned general slab (invBytes == 0, sparse)
+
+    auto* const mem = static_cast<std::byte*>(
+        VirtualAlloc(nullptr, kTotalRegionBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    CHECK(mem != nullptr);
+    struct R25dCleanupGuard {
+        std::shared_ptr<ScarlettSrvBackingResolver> res;
+        void* p = nullptr;
+        ~R25dCleanupGuard() noexcept {
+            if (res) {
+                res->SetLiveNativeViewCountsCallback(nullptr, nullptr);
+                res->SetTextureEvictionCallback(nullptr, nullptr);
+                res->Clear();
+            }
+            if (p) ::VirtualFree(p, 0u, MEM_RELEASE);
+        }
+    } cleanupGuard{resolver, mem};
+    for (SIZE_T i = 0u; i < kTotalRegionBytes; i += 64u) {
+        mem[i] = static_cast<std::byte>((i >> 6u) & 0xFFu);
+    }
+
+    const UINT64 baseVa = static_cast<UINT64>(reinterpret_cast<std::uintptr_t>(mem));
+    const UINT64 vaGeneral = baseVa;
+    const UINT64 vaSparse[3] = {
+        baseVa + kRotBufBytes,
+        baseVa + 2ull * kRotBufBytes,
+        baseVa + 3ull * kRotBufBytes,
+    };
+    const UINT64 vaMeta = baseVa + 5ull * 1024ull * 1024ull;
+    const std::pair<UINT64, UINT64> generalRange{vaGeneral, vaGeneral + kRotBufBytes};
+
+    std::vector<ComPtr<ID3D12Resource>> keptSlabs;
+    struct R25dProbeCtx {
+        std::vector<ComPtr<ID3D12Resource>>* kept = nullptr;
+        ID3D12Resource* metaSlab = nullptr;
+        ID3D12Resource* sparseSlab = nullptr;
+        std::vector<ID3D12Resource*> evicted;
+    } probeCtx{&keptSlabs, nullptr, nullptr, {}};
+
+    resolver->Clear();
+    resolver->SetTextureEvictionCallback(
+        [](void* raw, ID3D12Resource* res) {
+            auto* p = static_cast<R25dProbeCtx*>(raw);
+            if (!p || !res) return;
+            p->evicted.push_back(res);
+            if (p->kept) {
+                for (auto& k : *p->kept) {
+                    if (k.Get() == res) k.Reset();
+                }
+            }
+        },
+        &probeCtx);
+    resolver->SetLiveNativeViewCountsCallback(
+        [](void* raw, const ID3D12Resource* res, uint32_t& outDirect, uint32_t& outTotal) noexcept -> bool {
+            const auto* p = static_cast<const R25dProbeCtx*>(raw);
+            if (!p || !res) return false;
+            if (res == p->metaSlab) {
+                outDirect = 1u;
+                outTotal = 1u;
+                return true;
+            }
+            if (res == p->sparseSlab) {
+                outDirect = 1u;
+                outTotal = 1u;
+                return true;
+            }
+            outDirect = kSlicesPerSlab;
+            outTotal = kSlicesPerSlab;
+            return true;
+        },
+        &probeCtx);
+
+    const auto decodeRaw = [&](UINT64 addr, UINT numDwords, ComPtr<ID3D12Resource>& outRes) -> bool {
+        D3D12_RESOURCE_DESC resDesc{};
+        resDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        resDesc.Width = static_cast<UINT64>(numDwords) * 4ull;
+        resDesc.Height = 1u;
+        resDesc.DepthOrArraySize = 1u;
+        resDesc.MipLevels = 1u;
+        resDesc.SampleDesc = {1u, 0u};
+        resDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+        std::array<std::byte, 64u> viewBuf{};
+        const auto writeU32 = [&](size_t off, UINT v) { std::memcpy(viewBuf.data() + off, &v, sizeof(v)); };
+        const auto writeU64 = [&](size_t off, UINT64 v) { std::memcpy(viewBuf.data() + off, &v, sizeof(v)); };
+        writeU32(0x00u, static_cast<UINT>(DXGI_FORMAT_R32_TYPELESS));
+        writeU32(0x04u, static_cast<UINT>(D3D12_SRV_DIMENSION_BUFFER));
+        writeU32(0x08u, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
+        writeU64(0x10u, 0ull);
+        writeU32(0x18u, numDwords);
+        writeU32(0x1Cu, 0u);
+        writeU32(0x20u, static_cast<UINT>(D3D12_BUFFER_SRV_FLAG_RAW));
+        writeU64(0x28u, addr);
+
+        ScarlettDescriptorBridge::NativeSrv srv{};
+        const HRESULT hr = srv_backing::DecodeWithTrustedOption(
+            *resolver, &resDesc, sizeof(resDesc), viewBuf.data(), viewBuf.size(),
+            srv, nullptr, nullptr, /*trustedLocalBuffer=*/true, /*allowUmaBufferSlab=*/true);
+        outRes = std::move(srv.resource);
+        return SUCCEEDED(hr) && outRes != nullptr;
+    };
+
+    const auto decodeGeneralFresh = [&](uint32_t tag, ComPtr<ID3D12Resource>& outRes) -> bool {
+        std::memcpy(mem, &tag, sizeof(tag));
+        srv_backing::InvalidateUmaBufferSlabPoolRanges(&generalRange, 1u);
+        return decodeRaw(vaGeneral, static_cast<UINT>(kRotBufBytes / 4u), outRes);
+    };
+
+    // 1) Small static metadata buffers (16 B, like %51) pack into a dedicated small-meta slab
+    //    strictly isolated from general (> 4 KiB) static slabs.
+    ComPtr<ID3D12Resource> meta1, meta2;
+    CHECK(decodeRaw(vaMeta + 0ull, 4u, meta1));
+    CHECK(decodeRaw(vaMeta + 64ull, 4u, meta2));
+    CHECK(meta1.Get() == meta2.Get());
+    probeCtx.metaSlab = meta1.Get();
+
+    // 2) Fill remaining 47 static L0 slabs (48/48 total = 192 MiB ceiling, 0 extra VRAM).
+    //    General slab kSparseGenIdx uses 3 disjoint un-invalidated slices (invBytes == 0, liveDirect == 1 -> tier 3);
+    //    older general slab kDenseInvGenIdx uses vaGeneral (invBytes > 0, liveDirect == 3 -> tier 4).
+    std::vector<ID3D12Resource*> genSlabPtrs(kGeneralSlabs, nullptr);
+    for (uint32_t g = 0u; g < kGeneralSlabs; ++g) {
+        for (uint32_t s = 0u; s < kSlicesPerSlab; ++s) {
+            ComPtr<ID3D12Resource> r;
+            if (g == kSparseGenIdx) {
+                CHECK(decodeRaw(vaSparse[s], static_cast<UINT>(kRotBufBytes / 4u), r));
+            } else {
+                CHECK(decodeGeneralFresh(0x5000u + g * kSlicesPerSlab + s, r));
+            }
+            CHECK(r.Get() != meta1.Get());
+            if (s == 0u) {
+                genSlabPtrs[g] = r.Get();
+            }
+            keptSlabs.push_back(std::move(r));
+        }
+    }
+    ID3D12Resource* const denseInvSlabPtr = genSlabPtrs[kDenseInvGenIdx];
+    ID3D12Resource* const sparseSlabPtr = genSlabPtrs[kSparseGenIdx];
+    CHECK(denseInvSlabPtr != nullptr && sparseSlabPtr != nullptr && denseInvSlabPtr != sparseSlabPtr);
+    probeCtx.sparseSlab = sparseSlabPtr;
+
+    const auto atFull = srv_backing::SnapshotUmaBufferSlabPoolStats();
+    CHECK(atFull.liveStaticSlabs == kStaticL0SlabCap);
+    CHECK(atFull.liveStaticL0Bytes == 192ull * 1024ull * 1024ull);
+    CHECK(atFull.staticRotated == 0ull);
+    CHECK(atFull.staticCapSpills == 0ull);
+
+    const auto wasEvicted = [&](ID3D12Resource* ptr) -> bool {
+        for (ID3D12Resource* e : probeCtx.evicted) {
+            if (e == ptr) return true;
+        }
+        return false;
+    };
+    const auto flushColdDetached = [&]() {
+        srv_backing::FlushUmaBufferSlabPoolDetachedForOwner(resolver.get(), 0ull);
+        srv_backing::FlushUmaBufferSlabPoolDetachedForOwner(resolver.get(), 0ull);
+        ::Sleep(160u);
+        srv_backing::FlushUmaBufferSlabPoolDetachedForOwner(resolver.get(), 0ull);
+    };
+
+    // 3) Age all slabs > 2000 ms, then trigger cold static rotation #1:
+    //    - Small-meta slab (meta1) MUST be skipped (immune while liveDirect > 0).
+    //    - Sparse compactable slab (kSparseGenIdx, tier 3) MUST be chosen ahead of older
+    //      dense invalidated slab (kDenseInvGenIdx, tier 4).
+    ::Sleep(2050u);
+    for (uint32_t j = 0u; j < kSlicesPerSlab; ++j) {
+        ComPtr<ID3D12Resource> rot;
+        CHECK(decodeGeneralFresh(0x7000u + j, rot));
+        CHECK(rot.Get() != meta1.Get());
+        keptSlabs.push_back(std::move(rot));
+    }
+    flushColdDetached();
+    const auto afterRot1 = srv_backing::SnapshotUmaBufferSlabPoolStats();
+    CHECK(afterRot1.staticRotated == 1ull);
+    CHECK(afterRot1.detachedStaticSlabs == 0ull);
+    CHECK(!wasEvicted(meta1.Get()));
+    CHECK(wasEvicted(sparseSlabPtr));
+    CHECK(!wasEvicted(denseInvSlabPtr));
+
+    // 4) Late 16 B metadata SRV at full 48/48 static ceiling still packs cleanly into meta1
+    //    with zero rotations and zero spills.
+    ComPtr<ID3D12Resource> meta3;
+    CHECK(decodeRaw(vaMeta + 128ull, 4u, meta3));
+    CHECK(meta3.Get() == meta1.Get());
+    const auto afterMeta3 = srv_backing::SnapshotUmaBufferSlabPoolStats();
+    CHECK(afterMeta3.staticRotated == 1ull);
+    CHECK(afterMeta3.staticCapSpills == 0ull);
+
+    // 5) Once all live views on meta1 drop (COM exclusive ownership), next general allocation
+    //    reclaims the dead small-meta slab in-place with zero leak and zero extra rotation.
+    const uint64_t reclBefore = afterMeta3.staticReclaimed;
+    meta1.Reset();
+    meta2.Reset();
+    meta3.Reset();
+    ComPtr<ID3D12Resource> postRecl;
+    CHECK(decodeGeneralFresh(0x7100u, postRecl));
+    const auto afterRecl = srv_backing::SnapshotUmaBufferSlabPoolStats();
+    CHECK(afterRecl.staticReclaimed > reclBefore);
+    CHECK(afterRecl.staticRotated == 1ull);
+
+    keptSlabs.clear();
+    postRecl.Reset();
+    std::puts("PASS: R25d small-metadata slab isolation, pinned immunity, sparse-first victim selection & dead-slab reclamation verified");
+    return true;
+}
+
+bool RunR26PerfAndHeroSafetyOracle(ID3D12Device& device) {
+    using namespace pc_compat;
+    auto registry = ScarlettResourceAddressRegistry::Create();
+    auto resolver = ScarlettSrvBackingResolver::Create(&device, registry);
+    CHECK(resolver != nullptr);
+
+    constexpr SIZE_T kRotBufBytes = 1280u * 1024u;
+    constexpr SIZE_T kHeroBufBytes = 2560u * 1024u;
+    constexpr SIZE_T kHeroSmallBytes = 128u * 1024u;
+    constexpr SIZE_T kTotalRegionBytes = 12u * 1024u * 1024u;
+    constexpr uint32_t kSlicesPerSlab = 3u;
+    constexpr uint32_t kStaticL0SlabCap = 48u;
+    constexpr uint32_t kPinnedBootSlabs = 24u;
+    constexpr uint32_t kHeroIdx = kPinnedBootSlabs + 2u;       // older slab: 1x 2.5 MiB + 4x 128 KiB, liveDirect=1
+    constexpr uint32_t kTrueSparseIdx = kPinnedBootSlabs + 6u; // newer slab: 3x 1.25 MiB, liveDirect=1
+
+    auto* const mem = static_cast<std::byte*>(
+        VirtualAlloc(nullptr, kTotalRegionBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    CHECK(mem != nullptr);
+    struct R26CleanupGuard {
+        std::shared_ptr<ScarlettSrvBackingResolver> res;
+        void* p = nullptr;
+        ~R26CleanupGuard() noexcept {
+            if (res) {
+                res->SetLiveNativeViewCountsCallback(nullptr, nullptr);
+                res->SetTextureEvictionCallback(nullptr, nullptr);
+                res->Clear();
+            }
+            if (p) ::VirtualFree(p, 0u, MEM_RELEASE);
+        }
+    } cleanupGuard{resolver, mem};
+    for (SIZE_T i = 0u; i < kTotalRegionBytes; i += 64u) {
+        mem[i] = static_cast<std::byte>(((i >> 6u) * 37u + 11u) & 0xFFu);
+    }
+
+    const UINT64 baseVa = static_cast<UINT64>(reinterpret_cast<std::uintptr_t>(mem));
+    const UINT64 vaGeneral = baseVa;                                  // 1280 KiB
+    const UINT64 vaHero = baseVa + 2ull * 1024ull * 1024ull;          // 2560 KiB
+    const UINT64 vaHeroSmallBase = baseVa + 5ull * 1024ull * 1024ull; // 4 x 128 KiB
+    const UINT64 vaSparse[3] = {
+        baseVa + 6ull * 1024ull * 1024ull,
+        baseVa + 6ull * 1024ull * 1024ull + kRotBufBytes,
+        baseVa + 6ull * 1024ull * 1024ull + 2ull * kRotBufBytes,
+    };
+    const UINT64 vaSlidePage = baseVa + 10ull * 1024ull * 1024ull;    // 64 KiB
+    const UINT64 vaGrowPage = vaSlidePage + 65536ull;                 // 64 KiB
+    const UINT64 vaLargeRing = vaSlidePage + 256ull * 1024ull;        // 256 KiB
+    const std::pair<UINT64, UINT64> generalRange{vaGeneral, vaGeneral + kRotBufBytes};
+
+    const auto decodeRaw = [&](UINT64 addr, UINT numDwords, ComPtr<ID3D12Resource>& outRes) -> bool {
+        D3D12_RESOURCE_DESC resDesc{};
+        resDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        resDesc.Width = static_cast<UINT64>(numDwords) * 4ull;
+        resDesc.Height = 1u;
+        resDesc.DepthOrArraySize = 1u;
+        resDesc.MipLevels = 1u;
+        resDesc.SampleDesc = {1u, 0u};
+        resDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+        std::array<std::byte, 64u> viewBuf{};
+        const auto writeU32 = [&](size_t off, UINT v) { std::memcpy(viewBuf.data() + off, &v, sizeof(v)); };
+        const auto writeU64 = [&](size_t off, UINT64 v) { std::memcpy(viewBuf.data() + off, &v, sizeof(v)); };
+        writeU32(0x00u, static_cast<UINT>(DXGI_FORMAT_R32_TYPELESS));
+        writeU32(0x04u, static_cast<UINT>(D3D12_SRV_DIMENSION_BUFFER));
+        writeU32(0x08u, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
+        writeU64(0x10u, 0ull);
+        writeU32(0x18u, numDwords);
+        writeU32(0x1Cu, 0u);
+        writeU32(0x20u, static_cast<UINT>(D3D12_BUFFER_SRV_FLAG_RAW));
+        writeU64(0x28u, addr);
+
+        ScarlettDescriptorBridge::NativeSrv srv{};
+        const HRESULT hr = srv_backing::DecodeWithTrustedOption(
+            *resolver, &resDesc, sizeof(resDesc), viewBuf.data(), viewBuf.size(),
+            srv, nullptr, nullptr, /*trustedLocalBuffer=*/true, /*allowUmaBufferSlab=*/true);
+        outRes = std::move(srv.resource);
+        return SUCCEEDED(hr) && outRes != nullptr;
+    };
+
+    // 1) Sliding-offset & variable-size partial-overlap transient ring detection:
+    //    must route mutated overlapping windows directly to dynamicSlabs_ (mDyn += 1, mStat += 0)
+    //    both inside a single 64 KiB page and across > 64 KiB LargeStaticSpan buffers.
+    resolver->Clear();
+    {
+        ComPtr<ID3D12Resource> s0, s1;
+        CHECK(decodeRaw(vaSlidePage + 0ull, 4096u / 4u, s0));
+        const auto preSlide = srv_backing::SnapshotUmaBufferSlabPoolStats();
+        mem[(vaSlidePage - baseVa) + 2048ull] ^= std::byte{0xFFu};
+        CHECK(decodeRaw(vaSlidePage + 1024ull, 4096u / 4u, s1));
+        const auto postSlide = srv_backing::SnapshotUmaBufferSlabPoolStats();
+        CHECK(postSlide.missDynamic == preSlide.missDynamic + 1ull);
+        CHECK(postSlide.missStatic == preSlide.missStatic);
+
+        ComPtr<ID3D12Resource> g0, g1;
+        CHECK(decodeRaw(vaGrowPage + 0ull, 4096u / 4u, g0));
+        const auto preGrow = srv_backing::SnapshotUmaBufferSlabPoolStats();
+        mem[(vaGrowPage - baseVa) + 16ull] ^= std::byte{0xAAu};
+        CHECK(decodeRaw(vaGrowPage + 0ull, 8192u / 4u, g1));
+        const auto postGrow = srv_backing::SnapshotUmaBufferSlabPoolStats();
+        CHECK(postGrow.missDynamic == preGrow.missDynamic + 1ull);
+        CHECK(postGrow.missStatic == preGrow.missStatic);
+
+        ComPtr<ID3D12Resource> l0, l1;
+        CHECK(decodeRaw(vaLargeRing + 0ull, (128u * 1024u) / 4u, l0));
+        const auto preLarge = srv_backing::SnapshotUmaBufferSlabPoolStats();
+        mem[(vaLargeRing - baseVa) + 16ull] ^= std::byte{0x55u};
+        CHECK(decodeRaw(vaLargeRing + 0ull, (192u * 1024u) / 4u, l1));
+        const auto postLarge = srv_backing::SnapshotUmaBufferSlabPoolStats();
+        CHECK(postLarge.missDynamic == preLarge.missDynamic + 1ull);
+        CHECK(postLarge.missStatic == preLarge.missStatic);
+    }
+
+    // 2) Hero mesh maxSlice / upper-bound protection:
+    //    An older slab holding 1x 2.5 MiB hero slice + 4x 128 KiB slices (avgLive=614 KiB
+    //    at liveDirect=1, but maxBoundLiveBytes=2.5 MiB > 2 MiB) MUST NOT be classified
+    //    compactableSparse ahead of a newer true-sparse slab (3x 1.25 MiB, liveDirect=1).
+    resolver->Clear();
+    std::vector<ComPtr<ID3D12Resource>> keptSlabs;
+    struct R26ProbeCtx {
+        std::vector<ComPtr<ID3D12Resource>>* kept = nullptr;
+        ID3D12Resource* heroSlab = nullptr;
+        ID3D12Resource* trueSparseSlab = nullptr;
+        std::vector<ID3D12Resource*> evicted;
+    } probeCtx{&keptSlabs, nullptr, nullptr, {}};
+
+    resolver->SetTextureEvictionCallback(
+        [](void* raw, ID3D12Resource* res) {
+            auto* p = static_cast<R26ProbeCtx*>(raw);
+            if (!p || !res) return;
+            p->evicted.push_back(res);
+            if (p->kept) {
+                for (auto& k : *p->kept) {
+                    if (k.Get() == res) k.Reset();
+                }
+            }
+        },
+        &probeCtx);
+    resolver->SetLiveNativeViewCountsCallback(
+        [](void* raw, const ID3D12Resource* res, uint32_t& outDirect, uint32_t& outTotal) noexcept -> bool {
+            const auto* p = static_cast<const R26ProbeCtx*>(raw);
+            if (!p || !res) return false;
+            if (res == p->heroSlab || res == p->trueSparseSlab) {
+                outDirect = 1u;
+                outTotal = 1u;
+                return true;
+            }
+            outDirect = kSlicesPerSlab;
+            outTotal = kSlicesPerSlab;
+            return true;
+        },
+        &probeCtx);
+
+    const auto decodeGeneralFresh = [&](uint32_t tag, ComPtr<ID3D12Resource>& outRes) -> bool {
+        std::memcpy(mem, &tag, sizeof(tag));
+        srv_backing::InvalidateUmaBufferSlabPoolRanges(&generalRange, 1u);
+        return decodeRaw(vaGeneral, static_cast<UINT>(kRotBufBytes / 4u), outRes);
+    };
+
+    std::vector<ID3D12Resource*> slabPtrs(kStaticL0SlabCap, nullptr);
+    for (uint32_t g = 0u; g < kStaticL0SlabCap; ++g) {
+        if (g == kHeroIdx) {
+            ComPtr<ID3D12Resource> h0;
+            CHECK(decodeRaw(vaHero, static_cast<UINT>(kHeroBufBytes / 4u), h0));
+            slabPtrs[g] = h0.Get();
+            keptSlabs.push_back(std::move(h0));
+            for (uint32_t s = 0u; s < 4u; ++s) {
+                ComPtr<ID3D12Resource> hs;
+                CHECK(decodeRaw(vaHeroSmallBase + static_cast<UINT64>(s) * kHeroSmallBytes,
+                                static_cast<UINT>(kHeroSmallBytes / 4u), hs));
+                CHECK(hs.Get() == slabPtrs[g]);
+                keptSlabs.push_back(std::move(hs));
+            }
+        } else if (g == kTrueSparseIdx) {
+            for (uint32_t s = 0u; s < kSlicesPerSlab; ++s) {
+                ComPtr<ID3D12Resource> r;
+                CHECK(decodeRaw(vaSparse[s], static_cast<UINT>(kRotBufBytes / 4u), r));
+                if (s == 0u) slabPtrs[g] = r.Get();
+                else CHECK(r.Get() == slabPtrs[g]);
+                keptSlabs.push_back(std::move(r));
+            }
+        } else {
+            for (uint32_t s = 0u; s < kSlicesPerSlab; ++s) {
+                ComPtr<ID3D12Resource> r;
+                CHECK(decodeGeneralFresh(0x9000u + g * kSlicesPerSlab + s, r));
+                if (s == 0u) slabPtrs[g] = r.Get();
+                keptSlabs.push_back(std::move(r));
+            }
+        }
+    }
+    probeCtx.heroSlab = slabPtrs[kHeroIdx];
+    probeCtx.trueSparseSlab = slabPtrs[kTrueSparseIdx];
+    CHECK(probeCtx.heroSlab != nullptr && probeCtx.trueSparseSlab != nullptr &&
+          probeCtx.heroSlab != probeCtx.trueSparseSlab);
+
+    const auto atFull = srv_backing::SnapshotUmaBufferSlabPoolStats();
+    CHECK(atFull.liveStaticSlabs == kStaticL0SlabCap);
+    CHECK(atFull.staticRotated == 0ull);
+
+    ::Sleep(2050u);
+    for (uint32_t j = 0u; j < kSlicesPerSlab; ++j) {
+        ComPtr<ID3D12Resource> rot;
+        CHECK(decodeGeneralFresh(0xA000u + j, rot));
+        keptSlabs.push_back(std::move(rot));
+    }
+    srv_backing::FlushUmaBufferSlabPoolDetachedForOwner(resolver.get(), 0ull);
+    srv_backing::FlushUmaBufferSlabPoolDetachedForOwner(resolver.get(), 0ull);
+    ::Sleep(160u);
+    srv_backing::FlushUmaBufferSlabPoolDetachedForOwner(resolver.get(), 0ull);
+
+    const auto wasEvicted = [&](ID3D12Resource* ptr) -> bool {
+        for (ID3D12Resource* e : probeCtx.evicted) {
+            if (e == ptr) return true;
+        }
+        return false;
+    };
+    CHECK(wasEvicted(probeCtx.trueSparseSlab));
+    CHECK(!wasEvicted(probeCtx.heroSlab));
+
+    // 3) QueryUmaRangeStateFastCached non-XMem zero-TTL immediate VirtualProtect(PAGE_NOACCESS) soundness.
+    {
+        constexpr SIZE_T kProbeBytes = 256u * 1024u;
+        auto* const probeMem = static_cast<std::byte*>(
+            ::VirtualAlloc(nullptr, kProbeBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        CHECK(probeMem != nullptr);
+        struct ProbeFreeGuard {
+            void* p = nullptr;
+            ~ProbeFreeGuard() noexcept { if (p) ::VirtualFree(p, 0u, MEM_RELEASE); }
+        } probeFree{probeMem};
+        const UINT64 probeVa = static_cast<UINT64>(reinterpret_cast<std::uintptr_t>(probeMem));
+        const auto p0 = srv_backing::QueryUmaRangeStateFastCached(probeVa, kProbeBytes);
+        CHECK(p0.readable && p0.state == MEM_COMMIT && p0.cpuVa == probeVa);
+        const auto p1 = srv_backing::QueryUmaRangeStateFastCached(probeVa + 65536ull, 128u * 1024u);
+        CHECK(p1.readable && p1.state == MEM_COMMIT && p1.cpuVa == probeVa + 65536ull);
+        DWORD oldProt = 0u;
+        CHECK(::VirtualProtect(probeMem + 131072u, 4096u, PAGE_NOACCESS, &oldProt) != FALSE);
+        const auto pNoAcc = srv_backing::QueryUmaRangeStateFastCached(probeVa + 65536ull, 128u * 1024u);
+        CHECK(!pNoAcc.readable);
+        CHECK(::VirtualProtect(probeMem + 131072u, 4096u, oldProt, &oldProt) != FALSE);
+        const auto pRestored = srv_backing::QueryUmaRangeStateFastCached(probeVa + 65536ull, 128u * 1024u);
+        CHECK(pRestored.readable && pRestored.state == MEM_COMMIT);
+    }
+
+    keptSlabs.clear();
+    std::puts("PASS: R26 hero maxSlice compaction bound, partial-overlap transient ring routing & zero-TTL non-XMem probe soundness verified");
+    return true;
+}
+
+bool RunR28P0VisualClosureOracle(ID3D12Device& device)
+{
+    using namespace pc_compat;
+
+    // 1. P0-3A: Tiled TEXTURE1D immediate materialization, height normalization,
+    //    TEXTURE2D(H=1)-as-TEXTURE1D, 64KB_UNDEFINED_SWIZZLE, unconditional eviction
+    //    pinning, and bit-for-bit GPU tint palette readback.
+    {
+        auto reg = ScarlettResourceAddressRegistry::Create();
+        auto resolver = ScarlettSrvBackingResolver::Create(&device, reg);
+        auto uploader = ScarlettUmaUploader::Create(&device);
+        CHECK(reg != nullptr && resolver != nullptr && uploader != nullptr);
+        resolver->SetLazyWorldTextures(true);
+        resolver->SetTextureUploader(&ScarlettUmaUploader::UploadTextureCallback, uploader.get());
+
+        struct EvictTracker {
+            UINT64 count = 0ull;
+            static void OnEvict(void* ctx, ID3D12Resource*) noexcept {
+                ++static_cast<EvictTracker*>(ctx)->count;
+            }
+        } evictTracker{};
+        resolver->SetTextureEvictionCallback(&EvictTracker::OnEvict, &evictTracker);
+
+        constexpr UINT kPaletteWidth = 256u;
+        constexpr UINT kRowBytes = kPaletteWidth * 4u;
+        std::vector<std::byte> linearPalette(kRowBytes);
+        for (UINT x = 0u; x < kPaletteWidth; ++x) {
+            linearPalette[x * 4u + 0u] = static_cast<std::byte>(x & 0xFFu);
+            linearPalette[x * 4u + 1u] = static_cast<std::byte>((255u - x) & 0xFFu);
+            linearPalette[x * 4u + 2u] = static_cast<std::byte>(((x * 3u) ^ 0x5Au) & 0xFFu);
+            linearPalette[x * 4u + 3u] = std::byte{0xFFu};
+        }
+
+        constexpr SIZE_T kUmaArenaBytes = 1024u * 1024u;
+        auto* const arena = static_cast<std::byte*>(
+            ::VirtualAlloc(nullptr, kUmaArenaBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        CHECK(arena != nullptr);
+        struct ArenaGuard {
+            std::shared_ptr<ScarlettSrvBackingResolver> res;
+            ID3D12Device* dev = nullptr;
+            void* p = nullptr;
+            ~ArenaGuard() noexcept {
+                if (res) {
+                    res->SetTextureEvictionCallback(nullptr, nullptr);
+                    res->Clear();
+                }
+                if (dev) srv_backing::PlacedUmaTextureHeapPool::Instance().ReleaseForDevice(dev);
+                if (p) ::VirtualFree(p, 0u, MEM_RELEASE);
+            }
+        } guard{resolver, &device, arena};
+        std::memset(arena, 0, kUmaArenaBytes);
+
+        const auto decode1dCase = [&](
+            SIZE_T arenaOffset, D3D12_RESOURCE_DIMENSION resDim, UINT resHeight,
+            D3D12_TEXTURE_LAYOUT layoutEnum, ScarlettDescriptorBridge::NativeSrv& outSrv) -> bool
+        {
+            D3D12_RESOURCE_DESC layoutDesc{};
+            layoutDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE1D;
+            layoutDesc.Width = kPaletteWidth;
+            layoutDesc.Height = 1u;
+            layoutDesc.DepthOrArraySize = 1u;
+            layoutDesc.MipLevels = 1u;
+            layoutDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            layoutDesc.SampleDesc = {1u, 0u};
+            layoutDesc.Layout = layoutEnum;
+            ScarlettTextureLayout lay{};
+            CHECK(ComputeScarlettTextureLayout(layoutDesc, lay) == S_OK);
+            CHECK(arenaOffset + lay.totalSizeBytes <= kUmaArenaBytes);
+            std::byte* const dstBase = arena + arenaOffset;
+            if (lay.pattern2d) {
+                const size_t spanBytes = lay.SubresourceBytes(lay.mips[0]);
+                CHECK(uma_upload_detail::TileSubresourceFromLinear(
+                    lay, 0u, dstBase + lay.mips[0].offsetBytes, spanBytes,
+                    linearPalette.data(), linearPalette.size(), kRowBytes, 1u, 1u, 0u));
+            } else {
+                std::memcpy(dstBase + lay.mips[0].offsetBytes, linearPalette.data(), linearPalette.size());
+            }
+
+            D3D12_RESOURCE_DESC rawResDesc = layoutDesc;
+            rawResDesc.Dimension = resDim;
+            rawResDesc.Height = resHeight;
+            std::array<std::byte, 64u> viewBuf{};
+            const auto writeU32 = [&](size_t off, UINT v) { std::memcpy(viewBuf.data() + off, &v, sizeof(v)); };
+            const auto writeU64 = [&](size_t off, UINT64 v) { std::memcpy(viewBuf.data() + off, &v, sizeof(v)); };
+            writeU32(0x00u, static_cast<UINT>(DXGI_FORMAT_R8G8B8A8_UNORM));
+            writeU32(0x04u, static_cast<UINT>(D3D12_SRV_DIMENSION_TEXTURE1D));
+            writeU32(0x08u, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
+            writeU32(0x10u, 0u);  // MostDetailedMip
+            writeU32(0x14u, 1u);  // MipLevels
+            writeU32(0x18u, 0u);  // ResourceMinLODClamp = 0.0f
+            writeU64(0x28u, static_cast<UINT64>(reinterpret_cast<std::uintptr_t>(dstBase)));
+
+            ScarlettSrvBackingResolver::DeferredUmaTextureDesc def{};
+            outSrv = {};
+            const HRESULT hr = resolver->Decode(&rawResDesc, viewBuf.data(), outSrv, nullptr, &def);
+            CHECK(SUCCEEDED(hr));
+            CHECK(!def.isDeferred);
+            CHECK(outSrv.resource != nullptr);
+            const D3D12_RESOURCE_DESC nativeDesc = outSrv.resource->GetDesc();
+            CHECK(nativeDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D);
+            CHECK(nativeDesc.Width == kPaletteWidth && nativeDesc.Height == 1u);
+            return true;
+        };
+
+        ScarlettDescriptorBridge::NativeSrv srvSx{}, srvStdPaddedH{}, srv2dAs1d{}, srvUndef{};
+        CHECK(decode1dCase(0u, D3D12_RESOURCE_DIMENSION_TEXTURE1D, 1u,
+                           static_cast<D3D12_TEXTURE_LAYOUT>(0x100u | XG_SWIZZLE_MODE_64KB_S_X), srvSx));
+        CHECK(decode1dCase(128u * 1024u, D3D12_RESOURCE_DIMENSION_TEXTURE1D, 4u,
+                           static_cast<D3D12_TEXTURE_LAYOUT>(0x100u | XG_SWIZZLE_MODE_64KB_S), srvStdPaddedH));
+        CHECK(decode1dCase(256u * 1024u, D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1u,
+                           static_cast<D3D12_TEXTURE_LAYOUT>(0x100u | XG_SWIZZLE_MODE_64KB_R_X), srv2dAs1d));
+        CHECK(decode1dCase(384u * 1024u, D3D12_RESOURCE_DIMENSION_TEXTURE1D, 1u,
+                           D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, srvUndef));
+
+        // Verify GPU contents of tiled 64KB_S_X TEXTURE1D match linearPalette bit-for-bit!
+        {
+            const D3D12_RESOURCE_DESC nativeDesc = srvSx.resource->GetDesc();
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+            UINT numRows = 0u;
+            UINT64 rowBytesOut = 0ull, totalBytes = 0ull;
+            device.GetCopyableFootprints(&nativeDesc, 0u, 1u, 0ull, &fp, &numRows, &rowBytesOut, &totalBytes);
+            CHECK(numRows == 1u && rowBytesOut == kRowBytes && totalBytes >= kRowBytes);
+
+            const D3D12_HEAP_PROPERTIES rbHeap{
+                D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+            const D3D12_RESOURCE_DESC rbDesc{
+                D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, totalBytes, 1u, 1u, 1u,
+                DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+            ComPtr<ID3D12Resource> rbBuf;
+            CHECK(SUCCEEDED(device.CreateCommittedResource(
+                &rbHeap, D3D12_HEAP_FLAG_NONE, &rbDesc, D3D12_RESOURCE_STATE_COPY_DEST,
+                nullptr, IID_PPV_ARGS(rbBuf.GetAddressOf()))));
+
+            const D3D12_COMMAND_QUEUE_DESC qDesc{D3D12_COMMAND_LIST_TYPE_DIRECT, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
+            ComPtr<ID3D12CommandQueue> queue;
+            ComPtr<ID3D12CommandAllocator> alloc;
+            ComPtr<ID3D12GraphicsCommandList> list;
+            ComPtr<ID3D12Fence> fence;
+            CHECK(SUCCEEDED(device.CreateCommandQueue(&qDesc, IID_PPV_ARGS(queue.GetAddressOf()))));
+            CHECK(SUCCEEDED(device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(alloc.GetAddressOf()))));
+            CHECK(SUCCEEDED(device.CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(list.GetAddressOf()))));
+            CHECK(SUCCEEDED(device.CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf()))));
+            HANDLE ev = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            CHECK(ev != nullptr);
+            struct EvGuard { HANDLE h = nullptr; ~EvGuard() noexcept { if (h) ::CloseHandle(h); } } evG{ev};
+
+            D3D12_RESOURCE_BARRIER toSrc{};
+            toSrc.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            toSrc.Transition = {srvSx.resource.Get(), 0u, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE};
+            list->ResourceBarrier(1u, &toSrc);
+            D3D12_TEXTURE_COPY_LOCATION dstLoc{}, srcLoc{};
+            dstLoc.pResource = rbBuf.Get();
+            dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            dstLoc.PlacedFootprint = fp;
+            srcLoc.pResource = srvSx.resource.Get();
+            srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            srcLoc.SubresourceIndex = 0u;
+            list->CopyTextureRegion(&dstLoc, 0u, 0u, 0u, &srcLoc, nullptr);
+            std::swap(toSrc.Transition.StateBefore, toSrc.Transition.StateAfter);
+            list->ResourceBarrier(1u, &toSrc);
+            CHECK(SUCCEEDED(list->Close()));
+            CHECK(SUCCEEDED(uploader->SyncPendingImmediateUploadsOnQueue(queue.Get())));
+            ID3D12CommandList* rawList = list.Get();
+            queue->ExecuteCommandLists(1u, &rawList);
+            CHECK(SUCCEEDED(queue->Signal(fence.Get(), 1ull)));
+            if (fence->GetCompletedValue() < 1ull) {
+                CHECK(SUCCEEDED(fence->SetEventOnCompletion(1ull, ev)));
+                CHECK(::WaitForSingleObject(ev, 10000u) == WAIT_OBJECT_0);
+            }
+            void* mapped = nullptr;
+            const D3D12_RANGE readRng{0u, static_cast<SIZE_T>(totalBytes)};
+            CHECK(SUCCEEDED(rbBuf->Map(0u, &readRng, &mapped)) && mapped != nullptr);
+            CHECK(std::memcmp(mapped, linearPalette.data(), kRowBytes) == 0);
+            const D3D12_RANGE emptyW{0u, 0u};
+            rbBuf->Unmap(0u, &emptyW);
+        }
+
+        // Unconditional TEXTURE1D eviction pinning: even hardCeiling=true TrimUmaTexturesTo(1)
+        // well past the 16-frame recency window must NOT evict any TEXTURE1D!
+        auto& recency = srv_backing::UmaTextureRecencyTracker::Instance();
+        recency.UpdateCurrentFrame(recency.CurrentFrame() + 100ull);
+        const UINT64 bytesBeforePinTrim = resolver->LiveUmaTextureBytes();
+        CHECK(bytesBeforePinTrim > 0ull);
+        const UINT64 evictedPinned = resolver->TrimUmaTexturesTo(1ull, /*hardCeiling=*/true);
+        CHECK(evictedPinned == 0ull && evictTracker.count == 0ull);
+        CHECK(resolver->LiveUmaTextureBytes() == bytesBeforePinTrim);
+    }
+
+    // 2. P0-3B: Soft TrimUmaTexturesTo(..., hardCeiling=false) under healthy Local VRAM
+    //    (< 88%) must NOT evict still-mapped live bindless textures into 0.5 neutral gray,
+    //    while hardCeiling=true still enforces the hard ceiling cleanly.
+    {
+        auto budget = std::make_shared<ScarlettVramBudget>();
+        AdapterMemoryConfig cfg{};
+        cfg.isUma = false;
+        cfg.dedicatedVideoMemoryBytes = 8188ull * 1024ull * 1024ull;
+        cfg.sharedSystemMemoryBytes = 8192ull * 1024ull * 1024ull;
+        budget->Initialize(cfg);
+
+        auto reg = ScarlettResourceAddressRegistry::Create();
+        auto resolver = ScarlettSrvBackingResolver::Create(&device, reg);
+        CHECK(reg != nullptr && resolver != nullptr);
+        resolver->SetVramBudget(budget);
+        resolver->SetTextureUploader(
+            [](void*, ID3D12Device&, ID3D12Resource&, const D3D12_RESOURCE_DESC&, const void*) noexcept -> HRESULT {
+                return S_OK;
+            },
+            nullptr);
+
+        constexpr SIZE_T kTex2dBytes = 1024u * 1024u; // 512x512 RGBA8
+        void* texMem = ::VirtualAlloc(nullptr, kTex2dBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        CHECK(texMem != nullptr);
+        struct MemG {
+            std::shared_ptr<ScarlettSrvBackingResolver> res;
+            ID3D12Device* dev = nullptr;
+            void* p = nullptr;
+            ~MemG() noexcept {
+                if (res) res->Clear();
+                if (dev) srv_backing::PlacedUmaTextureHeapPool::Instance().ReleaseForDevice(dev);
+                if (p) ::VirtualFree(p, 0u, MEM_RELEASE);
+            }
+        } mg{resolver, &device, texMem};
+        std::memset(texMem, 0x3C, kTex2dBytes);
+
+        ScarlettSrvBackingResolver::DeferredUmaTextureDesc d{};
+        d.isDeferred = true;
+        d.titleAddr = static_cast<UINT64>(reinterpret_cast<std::uintptr_t>(texMem));
+        d.backingBytes = kTex2dBytes;
+        d.scarlettDesc = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0ull, 512ull, 512u, 1u, 1u,
+                          DXGI_FORMAT_R8G8B8A8_UNORM, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+        d.createFmt = d.viewFmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+        d.expectedDim = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        d.viewDim = D3D12_SRV_DIMENSION_TEXTURE2D;
+        d.width = 512u; d.height = 512u; d.depthOrArray = 1u; d.mipLevels = 1u; d.srvMipLevels = 1u;
+        ComPtr<ID3D12Resource> live2d;
+        CHECK(SUCCEEDED(resolver->MaterializeDeferredUmaTextureAndUpload(d, live2d)) && live2d != nullptr);
+
+        auto& recency = srv_backing::UmaTextureRecencyTracker::Instance();
+        recency.UpdateCurrentFrame(recency.CurrentFrame() + 100ull);
+        const UINT64 softTrimmed = resolver->TrimUmaTexturesTo(1ull, /*hardCeiling=*/false);
+        CHECK(softTrimmed == 0ull);
+        CHECK(resolver->LiveUmaTextureBytes() >= kTex2dBytes);
+
+        // R30: Under healthy Local VRAM (< 95% critical threshold), even hardCeiling=true
+        // must NOT destroy still-mapped live bindless textures into permanent 0.5 neutral gray;
+        // only genuine OOM emergency (allowEmergencyPhase2=true) or >= 95% Local unlocks Phase 2.
+        const UINT64 hardUnderHealthyTrimmed = resolver->TrimUmaTexturesTo(1ull, /*hardCeiling=*/true);
+        CHECK(hardUnderHealthyTrimmed == 0ull);
+        CHECK(resolver->LiveUmaTextureBytes() >= kTex2dBytes);
+
+        const UINT64 oomEmergencyTrimmed = resolver->TrimUmaTexturesTo(
+            1ull, /*hardCeiling=*/true, /*allowEmergencyPhase2=*/true);
+        CHECK(oomEmergencyTrimmed >= kTex2dBytes);
+
+        // R29 Fix A: IBL/CubeMap, TEXTURE3D, and HDR (BC6H/R16G16B16A16_FLOAT) <= 4 MiB are eviction-pinned;
+        // ordinary 2D BC7 world albedo and > 4 MiB HDR textures remain evictable.
+        CHECK(srv_backing::ShouldPinUmaTextureFromEviction(
+            DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, 2ull * 1024ull * 1024ull,
+            64ull, 64u, 64u, 4u, 1u, false, D3D12_RESOURCE_DIMENSION_TEXTURE3D));
+        CHECK(srv_backing::ShouldPinUmaTextureFromEviction(
+            DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC7_UNORM, 1024ull * 1024ull,
+            256ull, 256u, 6u, 16u, 4u, true, D3D12_RESOURCE_DIMENSION_TEXTURE2D));
+        CHECK(srv_backing::ShouldPinUmaTextureFromEviction(
+            DXGI_FORMAT_BC6H_UF16, DXGI_FORMAT_BC6H_UF16, 2ull * 1024ull * 1024ull,
+            1024ull, 1024u, 1u, 16u, 4u, true, D3D12_RESOURCE_DIMENSION_TEXTURE2D));
+        CHECK(srv_backing::ShouldPinUmaTextureFromEviction(
+            DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, 2ull * 1024ull * 1024ull,
+            512ull, 512u, 1u, 8u, 1u, false, D3D12_RESOURCE_DIMENSION_TEXTURE2D));
+        CHECK(!srv_backing::ShouldPinUmaTextureFromEviction(
+            DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC7_UNORM, 4ull * 1024ull * 1024ull,
+            2048ull, 2048u, 1u, 16u, 4u, true, D3D12_RESOURCE_DIMENSION_TEXTURE2D));
+        CHECK(!srv_backing::ShouldPinUmaTextureFromEviction(
+            DXGI_FORMAT_BC6H_UF16, DXGI_FORMAT_BC6H_UF16, 8ull * 1024ull * 1024ull,
+            2048ull, 2048u, 1u, 16u, 4u, true, D3D12_RESOURCE_DIMENSION_TEXTURE2D));
+    }
+
+    // 3. P0-3C / R29 Fix C: MappedTextureReadbackHub rejects multi-texel tiled/UNKNOWN Scarlett
+    //    TEXTURE3D (prevents linear-pitch corruption) while accepting verified Scarlett LINEAR
+    //    TEXTURE3D (ROW_MAJOR / 0x100) and 1x1x1 single-texel targets, and schedules bindless UAV re-copy.
+    {
+        InstallMappedTextureReadbackHooks();
+        const D3D12_HEAP_PROPERTIES defHeap{
+            D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        D3D12_RESOURCE_DESC desc3d{};
+        desc3d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        desc3d.Width = 32ull;
+        desc3d.Height = 32u;
+        desc3d.DepthOrArraySize = 4u;
+        desc3d.MipLevels = 1u;
+        desc3d.Format = DXGI_FORMAT_R32_UINT;
+        desc3d.SampleDesc = {1u, 0u};
+        desc3d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        desc3d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+        ComPtr<ID3D12Resource> tex3d;
+        CHECK(SUCCEEDED(device.CreateCommittedResource(
+            &defHeap, D3D12_HEAP_FLAG_NONE, &desc3d, D3D12_RESOURCE_STATE_COMMON,
+            nullptr, IID_PPV_ARGS(tex3d.GetAddressOf()))));
+        auto& hub = MappedTextureReadbackHub::Instance();
+
+        // Tiled/UNKNOWN Scarlett 32x32x4 3D UAV MUST be rejected (no linear copy corruption).
+        void* rejectedTiled = hub.AcquireMappedPtr(tex3d.Get(), desc3d, 0u, nullptr, false);
+        CHECK(rejectedTiled == nullptr && !hub.IsEnrolledFast(tex3d.Get()));
+        std::string layoutDiag;
+        AppendMappedTextureReadbackLayoutDiag(layoutDiag);
+        CHECK(layoutDiag.find("[pc_compat][rbhub_layout_diag]") != std::string::npos);
+        CHECK(layoutDiag.find("SKIP") != std::string::npos);
+
+        // Verified Scarlett LINEAR (ROW_MAJOR) 32x32x4 3D UAV MUST enroll and schedule bindless re-copy.
+        D3D12_RESOURCE_DESC scarlettLinear3d = desc3d;
+        scarlettLinear3d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        void* mapped3d = hub.AcquireMappedPtr(tex3d.Get(), scarlettLinear3d, 0u, nullptr, false);
+        CHECK(mapped3d != nullptr && hub.IsEnrolledFast(tex3d.Get()));
+        struct ForgetGuard {
+            ID3D12Resource* r = nullptr;
+            ~ForgetGuard() noexcept { if (r) MappedTextureReadbackHub::Instance().Forget(r); }
+        } fg{tex3d.Get()};
+
+        ComPtr<ID3D12CommandAllocator> alloc;
+        ComPtr<ID3D12GraphicsCommandList> list;
+        CHECK(SUCCEEDED(device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(alloc.GetAddressOf()))));
+        CHECK(SUCCEEDED(device.CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(list.GetAddressOf()))));
+
+        // Initial enrollment copy drains needsInitialCopy.
+        CHECK(hub.HasPendingWorkForSubmit(&device, {}, true));
+        ComPtr<IUnknown> ka0;
+        UINT rec0 = 0u;
+        CHECK(hub.RecordPendingCopies(*list.Get(), &device, D3D12_COMMAND_LIST_TYPE_DIRECT, {}, true, ka0, &rec0) == S_OK);
+        CHECK(rec0 >= 1u);
+        CHECK(!hub.HasPendingWorkForSubmit(&device, {}, true));
+
+        // Bindless texture UAV write notification (no explicit batchWrittenTextures) MUST schedule copy.
+        srv_backing::CrossFormatAliasTwinRegistry::Instance().MarkAllActiveSourcesWritten();
+        CHECK(hub.HasPendingWorkForSubmit(&device, {}, true));
+        ComPtr<IUnknown> ka1;
+        UINT rec1 = 0u;
+        CHECK(hub.RecordPendingCopies(*list.Get(), &device, D3D12_COMMAND_LIST_TYPE_DIRECT, {}, true, ka1, &rec1) == S_OK);
+        CHECK(rec1 >= 1u);
+        CHECK(!hub.HasPendingWorkForSubmit(&device, {}, true));
+        CHECK(SUCCEEDED(list->Close()));
+    }
+
+    std::puts("PASS: R28/R29 P0-3A tiled TEXTURE1D, P0-3B/Fix-A IBL+soft-trim protection & P0-3C/Fix-C linear-only 3D UAV readback verified");
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -4017,6 +5773,12 @@ try {
         static_cast<void>(CreateNativeDevice(optDev));
         if (!RunM1BudgetAndInPlaceSafetyChecks(optDev.Get())) return 1;
         if (optDev && !RunMappedTextureReadbackOracle(*optDev.Get())) return 1;
+        if (optDev && !RunR23UmaMemOracle(*optDev.Get())) return 1;
+        if (optDev && !RunR24PlacedPoolOracle(*optDev.Get())) return 1;
+        if (optDev && !RunR25HardSrvCeilingOracle(*optDev.Get())) return 1;
+        if (optDev && !RunR25dSmallMetaAndSparseVictimOracle(*optDev.Get())) return 1;
+        if (optDev && !RunR26PerfAndHeroSafetyOracle(*optDev.Get())) return 1;
+        if (optDev && !RunR28P0VisualClosureOracle(*optDev.Get())) return 1;
         return 0;
     }
     const bool strict = lateJoin || skinningLayout || joinedShader || expand || reserve || indirect || query || titleQueue || wholeCopy || stagedCopy || predicatedCopy || busy || directHeap ||
