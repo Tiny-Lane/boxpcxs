@@ -3766,9 +3766,17 @@ bool DecodePendingRawUavSnapshot(
         DXGI_FORMAT viewFmt = pc_compat::view_reconcile_detail::StripSrgbDxgiFormat(
             pc_compat::TranslateScarlettFormatToDesktop(rawViewFmt, pc_compat::ScarlettFormatUse::UnorderedAccess));
         if ((rawFlags & D3D12_BUFFER_UAV_FLAG_RAW) != 0u) {
-            if (isStridedTyped || bufNumElements == 0u ||
-                viewFmt != DXGI_FORMAT_R32_TYPELESS || rawStride != 0u) {
+            if (isStridedTyped || viewFmt != DXGI_FORMAT_R32_TYPELESS || rawStride != 0u) {
                 return false;
+            }
+            if (bufNumElements == 0u) {
+                if (rawFlags != D3D12_BUFFER_UAV_FLAG_RAW || pc_compat::srv_backing::ReadU64(viewPtr, 0x18u) != 0ull) {
+                    return false;
+                }
+                outResult.ok = true;
+                outResult.isNull = true;
+                outResult.uavDesc = pc_compat::MakeNullRawBufferUavDesc();
+                return true;
             }
             bufElemBytes = 4u;
             bufEffectiveStride = 0u;

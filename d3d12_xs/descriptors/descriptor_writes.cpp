@@ -6,6 +6,21 @@
 namespace pc_compat {
 namespace {
 
+// Cheap on the common nonempty path. Descriptor inputs may be title pointers, so the
+// classification and the snapshot of a matching request need the same SEH guard.
+template<class Desc>
+bool ReadExplicitEmptyRawView(const Desc* desc, Desc& snapshot) noexcept
+{
+    if (!desc) return false;
+    __try {
+        if (!IsExplicitEmptyRawBufferView(*desc)) return false;
+        snapshot = *desc;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return IsExplicitEmptyRawBufferView(snapshot);
+}
+
 constexpr bool IsIntegerSrvFormatForLazyNeutral(DXGI_FORMAT fmt) noexcept
 {
     switch (fmt) {
@@ -196,6 +211,14 @@ HRESULT ScarlettDescriptorBridge::CreateShaderResourceView(ID3D12Resource* resou
     D3D12_CPU_DESCRIPTOR_HANDLE dest,
     bool skipReconcileForTrustedBuffer)
 {
+    D3D12_SHADER_RESOURCE_VIEW_DESC input{};
+    if (ReadExplicitEmptyRawView(desc, input) &&
+        (!resource || resource->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)) {
+        // The caller made an empty view, not a default view. Never materialize, project or retain its backing.
+        const auto empty = MakeNullRawBufferSrvDesc(input.Shader4ComponentMapping);
+        return Write<&ID3D12Device::CreateShaderResourceView>(
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest, nullptr, &empty);
+    }
     ScarlettResource* sr = resource ? ScarlettResource::TryFromResource(resource) : nullptr;
     ScarlettResource::NativeBufferBinding nativeBinding;
     if (skipReconcileForTrustedBuffer && resource && desc &&
@@ -295,6 +318,13 @@ HRESULT ScarlettDescriptorBridge::CreateUnorderedAccessView(ID3D12Resource* reso
     D3D12_CPU_DESCRIPTOR_HANDLE dest,
     const D3D12_RESOURCE_DESC* knownNativeDesc)
 {
+    D3D12_UNORDERED_ACCESS_VIEW_DESC input{};
+    if (!counter && ReadExplicitEmptyRawView(desc, input) &&
+        (!resource || resource->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)) {
+        const auto empty = MakeNullRawBufferUavDesc();
+        return Write<&ID3D12Device::CreateUnorderedAccessView>(
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest, nullptr, nullptr, &empty);
+    }
     if (!resource && (!desc || counter)) {
         Invalidate(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);
         return E_INVALIDARG;
@@ -381,6 +411,12 @@ HRESULT ScarlettDescriptorBridge::RecordLazyShaderResourceView(ScarlettResource*
     }
     D3D12_SHADER_RESOURCE_VIEW_DESC rawCopy{};
     const bool hasRawDesc = desc && view_reconcile_detail::ReadDescSafe(desc, rawCopy);
+    if (hasRawDesc && IsExplicitEmptyRawBufferView(rawCopy) &&
+        sr->PlannedNativeDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        const auto empty = MakeNullRawBufferSrvDesc(rawCopy.Shader4ComponentMapping);
+        return Write<&ID3D12Device::CreateShaderResourceView>(
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest, nullptr, &empty);
+    }
     if (desc && !hasRawDesc) {
         Invalidate(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);
         return E_INVALIDARG;
@@ -491,6 +527,12 @@ HRESULT ScarlettDescriptorBridge::RecordLazyUnorderedAccessView(ScarlettResource
     }
     D3D12_UNORDERED_ACCESS_VIEW_DESC rawCopy{};
     const bool hasRawDesc = desc && view_reconcile_detail::ReadDescSafe(desc, rawCopy);
+    if (!counter && hasRawDesc && IsExplicitEmptyRawBufferView(rawCopy) &&
+        sr->PlannedNativeDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        const auto empty = MakeNullRawBufferUavDesc();
+        return Write<&ID3D12Device::CreateUnorderedAccessView>(
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest, nullptr, nullptr, &empty);
+    }
     if (desc && !hasRawDesc) {
         Invalidate(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);
         return E_INVALIDARG;

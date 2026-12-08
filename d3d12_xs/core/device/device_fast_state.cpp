@@ -1063,11 +1063,18 @@ void STDMETHODCALLTYPE CreateShaderResourceViewFast(
         D3D12_SHADER_RESOURCE_VIEW_DESC sanitizedFallback{};
         D3D12_SHADER_RESOURCE_VIEW_DESC reconciledFallback{};
         const D3D12_SHADER_RESOURCE_VIEW_DESC* fallbackDesc = desc;
-        if (desc && FastSehCopyCurrentProcessMemory(&sanitizedFallback, desc, sizeof(sanitizedFallback)) &&
-            sanitizedFallback.ViewDimension == D3D12_SRV_DIMENSION_BUFFER &&
-            (static_cast<UINT>(sanitizedFallback.Buffer.Flags) & kScarlettBufferSrvFlagStridedTyped) != 0u) {
-            fallbackDesc = pc_compat::ReconcileDesktopSrvDesc(
-                *self->desktop.Get(), resource, &sanitizedFallback, reconciledFallback);
+        if (desc && FastSehCopyCurrentProcessMemory(&sanitizedFallback, desc, sizeof(sanitizedFallback))) {
+            if (pc_compat::IsExplicitEmptyRawBufferView(sanitizedFallback) &&
+                (!resource || resource->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)) {
+                const auto empty = pc_compat::MakeNullRawBufferSrvDesc(sanitizedFallback.Shader4ComponentMapping);
+                self->desktop->CreateShaderResourceView(nullptr, &empty, dest);
+                return;
+            }
+            if (sanitizedFallback.ViewDimension == D3D12_SRV_DIMENSION_BUFFER &&
+                (static_cast<UINT>(sanitizedFallback.Buffer.Flags) & kScarlettBufferSrvFlagStridedTyped) != 0u) {
+                fallbackDesc = pc_compat::ReconcileDesktopSrvDesc(
+                    *self->desktop.Get(), resource, &sanitizedFallback, reconciledFallback);
+            }
         }
         self->desktop->CreateShaderResourceView(pc_compat::ScarlettResource::Unwrap(resource), fallbackDesc, dest);
         return;
@@ -1129,11 +1136,18 @@ void STDMETHODCALLTYPE CreateUnorderedAccessViewFast(
         D3D12_UNORDERED_ACCESS_VIEW_DESC sanitizedFallback{};
         D3D12_UNORDERED_ACCESS_VIEW_DESC reconciledFallback{};
         const D3D12_UNORDERED_ACCESS_VIEW_DESC* fallbackDesc = desc;
-        if (desc && FastSehCopyCurrentProcessMemory(&sanitizedFallback, desc, sizeof(sanitizedFallback)) &&
-            sanitizedFallback.ViewDimension == D3D12_UAV_DIMENSION_BUFFER &&
-            (static_cast<UINT>(sanitizedFallback.Buffer.Flags) & kScarlettBufferUavFlagStridedTyped) != 0u) {
-            fallbackDesc = pc_compat::ReconcileDesktopUavDesc(
-                *self->desktop.Get(), resource, &sanitizedFallback, reconciledFallback);
+        if (desc && FastSehCopyCurrentProcessMemory(&sanitizedFallback, desc, sizeof(sanitizedFallback))) {
+            if (!counter && pc_compat::IsExplicitEmptyRawBufferView(sanitizedFallback) &&
+                (!resource || resource->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)) {
+                const auto empty = pc_compat::MakeNullRawBufferUavDesc();
+                self->desktop->CreateUnorderedAccessView(nullptr, nullptr, &empty, dest);
+                return;
+            }
+            if (sanitizedFallback.ViewDimension == D3D12_UAV_DIMENSION_BUFFER &&
+                (static_cast<UINT>(sanitizedFallback.Buffer.Flags) & kScarlettBufferUavFlagStridedTyped) != 0u) {
+                fallbackDesc = pc_compat::ReconcileDesktopUavDesc(
+                    *self->desktop.Get(), resource, &sanitizedFallback, reconciledFallback);
+            }
         }
         self->desktop->CreateUnorderedAccessView(
             pc_compat::ScarlettResource::Unwrap(resource),

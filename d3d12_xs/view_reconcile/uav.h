@@ -75,6 +75,20 @@ inline D3D12_UNORDERED_ACCESS_VIEW_DESC MakeOffsetZeroRawUavDesc(UINT64 spanByte
     return desc;
 }
 
+// Only used with a null pResource and null pCounterResource, never a one-DWORD slice of a live buffer.
+inline D3D12_UNORDERED_ACCESS_VIEW_DESC MakeNullRawBufferUavDesc() noexcept
+{
+    return MakeOffsetZeroRawUavDesc(4ull);
+}
+
+inline bool IsExplicitEmptyRawBufferView(const D3D12_UNORDERED_ACCESS_VIEW_DESC& desc) noexcept
+{
+    return desc.ViewDimension == D3D12_UAV_DIMENSION_BUFFER &&
+        desc.Buffer.NumElements == 0u && desc.Buffer.Flags == D3D12_BUFFER_UAV_FLAG_RAW &&
+        desc.Format == DXGI_FORMAT_R32_TYPELESS && desc.Buffer.StructureByteStride == 0u &&
+        desc.Buffer.CounterOffsetInBytes == 0ull;
+}
+
 // Compute the byte range [startBytes, startBytes + spanBytes) for ANY buffer UAV
 // (RAW, Structured, or Typed) to construct its R32_TYPELESS FLAG_RAW twin descriptor.
 // Counters are omitted on the raw twin because D3D12 RAW UAVs forbid counters.
@@ -204,11 +218,12 @@ inline const D3D12_UNORDERED_ACCESS_VIEW_DESC* ReconcileDesktopUavDesc(
                 if ((static_cast<UINT>(outDesc.Buffer.Flags) & kScarlettBufferFlagStridedTyped) != 0u) {
                     outDesc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
                 }
-                if (!deferRawBufferAlignment && (outDesc.Buffer.FirstElement & 3ull) != 0ull) {
+                const bool emptyRaw = IsExplicitEmptyRawBufferView(src);
+                if (!emptyRaw && !deferRawBufferAlignment && (outDesc.Buffer.FirstElement & 3ull) != 0ull) {
                     outDesc.Buffer.FirstElement &= ~3ull;
                     boundsClamped = true;
                 }
-                if (bufferResDesc) {
+                if (bufferResDesc && !emptyRaw) {
                     boundsClamped = ClampBufferRange(
                         bufferResDesc->Width, 4u, outDesc.Buffer.FirstElement, outDesc.Buffer.NumElements) ||
                         boundsClamped;

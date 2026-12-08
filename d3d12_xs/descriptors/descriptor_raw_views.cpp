@@ -281,6 +281,14 @@ void ScarlettDescriptorBridge::WriteRawTwinToHandles(const Heap& heap, ID3D12Res
     UINT64 bytes = 0ull;
     bool needsShadow = false;
     const auto build = [&]() noexcept {
+        if constexpr (uav) {
+            // An explicitly null RAW UAV must stay a UAV in both mirrors; the generic seed is an SRV.
+            if (!resource && desc && desc->ViewDimension == D3D12_UAV_DIMENSION_BUFFER &&
+                desc->Buffer.Flags == D3D12_BUFFER_UAV_FLAG_RAW) {
+                raw = MakeNullRawBufferUavDesc();
+                return true;
+            }
+        }
         if (!resource || !desc) {
             return false;
         }

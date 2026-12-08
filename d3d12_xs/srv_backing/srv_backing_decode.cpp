@@ -3992,6 +3992,18 @@ HRESULT ScarlettSrvBackingResolver::Decode(
     };
     const bool isTextureDim =
         viewDim >= D3D12_SRV_DIMENSION_TEXTURE1D && viewDim <= D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;
+    if (viewDim == D3D12_SRV_DIMENSION_BUFFER && srv_backing::ReadU32(viewPtr, 0x18u) == 0u &&
+        srv_backing::ReadU32(resPtr, 0x00u) == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC input{};
+        std::memcpy(&input, viewPtr, sizeof(input));
+        input.Format = srv_backing::TranslateScarlettSrvFormat(rawViewFmt);
+        if (IsExplicitEmptyRawBufferView(input)) {
+            // The title VA is irrelevant: neither the real backing nor the null-VA fallback buffer is needed.
+            out.desc = MakeNullRawBufferSrvDesc(mapping);
+            bufNullDesc_.fetch_add(1u, std::memory_order_relaxed);
+            return finishDecode(S_OK);
+        }
+    }
     if (!titleAddr) {
         if (viewDim == D3D12_SRV_DIMENSION_BUFFER) {
             return finishDecode(DecodeNullBufferSrv(viewPtr, rawViewFmt, mapping, out));

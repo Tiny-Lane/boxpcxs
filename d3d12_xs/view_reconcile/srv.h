@@ -84,9 +84,14 @@ inline D3D12_SHADER_RESOURCE_VIEW_DESC MakeOffsetZeroRawSrvDesc(
 inline D3D12_SHADER_RESOURCE_VIEW_DESC MakeNullRawBufferSrvDesc(
     UINT componentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING) noexcept
 {
-    D3D12_SHADER_RESOURCE_VIEW_DESC desc = MakeOffsetZeroRawSrvDesc(4ull, componentMapping);
-    desc.Buffer.NumElements = 1u;
-    return desc;
+    return MakeOffsetZeroRawSrvDesc(4ull, componentMapping);
+}
+
+inline bool IsExplicitEmptyRawBufferView(const D3D12_SHADER_RESOURCE_VIEW_DESC& desc) noexcept
+{
+    return desc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER &&
+        desc.Buffer.NumElements == 0u && desc.Buffer.Flags == D3D12_BUFFER_SRV_FLAG_RAW &&
+        desc.Format == DXGI_FORMAT_R32_TYPELESS && desc.Buffer.StructureByteStride == 0u;
 }
 
 // Compute the byte range [startBytes, startBytes + spanBytes) for ANY buffer SRV
@@ -212,7 +217,8 @@ inline const D3D12_SHADER_RESOURCE_VIEW_DESC* ReconcileDesktopSrvDesc(
                 if ((static_cast<UINT>(outDesc.Buffer.Flags) & kScarlettBufferFlagStridedTyped) != 0u) {
                     outDesc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
                 }
-                if (bufferResDesc) {
+                // Preserve the literal title range; its writer pairs a legal RAW descriptor with nullptr.
+                if (bufferResDesc && !IsExplicitEmptyRawBufferView(src)) {
                     boundsClamped = ClampBufferRange(
                         bufferResDesc->Width, 4u, outDesc.Buffer.FirstElement, outDesc.Buffer.NumElements) ||
                         boundsClamped;
