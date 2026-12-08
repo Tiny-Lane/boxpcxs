@@ -63,6 +63,23 @@ constexpr bool IsWritableUmaProtect(DWORD protect) noexcept
     return base == PAGE_READWRITE || base == PAGE_EXECUTE_READWRITE;
 }
 
+bool IsGpuWrittenBackingFreed(
+    bool isDemandReserve, UINT64 cpuBase, UINT64 sizeBytes, UINT64 gpuWrittenMinOffset) noexcept
+{
+    if (isDemandReserve || cpuBase < 0x10000ull) {
+        return false;
+    }
+    const UINT64 offset = (gpuWrittenMinOffset < sizeBytes) ? gpuWrittenMinOffset : 0ull;
+    const UINT64 probeVa = cpuBase + offset;
+    pc_compat::uma_upload_detail::InvalidateUmaIntervalCacheSlot(probeVa);
+    const UINT64 aliasVa = pc_compat::TranslateScarlettUmaAlias(probeVa);
+    if (aliasVa >= 0x10000ull && aliasVa != probeVa) {
+        pc_compat::uma_upload_detail::InvalidateUmaIntervalCacheSlot(aliasVa);
+    }
+    const auto probe = pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(probeVa, 1u);
+    return !probe.readable && probe.state == MEM_FREE;
+}
+
 __declspec(noinline) bool ScanNonZeroUmaSpanGuarded(
     const unsigned char* src, SIZE_T byteCount,
     SIZE_T& outFirstNonZero, SIZE_T& outLastNonZeroEnd) noexcept
@@ -179,7 +196,7 @@ UINT64 ResolveConfiguredMaxPoolBytes() noexcept
             return static_cast<UINT64>(mb) * 1024ull * 1024ull;
         }
     }
-    return 112ull * 1024ull * 1024ull;
+    return 96ull * 1024ull * 1024ull;
 }
 
 struct UmaRootPoolGlobalDiagAtomics {
@@ -634,13 +651,13 @@ void UmaRootBufferPool::TlsSet::UnregisterRuntimePool(UmaRootBufferPool* pool) n
 UINT64 UmaRootBufferPool::TlsSet::SweepIdleRuntimePoolsToBudget(
     bool trimActiveToBudget, UINT64 pressureTargetBytes) noexcept
 {
-    constexpr UINT64 kBurstSoftSweepTriggerBytes = 240ull * 1024ull * 1024ull;
-    constexpr UINT64 kBurstSoftSweepTargetBytes = 192ull * 1024ull * 1024ull;
+    constexpr UINT64 kBurstSoftSweepTriggerBytes = 96ull * 1024ull * 1024ull;
+    constexpr UINT64 kBurstSoftSweepTargetBytes = 64ull * 1024ull * 1024ull;
     const UINT64 curRetired = g_umaRootDiag.retiredEntries.load(std::memory_order_relaxed);
     const UINT64 curActive = g_umaRootDiag.activeBytes.load(std::memory_order_relaxed);
     const UINT64 minBudget = g_runtimeUmaRootMinBudgetBytes.load(std::memory_order_relaxed);
     const UINT64 effectiveMinTarget = (pressureTargetBytes != 0ull && minBudget != UINT64_MAX)
-        ? (std::max)(minBudget, pressureTargetBytes)
+        ? (std::min)(minBudget, pressureTargetBytes)
         : minBudget;
     if (curRetired == 0ull &&
         (!trimActiveToBudget || curActive <= effectiveMinTarget) &&
@@ -680,27 +697,58 @@ UINT64 UmaRootBufferPool::TlsSet::SweepIdleRuntimePoolsToBudget(
             trimActiveToBudget || (pool->totalBytes_ > kBurstSoftSweepTriggerBytes);
         if (shouldTrimPool) {
             const UINT64 pressureTarget = (pressureTargetBytes != 0ull)
-                ? (std::max)(pool->maxPoolBytes_, pressureTargetBytes)
+                ? (std::min)(pool->maxPoolBytes_, pressureTargetBytes)
                 : pool->maxPoolBytes_;
             const UINT64 targetBytes = trimActiveToBudget
                 ? pressureTarget
-                : (std::max)(pool->maxPoolBytes_, kBurstSoftSweepTargetBytes);
+                : (std::min)(pool->maxPoolBytes_, kBurstSoftSweepTargetBytes);
+            // Keep a dedicated warm pure-SRV floor (capped at targetBytes so tight
+            // pressure/test sweeps still trim cleanly) so non-evictable gpuWritten
+            // entries above 64 MiB never collapse warm pure-SRVs to 0 MiB and cause
+            // ~186/frame CreateCommittedResource miss thrash.
+            const UINT64 minWarmPureSrvBytes =
+                (std::min)(targetBytes, 48ull * 1024ull * 1024ull);
             while (pool->totalBytes_ > targetBytes && !pool->entries_.empty()) {
                 auto victimIt = pool->entries_.end();
                 UINT64 victimSeq = UINT64_MAX;
+                UINT64 pureSrvTotalBytes = 0ull;
+                bool victimIsDeadGpuWritten = false;
                 for (auto it = pool->entries_.begin(); it != pool->entries_.end(); ++it) {
-                    if (it->second->gpuWrittenMinOffset.load(std::memory_order_acquire) != UINT64_MAX) {
+                    const UINT64 gpuMinOff =
+                        it->second->gpuWrittenMinOffset.load(std::memory_order_acquire);
+                    const UINT64 entryBytes = (it->second->backingBytes != 0ull)
+                        ? it->second->backingBytes : it->second->sizeBytes;
+                    if (gpuMinOff == UINT64_MAX) {
+                        pureSrvTotalBytes += entryBytes;
+                    }
+                    const bool isExcl = !it->second->resource ||
+                        pc_compat::pool_core::IsComExclusivelyOwned(it->second->resource.Get());
+                    if (!isExcl) {
                         continue;
                     }
                     const UINT64 seq = it->second->lastUsedSeq.load(std::memory_order_relaxed);
-                    if (seq < victimSeq &&
-                        (!it->second->resource ||
-                         pc_compat::pool_core::IsComExclusivelyOwned(it->second->resource.Get()))) {
+                    if (gpuMinOff != UINT64_MAX) {
+                        if (uma_root_detail::IsGpuWrittenBackingFreed(
+                                it->second->isDemandReserve, it->second->cpuBase,
+                                it->second->sizeBytes, gpuMinOff)) {
+                            // Dead MEM_FREE GPU-written scratch: evict immediately (never evict
+                            // live mapped or MEM_RESERVE/demand GPU-written entries without readback).
+                            victimIt = it;
+                            victimSeq = 0ull;
+                            victimIsDeadGpuWritten = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    if (seq < victimSeq) {
                         victimIt = it;
                         victimSeq = seq;
                     }
                 }
                 if (victimIt == pool->entries_.end()) {
+                    break;
+                }
+                if (!victimIsDeadGpuWritten && pureSrvTotalBytes <= minWarmPureSrvBytes) {
                     break;
                 }
                 const UINT64 victimBytes = (victimIt->second->backingBytes != 0ull)
@@ -772,11 +820,11 @@ UmaRootBufferPool::~UmaRootBufferPool() noexcept
 UINT64 UmaRootBufferPool::ComputeSrvTileExtraTailBytes() const noexcept
 {
     const UINT64 availTail = (maxPoolBytes_ > tileBytes_) ? (maxPoolBytes_ - tileBytes_) : 0ull;
-    // In 1 MiB runtime tile mode, use a 512 KiB extra tail (1.5 MiB initial SRV tile
-    // instead of 2 MiB) to reduce cold-tile L1 VRAM while preserving 512 KiB lookahead
-    // and geometric expansion when walked.
+    // In 1 MiB runtime tile mode, keep initial SRV tiles at 1 MiB (0 extra tail) while
+    // centering the 1 MiB window with >= 192 KiB backward slack and >= 768 KiB forward
+    // lookahead (> 0.58 MiB mesh streams), cutting scene-load SRV L1 spikes in half.
     if (tileBytes_ == (1ull * 1024ull * 1024ull) && maxPoolBytes_ >= (64ull * 1024ull * 1024ull)) {
-        return (std::min)(availTail, 512ull * 1024ull);
+        return 0ull;
     }
     constexpr UINT64 kDesiredExtraTail = 4ull * 1024ull * 1024ull;
     return (std::min)({tileBytes_, availTail, kDesiredExtraTail});
@@ -785,10 +833,10 @@ UINT64 UmaRootBufferPool::ComputeSrvTileExtraTailBytes() const noexcept
 UINT64 UmaRootBufferPool::ComputeSrvMinLookaheadBytes() const noexcept
 {
     const UINT64 span = tileBytes_ + ComputeSrvTileExtraTailBytes();
-    // For 1 MiB runtime tiles, trigger speculative lookahead only in the final 512 KiB
-    // (instead of 1 MiB) to avoid premature keepAlive duplication on 2 MiB tiles.
+    // Keep 768 KiB lookahead in 1 MiB runtime tile mode so multi-hundred-KiB mesh vertex
+    // streams (> 0.58 MiB) expand cleanly without allocating 2 MiB initial tiles.
     if (tileBytes_ == (1ull * 1024ull * 1024ull) && maxPoolBytes_ >= (64ull * 1024ull * 1024ull)) {
-        return 512ull * 1024ull;
+        return 768ull * 1024ull;
     }
     constexpr UINT64 kDesiredLookahead = 3ull * 1024ull * 1024ull;
     return (std::max)(kMinTileBytes, (std::min)({tileBytes_, span / 2ull, kDesiredLookahead}));
@@ -796,12 +844,12 @@ UINT64 UmaRootBufferPool::ComputeSrvMinLookaheadBytes() const noexcept
 
 UINT64 UmaRootBufferPool::ComputeMaxSpeculativeSrvMergeBytes() const noexcept
 {
-    // Scale speculative SRV merge ceiling with tile size (8 MiB for 1 MiB runtime
-    // tiles, preserving 32 MiB for 4 MiB explicit-tile callers/tests) so speculative
-    // coalescing never creates 32 MiB committed DEFAULT buffers that bloat keepAlive L1.
-    const UINT64 tileScaledCap = (tileBytes_ <= (4ull * 1024ull * 1024ull))
-        ? (tileBytes_ * 8ull)
-        : (32ull * 1024ull * 1024ull);
+    // Cap speculative SRV merge ceiling to 4 MiB in 1 MiB runtime mode (preserving 32 MiB
+    // for 4 MiB explicit-tile callers/tests) so speculative coalescing never bloats keepAlive L1.
+    const UINT64 tileScaledCap =
+        (tileBytes_ == (1ull * 1024ull * 1024ull) && maxPoolBytes_ >= (64ull * 1024ull * 1024ull))
+            ? (4ull * 1024ull * 1024ull)
+            : ((tileBytes_ <= (4ull * 1024ull * 1024ull)) ? (tileBytes_ * 8ull) : (32ull * 1024ull * 1024ull));
     const UINT64 capBytes = (std::min)(tileScaledCap, 32ull * 1024ull * 1024ull);
     const UINT64 halfPool = maxPoolBytes_ / 2ull;
     return (std::max)(tileBytes_, (std::min)(halfPool, capBytes));
@@ -821,7 +869,7 @@ bool UmaRootBufferPool::NeedsSpeculativeSrvExpand(
     }
     if (tileBytes_ == (1ull * 1024ull * 1024ull) &&
         maxPoolBytes_ >= (64ull * 1024ull * 1024ull) &&
-        remainingBytes >= (256ull * 1024ull) &&
+        remainingBytes >= (768ull * 1024ull) &&
         entry.resource &&
         !pc_compat::pool_core::IsComExclusivelyOwned(entry.resource.Get())) {
         return false;
@@ -1218,7 +1266,18 @@ bool UmaRootBufferPool::ResolveWithBounds(
     }
     UINT64 tileEnd = (tileBase <= kMaxPtrVa - tileSpan) ? (tileBase + tileSpan) : kMaxPtrVa;
     if (tileEnd <= cpuVa || (tileEnd - cpuVa) < desiredAhead) {
-        tileBase = cpuVa & ~(kMinTileBytes - 1ull);
+        if (isSpeculativeSrv &&
+            tileBytes_ == (1ull * 1024ull * 1024ull) &&
+            maxPoolBytes_ >= (64ull * 1024ull * 1024ull) &&
+            tileSpan >= desiredAhead + (256ull * 1024ull)) {
+            constexpr UINT64 kSrvBackwardSlack = 192ull * 1024ull;
+            const UINT64 shiftedBase = (cpuVa >= kSrvBackwardSlack)
+                ? ((cpuVa - kSrvBackwardSlack) & ~(kMinTileBytes - 1ull))
+                : 0ull;
+            tileBase = (std::max)(tileBase, shiftedBase);
+        } else {
+            tileBase = cpuVa & ~(kMinTileBytes - 1ull);
+        }
         tileEnd = (tileBase <= kMaxPtrVa - tileSpan) ? (tileBase + tileSpan) : kMaxPtrVa;
     }
 
@@ -1661,7 +1720,7 @@ bool UmaRootBufferPool::ResolveWithBounds(
             const bool skipInFlightNextMerge =
                 (tileBytes_ == (1ull * 1024ull * 1024ull)) &&
                 (maxPoolBytes_ >= (64ull * 1024ull * 1024ull)) &&
-                (clampedAhead >= (128ull * 1024ull)) &&
+                (clampedAhead >= (768ull * 1024ull)) &&
                 nextIt->second->resource &&
                 !pc_compat::pool_core::IsComExclusivelyOwned(nextIt->second->resource.Get());
             if (isSpeculativeSrv &&
@@ -2482,51 +2541,68 @@ bool UmaRootBufferPool::ResolveWithBounds(
             }
             retiredEntries_.resize(writePos);
         }
-        // In 1 MiB runtime mode, keep up to 192 MiB warm for GPU-idle reuse (matching
-        // SweepIdleRuntimePoolsToBudget's soft target) and allow up to 320 MiB in-flight
-        // burst (112 + 208 MiB) so active 3D scenes never thrash into duplicate zombie L1
-        // buffers, while Present pressure trims down to 160 MiB (>=84%) / 112 MiB (>=86%).
+        // In 1 MiB runtime mode, keep up to 64 MiB warm for GPU-idle reuse (matching
+        // SweepIdleRuntimePoolsToBudget's soft target so steady internalL1 stays <= 300 MiB)
+        // and NEVER force-evict in-flight (COM refcount > 1) buffers: evicting an in-flight
+        // buffer frees 0 VRAM while its keepAlive holds a ref and triggers a duplicate-buffer
+        // re-creation spiral (uR.if -> zombie internalL1 blowup -> WaitForRetained timeout).
         const bool isRuntime1mPool = IsRuntime1mPoolConfig(tileBytes_, maxPoolBytes_);
-        constexpr UINT64 kRuntimeWarmIdleTargetBytes = 192ull * 1024ull * 1024ull;
-        constexpr UINT64 kMaxInFlightBurstBytes = 208ull * 1024ull * 1024ull;
+        constexpr UINT64 kRuntimeWarmIdleTargetBytes = 64ull * 1024ull * 1024ull;
+        constexpr UINT64 kRuntimeMinWarmPureSrvBytes = 48ull * 1024ull * 1024ull;
         const UINT64 idleEvictTargetBytes = isRuntime1mPool
-            ? (std::max)(maxPoolBytes_, kRuntimeWarmIdleTargetBytes)
-            : maxPoolBytes_;
-        const UINT64 inFlightHardCapBytes = isRuntime1mPool
-            ? ((maxPoolBytes_ <= UINT64_MAX - kMaxInFlightBurstBytes)
-                   ? (maxPoolBytes_ + kMaxInFlightBurstBytes)
-                   : UINT64_MAX)
+            ? (std::min)(maxPoolBytes_, kRuntimeWarmIdleTargetBytes)
             : maxPoolBytes_;
         while (totalBytes_ + entryBackingBytes > idleEvictTargetBytes && !entries_.empty()) {
-            // Prefer evicting the oldest exclusively-owned (GPU-idle) entry so eviction
-            // actually releases L1 VRAM instead of displacing an in-flight keepAlive
-            // buffer and triggering duplicate CreateCommittedResource allocations.
-            // Never evict an entry carrying GPU UAV writes (gpuWrittenMinOffset != UINT64_MAX),
-            // as doing so permanently destroys GPU-written state and re-uploads stale CPU RAM.
+            // Prefer evicting dead MEM_FREE GPU-written entries or the oldest exclusively-owned
+            // (GPU-idle) non-GPU-written entry so eviction releases L1 VRAM cleanly without
+            // displacing in-flight keepAlive buffers, live mapped/demand GPU UAV outputs, or
+            // collapsing the warm pure-SRV working set below 48 MiB when gpuWritten > 64 MiB.
             auto victimIt = entries_.end();
             UINT64 victimSeq = UINT64_MAX;
             auto fallbackIt = entries_.end();
             UINT64 fallbackSeq = UINT64_MAX;
+            UINT64 pureSrvTotalBytes = 0ull;
+            bool victimIsDeadGpuWritten = false;
             for (auto it = entries_.begin(); it != entries_.end(); ++it) {
-                if (it->second->gpuWrittenMinOffset.load(std::memory_order_acquire) != UINT64_MAX) {
+                const bool isExcl = !it->second->resource ||
+                    pc_compat::pool_core::IsComExclusivelyOwned(it->second->resource.Get());
+                const UINT64 seq = it->second->lastUsedSeq.load(std::memory_order_relaxed);
+                const UINT64 gpuMinOff =
+                    it->second->gpuWrittenMinOffset.load(std::memory_order_acquire);
+                if (gpuMinOff == UINT64_MAX) {
+                    const UINT64 eb = (it->second->backingBytes != 0ull)
+                        ? it->second->backingBytes : it->second->sizeBytes;
+                    pureSrvTotalBytes += eb;
+                }
+                if (gpuMinOff != UINT64_MAX) {
+                    if (isExcl &&
+                        uma_root_detail::IsGpuWrittenBackingFreed(
+                            it->second->isDemandReserve, it->second->cpuBase,
+                            it->second->sizeBytes, gpuMinOff)) {
+                        victimIt = it;
+                        victimSeq = 0ull;
+                        victimIsDeadGpuWritten = true;
+                        break;
+                    }
                     continue;
                 }
-                const UINT64 seq = it->second->lastUsedSeq.load(std::memory_order_relaxed);
-                if (seq < fallbackSeq) {
+                if (!isRuntime1mPool && seq < fallbackSeq) {
                     fallbackIt = it;
                     fallbackSeq = seq;
                 }
-                if (seq < victimSeq &&
-                    (!it->second->resource ||
-                     pc_compat::pool_core::IsComExclusivelyOwned(it->second->resource.Get()))) {
+                if (seq < victimSeq && isExcl) {
                     victimIt = it;
                     victimSeq = seq;
                 }
             }
             bool evictedInFlight = false;
+            if (isRuntime1mPool && !victimIsDeadGpuWritten &&
+                pureSrvTotalBytes <= kRuntimeMinWarmPureSrvBytes) {
+                break;
+            }
             if (victimIt == entries_.end()) {
-                if (fallbackIt == entries_.end() ||
-                    totalBytes_ + entryBackingBytes <= inFlightHardCapBytes) {
+                if (isRuntime1mPool || fallbackIt == entries_.end() ||
+                    totalBytes_ + entryBackingBytes <= maxPoolBytes_) {
                     break;
                 }
                 victimIt = fallbackIt;

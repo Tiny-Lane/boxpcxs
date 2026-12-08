@@ -643,6 +643,7 @@ struct UmaBufferSlabPoolStats {
     uint64_t detachedStaticSlabs = 0ull;
     uint64_t totalDynDetached = 0ull;
     uint64_t staticRotated = 0ull;
+    uint64_t staticRotatedLiveDirect = 0ull;
     uint64_t staticCapSpills = 0ull;
     uint64_t staticNonLocalRejects = 0ull;
     uint64_t exactHits = 0ull;
@@ -661,6 +662,7 @@ UINT64 TrimUmaBufferSlabPoolForOwner(
 void FlushUmaBufferSlabPoolDetachedForOwner(const void* ownerResolver, UINT64 curXmemGen = 0ull) noexcept;
 void InvalidateUmaBufferSlabPoolRanges(const std::pair<UINT64, UINT64>* ranges, size_t count) noexcept;
 bool IsColdStaticSlabEvictionInProgress() noexcept;
+UINT64 GetUmaBufferSlabBytes() noexcept;
 UmaBufferSlabPoolStats SnapshotUmaBufferSlabPoolStats() noexcept;
 
 // Bounded, persistently-mapped, size-bucketed recycle pool for large (>= 64 KiB)

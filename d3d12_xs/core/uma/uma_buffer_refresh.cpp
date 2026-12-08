@@ -901,10 +901,8 @@ void ClassifyBufferDomainLocked(
             }
             if (ok) {
                 rec.cachedXmemGen.store(curXmemGen, std::memory_order_release);
-                if (rec.cpuBaseAddr == rec.titleBaseAddr) {
-                    rec.hasXmemSectionEpoch = QueryXMemSectionRangeEpochFast(
-                        rec.titleBaseAddr, rec.effectiveSpan, rec.xmemSectionEpoch);
-                }
+                rec.hasXmemSectionEpoch = QueryXMemBufferSectionRangeEpochFast(
+                    rec.titleBaseAddr, rec.cpuBaseAddr, rec.effectiveSpan, rec.xmemSectionEpoch);
                 outRoSummaryRevalidated = true;
                 static_cast<void>(EnsureRadixLeavesPreAllocatedLocked(rec, radix));
                 return;
@@ -918,10 +916,8 @@ void ClassifyBufferDomainLocked(
             }
             if (ok) {
                 rec.cachedXmemGen.store(curXmemGen, std::memory_order_release);
-                if (rec.cpuBaseAddr == rec.titleBaseAddr) {
-                    rec.hasXmemSectionEpoch = QueryXMemSectionRangeEpochFast(
-                        rec.titleBaseAddr, rec.effectiveSpan, rec.xmemSectionEpoch);
-                }
+                rec.hasXmemSectionEpoch = QueryXMemBufferSectionRangeEpochFast(
+                    rec.titleBaseAddr, rec.cpuBaseAddr, rec.effectiveSpan, rec.xmemSectionEpoch);
                 outRoSummaryRevalidated = true;
                 static_cast<void>(EnsureRadixLeavesPreAllocatedLocked(rec, radix));
                 return;
@@ -1077,9 +1073,9 @@ void ClassifyBufferDomainLocked(
         std::fill(rec.subPageHashValidBits.begin(), rec.subPageHashValidBits.end(), uint8_t{0u});
     }
     rec.cachedXmemGen.store(curXmemGen, std::memory_order_release);
-    if (rec.domain == SyncDomain::SectionOrNoWw && rec.cpuBaseAddr == rec.titleBaseAddr) {
-        rec.hasXmemSectionEpoch = QueryXMemSectionRangeEpochFast(
-            rec.titleBaseAddr, rec.effectiveSpan, rec.xmemSectionEpoch);
+    if (rec.domain == SyncDomain::SectionOrNoWw) {
+        rec.hasXmemSectionEpoch = QueryXMemBufferSectionRangeEpochFast(
+            rec.titleBaseAddr, rec.cpuBaseAddr, rec.effectiveSpan, rec.xmemSectionEpoch);
     } else {
         rec.hasXmemSectionEpoch = false;
         rec.xmemSectionEpoch = {};
@@ -3104,6 +3100,7 @@ UmaBufferRefreshResult SyncBufferRangeNow(
             bool armedBeforeRead = false;
             bool wasAlreadyArmedBeforeBlock = false;
             bool roFaultedThisBlock = false;
+            bool disarmedThisSubmit = false;
             RoBlockState candidateRo{};
             if (roBlk.armed == 1u && !ctx.forceRescan) {
                 const bool needsXmemReval =
@@ -3154,17 +3151,17 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                     roFaultedThisBlock =
                         (primarySt.lastVehFaultEpoch > roBlk.roEpoch) ||
                         (peerSt.lastVehFaultEpoch > roBlk.roEpoch);
+                    disarmedThisSubmit = true;
                     roBlk.armed = 0u;
                     roBlk.cleanHashStreak = 0u;
-                    if (roFaultedThisBlock) {
-                        if (roBlk.faultBackoff < 8u) {
-                            ++roBlk.faultBackoff;
-                        }
-                    } else if (roBlk.faultBackoff == 0u) {
-                        // Sibling readback disarm (not a CPU VEH write fault) must not
-                        // escalate exponential backoff past 1 (2 clean passes).
-                        roBlk.faultBackoff = 1u;
+                    if (roFaultedThisBlock && roBlk.faultBackoff < 8u) {
+                        ++roBlk.faultBackoff;
                     }
+                    // Non-VEH disarms (sibling GPU readback or XMem remap) keep
+                    // faultBackoff unchanged so GPU-written blocks re-arm immediately
+                    // on this submit (hitting O(1) roClean on the next submit), while
+                    // disarmedThisSubmit forces one baseline-hash-diff check for this
+                    // disarm window so CPU writes while disarmed are never missed.
                 }
             } else if (roBlk.armed == 2u) {
                 // Transitioned from GpuOnly to CPU-writable: clear sentinel before arming.
@@ -3175,7 +3172,7 @@ UmaBufferRefreshResult SyncBufferRangeNow(
             const bool radixWakeupThisBlock = (blkSynced > 0ull && blkRadixMax > blkSynced);
             const bool blockHasCpuReclaimEvent = roFaultedThisBlock || radixWakeupThisBlock;
             const bool maySkipGpuWholeReadHash =
-                isGpuWholeProtected && !blockHasCpuReclaimEvent &&
+                isGpuWholeProtected && !blockHasCpuReclaimEvent && !disarmedThisSubmit &&
                 (wasAlreadyArmedBeforeBlock || (roEnabled && !ctx.forceRescan && roBlk.faultBackoff == 0u));
 
             if (!maySkipGpuWholeReadHash && !EnsureSubPageHashesAllocated(*rec)) {
@@ -3403,7 +3400,8 @@ UmaBufferRefreshResult SyncBufferRangeNow(
             // pages; fall back to baseline-hash-diff reclaim so genuine CPU writes while
             // RO-guard is disarmed are never silently dropped.
             const bool roUnarmedWindow =
-                !wasAlreadyArmedBeforeBlock && (roBlk.faultBackoff > 0u || !armedBeforeRead);
+                !wasAlreadyArmedBeforeBlock &&
+                (disarmedThisSubmit || roBlk.faultBackoff > 0u || !armedBeforeRead);
             const bool skipGpuWholeReadHash =
                 isGpuWholeProtected && !blockHasCpuReclaimEvent && !roUnarmedWindow;
             if (!skipGpuWholeReadHash && !EnsureSubPageHashesAllocated(*rec)) {
@@ -4839,6 +4837,8 @@ PfnUmaQueryMappedIdentityRange ResolveUmaQueryMappedIdentityRange() noexcept
                     s_fn.store(fn, std::memory_order_release);
                 }
                 s_checkedMod.store(mod, std::memory_order_release);
+            } else {
+                fn = s_fn.load(std::memory_order_acquire);
             }
         }
     }
@@ -5073,45 +5073,95 @@ void SyncDeferredUmaBuffersForLists(
             continue;
         }
         tlBatchRecs[i] = rec;
-        if (rec->domainSnapshot.load(std::memory_order_acquire) !=
-            static_cast<uint8_t>(SyncDomain::XmemWriteWatch)) {
+        const uint8_t domSnap = rec->domainSnapshot.load(std::memory_order_acquire);
+        if (domSnap != static_cast<uint8_t>(SyncDomain::XmemWriteWatch) &&
+            domSnap != static_cast<uint8_t>(SyncDomain::Unclassified)) {
             continue;
         }
         std::shared_lock<std::shared_mutex> sl(rec->syncMutex);
         if (!rec->alive.load(std::memory_order_acquire) ||
             rec->nativeBuffer != ref.nativeBuffer ||
             (ref.binding.token != 0ull && rec->binding != ref.binding) ||
-            rec->domain != SyncDomain::XmemWriteWatch ||
-            rec->cpuBaseAddr < 0x10000ull ||
             rec->effectiveSpan == 0ull) {
+            continue;
+        }
+        UINT64 cpuBase = 0ull;
+        UINT64 vadBase = 0ull;
+        bool useBlockSlice = false;
+        if (rec->domain == SyncDomain::XmemWriteWatch) {
+            if (rec->cpuBaseAddr < 0x10000ull) {
+                continue;
+            }
+            cpuBase = rec->cpuBaseAddr;
+            vadBase = rec->xmemVadBase;
+            useBlockSlice = !rec->blockSyncedEpoch.empty();
+        } else if (rec->domain == SyncDomain::Unclassified &&
+                   rec->initialized.load(std::memory_order_acquire) &&
+                   rec->titleBaseAddr >= 0x10000ull &&
+                   rec->effectiveSpan <= SIZE_MAX) {
+            // Probe XMem WriteWatch read-only without mutating domain/roBlocks before
+            // Loop 2's InitializeBufferRecordLocked runs, so newly-seen XmemWriteWatch
+            // buffers join Loop 1's single batched DrainXmemRangesToRadix cleanly.
+            UINT64 probeCpu = 0ull;
+            if (ResolveContiguousCpuRange(rec->titleBaseAddr, rec->effectiveSpan, probeCpu) &&
+                probeCpu >= 0x10000ull &&
+                GetWriteWatchJournal().HasXmemWriteWatch(
+                    reinterpret_cast<const void*>(static_cast<uintptr_t>(probeCpu)),
+                    static_cast<size_t>(rec->effectiveSpan))) {
+                cpuBase = probeCpu;
+            } else if (GetWriteWatchJournal().HasXmemWriteWatch(
+                           reinterpret_cast<const void*>(static_cast<uintptr_t>(rec->titleBaseAddr)),
+                           static_cast<size_t>(rec->effectiveSpan))) {
+                cpuBase = rec->titleBaseAddr;
+            } else {
+                continue;
+            }
+            MEMORY_BASIC_INFORMATION wwMbi{};
+            if (::VirtualQuery(
+                    reinterpret_cast<LPCVOID>(static_cast<uintptr_t>(cpuBase)),
+                    &wwMbi, sizeof(wwMbi)) == sizeof(wwMbi) &&
+                wwMbi.AllocationBase != nullptr) {
+                vadBase = static_cast<UINT64>(reinterpret_cast<uintptr_t>(wwMbi.AllocationBase));
+            }
+            useBlockSlice = (rec->effectiveSpan > kWholeBufferSyncCapBytes);
+        } else {
             continue;
         }
         UINT64 drainBegin = 0ull;
         UINT64 drainEnd = rec->effectiveSpan;
-        if (!rec->blockSyncedEpoch.empty()) {
+        if (useBlockSlice) {
             const UINT64 reqBegin = (std::min)(ref.begin, rec->effectiveSpan);
             const UINT64 reqEnd = (std::min)(ref.end, rec->effectiveSpan);
             if (reqEnd <= reqBegin) {
                 continue;
             }
+            const size_t numBlocks = !rec->blockSyncedEpoch.empty()
+                ? rec->blockSyncedEpoch.size()
+                : static_cast<size_t>((rec->effectiveSpan + kTitlePageBytes - 1ull) >> kLargePageShift);
+            if (numBlocks == 0u) {
+                continue;
+            }
             const size_t firstBlk = static_cast<size_t>(reqBegin >> kLargePageShift);
             const size_t lastBlk = (std::min)(
                 static_cast<size_t>((reqEnd - 1ull) >> kLargePageShift),
-                rec->blockSyncedEpoch.size() - 1u);
+                numBlocks - 1u);
             drainBegin = static_cast<UINT64>(firstBlk) << kLargePageShift;
             drainEnd = (std::min)(rec->effectiveSpan, static_cast<UINT64>(lastBlk + 1u) << kLargePageShift);
         }
-        if (drainEnd > drainBegin && drainBegin <= UINT64_MAX - rec->cpuBaseAddr) {
-            const UINT64 spanStart = rec->cpuBaseAddr + drainBegin;
+        if (drainEnd > drainBegin && drainBegin <= UINT64_MAX - cpuBase) {
+            const UINT64 spanStart = cpuBase + drainBegin;
             const UINT64 spanLen = drainEnd - drainBegin;
             const UINT64 spanEnd = (spanLen <= UINT64_MAX - spanStart)
                 ? (spanStart + spanLen)
                 : UINT64_MAX;
-            // Pass rec->xmemVadBase directly: DrainXmemRangesToRadix already caps
-            // same-VAD gap coalescing at kMaxSameVadGapBytes (4 MiB), so artificial
-            // 32 MiB bucket XOR splits only broke adjacent spans into extra syscalls.
-            const UINT64 vadKey = (rec->xmemVadBase != 0ull && spanStart >= rec->xmemVadBase)
-                ? rec->xmemVadBase
+            // Giant (>= 16 MiB) spans stay unmerged (vadKey=0) so they never drag
+            // neighboring small buffers into one huge GetWriteWatch probe; smaller
+            // spans pass xmemVadBase for bounded coalescing in DrainXmemRangesToRadix.
+            constexpr UINT64 kMaxCoalescedSpanBytes = 16ull << 20u;
+            const UINT64 vadKey =
+                (spanLen < kMaxCoalescedSpanBytes &&
+                 vadBase != 0ull && spanStart >= vadBase)
+                ? vadBase
                 : 0ull;
             try {
                 const size_t xIdx = tlXmemRanges.size();

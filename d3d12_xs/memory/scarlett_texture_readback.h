@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <span>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "scarlett_readback_ranges.h"
@@ -243,6 +244,18 @@ public:
         return sLiveCount_.load(std::memory_order_relaxed) != 0u;
     }
 
+    static void NoteUnknownTextureUavWrite() noexcept
+    {
+        if (HasEnrolledTextures()) {
+            sUnknownUavWriteEpoch_.fetch_add(1ull, std::memory_order_release);
+        }
+    }
+
+    [[nodiscard]] static UINT64 UnknownTextureUavWriteEpoch() noexcept
+    {
+        return sUnknownUavWriteEpoch_.load(std::memory_order_acquire);
+    }
+
     static void NoteCandidateWrite(
         std::vector<ID3D12Resource*>& listWrites,
         ID3D12Resource* native) noexcept
@@ -293,9 +306,11 @@ private:
     struct Impl;
     static Impl& State() noexcept;
     inline static std::atomic<UINT32> sLiveCount_{0u};
+    inline static std::atomic<UINT64> sUnknownUavWriteEpoch_{0ull};
 };
 
 void InstallMappedTextureReadbackHooks() noexcept;
+void AppendMappedTextureReadbackLayoutDiag(std::string& out) noexcept;
 
 namespace d3d12_internal {
 struct ScarlettCommandList;

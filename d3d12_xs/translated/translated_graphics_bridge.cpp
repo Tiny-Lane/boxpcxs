@@ -2193,6 +2193,8 @@ struct GraphicsTemplateStore {
 #pragma warning(pop)
 #endif
     std::array<TemplateShard, kShardCount> shards;
+    std::atomic<uint64_t> lastUseMs{0ull};
+    std::atomic<uint64_t> lastUseFrame3d{0ull};
 
     std::shared_ptr<const cache::PackCache::PreparedGraphicsTemplate> GetOrPrepareTemplate(
         ID3D12Device* device,
@@ -2203,6 +2205,8 @@ struct GraphicsTemplateStore {
         if (!device || !spec.primaryEntry) {
             return nullptr;
         }
+        lastUseMs.store(cache::CurrentPsoLruClockMs(), std::memory_order_relaxed);
+        lastUseFrame3d.store(cache::CurrentPsoLruFrame3d(), std::memory_order_relaxed);
         const GraphicsTemplateKey key{device, spec.primaryEntry, spec.psEntry, spec.isMesh};
         const size_t shardIdx = GraphicsTemplateKeyHash{}(key) % kShardCount;
         auto& shard = shards[shardIdx];
@@ -2243,6 +2247,41 @@ struct GraphicsTemplateStore {
         for (auto& shard : shards) {
             std::unique_lock lock(shard.mutex);
             shard.entries.clear();
+        }
+    }
+
+    void TrimIfIdle(
+        uint64_t nowMs,
+        uint64_t idleThresholdMs,
+        uint64_t curFrame3d,
+        uint64_t idleThresholdFrames,
+        bool force) noexcept
+    {
+        if (!force) {
+            if (idleThresholdFrames > 0ull) {
+                if (curFrame3d == 0ull) {
+                    return;
+                }
+                const uint64_t usedFrame = lastUseFrame3d.load(std::memory_order_relaxed);
+                if (curFrame3d < usedFrame || (curFrame3d - usedFrame) < idleThresholdFrames) {
+                    return;
+                }
+            }
+            const uint64_t used = lastUseMs.load(std::memory_order_relaxed);
+            if (used == 0ull || nowMs < used || (nowMs - used) < idleThresholdMs) {
+                return;
+            }
+        }
+        bool anyCleared = false;
+        for (auto& shard : shards) {
+            std::unique_lock lock(shard.mutex);
+            if (!shard.entries.empty()) {
+                shard.entries.clear();
+                anyCleared = true;
+            }
+        }
+        if (anyCleared) {
+            lastUseMs.store(0ull, std::memory_order_relaxed);
         }
     }
 };
@@ -3269,6 +3308,16 @@ try
 {
     if (!device || !pack.IsLoaded() || !library || !compiler ||
         impl_->knownPrewarm.joinable()) return;
+    // When the on-disk .psolib is already warm, on-demand LoadGraphicsPipeline
+    // hits take <1ms without retaining 1,100+ uncompressed DXIL templates and
+    // eager driver PSO objects in private commit across ui_menu -> 3D gameplay.
+    wchar_t warmPrewarmFlag[4]{};
+    const DWORD warmPrewarmLen = GetEnvironmentVariableW(
+        L"PC_COMPAT_D3D12_GFX_WARM_PREWARM", warmPrewarmFlag, 4u);
+    const bool forceWarmPrewarm = warmPrewarmLen == 1u && warmPrewarmFlag[0] == L'1';
+    if (library->IsWarmLibrary() && !forceWarmPrewarm) {
+        return;
+    }
     auto templateStore = impl_->templateStore;
     // All these records came from real demand. Unlike eager creation of
     // every title PSO, no speculative shader combinations are generated.
@@ -3628,6 +3677,7 @@ catch (...) { return E_FAIL; }
 
 void LazyGraphicsPsoMaterializer::ResetFramePsoWaitBudget() noexcept
 {
+    cache::AdvancePsoLruClockMs(GetTickCount64());
     cache::NotifyPresentFrameEnd();
 }
 
@@ -3635,6 +3685,18 @@ void LazyGraphicsPsoMaterializer::ClearTemplateCache() noexcept
 {
     if (impl_ && impl_->templateStore) {
         impl_->templateStore->Clear();
+    }
+}
+
+void LazyGraphicsPsoMaterializer::TrimIdleTemplateCache(uint64_t nowMs, bool force) noexcept
+{
+    if (impl_ && impl_->templateStore) {
+        impl_->templateStore->TrimIfIdle(
+            nowMs,
+            cache::ColdPsoLruIdleThresholdMs(),
+            cache::CurrentPsoLruFrame3d(),
+            cache::ColdTemplateIdleThresholdFrames(),
+            force);
     }
 }
 

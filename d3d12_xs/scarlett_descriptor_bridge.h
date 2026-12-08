@@ -370,6 +370,7 @@ private:
         uint64_t viewAddressSourceOffset = UINT64_MAX;
         BufferViewProjection projection{};
         CachedTitleVaSlot cachedTitleVa{};
+        UINT64 umaBackingTitleVa = 0ull;
         bool unordered = false;
         bool isBindlessUmaCandidate = false;
         bool hasMirrorToken = false;
@@ -752,9 +753,9 @@ public:
         static_assert(sizeof(ActiveSlotKey) == 24u);
         static_assert(std::is_trivially_copyable_v<ActiveSlotKey>);
 
-        // Sized for real 3D bursts (~15k live leases) with zero descriptor pinning.
-        static constexpr size_t kActiveSrcSets = 4096u;
-        static constexpr size_t kActiveContentSets = 4096u;
+        // Sized for real 3D bursts (~17.5k+ live leases) with zero descriptor pinning.
+        static constexpr size_t kActiveSrcSets = 8192u;
+        static constexpr size_t kActiveContentSets = 8192u;
         static constexpr size_t kActiveRootViewSets = 1024u;
         static constexpr size_t kActiveWays = 4u;
         static_assert((kActiveSrcSets & (kActiveSrcSets - 1u)) == 0u);
@@ -921,7 +922,8 @@ public:
 
         void Init(UINT baseSlot, UINT size, UINT64 heapId = 0ull);
         static bool TriggerPressureDrain(UINT requestedSlots,
-                                         const DynamicTablePool* targetPool = nullptr) noexcept;
+                                         const DynamicTablePool* targetPool = nullptr,
+                                         bool fromHighEnd = false) noexcept;
         void RecordPressureDrainResult(bool succeeded) noexcept;
         Telemetry SnapshotTelemetry() const noexcept;
         // Captured under the same lock as the unsuccessful allocation, before retirement.
@@ -937,13 +939,16 @@ public:
                                   UINT& outBase,
                                   bool allowPressureDrain = true,
                                   bool fromHighEnd = false,
-                                  AllocationFailure* failure = nullptr) noexcept;
+                                  AllocationFailure* failure = nullptr,
+                                  bool allowWideZoneSpill = true) noexcept;
         void ReleaseDynamicSlice(UINT first, UINT count) noexcept;
         void ReleaseLeaseSlice(UINT first, UINT count,
                                DynamicTableLease* lease) noexcept;
         // Caller holds mutex. Exact largest contiguous interval, not a
         // historical failed request or a scan of the descriptor bitmap.
         UINT LargestFreeRunLocked() const noexcept;
+        bool CanSatisfyLocked(UINT count, bool fromHighEnd = false,
+                              bool allowWideZoneSpill = true) const noexcept;
 
     private:
         static constexpr UINT kNone = UINT_MAX;
@@ -978,7 +983,9 @@ public:
         void UpdateBucketMax(UINT bucket, UINT newMax) noexcept;
         void InsertFreeRun(UINT start, UINT length) noexcept;
         void RemoveFreeRun(UINT start) noexcept;
-        bool TryAllocateLocked(UINT count, UINT& outBase, bool fromHighEnd = false) noexcept;
+        UINT WideZoneReserveEndLocked() const noexcept;
+        bool TryAllocateLocked(UINT count, UINT& outBase, bool fromHighEnd = false,
+                               bool allowWideZoneSpill = true) noexcept;
         void UnlinkActiveLease(DynamicTableLease* lease) noexcept;
         void ReleaseDynamicSliceLocked(UINT first, UINT count) noexcept;
     };
@@ -1508,6 +1515,14 @@ public:
 
         void RestoreDeferredTexPendingBits(UINT word, uint64_t bits) const noexcept;
 
+        void SetDeferredTexNoAccess(UINT index) const noexcept;
+
+        void ClearDeferredTexNoAccess(UINT index) const noexcept;
+
+        uint64_t ClaimDeferredTexNoAccessWord(UINT word, uint64_t mask) const noexcept;
+
+        void RestoreDeferredTexNoAccessBits(UINT word, uint64_t bits) const noexcept;
+
         PendingRawSlot* GetPendingRawSlot(UINT index) const noexcept
         {
             const UINT pageIdx = index >> kPendingPageShift;
@@ -1750,7 +1765,10 @@ public:
             if (shaderVisibleLazyCounter_ != nullptr && delta != 0) {
                 shaderVisibleLazyCounter_->fetch_add(delta, std::memory_order_release);
             }
-            if (bumpDirectEpoch && visibleWorkEpochs_) {
+            lazySlotMutEpoch_.fetch_add(1ull, std::memory_order_release);
+            const bool transitionedToNonEmpty =
+                (oldSrv == 0u && oldUav == 0u) && (newSrv != 0u || newUav != 0u);
+            if ((bumpDirectEpoch || transitionedToNonEmpty) && visibleWorkEpochs_) {
                 visibleWorkEpochs_->directVisiblePendingRawEpoch_.fetch_add(1ull, std::memory_order_release);
             }
         }
@@ -1870,7 +1888,12 @@ public:
             uint64_t observedGlobalMapGen = 0ull;
             uint64_t roEpoch = 0ull;
             uint64_t privateAllocBase = 0ull;
+            uint64_t secEpochExpectedSum = 0ull;
+            uint64_t secEpochMappingGen = 0ull;
             uint32_t pfnSlot = 0xFFFFFFFFu;
+            uint32_t secEpochSlotId = 0u;
+            uint32_t secEpochFirstChunk = 0u;
+            uint32_t secEpochChunkCount = 0u;
             uint8_t aliasCount = 0u;
             uint8_t armed = 0u; // 0 = unarmed, 1 = XMem-mapped RO, 2 = Private RO
             uint8_t quietStreak = 0u;
@@ -1878,6 +1901,17 @@ public:
             uint8_t unarmable = 0u;
             uint8_t hasFailedSubPage = 0u;
             uint8_t hasDeferredSubPage = 0u;
+            uint8_t secEpochQueryFailed = 0u;
+
+            void ClearSecEpoch() noexcept
+            {
+                secEpochExpectedSum = 0ull;
+                secEpochMappingGen = 0ull;
+                secEpochSlotId = 0u;
+                secEpochFirstChunk = 0u;
+                secEpochChunkCount = 0u;
+                secEpochQueryFailed = 0u;
+            }
         };
 
         void DisarmMirrorRoGuardLocked() const noexcept;
@@ -1892,6 +1926,7 @@ public:
             uint64_t cpuPage1 = 0ull;
             uint8_t singlePage = 0u;
             uint8_t multiPage = 0u;
+            uint8_t unreadable = 0u;
         };
 
         void DisarmCbvRoGuardLocked() const noexcept;
@@ -1964,6 +1999,9 @@ public:
         std::atomic<uint32_t> lazyUavCount_{0};
         std::unordered_map<UINT, LazySrvSlot> lazySrvSlots_;
         std::atomic<uint32_t> lazySrvCount_{0};
+        mutable std::atomic<uint64_t> lazySlotMutEpoch_{1ull};
+        mutable std::atomic<uint64_t> lastCheckedLazyMatCount_{UINT64_MAX};
+        mutable std::atomic<uint64_t> lastCheckedLazySlotEpoch_{0ull};
         static constexpr uint32_t kLiveStrideTableDwords = 1u << 21u;
         mutable std::mutex liveStrideMutex_;
         mutable ComPtr<ID3D12Resource> liveStrideBuffer_;
@@ -1987,6 +2025,8 @@ public:
         mutable UINT directCbvBoundWords_ = 0u;
         mutable std::atomic<UINT> bindlessSyncCursor_{0u};
         mutable std::atomic<uint64_t> lastFailedRetryEpoch_{0ull};
+        mutable std::atomic<uint64_t> lastFailedRetryGlobalClearEpoch_{0ull};
+        mutable std::atomic<LONGLONG> lastTopoFailedRetryQpc_{0LL};
         mutable std::atomic<uint64_t> lastStreamFailedRetryEpoch_{0ull};
         mutable std::atomic<LONGLONG> lastStreamFailedRetryQpc_{0LL};
         mutable std::atomic<LONGLONG> lastBindlessRollingScanQpc_{0LL};
@@ -2014,6 +2054,7 @@ public:
         mutable uint64_t mirrorRoArmedFailCount_ = 0ull;
         mutable uint64_t mirrorRoArmedDefCount_ = 0ull;
         mutable bool mirrorRoSummaryValid_ = false;
+        mutable bool mirrorRoWholeEpochFailed_ = false;
         mutable std::unique_ptr<std::atomic<uint64_t>[]> mirrorRoForceDirtyBits_;
         mutable std::atomic<std::atomic<uint64_t>*> mirrorRoForceDirtyBitsPtr_{nullptr};
         mutable UINT mirrorRoForceDirtyWords_ = 0u;
@@ -2030,6 +2071,7 @@ public:
         mutable uint64_t cbvRoPeerFirstPage_ = 0ull;
         mutable uint64_t cbvRoPeerLastPage_ = 0ull;
         mutable uint64_t cbvRoArmedCount_ = 0ull;
+        mutable uint64_t cbvRoXmemArmedCount_ = 0ull;
         mutable std::atomic<uint32_t> cbvRoActiveFlag_{0u};
         mutable std::atomic<uint64_t> lastEmptyDefDrainEpoch_{0ull};
         mutable std::atomic<uint64_t> lastEmptyDefDrainEvictEpoch_{0ull};
@@ -2070,6 +2112,18 @@ public:
         mutable std::atomic<uint64_t> deferredTexPendingCount_{0ull};
         mutable std::atomic<UINT> deferredTexDrainCursor_{0u};
         std::atomic<uint64_t>* shaderVisibleDeferredTexCounter_ = nullptr;
+        mutable std::mutex deferredTexNoAccessAllocMutex_;
+        mutable std::unique_ptr<std::atomic<uint64_t>[]> deferredTexNoAccessBits_;
+        mutable std::atomic<std::atomic<uint64_t>*> deferredTexNoAccessBitsPtr_{nullptr};
+        mutable std::unique_ptr<std::atomic<uint64_t>[]> deferredTexNoAccessL0Bits_;
+        mutable std::atomic<std::atomic<uint64_t>*> deferredTexNoAccessL0BitsPtr_{nullptr};
+        mutable UINT deferredTexNoAccessWordCount_ = 0u;
+        mutable UINT deferredTexNoAccessL0WordCount_ = 0u;
+        mutable std::atomic<uint64_t> deferredTexNoAccessCount_{0ull};
+        mutable std::atomic<UINT> deferredTexNoAccessCursor_{0u};
+        mutable std::atomic<uint64_t> lastNoAccessRetryEpoch_{0ull};
+        mutable std::atomic<LONGLONG> lastNoAccessRetryQpc_{0LL};
+        std::atomic<uint64_t>* shaderVisibleDeferredTexNoAccessCounter_ = nullptr;
         mutable std::unique_ptr<PendingStripe[]> pendingRawStripes_;
         mutable std::atomic<uint64_t> lastBindlessBufferRefreshFrame_{0ull};
         static constexpr size_t kBindlessBufDedupSlots = 32768u;
@@ -2228,6 +2282,19 @@ public:
         bool allowComDeref = true,
         bool enqueueRebind = true) noexcept;
     void ForgetRetiredBufferProjection(UINT64 token) noexcept;
+    // O(1) leaf-locked query of live NativeView slots referencing `resource` across all
+    // descriptor heaps (direct-visible slots < DirectVisibleCount() and total slots),
+    // excluding stale CpuMirrorRecordStore COM refs.
+    void QueryLiveNativeViewCounts(
+        const ID3D12Resource* resource,
+        uint32_t& outDirectCount,
+        uint32_t& outTotalCount) const noexcept;
+    // Purges live NativeView slots whose unregistered UMA title VA falls inside any
+    // newly-unmapped XMem range (when the title VA is no longer readable), immediately
+    // releasing slab liveDirect/liveTotal refs so dead-sector slabs reclaim at Priority 0.
+    UINT PurgeUnmappedNativeViews(
+        const std::pair<UINT64, UINT64>* ranges,
+        size_t count) noexcept;
 
     // Coalesces descriptor cache epoch bumps across bulk eviction/purge loops
     // (e.g. TrimUmaTexturesTo) to at most +1 per batch instead of +1 per texture.
@@ -2446,6 +2513,11 @@ public:
     bool HasAnyShaderVisibleDeferredTexPending() const noexcept
     {
         return shaderVisibleDeferredTexPendingCount_.load(std::memory_order_acquire) != 0ull;
+    }
+
+    bool HasAnyShaderVisibleDeferredTexNoAccess() const noexcept
+    {
+        return shaderVisibleDeferredTexNoAccessCount_.load(std::memory_order_acquire) != 0ull;
     }
 
     UINT MaterializeDirtyForVisibleHeap(ID3D12DescriptorHeap* visibleHeap) const noexcept;
@@ -2798,7 +2870,8 @@ private:
     ComPtr<DynamicTableLease> LeaseDynamicViews(const Heap& heap, UINT count,
                                                 bool allowPressureDrain = false,
                                                 bool fromHighEnd = false,
-                                                DynamicTablePool::AllocationFailure* failure = nullptr) const noexcept;
+                                                DynamicTablePool::AllocationFailure* failure = nullptr,
+                                                bool allowWideZoneSpill = true) const noexcept;
 
     HRESULT CreateVisibleHeap(const D3D12_DESCRIPTOR_HEAP_DESC& desc, const HeapOptions& options, Heap& heap);
 
@@ -3751,6 +3824,7 @@ private:
         static constexpr uint32_t kSmallCap = 4u;
         std::array<NativeViewResIndexEntry, kSmallCap> inlineItems{};
         uint32_t smallCount = 0u;
+        uint32_t directCount = 0u;
         std::unique_ptr<std::unordered_set<NativeViewResIndexEntry, NativeViewResIndexEntryHash>> large;
 
         bool Empty() const noexcept
@@ -3758,11 +3832,18 @@ private:
             return large ? large->empty() : (smallCount == 0u);
         }
 
+        uint32_t TotalCount() const noexcept
+        {
+            const size_t n = large ? large->size() : static_cast<size_t>(smallCount);
+            return (n > UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(n);
+        }
+
         bool Insert(const NativeViewResIndexEntry& entry);
 
         bool Erase(const NativeViewResIndexEntry& entry) noexcept;
 
         size_t CopyBatch(NativeViewResIndexEntry* out, size_t maxOut, bool& outMore) const noexcept;
+        void CopyAll(std::vector<NativeViewResIndexEntry>& out) const;
     };
 
     using NativeViewResourceMap = std::unordered_map<const ID3D12Resource*, NativeViewSlotSet>;
@@ -3796,6 +3877,8 @@ private:
     void RemoveNativeViewIndexEntryLocked(const ID3D12Resource* res, Heap* heap, UINT slot) const noexcept;
     void AddNativeViewProjectionLocked(UINT64 token, Heap* heap, UINT slot) const;
     void RemoveNativeViewProjectionLocked(UINT64 token, Heap* heap, UINT slot) const noexcept;
+    void AddNativeViewUmaTitleVaLocked(UINT64 titleVa, Heap* heap, UINT slot) const;
+    void RemoveNativeViewUmaTitleVaLocked(UINT64 titleVa, Heap* heap, UINT slot) const noexcept;
 
     void IndexNativeViewLocked(Heap* heap, UINT slot, const NativeView& view) const;
 
@@ -3947,6 +4030,7 @@ private:
         uint32_t pendingPublicationKindAndGen = 0u;
         uint64_t uavMarkBegin = 0ull;
         uint64_t uavMarkEnd = 0ull;
+        uint64_t umaFallbackTitleVa = 0ull;
     };
 
     bool MaterializeCpuMirrorTokenIntoSlot(const CpuMirrorToken& tok,
@@ -4028,7 +4112,8 @@ private:
                                            ComPtr<ID3D12Resource>& outRes,
                                            D3D12_SHADER_RESOURCE_VIEW_DESC& outSrvDesc,
                                            UINT64* outTitleAddr = nullptr,
-                                           bool allowCreate = true) const noexcept;
+                                           bool allowCreate = true,
+                                           HRESULT* outHr = nullptr) const noexcept;
 
     bool IsRestageableCbvToken(const CpuMirrorToken& tok) const noexcept
     {
@@ -4177,10 +4262,10 @@ private:
         static constexpr UINT64 kMinLogicalBytes = 4096ull;
         static constexpr UINT64 kMinPlacedBytes = 65536ull; // D3D12 buffer placement alignment
         static constexpr UINT64 kMaxPlacedBufBytes = 8ull * 1024ull * 1024ull;
-        static constexpr UINT64 kMaxPlacedHeapBytes = 120ull * 1024ull * 1024ull;
+        static constexpr UINT64 kMaxPlacedHeapBytes = 48ull * 1024ull * 1024ull;
         static constexpr UINT64 kMaxSingleBytes = 16ull * 1024ull * 1024ull;
-        static constexpr UINT64 kMaxTotalBytes = 120ull * 1024ull * 1024ull;
-        static constexpr UINT64 kMaxIdlePoolBytes = 16ull * 1024ull * 1024ull;
+        static constexpr UINT64 kMaxTotalBytes = 48ull * 1024ull * 1024ull;
+        static constexpr UINT64 kMaxIdlePoolBytes = 12ull * 1024ull * 1024ull;
         static constexpr UINT64 kLargePlacedClassBytes = 512ull * 1024ull;
         static constexpr size_t kBucketCount = 9u;  // 64 KiB .. 16 MiB
         static constexpr size_t kBloomWords = 4u;   // 256-bit lock-free filter per shard
@@ -4287,7 +4372,9 @@ private:
                 committed_.fetch_add(1ull, std::memory_order_relaxed);
             }
 
-            const UINT64 budget = (kMaxTotalBytes >= logicalBytes) ? (kMaxTotalBytes - logicalBytes) : 0ull;
+            const UINT64 accountedBytes = createdIsPlaced ? logicalBytes : allocWidth;
+            const UINT64 budget =
+                (kMaxTotalBytes >= accountedBytes) ? (kMaxTotalBytes - accountedBytes) : 0ull;
             if (LiveBytes() > budget) {
                 DrainFreeBucketsTo(budget, false);
                 for (size_t offset = 1u; offset < kShardCount && LiveBytes() > budget; ++offset) {
@@ -4331,7 +4418,7 @@ private:
                             if (inserted) {
                                 const uint64_t tick = shard.clock.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
                                 insIt->second.shadow = created;
-                                insIt->second.logicalBytes = logicalBytes;
+                                insIt->second.logicalBytes = accountedBytes;
                                 insIt->second.allocWidth = allocWidth;
                                 insIt->second.isPlaced = createdIsPlaced;
                                 insIt->second.lastUse.store(tick, std::memory_order_relaxed);
@@ -4339,7 +4426,7 @@ private:
                                 MarkSrcBloomLocked(shard, srcRes);
                                 shard.entryCount.store(static_cast<uint32_t>(shard.entries.size()),
                                                        std::memory_order_release);
-                                liveBytes_.fetch_add(logicalBytes, std::memory_order_release);
+                                liveBytes_.fetch_add(accountedBytes, std::memory_order_release);
                             }
                         } catch (...) {
                             if (poolOwned) failedPoolOwned = true;
@@ -4610,7 +4697,7 @@ private:
                 if (placedHeapBytes_ < kMaxPlacedHeapBytes) {
                     // Segregate small (64..256 KiB -> 4 MiB heaps) from large (512 KiB..8 MiB
                     // -> 8 MiB heaps) so tiny long-lived shadows never pin large heaps and
-                    // empty 8 MiB heaps reclaim cleanly inside the 120 MiB L1 shadow budget.
+                    // empty 8 MiB heaps reclaim cleanly inside the 48 MiB L1 shadow budget.
                     const UINT64 geomSize = isLargeClass
                         ? (8ull * 1024ull * 1024ull)
                         : (4ull * 1024ull * 1024ull);
@@ -5518,7 +5605,8 @@ private:
         UINT64 cbvTitleAddr = 0ull,
         UINT cbvTitleSize = 0u,
         uint64_t cbvContentHash = 0ull,
-        const UavShadowEntry* shadow = nullptr, BufferViewProjection projection = {}) const noexcept;
+        const UavShadowEntry* shadow = nullptr, BufferViewProjection projection = {},
+        UINT64 umaBackingTitleVa = 0ull) const noexcept;
 
     void CommitPendingResultToNativeSlot(Heap& heap, UINT slot, uint64_t expectedSeq,
                                          const PendingRawMaterializeResult& res,
@@ -5555,7 +5643,13 @@ private:
     UINT DrainDeferredTexPendingLocked(Heap& heap,
                                        UINT maxCreates,
                                        LONGLONG qpcBudgetTicks,
-                                       UINT* outSynced = nullptr) const noexcept;
+                                       UINT* outSynced = nullptr,
+                                       UINT64 maxBakeBackingBytes = 0ull) const noexcept;
+
+    UINT PromoteReadableNoAccessDeferredTexLocked(Heap& heap,
+                                                  UINT maxPromotes,
+                                                  LONGLONG qpcBudgetTicks,
+                                                  bool* outCompleted = nullptr) const noexcept;
 
     bool MaterializePendingRawSlotLocked(Heap& heap, UINT slotIndex, bool commitNativeSlot,
                                          CpuMirrorToken* outRealToken,
@@ -5630,6 +5724,7 @@ private:
     mutable std::atomic<uint64_t> shaderVisibleDirectDirtyCount_{0ull};
     mutable std::atomic<int64_t> shaderVisibleLazyCount_{0};
     mutable std::atomic<uint64_t> shaderVisibleDeferredTexPendingCount_{0ull};
+    mutable std::atomic<uint64_t> shaderVisibleDeferredTexNoAccessCount_{0ull};
     uint8_t pendingRawSeqPad4_[56]{};
     mutable std::atomic<int64_t> totalUavShadowCount_{0};
     uint8_t pendingRawSeqPad5_[56]{};
@@ -5879,6 +5974,19 @@ private:
     mutable CpuMirrorStatCounters cpuMirrorStats_{};
     mutable std::array<NativeViewResIndexShard, kNativeViewResIndexShards> nativeViewResIndex_{};
     mutable std::atomic<uint64_t> nativeViewResIndexTotal_{0ull};
+
+    static constexpr uint32_t kUmaTitleVaShardCount = 64u;
+    static constexpr uint32_t kUmaTitleVaShardShift = 20u; // 1 MiB shards
+    struct NativeViewUmaTitleVaShard {
+        mutable descriptor_bridge_detail::SrwLock lock;
+        std::map<UINT64, NativeViewSlotSet> index;
+    };
+    static size_t UmaTitleVaShardIndex(UINT64 va) noexcept
+    {
+        return static_cast<size_t>((va >> kUmaTitleVaShardShift) & (kUmaTitleVaShardCount - 1u));
+    }
+    mutable std::array<NativeViewUmaTitleVaShard, kUmaTitleVaShardCount> nativeViewUmaTitleVaIndex_{};
+    mutable std::atomic<uint64_t> nativeViewUmaTitleVaTotal_{0ull};
 
     struct DeferredVaSlotRef {
         uint64_t heapId = 0ull;

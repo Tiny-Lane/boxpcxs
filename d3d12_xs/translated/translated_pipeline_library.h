@@ -333,7 +333,19 @@ public:
     void NoteWarmCompute(const std::array<uint8_t, 32>& sha, bool persistNow = false) noexcept;
     [[nodiscard]] bool IsSlowCompute(const std::array<uint8_t, 32>& sha) const noexcept;
     void NoteSlowCompute(const std::array<uint8_t, 32>& sha) noexcept;
+    using IdleTrimHook = std::function<void(uint64_t nowMs, bool force)>;
+
+    void RegisterIdleTrimHook(const void* tag, IdleTrimHook hook) noexcept;
+    void UnregisterIdleTrimHook(const void* tag) noexcept;
+    [[nodiscard]] bool HasIdleTrimHook(const void* tag) const noexcept;
+
     void SaveUsageHistory() noexcept;
+    // Releases idle read-only shards, exclusively-owned dedup entries, and
+    // (when clean and idle past the dormancy window, or when force == true)
+    // the primary ID3D12PipelineLibrary1 + mapped .psolib snapshot. Subsequent
+    // disk loads/stores transparently reopen the snapshot on demand.
+    void TrimIdleState(bool force = false) noexcept;
+    [[nodiscard]] bool IsPrimaryLibraryDormant() const noexcept;
 
     // S_OK published a snapshot, S_FALSE had no work or was rate limited.
     // Pass forceRewrite = true to publish the serialized snapshot even when no
@@ -665,5 +677,20 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+// Lightweight per-Present monotonic clock (ms) and 3D-frame counter for
+// hot-path PSO LRU stamping without per-draw GetTickCount64 syscalls.
+void AdvancePsoLruClockMs(uint64_t nowMs) noexcept;
+[[nodiscard]] uint64_t CurrentPsoLruClockMs() noexcept;
+void ObservePsoLruFrame3d(uint64_t scene3dFrame) noexcept;
+void SetPsoLruFrame3dForTest(uint64_t scene3dFrame) noexcept;
+[[nodiscard]] uint64_t CurrentPsoLruFrame3d() noexcept;
+
+// Runtime policy toggles for cold graphics ID3D12PipelineState LRU eviction.
+[[nodiscard]] bool ColdPsoLruEvictionEnabled() noexcept;
+[[nodiscard]] uint64_t ColdPsoLruIdleThresholdMs() noexcept;
+[[nodiscard]] uint64_t ColdPsoLruIdleThresholdFrames() noexcept;
+[[nodiscard]] uint64_t ColdTemplateIdleThresholdFrames() noexcept;
+[[nodiscard]] size_t ColdPsoLruMinResidentSlots() noexcept;
 
 } // namespace pc_compat::translated_shader_cache

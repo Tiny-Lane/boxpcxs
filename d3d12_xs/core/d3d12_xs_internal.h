@@ -22,6 +22,7 @@
 #include "../scarlett_timestamp_readback.h"
 #include "../memory/scarlett_translated_page_directory.h"
 #include "../memory/scarlett_writable_buffer_use.h"
+#include "../memory/scarlett_write_watch_journal.h"
 #include "../uma_upload/uma_upload_memory.h"
 #include "../uma_upload/uma_upload_layout.h"
 #include "../uma_upload/uma_upload_uploader.h"
@@ -283,6 +284,10 @@ struct StripedAtomicU64 {
 static_assert(sizeof(StripedAtomicU64<16u>) == 16u * 64u);
 
 struct PhaseProfileCounters {
+    // Unconditional real-work progress heartbeat (always ticks even when PHASE_PROFILE=0)
+    // so WaitForRetained / WaitForSeqLocked distinguish active scene-load recording/prep
+    // from genuine deadlocks without waiting on profiling flags.
+    StripedAtomicU64<16u> unconditionalWorkHeartbeat{};
     // Hot multi-threaded recording/descriptor/material counters (striped per cache line).
     StripedAtomicU64<16u> closeCount{};
     StripedAtomicU64<16u> closeRefreshTicks{};
@@ -345,6 +350,11 @@ inline PhaseProfileCounters& GetPhaseProfileCounters() noexcept
 {
     static alignas(64) PhaseProfileCounters counters{};
     return counters;
+}
+
+inline void NoteUnconditionalWorkHeartbeat(UINT64 delta = 1ull) noexcept
+{
+    GetPhaseProfileCounters().unconditionalWorkHeartbeat.fetch_add(delta, std::memory_order_relaxed);
 }
 
 void RecordPresentTelemetry(UINT64 gbDraws, bool isScene3dActive,
@@ -604,11 +614,23 @@ inline bool FastQueryWritableCompletionQword(
         return false;
     }
     const DWORD baseProtect = region.Protect & 0xFFu;
+    bool roGuarded = false;
     if (baseProtect != PAGE_READWRITE && baseProtect != PAGE_EXECUTE_READWRITE) {
-        if (entry && resolvedAddress >= entry->regionBase && resolvedAddress < entry->regionEnd) {
-            InvalidateWritableCompletionCache(resolvedAddress);
+        const DWORD allocProtect = region.AllocationProtect & 0xFFu;
+        const bool readableNow =
+            (baseProtect == PAGE_READONLY || baseProtect == PAGE_EXECUTE_READ);
+        const bool writableAlloc =
+            (allocProtect == PAGE_READWRITE || allocProtect == PAGE_EXECUTE_READWRITE);
+        if (readableNow && writableAlloc &&
+            pc_compat::ScarlettReadOnlyPageGuard::SharedInstance().QueryPageState(
+                resolvedAddress & ~65535ull).armed) {
+            roGuarded = true;
+        } else {
+            if (entry && resolvedAddress >= entry->regionBase && resolvedAddress < entry->regionEnd) {
+                InvalidateWritableCompletionCache(resolvedAddress);
+            }
+            return false;
         }
-        return false;
     }
     const UINT64 segBase = static_cast<UINT64>(reinterpret_cast<UINT_PTR>(region.BaseAddress));
     const UINT64 segEnd = segBase + region.RegionSize;
@@ -617,7 +639,7 @@ inline bool FastQueryWritableCompletionQword(
     if (!ok) {
         return false;
     }
-    if (entry) {
+    if (entry && !roGuarded) {
         entry->regionBase = segBase;
         entry->regionEnd = segEnd;
         entry->regionSize = region.RegionSize;
@@ -873,7 +895,9 @@ struct ComputeBufferAliasWriter {
 };
 void PrepareSelectiveComputeUavReadbacks(
     ScarlettCommandList* list, std::span<const ComputeBufferAliasWriter> writers,
-    std::span<ID3D12Resource* const> uavResources) noexcept;
+    std::span<ID3D12Resource* const> uavResources,
+    UINT64 shaderHashPrefix = 0ull) noexcept;
+bool FormatSelectiveUavReadbackProfile(char* outBuf, size_t outBufBytes, double msPerTick) noexcept;
 struct ComputeBufferAliasCopy {
     ID3D12Resource* source = nullptr;
     ComPtr<ID3D12Resource> destination;

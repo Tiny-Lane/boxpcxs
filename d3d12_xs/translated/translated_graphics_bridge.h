@@ -306,6 +306,7 @@ struct TranslatedGraphicsStateCache {
     ID3D12RootSignature* overlayRoot = nullptr;
     const void* overlayPlan = nullptr;
     bool overlayIsRectList = false;
+    std::shared_ptr<const void> overlayOwner;
 
     bool formatValidated = false;
     const void* formatValidatedPlan = nullptr;
@@ -326,6 +327,9 @@ struct TranslatedGraphicsStateCache {
 
     uint32_t fastDirtyFlagsSet = 0u;
 
+    const ID3D12Resource* lastBakeFlushRtv = nullptr;
+    const ID3D12DescriptorHeap* lastBakeFlushHeap = nullptr;
+
     void InvalidateOmAndOverlay() noexcept
     {
         omValid = false;
@@ -339,6 +343,8 @@ struct TranslatedGraphicsStateCache {
         overlayPso = nullptr;
         overlayRoot = nullptr;
         overlayPlan = nullptr;
+        overlayIsRectList = false;
+        overlayOwner.reset();
         formatValidated = false;
         formatValidatedPlan = nullptr;
         bindingsRetained = false;
@@ -376,6 +382,8 @@ struct TranslatedGraphicsStateCache {
         rootSigValid = false;
         boundRootSig = nullptr;
         bindingsRetained = false;
+        lastBakeFlushRtv = nullptr;
+        lastBakeFlushHeap = nullptr;
         InvalidateRootArguments();
     }
 
@@ -625,6 +633,7 @@ public:
         const std::shared_ptr<translated_shader_cache::AsyncPsoCompiler>& compiler) noexcept;
     void StopKnownPrewarm() noexcept;
     void ClearTemplateCache() noexcept;
+    void TrimIdleTemplateCache(uint64_t nowMs, bool force = false) noexcept;
 
 private:
     struct Impl;

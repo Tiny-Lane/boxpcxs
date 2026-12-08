@@ -5,10 +5,14 @@
 #include "../../memory/resource_alias_manager.h"
 #include "../../memory/scarlett_mapped_identity.h"
 #include "../../memory/scarlett_memory_domains.h"
+#include "../../memory/scarlett_texture_readback.h"
 #include "../../memory/scarlett_write_watch_journal.h"
 #include "uma_buffer_refresh.h"
 #include "uma_texture_ahead.h"
 #include "../../srv_backing/srv_backing_uma_texture.h"
+#include "../../srv_backing/uma_reserved_tile_pool.h"
+
+#include <psapi.h>
 
 #include <algorithm>
 #include <array>
@@ -23,11 +27,36 @@
 #include <string>
 #include <vector>
 
+namespace pc_compat::scarlett_compute {
+UINT64 SweepIdleUmaRootPoolsToBudget(bool trimActiveToBudget, UINT64 pressureTargetBytes = 0ull) noexcept;
+} // namespace pc_compat::scarlett_compute
+
 namespace pc_compat::d3d12_internal {
 
 namespace cmdlist3d::uma_internal {
 
 namespace {
+
+UINT64 QueryCurrentProcessPrivateCommitBytes() noexcept
+{
+    using PfnK32GetProcessMemoryInfo = BOOL(WINAPI*)(HANDLE, PPROCESS_MEMORY_COUNTERS, DWORD);
+    static const PfnK32GetProcessMemoryInfo s_fn = []() noexcept -> PfnK32GetProcessMemoryInfo {
+        if (HMODULE k32 = ::GetModuleHandleW(L"kernel32.dll")) {
+            return reinterpret_cast<PfnK32GetProcessMemoryInfo>(
+                ::GetProcAddress(k32, "K32GetProcessMemoryInfo"));
+        }
+        return nullptr;
+    }();
+    if (!s_fn) {
+        return 0ull;
+    }
+    PROCESS_MEMORY_COUNTERS_EX pmc{};
+    pmc.cb = sizeof(pmc);
+    if (!s_fn(::GetCurrentProcess(), reinterpret_cast<PPROCESS_MEMORY_COUNTERS>(&pmc), sizeof(pmc))) {
+        return 0ull;
+    }
+    return static_cast<UINT64>(pmc.PrivateUsage);
+}
 
 struct UmaUpgradeState {
     std::atomic<UINT64> lastSmoothVramMaintFrame{UINT64_MAX};
@@ -167,6 +196,11 @@ void MaybeRunPresentSmoothVramMaintenance(
     const UINT64 nowMs = ::GetTickCount64();
 
     if (srvBacking) {
+        const UINT64 unmappedReserved = srvBacking->DrainPendingReservedUnmaps(curFrameIndex);
+        if (unmappedReserved > 0ull) {
+            GlobalUmaMaterialTelemetry().smoothRetiredDrainedBytes.fetch_add(
+                unmappedReserved, std::memory_order_relaxed);
+        }
         std::vector<UINT64> rebindTitleVas;
         pc_compat::srv_backing::StreamingRecheckTelemetry recheckTelemetry{};
         pc_compat::srv_backing::StreamingRecheckResolverRegistry::Instance().RunForOwner(
@@ -204,6 +238,9 @@ void MaybeRunPresentSmoothVramMaintenance(
         memory.ullAvailPageFile < kCriticalHostCommitBytes;
     const bool trimForHostCommit = haveMemStatus &&
         memory.ullAvailPageFile <= kHostCommitGrowthReserveBytes;
+    const UINT64 processPrivateBytes = QueryCurrentProcessPrivateCommitBytes();
+    const bool highPrivateCommit =
+        processPrivateBytes >= pc_compat::ScarlettVramBudget::kXssHighCommitPrivateTriggerBytes;
     const UINT64 retiredBefore = srvBacking ? srvBacking->RetiredTextureBytes() : 0ull;
     const UINT64 liveStagingAtCheck = budget->StagingBytes();
     const UINT64 prevStagingSeen =
@@ -222,11 +259,23 @@ void MaybeRunPresentSmoothVramMaintenance(
     const UINT64 internalCeiling = budget->InternalL1CeilingBytes();
     const bool trimInternalL1 =
         criticalHostCommit ||
+        highPrivateCommit ||
         budget->LiveInternalL1Bytes() > (internalCeiling / 2ull);
+    // Gentle Phase-0 (unmapped XMem sectors) + Phase-1 (Reserved mip-tail demotion)
+    // ONLY soft trim at 1,550 MiB keeps srvTex below the 1,800 MiB wall while
+    // TrimUmaTexturesTo forbids destructive Phase-2 bindless eviction below 95% Local.
+    constexpr UINT64 kXssSoftPhase01SrvTargetBytes = 1550ull * 1024ull * 1024ull;
+    const UINT64 trackedSrvForSoft = srvBacking
+        ? (std::max)(srvBacking->LiveUmaTextureBytes(), budget->LiveSrvTextureBytes())
+        : 0ull;
+    const bool softPhase01SrvTrim =
+        srvBacking && trackedSrvForSoft > kXssSoftPhase01SrvTargetBytes;
     if (!plan.shouldTrimColdSrv &&
+        !softPhase01SrvTrim &&
         !plan.shouldTrimIdleStaging &&
         !idleStagingAgeTrim &&
         !trimForHostCommit &&
+        !highPrivateCommit &&
         !trimInternalL1 &&
         !plan.shouldDrainRetired &&
         retiredBefore == 0ull &&
@@ -313,13 +362,23 @@ void MaybeRunPresentSmoothVramMaintenance(
                curFrameIndex >= lastEvictFrame + kHighPressurePendingIntervalFrames)
             : (curFrameIndex >= lastEvictFrame + kGentleNonLocalTrimIntervalFrames));
 
-    if (allowGentleEvictThisFrame && plan.shouldTrimColdSrv && srvBacking) {
+    if (allowGentleEvictThisFrame && (plan.shouldTrimColdSrv || softPhase01SrvTrim) && srvBacking) {
         const UINT64 curLiveSrv = srvBacking->LiveUmaTextureBytes();
-        if (curLiveSrv > plan.targetSrvTexBytes) {
-            // The backing resolver owns residency. Let its eviction callback clear
-            // views only for resources actually removed from the cache. CPU table
-            // feedback cannot prove that a shader stopped indexing a bindless slot.
-            const UINT64 evicted = srvBacking->TrimUmaTexturesTo(plan.targetSrvTexBytes);
+        const UINT64 curTrackedSrv = (std::max)(curLiveSrv, budget->LiveSrvTextureBytes());
+        UINT64 effectiveSrvTarget = plan.shouldTrimColdSrv
+            ? plan.targetSrvTexBytes
+            : kXssSoftPhase01SrvTargetBytes;
+        if (softPhase01SrvTrim) {
+            effectiveSrvTarget = (std::min)(effectiveSrvTarget, kXssSoftPhase01SrvTargetBytes);
+        }
+        if (curTrackedSrv > effectiveSrvTarget) {
+            // Account for any pending/pool delta between ScarlettVramBudget and live map
+            // so lossless Phase 0 + Phase 1 still demote Reserved top mips cleanly.
+            const UINT64 budgetDelta = (curTrackedSrv > curLiveSrv) ? (curTrackedSrv - curLiveSrv) : 0ull;
+            const UINT64 trimTarget = (effectiveSrvTarget > budgetDelta)
+                ? (effectiveSrvTarget - budgetDelta)
+                : 1ull;
+            const UINT64 evicted = srvBacking->TrimUmaTexturesTo(trimTarget, /*hardCeiling=*/false);
             if (evicted > 0ull) {
                 markRetiredPending();
                 auto& matStats = GlobalUmaMaterialTelemetry();
@@ -329,7 +388,10 @@ void MaybeRunPresentSmoothVramMaintenance(
         }
     }
 
-    if (trimForHostCommit || plan.shouldTrimIdleStaging || idleStagingAgeTrim || plan.nonLocalSpillActive) {
+    const bool didTrimStaging =
+        trimForHostCommit || highPrivateCommit || plan.shouldTrimIdleStaging ||
+        idleStagingAgeTrim || plan.nonLocalSpillActive;
+    if (didTrimStaging) {
         if (idleStagingAgeTrim) {
             upgrades->lastIdleStagingAgeTrimFrame.store(curFrameIndex, std::memory_order_relaxed);
         }
@@ -346,7 +408,8 @@ void MaybeRunPresentSmoothVramMaintenance(
             (stagingCeiling > 16ull * 1024ull * 1024ull)
                 ? (stagingCeiling - 16ull * 1024ull * 1024ull)
                 : (stagingCeiling / 2ull);
-        const bool tightStagingFloors = liveStagingAtCheck >= softStagingTrigger;
+        const bool tightStagingFloors =
+            liveStagingAtCheck >= softStagingTrigger || plan.nonLocalSpillActive;
         // Retain one hot staging chunk under mild pressure so AcquireStagingSlice
         // can still reuse committed memory while growth allocations are gated.
         const UINT64 stagingHotFloorBytes = criticalHostCommit ? 0ull
@@ -368,7 +431,8 @@ void MaybeRunPresentSmoothVramMaintenance(
                 trimmedCmdListPools, std::memory_order_relaxed);
         }
         if (descriptors) {
-            const UINT64 shadowFloor = criticalHostCommit ? 0ull : (16ull * 1024ull * 1024ull);
+            const UINT64 shadowFloor = criticalHostCommit ? 0ull
+                : (tightStagingFloors ? (8ull * 1024ull * 1024ull) : (16ull * 1024ull * 1024ull));
             const UINT64 trimmedShadows = descriptors->TrimUnalignedRawBufferShadows(shadowFloor);
             if (trimmedShadows > 0ull) {
                 GlobalUmaMaterialTelemetry().smoothStagingTrimBytes.fetch_add(
@@ -376,33 +440,37 @@ void MaybeRunPresentSmoothVramMaintenance(
             }
         }
         const UINT64 hwRtUploadFloor = criticalHostCommit ? 0ull
-            : (tightStagingFloors ? (4ull * 1024ull * 1024ull) : (8ull * 1024ull * 1024ull));
+            : (tightStagingFloors ? (2ull * 1024ull * 1024ull) : (4ull * 1024ull * 1024ull));
         const UINT64 trimmedHwRtStaging = pc_compat::hwrt::TrimHwRtIdleStaging(hwRtUploadFloor);
         if (trimmedHwRtStaging > 0ull) {
             GlobalUmaMaterialTelemetry().smoothStagingTrimBytes.fetch_add(
                 trimmedHwRtStaging, std::memory_order_relaxed);
         }
-        const UINT64 nonLocalShadowTarget = criticalHostCommit ? 0ull : (4ull * 1024ull * 1024ull);
+        const UINT64 nonLocalShadowTarget = criticalHostCommit ? 0ull
+            : (tightStagingFloors ? (2ull * 1024ull * 1024ull) : (4ull * 1024ull * 1024ull));
         static_cast<void>(
             pc_compat::memory::ResourceAliasManager::Instance().TrimIdleNonLocalShadows(
                 nonLocalShadowTarget, /*onlyExclusive=*/!criticalHostCommit));
-        if (srvBacking && (plan.shouldTrimIdleStaging || idleStagingAgeTrim || trimForHostCommit)) {
+        if (srvBacking && (plan.shouldTrimIdleStaging || idleStagingAgeTrim || trimForHostCommit || plan.nonLocalSpillActive)) {
             const UINT64 liveStagingNow = budget->StagingBytes();
             const UINT64 curBufBytes = srvBacking->LiveUmaBufferBytes();
             UINT64 effectiveBufTarget = plan.shouldTrimIdleStaging
                 ? plan.targetStagingBufferBytes
-                : pc_compat::ScarlettVramBudget::kStagingTrimTargetBytes;
+                : (plan.nonLocalSpillActive
+                       ? pc_compat::ScarlettVramBudget::kXssStagingSoftTrimTargetBytes
+                       : pc_compat::ScarlettVramBudget::kStagingTrimTargetBytes);
             if (liveStagingNow >= hardStagingTrigger ||
                 (criticalHostCommit && liveStagingNow >= urgentStagingTrigger)) {
                 effectiveBufTarget = 0ull;
             } else if (liveStagingNow >= urgentStagingTrigger) {
-                effectiveBufTarget = (std::min)(effectiveBufTarget, 32ull * 1024ull * 1024ull);
-            } else if (effectiveBufTarget <= 32ull * 1024ull * 1024ull) {
+                effectiveBufTarget = (std::min)(effectiveBufTarget, 16ull * 1024ull * 1024ull);
+            } else if (!plan.nonLocalSpillActive &&
+                       effectiveBufTarget < pc_compat::ScarlettVramBudget::kXssStagingSoftTrimTargetBytes) {
                 // Keep soft trims non-aggressive until live staging approaches the ceiling
                 // so warm UmaBufferSlabPool static/recycled slabs do not churn unnecessarily.
-                effectiveBufTarget = pc_compat::ScarlettVramBudget::kStagingTrimTargetBytes;
+                effectiveBufTarget = pc_compat::ScarlettVramBudget::kXssStagingSoftTrimTargetBytes;
             }
-            if (curBufBytes > effectiveBufTarget || liveStagingNow >= softStagingTrigger) {
+            if (curBufBytes > effectiveBufTarget || liveStagingNow >= softStagingTrigger || plan.nonLocalSpillActive) {
                 const UINT64 trimmedBuf = srvBacking->TrimUmaBuffersTo(effectiveBufTarget);
                 if (trimmedBuf > 0ull) {
                     if (curBufBytes > effectiveBufTarget || srvBacking->RetiredTextureBytes() > 0ull) {
@@ -415,10 +483,36 @@ void MaybeRunPresentSmoothVramMaintenance(
         }
     }
     if (trimInternalL1) {
-        const UINT64 aliasTarget = criticalHostCommit ? 0ull : (8ull * 1024ull * 1024ull);
+        const UINT64 liveInternalNow = budget->LiveInternalL1Bytes();
+        const bool tightInternalL1 =
+            highPrivateCommit || liveInternalNow >= ((internalCeiling * 3ull) / 4ull);
+        const bool trimActiveRootPool =
+            criticalHostCommit || liveInternalNow > ((internalCeiling * 5ull) / 6ull);
+        const UINT64 rootPoolTarget = criticalHostCommit
+            ? (64ull * 1024ull * 1024ull)
+            : (128ull * 1024ull * 1024ull);
+        static_cast<void>(
+            pc_compat::scarlett_compute::SweepIdleUmaRootPoolsToBudget(
+                trimActiveRootPool, rootPoolTarget));
+        const UINT64 aliasTarget = criticalHostCommit ? 0ull
+            : (tightInternalL1 ? (4ull * 1024ull * 1024ull) : (8ull * 1024ull * 1024ull));
         static_cast<void>(
             pc_compat::memory::ResourceAliasManager::Instance().TrimIdleInternalL1(
                 aliasTarget, /*onlyExclusive=*/!criticalHostCommit));
+        if (!didTrimStaging) {
+            const UINT64 asyncDetileFloor = criticalHostCommit ? 0ull
+                : (tightInternalL1 ? (4ull * 1024ull * 1024ull) : (8ull * 1024ull * 1024ull));
+            const UINT64 trimmedDetile = TrimIdleTranslatedAsyncStaging(asyncDetileFloor);
+            if (trimmedDetile > 0ull) {
+                GlobalUmaMaterialTelemetry().smoothStagingTrimBytes.fetch_add(
+                    trimmedDetile, std::memory_order_relaxed);
+            }
+            if (descriptors) {
+                const UINT64 shadowTarget = criticalHostCommit ? 0ull
+                    : (tightInternalL1 ? (16ull * 1024ull * 1024ull) : (32ull * 1024ull * 1024ull));
+                static_cast<void>(descriptors->TrimUnalignedRawBufferShadows(shadowTarget));
+            }
+        }
     }
 }
 
@@ -496,8 +590,9 @@ void AppendUmaMaterialTelemetryFields(std::string& out) noexcept
 {
     const auto& stats = uma_internal::GlobalUmaMaterialTelemetry();
     const auto dedupStats = uma_internal::SnapshotSubresourceDedupStats();
+    const auto rtStats = pc_compat::srv_backing::UmaReservedTilePool::Instance().SnapshotStats();
     constexpr double kInvMiB = 1.0 / (1024.0 * 1024.0);
-    char buf[1024]{};
+    char buf[1280]{};
     const int n = std::snprintf(
         buf, sizeof(buf),
         "[pc_compat][uma_material_telemetry] lazyMaterialized=%llu "
@@ -506,7 +601,8 @@ void AppendUmaMaterialTelemetryFields(std::string& out) noexcept
         "deltaSubSkipped=%llu deltaSubUploaded=%llu deltaWholeSkipped=%llu deltaSkippedMB=%.1f "
         "smoothColdTrims=%llu smoothColdTrimEvictedMB=%.1f "
         "smoothStagingTrimMB=%.1f smoothRetiredDrainedMB=%.1f "
-        "mipUpgradesOk=%llu reservedStreamRechecks=%llu\n",
+        "mipUpgradesOk=%llu reservedStreamRechecks=%llu "
+        "resTile(cnt=%llu up=%llu dem=%llu mapMB=%.1f heapMB=%.1f demMB=%.1f unmapMB=%.1f)\n",
         static_cast<unsigned long long>(stats.lazyMaterialized.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(stats.asyncDetileSubmitted.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(stats.asyncDetileCompleted.load(std::memory_order_relaxed)),
@@ -525,7 +621,14 @@ void AppendUmaMaterialTelemetryFields(std::string& out) noexcept
         static_cast<unsigned long long>(
             uma_internal::GlobalMipUpgradesOk().load(std::memory_order_relaxed) +
             pc_compat::srv_backing::g_umaInlineMipUpgradesOk.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(uma_internal::GlobalReservedStreamRechecks().load(std::memory_order_relaxed)));
+        static_cast<unsigned long long>(uma_internal::GlobalReservedStreamRechecks().load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(rtStats.reservedCreated),
+        static_cast<unsigned long long>(rtStats.mipUpgrades),
+        static_cast<unsigned long long>(rtStats.topMipDemotions),
+        static_cast<double>(rtStats.liveMappedBytes) * kInvMiB,
+        static_cast<double>(rtStats.liveHeapBytes) * kInvMiB,
+        static_cast<double>(rtStats.demotedBytesQueued) * kInvMiB,
+        static_cast<double>(rtStats.unmappedBytesFreed) * kInvMiB);
     if (n > 0) {
         try {
             const size_t len = (std::min)(static_cast<size_t>(n), sizeof(buf) - 1u);
@@ -538,7 +641,7 @@ void AppendUmaMaterialTelemetryFields(std::string& out) noexcept
     const int sn = std::snprintf(
         slabBuf, sizeof(slabBuf),
         "[pc_compat][buf_slab_telemetry] statSlabs=%llu/%llu cap=%llu barMB=%.1f l0MB=%.1f "
-        "dynSlabs=%llu detNow=%llu detTot=%llu sDet=%llu sRot=%llu spills=%llu nlRej=%llu "
+        "dynSlabs=%llu detNow=%llu detTot=%llu sDet=%llu sRot=%llu sRotLive=%llu spills=%llu nlRej=%llu "
         "exHit=%llu covHit=%llu lCovHit=%llu mStat=%llu mDyn=%llu prom=%llu recl=%llu sMB=%.1f dMB=%.1f\n",
         static_cast<unsigned long long>(slabStats.liveStaticSlabs),
         static_cast<unsigned long long>(slabStats.peakStaticSlabs),
@@ -550,6 +653,7 @@ void AppendUmaMaterialTelemetryFields(std::string& out) noexcept
         static_cast<unsigned long long>(slabStats.totalDynDetached),
         static_cast<unsigned long long>(slabStats.detachedStaticSlabs),
         static_cast<unsigned long long>(slabStats.staticRotated),
+        static_cast<unsigned long long>(slabStats.staticRotatedLiveDirect),
         static_cast<unsigned long long>(slabStats.staticCapSpills),
         static_cast<unsigned long long>(slabStats.staticNonLocalRejects),
         static_cast<unsigned long long>(slabStats.exactHits),
@@ -568,6 +672,8 @@ void AppendUmaMaterialTelemetryFields(std::string& out) noexcept
         } catch (...) {
         }
     }
+    pc_compat::srv_backing::AppendTex1dTelemetrySummary(out);
+    pc_compat::AppendMappedTextureReadbackLayoutDiag(out);
 }
 
 } // namespace cmdlist3d

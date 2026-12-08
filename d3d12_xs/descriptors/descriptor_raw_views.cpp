@@ -121,7 +121,8 @@ HRESULT ScarlettDescriptorBridge::CreateTranslatedRawRootView(ID3D12DescriptorHe
                     }
                 }
                 auto lease = LeaseDynamicViews(
-                    *heap, 1u, /*allowPressureDrain=*/false, /*fromHighEnd=*/true);
+                    *heap, 1u, /*allowPressureDrain=*/false, /*fromHighEnd=*/true,
+                    nullptr, /*allowWideZoneSpill=*/attempt != 0);
                 if (!lease) {
                     if (attempt == 0 && heap->dynamicPool_ && heap->dynamicPool_->capacity >= 1u) {
                         drainedPool = heap->dynamicPool_;
@@ -259,7 +260,9 @@ HRESULT ScarlettDescriptorBridge::CreateTranslatedRawRootView(ID3D12DescriptorHe
         }
         if (attempt != 0 || !drainedPool) break;
         // Never run queue pressure drains under Bridge::mutex_.
-        if (!DynamicTablePool::TriggerPressureDrain(1u, drainedPool.get())) drainedPool.reset();
+        if (!DynamicTablePool::TriggerPressureDrain(1u, drainedPool.get(), /*fromHighEnd=*/true)) {
+            drainedPool.reset();
+        }
     }
     return E_INVALIDARG;
 }

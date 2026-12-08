@@ -172,12 +172,7 @@ bool SplitBufferOffsetForRawView(
     UINT& outRelativeOffset) noexcept
 {
     if (accessBytes > 0xFFFFFFFFull) return false;
-    if (byteOffset <= (0xFFFFFFFFull - accessBytes)) {
-        outBaseShift = 0ull;
-        outRelativeOffset = static_cast<UINT>(byteOffset);
-        return true;
-    }
-    const UINT64 baseShift = byteOffset & ~255ull;
+    const UINT64 baseShift = ScarlettIndirectClampPass::ComputeRawViewBaseShift(byteOffset, accessBytes);
     const UINT64 relative = byteOffset - baseShift;
     if (relative > (0xFFFFFFFFull - accessBytes)) return false;
     outBaseShift = baseShift;
@@ -391,7 +386,14 @@ ScarlettIndirectClampPass::ListScratch::ListScratch(ListScratch&& other) noexcep
       dirtyUavSyncOverflow_(other.dirtyUavSyncOverflow_),
       syncedBarrierEpoch_(other.syncedBarrierEpoch_),
       dirtyUavSyncResources_(other.dirtyUavSyncResources_),
-      dirtyUavSyncCount_(other.dirtyUavSyncCount_)
+      dirtyUavSyncCount_(other.dirtyUavSyncCount_),
+      syncedUavResources_(other.syncedUavResources_),
+      syncedUavResourceCount_(other.syncedUavResourceCount_),
+      syncedUavResourcesEpoch_(other.syncedUavResourcesEpoch_),
+      recentInputs_(other.recentInputs_),
+      recentInputCount_(other.recentInputCount_),
+      lastOpenEmittedGlobalUav_(other.lastOpenEmittedGlobalUav_),
+      lastOpenEmittedTargetedUav_(other.lastOpenEmittedTargetedUav_)
 {
     other.batchJobTableMapped_ = nullptr;
     other.argumentsGpuVa_ = 0ull;
@@ -409,6 +411,11 @@ ScarlettIndirectClampPass::ListScratch::ListScratch(ListScratch&& other) noexcep
     other.dirtyUavSyncOverflow_ = false;
     other.syncedBarrierEpoch_ = 0ull;
     other.dirtyUavSyncCount_ = 0u;
+    other.syncedUavResourceCount_ = 0u;
+    other.syncedUavResourcesEpoch_ = 0ull;
+    other.recentInputCount_ = 0u;
+    other.lastOpenEmittedGlobalUav_ = false;
+    other.lastOpenEmittedTargetedUav_ = false;
     other.liveBatch_.reset();
 }
 
@@ -445,6 +452,13 @@ ScarlettIndirectClampPass::ListScratch::operator=(ListScratch&& other) noexcept
     syncedBarrierEpoch_ = other.syncedBarrierEpoch_;
     dirtyUavSyncResources_ = other.dirtyUavSyncResources_;
     dirtyUavSyncCount_ = other.dirtyUavSyncCount_;
+    syncedUavResources_ = other.syncedUavResources_;
+    syncedUavResourceCount_ = other.syncedUavResourceCount_;
+    syncedUavResourcesEpoch_ = other.syncedUavResourcesEpoch_;
+    recentInputs_ = other.recentInputs_;
+    recentInputCount_ = other.recentInputCount_;
+    lastOpenEmittedGlobalUav_ = other.lastOpenEmittedGlobalUav_;
+    lastOpenEmittedTargetedUav_ = other.lastOpenEmittedTargetedUav_;
     liveBatch_.reset();
 
     other.batchJobTableMapped_ = nullptr;
@@ -463,6 +477,11 @@ ScarlettIndirectClampPass::ListScratch::operator=(ListScratch&& other) noexcept
     other.dirtyUavSyncOverflow_ = false;
     other.syncedBarrierEpoch_ = 0ull;
     other.dirtyUavSyncCount_ = 0u;
+    other.syncedUavResourceCount_ = 0u;
+    other.syncedUavResourcesEpoch_ = 0ull;
+    other.recentInputCount_ = 0u;
+    other.lastOpenEmittedGlobalUav_ = false;
+    other.lastOpenEmittedTargetedUav_ = false;
     other.liveBatch_.reset();
     return *this;
 }
@@ -557,6 +576,11 @@ void ScarlettIndirectClampPass::ListScratch::ResetRecordingCursors(
     pendingGlobalUavEpoch_ = 0ull;
     dirtyUavSyncOverflow_ = false;
     dirtyUavSyncCount_ = 0u;
+    syncedUavResourceCount_ = 0u;
+    syncedUavResourcesEpoch_ = 0ull;
+    recentInputCount_ = 0u;
+    lastOpenEmittedGlobalUav_ = false;
+    lastOpenEmittedTargetedUav_ = false;
     recordingGeneration_ = recordingGeneration;
 }
 
@@ -1377,26 +1401,23 @@ bool ScarlettIndirectClampPass::BeginClampDispatch(
     ListScratch& scratch,
     bool syncSourceUavBeforeRead,
     bool targetedSourceUavBarrier,
-    ID3D12Resource* targetedSrc,
-    bool targetedSrcAllowUav,
-    ID3D12Resource* targetedCount,
-    bool targetedCountAllowUav) noexcept
+    ID3D12Resource* const* targetedUavResources,
+    UINT targetedUavCount) noexcept
 {
-    D3D12_RESOURCE_BARRIER preBarriers[4]{};
+    D3D12_RESOURCE_BARRIER preBarriers[kMaxBatchInputBuffers + 2u]{};
     UINT preBarrierCount = 0u;
     bool emittedGlobalUav = false;
+    bool emittedTargetedUav = false;
     if (syncSourceUavBeforeRead) {
-        if (targetedSourceUavBarrier) {
-            const bool canTargetSrc = !targetedSrc || targetedSrcAllowUav;
-            const bool canTargetCnt = !targetedCount || targetedCount == targetedSrc || targetedCountAllowUav;
-            if (canTargetSrc && canTargetCnt && (targetedSrc || targetedCount)) {
-                if (targetedSrc) {
-                    preBarriers[preBarrierCount++] = translated_detail::MakeUavBarrier(targetedSrc);
+        if (targetedSourceUavBarrier && targetedUavResources && targetedUavCount > 0u) {
+            const UINT count = (std::min)(targetedUavCount, kMaxBatchInputBuffers);
+            for (UINT i = 0u; i < count; ++i) {
+                if (targetedUavResources[i]) {
+                    preBarriers[preBarrierCount++] = translated_detail::MakeUavBarrier(targetedUavResources[i]);
+                    emittedTargetedUav = true;
                 }
-                if (targetedCount && targetedCount != targetedSrc) {
-                    preBarriers[preBarrierCount++] = translated_detail::MakeUavBarrier(targetedCount);
-                }
-            } else {
+            }
+            if (!emittedTargetedUav) {
                 preBarriers[preBarrierCount++] = translated_detail::MakeUavBarrier(nullptr);
                 emittedGlobalUav = true;
             }
@@ -1405,6 +1426,8 @@ bool ScarlettIndirectClampPass::BeginClampDispatch(
             emittedGlobalUav = true;
         }
     }
+    scratch.lastOpenEmittedGlobalUav_ = emittedGlobalUav;
+    scratch.lastOpenEmittedTargetedUav_ = emittedTargetedUav;
     if (scratch.argumentState_ != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
         preBarriers[preBarrierCount++] = translated_detail::MakeTransitionBarrier(
             scratch.arguments_.Get(), scratch.argumentState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -1527,6 +1550,7 @@ HRESULT ScarlettIndirectClampPass::OpenLiveBatch(
         UINT64 baseShift = 0ull;
         UINT64 gpuVa = 0ull;
         bool isUploadHeap = false;
+        bool allowUav = false;
         bool syncUav = false;
     };
     std::array<InputSlot, kMaxBatchInputBuffers> inputSlots{};
@@ -1534,30 +1558,33 @@ HRESULT ScarlettIndirectClampPass::OpenLiveBatch(
 
     auto findOrAddInput = [&](
         ID3D12Resource* res, UINT64 baseShift, UINT64 gpuVa, bool isUploadHeap,
-        bool syncUav, UINT& outSlot) noexcept -> bool {
+        bool allowUav, bool syncUav, UINT& outSlot) noexcept -> bool {
         for (UINT s = 0u; s < inputSlotCount; ++s) {
             if (inputSlots[s].resource == res && inputSlots[s].baseShift == baseShift) {
                 outSlot = s;
                 inputSlots[s].isUploadHeap = inputSlots[s].isUploadHeap && isUploadHeap;
+                inputSlots[s].allowUav = inputSlots[s].allowUav && allowUav;
                 inputSlots[s].syncUav = inputSlots[s].syncUav || syncUav;
                 return true;
             }
         }
         if (inputSlotCount >= kMaxBatchInputBuffers) return false;
         outSlot = inputSlotCount;
-        inputSlots[inputSlotCount++] = InputSlot{res, baseShift, gpuVa + baseShift, isUploadHeap, syncUav};
+        inputSlots[inputSlotCount++] = InputSlot{
+            res, baseShift, gpuVa + baseShift, isUploadHeap, allowUav, syncUav
+        };
         return true;
     };
 
     UINT srcSlot = 0u;
     if (!findOrAddInput(firstJob.source, info.srcBaseShift, info.srcGpuVa, info.srcIsUploadHeap,
-                        firstJob.options.syncSourceUavBeforeRead, srcSlot)) {
+                        info.srcAllowUav, firstJob.options.syncSourceUavBeforeRead, srcSlot)) {
         return E_INVALIDARG;
     }
     UINT countSlot = 0u;
     if (info.hasCount &&
         !findOrAddInput(firstJob.count, info.countBaseShift, info.countGpuVa, info.countIsUploadHeap,
-                        firstJob.options.syncSourceUavBeforeRead, countSlot)) {
+                        info.countAllowUav, firstJob.options.syncSourceUavBeforeRead, countSlot)) {
         return E_INVALIDARG;
     }
     for (UINT i = 0u; i < extraInputCount && inputSlotCount < kMaxBatchInputBuffers; ++i) {
@@ -1572,9 +1599,11 @@ HRESULT ScarlettIndirectClampPass::OpenLiveBatch(
             }
         }
         if (alreadyBound) continue;
+        bool extraAllowUav = false;
         UINT64 extraGpuVa = 0ull;
         bool extraIsUploadHeap = false;
-        if (!CoversBufferRange(extra.resource, extra.baseShift, 4ull, true, nullptr, &extraGpuVa, &extraIsUploadHeap) ||
+        if (!CoversBufferRangeFast(extra.resource, extra.baseShift, 4ull, extra.knownInfo,
+                                   &extraAllowUav, &extraGpuVa, &extraIsUploadHeap) ||
             !extraGpuVa || extra.baseShift > UINT64_MAX - extraGpuVa ||
             ((extraGpuVa + extra.baseShift) & 3ull) != 0ull) {
             continue;
@@ -1582,15 +1611,34 @@ HRESULT ScarlettIndirectClampPass::OpenLiveBatch(
         UINT extraSlot = 0u;
         static_cast<void>(findOrAddInput(
             extra.resource, extra.baseShift, extraGpuVa, extraIsUploadHeap,
-            extra.syncUavBeforeRead, extraSlot));
+            extraAllowUav, extra.syncUavBeforeRead, extraSlot));
     }
 
     bool allSlotsGpuImmutableUpload = (inputSlotCount > 0u);
-    bool syncSourceUavBeforeRead = firstJob.options.syncSourceUavBeforeRead;
+    bool syncSourceUavBeforeRead = false;
+    bool allSyncedSlotsAllowUav = true;
+    std::array<ID3D12Resource*, kMaxBatchInputBuffers> targetedUavResources{};
+    UINT targetedUavCount = 0u;
     for (UINT s = 0u; s < inputSlotCount; ++s) {
         if (!inputSlots[s].isUploadHeap) {
             allSlotsGpuImmutableUpload = false;
-            if (inputSlots[s].syncUav) syncSourceUavBeforeRead = true;
+            if (inputSlots[s].syncUav) {
+                syncSourceUavBeforeRead = true;
+                if (!inputSlots[s].allowUav) {
+                    allSyncedSlotsAllowUav = false;
+                } else {
+                    bool dup = false;
+                    for (UINT u = 0u; u < targetedUavCount; ++u) {
+                        if (targetedUavResources[u] == inputSlots[s].resource) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup && targetedUavCount < targetedUavResources.size()) {
+                        targetedUavResources[targetedUavCount++] = inputSlots[s].resource;
+                    }
+                }
+            }
         }
     }
 
@@ -1608,15 +1656,11 @@ HRESULT ScarlettIndirectClampPass::OpenLiveBatch(
     const bool targetedUav =
         syncSourceUavBeforeRead &&
         firstJob.options.targetedSourceUavBarrier &&
-        extraInputCount == 0u;
-    const bool srcAllowUav =
-        firstJob.options.knownSource.valid && firstJob.options.knownSource.allowUav;
-    const bool cntAllowUav =
-        info.hasCount && firstJob.options.knownCount.valid && firstJob.options.knownCount.allowUav;
+        allSyncedSlotsAllowUav &&
+        targetedUavCount > 0u;
     const bool inlineResetBudget = BeginClampDispatch(
         list, scratch, syncSourceUavBeforeRead, targetedUav,
-        firstJob.source, srcAllowUav,
-        info.hasCount ? firstJob.count : nullptr, cntAllowUav);
+        targetedUavResources.data(), targetedUavCount);
     const UINT headerFlags = inlineResetBudget ? kInternalFlagResetBudget : 0u;
 
     auto* const jobsCpu = static_cast<uint8_t*>(jobTableCpu) + kLiveBatchHeaderBytes;

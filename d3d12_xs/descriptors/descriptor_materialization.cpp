@@ -856,19 +856,20 @@ void ScarlettDescriptorBridge::CommitPendingResultToNativeSlot(Heap& heap, UINT 
     }
     ComPtr<ID3D12Resource> deferredMatRes;
     D3D12_SHADER_RESOURCE_VIEW_DESC deferredMatSrv{};
+    HRESULT deferredMatHr = S_OK;
     bool hasDeferredMat = false;
     uint64_t deferredEvictEpoch = 0ull;
     if (res.ok && res.isDeferredUmaTex &&
         realTok.magic == kCpuMirrorTokenMagic) {
         deferredEvictEpoch = deferredTexEvictEpoch_.load(std::memory_order_acquire);
         hasDeferredMat = PreMaterializeDeferredUmaTexToken(
-            realTok, deferredMatRes, deferredMatSrv, nullptr, /*allowCreate=*/false);
+            realTok, deferredMatRes, deferredMatSrv, nullptr, /*allowCreate=*/false, &deferredMatHr);
         if (!hasDeferredMat && allowDeferredTexCreate) {
             if (outAttemptedDeferredCreate) {
                 *outAttemptedDeferredCreate = true;
             }
             hasDeferredMat = PreMaterializeDeferredUmaTexToken(
-                realTok, deferredMatRes, deferredMatSrv, nullptr, /*allowCreate=*/true);
+                realTok, deferredMatRes, deferredMatSrv, nullptr, /*allowCreate=*/true, &deferredMatHr);
         }
         if (hasDeferredMat &&
             deferredTexEvictEpoch_.load(std::memory_order_acquire) != deferredEvictEpoch) {
@@ -936,10 +937,12 @@ void ScarlettDescriptorBridge::CommitPendingResultToNativeSlot(Heap& heap, UINT 
             heap.ClearDeferredTexPending(slot);
         } else if (res.isDeferredUmaTex) {
             UpdateSlotShadowLocked(heap, slot, UavShadowEntry{});
+            bool noAccessDeferredRetry = false;
             if (hasDeferredMat && deferredMatRes) {
                 WriteDeferredSrvToSlotLocked(heap, slot, deferredMatRes.Get(), deferredMatSrv);
                 displacedView = InstallResolvedSlotViewLocked(
-                    heap, slot, deferredMatRes.Get(), nullptr, false, &deferredMatSrv);
+                    heap, slot, deferredMatRes.Get(), nullptr, false, &deferredMatSrv,
+                    nullptr, {}, 0ull, 0u, 0ull, nullptr, {}, res.deferredUmaTex.titleAddr);
                 PublishPendingMirrorSigLocked(heap, slot, mirrorSig, true);
                 heap.ClearDeferredTexPending(slot);
             } else {
@@ -955,11 +958,17 @@ void ScarlettDescriptorBridge::CommitPendingResultToNativeSlot(Heap& heap, UINT 
                 } else {
                     PublishPendingMirrorSigLocked(heap, slot, mirrorSig, false);
                     heap.ClearDeferredTexPending(slot);
+                    if (copyVisible &&
+                        deferredMatHr == HRESULT_FROM_WIN32(ERROR_NOACCESS) &&
+                        res.deferredUmaTex.titleAddr != 0ull) {
+                        heap.SetDeferredTexNoAccess(slot);
+                        noAccessDeferredRetry = true;
+                    }
                 }
             }
             heap.SetEncodedStride(slot, 0u);
             heap.initialized_[slot].store(
-                (!hasDeferredMat && !allowDeferredTexCreate)
+                (!hasDeferredMat && (!allowDeferredTexCreate || noAccessDeferredRetry))
                     ? Heap::kSlotStateDeferredPlaceholder : Heap::kSlotStateNative,
                 std::memory_order_release);
         } else if (res.isUav) {
@@ -1021,7 +1030,7 @@ void ScarlettDescriptorBridge::CommitPendingResultToNativeSlot(Heap& heap, UINT 
             SetRawTwinShadowProjection(rawTwinShadow, slotShadow, res.Projection());
             displacedView = InstallResolvedSlotViewLocked(
                 heap, slot, natRes, nullptr, false, srvPtr, nullptr, {}, 0ull, 0u, 0ull, &slotShadow,
-                res.Projection());
+                res.Projection(), res.umaFallbackBufTitleVa);
             heap.SetEncodedStride(slot, stride);
             UpdateSlotShadowLocked(heap, slot, std::move(slotShadow), std::move(rawTwinShadow));
             heap.initialized_[slot].store(Heap::kSlotStateNative, std::memory_order_release);
@@ -1434,11 +1443,28 @@ UINT ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, U
     if (!heap.metaBits_ || count == 0u || index >= heap.LogicalCount()) {
         return 0u;
     }
+    if (heap.lazySrvCount_.load(std::memory_order_acquire) == 0u &&
+        heap.lazyUavCount_.load(std::memory_order_acquire) == 0u) {
+        return 0u;
+    }
     const UINT clampedCount = (std::min)(count, heap.LogicalCount() - index);
     const UINT last = index + clampedCount - 1u;
     const UINT firstWord = index >> 6u;
     const UINT lastWord = last >> 6u;
     if (lastWord >= heap.metaWordCount_) {
+        return 0u;
+    }
+    const bool isFullDirectScan = (index == 0u && clampedCount == heap.DirectVisibleCount());
+    const auto readLazyMatCount = []() noexcept -> uint64_t {
+        const uint64_t c = ScarlettResource::SnapshotStats().lazyResourcesMaterialized;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        return c;
+    };
+    const uint64_t startLazySlotEpoch = heap.lazySlotMutEpoch_.load(std::memory_order_acquire);
+    const uint64_t startLazyMat = isFullDirectScan ? readLazyMatCount() : 0ull;
+    if (isFullDirectScan &&
+        startLazySlotEpoch == heap.lastCheckedLazySlotEpoch_.load(std::memory_order_acquire) &&
+        startLazyMat == heap.lastCheckedLazyMatCount_.load(std::memory_order_acquire)) {
         return 0u;
     }
     struct PendingLazySlot {
@@ -1455,33 +1481,62 @@ UINT ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, U
         if (!checkSrv && !checkUav) {
             return 0u;
         }
-        for (UINT word = firstWord; word <= lastWord; ++word) {
-            uint64_t bits = heap.metaBits_[word].load(std::memory_order_acquire);
-            while (bits) {
-                const UINT slot = (word << 6u) + static_cast<UINT>(std::countr_zero(bits));
-                bits &= bits - 1u;
-                if (slot < index || slot > last) {
-                    continue;
+        const size_t lazyTotal = heap.lazySrvSlots_.size() + heap.lazyUavSlots_.size();
+        const size_t wordSpan = static_cast<size_t>(lastWord - firstWord) + 1u;
+        if (lazyTotal <= 256u || lazyTotal <= wordSpan) {
+            pending.reserve(lazyTotal);
+            if (checkSrv) {
+                for (const auto& kv : heap.lazySrvSlots_) {
+                    if (kv.first < index || kv.first > last) continue;
+                    PendingLazySlot entry{};
+                    entry.slot = kv.first;
+                    entry.isUav = false;
+                    entry.srv = kv.second;
+                    pending.push_back(std::move(entry));
                 }
-                if (checkSrv) {
-                    const auto it = heap.lazySrvSlots_.find(slot);
-                    if (it != heap.lazySrvSlots_.end()) {
-                        PendingLazySlot entry{};
-                        entry.slot = slot;
-                        entry.isUav = false;
-                        entry.srv = it->second;
-                        pending.push_back(std::move(entry));
+            }
+            if (checkUav) {
+                for (const auto& kv : heap.lazyUavSlots_) {
+                    if (kv.first < index || kv.first > last) continue;
+                    if (checkSrv && heap.lazySrvSlots_.find(kv.first) != heap.lazySrvSlots_.end()) {
                         continue;
                     }
+                    PendingLazySlot entry{};
+                    entry.slot = kv.first;
+                    entry.isUav = true;
+                    entry.uav = kv.second;
+                    pending.push_back(std::move(entry));
                 }
-                if (checkUav) {
-                    const auto it = heap.lazyUavSlots_.find(slot);
-                    if (it != heap.lazyUavSlots_.end()) {
-                        PendingLazySlot entry{};
-                        entry.slot = slot;
-                        entry.isUav = true;
-                        entry.uav = it->second;
-                        pending.push_back(std::move(entry));
+            }
+        } else {
+            for (UINT word = firstWord; word <= lastWord; ++word) {
+                uint64_t bits = heap.metaBits_[word].load(std::memory_order_acquire);
+                while (bits) {
+                    const UINT slot = (word << 6u) + static_cast<UINT>(std::countr_zero(bits));
+                    bits &= bits - 1u;
+                    if (slot < index || slot > last) {
+                        continue;
+                    }
+                    if (checkSrv) {
+                        const auto it = heap.lazySrvSlots_.find(slot);
+                        if (it != heap.lazySrvSlots_.end()) {
+                            PendingLazySlot entry{};
+                            entry.slot = slot;
+                            entry.isUav = false;
+                            entry.srv = it->second;
+                            pending.push_back(std::move(entry));
+                            continue;
+                        }
+                    }
+                    if (checkUav) {
+                        const auto it = heap.lazyUavSlots_.find(slot);
+                        if (it != heap.lazyUavSlots_.end()) {
+                            PendingLazySlot entry{};
+                            entry.slot = slot;
+                            entry.isUav = true;
+                            entry.uav = it->second;
+                            pending.push_back(std::move(entry));
+                        }
                     }
                 }
             }
@@ -1795,6 +1850,12 @@ UINT ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, U
             ++upgraded;
         }
     }
+    if (isFullDirectScan && upgraded == 0u &&
+        heap.lazySlotMutEpoch_.load(std::memory_order_acquire) == startLazySlotEpoch &&
+        readLazyMatCount() == startLazyMat) {
+        heap.lastCheckedLazyMatCount_.store(startLazyMat, std::memory_order_release);
+        heap.lastCheckedLazySlotEpoch_.store(startLazySlotEpoch, std::memory_order_release);
+    }
     return upgraded;
 }
 
@@ -2105,6 +2166,7 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
         rememberPendingPublication(srvDesc, TryComputeRawTwinBufferSrvRange);
         if (outOverflowMeta) {
             outOverflowMeta->resolvedKind = kCpuMirrorKindSrv;
+            outOverflowMeta->umaFallbackTitleVa = rec->umaFallbackBufTitleVa.load(std::memory_order_acquire);
             // Never pin transient unaligned raw buffer shadows in the 65K-slot
             // OverflowDescriptorCache; UnalignedRawBufferShadowPool already caches active
             // shadows in O(1) and recycles them immediately once GPU leases retire.
@@ -3035,6 +3097,7 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
     DeferredUmaTexMirrorDesc deferredDescCopy{};
     bool hasDeferredDesc = false;
     UINT64 deferredTitleAddr = 0ull;
+    HRESULT preMatDeferredHr = S_OK;
     bool preMatDeferredOk = false;
     uint64_t deferredEvictEpoch = 0ull;
     if (isDeferredUmaTex) {
@@ -3069,7 +3132,7 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
         deferredEvictEpoch = deferredTexEvictEpoch_.load(std::memory_order_acquire);
         preMatDeferredOk = PreMaterializeDeferredUmaTexToken(
             effectiveTok, preMatDeferredRes, preMatDeferredSrv,
-            &deferredTitleAddr, allowDeferredTexCreate);
+            &deferredTitleAddr, allowDeferredTexCreate, &preMatDeferredHr);
         if (preMatDeferredOk &&
             deferredTexEvictEpoch_.load(std::memory_order_acquire) != deferredEvictEpoch) {
             deferredEvictEpoch = deferredTexEvictEpoch_.load(std::memory_order_acquire);
@@ -3271,6 +3334,7 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
             D3D12_UNORDERED_ACCESS_VIEW_DESC materializedUavDesc{};
             CbvSnapshotPtr cbvSnapshot;
             BufferViewProjection projection{};
+            OverflowMatMeta syncMatMeta{};
             bool materializedOk = false;
             if (isDeferredUmaTex) {
                 if (preMatDeferredOk && preMatDeferredRes) {
@@ -3296,7 +3360,7 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
                         effectiveTok, matPrimary, matStaging,
                         retainedRes, retainedCounter, encodedStride, &shadowEntry,
                         &materializedSrvDesc, false, rawHeap, rawPrimary, rawStaging, nullptr, &cbvSnapshot,
-                        nullptr, &rawTwinShadowEntry, nullptr, &materializedUavDesc, &projection);
+                        nullptr, &rawTwinShadowEntry, &syncMatMeta, &materializedUavDesc, &projection);
                 }
             }
             if (materializedOk) {
@@ -3311,10 +3375,14 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
                     cbvTrackSize = tb ? effectiveTok.cbv.titleSize : effectiveTok.cbv.alignedSize;
                     cbvTrackHash = HashCbvTitleBytes(cbvTrackAddr, cbvTrackSize);
                 }
+                const UINT64 viewUmaTitleVa = isDeferredUmaTex
+                    ? deferredDescCopy.titleAddr
+                    : (unordered ? 0ull : syncMatMeta.umaFallbackTitleVa);
                 displacedView = InstallResolvedSlotViewLocked(
                     heap, slot, retainedRes.Get(), retainedCounter.Get(), unordered,
                     unordered ? nullptr : srv, unordered ? &materializedUavDesc : nullptr,
-                    cbvSnapshot, cbvTrackAddr, cbvTrackSize, cbvTrackHash, &shadowEntry, projection);
+                    cbvSnapshot, cbvTrackAddr, cbvTrackSize, cbvTrackHash, &shadowEntry, projection,
+                    viewUmaTitleVa);
                 UpdateSlotShadowLocked(heap, slot, std::move(shadowEntry), std::move(rawTwinShadowEntry));
                 if (cbvSnapshot) {
                     const auto& views = heap.ViewStripe(slot).views;
@@ -3366,12 +3434,21 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
                 UpdateSlotShadowLocked(heap, slot, {});
                 displacedView = ResetNativeViewLocked(heap, slot);
                 heap.SetEncodedStride(slot, 0u);
-                heap.initialized_[slot].store(Heap::kSlotStateUninitialized, std::memory_order_release);
+                const bool noAccessDeferredRetry =
+                    copyVisible && isDeferredUmaTex && hasDeferredDesc && allowDeferredTexCreate &&
+                    !wasEvicted && preMatDeferredHr == HRESULT_FROM_WIN32(ERROR_NOACCESS) &&
+                    deferredTitleAddr != 0ull;
+                heap.initialized_[slot].store(
+                    noAccessDeferredRetry ? Heap::kSlotStateDeferredPlaceholder : Heap::kSlotStateUninitialized,
+                    std::memory_order_release);
                 // Preserve a cold marker across a failed on-demand upload. A
                 // rolling scan must not turn it into an eager topology retry.
                 heap.StoreLastSyncedTokenSig(slot, forceCbvRestage ? 0ull :
                     (wasEvicted ? lockedSig : ComputeFailedTokenSig(sig)));
                 heap.ClearDeferredTexPending(slot);
+                if (noAccessDeferredRetry) {
+                    heap.SetDeferredTexNoAccess(slot);
+                }
                 cpuMirrorStats_.nullSlots.fetch_add(1ull, std::memory_order_relaxed);
             }
         }

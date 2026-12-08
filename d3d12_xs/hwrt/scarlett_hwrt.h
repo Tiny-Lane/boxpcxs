@@ -144,6 +144,7 @@ struct HwRtTelemetrySnapshot {
     uint64_t blasFixupRollbacks = 0ull;
     uint64_t tlasRemapTableDrops = 0ull;
     uint64_t deferredBlasPending = 0ull;
+    uint64_t slabResolved = 0ull;
     HwRtMemorySnapshot memory;
 };
 
@@ -180,6 +181,7 @@ void ReleaseHwRtResourcesForDevice(ID3D12Device* device) noexcept;
     uint32_t maxIndices,
     uint32_t& outIndexCount) noexcept;
 [[nodiscard]] bool VerifyRemapInstancesShaderGpuForTest(ID3D12Device* device) noexcept;
+[[nodiscard]] bool VerifyProjectedSlabResolveAndPostbuildGpuForTest(ID3D12Device* device) noexcept;
 
 } // namespace pc_compat::hwrt
 

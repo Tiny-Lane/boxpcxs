@@ -838,7 +838,8 @@ HRESULT HeldQueueHub::WaitForRetained(
     if (IsDeviceRemovedObserved(&removed)) return removed;
     if (!HasAnyHeld()) return queueStatus();
     if (!EnsureHeldQueuePolling()) return E_FAIL;
-    // Wait with a 5s no-progress idle timeout (preserving deadlock detection)
+    // Wait with a 15s no-progress idle timeout (preserving deadlock detection
+    // without false-positive timeouts during 5-12s P0 scene-cut GPU frames)
     // while extending up to 60s when other threads/queues actively make progress.
     const auto idleWindow = std::chrono::milliseconds(kRetainedIdleTimeoutMs);
     const auto startTime = std::chrono::steady_clock::now();
@@ -853,7 +854,8 @@ HRESULT HeldQueueHub::WaitForRetained(
         const auto& phase = GetPhaseProfileCounters();
         const auto& subProf = pc_compat::GetScarlettSubmissionWaitProfile();
         const auto rbStats = pc_compat::SnapshotPlacedBufferReadbackStats();
-        return phase.closeCount.load() +
+        return phase.unconditionalWorkHeartbeat.load() +
+               phase.closeCount.load() +
                phase.execListsCount.load(std::memory_order_relaxed) +
                phase.computeDispatchCount.load() +
                g_unconditionalQueueWorkEpoch.load(std::memory_order_relaxed) +
@@ -1974,7 +1976,8 @@ HRESULT OrderedAsyncSubmitLane::WaitForSeqLocked(
         const auto& phase = GetPhaseProfileCounters();
         const auto& subProf = pc_compat::GetScarlettSubmissionWaitProfile();
         const auto rbStats = pc_compat::SnapshotPlacedBufferReadbackStats();
-        return phase.closeCount.load() +
+        return phase.unconditionalWorkHeartbeat.load() +
+               phase.closeCount.load() +
                phase.execListsCount.load(std::memory_order_relaxed) +
                phase.computeDispatchCount.load() +
                g_unconditionalQueueWorkEpoch.load(std::memory_order_relaxed) +

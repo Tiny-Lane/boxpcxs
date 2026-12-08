@@ -904,6 +904,10 @@ void ProcessFlushGpuPageTableInvalidations(FlushGpuPageTableScratch& scratch)
         InvalidateUmaBufferPoolRanges(unmapTitleRanges.data(), unmapTitleRanges.size());
         pc_compat::srv_backing::InvalidateUmaBufferSlabPoolRanges(
             unmapTitleRanges.data(), unmapTitleRanges.size());
+        if (auto descBridge = LockExecDescriptorBridge()) {
+            (void)descBridge->PurgeUnmappedNativeViews(
+                unmapTitleRanges.data(), unmapTitleRanges.size());
+        }
     }
     if (!mapTitleRanges.empty()) {
         InvalidateUmaBufferPoolRanges(mapTitleRanges.data(), mapTitleRanges.size());
@@ -1414,7 +1418,7 @@ HRESULT PresentXImmediate(ScarlettCommandQueue* self, UINT count,
             !hardTrimUmaRoot &&
             dxgiBudgetPctUnit > 0ull &&
             preSweepBudget.dxgiLocalUsageBytes >= dxgiBudgetPctUnit * 84ull;
-        constexpr UINT64 kUmaRootSoftPressureTargetBytes = 160ull * 1024ull * 1024ull;
+        constexpr UINT64 kUmaRootSoftPressureTargetBytes = 112ull * 1024ull * 1024ull;
         if (pc_compat::scarlett_compute::SweepIdleUmaRootPoolsToBudget(
                 hardTrimUmaRoot || softTrimUmaRoot,
                 softTrimUmaRoot ? kUmaRootSoftPressureTargetBytes : 0ull) >=
@@ -2382,6 +2386,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     const UINT64 mirrorStart = phaseProfileEnabled ? queryNowTicks() : ::GetTickCount64();
                     syncedBindlessSlots = execDescriptors->SyncPlacedMirroredHeaps(
                         queryWwFn, hasWwFn, kUnthrottledDirectVisibleSlots, allowDeferredUmaTex);
+                    NoteUnconditionalWorkHeartbeat();
                     const UINT64 mirrorEnd = phaseProfileEnabled ? queryNowTicks() : ::GetTickCount64();
                     if (mirrorEnd >= mirrorStart) {
                         if (phaseProfileEnabled) {
@@ -2815,6 +2820,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                             const UINT64 umaSyncEnd = queryNowTicks();
                             umaSyncTicks = (umaSyncEnd >= umaSyncStart) ? (umaSyncEnd - umaSyncStart) : 0ull;
                         }
+                        NoteUnconditionalWorkHeartbeat();
                     }
                 };
                 if (!slotMemory) syncDeferredUma();

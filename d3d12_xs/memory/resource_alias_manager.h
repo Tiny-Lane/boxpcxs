@@ -101,7 +101,7 @@ struct AliasResourceEntry {
 class UnalignedRawShadowCache final {
 public:
     static constexpr UINT64 kMaxSingleBytes = 16ull * 1024ull * 1024ull;
-    static constexpr UINT64 kMaxTotalBytes = 128ull * 1024ull * 1024ull;
+    static constexpr UINT64 kMaxTotalBytes = 64ull * 1024ull * 1024ull;
     static constexpr size_t kMaxEntries = 4096u;
     static constexpr UINT64 kMinBucketBytes = 65536ull; // D3D12 buffer placement alignment
     static constexpr size_t kNumBuckets = 12u;
@@ -111,7 +111,7 @@ public:
         2097152ull, 4194304ull, 8388608ull, 16777216ull
     };
     static constexpr UINT64 kMaxPlacedBufBytes = 4ull * 1024ull * 1024ull;
-    static constexpr UINT64 kMaxFreeCommittedBytes = 32ull * 1024ull * 1024ull;
+    static constexpr UINT64 kMaxFreeCommittedBytes = 16ull * 1024ull * 1024ull;
 
     struct PoolStats {
         uint64_t hits = 0ull;
@@ -442,16 +442,21 @@ public:
             after = LiveBytes();
         }
         retired.clear();
-        if (targetBytes == 0ull) {
+        {
             std::unique_lock<std::shared_mutex> lock(mutex_);
-            for (auto it = heapChunks_.begin(); it != heapChunks_.end();) {
-                if (!it->heap || pool_core::IsComExclusivelyOwned(it->heap.Get())) {
-                    placedHeapBytes_ = (placedHeapBytes_ >= it->sizeBytes)
-                        ? (placedHeapBytes_ - it->sizeBytes) : 0ull;
-                    try { retiredHeaps.push_back(std::move(it->heap)); } catch (...) {}
-                    it = heapChunks_.erase(it);
-                } else {
-                    ++it;
+            if (targetBytes == 0ull || placedHeapBytes_ > targetBytes) {
+                for (auto it = heapChunks_.begin(); it != heapChunks_.end();) {
+                    if (targetBytes > 0ull && placedHeapBytes_ <= targetBytes) {
+                        break;
+                    }
+                    if (!it->heap || pool_core::IsComExclusivelyOwned(it->heap.Get())) {
+                        placedHeapBytes_ = (placedHeapBytes_ >= it->sizeBytes)
+                            ? (placedHeapBytes_ - it->sizeBytes) : 0ull;
+                        try { retiredHeaps.push_back(std::move(it->heap)); } catch (...) {}
+                        it = heapChunks_.erase(it);
+                    } else {
+                        ++it;
+                    }
                 }
             }
         }

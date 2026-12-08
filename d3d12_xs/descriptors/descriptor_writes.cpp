@@ -871,7 +871,8 @@ bool ScarlettDescriptorBridge::Publish(const Span& span,
         return tokKind == kCpuMirrorKindLazySrv || tokKind == kCpuMirrorKindLazyUav;
     };
     const bool hasPendingDeferredTex =
-        (heap.deferredTexPendingCount_.load(std::memory_order_acquire) != 0ull);
+        (heap.deferredTexPendingCount_.load(std::memory_order_acquire) != 0ull) ||
+        (heap.deferredTexNoAccessCount_.load(std::memory_order_acquire) != 0ull);
     if (mirrorTokenOverride != nullptr && span.count == 1u) {
         const uint8_t tokKind = UnpackKind(mirrorTokenOverride->kindAndGen);
         const bool isLazyPlaceholder = isLazyPlaceholderKind(tokKind);

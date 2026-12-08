@@ -1,5 +1,6 @@
 #include "scarlett_hwrt.h"
 
+#include "../core/binding/root_buffer_range.h"
 #include "../core/d3d12_xs_internal.h"
 #include "../core/uma/uma_buffer_refresh.h"
 #include "../memory/scarlett_resource_pool_core.h"
@@ -53,7 +54,7 @@ constexpr uint32_t kMaxSanitizeDispatchElements = 65535u * 64u;
 // Lease pool parameters (fence-retired via IsComExclusivelyOwned).
 constexpr uint64_t kMinLeaseBytes = 64ull * 1024ull;
 constexpr uint64_t kMaxLeaseSpareBytes = 24ull * 1024ull * 1024ull;
-constexpr uint64_t kMaxUploadLeaseSpareBytes = 8ull * 1024ull * 1024ull;
+constexpr uint64_t kMaxUploadLeaseSpareBytes = 4ull * 1024ull * 1024ull;
 constexpr uint64_t kMaxTlasLeaseSpareBytes = 12ull * 1024ull * 1024ull;
 constexpr uint64_t kRetireHoldFrames = 4ull;
 constexpr uint64_t kIdleLeaseTrimFrames = 4ull;
@@ -1291,6 +1292,7 @@ public:
         snap.blasFixupRollbacks = blasFixupRollbackCount_.load(std::memory_order_relaxed);
         snap.tlasRemapTableDrops = tlasRemapTableDropCount_.load(std::memory_order_relaxed);
         snap.deferredBlasPending = deferredBlasPendingCount_.load(std::memory_order_relaxed);
+        snap.slabResolved = slabResolvedCount_.load(std::memory_order_relaxed);
         if (HwRtMemoryTelemetryEnabled()) {
             auto& memory = snap.memory;
             memory.enabled = true;
@@ -2350,18 +2352,21 @@ private:
             }
             effectiveConsoleVa = aliasVa;
         }
-        if (!entry.native && entry.proxy && entry.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-            if (ID3D12Resource* mat = pc_compat::ScarlettResource::Unwrap(entry.proxy.Get())) {
-                entry.native = mat;
-                entry.desc = mat->GetDesc();
-            }
-        }
-        if (!entry.native || entry.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
-            entry.offset > entry.desc.Width || requiredBytes > (entry.desc.Width - entry.offset)) {
+        pc_compat::ScarlettResource::MaterializeRegisteredBuffer(
+            *scList->resourceRegistry, effectiveConsoleVa, entry);
+        if (!entry.native || entry.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
             return false;
         }
+        const uint64_t remaining = pc_compat::binding_common::RootBufferRemaining(
+            entry.desc, entry.offset, entry.backingBytes, entry.nativeBaseOffset);
+        if (remaining < requiredBytes || entry.nativeBaseOffset > (UINT64_MAX - entry.offset)) {
+            return false;
+        }
+        const uint64_t nativeOffset = entry.nativeBaseOffset + entry.offset;
         const D3D12_GPU_VIRTUAL_ADDRESS baseVa = entry.native->GetGPUVirtualAddress();
-        if (baseVa == 0ull) return false;
+        if (baseVa == 0ull || nativeOffset > (UINT64_MAX - baseVa)) {
+            return false;
+        }
 
         // Refresh UMA dirty CPU writes inline before our sanitize/remap CS reads the buffer.
         pc_compat::d3d12_internal::UmaBufferRefreshContext refreshCtx{};
@@ -2379,14 +2384,19 @@ private:
         refreshCtx.computeRecording = &scList->computeRecording;
         refreshCtx.deferGpuCopyToPrologue = false;
         refreshCtx.deferSyncToSubmit = false;
+        const uint64_t expectedBindingToken = entry.isProjectedBuffer ? entry.token : 0ull;
         static_cast<void>(pc_compat::d3d12_internal::RefreshRegisteredUmaBufferAtVa(
-            refreshCtx, entry.native.Get(), effectiveConsoleVa, requiredBytes));
+            refreshCtx, entry.native.Get(), effectiveConsoleVa, requiredBytes, expectedBindingToken));
+
+        if (entry.nativeBaseOffset != 0ull) {
+            slabResolvedCount_.fetch_add(1ull, std::memory_order_relaxed);
+        }
 
         RetainOnCmdList(scList, entry.native.Get());
         out.resource = std::move(entry.native);
-        out.offsetBytes = entry.offset;
-        out.gpuVa = baseVa + entry.offset;
-        out.remainingBytes = entry.desc.Width - entry.offset;
+        out.offsetBytes = nativeOffset;
+        out.gpuVa = baseVa + nativeOffset;
+        out.remainingBytes = remaining;
         return true;
     }
 
@@ -2497,6 +2507,275 @@ private:
         }
     }
 
+public:
+    bool VerifyProjectedSlabResolveAndPostbuildGpu(ID3D12Device* device) noexcept
+    {
+        if (!device) return false;
+        try {
+            struct VirtualFreeGuard {
+                void* ptr = nullptr;
+                ~VirtualFreeGuard() noexcept {
+                    if (ptr) VirtualFree(ptr, 0u, MEM_RELEASE);
+                }
+            };
+            constexpr uint64_t kSlabBytes = 65536ull;
+            constexpr uint64_t kDirectLogicalBytes = 4096ull;
+            constexpr uint64_t kDirectNativeOrigin = 16384ull;
+            constexpr uint64_t kLazyLogicalBytes = 2048ull;
+            constexpr uint64_t kLazyNativeOrigin = 32768ull;
+            constexpr uint32_t kSentinelWord = 0xDEADBEEFu;
+            constexpr uint64_t kRawPostbuildSize = 0x12345ull;
+            const uint64_t expectedPostbuildSize = AlignUp256(kRawPostbuildSize);
+
+            void* rawTitleMem = VirtualAlloc(nullptr, static_cast<SIZE_T>(kSlabBytes),
+                                             MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
+            if (!rawTitleMem) return false;
+            VirtualFreeGuard titleMemGuard{rawTitleMem};
+            const uint64_t directTitleVa = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(rawTitleMem));
+            const uint64_t lazyTitleVa = directTitleVa + 8192ull;
+
+            const auto makeBuf = [&](D3D12_HEAP_TYPE heapType, UINT64 bytes, D3D12_RESOURCE_FLAGS flags,
+                                     D3D12_RESOURCE_STATES state, ComPtr<ID3D12Resource>& outBuf) -> bool {
+                const D3D12_HEAP_PROPERTIES hp{heapType, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                                               D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+                const D3D12_RESOURCE_DESC rd{D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, bytes, 1u, 1u, 1u,
+                                             DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, flags};
+                return SUCCEEDED(device->CreateCommittedResource(
+                    &hp, D3D12_HEAP_FLAG_NONE, &rd, state, nullptr, IID_PPV_ARGS(outBuf.GetAddressOf())));
+            };
+
+            ComPtr<ID3D12Resource> slabBuf, seedBuf, rbBuf;
+            if (!makeBuf(D3D12_HEAP_TYPE_DEFAULT, kSlabBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                         D3D12_RESOURCE_STATE_COMMON, slabBuf) ||
+                !makeBuf(D3D12_HEAP_TYPE_UPLOAD, kSlabBytes, D3D12_RESOURCE_FLAG_NONE,
+                         D3D12_RESOURCE_STATE_GENERIC_READ, seedBuf) ||
+                !makeBuf(D3D12_HEAP_TYPE_READBACK, kSlabBytes, D3D12_RESOURCE_FLAG_NONE,
+                         D3D12_RESOURCE_STATE_COPY_DEST, rbBuf)) {
+                return false;
+            }
+            const D3D12_GPU_VIRTUAL_ADDRESS slabBaseVa = slabBuf->GetGPUVirtualAddress();
+            if (slabBaseVa == 0ull) return false;
+
+            const D3D12_RANGE noRead{0u, 0u};
+            void* mapped = nullptr;
+            if (FAILED(seedBuf->Map(0u, &noRead, &mapped)) || !mapped) return false;
+            auto* seedWords = static_cast<uint32_t*>(mapped);
+            for (size_t i = 0u; i < static_cast<size_t>(kSlabBytes / sizeof(uint32_t)); ++i) {
+                seedWords[i] = kSentinelWord;
+            }
+            seedBuf->Unmap(0u, nullptr);
+
+            D3D12_COMMAND_QUEUE_DESC qd{};
+            qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+            ComPtr<ID3D12CommandQueue> queue;
+            ComPtr<ID3D12CommandAllocator> alloc;
+            ComPtr<ID3D12GraphicsCommandList4> list4;
+            ComPtr<ID3D12Fence> fence;
+            if (FAILED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(queue.GetAddressOf()))) ||
+                FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(alloc.GetAddressOf()))) ||
+                FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr,
+                                                 IID_PPV_ARGS(list4.GetAddressOf()))) ||
+                FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf())))) {
+                return false;
+            }
+
+            const auto submitAndWait = [&](uint64_t fenceVal) -> bool {
+                if (FAILED(list4->Close())) return false;
+                ID3D12CommandList* lists[1]{list4.Get()};
+                queue->ExecuteCommandLists(1u, lists);
+                if (FAILED(queue->Signal(fence.Get(), fenceVal))) return false;
+                if (fence->GetCompletedValue() < fenceVal) {
+                    HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+                    if (!ev) return false;
+                    const HRESULT evHr = fence->SetEventOnCompletion(fenceVal, ev);
+                    if (SUCCEEDED(evHr)) {
+                        WaitForSingleObject(ev, 5000u);
+                    }
+                    CloseHandle(ev);
+                    if (FAILED(evHr) || fence->GetCompletedValue() < fenceVal) return false;
+                }
+                return true;
+            };
+
+            // Pass 1: seed entire 64 KiB slab with sentinel 0xDEADBEEF so pass 2 begins in decayed COMMON.
+            const D3D12_RESOURCE_BARRIER toSeedDst = translated_detail::MakeTransitionBarrier(
+                slabBuf.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+            list4->ResourceBarrier(1u, &toSeedDst);
+            list4->CopyResource(slabBuf.Get(), seedBuf.Get());
+            if (!submitAndWait(1ull)) return false;
+            if (FAILED(alloc->Reset()) || FAILED(list4->Reset(alloc.Get(), nullptr))) return false;
+
+            auto reg = pc_compat::ScarlettResourceAddressRegistry::Create();
+            if (!reg) return false;
+            ComPtr<ID3D12GraphicsCommandList> baseList(list4.Get());
+            auto scList = std::make_unique<ScarlettCommandList>(
+                std::move(baseList), alloc.Get(), false,
+                std::shared_ptr<pc_compat::ScarlettDescriptorBridge>{});
+            scList->resourceRegistry = reg;
+            scList->recordingGeneration = 1ull;
+
+            struct RefreshCleanupGuard {
+                ID3D12Resource* res = nullptr;
+                const void* listKey = nullptr;
+                ~RefreshCleanupGuard() noexcept {
+                    if (listKey) pc_compat::d3d12_internal::ForgetUmaListRefs(listKey);
+                    if (res) pc_compat::d3d12_internal::ForgetUmaRefreshedBuffer(res);
+                }
+            } refreshCleanup{slabBuf.Get(), scList.get()};
+
+            // Register direct projected slab buffer and lazy-proxy projected slab buffer on the same slab.
+            auto projReg = reg->RegisterProjectedBuffer(
+                directTitleVa, kDirectLogicalBytes, slabBuf.Get(), kDirectNativeOrigin);
+            if (!projReg.Valid()) return false;
+
+            struct LazySlabCtx {
+                ComPtr<ID3D12Resource> slab;
+                UINT64 origin = 0ull;
+            };
+            auto lazyCtx = std::make_shared<LazySlabCtx>();
+            lazyCtx->slab = slabBuf;
+            lazyCtx->origin = kLazyNativeOrigin;
+
+            D3D12_RESOURCE_DESC lazyLogicalDesc{};
+            lazyLogicalDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            lazyLogicalDesc.Width = kLazyLogicalBytes;
+            lazyLogicalDesc.Height = 1u;
+            lazyLogicalDesc.DepthOrArraySize = 1u;
+            lazyLogicalDesc.MipLevels = 1u;
+            lazyLogicalDesc.Format = DXGI_FORMAT_UNKNOWN;
+            lazyLogicalDesc.SampleDesc = {1u, 0u};
+            lazyLogicalDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            lazyLogicalDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+            pc_compat::ScarlettResourceLazySpec lazySpec{};
+            lazySpec.fn = [](void* raw, pc_compat::ScarlettResource&,
+                             pc_compat::ScarlettResourceMaterialization& result) noexcept -> HRESULT {
+                auto* c = static_cast<LazySlabCtx*>(raw);
+                if (!c || !c->slab) return E_FAIL;
+                result.native = c->slab;
+                result.nativeBufferOrigin = c->origin;
+                return S_OK;
+            };
+            lazySpec.owner = lazyCtx;
+            lazySpec.ctx = lazyCtx.get();
+            lazySpec.desktopDevice = device;
+            lazySpec.nativeDesc = lazyLogicalDesc;
+            lazySpec.plannedHeap = {D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                                    D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+            lazySpec.estBytes = kLazyLogicalBytes;
+            lazySpec.initialState = D3D12_RESOURCE_STATE_COMMON;
+            lazySpec.mayMaterializeProjectedBuffer = true;
+            lazySpec.registry = reg;
+
+            ComPtr<ID3D12Resource> lazyProxy;
+            if (FAILED(pc_compat::ScarlettResource::CreateLazy(
+                    lazySpec, lazyTitleVa, kLazyLogicalBytes, /*isDefaultHeap=*/true,
+                    &lazyLogicalDesc, nullptr, lazyProxy.GetAddressOf(), reg)) ||
+                !lazyProxy) {
+                return false;
+            }
+
+            const uint64_t beforeSlabCount = slabResolvedCount_.load(std::memory_order_relaxed);
+
+            // (1) Direct projected slab buffer: offset and GPU VA must include nativeBaseOffset.
+            ResolvedHostBuffer directBuf{};
+            if (!ResolveConsoleBuffer(device, scList.get(), directTitleVa + 256ull, 128ull, directBuf) ||
+                directBuf.resource.Get() != slabBuf.Get() ||
+                directBuf.offsetBytes != (kDirectNativeOrigin + 256ull) ||
+                directBuf.gpuVa != (slabBaseVa + kDirectNativeOrigin + 256ull) ||
+                directBuf.remainingBytes != (kDirectLogicalBytes - 256ull)) {
+                return false;
+            }
+
+            // (2) Logical window bounds: must reject requests past logicalBytes even though slab is 64 KiB.
+            ResolvedHostBuffer oobBuf{};
+            if (ResolveConsoleBuffer(device, scList.get(), directTitleVa + 256ull,
+                                     (kDirectLogicalBytes - 256ull) + 1ull, oobBuf)) {
+                return false;
+            }
+            ResolvedHostBuffer exactBuf{};
+            if (!ResolveConsoleBuffer(device, scList.get(), directTitleVa + 256ull,
+                                      kDirectLogicalBytes - 256ull, exactBuf) ||
+                exactBuf.remainingBytes != (kDirectLogicalBytes - 256ull)) {
+                return false;
+            }
+
+            // (3) Lazy proxy projected slab buffer: must materialize via MaterializeRegisteredBuffer
+            //     and return nativeBaseOffset + offset with logical bounds enforced.
+            ResolvedHostBuffer lazyBuf{};
+            if (!ResolveConsoleBuffer(device, scList.get(), lazyTitleVa + 128ull, 64ull, lazyBuf) ||
+                lazyBuf.resource.Get() != slabBuf.Get() ||
+                lazyBuf.offsetBytes != (kLazyNativeOrigin + 128ull) ||
+                lazyBuf.gpuVa != (slabBaseVa + kLazyNativeOrigin + 128ull) ||
+                lazyBuf.remainingBytes != (kLazyLogicalBytes - 128ull)) {
+                return false;
+            }
+            ResolvedHostBuffer lazyOob{};
+            if (ResolveConsoleBuffer(device, scList.get(), lazyTitleVa + 128ull,
+                                     (kLazyLogicalBytes - 128ull) + 1ull, lazyOob)) {
+                return false;
+            }
+
+            // (4) UMA CPU refresh with expectedBindingToken on a multi-binding slab: mutate CPU
+            //     bytes at directTitleVa + 256 and confirm refresh uploads to nativeBaseOffset + 256.
+            constexpr uint32_t kRefreshMagic = 0xCAFEBABEu;
+            std::memcpy(static_cast<uint8_t*>(rawTitleMem) + 256u, &kRefreshMagic, sizeof(kRefreshMagic));
+            ++scList->recordingGeneration;
+            ResolvedHostBuffer refreshBuf{};
+            if (!ResolveConsoleBuffer(device, scList.get(), directTitleVa + 256ull, 128ull, refreshBuf) ||
+                refreshBuf.offsetBytes != (kDirectNativeOrigin + 256ull)) {
+                return false;
+            }
+
+            // (5) EmitPostbuildInfos (COMPACTED_SIZE): must write to nativeBaseOffset + 512 and
+            //     leave slab offset 0 untouched at 0xDEADBEEF.
+            const std::vector<std::pair<uint64_t, uint32_t>> pbDescs{{directTitleVa + 512ull, 0u}};
+            EmitPostbuildInfos(device, scList.get(), list4.Get(), 0ull, kRawPostbuildSize, pbDescs);
+
+            const uint64_t afterSlabCount = slabResolvedCount_.load(std::memory_order_relaxed);
+            if (afterSlabCount != beforeSlabCount + 5ull) {
+                return false;
+            }
+
+            // WriteBufferImmediate implicitly promotes slabBuf from COMMON to COPY_DEST.
+            const D3D12_RESOURCE_BARRIER toCopySrc = translated_detail::MakeTransitionBarrier(
+                slabBuf.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            list4->ResourceBarrier(1u, &toCopySrc);
+            list4->CopyResource(rbBuf.Get(), slabBuf.Get());
+            if (!submitAndWait(2ull)) return false;
+
+            mapped = nullptr;
+            const D3D12_RANGE fullRead{0u, static_cast<SIZE_T>(kSlabBytes)};
+            if (FAILED(rbBuf->Map(0u, &fullRead, &mapped)) || !mapped) return false;
+            const auto* rbWords = static_cast<const uint32_t*>(mapped);
+            const uint32_t offset0Lo = rbWords[0u];
+            const uint32_t offset0Hi = rbWords[1u];
+            const uint32_t gpuRefreshed = rbWords[static_cast<size_t>((kDirectNativeOrigin + 256ull) / sizeof(uint32_t))];
+            const size_t pbWordIdx = static_cast<size_t>((kDirectNativeOrigin + 512ull) / sizeof(uint32_t));
+            const uint64_t gpuPostbuild =
+                static_cast<uint64_t>(rbWords[pbWordIdx]) |
+                (static_cast<uint64_t>(rbWords[pbWordIdx + 1u]) << 32u);
+            rbBuf->Unmap(0u, &noRead);
+
+            uint64_t cpuPostbuild = 0ull;
+            std::memcpy(&cpuPostbuild, static_cast<const uint8_t*>(rawTitleMem) + 512u, sizeof(cpuPostbuild));
+
+            // Tear down proxies/registrations before underlying slab/registry/backing memory.
+            lazyProxy.Reset();
+            projReg.Reset();
+            scList.reset();
+
+            return offset0Lo == kSentinelWord &&
+                   offset0Hi == kSentinelWord &&
+                   gpuRefreshed == kRefreshMagic &&
+                   gpuPostbuild == expectedPostbuildSize &&
+                   cpuPostbuild == expectedPostbuildSize;
+        } catch (...) {
+            return false;
+        }
+    }
+
+private:
     void DrainDeferredBlasBacklog(
         ID3D12Device* device,
         ID3D12Device5* dev5,
@@ -2877,31 +3156,60 @@ private:
                 }
 
                 // 3. Optional Transform3x4 (48 bytes, 16-byte aligned).
+                // Snapshot CPU-written transforms into per-command-list cpuStage at build
+                // record time so ring-buffer reuse before GPU submission cannot corrupt
+                // BLAS transforms. Fall back to GPU buffer resolution when unreadable from
+                // CPU or all-zero in CPU memory (e.g. GPU-generated UAV transforms).
                 if (g.transform3x4 >= 0x10000ull) {
                     bool xfResolved = false;
-                    ResolvedHostBuffer hostXf{};
-                    if (ResolveConsoleBuffer(device, scList, g.transform3x4, 48ull, hostXf)) {
-                        if ((hostXf.gpuVa & 15ull) == 0ull) {
-                            d.Triangles.Transform3x4 = hostXf.gpuVa;
-                            xfResolved = true;
-                        } else if ((hostXf.gpuVa & 3ull) == 0ull) {
-                            D3D12_GPU_VIRTUAL_ADDRESS alignedXfVa = 0ull;
-                            if (dispatchSanitize(
-                                    sanitizeVbPso_.Get(), hostXf.gpuVa, 12u, 4u, 0u,
-                                    48ull, alignedXfVa)) {
-                                d.Triangles.Transform3x4 = alignedXfVa;
-                                xfResolved = true;
+                    uint8_t xf[48]{};
+                    bool copiedCpuXf = pc_compat::uma_upload::FastSafeCopyUmaBytesZeroExcept(
+                        g.transform3x4, xf, sizeof(xf));
+                    if (!copiedCpuXf) {
+                        const uint64_t aliasXfVa = TryAliasConsoleVa(g.transform3x4);
+                        if (aliasXfVa != 0ull) {
+                            copiedCpuXf = pc_compat::uma_upload::FastSafeCopyUmaBytesZeroExcept(
+                                aliasXfVa, xf, sizeof(xf));
+                        }
+                    }
+                    bool hasNonZeroXf = false;
+                    if (copiedCpuXf) {
+                        for (uint8_t b : xf) {
+                            if (b != 0u) {
+                                hasNonZeroXf = true;
+                                break;
                             }
                         }
                     }
+                    if (copiedCpuXf && hasNonZeroXf) {
+                        uint64_t stageOff = 0ull;
+                        AppendAligned16(cpuStage, stageOff);
+                        cpuStage.insert(cpuStage.end(), xf, xf + sizeof(xf));
+                        fixups.push_back(StageFixup{geomIdx, StageFixup::Field::Transform, stageOff});
+                        xfResolved = true;
+                    }
                     if (!xfResolved) {
-                        uint8_t xf[48]{};
-                        if (pc_compat::uma_upload::FastSafeCopyUmaBytesZeroExcept(g.transform3x4, xf, sizeof(xf))) {
-                            uint64_t stageOff = 0ull;
-                            AppendAligned16(cpuStage, stageOff);
-                            cpuStage.insert(cpuStage.end(), xf, xf + sizeof(xf));
-                            fixups.push_back(StageFixup{geomIdx, StageFixup::Field::Transform, stageOff});
+                        ResolvedHostBuffer hostXf{};
+                        if (ResolveConsoleBuffer(device, scList, g.transform3x4, 48ull, hostXf)) {
+                            if ((hostXf.gpuVa & 15ull) == 0ull) {
+                                d.Triangles.Transform3x4 = hostXf.gpuVa;
+                                xfResolved = true;
+                            } else if ((hostXf.gpuVa & 3ull) == 0ull) {
+                                D3D12_GPU_VIRTUAL_ADDRESS alignedXfVa = 0ull;
+                                if (dispatchSanitize(
+                                        sanitizeVbPso_.Get(), hostXf.gpuVa, 12u, 4u, 0u,
+                                        48ull, alignedXfVa)) {
+                                    d.Triangles.Transform3x4 = alignedXfVa;
+                                    xfResolved = true;
+                                }
+                            }
                         }
+                    }
+                    if (!xfResolved && copiedCpuXf) {
+                        uint64_t stageOff = 0ull;
+                        AppendAligned16(cpuStage, stageOff);
+                        cpuStage.insert(cpuStage.end(), xf, xf + sizeof(xf));
+                        fixups.push_back(StageFixup{geomIdx, StageFixup::Field::Transform, stageOff});
                     }
                 }
                 hostGeoms.push_back(d);
@@ -3337,7 +3645,7 @@ private:
         const uint64_t tlasN = tlasBuildCount_.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
         if ((tlasN <= 4ull || (tlasN % 300ull) == 0ull) && pc_compat::TraceEnabled()) {
             pc_compat::Trace(
-                "[pc_compat][hwrt] TLAS #%llu dest=0x%llX inst=%u blas=%llu refit=%llu rehyd=%llu copy=%llu hits=%llu miss=%llu",
+                "[pc_compat][hwrt] TLAS #%llu dest=0x%llX inst=%u blas=%llu refit=%llu rehyd=%llu copy=%llu hits=%llu miss=%llu slab=%llu",
                 static_cast<unsigned long long>(tlasN),
                 static_cast<unsigned long long>(req.destVa),
                 inputs.NumDescs,
@@ -3346,7 +3654,8 @@ private:
                 static_cast<unsigned long long>(rehydrateCount_.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(copyCount_.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(tlasResolveHits_.load(std::memory_order_relaxed)),
-                static_cast<unsigned long long>(tlasResolveMisses_.load(std::memory_order_relaxed)));
+                static_cast<unsigned long long>(tlasResolveMisses_.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(slabResolvedCount_.load(std::memory_order_relaxed)));
         }
     }
     catch (...) {
@@ -3403,6 +3712,7 @@ private:
     std::atomic<uint64_t> blasFixupRollbackCount_{0ull};
     std::atomic<uint64_t> tlasRemapTableDropCount_{0ull};
     std::atomic<uint64_t> deferredBlasPendingCount_{0ull};
+    std::atomic<uint64_t> slabResolvedCount_{0ull};
 };
 
 // ---------------------------------------------------------------------------
@@ -3784,6 +4094,11 @@ bool VerifyRemapInstancesShaderGpuForTest(ID3D12Device* device) noexcept
     } catch (...) {
         return false;
     }
+}
+
+bool VerifyProjectedSlabResolveAndPostbuildGpuForTest(ID3D12Device* device) noexcept
+{
+    return ScarlettHwRtManager::Instance().VerifyProjectedSlabResolveAndPostbuildGpu(device);
 }
 
 } // namespace pc_compat::hwrt

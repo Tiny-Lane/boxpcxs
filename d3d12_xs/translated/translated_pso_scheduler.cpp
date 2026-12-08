@@ -24,6 +24,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -574,23 +575,98 @@ bool PrewarmComputePsoEnabled() noexcept
     return cached;
 }
 
+namespace pso_internal {
+
+struct ComputeIdleEvictHub final {
+    using RegistryTrimFn = void (*)(
+        void* ctx,
+        std::vector<std::shared_ptr<LazyComputePsoHandle>>& outDropped) noexcept;
+
+    static ComputeIdleEvictHub& Instance() noexcept
+    {
+        static auto* s_inst = new ComputeIdleEvictHub();
+        return *s_inst;
+    }
+
+    void RegisterRegistry(void* implPtr, RegistryTrimFn fn) noexcept
+    {
+        if (!implPtr || !fn) return;
+        try {
+            const std::lock_guard lock(mutex_);
+            registries_[implPtr] = fn;
+        } catch (...) {
+        }
+    }
+
+    void UnregisterRegistry(void* implPtr) noexcept
+    {
+        if (!implPtr) return;
+        const std::lock_guard lock(mutex_);
+        registries_.erase(implPtr);
+    }
+
+    // Zero-reload duplicate-ref hygiene: releases prefetchedByDevice refs once
+    // RegisterLazy adopts the handle into shard.handles and prunes expired
+    // handlesByEntry weak_ptrs, without wall-clock evicting live prewarmed CS PSOs.
+    void TrimAdoptedPrefetched() noexcept
+    {
+        std::vector<std::shared_ptr<LazyComputePsoHandle>> droppedPrefetched;
+        {
+            const std::lock_guard lock(mutex_);
+            for (const auto& [regPtr, trimFn] : registries_) {
+                trimFn(regPtr, droppedPrefetched);
+            }
+        }
+        droppedPrefetched.clear();
+    }
+
+private:
+    std::mutex mutex_;
+    std::unordered_map<void*, RegistryTrimFn> registries_;
+};
+
+} // namespace pso_internal
+
 void NotifyPresentFrameEnd() noexcept
 {
-    const std::lock_guard lock(pso_internal::g_budgetWindowMutex);
-    const auto now = Clock::now();
-    pso_internal::g_normalGraphicsBudget.spentUs = 0ull;
-    pso_internal::g_normalGraphicsBudget.lastMark = now;
-    pso_internal::g_screenPassBudget.spentUs = 0ull;
-    pso_internal::g_screenPassBudget.lastMark = now;
-    pso_internal::g_computeCompileBudget.spentUs = 0ull;
-    pso_internal::g_computeCompileBudget.lastMark = now;
-    pso_internal::g_fallbackWindowSpentUs = 0ull;
-    pso_internal::g_fallbackLastMark = now;
-    pso_internal::g_fallbackWindowActive = false;
-    pso_internal::g_fallbackRefreshesSincePresent = 0u;
-    pso_internal::g_framePsoWaitLastResetMs = GetTickCount64();
-    pso_internal::g_hasPresentMark = true;
-    pso_internal::g_lastPresentTime = now;
+    const ULONGLONG nowMs = GetTickCount64();
+    {
+        const std::lock_guard lock(pso_internal::g_budgetWindowMutex);
+        const auto now = Clock::now();
+        pso_internal::g_normalGraphicsBudget.spentUs = 0ull;
+        pso_internal::g_normalGraphicsBudget.lastMark = now;
+        pso_internal::g_screenPassBudget.spentUs = 0ull;
+        pso_internal::g_screenPassBudget.lastMark = now;
+        pso_internal::g_computeCompileBudget.spentUs = 0ull;
+        pso_internal::g_computeCompileBudget.lastMark = now;
+        pso_internal::g_fallbackWindowSpentUs = 0ull;
+        pso_internal::g_fallbackLastMark = now;
+        pso_internal::g_fallbackWindowActive = false;
+        pso_internal::g_fallbackRefreshesSincePresent = 0u;
+        pso_internal::g_framePsoWaitLastResetMs = nowMs;
+        pso_internal::g_hasPresentMark = true;
+        pso_internal::g_lastPresentTime = now;
+    }
+    // Periodically (~5s) drop duplicate prefetched compute refs already adopted
+    // into shard handles, then trim idle TranslatedPipelineLibrary state
+    // (graphics LRU + dedup prune + dormant .psolib release) outside g_budgetWindowMutex.
+    static std::atomic<ULONGLONG> s_lastIdleTrimCheckMs{0ull};
+    constexpr ULONGLONG kIdleTrimCheckIntervalMs = 5000ull;
+    ULONGLONG prevMs = s_lastIdleTrimCheckMs.load(std::memory_order_relaxed);
+    if ((prevMs == 0ull || (nowMs > prevMs && (nowMs - prevMs) >= kIdleTrimCheckIntervalMs)) &&
+        s_lastIdleTrimCheckMs.compare_exchange_strong(
+            prevMs, nowMs, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+        pso_internal::ComputeIdleEvictHub::Instance().TrimAdoptedPrefetched();
+        std::shared_ptr<TranslatedPipelineLibrary> lib;
+        {
+            auto& reg = GlobalPrimaryTelemetryRegistry();
+            const std::lock_guard lock(reg.mutex);
+            lib = reg.library.lock();
+        }
+        if (lib) {
+            lib->TrimIdleState(false);
+        }
+    }
 }
 
 uint64_t RemainingFramePsoWaitBudgetUs(bool screenPassPriority) noexcept
@@ -2721,6 +2797,7 @@ struct LazyComputePsoHandle::Impl {
     bool PublishResult(std::shared_ptr<const MaterializedComputePso> built, HRESULT hr) noexcept
     {
         bool changed = false;
+        LazyComputeDescriptor droppedDesc{};
         {
             const std::lock_guard lock(entryMutex);
             const bool wasInFlight = inFlight.exchange(false, std::memory_order_acq_rel);
@@ -2730,13 +2807,13 @@ struct LazyComputePsoHandle::Impl {
                     lastHr = S_OK;
                     result = std::move(built);
                     materialized.store(true, std::memory_order_release);
-                    desc = {};
+                    droppedDesc = std::move(desc);
                     g_computeReady.fetch_add(1u, std::memory_order_relaxed);
                     changed = true;
                 } else {
                     lastHr = FAILED(hr) ? hr : E_FAIL;
                     permanentlyFailed = true;
-                    desc = {};
+                    droppedDesc = std::move(desc);
                     g_computeFailed.fetch_add(1u, std::memory_order_relaxed);
                     changed = true;
                 }
@@ -2895,8 +2972,9 @@ struct LazyComputePsoHandle::Impl {
         HRESULT failHr = S_FALSE;
         {
             const std::lock_guard lock(entryMutex);
-            if (materialized.load(std::memory_order_relaxed)) {
-                if (outJustMaterialized && !claimed.exchange(true, std::memory_order_acq_rel)) {
+            if (materialized.load(std::memory_order_relaxed) && result) {
+                const bool firstClaim = !claimed.exchange(true, std::memory_order_acq_rel);
+                if (outJustMaterialized && firstClaim) {
                     *outJustMaterialized = true;
                 }
                 ready = result;
@@ -3170,11 +3248,20 @@ try
         }
     }
     if (impl_->materialized.load(std::memory_order_acquire)) {
-        const std::lock_guard lock(impl_->entryMutex);
-        if (outJustMaterialized && !impl_->claimed.exchange(true, std::memory_order_acq_rel)) {
-            *outJustMaterialized = true;
+        std::shared_ptr<const MaterializedComputePso> ready;
+        {
+            const std::lock_guard lock(impl_->entryMutex);
+            if (impl_->materialized.load(std::memory_order_relaxed) && impl_->result) {
+                const bool firstClaim = !impl_->claimed.exchange(true, std::memory_order_acq_rel);
+                if (outJustMaterialized && firstClaim) {
+                    *outJustMaterialized = true;
+                }
+                ready = impl_->result;
+            }
         }
-        return impl_->result;
+        if (ready) {
+            return ready;
+        }
     }
 
     // Inline warm-cache fast path: if a demanded compute PSO has not even
@@ -3187,15 +3274,16 @@ try
         const PackCache* packPtr = nullptr;
         std::shared_ptr<TranslatedPipelineLibrary> lib;
         bool claimedInline = false;
+        std::shared_ptr<const MaterializedComputePso> alreadyReady;
         {
             const std::lock_guard lock(impl_->entryMutex);
-            if (impl_->materialized.load(std::memory_order_relaxed)) {
-                if (outJustMaterialized && !impl_->claimed.exchange(true, std::memory_order_acq_rel)) {
+            if (impl_->materialized.load(std::memory_order_relaxed) && impl_->result) {
+                const bool firstClaim = !impl_->claimed.exchange(true, std::memory_order_acq_rel);
+                if (outJustMaterialized && firstClaim) {
                     *outJustMaterialized = true;
                 }
-                return impl_->result;
-            }
-            if (!impl_->permanentlyFailed && !impl_->inFlight.load(std::memory_order_relaxed) &&
+                alreadyReady = impl_->result;
+            } else if (!impl_->permanentlyFailed && !impl_->inFlight.load(std::memory_order_relaxed) &&
                 impl_->desc.library && impl_->desc.library->IsWarmCacheServing()) {
                 packPtr = impl_->desc.pack ? impl_->desc.pack : &PackCache::DefaultInstance();
                 deviceKeep = impl_->desc.device;
@@ -3209,6 +3297,9 @@ try
                 }
             }
         }
+        if (alreadyReady) {
+            return alreadyReady;
+        }
         if (claimedInline) {
             UnifiedComputeBuildOptions opt{};
             opt.inspectOnly = true; // TryLoad only; fall through to async compiler on miss.
@@ -3217,12 +3308,13 @@ try
             const HRESULT fastHr = BuildComputePsoUnified(
                 deviceKeep.Get(), *packPtr, *entry, lib.get(), opt, res);
             if (fastHr == S_OK && res.pipeline && res.rootSignature && res.plan) {
+                const bool firstClaim = !impl_->claimed.exchange(true, std::memory_order_acq_rel);
                 auto mat = impl_->PublishComputeOutcome(
                     S_OK, std::move(res.pipeline), std::move(res.rootSignature), std::move(res.plan),
                     /*loadedFromCache=*/true, res.loadedFromDedup, /*nativeCompileUs=*/0ull,
                     packPtr, lib.get(), /*countPrewarmCompleted=*/false);
                 if (mat) {
-                    if (outJustMaterialized && !impl_->claimed.exchange(true, std::memory_order_acq_rel)) {
+                    if (outJustMaterialized && firstClaim) {
                         *outJustMaterialized = true;
                     }
                     if (outHr) *outHr = S_OK;
@@ -3427,11 +3519,63 @@ struct LazyComputePsoRegistry::Impl {
     std::array<Shard, 64> shards;
     std::mutex dedupMutex;
     std::unordered_map<DeviceEntryKey, std::weak_ptr<LazyComputePsoHandle>, DeviceEntryKeyHash> handlesByEntry;
-    // Strong retention of proactively prefetched handles until device teardown
-    // so title RegisterLazy calls adopt already-materialized PSOs in O(1).
+    // Strong retention of proactively prefetched handles until adopted by title
+    // RegisterLazy (once adopted into shard.handles, duplicate refs are dropped
+    // periodically without wall-clock evicting live prewarmed compute PSOs).
     std::unordered_map<ID3D12Device*, std::vector<std::shared_ptr<LazyComputePsoHandle>>> prefetchedByDevice;
+    std::unordered_set<const LazyComputePsoHandle*> adoptedPrefetched;
     std::mutex prefetchThreadMutex;
     std::unordered_map<ID3D12Device*, std::jthread> prefetchFeeders;
+
+    static void TrimPrefetchedHook(
+        void* ctx,
+        std::vector<std::shared_ptr<LazyComputePsoHandle>>& outDropped) noexcept
+    {
+        auto* const self = static_cast<Impl*>(ctx);
+        if (!self) {
+            return;
+        }
+        const std::lock_guard dedupLock(self->dedupMutex);
+        for (auto devIt = self->prefetchedByDevice.begin(); devIt != self->prefetchedByDevice.end(); ) {
+            auto& vec = devIt->second;
+            size_t writeIdx = 0u;
+            for (size_t i = 0u; i < vec.size(); ++i) {
+                auto& h = vec[i];
+                const bool adopted = h &&
+                    self->adoptedPrefetched.erase(h.get()) > 0u;
+                if (!h || adopted) {
+                    if (h) {
+                        try {
+                            outDropped.push_back(std::move(h));
+                        } catch (...) {
+                            if (writeIdx != i) {
+                                vec[writeIdx] = std::move(h);
+                            }
+                            ++writeIdx;
+                        }
+                    }
+                } else {
+                    if (writeIdx != i) {
+                        vec[writeIdx] = std::move(h);
+                    }
+                    ++writeIdx;
+                }
+            }
+            vec.resize(writeIdx);
+            if (vec.empty()) {
+                devIt = self->prefetchedByDevice.erase(devIt);
+            } else {
+                ++devIt;
+            }
+        }
+        for (auto it = self->handlesByEntry.begin(); it != self->handlesByEntry.end(); ) {
+            if (it->second.expired()) {
+                it = self->handlesByEntry.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
 
     static size_t ShardIndex(const void* key) noexcept
     {
@@ -3446,10 +3590,13 @@ struct LazyComputePsoRegistry::Impl {
 LazyComputePsoRegistry::LazyComputePsoRegistry()
     : impl_(std::make_unique<Impl>())
 {
+    pso_internal::ComputeIdleEvictHub::Instance().RegisterRegistry(
+        impl_.get(), &Impl::TrimPrefetchedHook);
 }
 
 LazyComputePsoRegistry::~LazyComputePsoRegistry()
 {
+    pso_internal::ComputeIdleEvictHub::Instance().UnregisterRegistry(impl_.get());
     StopKnownComputePrewarm(nullptr);
 }
 
@@ -3575,6 +3722,7 @@ try
             impl_->handlesByEntry.insert_or_assign(entryKey, handle);
             createdNewHandle = true;
         } else {
+            impl_->adoptedPrefetched.insert(handle.get());
             g_computeAdopted.fetch_add(1u, std::memory_order_relaxed);
         }
     }
@@ -3593,7 +3741,9 @@ try
             // StartKnownComputePrewarm) so boot/loading shaders do not flood
             // the High/ScreenCritical queue ahead of demanded draws/indirects.
             handle->PromotePrewarmOnBind(PsoCompilePriority::Normal);
-        } else {
+        } else if (!(lib && lib->IsWarmLibrary())) {
+            // On a warm .psolib, leave non-warm compute PSOs strictly lazy-on-bind
+            // so ~1.6k un-adopted cold compute PSOs do not bloat Private Commit & VRAM.
             (void)handle->EnqueueBackgroundPrewarm();
         }
     }
@@ -3663,7 +3813,15 @@ void LazyComputePsoRegistry::ClearForDevice(ID3D12Device* device) noexcept
     StopKnownComputePrewarm(device);
     {
         const std::lock_guard dedupLock(impl_->dedupMutex);
-        impl_->prefetchedByDevice.erase(device);
+        const auto prefIt = impl_->prefetchedByDevice.find(device);
+        if (prefIt != impl_->prefetchedByDevice.end()) {
+            for (const auto& h : prefIt->second) {
+                if (h) {
+                    impl_->adoptedPrefetched.erase(h.get());
+                }
+            }
+            impl_->prefetchedByDevice.erase(prefIt);
+        }
         for (auto it = impl_->handlesByEntry.begin(); it != impl_->handlesByEntry.end();) {
             if (it->first.device == device || it->second.expired()) {
                 it = impl_->handlesByEntry.erase(it);
@@ -3690,6 +3848,7 @@ void LazyComputePsoRegistry::Clear() noexcept
     {
         const std::lock_guard dedupLock(impl_->dedupMutex);
         impl_->prefetchedByDevice.clear();
+        impl_->adoptedPrefetched.clear();
         impl_->handlesByEntry.clear();
     }
     for (auto& shard : impl_->shards) {

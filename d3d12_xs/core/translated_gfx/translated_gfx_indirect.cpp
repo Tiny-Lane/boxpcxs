@@ -884,6 +884,20 @@ bool ClampIndirectChunk(
     const bool diagOff = list.indirectClampPass && !list.indirectClampPass->DiagnosticBudgetEnabled();
     const bool allowWindow = diagOff && !ctx.hasCount && chunkRecords == 1u;
 
+    const UINT64 srcBaseShift = IndirectConversion::ComputeRawViewBaseShift(chunkSrcOffset, clampArgBytes);
+    const UINT64 cntBaseShift = ctx.hasCount
+        ? IndirectConversion::ComputeRawViewBaseShift(ctx.resolvedCount.byteOffset, 4ull)
+        : 0ull;
+    auto recordRecentInputs = [&]() noexcept {
+        if (!list.indirectClampScratch) return;
+        list.indirectClampScratch->RecordRecentInput(
+            ctx.resolvedArg.resource.Get(), srcBaseShift, clampOpts.knownSource, ctx.isComputeDispatch);
+        if (ctx.hasCount) {
+            list.indirectClampScratch->RecordRecentInput(
+                ctx.resolvedCount.resource.Get(), cntBaseShift, clampOpts.knownCount, ctx.isComputeDispatch);
+        }
+    };
+
     auto appendStatus = AppendStatus::InvalidOrFull;
     bool batchOverflowedScratch = false;
     if (!dedicatedMeshProbe && chunkRecords > 0u &&
@@ -901,6 +915,7 @@ bool ClampIndirectChunk(
                 appendEpoch, list.recordingGeneration, ownerTid,
                 ctx.resolvedArg.resource.Get(), chunkSrcOffset, clampOpts, outClampedOffset)) {
             outAppendedClamp = true;
+            recordRecentInputs();
             g_translatedIndirectCounters.batchAppends.fetch_add(1ull, std::memory_order_relaxed);
             if (ctx.isComputeDispatch) {
                 g_translatedIndirectCounters.computeBatchAppends.fetch_add(1ull, std::memory_order_relaxed);
@@ -917,6 +932,7 @@ bool ClampIndirectChunk(
             list.indirectClampScratch->TryFindDuplicateLiveBatchJob(
                 appendEpoch, list.recordingGeneration, ownerTid, probeJob, outClampedOffset)) {
             outAppendedClamp = true;
+            recordRecentInputs();
             g_translatedIndirectCounters.batchAppends.fetch_add(1ull, std::memory_order_relaxed);
             if (ctx.isComputeDispatch) {
                 g_translatedIndirectCounters.computeBatchAppends.fetch_add(1ull, std::memory_order_relaxed);
@@ -976,6 +992,7 @@ bool ClampIndirectChunk(
                         }
                         outClampedOffset = reservedOffset;
                         outAppendedClamp = true;
+                        recordRecentInputs();
                         g_translatedIndirectCounters.batchAppends.fetch_add(1ull, std::memory_order_relaxed);
                         if (ctx.isComputeDispatch) {
                             g_translatedIndirectCounters.computeBatchAppends.fetch_add(1ull, std::memory_order_relaxed);
@@ -1022,20 +1039,63 @@ bool ClampIndirectChunk(
         return false;
     }
 
-    // Elide redundant global MakeUavBarrier(nullptr) pipeline drains when no unbarriered UAV
-    // write has occurred since the last UAV barrier covering this batch's inputs.
-    bool needGlobalUavSync = false;
-    bool needAnyUavSync = !ctx.allInputsGpuImmutableUpload;
-    if (needAnyUavSync) {
-        needAnyUavSync = list.indirectClampScratch->NeedsSourceUavSync(
-            list.indirectClampBarrierEpoch,
-            list.externalNativeUnwrapActive,
-            ctx.resolvedArg.resource.Get(),
-            ctx.hasCount ? ctx.resolvedCount.resource.Get() : nullptr,
-            needGlobalUavSync);
-    }
+    // Elide redundant UAV barriers when inputs are already synced in this recording
+    // generation, and prefer targeted MakeUavBarrier(res) over global nullptr drains
+    // whenever every unsynced non-upload input allows UAV access.
+    const bool srcNeedSync =
+        !ctx.resolvedArg.isUploadHeap &&
+        !list.indirectClampScratch->IsResourceUavSynced(
+            list.indirectClampBarrierEpoch, list.externalNativeUnwrapActive,
+            ctx.resolvedArg.resource.Get());
+    const bool cntNeedSync =
+        ctx.hasCount && !ctx.resolvedCount.isUploadHeap &&
+        ctx.resolvedCount.resource.Get() != ctx.resolvedArg.resource.Get() &&
+        !list.indirectClampScratch->IsResourceUavSynced(
+            list.indirectClampBarrierEpoch, list.externalNativeUnwrapActive,
+            ctx.resolvedCount.resource.Get());
+    const bool needAnyUavSync = srcNeedSync || cntNeedSync;
     clampOpts.syncSourceUavBeforeRead = needAnyUavSync;
-    clampOpts.targetedSourceUavBarrier = needAnyUavSync && !needGlobalUavSync;
+    clampOpts.targetedSourceUavBarrier = needAnyUavSync;
+
+    // Pre-seed recent same-generation indirect arg/count buffers into unused root SRV
+    // slots so alternating indirect buffers stay inside one live batch instead of
+    // reopening on InputLayoutChanged.
+    constexpr UINT kMaxPreseedExtraInputs = 6u;
+    std::array<IndirectConversion::LiveBatchInputSpec, kMaxPreseedExtraInputs> extraInputs{};
+    UINT extraInputCount = 0u;
+    if (allowBatchOpen) {
+        const auto recent = list.indirectClampScratch->RecentInputs();
+        for (const auto& entry : recent) {
+            if (extraInputCount >= kMaxPreseedExtraInputs) break;
+            if (entry.forCompute != ctx.isComputeDispatch ||
+                !entry.resource || entry.resource == list.indirectClampScratch->Arguments() ||
+                !entry.knownInfo.valid) {
+                continue;
+            }
+            if ((entry.resource == ctx.resolvedArg.resource.Get() && entry.baseShift == srcBaseShift) ||
+                (ctx.hasCount && entry.resource == ctx.resolvedCount.resource.Get() && entry.baseShift == cntBaseShift)) {
+                continue;
+            }
+            if (ctx.allInputsGpuImmutableUpload && !entry.knownInfo.isUploadHeap) {
+                continue;
+            }
+            if (list.computeRecording.UmaPoolStateBeforeCopy(entry.resource) != D3D12_RESOURCE_STATE_COMMON) {
+                continue;
+            }
+            const bool extraSynced = entry.knownInfo.isUploadHeap ||
+                list.indirectClampScratch->IsResourceUavSynced(
+                    list.indirectClampBarrierEpoch, list.externalNativeUnwrapActive, entry.resource);
+            if (!extraSynced) {
+                // Never introduce a new barrier or global drain for a speculative pre-seed.
+                if (!needAnyUavSync || !entry.knownInfo.allowUav) {
+                    continue;
+                }
+            }
+            extraInputs[extraInputCount++] = IndirectConversion::LiveBatchInputSpec{
+                entry.resource, entry.baseShift, !extraSynced, entry.knownInfo
+            };
+        }
+    }
 
     IndirectConversion::BatchJob firstJob{};
     firstJob.source = ctx.resolvedArg.resource.Get();
@@ -1049,32 +1109,39 @@ bool ClampIndirectChunk(
                        : pc_compat::gpu_pass_profiler::PassKind::IndirectClampSingle);
     const HRESULT openHr = list.indirectClampPass->OpenLiveBatch(
         list.desktop.Get(), *list.indirectClampScratch, openEpoch,
-        list.recordingGeneration, ownerTid, nullptr, 0u, firstJob, dedicatedMeshProbe);
+        list.recordingGeneration, ownerTid,
+        extraInputCount > 0u ? extraInputs.data() : nullptr, extraInputCount,
+        firstJob, dedicatedMeshProbe);
     list.computeRecording.InvalidateDesktopPipeline();
     list.desktopGfxCache.InvalidatePso();
     if (FAILED(openHr)) return false;
 
+    recordRecentInputs();
+
     if (!ctx.allInputsGpuImmutableUpload) {
         if (!needAnyUavSync) {
             g_translatedIndirectCounters.clampUavElided.fetch_add(1ull, std::memory_order_relaxed);
-        } else if (needGlobalUavSync) {
+        } else if (list.indirectClampScratch->LastOpenEmittedGlobalUav()) {
             list.indirectClampScratch->NoteGlobalUavBarrierEmitted(list.indirectClampBarrierEpoch);
             g_translatedIndirectCounters.clampUavGlobal.fetch_add(1ull, std::memory_order_relaxed);
         } else {
-            const bool srcTargeted = clampOpts.knownSource.valid && clampOpts.knownSource.allowUav;
-            const bool cntTargeted = !ctx.hasCount ||
-                ctx.resolvedCount.resource.Get() == ctx.resolvedArg.resource.Get() ||
-                (clampOpts.knownCount.valid && clampOpts.knownCount.allowUav);
-            if (srcTargeted && cntTargeted) {
-                list.indirectClampScratch->NoteResourceUavBarrierEmitted(ctx.resolvedArg.resource.Get());
-                if (ctx.hasCount) {
-                    list.indirectClampScratch->NoteResourceUavBarrierEmitted(ctx.resolvedCount.resource.Get());
+            if (!list.externalNativeUnwrapActive) {
+                if (srcNeedSync) {
+                    list.indirectClampScratch->NoteResourceUavBarrierEmittedForEpoch(
+                        ctx.resolvedArg.resource.Get(), list.indirectClampBarrierEpoch);
                 }
-                g_translatedIndirectCounters.clampUavTargeted.fetch_add(1ull, std::memory_order_relaxed);
-            } else {
-                list.indirectClampScratch->NoteGlobalUavBarrierEmitted(list.indirectClampBarrierEpoch);
-                g_translatedIndirectCounters.clampUavGlobal.fetch_add(1ull, std::memory_order_relaxed);
+                if (cntNeedSync) {
+                    list.indirectClampScratch->NoteResourceUavBarrierEmittedForEpoch(
+                        ctx.resolvedCount.resource.Get(), list.indirectClampBarrierEpoch);
+                }
+                for (UINT i = 0u; i < extraInputCount; ++i) {
+                    if (extraInputs[i].syncUavBeforeRead) {
+                        list.indirectClampScratch->NoteResourceUavBarrierEmittedForEpoch(
+                            extraInputs[i].resource, list.indirectClampBarrierEpoch);
+                    }
+                }
             }
+            g_translatedIndirectCounters.clampUavTargeted.fetch_add(1ull, std::memory_order_relaxed);
         }
     }
 
@@ -1560,6 +1627,9 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         return skipIndirect(IndirectSkipBucket::GfxNoPso, /*poisonList=*/true);
     }
     const auto target = ResolveDemandedGraphicsPipeline(*this, *binding, true);
+    if (target.overlayOwner) {
+        (void)graphicsRecording.RetainOverlay(target.overlayOwner);
+    }
     auto* targetPso = target.pipeline;
     auto* targetRoot = target.root;
     const auto* targetPlan = target.plan;

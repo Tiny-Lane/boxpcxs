@@ -138,6 +138,9 @@ public:
     using UploadTextureFn = HRESULT (*)(void* context, ID3D12Device& device, ID3D12Resource& destTexture,
                                         const D3D12_RESOURCE_DESC& scarlettDesc, const void* cpuSrc) noexcept;
     using TextureEvictionFn = void(*)(void* ctx, ID3D12Resource* resource);
+    using LiveNativeViewCountsFn = bool(*)(
+        void* ctx, const ID3D12Resource* resource,
+        uint32_t& outDirectCount, uint32_t& outTotalCount) noexcept;
 
     struct Stats {
         UINT64 bufExact = 0;
@@ -189,6 +192,13 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         textureEvictionFn_ = fn;
         textureEvictionCtx_ = ctx;
+    }
+
+    void SetLiveNativeViewCountsCallback(LiveNativeViewCountsFn fn, void* ctx) noexcept
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        liveNativeViewCountsFn_ = fn;
+        liveNativeViewCountsCtx_ = ctx;
     }
 
     void SetVramBudget(std::shared_ptr<ScarlettVramBudget> budget) noexcept
@@ -250,9 +260,12 @@ public:
         return liveUmaBufferBytes_.load(std::memory_order_relaxed);
     }
 
-    UINT64 TrimUmaTexturesTo(UINT64 targetBytes) noexcept;
+    UINT64 TrimUmaTexturesTo(
+        UINT64 targetBytes, bool hardCeiling = false, bool allowEmergencyPhase2 = false) noexcept;
     UINT64 TrimUmaBuffersTo(UINT64 targetBytes) noexcept;
     UINT64 DrainRetiredResources() noexcept;
+    UINT64 DrainPendingReservedUnmaps(UINT64 curFrame) noexcept;
+    void NotifyUmaTextureCpuWrite(UINT64 titleAddr, UINT64 spanBytes) noexcept;
 
     static std::shared_ptr<ScarlettSrvBackingResolver> Create(
         ID3D12Device* device,
@@ -528,7 +541,9 @@ private:
         Microsoft::WRL::ComPtr<ID3D12Resource>& outCreated,
         const D3D12_RESOURCE_ALLOCATION_INFO* precomputedAllocInfo = nullptr,
         bool skipPlacedPool = false,
-        bool* outNeedsZeroClear = nullptr) noexcept;
+        bool* outNeedsZeroClear = nullptr,
+        bool isPinned = false,
+        UINT64* outPlacedBytes = nullptr) noexcept;
     void InsertOrReuseUmaTexture(const UmaTextureKey& key,
                                  Microsoft::WRL::ComPtr<ID3D12Resource>&& created,
                                  UINT64 vramBytes,
@@ -589,6 +604,8 @@ private:
     UINT64 umaTextureBytes_ = 0;
     UINT64 pinnedUmaTextureBytes_ = 0;
     std::atomic<UINT64> maxTotalUmaTextureBytes_{kMaxTotalUmaTextureBytes};
+    std::atomic<UINT64> lastZeroHardPhase01Frame_{UINT64_MAX};
+    std::atomic<ULONGLONG> lastZeroHardPhase01Ms_{0ull};
     UINT64 maxPinnedUmaTextureBytes_ = kMaxPinnedUmaTextureBytes;
     std::deque<RetiredResource> retiredResources_;
     UINT64 retiredBytes_ = 0;
@@ -614,6 +631,8 @@ private:
     void* uploadTextureCtx_ = nullptr;
     TextureEvictionFn textureEvictionFn_ = nullptr;
     void* textureEvictionCtx_ = nullptr;
+    LiveNativeViewCountsFn liveNativeViewCountsFn_ = nullptr;
+    void* liveNativeViewCountsCtx_ = nullptr;
 
     // Allocation/memo publication is serialized; individual slab ranges are
     // reclaimed by their last snapshot owner, never by a modulo cursor.

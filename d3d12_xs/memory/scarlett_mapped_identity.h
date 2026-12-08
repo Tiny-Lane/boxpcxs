@@ -88,6 +88,14 @@ inline Api Resolve() noexcept {
                     if (qw) queryWriteWatch.store(qw, std::memory_order_release);
                 }
                 checkedModule.store(mod, std::memory_order_release);
+            } else {
+                q = query.load(std::memory_order_acquire);
+                w = write.load(std::memory_order_acquire);
+                g = mappingGen.load(std::memory_order_acquire);
+                u = queryUmaRange.load(std::memory_order_acquire);
+                t = translateAlias.load(std::memory_order_acquire);
+                hw = hasWriteWatch.load(std::memory_order_acquire);
+                qw = queryWriteWatch.load(std::memory_order_acquire);
             }
         }
     }
@@ -114,6 +122,21 @@ inline bool TryGetStableMappingGeneration(UINT64& generation) noexcept {
     }
     generation = 0ull;
     return query && query(&generation) && generation != 0ull;
+}
+
+// Lock-free generation covering logical placeholder-pool aliases for `address`.
+// Returns 0 when unavailable, inside an active mapping batch, or on topology contention.
+inline uint64_t LogicalPoolPeerGeneration(UINT64 address) noexcept {
+    static std::atomic<PfnXMemCompatGetLogicalPoolPeerGeneration> cachedQuery{nullptr};
+    auto query = cachedQuery.load(std::memory_order_acquire);
+    if (!query) {
+        if (const HMODULE module = GetModuleHandleW(L"xmem.dll")) {
+            query = reinterpret_cast<PfnXMemCompatGetLogicalPoolPeerGeneration>(
+                GetProcAddress(module, "XMemCompatGetLogicalPoolPeerGeneration"));
+            if (query) cachedQuery.store(query, std::memory_order_release);
+        }
+    }
+    return query ? static_cast<uint64_t>(query(address)) : 0ull;
 }
 
 using PhysicalLayoutLease = std::shared_ptr<XMemCompatPhysicalLayoutLease>;

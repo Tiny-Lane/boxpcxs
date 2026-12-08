@@ -344,6 +344,7 @@ void ScarlettDescriptorBridge::Heap::DisarmMirrorRoGuardLocked() const noexcept
     mirrorRoPeerFirstPage_ = 0ull;
     mirrorRoPeerLastPage_ = 0ull;
     mirrorRoVerifiedXmemGen_ = 0ull;
+    mirrorRoWholeEpochFailed_ = false;
     mirrorRoForceDirtyBitsPtr_.store(nullptr, std::memory_order_release);
     mirrorRoForceDirtyBits_.reset();
     mirrorRoForceDirtyWords_ = 0u;
@@ -372,6 +373,7 @@ void ScarlettDescriptorBridge::Heap::DisarmCbvRoGuardLocked() const noexcept
     cbvSlotCacheTopologyEpoch_ = 0ull;
     cbvSlotCacheXmemGen_ = 0ull;
     cbvRoArmedCount_ = 0ull;
+    cbvRoXmemArmedCount_ = 0ull;
     cbvRoFirstArmedPage_ = 0ull;
     cbvRoLastArmedPage_ = 0ull;
     cbvRoPeerFirstPage_ = 0ull;
@@ -483,6 +485,9 @@ void ScarlettDescriptorBridge::Heap::SetDeferredTexPending(UINT index) const noe
 
 void ScarlettDescriptorBridge::Heap::ClearDeferredTexPending(UINT index) const noexcept
 {
+    if (deferredTexNoAccessCount_.load(std::memory_order_acquire) != 0ull) {
+        ClearDeferredTexNoAccess(index);
+    }
     const UINT word = index >> 6u;
     if (!deferredTexPendingBits_ || word >= deferredTexPendingWordCount_) return;
     const uint64_t bit = uint64_t{1} << (index & 63u);
@@ -536,6 +541,118 @@ void ScarlettDescriptorBridge::Heap::RestoreDeferredTexPendingBits(UINT word, ui
     if (added != 0ull) {
         deferredTexPendingCount_.fetch_add(added, std::memory_order_release);
         if (shaderVisibleDeferredTexCounter_) shaderVisibleDeferredTexCounter_->fetch_add(added, std::memory_order_release);
+    }
+}
+
+void ScarlettDescriptorBridge::Heap::SetDeferredTexNoAccess(UINT index) const noexcept
+{
+    const UINT directSlots = DirectVisibleCount();
+    if (index >= directSlots || directSlots == 0u) return;
+    const UINT word = index >> 6u;
+    std::atomic<uint64_t>* bits = deferredTexNoAccessBitsPtr_.load(std::memory_order_acquire);
+    std::atomic<uint64_t>* l0Bits = deferredTexNoAccessL0BitsPtr_.load(std::memory_order_acquire);
+    if (!bits || !l0Bits) {
+        std::lock_guard<std::mutex> allocLock(deferredTexNoAccessAllocMutex_);
+        bits = deferredTexNoAccessBitsPtr_.load(std::memory_order_acquire);
+        l0Bits = deferredTexNoAccessL0BitsPtr_.load(std::memory_order_acquire);
+        if (!bits || !l0Bits) {
+            const UINT words = (directSlots + 63u) >> 6u;
+            const UINT l0Words = (words + 63u) >> 6u;
+            std::unique_ptr<std::atomic<uint64_t>[]> createdBits(new (std::nothrow) std::atomic<uint64_t>[words]{});
+            std::unique_ptr<std::atomic<uint64_t>[]> createdL0(new (std::nothrow) std::atomic<uint64_t>[l0Words]{});
+            if (!createdBits || !createdL0) return;
+            deferredTexNoAccessWordCount_ = words;
+            deferredTexNoAccessL0WordCount_ = l0Words;
+            deferredTexNoAccessBits_ = std::move(createdBits);
+            deferredTexNoAccessL0Bits_ = std::move(createdL0);
+            bits = deferredTexNoAccessBits_.get();
+            l0Bits = deferredTexNoAccessL0Bits_.get();
+            deferredTexNoAccessBitsPtr_.store(bits, std::memory_order_release);
+            deferredTexNoAccessL0BitsPtr_.store(l0Bits, std::memory_order_release);
+        }
+    }
+    if (word >= deferredTexNoAccessWordCount_) return;
+    const uint64_t bit = uint64_t{1} << (index & 63u);
+    const uint64_t prev = bits[word].fetch_or(bit, std::memory_order_acq_rel);
+    descriptor_bridge_detail::PublishDirtyWord(l0Bits, deferredTexNoAccessL0WordCount_, word);
+    if ((prev & bit) == 0ull) {
+        deferredTexNoAccessCount_.fetch_add(1ull, std::memory_order_release);
+        if (shaderVisibleDeferredTexNoAccessCounter_) {
+            shaderVisibleDeferredTexNoAccessCounter_->fetch_add(1ull, std::memory_order_release);
+        }
+    }
+}
+
+void ScarlettDescriptorBridge::Heap::ClearDeferredTexNoAccess(UINT index) const noexcept
+{
+    std::atomic<uint64_t>* const bits = deferredTexNoAccessBitsPtr_.load(std::memory_order_acquire);
+    const UINT word = index >> 6u;
+    if (!bits || word >= deferredTexNoAccessWordCount_) return;
+    const uint64_t bit = uint64_t{1} << (index & 63u);
+    if ((bits[word].load(std::memory_order_acquire) & bit) == 0ull) return;
+    const uint64_t prev = bits[word].fetch_and(~bit, std::memory_order_acq_rel);
+    if ((prev & bit) == 0ull) return;
+    deferredTexNoAccessCount_.fetch_sub(1ull, std::memory_order_release);
+    if (shaderVisibleDeferredTexNoAccessCounter_) {
+        shaderVisibleDeferredTexNoAccessCounter_->fetch_sub(1ull, std::memory_order_release);
+    }
+    if ((prev & ~bit) == 0ull) {
+        if (auto* const l0Bits = deferredTexNoAccessL0BitsPtr_.load(std::memory_order_acquire)) {
+            descriptor_bridge_detail::PruneDirtyWord(
+                l0Bits, deferredTexNoAccessL0WordCount_, word, bits[word]);
+        }
+    }
+}
+
+uint64_t ScarlettDescriptorBridge::Heap::ClaimDeferredTexNoAccessWord(UINT word, uint64_t mask) const noexcept
+{
+    std::atomic<uint64_t>* const bits = deferredTexNoAccessBitsPtr_.load(std::memory_order_acquire);
+    std::atomic<uint64_t>* const l0Bits = deferredTexNoAccessL0BitsPtr_.load(std::memory_order_acquire);
+    if (!bits || !l0Bits || word >= deferredTexNoAccessWordCount_ || mask == 0ull) return 0ull;
+    const uint64_t cur = bits[word].load(std::memory_order_acquire);
+    if ((cur & mask) == 0ull) {
+        if (cur == 0ull) {
+            descriptor_bridge_detail::PruneDirtyWord(
+                l0Bits, deferredTexNoAccessL0WordCount_, word, bits[word]);
+        }
+        return 0ull;
+    }
+    const uint64_t prev = bits[word].fetch_and(~mask, std::memory_order_acq_rel);
+    const uint64_t claimed = prev & mask;
+    if (claimed != 0ull) {
+        const uint64_t cleared = static_cast<uint64_t>(std::popcount(claimed));
+        deferredTexNoAccessCount_.fetch_sub(cleared, std::memory_order_release);
+        if (shaderVisibleDeferredTexNoAccessCounter_) {
+            shaderVisibleDeferredTexNoAccessCounter_->fetch_sub(cleared, std::memory_order_release);
+        }
+    }
+    if ((prev & ~mask) == 0ull) {
+        descriptor_bridge_detail::PruneDirtyWord(
+            l0Bits, deferredTexNoAccessL0WordCount_, word, bits[word]);
+    }
+    return claimed;
+}
+
+void ScarlettDescriptorBridge::Heap::RestoreDeferredTexNoAccessBits(UINT word, uint64_t restoreBits) const noexcept
+{
+    const UINT directSlots = DirectVisibleCount();
+    const UINT wordBase = word << 6u;
+    std::atomic<uint64_t>* const bits = deferredTexNoAccessBitsPtr_.load(std::memory_order_acquire);
+    std::atomic<uint64_t>* const l0Bits = deferredTexNoAccessL0BitsPtr_.load(std::memory_order_acquire);
+    if (!bits || !l0Bits || word >= deferredTexNoAccessWordCount_ || restoreBits == 0ull || wordBase >= directSlots) {
+        return;
+    }
+    const UINT rem = directSlots - wordBase;
+    restoreBits &= (rem >= 64u) ? ~0ull : ((uint64_t{1} << rem) - 1ull);
+    if (restoreBits == 0ull) return;
+    const uint64_t prev = bits[word].fetch_or(restoreBits, std::memory_order_acq_rel);
+    descriptor_bridge_detail::PublishDirtyWord(l0Bits, deferredTexNoAccessL0WordCount_, word);
+    const uint64_t added = static_cast<uint64_t>(std::popcount(restoreBits & ~prev));
+    if (added != 0ull) {
+        deferredTexNoAccessCount_.fetch_add(added, std::memory_order_release);
+        if (shaderVisibleDeferredTexNoAccessCounter_) {
+            shaderVisibleDeferredTexNoAccessCounter_->fetch_add(added, std::memory_order_release);
+        }
     }
 }
 
@@ -1606,18 +1723,21 @@ ID3D12Resource* ScarlettDescriptorBridge::ResolveNeutralDeferredTexResource(
                 const DWORD len = ::GetEnvironmentVariableA("PC_COMPAT_D3D12_NULL_MAGENTA", buf, static_cast<DWORD>(sizeof(buf)));
                 return len > 0u && buf[0] != '0';
             }();
+            // Keep RGB at neutral mid-gray (0.5 linear) so YCbCr/opaque surfaces never
+            // decode black as neon green, while setting alpha=0 so un-streamed alpha-cutout
+            // foliage/decals stay transparent instead of rendering solid cardboard boxes.
             const uint8_t pixelUnorm[4] = {
                 s_magenta ? uint8_t{0xFFu} : uint8_t{0x80u},
                 s_magenta ? uint8_t{0x00u} : uint8_t{0x80u},
                 s_magenta ? uint8_t{0xFFu} : uint8_t{0x80u},
-                uint8_t{0xFFu},
+                s_magenta ? uint8_t{0xFFu} : uint8_t{0x00u},
             };
             // sRGB mid-gray 0xBC (188/255) decodes in HW sRGB->linear to 0.5029 (~0.5 linear).
             const uint8_t pixelSrgb[4] = {
                 s_magenta ? uint8_t{0xFFu} : uint8_t{0xBCu},
                 s_magenta ? uint8_t{0x00u} : uint8_t{0xBCu},
                 s_magenta ? uint8_t{0xFFu} : uint8_t{0xBCu},
-                uint8_t{0xFFu},
+                s_magenta ? uint8_t{0xFFu} : uint8_t{0x00u},
             };
             // Primary path (works on discrete GPUs like RTX 4070, UMA, and WARP):
             // Create DEFAULT-heap 1x1 textures (UNORM + SRGB) and upload once via COPY (fallback DIRECT) queue.
@@ -2484,6 +2604,12 @@ void ScarlettDescriptorBridge::Unregister(Heap* heap)
             heap->shaderVisibleDeferredTexCounter_->fetch_sub(rem, std::memory_order_release);
         }
         heap->shaderVisibleDeferredTexCounter_ = nullptr;
+    }
+    if (heap && heap->shaderVisibleDeferredTexNoAccessCounter_ != nullptr) {
+        if (const uint64_t rem = heap->deferredTexNoAccessCount_.exchange(0ull, std::memory_order_acq_rel)) {
+            heap->shaderVisibleDeferredTexNoAccessCounter_->fetch_sub(rem, std::memory_order_release);
+        }
+        heap->shaderVisibleDeferredTexNoAccessCounter_ = nullptr;
     }
     if (heap && (heap->bridgeUavShadowCounter_ != nullptr ||
                  heap->bridgeRawTwinShadowEpoch_ != nullptr ||

@@ -199,6 +199,7 @@ void ScarlettVramBudget::Initialize(const AdapterMemoryConfig& config)
         lastReclaimMs_.store(-1, std::memory_order_relaxed);
         lastReclaimSrvExcessBytes_.store(0ull, std::memory_order_relaxed);
         lastReclaimWasDxgiCritical_.store(false, std::memory_order_relaxed);
+        lastReclaimNoProgress_.store(false, std::memory_order_relaxed);
         hasAdapter = (config_.adapter3 != nullptr);
         canPollDxgi_.store(hasAdapter, std::memory_order_release);
     }
@@ -545,20 +546,25 @@ bool ScarlettVramBudget::TriggerReclaimIfNeeded(UINT64 upcomingL1Bytes)
         ~Guard() noexcept { flag.store(false, std::memory_order_release); }
     } guard{reclaimInProgress_};
 
-    const UINT64 cooldownMs = kDefaultReclaimCooldownMs;
+    const bool prevNoProgress = !dxgiCritical && lastReclaimNoProgress_.load(std::memory_order_acquire);
+    const UINT64 cooldownMs = prevNoProgress
+        ? (kDefaultReclaimCooldownMs * 10ull)
+        : kDefaultReclaimCooldownMs;
     const INT64 lastMs = lastReclaimMs_.load(std::memory_order_acquire);
     const INT64 nowMs = NowMs();
     if (cooldownMs > 0ull && lastMs >= 0 && nowMs >= lastMs &&
         static_cast<UINT64>(nowMs - lastMs) < cooldownMs) {
-        // A trim may leave committed bytes in the fence-retired list. Another
-        // request with the same outstanding deficit cannot free those bytes.
+        // A trim may leave committed bytes in the fence-retired list, or Phase 0+1
+        // may already be at its lossless floor under healthy (< 95%) Local VRAM.
+        // Back off repeated no-op reclaims unless VRAM becomes critical or excess
+        // grows by at least kReclaimSrvHysteresisBytes (64 MiB).
         const UINT64 previousExcess = lastReclaimSrvExcessBytes_.load(std::memory_order_relaxed);
         const UINT64 currentExcess = (std::min)(srvExcess, SatSub(SrvTextureBytes(), srvCapForUpcoming));
         const bool newlyCritical = dxgiCritical &&
             !lastReclaimWasDxgiCritical_.load(std::memory_order_relaxed);
         const bool largerExcess = currentExcess > SatAdd(previousExcess, kReclaimSrvHysteresisBytes);
         const bool urgentUpcomingAlloc =
-            upcomingL1Bytes > 0 && projectedExceedsTargetL1 && currentExcess > previousExcess;
+            !prevNoProgress && upcomingL1Bytes > 0 && projectedExceedsTargetL1 && currentExcess > previousExcess;
         if (!newlyCritical && !largerExcess && !urgentUpcomingAlloc) {
             return false;
         }
@@ -574,9 +580,14 @@ bool ScarlettVramBudget::TriggerReclaimIfNeeded(UINT64 upcomingL1Bytes)
 
     reclaimTriggers_.fetch_add(1ull, std::memory_order_relaxed);
 
+    const UINT64 srvBeforeReclaim = SrvTextureBytes();
     if (fn != nullptr) {
         fn(ctx, srvCapForUpcoming, l0Press);
     }
+    const UINT64 srvAfterReclaim = SrvTextureBytes();
+    lastReclaimNoProgress_.store(
+        !dxgiCritical && (srvAfterReclaim >= srvBeforeReclaim),
+        std::memory_order_release);
     lastReclaimSrvExcessBytes_.store(srvExcess, std::memory_order_relaxed);
     lastReclaimWasDxgiCritical_.store(dxgiCritical, std::memory_order_relaxed);
     lastReclaimMs_.store(NowMs(), std::memory_order_release);
@@ -1076,7 +1087,12 @@ UINT64 ScarlettVramBudget::ComputeDynamicLargeBufferSpillFromSnapshot(
         kDiscreteLargeBufferSpillMaxBytes);
     if (snap.dxgiNonLocalBudgetKnown) {
         const UINT64 nonLocalRem = AvailableNonLocalHeadroomFromSnapshot(snap);
-        if (nonLocalRem < 512ull * kMiB && localRem >= 1024ull * kMiB) {
+        const bool xssNonLocalTight =
+            snap.ShouldEnforceXssPartitionCeilings() &&
+            snap.dxgiNonLocalUsage >= kXssNonLocalSoftTrimBytes;
+        if (xssNonLocalTight && localRem >= 768ull * kMiB) {
+            spillBytes = kDiscreteLargeBufferSpillMaxBytes;
+        } else if (nonLocalRem < 512ull * kMiB && localRem >= 1024ull * kMiB) {
             spillBytes = (std::min)(kDiscreteLargeBufferSpillMaxBytes, spillBytes * 2ull);
         }
     }
@@ -1249,7 +1265,12 @@ ScarlettVramBudget::ComputeSmoothColdTrimPlanFromSnapshot(
          snap.dxgiNonLocalUsage >= nonLocalHardThreshold);
     const bool nonLocalSpillByPct =
         !snap.isUma && plan.nonLocalPressurePercent >= kColdSlotEvictNonLocalTriggerPercent;
-    plan.nonLocalSpillActive = nonLocalSpillByBudget || nonLocalSpillByPct;
+    const UINT64 trackedL0Now = SatAdd(snap.liveUmaL0, snap.liveStagingL0);
+    const bool xssNonLocalSoftTrim =
+        !snap.isUma && snap.ShouldEnforceXssPartitionCeilings() &&
+        ((snap.dxgiNonLocalBudgetKnown && snap.dxgiNonLocalUsage >= kXssNonLocalSoftTrimBytes) ||
+         trackedL0Now >= kXssNonLocalSoftTrimBytes);
+    plan.nonLocalSpillActive = nonLocalSpillByBudget || nonLocalSpillByPct || xssNonLocalSoftTrim;
 
     const bool local82Trigger =
         (snap.dxgiLocalBudgetKnown || targetL1 > 0ull) &&
@@ -1301,9 +1322,16 @@ ScarlettVramBudget::ComputeSmoothColdTrimPlanFromSnapshot(
     }
 
     const bool l0Press = IsL0UnderPressureFromSnapshot(snap);
-    const UINT64 dynStagingTrimThreshold = ComputeDynamicStagingTrimThresholdFromSnapshot(snap);
-    const UINT64 dynStagingTrimTarget = ComputeDynamicStagingTrimTargetFromSnapshot(snap);
-    const UINT64 stagingCeiling = snap.ShouldEnforceXssPartitionCeilings()
+    const bool enforceXssCeilings = snap.ShouldEnforceXssPartitionCeilings();
+    const UINT64 rawStagingTrimThreshold = ComputeDynamicStagingTrimThresholdFromSnapshot(snap);
+    const UINT64 rawStagingTrimTarget = ComputeDynamicStagingTrimTargetFromSnapshot(snap);
+    const UINT64 dynStagingTrimThreshold = (!snap.isUma && enforceXssCeilings)
+        ? (std::min)(rawStagingTrimThreshold, kXssStagingSoftTrimThresholdBytes)
+        : rawStagingTrimThreshold;
+    const UINT64 dynStagingTrimTarget = (!snap.isUma && enforceXssCeilings)
+        ? (std::min)(rawStagingTrimTarget, kXssStagingSoftTrimTargetBytes)
+        : rawStagingTrimTarget;
+    const UINT64 stagingCeiling = enforceXssCeilings
         ? kXssStagingCeilingBytes
         : (512ull * kMiB);
     if (snap.isUma) {

@@ -2356,6 +2356,14 @@ HRESULT TranslatedTrySubmitAsyncTexture(
                         bool dependencyWaitFailed = false;
                         const auto budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance();
                         asyncDetiler->SetUnpacedLoadingMode(!(budget && budget->IsL1UnderPressure()));
+                        if (ID3D12CommandQueue* const detQueue = asyncDetiler->GetCommandQueue()) {
+                            const HRESULT tileWaitHr =
+                                pc_compat::srv_backing::UmaReservedTilePool::Instance().QueueGpuWaitForResource(
+                                    &destTexture, detQueue);
+                            if (FAILED(tileWaitHr)) {
+                                return failDependencyWait(tileWaitHr);
+                            }
+                        }
                         const HRESULT submitHr = asyncDetiler->SubmitBatch(
                             std::span<const pc_compat::Rdna2AsyncTextureUploader::TextureUploadJob>(
                                 jobs.data(), jobs.size()),

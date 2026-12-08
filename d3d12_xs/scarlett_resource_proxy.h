@@ -331,6 +331,33 @@ public:
         const D3D12_RANGE* readRange,
         bool hasReadRange) noexcept;
     using MappedTextureReadbackForgetFn = void (*)(ID3D12Resource* nativeTexture) noexcept;
+    struct MappedTextureMapBeginInfo {
+        ID3D12Resource* nativeTexture = nullptr;
+        D3D12_RESOURCE_DESC scarlettDesc{};
+        UINT64 titleAddress = 0ull;
+        const void* cpuData = nullptr;
+        UINT64 cpuBytes = 0ull;
+        UINT subresource = 0u;
+        uint64_t otherOpenSubresourcesMask = 0ull;
+        bool otherOpenAbove63 = false;
+    };
+    struct MappedTextureUnmapCommitInfo {
+        ID3D12Resource* nativeTexture = nullptr;
+        D3D12_RESOURCE_DESC scarlettDesc{};
+        UINT64 titleAddress = 0ull;
+        const void* cpuData = nullptr;
+        UINT64 cpuBytes = 0ull;
+        UINT subresource = 0u;
+        bool hasWrittenRange = false;
+        bool sawUnboundedUnmap = false;
+        bool unmatchedUnmap = false;
+        UINT64 writtenBegin = 0ull;
+        UINT64 writtenEnd = 0ull;
+        uint64_t otherOpenSubresourcesMask = 0ull;
+        bool otherOpenAbove63 = false;
+    };
+    using MappedTextureMapBeginFn = void (*)(const MappedTextureMapBeginInfo& info) noexcept;
+    using MappedTextureUnmapCommitFn = void (*)(const MappedTextureUnmapCommitInfo& info) noexcept;
 
     static void SetMappedTextureReadbackHooks(
         MappedTextureReadbackAcquireFn acquireFn,
@@ -338,6 +365,24 @@ public:
     {
         sMappedTexReadbackAcquireHook_.store(acquireFn, std::memory_order_release);
         sMappedTexReadbackForgetHook_.store(forgetFn, std::memory_order_release);
+    }
+
+    static void SetMappedTextureUnmapCommitHooks(
+        MappedTextureMapBeginFn beginFn,
+        MappedTextureUnmapCommitFn commitFn) noexcept
+    {
+        sMappedTexMapBeginHook_.store(beginFn, std::memory_order_release);
+        sMappedTexUnmapCommitHook_.store(commitFn, std::memory_order_release);
+    }
+
+    static MappedTextureMapBeginFn GetMappedTextureMapBeginHook() noexcept
+    {
+        return sMappedTexMapBeginHook_.load(std::memory_order_acquire);
+    }
+
+    static MappedTextureUnmapCommitFn GetMappedTextureUnmapCommitHook() noexcept
+    {
+        return sMappedTexUnmapCommitHook_.load(std::memory_order_acquire);
     }
 
     // Optional destroyHook.fn is invoked exactly once in ~ScarlettResource() (BEFORE
@@ -686,6 +731,17 @@ public:
     [[nodiscard]] ID3D12Resource* NativeResourceIfMaterialized() const noexcept
     {
         return nativeMaterialized_.load(std::memory_order_acquire) ? native_.Get() : nullptr;
+    }
+
+    [[nodiscard]] Microsoft::WRL::ComPtr<ID3D12Resource> AcquireNativeIfMaterialized() const noexcept
+    {
+        if (!nativeMaterialized_.load(std::memory_order_acquire)) {
+            return {};
+        }
+        AcquireSRWLockShared(&nativeLock_);
+        Microsoft::WRL::ComPtr<ID3D12Resource> res = native_;
+        ReleaseSRWLockShared(&nativeLock_);
+        return res;
     }
 
     ID3D12Resource* EnsureNative() noexcept
@@ -1054,6 +1110,10 @@ public:
                 ptr = reinterpret_cast<void*>(static_cast<UINT_PTR>(titleAddress_));
             } else if (IsRangeWritable(titleAddress_, projected ? scarlettDesc_.Width : mapBytes_)) {
                 ptr = reinterpret_cast<void*>(static_cast<UINT_PTR>(titleAddress_));
+            } else if (!projected &&
+                       scarlettDesc_.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
+                       IsRangePartiallyWritableTitleMemory(titleAddress_, mapBytes_)) {
+                ptr = reinterpret_cast<void*>(static_cast<UINT_PTR>(titleAddress_));
             } else if (!projected) {
                 ptr = EnsureOwnedBacking();
             }
@@ -1062,17 +1122,157 @@ public:
                 return E_OUTOFMEMORY;
             }
         }
+        if (isDefault &&
+            scarlettDesc_.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
+            scarlettDesc_.SampleDesc.Count <= 1u) {
+            constexpr UINT kGpuWriteTargetMask =
+                static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) |
+                static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) |
+                static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            if ((static_cast<UINT>(scarlettDesc_.Flags) & kGpuWriteTargetMask) == 0u) {
+                bool firstOpenForSub = false;
+                uint64_t otherOpenMask = 0ull;
+                bool otherOpenHigh = false;
+                AcquireSRWLockExclusive(&texMapLock_);
+                TexMapSubresourceEntry* found = nullptr;
+                for (auto& entry : openTexMaps_) {
+                    if (entry.subresource == subresource) {
+                        found = &entry;
+                    } else if (entry.openCount > 0u) {
+                        if (entry.subresource < 64u) {
+                            otherOpenMask |= (1ull << entry.subresource);
+                        } else {
+                            otherOpenHigh = true;
+                        }
+                    }
+                }
+                if (found) {
+                    firstOpenForSub = (found->openCount == 0u);
+                    ++found->openCount;
+                } else {
+                    firstOpenForSub = true;
+                    try {
+                        TexMapSubresourceEntry created{};
+                        created.subresource = subresource;
+                        created.openCount = 1u;
+                        openTexMaps_.push_back(created);
+                    } catch (...) {
+                    }
+                }
+                ReleaseSRWLockExclusive(&texMapLock_);
+                if (firstOpenForSub) {
+                    if (auto* beginFn = sMappedTexMapBeginHook_.load(std::memory_order_acquire)) {
+                        Microsoft::WRL::ComPtr<ID3D12Resource> nat = AcquireNativeIfMaterialized();
+                        if (nat) {
+                            MappedTextureMapBeginInfo beginInfo{};
+                            beginInfo.nativeTexture = nat.Get();
+                            beginInfo.scarlettDesc = scarlettDesc_;
+                            beginInfo.titleAddress = titleAddress_;
+                            beginInfo.cpuData = ActiveCpuAddress();
+                            beginInfo.cpuBytes = ActiveCpuBytes();
+                            beginInfo.subresource = subresource;
+                            beginInfo.otherOpenSubresourcesMask = otherOpenMask;
+                            beginInfo.otherOpenAbove63 = otherOpenHigh;
+                            beginFn(beginInfo);
+                        }
+                    }
+                }
+            }
+        }
         return S_OK;
     }
 
     void STDMETHODCALLTYPE Unmap(UINT subresource, const D3D12_RANGE* writtenRange) noexcept override
     {
-        if (!IsDefaultHeap() && !preserveTitleAddressIdentity_.load(std::memory_order_acquire) && IsMaterialized()) {
+        const bool isDefault = IsDefaultHeap();
+        if (!isDefault && !preserveTitleAddressIdentity_.load(std::memory_order_acquire) && IsMaterialized()) {
             native_->Unmap(subresource, writtenRange);
             return;
         }
-        static_cast<void>(subresource);
-        static_cast<void>(writtenRange);
+        if (isDefault &&
+            scarlettDesc_.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
+            scarlettDesc_.SampleDesc.Count <= 1u) {
+            constexpr UINT kGpuWriteTargetMask =
+                static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) |
+                static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) |
+                static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            if ((static_cast<UINT>(scarlettDesc_.Flags) & kGpuWriteTargetMask) == 0u) {
+                D3D12_RANGE wr{};
+                const bool hasWr = writtenRange &&
+                    scarlett_format_policy_detail::ReadStructSafePolicy(writtenRange, wr);
+                const bool explicitNonEmpty = hasWr && (wr.End > wr.Begin);
+                const bool unbounded = !hasWr;
+
+                bool shouldCommit = false;
+                MappedTextureUnmapCommitInfo commitInfo{};
+                commitInfo.subresource = subresource;
+
+                AcquireSRWLockExclusive(&texMapLock_);
+                size_t matchIdx = openTexMaps_.size();
+                for (size_t i = 0u; i < openTexMaps_.size(); ++i) {
+                    if (openTexMaps_[i].subresource == subresource) {
+                        matchIdx = i;
+                        break;
+                    }
+                }
+                if (matchIdx < openTexMaps_.size()) {
+                    TexMapSubresourceEntry& entry = openTexMaps_[matchIdx];
+                    if (explicitNonEmpty) {
+                        entry.sawWrite = true;
+                        entry.sawExplicitRange = true;
+                        const UINT64 b = static_cast<UINT64>(wr.Begin);
+                        const UINT64 e = static_cast<UINT64>(wr.End);
+                        if (b < entry.writtenBegin) entry.writtenBegin = b;
+                        if (e > entry.writtenEnd) entry.writtenEnd = e;
+                    } else if (unbounded) {
+                        entry.sawWrite = true;
+                        entry.sawUnboundedUnmap = true;
+                    }
+                    if (entry.openCount > 0u) {
+                        --entry.openCount;
+                    }
+                    if (entry.openCount == 0u) {
+                        shouldCommit = entry.sawWrite;
+                        commitInfo.hasWrittenRange = entry.sawExplicitRange;
+                        commitInfo.sawUnboundedUnmap = entry.sawUnboundedUnmap;
+                        commitInfo.writtenBegin = entry.sawExplicitRange ? entry.writtenBegin : 0ull;
+                        commitInfo.writtenEnd = entry.sawExplicitRange ? entry.writtenEnd : 0ull;
+                        openTexMaps_[matchIdx] = openTexMaps_.back();
+                        openTexMaps_.pop_back();
+                    }
+                } else if (explicitNonEmpty || unbounded) {
+                    shouldCommit = true;
+                    commitInfo.unmatchedUnmap = true;
+                    commitInfo.hasWrittenRange = explicitNonEmpty;
+                    commitInfo.sawUnboundedUnmap = unbounded;
+                    commitInfo.writtenBegin = explicitNonEmpty ? static_cast<UINT64>(wr.Begin) : 0ull;
+                    commitInfo.writtenEnd = explicitNonEmpty ? static_cast<UINT64>(wr.End) : 0ull;
+                }
+                if (shouldCommit) {
+                    for (const auto& other : openTexMaps_) {
+                        if (other.openCount == 0u) continue;
+                        if (other.subresource < 64u) {
+                            commitInfo.otherOpenSubresourcesMask |= (1ull << other.subresource);
+                        } else {
+                            commitInfo.otherOpenAbove63 = true;
+                        }
+                    }
+                }
+                ReleaseSRWLockExclusive(&texMapLock_);
+
+                if (shouldCommit) {
+                    if (auto* commitFn = sMappedTexUnmapCommitHook_.load(std::memory_order_acquire)) {
+                        Microsoft::WRL::ComPtr<ID3D12Resource> nat = AcquireNativeIfMaterialized();
+                        commitInfo.nativeTexture = nat.Get();
+                        commitInfo.scarlettDesc = scarlettDesc_;
+                        commitInfo.titleAddress = titleAddress_;
+                        commitInfo.cpuData = ActiveCpuAddress();
+                        commitInfo.cpuBytes = ActiveCpuBytes();
+                        commitFn(commitInfo);
+                    }
+                }
+            }
+        }
     }
 
     D3D12_RESOURCE_DESC STDMETHODCALLTYPE GetDesc() noexcept override
@@ -1404,6 +1604,36 @@ private:
         return true;
     }
 
+    static bool IsRangePartiallyWritableTitleMemory(UINT64 address, UINT64 bytes) noexcept
+    {
+        if (!address || !bytes || address > UINTPTR_MAX || bytes > UINTPTR_MAX - address) {
+            return false;
+        }
+        const UINT64 end = address + bytes;
+        bool sawWritableCommit = false;
+        while (address < end) {
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (!VirtualQuery(reinterpret_cast<const void*>(static_cast<UINT_PTR>(address)), &mbi, sizeof(mbi)) ||
+                (mbi.State != MEM_COMMIT && mbi.State != MEM_RESERVE) ||
+                (mbi.Protect & PAGE_GUARD)) {
+                return false;
+            }
+            if (mbi.State == MEM_COMMIT) {
+                const DWORD protection = mbi.Protect & 0xFFu;
+                if (protection == PAGE_READWRITE || protection == PAGE_WRITECOPY ||
+                    protection == PAGE_EXECUTE_READWRITE || protection == PAGE_EXECUTE_WRITECOPY) {
+                    sawWritableCommit = true;
+                }
+            }
+            const auto base = reinterpret_cast<UINT_PTR>(mbi.BaseAddress);
+            if (mbi.RegionSize > UINTPTR_MAX - base || base + mbi.RegionSize <= address) {
+                return false;
+            }
+            address = base + mbi.RegionSize;
+        }
+        return sawWritableCommit;
+    }
+
     void* EnsureOwnedBackingReserved() noexcept
     {
         if (void* existing = ownedBacking_.load(std::memory_order_acquire)) {
@@ -1526,6 +1756,17 @@ private:
     std::optional<UINT64> nativeBufferOrigin_;
     void (*retireJoinedProjection_)(ID3D12Resource&, UINT64) noexcept = nullptr;
     bool mayMaterializeProjectedBuffer_ = false;
+    struct TexMapSubresourceEntry {
+        UINT subresource = UINT_MAX;
+        uint32_t openCount = 0u;
+        bool sawWrite = false;
+        bool sawExplicitRange = false;
+        bool sawUnboundedUnmap = false;
+        UINT64 writtenBegin = UINT64_MAX;
+        UINT64 writtenEnd = 0ull;
+    };
+    mutable SRWLOCK texMapLock_ = SRWLOCK_INIT;
+    std::vector<TexMapSubresourceEntry> openTexMaps_;
 
     void RecordTexMapTelemetry(
         bool isDefault, UINT subresource, const D3D12_RANGE* readRange, bool hasDataPtr) const noexcept
@@ -1599,6 +1840,8 @@ private:
 
     inline static std::atomic<MappedTextureReadbackAcquireFn> sMappedTexReadbackAcquireHook_{nullptr};
     inline static std::atomic<MappedTextureReadbackForgetFn> sMappedTexReadbackForgetHook_{nullptr};
+    inline static std::atomic<MappedTextureMapBeginFn> sMappedTexMapBeginHook_{nullptr};
+    inline static std::atomic<MappedTextureUnmapCommitFn> sMappedTexUnmapCommitHook_{nullptr};
     inline static std::atomic<UINT64> sGpuVaCalls_{0};
     inline static std::atomic<UINT64> sTitleAddressHits_{0};
     inline static std::atomic<UINT64> sLazyBackingAllocs_{0};

@@ -480,20 +480,14 @@ UINT EffectivePlanRtvCount(const cache::TranslatedGraphicsPlan& plan) noexcept
     return count;
 }
 
-// Identifies active-3D offscreen color-RT bake passes (decoration/character/
-// material/decal/atlas/cubemap/LUT bakes) while excluding loading/UI, main 3D
-// GBuffer, depth-only shadow, and standard 16:9 screen/swapchain/post passes
-// so explicit small-table bakes flush referenced deferred textures synchronously.
+// Identifies offscreen color-RT bake passes (decoration/character/material/
+// decal/atlas/cubemap/LUT bakes, including frame-0 initialization bakes) while
+// excluding main 3D GBuffer, depth-only shadow, and standard 16:9 screen/post
+// passes so small-table bakes flush referenced deferred textures synchronously.
 bool IsOffscreenTextureBakeDraw(
     const ScarlettCommandList& list,
     const cache::TranslatedGraphicsPlan& plan) noexcept
 {
-    if (!list.activePassShared ||
-        (list.activePassShared->scene3dFramesPresented.load(std::memory_order_relaxed) == 0u &&
-         list.activePassShared->translatedMeshDrawsThisFrame.load(std::memory_order_relaxed) == 0u &&
-         list.activePassShared->translated3dDrawsThisFrame.load(std::memory_order_relaxed) == 0u)) {
-        return false;
-    }
     const UINT effectiveRtvCount = EffectivePlanRtvCount(plan);
     const UINT boundRtvCount = (std::min)(
         list.clearAttachments.count,
@@ -544,37 +538,78 @@ bool IsOffscreenTextureBakeDraw(
     return false;
 }
 
-// Structural predicate for one-shot depthless multi-MRT square atlas composite
-// bakes (>= 4 color targets, >= 512x512) that sample bindless textures once and
-// permanently bake results into character/clothing/decal atlases.
-bool IsMultiMrtCompositeBakeDraw(
+bool IsCompositeBakeRtvFormat(DXGI_FORMAT fmt) noexcept
+{
+    switch (fmt) {
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8X8_UNORM:
+    case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+    case DXGI_FORMAT_R10G10B10A2_UNORM:
+    case DXGI_FORMAT_R8G8_UNORM:
+    case DXGI_FORMAT_R8_UNORM:
+    case DXGI_FORMAT_A8_UNORM:
+    case DXGI_FORMAT_R16G16B16A16_UNORM:
+    case DXGI_FORMAT_R16G16_UNORM:
+    case DXGI_FORMAT_R16_UNORM:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Structural predicate for true rare large one-shot depthless composite texture
+// bakes (e.g. PS_BakeDecorations_* / PS_DecorationBlend_* writing into square
+// power-of-two 512..4096 2D non-array UNORM/SRGB targets while reading bindless
+// textures). Excludes routine 64..256 passes, non-square targets, cubemaps and
+// texture arrays, and HDR float/integer bloom/GI/lighting passes.
+// Returns the bound RT0 resource on match so callers can deduplicate bake
+// flushes per (recordingGeneration, boundViewHeap, bakeRtv).
+ID3D12Resource* FindDepthlessOffscreenBakeRtv(
     const ScarlettCommandList& list,
     const cache::TranslatedGraphicsPlan& plan) noexcept
 {
+    if (!cache::UsesDirectResourceHeapTextureRead(plan.featureMask)) {
+        return nullptr;
+    }
     if (plan.dsvFormat != DXGI_FORMAT_UNKNOWN && list.clearAttachments.depth.resource != nullptr) {
-        return false;
+        return nullptr;
     }
     const UINT bindRtvCount = (std::min)(
         (std::min)(list.clearAttachments.count, static_cast<UINT>(D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT)),
         EffectivePlanRtvCount(plan));
-    if (bindRtvCount < 4u) {
-        return false;
+    if (bindRtvCount == 0u) {
+        return nullptr;
     }
     ID3D12Resource* rt0 = nullptr;
+    DXGI_FORMAT rt0Format = DXGI_FORMAT_UNKNOWN;
     for (UINT i = 0u; i < bindRtvCount; ++i) {
         if (plan.rtvFormats[i] != DXGI_FORMAT_UNKNOWN && list.clearAttachments.color[i].resource) {
             rt0 = list.clearAttachments.color[i].resource.Get();
+            rt0Format = plan.rtvFormats[i];
             break;
         }
     }
-    if (!rt0) {
-        return false;
+    if (!rt0 || !IsCompositeBakeRtvFormat(rt0Format)) {
+        return nullptr;
     }
     const auto& d = QueryAttachmentMetaCached(list, rt0).desc;
-    return d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
-           d.SampleDesc.Count <= 1u &&
-           d.Width >= 512ull && d.Width <= 4096ull &&
-           d.Width == static_cast<UINT64>(d.Height);
+    if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+        d.SampleDesc.Count > 1u ||
+        d.DepthOrArraySize > 1u) {
+        return nullptr;
+    }
+    const UINT64 w = d.Width;
+    const UINT h = d.Height;
+    if (w < 512ull || h < 512u || w > 4096ull || h > 4096u) {
+        return nullptr;
+    }
+    if (w != static_cast<UINT64>(h)) {
+        return nullptr;
+    }
+    return ((w & (w - 1ull)) == 0ull) ? rt0 : nullptr;
 }
 
 D3D12_CPU_DESCRIPTOR_HANDLE ResolveBoundRtvHandle(const ScarlettCommandList& list, UINT slot) noexcept
@@ -707,14 +742,23 @@ bool StageCanSampleDepthSrv(
     return false;
 }
 
-const pipeline_binding::GraphicsPipelineRegistry::TranslatedOverlay* SelectTranslatedOverlay(
+std::shared_ptr<const pipeline_binding::GraphicsPipelineRegistry::TranslatedOverlay> SelectTranslatedOverlay(
     const ScarlettCommandList& list,
     const pipeline_binding::GraphicsPipelineRegistry::Binding& binding,
     HRESULT& outFailure) noexcept
 {
     using Registry = pipeline_binding::GraphicsPipelineRegistry;
-    const auto* overlay = binding.translatedOverlay.get();
     const auto& slot = binding.translatedOverlay.Slot();
+    const uint64_t nowMs = cache::CurrentPsoLruClockMs();
+    uint64_t curFrame3d = pipeline_binding::CurrentPsoLruFrame3d();
+    if (list.activePassShared) {
+        const uint64_t f3d = list.activePassShared->scene3dFramesPresented.load(std::memory_order_relaxed);
+        if (f3d > curFrame3d) {
+            pipeline_binding::ObservePsoLruFrame3d(f3d);
+            curFrame3d = f3d;
+        }
+    }
+    std::shared_ptr<const Registry::TranslatedOverlay> overlay = slot ? slot->LoadShared(nowMs, curFrame3d) : nullptr;
     if (!overlay || !overlay->plan || !slot) {
         return overlay;
     }
@@ -771,12 +815,12 @@ const pipeline_binding::GraphicsPipelineRegistry::TranslatedOverlay* SelectTrans
     if (plan.sampleCount > 0u && sig.sampleCount != plan.sampleCount) {
         mismatch = true;
     }
-    const Registry::TranslatedOverlay* target = overlay;
+    std::shared_ptr<const Registry::TranslatedOverlay> target = overlay;
     if (wantRectList && (!overlay->isRectListVariant || mismatch)) {
-        target = slot->ResolveRectListVariant(overlay, mismatch ? &sig : nullptr);
+        target = slot->ResolveRectListVariant(overlay, mismatch ? &sig : nullptr, nowMs, curFrame3d);
     } else if (!wantRectList && mismatch) {
-        if (const auto* variant = slot->ResolveTargetVariant(overlay, sig)) {
-            target = variant;
+        if (auto variant = slot->ResolveTargetVariant(overlay, sig, nowMs, curFrame3d)) {
+            target = std::move(variant);
         }
     }
 
@@ -816,14 +860,14 @@ const pipeline_binding::GraphicsPipelineRegistry::TranslatedOverlay* SelectTrans
     sig.dsvFormat = targetPlan.dsvFormat;
     sig.sampleCount = targetPlan.sampleCount;
     sig.sampleMaskOverride = uniformMask;
-    const auto* masked = target->isRectListVariant
-        ? slot->ResolveRectListVariant(overlay, &sig)
-        : slot->ResolveTargetVariant(overlay, sig);
+    auto masked = target->isRectListVariant
+        ? slot->ResolveRectListVariant(overlay, &sig, nowMs, curFrame3d)
+        : slot->ResolveTargetVariant(overlay, sig, nowMs, curFrame3d);
     if (!masked || !masked->plan || masked->plan->sampleCount != sig.sampleCount ||
         masked->plan->sampleMask != uniformMask) {
         // Falling back here would execute with a different, representable mask.
         outFailure = E_FAIL;
-        return nullptr;
+        return {};
     }
     return masked;
 }
@@ -2970,17 +3014,20 @@ DemandedGraphicsPipeline ResolveDemandedGraphicsPipeline(
 {
     const auto select = [&]() noexcept -> DemandedGraphicsPipeline {
         HRESULT overlayFailure = S_OK;
-        const auto* overlay = SelectTranslatedOverlay(list, binding, overlayFailure);
+        auto overlay = SelectTranslatedOverlay(list, binding, overlayFailure);
         if (FAILED(overlayFailure)) {
-            return {nullptr, nullptr, nullptr, false, overlayFailure};
+            return {nullptr, nullptr, nullptr, false, overlayFailure, {}};
         }
         if (overlay && overlay->pipeline && overlay->root && overlay->plan) {
-            return {overlay->pipeline.Get(), overlay->root.Get(), overlay->plan.get(),
-                    overlay->isRectListVariant, S_OK};
+            auto* pso = overlay->pipeline.Get();
+            auto* root = overlay->root.Get();
+            const auto* plan = overlay->plan.get();
+            const bool isRect = overlay->isRectListVariant;
+            return {pso, root, plan, isRect, S_OK, std::move(overlay)};
         }
         if (binding.pipeline && binding.root && binding.translatedPlan) {
             return {binding.pipeline.Get(), binding.root.Get(), binding.translatedPlan.get(),
-                    false, S_OK};
+                    false, S_OK, {}};
         }
         return {};
     };
@@ -3351,8 +3398,17 @@ bool PrepareTranslatedGraphicsState(
         cache::UsesDirectResourceHeap(plan->featureMask);
     if (needsBindlessMaterialize && list.descriptors) {
         UINT materializedNow = 0u;
-        if (boundViewHeap && IsMultiMrtCompositeBakeDraw(list, *plan)) {
-            materializedNow += list.descriptors->FlushDeferredTexturesForBake(boundViewHeap, 192u);
+        if (boundViewHeap &&
+            (list.descriptors->HasAnyShaderVisibleDeferredTexPending() ||
+             list.descriptors->HasAnyShaderVisibleDeferredTexNoAccess())) {
+            if (ID3D12Resource* const bakeRtv = FindDepthlessOffscreenBakeRtv(list, *plan)) {
+                if (list.desktopGfxCache.lastBakeFlushRtv != bakeRtv ||
+                    list.desktopGfxCache.lastBakeFlushHeap != boundViewHeap) {
+                    materializedNow += list.descriptors->FlushDeferredTexturesForBake(boundViewHeap, 0u);
+                    list.desktopGfxCache.lastBakeFlushRtv = bakeRtv;
+                    list.desktopGfxCache.lastBakeFlushHeap = boundViewHeap;
+                }
+            }
         }
         materializedNow += list.descriptors->MaterializeDirtyForVisibleHeap(boundViewHeap);
         if (materializedNow != 0u) {
@@ -3632,13 +3688,30 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
         desktopGfxCache.boundTitlePso == graphicsPipelineIdentity &&
         desktopGfxCache.overlayBindingPtr == binding.get() &&
         desktopGfxCache.overlayBasePtr == baseOverlay &&
+        (baseOverlay == nullptr || desktopGfxCache.overlayOwner != nullptr) &&
         desktopGfxCache.overlayTopology == topology &&
         ClearAttachmentsMatchOmCache(*this, desktopGfxCache)) {
+        if (const auto& slot = binding->translatedOverlay.Slot()) {
+            uint64_t curFrame3d = pipeline_binding::CurrentPsoLruFrame3d();
+            if (activePassShared) {
+                const uint64_t f3d = activePassShared->scene3dFramesPresented.load(std::memory_order_relaxed);
+                if (f3d > curFrame3d) {
+                    pipeline_binding::ObservePsoLruFrame3d(f3d);
+                    curFrame3d = f3d;
+                }
+            }
+            slot->Touch(cache::CurrentPsoLruClockMs(), curFrame3d);
+        }
         target = {desktopGfxCache.overlayPso, desktopGfxCache.overlayRoot,
                   static_cast<const cache::TranslatedGraphicsPlan*>(desktopGfxCache.overlayPlan),
-                  desktopGfxCache.overlayIsRectList, S_OK};
+                  desktopGfxCache.overlayIsRectList, S_OK,
+                  std::static_pointer_cast<const pipeline_binding::GraphicsPipelineRegistry::TranslatedOverlay>(
+                      desktopGfxCache.overlayOwner)};
     } else {
         target = ResolveDemandedGraphicsPipeline(*this, *binding);
+        if (target.overlayOwner) {
+            (void)graphicsRecording.RetainOverlay(target.overlayOwner);
+        }
     }
     auto* targetPso = target.pipeline;
     auto* targetRoot = target.root;
@@ -3907,12 +3980,13 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
                desktopGfxCache.cmdList == desktop.Get() &&
                desktopGfxCache.recordingGeneration == recordingGeneration) {
         desktopGfxCache.overlayBindingPtr = binding.get();
-        desktopGfxCache.overlayBasePtr = baseOverlay;
+        desktopGfxCache.overlayBasePtr = binding->translatedOverlay.get();
         desktopGfxCache.overlayTopology = topology;
         desktopGfxCache.overlayPso = targetPso;
         desktopGfxCache.overlayRoot = targetRoot;
         desktopGfxCache.overlayPlan = targetPlan;
         desktopGfxCache.overlayIsRectList = rectListExpandedByGs;
+        desktopGfxCache.overlayOwner = target.overlayOwner;
         desktopGfxCache.overlayValid = true;
         desktopGfxCache.formatValidatedPlan = targetPlan;
         desktopGfxCache.formatValidated = true;

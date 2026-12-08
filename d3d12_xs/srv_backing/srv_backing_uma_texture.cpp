@@ -497,8 +497,22 @@ struct UmaTextureLifecycleHelper {
                             }
                         }
                         if (upBudget) upBudget->RecordSrvTextureAlloc(addedVramBytes);
+                        UmaTextureRecencyTracker::Instance().NoteTouched(req.oldResource);
                     }
                     out.skippedZeroFineMips = true;
+                }
+                if (addedVramBytes > 0ull) {
+                    const auto upCapBudget = SnapshotBudget(self);
+                    UINT64 upMaxTexBytes = self.maxTotalUmaTextureBytes_.load(std::memory_order_relaxed);
+                    if (upCapBudget) {
+                        const UINT64 dynamicCap = upCapBudget->ComputeDynamicSrvTextureCapBytes(false);
+                        if (dynamicCap >= ScarlettSrvBackingResolver::kMaxSingleUmaTextureBytes &&
+                            dynamicCap != upMaxTexBytes) {
+                            self.SetMaxUmaTextureBytes(dynamicCap);
+                            upMaxTexBytes = dynamicCap;
+                        }
+                    }
+                    EnforceHardSrvTextureCeiling(self, upCapBudget, 1ull, upMaxTexBytes);
                 }
             }
             return out;
@@ -509,12 +523,22 @@ struct UmaTextureLifecycleHelper {
         const D3D12_RESOURCE_DESC upgradedDesc = MakeMipClampedScarlettDesc(fullNativeDesc, req.newBaseMip);
         const D3D12_RESOURCE_ALLOCATION_INFO upAllocInfo = self.device_->GetResourceAllocationInfo(0u, 1u, &upgradedDesc);
         if (upAllocInfo.SizeInBytes == UINT64_MAX || upAllocInfo.SizeInBytes == 0ull) return out;
-        const UINT64 upVramBytes = upAllocInfo.SizeInBytes;
+        UINT64 upVramBytes = upAllocInfo.SizeInBytes;
+        const auto upCapBudget = SnapshotBudget(self);
+        UINT64 upMaxTexBytes = self.maxTotalUmaTextureBytes_.load(std::memory_order_relaxed);
+        if (upCapBudget) {
+            const UINT64 dynamicCap = upCapBudget->ComputeDynamicSrvTextureCapBytes(false);
+            if (dynamicCap >= ScarlettSrvBackingResolver::kMaxSingleUmaTextureBytes && dynamicCap != upMaxTexBytes) {
+                self.SetMaxUmaTextureBytes(dynamicCap);
+                upMaxTexBytes = dynamicCap;
+            }
+        }
         if (req.checkMaxTotalBudget &&
             (upVramBytes > ScarlettSrvBackingResolver::kMaxSingleUmaTextureBytes ||
-             upVramBytes > self.maxTotalUmaTextureBytes_.load(std::memory_order_relaxed))) {
+             upVramBytes > upMaxTexBytes)) {
             return out;
         }
+        EnforceHardSrvTextureCeiling(self, upCapBudget, upVramBytes, upMaxTexBytes);
 
         Microsoft::WRL::ComPtr<ID3D12Resource> upgradedTex;
         bool upNeedsZeroClear = false, upFromDeadPool = false;
@@ -524,8 +548,13 @@ struct UmaTextureLifecycleHelper {
             uma_upload::NotifySubresourceDedupInvalidated(upgradedTex.Get());
             upNeedsZeroClear = true;
             upFromDeadPool = true;
+            if (revivedDeadBytes > 0ull) upVramBytes = revivedDeadBytes;
         } else {
-            (void)self.CreateUmaTextureWithOomRetry(upgradedDesc, upgradedTex, &upAllocInfo, false, &upNeedsZeroClear);
+            UINT64 placedBytes = 0ull;
+            (void)self.CreateUmaTextureWithOomRetry(
+                upgradedDesc, upgradedTex, &upAllocInfo, false, &upNeedsZeroClear,
+                req.cohEntry.isPinned, &placedBytes);
+            if (placedBytes > 0ull) upVramBytes = placedBytes;
         }
         if (!upgradedTex) return out;
 
@@ -958,6 +987,74 @@ struct UmaTextureLifecycleHelper {
             fullDigest, false, false, curCohFrame, ctx.curXcrdapiEpoch, reuploadFn, reuploadCtx);
     }
 
+    static bool ShouldSkipZeroEvictHardCeilingSpin(
+        const ScarlettSrvBackingResolver& self,
+        const std::shared_ptr<ScarlettVramBudget>& capBudget) noexcept
+    {
+        if (!capBudget) {
+            return false;
+        }
+        const UINT64 lastZeroFrame = self.lastZeroHardPhase01Frame_.load(std::memory_order_acquire);
+        if (lastZeroFrame == UINT64_MAX) {
+            return false;
+        }
+        const UINT64 curFrame = UmaTextureRecencyTracker::Instance().CurrentFrame();
+        const ULONGLONG nowMs = ::GetTickCount64();
+        const ULONGLONG lastZeroMs = self.lastZeroHardPhase01Ms_.load(std::memory_order_relaxed);
+        const bool withinCooldown =
+            (curFrame < lastZeroFrame + 4ull) &&
+            (nowMs >= lastZeroMs && (nowMs - lastZeroMs) < 500ull);
+        if (!withinCooldown) {
+            return false;
+        }
+        const auto snap = capBudget->SnapshotStats();
+        const UINT64 refBudget = (snap.dxgiLocalBudgetBytes > 0ull)
+            ? snap.dxgiLocalBudgetBytes : snap.targetL1Bytes;
+        const UINT64 refUsage = (snap.dxgiLocalBudgetBytes > 0ull)
+            ? snap.dxgiLocalUsageBytes
+            : (snap.liveUmaL1Bytes + snap.liveSrvTexL1Bytes + snap.liveInternalL1Bytes + snap.liveHwRtL1Bytes);
+        return refBudget > 0ull &&
+               refUsage * 100ull < refBudget * ScarlettVramBudget::kDxgiCriticalPressurePercent;
+    }
+
+    static void EnforceHardSrvTextureCeiling(
+        ScarlettSrvBackingResolver& self,
+        const std::shared_ptr<ScarlettVramBudget>& capBudget,
+        UINT64 incomingBytes,
+        UINT64 effectiveMaxTexBytes) noexcept
+    {
+        if (effectiveMaxTexBytes < ScarlettSrvBackingResolver::kMaxSingleUmaTextureBytes || incomingBytes == 0ull) {
+            return;
+        }
+        const auto queryTotalSrv = [&]() noexcept -> UINT64 {
+            const UINT64 liveMap = self.liveUmaTextureBytes_.load(std::memory_order_relaxed);
+            const UINT64 budgetSrv = capBudget ? capBudget->LiveSrvTextureBytes() : 0ull;
+            const UINT64 pendingDemote = UmaReservedTilePool::Instance().PendingDemoteBytes();
+            const UINT64 effectiveBudgetSrv = (budgetSrv > pendingDemote) ? (budgetSrv - pendingDemote) : 0ull;
+            return (std::max)(liveMap, effectiveBudgetSrv);
+        };
+        if (queryTotalSrv() + incomingBytes <= effectiveMaxTexBytes) {
+            return;
+        }
+        if (ShouldSkipZeroEvictHardCeilingSpin(self, capBudget)) {
+            return;
+        }
+        // Drain dead reclaim pool and retired resources before evicting any live texture.
+        (void)self.DrainRetiredResources();
+        const UINT64 liveAfterDrain = self.liveUmaTextureBytes_.load(std::memory_order_relaxed);
+        const UINT64 totalAfterDrain = queryTotalSrv();
+        if (totalAfterDrain + incomingBytes <= effectiveMaxTexBytes) {
+            return;
+        }
+        const UINT64 hysteresisCap = ScarlettVramBudget::ComputeReclaimTrimTargetBytes(effectiveMaxTexBytes);
+        const UINT64 targetTotal = (hysteresisCap > incomingBytes) ? (hysteresisCap - incomingBytes) : 1ull;
+        const UINT64 excess = (totalAfterDrain > targetTotal) ? (totalAfterDrain - targetTotal) : incomingBytes;
+        const UINT64 trimTarget = (liveAfterDrain > excess) ? (liveAfterDrain - excess) : 1ull;
+        if (self.TrimUmaTexturesTo(trimTarget, /*hardCeiling=*/true) > 0ull) {
+            (void)self.DrainRetiredResources();
+        }
+    }
+
     struct NewTextureRequest {
         const ScarlettSrvBackingResolver::UmaTextureKey& key;
         const UmaTextureLookupKey& lookupKey;
@@ -1151,7 +1248,8 @@ struct UmaTextureLifecycleHelper {
                     reservedNeutralFmt)) && reservedTex) {
                 (void)tailBaseMip;
                 UINT64 effectiveMaxTexBytes = self.maxTotalUmaTextureBytes_.load(std::memory_order_relaxed);
-                if (auto capBudget = SnapshotBudget(self)) {
+                auto capBudget = SnapshotBudget(self);
+                if (capBudget) {
                     const UINT64 dynamicCap = capBudget->ComputeDynamicSrvTextureCapBytes(false);
                     if (dynamicCap >= ScarlettSrvBackingResolver::kMaxSingleUmaTextureBytes &&
                         dynamicCap != effectiveMaxTexBytes) {
@@ -1159,12 +1257,7 @@ struct UmaTextureLifecycleHelper {
                         effectiveMaxTexBytes = dynamicCap;
                     }
                 }
-                if (self.liveUmaTextureBytes_.load(std::memory_order_relaxed) + reservedMappedBytes > effectiveMaxTexBytes &&
-                    effectiveMaxTexBytes >= ScarlettSrvBackingResolver::kMaxSingleUmaTextureBytes) {
-                    const UINT64 hysteresisCap = ScarlettVramBudget::ComputeReclaimTrimTargetBytes(effectiveMaxTexBytes);
-                    const UINT64 trimTarget = hysteresisCap > reservedMappedBytes ? hysteresisCap - reservedMappedBytes : 1ull;
-                    if (self.TrimUmaTexturesTo(trimTarget) > 0ull) self.DrainRetiredResources();
-                }
+                EnforceHardSrvTextureCeiling(self, capBudget, reservedMappedBytes, effectiveMaxTexBytes);
                 HRESULT uploadHr = S_OK;
                 bool uploadedAny = false;
                 UINT uploadedMinMip = UINT_MAX;
@@ -1239,10 +1332,11 @@ struct UmaTextureLifecycleHelper {
             if (req.outFailureStage) *req.outFailureStage = "invalid_alloc_info";
             return E_INVALIDARG;
         }
-        const UINT64 vramBytes = allocInfo.SizeInBytes;
+        UINT64 vramBytes = allocInfo.SizeInBytes;
         if (req.outFailureVramBytes) *req.outFailureVramBytes = vramBytes;
         UINT64 effectiveMaxTexBytes = self.maxTotalUmaTextureBytes_.load(std::memory_order_relaxed);
-        if (auto capBudget = SnapshotBudget(self)) {
+        auto capBudget = SnapshotBudget(self);
+        if (capBudget) {
             const UINT64 dynamicCap = capBudget->ComputeDynamicSrvTextureCapBytes(false);
             if (dynamicCap >= ScarlettSrvBackingResolver::kMaxSingleUmaTextureBytes && dynamicCap != effectiveMaxTexBytes) {
                 self.SetMaxUmaTextureBytes(dynamicCap);
@@ -1254,11 +1348,7 @@ struct UmaTextureLifecycleHelper {
             if (req.outFailureStage) *req.outFailureStage = "oversized_vram";
             return E_OUTOFMEMORY;
         }
-        if (self.liveUmaTextureBytes_.load(std::memory_order_relaxed) + vramBytes > effectiveMaxTexBytes) {
-            const UINT64 hysteresisCap = ScarlettVramBudget::ComputeReclaimTrimTargetBytes(effectiveMaxTexBytes);
-            const UINT64 trimTarget = hysteresisCap > vramBytes ? hysteresisCap - vramBytes : 1ull;
-            if (self.TrimUmaTexturesTo(trimTarget) > 0ull) self.DrainRetiredResources();
-        }
+        EnforceHardSrvTextureCeiling(self, capBudget, vramBytes, effectiveMaxTexBytes);
 
         const bool needFullRangeCheck = !isReservedStreaming && allocatedBaseMip == 0u &&
             req.minResidentMip == 0u && (isStreamingCandidate || req.customUploader != nullptr);
@@ -1279,13 +1369,17 @@ struct UmaTextureLifecycleHelper {
             uma_upload::NotifySubresourceDedupInvalidated(created.Get());
             needsZeroClear = true;
             revivedByDescFromDeadPool = true;
+            if (revivedByDescBytes > 0ull) vramBytes = revivedByDescBytes;
         } else {
+            UINT64 placedBytes = 0ull;
             const HRESULT createHr = self.CreateUmaTextureWithOomRetry(
-                allocNativeDesc, created, &allocInfo, preferCommittedZeroInit, &needsZeroClear);
+                allocNativeDesc, created, &allocInfo, preferCommittedZeroInit, &needsZeroClear,
+                req.isPinned, &placedBytes);
             if (FAILED(createHr) || !created) {
                 if (req.outFailureStage) *req.outFailureStage = "create_resource";
                 return FAILED(createHr) ? createHr : E_FAIL;
             }
+            if (placedBytes > 0ull) vramBytes = placedBytes;
         }
 
         const bool canSeedNeutralGray =
@@ -1440,6 +1534,7 @@ struct UmaTextureLifecycleHelper {
                         (void)UploadNeutralGrayTextureMips(
                             &self, self.device_.Get(), created.Get(), allocNativeDesc,
                             0u, preSeededHeadMips, /*waitReservedTilePool=*/false, neutralGraySemFmt);
+                        WaitForNeutralGrayIdle(self.device_.Get());
                     }
                     const HRESULT partHr = UploadPlacedTextureMipRangeNow(
                         *prodUploader, *created.Get(), req.resolvedScarlettDesc, req.layout,
@@ -1486,7 +1581,8 @@ struct UmaTextureLifecycleHelper {
 
 } // namespace srv_backing
 
-UINT64 ScarlettSrvBackingResolver::TrimUmaTexturesTo(UINT64 targetBytes) noexcept
+UINT64 ScarlettSrvBackingResolver::TrimUmaTexturesTo(
+    UINT64 targetBytes, bool hardCeiling, bool allowEmergencyPhase2) noexcept
 {
     TextureEvictionFn evictionFn = nullptr;
     void* evictionCtx = nullptr;
@@ -1494,75 +1590,320 @@ UINT64 ScarlettSrvBackingResolver::TrimUmaTexturesTo(UINT64 targetBytes) noexcep
     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> evictedKeepAlive, droppedRetired;
     UINT64 evictedBytes = 0ull, droppedTexBytes = 0ull, droppedBufBytes = 0ull;
     const bool flush = (targetBytes == 0ull);
-    if (!flush && (LiveUmaTextureBytes() <= targetBytes ||
-        !srv_backing::PlacedUmaTextureHeapPool::Instance().TryAcquireColdTrimSlot(device_.Get()))) {
-        return 0ull;
-    }
+    const bool bypassLimits = flush || hardCeiling || allowEmergencyPhase2;
     budget = srv_backing::UmaTextureLifecycleHelper::SnapshotBudget(*this);
     const UINT64 drainCurFrame = srv_backing::UmaTextureRecencyTracker::Instance().CurrentFrame();
     srv_backing::UmaReservedTilePool::Instance().DrainPendingUnmaps(device_.Get(), drainCurFrame, flush, budget);
+    if (!flush && LiveUmaTextureBytes() <= targetBytes) {
+        return 0ull;
+    }
+    if (!bypassLimits &&
+        !srv_backing::PlacedUmaTextureHeapPool::Instance().TryAcquireColdTrimSlot(device_.Get())) {
+        return 0ull;
+    }
+    const UINT64 maxStepBytes = bypassLimits ? UINT64_MAX : ScarlettVramBudget::kColdTrimHighPressureStepBytes;
 
-    // Phase 1 (!flush): demote cold Reserved streaming textures back to their 64 KiB packed
-    // mip-tail BEFORE evicting anything, reclaiming top mips with zero neutral-gray regression.
+    // Phase 0 (!flush): reclaim textures whose backing XMem pages have been unmapped
+    // (unloaded streaming sectors) before demoting or evicting any live mapped texture.
     if (!flush) {
-        struct DemoteCand { UmaTextureKey key; Microsoft::WRL::ComPtr<ID3D12Resource> res; };
-        std::vector<DemoteCand> demoteCands;
-        UINT64 phase1Limit = 0ull;
+        struct UnmappedCand {
+            UmaTextureKey key;
+            Microsoft::WRL::ComPtr<ID3D12Resource> res;
+            UINT64 titleAddr = 0ull;
+            UINT64 bytes = 0ull;
+            bool isReserved = false;
+            bool canDemoteReserved = false;
+        };
+        std::vector<UnmappedCand> cands;
+        UINT64 phase0Limit = 0ull;
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            evictionFn = textureEvictionFn_;
+            evictionCtx = textureEvictionCtx_;
+            budget = vramBudget_;
             const auto& recency = srv_backing::UmaTextureRecencyTracker::Instance();
             const UINT64 curFrame = recency.CurrentFrame();
-            phase1Limit = ComputeColdTrimStepLimit(budget, umaTextureBytes_, targetBytes);
-            if (phase1Limit > 0ull && !umaTextureLru_.empty()) {
+            if (umaTextureBytes_ > targetBytes && !umaTextureLru_.empty()) {
+                phase0Limit = (std::min)(umaTextureBytes_ - targetBytes, maxStepBytes);
                 auto& resPool = srv_backing::UmaReservedTilePool::Instance();
+                const bool deepPhase0 = hardCeiling || umaTextureBytes_ > (1700ull * 1024ull * 1024ull);
+                const size_t maxPhase0Scan = deepPhase0 ? umaTextureLru_.size() : size_t{4096u};
+                const size_t maxPhase0Cands = deepPhase0 ? size_t{2048u} : size_t{512u};
                 size_t scanned = 0u;
                 for (auto rIt = umaTextureLru_.rbegin();
-                     rIt != umaTextureLru_.rend() && scanned < 4096u && demoteCands.size() < 256u;
+                     rIt != umaTextureLru_.rend() && scanned < maxPhase0Scan && cands.size() < maxPhase0Cands;
                      ++rIt, ++scanned) {
                     const auto vit = umaTextures_.find(*rIt);
                     if (vit == umaTextures_.end() || !vit->second.resource || vit->second.pinned ||
-                        vit->second.bytes <= srv_backing::UmaReservedTilePool::kTileBytes ||
+                        vit->first.address == 0ull ||
+                        srv_backing::IsPinnedUmaTextureDimension(
+                            static_cast<D3D12_RESOURCE_DIMENSION>(vit->first.dimension)) ||
                         srv_backing::IsPinnedUmaTextureFormat(
                             static_cast<DXGI_FORMAT>(vit->first.createFormat),
                             static_cast<DXGI_FORMAT>(vit->first.scarlettFormat)) ||
+                        srv_backing::IsPinnedIblOrVolumeUmaTexture(
+                            static_cast<D3D12_RESOURCE_DIMENSION>(vit->first.dimension),
+                            vit->first.depthOrArray,
+                            static_cast<DXGI_FORMAT>(vit->first.createFormat),
+                            static_cast<DXGI_FORMAT>(vit->first.scarlettFormat),
+                            vit->second.bytes) ||
                         (curFrame != 0ull && recency.IsRecentlyTouched(
-                            vit->second.resource.Get(), curFrame,
-                            srv_backing::UmaTextureRecencyTracker::kDefaultRecencyWindowFrames))) continue;
-                    if (resPool.IsReservedTexture(vit->second.resource.Get())) {
-                        try { demoteCands.push_back({*rIt, vit->second.resource}); } catch (...) { break; }
+                            vit->second.resource.Get(), curFrame, 2ull))) continue;
+                    const bool isReserved = resPool.IsReservedTexture(vit->second.resource.Get());
+                    const bool canDemoteReserved = isReserved && resPool.CanDemoteTopMips(vit->second.resource.Get());
+                    // Already-demoted Reserved tails are only eligible for MEM_FREE VirtualFree
+                    // cleanup after 16 untouched frames so live MEM_RESERVE streaming tails stay untouched.
+                    if (isReserved && !canDemoteReserved &&
+                        curFrame != 0ull && recency.IsRecentlyTouched(vit->second.resource.Get(), curFrame, 16ull)) {
+                        continue;
                     }
+                    try {
+                        cands.push_back({
+                            *rIt,
+                            vit->second.resource,
+                            vit->first.address,
+                            vit->second.bytes,
+                            isReserved,
+                            canDemoteReserved});
+                    } catch (...) { break; }
                 }
             }
         }
-        UINT64 demotedTotal = 0ull;
-        for (const auto& cand : demoteCands) {
-            if (demotedTotal >= phase1Limit) break;
-            UINT newTailMip = 0u;
-            UINT64 demotedBytes = 0ull;
-            if (!srv_backing::UmaReservedTilePool::Instance().DemoteTopMipsToTail(
-                    cand.res.Get(), drainCurFrame, newTailMip, demotedBytes) || demotedBytes == 0ull) continue;
-            demotedTotal += demotedBytes;
-            evictedBytes += demotedBytes;
-            srv_backing::UmaStreamingRecheckRegistry::Instance().EraseByResource(cand.res.Get());
+        struct EvictCand {
+            UmaTextureKey key;
+            Microsoft::WRL::ComPtr<ID3D12Resource> res;
+        };
+        std::vector<EvictCand> unmappedEvicts;
+        UINT64 plannedPhase0Bytes = 0ull;
+        for (const auto& cand : cands) {
+            if (evictedBytes + plannedPhase0Bytes >= phase0Limit) break;
             srv_backing::UmaTextureCoherencyEntry coh{};
-            if (srv_backing::UmaTextureCoherencyCache::Instance().Lookup(cand.res.Get(), coh)) {
-                coh.allocatedBaseMip = newTailMip;
-                coh.minUploadedMip = (std::max)(coh.minUploadedMip, newTailMip);
-                srv_backing::UmaTextureCoherencyCache::Instance().Upsert(cand.res.Get(), coh);
+            const bool hasCoh = srv_backing::UmaTextureCoherencyCache::Instance().Lookup(cand.res.Get(), coh);
+            const UINT64 spanBytes = (hasCoh && coh.totalBytes > 0ull) ? coh.totalBytes : cand.bytes;
+            const auto headProbe = uma_upload::QueryUmaRangeStateZeroExcept(cand.titleAddr, 1u);
+            if (headProbe.readable) continue;
+            const UINT64 aliasVa = srv_backing::TranslateScarlettUmaAliasCached(cand.titleAddr);
+            const bool hasAlias = (aliasVa != 0ull && aliasVa != cand.titleAddr);
+            if (hasAlias && uma_upload::QueryUmaRangeStateZeroExcept(aliasVa, 1u).readable) continue;
+
+            bool tailReadable = false;
+            if (spanBytes > 1ull && cand.titleAddr <= UINT64_MAX - (spanBytes - 1ull)) {
+                const UINT64 tailVa = cand.titleAddr + (spanBytes - 1ull);
+                tailReadable = uma_upload::QueryUmaRangeStateZeroExcept(tailVa, 1u).readable;
+                if (!tailReadable && hasAlias && aliasVa <= UINT64_MAX - (spanBytes - 1ull)) {
+                    tailReadable = uma_upload::QueryUmaRangeStateZeroExcept(aliasVa + (spanBytes - 1ull), 1u).readable;
+                }
             }
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (const auto it = umaTextures_.find(cand.key);
-                it != umaTextures_.end() && it->second.resource.Get() == cand.res.Get()) {
-                const UINT64 sub = (std::min)(it->second.bytes, demotedBytes);
-                it->second.bytes -= sub;
-                umaTextureBytes_ = (umaTextureBytes_ >= sub) ? (umaTextureBytes_ - sub) : 0ull;
-                liveUmaTextureBytes_.store(umaTextureBytes_, std::memory_order_release);
+
+            if (cand.isReserved) {
+                if (!tailReadable && (headProbe.state == MEM_FREE || headProbe.state == 0u)) {
+                    // Backing Xbox VA range was completely VirtualFree'd (MEM_FREE, NOT MEM_RESERVE):
+                    // safe to reclaim the orphaned Reserved mip-tail with zero visual regression.
+                    try {
+                        unmappedEvicts.push_back({cand.key, cand.res});
+                        plannedPhase0Bytes += cand.bytes;
+                    } catch (...) { break; }
+                    continue;
+                }
+                if (!cand.canDemoteReserved || cand.bytes <= srv_backing::UmaReservedTilePool::kTileBytes) continue;
+                const bool mip0Unmapped =
+                    (headProbe.state == MEM_FREE || headProbe.state == 0u) ||
+                    (hasCoh && coh.uploaded && headProbe.state == MEM_RESERVE &&
+                     (!tailReadable || coh.allocatedBaseMip == 0u));
+                if (!mip0Unmapped) continue;
+                UINT newTailMip = 0u;
+                UINT64 demotedBytes = 0ull;
+                if (!srv_backing::UmaReservedTilePool::Instance().DemoteTopMipsToTail(
+                        cand.res.Get(), drainCurFrame, newTailMip, demotedBytes) || demotedBytes == 0ull) continue;
+                evictedBytes += demotedBytes;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    if (const auto it = umaTextures_.find(cand.key);
+                        it != umaTextures_.end() && it->second.resource.Get() == cand.res.Get()) {
+                        const UINT64 sub = (std::min)(it->second.bytes, demotedBytes);
+                        it->second.bytes -= sub;
+                        umaTextureBytes_ = (umaTextureBytes_ >= sub) ? (umaTextureBytes_ - sub) : 0ull;
+                        liveUmaTextureBytes_.store(umaTextureBytes_, std::memory_order_release);
+                        if (!it->second.pinned && it->second.lruIt != umaTextureLru_.begin()) {
+                            umaTextureLru_.splice(umaTextureLru_.begin(), umaTextureLru_, it->second.lruIt);
+                        }
+                        srv_backing::UmaStreamingRecheckRegistry::Instance().EraseByResource(cand.res.Get());
+                        srv_backing::UmaTextureCoherencyEntry freshCoh{};
+                        if (srv_backing::UmaTextureCoherencyCache::Instance().Lookup(cand.res.Get(), freshCoh)) {
+                            freshCoh.allocatedBaseMip = newTailMip;
+                            freshCoh.minUploadedMip = (std::max)(freshCoh.minUploadedMip, newTailMip);
+                            srv_backing::UmaTextureCoherencyCache::Instance().Upsert(cand.res.Get(), freshCoh);
+                        }
+                    }
+                }
+                continue;
             }
+
+            if (tailReadable) continue;
+            const bool trulyFree = (headProbe.state == MEM_FREE || headProbe.state == 0u);
+            const bool unloadedSector = (hasCoh && coh.uploaded && headProbe.state == MEM_RESERVE);
+            if (!trulyFree && !unloadedSector) continue;
+            try {
+                unmappedEvicts.push_back({cand.key, cand.res});
+                plannedPhase0Bytes += cand.bytes;
+            } catch (...) { break; }
         }
-        if (phase1Limit > 0ull && evictedBytes >= phase1Limit) return evictedBytes;
+        if (!unmappedEvicts.empty()) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            evictionFn = textureEvictionFn_;
+            evictionCtx = textureEvictionCtx_;
+            budget = vramBudget_;
+            for (const auto& ev : unmappedEvicts) {
+                if (evictedBytes >= phase0Limit) break;
+                const auto vit = umaTextures_.find(ev.key);
+                if (vit == umaTextures_.end() || vit->second.pinned ||
+                    vit->second.resource.Get() != ev.res.Get()) continue;
+                const UINT64 victimBytes = vit->second.bytes;
+                umaTextureLru_.erase(vit->second.lruIt);
+                umaTextureBytes_ = (umaTextureBytes_ >= victimBytes) ? (umaTextureBytes_ - victimBytes) : 0ull;
+                evictedBytes += victimBytes;
+                Microsoft::WRL::ComPtr<ID3D12Resource> victimRes = std::move(vit->second.resource);
+                umaTextures_.erase(vit);
+                if (!victimRes) continue;
+                srv_backing::UmaTextureLifecycleHelper::EraseAuxCachesOnEvictLocked(*this, ev.key, victimRes.Get());
+                if (evictionFn) { try { evictedKeepAlive.push_back(victimRes); } catch (...) {} }
+                RetireResourceLocked(std::move(victimRes), victimBytes, true,
+                                     &droppedRetired, &droppedTexBytes, &droppedBufBytes);
+            }
+            liveUmaTextureBytes_.store(umaTextureBytes_, std::memory_order_release);
+        }
     }
 
-    {
+    // Phase 1 (!flush): demote cold Reserved streaming textures back to their 64 KiB packed
+    // mip-tail BEFORE evicting anything, reclaiming top mips with zero neutral-gray regression.
+    // Under hardCeiling=true, exhaustively demote Reserved textures (relaxing recency 16 -> 1)
+    // before Phase 2 ever touches a live non-Reserved bindless texture.
+    if (!flush && evictedBytes < maxStepBytes) {
+        const auto runPhase1Pass = [&](UINT64 recencyWindowFrames) noexcept {
+            struct DemoteCand { UmaTextureKey key; Microsoft::WRL::ComPtr<ID3D12Resource> res; };
+            std::vector<DemoteCand> demoteCands;
+            UINT64 phase1Limit = 0ull;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                const auto& recency = srv_backing::UmaTextureRecencyTracker::Instance();
+                const UINT64 curFrame = recency.CurrentFrame();
+                const UINT64 desiredExcess = (umaTextureBytes_ > targetBytes) ? (umaTextureBytes_ - targetBytes) : 0ull;
+                const UINT64 stepBudget = hardCeiling
+                    ? desiredExcess
+                    : ComputeColdTrimStepLimit(budget, umaTextureBytes_, targetBytes);
+                const UINT64 stepRem = (maxStepBytes > evictedBytes) ? (maxStepBytes - evictedBytes) : 0ull;
+                phase1Limit = (std::min)(stepBudget, stepRem);
+                if (phase1Limit > 0ull && !umaTextureLru_.empty()) {
+                    auto& resPool = srv_backing::UmaReservedTilePool::Instance();
+                    const UINT64 trackedSrvForScan = (std::max)(
+                        umaTextureBytes_, budget ? budget->LiveSrvTextureBytes() : 0ull);
+                    const size_t maxScan = (hardCeiling || trackedSrvForScan > (1700ull * 1024ull * 1024ull))
+                        ? umaTextureLru_.size()
+                        : size_t{4096u};
+                    const size_t maxCands = hardCeiling ? size_t{1024u} : size_t{256u};
+                    size_t scanned = 0u;
+                    for (auto rIt = umaTextureLru_.rbegin();
+                         rIt != umaTextureLru_.rend() && scanned < maxScan && demoteCands.size() < maxCands;
+                         ++rIt, ++scanned) {
+                        const auto vit = umaTextures_.find(*rIt);
+                        if (vit == umaTextures_.end() || !vit->second.resource || vit->second.pinned ||
+                            vit->second.bytes <= srv_backing::UmaReservedTilePool::kTileBytes ||
+                            srv_backing::IsPinnedUmaTextureDimension(
+                                static_cast<D3D12_RESOURCE_DIMENSION>(vit->first.dimension)) ||
+                            srv_backing::IsPinnedUmaTextureFormat(
+                                static_cast<DXGI_FORMAT>(vit->first.createFormat),
+                                static_cast<DXGI_FORMAT>(vit->first.scarlettFormat)) ||
+                            srv_backing::IsPinnedIblOrVolumeUmaTexture(
+                                static_cast<D3D12_RESOURCE_DIMENSION>(vit->first.dimension),
+                                vit->first.depthOrArray,
+                                static_cast<DXGI_FORMAT>(vit->first.createFormat),
+                                static_cast<DXGI_FORMAT>(vit->first.scarlettFormat),
+                                vit->second.bytes) ||
+                            (curFrame != 0ull && recency.IsRecentlyTouched(
+                                vit->second.resource.Get(), curFrame, recencyWindowFrames))) continue;
+                        if (resPool.CanDemoteTopMips(vit->second.resource.Get())) {
+                            try { demoteCands.push_back({*rIt, vit->second.resource}); } catch (...) { break; }
+                        }
+                    }
+                }
+            }
+            UINT64 demotedTotal = 0ull;
+            for (const auto& cand : demoteCands) {
+                if (demotedTotal >= phase1Limit) break;
+                UINT newTailMip = 0u;
+                UINT64 demotedBytes = 0ull;
+                if (!srv_backing::UmaReservedTilePool::Instance().DemoteTopMipsToTail(
+                        cand.res.Get(), drainCurFrame, newTailMip, demotedBytes) || demotedBytes == 0ull) continue;
+                demotedTotal += demotedBytes;
+                evictedBytes += demotedBytes;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    if (const auto it = umaTextures_.find(cand.key);
+                        it != umaTextures_.end() && it->second.resource.Get() == cand.res.Get()) {
+                        const UINT64 sub = (std::min)(it->second.bytes, demotedBytes);
+                        it->second.bytes -= sub;
+                        umaTextureBytes_ = (umaTextureBytes_ >= sub) ? (umaTextureBytes_ - sub) : 0ull;
+                        liveUmaTextureBytes_.store(umaTextureBytes_, std::memory_order_release);
+                        if (!it->second.pinned && it->second.lruIt != umaTextureLru_.begin()) {
+                            umaTextureLru_.splice(umaTextureLru_.begin(), umaTextureLru_, it->second.lruIt);
+                        }
+                        const UINT64 recheckCurFrame = srv_backing::UmaTextureRecencyTracker::Instance().CurrentFrame();
+                        srv_backing::UmaStreamingRecheckRegistry::Instance().UpdateAfterDemote(
+                            cand.res.Get(), newTailMip, it->second.bytes,
+                            (recheckCurFrame != 0ull) ? (recheckCurFrame + 120ull) : 0ull);
+                        srv_backing::UmaTextureCoherencyEntry coh{};
+                        if (srv_backing::UmaTextureCoherencyCache::Instance().Lookup(cand.res.Get(), coh)) {
+                            coh.allocatedBaseMip = newTailMip;
+                            coh.minUploadedMip = (std::max)(coh.minUploadedMip, newTailMip);
+                            srv_backing::UmaTextureCoherencyCache::Instance().Upsert(cand.res.Get(), coh);
+                        }
+                    }
+                }
+            }
+        };
+        runPhase1Pass(srv_backing::UmaTextureRecencyTracker::kDefaultRecencyWindowFrames);
+        if ((hardCeiling || allowEmergencyPhase2) &&
+            LiveUmaTextureBytes() > targetBytes && evictedBytes < maxStepBytes) {
+            runPhase1Pass(1ull);
+        } else if (LiveUmaTextureBytes() > targetBytes && evictedBytes < maxStepBytes) {
+            constexpr UINT64 kProactivePhase1RelaxSrvBytes = 1700ull * 1024ull * 1024ull;
+            const UINT64 rawBudgetSrv = budget ? budget->LiveSrvTextureBytes() : 0ull;
+            const UINT64 pendingDemote = srv_backing::UmaReservedTilePool::Instance().PendingDemoteBytes();
+            const UINT64 effBudgetSrv = (rawBudgetSrv > pendingDemote) ? (rawBudgetSrv - pendingDemote) : 0ull;
+            const UINT64 trackedSrv = (std::max)(LiveUmaTextureBytes(), effBudgetSrv);
+            if (trackedSrv > kProactivePhase1RelaxSrvBytes) {
+                runPhase1Pass(4ull);
+            }
+        }
+    }
+
+    bool allowPhase2LiveEvict = flush || allowEmergencyPhase2;
+    if (!allowPhase2LiveEvict) {
+        // Never turn still-mapped live bindless textures into permanent 0.5 neutral-gray
+        // placeholders while DXGI Local VRAM is below the 95% critical pressure threshold.
+        // Phase 0 (unmapped XMem sectors) + Phase 1 (Reserved 64 KiB mip-tail demotion)
+        // reclaim safely with zero neutral-gray regression. Preserve Phase 2 only when no
+        // VRAM budget is attached (unit tests), on explicit flush/OOM retry, or >= 95% Local.
+        const auto snap = budget ? budget->SnapshotStats() : ScarlettVramBudget::Stats{};
+        const UINT64 refBudget = (snap.dxgiLocalBudgetBytes > 0ull)
+            ? snap.dxgiLocalBudgetBytes : snap.targetL1Bytes;
+        const UINT64 refUsage = (snap.dxgiLocalBudgetBytes > 0ull)
+            ? snap.dxgiLocalUsageBytes
+            : (snap.liveUmaL1Bytes + snap.liveSrvTexL1Bytes + snap.liveInternalL1Bytes + snap.liveHwRtL1Bytes);
+        if (!budget || refBudget == 0ull ||
+            refUsage * 100ull >= refBudget * ScarlettVramBudget::kDxgiCriticalPressurePercent) {
+            allowPhase2LiveEvict = true;
+        }
+    }
+    if (!flush && hardCeiling && !allowEmergencyPhase2 && !allowPhase2LiveEvict) {
+        if (evictedBytes == 0ull) {
+            lastZeroHardPhase01Frame_.store(drainCurFrame, std::memory_order_release);
+            lastZeroHardPhase01Ms_.store(::GetTickCount64(), std::memory_order_release);
+        } else {
+            lastZeroHardPhase01Frame_.store(UINT64_MAX, std::memory_order_release);
+        }
+    }
+    if (allowPhase2LiveEvict && (flush || evictedBytes < maxStepBytes)) {
         std::lock_guard<std::mutex> lock(mutex_);
         evictionFn = textureEvictionFn_;
         evictionCtx = textureEvictionCtx_;
@@ -1570,7 +1911,14 @@ UINT64 ScarlettSrvBackingResolver::TrimUmaTexturesTo(UINT64 targetBytes) noexcep
         const auto& recency = srv_backing::UmaTextureRecencyTracker::Instance();
         const UINT64 curFrame = recency.CurrentFrame();
         const bool useRecencyGuard = !flush && curFrame != 0ull;
-        const UINT64 evictionLimit = flush ? UINT64_MAX : ComputeColdTrimStepLimit(budget, umaTextureBytes_, targetBytes);
+        const UINT64 desiredExcess = (umaTextureBytes_ > targetBytes) ? (umaTextureBytes_ - targetBytes) : 0ull;
+        const UINT64 stepRem = flush ? UINT64_MAX : ((maxStepBytes > evictedBytes) ? (maxStepBytes - evictedBytes) : 0ull);
+        const UINT64 evictionLimit = flush
+            ? UINT64_MAX
+            : (hardCeiling
+                   ? (std::min)(desiredExcess, stepRem)
+                   : (std::min)(ComputeColdTrimStepLimit(budget, umaTextureBytes_, targetBytes), stepRem));
+        UINT64 phase2Evicted = 0ull;
         auto evictTailOnce = [&](const auto& vit) noexcept {
             const UmaTextureKey victimKey = umaTextureLru_.back();
             umaTextureLru_.pop_back();
@@ -1578,6 +1926,7 @@ UINT64 ScarlettSrvBackingResolver::TrimUmaTexturesTo(UINT64 targetBytes) noexcep
             const UINT64 victimBytes = vit->second.bytes;
             umaTextureBytes_ = (umaTextureBytes_ >= victimBytes) ? (umaTextureBytes_ - victimBytes) : 0ull;
             evictedBytes += victimBytes;
+            phase2Evicted += victimBytes;
             Microsoft::WRL::ComPtr<ID3D12Resource> victimRes = std::move(vit->second.resource);
             umaTextures_.erase(vit);
             if (!victimRes) return;
@@ -1586,23 +1935,44 @@ UINT64 ScarlettSrvBackingResolver::TrimUmaTexturesTo(UINT64 targetBytes) noexcep
             RetireResourceLocked(std::move(victimRes), victimBytes, true,
                                  &droppedRetired, &droppedTexBytes, &droppedBufBytes);
         };
-        size_t passRemaining = flush ? umaTextureLru_.size() : (std::min)(umaTextureLru_.size(), size_t{4096u});
-        while (passRemaining-- > 0u && evictedBytes < evictionLimit) {
-            const auto vit = umaTextures_.find(umaTextureLru_.back());
-            if (vit != umaTextures_.end() && !flush &&
-                (vit->second.pinned ||
-                 srv_backing::IsPinnedUmaTextureFormat(
-                     static_cast<DXGI_FORMAT>(vit->first.createFormat),
-                     static_cast<DXGI_FORMAT>(vit->first.scarlettFormat)) ||
-                 vit->second.bytes > evictionLimit - evictedBytes ||
-                 srv_backing::UmaReservedTilePool::Instance().IsReservedTexture(vit->second.resource.Get()) ||
-                 (useRecencyGuard && recency.IsRecentlyTouched(
-                     vit->second.resource.Get(), curFrame,
-                     srv_backing::UmaTextureRecencyTracker::kDefaultRecencyWindowFrames)))) {
-                umaTextureLru_.splice(umaTextureLru_.begin(), umaTextureLru_, std::prev(umaTextureLru_.end()));
-                continue;
+        const auto runPhase2Pass = [&](UINT64 recencyWindowFrames, bool allowOvershootSingle) noexcept {
+            size_t passRemaining = (flush || hardCeiling)
+                ? umaTextureLru_.size()
+                : (std::min)(umaTextureLru_.size(), size_t{4096u});
+            while (passRemaining-- > 0u && phase2Evicted < evictionLimit && !umaTextureLru_.empty()) {
+                const auto vit = umaTextures_.find(umaTextureLru_.back());
+                if (vit != umaTextures_.end() && !flush &&
+                    (vit->second.pinned ||
+                     srv_backing::IsPinnedUmaTextureDimension(
+                         static_cast<D3D12_RESOURCE_DIMENSION>(vit->first.dimension)) ||
+                     srv_backing::IsPinnedUmaTextureFormat(
+                         static_cast<DXGI_FORMAT>(vit->first.createFormat),
+                         static_cast<DXGI_FORMAT>(vit->first.scarlettFormat)) ||
+                     srv_backing::IsPinnedIblOrVolumeUmaTexture(
+                         static_cast<D3D12_RESOURCE_DIMENSION>(vit->first.dimension),
+                         vit->first.depthOrArray,
+                         static_cast<DXGI_FORMAT>(vit->first.createFormat),
+                         static_cast<DXGI_FORMAT>(vit->first.scarlettFormat),
+                         vit->second.bytes) ||
+                     (!allowOvershootSingle && vit->second.bytes > evictionLimit - phase2Evicted) ||
+                     srv_backing::UmaReservedTilePool::Instance().IsReservedTexture(vit->second.resource.Get()) ||
+                     (useRecencyGuard && recency.IsRecentlyTouched(
+                         vit->second.resource.Get(), curFrame, recencyWindowFrames)))) {
+                    umaTextureLru_.splice(umaTextureLru_.begin(), umaTextureLru_, std::prev(umaTextureLru_.end()));
+                    continue;
+                }
+                evictTailOnce(vit);
             }
-            evictTailOnce(vit);
+        };
+        runPhase2Pass(srv_backing::UmaTextureRecencyTracker::kDefaultRecencyWindowFrames, hardCeiling);
+        // Hard-ceiling fallback: if still over target after normal 16-frame recency protection
+        // (e.g. burst allocations in recent frames), relax recency to 1 frame, then 0 frames
+        // (still protecting current-frame, pinned, and reserved textures).
+        if (hardCeiling && umaTextureBytes_ > targetBytes && phase2Evicted < evictionLimit) {
+            runPhase2Pass(1ull, true);
+        }
+        if (hardCeiling && umaTextureBytes_ > targetBytes && phase2Evicted < evictionLimit) {
+            runPhase2Pass(0ull, true);
         }
         liveUmaTextureBytes_.store(umaTextureBytes_, std::memory_order_release);
     }
@@ -1610,9 +1980,18 @@ UINT64 ScarlettSrvBackingResolver::TrimUmaTexturesTo(UINT64 targetBytes) noexcep
         ScarlettDescriptorBridge::ScopedEvictionEpochBatch epochBatch;
         for (const auto& r : evictedKeepAlive) if (r) evictionFn(evictionCtx, r.Get());
     }
-    if (flush) {
-        for (const auto& r : evictedKeepAlive) if (r) srv_backing::UmaReservedTilePool::Instance().ReleaseTexture(r.Get(), budget);
-        for (const auto& r : droppedRetired) if (r) srv_backing::UmaReservedTilePool::Instance().ReleaseTexture(r.Get(), budget);
+    {
+        auto& resPool = srv_backing::UmaReservedTilePool::Instance();
+        if (flush) {
+            for (const auto& r : evictedKeepAlive) {
+                if (r && resPool.IsReservedTexture(r.Get())) resPool.ReleaseTexture(r.Get(), budget);
+            }
+        }
+        for (const auto& r : droppedRetired) {
+            if (r && resPool.IsReservedTexture(r.Get())) resPool.ReleaseTexture(r.Get(), budget);
+        }
+    }
+    if (flush || hardCeiling) {
         srv_backing::DeferredTextureReclaimPool::Instance().DrainForOwner(this, droppedRetired, droppedTexBytes);
     }
     evictedKeepAlive.clear();
@@ -1641,15 +2020,109 @@ UINT64 ScarlettSrvBackingResolver::DrainRetiredResources() noexcept
     srv_backing::DeferredTextureReclaimPool::Instance().DrainForOwner(this, deadToRelease, drainedDeadTexBytes);
     drainedTexBytes += drainedDeadTexBytes;
     drainedBytes += drainedDeadTexBytes;
+    {
+        auto& resPool = srv_backing::UmaReservedTilePool::Instance();
+        for (const auto& r : toRelease) {
+            if (r.isTexture && r.resource && resPool.IsReservedTexture(r.resource.Get())) {
+                resPool.ReleaseTexture(r.resource.Get(), budget);
+            }
+        }
+    }
     toRelease.clear();
     deadToRelease.clear();
-    srv_backing::UmaReservedTilePool::Instance().DrainPendingUnmaps(
+    const UINT64 unmappedTileBytes = srv_backing::UmaReservedTilePool::Instance().DrainPendingUnmaps(
         device_.Get(), srv_backing::UmaTextureRecencyTracker::Instance().CurrentFrame(), false, budget);
+    drainedBytes += unmappedTileBytes;
     srv_backing::UmaUploadRecyclePool::Instance().TrimTo(this, 0ull);
-    srv_backing::TrimUmaBufferSlabPoolForOwner(this);
     srv_backing::UmaTextureLifecycleHelper::CompleteFreedResourcesAccounting(
         device_.Get(), budget, drainedTexBytes, drainedBufBytes, true);
     return drainedBytes;
+}
+
+UINT64 ScarlettSrvBackingResolver::DrainPendingReservedUnmaps(UINT64 curFrame) noexcept
+{
+    auto budget = srv_backing::UmaTextureLifecycleHelper::SnapshotBudget(*this);
+    return srv_backing::UmaReservedTilePool::Instance().DrainPendingUnmaps(
+        device_.Get(), curFrame, false, budget);
+}
+
+void ScarlettSrvBackingResolver::NotifyUmaTextureCpuWrite(UINT64 titleAddr, UINT64 spanBytes) noexcept
+{
+    if (titleAddr == 0ull) return;
+    const UINT64 effectiveSpan = (spanBytes > 0ull) ? spanBytes : 1ull;
+    const UINT64 aliasAddr = srv_backing::TranslateScarlettUmaAliasCached(titleAddr);
+    const bool hasAlias = (aliasAddr != 0ull && aliasAddr != titleAddr);
+
+    struct MatchedTex {
+        UmaTextureKey key;
+        Microsoft::WRL::ComPtr<ID3D12Resource> res;
+        UINT64 aliasVa = 0ull;
+    };
+    std::vector<MatchedTex> matched;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (umaTextures_.empty()) return;
+        const auto collectRange = [&](UINT64 baseVa) noexcept {
+            const UINT64 endVa = (baseVa <= UINT64_MAX - effectiveSpan) ? (baseVa + effectiveSpan) : UINT64_MAX;
+            UmaTextureKey low{};
+            low.address = baseVa;
+            for (auto it = umaTextures_.lower_bound(low);
+                 it != umaTextures_.end() && it->first.address < endVa && matched.size() < 64u;
+                 ++it) {
+                if (!it->second.resource) continue;
+                try { matched.push_back({it->first, it->second.resource, 0ull}); } catch (...) { break; }
+            }
+        };
+        collectRange(titleAddr);
+        if (hasAlias) collectRange(aliasAddr);
+    }
+
+    // Resolve per-entry alias VAs outside mutex_ so we never nest XMem queries inside mutex_.
+    for (auto& m : matched) {
+        if (m.key.address == titleAddr) {
+            m.aliasVa = hasAlias ? aliasAddr : 0ull;
+        } else if (hasAlias && m.key.address == aliasAddr) {
+            m.aliasVa = titleAddr;
+        } else {
+            const UINT64 resolved = srv_backing::TranslateScarlettUmaAliasCached(m.key.address);
+            m.aliasVa = (resolved != 0ull && resolved != m.key.address) ? resolved : 0ull;
+        }
+    }
+
+    // Re-validate live membership under mutex_ before mutating leaf aux caches so a
+    // concurrent TrimUmaTexturesTo/Clear/Purge can never have an evicted resource resurrected.
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto& m : matched) {
+            const auto it = umaTextures_.find(m.key);
+            if (it == umaTextures_.end() || it->second.resource.Get() != m.res.Get()) continue;
+            uma_upload::NotifySubresourceDedupInvalidated(m.res.Get());
+            srv_backing::UmaTextureCoherencyEntry coh{};
+            if (!srv_backing::UmaTextureCoherencyCache::Instance().Lookup(m.res.Get(), coh)) continue;
+            coh.hasDigest = false;
+            coh.xcrdapiWriteEpoch = 0ull;
+            coh.lastCheckedFrame = 0ull;
+            srv_backing::UmaTextureCoherencyCache::Instance().Upsert(m.res.Get(), coh);
+            const auto lookupKey = srv_backing::UmaTextureLifecycleHelper::MakeLookupKey(this, m.key);
+            const bool isBc = srv_backing::IsBlockCompressedFormat(static_cast<DXGI_FORMAT>(m.key.createFormat));
+            srv_backing::UmaStreamingRecheckRegistry::Instance().RegisterOrUpdate(
+                MakeStreamingRecheckEntry(
+                    this, m.res.Get(),
+                    coh.titleAddr ? coh.titleAddr : m.key.address,
+                    coh.totalBytes ? coh.totalBytes : effectiveSpan,
+                    lookupKey,
+                    coh.wantedBaseMip,
+                    coh.allocatedBaseMip,
+                    /*xcrdapiEpoch=*/0ull,
+                    /*xmemGen=*/0ull,
+                    /*tickMs=*/0ull,
+                    isBc,
+                    coh.heldBytes,
+                    /*postUploadWatch=*/true,
+                    /*curFrame=*/0ull,
+                    m.aliasVa));
+        }
+    }
 }
 
 ScarlettSrvBackingResolver::~ScarlettSrvBackingResolver() noexcept
@@ -1703,12 +2176,16 @@ void ScarlettSrvBackingResolver::Clear() noexcept
         oldUmaTextures.swap(umaTextures_);
         umaTextureLru_.clear();
         umaTexturesByNative_.clear();
+        srv_backing::UmaStreamingRecheckRegistry::Instance().EraseByOwner(this);
+        srv_backing::PlacedUmaTextureRecheckRegistry::Instance().EraseByOwner(this);
         umaTextureResolverEpoch_.store(
             srv_backing::g_srvBackingResolverEpoch.fetch_add(1ull, std::memory_order_relaxed),
             std::memory_order_release);
         umaTextureMetaGeneration_.fetch_add(1ull, std::memory_order_release);
         umaTextureBytes_ = pinnedUmaTextureBytes_ = 0ull;
         liveUmaTextureBytes_.store(0ull, std::memory_order_relaxed);
+        lastZeroHardPhase01Frame_.store(UINT64_MAX, std::memory_order_relaxed);
+        lastZeroHardPhase01Ms_.store(0ull, std::memory_order_relaxed);
         oldRetired.swap(retiredResources_);
         retiredBytes_ = retiredTextureBytes_ = retiredBufferBytes_ = 0ull;
         oldFallback = std::move(fallbackBuffer_);
@@ -1721,7 +2198,12 @@ void ScarlettSrvBackingResolver::Clear() noexcept
     }
     oldCbvState.reset();
     oldUmaBuffers.clear();
-    for (const auto& kv : oldUmaTextures) if (kv.second.resource) srv_backing::UmaReservedTilePool::Instance().ReleaseTexture(kv.second.resource.Get(), budget);
+    for (const auto& kv : oldUmaTextures) {
+        if (kv.second.resource) {
+            srv_backing::UmaTextureCoherencyCache::Instance().Erase(kv.second.resource.Get());
+            srv_backing::UmaReservedTilePool::Instance().ReleaseTexture(kv.second.resource.Get(), budget);
+        }
+    }
     for (const auto& r : oldRetired) if (r.resource) srv_backing::UmaReservedTilePool::Instance().ReleaseTexture(r.resource.Get(), budget);
     srv_backing::UmaReservedTilePool::Instance().DrainPendingUnmaps(device_.Get(), UINT64_MAX, true, budget);
     oldUmaTextures.clear();
@@ -1742,10 +2224,11 @@ void ScarlettSrvBackingResolver::Clear() noexcept
 HRESULT ScarlettSrvBackingResolver::CreateUmaTextureWithOomRetry(
     const D3D12_RESOURCE_DESC& nativeDesc, Microsoft::WRL::ComPtr<ID3D12Resource>& outCreated,
     const D3D12_RESOURCE_ALLOCATION_INFO* precomputedAllocInfo, bool skipPlacedPool,
-    bool* outNeedsZeroClear) noexcept
+    bool* outNeedsZeroClear, bool isPinned, UINT64* outPlacedBytes) noexcept
 {
     outCreated.Reset();
     if (outNeedsZeroClear) *outNeedsZeroClear = false;
+    if (outPlacedBytes) *outPlacedBytes = 0ull;
     if (!device_) return E_NOTIMPL;
     auto& pool = srv_backing::PlacedUmaTextureHeapPool::Instance();
     if (pool.IsDeviceRemoved(device_.Get())) return DXGI_ERROR_DEVICE_REMOVED;
@@ -1759,7 +2242,8 @@ HRESULT ScarlettSrvBackingResolver::CreateUmaTextureWithOomRetry(
         if (drained >= reclaimGoal) return drained > 0ull;
         const UINT64 step = reclaimGoal - drained;
         const UINT64 liveBytes = LiveUmaTextureBytes();
-        const UINT64 evicted = TrimUmaTexturesTo(liveBytes > step ? liveBytes - step : 1ull);
+        const UINT64 evicted = TrimUmaTexturesTo(
+            liveBytes > step ? liveBytes - step : 1ull, /*hardCeiling=*/true, /*allowEmergencyPhase2=*/true);
         if (evicted > 0ull) DrainRetiredResources();
         return evicted > 0ull || drained > 0ull;
     };
@@ -1777,11 +2261,13 @@ HRESULT ScarlettSrvBackingResolver::CreateUmaTextureWithOomRetry(
     if (!skipPlacedPool) {
         for (int attempt = 0; attempt < 2; ++attempt) {
             const HRESULT placedHr = pool.TryCreatePlacedTexture(
-                device_.Get(), nativeDesc, outCreated, precomputedAllocInfo, outNeedsZeroClear);
+                device_.Get(), nativeDesc, outCreated, precomputedAllocInfo, outNeedsZeroClear,
+                isPinned, outPlacedBytes);
             if (placedHr == S_OK && outCreated) return S_OK;
             if (srv_backing::IsDeviceRemovedHr(placedHr)) {
                 outCreated.Reset();
                 if (outNeedsZeroClear) *outNeedsZeroClear = false;
+                if (outPlacedBytes) *outPlacedBytes = 0ull;
                 return placedHr;
             }
             if (attempt == 0 && placedHr == E_OUTOFMEMORY && pool.TryAcquirePanicTrimSlot(device_.Get())) {
@@ -1792,6 +2278,7 @@ HRESULT ScarlettSrvBackingResolver::CreateUmaTextureWithOomRetry(
             break;
         }
         if (outNeedsZeroClear) *outNeedsZeroClear = false;
+        if (outPlacedBytes) *outPlacedBytes = 0ull;
     }
     const D3D12_HEAP_PROPERTIES defaultHeap{
         D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
@@ -1882,18 +2369,54 @@ void ScarlettSrvBackingResolver::InsertOrReuseUmaTexture(
             const uint64_t curXcrdapiEpoch = xcrdapiTracker.CurrentEpoch();
             const UINT64 effectiveFrame = (curFrameIndex != 0ull)
                 ? curFrameIndex : srv_backing::UmaTextureRecencyTracker::Instance().CurrentFrame();
+            const auto recheckBudget = srv_backing::UmaTextureLifecycleHelper::SnapshotBudget(*self);
             srv_backing::UmaReservedTilePool::Instance().DrainPendingUnmaps(
-                self->device_.Get(), effectiveFrame, false,
-                srv_backing::UmaTextureLifecycleHelper::SnapshotBudget(*self));
+                self->device_.Get(), effectiveFrame, false, recheckBudget);
+
+            bool allowBurstDrain = true;
+            bool pauseTopMipUpgrades = false;
+            if (recheckBudget) {
+                const auto bSnap = recheckBudget->SnapshotStats();
+                UINT64 dynamicCap = self->maxTotalUmaTextureBytes_.load(std::memory_order_relaxed);
+                const UINT64 dyn = recheckBudget->ComputeDynamicSrvTextureCapBytes(false);
+                if (dyn >= ScarlettSrvBackingResolver::kMaxSingleUmaTextureBytes) {
+                    dynamicCap = dyn;
+                    self->SetMaxUmaTextureBytes(dynamicCap);
+                }
+                const UINT64 pendingDemote = srv_backing::UmaReservedTilePool::Instance().PendingDemoteBytes();
+                const UINT64 effBudgetSrv =
+                    (bSnap.liveSrvTexL1Bytes > pendingDemote) ? (bSnap.liveSrvTexL1Bytes - pendingDemote) : 0ull;
+                const UINT64 trackedSrvNow = (std::max)(self->LiveUmaTextureBytes(), effBudgetSrv);
+                const bool localLow = (bSnap.dxgiLocalBudgetBytes == 0ull) ||
+                    (bSnap.dxgiLocalUsageBytes * 100ull < bSnap.dxgiLocalBudgetBytes * 75ull);
+                const bool localHigh = (bSnap.dxgiLocalBudgetBytes > 0ull) &&
+                    (bSnap.dxgiLocalUsageBytes * 100ull >= bSnap.dxgiLocalBudgetBytes * 86ull);
+                if (trackedSrvNow > dynamicCap || localHigh) {
+                    srv_backing::UmaTextureLifecycleHelper::EnforceHardSrvTextureCeiling(
+                        *self, recheckBudget, 1ull, dynamicCap);
+                }
+                const auto bSnapAfter = recheckBudget->SnapshotStats();
+                const bool localStillHigh = (bSnapAfter.dxgiLocalBudgetBytes > 0ull) &&
+                    (bSnapAfter.dxgiLocalUsageBytes * 100ull >= bSnapAfter.dxgiLocalBudgetBytes * 88ull);
+                // Gate top-mip upgrades strictly on >= 88% DXGI Local pressure (never freeze
+                // upgrades solely because permanent 64 KiB mip-tails exceed dynamicCap, while
+                // EnforceHardSrvTextureCeiling + paced maxUpgradesPerRun balance via Phase-1 demotion).
+                pauseTopMipUpgrades = localStillHigh;
+                allowBurstDrain = localLow && !recheckBudget->IsSrvCacheUnderPressure() && !pauseTopMipUpgrades;
+            }
+            const size_t batchLimit = allowBurstDrain ? 512u : 256u;
+            const size_t maxUpgradesPerRun = allowBurstDrain ? 64u : (pauseTopMipUpgrades ? 16u : 24u);
+            const UINT64 budgetMsPerRun = allowBurstDrain ? 12ull : 6ull;
 
             std::vector<srv_backing::StreamingRecheckEntry> batch;
-            srv_backing::UmaStreamingRecheckRegistry::Instance().CollectBatch(self, 256u, batch);
+            srv_backing::UmaStreamingRecheckRegistry::Instance().CollectBatch(self, batchLimit, batch);
             if (batch.empty()) return;
             const UINT64 startMs = (nowMs != 0ull) ? nowMs : ::GetTickCount64();
             size_t upgradesDone = 0u;
             for (const auto& entry : batch) {
                 const UINT64 curMs = ::GetTickCount64();
-                if (upgradesDone >= 48u || (curMs >= startMs && (curMs - startMs) >= 6ull)) break;
+                if (upgradesDone >= maxUpgradesPerRun ||
+                    (curMs >= startMs && (curMs - startMs) >= budgetMsPerRun)) break;
                 srv_backing::UmaTextureCoherencyEntry cohEntry{};
                 if (!srv_backing::UmaTextureCoherencyCache::Instance().Lookup(entry.resource, cohEntry) ||
                     cohEntry.totalBytes == 0ull || cohEntry.titleAddr == 0ull) {
@@ -1995,6 +2518,9 @@ void ScarlettSrvBackingResolver::InsertOrReuseUmaTexture(
                 if (!upFn) continue;
 
                 if (cohEntry.allocatedBaseMip > 0u && newBaseMip < cohEntry.allocatedBaseMip) {
+                    if (pauseTopMipUpgrades && cohEntry.uploaded) {
+                        continue;
+                    }
                     const srv_backing::UmaTextureLifecycleHelper::ClampedUpgradeRequest upReq{
                         entry.resource, entry.lookupKey, cohEntry, fullLayout, expectedDim, resWidth, resHeight,
                         resDepthOrArray, effectiveMips, createFmt, entry.isBcCreateFmt, targetBaseMip, newBaseMip,
@@ -2176,7 +2702,9 @@ void ScarlettSrvBackingResolver::InsertOrReuseUmaTexture(
         const auto plan = budget->ComputeSmoothColdTrimPlan();
         const auto snap = budget->SnapshotStats();
         const UINT64 liveBytes = LiveUmaTextureBytes();
-        const bool overCap = dynamicCap >= kMaxSingleUmaTextureBytes && liveBytes > dynamicCap;
+        const UINT64 budgetSrvBytes = budget->LiveSrvTextureBytes();
+        const bool overCap = dynamicCap >= kMaxSingleUmaTextureBytes &&
+            (std::max)(liveBytes, budgetSrvBytes) > dynamicCap;
         constexpr UINT64 kNonLocalSpillTrigger = 768ull << 20u, kSoftTarget = 1024ull << 20u, kSpillStep = 64ull << 20u;
         const bool localVramNearBudget =
             snap.dxgiLocalBudgetBytes > 0ull &&
@@ -2185,12 +2713,19 @@ void ScarlettSrvBackingResolver::InsertOrReuseUmaTexture(
         const bool nonLocalSpillTrim =
             !snap.isUma && localVramNearBudget &&
             snap.dxgiNonLocalUsageBytes >= nonLocalSpillThreshold && liveBytes > kSoftTarget;
-        if (plan.shouldTrimColdSrv || overCap || nonLocalSpillTrim) {
+        const bool skipOverCapSpin =
+            overCap && !plan.shouldTrimColdSrv && !nonLocalSpillTrim &&
+            srv_backing::UmaTextureLifecycleHelper::ShouldSkipZeroEvictHardCeilingSpin(*this, budget);
+        if (!skipOverCapSpin && (plan.shouldTrimColdSrv || overCap || nonLocalSpillTrim)) {
             const UINT64 spillTarget = (std::max)(kSoftTarget, liveBytes > kSpillStep ? (liveBytes - kSpillStep) : 0ull);
             UINT64 target = plan.shouldTrimColdSrv ? plan.targetSrvTexBytes
                 : (overCap ? ScarlettVramBudget::ComputeReclaimTrimTargetBytes(dynamicCap) : spillTarget);
+            if (overCap && budgetSrvBytes > liveBytes) {
+                const UINT64 deadDelta = budgetSrvBytes - liveBytes;
+                target = (target > deadDelta) ? (target - deadDelta) : 1ull;
+            }
             if (nonLocalSpillTrim) target = (std::min)(target, spillTarget);
-            const UINT64 evicted = TrimUmaTexturesTo(target);
+            const UINT64 evicted = TrimUmaTexturesTo(target, /*hardCeiling=*/overCap);
             if (evicted > 0ull) {
                 srv_backing::g_allocationSmoothTrimCount.fetch_add(1ull, std::memory_order_relaxed);
                 srv_backing::g_allocationSmoothTrimBytes.fetch_add(evicted, std::memory_order_relaxed);
@@ -2239,9 +2774,17 @@ bool ScarlettSrvBackingResolver::TryMaterializeUmaTexture(
     DeferredUmaTextureDesc* outDeferredTex) noexcept
 try
 {
+    const bool is1dView =
+        (reqViewDim == D3D12_SRV_DIMENSION_TEXTURE1D || reqViewDim == D3D12_SRV_DIMENSION_TEXTURE1DARRAY);
+    UINT resolvedLayoutForTrace = 0u;
     auto traceReject = [&](const char* stage, UINT resDimV, UINT64 resWV, UINT resHV, UINT16 resDV,
                            UINT16 resMipsV, UINT resFmtV, UINT sampV, UINT qualV, UINT layoutV,
                            size_t mip0B, size_t totB, HRESULT hrV) noexcept {
+        if (is1dView) {
+            srv_backing::RecordTex1dTraceSample(
+                false, false, stage, resDimV, resWV, resHV, resDV, resMipsV,
+                resFmtV, static_cast<UINT>(rawViewFmt), layoutV, resolvedLayoutForTrace, hrV);
+        }
         static std::atomic<UINT64> rejectCount{0};
         const UINT64 idx = rejectCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
         if (idx > 32u && (idx & (idx - 1u)) != 0u) return;
@@ -2298,16 +2841,20 @@ try
                     static_cast<UINT>(resLayout), mip0B, totB, hrV);
     };
 
+    const bool is1dTexture = (expectedDim == D3D12_RESOURCE_DIMENSION_TEXTURE1D);
+    const bool dimMatches = (resDim == expectedDim) ||
+        (is1dTexture && resDim == D3D12_RESOURCE_DIMENSION_TEXTURE2D && resHeight == 1u);
+    if (is1dTexture && resDim == D3D12_RESOURCE_DIMENSION_TEXTURE1D) {
+        // Match the UAV decode path (d3d12_xs_device_resources.cpp:2419): normalize
+        // 1D height to 1 so unused Xbox Height padding never rejects valid Texture1Ds.
+        resHeight = 1u;
+    }
     const UINT maxDimExtent = (expectedDim == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
         ? kMaxUmaTexture3DDimension : kMaxUmaTextureDimension;
-    if (resDim != expectedDim || resSampleCount != 1u || resSampleQuality != 0u ||
+    if (!dimMatches || resSampleCount != 1u || resSampleQuality != 0u ||
         resWidth == 0ull || resWidth > maxDimExtent || resHeight == 0u || resHeight > maxDimExtent ||
         resDepthOrArray == 0u || resDepthOrArray > kMaxUmaTextureDepthOrArray) {
         traceRejectDesc("desc_bounds", resRawFmt, 0u, 0u, E_INVALIDARG);
-        return false;
-    }
-    if (expectedDim == D3D12_RESOURCE_DIMENSION_TEXTURE1D && resHeight != 1u) {
-        traceRejectDesc("tex1d_height", resRawFmt, 0u, 0u, E_INVALIDARG);
         return false;
     }
 
@@ -2394,12 +2941,14 @@ try
     scarlettDesc.Flags = resFlags;
 
     D3D12_RESOURCE_DESC resolvedScarlettDesc = scarlettDesc;
-    if (resolvedScarlettDesc.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN) {
+    if (resolvedScarlettDesc.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN ||
+        (is1dTexture && resolvedScarlettDesc.Layout == D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE)) {
         const XG_SWIZZLE_MODE resolvedMode = ResolveScarlettSwizzleMode(scarlettDesc, srcFmtInfo);
         resolvedScarlettDesc.Layout = (resolvedMode == XG_SWIZZLE_MODE_LINEAR)
             ? D3D12_TEXTURE_LAYOUT_ROW_MAJOR
             : static_cast<D3D12_TEXTURE_LAYOUT>(srv_backing::kExplicitSwizzleFlag + static_cast<UINT>(resolvedMode));
     }
+    resolvedLayoutForTrace = static_cast<UINT>(resolvedScarlettDesc.Layout);
     const UINT sanitizedMapping = srv_backing::SanitizeComponentMapping(mapping);
     const UmaTextureKey key{
         titleAddr, static_cast<UINT>(expectedDim), static_cast<UINT>(resWidth), resHeight,
@@ -2409,7 +2958,7 @@ try
     Microsoft::WRL::ComPtr<ID3D12Resource> tex;
     UploadTextureFn customUploader = nullptr;
     void* customCtx = nullptr;
-    const bool bypassDeferral = srv_backing::IsImmediateUmaDeferralBypassFormat(createFmt, scarlettResFmt);
+    const bool bypassDeferral = srv_backing::IsImmediateUmaDeferralBypassTexture(expectedDim, createFmt, scarlettResFmt);
     const bool canDeferFast = lazyWorldTextures_.load(std::memory_order_relaxed) && outDeferredTex != nullptr && !bypassDeferral;
     const srv_backing::UmaTextureLookupKey lookupKey = srv_backing::UmaTextureLifecycleHelper::MakeLookupKey(this, key);
     if (!canDeferFast && liveUmaTextureBytes_.load(std::memory_order_acquire) > 0ull &&
@@ -2614,7 +3163,8 @@ try
                 const bool isPinned = srv_backing::ShouldPinUmaTextureFromEviction(
                     createFmt, scarlettResFmt, static_cast<UINT64>(layout.totalSizeBytes),
                     resWidth, resHeight, resDepthOrArray,
-                    srcFmtInfo.bytes, srcFmtInfo.texels, srv_backing::IsBlockCompressedFormat(createFmt));
+                    srcFmtInfo.bytes, srcFmtInfo.texels, srv_backing::IsBlockCompressedFormat(createFmt),
+                    expectedDim);
                 const char* failStage = "create_resource";
                 UINT64 failVramBytes = 0ull;
                 const srv_backing::UmaTextureLifecycleHelper::NewTextureRequest newReq{
@@ -2667,6 +3217,14 @@ try
     out.resource = std::move(tex);
     out.useDefaultDesc = false;
     texUmaUploaded_.fetch_add(1u, std::memory_order_relaxed);
+    if (is1dView) {
+        srv_backing::RecordTex1dTraceSample(
+            false, true, hitExistingTexture ? "hit" : "ok",
+            static_cast<UINT>(resDim), finalDesc.Width, finalDesc.Height,
+            finalDesc.DepthOrArraySize, finalDesc.MipLevels,
+            static_cast<UINT>(scarlettResFmt), static_cast<UINT>(reconciledFmt),
+            static_cast<UINT>(resLayout), resolvedLayoutForTrace, S_OK);
+    }
     return true;
 }
 catch (...) {
@@ -2863,7 +3421,7 @@ try
     const bool isPinned = srv_backing::ShouldPinUmaTextureFromEviction(
         desc.createFmt, req.resolvedScarlettDesc.Format, static_cast<UINT64>(layout.totalSizeBytes),
         req.resWidth, req.resHeight, req.resDepthOrArray,
-        defSrcFmtInfo.bytes, defSrcFmtInfo.texels, isBcCreateFmt);
+        defSrcFmtInfo.bytes, defSrcFmtInfo.texels, isBcCreateFmt, req.expectedDim);
     const srv_backing::UmaTextureLifecycleHelper::NewTextureRequest newReq{
         key, req.lookupKey, req.resolvedScarlettDesc, layout, req.expectedDim, req.resWidth, req.resHeight,
         req.resDepthOrArray, req.effectiveMips, desc.createFmt, desc.viewFmt, desc.titleAddr, readableAddr, isReservedStreaming,

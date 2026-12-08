@@ -2058,7 +2058,11 @@ bool TryRecordTranslatedComputeOptimized(
             smallReadbackIndex = BeginSmallSlotMemoryReadback(self, smallSlotMemoryWriteVa);
         }
         if (selectUavReadback) {
-            PrepareSelectiveComputeUavReadbacks(self, aliasWriters, uavBarrierResources);
+            UINT64 shaderHashPrefix = 0ull;
+            if (activePso && activePso->hasHash) {
+                std::memcpy(&shaderHashPrefix, activePso->shaderHash.data(), sizeof(shaderHashPrefix));
+            }
+            PrepareSelectiveComputeUavReadbacks(self, aliasWriters, uavBarrierResources, shaderHashPrefix);
         }
     }
     ScopedPhaseTimer subNativeRec(GetPhaseProfileCounters().computeSubNativeRecTicks);
@@ -2272,7 +2276,7 @@ bool TryRecordTranslatedComputeOptimized(
     }
     self->RestoreTextureStates();
     if (deferPostDispatchUav) {
-        self->EnqueuePostDispatchUavBarriers(uavBarrierResources, needsGlobalUavBarrier);
+        self->EnqueuePostDispatchUavBarriers(uavBarrierResources, needsGlobalUavBarrier, /*defer=*/true);
     }
     bool copiedBackToLiveInput = false;
     if (!syncedUavEntries.empty() && descriptors) {
@@ -2980,6 +2984,7 @@ void ScarlettCommandList::DispatchCommon(
     bool mayMutateLiveBatchInputs = true;
     {
         auto& phase = GetPhaseProfileCounters();
+        phase.unconditionalWorkHeartbeat.fetch_add(1ull, std::memory_order_relaxed);
         ScopedPhaseTimer timer(phase.computeDispatchTicks, &phase.computeDispatchCount);
         ComputeDispatchContext context(*self);
         ScopedActiveComputeRefreshList activeRefreshGuard(self, context.refresh.listGeneration);
@@ -3130,6 +3135,7 @@ bool ScarlettCommandList::TryRecordTranslatedIndirectCompute(
     const auto activeHeaps = std::span<ID3D12DescriptorHeap* const>(
         activeDesktopDescriptorHeaps.data(), activeDesktopDescriptorHeapCount);
     auto& phase = GetPhaseProfileCounters();
+    phase.unconditionalWorkHeartbeat.fetch_add(1ull, std::memory_order_relaxed);
     ScopedPhaseTimer timer(phase.computeDispatchTicks, &phase.computeDispatchCount);
     ComputeDispatchContext context(*this);
     ScopedActiveComputeRefreshList activeRefreshGuard(this, context.refresh.listGeneration);

@@ -208,7 +208,7 @@ private:
 
 class Rdna2AsyncTextureUploader final {
 public:
-    static constexpr size_t kDefaultRingSize = 8u;
+    static constexpr size_t kDefaultRingSize = 4u;
     static constexpr size_t kMinRingSize = 2u;
     static constexpr size_t kMaxRingSize = 16u;
     static constexpr size_t kDefaultMaxCoalescedJobs = 64u;

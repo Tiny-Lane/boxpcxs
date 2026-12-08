@@ -382,6 +382,7 @@ ULONG STDMETHODCALLTYPE ScarlettDevice::Release(void* device)
         }
         if (self->srvBacking) {
             self->srvBacking->SetTextureEvictionCallback(nullptr, nullptr);
+            self->srvBacking->SetLiveNativeViewCountsCallback(nullptr, nullptr);
         }
         if (self->resourceRegistry) {
             self->resourceRegistry->SetVaMutationCallback(nullptr, nullptr);

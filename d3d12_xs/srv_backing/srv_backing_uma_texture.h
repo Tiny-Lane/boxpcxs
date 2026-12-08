@@ -13,7 +13,13 @@ namespace pc_compat {
 namespace srv_backing {
 
 inline constexpr UINT64 kPlacedUmaPoolHeapBytes = 16ull * 1024ull * 1024ull;
+inline constexpr UINT64 kPlacedUmaPinnedPoolHeapBytes = 8ull * 1024ull * 1024ull;
+inline constexpr UINT64 kPlacedUmaSmallPoolHeapBytes = 4ull * 1024ull * 1024ull;
+inline constexpr UINT64 kPlacedUmaPinnedSmallPoolHeapBytes = 2ull * 1024ull * 1024ull;
+inline constexpr UINT64 kPlacedUmaA8PoolHeapBytes = 4ull * 1024ull * 1024ull;
 inline constexpr UINT64 kPlacedUmaPoolAlignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+inline constexpr UINT64 kPlacedUmaSmallPoolAlignment = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
+inline constexpr UINT64 kPlacedUmaSmallEligibleMaxDefaultBytes = 128ull * 1024ull;
 inline constexpr UINT64 kMaxPlacedUmaTextureBytes = 4ull * 1024ull * 1024ull;
 
 inline constexpr GUID kPlacedUmaHeapLeaseGuid = {
@@ -468,6 +474,11 @@ public:
         uint64_t xcrdapiEpoch,
         UINT64 xmemGen,
         UINT64 tickMs) noexcept;
+    void UpdateAfterDemote(
+        ID3D12Resource* resource,
+        UINT newAllocatedBaseMip,
+        UINT64 newHeldBytes,
+        UINT64 nextRecheckFrame) noexcept;
     void EnqueuePendingRebindVa(void* owner, UINT64 titleVa, UINT64 aliasVa = 0ull) noexcept;
     void DrainPendingRebindVas(void* owner, std::vector<UINT64>& outRebindVas) noexcept;
     void EraseByResource(ID3D12Resource* resource) noexcept;
@@ -744,32 +755,46 @@ public:
         ID3D12Device* device,
         const D3D12_RESOURCE_DESC& nativeDesc,
         UINT64& outAlignedSize,
-        const D3D12_RESOURCE_ALLOCATION_INFO* precomputedAllocInfo = nullptr) noexcept;
+        const D3D12_RESOURCE_ALLOCATION_INFO* precomputedAllocInfo = nullptr,
+        UINT64* outPlacementAlignment = nullptr,
+        bool allowSmall4k = true) noexcept;
 
     // Returns:
     //   S_OK       : created placed texture with lifetime lease attached
-    //   S_FALSE    : resource is not eligible for the 32 MiB placed heap pool (or heap-create cooldown active)
+    //   S_FALSE    : resource is not eligible for the placed heap pool (or heap-create cooldown active)
     //   FAILED(hr) : CreateHeap / CreatePlacedResource / lease attachment failed
     HRESULT TryCreatePlacedTexture(
         ID3D12Device* device,
         const D3D12_RESOURCE_DESC& nativeDesc,
         Microsoft::WRL::ComPtr<ID3D12Resource>& outCreated,
         const D3D12_RESOURCE_ALLOCATION_INFO* precomputedAllocInfo = nullptr,
-        bool* outNeedsZeroClear = nullptr) noexcept;
+        bool* outNeedsZeroClear = nullptr,
+        bool isPinned = false,
+        UINT64* outPlacedBytes = nullptr) noexcept;
 
     void PruneExpired(ID3D12Device* device) noexcept;
     void ReleaseForDevice(ID3D12Device* device) noexcept;
     UINT64 LiveHeapCapacityBytes() noexcept;
 
 private:
+    enum class PoolKind : size_t {
+        Evictable64K = 0u,
+        Pinned64K = 1u,
+        Evictable4K = 2u,
+        Pinned4K = 3u,
+        A8 = 4u,
+        Count = 5u,
+    };
+
     using HeapList = std::vector<std::weak_ptr<PlacedPoolHeap>>;
 
     struct DevicePoolEntry {
-        std::array<HeapList, 2> pools;
+        std::array<HeapList, static_cast<size_t>(PoolKind::Count)> pools;
         std::atomic<UINT64> heapCreateOomCooldownUntilMs{0ull};
         std::atomic<UINT64> l1CommittedOomCooldownUntilMs{0ull};
         std::atomic<UINT64> lastPanicTrimMs{0ull};
         std::atomic<UINT64> lastColdTrimMs{0ull};
+        std::atomic<bool> small4kRejected{false};
         std::array<std::atomic<UINT64>, 4> rejectedPlacedFormats{};
 
         bool IsFormatRejected(DXGI_FORMAT fmt) const noexcept;
@@ -1048,6 +1073,23 @@ void UploadPartialResidentUmaMipsCoherency(
     HRESULT (*reuploadFn)(void*, ID3D12Device&, ID3D12Resource&, const D3D12_RESOURCE_DESC&, const void*) noexcept,
     void* reuploadCtx,
     bool* outReuploaded = nullptr) noexcept;
+
+void RecordTex1dTraceSample(
+    bool placed,
+    bool ok,
+    const char* stage,
+    UINT resDim,
+    UINT64 width,
+    UINT height,
+    UINT16 slices,
+    UINT16 mips,
+    UINT resFmt,
+    UINT viewFmt,
+    UINT rawLayout,
+    UINT resolvedLayout,
+    HRESULT hr) noexcept;
+
+void AppendTex1dTelemetrySummary(std::string& out) noexcept;
 
 } // namespace srv_backing
 

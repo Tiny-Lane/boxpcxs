@@ -2,6 +2,7 @@
 #include "translated_pso_internal.h"
 #include "translated_root_signature_cache.h"
 #include "pipeline_cache_file.h"
+#include "../scarlett_pipeline_binding.h"
 #include "../../common/pc_compat_config.h"
 #include "../../common/runtime_context.h"
 #include "../../common/win32_file_path.h"
@@ -58,6 +59,33 @@ using Microsoft::WRL::ComPtr;
 using Clock = pso_internal::Clock;
 using pso_internal::PipelineNameHash;
 using pc_compat::runtime_context::IsTestProcess;
+
+std::atomic<uint64_t> g_psoLruClockMs{0ull};
+
+constexpr uint64_t kDefaultColdPsoLruIdleMs = 20000ull;
+constexpr uint64_t kMinColdPsoLruIdleMs = 1000ull;
+constexpr uint64_t kMaxColdPsoLruIdleMs = 300000ull;
+constexpr uint64_t kDefaultColdPsoLruIdleFrames = 30ull;
+constexpr uint64_t kMinColdPsoLruIdleFrames = 1ull;
+constexpr uint64_t kMaxColdPsoLruIdleFrames = 10000ull;
+constexpr uint64_t kDefaultColdTemplateIdleFrames = 20ull;
+constexpr size_t kDefaultColdPsoLruMinResident = 64u;
+constexpr size_t kMaxColdPsoLruMinResident = 4096u;
+
+uint64_t ReadClampedEnvU64(const wchar_t* name, uint64_t defaultVal, uint64_t minVal, uint64_t maxVal) noexcept
+{
+    wchar_t buf[32]{};
+    const DWORD len = GetEnvironmentVariableW(name, buf, static_cast<DWORD>(std::size(buf)));
+    if (len == 0u || len >= std::size(buf)) {
+        return defaultVal;
+    }
+    wchar_t* end = nullptr;
+    const unsigned long long parsed = std::wcstoull(buf, &end, 10);
+    if (end == buf) {
+        return defaultVal;
+    }
+    return (std::min)((std::max)(static_cast<uint64_t>(parsed), minVal), maxVal);
+}
 
 constexpr size_t kMaxWarmGfxPairs = 8192u;
 constexpr size_t kMaxWarmGfxFileBytes = 2u * 1024u * 1024u;
@@ -121,12 +149,14 @@ bool IsStaticSamplerDiskCacheAllowedForVendor(uint32_t vendorId) noexcept
 // Configurable read-only ID3D12PipelineLibrary1 shard count. Spreading loads
 // across multiple read-only libraries created over the same mapped snapshot
 // bytes avoids single-library driver mutex serialization during startup prewarm.
-// Small snapshots (< 4 MiB) stay single-shard; large snapshots (>= 256 MiB)
-// cap auto sharding to 2 to avoid multi-GiB driver library commit duplication,
-// and all read-only shards are released automatically once prewarm goes idle.
+// Small snapshots (< 4 MiB) and very large snapshots (>= 256 MiB) stay
+// single-shard by default to avoid multi-hundred-MiB driver library commit
+// duplication, and idle shards / dormant primary libraries are released once
+// startup loading subsides.
 constexpr size_t kMinPayloadBytesForAutoShards = 4u * 1024u * 1024u;
-constexpr size_t kLargePayloadBytesForTwoShardCap = 256u * 1024u * 1024u;
+constexpr size_t kLargePayloadBytesForSingleShard = 256u * 1024u * 1024u;
 constexpr uint64_t kReadOnlyShardIdleReleaseMs = 5000ull;
+constexpr uint64_t kPrimaryLibraryIdleReleaseMs = 3000ull;
 
 uint32_t ResolveConfiguredLibraryShardCount(size_t payloadBytes) noexcept
 {
@@ -166,8 +196,8 @@ uint32_t ResolveConfiguredLibraryShardCount(size_t payloadBytes) noexcept
     if (payloadBytes < kMinPayloadBytesForAutoShards) {
         return 1u;
     }
-    if (payloadBytes >= kLargePayloadBytesForTwoShardCap) {
-        return (std::min)(policy.autoDefault, 2u);
+    if (payloadBytes >= kLargePayloadBytesForSingleShard) {
+        return 1u;
     }
     return policy.autoDefault;
 }
@@ -723,9 +753,13 @@ struct TranslatedPipelineLibrary::Impl {
         ComPtr<ID3D12PipelineLibrary1> owner;
     };
 
-    // Declaration order is safety-critical: D3D12 borrows the mapped snapshot
-    // memory for the lifetime of library and readOnlyShards, so snapshot MUST
-    // be declared before them so it is unmapped AFTER they are released.
+    // Declaration order is safety-critical:
+    // 1. device1 outlives snapshot and libraries (matching D3D12 child lifetime)
+    //    so a dormant primary library can be transparently reopened on demand.
+    // 2. D3D12 borrows the mapped snapshot memory for the lifetime of library
+    //    and readOnlyShards, so snapshot MUST be declared before them so it is
+    //    unmapped AFTER they are released.
+    ComPtr<ID3D12Device1> device1;
     std::unique_ptr<MappedFile> snapshot;
     ComPtr<ID3D12PipelineLibrary1> library;
     std::unique_ptr<LazyReadOnlyShard[]> readOnlyShards;
@@ -734,6 +768,10 @@ struct TranslatedPipelineLibrary::Impl {
     std::atomic<uint32_t> activeLibraryLoads{0u};
     std::atomic<uint32_t> materializedShardCount{1u};
     std::atomic<uint64_t> lastReadOnlyShardUseMs{0ull};
+    std::atomic<uint64_t> lastLibraryUseMs{0ull};
+    std::atomic<bool> snapshotPublishedOnDisk{false};
+    std::atomic<bool> primaryLibraryDormant{false};
+    std::atomic<uint32_t> pendingStoreCount{0u};
     std::shared_mutex libraryMutex;
     std::array<LoadShard, 128> loadShards;
     std::unordered_set<std::wstring, PipelineNameHash, std::equal_to<>> names;
@@ -741,7 +779,7 @@ struct TranslatedPipelineLibrary::Impl {
     std::unordered_map<std::wstring, ComPtr<ID3D12PipelineState>, PipelineNameHash, std::equal_to<>> pendingStores;
     uint64_t generation = 0; // Protected by libraryMutex.
     std::mutex saveMutex;
-    uint64_t savedGeneration = 0; // Protected by saveMutex.
+    std::atomic<uint64_t> savedGeneration{0}; // Written under saveMutex or exclusive libraryMutex (fallback reset).
     Clock::time_point lastSaveAttempt = Clock::time_point::min();
     std::atomic<uint64_t> loadedCount{0};
     std::atomic<uint64_t> storedCount{0};
@@ -763,6 +801,8 @@ struct TranslatedPipelineLibrary::Impl {
     AtomicStageTiming cacheLoadTiming;
     AtomicStageTiming coldCompileTiming;
     AtomicStageTiming memoryThrottleTiming;
+    std::mutex idleTrimHooksMutex;
+    std::vector<std::pair<const void*, IdleTrimHook>> idleTrimHooks;
     WarmPipelineUsageBook warmCompute;
     WarmPipelineUsageBook slowCompute;
 
@@ -809,11 +849,13 @@ struct TranslatedPipelineLibrary::Impl {
         slowCompute.path = path.parent_path() / L"slow_compute_psos.txt";
         warmCompute.Load();
         slowCompute.Load();
-        ComPtr<ID3D12Device1> device1;
-        status = device->QueryInterface(IID_PPV_ARGS(device1.GetAddressOf()));
+        ComPtr<ID3D12Device1> queriedDevice1;
+        status = device->QueryInterface(IID_PPV_ARGS(queriedDevice1.GetAddressOf()));
         if (FAILED(status)) {
             return;
         }
+        device1 = queriedDevice1;
+        lastLibraryUseMs.store(GetTickCount64(), std::memory_order_relaxed);
         if (openExisting) {
             snapshot = OpenSnapshot(path);
         }
@@ -826,6 +868,7 @@ struct TranslatedPipelineLibrary::Impl {
                 status = device1->CreatePipelineLibrary(payload, bytes, IID_PPV_ARGS(library.GetAddressOf()));
                 if (SUCCEEDED(status)) {
                     warmOnDisk = true;
+                    snapshotPublishedOnDisk.store(true, std::memory_order_release);
                     blobBytes.store(bytes, std::memory_order_relaxed);
                     // Defer creating extra read-only ID3D12PipelineLibrary1 shards
                     // until concurrent Load*Pipeline contention occurs, avoiding
@@ -871,15 +914,18 @@ struct TranslatedPipelineLibrary::Impl {
         if (slot.failed.load(std::memory_order_relaxed)) {
             return nullptr;
         }
-        ComPtr<ID3D12Device1> device1;
-        if (FAILED(library->GetDevice(IID_PPV_ARGS(device1.GetAddressOf()))) || !device1) {
+        ComPtr<ID3D12Device1> shardDevice1 = device1;
+        if (!shardDevice1 && library) {
+            (void)library->GetDevice(IID_PPV_ARGS(shardDevice1.GetAddressOf()));
+        }
+        if (!shardDevice1) {
             slot.failed.store(true, std::memory_order_release);
             return nullptr;
         }
         const auto* payload = snapshot->data + sizeof(PipelineCacheHeader);
         const size_t bytes = snapshot->size - sizeof(PipelineCacheHeader);
         ComPtr<ID3D12PipelineLibrary1> shardLib;
-        if (SUCCEEDED(device1->CreatePipelineLibrary(
+        if (SUCCEEDED(shardDevice1->CreatePipelineLibrary(
                 payload, bytes, IID_PPV_ARGS(shardLib.GetAddressOf()))) &&
             shardLib) {
             ID3D12PipelineLibrary1* raw = shardLib.Get();
@@ -942,9 +988,171 @@ struct TranslatedPipelineLibrary::Impl {
                 }
             }
         }
-        materializedShardCount.store(1u, std::memory_order_release);
+        materializedShardCount.store(library ? 1u : 0u, std::memory_order_release);
         lock.unlock();
         released.clear();
+    }
+
+    // Caller must hold libraryMutex exclusively. Reopens the primary library
+    // from the on-disk .psolib snapshot if it was previously released while idle.
+    HRESULT EnsurePrimaryLibraryLocked() noexcept
+    {
+        if (library) {
+            return S_OK;
+        }
+        if (!device1) {
+            return E_FAIL;
+        }
+        if (snapshotPublishedOnDisk.load(std::memory_order_acquire) && !path.empty()) {
+            std::unique_ptr<MappedFile> newSnap = OpenSnapshot(path);
+            if (newSnap) {
+                PipelineCacheHeader saved{};
+                std::memcpy(&saved, newSnap->data, sizeof(saved));
+                const auto* payload = newSnap->data + sizeof(saved);
+                const size_t bytes = newSnap->size - sizeof(saved);
+                if (ValidateStablePipelineCache(saved, header, payload, bytes)) {
+                    ComPtr<ID3D12PipelineLibrary1> newLib;
+                    const HRESULT hr = device1->CreatePipelineLibrary(
+                        payload, bytes, IID_PPV_ARGS(newLib.GetAddressOf()));
+                    if (SUCCEEDED(hr) && newLib) {
+                        snapshot = std::move(newSnap);
+                        library = std::move(newLib);
+                        primaryLibraryDormant.store(false, std::memory_order_release);
+                        materializedShardCount.store(1u, std::memory_order_release);
+                        blobBytes.store(bytes, std::memory_order_relaxed);
+                        lastLibraryUseMs.store(GetTickCount64(), std::memory_order_relaxed);
+                        return S_OK;
+                    }
+                }
+            }
+        }
+        ComPtr<ID3D12PipelineLibrary1> emptyLib;
+        const HRESULT hr = device1->CreatePipelineLibrary(
+            nullptr, 0, IID_PPV_ARGS(emptyLib.GetAddressOf()));
+        if (SUCCEEDED(hr) && emptyLib) {
+            snapshot.reset();
+            library = std::move(emptyLib);
+            names.clear();
+            generation = 0u;
+            savedGeneration.store(0u, std::memory_order_release);
+            snapshotPublishedOnDisk.store(false, std::memory_order_release);
+            blobBytes.store(0u, std::memory_order_relaxed);
+            primaryLibraryDormant.store(false, std::memory_order_release);
+            materializedShardCount.store(1u, std::memory_order_release);
+            lastLibraryUseMs.store(GetTickCount64(), std::memory_order_relaxed);
+        }
+        return hr;
+    }
+
+    [[nodiscard]] bool IsDirtyAndIdleForDormancy() noexcept
+    {
+        if (FAILED(status) || !device1 || path.empty() ||
+            primaryLibraryDormant.load(std::memory_order_acquire)) {
+            return false;
+        }
+        if (activeLibraryLoads.load(std::memory_order_acquire) != 0u ||
+            pendingStoreCount.load(std::memory_order_acquire) != 0u) {
+            return false;
+        }
+        const uint64_t lastUse = lastLibraryUseMs.load(std::memory_order_relaxed);
+        const uint64_t nowMs = GetTickCount64();
+        if (lastUse != 0ull && nowMs >= lastUse &&
+            (nowMs - lastUse) < kPrimaryLibraryIdleReleaseMs) {
+            return false;
+        }
+        std::unique_lock<std::mutex> saveLock(saveMutex, std::try_to_lock);
+        if (!saveLock.owns_lock()) {
+            return false;
+        }
+        std::shared_lock<std::shared_mutex> libLock(libraryMutex, std::try_to_lock);
+        if (!libLock.owns_lock()) {
+            return false;
+        }
+        return library != nullptr &&
+            generation != savedGeneration.load(std::memory_order_acquire);
+    }
+
+    // Releases the primary ID3D12PipelineLibrary1 and mapped .psolib snapshot
+    // once all startup PSO loading has gone idle and no unsaved stores remain.
+    // D3D12 pipeline state objects loaded from a library are independent of the
+    // library's lifetime; any later disk miss transparently reopens the snapshot.
+    void TrimIdlePrimaryLibrary(bool force) noexcept
+    {
+        if (FAILED(status) || !device1 || path.empty() ||
+            !snapshotPublishedOnDisk.load(std::memory_order_acquire) ||
+            primaryLibraryDormant.load(std::memory_order_acquire)) {
+            return;
+        }
+        if (!force) {
+            if (activeLibraryLoads.load(std::memory_order_acquire) != 0u ||
+                pendingStoreCount.load(std::memory_order_acquire) != 0u) {
+                return;
+            }
+            const uint64_t lastUse = lastLibraryUseMs.load(std::memory_order_relaxed);
+            const uint64_t nowMs = GetTickCount64();
+            if (lastUse != 0ull && nowMs >= lastUse &&
+                (nowMs - lastUse) < kPrimaryLibraryIdleReleaseMs) {
+                return;
+            }
+        }
+        // Canonical lock order matches Save(): saveMutex -> libraryMutex -> pendingStoresMutex.
+        std::unique_lock<std::mutex> saveLock(saveMutex, std::defer_lock);
+        if (force) {
+            saveLock.lock();
+        } else if (!saveLock.try_lock()) {
+            return;
+        }
+        std::unique_lock<std::shared_mutex> libLock(libraryMutex, std::defer_lock);
+        if (force) {
+            libLock.lock();
+        } else if (!libLock.try_lock()) {
+            return;
+        }
+        if (!library || !snapshotPublishedOnDisk.load(std::memory_order_acquire) ||
+            generation != savedGeneration.load(std::memory_order_acquire)) {
+            return;
+        }
+        if (!force && activeLibraryLoads.load(std::memory_order_acquire) != 0u) {
+            return;
+        }
+        {
+            const std::lock_guard pendingLock(pendingStoresMutex);
+            if (!pendingStores.empty()) {
+                return;
+            }
+        }
+        std::vector<ComPtr<ID3D12PipelineLibrary1>> releasedLibs;
+        try {
+            releasedLibs.reserve(configuredShardCount);
+        } catch (...) {
+        }
+        if (readOnlyShards && configuredShardCount > 1u) {
+            for (uint32_t i = 0u; i + 1u < configuredShardCount; ++i) {
+                auto& slot = readOnlyShards[i];
+                slot.ptr.store(nullptr, std::memory_order_release);
+                slot.failed.store(false, std::memory_order_release);
+                if (slot.owner) {
+                    try {
+                        releasedLibs.push_back(std::move(slot.owner));
+                    } catch (...) {
+                        slot.owner.Reset();
+                    }
+                }
+            }
+        }
+        try {
+            releasedLibs.push_back(std::move(library));
+        } catch (...) {
+            library.Reset();
+        }
+        std::unique_ptr<MappedFile> releasedSnapshot = std::move(snapshot);
+        primaryLibraryDormant.store(true, std::memory_order_release);
+        materializedShardCount.store(0u, std::memory_order_release);
+        libLock.unlock();
+        saveLock.unlock();
+        // Release every ID3D12PipelineLibrary1 BEFORE unmapping the borrowed snapshot.
+        releasedLibs.clear();
+        releasedSnapshot.reset();
     }
 
     void InsertDedupPsoLocked(
@@ -1073,10 +1281,26 @@ struct TranslatedPipelineLibrary::Impl {
         }
         HRESULT hr = E_INVALIDARG;
         {
-            const std::shared_lock libraryLock(libraryMutex);
-            if (!snapshot && !names.contains(key)) {
+            std::shared_lock<std::shared_mutex> libraryLock(libraryMutex);
+            bool reopenFailed = false;
+            for (int reopenAttempt = 0; !library && reopenAttempt < 2; ++reopenAttempt) {
+                if (!snapshotPublishedOnDisk.load(std::memory_order_acquire) && !names.contains(key)) {
+                    break;
+                }
+                libraryLock.unlock();
+                {
+                    const std::unique_lock<std::shared_mutex> reopenLock(libraryMutex);
+                    if (FAILED(EnsurePrimaryLibraryLocked())) {
+                        reopenFailed = true;
+                        break;
+                    }
+                }
+                libraryLock.lock();
+            }
+            if (reopenFailed || !library || (!snapshot && !names.contains(key))) {
                 hr = E_INVALIDARG;
             } else {
+                lastLibraryUseMs.store(GetTickCount64(), std::memory_order_relaxed);
                 struct ActiveLoadGuard {
                     std::atomic<uint32_t>& counter;
                     uint32_t concurrency = 1u;
@@ -1152,6 +1376,13 @@ struct TranslatedPipelineLibrary::Impl {
     // libraryMutex must be held exclusively by the caller.
     HRESULT StoreLocked(const wchar_t* name, ID3D12PipelineState* pso)
     {
+        if (!library) {
+            const HRESULT reopenHr = EnsurePrimaryLibraryLocked();
+            if (FAILED(reopenHr) || !library) {
+                return FAILED(reopenHr) ? reopenHr : E_FAIL;
+            }
+        }
+        lastLibraryUseMs.store(GetTickCount64(), std::memory_order_relaxed);
         const auto [entry, inserted] = names.emplace(name);
         if (!inserted) return S_FALSE;
         const HRESULT hr = library->StorePipeline(name, pso);
@@ -1170,15 +1401,24 @@ struct TranslatedPipelineLibrary::Impl {
     void DrainPendingStores() noexcept
     try
     {
+        if (pendingStoreCount.load(std::memory_order_acquire) == 0u) {
+            return;
+        }
         decltype(pendingStores) pending;
         {
-            const std::lock_guard lock(pendingStoresMutex);
-            pending.swap(pendingStores);
-        }
-        if (pending.empty()) return;
-        const std::unique_lock lock(libraryMutex);
-        for (const auto& [name, pso] : pending) {
-            (void)StoreLocked(name.c_str(), pso.Get());
+            // Canonical lock order: saveMutex -> libraryMutex -> pendingStoresMutex.
+            // Holding libraryMutex across pop + StoreLocked prevents Save() or
+            // TrimIdlePrimaryLibrary() from observing an empty pending queue
+            // before popped entries are committed into library/generation.
+            const std::unique_lock<std::shared_mutex> lock(libraryMutex);
+            {
+                const std::lock_guard pendingLock(pendingStoresMutex);
+                pending.swap(pendingStores);
+                pendingStoreCount.store(0u, std::memory_order_release);
+            }
+            for (const auto& [name, pso] : pending) {
+                (void)StoreLocked(name.c_str(), pso.Get());
+            }
         }
     }
     catch (...) {
@@ -1210,15 +1450,32 @@ struct TranslatedPipelineLibrary::Impl {
         }
         SIZE_T initialBytes = 0u;
         {
-            const std::shared_lock libraryLock(libraryMutex);
-            if (!forceRewrite && generation == savedGeneration) {
+            std::shared_lock<std::shared_mutex> libraryLock(libraryMutex);
+            if (!forceRewrite && generation == savedGeneration.load(std::memory_order_acquire)) {
                 if (warmHr == S_OK) {
                     lastSaveAttempt = now;
                 }
                 return warmHr;
             }
-            lastSaveAttempt = now;
-            initialBytes = library->GetSerializedSize();
+            if (!library) {
+                libraryLock.unlock();
+                const std::unique_lock<std::shared_mutex> reopenLock(libraryMutex);
+                const HRESULT reopenHr = EnsurePrimaryLibraryLocked();
+                if (FAILED(reopenHr) || !library) {
+                    return FAILED(reopenHr) ? reopenHr : E_FAIL;
+                }
+                if (!forceRewrite && generation == savedGeneration.load(std::memory_order_acquire)) {
+                    if (warmHr == S_OK) {
+                        lastSaveAttempt = now;
+                    }
+                    return warmHr;
+                }
+                lastSaveAttempt = now;
+                initialBytes = library->GetSerializedSize();
+            } else {
+                lastSaveAttempt = now;
+                initialBytes = library->GetSerializedSize();
+            }
         }
         if (!initialBytes || initialBytes > (std::numeric_limits<size_t>::max)() - sizeof(saved) ||
             initialBytes > static_cast<uint64_t>((std::numeric_limits<LONGLONG>::max)()) - sizeof(saved)) {
@@ -1274,7 +1531,8 @@ struct TranslatedPipelineLibrary::Impl {
                 SIZE_T neededBytes = 0u;
                 {
                     const std::shared_lock libraryLock(libraryMutex);
-                    if (!forceRewrite && generation == savedGeneration) return warmHr;
+                    if (!forceRewrite && generation == savedGeneration.load(std::memory_order_acquire)) return warmHr;
+                    if (!library) return E_FAIL;
                     neededBytes = library->GetSerializedSize();
                     if (neededBytes == allocatedBytes || attempt == 2) {
                         if (neededBytes != allocatedBytes) {
@@ -1307,7 +1565,8 @@ struct TranslatedPipelineLibrary::Impl {
             return hr;
         }
         temp.ownsFile = false;
-        savedGeneration = writtenGeneration;
+        savedGeneration.store(writtenGeneration, std::memory_order_release);
+        snapshotPublishedOnDisk.store(true, std::memory_order_release);
         blobBytes.store(saved.payloadBytes, std::memory_order_relaxed);
         saveCount.fetch_add(1, std::memory_order_relaxed);
         return S_OK;
@@ -1529,6 +1788,9 @@ try
     {
         const std::lock_guard pendingLock(impl_->pendingStoresMutex);
         inserted = impl_->pendingStores.try_emplace(std::wstring(name), pso).second;
+        if (inserted) {
+            impl_->pendingStoreCount.fetch_add(1u, std::memory_order_release);
+        }
     }
     return inserted ? S_OK : S_FALSE;
 }
@@ -1605,13 +1867,192 @@ void TranslatedPipelineLibrary::NoteSlowCompute(const std::array<uint8_t, 32>& s
 try { impl_->slowCompute.Note(ComputeUsageKey(sha)); }
 catch (...) {}
 
+void TranslatedPipelineLibrary::RegisterIdleTrimHook(const void* tag, IdleTrimHook hook) noexcept
+try
+{
+    if (!tag || !hook) {
+        return;
+    }
+    const std::lock_guard lock(impl_->idleTrimHooksMutex);
+    for (auto& entry : impl_->idleTrimHooks) {
+        if (entry.first == tag) {
+            entry.second = std::move(hook);
+            return;
+        }
+    }
+    impl_->idleTrimHooks.emplace_back(tag, std::move(hook));
+}
+catch (...) {
+}
+
+void TranslatedPipelineLibrary::UnregisterIdleTrimHook(const void* tag) noexcept
+{
+    if (!tag) {
+        return;
+    }
+    const std::lock_guard lock(impl_->idleTrimHooksMutex);
+    auto& hooks = impl_->idleTrimHooks;
+    hooks.erase(
+        std::remove_if(hooks.begin(), hooks.end(),
+            [tag](const auto& entry) { return entry.first == tag; }),
+        hooks.end());
+}
+
+bool TranslatedPipelineLibrary::HasIdleTrimHook(const void* tag) const noexcept
+{
+    if (!tag) {
+        return false;
+    }
+    const std::lock_guard lock(impl_->idleTrimHooksMutex);
+    for (const auto& entry : impl_->idleTrimHooks) {
+        if (entry.first == tag) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void TranslatedPipelineLibrary::SaveUsageHistory() noexcept
 {
     (void)impl_->warmCompute.Save();
     (void)impl_->slowCompute.Save();
     impl_->DrainPendingStores();
-    impl_->TrimIdleReadOnlyShards(/*force=*/false);
+    // Flush dirty stores on the background saver thread once loads settle so
+    // TrimIdlePrimaryLibrary sees generation == savedGeneration and releases
+    // the multi-hundred-MiB primary ID3D12PipelineLibrary1 + .psolib mapping.
+    if (impl_->IsDirtyAndIdleForDormancy()) {
+        (void)impl_->Save(/*force=*/false);
+    }
+    TrimIdleState(/*force=*/false);
+}
+
+void TranslatedPipelineLibrary::TrimIdleState(bool force) noexcept
+{
+    const uint64_t nowMs = GetTickCount64();
+    AdvancePsoLruClockMs(nowMs);
+    // Sync 3D-frame LRU threshold before firing eviction hooks so registry
+    // EvictColdOverlays observes the active runtime policy.
+    (void)ColdPsoLruIdleThresholdFrames();
+    // Commit pending stores before running eviction hooks so every compiled PSO
+    // is safely retained inside ID3D12PipelineLibrary1 / .psolib before any cold
+    // slot releases its live ID3D12PipelineState reference.
+    impl_->DrainPendingStores();
+    if (SUCCEEDED(impl_->status)) {
+        std::vector<IdleTrimHook> hooksSnapshot;
+        try {
+            const std::lock_guard lock(impl_->idleTrimHooksMutex);
+            hooksSnapshot.reserve(impl_->idleTrimHooks.size());
+            for (const auto& entry : impl_->idleTrimHooks) {
+                if (entry.second) {
+                    hooksSnapshot.push_back(entry.second);
+                }
+            }
+        } catch (...) {
+        }
+        for (const auto& hook : hooksSnapshot) {
+            try {
+                hook(nowMs, force);
+            } catch (...) {
+            }
+        }
+    }
+    impl_->TrimIdleReadOnlyShards(force);
+    impl_->TrimIdlePrimaryLibrary(force);
     impl_->PruneUnreferencedDedupPsos();
+}
+
+bool TranslatedPipelineLibrary::IsPrimaryLibraryDormant() const noexcept
+{
+    return impl_->primaryLibraryDormant.load(std::memory_order_acquire);
+}
+
+void AdvancePsoLruClockMs(uint64_t nowMs) noexcept
+{
+    if (nowMs != 0ull) {
+        g_psoLruClockMs.store(nowMs, std::memory_order_relaxed);
+    }
+}
+
+uint64_t CurrentPsoLruClockMs() noexcept
+{
+    const uint64_t cached = g_psoLruClockMs.load(std::memory_order_relaxed);
+    return cached != 0ull ? cached : GetTickCount64();
+}
+
+void ObservePsoLruFrame3d(uint64_t scene3dFrame) noexcept
+{
+    pc_compat::scarlett_pipeline::ObservePsoLruFrame3d(scene3dFrame);
+}
+
+void SetPsoLruFrame3dForTest(uint64_t scene3dFrame) noexcept
+{
+    pc_compat::scarlett_pipeline::SetPsoLruFrame3dForTest(scene3dFrame);
+}
+
+uint64_t CurrentPsoLruFrame3d() noexcept
+{
+    return pc_compat::scarlett_pipeline::CurrentPsoLruFrame3d();
+}
+
+bool ColdPsoLruEvictionEnabled() noexcept
+{
+    if (IsTestProcess()) {
+        return pso_internal::ReadDefaultEnabledEnvBool(L"PC_COMPAT_D3D12_PSO_LRU_EVICT");
+    }
+    static const bool enabled =
+        pso_internal::ReadDefaultEnabledEnvBool(L"PC_COMPAT_D3D12_PSO_LRU_EVICT");
+    return enabled;
+}
+
+uint64_t ColdPsoLruIdleThresholdMs() noexcept
+{
+    if (IsTestProcess()) {
+        return ReadClampedEnvU64(
+            L"PC_COMPAT_D3D12_PSO_LRU_IDLE_MS",
+            kDefaultColdPsoLruIdleMs, kMinColdPsoLruIdleMs, kMaxColdPsoLruIdleMs);
+    }
+    static const uint64_t cached = ReadClampedEnvU64(
+        L"PC_COMPAT_D3D12_PSO_LRU_IDLE_MS",
+        kDefaultColdPsoLruIdleMs, kMinColdPsoLruIdleMs, kMaxColdPsoLruIdleMs);
+    return cached;
+}
+
+uint64_t ColdPsoLruIdleThresholdFrames() noexcept
+{
+    if (IsTestProcess()) {
+        const uint64_t val = ReadClampedEnvU64(
+            L"PC_COMPAT_D3D12_PSO_LRU_IDLE_FRAMES",
+            kDefaultColdPsoLruIdleFrames, kMinColdPsoLruIdleFrames, kMaxColdPsoLruIdleFrames);
+        pc_compat::scarlett_pipeline::SetPsoLruIdleThresholdFrames(val);
+        return val;
+    }
+    static const uint64_t cached = []() noexcept {
+        const uint64_t val = ReadClampedEnvU64(
+            L"PC_COMPAT_D3D12_PSO_LRU_IDLE_FRAMES",
+            kDefaultColdPsoLruIdleFrames, kMinColdPsoLruIdleFrames, kMaxColdPsoLruIdleFrames);
+        pc_compat::scarlett_pipeline::SetPsoLruIdleThresholdFrames(val);
+        return val;
+    }();
+    return cached;
+}
+
+uint64_t ColdTemplateIdleThresholdFrames() noexcept
+{
+    const uint64_t psoFrames = ColdPsoLruIdleThresholdFrames();
+    return (std::min)(kDefaultColdTemplateIdleFrames, psoFrames);
+}
+
+size_t ColdPsoLruMinResidentSlots() noexcept
+{
+    if (IsTestProcess()) {
+        return static_cast<size_t>(ReadClampedEnvU64(
+            L"PC_COMPAT_D3D12_PSO_LRU_MIN_RESIDENT",
+            kDefaultColdPsoLruMinResident, 0ull, kMaxColdPsoLruMinResident));
+    }
+    static const size_t cached = static_cast<size_t>(ReadClampedEnvU64(
+        L"PC_COMPAT_D3D12_PSO_LRU_MIN_RESIDENT",
+        kDefaultColdPsoLruMinResident, 0ull, kMaxColdPsoLruMinResident));
+    return cached;
 }
 
 } // namespace pc_compat::translated_shader_cache

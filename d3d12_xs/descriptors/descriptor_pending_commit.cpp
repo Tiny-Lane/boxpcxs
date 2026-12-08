@@ -1,5 +1,8 @@
 #include "../scarlett_descriptor_bridge.h"
+#include "../scarlett_vram_budget.h"
 #include "../core/translated_gfx/direct_bindless_shadow_sync.h"
+#include "../memory/scarlett_mapped_identity.h"
+#include "../uma_upload/uma_upload_memory.h"
 
 namespace pc_compat {
 
@@ -125,7 +128,8 @@ ScarlettDescriptorBridge::InstallResolvedSlotViewLocked(
     bool unordered, const D3D12_SHADER_RESOURCE_VIEW_DESC* srv,
     const D3D12_UNORDERED_ACCESS_VIEW_DESC* uav, CbvSnapshotPtr cbvSnapshot,
     UINT64 cbvTitleAddr, UINT cbvTitleSize, uint64_t cbvContentHash,
-    const UavShadowEntry* shadow, BufferViewProjection projection) const noexcept
+    const UavShadowEntry* shadow, BufferViewProjection projection,
+    UINT64 umaBackingTitleVa) const noexcept
 {
     heap.InvalidateWriteMemo(slot);
     const bool addressOnlySrv = !unordered && srv &&
@@ -137,6 +141,7 @@ ScarlettDescriptorBridge::InstallResolvedSlotViewLocked(
             view->resource = resource;
             view->counter = counter;
             view->projection = projection;
+            view->umaBackingTitleVa = umaBackingTitleVa;
             if (shadow) {
                 SetNativeViewShadowSource(*view, *shadow);
             }
@@ -197,18 +202,19 @@ bool ScarlettDescriptorBridge::CommitCachedMirrorTokenToNativeSlot(Heap& heap, U
     D3D12_SHADER_RESOURCE_VIEW_DESC nullDeferredSrv{};
     bool hasNullDeferredSrv = false;
     UINT64 deferredTitleAddr = 0ull;
+    HRESULT preMatDeferredHr = S_OK;
     bool preMatDeferredOk = false;
     uint64_t deferredEvictEpoch = 0ull;
     if (isDeferredUmaTex) {
         deferredEvictEpoch = deferredTexEvictEpoch_.load(std::memory_order_acquire);
         preMatDeferredOk = PreMaterializeDeferredUmaTexToken(
-            realTok, preMatDeferredRes, preMatDeferredSrv, &deferredTitleAddr, /*allowCreate=*/false);
+            realTok, preMatDeferredRes, preMatDeferredSrv, &deferredTitleAddr, /*allowCreate=*/false, &preMatDeferredHr);
         if (!preMatDeferredOk && allowDeferredTexCreate) {
             if (outAttemptedDeferredCreate) {
                 *outAttemptedDeferredCreate = true;
             }
             preMatDeferredOk = PreMaterializeDeferredUmaTexToken(
-                realTok, preMatDeferredRes, preMatDeferredSrv, &deferredTitleAddr, /*allowCreate=*/true);
+                realTok, preMatDeferredRes, preMatDeferredSrv, &deferredTitleAddr, /*allowCreate=*/true, &preMatDeferredHr);
         }
         if (preMatDeferredOk &&
             deferredTexEvictEpoch_.load(std::memory_order_acquire) != deferredEvictEpoch) {
@@ -293,10 +299,12 @@ bool ScarlettDescriptorBridge::CommitCachedMirrorTokenToNativeSlot(Heap& heap, U
         heap.InvalidateWriteMemo(slot);
         if (isDeferredUmaTex) {
             UpdateSlotShadowLocked(heap, slot, UavShadowEntry{});
+            bool noAccessDeferredRetry = false;
             if (preMatDeferredOk && preMatDeferredRes) {
                 WriteDeferredSrvToSlotLocked(heap, slot, preMatDeferredRes.Get(), preMatDeferredSrv);
                 displacedView = InstallResolvedSlotViewLocked(
-                    heap, slot, preMatDeferredRes.Get(), nullptr, false, &preMatDeferredSrv);
+                    heap, slot, preMatDeferredRes.Get(), nullptr, false, &preMatDeferredSrv,
+                    nullptr, {}, 0ull, 0u, 0ull, nullptr, {}, deferredTitleAddr);
                 PublishPendingMirrorSigLocked(heap, slot, mirrorSig, true);
                 heap.ClearDeferredTexPending(slot);
             } else if (hasNullDeferredSrv) {
@@ -311,6 +319,12 @@ bool ScarlettDescriptorBridge::CommitCachedMirrorTokenToNativeSlot(Heap& heap, U
                 } else {
                     PublishPendingMirrorSigLocked(heap, slot, mirrorSig, false);
                     heap.ClearDeferredTexPending(slot);
+                    if (copyVisible &&
+                        preMatDeferredHr == HRESULT_FROM_WIN32(ERROR_NOACCESS) &&
+                        deferredTitleAddr != 0ull) {
+                        heap.SetDeferredTexNoAccess(slot);
+                        noAccessDeferredRetry = true;
+                    }
                 }
             } else {
                 committed = false;
@@ -318,7 +332,7 @@ bool ScarlettDescriptorBridge::CommitCachedMirrorTokenToNativeSlot(Heap& heap, U
             if (committed) {
                 heap.SetEncodedStride(slot, 0u);
                 heap.initialized_[slot].store(
-                    (!preMatDeferredOk && !allowDeferredTexCreate)
+                    (!preMatDeferredOk && (!allowDeferredTexCreate || noAccessDeferredRetry))
                         ? Heap::kSlotStateDeferredPlaceholder : Heap::kSlotStateNative,
                     std::memory_order_release);
             }
@@ -332,6 +346,7 @@ bool ScarlettDescriptorBridge::CommitCachedMirrorTokenToNativeSlot(Heap& heap, U
             D3D12_UNORDERED_ACCESS_VIEW_DESC matUavDesc{};
             CbvSnapshotPtr cbvSnapshot;
             BufferViewProjection projection{};
+            OverflowMatMeta commitMatMeta{};
             const D3D12_CPU_DESCRIPTOR_HANDLE matPrimary = copyVisible ? dstVis : dstStaging;
             const D3D12_CPU_DESCRIPTOR_HANDLE matStaging =
                 copyVisible ? dstStaging : D3D12_CPU_DESCRIPTOR_HANDLE{};
@@ -345,7 +360,7 @@ bool ScarlettDescriptorBridge::CommitCachedMirrorTokenToNativeSlot(Heap& heap, U
                     realTok, matPrimary, matStaging,
                     retainedRes, retainedCounter, encodedStride,
                     &shadowEntry, &matSrvDesc, false, rawHeap, rawPrimary, rawStaging, nullptr, &cbvSnapshot,
-                    nullptr, &rawTwinShadowEntry, nullptr, &matUavDesc, &projection)) {
+                    nullptr, &rawTwinShadowEntry, &commitMatMeta, &matUavDesc, &projection)) {
                 const bool unordered = effKind == kCpuMirrorKindUav || effKind == kCpuMirrorKindLazyUav;
                 UINT64 cbvTrackAddr = 0ull;
                 UINT cbvTrackSize = 0u;
@@ -359,7 +374,8 @@ bool ScarlettDescriptorBridge::CommitCachedMirrorTokenToNativeSlot(Heap& heap, U
                 displacedView = InstallResolvedSlotViewLocked(
                     heap, slot, retainedRes.Get(), retainedCounter.Get(), unordered,
                     unordered ? nullptr : &matSrvDesc, unordered ? &matUavDesc : nullptr,
-                    cbvSnapshot, cbvTrackAddr, cbvTrackSize, cbvTrackHash, &shadowEntry, projection);
+                    cbvSnapshot, cbvTrackAddr, cbvTrackSize, cbvTrackHash, &shadowEntry, projection,
+                    unordered ? 0ull : commitMatMeta.umaFallbackTitleVa);
                 if (cbvSnapshot) {
                     const auto& views = heap.ViewStripe(slot).views;
                     const auto it = views.find(slot);
@@ -401,7 +417,8 @@ bool ScarlettDescriptorBridge::CommitCachedMirrorTokenToNativeSlot(Heap& heap, U
 UINT ScarlettDescriptorBridge::DrainDeferredTexPendingLocked(Heap& heap,
                                    UINT maxCreates,
                                    LONGLONG qpcBudgetTicks,
-                                   UINT* outSynced) const noexcept
+                                   UINT* outSynced,
+                                   UINT64 maxBakeBackingBytes) const noexcept
 try
 {
     if (outSynced) {
@@ -416,7 +433,28 @@ try
     if (totalWords == 0u) {
         return 0u;
     }
-    const UINT startWord = heap.deferredTexDrainCursor_.load(std::memory_order_relaxed) % totalWords;
+    const bool bakeScoped = (maxBakeBackingBytes > 0ull);
+    const auto isBakeEligibleToken = [&](const CpuMirrorToken& tok) noexcept -> bool {
+        if (!bakeScoped) {
+            return true;
+        }
+        const CpuMirrorRecordStore* store = cpuMirrorStorePtr_.load(std::memory_order_acquire);
+        if (!store) {
+            return false;
+        }
+        const auto rec = store->Lookup(tok.view.recordId, UnpackGen(tok.kindAndGen));
+        if (!rec || rec->kind != kCpuMirrorKindDeferredUmaTex || !rec->deferredUmaTex) {
+            return false;
+        }
+        const auto& d = *rec->deferredUmaTex;
+        if (d.viewDim != D3D12_SRV_DIMENSION_TEXTURE2D) {
+            return false;
+        }
+        return d.backingBytes == 0ull || d.backingBytes <= maxBakeBackingBytes;
+    };
+    const UINT startWord = bakeScoped
+        ? 0u
+        : (heap.deferredTexDrainCursor_.load(std::memory_order_relaxed) % totalWords);
     LARGE_INTEGER startQpc{};
     if (qpcBudgetTicks > 0LL) {
         QueryPerformanceCounter(&startQpc);
@@ -540,10 +578,15 @@ try
                 ComPtr<ID3D12Resource> matRes;
                 D3D12_SHADER_RESOURCE_VIEW_DESC matSrv{};
                 UINT64 deferredTitleAddr = 0ull;
+                HRESULT matHr = S_OK;
                 uint64_t deferredEvictEpoch = deferredTexEvictEpoch_.load(std::memory_order_acquire);
                 bool matOk = PreMaterializeDeferredUmaTexToken(
-                    effTok, matRes, matSrv, &deferredTitleAddr, /*allowCreate=*/false);
+                    effTok, matRes, matSrv, &deferredTitleAddr, /*allowCreate=*/false, &matHr);
                 if (!matOk) {
+                    if (bakeScoped && !isBakeEligibleToken(effTok)) {
+                        heap.RestoreDeferredTexPendingBits(w, slotBit);
+                        continue;
+                    }
                     const bool isPriority = isPrioritySmallOrChromaToken(effTok);
                     if (createdCount >= maxCreates &&
                         (!isPriority || priorityCreatedCount >= maxPriorityCreates)) {
@@ -564,7 +607,7 @@ try
                         return;
                     }
                     matOk = PreMaterializeDeferredUmaTexToken(
-                        effTok, matRes, matSrv, &deferredTitleAddr, /*allowCreate=*/true);
+                        effTok, matRes, matSrv, &deferredTitleAddr, /*allowCreate=*/true, &matHr);
                     if (isPriority && createdCount >= maxCreates) {
                         ++priorityCreatedCount;
                     } else {
@@ -597,7 +640,8 @@ try
                     if (matOk && matRes) {
                         WriteDeferredSrvToSlotLocked(heap, slot, matRes.Get(), matSrv);
                         displacedMirrorView = InstallResolvedSlotViewLocked(
-                            heap, slot, matRes.Get(), nullptr, false, &matSrv);
+                            heap, slot, matRes.Get(), nullptr, false, &matSrv,
+                            nullptr, {}, 0ull, 0u, 0ull, nullptr, {}, deferredTitleAddr);
                         heap.SetEncodedStride(slot, 0u);
                         heap.initialized_[slot].store(Heap::kSlotStateNative, std::memory_order_release);
                         (void)heap.EnsureLastSyncedTokenSigs();
@@ -609,6 +653,9 @@ try
                         (void)heap.EnsureLastSyncedTokenSigs();
                         heap.StoreLastSyncedTokenSig(
                             slot, ComputeFailedTokenSig(mirrorSig), false, /*invalidateMirrorRo=*/false);
+                        if (matHr == HRESULT_FROM_WIN32(ERROR_NOACCESS) && deferredTitleAddr != 0ull) {
+                            heap.SetDeferredTexNoAccess(slot);
+                        }
                     }
                 }
                 displacedMirrorView.reset();
@@ -723,10 +770,15 @@ try
             ComPtr<ID3D12Resource> matRes;
             D3D12_SHADER_RESOURCE_VIEW_DESC matSrv{};
             UINT64 deferredTitleAddr = 0ull;
+            HRESULT matHr = S_OK;
             uint64_t deferredEvictEpoch = deferredTexEvictEpoch_.load(std::memory_order_acquire);
             bool matOk = PreMaterializeDeferredUmaTexToken(
-                cachedTok, matRes, matSrv, &deferredTitleAddr, /*allowCreate=*/false);
+                cachedTok, matRes, matSrv, &deferredTitleAddr, /*allowCreate=*/false, &matHr);
             if (!matOk) {
+                if (bakeScoped && !isBakeEligibleToken(cachedTok)) {
+                    heap.RestoreDeferredTexPendingBits(w, slotBit);
+                    continue;
+                }
                 const bool isPriority = isPrioritySmallOrChromaToken(cachedTok);
                 if (createdCount >= maxCreates &&
                     (!isPriority || priorityCreatedCount >= maxPriorityCreates)) {
@@ -747,7 +799,7 @@ try
                     return;
                 }
                 matOk = PreMaterializeDeferredUmaTexToken(
-                    cachedTok, matRes, matSrv, &deferredTitleAddr, /*allowCreate=*/true);
+                    cachedTok, matRes, matSrv, &deferredTitleAddr, /*allowCreate=*/true, &matHr);
                 if (isPriority && createdCount >= maxCreates) {
                     ++priorityCreatedCount;
                 } else {
@@ -792,7 +844,8 @@ try
                 if (matOk && matRes) {
                     WriteDeferredSrvToSlotLocked(heap, slot, matRes.Get(), matSrv);
                     displacedView = InstallResolvedSlotViewLocked(
-                        heap, slot, matRes.Get(), nullptr, false, &matSrv);
+                        heap, slot, matRes.Get(), nullptr, false, &matSrv,
+                        nullptr, {}, 0ull, 0u, 0ull, nullptr, {}, deferredTitleAddr);
                     heap.SetEncodedStride(slot, 0u);
                     heap.initialized_[slot].store(Heap::kSlotStateNative, std::memory_order_release);
                     PublishPendingMirrorSigLocked(heap, slot, tokSig, true);
@@ -818,6 +871,9 @@ try
                     }
                     (void)heap.EnsureLastSyncedTokenSigs();
                     heap.StoreLastSyncedTokenSig(slot, ComputeFailedTokenSig(tokSig));
+                    if (matHr == HRESULT_FROM_WIN32(ERROR_NOACCESS) && deferredTitleAddr != 0ull) {
+                        heap.SetDeferredTexNoAccess(slot);
+                    }
                 }
             }
             displacedView.reset();
@@ -870,25 +926,198 @@ catch (...) {
     return 0u;
 }
 
+UINT ScarlettDescriptorBridge::PromoteReadableNoAccessDeferredTexLocked(
+    Heap& heap, UINT maxPromotes, LONGLONG qpcBudgetTicks, bool* outCompleted) const noexcept
+try
+{
+    if (outCompleted) *outCompleted = true;
+    const UINT directSlots = heap.DirectVisibleCount();
+    if (!device_ || directSlots == 0u ||
+        heap.deferredTexNoAccessCount_.load(std::memory_order_acquire) == 0ull) {
+        return 0u;
+    }
+    std::atomic<uint64_t>* const l0BitsPtr =
+        heap.deferredTexNoAccessL0BitsPtr_.load(std::memory_order_acquire);
+    const UINT totalWords = (std::min)((directSlots + 63u) >> 6u, heap.deferredTexNoAccessWordCount_);
+    const UINT clampedL0 = (std::min)((totalWords + 63u) >> 6u, heap.deferredTexNoAccessL0WordCount_);
+    if (!l0BitsPtr || totalWords == 0u || clampedL0 == 0u) {
+        return 0u;
+    }
+    const CpuMirrorRecordStore* const store = cpuMirrorStorePtr_.load(std::memory_order_acquire);
+    if (!store) return 0u;
+    const UINT startWord = heap.deferredTexNoAccessCursor_.load(std::memory_order_relaxed) % totalWords;
+    const UINT startL0 = startWord >> 6u;
+    LARGE_INTEGER startQpc{};
+    if (qpcBudgetTicks > 0LL) {
+        QueryPerformanceCounter(&startQpc);
+    }
+    const auto checkQpcBudget = [&]() noexcept -> bool {
+        if (qpcBudgetTicks <= 0LL) return false;
+        LARGE_INTEGER nowQpc{};
+        QueryPerformanceCounter(&nowQpc);
+        return (nowQpc.QuadPart - startQpc.QuadPart) >= qpcBudgetTicks;
+    };
+    const auto isTexAddrNowReadable = [](UINT64 titleAddr) noexcept -> bool {
+        if (titleAddr < 0x10000ull) return false;
+        if (uma_upload::FastIsUmaRangeReadableZeroExcept(titleAddr, 1u)) return true;
+        const UINT64 alias = TranslateScarlettUmaAlias(titleAddr);
+        return (alias >= 0x10000ull && alias != titleAddr &&
+                uma_upload::FastIsUmaRangeReadableZeroExcept(alias, 1u));
+    };
+    UINT promoted = 0u;
+    UINT inspected = 0u;
+    bool budgetHit = false;
+    UINT nextCursorWord = startWord;
+
+    const auto scanWord = [&](UINT w) noexcept {
+        const UINT wordBase = w << 6u;
+        if (wordBase >= directSlots) return;
+        const UINT rem = directSlots - wordBase;
+        const uint64_t mask = (rem >= 64u) ? ~0ull : ((uint64_t{1} << rem) - 1ull);
+        uint64_t claimed = heap.ClaimDeferredTexNoAccessWord(w, mask);
+        uint64_t keepBits = 0ull;
+        while (claimed != 0ull) {
+            if (budgetHit) {
+                keepBits |= claimed;
+                nextCursorWord = w;
+                break;
+            }
+            const UINT bitIdx = static_cast<UINT>(std::countr_zero(claimed));
+            const uint64_t slotBit = uint64_t{1} << bitIdx;
+            claimed &= claimed - 1ull;
+            const UINT slot = wordBase + bitIdx;
+            if (heap.initialized_ && slot < heap.initializedCount_ &&
+                heap.initialized_[slot].load(std::memory_order_acquire) == Heap::kSlotStateNative) {
+                continue;
+            }
+            CpuMirrorToken defTok{};
+            bool hasDefTok = false;
+            if (Heap::PendingRawSlot* entry = heap.GetPendingRawSlot(slot)) {
+                std::shared_lock stripeLock(heap.PendingRawStripe(slot).lock);
+                if (entry->state == Heap::kPendingStateMaterializedOk &&
+                    entry->cachedMirrorToken.magic == kCpuMirrorTokenMagic &&
+                    UnpackKind(entry->cachedMirrorToken.kindAndGen) == kCpuMirrorKindDeferredUmaTex) {
+                    defTok = entry->cachedMirrorToken;
+                    hasDefTok = true;
+                }
+            }
+            if (!hasDefTok) {
+                CpuMirrorToken mirrorTok{};
+                if (ReadCpuMirrorSlotToken(heap, slot, mirrorTok) &&
+                    mirrorTok.magic == kCpuMirrorTokenMagic) {
+                    if (UnpackKind(mirrorTok.kindAndGen) == kCpuMirrorKindDeferredUmaTex) {
+                        defTok = mirrorTok;
+                        hasDefTok = true;
+                    } else if (IsPendingRawToken(mirrorTok) &&
+                               UnpackKind(mirrorTok.kindAndGen) == kCpuMirrorKindLazySrv) {
+                        CpuMirrorToken resolved{};
+                        if (ResolvePendingRawToken(mirrorTok, /*allowMaterialize=*/false, resolved, nullptr) &&
+                            resolved.magic == kCpuMirrorTokenMagic &&
+                            UnpackKind(resolved.kindAndGen) == kCpuMirrorKindDeferredUmaTex) {
+                            defTok = resolved;
+                            hasDefTok = true;
+                        }
+                    }
+                }
+            }
+            if (!hasDefTok) {
+                continue;
+            }
+            const auto rec = store->Lookup(defTok.view.recordId, UnpackGen(defTok.kindAndGen));
+            if (!rec || rec->kind != kCpuMirrorKindDeferredUmaTex || !rec->deferredUmaTex) {
+                continue;
+            }
+            const UINT64 titleAddr = rec->deferredUmaTex->titleAddr;
+            if (titleAddr == 0ull) {
+                continue;
+            }
+            if (isTexAddrNowReadable(titleAddr)) {
+                heap.SetDeferredTexPending(slot);
+                ++promoted;
+                if (maxPromotes > 0u && promoted >= maxPromotes) {
+                    keepBits |= claimed;
+                    nextCursorWord = (claimed != 0ull) ? w : ((w + 1u) % totalWords);
+                    budgetHit = true;
+                    break;
+                }
+            } else {
+                keepBits |= slotBit;
+            }
+            if ((++inspected & 63u) == 0u && checkQpcBudget()) {
+                keepBits |= claimed;
+                nextCursorWord = (claimed != 0ull) ? w : ((w + 1u) % totalWords);
+                budgetHit = true;
+                break;
+            }
+        }
+        if (keepBits != 0ull) {
+            heap.RestoreDeferredTexNoAccessBits(w, keepBits);
+        }
+    };
+
+    for (UINT pass = 0u; pass < clampedL0 && !budgetHit; ++pass) {
+        const UINT l0 = (startL0 + pass) % clampedL0;
+        uint64_t l0Bits = l0BitsPtr[l0].load(std::memory_order_acquire);
+        while (l0Bits != 0ull && !budgetHit) {
+            const UINT w = (l0 << 6u) + static_cast<UINT>(std::countr_zero(l0Bits));
+            l0Bits &= l0Bits - 1ull;
+            if (w < totalWords) {
+                scanWord(w);
+            }
+        }
+    }
+    if (budgetHit) {
+        heap.deferredTexNoAccessCursor_.store(nextCursorWord, std::memory_order_relaxed);
+        if (outCompleted) *outCompleted = false;
+    } else {
+        heap.deferredTexNoAccessCursor_.store(0u, std::memory_order_relaxed);
+    }
+    return promoted;
+}
+catch (...)
+{
+    if (outCompleted) *outCompleted = false;
+    return 0u;
+}
+
 UINT ScarlettDescriptorBridge::FlushDeferredTexturesForBake(
     ID3D12DescriptorHeap* visibleHeap, UINT maxCreates) const noexcept
 try
 {
     if (!device_ ||
-        (!HasAnyShaderVisibleDeferredTexPending() && !HasAnyShaderVisiblePendingRawDirty())) {
+        (!HasAnyShaderVisibleDeferredTexPending() &&
+         !HasAnyShaderVisibleDeferredTexNoAccess() &&
+         !HasAnyShaderVisiblePendingRawDirty())) {
         return 0u;
     }
-    constexpr UINT kDefaultBakeMaxCreates = 64u;
-    constexpr UINT kHardCapBakeMaxCreates = 192u;
-    const UINT createBudget = (maxCreates == 0u)
-        ? kDefaultBakeMaxCreates
-        : (std::min)(maxCreates, kHardCapBakeMaxCreates);
-    static const LONGLONG kBakeFlushQpcBudgetTicks = []() noexcept {
+    // Scoped two-tier composite-bake drain:
+    //   Tier 1: 2D textures <= 2 MiB (ped eyes, irises, lips, brows, phone UI, 1K skin/decals).
+    //   Tier 2: 2D textures <= 6 MiB (2K BC7 ped skin/jumpsuit/hoodie, 5.33 MiB).
+    // Excludes non-2D (3D/Cube/2DArray) and > 6 MiB 4K world textures so composite bakes
+    // always render real skin/eyes/clothing/UI on frame 1 even when steady srvTex sits near
+    // 1,760-1,790 MiB; EnforceHardSrvTextureCeiling inside srv_backing_uma_texture.cpp
+    // smoothly evicts cold prior-scene textures to enforce srvTex <= 1,800 MiB.
+    constexpr UINT kMaxBakeCreatesPerFlush = 2048u;
+    constexpr UINT64 kBakeTier1MaxBytes = 2ull * 1024ull * 1024ull;
+    constexpr UINT64 kBakeTier2MaxBytes = 6ull * 1024ull * 1024ull;
+    const bool unlimited = (maxCreates == 0u);
+    const UINT createBudget = unlimited
+        ? kMaxBakeCreatesPerFlush
+        : (std::min)(maxCreates, kMaxBakeCreatesPerFlush);
+    static const LONGLONG kBakeFlushUnlimitedQpcTicks = []() noexcept {
         LARGE_INTEGER freq{};
         QueryPerformanceFrequency(&freq);
-        // 6.0 ms hard wall-clock ceiling per one-shot composite bake flush call.
-        return (freq.QuadPart > 0) ? ((freq.QuadPart * 60LL) / 10000LL) : 60000LL;
+        // 250 ms ceiling on rare composite-bake drains (10x R23's 25 ms cliff, bounded vs stalls).
+        return (freq.QuadPart > 0) ? ((freq.QuadPart * 250LL) / 1000LL) : 2500000LL;
     }();
+    static const LONGLONG kBakeFlushBoundedQpcTicks = []() noexcept {
+        LARGE_INTEGER freq{};
+        QueryPerformanceFrequency(&freq);
+        return (freq.QuadPart > 0) ? ((freq.QuadPart * 150LL) / 1000LL) : 1500000LL;
+    }();
+    const LONGLONG bakeQpcBudgetTicks = unlimited
+        ? kBakeFlushUnlimitedQpcTicks
+        : kBakeFlushBoundedQpcTicks;
     LARGE_INTEGER startQpc{};
     QueryPerformanceCounter(&startQpc);
     bool qpcExpired = false;
@@ -899,11 +1128,11 @@ try
         LARGE_INTEGER nowQpc{};
         QueryPerformanceCounter(&nowQpc);
         const LONGLONG elapsed = nowQpc.QuadPart - startQpc.QuadPart;
-        if (elapsed >= kBakeFlushQpcBudgetTicks) {
+        if (elapsed >= bakeQpcBudgetTicks) {
             qpcExpired = true;
             return 0LL;
         }
-        return kBakeFlushQpcBudgetTicks - elapsed;
+        return bakeQpcBudgetTicks - elapsed;
     };
 
     UINT totalSynced = 0u;
@@ -922,39 +1151,37 @@ try
             continue;
         }
         const UINT directSlots = heap->DirectVisibleCount();
+        // Step 1: Decode dirty pending-raw slots WITHOUT bypassing the bake filter
+        // (buffers and already-cached textures bind immediately; uncached deferred textures
+        // enqueue cleanly into deferredTexPendingBits_ for tiered bake draining below).
         if (heap->directVisiblePendingRawDirtyCount_.load(std::memory_order_acquire) != 0ull &&
             heap->pendingRawDirtyBits_ != nullptr) {
             const UINT lastWord = (directSlots - 1u) >> 6u;
             const auto drainPendingWord = [&](UINT w) noexcept {
                 const UINT wordBase = w << 6u;
                 uint64_t dirty = heap->pendingRawDirtyBits_[w].load(std::memory_order_acquire);
-                while (dirty != 0ull && totalCreated < createBudget && !qpcExpired) {
+                while (dirty != 0ull && !qpcExpired) {
                     const UINT bitIdx = static_cast<UINT>(std::countr_zero(dirty));
                     dirty &= dirty - 1ull;
                     const UINT slot = wordBase + bitIdx;
                     if (slot >= directSlots) {
                         break;
                     }
-                    bool attemptedCreate = false;
                     if (MaterializePendingRawSlotLocked(
                             *heap, slot, /*commitNativeSlot=*/true, nullptr, nullptr,
-                            /*allowDeferredTexCreate=*/true, &attemptedCreate)) {
+                            /*allowDeferredTexCreate=*/false, nullptr)) {
                         ++totalSynced;
                     }
-                    ++workCount;
-                    if (attemptedCreate) {
-                        ++totalCreated;
-                    }
-                    if ((attemptedCreate || (workCount & 7u) == 0u) && remainingQpcTicks() <= 0LL) {
+                    if ((++workCount & 15u) == 0u && remainingQpcTicks() <= 0LL) {
                         break;
                     }
                 }
             };
             if (heap->pendingRawDirtyL0Bits_ != nullptr && heap->pendingRawDirtyL0WordCount_ > 0u) {
                 const UINT lastL0 = (std::min)(lastWord >> 6u, heap->pendingRawDirtyL0WordCount_ - 1u);
-                for (UINT l0 = 0u; l0 <= lastL0 && totalCreated < createBudget && !qpcExpired; ++l0) {
+                for (UINT l0 = 0u; l0 <= lastL0 && !qpcExpired; ++l0) {
                     uint64_t l0Bits = heap->pendingRawDirtyL0Bits_[l0].load(std::memory_order_acquire);
-                    while (l0Bits != 0ull && totalCreated < createBudget && !qpcExpired) {
+                    while (l0Bits != 0ull && !qpcExpired) {
                         const UINT w = (l0 << 6u) + static_cast<UINT>(std::countr_zero(l0Bits));
                         l0Bits &= l0Bits - 1ull;
                         if (w <= lastWord) {
@@ -963,22 +1190,49 @@ try
                     }
                 }
             } else {
-                for (UINT w = 0u; w <= lastWord && totalCreated < createBudget && !qpcExpired; ++w) {
+                for (UINT w = 0u; w <= lastWord && !qpcExpired; ++w) {
                     drainPendingWord(w);
                 }
             }
         }
+        // Step 2: Promote newly-readable ERROR_NOACCESS deferred texture slots (bounded).
+        if (totalCreated < createBudget && !qpcExpired &&
+            heap->deferredTexNoAccessCount_.load(std::memory_order_acquire) != 0ull) {
+            const LONGLONG remTicks = remainingQpcTicks();
+            if (remTicks > 0LL) {
+                const UINT maxPromotes = (std::min)(createBudget - totalCreated, 1024u);
+                (void)PromoteReadableNoAccessDeferredTexLocked(
+                    *heap, maxPromotes, (std::max)(remTicks / 4LL, LONGLONG{1LL}));
+            }
+        }
+        // Step 3 (Tier 1): Drain ALL 2D ped/eye/face/decal textures <= 2 MiB first.
         if (totalCreated < createBudget && !qpcExpired &&
             heap->deferredTexPendingCount_.load(std::memory_order_acquire) != 0ull) {
             const LONGLONG remTicks = remainingQpcTicks();
             if (remTicks > 0LL) {
-                UINT defSynced = 0u;
+                UINT tier1Synced = 0u;
                 (void)DrainDeferredTexPendingLocked(
-                    *heap, createBudget - totalCreated, remTicks, &defSynced);
-                totalSynced += defSynced;
-                totalCreated = (defSynced > createBudget - totalCreated)
+                    *heap, createBudget - totalCreated, remTicks, &tier1Synced,
+                    kBakeTier1MaxBytes);
+                totalSynced += tier1Synced;
+                totalCreated = (tier1Synced > createBudget - totalCreated)
                     ? createBudget
-                    : (totalCreated + defSynced);
+                    : (totalCreated + tier1Synced);
+            }
+        }
+        // Step 4 (Tier 2): Drain 2D 2..6 MiB ped/jumpsuit/hoodie textures (EnforceHardSrvTextureCeiling evicts cold prior-scene textures).
+        if (totalCreated < createBudget && !qpcExpired &&
+            heap->deferredTexPendingCount_.load(std::memory_order_acquire) != 0ull) {
+            const LONGLONG remTicks = remainingQpcTicks();
+            if (remTicks > 0LL) {
+                UINT tier2Synced = 0u;
+                (void)DrainDeferredTexPendingLocked(
+                    *heap, createBudget - totalCreated, remTicks, &tier2Synced,
+                    kBakeTier2MaxBytes);
+                totalSynced += tier2Synced;
+                totalCreated = (tier2Synced > createBudget - totalCreated)
+                    ? createBudget
+                    : (totalCreated + tier2Synced);
             }
         }
     }
@@ -1166,7 +1420,8 @@ try
                                         if (matOk && matRes) {
                                             WriteDeferredSrvToSlotLocked(*targetHeap, slot, matRes.Get(), matSrv);
                                             displaced = InstallResolvedSlotViewLocked(
-                                                *targetHeap, slot, matRes.Get(), nullptr, false, &matSrv);
+                                                *targetHeap, slot, matRes.Get(), nullptr, false, &matSrv,
+                                                nullptr, {}, 0ull, 0u, 0ull, nullptr, {}, deferredTitleAddr);
                                             targetHeap->SetEncodedStride(slot, 0u);
                                             targetHeap->initialized_[slot].store(
                                                 Heap::kSlotStateNative, std::memory_order_release);

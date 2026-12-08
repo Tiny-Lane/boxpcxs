@@ -4,7 +4,9 @@
 #include "../memory/scarlett_mapped_identity.h"
 #include "../memory/scarlett_resource_pool_core.h"
 
+#include <cstdio>
 #include <new>
+#include <string>
 
 namespace pc_compat {
 
@@ -241,6 +243,22 @@ void UmaStreamingRecheckRegistry::AdvancePostUploadWatch(
         auto& e = entries_[it->second];
         e.postUploadWatch = true; e.recheckLooks = nextLooks; e.nextRecheckFrame = nextFrame;
         e.lastProbedXcrdapiEpoch = xcrdapiEpoch; e.lastProbedXmemGen = xmemGen; e.lastProbedTickMs = tickMs;
+    }
+}
+
+void UmaStreamingRecheckRegistry::UpdateAfterDemote(
+    ID3D12Resource* resource, UINT newAllocatedBaseMip, UINT64 newHeldBytes,
+    UINT64 nextRecheckFrame) noexcept
+{
+    if (!resource) return;
+    ExclusiveSrwLockGuard guard(lock_);
+    if (const auto it = indexByRes_.find(resource); it != indexByRes_.end()) {
+        auto& e = entries_[it->second];
+        e.allocatedBaseMip = newAllocatedBaseMip;
+        e.heldBytes = newHeldBytes;
+        e.postUploadWatch = false;
+        e.recheckLooks = 0u;
+        e.nextRecheckFrame = nextRecheckFrame;
     }
 }
 
@@ -610,9 +628,11 @@ bool PlacedUmaTextureHeapPool::TryAcquireTrimSlot(std::atomic<UINT64>& lastTrimM
 
 bool PlacedUmaTextureHeapPool::IsEligibleForPlacedHeap(
     ID3D12Device* device, const D3D12_RESOURCE_DESC& nativeDesc, UINT64& outAlignedSize,
-    const D3D12_RESOURCE_ALLOCATION_INFO* precomputedAllocInfo) noexcept
+    const D3D12_RESOURCE_ALLOCATION_INFO* precomputedAllocInfo,
+    UINT64* outPlacementAlignment, bool allowSmall4k) noexcept
 {
     outAlignedSize = 0ull;
+    if (outPlacementAlignment) *outPlacementAlignment = kPlacedUmaPoolAlignment;
     if (!device || nativeDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || !IsValidUmaTextureNativeDesc(nativeDesc)) return false;
     const auto info = precomputedAllocInfo ? *precomputedAllocInfo : device->GetResourceAllocationInfo(0u, 1u, &nativeDesc);
     if (!info.SizeInBytes || info.SizeInBytes == UINT64_MAX || info.SizeInBytes > kMaxPlacedUmaTextureBytes ||
@@ -620,144 +640,200 @@ bool PlacedUmaTextureHeapPool::IsEligibleForPlacedHeap(
         (info.Alignment & (info.Alignment - 1ull)) || (kPlacedUmaPoolAlignment % info.Alignment)) {
         return false;
     }
+    if (allowSmall4k &&
+        nativeDesc.Format != DXGI_FORMAT_A8_UNORM &&
+        info.SizeInBytes <= kPlacedUmaSmallEligibleMaxDefaultBytes &&
+        nativeDesc.Alignment == 0ull &&
+        nativeDesc.SampleDesc.Count == 1u &&
+        nativeDesc.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN &&
+        (nativeDesc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) == 0u) {
+        D3D12_RESOURCE_DESC smallDesc = nativeDesc;
+        smallDesc.Alignment = kPlacedUmaSmallPoolAlignment;
+        const auto smallInfo = device->GetResourceAllocationInfo(0u, 1u, &smallDesc);
+        if (smallInfo.SizeInBytes > 0ull &&
+            smallInfo.SizeInBytes != UINT64_MAX &&
+            smallInfo.Alignment == kPlacedUmaSmallPoolAlignment &&
+            smallInfo.SizeInBytes < info.SizeInBytes) {
+            const UINT64 smallAligned =
+                (smallInfo.SizeInBytes + kPlacedUmaSmallPoolAlignment - 1ull) &
+                ~(kPlacedUmaSmallPoolAlignment - 1ull);
+            if (smallAligned >= smallInfo.SizeInBytes &&
+                smallAligned > 0ull &&
+                smallAligned <= kPlacedUmaPinnedSmallPoolHeapBytes) {
+                outAlignedSize = smallAligned;
+                if (outPlacementAlignment) *outPlacementAlignment = kPlacedUmaSmallPoolAlignment;
+                return true;
+            }
+        }
+    }
     const UINT64 aligned = (info.SizeInBytes + kPlacedUmaPoolAlignment - 1ull) & ~(kPlacedUmaPoolAlignment - 1ull);
     if (aligned < info.SizeInBytes || !aligned || aligned > kMaxPlacedUmaTextureBytes || aligned > kPlacedUmaPoolHeapBytes) return false;
     outAlignedSize = aligned;
+    if (outPlacementAlignment) *outPlacementAlignment = kPlacedUmaPoolAlignment;
     return true;
 }
 
 HRESULT PlacedUmaTextureHeapPool::TryCreatePlacedTexture(
     ID3D12Device* device, const D3D12_RESOURCE_DESC& nativeDesc, Microsoft::WRL::ComPtr<ID3D12Resource>& outCreated,
-    const D3D12_RESOURCE_ALLOCATION_INFO* precomputedAllocInfo, bool* outNeedsZeroClear) noexcept
+    const D3D12_RESOURCE_ALLOCATION_INFO* precomputedAllocInfo, bool* outNeedsZeroClear,
+    bool isPinned, UINT64* outPlacedBytes) noexcept
 {
     outCreated.Reset();
     if (outNeedsZeroClear) *outNeedsZeroClear = false;
+    if (outPlacedBytes) *outPlacedBytes = 0ull;
     if (IsDeviceRemoved(device)) return DXGI_ERROR_DEVICE_REMOVED;
-    UINT64 alignedSize = 0ull;
-    if (!IsEligibleForPlacedHeap(device, nativeDesc, alignedSize, precomputedAllocInfo)) return S_FALSE;
     std::shared_ptr<DevicePoolEntry> deviceEntry = FindDeviceEntry(device);
     if (deviceEntry && deviceEntry->IsFormatRejected(nativeDesc.Format)) return S_FALSE;
-    const size_t poolIndex = (nativeDesc.Format == DXGI_FORMAT_A8_UNORM) ? 1u : 0u;
 
-    constexpr size_t kInlineCap = 64u;
-    std::array<std::shared_ptr<PlacedPoolHeap>, kInlineCap> inlineCands;
-    size_t inlineCount = 0u;
-    std::vector<std::shared_ptr<PlacedPoolHeap>> overflowCands;
-    bool needsPrune = false;
-    if (deviceEntry) {
-        SharedSrwLockGuard lock(lock_);
-        for (const auto& w : deviceEntry->pools[poolIndex]) {
-            if (auto locked = w.lock(); locked && locked->device == device && locked->heap) {
-                if (!locked->CanPossiblyFit(alignedSize)) continue;
-                if (inlineCount < kInlineCap) inlineCands[inlineCount++] = std::move(locked);
-                else { try { overflowCands.push_back(std::move(locked)); } catch (...) {} }
-            } else {
-                needsPrune = true;
-            }
-        }
-    }
     const auto ensureDev = [&]() noexcept -> DevicePoolEntry* {
         if (!deviceEntry) deviceEntry = GetOrCreateDeviceEntry(device);
         return deviceEntry.get();
     };
-    if (needsPrune && deviceEntry) {
-        ExclusiveSrwLockGuard lock(lock_);
-        auto& wl = deviceEntry->pools[poolIndex];
-        const size_t before = wl.size();
-        std::erase_if(wl, [device](const std::weak_ptr<PlacedPoolHeap>& w) noexcept {
-            const auto l = w.lock();
-            return !l || l->device != device || !l->heap;
-        });
-        if (wl.size() != before) {
-            deviceEntry->heapCreateOomCooldownUntilMs.store(0ull, std::memory_order_release);
-            deviceEntry->l1CommittedOomCooldownUntilMs.store(0ull, std::memory_order_release);
-        }
-    }
 
-    std::shared_ptr<PlacedPoolHeap> chosenHeap;
-    UINT64 chosenOffset = 0ull;
-    bool isRecycled = true;
-    if (inlineCount > 0u) {
-        static std::atomic<size_t> s_nextStart{0u};
-        static thread_local const size_t tlStart = s_nextStart.fetch_add(1u, std::memory_order_relaxed);
-        const size_t start = tlStart % inlineCount;
-        for (int pass = (inlineCount > 1u ? 0 : 1); pass < 2 && !chosenHeap; ++pass) {
-            for (size_t k = 0u; k < inlineCount; ++k) {
-                auto& cand = inlineCands[(start + k) % inlineCount];
-                if (cand && (pass == 0 ? cand->TryAllocate(alignedSize, chosenOffset, isRecycled)
-                                       : cand->Allocate(alignedSize, chosenOffset, isRecycled))) {
-                    chosenHeap = std::move(cand);
-                    break;
+    for (int attemptMode = 0; attemptMode < 2; ++attemptMode) {
+        const bool allowSmall4k = (attemptMode == 0) &&
+            !(deviceEntry && deviceEntry->small4kRejected.load(std::memory_order_acquire));
+        UINT64 alignedSize = 0ull;
+        UINT64 placementAlign = kPlacedUmaPoolAlignment;
+        if (!IsEligibleForPlacedHeap(device, nativeDesc, alignedSize, precomputedAllocInfo, &placementAlign, allowSmall4k)) {
+            return S_FALSE;
+        }
+        const bool useSmall4k = (placementAlign == kPlacedUmaSmallPoolAlignment);
+        PoolKind poolKind = PoolKind::Evictable64K;
+        UINT64 heapBytes = kPlacedUmaPoolHeapBytes;
+        if (nativeDesc.Format == DXGI_FORMAT_A8_UNORM) {
+            poolKind = PoolKind::A8;
+            heapBytes = kPlacedUmaA8PoolHeapBytes;
+        } else if (useSmall4k) {
+            poolKind = isPinned ? PoolKind::Pinned4K : PoolKind::Evictable4K;
+            heapBytes = isPinned ? kPlacedUmaPinnedSmallPoolHeapBytes : kPlacedUmaSmallPoolHeapBytes;
+        } else {
+            poolKind = isPinned ? PoolKind::Pinned64K : PoolKind::Evictable64K;
+            heapBytes = isPinned ? kPlacedUmaPinnedPoolHeapBytes : kPlacedUmaPoolHeapBytes;
+        }
+        const size_t poolIndex = static_cast<size_t>(poolKind);
+
+        constexpr size_t kInlineCap = 64u;
+        std::array<std::shared_ptr<PlacedPoolHeap>, kInlineCap> inlineCands;
+        size_t inlineCount = 0u;
+        std::vector<std::shared_ptr<PlacedPoolHeap>> overflowCands;
+        bool needsPrune = false;
+        if (deviceEntry) {
+            SharedSrwLockGuard lock(lock_);
+            for (const auto& w : deviceEntry->pools[poolIndex]) {
+                if (auto locked = w.lock(); locked && locked->device == device && locked->heap) {
+                    if (!locked->CanPossiblyFit(alignedSize)) continue;
+                    if (inlineCount < kInlineCap) inlineCands[inlineCount++] = std::move(locked);
+                    else { try { overflowCands.push_back(std::move(locked)); } catch (...) {} }
+                } else {
+                    needsPrune = true;
                 }
             }
         }
-    }
-    if (!chosenHeap) {
-        for (auto& cand : overflowCands) {
-            if (cand && cand->Allocate(alignedSize, chosenOffset, isRecycled)) { chosenHeap = std::move(cand); break; }
-        }
-    }
-    for (size_t i = 0u; i < inlineCount; ++i) inlineCands[i].reset();
-    overflowCands.clear();
-
-    if (!chosenHeap) {
-        const UINT64 nowMs = ::GetTickCount64();
-        if (deviceEntry) {
-            const UINT64 until = deviceEntry->heapCreateOomCooldownUntilMs.load(std::memory_order_acquire);
-            if (until != 0ull && nowMs < until) return S_FALSE;
-        }
-        const D3D12_HEAP_DESC hd{kPlacedUmaPoolHeapBytes,
-            {D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u},
-            kPlacedUmaPoolAlignment, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES};
-        Microsoft::WRL::ComPtr<ID3D12Heap> newHeap;
-        const HRESULT heapHr = device->CreateHeap(&hd, IID_PPV_ARGS(newHeap.GetAddressOf()));
-        if (FAILED(heapHr) || !newHeap) {
-            if (IsDeviceRemovedHr(heapHr)) MarkDeviceRemoved(device);
-            else if (heapHr == E_OUTOFMEMORY) {
-                if (auto* e = ensureDev()) e->heapCreateOomCooldownUntilMs.store(nowMs + kPlacedHeapOomCooldownMs, std::memory_order_release);
-            }
-            return FAILED(heapHr) ? heapHr : E_FAIL;
-        }
-        try { chosenHeap = std::make_shared<PlacedPoolHeap>(); } catch (...) { return E_OUTOFMEMORY; }
-        chosenHeap->device = device;
-        chosenHeap->heap = std::move(newHeap);
-        chosenHeap->capacity = kPlacedUmaPoolHeapBytes;
-        chosenHeap->maxContiguousFreeBytes.store(kPlacedUmaPoolHeapBytes, std::memory_order_relaxed);
-        if (!chosenHeap->Allocate(alignedSize, chosenOffset, isRecycled)) return E_OUTOFMEMORY;
-        if (auto* e = ensureDev()) {
+        if (needsPrune && deviceEntry) {
             ExclusiveSrwLockGuard lock(lock_);
-            try { e->pools[poolIndex].push_back(chosenHeap); } catch (...) {}
+            auto& wl = deviceEntry->pools[poolIndex];
+            const size_t before = wl.size();
+            std::erase_if(wl, [device](const std::weak_ptr<PlacedPoolHeap>& w) noexcept {
+                const auto l = w.lock();
+                return !l || l->device != device || !l->heap;
+            });
+            if (wl.size() != before) {
+                deviceEntry->heapCreateOomCooldownUntilMs.store(0ull, std::memory_order_release);
+                deviceEntry->l1CommittedOomCooldownUntilMs.store(0ull, std::memory_order_release);
+            }
         }
-    }
 
-    if (chosenOffset > chosenHeap->capacity || alignedSize > chosenHeap->capacity - chosenOffset ||
-        (chosenOffset & (kPlacedUmaPoolAlignment - 1ull))) {
-        chosenHeap->Free(chosenOffset, alignedSize);
-        return S_FALSE;
-    }
-    D3D12_RESOURCE_DESC placedDesc = nativeDesc;
-    placedDesc.Alignment = 0ull;
-    Microsoft::WRL::ComPtr<ID3D12Resource> created;
-    const HRESULT resHr = device->CreatePlacedResource(
-        chosenHeap->heap.Get(), chosenOffset, &placedDesc, D3D12_RESOURCE_STATE_COMMON,
-        nullptr, IID_PPV_ARGS(created.GetAddressOf()));
-    if (FAILED(resHr) || !created) {
-        chosenHeap->Free(chosenOffset, alignedSize);
-        if (IsDeviceRemovedHr(resHr)) MarkDeviceRemoved(device);
-        else if (resHr == E_INVALIDARG) { if (auto* e = ensureDev()) e->MarkFormatRejected(nativeDesc.Format); }
-        else if (resHr == E_OUTOFMEMORY) {
-            if (auto* e = ensureDev()) e->heapCreateOomCooldownUntilMs.store(::GetTickCount64() + kPlacedHeapOomCooldownMs, std::memory_order_release);
+        // Pack into the lowest-index heap first (pass 0 non-blocking TryAllocate, pass 1 blocking)
+        // rather than round-robin spraying across all heaps, so cold eviction empties whole heaps.
+        std::shared_ptr<PlacedPoolHeap> chosenHeap;
+        UINT64 chosenOffset = 0ull;
+        bool isRecycled = true;
+        if (inlineCount > 0u) {
+            for (int pass = (inlineCount > 1u ? 0 : 1); pass < 2 && !chosenHeap; ++pass) {
+                for (size_t k = 0u; k < inlineCount; ++k) {
+                    auto& cand = inlineCands[k];
+                    if (cand && (pass == 0 ? cand->TryAllocate(alignedSize, chosenOffset, isRecycled)
+                                           : cand->Allocate(alignedSize, chosenOffset, isRecycled))) {
+                        chosenHeap = std::move(cand);
+                        break;
+                    }
+                }
+            }
         }
-        return FAILED(resHr) ? resHr : E_FAIL;
+        if (!chosenHeap) {
+            for (auto& cand : overflowCands) {
+                if (cand && cand->Allocate(alignedSize, chosenOffset, isRecycled)) { chosenHeap = std::move(cand); break; }
+            }
+        }
+        for (size_t i = 0u; i < inlineCount; ++i) inlineCands[i].reset();
+        overflowCands.clear();
+
+        if (!chosenHeap) {
+            const UINT64 nowMs = ::GetTickCount64();
+            if (deviceEntry) {
+                const UINT64 until = deviceEntry->heapCreateOomCooldownUntilMs.load(std::memory_order_acquire);
+                if (until != 0ull && nowMs < until) return S_FALSE;
+            }
+            const D3D12_HEAP_DESC hd{heapBytes,
+                {D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u},
+                kPlacedUmaPoolAlignment, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES};
+            Microsoft::WRL::ComPtr<ID3D12Heap> newHeap;
+            const HRESULT heapHr = device->CreateHeap(&hd, IID_PPV_ARGS(newHeap.GetAddressOf()));
+            if (FAILED(heapHr) || !newHeap) {
+                if (IsDeviceRemovedHr(heapHr)) MarkDeviceRemoved(device);
+                else if (heapHr == E_OUTOFMEMORY) {
+                    if (auto* e = ensureDev()) e->heapCreateOomCooldownUntilMs.store(nowMs + kPlacedHeapOomCooldownMs, std::memory_order_release);
+                }
+                return FAILED(heapHr) ? heapHr : E_FAIL;
+            }
+            try { chosenHeap = std::make_shared<PlacedPoolHeap>(); } catch (...) { return E_OUTOFMEMORY; }
+            chosenHeap->device = device;
+            chosenHeap->heap = std::move(newHeap);
+            chosenHeap->capacity = heapBytes;
+            chosenHeap->maxContiguousFreeBytes.store(heapBytes, std::memory_order_relaxed);
+            if (!chosenHeap->Allocate(alignedSize, chosenOffset, isRecycled)) return E_OUTOFMEMORY;
+            if (auto* e = ensureDev()) {
+                ExclusiveSrwLockGuard lock(lock_);
+                try { e->pools[poolIndex].push_back(chosenHeap); } catch (...) {}
+            }
+        }
+
+        if (chosenOffset > chosenHeap->capacity || alignedSize > chosenHeap->capacity - chosenOffset ||
+            (chosenOffset & (placementAlign - 1ull))) {
+            chosenHeap->Free(chosenOffset, alignedSize);
+            return S_FALSE;
+        }
+        D3D12_RESOURCE_DESC placedDesc = nativeDesc;
+        placedDesc.Alignment = useSmall4k ? kPlacedUmaSmallPoolAlignment : 0ull;
+        Microsoft::WRL::ComPtr<ID3D12Resource> created;
+        const HRESULT resHr = device->CreatePlacedResource(
+            chosenHeap->heap.Get(), chosenOffset, &placedDesc, D3D12_RESOURCE_STATE_COMMON,
+            nullptr, IID_PPV_ARGS(created.GetAddressOf()));
+        if (FAILED(resHr) || !created) {
+            chosenHeap->Free(chosenOffset, alignedSize);
+            if (IsDeviceRemovedHr(resHr)) MarkDeviceRemoved(device);
+            else if (resHr == E_INVALIDARG && useSmall4k) {
+                if (auto* e = ensureDev()) e->small4kRejected.store(true, std::memory_order_release);
+                continue;
+            } else if (resHr == E_INVALIDARG) {
+                if (auto* e = ensureDev()) e->MarkFormatRejected(nativeDesc.Format);
+            } else if (resHr == E_OUTOFMEMORY) {
+                if (auto* e = ensureDev()) e->heapCreateOomCooldownUntilMs.store(::GetTickCount64() + kPlacedHeapOomCooldownMs, std::memory_order_release);
+            }
+            return FAILED(resHr) ? resHr : E_FAIL;
+        }
+        Microsoft::WRL::ComPtr<PlacedHeapLeaseObject> lease;
+        lease.Attach(new (std::nothrow) PlacedHeapLeaseObject(chosenHeap, chosenOffset, alignedSize));
+        if (!lease) { created.Reset(); chosenHeap->Free(chosenOffset, alignedSize); return E_OUTOFMEMORY; }
+        const HRESULT privHr = created->SetPrivateDataInterface(kPlacedUmaHeapLeaseGuid, lease.Get());
+        if (FAILED(privHr)) { created.Reset(); return privHr; }
+        outCreated = std::move(created);
+        if (outNeedsZeroClear) *outNeedsZeroClear = isRecycled;
+        if (outPlacedBytes) *outPlacedBytes = alignedSize;
+        return S_OK;
     }
-    Microsoft::WRL::ComPtr<PlacedHeapLeaseObject> lease;
-    lease.Attach(new (std::nothrow) PlacedHeapLeaseObject(chosenHeap, chosenOffset, alignedSize));
-    if (!lease) { created.Reset(); chosenHeap->Free(chosenOffset, alignedSize); return E_OUTOFMEMORY; }
-    const HRESULT privHr = created->SetPrivateDataInterface(kPlacedUmaHeapLeaseGuid, lease.Get());
-    if (FAILED(privHr)) { created.Reset(); return privHr; }
-    outCreated = std::move(created);
-    if (outNeedsZeroClear) *outNeedsZeroClear = isRecycled;
-    return S_OK;
+    return S_FALSE;
 }
 
 void PlacedUmaTextureHeapPool::PruneExpired(ID3D12Device* device) noexcept
@@ -767,10 +843,12 @@ void PlacedUmaTextureHeapPool::PruneExpired(ID3D12Device* device) noexcept
     auto it = devices_.find(device);
     if (it == devices_.end() || !it->second) return;
     bool pruned = false;
+    bool allEmpty = true;
     for (auto& wl : it->second->pools) {
         const size_t before = wl.size();
         std::erase_if(wl, [](const std::weak_ptr<PlacedPoolHeap>& w) noexcept { return w.expired(); });
         pruned |= (wl.size() != before);
+        if (!wl.empty()) allEmpty = false;
     }
     if (pruned) {
         it->second->heapCreateOomCooldownUntilMs.store(0ull, std::memory_order_release);
@@ -779,7 +857,7 @@ void PlacedUmaTextureHeapPool::PruneExpired(ID3D12Device* device) noexcept
     const UINT64 nowMs = ::GetTickCount64();
     const bool cool = it->second->heapCreateOomCooldownUntilMs.load(std::memory_order_relaxed) > nowMs ||
                       it->second->l1CommittedOomCooldownUntilMs.load(std::memory_order_relaxed) > nowMs;
-    if (it->second->pools[0].empty() && it->second->pools[1].empty() && !cool) devices_.erase(it);
+    if (allEmpty && !cool) devices_.erase(it);
 }
 
 void PlacedUmaTextureHeapPool::ReleaseForDevice(ID3D12Device* device) noexcept
@@ -1167,12 +1245,23 @@ void PlacedUmaTextureRecheckRegistry::RunForOwner(
     StreamingRecheckTelemetry& outTelemetry) noexcept
 {
     if (!owner || count_.load(std::memory_order_acquire) == 0u) return;
+    bool allowBurstDrain = true;
+    if (const auto budget = ScarlettVramBudget::GetPrimaryInstance()) {
+        const auto bSnap = budget->SnapshotStats();
+        const bool localLow = (bSnap.dxgiLocalBudgetBytes == 0ull) ||
+            (bSnap.dxgiLocalUsageBytes * 100ull < bSnap.dxgiLocalBudgetBytes * 75ull);
+        allowBurstDrain = localLow && !budget->IsSrvCacheUnderPressure();
+    }
+    const size_t batchLimit = allowBurstDrain ? 512u : 256u;
+    const size_t maxUploadsPerRun = allowBurstDrain ? 96u : 48u;
+    const UINT64 budgetMsPerRun = allowBurstDrain ? 8ull : 4ull;
+
     std::vector<PlacedUmaTextureRecheckEntry> batch;
     {
         ExclusiveSrwLockGuard guard(lock_);
         const size_t n = entries_.size();
         if (n == 0u) return;
-        const size_t cap = (std::min)(size_t{256u}, n);
+        const size_t cap = (std::min)(batchLimit, n);
         try { batch.reserve(cap); } catch (...) {}
         size_t scanned = 0u;
         while (scanned < n && batch.size() < cap) {
@@ -1199,7 +1288,8 @@ void PlacedUmaTextureRecheckRegistry::RunForOwner(
 
     for (const auto& entry : batch) {
         const UINT64 curMs = ::GetTickCount64();
-        if (uploadsDone >= 48u || (curMs >= startMs && (curMs - startMs) >= 4ull)) break;
+        if (uploadsDone >= maxUploadsPerRun ||
+            (curMs >= startMs && (curMs - startMs) >= budgetMsPerRun)) break;
 
         auto registry = entry.registryWeak.lock();
         auto uploader = entry.uploaderWeak.lock();
@@ -1373,6 +1463,9 @@ HRESULT PrepareDeferredUmaTextureRequest(
         (desc.expectedDim != D3D12_RESOURCE_DIMENSION_UNKNOWN) ? desc.expectedDim : desc.scarlettDesc.Dimension;
     UINT64 resW = desc.scarlettDesc.Width ? desc.scarlettDesc.Width : static_cast<UINT64>(desc.width);
     UINT resH = desc.scarlettDesc.Height ? desc.scarlettDesc.Height : desc.height;
+    if (expectedDim == D3D12_RESOURCE_DIMENSION_TEXTURE1D) {
+        resH = 1u;
+    }
     const UINT16 resD = desc.scarlettDesc.DepthOrArraySize ? desc.scarlettDesc.DepthOrArraySize : desc.depthOrArray;
     const UINT16 rawMips = desc.scarlettDesc.MipLevels ? desc.scarlettDesc.MipLevels : desc.mipLevels;
     const UINT maxExt = (expectedDim == D3D12_RESOURCE_DIMENSION_TEXTURE3D) ? max3dDim : maxTexDim;
@@ -1380,7 +1473,7 @@ HRESULT PrepareDeferredUmaTextureRequest(
         (expectedDim != D3D12_RESOURCE_DIMENSION_TEXTURE1D && expectedDim != D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
          expectedDim != D3D12_RESOURCE_DIMENSION_TEXTURE3D) ||
         !resW || resW > maxExt || !resH || resH > maxExt || !resD || resD > maxDepthOrArray ||
-        !rawMips || rawMips > XG_MAX_MIPS || (expectedDim == D3D12_RESOURCE_DIMENSION_TEXTURE1D && resH != 1u)) {
+        !rawMips || rawMips > XG_MAX_MIPS) {
         return E_INVALIDARG;
     }
     UINT16 effMips = rawMips;
@@ -1400,7 +1493,9 @@ HRESULT PrepareDeferredUmaTextureRequest(
     resolved.DepthOrArraySize = resD; resolved.MipLevels = effMips;
     if (resolved.Format == DXGI_FORMAT_UNKNOWN) resolved.Format = desc.createFmt;
     if (resolved.SampleDesc.Count == 0u) resolved.SampleDesc = {1u, 0u};
-    if (resolved.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN) {
+    if (resolved.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN ||
+        (expectedDim == D3D12_RESOURCE_DIMENSION_TEXTURE1D &&
+         resolved.Layout == D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE)) {
         const rdna2::Format fmtInfo = rdna2::describe(resolved.Format);
         if (fmtInfo.bytes && fmtInfo.texels) {
             const XG_SWIZZLE_MODE mode = ResolveScarlettSwizzleMode(resolved, fmtInfo);
@@ -1610,6 +1705,150 @@ void UploadPartialResidentUmaMipsCoherency(
         const UINT recordedMinMip = (std::max)(newMinUploadedMip, uploadStartMip);
         UmaTextureCoherencyCache::Instance().UpdateIfPresent(
             &tex, hashed, curLo, curHi, recordedMinMip, (hr == S_OK || cohEntry.uploaded), curCohFrame, curXcrdapiEpoch);
+    }
+}
+
+namespace {
+
+struct Tex1dTraceSample {
+    bool placed = false;
+    bool ok = false;
+    char stage[24]{};
+    UINT resDim = 0u;
+    UINT64 width = 0ull;
+    UINT height = 0u;
+    UINT16 slices = 0u;
+    UINT16 mips = 0u;
+    UINT resFmt = 0u;
+    UINT viewFmt = 0u;
+    UINT rawLayout = 0u;
+    UINT resolvedLayout = 0u;
+    HRESULT hr = S_OK;
+};
+
+struct Tex1dTraceState {
+    static constexpr size_t kMaxSamples = 16u;
+    SRWLOCK lock = SRWLOCK_INIT;
+    std::atomic<UINT64> decodeSeen{0ull};
+    std::atomic<UINT64> decodeOk{0ull};
+    std::atomic<UINT64> decodeRej{0ull};
+    std::atomic<UINT64> placedSeen{0ull};
+    std::atomic<UINT64> placedOk{0ull};
+    std::atomic<UINT64> placedRej{0ull};
+    std::atomic<UINT32> sampleCount{0u};
+    std::array<Tex1dTraceSample, kMaxSamples> samples{};
+};
+
+Tex1dTraceState& GetTex1dTraceState() noexcept
+{
+    static auto* s_state = new Tex1dTraceState();
+    return *s_state;
+}
+
+} // namespace
+
+void RecordTex1dTraceSample(
+    bool placed, bool ok, const char* stage,
+    UINT resDim, UINT64 width, UINT height, UINT16 slices, UINT16 mips,
+    UINT resFmt, UINT viewFmt, UINT rawLayout, UINT resolvedLayout, HRESULT hr) noexcept
+{
+    auto& st = GetTex1dTraceState();
+    if (placed) {
+        st.placedSeen.fetch_add(1ull, std::memory_order_relaxed);
+        (ok ? st.placedOk : st.placedRej).fetch_add(1ull, std::memory_order_relaxed);
+    } else {
+        st.decodeSeen.fetch_add(1ull, std::memory_order_relaxed);
+        (ok ? st.decodeOk : st.decodeRej).fetch_add(1ull, std::memory_order_relaxed);
+    }
+    if (st.sampleCount.load(std::memory_order_acquire) >= Tex1dTraceState::kMaxSamples) {
+        return;
+    }
+    const char* safeStage = (stage && stage[0]) ? stage : (ok ? "ok" : "fail");
+    UINT32 slot = UINT32_MAX;
+    {
+        ExclusiveSrwLockGuard guard(st.lock);
+        const UINT32 cur = st.sampleCount.load(std::memory_order_relaxed);
+        if (cur < Tex1dTraceState::kMaxSamples) {
+            auto& s = st.samples[cur];
+            s.placed = placed;
+            s.ok = ok;
+            std::snprintf(s.stage, sizeof(s.stage), "%s", safeStage);
+            s.resDim = resDim;
+            s.width = width;
+            s.height = height;
+            s.slices = slices;
+            s.mips = mips;
+            s.resFmt = resFmt;
+            s.viewFmt = viewFmt;
+            s.rawLayout = rawLayout;
+            s.resolvedLayout = resolvedLayout;
+            s.hr = hr;
+            slot = cur;
+            st.sampleCount.store(cur + 1u, std::memory_order_release);
+        }
+    }
+    if (slot < Tex1dTraceState::kMaxSamples) {
+        char buf[320]{};
+        std::snprintf(
+            buf, sizeof(buf),
+            "[pc_compat][tex1d_trace] #%u src=%s ok=%u stage=%s resDim=%u size=%llux%ux%u mips=%u "
+            "resFmt=%u viewFmt=%u rawLay=0x%X resLay=0x%X hr=0x%08lX\n",
+            static_cast<unsigned>(slot + 1u), placed ? "placed" : "decode", ok ? 1u : 0u, safeStage,
+            resDim, static_cast<unsigned long long>(width), height, static_cast<unsigned>(slices),
+            static_cast<unsigned>(mips), resFmt, viewFmt, rawLayout, resolvedLayout,
+            static_cast<DWORD>(hr));
+        ::OutputDebugStringA(buf);
+    }
+}
+
+void AppendTex1dTelemetrySummary(std::string& out) noexcept
+{
+    auto& st = GetTex1dTraceState();
+    const UINT64 decSeen = st.decodeSeen.load(std::memory_order_relaxed);
+    const UINT64 decOk = st.decodeOk.load(std::memory_order_relaxed);
+    const UINT64 decRej = st.decodeRej.load(std::memory_order_relaxed);
+    const UINT64 plSeen = st.placedSeen.load(std::memory_order_relaxed);
+    const UINT64 plOk = st.placedOk.load(std::memory_order_relaxed);
+    const UINT64 plRej = st.placedRej.load(std::memory_order_relaxed);
+    const UINT32 n = st.sampleCount.load(std::memory_order_acquire);
+    try {
+        char hdr[256]{};
+        const int hn = std::snprintf(
+            hdr, sizeof(hdr),
+            "[pc_compat][tex1d_telemetry] decSeen=%llu decOk=%llu decRej=%llu "
+            "placedSeen=%llu placedOk=%llu placedRej=%llu samples=%u",
+            static_cast<unsigned long long>(decSeen), static_cast<unsigned long long>(decOk),
+            static_cast<unsigned long long>(decRej), static_cast<unsigned long long>(plSeen),
+            static_cast<unsigned long long>(plOk), static_cast<unsigned long long>(plRej),
+            static_cast<unsigned>(n));
+        if (hn > 0) {
+            out.append(hdr, (std::min)(static_cast<size_t>(hn), sizeof(hdr) - 1u));
+        }
+        if (n > 0u) {
+            std::array<Tex1dTraceSample, Tex1dTraceState::kMaxSamples> copy{};
+            UINT32 copyCount = 0u;
+            {
+                SharedSrwLockGuard guard(st.lock);
+                copyCount = (std::min)(n, static_cast<UINT32>(Tex1dTraceState::kMaxSamples));
+                for (UINT32 i = 0u; i < copyCount; ++i) copy[i] = st.samples[i];
+            }
+            for (UINT32 i = 0u; i < copyCount; ++i) {
+                const auto& s = copy[i];
+                char item[192]{};
+                const int in = std::snprintf(
+                    item, sizeof(item),
+                    " #%u(%s:%s d=%u %llux%ux%u m=%u f=%u/%u l=0x%X->0x%X hr=0x%lX)",
+                    static_cast<unsigned>(i + 1u), s.placed ? "P" : "D", s.stage, s.resDim,
+                    static_cast<unsigned long long>(s.width), s.height, static_cast<unsigned>(s.slices),
+                    static_cast<unsigned>(s.mips), s.resFmt, s.viewFmt,
+                    s.rawLayout, s.resolvedLayout, static_cast<DWORD>(s.hr));
+                if (in > 0) {
+                    out.append(item, (std::min)(static_cast<size_t>(in), sizeof(item) - 1u));
+                }
+            }
+        }
+        out.push_back('\n');
+    } catch (...) {
     }
 }
 

@@ -1503,6 +1503,22 @@ HRESULT CreateXboxDevice(
                     }
                 },
                 view->lifecycleState.get());
+            view->srvBacking->SetLiveNativeViewCountsCallback(
+                [](void* ctx, const ID3D12Resource* resource,
+                   uint32_t& outDirectCount, uint32_t& outTotalCount) noexcept -> bool {
+                    outDirectCount = 0u;
+                    outTotalCount = 0u;
+                    if (!ctx || !resource) {
+                        return false;
+                    }
+                    auto* state = static_cast<ResourceLifecycleState*>(ctx);
+                    if (auto descs = state->descriptors.lock()) {
+                        descs->QueryLiveNativeViewCounts(resource, outDirectCount, outTotalCount);
+                        return true;
+                    }
+                    return false;
+                },
+                view->lifecycleState.get());
         }
         if (view->vramBudget && view->lifecycleState) {
             view->vramBudget->RegisterReclaimCallback(

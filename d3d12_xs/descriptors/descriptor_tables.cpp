@@ -8,8 +8,12 @@
 #include "../srv_backing/srv_backing_xcrdapi_notify.h"
 #include <algorithm>
 #include <array>
+#include <cstddef>
+#include <memory>
 #include <new>
 #include <optional>
+#include <type_traits>
+#include <utility>
 #if defined(_M_X64) || defined(__x86_64__)
 #include <immintrin.h>
 #if defined(_MSC_VER)
@@ -19,6 +23,47 @@
 
 namespace pc_compat {
 namespace {
+
+template <typename T, UINT Capacity>
+struct InPlaceSlotArray {
+    // Each slot is an independent union element inside a true C++ array Slot[Capacity],
+    // avoiding both std::launder on empty storage and pointer arithmetic across
+    // individually placement-new'd objects.
+    union Slot {
+        std::byte empty;
+        T value;
+        Slot() noexcept {}
+        ~Slot() noexcept {}
+    };
+    Slot slots_[Capacity];
+    UINT count_ = 0u;
+
+    InPlaceSlotArray() noexcept = default;
+    InPlaceSlotArray(const InPlaceSlotArray&) = delete;
+    InPlaceSlotArray& operator=(const InPlaceSlotArray&) = delete;
+    ~InPlaceSlotArray() noexcept { clear(); }
+
+    T& operator[](UINT i) noexcept { return slots_[i].value; }
+    const T& operator[](UINT i) const noexcept { return slots_[i].value; }
+    UINT size() const noexcept { return count_; }
+    static constexpr UINT capacity() noexcept { return Capacity; }
+
+    template <typename... Args>
+    T& emplace_back(Args&&... args) noexcept(std::is_nothrow_constructible_v<T, Args...>)
+    {
+        T* slot = std::construct_at(&slots_[count_].value, std::forward<Args>(args)...);
+        ++count_;
+        return *slot;
+    }
+
+    void clear() noexcept
+    {
+        for (UINT i = count_; i > 0u; --i) {
+            std::destroy_at(&slots_[i - 1u].value);
+        }
+        count_ = 0u;
+    }
+};
 
 struct MirrorXMemSectionRangeEpoch {
     UINT32 sectionSlotId = 0u;
@@ -60,6 +105,9 @@ MirrorXMemSectionEpochApi ResolveMirrorXMemSectionEpochApi() noexcept
                     if (u) s_isUnchanged.store(u, std::memory_order_release);
                 }
                 s_checkedMod.store(mod, std::memory_order_release);
+            } else {
+                q = s_query.load(std::memory_order_acquire);
+                u = s_isUnchanged.load(std::memory_order_acquire);
             }
         }
     }
@@ -151,127 +199,38 @@ private:
     size_t nextVictim_ = 0u;
 };
 
-// Lock-free section-range epoch cache for armed XMem CBV backing pages in cbvRoPages_.
-// Keyed on (primaryPage, physicalId, sectionMapEpoch, aliasSetHash, aliasCount) so
-// unrelated XMem streaming mappingGen bumps advance observedGlobalMapGen in ~5 ns
-// without acquiring XMem SRWLocks.
-class CbvRoSectionEpochCache final {
-public:
-    static constexpr size_t kSetCount = 64u;
-    static constexpr size_t kWaysPerSet = 4u;
-
-    static CbvRoSectionEpochCache& Instance() noexcept
-    {
-        static CbvRoSectionEpochCache s_inst;
-        return s_inst;
-    }
-
-    bool TryCheckUnchanged(
-        uint64_t primaryPage,
-        uint64_t physicalId,
-        uint64_t sectionMapEpoch,
-        uint64_t aliasSetHash,
-        uint8_t aliasCount) noexcept
-    {
-        if (primaryPage < 0x10000ull || physicalId == 0ull || sectionMapEpoch == 0ull) {
-            return false;
-        }
-        MirrorXMemSectionRangeEpoch tok{};
-        bool found = false;
-        const size_t setIdx = SetIndex(primaryPage);
-        ::AcquireSRWLockShared(&lock_);
-        const auto& set = sets_[setIdx];
-        for (size_t w = 0u; w < kWaysPerSet; ++w) {
-            const auto& e = set.ways[w];
-            if (e.valid && e.primaryPage == primaryPage &&
-                e.physicalId == physicalId &&
-                e.sectionMapEpoch == sectionMapEpoch &&
-                e.aliasSetHash == aliasSetHash &&
-                e.aliasCount == aliasCount) {
-                tok = e.token;
-                found = true;
-                break;
-            }
-        }
-        ::ReleaseSRWLockShared(&lock_);
-        if (!found || tok.sectionSlotId == 0u) {
-            return false;
-        }
-        if (IsMirrorXMemSectionRangeUnchanged(tok)) {
-            return true;
-        }
-        ::AcquireSRWLockExclusive(&lock_);
-        auto& mutSet = sets_[setIdx];
-        for (size_t w = 0u; w < kWaysPerSet; ++w) {
-            auto& e = mutSet.ways[w];
-            if (e.valid && e.primaryPage == primaryPage &&
-                e.token.sectionSlotId == tok.sectionSlotId &&
-                e.token.firstChunk == tok.firstChunk &&
-                e.token.expectedEpochSum == tok.expectedEpochSum) {
-                e.valid = false;
-                break;
-            }
-        }
-        ::ReleaseSRWLockExclusive(&lock_);
+// Inline lock-free section-range epoch helpers for MirrorRoBlockState (zero global cache
+// lock or 256-slot thrashing across CBV and mirror RO-guarded pages).
+template <typename RoBlockT>
+inline bool IsRoBlockInlineSecEpochUnchanged(const RoBlockT& blk) noexcept
+{
+    if (blk.secEpochSlotId == 0u || blk.secEpochChunkCount == 0u) {
         return false;
     }
+    MirrorXMemSectionRangeEpoch tok{};
+    tok.sectionSlotId = blk.secEpochSlotId;
+    tok.firstChunk = blk.secEpochFirstChunk;
+    tok.chunkCount = blk.secEpochChunkCount;
+    tok.expectedEpochSum = blk.secEpochExpectedSum;
+    tok.mappingGen = blk.secEpochMappingGen;
+    return IsMirrorXMemSectionRangeUnchanged(tok);
+}
 
-    void Store(
-        uint64_t primaryPage,
-        uint64_t physicalId,
-        uint64_t sectionMapEpoch,
-        uint64_t aliasSetHash,
-        uint8_t aliasCount,
-        const MirrorXMemSectionRangeEpoch& tok) noexcept
-    {
-        if (primaryPage < 0x10000ull || physicalId == 0ull || sectionMapEpoch == 0ull ||
-            tok.sectionSlotId == 0u || tok.chunkCount != 1u) {
-            return;
-        }
-        const size_t setIdx = SetIndex(primaryPage);
-        ::AcquireSRWLockExclusive(&lock_);
-        auto& set = sets_[setIdx];
-        size_t target = kWaysPerSet;
-        for (size_t w = 0u; w < kWaysPerSet; ++w) {
-            if (set.ways[w].valid && set.ways[w].primaryPage == primaryPage) {
-                target = w;
-                break;
-            }
-            if (!set.ways[w].valid && target == kWaysPerSet) {
-                target = w;
-            }
-        }
-        if (target == kWaysPerSet) {
-            target = set.nextVictim++ & (kWaysPerSet - 1u);
-        }
-        set.ways[target] = Entry{
-            primaryPage, physicalId, sectionMapEpoch, aliasSetHash, aliasCount, tok, true};
-        ::ReleaseSRWLockExclusive(&lock_);
+template <typename RoBlockT>
+inline void StoreRoBlockInlineSecEpoch(
+    RoBlockT& blk,
+    const MirrorXMemSectionRangeEpoch& tok) noexcept
+{
+    if (tok.sectionSlotId == 0u || tok.chunkCount == 0u) {
+        return;
     }
-
-private:
-    struct Entry {
-        uint64_t primaryPage = 0ull;
-        uint64_t physicalId = 0ull;
-        uint64_t sectionMapEpoch = 0ull;
-        uint64_t aliasSetHash = 0ull;
-        uint8_t aliasCount = 0u;
-        MirrorXMemSectionRangeEpoch token{};
-        bool valid = false;
-    };
-    struct Set {
-        Entry ways[kWaysPerSet]{};
-        uint8_t nextVictim = 0u;
-    };
-
-    static size_t SetIndex(uint64_t primaryPage) noexcept
-    {
-        return static_cast<size_t>((primaryPage >> 16u) & (kSetCount - 1u));
-    }
-
-    SRWLOCK lock_ = SRWLOCK_INIT;
-    std::array<Set, kSetCount> sets_{};
-};
+    blk.secEpochSlotId = tok.sectionSlotId;
+    blk.secEpochFirstChunk = tok.firstChunk;
+    blk.secEpochChunkCount = tok.chunkCount;
+    blk.secEpochExpectedSum = tok.expectedEpochSum;
+    blk.secEpochMappingGen = tok.mappingGen;
+    blk.secEpochQueryFailed = 0u;
+}
 
 template <typename Visit>
 bool VisitResetDescriptorPages(
@@ -409,7 +368,8 @@ Microsoft::WRL::ComPtr<ScarlettDescriptorBridge::DynamicTableLease>
 ScarlettDescriptorBridge::LeaseDynamicViews(const Heap& heap, UINT count,
                                             bool allowPressureDrain,
                                             bool fromHighEnd,
-                                            DynamicTablePool::AllocationFailure* failure) const noexcept
+                                            DynamicTablePool::AllocationFailure* failure,
+                                            bool allowWideZoneSpill) const noexcept
 {
     if (failure) *failure = {};
     if (!heap.dynamicPool_) return {};
@@ -420,7 +380,8 @@ ScarlettDescriptorBridge::LeaseDynamicViews(const Heap& heap, UINT count,
     // at the high end so wide tables (>128 slots) coalesce cleanly at the low end.
     UINT base = 0u;
     const bool useHighEnd = fromHighEnd || (count <= 128u);
-    if (!heap.dynamicPool_->AllocateDynamicSlice(count, base, allowPressureDrain, useHighEnd, failure)) {
+    if (!heap.dynamicPool_->AllocateDynamicSlice(
+            count, base, allowPressureDrain, useHighEnd, failure, allowWideZoneSpill)) {
         return {};
     }
     lease->pool_ = heap.dynamicPool_;
@@ -500,7 +461,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
         &failedLeaseReq, &failedPool, outResolvedCount, minimumSpan, rawUavDwordMask);
     if (hr == E_OUTOFMEMORY && failedPool) {
         // Drain queue retirements strictly outside Bridge::mutex_ to avoid AB-BA deadlocks.
-        const bool drained = DynamicTablePool::TriggerPressureDrain(failedLeaseReq, failedPool.get());
+        const bool drained = DynamicTablePool::TriggerPressureDrain(
+            failedLeaseReq, failedPool.get(), /*fromHighEnd=*/failedLeaseReq <= 128u);
         hr = ResolveGpuTableForTranslatedOnce(
             titleHandle, tableCount, outGpu, outVisibleHeap, outHeapIndex, outHeapType, outLease,
             requireFullSpan, requireCbvSnapshot, halfViewRelSlots,
@@ -695,20 +657,19 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
         CbvSnapshotPtr snapshot;
     };
     std::shared_ptr<DirectCbvPinTable> pendingPinTable;
-    std::array<PendingDirectCbvPin, 8u> inlineDirectCbvs{};
-    UINT inlineDirectCbvCount = 0u;
+    InPlaceSlotArray<PendingDirectCbvPin, 8u> inlineDirectCbvs;
     std::vector<PendingDirectCbvPin> overflowDirectCbvs;
     const auto clearPendingDirectCbvs = [&]() noexcept {
-        for (UINT i = 0u; i < inlineDirectCbvCount; ++i) {
+        if (inlineDirectCbvs.size() == 0u && overflowDirectCbvs.empty()) return;
+        for (UINT i = 0u; i < inlineDirectCbvs.size(); ++i) {
             if (inlineDirectCbvs[i].pinned && pendingPinTable) pendingPinTable->Unpin(inlineDirectCbvs[i].slot);
             inlineDirectCbvs[i].pinned = false;
-            inlineDirectCbvs[i].snapshot.reset();
         }
+        inlineDirectCbvs.clear();
         for (auto& existing : overflowDirectCbvs) {
             if (existing.pinned && pendingPinTable) pendingPinTable->Unpin(existing.slot);
             existing.pinned = false;
         }
-        inlineDirectCbvCount = 0u;
         overflowDirectCbvs.clear();
     };
     struct PendingDirectCbvCleanupGuard {
@@ -716,7 +677,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
         ~PendingDirectCbvCleanupGuard() noexcept { cleanup(); }
     } pendingDirectCbvCleanupGuard{clearPendingDirectCbvs};
     const auto addPendingDirectCbv = [&](UINT slot, const CbvSnapshotPtr& snap) noexcept -> bool {
-        for (UINT i = 0u; i < inlineDirectCbvCount; ++i) {
+        for (UINT i = 0u; i < inlineDirectCbvs.size(); ++i) {
             if (inlineDirectCbvs[i].slot == slot) {
                 inlineDirectCbvs[i].snapshot = snap;
                 return true;
@@ -730,8 +691,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
         }
         if (!pendingPinTable) pendingPinTable = matchedHeap->directCbvPinTable_;
         if (!pendingPinTable || !pendingPinTable->Pin(slot)) return false;
-        if (inlineDirectCbvCount < inlineDirectCbvs.size()) {
-            inlineDirectCbvs[inlineDirectCbvCount++] = PendingDirectCbvPin{slot, true, snap};
+        if (inlineDirectCbvs.size() < inlineDirectCbvs.capacity()) {
+            inlineDirectCbvs.emplace_back(PendingDirectCbvPin{slot, true, snap});
             return true;
         }
         try {
@@ -822,7 +783,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 }
             }
         }
-        const UINT totalCbvPins = inlineDirectCbvCount + static_cast<UINT>(overflowDirectCbvs.size());
+        const UINT inlineDirectCount = inlineDirectCbvs.size();
+        const UINT totalCbvPins = inlineDirectCount + static_cast<UINT>(overflowDirectCbvs.size());
         if (totalCbvPins > 0u) {
             if (!outLease) return recordResolveFailure("direct_cbv_no_owner", E_INVALIDARG);
             const bool noUavShadows = (matchedHeap->uavShadowCount_.load(std::memory_order_acquire) == 0u);
@@ -835,8 +797,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 }
                 directPins->directCbvPinTable_ = pendingPinTable;
                 for (UINT i = 0u; i < totalCbvPins; ++i) {
-                    auto& item = (i < inlineDirectCbvCount)
-                        ? inlineDirectCbvs[i] : overflowDirectCbvs[i - inlineDirectCbvCount];
+                    auto& item = (i < inlineDirectCount)
+                        ? inlineDirectCbvs[i] : overflowDirectCbvs[i - inlineDirectCount];
                     if (directPins->inlineDirectCbvCount_ < DynamicTableLease::kInlineDirectCbvCap) {
                         directPins->inlineDirectCbvs_[directPins->inlineDirectCbvCount_++] =
                             DynamicTableLease::DirectCbvItem{item.slot, std::move(item.snapshot)};
@@ -865,7 +827,9 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
 
     const auto leaseExactCbvTable = [&](UINT count, bool fromHighEnd = false) noexcept
         -> ComPtr<DynamicTableLease> {
-        auto lease = LeaseDynamicViews(*matchedHeap, count, /*allowPressureDrain=*/false, fromHighEnd, &allocationFailure);
+        auto lease = LeaseDynamicViews(
+            *matchedHeap, count, /*allowPressureDrain=*/false, fromHighEnd,
+            &allocationFailure, /*allowWideZoneSpill=*/allowFallbackShrink);
         if (!lease && allocationFailure.requested > 0u && count <= allocationFailure.capacity) {
             failedPoolLeaseReq = count;
         }
@@ -888,7 +852,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             if (initialCount < requiredSpan) return {};
         }
         if (initialCount <= poolCap) {
-            if (auto lease = LeaseDynamicViews(*matchedHeap, initialCount, false, false, &allocationFailure)) {
+            if (auto lease = LeaseDynamicViews(
+                    *matchedHeap, initialCount, false, false, &allocationFailure, allowFallbackShrink)) {
                 outLeasedCount = initialCount;
                 return lease;
             }
@@ -897,7 +862,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
         if (!requireFullSpan && allowFallbackShrink) {
             for (const UINT cap : std::array<UINT, 6u>{1024u, 512u, 256u, 128u, 64u, 32u}) {
                 if (cap >= initialCount || cap > poolCap || cap < requiredSpan) continue;
-                if (auto lease = LeaseDynamicViews(*matchedHeap, cap, false, false, &allocationFailure)) {
+                if (auto lease = LeaseDynamicViews(
+                        *matchedHeap, cap, false, false, &allocationFailure, allowFallbackShrink)) {
                     outLeasedCount = cap;
                     return lease;
                 }
@@ -915,12 +881,35 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
         CbvSnapshotPtr snapshot;
     };
 
+    struct PreRestagedCbvView {
+        const PreRestagedCbvSlot* contig = nullptr;
+        const InPlaceSlotArray<PreRestagedCbvSlot, 64u>* inPlace = nullptr;
+        UINT count = 0u;
+
+        PreRestagedCbvView() noexcept = default;
+        PreRestagedCbvView(const PreRestagedCbvSlot* arr, UINT n) noexcept : contig(arr), count(n) {}
+        explicit PreRestagedCbvView(const InPlaceSlotArray<PreRestagedCbvSlot, 64u>& arr) noexcept
+            : inPlace(&arr), count(arr.size()) {}
+
+        const PreRestagedCbvSlot* Find(UINT relIdx) const noexcept
+        {
+            if (inPlace) {
+                for (UINT k = 0u; k < count; ++k) {
+                    if ((*inPlace)[k].relIdx == relIdx) return &(*inPlace)[k];
+                }
+                return nullptr;
+            }
+            if (!contig) return nullptr;
+            for (UINT k = 0u; k < count; ++k) {
+                if (contig[k].relIdx == relIdx) return &contig[k];
+            }
+            return nullptr;
+        }
+    };
+
     const auto findPreRestagedCbv = [](const PreRestagedCbvSlot* arr, UINT count,
                                        UINT relIdx) noexcept -> const PreRestagedCbvSlot* {
-        for (UINT k = 0u; arr && k < count; ++k) {
-            if (arr[k].relIdx == relIdx) return &arr[k];
-        }
-        return nullptr;
+        return PreRestagedCbvView(arr, count).Find(relIdx);
     };
 
     const auto isDirectCbvUpdateSafe = [](uint64_t prevSig, bool slotNative, bool slotBound,
@@ -1273,8 +1262,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                            UINT leaseCount,
                                            const CpuMirrorToken* preReadTokens,
                                            UINT preReadCount,
-                                           const PreRestagedCbvSlot* preRestagedCbvs = nullptr,
-                                           UINT preRestagedCbvCount = 0u,
+                                           PreRestagedCbvView preRestagedCbvs = {},
                                            UINT pendingPublicationCount = 0u) noexcept -> HRESULT {
         const UINT dynBase = lease->BaseIndex();
         bool capturePendingPublications = pendingPublicationCount != 0u;
@@ -1784,7 +1772,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                             if (udProfEnabled) ++popProf.xrayOvMisses;
                         }
                         const PreRestagedCbvSlot* preCbv = tokenKind == kCpuMirrorKindCbv
-                            ? findPreRestagedCbv(preRestagedCbvs, preRestagedCbvCount, relIdx) : nullptr;
+                            ? preRestagedCbvs.Find(relIdx) : nullptr;
                         if (preCbv != nullptr && preCbv->baseSig == sig) {
                             if (!preCbv->valid) return recordResolveFailure("lease_cbv_snapshot_failed", E_FAIL);
                             const UINT64 t0 = udProfEnabled ? static_cast<UINT64>(QpcNow()) : 0ull;
@@ -2291,14 +2279,16 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
 
         // Zero-pin weak active-lease sharing deduplicates live tables without pinning pool slots.
         std::array<DynamicTablePool::ActiveSlotKey, kSmallMirroredTableMax> slotKeys;
-        std::array<PreRestagedCbvSlot, 64u> localPreCbvs{};
-        UINT localPreCbvCount = 0u;
+        InPlaceSlotArray<PreRestagedCbvSlot, 64u> localPreCbvs;
         if (preCbvs && preCbvCount > 0u) {
-            localPreCbvCount = (std::min)(preCbvCount, static_cast<UINT>(localPreCbvs.size()));
-            std::copy_n(preCbvs, localPreCbvCount, localPreCbvs.data());
+            const UINT copyCount = (std::min)(preCbvCount, localPreCbvs.capacity());
+            for (UINT p = 0u; p < copyCount; ++p) {
+                localPreCbvs.emplace_back(preCbvs[p]);
+            }
         }
-        std::atomic<uint64_t>* const directSigs = matchedHeap->EnsureLastSyncedTokenSigs();
-        const UINT directSigCount = directSigs ? matchedHeap->lastSyncedTokenSigCount_ : 0u;
+        std::atomic<uint64_t>* directSigs = nullptr;
+        UINT directSigCount = 0u;
+        bool directSigsLoaded = false;
         bool hasNonTokenSlot = false, hasViewRecord = false, hasPendingRaw = false;
         bool hasLazySlot = false, hasDeferredUmaTex = false;
         UINT pendingRawCount = 0u;
@@ -2324,7 +2314,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             }
             if (way.recordEvictEpoch == recEvictEpoch) return ShareEpochState::Current;
             if (way.hasPendingRaw) {
-                return way.count == clampedCount ? ShareEpochState::CheckPendingPublications : ShareEpochState::Stale;
+                return way.count >= clampedCount ? ShareEpochState::CheckPendingPublications : ShareEpochState::Stale;
             }
             return way.hasViewRecord ? ShareEpochState::CheckRecords : ShareEpochState::Current;
         };
@@ -2352,6 +2342,11 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                         break;
                     }
                     hasNonTokenSlot = true;
+                    if (!directSigsLoaded) {
+                        directSigs = matchedHeap->EnsureLastSyncedTokenSigs();
+                        directSigCount = directSigs ? matchedHeap->lastSyncedTokenSigCount_ : 0u;
+                        directSigsLoaded = true;
+                    }
                     const uint64_t qk = matchedHeap->slotQuickKeys_[srcSlot].load(std::memory_order_acquire);
                     const uint64_t ds = (directSigs && srcSlot < directSigCount)
                         ? directSigs[srcSlot].load(std::memory_order_acquire) : 0ull;
@@ -2374,7 +2369,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                     D3D12_CONSTANT_BUFFER_VIEW_DESC cbvDesc{};
                     if (token.cbv.titleSize != 0u) {
                         const uint64_t baseSig = ComputeCpuMirrorTokenSig(token);
-                        const PreRestagedCbvSlot* pre = findPreRestagedCbv(localPreCbvs.data(), localPreCbvCount, i);
+                        const PreRestagedCbvSlot* pre = PreRestagedCbvView(localPreCbvs).Find(i);
                         if (pre && pre->baseSig == baseSig) {
                             if (!pre->valid) {
                                 pool.shareDiag_.notShareCbvFail.fetch_add(1ull, std::memory_order_relaxed);
@@ -2382,14 +2377,14 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                 break;
                             }
                             cbvDesc = pre->desc;
-                        } else if (localPreCbvCount < localPreCbvs.size()) {
+                        } else if (localPreCbvs.size() < localPreCbvs.capacity()) {
                             CbvSnapshotPtr snapshot;
                             const bool ok =
                                 SUCCEEDED(RestageCbv(token.cbv.titleAddr, token.cbv.titleSize, cbvDesc, snapshot)) &&
                                 snapshot && IsValidCbvDesc(cbvDesc);
                             const uint64_t fullSig = ok ? ComputeCbvStateSig(token, cbvDesc) : 0ull;
-                            localPreCbvs[localPreCbvCount++] = PreRestagedCbvSlot{
-                                i, cbvDesc, ok, fullSig, baseSig, std::move(snapshot)};
+                            localPreCbvs.emplace_back(PreRestagedCbvSlot{
+                                i, cbvDesc, ok, fullSig, baseSig, std::move(snapshot)});
                             if (!ok) {
                                 pool.shareDiag_.notShareCbvFail.fetch_add(1ull, std::memory_order_relaxed);
                                 shareable = false;
@@ -2444,11 +2439,12 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
         if (shareable && tailMask != 0u) {
             for (UINT i = 0u; i < clampedCount; ++i) slotKeys[i].w2 |= uint64_t{tailMask} << 40u;
         }
+        bool hasContentDigest = false;
         uint64_t digestLo = 0ull, digestHi = 0ull;
         size_t srcSetIdx = 0u, contentSetIdx = 0u;
-        const uint64_t firstKeyMix = shareable ? (slotKeys[0].w0 ^ slotKeys[0].w1 ^ slotKeys[0].w2) : 0ull;
-        if (shareable) {
-            cpuMirrorStats_.srvTableReuseCandidates.fetch_add(1ull, std::memory_order_relaxed);
+        const auto ensureContentDigest = [&]() noexcept {
+            if (hasContentDigest) return;
+            hasContentDigest = true;
             digestLo = SplitMix64(uint64_t{clampedCount} ^ 0x243F6A8885A308D3ull);
             digestHi = SplitMix64(uint64_t{clampedCount} ^ 0x13198A2E03707344ull);
             for (UINT i = 0u; i < clampedCount; ++i) {
@@ -2458,9 +2454,13 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 digestLo = SplitMix64(digestLo ^ k.w2);
                 digestHi = SplitMix64(digestHi ^ std::rotl(k.w0 ^ k.w2, 23));
             }
-            srcSetIdx = static_cast<size_t>(SplitMix64(uint64_t{index})) & (DynamicTablePool::kActiveSrcSets - 1u);
             contentSetIdx = static_cast<size_t>(digestLo ^ (digestHi >> 17u)) &
                 (DynamicTablePool::kActiveContentSets - 1u);
+        };
+        const uint64_t firstKeyMix = shareable ? (slotKeys[0].w0 ^ slotKeys[0].w1 ^ slotKeys[0].w2) : 0ull;
+        if (shareable) {
+            cpuMirrorStats_.srvTableReuseCandidates.fetch_add(1ull, std::memory_order_relaxed);
+            srcSetIdx = static_cast<size_t>(SplitMix64(uint64_t{index})) & (DynamicTablePool::kActiveSrcSets - 1u);
             const size_t keyBytes = static_cast<size_t>(clampedCount) * sizeof(DynamicTablePool::ActiveSlotKey);
             ComPtr<DynamicTableLease> existing;
             struct SlowShareCandidate {
@@ -2514,6 +2514,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                     }
                 }
                 if (!existing) {
+                    ensureContentDigest();
                     std::shared_lock shareLock(
                         shareTables->contentLocks[contentSetIdx & (DynamicTablePool::kActiveShareLockShards - 1u)].lock);
                     for (auto& way : shareTables->contentSets[contentSetIdx]) {
@@ -2551,13 +2552,15 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             const auto pendingPublicationsCurrent = [&](const DynamicTableLease& candidate) noexcept {
                 const auto& publications = candidate.activePendingRawPublications_;
                 if (hasLazySlot || hasDeferredUmaTex || candidate.HasUnresolvedSlot() ||
-                    publications.size() != pendingRawCount) {
+                    publications.size() < pendingRawCount) {
                     return false;
                 }
                 const auto* const registry = resourceRegistry_.get();
+                UINT matchedPending = 0u;
                 for (const auto& published : publications) {
-                    if (published.slot >= clampedCount ||
-                        !IsPendingRawGuardCurrent(published.vaShard, published.vaEpoch)) return false;
+                    if (published.slot >= clampedCount) continue;
+                    ++matchedPending;
+                    if (!IsPendingRawGuardCurrent(published.vaShard, published.vaEpoch)) return false;
 
                     // Read the current ready history only. Validation cannot decode, create a
                     // shadow or overwrite a slot owned by a recorded command list.
@@ -2606,7 +2609,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                             std::memcmp(&binding->desc, &record->uav, sizeof(record->uav)) != 0) return false;
                     }
                 }
-                return true;
+                return matchedPending == pendingRawCount;
             };
             bool triedPendingPublications = false;
             if (existing && !guardCurrent(*existing.Get())) existing.Reset();
@@ -2645,7 +2648,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
         auto lease = leaseExactCbvTable(clampedCount);
         if (!lease) return recordResolveFailure(failureReason, E_OUTOFMEMORY, clampedCount);
         const HRESULT hr = populateMirroredLease(
-            lease, clampedCount, tokens, clampedCount, localPreCbvs.data(), localPreCbvCount,
+            lease, clampedCount, tokens, clampedCount, PreRestagedCbvView(localPreCbvs),
             shareable && !hasLazySlot && !hasDeferredUmaTex ? pendingRawCount : 0u);
         if (SUCCEEDED(hr) && shareable && *outLease && epochsCurrent()) {
             auto& snapshot = *outLease->Get();
@@ -2654,6 +2657,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 try {
                     snapshot.activeSlotKeys_.assign(slotKeys.data(), slotKeys.data() + clampedCount);
                     if (auto* const shareTables = pool.EnsureActiveShareTables()) {
+                        ensureContentDigest();
                         const bool curHasHalfView = !effectiveHalfViewRelSlots.empty();
                         const auto makeWay = [&](uint64_t kLo, uint64_t kHi) noexcept {
                             return DynamicTablePool::ActiveTableWay{
@@ -2791,7 +2795,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                              const CpuMirrorToken* snapshot = nullptr,
                                              UINT snapshotCount = 0u,
                                              bool rematerializeSnapshot = false) noexcept -> bool {
-        if (inlineDirectCbvCount != 0u || !overflowDirectCbvs.empty()) clearPendingDirectCbvs();
+        if (inlineDirectCbvs.size() != 0u || !overflowDirectCbvs.empty()) clearPendingDirectCbvs();
         auto* const sigs = matchedHeap->lastSyncedTokenSigPtr_.load(std::memory_order_acquire);
         const UINT sigCount = sigs ? matchedHeap->lastSyncedTokenSigCount_ : 0u;
         bool anySynced = false;
@@ -2875,7 +2879,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
         UINT leasedCount = 0u;
         auto lease = leaseWithProgressiveCap(conflictSpan, leasedCount);
         if (!lease) return recordResolveFailure("wide_cbv_conflict_oom", E_OUTOFMEMORY);
-        return populateMirroredLease(lease, leasedCount, peekTokens.data(), tokenCount, peekCbvs.data(), cbvCount);
+        return populateMirroredLease(lease, leasedCount, peekTokens.data(), tokenCount,
+            PreRestagedCbvView(peekCbvs.data(), cbvCount));
     };
 
     if (!halfViewRelSlots.empty() && matchedHeap->type_ == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
@@ -2963,7 +2968,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 }
             }
             ComPtr<DynamicTableLease> halfLease = LeaseDynamicViews(
-                *matchedHeap, requiredHalfLeaseSpan, false, false, &allocationFailure);
+                *matchedHeap, requiredHalfLeaseSpan, false, false, &allocationFailure, allowFallbackShrink);
             if (!halfLease) {
                 failedPoolLeaseReq = allocationFailure.requested;
                 return recordResolveFailure("half_view_lease_oom", E_OUTOFMEMORY, requiredHalfLeaseSpan);
@@ -3061,7 +3066,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 if (outLease) {
                     if (auto lease = leaseExactCbvTable(clampedCount)) {
                         return populateMirroredLease(lease, clampedCount, nullptr, 0u,
-                            widePreCbvs.empty() ? nullptr : widePreCbvs.data(), widePreCbvCount);
+                            PreRestagedCbvView(widePreCbvs.empty() ? nullptr : widePreCbvs.data(), widePreCbvCount));
                     }
                 }
                 if (requireFullSpan) return recordResolveFailure("cbv_wide_exact_oom", E_OUTOFMEMORY, clampedCount);
@@ -3091,6 +3096,17 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             if (!ReadCpuMirrorTokenRange(*matchedHeap, index, clampedCount, tokenBuf)) {
                 return recordResolveFailure("small_mirror_unreadable", E_FAIL);
             }
+            const bool overflowsDirect = (index >= directLimit || clampedCount > directLimit - index);
+            // Isolate mirrored small root tables in fence-retained dynamic leases whenever a
+            // dynamic pool is available so expanding DirectVisibleCount never allows per-frame
+            // transient descriptor ring writes to overwrite in-flight GPU slots in place.
+            const bool forceDynamicLease =
+                matchedHeap->dynamicPool_ != nullptr && outLease != nullptr &&
+                clampedCount <= matchedHeap->dynamicPool_->capacity;
+            if (overflowsDirect || forceDynamicLease) {
+                return resolveSmallMirroredLease(tokenBuf, nullptr, 0u,
+                    overflowsDirect ? "small_overflow_oom" : "small_cbv_conflict_oom");
+            }
             UINT cbvTokenCount = 0u;
             bool allNonCbvSlotsClean = true;
             for (UINT i = 0u; i < clampedCount; ++i) {
@@ -3102,20 +3118,9 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 }
             }
             const bool hasCbvToken = (cbvTokenCount != 0u);
-            const bool overflowsDirect = (index >= directLimit || clampedCount > directLimit - index);
-            // Isolate mirrored small root tables in fence-retained dynamic leases whenever a
-            // dynamic pool is available so expanding DirectVisibleCount never allows per-frame
-            // transient descriptor ring writes to overwrite in-flight GPU slots in place.
-            const bool forceDynamicLease =
-                matchedHeap->dynamicPool_ != nullptr && outLease != nullptr &&
-                clampedCount <= matchedHeap->dynamicPool_->capacity;
             const bool needCbvCheck = hasCbvToken && !(requireFullSpan && !requireCbvSnapshot);
             const bool skipStripeCbvScan = allNonCbvSlotsClean && (!hasCbvToken || needCbvCheck);
             if (!needCbvCheck) {
-                if (overflowsDirect || forceDynamicLease) {
-                    return resolveSmallMirroredLease(tokenBuf, nullptr, 0u,
-                        hasCbvToken ? "small_cbv_overflow_oom" : "small_overflow_oom");
-                }
                 if (!syncDirectMirroredRange(clampedCount, nullptr, 0u, tokenBuf, clampedCount, true)) {
                     return resolveSmallMirroredLease(tokenBuf, nullptr, 0u, "small_cbv_conflict_oom");
                 }
@@ -3135,12 +3140,10 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 }
             }
             UINT smallPreCbvCount = 0u;
-            const bool needsDynamicLease = overflowsDirect || forceDynamicLease ||
+            const bool needsDynamicLease =
                 !tryPrepareDirectCbvs(tokenBuf, clampedCount, 0u, preCbvBuf, preCbvCap, smallPreCbvCount);
             if (needsDynamicLease) {
-                return resolveSmallMirroredLease(tokenBuf, preCbvBuf, smallPreCbvCount,
-                    !overflowsDirect ? "small_cbv_conflict_oom"
-                        : hasCbvToken ? "small_cbv_overflow_oom" : "small_overflow_oom");
+                return resolveSmallMirroredLease(tokenBuf, preCbvBuf, smallPreCbvCount, "small_cbv_conflict_oom");
             }
             if (!syncDirectMirroredRange(clampedCount, preCbvBuf, smallPreCbvCount, tokenBuf, clampedCount, true)) {
                 return resolveSmallMirroredLease(tokenBuf, preCbvBuf, smallPreCbvCount, "small_cbv_conflict_oom");
@@ -3308,14 +3311,13 @@ try
     bool anyArmStateChanged = false;
 
     // Revalidate armed XMem CBV backing pages when XMem mapping generation advances:
-    // check lock-free RO-guard slot + 4 MiB section-chunk epoch first so unrelated
-    // texture streaming mappingGen bumps never acquire XMem SRWLocks, falling back to
-    // batched contiguous XMem verification only for cold or touched sections.
-    if (roEnabled && heap.cbvRoArmedCount_ > 0ull && curXmemGen != 0ull &&
+    // check lock-free RO-guard slot + inline per-block section-chunk epoch first so
+    // unrelated texture streaming mappingGen bumps never acquire XMem or cache SRWLocks,
+    // falling back to batched contiguous XMem verification only for cold or touched sections.
+    if (roEnabled && heap.cbvRoXmemArmedCount_ > 0ull && curXmemGen != 0ull &&
         heap.cbvRoVerifiedXmemGen_ < curXmemGen) {
         static thread_local std::vector<uint64_t> xmemCheckPages;
         xmemCheckPages.clear();
-        auto& cbvSecCache = CbvRoSectionEpochCache::Instance();
         for (auto& kv : heap.cbvRoPages_) {
             auto& blk = kv.second;
             if (blk.armed != 1u || blk.physicalId == 0ull || blk.observedGlobalMapGen >= curXmemGen) {
@@ -3327,15 +3329,17 @@ try
             if (!roSlotsStillClean) {
                 blk.armed = 0u;
                 blk.quietStreak = 0u;
+                blk.ClearSecEpoch();
                 anyArmStateChanged = true;
                 needRebuildCache = true;
                 continue;
             }
-            if (cbvSecCache.TryCheckUnchanged(
-                    blk.primaryPage, blk.physicalId, blk.sectionMapEpoch,
-                    blk.aliasSetHash, blk.aliasCount)) {
+            if (IsRoBlockInlineSecEpochUnchanged(blk)) {
                 blk.observedGlobalMapGen = curXmemGen;
                 continue;
+            }
+            if (blk.secEpochSlotId != 0u) {
+                blk.ClearSecEpoch();
             }
             xmemCheckPages.push_back(kv.first);
         }
@@ -3392,6 +3396,7 @@ try
                         std::span<uint8_t>(chkStillClean.data(), runLen),
                         std::span<uint64_t>(chkNewGen.data(), runLen));
                     bool allBatchClean = (checked == runLen);
+                    bool anyNeedsSecQuery = false;
                     uint64_t uniformBatchGen = (runLen > 0u) ? chkNewGen[0] : 0ull;
                     for (size_t k = 0u; k < runLen; ++k) {
                         const auto nit = heap.cbvRoPages_.find(xmemCheckPages[pi + k]);
@@ -3407,35 +3412,37 @@ try
                             if (chkNewGen[k] != uniformBatchGen) {
                                 uniformBatchGen = 0ull;
                             }
+                            if (nb.secEpochQueryFailed == 0u) {
+                                anyNeedsSecQuery = true;
+                            }
                         } else {
                             allBatchClean = false;
                             nb.armed = 0u;
                             nb.quietStreak = 0u;
+                            nb.ClearSecEpoch();
                             anyArmStateChanged = true;
                             needRebuildCache = true;
                         }
                     }
                     MirrorXMemSectionRangeEpoch bulkTok{};
                     const bool haveBulkTok =
-                        allBatchClean && uniformBatchGen != 0ull &&
+                        allBatchClean && anyNeedsSecQuery && uniformBatchGen != 0ull &&
                         QueryMirrorXMemSectionRangeEpoch(runStart, uint64_t{runLen} << 16u, bulkTok) &&
-                        bulkTok.chunkCount == 1u && bulkTok.mappingGen == uniformBatchGen;
+                        bulkTok.chunkCount >= 1u && bulkTok.mappingGen == uniformBatchGen;
                     for (size_t k = 0u; k < runLen; ++k) {
                         if (k >= checked || chkStillClean[k] == 0u) continue;
                         const auto nit = heap.cbvRoPages_.find(xmemCheckPages[pi + k]);
                         if (nit == heap.cbvRoPages_.end()) continue;
-                        const auto& nb = nit->second;
+                        auto& nb = nit->second;
                         if (haveBulkTok) {
-                            cbvSecCache.Store(
-                                nb.primaryPage, nb.physicalId, nb.sectionMapEpoch,
-                                nb.aliasSetHash, nb.aliasCount, bulkTok);
-                        } else {
+                            StoreRoBlockInlineSecEpoch(nb, bulkTok);
+                        } else if (nb.secEpochQueryFailed == 0u) {
                             MirrorXMemSectionRangeEpoch pgTok{};
                             if (QueryMirrorXMemSectionRangeEpoch(nb.primaryPage, 0x10000ull, pgTok) &&
-                                pgTok.chunkCount == 1u && pgTok.mappingGen == chkNewGen[k]) {
-                                cbvSecCache.Store(
-                                    nb.primaryPage, nb.physicalId, nb.sectionMapEpoch,
-                                    nb.aliasSetHash, nb.aliasCount, pgTok);
+                                pgTok.chunkCount >= 1u && pgTok.mappingGen == chkNewGen[k]) {
+                                StoreRoBlockInlineSecEpoch(nb, pgTok);
+                            } else {
+                                nb.secEpochQueryFailed = 1u;
                             }
                         }
                     }
@@ -3456,23 +3463,28 @@ try
                 if (obsGen > blk.observedGlobalMapGen) {
                     blk.observedGlobalMapGen = obsGen;
                 }
-                MirrorXMemSectionRangeEpoch pgTok{};
-                if (obsGen != 0ull &&
-                    QueryMirrorXMemSectionRangeEpoch(blk.primaryPage, 0x10000ull, pgTok) &&
-                    pgTok.chunkCount == 1u && pgTok.mappingGen == obsGen) {
-                    cbvSecCache.Store(
-                        blk.primaryPage, blk.physicalId, blk.sectionMapEpoch,
-                        blk.aliasSetHash, blk.aliasCount, pgTok);
+                if (blk.secEpochQueryFailed == 0u && obsGen != 0ull) {
+                    MirrorXMemSectionRangeEpoch pgTok{};
+                    if (QueryMirrorXMemSectionRangeEpoch(blk.primaryPage, 0x10000ull, pgTok) &&
+                        pgTok.chunkCount >= 1u && pgTok.mappingGen == obsGen) {
+                        StoreRoBlockInlineSecEpoch(blk, pgTok);
+                    } else {
+                        blk.secEpochQueryFailed = 1u;
+                    }
                 }
             } else {
                 blk.armed = 0u;
                 blk.quietStreak = 0u;
+                blk.ClearSecEpoch();
                 anyArmStateChanged = true;
                 needRebuildCache = true;
             }
             ++pi;
         }
         xmemCheckPages.clear();
+        heap.cbvRoVerifiedXmemGen_ = curXmemGen;
+    } else if (roEnabled && heap.cbvRoXmemArmedCount_ == 0ull && curXmemGen != 0ull &&
+               heap.cbvRoVerifiedXmemGen_ < curXmemGen) {
         heap.cbvRoVerifiedXmemGen_ = curXmemGen;
     }
 
@@ -3485,8 +3497,29 @@ try
         for (UINT idx : heap.cbvUnarmedSlotIndices_) {
             auto& e = heap.cbvSlotCache_[idx];
             const UINT copySize = (std::min)(e.titleSize, kMaxCbvBytes);
-            const UINT64 translated = srv_backing::TranslateScarlettUmaAliasCached(e.titleAddr);
-            const UINT64 effStart = (translated >= 0x10000ull) ? translated : e.titleAddr;
+            UINT64 effStart = e.titleAddr;
+            uint8_t nextUnreadable = e.unreadable;
+            srv_backing::uma_page_cache_detail::PageQueryResult pgRes{};
+            if (srv_backing::uma_page_cache_detail::QueryUmaPageCached(
+                    e.titleAddr, /*allow4kLookup=*/true, pgRes)) {
+                if (pgRes.state == MEM_RESERVE) {
+                    nextUnreadable = 1u;
+                } else {
+                    nextUnreadable = 0u;
+                    if (pgRes.state == MEM_COMMIT) {
+                        const UINT64 resolved = static_cast<UINT64>(
+                            static_cast<INT64>(e.titleAddr) + pgRes.cpuDelta);
+                        if (resolved >= 0x10000ull) {
+                            effStart = resolved;
+                        }
+                    }
+                }
+            } else {
+                const UINT64 translated = srv_backing::TranslateScarlettUmaAliasCached(e.titleAddr);
+                if (translated >= 0x10000ull) {
+                    effStart = translated;
+                }
+            }
             const UINT64 effEnd = (effStart <= UINT64_MAX - copySize)
                 ? (effStart + UINT64{copySize} - 1ull) : effStart;
             const uint64_t p0 = (effStart >= 0x10000ull) ? (effStart & ~0xFFFFull) : 0ull;
@@ -3496,6 +3529,7 @@ try
                 break;
             }
             e.cpuAddr = (e.singlePage != 0u && effStart >= 0x10000ull) ? effStart : 0ull;
+            e.unreadable = nextUnreadable;
         }
         if (!needRebuildCache) {
             heap.cbvSlotCacheXmemGen_ = curXmemGen;
@@ -3523,8 +3557,26 @@ try
                     return;
                 }
                 const UINT copySize = (std::min)(v.cbvTitleSize, kMaxCbvBytes);
-                const UINT64 translated = srv_backing::TranslateScarlettUmaAliasCached(v.cbvTitleAddr);
-                const UINT64 effStart = (translated >= 0x10000ull) ? translated : v.cbvTitleAddr;
+                UINT64 effStart = v.cbvTitleAddr;
+                uint8_t unreadable = 0u;
+                srv_backing::uma_page_cache_detail::PageQueryResult pgRes{};
+                if (srv_backing::uma_page_cache_detail::QueryUmaPageCached(
+                        v.cbvTitleAddr, /*allow4kLookup=*/true, pgRes)) {
+                    if (pgRes.state == MEM_RESERVE) {
+                        unreadable = 1u;
+                    } else if (pgRes.state == MEM_COMMIT) {
+                        const UINT64 resolved = static_cast<UINT64>(
+                            static_cast<INT64>(v.cbvTitleAddr) + pgRes.cpuDelta);
+                        if (resolved >= 0x10000ull) {
+                            effStart = resolved;
+                        }
+                    }
+                } else {
+                    const UINT64 translated = srv_backing::TranslateScarlettUmaAliasCached(v.cbvTitleAddr);
+                    if (translated >= 0x10000ull) {
+                        effStart = translated;
+                    }
+                }
                 const UINT64 effEnd = (effStart <= UINT64_MAX - copySize)
                     ? (effStart + UINT64{copySize} - 1ull) : effStart;
                 const uint64_t p0 = (effStart >= 0x10000ull) ? (effStart & ~0xFFFFull) : 0ull;
@@ -3538,6 +3590,7 @@ try
                 e.cpuPage1 = p1;
                 e.singlePage = (p0 != 0ull && p0 == p1) ? 1u : 0u;
                 e.multiPage = (p0 != 0ull && p1 > p0 + 0x10000ull) ? 1u : 0u;
+                e.unreadable = unreadable;
                 e.cpuAddr = (e.singlePage != 0u && effStart >= 0x10000ull) ? effStart : 0ull;
                 heap.cbvSlotCache_.push_back(e);
                 if (p0 >= 0x10000ull) activePages.insert(p0);
@@ -3608,6 +3661,7 @@ try
                     it != heap.cbvRoPages_.end() && it->second.armed != 0u) {
                     it->second.armed = 0u;
                     it->second.quietStreak = 0u;
+                    it->second.ClearSecEpoch();
                     if (it->second.faultBackoff < 4u) ++it->second.faultBackoff;
                     anyArmStateChanged = true;
                 }
@@ -3617,6 +3671,7 @@ try
                         if (kv.second.armed != 0u && kv.second.peerPage == fPage) {
                             kv.second.armed = 0u;
                             kv.second.quietStreak = 0u;
+                            kv.second.ClearSecEpoch();
                             if (kv.second.faultBackoff < 4u) ++kv.second.faultBackoff;
                             anyArmStateChanged = true;
                         }
@@ -3635,6 +3690,7 @@ try
                 if (!stillArmed) {
                     blk.armed = 0u;
                     blk.quietStreak = 0u;
+                    blk.ClearSecEpoch();
                     if (blk.faultBackoff < 4u) {
                         ++blk.faultBackoff;
                     }
@@ -3850,9 +3906,29 @@ try
             curHash = prevComputedHash;
         } else if (!tlsCbvMemo || !tlsCbvMemo->Find(e.titleAddr, e.titleSize, curHash)) {
             if (e.singlePage != 0u && e.cpuAddr >= 0x10000ull) {
-                curHash = HashCbvCpuBytesDirect(e.titleAddr, e.cpuAddr, e.titleSize);
-                if (profOn && e.cpuAddr != e.titleAddr && curHash != 0ull) {
-                    ++aliasHits;
+                bool skipUnreadable = false;
+                if (e.unreadable != 0u) {
+                    srv_backing::uma_page_cache_detail::PageQueryResult pgRes{};
+                    if (srv_backing::uma_page_cache_detail::QueryUmaPageCached(
+                            e.titleAddr, /*allow4kLookup=*/true, pgRes) &&
+                        pgRes.state == MEM_RESERVE) {
+                        skipUnreadable = true;
+                    } else {
+                        e.unreadable = 0u;
+                    }
+                }
+                if (!skipUnreadable) {
+                    curHash = HashCbvCpuBytesDirect(e.titleAddr, e.cpuAddr, e.titleSize);
+                    if (curHash == 0ull) {
+                        srv_backing::uma_page_cache_detail::PageQueryResult pgRes{};
+                        if (srv_backing::uma_page_cache_detail::QueryUmaPageCached(
+                                e.titleAddr, /*allow4kLookup=*/true, pgRes) &&
+                            pgRes.state == MEM_RESERVE) {
+                            e.unreadable = 1u;
+                        }
+                    } else if (profOn && e.cpuAddr != e.titleAddr) {
+                        ++aliasHits;
+                    }
                 }
             } else {
                 bool usedAlias = false;
@@ -3935,6 +4011,8 @@ try
                     (pgState.backedOff && !pgState.backoffCooldownElapsed)) {
                     if (pgState.backedOff && !pgState.backoffCooldownElapsed) {
                         tlsCbvBackedOffSkip.MarkSkipped(pageVa, cbvArmNowTick + 1000ull);
+                    } else if (pgState.faultCooldownActive) {
+                        tlsCbvBackedOffSkip.MarkSkipped(pageVa, cbvArmNowTick + 50ull);
                     }
                     continue;
                 }
@@ -3955,6 +4033,7 @@ try
                     dst.pfnSlot = xp.pfnSlot;
                     dst.aliasCount = static_cast<uint8_t>(xp.writableAliasCount);
                     dst.armed = 1u;
+                    dst.ClearSecEpoch();
                     if (dst.faultBackoff > 1u && dst.quietStreak >= 8u) {
                         --dst.faultBackoff;
                     }
@@ -3978,6 +4057,7 @@ try
                         dst.pfnSlot = ScarlettReadOnlyPageGuard::kUnknownPfnSlot;
                         dst.aliasCount = 1u;
                         dst.armed = 2u;
+                        dst.ClearSecEpoch();
                         if (dst.faultBackoff > 1u && dst.quietStreak >= 8u) {
                             --dst.faultBackoff;
                         }
@@ -4027,6 +4107,7 @@ try
                     if (!stillClean) {
                         blk.armed = 0u;
                         blk.quietStreak = 0u;
+                        blk.ClearSecEpoch();
                         anyArmStateChanged = true;
                     }
                 }
@@ -4037,12 +4118,16 @@ try
 
     if (anyArmStateChanged) {
         uint64_t armedCnt = 0ull;
+        uint64_t xmemArmedCnt = 0ull;
         uint64_t minPrim = UINT64_MAX, maxPrim = 0ull;
         uint64_t minPeer = UINT64_MAX, maxPeer = 0ull;
         for (const auto& kv : heap.cbvRoPages_) {
             const auto& blk = kv.second;
             if (blk.armed == 0u) continue;
             ++armedCnt;
+            if (blk.armed == 1u && blk.physicalId != 0ull) {
+                ++xmemArmedCnt;
+            }
             if (blk.primaryPage < minPrim) minPrim = blk.primaryPage;
             if (blk.primaryPage > maxPrim) maxPrim = blk.primaryPage;
             if (blk.peerPage >= 0x10000ull) {
@@ -4051,6 +4136,7 @@ try
             }
         }
         heap.cbvRoArmedCount_ = armedCnt;
+        heap.cbvRoXmemArmedCount_ = xmemArmedCnt;
         heap.cbvRoFirstArmedPage_ = (armedCnt != 0ull && maxPrim != 0ull) ? minPrim : 0ull;
         heap.cbvRoLastArmedPage_ = (armedCnt != 0ull && maxPrim != 0ull) ? maxPrim : 0ull;
         heap.cbvRoPeerFirstPage_ = (armedCnt != 0ull && maxPeer != 0ull) ? minPeer : 0ull;
@@ -4157,7 +4243,7 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                 if (!readOk) continue;
                 const uint64_t sig = (tok.magic == kCpuMirrorTokenMagic) ? ComputeCpuMirrorTokenSig(tok) : 0ull;
                 const bool allowTexCreate = allowDeferredUmaTex && !rebindTexBudgetHit;
-                if (SyncDirectMirroredSlot(*heap, slot, tok, false, sig, 0ull, false, allowTexCreate)) {
+                if (SyncDirectMirroredSlot(*heap, slot, tok, false, sig, 0ull, true, allowTexCreate)) {
                     ++totalSynced;
                     cpuMirrorStats_.bindlessSlots.fetch_add(1ull, std::memory_order_relaxed);
                 } else {
@@ -4172,11 +4258,15 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
         }
         // Bounded, livelock-proof revival of direct-bindless buffer SRV/UAV slots
         // previously stamped with ComputeEvictedTokenSig (dynamic slab detach ONLY;
-        // cold-rotated static slabs use demand-driven TryReviveEvictedDirectOriginSlot).
-        // Gated strictly on staticHeadroom + bounded detached slabs + non-local headroom
-        // so background revival never pumps cold slots into a saturated dynamic ring.
+        // >slabBytes umaBuffers_ LRU evictions and dense cold-static overflows route
+        // exclusively to EvictedDirectOriginSlotHint, never EvictedDirectBufSlotHint).
+        // Do NOT block revival once static slabs warm to capacity (liveStaticSlabs ==
+        // maxStaticSlabs); instead back off for 500 ms whenever dynamic slabs actively
+        // detach and throttle per-pass revivals when static slabs are saturated so
+        // dynamic-slab direct-bindless slots revive cleanly with zero bufUp ping-pong.
         if (HasAnyEvictedDirectBufSlotHint() && directSlots > 0u) {
             constexpr uint64_t kMaxReviveDetachedSlabs = 8ull;
+            constexpr uint64_t kDynDetachCooldownThreshold = 2ull;
             const auto slabStats = srv_backing::SnapshotUmaBufferSlabPoolStats();
             const uint64_t nowTickMs = static_cast<uint64_t>(::GetTickCount64());
             const bool staticHeadroom =
@@ -4186,7 +4276,7 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
             if (slabStats.totalDynDetached > prevDynDet) {
                 if (evictedDirectBufReviveLastDynDet_.compare_exchange_strong(
                         prevDynDet, slabStats.totalDynDetached, std::memory_order_acq_rel)) {
-                    if (!staticHeadroom || slabStats.detachedSlabs > kMaxReviveDetachedSlabs) {
+                    if (slabStats.detachedSlabs > kDynDetachCooldownThreshold) {
                         evictedDirectBufReviveCooldownUntilMs_.store(
                             nowTickMs + 500ull, std::memory_order_release);
                     }
@@ -4195,7 +4285,6 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
             const uint64_t cooldownUntilMs =
                 evictedDirectBufReviveCooldownUntilMs_.load(std::memory_order_acquire);
             bool allowDirectBufRevival =
-                staticHeadroom &&
                 (slabStats.detachedSlabs <= kMaxReviveDetachedSlabs) &&
                 (nowTickMs >= cooldownUntilMs);
             if (allowDirectBufRevival) {
@@ -4213,7 +4302,7 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                 const LONGLONG reviveProfT0 = mirrorProfOn ? QpcNow() : 0LL;
                 static const LONGLONG kEvictedBufReviveBudgetTicks = QpcTicksForTenthMs(10LL); // 1.0 ms
                 const LONGLONG reviveStartQpc = QpcNow();
-                const UINT maxRevivals = staticHeadroom ? 64u : 16u;
+                const UINT maxRevivals = staticHeadroom ? 64u : 32u;
                 std::atomic<uint64_t>* const curSigs =
                     heap->lastSyncedTokenSigPtr_.load(std::memory_order_acquire);
                 const UINT sigCount = curSigs ? heap->lastSyncedTokenSigCount_ : 0u;
@@ -4289,22 +4378,9 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                                 }
                                 ++revivedCount;
                                 nextCursorSlot = (slot + 1u) % scanLimit;
-                                if (revivedCount >= maxRevivals) {
-                                    hitBudget = true;
-                                } else if (!staticHeadroom && (revivedCount & 3u) == 0u) {
-                                    const auto liveCheck = srv_backing::SnapshotUmaBufferSlabPoolStats();
-                                    if (liveCheck.detachedSlabs > kMaxReviveDetachedSlabs ||
-                                        liveCheck.totalDynDetached > slabStats.totalDynDetached) {
-                                        if (liveCheck.totalDynDetached > slabStats.totalDynDetached) {
-                                            evictedDirectBufReviveCooldownUntilMs_.store(
-                                                static_cast<uint64_t>(::GetTickCount64()) + 250ull,
-                                                std::memory_order_release);
-                                        }
-                                        hitBudget = true;
-                                    }
-                                }
-                                if (!hitBudget && (revivedCount & 7u) == 0u &&
-                                    (QpcNow() - reviveStartQpc) >= kEvictedBufReviveBudgetTicks) {
+                                if (revivedCount >= maxRevivals ||
+                                    ((revivedCount & 7u) == 0u &&
+                                     (QpcNow() - reviveStartQpc) >= kEvictedBufReviveBudgetTicks)) {
                                     hitBudget = true;
                                 }
                             }
@@ -4381,16 +4457,44 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
         uint64_t curStreamRetryEpoch = SplitMix64(
             curXmemGen ^ SplitMix64(curXcrdEpoch + 0xBF58476D1CE4E5B9ull));
         if (curStreamRetryEpoch == 0ull) curStreamRetryEpoch = 1ull;
+        if (directSlots > 0u &&
+            heap->deferredTexNoAccessCount_.load(std::memory_order_acquire) != 0ull) {
+            static const LONGLONG kNoAccessPromoteBudgetTicks = QpcTicksForTenthMs(5LL);     // 0.5 ms
+            static const LONGLONG kNoAccessPromoteFallbackTicks = QpcTicksForTenthMs(2500LL); // 250.0 ms
+            const bool streamChanged =
+                heap->lastNoAccessRetryEpoch_.load(std::memory_order_acquire) != curStreamRetryEpoch;
+            const LONGLONG prevNoAccessQpc = heap->lastNoAccessRetryQpc_.load(std::memory_order_relaxed);
+            const LONGLONG noAccessNowQpc = streamChanged ? 0LL : QpcNow();
+            const bool fallbackDue = !streamChanged &&
+                (prevNoAccessQpc == 0LL || (noAccessNowQpc - prevNoAccessQpc) >= kNoAccessPromoteFallbackTicks);
+            if (streamChanged || fallbackDue) {
+                bool promoteCompleted = false;
+                const UINT promoted = PromoteReadableNoAccessDeferredTexLocked(
+                    *heap, 512u, kNoAccessPromoteBudgetTicks, &promoteCompleted);
+                if (promoted > 0u) {
+                    heap->lastEmptyDefDrainEpoch_.store(0ull, std::memory_order_release);
+                    heap->lastEmptyDefDrainQpc_.store(0LL, std::memory_order_release);
+                }
+                if (promoteCompleted) {
+                    heap->lastNoAccessRetryEpoch_.store(curStreamRetryEpoch, std::memory_order_release);
+                    heap->lastNoAccessRetryQpc_.store(QpcNow(), std::memory_order_relaxed);
+                }
+            }
+        }
         const uint64_t curDefPending = heap->deferredTexPendingCount_.load(std::memory_order_acquire);
         if (allowDeferredUmaTex && curDefPending != 0ull && directSlots > 0u) {
             static const LONGLONG kBindlessDeferredDrainTicksLow = QpcTicksForTenthMs(15LL);    // 1.5 ms
             static const LONGLONG kBindlessDeferredDrainTicksBoost = QpcTicksForTenthMs(25LL);  // 2.5 ms (<1500 MB srvTex & >=750 MB local headroom)
+            static const LONGLONG kBindlessDeferredDrainTicksBurst = QpcTicksForTenthMs(50LL);  // 5.0 ms (scene-cut burst: pending >= 64 & local < 75%)
             static const LONGLONG kDefDrainMinDryBackoffLow = QpcTicksForTenthMs(500LL);        // 50.0 ms
             static const LONGLONG kDefDrainMinDryBackoffBoost = QpcTicksForTenthMs(250LL);      // 25.0 ms (<1500 MB srvTex & >=750 MB local headroom)
+            static const LONGLONG kDefDrainMinDryBackoffBurst = QpcTicksForTenthMs(100LL);      // 10.0 ms (scene-cut burst)
             static const LONGLONG kDefDrainDryBackoffTicks = QpcTicksForTenthMs(2500LL);        // 250.0 ms
             constexpr UINT64 kDefDrainBoostSrvTexCeilingBytes = 1500ull * 1024ull * 1024ull;
             constexpr UINT64 kDefDrainBoostMinLocalHeadroomBytes = 750ull * 1024ull * 1024ull;
+            constexpr uint64_t kDefDrainSceneBurstMinPending = 64ull;
             bool allowBoost = false;
+            bool allowSceneBurst = false;
             try {
                 if (const auto vramBudget = ScarlettVramBudget::GetPrimaryInstance()) {
                     const auto dyn = vramBudget->ComputeDynamicBudgetThresholds();
@@ -4402,16 +4506,30 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                         (vramBudget->LiveSrvTextureBytes() < kDefDrainBoostSrvTexCeilingBytes) &&
                         !vramBudget->IsL1UnderPressure() &&
                         !vramBudget->IsSrvCacheUnderPressure();
+                    // Allow scene-cut deferred texture bursts below 1,650 MiB srvTex when
+                    // local VRAM and the SRV cache are not under pressure so scene cuts drain
+                    // cleanly without slamming into the 1,800 MiB hard ceiling (reclaims++).
+                    constexpr UINT64 kDefDrainSceneBurstSrvTexCeilingBytes = 1650ull * 1024ull * 1024ull;
+                    allowSceneBurst =
+                        headroomOk &&
+                        (vramBudget->LiveSrvTextureBytes() < kDefDrainSceneBurstSrvTexCeilingBytes) &&
+                        !vramBudget->IsL1UnderPressure() &&
+                        !vramBudget->IsSrvCacheUnderPressure() &&
+                        (curDefPending >= kDefDrainSceneBurstMinPending) &&
+                        (!dyn.hasLocalBudget || dyn.localPressurePercent < 75ull);
                 }
-            } catch (...) { allowBoost = false; }
-            const UINT drainMaxCreates = allowBoost ? 256u : 128u;
-            const LONGLONG drainBudgetTicks = allowBoost
-                ? kBindlessDeferredDrainTicksBoost : kBindlessDeferredDrainTicksLow;
-            const LONGLONG minDryBackoffTicks = allowBoost
-                ? kDefDrainMinDryBackoffBoost : kDefDrainMinDryBackoffLow;
+            } catch (...) { allowBoost = false; allowSceneBurst = false; }
+            const UINT drainMaxCreates = allowSceneBurst ? 512u : (allowBoost ? 256u : 128u);
+            const LONGLONG drainBudgetTicks = allowSceneBurst
+                ? kBindlessDeferredDrainTicksBurst
+                : (allowBoost ? kBindlessDeferredDrainTicksBoost : kBindlessDeferredDrainTicksLow);
+            const LONGLONG minDryBackoffTicks = allowSceneBurst
+                ? kDefDrainMinDryBackoffBurst
+                : (allowBoost ? kDefDrainMinDryBackoffBoost : kDefDrainMinDryBackoffLow);
             const uint64_t curEvictEpoch = deferredTexEvictEpoch_.load(std::memory_order_acquire);
-            const uint64_t curDefEpoch = SplitMix64(
-                curTopoEpoch ^ curStreamRetryEpoch ^ curEvictEpoch);
+            // Decouple deferred UMA texture dry-skip from global vaTopologyEpoch_ so
+            // unrelated placed buffer creations do not defeat fullDrySkip every submit.
+            const uint64_t curDefEpoch = SplitMix64(curStreamRetryEpoch ^ curEvictEpoch);
             const LONGLONG defDrainProfT0 = QpcNow();
             const LONGLONG prevDryQpc = heap->lastEmptyDefDrainQpc_.load(std::memory_order_acquire);
             const uint64_t prevDryCount = heap->lastEmptyDefDrainCount_.load(std::memory_order_acquire);
@@ -4447,19 +4565,29 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
             }
         }
         const LONGLONG scanProfT0 = mirrorProfOn ? QpcNow() : 0LL;
-        // Retry transient ComputeFailedTokenSig slots immediately on registry topology
-        // advances, and at most once per 250 ms on XMem/XCRDAPI streaming advances so
-        // bindless textures committed after descriptor creation revive promptly without
-        // forcing 4ms rolling-scan retry storms during heavy streaming.
+        // Retry transient ComputeFailedTokenSig slots immediately on full registry clear
+        // (vaGlobalClearEpoch_), and at most once per 250 ms on registry topology or
+        // XMem/XCRDAPI streaming advances. VA-exact resource creations already wake
+        // affected slots immediately via deferredVaShards_ + EnqueueVaRebindDirtySlot.
         static const LONGLONG kStreamFailedRetryIntervalTicks = QpcTicksForTenthMs(2500LL); // 250.0 ms
-        const bool topoRetryDue =
-            (heap->lastFailedRetryEpoch_.load(std::memory_order_acquire) != curTopoEpoch);
+        static const LONGLONG kTopoFailedRetryIntervalTicks = QpcTicksForTenthMs(2500LL);   // 250.0 ms
+        const uint64_t curGlobalClearForRetry = vaGlobalClearEpoch_.load(std::memory_order_acquire);
+        bool topoRetryDue = false;
+        LONGLONG retryCheckQpc = 0LL;
+        if (heap->lastFailedRetryGlobalClearEpoch_.load(std::memory_order_acquire) != curGlobalClearForRetry) {
+            topoRetryDue = true;
+        } else if (heap->lastFailedRetryEpoch_.load(std::memory_order_acquire) != curTopoEpoch) {
+            const LONGLONG prevTopoQpc = heap->lastTopoFailedRetryQpc_.load(std::memory_order_relaxed);
+            retryCheckQpc = QpcNow();
+            topoRetryDue = (prevTopoQpc == 0LL ||
+                            (retryCheckQpc - prevTopoQpc) >= kTopoFailedRetryIntervalTicks);
+        }
         bool streamRetryDue = false;
         if (heap->lastStreamFailedRetryEpoch_.load(std::memory_order_acquire) != curStreamRetryEpoch) {
             const LONGLONG prevStreamQpc = heap->lastStreamFailedRetryQpc_.load(std::memory_order_relaxed);
-            const LONGLONG nowQpc = QpcNow();
+            if (retryCheckQpc == 0LL) retryCheckQpc = QpcNow();
             streamRetryDue = (prevStreamQpc == 0LL ||
-                              (nowQpc - prevStreamQpc) >= kStreamFailedRetryIntervalTicks);
+                              (retryCheckQpc - prevStreamQpc) >= kStreamFailedRetryIntervalTicks);
         }
         const bool retryFailedSlots = topoRetryDue || streamRetryDue;
         const bool useWatch = hasFn != nullptr && queryFn != nullptr &&
@@ -4627,10 +4755,15 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                         heap->bindlessSyncCursor_.store(0u, std::memory_order_relaxed);
                         heap->lastBindlessRollingScanQpc_.store(0LL, std::memory_order_relaxed);
                         if (!skippedDeferredRetry) {
-                            heap->lastFailedRetryEpoch_.store(curTopoEpoch, std::memory_order_release);
+                            const LONGLONG retryDoneQpc = (topoRetryDue || streamRetryDue) ? QpcNow() : 0LL;
+                            if (topoRetryDue) {
+                                heap->lastFailedRetryEpoch_.store(curTopoEpoch, std::memory_order_release);
+                                heap->lastFailedRetryGlobalClearEpoch_.store(curGlobalClearForRetry, std::memory_order_release);
+                                heap->lastTopoFailedRetryQpc_.store(retryDoneQpc, std::memory_order_relaxed);
+                            }
                             if (streamRetryDue) {
                                 heap->lastStreamFailedRetryEpoch_.store(curStreamRetryEpoch, std::memory_order_release);
-                                heap->lastStreamFailedRetryQpc_.store(QpcNow(), std::memory_order_relaxed);
+                                heap->lastStreamFailedRetryQpc_.store(retryDoneQpc, std::memory_order_relaxed);
                             }
                         }
                     }
@@ -5260,6 +5393,7 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                                         auto& blk = heap->mirrorRoBlocks_[bi];
                                         blk.armed = 0u;
                                         blk.quietStreak = 0u;
+                                        blk.ClearSecEpoch();
                                         if (blk.faultBackoff < 4u) ++blk.faultBackoff;
                                         anyArmStateChanged = true;
                                         if (mirrorProfOn) {
@@ -5275,6 +5409,7 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                                         if (blk.armed != 0u && blk.peerPage == fPage) {
                                             blk.armed = 0u;
                                             blk.quietStreak = 0u;
+                                            blk.ClearSecEpoch();
                                             if (blk.faultBackoff < 4u) ++blk.faultBackoff;
                                             anyArmStateChanged = true;
                                         }
@@ -5289,8 +5424,9 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                     }
 
                     // Batched XMem mapping-generation revalidation for armed MEM_MAPPED blocks.
-                    // Use lock-free section-range epoch first so unrelated XMem texture streaming
-                    // bumps advance verified generations in O(1) without acquiring XMem SRWLocks.
+                    // Use lock-free whole-heap section-range epoch first, then per-block inline
+                    // section-range epochs for multi-section heaps, falling back to batched XMem
+                    // verification only for cold or touched sections.
                     if (heap->mirrorRoArmedCount_ > 0ull && curXmemGen != 0ull &&
                         heap->mirrorRoVerifiedXmemGen_ < curXmemGen) {
                         if (MirrorRoSectionEpochCache::Instance().TryCheckUnchanged(
@@ -5316,6 +5452,27 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                                     ++bi;
                                     continue;
                                 }
+                                if (blk.secEpochSlotId != 0u) {
+                                    const bool roClean =
+                                        roGuard.IsPageStillClean(blk.primaryPage, blk.pfnSlot, blk.roEpoch) &&
+                                        (blk.peerPage == 0ull ||
+                                         roGuard.IsPageStillClean(blk.peerPage, blk.pfnSlot, blk.roEpoch));
+                                    if (!roClean) {
+                                        blk.armed = 0u;
+                                        blk.quietStreak = 0u;
+                                        blk.ClearSecEpoch();
+                                        anyArmStateChanged = true;
+                                        anyXmemRevalDisarmed = true;
+                                        ++bi;
+                                        continue;
+                                    }
+                                    if (IsRoBlockInlineSecEpochUnchanged(blk)) {
+                                        blk.observedGlobalMapGen = curXmemGen;
+                                        ++bi;
+                                        continue;
+                                    }
+                                    blk.ClearSecEpoch();
+                                }
                                 const bool batchable =
                                     (blk.aliasCount == 1u && blk.peerPage == 0ull) ||
                                     (blk.aliasCount == 2u && blk.peerPage >= 0x10000ull);
@@ -5330,6 +5487,7 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                                         if (nb.armed != 1u || nb.physicalId == 0ull ||
                                             !nbBatch || nb.aliasSetHash == 0ull ||
                                             nb.observedGlobalMapGen >= curXmemGen ||
+                                            nb.secEpochSlotId != 0u ||
                                             nb.primaryPage != runStart + (uint64_t{runLen} << 16u)) {
                                             break;
                                         }
@@ -5346,17 +5504,48 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                                             curXmemGen,
                                             std::span<uint8_t>(chkStillClean.data(), runLen),
                                             std::span<uint64_t>(chkNewGen.data(), runLen));
+                                        bool allRunClean = (checked == runLen);
+                                        bool anyRunNeedsSec = false;
+                                        uint64_t uniformRunGen = (runLen > 0u) ? chkNewGen[0] : 0ull;
                                         for (size_t k = 0u; k < runLen; ++k) {
                                             auto& nb = heap->mirrorRoBlocks_[bi + k];
                                             if (k < checked && chkStillClean[k] != 0u) {
                                                 if (chkNewGen[k] > nb.observedGlobalMapGen) {
                                                     nb.observedGlobalMapGen = chkNewGen[k];
                                                 }
+                                                if (chkNewGen[k] != uniformRunGen) {
+                                                    uniformRunGen = 0ull;
+                                                }
+                                                if (nb.secEpochQueryFailed == 0u) {
+                                                    anyRunNeedsSec = true;
+                                                }
                                             } else {
+                                                allRunClean = false;
                                                 nb.armed = 0u;
                                                 nb.quietStreak = 0u;
+                                                nb.ClearSecEpoch();
                                                 anyArmStateChanged = true;
                                                 anyXmemRevalDisarmed = true;
+                                            }
+                                        }
+                                        MirrorXMemSectionRangeEpoch runTok{};
+                                        const bool haveRunTok =
+                                            allRunClean && anyRunNeedsSec && uniformRunGen != 0ull &&
+                                            QueryMirrorXMemSectionRangeEpoch(runStart, uint64_t{runLen} << 16u, runTok) &&
+                                            runTok.chunkCount >= 1u && runTok.mappingGen == uniformRunGen;
+                                        for (size_t k = 0u; k < runLen; ++k) {
+                                            if (k >= checked || chkStillClean[k] == 0u) continue;
+                                            auto& nb = heap->mirrorRoBlocks_[bi + k];
+                                            if (haveRunTok) {
+                                                StoreRoBlockInlineSecEpoch(nb, runTok);
+                                            } else if (nb.secEpochQueryFailed == 0u) {
+                                                MirrorXMemSectionRangeEpoch pgTok{};
+                                                if (QueryMirrorXMemSectionRangeEpoch(nb.primaryPage, 0x10000ull, pgTok) &&
+                                                    pgTok.chunkCount >= 1u && pgTok.mappingGen == chkNewGen[k]) {
+                                                    StoreRoBlockInlineSecEpoch(nb, pgTok);
+                                                } else {
+                                                    nb.secEpochQueryFailed = 1u;
+                                                }
                                             }
                                         }
                                         bi += static_cast<UINT>(runLen);
@@ -5376,9 +5565,19 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                                     if (obsGen > blk.observedGlobalMapGen) {
                                         blk.observedGlobalMapGen = obsGen;
                                     }
+                                    if (blk.secEpochQueryFailed == 0u && obsGen != 0ull) {
+                                        MirrorXMemSectionRangeEpoch pgTok{};
+                                        if (QueryMirrorXMemSectionRangeEpoch(blk.primaryPage, 0x10000ull, pgTok) &&
+                                            pgTok.chunkCount >= 1u && pgTok.mappingGen == obsGen) {
+                                            StoreRoBlockInlineSecEpoch(blk, pgTok);
+                                        } else {
+                                            blk.secEpochQueryFailed = 1u;
+                                        }
+                                    }
                                 } else {
                                     blk.armed = 0u;
                                     blk.quietStreak = 0u;
+                                    blk.ClearSecEpoch();
                                     anyArmStateChanged = true;
                                     anyXmemRevalDisarmed = true;
                                 }
@@ -5386,13 +5585,18 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                             }
                             heap->mirrorRoVerifiedXmemGen_ = curXmemGen;
                             if (!anyXmemRevalDisarmed) {
-                                MirrorXMemSectionRangeEpoch freshTok{};
-                                if (QueryMirrorXMemSectionRangeEpoch(
-                                        roFirstFullPage, roLastFullPageExcl - roFirstFullPage, freshTok)) {
-                                    MirrorRoSectionEpochCache::Instance().Store(
-                                        heap->heapId_, roFirstFullPage, roLastFullPageExcl, freshTok);
+                                if (!heap->mirrorRoWholeEpochFailed_) {
+                                    MirrorXMemSectionRangeEpoch freshTok{};
+                                    if (QueryMirrorXMemSectionRangeEpoch(
+                                            roFirstFullPage, roLastFullPageExcl - roFirstFullPage, freshTok)) {
+                                        MirrorRoSectionEpochCache::Instance().Store(
+                                            heap->heapId_, roFirstFullPage, roLastFullPageExcl, freshTok);
+                                    } else {
+                                        heap->mirrorRoWholeEpochFailed_ = true;
+                                    }
                                 }
                             } else {
+                                heap->mirrorRoWholeEpochFailed_ = false;
                                 MirrorRoSectionEpochCache::Instance().Invalidate(heap->heapId_);
                             }
                         }
@@ -5834,6 +6038,7 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                             // fall through to unarmed 4 KiB rolling-hash scan with exponential cooldown.
                             blk.armed = 0u;
                             blk.quietStreak = 0u;
+                            blk.ClearSecEpoch();
                             if (blk.faultBackoff < 4u) {
                                 ++blk.faultBackoff;
                             }
@@ -5936,6 +6141,7 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                                             dst.pfnSlot = xp.pfnSlot;
                                             dst.aliasCount = static_cast<uint8_t>(xp.writableAliasCount);
                                             dst.armed = 1u;
+                                            dst.ClearSecEpoch();
                                             anyArmStateChanged = true;
                                             try { newlyArmedBlocks.push_back(firstBi + static_cast<UINT>(k)); } catch (...) {}
                                         }
@@ -5971,6 +6177,7 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                                             dst.pfnSlot = ScarlettReadOnlyPageGuard::kUnknownPfnSlot;
                                             dst.aliasCount = 1u;
                                             dst.armed = 2u;
+                                            dst.ClearSecEpoch();
                                             anyArmStateChanged = true;
                                             try { newlyArmedBlocks.push_back(firstBi + static_cast<UINT>(k)); } catch (...) {}
                                         }
@@ -5998,6 +6205,7 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                                     dst.pfnSlot = xp.pfnSlot;
                                     dst.aliasCount = static_cast<uint8_t>(xp.writableAliasCount);
                                     dst.armed = 1u;
+                                    dst.ClearSecEpoch();
                                     anyArmStateChanged = true;
                                     try { newlyArmedBlocks.push_back(firstBi); } catch (...) {}
                                 } else if (xStatus == ScarlettReadOnlyPageGuard::XmemArmStatus::NotXmemMapped) {
@@ -6018,6 +6226,7 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                                         dst.pfnSlot = ScarlettReadOnlyPageGuard::kUnknownPfnSlot;
                                         dst.aliasCount = 1u;
                                         dst.armed = 2u;
+                                        dst.ClearSecEpoch();
                                         anyArmStateChanged = true;
                                         try { newlyArmedBlocks.push_back(firstBi); } catch (...) {}
                                     } else {
@@ -6076,6 +6285,7 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                                     if (!postOk || !curPageClean) {
                                         blk.armed = 0u;
                                         blk.quietStreak = 0u;
+                                        blk.ClearSecEpoch();
                                         anyArmStateChanged = true;
                                         break;
                                     }
@@ -6098,6 +6308,7 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                                 if (!stillCleanAfterPost) {
                                     blk.armed = 0u;
                                     blk.quietStreak = 0u;
+                                    blk.ClearSecEpoch();
                                     anyArmStateChanged = true;
                                 }
                             }
@@ -6132,10 +6343,15 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                 }
             }
             if (secondHalfOk) {
-                heap->lastFailedRetryEpoch_.store(curTopoEpoch, std::memory_order_release);
+                const LONGLONG retryDoneQpc = (topoRetryDue || streamRetryDue) ? QpcNow() : 0LL;
+                if (topoRetryDue) {
+                    heap->lastFailedRetryEpoch_.store(curTopoEpoch, std::memory_order_release);
+                    heap->lastFailedRetryGlobalClearEpoch_.store(curGlobalClearForRetry, std::memory_order_release);
+                    heap->lastTopoFailedRetryQpc_.store(retryDoneQpc, std::memory_order_relaxed);
+                }
                 if (streamRetryDue) {
                     heap->lastStreamFailedRetryEpoch_.store(curStreamRetryEpoch, std::memory_order_release);
-                    heap->lastStreamFailedRetryQpc_.store(QpcNow(), std::memory_order_relaxed);
+                    heap->lastStreamFailedRetryQpc_.store(retryDoneQpc, std::memory_order_relaxed);
                 }
             }
             if (allowDeferredUmaTex) {

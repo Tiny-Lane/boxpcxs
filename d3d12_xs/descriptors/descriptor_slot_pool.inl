@@ -134,8 +134,54 @@ inline UINT ScarlettDescriptorBridge::DynamicTablePool::LargestFreeRunLocked() c
     return segMax_.size() > 1u ? segMax_[1] : 0u;
 }
 
+inline UINT ScarlettDescriptorBridge::DynamicTablePool::WideZoneReserveEndLocked() const noexcept
+{
+    if (capacity < 16384u) {
+        return 0u;
+    }
+    // Reserve 37.5% of the dynamic pool for wide (>128-slot) leases so late-scene
+    // 129..256-slot table bursts (~104k slots) never spill into the high-end small zone.
+    return ((capacity * 3u) >> 3u) & ~((1u << kBucketShift) - 1u);
+}
+
+inline bool ScarlettDescriptorBridge::DynamicTablePool::CanSatisfyLocked(
+    UINT count, bool fromHighEnd, bool allowWideZoneSpill) const noexcept
+{
+    if (!count || count > freeCount.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    if (!metadataInitialized_) {
+        return count <= capacity;
+    }
+    if (segMax_.size() <= 1u || segMax_[1] < count) {
+        return false;
+    }
+    const UINT wideReserveEnd = WideZoneReserveEndLocked();
+    if (allowWideZoneSpill || !fromHighEnd || count > 128u || wideReserveEnd == 0u) {
+        return true;
+    }
+    // Disjoint coalesced runs mean the globally highest-start run >= count also
+    // maximizes (start + length - count). Verify it stays above wideReserveEnd.
+    UINT node = 1u;
+    while (node < segBase_) {
+        const UINT right = (node << 1u) | 1u;
+        node = (segMax_[right] >= count) ? right : (node << 1u);
+    }
+    const UINT bucket = node - segBase_;
+    UINT bestStart = kNone;
+    UINT bestLen = 0u;
+    for (UINT cur = bucketHeads_[bucket]; cur != kNone; cur = runs_[cur].next) {
+        const UINT curLen = runs_[cur].length;
+        if (curLen >= count && (bestStart == kNone || cur > bestStart)) {
+            bestStart = cur;
+            bestLen = curLen;
+        }
+    }
+    return bestStart != kNone && (bestStart + (bestLen - count)) >= wideReserveEnd;
+}
+
 inline bool ScarlettDescriptorBridge::DynamicTablePool::TriggerPressureDrain(
-    UINT requestedSlots, const DynamicTablePool* targetPool) noexcept
+    UINT requestedSlots, const DynamicTablePool* targetPool, bool fromHighEnd) noexcept
 {
     const PressureDrainFn drain = s_pressureDrainFn.load(std::memory_order_acquire);
     if (!drain) return false;
@@ -143,11 +189,12 @@ inline bool ScarlettDescriptorBridge::DynamicTablePool::TriggerPressureDrain(
     struct Request {
         const DynamicTablePool* pool;
         UINT count;
-    } request{targetPool, requestedSlots};
+        bool fromHighEnd;
+    } request{targetPool, requestedSlots, fromHighEnd};
     const auto canSatisfy = +[](void* context) noexcept {
         const auto& req = *static_cast<const Request*>(context);
         std::lock_guard lock(req.pool->mutex);
-        return req.pool->LargestFreeRunLocked() >= req.count;
+        return req.pool->CanSatisfyLocked(req.count, req.fromHighEnd, /*allowWideZoneSpill=*/false);
     };
     s_pressureDrainCount.fetch_add(1ull, std::memory_order_relaxed);
     if (targetPool) {
@@ -193,7 +240,7 @@ ScarlettDescriptorBridge::DynamicTablePool::SnapshotTelemetry() const noexcept
 
 inline bool ScarlettDescriptorBridge::DynamicTablePool::AllocateDynamicSlice(
     UINT count, UINT& outBase, bool allowPressureDrain, bool fromHighEnd,
-    AllocationFailure* failure) noexcept
+    AllocationFailure* failure, bool allowWideZoneSpill) noexcept
 {
     if (failure) *failure = {};
     const auto captureFailureLocked = [&]() noexcept {
@@ -210,23 +257,26 @@ inline bool ScarlettDescriptorBridge::DynamicTablePool::AllocateDynamicSlice(
         }
         return false;
     }
-    const auto tryAllocate = [&]() noexcept {
-        const bool allocated = TryAllocateLocked(count, outBase, fromHighEnd);
+    const auto tryAllocate = [&](bool permitWideSpill) noexcept {
+        const bool allocated = TryAllocateLocked(count, outBase, fromHighEnd, permitWideSpill);
         if (allocationTrace_) TraceAllocationLocked(count, fromHighEnd, allocated, allocated ? outBase : 0u);
         return allocated;
     };
     {
         std::lock_guard lock(mutex);
-        if (tryAllocate()) {
+        // When pressure drain is permitted, guard the low-end wide zone on pass 1 so
+        // completed GPU batches drain before small leases can fragment wide runs.
+        const bool pass1Spill = allowPressureDrain ? false : allowWideZoneSpill;
+        if (tryAllocate(pass1Spill)) {
             return true;
         }
         captureFailureLocked();
     }
     if (!allowPressureDrain) return false;
     // Completion can destroy leases, so never drain while holding mutex.
-    const bool drained = TriggerPressureDrain(count, this);
+    const bool drained = TriggerPressureDrain(count, this, fromHighEnd);
     std::lock_guard lock(mutex);
-    const bool allocated = tryAllocate();
+    const bool allocated = tryAllocate(allowWideZoneSpill);
     if (allocated) {
         if (failure) *failure = {};
     } else {
@@ -239,7 +289,7 @@ inline bool ScarlettDescriptorBridge::DynamicTablePool::AllocateDynamicSlice(
 }
 
 inline bool ScarlettDescriptorBridge::DynamicTablePool::TryAllocateLocked(
-    UINT count, UINT& outBase, bool fromHighEnd) noexcept
+    UINT count, UINT& outBase, bool fromHighEnd, bool allowWideZoneSpill) noexcept
 {
     if (!count || count > freeCount.load(std::memory_order_relaxed)) {
         return false;
@@ -269,6 +319,24 @@ inline bool ScarlettDescriptorBridge::DynamicTablePool::TryAllocateLocked(
                 }
                 const UINT b = n - segBase_;
                 return b < numBuckets ? b : kNone;
+            }
+            n >>= 1u;
+        }
+        return kNone;
+    };
+    const auto findLastBucketAtOrBefore = [&](UINT maxBucket) noexcept -> UINT {
+        if (segBase_ == 0u || bucketHeads_.empty()) return kNone;
+        const UINT clampedMax = (std::min)(maxBucket, static_cast<UINT>(bucketHeads_.size() - 1u));
+        UINT n = segBase_ + clampedMax;
+        if (segMax_[n] >= count) return clampedMax;
+        while (n > 1u) {
+            if ((n & 1u) != 0u && segMax_[n ^ 1u] >= count) {
+                n ^= 1u;
+                while (n < segBase_) {
+                    const UINT right = (n << 1u) | 1u;
+                    n = (segMax_[right] >= count) ? right : (n << 1u);
+                }
+                return n - segBase_;
             }
             n >>= 1u;
         }
@@ -354,6 +422,43 @@ inline bool ScarlettDescriptorBridge::DynamicTablePool::TryAllocateLocked(
         }
     }
     if (start == kNone) return false;
+
+    const UINT wideReserveEnd = WideZoneReserveEndLocked();
+    if (fromHighEnd && count <= 128u && wideReserveEnd != 0u) {
+        const UINT candidateAllocStart = start + (length - count);
+        if (candidateAllocStart < wideReserveEnd) {
+            // High zone [wideReserveEnd, capacity) cannot fit count. Refuse before
+            // pressure drain so retired batches free high-zone space instead of letting
+            // small leases invade and landmine the low-end wide-table arena.
+            if (!allowWideZoneSpill) {
+                return false;
+            }
+            // On post-drain spillover into the wide zone, prefer small holes (<=128)
+            // before carving >128-slot wide holes below 258-slot table widths.
+            if (length > 128u) {
+                UINT smallHoleStart = kNone;
+                UINT smallHoleLen = 0u;
+                UINT probeBucket = bucket;
+                for (UINT probes = 0u; probes < 32u && smallHoleStart == kNone; ++probes) {
+                    for (UINT cur = bucketHeads_[probeBucket]; cur != kNone; cur = runs_[cur].next) {
+                        const UINT curLen = runs_[cur].length;
+                        if (curLen >= count && curLen <= 128u &&
+                            (smallHoleStart == kNone || cur > smallHoleStart)) {
+                            smallHoleStart = cur;
+                            smallHoleLen = curLen;
+                        }
+                    }
+                    if (smallHoleStart != kNone || probeBucket == 0u) break;
+                    probeBucket = findLastBucketAtOrBefore(probeBucket - 1u);
+                    if (probeBucket == kNone) break;
+                }
+                if (smallHoleStart != kNone) {
+                    start = smallHoleStart;
+                    length = smallHoleLen;
+                }
+            }
+        }
+    }
 
     RemoveFreeRun(start);
     const UINT remainder = length - count;

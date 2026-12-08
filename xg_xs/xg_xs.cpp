@@ -584,7 +584,9 @@ public:
         // Only generate the Gen9 descriptor encodings verified against the
         // PC tools DLL. The base address is intentionally zero: XG returns
         // a view template, not a descriptor for an allocated resource.
-        if (dimension_ == XG_RESOURCE_DIMENSION_TEXTURE1D && swizzleMode_ != XG_SWIZZLE_MODE_LINEAR) return E_NOTIMPL;
+        // Tiled 1D resources share the verified thin-2D layouts and emit
+        // resourceType = 0xC0000000 (verified against GDKX 261000 gen9/xg_xs.dll
+        // for LINEAR, 64KB_Z_X, and 64KB_R_X).
         const bool verifiedXor = planes_[planeIndex].xorEq != nullptr ||
             (volume_ && swizzleMode_ == XG_SWIZZLE_MODE_64KB_D_X && planes_[planeIndex].format.bytes >= 8u);
         if (volume_ && !verifiedXor && swizzleMode_ != XG_SWIZZLE_MODE_LINEAR && swizzleMode_ != XG_SWIZZLE_MODE_4KB_S &&

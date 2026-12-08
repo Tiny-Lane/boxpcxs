@@ -118,6 +118,17 @@ public:
         return DrainFromRing(fn, force);
     }
 
+    // Records a direct CPU texture/resource write (e.g. ID3D12Resource::Unmap on
+    // a DEFAULT-heap Xbox UMA texture) into the dirty-range epoch table and its
+    // UMA alias so streaming and placed texture rechecks refresh promptly.
+    void RecordCpuWriteRange(uint64_t va, uint64_t byteSize) noexcept
+    {
+        if (va < 0x10000ull || byteSize == 0ull) {
+            return;
+        }
+        RecordCompletedRange(va, byteSize);
+    }
+
 private:
     static void WINAPI OnPushWriteNotify(void* destVa, uint64_t byteSize, void* /*userContext*/) noexcept
     {

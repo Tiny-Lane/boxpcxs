@@ -1034,6 +1034,8 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
         UINT32 xBits = 0u, yBits = 0u, zBits = 0u;
         UINT64 uploadPackedBytes = 0ull, uploadBatchOff = UINT64_MAX, dstBytes = 0ull, uavBatchOff = UINT64_MAX;
         UINT64 totalRawBytes = 0ull, totalStagingBytes = 0ull, uavOff = 0ull;
+        uint32_t uavWave = 0u;
+        bool usesOversizedUav = false;
         D3D12_GPU_VIRTUAL_ADDRESS uploadGpuBase = 0ull, uavGpuBase = 0ull;
         ComPtr<ID3D12Resource> ownUploadRes, uavRes;
     };
@@ -1198,7 +1200,10 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
 
     pool_core::PooledBufferRecycler::AcquiredBuffer sharedUpload{};
     if (combinedUploadBytes > 0ull && FAILED(AcquireUploadBuffer(combinedUploadBytes, sharedUpload))) sharedUpload = {};
-    UINT64 combinedUavBytes = 0ull;
+    uint32_t nextPooledWave = 0u;
+    UINT64 curPooledWaveBytes = 0ull;
+    UINT64 maxPooledWaveBytes = 0ull;
+    UINT64 maxOversizedUavBytes = 0ull;
     size_t validCount = 0u;
     for (auto& item : prepared) {
         const auto failPrep = [&](DetileRejectReason reason, HRESULT hr) noexcept {
@@ -1228,21 +1233,54 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
             if (!useShared) item.ownUploadRes = std::move(ownBuf.resource);
         }
         ++validCount;
-        const UINT64 uOff = AlignUpU64(combinedUavBytes, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
-        if (uOff <= kMaxPooledBatchBytes && item.dstBytes <= kMaxPooledBatchBytes - uOff) {
-            item.uavBatchOff = uOff; combinedUavBytes = uOff + item.dstBytes;
+        // Partition items into <= kMaxPooledBatchBytes (8 MiB) waves that sequentially reuse a single
+        // pooled scratch UAV buffer on this command list (eliminating unpooled InternalL1 UAV spikes).
+        if (item.dstBytes <= kMaxPooledBatchBytes) {
+            UINT64 uOff = AlignUpU64(curPooledWaveBytes, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+            if (curPooledWaveBytes > 0ull &&
+                (uOff > kMaxPooledBatchBytes || item.dstBytes > kMaxPooledBatchBytes - uOff)) {
+                ++nextPooledWave;
+                curPooledWaveBytes = 0ull;
+                uOff = 0ull;
+            }
+            item.uavWave = nextPooledWave;
+            item.uavBatchOff = uOff;
+            item.usesOversizedUav = false;
+            curPooledWaveBytes = uOff + item.dstBytes;
+            maxPooledWaveBytes = (std::max)(maxPooledWaveBytes, curPooledWaveBytes);
+        } else {
+            item.usesOversizedUav = true;
+            item.uavBatchOff = 0ull;
+            maxOversizedUavBytes = (std::max)(maxOversizedUavBytes, item.dstBytes);
         }
     }
     UnmapIfDedicatedUpload(sharedUpload, validCount > 0u ? combinedUploadBytes : 0ull);
 
+    const uint32_t pooledWaveCount = (maxPooledWaveBytes > 0ull) ? (nextPooledWave + 1u) : 0u;
+    uint32_t totalWaveCount = pooledWaveCount;
+    for (auto& item : prepared) {
+        if (item.valid && item.usesOversizedUav) {
+            item.uavWave = totalWaveCount++;
+        }
+    }
+
     pool_core::PooledBufferRecycler::AcquiredBuffer sharedUav{};
-    if (validCount > 0u && combinedUavBytes > 0ull && FAILED(AcquireUavBuffer(combinedUavBytes, sharedUav))) sharedUav = {};
+    if (validCount > 0u && maxPooledWaveBytes > 0ull && FAILED(AcquireUavBuffer(maxPooledWaveBytes, sharedUav))) {
+        sharedUav = {};
+    }
+    pool_core::PooledBufferRecycler::AcquiredBuffer oversizedUav{};
+    if (validCount > 0u && maxOversizedUavBytes > 0ull && FAILED(AcquireUavBuffer(maxOversizedUavBytes, oversizedUav))) {
+        oversizedUav = {};
+    }
     size_t readyCount = 0u;
     for (auto& item : prepared) {
         if (!item.valid) continue;
-        if (item.uavBatchOff != UINT64_MAX && sharedUav.resource) {
+        if (!item.usesOversizedUav && item.uavBatchOff != UINT64_MAX && sharedUav.resource) {
             item.uavRes = sharedUav.resource; item.uavOff = item.uavBatchOff;
             item.uavGpuBase = sharedUav.resource->GetGPUVirtualAddress() + item.uavBatchOff;
+        } else if (item.usesOversizedUav && oversizedUav.resource) {
+            item.uavRes = oversizedUav.resource; item.uavOff = 0ull;
+            item.uavGpuBase = oversizedUav.resource->GetGPUVirtualAddress();
         } else {
             pool_core::PooledBufferRecycler::AcquiredBuffer ownUav{};
             const HRESULT hr = AcquireUavBuffer(item.dstBytes, ownUav);
@@ -1259,7 +1297,7 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
     }
 
     UINT64 succeededCount = 0ull;
-    if (readyCount > 0u) {
+    if (readyCount > 0u && totalWaveCount > 0u) {
         bool needExt = false;
         size_t maxBarriers = 0u;
         for (const auto& it : prepared) {
@@ -1278,7 +1316,7 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
         ID3D12PipelineState* pso = ResolveDispatchPipelineState(needExt);
         if (!pso) return failAllValid(DetileRejectReason::NotReady, E_FAIL);
         std::vector<D3D12_RESOURCE_BARRIER> barriers;
-        try { retainedResources.reserve(retainedResources.size() + readyCount * 2u + 2u); barriers.reserve(maxBarriers); }
+        try { retainedResources.reserve(retainedResources.size() + readyCount * 2u + 3u); barriers.reserve(maxBarriers); }
         catch (...) { return failAllValid(DetileRejectReason::UnreadableOrError, E_OUTOFMEMORY); }
 
         list.SetComputeRootSignature(rootSignature_.Get());
@@ -1290,86 +1328,95 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
             bool operator==(const PatKey&) const noexcept = default;
         };
         UINT64 batchDispatches = 0ull, batchRaw = 0ull, batchStaging = 0ull;
+        UINT64 totalBarrierCalls = 0ull, totalBarrierTransitions = 0ull;
         bool hasPrevPat = false, hasPrevMip = false;
         PatKey prevPat{};
         UINT32 prevMipW[kPerMipDetileRootConstantCount]{}, prevTailW[kTailDetileRootConstantCount]{};
 
-        for (const auto& item : prepared) {
-            if (!item.valid) continue;
-            const ScarlettTextureLayout& layout = *item.layout;
-            const PatKey pk{
-                layout.format.bytes | (item.isThick3d ? kDetileFlag3D : 0u) | (item.isThin3d ? kDetileFlagThin3D : 0u) |
-                    (layout.xorEquation ? kDetileFlagXor : 0u) | (item.expandB4 ? kDetileFlagExpandB4G4R4A4 : 0u),
-                item.isThick3d ? layout.pattern3d->xCount : layout.pattern2d->xCount,
-                item.isThick3d ? layout.pattern3d->yCount : layout.pattern2d->yCount,
-                item.isThick3d ? layout.pattern3d->zCount : 0u, item.xBits, item.yBits, item.zBits, layout.xorEquation};
-            const bool samePat = hasPrevPat && (prevPat == pk);
-            DetileRootConstants rc{};
-            rc.elemBytesAndFlags = pk.flags; rc.xCount = pk.xc; rc.yCount = pk.yc; rc.zCount = pk.zc;
-            rc.xBitsPacked = pk.xb; rc.yBitsPacked = pk.yb; rc.zBitsPacked = pk.zb;
-            if (layout.xorEquation) rdna2::packXorMasksForGpu(*layout.xorEquation, rc.xorMasks);
-            const auto* fps = batchFootprints.data() + item.spanStart;
-            const auto* spans = batchSpans.data() + item.spanStart;
-            for (UINT i = 0u; i < item.count; ++i) {
-                SetMipConstants(rc, layout, spans[i].level, spans[i].slice, spans[i].umaReadBytes, spans[i].storage.segmentBytes, fps[i].Footprint.RowPitch);
-                if (i == 0u && !samePat) {
-                    list.SetComputeRoot32BitConstants(0u, static_cast<UINT>(sizeof(rc) / sizeof(UINT32)), &rc, 0u);
-                    std::memcpy(prevMipW, &rc, sizeof(prevMipW));
-                    std::memcpy(prevTailW, &rc.tailX, sizeof(prevTailW));
-                } else {
-                    if (!hasPrevMip || std::memcmp(prevMipW, &rc, sizeof(prevMipW)) != 0) {
-                        list.SetComputeRoot32BitConstants(0u, kPerMipDetileRootConstantCount, &rc, 0u);
+        for (uint32_t wave = 0u; wave < totalWaveCount; ++wave) {
+            bool waveHasItems = false;
+            for (const auto& item : prepared) {
+                if (!item.valid || item.uavWave != wave) continue;
+                waveHasItems = true;
+                const ScarlettTextureLayout& layout = *item.layout;
+                const PatKey pk{
+                    layout.format.bytes | (item.isThick3d ? kDetileFlag3D : 0u) | (item.isThin3d ? kDetileFlagThin3D : 0u) |
+                        (layout.xorEquation ? kDetileFlagXor : 0u) | (item.expandB4 ? kDetileFlagExpandB4G4R4A4 : 0u),
+                    item.isThick3d ? layout.pattern3d->xCount : layout.pattern2d->xCount,
+                    item.isThick3d ? layout.pattern3d->yCount : layout.pattern2d->yCount,
+                    item.isThick3d ? layout.pattern3d->zCount : 0u, item.xBits, item.yBits, item.zBits, layout.xorEquation};
+                const bool samePat = hasPrevPat && (prevPat == pk);
+                DetileRootConstants rc{};
+                rc.elemBytesAndFlags = pk.flags; rc.xCount = pk.xc; rc.yCount = pk.yc; rc.zCount = pk.zc;
+                rc.xBitsPacked = pk.xb; rc.yBitsPacked = pk.yb; rc.zBitsPacked = pk.zb;
+                if (layout.xorEquation) rdna2::packXorMasksForGpu(*layout.xorEquation, rc.xorMasks);
+                const auto* fps = batchFootprints.data() + item.spanStart;
+                const auto* spans = batchSpans.data() + item.spanStart;
+                for (UINT i = 0u; i < item.count; ++i) {
+                    SetMipConstants(rc, layout, spans[i].level, spans[i].slice, spans[i].umaReadBytes, spans[i].storage.segmentBytes, fps[i].Footprint.RowPitch);
+                    if (i == 0u && !samePat) {
+                        list.SetComputeRoot32BitConstants(0u, static_cast<UINT>(sizeof(rc) / sizeof(UINT32)), &rc, 0u);
                         std::memcpy(prevMipW, &rc, sizeof(prevMipW));
-                    }
-                    if (!hasPrevMip || std::memcmp(prevTailW, &rc.tailX, sizeof(prevTailW)) != 0) {
-                        list.SetComputeRoot32BitConstants(0u, kTailDetileRootConstantCount, &rc.tailX, kTailDetileRootConstantOffset);
                         std::memcpy(prevTailW, &rc.tailX, sizeof(prevTailW));
+                    } else {
+                        if (!hasPrevMip || std::memcmp(prevMipW, &rc, sizeof(prevMipW)) != 0) {
+                            list.SetComputeRoot32BitConstants(0u, kPerMipDetileRootConstantCount, &rc, 0u);
+                            std::memcpy(prevMipW, &rc, sizeof(prevMipW));
+                        }
+                        if (!hasPrevMip || std::memcmp(prevTailW, &rc.tailX, sizeof(prevTailW)) != 0) {
+                            list.SetComputeRoot32BitConstants(0u, kTailDetileRootConstantCount, &rc.tailX, kTailDetileRootConstantOffset);
+                            std::memcpy(prevTailW, &rc.tailX, sizeof(prevTailW));
+                        }
+                    }
+                    hasPrevMip = true;
+                    list.SetComputeRootShaderResourceView(1u, item.uploadGpuBase + spans[i].uploadSliceOffset);
+                    list.SetComputeRootUnorderedAccessView(2u, item.uavGpuBase + fps[i].Offset);
+                    DispatchDetileMip(list, rc);
+                }
+                hasPrevPat = true; prevPat = pk;
+                batchDispatches += item.count; batchRaw += item.totalRawBytes; batchStaging += item.totalStagingBytes;
+            }
+            if (!waveHasItems) continue;
+
+            barriers.clear();
+            for (const auto& item : prepared) {
+                if (!item.valid || item.uavWave != wave) continue;
+                if (ID3D12Resource* uav = item.uavRes.Get()) {
+                    if (std::none_of(barriers.begin(), barriers.end(), [uav](const auto& b) noexcept { return b.Transition.pResource == uav; })) {
+                        barriers.push_back(MakeTransitionBarrier(uav, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
                     }
                 }
-                hasPrevMip = true;
-                list.SetComputeRootShaderResourceView(1u, item.uploadGpuBase + spans[i].uploadSliceOffset);
-                list.SetComputeRootUnorderedAccessView(2u, item.uavGpuBase + fps[i].Offset);
-                DispatchDetileMip(list, rc);
-            }
-            hasPrevPat = true; prevPat = pk;
-            batchDispatches += item.count; batchRaw += item.totalRawBytes; batchStaging += item.totalStagingBytes;
-        }
-
-        for (const auto& item : prepared) {
-            if (!item.valid) continue;
-            if (ID3D12Resource* uav = item.uavRes.Get()) {
-                if (std::none_of(barriers.begin(), barriers.end(), [uav](const auto& b) noexcept { return b.Transition.pResource == uav; })) {
-                    barriers.push_back(MakeTransitionBarrier(uav, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
-                }
-            }
-            if (item.currentState != D3D12_RESOURCE_STATE_COPY_DEST) {
-                if (item.allSubs) {
-                    barriers.push_back(MakeTransitionBarrier(item.destTexture, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                        item.currentState, D3D12_RESOURCE_STATE_COPY_DEST));
-                } else {
-                    for (UINT i = 0u; i < item.count; ++i) {
-                        barriers.push_back(MakeTransitionBarrier(item.destTexture, item.firstSub + i,
+                if (item.currentState != D3D12_RESOURCE_STATE_COPY_DEST) {
+                    if (item.allSubs) {
+                        barriers.push_back(MakeTransitionBarrier(item.destTexture, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                             item.currentState, D3D12_RESOURCE_STATE_COPY_DEST));
+                    } else {
+                        for (UINT i = 0u; i < item.count; ++i) {
+                            barriers.push_back(MakeTransitionBarrier(item.destTexture, item.firstSub + i,
+                                item.currentState, D3D12_RESOURCE_STATE_COPY_DEST));
+                        }
                     }
                 }
             }
-        }
-        list.ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+            list.ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
 
-        for (const auto& item : prepared) {
-            if (!item.valid) continue;
-            const auto* fps = batchFootprints.data() + item.spanStart;
-            for (UINT i = 0u; i < item.count; ++i) {
-                D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
-                dst.pResource = item.destTexture; dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; dst.SubresourceIndex = item.firstSub + i;
-                src.pResource = item.uavRes.Get(); src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-                src.PlacedFootprint = fps[i]; src.PlacedFootprint.Offset += item.uavOff;
-                list.CopyTextureRegion(&dst, 0u, 0u, 0u, &src, nullptr);
+            for (const auto& item : prepared) {
+                if (!item.valid || item.uavWave != wave) continue;
+                const auto* fps = batchFootprints.data() + item.spanStart;
+                for (UINT i = 0u; i < item.count; ++i) {
+                    D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
+                    dst.pResource = item.destTexture; dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; dst.SubresourceIndex = item.firstSub + i;
+                    src.pResource = item.uavRes.Get(); src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                    src.PlacedFootprint = fps[i]; src.PlacedFootprint.Offset += item.uavOff;
+                    list.CopyTextureRegion(&dst, 0u, 0u, 0u, &src, nullptr);
+                }
             }
+            for (auto& b : barriers) std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+            list.ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+            totalBarrierCalls += 2ull;
+            totalBarrierTransitions += static_cast<UINT64>(barriers.size()) * 2ull;
         }
-        for (auto& b : barriers) std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
-        list.ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
 
         const auto retainDedup = [&](ComPtr<ID3D12Resource>&& res) noexcept {
             if (!res) return;
@@ -1379,6 +1426,7 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
         };
         if (sharedUpload.resource) retainDedup(std::move(sharedUpload.resource));
         if (sharedUav.resource) retainDedup(std::move(sharedUav.resource));
+        if (oversizedUav.resource) retainDedup(std::move(oversizedUav.resource));
         for (auto& item : prepared) {
             if (!item.valid) continue;
             if (item.useBaked && item.baked && item.baked->uploadResource) {
@@ -1396,8 +1444,8 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
         dispatches_.fetch_add(batchDispatches, std::memory_order_relaxed);
         srcBytesCopied_.fetch_add(batchRaw, std::memory_order_relaxed);
         dstBytesDetiled_.fetch_add(batchStaging, std::memory_order_relaxed);
-        barrierCalls_.fetch_add(2u, std::memory_order_relaxed);
-        barrierTransitions_.fetch_add(static_cast<UINT64>(barriers.size()) * 2ull, std::memory_order_relaxed);
+        barrierCalls_.fetch_add(totalBarrierCalls, std::memory_order_relaxed);
+        barrierTransitions_.fetch_add(totalBarrierTransitions, std::memory_order_relaxed);
         if (requestCount > 1u) batchCalls_.fetch_add(1u, std::memory_order_relaxed);
         psoSetCalls_.fetch_add(1u, std::memory_order_relaxed);
     }
@@ -1921,10 +1969,25 @@ HRESULT Rdna2AsyncTextureUploader::SubmitBatch(
                 CollectCompletedLocked(removed ? 0ull : raw, removed, completedToDispatch);
                 if (removed) { result = DXGI_ERROR_DEVICE_REMOVED; break; }
 
+                bool anyInFlight = false;
                 size_t slotIdx = SIZE_MAX;
                 for (size_t off = 0u; off < ring_.size(); ++off) {
                     const size_t cand = (nextSlotCursor_ + off) % ring_.size();
-                    if (!ring_[cand].inFlight) { slotIdx = cand; break; }
+                    if (ring_[cand].inFlight) {
+                        anyInFlight = true;
+                    } else if (slotIdx == SIZE_MAX) {
+                        slotIdx = cand;
+                    }
+                }
+                // Backpressure async detile ring when InternalL1 nears its ceiling so
+                // concurrent batches drain and recycle UAVs instead of spiking over cap.
+                if (slotIdx != SIZE_MAX && anyInFlight) {
+                    if (const auto budget = ScarlettVramBudget::GetPrimaryInstance()) {
+                        const UINT64 internalSoftCap = (budget->InternalL1CeilingBytes() * 3ull) / 4ull;
+                        if (budget->LiveInternalL1Bytes() >= internalSoftCap) {
+                            slotIdx = SIZE_MAX;
+                        }
+                    }
                 }
                 if (slotIdx == SIZE_MAX) {
                     UINT64 oldest = UINT64_MAX;

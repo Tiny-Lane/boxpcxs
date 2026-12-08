@@ -278,6 +278,7 @@ public:
         reclaimedKeepAlive.clear();
         if (reclaimedAccountedBytes > 0ull) {
             SubAtomicSat(liveMappedBytes_, reclaimedAccountedBytes);
+            SubAtomicSat(pendingDemoteBytes_, reclaimedAccountedBytes);
             unmappedBytesFreed_.fetch_add(reclaimedAccountedBytes, std::memory_order_relaxed);
             if (reclaimedBudget) reclaimedBudget->RecordSrvTextureFree(reclaimedAccountedBytes);
         }
@@ -308,6 +309,22 @@ public:
     {
         UINT dummy = 0u;
         return TryGetMappedBaseMip(res, dummy);
+    }
+
+    // Lock-free eligibility check for Phase-1/Phase-0 top-mip demotion: returns
+    // true only when the Reserved texture currently has standard top mips mapped
+    // above its permanent packed tail and is not already queued for demotion.
+    bool CanDemoteTopMips(const ID3D12Resource* res) const noexcept
+    {
+        auto tracked = LookupTracked(res);
+        if (!tracked) return false;
+        return !tracked->pendingDemoteAtomic.load(std::memory_order_acquire) &&
+               tracked->mappedBaseMipAtomic.load(std::memory_order_acquire) < tracked->tailBaseMip;
+    }
+
+    UINT64 PendingDemoteBytes() const noexcept
+    {
+        return pendingDemoteBytes_.load(std::memory_order_acquire);
     }
 
     using AuxiliaryQueueWaitFn = HRESULT (*)(ID3D12CommandQueue* consumerQueue) noexcept;
@@ -415,6 +432,7 @@ public:
                         if (i + 1u < dev->pendingUnmaps.size()) p = std::move(dev->pendingUnmaps.back());
                         dev->pendingUnmaps.pop_back();
                         tracked->pendingDemote = false;
+                        tracked->pendingDemoteAtomic.store(false, std::memory_order_release);
                         tracked->mappedBaseMip = restoredMip;
                         tracked->mappedBytes += restoredBytes;
                         tracked->mappedBaseMipAtomic.store(restoredMip, std::memory_order_release);
@@ -476,11 +494,16 @@ public:
         reclaimedKeepAlive.clear();
         if (reclaimedAccountedBytes > 0ull) {
             SubAtomicSat(liveMappedBytes_, reclaimedAccountedBytes);
+            SubAtomicSat(pendingDemoteBytes_, reclaimedAccountedBytes);
             unmappedBytesFreed_.fetch_add(reclaimedAccountedBytes, std::memory_order_relaxed);
             if (reclaimedBudget) reclaimedBudget->RecordSrvTextureFree(reclaimedAccountedBytes);
         }
         if (FAILED(result)) return result;
-        if (!canceledOnly) liveMappedBytes_.fetch_add(added, std::memory_order_relaxed);
+        if (canceledOnly) {
+            SubAtomicSat(pendingDemoteBytes_, outAddedBytes);
+        } else {
+            liveMappedBytes_.fetch_add(added, std::memory_order_relaxed);
+        }
         mipUpgrades_.fetch_add(1ull, std::memory_order_relaxed);
         return S_OK;
     }
@@ -526,6 +549,7 @@ public:
                 return false;
             }
             tracked->pendingDemote = true;
+            tracked->pendingDemoteAtomic.store(true, std::memory_order_release);
             tracked->mappedBaseMip = newBase;
             tracked->mappedBytes = (tracked->mappedBytes >= queued) ? (tracked->mappedBytes - queued) : tracked->tailBytes;
             tracked->mappedBaseMipAtomic.store(newBase, std::memory_order_release);
@@ -533,6 +557,7 @@ public:
         ReservedTextureLodRegistry::Instance().NotifyMinLodChanged(res, prevBase, newBase);
         topMipDemotions_.fetch_add(1ull, std::memory_order_relaxed);
         demotedBytesQueued_.fetch_add(queued, std::memory_order_relaxed);
+        pendingDemoteBytes_.fetch_add(queued, std::memory_order_relaxed);
         outNewTailBaseMip = newBase;
         outDemotedBytes = queued;
         return true;
@@ -614,6 +639,7 @@ public:
         keepAlive.clear();
         if (freed > 0ull) {
             SubAtomicSat(liveMappedBytes_, freed);
+            SubAtomicSat(pendingDemoteBytes_, freed);
             unmappedBytesFreed_.fetch_add(freed, std::memory_order_relaxed);
             if (effectiveBudget) effectiveBudget->RecordSrvTextureFree(freed);
         }
@@ -660,6 +686,7 @@ public:
             }
             dev->pendingUnmaps.resize(w);
             tracked->pendingDemote = false;
+            tracked->pendingDemoteAtomic.store(false, std::memory_order_release);
             dev->textures.erase(res);
 
             PendingTileFree tf{};
@@ -721,8 +748,11 @@ public:
             SubAtomicSat(liveMappedBytes_, totalSub);
             unmappedBytesFreed_.fetch_add(totalSub, std::memory_order_relaxed);
         }
-        if (effectiveBudget && (pendingFreed + reclaimedExtra) > 0ull) {
-            effectiveBudget->RecordSrvTextureFree(pendingFreed + reclaimedExtra);
+        if ((pendingFreed + reclaimedExtra) > 0ull) {
+            SubAtomicSat(pendingDemoteBytes_, pendingFreed + reclaimedExtra);
+            if (effectiveBudget) {
+                effectiveBudget->RecordSrvTextureFree(pendingFreed + reclaimedExtra);
+            }
         }
         return liveFreed;
     }
@@ -750,7 +780,7 @@ public:
             }
             ReleaseSRWLockExclusive(&indexLock_);
         }
-        UINT64 droppedHeap = 0ull, droppedMapped = 0ull;
+        UINT64 droppedHeap = 0ull, droppedMapped = 0ull, droppedPending = 0ull;
         {
             std::lock_guard<std::mutex> lock(dev->mutex);
             if (dev->tileFence && dev->tileFenceValue > 0ull) {
@@ -759,10 +789,14 @@ public:
             for (const auto& kv : dev->textures) if (kv.second) droppedMapped += kv.second->mappedBytes;
             for (auto& p : dev->pendingUnmaps) {
                 droppedMapped += p.queuedBytes;
+                droppedPending += p.queuedBytes;
                 pool_core::SafeReleaseComOnTeardown(p.resource);
             }
             for (auto& tf : dev->pendingTileFrees) {
-                if (tf.accountOnComplete) droppedMapped += tf.bytes;
+                if (tf.accountOnComplete) {
+                    droppedMapped += tf.bytes;
+                    droppedPending += tf.bytes;
+                }
                 pool_core::SafeReleaseComOnTeardown(tf.keepAlive);
             }
             dev->pendingTileFrees.clear();
@@ -786,6 +820,7 @@ public:
         }
         SubAtomicSat(liveHeapBytes_, droppedHeap);
         SubAtomicSat(liveMappedBytes_, droppedMapped);
+        SubAtomicSat(pendingDemoteBytes_, droppedPending);
     }
 
     UINT64 LiveHeapCapacityBytes() const noexcept { return liveHeapBytes_.load(std::memory_order_acquire); }
@@ -816,6 +851,7 @@ private:
         UINT neutralTileIdx = UINT_MAX;
         std::atomic<UINT> mappedBaseMipAtomic{0u};
         std::atomic<UINT64> pendingMapFence{0ull};
+        std::atomic<bool> pendingDemoteAtomic{false};
         bool pendingDemote = false;
         UINT64 mappedBytes = 0ull, tailBytes = 0ull;
         std::vector<UINT> mipTilesPerSlice;
@@ -1218,8 +1254,8 @@ private:
         writeBits(rgb7, 7u); writeBits(rgb7, 7u);
         writeBits(rgb7, 7u); writeBits(rgb7, 7u);
         writeBits(rgb7, 7u); writeBits(rgb7, 7u);
-        writeBits(127u, 7u); writeBits(127u, 7u);
-        writeBits(1u, 1u); writeBits(1u, 1u);
+        writeBits(0u, 7u);   writeBits(0u, 7u);
+        writeBits(0u, 1u);   writeBits(0u, 1u);
         return out;
     }
 
@@ -1236,18 +1272,28 @@ private:
         static constexpr auto kBc7SrgbGray = MakeNeutralTileBc7Block(94u);
         switch (normFmt) {
         case DXGI_FORMAT_R8G8B8A8_UNORM:
-        case DXGI_FORMAT_B8G8R8A8_UNORM:
-        case DXGI_FORMAT_B8G8R8X8_UNORM: {
-            static constexpr uint8_t kRgba8[4u] = {0x80u, 0x80u, 0x80u, 0xFFu};
+        case DXGI_FORMAT_B8G8R8A8_UNORM: {
+            static constexpr uint8_t kRgba8[4u] = {0x80u, 0x80u, 0x80u, 0x00u};
             std::memcpy(outBlock, kRgba8, 4u);
             outBlockBytes = 4u;
             return true;
         }
+        case DXGI_FORMAT_B8G8R8X8_UNORM: {
+            static constexpr uint8_t kBgrx8[4u] = {0x80u, 0x80u, 0x80u, 0xFFu};
+            std::memcpy(outBlock, kBgrx8, 4u);
+            outBlockBytes = 4u;
+            return true;
+        }
         case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
-        case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB: {
-            static constexpr uint8_t kRgba8Srgb[4u] = {0xBCu, 0xBCu, 0xBCu, 0xFFu};
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: {
+            static constexpr uint8_t kRgba8Srgb[4u] = {0xBCu, 0xBCu, 0xBCu, 0x00u};
             std::memcpy(outBlock, kRgba8Srgb, 4u);
+            outBlockBytes = 4u;
+            return true;
+        }
+        case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB: {
+            static constexpr uint8_t kBgrx8Srgb[4u] = {0xBCu, 0xBCu, 0xBCu, 0xFFu};
+            std::memcpy(outBlock, kBgrx8Srgb, 4u);
             outBlockBytes = 4u;
             return true;
         }
@@ -1262,13 +1308,13 @@ private:
             outBlockBytes = 1u;
             return true;
         case DXGI_FORMAT_R10G10B10A2_UNORM: {
-            const uint32_t packed = (3u << 30u) | (512u << 20u) | (512u << 10u) | 512u;
+            const uint32_t packed = (512u << 20u) | (512u << 10u) | 512u;
             std::memcpy(outBlock, &packed, 4u);
             outBlockBytes = 4u;
             return true;
         }
         case DXGI_FORMAT_R16G16B16A16_UNORM: {
-            static constexpr uint16_t kRgba16[4u] = {0x8000u, 0x8000u, 0x8000u, 0xFFFFu};
+            static constexpr uint16_t kRgba16[4u] = {0x8000u, 0x8000u, 0x8000u, 0x0000u};
             std::memcpy(outBlock, kRgba16, 8u);
             outBlockBytes = 8u;
             return true;
@@ -1296,28 +1342,28 @@ private:
             outBlockDim = 4u;
             return true;
         case DXGI_FORMAT_BC2_UNORM:
-            std::memset(outBlock, 0xFF, 8u);
+            std::memset(outBlock, 0x00, 8u);
             std::memcpy(outBlock + 8u, kBc1Gray, 8u);
             outBlockBytes = 16u;
             outBlockDim = 4u;
             return true;
         case DXGI_FORMAT_BC2_UNORM_SRGB:
-            std::memset(outBlock, 0xFF, 8u);
+            std::memset(outBlock, 0x00, 8u);
             std::memcpy(outBlock + 8u, kBc1SrgbGray, 8u);
             outBlockBytes = 16u;
             outBlockDim = 4u;
             return true;
         case DXGI_FORMAT_BC3_UNORM: {
-            static constexpr uint8_t kBc3Alpha[8u] = {0xFFu, 0xFFu, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u};
-            std::memcpy(outBlock, kBc3Alpha, 8u);
+            static constexpr uint8_t kBc3AlphaZero[8u] = {0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u};
+            std::memcpy(outBlock, kBc3AlphaZero, 8u);
             std::memcpy(outBlock + 8u, kBc1Gray, 8u);
             outBlockBytes = 16u;
             outBlockDim = 4u;
             return true;
         }
         case DXGI_FORMAT_BC3_UNORM_SRGB: {
-            static constexpr uint8_t kBc3Alpha[8u] = {0xFFu, 0xFFu, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u};
-            std::memcpy(outBlock, kBc3Alpha, 8u);
+            static constexpr uint8_t kBc3AlphaZero[8u] = {0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u};
+            std::memcpy(outBlock, kBc3AlphaZero, 8u);
             std::memcpy(outBlock + 8u, kBc1SrgbGray, 8u);
             outBlockBytes = 16u;
             outBlockDim = 4u;
@@ -1590,6 +1636,7 @@ private:
                 }
             }
             item.tracked->pendingDemote = false;
+            item.tracked->pendingDemoteAtomic.store(false, std::memory_order_release);
         }
         outFree.keepAlive = std::move(item.resource);
         return !outFree.allocs.empty();
@@ -1677,6 +1724,7 @@ private:
     std::atomic<UINT64> reservedCreated_{0ull}, mipUpgrades_{0ull}, topMipDemotions_{0ull};
     std::atomic<UINT64> demotedBytesQueued_{0ull}, unmappedBytesFreed_{0ull};
     std::atomic<UINT64> liveHeapBytes_{0ull}, liveMappedBytes_{0ull};
+    std::atomic<UINT64> pendingDemoteBytes_{0ull};
     std::atomic<AuxiliaryQueueWaitFn> auxQueueWaitFn_{nullptr};
     std::atomic<AsyncSubmitNotifyFn> asyncSubmitNotifyFn_{nullptr};
 };

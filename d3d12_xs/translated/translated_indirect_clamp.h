@@ -109,7 +109,15 @@ public:
         ID3D12Resource* resource = nullptr;
         UINT64 baseShift = 0ull;
         bool syncUavBeforeRead = true;
+        KnownBufferInfo knownInfo{};
     };
+
+    static constexpr UINT64 ComputeRawViewBaseShift(UINT64 byteOffset, UINT64 accessBytes) noexcept
+    {
+        if (accessBytes > 0xFFFFFFFFull) return 0ull;
+        if (byteOffset <= (0xFFFFFFFFull - accessBytes)) return 0ull;
+        return byteOffset & ~255ull;
+    }
 
     enum class LiveBatchAppendStatus {
         Ready,
@@ -171,6 +179,13 @@ public:
             syncedBarrierEpoch_ = previous.syncedBarrierEpoch_;
             dirtyUavSyncResources_ = previous.dirtyUavSyncResources_;
             dirtyUavSyncCount_ = previous.dirtyUavSyncCount_;
+            syncedUavResources_ = previous.syncedUavResources_;
+            syncedUavResourceCount_ = previous.syncedUavResourceCount_;
+            syncedUavResourcesEpoch_ = previous.syncedUavResourcesEpoch_;
+            recentInputs_ = previous.recentInputs_;
+            recentInputCount_ = previous.recentInputCount_;
+            lastOpenEmittedGlobalUav_ = previous.lastOpenEmittedGlobalUav_;
+            lastOpenEmittedTargetedUav_ = previous.lastOpenEmittedTargetedUav_;
             pendingGlobalUavGen_ = previous.pendingGlobalUavGen_;
             pendingGlobalUavEpoch_ = previous.pendingGlobalUavEpoch_;
         }
@@ -268,6 +283,45 @@ public:
         bool TakePendingMergedExec(PendingMergedExec& outFlushed) noexcept;
         bool HasPendingMergedExec() const noexcept { return pendingMergedExec_.count > 0u; }
 
+        struct RecentInputEntry {
+            ID3D12Resource* resource = nullptr;
+            UINT64 baseShift = 0ull;
+            KnownBufferInfo knownInfo{};
+            bool forCompute = false;
+        };
+        static constexpr UINT kMaxRecentInputEntries = 8u;
+
+        void RecordRecentInput(
+            ID3D12Resource* resource,
+            UINT64 baseShift,
+            const KnownBufferInfo& knownInfo,
+            bool forCompute) noexcept
+        {
+            if (!resource || !knownInfo.valid || resource == arguments_.Get()) return;
+            UINT found = recentInputCount_;
+            for (UINT i = 0u; i < recentInputCount_; ++i) {
+                if (recentInputs_[i].resource == resource &&
+                    recentInputs_[i].baseShift == baseShift &&
+                    recentInputs_[i].forCompute == forCompute) {
+                    found = i;
+                    break;
+                }
+            }
+            const UINT shiftEnd = (found < recentInputCount_)
+                ? found
+                : (recentInputCount_ < kMaxRecentInputEntries ? recentInputCount_++ : (kMaxRecentInputEntries - 1u));
+            for (UINT i = shiftEnd; i > 0u; --i) {
+                recentInputs_[i] = recentInputs_[i - 1u];
+            }
+            recentInputs_[0] = RecentInputEntry{resource, baseShift, knownInfo, forCompute};
+        }
+        std::span<const RecentInputEntry> RecentInputs() const noexcept
+        {
+            return {recentInputs_.data(), recentInputCount_};
+        }
+        bool LastOpenEmittedGlobalUav() const noexcept { return lastOpenEmittedGlobalUav_; }
+        bool LastOpenEmittedTargetedUav() const noexcept { return lastOpenEmittedTargetedUav_; }
+
         // Per-list UAV-sync tracking to avoid redundant global MakeUavBarrier(nullptr)
         // pipeline drains between consecutive read-only indirect mesh/graphics clamp batches.
         void NoteGlobalUavBarrierEmitted(UINT64 barrierEpoch) noexcept
@@ -278,6 +332,8 @@ public:
             pendingGlobalUavEpoch_ = 0ull;
             dirtyUavSyncOverflow_ = false;
             dirtyUavSyncCount_ = 0u;
+            syncedUavResourceCount_ = 0u;
+            syncedUavResourcesEpoch_ = barrierEpoch;
         }
         void NoteGlobalUavBarrierEmittedForGeneration(
             UINT64 listRecordingGen, UINT64 barrierEpoch) noexcept
@@ -309,13 +365,41 @@ public:
                 }
             }
         }
+        void NoteResourceUavBarrierEmittedForEpoch(
+            const ID3D12Resource* resource, UINT64 barrierEpoch) noexcept
+        {
+            NoteResourceUavBarrierEmitted(resource);
+            if (!resource || barrierEpoch == 0ull) return;
+            if (syncedUavResourcesEpoch_ != barrierEpoch) {
+                syncedUavResourceCount_ = 0u;
+                syncedUavResourcesEpoch_ = barrierEpoch;
+            }
+            for (UINT i = 0u; i < syncedUavResourceCount_; ++i) {
+                if (syncedUavResources_[i] == resource) return;
+            }
+            if (syncedUavResourceCount_ < syncedUavResources_.size()) {
+                syncedUavResources_[syncedUavResourceCount_++] = resource;
+            } else {
+                for (UINT i = 1u; i < syncedUavResources_.size(); ++i) {
+                    syncedUavResources_[i - 1u] = syncedUavResources_[i];
+                }
+                syncedUavResources_[syncedUavResources_.size() - 1u] = resource;
+            }
+        }
         void NotePotentialResourceUavWrite(const ID3D12Resource* resource) noexcept
         {
             pendingGlobalUavGen_ = 0ull;
             pendingGlobalUavEpoch_ = 0ull;
             if (!resource) {
                 dirtyUavSyncOverflow_ = true;
+                syncedUavResourceCount_ = 0u;
                 return;
+            }
+            for (UINT i = 0u; i < syncedUavResourceCount_; ++i) {
+                if (syncedUavResources_[i] == resource) {
+                    syncedUavResources_[i] = syncedUavResources_[--syncedUavResourceCount_];
+                    break;
+                }
             }
             for (UINT i = 0u; i < dirtyUavSyncCount_; ++i) {
                 if (dirtyUavSyncResources_[i] == resource) return;
@@ -326,6 +410,26 @@ public:
                 dirtyUavSyncOverflow_ = true;
             }
         }
+        bool IsResourceUavSynced(
+            UINT64 barrierEpoch,
+            bool externalNativeUnwrapActive,
+            const ID3D12Resource* resource) const noexcept
+        {
+            if (!resource) return true;
+            if (externalNativeUnwrapActive) return false;
+            if (hasGlobalUavSync_ && syncedBarrierEpoch_ == barrierEpoch && !dirtyUavSyncOverflow_) {
+                for (UINT i = 0u; i < dirtyUavSyncCount_; ++i) {
+                    if (dirtyUavSyncResources_[i] == resource) return false;
+                }
+                return true;
+            }
+            if (syncedUavResourcesEpoch_ == barrierEpoch) {
+                for (UINT i = 0u; i < syncedUavResourceCount_; ++i) {
+                    if (syncedUavResources_[i] == resource) return true;
+                }
+            }
+            return false;
+        }
         bool NeedsSourceUavSync(
             UINT64 barrierEpoch,
             bool externalNativeUnwrapActive,
@@ -334,18 +438,9 @@ public:
             bool& outNeedsGlobal) const noexcept
         {
             outNeedsGlobal = false;
-            if (!hasGlobalUavSync_ || syncedBarrierEpoch_ != barrierEpoch ||
-                dirtyUavSyncOverflow_ || externalNativeUnwrapActive) {
-                outNeedsGlobal = true;
-                return true;
-            }
-            for (UINT i = 0u; i < dirtyUavSyncCount_; ++i) {
-                if ((src && dirtyUavSyncResources_[i] == src) ||
-                    (cnt && dirtyUavSyncResources_[i] == cnt)) {
-                    return true;
-                }
-            }
-            return false;
+            const bool srcSynced = IsResourceUavSynced(barrierEpoch, externalNativeUnwrapActive, src);
+            const bool cntSynced = IsResourceUavSynced(barrierEpoch, externalNativeUnwrapActive, cnt);
+            return !srcSynced || !cntSynced;
         }
 
     private:
@@ -474,6 +569,13 @@ public:
         UINT64 pendingGlobalUavEpoch_ = 0ull;
         std::array<const ID3D12Resource*, 16u> dirtyUavSyncResources_{};
         UINT dirtyUavSyncCount_ = 0u;
+        std::array<const ID3D12Resource*, 24u> syncedUavResources_{};
+        UINT syncedUavResourceCount_ = 0u;
+        UINT64 syncedUavResourcesEpoch_ = 0ull;
+        std::array<RecentInputEntry, kMaxRecentInputEntries> recentInputs_{};
+        UINT recentInputCount_ = 0u;
+        bool lastOpenEmittedGlobalUav_ = false;
+        bool lastOpenEmittedTargetedUav_ = false;
         std::unique_ptr<LiveBatchState> liveBatch_;
     };
 
@@ -535,17 +637,15 @@ private:
 
     HRESULT CreateListScratch(UINT capacityBytes, ListScratch& scratch) noexcept;
     HRESULT EnsureBatchPipeline() noexcept;
-    // Emits either a targeted UAV barrier on known dirty UAV inputs or a VA-safe global
+    // Emits either targeted UAV barriers on known UAV-capable inputs or a VA-safe global
     // nullptr UAV barrier whenever syncSourceUavBeforeRead is true.
     bool BeginClampDispatch(
         ID3D12GraphicsCommandList* list,
         ListScratch& scratch,
         bool syncSourceUavBeforeRead,
         bool targetedSourceUavBarrier = false,
-        ID3D12Resource* targetedSrc = nullptr,
-        bool targetedSrcAllowUav = false,
-        ID3D12Resource* targetedCount = nullptr,
-        bool targetedCountAllowUav = false) noexcept;
+        ID3D12Resource* const* targetedUavResources = nullptr,
+        UINT targetedUavCount = 0u) noexcept;
     void EndClampDispatch(ID3D12GraphicsCommandList* list, ListScratch& scratch) noexcept;
     HRESULT EnsureBatchJobTableCapacity(ListScratch& scratch, UINT byteCount) noexcept;
     HRESULT AllocateBatchJobTableSlice(

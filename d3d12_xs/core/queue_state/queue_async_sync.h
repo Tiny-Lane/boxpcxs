@@ -144,8 +144,8 @@ struct HeldQueueState {
 class HeldQueueHub final {
 public:
     static constexpr size_t kMaxHeldOpsPerQueue = 4096u;
-    static constexpr UINT64 kMandatoryDrainMs = 5000u;
-    static constexpr UINT64 kRetainedIdleTimeoutMs = 5000u;
+    static constexpr UINT64 kMandatoryDrainMs = 15000u;
+    static constexpr UINT64 kRetainedIdleTimeoutMs = 15000u;
     static constexpr UINT64 kRetainedHardTimeoutMs = 60000u;
 
     static HeldQueueHub& Instance() noexcept;

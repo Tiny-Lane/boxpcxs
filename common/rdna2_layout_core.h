@@ -644,27 +644,10 @@ constexpr LayoutStatus resolveSwizzlePlan(
         return LayoutStatus::UnsupportedZSwizzleElementSize;
     }
 
-    if (oneDimensional) {
-        // Only SDK-observed 1D Z_X / R_X have tiled geometry (metadata-only).
-        // Never alias 1D resources onto 2D additive or XOR data paths.
-        if (allowMetadataOnly && (mode == XG_SWIZZLE_MODE_64KB_Z_X || mode == XG_SWIZZLE_MODE_64KB_R_X)) {
-            const auto* fp = geometryFastPattern2D(mode, bytesPerElement);
-            if (!fp) return LayoutStatus::Unsupported1DSwizzle;
-            out.mode = mode;
-            out.addressKind = SwizzleAddressKind::Unavailable;
-            out.fast2d = fp;
-            out.pattern2d = fp->base;
-            out.blockW = fp->base->pitchWidth;
-            out.blockH = fp->base->pitchHeight;
-            out.blockD = 1u;
-            out.baseAlignmentBytes = fp->tileBytes;
-            out.tiled = true;
-            return LayoutStatus::Ok;
-        }
-        return LayoutStatus::Unsupported1DSwizzle;
-    }
-
-    if (twoDimensional) {
+    if (oneDimensional || twoDimensional) {
+        // Gen9 RDNA2 / GDKX 261000 treats tiled TEXTURE1D identically to thin
+        // TEXTURE2D (height == 1, y == 0) across verified 2D Standard and XOR
+        // swizzles, while keeping 4KB_Z / 64KB_Z metadata-only restricted to 2D.
         if (const auto* fp = ordinaryFastPattern2D(mode, bytesPerElement)) {
             out.mode = mode;
             out.addressKind = SwizzleAddressKind::Standard;
@@ -679,7 +662,7 @@ constexpr LayoutStatus resolveSwizzlePlan(
         }
         if (const auto* eq = xorEquation(XG_RESOURCE_DIMENSION_TEXTURE2D, bytesPerElement, static_cast<UINT>(mode))) {
             const auto* fp = geometryFastPattern2D(mode, bytesPerElement);
-            if (!fp) return LayoutStatus::UnsupportedSwizzle;
+            if (!fp) return oneDimensional ? LayoutStatus::Unsupported1DSwizzle : LayoutStatus::UnsupportedSwizzle;
             out.mode = mode;
             out.addressKind = SwizzleAddressKind::Xor;
             out.xorEq = eq;
@@ -692,7 +675,7 @@ constexpr LayoutStatus resolveSwizzlePlan(
             out.tiled = true;
             return LayoutStatus::Ok;
         }
-        if (allowMetadataOnly && (mode == XG_SWIZZLE_MODE_4KB_Z || mode == XG_SWIZZLE_MODE_64KB_Z)) {
+        if (twoDimensional && allowMetadataOnly && (mode == XG_SWIZZLE_MODE_4KB_Z || mode == XG_SWIZZLE_MODE_64KB_Z)) {
             const auto index = static_cast<size_t>(std::countr_zero(bytesPerElement));
             const auto* fp = (mode == XG_SWIZZLE_MODE_4KB_Z) ? &kFast4KiB_S[index] : &kFast64KiB_S[index];
             out.mode = mode;
@@ -706,7 +689,7 @@ constexpr LayoutStatus resolveSwizzlePlan(
             out.tiled = true;
             return LayoutStatus::Ok;
         }
-        return LayoutStatus::UnsupportedSwizzle;
+        return oneDimensional ? LayoutStatus::Unsupported1DSwizzle : LayoutStatus::UnsupportedSwizzle;
     }
 
     // Volume (TEXTURE3D).

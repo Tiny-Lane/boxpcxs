@@ -406,6 +406,12 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetRenderTargetsX(ScarlettCommandLis
         }
     }
     if (SUCCEEDED(self->recordingStatus)) {
+        if (self->activePassShared) {
+            const uint64_t f3d = self->activePassShared->scene3dFramesPresented.load(std::memory_order_relaxed);
+            if (f3d != 0ull) {
+                pc_compat::scarlett_pipeline::ObservePsoLruFrame3d(f3d);
+            }
+        }
         if (self->activePassShared && count >= 3u &&
             self->clearAttachments.color[0].resource && self->clearAttachments.depth.resource) {
             self->activePassShared->RecordGBufferTargets(

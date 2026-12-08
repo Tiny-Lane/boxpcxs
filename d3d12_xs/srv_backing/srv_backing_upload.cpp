@@ -460,27 +460,73 @@ UINT64 ScarlettSrvBackingResolver::TrimUmaBuffersTo(UINT64 targetBytes) noexcept
 {
     TextureEvictionFn evictionFn = nullptr;
     void* evictionCtx = nullptr;
+    LiveNativeViewCountsFn liveCountsFn = nullptr;
+    void* liveCountsCtx = nullptr;
     std::shared_ptr<ScarlettVramBudget> budget;
     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> evictedKeepAlive, droppedRetired;
     UINT64 evictedBytes = 0ull, droppedTexBytes = 0ull, droppedBufBytes = 0ull;
+    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> probeRes;
+    std::vector<ID3D12Resource*> protectedLiveResources;
+    if (targetBytes > 0ull) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (umaUploadBytes_ > targetBytes && liveNativeViewCountsFn_ != nullptr) {
+                liveCountsFn = liveNativeViewCountsFn_;
+                liveCountsCtx = liveNativeViewCountsCtx_;
+                try {
+                    probeRes.reserve(umaBuffers_.size());
+                    for (const auto& [k, node] : umaBuffers_) {
+                        if (node.resource) {
+                            probeRes.push_back(node.resource);
+                        }
+                    }
+                } catch (...) {
+                    probeRes.clear();
+                }
+            }
+        }
+        if (liveCountsFn != nullptr && !probeRes.empty()) {
+            try {
+                protectedLiveResources.reserve(probeRes.size());
+                for (const auto& res : probeRes) {
+                    uint32_t directCnt = 0u;
+                    uint32_t totalCnt = 0u;
+                    if (res && liveCountsFn(liveCountsCtx, res.Get(), directCnt, totalCnt) && totalCnt > 0u) {
+                        protectedLiveResources.push_back(res.Get());
+                    }
+                }
+                std::sort(protectedLiveResources.begin(), protectedLiveResources.end());
+            } catch (...) {
+                protectedLiveResources.clear();
+            }
+        }
+    }
     {
         std::lock_guard<std::mutex> lock(mutex_);
         evictionFn = textureEvictionFn_;
         evictionCtx = textureEvictionCtx_;
         budget = vramBudget_;
-        while (!umaBufferLru_.empty() && umaUploadBytes_ > targetBytes) {
-            const UmaBufferKey victimKey = umaBufferLru_.back();
-            umaBufferLru_.pop_back();
-            if (const auto vit = umaBuffers_.find(victimKey); vit != umaBuffers_.end()) {
-                const UINT64 vb = vit->second.bytes;
-                umaUploadBytes_ = (umaUploadBytes_ >= vb) ? (umaUploadBytes_ - vb) : 0ull;
-                evictedBytes += vb;
-                auto victimRes = std::move(vit->second.resource);
-                umaBuffers_.erase(vit);
-                if (victimRes) {
-                    if (evictionFn) { try { evictedKeepAlive.push_back(victimRes); } catch (...) {} }
-                    RetireResourceLocked(std::move(victimRes), vb, false, &droppedRetired, &droppedTexBytes, &droppedBufBytes);
-                }
+        for (auto lruIt = umaBufferLru_.end(); lruIt != umaBufferLru_.begin() && umaUploadBytes_ > targetBytes; ) {
+            --lruIt;
+            const auto vit = umaBuffers_.find(*lruIt);
+            if (vit == umaBuffers_.end()) {
+                lruIt = umaBufferLru_.erase(lruIt);
+                continue;
+            }
+            if (!protectedLiveResources.empty() && vit->second.resource &&
+                std::binary_search(protectedLiveResources.begin(), protectedLiveResources.end(),
+                                   vit->second.resource.Get())) {
+                continue;
+            }
+            const UINT64 vb = vit->second.bytes;
+            umaUploadBytes_ = (umaUploadBytes_ >= vb) ? (umaUploadBytes_ - vb) : 0ull;
+            evictedBytes += vb;
+            auto victimRes = std::move(vit->second.resource);
+            umaBuffers_.erase(vit);
+            lruIt = umaBufferLru_.erase(lruIt);
+            if (victimRes) {
+                if (evictionFn) { try { evictedKeepAlive.push_back(victimRes); } catch (...) {} }
+                RetireResourceLocked(std::move(victimRes), vb, false, &droppedRetired, &droppedTexBytes, &droppedBufBytes);
             }
         }
         liveUmaBufferBytes_.store(umaUploadBytes_, std::memory_order_relaxed);
@@ -500,6 +546,7 @@ UINT64 ScarlettSrvBackingResolver::TrimUmaBuffersTo(UINT64 targetBytes) noexcept
     if (evictionFn) {
         for (const auto& r : evictedKeepAlive) if (r) evictionFn(evictionCtx, r.Get());
     }
+    probeRes.clear();
     evictedKeepAlive.clear();
     srv_backing::UmaUploadRecyclePool::Instance().ForgetDropped(droppedRetired);
     srv_backing::UmaUploadRecyclePool::Instance().TrimTo(this, targetBytes == 0ull ? 0ull : (targetBytes / 2ull));
@@ -790,9 +837,13 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
             buffer = it->second.resource;
             unusedCreated = std::move(created);
         } else {
-            const bool stagingPressure = budget && (budget->StagingBytes() >= 64ull * 1024ull * 1024ull);
+            const bool nonLocalPressure = budget && budget->IsNonLocalUnderPressure();
+            const bool stagingPressure = budget && (budget->StagingBytes() >= 96ull * 1024ull * 1024ull);
             const UINT64 effectiveBufCap = (std::min)(
-                kMaxTotalUmaBufferBytes, stagingPressure ? (16ull * 1024ull * 1024ull) : (32ull * 1024ull * 1024ull));
+                kMaxTotalUmaBufferBytes,
+                nonLocalPressure ? (8ull * 1024ull * 1024ull)
+                                 : (stagingPressure ? (16ull * 1024ull * 1024ull)
+                                                    : (32ull * 1024ull * 1024ull)));
             while (!umaBufferLru_.empty() && umaUploadBytes_ + accountedBytes > effectiveBufCap) {
                 const UmaBufferKey vk = umaBufferLru_.back();
                 umaBufferLru_.pop_back();
@@ -977,11 +1028,13 @@ namespace {
 constexpr std::array<uint8_t, 16u> MakeBc7NeutralGrayBlock(uint32_t rgb7 = 64u) noexcept
 {
     // BC7 Mode 6 (1 subset, 7-bit RGBA endpoints, unique P-bits, 4-bit indices):
-    // mode=0b1000000 (7b), R0=R1=G0=G1=B0=B1=rgb7 (7b each), A0=A1=127 (7b each),
-    // P0=P1=1 (1b each), all 63 index bits = 0 -> every texel decodes to
-    // (rgb7*2+1, rgb7*2+1, rgb7*2+1, 255):
-    //   rgb7=64 -> (129, 129, 129, 255) = linear 0.5059 for BC7_UNORM
-    //   rgb7=94 -> (189, 189, 189, 255) = sRGB->linear 0.5089 for BC7_UNORM_SRGB.
+    // mode=0b1000000 (7b), R0=R1=G0=G1=B0=B1=rgb7 (7b each), A0=A1=0 (7b each),
+    // P0=P1=0 (1b each), all 63 index bits = 0 -> every texel decodes to
+    // (rgb7*2, rgb7*2, rgb7*2, 0):
+    //   rgb7=64 -> (128, 128, 128, 0) = linear 0.5020 for BC7_UNORM
+    //   rgb7=94 -> (188, 188, 188, 0) = sRGB->linear 0.5029 for BC7_UNORM_SRGB.
+    // Alpha=0 keeps un-uploaded cutout foliage and decals transparent instead of
+    // rendering solid opaque cardboard quads while keeping RGB neutral mid-gray.
     std::array<uint8_t, 16u> out{};
     UINT bitPos = 0u;
     const auto writeBits = [&](uint32_t value, UINT count) noexcept {
@@ -998,10 +1051,10 @@ constexpr std::array<uint8_t, 16u> MakeBc7NeutralGrayBlock(uint32_t rgb7 = 64u) 
     writeBits(rgb7, 7u);  // G1
     writeBits(rgb7, 7u);  // B0
     writeBits(rgb7, 7u);  // B1
-    writeBits(127u, 7u);  // A0
-    writeBits(127u, 7u);  // A1
-    writeBits(1u, 1u);    // P0
-    writeBits(1u, 1u);    // P1
+    writeBits(0u, 7u);    // A0
+    writeBits(0u, 7u);    // A1
+    writeBits(0u, 1u);    // P0
+    writeBits(0u, 1u);    // P1
     return out;
 }
 
@@ -1525,19 +1578,29 @@ bool FillNeutralGrayBlockBytes(
     static constexpr auto kBc7SrgbGray = MakeBc7NeutralGrayBlock(94u);
     switch (fmt) {
     case DXGI_FORMAT_R8G8B8A8_UNORM:
-    case DXGI_FORMAT_B8G8R8A8_UNORM:
-    case DXGI_FORMAT_B8G8R8X8_UNORM: {
-        static constexpr uint8_t kRgba8[4u] = {0x80u, 0x80u, 0x80u, 0xFFu};
+    case DXGI_FORMAT_B8G8R8A8_UNORM: {
+        static constexpr uint8_t kRgba8[4u] = {0x80u, 0x80u, 0x80u, 0x00u};
         std::memcpy(outBlock, kRgba8, 4u);
         outBlockBytes = 4u;
         return true;
     }
+    case DXGI_FORMAT_B8G8R8X8_UNORM: {
+        static constexpr uint8_t kBgrx8[4u] = {0x80u, 0x80u, 0x80u, 0xFFu};
+        std::memcpy(outBlock, kBgrx8, 4u);
+        outBlockBytes = 4u;
+        return true;
+    }
     case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
-    case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB: {
-        // 0xBC (188/255) hardware sRGB->linear decodes to 0.50289 (matching 128/255 linear).
-        static constexpr uint8_t kRgba8Srgb[4u] = {0xBCu, 0xBCu, 0xBCu, 0xFFu};
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: {
+        // 0xBC (188/255) hardware sRGB->linear decodes to 0.50289 (matching 128/255 linear); alpha=0.
+        static constexpr uint8_t kRgba8Srgb[4u] = {0xBCu, 0xBCu, 0xBCu, 0x00u};
         std::memcpy(outBlock, kRgba8Srgb, 4u);
+        outBlockBytes = 4u;
+        return true;
+    }
+    case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB: {
+        static constexpr uint8_t kBgrx8Srgb[4u] = {0xBCu, 0xBCu, 0xBCu, 0xFFu};
+        std::memcpy(outBlock, kBgrx8Srgb, 4u);
         outBlockBytes = 4u;
         return true;
     }
@@ -1553,13 +1616,13 @@ bool FillNeutralGrayBlockBytes(
         return true;
     }
     case DXGI_FORMAT_R10G10B10A2_UNORM: {
-        const uint32_t packed = (3u << 30u) | (512u << 20u) | (512u << 10u) | 512u;
+        const uint32_t packed = (512u << 20u) | (512u << 10u) | 512u;
         std::memcpy(outBlock, &packed, 4u);
         outBlockBytes = 4u;
         return true;
     }
     case DXGI_FORMAT_R16G16B16A16_UNORM: {
-        static constexpr uint16_t kRgba16[4u] = {0x8000u, 0x8000u, 0x8000u, 0xFFFFu};
+        static constexpr uint16_t kRgba16[4u] = {0x8000u, 0x8000u, 0x8000u, 0x0000u};
         std::memcpy(outBlock, kRgba16, 8u);
         outBlockBytes = 8u;
         return true;
@@ -1587,28 +1650,28 @@ bool FillNeutralGrayBlockBytes(
         outBlockDim = 4u;
         return true;
     case DXGI_FORMAT_BC2_UNORM:
-        std::memset(outBlock, 0xFF, 8u);
+        std::memset(outBlock, 0x00, 8u);
         std::memcpy(outBlock + 8u, kBc1Gray, 8u);
         outBlockBytes = 16u;
         outBlockDim = 4u;
         return true;
     case DXGI_FORMAT_BC2_UNORM_SRGB:
-        std::memset(outBlock, 0xFF, 8u);
+        std::memset(outBlock, 0x00, 8u);
         std::memcpy(outBlock + 8u, kBc1SrgbGray, 8u);
         outBlockBytes = 16u;
         outBlockDim = 4u;
         return true;
     case DXGI_FORMAT_BC3_UNORM: {
-        static constexpr uint8_t kBc3Alpha[8u] = {0xFFu, 0xFFu, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u};
-        std::memcpy(outBlock, kBc3Alpha, 8u);
+        static constexpr uint8_t kBc3AlphaZero[8u] = {0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u};
+        std::memcpy(outBlock, kBc3AlphaZero, 8u);
         std::memcpy(outBlock + 8u, kBc1Gray, 8u);
         outBlockBytes = 16u;
         outBlockDim = 4u;
         return true;
     }
     case DXGI_FORMAT_BC3_UNORM_SRGB: {
-        static constexpr uint8_t kBc3Alpha[8u] = {0xFFu, 0xFFu, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u};
-        std::memcpy(outBlock, kBc3Alpha, 8u);
+        static constexpr uint8_t kBc3AlphaZero[8u] = {0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u};
+        std::memcpy(outBlock, kBc3AlphaZero, 8u);
         std::memcpy(outBlock + 8u, kBc1SrgbGray, 8u);
         outBlockBytes = 16u;
         outBlockDim = 4u;

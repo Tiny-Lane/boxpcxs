@@ -1,5 +1,6 @@
 #include "srv_backing_formats.h"
 #include "../memory/scarlett_resource_pool_core.h"
+#include "../memory/scarlett_texture_readback.h"
 #include "../scarlett_gpu_written_tracker.h"
 #include "../scarlett_vram_budget.h"
 #include "../view_reconcile/packed_hdr.h"
@@ -562,6 +563,7 @@ void CrossFormatAliasTwinRegistry::MarkAllActiveSourcesWritten() noexcept
     if (HasActiveTwins()) {
         GpuWrittenResourceTracker::Instance().InvalidateUnknownWrites();
     }
+    MappedTextureReadbackHub::NoteUnknownTextureUavWrite();
 }
 
 UINT64 CrossFormatAliasTwinRegistry::WriteEpoch() const noexcept

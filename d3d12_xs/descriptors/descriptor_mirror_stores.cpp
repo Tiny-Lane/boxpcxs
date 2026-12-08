@@ -212,7 +212,8 @@ template <typename FnAtom, typename LockT, typename DescT>
 bool TryInvokeDeferredTexMat(
     const FnAtom& fnAtom, LockT& lock, void* const& ctxRef,
     const DescT& desc, bool allowCreate,
-    Microsoft::WRL::ComPtr<ID3D12Resource>& outRes, D3D12_SHADER_RESOURCE_VIEW_DESC& outSrvDesc) noexcept
+    Microsoft::WRL::ComPtr<ID3D12Resource>& outRes, D3D12_SHADER_RESOURCE_VIEW_DESC& outSrvDesc,
+    HRESULT* outHr = nullptr) noexcept
 {
     using FnType = decltype(fnAtom.load(std::memory_order_relaxed));
     FnType fn = nullptr;
@@ -222,7 +223,14 @@ bool TryInvokeDeferredTexMat(
         fn = fnAtom.load(std::memory_order_relaxed);
         ctx = ctxRef;
     }
-    if (!fn || FAILED(fn(ctx, desc, allowCreate, outRes, outSrvDesc)) || !outRes) {
+    if (!fn) {
+        if (outHr) *outHr = E_NOTIMPL;
+        outRes.Reset();
+        return false;
+    }
+    const HRESULT hr = fn(ctx, desc, allowCreate, outRes, outSrvDesc);
+    if (outHr) *outHr = hr;
+    if (FAILED(hr) || !outRes) {
         outRes.Reset();
         return false;
     }
@@ -854,7 +862,9 @@ auto ScarlettDescriptorBridge::CpuMirrorRecordStore::Intern(const MirrorViewKey&
     } catch (const std::bad_alloc&) {
         return {};
     }
-    std::shared_ptr<const MirrorViewRecord> evicted;
+    constexpr size_t kEvictBatch = 256u;
+    std::array<std::shared_ptr<const MirrorViewRecord>, kEvictBatch> evictedBatch{};
+    size_t evictedCount = 0u;
     {
         std::unique_lock lock(shard.lock);
         if (findLive(true)) {
@@ -869,16 +879,31 @@ auto ScarlettDescriptorBridge::CpuMirrorRecordStore::Intern(const MirrorViewKey&
                 shard.freeHead = shard.slots[localSlot].next;
                 shard.slots[localSlot].next = kNoFreeSlot;
             } else if (shard.slots.size() >= kShardSoftCapacity && shard.evictableHead != kNoFreeSlot) {
-                localSlot = shard.evictableHead;
-                shard.RemoveEvictable(localSlot);
-                auto& victim = shard.slots[localSlot];
-                const uint64_t victimHash = victim.record->contentHash;
-                RemoveRecordFromIndicesLocked(shard, *victim.record, localSlot);
-                EraseDedupLocked(shard, localSlot, victimHash);
-                evicted = std::move(victim.record);
-                evictionEpoch.fetch_add(1ull, std::memory_order_release);
-                victim.key = {};
-                shard.liveCount.fetch_sub(1u, std::memory_order_release);
+                const auto evictHeadLocked = [&]() noexcept -> uint32_t {
+                    const uint32_t victimSlot = shard.evictableHead;
+                    shard.RemoveEvictable(victimSlot);
+                    auto& victim = shard.slots[victimSlot];
+                    if (victim.record) {
+                        const uint64_t victimHash = victim.record->contentHash;
+                        RemoveRecordFromIndicesLocked(shard, *victim.record, victimSlot);
+                        EraseDedupLocked(shard, victimSlot, victimHash);
+                        evictedBatch[evictedCount++] = std::move(victim.record);
+                    }
+                    victim.key = {};
+                    return victimSlot;
+                };
+                localSlot = evictHeadLocked();
+                // Batch-evict up to kEvictBatch oldest evictable slots under one
+                // evictionEpoch bump so active table sharing does not thrash 1-for-1
+                // once shards fill to kShardSoftCapacity.
+                while (evictedCount < kEvictBatch && shard.evictableHead != kNoFreeSlot) {
+                    const uint32_t extraSlot = evictHeadLocked();
+                    shard.ReleaseSlot(extraSlot);
+                }
+                if (evictedCount != 0u) {
+                    evictionEpoch.fetch_add(1ull, std::memory_order_release);
+                    shard.liveCount.fetch_sub(static_cast<uint32_t>(evictedCount), std::memory_order_release);
+                }
             } else {
                 const size_t size = shard.slots.size();
                 if (size == kMaxShardSlots) return {};
@@ -910,14 +935,14 @@ auto ScarlettDescriptorBridge::CpuMirrorRecordStore::Intern(const MirrorViewKey&
             slot.record = std::move(rec);
             if (!protectFromCapacityEviction) shard.AddEvictable(localSlot);
             shard.liveCount.fetch_add(1u, std::memory_order_release);
-            out = {EncodeRecordId(shardIdx, localSlot), gen, hash, true, evicted != nullptr};
+            out = {EncodeRecordId(shardIdx, localSlot), gen, hash, true, evictedCount != 0u};
         } catch (const std::bad_alloc&) {
             if (localSlot != kNoFreeSlot) shard.ReleaseSlot(localSlot);
             out = {};
         }
     }
     rec.reset();
-    evicted.reset();
+    for (size_t i = 0u; i < evictedCount; ++i) evictedBatch[i].reset();
     return out;
 }
 
@@ -1427,17 +1452,40 @@ void ScarlettDescriptorBridge::PendingRawHistoryStore::TouchClockBit(size_t slot
 
 bool ScarlettDescriptorBridge::NativeViewSlotSet::Insert(const NativeViewResIndexEntry& entry)
 {
-    return SmallSetInsert(*this, entry);
+    const bool inserted = SmallSetInsert(*this, entry);
+    if (inserted && entry.heap && entry.slot < entry.heap->DirectVisibleCount()) {
+        ++directCount;
+    }
+    return inserted;
 }
 
 bool ScarlettDescriptorBridge::NativeViewSlotSet::Erase(const NativeViewResIndexEntry& entry) noexcept
 {
-    return SmallSetErase(*this, entry);
+    const bool erased = SmallSetErase(*this, entry);
+    if (erased && entry.heap && entry.slot < entry.heap->DirectVisibleCount() && directCount > 0u) {
+        --directCount;
+    }
+    return erased;
 }
 
 size_t ScarlettDescriptorBridge::NativeViewSlotSet::CopyBatch(NativeViewResIndexEntry* out, size_t maxOut, bool& outMore) const noexcept
 {
     return SmallSetCopyBatch(*this, out, maxOut, outMore);
+}
+
+void ScarlettDescriptorBridge::NativeViewSlotSet::CopyAll(std::vector<NativeViewResIndexEntry>& out) const
+{
+    if (large) {
+        out.reserve(out.size() + large->size());
+        for (const auto& entry : *large) {
+            out.push_back(entry);
+        }
+        return;
+    }
+    out.reserve(out.size() + smallCount);
+    for (uint32_t i = 0u; i < smallCount; ++i) {
+        out.push_back(inlineItems[i]);
+    }
 }
 
 ScarlettDescriptorBridge::NativeViewResourceMap& ScarlettDescriptorBridge::NativeViewResources(
@@ -1470,6 +1518,27 @@ void ScarlettDescriptorBridge::RemoveNativeViewIndexEntryLocked(const ID3D12Reso
     if (idxIt->second.Empty()) entries.erase(idxIt);
 }
 
+void ScarlettDescriptorBridge::QueryLiveNativeViewCounts(
+    const ID3D12Resource* resource,
+    uint32_t& outDirectCount,
+    uint32_t& outTotalCount) const noexcept
+{
+    outDirectCount = 0u;
+    outTotalCount = 0u;
+    if (!resource || nativeViewResIndexTotal_.load(std::memory_order_acquire) == 0ull) {
+        return;
+    }
+    auto& shard = NativeViewResIndexShardFor(resource);
+    std::shared_lock idxLock(shard.lock);
+    const auto& entries = NativeViewResources(shard, resource);
+    const auto idxIt = entries.find(resource);
+    if (idxIt == entries.end()) {
+        return;
+    }
+    outDirectCount = idxIt->second.directCount;
+    outTotalCount = idxIt->second.TotalCount();
+}
+
 void ScarlettDescriptorBridge::AddNativeViewProjectionLocked(UINT64 token, Heap* heap, UINT slot) const
 {
     if (!token) return;
@@ -1493,6 +1562,29 @@ void ScarlettDescriptorBridge::RemoveNativeViewProjectionLocked(UINT64 token, He
     if (it->second.Empty()) shard.projectedEntries.erase(it);
 }
 
+void ScarlettDescriptorBridge::AddNativeViewUmaTitleVaLocked(UINT64 titleVa, Heap* heap, UINT slot) const
+{
+    if (titleVa < 0x10000ull || !heap) return;
+    auto& shard = nativeViewUmaTitleVaIndex_[UmaTitleVaShardIndex(titleVa)];
+    std::unique_lock lock(shard.lock);
+    if (shard.index[titleVa].Insert(NativeViewResIndexEntry{heap, slot})) {
+        nativeViewUmaTitleVaTotal_.fetch_add(1ull, std::memory_order_release);
+    }
+}
+
+void ScarlettDescriptorBridge::RemoveNativeViewUmaTitleVaLocked(UINT64 titleVa, Heap* heap, UINT slot) const noexcept
+{
+    if (titleVa < 0x10000ull || !heap) return;
+    auto& shard = nativeViewUmaTitleVaIndex_[UmaTitleVaShardIndex(titleVa)];
+    std::unique_lock lock(shard.lock);
+    const auto it = shard.index.find(titleVa);
+    if (it == shard.index.end()) return;
+    if (it->second.Erase(NativeViewResIndexEntry{heap, slot})) {
+        nativeViewUmaTitleVaTotal_.fetch_sub(1ull, std::memory_order_release);
+    }
+    if (it->second.Empty()) shard.index.erase(it);
+}
+
 void ScarlettDescriptorBridge::IndexNativeViewLocked(Heap* heap, UINT slot, const NativeView& view) const
 {
     const ID3D12Resource* const res = view.resource.Get();
@@ -1505,6 +1597,9 @@ void ScarlettDescriptorBridge::IndexNativeViewLocked(Heap* heap, UINT slot, cons
     AddNativeViewProjectionLocked(view.projection.token, heap, slot);
     if (view.projection.counterToken != view.projection.token) {
         AddNativeViewProjectionLocked(view.projection.counterToken, heap, slot);
+    }
+    if (view.umaBackingTitleVa >= 0x10000ull) {
+        AddNativeViewUmaTitleVaLocked(view.umaBackingTitleVa, heap, slot);
     }
 }
 
@@ -1519,6 +1614,9 @@ void ScarlettDescriptorBridge::UnindexNativeViewLocked(Heap* heap, UINT slot, co
     RemoveNativeViewProjectionLocked(view.projection.token, heap, slot);
     if (view.projection.counterToken != view.projection.token) {
         RemoveNativeViewProjectionLocked(view.projection.counterToken, heap, slot);
+    }
+    if (view.umaBackingTitleVa >= 0x10000ull) {
+        RemoveNativeViewUmaTitleVaLocked(view.umaBackingTitleVa, heap, slot);
     }
 }
 
@@ -1547,6 +1645,8 @@ auto ScarlettDescriptorBridge::CommitNativeViewSlotLocked(
     const UINT64 newToken = newView ? newView->projection.token : 0ull;
     const UINT64 oldCounterToken = oldView ? oldView->projection.counterToken : 0ull;
     const UINT64 newCounterToken = newView ? newView->projection.counterToken : 0ull;
+    const UINT64 oldUmaTitleVa = oldView ? oldView->umaBackingTitleVa : 0ull;
+    const UINT64 newUmaTitleVa = newView ? newView->umaBackingTitleVa : 0ull;
     const auto writeLiveVa = [&](uint64_t va) noexcept {
         if (uint64_t* const mappedVa = heap.liveViewAddressMapped_.load(std::memory_order_acquire);
             mappedVa != nullptr && isDirectSlot && index < Heap::kLiveViewAddressEntries) {
@@ -1554,7 +1654,8 @@ auto ScarlettDescriptorBridge::CommitNativeViewSlotLocked(
         }
     };
     if (oldRes != newRes || oldCtr != newCtr || oldSource != newSource ||
-        oldToken != newToken || oldCounterToken != newCounterToken) {
+        oldToken != newToken || oldCounterToken != newCounterToken ||
+        oldUmaTitleVa != newUmaTitleVa) {
         if (oldView) UnindexNativeViewLocked(&heap, index, *oldView);
         if (newView) {
             try {
@@ -1909,11 +2010,13 @@ bool ScarlettDescriptorBridge::InternDeferredUmaTexMirrorToken(const DeferredUma
 bool ScarlettDescriptorBridge::PreMaterializeDeferredUmaTexToken(const CpuMirrorToken& tok,
                                        ComPtr<ID3D12Resource>& outRes,
                                        D3D12_SHADER_RESOURCE_VIEW_DESC& outSrvDesc,
-                                       UINT64* outTitleAddr, bool allowCreate) const noexcept
+                                       UINT64* outTitleAddr, bool allowCreate,
+                                       HRESULT* outHr) const noexcept
 {
     outRes.Reset();
     outSrvDesc = {};
     if (outTitleAddr) *outTitleAddr = 0ull;
+    if (outHr) *outHr = E_INVALIDARG;
     if (tok.magic != kCpuMirrorTokenMagic || UnpackKind(tok.kindAndGen) != kCpuMirrorKindDeferredUmaTex) return false;
     const CpuMirrorRecordStore* store = cpuMirrorStorePtr_.load(std::memory_order_acquire);
     const auto rec = store ? store->Lookup(tok.view.recordId, UnpackGen(tok.kindAndGen)) : nullptr;
@@ -1921,7 +2024,7 @@ bool ScarlettDescriptorBridge::PreMaterializeDeferredUmaTexToken(const CpuMirror
     if (outTitleAddr) *outTitleAddr = rec->deferredUmaTex->titleAddr;
     return TryInvokeDeferredTexMat(
         deferredTexMatFn_, deferredTexMatLock_, deferredTexMatCtx_,
-        *rec->deferredUmaTex, allowCreate, outRes, outSrvDesc);
+        *rec->deferredUmaTex, allowCreate, outRes, outSrvDesc, outHr);
 }
 
 ID3D12Resource* ScarlettDescriptorBridge::GetOrCreateLazyUavTagBuffer(UINT64& outMaxSlots) noexcept
@@ -2934,15 +3037,15 @@ try
         std::atomic_thread_fence(std::memory_order_acquire);
         return count;
     };
-    const uint64_t vaTopoBefore = vaTopologyEpoch_.load(std::memory_order_acquire);
-    const uint64_t lazyMatBefore = readLazyMaterializedCount();
+    const uint64_t vaClearBefore = vaGlobalClearEpoch_.load(std::memory_order_acquire);
     struct CleanObservation {
         const ScarlettDescriptorBridge* bridge = nullptr;
         ID3D12DescriptorHeap* heap = nullptr;
         uint64_t epoch = 0ull;
-        uint64_t vaTopoEpoch = 0ull;
+        uint64_t vaClearEpoch = 0ull;
         uint64_t lazyMaterialized = 0ull;
         uint64_t heapGeneration = 0ull;
+        bool hadLazySlots = false;
         std::shared_ptr<const Heap::VisibleWorkEpochs> epochs;
     };
     static thread_local std::array<CleanObservation, 4u> cleanObservations{};
@@ -2950,8 +3053,8 @@ try
     if (clean.bridge == this && clean.heap == visibleHeap && clean.heapGeneration == heapGeneration &&
         clean.epochs != nullptr &&
         clean.epochs->directVisiblePendingRawEpoch_.load(std::memory_order_acquire) == clean.epoch &&
-        clean.vaTopoEpoch == vaTopoBefore &&
-        clean.lazyMaterialized == lazyMatBefore &&
+        clean.vaClearEpoch == vaClearBefore &&
+        (!clean.hadLazySlots || clean.lazyMaterialized == readLazyMaterializedCount()) &&
         descriptor_bridge_detail::HeapGeneration() == heapGeneration) {
         return 0u;
     }
@@ -2963,7 +3066,7 @@ try
     if (directCount == 0u) return 0u;
     const auto& epochs = boundHeap->visibleWorkEpochs_;
     const uint64_t startEpoch = epochs->directVisiblePendingRawEpoch_.load(std::memory_order_acquire);
-    const uint64_t startVaTopo = vaTopologyEpoch_.load(std::memory_order_acquire);
+    const uint64_t startVaClear = vaGlobalClearEpoch_.load(std::memory_order_acquire);
     const uint64_t startLazyMat = readLazyMaterializedCount();
     UINT total = 0u;
     if (boundHeap->directVisiblePendingRawDirtyCount_.load(std::memory_order_acquire) != 0ull) {
@@ -3027,7 +3130,8 @@ try
             for (UINT slot : requeueSlots) {
                 // Keep unresolved speculative slots queued for SyncVisibleHeapCpuMirror
                 // without bumping directVisiblePendingRawEpoch_ (avoids per-draw spin
-                // until vaTopologyEpoch_, lazyResourcesMaterialized, or a new write advances).
+                // until vaGlobalClearEpoch_, NotifyTitleVaResourceCreated,
+                // lazyResourcesMaterialized, or a new write advances).
                 (void)boundHeap->EnqueueVaRebindDirtySlot(slot, /*bumpDirectEpoch=*/false);
             }
         }
@@ -3040,14 +3144,17 @@ try
         boundHeap->HasAnyMetaBitInRange(0u, directCount)) {
         total += UpgradeMaterializedLazySlotsInRange(*boundHeap, 0u, directCount);
     }
+    const bool hasLazyNow =
+        boundHeap->lazySrvCount_.load(std::memory_order_acquire) != 0u ||
+        boundHeap->lazyUavCount_.load(std::memory_order_acquire) != 0u;
     if (boundHeap->directVisiblePendingRawDirtyCount_.load(std::memory_order_acquire) == 0ull &&
         boundHeap->directVisibleDirtyCount_.load(std::memory_order_acquire) == 0ull &&
         boundHeap->vaRebindInFlight_.load(std::memory_order_acquire) == 0u &&
         epochs->directVisiblePendingRawEpoch_.load(std::memory_order_acquire) == startEpoch &&
-        vaTopologyEpoch_.load(std::memory_order_acquire) == startVaTopo &&
-        readLazyMaterializedCount() == startLazyMat &&
+        vaGlobalClearEpoch_.load(std::memory_order_acquire) == startVaClear &&
+        (!hasLazyNow || readLazyMaterializedCount() == startLazyMat) &&
         descriptor_bridge_detail::HeapGeneration() == heapGeneration) {
-        clean = {this, visibleHeap, startEpoch, startVaTopo, startLazyMat, heapGeneration, epochs};
+        clean = {this, visibleHeap, startEpoch, startVaClear, startLazyMat, heapGeneration, hasLazyNow, epochs};
     }
     return total;
 }
@@ -3387,7 +3494,8 @@ HRESULT ScarlettDescriptorBridge::AllocateReservedHeapRun(
             if (!matchedHeap || !matchedHeap->dynamicPool_ || !matchedHeap->cpuRanges_[2].Valid()) return E_NOTIMPL;
             // Place permanent reserved runs at the high end of the dynamic pool.
             ComPtr<DynamicTableLease> lease = LeaseDynamicViews(
-                *matchedHeap, slotCount, /*allowPressureDrain=*/false, /*fromHighEnd=*/true);
+                *matchedHeap, slotCount, /*allowPressureDrain=*/false, /*fromHighEnd=*/true,
+                nullptr, /*allowWideZoneSpill=*/attempt != 0);
             if (!lease || lease->Count() < slotCount) {
                 if (attempt == 0 && slotCount <= matchedHeap->dynamicPool_->capacity) {
                     drainedPool = matchedHeap->dynamicPool_;
@@ -3407,7 +3515,9 @@ HRESULT ScarlettDescriptorBridge::AllocateReservedHeapRun(
             }
         }
         if (attempt != 0 || !drainedPool) break;
-        if (!DynamicTablePool::TriggerPressureDrain(slotCount, drainedPool.get())) drainedPool.reset();
+        if (!DynamicTablePool::TriggerPressureDrain(slotCount, drainedPool.get(), /*fromHighEnd=*/true)) {
+            drainedPool.reset();
+        }
     }
     return E_OUTOFMEMORY;
 }

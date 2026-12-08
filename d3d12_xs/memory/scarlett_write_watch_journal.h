@@ -386,9 +386,13 @@ public:
 
     // Disarms any armed PAGE_READONLY pages overlapping [titleOrCpuVa, titleOrCpuVa + sizeBytes)
     // (including Pool A / Pool B peer aliases) and restores PAGE_READWRITE.
-    // When applyCooldown is true (e.g. GPU readback publication targets), applies
-    // fault-style re-arm cooldown to prevent Disarm(RW)<->Arm(RO) VirtualProtect ping-pong.
+    // When applyCooldown is true, applies fault-style re-arm cooldown and escalates
+    // repeated hits within kFaultWindowMs to kRoStateBackedOff.
     void DisarmRange(uint64_t titleOrCpuVa, uint64_t sizeBytes, bool applyCooldown = false) noexcept;
+    // Disarms armed PAGE_READONLY pages for GPU-to-CPU readback publication targets
+    // without escalating to kRoStateBackedOff or imposing a re-arm cooldown, preventing
+    // non-faulting readback pages from falling back to per-submit WB content re-hashing.
+    void DisarmRangeForReadback(uint64_t titleOrCpuVa, uint64_t sizeBytes) noexcept;
     // Lost external write ranges: invalidate all existing guard proofs and
     // publish a wildcard in the existing fault ring, not a parallel cache.
     void DisarmAll() noexcept;

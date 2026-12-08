@@ -286,7 +286,7 @@ bool ScarlettWriteWatchJournal::SampleMultiStripeXmem(
         return false;
     }
     constexpr size_t kChunkPages = 4096u;
-    constexpr size_t kMaxChunkBytes = 512u * 1024u * 1024u; // 512 MiB per fused probe/drain chunk
+    constexpr size_t kMaxChunkBytes = 32u * 1024u * 1024u; // 32 MiB per fused probe/drain chunk (>= 16 MiB + 4 KiB partial-reset boundary)
     constexpr uint32_t kMaxDrainsPerChunk = 16u;
 
     static thread_local std::vector<void*> tlLargeDirtyBuf;
@@ -676,7 +676,7 @@ uint64_t ScarlettWriteWatchJournal::DrainXmemRangesToRadix(
             }
         };
 
-        constexpr size_t kMaxVadGroupProbeBytes = 512u * 1024u * 1024u; // 512 MiB fused VAD probe/drain
+        constexpr size_t kMaxVadGroupProbeBytes = 16u * 1024u * 1024u; // 16 MiB fused VAD probe/drain
         const auto drainSingleMerged = [&](const MergedSpan& m) {
             if (sampleRange(m.start, m.end)) {
                 if (!outSpanSucceeded.empty()) {
@@ -1187,6 +1187,12 @@ XmemPageGuardBridgeApi ResolveXmemPageGuardBridge() noexcept {
                     }
                 }
                 s_checkedMod.store(mod, std::memory_order_release);
+            } else {
+                qb = s_queryBatch.load(std::memory_order_acquire);
+                qb2 = s_queryBatchV2.load(std::memory_order_acquire);
+                qx = s_queryEx.load(std::memory_order_acquire);
+                q = s_query.load(std::memory_order_acquire);
+                g = s_gen.load(std::memory_order_acquire);
             }
         }
     }
@@ -3832,6 +3838,11 @@ void ScarlettReadOnlyPageGuard::DisarmRange(
         }
         page += kPageBytes;
     }
+}
+
+void ScarlettReadOnlyPageGuard::DisarmRangeForReadback(
+    uint64_t titleOrCpuVa, uint64_t sizeBytes) noexcept {
+    DisarmRange(titleOrCpuVa, sizeBytes, /*applyCooldown=*/false);
 }
 
 void ScarlettReadOnlyPageGuard::DisarmAll() noexcept {

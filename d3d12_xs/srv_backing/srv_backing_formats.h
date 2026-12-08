@@ -424,6 +424,21 @@ inline bool IsImmediateUmaDeferralBypassFormat(DXGI_FORMAT createFmt, DXGI_FORMA
     return createFmt == DXGI_FORMAT_A8_UNORM || scarlettFmt == DXGI_FORMAT_A8_UNORM;
 }
 
+inline bool IsPinnedUmaTextureDimension(D3D12_RESOURCE_DIMENSION dim) noexcept
+{
+    // 1D textures (LUTs, tint palettes) are tiny and shaders depend on their exact
+    // Width via GetDimensions(); substituting a Width==1 neutral placeholder breaks
+    // palette indexing and produces OOB (0,0,0,0) samples.
+    return dim == D3D12_RESOURCE_DIMENSION_TEXTURE1D;
+}
+
+inline bool IsImmediateUmaDeferralBypassTexture(
+    D3D12_RESOURCE_DIMENSION expectedDim, DXGI_FORMAT createFmt, DXGI_FORMAT scarlettFmt) noexcept
+{
+    return IsPinnedUmaTextureDimension(expectedDim) ||
+           IsImmediateUmaDeferralBypassFormat(createFmt, scarlettFmt);
+}
+
 inline bool IsPinnedUmaTextureFormat(DXGI_FORMAT createFmt, DXGI_FORMAT scarlettFmt) noexcept
 {
     // Unconditionally eviction-pinned formats: glyph atlases and integer tables/masks
@@ -496,14 +511,52 @@ inline bool IsSmallCriticalUmaTexture(
     return mip0Bytes <= (isBc ? (64ull * 1024ull) : (256ull * 1024ull));
 }
 
+inline bool IsHdrOrIblUmaFormat(DXGI_FORMAT fmt) noexcept
+{
+    switch (fmt) {
+    case DXGI_FORMAT_BC6H_TYPELESS:
+    case DXGI_FORMAT_BC6H_UF16:
+    case DXGI_FORMAT_BC6H_SF16:
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+    case DXGI_FORMAT_R11G11B10_FLOAT:
+    case DXGI_FORMAT_R9G9B9E5_SHAREDEXP:
+        return true;
+    default:
+        return false;
+    }
+}
+
 inline constexpr UINT64 kMaxPinnedDataOrSmallUmaBytes = 256ull * 1024ull;
+inline constexpr UINT64 kMaxPinnedIblOrVolumeUmaBytes = 4ull * 1024ull * 1024ull;
+
+inline bool IsPinnedIblOrVolumeUmaTexture(
+    D3D12_RESOURCE_DIMENSION expectedDim, UINT16 depthOrArray,
+    DXGI_FORMAT createFmt, DXGI_FORMAT scarlettFmt, UINT64 totalBytes) noexcept
+{
+    if (totalBytes == 0ull || totalBytes > kMaxPinnedIblOrVolumeUmaBytes) {
+        return false;
+    }
+    if (expectedDim == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+        return true;
+    }
+    if (expectedDim == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+        depthOrArray >= 6u && (depthOrArray % 6u) == 0u) {
+        return true;
+    }
+    return IsHdrOrIblUmaFormat(createFmt) || IsHdrOrIblUmaFormat(scarlettFmt);
+}
 
 inline bool ShouldPinUmaTextureFromEviction(
     DXGI_FORMAT createFmt, DXGI_FORMAT scarlettFmt, UINT64 totalLayoutBytes,
     UINT64 width, UINT height, UINT16 depthOrArray,
-    UINT elemBytes, UINT texels, bool isBc) noexcept
+    UINT elemBytes, UINT texels, bool isBc,
+    D3D12_RESOURCE_DIMENSION expectedDim = D3D12_RESOURCE_DIMENSION_UNKNOWN) noexcept
 {
-    if (IsPinnedUmaTextureFormat(createFmt, scarlettFmt)) {
+    if (IsPinnedUmaTextureDimension(expectedDim) ||
+        IsPinnedUmaTextureFormat(createFmt, scarlettFmt)) {
+        return true;
+    }
+    if (IsPinnedIblOrVolumeUmaTexture(expectedDim, depthOrArray, createFmt, scarlettFmt, totalLayoutBytes)) {
         return true;
     }
     if (totalLayoutBytes == 0ull || totalLayoutBytes > kMaxPinnedDataOrSmallUmaBytes) {

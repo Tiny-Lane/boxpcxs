@@ -156,6 +156,12 @@ struct XmemMultiSectionRangeEpochToken {
     static constexpr UINT64 kMaxSpanBytes = 252ull * 1024ull * 1024ull; // <= 64 4-MiB chunks even unaligned
     UINT32 count = 0u;
     XmemSectionRangeEpochToken spans[kMaxSpans]{};
+    // Optional lock-free LogicalPoolPeerGeneration guards for GPU-aliased
+    // ManagedPoolAlias <-> ManagedPoolDirect buffers (cpuBaseAddr != titleBaseAddr).
+    UINT64 peerGuardAddr0 = 0ull;
+    UINT64 peerGuardGen0 = 0ull;
+    UINT64 peerGuardAddr1 = 0ull;
+    UINT64 peerGuardGen1 = 0ull;
 };
 
 struct UmaBufferBinding {
@@ -826,6 +832,9 @@ pc_compat::ScarlettWriteWatchJournal& GetWriteWatchJournal() noexcept;
 UINT64 QueryXMemMappingGenerationFast() noexcept;
 bool QueryXMemSectionRangeEpochFast(
     UINT64 startVa, UINT64 byteSize, XmemMultiSectionRangeEpochToken& outToken) noexcept;
+bool QueryXMemBufferSectionRangeEpochFast(
+    UINT64 titleBaseAddr, UINT64 cpuBaseAddr, UINT64 byteSize,
+    XmemMultiSectionRangeEpochToken& outToken) noexcept;
 bool IsXMemSectionRangeUnchangedFast(const XmemMultiSectionRangeEpochToken& token) noexcept;
 bool ReadTitleUmaRange(UINT64 titleVa, std::byte* dst, size_t bytes) noexcept;
 bool ResolveContiguousCpuRange(UINT64 titleStart, UINT64 bytes, UINT64& outCpuStart) noexcept;

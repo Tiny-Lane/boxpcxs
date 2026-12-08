@@ -42,23 +42,24 @@ UINT ScarlettDescriptorBridge::ResolveDynamicSlotCount(UINT translatedCap, UINT 
         return static_cast<UINT>(parsed);
     }();
     const UINT usableSlots = translatedCap - 1u;
-    // Reserve 131,072 dynamic slots by default on 500k-class split heaps (1.75x observed
-    // real-3D peak of ~75k, expanding DirectVisibleCount from 237,855 to 368,927 for
-    // direct-bindless shaders and t255 slot strides while ResolveGpuTableForTranslatedOnce
-    // still isolates mirrored root tables in fence-retained dynamic leases; allow env
-    // override up to 262,144). Reserve 393,216 (cap 524,288) on 1M heaps.
+    // Reserve 294,912 dynamic slots (288 * 1024) by default on 500k-class split heaps
+    // (covering 226k+ late-scene 4-thread burst peaks with >68k headroom, keeping
+    // DirectVisibleCount = 205,087 (> 1.75x observed max direct slot ~117k) while
+    // excluding the title's 327k..368k per-frame transient root-table ring from
+    // DirectVisibleCount scans; allow env override up to 327,680). Reserve 393,216
+    // (cap 524,288) on 1M heaps.
     UINT maxDynamic = usableSlots / 2u;
     if (translatedCap >= 900000u && translatedCap <= 1048576u) {
         maxDynamic = (std::min)(524288u, usableSlots - 1u);
     } else if (translatedCap >= 450000u && translatedCap <= 512000u) {
-        maxDynamic = (std::min)(262144u, usableSlots - 1u);
+        maxDynamic = (std::min)(327680u, usableSlots - 1u);
     }
     if (configured != 0u) {
         return (std::min)(configured, maxDynamic);
     }
     UINT defaultSlots = 0u;
     if (translatedCap <= 512000u) {
-        defaultSlots = (1u << 17u);
+        defaultSlots = 294912u;
     } else if (translatedCap <= 1048576u) {
         defaultSlots = (1u << 18u) + (1u << 17u);
     } else {
@@ -267,6 +268,7 @@ HRESULT ScarlettDescriptorBridge::CreateHeap(const D3D12_DESCRIPTOR_HEAP_DESC& d
             heap->shaderVisibleVaRebindCounter_ = &shaderVisibleVaRebindDirtyCount_;
             heap->shaderVisibleLazyCounter_ = &shaderVisibleLazyCount_;
             heap->shaderVisibleDeferredTexCounter_ = &shaderVisibleDeferredTexPendingCount_;
+            heap->shaderVisibleDeferredTexNoAccessCounter_ = &shaderVisibleDeferredTexNoAccessCount_;
             heap->directCbvActiveGen_.store(
                 directCbvActiveGen_.load(std::memory_order_acquire), std::memory_order_release);
         }

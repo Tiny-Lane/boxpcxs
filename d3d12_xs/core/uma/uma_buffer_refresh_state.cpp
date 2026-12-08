@@ -3,8 +3,10 @@
 #include "uma_sync_shared.h"
 
 #include "../../../common/scarlett_native_unwrap.h"
+#include "../../../xmem/xmem_region_metadata.h"
 #include "../../scarlett_resource_registry.h"
 #include "../../scarlett_sync_diagnostics.h"
+#include "../../memory/scarlett_mapped_identity.h"
 #include "../../memory/scarlett_resource_pool_core.h"
 #include "../../memory/scarlett_texture_readback.h"
 #include "../../srv_backing/srv_backing_xcrdapi_notify.h"
@@ -593,20 +595,24 @@ namespace {
 using PfnQueryXMemSectionRangeEpoch = BOOL(WINAPI*)(
     UINT64 startVa, SIZE_T totalBytes, XmemSectionRangeEpochToken* outEpoch);
 using PfnIsXMemSectionRangeUnchanged = BOOL(WINAPI*)(const XmemSectionRangeEpochToken* token);
+using PfnQueryXMemRegionMetadata = BOOL(WINAPI*)(UINT64 address, XMEM_COMPAT_REGION_METADATA* outMetadata);
 
 struct XMemSectionEpochApi {
     PfnQueryXMemSectionRangeEpoch query = nullptr;
     PfnIsXMemSectionRangeUnchanged isUnchanged = nullptr;
+    PfnQueryXMemRegionMetadata queryMeta = nullptr;
 };
 
 XMemSectionEpochApi ResolveXMemSectionEpochApi() noexcept
 {
     static std::atomic<PfnQueryXMemSectionRangeEpoch> s_query{nullptr};
     static std::atomic<PfnIsXMemSectionRangeUnchanged> s_isUnchanged{nullptr};
+    static std::atomic<PfnQueryXMemRegionMetadata> s_queryMeta{nullptr};
     static std::atomic<HMODULE> s_checkedMod{nullptr};
     auto q = s_query.load(std::memory_order_acquire);
     auto u = s_isUnchanged.load(std::memory_order_acquire);
-    if (!q || !u) {
+    auto m = s_queryMeta.load(std::memory_order_acquire);
+    if (!q || !u || !m) {
         if (const HMODULE mod = ::GetModuleHandleW(L"xmem.dll")) {
             if (mod != s_checkedMod.load(std::memory_order_acquire)) {
                 if (!q) {
@@ -623,11 +629,22 @@ XMemSectionEpochApi ResolveXMemSectionEpochApi() noexcept
                         s_isUnchanged.store(u, std::memory_order_release);
                     }
                 }
+                if (!m) {
+                    m = reinterpret_cast<PfnQueryXMemRegionMetadata>(
+                        ::GetProcAddress(mod, "XMemCompatQueryRegionMetadata"));
+                    if (m) {
+                        s_queryMeta.store(m, std::memory_order_release);
+                    }
+                }
                 s_checkedMod.store(mod, std::memory_order_release);
+            } else {
+                q = s_query.load(std::memory_order_acquire);
+                u = s_isUnchanged.load(std::memory_order_acquire);
+                m = s_queryMeta.load(std::memory_order_acquire);
             }
         }
     }
-    return {q, u};
+    return {q, u, m};
 }
 
 } // namespace
@@ -674,6 +691,68 @@ bool QueryXMemSectionRangeEpochFast(
     return true;
 }
 
+bool QueryXMemBufferSectionRangeEpochFast(
+    UINT64 titleBaseAddr, UINT64 cpuBaseAddr, UINT64 byteSize,
+    XmemMultiSectionRangeEpochToken& outToken) noexcept
+{
+    outToken = {};
+    if (titleBaseAddr < 0x10000ull || byteSize == 0ull || byteSize > SIZE_MAX) {
+        return false;
+    }
+    if (cpuBaseAddr == 0ull || cpuBaseAddr == titleBaseAddr) {
+        return QueryXMemSectionRangeEpochFast(titleBaseAddr, byteSize, outToken);
+    }
+    if (cpuBaseAddr < 0x10000ull) {
+        return false;
+    }
+    // GPU-aliased ManagedPoolAlias <-> ManagedPoolDirect buffer: certify the direct
+    // backing section chunks plus mutual same-size peer-pool guards on both pools so
+    // any remap, unmap, or new peer alias in either pool invalidates lock-free.
+    const auto api = ResolveXMemSectionEpochApi();
+    if (!api.query || !api.isUnchanged || !api.queryMeta) {
+        return false;
+    }
+    XMEM_COMPAT_REGION_METADATA titleMeta{};
+    XMEM_COMPAT_REGION_METADATA cpuMeta{};
+    titleMeta.structSize = sizeof(titleMeta);
+    cpuMeta.structSize = sizeof(cpuMeta);
+    if (!api.queryMeta(titleBaseAddr, &titleMeta) || !api.queryMeta(cpuBaseAddr, &cpuMeta)) {
+        return false;
+    }
+    const auto coversFull = [&](const XMEM_COMPAT_REGION_METADATA& meta, UINT64 addr) noexcept -> bool {
+        return meta.regionBase <= addr &&
+            meta.regionSize > (addr - meta.regionBase) &&
+            byteSize <= (meta.regionSize - (addr - meta.regionBase));
+    };
+    if (titleMeta.mappingCategory != XMEM_COMPAT_MAPPING_MANAGED_POOL_ALIAS ||
+        cpuMeta.mappingCategory != XMEM_COMPAT_MAPPING_MANAGED_POOL_DIRECT ||
+        titleMeta.regionBase == cpuMeta.regionBase ||
+        titleMeta.regionSize != cpuMeta.regionSize ||
+        !coversFull(titleMeta, titleBaseAddr) ||
+        !coversFull(cpuMeta, cpuBaseAddr)) {
+        return false;
+    }
+    const UINT64 preGen0 = pc_compat::mapped_identity::LogicalPoolPeerGeneration(titleMeta.regionBase);
+    const UINT64 preGen1 = pc_compat::mapped_identity::LogicalPoolPeerGeneration(cpuMeta.regionBase);
+    if (preGen0 == 0ull || (preGen0 & 0x8000000000000000ull) != 0ull ||
+        preGen1 == 0ull || (preGen1 & 0x8000000000000000ull) != 0ull) {
+        return false;
+    }
+    if (!QueryXMemSectionRangeEpochFast(cpuBaseAddr, byteSize, outToken)) {
+        outToken = {};
+        return false;
+    }
+    outToken.peerGuardAddr0 = titleMeta.regionBase;
+    outToken.peerGuardGen0 = preGen0;
+    outToken.peerGuardAddr1 = cpuMeta.regionBase;
+    outToken.peerGuardGen1 = preGen1;
+    if (!IsXMemSectionRangeUnchangedFast(outToken)) {
+        outToken = {};
+        return false;
+    }
+    return true;
+}
+
 bool IsXMemSectionRangeUnchangedFast(const XmemMultiSectionRangeEpochToken& token) noexcept
 {
     if (token.count == 0u || token.count > XmemMultiSectionRangeEpochToken::kMaxSpans) {
@@ -686,6 +765,18 @@ bool IsXMemSectionRangeUnchangedFast(const XmemMultiSectionRangeEpochToken& toke
     for (UINT32 i = 0u; i < token.count; ++i) {
         if (token.spans[i].sectionSlotId == 0u || token.spans[i].chunkCount == 0u ||
             api.isUnchanged(&token.spans[i]) == FALSE) {
+            return false;
+        }
+    }
+    if (token.peerGuardAddr0 != 0ull) {
+        const UINT64 curGen0 = pc_compat::mapped_identity::LogicalPoolPeerGeneration(token.peerGuardAddr0);
+        if (curGen0 == 0ull || curGen0 != token.peerGuardGen0) {
+            return false;
+        }
+    }
+    if (token.peerGuardAddr1 != 0ull) {
+        const UINT64 curGen1 = pc_compat::mapped_identity::LogicalPoolPeerGeneration(token.peerGuardAddr1);
+        if (curGen1 == 0ull || curGen1 != token.peerGuardGen1) {
             return false;
         }
     }
@@ -2892,8 +2983,8 @@ void NoteGpuReadbackLandedIntoTitleRange(
             postEpoch = stamp.Epoch();
             radix.StampRangeExistingLeavesOnly(changedStartVa, changedBytes, postEpoch);
         }
-        pc_compat::ScarlettReadOnlyPageGuard::SharedInstance().DisarmRange(
-            firstPage, spanBytes, /*applyCooldown=*/true);
+        pc_compat::ScarlettReadOnlyPageGuard::SharedInstance().DisarmRangeForReadback(
+            firstPage, spanBytes);
         g_stats.directStorageDirtyMarks.fetch_add(1ull, std::memory_order_relaxed);
     } else {
         MarkDirectStorageDirtyRange(changedStartVa, changedBytes);

@@ -45,6 +45,806 @@ namespace pc_compat::d3d12_internal {
 
 namespace {
 
+struct MappedTextureUnmapDeviceEntry {
+    ID3D12Device* device = nullptr;
+    std::weak_ptr<pc_compat::ScarlettUmaUploader> uploader;
+    std::weak_ptr<pc_compat::ScarlettSrvBackingResolver> srvBacking;
+};
+
+class MappedTextureUnmapDeviceRegistry final {
+public:
+    static MappedTextureUnmapDeviceRegistry& Instance() noexcept
+    {
+        static auto* const s_instance = new MappedTextureUnmapDeviceRegistry();
+        return *s_instance;
+    }
+
+    void Register(
+        ID3D12Device* device,
+        const std::shared_ptr<pc_compat::ScarlettUmaUploader>& uploader,
+        const std::shared_ptr<pc_compat::ScarlettSrvBackingResolver>& srvBacking) noexcept
+    {
+        if (!device || (!uploader && !srvBacking)) {
+            return;
+        }
+        AcquireSRWLockShared(&lock_);
+        for (const auto& entry : entries_) {
+            const bool sameUploader =
+                !entry.uploader.owner_before(uploader) && !uploader.owner_before(entry.uploader);
+            const bool sameSrv =
+                !entry.srvBacking.owner_before(srvBacking) && !srvBacking.owner_before(entry.srvBacking);
+            if (entry.device == device && sameUploader && sameSrv) {
+                ReleaseSRWLockShared(&lock_);
+                return;
+            }
+        }
+        ReleaseSRWLockShared(&lock_);
+
+        AcquireSRWLockExclusive(&lock_);
+        try {
+            bool updated = false;
+            for (auto it = entries_.begin(); it != entries_.end();) {
+                if (it->device == device) {
+                    it->uploader = uploader;
+                    it->srvBacking = srvBacking;
+                    updated = true;
+                    ++it;
+                } else if (it->uploader.expired() && it->srvBacking.expired()) {
+                    it = entries_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            if (!updated) {
+                entries_.push_back({device, uploader, srvBacking});
+            }
+        } catch (...) {
+        }
+        ReleaseSRWLockExclusive(&lock_);
+    }
+
+    std::shared_ptr<pc_compat::ScarlettUmaUploader> LookupUploader(ID3D12Device* device) noexcept
+    {
+        if (!device) {
+            return nullptr;
+        }
+        std::shared_ptr<pc_compat::ScarlettUmaUploader> result;
+        AcquireSRWLockShared(&lock_);
+        for (const auto& entry : entries_) {
+            if (entry.device == device) {
+                result = entry.uploader.lock();
+                break;
+            }
+        }
+        ReleaseSRWLockShared(&lock_);
+        return result;
+    }
+
+    void SnapshotSrvBackings(
+        std::vector<std::shared_ptr<pc_compat::ScarlettSrvBackingResolver>>& out) noexcept
+    {
+        out.clear();
+        std::shared_ptr<pc_compat::ScarlettSrvBackingResolver> pendingRelease;
+        AcquireSRWLockShared(&lock_);
+        try {
+            out.reserve(entries_.size());
+            for (const auto& entry : entries_) {
+                if (auto srv = entry.srvBacking.lock()) {
+                    pendingRelease = std::move(srv);
+                    out.push_back(std::move(pendingRelease));
+                }
+            }
+        } catch (...) {
+        }
+        ReleaseSRWLockShared(&lock_);
+        pendingRelease.reset();
+    }
+
+private:
+    SRWLOCK lock_ = SRWLOCK_INIT;
+    std::vector<MappedTextureUnmapDeviceEntry> entries_;
+};
+
+constexpr GUID kMappedTexSubTrackSidecarGuid = {
+    0x7c29e514u, 0x3b81u, 0x4f0au, {0xa6u, 0x42u, 0x18u, 0xd9u, 0x5cu, 0x73u, 0xe1u, 0x05u}};
+
+struct MappedSubresourceTrack {
+    bool hasPreMap = false;
+    bool preMapAllZero = false;
+    uint64_t preMapLo = 0ull;
+    uint64_t preMapHi = 0ull;
+    uint64_t directMapEpoch = 0ull;
+    uint64_t preMapDirectEpoch = 0ull;
+    bool hasUploaded = false;
+    bool uploadedAllZero = false;
+    uint64_t uploadedLo = 0ull;
+    uint64_t uploadedHi = 0ull;
+};
+
+class MappedTextureSubresourceTracker final {
+public:
+    static constexpr size_t kShardCount = 16u;
+    static constexpr UINT kMaxTrackedSubresources = 256u;
+
+    static MappedTextureSubresourceTracker& Instance() noexcept
+    {
+        static auto* const s_instance = new MappedTextureSubresourceTracker();
+        return *s_instance;
+    }
+
+    bool Lookup(ID3D12Resource* res, UINT sub, MappedSubresourceTrack& out) noexcept
+    {
+        out = {};
+        if (!res || sub >= kMaxTrackedSubresources) return false;
+        auto& shard = shards_[ShardIndex(res)];
+        AcquireSRWLockShared(&shard.lock);
+        bool hit = false;
+        if (const auto it = shard.entries.find(res); it != shard.entries.end() && sub < it->second.size()) {
+            out = it->second[sub];
+            hit = true;
+        }
+        ReleaseSRWLockShared(&shard.lock);
+        return hit;
+    }
+
+    void SetPreMap(
+        ID3D12Resource* res, UINT totalSubs, UINT sub,
+        uint64_t lo, uint64_t hi, bool allZero, bool directMap) noexcept
+    {
+        if (!res || totalSubs == 0u || totalSubs > kMaxTrackedSubresources || sub >= totalSubs) return;
+        bool needSidecar = false;
+        auto& shard = shards_[ShardIndex(res)];
+        AcquireSRWLockExclusive(&shard.lock);
+        try {
+            auto it = shard.entries.find(res);
+            if (it == shard.entries.end()) {
+                it = shard.entries.emplace(res, std::vector<MappedSubresourceTrack>(totalSubs)).first;
+                needSidecar = true;
+            } else if (it->second.size() < totalSubs) {
+                it->second.resize(totalSubs);
+            }
+            auto& st = it->second[sub];
+            if (directMap) {
+                ++st.directMapEpoch;
+            }
+            st.preMapDirectEpoch = st.directMapEpoch;
+            st.hasPreMap = true;
+            st.preMapAllZero = allZero;
+            st.preMapLo = lo;
+            st.preMapHi = hi;
+        } catch (...) {
+        }
+        ReleaseSRWLockExclusive(&shard.lock);
+        if (needSidecar) {
+            AttachSidecar(res);
+        }
+    }
+
+    void RecordUploaded(
+        ID3D12Resource* res, UINT totalSubs, UINT sub,
+        uint64_t lo, uint64_t hi, bool allZero) noexcept
+    {
+        if (!res || totalSubs == 0u || totalSubs > kMaxTrackedSubresources || sub >= totalSubs) return;
+        bool needSidecar = false;
+        auto& shard = shards_[ShardIndex(res)];
+        AcquireSRWLockExclusive(&shard.lock);
+        try {
+            auto it = shard.entries.find(res);
+            if (it == shard.entries.end()) {
+                it = shard.entries.emplace(res, std::vector<MappedSubresourceTrack>(totalSubs)).first;
+                needSidecar = true;
+            } else if (it->second.size() < totalSubs) {
+                it->second.resize(totalSubs);
+            }
+            auto& st = it->second[sub];
+            st.hasUploaded = true;
+            st.uploadedAllZero = allZero;
+            st.uploadedLo = lo;
+            st.uploadedHi = hi;
+            st.hasPreMap = false;
+        } catch (...) {
+        }
+        ReleaseSRWLockExclusive(&shard.lock);
+        if (needSidecar) {
+            AttachSidecar(res);
+        }
+    }
+
+    void ClearPreMap(ID3D12Resource* res, UINT sub) noexcept
+    {
+        if (!res || sub >= kMaxTrackedSubresources) return;
+        auto& shard = shards_[ShardIndex(res)];
+        AcquireSRWLockExclusive(&shard.lock);
+        if (const auto it = shard.entries.find(res); it != shard.entries.end() && sub < it->second.size()) {
+            it->second[sub].hasPreMap = false;
+        }
+        ReleaseSRWLockExclusive(&shard.lock);
+    }
+
+    void Erase(ID3D12Resource* res) noexcept
+    {
+        if (!res) return;
+        auto& shard = shards_[ShardIndex(res)];
+        AcquireSRWLockExclusive(&shard.lock);
+        shard.entries.erase(res);
+        ReleaseSRWLockExclusive(&shard.lock);
+    }
+
+private:
+    class Sidecar final : public pc_compat::srv_backing::PrivateDataIUnknownBase<Sidecar> {
+    public:
+        explicit Sidecar(ID3D12Resource* res) noexcept : res_(res) {}
+    private:
+        friend class pc_compat::srv_backing::PrivateDataIUnknownBase<Sidecar>;
+        ~Sidecar() noexcept
+        {
+            if (res_) {
+                MappedTextureSubresourceTracker::Instance().Erase(res_);
+            }
+        }
+        ID3D12Resource* res_ = nullptr;
+    };
+
+    static void AttachSidecar(ID3D12Resource* res) noexcept
+    {
+        if (!res) return;
+        Microsoft::WRL::ComPtr<Sidecar> hook;
+        hook.Attach(new (std::nothrow) Sidecar(res));
+        if (hook) {
+            if (FAILED(res->SetPrivateDataInterface(kMappedTexSubTrackSidecarGuid, hook.Get()))) {
+                Instance().Erase(res);
+            }
+        } else {
+            Instance().Erase(res);
+        }
+    }
+
+    static size_t ShardIndex(const ID3D12Resource* res) noexcept
+    {
+        const uintptr_t p = reinterpret_cast<uintptr_t>(res);
+        return static_cast<size_t>(((p >> 4u) ^ (p >> 11u)) & (kShardCount - 1u));
+    }
+
+    struct Shard {
+        SRWLOCK lock = SRWLOCK_INIT;
+        std::unordered_map<ID3D12Resource*, std::vector<MappedSubresourceTrack>> entries;
+    };
+
+    std::array<Shard, kShardCount> shards_{};
+};
+
+bool ComputeMappedTextureLayout(
+    ID3D12Resource& nativeTexture,
+    const D3D12_RESOURCE_DESC& scarlettDesc,
+    D3D12_RESOURCE_DESC& outEffectiveDesc,
+    pc_compat::ScarlettTextureLayout& outLayout) noexcept
+{
+    outEffectiveDesc = {};
+    outLayout = {};
+    const D3D12_RESOURCE_DESC nativeDesc = nativeTexture.GetDesc();
+    constexpr UINT kDisallowedFlags =
+        static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) |
+        static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) |
+        static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    D3D12_HEAP_PROPERTIES hp{};
+    const bool gotHeap = SUCCEEDED(nativeTexture.GetHeapProperties(&hp, nullptr));
+    if (gotHeap && (hp.Type == D3D12_HEAP_TYPE_UPLOAD || hp.Type == D3D12_HEAP_TYPE_READBACK)) {
+        return false;
+    }
+    if (nativeDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
+        nativeDesc.SampleDesc.Count > 1u ||
+        (static_cast<UINT>(nativeDesc.Flags) & kDisallowedFlags) != 0u ||
+        pc_compat::srv_backing::IsDepthStencilOrPlanarOrVideoFormat(nativeDesc.Format)) {
+        return false;
+    }
+    D3D12_RESOURCE_DESC effectiveDesc = scarlettDesc;
+    if (effectiveDesc.Dimension == D3D12_RESOURCE_DIMENSION_UNKNOWN ||
+        effectiveDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        effectiveDesc = nativeDesc;
+    }
+    if (effectiveDesc.MipLevels == 0u) effectiveDesc.MipLevels = nativeDesc.MipLevels;
+    if (effectiveDesc.Format == DXGI_FORMAT_UNKNOWN) effectiveDesc.Format = nativeDesc.Format;
+    if (pc_compat::ComputeScarlettTextureLayout(effectiveDesc, outLayout) != S_OK ||
+        outLayout.mipLevels == 0u || outLayout.totalSizeBytes == 0u) {
+        return false;
+    }
+    outEffectiveDesc = effectiveDesc;
+    return true;
+}
+
+bool ComputeSubresourceByteSpan(
+    const pc_compat::ScarlettTextureLayout& layout,
+    UINT subresource,
+    UINT64& outOffset,
+    UINT64& outSpan,
+    bool& outPackedShared2DTail) noexcept
+{
+    outOffset = 0ull;
+    outSpan = 0ull;
+    outPackedShared2DTail = false;
+    const UINT mipLevels = layout.mipLevels;
+    const UINT slices = layout.volume ? 1u : layout.slices;
+    if (mipLevels == 0u || slices == 0u || subresource >= mipLevels * slices) {
+        return false;
+    }
+    const UINT slice = subresource / mipLevels;
+    const UINT mip = subresource % mipLevels;
+    const auto& ml = layout.mips[mip];
+    const size_t sliceOff = static_cast<size_t>(slice) * layout.arrayStrideBytes;
+    const size_t subOff = sliceOff + ml.offsetBytes;
+    const size_t subBytes = layout.SubresourceBytes(ml);
+    if (subBytes == 0u || subOff >= layout.totalSizeBytes) {
+        return false;
+    }
+    outOffset = static_cast<UINT64>(subOff);
+    outSpan = static_cast<UINT64>((std::min)(subBytes, layout.totalSizeBytes - subOff));
+    outPackedShared2DTail =
+        ml.inMipTail && !layout.volume &&
+        (layout.pattern2d != nullptr || layout.xorEquation != nullptr);
+    return outSpan > 0ull;
+}
+
+struct ProbedSubresourceContent {
+    bool readable = false;
+    bool allZero = false;
+    bool hasDigest = false;
+    uint64_t digestLo = 0ull;
+    uint64_t digestHi = 0ull;
+    UINT64 resolvedBaseVa = 0ull;
+};
+
+bool ProbeAndHashMappedTextureSubresource(
+    const pc_compat::ScarlettTextureLayout& layout,
+    UINT subresource,
+    UINT64 titleAddress,
+    const void* cpuData,
+    UINT64 cpuBytes,
+    ProbedSubresourceContent& out) noexcept
+{
+    out = {};
+    if (!cpuData || cpuBytes == 0ull) return false;
+    UINT64 subOff = 0ull, subSpan = 0ull;
+    bool isPackedTail = false;
+    if (!ComputeSubresourceByteSpan(layout, subresource, subOff, subSpan, isPackedTail)) {
+        return false;
+    }
+    const UINT64 rawCpuVa = static_cast<UINT64>(reinterpret_cast<UINT_PTR>(cpuData));
+    if (subOff > UINT64_MAX - rawCpuVa || subSpan > UINT64_MAX - (rawCpuVa + subOff)) {
+        return false;
+    }
+    UINT64 resolvedSubVa = rawCpuVa + subOff;
+    UINT64 resolvedBaseVa = rawCpuVa;
+    if (titleAddress != 0ull && rawCpuVa == titleAddress) {
+        bool subReadable = false;
+        pc_compat::srv_backing::ResolveUmaProbeAddressWithAlias(
+            titleAddress + subOff, static_cast<size_t>(subSpan), resolvedSubVa, subReadable);
+        if (!subReadable || resolvedSubVa == 0ull) {
+            return false;
+        }
+        resolvedBaseVa = (resolvedSubVa >= subOff) ? (resolvedSubVa - subOff) : titleAddress;
+    } else {
+        if (subOff >= cpuBytes || subSpan > cpuBytes - subOff) {
+            return false;
+        }
+        const auto probe = pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(
+            resolvedSubVa, static_cast<size_t>(subSpan));
+        if (!probe.readable) {
+            return false;
+        }
+        if (probe.cpuVa != 0ull) {
+            resolvedSubVa = probe.cpuVa;
+            resolvedBaseVa = (resolvedSubVa >= subOff) ? (resolvedSubVa - subOff) : rawCpuVa;
+        }
+    }
+
+    out.readable = true;
+    out.resolvedBaseVa = resolvedBaseVa;
+
+    if (isPackedTail) {
+        const UINT mipLevels = layout.mipLevels;
+        const UINT slice = subresource / mipLevels;
+        const UINT mip = subresource % mipLevels;
+        const auto& ml = layout.mips[mip];
+        const size_t elemBytes = static_cast<size_t>(layout.format.bytes);
+        if (elemBytes > 0u && ml.widthElements > 0u && ml.heightElements > 0u &&
+            ml.widthElements <= (SIZE_MAX / elemBytes)) {
+            const size_t rowBytes = static_cast<size_t>(ml.widthElements) * elemBytes;
+            if (ml.heightElements <= (SIZE_MAX / rowBytes)) {
+                const size_t linearBytes = rowBytes * static_cast<size_t>(ml.heightElements);
+                constexpr size_t kMaxPackedTailScratchBytes = 256u * 1024u;
+                if (linearBytes > 0u && linearBytes <= kMaxPackedTailScratchBytes) {
+                    static thread_local std::vector<std::byte> tlTailScratch;
+                    try {
+                        if (tlTailScratch.size() < linearBytes) {
+                            tlTailScratch.resize(linearBytes);
+                        }
+                    } catch (...) {
+                        return false;
+                    }
+                    if (!pc_compat::srv_backing::DetileSubresourceToScratchSeh(
+                            layout, mip,
+                            reinterpret_cast<const std::byte*>(static_cast<UINT_PTR>(resolvedSubVa)),
+                            static_cast<size_t>(subSpan),
+                            tlTailScratch.data(), linearBytes,
+                            static_cast<UINT>(rowBytes), ml.heightElements,
+                            static_cast<UINT>(elemBytes), slice)) {
+                        return false;
+                    }
+                    bool anyNonZero = false;
+                    for (size_t i = 0u; i < linearBytes; ++i) {
+                        if (tlTailScratch[i] != std::byte{0}) {
+                            anyNonZero = true;
+                            break;
+                        }
+                    }
+                    out.allZero = !anyNonZero;
+                    out.hasDigest = pc_compat::srv_backing::SafeHashUmaBytes128(
+                        static_cast<UINT64>(reinterpret_cast<UINT_PTR>(tlTailScratch.data())),
+                        static_cast<UINT64>(linearBytes),
+                        /*fullHash=*/true,
+                        out.digestLo, out.digestHi);
+                    return true;
+                }
+            }
+        }
+    }
+
+    bool hasNonZero = false;
+    if (!pc_compat::HasNonZeroUmaBytes(
+            reinterpret_cast<const void*>(static_cast<UINT_PTR>(resolvedSubVa)),
+            static_cast<SIZE_T>(subSpan), hasNonZero)) {
+        return false;
+    }
+    out.allZero = !hasNonZero;
+    const bool fullHash = (subSpan <= (2ull * 1024ull * 1024ull));
+    out.hasDigest = pc_compat::srv_backing::SafeHashUmaBytes128(
+        resolvedSubVa, subSpan, fullHash, out.digestLo, out.digestHi);
+    return true;
+}
+
+void OnMappedTextureMapBegin(const pc_compat::ScarlettResource::MappedTextureMapBeginInfo& info) noexcept
+{
+    if (!info.nativeTexture || !info.cpuData || info.cpuBytes == 0ull) {
+        return;
+    }
+    D3D12_RESOURCE_DESC effectiveDesc{};
+    pc_compat::ScarlettTextureLayout layout{};
+    if (!ComputeMappedTextureLayout(*info.nativeTexture, info.scarlettDesc, effectiveDesc, layout)) {
+        return;
+    }
+    const UINT slices = layout.volume ? 1u : layout.slices;
+    const UINT totalSubs = layout.mipLevels * slices;
+    if (totalSubs == 0u || totalSubs > MappedTextureSubresourceTracker::kMaxTrackedSubresources ||
+        info.subresource >= totalSubs) {
+        return;
+    }
+
+    auto& subTracker = MappedTextureSubresourceTracker::Instance();
+    ProbedSubresourceContent probed{};
+    if (ProbeAndHashMappedTextureSubresource(
+            layout, info.subresource, info.titleAddress, info.cpuData, info.cpuBytes, probed) &&
+        probed.hasDigest) {
+        subTracker.SetPreMap(
+            info.nativeTexture, totalSubs, info.subresource,
+            probed.digestLo, probed.digestHi, probed.allZero, /*directMap=*/true);
+    }
+
+    // For multi-subresource textures mapped via subresource 0 (e.g. Scaleform tiling
+    // multiple levels from base VA), snapshot unmapped non-GPU-owned sibling subresources
+    // so Unmap(0, nullptr) can detect exact subresources modified during Map(0)..Unmap(0)
+    // without touching unchanged or GPU-owned siblings.
+    if (info.subresource == 0u && totalSubs > 1u &&
+        layout.totalSizeBytes <= (16ull * 1024ull * 1024ull)) {
+        auto& gpuTracker = pc_compat::GpuWrittenResourceTracker::Instance();
+        const auto isOpenByOther = [&](UINT s) noexcept -> bool {
+            return (s < 64u) ? ((info.otherOpenSubresourcesMask & (1ull << s)) != 0ull)
+                             : info.otherOpenAbove63;
+        };
+        for (UINT s = 1u; s < totalSubs; ++s) {
+            if (isOpenByOther(s)) continue;
+            UINT64 subOff = 0ull, subSpan = 0ull;
+            bool isPackedTail = false;
+            if (!ComputeSubresourceByteSpan(layout, s, subOff, subSpan, isPackedTail)) continue;
+            if (gpuTracker.IsRangeWritten(info.nativeTexture, subOff, subSpan)) continue;
+            ProbedSubresourceContent sib{};
+            if (ProbeAndHashMappedTextureSubresource(
+                    layout, s, info.titleAddress, info.cpuData, info.cpuBytes, sib) &&
+                sib.hasDigest) {
+                subTracker.SetPreMap(
+                    info.nativeTexture, totalSubs, s,
+                    sib.digestLo, sib.digestHi, sib.allZero, /*directMap=*/false);
+            }
+        }
+    }
+}
+
+void OnMappedTextureUnmapCommit(
+    const pc_compat::ScarlettResource::MappedTextureUnmapCommitInfo& info) noexcept
+{
+    static std::atomic<UINT64> sCalls{0ull};
+    static std::atomic<UINT64> sUploaded{0ull};
+    static std::atomic<UINT64> sSkippedSameDigest{0ull};
+    static std::atomic<UINT64> sNotifiedSrv{0ull};
+
+    const UINT64 callIdx = sCalls.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
+    const UINT64 fallbackSpanBytes = (info.cpuBytes > 0ull) ? info.cpuBytes : 1ull;
+
+    bool didUpload = false;
+    UINT uploadedSubsCount = 0u;
+    UINT64 uploadedMinOff = UINT64_MAX;
+    UINT64 uploadedMaxEnd = 0ull;
+    bool computedLayoutOk = false;
+    UINT64 layoutTotalBytes = 0ull;
+
+    if (info.nativeTexture != nullptr && info.cpuData != nullptr && info.cpuBytes > 0ull) {
+        ComPtr<ID3D12Device> dev;
+        if (SUCCEEDED(info.nativeTexture->GetDevice(IID_PPV_ARGS(dev.GetAddressOf()))) && dev) {
+            if (auto uploader = MappedTextureUnmapDeviceRegistry::Instance().LookupUploader(dev.Get())) {
+                D3D12_RESOURCE_DESC effectiveDesc{};
+                pc_compat::ScarlettTextureLayout layout{};
+                if (ComputeMappedTextureLayout(*info.nativeTexture, info.scarlettDesc, effectiveDesc, layout)) {
+                    computedLayoutOk = true;
+                    layoutTotalBytes = static_cast<UINT64>(layout.totalSizeBytes);
+                    const UINT slices = layout.volume ? 1u : layout.slices;
+                    const UINT totalSubs = layout.mipLevels * slices;
+                    if (totalSubs > 0u && info.subresource < totalSubs) {
+                        const auto isOpenByOther = [&](UINT s) noexcept -> bool {
+                            return (s < 64u) ? ((info.otherOpenSubresourcesMask & (1ull << s)) != 0ull)
+                                             : info.otherOpenAbove63;
+                        };
+                        struct CandidateSub {
+                            UINT sub = 0u;
+                            bool explicitForSub = false;
+                            bool checkChangedOnly = false;
+                        };
+                        std::vector<CandidateSub> candidates;
+                        try {
+                            if (info.subresource > 0u) {
+                                candidates.push_back({info.subresource, info.hasWrittenRange, false});
+                            } else if (info.hasWrittenRange && !info.sawUnboundedUnmap) {
+                                UINT64 sub0Off = 0ull, sub0Span = 0ull;
+                                bool sub0Tail = false;
+                                const bool hasSub0 = ComputeSubresourceByteSpan(
+                                    layout, 0u, sub0Off, sub0Span, sub0Tail);
+                                const UINT64 sub0End = hasSub0 ? (sub0Off + sub0Span) : layoutTotalBytes;
+                                const bool fitsSub0Rel = hasSub0 && (info.writtenEnd <= sub0Span);
+                                const bool fitsSub0Abs = hasSub0 &&
+                                    (info.writtenBegin >= sub0Off) && (info.writtenEnd <= sub0End);
+                                if (totalSubs == 1u || fitsSub0Rel || fitsSub0Abs) {
+                                    candidates.push_back({0u, true, false});
+                                } else {
+                                    for (UINT s = 0u; s < totalSubs; ++s) {
+                                        if (s != 0u && isOpenByOther(s)) continue;
+                                        UINT64 subOff = 0ull, subSpan = 0ull;
+                                        bool isTail = false;
+                                        if (!ComputeSubresourceByteSpan(layout, s, subOff, subSpan, isTail)) continue;
+                                        const UINT64 subEnd = subOff + subSpan;
+                                        if (subOff < info.writtenEnd && info.writtenBegin < subEnd) {
+                                            candidates.push_back({s, true, false});
+                                        }
+                                    }
+                                }
+                            } else {
+                                // Unbounded Unmap(0, nullptr) (or mixed nested explicit + unbounded):
+                                // always evaluate subresource 0, plus any unmapped non-GPU sibling
+                                // subresource whose CPU bytes actually changed during Map(0)..Unmap(0).
+                                candidates.push_back({0u, info.hasWrittenRange, false});
+                                if (totalSubs > 1u && !info.unmatchedUnmap) {
+                                    for (UINT s = 1u; s < totalSubs; ++s) {
+                                        if (isOpenByOther(s)) continue;
+                                        candidates.push_back({s, false, true});
+                                    }
+                                }
+                            }
+                        } catch (...) {
+                        }
+
+                        auto& gpuTracker = pc_compat::GpuWrittenResourceTracker::Instance();
+                        auto& subTracker = MappedTextureSubresourceTracker::Instance();
+                        UINT minUploadedMipThisCommit = UINT_MAX;
+
+                        for (const auto& cand : candidates) {
+                            UINT64 subOff = 0ull, subSpan = 0ull;
+                            bool isPackedTail = false;
+                            if (!ComputeSubresourceByteSpan(layout, cand.sub, subOff, subSpan, isPackedTail)) {
+                                continue;
+                            }
+                            const UINT64 subEnd = subOff + subSpan;
+                            const bool subGpuWritten = gpuTracker.IsRangeWritten(
+                                info.nativeTexture, subOff, subSpan);
+                            if (subGpuWritten) {
+                                // Never let explicitWriteRange on sub 0 bypass GPU ownership for
+                                // unrelated subresources, and never let unbounded Unmap clobber
+                                // GPU-owned subresources.
+                                if (cand.sub != info.subresource || !cand.explicitForSub) {
+                                    subTracker.ClearPreMap(info.nativeTexture, cand.sub);
+                                    continue;
+                                }
+                            }
+
+                            ProbedSubresourceContent cur{};
+                            if (!ProbeAndHashMappedTextureSubresource(
+                                    layout, cand.sub, info.titleAddress,
+                                    info.cpuData, info.cpuBytes, cur)) {
+                                subTracker.ClearPreMap(info.nativeTexture, cand.sub);
+                                continue;
+                            }
+
+                            MappedSubresourceTrack trk{};
+                            const bool hasTrack = subTracker.Lookup(info.nativeTexture, cand.sub, trk);
+                            const bool changedDuringMap = hasTrack && trk.hasPreMap && cur.hasDigest &&
+                                (cur.digestLo != trk.preMapLo ||
+                                 cur.digestHi != trk.preMapHi ||
+                                 cur.allZero != trk.preMapAllZero);
+
+                            if (cand.checkChangedOnly) {
+                                // If another thread directly mapped/unmapped this sibling subresource
+                                // after Map(0) began, leave ownership to that direct Map(s)/Unmap(s).
+                                if (hasTrack && trk.directMapEpoch != trk.preMapDirectEpoch) {
+                                    continue;
+                                }
+                                if (hasTrack && trk.hasPreMap) {
+                                    if (!changedDuringMap) {
+                                        subTracker.ClearPreMap(info.nativeTexture, cand.sub);
+                                        continue;
+                                    }
+                                } else {
+                                    if (cur.allZero ||
+                                        (hasTrack && trk.hasUploaded && cur.hasDigest &&
+                                         cur.digestLo == trk.uploadedLo && cur.digestHi == trk.uploadedHi)) {
+                                        subTracker.ClearPreMap(info.nativeTexture, cand.sub);
+                                        continue;
+                                    }
+                                }
+                            }
+
+                            if (!cand.explicitForSub && !changedDuringMap &&
+                                hasTrack && trk.hasUploaded && cur.hasDigest &&
+                                cur.digestLo == trk.uploadedLo && cur.digestHi == trk.uploadedHi) {
+                                subTracker.ClearPreMap(info.nativeTexture, cand.sub);
+                                sSkippedSameDigest.fetch_add(1ull, std::memory_order_relaxed);
+                                continue;
+                            }
+
+                            // Distinguish explicit CPU-written zero data (or non-zero -> zero transition)
+                            // from untouched/unbacked streaming zero subresources.
+                            const bool transitionedToZero = cur.allZero && hasTrack &&
+                                ((trk.hasPreMap && !trk.preMapAllZero) ||
+                                 (trk.hasUploaded && !trk.uploadedAllZero));
+                            const bool allowZeroUpload = cand.explicitForSub || transitionedToZero;
+                            if (cur.allZero && !allowZeroUpload) {
+                                subTracker.ClearPreMap(info.nativeTexture, cand.sub);
+                                continue;
+                            }
+
+                            if (subGpuWritten) {
+                                const bool sharesMultiMipTail =
+                                    isPackedTail && (layout.mipLevels > layout.firstTailMip + 1u);
+                                if (!sharesMultiMipTail) {
+                                    gpuTracker.ClearWrittenRange(
+                                        info.nativeTexture, subOff, subEnd, layoutTotalBytes);
+                                }
+                            }
+
+                            const HRESULT hr = uploader->UploadTextureNow(
+                                *info.nativeTexture,
+                                effectiveDesc,
+                                reinterpret_cast<const void*>(static_cast<UINT_PTR>(cur.resolvedBaseVa)),
+                                D3D12_RESOURCE_STATE_COMMON,
+                                /*skipIfAllZero=*/!allowZeroUpload,
+                                &layout,
+                                /*firstSubresource=*/cand.sub,
+                                /*subresourceCount=*/1u);
+                            if (hr == S_OK) {
+                                didUpload = true;
+                                ++uploadedSubsCount;
+                                const UINT uploadedMip = cand.sub % layout.mipLevels;
+                                if (uploadedMip < minUploadedMipThisCommit) {
+                                    minUploadedMipThisCommit = uploadedMip;
+                                }
+                                if (subOff < uploadedMinOff) uploadedMinOff = subOff;
+                                if (subEnd > uploadedMaxEnd) uploadedMaxEnd = subEnd;
+                                if (cur.hasDigest) {
+                                    subTracker.RecordUploaded(
+                                        info.nativeTexture, totalSubs, cand.sub,
+                                        cur.digestLo, cur.digestHi, cur.allZero);
+                                } else {
+                                    subTracker.ClearPreMap(info.nativeTexture, cand.sub);
+                                }
+                            } else {
+                                subTracker.ClearPreMap(info.nativeTexture, cand.sub);
+                            }
+                        }
+
+                        if (didUpload) {
+                            sUploaded.fetch_add(1ull, std::memory_order_relaxed);
+                            pc_compat::srv_backing::UmaTextureCoherencyEntry coh{};
+                            if (pc_compat::srv_backing::UmaTextureCoherencyCache::Instance().Lookup(
+                                    info.nativeTexture, coh)) {
+                                const UINT newMinMip = (minUploadedMipThisCommit < coh.minUploadedMip)
+                                    ? minUploadedMipThisCommit
+                                    : coh.minUploadedMip;
+                                pc_compat::srv_backing::UmaTextureCoherencyCache::Instance().UpdateIfPresent(
+                                    info.nativeTexture, /*hasDigest=*/false, 0ull, 0ull,
+                                    newMinMip, /*uploaded=*/true, /*lastCheckedFrame=*/0ull,
+                                    /*xcrdapiWriteEpoch=*/UINT64_MAX);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (info.titleAddress != 0ull && (didUpload || info.nativeTexture == nullptr)) {
+        UINT64 dirtyAddr = info.titleAddress;
+        UINT64 dirtySpan = fallbackSpanBytes;
+        if (didUpload && uploadedMinOff < uploadedMaxEnd &&
+            uploadedMinOff <= UINT64_MAX - info.titleAddress) {
+            dirtyAddr = info.titleAddress + uploadedMinOff;
+            dirtySpan = uploadedMaxEnd - uploadedMinOff;
+        } else if (!computedLayoutOk && info.subresource == 0u &&
+                   info.hasWrittenRange && !info.sawUnboundedUnmap &&
+                   info.writtenEnd > info.writtenBegin &&
+                   info.writtenBegin <= UINT64_MAX - info.titleAddress) {
+            dirtyAddr = info.titleAddress + info.writtenBegin;
+            dirtySpan = (std::min)(info.writtenEnd - info.writtenBegin, fallbackSpanBytes);
+        }
+        pc_compat::srv_backing::XcrdapiDirtyRangeTracker::Instance().RecordCpuWriteRange(
+            dirtyAddr, dirtySpan);
+        std::vector<std::shared_ptr<pc_compat::ScarlettSrvBackingResolver>> resolvers;
+        MappedTextureUnmapDeviceRegistry::Instance().SnapshotSrvBackings(resolvers);
+        if (!resolvers.empty()) {
+            sNotifiedSrv.fetch_add(1ull, std::memory_order_relaxed);
+            const UINT64 srvSpan = (layoutTotalBytes > 0ull) ? layoutTotalBytes : fallbackSpanBytes;
+            for (const auto& srv : resolvers) {
+                if (srv) {
+                    srv->NotifyUmaTextureCpuWrite(info.titleAddress, srvSpan);
+                }
+            }
+        }
+    }
+
+    if (callIdx <= 8u || (callIdx & (callIdx - 1u)) == 0u) {
+        char buf[352]{};
+        std::snprintf(
+            buf, sizeof(buf),
+            "[pc_compat][tex_unmap] calls=%llu uploaded=%llu sameDigestSkip=%llu srvNotified=%llu "
+            "lastNative=%u lastSub=%u lastSubsUp=%u lastDim=%u lastSize=%llux%u lastMips=%u lastFmt=%u "
+            "lastHasRange=%u lastRange=[%llu,%llu) lastDidUp=%u\n",
+            static_cast<unsigned long long>(callIdx),
+            static_cast<unsigned long long>(sUploaded.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(sSkippedSameDigest.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(sNotifiedSrv.load(std::memory_order_relaxed)),
+            info.nativeTexture != nullptr ? 1u : 0u,
+            info.subresource,
+            uploadedSubsCount,
+            static_cast<UINT>(info.scarlettDesc.Dimension),
+            static_cast<unsigned long long>(info.scarlettDesc.Width),
+            info.scarlettDesc.Height,
+            static_cast<UINT>(info.scarlettDesc.MipLevels),
+            static_cast<UINT>(info.scarlettDesc.Format),
+            info.hasWrittenRange ? 1u : 0u,
+            static_cast<unsigned long long>(info.writtenBegin),
+            static_cast<unsigned long long>(info.writtenEnd),
+            didUpload ? 1u : 0u);
+        ::OutputDebugStringA(buf);
+    }
+}
+
+void RegisterMappedTextureUnmapDevice(ScarlettDevice* self) noexcept
+{
+    static std::once_flag s_hookOnce;
+    std::call_once(s_hookOnce, []() noexcept {
+        pc_compat::ScarlettResource::SetMappedTextureUnmapCommitHooks(
+            &OnMappedTextureMapBegin, &OnMappedTextureUnmapCommit);
+    });
+    if (self && self->desktop && (self->umaUploader || self->srvBacking)) {
+        MappedTextureUnmapDeviceRegistry::Instance().Register(
+            self->desktop.Get(), self->umaUploader, self->srvBacking);
+    }
+}
+
 // Creation errors must survive title assertions even with hot tracing disabled.
 void LogUmaResourceFailure(const char* source, HRESULT hr,
                            const D3D12_RESOURCE_DESC& title,
@@ -862,7 +1662,9 @@ HRESULT CreateCommittedWithOomFallback(
                 reclaimedForOom = true;
                 budget->RefreshMemoryInfo(true);
                 if (!budget->TriggerReclaimIfNeeded(estBytes) && srvBacking) {
-                    srvBacking->TrimUmaTexturesTo(srvBacking->LiveUmaTextureBytes() / 2ull);
+                    srvBacking->TrimUmaTexturesTo(
+                        srvBacking->LiveUmaTextureBytes() / 2ull,
+                        /*hardCeiling=*/true, /*allowEmergencyPhase2=*/true);
                     srvBacking->DrainRetiredResources();
                 }
                 outCreated.Reset();
@@ -935,22 +1737,54 @@ void UploadInitialUmaCpuContents(
         }
         return;
     }
+    const bool is1dPlaced = (actualDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D);
     if ((scarlettDesc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0 ||
         !hasScarlettTexLayout) {
+        if (is1dPlaced) {
+            pc_compat::srv_backing::RecordTex1dTraceSample(
+                true, false, !hasScarlettTexLayout ? "no_layout" : "rt_ds_skip",
+                static_cast<UINT>(scarlettDesc.Dimension), scarlettDesc.Width, scarlettDesc.Height,
+                scarlettDesc.DepthOrArraySize, scarlettDesc.MipLevels,
+                static_cast<UINT>(scarlettDesc.Format), static_cast<UINT>(actualDesc.Format),
+                static_cast<UINT>(scarlettDesc.Layout), 0u,
+                !hasScarlettTexLayout ? DXGI_ERROR_UNSUPPORTED : S_FALSE);
+        }
         return;
     }
     const bool isTitleUav = (scarlettDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
     if (isTitleUav) {
+        HRESULT uavHr = S_FALSE;
         if (scarlettTexTotalBytes <= backingBytes) {
-            static_cast<void>(uploader->UploadTextureNow(res, scarlettDesc, titlePtr));
+            uavHr = uploader->UploadTextureNow(res, scarlettDesc, titlePtr);
+        }
+        if (is1dPlaced) {
+            pc_compat::srv_backing::RecordTex1dTraceSample(
+                true, SUCCEEDED(uavHr), "uav_up",
+                static_cast<UINT>(scarlettDesc.Dimension), scarlettDesc.Width, scarlettDesc.Height,
+                scarlettDesc.DepthOrArraySize, scarlettDesc.MipLevels,
+                static_cast<UINT>(scarlettDesc.Format), static_cast<UINT>(actualDesc.Format),
+                static_cast<UINT>(scarlettDesc.Layout), static_cast<UINT>(scarlettDesc.Layout), uavHr);
         }
         return;
     }
 
+    D3D12_RESOURCE_DESC effectiveScarlettDesc = scarlettDesc;
+    if (effectiveScarlettDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D) {
+        effectiveScarlettDesc.Height = 1u;
+    }
     pc_compat::ScarlettTextureLayout layout{};
-    if (pc_compat::ComputeScarlettTextureLayout(scarlettDesc, layout) != S_OK || layout.mipLevels == 0u) {
+    if (pc_compat::ComputeScarlettTextureLayout(effectiveScarlettDesc, layout) != S_OK || layout.mipLevels == 0u) {
+        HRESULT fbHr = S_FALSE;
         if (scarlettTexTotalBytes <= backingBytes) {
-            static_cast<void>(uploader->UploadTextureNow(res, scarlettDesc, titlePtr));
+            fbHr = uploader->UploadTextureNow(res, effectiveScarlettDesc, titlePtr);
+        }
+        if (is1dPlaced) {
+            pc_compat::srv_backing::RecordTex1dTraceSample(
+                true, SUCCEEDED(fbHr), "layout_fb",
+                static_cast<UINT>(scarlettDesc.Dimension), scarlettDesc.Width, scarlettDesc.Height,
+                scarlettDesc.DepthOrArraySize, scarlettDesc.MipLevels,
+                static_cast<UINT>(scarlettDesc.Format), static_cast<UINT>(actualDesc.Format),
+                static_cast<UINT>(scarlettDesc.Layout), static_cast<UINT>(effectiveScarlettDesc.Layout), fbHr);
         }
         return;
     }
@@ -996,10 +1830,11 @@ void UploadInitialUmaCpuContents(
                 (void)pc_compat::srv_backing::UploadNeutralGrayTextureMips(
                     srvBackingOwner, desktopDevice, &res, actualDesc,
                     0u, totalMips, /*waitReservedTilePool=*/false, semFmt);
+                pc_compat::srv_backing::WaitForNeutralGrayIdle(desktopDevice);
                 UINT minUp = UINT_MAX;
                 bool anyUp = false;
                 const HRESULT upHr = pc_compat::srv_backing::UploadNonZeroSubresourcesOnly(
-                    *uploader.get(), res, scarlettDesc, layout, resolvedVa,
+                    *uploader.get(), res, effectiveScarlettDesc, layout, resolvedVa,
                     firstNonZero, layout.mipLevels, minUp, anyUp);
                 if (SUCCEEDED(upHr) && anyUp) {
                     uploadedAny = true;
@@ -1015,9 +1850,10 @@ void UploadInitialUmaCpuContents(
                     (void)pc_compat::srv_backing::UploadNeutralGrayTextureMips(
                         srvBackingOwner, desktopDevice, &res, actualDesc,
                         0u, preSeedCount, /*waitReservedTilePool=*/false, semFmt);
+                    pc_compat::srv_backing::WaitForNeutralGrayIdle(desktopDevice);
                 }
                 const HRESULT upHr = pc_compat::srv_backing::UploadPlacedTextureMipRangeNow(
-                    *uploader.get(), res, scarlettDesc, layout, resolvedVa,
+                    *uploader.get(), res, effectiveScarlettDesc, layout, resolvedVa,
                     firstNonZero, layout.mipLevels, /*skipIfAllZero=*/true);
                 if (upHr == S_OK) {
                     uploadedAny = true;
@@ -1049,18 +1885,19 @@ void UploadInitialUmaCpuContents(
                     (void)pc_compat::srv_backing::UploadNeutralGrayTextureMips(
                         srvBackingOwner, desktopDevice, &res, actualDesc,
                         0u, totalMips, /*waitReservedTilePool=*/false, semFmt);
+                    pc_compat::srv_backing::WaitForNeutralGrayIdle(desktopDevice);
                     seededNeutralAlready = true;
                     UINT minUp = UINT_MAX;
                     bool anyUp = false;
                     upHr = pc_compat::srv_backing::UploadNonZeroSubresourcesOnly(
-                        *uploader.get(), res, scarlettDesc, layout, probeVa,
+                        *uploader.get(), res, effectiveScarlettDesc, layout, probeVa,
                         0u, 1u, minUp, anyUp);
                     uploadedAny = SUCCEEDED(upHr) && anyUp;
                     uploadedMinMip = uploadedAny ? minUp : UINT_MAX;
                     hasRemainingZeroSubresources = true;
                 } else {
                     upHr = uploader->UploadTextureNow(
-                        res, scarlettDesc, reinterpret_cast<const void*>(static_cast<UINT_PTR>(probeVa)),
+                        res, effectiveScarlettDesc, reinterpret_cast<const void*>(static_cast<UINT_PTR>(probeVa)),
                         D3D12_RESOURCE_STATE_COMMON, /*skipIfAllZero=*/true, &layout);
                     uploadedAny = (upHr == S_OK);
                     uploadedMinMip = uploadedAny ? 0u : UINT_MAX;
@@ -1075,8 +1912,18 @@ void UploadInitialUmaCpuContents(
     }
 
     const bool fullUploaded = uploadedAny && uploadedMinMip == 0u && !hasRemainingZeroSubresources;
+    if (is1dPlaced) {
+        pc_compat::srv_backing::RecordTex1dTraceSample(
+            true, true, fullUploaded ? "ok" : (uploadedAny ? "partial" : "zero_watch"),
+            static_cast<UINT>(scarlettDesc.Dimension), scarlettDesc.Width, scarlettDesc.Height,
+            scarlettDesc.DepthOrArraySize, scarlettDesc.MipLevels,
+            static_cast<UINT>(scarlettDesc.Format), static_cast<UINT>(actualDesc.Format),
+            static_cast<UINT>(scarlettDesc.Layout),
+            static_cast<UINT>(layout.swizzleMode) | pc_compat::srv_backing::kExplicitSwizzleFlag,
+            fullUploaded ? S_OK : S_FALSE);
+    }
     if (srvBackingOwner && resourceRegistry &&
-        (!fullUploaded || isBcFmt ||
+        (!fullUploaded || isBcFmt || is1dPlaced ||
          static_cast<UINT64>(layout.totalSizeBytes) >= pc_compat::srv_backing::kMipOnDemandMinTotalBytes ||
          totalMips > 1u)) {
         auto& xcrdapi = pc_compat::srv_backing::XcrdapiDirtyRangeTracker::Instance();
@@ -1089,7 +1936,7 @@ void UploadInitialUmaCpuContents(
         watch.titleAddr = titleVa;
         watch.aliasAddr = (aliasVa != 0ull && aliasVa != titleVa) ? aliasVa : 0ull;
         watch.totalBytes = static_cast<UINT64>(layout.totalSizeBytes);
-        watch.scarlettDesc = scarlettDesc;
+        watch.scarlettDesc = effectiveScarlettDesc;
         watch.registryWeak = resourceRegistry;
         watch.uploaderWeak = uploader;
         watch.lastProbedXcrdapiEpoch = xcrdapi.CurrentEpoch();
@@ -1534,6 +2381,12 @@ void InvalidateUmaTextureCacheForVa(
         pc_compat::PurgeCpuUmaTextureAtVa(titleVa);
     }
     const UINT64 effectiveSpan = (spanBytes > 0ull) ? spanBytes : 65536ull;
+    if (titleVa != 0ull) {
+        const UINT64 endVa = (titleVa <= UINT64_MAX - effectiveSpan)
+            ? (titleVa + effectiveSpan) : UINT64_MAX;
+        const std::pair<UINT64, UINT64> slabRange{titleVa, endVa};
+        pc_compat::srv_backing::InvalidateUmaBufferSlabPoolRanges(&slabRange, 1u);
+    }
     const UINT64 aliasedVa = (titleVa != 0ull)
         ? pc_compat::srv_backing::TranslateScarlettUmaAliasCached(titleVa) : 0ull;
     if (self && titleVa != 0ull && self->descriptors) {
@@ -3442,6 +4295,7 @@ HRESULT ScarlettDevice::WrapScarlettResource(ScarlettDevice* self, ID3D12Resourc
         *outWrapped = false;
     }
     pc_compat::InstallMappedTextureReadbackHooks();
+    RegisterMappedTextureUnmapDevice(self);
     if (self && self->lifecycleState) {
         const HRESULT chargeHr = pc_compat::ScarlettBackingBudgetTag::AttachResource(
             native, self->vramBudget, self->vramBudget ? nativeAllocationBytes : 0ull,
@@ -3507,6 +4361,7 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
         return E_INVALIDARG;
     }
     const auto self = static_cast<ScarlettDevice*>(device);
+    RegisterMappedTextureUnmapDevice(self);
 
     // Step 1: Safely read optional title heap properties, sanitize the native resource desc,
     // and estimate allocation size BEFORE any synthetic ALLOW_UNORDERED_ACCESS injection.
@@ -3554,8 +4409,12 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
     // Step 2: XMem describes the Xbox allocation, not the desktop heap
     // footprint. Desktop alignment/format expansion can exceed its extent.
     pc_compat::ScarlettTextureLayout scarlettTexLayout{};
+    D3D12_RESOURCE_DESC scarlettLayoutDesc = *desc;
+    if (scarlettLayoutDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D) {
+        scarlettLayoutDesc.Height = 1u;
+    }
     const bool hasScarlettTexLayout = !isBuffer &&
-        pc_compat::ComputeScarlettTextureLayout(*desc, scarlettTexLayout) == S_OK;
+        pc_compat::ComputeScarlettTextureLayout(scarlettLayoutDesc, scarlettTexLayout) == S_OK;
     const UINT64 titleMetadataBytes = isBuffer ? desc->Width :
         (hasScarlettTexLayout ? static_cast<UINT64>(scarlettTexLayout.totalSizeBytes) : 0ull);
     pc_compat::ScarlettXMemRegionMetadata xmemMetadata{};

@@ -84,6 +84,11 @@ public:
     static constexpr UINT64 kXssInternalL1CeilingBytes = 300ull * kMiB;
     static constexpr UINT64 kXssStagingCeilingBytes = 384ull * kMiB;
     static constexpr UINT64 kXssNonLocalTotalCeilingBytes = 1800ull * kMiB;
+    static constexpr UINT64 kXssNonLocalSoftTrimBytes = 1152ull * kMiB;
+    static constexpr UINT64 kXssStagingSoftTrimThresholdBytes = 80ull * kMiB;
+    static constexpr UINT64 kXssStagingSoftTrimTargetBytes = 24ull * kMiB;
+    static constexpr UINT64 kXssHighCommitPrivateTriggerBytes = 9728ull * kMiB;
+    static constexpr UINT64 kXssHighCommitSrvSoftTargetBytes = 1450ull * kMiB;
 
     // Local / non-local trim pressure thresholds (budget-proportional non-local spill).
     static constexpr UINT64 kColdSlotEvictLocalTriggerPercent = 82ull;
@@ -526,6 +531,7 @@ private:
     std::atomic<INT64> lastReclaimMs_{-1};
     std::atomic<UINT64> lastReclaimSrvExcessBytes_{0};
     std::atomic<bool> lastReclaimWasDxgiCritical_{false};
+    std::atomic<bool> lastReclaimNoProgress_{false};
     std::atomic<bool> reclaimInProgress_{false};
 
     ReclaimCallback reclaimCallback_ = nullptr;

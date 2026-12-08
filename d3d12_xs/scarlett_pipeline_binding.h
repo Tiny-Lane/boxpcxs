@@ -41,6 +41,51 @@ inline constexpr uint8_t kScarlettPsoFlagFrontClockwise  = 1u << 7u;
 
 namespace pc_compat::scarlett_pipeline {
 
+namespace lru_detail {
+
+inline std::atomic<uint64_t>& Frame3dCounter() noexcept
+{
+    static std::atomic<uint64_t> s_frame3d{0ull};
+    return s_frame3d;
+}
+
+inline std::atomic<uint64_t>& IdleFramesThreshold() noexcept
+{
+    static std::atomic<uint64_t> s_idleFrames{45ull};
+    return s_idleFrames;
+}
+
+} // namespace lru_detail
+
+inline void ObservePsoLruFrame3d(uint64_t scene3dFrame) noexcept
+{
+    uint64_t cur = lru_detail::Frame3dCounter().load(std::memory_order_relaxed);
+    while (scene3dFrame > cur &&
+           !lru_detail::Frame3dCounter().compare_exchange_weak(
+               cur, scene3dFrame, std::memory_order_relaxed)) {
+    }
+}
+
+inline void SetPsoLruFrame3dForTest(uint64_t scene3dFrame) noexcept
+{
+    lru_detail::Frame3dCounter().store(scene3dFrame, std::memory_order_relaxed);
+}
+
+[[nodiscard]] inline uint64_t CurrentPsoLruFrame3d() noexcept
+{
+    return lru_detail::Frame3dCounter().load(std::memory_order_relaxed);
+}
+
+inline void SetPsoLruIdleThresholdFrames(uint64_t frames) noexcept
+{
+    lru_detail::IdleFramesThreshold().store(frames, std::memory_order_relaxed);
+}
+
+[[nodiscard]] inline uint64_t CurrentPsoLruIdleThresholdFrames() noexcept
+{
+    return lru_detail::IdleFramesThreshold().load(std::memory_order_relaxed);
+}
+
 // These entry points take native COM objects resolved by the caller from
 // trusted creation outputs. Keep each bound object alive through execution.
 // PSO and root-signature binding remain separate commands so the caller can
@@ -327,7 +372,9 @@ public:
                     }
                 }
                 rectListTargetVariants.clear();
-                lazyCompileCallback = nullptr;
+                // Keep lazyCompileCallback armed for re-materialization if this
+                // slot is later evicted under cold PSO LRU pressure (only holds
+                // weakSlot + spec, zero reference cycles).
                 pendingPromotion = {};
                 lazyCompileHr.store(S_OK, std::memory_order_release);
                 lazyCompileScheduled.store(false, std::memory_order_release);
@@ -336,6 +383,8 @@ public:
                     retired.push_back(latest);
                 }
                 latest = std::move(overlay);
+                lastUsedMs.store(::GetTickCount64(), std::memory_order_relaxed);
+                lastUsedFrame3d.store(CurrentPsoLruFrame3d(), std::memory_order_relaxed);
                 current.store(latest.get(), std::memory_order_release);
             }
             publishCv.notify_all();
@@ -419,9 +468,161 @@ public:
             return screenPassPriority.load(std::memory_order_acquire);
         }
 
+        // Opaque presence/identity check only; never dereference the returned
+        // pointer across concurrent eviction. Use LoadShared() when accessing
+        // overlay fields.
         [[nodiscard]] const TranslatedOverlay* LoadRaw() const noexcept
         {
             return current.load(std::memory_order_acquire);
+        }
+
+        [[nodiscard]] bool HasOverlay() const noexcept
+        {
+            return current.load(std::memory_order_acquire) != nullptr;
+        }
+
+        void Touch(uint64_t nowMs, uint64_t frame3d = UINT64_MAX) noexcept
+        {
+            if (nowMs != 0ull) {
+                lastUsedMs.store(nowMs, std::memory_order_relaxed);
+            }
+            const uint64_t f3d = (frame3d == UINT64_MAX) ? CurrentPsoLruFrame3d() : frame3d;
+            lastUsedFrame3d.store(f3d, std::memory_order_relaxed);
+        }
+
+        [[nodiscard]] uint64_t LastUsedMs() const noexcept
+        {
+            return lastUsedMs.load(std::memory_order_relaxed);
+        }
+
+        [[nodiscard]] uint64_t LastUsedFrame3d() const noexcept
+        {
+            return lastUsedFrame3d.load(std::memory_order_relaxed);
+        }
+
+        [[nodiscard]] uint32_t EvictCount() const noexcept
+        {
+            return evictCount.load(std::memory_order_relaxed);
+        }
+
+        [[nodiscard]] std::shared_ptr<const TranslatedOverlay> LoadShared(
+            uint64_t nowMs = 0ull,
+            uint64_t frame3d = UINT64_MAX) noexcept
+        {
+            if (current.load(std::memory_order_acquire) == nullptr) {
+                return {};
+            }
+            const std::lock_guard lock(mutex);
+            if (!latest) {
+                return {};
+            }
+            if (nowMs != 0ull) {
+                lastUsedMs.store(nowMs, std::memory_order_relaxed);
+                const uint64_t f3d = (frame3d == UINT64_MAX) ? CurrentPsoLruFrame3d() : frame3d;
+                lastUsedFrame3d.store(f3d, std::memory_order_relaxed);
+            }
+            return latest;
+        }
+
+        // Evicts the resident base overlay and all target/rectlist variants when
+        // this slot has been idle past both idleThresholdFrames (3D frames) and
+        // idleThresholdMs (wall clock), scaled by per-slot reload backoff
+        // (1x / 2x / 4x), can re-materialize via lazyCompileCallback, and no
+        // recording command list or active caller holds a shared_ptr to any
+        // overlay in the slot (use_count == 1). Dropped shared_ptrs are appended
+        // to outDropped so caller releases COM pipeline references outside
+        // slot->mutex.
+        bool TryEvictIfIdle(
+            uint64_t nowMs,
+            uint64_t idleThresholdMs,
+            uint64_t curFrame3d,
+            uint64_t idleThresholdFrames,
+            std::vector<std::shared_ptr<const TranslatedOverlay>>& outDropped,
+            size_t& outEvictedPipelines) noexcept
+        try
+        {
+            const std::lock_guard lock(mutex);
+            if (!latest || !lazyCompileCallback ||
+                lazyCompileScheduled.load(std::memory_order_relaxed)) {
+                return false;
+            }
+            const uint32_t priorEvicts = evictCount.load(std::memory_order_relaxed);
+            const uint64_t backoffShift = (priorEvicts >= 2u) ? 2ull : static_cast<uint64_t>(priorEvicts);
+            const uint64_t effectiveIdleFrames = idleThresholdFrames << backoffShift;
+            const uint64_t effectiveIdleMs = idleThresholdMs << backoffShift;
+            if (effectiveIdleFrames > 0ull) {
+                if (curFrame3d == 0ull) {
+                    return false;
+                }
+                const uint64_t usedFrame = lastUsedFrame3d.load(std::memory_order_relaxed);
+                if (curFrame3d < usedFrame || (curFrame3d - usedFrame) < effectiveIdleFrames) {
+                    return false;
+                }
+            }
+            if (effectiveIdleMs > 0ull) {
+                const uint64_t used = lastUsedMs.load(std::memory_order_relaxed);
+                if (used == 0ull || nowMs < used || (nowMs - used) < effectiveIdleMs) {
+                    return false;
+                }
+            }
+            auto isExclusive = [](const std::shared_ptr<const TranslatedOverlay>& ov) noexcept {
+                return !ov || ov.use_count() <= 1;
+            };
+            if (!isExclusive(latest) || !isExclusive(rectListBaseVariant)) {
+                return false;
+            }
+            for (const auto& kv : targetVariants) {
+                if (!isExclusive(kv.second.overlay)) {
+                    return false;
+                }
+            }
+            for (const auto& kv : rectListTargetVariants) {
+                if (!isExclusive(kv.second.overlay)) {
+                    return false;
+                }
+            }
+            for (const auto& prev : retired) {
+                if (!isExclusive(prev)) {
+                    return false;
+                }
+            }
+
+            auto collect = [&](std::shared_ptr<const TranslatedOverlay>& ov) {
+                if (!ov) {
+                    return;
+                }
+                if (ov->pipeline) {
+                    ++outEvictedPipelines;
+                }
+                outDropped.push_back(std::move(ov));
+            };
+            collect(latest);
+            for (auto& kv : targetVariants) {
+                collect(kv.second.overlay);
+            }
+            targetVariants.clear();
+            collect(rectListBaseVariant);
+            rectListBaseAttempted = false;
+            for (auto& kv : rectListTargetVariants) {
+                collect(kv.second.overlay);
+            }
+            rectListTargetVariants.clear();
+            for (auto& prev : retired) {
+                collect(prev);
+            }
+            retired.clear();
+
+            current.store(nullptr, std::memory_order_release);
+            urgentDemand.store(false, std::memory_order_release);
+            pendingPromotion = {};
+            lazyCompileRetries = 0u;
+            lazyCompileHr.store(S_FALSE, std::memory_order_release);
+            lazyCompileReady.store(true, std::memory_order_release);
+            evictCount.fetch_add(1u, std::memory_order_relaxed);
+            return true;
+        }
+        catch (...) {
+            return false;
         }
 
         void SetColorSpaceFactory(ColorSpaceFactory factory)
@@ -442,8 +643,11 @@ public:
             rectListVariantFactory = std::move(factory);
         }
 
-        [[nodiscard]] const TranslatedOverlay* ResolveTargetVariant(
-            const TranslatedOverlay* base, const GraphicsTargetSignature& requested) noexcept
+        [[nodiscard]] std::shared_ptr<const TranslatedOverlay> ResolveTargetVariant(
+            const std::shared_ptr<const TranslatedOverlay>& base,
+            const GraphicsTargetSignature& requested,
+            uint64_t nowMs = 0ull,
+            uint64_t frame3d = UINT64_MAX) noexcept
         try {
             GraphicsTargetSignature sig = requested;
             sig.Normalize();
@@ -452,8 +656,13 @@ public:
             std::shared_ptr<const TranslatedOverlay> baseKeep;
             {
                 const std::lock_guard lock(mutex);
-                if (!base || latest.get() != base || !base->plan) {
-                    return nullptr;
+                if (!base || latest.get() != base.get() || !base->plan) {
+                    return {};
+                }
+                if (nowMs != 0ull) {
+                    lastUsedMs.store(nowMs, std::memory_order_relaxed);
+                    const uint64_t f3d = (frame3d == UINT64_MAX) ? CurrentPsoLruFrame3d() : frame3d;
+                    lastUsedFrame3d.store(f3d, std::memory_order_relaxed);
                 }
                 const UINT baseSamples = base->plan->sampleCount ? base->plan->sampleCount : 1u;
                 if (!sig.sampleMaskOverride && sig.sampleCount == baseSamples &&
@@ -472,10 +681,10 @@ public:
                 }
                 const auto it = targetVariants.find(sig);
                 if (it != targetVariants.end()) {
-                    return it->second.overlay.get();
+                    return it->second.overlay;
                 }
                 if (targetVariants.size() >= kMaxTargetVariantsPerSlot) {
-                    return nullptr;
+                    return {};
                 }
                 if (targetVariantFactory) {
                     factoryCopy = targetVariantFactory;
@@ -488,18 +697,23 @@ public:
                     csFallback = colorSpaceFactory;
                     baseKeep = latest;
                 } else {
-                    return nullptr;
+                    return {};
                 }
             }
             auto built = factoryCopy
                 ? factoryCopy(*baseKeep, sig)
                 : csFallback(*baseKeep, sig.rtvFormats[0]);
             const std::lock_guard lock(mutex);
-            if (latest.get() != base) {
+            if (latest.get() != baseKeep.get()) {
                 if (built) {
                     retired.push_back(std::move(built));
                 }
-                return nullptr;
+                return {};
+            }
+            if (nowMs != 0ull) {
+                lastUsedMs.store(nowMs, std::memory_order_relaxed);
+                const uint64_t f3d = (frame3d == UINT64_MAX) ? CurrentPsoLruFrame3d() : frame3d;
+                lastUsedFrame3d.store(f3d, std::memory_order_relaxed);
             }
             const auto [it, inserted] = targetVariants.try_emplace(sig);
             if (inserted) {
@@ -515,13 +729,16 @@ public:
                     it->second.overlay = std::move(built);
                 }
             }
-            return it->second.overlay.get();
+            return it->second.overlay;
         } catch (...) {
-            return nullptr;
+            return {};
         }
 
-        [[nodiscard]] const TranslatedOverlay* ResolveRectListVariant(
-            const TranslatedOverlay* base, const GraphicsTargetSignature* requested = nullptr) noexcept
+        [[nodiscard]] std::shared_ptr<const TranslatedOverlay> ResolveRectListVariant(
+            const std::shared_ptr<const TranslatedOverlay>& base,
+            const GraphicsTargetSignature* requested = nullptr,
+            uint64_t nowMs = 0ull,
+            uint64_t frame3d = UINT64_MAX) noexcept
         try {
             const auto planMatchesSig = [](
                 const pc_compat::translated_shader_cache::TranslatedGraphicsPlan& plan,
@@ -548,6 +765,11 @@ public:
             }
             if (base && base->plan && base->isRectListVariant) {
                 if (!hasRequestedSig || planMatchesSig(*base->plan, normalizedSig)) {
+                    if (nowMs != 0ull) {
+                        lastUsedMs.store(nowMs, std::memory_order_relaxed);
+                        const uint64_t f3d = (frame3d == UINT64_MAX) ? CurrentPsoLruFrame3d() : frame3d;
+                        lastUsedFrame3d.store(f3d, std::memory_order_relaxed);
+                    }
                     return base;
                 }
             }
@@ -556,29 +778,34 @@ public:
             std::shared_ptr<const TranslatedOverlay> baseKeep;
             {
                 const std::lock_guard lock(mutex);
-                if (!base || !latest || !latest->plan) {
-                    return nullptr;
+                if (!base || !latest || latest.get() != base.get() || !latest->plan) {
+                    return {};
+                }
+                if (nowMs != 0ull) {
+                    lastUsedMs.store(nowMs, std::memory_order_relaxed);
+                    const uint64_t f3d = (frame3d == UINT64_MAX) ? CurrentPsoLruFrame3d() : frame3d;
+                    lastUsedFrame3d.store(f3d, std::memory_order_relaxed);
                 }
                 if (latest->isRectListVariant) {
                     if (!hasRequestedSig || planMatchesSig(*latest->plan, normalizedSig)) {
-                        return latest.get();
+                        return latest;
                     }
                 }
                 if (!hasRequestedSig) {
                     if (rectListBaseAttempted) {
-                        return rectListBaseVariant.get();
+                        return rectListBaseVariant;
                     }
                 } else {
                     const auto it = rectListTargetVariants.find(normalizedSig);
                     if (it != rectListTargetVariants.end()) {
-                        return it->second.overlay.get();
+                        return it->second.overlay;
                     }
                     if (rectListTargetVariants.size() >= kMaxTargetVariantsPerSlot) {
-                        return nullptr;
+                        return {};
                     }
                 }
                 if (!rectListVariantFactory) {
-                    return nullptr;
+                    return {};
                 }
                 factoryCopy = rectListVariantFactory;
                 baseKeep = latest;
@@ -589,7 +816,12 @@ public:
                 if (built) {
                     retired.push_back(std::move(built));
                 }
-                return nullptr;
+                return {};
+            }
+            if (nowMs != 0ull) {
+                lastUsedMs.store(nowMs, std::memory_order_relaxed);
+                const uint64_t f3d = (frame3d == UINT64_MAX) ? CurrentPsoLruFrame3d() : frame3d;
+                lastUsedFrame3d.store(f3d, std::memory_order_relaxed);
             }
             if (!hasRequestedSig) {
                 if (!rectListBaseAttempted) {
@@ -598,7 +830,7 @@ public:
                 } else if (built) {
                     retired.push_back(std::move(built));
                 }
-                return rectListBaseVariant.get();
+                return rectListBaseVariant;
             }
             const auto [it, inserted] = rectListTargetVariants.try_emplace(normalizedSig);
             if (inserted) {
@@ -614,9 +846,9 @@ public:
                     it->second.overlay = std::move(built);
                 }
             }
-            return it->second.overlay.get();
+            return it->second.overlay;
         } catch (...) {
-            return nullptr;
+            return {};
         }
 
         void AppendSubmissionObjects(std::vector<IUnknown*>& keepAlive) const
@@ -662,6 +894,9 @@ public:
         std::atomic<bool> lazyCompileReady{false};
         std::atomic<bool> lazyCompileScheduled{false};
         std::atomic<bool> screenPassPriority{false};
+        std::atomic<uint64_t> lastUsedMs{0ull};
+        std::atomic<uint64_t> lastUsedFrame3d{0ull};
+        std::atomic<uint32_t> evictCount{0u};
         std::function<HRESULT(uint64_t)> lazyCompileCallback;
         std::atomic<bool> urgentDemand{false};
         std::function<void()> pendingPromotion;
@@ -734,9 +969,15 @@ private:
     struct State {
         std::mutex mutex;
         std::unordered_map<const void*, std::shared_ptr<const Binding>> bindings;
+        std::atomic<bool> idleTrimHookRegistered{false};
     };
 
 public:
+    struct ColdEvictionStats {
+        size_t residentBefore = 0u;
+        size_t evictedSlots = 0u;
+        size_t evictedPipelines = 0u;
+    };
     GraphicsPipelineRegistry() : state_(std::make_shared<State>()) {}
     GraphicsPipelineRegistry(const GraphicsPipelineRegistry&) = delete;
     GraphicsPipelineRegistry& operator=(const GraphicsPipelineRegistry&) = delete;
@@ -879,6 +1120,108 @@ public:
         } catch (...) {
             return E_FAIL;
         }
+    }
+
+    // Returns true on the first call for this registry instance so the caller
+    // can wire its per-device idle-trim hook into TranslatedPipelineLibrary once.
+    [[nodiscard]] bool MarkIdleTrimHookRegistered() const noexcept
+    {
+        return !state_->idleTrimHookRegistered.exchange(true, std::memory_order_acq_rel);
+    }
+
+    // Evicts cold graphics overlays idle for >= idleThresholdFrames (3D frames)
+    // and >= idleThresholdMs (wall clock), scaled by per-slot reload backoff
+    // (1x / 2x / 4x), while never evicting before 3D frames begin (curFrame3d == 0),
+    // preserving at least minResidentSlots most-recently-used resident slots, and
+    // skipping any slot currently referenced by an active recording or caller
+    // (use_count > 1).
+    ColdEvictionStats EvictColdOverlays(
+        uint64_t nowMs,
+        uint64_t idleThresholdMs,
+        size_t minResidentSlots,
+        size_t maxEvictCount = 128u,
+        uint64_t curFrame3d = UINT64_MAX,
+        uint64_t idleThresholdFrames = UINT64_MAX) const noexcept
+    try
+    {
+        ColdEvictionStats stats{};
+        const bool forcedEvict = (idleThresholdMs == 0ull && idleThresholdFrames == UINT64_MAX);
+        const uint64_t effectiveIdleFrames = forcedEvict
+            ? 0ull
+            : ((idleThresholdFrames == UINT64_MAX)
+                   ? CurrentPsoLruIdleThresholdFrames()
+                   : idleThresholdFrames);
+        const uint64_t effectiveFrame3d =
+            (curFrame3d == UINT64_MAX) ? CurrentPsoLruFrame3d() : curFrame3d;
+        // Never evict during boot/menus before 3D gameplay frames have begun.
+        if (effectiveIdleFrames > 0ull && effectiveFrame3d == 0ull) {
+            return stats;
+        }
+        struct Candidate {
+            std::shared_ptr<TranslatedOverlaySlot> slot;
+            uint64_t lastUsedFrame3d = 0ull;
+            uint64_t lastUsedMs = 0ull;
+        };
+        std::vector<Candidate> candidates;
+        {
+            const std::lock_guard lock(state_->mutex);
+            candidates.reserve(state_->bindings.size());
+            for (const auto& kv : state_->bindings) {
+                if (!kv.second) {
+                    continue;
+                }
+                const auto& slot = kv.second->translatedOverlay.Slot();
+                if (slot && slot->HasOverlay()) {
+                    candidates.push_back(Candidate{slot, slot->LastUsedFrame3d(), slot->LastUsedMs()});
+                }
+            }
+        }
+        stats.residentBefore = candidates.size();
+        if (candidates.size() <= minResidentSlots) {
+            return stats;
+        }
+        const size_t budget = candidates.size() - minResidentSlots;
+        std::sort(candidates.begin(), candidates.end(),
+            [](const Candidate& a, const Candidate& b) noexcept {
+                if (a.lastUsedFrame3d != b.lastUsedFrame3d) {
+                    return a.lastUsedFrame3d < b.lastUsedFrame3d;
+                }
+                return a.lastUsedMs < b.lastUsedMs;
+            });
+        std::vector<std::shared_ptr<const TranslatedOverlay>> dropped;
+        dropped.reserve((std::min)(budget, maxEvictCount ? maxEvictCount : budget));
+        for (const auto& cand : candidates) {
+            if (stats.evictedSlots >= budget ||
+                (maxEvictCount != 0u && stats.evictedSlots >= maxEvictCount)) {
+                break;
+            }
+            if (effectiveIdleFrames > 0ull) {
+                if (effectiveFrame3d < cand.lastUsedFrame3d ||
+                    (effectiveFrame3d - cand.lastUsedFrame3d) < effectiveIdleFrames) {
+                    break;
+                }
+            }
+            if (idleThresholdMs > 0ull) {
+                if (cand.lastUsedMs == 0ull || nowMs < cand.lastUsedMs ||
+                    (nowMs - cand.lastUsedMs) < idleThresholdMs) {
+                    if (effectiveIdleFrames == 0ull) {
+                        break;
+                    }
+                    continue;
+                }
+            }
+            if (cand.slot->TryEvictIfIdle(
+                    nowMs, idleThresholdMs, effectiveFrame3d, effectiveIdleFrames,
+                    dropped, stats.evictedPipelines)) {
+                ++stats.evictedSlots;
+            }
+        }
+        // Release dropped COM pipeline references outside all registry and slot locks.
+        dropped.clear();
+        return stats;
+    }
+    catch (...) {
+        return {};
     }
 
 private:
@@ -1302,6 +1645,26 @@ public:
         if (restorePipeline && active_ && active_->pipeline) list->SetPipelineState(active_->pipeline.Get());
     }
 
+    bool RetainOverlay(const std::shared_ptr<const GraphicsPipelineRegistry::TranslatedOverlay>& overlay) noexcept
+    {
+        if (!overlay || overlay.get() == lastRetainedOverlay_) {
+            return true;
+        }
+        for (const auto& existing : retainedOverlays_) {
+            if (existing.get() == overlay.get()) {
+                lastRetainedOverlay_ = overlay.get();
+                return true;
+            }
+        }
+        try {
+            retainedOverlays_.push_back(overlay);
+            lastRetainedOverlay_ = overlay.get();
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
     void AppendSubmissionObjects(std::vector<IUnknown*>& keepAlive) const
     {
         for (const auto& binding : retained_) {
@@ -1315,12 +1678,25 @@ public:
                 slot->AppendSubmissionObjects(keepAlive);
             }
         }
+        for (const auto& ov : retainedOverlays_) {
+            if (!ov) {
+                continue;
+            }
+            if (ov->pipeline) {
+                keepAlive.push_back(ov->pipeline.Get());
+            }
+            if (ov->root) {
+                keepAlive.push_back(ov->root.Get());
+            }
+        }
     }
 
     void Reset() noexcept
     {
         active_.reset();
         retained_.clear();
+        retainedOverlays_.clear();
+        lastRetainedOverlay_ = nullptr;
         list_ = nullptr;
         stream_ = nullptr;
     }
@@ -1330,6 +1706,8 @@ private:
     const ScarlettCommandStream* stream_ = nullptr;
     std::shared_ptr<const GraphicsPipelineRegistry::Binding> active_;
     std::vector<std::shared_ptr<const GraphicsPipelineRegistry::Binding>> retained_;
+    std::vector<std::shared_ptr<const GraphicsPipelineRegistry::TranslatedOverlay>> retainedOverlays_;
+    const GraphicsPipelineRegistry::TranslatedOverlay* lastRetainedOverlay_ = nullptr;
 };
 
 } // namespace pc_compat::scarlett_pipeline

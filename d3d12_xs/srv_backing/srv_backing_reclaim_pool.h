@@ -17,7 +17,7 @@
 namespace pc_compat::srv_backing {
 
 inline constexpr UINT64 kDefaultTexReclaimDeferMs = 3000ull;
-inline constexpr UINT64 kDefaultMaxDeadPoolBytes = 64ull * 1024ull * 1024ull;
+inline constexpr UINT64 kDefaultMaxDeadPoolBytes = 24ull * 1024ull * 1024ull;
 inline constexpr size_t kMaxDeadPoolEntries = 1024u;
 
 inline UINT64 QueryTexReclaimDeferMs() noexcept
@@ -36,7 +36,7 @@ inline UINT64 QueryTexReclaimDeferMs() noexcept
 
 inline bool SameTextureNativeDesc(const D3D12_RESOURCE_DESC& a, const D3D12_RESOURCE_DESC& b) noexcept
 {
-    return a.Dimension == b.Dimension && a.Alignment == b.Alignment &&
+    return a.Dimension == b.Dimension &&
            a.Width == b.Width && a.Height == b.Height &&
            a.DepthOrArraySize == b.DepthOrArraySize && a.MipLevels == b.MipLevels &&
            a.Format == b.Format && a.SampleDesc.Count == b.SampleDesc.Count &&

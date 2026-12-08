@@ -96,7 +96,9 @@ struct Aggregator final {
         uint64_t ticksMax = 0ull;
     };
 
-    static constexpr size_t kMaxShaEntries = 512u;
+    static constexpr size_t kMaxShaEntries = 4096u;
+    static constexpr size_t kHashSlots = 8192u;
+    static constexpr uint16_t kEmptyHashSlot = 0xFFFFu;
     static constexpr size_t kCatCount = static_cast<size_t>(PassKind::Count);
 
     SRWLOCK lock = SRWLOCK_INIT;
@@ -111,8 +113,11 @@ struct Aggregator final {
     std::array<uint64_t, kCatCount> catCalls{};
     std::array<uint64_t, kCatCount> catTicks{};
     std::array<Entry, kMaxShaEntries> entries{};
+    std::array<uint16_t, kHashSlots> hashSlots{};
     size_t entryCount = 0u;
     std::atomic<uint64_t> lastFlushMs{0ull};
+
+    Aggregator() noexcept { hashSlots.fill(kEmptyHashSlot); }
 
     static Aggregator& Instance() noexcept
     {
@@ -151,18 +156,27 @@ struct Aggregator final {
             totalScopeTicks += dt;
             ++totalScopes;
             if (sc.sha64 != 0ull) {
-                bool found = false;
-                for (size_t e = 0u; e < entryCount; ++e) {
-                    if (entries[e].kind == sc.kind && entries[e].sha64 == sc.sha64) {
-                        entries[e].calls += sc.calls;
-                        entries[e].ticksSum += dt;
-                        if (dt > entries[e].ticksMax) entries[e].ticksMax = dt;
-                        found = true;
+                uint64_t h = sc.sha64 ^ (static_cast<uint64_t>(sc.kind) * 0x9E3779B97F4A7C15ull);
+                h ^= h >> 30;
+                h *= 0xBF58476D1CE4E5B9ull;
+                h ^= h >> 27;
+                size_t slot = static_cast<size_t>(h) & (kHashSlots - 1u);
+                for (size_t probe = 0u; probe < kHashSlots; ++probe) {
+                    const uint16_t idx = hashSlots[slot];
+                    if (idx == kEmptyHashSlot) {
+                        if (entryCount < kMaxShaEntries) {
+                            hashSlots[slot] = static_cast<uint16_t>(entryCount);
+                            entries[entryCount++] = Entry{sc.kind, sc.sha64, sc.calls, dt, dt};
+                        }
                         break;
                     }
-                }
-                if (!found && entryCount < kMaxShaEntries) {
-                    entries[entryCount++] = Entry{sc.kind, sc.sha64, sc.calls, dt, dt};
+                    if (entries[idx].kind == sc.kind && entries[idx].sha64 == sc.sha64) {
+                        entries[idx].calls += sc.calls;
+                        entries[idx].ticksSum += dt;
+                        if (dt > entries[idx].ticksMax) entries[idx].ticksMax = dt;
+                        break;
+                    }
+                    slot = (slot + 1u) & (kHashSlots - 1u);
                 }
             }
         }
@@ -236,7 +250,7 @@ struct Aggregator final {
         std::string report;
         std::wstring outPath;
         try {
-            report.reserve(4096u);
+            report.reserve(8192u);
             char line[640]{};
             int n = std::snprintf(line, sizeof(line),
                 "[pc_compat][gpu_pass_profile] scopes=%llu lists=%llu dropped_slices=%llu trunc_scopes=%llu "
@@ -272,7 +286,7 @@ struct Aggregator final {
                 static_cast<unsigned long long>(snapCatCalls[10]), static_cast<unsigned long long>(snapCatCalls[11]));
             if (n > 0 && static_cast<size_t>(n) < sizeof(line)) report.append(line, static_cast<size_t>(n));
 
-            const size_t topK = (std::min)(snapEntries.size(), size_t{25u});
+            const size_t topK = (std::min)(snapEntries.size(), size_t{40u});
             for (size_t i = 0u; i < topK; ++i) {
                 const auto& e = snapEntries[i];
                 const double eMs = static_cast<double>(e.ticksSum) * msPerTick;

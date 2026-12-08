@@ -973,6 +973,7 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
     const bool hasVbRegions = mayHaveIa && !self->vertexBufferStaging.regions.empty();
     const bool hasVbRefreshWork = hasVbRegions && HasAnyVbCloseRefreshNeeded(self);
 
+    phase.unconditionalWorkHeartbeat.fetch_add(1ull, std::memory_order_relaxed);
     if (phaseProfile) {
         phase.closeCount.fetch_add(1ull, std::memory_order_relaxed);
     }

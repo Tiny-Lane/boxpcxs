@@ -45,6 +45,13 @@ inline constexpr XG_SWIZZLE_MODE ResolveScarlettSwizzleMode(
     const rdna2::Format& format) noexcept
 {
     static_cast<void>(format);
+    if (scarlettDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D &&
+        (scarlettDesc.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN ||
+         scarlettDesc.Layout == D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE)) {
+        // Verified against official GDKX 261000 gen9/xg_xs.dll: TEXTURE1D with
+        // UNKNOWN or 64KB_UNDEFINED_SWIZZLE resolves to LINEAR.
+        return XG_SWIZZLE_MODE_LINEAR;
+    }
     if (scarlettDesc.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN) {
         return DecodeScarlettSwizzleMode(scarlettDesc.Layout);
     }
@@ -230,7 +237,8 @@ inline HRESULT ComputeScarlettTextureLayoutDetailed(const D3D12_RESOURCE_DESC& s
 
     const XG_SWIZZLE_MODE mode = ResolveScarlettSwizzleMode(scarlettDesc, format);
     // Require an exact verified addressing mode (never accept layout-only
-    // or approximate 1D-as-2D swizzles on the D3D12 upload/detile path).
+    // metadata-unavailable swizzles on the D3D12 upload/detile path; tiled
+    // TEXTURE1D uses verified thin-2D addressing at y == 0).
     rdna2::SwizzlePlan swizzlePlan{};
     const rdna2::LayoutStatus swzStatus = rdna2::resolveSwizzlePlan(
         xgDim, mode, format.bytes, /*allowMetadataOnly=*/false, swizzlePlan);

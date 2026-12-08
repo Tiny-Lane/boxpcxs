@@ -954,6 +954,37 @@ try
         pack.NoteGfxSchedRejectPrep();
         return DXGI_ERROR_UNSUPPORTED;
     }
+    if (self->pipelineRegistry->MarkIdleTrimHookRegistered()) {
+        std::weak_ptr<Registry> weakReg = self->pipelineRegistry;
+        std::weak_ptr<LazyGfxMaterializer> weakMatHook = materializer;
+        lib->RegisterIdleTrimHook(
+            self->pipelineRegistry.get(),
+            [weakReg, weakMatHook](uint64_t nowMs, bool force) {
+                if (!force && !pc_compat::translated_shader_cache::ColdPsoLruEvictionEnabled()) {
+                    return;
+                }
+                const uint64_t idleMs = force
+                    ? 0ull
+                    : pc_compat::translated_shader_cache::ColdPsoLruIdleThresholdMs();
+                const size_t minResident = force
+                    ? 0u
+                    : pc_compat::translated_shader_cache::ColdPsoLruMinResidentSlots();
+                const size_t maxEvict = force ? 0u : 128u;
+                if (const auto reg = weakReg.lock()) {
+                    const auto stats = reg->EvictColdOverlays(nowMs, idleMs, minResident, maxEvict);
+                    if (stats.evictedSlots > 0u && pc_compat::TraceEnabled()) {
+                        pc_compat::Trace(
+                            "[pc_compat][pso-lru-evict] residentBefore=%zu evictedSlots=%zu "
+                            "evictedPipelines=%zu idleMs=%llu minResident=%zu",
+                            stats.residentBefore, stats.evictedSlots, stats.evictedPipelines,
+                            static_cast<unsigned long long>(idleMs), minResident);
+                    }
+                }
+                if (const auto mat = weakMatHook.lock()) {
+                    mat->TrimIdleTemplateCache(nowMs, force);
+                }
+            });
+    }
     const std::weak_ptr<LazyGfxMaterializer> weakMat = materializer;
     const std::weak_ptr<TranslatedPipelineLibrary> weakLib = lib;
     const std::weak_ptr<AsyncPsoCompiler> weakCompiler = compiler;

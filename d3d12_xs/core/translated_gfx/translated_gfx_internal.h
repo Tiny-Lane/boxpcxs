@@ -200,6 +200,7 @@ struct DemandedGraphicsPipeline {
     const pc_compat::translated_shader_cache::TranslatedGraphicsPlan* plan = nullptr;
     bool rectListExpandedByGs = false;
     HRESULT failure = S_FALSE;
+    std::shared_ptr<const pipeline_binding::GraphicsPipelineRegistry::TranslatedOverlay> overlayOwner;
 };
 
 // ---------------------------------------------------------------------------
