@@ -4,8 +4,9 @@ from pathlib import Path
 import struct
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
-from inspect_pass_probe import inspect
+from inspect_pass_probe import TAGS, inspect
 
 
 META = ("probe-retire seq=0 present=8722 phase=command-list-close native-list=0xA1 list-id=87 recording=106 "
@@ -32,10 +33,10 @@ class ProbeEvidence(unittest.TestCase):
         for tag in ("gb_rt0", "gb_depth"):
             (self.root / f"pass_f0084_s00_{tag}.bmp").write_bytes(header + bytes(4))
 
-    def report(self, probes=(DEPTH, COLOR, META), sidecar=(PRESENT, RECORD, SUBMIT)):
+    def report(self, probes=(DEPTH, COLOR, META), sidecar=(PRESENT, RECORD, SUBMIT), require_frame_chain=False):
         (self.root / "capture_f0084.txt").write_text("\n".join(sidecar), encoding="utf-8")
         (self.root / "pass_probe_f0084.txt").write_text("\n".join(probes), encoding="utf-8")
-        return inspect(self.root, 84)
+        return inspect(self.root, 84, require_frame_chain)
 
     def test_correlates_even_when_completion_records_arrive_out_of_order(self):
         p, = self.report()["probes"]
@@ -94,6 +95,45 @@ class ProbeEvidence(unittest.TestCase):
         p, = self.report((META, COLOR.replace("gb_rt0", "hdr_rt")))["probes"]
         self.assertTrue(p["present_matched"])
         self.assertIsNone(p["same_gbuffer_close_snap"])
+
+    def test_optional_frame_chain_needs_distinct_paired_reads_and_complete_confirmed_planes(self):
+        def target(tag, seq, resource):
+            return COLOR.replace("gb_rt0", tag).replace("seq=0", f"seq={seq}").replace("0xD1", resource)
+
+        data = bytearray(54 + 64 * 3 * 36)
+        struct.pack_into("<2sIIIIiiHHI", data, 0, b"BM", len(data), 0, 54, 40, 64, -36, 1, 24, 0)
+        for seq, tag in ((0, "gb_rt0"), (0, "gb_depth"), (1, "fsr_in"), (1, "fsr_out"), (2, "fsr_out")):
+            (self.root / f"pass_f0084_s{seq:02}_{tag}.bmp").write_bytes(data)
+        post = META.replace("command-list-close", "external-upscale-post").replace("seq=0", "seq=1")
+        before, after = target("fsr_in", 1, "0xEA"), target("fsr_out", 1, "0xEB")
+        base = (COLOR, DEPTH, META, before, after, post)
+        planes = []
+        for i in range(3):
+            (self.root / f"scene_f0084_p8722_color{i}.bmp").write_bytes(data)
+            planes.append(f"present-readback present=8722 plane={i} size=320x180 saved=1 "
+                          f"expectedBytes={len(data)} writtenBytes={len(data)} actualBytes={len(data)} status=ok")
+        side = (PRESENT.replace("tokens=0/", "tokens=17441/"), RECORD, SUBMIT, *planes)
+        self.assertNotIn("frame_chain", self.report(base, side))
+        chain = self.report(base, side, True)["frame_chain"]
+        self.assertTrue(chain["complete"], chain)
+        self.assertEqual((chain["gbuffer_seqs"], chain["external_seqs"], chain["planes"]), ([0], [1], [0, 1, 2]))
+        for probes in ((COLOR, DEPTH, META), base[1:], (*base[:4], after.replace("0xEB", "0xEA"), post),
+                       (*base[:4], post, after.replace("seq=1", "seq=2"), post.replace("seq=1", "seq=2"))):
+            self.assertFalse(self.report(probes, side, True)["frame_chain"]["complete"])
+        # Extra channels are not currently emitted. If a future recorder adds
+        # one, it must neither rescue an aliased pair nor invalidate a real pair.
+        with patch.dict(TAGS, {"external-upscale-post": TAGS["external-upscale-post"] | {"extra"}}):
+            (self.root / "pass_f0084_s01_extra.bmp").write_bytes(data)
+            extra = target("extra", 1, "0xEC")
+            self.assertTrue(self.report((*base, extra), side, True)["frame_chain"]["complete"])
+            self.assertFalse(self.report((*base[:4], after.replace("0xEB", "0xEA"), post, extra),
+                                         side, True)["frame_chain"]["complete"])
+        for records in (side[:-1], (*side, planes[2]), (*side[:-1], planes[2].replace("status=ok", "status=short")),
+                        (*side[:-1], planes[2].replace(f"actualBytes={len(data)}", "actualBytes=57")),
+                        (PRESENT, *side[1:])):
+            self.assertFalse(self.report(base, records, True)["frame_chain"]["complete"])
+        (self.root / "scene_f0084_p8722_color0.bmp").write_bytes(data[:-1])
+        self.assertFalse(self.report(base, side, True)["frame_chain"]["complete"])
 
 
 if __name__ == "__main__":

@@ -5,6 +5,9 @@ to the same 3D frame and PC_COMPAT_D3D12_CAPTURE_GBUFFER_DIR to one fresh
 directory (leave PASS_PROBE_DIR unset). Sequence numbers are recording slots,
 not GPU order; a close/HDR image alone does not identify a lighting shader.
 Run: python tools/inspect_pass_probe.py CAPTURE_DIRECTORY --frame 84
+Use --require-frame-chain for G-buffer, paired external-upscale readbacks, and
+all three Present planes in one confirmed interval. This is evidence coverage,
+not a lighting test; the external pair is sampled after the external operation.
 """
 
 import argparse
@@ -42,7 +45,7 @@ def number(row, key, base=10):
         return None
 
 
-def bitmap_ok(path, size):
+def bitmap_ok(path, size, expected_bytes=None, strict_width=False):
     # These previews use WriteTopDownBmp24; verify the file, not just saved=1.
     try:
         src_w, src_h = map(int, size.split("x"))
@@ -55,7 +58,9 @@ def bitmap_ok(path, size):
             "<2sIIIIiiHHI", head)
         return (magic == b"BM" and offset == 54 and dib == 40 and planes == 1 and bits == 24
                 and compression == 0 and 0 < w <= src_w and -h == max(1, src_h * w // src_w)
-                and advertised == length == 54 + ((w * 3 + 3) & ~3) * -h)
+                and advertised == length == 54 + ((w * 3 + 3) & ~3) * -h
+                and (expected_bytes is None or length == expected_bytes)
+                and (not strict_width or min(64, src_w) <= w <= min(3840, src_w)))
     except (ValueError, OSError):
         return False
 
@@ -114,10 +119,63 @@ def gbuffer_snapshot(meta, present, captures, targets):
     return matches[0] if len(matches) == 1 else None
 
 
-def inspect(directory, scene):
+def frame_chain(directory, scene, captures, probes, stamps):
+    issues = []
+    if any(not p["present_matched"] for p in probes):
+        issues.append("capture includes unattributable probe records")
+    confirmations = captures["present"]
+    present = number(confirmations[0], "confirmed-present") if len(confirmations) == 1 else None
+    try:
+        # The first plane is the scene; matching only an overlay token is not enough.
+        scene_token, _ = map(int, confirmations[0]["tokens"].split("/"))
+    except (IndexError, KeyError, ValueError):
+        scene_token = 0
+    gbuffer, external, planes = [], [], []
+    for p in probes:
+        stamp = stamps.get((p["seq"], p["present"]), {})
+        if (not p["present_matched"] or not present or p["present"] != present
+                or not scene_token or number(stamp, "token") != scene_token):
+            continue
+        targets = {t["tag"]: t for t in p["targets"]}
+        if p["same_gbuffer_close_snap"] is not None and {"gb_rt0", "gb_depth"} <= targets.keys():
+            gbuffer.append(p["seq"])
+        if p["phase"] == "external-upscale-post" and {"fsr_in", "fsr_out"} <= targets.keys():
+            # Both are read after the pass. Sampling the same texel storage
+            # twice cannot distinguish input from output.
+            identities = {(number(targets[tag], "source-resource", 16), number(targets[tag], "subresource"))
+                          for tag in ("fsr_in", "fsr_out")}
+            if len(identities) == 2:
+                external.append(p["seq"])
+    if not gbuffer:
+        issues.append("no matched scene-token G-buffer close with both color and depth")
+    if not external:
+        issues.append("no single scene-token external-upscale record with distinct input and output")
+    for plane in range(3):
+        records = [r for r in captures["present-readback"]
+                   if present and number(r, "present") == present and number(r, "plane") == plane]
+        if len(records) == 1:
+            r = records[0]
+            size = number(r, "expectedBytes")
+            if (r.get("saved") == "1" and r.get("status") == "ok" and size
+                    and size == number(r, "actualBytes") == number(r, "writtenBytes")
+                    and bitmap_ok(directory / f"scene_f{scene:04}_p{present}_color{plane}.bmp",
+                                  r.get("size", ""), size, strict_width=True)):
+                planes.append(plane)
+                continue
+        issues.append(f"missing, ambiguous or incomplete confirmed Present plane: {plane}")
+    return {"complete": not issues, "present": present, "gbuffer_seqs": gbuffer, "external_seqs": external,
+            "planes": planes, "issues": issues,
+            "coverage": "Same-interval evidence, not pass order, shader dataflow, camera identity, "
+                        "FSR mode, or GI/exposure correctness; verify those separately."}
+
+
+def inspect(directory, scene, require_frame_chain=False):
     groups, captures, slots = defaultdict(lambda: defaultdict(list)), defaultdict(list), defaultdict(set)
     invalid = 0
-    for name, r in rows(directory / f"capture_f{scene:04}.txt", {"present", "gbuffer-record", "gbuffer-submit"}):
+    names = {"present", "gbuffer-record", "gbuffer-submit"}
+    if require_frame_chain:
+        names.add("present-readback")
+    for name, r in rows(directory / f"capture_f{scene:04}.txt", names):
         captures[name].append(r)
     for name, r in rows(directory / f"pass_probe_f{scene:04}.txt", {"probe-retire", "target"}):
         seq, present = number(r, "seq"), number(r, "present")
@@ -126,10 +184,12 @@ def inspect(directory, scene):
             continue
         slots[seq].add(present)
         groups[seq, present][name].append(r)
-    probes = []
+    probes, stamps = [], {}
     for (seq, present), events in groups.items():
         retired = events["probe-retire"]
         meta = retired[0] if len(retired) == 1 else {}
+        if require_frame_chain:
+            stamps[seq, present] = meta
         phase = meta.get("phase")
         issues = []
         if invalid:
@@ -152,7 +212,7 @@ def inspect(directory, scene):
             targets[tag] = r
             file = directory / f"pass_f{scene:04}_s{seq:02}_{tag}.bmp"
             if (not number(r, "source-resource", 16) or number(r, "subresource") is None or
-                    r.get("saved") != "1" or not bitmap_ok(file, r.get("size", ""))):
+                    r.get("saved") != "1" or not bitmap_ok(file, r.get("size", ""), strict_width=require_frame_chain)):
                 issues.append(f"missing resource identity or incomplete BMP: {tag}")
         if not targets:
             issues.append("no attributable readback target")
@@ -165,25 +225,31 @@ def inspect(directory, scene):
                        "targets": [{k: t[k] for k in ("tag", "source-resource", "subresource", "size",
                                    "viewFmt", "nz", "zero", "nan", "inf", "mean") if k in t}
                                    for t in targets.values()], "issues": issues})
-    return {"frame": scene, "unassigned_probe_records": invalid, "present_confirmations": len(captures["present"]),
+    report = {"frame": scene, "unassigned_probe_records": invalid, "present_confirmations": len(captures["present"]),
             "gbuffer_records": len(captures["gbuffer-record"]), "probes": sorted(probes, key=lambda p: p["seq"]),
             "coverage": "Readback correlation only. Shader-specific GI, shadow, exposure, autofocus, "
                         "DoF and GPU constant inputs are not recorded by these hooks. "
                         "Sequence is not GPU order. A matched close is not a unique draw."}
+    if require_frame_chain:
+        report["frame_chain"] = frame_chain(directory, scene, captures, probes, stamps)
+    return report
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--frame", type=int, required=True)
+    parser.add_argument("--require-frame-chain", action="store_true",
+                        help="require G-buffer color/depth, an external input/output pair and three Present planes")
     args = parser.parse_args()
     if not args.directory.is_dir() or not 1 <= args.frame <= 1_000_000:
         parser.error("expected an existing capture directory and positive 3D frame ordinal")
-    report = inspect(args.directory, args.frame)
+    report = inspect(args.directory, args.frame, args.require_frame_chain)
     print(json.dumps(report, indent=2))
     # Fail closed for automated use: absence, partial results and historical
     # manifests without proof must not turn a rendering check green.
-    return 0 if report["probes"] and all(p["present_matched"] for p in report["probes"]) else 1
+    ok = report["probes"] and all(p["present_matched"] for p in report["probes"])
+    return 0 if ok and (not args.require_frame_chain or report["frame_chain"]["complete"]) else 1
 
 
 if __name__ == "__main__":
