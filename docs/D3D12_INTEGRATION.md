@@ -85,8 +85,6 @@ These modes require both the XMem library and a native D3D12 device.
 - Pair the SDK checks with real-GPU queue and resource tests. The title-facing Fence completion address is a CPU-readable cell. GDKX checks the public `GetGpuAddressX` signature at the same slot. The native queue, title publication and public GPU address each require their own coverage. [Fence implementation](../d3d12_xs/scarlett_fence.h) · [Queue test](../d3d12_xs/test_queue_sync.cpp)
 - The XGameRuntime build runs the platform SDK ABI tests, the typed GameUI dispatch fixture, GameSave persistence and storage-fault checks, and the smoke test. [XGameRuntime build](../xgameruntime/build.ps1) · [Module status](../STATUS_MATRIX.md)
 
-The dated histories preserve the SDK evidence, exact regression results, and earlier integration baselines. Extract the ZIP under `docs/audit/` to restore the original report paths. `SHA256SUMS.txt` lists the SHA-256 of each report. [Historical audit archive](audit/HISTORICAL_AUDITS_20261203-05.zip)
-
 The descriptor mirror determines whether a structured UAV has a separate counter from the resource supplied to `CreateUnorderedAccessView`. A zero counter offset is valid for a present counter. The Compute table scan treats writer coverage as incomplete when an actual counter could be written and tracks the primary buffer's range independently. [Microsoft D3D12 UAV counters](https://learn.microsoft.com/en-us/windows/win32/direct3d12/uav-counters) · [Descriptor scan regression](../d3d12_xs/test_binding_uma_coherency.cpp)
 
 PCSH bit 21 records that a Compute shader performs no store or atomic through its SlotMemory page directory. The runtime still classifies writes through ordinary table, root and direct heap UAVs. It also preserves ordering for page-directory access and fault feedback. Older packages with bit 2 alone retain conservative write coverage. [Runtime Compute access classification](../d3d12_xs/translated/compute_resource_access.h) · [Transcoder PCSH schema](../../vicebox/tools/shader_cache_transcoder/README.md)
@@ -284,7 +282,7 @@ When a batch uses slot memory, the queue completes its readback-publication depe
 
 The two GPU snapshots establish which byte values changed. When a Shader stores the same value and the CPU concurrently changes that byte, the snapshots cannot recover the order of those writes. The queue's publication conflict checks continue to cover the recorded ranges. Leased publication omits title-VA dirty notifications because the VA can be remapped before a notification is delivered. Peers using the same native backing already see the GPU write. Physical dirty notification for separate sibling backings remains open. [Readback publication](../d3d12_xs/memory/scarlett_texture_readback.cpp)
 
-Targeted coverage in `d3d12_xs_binding_uma_coherency_test.exe` includes `--root-exact-lookup`, `--projected-buffer-view`, `--projected-pointer-view`, `--projected-uma`, `--projected-buffer-copy`, and `--physical-srv`. The projection registry is exercised with real native resources and GPU readback. Title-side shared allocation and remap retirement remain open. [Regression tests](../d3d12_xs/test_binding_uma_coherency.cpp) · [Audit status](audit/problem/README.md#资源身份与内存)
+Targeted coverage in `d3d12_xs_binding_uma_coherency_test.exe` includes `--root-exact-lookup`, `--projected-buffer-view`, `--projected-pointer-view`, `--projected-uma`, `--projected-buffer-copy`, and `--physical-srv`. The projection registry is exercised with real native resources and GPU readback. [Regression tests](../d3d12_xs/test_binding_uma_coherency.cpp)
 
 - `SetIndexBufferX` accepts GPU-only interior addresses when the registered
   buffer covers the complete index view. It keeps the same-base candidate
@@ -465,7 +463,7 @@ Targeted coverage in `d3d12_xs_binding_uma_coherency_test.exe` includes `--root-
   directory. Compute and Graphics share the same view-address and UAV-kind
   resolver instead of inspecting a second CPU descriptor token.
   Aligned read-only builder input addresses outside known native buffers are
-  recorded as packed-source candidates. The Victory-observed version-6 packed
+  recorded as packed-source candidates. The title-observed version-6 packed
   BLAS header (bottom-level and packed flags, nonzero 64-byte node count, at
   most 64 MiB) supplies an exact span instead of a guessed 256 KiB window.
   Submission rechecks the header, retries previously refused pages and pins
@@ -625,20 +623,6 @@ Targeted coverage in `d3d12_xs_binding_uma_coherency_test.exe` includes `--root-
   generation, DSV resource and descriptor, format, mip, array range and
   flags. The submission and PresentX entries record the queue and token
   match. The retirement entry records GPU fence completion before publishing.
-
-  With `PC_COMPAT_D3D12_INDIRECT_MESH_PROBE_GPU_DIR` and the raw capture
-  switch enabled, selected Terrain Mesh operations can additionally save
-  `gbuffer_fNNNN_pP_bS_{depth,stencil}.raw` immediately before the native
-  draw and `gbuffer_fNNNN_pP_aS_{depth,stencil}.raw` immediately afterwards.
-  A pair uses one snapshot index and one submission fence. Its record joins
-  to the Mesh trace on native list, recording generation and operation
-  ordinal. This requires a single-sample DSV selecting one array slice, with
-  tracked states for both planes. Each copy restores its plane's tracked
-  state. Draw captures reserve up to four samples per variant and 16 per
-  scene with up to 128 MiB of total staging per scene, including up to 48 MiB
-  for post-draw copies. The Mesh trace gives the result of each draw-boundary
-  capture request.
-
   For D32S8, depth is a little-endian float32. For D24S8, use the low 24
   bits of a little-endian 32-bit value and divide by 16777215. Both use a
   byte per pixel for the stencil plane. The DSV format determines the depth
@@ -651,97 +635,12 @@ Targeted coverage in `d3d12_xs_binding_uma_coherency_test.exe` includes `--root-
   program. With `PC_COMPAT_D3D12_INDIRECT_MESH_PROBE_STATS=1`, a supported
   desktop device records pipeline statistics for that one native draw on
   its direct command list. The same retirement readback publishes Mesh,
-  amplification, clipper and pixel counters in events 76–77.
-  For Mesh prefix `5dbc4bd373817984`,
-  `PC_COMPAT_D3D12_INDIRECT_MESH_PROBE_INPUTS=1` also records the bound
-  desktop CB0 words 8, 9, 13 and 14 for eligible commands without indirect
-  root constants. Event 79 samples title table 1 descriptor tokens at slots
-  1, 2 and 5. The offline reader joins them to event 78 and the Mesh statistics
-  by recording generation and operation. Published native SRV and CBV bytes
-  require separate GPU readback.
-  Event 75
-  records native UAV view bounds for selected cull and
-  instance-packing programs. The reader reports view ranges containing the
-  sampled X DWORD, with the recording or queue ordering it can establish.
-  The Terrain probe selects both Terrain variants against
-  `PC_COMPAT_D3D12_INDIRECT_MESH_PROBE_GPU_ROI` in native pixel coordinates.
-  It records all eligible raster binding snapshots on the requested frames
-  and can collect several single-record GPU probes in one native list.
-  A GPU sidecar is complete when every lane of the native X groups is
-  present. The current diagnostic binaries capture up to eight groups;
-  `sample-state=group-cap` identifies a larger draw.
-  `PC_COMPAT_D3D12_INDIRECT_MESH_PROBE_DSV_OPS` optionally limits the
-  paired DSV copies to up to eight comma-separated native operation ordinals
-  per list. Geometry sidecars keep their independent selection and budget.
-  Both DSV copies use the device resolved for the selected draw, including
-  when command recording borrows a cached device.
-  `PC_COMPAT_D3D12_INDIRECT_MESH_PROBE_STATIC_OPS=82,83,84,85` selects
-  static Mesh and pixel shader pair `5dbc4bd373817984/f66ef7959856e7fe`
-  on targeted scenes. This records the source X, GPU argument XYZ, pipeline
-  statistics, compact-list binding and optional paired DSV with the original
-  PSO. The static and Terrain captures share the existing capture limits.
-  `PC_COMPAT_D3D12_INDIRECT_MESH_PROBE_STATIC_BATCH=1` follows the same Mesh
-  shader across pixel shaders in the selected scene frames. It reserves up
-  to 512 GPU samples per frame for eligible single-record draws. Use explicit
-  `DSV_OPS` ordinals to request paired depth/stencil snapshots in this mode.
-  The capture records quota and unsupported-signature outcomes separately.
-  `PC_COMPAT_D3D12_TERRAIN_PACK_PROBE=1` also captures PackInstances inputs,
-  original store operands and GPU rereads of the resolved UAVs. The view
-  records include the native format, flags, structure stride and element range. The
-  active Terrain slot-86 branch and its DWORD offset both come from
-  zero-based CB0[13]. Match the exact native view offset and a recorded
-  execution dependency before identifying a producer.
-  With `PC_COMPAT_D3D12_TERRAIN_PACK_SOURCE=1`, selected Pack recordings
-  sample the CPU bytes from the published slot0 SRV before table refresh.
-  `terrain-pack-cpu-source` joins the sample to the existing list, generation
-  and operation. It reports the verified title binding, native range and CPU
-  alias. A replaced or ambiguous registration leaves the sample unavailable.
-  Each target allows up to 64 CPU samples of 8 KiB each.
-  `PC_COMPAT_D3D12_TERRAIN_PACK_STAGING_NATIVE` selects a binding token and
-  half-open native byte range, such as `1,0x5b00000,0x6e00000`. The range is
-  relative to the buffer and follows a relocated title address. The legacy
-  `PC_COMPAT_D3D12_TERRAIN_PACK_STAGING_TITLE` selects a title start and byte
-  length when there is no valid native selector. The prologue clips each
-  actual UPLOAD copy to the selected range and splits the overlap into files
-  of at most 256 KiB. One file can serve overlapping targets. Each record
-  carries the original and clipped offsets, binding token, actual bytes
-  written and submitted queue fence.
-  `PC_COMPAT_D3D12_TERRAIN_PACK_STAGING_PREROLL` defaults to 16 preceding
-  scenes and accepts values from 0 through 32. Each native submission can
-  snapshot up to 4 MiB. Each target can use up to 4096 slices and 64 MiB by
-  default. `PC_COMPAT_D3D12_TERRAIN_PACK_STAGING_TARGET_MIB` accepts 1 through
-  128 MiB. A staging-limit record reports the first gap of each kind. Use the
-  archive to confirm the copy-to-Pack order before comparing bytes. The
-  staging window can include uploads earlier than the sync archive opens.
-  With ViceBox's `PC_COMPAT_VICEBOX_PACK_CLWB_TRACE=1`, the selected CPU-source
-  events also report the QPC timestamp and recording thread. Use
-  `python tools/verify_pack_writeback.py <capture-dir> <scene> ...` to find
-  the immediately preceding title writeback for each sampled address on that
-  thread. It verifies the writer's payload hash and writeback length against the
-  full view. Then use `python tools/join_pack_protection.py <run-dir> <scene> ...`
-  to compare the ownership ranges against the CPU/GPU data from the raw capture.
-  `PC_COMPAT_VICEBOX_PACK_CLWB_UPLOAD=1` enables explicit Pack source
-  uploads independently of frame capture. The ViceBox manifest enables it
-  for the verified title build. The title adapter takes a
-  same-thread snapshot at the verified CLWB sites. The consumer checks the
-  full published R32_UINT view, the shader's descriptor offset, the active
-  lane count and mapping identity. It records only the active DWORD prefix
-  immediately before the native dispatch. The command list retains its
-  staging bytes and the exact backing lease through submission and replay.
-  The ordinary UMA ownership and page-hash decisions still run.
-  Run `tools/verify_scene_capture.ts` for each requested scene and attach
-  its JSON result beside the raw files. A short write, a missing or capped
-  archive, an incomplete draw, or ambiguous producer provenance produces
-  a failed completeness check. For a validated draw,
-  `tools/analyze_terrain_coverage.ts` compares projected interior samples
-  with the captured pre-draw depth and stencil and the actual before/after
-  plane differences.
-  The ranges describe potential shader writes. The Hi-Z binding trace
-  includes UAV views recovered from the bound table lease. Command conversion
-  still enforces input and per-record limits with diagnostics off.
-  These protections can suppress legitimate oversized work; they do not
-  correct a bad producer or certify rendered output. Oversized console
-  grids and DispatchMeshX amplification payloads still require a
+  amplification, clipper and pixel counters in events 76-77.
+  The Hi-Z binding trace includes UAV views recovered from the bound table
+  lease. Command conversion still enforces input and per-record limits with
+  diagnostics off. These protections can suppress legitimate oversized work;
+  they do not correct a bad producer or certify rendered output. Oversized
+  console grids and DispatchMeshX amplification payloads still require a
   shader-aware translation.
 - PCSH slot-memory compute shaders can be compiled during device setup.
   Dispatch requires a populated GPU page directory and a retained descriptor

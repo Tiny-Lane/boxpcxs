@@ -84,8 +84,6 @@ Title-specific adapter repositories integrate without modifying this repository:
 - [STATUS_MATRIX.md](STATUS_MATRIX.md) -- module-by-module export, build, and test matrix
 - [docs/D3D12_INTEGRATION.md](docs/D3D12_INTEGRATION.md) -- D3D12 build and launch integration
 - [ABI verification](docs/D3D12_INTEGRATION.md#abi-verification) -- independent SDK and runtime controls
-- [Historical audit archive](docs/audit/HISTORICAL_AUDITS_20261203-05.zip) -- past ABI, performance and integration evidence with per-report SHA-256 checksums
-- [Rendering audit](docs/audit/RENDERING_AUDIT_20261205.md) -- graphics findings, historical evidence, and capture points for unresolved title issues
 
 ## Companion Repositories
 

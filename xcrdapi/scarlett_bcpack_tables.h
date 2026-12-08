@@ -519,7 +519,7 @@ inline constexpr uint16_t kBc7S15Lut[32][16] = {
 };
 
 // BC7 256-slot endpoint ring presets (8 bytes per slot; replicated to 22 slots: r + r + r[0..5]).
-// Dictionary constants cross-checked against the local Victory format table
+// Dictionary constants cross-checked against the Scarlett BCPack format table
 // and SDK-decoded archive requests; do not round or zero populated entries.
 inline constexpr uint8_t kBc7PresetEp8[256][8] = {
     {0u,0u,0u,0u,0u,0u,0u,0u}, {127u,127u,126u,126u,86u,62u,254u,254u},
@@ -916,7 +916,7 @@ inline constexpr uint8_t kBc7PresetIdx[256][16] = {
 
 // BC6H 256-slot hardware ring presets (W:16b raw unreversed, X:10b, Y/Z:6b, IDX:4b MSB-aligned; m11_yz=keep).
 // BCPack format dictionary in the decoder's raw, left-aligned representation.
-// Values cross-checked against Victory's format-constant dictionary; SDK
+// Values cross-checked against the Scarlett BCPack format-constant dictionary; SDK
 // differential tests are the acceptance gate for any decoder policy change.
 inline constexpr Bc6hPreset kBc6hPresets[256] = {
     {{32768u,32768u,32768u},{512u,512u,512u},{32u,32u,32u},{32u,32u,32u},{8u,8u,8u,8u,8u,8u,8u,8u,8u,8u,8u,8u,8u,8u,8u,8u}},
