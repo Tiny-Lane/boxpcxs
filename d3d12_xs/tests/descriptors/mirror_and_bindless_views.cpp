@@ -1,5 +1,6 @@
 #include "../integration/uma_coherency_common.h"
 #include "crit1_mirror_eviction_oracle.h"
+#include "placed_texture_view_aba_oracle.h"
 
 // Behavioral coverage: sparse mirror record slots, lazy direct-visible view
 // materialization, mirrored CBV index & RO-guard sync, mirrored heap WriteWatch
@@ -4246,6 +4247,10 @@ void RegisterMirrorAndBindlessViewsCases(std::vector<pc_compat::test_runner::Cas
         "mirror-pending-raw-lease-eviction", "descriptors", "mirror", kDepGpu, true, true, false,
         "Pending raw active lease eviction",
         []() { return RunPendingRawActiveLeaseEviction(); }));
+    cases.push_back(MakeCaseSpec(
+        "placed-texture-view-aba", "descriptors", "mirror,tables", kDepGpu, true, true, false,
+        "Same-VA placed texture SRV/UAV replacement with an in-flight GPU list",
+        &RunPlacedTextureViewAba));
     cases.push_back(MakeCaseSpec(
         "mirror-concurrent-wide-table-publication", "descriptors", "mirror,tables", kDepGpu, true, true, false,
         "Concurrent wide descriptor table publication",
