@@ -2029,22 +2029,6 @@ private:
         return hr;
     }
 
-    // Optional P1-M4 SparseBuffer (Class::Positions, 1 MiB chunks) for stable-GPU-VA RT hit positions.
-    std::shared_ptr<pc_compat::memory::SparseBuffer> EnsurePositionsPool(uint64_t totalBytes) noexcept
-    {
-        std::lock_guard<std::mutex> lock(initMutex_);
-        if (!device_ || totalBytes == 0ull) return nullptr;
-        if (!positionsPool_) {
-            positionsPool_ = pc_compat::memory::SparseBuffer::Create(
-                device_.Get(),
-                totalBytes,
-                pc_compat::memory::SparseBufferClass::Positions,
-                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_COMMON);
-        }
-        return positionsPool_;
-    }
-
     void StoreAsLocked(uint64_t consoleVa, std::shared_ptr<HostAsEntry> entry) noexcept
     {
         const bool isBlas = entry && !entry->isTlas;
@@ -2316,7 +2300,6 @@ private:
         uploadLeasePool_.Clear();
         tlasLeasePool_.Clear();
         asSlabPool_.Clear();
-        positionsPool_.reset();
         if (prevDev && !pool_core::IsProcessShuttingDown()) {
             static_cast<void>(pc_compat::memory::CardBufferHeapPool::Instance().TrimEmptyHeaps(prevDev, 0u));
         }
@@ -3501,7 +3484,6 @@ private:
     BufferLeasePool uploadLeasePool_;
     BufferLeasePool tlasLeasePool_;
     pc_compat::memory::AsSlabPool asSlabPool_;
-    std::shared_ptr<pc_compat::memory::SparseBuffer> positionsPool_;
 
     mutable std::shared_mutex asMutex_;
     std::unordered_map<uint64_t, std::shared_ptr<HostAsEntry>> asMap_;
