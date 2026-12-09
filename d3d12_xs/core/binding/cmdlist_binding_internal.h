@@ -86,6 +86,9 @@ struct TextureViewAccess {
     UINT sliceCount = UINT_MAX;
     UINT plane = 0;
     bool write = false;
+    DXGI_FORMAT uavFormat = DXGI_FORMAT_UNKNOWN;
+    // Texture3D W slices are independent of the subresource array index.
+    UINT firstW = 0u;
 };
 
 struct AliasTableAccess {

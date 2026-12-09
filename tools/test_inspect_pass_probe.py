@@ -59,6 +59,26 @@ class ProbeEvidence(unittest.TestCase):
         self.assertEqual((r["present_confirmations"], r["gbuffer_records"], r["probes"]), (1, 1, []))
         self.assertFalse(self.report(sidecar=(RECORD, SUBMIT))["probes"][0]["present_matched"])
 
+    def test_compute_requires_complete_native_raw_slice(self):
+        phase = "translated-compute-post"
+        meta = META.replace("seq=0", "seq=14 schema=2 scene=84").replace("command-list-close", phase)
+        target = (f"seq=14 schema=2 scene=84 present=8722 phase={phase} tag=uav_volume size=1x1 saved=1 "
+                  "source-resource=0xD1 subresource=0 binding-token=11 write-epoch=12 shader=0x42 "
+                  "source-depth=3 source-z=2 pixel-bytes=4 raw-saved=1 raw-bytes=4")
+        path = self.root / "pass_f0084_p8722_s14_uav_volume.bmp"
+        path.write_bytes((self.root / "pass_f0084_s00_gb_rt0.bmp").read_bytes())
+        raw = path.with_suffix(".raw")
+        raw.write_bytes(bytes(4))
+        probe, = self.report(probes=(meta, target))["probes"]
+        self.assertTrue(probe["present_matched"], probe)
+        self.assertEqual(probe["targets"][0]["raw-file"], raw.name)
+        invalid = target.replace("source-z=2", "source-z=3")
+        probe, = self.report(probes=(meta, invalid))["probes"]
+        self.assertFalse(probe["present_matched"], probe)
+        raw.write_bytes(bytes(3))
+        probe, = self.report(probes=(meta, target))["probes"]
+        self.assertFalse(probe["present_matched"], probe)
+
     def test_replay_device_removal_unfinished_or_nonunique_capture(self):
         for original, wrong in (("submissions=1", "submissions=2"), ("submissions=1", "submissions=0"),
                                 ("completed=45045", "completed=18446744073709551615"),

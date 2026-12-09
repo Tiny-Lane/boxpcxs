@@ -1,14 +1,16 @@
-// Headless native fixture for the production Close probe's RTV mip selection,
+// Headless native fixture for production RTV, depth and UAV probe footprints,
 // readback and retirement. The synthetic bucket is not a PresentX event.
 #include "../d3d12_xs/tests/fixtures/buffer_readback_fixture.h"
 #include "../d3d12_xs/scarlett_present_capture.h"
 
 #include <array>
+#include <bit>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -130,6 +132,85 @@ void CheckSidecar(const std::filesystem::path& output)
     Require(retired == std::array{1u, 1u} && saved == std::array{1u, 1u},
             "both independent probes were published once after fence retirement");
 }
+
+ComPtr<ID3D12Resource> SeedTexture(ID3D12Device& device, ID3D12GraphicsCommandList& commands,
+    const D3D12_RESOURCE_DESC& desc, UINT subresource, std::span<const UINT> texels,
+    D3D12_RESOURCE_STATES finalState, ComPtr<ID3D12Resource>& upload)
+{
+    const auto heap = fixtures::HeapProps(D3D12_HEAP_TYPE_DEFAULT);
+    ComPtr<ID3D12Resource> resource;
+    Require(SUCCEEDED(device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(resource.GetAddressOf()))), "create numeric texture");
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+    UINT rows = 0u;
+    UINT64 bytes = 0ull, rowBytes = 0ull;
+    device.GetCopyableFootprints(&desc, subresource, 1u, 0ull, &fp, &rows, &rowBytes, &bytes);
+    const auto& f = fp.Footprint;
+    Require(bytes != UINT64_MAX && rowBytes == UINT64{f.Width} * sizeof(UINT) &&
+        texels.size() == size_t{f.Width} * rows * f.Depth, "produce one exact native upload footprint");
+    std::vector<std::byte> payload(static_cast<size_t>(bytes));
+    for (UINT z = 0u; z < f.Depth; ++z) {
+        for (UINT y = 0u; y < rows; ++y) {
+            const size_t row = size_t{z} * rows + y;
+            std::memcpy(payload.data() + fp.Offset + row * f.RowPitch, texels.data() + row * f.Width,
+                static_cast<size_t>(rowBytes));
+        }
+    }
+    Require(SUCCEEDED(fixtures::CreateSeededUploadBuffer(&device, payload, upload)), "seed the upload footprint");
+    D3D12_TEXTURE_COPY_LOCATION source{}, target{};
+    source.pResource = upload.Get();
+    source.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    source.PlacedFootprint = fp;
+    target.pResource = resource.Get();
+    target.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    target.SubresourceIndex = subresource;
+    commands.CopyTextureRegion(&target, 0u, 0u, 0u, &source, nullptr);
+    const auto restore = fixtures::TransitionBarrier(resource.Get(), D3D12_RESOURCE_STATE_COPY_DEST, finalState, subresource);
+    commands.ResourceBarrier(1u, &restore);
+    return resource;
+}
+
+void CheckComputeRaw(const std::filesystem::path& output, const wchar_t* file, std::span<const UINT> expected)
+{
+    const auto raw = output / file;
+    Require(std::filesystem::file_size(raw) == expected.size_bytes(), "raw data has tight native texels");
+    std::vector<UINT> actual(expected.size());
+    std::ifstream stream(raw, std::ios::binary);
+    Require(static_cast<bool>(stream.read(reinterpret_cast<char*>(actual.data()),
+                static_cast<std::streamsize>(expected.size_bytes()))) &&
+            std::equal(actual.begin(), actual.end(), expected.begin()), "read exactly the selected native texels");
+}
+
+void CheckNumericSidecar(const std::filesystem::path& output)
+{
+    std::ifstream stream(output / L"pass_probe_f0001.txt");
+    std::string row;
+    bool depth = false, exposure = false, rgb9e5 = false, array = false, volume = false;
+    while (std::getline(stream, row)) {
+        if (row.find(" saved=1 ") == std::string::npos) continue;
+        if (row.find(" tag=gb_depth size=1x1 ") != std::string::npos) {
+            const auto value = row.find(" mean=");
+            Require(value != std::string::npos && std::fabs(std::stod(row.substr(value + 6u)) - 0.25) < 1e-6,
+                "D24 depth is decoded as UNORM24 instead of R32 float or stencil");
+            depth = true;
+        } else if (row.find(" tag=fsr_in size=1x1 ") != std::string::npos) {
+            rgb9e5 = row.find(" mean=0.25,0.5,1 ") != std::string::npos;
+        } else if (row.find(" tag=fsr_out size=1x1 ") != std::string::npos) {
+            const auto value = row.find(" mean=");
+            Require(value != std::string::npos && std::fabs(std::stod(row.substr(value + 6u)) - 1e-7) < 1e-13,
+                "1x1 float statistics retain small nonzero exposure values");
+            exposure = true;
+        } else if (row.find(" tag=uav_small size=1x1 ") != std::string::npos) {
+            array = row.find(" mean=4047700873,4047700873,4047700873 ") != std::string::npos &&
+                row.find(" binding-token=11 write-epoch=12 shader=0x42 ") != std::string::npos &&
+                row.ends_with(" raw-saved=1 raw-bytes=4 subresource=1");
+        } else if (row.find(" tag=uav_volume size=2x2 ") != std::string::npos) {
+            volume = row.find(" source-depth=3 source-z=2 pixel-bytes=4 ") != std::string::npos &&
+                row.ends_with(" raw-saved=1 raw-bytes=16 subresource=0");
+        }
+    }
+    Require(depth && exposure && rgb9e5 && array && volume, "numeric sidecars identify all completed samples");
+}
 } // namespace
 
 int wmain(int argc, wchar_t** argv)
@@ -201,6 +282,54 @@ int wmain(int argc, wchar_t** argv)
         Require(leases[mip] != nullptr, "production probe recorded a readback");
     }
 
+    const UINT rgbWord = (16u << 27u) | (256u << 18u) | (128u << 9u) | 64u;
+    const UINT exposureWord = std::bit_cast<UINT>(1e-7f);
+    const UINT arrayWord = 4047700873u;
+    const std::array<UINT, 12> volumeWords{1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u};
+    auto volumeDesc = fixtures::Texture2DDesc(2u, 2u, DXGI_FORMAT_R32_UINT, 1u, 3u,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    volumeDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    std::array<ComPtr<ID3D12Resource>, 4> uploads;
+    const auto rgb = SeedTexture(*device, *commands.Get(),
+        fixtures::Texture2DDesc(1u, 1u, DXGI_FORMAT_R9G9B9E5_SHAREDEXP), 0u, {&rgbWord, 1u},
+        D3D12_RESOURCE_STATE_COMMON, uploads[0]);
+    const auto exposure = SeedTexture(*device, *commands.Get(),
+        fixtures::Texture2DDesc(1u, 1u, DXGI_FORMAT_R32_FLOAT), 0u, {&exposureWord, 1u},
+        D3D12_RESOURCE_STATE_COMMON, uploads[1]);
+    const auto array = SeedTexture(*device, *commands.Get(),
+        fixtures::Texture2DDesc(1u, 1u, DXGI_FORMAT_R32_UINT, 1u, 2u, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+        1u, {&arrayWord, 1u}, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, uploads[2]);
+    const auto volume = SeedTexture(*device, *commands.Get(), volumeDesc, 0u, volumeWords,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS, uploads[3]);
+
+    ComPtr<ID3D12DescriptorHeap> dsvHeap;
+    ComPtr<ID3D12Resource> depth;
+    const auto depthDesc = fixtures::Texture2DDesc(1u, 1u, DXGI_FORMAT_D24_UNORM_S8_UINT,
+        1u, 1u, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+    dh.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+    dh.NumDescriptors = 1u;
+    Require(SUCCEEDED(device->CreateDescriptorHeap(&dh, IID_PPV_ARGS(dsvHeap.GetAddressOf()))) &&
+            SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &depthDesc,
+                D3D12_RESOURCE_STATE_DEPTH_WRITE, nullptr, IID_PPV_ARGS(depth.GetAddressOf()))),
+        "a genuine single-texel D24S8 depth target");
+    const auto dsv = dsvHeap->GetCPUDescriptorHandleForHeapStart();
+    device->CreateDepthStencilView(depth.Get(), nullptr, dsv);
+    commands->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 0.25f, 165u, 0u, nullptr);
+    const auto depthRest = fixtures::TransitionBarrier(depth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COMMON);
+    commands->ResourceBarrier(1u, &depthRest);
+
+    std::array<ComPtr<IUnknown>, 4> numericLeases{
+        Probe::TryRecordExternalUpscale(device, commands.Get(), kFixtureBucket, rgb.Get(), exposure.Get(), DXGI_FORMAT_R32_FLOAT),
+        Probe::TryRecordClosePass(device, commands.Get(), kFixtureBucket, 0u, 2u,
+            exposure.Get(), DXGI_FORMAT_R32_FLOAT, 0u, depth.Get(), DXGI_FORMAT_D24_UNORM_S8_UINT, 0u),
+        Probe::TryRecordComputeTarget(*device, *commands.Get(), kFixtureBucket, *array.Get(), DXGI_FORMAT_R32_UINT,
+            1u, 0u, false, 11ull, 12ull, 0x42ull),
+        Probe::TryRecordComputeTarget(*device, *commands.Get(), kFixtureBucket, *volume.Get(), DXGI_FORMAT_R32_UINT,
+            0u, 2u, true, 21ull, 22ull, 0x43ull),
+    };
+    Require(std::all_of(numericLeases.begin(), numericLeases.end(), [](const auto& lease) { return lease != nullptr; }),
+        "record each small, depth, array and volume probe");
+
     Require(SUCCEEDED(commands->Close()), "native list closes");
     ID3D12CommandList* const lists[]{commands.Get()};
     queue->ExecuteCommandLists(1u, lists);
@@ -209,6 +338,10 @@ int wmain(int argc, wchar_t** argv)
         // Zero title token / submit bucket: never assert a successful PresentX.
         Require(Probe::TryStampFence(lease.Get(), fence.Get(), kFenceValue, {}, queue.Get()),
                 "stamp actual queue and retired submission value on each lease");
+    }
+    for (const auto& lease : numericLeases) {
+        Require(Probe::TryStampFence(lease.Get(), fence.Get(), kFenceValue, {}, queue.Get()),
+            "stamp actual queue and retired submission value on numeric lease");
     }
     Require(SUCCEEDED(fixtures::WaitForNativeFence(fence.Get(), kFenceValue, 10000u, nullptr, device)) &&
             fence->GetCompletedValue() == kFenceValue,
@@ -221,5 +354,10 @@ int wmain(int argc, wchar_t** argv)
     }
     CheckSidecar(output);
     std::puts("PASS: native red mip0 and green mip1 probe copied and retired on one real fence");
+    for (auto& lease : numericLeases) lease.Reset();
+    CheckComputeRaw(output, L"pass_f0001_p1_s12_uav_small.raw", {&arrayWord, 1u});
+    CheckComputeRaw(output, L"pass_f0001_p1_s14_uav_volume.raw", std::span{volumeWords}.last(4u));
+    CheckNumericSidecar(output);
+    std::puts("PASS: native 1x1 float, RGB9E5, D24S8, R32_UINT array and selected volume slice");
     return 0;
 }

@@ -1271,10 +1271,13 @@ inline constexpr GUID kScarlettPassProbeLeaseIid = {
 // G-Buffer/Present capture dir). Only configured scenes can allocate readbacks.
 struct ScarlettPassProbeCapture final {
     static constexpr UINT kMaxTargetFrames = 16u;
-    static constexpr UINT kMaxProbesPerFrame = 12u;
     static constexpr UINT kExternalProbeSlots = 2u;
-    static constexpr UINT kCloseProbeSlots = kMaxProbesPerFrame - kExternalProbeSlots;
-    enum class ProbeKind { Close, External };
+    static constexpr UINT kCloseProbeSlots = 10u;
+    static constexpr UINT kSmallComputeSlots = 2u;
+    static constexpr UINT kVolumeComputeSlots = 2u;
+    static constexpr UINT kFirstComputeSlot = kCloseProbeSlots + kExternalProbeSlots;
+    static constexpr UINT kMaxProbesPerFrame = kFirstComputeSlot + kSmallComputeSlots + kVolumeComputeSlots;
+    enum class ProbeKind { Close, External, SmallCompute, VolumeCompute };
 
     struct FrameConfig {
         std::array<UINT, kMaxTargetFrames> frames{};
@@ -1339,24 +1342,53 @@ struct ScarlettPassProbeCapture final {
         return IsEnabled() && FrameSlot(scene) < kMaxTargetFrames;
     }
 
+    static bool WantsComputeTargets() noexcept {
+        static const bool enabled = []() noexcept {
+            wchar_t raw[2]{};
+            return GetEnvironmentVariableW(L"PC_COMPAT_D3D12_PASS_PROBE_COMPUTE", raw,
+                static_cast<DWORD>(std::size(raw))) == 1u && raw[0] == L'1';
+        }();
+        return enabled && IsEnabled();
+    }
+
     static UINT ReserveProbe(ScarlettCaptureFrame frame, ProbeKind kind) noexcept {
         const UINT slot = FrameSlot(frame.scene);
         if (!frame.present || slot >= kMaxTargetFrames || !OutputDir()) return kMaxProbesPerFrame;
 
-        // Keep the original per-scene readback cap. Close must not exhaust the
-        // two reserved external-pair slots, regardless of recording order.
+        // Diagnostics have independent budgets. Compute targets cannot consume
+        // the existing scene's close or external-pair slots.
         struct Counters {
             std::atomic<UINT> close{0u};
             std::atomic<UINT> external{0u};
+            std::atomic<UINT> smallCompute{0u};
+            std::atomic<UINT> volumeCompute{0u};
         };
         static std::array<Counters, kMaxTargetFrames> counters{};
-        const bool external = kind == ProbeKind::External;
-        auto& used = external ? counters[slot].external : counters[slot].close;
-        const UINT limit = external ? kExternalProbeSlots : kCloseProbeSlots;
-        UINT next = used.load(std::memory_order_relaxed);
+        auto& counter = counters[slot];
+        std::atomic<UINT>* used = &counter.close;
+        UINT first = 0u, limit = kCloseProbeSlots;
+        switch (kind) {
+        case ProbeKind::Close: break;
+        case ProbeKind::External:
+            used = &counter.external;
+            first = kCloseProbeSlots;
+            limit = kExternalProbeSlots;
+            break;
+        case ProbeKind::SmallCompute:
+            used = &counter.smallCompute;
+            first = kFirstComputeSlot;
+            limit = kSmallComputeSlots;
+            break;
+        case ProbeKind::VolumeCompute:
+            used = &counter.volumeCompute;
+            first = kFirstComputeSlot + kSmallComputeSlots;
+            limit = kVolumeComputeSlots;
+            break;
+        }
+        UINT next = used->load(std::memory_order_relaxed);
         while (next < limit) {
-            if (used.compare_exchange_weak(next, next + 1u, std::memory_order_relaxed)) {
-                return (external ? kCloseProbeSlots : 0u) + next;
+            if (used->compare_exchange_weak(next, next + 1u, std::memory_order_relaxed)) {
+                return first + next;
             }
         }
         return kMaxProbesPerFrame;
@@ -1396,7 +1428,13 @@ struct ScarlettPassProbeCapture final {
         DXGI_FORMAT resFmt = DXGI_FORMAT_UNKNOWN;
         DXGI_FORMAT viewFmt = DXGI_FORMAT_UNKNOWN;
         UINT64 bytes = 0ull;
+        UINT64 sourceBindingToken = 0ull;
+        UINT64 sourceWriteEpoch = 0ull;
+        UINT64 shader = 0ull;
         UINT subresource = 0u;
+        UINT pixelBytes = 0u;
+        UINT sourceDepth = 1u;
+        UINT sourceZ = 0u;
         const char* tag = "";
         bool isDepth = false;
     };
@@ -1470,6 +1508,15 @@ struct ScarlettPassProbeCapture final {
                 return;
             }
             const auto* base = static_cast<const uint8_t*>(mapped) + t.fp.Offset;
+            present_capture_detail::ArtifactWriteResult raw{};
+            if (probeSeq >= kFirstComputeSlot) {
+                wchar_t path[560]{};
+                const int n = swprintf_s(path, L"%ls\\pass_f%04u_p%llu_s%02u_%hs.raw",
+                    OutputDir(), frame.scene, frame.present, probeSeq, t.tag);
+                // Store the selected slice's native texel words without row padding.
+                raw = present_capture_detail::WriteArtifact(n > 0 ? path : nullptr, nullptr, 0u,
+                    base, h, stride, w * t.pixelBytes);
+            }
             const UINT ow = (std::min)(w, ScarlettPresentCapture::MaxOutputWidth());
             const UINT oh = (std::max)(1u, static_cast<UINT>((UINT64{h} * ow) / (std::max)(w, 1u)));
             const UINT rowStride = (ow * 3u + 3u) & ~3u;
@@ -1486,21 +1533,27 @@ struct ScarlettPassProbeCapture final {
                                   fpFmt == DXGI_FORMAT_R10G10B10A2_UNORM);
             const bool isBgra = (ef == DXGI_FORMAT_B8G8R8A8_UNORM || ef == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
                                  fpFmt == DXGI_FORMAT_B8G8R8A8_UNORM || fpFmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
-            const bool isR32F = (fpFmt == DXGI_FORMAT_R32_FLOAT || fpFmt == DXGI_FORMAT_R32_TYPELESS ||
-                                 fpFmt == DXGI_FORMAT_D32_FLOAT);
-            const bool isD32S8 = (fpFmt == DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS ||
-                                  fpFmt == DXGI_FORMAT_D32_FLOAT_S8X24_UINT ||
-                                  fpFmt == DXGI_FORMAT_R32G8X24_TYPELESS);
+            const bool isRgb9e5 = ef == DXGI_FORMAT_R9G9B9E5_SHAREDEXP ||
+                (ef == DXGI_FORMAT_R32_UINT && t.resFmt == DXGI_FORMAT_R9G9B9E5_SHAREDEXP);
+            const bool isUint = ef == DXGI_FORMAT_R32_UINT && !isRgb9e5;
+            // Native D24S8 and D32S8 can return the same R32_TYPELESS footprint.
+            const bool isD24 = t.isDepth && (IsDepth24(ef) || IsDepth24(t.resFmt) || IsDepth24(fpFmt));
+            const bool isR32F = !isD24 && !isRgb9e5 && !isUint &&
+                (ef == DXGI_FORMAT_R32_FLOAT || ef == DXGI_FORMAT_D32_FLOAT ||
+                 fpFmt == DXGI_FORMAT_R32_FLOAT || fpFmt == DXGI_FORMAT_R32_TYPELESS ||
+                 fpFmt == DXGI_FORMAT_D32_FLOAT || fpFmt == DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS ||
+                 fpFmt == DXGI_FORMAT_D32_FLOAT_S8X24_UINT || fpFmt == DXGI_FORMAT_R32G8X24_TYPELESS);
             const bool isD16 = (fpFmt == DXGI_FORMAT_R16_UNORM || fpFmt == DXGI_FORMAT_D16_UNORM ||
                                 fpFmt == DXGI_FORMAT_R16_TYPELESS);
-            const UINT bpp = (isFp16x4 || isD32S8) ? 8u : (isD16 ? 2u : 4u);
+            const UINT bpp = t.pixelBytes;
 
             double sum[3]{};
-            double minV[3]{1e30, 1e30, 1e30};
-            double maxV[3]{-1e30, -1e30, -1e30};
+            constexpr double infinity = std::numeric_limits<double>::infinity();
+            double minV[3]{infinity, infinity, infinity};
+            double maxV[3]{-infinity, -infinity, -infinity};
             uint64_t nzCnt = 0ull, zeroCnt = 0ull, ditherLowCnt = 0ull;
             uint64_t nanCnt = 0ull, infCnt = 0ull, negCnt = 0ull;
-            const bool isHdrFloat = isFp16x4 || is111110 || isR32F || isD32S8;
+            const bool isNumeric = isFp16x4 || is111110 || isR32F || isD24 || isD16 || isRgb9e5 || isUint;
 
             for (UINT y = 0u; y < oh; ++y) {
                 const auto* row = base + ((UINT64(y) * h) / oh) * stride;
@@ -1509,6 +1562,7 @@ struct ScarlettPassProbeCapture final {
                     const auto* p = row + UINT64(bpp) * ((UINT64(x) * w) / ow);
                     float c[3]{0.0f, 0.0f, 0.0f};
                     uint8_t u8[3]{0u, 0u, 0u};
+                    UINT rawUint = 0u;
                     if (isFp16x4) {
                         uint16_t h4[4]{};
                         std::memcpy(h4, p, sizeof(h4));
@@ -1536,12 +1590,30 @@ struct ScarlettPassProbeCapture final {
                         u8[0] = present_capture_detail::ToneMapToU8(c[0]);
                         u8[1] = present_capture_detail::ToneMapToU8(c[1]);
                         u8[2] = present_capture_detail::ToneMapToU8(c[2]);
-                    } else if (isR32F || isD32S8) {
+                    } else if (isRgb9e5) {
+                        UINT packed = 0u;
+                        std::memcpy(&packed, p, sizeof(packed));
+                        const float scale = std::ldexp(1.0f, static_cast<int>(packed >> 27u) - 24);
+                        for (UINT k = 0u; k < 3u; ++k) {
+                            c[k] = static_cast<float>((packed >> (9u * k)) & 0x1ffu) * scale;
+                            u8[k] = present_capture_detail::ToneMapToU8(c[k]);
+                        }
+                    } else if (isUint) {
+                        std::memcpy(&rawUint, p, sizeof(rawUint));
+                        c[0] = c[1] = c[2] = static_cast<float>(rawUint);
+                        u8[0] = u8[1] = u8[2] = static_cast<uint8_t>((std::min)(rawUint, 255u));
+                    } else if (isR32F || isD24) {
                         float d = 0.0f;
-                        std::memcpy(&d, p, sizeof(d));
+                        if (isD24) {
+                            UINT packed = 0u;
+                            std::memcpy(&packed, p, sizeof(packed));
+                            d = static_cast<float>(packed & 0x00ffffffu) / 16777215.0f;
+                        } else {
+                            std::memcpy(&d, p, sizeof(d));
+                        }
                         c[0] = c[1] = c[2] = d;
                         const uint8_t g = std::isfinite(d)
-                            ? static_cast<uint8_t>((std::min)((std::max)(static_cast<int>(d * 255.0f + 0.5f), 0), 255))
+                            ? static_cast<uint8_t>(std::clamp(d, 0.0f, 1.0f) * 255.0f + 0.5f)
                             : 0u;
                         u8[0] = u8[1] = u8[2] = g;
                     } else if (isD16) {
@@ -1577,17 +1649,18 @@ struct ScarlettPassProbeCapture final {
                         else if (std::isinf(c[k])) anyInf = true;
                         else {
                             if (c[k] < 0.0f) anyNeg = true;
-                            sum[k] += static_cast<double>(c[k]);
-                            if (c[k] < minV[k]) minV[k] = c[k];
-                            if (c[k] > maxV[k]) maxV[k] = c[k];
+                            const double value = isUint ? static_cast<double>(rawUint) : static_cast<double>(c[k]);
+                            sum[k] += value;
+                            if (value < minV[k]) minV[k] = value;
+                            if (value > maxV[k]) maxV[k] = value;
                         }
                     }
                     if (anyNan) ++nanCnt;
                     if (anyInf) ++infCnt;
                     if (anyNeg) ++negCnt;
-                    if (isHdrFloat) {
+                    if (isNumeric) {
                         const bool isNz = !anyNan && !anyInf &&
-                            (std::fabs(c[0]) > 1e-6f || std::fabs(c[1]) > 1e-6f || std::fabs(c[2]) > 1e-6f);
+                            (c[0] != 0.0f || c[1] != 0.0f || c[2] != 0.0f);
                         if (isNz) ++nzCnt;
                         else if (!anyNan && !anyInf) ++zeroCnt;
                     } else {
@@ -1614,12 +1687,12 @@ struct ScarlettPassProbeCapture final {
             const double cnt = static_cast<double>(UINT64(ow) * oh);
             const double validCnt = (cnt > static_cast<double>(nanCnt + infCnt))
                 ? (cnt - static_cast<double>(nanCnt + infCnt)) : 1.0;
-            const double m0 = (minV[0] < 1e29) ? minV[0] : 0.0;
-            const double m1 = (minV[1] < 1e29) ? minV[1] : 0.0;
-            const double m2 = (minV[2] < 1e29) ? minV[2] : 0.0;
-            const double x0 = (maxV[0] > -1e29) ? maxV[0] : 0.0;
-            const double x1 = (maxV[1] > -1e29) ? maxV[1] : 0.0;
-            const double x2 = (maxV[2] > -1e29) ? maxV[2] : 0.0;
+            const double m0 = std::isfinite(minV[0]) ? minV[0] : 0.0;
+            const double m1 = std::isfinite(minV[1]) ? minV[1] : 0.0;
+            const double m2 = std::isfinite(minV[2]) ? minV[2] : 0.0;
+            const double x0 = std::isfinite(maxV[0]) ? maxV[0] : 0.0;
+            const double x1 = std::isfinite(maxV[1]) ? maxV[1] : 0.0;
+            const double x2 = std::isfinite(maxV[2]) ? maxV[2] : 0.0;
             Trace("[pc_compat][pass_probe] scene=%u presentx-interval=%llu seq=%u tag=%s size=%ux%u resFmt=%u viewFmt=%u draws=%u rts=%u "
                   "nz=%.4f zero=%.4f ditherLow=%.4f nan=%llu inf=%llu neg=%llu "
                   "mean=%.4f,%.4f,%.4f min=%.4f,%.4f,%.4f max=%.4f,%.4f,%.4f saved=%u",
@@ -1632,8 +1705,9 @@ struct ScarlettPassProbeCapture final {
             WriteProbeLine(OutputDir(), frame.scene,
                 "seq=%u schema=2 scene=%u present=%llu phase=%s tag=%s size=%ux%u resFmt=%u fpFmt=%u viewFmt=%u draws=%u rts=%u "
                 "nz=%.4f zero=%.4f ditherLow=%.4f nan=%llu inf=%llu neg=%llu "
-                "mean=%.5f,%.5f,%.5f min=%.5f,%.5f,%.5f max=%.5f,%.5f,%.5f saved=%u "
-                "source-resource=0x%llx subresource=%u",
+                "mean=%.10g,%.10g,%.10g min=%.10g,%.10g,%.10g max=%.10g,%.10g,%.10g saved=%u "
+                "source-resource=0x%llx binding-token=%llu write-epoch=%llu shader=0x%llx "
+                "source-depth=%u source-z=%u pixel-bytes=%u raw-saved=%u raw-bytes=%llu subresource=%u",
                 probeSeq, frame.scene, frame.present, phase, t.tag, w, h, static_cast<UINT>(t.resFmt),
                 static_cast<UINT>(fpFmt), static_cast<UINT>(t.viewFmt), draws, rtCount,
                 nzCnt / cnt, zeroCnt / cnt, ditherLowCnt / cnt,
@@ -1641,7 +1715,9 @@ struct ScarlettPassProbeCapture final {
                 static_cast<unsigned long long>(negCnt),
                 sum[0] / validCnt, sum[1] / validCnt, sum[2] / validCnt,
                 m0, m1, m2, x0, x1, x2, art.Saved() ? 1u : 0u,
-                static_cast<unsigned long long>(t.sourceObject), t.subresource);
+                static_cast<unsigned long long>(t.sourceObject), t.sourceBindingToken, t.sourceWriteEpoch,
+                t.shader, t.sourceDepth, t.sourceZ, t.pixelBytes, raw.Saved() ? 1u : 0u,
+                raw.actual, t.subresource);
         }
     };
 
@@ -1676,6 +1752,7 @@ struct ScarlettPassProbeCapture final {
         case DXGI_FORMAT_R16G16B16A16_FLOAT:
         case DXGI_FORMAT_R16G16B16A16_TYPELESS:
         case DXGI_FORMAT_R11G11B10_FLOAT:
+        case DXGI_FORMAT_R9G9B9E5_SHAREDEXP:
         case DXGI_FORMAT_R10G10B10A2_UNORM:
         case DXGI_FORMAT_R10G10B10A2_TYPELESS:
         case DXGI_FORMAT_R8G8B8A8_UNORM:
@@ -1685,11 +1762,15 @@ struct ScarlettPassProbeCapture final {
         case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
         case DXGI_FORMAT_B8G8R8A8_TYPELESS:
         case DXGI_FORMAT_R32_FLOAT:
+        case DXGI_FORMAT_R32_UINT:
         case DXGI_FORMAT_R32_TYPELESS:
         case DXGI_FORMAT_D32_FLOAT:
         case DXGI_FORMAT_R32G8X24_TYPELESS:
         case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
         case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+        case DXGI_FORMAT_D24_UNORM_S8_UINT:
+        case DXGI_FORMAT_R24G8_TYPELESS:
+        case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
         case DXGI_FORMAT_R16_UNORM:
         case DXGI_FORMAT_D16_UNORM:
         case DXGI_FORMAT_R16_TYPELESS:
@@ -1699,18 +1780,50 @@ struct ScarlettPassProbeCapture final {
         }
     }
 
+    static bool IsDepth24(DXGI_FORMAT fmt) noexcept {
+        return fmt == DXGI_FORMAT_D24_UNORM_S8_UINT || fmt == DXGI_FORMAT_R24G8_TYPELESS ||
+            fmt == DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+    }
+
+    static bool ProbePixelSizeMatches(DXGI_FORMAT format, UINT pixelBytes, bool isDepth) noexcept {
+        switch (format) {
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+            return pixelBytes == 8u;
+        case DXGI_FORMAT_R16_UNORM:
+        case DXGI_FORMAT_D16_UNORM:
+        case DXGI_FORMAT_R16_TYPELESS:
+            return pixelBytes == 2u;
+        case DXGI_FORMAT_R32G8X24_TYPELESS:
+        case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+        case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+            return isDepth && (pixelBytes == 4u || pixelBytes == 8u);
+        case DXGI_FORMAT_D24_UNORM_S8_UINT:
+        case DXGI_FORMAT_R24G8_TYPELESS:
+        case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+            return isDepth && pixelBytes == 4u;
+        default:
+            return pixelBytes == 4u;
+        }
+    }
+
     static HRESULT RecordOneTarget(
         ID3D12Device& dev, ID3D12GraphicsCommandList& cmd,
         ID3D12Resource& src, DXGI_FORMAT viewFmt,
-        const char* tag, bool isDepth, UINT subresource, ProbeTarget& out) noexcept
+        const char* tag, bool isDepth, UINT subresource, ProbeTarget& out,
+        D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON, UINT z = 0u) noexcept
     {
         const auto desc = src.GetDesc();
-        if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1u ||
-            (!isDepth && desc.DepthOrArraySize != 1u) || desc.Width < 320u || desc.Height < 180u ||
-            desc.Width > 8192u || desc.Height > 8192u) {
+        const bool volume = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        const UINT slices = volume ? 1u : desc.DepthOrArraySize;
+        if ((!volume && desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) ||
+            desc.SampleDesc.Count != 1u || subresource >= UINT{desc.MipLevels} * slices ||
+            (isDepth && (volume || (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) == 0)) ||
+            (!volume && z != 0u)) {
             return DXGI_ERROR_UNSUPPORTED;
         }
-        if (!IsSupportedProbeFormat(desc.Format) && !IsSupportedProbeFormat(viewFmt)) {
+        const DXGI_FORMAT format = viewFmt == DXGI_FORMAT_UNKNOWN ? desc.Format : viewFmt;
+        if (!IsSupportedProbeFormat(format)) {
             return DXGI_ERROR_UNSUPPORTED;
         }
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
@@ -1718,11 +1831,21 @@ struct ScarlettPassProbeCapture final {
         UINT rows = 0u;
         UINT64 rowBytes = 0ull;
         dev.GetCopyableFootprints(&desc, subresource, 1u, 0ull, &fp, &rows, &rowBytes, &req);
-        if (!req || req > 128ull * 1024ull * 1024ull || rows != fp.Footprint.Height || !rowBytes ||
-            rowBytes > fp.Footprint.RowPitch || fp.Offset > req ||
-            UINT64{rows - 1u} * fp.Footprint.RowPitch + rowBytes > req - fp.Offset) {
+        const auto& shape = fp.Footprint;
+        if (!req || req == UINT64_MAX || !shape.Width || !rows || !rowBytes ||
+            shape.Width > 8192u || shape.Height > 8192u || rows != shape.Height ||
+            rowBytes > shape.RowPitch || rowBytes % shape.Width != 0u || z >= shape.Depth ||
+            !ProbePixelSizeMatches(format, static_cast<UINT>(rowBytes / shape.Width), isDepth)) {
             return DXGI_ERROR_UNSUPPORTED;
         }
+        const UINT64 sliceEnd = fp.Offset + UINT64{rows - 1u} * shape.RowPitch + rowBytes;
+        if (sliceEnd > req || sliceEnd > 128ull * 1024ull * 1024ull) return DXGI_ERROR_UNSUPPORTED;
+        // Copy only the selected W slice of a volume. For depth/stencil we
+        // always copy the complete depth-plane subresource without a box.
+        const UINT sourceDepth = shape.Depth;
+        const D3D12_BOX box{0u, 0u, z, shape.Width, shape.Height, z + 1u};
+        fp.Footprint.Depth = 1u;
+        req = sliceEnd;
         D3D12_HEAP_PROPERTIES heap{};
         heap.Type = D3D12_HEAP_TYPE_READBACK;
         heap.CreationNodeMask = heap.VisibleNodeMask = 1u;
@@ -1740,13 +1863,16 @@ struct ScarlettPassProbeCapture final {
         out.viewFmt = viewFmt;
         out.bytes = req;
         out.subresource = subresource;
+        out.pixelBytes = static_cast<UINT>(rowBytes / shape.Width);
+        out.sourceDepth = sourceDepth;
+        out.sourceZ = z;
         out.sourceObject = reinterpret_cast<uintptr_t>(&src);
         out.tag = tag;
         out.isDepth = isDepth;
 
         D3D12_RESOURCE_BARRIER toSrc{};
         toSrc.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        toSrc.Transition = {&src, subresource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        toSrc.Transition = {&src, subresource, state, D3D12_RESOURCE_STATE_COPY_SOURCE};
         cmd.ResourceBarrier(1u, &toSrc);
         D3D12_TEXTURE_COPY_LOCATION dstLoc{}, srcLoc{};
         dstLoc.pResource = out.readback.Get();
@@ -1755,10 +1881,37 @@ struct ScarlettPassProbeCapture final {
         srcLoc.pResource = &src;
         srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
         srcLoc.SubresourceIndex = subresource;
-        cmd.CopyTextureRegion(&dstLoc, 0u, 0u, 0u, &srcLoc, nullptr);
+        cmd.CopyTextureRegion(&dstLoc, 0u, 0u, 0u, &srcLoc, volume ? &box : nullptr);
         std::swap(toSrc.Transition.StateBefore, toSrc.Transition.StateAfter);
         cmd.ResourceBarrier(1u, &toSrc);
         return S_OK;
+    }
+
+    static Microsoft::WRL::ComPtr<IUnknown> TryRecordComputeTarget(
+        ID3D12Device& dev, ID3D12GraphicsCommandList& cmd, ScarlettCaptureFrame frame,
+        ID3D12Resource& resource, DXGI_FORMAT format, UINT subresource, UINT z, bool volume,
+        UINT64 bindingToken, UINT64 writeEpoch, UINT64 shader) noexcept
+    {
+        const UINT seq = ReserveProbe(frame, volume ? ProbeKind::VolumeCompute : ProbeKind::SmallCompute);
+        if (seq == kMaxProbesPerFrame) return {};
+        auto* lease = new (std::nothrow) ProbeLease();
+        if (!lease) return {};
+        lease->frame = frame;
+        lease->probeSeq = seq;
+        lease->nativeList = reinterpret_cast<uintptr_t>(&cmd);
+        lease->phase = "translated-compute-post";
+        auto& target = lease->targets[0];
+        if (FAILED(RecordOneTarget(dev, cmd, resource, format, volume ? "uav_volume" : "uav_small",
+                false, subresource, target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, z))) {
+            delete lease;
+            return {};
+        }
+        target.sourceBindingToken = bindingToken;
+        target.sourceWriteEpoch = writeEpoch;
+        target.shader = shader;
+        Microsoft::WRL::ComPtr<IUnknown> out;
+        out.Attach(lease);
+        return out;
     }
 
     static Microsoft::WRL::ComPtr<IUnknown> TryRecordExternalUpscale(
@@ -1788,17 +1941,18 @@ struct ScarlettPassProbeCapture final {
 
     static UINT CloseColorSubresource(const D3D12_RESOURCE_DESC& desc, UINT mipSlice, UINT planeSlice,
         UINT firstArraySlice, UINT arraySize) noexcept {
-        // Preserve the color probe's non-array, non-MSAA support boundary.
-        // For that Texture2D view on plane zero, the subresource is the mip.
+        // Capture the first selected array slice of a plane-zero RTV. The
+        // actual view's mip and slice determine the native subresource.
         if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
-            desc.DepthOrArraySize != 1u || desc.SampleDesc.Count != 1u ||
+            desc.SampleDesc.Count != 1u ||
             (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) == 0u ||
             mipSlice >= desc.MipLevels || mipSlice >= 32u || planeSlice != 0u ||
-            firstArraySlice != 0u || (arraySize != 1u && arraySize != UINT_MAX) ||
+            firstArraySlice >= desc.DepthOrArraySize || arraySize == 0u ||
+            (arraySize != UINT_MAX && arraySize > UINT{desc.DepthOrArraySize} - firstArraySlice) ||
             (desc.Width >> mipSlice) < 640u || (desc.Height >> mipSlice) < 360u) {
             return UINT_MAX;
         }
-        return mipSlice;
+        return mipSlice + firstArraySlice * desc.MipLevels;
     }
 
     static Microsoft::WRL::ComPtr<IUnknown> TryRecordClosePass(
@@ -1818,7 +1972,7 @@ struct ScarlettPassProbeCapture final {
         lease->draws = draws;
         lease->rtCount = rtCount;
         const bool isHdr = (rt0Fmt == DXGI_FORMAT_R16G16B16A16_FLOAT || rt0Fmt == DXGI_FORMAT_R16G16B16A16_TYPELESS ||
-                            rt0Fmt == DXGI_FORMAT_R11G11B10_FLOAT);
+                            rt0Fmt == DXGI_FORMAT_R11G11B10_FLOAT || rt0Fmt == DXGI_FORMAT_R9G9B9E5_SHAREDEXP);
         const char* tag0 = (rtCount >= 2u) ? "gb_rt0" : (isHdr ? "hdr_rt" : "sdr_rt");
         HRESULT hr0 = RecordOneTarget(*dev, *cmd, *rt0, rt0Fmt, tag0, false, colorSubresource, lease->targets[0]);
         HRESULT hr1 = (dsv && depthSubresource != UINT_MAX && rtCount >= 2u)

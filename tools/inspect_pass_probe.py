@@ -3,6 +3,8 @@
 Set PC_COMPAT_D3D12_PASS_PROBE_FRAMES and PC_COMPAT_D3D12_PASS_PROBE_DIR
 to the target scene ordinals and one fresh directory. Set G-buffer capture to
 the same scene and directory only when that evidence is also needed.
+Set PC_COMPAT_D3D12_PASS_PROBE_COMPUTE=1 to also capture resolved small UAVs
+and selected volume slices. Their raw files retain the native texel words.
 Run: python tools/inspect_pass_probe.py CAPTURE_DIRECTORY --frame 84
 Use --require-external-pair for the external pair and P0/P2 without G-buffer,
 or --require-frame-chain for G-buffer, the pair and all three Present planes.
@@ -23,11 +25,14 @@ import struct
 TAGS = {
     "command-list-close": {"gb_rt0", "gb_depth", "sdr_rt", "hdr_rt"},
     "external-upscale-post": {"fsr_in", "fsr_out"},
+    "translated-compute-post": {"uav_small", "uav_volume"},
 }
 U64_MAX = (1 << 64) - 1
 PROBE_SCHEMA = "2"
-# Schema 2 holds the existing twelve per-scene slots: ten close, two external.
-SLOTS = {"command-list-close": range(10), "external-upscale-post": range(10, 12)}
+# Compute slots are independently bounded and preserve the original assignments.
+SLOTS = {"command-list-close": range(10), "external-upscale-post": range(10, 12),
+         "translated-compute-post": range(12, 16)}
+COMPUTE_SLOTS = {"uav_small": range(12, 14), "uav_volume": range(14, 16)}
 
 
 PRESENT_SCHEMA_FIELD = "present-readback-schema"
@@ -69,6 +74,27 @@ def number(row, key, base=10):
         return value if 0 <= value <= U64_MAX else None
     except (KeyError, ValueError):
         return None
+
+
+def validate_compute_target(directory, seq, tag, target):
+    if seq not in COMPUTE_SLOTS[tag]:
+        return False
+    try:
+        w, h = map(int, target["size"].split("x"))
+        depth, z = number(target, "source-depth"), number(target, "source-z")
+        pixel_bytes = number(target, "pixel-bytes")
+        if (z is None or depth is None or z >= depth or (tag == "uav_small" and depth != 1)
+                or pixel_bytes not in (2, 4, 8) or w <= 0 or h <= 0):
+            return False
+        name = Path(target["file"]).with_suffix(".raw").name
+        expected = w * h * pixel_bytes
+        if (target.get("raw-saved") != "1" or number(target, "raw-bytes") != expected
+                or (directory / name).stat().st_size != expected):
+            return False
+        target["raw-file"] = name
+        return True
+    except (KeyError, OSError, ValueError):
+        return False
 
 
 def bitmap_ok(path, size, expected_bytes=None, strict_width=False, preview_size=None):
@@ -313,6 +339,8 @@ def inspect(directory, scene, require_frame_chain=False, require_external_pair=F
                     r.get("saved") != "1" or not bitmap_ok(directory / name, r.get("size", ""),
                                                           strict_width=check_chain)):
                 issues.append(f"missing resource identity or incomplete BMP: {tag}")
+            if phase == "translated-compute-post" and not validate_compute_target(directory, seq, tag, targets[tag]):
+                issues.append(f"invalid selected slice or incomplete raw capture: {tag}")
         if not targets:
             issues.append("no attributable readback target")
         snap = None if issues else gbuffer_snapshot(meta, present, captures, targets)
@@ -321,8 +349,10 @@ def inspect(directory, scene, require_frame_chain=False, require_external_pair=F
                        "recording": [meta.get("list-id"), meta.get("recording")],
                        "fence": [meta.get("fence"), meta.get("value")],
                        "same_gbuffer_close_snap": snap,
-                       "targets": [{k: t[k] for k in ("tag", "source-resource", "subresource", "size",
-                                   "viewFmt", "nz", "zero", "nan", "inf", "mean", "file") if k in t}
+                       "targets": [{k: t[k] for k in ("tag", "source-resource", "binding-token", "write-epoch",
+                                   "shader", "subresource", "size", "source-depth", "source-z", "pixel-bytes",
+                                   "resFmt", "fpFmt", "viewFmt", "nz", "zero", "nan", "inf", "mean", "file",
+                                   "raw-file") if k in t}
                                    for t in targets.values()], "issues": issues})
     report = {"frame": scene, "scene_3d_ordinal": scene,
               "unassigned_probe_records": invalid, "present_confirmations": len(captures["present"]),

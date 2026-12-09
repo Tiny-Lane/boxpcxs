@@ -393,15 +393,16 @@ void ScanTableAliasAccessInto(
                 break;
             case D3D12_UAV_DIMENSION_TEXTURE2D:
                 access.textures.push_back({ComPtr<ID3D12Resource>{resource}, view.Texture2D.MipSlice, 1u,
-                    0u, 1u, view.Texture2D.PlaneSlice, true});
+                    0u, 1u, view.Texture2D.PlaneSlice, true, view.Format});
                 break;
             case D3D12_UAV_DIMENSION_TEXTURE2DARRAY:
                 access.textures.push_back({ComPtr<ID3D12Resource>{resource}, view.Texture2DArray.MipSlice, 1u,
                     view.Texture2DArray.FirstArraySlice, view.Texture2DArray.ArraySize,
-                    view.Texture2DArray.PlaneSlice, true});
+                    view.Texture2DArray.PlaneSlice, true, view.Format});
                 break;
             case D3D12_UAV_DIMENSION_TEXTURE3D:
-                access.textures.push_back({ComPtr<ID3D12Resource>{resource}, view.Texture3D.MipSlice, 1u, 0u, 1u, 0u, true});
+                access.textures.push_back({ComPtr<ID3D12Resource>{resource}, view.Texture3D.MipSlice, 1u, 0u, 1u,
+                    0u, true, view.Format, view.Texture3D.FirstWSlice});
                 break;
             default:
                 break;

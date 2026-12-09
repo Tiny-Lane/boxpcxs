@@ -34,6 +34,51 @@ using namespace cmdlist_binding_detail;
 
 namespace {
 
+void CaptureComputeProbeTargets(ScarlettCommandList& list, const uint8_t* sha,
+                                std::span<const TextureViewAccess> views) noexcept
+try {
+    using Probe = ScarlettPassProbeCapture;
+    if (views.empty() || !list.activePassShared || !list.cachedDesktopDevice ||
+        !list.textureStates.HasTrackedResources() || !Probe::WantsComputeTargets()) return;
+    const auto frame = list.activePassShared->NextCaptureFrame();
+    if (!Probe::IsTarget3dFrame(frame.scene)) return;
+    UINT64 shader = 0ull;
+    std::memcpy(&shader, sha, sizeof(shader));
+    bool sampledSmall = false, sampledVolume = false;
+    for (const auto& view : views) {
+        ID3D12Resource* const resource = view.resource.Get();
+        if (!view.write || !resource || view.plane != 0u || !list.textureStates.IsTracked(resource)) continue;
+        const auto desc = resource->GetDesc();
+        const bool volume = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        if ((!volume && desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) || view.firstMip >= 32u) continue;
+        auto& sampled = volume ? sampledVolume : sampledSmall;
+        const UINT maxEdge = volume ? 512u : 16u;
+        if (sampled || (desc.Width >> view.firstMip) > maxEdge || (desc.Height >> view.firstMip) > maxEdge) continue;
+        const DXGI_FORMAT format = view.uavFormat == DXGI_FORMAT_UNKNOWN ? desc.Format : view.uavFormat;
+        if (!Probe::IsSupportedProbeFormat(format) || format == DXGI_FORMAT_R32_TYPELESS) continue;
+        const UINT subresource = view.firstMip + view.firstSlice * desc.MipLevels;
+        // This is an exact subresource prepared in the current dispatch's
+        // texture tracker. Never assume a resting state for shadow/opaque UAVs.
+        if (list.textureStates.Lookup(resource, subresource) != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) continue;
+        ScarlettResourceAddressRegistry::SpanMetadata meta{};
+        if (list.resourceRegistry) (void)list.resourceRegistry->TryPeekByNativeMetadata(resource, meta);
+        const UINT64 epoch = GpuWrittenResourceTracker::Instance().QueryWriteEpoch(resource);
+        // Ensure the submission lease has space before recording commands that
+        // reference the readback, so allocation failure cannot drop it in flight.
+        if (list.gbufferDrawBeforeLeases.size() == list.gbufferDrawBeforeLeases.capacity()) {
+            list.gbufferDrawBeforeLeases.reserve(list.gbufferDrawBeforeLeases.size() + 1u);
+        }
+        if (auto lease = Probe::TryRecordComputeTarget(*list.cachedDesktopDevice.Get(), *list.desktop.Get(),
+                frame, *resource, format, subresource, view.firstW, volume, meta.token, epoch, shader)) {
+            list.gbufferDrawBeforeLeases.push_back(std::move(lease));
+            sampled = true;
+        }
+        if (sampledSmall && sampledVolume) break;
+    }
+} catch (...) {
+    // A diagnostic allocation failure must not fail the title dispatch.
+}
+
 void TraceCullWriteScopes(const ScarlettCommandList& list, const uint8_t* sha,
     std::span<const ComputeBufferAliasWriter> writers) noexcept
 {
@@ -2044,6 +2089,7 @@ bool TryRecordTranslatedComputeOptimized(
                     self->mappedTexReadbackWrites, texture.resource.Get());
             }
         }
+        CaptureComputeProbeTargets(*self, plan.sourceSha256.data(), textureViews);
     }
     if (access.mayWriteBufferUav) {
         auto& gpuTracker = pc_compat::GpuWrittenResourceTracker::Instance();
