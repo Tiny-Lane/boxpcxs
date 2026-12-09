@@ -214,8 +214,6 @@ HRESULT ScarlettPresenter::Present(
             source1 ? static_cast<uint32_t>(desc1.Format) : 0u,
             source0 ? static_cast<uint32_t>(desc0.Width > UINT32_MAX ? UINT32_MAX : desc0.Width) : 0u,
             source0 ? desc0.Height : 0u,
-            source1 ? static_cast<uint32_t>(desc1.Width > UINT32_MAX ? UINT32_MAX : desc1.Width) : 0u,
-            source1 ? desc1.Height : 0u,
             useCompose,
             composeMode,
             static_cast<uint32_t>(format_),
@@ -400,10 +398,8 @@ HRESULT ScarlettPresenter::Present(
     }
     slot.fenceValue = ++lastSignaledFenceValue_;
     gpuTimestamps_.MarkSlotSubmitted(copySlotIndex_, is3dFrame);
-    const UINT64 presentExitTicks = QueryPerfCounterNow();
-    const UINT64 totalTicks = (presentExitTicks >= presentEntryTicks) ? (presentExitTicks - presentEntryTicks) : 0ull;
     GetScarlettPresentTimingProfile().RecordPresent(
-        is3dFrame, waitTicks, waitBlocked, callTicks, totalTicks, QueryPerfFreqCachedPresenter());
+        is3dFrame, waitTicks, waitBlocked, callTicks, QueryPerfFreqCachedPresenter());
     copySlotIndex_ = (copySlotIndex_ + 1u) % kCopySlotCount;
     ++presentCount_;
     if (submittedPlaneMask && present == S_OK) {

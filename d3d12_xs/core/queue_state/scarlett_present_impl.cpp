@@ -28,7 +28,7 @@ void ScarlettPresentTimingProfile::AtomicUpdateMax(std::atomic<UINT64>& target, 
 }
 
 void ScarlettPresentTimingProfile::RecordPresent(bool is3dFrame, UINT64 waitTicks, bool waitBlocked,
-                                                 UINT64 callTicks, UINT64 totalTicks, UINT64 qpcFreq) noexcept
+                                                 UINT64 callTicks, UINT64 qpcFreq) noexcept
 {
     if (is3dFrame) {
         pres3dCount.fetch_add(1ull, std::memory_order_relaxed);
@@ -39,7 +39,6 @@ void ScarlettPresentTimingProfile::RecordPresent(bool is3dFrame, UINT64 waitTick
         }
         pres3dCallTicksSum.fetch_add(callTicks, std::memory_order_relaxed);
         AtomicUpdateMax(pres3dCallTicksMax, callTicks);
-        AtomicUpdateMax(pres3dTotalTicksMax, totalTicks);
 
         UINT64 waitUs64 = 0ull;
         if (qpcFreq > 0ull) {
@@ -52,9 +51,7 @@ void ScarlettPresentTimingProfile::RecordPresent(bool is3dFrame, UINT64 waitTick
     } else {
         presUiCount.fetch_add(1ull, std::memory_order_relaxed);
         presUiWaitTicksSum.fetch_add(waitTicks, std::memory_order_relaxed);
-        AtomicUpdateMax(presUiWaitTicksMax, waitTicks);
         presUiCallTicksSum.fetch_add(callTicks, std::memory_order_relaxed);
-        AtomicUpdateMax(presUiCallTicksMax, callTicks);
     }
 }
 
@@ -86,8 +83,6 @@ void ScarlettPresentPlaneTelemetry::RecordPlaneSnapshot(
     uint32_t plane1Fmt,
     uint32_t plane0W,
     uint32_t plane0H,
-    uint32_t plane1W,
-    uint32_t plane1H,
     bool useCompose,
     uint32_t composeMode,
     uint32_t swapchainFmt,
@@ -105,8 +100,6 @@ void ScarlettPresentPlaneTelemetry::RecordPlaneSnapshot(
     latestPlane1Format.store(plane1Fmt, std::memory_order_relaxed);
     latestPlane0Width.store(plane0W, std::memory_order_relaxed);
     latestPlane0Height.store(plane0H, std::memory_order_relaxed);
-    static_cast<void>(plane1W);
-    static_cast<void>(plane1H);
     latestUseCompose.store(useCompose ? 1u : 0u, std::memory_order_relaxed);
     latestComposeMode.store(composeMode, std::memory_order_relaxed);
     latestSwapchainFormat.store(swapchainFmt, std::memory_order_relaxed);

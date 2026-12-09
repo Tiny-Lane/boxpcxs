@@ -46,13 +46,10 @@ struct ScarlettPresentTimingProfile {
     std::atomic<UINT64> pres3dWaitBlockedCount{0ull};
     std::atomic<UINT64> pres3dCallTicksSum{0ull};
     std::atomic<UINT64> pres3dCallTicksMax{0ull};
-    std::atomic<UINT64> pres3dTotalTicksMax{0ull};
 
     std::atomic<UINT64> presUiCount{0ull};
     std::atomic<UINT64> presUiWaitTicksSum{0ull};
-    std::atomic<UINT64> presUiWaitTicksMax{0ull};
     std::atomic<UINT64> presUiCallTicksSum{0ull};
-    std::atomic<UINT64> presUiCallTicksMax{0ull};
 
     std::array<std::atomic<uint32_t>, kWaitSampleCapacity> pres3dWaitUsSamples{};
     std::atomic<UINT64> pres3dWaitSampleWriteSeq{0ull};
@@ -60,7 +57,7 @@ struct ScarlettPresentTimingProfile {
     static void AtomicUpdateMax(std::atomic<UINT64>& target, UINT64 value) noexcept;
 
     void RecordPresent(bool is3dFrame, UINT64 waitTicks, bool waitBlocked,
-                       UINT64 callTicks, UINT64 totalTicks, UINT64 qpcFreq) noexcept;
+                       UINT64 callTicks, UINT64 qpcFreq) noexcept;
 };
 
 ScarlettPresentTimingProfile& GetScarlettPresentTimingProfile() noexcept;
@@ -143,8 +140,6 @@ struct ScarlettPresentPlaneTelemetry {
         uint32_t plane1Fmt,
         uint32_t plane0W,
         uint32_t plane0H,
-        uint32_t plane1W,
-        uint32_t plane1H,
         bool useCompose,
         uint32_t composeMode,
         uint32_t swapchainFmt,
