@@ -1,4 +1,5 @@
 #include "../scarlett_srv_backing.h"
+#include "srv_backing_placed_heap_order.h"
 #include "../scarlett_gpu_written_tracker.h"
 #include "../../common/pc_compat_hash.h"
 #include "../memory/scarlett_mapped_identity.h"
@@ -694,7 +695,8 @@ HRESULT PlacedUmaTextureHeapPool::TryCreatePlacedTexture(
         const size_t poolIndex = static_cast<size_t>(poolKind);
 
         constexpr size_t kInlineCap = 64u;
-        std::array<std::shared_ptr<PlacedPoolHeap>, kInlineCap> inlineCands;
+        using InlineCandidate = PlacedHeapRankCandidate<PlacedPoolHeap>;
+        std::array<InlineCandidate, kInlineCap> inlineCands;
         size_t inlineCount = 0u;
         std::vector<std::shared_ptr<PlacedPoolHeap>> overflowCands;
         bool needsPrune = false;
@@ -703,7 +705,7 @@ HRESULT PlacedUmaTextureHeapPool::TryCreatePlacedTexture(
             for (const auto& w : deviceEntry->pools[poolIndex]) {
                 if (auto locked = w.lock(); locked && locked->device == device && locked->heap) {
                     if (!locked->CanPossiblyFit(alignedSize)) continue;
-                    if (inlineCount < kInlineCap) inlineCands[inlineCount++] = std::move(locked);
+                    if (inlineCount < kInlineCap) inlineCands[inlineCount++].heap = std::move(locked);
                     else { try { overflowCands.push_back(std::move(locked)); } catch (...) {} }
                 } else {
                     needsPrune = true;
@@ -724,14 +726,12 @@ HRESULT PlacedUmaTextureHeapPool::TryCreatePlacedTexture(
             }
         }
 
-        // Pack fullest-heap-first (highest usedBytes first) so sparser heaps empty and
-        // return whole 16/64 MiB heaps cleanly to WDDM.
+        // Rank by one occupancy sample per heap. Allocations and lease releases can
+        // change live counts while sorting; only the locked allocation below decides fit.
         if (inlineCount > 1u) {
+            for (size_t i = 0u; i < inlineCount; ++i) inlineCands[i].SampleOccupancy();
             std::sort(inlineCands.begin(), inlineCands.begin() + static_cast<std::ptrdiff_t>(inlineCount),
-                [](const std::shared_ptr<PlacedPoolHeap>& a, const std::shared_ptr<PlacedPoolHeap>& b) noexcept {
-                    return a->usedBytes.load(std::memory_order_relaxed) >
-                           b->usedBytes.load(std::memory_order_relaxed);
-                });
+                InlineCandidate::MoreOccupied);
         }
         std::shared_ptr<PlacedPoolHeap> chosenHeap;
         UINT64 chosenOffset = 0ull;
@@ -739,7 +739,7 @@ HRESULT PlacedUmaTextureHeapPool::TryCreatePlacedTexture(
         if (inlineCount > 0u) {
             for (int pass = (inlineCount > 1u ? 0 : 1); pass < 2 && !chosenHeap; ++pass) {
                 for (size_t k = 0u; k < inlineCount; ++k) {
-                    auto& cand = inlineCands[k];
+                    auto& cand = inlineCands[k].heap;
                     if (cand && (pass == 0 ? cand->TryAllocate(alignedSize, chosenOffset, isRecycled)
                                            : cand->Allocate(alignedSize, chosenOffset, isRecycled))) {
                         chosenHeap = std::move(cand);
@@ -753,7 +753,7 @@ HRESULT PlacedUmaTextureHeapPool::TryCreatePlacedTexture(
                 if (cand && cand->Allocate(alignedSize, chosenOffset, isRecycled)) { chosenHeap = std::move(cand); break; }
             }
         }
-        for (size_t i = 0u; i < inlineCount; ++i) inlineCands[i].reset();
+        for (size_t i = 0u; i < inlineCount; ++i) inlineCands[i].heap.reset();
         overflowCands.clear();
 
         bool createdNewHeap = false;

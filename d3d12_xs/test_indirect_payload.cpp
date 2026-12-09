@@ -5,10 +5,13 @@
 #include "core/translated_gfx/direct_bindless_shadow_sync.h"
 #include "memory/scarlett_physical_budget.h"
 #include "scarlett_gpu_written_tracker.h"
+#include "srv_backing/srv_backing_placed_heap_order.h"
 #include "test_common_runner.h"
 #include "tests/fixtures/buffer_readback_fixture.h"
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstdio>
 #include <cstring>
@@ -335,6 +338,39 @@ int TestPhysicalBudgetStreamedAccountingCpu()
         CHECK(c.unattributedCardBytes == 0ull);
     }
 
+    return 0;
+}
+
+int TestPlacedHeapCandidateOrderCpu()
+{
+    struct HeapUsage {
+        std::atomic<std::uint64_t> usedBytes{0ull};
+    };
+    using Candidate = pc_compat::srv_backing::PlacedHeapRankCandidate<HeapUsage>;
+    std::array<Candidate, 4> candidates{};
+    constexpr std::array<std::uint64_t, 4> before{8ull, 48ull, 24ull, 24ull};
+    constexpr std::array<std::uint64_t, 4> later{60ull, 1ull, 9ull, 56ull};
+    for (size_t i = 0u; i < candidates.size(); ++i) {
+        candidates[i].heap = std::make_shared<HeapUsage>();
+        candidates[i].heap->usedBytes.store(before[i], std::memory_order_relaxed);
+        candidates[i].SampleOccupancy();
+    }
+    const auto* const sparse = candidates[0].heap.get();
+    const auto* const fullest = candidates[1].heap.get();
+    const auto* const middleA = candidates[2].heap.get();
+    const auto* const middleB = candidates[3].heap.get();
+    for (size_t i = 0u; i < candidates.size(); ++i) {
+        candidates[i].heap->usedBytes.store(later[i], std::memory_order_relaxed);
+    }
+    CHECK(!Candidate::MoreOccupied(candidates[0], candidates[0]));
+    CHECK(!Candidate::MoreOccupied(candidates[2], candidates[3]));
+    CHECK(!Candidate::MoreOccupied(candidates[3], candidates[2]));
+    std::sort(candidates.begin(), candidates.end(), Candidate::MoreOccupied);
+    CHECK(candidates.front().heap.get() == fullest);
+    CHECK(candidates.back().heap.get() == sparse);
+    CHECK((candidates[1].heap.get() == middleA && candidates[2].heap.get() == middleB) ||
+          (candidates[1].heap.get() == middleB && candidates[2].heap.get() == middleA));
+    std::printf("[H15] frozen occupancy orders fullest first and retains equal ranks\n");
     return 0;
 }
 
@@ -1802,6 +1838,9 @@ int main(int argc, char** argv)
         {"physical_budget_streamed_accounting_cpu", "cpu", nullptr, kDepCpu, true, false, false,
          "H04 physical streamed-heap lease vs logical SRV texture accounting and zero double-count",
          &WrapCpuCase<TestPhysicalBudgetStreamedAccountingCpu>},
+        {"placed_heap_candidate_order_cpu", "cpu", nullptr, kDepCpu, true, false, false,
+         "placed texture candidate packing uses frozen occupancy samples before actual fit recheck",
+         &WrapCpuCase<TestPlacedHeapCandidateOrderCpu>},
         {"indirect_dispatch_and_graphics", "gpu", nullptr, kDepGpu, true, false, false,
          "GPU-written indirect payloads, DispatchL2/DispatchX, counted chunks, 12 DrawInstanced + producer + DrawIndexed",
          &WrapGpuCase<TestIndirectDispatchAndGraphicsGpu>},
