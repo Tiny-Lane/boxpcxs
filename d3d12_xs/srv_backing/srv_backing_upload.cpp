@@ -1,8 +1,10 @@
 #include "../scarlett_srv_backing.h"
 #include "../uma_upload/uma_auxiliary_queue_wait.h"
 #include "../../common/pc_compat_hash.h"
+#include "../../debug_trace.h"
 #include "../memory/scarlett_upload_policy.h"
 #include "../memory/scarlett_mapped_identity.h"
+#include "../scarlett_fence_wait.h"
 #include "../scarlett_resource_format_policy.h"
 #include "../uma_upload/upload_owner_registry.h"
 
@@ -1064,18 +1066,16 @@ constexpr std::array<uint8_t, 16u> MakeBc7NeutralGrayBlock(uint32_t rgb7 = 64u) 
 
 std::atomic<bool> g_neutralGrayAnySubmitted{false};
 
-// One-shot submit Signal failure injection shared by UploadLocked and
-// CopyOverlappingMipsLocked. Disarmed (0) by default, so the production
-// path costs one relaxed atomic load per submit. Only the armed call skips
-// the real Signal; ResetLocked drain re-Signals bypass this helper.
-std::atomic<int64_t> g_srvBackingSubmitSignalFailCountdown{0};
-std::atomic<LONG> g_srvBackingSubmitSignalFailHr{S_OK};
+// One-shot failure injection for initial and recovery Signals. The armed
+// call returns before the native Signal, leaving a real submitted tail.
+std::atomic<int64_t> g_srvBackingSignalFailCountdown{0};
+std::atomic<LONG> g_srvBackingSignalFailHr{S_OK};
 
-HRESULT SignalSrvBackingSubmit(ID3D12CommandQueue* queue, ID3D12Fence* fence, UINT64 value) noexcept
+HRESULT SignalSrvBackingFence(ID3D12CommandQueue* queue, ID3D12Fence* fence, UINT64 value) noexcept
 {
-    if (g_srvBackingSubmitSignalFailCountdown.load(std::memory_order_relaxed) > 0 &&
-        g_srvBackingSubmitSignalFailCountdown.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-        return static_cast<HRESULT>(g_srvBackingSubmitSignalFailHr.load(std::memory_order_relaxed));
+    if (g_srvBackingSignalFailCountdown.load(std::memory_order_relaxed) > 0 &&
+        g_srvBackingSignalFailCountdown.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        return static_cast<HRESULT>(g_srvBackingSignalFailHr.load(std::memory_order_relaxed));
     }
     return queue->Signal(fence, value);
 }
@@ -1093,6 +1093,7 @@ const IUnknown* ResolveComIdentityPtr(IUnknown* obj) noexcept
 struct NeutralGrayUploadCtx {
     static constexpr UINT64 kStagingBytes = 256ull * 1024ull;
     static constexpr size_t kRingSlots = 32u;
+    static constexpr DWORD kDrainTimeoutMs = 5000u;
 
     struct RingSlot {
         Microsoft::WRL::ComPtr<ID3D12CommandAllocator> alloc;
@@ -1109,6 +1110,7 @@ struct NeutralGrayUploadCtx {
     };
 
     std::mutex mutex;
+    bool closing = false;
     ID3D12Device* device = nullptr;
     const IUnknown* deviceIdentity = nullptr;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
@@ -1116,39 +1118,51 @@ struct NeutralGrayUploadCtx {
     std::array<RingSlot, kRingSlots> ringSlots{};
     size_t nextRingSlot = 0u;
     Microsoft::WRL::ComPtr<ID3D12Fence> fence;
-    HANDLE eventHandle = nullptr;
+    // Every Execute consumes a value. Only an accepted Signal makes a value waitable.
     UINT64 fenceVal = 0ull;
+    UINT64 lastSignaledFenceVal = 0ull;
     std::vector<PatternStaging> patternStagings;
 
-    // Leaf lock guarding fence/queue publication for lock-free/shared QueueGpuWaitLatest.
-    // Never acquires ctx->mutex; held only to snapshot/clear fence pointers.
+    // The fence, its value and its Signal result belong to one publication.
+    // The consumer never takes the recording mutex, including for self-waits.
     mutable SRWLOCK publishLock = SRWLOCK_INIT;
     ID3D12Device* publishedDeviceRaw = nullptr;
     ID3D12CommandQueue* publishedQueueRaw = nullptr;
     Microsoft::WRL::ComPtr<ID3D12Fence> publishedFence;
-    std::atomic<UINT64> latestSignaledFence{0ull};
-    mutable std::atomic<UINT64> lastKnownCompletedFence{0ull};
+    UINT64 publishedTarget = 0ull;
+    HRESULT publishedStatus = S_OK;
+    mutable std::atomic<bool> publishedPending{false};
 
-    void AdvanceKnownCompleted(UINT64 completed) const noexcept
+    ~NeutralGrayUploadCtx() noexcept { (void)ResetLocked(/*abandon=*/true); }
+
+    HRESULT SignalTailLocked() noexcept
     {
-        if (completed == 0ull || completed == UINT64_MAX) return;
-        if (latestSignaledFence.load(std::memory_order_acquire) < completed) return;
-        UINT64 prev = lastKnownCompletedFence.load(std::memory_order_relaxed);
-        while (prev < completed &&
-               !lastKnownCompletedFence.compare_exchange_weak(
-                   prev, completed, std::memory_order_release, std::memory_order_relaxed)) {}
+        const HRESULT hr = SignalSrvBackingFence(queue.Get(), fence.Get(), fenceVal);
+        if (SUCCEEDED(hr)) lastSignaledFenceVal = fenceVal;
+        {
+            ExclusiveSrwLockGuard g(publishLock);
+            publishedTarget = fenceVal;
+            publishedStatus = hr;
+            publishedPending.store(true, std::memory_order_release);
+        }
+        // Failed Signals must also invalidate the global async-upload wait shortcut.
+        g_neutralGrayAnySubmitted.store(true, std::memory_order_release);
+        uma_upload_detail::GlobalAsyncCopyQueueSubmittedCount().fetch_add(1ull, std::memory_order_release);
+        return hr;
     }
 
-    ~NeutralGrayUploadCtx() noexcept { ResetLocked(); }
-
-    void WaitFenceLocked(UINT64 targetVal, DWORD timeoutMs) noexcept
+    HRESULT WaitFenceLocked(UINT64 targetVal, DWORD timeoutMs) noexcept
     {
-        if (!fence || targetVal == 0ull) return;
-        const UINT64 completed = fence->GetCompletedValue();
-        if (completed == UINT64_MAX || completed >= targetVal) return;
-        if (eventHandle && SUCCEEDED(fence->SetEventOnCompletion(targetVal, eventHandle))) {
-            ::WaitForSingleObject(eventHandle, timeoutMs);
+        if (targetVal == 0ull) return S_OK;
+        const HRESULT progress = CheckFenceProgress(fence.Get(), targetVal, device);
+        if (progress != S_FALSE) return progress;
+        if (targetVal > lastSignaledFenceVal) {
+            // A new marker on the same queue covers every earlier Execute,
+            // including any slots that never got their own marker.
+            const HRESULT signalHr = SignalTailLocked();
+            if (FAILED(signalHr)) return signalHr;
         }
+        return WaitForFenceProgress(fence.Get(), targetVal, timeoutMs, device);
     }
 
     void SweepCompletedSlotsLocked() noexcept
@@ -1156,7 +1170,9 @@ struct NeutralGrayUploadCtx {
         if (!fence) return;
         const UINT64 completed = fence->GetCompletedValue();
         if (completed == UINT64_MAX) return;
-        AdvanceKnownCompleted(completed);
+        if (completed >= fenceVal) {
+            publishedPending.store(false, std::memory_order_release);
+        }
         for (auto& s : ringSlots) {
             if (s.fenceVal != 0ull && s.fenceVal <= completed) {
                 s.srcKeepAlive.Reset();
@@ -1168,32 +1184,38 @@ struct NeutralGrayUploadCtx {
 
     void ClearPublishedLocked() noexcept
     {
-        latestSignaledFence.store(0ull, std::memory_order_release);
-        lastKnownCompletedFence.store(0ull, std::memory_order_release);
         Microsoft::WRL::ComPtr<ID3D12Fence> oldPublished;
         {
             ExclusiveSrwLockGuard g(publishLock);
             publishedDeviceRaw = nullptr;
             publishedQueueRaw = nullptr;
             oldPublished = std::move(publishedFence);
+            publishedTarget = 0ull;
+            publishedStatus = S_OK;
+            publishedPending.store(false, std::memory_order_release);
         }
         if (pool_core::IsProcessShuttingDown()) {
             (void)oldPublished.Detach();
         }
     }
 
-    void ResetLocked() noexcept
+    bool ResetLocked(bool abandon = false) noexcept
     {
         const bool shuttingDown = pool_core::IsProcessShuttingDown();
-        if (!shuttingDown && fence && fenceVal > 0ull) {
-            // A Signal that failed after Execute left fenceVal unsignaled;
-            // re-signal it once so this bounded drain waits on a real
-            // completion point instead of expiring with GPU work in flight.
-            if (queue) (void)queue->Signal(fence.Get(), fenceVal);
-            WaitFenceLocked(fenceVal, 5000u);
+        bool releaseResources = !shuttingDown;
+        if (!shuttingDown && fenceVal > 0ull) {
+            const HRESULT hr = WaitFenceLocked(fenceVal, kDrainTimeoutMs);
+            const bool deviceRemoved = (fence && fence->GetCompletedValue() == UINT64_MAX) ||
+                (device && FAILED(device->GetDeviceRemovedReason()));
+            releaseResources = hr == S_OK || deviceRemoved;
+            if (!releaseResources) {
+                if (!abandon) return false;
+                pc_compat::Trace("[pc_compat][xcrdapi] retaining unretired texture upload objects hr=%08lX",
+                    static_cast<unsigned long>(hr));
+            }
         }
         ClearPublishedLocked();
-        if (!shuttingDown) {
+        if (releaseResources) {
             patternStagings.clear();
             for (auto& s : ringSlots) {
                 s.srcKeepAlive.Reset();
@@ -1205,6 +1227,8 @@ struct NeutralGrayUploadCtx {
             fence.Reset();
             queue.Reset();
         } else {
+            // At final teardown there is no safe owner to release these objects.
+            // Keep the driver references until the process ends.
             for (auto& p : patternStagings) (void)p.buffer.Detach();
             patternStagings.clear();
             for (auto& s : ringSlots) {
@@ -1217,23 +1241,21 @@ struct NeutralGrayUploadCtx {
             (void)fence.Detach();
             (void)queue.Detach();
         }
-        if (eventHandle) {
-            ::CloseHandle(eventHandle);
-            eventHandle = nullptr;
-        }
         device = nullptr;
         deviceIdentity = nullptr;
         nextRingSlot = 0u;
         fenceVal = 0ull;
+        lastSignaledFenceVal = 0ull;
+        return true;
     }
 
     bool EnsureInitializedLocked(ID3D12Device* dev) noexcept
     {
-        if (!dev) return false;
-        if (device == dev && queue && fence && eventHandle) {
+        if (!dev || closing) return false;
+        if (device == dev && queue && fence) {
             return true;
         }
-        ResetLocked();
+        if (!ResetLocked()) return false;
         D3D12_COMMAND_QUEUE_DESC qd{};
         qd.Type = D3D12_COMMAND_LIST_TYPE_COPY;
         HRESULT hr = dev->CreateCommandQueue(&qd, IID_PPV_ARGS(queue.ReleaseAndGetAddressOf()));
@@ -1243,18 +1265,13 @@ struct NeutralGrayUploadCtx {
             qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
             hr = dev->CreateCommandQueue(&qd, IID_PPV_ARGS(queue.ReleaseAndGetAddressOf()));
             if (FAILED(hr) || !queue) {
-                ResetLocked();
+                (void)ResetLocked();
                 return false;
             }
             queueType = D3D12_COMMAND_LIST_TYPE_DIRECT;
         }
         if (FAILED(dev->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.ReleaseAndGetAddressOf()))) || !fence) {
-            ResetLocked();
-            return false;
-        }
-        eventHandle = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        if (!eventHandle) {
-            ResetLocked();
+            (void)ResetLocked();
             return false;
         }
         device = dev;
@@ -1285,6 +1302,45 @@ struct NeutralGrayUploadCtx {
         slot.alloc = std::move(alloc);
         slot.cmdList = std::move(list);
         return true;
+    }
+
+    HRESULT BeginRecordingLocked(size_t& chosen) noexcept
+    {
+        if (fenceVal >= UINT64_MAX - 1ull) return E_UNEXPECTED;
+        SweepCompletedSlotsLocked();
+        chosen = nextRingSlot;
+        for (size_t probe = 0u; probe < kRingSlots; ++probe) {
+            const size_t idx = (nextRingSlot + probe) % kRingSlots;
+            if (ringSlots[idx].fenceVal == 0ull) {
+                chosen = idx;
+                break;
+            }
+            if (ringSlots[idx].fenceVal < ringSlots[chosen].fenceVal) chosen = idx;
+        }
+        RingSlot& slot = ringSlots[chosen];
+        if (slot.fenceVal != 0ull) {
+            const HRESULT waitHr = WaitFenceLocked(slot.fenceVal, kDrainTimeoutMs);
+            if (FAILED(waitHr)) return waitHr;
+            SweepCompletedSlotsLocked();
+            if (slot.fenceVal != 0ull) return DXGI_ERROR_DEVICE_REMOVED;
+        }
+        if (!EnsureRingSlotLocked(slot)) return S_FALSE;
+        const HRESULT hr = slot.alloc->Reset();
+        return FAILED(hr) ? hr : slot.cmdList->Reset(slot.alloc.Get(), nullptr);
+    }
+
+    HRESULT SubmitRecordedSlotLocked(
+        size_t chosen, ID3D12Resource* src, ID3D12Resource* dest, bool* queued = nullptr) noexcept
+    {
+        RingSlot& slot = ringSlots[chosen];
+        slot.srcKeepAlive = src;
+        slot.destKeepAlive = dest;
+        slot.fenceVal = ++fenceVal;
+        nextRingSlot = (chosen + 1u) % kRingSlots;
+        ID3D12CommandList* lists[] = {slot.cmdList.Get()};
+        queue->ExecuteCommandLists(1u, lists);
+        if (queued) *queued = true;
+        return SignalTailLocked();
     }
 
     ID3D12Resource* GetOrCreatePatternStagingLocked(const std::byte pattern[16], UINT patternBytes) noexcept
@@ -1376,38 +1432,10 @@ struct NeutralGrayUploadCtx {
         ID3D12Resource* const patternBuf = GetOrCreatePatternStagingLocked(blockBytes, blockByteSize);
         if (!patternBuf) return S_FALSE;
 
-        SweepCompletedSlotsLocked();
-        size_t chosen = kRingSlots;
-        for (size_t probe = 0u; probe < kRingSlots; ++probe) {
-            const size_t idx = (nextRingSlot + probe) % kRingSlots;
-            if (ringSlots[idx].fenceVal == 0ull) {
-                chosen = idx;
-                break;
-            }
-        }
-        if (chosen == kRingSlots) {
-            // All 32 async slots in flight: wait only on the oldest slot.
-            UINT64 oldestFence = UINT64_MAX;
-            for (size_t i = 0u; i < kRingSlots; ++i) {
-                if (ringSlots[i].fenceVal != 0ull && ringSlots[i].fenceVal < oldestFence) {
-                    oldestFence = ringSlots[i].fenceVal;
-                    chosen = i;
-                }
-            }
-            if (chosen == kRingSlots) chosen = nextRingSlot % kRingSlots;
-            WaitFenceLocked(ringSlots[chosen].fenceVal, INFINITE);
-            SweepCompletedSlotsLocked();
-            if (ringSlots[chosen].fenceVal != 0ull) {
-                return DXGI_ERROR_DEVICE_REMOVED;
-            }
-        }
-
+        size_t chosen = 0u;
+        HRESULT hr = BeginRecordingLocked(chosen);
+        if (hr != S_OK) return hr;
         RingSlot& slot = ringSlots[chosen];
-        if (!EnsureRingSlotLocked(slot)) return S_FALSE;
-
-        HRESULT hr = slot.alloc->Reset();
-        if (SUCCEEDED(hr)) hr = slot.cmdList->Reset(slot.alloc.Get(), nullptr);
-        if (FAILED(hr)) return hr;
 
         if (queueType == D3D12_COMMAND_LIST_TYPE_DIRECT) {
             D3D12_RESOURCE_BARRIER pre{};
@@ -1484,36 +1512,12 @@ struct NeutralGrayUploadCtx {
         hr = slot.cmdList->Close();
         if (FAILED(hr)) return hr;
 
-        ID3D12CommandList* lists[] = {slot.cmdList.Get()};
-        queue->ExecuteCommandLists(1u, lists);
-        const UINT64 targetVal = ++fenceVal;
-        hr = SignalSrvBackingSubmit(queue.Get(), fence.Get(), targetVal);
-        if (FAILED(hr)) {
-            // Same rule as CopyOverlappingMipsLocked: the fill was already
-            // queued by ExecuteCommandLists, so keep this slot occupied
-            // with its fence value (and the destination keep-alive) until
-            // a later Signal advances the fence past targetVal, instead
-            // of leaving fenceVal == 0 where the ring chooser would reuse
-            // the allocator while GPU work is still in flight.
-            slot.destKeepAlive = tex;
-            slot.fenceVal = targetVal;
-            nextRingSlot = (chosen + 1u) % kRingSlots;
-            return hr;
-        }
-        slot.srcKeepAlive.Reset();
-        slot.destKeepAlive = tex;
-        slot.fenceVal = targetVal;
-        nextRingSlot = (chosen + 1u) % kRingSlots;
-        latestSignaledFence.store(targetVal, std::memory_order_release);
-        g_neutralGrayAnySubmitted.store(true, std::memory_order_release);
-        // Advance the shared async copy epoch so ExecuteCommandLists never skips
-        // WaitPendingAsyncUploadsOnQueue when only neutral-gray copies were submitted.
-        uma_upload_detail::GlobalAsyncCopyQueueSubmittedCount().fetch_add(1ull, std::memory_order_release);
+        hr = SubmitRecordedSlotLocked(chosen, patternBuf, tex);
         if (waitSynchronously) {
-            WaitFenceLocked(targetVal, INFINITE);
+            hr = WaitFenceLocked(fenceVal, kDrainTimeoutMs);
             SweepCompletedSlotsLocked();
         }
-        return S_OK;
+        return hr;
     }
 
     HRESULT CopyOverlappingMipsLocked(
@@ -1524,7 +1528,8 @@ struct NeutralGrayUploadCtx {
         UINT dstBaseMip,
         UINT fullMipLevels,
         UINT slices,
-        bool isVolume) noexcept
+        bool isVolume,
+        bool* queued) noexcept
     {
         const UINT overlapStart = (std::max)(srcBaseMip, dstBaseMip);
         const UINT srcMips = fullMipLevels - srcBaseMip;
@@ -1532,37 +1537,10 @@ struct NeutralGrayUploadCtx {
         const UINT effSlices = isVolume ? 1u : (std::max)(1u, slices);
         if (!EnsureInitializedLocked(dev)) return S_FALSE;
 
-        SweepCompletedSlotsLocked();
-        size_t chosen = kRingSlots;
-        for (size_t probe = 0u; probe < kRingSlots; ++probe) {
-            const size_t idx = (nextRingSlot + probe) % kRingSlots;
-            if (ringSlots[idx].fenceVal == 0ull) {
-                chosen = idx;
-                break;
-            }
-        }
-        if (chosen == kRingSlots) {
-            UINT64 oldestFence = UINT64_MAX;
-            for (size_t i = 0u; i < kRingSlots; ++i) {
-                if (ringSlots[i].fenceVal != 0ull && ringSlots[i].fenceVal < oldestFence) {
-                    oldestFence = ringSlots[i].fenceVal;
-                    chosen = i;
-                }
-            }
-            if (chosen == kRingSlots) chosen = nextRingSlot % kRingSlots;
-            WaitFenceLocked(ringSlots[chosen].fenceVal, INFINITE);
-            SweepCompletedSlotsLocked();
-            if (ringSlots[chosen].fenceVal != 0ull) {
-                return DXGI_ERROR_DEVICE_REMOVED;
-            }
-        }
-
+        size_t chosen = 0u;
+        HRESULT hr = BeginRecordingLocked(chosen);
+        if (hr != S_OK) return hr;
         RingSlot& slot = ringSlots[chosen];
-        if (!EnsureRingSlotLocked(slot)) return S_FALSE;
-
-        HRESULT hr = slot.alloc->Reset();
-        if (SUCCEEDED(hr)) hr = slot.cmdList->Reset(slot.alloc.Get(), nullptr);
-        if (FAILED(hr)) return hr;
 
         if (queueType == D3D12_COMMAND_LIST_TYPE_DIRECT) {
             D3D12_RESOURCE_BARRIER pre[2]{};
@@ -1616,68 +1594,56 @@ struct NeutralGrayUploadCtx {
         hr = uma_upload::WaitPendingAsyncUploadsOnQueue(queue.Get(), uma_upload::kDomainTexture);
         if (FAILED(hr)) return hr;
 
-        ID3D12CommandList* lists[] = {slot.cmdList.Get()};
-        queue->ExecuteCommandLists(1u, lists);
-        const UINT64 targetVal = ++fenceVal;
-        hr = SignalSrvBackingSubmit(queue.Get(), fence.Get(), targetVal);
-        if (FAILED(hr)) {
-            // ExecuteCommandLists already queued this copy, so the slot
-            // must stay occupied: assigning fenceVal prevents the ring
-            // chooser from reusing this allocator and prevents
-            // SweepCompletedSlotsLocked from dropping the keep-alive
-            // references until a later Signal advances the fence past
-            // targetVal. targetVal is not published as
-            // latestSignaledFence because no Signal was enqueued for it.
-            slot.srcKeepAlive = srcTex;
-            slot.destKeepAlive = dstTex;
-            slot.fenceVal = targetVal;
-            nextRingSlot = (chosen + 1u) % kRingSlots;
-            return hr;
-        }
-        slot.srcKeepAlive = srcTex;
-        slot.destKeepAlive = dstTex;
-        slot.fenceVal = targetVal;
-        nextRingSlot = (chosen + 1u) % kRingSlots;
-        latestSignaledFence.store(targetVal, std::memory_order_release);
-        g_neutralGrayAnySubmitted.store(true, std::memory_order_release);
-        uma_upload_detail::GlobalAsyncCopyQueueSubmittedCount().fetch_add(1ull, std::memory_order_release);
-        uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance().NotifyAsyncSubmit();
-        return S_OK;
+        return SubmitRecordedSlotLocked(chosen, srcTex, dstTex, queued);
     }
 
     HRESULT QueueGpuWaitIfPending(ID3D12CommandQueue* consumerQueue) const noexcept
     {
-        const UINT64 target = latestSignaledFence.load(std::memory_order_acquire);
-        if (target == 0ull || !consumerQueue) return S_OK;
-        if (lastKnownCompletedFence.load(std::memory_order_acquire) >= target) return S_OK;
+        if (!consumerQueue || !publishedPending.load(std::memory_order_acquire)) return S_OK;
         Microsoft::WRL::ComPtr<ID3D12Device> producerDevice;
-        ID3D12CommandQueue* producerQueueRaw = nullptr;
-        Microsoft::WRL::ComPtr<ID3D12Fence> f;
+        Microsoft::WRL::ComPtr<ID3D12CommandQueue> producerQueue;
+        Microsoft::WRL::ComPtr<ID3D12Fence> producerFence;
+        UINT64 target = 0ull;
+        HRESULT signalHr = S_OK;
         {
             SharedSrwLockGuard g(publishLock);
-            if (!publishedFence || publishedQueueRaw == consumerQueue) return S_OK;
+            if (!publishedPending.load(std::memory_order_relaxed) ||
+                !publishedFence || publishedQueueRaw == consumerQueue) return S_OK;
             producerDevice = publishedDeviceRaw;
-            producerQueueRaw = publishedQueueRaw;
-            f = publishedFence;
+            producerQueue = publishedQueueRaw;
+            producerFence = publishedFence;
+            target = publishedTarget;
+            signalHr = publishedStatus;
         }
-        const UINT64 completed = f->GetCompletedValue();
-        if (completed != UINT64_MAX && completed >= target) {
-            AdvanceKnownCompleted(completed);
+        if (FAILED(signalHr)) {
+            // Only the producer queue can order work behind an unmarked Execute.
+            // A related consumer must stop until a real marker has been accepted.
+            Microsoft::WRL::ComPtr<ID3D12Device> consumerDevice;
+            const HRESULT devHr = consumerQueue->GetDevice(IID_PPV_ARGS(consumerDevice.GetAddressOf()));
+            if (FAILED(devHr)) return devHr;
+            const HRESULT match = CheckFenceDeviceIdentity(consumerDevice.Get(), producerDevice.Get());
+            return match == S_OK ? signalHr : match;
+        }
+        if (CheckFenceProgress(producerFence.Get(), target, producerDevice.Get()) == S_OK) {
+            ExclusiveSrwLockGuard g(publishLock);
+            if (publishedFence.Get() == producerFence.Get() && publishedTarget == target) {
+                publishedPending.store(false, std::memory_order_release);
+            }
             return S_OK;
         }
         return uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance().QueueGpuWaitOnce(
-            consumerQueue, f.Get(), target, producerDevice.Get(), producerQueueRaw, false);
+            consumerQueue, producerFence.Get(), target, producerDevice.Get(), producerQueue.Get(), false);
     }
 
-    void WaitForIdleIfDevice(ID3D12Device* targetDevRaw, const IUnknown* targetDevIdentity) noexcept
+    HRESULT WaitForIdleIfDevice(ID3D12Device* targetDevRaw, const IUnknown* targetDevIdentity) noexcept
     {
-        if (latestSignaledFence.load(std::memory_order_acquire) == 0ull) return;
         std::lock_guard<std::mutex> lock(mutex);
         const bool devMatch = (device == targetDevRaw) ||
             (targetDevIdentity != nullptr && deviceIdentity == targetDevIdentity);
-        if (!devMatch || !fence || fenceVal == 0ull) return;
-        WaitFenceLocked(fenceVal, 5000u);
+        if (!devMatch || !fence || fenceVal == 0ull) return S_OK;
+        const HRESULT hr = WaitFenceLocked(fenceVal, kDrainTimeoutMs);
         SweepCompletedSlotsLocked();
+        return hr;
     }
 };
 
@@ -1703,29 +1669,31 @@ public:
 
     void Release(const void* owner) noexcept
     {
-        auto doomed = owners_.Remove(owner);
-        if (doomed) {
-            std::lock_guard<std::mutex> ctxLock(doomed->mutex);
-            doomed->ResetLocked();
-        }
+        auto ctx = owners_.Find(owner);
+        if (!ctx) return;
+        std::lock_guard<std::mutex> ctxLock(ctx->mutex);
+        if (ctx->closing) return;
+        // Keep the dependency visible until the last submitted slot is drained.
+        ctx->closing = true;
+        (void)ctx->ResetLocked(/*abandon=*/true);
+        owners_.Remove(owner);
     }
 
     HRESULT QueueGpuWaitLatest(ID3D12CommandQueue* consumerQueue) const noexcept
     {
-        if (!consumerQueue || !g_neutralGrayAnySubmitted.load(std::memory_order_relaxed)) return S_OK;
+        if (!consumerQueue || !g_neutralGrayAnySubmitted.load(std::memory_order_acquire)) return S_OK;
         return owners_.Visit([&](NeutralGrayUploadCtx& ctx) noexcept {
             return ctx.QueueGpuWaitIfPending(consumerQueue);
         });
     }
 
-    void WaitForIdle(ID3D12Device* device) noexcept
+    HRESULT WaitForIdle(ID3D12Device* device) noexcept
     {
-        if (!device || !g_neutralGrayAnySubmitted.load(std::memory_order_relaxed)) return;
+        if (!device || !g_neutralGrayAnySubmitted.load(std::memory_order_acquire)) return S_OK;
         const IUnknown* const devId = ResolveComIdentityPtr(device);
-        static_cast<void>(owners_.Visit([&](NeutralGrayUploadCtx& ctx) noexcept {
-            ctx.WaitForIdleIfDevice(device, devId);
-            return S_OK;
-        }));
+        return owners_.Visit([&](NeutralGrayUploadCtx& ctx) noexcept {
+            return ctx.WaitForIdleIfDevice(device, devId);
+        });
     }
 
 private:
@@ -1738,12 +1706,12 @@ private:
 
 void ArmSrvBackingSignalFailureForTest(UINT64 nthSignal, HRESULT failureHr) noexcept
 {
-    g_srvBackingSubmitSignalFailHr.store(failureHr, std::memory_order_relaxed);
+    g_srvBackingSignalFailHr.store(failureHr, std::memory_order_relaxed);
     const int64_t countdown = nthSignal == 0ull ? int64_t{0}
         : nthSignal > static_cast<UINT64>((std::numeric_limits<int64_t>::max)())
             ? (std::numeric_limits<int64_t>::max)()
             : static_cast<int64_t>(nthSignal);
-    g_srvBackingSubmitSignalFailCountdown.store(countdown, std::memory_order_release);
+    g_srvBackingSignalFailCountdown.store(countdown, std::memory_order_release);
 }
 
 bool FillNeutralGrayBlockBytes(
@@ -2009,8 +1977,10 @@ HRESULT CopyOverlappingTextureMips(
     UINT dstBaseMip,
     UINT fullMipLevels,
     UINT slices,
-    bool isVolume) noexcept
+    bool isVolume,
+    bool* queued) noexcept
 {
+    if (queued) *queued = false;
     if (!device || !srcTex || !dstTex || fullMipLevels == 0u ||
         srcBaseMip >= fullMipLevels || dstBaseMip >= fullMipLevels) {
         return S_FALSE;
@@ -2019,12 +1989,12 @@ HRESULT CopyOverlappingTextureMips(
     if (!ctx) return S_FALSE;
     std::lock_guard<std::mutex> lock(ctx->mutex);
     return ctx->CopyOverlappingMipsLocked(
-        device, srcTex, srcBaseMip, dstTex, dstBaseMip, fullMipLevels, slices, isVolume);
+        device, srcTex, srcBaseMip, dstTex, dstBaseMip, fullMipLevels, slices, isVolume, queued);
 }
 
-void WaitForNeutralGrayIdle(ID3D12Device* device) noexcept
+HRESULT WaitForNeutralGrayIdle(ID3D12Device* device) noexcept
 {
-    NeutralGrayUploaderPool::Instance().WaitForIdle(device);
+    return NeutralGrayUploaderPool::Instance().WaitForIdle(device);
 }
 
 } // namespace srv_backing

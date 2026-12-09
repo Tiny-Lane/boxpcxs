@@ -43,10 +43,8 @@ struct SubresourceDedupStats {
 SubresourceDedupStats SnapshotSubresourceDedupStats() noexcept;
 void InvalidateSubresourceDedupTexture(ID3D12Resource* tex) noexcept;
 
-// Test-only one-shot Signal failure injection for SubmitCopyBatch.
-// nthSignal is 1-based over submit-path Signals after arming; 0 disarms.
-// The armed call returns failureHr without issuing the real Signal. All
-// other submit Signals and the Shutdown drain re-Signal stay real.
+// Test-only one-shot failure before the native submit or shutdown Signal.
+// nthSignal is 1-based after arming; 0 disarms.
 void ArmCopyQueueSignalFailureForTest(UINT64 nthSignal, HRESULT failureHr) noexcept;
 
 
@@ -113,7 +111,8 @@ public:
 
     size_t PollCompleted() noexcept;
     UINT64 TrimIdleStaging(UINT64 keepFloorBytes = 0ull) noexcept;
-    void Shutdown() noexcept;
+    // On an unconfirmed marker, keep the stopped ring alive for a retry.
+    HRESULT Shutdown(DWORD timeoutMs = 5000u) noexcept;
 
 private:
     struct MappedUploadChunk {
@@ -153,6 +152,13 @@ private:
         bool recording = false;
     };
 
+    struct UnretiredUploads {
+        Microsoft::WRL::ComPtr<ID3D12Device> device;
+        Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+        Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+        std::array<RingSlot, kRingSize> ring{};
+    };
+
     HRESULT AcquireStagingSlice(
         UINT64 bytes,
         std::shared_ptr<MappedUploadChunk>& outChunk,
@@ -178,6 +184,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue_;
     Microsoft::WRL::ComPtr<ID3D12Fence> fence_;
     std::array<RingSlot, kRingSize> ring_{};
+    std::unique_ptr<UnretiredUploads> unretiredUploads_;
     size_t nextSlotCursor_ = 0u;
     UINT64 nextFenceValue_ = 1ull;
     std::atomic<UINT64> lastSubmittedFence_{0ull};

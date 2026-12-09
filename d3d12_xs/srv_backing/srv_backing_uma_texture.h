@@ -1095,7 +1095,8 @@ void RecordTex1dTraceSample(
 void ArmNextClampedUpgradeOverlapCopyFalseForTest() noexcept;
 void DisarmClampedUpgradeOverlapCopyFalseForTest() noexcept;
 
-// Queue overlapping subresources asynchronously. S_FALSE means no copy was queued.
+// Queue overlapping subresources asynchronously. An Execute followed by a
+// failed Signal still sets queued; the destination cannot be overwritten as a fallback.
 HRESULT CopyOverlappingTextureMips(
     const ScarlettSrvBackingResolver& ownerResolver,
     ID3D12Device* device,
@@ -1105,7 +1106,8 @@ HRESULT CopyOverlappingTextureMips(
     UINT dstBaseMip,
     UINT fullMipLevels,
     UINT slices,
-    bool isVolume) noexcept;
+    bool isVolume,
+    bool* queued = nullptr) noexcept;
 
 // Computes a full 128-bit content digest across all subresources in [startMip .. endMipExclusive).
 // Returns true iff every subresource in the range is readable and non-zero (safe for content sharing).

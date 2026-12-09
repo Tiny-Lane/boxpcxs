@@ -16,12 +16,9 @@ namespace srv_backing {
 
 inline std::atomic<uint64_t> g_tagBufCreationEpoch{1ull};
 
-// Test-only one-shot Signal failure injection for the neutral-gray upload
-// submit paths in srv_backing_upload.cpp (UploadLocked and
-// CopyOverlappingMipsLocked). nthSignal is 1-based over submit-path Signals
-// after arming; 0 disarms. The armed call returns failureHr without issuing
-// the real Signal. All other submit Signals and the reset drain re-Signal
-// stay real.
+// Test-only one-shot failure injection for neutral-gray and mip-overlap Signals.
+// nthSignal is 1-based across submission and recovery Signals after arming.
+// 0 disarms. The armed call returns failureHr before issuing the native Signal.
 void ArmSrvBackingSignalFailureForTest(UINT64 nthSignal, HRESULT failureHr) noexcept;
 
 using SharedSrwLockGuard = pc_compat::SrwSharedGuard;
@@ -657,7 +654,8 @@ void InvalidateUmaBufferSlabPoolRanges(const std::pair<UINT64, UINT64>* ranges, 
 // Confirmed XMem unmap retirement: clears lookup metadata AND retires intersecting
 // static sparse pieces into the 3D-frame + ms + descriptor-purge gated resting queue.
 // Call ONLY on confirmed unmapTitleRanges AFTER descBridge->PurgeUnmappedNativeViews(...).
-void RetireUnmappedUmaBufferSlabRanges(const std::pair<UINT64, UINT64>* ranges, size_t count) noexcept;
+void RetireUnmappedUmaBufferSlabRanges(
+    const std::pair<UINT64, UINT64>* ranges, size_t count, bool verifyWithdrawn = false) noexcept;
 // Advances the sparse geometry 3D scene-frame retirement clock.
 // Call ONLY on confirmed 3D scene presents (never on 1 ms UI-only PresentX frames).
 void NotifyUmaBufferSlab3dPresent(UINT64 scene3dFrameIndex = 0ull) noexcept;

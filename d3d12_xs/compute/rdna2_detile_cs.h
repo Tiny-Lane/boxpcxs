@@ -158,10 +158,8 @@ private:
     std::shared_ptr<Rdna2DetileCs::SharedDevicePsoEntry> entry_;
 };
 
-// Test-only one-shot Signal failure injection for Rdna2AsyncTextureUploader::SubmitBatch.
-// nthSignal is 1-based over submit-path Signals after arming; 0 disarms.
-// The armed call returns failureHr without issuing the real Signal. All
-// other submit Signals and the Shutdown drain re-Signal stay real.
+// Test-only one-shot failure before the native submit or shutdown Signal.
+// nthSignal is 1-based after arming; 0 disarms.
 void ArmDetileQueueSignalFailureForTest(UINT64 nthSignal, HRESULT failureHr) noexcept;
 
 class Rdna2AsyncTextureUploader final {
@@ -230,7 +228,8 @@ public:
     UINT64 TrimIdleStaging(bool dropActiveIfIdle = true) noexcept;
     HRESULT WaitForFence(UINT64 fenceValue, DWORD timeoutMs = INFINITE) noexcept;
     HRESULT QueueGpuWait(ID3D12CommandQueue* consumerQueue, UINT64 targetFenceValue = 0ull) noexcept;
-    void Shutdown() noexcept;
+    // On an unconfirmed marker, keep the stopped ring alive for a retry.
+    HRESULT Shutdown(DWORD timeoutMs = 5000u) noexcept;
 
     Stats SnapshotStats() const noexcept;
 
@@ -256,6 +255,14 @@ private:
         bool inFlight = false;
     };
 
+    struct UnretiredUploads {
+        Microsoft::WRL::ComPtr<ID3D12Device> device;
+        Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+        Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+        std::shared_ptr<Rdna2DetileCs> detiler;
+        std::vector<RingSlot> ring;
+    };
+
     size_t CollectCompletedLocked(
         UINT64 completedFence, bool deviceRemoved,
         CompletedCallbacks& outCallbacks) noexcept;
@@ -270,6 +277,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Fence> fence_;
     std::shared_ptr<Rdna2DetileCs> detiler_;
     std::vector<RingSlot> ring_;
+    std::unique_ptr<UnretiredUploads> unretiredUploads_;
     size_t nextSlotCursor_ = 0u;
     UINT64 nextFenceValue_ = 1ull;
 

@@ -911,7 +911,15 @@ std::shared_ptr<UmaTextureAheadUploader> UmaTextureAheadUploader::Create(
 
 UmaTextureAheadUploader::~UmaTextureAheadUploader() noexcept
 {
-    Shutdown();
+    if (SUCCEEDED(Shutdown()) || !unretiredUploads_) return;
+
+    // The final owner cannot return live staging chunks to their pool when
+    // queue retirement is unconfirmed. Keep the GPU references until exit.
+    unretiredUploads_->device = std::move(device_);
+    unretiredUploads_->queue = std::move(queue_);
+    unretiredUploads_->fence = std::move(fence_);
+    unretiredUploads_->ring = std::move(ring_);
+    (void)unretiredUploads_.release();
 }
 
 HRESULT UmaTextureAheadUploader::Initialize(ID3D12Device* device) noexcept
@@ -919,6 +927,9 @@ HRESULT UmaTextureAheadUploader::Initialize(ID3D12Device* device) noexcept
     if (!device) {
         return E_POINTER;
     }
+    // Reserve the final-owner keepalive while allocation failure is harmless.
+    auto unretiredUploads = std::unique_ptr<UnretiredUploads>(new (std::nothrow) UnretiredUploads());
+    if (!unretiredUploads) return E_OUTOFMEMORY;
     const D3D12_COMMAND_QUEUE_DESC qDesc{
         D3D12_COMMAND_LIST_TYPE_COPY,
         D3D12_COMMAND_QUEUE_PRIORITY_NORMAL,
@@ -937,9 +948,11 @@ HRESULT UmaTextureAheadUploader::Initialize(ID3D12Device* device) noexcept
     }
     {
         std::lock_guard<std::mutex> lock(ringMutex_);
+        if (fence_) return E_UNEXPECTED;
         device_ = device;
         queue_ = std::move(queue);
         fence_ = std::move(fence);
+        unretiredUploads_ = std::move(unretiredUploads);
         nextSlotCursor_ = 0u;
         nextFenceValue_ = 1ull;
         lastSubmittedFence_.store(0ull, std::memory_order_release);
@@ -1447,75 +1460,42 @@ UINT64 UmaTextureAheadUploader::TrimIdleStaging(UINT64 keepFloorBytes) noexcept
     return unpooledFreedBytes + stagingPool_.TrimToBytes(effectiveFloor);
 }
 
-void UmaTextureAheadUploader::Shutdown() noexcept
+HRESULT UmaTextureAheadUploader::Shutdown(DWORD timeoutMs) noexcept
 {
     ready_.store(false, std::memory_order_release);
-
-    const bool dllShuttingDown = pc_compat::pool_core::IsProcessShuttingDown();
+    if (pc_compat::pool_core::IsProcessShuttingDown()) return E_ABORT;
 
     CompletedCallbacks remaining{};
     {
         std::unique_lock<std::mutex> lock(ringMutex_);
-        if (!dllShuttingDown) {
-            // Shutdown must not destroy a slot still owned by a recorder.
-            ringCv_.wait(lock, [this]() noexcept {
-                for (const auto& s : ring_) {
-                    if (s.recording) return false;
-                }
-                return true;
-            });
-            const UINT64 target = lastSubmittedFence_.load(std::memory_order_acquire);
-            UINT64 orphanTarget = target;
-            for (const auto& s : ring_) {
-                if (s.inFlight && s.fenceValue > orphanTarget) orphanTarget = s.fenceValue;
-            }
-            ComPtr<ID3D12Fence> drainFence = fence_;
-            ComPtr<ID3D12Device> drainDevice = device_;
-            ComPtr<ID3D12CommandQueue> drainQueue = queue_;
-            lock.unlock();
-            // Normal teardown drains submitted GPU references; unlike optional
-            // acquisition it cannot discard live resources on a caller timeout.
-            // A slot whose Signal failed after Execute carries a fence value
-            // that no submission signaled; re-signal that value once so the
-            // drain wait rests on a real completion point, then wait for it.
-            UINT64 drainTarget = target;
-            if (orphanTarget > target && drainQueue && drainFence &&
-                SUCCEEDED(drainQueue->Signal(drainFence.Get(), orphanTarget))) {
-                drainTarget = orphanTarget;
-            }
-            if (drainFence && drainTarget) {
-                (void)WaitForFenceProgress(drainFence.Get(), drainTarget, INFINITE, drainDevice.Get());
-            }
-            lock.lock();
+        // Finish owners of recording slots before selecting the true queue tail.
+        ringCv_.wait(lock, [this]() noexcept {
+            return std::none_of(ring_.begin(), ring_.end(), [](const RingSlot& s) { return s.recording; });
+        });
+        UINT64 target = 0ull;
+        for (const auto& slot : ring_) {
+            if (slot.inFlight) target = (std::max)(target, slot.fenceValue);
         }
+        const HRESULT hr = pc_compat::uma_upload::DrainSubmittedTextureUploads(
+            queue_.Get(), fence_.Get(), device_.Get(), target, lastSubmittedFence_, timeoutMs, &SignalCopySubmit);
         const UINT64 finalCompleted = fence_ ? fence_->GetCompletedValue() : 0ull;
-        const bool devRem = (finalCompleted == UINT64_MAX) || dllShuttingDown;
+        const bool devRem = finalCompleted == UINT64_MAX ||
+            (FAILED(hr) && pc_compat::uma_upload::TextureUploadDeviceRemoved(fence_.Get(), device_.Get()));
+        if (FAILED(hr) && !devRem && finalCompleted < target) return hr;
+
         CollectCompletedLocked(devRem ? 0ull : finalCompleted, devRem, remaining);
-        bool anyStillRecording = false;
         for (auto& s : ring_) {
-            if (s.recording) {
-                anyStillRecording = true;
-                continue;
-            }
-            s.list.Reset();
-            s.allocator.Reset();
-            s.retainedResources.clear();
-            s.retainedChunks.clear();
-            s.callback = {};
-            s.succeededJobs = 0u;
-            s.fenceValue = 0ull;
-            s.inFlight = false;
-            s.recording = false;
+            s = {};
         }
         fence_.Reset();
         queue_.Reset();
-        if (!anyStillRecording) {
-            device_.Reset();
-        }
+        device_.Reset();
+        unretiredUploads_.reset();
     }
     DispatchCallbacks(remaining);
     static_cast<void>(TrimIdleStaging());
     stagingPool_.Clear();
+    return S_OK;
 }
 
 void UmaTextureAheadUploader::CollectCompletedLocked(

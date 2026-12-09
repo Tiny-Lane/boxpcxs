@@ -16,6 +16,13 @@ namespace pc_compat::uma_upload {
 template <typename Uploader>
 class UploadOwnerRegistry final {
 public:
+    std::shared_ptr<Uploader> Find(const void* owner) const noexcept
+    {
+        SrwSharedGuard lock(mutex_);
+        const auto it = owners_.find(owner);
+        return it == owners_.end() ? nullptr : it->second->load(std::memory_order_acquire);
+    }
+
     std::shared_ptr<Uploader> GetOrCreate(const void* owner) noexcept
     {
         if (!owner) return nullptr;

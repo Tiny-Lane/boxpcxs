@@ -1938,7 +1938,7 @@ void UploadInitialUmaCpuContents(
                 (void)pc_compat::srv_backing::UploadNeutralGrayTextureMips(
                     srvBackingOwner, desktopDevice, &res, actualDesc,
                     0u, totalMips, semFmt);
-                pc_compat::srv_backing::WaitForNeutralGrayIdle(desktopDevice);
+                if (FAILED(pc_compat::srv_backing::WaitForNeutralGrayIdle(desktopDevice))) return;
                 UINT minUp = UINT_MAX;
                 bool anyUp = false;
                 const HRESULT upHr = pc_compat::srv_backing::UploadNonZeroSubresourcesOnly(
@@ -1958,7 +1958,7 @@ void UploadInitialUmaCpuContents(
                     (void)pc_compat::srv_backing::UploadNeutralGrayTextureMips(
                         srvBackingOwner, desktopDevice, &res, actualDesc,
                         0u, preSeedCount, semFmt);
-                    pc_compat::srv_backing::WaitForNeutralGrayIdle(desktopDevice);
+                    if (FAILED(pc_compat::srv_backing::WaitForNeutralGrayIdle(desktopDevice))) return;
                 }
                 const HRESULT upHr = pc_compat::srv_backing::UploadPlacedTextureMipRangeNow(
                     *uploader.get(), res, effectiveScarlettDesc, layout, resolvedVa,
@@ -1993,7 +1993,7 @@ void UploadInitialUmaCpuContents(
                     (void)pc_compat::srv_backing::UploadNeutralGrayTextureMips(
                         srvBackingOwner, desktopDevice, &res, actualDesc,
                         0u, totalMips, semFmt);
-                    pc_compat::srv_backing::WaitForNeutralGrayIdle(desktopDevice);
+                    if (FAILED(pc_compat::srv_backing::WaitForNeutralGrayIdle(desktopDevice))) return;
                     seededNeutralAlready = true;
                     UINT minUp = UINT_MAX;
                     bool anyUp = false;

@@ -1572,7 +1572,19 @@ std::shared_ptr<Rdna2AsyncTextureUploader> Rdna2AsyncTextureUploader::Create(
     }
 }
 
-Rdna2AsyncTextureUploader::~Rdna2AsyncTextureUploader() noexcept { Shutdown(); }
+Rdna2AsyncTextureUploader::~Rdna2AsyncTextureUploader() noexcept
+{
+    if (SUCCEEDED(Shutdown()) || !unretiredUploads_) return;
+
+    // Preserve the detiler's PSOs and GPU storage along with the recordings.
+    // Final teardown with no retirement proof cannot safely release them.
+    unretiredUploads_->device = std::move(device_);
+    unretiredUploads_->queue = std::move(queue_);
+    unretiredUploads_->fence = std::move(fence_);
+    unretiredUploads_->detiler = std::move(detiler_);
+    unretiredUploads_->ring = std::move(ring_);
+    (void)unretiredUploads_.release();
+}
 
 HRESULT Rdna2AsyncTextureUploader::Initialize(ID3D12Device* device, const Options& options) noexcept
 {
@@ -1580,6 +1592,10 @@ HRESULT Rdna2AsyncTextureUploader::Initialize(ID3D12Device* device, const Option
     if (ready_.load(std::memory_order_acquire)) return (device_.Get() == device) ? S_OK : E_UNEXPECTED;
     std::lock_guard<std::mutex> lock(mutex_);
     if (ready_.load(std::memory_order_relaxed)) return (device_.Get() == device) ? S_OK : E_UNEXPECTED;
+    if (fence_) return E_UNEXPECTED;
+    // Reserve the final-owner keepalive before submitting any commands.
+    auto unretiredUploads = std::unique_ptr<UnretiredUploads>(new (std::nothrow) UnretiredUploads());
+    if (!unretiredUploads) return E_OUTOFMEMORY;
     shutdownRequested_.store(false, std::memory_order_release);
 
     D3D12_COMMAND_LIST_TYPE chosenType = options.preferredQueueType;
@@ -1621,6 +1637,7 @@ HRESULT Rdna2AsyncTextureUploader::Initialize(ID3D12Device* device, const Option
     fence_ = std::move(fence);
     detiler_ = std::move(detiler);
     ring_ = std::move(ring);
+    unretiredUploads_ = std::move(unretiredUploads);
     nextSlotCursor_ = 0u;
     nextFenceValue_ = 1ull;
     lastSubmittedFence_.store(0ull, std::memory_order_release);
@@ -1962,29 +1979,12 @@ HRESULT Rdna2AsyncTextureUploader::SubmitBatch(
     return result;
 }
 
-void Rdna2AsyncTextureUploader::Shutdown() noexcept
+HRESULT Rdna2AsyncTextureUploader::Shutdown(DWORD timeoutMs) noexcept
 {
     shutdownRequested_.store(true, std::memory_order_release);
+    if (pc_compat::pool_core::IsProcessShuttingDown()) return E_ABORT;
     { std::lock_guard<std::mutex> submitLock(submitMutex_); }
-    UINT64 pending = lastSubmittedFence_.load(std::memory_order_acquire);
-    {
-        // A slot whose Signal failed after Execute carries a fence value
-        // that no submission signaled. Re-signal the highest such value
-        // once so the drain wait rests on a real completion point before
-        // the retained resources are released below.
-        std::lock_guard<std::mutex> lock(mutex_);
-        UINT64 orphanTarget = pending;
-        for (const auto& s : ring_) {
-            if (s.inFlight && s.fenceValue > orphanTarget) orphanTarget = s.fenceValue;
-        }
-        if (orphanTarget > pending && queue_ && fence_ &&
-            SUCCEEDED(queue_->Signal(fence_.Get(), orphanTarget))) {
-            pending = orphanTarget;
-        }
-    }
-    if (pending > 0ull) (void)WaitForFence(pending, INFINITE);
-    else (void)PollCompleted();
-
+    CompletedCallbacks callbacks{};
     std::vector<RingSlot> droppedRing;
     std::shared_ptr<Rdna2DetileCs> droppedDetiler;
     ComPtr<ID3D12Fence> droppedFence;
@@ -1993,19 +1993,28 @@ void Rdna2AsyncTextureUploader::Shutdown() noexcept
     {
         std::lock_guard<std::mutex> lock(mutex_);
         ready_.store(false, std::memory_order_release);
+        UINT64 target = 0ull;
+        for (const auto& slot : ring_) {
+            if (slot.inFlight) target = (std::max)(target, slot.fenceValue);
+        }
+        const HRESULT hr = uma_upload::DrainSubmittedTextureUploads(
+            queue_.Get(), fence_.Get(), device_.Get(), target, lastSubmittedFence_, timeoutMs, &SignalDetileSubmit);
+        const UINT64 completed = fence_ ? fence_->GetCompletedValue() : 0ull;
+        const bool deviceRemoved = completed == UINT64_MAX ||
+            (FAILED(hr) && uma_upload::TextureUploadDeviceRemoved(fence_.Get(), device_.Get()));
+        if (FAILED(hr) && !deviceRemoved && completed < target) return hr;
+
+        CollectCompletedLocked(deviceRemoved ? 0ull : completed, deviceRemoved, callbacks);
         droppedRing.swap(ring_);
         droppedDetiler = std::move(detiler_);
         droppedFence = std::move(fence_);
         droppedQueue = std::move(queue_);
         droppedDevice = std::move(device_);
+        unretiredUploads_.reset();
         nextSlotCursor_ = 0u;
     }
-    for (auto& slot : droppedRing) {
-        slot.completedCallback = {};
-        slot.retainedResources.clear();
-        slot.list.Reset();
-        slot.allocator.Reset();
-    }
+    DispatchCompletedCallbacks(callbacks);
+    return S_OK;
 }
 
 Rdna2AsyncTextureUploader::Stats Rdna2AsyncTextureUploader::SnapshotStats() const noexcept

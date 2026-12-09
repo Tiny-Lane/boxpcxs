@@ -465,6 +465,7 @@ struct UmaTextureLifecycleHelper {
 
             HRESULT upHr = E_FAIL;
             if (canGpuCopyOverlap) {
+                bool overlapQueued = false;
                 // The one-shot test seam reports the same S_FALSE as a no-queue
                 // guard, so the full-upload fallback below runs unchanged.
                 const HRESULT copyHr = ConsumeForcedClampedUpgradeOverlapCopyFalse()
@@ -472,7 +473,12 @@ struct UmaTextureLifecycleHelper {
                     : CopyOverlappingTextureMips(
                           self, self.device_.Get(), req.oldResource, req.cohEntry.allocatedBaseMip,
                           upgradedTex.Get(), req.newBaseMip, req.effectiveMips,
-                          req.fullLayout.slices, req.fullLayout.volume);
+                          req.fullLayout.slices, req.fullLayout.volume, &overlapQueued);
+                if (FAILED(copyHr) && overlapQueued) {
+                    // The new texture already has a write in flight. Keep the current
+                    // backing until this queue can publish completion of that write.
+                    return out;
+                }
                 // S_FALSE means no copy was queued. The full CPU upload below
                 // must initialize the overlap as well as any newly resident mips.
                 if (copyHr == S_OK) {
@@ -494,9 +500,10 @@ struct UmaTextureLifecycleHelper {
                         if (upHasZeroSubres) {
                             // GPU-ordered via UmaAuxiliaryQueueWaitRegistry (kDomainTexture) on the
                             // subsequent UploadNonZeroSubresourcesOnly queue wait -- zero CPU stall.
-                            (void)UploadNeutralGrayTextureMips(
+                            const HRESULT seedHr = UploadNeutralGrayTextureMips(
                                 &self, self.device_.Get(), upgradedTex.Get(), upgradedDesc,
                                 0u, newFineCount, upNeutralSemFmt);
+                            if (seedHr != S_OK) return out;
                             UINT sparseMinMip = UINT_MAX;
                             bool sparseUploadedAny = false;
                             if (req.newBaseMip == 0u) {
@@ -547,9 +554,10 @@ struct UmaTextureLifecycleHelper {
                     HasAnyZeroOrUnreadableMipOrSlice(
                         req.fullLayout, req.newResolvedVa, req.newBaseMip, req.fullLayout.mipLevels);
                 if (upHasZeroSubres) {
-                    (void)UploadNeutralGrayTextureMips(
+                    const HRESULT seedHr = UploadNeutralGrayTextureMips(
                         &self, self.device_.Get(), upgradedTex.Get(), upgradedDesc,
                         0u, upgradedDesc.MipLevels, upNeutralSemFmt);
+                    if (seedHr != S_OK) return out;
                     UINT sparseMinMip = UINT_MAX;
                     bool sparseUploadedAny = false;
                     if (req.newBaseMip == 0u) {

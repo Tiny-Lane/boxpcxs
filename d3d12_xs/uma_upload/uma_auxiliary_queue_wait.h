@@ -27,6 +27,31 @@ enum ProducerDomain : uint32_t {
 using AuxiliaryQueueWaitFn = HRESULT (*)(ID3D12CommandQueue* consumerQueue) noexcept;
 using AsyncSubmitNotifyFn = void (*)() noexcept;
 
+// A failed Signal can follow a successful Execute. Only a completed marker on
+// the same queue proves that the submitted recording and its leases can retire.
+inline HRESULT DrainSubmittedTextureUploads(
+    ID3D12CommandQueue* queue, ID3D12Fence* fence, ID3D12Device* device, UINT64 target,
+    std::atomic<UINT64>& submitted, DWORD timeoutMs,
+    HRESULT (*signal)(ID3D12CommandQueue*, ID3D12Fence*, UINT64) noexcept) noexcept
+{
+    if (target == 0ull) return S_OK;
+    const HRESULT progress = CheckFenceProgress(fence, target, device);
+    if (progress != S_FALSE) return progress;
+    if (submitted.load(std::memory_order_relaxed) < target) {
+        if (!queue) return E_UNEXPECTED;
+        const HRESULT hr = signal(queue, fence, target);
+        if (FAILED(hr)) return hr;
+        submitted.store(target, std::memory_order_release);
+    }
+    return WaitForFenceProgress(fence, target, timeoutMs, device);
+}
+
+inline bool TextureUploadDeviceRemoved(ID3D12Fence* fence, ID3D12Device* device) noexcept
+{
+    return (fence && fence->GetCompletedValue() == UINT64_MAX) ||
+        (device && FAILED(device->GetDeviceRemovedReason()));
+}
+
 // Snapshot of an active consumer queue fence point (C04): allows auxiliary copy/unmap
 // queues to defer tile unmaps or retirements until in-flight Graphics/Compute readers
 // finish, or to insert an explicit copyQueue->Wait before an immediate tile remap.
