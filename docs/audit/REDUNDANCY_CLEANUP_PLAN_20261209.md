@@ -134,10 +134,13 @@ R116 与 R151 已于确定批次修复并合入，正文移至 Git 历史。以�
 
 | 编号 | 差异要点 | 建议 |
 | --- | --- | --- |
-| NEW-LARP2-08R（残余） | 审计确认根表预扫描无跨调用游标（`core/binding/descriptor_table_scan.cpp:10` 起每次从零全表读取）、提交回退路径在每次提交时全量读取（`descriptors/descriptor_tables.cpp:6895-6897`、`:8453-8458`，游标仅旋转不截断）；写入监视路径与帧门控收集（`descriptors/descriptor_mirror_stores.cpp:3465`）为真增量；无正确性问题，成本集中于无写入监视且未启用只读页防护的配置 | 数据门控：先取得 `tableScans`、无监视回退占比与 `xrayMirrorPagesScanned/HashSkipped` 计数，再决定是否改动预扫描与回退扫描位置 |
-| NEW-LARP2-03/12/14 | 栅栏等待机制不同但语义一致；放置视图表填充周期报告缺失；空闲列表记账可抽为独立类型 | 前者仅在遥测异常时审计；后两者为低优先级诊断与重构机会 |
+| NEW-LARP2-03 | 栅栏等待机制与 LARP 不同但语义一致 | 遥测门控：2026-12-10 阶段分析运行中等待计数无异常（`phase_profile_exec` 锁等待与复用等待均为 0.00ms），仅在遥测出现异常时审计 |
+| NEW-LARP2-12 | 放置池创建路径（`TryCreatePlacedTexture`，`srv_backing/srv_backing_uma_texture_pools.cpp:863`）的放置与新堆计数未进入周期报告 | 低：在放置池补放置与新堆计数并经周期报告输出，补定向测试 |
+| NEW-LARP2-14 | 空闲列表记账可抽为独立类型 | 低：重构机会，不预设改动 |
 
-审计记录（NEW-LARP2-09 已关闭）：单调轮次门控未发现过期复用缺口——桥级计数器仅单调递增无复位、条件化校验（`descriptors/descriptor_tables.cpp:3389-3421`、发布前复核 `:3577-3593`）均以令牌比较、记录存活性或分片守卫复核为前提，现有测试覆盖无关驱逐与源记录驱逐等场景；两套聚合版本并存（`scarlett_descriptor_bridge.h:2475` 的 `MirrorMetadataVersion` 与 `:2492` 的 `SnapshotMirrorEpochs`）属一致性整理机会而非正确性修复，不单独立项。08 与 11 的审计细节见上表残余条目。
+审计记录（NEW-LARP2-09 已关闭）：单调轮次门控未发现过期复用缺口——桥级计数器仅单调递增无复位、条件化校验（`descriptors/descriptor_tables.cpp:3389-3421`、发布前复核 `:3577-3593`）均以令牌比较、记录存活性或分片守卫复核为前提，现有测试覆盖无关驱逐与源记录驱逐等场景；两套聚合版本并存（`scarlett_descriptor_bridge.h:2475` 的 `MirrorMetadataVersion` 与 `:2492` 的 `SnapshotMirrorEpochs`）属一致性整理机会而非正确性修复，不单独立项。NEW-LARP2-11R 已于后续阶段实施完毕（统一辅助、失败不缓存、命中计数）。
+
+审计记录（NEW-LARP2-08R 已关闭）：2026-12-10 演示阶段分析运行（`PC_COMPAT_D3D12_PHASE_PROFILE=1`，60 帧，帧哈希与基线一致）取得计数：表扫描 `tbl(scans=0)`、无绑定表扫描 `bindless(scans=0)`、镜像页扫描 `pages=0 skip=0`、提交镜像扫描快速与全量计数均为 0（总耗时 0.14ms），写入监视活跃堆 1。审计所指两处热点在当前工作负载下不产生可计量的扫描成本，决定不改动根表预扫描与提交回退扫描位置。重开条件：后续游戏或演示遥测出现表扫描或全量扫描计数显著非零时重新评估。
 
 ## 3. 待修正文档问题（压缩清单）
 
