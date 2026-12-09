@@ -144,6 +144,8 @@ $extraCflagsBySrc = @{
     '..\..\third_party\imgui\imgui_widgets.cpp' = '/I..\..\third_party\imgui'
     '..\..\third_party\imgui\backends\imgui_impl_win32.cpp' = '/I..\..\third_party\imgui'
     '..\..\third_party\imgui\backends\imgui_impl_dx12.cpp' = '/I..\..\third_party\imgui'
+    '..\test_binding_uma_coherency.cpp' = '/DBOXPCXS_TEST_FAULT_INJECTION=1'
+    '..\test_writable_alias_gpu.cpp' = '/DBOXPCXS_TEST_FAULT_INJECTION=1'
 }
 
 $testSpecs = @(
@@ -243,9 +245,12 @@ if (-not $SkipBuild -or $Deploy) {
 }
 
 function Get-ObjPath {
-    param([Parameter(Mandatory)][string]$SrcRelPath)
+    param(
+        [Parameter(Mandatory)][string]$SrcRelPath,
+        [string]$ObjectSuffix = ''
+    )
     $base = [System.IO.Path]::GetFileNameWithoutExtension($SrcRelPath)
-    return "obj\$base.obj"
+    return "obj\${base}${ObjectSuffix}.obj"
 }
 
 $compileHelper = '..\..\tools\Invoke-MsvcNinjaCompile.ps1'
@@ -291,12 +296,17 @@ rule dumpbin_imports
 
 $emittedObjs = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 function Add-CompileEdge {
-    param([Parameter(Mandatory)][string]$SrcRelPath)
-    $obj = Get-ObjPath -SrcRelPath $SrcRelPath
+    param(
+        [Parameter(Mandatory)][string]$SrcRelPath,
+        [string]$ObjectPath,
+        [string]$ExtraCflags
+    )
+    $obj = if ($ObjectPath) { $ObjectPath } else { Get-ObjPath -SrcRelPath $SrcRelPath }
     if ($emittedObjs.Add($obj)) {
         [void]$sbBody.AppendLine("build ${obj}: cxx $SrcRelPath | $compileHelper")
-        if ($extraCflagsBySrc.ContainsKey($SrcRelPath)) {
-            [void]$sbBody.AppendLine("  extra_cflags = $($extraCflagsBySrc[$SrcRelPath])")
+        $edgeCflags = if ($ExtraCflags) { $ExtraCflags } elseif ($extraCflagsBySrc.ContainsKey($SrcRelPath)) { $extraCflagsBySrc[$SrcRelPath] } else { $null }
+        if ($edgeCflags) {
+            [void]$sbBody.AppendLine("  extra_cflags = $edgeCflags")
         }
     }
     return $obj
@@ -316,6 +326,17 @@ foreach ($src in $dllDirectSources) {
     $dllDirectObjs.Add((Add-CompileEdge -SrcRelPath $src))
 }
 
+# Test variants of the shared srv_backing translation units. The production
+# objects above never define BOXPCXS_TEST_FAULT_INJECTION; the _test objects
+# define it and are substituted for the production objects only in the two
+# consumer tests listed below (see the test loop). Main DLL inputs unchanged.
+$testVariantObjs = @{}
+$testInjectionConsumerExes = @('d3d12_xs_binding_uma_coherency_test.exe', 'd3d12_xs_writable_alias_gpu_test.exe')
+foreach ($variantSrc in @('..\srv_backing\srv_backing_upload.cpp', '..\srv_backing\srv_backing_decode.cpp')) {
+    $prodObj = Get-ObjPath -SrcRelPath $variantSrc
+    $testVariantObjs[$prodObj] = Add-CompileEdge -SrcRelPath $variantSrc -ObjectPath (Get-ObjPath -SrcRelPath $variantSrc -ObjectSuffix '_test') -ExtraCflags '/DBOXPCXS_TEST_FAULT_INJECTION=1'
+}
+
 $dllInputs = @($dllDirectObjs) + $dllLinkLibs
 [void]$sbBody.AppendLine("build d3d12_xs.dll | d3d12_xs.lib d3d12_xs.map: link_dll $($dllInputs -join ' ') | ..\d3d12_xs.def")
 [void]$sbBody.AppendLine('build d3d12_xs_exports.txt: dumpbin_exports d3d12_xs.dll')
@@ -330,7 +351,16 @@ foreach ($spec in $testSpecs) {
             $testObjs.Add((Add-CompileEdge -SrcRelPath $extraSrc))
         }
     }
-    $inputs = if ($spec.ContainsKey('LinkDllInputs') -and $spec.LinkDllInputs) { @($testObjs.ToArray()) + @($dllInputs) } else { @($testObjs.ToArray()) + @($spec.Deps) }
+    # Consumer tests substitute the _test variant objects for the production
+    # srv_backing objects before concatenation; never append the variants
+    # alongside the production objects (duplicate symbols).
+    $specDllInputs = $dllInputs
+    if ($spec.ContainsKey('LinkDllInputs') -and $spec.LinkDllInputs -and $spec.Exe -in $testInjectionConsumerExes) {
+        $specDllInputs = @($dllInputs | ForEach-Object {
+            if ($testVariantObjs.ContainsKey($_)) { $testVariantObjs[$_] } else { $_ }
+        })
+    }
+    $inputs = if ($spec.ContainsKey('LinkDllInputs') -and $spec.LinkDllInputs) { @($testObjs.ToArray()) + @($specDllInputs) } else { @($testObjs.ToArray()) + @($spec.Deps) }
     # Tests that LoadLibrary the shim need a current DLL but do not link it.
     $runtimeInputs = if ($spec['RuntimeDll']) { ' || d3d12_xs.dll' } else { '' }
     [void]$sbBody.AppendLine("build $($spec.Exe): link_exe $($inputs -join ' ')$runtimeInputs")

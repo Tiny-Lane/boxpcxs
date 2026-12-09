@@ -363,15 +363,25 @@ public:
         ID3D12Device* filterDevice,
         std::vector<ActiveQueueFenceSnapshot>& out) noexcept;
 
+    // 返回 false 表示快照不完整（分配失败或进程关闭中），out 内容不可作为
+    // 完整集合使用，调用方必须按失败处理。
+    static bool TrySnapshotActiveQueueFences(
+        ID3D12Device* filterDevice,
+        std::vector<ActiveQueueFenceSnapshot>& out) noexcept;
+
     // Collect active Direct/Compute title queue fences for cross-subsystem
     // synchronization (e.g. sparse backing recycling). PointT carries fence and value.
+    // TryCollectActiveTitleQueueFencePoints 返回 false 表示集合不完整，
+    // outFences 不可作为完整依赖集合使用。
     template <typename PointT>
-    static void CollectActiveTitleQueueFencePoints(
+    static bool TryCollectActiveTitleQueueFencePoints(
         ID3D12Device* filterDevice,
         std::vector<PointT>& outFences) noexcept
     {
         std::vector<ActiveQueueFenceSnapshot> snaps;
-        SnapshotActiveQueueFences(filterDevice, snaps);
+        if (!TrySnapshotActiveQueueFences(filterDevice, snaps)) {
+            return false;
+        }
         for (auto& snap : snaps) {
             if (!snap.fence || snap.lastSubmittedFence == 0ull) {
                 continue;
@@ -389,9 +399,18 @@ public:
                 pt.value = snap.lastSubmittedFence;
                 outFences.push_back(std::move(pt));
             } catch (...) {
-                break;
+                return false;
             }
         }
+        return true;
+    }
+
+    template <typename PointT>
+    static void CollectActiveTitleQueueFencePoints(
+        ID3D12Device* filterDevice,
+        std::vector<PointT>& outFences) noexcept
+    {
+        static_cast<void>(TryCollectActiveTitleQueueFencePoints(filterDevice, outFences));
     }
 
     static void SetAlwaysOnSubmitObserver(AlwaysOnSubmitObserverFn fn) noexcept;

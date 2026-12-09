@@ -83,15 +83,18 @@ class ProbeEvidence(unittest.TestCase):
         phase = "exposure-draw-post"
         meta = META.replace("seq=0", "seq=16 schema=2 scene=84").replace("command-list-close", phase)
         target = (f"seq=16 schema=2 scene=84 present=8722 phase={phase} tag=exposure_rt size=1x1 saved=1 "
-                  "source-resource=0xD1 subresource=0 source-depth=1 source-z=0 pixel-bytes=4 "
-                  "shader=0x31fe3d58a8f626e6 writer-op=41 writer-pso=0x12 raw-saved=1 raw-bytes=4")
+                  "source-resource=0xD1 subresource=0 viewFmt=2 source-depth=1 source-z=0 pixel-bytes=16 "
+                  "shader=0xefcdab8967452301 writer-op=41 writer-pso=0x12 raw-saved=1 raw-bytes=16 "
+                  "shader-sha=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
         path = self.root / "pass_f0084_p8722_s16_exposure_rt.bmp"
         path.write_bytes((self.root / "pass_f0084_s00_gb_rt0.bmp").read_bytes())
-        path.with_suffix(".raw").write_bytes(bytes(4))
+        path.with_suffix(".raw").write_bytes(bytes(16))
         probe, = self.report(probes=(meta, target))["probes"]
         self.assertTrue(probe["present_matched"], probe)
-        for valid, invalid in (("31fe3d58a8f626e6", "ff"), ("writer-op=41", "writer-op=4294967295"),
-                               ("writer-pso=0x12", "writer-pso=0x0"), ("source-depth=1", "source-depth=2")):
+        for valid, invalid in (("efcdab8967452301", "ff"), ("writer-op=41", "writer-op=4294967295"),
+                               ("shader-sha=0123", "shader-sha=xxxx"),
+                               ("writer-pso=0x12", "writer-pso=0x0"), ("source-depth=1", "source-depth=2"),
+                               ("viewFmt=2", "viewFmt=10"), ("pixel-bytes=16", "pixel-bytes=8")):
             with self.subTest(invalid=invalid):
                 probe, = self.report(probes=(meta, target.replace(valid, invalid)))["probes"]
                 self.assertFalse(probe["present_matched"], probe)

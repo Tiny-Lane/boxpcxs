@@ -1,6 +1,7 @@
 #include "uma_coherency_common.h"
 
 #include "../fixtures/buffer_readback_fixture.h"
+#include "../fixtures/device_fixture.h"
 
 namespace pc_compat::uma_coherency_test {
 namespace {
@@ -123,21 +124,7 @@ bool CreateOracleD3D12Device(Microsoft::WRL::ComPtr<ID3D12Device>& outDevice)
     }
     std::printf("[CreateOracleD3D12Device] hardware D3D12CreateDevice(nullptr) failed hr=0x%08lX; falling back to WARP\n",
         static_cast<unsigned long>(hwHr));
-    const HMODULE dxgiMod = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    using CreateFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
-    const auto createFactory = dxgiMod ? reinterpret_cast<CreateFactoryFn>(
-        GetProcAddress(dxgiMod, "CreateDXGIFactory1")) : nullptr;
-    if (!createFactory) {
-        return false;
-    }
-    ComPtr<IDXGIFactory4> factory;
-    ComPtr<IDXGIAdapter1> warp;
-    if (FAILED(createFactory(IID_PPV_ARGS(&factory))) || !factory ||
-        FAILED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp))) || !warp) {
-        return false;
-    }
-    return SUCCEEDED(createDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&outDevice))) &&
-        outDevice != nullptr;
+    return pc_compat::test_fixtures::CreateWarpD3D12Device(outDevice, D3D_FEATURE_LEVEL_11_0);
 }
 
 bool SerializeOracleRootSignature(
@@ -165,25 +152,10 @@ bool SerializeOracleRootSignature(
 
 bool CompileOracleCs50(const char* src, std::vector<uint8_t>& outBytecode)
 {
-    using D3DCompileFn = HRESULT(WINAPI*)(
-        LPCVOID, SIZE_T, LPCSTR, const void*, void*, LPCSTR, LPCSTR,
-        UINT, UINT, ID3DBlob**, ID3DBlob**);
-    const HMODULE mod = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    const auto fnCompile = mod ? reinterpret_cast<D3DCompileFn>(GetProcAddress(mod, "D3DCompile")) : nullptr;
-    if (!fnCompile || !src) {
+    if (!src) {
         return false;
     }
-    Microsoft::WRL::ComPtr<ID3DBlob> code;
-    Microsoft::WRL::ComPtr<ID3DBlob> err;
-    const HRESULT hr = fnCompile(
-        src, std::strlen(src), "oracle_cs.hlsl", nullptr, nullptr,
-        "main", "cs_5_0", 0u, 0u, code.GetAddressOf(), err.GetAddressOf());
-    if (FAILED(hr) || !code || code->GetBufferSize() == 0u) {
-        return false;
-    }
-    outBytecode.resize(code->GetBufferSize());
-    std::memcpy(outBytecode.data(), code->GetBufferPointer(), code->GetBufferSize());
-    return true;
+    return CompileTestHlsl(src, "oracle_cs.hlsl", outBytecode, "cs_5_0");
 }
 
 bool CompileTestHlsl(
@@ -218,32 +190,11 @@ bool CompileTestHlsl(
 
 bool CompileUmaCopyComputeShader(std::vector<uint8_t>& outBytecode)
 {
-    using D3DCompileFn = HRESULT(WINAPI*)(
-        LPCVOID, SIZE_T, LPCSTR, const void*, void*, LPCSTR, LPCSTR,
-        UINT, UINT, ID3DBlob**, ID3DBlob**);
-    HMODULE mod = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!mod) {
-        return false;
-    }
-    const auto fnCompile = reinterpret_cast<D3DCompileFn>(GetProcAddress(mod, "D3DCompile"));
-    if (!fnCompile) {
-        return false;
-    }
     static constexpr char kSrc[] =
         "ByteAddressBuffer srcBuf : register(t0);\n"
         "RWByteAddressBuffer dstBuf : register(u0);\n"
         "[numthreads(1,1,1)] void main() { dstBuf.Store2(0, uint2(srcBuf.Load(0), srcBuf.Load(4096))); }\n";
-    Microsoft::WRL::ComPtr<ID3DBlob> code;
-    Microsoft::WRL::ComPtr<ID3DBlob> err;
-    const HRESULT hr = fnCompile(
-        kSrc, sizeof(kSrc) - 1u, "uma_audit_cs.hlsl", nullptr, nullptr,
-        "main", "cs_5_0", 0u, 0u, code.GetAddressOf(), err.GetAddressOf());
-    if (FAILED(hr) || !code || code->GetBufferSize() == 0u) {
-        return false;
-    }
-    outBytecode.resize(code->GetBufferSize());
-    std::memcpy(outBytecode.data(), code->GetBufferPointer(), code->GetBufferSize());
-    return true;
+    return CompileTestHlsl(kSrc, "uma_audit_cs.hlsl", outBytecode, "cs_5_0");
 }
 
 ULONG ProbeComRefCount(IUnknown* obj) noexcept

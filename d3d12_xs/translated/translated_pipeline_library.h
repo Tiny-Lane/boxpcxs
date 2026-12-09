@@ -32,55 +32,10 @@ struct PsoLruFrame3dProvider;
 
 namespace pc_compat::translated_shader_cache {
 
-// Queries reboot-stable PCI hardware IDs (VendorId, DeviceId, SubSysId,
-// Revision) and the UMD driver version for the adapter identified by the
-// current-boot LUID. Loads dxgi.dll dynamically so d3d12_xs.dll keeps zero
-// static DXGI imports.
-[[nodiscard]] inline StablePipelineAdapterIdentity QueryStablePipelineAdapterIdentity(
-    const LUID& luid) noexcept
-{
-    using Microsoft::WRL::ComPtr;
-    using CreateFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
-    StablePipelineAdapterIdentity identity{};
-    HMODULE module = GetModuleHandleW(L"dxgi.dll");
-    const bool loadedHere = (module == nullptr);
-    if (loadedHere) {
-        module = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    }
-    if (!module) {
-        return identity;
-    }
-    {
-        const auto create = reinterpret_cast<CreateFactoryFn>(
-            GetProcAddress(module, "CreateDXGIFactory1"));
-        ComPtr<IDXGIFactory4> factory;
-        ComPtr<IDXGIAdapter1> adapter;
-        if (create &&
-            SUCCEEDED(create(IID_PPV_ARGS(factory.GetAddressOf()))) && factory &&
-            SUCCEEDED(factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(adapter.GetAddressOf()))) &&
-            adapter) {
-            DXGI_ADAPTER_DESC1 desc{};
-            if (SUCCEEDED(adapter->GetDesc1(&desc))) {
-                identity.vendorId = desc.VendorId;
-                identity.deviceId = desc.DeviceId;
-                identity.subSysId = desc.SubSysId;
-                identity.revision = desc.Revision;
-                // Zero PCI ids or an empty description do not identify a
-                // reboot-stable adapter for the disk cache filename.
-                identity.hasHardwareIds = desc.VendorId != 0u &&
-                    desc.DeviceId != 0u && desc.Description[0] != L'\0';
-            }
-            LARGE_INTEGER version{};
-            if (SUCCEEDED(adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &version))) {
-                identity.driverVersion = static_cast<uint64_t>(version.QuadPart);
-            }
-        }
-    }
-    if (loadedHere) {
-        FreeLibrary(module);
-    }
-    return identity;
-}
+// Internal temp-file helpers. Production callers are inside
+// translated_pipeline_library.cpp; detail:: is the test-visible seam for
+// the pipeline-library file contract test.
+namespace detail {
 
 // Parses the creator PID segment immediately after ".psolib." in temp files
 // named "pipeline_library_<id>.psolib.<pid>[.<tick>[.<seq>]].tmp".
@@ -232,6 +187,8 @@ catch (...) {
     return 0u;
 }
 
+} // namespace detail
+
 // Per-demand ceiling in addition to the shared frame wait budget.
 inline constexpr uint32_t kCriticalPsoDemandTimeoutMs = 5000u;
 inline constexpr uint32_t kPsoDemandPollMs = 50u;
@@ -261,7 +218,9 @@ struct PipelineLibraryTelemetry {
     uint64_t prewarmCompletedCount = 0;
     bool warmOnDisk = false;
     bool warmCacheServing = false;
-    uint32_t libraryShardCount = 1u;
+    // Materialized (currently resident) shard count. Distinct from the
+    // configured shard count returned by LibraryShardCount().
+    uint32_t materializedLibraryShardCount = 1u;
     PsoStageTimingStats queueWait{};
     PsoStageTimingStats prepare{};
     PsoStageTimingStats cacheLoad{};
@@ -305,6 +264,8 @@ public:
     [[nodiscard]] bool StaticSamplerDiskCacheAllowed() const noexcept;
     [[nodiscard]] bool IsWarmLibrary() const noexcept;
     [[nodiscard]] bool IsWarmCacheServing() const noexcept;
+    // Configured shard count for this library; telemetry reports the
+    // materialized count as materializedLibraryShardCount.
     [[nodiscard]] uint32_t LibraryShardCount() const noexcept;
     [[nodiscard]] bool CanUseDeterministicStaticSamplerKey(
         bool hasStaticSamplers, bool allStaticSamplersPrimed) const noexcept;
@@ -687,7 +648,6 @@ void AdvancePsoLruClockMs(uint64_t nowMs) noexcept;
 // Runtime policy toggles for cold graphics ID3D12PipelineState LRU eviction.
 [[nodiscard]] bool ColdPsoLruEvictionEnabled() noexcept;
 [[nodiscard]] uint64_t ColdPsoLruIdleThresholdMs() noexcept;
-[[nodiscard]] uint64_t ColdPsoLruIdleThresholdFrames() noexcept;
 [[nodiscard]] uint64_t ColdTemplateIdleThresholdFrames() noexcept;
 [[nodiscard]] size_t ColdPsoLruMinResidentSlots() noexcept;
 

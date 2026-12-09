@@ -74,28 +74,7 @@ struct TempDirGuard {
 
 bool CreateWarpDevice(ComPtr<ID3D12Device>& outDevice)
 {
-    using CreateFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
-    using CreateDeviceFn = HRESULT(WINAPI*)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
-    HMODULE dxgiMod = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    HMODULE d3dMod = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!dxgiMod || !d3dMod) {
-        return false;
-    }
-    const auto fnFactory = reinterpret_cast<CreateFactoryFn>(GetProcAddress(dxgiMod, "CreateDXGIFactory1"));
-    const auto fnDevice = reinterpret_cast<CreateDeviceFn>(GetProcAddress(d3dMod, "D3D12CreateDevice"));
-    if (!fnFactory || !fnDevice) {
-        return false;
-    }
-    ComPtr<IDXGIFactory4> factory;
-    ComPtr<IDXGIAdapter1> warp;
-    if (FAILED(fnFactory(IID_PPV_ARGS(factory.GetAddressOf()))) || !factory) {
-        return false;
-    }
-    if (FAILED(factory->EnumWarpAdapter(IID_PPV_ARGS(warp.GetAddressOf()))) || !warp) {
-        return false;
-    }
-    return SUCCEEDED(fnDevice(warp.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(outDevice.GetAddressOf()))) &&
-           outDevice != nullptr;
+    return pc_compat::test_fixtures::CreateWarpD3D12Device(outDevice, D3D_FEATURE_LEVEL_12_0);
 }
 
 bool CompileMinimalHlsl(
@@ -582,10 +561,10 @@ bool CheckDecoupledSchedulerAndWarmLibrary(ID3D12Device* device, const std::vect
         // .psolib snapshot while keeping active dedup hits warm without reopening,
         // then transparently reopens on demand after dedup entries are pruned.
         warmLib->TrimIdleState(/*force=*/true);
-        if (!warmLib->IsPrimaryLibraryDormant() || warmLib->Telemetry().libraryShardCount != 0u) {
+        if (!warmLib->IsPrimaryLibraryDormant() || warmLib->Telemetry().materializedLibraryShardCount != 0u) {
             std::fprintf(stderr, "FAIL: TrimIdleState(true) did not transition primary library dormant (dormant=%u shards=%u)\n",
                          warmLib->IsPrimaryLibraryDormant() ? 1u : 0u,
-                         warmLib->Telemetry().libraryShardCount);
+                         warmLib->Telemetry().materializedLibraryShardCount);
             return false;
         }
         ComPtr<ID3D12PipelineState> loaded3;
@@ -608,11 +587,11 @@ bool CheckDecoupledSchedulerAndWarmLibrary(ID3D12Device* device, const std::vect
         bool dedup4 = true;
         if (FAILED(warmLib->TryLoadCompute(kKey, csDesc, IID_PPV_ARGS(loaded4.GetAddressOf()), &dedup4)) ||
             !loaded4 || dedup4 || warmLib->IsPrimaryLibraryDormant() ||
-            warmLib->Telemetry().libraryShardCount != 1u) {
+            warmLib->Telemetry().materializedLibraryShardCount != 1u) {
             std::fprintf(stderr, "FAIL: transparent primary library reopen on TryLoadCompute failed (dedup=%u dormant=%u shards=%u)\n",
                          dedup4 ? 1u : 0u,
                          warmLib->IsPrimaryLibraryDormant() ? 1u : 0u,
-                         warmLib->Telemetry().libraryShardCount);
+                         warmLib->Telemetry().materializedLibraryShardCount);
             return false;
         }
         warmLib->TrimIdleState(/*force=*/true);
@@ -3662,7 +3641,7 @@ bool CheckDormantReopenFailureInjectionAndFallback(
             return false;
         }
         lib->TrimIdleState(/*force=*/true);
-        if (!lib->IsPrimaryLibraryDormant() || lib->Telemetry().libraryShardCount != 0u) {
+        if (!lib->IsPrimaryLibraryDormant() || lib->Telemetry().materializedLibraryShardCount != 0u) {
             std::fprintf(stderr, "FAIL: Part 1 library did not enter dormancy\n");
             return false;
         }

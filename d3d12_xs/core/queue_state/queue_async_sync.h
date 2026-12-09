@@ -52,6 +52,21 @@ HRESULT EnqueueRequiredFenceWaits(
 
 void InvalidateRecordedValueProducers(UINT64 begin, UINT64 end) noexcept;
 
+// NEW-Q-9 supply-side snapshot: values of the admission counters defined in
+// queue_async_sync.cpp (plus the packet comparison counter from
+// queue_submission_packet.h). OrderedAsyncSubmitTelemetry lives in
+// queue_state_internal.h, outside this file's ownership, so the snapshot
+// owner copies these fields in when integrating.
+struct QueueAdmissionTelemetry {
+    uint64_t packetReferenceComparisons = 0ull;
+    uint64_t orderedExecPreCaptureRejects = 0ull;
+    uint64_t orderedExecPostCaptureRejects = 0ull;
+    uint64_t heldExecPreCaptureRejects = 0ull;
+    uint64_t orderedAdmissionMutexHoldTicks = 0ull;
+};
+
+QueueAdmissionTelemetry SnapshotQueueAdmissionTelemetry() noexcept;
+
 // Tracks synchronous native PSO compilations (e.g. title threads inside
 // nvgpucomp64.dll via device_pso_creation.cpp) so HeldQueueHub::WaitForRetained
 // and OrderedAsyncSubmitLane do not mistake heavy shader compilation for a hang.

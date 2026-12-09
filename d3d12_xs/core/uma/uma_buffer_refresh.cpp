@@ -3531,9 +3531,16 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                     const UINT64 lastPageOff = static_cast<UINT64>(pLast) << kSmallPageShift;
                     const UINT64 lastPageLen = (std::min)(kSubPageBytes, rec->effectiveSpan - lastPageOff);
                     UINT64 blkHashes[16]{};
+                    bool blkAllZero[16]{};
+                    // 直连物理跨度代次在完整哈希前捕获、哈希后复验：代次稳定时全零页的
+                    // 字节已由同一遍哈希证明，可省略复制与复哈希全量扫描；代次变化或
+                    // 不可用时保持原来的逐页复制扫描语义。
+                    const UINT64 directSpanGenBefore = QueryXMemMappingGenerationFast();
                     if (HashAndProbeBlockPagesGuarded(
                             blockProbe.cpuVa, blkPageCount, lastPageLen,
-                            useFastWbHash, blkHashes)) {
+                            useFastWbHash, blkHashes, blkAllZero)) {
+                        const bool directSpanStable = directSpanGenBefore != 0ull &&
+                            QueryXMemMappingGenerationFast() == directSpanGenBefore;
                         handledWholeBlockFast = true;
                         totalPagesInspected += static_cast<UINT64>(blkPageCount);
                         for (size_t i = 0u; i < blkPageCount; ++i) {
@@ -3552,21 +3559,33 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                             const UINT64 pageOff = static_cast<UINT64>(p) << kSmallPageShift;
                             const UINT64 pageLen = (std::min)(kSubPageBytes, rec->effectiveSpan - pageOff);
                             const UINT64 pageCpuVa = blockProbe.cpuVa + (pageOff - scanSpanStartOff);
-                            bool copiedPage = CopyCpuUmaRangeGuarded(
-                                pageCpuVa, tls.pageReadBuf.data(), static_cast<size_t>(pageLen));
-                            if (!copiedPage) {
-                                copiedPage = ReadTitleUmaRange(
-                                    rec->titleBaseAddr + pageOff, tls.pageReadBuf.data(),
-                                    static_cast<size_t>(pageLen));
-                            }
-                            if (!copiedPage) {
-                                blockReadFailed = true;
-                                anyRoReadFailed = true;
-                                continue;
-                            }
+                            // 仅完整哈希已证明本页全零且直连物理跨度代次复验稳定时，
+                            // 才以本地零页代替直连复制与复哈希；提交哈希即本遍完整哈希值，
+                            // 与原暂存页复哈希在全零时逐位一致。条件不满足保持原扫描。
+                            const bool zeroKnown = directSpanStable && blkAllZero[i];
+                            bool copiedPage = false;
                             bool stagedNz = false;
-                            const UINT64 stagedH = HashAndProbePageForDomain(
-                                tls.pageReadBuf.data(), static_cast<size_t>(pageLen), stagedNz, useFastWbHash);
+                            UINT64 stagedH = 0ull;
+                            if (zeroKnown) {
+                                std::memset(tls.pageReadBuf.data(), 0, static_cast<size_t>(pageLen));
+                                copiedPage = true;
+                                stagedH = blkHashes[i];
+                            } else {
+                                copiedPage = CopyCpuUmaRangeGuarded(
+                                    pageCpuVa, tls.pageReadBuf.data(), static_cast<size_t>(pageLen));
+                                if (!copiedPage) {
+                                    copiedPage = ReadTitleUmaRange(
+                                        rec->titleBaseAddr + pageOff, tls.pageReadBuf.data(),
+                                        static_cast<size_t>(pageLen));
+                                }
+                                if (!copiedPage) {
+                                    blockReadFailed = true;
+                                    anyRoReadFailed = true;
+                                    continue;
+                                }
+                                stagedH = HashAndProbePageForDomain(
+                                    tls.pageReadBuf.data(), static_cast<size_t>(pageLen), stagedNz, useFastWbHash);
+                            }
                             static_cast<void>(stagedNz);
                             ++blockPagesHashed;
                             if (isStreaming) {
@@ -3796,6 +3815,9 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                         bool appended = false;
                         if (respectGpuWritten && overlapsGpu) {
                             const size_t clearStartIdx = pendingGpuClears.size();
+                            const UINT64 prevClearEnd = (clearStartIdx > 0u)
+                                ? pendingGpuClears.back().end
+                                : 0ull;
                             bool reclaimedAnyGpu = false;
                             appended = AppendProjectedPageWithChangedRuns(
                                 tls.dirtySlices, tls.dirtyPayload, pendingGpuClears,
@@ -3803,9 +3825,18 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                                 rec->GetProjectedBaselineBytes(p), gpuWhole, tls.gpuWrittenRanges,
                                 gpuSkippedPages, reclaimedAnyGpu);
                             if (reclaimedAnyGpu && rec->domain == SyncDomain::SectionOrNoWw) {
+                                // 相邻页 clear 合并进已有尾项时 size 不增、仅尾项 end 扩展；
+                                // 此时把尾项一并计入交集范围，由哈希函数按本页区间裁剪，
+                                // 避免本页被清除部分漏算。尾项未扩展时保持原起始索引。
+                                const bool prevTailExtended = clearStartIdx > 0u &&
+                                    pendingGpuClears.size() >= clearStartIdx &&
+                                    pendingGpuClears[clearStartIdx - 1u].end != prevClearEnd;
+                                const size_t effectiveClearStartIdx = prevTailExtended
+                                    ? (clearStartIdx - 1u)
+                                    : clearStartIdx;
                                 commitUploadHash = h ^ ProjectedPageUploadHashKeyAfterClears(
                                     nativeBaseOffset, pageOff, pageLen, gpuWhole,
-                                    tls.gpuWrittenRanges, pendingGpuClears, clearStartIdx);
+                                    tls.gpuWrittenRanges, pendingGpuClears, effectiveClearStartIdx);
                             }
                         } else {
                             AppendDirtySlice(

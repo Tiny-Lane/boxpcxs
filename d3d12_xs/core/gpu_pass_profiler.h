@@ -195,11 +195,11 @@ struct Aggregator final {
         const uint64_t nowMs = ::GetTickCount64();
         const uint64_t prevMs = lastFlushMs.load(std::memory_order_relaxed);
         if (prevMs == 0ull || (nowMs >= prevMs && (nowMs - prevMs) >= 2000ull)) {
-            FlushReport(false);
+            FlushReport();
         }
     }
 
-    void FlushReport(bool force) noexcept
+    void FlushReport() noexcept
     {
         if (!IsEnabled()) return;
         const uint64_t nowMs = ::GetTickCount64();
@@ -212,7 +212,7 @@ struct Aggregator final {
             ::AcquireSRWLockExclusive(&lock);
             const uint64_t prevMs = lastFlushMs.load(std::memory_order_relaxed);
             if ((totalScopes == 0ull && totalLists == 0ull) || freqHz == 0ull ||
-                (!force && prevMs != 0ull && nowMs >= prevMs && (nowMs - prevMs) < 2000ull)) {
+                (prevMs != 0ull && nowMs >= prevMs && (nowMs - prevMs) < 2000ull)) {
                 ::ReleaseSRWLockExclusive(&lock);
                 return;
             }
@@ -371,7 +371,6 @@ struct DevicePool final {
 struct PoolRegistry final {
     std::mutex mutex;
     std::vector<std::shared_ptr<DevicePool>> pools;
-    std::atomic<bool> shuttingDown{false};
 
     static PoolRegistry& Instance() noexcept
     {
@@ -381,7 +380,7 @@ struct PoolRegistry final {
 
     std::shared_ptr<DevicePool> GetOrCreate(ID3D12Device* device) noexcept
     {
-        if (!device || shuttingDown.load(std::memory_order_acquire)) return {};
+        if (!device) return {};
         std::lock_guard<std::mutex> lock(mutex);
         for (const auto& p : pools) {
             if (p && p->deviceKey == device) {
@@ -414,21 +413,6 @@ struct PoolRegistry final {
         created->mappedReadback = static_cast<const unsigned char*>(mapped);
         try { pools.push_back(created); } catch (...) { return {}; }
         return created;
-    }
-
-    void DetachAllOnExit() noexcept
-    {
-        shuttingDown.store(true, std::memory_order_release);
-        std::lock_guard<std::mutex> lock(mutex);
-        for (auto& p : pools) {
-            if (p) {
-                p->failed = true;
-                p->mappedReadback = nullptr;
-                static_cast<void>(p->readback.Detach());
-                static_cast<void>(p->queryHeap.Detach());
-            }
-        }
-        pools.clear();
     }
 };
 
@@ -623,10 +607,9 @@ inline void StampLeaseFence(IUnknown* leaseUnk, ID3D12Fence* fence, UINT64 value
     }
 }
 
-inline void FlushAndMaybeDetach(bool isExit) noexcept
+inline void FlushAndMaybeDetach() noexcept
 {
-    if (IsEnabled()) Aggregator::Instance().FlushReport(isExit);
-    if (isExit) PoolRegistry::Instance().DetachAllOnExit();
+    if (IsEnabled()) Aggregator::Instance().FlushReport();
 }
 
 } // namespace pc_compat::gpu_pass_profiler

@@ -6,6 +6,7 @@
 #include "../../memory/scarlett_writable_buffer_publication.h"
 #include "../../scarlett_command_submission.h"
 #include "../../test_common_runner.h"
+#include "../fixtures/device_fixture.h"
 
 #include <d3d12.h>
 #include <wrl/client.h>
@@ -24,41 +25,6 @@
 namespace pc_compat::tests::submission {
 
 namespace detail {
-
-struct ScopedOracleDevice {
-    HMODULE d3dMod = nullptr;
-    Microsoft::WRL::ComPtr<ID3D12Device> ownedDevice;
-    ID3D12Device* dev = nullptr;
-
-    explicit ScopedOracleDevice(ID3D12Device* existing) noexcept
-        : dev(existing)
-    {
-        if (!dev) {
-            d3dMod = ::LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-            const auto createDev = d3dMod
-                ? std::bit_cast<PFN_D3D12_CREATE_DEVICE>(::GetProcAddress(d3dMod, "D3D12CreateDevice"))
-                : nullptr;
-            if (createDev &&
-                SUCCEEDED(createDev(nullptr, D3D_FEATURE_LEVEL_11_0,
-                                    IID_PPV_ARGS(ownedDevice.GetAddressOf()))) &&
-                ownedDevice) {
-                dev = ownedDevice.Get();
-            }
-        }
-    }
-
-    ~ScopedOracleDevice() noexcept
-    {
-        ownedDevice.Reset();
-        if (d3dMod) {
-            ::FreeLibrary(d3dMod);
-            d3dMod = nullptr;
-        }
-    }
-
-    ScopedOracleDevice(const ScopedOracleDevice&) = delete;
-    ScopedOracleDevice& operator=(const ScopedOracleDevice&) = delete;
-};
 
 struct OracleFencePoint {
     Microsoft::WRL::ComPtr<ID3D12Fence> fence;
@@ -196,11 +162,11 @@ inline pc_compat::test_runner::CaseResult RunC01AlwaysOnSubmitAndFenceRingOracle
     using pc_compat::test_runner::CaseResult;
     using namespace pc_compat::d3d12_internal;
 
-    detail::ScopedOracleDevice holder(existingDevice);
-    if (!holder.dev) {
+    pc_compat::test_fixtures::NativeDeviceFixture holder;
+    if (FAILED(holder.InitializeFromExisting(existingDevice)) || !holder) {
         return CaseResult::Blocked("D3D12CreateDevice unavailable for C01 queue oracle");
     }
-    ID3D12Device* const dev = holder.dev;
+    ID3D12Device* const dev = holder.Device();
 
     // Register raw observer so direct ScarlettCommandSubmission::Execute calls populate
     // the always-on submit metadata ring even if no title queue has executed yet.
@@ -341,11 +307,11 @@ inline pc_compat::test_runner::CaseResult RunC06ConcurrentRemapAndVirtualProtect
     using pc_compat::test_runner::CaseResult;
     using namespace pc_compat::d3d12_internal;
 
-    detail::ScopedOracleDevice holder(existingDevice);
-    if (!holder.dev) {
+    pc_compat::test_fixtures::NativeDeviceFixture holder;
+    if (FAILED(holder.InitializeFromExisting(existingDevice)) || !holder) {
         return CaseResult::Blocked("D3D12CreateDevice unavailable for C06 remap oracle");
     }
-    ID3D12Device* const dev = holder.dev;
+    ID3D12Device* const dev = holder.Device();
 
     // Allocate two 64 KiB pages for protection + in-flight cancellation testing.
     void* const pageA = ::VirtualAlloc(nullptr, 65536u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -850,11 +816,11 @@ inline pc_compat::test_runner::CaseResult RunC06CpuGpuDualWriteCoherencyOracle(
     using Microsoft::WRL::ComPtr;
     using pc_compat::test_runner::CaseResult;
 
-    detail::ScopedOracleDevice holder(existingDevice);
-    if (!holder.dev) {
+    pc_compat::test_fixtures::NativeDeviceFixture holder;
+    if (FAILED(holder.InitializeFromExisting(existingDevice)) || !holder) {
         return CaseResult::Blocked("D3D12CreateDevice unavailable for C06 dual-write oracle");
     }
-    ID3D12Device* const dev = holder.dev;
+    ID3D12Device* const dev = holder.Device();
 
     void* const titleMem = ::VirtualAlloc(nullptr, 65536u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!titleMem) {
@@ -981,11 +947,11 @@ inline pc_compat::test_runner::CaseResult RunC06DescriptorSnapshotAndShortSpanOr
     using Microsoft::WRL::ComPtr;
     using pc_compat::test_runner::CaseResult;
 
-    detail::ScopedOracleDevice holder(existingDevice);
-    if (!holder.dev) {
+    pc_compat::test_fixtures::NativeDeviceFixture holder;
+    if (FAILED(holder.InitializeFromExisting(existingDevice)) || !holder) {
         return CaseResult::Blocked("D3D12CreateDevice unavailable for C06 descriptor snapshot oracle");
     }
-    ID3D12Device* const dev = holder.dev;
+    ID3D12Device* const dev = holder.Device();
 
     // Title constant-buffer memory overwritten by bare CPU writes immediately after staging.
     alignas(256) std::array<UINT32, 64u> titleCbvRam{};
@@ -1200,11 +1166,11 @@ inline pc_compat::test_runner::CaseResult RunP03SubmissionEnvelopeAndTransientLe
         }
     }
 
-    detail::ScopedOracleDevice holder(existingDevice);
-    if (!holder.dev) {
+    pc_compat::test_fixtures::NativeDeviceFixture holder;
+    if (FAILED(holder.InitializeFromExisting(existingDevice)) || !holder) {
         return CaseResult::Blocked("D3D12CreateDevice unavailable for P03 transient lease oracle");
     }
-    ID3D12Device* const dev = holder.dev;
+    ID3D12Device* const dev = holder.Device();
 
     // Part B: Immediate transient lease retirement vs replayable-list preservation on real GPU.
     D3D12_COMMAND_QUEUE_DESC qDesc{};

@@ -42,18 +42,14 @@ namespace p02_r09_detail {
 using Microsoft::WRL::ComPtr;
 using pc_compat::test_runner::CaseResult;
 
-struct ScopedVirtualMem final {
-    void* ptr = nullptr;
-    SIZE_T bytes = 0u;
-
+// Allocation/free core is the UMA-coherency ScopedVirtualMem above; this
+// oracle's distinct fill (memset to 0xA5 on successful allocation) is retained.
+struct ScopedVirtualMem final : pc_compat::uma_coherency_test::ScopedVirtualMem {
     bool Allocate(SIZE_T sizeBytes) noexcept
     {
-        Reset();
-        ptr = ::VirtualAlloc(nullptr, sizeBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        if (!ptr) {
+        if (!pc_compat::uma_coherency_test::ScopedVirtualMem::Allocate(sizeBytes)) {
             return false;
         }
-        bytes = sizeBytes;
         std::memset(ptr, 0xA5, bytes);
         return true;
     }
@@ -63,16 +59,8 @@ struct ScopedVirtualMem final {
         return static_cast<UINT64>(reinterpret_cast<uintptr_t>(ptr));
     }
 
-    void Reset() noexcept
-    {
-        if (ptr) {
-            ::VirtualFree(ptr, 0u, MEM_RELEASE);
-            ptr = nullptr;
-            bytes = 0u;
-        }
-    }
+    void Reset() noexcept { Release(); }
 
-    ~ScopedVirtualMem() noexcept { Reset(); }
     ScopedVirtualMem() = default;
     ScopedVirtualMem(const ScopedVirtualMem&) = delete;
     ScopedVirtualMem& operator=(const ScopedVirtualMem&) = delete;

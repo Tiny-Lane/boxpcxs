@@ -1066,7 +1066,7 @@ private:
                         "hits(load=%llu dedup=%llu store=%llu miss=%llu coalesced=%llu) dedupActive=%llu "
                         "intern(rsHit=%llu rsMiss=%llu rsEnt=%llu planHit=%llu planMiss=%llu planEnt=%llu) "
                         "stageUs(queue=%llu/%llu/%llu prep=%llu/%llu/%llu cache=%llu/%llu/%llu cold=%llu/%llu/%llu memThr=%llu/%llu/%llu)\n",
-                        libTel.warmOnDisk ? 1u : 0u, libTel.warmCacheServing ? 1u : 0u, libTel.libraryShardCount,
+                        libTel.warmOnDisk ? 1u : 0u, libTel.warmCacheServing ? 1u : 0u, libTel.materializedLibraryShardCount,
                         poolTel.cacheLoadWorkers, poolTel.coldCompileWorkers, poolTel.screenWorkers,
                         poolTel.cacheQueueDepth, poolTel.coldQueueDepth, poolTel.screenQueueDepth,
                         poolTel.limitedHostRam ? 1u : 0u, poolTel.commitPressure ? 1u : 0u,

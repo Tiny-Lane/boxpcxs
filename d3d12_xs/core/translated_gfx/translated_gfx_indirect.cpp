@@ -8,6 +8,7 @@
 #include "../cmdlist_telemetry.h"
 #include "../../memory/scarlett_resource_pool_core.h"
 #include "../../scarlett_gpu_written_tracker.h"
+#include "../../scarlett_present_capture.h"
 #include "../../scarlett_sync_diagnostics.h"
 #include "../../translated/compute_resource_access.h"
 #include "../../translated/graphics_resource_access.h"
@@ -211,6 +212,10 @@ struct ResolvedIndirectBuffer {
     bool allowUav = false;
     bool allowGpuWrite = false;
     bool recordedUmaGpuCopy = false;
+    // End offset (native bytes) already covered by the initial refresh in
+    // ResolveIndirectBufferResource; zero when no refresh was attempted.
+    UINT64 initialRefreshEnd = 0ull;
+    bool hasInitialRefresh = false;
 
     UINT64 TitleVaAtNativeOffset(UINT64 nativeOffset) const noexcept
     {
@@ -234,7 +239,7 @@ UmaBufferRefreshResult RefreshIndirectBuffer(
     const bool hasGpuWriter = allowUav && tracker.QueryWriteEpoch(native) != 0ull;
     if (hasGpuWriter && (bytes > UINT64_MAX - offset ||
             !tracker.IsXMemGpuReadOnlyRange(native, offset, offset + bytes))) {
-        return {};
+        return {UmaBufferRefreshStatus::Error, false};
     }
 
     ComPtr<ID3D12Device> device;
@@ -372,6 +377,8 @@ try
     const bool allowGpuWrite = allowUav ||
         (!isUpload && ((desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0));
     bool recordedUmaGpuCopy = false;
+    UINT64 initialRefreshEnd = 0ull;
+    bool hasInitialRefresh = false;
     if (list.resourceRegistry) {
         if (titleVa == 0ull) {
             // A native pointer has no title projection. Never select another
@@ -385,8 +392,20 @@ try
         }
         if (titleVa != 0ull) {
             const UINT64 refreshSpan = (std::min)(remainingBytes, InitialIndirectRefreshSpan(allowUav, minRequiredBytes));
-            recordedUmaGpuCopy = RefreshIndirectBuffer(list, native.Get(), allowUav, titleVa,
-                byteOffset, refreshSpan, bindingToken).recordedGpuCopy;
+            const auto refreshRes = RefreshIndirectBuffer(list, native.Get(), allowUav, titleVa,
+                byteOffset, refreshSpan, bindingToken);
+            recordedUmaGpuCopy = refreshRes.recordedGpuCopy;
+            // An attempted refresh that errors, is invalid, or is disabled
+            // must not fall through to clamped recording against stale
+            // indirect arguments. Intentional omission (no title VA) above
+            // keeps the default successful-resolution path.
+            if (refreshRes.status == UmaBufferRefreshStatus::Error ||
+                refreshRes.status == UmaBufferRefreshStatus::SkippedInvalid ||
+                refreshRes.status == UmaBufferRefreshStatus::Disabled) {
+                return false;
+            }
+            hasInitialRefresh = true;
+            initialRefreshEnd = byteOffset + refreshSpan;
         }
     }
     out.resource = std::move(native);
@@ -399,6 +418,8 @@ try
     out.allowUav = allowUav;
     out.allowGpuWrite = allowGpuWrite;
     out.recordedUmaGpuCopy = recordedUmaGpuCopy;
+    out.initialRefreshEnd = initialRefreshEnd;
+    out.hasInitialRefresh = hasInitialRefresh;
     return true;
 }
 catch (...) {
@@ -733,16 +754,32 @@ bool ClampIndirectChunk(
         return false;
     }
 
-    // Resolution asks for one record. For a UAV-capable backing it does not
-    // use the non-UAV 64 KiB floor, so a small first batch can still need refresh.
-    const UINT64 initialRefreshSpan = InitialIndirectRefreshSpan(ctx.resolvedArg.allowUav, stride);
-    const UINT64 chunkTitleVa = ctx.resolvedArg.TitleVaAtNativeOffset(chunkSrcOffset);
-    if (list.resourceRegistry && chunkTitleVa != 0ull &&
-        (chunkSrcOffset > ctx.resolvedArg.byteOffset || clampArgBytes > initialRefreshSpan)) {
-        const auto refreshRes = RefreshIndirectBuffer(list, ctx.resolvedArg.resource.Get(),
-            ctx.resolvedArg.allowUav, chunkTitleVa, chunkSrcOffset, clampArgBytes, ctx.resolvedArg.bindingToken);
-        if (refreshRes.recordedGpuCopy) {
-            list.NotifyIndirectClampBarrierOrWrite(ctx.resolvedArg.resource.Get());
+    // Resolution already refreshed an initial span at the argument base.
+    // Refresh only the part of this chunk beyond that covered range so the
+    // first chunk does not re-parse its leading segment; later chunks are
+    // entirely beyond it and refresh in full.
+    const UINT64 chunkEnd = chunkSrcOffset + clampArgBytes;
+    UINT64 refreshBegin = chunkSrcOffset;
+    UINT64 refreshBytes = clampArgBytes;
+    if (ctx.resolvedArg.hasInitialRefresh && chunkEnd <= ctx.resolvedArg.initialRefreshEnd) {
+        refreshBytes = 0ull;
+    } else if (ctx.resolvedArg.hasInitialRefresh && chunkSrcOffset < ctx.resolvedArg.initialRefreshEnd) {
+        refreshBegin = ctx.resolvedArg.initialRefreshEnd;
+        refreshBytes = chunkEnd - refreshBegin;
+    }
+    if (refreshBytes > 0ull) {
+        const UINT64 chunkTitleVa = ctx.resolvedArg.TitleVaAtNativeOffset(refreshBegin);
+        if (list.resourceRegistry && chunkTitleVa != 0ull) {
+            const auto refreshRes = RefreshIndirectBuffer(list, ctx.resolvedArg.resource.Get(),
+                ctx.resolvedArg.allowUav, chunkTitleVa, refreshBegin, refreshBytes, ctx.resolvedArg.bindingToken);
+            if (refreshRes.status == UmaBufferRefreshStatus::Error ||
+                refreshRes.status == UmaBufferRefreshStatus::SkippedInvalid ||
+                refreshRes.status == UmaBufferRefreshStatus::Disabled) {
+                return false;
+            }
+            if (refreshRes.recordedGpuCopy) {
+                list.NotifyIndirectClampBarrierOrWrite(ctx.resolvedArg.resource.Get());
+            }
         }
     }
     if (!RetainResource(list, ctx.resolvedArg.resource.Get()) ||
@@ -1803,6 +1840,9 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 return false;
             }
             TraceGeometryDrawCoverage(resolvers);
+            if (plan.hasPs && ScarlettPassProbeCapture::WantsExposureTarget()) {
+                CaptureExposureRtv(*this, plan.psSha256, targetPso);
+            }
             NoteTranslatedGraphicsDecayEffects(
                 plan, batchUavAccess.writes.Any(), resolvers.recordedUmaUploads,
                 resolvers.uavShadowSyncCount > 0u);

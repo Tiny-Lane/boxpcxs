@@ -367,7 +367,6 @@ struct UmaTextureLifecycleHelper {
 
     struct ClampedUpgradeOutcome {
         bool swapped = false;
-        bool inPlaceUpgraded = false;
         bool uploadedOk = false;
         bool skippedZeroFineMips = false;
         UINT64 distinctAliasVa = 0ull;
@@ -500,8 +499,9 @@ struct UmaTextureLifecycleHelper {
                     if (!isGrowth) {
                         // Mip shrink: 100% of [newBaseMip .. effectiveMips) was copied on-card.
                         upHr = S_OK;
-                    } else if (isProdUp) {
+                    } else {
                         // Mip growth: upload ONLY newly-resident fine mips [newBaseMip .. oldBaseMip).
+                        // The overlap gate above already requires (!isGrowth || isProdUp).
                         const UINT newFineCount = req.cohEntry.allocatedBaseMip - req.newBaseMip;
                         const DXGI_FORMAT upNeutralSemFmt = ResolveNeutralGraySemanticHint(
                             req.cohEntry.neutralHintFmt, req.cohEntry.resolvedScarlettDesc.Format);
@@ -650,7 +650,7 @@ struct UmaTextureLifecycleHelper {
                         UmaTextureMetaByNativeCache::Instance().Insert(resolverEpoch, upgradedTex.Get(), upMeta);
                     }
                 }
-                self.umaTextureBytes_ = TextureContentStore::Instance().SnapshotStats(&self).liveBytes;
+                self.umaTextureBytes_ = TextureContentStore::Instance().SnapshotLiveBytes(&self);
                 self.liveUmaTextureBytes_.store(self.umaTextureBytes_, std::memory_order_release);
                 self.umaTextureMetaGeneration_.fetch_add(1ull, std::memory_order_release);
                 out.swapped = true;
@@ -679,14 +679,14 @@ struct UmaTextureLifecycleHelper {
                     self.umaTextureMetaGeneration_.fetch_add(1ull, std::memory_order_release);
                     UmaTextureCoherencyCache::Instance().Erase(req.oldResource);
                     UmaStreamingRecheckRegistry::Instance().EraseByResource(req.oldResource);
-                    self.umaTextureBytes_ = TextureContentStore::Instance().SnapshotStats(&self).liveBytes;
+                    self.umaTextureBytes_ = TextureContentStore::Instance().SnapshotLiveBytes(&self);
                     self.liveUmaTextureBytes_.store(self.umaTextureBytes_, std::memory_order_release);
                 }
                 if (evictFn) evictFn(evictCtx, displacedOld.Get());
                 uma_upload::NotifySubresourceDedupInvalidated(displacedOld.Get());
             } else {
                 std::lock_guard<std::mutex> lock(self.mutex_);
-                self.umaTextureBytes_ = TextureContentStore::Instance().SnapshotStats(&self).liveBytes;
+                self.umaTextureBytes_ = TextureContentStore::Instance().SnapshotLiveBytes(&self);
                 self.liveUmaTextureBytes_.store(self.umaTextureBytes_, std::memory_order_release);
             }
 
@@ -980,7 +980,7 @@ struct UmaTextureLifecycleHelper {
         bool readable = false;
         ResolveUmaProbeAddressWithAlias(cohEntry.titleAddr, static_cast<size_t>(cohEntry.totalBytes), probeVa, readable);
         const bool fullDigest = ShouldUseFullUmaTextureDigest(
-            cohEntry.totalBytes, cohEntry.resolvedScarlettDesc.Format, cohEntry.isPinned, cohEntry.uploaded);
+            cohEntry.totalBytes, cohEntry.resolvedScarlettDesc.Format, cohEntry.isPinned);
         const uint64_t epochUpdate = ctx.isEagerPath ? UINT64_MAX : ctx.curXcrdapiEpoch;
         ScarlettSrvBackingResolver::UploadTextureFn reuploadFn = nullptr;
         void* reuploadCtx = nullptr;
@@ -1309,7 +1309,7 @@ struct UmaTextureLifecycleHelper {
         bool uploadedAny = false, hasInitDigest = false, deferredHasZeroSubres = false;
         uint64_t initDigestLo = 0ull, initDigestHi = 0ull;
         const bool fullDigest = ShouldUseFullUmaTextureDigest(
-            static_cast<UINT64>(req.layout.totalSizeBytes), req.resolvedScarlettDesc.Format, req.isPinned, true);
+            static_cast<UINT64>(req.layout.totalSizeBytes), req.resolvedScarlettDesc.Format, req.isPinned);
         if (allCommittedMipsZero && canSeedNeutralGray) {
             // Committed streaming mips are all-zero awaiting async I/O; seed neutral
             // mid-gray below and keep uploadedAny=false so StreamingRecheck upgrades once populated.
@@ -1686,7 +1686,7 @@ UINT64 ScarlettSrvBackingResolver::TrimKeptTexturesForMode(
             if (detachedCount > 0ull) {
                 srv_backing::TextureContentStore::Instance().RecordDeadVaDetach(this, detachedCount);
                 std::lock_guard<std::mutex> lock(mutex_);
-                umaTextureBytes_ = srv_backing::TextureContentStore::Instance().SnapshotStats(this).liveBytes;
+                umaTextureBytes_ = srv_backing::TextureContentStore::Instance().SnapshotLiveBytes(this);
                 liveUmaTextureBytes_.store(umaTextureBytes_, std::memory_order_release);
             }
         }
@@ -1905,7 +1905,7 @@ void ScarlettSrvBackingResolver::NotifyUmaTextureCpuWrite(UINT64 titleAddr, UINT
             srv_backing::UmaStreamingRecheckRegistry::Instance().EnqueuePendingRebindVa(this, rv.first, rv.second);
         }
         std::lock_guard<std::mutex> lock(mutex_);
-        umaTextureBytes_ = srv_backing::TextureContentStore::Instance().SnapshotStats(this).liveBytes;
+        umaTextureBytes_ = srv_backing::TextureContentStore::Instance().SnapshotLiveBytes(this);
         liveUmaTextureBytes_.store(umaTextureBytes_, std::memory_order_release);
     }
 }
@@ -2168,7 +2168,7 @@ void ScarlettSrvBackingResolver::InsertOrReuseUmaTexture(
                 outWork.evictionCtx = self->textureEvictionCtx_;
                 outWork.budget = self->vramBudget_;
                 outWork.pruneDevice = self->device_.Get();
-                self->umaTextureBytes_ = srv_backing::TextureContentStore::Instance().SnapshotStats(self).liveBytes;
+                self->umaTextureBytes_ = srv_backing::TextureContentStore::Instance().SnapshotLiveBytes(self);
                 self->liveUmaTextureBytes_.store(self->umaTextureBytes_, std::memory_order_release);
             }
             srv_backing::UmaTextureShardedReadCache::Instance().EraseByAddress(self, addr);
@@ -2397,7 +2397,7 @@ void ScarlettSrvBackingResolver::InsertOrReuseUmaTexture(
                     bool readable = false;
                     srv_backing::ResolveUmaProbeAddressWithAlias(cohEntry.titleAddr, static_cast<size_t>(cohEntry.totalBytes), probeVa, readable);
                     const bool fullDigest = srv_backing::ShouldUseFullUmaTextureDigest(
-                        cohEntry.totalBytes, cohEntry.resolvedScarlettDesc.Format, cohEntry.isPinned, cohEntry.uploaded);
+                        cohEntry.totalBytes, cohEntry.resolvedScarlettDesc.Format, cohEntry.isPinned);
                     bool didReupload = false;
                     if (readable) {
                         srv_backing::RefreshFullRangeUmaTextureCoherency(
@@ -2485,7 +2485,7 @@ void ScarlettSrvBackingResolver::InsertOrReuseUmaTexture(
                     umaTextureLru_.pop_front();
                 }
             }
-            umaTextureBytes_ = srv_backing::TextureContentStore::Instance().SnapshotStats(this).liveBytes;
+            umaTextureBytes_ = srv_backing::TextureContentStore::Instance().SnapshotLiveBytes(this);
             liveUmaTextureBytes_.store(umaTextureBytes_, std::memory_order_release);
             outTex = std::move(created);
         }

@@ -1,4 +1,5 @@
 #include "../integration/uma_coherency_common.h"
+#include "../fixtures/device_fixture.h"
 #include "../../../common/scarlett_native_unwrap.h"
 #include "../../memory/page_directory_test_access.h"
 #include "c01_c06_p03_queue_oracles.h"
@@ -499,9 +500,8 @@ int RunNativeSlotSubmissionRetirement(bool useArena = false)
         FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))) ||
         FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate)))) return 2;
     const auto wait = [&](UINT64 value) {
-        const ULONGLONG start = GetTickCount64();
-        while (fence->GetCompletedValue() < value && GetTickCount64() - start < 10000) Sleep(1);
-        return fence->GetCompletedValue() == value && SUCCEEDED(device->GetDeviceRemovedReason());
+        return SUCCEEDED(pc_compat::WaitForFenceProgress(fence.Get(), value, 10000u, device.Get())) &&
+               fence->GetCompletedValue() == value;
     };
     if (!useArena)
         for (UINT i = 0; i < 2; ++i) list->CopyBufferRegion(buffers[i].Get(), 0, upload.Get(), i * 4, 4);
@@ -711,7 +711,7 @@ int RunDeferredUmaPrologueCrossListAndQueue()
     if (!fenceEvt) {
         return 1;
     }
-    struct EventGuard { HANDLE h; ~EventGuard() { if (h) CloseHandle(h); } } evtGuard{fenceEvt};
+    test_fixtures::ScopedHandle evtGuard{fenceEvt};
     struct DevicePrologueGuard {
         ID3D12Device* dev;
         ID3D12CommandQueue* q1;

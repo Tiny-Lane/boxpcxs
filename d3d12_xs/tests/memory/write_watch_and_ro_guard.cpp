@@ -36,7 +36,7 @@ int RunHotSubPagePartialSliceRoReArm()
     if (!fenceEvt) {
         return 1;
     }
-    struct EventGuard { HANDLE h; ~EventGuard() { if (h) CloseHandle(h); } } evtGuard{fenceEvt};
+    test_fixtures::ScopedHandle evtGuard{fenceEvt};
 
     // > 2 MiB buffer (kSmallPageBufferCapBytes) forces 64 KiB pageShift (kLargePageShift) and RO-Guard eligibility.
     constexpr UINT64 kBufBytes = 4ull * 1024ull * 1024ull;
@@ -235,7 +235,7 @@ int RunReadFailureRetryAndAdaptiveRoBackoff()
     }
     HANDLE fenceEvt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!fenceEvt) return 1;
-    struct EvtGuard { HANDLE h; ~EvtGuard() { if (h) CloseHandle(h); } } evtGuard{fenceEvt};
+    test_fixtures::ScopedHandle evtGuard{fenceEvt};
 
     ComPtr<ID3D12CommandAllocator> alloc;
     ComPtr<ID3D12GraphicsCommandList> list;
@@ -471,7 +471,7 @@ int RunSiblingDisarmNoClobberAndLargeRingQuiescent()
     }
     HANDLE fenceEvt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!fenceEvt) return 1;
-    struct EvtGuard { HANDLE h; ~EvtGuard() { if (h) CloseHandle(h); } } evtGuard{fenceEvt};
+    test_fixtures::ScopedHandle evtGuard{fenceEvt};
 
     // Part 1: Shared 64 KiB page with Sibling A (+0x0000) and 8 KiB Buffer B (+0x1000..+0x3000)
     // whose page 1 (+0x2000, offset 4096 in Buffer B) holds CPU indirect-arg template (0,1,1)
@@ -979,10 +979,7 @@ int RunTokenInspectCacheAndRoBackoff()
     if (!fenceEv) {
         return 1;
     }
-    struct EvGuard19 {
-        HANDLE h;
-        ~EvGuard19() { if (h) CloseHandle(h); }
-    } evGuard{fenceEv};
+    test_fixtures::ScopedHandle evGuard{fenceEv};
     UINT64 fenceVal = 0ull;
 
     struct PrivAlloc19 {

@@ -156,7 +156,12 @@ struct ListDeferredBucket {
     const void* listKey = nullptr;
     UINT64 listIdentity = 0ull;
     UINT64 listGeneration = 0ull;
-    UINT64 lastTouchSeq = 0ull;
+    // 仅容量治理读取、收集路径写入的年龄提示：写入在 bucket 共享锁下、读取在注册表
+    // 独占锁下，跨同步域访问，故使用原子 relaxed 访问（仅排序提示，无顺序同步需求）。
+    std::atomic<UINT64> lastTouchSeq{0ull};
+    // 容量治理选定回收时在 bucket 独占锁下置位并从注册表移除；录制路径在独占锁下
+    // 复验该标志，已 detach 的候选改走注册表重新解析，避免引用写入孤儿 bucket。
+    std::atomic<bool> detached{false};
     uint32_t indexGen = 1u;
     struct IndexSlot {
         const ID3D12Resource* res = nullptr;
@@ -185,6 +190,23 @@ struct ListDeferredBucket {
             }
             indexGen = 1u;
         }
+    }
+
+    // 是否仍持有可重放的权威引用或 GPU 写入：存在任一未失效 record 的有效 ref，
+    // 或任一有效 gpuWrite 即为真。容量治理仅可回收该谓词为假的 bucket。
+    [[nodiscard]] bool HasAuthoritativeContentLocked() const noexcept
+    {
+        for (const auto& r : refs) {
+            if (r.nativeBuffer && r.end > r.begin && !r.record.expired()) {
+                return true;
+            }
+        }
+        for (const auto& w : gpuWrites) {
+            if (w.resource && w.end > w.begin) {
+                return true;
+            }
+        }
+        return false;
     }
 
     void AddGpuWriteLocked(ID3D12Resource* resource, UINT64 begin, UINT64 end) noexcept
@@ -471,7 +493,10 @@ public:
         for (const auto& e : s_tlsCache.entries) {
             if (e.key == listKey && e.identity == listIdentity) {
                 if (auto live = e.bucket.lock()) {
-                    return live;
+                    // 已被容量治理 detach 的 bucket 不再经 TLS 返回，落入注册表解析。
+                    if (!live->detached.load(std::memory_order_relaxed)) {
+                        return live;
+                    }
                 }
             }
         }
@@ -492,28 +517,58 @@ public:
             created->device = device;
             created->listKey = listKey;
             created->listIdentity = listIdentity;
-            created->lastTouchSeq = touchSeq_.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
+            created->lastTouchSeq.store(
+                touchSeq_.fetch_add(1ull, std::memory_order_relaxed) + 1ull,
+                std::memory_order_relaxed);
 
             std::vector<std::shared_ptr<ListDeferredBucket>> evicted;
             AcquireSRWLockExclusive(&lock_);
             try {
                 if (buckets_.size() >= kMaxCachedLists) {
-                    // Evict up to 64 oldest buckets to bound memory across list churn.
-                    std::vector<std::pair<UINT64, const void*>> ages;
-                    ages.reserve(buckets_.size());
+                    // 容量治理仅回收确实无主且无权威内容的 bucket：除注册表自身外无其他
+                    // 强引用，且 refs 全部失效或为空、gpuWrites 无有效项。仍持有可重放
+                    // refs/gpuWrites 的 bucket 随 recording/list 生命周期保留，由
+                    // ForgetList/ForgetDevice 回收；无可回收项时允许注册表超过上限插入。
+                    // 选定项先在 bucket 独占锁下复验并置 detach，再从注册表移除。
+                    std::vector<std::pair<UINT64, const void*>> evictable;
+                    evictable.reserve(buckets_.size());
                     for (const auto& kv : buckets_) {
-                        if (kv.second) {
-                            ages.emplace_back(kv.second->lastTouchSeq, kv.first);
+                        if (!kv.second || kv.second->use_count() != 1) {
+                            continue;
+                        }
+                        const UINT64 seq = kv.second->lastTouchSeq.load(std::memory_order_relaxed);
+                        AcquireSRWLockExclusive(&kv.second->lock);
+                        const bool disposable =
+                            kv.second->use_count() == 1 && !kv.second->HasAuthoritativeContentLocked();
+                        ReleaseSRWLockExclusive(&kv.second->lock);
+                        if (disposable) {
+                            evictable.emplace_back(seq, kv.first);
                         }
                     }
-                    const size_t evictCount = (std::min)(size_t{64u}, ages.size());
-                    std::nth_element(
-                        ages.begin(), ages.begin() + static_cast<std::ptrdiff_t>(evictCount), ages.end());
+                    std::sort(
+                        evictable.begin(), evictable.end(),
+                        [](const std::pair<UINT64, const void*>& a,
+                           const std::pair<UINT64, const void*>& b) noexcept {
+                            return a.first < b.first;
+                        });
+                    const size_t evictCount = (std::min)(size_t{64u}, evictable.size());
                     for (size_t i = 0u; i < evictCount; ++i) {
-                        const auto eit = buckets_.find(ages[i].second);
-                        if (eit != buckets_.end()) {
-                            evicted.push_back(std::move(eit->second));
+                        const auto eit = buckets_.find(evictable[i].second);
+                        if (eit == buckets_.end() || !eit->second) {
+                            continue;
+                        }
+                        std::shared_ptr<ListDeferredBucket> removedBucket;
+                        ListDeferredBucket* candPtr = eit->second.get();
+                        AcquireSRWLockExclusive(&candPtr->lock);
+                        if (eit->second->use_count() == 1 &&
+                            !candPtr->HasAuthoritativeContentLocked()) {
+                            candPtr->detached.store(true, std::memory_order_relaxed);
+                            removedBucket = std::move(eit->second);
                             buckets_.erase(eit);
+                        }
+                        ReleaseSRWLockExclusive(&candPtr->lock);
+                        if (removedBucket) {
+                            evicted.push_back(std::move(removedBucket));
                         }
                     }
                 }
@@ -533,6 +588,31 @@ public:
             s_tlsCache.entries[slot] = {listKey, listIdentity, found};
         }
         return found;
+    }
+
+    // 返回仍在注册表中的 bucket 且已持有其独占锁（调用方负责释放）；候选 bucket
+    // 若已被容量治理 detach，释放独占锁后经注册表重新解析，直到取得在册 bucket
+    // 或解析失败返回 nullptr，避免引用写入已脱离注册表的孤儿 bucket。
+    std::shared_ptr<ListDeferredBucket> AcquireExclusiveBucketForRecording(
+        ID3D12Device* device,
+        const void* listKey,
+        UINT64 listIdentity,
+        std::shared_ptr<ListDeferredBucket> candidate) noexcept
+    {
+        for (;;) {
+            if (!candidate) {
+                candidate = GetOrCreateBucket(device, listKey, listIdentity);
+                if (!candidate) {
+                    return nullptr;
+                }
+            }
+            AcquireSRWLockExclusive(&candidate->lock);
+            if (!candidate->detached.load(std::memory_order_relaxed)) {
+                return candidate;
+            }
+            ReleaseSRWLockExclusive(&candidate->lock);
+            candidate.reset();
+        }
     }
 
     void CollectBatchForLists(
@@ -593,7 +673,8 @@ public:
                     }
                 }
                 if (touched) {
-                    bucket->lastTouchSeq = seq;
+                    // bucket 共享锁允许多收集者并发进入，故以原子 store 更新年龄提示。
+                    bucket->lastTouchSeq.store(seq, std::memory_order_relaxed);
                 }
             }
             ReleaseSRWLockShared(&bucket->lock);
@@ -686,14 +767,28 @@ public:
         std::vector<std::shared_ptr<ListDeferredBucket>> removed;
         AcquireSRWLockExclusive(&lock_);
         for (auto it = buckets_.begin(); it != buckets_.end(); ) {
-            if (it->second && it->second->device == device) {
-                try {
-                    removed.push_back(std::move(it->second));
-                } catch (...) {
-                }
+            if (!it->second) {
+                ++it;
+                continue;
+            }
+            ListDeferredBucket* candPtr = it->second.get();
+            std::shared_ptr<ListDeferredBucket> removedBucket;
+            // device 在 bucket 发布后仍由录制路径在 bucket 独占同步域内写入，故在
+            // bucket 共享同步域内读取并完成移除判定；获取顺序为注册表同步域至 bucket
+            // 同步域，与容量治理路径一致。
+            AcquireSRWLockShared(&candPtr->lock);
+            if (candPtr->device == device) {
+                removedBucket = std::move(it->second);
                 it = buckets_.erase(it);
             } else {
                 ++it;
+            }
+            ReleaseSRWLockShared(&candPtr->lock);
+            if (removedBucket) {
+                try {
+                    removed.push_back(std::move(removedBucket));
+                } catch (...) {
+                }
             }
         }
         ReleaseSRWLockExclusive(&lock_);
@@ -1313,7 +1408,7 @@ __declspec(noinline) UINT64 HashAndProbePageWbAvx2NoInline(
 }
 
 __declspec(noinline) void HashBlockPagesWbAvx2Core(
-    const std::byte* basePtr, size_t pageCount, UINT64 lastPageBytes, UINT64* outHashes) noexcept
+    const std::byte* basePtr, size_t pageCount, UINT64 lastPageBytes, UINT64* outHashes, bool* outAllZero) noexcept
 {
     bool dummyNz = false;
     for (size_t i = 0u; i < pageCount; ++i) {
@@ -1322,9 +1417,19 @@ __declspec(noinline) void HashBlockPagesWbAvx2Core(
             : static_cast<size_t>(kSubPageBytes);
         const std::byte* p = basePtr + i * static_cast<size_t>(kSubPageBytes);
         if (len >= 128u) {
-            outHashes[i] = HashPageWbAvx2Body<false>(p, len, dummyNz);
+            if (outAllZero) {
+                bool nz = false;
+                outHashes[i] = HashPageWbAvx2Body<true>(p, len, nz);
+                outAllZero[i] = !nz;
+            } else {
+                outHashes[i] = HashPageWbAvx2Body<false>(p, len, dummyNz);
+            }
         } else {
-            outHashes[i] = HashAndProbePageFastWb(p, len, dummyNz);
+            bool nz = false;
+            outHashes[i] = HashAndProbePageFastWb(p, len, nz);
+            if (outAllZero) {
+                outAllZero[i] = !nz;
+            }
         }
     }
     _mm256_zeroupper();
@@ -1382,10 +1487,16 @@ __declspec(noinline) bool HashAndProbeBlockPagesGuarded(
     size_t pageCount,
     UINT64 lastPageBytes,
     bool fastWb,
-    UINT64* outHashes) noexcept
+    UINT64* outHashes,
+    bool* outAllZero) noexcept
 {
     if (baseCpuVa < 0x10000ull || pageCount == 0u || pageCount > 16u || !outHashes || lastPageBytes == 0u) {
         return false;
+    }
+    if (outAllZero) {
+        for (size_t i = 0u; i < pageCount; ++i) {
+            outAllZero[i] = false;
+        }
     }
     const UINT64 spanBytes = static_cast<UINT64>(pageCount - 1u) * kSubPageBytes + lastPageBytes;
     if (spanBytes > UINTPTR_MAX - baseCpuVa) {
@@ -1395,7 +1506,7 @@ __declspec(noinline) bool HashAndProbeBlockPagesGuarded(
         const auto* basePtr = reinterpret_cast<const std::byte*>(static_cast<uintptr_t>(baseCpuVa));
 #if defined(_M_X64) || defined(__x86_64__)
         if (fastWb && cmdlist3d::uma_internal::HasAvx2Runtime()) {
-            HashBlockPagesWbAvx2Core(basePtr, pageCount, lastPageBytes, outHashes);
+            HashBlockPagesWbAvx2Core(basePtr, pageCount, lastPageBytes, outHashes, outAllZero);
             return true;
         }
 #endif
@@ -1408,7 +1519,9 @@ __declspec(noinline) bool HashAndProbeBlockPagesGuarded(
             outHashes[i] = fastWb
                 ? HashAndProbePageFastWb(p, len, nz)
                 : HashAndProbePage(p, len, nz);
-            static_cast<void>(nz);
+            if (outAllZero) {
+                outAllZero[i] = !nz;
+            }
         }
         return true;
     } __except (pc_compat::uma_upload_detail::FilterUmaAccessException(GetExceptionCode())) {
@@ -1842,18 +1955,18 @@ void RecordListDeferredBufferRefWithBucket(
     std::shared_ptr<ListDeferredBucket> bucket;
     if (auto cached = ioBucketOpaque.lock()) {
         auto typed = std::static_pointer_cast<ListDeferredBucket>(std::move(cached));
-        if (typed && typed->listKey == listKey) {
+        if (typed && typed->listKey == listKey &&
+            !typed->detached.load(std::memory_order_relaxed)) {
             bucket = std::move(typed);
         }
     }
+    // 取得在册 bucket 的独占锁（已 detach 的候选在内部重新解析）；失败时本次引用不登记。
+    bucket = ListDeferredRefRegistry::Instance().AcquireExclusiveBucketForRecording(
+        device, listKey, listIdentity, std::move(bucket));
     if (!bucket) {
-        bucket = ListDeferredRefRegistry::Instance().GetOrCreateBucket(device, listKey, listIdentity);
-        if (!bucket) {
-            return;
-        }
-        ioBucketOpaque = bucket;
+        return;
     }
-    AcquireSRWLockExclusive(&bucket->lock);
+    ioBucketOpaque = bucket;
     if (bucket->listIdentity != listIdentity || bucket->listGeneration != listGeneration ||
         (device && bucket->device && bucket->device != device)) {
         bucket->ClearRefsLocked(device, listIdentity, listGeneration);
@@ -2678,12 +2791,12 @@ void RecordListDeferredGpuWriteRange(
             return;
         }
     }
-    auto bucket = ListDeferredRefRegistry::Instance().GetOrCreateBucket(device, listKey, listIdentity);
+    auto bucket = ListDeferredRefRegistry::Instance().AcquireExclusiveBucketForRecording(
+        device, listKey, listIdentity, nullptr);
     if (!bucket) {
         pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(nativeBuffer, begin, end);
         return;
     }
-    AcquireSRWLockExclusive(&bucket->lock);
     if (bucket->listIdentity != listIdentity || bucket->listGeneration != listGeneration ||
         (device && bucket->device && bucket->device != device)) {
         bucket->ClearRefsLocked(device, listIdentity, listGeneration);
@@ -2883,7 +2996,8 @@ void RecordListDeferredLeaseUavWrites(
         }
         return;
     }
-    auto bucket = ListDeferredRefRegistry::Instance().GetOrCreateBucket(device, listKey, listIdentity);
+    auto bucket = ListDeferredRefRegistry::Instance().AcquireExclusiveBucketForRecording(
+        device, listKey, listIdentity, nullptr);
     if (!bucket) {
         auto& tracker = pc_compat::GpuWrittenResourceTracker::Instance();
         for (const auto& r : collected) {
@@ -2891,7 +3005,6 @@ void RecordListDeferredLeaseUavWrites(
         }
         return;
     }
-    AcquireSRWLockExclusive(&bucket->lock);
     if (bucket->listIdentity != listIdentity || bucket->listGeneration != listGeneration ||
         (device && bucket->device && bucket->device != device)) {
         bucket->ClearRefsLocked(device, listIdentity, listGeneration);

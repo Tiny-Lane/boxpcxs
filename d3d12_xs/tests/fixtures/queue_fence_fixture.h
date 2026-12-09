@@ -204,7 +204,6 @@ public:
     }
 
     [[nodiscard]] ID3D12Device* Device() const noexcept { return device_; }
-    [[nodiscard]] D3D12_COMMAND_LIST_TYPE Type() const noexcept { return listType_; }
     [[nodiscard]] ID3D12CommandQueue* Queue() const noexcept { return queue_.Get(); }
     [[nodiscard]] ID3D12CommandAllocator* Allocator() const noexcept { return allocator_.Get(); }
     [[nodiscard]] ID3D12GraphicsCommandList* List() const noexcept { return list_.Get(); }

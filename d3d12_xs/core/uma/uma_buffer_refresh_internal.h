@@ -988,12 +988,15 @@ UINT64 HashAndProbePageWbAvx2(const std::byte* data, size_t bytes, bool& outHasN
 UINT64 HashAndProbePageForDomain(const std::byte* data, size_t bytes, bool& outHasNonZero, bool fastWb) noexcept;
 bool HashAndProbeCpuUmaRangeGuarded(
     UINT64 cpuVa, size_t bytes, UINT64& outHash, bool& outHasNonZero, bool fastWb = false) noexcept;
+// 完整哈希成功时同遍给出每页全零标记；outAllZero 为可选出参（nullptr 表示不需要），
+// 仅在返回 true（整跨度完整哈希）时有效，失败时调用方不得读取。
 bool HashAndProbeBlockPagesGuarded(
     UINT64 baseCpuVa,
     size_t pageCount,
     UINT64 lastPageBytes,
     bool fastWb,
-    UINT64* outHashes) noexcept;
+    UINT64* outHashes,
+    bool* outAllZero = nullptr) noexcept;
 bool CopyCpuUmaRangeGuarded(UINT64 cpuVa, std::byte* dst, size_t bytes) noexcept;
 [[nodiscard]] bool ComputePartialGpuSubrangeHash(
     const std::byte* pageData,

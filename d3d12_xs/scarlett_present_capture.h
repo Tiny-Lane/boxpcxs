@@ -16,6 +16,7 @@
 #include <limits>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <utility>
 #include <vector>
 #include "../debug_trace.h"
@@ -1277,14 +1278,11 @@ struct ScarlettPassProbeCapture final {
     static constexpr UINT kVolumeComputeSlots = 2u;
     static constexpr UINT kFirstComputeSlot = kCloseProbeSlots + kExternalProbeSlots;
     static constexpr UINT kExposureProbeSlot = kFirstComputeSlot + kSmallComputeSlots + kVolumeComputeSlots;
-    static constexpr UINT kMaxProbesPerFrame = kExposureProbeSlot + 1u;
+    static constexpr UINT kExposureProbeSlots = 2u;
+    static constexpr UINT kMaxProbesPerFrame = kExposureProbeSlot + kExposureProbeSlots;
     enum class ProbeKind { Close, External, SmallCompute, VolumeCompute, Exposure };
 
-    // PS_CalculateExposure_396dfccc_Wrapped in the current source shader pack.
-    static constexpr std::array<uint8_t, 32u> kExposureShader{
-        0xe6, 0x26, 0xf6, 0xa8, 0x58, 0x3d, 0xfe, 0x31, 0x4f, 0x9a, 0xaf, 0xb8, 0xb3, 0xa0, 0xf3, 0x00,
-        0x51, 0x83, 0xba, 0xde, 0x8c, 0x9b, 0xf6, 0xcb, 0x9c, 0x29, 0xa2, 0x44, 0x21, 0x37, 0xc9, 0x75,
-    };
+    using ShaderDigest = std::array<uint8_t, 32u>;
 
     struct FrameConfig {
         std::array<UINT, kMaxTargetFrames> frames{};
@@ -1358,11 +1356,44 @@ struct ScarlettPassProbeCapture final {
         return enabled && IsEnabled();
     }
 
+    static std::optional<ShaderDigest> ParseExposureDigest(const wchar_t* raw, size_t length) noexcept {
+        ShaderDigest result{};
+        if (!raw || length != 2u * result.size()) return std::nullopt;
+        const auto hex = [](wchar_t c) noexcept -> int {
+            if (c >= L'0' && c <= L'9') return c - L'0';
+            if (c >= L'a' && c <= L'f') return c - L'a' + 10;
+            if (c >= L'A' && c <= L'F') return c - L'A' + 10;
+            return -1;
+        };
+        for (size_t i = 0u; i < result.size(); ++i) {
+            const int high = hex(raw[2u * i]);
+            const int low = hex(raw[2u * i + 1u]);
+            if (high < 0 || low < 0) return std::nullopt;
+            result[i] = static_cast<uint8_t>((high << 4) | low);
+        }
+        return result;
+    }
+
+    static const std::optional<ShaderDigest>& ExposureDigest() noexcept {
+        static const auto configured = []() noexcept -> std::optional<ShaderDigest> {
+            wchar_t raw[65]{};
+            const DWORD len = GetEnvironmentVariableW(L"PC_COMPAT_D3D12_PASS_PROBE_EXPOSURE_SHADER", raw,
+                static_cast<DWORD>(std::size(raw)));
+            return ParseExposureDigest(raw, len);
+        }();
+        return configured;
+    }
+
+    static bool IsExposureShader(const ShaderDigest& shader) noexcept {
+        const auto& configured = ExposureDigest();
+        return configured && shader == *configured;
+    }
+
     static bool WantsExposureTarget() noexcept {
         static const bool enabled = []() noexcept {
             wchar_t raw[2]{};
             return GetEnvironmentVariableW(L"PC_COMPAT_D3D12_PASS_PROBE_EXPOSURE", raw,
-                static_cast<DWORD>(std::size(raw))) == 1u && raw[0] == L'1';
+                static_cast<DWORD>(std::size(raw))) == 1u && raw[0] == L'1' && ExposureDigest().has_value();
         }();
         return enabled && IsEnabled();
     }
@@ -1404,7 +1435,7 @@ struct ScarlettPassProbeCapture final {
         case ProbeKind::Exposure:
             used = &counter.exposure;
             first = kExposureProbeSlot;
-            limit = 1u;
+            limit = kExposureProbeSlots;
             break;
         }
         UINT next = used->load(std::memory_order_relaxed);
@@ -1443,6 +1474,20 @@ struct ScarlettPassProbeCapture final {
         static_cast<void>(std::fclose(f));
     }
 
+    static void WriteExposureRejected(ScarlettCaptureFrame frame, const char* reason,
+        const D3D12_RESOURCE_DESC& desc, DXGI_FORMAT view, UINT mip,
+        UINT state = UINT_MAX, HRESULT hr = S_OK) noexcept {
+        const UINT index = FrameSlot(frame.scene);
+        static std::array<std::atomic<bool>, kMaxTargetFrames> reported{};
+        if (index >= kMaxTargetFrames || reported[index].exchange(true, std::memory_order_relaxed)) return;
+        WriteProbeLine(OutputDir(), frame.scene,
+            "exposure-reject scene=%u present=%llu reason=%s base-size=%llux%u layers=%u mips=%u "
+            "sample-count=%u native-format=%u view-format=%u mip=%u state=0x%X hr=0x%08lX",
+            frame.scene, frame.present, reason, desc.Width, desc.Height, static_cast<UINT>(desc.DepthOrArraySize),
+            static_cast<UINT>(desc.MipLevels), desc.SampleDesc.Count, static_cast<UINT>(desc.Format),
+            static_cast<UINT>(view), mip, state, static_cast<DWORD>(hr));
+    }
+
     struct ProbeTarget {
         Microsoft::WRL::ComPtr<ID3D12Resource> readback;
         Microsoft::WRL::ComPtr<ID3D12Resource> retainedExposureSource;
@@ -1452,8 +1497,11 @@ struct ScarlettPassProbeCapture final {
         DXGI_FORMAT viewFmt = DXGI_FORMAT_UNKNOWN;
         UINT64 bytes = 0ull;
         UINT64 sourceBindingToken = 0ull;
+        // 写入代次仅供翻译计算的无序访问探针记录（调用方登记写入后查询跟踪器代次）；
+        // 曝光、关闭与外部探针的源资源不进入该代次体系，保持零值表示不适用。
         UINT64 sourceWriteEpoch = 0ull;
         UINT64 shader = 0ull;
+        ShaderDigest writerDigest{};
         uintptr_t writerPso = 0u;
         UINT writerOp = UINT_MAX;
         UINT subresource = 0u;
@@ -1551,6 +1599,7 @@ struct ScarlettPassProbeCapture final {
             } catch (...) {
             }
 
+            const bool isFp32x4 = ef == DXGI_FORMAT_R32G32B32A32_FLOAT;
             const bool isFp16x4 = (ef == DXGI_FORMAT_R16G16B16A16_FLOAT || ef == DXGI_FORMAT_R16G16B16A16_TYPELESS ||
                                    fpFmt == DXGI_FORMAT_R16G16B16A16_FLOAT || fpFmt == DXGI_FORMAT_R16G16B16A16_TYPELESS);
             const bool is111110 = (ef == DXGI_FORMAT_R11G11B10_FLOAT || fpFmt == DXGI_FORMAT_R11G11B10_FLOAT);
@@ -1578,7 +1627,7 @@ struct ScarlettPassProbeCapture final {
             double maxV[3]{-infinity, -infinity, -infinity};
             uint64_t nzCnt = 0ull, zeroCnt = 0ull, ditherLowCnt = 0ull;
             uint64_t nanCnt = 0ull, infCnt = 0ull, negCnt = 0ull;
-            const bool isNumeric = isFp16x4 || is111110 || isR32F || isD24 || isD16 || isRgb9e5 || isUint;
+            const bool isNumeric = isFp32x4 || isFp16x4 || is111110 || isR32F || isD24 || isD16 || isRgb9e5 || isUint;
 
             for (UINT y = 0u; y < oh; ++y) {
                 const auto* row = base + ((UINT64(y) * h) / oh) * stride;
@@ -1588,7 +1637,11 @@ struct ScarlettPassProbeCapture final {
                     float c[3]{0.0f, 0.0f, 0.0f};
                     uint8_t u8[3]{0u, 0u, 0u};
                     UINT rawUint = 0u;
-                    if (isFp16x4) {
+                    if (isFp32x4) {
+                        // The raw sidecar preserves all four native channels.
+                        std::memcpy(c, p, sizeof(c));
+                        for (UINT k = 0u; k < 3u; ++k) u8[k] = present_capture_detail::ToneMapToU8(c[k]);
+                    } else if (isFp16x4) {
                         uint16_t h4[4]{};
                         std::memcpy(h4, p, sizeof(h4));
                         c[0] = present_capture_detail::HalfToFloat(h4[0]);
@@ -1727,12 +1780,21 @@ struct ScarlettPassProbeCapture final {
                   static_cast<unsigned long long>(negCnt),
                   sum[0] / validCnt, sum[1] / validCnt, sum[2] / validCnt,
                   m0, m1, m2, x0, x1, x2, art.Saved() ? 1u : 0u);
+            char shaderText[65]{'-'};
+            if (t.writerOp != UINT_MAX) {
+                constexpr char digits[] = "0123456789abcdef";
+                for (size_t i = 0u; i < t.writerDigest.size(); ++i) {
+                    const auto byte = t.writerDigest[i];
+                    shaderText[2u * i] = digits[byte >> 4u];
+                    shaderText[2u * i + 1u] = digits[byte & 15u];
+                }
+            }
             WriteProbeLine(OutputDir(), frame.scene,
                 "seq=%u schema=2 scene=%u present=%llu phase=%s tag=%s size=%ux%u resFmt=%u fpFmt=%u viewFmt=%u draws=%u rts=%u "
                 "nz=%.4f zero=%.4f ditherLow=%.4f nan=%llu inf=%llu neg=%llu "
                 "mean=%.10g,%.10g,%.10g min=%.10g,%.10g,%.10g max=%.10g,%.10g,%.10g saved=%u "
                 "source-resource=0x%llx binding-token=%llu write-epoch=%llu shader=0x%llx "
-                "writer-op=%u writer-pso=0x%llx source-depth=%u source-z=%u pixel-bytes=%u "
+                "writer-op=%u writer-pso=0x%llx shader-sha=%s source-depth=%u source-z=%u pixel-bytes=%u "
                 "raw-saved=%u raw-bytes=%llu subresource=%u",
                 probeSeq, frame.scene, frame.present, phase, t.tag, w, h, static_cast<UINT>(t.resFmt),
                 static_cast<UINT>(fpFmt), static_cast<UINT>(t.viewFmt), draws, rtCount,
@@ -1742,7 +1804,7 @@ struct ScarlettPassProbeCapture final {
                 sum[0] / validCnt, sum[1] / validCnt, sum[2] / validCnt,
                 m0, m1, m2, x0, x1, x2, art.Saved() ? 1u : 0u,
                 static_cast<unsigned long long>(t.sourceObject), t.sourceBindingToken, t.sourceWriteEpoch,
-                t.shader, t.writerOp, static_cast<unsigned long long>(t.writerPso), t.sourceDepth, t.sourceZ,
+                t.shader, t.writerOp, static_cast<unsigned long long>(t.writerPso), shaderText, t.sourceDepth, t.sourceZ,
                 t.pixelBytes, raw.Saved() ? 1u : 0u,
                 raw.actual, t.subresource);
         }
@@ -1814,6 +1876,8 @@ struct ScarlettPassProbeCapture final {
 
     static bool ProbePixelSizeMatches(DXGI_FORMAT format, UINT pixelBytes, bool isDepth) noexcept {
         switch (format) {
+        case DXGI_FORMAT_R32G32B32A32_FLOAT:
+            return pixelBytes == 16u;
         case DXGI_FORMAT_R16G16B16A16_FLOAT:
         case DXGI_FORMAT_R16G16B16A16_TYPELESS:
             return pixelBytes == 8u;
@@ -1850,7 +1914,12 @@ struct ScarlettPassProbeCapture final {
             return DXGI_ERROR_UNSUPPORTED;
         }
         const DXGI_FORMAT format = viewFmt == DXGI_FORMAT_UNKNOWN ? desc.Format : viewFmt;
-        if (!IsSupportedProbeFormat(format)) {
+        // FP32x4 is the real exposure writer's native RTV. Keep it out of
+        // general Close, external and compute scans; only one selected texel
+        // from the separately gated exposure draw may use the wider layout.
+        const bool exposureFp32x4 = format == DXGI_FORMAT_R32G32B32A32_FLOAT &&
+            state == D3D12_RESOURCE_STATE_RENDER_TARGET;
+        if (!IsSupportedProbeFormat(format) && !exposureFp32x4) {
             return DXGI_ERROR_UNSUPPORTED;
         }
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
@@ -1862,6 +1931,7 @@ struct ScarlettPassProbeCapture final {
         if (!req || req == UINT64_MAX || !shape.Width || !rows || !rowBytes ||
             shape.Width > 8192u || shape.Height > 8192u || rows != shape.Height ||
             rowBytes > shape.RowPitch || rowBytes % shape.Width != 0u || z >= shape.Depth ||
+            (exposureFp32x4 && (shape.Width != 1u || shape.Height != 1u)) ||
             !ProbePixelSizeMatches(format, static_cast<UINT>(rowBytes / shape.Width), isDepth)) {
             return DXGI_ERROR_UNSUPPORTED;
         }
@@ -1950,11 +2020,15 @@ struct ScarlettPassProbeCapture final {
     static Microsoft::WRL::ComPtr<IUnknown> TryRecordExposureTarget(
         ID3D12Device& dev, ID3D12GraphicsCommandList& cmd, ScarlettCaptureFrame frame,
         ID3D12Resource& resource, DXGI_FORMAT format, UINT mip, UINT64 bindingToken,
-        const std::array<uint8_t, 32u>& shader, UINT writerOp, const void* writerPso) noexcept
+        const ShaderDigest& shader, UINT writerOp, const void* writerPso) noexcept
     {
-        if (shader != kExposureShader || !writerPso || !IsExposureMip(resource.GetDesc(), mip)) return {};
+        if (!IsExposureShader(shader) || !writerPso || !IsExposureMip(resource.GetDesc(), mip)) return {};
         const UINT seq = ReserveProbe(frame, ProbeKind::Exposure);
-        if (seq == kMaxProbesPerFrame) return {};
+        if (seq == kMaxProbesPerFrame) {
+            WriteExposureRejected(frame, "probe-limit", resource.GetDesc(), format, mip,
+                D3D12_RESOURCE_STATE_RENDER_TARGET);
+            return {};
+        }
         auto* lease = new (std::nothrow) ProbeLease();
         if (!lease) return {};
         lease->frame = frame;
@@ -1965,13 +2039,17 @@ struct ScarlettPassProbeCapture final {
         // The title can switch attachments before submission. Retain this
         // exact native RTV through the same fence that protects its readback.
         target.retainedExposureSource = &resource;
-        if (FAILED(RecordOneTarget(dev, cmd, resource, format, "exposure_rt", false, mip,
-                target, D3D12_RESOURCE_STATE_RENDER_TARGET))) {
+        const HRESULT hr = RecordOneTarget(dev, cmd, resource, format, "exposure_rt", false, mip,
+            target, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        if (FAILED(hr)) {
+            WriteExposureRejected(frame, "native-copy", resource.GetDesc(), format, mip,
+                D3D12_RESOURCE_STATE_RENDER_TARGET, hr);
             delete lease;
             return {};
         }
         target.sourceBindingToken = bindingToken;
         std::memcpy(&target.shader, shader.data(), sizeof(target.shader));
+        target.writerDigest = shader;
         target.writerOp = writerOp;
         target.writerPso = reinterpret_cast<uintptr_t>(writerPso);
         Microsoft::WRL::ComPtr<IUnknown> out;

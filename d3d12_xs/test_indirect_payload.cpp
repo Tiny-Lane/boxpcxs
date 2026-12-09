@@ -277,7 +277,7 @@ int TestPhysicalBudgetStreamedAccountingCpu()
         PhysicalMemoryAccount acct{};
         constexpr auto pool = PhysicalMemoryPool::Streamed;
         constexpr auto card = PhysicalMemoryPlace::Card;
-        acct.RecordStreamedHeapAlloc(64ull * kMiB);
+        PhysicalMemoryAccountTestAccess::RecordStreamedHeapAlloc(acct, 64ull * kMiB);
         acct.ReserveStreamedHeapSpan(40ull * kMiB);
         acct.AddLogicalSrvTextureBytes(40ull * kMiB);
 
@@ -324,7 +324,7 @@ int TestPhysicalBudgetStreamedAccountingCpu()
         CHECK(spare.TotalBytes(card) == 144ull * kMiB);
         acct.SubPoolBytes(pool, card, 80ull * kMiB);
         CHECK(acct.Snapshot().TotalBytes(card) == 64ull * kMiB);
-        acct.RecordStreamedHeapFree(64ull * kMiB);
+        PhysicalMemoryAccountTestAccess::RecordStreamedHeapFree(acct, 64ull * kMiB);
         const PhysicalMemorySnapshot gone = acct.Snapshot();
         CHECK(gone.streamedHeapTotalBytes == 0ull);
         CHECK(gone.streamedHeapFreeBytes == 0ull);
@@ -340,7 +340,7 @@ int TestPhysicalBudgetStreamedAccountingCpu()
         const D3D12_HEAP_PROPERTIES l0{D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
             D3D12_MEMORY_POOL_L0, 1u, 1u};
         acct.AddPoolBytes(pool, ClassifyHeapPlace(l0), 80ull * kMiB);
-        acct.RecordStreamedHeapAlloc(64ull * kMiB);
+        PhysicalMemoryAccountTestAccess::RecordStreamedHeapAlloc(acct, 64ull * kMiB);
         acct.ReserveStreamedHeapSpan(40ull * kMiB);
         const auto snap = acct.Snapshot();
         CHECK(snap.TotalBytes(card) == 64ull * kMiB);

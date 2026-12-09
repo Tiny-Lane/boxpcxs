@@ -401,39 +401,73 @@ function Invoke-BoxPcXsTests {
     $parallelLaunched = @{}
     $useParallelSuites = ($MaxParallelSuites -gt 1 -and -not $isDiscoveryOnly -and $resolvedSpecs.Count -gt 1)
 
+    # Single suite-plan per spec: effective arguments and dispatch metadata are
+    # computed once here and shared by the parallel launcher and the serial
+    # structured-parse loop below, so both paths launch identical argv.
+    $suitePlans = [System.Collections.Generic.List[hashtable]]::new()
+    for ($planIndex = 0; $planIndex -lt $resolvedSpecs.Count; $planIndex++) {
+        $planSpec = $resolvedSpecs[$planIndex]
+        $planStructured = ($planSpec.ContainsKey('StructuredRunner') -and [bool]$planSpec['StructuredRunner'])
+        $planRequires = @(if ($planSpec.ContainsKey('Requires') -and $null -ne $planSpec['Requires']) { $planSpec['Requires'] })
+        $planEffectiveArgs = [System.Collections.Generic.List[string]]::new()
+        foreach ($a in $callerArgs) { $planEffectiveArgs.Add([string]$a) }
+        if ($planStructured -and -not $isDiscoveryOnly) {
+            $hasCallerArgs = ($callerArgs.Count -gt 0)
+            $addFlag = {
+                param([string]$flag)
+                if ($planEffectiveArgs -notcontains $flag) {
+                    $planEffectiveArgs.Add($flag)
+                }
+            }
+            if ($GateProfile -eq 'strict') {
+                & $addFlag '--require'
+            } else {
+                # Explicit case/group requests always take precedence over the quick selection.
+                if ($GateProfile -eq 'quick' -and -not $hasCallerArgs) {
+                    $planEffectiveArgs.Add('--group')
+                    $planEffectiveArgs.Add('quick')
+                }
+                if ($RequireGpu -or (($GateProfile -in @('default', 'quick', 'gpu', 'full')) -and -not $hasCallerArgs -and ('gpu' -in $planRequires))) {
+                    & $addFlag '--require-gpu'
+                }
+                if ($RequireXmem -or (($GateProfile -eq 'full') -and -not $hasCallerArgs -and ('xmem' -in $planRequires))) {
+                    & $addFlag '--require-xmem'
+                }
+                if ($RequireSdk -or (-not $hasCallerArgs -and ('sdk' -in $planRequires))) {
+                    & $addFlag '--require-sdk'
+                }
+            }
+        }
+        $planArgArray = @($planEffectiveArgs.ToArray())
+        $suitePlans.Add(@{
+            Index         = $planIndex
+            ExeRel        = [string]$planSpec['Exe']
+            ExePath       = Join-Path $BuildDir ([string]$planSpec['Exe'])
+            Structured    = $planStructured
+            Requires      = $planRequires
+            EffectiveArgs = $planArgArray
+            ArgString     = (($planArgArray | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }) -join ' ')
+            IsGpu         = ('gpu' -in $planRequires)
+            IsXmem        = ('xmem' -in $planRequires)
+            LinkDllInputs = ($planSpec.ContainsKey('LinkDllInputs') -and [bool]$planSpec['LinkDllInputs'])
+        })
+    }
+
     Push-Location -LiteralPath $BuildDir
     try {
         if ($useParallelSuites) {
             $parallelTempDir = Join-Path ([IO.Path]::GetTempPath()) ("boxpcxs-suite-tests-" + [Guid]::NewGuid().ToString('N'))
             New-Item -ItemType Directory -Path $parallelTempDir | Out-Null
             $launchItems = [System.Collections.Generic.List[object]]::new()
-            for ($launchIndex = 0; $launchIndex -lt $resolvedSpecs.Count; $launchIndex++) {
-                $launchSpec = $resolvedSpecs[$launchIndex]
-                $launchEffectiveArgs = [System.Collections.Generic.List[string]]::new()
-                foreach ($a in $callerArgs) { $launchEffectiveArgs.Add([string]$a) }
-                $launchStructured = ($launchSpec.ContainsKey('StructuredRunner') -and [bool]$launchSpec['StructuredRunner'])
-                $launchRequires = @(if ($launchSpec.ContainsKey('Requires') -and $null -ne $launchSpec['Requires']) { $launchSpec['Requires'] })
-                if ($launchStructured) {
-                    $hasCallerArgs = ($callerArgs.Count -gt 0)
-                    $addFlag = { param([string]$flag) if ($launchEffectiveArgs -notcontains $flag) { $launchEffectiveArgs.Add($flag) } }
-                    if ($GateProfile -eq 'strict') {
-                        & $addFlag '--require'
-                    } else {
-                        if ($GateProfile -eq 'quick' -and -not $hasCallerArgs) { $launchEffectiveArgs.Add('--group'); $launchEffectiveArgs.Add('quick') }
-                        if ($RequireGpu -or (($GateProfile -in @('default', 'quick', 'gpu', 'full')) -and -not $hasCallerArgs -and ('gpu' -in $launchRequires))) { & $addFlag '--require-gpu' }
-                        if ($RequireXmem -or (($GateProfile -eq 'full') -and -not $hasCallerArgs -and ('xmem' -in $launchRequires))) { & $addFlag '--require-xmem' }
-                        if ($RequireSdk -or (-not $hasCallerArgs -and ('sdk' -in $launchRequires))) { & $addFlag '--require-sdk' }
-                    }
-                }
-                $launchArgArray = @($launchEffectiveArgs.ToArray())
-                $argString = (($launchArgArray | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }) -join ' ')
+            for ($launchIndex = 0; $launchIndex -lt $suitePlans.Count; $launchIndex++) {
+                $launchPlan = $suitePlans[$launchIndex]
                 $launchItems.Add(@{
-                    Index          = $launchIndex
-                    ExePath        = Join-Path $BuildDir ([string]$launchSpec['Exe'])
-                    ArgString      = $argString
-                    IsGpu          = ('gpu' -in $launchRequires)
-                    IsXmem         = ('xmem' -in $launchRequires)
-                    LinkDllInputs  = ($launchSpec.ContainsKey('LinkDllInputs') -and [bool]$launchSpec['LinkDllInputs'])
+                    Index          = $launchPlan['Index']
+                    ExePath        = $launchPlan['ExePath']
+                    ArgString      = $launchPlan['ArgString']
+                    IsGpu          = [bool]$launchPlan['IsGpu']
+                    IsXmem         = [bool]$launchPlan['IsXmem']
+                    LinkDllInputs  = [bool]$launchPlan['LinkDllInputs']
                 })
             }
             $orderedItems = @($launchItems | Sort-Object @{ Expression = { if ($_.IsGpu -and $_.IsXmem) { 0 } elseif ($_.IsGpu) { 1 } else { 2 } } }, @{ Expression = { if ($_.LinkDllInputs) { 0 } else { 1 } } }, Index)
@@ -464,46 +498,11 @@ function Invoke-BoxPcXsTests {
                 }
             }
         }
-        for ($suiteIndex = 0; $suiteIndex -lt $resolvedSpecs.Count; $suiteIndex++) {
-            $spec = $resolvedSpecs[$suiteIndex]
-            $exeRel = [string]$spec['Exe']
-            $structured = ($spec.ContainsKey('StructuredRunner') -and [bool]$spec['StructuredRunner'])
-            $requires = @(if ($spec.ContainsKey('Requires') -and $null -ne $spec['Requires']) { $spec['Requires'] })
-
-            $effectiveArgs = [System.Collections.Generic.List[string]]::new()
-            foreach ($a in $callerArgs) {
-                $effectiveArgs.Add([string]$a)
-            }
-
-            if ($structured -and -not $isDiscoveryOnly) {
-                $hasCallerArgs = ($callerArgs.Count -gt 0)
-                $addFlag = {
-                    param([string]$flag)
-                    if ($effectiveArgs -notcontains $flag) {
-                        $effectiveArgs.Add($flag)
-                    }
-                }
-                if ($GateProfile -eq 'strict') {
-                    & $addFlag '--require'
-                } else {
-                    # Explicit case/group requests always take precedence over the quick selection.
-                    if ($GateProfile -eq 'quick' -and -not $hasCallerArgs) {
-                        $effectiveArgs.Add('--group')
-                        $effectiveArgs.Add('quick')
-                    }
-                    if ($RequireGpu -or (($GateProfile -in @('default', 'quick', 'gpu', 'full')) -and -not $hasCallerArgs -and ('gpu' -in $requires))) {
-                        & $addFlag '--require-gpu'
-                    }
-                    if ($RequireXmem -or (($GateProfile -eq 'full') -and -not $hasCallerArgs -and ('xmem' -in $requires))) {
-                        & $addFlag '--require-xmem'
-                    }
-                    if ($RequireSdk -or (-not $hasCallerArgs -and ('sdk' -in $requires))) {
-                        & $addFlag '--require-sdk'
-                    }
-                }
-            }
-
-            $exePath = Join-Path $BuildDir $exeRel
+        for ($suiteIndex = 0; $suiteIndex -lt $suitePlans.Count; $suiteIndex++) {
+            $plan = $suitePlans[$suiteIndex]
+            $exeRel = [string]$plan['ExeRel']
+            $structured = [bool]$plan['Structured']
+            $exePath = [string]$plan['ExePath']
             $capturedLines = [System.Collections.Generic.List[string]]::new()
             $prevEap = $ErrorActionPreference
             $exitCode = 0
@@ -520,7 +519,7 @@ function Invoke-BoxPcXsTests {
                     }
                     if ($capturedLines.Count -gt 0) { Write-Host ($capturedLines -join "`n") }
                 } else {
-                    $argArray = @($effectiveArgs.ToArray())
+                    $argArray = @($plan['EffectiveArgs'])
                     & $exePath @argArray 2>&1 | ForEach-Object {
                         $lineText = if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.ToString() } else { [string]$_ }
                         $capturedLines.Add($lineText)

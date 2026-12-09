@@ -300,9 +300,7 @@ PVOID WINAPI XMemAllocDefault(SIZE_T dwSize, ULONGLONG dwAllocAttributes) {
         SrwUniqueLock guard(shard.lock);
         shard.allocs[ptr] = HeapAllocRecord{
             ptr,
-            actualSize,
             trackedBytes,
-            attrs.alignment,
             dwAllocAttributes,
             backend,
             attrs.isPhysical,

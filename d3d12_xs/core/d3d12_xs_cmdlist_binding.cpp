@@ -80,21 +80,66 @@ try {
     // A diagnostic allocation failure must not fail the title dispatch.
 }
 
+bool MatchesSkinningCaptureShader(const uint8_t* sha) noexcept
+{
+    struct Selectors {
+        std::array<std::array<uint8_t, 32u>, 8u> hashes{};
+        std::array<UINT, 8u> bytes{};
+        UINT count = 0u;
+    };
+    // Parse once, only after the geometry switch and selected-frame gate. A
+    // malformed selector disables the whole list. Hex follows SHA byte order.
+    static const auto selectors = []() noexcept -> Selectors {
+        wchar_t value[8u * 65u]{};
+        const DWORD capacity = static_cast<DWORD>(std::size(value));
+        const DWORD length = GetEnvironmentVariableW(
+            L"PC_COMPAT_D3D12_CAPTURE_SKINNING_SHADERS", value, capacity);
+        if (length == 0u || length >= capacity) return {};
+        Selectors result{};
+        const auto hex = [](wchar_t c) noexcept -> int {
+            if (c >= L'0' && c <= L'9') return c - L'0';
+            if (c >= L'a' && c <= L'f') return c - L'a' + 10;
+            if (c >= L'A' && c <= L'F') return c - L'A' + 10;
+            return -1;
+        };
+        for (UINT start = 0u; start < length;) {
+            UINT end = start;
+            while (end < length && value[end] != L',') ++end;
+            const UINT digits = end - start;
+            if (result.count >= result.hashes.size() || (digits != 16u && digits != 64u)) return {};
+            auto& hash = result.hashes[result.count];
+            for (UINT i = 0u; i < digits / 2u; ++i) {
+                const int high = hex(value[start + 2u * i]);
+                const int low = hex(value[start + 2u * i + 1u]);
+                if (high < 0 || low < 0) return {};
+                hash[i] = static_cast<uint8_t>((high << 4) | low);
+            }
+            result.bytes[result.count++] = digits / 2u;
+            if (end == length) return result;
+            start = end + 1u;
+        }
+        return {};
+    }();
+    for (UINT i = 0u; i < selectors.count; ++i) {
+        if (std::memcmp(sha, selectors.hashes[i].data(), selectors.bytes[i]) == 0) return true;
+    }
+    return false;
+}
+
 void TraceCullWriteScopes(const ScarlettCommandList& list, const uint8_t* sha,
     std::span<const ComputeBufferAliasWriter> writers) noexcept
 {
     if (writers.empty()) return;
     UINT64 identity = 0;
     std::memcpy(&identity, sha, sizeof(identity));
-    if (identity == 0x9053aec600b8f2f5ull && sync_diag::GeometryBindingsRequested() &&
-        list.activePassShared && sync_diag::IsActive()) {
+    if (sync_diag::GeometryBindingsRequested() && list.activePassShared && sync_diag::IsActive()) {
         const UINT scene = list.activePassShared->NextCaptureFrame().scene;
         // The G-buffer can consume skinning from the preceding frame.
         UINT target = capture_frames::Index(scene);
         if (target >= capture_frames::kMaxTargets && scene < UINT_MAX) {
             target = capture_frames::Index(scene + 1u);
         }
-        if (target < capture_frames::kMaxTargets) {
+        if (target < capture_frames::kMaxTargets && MatchesSkinningCaptureShader(sha)) {
             constexpr UINT kMaxSkinningWritesPerTarget = 1024u;
             for (const auto& writer : writers) {
                 if (writer.shadow || !writer.resource ||
@@ -108,7 +153,6 @@ void TraceCullWriteScopes(const ScarlettCommandList& list, const uint8_t* sha,
                     writer.begin, writer.end, list.recentOpTotal);
             }
         }
-        return;
     }
     switch (identity) {
     case 0x16a71bcd5470f0ebull: // CS_BatchCullMeshlets
@@ -134,7 +178,10 @@ void TraceCullWriteScopes(const ScarlettCommandList& list, const uint8_t* sha,
     for (const auto& writer : writers) {
         // Shadow scopes describe potential copy-back destinations; the regular
         // producer trace records copy-back only when its recording succeeds.
-        if (writer.shadow) continue;
+        // Unbounded writers (end == UINT64_MAX) stay unknown and must never
+        // stand in for a byte-level match, matching the skinning guard above.
+        if (writer.shadow || !writer.resource ||
+            writer.begin >= writer.end || writer.end == UINT64_MAX) continue;
         sync_diag::Note(sync_diag::CaptureCullWriteScope, sync_diag::Ptr(list.desktop.Get()),
             list.recordingGeneration, sync_diag::Ptr(writer.resource), identity,
             writer.begin, writer.end, list.recentOpTotal);

@@ -688,6 +688,16 @@ public:
         std::weak_ptr<const void>* outCacheLifetime = nullptr,
         BufferProjectionRange* outProjection = nullptr) const noexcept;
 
+    // Single-lookup SRV/LazySrv projection inspection: a known projection
+    // span returns without projected preparation; otherwise the one
+    // preparation performed here also fills desc/resource and outStatus, so
+    // the caller need not re-resolve the same token for its fallback branch.
+    // outStatus stays NotBuffer when no preparation was performed.
+    bool TryInspectCpuMirrorBufferProjectionSrv(const CpuMirrorToken& token,
+        UINT64& outTitleVa, UINT64& outProjectionToken, UINT64& outSpanBytes,
+        D3D12_SHADER_RESOURCE_VIEW_DESC& desc, ComPtr<ID3D12Resource>& resource,
+        BufferSrvInspectStatus& outStatus) const noexcept;
+
     using CbvRestageFn = HRESULT (*)(void* context, UINT64 titleAddr, UINT titleSizeBytes,
                                      D3D12_CONSTANT_BUFFER_VIEW_DESC& outDesc, CbvSnapshotPtr& outSnapshot) noexcept;
     using QueryWriteWatchFn = BOOL (WINAPI*)(PVOID baseAddr, SIZE_T regionSize, PVOID* outAddrs,
@@ -755,6 +765,7 @@ public:
         UINT64 bindlessSweepFrame = 0;
         UINT64 bindlessSweepZero = 0;
         UINT64 bindlessIncDrains = 0;
+        UINT64 uavShadowRetainFailures = 0;
         UINT64 poolPressureDrains = 0;
         UINT64 profUdSetupTicks = 0;
         UINT64 profUdSyncTicks = 0;
@@ -3582,6 +3593,7 @@ private:
         std::atomic<UINT64> bindlessSweepFrame{0ull};
         std::atomic<UINT64> bindlessSweepZero{0ull};
         std::atomic<UINT64> bindlessIncDrains{0ull};
+        std::atomic<UINT64> uavShadowRetainFailures{0ull};
         std::atomic<UINT64> profUdSetupTicks{0ull};
         std::atomic<UINT64> profUdSyncTicks{0ull};
         std::atomic<UINT64> profUdSyncDirTicks{0ull};
@@ -4363,8 +4375,7 @@ private:
         const D3D12_SHADER_RESOURCE_VIEW_DESC& srvDesc,
         const UavShadowEntry& shadowEntry,
         const BufferViewProjection& projection,
-        bool isHalfSlot,
-        bool hasUmaFallback) noexcept;
+        bool isHalfSlot) noexcept;
 
     static SlotBufferAccessInfo BuildSlotBufferAccessFromUav(
         ID3D12Resource* retainedRes,

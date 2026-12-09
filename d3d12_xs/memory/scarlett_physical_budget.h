@@ -148,6 +148,8 @@ constexpr UINT64 ClampU64(UINT64 v, UINT64 lo, UINT64 hi) noexcept
     return (v < lo) ? lo : ((v > hi) ? hi : v);
 }
 
+namespace detail {
+
 constexpr UINT64 AlignUp64KiB(UINT64 bytes) noexcept
 {
     constexpr UINT64 kStep = 64ull * kKiB;
@@ -160,6 +162,8 @@ constexpr UINT64 AlignUp64KiB(UINT64 bytes) noexcept
     return (bytes + (kStep - 1ull)) & ~(kStep - 1ull);
 }
 
+} // namespace detail
+
 // D3D12 defines the size of ordinary buffers as Width rounded to 64 KiB.
 // Query the native description instead for textures and nonstandard alignment.
 [[nodiscard]] inline UINT64 GetCommittedAllocationBytes(
@@ -169,7 +173,7 @@ constexpr UINT64 AlignUp64KiB(UINT64 bytes) noexcept
         (nativeDesc.Flags & D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT) == 0 &&
         (nativeDesc.Alignment == 0ull ||
          nativeDesc.Alignment == D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT)) {
-        return AlignUp64KiB(nativeDesc.Width);
+        return detail::AlignUp64KiB(nativeDesc.Width);
     }
     return device ? device->GetResourceAllocationInfo(0u, 1u, &nativeDesc).SizeInBytes : UINT64_MAX;
 }
@@ -573,25 +577,6 @@ public:
         return consumerBytes_[c][pl].load(std::memory_order_acquire);
     }
 
-    // General sub-allocated heaps (e.g. buffer piece heaps, sparse chunk heaps).
-    void RecordSubHeapAlloc(PhysicalMemoryPlace place, UINT64 bytes) noexcept
-    {
-        const size_t pl = static_cast<size_t>(place);
-        if (bytes == 0ull || pl >= kPhysicalPlaceCount) {
-            return;
-        }
-        AtomicSatAdd(subHeapTotal_[pl], bytes);
-    }
-
-    void RecordSubHeapFree(PhysicalMemoryPlace place, UINT64 bytes) noexcept
-    {
-        const size_t pl = static_cast<size_t>(place);
-        if (bytes == 0ull || pl >= kPhysicalPlaceCount) {
-            return;
-        }
-        AtomicSatSub(subHeapTotal_[pl], bytes);
-    }
-
     void RecordSubHeapPieceAlloc(
         PhysicalMemoryPool pool,
         PhysicalMemoryPlace place,
@@ -621,22 +606,6 @@ public:
     // TagStreamedSubHeap credits the parent ID3D12Heap through its COM lifetime.
     // The allocator reserves and releases spans on the same account. Snapshot splits
     // that capacity into occupied spans and free space using one sampled occupancy.
-    void RecordStreamedHeapAlloc(UINT64 bytes) noexcept
-    {
-        if (bytes == 0ull) {
-            return;
-        }
-        AtomicSatAdd(streamedHeapTotal_, bytes);
-    }
-
-    void RecordStreamedHeapFree(UINT64 bytes) noexcept
-    {
-        if (bytes == 0ull) {
-            return;
-        }
-        AtomicSatSub(streamedHeapTotal_, bytes);
-    }
-
     void ReserveStreamedHeapSpan(UINT64 bytes) noexcept
     {
         if (bytes != 0ull) {
@@ -689,11 +658,6 @@ public:
             : committed;
     }
 
-    void RecordUntaggedObject() noexcept
-    {
-        untaggedObjects_.fetch_add(1ull, std::memory_order_relaxed);
-    }
-
     [[nodiscard]] PhysicalMemorySnapshot Snapshot() const noexcept
     {
         PhysicalMemorySnapshot out{};
@@ -733,6 +697,49 @@ public:
     }
 
 private:
+    friend class PhysicalAllocationLeaseTag;
+    friend struct PhysicalMemoryAccountTestAccess;
+
+    // General sub-allocated heaps (e.g. buffer piece heaps, sparse chunk heaps).
+    void RecordSubHeapAlloc(PhysicalMemoryPlace place, UINT64 bytes) noexcept
+    {
+        const size_t pl = static_cast<size_t>(place);
+        if (bytes == 0ull || pl >= kPhysicalPlaceCount) {
+            return;
+        }
+        AtomicSatAdd(subHeapTotal_[pl], bytes);
+    }
+
+    void RecordSubHeapFree(PhysicalMemoryPlace place, UINT64 bytes) noexcept
+    {
+        const size_t pl = static_cast<size_t>(place);
+        if (bytes == 0ull || pl >= kPhysicalPlaceCount) {
+            return;
+        }
+        AtomicSatSub(subHeapTotal_[pl], bytes);
+    }
+
+    void RecordStreamedHeapAlloc(UINT64 bytes) noexcept
+    {
+        if (bytes == 0ull) {
+            return;
+        }
+        AtomicSatAdd(streamedHeapTotal_, bytes);
+    }
+
+    void RecordStreamedHeapFree(UINT64 bytes) noexcept
+    {
+        if (bytes == 0ull) {
+            return;
+        }
+        AtomicSatSub(streamedHeapTotal_, bytes);
+    }
+
+    void RecordUntaggedObject() noexcept
+    {
+        untaggedObjects_.fetch_add(1ull, std::memory_order_relaxed);
+    }
+
     static void AtomicSatAdd(std::atomic<UINT64>& c, UINT64 delta) noexcept
     {
         UINT64 cur = c.load(std::memory_order_relaxed);
@@ -768,6 +775,20 @@ private:
     std::atomic<UINT64> logicalSrvTextureBytes_{0ull};
     std::atomic<UINT64> keptCacheBytes_{0ull};
     std::atomic<UINT64> untaggedObjects_{0ull};
+};
+
+// Test-only access to the streamed-heap accounting entries that have no
+// production readers outside the COM lease tag in this header.
+struct PhysicalMemoryAccountTestAccess {
+    static void RecordStreamedHeapAlloc(PhysicalMemoryAccount& account, UINT64 bytes) noexcept
+    {
+        account.RecordStreamedHeapAlloc(bytes);
+    }
+
+    static void RecordStreamedHeapFree(PhysicalMemoryAccount& account, UINT64 bytes) noexcept
+    {
+        account.RecordStreamedHeapFree(bytes);
+    }
 };
 
 // Minimal lock-free COM private-data lease tag attached to committed ID3D12Resources

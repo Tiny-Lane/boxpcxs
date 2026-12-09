@@ -1305,6 +1305,7 @@ public:
     static constexpr ULONGLONG kIdleRingTrimMs = 5000ull;
     static constexpr DWORD kFenceWaitTimeoutMs = 5000u;
 
+#if defined(BOXPCXS_TEST_FAULT_INJECTION)
     // Thread-local fault injection leaves all native mapping and copy work intact.
     static void FailNextSignalForTest(HRESULT hr) noexcept
     {
@@ -1315,6 +1316,7 @@ public:
     {
         failNextUnmapEnqueueForTest_ = true;
     }
+#endif
 
     struct PendingTileMap {
         Microsoft::WRL::ComPtr<ID3D12Resource> resource;
@@ -1337,6 +1339,8 @@ public:
         UINT startTile = 0u;
         UINT tileCount = 0u;
         std::vector<uma_upload::ConsumerQueueFencePoint> consumerFences;
+        uma_upload::ConsumerFenceSnapshotStatus consumerSnapshotStatus =
+            uma_upload::ConsumerFenceSnapshotStatus::Failed;
     };
 
     // A slice can be withdrawn while its CPU writer or pending copy still owns
@@ -1467,7 +1471,9 @@ public:
             const UINT64 end = static_cast<UINT64>(deferred.startTile) + deferred.tileCount;
             const bool overlaps = deferred.resource.Get() == resource.Get() &&
                 deferred.startTile < mapEnd && mapBegin < end;
-            if (overlaps && !blocked && AppendPendingUnmapLocked(
+            if (overlaps && !blocked &&
+                deferred.consumerSnapshotStatus == uma_upload::ConsumerFenceSnapshotStatus::Complete &&
+                AppendPendingUnmapLocked(
                     deferred.resource, deferred.startTile, deferred.tileCount, deferred.retiredTiles,
                     uma_upload::AreConsumerQueueFencesCompleted(deferred.consumerFences) ?
                         noFences : deferred.consumerFences)) {
@@ -1504,20 +1510,27 @@ public:
             return false;
         }
         std::vector<uma_upload::ConsumerQueueFencePoint> consumerFences;
-        uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance().CollectActiveConsumerQueueFences(
-            device_, consumerFences);
+        const auto consumerSnapshotStatus =
+            uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance()
+                .TryCollectActiveConsumerQueueFences(device_, consumerFences);
 
         std::lock_guard<std::mutex> lock(queueMutex_);
         if (!initialized_ || closing_) {
             return false;
         }
-        if (uma_upload::AreConsumerQueueFencesCompleted(consumerFences)) {
+        // Only a complete snapshot proves there is no pending consumer; an
+        // Empty/Failed snapshot retains the deferred dependency instead.
+        if (consumerSnapshotStatus == uma_upload::ConsumerFenceSnapshotStatus::Complete &&
+            uma_upload::AreConsumerQueueFencesCompleted(consumerFences)) {
             return AppendPendingUnmapLocked(resource, startTile, tileCount, retiredTiles, {});
         }
         try {
+#if defined(BOXPCXS_TEST_FAULT_INJECTION)
             if (std::exchange(failNextUnmapEnqueueForTest_, false)) throw std::bad_alloc{};
+#endif
             deferredUnmaps_.push_back(DeferredTileUnmap{
-                resource, retiredTiles, startTile, tileCount, std::move(consumerFences)});
+                resource, retiredTiles, startTile, tileCount, std::move(consumerFences),
+                consumerSnapshotStatus});
         } catch (...) {
             return false;
         }
@@ -1673,33 +1686,6 @@ public:
         return false;
     }
 
-    HRESULT FlushAndQueueGpuWait(ID3D12CommandQueue* consumerQueue) noexcept
-    {
-        if (!initialized_ || pool_core::IsProcessShuttingDown()) {
-            return S_OK;
-        }
-        {
-            // Pin the native queue and fence against shutdown on the idle path.
-            SrwSharedGuard guard(stagingCopyLock_);
-            UINT64 targetFence = 0ull;
-            if (!initialized_) return S_OK;
-            if (!closing_ && publication_.TryReadIdleFence(targetFence)) {
-                return QueueConsumerWaitLocked(consumerQueue, targetFence);
-            }
-        }
-
-        SrwExclusiveGuard stagingGuard(stagingCopyLock_);
-        if (!initialized_) return S_OK;
-        {
-            std::lock_guard<std::mutex> lock(queueMutex_);
-            ReclaimCompletedLocked();
-            const HRESULT hr = SubmitBatchLocked();
-            if (FAILED(hr)) return hr;
-        }
-        return QueueConsumerWaitLocked(
-            consumerQueue, signaledFenceValue_.load(std::memory_order_relaxed));
-    }
-
     // Flushes any pending tile ops/copies (plus newly completed deferred idle unmaps)
     // and reclaims finished command slots.
     void PollAndFlushPending(bool trimIdleRing = false, bool forceTrimRing = false) noexcept
@@ -1748,19 +1734,6 @@ public:
         return hr;
     }
 
-    size_t PendingDeferredUnmapCount() noexcept
-    {
-        std::lock_guard<std::mutex> lock(queueMutex_);
-        return deferredUnmaps_.size();
-    }
-
-    // Retirement bookkeeping only; a successful native sub-batch signal
-    // need not cover the entire producer batch a consumer depends on.
-    UINT64 LatestSignaledFence() const noexcept
-    {
-        return signaledFenceValue_.load(std::memory_order_acquire);
-    }
-
     UINT64 EmittedFenceForRetirement() const noexcept
     {
         SrwSharedGuard guard(stagingCopyLock_);
@@ -1794,6 +1767,9 @@ public:
         std::lock_guard<std::mutex> lock(queueMutex_);
         return ShutdownLocked(timeoutMs);
     }
+
+    friend class SparseCopyQueueRegistry;
+    friend struct SparseCopyQueueTestAccess;
 
 private:
     struct PendingCopy {
@@ -1846,8 +1822,12 @@ private:
     static HRESULT SignalCopyFence(
         ID3D12CommandQueue* queue, ID3D12Fence* fence, UINT64 value) noexcept
     {
+#if defined(BOXPCXS_TEST_FAULT_INJECTION)
         const HRESULT injected = std::exchange(nextSignalFailureForTest_, S_OK);
         return FAILED(injected) ? injected : queue->Signal(fence, value);
+#else
+        return queue->Signal(fence, value);
+#endif
     }
 
     HRESULT QueueConsumerWaitLocked(ID3D12CommandQueue* consumerQueue, UINT64 targetFence) noexcept
@@ -1859,6 +1839,33 @@ private:
         const HRESULT hr = waitReg.QueueGpuWaitOnce(
             consumerQueue, copyFence_.Get(), targetFence, device_, copyQueue_.Get());
         return hr == S_FALSE ? S_OK : hr;
+    }
+
+    HRESULT FlushAndQueueGpuWait(ID3D12CommandQueue* consumerQueue) noexcept
+    {
+        if (!initialized_ || pool_core::IsProcessShuttingDown()) {
+            return S_OK;
+        }
+        {
+            // Pin the native queue and fence against shutdown on the idle path.
+            SrwSharedGuard guard(stagingCopyLock_);
+            UINT64 targetFence = 0ull;
+            if (!initialized_) return S_OK;
+            if (!closing_ && publication_.TryReadIdleFence(targetFence)) {
+                return QueueConsumerWaitLocked(consumerQueue, targetFence);
+            }
+        }
+
+        SrwExclusiveGuard stagingGuard(stagingCopyLock_);
+        if (!initialized_) return S_OK;
+        {
+            std::lock_guard<std::mutex> lock(queueMutex_);
+            ReclaimCompletedLocked();
+            const HRESULT hr = SubmitBatchLocked();
+            if (FAILED(hr)) return hr;
+        }
+        return QueueConsumerWaitLocked(
+            consumerQueue, signaledFenceValue_.load(std::memory_order_relaxed));
     }
 
     bool EnsureUploadRingLocked() noexcept
@@ -1958,7 +1965,9 @@ private:
         const size_t index = pendingUnmaps_.size();
         try {
             pendingUnmaps_.push_back(PendingTileUnmap{resource, lease, startTile, tileCount, consumerFences});
+#if defined(BOXPCXS_TEST_FAULT_INJECTION)
             if (std::exchange(failNextUnmapEnqueueForTest_, false)) throw std::bad_alloc{};
+#endif
             pendingOps_.push_back(PendingOp{PendingOp::Kind::TileUnmap, index});
         } catch (...) {
             pendingUnmaps_.resize(index);
@@ -1970,10 +1979,42 @@ private:
 
     void PromoteCompletedDeferredUnmapsLocked() noexcept
     {
+        // Entries collected without a complete consumer proof (Empty/Failed)
+        // retain their dependency. Re-collect once per promotion pass and
+        // adopt the fresh complete snapshot for unresolved entries only.
+        bool hasUnresolved = false;
+        for (const auto& deferred : deferredUnmaps_) {
+            if (deferred.consumerSnapshotStatus !=
+                    uma_upload::ConsumerFenceSnapshotStatus::Complete) {
+                hasUnresolved = true;
+                break;
+            }
+        }
+        if (hasUnresolved && device_) {
+            std::vector<uma_upload::ConsumerQueueFencePoint> freshFences;
+            const auto freshStatus =
+                uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance()
+                    .TryCollectActiveConsumerQueueFences(device_, freshFences);
+            if (freshStatus == uma_upload::ConsumerFenceSnapshotStatus::Complete) {
+                try {
+                    for (auto& deferred : deferredUnmaps_) {
+                        if (deferred.consumerSnapshotStatus !=
+                                uma_upload::ConsumerFenceSnapshotStatus::Complete) {
+                            deferred.consumerSnapshotStatus = freshStatus;
+                            deferred.consumerFences = freshFences;
+                        }
+                    }
+                } catch (...) {
+                    // Allocation failure leaves entries unresolved for a later pass.
+                }
+            }
+        }
         size_t write = 0u;
         for (size_t i = 0u; i < deferredUnmaps_.size(); ++i) {
             auto& deferred = deferredUnmaps_[i];
-            if (uma_upload::AreConsumerQueueFencesCompleted(deferred.consumerFences) &&
+            if (deferred.consumerSnapshotStatus ==
+                    uma_upload::ConsumerFenceSnapshotStatus::Complete &&
+                uma_upload::AreConsumerQueueFencesCompleted(deferred.consumerFences) &&
                 AppendPendingUnmapLocked(
                     deferred.resource, deferred.startTile, deferred.tileCount, deferred.retiredTiles, {})) {
                 continue;
@@ -2480,8 +2521,10 @@ private:
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> copyQueue_;
     Microsoft::WRL::ComPtr<ID3D12Fence> copyFence_;
     std::unique_ptr<ShutdownKeepAlive> shutdownKeepAlive_;
+#if defined(BOXPCXS_TEST_FAULT_INJECTION)
     inline static thread_local HRESULT nextSignalFailureForTest_ = S_OK;
     inline static thread_local bool failNextUnmapEnqueueForTest_ = false;
+#endif
     UINT64 nextFenceValue_ = 1ull;
     UINT64 emittedFenceValue_ = 0ull;
     std::atomic<UINT64> signaledFenceValue_{0ull};
@@ -2505,6 +2548,16 @@ private:
     UINT64 copyBatchesSubmitted_ = 0ull;
     UINT64 immediateRemapConsumerWaits_ = 0ull;
     UINT64 coalescedCopyOps_ = 0ull;
+};
+
+// Test-only access to the GPU-wait flush entry whose production path is the
+// registry callback in SparseCopyQueueRegistry.
+struct SparseCopyQueueTestAccess {
+    static HRESULT FlushAndQueueGpuWait(
+        SparseCopyQueue& queue, ID3D12CommandQueue* consumerQueue) noexcept
+    {
+        return queue.FlushAndQueueGpuWait(consumerQueue);
+    }
 };
 
 // Process-wide per-device registry for SparseCopyQueue wired into UmaAuxiliaryQueueWaitRegistry.

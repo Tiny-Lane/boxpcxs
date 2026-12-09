@@ -1056,18 +1056,31 @@ bool ResolveTableViewTitleVaFromHandle(
                 const bool isUav = effectiveKind == Bridge::kCpuMirrorKindUav ||
                                    effectiveKind == Bridge::kCpuMirrorKindLazyUav;
                 if (outUav) *outUav = isUav;
-                UINT64 projectedTitle = 0ull, projectionToken = 0ull, projectedSpan = 0ull;
-                if (descriptors->TryInspectCpuMirrorBufferProjection(
-                        effectiveTok, projectedTitle, projectionToken, projectedSpan)) {
-                    return resolveProjection(projectedTitle, projectionToken, projectedSpan);
-                }
                 D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
                 D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
                 ComPtr<ID3D12Resource> resource;
                 if (isUav) {
+                    UINT64 projectedTitle = 0ull, projectionToken = 0ull, projectedSpan = 0ull;
+                    if (descriptors->TryInspectCpuMirrorBufferProjection(
+                            effectiveTok, projectedTitle, projectionToken, projectedSpan)) {
+                        return resolveProjection(projectedTitle, projectionToken, projectedSpan);
+                    }
                     descriptors->InspectCpuMirrorUav(effectiveTok, uavDesc, resource);
                 } else {
-                    descriptors->InspectCpuMirrorSrv(effectiveTok, srvDesc, resource);
+                    // One lookup/preparation supplies both the projection
+                    // attempt and, when it resolves a buffer, the fallback
+                    // desc/resource below; other outcomes keep the previous
+                    // InspectCpuMirrorSrv fallback unchanged.
+                    Bridge::BufferSrvInspectStatus srvStatus = Bridge::BufferSrvInspectStatus::NotBuffer;
+                    UINT64 projectedTitle = 0ull, projectionToken = 0ull, projectedSpan = 0ull;
+                    if (descriptors->TryInspectCpuMirrorBufferProjectionSrv(
+                            effectiveTok, projectedTitle, projectionToken, projectedSpan,
+                            srvDesc, resource, srvStatus)) {
+                        return resolveProjection(projectedTitle, projectionToken, projectedSpan);
+                    }
+                    if (srvStatus != Bridge::BufferSrvInspectStatus::ResolvedBuffer) {
+                        descriptors->InspectCpuMirrorSrv(effectiveTok, srvDesc, resource);
+                    }
                 }
                 if (resource) {
                     pc_compat::ScarlettResourceAddressRegistry::SpanMetadata meta{};

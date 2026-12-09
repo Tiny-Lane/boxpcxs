@@ -22,6 +22,7 @@
 | 编号 | 问题 | 待完成工作 |
 | --- | --- | --- |
 | C02 残余 | 真实同 VA reservation 销毁与重分配、旧 recording lease 的 GPU 对照未完成 | 真实 GPU 对照通过后关闭，保留在途保活与 PFN 失效 |
+| 完整纹理共享写入 | 完整纹理跨 VA 内容复用与 XCRDAPI dirty 驱动的写时分离尚无独立读回验收；`RefreshCachedCoherency` 的共享资源分支未对全部绑定 VA 查询 dirty epoch（`allocatedBaseMip > 0` 时仅查询单个 `cohEntry.titleAddr`，等于 0 时在共享分支仅记录检查帧后返回），`NotifyUmaTextureCpuWrite` 以写入起点用 `lower_bound` 收集绑定，基址早于写入起点但字节区间与写入范围相交的纹理不在收集范围内；已注册的额外 XCRDAPI 监听仅记录缓冲区的 dirty 页范围，不通知纹理解析器 | 以两份内容相同的完整 BC 纹理为起点，仅修改其中一份的内部字节范围并发布正式 XCRDAPI 写入事件，从两个标题绑定分别读回修改后的内容与原内容，并覆盖基址早于写入起点的相交情形 |
 | C03-CopyMemoryOrder | LArp 对照 D3D-03 的 64 MiB 上限问题已处理；`0x1F0` 仍在录制期执行 CPU 复制，队列尾写在 GPU 完成后发布，单侧 backing 与 CPU/GPU 混合范围存在旧值风险 | 按实际 backing 使用有序 GPU Copy 或可分段提交延期，并保留映射 lease 与原位置顺序；用同一范围上的录制先后顺序及跨 CPU/GPU 生产者对照验收 |
 | C03-PipelineStatistics | D24S8 内部 seed 与回写可进入 Stats 区间；隔离实验保留在 `audit-fix/pipeline-stats` 分支 | 分段汇总真实统计，同时保留遮挡计数与标题锁存谓词 |
 | P04-WideDispatch | 间接着色器接受 X 轴组数至 `1048576` 的载荷钳制，普通宿主 Dispatch 每轴上限 `65535`，单条合法宿主派发与组索引方案未定义；本树无分段实现 | 定义宿主拆分及组索引方案，并以宽轴用例核对两个上限 |

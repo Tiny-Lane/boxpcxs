@@ -2,6 +2,7 @@
 
 #include "../../uma_upload/uma_auxiliary_queue_wait.h"
 #include "../../test_common_runner.h"
+#include "../fixtures/device_fixture.h"
 
 #include <d3d12.h>
 #include <wrl/client.h>
@@ -25,29 +26,14 @@ inline pc_compat::test_runner::CaseResult RunP06AuxQueueOverlapOracle(
     using pc_compat::test_runner::CaseResult;
     using namespace pc_compat::uma_upload;
 
-    HMODULE d3dMod = nullptr;
-    ComPtr<ID3D12Device> ownedDevice;
-    ID3D12Device* dev = existingDevice;
-    if (!dev) {
-        d3dMod = ::LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        const auto createDev = d3dMod
-            ? std::bit_cast<PFN_D3D12_CREATE_DEVICE>(::GetProcAddress(d3dMod, "D3D12CreateDevice"))
-            : nullptr;
-        if (!createDev ||
-            FAILED(createDev(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(ownedDevice.GetAddressOf()))) ||
-            !ownedDevice) {
-            if (d3dMod) ::FreeLibrary(d3dMod);
-            return CaseResult::Blocked("D3D12CreateDevice unavailable for P06 aux queue oracle");
-        }
-        dev = ownedDevice.Get();
+    pc_compat::test_fixtures::NativeDeviceFixture holder;
+    if (FAILED(holder.InitializeFromExisting(existingDevice)) || !holder) {
+        return CaseResult::Blocked("D3D12CreateDevice unavailable for P06 aux queue oracle");
     }
+    ID3D12Device* const dev = holder.Device();
 
     auto cleanupMod = [&]() noexcept {
-        ownedDevice.Reset();
-        if (d3dMod) {
-            ::FreeLibrary(d3dMod);
-            d3dMod = nullptr;
-        }
+        holder.Reset();
     };
 
     const auto fail = [&](const char* msg) -> CaseResult {

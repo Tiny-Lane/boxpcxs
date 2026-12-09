@@ -338,7 +338,7 @@ struct UmaTextureCoherencyEntry {
 };
 
 bool ShouldUseFullUmaTextureDigest(
-    UINT64 totalBytes, DXGI_FORMAT scarlettFmt, bool isPinned, bool alreadyUploaded) noexcept;
+    UINT64 totalBytes, DXGI_FORMAT scarlettFmt, bool isPinned) noexcept;
 
 class UmaTextureCoherencyCache final {
 public:

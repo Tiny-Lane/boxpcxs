@@ -45,9 +45,9 @@ struct SyncTimeoutRecord {
 SyncTimeoutRecord g_lastSyncTimeout{};
 
 // NEW-Q-3 / NEW-Q-9 measurement counters, following the atomic counter style
-// of OrderedAsyncSubmitLane::syncFallback_. OrderedAsyncSubmitTelemetry and
-// the lane member declarations live in headers outside this change scope, so
-// these remain file-local until the snapshot wiring is integrated.
+// of OrderedAsyncSubmitLane::syncFallback_. SnapshotQueueAdmissionTelemetry()
+// below supplies their values to the snapshot owner; OrderedAsyncSubmitTelemetry
+// itself lives in queue_state_internal.h, outside this file's ownership.
 std::atomic<uint64_t> g_orderedExecPreCaptureRejects{0ull};
 std::atomic<uint64_t> g_orderedExecPostCaptureRejects{0ull};
 std::atomic<uint64_t> g_heldExecPreCaptureRejects{0ull};
@@ -1912,6 +1912,18 @@ HRESULT OrderedAsyncSubmitLane::FlushForAllocator(const ID3D12CommandAllocator* 
 {
     if (!allocator || IsOnWorkerThread() || !HasPendingOrInFlight()) return S_OK;
     return FlushReferencing(allocator);
+}
+
+QueueAdmissionTelemetry SnapshotQueueAdmissionTelemetry() noexcept
+{
+    QueueAdmissionTelemetry snap{};
+    snap.packetReferenceComparisons =
+        queue_state_detail::g_packetReferenceComparisons.load(std::memory_order_relaxed);
+    snap.orderedExecPreCaptureRejects = g_orderedExecPreCaptureRejects.load(std::memory_order_relaxed);
+    snap.orderedExecPostCaptureRejects = g_orderedExecPostCaptureRejects.load(std::memory_order_relaxed);
+    snap.heldExecPreCaptureRejects = g_heldExecPreCaptureRejects.load(std::memory_order_relaxed);
+    snap.orderedAdmissionMutexHoldTicks = g_orderedAdmissionMutexHoldTicks.load(std::memory_order_relaxed);
+    return snap;
 }
 
 queue_state_detail::OrderedAsyncSubmitTelemetry OrderedAsyncSubmitLane::SnapshotTelemetry() const noexcept

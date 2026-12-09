@@ -64,10 +64,7 @@ int RunUmaMemoOracle(XMemVirtualAllocFn allocateXmem = nullptr)
     ComPtr<ID3D12GraphicsCommandList> cmdList;
     ComPtr<ID3D12Fence> fence;
     HANDLE fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    struct EventGuard {
-        HANDLE h = nullptr;
-        ~EventGuard() { if (h) CloseHandle(h); }
-    } eventGuard{fenceEvent};
+    test_fixtures::ScopedHandle eventGuard{fenceEvent};
     if (!fenceEvent ||
         FAILED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue))) ||
         FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc))) ||
@@ -1203,7 +1200,7 @@ int RunLargeRingPartialRangeAndReplay()
     }
     HANDLE fenceEvt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!fenceEvt) return 1;
-    struct EvtGuard { HANDLE h; ~EvtGuard() { if (h) CloseHandle(h); } } evtGuard{fenceEvt};
+    test_fixtures::ScopedHandle evtGuard{fenceEvt};
 
     // > 4 MiB ring buffer forces per-64KiB-block partial-range epoch tracking!
     constexpr UINT64 kRingBytes = 12ull * 1024ull * 1024ull;
@@ -1386,7 +1383,7 @@ int RunDirectStorageWakeupAndGpuWrittenReclaim()
     }
     HANDLE fenceEvt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!fenceEvt) return 1;
-    struct EvtGuard { HANDLE h; ~EvtGuard() { if (h) CloseHandle(h); } } evtGuard{fenceEvt};
+    test_fixtures::ScopedHandle evtGuard{fenceEvt};
 
     constexpr UINT64 kBufBytes = 65536ull;
     void* cpuMem = VirtualAlloc(nullptr, kBufBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -1686,7 +1683,7 @@ int RunWbHashTableCacheAndLargeWwRing()
             ComPtr<ID3D12GraphicsCommandList> list;
             HANDLE fenceEvt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
             if (!fenceEvt) return 1;
-            struct EvtGuard { HANDLE h; ~EvtGuard() { if (h) CloseHandle(h); } } evtGuard{fenceEvt};
+            test_fixtures::ScopedHandle evtGuard{fenceEvt};
             if (FAILED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(queue.GetAddressOf()))) ||
                 FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf()))) ||
                 FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(alloc.GetAddressOf()))) ||
@@ -2110,7 +2107,7 @@ int RunUmaTableCacheRoSubsetAndAvx2()
         ComPtr<ID3D12GraphicsCommandList> list;
         HANDLE fenceEvt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (!fenceEvt) return 1;
-        struct EvtGuard { HANDLE h; ~EvtGuard() { if (h) CloseHandle(h); } } evtGuard{fenceEvt};
+        test_fixtures::ScopedHandle evtGuard{fenceEvt};
         if (FAILED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(queue.GetAddressOf()))) ||
             FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf()))) ||
             FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(alloc.GetAddressOf()))) ||

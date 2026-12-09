@@ -296,8 +296,8 @@ void MaybeRunPresentSmoothVramMaintenance(
         }
     }
 
-    const auto figures = budget->QueryCardFigures(false);
-    const auto plan = budget->ComputeSmoothColdTrimPlan();
+    pc_compat::CardBudgetFigures figures{};
+    const auto plan = budget->ComputeSmoothColdTrimPlan(figures);
     const bool vramTight = figures.IsVramTight() || figures.IsOverTarget();
 
     // Host commit check: release idle transfer storage only (never live geometry or live textures).
@@ -516,12 +516,9 @@ struct UmaMemoryDomainSummary {
 UmaMemoryDomainSummary SnapshotUmaMemoryDomainSummary() noexcept
 {
     UmaMemoryDomainSummary summary{};
-    const auto& matStats = GlobalUmaMaterialTelemetry();
     const auto bufStats = SnapshotUmaBufferRefreshStats();
-    summary.wwSkip =
-        matStats.writeWatchSkipped.load(std::memory_order_relaxed) + bufStats.writeWatchSkips;
-    summary.wwDirty =
-        matStats.writeWatchDirty.load(std::memory_order_relaxed) + bufStats.writeWatchDirty;
+    summary.wwSkip = bufStats.writeWatchSkips;
+    summary.wwDirty = bufStats.writeWatchDirty;
 
     if (const auto budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance()) {
         const auto stats = budget->SnapshotStats();

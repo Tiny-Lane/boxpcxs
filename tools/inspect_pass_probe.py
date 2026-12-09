@@ -5,8 +5,8 @@ to the target scene ordinals and one fresh directory. Set G-buffer capture to
 the same scene and directory only when that evidence is also needed.
 Set PC_COMPAT_D3D12_PASS_PROBE_COMPUTE=1 to also capture resolved small UAVs
 and selected volume slices. Their raw files retain the native texel words.
-Set PC_COMPAT_D3D12_PASS_PROBE_EXPOSURE=1 for the exact PS_CalculateExposure
-draw's 1x1 RTV. The prior-frame exposure remains a separate history resource.
+Set PC_COMPAT_D3D12_PASS_PROBE_EXPOSURE=1 and supply the exact pixel shader
+SHA-256 in PC_COMPAT_D3D12_PASS_PROBE_EXPOSURE_SHADER to capture its 1x1 RTV.
 Run: python tools/inspect_pass_probe.py CAPTURE_DIRECTORY --frame 84
 Use --require-external-pair for the external pair and P0/P2 without G-buffer,
 or --require-frame-chain for G-buffer, the pair and all three Present planes.
@@ -34,9 +34,8 @@ U64_MAX = (1 << 64) - 1
 PROBE_SCHEMA = "2"
 # Compute slots are independently bounded and preserve the original assignments.
 SLOTS = {"command-list-close": range(10), "external-upscale-post": range(10, 12),
-         "translated-compute-post": range(12, 16), "exposure-draw-post": range(16, 17)}
-RAW_SLOTS = {"uav_small": range(12, 14), "uav_volume": range(14, 16), "exposure_rt": range(16, 17)}
-EXPOSURE_SHA_PREFIX = 0x31FE3D58A8F626E6
+         "translated-compute-post": range(12, 16), "exposure-draw-post": range(16, 18)}
+RAW_SLOTS = {"uav_small": range(12, 14), "uav_volume": range(14, 16), "exposure_rt": range(16, 18)}
 
 
 PRESENT_SCHEMA_FIELD = "present-readback-schema"
@@ -87,14 +86,20 @@ def validate_raw_target(directory, seq, tag, target):
         w, h = map(int, target["size"].split("x"))
         depth, z = number(target, "source-depth"), number(target, "source-z")
         pixel_bytes = number(target, "pixel-bytes")
+        effective_format = number(target, "viewFmt") or number(target, "resFmt")
+        fp32_exposure = tag == "exposure_rt" and effective_format == 2
+        valid_pixel_bytes = (16,) if fp32_exposure else (2, 4, 8)
         if (z is None or depth is None or z >= depth or (tag == "uav_small" and depth != 1)
-                or pixel_bytes not in (2, 4, 8) or w <= 0 or h <= 0):
+                or pixel_bytes not in valid_pixel_bytes or w <= 0 or h <= 0):
             return False
-        if (tag == "exposure_rt" and ((w, h, depth, z) != (1, 1, 1, 0)
-                or number(target, "shader", 16) != EXPOSURE_SHA_PREFIX
-                or not number(target, "writer-pso", 16)
-                or number(target, "writer-op") in (None, (1 << 32) - 1))):
-            return False
+        if tag == "exposure_rt":
+            digest_text = target.get("shader-sha", "")
+            digest = bytes.fromhex(digest_text)
+            if ((w, h, depth, z) != (1, 1, 1, 0) or len(digest_text) != 64 or len(digest) != 32
+                    or number(target, "shader", 16) != int.from_bytes(digest[:8], "little")
+                    or not number(target, "writer-pso", 16)
+                    or number(target, "writer-op") in (None, (1 << 32) - 1)):
+                return False
         name = Path(target["file"]).with_suffix(".raw").name
         expected = w * h * pixel_bytes
         if (target.get("raw-saved") != "1" or number(target, "raw-bytes") != expected
@@ -359,7 +364,7 @@ def inspect(directory, scene, require_frame_chain=False, require_external_pair=F
                        "fence": [meta.get("fence"), meta.get("value")],
                        "same_gbuffer_close_snap": snap,
                        "targets": [{k: t[k] for k in ("tag", "source-resource", "binding-token", "write-epoch",
-                                   "shader", "writer-pso", "writer-op", "subresource", "size", "source-depth", "source-z", "pixel-bytes",
+                                   "shader", "shader-sha", "writer-pso", "writer-op", "subresource", "size", "source-depth", "source-z", "pixel-bytes",
                                    "resFmt", "fpFmt", "viewFmt", "nz", "zero", "nan", "inf", "mean", "file",
                                    "raw-file") if k in t}
                                    for t in targets.values()], "issues": issues})

@@ -1454,19 +1454,19 @@ void ScarlettCommandSubmission::SetAlwaysOnSubmitObserver(AlwaysOnSubmitObserver
     AlwaysOnSubmitObserverStorage().store(fn, std::memory_order_release);
 }
 
-void ScarlettCommandSubmission::SnapshotActiveQueueFences(
+bool ScarlettCommandSubmission::TrySnapshotActiveQueueFences(
     ID3D12Device* filterDevice,
     std::vector<ActiveQueueFenceSnapshot>& out) noexcept
 {
     if (IsProcessShuttingDown()) {
-        return;
+        return false;
     }
     auto& reg = GetLiveRegistry();
     std::lock_guard<std::mutex> lock(reg.mutex);
     try {
         out.reserve(out.size() + reg.instances.size());
     } catch (...) {
-        return;
+        return false;
     }
     for (ScarlettCommandSubmission* inst : reg.instances) {
         if (!inst) {
@@ -1495,9 +1495,17 @@ void ScarlettCommandSubmission::SnapshotActiveQueueFences(
         try {
             out.push_back(std::move(snap));
         } catch (...) {
-            break;
+            return false;
         }
     }
+    return true;
+}
+
+void ScarlettCommandSubmission::SnapshotActiveQueueFences(
+    ID3D12Device* filterDevice,
+    std::vector<ActiveQueueFenceSnapshot>& out) noexcept
+{
+    static_cast<void>(TrySnapshotActiveQueueFences(filterDevice, out));
 }
 
 std::atomic<UINT64>& ScarlettCommandSubmission::GlobalPendingDeferredWrites() noexcept

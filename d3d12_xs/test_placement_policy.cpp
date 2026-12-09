@@ -1398,28 +1398,11 @@ void TestGpuOwnedAliasPoolMetadataAndPlacement() noexcept {
 }
 
 Microsoft::WRL::ComPtr<ID3D12Device> TryCreateD3D12TestDevice() noexcept {
-    HMODULE d3d12Mod = ::LoadLibraryW(L"d3d12.dll");
-    if (!d3d12Mod) return {};
-    using PfnCreateDevice = HRESULT(WINAPI*)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
-    const auto createDev = reinterpret_cast<PfnCreateDevice>(
-        ::GetProcAddress(d3d12Mod, "D3D12CreateDevice"));
-    if (!createDev) return {};
-
     Microsoft::WRL::ComPtr<ID3D12Device> dev;
-    if (SUCCEEDED(createDev(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(dev.GetAddressOf()))) && dev) {
+    if (SUCCEEDED(pc_compat::test_fixtures::CreateNativeD3D12Device(dev, nullptr, D3D_FEATURE_LEVEL_11_0)) && dev) {
         return dev;
     }
-    HMODULE dxgiMod = ::LoadLibraryW(L"dxgi.dll");
-    if (!dxgiMod) return {};
-    using PfnCreateFactory = HRESULT(WINAPI*)(REFIID, void**);
-    const auto createFactory = reinterpret_cast<PfnCreateFactory>(
-        ::GetProcAddress(dxgiMod, "CreateDXGIFactory1"));
-    if (!createFactory) return {};
-    Microsoft::WRL::ComPtr<IDXGIFactory4> factory;
-    if (FAILED(createFactory(IID_PPV_ARGS(factory.GetAddressOf()))) || !factory) return {};
-    Microsoft::WRL::ComPtr<IDXGIAdapter> warp;
-    if (FAILED(factory->EnumWarpAdapter(IID_PPV_ARGS(warp.GetAddressOf()))) || !warp) return {};
-    if (SUCCEEDED(createDev(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(dev.GetAddressOf()))) && dev) {
+    if (pc_compat::test_fixtures::CreateWarpD3D12Device(dev, D3D_FEATURE_LEVEL_11_0)) {
         return dev;
     }
     return {};
@@ -2170,32 +2153,19 @@ test_runner::CaseResult TestAliasPoolC02GpuOracles(const test_runner::CaseContex
         CHECK(a.SharesPhysicalBackingWith(b, 0ull, 65536ull));
     }
 
-    struct ScopedHandle {
-        HANDLE h = nullptr;
-        ~ScopedHandle() {
-            if (h) ::CloseHandle(h);
-        }
-    };
-
     D3D12_COMMAND_QUEUE_DESC qd{};
     qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
     CHECK(SUCCEEDED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(queue.GetAddressOf()))) && queue);
     Microsoft::WRL::ComPtr<ID3D12Fence> fence;
     CHECK(SUCCEEDED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf()))) && fence);
-    ScopedHandle fenceEvent{::CreateEventW(nullptr, FALSE, FALSE, nullptr)};
-    CHECK(fenceEvent.h != nullptr);
-    if (!queue || !fence || !fenceEvent.h) {
+    test_fixtures::ScopedHandle fenceEvent{::CreateEventW(nullptr, FALSE, FALSE, nullptr)};
+    CHECK(fenceEvent.Get() != nullptr);
+    if (!queue || !fence || !fenceEvent.Get()) {
         return test_runner::CaseResult::Fail("Failed to create D3D12 command queue / fence");
     }
 
     UINT64 fenceValue = 0ull;
-    auto waitFence = [&](UINT64 target) -> bool {
-        if (fence->GetCompletedValue() >= target) return true;
-        if (FAILED(fence->SetEventOnCompletion(target, fenceEvent.h))) return false;
-        return ::WaitForSingleObject(fenceEvent.h, 15000u) == WAIT_OBJECT_0 &&
-               fence->GetCompletedValue() >= target;
-    };
 
     constexpr UINT kTexW = 64u;
     constexpr UINT kTexH = 64u;
@@ -2574,7 +2544,7 @@ test_runner::CaseResult TestAliasPoolC02GpuOracles(const test_runner::CaseContex
         queue->ExecuteCommandLists(1u, &list2);
         const UINT64 f2 = ++fenceValue;
         CHECK(SUCCEEDED(queue->Signal(fence.Get(), f2)));
-        CHECK(waitFence(f2));
+        CHECK(SUCCEEDED(test_fixtures::WaitForNativeFence(fence.Get(), f2, 15000u, fenceEvent.Get())));
 
         CHECK(verifyReadbackCanary(rbA1.Get(), 0x1111u));
         CHECK(verifyReadbackCanary(rbAlias.Get(), 0x2222u));
@@ -2662,7 +2632,7 @@ test_runner::CaseResult TestAliasPoolC02GpuOracles(const test_runner::CaseContex
         queue->ExecuteCommandLists(1u, &list);
         const UINT64 ft = ++fenceValue;
         CHECK(SUCCEEDED(queue->Signal(fence.Get(), ft)));
-        CHECK(waitFence(ft));
+        CHECK(SUCCEEDED(test_fixtures::WaitForNativeFence(fence.Get(), ft, 15000u, fenceEvent.Get())));
         CHECK(verifyReadbackCanary(rbRt.Get(), 0x7777u));
         CHECK(verifyReadbackCanary(rbNrt.Get(), 0x8888u));
         cmd.Reset(); alloc.Reset(); rRt.Reset(); rNrt.Reset();
@@ -2794,32 +2764,19 @@ test_runner::CaseResult TestAliasPoolSameVaReservationRebuildGpu(const test_runn
         return test_runner::CaseResult::Skip("D3D12 device unavailable");
     }
 
-    struct ScopedHandle {
-        HANDLE h = nullptr;
-        ~ScopedHandle() {
-            if (h) ::CloseHandle(h);
-        }
-    };
-
     D3D12_COMMAND_QUEUE_DESC qd{};
     qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
     CHECK(SUCCEEDED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(queue.GetAddressOf()))) && queue);
     Microsoft::WRL::ComPtr<ID3D12Fence> fence;
     CHECK(SUCCEEDED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf()))) && fence);
-    ScopedHandle fenceEvent{::CreateEventW(nullptr, FALSE, FALSE, nullptr)};
-    CHECK(fenceEvent.h != nullptr);
-    if (!queue || !fence || !fenceEvent.h) {
+    test_fixtures::ScopedHandle fenceEvent{::CreateEventW(nullptr, FALSE, FALSE, nullptr)};
+    CHECK(fenceEvent.Get() != nullptr);
+    if (!queue || !fence || !fenceEvent.Get()) {
         return test_runner::CaseResult::Fail("Failed to create D3D12 command queue / fence");
     }
 
     UINT64 fenceValue = 0ull;
-    auto waitFence = [&](UINT64 target) -> bool {
-        if (fence->GetCompletedValue() >= target) return true;
-        if (FAILED(fence->SetEventOnCompletion(target, fenceEvent.h))) return false;
-        return ::WaitForSingleObject(fenceEvent.h, 15000u) == WAIT_OBJECT_0 &&
-               fence->GetCompletedValue() >= target;
-    };
 
     // Simulated reservation rebuild (ABA) at the same VA: the fake PFN table
     // stands in for reservation destroy/recreate and physical remapping.
@@ -3156,7 +3113,7 @@ test_runner::CaseResult TestAliasPoolSameVaReservationRebuildGpu(const test_runn
     queue->ExecuteCommandLists(1u, &listNew);
     const UINT64 fNew = ++fenceValue;
     CHECK(SUCCEEDED(queue->Signal(fence.Get(), fNew)));
-    CHECK(waitFence(fNew));
+    CHECK(SUCCEEDED(test_fixtures::WaitForNativeFence(fence.Get(), fNew, 15000u, fenceEvent.Get())));
     CHECK(verifyReadback(rbOld.Get(), 0xA5u));
     CHECK(verifyReadback(rbNew.Get(), 0x5Au));
     cmdOld.Reset();

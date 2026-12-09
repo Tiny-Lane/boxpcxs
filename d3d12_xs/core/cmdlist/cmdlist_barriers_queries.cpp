@@ -281,7 +281,8 @@ inline HRESULT ValidateClearViewFast(
 bool ShouldConvertLegacyTransitionForCommonInvariant(
     CommandListCoreSideState* side,
     ID3D12Resource* unwrapped,
-    const D3D12_RESOURCE_BARRIER& barrier) noexcept
+    const D3D12_RESOURCE_BARRIER& barrier,
+    bool isBuffer) noexcept
 {
     if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || !unwrapped) {
         return false;
@@ -289,8 +290,10 @@ bool ShouldConvertLegacyTransitionForCommonInvariant(
     // In TranslatedOnlyMode, keep DEFAULT/CUSTOM buffers in COMMON (relying on
     // D3D12 implicit promotion + ExecuteCommandLists decay + UAV ordering) and
     // let the command-list tracker manage temporary states of tagged textures
-    // independently of the title's transitions.
-    if (IsBufferResourceCached(unwrapped, side)) {
+    // independently of the title's transitions. The caller passes isBuffer
+    // derived from the one cached description it already obtained for the
+    // UAV/depth-stencil judgements, so this predicate adds no lookup here.
+    if (isBuffer) {
         return true;
     }
     return HasClearRestoreCommonTag(unwrapped, side);
@@ -811,10 +814,17 @@ TransitionBarrierAction ClassifyAndSanitizeTransitionBarrier(
     }
     barrier.Flags = SanitizeDesktopBarrierFlags(barrier.Type, barrier.Flags);
     const bool isBeginSplitFlag = (barrier.Flags == D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY);
-    const bool allowsUav = ResourceAllowsUavCached(unwrapped, side);
-    const bool isDepthStencil = IsDepthStencilResourceCached(unwrapped, side);
-    if (ShouldConvertLegacyTransitionForCommonInvariant(side, unwrapped, barrier)) {
-        const bool isBuf = IsBufferResourceCached(unwrapped, side);
+    // One verified-description lookup serves the UAV, depth-stencil and
+    // buffer judgements below instead of repeating the linear cache scan
+    // for each of them (and again inside the common-invariant branch).
+    D3D12_RESOURCE_DESC desc{};
+    const bool hasDesc = EnsureResourceDescCached(unwrapped, side, desc);
+    const bool allowsUav = hasDesc &&
+        (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
+    const bool isDepthStencil = hasDesc &&
+        (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
+    const bool isBuf = hasDesc && desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+    if (ShouldConvertLegacyTransitionForCommonInvariant(side, unwrapped, barrier, isBuf)) {
         if (listType == D3D12_COMMAND_LIST_TYPE_COPY ||
             isBeginSplitFlag ||
             !NeedsUavBarrierForCommonInvariantTransition(isBuf, rawBefore, rawAfter)) {
@@ -1621,6 +1631,66 @@ bool TryGetRecordedQueryHeapCount(ID3D12QueryHeap* heap, UINT& outCount) noexcep
         size == sizeof(outCount);
 }
 
+// NEW-Q2-3: one title query heap normally passes through Begin, End and
+// Resolve on the recording thread, repeating the QueryInterface, device
+// fetch and recorded-count read each time. A single-entry thread-local
+// cache serves the repeated acquisition when it is provably the same
+// object: it is only populated when the caller's raw heap pointer is the
+// resolved native heap itself, and the entry holds strong references to
+// that heap and its device. While those references live the object cannot
+// be destroyed, so its address cannot be reused by a newly created heap;
+// a pointer-only cache without the strong references would be exposed to
+// exactly that same-address-new ABA case. Proxy heaps whose raw pointer
+// differs from the resolved native heap are never cached and always take
+// the full acquisition path. The recorded count is immutable private data
+// set at creation, so caching it with the heap is sound.
+struct QueryHeapAcquireCacheEntry {
+    ComPtr<ID3D12QueryHeap> resolved;
+    ComPtr<ID3D12Device> heapDevice;
+    UINT count = 0u;
+    bool hasCount = false;
+};
+
+thread_local QueryHeapAcquireCacheEntry g_queryHeapAcquireCache{};
+
+bool TryAcquireQueryHeapCached(
+    ScarlettCommandList* self, void* rawHeap, ComPtr<ID3D12QueryHeap>& outHeap,
+    bool& outHasCount, UINT& outCount) noexcept
+{
+    outHeap.Reset();
+    outHasCount = false;
+    outCount = 0u;
+    if (!self || !rawHeap) {
+        return false;
+    }
+    auto& cache = g_queryHeapAcquireCache;
+    if (cache.resolved && cache.resolved.Get() == static_cast<ID3D12QueryHeap*>(rawHeap)) {
+        ID3D12Device* const expectedDev = self->cachedDesktopDevice.Get();
+        if (expectedDev && cache.heapDevice.Get() == expectedDev) {
+            outHeap = cache.resolved;
+            outHasCount = cache.hasCount;
+            outCount = cache.count;
+            return true;
+        }
+        // Different or not-yet-known list device: fall through to the full
+        // acquisition, which performs the identity comparison itself.
+    }
+    if (!TryAcquireNativeQueryHeap(self, rawHeap, outHeap)) {
+        return false;
+    }
+    outHasCount = TryGetRecordedQueryHeapCount(outHeap.Get(), outCount);
+    if (outHeap.Get() == static_cast<ID3D12QueryHeap*>(rawHeap)) {
+        ComPtr<ID3D12Device> heapDevice;
+        if (SUCCEEDED(outHeap->GetDevice(IID_PPV_ARGS(heapDevice.GetAddressOf()))) && heapDevice) {
+            cache.resolved = outHeap;
+            cache.heapDevice = std::move(heapDevice);
+            cache.count = outCount;
+            cache.hasCount = outHasCount;
+        }
+    }
+    return true;
+}
+
 // Official GDKX 261000 & Desktop D3D12 both use D3D12_QUERY_TYPE_TIMESTAMP (2)
 // for direct, compute, and copy/DMA timestamp queries (value 8 is Desktop
 // D3D12_QUERY_TYPE_VIDEO_DECODE_STATISTICS, not a copy-queue timestamp enum).
@@ -1673,20 +1743,27 @@ bool IsQueryTypeAllowedOnList(
     return false;
 }
 
-void RetainQueryHeapDedup(
+// C11: returns false when the keep-alive registration could not be
+// completed (missing side state or allocation failure). Callers must
+// complete this registration, or surface the failure, before recording a
+// native query that depends on the heap; a heap already present keeps the
+// normal dedup behaviour and reports success.
+bool RetainQueryHeapDedup(
     CommandListCoreSideState* side, ID3D12QueryHeap* heap) noexcept
 {
     if (!side || !heap) {
-        return;
+        return false;
     }
     for (const auto& existing : side->retainedQueryHeaps) {
         if (existing.Get() == heap) {
-            return;
+            return true;
         }
     }
     try {
         side->retainedQueryHeaps.emplace_back(heap);
+        return true;
     } catch (const std::bad_alloc&) {
+        return false;
     }
 }
 
@@ -3692,13 +3769,14 @@ void STDMETHODCALLTYPE VTableBeginQueryX(
     const auto type = static_cast<D3D12_QUERY_TYPE>(rawType);
     const D3D12_COMMAND_LIST_TYPE listType = GetCachedListType(self);
     ComPtr<ID3D12QueryHeap> nativeHeap;
+    bool hasHeapCount = false;
+    UINT heapCount = 0u;
     if (!IsQueryTypeAllowedOnList(type, listType, /*isBegin=*/true) ||
-        !TryAcquireNativeQueryHeap(self, pQueryHeap, nativeHeap)) {
+        !TryAcquireQueryHeapCached(self, pQueryHeap, nativeHeap, hasHeapCount, heapCount)) {
         self->RecordFailure("BeginQueryX", 0xE0, _ReturnAddress(), E_INVALIDARG, rawType, index);
         return;
     }
-    UINT heapCount = 0u;
-    if (TryGetRecordedQueryHeapCount(nativeHeap.Get(), heapCount) && index >= heapCount) {
+    if (hasHeapCount && index >= heapCount) {
         return;
     }
     auto* const side = GetOrCreateSideState(self);
@@ -3706,9 +3784,14 @@ void STDMETHODCALLTYPE VTableBeginQueryX(
         self->RecordFailure("BeginQueryX", 0xE0, _ReturnAddress(), E_OUTOFMEMORY, rawType, index);
         return;
     }
+    // C11: the heap must be registered for submission keep-alive (and the
+    // empty-recording judgement) before the native query is recorded.
+    if (!RetainQueryHeapDedup(side, nativeHeap.Get())) {
+        self->RecordFailure("BeginQueryX", 0xE0, _ReturnAddress(), E_OUTOFMEMORY, rawType, index);
+        return;
+    }
     self->desktop->BeginQuery(nativeHeap.Get(), type, index);
     ++side->openNativeQueries;
-    RetainQueryHeapDedup(side, nativeHeap.Get());
     if (IsOcclusionQueryType(type)) {
         ++side->openNativeOcclusionQueries;
         g_queryPredCounters.beginOcclusion.fetch_add(1ull, std::memory_order_relaxed);
@@ -3731,19 +3814,23 @@ void STDMETHODCALLTYPE VTableEndQueryX(
     const auto type = static_cast<D3D12_QUERY_TYPE>(rawType);
     const D3D12_COMMAND_LIST_TYPE listType = GetCachedListType(self);
     ComPtr<ID3D12QueryHeap> nativeHeap;
+    bool hasHeapCount = false;
+    UINT heapCount = 0u;
     if (!IsQueryTypeAllowedOnList(type, listType, /*isBegin=*/false) ||
-        !TryAcquireNativeQueryHeap(self, pQueryHeap, nativeHeap)) {
+        !TryAcquireQueryHeapCached(self, pQueryHeap, nativeHeap, hasHeapCount, heapCount)) {
         self->RecordFailure("EndQueryX", 0xE8, _ReturnAddress(), E_INVALIDARG, rawType, index);
         return;
     }
-    UINT heapCount = 0u;
-    if (TryGetRecordedQueryHeapCount(nativeHeap.Get(), heapCount) && index >= heapCount) {
+    if (hasHeapCount && index >= heapCount) {
+        return;
+    }
+    auto* const side = GetOrCreateSideState(self);
+    if (!side || !RetainQueryHeapDedup(side, nativeHeap.Get())) {
+        self->RecordFailure("EndQueryX", 0xE8, _ReturnAddress(), E_OUTOFMEMORY, rawType, index);
         return;
     }
     self->desktop->EndQuery(nativeHeap.Get(), type, index);
-    auto* const side = GetOrCreateSideState(self);
-    if (side && type != D3D12_QUERY_TYPE_TIMESTAMP && side->openNativeQueries) --side->openNativeQueries;
-    RetainQueryHeapDedup(side, nativeHeap.Get());
+    if (type != D3D12_QUERY_TYPE_TIMESTAMP && side->openNativeQueries) --side->openNativeQueries;
     if (IsOcclusionQueryType(type)) {
         if (side && side->openNativeOcclusionQueries) --side->openNativeOcclusionQueries;
         g_queryPredCounters.endOcclusion.fetch_add(1ull, std::memory_order_relaxed);
@@ -3786,7 +3873,9 @@ void STDMETHODCALLTYPE VTableResolveQueryDataX(
     ID3D12Resource* const dstNative = dstBinding.native.Get();
 
     ComPtr<ID3D12QueryHeap> nativeHeap;
-    const bool hasNativeHeap = TryAcquireNativeQueryHeap(self, pQueryHeap, nativeHeap);
+    bool hasHeapCount = false;
+    UINT heapCount = 0u;
+    const bool hasNativeHeap = TryAcquireQueryHeapCached(self, pQueryHeap, nativeHeap, hasHeapCount, heapCount);
     if (!hasNativeHeap || !dstNative || strideBytes == 0ull ||
         !IsQueryTypeAllowedOnList(type, listType, /*isBegin=*/false) ||
         (alignedDestinationBufferOffset % 8ull) != 0ull ||
@@ -3799,8 +3888,7 @@ void STDMETHODCALLTYPE VTableResolveQueryDataX(
     // destination capacity checks below keep operating on the clamped
     // byte count and still reject the whole remaining batch.
     UINT effectiveNumQueries = numQueries;
-    UINT heapCount = 0u;
-    if (TryGetRecordedQueryHeapCount(nativeHeap.Get(), heapCount)) {
+    if (hasHeapCount) {
         if (startIndex >= heapCount) {
             return;
         }
@@ -3828,6 +3916,16 @@ void STDMETHODCALLTYPE VTableResolveQueryDataX(
          totalBytes > dstBinding.logicalBytes - alignedDestinationBufferOffset)) {
         // Resolving past the title view must leave its neighboring native projections untouched.
         g_queryPredCounters.resolveSkippedInvalid.fetch_add(1ull, std::memory_order_relaxed);
+        return;
+    }
+
+    // C11: validation is complete and every rejection above recorded no
+    // native query. Register the heap for keep-alive before any native
+    // barrier flush or ResolveQueryData below, on both the direct and the
+    // staged paths; a missing side state or allocation failure is a
+    // visible rejection rather than a recorded query without retention.
+    if (!RetainQueryHeapDedup(side, nativeHeap.Get())) {
+        rejectResolve(E_OUTOFMEMORY);
         return;
     }
 
@@ -3865,7 +3963,6 @@ void STDMETHODCALLTYPE VTableResolveQueryDataX(
             dstNative, nativeOffset);
         barrierCtx.Restore(self->desktop.Get());
         self->NotifyIndirectClampBarrierOrWrite(dstNative);
-        RetainQueryHeapDedup(side, nativeHeap.Get());
         if (!RetainTransferResourceDedup(self->transferResources, dstNative)) {
             rejectResolve(E_OUTOFMEMORY);
             return;
@@ -3895,7 +3992,6 @@ void STDMETHODCALLTYPE VTableResolveQueryDataX(
     // Stage through a READBACK slice (permanently COPY_DEST) and publish into title UMA RAM
     // on queue completion so CPU query reads never observe stale zeros.
     if (stageResolve(QueryResolveReadbackKind::UploadDestination)) {
-        RetainQueryHeapDedup(side, nativeHeap.Get());
         if (!RetainTransferResourceDedup(self->transferResources, dstNative)) {
             rejectResolve(E_OUTOFMEMORY);
         } else {

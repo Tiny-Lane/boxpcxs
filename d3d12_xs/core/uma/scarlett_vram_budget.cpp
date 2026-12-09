@@ -866,10 +866,24 @@ bool ScarlettVramBudget::IsNonLocalUnderPressure(UINT64 upcomingL0Bytes) const
 
 ScarlettVramBudget::SmoothColdTrimPlan ScarlettVramBudget::ComputeSmoothColdTrimPlan() const
 {
+    CardBudgetFigures fig{};
+    return ComputeSmoothColdTrimPlan(fig);
+}
+
+ScarlettVramBudget::SmoothColdTrimPlan ScarlettVramBudget::ComputeSmoothColdTrimPlan(
+    CardBudgetFigures& outFigures) const
+{
     RefreshMemoryInfoImpl(false);
     const TelemetrySnapshot snap = CaptureTelemetry();
     const CardBudgetFigures fig = BuildFiguresFromSnapshot(snap);
+    outFigures = fig;
+    return ComputeSmoothColdTrimPlanFromSnapshot(snap, fig);
+}
 
+ScarlettVramBudget::SmoothColdTrimPlan ScarlettVramBudget::ComputeSmoothColdTrimPlanFromSnapshot(
+    const TelemetrySnapshot& snap,
+    const CardBudgetFigures& fig) const
+{
     SmoothColdTrimPlan plan{};
     plan.nonLocalSpillActive =
         !snap.isUma && ComputeNonLocalPressurePercentFromSnapshot(snap) >= kDxgiNonLocalPressurePercent;
@@ -886,7 +900,8 @@ ScarlettVramBudget::SmoothColdTrimPlan ScarlettVramBudget::ComputeSmoothColdTrim
 
     const bool l0Press = IsL0UnderPressureFromSnapshot(snap, fig, 0ull);
     const UINT64 dynStagingTrimThreshold = ComputeDynamicStagingTrimThresholdFromSnapshot(snap, fig);
-    const UINT64 dynStagingTrimTarget = ComputeDynamicStagingTrimTargetFromSnapshot(snap, fig);
+    const UINT64 dynStagingTrimTarget = ComputeDynamicStagingTrimTargetFromSnapshot(
+        snap, fig, dynStagingTrimThreshold, l0Press);
     if (snap.liveStagingL0 >= dynStagingTrimThreshold ||
         ((l0Press || plan.nonLocalSpillActive) && snap.liveStagingL0 > dynStagingTrimTarget)) {
         plan.shouldTrimIdleStaging = true;
@@ -1179,11 +1194,6 @@ ScarlettVramBudget::Stats ScarlettVramBudget::SnapshotStats() const
     out.budgetPlacedTexHeapBytes = snap.physical.streamedHeapTotalBytes;
     out.gpuUploadHeapSupported = snap.gpuUploadHeapSupported;
     return out;
-}
-
-ScarlettVramBudget::VramBudgetSnapshot ScarlettVramBudget::GetSnapshot() const
-{
-    return SnapshotStats();
 }
 
 // ---------------------------------------------------------------------------
@@ -1595,30 +1605,28 @@ UINT64 ScarlettVramBudget::AvailableLocalUploadHeadroomFromSnapshot(
 }
 
 UINT64 ScarlettVramBudget::ComputeDynamicDirectUploadMaxFromSnapshot(
-    const TelemetrySnapshot& snap,
-    const CardBudgetFigures& fig) noexcept
+    const CardBudgetFigures& fig,
+    UINT64 uploadHeadroomBytes,
+    UINT64 localPressurePercent) noexcept
 {
-    const UINT64 uploadHeadroom = AvailableLocalUploadHeadroomFromSnapshot(snap, fig);
-    if (uploadHeadroom == 0ull || fig.IsOverTarget()) {
+    if (uploadHeadroomBytes == 0ull || fig.IsOverTarget()) {
         return 0ull;
     }
-    const UINT64 localPct = ComputeLocalPressurePercent(fig);
-    const UINT64 pct = (localPct >= 70ull)
+    const UINT64 pct = (localPressurePercent >= 70ull)
         ? kDiscreteDirectUploadPressuredHeadroomPercent
         : kDiscreteDirectUploadMaxHeadroomPercent;
-    return ScalePercent(uploadHeadroom, pct);
+    return ScalePercent(uploadHeadroomBytes, pct);
 }
 
 UINT64 ScarlettVramBudget::ComputeDynamicBarStagingBudgetFromSnapshot(
-    const TelemetrySnapshot& snap,
-    const CardBudgetFigures& fig) noexcept
+    const CardBudgetFigures& fig,
+    UINT64 uploadHeadroomBytes,
+    bool nonLocalPressured) noexcept
 {
-    const UINT64 uploadHeadroom = AvailableLocalUploadHeadroomFromSnapshot(snap, fig);
-    if (uploadHeadroom == 0ull || fig.IsOverTarget()) {
+    if (uploadHeadroomBytes == 0ull || fig.IsOverTarget()) {
         return 0ull;
     }
-    const bool nonLocalPressured = IsL0UnderPressureFromSnapshot(snap, fig);
-    const UINT64 headroomPct = (nonLocalPressured && uploadHeadroom >= 512ull * kMiB)
+    const UINT64 headroomPct = (nonLocalPressured && uploadHeadroomBytes >= 512ull * kMiB)
         ? kDiscreteBarStagingNonLocalReliefPercent
         : kDiscreteBarStagingBudgetHeadroomPercent;
     const UINT64 dynamicCeiling = fig.valid
@@ -1627,34 +1635,34 @@ UINT64 ScarlettVramBudget::ComputeDynamicBarStagingBudgetFromSnapshot(
               64ull * kMiB,
               1024ull * kMiB)
         : kDiscreteBarStagingMaxBudgetBytes;
-    return (std::min)(dynamicCeiling, ScalePercent(uploadHeadroom, headroomPct));
+    return (std::min)(dynamicCeiling, ScalePercent(uploadHeadroomBytes, headroomPct));
 }
 
 UINT64 ScarlettVramBudget::ComputeDynamicBarCopyMaxFromSnapshot(
-    const TelemetrySnapshot& snap,
     const CardBudgetFigures& fig,
+    UINT64 uploadHeadroomBytes,
+    bool nonLocalPressured,
     UINT64 slabBytes) noexcept
 {
-    const UINT64 uploadHeadroom = AvailableLocalUploadHeadroomFromSnapshot(snap, fig);
-    if (uploadHeadroom < kDiscreteBarCopyMinHeadroomBytes || slabBytes == 0ull ||
+    if (uploadHeadroomBytes < kDiscreteBarCopyMinHeadroomBytes || slabBytes == 0ull ||
         fig.IsOverTarget()) {
         return 0ull;
     }
-    const bool nonLocalPressured = IsL0UnderPressureFromSnapshot(snap, fig);
-    const UINT64 pct = (nonLocalPressured && uploadHeadroom >= 1024ull * kMiB)
+    const UINT64 pct = (nonLocalPressured && uploadHeadroomBytes >= 1024ull * kMiB)
         ? kDiscreteBarCopyNonLocalReliefPercent
         : kDiscreteBarCopyMaxHeadroomPercent;
-    return (std::min)(slabBytes, ScalePercent(uploadHeadroom, pct));
+    return (std::min)(slabBytes, ScalePercent(uploadHeadroomBytes, pct));
 }
 
 UINT64 ScarlettVramBudget::ComputeDynamicLargeBufferSpillFromSnapshot(
     const TelemetrySnapshot& snap,
-    const CardBudgetFigures& fig) noexcept
+    const CardBudgetFigures& fig,
+    UINT64 availableLocalHeadroomBytes) noexcept
 {
     if (snap.isUma || !fig.valid) {
         return kLargeBufferThresholdBytes;
     }
-    const UINT64 localRem = AvailableLocalHeadroomFromSnapshot(snap, fig);
+    const UINT64 localRem = availableLocalHeadroomBytes;
     UINT64 spillBytes = ClampU64(
         ScalePercent(localRem, 2ull),
         kDiscreteLargeBufferSpillMinBytes,
@@ -1698,21 +1706,22 @@ UINT64 ScarlettVramBudget::ComputeDynamicStagingTrimThresholdFromSnapshot(
 
 UINT64 ScarlettVramBudget::ComputeDynamicStagingTrimTargetFromSnapshot(
     const TelemetrySnapshot& snap,
-    const CardBudgetFigures& fig) noexcept
+    const CardBudgetFigures& fig,
+    UINT64 stagingTrimThresholdBytes,
+    bool l0Pressured) noexcept
 {
-    const UINT64 threshold = ComputeDynamicStagingTrimThresholdFromSnapshot(snap, fig);
     if (snap.isUma) {
         const UINT64 target = ClampU64(
-            threshold / 3ull,
+            stagingTrimThresholdBytes / 3ull,
             kUmaPressuredStagingCapBytes,
             kUmaStagingTrimTargetBytes);
         return fig.IsOverTarget() ? kUmaPressuredStagingCapBytes : target;
     }
     const UINT64 target = ClampU64(
-        threshold / 3ull,
+        stagingTrimThresholdBytes / 3ull,
         kMinDynamicStagingCapBytes,
         kStagingTrimTargetBytes);
-    return IsL0UnderPressureFromSnapshot(snap, fig)
+    return l0Pressured
         ? (std::min)(target, kDiscretePressuredStagingCapBytes)
         : target;
 }
@@ -1731,14 +1740,22 @@ ScarlettVramBudget::ComputeDynamicBudgetThresholdsFromSnapshot(
         ? t.hasLocalBudget
         : (snap.dxgiNonLocalBudgetKnown || snap.sharedBytes > 0ull);
     t.localUnderPressure = fig.IsOverTarget();
-    t.nonLocalUnderPressure = IsL0UnderPressureFromSnapshot(snap, fig);
-    t.localPressurePercent = ComputeLocalPressurePercent(fig);
-    t.availableLocalHeadroomBytes = AvailableLocalHeadroomFromSnapshot(snap, fig);
-    t.availableLocalUploadHeadroomBytes = AvailableLocalUploadHeadroomFromSnapshot(snap, fig);
-    t.directUploadMaxBytes = ComputeDynamicDirectUploadMaxFromSnapshot(snap, fig);
-    t.barStagingBudgetBytes = ComputeDynamicBarStagingBudgetFromSnapshot(snap, fig);
-    t.barCopyMaxBytes = ComputeDynamicBarCopyMaxFromSnapshot(snap, fig, barSlabBytes);
-    t.largeBufferSpillBytes = ComputeDynamicLargeBufferSpillFromSnapshot(snap, fig);
+    const bool nonLocalPressured = IsL0UnderPressureFromSnapshot(snap, fig);
+    const UINT64 localPressurePercent = ComputeLocalPressurePercent(fig);
+    const UINT64 uploadHeadroomBytes = AvailableLocalUploadHeadroomFromSnapshot(snap, fig);
+    const UINT64 availableLocalHeadroomBytes = AvailableLocalHeadroomFromSnapshot(snap, fig);
+    t.nonLocalUnderPressure = nonLocalPressured;
+    t.localPressurePercent = localPressurePercent;
+    t.availableLocalHeadroomBytes = availableLocalHeadroomBytes;
+    t.availableLocalUploadHeadroomBytes = uploadHeadroomBytes;
+    t.directUploadMaxBytes = ComputeDynamicDirectUploadMaxFromSnapshot(
+        fig, uploadHeadroomBytes, localPressurePercent);
+    t.barStagingBudgetBytes = ComputeDynamicBarStagingBudgetFromSnapshot(
+        fig, uploadHeadroomBytes, nonLocalPressured);
+    t.barCopyMaxBytes = ComputeDynamicBarCopyMaxFromSnapshot(
+        fig, uploadHeadroomBytes, nonLocalPressured, barSlabBytes);
+    t.largeBufferSpillBytes = ComputeDynamicLargeBufferSpillFromSnapshot(
+        snap, fig, availableLocalHeadroomBytes);
     return t;
 }
 

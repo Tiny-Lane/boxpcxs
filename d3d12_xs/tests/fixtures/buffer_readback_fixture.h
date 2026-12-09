@@ -435,7 +435,6 @@ public:
     {
         return static_cast<UINT64>(reinterpret_cast<uintptr_t>(ptr_));
     }
-    [[nodiscard]] size_t SizeBytes() const noexcept { return sizeBytes_; }
     [[nodiscard]] explicit operator bool() const noexcept { return ptr_ != nullptr; }
 
 private:

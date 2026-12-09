@@ -1090,6 +1090,7 @@ constexpr std::array<uint8_t, 16u> MakeBc7NeutralGrayBlock(uint32_t rgb7 = 64u) 
 
 std::atomic<bool> g_neutralGrayAnySubmitted{false};
 
+#ifdef BOXPCXS_TEST_FAULT_INJECTION
 // Explicit test-only Signal failure state for initial and recovery Signals.
 // No state is installed unless ArmSrvBackingSignalFailureForTest is called
 // (only the UMA copy completion oracle calls it), so production submits and
@@ -1112,13 +1113,16 @@ struct SrvBackingSignalFailureForTestState {
 };
 SrvBackingSignalFailureForTestState g_srvBackingSignalFailureForTestState{};
 std::atomic<SrvBackingSignalFailureForTestState*> g_srvBackingSignalFailureForTest{nullptr};
+#endif
 
 HRESULT SignalSrvBackingFence(ID3D12CommandQueue* queue, ID3D12Fence* fence, UINT64 value) noexcept
 {
+#ifdef BOXPCXS_TEST_FAULT_INJECTION
     if (auto* testState = g_srvBackingSignalFailureForTest.load(std::memory_order_acquire)) {
         HRESULT injectedHr = S_OK;
         if (testState->TryConsume(injectedHr)) return injectedHr;
     }
+#endif
     return queue->Signal(fence, value);
 }
 
@@ -1452,8 +1456,18 @@ struct NeutralGrayUploadCtx {
             ? 1u : (std::max)(1u, static_cast<UINT>(desc.DepthOrArraySize));
 
         // Validate pitch bounds before touching ring slots or allocating staging.
-        bool anySubresource = false;
+        // 预检生成的紧凑栈计划供下方录制复用，不提前分配堆内存或暂存资源。
+        struct MipFootprintPlan {
+            UINT mipD = 1u;
+            UINT alignedW = 1u;
+            UINT blocksY = 0u;
+            UINT rowPitch = 0u;
+        };
+        constexpr size_t kMaxPlannedMips = 32u;
+        MipFootprintPlan mipPlans[kMaxPlannedMips]{};
+        size_t plannedMips = 0u;
         for (UINT mip = firstMip; mip < endMip; ++mip) {
+            if (plannedMips >= kMaxPlannedMips) return S_FALSE;
             const UINT64 mipW = (std::max)(UINT64{1u}, desc.Width >> mip);
             const UINT mipH = (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D)
                 ? 1u : (std::max)(1u, desc.Height >> mip);
@@ -1467,9 +1481,12 @@ struct NeutralGrayUploadCtx {
             const UINT64 rowPitch = (rowBytes + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1ull) &
                 ~static_cast<UINT64>(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1u);
             if (rowPitch == 0ull || rowPitch > kStagingBytes || blocksY == 0u) return S_FALSE;
-            anySubresource = true;
+            const UINT mipD = (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+                ? (std::max)(1u, static_cast<UINT>(desc.DepthOrArraySize) >> mip) : 1u;
+            mipPlans[plannedMips++] = MipFootprintPlan{
+                mipD, alignedW, blocksY, static_cast<UINT>(rowPitch)};
         }
-        if (!anySubresource) return S_FALSE;
+        if (plannedMips == 0u) return S_FALSE;
 
         ID3D12Resource* const patternBuf = GetOrCreatePatternStagingLocked(blockBytes, blockByteSize);
         if (!patternBuf) return S_FALSE;
@@ -1490,19 +1507,11 @@ struct NeutralGrayUploadCtx {
         }
 
         for (UINT mip = firstMip; mip < endMip; ++mip) {
-            const UINT mipW = static_cast<UINT>((std::max)(UINT64{1u}, desc.Width >> mip));
-            const UINT mipH = (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D)
-                ? 1u : (std::max)(1u, desc.Height >> mip);
-            const UINT mipD = (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
-                ? (std::max)(1u, static_cast<UINT>(desc.DepthOrArraySize) >> mip) : 1u;
-            const UINT alignedW = ((mipW + blockDim - 1u) / blockDim) * blockDim;
-            const UINT alignedH = (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D)
-                ? 1u : (((mipH + blockDim - 1u) / blockDim) * blockDim);
-            const UINT blocksX = alignedW / blockDim;
-            const UINT blocksY = (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D) ? 1u : (alignedH / blockDim);
-            const UINT rowBytes = blocksX * blockByteSize;
-            const UINT rowPitch = (rowBytes + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1u) &
-                ~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1u);
+            const MipFootprintPlan& plan = mipPlans[mip - firstMip];
+            const UINT mipD = plan.mipD;
+            const UINT alignedW = plan.alignedW;
+            const UINT blocksY = plan.blocksY;
+            const UINT rowPitch = plan.rowPitch;
             const UINT maxStripBlockRows = (std::max)(1u, static_cast<UINT>(kStagingBytes / rowPitch));
 
             for (UINT s = 0u; s < slices; ++s) {
@@ -1746,6 +1755,7 @@ private:
 
 } // namespace
 
+#ifdef BOXPCXS_TEST_FAULT_INJECTION
 void ArmSrvBackingSignalFailureForTest(UINT64 nthSignal, HRESULT failureHr) noexcept
 {
     auto& state = g_srvBackingSignalFailureForTestState;
@@ -1757,6 +1767,7 @@ void ArmSrvBackingSignalFailureForTest(UINT64 nthSignal, HRESULT failureHr) noex
     state.countdown.store(countdown, std::memory_order_release);
     g_srvBackingSignalFailureForTest.store(countdown == 0 ? nullptr : &state, std::memory_order_release);
 }
+#endif
 
 bool FillNeutralGrayBlockBytes(
     DXGI_FORMAT fmt, std::byte outBlock[16], UINT& outBlockBytes, UINT& outBlockDim) noexcept
@@ -1958,6 +1969,26 @@ DXGI_FORMAT ResolveNeutralGrayCopyFormat(DXGI_FORMAT resourceFmt, DXGI_FORMAT se
     return DXGI_FORMAT_UNKNOWN;
 }
 
+// typeless + 合法具体格式提示时，验证阶段构造的中性灰块直接供上传复用，
+// 避免 ResolveNeutralGrayCopyFormat 丢弃该块后上传再构造一次。
+static bool ResolveNeutralGrayCopyPlan(
+    DXGI_FORMAT resourceFmt, DXGI_FORMAT semanticHintFmt,
+    DXGI_FORMAT& outFmt, std::byte outBlock[16], UINT& outBlockBytes, UINT& outBlockDim) noexcept
+{
+    if (IsTypelessFormat(resourceFmt) && semanticHintFmt != DXGI_FORMAT_UNKNOWN &&
+        !IsTypelessFormat(semanticHintFmt)) {
+        if (IsCompatibleWithTypeless(resourceFmt, semanticHintFmt) &&
+            FillNeutralGrayBlockBytes(semanticHintFmt, outBlock, outBlockBytes, outBlockDim)) {
+            outFmt = semanticHintFmt;
+            return true;
+        }
+        return false;
+    }
+    outFmt = ResolveNeutralGrayCopyFormat(resourceFmt, semanticHintFmt);
+    if (outFmt == DXGI_FORMAT_UNKNOWN) return false;
+    return FillNeutralGrayBlockBytes(outFmt, outBlock, outBlockBytes, outBlockDim);
+}
+
 HRESULT UploadNeutralGrayTextureMips(
     const void* ownerResolver, ID3D12Device* device, ID3D12Resource* tex,
     const D3D12_RESOURCE_DESC& desc, UINT firstMip, UINT mipCount,
@@ -1971,12 +2002,12 @@ HRESULT UploadNeutralGrayTextureMips(
     }
     const UINT totalMips = desc.MipLevels ? static_cast<UINT>(desc.MipLevels) : 1u;
     if (firstMip >= totalMips) return S_FALSE;
-    const DXGI_FORMAT concreteCopyFmt = ResolveNeutralGrayCopyFormat(desc.Format, semanticHintFmt);
-    if (concreteCopyFmt == DXGI_FORMAT_UNKNOWN) return S_FALSE;
+    DXGI_FORMAT concreteCopyFmt = DXGI_FORMAT_UNKNOWN;
     std::byte blockBytes[16u]{};
     UINT blockByteSize = 0u;
     UINT blockDim = 1u;
-    if (!FillNeutralGrayBlockBytes(concreteCopyFmt, blockBytes, blockByteSize, blockDim)) {
+    if (!ResolveNeutralGrayCopyPlan(desc.Format, semanticHintFmt,
+                                      concreteCopyFmt, blockBytes, blockByteSize, blockDim)) {
         return S_FALSE;
     }
     if (ownerResolver) {

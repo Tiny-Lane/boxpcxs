@@ -1815,13 +1815,9 @@ struct ScarlettCommandList {
         }
         return cachedDesktopList6.Get();
     }
-    D3D12_VIEWPORT lastViewport{};
-    bool hasLastViewport = false;
     bool viewportStateSet = false; // Includes explicit zero-count binds.
     std::array<D3D12_VIEWPORT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> lastViewports{};
     UINT lastViewportCount = 0u;
-    D3D12_RECT lastScissor{};
-    bool hasLastScissor = false;
     bool scissorStateSet = false;
     std::array<D3D12_RECT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> lastScissors{};
     UINT lastScissorCount = 0u;

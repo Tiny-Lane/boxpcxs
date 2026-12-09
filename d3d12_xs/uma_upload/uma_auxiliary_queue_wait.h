@@ -64,6 +64,19 @@ using ConsumerQueueFenceProviderFn = void (*)(
     ID3D12Device* device,
     std::vector<ConsumerQueueFencePoint>& outFences) noexcept;
 
+// 返回 false 表示本次收集不完整，outFences 不可作为完整依赖集合使用。
+using ConsumerQueueFenceProviderFnEx = bool (*)(
+    ID3D12Device* device,
+    std::vector<ConsumerQueueFencePoint>& outFences) noexcept;
+
+// 消费者围栏快照完整性三态：Complete 表示收集完整（集合可为空），
+// Empty 表示无已注册提供者因而无证明，Failed 表示设备为空或收集不完整。
+enum class ConsumerFenceSnapshotStatus : uint8_t {
+    Complete,
+    Empty,
+    Failed,
+};
+
 struct AuxiliaryQueueWaitStats {
     UINT64 gpuWaitsIssued = 0ull;
     UINT64 gpuWaitsDedupSkipped = 0ull;
@@ -157,10 +170,23 @@ public:
         if (!fn) return false;
         SrwExclusiveGuard guard(lock_);
         for (size_t i = 0u; i < consumerFenceCount_; ++i) {
-            if (consumerFenceFns_[i] == fn) return true;
+            if (consumerFenceFns_[i].legacyFn == fn) return true;
         }
         if (consumerFenceCount_ >= kMaxListeners) return false;
-        consumerFenceFns_[consumerFenceCount_++] = fn;
+        consumerFenceFns_[consumerFenceCount_++] = ConsumerFenceProviderEntry{fn, nullptr};
+        consumerFenceCountAtomic_.store(consumerFenceCount_, std::memory_order_release);
+        return true;
+    }
+
+    bool RegisterConsumerQueueFenceProvider(ConsumerQueueFenceProviderFnEx fn) noexcept
+    {
+        if (!fn) return false;
+        SrwExclusiveGuard guard(lock_);
+        for (size_t i = 0u; i < consumerFenceCount_; ++i) {
+            if (consumerFenceFns_[i].exFn == fn) return true;
+        }
+        if (consumerFenceCount_ >= kMaxListeners) return false;
+        consumerFenceFns_[consumerFenceCount_++] = ConsumerFenceProviderEntry{nullptr, fn};
         consumerFenceCountAtomic_.store(consumerFenceCount_, std::memory_order_release);
         return true;
     }
@@ -170,9 +196,9 @@ public:
         if (!fn) return;
         SrwExclusiveGuard guard(lock_);
         for (size_t i = 0u; i < consumerFenceCount_; ++i) {
-            if (consumerFenceFns_[i] == fn) {
+            if (consumerFenceFns_[i].legacyFn == fn) {
                 consumerFenceFns_[i] = consumerFenceFns_[consumerFenceCount_ - 1u];
-                consumerFenceFns_[consumerFenceCount_ - 1u] = nullptr;
+                consumerFenceFns_[consumerFenceCount_ - 1u] = ConsumerFenceProviderEntry{};
                 --consumerFenceCount_;
                 consumerFenceCountAtomic_.store(consumerFenceCount_, std::memory_order_release);
                 return;
@@ -180,23 +206,50 @@ public:
         }
     }
 
-    void CollectActiveConsumerQueueFences(
+    void UnregisterConsumerQueueFenceProvider(ConsumerQueueFenceProviderFnEx fn) noexcept
+    {
+        if (!fn) return;
+        SrwExclusiveGuard guard(lock_);
+        for (size_t i = 0u; i < consumerFenceCount_; ++i) {
+            if (consumerFenceFns_[i].exFn == fn) {
+                consumerFenceFns_[i] = consumerFenceFns_[consumerFenceCount_ - 1u];
+                consumerFenceFns_[consumerFenceCount_ - 1u] = ConsumerFenceProviderEntry{};
+                --consumerFenceCount_;
+                consumerFenceCountAtomic_.store(consumerFenceCount_, std::memory_order_release);
+                return;
+            }
+        }
+    }
+
+    ConsumerFenceSnapshotStatus TryCollectActiveConsumerQueueFences(
         ID3D12Device* device,
         std::vector<ConsumerQueueFencePoint>& outFences) const noexcept
     {
-        if (!device || consumerFenceCountAtomic_.load(std::memory_order_acquire) == 0u) {
-            return;
-        }
-        std::array<ConsumerQueueFenceProviderFn, kMaxListeners> snap{};
+        if (!device) return ConsumerFenceSnapshotStatus::Failed;
+        std::array<ConsumerFenceProviderEntry, kMaxListeners> snap{};
         size_t n = 0u;
         {
             SrwSharedGuard guard(lock_);
             n = consumerFenceCount_;
             for (size_t i = 0u; i < n; ++i) snap[i] = consumerFenceFns_[i];
         }
+        if (n == 0u) return ConsumerFenceSnapshotStatus::Empty;
+        ConsumerFenceSnapshotStatus status = ConsumerFenceSnapshotStatus::Complete;
         for (size_t i = 0u; i < n; ++i) {
-            if (snap[i]) snap[i](device, outFences);
+            if (snap[i].legacyFn) {
+                snap[i].legacyFn(device, outFences);
+            } else if (snap[i].exFn && !snap[i].exFn(device, outFences)) {
+                status = ConsumerFenceSnapshotStatus::Failed;
+            }
         }
+        return status;
+    }
+
+    void CollectActiveConsumerQueueFences(
+        ID3D12Device* device,
+        std::vector<ConsumerQueueFencePoint>& outFences) const noexcept
+    {
+        static_cast<void>(TryCollectActiveConsumerQueueFences(device, outFences));
     }
 
     void NotifyAsyncSubmit() const noexcept
@@ -406,6 +459,11 @@ public:
     }
 
 private:
+    struct ConsumerFenceProviderEntry {
+        ConsumerQueueFenceProviderFn legacyFn = nullptr;
+        ConsumerQueueFenceProviderFnEx exFn = nullptr;
+    };
+
     enum class TagState : uint8_t {
         Attaching = 0u,
         Attached = 1u,
@@ -521,7 +579,7 @@ private:
     std::array<AuxiliaryQueueWaitFn, kMaxListeners> waitFns_{};
     std::array<uint32_t, kMaxListeners> waitDomains_{};
     std::array<AsyncSubmitNotifyFn, kMaxListeners> submitFns_{};
-    std::array<ConsumerQueueFenceProviderFn, kMaxListeners> consumerFenceFns_{};
+    std::array<ConsumerFenceProviderEntry, kMaxListeners> consumerFenceFns_{};
     size_t waitCount_ = 0u;
     size_t submitCount_ = 0u;
     size_t consumerFenceCount_ = 0u;

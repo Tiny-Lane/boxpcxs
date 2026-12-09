@@ -506,8 +506,6 @@ struct TranslatedComputeDispatchCounters {
     std::atomic<UINT64> skipAlias{0ull};
     std::atomic<UINT64> skipSlotMemoryDirect{0ull};
     std::atomic<UINT64> skipSlotMemoryIndirect{0ull};
-    std::atomic<UINT64> threadDimensionsConverted{0ull};
-    std::atomic<UINT64> threadDimensionsMissing{0ull};
 };
 
 inline TranslatedComputeDispatchCounters& GetTranslatedComputeDispatchCounters() noexcept

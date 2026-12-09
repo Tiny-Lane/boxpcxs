@@ -64,8 +64,6 @@ struct UmaMaterialTelemetry {
     std::atomic<UINT64> smoothColdTrimEvictedBytes{0ull};
     std::atomic<UINT64> smoothStagingTrimBytes{0ull};
     std::atomic<UINT64> smoothRetiredDrainedBytes{0ull};
-    std::atomic<UINT64> writeWatchSkipped{0ull};
-    std::atomic<UINT64> writeWatchDirty{0ull};
 };
 
 UmaDetileTelemetry& GlobalUmaDetileTelemetry() noexcept;

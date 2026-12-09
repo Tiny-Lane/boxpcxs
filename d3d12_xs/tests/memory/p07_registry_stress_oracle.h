@@ -843,7 +843,7 @@ inline pc_compat::test_runner::CaseResult CheckH09TitleHeapClasses(pc_compat::d3
         const auto kind = buffer ? PhysicalMemoryPool::Copies : PhysicalMemoryPool::Textures;
         const auto other = buffer ? PhysicalMemoryPool::Textures : PhysicalMemoryPool::Copies;
         const auto charged = [&](UINT64 bytes) {
-            const auto snap = title.vramBudget->SnapshotPhysicalAccount();
+            const auto snap = pc_compat::ScarlettVramBudgetTestAccess::SnapshotPhysicalAccount(*title.vramBudget);
             constexpr auto card = PhysicalMemoryPlace::Card;
             return snap.TotalBytes(card) == bytes && snap.TotalBytes(PhysicalMemoryPlace::Pc) == 0u &&
                    snap.PoolBytes(kind, card) == bytes && snap.PoolBytes(other, card) == 0u &&
@@ -914,7 +914,7 @@ inline pc_compat::test_runner::CaseResult RunH04cCommittedBufferFootprintOracle(
             D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
     };
     const auto totalsAre = [&](UINT64 card, UINT64 pc) {
-        const auto snap = title.vramBudget->SnapshotPhysicalAccount();
+        const auto snap = pc_compat::ScarlettVramBudgetTestAccess::SnapshotPhysicalAccount(*title.vramBudget);
         return snap.TotalBytes(PhysicalMemoryPlace::Card) == card &&
                snap.TotalBytes(PhysicalMemoryPlace::Pc) == pc;
     };
@@ -976,7 +976,7 @@ inline pc_compat::test_runner::CaseResult RunH04cCommittedBufferFootprintOracle(
         const auto place = upload ? PhysicalMemoryPlace::Pc : PhysicalMemoryPlace::Card;
         const auto pool = upload ? PhysicalMemoryPool::Upload : PhysicalMemoryPool::Copies;
         const auto isCharged = [&] {
-            const auto snap = title.vramBudget->SnapshotPhysicalAccount();
+            const auto snap = pc_compat::ScarlettVramBudgetTestAccess::SnapshotPhysicalAccount(*title.vramBudget);
             return totalsAre(upload ? 0ull : allocation, upload ? allocation : 0ull) &&
                    snap.PoolBytes(pool, place) == allocation &&
                    snap.ConsumerBytes(PhysicalBackingConsumer::TitleBacking, place) == allocation;
@@ -1013,7 +1013,7 @@ inline int RunResidencyPriorityProbe(std::string_view mode)
     if (length != 1u || value[0] != (enabled ? L'1' : L'0')) return 3;
 
     pc_compat::ScarlettVramBudget budget;
-    if (budget.IsResidencyPriorityActive() != enabled) return 4;
+    if (pc_compat::ScarlettVramBudgetTestAccess::IsResidencyPriorityActive(budget) != enabled) return 4;
 
     auto mockRes = detail::MockD3D12Resource::CreateBuffer(65536ull);
     if (!mockRes) return 5;
@@ -1022,17 +1022,17 @@ inline int RunResidencyPriorityProbe(std::string_view mode)
     if (budget.ApplyResidencyPriority(mockRes.Get(), pc_compat::ResourceBudgetClass::Required) != S_FALSE) {
         return 6;
     }
-    auto counters = budget.SnapshotEventCounters(false);
+    auto counters = pc_compat::ScarlettVramBudgetTestAccess::SnapshotEventCounters(budget, false);
     if (counters.residencyPriorityApplied != 0ull || counters.residencyPriorityFailed != 0ull) return 7;
 
     // The startup value is latched on first read; a later environment change
     // in this process must not change the effective policy.
     if (!::SetEnvironmentVariableW(kResidencyPriorityEnv, enabled ? L"0" : L"1")) return 8;
-    if (budget.IsResidencyPriorityActive() != enabled) return 9;
+    if (pc_compat::ScarlettVramBudgetTestAccess::IsResidencyPriorityActive(budget) != enabled) return 9;
     if (budget.ApplyResidencyPriority(mockRes.Get(), pc_compat::ResourceBudgetClass::Required) != S_FALSE) {
         return 10;
     }
-    counters = budget.SnapshotEventCounters(false);
+    counters = pc_compat::ScarlettVramBudgetTestAccess::SnapshotEventCounters(budget, false);
     if (counters.residencyPriorityApplied != 0ull || counters.residencyPriorityFailed != 0ull) return 11;
     return 0;
 }
@@ -1159,7 +1159,7 @@ inline pc_compat::test_runner::CaseResult RunM05R08P08BudgetAttributionAndReside
             return CaseResult::Fail("R08 Tag* attribution call failed");
         }
 
-        const auto snap = budget->SnapshotPhysicalAccount();
+        const auto snap = pc_compat::ScarlettVramBudgetTestAccess::SnapshotPhysicalAccount(*budget);
         if (snap.ConsumerBytes(PhysicalBackingConsumer::WritableFamily, PhysicalMemoryPlace::Card) != kWbfBytes ||
             snap.ConsumerBytes(PhysicalBackingConsumer::Staging, PhysicalMemoryPlace::Pc) != kStgBytes ||
             snap.ConsumerBytes(PhysicalBackingConsumer::AliasPool, PhysicalMemoryPlace::Card) != kAliasBytes ||
@@ -1188,7 +1188,7 @@ inline pc_compat::test_runner::CaseResult RunM05R08P08BudgetAttributionAndReside
 
     // All mock objects went out of scope: every pool and consumer counter must return to 0.
     {
-        const auto afterRelease = budget->SnapshotPhysicalAccount();
+        const auto afterRelease = pc_compat::ScarlettVramBudgetTestAccess::SnapshotPhysicalAccount(*budget);
         if (afterRelease.TotalBytes(PhysicalMemoryPlace::Card) != 0ull ||
             afterRelease.TotalBytes(PhysicalMemoryPlace::Pc) != 0ull ||
             afterRelease.ConsumerBytes(PhysicalBackingConsumer::WritableFamily, PhysicalMemoryPlace::Card) != 0ull ||
@@ -1221,15 +1221,15 @@ inline pc_compat::test_runner::CaseResult RunM05R08P08BudgetAttributionAndReside
                     dualRes.Get(), budget, kDualBytes, true, retireCount, retireFn))) {
                 return CaseResult::Fail("ScarlettBackingBudgetTag::AttachResource on pre-tagged resource failed");
             }
-            const auto snap = budget->SnapshotPhysicalAccount();
+            const auto snap = pc_compat::ScarlettVramBudgetTestAccess::SnapshotPhysicalAccount(*budget);
             if (snap.TotalBytes(PhysicalMemoryPlace::Card) != kDualBytes ||
                 snap.ConsumerBytes(PhysicalBackingConsumer::TitleBacking, PhysicalMemoryPlace::Card) != kDualBytes) {
                 return CaseResult::Fail("Double-count detected when both lease tag and backing tag attached");
             }
         }
         if (retireCount->load(std::memory_order_relaxed) != 1u ||
-            budget->SnapshotPhysicalAccount().TotalBytes(PhysicalMemoryPlace::Card) != 0ull ||
-            budget->SnapshotPhysicalAccount().ConsumerBytes(
+            pc_compat::ScarlettVramBudgetTestAccess::SnapshotPhysicalAccount(*budget).TotalBytes(PhysicalMemoryPlace::Card) != 0ull ||
+            pc_compat::ScarlettVramBudgetTestAccess::SnapshotPhysicalAccount(*budget).ConsumerBytes(
                 PhysicalBackingConsumer::TitleBacking, PhysicalMemoryPlace::Card) != 0ull) {
             return CaseResult::Fail("Retire callback or zeroing failed on dual-tagged resource release");
         }
@@ -1242,14 +1242,14 @@ inline pc_compat::test_runner::CaseResult RunM05R08P08BudgetAttributionAndReside
                     legacyRes.Get(), budget, kDualBytes, true, retireCount, retireFn))) {
                 return CaseResult::Fail("ScarlettBackingBudgetTag::AttachResource on untagged resource failed");
             }
-            const auto snap = budget->SnapshotPhysicalAccount();
+            const auto snap = pc_compat::ScarlettVramBudgetTestAccess::SnapshotPhysicalAccount(*budget);
             if (snap.TotalBytes(PhysicalMemoryPlace::Card) != kDualBytes ||
                 snap.ConsumerBytes(PhysicalBackingConsumer::TitleBacking, PhysicalMemoryPlace::Card) != kDualBytes) {
                 return CaseResult::Fail("Untagged ScarlettBackingBudgetTag failed to charge TitleBacking");
             }
         }
         if (retireCount->load(std::memory_order_relaxed) != 2u ||
-            budget->SnapshotPhysicalAccount().TotalBytes(PhysicalMemoryPlace::Card) != 0ull) {
+            pc_compat::ScarlettVramBudgetTestAccess::SnapshotPhysicalAccount(*budget).TotalBytes(PhysicalMemoryPlace::Card) != 0ull) {
             return CaseResult::Fail("Untagged ScarlettBackingBudgetTag failed to release cleanly");
         }
     }
@@ -1273,13 +1273,13 @@ inline pc_compat::test_runner::CaseResult RunM05R08P08BudgetAttributionAndReside
                 return CaseResult::Fail("Residency priority startup 0/1 child probe failed");
             }
         }
-        const bool residencyActive = budget->IsResidencyPriorityActive();
+        const bool residencyActive = pc_compat::ScarlettVramBudgetTestAccess::IsResidencyPriorityActive(*budget);
         if (budget->ApplyResidencyPriority(mockRes.Get(), ResourceBudgetClass::Required) != S_FALSE) {
             return CaseResult::Fail(residencyActive
                 ? "Downlevel mock resource did not gracefully return S_FALSE"
                 : "Residency priority disabled did not return S_FALSE");
         }
-        const auto evMock = budget->SnapshotEventCounters(false);
+        const auto evMock = pc_compat::ScarlettVramBudgetTestAccess::SnapshotEventCounters(*budget, false);
         if (evMock.residencyPriorityApplied != 0ull || evMock.residencyPriorityFailed != 0ull) {
             return CaseResult::Fail("Graceful S_FALSE path unexpectedly bumped residency counters");
         }
@@ -1330,26 +1330,26 @@ inline pc_compat::test_runner::CaseResult RunM05R08P08BudgetAttributionAndReside
                         return CaseResult::Fail("P08 committed title texture creation failed");
                     }
                     const UINT64 bytes = existingDevice->GetResourceAllocationInfo(0u, 1u, &desc).SizeInBytes;
-                    const auto before = budget->SnapshotEventCounters(false);
+                    const auto before = pc_compat::ScarlettVramBudgetTestAccess::SnapshotEventCounters(*budget, false);
                     if (bytes == 0ull || bytes == UINT64_MAX || FAILED(budget->TagCommittedResource(
                             priorityDevice.Get(), texture.Get(), hp, PhysicalMemoryPool::Textures,
                             bytes, PhysicalBackingConsumer::TitleBacking))) {
                         return CaseResult::Fail("P08 committed title texture accounting tag failed");
                     }
-                    const auto after = budget->SnapshotEventCounters(false);
+                    const auto after = pc_compat::ScarlettVramBudgetTestAccess::SnapshotEventCounters(*budget, false);
                     if (after.residencyPriorityFailed != before.residencyPriorityFailed ||
                         after.residencyPriorityApplied != before.residencyPriorityApplied +
                             (residencyActive && sample.expected.has_value() ? 1ull : 0ull)) {
                         return CaseResult::Fail("P08 committed title texture priority call mismatch");
                     }
-                    const auto snap = budget->SnapshotPhysicalAccount();
+                    const auto snap = pc_compat::ScarlettVramBudgetTestAccess::SnapshotPhysicalAccount(*budget);
                     if (snap.PoolBytes(PhysicalMemoryPool::Textures, PhysicalMemoryPlace::Card) != bytes ||
                         snap.ConsumerBytes(PhysicalBackingConsumer::TitleBacking, PhysicalMemoryPlace::Card) != bytes ||
                         snap.ComputeCardClassBreakdown(0ull).requiredBytes != bytes) {
                         return CaseResult::Fail("P08 residency policy changed Required texture accounting");
                     }
                     texture.Reset();
-                    if (budget->SnapshotPhysicalAccount().TotalBytes(PhysicalMemoryPlace::Card) != 0ull) {
+                    if (pc_compat::ScarlettVramBudgetTestAccess::SnapshotPhysicalAccount(*budget).TotalBytes(PhysicalMemoryPlace::Card) != 0ull) {
                         return CaseResult::Fail("P08 committed title texture lease did not release");
                     }
                     if (residencyActive && sample.expected) {
@@ -1381,7 +1381,7 @@ inline pc_compat::test_runner::CaseResult RunM05R08P08BudgetAttributionAndReside
                 if (FAILED(priHr)) {
                     return CaseResult::Fail("Real-device ApplyResidencyPriority(Required) failed");
                 }
-                const auto evReal = budget->SnapshotEventCounters(false);
+                const auto evReal = pc_compat::ScarlettVramBudgetTestAccess::SnapshotEventCounters(*budget, false);
                 if (priHr == S_OK && evReal.residencyPriorityApplied < 1ull) {
                     return CaseResult::Fail("Real-device residencyPriorityApplied did not increment");
                 }
@@ -1393,7 +1393,7 @@ inline pc_compat::test_runner::CaseResult RunM05R08P08BudgetAttributionAndReside
     {
         // Target for 8 GiB budget is 8 GiB - max(512 MiB, 256 MiB) = 7.5 GiB.
         // Initial poll inside Initialize() was at 4 GiB (under target).
-        const auto ev0 = budget->SnapshotEventCounters(false);
+        const auto ev0 = pc_compat::ScarlettVramBudgetTestAccess::SnapshotEventCounters(*budget, false);
         if (ev0.looksOverTarget != 0ull || ev0.looksOverBudget != 0ull ||
             ev0.overTargetMs != 0ull || ev0.overBudgetMs != 0ull) {
             return CaseResult::Fail("Under-target initial poll unexpectedly recorded over-target/budget");
@@ -1407,7 +1407,7 @@ inline pc_compat::test_runner::CaseResult RunM05R08P08BudgetAttributionAndReside
         // Poll 3: transition into over-budget (8.2 GiB > 8 GiB); prior interval held over-target.
         dxgiState.localUsage = (82ull * ScarlettVramBudget::kGiB) / 10ull;
         budget->RefreshMemoryInfo(true);
-        const auto evMid = budget->SnapshotEventCounters(false);
+        const auto evMid = pc_compat::ScarlettVramBudgetTestAccess::SnapshotEventCounters(*budget, false);
         if (evMid.looksOverTarget < 2ull || evMid.looksOverBudget < 1ull ||
             evMid.overTargetMs == 0ull || evMid.overBudgetMs != 0ull) {
             return CaseResult::Fail("Over-target hold interval tracking mismatch");
@@ -1417,7 +1417,7 @@ inline pc_compat::test_runner::CaseResult RunM05R08P08BudgetAttributionAndReside
         // Poll 4: return under target; prior interval held both over-target and over-budget.
         dxgiState.localUsage = 4ull * ScarlettVramBudget::kGiB;
         budget->RefreshMemoryInfo(true);
-        const auto evEnd = budget->SnapshotEventCounters(false);
+        const auto evEnd = pc_compat::ScarlettVramBudgetTestAccess::SnapshotEventCounters(*budget, false);
         if (evEnd.overBudgetMs == 0ull || evEnd.overTargetMs <= evMid.overTargetMs) {
             return CaseResult::Fail("Over-budget hold interval tracking mismatch");
         }

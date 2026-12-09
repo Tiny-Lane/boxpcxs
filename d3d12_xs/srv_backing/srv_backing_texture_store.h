@@ -437,6 +437,24 @@ public:
         return out;
     }
 
+    // 窄读取：仅在同一共享锁作用域内累加 liveBytes，避免只读该字段的调用方
+    // 构造完整 SnapshotStats。
+    UINT64 SnapshotLiveBytes(const void* ownerFilter = nullptr) const noexcept
+    {
+        UINT64 liveBytes = 0ull;
+        pc_compat::SrwSharedGuard guard(lock_);
+        if (ownerFilter) {
+            if (const auto it = owners_.find(ownerFilter); it != owners_.end()) {
+                liveBytes = it->second.liveBytes;
+            }
+        } else {
+            for (const auto& kv : owners_) {
+                liveBytes += kv.second.liveBytes;
+            }
+        }
+        return liveBytes;
+    }
+
 private:
     struct OwnerState {
         std::list<std::shared_ptr<HostedUmaTexture>> kept;

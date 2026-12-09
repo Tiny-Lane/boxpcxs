@@ -16,7 +16,6 @@ struct GpuUtilizationSnapshot {
     double frameSpanMaxMs = 0.0;
     double activeGpuMs = 0.0;
     double gpuBusyPct = 0.0;
-    UINT64 gpuFrequencyHz = 0ull;
     UINT64 frameSamples3d = 0ull;
     UINT64 activeSubmitCount3d = 0ull;
 };
@@ -36,7 +35,6 @@ struct ScarlettGpuTimestampProfile {
     std::atomic<UINT64> presentCopyNsSum3d{0ull};
     std::atomic<UINT64> activeGpuNsSum3d{0ull};
     std::atomic<UINT64> activeGpuSubmitCount3d{0ull};
-    std::atomic<UINT64> readbackFrequencyHz{0ull};
     std::atomic<UINT64> readbackSamples{0ull};
     std::atomic<UINT64> readbackDeltaNsSum{0ull};
 

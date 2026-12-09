@@ -54,6 +54,11 @@ bool IsHostRamLimited() noexcept
 
 } // namespace pso_internal
 
+// Internal-only: synchronizes the runtime LRU threshold as a side effect.
+// Callers in this file are TrimIdleState (sync before eviction hooks) and
+// ColdTemplateIdleThresholdFrames (needs the synchronized value).
+uint64_t ColdPsoLruIdleThresholdFrames() noexcept;
+
 namespace {
 
 using Microsoft::WRL::ComPtr;
@@ -88,6 +93,52 @@ uint64_t ReadClampedEnvU64(const wchar_t* name, uint64_t defaultVal, uint64_t mi
         return defaultVal;
     }
     return (std::min)((std::max)(static_cast<uint64_t>(parsed), minVal), maxVal);
+}
+
+[[nodiscard]] StablePipelineAdapterIdentity QueryStablePipelineAdapterIdentity(
+    const LUID& luid) noexcept
+{
+    using Microsoft::WRL::ComPtr;
+    using CreateFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
+    StablePipelineAdapterIdentity identity{};
+    HMODULE module = GetModuleHandleW(L"dxgi.dll");
+    const bool loadedHere = (module == nullptr);
+    if (loadedHere) {
+        module = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
+    if (!module) {
+        return identity;
+    }
+    {
+        const auto create = reinterpret_cast<CreateFactoryFn>(
+            GetProcAddress(module, "CreateDXGIFactory1"));
+        ComPtr<IDXGIFactory4> factory;
+        ComPtr<IDXGIAdapter1> adapter;
+        if (create &&
+            SUCCEEDED(create(IID_PPV_ARGS(factory.GetAddressOf()))) && factory &&
+            SUCCEEDED(factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(adapter.GetAddressOf()))) &&
+            adapter) {
+            DXGI_ADAPTER_DESC1 desc{};
+            if (SUCCEEDED(adapter->GetDesc1(&desc))) {
+                identity.vendorId = desc.VendorId;
+                identity.deviceId = desc.DeviceId;
+                identity.subSysId = desc.SubSysId;
+                identity.revision = desc.Revision;
+                // Zero PCI ids or an empty description do not identify a
+                // reboot-stable adapter for the disk cache filename.
+                identity.hasHardwareIds = desc.VendorId != 0u &&
+                    desc.DeviceId != 0u && desc.Description[0] != L'\0';
+            }
+            LARGE_INTEGER version{};
+            if (SUCCEEDED(adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &version))) {
+                identity.driverVersion = static_cast<uint64_t>(version.QuadPart);
+            }
+        }
+    }
+    if (loadedHere) {
+        FreeLibrary(module);
+    }
+    return identity;
 }
 
 constexpr size_t kMaxComputeHistoryEntries = 8192u;
@@ -890,7 +941,7 @@ struct TranslatedPipelineLibrary::Impl {
             const auto root = path.parent_path();
             writerStatus = AcquirePipelineCacheWriter(root, writerLease);
             if (writerStatus == S_OK) {
-                (void)SweepStalePipelineLibraryTempFiles(root);
+                (void)detail::SweepStalePipelineLibraryTempFiles(root);
                 warmCompute.writable = slowCompute.writable = true;
             }
             warmCompute.path = root / L"warm_compute_psos.txt";
@@ -1721,7 +1772,7 @@ PipelineLibraryTelemetry TranslatedPipelineLibrary::Telemetry() const noexcept
     t.prewarmCompletedCount = impl_->prewarmCompletedCount.load(std::memory_order_relaxed);
     t.warmOnDisk = impl_->warmOnDisk;
     t.warmCacheServing = impl_->IsWarmServing();
-    t.libraryShardCount = impl_->materializedShardCount.load(std::memory_order_relaxed);
+    t.materializedLibraryShardCount = impl_->materializedShardCount.load(std::memory_order_relaxed);
     t.queueWait = impl_->queueWaitTiming.Snapshot();
     t.prepare = impl_->prepareTiming.Snapshot();
     t.cacheLoad = impl_->cacheLoadTiming.Snapshot();
@@ -1918,9 +1969,7 @@ catch (...) {
 
 void TranslatedPipelineLibrary::RecordCompileMiss(uint64_t elapsedUs) noexcept
 {
-    impl_->compileMissCount.fetch_add(1, std::memory_order_relaxed);
-    impl_->totalCompileUs.fetch_add(elapsedUs, std::memory_order_relaxed);
-    impl_->coldCompileTiming.Record(elapsedUs);
+    RecordColdCompileUs(elapsedUs);
 }
 void TranslatedPipelineLibrary::RecordInFlightCoalesced() noexcept { impl_->inFlightCoalescedCount.fetch_add(1, std::memory_order_relaxed); }
 void TranslatedPipelineLibrary::NoteLazyRegistered() noexcept { impl_->lazyRegisteredCount.fetch_add(1, std::memory_order_relaxed); }
@@ -1936,7 +1985,15 @@ void TranslatedPipelineLibrary::NotePrewarmSubmitted() noexcept { impl_->prewarm
 void TranslatedPipelineLibrary::NotePrewarmCompleted() noexcept { impl_->prewarmCompletedCount.fetch_add(1, std::memory_order_relaxed); }
 void TranslatedPipelineLibrary::RecordQueueWaitUs(uint64_t elapsedUs) noexcept { impl_->queueWaitTiming.Record(elapsedUs); }
 void TranslatedPipelineLibrary::RecordPrepareUs(uint64_t elapsedUs) noexcept { impl_->prepareTiming.Record(elapsedUs); }
-void TranslatedPipelineLibrary::RecordColdCompileUs(uint64_t elapsedUs) noexcept { impl_->coldCompileTiming.Record(elapsedUs); }
+// Single accounting entry for cold-compile time: scalar totals and the
+// stage-timing ledger advance together on both the synchronous executor
+// path (RecordColdCompileUs) and the async worker path (RecordCompileMiss).
+void TranslatedPipelineLibrary::RecordColdCompileUs(uint64_t elapsedUs) noexcept
+{
+    impl_->compileMissCount.fetch_add(1, std::memory_order_relaxed);
+    impl_->totalCompileUs.fetch_add(elapsedUs, std::memory_order_relaxed);
+    impl_->coldCompileTiming.Record(elapsedUs);
+}
 void TranslatedPipelineLibrary::RecordMemoryThrottleUs(uint64_t elapsedUs) noexcept { impl_->memoryThrottleTiming.Record(elapsedUs); }
 
 bool TranslatedPipelineLibrary::IsWarmCompute(const std::array<uint8_t, 32>& sha) const noexcept

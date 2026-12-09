@@ -442,9 +442,7 @@ enum class AllocBackend : uint8_t {
 
 struct HeapAllocRecord {
     void* rawBase = nullptr;
-    SIZE_T requestedSize = 0;
     SIZE_T trackedBytes = 0;
-    SIZE_T alignment = 0;
     ULONGLONG attributes = 0;
     AllocBackend backend = AllocBackend::AlignedHeap;
     bool isPhysical = false;

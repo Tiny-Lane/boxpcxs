@@ -101,7 +101,7 @@ public:
         D3D_FEATURE_LEVEL minFeatureLevel = D3D_FEATURE_LEVEL_11_0,
         bool keepDllPinned = false) noexcept
     {
-        if (device_) {
+        if (device_ || borrowed_) {
             return S_OK;
         }
         keepDllPinned_ = keepDllPinned;
@@ -114,8 +114,26 @@ public:
         return S_OK;
     }
 
+    // Borrows an externally owned device without taking a reference; Reset never releases it.
+    // When existingDevice is null, delegates to Initialize so the fixture creates and owns a device.
+    // The caller must keep a borrowed device alive for the fixture lifetime.
+    HRESULT InitializeFromExisting(
+        ID3D12Device* existingDevice,
+        D3D_FEATURE_LEVEL minFeatureLevel = D3D_FEATURE_LEVEL_11_0) noexcept
+    {
+        if (device_ || borrowed_) {
+            return S_OK;
+        }
+        if (existingDevice != nullptr) {
+            borrowed_ = existingDevice;
+            return S_OK;
+        }
+        return Initialize(minFeatureLevel, /*keepDllPinned=*/false);
+    }
+
     void Reset() noexcept
     {
+        borrowed_ = nullptr;
         device_.Reset();
         if (d3d12Dll_ && !keepDllPinned_) {
             ::FreeLibrary(d3d12Dll_);
@@ -123,12 +141,19 @@ public:
         }
     }
 
-    [[nodiscard]] ID3D12Device* Device() const noexcept { return device_.Get(); }
-    [[nodiscard]] const Microsoft::WRL::ComPtr<ID3D12Device>& DeviceComPtr() const noexcept { return device_; }
-    [[nodiscard]] explicit operator bool() const noexcept { return device_ != nullptr; }
+    [[nodiscard]] ID3D12Device* Device() const noexcept
+    {
+        return borrowed_ ? borrowed_ : device_.Get();
+    }
+
+    [[nodiscard]] explicit operator bool() const noexcept
+    {
+        return borrowed_ != nullptr || device_ != nullptr;
+    }
 
 private:
     HMODULE d3d12Dll_ = nullptr;
+    ID3D12Device* borrowed_ = nullptr;
     Microsoft::WRL::ComPtr<ID3D12Device> device_;
     bool keepDllPinned_ = false;
 };
@@ -209,6 +234,47 @@ inline bool AcquireSystemWarpAdapter(Microsoft::WRL::ComPtr<IDXGIAdapter1>& outW
     }
     ::FreeLibrary(dxgi);
     return ok;
+}
+
+// Creates a D3D12 device on the given adapter via System32\d3d12.dll without static d3d12.lib linkage.
+// The loaded module handle is released after the call; the created device keeps the module alive.
+inline HRESULT CreateD3D12DeviceOnAdapter(
+    IUnknown* adapter,
+    Microsoft::WRL::ComPtr<ID3D12Device>& outDevice,
+    D3D_FEATURE_LEVEL minFeatureLevel = D3D_FEATURE_LEVEL_11_0) noexcept
+{
+    outDevice.Reset();
+    HMODULE mod = ::LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!mod) {
+        return HRESULT_FROM_WIN32(::GetLastError());
+    }
+    const auto createFn = std::bit_cast<decltype(&D3D12CreateDevice)>(
+        ::GetProcAddress(mod, "D3D12CreateDevice"));
+    if (!createFn) {
+        ::FreeLibrary(mod);
+        return E_NOINTERFACE;
+    }
+    const HRESULT hr = createFn(adapter, minFeatureLevel, IID_PPV_ARGS(outDevice.GetAddressOf()));
+    ::FreeLibrary(mod);
+    if (FAILED(hr) || !outDevice) {
+        outDevice.Reset();
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+    return S_OK;
+}
+
+// Creates a D3D12 device on the system WARP adapter, reusing AcquireSystemWarpAdapter.
+inline bool CreateWarpD3D12Device(
+    Microsoft::WRL::ComPtr<ID3D12Device>& outDevice,
+    D3D_FEATURE_LEVEL minFeatureLevel = D3D_FEATURE_LEVEL_11_0) noexcept
+{
+    outDevice.Reset();
+    Microsoft::WRL::ComPtr<IDXGIAdapter1> warp;
+    if (!AcquireSystemWarpAdapter(warp)) {
+        return false;
+    }
+    return SUCCEEDED(CreateD3D12DeviceOnAdapter(warp.Get(), outDevice, minFeatureLevel)) &&
+           outDevice != nullptr;
 }
 
 // Compiles HLSL via System32\d3dcompiler_47.dll into owned DXBC bytecode without static d3dcompiler.lib linkage.

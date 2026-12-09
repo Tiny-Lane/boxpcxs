@@ -161,6 +161,13 @@ struct ScarlettPresenter::ComposeRuntime {
     ComPtr<ID3D12PipelineState> psoHdr10Overlay;
     ComPtr<ID3D12Resource> hdr10SceneCopy;
     ComPtr<ID3D12Resource> hdr10OverlayLayer;
+    // NEW-Q2-5: descriptions captured at creation for the two persistent
+    // HDR staging resources above. EndHdr10Overlay reuses them instead of
+    // re-reading both resources on every HDR frame (RecordComposePass
+    // consumes only their Format fields). Set together with the resources
+    // in PrepareHdr10Overlay and cleared with them on release.
+    D3D12_RESOURCE_DESC hdr10SceneDesc{};
+    D3D12_RESOURCE_DESC hdr10LayerDesc{};
     std::vector<uint8_t> vsBytecode;
     std::vector<uint8_t> ps1Bytecode;
     std::vector<uint8_t> ps2Bytecode;
@@ -1718,6 +1725,7 @@ HRESULT ScarlettPresenter::PrepareHdr10Overlay() noexcept
     if (FAILED(hr)) {
         return hr;
     }
+    const D3D12_RESOURCE_DESC sceneDesc = desc;
     desc.Format = kHdr10OverlayLayerFormat;
     desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     const D3D12_CLEAR_VALUE clear{desc.Format, {0.0f, 0.0f, 0.0f, 0.0f}};
@@ -1730,6 +1738,8 @@ HRESULT ScarlettPresenter::PrepareHdr10Overlay() noexcept
     device_->CreateRenderTargetView(overlay.Get(), nullptr, BackbufferRtv(kSwapchainBufferCount));
     rt.hdr10SceneCopy = std::move(scene);
     rt.hdr10OverlayLayer = std::move(overlay);
+    rt.hdr10SceneDesc = sceneDesc;
+    rt.hdr10LayerDesc = desc;
     return S_OK;
 }
 
@@ -1766,8 +1776,8 @@ void ScarlettPresenter::EndHdr10Overlay(
     Transition(commands, layer, D3D12_RESOURCE_STATE_RENDER_TARGET, read);
     Transition(commands, backbuffer, currentState, D3D12_RESOURCE_STATE_RENDER_TARGET);
     currentState = D3D12_RESOURCE_STATE_RENDER_TARGET;
-    RecordComposePass(commands, copySlotIndex_, rtv, scene, scene->GetDesc(),
-        layer, layer->GetDesc(), {}, {}, true);
+    RecordComposePass(commands, copySlotIndex_, rtv, scene, rt.hdr10SceneDesc,
+        layer, rt.hdr10LayerDesc, {}, {}, true);
     Transition(commands, scene, read, D3D12_RESOURCE_STATE_COPY_DEST);
     Transition(commands, layer, read, D3D12_RESOURCE_STATE_RENDER_TARGET);
 }
@@ -1778,6 +1788,8 @@ void ScarlettPresenter::ReleaseHdr10Overlay(bool queueRetired) noexcept
         (queueRetired || fence_->GetCompletedValue() >= composeRuntime_->hdr10OverlayFence)) {
         composeRuntime_->hdr10OverlayLayer.Reset();
         composeRuntime_->hdr10SceneCopy.Reset();
+        composeRuntime_->hdr10SceneDesc = {};
+        composeRuntime_->hdr10LayerDesc = {};
         composeRuntime_->hdr10OverlayFence = 0u;
         for (auto& slotCache : composeRuntime_->hdr10OverlaySrvCache) {
             for (auto& entry : slotCache) {

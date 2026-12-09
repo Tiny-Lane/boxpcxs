@@ -24,9 +24,7 @@
 #include "../cmdlist/cmdlist_barriers_state.h"
 #include "../cmdlist/cmdlist_core_internal.h"
 #include "../gpu_pass_profiler.h"
-#if __has_include("../../uma_upload/uma_auxiliary_queue_wait.h")
 #include "../../uma_upload/uma_auxiliary_queue_wait.h"
-#endif
 
 namespace pc_compat::scarlett_compute {
 UINT64 SweepIdleUmaRootPoolsToBudget(bool trimActiveToBudget, UINT64 pressureTargetBytes = 0ull) noexcept;
@@ -402,49 +400,44 @@ void ObserveRawSubmissionAlwaysOn(
         listCount, lists, nullptr, 0ull, 0u);
 }
 
-#if __has_include("../../uma_upload/uma_auxiliary_queue_wait.h")
-template <typename FnMemPtr>
-struct ConsumerFencePointExtractor;
-
-template <typename Reg, typename PointT>
-struct ConsumerFencePointExtractor<
-    bool (Reg::*)(void (*)(ID3D12Device*, std::vector<PointT>&) noexcept) noexcept> {
-    using Point = PointT;
-};
-
-template <typename Reg, typename PointT>
-struct ConsumerFencePointExtractor<
-    bool (Reg::*)(void (*)(ID3D12Device*, std::vector<PointT>&) noexcept)> {
-    using Point = PointT;
-};
-
-template <typename RegistryT>
-void TryRegisterConsumerFenceProviderIfSupported(RegistryT& registry) noexcept
+// R150: direct wiring to the registry's concrete bool-returning
+// consumer-fence provider interface (R151 completeness). A named function
+// gives RegisterConsumerQueueFenceProvider a stable function pointer for
+// its duplicate-registration check, and the false return propagates an
+// incomplete snapshot instead of a truncated fence set.
+bool CollectTitleQueueConsumerFencePoints(
+    ID3D12Device* device,
+    std::vector<pc_compat::uma_upload::ConsumerQueueFencePoint>& outFences) noexcept
 {
-    if constexpr (requires { &RegistryT::RegisterConsumerQueueFenceProvider; }) {
-        using FnMemPtr = decltype(&RegistryT::RegisterConsumerQueueFenceProvider);
-        using PointT = typename ConsumerFencePointExtractor<FnMemPtr>::Point;
-        registry.RegisterConsumerQueueFenceProvider(
-            [](ID3D12Device* device, std::vector<PointT>& outFences) noexcept {
-                pc_compat::ScarlettCommandSubmission::CollectActiveTitleQueueFencePoints(
-                    device, outFences);
-            });
-    }
+    return pc_compat::ScarlettCommandSubmission::TryCollectActiveTitleQueueFencePoints(
+        device, outFences);
 }
-#endif
 
 // Dynamic descriptor-table pool slots only return when fence-tracked keepAlive
 // batches retire. Register the queue-side drain once so a near-exhausted pool
 // can harvest completed batches and wait for enough contiguous slots to fit.
 void RegisterDescriptorPoolPressureDrainOnce() noexcept
 {
+    // R151 wiring boundary: registration failure must not be consumed by
+    // the once-only block below, or consumers would observe an empty
+    // provider set with no failure state. Retry on the next submission
+    // until the registry accepts this provider, and surface failures.
+    static std::atomic<bool> s_consumerFenceProviderRegistered{false};
+    if (!s_consumerFenceProviderRegistered.load(std::memory_order_acquire)) {
+        if (pc_compat::uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance()
+                .RegisterConsumerQueueFenceProvider(&CollectTitleQueueConsumerFencePoints)) {
+            s_consumerFenceProviderRegistered.store(true, std::memory_order_release);
+        } else {
+            static std::atomic<uint64_t> s_consumerFenceRegisterTrace{0ull};
+            if (pc_compat::ShouldSampleHotTrace(s_consumerFenceRegisterTrace)) {
+                pc_compat::Trace("[pc_compat] consumer fence provider registration failed; "
+                                 "retirement proofs remain unproven until registration succeeds");
+            }
+        }
+    }
     static std::once_flag s_once;
     std::call_once(s_once, []() noexcept {
         pc_compat::ScarlettCommandSubmission::SetAlwaysOnSubmitObserver(&ObserveRawSubmissionAlwaysOn);
-#if __has_include("../../uma_upload/uma_auxiliary_queue_wait.h")
-        TryRegisterConsumerFenceProviderIfSupported(
-            pc_compat::uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance());
-#endif
         pc_compat::ScarlettDescriptorBridge::DynamicTablePool::s_pressureDrainCtx.store(
             nullptr, std::memory_order_release);
         pc_compat::ScarlettDescriptorBridge::DynamicTablePool::s_pressureDrainFn.store(
@@ -1592,7 +1585,19 @@ HRESULT PresentXImmediate(ScarlettCommandQueue* self, UINT count,
                 dimSrc = pc_compat::ScarlettResource::Unwrap(planes[0].resources[0]);
             }
             if (dimSrc) {
-                const D3D12_RESOURCE_DESC dimDesc = dimSrc->GetDesc();
+                // NEW-Q2-5: the scene target persists across frames, so its
+                // immutable description is read once and reused. The cache
+                // holds a strong reference to the resource it keyed on, so
+                // the address cannot be reused by a newly created resource
+                // while the entry lives (no same-address-new ABA), and a
+                // different target simply replaces the entry.
+                static thread_local ComPtr<ID3D12Resource> s_cachedDimRes;
+                static thread_local D3D12_RESOURCE_DESC s_cachedDimDesc{};
+                if (s_cachedDimRes.Get() != dimSrc) {
+                    s_cachedDimRes = dimSrc;
+                    s_cachedDimDesc = dimSrc->GetDesc();
+                }
+                const D3D12_RESOURCE_DESC& dimDesc = s_cachedDimDesc;
                 if (dimDesc.Width > 0ull && dimDesc.Height > 0u) {
                     panelTel.renderWidth = static_cast<uint32_t>(
                         dimDesc.Width > UINT32_MAX ? UINT32_MAX : dimDesc.Width);
@@ -1770,7 +1775,6 @@ HRESULT PresentXImmediate(ScarlettCommandQueue* self, UINT count,
             (trMeshForTelemetry > 0u) ? trMeshForTelemetry : tr3dForTelemetry;
         if (had3dActivityThisFrame) {
             const UINT scene = self->activePassShared->scene3dFramesPresented.fetch_add(1u, std::memory_order_relaxed) + 1u;
-            pc_compat::srv_backing::NotifyUmaBufferSlab3dPresent(scene);
             if (selectedCaptureFrame.present) {
                 confirmedCaptureFrame = {scene, self->activePassShared->frameIndex.load(std::memory_order_relaxed) + 1ull};
             }
@@ -2509,12 +2513,16 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                     break;
                 }
                 // NEW-Q-1: single dynamicTableLeases scan (generation match only).
-                // Collect unique leases with their first-unresolved-UAV snapshot;
+                // Collect leases with their first-unresolved-UAV snapshot;
                 // the retired verdict below must complete before any registration
                 // or diagnostic side effect, so transient-lease registration and
                 // unresolved-UAV diagnostics consume this scan only after the
-                // ERROR_RETRY break and after the provably-empty skip. Duplicate
-                // lease pointers keep the former per-pass dedup semantics.
+                // ERROR_RETRY break and after the provably-empty skip. R148:
+                // recording-side AppendDynamicTableLeaseUnique is the sole
+                // append entry (rollback/transfer/detach only resize or move
+                // the vector), so leases within one list are already unique
+                // by object identity and no per-list hash set is needed here.
+                // Cross-list dedup remains PushUniqueTransientLease's job.
                 struct LeaseScanEntry {
                     pc_compat::ScarlettDescriptorBridge::DynamicTableLease* table = nullptr;
                     pc_compat::ScarlettDescriptorBridge::DynamicTableLease::UnresolvedUavPublication unresolved{};
@@ -2522,9 +2530,8 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                 std::vector<LeaseScanEntry> leaseScan;
                 bool hasRetiredUmaBacking = false;
                 if (list->dynamicTableLeasesGeneration == recGen) {
-                    std::unordered_set<const void*> seenLeases;
                     for (const auto& table : list->dynamicTableLeases) {
-                        if (!table || !seenLeases.insert(table.Get()).second) {
+                        if (!table) {
                             continue;
                         }
                         if (table->HasRetiredUmaBacking()) {
@@ -2766,18 +2773,20 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                 // provably empty, so registration/diagnostics may now occur.
                 // Sealed segments skip transient registration (the former
                 // RetainRecordingObjects early return) but keep diagnostics.
-                if (!list->recordingOwner) {
-                    // Separate lightweight dynamic descriptor leases from heavy COM
-                    // resources so fence-completed leases retire immediately without
-                    // waiting behind heavy resource destruction on ReleaseWorkerLoop,
-                    // while replayable lists keep their own refs until Reset/Release.
-                    for (const auto& entry : leaseScan) {
-                        tlExecScratch.PushUniqueTransientLease(
-                            reinterpret_cast<IUnknown*>(entry.table));
-                    }
-                }
+                // R148: registration and diagnostics consume the scan in one
+                // pass; the three sinks (transient keep-alive, diagnostics,
+                // retained-resources layout list) are independent, so no
+                // entry ordering between them is observable.
                 for (const auto& entry : leaseScan) {
                     auto* table = entry.table;
+                    if (!list->recordingOwner) {
+                        // Separate lightweight dynamic descriptor leases from heavy COM
+                        // resources so fence-completed leases retire immediately without
+                        // waiting behind heavy resource destruction on ReleaseWorkerLoop,
+                        // while replayable lists keep their own refs until Reset/Release.
+                        tlExecScratch.PushUniqueTransientLease(
+                            reinterpret_cast<IUnknown*>(table));
+                    }
                     // C06: Never silently drop incomplete UAV scan / unresolved UAV
                     // writer diagnostics recorded on a submitted descriptor table lease.
                     // Check FirstUnresolvedUavPublication() strictly (HasUnresolvedSlot()
@@ -3097,7 +3106,13 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                     // Serialize a failed dependency with later title fence publication.
                     const auto order = QueueWritebackTimeline::Instance().LockSubmission(self);
                     const UINT64 waitStart = phaseProfileEnabled ? queryNowTicks() : 0ull;
-                    g_execPendingUploadWaitCalls.fetch_add(1ull, std::memory_order_relaxed);
+                    // R144: this call count is consumed only by the
+                    // phase_profile_exec telemetry line, like the
+                    // neighbouring tick counters below; do not update it
+                    // when the phase profile is disabled.
+                    if (phaseProfileEnabled) {
+                        g_execPendingUploadWaitCalls.fetch_add(1ull, std::memory_order_relaxed);
+                    }
                     result = self->submission.WithActiveQueue(
                         [self](ID3D12CommandQueue* q) noexcept {
                             const HRESULT priorFailure = self->dependencyFailure.load(std::memory_order_acquire);
@@ -3865,7 +3880,9 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                         // every UMA wait, prepared batch and fence handoff ordered.
                         umaSubmissionLock = LockUmaBufferPrologueSubmission();
                         const UINT64 crossWaitStart = phaseProfileEnabled ? queryNowTicks() : 0ull;
-                        g_execCrossUploadWaitCalls.fetch_add(1ull, std::memory_order_relaxed);
+                        if (phaseProfileEnabled) {
+                            g_execCrossUploadWaitCalls.fetch_add(1ull, std::memory_order_relaxed);
+                        }
                         result = WaitForCrossQueueUmaBufferUploads(queueDesktopDevice, self->desktop.Get());
                         if (phaseProfileEnabled && crossWaitStart != 0ull) {
                             const UINT64 crossWaitEnd = queryNowTicks();

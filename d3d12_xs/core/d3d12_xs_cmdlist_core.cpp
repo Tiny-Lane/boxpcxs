@@ -473,12 +473,11 @@ std::span<const pc_compat::PlacedBufferReadback> RecordedPlacedBufferReadbacks(
 
 // Crash-time flush only: execution may continue after the crash handler, so
 // this entry never detaches pools. True process exit flushes through the
-// telemetry collector's atexit path (Flush(true)); the OnExit detach helpers
-// above remain the designated implementation for an explicit teardown entry.
+// telemetry collector's atexit path (Flush(true)).
 void FlushInProcessTelemetryNow() noexcept
 {
     cmdlist_telemetry::Flush(false);
-    pc_compat::gpu_pass_profiler::FlushAndMaybeDetach(false);
+    pc_compat::gpu_pass_profiler::FlushAndMaybeDetach();
 }
 
 void* ScarlettCommandList::Alloc40BitScratchBlock(SIZE_T sizeBytes) noexcept
@@ -2056,14 +2055,10 @@ HRESULT ResetCommandListWithInitialState(
     }
     if (self->viewportStateSet) {
         self->viewportStateSet = false;
-        self->lastViewport = {};
-        self->hasLastViewport = false;
         self->lastViewportCount = 0u;
     }
     if (self->scissorStateSet) {
         self->scissorStateSet = false;
-        self->lastScissor = {};
-        self->hasLastScissor = false;
         self->lastScissorCount = 0u;
     }
     if (self->hasLastDepthBounds) {
@@ -2193,13 +2188,9 @@ void STDMETHODCALLTYPE VTableClearState(
     self->activeDesktopDescriptorHeapCount = 0;
     ResetBoundAttachmentsInPlace(self->clearAttachments);
     self->topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
-    self->lastViewport = {};
     self->viewportStateSet = false;
-    self->hasLastViewport = false;
     self->lastViewportCount = 0u;
-    self->lastScissor = {};
     self->scissorStateSet = false;
-    self->hasLastScissor = false;
     self->lastScissorCount = 0u;
     self->hasLastDepthBounds = false;
     self->lastDepthBoundsMin = 0.0f;

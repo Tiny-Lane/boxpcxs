@@ -93,7 +93,6 @@ GpuUtilizationSnapshot ScarlettGpuTimestampProfile::GetUtilizationSnapshot3d() c
     GpuUtilizationSnapshot snap{};
     const UINT64 freqHz = gpuFrequencyHz.load(std::memory_order_relaxed);
     const UINT64 samples3d = frameSamples3d.load(std::memory_order_relaxed);
-    snap.gpuFrequencyHz = freqHz;
     snap.frameSamples3d = samples3d;
     snap.activeSubmitCount3d = activeGpuSubmitCount3d.load(std::memory_order_relaxed);
     if (freqHz == 0ull) {
@@ -117,7 +116,6 @@ void ScarlettGpuTimestampProfile::RecordReadbackDelta(UINT64 freqHz, UINT64 delt
     if (freqHz == 0ull) {
         return;
     }
-    readbackFrequencyHz.store(freqHz, std::memory_order_relaxed);
     readbackSamples.fetch_add(1ull, std::memory_order_relaxed);
     readbackDeltaNsSum.fetch_add(TicksToNs(deltaTicks, freqHz), std::memory_order_relaxed);
 }

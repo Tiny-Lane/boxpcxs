@@ -35,6 +35,7 @@
 #include "../../translated/translated_runtime_helpers.h"
 #include "../../uma_upload/uma_upload_memory.h"
 #include "../../../common/scarlett_page_mapping_abi.h"
+#include "../fixtures/buffer_readback_fixture.h"
 
 #if defined(_M_X64) || defined(__x86_64__)
 #include <nmmintrin.h>
@@ -146,6 +147,9 @@ bool CompileUmaCopyComputeShader(std::vector<uint8_t>& outBytecode);
 ULONG ProbeComRefCount(IUnknown* obj) noexcept;
 
 // RAII VirtualAlloc guard with optional RO-guard disarm on exit.
+// Allocation/free core is delegated to test_fixtures::ScopedVirtualAlloc;
+// ptr/bytes mirror mem_ for callers that read .ptr directly, and the disarm
+// step in Release (VirtualProtect, then DisarmRange, before freeing) is retained.
 struct ScopedVirtualMem {
     void* ptr = nullptr;
     SIZE_T bytes = 0u;
@@ -162,10 +166,10 @@ struct ScopedVirtualMem {
         bool disarmOnExit = false) noexcept
     {
         Release();
-        ptr = VirtualAlloc(nullptr, allocBytes, allocType, protect);
-        if (!ptr) {
+        if (!mem_.Allocate(allocBytes, allocType, protect)) {
             return false;
         }
+        ptr = mem_.Get();
         bytes = allocBytes;
         disarmRoGuard = disarmOnExit;
         return true;
@@ -182,13 +186,16 @@ struct ScopedVirtualMem {
             pc_compat::ScarlettReadOnlyPageGuard::SharedInstance().DisarmRange(
                 reinterpret_cast<UINT64>(ptr), bytes);
         }
-        VirtualFree(ptr, 0u, MEM_RELEASE);
+        mem_.Reset();
         ptr = nullptr;
         bytes = 0u;
         disarmRoGuard = false;
     }
 
     ~ScopedVirtualMem() noexcept { Release(); }
+
+private:
+    pc_compat::test_fixtures::ScopedVirtualAlloc mem_;
 };
 
 // Allocates virgin 64 KiB pages that have never been armed/backed-off by RO-guard.

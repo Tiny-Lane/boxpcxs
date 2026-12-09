@@ -33,20 +33,35 @@ namespace {
 namespace gfx = pc_compat::translated_gfx;
 namespace cache = pc_compat::translated_shader_cache;
 
-void CaptureExposureRtv(ScarlettCommandList& list, const std::array<uint8_t, 32u>& shader,
-                        ID3D12PipelineState* pso) noexcept
+void CaptureExposureRtvImpl(ScarlettCommandList& list, const std::array<uint8_t, 32u>& shader,
+                            ID3D12PipelineState* pso) noexcept
 try {
     using Probe = ScarlettPassProbeCapture;
-    if (shader != Probe::kExposureShader || !list.activePassShared || !list.cachedDesktopDevice ||
-        list.desktopGfxCache.boundRtvCount == 0u) return;
+    if (!Probe::IsExposureShader(shader) || !list.activePassShared) return;
     const auto frame = list.activePassShared->NextCaptureFrame();
     if (!Probe::IsTarget3dFrame(frame.scene)) return;
     const auto& view = list.clearAttachments.color[0];
     auto* const resource = view.resource.Get();
-    if (!resource || resource != list.desktopGfxCache.boundRtvResources[0] ||
-        view.planeSlice != 0u || view.firstArraySlice != 0u || (view.arraySize != 1u && view.arraySize != UINT_MAX) ||
-        !Probe::IsExposureMip(resource->GetDesc(), view.mipSlice) || !list.textureStates.IsTracked(resource) ||
-        list.textureStates.Lookup(resource, view.mipSlice) != D3D12_RESOURCE_STATE_RENDER_TARGET) return;
+    if (!list.cachedDesktopDevice || list.desktopGfxCache.boundRtvCount == 0u || !resource ||
+        resource != list.desktopGfxCache.boundRtvResources[0]) {
+        Probe::WriteExposureRejected(frame, "no-matching-native-rtv", {}, view.format, view.mipSlice);
+        return;
+    }
+    const auto desc = resource->GetDesc();
+    if (view.planeSlice != 0u || view.firstArraySlice != 0u || (view.arraySize != 1u && view.arraySize != UINT_MAX) ||
+        !Probe::IsExposureMip(desc, view.mipSlice)) {
+        Probe::WriteExposureRejected(frame, "non-single-texel-rtv", desc, view.format, view.mipSlice);
+        return;
+    }
+    if (!list.textureStates.IsTracked(resource)) {
+        Probe::WriteExposureRejected(frame, "untracked-rtv", desc, view.format, view.mipSlice);
+        return;
+    }
+    const auto state = list.textureStates.Lookup(resource, view.mipSlice);
+    if (state != D3D12_RESOURCE_STATE_RENDER_TARGET) {
+        Probe::WriteExposureRejected(frame, "rtv-state", desc, view.format, view.mipSlice, state);
+        return;
+    }
     ScarlettResourceAddressRegistry::SpanMetadata meta{};
     if (list.resourceRegistry) (void)list.resourceRegistry->TryPeekByNativeMetadata(resource, meta);
     // Allocate the submission lease slot before emitting commands that use it.
@@ -1263,6 +1278,12 @@ bool FinishUavShadowPostSyncForDraw(
                     copiedBack = true;
                 } else if (entry.isDepthStencil) {
                     resolvers.list.RecordFailure("GraphicsDepthShadowCopyBack", 0u, nullptr, DXGI_ERROR_UNSUPPORTED);
+                } else {
+                    // Telemetry-only increment so texture copy-back failure
+                    // totals stay comparable with the compute entry, which
+                    // records every texture failure. Recording status and
+                    // continuation are unchanged for non-depth entries.
+                    cmdlist_telemetry::IncRecordingFailures(0u, DXGI_ERROR_UNSUPPORTED);
                 }
             }
         }
@@ -4245,12 +4266,12 @@ void MarkCrossFormatAliasSourcesAfterGfxDraw(
     }
 }
 
-void MarkCrossFormatAliasSourcesAfterGfxDraw(
+void CaptureExposureRtv(
     ScarlettCommandList& list,
-    const cache::TranslatedGraphicsPlan& plan,
-    const TranslatedResolvers& resolvers) noexcept
+    const std::array<uint8_t, 32u>& shader,
+    ID3D12PipelineState* pso) noexcept
 {
-    MarkCrossFormatAliasSourcesAfterGfxDraw(list, plan, resolvers, gfx::ClassifyGraphicsUavAccess(plan));
+    CaptureExposureRtvImpl(list, shader, pso);
 }
 
 } // namespace translated_gfx_detail
@@ -4626,8 +4647,6 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
                 D3D12_VIEWPORT vp{};
                 if (lastViewportCount > 0u) {
                     vp = lastViewports[0];
-                } else if (hasLastViewport) {
-                    vp = lastViewport;
                 } else if (!viewportStateSet &&
                            rt0W > 0ull && rt0H > 0u) {
                     vp = {0.0f, 0.0f, static_cast<float>(rt0W), static_cast<float>(rt0H), 0.0f, 1.0f};
@@ -4635,8 +4654,6 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
                 D3D12_RECT sc{};
                 if (lastScissorCount > 0u) {
                     sc = lastScissors[0];
-                } else if (hasLastScissor) {
-                    sc = lastScissor;
                 } else if (!scissorStateSet &&
                            rt0W > 0ull && rt0H > 0u) {
                     sc = {0, 0, static_cast<LONG>(rt0W), static_cast<LONG>(rt0H)};

@@ -145,9 +145,8 @@ static int CheckStaticGraphicsNativeHeap(const PageDirRunContext& ctx, std::stri
         ID3D12CommandList* lists[]{list.Get()};
         queue->ExecuteCommandLists(1, lists);
         CHECK(SUCCEEDED(queue->Signal(fence.Get(), 1)));
-        const ULONGLONG start = GetTickCount64();
-        while (fence->GetCompletedValue() < 1 && GetTickCount64() - start < 10000) Sleep(1);
-        CHECK(fence->GetCompletedValue() == 1 && SUCCEEDED(device->GetDeviceRemovedReason()));
+        CHECK(SUCCEEDED(pc_compat::test_fixtures::WaitForNativeFence(fence.Get(), 1ull, 10000u, nullptr, device)) &&
+              fence->GetCompletedValue() == 1);
         void* data = nullptr;
         CHECK(SUCCEEDED(readback->Map(0, nullptr, &data)) && data);
         const auto* bytes = static_cast<const uint8_t*>(data);
@@ -194,14 +193,6 @@ static int CheckInPlaceHeapCapabilityMatrix(const PageDirRunContext& ctx) {
         ~VirtualAllocGuard() {
             if (ptr) {
                 VirtualFree(ptr, 0, MEM_RELEASE);
-            }
-        }
-    };
-    struct HandleGuard {
-        HANDLE handle = nullptr;
-        ~HandleGuard() {
-            if (handle && handle != INVALID_HANDLE_VALUE) {
-                CloseHandle(handle);
             }
         }
     };
@@ -299,12 +290,12 @@ static int CheckInPlaceHeapCapabilityMatrix(const PageDirRunContext& ctx) {
     rwSpan.ptr = VirtualAlloc(nullptr, 2u * kPage, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     CHECK(rwSpan.ptr != nullptr);
 
-    HandleGuard section;
-    section.handle = CreateFileMappingW(
-        INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0u, static_cast<DWORD>(2u * kPage), nullptr);
-    CHECK(section.handle != nullptr);
+    pc_compat::test_fixtures::ScopedHandle section;
+    section.Reset(CreateFileMappingW(
+        INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0u, static_cast<DWORD>(2u * kPage), nullptr));
+    CHECK(section.Get() != nullptr);
     ViewGuard sectionView;
-    sectionView.view = MapViewOfFile(section.handle, FILE_MAP_ALL_ACCESS, 0u, 0u, 2u * kPage);
+    sectionView.view = MapViewOfFile(section.Get(), FILE_MAP_ALL_ACCESS, 0u, 0u, 2u * kPage);
     CHECK(sectionView.view != nullptr);
 
     // Lightweight direct queue + upload/readback/UAV helpers for real GPU data-path checks.
@@ -357,11 +348,7 @@ static int CheckInPlaceHeapCapabilityMatrix(const PageDirRunContext& ctx) {
         if (FAILED(queue->Signal(fence.Get(), val))) {
             return false;
         }
-        const ULONGLONG start = GetTickCount64();
-        while (fence->GetCompletedValue() < val && GetTickCount64() - start < 10000ull) {
-            Sleep(1u);
-        }
-        return fence->GetCompletedValue() >= val && SUCCEEDED(device->GetDeviceRemovedReason());
+        return SUCCEEDED(pc_compat::test_fixtures::WaitForNativeFence(fence.Get(), val, 10000u, nullptr, device));
     };
 
     auto gpuReadDword = [&](ID3D12Resource* src, UINT64 offset, uint32_t& outVal) -> bool {
@@ -465,7 +452,7 @@ static int CheckInPlaceHeapCapabilityMatrix(const PageDirRunContext& ctx) {
         CHECK(!disabledAddr.LastDiagnostics().IsHardwareUnsupported());
 
         ScarlettInPlaceHeap disabledMap;
-        CHECK(disabledMap.OpenFromFileMapping(device, section.handle, kPage, sectionView.view) ==
+        CHECK(disabledMap.OpenFromFileMapping(device, section.Get(), kPage, sectionView.view) ==
               DXGI_ERROR_UNSUPPORTED);
         CHECK(disabledMap.LastDiagnostics().failureReason == ScarlettInPlaceHeapFailureReason::ModeDisabled);
         CHECK(!disabledMap.LastDiagnostics().IsHardwareUnsupported());
@@ -495,25 +482,25 @@ static int CheckInPlaceHeapCapabilityMatrix(const PageDirRunContext& ctx) {
         CHECK(uncommittedHeap.LastDiagnostics().failureReason == ScarlettInPlaceHeapFailureReason::CpuSpanNotCommitted);
 
         // Uncommitted and partially committed SEC_RESERVE sections must fail cleanly.
-        HandleGuard reserveSection;
-        reserveSection.handle = CreateFileMappingW(
+        pc_compat::test_fixtures::ScopedHandle reserveSection;
+        reserveSection.Reset(CreateFileMappingW(
             INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_RESERVE,
-            0u, static_cast<DWORD>(2u * kPage), nullptr);
-        CHECK(reserveSection.handle != nullptr);
+            0u, static_cast<DWORD>(2u * kPage), nullptr));
+        CHECK(reserveSection.Get() != nullptr);
         {
             ScarlettInPlaceHeap secReserveHeap;
-            CHECK(secReserveHeap.OpenFromFileMapping(device, reserveSection.handle, kPage, nullptr) ==
+            CHECK(secReserveHeap.OpenFromFileMapping(device, reserveSection.Get(), kPage, nullptr) ==
                   E_INVALIDARG);
             CHECK(secReserveHeap.LastDiagnostics().failureReason ==
                   ScarlettInPlaceHeapFailureReason::SectionNotCommitted);
         }
         {
             ViewGuard reserveView;
-            reserveView.view = MapViewOfFile(reserveSection.handle, FILE_MAP_ALL_ACCESS, 0u, 0u, 2u * kPage);
+            reserveView.view = MapViewOfFile(reserveSection.Get(), FILE_MAP_ALL_ACCESS, 0u, 0u, 2u * kPage);
             CHECK(reserveView.view != nullptr);
             CHECK(VirtualAlloc(reserveView.view, kPage, MEM_COMMIT, PAGE_READWRITE) == reserveView.view);
             ScarlettInPlaceHeap secPartialHeap;
-            CHECK(secPartialHeap.OpenFromFileMapping(device, reserveSection.handle, kPage, reserveView.view) ==
+            CHECK(secPartialHeap.OpenFromFileMapping(device, reserveSection.Get(), kPage, reserveView.view) ==
                   E_INVALIDARG);
             CHECK(secPartialHeap.LastDiagnostics().failureReason ==
                   ScarlettInPlaceHeapFailureReason::SectionNotCommitted);
@@ -750,7 +737,7 @@ static int CheckInPlaceHeapCapabilityMatrix(const PageDirRunContext& ctx) {
         ScarlettZeroCopyBufferBinding mapBinding;
         const auto mapDesc = makeBufferDesc(kPage);
         const HRESULT mapHr = TryOpenScarlettInPlaceBuffer(
-            *device, sectionView.view, mapDesc, &mapBinding, section.handle, false, {}, L"inplace map test", false);
+            *device, sectionView.view, mapDesc, &mapBinding, section.Get(), false, {}, L"inplace map test", false);
         if (caps.supportsOpenFromFileMapping) {
             CHECK(SUCCEEDED(mapHr));
             CHECK(mapBinding.Resource() != nullptr && mapBinding.Source() == ScarlettInPlaceHeapSource::FileMapping);
@@ -782,7 +769,7 @@ static int CheckInPlaceHeapCapabilityMatrix(const PageDirRunContext& ctx) {
             ScarlettZeroCopyBufferBinding mapUavBinding;
             const auto mapUavDesc = makeBufferDesc(kPage, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
             const HRESULT mapUavHr = TryOpenScarlettInPlaceBuffer(
-                *device, sectionView.view, mapUavDesc, &mapUavBinding, section.handle, false, {},
+                *device, sectionView.view, mapUavDesc, &mapUavBinding, section.Get(), false, {},
                 L"inplace map uav", false);
             if (caps.fileMapping.placedBufferUavSupported) {
                 CHECK(SUCCEEDED(mapUavHr) && mapUavBinding.HasUav() && SUCCEEDED(mapUavBinding.Diagnostics().uavHr));
@@ -815,7 +802,7 @@ static int CheckInPlaceHeapCapabilityMatrix(const PageDirRunContext& ctx) {
 
             ScarlettZeroCopyBufferBinding mapRbBinding;
             const HRESULT mapRbHr = TryOpenScarlettInPlaceBuffer(
-                *device, sectionView.view, mapDesc, &mapRbBinding, section.handle, true, {},
+                *device, sectionView.view, mapDesc, &mapRbBinding, section.Get(), true, {},
                 L"inplace map rb", false);
             if (caps.fileMappingHeapIsWriteCombined) {
                 CHECK(mapRbHr == DXGI_ERROR_UNSUPPORTED);
@@ -1142,9 +1129,8 @@ static int CheckPhysicalAliasArenaStress(const PageDirRunContext& ctx, std::stri
     const auto submit = [&](ID3D12CommandList* command) {
         queue->ExecuteCommandLists(1, &command);
         if (FAILED(queue->Signal(fence.Get(), ++fenceValue))) return false;
-        const auto start = GetTickCount64();
-        while (fence->GetCompletedValue() < fenceValue && GetTickCount64() - start < 10000) Sleep(1);
-        return fence->GetCompletedValue() == fenceValue && SUCCEEDED(device->GetDeviceRemovedReason());
+        return SUCCEEDED(pc_compat::test_fixtures::WaitForNativeFence(fence.Get(), fenceValue, 10000u, nullptr, device)) &&
+               fence->GetCompletedValue() == fenceValue;
     };
     const auto verify = [&]() -> bool {
         ScarlettTranslatedPageDirectory::SubmissionUpload upload;

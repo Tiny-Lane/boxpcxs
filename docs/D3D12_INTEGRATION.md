@@ -164,6 +164,19 @@ returned directly to desktop callers. The native InfoQueue owns the callback
 lifetime. The diagnostic keeps the callback's module loaded while it can be
 invoked.
 
+Deferred texture drains resume at the saved word within the dirty bitmap group.
+Mirrored raw descriptors revalidate the backing mapping epoch under the
+destination slot lock before publishing a native view.
+
+Reserved and placed texture rechecks keep a scan position per resolver. After a
+time or upload limit stops the scan, the next batch starts at the first live
+candidate that was left unvisited. Capacity eviction uses a separate position.
+
+Content deduplication keys for mip-clamped UMA textures include the title
+address. Upgrading a clamped texture copies resident GPU mips only when their
+content index proves that the retained range matches the current source.
+An in-place upload withdraws the previous content index.
+
 ## Pipeline creation
 
 Scarlett wrappers with the same native COM identity share the PSO compiler,

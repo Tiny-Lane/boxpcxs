@@ -3538,8 +3538,9 @@ bool RunHwRtMeshletDecodeCpuOracle() noexcept {
 }
 
 bool RunSparseGeometryGpuOracle(ID3D12Device& device) noexcept {
-    // T02: Deterministic monotonic clock verifying exact production grace (4 frames & 200 ms)
-    // and 2000 ms idle-chunk unmap policy without IsTestProcess shortcuts.
+    // T02: Deterministic monotonic clock verifying the four retirement gates
+    // (copy fence, consumer fence, descriptor purge ack, uploadUse) and the
+    // 2000 ms idle-chunk unmap policy without IsTestProcess shortcuts.
     test_fixtures::ScopedTestClockOverride<&pc_compat::srv_backing::SetUmaBufferSlabPoolClock> clockGuard{100000ull};
 
     // 1. Verify UmaSparseGeometryPool sparse & disjoint non-promotion, overlap-only 64 KiB promotion
@@ -3745,9 +3746,10 @@ bool RunSparseGeometryGpuOracle(ID3D12Device& device) noexcept {
         //     - Real-GPU Direct-queue readback after UmaAuxiliaryQueueWaitRegistry::QueueGpuWaitLatest
         //       returns bit-for-bit exact DWORDs copied asynchronously through the 32 MiB upload ring.
         //     - InvalidateUmaBufferSlabPoolRanges is strictly metadata-only (zero GPU offset retire).
-        //     - RetireUnmappedUmaBufferSlabRanges enforces ALL 4 gates: >= 6 confirmed 3D frames
-        //       (never 1 ms UI PresentX), >= 2000 ms elapsed, copy fence, and descriptor VA purge ack,
-        //       then normal Present unmaps idle chunks only after the 2000 ms idle cooldown.
+        //     - RetireUnmappedUmaBufferSlabRanges enforces ALL 4 gates independently:
+        //       copy fence, consumer-fence snapshot, descriptor VA purge ack, and the
+        //       staged-copy uploadUse, then normal Present unmaps idle chunks only
+        //       after the 2000 ms idle cooldown.
         if (slabOk) {
             // Each piece crosses more than the former 17-page removal bound.
             constexpr SIZE_T kGeoBufPages = 20u;
@@ -3900,8 +3902,8 @@ bool RunSparseGeometryGpuOracle(ID3D12Device& device) noexcept {
                 }
 
                 // R36 CRIT-4 G1-G3: Verify metadata-only InvalidateUmaBufferSlabPoolRanges does NOT
-                // retire live pieces, then RetireUnmappedUmaBufferSlabRanges enforces ALL 4 gates:
-                // >= 6 3D frames (NOT UI PresentX), >= 2000 ms, copy fence, and descriptor purge ack.
+                // retire live pieces, then RetireUnmappedUmaBufferSlabRanges enforces the four
+                // retirement gates independently (see the R152 oracle below).
                 if (slabOk) {
                     const ULONGLONG tRetire = clockGuard.Now();
                     const std::pair<UINT64, UINT64> invAll{geoVa0, geoVa0 + kGeoBufBytes * 2ull};
@@ -3942,54 +3944,242 @@ bool RunSparseGeometryGpuOracle(ID3D12Device& device) noexcept {
                         slabOk = false;
                     }
                     static_cast<void>(pc_compat::srv_backing::FlushSparseGeometryUploadsCpuWait(&device));
-                    // 32 UI-only PresentX calls at +10,000 ms with 0 3D frames: MUST stay resting (Bug G1).
-                    clockGuard.Set(tRetire + 10000ull);
-                    for (int ui = 0; ui < 32; ++ui) {
-                        pc_compat::srv_backing::FlushUmaBufferSlabPoolDetachedForOwner(resolver.get(), 0ull);
-                    }
-                    const auto stAfterUiBurst = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
-                    if (slabOk && (stAfterUiBurst.sparseRestingPieces < 2ull || stAfterUiBurst.sparseUsedBytes == 0ull)) {
-                        std::fputs("FAIL: G1 UI-only PresentX burst bypassed 6-3D-frame retire grace\n", stderr);
-                        slabOk = false;
-                    }
-                    // 5 confirmed 3D frames at +10,000 ms (< 6 3D frames): MUST still remain resting.
-                    for (UINT64 f3d = 1ull; f3d <= 5ull; ++f3d) {
-                        pc_compat::srv_backing::NotifyUmaBufferSlab3dPresent(f3d);
-                    }
+                    // R152 four-gate retirement oracle: the retired 3D-frame/clock
+                    // grace no longer exists, so each gate in
+                    // DrainMaturedRestingPiecesLocked must block independently and
+                    // releasing it must recycle the slice at once.
+                    // Gate 1 (descriptor purge ack): both pieces' copies are flushed
+                    // above and no consumer snapshot was captured at retire time, so
+                    // only the unacknowledged purge sequence keeps them resting.
                     pc_compat::srv_backing::FlushUmaBufferSlabPoolDetachedForOwner(resolver.get(), 0ull);
-                    const auto stTooEarly3d = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
-                    if (slabOk && stTooEarly3d.sparseRestingPieces < 2ull) {
-                        std::fputs("FAIL: G1 6-3D-frame retire grace bypassed at 5 3D frames\n", stderr);
+                    const auto stPurgeBlocked = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
+                    if (slabOk && stPurgeBlocked.sparseRestingPieces < 2ull) {
+                        std::fputs("FAIL: R152 descriptor-purge gate released pieces before Acknowledge\n", stderr);
                         slabOk = false;
                     }
-                    // 6th 3D frame at +1500 ms (< 2000 ms): MUST still remain resting.
-                    clockGuard.Set(tRetire + 1500ull);
-                    pc_compat::srv_backing::NotifyUmaBufferSlab3dPresent(6ull);
-                    pc_compat::srv_backing::FlushUmaBufferSlabPoolDetachedForOwner(resolver.get(), 0ull);
-                    const auto stTooEarlyMs = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
-                    if (slabOk && stTooEarlyMs.sparseRestingPieces < 2ull) {
-                        std::fputs("FAIL: G1 2000 ms retire grace bypassed at 1500 ms\n", stderr);
-                        slabOk = false;
-                    }
-                    // 6 3D frames AND +2100 ms, WITHOUT descriptor purge ack: MUST still remain resting (Bug G2).
-                    const ULONGLONG tUnpin = tRetire + 2100ull;
-                    clockGuard.Set(tUnpin);
-                    pc_compat::srv_backing::FlushUmaBufferSlabPoolDetachedForOwner(resolver.get(), 0ull);
-                    const auto stNoDescAck = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
-                    if (slabOk && stNoDescAck.sparseRestingPieces < 2ull) {
-                        std::fputs("FAIL: G2 descriptor-purge gate was bypassed before Acknowledge\n", stderr);
-                        slabOk = false;
-                    }
-                    // Acknowledge descriptor purge + Present flush: ALL 4 gates satisfied -> MUST coalesce & unpin.
                     pc_compat::srv_backing::AcknowledgeUmaBufferSlabDescriptorPurge(purgeSeq);
                     pc_compat::srv_backing::FlushUmaBufferSlabPoolDetachedForOwner(resolver.get(), 0ull);
                     const auto stDrained = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
                     if (slabOk && (stDrained.sparseRestingPieces != 0ull || stDrained.sparseUsedBytes != 0ull)) {
                         std::fprintf(stderr,
-                            "FAIL: P0-M3 Present drain failed to coalesce resting pieces (rest=%llu used=%llu)\n",
+                            "FAIL: R152 purge-acked resting pieces did not recycle immediately (rest=%llu used=%llu)\n",
                             static_cast<unsigned long long>(stDrained.sparseRestingPieces),
                             static_cast<unsigned long long>(stDrained.sparseUsedBytes));
                         slabOk = false;
+                    }
+                    // The arena chunk becomes idle at the current fake time; the
+                    // idle-cooldown checks below measure from this drain.
+                    const ULONGLONG tUnpin = tRetire;
+                    static ID3D12Device* s_gateDevice = nullptr;
+                    static ID3D12Fence* s_gateFence = nullptr;
+                    const auto gateProvider = +[](ID3D12Device* d,
+                        std::vector<pc_compat::uma_upload::ConsumerQueueFencePoint>& out) noexcept {
+                        if (d == s_gateDevice && s_gateFence) {
+                            try {
+                                out.push_back(pc_compat::uma_upload::ConsumerQueueFencePoint{s_gateFence, 1ull});
+                            } catch (...) {}
+                        }
+                    };
+                    auto& waitRegistry = pc_compat::uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance();
+                    // Gate 2 (consumer fence): the registered provider contributes one
+                    // unsignaled fence point captured into the resting snapshot. The
+                    // copy fence is flushed, the purge is acked below and uploadUse is
+                    // released, so only the consumer snapshot keeps the piece resting.
+                    if (slabOk && stDrained.sparseHwFallback == 0ull) {
+                        const UINT64 gateVa = geoVa0 + kGeoBufBytes * 4ull;
+                        const std::pair<UINT64, UINT64> gateRange{gateVa, gateVa + 4096ull};
+                        const UINT64 usedBeforeGate = stDrained.sparseUsedBytes;
+                        ScarlettDescriptorBridge::NativeSrv gateSrv{};
+                        ComPtr<ID3D12Fence> consumerGateFence;
+                        HANDLE consumerEvent = nullptr;
+                        resolver->Clear();
+                        if (FAILED(device.CreateFence(0ull, D3D12_FENCE_FLAG_NONE,
+                                                      IID_PPV_ARGS(consumerGateFence.GetAddressOf()))) ||
+                            !consumerGateFence ||
+                            FAILED(decodeSlice(gateVa, 1024u, 0u, DXGI_FORMAT_R32_TYPELESS,
+                                               D3D12_BUFFER_SRV_FLAG_RAW, gateSrv)) || !gateSrv.resource ||
+                            FAILED(pc_compat::srv_backing::FlushSparseGeometryUploadsCpuWait(&device))) {
+                            slabOk = false;
+                        }
+                        const UINT64 usedAtGate =
+                            pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats().sparseUsedBytes;
+                        if (slabOk) {
+                            s_gateDevice = &device;
+                            s_gateFence = consumerGateFence.Get();
+                            if (!waitRegistry.RegisterConsumerQueueFenceProvider(gateProvider)) {
+                                slabOk = false;
+                            } else {
+                                pc_compat::srv_backing::RetireUnmappedUmaBufferSlabRanges(&gateRange, 1u);
+                                waitRegistry.UnregisterConsumerQueueFenceProvider(gateProvider);
+                            }
+                            s_gateDevice = nullptr;
+                            s_gateFence = nullptr;
+                        }
+                        if (slabOk) {
+                            std::vector<std::pair<UINT64, UINT64>> gatePurge;
+                            const UINT64 gatePurgeSeq =
+                                pc_compat::srv_backing::DrainUmaBufferSlabDescriptorPurgeRanges(gatePurge);
+                            pc_compat::srv_backing::AcknowledgeUmaBufferSlabDescriptorPurge(gatePurgeSeq);
+                            pc_compat::srv_backing::FlushUmaBufferSlabPoolDetachedForOwner(resolver.get(), 0ull);
+                            const auto stConsumerBlocked =
+                                pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
+                            if (gatePurgeSeq == 0ull || stConsumerBlocked.sparseRestingPieces != 1ull ||
+                                stConsumerBlocked.sparseUsedBytes != usedAtGate) {
+                                std::fputs("FAIL: R152 consumer-fence gate released piece before Signal\n", stderr);
+                                slabOk = false;
+                            }
+                        }
+                        // Release the gate even on failure so later flushes cannot stall.
+                        if (consumerGateFence) {
+                            static_cast<void>(consumerGateFence->Signal(1ull));
+                        }
+                        if (slabOk) {
+                            consumerEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+                            const HRESULT evHr = consumerEvent
+                                ? consumerGateFence->SetEventOnCompletion(1ull, consumerEvent) : E_FAIL;
+                            if (!consumerEvent || FAILED(evHr) ||
+                                WaitForSingleObject(consumerEvent, 5000u) != WAIT_OBJECT_0) {
+                                slabOk = false;
+                            } else {
+                                pc_compat::srv_backing::FlushUmaBufferSlabPoolDetachedForOwner(resolver.get(), 0ull);
+                                const auto stConsumerDrained =
+                                    pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
+                                if (stConsumerDrained.sparseRestingPieces != 0ull ||
+                                    stConsumerDrained.sparseUsedBytes != usedBeforeGate) {
+                                    std::fputs("FAIL: R152 consumer-acked piece did not recycle immediately\n", stderr);
+                                    slabOk = false;
+                                }
+                            }
+                        }
+                        if (consumerEvent) CloseHandle(consumerEvent);
+                        gateSrv.resource.Reset();
+                    }
+                    // Gate 3 (copy fence): the gate piece's own copy is flushed and its
+                    // uploadUse released, then a carrier batch advances the emitted
+                    // copy fence behind a GPU Wait on an unsignaled fence inserted by
+                    // the immediate-remap tile path. Retiring the gate piece then
+                    // captures the carrier fence, so only the incomplete copy fence
+                    // keeps it resting until the gate signals.
+                    if (slabOk && stDrained.sparseHwFallback == 0ull) {
+                        const UINT64 gateVa = geoVa0 + kGeoBufBytes * 4ull;
+                        const std::pair<UINT64, UINT64> gateRange{gateVa, gateVa + 4096ull};
+                        const UINT64 usedBeforeGate =
+                            pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats().sparseUsedBytes;
+                        ScarlettDescriptorBridge::NativeSrv gateSrv{};
+                        ComPtr<ID3D12Fence> copyGateFence;
+                        ComPtr<ID3D12Resource> carrierBuf;
+                        std::shared_ptr<pc_compat::memory::CardBufferHeapPool::TileLease> leaseOld;
+                        std::shared_ptr<pc_compat::memory::CardBufferHeapPool::TileLease> leaseNew;
+                        std::shared_ptr<pc_compat::memory::SparseCopyQueue> copyQueue;
+                        std::shared_ptr<pc_compat::memory::SparseCopyQueue::StagedRangeUse> carrierUse;
+                        bool carrierReady = false;
+                        resolver->Clear();
+                        if (FAILED(device.CreateFence(0ull, D3D12_FENCE_FLAG_NONE,
+                                                      IID_PPV_ARGS(copyGateFence.GetAddressOf()))) ||
+                            !copyGateFence ||
+                            FAILED(decodeSlice(gateVa, 1024u, 0u, DXGI_FORMAT_R32_TYPELESS,
+                                               D3D12_BUFFER_SRV_FLAG_RAW, gateSrv)) || !gateSrv.resource ||
+                            FAILED(pc_compat::srv_backing::FlushSparseGeometryUploadsCpuWait(&device))) {
+                            slabOk = false;
+                        }
+                        const UINT64 usedAtGate =
+                            pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats().sparseUsedBytes;
+                        if (slabOk) {
+                            copyQueue = pc_compat::memory::SparseCopyQueueRegistry::Instance().Find(&device);
+                            D3D12_RESOURCE_DESC carrierDesc{};
+                            carrierDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                            carrierDesc.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+                            carrierDesc.Width = 2ull * 65536ull;
+                            carrierDesc.Height = 1u;
+                            carrierDesc.DepthOrArraySize = 1u;
+                            carrierDesc.MipLevels = 1u;
+                            carrierDesc.SampleDesc = {1u, 0u};
+                            carrierDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                            leaseOld = pc_compat::memory::CardBufferHeapPool::Instance().AcquireTiles(
+                                &device, 65536ull, pc_compat::memory::CardBufferBudgetPool::Geometry);
+                            leaseNew = pc_compat::memory::CardBufferHeapPool::Instance().AcquireTiles(
+                                &device, 65536ull, pc_compat::memory::CardBufferBudgetPool::Geometry);
+                            carrierReady = copyQueue && leaseOld && leaseNew &&
+                                SUCCEEDED(device.CreateReservedResource(
+                                    &carrierDesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                    IID_PPV_ARGS(carrierBuf.GetAddressOf()))) &&
+                                carrierBuf != nullptr;
+                            if (!carrierReady) slabOk = false;
+                        }
+                        if (slabOk) {
+                            s_gateDevice = &device;
+                            s_gateFence = copyGateFence.Get();
+                            carrierUse = std::make_shared<
+                                pc_compat::memory::SparseCopyQueue::StagedRangeUse>();
+                            pc_compat::memory::SparseCopyQueue::StagingWriteGuard carrierGuard;
+                            carrierReady = waitRegistry.RegisterConsumerQueueFenceProvider(gateProvider) &&
+                                copyQueue->QueueTileMap(carrierBuf, 0u, leaseOld) &&
+                                copyQueue->QueueTileUnmap(carrierBuf, 0u, 1u, leaseOld) &&
+                                copyQueue->PendingDeferredUnmapCount() == 1u &&
+                                copyQueue->QueueTileMap(carrierBuf, 0u, leaseNew) &&
+                                copyQueue->PendingDeferredUnmapCount() == 0u &&
+                                copyQueue->BeginStagedCopy(carrierBuf, 0ull, 4096ull, carrierGuard, carrierUse) &&
+                                carrierGuard.mappedPtr != nullptr;
+                            if (carrierReady) {
+                                std::memset(carrierGuard.mappedPtr, 0xA5, 4096u);
+                                carrierGuard.Release();
+                                copyQueue->PollAndFlushPending();
+                            }
+                            waitRegistry.UnregisterConsumerQueueFenceProvider(gateProvider);
+                            s_gateDevice = nullptr;
+                            s_gateFence = nullptr;
+                            if (!carrierReady) slabOk = false;
+                        }
+                        const UINT64 emittedCarrier =
+                            copyQueue ? copyQueue->EmittedFenceForRetirement() : 0ull;
+                        if (slabOk && (emittedCarrier == 0ull ||
+                                       copyQueue->CompletedFence() >= emittedCarrier)) {
+                            std::fputs("FAIL: R152 carrier copy fence completed before gate Signal\n", stderr);
+                            slabOk = false;
+                        }
+                        if (slabOk) {
+                            pc_compat::srv_backing::RetireUnmappedUmaBufferSlabRanges(&gateRange, 1u);
+                            std::vector<std::pair<UINT64, UINT64>> gatePurge;
+                            const UINT64 gatePurgeSeq =
+                                pc_compat::srv_backing::DrainUmaBufferSlabDescriptorPurgeRanges(gatePurge);
+                            pc_compat::srv_backing::AcknowledgeUmaBufferSlabDescriptorPurge(gatePurgeSeq);
+                            pc_compat::srv_backing::FlushUmaBufferSlabPoolDetachedForOwner(resolver.get(), 0ull);
+                            const auto stCopyBlocked =
+                                pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
+                            if (gatePurgeSeq == 0ull || stCopyBlocked.sparseRestingPieces != 1ull ||
+                                stCopyBlocked.sparseUsedBytes != usedAtGate) {
+                                std::fputs("FAIL: R152 copy-fence gate released piece before Signal\n", stderr);
+                                slabOk = false;
+                            }
+                        }
+                        // Release the gate even on failure so later flushes cannot stall.
+                        if (copyGateFence) {
+                            static_cast<void>(copyGateFence->Signal(1ull));
+                        }
+                        if (slabOk) {
+                            if (FAILED(pc_compat::srv_backing::FlushSparseGeometryUploadsCpuWait(&device))) {
+                                slabOk = false;
+                            } else {
+                                pc_compat::srv_backing::FlushUmaBufferSlabPoolDetachedForOwner(resolver.get(), 0ull);
+                                const auto stCopyDrained =
+                                    pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
+                                if (stCopyDrained.sparseRestingPieces != 0ull ||
+                                    stCopyDrained.sparseUsedBytes != usedBeforeGate) {
+                                    std::fputs("FAIL: R152 copy-acked piece did not recycle immediately\n", stderr);
+                                    slabOk = false;
+                                }
+                            }
+                        }
+                        // Remove the carrier tile mapping regardless of the gate outcome.
+                        if (copyQueue && carrierBuf && leaseNew) {
+                            static_cast<void>(copyQueue->QueueTileUnmap(carrierBuf, 0u, 1u, leaseNew));
+                            static_cast<void>(pc_compat::srv_backing::FlushSparseGeometryUploadsCpuWait(&device));
+                        }
+                        carrierUse.reset();
+                        leaseOld.reset();
+                        leaseNew.reset();
+                        carrierBuf.Reset();
+                        gateSrv.resource.Reset();
                     }
                     // Normal Present at +1000 ms (< 2000 ms idle cooldown): chunk MUST stay mapped.
                     clockGuard.Set(tUnpin + 1000ull);
@@ -4189,6 +4379,11 @@ bool RunSparseGeometryGpuOracle(ID3D12Device& device) noexcept {
                     // happens before a native submission can assign it a fence.
                     resolver->Clear();
                     const auto copyQueue = pc_compat::memory::SparseCopyQueueRegistry::Instance().Find(&device);
+                    // Settle earlier batches so the copy-fence gate is already
+                    // satisfied at withdrawal; only uploadUse can then block.
+                    if (FAILED(pc_compat::srv_backing::FlushSparseGeometryUploadsCpuWait(&device))) {
+                        slabOk = false;
+                    }
                     const UINT64 emittedBefore = copyQueue ? copyQueue->EmittedFenceForRetirement() : 0ull;
                     const UINT64 pendingVa = geoVa0 + kGeoBufBytes * 2ull;
                     ScarlettDescriptorBridge::NativeSrv pendingSrv{};
@@ -4209,10 +4404,10 @@ bool RunSparseGeometryGpuOracle(ID3D12Device& device) noexcept {
                         std::vector<std::pair<UINT64, UINT64>> purgeRanges;
                         const UINT64 purgeSeq = pc_compat::srv_backing::DrainUmaBufferSlabDescriptorPurgeRanges(purgeRanges);
                         pc_compat::srv_backing::AcknowledgeUmaBufferSlabDescriptorPurge(purgeSeq);
-                        clockGuard.Set(clockGuard.Now() + 2100ull);
-                        for (unsigned frame = 0u; frame < 6u; ++frame) {
-                            pc_compat::srv_backing::NotifyUmaBufferSlab3dPresent();
-                        }
+                        // Gate 4 (uploadUse): the copy fence was settled before
+                        // withdrawal, no consumer snapshot is active and the purge
+                        // is acked above, so the pending staged Copy's range use
+                        // alone keeps the slice pinned. No frame/clock grace remains.
                         // Present drains matured ranges before it flushes pending Copy work.
                         pc_compat::srv_backing::FlushUmaBufferSlabPoolDetachedForOwner(resolver.get(), 0ull);
                         const auto protectedSlice = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
@@ -7912,7 +8107,7 @@ std::vector<CaseSpec> BuildCaseRegistry()
     cases.push_back(makeGpu("uma-upload-replacement-accounting",
         "Upload replacement retirement and cache insertion failure preserve staging accounting",
         [](ID3D12Device& dev) { return RunUmaUploadReplacementAccountingOracle(dev); }));
-    cases.push_back(makeGpu("sparse-geometry-gpu", "P0-M3 sparse geometry GPU readback & T02 production grace/idle clock",
+    cases.push_back(makeGpu("sparse-geometry-gpu", "P0-M3 sparse geometry GPU readback & T02 four-gate retirement/idle clock",
         [](ID3D12Device& dev) { return RunSparseGeometryGpuOracle(dev); }));
     cases.push_back(CaseSpec{
         "c04-sparse-cross-queue-and-p08", "gpu", "c04,p08,sparse,resources",

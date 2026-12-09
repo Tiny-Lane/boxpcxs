@@ -13,8 +13,10 @@ namespace pc_compat {
 
 namespace srv_backing {
 
+#ifdef BOXPCXS_TEST_FAULT_INJECTION
 static thread_local SparsePieceRegistrationFailureForTest g_sparsePieceRegistrationFailure =
     SparsePieceRegistrationFailureForTest::None;
+#endif
 
 struct TrustedDecodeLocalBuffers {
     const void* resPtr = nullptr;
@@ -762,6 +764,7 @@ public:
         return *s_instance;
     }
 
+#ifdef BOXPCXS_TEST_FAULT_INJECTION
     // N10: clockMsFn_ is a stateless code-segment function pointer (zero void* ctx),
     // so concurrent readers loading via acquire/release can never dereference a
     // destroyed stack object when a caller restores nullptr.
@@ -769,11 +772,16 @@ public:
     {
         clockMsFn_.store(fn, std::memory_order_release);
     }
+#endif
 
     ULONGLONG NowMs() const noexcept
     {
+#ifdef BOXPCXS_TEST_FAULT_INJECTION
         const BufferSlabClockMsFn fn = clockMsFn_.load(std::memory_order_acquire);
         return fn ? fn() : ::GetTickCount64();
+#else
+        return ::GetTickCount64();
+#endif
     }
 
     bool Acquire(const void* ownerResolver,
@@ -1281,23 +1289,6 @@ public:
         return true;
     }
 
-    void Notify3dPresent(UINT64 scene3dFrameIndex) noexcept
-    {
-        if (pc_compat::pool_core::IsProcessShuttingDown()) {
-            return;
-        }
-        uint64_t cur = scene3dFrameEpoch_.load(std::memory_order_relaxed);
-        for (;;) {
-            const uint64_t next = (scene3dFrameIndex != 0ull && scene3dFrameIndex > cur)
-                ? scene3dFrameIndex
-                : (cur + 1ull);
-            if (scene3dFrameEpoch_.compare_exchange_weak(
-                    cur, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
-                break;
-            }
-        }
-    }
-
     UINT64 DrainDescriptorPurgeRanges(
         std::vector<std::pair<UINT64, UINT64>>& outUnmapPurgeRanges,
         std::vector<std::pair<UINT64, UINT64>>* outMutationRebindRanges = nullptr) noexcept
@@ -1372,7 +1363,7 @@ public:
     }
 
     // Confirmed XMem unmap retirement: clears lookup metadata AND retires intersecting
-    // static sparse pieces into the 3D-frame + ms + descriptor-purge gated resting queue.
+    // static sparse pieces into the copy-fence + consumer-fence + descriptor-purge gated resting queue.
     // Publish withdrawal before purging descriptors. Resting storage remains protected by
     // the descriptor acknowledgment and fences for consumers of the original piece.
     void RetireUnmappedRanges(
@@ -1921,6 +1912,7 @@ public:
         return S_OK;
     }
 
+#ifdef BOXPCXS_TEST_FAULT_INJECTION
     size_t CountSparsePiecePageReferencesForTest() noexcept
     {
         SharedSrwLockGuard lock(allocLock_);
@@ -1933,6 +1925,7 @@ public:
         }
         return references;
     }
+#endif
 
 private:
     struct SparseArena {
@@ -1956,23 +1949,36 @@ private:
         uint64_t nextWithdrawal = 0ull; // Intrusive scratch chain under allocLock_.
     };
 
-    using ConsumerFenceSnapshot = std::shared_ptr<const std::vector<pc_compat::uma_upload::ConsumerQueueFencePoint>>;
+    // 围栏快照三态：Complete 的集合可为空（无待完成消费者依赖），
+    // Empty/Failed 未形成证明，退休片段不得据此回收，排空时重新采集。
+    struct ConsumerFenceSnapshot {
+        pc_compat::uma_upload::ConsumerFenceSnapshotStatus state =
+            pc_compat::uma_upload::ConsumerFenceSnapshotStatus::Failed;
+        std::shared_ptr<const std::vector<pc_compat::uma_upload::ConsumerQueueFencePoint>> fences;
+    };
 
     static ConsumerFenceSnapshot SnapshotActiveConsumerFences(ID3D12Device* dev) noexcept
     {
         if (!dev) {
-            return nullptr;
+            return ConsumerFenceSnapshot{
+                pc_compat::uma_upload::ConsumerFenceSnapshotStatus::Failed, nullptr};
         }
         std::vector<pc_compat::uma_upload::ConsumerQueueFencePoint> fences;
-        pc_compat::uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance().CollectActiveConsumerQueueFences(
-            dev, fences);
+        const auto status = pc_compat::uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance()
+            .TryCollectActiveConsumerQueueFences(dev, fences);
+        if (status != pc_compat::uma_upload::ConsumerFenceSnapshotStatus::Complete) {
+            return ConsumerFenceSnapshot{status, nullptr};
+        }
         if (fences.empty() || pc_compat::uma_upload::AreConsumerQueueFencesCompleted(fences)) {
-            return nullptr;
+            return ConsumerFenceSnapshot{status, nullptr};
         }
         try {
-            return std::make_shared<std::vector<pc_compat::uma_upload::ConsumerQueueFencePoint>>(std::move(fences));
+            return ConsumerFenceSnapshot{
+                status,
+                std::make_shared<std::vector<pc_compat::uma_upload::ConsumerQueueFencePoint>>(std::move(fences))};
         } catch (...) {
-            return nullptr;
+            return ConsumerFenceSnapshot{
+                pc_compat::uma_upload::ConsumerFenceSnapshotStatus::Failed, nullptr};
         }
     }
 
@@ -1983,7 +1989,7 @@ private:
         UINT64 allocBytes = 0ull;
         UINT64 retireCopyFence = 0ull;
         uint64_t requiredPurgeSeq = 0ull;
-        ConsumerFenceSnapshot retireConsumerFences;
+        ConsumerFenceSnapshot retireConsumerSnapshot;
         std::shared_ptr<pc_compat::memory::SparseCopyQueue::StagedRangeUse> uploadUse;
     };
 
@@ -2002,6 +2008,29 @@ private:
         if (restingPieces_.empty()) {
             return 0u;
         }
+        // 未形成完整证明的片段在本轮排空时重新采集一次；新采集仍非完整或
+        // 设备为空时保持未就绪，禁止以空集合代替围栏依赖。
+        bool hasUnresolved = false;
+        for (const auto& rp : restingPieces_) {
+            if (rp.retireConsumerSnapshot.state !=
+                pc_compat::uma_upload::ConsumerFenceSnapshotStatus::Complete) {
+                hasUnresolved = true;
+                break;
+            }
+        }
+        if (hasUnresolved) {
+            if (ID3D12Device* const dev = ownerDevice_.load(std::memory_order_acquire)) {
+                const ConsumerFenceSnapshot fresh = SnapshotActiveConsumerFences(dev);
+                if (fresh.state == pc_compat::uma_upload::ConsumerFenceSnapshotStatus::Complete) {
+                    for (auto& rp : restingPieces_) {
+                        if (rp.retireConsumerSnapshot.state !=
+                            pc_compat::uma_upload::ConsumerFenceSnapshotStatus::Complete) {
+                            rp.retireConsumerSnapshot = fresh;
+                        }
+                    }
+                }
+            }
+        }
         size_t drained = 0u;
         size_t wp = 0u;
         for (size_t i = 0u; i < restingPieces_.size(); ++i) {
@@ -2014,10 +2043,12 @@ private:
             // the piece immature regardless of the rest. Skip the
             // consumer-fence driver queries in that case; the verdict is
             // unchanged because fenceReady gates the conjunction anyway.
-            bool consumerReady = true;
-            if (fenceReady && rp.retireConsumerFences) {
-                consumerReady =
-                    pc_compat::uma_upload::AreConsumerQueueFencesCompleted(*rp.retireConsumerFences);
+            bool consumerReady = false;
+            if (fenceReady &&
+                rp.retireConsumerSnapshot.state ==
+                    pc_compat::uma_upload::ConsumerFenceSnapshotStatus::Complete) {
+                consumerReady = !rp.retireConsumerSnapshot.fences ||
+                    pc_compat::uma_upload::AreConsumerQueueFencesCompleted(*rp.retireConsumerSnapshot.fences);
             }
             // Registration gave the decoder a use before the piece became
             // withdrawable. That use can only move downstream to a pending copy
@@ -2682,7 +2713,7 @@ private:
         uint64_t pieceId,
         UINT64 retireFence,
         uint64_t requiredPurgeSeq,
-        const ConsumerFenceSnapshot& consumerFences = nullptr,
+        const ConsumerFenceSnapshot& consumerFences = ConsumerFenceSnapshot{},
         IndexKey* outRetiredKey = nullptr) noexcept
     {
         const auto it = livePieces_.find(pieceId);
@@ -3050,11 +3081,13 @@ private:
                 const UINT64 pageEnd = ((uploadAddr + uploadBytes - 1ull) >> 16u) + 1ull;
                 UINT64 page = firstPage;
                 try {
+#ifdef BOXPCXS_TEST_FAULT_INJECTION
                     const auto injectedFailure = std::exchange(
                         g_sparsePieceRegistrationFailure, SparsePieceRegistrationFailureForTest::None);
                     if (injectedFailure == SparsePieceRegistrationFailureForTest::RetirementStorage) {
                         throw std::bad_alloc{};
                     }
+#endif
                     ReserveStaticRetirementSlotLocked();
                     auto retired = std::make_shared<std::atomic<bool>>(false);
                     auto uploadUse = std::make_shared<pc_compat::memory::SparseCopyQueue::StagedRangeUse>();
@@ -3063,10 +3096,12 @@ private:
                         uploadAddr, uploadBytes, curMappingGen, false, retired, uploadUse});
                     for (; page < pageEnd; ++page) {
                         auto& ids = pageToPieces_[page];
+#ifdef BOXPCXS_TEST_FAULT_INJECTION
                         if (injectedFailure == SparsePieceRegistrationFailureForTest::MiddlePageIndex &&
                             page == firstPage + (pageEnd - firstPage) / 2ull) {
                             throw std::bad_alloc{};
                         }
+#endif
                         ids.push_back(pid);
                     }
                     outBacking = ScarlettDescriptorBridge::UmaBackingSpan::FromBytes(uploadAddr, uploadBytes);
@@ -3849,7 +3884,6 @@ private:
         lastXmemSweepMs_.store(0ull, std::memory_order_relaxed);
         lastPreAllocDrainMs_ = 0ull;
         presentFrameEpoch_.store(0ull, std::memory_order_relaxed);
-        scene3dFrameEpoch_.store(0ull, std::memory_order_release);
         descriptorPurgeConsumerActive_.store(false, std::memory_order_release);
         ackedDescriptorPurgeSeq_.store(0ull, std::memory_order_release);
         {
@@ -3911,7 +3945,6 @@ private:
     std::atomic<UINT64> lastSeenXmemGen_{0ull};
     std::atomic<ULONGLONG> lastXmemSweepMs_{0ull};
     std::atomic<uint64_t> presentFrameEpoch_{0ull};
-    std::atomic<uint64_t> scene3dFrameEpoch_{0ull};
     std::atomic<bool> descriptorPurgeConsumerActive_{false};
     std::atomic<uint64_t> ackedDescriptorPurgeSeq_{0ull};
     SRWLOCK descPurgeLock_ = SRWLOCK_INIT;
@@ -3931,7 +3964,9 @@ private:
     std::atomic<uint64_t> copyFenceCompletedValueQueries_{0ull};
     std::atomic<uint64_t> staticCopiedBytes_{0ull};
     std::atomic<uint64_t> dynamicCopiedBytes_{0ull};
+#ifdef BOXPCXS_TEST_FAULT_INJECTION
     std::atomic<BufferSlabClockMsFn> clockMsFn_{nullptr};
+#endif
     std::array<std::atomic<uint64_t>, kMaxSparseArenas> arenaGens_{};
     SRWLOCK allocLock_ = SRWLOCK_INIT;
     std::vector<std::shared_ptr<SparseArena>> arenas_;
@@ -3978,11 +4013,6 @@ void RetireUnmappedUmaBufferSlabRanges(
     UmaSparseGeometryPool::Instance().RetireUnmappedRanges(ranges, count, verifyWithdrawn);
 }
 
-void NotifyUmaBufferSlab3dPresent(UINT64 scene3dFrameIndex) noexcept
-{
-    UmaSparseGeometryPool::Instance().Notify3dPresent(scene3dFrameIndex);
-}
-
 UINT64 DrainUmaBufferSlabDescriptorPurgeRanges(
     std::vector<std::pair<UINT64, UINT64>>& outUnmapPurgeRanges,
     std::vector<std::pair<UINT64, UINT64>>* outMutationRebindRanges) noexcept
@@ -3996,6 +4026,7 @@ void AcknowledgeUmaBufferSlabDescriptorPurge(UINT64 purgeSeq) noexcept
     UmaSparseGeometryPool::Instance().AcknowledgeDescriptorPurge(purgeSeq);
 }
 
+#ifdef BOXPCXS_TEST_FAULT_INJECTION
 void SetUmaBufferSlabPoolClock(BufferSlabClockMsFn fn) noexcept
 {
     UmaSparseGeometryPool::Instance().SetClock(fn);
@@ -4011,6 +4042,7 @@ size_t CountSparsePiecePageReferencesForTest() noexcept
 {
     return UmaSparseGeometryPool::Instance().CountSparsePiecePageReferencesForTest();
 }
+#endif
 
 UINT64 GetUmaBufferSlabBytes() noexcept
 {

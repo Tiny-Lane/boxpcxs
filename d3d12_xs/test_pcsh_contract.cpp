@@ -603,15 +603,15 @@ bool CheckStablePipelineLibraryContract()
 
     // Verify temp filename PID parsing for runtime and precompiler formats.
     DWORD parsedPid = 0u;
-    ok = ok && TryParsePipelineLibraryTempPid(
+    ok = ok && detail::TryParsePipelineLibraryTempPid(
         L"pipeline_library_0123456789abcdef.psolib.4242.987654.0.tmp", parsedPid) && parsedPid == 4242u;
-    ok = ok && TryParsePipelineLibraryTempPid(
+    ok = ok && detail::TryParsePipelineLibraryTempPid(
         L"pipeline_library_0123456789abcdef.psolib.777.123456.tmp", parsedPid) && parsedPid == 777u;
-    ok = ok && !TryParsePipelineLibraryTempPid(
+    ok = ok && !detail::TryParsePipelineLibraryTempPid(
         L"pipeline_library_0123456789abcdef.psolib", parsedPid);
-    ok = ok && !TryParsePipelineLibraryTempPid(
+    ok = ok && !detail::TryParsePipelineLibraryTempPid(
         L"pipeline_library_0123456789abcdef.psolib.0.123.tmp", parsedPid);
-    ok = ok && !TryParsePipelineLibraryTempPid(
+    ok = ok && !detail::TryParsePipelineLibraryTempPid(
         L"pipeline_library_0123456789abcdef.psolib.notapid.tmp", parsedPid);
 
     wchar_t tempBase[MAX_PATH]{};
@@ -643,7 +643,7 @@ bool CheckStablePipelineLibraryContract()
     };
 
     DWORD deadPid = 0xFFFFFFFCu;
-    while (deadPid > 4u && IsPipelineCacheProcessAlive(deadPid)) {
+    while (deadPid > 4u && detail::IsPipelineCacheProcessAlive(deadPid)) {
         deadPid -= 4u;
     }
     const std::filesystem::path liveLib = sweepDir / fileName;
@@ -656,14 +656,14 @@ bool CheckStablePipelineLibraryContract()
 
     HANDLE lockedHandle = INVALID_HANDLE_VALUE;
     const bool setupOk =
-        !IsPipelineCacheProcessAlive(deadPid) &&
+        !detail::IsPipelineCacheProcessAlive(deadPid) &&
         createMarkerFile(liveLib, nullptr) &&
         createMarkerFile(liveTmp, nullptr) &&
         createMarkerFile(deadTmp, nullptr) &&
         createMarkerFile(lockedDeadTmp, &lockedHandle);
     ok = ok && setupOk;
     if (setupOk) {
-        const size_t swept = SweepStalePipelineLibraryTempFiles(sweepDir);
+        const size_t swept = detail::SweepStalePipelineLibraryTempFiles(sweepDir);
         ok = ok && swept == 1u &&
             GetFileAttributesW(deadTmp.c_str()) == INVALID_FILE_ATTRIBUTES &&
             GetFileAttributesW(liveLib.c_str()) != INVALID_FILE_ATTRIBUTES &&

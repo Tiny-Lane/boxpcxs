@@ -4,6 +4,7 @@
 // and heap/pipeline/root-VA state application helpers.
 
 #include "cmdlist_binding_internal.h"
+#include "../cmdlist_telemetry.h"
 #include "../../translated/compute_resource_access.h"
 #include "binding_internal.h"
 #include "pre_resolved_binding.h"
@@ -177,6 +178,12 @@ void ScopedFallbackComputeUavShadowSync::Finish(bool recordedNative) noexcept
             }
             if (item.entry.isDepthStencil) {
                 list->RecordFailure("FallbackDepthShadowCopyBack", 0u, nullptr, DXGI_ERROR_UNSUPPORTED);
+            } else {
+                // Telemetry-only increment so texture copy-back failure
+                // totals stay comparable with the compute entry, which
+                // records every texture failure. Recording status and
+                // continuation are unchanged for non-depth entries.
+                cmdlist_telemetry::IncRecordingFailures(0u, DXGI_ERROR_UNSUPPORTED);
             }
         }
         if (item.isBufferShadow) {

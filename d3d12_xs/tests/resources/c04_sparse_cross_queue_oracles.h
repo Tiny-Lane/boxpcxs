@@ -4,6 +4,7 @@
 #include "../../memory/scarlett_sparse_buffer_pool.h"
 #include "../../test_common_runner.h"
 #include "../../uma_upload/uma_auxiliary_queue_wait.h"
+#include "../fixtures/device_fixture.h"
 
 #include <d3d12.h>
 #include <wrl/client.h>
@@ -46,22 +47,11 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
     static_assert(AsSlabPool::kSlabBytes == 2ull * 1024ull * 1024ull);
     static_assert(AsSlabPool::kStandaloneThresholdBytes == 1ull * 1024ull * 1024ull);
 
-    HMODULE d3dMod = nullptr;
-    ComPtr<ID3D12Device> ownedDevice;
-    ID3D12Device* dev = existingDevice;
-    if (!dev) {
-        d3dMod = ::LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        const auto createDev = d3dMod
-            ? std::bit_cast<PFN_D3D12_CREATE_DEVICE>(::GetProcAddress(d3dMod, "D3D12CreateDevice"))
-            : nullptr;
-        if (!createDev ||
-            FAILED(createDev(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(ownedDevice.GetAddressOf()))) ||
-            !ownedDevice) {
-            if (d3dMod) ::FreeLibrary(d3dMod);
-            return CaseResult::Blocked("D3D12CreateDevice unavailable for C04/P08 oracle");
-        }
-        dev = ownedDevice.Get();
+    pc_compat::test_fixtures::NativeDeviceFixture holder;
+    if (FAILED(holder.InitializeFromExisting(existingDevice)) || !holder) {
+        return CaseResult::Blocked("D3D12CreateDevice unavailable for C04/P08 oracle");
     }
+    ID3D12Device* const dev = holder.Device();
 
     auto cleanupMod = [&]() noexcept {
         if (dev) {
@@ -70,11 +60,7 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
             }
             static_cast<void>(CardBufferHeapPool::Instance().TrimEmptyHeaps(dev, 0u));
         }
-        ownedDevice.Reset();
-        if (d3dMod) {
-            ::FreeLibrary(d3dMod);
-            d3dMod = nullptr;
-        }
+        holder.Reset();
     };
 
     const auto fail = [&](const std::string& msg) -> CaseResult {
@@ -159,12 +145,8 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
     if (!waitEv) {
         return fail("CreateEventW failed in C04 oracle");
     }
-    auto waitFence = [&](ID3D12Fence* f, UINT64 val) noexcept -> bool {
-        const UINT64 cur = f->GetCompletedValue();
-        if (cur == UINT64_MAX) return false;
-        if (cur >= val) return true;
-        if (FAILED(f->SetEventOnCompletion(val, waitEv))) return false;
-        return ::WaitForSingleObject(waitEv, 5000u) == WAIT_OBJECT_0;
+    auto waitFence = [&](ID3D12Fence* f, UINT64 val) noexcept -> HRESULT {
+        return pc_compat::WaitForFenceProgress(f, val, 5000u);
     };
 
     auto makeReadback = [&](UINT64 bytes, ComPtr<ID3D12Resource>& out) noexcept -> bool {
@@ -298,9 +280,9 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
             return fail("C04 Oracle A stage 0xCCCCCCCC failed");
         }
         copyQueue->QueueTileUnmap(reservedBuf, 0u, 1u, nullptr);
-        if (FAILED(copyQueue->FlushAndQueueGpuWait(directQueue.Get())) ||
+        if (FAILED(pc_compat::memory::SparseCopyQueueTestAccess::FlushAndQueueGpuWait(*copyQueue, directQueue.Get())) ||
             !submitDirectCopy(reservedBuf.Get(), kTileBytes, rbTile1.Get(), kTileBytes, ++directFenceSeq, false, 0ull) ||
-            !waitFence(directFence.Get(), directFenceSeq)) {
+            FAILED(waitFence(directFence.Get(), directFenceSeq))) {
             copyQueue->Shutdown();
             ::CloseHandle(waitEv);
             return fail("C04 Oracle A GPU copy/wait failed");
@@ -347,9 +329,9 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
             ::CloseHandle(waitEv);
             return fail("C04 Oracle B stage B failed");
         }
-        if (FAILED(copyQueue->FlushAndQueueGpuWait(directQueue.Get())) ||
+        if (FAILED(pc_compat::memory::SparseCopyQueueTestAccess::FlushAndQueueGpuWait(*copyQueue, directQueue.Get())) ||
             !submitDirectCopy(reservedBuf.Get(), 0ull, rbFinal.Get(), kTileBytes, ++directFenceSeq, false, 0ull) ||
-            !waitFence(directFence.Get(), directFenceSeq)) {
+            FAILED(waitFence(directFence.Get(), directFenceSeq))) {
             copyQueue->Shutdown();
             ::CloseHandle(waitEv);
             return fail("C04 Oracle B GPU submit/wait failed");
@@ -417,7 +399,7 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
 
         // Seed tile 0 with 0x11223344 on leaseOld and flush cleanly.
         copyQueue->QueueTileMap(reservedBuf, 0u, leaseOld);
-        if (!stagePattern(0ull, kTileBytes, 0x11223344u) || FAILED(copyQueue->FlushAndQueueGpuWait(directQueue.Get()))) {
+        if (!stagePattern(0ull, kTileBytes, 0x11223344u) || FAILED(pc_compat::memory::SparseCopyQueueTestAccess::FlushAndQueueGpuWait(*copyQueue, directQueue.Get()))) {
             unregProvider();
             copyQueue->Shutdown();
             ::CloseHandle(waitEv);
@@ -438,7 +420,9 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
         // Unmap tile 0 while Direct read is still blocked behind gateFence==1 -> MUST defer.
         copyQueue->QueueTileUnmap(reservedBuf, 0u, 1u, leaseOld);
         copyQueue->PollAndFlushPending();
-        if (copyQueue->PendingDeferredUnmapCount() != 1u || leaseOld.use_count() < 2) {
+        SparseCopyQueueStats deferredBefore{};
+        copyQueue->AccumulateStats(deferredBefore);
+        if (deferredBefore.deferredUnmapsPending != 1u || leaseOld.use_count() < 2) {
             static_cast<void>(gateFence->Signal(1ull));
             static_cast<void>(waitFence(directFence.Get(), consumerFenceReadOld));
             unregProvider();
@@ -454,7 +438,7 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
         copyQueue->QueueTileMap(reservedBuf, 0u, leaseNew);
         const auto rangeUse = std::make_shared<SparseCopyQueue::StagedRangeUse>();
         if (!stagePattern(0ull, kTileBytes, 0x55667788u, rangeUse) || rangeUse.use_count() != 2 ||
-            FAILED(copyQueue->FlushAndQueueGpuWait(directQueue.Get()))) {
+            FAILED(pc_compat::memory::SparseCopyQueueTestAccess::FlushAndQueueGpuWait(*copyQueue, directQueue.Get()))) {
             static_cast<void>(gateFence->Signal(1ull));
             static_cast<void>(waitFence(directFence.Get(), consumerFenceReadOld));
             unregProvider();
@@ -464,7 +448,7 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
         }
         SparseCopyQueueStats remapAfter{};
         copyQueue->AccumulateStats(remapAfter);
-        if (copyQueue->PendingDeferredUnmapCount() != 0u ||
+        if (remapAfter.deferredUnmapsPending != 0u ||
             remapAfter.immediateRemapConsumerWaits <= remapBefore.immediateRemapConsumerWaits) {
             static_cast<void>(gateFence->Signal(1ull));
             static_cast<void>(waitFence(directFence.Get(), consumerFenceReadOld));
@@ -475,11 +459,11 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
         }
 
         // The CPU wait must report the real pending point while the Direct queue is gated.
-        const UINT64 remapFence = copyQueue->LatestSignaledFence();
+        const UINT64 remapFence = copyQueue->EmittedFenceForRetirement();
         if (remapFence == 0ull ||
             copyQueue->FlushAndWaitCpu(20u) != HRESULT_FROM_WIN32(ERROR_TIMEOUT) ||
             copyQueue->CompletedFence() >= remapFence ||
-            copyQueue->LatestSignaledFence() != remapFence || rangeUse.use_count() != 2) {
+            copyQueue->EmittedFenceForRetirement() != remapFence || rangeUse.use_count() != 2) {
             static_cast<void>(gateFence->Signal(1ull));
             static_cast<void>(waitFence(directFence.Get(), consumerFenceReadOld));
             unregProvider();
@@ -500,7 +484,7 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
 
         // Release gateFence -> full DAG executes: readOld (0x11223344) -> unmap/remap/copy (0x55667788) -> readNew.
         if (FAILED(gateFence->Signal(1ull)) ||
-            !waitFence(directFence.Get(), consumerFenceReadNew) ||
+            FAILED(waitFence(directFence.Get(), consumerFenceReadNew)) ||
             FAILED(copyQueue->FlushAndWaitCpu()) || rangeUse.use_count() != 1) {
             unregProvider();
             copyQueue->Shutdown();
@@ -531,7 +515,7 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
         copyQueue->PollAndFlushPending();
         SparseCopyQueueStats idleMid{};
         copyQueue->AccumulateStats(idleMid);
-        if (copyQueue->PendingDeferredUnmapCount() != 1u || idleMid.tileUnmapOps != idleBefore.tileUnmapOps) {
+        if (idleMid.deferredUnmapsPending != 1u || idleMid.tileUnmapOps != idleBefore.tileUnmapOps) {
             static_cast<void>(gateFence->Signal(2ull));
             static_cast<void>(waitFence(directFence.Get(), consumerFenceIdle));
             unregProvider();
@@ -539,7 +523,7 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
             ::CloseHandle(waitEv);
             return fail("C04 Oracle D unmapped prematurely while consumer fence was still incomplete");
         }
-        if (FAILED(gateFence->Signal(2ull)) || !waitFence(directFence.Get(), consumerFenceIdle)) {
+        if (FAILED(gateFence->Signal(2ull)) || FAILED(waitFence(directFence.Get(), consumerFenceIdle))) {
             unregProvider();
             copyQueue->Shutdown();
             ::CloseHandle(waitEv);
@@ -549,7 +533,7 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
         static_cast<void>(copyQueue->FlushAndWaitCpu());
         SparseCopyQueueStats idleAfter{};
         copyQueue->AccumulateStats(idleAfter);
-        if (copyQueue->PendingDeferredUnmapCount() != 0u || idleAfter.tileUnmapOps <= idleBefore.tileUnmapOps) {
+        if (idleAfter.deferredUnmapsPending != 0u || idleAfter.tileUnmapOps <= idleBefore.tileUnmapOps) {
             unregProvider();
             copyQueue->Shutdown();
             ::CloseHandle(waitEv);
@@ -579,7 +563,7 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
         if (FAILED(retireQueue.FlushAndWaitCpu())) {
             return failRetirement("C04 Oracle F initial tile mapping failed");
         }
-        const UINT64 beforeFailedSignal = retireQueue.LatestSignaledFence();
+        const UINT64 emittedBeforeFailure = retireQueue.EmittedFenceForRetirement();
         if (FAILED(directQueue->Wait(gateFence.Get(), 3ull)) ||
             FAILED(directQueue->Signal(directFence.Get(), directFenceSeq + 1ull))) {
             return failRetirement("C04 Oracle F failed to gate native Direct fence");
@@ -597,8 +581,8 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
         SparseCopyQueue::FailNextSignalForTest(S_OK);
         SparseCopyQueueStats retirementStats{};
         retireQueue.AccumulateStats(retirementStats);
-        if (flushHr != kFailedSignal || retireQueue.LatestSignaledFence() != beforeFailedSignal ||
-            retireQueue.EmittedFenceForRetirement() != beforeFailedSignal + 1ull ||
+        if (flushHr != kFailedSignal ||
+            retireQueue.EmittedFenceForRetirement() != emittedBeforeFailure + 1ull ||
             retirementStats.copyBatchesSubmitted != 0ull || retirementStats.tileUnmapOps != 1ull ||
             oldTilesHold.expired()) {
             return failRetirement("C04 Oracle F failed to retain submitted tile-only work");
@@ -607,19 +591,18 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
         SparseCopyQueue::FailNextSignalForTest(E_FAIL);
         const HRESULT firstShutdown = retireQueue.Shutdown(0u);
         SparseCopyQueue::FailNextSignalForTest(S_OK);
-        if (firstShutdown != E_FAIL || retireQueue.LatestSignaledFence() != beforeFailedSignal ||
-            oldTilesHold.expired()) {
+        if (firstShutdown != E_FAIL || oldTilesHold.expired()) {
             return failRetirement("C04 Oracle F failed recovery signal released submitted tiles");
         }
         const HRESULT pendingShutdown = retireQueue.Shutdown(0u);
-        const UINT64 coveringFence = retireQueue.LatestSignaledFence();
+        const UINT64 coveringFence = retireQueue.EmittedFenceForRetirement();
         if (pendingShutdown != HRESULT_FROM_WIN32(ERROR_TIMEOUT) ||
-            coveringFence != beforeFailedSignal + 1ull || retireQueue.CompletedFence() >= coveringFence ||
+            coveringFence != emittedBeforeFailure + 1ull || retireQueue.CompletedFence() >= coveringFence ||
             oldTilesHold.expired() || retireQueue.FlushAndWaitCpu(0u) != kFailedSignal ||
-            retireQueue.FlushAndQueueGpuWait(directQueue.Get()) != kFailedSignal) {
+            pc_compat::memory::SparseCopyQueueTestAccess::FlushAndQueueGpuWait(retireQueue, directQueue.Get()) != kFailedSignal) {
             return failRetirement("C04 Oracle F teardown marker retired early or republished failed work");
         }
-        if (FAILED(gateFence->Signal(3ull)) || !waitFence(directFence.Get(), directFenceSeq) ||
+        if (FAILED(gateFence->Signal(3ull)) || FAILED(waitFence(directFence.Get(), directFenceSeq)) ||
             FAILED(retireQueue.Shutdown()) || !oldTilesHold.expired()) {
             return failRetirement("C04 Oracle F failed to retire tiles after native covering fence completion");
         }
@@ -633,7 +616,7 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
             return failRetirement("C04 Oracle F reopened queue rejected the test tile unmap");
         }
         newTiles.reset();
-        if (FAILED(retireQueue.FlushAndWaitCpu()) || retireQueue.LatestSignaledFence() != 1ull ||
+        if (FAILED(retireQueue.FlushAndWaitCpu()) || retireQueue.EmittedFenceForRetirement() != 1ull ||
             FAILED(retireQueue.Shutdown())) {
             return failRetirement("C04 Oracle F reopened queue failed to unmap the test tile");
         }
@@ -657,14 +640,14 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
             const uint32_t pat = 0xCAFE0000u | b;
             // Two contiguous 4 KiB slices in the same batch coalesce into 1 CopyBufferRegion.
             if (!stagePattern(0ull, 4096ull, pat) || !stagePattern(4096ull, 4096ull, pat) ||
-                FAILED(copyQueue->FlushAndQueueGpuWait(directQueue.Get()))) {
+                FAILED(pc_compat::memory::SparseCopyQueueTestAccess::FlushAndQueueGpuWait(*copyQueue, directQueue.Get()))) {
                 copyQueue->Shutdown();
                 ::CloseHandle(waitEv);
                 return fail("C04 Oracle E saturated slot flush failed");
             }
         }
         if (!submitDirectCopy(reservedBuf.Get(), 0ull, rbSat.Get(), 8192ull, ++directFenceSeq, false, 0ull) ||
-            !waitFence(directFence.Get(), directFenceSeq) ||
+            FAILED(waitFence(directFence.Get(), directFenceSeq)) ||
             FAILED(copyQueue->FlushAndWaitCpu())) {
             copyQueue->Shutdown();
             ::CloseHandle(waitEv);
@@ -734,9 +717,9 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
         // Fail the pending-op insertion after creating its ownership record.
         SparseCopyQueue::FailNextUnmapEnqueueForTest();
         if (sparse->UnmapIdleChunks(::GetTickCount64(), true) != 0ull || !retainsMapping() ||
-            FAILED(queue->FlushAndWaitCpu()) || queue->LatestSignaledFence() != 0ull ||
+            FAILED(queue->FlushAndWaitCpu()) || queue->EmittedFenceForRetirement() != 0ull ||
             !submitDirectCopy(sparse->Resource(), 0ull, readback.Get(), kTileBytes, ++directFenceSeq, false, 0ull) ||
-            !waitFence(directFence.Get(), directFenceSeq) ||
+            FAILED(waitFence(directFence.Get(), directFenceSeq)) ||
             !verifyReadbackDword(readback.Get(), kTileBytes, kRetainedPattern)) {
             return failUnmap("RES-01 failed unmap enqueue lost bytes, mapped state, or lease accounting");
         }
@@ -751,7 +734,7 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
         SparseCopyQueue::FailNextSignalForTest(E_FAIL);
         const HRESULT closeHr = queue->Shutdown();
         SparseCopyQueue::FailNextSignalForTest(S_OK);
-        if (closeHr != E_FAIL || queue->EmittedFenceForRetirement() != 1ull || queue->LatestSignaledFence() != 0ull ||
+        if (closeHr != E_FAIL || queue->EmittedFenceForRetirement() != 1ull ||
             tilePool.SnapshotStats(dev).tileLeasesActive != beforeLeases + 1ull ||
             FAILED(queue->Shutdown()) || tilePool.SnapshotStats(dev).tileLeasesActive != beforeLeases ||
             !queue->Initialize()) {

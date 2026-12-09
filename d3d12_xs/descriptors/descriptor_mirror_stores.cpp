@@ -1369,7 +1369,6 @@ enum class FastSnapshotStatus : uint8_t {
 };
 
 struct FastSnapshot {
-    uint32_t contentId = 0u;
     uint64_t epoch = 0ull;
     uint32_t kindAndGen = 0u;
     uint32_t recordId = 0u;
@@ -1420,7 +1419,6 @@ FastSnapshotStatus TryReadFastSnapshot(
     std::atomic_thread_fence(std::memory_order_acquire);
     if (fe.ver.load(std::memory_order_relaxed) != v1) return FastSnapshotStatus::Raced;
     if (cid != contentId || ep == 0ull) return FastSnapshotStatus::Stale;
-    outSnapshot.contentId = cid;
     outSnapshot.epoch = ep;
     outSnapshot.kindAndGen = kindGen;
     outSnapshot.recordId = recId;
@@ -3009,6 +3007,7 @@ ScarlettDescriptorBridge::CpuMirrorStats ScarlettDescriptorBridge::GetCpuMirrorS
     COPY_STAT(accessSummaryBuilt); COPY_STAT(accessSummaryReused);
     COPY_STAT(bindlessSweepOverflow);
     COPY_STAT(bindlessSweepFrame); COPY_STAT(bindlessSweepZero); COPY_STAT(bindlessIncDrains);
+    COPY_STAT(uavShadowRetainFailures);
     out.poolPressureDrains = DynamicTablePool::s_pressureDrainCount.load(std::memory_order_relaxed);
     COPY_STAT(profUdSetupTicks); COPY_STAT(profUdSyncTicks); COPY_STAT(profUdSyncDirTicks);
     COPY_STAT(profUdSyncCbvTicks); COPY_STAT(profUdSyncMatTicks); COPY_STAT(profUdSyncPendTicks);

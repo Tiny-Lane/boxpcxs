@@ -159,7 +159,7 @@ int RunLazyDirectVisibleMaterialization()
     if (!fenceEvt) {
         return 2;
     }
-    struct EvtGuard { HANDLE h = nullptr; ~EvtGuard() { if (h) CloseHandle(h); } } evtGuard{fenceEvt};
+    test_fixtures::ScopedHandle evtGuard{fenceEvt};
 
     const UINT inc = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     if (inc != sizeof(Bridge::CpuMirrorToken)) {

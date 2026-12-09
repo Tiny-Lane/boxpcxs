@@ -1467,7 +1467,7 @@ static void SyncTranslatedTableUmaTexturesImpl(
 
         const bool effectivePinned = (found && !cohEntry.fromRegistry) ? cohEntry.isPinned : false;
         const bool fullDigest = pc_compat::srv_backing::ShouldUseFullUmaTextureDigest(
-            checkBytes, scarlettDesc.Format, effectivePinned, found ? cohEntry.uploaded : false);
+            checkBytes, scarlettDesc.Format, effectivePinned);
         uint64_t curLo = 0ull;
         uint64_t curHi = 0ull;
         g_tableUmaProf.texHash.fetch_add(1ull, std::memory_order_relaxed);
@@ -1516,6 +1516,14 @@ static void SyncTranslatedTableUmaTexturesImpl(
 
         const bool skipIfAllZero = !prevHasUploaded;
         const bool trackedOnList = list.textureStates.IsTracked(rawRes);
+        // RecordTextureUpload retains only its staging buffer, not the
+        // destination. Take the destination keep-alive before recording any
+        // upload command; if registration fails, record nothing and leave
+        // the entry unmarked instead of stranding recorded commands.
+        if (!RetainResource(list, rawRes)) {
+            noteClean(false);
+            return;
+        }
         HRESULT uploadHr = E_FAIL;
         bool usedInlineRecord = false;
         g_tableUmaProf.texUpload.fetch_add(1ull, std::memory_order_relaxed);
@@ -1536,7 +1544,6 @@ static void SyncTranslatedTableUmaTexturesImpl(
             usedInlineRecord = (uploadHr == S_OK);
         }
         if (uploadHr == S_OK) {
-            (void)RetainResource(list, rawRes);
             pc_compat::uma_upload::NotifySubresourceDedupInvalidated(rawRes);
             pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().MarkSourceWritten(rawRes);
             if (usedInlineRecord) {

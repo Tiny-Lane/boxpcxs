@@ -81,11 +81,10 @@ inline UINT64 ComputeBufferElementByteStride(
     return (typed != 0u) ? static_cast<UINT64>(typed) : 4ull;
 }
 
-inline void ComputeBufferViewByteSpan(
-    UINT64 firstElement, UINT numElements, DXGI_FORMAT format, UINT structuredStride, bool isRaw,
+inline void ComputeBufferViewByteSpanFromElemBytes(
+    UINT64 elemBytes, UINT64 firstElement, UINT numElements,
     UINT64& outOffset, UINT64& outLength, uint32_t& outStride) noexcept
 {
-    const UINT64 elemBytes = ComputeBufferElementByteStride(format, structuredStride, isRaw);
     outStride = (elemBytes <= UINT32_MAX) ? static_cast<uint32_t>(elemBytes) : 0u;
     if (elemBytes == 0ull || firstElement > UINT64_MAX / elemBytes) {
         outOffset = 0ull;
@@ -98,6 +97,16 @@ inline void ComputeBufferViewByteSpan(
         return;
     }
     outLength = static_cast<UINT64>(numElements) * elemBytes;
+}
+
+inline void ComputeBufferViewByteSpan(
+    UINT64 firstElement, UINT numElements, DXGI_FORMAT format, UINT structuredStride, bool isRaw,
+    UINT64& outOffset, UINT64& outLength, uint32_t& outStride, UINT64* outElemBytes = nullptr) noexcept
+{
+    const UINT64 elemBytes = ComputeBufferElementByteStride(format, structuredStride, isRaw);
+    if (outElemBytes) *outElemBytes = elemBytes;
+    ComputeBufferViewByteSpanFromElemBytes(
+        elemBytes, firstElement, numElements, outOffset, outLength, outStride);
 }
 
 class MirrorRoSectionEpochCache final {
@@ -376,11 +385,9 @@ ScarlettDescriptorBridge::BuildSlotBufferAccessFromSrv(
     const D3D12_SHADER_RESOURCE_VIEW_DESC& srvDesc,
     const UavShadowEntry& shadowEntry,
     const BufferViewProjection& projection,
-    bool isHalfSlot,
-    bool hasUmaFallback) noexcept
+    bool isHalfSlot) noexcept
 {
     SlotBufferAccessInfo info{};
-    static_cast<void>(hasUmaFallback);
     if (srvDesc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER) {
         if (retainedRes != nullptr) {
             info.isTextureView = 1u;
@@ -513,9 +520,25 @@ ScarlettDescriptorBridge::BuildSlotBufferAccessFromUav(
     info.uavIsBufferView = uavDesc.ViewDimension == D3D12_UAV_DIMENSION_BUFFER ||
         (defaultView && info.hasNativeDesc &&
          info.nativeDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
+    // Canonical buffer facts, computed once for both consumers below. The
+    // byte-span consumer keeps ComputeBufferViewByteSpan policy (structured
+    // stride first, typed-format size, 4-byte fallback); the UAV-parse
+    // consumer keeps ParseNativeUavViewBasic policy (RAW first, estimated
+    // format size, joint first+count overflow check). The policies differ
+    // for RAW+stride, typeless formats, and formats the estimator does not
+    // know, so both element sizes are retained; begin/span reuse the
+    // canonical products when the two sizes agree.
+    UINT64 bufOffset = 0ull;
+    UINT64 bufLength = 0ull;
+    uint32_t bufStride = 0u;
     if (uavDesc.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
+        const bool isRawUav = (uavDesc.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0u;
+        UINT64 canonElemBytes = 0ull;
+        ComputeBufferViewByteSpan(
+            uavDesc.Buffer.FirstElement, uavDesc.Buffer.NumElements, uavDesc.Format,
+            uavDesc.Buffer.StructureByteStride, isRawUav, bufOffset, bufLength, bufStride, &canonElemBytes);
         UINT64 elemBytes = 0ull;
-        if ((uavDesc.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0u) {
+        if (isRawUav) {
             elemBytes = 4ull;
         } else if (uavDesc.Buffer.StructureByteStride != 0u) {
             elemBytes = static_cast<UINT64>(uavDesc.Buffer.StructureByteStride);
@@ -527,8 +550,13 @@ ScarlettDescriptorBridge::BuildSlotBufferAccessFromUav(
             uavDesc.Buffer.FirstElement <= UINT64_MAX / elemBytes &&
             static_cast<UINT64>(uavDesc.Buffer.NumElements) <=
                 (UINT64_MAX / elemBytes) - uavDesc.Buffer.FirstElement) {
-            info.uavBeginBytes = static_cast<UINT64>(uavDesc.Buffer.FirstElement) * elemBytes;
-            info.uavRawSpanBytes = static_cast<UINT64>(uavDesc.Buffer.NumElements) * elemBytes;
+            if (elemBytes == canonElemBytes) {
+                info.uavBeginBytes = bufOffset;
+                info.uavRawSpanBytes = bufLength;
+            } else {
+                info.uavBeginBytes = static_cast<UINT64>(uavDesc.Buffer.FirstElement) * elemBytes;
+                info.uavRawSpanBytes = static_cast<UINT64>(uavDesc.Buffer.NumElements) * elemBytes;
+            }
             info.uavRangeValid = true;
         }
     }
@@ -594,25 +622,18 @@ ScarlettDescriptorBridge::BuildSlotBufferAccessFromUav(
     if (shadowEntry.shadowResource != nullptr) {
         flags |= d3d12_internal::ResourceAccessFlagBits(F::HasShadow);
     }
-    UINT64 offset = 0ull;
-    UINT64 length = 0ull;
-    uint32_t stride = 0u;
-    ComputeBufferViewByteSpan(
-        uavDesc.Buffer.FirstElement, uavDesc.Buffer.NumElements, uavDesc.Format,
-        uavDesc.Buffer.StructureByteStride, (uavDesc.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0,
-        offset, length, stride);
     info.nativeBuffer = retainedRes;
     info.counterBuffer = retainedCounter;
-    info.elementStride = stride;
+    info.elementStride = bufStride;
     if (projection.token != 0ull) {
         flags |= d3d12_internal::ResourceAccessFlagBits(F::ProjectedBuffer);
         info.bindingToken = projection.token;
         info.titleBaseAddr = projection.titleVa;
         info.byteOffset = 0ull;
-        info.byteLength = length;
+        info.byteLength = bufLength;
     } else {
-        info.byteOffset = offset;
-        info.byteLength = length;
+        info.byteOffset = bufOffset;
+        info.byteLength = bufLength;
     }
     if (info.byteLength == 0ull) {
         flags |= d3d12_internal::ResourceAccessFlagBits(F::UnboundedSpan);
@@ -900,6 +921,25 @@ bool ScarlettDescriptorBridge::TrySnapshotTableMutationStamp(
         return false;
     }
     outStamp = span.heap->SnapshotTableMutationStamp(span.index, count);
+    return true;
+}
+
+bool ScarlettDescriptorBridge::TryInspectCpuMirrorBufferProjectionSrv(const CpuMirrorToken& token,
+    UINT64& outTitleVa, UINT64& outProjectionToken, UINT64& outSpanBytes,
+    D3D12_SHADER_RESOURCE_VIEW_DESC& desc, ComPtr<ID3D12Resource>& resource,
+    BufferSrvInspectStatus& outStatus) const noexcept
+{
+    outStatus = BufferSrvInspectStatus::NotBuffer;
+    const auto record = LookupCpuMirrorViewRecord(token);
+    if (!record) return false;
+    auto range = GetBufferProjectionRange(*record);
+    if (!range.spanBytes && record->kind == kCpuMirrorKindLazySrv) {
+        outStatus = InspectCpuMirrorBufferSrvEx(token, desc, resource, nullptr, &range);
+    }
+    if (!range.spanBytes) return false;
+    outTitleVa = range.titleVa;
+    outProjectionToken = range.token;
+    outSpanBytes = range.spanBytes;
     return true;
 }
 
@@ -2121,8 +2161,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                             ? BuildSlotBufferAccessFromUav(
                                                   nv.resource.Get(), nv.counter.Get(), nv.uav, emptySh, nv.projection)
                                             : BuildSlotBufferAccessFromSrv(
-                                                  nv.resource.Get(), nv.srv, emptySh, nv.projection, isHalfSlot,
-                                                  nv.umaBacking.begin != 0ull);
+                                                  nv.resource.Get(), nv.srv, emptySh, nv.projection, isHalfSlot);
                                         if (mappedVa) sInfo.textureTitleAddr = chunkViewAddrs[i];
                                         const bool isBufSrv = d3d12_internal::HasResourceAccessFlag(
                                             sInfo.flags, d3d12_internal::ResourceAccessFlags::ReadSrv);
@@ -2659,8 +2698,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                     } else {
                                         slotBufAccess = BuildSlotBufferAccessFromSrv(
                                             retainedRes.Get(), publishedSrvDesc, shadowEntry,
-                                            publishedProjection, isHalfSlot,
-                                            ovMatMeta.umaFallbackTitleVa != 0ull);
+                                            publishedProjection, isHalfSlot);
                                     }
                                 }
                                 if (mappedVa) slotBufAccess.textureTitleAddr = chunkViewAddrs[i];
@@ -3027,8 +3065,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                           publishedUavDesc, emptySh, slotNativeView->projection)
                                     : BuildSlotBufferAccessFromSrv(
                                           slotNativeView->resource.Get(), slotNativeView->srv, emptySh,
-                                          slotNativeView->projection, isHalfSlot,
-                                          slotNativeView->umaBacking.begin != 0ull);
+                                          slotNativeView->projection, isHalfSlot);
                                 if (mappedVa) sInfo.textureTitleAddr = chunkViewAddrs[i];
                                 const bool isBufSrv = d3d12_internal::HasResourceAccessFlag(
                                     sInfo.flags, d3d12_internal::ResourceAccessFlags::ReadSrv);
@@ -3210,8 +3247,12 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             static_cast<size_t>(SplitMix64(uint64_t{index})) & (DynamicTablePool::kActiveSrcSets - 1u);
         // Single source for the pre-scanned-span gate: candidate collection
         // (when the caller opted in via allowPreScannedTokenCmp) and the
-        // token comparison below must agree on it exactly.
-        const bool preScannedCmpUsable = halfViewRelSlots.empty() &&
+        // token comparison below must agree on it exactly. A caller span is
+        // trusted only with a caller-supplied stamp sampled before that
+        // span was scanned; mutBefore below then carries that pre-scan
+        // observation through candidate checks to the final revalidation.
+        const bool preScannedCmpUsable = initialMutStamp != nullptr &&
+            halfViewRelSlots.empty() &&
             preScannedTokens.size() >= clampedCount &&
             matchedHeap->mirrorXboxCpu_ && matchedHeap->cpuRanges_[0].Valid() &&
             index < matchedHeap->cpuRanges_[0].count &&
@@ -3238,10 +3279,11 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
         RangeRoProof matchedRoProof{};
         TableMutationStamp matchedMutStamp = mutBefore;
         UINT matchedWayCount = clampedCount;
-        // Stamp sampled immediately before the caller's pre-scanned span is
-        // trusted for token comparison; re-verified before publication
-        // below. A change means the snapshot may be stale and the caller
-        // must fresh-read instead of reusing it.
+        // The pre-scanned span is trusted only against the attempt-start
+        // stamp (mutBefore, sampled before the caller's scan); it is
+        // re-verified before publication below. Re-sampling here would
+        // legitimize writes that landed between the scan and this point,
+        // so a mismatch rejects reuse and the caller must fresh-read.
         TableMutationStamp snapshotMutStamp{};
         bool snapshotTokensUsed = false;
         bool matchedTokenCmp = false;
@@ -3379,7 +3421,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             const CpuMirrorToken* cmpTokens = nullptr;
             bool tokensReady = false;
             if (usePreScannedTokens) {
-                snapshotMutStamp = matchedHeap->SnapshotTableMutationStamp(index, clampedCount);
+                snapshotMutStamp = mutBefore;
                 snapshotTokensUsed = true;
                 cmpTokens = preScannedTokens.data();
                 tokensReady = true;
@@ -3468,6 +3510,18 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 : (!matchedHasNonToken || matchedHeap->SnapshotTableMutationStamp(index, matchedWayCount) == matchedMutStamp))
             : (matchedHeap->SnapshotTableMutationStamp(index, matchedWayCount) == matchedMutStamp &&
                matchedHeap->VerifyRangeRoProof(matchedRoProof, &postRoFail));
+        // One lazy observation serves both pending-VA conjuncts below; the
+        // lambda is invoked only where short-circuit evaluation reaches it.
+        bool pendingVaShardsChecked = false;
+        bool pendingVaShardsCurrent = false;
+        const auto isPendingVaShardsCurrent = [&]() noexcept {
+            if (!pendingVaShardsChecked) {
+                pendingVaShardsChecked = true;
+                pendingVaShardsCurrent =
+                    AreLeasePendingVaShardsCurrent(*existing.Get(), matchedPendingRawCount);
+            }
+            return pendingVaShardsCurrent;
+        };
         const bool stillValid =
             sourceStillValid && !existing->HasRetiredUmaBacking() &&
             (!matchedHasNonToken || DirectMirrorCacheEpoch() == epoch) &&
@@ -3475,9 +3529,9 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             (!(matchedHasPendingRaw || matchedHasDeferredTex) ||
              ((vaInvalidationEpoch_.load(std::memory_order_acquire) == invEpoch ||
                (!matchedHasDeferredTex && !matchedHasLazySlot && !matchedHasUnresolved &&
-                AreLeasePendingVaShardsCurrent(*existing.Get(), matchedPendingRawCount))) &&
+                isPendingVaShardsCurrent())) &&
               (!matchedHasPendingRaw || existing->activePendingRawPublications_.empty() ||
-               AreLeasePendingVaShardsCurrent(*existing.Get(), matchedPendingRawCount)))) &&
+               isPendingVaShardsCurrent()))) &&
             (!(matchedHasViewRecord || matchedHasPendingRaw) ||
              cpuMirrorRecordEvictionEpoch_.load(std::memory_order_acquire) == recEvictEpoch) &&
             (!matchedHasPendingRaw ||
@@ -4798,8 +4852,12 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 if (tokReadOk && tok.magic == kCpuMirrorTokenMagic) {
                     const uint8_t rawKind = UnpackKind(tok.kindAndGen);
                     CpuMirrorToken effTok = tok;
+                    // Pending resolution already returns the resolved record;
+                    // reuse it below instead of looking the same record up again.
+                    std::shared_ptr<const MirrorViewRecord> resolvedRecord;
                     const bool tokValid = !IsPendingRawToken(tok) ||
-                        (ResolvePendingRawToken(tok, true, effTok, nullptr) && effTok.magic == kCpuMirrorTokenMagic);
+                        (ResolvePendingRawToken(tok, true, effTok, nullptr, &resolvedRecord) &&
+                         effTok.magic == kCpuMirrorTokenMagic);
                     if (rawKind == kCpuMirrorKindCbv) {
                         slotVerified = true;
                     } else if (tokValid && mirrorStore) {
@@ -4807,7 +4865,9 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                         const uint32_t gen = UnpackGen(effTok.kindAndGen);
                         if (gen != 0u && (kind == kCpuMirrorKindSrv || kind == kCpuMirrorKindUav ||
                                           kind == kCpuMirrorKindLazySrv || kind == kCpuMirrorKindLazyUav)) {
-                            const auto rec = mirrorStore->Lookup(effTok.view.recordId, gen);
+                            const auto rec = resolvedRecord
+                                ? resolvedRecord
+                                : mirrorStore->Lookup(effTok.view.recordId, gen);
                             if (rec && rec->kind == kind && !rec->useDefaultDesc) {
                                 slotVerified = true;
                                 if (kind == kCpuMirrorKindSrv || kind == kCpuMirrorKindLazySrv) {
@@ -4991,7 +5051,12 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 ? *initialSnapshotStamp
                 : matchedHeap->SnapshotTableMutationStamp(index, clampedCount);
             if ((overflowsDirect || forceDynamicLease) && effectiveHalfViewRelSlots.empty()) {
-                fastMayUsePreScanned = halfViewRelSlots.empty() &&
+                // Without the caller's pre-scan stamp the span has no proof
+                // against writes between the scan and this attempt; treat it
+                // as unusable here and downstream, and fresh-read instead.
+                // preReadMutStamp is then only an attempt-start stamp.
+                fastMayUsePreScanned = initialSnapshotStamp != nullptr &&
+                    halfViewRelSlots.empty() &&
                     preScannedTokens.size() >= clampedCount &&
                     matchedHeap->mirrorXboxCpu_ && matchedHeap->cpuRanges_[0].Valid() &&
                     index < matchedHeap->cpuRanges_[0].count &&
@@ -5031,7 +5096,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 // the caller's scan, and a short span must never satisfy a
                 // clamped table. The fresh-read branch below ensures tokenBuf
                 // capacity before writing into it.
-                if (halfViewRelSlots.empty() && preScannedTokens.size() >= clampedCount &&
+                if (initialSnapshotStamp != nullptr && halfViewRelSlots.empty() &&
+                    preScannedTokens.size() >= clampedCount &&
                     matchedHeap->cpuRanges_[0].Valid() &&
                     index < matchedHeap->cpuRanges_[0].count &&
                     clampedCount <= matchedHeap->cpuRanges_[0].count - index) {

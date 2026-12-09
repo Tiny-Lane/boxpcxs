@@ -50,7 +50,7 @@ int RunPageDirectoryNativeOwner()
         return !!slot;
     };
     const auto counts = [](const std::shared_ptr<ScarlettVramBudget>& budget) {
-        return std::array<UINT64, 2>{budget->SnapshotPhysicalAccount().PoolBytes(
+        return std::array<UINT64, 2>{pc_compat::ScarlettVramBudgetTestAccess::SnapshotPhysicalAccount(*budget).PoolBytes(
             PhysicalMemoryPool::Bind, PhysicalMemoryPlace::Card), budget->SnapshotLiveSubBreakdown().intL1PageDirBytes};
     };
     ComPtr<ID3D12Resource> dirA, dirB;
@@ -106,7 +106,7 @@ int RunPageDirectoryRecyclerCharge()
     if (!budget->Account()) return kTestRcFail;
     ScarlettVramBudget::SetPrimaryInstance(budget);
     const auto charged = [&](UINT64 bytes) {
-        const auto snap = budget->SnapshotPhysicalAccount();
+        const auto snap = pc_compat::ScarlettVramBudgetTestAccess::SnapshotPhysicalAccount(*budget);
         return snap.PoolBytes(PhysicalMemoryPool::Upload, PhysicalMemoryPlace::Pc) == bytes &&
                snap.TotalBytes(PhysicalMemoryPlace::Pc) == bytes &&
                snap.TotalBytes(PhysicalMemoryPlace::Card) == 0ull;
@@ -240,7 +240,7 @@ int RunOneShotUmaStagingCharge()
         return kTestRcFail;
     }
     const auto accountMatches = [&](UINT64 bytes) {
-        const auto snap = budget->SnapshotPhysicalAccount();
+        const auto snap = pc_compat::ScarlettVramBudgetTestAccess::SnapshotPhysicalAccount(*budget);
         return snap.PoolBytes(PhysicalMemoryPool::Upload, PhysicalMemoryPlace::Pc) == bytes &&
                snap.ConsumerBytes(PhysicalBackingConsumer::Staging, PhysicalMemoryPlace::Pc) == bytes &&
                snap.TotalBytes(PhysicalMemoryPlace::Pc) == bytes &&
@@ -301,7 +301,7 @@ int RunNativeReadbackStagingCharge()
         ScarlettVramBudget::SetPrimaryInstance(prior);
     });
     const auto charged = [&](UINT64 bytes) {
-        const auto snap = budget->SnapshotPhysicalAccount();
+        const auto snap = pc_compat::ScarlettVramBudgetTestAccess::SnapshotPhysicalAccount(*budget);
         return snap.PoolBytes(PhysicalMemoryPool::Upload, PhysicalMemoryPlace::Pc) == bytes &&
                snap.TotalBytes(PhysicalMemoryPlace::Pc) == bytes &&
                snap.TotalBytes(PhysicalMemoryPlace::Card) == 0ull &&
@@ -1097,7 +1097,7 @@ int RunGpuWrittenPreservationAndReadbackSelfEpoch()
     }
     HANDLE fenceEvt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!fenceEvt) return 1;
-    struct EvtGuard { HANDLE h; ~EvtGuard() { if (h) CloseHandle(h); } } evtGuard{fenceEvt};
+    test_fixtures::ScopedHandle evtGuard{fenceEvt};
 
     // 6 MiB (> kWholeBufferSyncCapBytes = 4 MiB) uses per-64KiB-block partial-range tracking.
     constexpr UINT64 kBigBufBytes = 6ull * 1024ull * 1024ull;
@@ -1268,7 +1268,7 @@ int RunDeferredGpuWriteAndLargeRingReclaim()
     ComPtr<ID3D12CommandQueue> queue;
     ComPtr<ID3D12Fence> fence;
     HANDLE fenceEvt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    struct EvtGuard { HANDLE h; ~EvtGuard() { if (h) CloseHandle(h); } } evtGuard{fenceEvt};
+    test_fixtures::ScopedHandle evtGuard{fenceEvt};
     if (!fenceEvt ||
         FAILED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(queue.GetAddressOf()))) ||
         FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf())))) {

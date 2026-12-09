@@ -586,9 +586,14 @@ bool ScarlettDescriptorBridge::RecordUavShadowSyncImpl(
         b.Transition.StateAfter = after;
         list->ResourceBarrier(1u, &b);
     };
-    auto retainBoth = [&](ID3D12Resource* extra = nullptr) noexcept {
+    // Recorded commands must never reference a resource whose keep-alive
+    // registration failed. Callers reserve capacity before recording (see
+    // reserveKeepAlive at each recording branch) and propagate a false
+    // return; a null container only suffices for src/shadow, which the
+    // entry itself holds, never for the local staging buffer.
+    auto retainBoth = [&](ID3D12Resource* extra = nullptr) noexcept -> bool {
         if (!outKeepAlive) {
-            return;
+            return extra == nullptr;
         }
         try {
             outKeepAlive->push_back(entry.shadowResource);
@@ -596,7 +601,22 @@ bool ScarlettDescriptorBridge::RecordUavShadowSyncImpl(
             if (extra) {
                 outKeepAlive->emplace_back(extra);
             }
+            return true;
         } catch (const std::bad_alloc&) {
+            cpuMirrorStats_.uavShadowRetainFailures.fetch_add(1ull, std::memory_order_relaxed);
+            return false;
+        }
+    };
+    auto reserveKeepAlive = [&](size_t extra) noexcept -> bool {
+        if (!outKeepAlive) {
+            return true;
+        }
+        try {
+            outKeepAlive->reserve(outKeepAlive->size() + extra);
+            return true;
+        } catch (const std::bad_alloc&) {
+            cpuMirrorStats_.uavShadowRetainFailures.fetch_add(1ull, std::memory_order_relaxed);
+            return false;
         }
     };
 
@@ -660,6 +680,9 @@ bool ScarlettDescriptorBridge::RecordUavShadowSyncImpl(
                 list->ResourceBarrier(count, barriers);
             }
         };
+        if (!reserveKeepAlive(2u)) {
+            return false;
+        }
         if (isPreSync) {
             emitTransitionPair(srcIsUploadHeap ? nullptr : srcRes, sourceCurrentState, D3D12_RESOURCE_STATE_COPY_SOURCE,
                                shadowRes, shadowCurrentState, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -683,8 +706,7 @@ bool ScarlettDescriptorBridge::RecordUavShadowSyncImpl(
             emitTransitionPair(shadowRes, D3D12_RESOURCE_STATE_COPY_SOURCE, shadowCurrentState,
                                srcRes, D3D12_RESOURCE_STATE_COPY_DEST, sourceCurrentState);
         }
-        retainBoth();
-        return true;
+        return retainBoth();
     }
     if (srcDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
         shadowDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
@@ -719,6 +741,11 @@ bool ScarlettDescriptorBridge::RecordUavShadowSyncImpl(
             return false;
         }
         // Mips are contiguous within each array slice, not across slices.
+        // Reserve for every slice before recording the first one so a later
+        // slice cannot fail registration after earlier slices were recorded.
+        if (!reserveKeepAlive(2u * static_cast<size_t>(entry.arraySliceCount))) {
+            return false;
+        }
         UavShadowEntry slice = entry;
         slice.arraySliceCount = 1u;
         for (UINT i = 0u; i < entry.arraySliceCount; ++i) {
@@ -814,6 +841,15 @@ bool ScarlettDescriptorBridge::RecordUavShadowSyncImpl(
             // can require stricter row alignment than the color twin.
             // Parallel command lists can record in a different order from submission.
             // The submission retains this allocation through both copies.
+            // The staging buffer is local to this call, so recording requires
+            // a keep-alive container with reserved registration capacity.
+            if (!outKeepAlive) {
+                cpuMirrorStats_.uavShadowRetainFailures.fetch_add(1ull, std::memory_order_relaxed);
+                return false;
+            }
+            if (!reserveKeepAlive(3u)) {
+                return false;
+            }
             ComPtr<ID3D12Resource> stagingBuf = CreateStencilCopyStagingBuffer(srcTotalBytes);
             if (!stagingBuf) {
                 return false;
@@ -865,8 +901,7 @@ bool ScarlettDescriptorBridge::RecordUavShadowSyncImpl(
                 }
                 GpuWrittenResourceTracker::Instance().MarkWritten(srcRes, 0ull, UINT64_MAX);
             }
-            retainBoth(stagingBuf.Get());
-            return true;
+            return retainBoth(stagingBuf.Get());
         }
     }
 
@@ -899,6 +934,9 @@ bool ScarlettDescriptorBridge::RecordUavShadowSyncImpl(
     shLoc.pResource = shadowRes;
     shLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     shLoc.SubresourceIndex = entry.shadowSubresource;
+    if (!reserveKeepAlive(2u)) {
+        return false;
+    }
     if (isPreSync) {
         emitTransition(srcRes, entry.subresource, sourceCurrentState, D3D12_RESOURCE_STATE_COPY_SOURCE);
         emitTransition(shadowRes, entry.shadowSubresource, shadowCurrentState, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -916,8 +954,7 @@ bool ScarlettDescriptorBridge::RecordUavShadowSyncImpl(
             ScarlettDepthPlaneBlitPass::RecordSinglePlaneCopyTelemetry();
         }
     }
-    retainBoth();
-    return true;
+    return retainBoth();
 }
 
 void ScarlettDescriptorBridge::TrackDeferredVaSlot(UINT64 titleVa, uint64_t heapId, UINT slot,

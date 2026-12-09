@@ -95,9 +95,8 @@ void UmaTextureMetaByNativeCache::EraseIfMatch(UINT64 ownerEpoch, const ID3D12Re
     }
 }
 
-bool ShouldUseFullUmaTextureDigest(UINT64 totalBytes, DXGI_FORMAT scarlettFmt, bool isPinned, bool alreadyUploaded) noexcept
+bool ShouldUseFullUmaTextureDigest(UINT64 totalBytes, DXGI_FORMAT scarlettFmt, bool isPinned) noexcept
 {
-    static_cast<void>(alreadyUploaded);
     if (totalBytes <= 256ull * 1024ull) return true;
     return totalBytes <= 4ull * 1024ull * 1024ull &&
            (scarlettFmt == DXGI_FORMAT_R8_UNORM || (isPinned && scarlettFmt == DXGI_FORMAT_A8_UNORM));

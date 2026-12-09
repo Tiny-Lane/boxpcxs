@@ -251,10 +251,8 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetScissorRectsX(ScarlettCommandList
             if (values[i].bottom < values[i].top) values[i].bottom = values[i].top;
         }
         self->scissorStateSet = true;
-        self->hasLastScissor = count > 0;
         self->lastScissorCount = count;
         if (count > 0) {
-            self->lastScissor = values[0];
             for (UINT i = 0; i < count; ++i) {
                 self->lastScissors[i] = values[i];
             }
@@ -305,10 +303,8 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetViewportsX(ScarlettCommandList* s
             }
         }
         self->viewportStateSet = true;
-        self->hasLastViewport = count > 0;
         self->lastViewportCount = count;
         if (count > 0) {
-            self->lastViewport = values[0];
             for (UINT i = 0; i < count; ++i) {
                 self->lastViewports[i] = values[i];
             }

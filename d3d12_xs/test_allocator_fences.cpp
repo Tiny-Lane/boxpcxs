@@ -97,7 +97,7 @@ bool TestDxgiPollEpoch() {
             &provider};
         ScarlettVramBudget budget;
         budget.Initialize(config);
-        const UINT64 initialLooks = budget.SnapshotEventCounters(false).looks;
+        const UINT64 initialLooks = pc_compat::ScarlettVramBudgetTestAccess::SnapshotEventCounters(budget, false).looks;
         if (!reinitialize && !budget.MayPlaceInL1(32ull * kMiB)) return false;
         budget.BeginFrame(1ull);
         bool firstPublished = false;
@@ -138,7 +138,7 @@ bool TestDxgiPollEpoch() {
         other.join();
 
         const auto calls = provider.calls.load(std::memory_order_relaxed);
-        const auto newLooks = budget.SnapshotEventCounters(false).looks - initialLooks;
+        const auto newLooks = pc_compat::ScarlettVramBudgetTestAccess::SnapshotEventCounters(budget, false).looks - initialLooks;
         if (!otherCompletedWhilePending || newLooks != 1ull) return false;
         if (reinitialize) {
             return calls == 3u && !firstPublished && budget.QueryCardFigures(false).usedBytes == 7ull * kGiB;

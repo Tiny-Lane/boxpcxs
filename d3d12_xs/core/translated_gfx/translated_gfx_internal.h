@@ -178,10 +178,6 @@ void TraceGeometryDrawCoverage(const TranslatedResolvers& state) noexcept;
 
 struct BuiltinProviderScratch {
     std::array<D3D12_VERTEX_BUFFER_VIEW, D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> vbViews{};
-    std::shared_ptr<const pc_compat::translated_shader_cache::StrideBuffer> zeroStrideHold;
-    const ScarlettCommandList* zeroStrideList = nullptr;
-    UINT64 zeroStrideGen = 0ull;
-    ID3D12Device* zeroStrideDev = nullptr;
     const ScarlettCommandList* liveStrideList = nullptr;
     UINT64 liveStrideGen = 0ull;
     const pc_compat::ScarlettDescriptorBridge* liveStrideBridge = nullptr;
@@ -370,10 +366,10 @@ bool PrepareTranslatedGraphicsState(
     ID3D12DescriptorHeap* boundViewHeap,
     TranslatedGraphicsReadyState& outReady,
     const char** outReason) noexcept;
-void MarkCrossFormatAliasSourcesAfterGfxDraw(
+void CaptureExposureRtv(
     ScarlettCommandList& list,
-    const pc_compat::translated_shader_cache::TranslatedGraphicsPlan& plan,
-    const TranslatedResolvers& resolvers) noexcept;
+    const std::array<uint8_t, 32u>& shader,
+    ID3D12PipelineState* pso) noexcept;
 void MarkCrossFormatAliasSourcesAfterGfxDraw(
     ScarlettCommandList& list,
     const pc_compat::translated_shader_cache::TranslatedGraphicsPlan& plan,

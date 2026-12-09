@@ -1,4 +1,5 @@
 #include "../integration/uma_coherency_common.h"
+#include "../fixtures/device_fixture.h"
 #include "../../memory/resource_alias_manager.h"
 #include "../../srv_backing/srv_backing_formats.h"
 
@@ -33,7 +34,7 @@ int RunAliasNativeCharge()
         return ReturnTestBlocked("H08 source buffer unavailable");
     auto& aliases = memory::ResourceAliasManager::Instance();
     const auto counts = [&]() {
-        return std::array<UINT64, 2>{budget->SnapshotPhysicalAccount().PoolBytes(
+        return std::array<UINT64, 2>{pc_compat::ScarlettVramBudgetTestAccess::SnapshotPhysicalAccount(*budget).PoolBytes(
             PhysicalMemoryPool::Bind, PhysicalMemoryPlace::Card),
             budget->SnapshotLiveSubBreakdown().intL1AliasMgrBytes};
     };
@@ -146,7 +147,7 @@ int RunAliasBufferFootprint()
     if (!registry->ResolveAny(va, resolved) || !resolved.native || !resolved.exactBase)
         return kTestRcFail;
     const auto counts = [&]() {
-        return std::array<UINT64, 2>{budget->SnapshotPhysicalAccount().PoolBytes(
+        return std::array<UINT64, 2>{pc_compat::ScarlettVramBudgetTestAccess::SnapshotPhysicalAccount(*budget).PoolBytes(
             PhysicalMemoryPool::Bind, PhysicalMemoryPlace::Card), budget->SnapshotLiveSubBreakdown().intL1AliasMgrBytes};
     };
     const auto nativeDesc = resolved.native->GetDesc();
@@ -205,8 +206,8 @@ int RunTwinAllocationOwner()
     };
     if (!create(a, first) || !create(b, second)) return kTestRcFail;
     const auto counts = [&]() {
-        return std::array<UINT64, 2>{a->SnapshotPhysicalAccount().PoolBytes(
-            PhysicalMemoryPool::Bind, PhysicalMemoryPlace::Card), b->SnapshotPhysicalAccount().PoolBytes(
+        return std::array<UINT64, 2>{pc_compat::ScarlettVramBudgetTestAccess::SnapshotPhysicalAccount(*a).PoolBytes(
+            PhysicalMemoryPool::Bind, PhysicalMemoryPlace::Card), pc_compat::ScarlettVramBudgetTestAccess::SnapshotPhysicalAccount(*b).PoolBytes(
             PhysicalMemoryPool::Bind, PhysicalMemoryPlace::Card)};
     };
     const auto expected = first.twin->GetDesc();
@@ -727,10 +728,7 @@ int RunRootBufferScatterViewsAndRefresh()
     ComPtr<ID3D12GraphicsCommandList> list;
     ComPtr<ID3D12Fence> fence;
     HANDLE fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    struct EventGuard {
-        HANDLE h = nullptr;
-        ~EventGuard() { if (h) CloseHandle(h); }
-    } eventGuard{fenceEvent};
+    test_fixtures::ScopedHandle eventGuard{fenceEvent};
     if (!fenceEvent ||
         FAILED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(queue.GetAddressOf()))) ||
         FAILED(device->CreateCommandAllocator(qd.Type, IID_PPV_ARGS(alloc.GetAddressOf()))) ||
@@ -768,8 +766,7 @@ int RunRootBufferScatterViewsAndRefresh()
         queue->ExecuteCommandLists(1u, lists);
         ++fenceVal;
         if (FAILED(queue->Signal(fence.Get(), fenceVal)) ||
-            FAILED(fence->SetEventOnCompletion(fenceVal, fenceEvent)) ||
-            WaitForSingleObject(fenceEvent, 10000u) != WAIT_OBJECT_0) {
+            FAILED(pc_compat::WaitForFenceProgress(fence.Get(), fenceVal, 10000u, device.Get()))) {
             return false;
         }
         void* mapped = nullptr;
@@ -794,10 +791,7 @@ int RunRootBufferScatterViewsAndRefresh()
     if (!section) {
         return 1;
     }
-    struct SectionGuard {
-        HANDLE h = nullptr;
-        ~SectionGuard() { if (h) CloseHandle(h); }
-    } sectionGuard{section};
+    test_fixtures::ScopedHandle sectionGuard{section};
 
     // Reserve a 4 MiB-aligned placeholder so view 64 lands cleanly on a 4 MiB boundary.
     MEM_ADDRESS_REQUIREMENTS addrReq{};
@@ -1436,14 +1430,7 @@ int RunRootRefreshAndOverlappingAliases(bool rootLookupOnly = false)
         if (FAILED(list->Close())) return false;
         queue->ExecuteCommandLists(1u, lists);
         if (FAILED(queue->Signal(fence.Get(), fenceValue))) return false;
-        HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        if (!done) return false;
-        bool completed = fence->GetCompletedValue() >= fenceValue;
-        if (!completed && SUCCEEDED(fence->SetEventOnCompletion(fenceValue, done))) {
-            completed = WaitForSingleObject(done, 5000u) == WAIT_OBJECT_0;
-        }
-        CloseHandle(done);
-        if (!completed || FAILED(device->GetDeviceRemovedReason())) return false;
+        if (FAILED(pc_compat::WaitForFenceProgress(fence.Get(), fenceValue, 5000u, device.Get()))) return false;
         void* actual = nullptr;
         const D3D12_RANGE bytes{0u, expected.size_bytes()};
         if (FAILED(aliasReadback->Map(0u, &bytes, &actual)) || !actual) return false;
@@ -2010,7 +1997,7 @@ int RunRootPoolMemMappedSplitAndEviction()
             HANDLE sec = CreateFileMappingW(
                 INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0u,
                 static_cast<DWORD>(4u * kViewBytes), nullptr);
-            struct SecGuardH { HANDLE h = nullptr; ~SecGuardH() { if (h) CloseHandle(h); } } secGuard{sec};
+            test_fixtures::ScopedHandle secGuard{sec};
             if (!sec) return 2;
 
             MEM_ADDRESS_REQUIREMENTS addrReq{};

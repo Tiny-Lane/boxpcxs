@@ -36,6 +36,8 @@ using physical_budget::ResourceBudgetClassName;
 using physical_budget::ResourceClassBreakdown;
 using physical_budget::ShouldReleaseEmptySubHeap;
 
+struct ScarlettVramBudgetTestAccess;
+
 // Unified Physical Heap Budget Manager for Scarlett-to-PC D3D12 translation.
 //
 // Combines true-physical accounting (COM SetPrivateDataInterface leases +
@@ -183,7 +185,6 @@ public:
         UINT64 budgetPlacedTexHeapBytes = 0ull;
         bool gpuUploadHeapSupported = false;
     };
-    using VramBudgetSnapshot = Stats;
 
     using ReclaimCallback = void (*)(void* ctx, UINT64 targetKeptCacheBytes, bool l0Pressure);
 
@@ -273,7 +274,6 @@ public:
     // Tiered WDDM residency priority helpers (P08). Controlled only by the
     // startup-latched PC_COMPAT_D3D12_RESIDENCY_PRIORITY environment variable
     // (default enabled; set 0 to disable); there is no runtime override.
-    [[nodiscard]] bool IsResidencyPriorityActive() const noexcept;
     HRESULT ApplyResidencyPriority(
         ID3D12Device* device,
         ID3D12Pageable* pageable,
@@ -311,9 +311,6 @@ public:
     // Event telemetry for kept-cache drops.
     void RecordKeptCacheDropped(UINT64 count, UINT64 bytes) noexcept;
 
-    [[nodiscard]] PhysicalMemorySnapshot SnapshotPhysicalAccount() const noexcept;
-    [[nodiscard]] BudgetEventCounters SnapshotEventCounters(bool reset = false) const noexcept;
-
     // Clean, concise telemetry line for telemetry.txt (reports unified target,
     // dxgiLocal, 4-class breakdown, and Card vs Pc pool totals).
     bool FormatTelemetrySummary(
@@ -334,6 +331,7 @@ public:
     bool IsSrvCacheUnderPressure() const;
     bool IsNonLocalUnderPressure(UINT64 upcomingL0Bytes = 0ull) const;
     SmoothColdTrimPlan ComputeSmoothColdTrimPlan() const;
+    SmoothColdTrimPlan ComputeSmoothColdTrimPlan(CardBudgetFigures& outFigures) const;
 
     // Pool-accounting adapters wired into PhysicalMemoryAccount. Charge a native
     // allocation through either its lease or its physical Record* callbacks.
@@ -460,9 +458,10 @@ public:
 
     // Telemetry snapshots.
     Stats SnapshotStats() const;
-    VramBudgetSnapshot GetSnapshot() const;
 
 private:
+    friend struct ScarlettVramBudgetTestAccess;
+
     HRESULT SetNativeResidencyPriority(
         ID3D12Device* device,
         ID3D12Pageable* pageable,
@@ -476,6 +475,9 @@ private:
     }
 
     bool RefreshMemoryInfoImpl(bool force) const;
+    [[nodiscard]] bool IsResidencyPriorityActive() const noexcept;
+    [[nodiscard]] PhysicalMemorySnapshot SnapshotPhysicalAccount() const noexcept;
+    [[nodiscard]] BudgetEventCounters SnapshotEventCounters(bool reset = false) const noexcept;
     TelemetrySnapshot CaptureTelemetry() const;
     CardBudgetFigures BuildFiguresFromSnapshot(const TelemetrySnapshot& snap) const noexcept;
     UINT64 EffectiveKeptLimitOverrideBytes() const noexcept;
@@ -500,28 +502,37 @@ private:
         const TelemetrySnapshot& snap,
         const CardBudgetFigures& fig) noexcept;
     static UINT64 ComputeDynamicDirectUploadMaxFromSnapshot(
-        const TelemetrySnapshot& snap,
-        const CardBudgetFigures& fig) noexcept;
-    static UINT64 ComputeDynamicBarStagingBudgetFromSnapshot(
-        const TelemetrySnapshot& snap,
-        const CardBudgetFigures& fig) noexcept;
-    static UINT64 ComputeDynamicBarCopyMaxFromSnapshot(
-        const TelemetrySnapshot& snap,
         const CardBudgetFigures& fig,
+        UINT64 uploadHeadroomBytes,
+        UINT64 localPressurePercent) noexcept;
+    static UINT64 ComputeDynamicBarStagingBudgetFromSnapshot(
+        const CardBudgetFigures& fig,
+        UINT64 uploadHeadroomBytes,
+        bool nonLocalPressured) noexcept;
+    static UINT64 ComputeDynamicBarCopyMaxFromSnapshot(
+        const CardBudgetFigures& fig,
+        UINT64 uploadHeadroomBytes,
+        bool nonLocalPressured,
         UINT64 slabBytes) noexcept;
     static UINT64 ComputeDynamicLargeBufferSpillFromSnapshot(
         const TelemetrySnapshot& snap,
-        const CardBudgetFigures& fig) noexcept;
+        const CardBudgetFigures& fig,
+        UINT64 availableLocalHeadroomBytes) noexcept;
     static UINT64 ComputeDynamicStagingTrimThresholdFromSnapshot(
         const TelemetrySnapshot& snap,
         const CardBudgetFigures& fig) noexcept;
     static UINT64 ComputeDynamicStagingTrimTargetFromSnapshot(
         const TelemetrySnapshot& snap,
-        const CardBudgetFigures& fig) noexcept;
+        const CardBudgetFigures& fig,
+        UINT64 stagingTrimThresholdBytes,
+        bool l0Pressured) noexcept;
     static DynamicBudgetThresholds ComputeDynamicBudgetThresholdsFromSnapshot(
         const TelemetrySnapshot& snap,
         const CardBudgetFigures& fig,
         UINT64 barSlabBytes) noexcept;
+    SmoothColdTrimPlan ComputeSmoothColdTrimPlanFromSnapshot(
+        const TelemetrySnapshot& snap,
+        const CardBudgetFigures& fig) const;
     static bool IsL0UnderPressureFromSnapshot(
         const TelemetrySnapshot& snap,
         const CardBudgetFigures& fig,
@@ -658,6 +669,26 @@ private:
 };
 
 using AdapterMemoryConfig = ScarlettVramBudget::AdapterMemoryConfig;
-using VramBudgetSnapshot = ScarlettVramBudget::VramBudgetSnapshot;
+
+// Test-only access to the budget snapshots and predicate that have no
+// production readers outside ScarlettVramBudget itself.
+struct ScarlettVramBudgetTestAccess {
+    [[nodiscard]] static bool IsResidencyPriorityActive(const ScarlettVramBudget& budget) noexcept
+    {
+        return budget.IsResidencyPriorityActive();
+    }
+
+    [[nodiscard]] static PhysicalMemorySnapshot SnapshotPhysicalAccount(
+        const ScarlettVramBudget& budget) noexcept
+    {
+        return budget.SnapshotPhysicalAccount();
+    }
+
+    [[nodiscard]] static BudgetEventCounters SnapshotEventCounters(
+        const ScarlettVramBudget& budget, bool reset = false) noexcept
+    {
+        return budget.SnapshotEventCounters(reset);
+    }
+};
 
 }  // namespace pc_compat
