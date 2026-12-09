@@ -335,8 +335,6 @@ CacheTrimDecision ScarlettVramBudget::ComputeKeptCacheTrimDecision(
     if (envOverride.set && envOverride.bytes == 0ull) {
         CacheTrimDecision d{};
         d.keptCapBytes = 0ull;
-        d.excessOverCapBytes = currentKeptBytes;
-        d.pressureAskBytes = fig.CacheReclaimAskBytes();
         d.totalDropBytes = currentKeptBytes;
         d.targetKeptBytes = 0ull;
         d.shouldTrimKept = (currentKeptBytes > 0ull);
@@ -1776,7 +1774,6 @@ CacheTrimDecision ScarlettVramBudget::ComputeCacheTrimFromFigures(
     if (!fig.valid) {
         // Without a reported card budget, keep nothing in the unreferenced cache.
         d.keptCapBytes = 0ull;
-        d.excessOverCapBytes = currentKeptBytes;
         d.totalDropBytes = currentKeptBytes;
         d.targetKeptBytes = 0ull;
         d.shouldTrimKept = (currentKeptBytes > 0ull);
@@ -1784,21 +1781,22 @@ CacheTrimDecision ScarlettVramBudget::ComputeCacheTrimFromFigures(
     }
 
     d.keptCapBytes = fig.KeptCacheLimitBytes(explicitKeptOverrideBytes);
-    d.excessOverCapBytes = SatSubU64(currentKeptBytes, d.keptCapBytes);
-    d.pressureAskBytes = fig.CacheReclaimAskBytes();
+    const UINT64 excessOverCapBytes = SatSubU64(currentKeptBytes, d.keptCapBytes);
+    const UINT64 pressureAskBytes = fig.CacheReclaimAskBytes();
 
     const UINT64 remainingAfterCap = (std::min)(currentKeptBytes, d.keptCapBytes);
     const UINT64 freeAfterCap = SatAddU64(
         SatAddU64(currentStreamedFreeBytes, goingBytes),
-        d.excessOverCapBytes);
-    if (d.pressureAskBytes > freeAfterCap) {
-        const UINT64 deficit = d.pressureAskBytes - freeAfterCap;
-        d.extraToDropBytes = (std::min)(remainingAfterCap, deficit);
+        excessOverCapBytes);
+    UINT64 extraToDropBytes = 0ull;
+    if (pressureAskBytes > freeAfterCap) {
+        const UINT64 deficit = pressureAskBytes - freeAfterCap;
+        extraToDropBytes = (std::min)(remainingAfterCap, deficit);
     }
 
     d.totalDropBytes = (std::min)(
         currentKeptBytes,
-        SatAddU64(d.excessOverCapBytes, d.extraToDropBytes));
+        SatAddU64(excessOverCapBytes, extraToDropBytes));
     d.targetKeptBytes = SatSubU64(currentKeptBytes, d.totalDropBytes);
     d.shouldTrimKept = (d.totalDropBytes > 0ull);
     d.shouldReleaseEmptySubHeaps = fig.IsVramTight() || fig.IsOverTarget();

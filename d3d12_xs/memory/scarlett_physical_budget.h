@@ -458,9 +458,6 @@ struct CardBudgetFigures {
 // Actionable Class::Cache trim decision for kept mip/texture caches and empty sub-heaps.
 struct CacheTrimDecision {
     UINT64 keptCapBytes = 0ull;       // clamp(target / 24, 128..512 MiB) or override
-    UINT64 excessOverCapBytes = 0ull; // sat_sub(currentKeptBytes, keptCapBytes)
-    UINT64 pressureAskBytes = 0ull;   // sat_sub(used + reserve, target)
-    UINT64 extraToDropBytes = 0ull;   // sat_sub(pressureAskBytes, streamedFree + going)
     UINT64 totalDropBytes = 0ull;     // kept bytes to drop (strictly unreferenced kept cache)
     UINT64 targetKeptBytes = 0ull;    // desired kept bytes after trimming
     bool shouldTrimKept = false;
