@@ -143,6 +143,46 @@ inline HRESULT CreateEmptyClosedList(
     return outList->Close();
 }
 
+// Mirrors queue_exec_present.cpp TryPublishDeferredCompletionQword: production
+// gate IsWritableCompletionQword, SEH-protected QWORD write, and TLS cache
+// invalidation on fault. That function is translation-unit private, so the
+// oracle binds the same publish semantics through
+// DeferredCompletionOptions::publishWrite; batch completion, status
+// propagation, and publication remain production ScarlettCommandSubmission
+// code. The counters record which rejection branch fired on the publishing
+// thread (cold gate reject vs stale-cache SEH fault) as flow evidence.
+inline std::atomic<uint64_t> g_oraclePublishOkCount{0};
+inline std::atomic<uint64_t> g_oraclePublishGateRejectCount{0};
+inline std::atomic<uint64_t> g_oraclePublishFaultCount{0};
+inline std::atomic<bool> g_oraclePublishCacheClearedAfterFault{false};
+
+__declspec(noinline) inline bool OraclePublishDeferredQwordFastGate(UINT64 resolvedAddress, UINT64 value) noexcept
+{
+    if (!pc_compat::d3d12_internal::IsWritableCompletionQword(resolvedAddress)) {
+        pc_compat::sync_diag::Note(pc_compat::sync_diag::PublishWrite, resolvedAddress, value, 64u, 0u);
+        g_oraclePublishGateRejectCount.fetch_add(1ull, std::memory_order_relaxed);
+        return false;
+    }
+    __try {
+        *reinterpret_cast<volatile UINT64*>(static_cast<UINT_PTR>(resolvedAddress)) = value;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        pc_compat::d3d12_internal::InvalidateWritableCompletionCache(resolvedAddress);
+        auto* const cache = pc_compat::d3d12_internal::ThreadWritableCompletionCache(false);
+        bool cleared = true;
+        if (cache) {
+            const auto* const entry =
+                &cache[pc_compat::d3d12_internal::WritableCompletionCacheIndex(resolvedAddress)];
+            cleared = entry->regionBase == 0ull && entry->regionEnd == 0ull && entry->hitsRemaining == 0u;
+        }
+        g_oraclePublishCacheClearedAfterFault.store(cleared, std::memory_order_release);
+        g_oraclePublishFaultCount.fetch_add(1ull, std::memory_order_relaxed);
+        return false;
+    }
+    pc_compat::sync_diag::Note(pc_compat::sync_diag::PublishWrite, resolvedAddress, value, 64u, 1u);
+    g_oraclePublishOkCount.fetch_add(1ull, std::memory_order_relaxed);
+    return true;
+}
+
 } // namespace detail
 
 // ---------------------------------------------------------------------------
@@ -528,6 +568,274 @@ inline pc_compat::test_runner::CaseResult RunC06ConcurrentRemapAndVirtualProtect
     }
     if (*reinterpret_cast<const volatile UINT64*>(pageB) != kRemappedCanary) {
         return CaseResult::Fail("Stale in-flight writeback overwrote remapped canary memory");
+    }
+
+    // Parts D-F: real queue completion flow (production ScarlettCommandSubmission
+    // batch completion, deferred publish binding, publication status) observed
+    // through batch HRESULT, publication fence/status, landed memory values,
+    // publish-branch counters, cache epoch, and submission soundness counters.
+    struct CompletionPageGuard {
+        void* p = nullptr;
+        ~CompletionPageGuard() noexcept { if (p) ::VirtualFree(p, 0u, MEM_RELEASE); }
+    };
+    auto submitSyncCompletionWrites = [&](std::span<const pc_compat::DeferredCompletionWrite64> writes,
+                                          HRESULT& outHr, HRESULT& outStatus, UINT64& outPubCompleted) -> bool {
+        ComPtr<ID3D12Fence> pubFence;
+        if (FAILED(dev->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(pubFence.GetAddressOf()))) || !pubFence) {
+            return false;
+        }
+        auto status = std::make_shared<std::atomic<HRESULT>>(S_OK);
+        pc_compat::DeferredCompletionOptions syncOpts{};
+        syncOpts.writes = writes;
+        syncOpts.publishWrite = &detail::OraclePublishDeferredQwordFastGate;
+        syncOpts.publication = {pubFence, 1ull, status};
+        syncOpts.onGpuComplete = pc_compat::CompletionCallback::Create(
+            [](HRESULT st) noexcept -> HRESULT { return st; });
+        syncOpts.waitForCpuVisibility = true;
+        ID3D12CommandList* syncRawList = list.Get();
+        UINT64 submittedValue = 0ull;
+        outHr = sub.ExecuteWithCompletion(1u, &syncRawList, std::move(syncOpts), &submittedValue);
+        outStatus = status->load(std::memory_order_acquire);
+        outPubCompleted = pubFence->GetCompletedValue();
+        return submittedValue != 0ull;
+    };
+
+    // Part D: external VirtualProtect to PAGE_READONLY after TLS cache preheat, with
+    // no writable-completion cache epoch bump. A stale hot cache may return true from
+    // the gate; write safety must still hold via cold VirtualQuery reject or the SEH
+    // fault path, the batch must report ERROR_WRITE_FAULT, nothing may land in the
+    // read-only page, and a later write must succeed after protection restore.
+    {
+        void* const pageD = ::VirtualAlloc(nullptr, 65536u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!pageD) {
+            return CaseResult::Fail("VirtualAlloc failed in C06 completion protection oracle (Part D)");
+        }
+        CompletionPageGuard guardD{pageD};
+        const UINT64 vaD = static_cast<UINT64>(reinterpret_cast<uintptr_t>(pageD));
+        constexpr UINT64 kWarmVal = 0xA0A0A0A0A0A0A001ull;
+        constexpr UINT64 kBlockedVal = 0xBAD0BAD0BAD0BAD1ull;
+        constexpr UINT64 kRecoveredVal = 0xA0A0A0A0A0A0A002ull;
+        *reinterpret_cast<volatile UINT64*>(pageD) = 0xD00DD00DD00DD00Dull;
+        // Setup only: preheat the calling-thread TLS cache through the production gate.
+        if (!FastQueryWritableCompletionQword(vaD)) {
+            return CaseResult::Fail("FastQuery preheat rejected writable page in C06 Part D");
+        }
+        {
+            const pc_compat::DeferredCompletionWrite64 warmWrite{vaD, kWarmVal};
+            const uint64_t okBeforeWarm = detail::g_oraclePublishOkCount.load(std::memory_order_relaxed);
+            HRESULT hrD = E_FAIL;
+            HRESULT statusD = E_FAIL;
+            UINT64 pubD = 0ull;
+            const bool submittedD = submitSyncCompletionWrites(
+                std::span<const pc_compat::DeferredCompletionWrite64>(&warmWrite, 1u), hrD, statusD, pubD);
+            if (!submittedD || hrD != S_OK || statusD != S_OK || pubD < 1ull ||
+                detail::g_oraclePublishOkCount.load(std::memory_order_relaxed) != okBeforeWarm + 1ull ||
+                *reinterpret_cast<const volatile UINT64*>(pageD) != kWarmVal) {
+                return CaseResult::Fail("Baseline completion write through queue failed in C06 Part D");
+            }
+        }
+        if (!::VirtualProtect(pageD, 65536u, PAGE_READONLY, &oldProt)) {
+            return CaseResult::Fail("VirtualProtect(PAGE_READONLY) failed in C06 Part D");
+        }
+        // Intentionally no BumpWritableCompletionCacheGlobalEpoch() here: an external
+        // VirtualProtect does not bump the epoch, by design of this scenario.
+        const uint64_t gateRejectBeforeD = detail::g_oraclePublishGateRejectCount.load(std::memory_order_relaxed);
+        const uint64_t faultBeforeD = detail::g_oraclePublishFaultCount.load(std::memory_order_relaxed);
+        const uint64_t callbacksBeforeD =
+            pc_compat::GetScarlettSubmissionWaitProfile().asyncCallbacksExecuted.load(std::memory_order_relaxed);
+        const uint64_t roReconciledBeforeD =
+            GetSubmissionSoundnessCounters().roGuardExternalProtectReconciled.load(std::memory_order_relaxed);
+        const uint64_t staleDroppedBeforeD =
+            GetSubmissionSoundnessCounters().readbackStaleDropped.load(std::memory_order_relaxed);
+        const uint64_t cancelledBeforeD =
+            GetSubmissionSoundnessCounters().deferredWriteCancelledOnRemap.load(std::memory_order_relaxed);
+        const pc_compat::DeferredCompletionWrite64 blockedWrite{vaD, kBlockedVal};
+        HRESULT hrD = E_FAIL;
+        HRESULT statusD = E_FAIL;
+        UINT64 pubD = 0ull;
+        const bool submittedD = submitSyncCompletionWrites(
+            std::span<const pc_compat::DeferredCompletionWrite64>(&blockedWrite, 1u), hrD, statusD, pubD);
+        (void)::VirtualProtect(pageD, 65536u, PAGE_READWRITE, &oldProt);
+        const uint64_t gateRejectDeltaD =
+            detail::g_oraclePublishGateRejectCount.load(std::memory_order_relaxed) - gateRejectBeforeD;
+        const uint64_t faultDeltaD =
+            detail::g_oraclePublishFaultCount.load(std::memory_order_relaxed) - faultBeforeD;
+        const uint64_t callbacksDeltaD =
+            pc_compat::GetScarlettSubmissionWaitProfile().asyncCallbacksExecuted.load(std::memory_order_relaxed) -
+            callbacksBeforeD;
+        const uint64_t roReconciledDeltaD =
+            GetSubmissionSoundnessCounters().roGuardExternalProtectReconciled.load(std::memory_order_relaxed) -
+            roReconciledBeforeD;
+        const uint64_t staleDroppedDeltaD =
+            GetSubmissionSoundnessCounters().readbackStaleDropped.load(std::memory_order_relaxed) -
+            staleDroppedBeforeD;
+        const uint64_t cancelledDeltaD =
+            GetSubmissionSoundnessCounters().deferredWriteCancelledOnRemap.load(std::memory_order_relaxed) -
+            cancelledBeforeD;
+        if (!submittedD || hrD != HRESULT_FROM_WIN32(ERROR_WRITE_FAULT) ||
+            statusD != HRESULT_FROM_WIN32(ERROR_WRITE_FAULT) || pubD != 0ull ||
+            *reinterpret_cast<const volatile UINT64*>(pageD) != kWarmVal ||
+            gateRejectDeltaD + faultDeltaD != 1ull ||
+            (faultDeltaD == 1ull &&
+             !detail::g_oraclePublishCacheClearedAfterFault.load(std::memory_order_acquire)) ||
+            callbacksDeltaD != 1ull || roReconciledDeltaD != 0ull ||
+            staleDroppedDeltaD != 0ull || cancelledDeltaD != 0ull) {
+            return CaseResult::Fail("External PAGE_READONLY completion write was not rejected safely in C06 Part D");
+        }
+        {
+            const pc_compat::DeferredCompletionWrite64 recoveredWrite{vaD, kRecoveredVal};
+            const uint64_t okBeforeRecovery = detail::g_oraclePublishOkCount.load(std::memory_order_relaxed);
+            HRESULT hrR = E_FAIL;
+            HRESULT statusR = E_FAIL;
+            UINT64 pubR = 0ull;
+            const bool submittedR = submitSyncCompletionWrites(
+                std::span<const pc_compat::DeferredCompletionWrite64>(&recoveredWrite, 1u), hrR, statusR, pubR);
+            if (!submittedR || hrR != S_OK || statusR != S_OK || pubR < 1ull ||
+                detail::g_oraclePublishOkCount.load(std::memory_order_relaxed) != okBeforeRecovery + 1ull ||
+                *reinterpret_cast<const volatile UINT64*>(pageD) != kRecoveredVal) {
+                return CaseResult::Fail("Completion write did not recover after protection restore in C06 Part D");
+            }
+        }
+    }
+
+    // Part E: cross-granule and cross-VAD-region completion writes over a 128 KiB
+    // span whose second 64 KiB granule is PAGE_READONLY. The last aligned QWORD of
+    // granule 0 (offset 65528) must land; the first QWORD of granule 1 (offset
+    // 65536) must be rejected with ERROR_WRITE_FAULT and leave its canary intact.
+    // A mixed batch must publish the writable QWORD, reject the read-only QWORD,
+    // and still report ERROR_WRITE_FAULT (per-QWORD gating, not all-or-nothing).
+    {
+        void* const pageE = ::VirtualAlloc(nullptr, 131072u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!pageE) {
+            return CaseResult::Fail("VirtualAlloc failed in C06 completion protection oracle (Part E)");
+        }
+        CompletionPageGuard guardE{pageE};
+        const UINT64 vaE = static_cast<UINT64>(reinterpret_cast<uintptr_t>(pageE));
+        constexpr UINT64 kEInVal = 0xE11E0000E11E0001ull;
+        constexpr UINT64 kEOutVal = 0xE0E00000E0E00001ull;
+        constexpr UINT64 kEInVal2 = 0xE11E0000E11E0002ull;
+        constexpr UINT64 kEOutVal2 = 0xE0E00000E0E00002ull;
+        *reinterpret_cast<volatile UINT64*>(static_cast<std::byte*>(pageE) + 65528ull) = 0x1A1A1A1A1A1A1A1Aull;
+        *reinterpret_cast<volatile UINT64*>(static_cast<std::byte*>(pageE) + 65536ull) = 0x0B0B0B0B0B0B0B0Bull;
+        void* const granule1E = reinterpret_cast<void*>(static_cast<uintptr_t>(vaE + 65536ull));
+        if (!::VirtualProtect(granule1E, 65536u, PAGE_READONLY, &oldProt)) {
+            return CaseResult::Fail("VirtualProtect(granule1, PAGE_READONLY) failed in C06 Part E");
+        }
+        MEMORY_BASIC_INFORMATION mbiE0{};
+        MEMORY_BASIC_INFORMATION mbiE1{};
+        const bool vadSplitObserved =
+            ::VirtualQuery(pageE, &mbiE0, sizeof(mbiE0)) != 0u &&
+            ::VirtualQuery(granule1E, &mbiE1, sizeof(mbiE1)) != 0u &&
+            (mbiE0.Protect & 0xFFu) == PAGE_READWRITE && (mbiE1.Protect & 0xFFu) == PAGE_READONLY &&
+            reinterpret_cast<uintptr_t>(mbiE1.BaseAddress) ==
+                reinterpret_cast<uintptr_t>(mbiE0.BaseAddress) + static_cast<uintptr_t>(mbiE0.RegionSize);
+        if (!vadSplitObserved) {
+            (void)::VirtualProtect(granule1E, 65536u, PAGE_READWRITE, &oldProt);
+            return CaseResult::Fail("128 KiB span did not split into RW/RO VAD regions in C06 Part E");
+        }
+        {
+            const pc_compat::DeferredCompletionWrite64 inWrite{vaE + 65528ull, kEInVal};
+            HRESULT hrE = E_FAIL;
+            HRESULT statusE = E_FAIL;
+            UINT64 pubE = 0ull;
+            const bool submittedE = submitSyncCompletionWrites(
+                std::span<const pc_compat::DeferredCompletionWrite64>(&inWrite, 1u), hrE, statusE, pubE);
+            if (!submittedE || hrE != S_OK || statusE != S_OK || pubE < 1ull ||
+                *reinterpret_cast<const volatile UINT64*>(static_cast<const std::byte*>(pageE) + 65528ull) != kEInVal ||
+                *reinterpret_cast<const volatile UINT64*>(static_cast<const std::byte*>(pageE) + 65536ull) !=
+                    0x0B0B0B0B0B0B0B0Bull) {
+                (void)::VirtualProtect(granule1E, 65536u, PAGE_READWRITE, &oldProt);
+                return CaseResult::Fail("Last-QWORD-of-granule completion write failed in C06 Part E");
+            }
+        }
+        {
+            const pc_compat::DeferredCompletionWrite64 outWrite{vaE + 65536ull, kEOutVal};
+            const uint64_t gateRejectBeforeE = detail::g_oraclePublishGateRejectCount.load(std::memory_order_relaxed);
+            const uint64_t faultBeforeE = detail::g_oraclePublishFaultCount.load(std::memory_order_relaxed);
+            HRESULT hrE = E_FAIL;
+            HRESULT statusE = E_FAIL;
+            UINT64 pubE = 0ull;
+            const bool submittedE = submitSyncCompletionWrites(
+                std::span<const pc_compat::DeferredCompletionWrite64>(&outWrite, 1u), hrE, statusE, pubE);
+            const uint64_t rejectedE =
+                (detail::g_oraclePublishGateRejectCount.load(std::memory_order_relaxed) - gateRejectBeforeE) +
+                (detail::g_oraclePublishFaultCount.load(std::memory_order_relaxed) - faultBeforeE);
+            const uint64_t faultDeltaE =
+                detail::g_oraclePublishFaultCount.load(std::memory_order_relaxed) - faultBeforeE;
+            if (!submittedE || hrE != HRESULT_FROM_WIN32(ERROR_WRITE_FAULT) ||
+                statusE != HRESULT_FROM_WIN32(ERROR_WRITE_FAULT) || pubE != 0ull || rejectedE != 1ull ||
+                (faultDeltaE == 1ull &&
+                 !detail::g_oraclePublishCacheClearedAfterFault.load(std::memory_order_acquire)) ||
+                *reinterpret_cast<const volatile UINT64*>(static_cast<const std::byte*>(pageE) + 65536ull) !=
+                    0x0B0B0B0B0B0B0B0Bull ||
+                *reinterpret_cast<const volatile UINT64*>(static_cast<const std::byte*>(pageE) + 65528ull) != kEInVal) {
+                (void)::VirtualProtect(granule1E, 65536u, PAGE_READWRITE, &oldProt);
+                return CaseResult::Fail("First-QWORD-of-readonly-granule write was not rejected in C06 Part E");
+            }
+        }
+        {
+            const pc_compat::DeferredCompletionWrite64 mixedWrites[2]{
+                {vaE + 65528ull, kEInVal2}, {vaE + 65536ull, kEOutVal2}};
+            HRESULT hrE = E_FAIL;
+            HRESULT statusE = E_FAIL;
+            UINT64 pubE = 0ull;
+            const bool submittedE = submitSyncCompletionWrites(
+                std::span<const pc_compat::DeferredCompletionWrite64>(mixedWrites, 2u), hrE, statusE, pubE);
+            (void)::VirtualProtect(granule1E, 65536u, PAGE_READWRITE, &oldProt);
+            if (!submittedE || hrE != HRESULT_FROM_WIN32(ERROR_WRITE_FAULT) ||
+                statusE != HRESULT_FROM_WIN32(ERROR_WRITE_FAULT) || pubE != 0ull ||
+                *reinterpret_cast<const volatile UINT64*>(static_cast<const std::byte*>(pageE) + 65528ull) != kEInVal2 ||
+                *reinterpret_cast<const volatile UINT64*>(static_cast<const std::byte*>(pageE) + 65536ull) !=
+                    0x0B0B0B0B0B0B0B0Bull) {
+                return CaseResult::Fail("Mixed cross-boundary batch gating violated in C06 Part E");
+            }
+        }
+    }
+
+    // Part F: RO-guard stale reconciliation through the real completion write path.
+    // After TryArmPage arms the guard, an external VirtualProtect restores write
+    // access without VEH. The next real completion write must land, disarm the
+    // stale guard entry, bump the writable-completion cache epoch, and increment
+    // roGuardExternalProtectReconciled. Assertions run only when arming succeeded,
+    // matching the existing Part B tolerance for guard availability.
+    {
+        void* const pageF = ::VirtualAlloc(nullptr, 65536u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!pageF) {
+            return CaseResult::Fail("VirtualAlloc failed in C06 completion protection oracle (Part F)");
+        }
+        CompletionPageGuard guardF{pageF};
+        const UINT64 vaF = static_cast<UINT64>(reinterpret_cast<uintptr_t>(pageF));
+        constexpr UINT64 kGuardVal = 0xF00DF00DF00DF00Dull;
+        *reinterpret_cast<volatile UINT64*>(pageF) = 0xFA11FA11FA11FA11ull;
+        uint64_t armedEpochF = 0ull;
+        (void)roGuard.TryArmPage(vaF, 0ull, 0u, armedEpochF);
+        if (roGuard.QueryPageState(vaF).armed) {
+            if (!::VirtualProtect(pageF, 65536u, PAGE_READWRITE, &oldProt)) {
+                roGuard.DisarmRange(vaF, 65536u);
+                return CaseResult::Fail("External VirtualProtect over armed guard failed in C06 Part F");
+            }
+            const uint64_t epochBeforeF = WritableCompletionCacheGlobalEpoch().load(std::memory_order_acquire);
+            const uint64_t reconciledBeforeF =
+                GetSubmissionSoundnessCounters().roGuardExternalProtectReconciled.load(std::memory_order_relaxed);
+            const uint64_t okBeforeF = detail::g_oraclePublishOkCount.load(std::memory_order_relaxed);
+            const pc_compat::DeferredCompletionWrite64 guardWrite{vaF, kGuardVal};
+            HRESULT hrF = E_FAIL;
+            HRESULT statusF = E_FAIL;
+            UINT64 pubF = 0ull;
+            const bool submittedF = submitSyncCompletionWrites(
+                std::span<const pc_compat::DeferredCompletionWrite64>(&guardWrite, 1u), hrF, statusF, pubF);
+            const bool stillArmedF = roGuard.QueryPageState(vaF).armed;
+            const uint64_t epochAfterF = WritableCompletionCacheGlobalEpoch().load(std::memory_order_acquire);
+            const uint64_t reconciledAfterF =
+                GetSubmissionSoundnessCounters().roGuardExternalProtectReconciled.load(std::memory_order_relaxed);
+            roGuard.DisarmRange(vaF, 65536u);
+            if (!submittedF || hrF != S_OK || statusF != S_OK || pubF < 1ull || stillArmedF ||
+                detail::g_oraclePublishOkCount.load(std::memory_order_relaxed) != okBeforeF + 1ull ||
+                *reinterpret_cast<const volatile UINT64*>(pageF) != kGuardVal ||
+                epochAfterF <= epochBeforeF || reconciledAfterF <= reconciledBeforeF) {
+                return CaseResult::Fail("Guard stale reconciliation through completion write failed in C06 Part F");
+            }
+        }
     }
 
     return CaseResult::Pass("C06 concurrent remap, VirtualProtect, RO-guard reconciliation, and cancellation verified");
