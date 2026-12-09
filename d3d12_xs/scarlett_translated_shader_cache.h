@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "../common/runtime_context.h"
+#include "srv_backing/srv_backing_formats.h"
 #include "translated/translated_runtime_helpers.h"
 #include "translated/translated_root_signature_cache.h"
 #include "view_reconcile/half_views_types.h"
@@ -1062,32 +1063,7 @@ inline void PopulatePlanInputElements(
 
 inline bool IsIntegerDxgiFormat(DXGI_FORMAT fmt) noexcept
 {
-    switch (fmt) {
-    case DXGI_FORMAT_R32G32B32A32_UINT:
-    case DXGI_FORMAT_R32G32B32A32_SINT:
-    case DXGI_FORMAT_R32G32B32_UINT:
-    case DXGI_FORMAT_R32G32B32_SINT:
-    case DXGI_FORMAT_R16G16B16A16_UINT:
-    case DXGI_FORMAT_R16G16B16A16_SINT:
-    case DXGI_FORMAT_R32G32_UINT:
-    case DXGI_FORMAT_R32G32_SINT:
-    case DXGI_FORMAT_R10G10B10A2_UINT:
-    case DXGI_FORMAT_R8G8B8A8_UINT:
-    case DXGI_FORMAT_R8G8B8A8_SINT:
-    case DXGI_FORMAT_R16G16_UINT:
-    case DXGI_FORMAT_R16G16_SINT:
-    case DXGI_FORMAT_R32_UINT:
-    case DXGI_FORMAT_R32_SINT:
-    case DXGI_FORMAT_R8G8_UINT:
-    case DXGI_FORMAT_R8G8_SINT:
-    case DXGI_FORMAT_R16_UINT:
-    case DXGI_FORMAT_R16_SINT:
-    case DXGI_FORMAT_R8_UINT:
-    case DXGI_FORMAT_R8_SINT:
-        return true;
-    default:
-        return false;
-    }
+    return pc_compat::srv_backing::IsIntegerUmaSrvFormat(fmt);
 }
 
 // Console hardware ignores blend state on integer render targets, while Desktop D3D12
