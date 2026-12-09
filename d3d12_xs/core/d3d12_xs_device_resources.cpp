@@ -2122,6 +2122,17 @@ HRESULT MaterializeColdUmaBufferFamily(void* rawCtx, pc_compat::ScarlettResource
     return hr;
 }
 
+// Eager and deferred DEFAULT buffers must honor the same title bandwidth class.
+bool ShouldSpillCommittedBufferToL0(
+    const pc_compat::ScarlettVramBudget& budget, UINT64 bytes,
+    const pc_compat::ScarlettPlacementDecision& placement) noexcept
+{
+    using Admission = pc_compat::ScarlettVramBudget::BufferL1Admission;
+    const auto admission = placement.preferL1ForGpuOptimalBandwidth
+        ? Admission::GpuOptimal : Admission::Placeable;
+    return !budget.MayPlaceInL1(bytes, admission) && !budget.IsNonLocalUnderPressure(bytes);
+}
+
 HRESULT MaterializeLazyUmaResource(
     void* rawCtx, pc_compat::ScarlettResource& self,
     pc_compat::ScarlettResourceMaterialization& result) noexcept
@@ -2322,11 +2333,9 @@ HRESULT MaterializeLazyUmaResource(
         result.aliasBackingTopology = pc_compat::AliasBackingTopology::SinglePhysicalBacking;
         result.physicalStorageId = pc_compat::ScarlettResource::AllocatePhysicalStorageId();
         result.aliasHeapOffset = 0ull;
-        // Unified P1-M5 4-class policy: Required resources (Textures, AliasPool, RT/DS)
-        // never spill or refuse; Placeable Copies buffers spill to L0 when over 80% budget.
         if (isBuffer && !ctx->isGpuOwnedAliasPool && !isRtOrDs &&
             heap.Type == D3D12_HEAP_TYPE_DEFAULT && !ctx->isUmaDevice && budget &&
-            !budget->MayPlaceInL1(estBytes) && !budget->IsNonLocalUnderPressure(estBytes)) {
+            ShouldSpillCommittedBufferToL0(*budget, estBytes, placement)) {
             heap = kSharedL0HeapProps;
             initialState = D3D12_RESOURCE_STATE_COMMON;
             spilledNonRtToL0 = true;
@@ -4994,8 +5003,7 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
     bool spilledNonRtToL0 = false;
     if (isBuffer && !isRtOrDs && !xmemResInfo.isGpuOwnedAliasPool &&
         heap.Type == D3D12_HEAP_TYPE_DEFAULT && !self->cachedFeatures.isUma &&
-        self->vramBudget && !self->vramBudget->MayPlaceInL1(estBytes) &&
-        !self->vramBudget->IsNonLocalUnderPressure(estBytes)) {
+        self->vramBudget && ShouldSpillCommittedBufferToL0(*self->vramBudget, estBytes, placement)) {
         heap = kSharedL0HeapProps;
         initialState = D3D12_RESOURCE_STATE_COMMON;
         spilledNonRtToL0 = true;

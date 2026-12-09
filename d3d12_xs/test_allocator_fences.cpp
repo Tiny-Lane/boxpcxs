@@ -4,6 +4,7 @@
 #include "scarlett_command_submission.h"
 #include "scarlett_timestamp_readback.h"
 #include "scarlett_vertex_binding.h"
+#include "scarlett_vram_budget.h"
 #include "memory/scarlett_resource_pool_core.h"
 #include "core/gpu_pass_profiler.h"
 #include "core/queue_state/queue_value_index.h"
@@ -16,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include <optional>
+#include <semaphore>
 #include <string>
 #include <thread>
 #include <vector>
@@ -47,6 +49,99 @@ bool TestConfigCachingAndOverrides() {
     std::puts(ok ? "PASS: runtime config caching is uniform across processes and honors explicit overrides"
                  : "FAIL: runtime config caching or explicit overrides");
     return ok;
+}
+
+bool TestDxgiPollEpoch() {
+    using pc_compat::ScarlettVramBudget;
+    constexpr UINT64 kMiB = ScarlettVramBudget::kMiB;
+    constexpr UINT64 kGiB = ScarlettVramBudget::kGiB;
+    constexpr UINT64 kBudget = 8ull * kGiB;
+    constexpr UINT64 kLimit = (kBudget / 10ull) * 8ull;
+    constexpr auto kGateTimeout = std::chrono::seconds(2);
+
+    const auto run = [&](bool reinitialize) {
+        struct Provider {
+            std::atomic<UINT> calls{0u};
+            std::binary_semaphore started{0};
+            std::binary_semaphore finish{0};
+        } provider;
+        ScarlettVramBudget::AdapterMemoryConfig config{};
+        config.memoryProvider = {
+            +[](void* opaque, bool isUma, ScarlettVramBudget::DxgiVideoMemorySample& sample) noexcept {
+                auto& provider = *static_cast<Provider*>(opaque);
+                const UINT call = provider.calls.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                sample.localValid = true;
+                sample.localBudgetBytes = kBudget;
+                sample.localUsageBytes = isUma ? 7ull * kGiB : 5ull * kGiB;
+                if (call == 2u) {
+                    sample.localUsageBytes = kLimit - 64ull * kMiB;
+                    provider.started.release();
+                    provider.finish.acquire();
+                }
+                return true;
+            },
+            &provider};
+        ScarlettVramBudget budget;
+        budget.Initialize(config);
+        const UINT64 initialLooks = budget.SnapshotEventCounters(false).looks;
+        if (!reinitialize && !budget.MayPlaceInL1(32ull * kMiB)) return false;
+        budget.BeginFrame(1ull);
+        bool firstPublished = false;
+        bool nextTooLarge = true;
+        bool nextFits = false;
+        std::jthread first([&] {
+            firstPublished = budget.RefreshMemoryInfo(false);
+            if (!reinitialize && firstPublished) {
+                // From 64 MiB of actual room, 48 MiB was booked during the
+                // query. The 32 MiB from before the query should be retired.
+                nextTooLarge = budget.MayPlaceInL1(32ull * kMiB);
+                nextFits = budget.MayPlaceInL1(16ull * kMiB);
+            }
+        });
+        if (!provider.started.try_acquire_for(kGateTimeout)) {
+            provider.finish.release();
+            return false;
+        }
+        std::binary_semaphore otherDone{0};
+        bool duplicatePublished = false;
+        bool forcedDuplicatePublished = false;
+        bool grantedWhilePending = false;
+        std::jthread other([&] {
+            if (reinitialize) {
+                // Same queryFn and ctx, but a new adapter configuration.
+                config.isUma = true;
+                budget.Initialize(config);
+            } else {
+                duplicatePublished = budget.RefreshMemoryInfo(false);
+                forcedDuplicatePublished = budget.RefreshMemoryInfo(true);
+                grantedWhilePending = budget.MayPlaceInL1(48ull * kMiB);
+            }
+            otherDone.release();
+        });
+        const bool otherCompletedWhilePending = otherDone.try_acquire_for(kGateTimeout);
+        provider.finish.release();
+        first.join();
+        other.join();
+
+        const auto calls = provider.calls.load(std::memory_order_relaxed);
+        const auto newLooks = budget.SnapshotEventCounters(false).looks - initialLooks;
+        if (!otherCompletedWhilePending || newLooks != 1ull) return false;
+        if (reinitialize) {
+            return calls == 3u && !firstPublished && budget.QueryCardFigures(false).usedBytes == 7ull * kGiB;
+        }
+        return calls == 2u && firstPublished && !duplicatePublished && !forcedDuplicatePublished &&
+            grantedWhilePending && !nextTooLarge && nextFits;
+    };
+
+    const bool coalesced = run(false);
+    const bool replaced = run(true);
+    std::puts(coalesced
+        ? "[H06] one ordinary DXGI sample; 48 MiB granted in flight retained, stale 32 MiB retired"
+        : "[H06] duplicate poll or incorrect placement reservations");
+    std::puts(replaced
+        ? "[H06] old sample from reused provider context discarded after Initialize"
+        : "[H06] old sample could publish after reinitialization");
+    return coalesced && replaced;
 }
 
 bool TestReclaimTokenDetachRace() {
@@ -1108,6 +1203,11 @@ int main(int argc, char** argv) {
          "Uniform runtime config caching and explicit programmatic overrides (T03)",
          [&](const tr::CaseContext&) {
              return wrap(TestConfigCachingAndOverrides(), "config caching or overrides failed");
+         }},
+        {"h06-dxgi-poll-epoch-cpu", "cpu", "h06,budget", tr::kDepCpu, true, true, false,
+         "Concurrent DXGI budget polls publish once and preserve allocations booked during a sample",
+         [&](const tr::CaseContext&) {
+             return wrap(TestDxgiPollEpoch(), "DXGI budget epoch or placement reservations failed");
          }},
         {"reclaim_token_race", "cpu", nullptr, tr::kDepCpu, true, true, false,
          "Concurrent reclaim token detach race safety",

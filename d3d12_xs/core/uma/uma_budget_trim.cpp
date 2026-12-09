@@ -511,10 +511,6 @@ struct UmaMemoryDomainSummary {
     pc_compat::MemoryPressure pressure = pc_compat::MemoryPressure::None;
     UINT64 wwSkip = 0ull;
     UINT64 wwDirty = 0ull;
-    UINT64 gpuOnlySkip = 0ull;
-    UINT64 roGuardCleanSkip = 0ull;
-    UINT64 roGuardFaults = 0ull;
-    bool hasDomains = false;
 };
 
 UmaMemoryDomainSummary SnapshotUmaMemoryDomainSummary() noexcept
@@ -526,9 +522,6 @@ UmaMemoryDomainSummary SnapshotUmaMemoryDomainSummary() noexcept
         matStats.writeWatchSkipped.load(std::memory_order_relaxed) + bufStats.writeWatchSkips;
     summary.wwDirty =
         matStats.writeWatchDirty.load(std::memory_order_relaxed) + bufStats.writeWatchDirty;
-    summary.gpuOnlySkip = bufStats.gpuOnlySkips;
-    summary.roGuardCleanSkip = bufStats.roGuardCleanSkips;
-    summary.roGuardFaults = bufStats.roGuardFaults;
 
     if (const auto budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance()) {
         const auto stats = budget->SnapshotStats();

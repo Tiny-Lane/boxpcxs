@@ -1832,6 +1832,7 @@ void F1ControlPanel::DrawCompactOverlayLocked(UINT width, UINT height,
 
     // Process Working Set / Commit memory.
     if (config_.overlayShowProcessMem) {
+        RefreshProcessMemoryLocked();
         char wsBuf[24]{}, cmBuf[24]{};
         FormatBytesCompact(cachedWorkingSetBytes_, wsBuf, sizeof(wsBuf));
         FormatBytesCompact(cachedCommitBytes_, cmBuf, sizeof(cmBuf));
@@ -2284,9 +2285,6 @@ HRESULT F1ControlPanel::Render(ID3D12Device* device,
     PushFrameTimingSampleLocked(data.frameMs);
     if (isPanelOpen || config_.overlayShowUpscaler) {
         RefreshLiveStatusLocked(false);
-    }
-    if (config_.overlayShowProcessMem) {
-        RefreshProcessMemoryLocked();
     }
 
     ScopedImGuiContext ctxScope(imguiCtx_);

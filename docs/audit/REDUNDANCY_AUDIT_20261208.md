@@ -58,6 +58,11 @@
 - 清理计划 **R43、R56、R70、R75** 独立验收：删无读者的计算 fast-pack/BVH 元数据副本、根签名寄存器副本、唯一固定参数的附着包装、PSO 冷编译输出；7 个源文件净减 31 行。保留生效中的 BVH special UD、原生根签名布局、PSO 缓存/编译、Runner inspect miss 和附着成功后的注销/失败处理。生产 DLL 重链；[定向回执](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/cleanup-a/cleanup-a-verification/receipt.json) 为 WARP PSO 2 个、结构 CPU 1 个、根布局 WARP 1 个；[受影响 Runner TU](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/cleanup-a/a-runner-syntax.log) 只做原源码 `/Zs /W4 /WX`，没有跑预编译或写 shader pack。
 - **D02/D09 的一个子批**：`test_queue_sync.cpp` 两处原样 committed buffer 构建改用同一共享 helper，堆、标志、COMMON 初态、断言和全部测试入口均未省略；[RTX `gpu_ownership` 和 `texture_state_alias_epoch`](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/cleanup-d09/d09-verification/receipt.json) 共 2/2。生产 DLL 没变化，D02、D09 的其余职责和门禁仍开。
 
+### 2026-12-09 10:05（北京时间）：下一批确定清理
+
+- **R50/R78**：移除 IA staging 的三个无读者计数与间接 SRV 唯一固定形参，原分配/复用、range/heap/VA 验证和 DENY/READBACK 拒绝不变；[定向原生回执](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/a2-a3/a2-a3-verification/receipt.json)。不把删除计数当测得提速。
+- **R49/R55/R57**：三文件净减 12 行，删恒零全局 placeholder 值、虚拟内存配置写后不读成员、UMA 私有摘要的写后不读副本；真实 shard、active config 和锁、五项公开 UMA 数值不变。[实际源码片段 CPU A/B](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/cleanup-a3/acceptance-receipt.json) 校验空/非零/溢出 shard 和两路径的完整、截断输出；[DLL 的既有 VM ABI 用例](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/a2-a3/a2-a3-verification/receipt.json)。
+
 ## 1. 状态与优先级
 
 | 状态 | 含义 |

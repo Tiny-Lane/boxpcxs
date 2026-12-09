@@ -84,9 +84,6 @@ struct VertexBufferStagingPool {
     std::vector<MappedVertexUploadChunk> recycledChunks;
     UINT64 uploadCursor = 0;
     UINT64 uploadCapacity = 0;
-    UINT64 totalChunkAllocations = 0;
-    UINT64 totalChunkReuses = 0;
-    UINT64 totalSubrangeHits = 0;
     UINT64 totalCloseRefreshes = 0;
     uint32_t unusedResetStreak = 0u;
     // Generated vertex-ID quad indices share the recording's upload ownership.

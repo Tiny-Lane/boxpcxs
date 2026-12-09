@@ -783,6 +783,11 @@ ScarlettPresenter::ComposeTransferParams ScarlettPresenter::ComputeComposeTransf
         tp.dstMode = kDstTransferSrgbUnorm;
     }
 
+    if (scarlett_present_detail::ShouldExpandStudioRgb8(
+            fmt0, cs0, fmt1, bbFmt, bbColorSpace, swapchainHdrActive)) {
+        tp.flags |= kComposeFlagExpandStudioRgb8;
+    }
+
     const bool src0IsHdr =
         (tp.src0Mode == kSrcTransferScRgb80Nit) ||
         (tp.src0Mode == kSrcTransferHdr10Pq2020) ||
@@ -798,7 +803,7 @@ ScarlettPresenter::ComposeTransferParams ScarlettPresenter::ComputeComposeTransf
 
     // Direct copy is only color-accurate when source and backbuffer share the same
     // encoding and color space (including _SRGB -> _UNORM raw sRGB byte copy on SDR).
-    if (tp.src0Mode == kSrcTransferHdr10StudioPq2020) {
+    if ((tp.flags & kComposeFlagExpandStudioRgb8) != 0u || tp.src0Mode == kSrcTransferHdr10StudioPq2020) {
         tp.directCopyBlockedByColorSpace = true;
     } else if (src0IsHdr && dstIsSdr) {
         tp.directCopyBlockedByColorSpace = true;
@@ -1149,6 +1154,11 @@ HRESULT ScarlettPresenter::EnsureComposeRuntime(DXGI_FORMAT rtvFormat) noexcept
             "}\n"
             "float4 PSBlit1Plane(VsOut i) : SV_Target0 {\n"
             "    float4 scene = SamplePlane(gPlane0, gSrcRect0, gDstRect0, i.uv);\n"
+            // Normalize Studio code values in the encoded domain. This fixes
+            // range, not the distinct BT.709/sRGB transfer functions.
+            "    if ((gTransfer.w & 2u) != 0u) {\n"
+            "        return float4(saturate((scene.rgb * 255.0f - 16.0f) / 219.0f), scene.a);\n"
+            "    }\n"
             "    float3 outRgb = float3(0.0f, 0.0f, 0.0f);\n"
             "    if ((gTransfer.x == 0u && gTransfer.z == 0u) ||\n"
             "        (gTransfer.x == 3u && gTransfer.z == 3u)) {\n"

@@ -1760,12 +1760,27 @@ struct ScarlettPassProbeCapture final {
         return out;
     }
 
+    static UINT CloseColorSubresource(const D3D12_RESOURCE_DESC& desc, UINT mipSlice, UINT planeSlice,
+        UINT firstArraySlice, UINT arraySize) noexcept {
+        // Preserve the color probe's non-array, non-MSAA support boundary.
+        // For that Texture2D view on plane zero, the subresource is the mip.
+        if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+            desc.DepthOrArraySize != 1u || desc.SampleDesc.Count != 1u ||
+            (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) == 0u ||
+            mipSlice >= desc.MipLevels || mipSlice >= 32u || planeSlice != 0u ||
+            firstArraySlice != 0u || (arraySize != 1u && arraySize != UINT_MAX) ||
+            (desc.Width >> mipSlice) < 640u || (desc.Height >> mipSlice) < 360u) {
+            return UINT_MAX;
+        }
+        return mipSlice;
+    }
+
     static Microsoft::WRL::ComPtr<IUnknown> TryRecordClosePass(
         ID3D12Device* dev, ID3D12GraphicsCommandList* cmd, ScarlettCaptureFrame frame,
-        UINT draws, UINT rtCount, ID3D12Resource* rt0, DXGI_FORMAT rt0Fmt,
+        UINT draws, UINT rtCount, ID3D12Resource* rt0, DXGI_FORMAT rt0Fmt, UINT colorSubresource,
         ID3D12Resource* dsv, DXGI_FORMAT dsvFmt, UINT depthSubresource) noexcept
     {
-        if (!dev || !cmd || !rt0) return {};
+        if (!dev || !cmd || !rt0 || colorSubresource == UINT_MAX) return {};
         const UINT seq = ReserveProbe(frame, ProbeKind::Close);
         if (seq == kMaxProbesPerFrame) return {};
         auto* lease = new (std::nothrow) ProbeLease();
@@ -1779,7 +1794,7 @@ struct ScarlettPassProbeCapture final {
         const bool isHdr = (rt0Fmt == DXGI_FORMAT_R16G16B16A16_FLOAT || rt0Fmt == DXGI_FORMAT_R16G16B16A16_TYPELESS ||
                             rt0Fmt == DXGI_FORMAT_R11G11B10_FLOAT);
         const char* tag0 = (rtCount >= 2u) ? "gb_rt0" : (isHdr ? "hdr_rt" : "sdr_rt");
-        HRESULT hr0 = RecordOneTarget(*dev, *cmd, *rt0, rt0Fmt, tag0, false, 0u, lease->targets[0]);
+        HRESULT hr0 = RecordOneTarget(*dev, *cmd, *rt0, rt0Fmt, tag0, false, colorSubresource, lease->targets[0]);
         HRESULT hr1 = (dsv && depthSubresource != UINT_MAX && rtCount >= 2u)
             ? RecordOneTarget(*dev, *cmd, *dsv, dsvFmt, "gb_depth", true, depthSubresource, lease->targets[1])
             : E_POINTER;

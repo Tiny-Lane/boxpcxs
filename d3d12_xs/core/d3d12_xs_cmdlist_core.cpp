@@ -1082,6 +1082,7 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
         if (pc_compat::ScarlettPassProbeCapture::IsTarget3dFrame(probeFrame.scene)) {
             ID3D12Resource* probeRt0 = nullptr;
             DXGI_FORMAT probeRt0Fmt = DXGI_FORMAT_UNKNOWN;
+            UINT probeColorSub = 0u; // The G-buffer selector accepts only base color views.
             ID3D12Resource* probeDsv = nullptr;
             DXGI_FORMAT probeDsvFmt = DXGI_FORMAT_UNKNOWN;
             UINT probeDepthSub = UINT_MAX;
@@ -1101,11 +1102,12 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
             } else if ((dirty & kDirtyDrawOrIndirect) != 0u &&
                        self->clearAttachments.count >= 1u &&
                        self->clearAttachments.color[0].resource) {
-                const auto rtDesc = self->clearAttachments.color[0].resource->GetDesc();
-                if (rtDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
-                    rtDesc.Width >= 640u && rtDesc.Height >= 360u) {
-                    probeRt0 = self->clearAttachments.color[0].resource.Get();
-                    probeRt0Fmt = self->clearAttachments.color[0].format;
+                const auto& view = self->clearAttachments.color[0];
+                probeColorSub = pc_compat::ScarlettPassProbeCapture::CloseColorSubresource(
+                    view.resource->GetDesc(), view.mipSlice, view.planeSlice, view.firstArraySlice, view.arraySize);
+                if (probeColorSub != UINT_MAX) {
+                    probeRt0 = view.resource.Get();
+                    probeRt0Fmt = view.format;
                     probeDraws = 1u;
                     probeRtCount = self->clearAttachments.count;
                 }
@@ -1118,7 +1120,7 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
                 }
                 if (auto probeLease = pc_compat::ScarlettPassProbeCapture::TryRecordClosePass(
                         dev, self->desktop.Get(), probeFrame, probeDraws, probeRtCount,
-                        probeRt0, probeRt0Fmt, probeDsv, probeDsvFmt, probeDepthSub)) {
+                        probeRt0, probeRt0Fmt, probeColorSub, probeDsv, probeDsvFmt, probeDepthSub)) {
                     try {
                         self->gbufferDrawBeforeLeases.push_back(std::move(probeLease));
                         self->transferResources.emplace_back(probeRt0);

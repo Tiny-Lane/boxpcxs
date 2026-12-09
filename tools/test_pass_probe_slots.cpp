@@ -29,5 +29,26 @@ int main()
         !expect({187u, 7390u}, Kind::External, 10u) ||
         !expect({187u, 7390u}, Kind::Close, 0u)) return 1;
     std::puts("PASS: configured scenes reserve 10 close + 2 external slots without raising the 12-slot cap");
+
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Width = 1280u;
+    desc.Height = 720u;
+    desc.DepthOrArraySize = 1u;
+    desc.MipLevels = 3u;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1u;
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    // Legal Texture2D RTVs of the same texture select different subresources.
+    // Mip 2 exists, but its 320x180 extent is below this diagnostic's threshold.
+    if (Probe::CloseColorSubresource(desc, 0u, 0u, 0u, 1u) != 0u ||
+        Probe::CloseColorSubresource(desc, 1u, 0u, 0u, 1u) != 1u ||
+        Probe::CloseColorSubresource(desc, 1u, 0u, 0u, UINT_MAX) != 1u ||
+        Probe::CloseColorSubresource(desc, 2u, 0u, 0u, 1u) != UINT_MAX ||
+        Probe::CloseColorSubresource(desc, 3u, 0u, 0u, 1u) != UINT_MAX ||
+        Probe::CloseColorSubresource(desc, 1u, 1u, 0u, 1u) != UINT_MAX) return 1;
+    desc.DepthOrArraySize = 2u;
+    if (Probe::CloseColorSubresource(desc, 1u, 0u, 1u, 1u) != UINT_MAX) return 1;
+    std::puts("PASS: close probe follows the selected Texture2D color mip and leaves array/plane expansion off");
     return 0;
 }

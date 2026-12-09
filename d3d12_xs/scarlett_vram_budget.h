@@ -224,8 +224,11 @@ public:
         return !ShouldReleaseEmptySubHeap(totalEmptyHeaps);
     }
 
-    // Class 2 (Placeable: Copies, Bind): place in L1 while used + placedSince + bytes <= 80% * budget.
-    [[nodiscard]] bool MayPlaceInL1(UINT64 bytes) const;
+    enum class BufferL1Admission { Placeable, GpuOptimal };
+    // Ordinary placeable buffers use the 80% ceiling. GPU-optimal title buffers use the
+    // unified target, sharing the same per-poll reservation counter with ordinary grants.
+    [[nodiscard]] bool MayPlaceInL1(
+        UINT64 bytes, BufferL1Admission admission = BufferL1Admission::Placeable) const;
 
     // Whether the title's alias pool shares physical PFN heaps (budget < 10 GiB or
     // PC_COMPAT_ALIAS_SHARE=1/0 override, latched on first valid observation).
@@ -608,6 +611,9 @@ private:
     mutable UINT64 dxgiNonLocalBudgetBytes_ = 0ull;
     mutable UINT64 dxgiNonLocalUsageBytes_ = 0ull;
     mutable bool hasPolledDxgi_ = false;
+    // Under mutex_; Initialize invalidates the active ticket but never reuses it.
+    mutable UINT64 nextDxgiPollTicket_ = 0ull;
+    mutable UINT64 inFlightDxgiPollTicket_ = 0ull;
     mutable std::atomic<bool> hasLooked_{false};
     mutable std::atomic<UINT64> lastLookFrame_{0ull};
     mutable UINT64 streamedHeapsAtLookBytes_ = 0ull;

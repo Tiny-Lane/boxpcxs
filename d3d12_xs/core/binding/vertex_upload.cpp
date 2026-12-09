@@ -58,7 +58,6 @@ HRESULT VertexBufferStagingPool::ReserveUploadSlice(
             uploadCursor = 0;
             uploadCapacity = reusedCap;
             alignedOffset = 0;
-            ++totalChunkReuses;
         } else {
             D3D12_HEAP_PROPERTIES heap{};
             heap.Type = D3D12_HEAP_TYPE_UPLOAD;
@@ -102,7 +101,6 @@ HRESULT VertexBufferStagingPool::ReserveUploadSlice(
             uploadCursor = 0;
             uploadCapacity = allocBytes;
             alignedOffset = 0;
-            ++totalChunkAllocations;
         }
     }
 
@@ -180,7 +178,6 @@ HRESULT VertexBufferStagingPool::StageSingleView(ID3D12GraphicsCommandList* list
             nativeViewOut.StrideInBytes = view.StrideInBytes;
             region.needsCloseRefresh = true;
             reusedOut = true;
-            ++totalSubrangeHits;
             return S_OK;
         }
     }

@@ -130,8 +130,6 @@ bool ValidateAndNormalizeVaPool(
 
 struct VirtualMemoryConfigStore {
     std::mutex mutex;
-    bool configured = false;
-    UINT64 updateCount = 0;
     D3D12XBOX_VIRTUAL_MEMORY_PARAMETERS current = DefaultVirtualMemoryParameters();
 };
 
@@ -1158,8 +1156,6 @@ HRESULT ConfigureVirtualMemory(
     auto& store = VmStore();
     std::lock_guard<std::mutex> lock(store.mutex);
     store.current = normalized;
-    store.configured = true;
-    ++store.updateCount;
     return S_OK;
 }
 

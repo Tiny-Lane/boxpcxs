@@ -322,7 +322,7 @@ public:
             placeholderCount += static_cast<UINT64>(shard.entries.size());
             ReleaseSRWLockShared(&shard.lock);
         }
-        UINT64 texPlaceholderTotal = texPlaceholder_.load(std::memory_order_relaxed);
+        UINT64 texPlaceholderTotal = 0ull;
         for (const auto& shard : texPlaceholderShards_) {
             texPlaceholderTotal += shard.count.load(std::memory_order_relaxed);
         }
@@ -668,7 +668,6 @@ private:
     std::atomic<UINT64> umaTextureResolverEpoch_{1};
     std::atomic<UINT64> umaTextureMetaGeneration_{1};
     std::atomic<UINT64> texUmaDeferred_{0};
-    std::atomic<UINT64> texPlaceholder_{0};
     std::array<srv_backing::FormatSupportHitShard, srv_backing::kFormatSupportHitShardCount>
         texPlaceholderShards_{};
     std::atomic<UINT64> texNullDesc_{0};

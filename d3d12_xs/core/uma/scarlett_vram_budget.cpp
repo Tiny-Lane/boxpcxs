@@ -256,6 +256,7 @@ void ScarlettVramBudget::Initialize(const AdapterMemoryConfig& config)
         dxgiNonLocalBudgetBytes_ = 0ull;
         dxgiNonLocalUsageBytes_ = 0ull;
         hasPolledDxgi_ = false;
+        inFlightDxgiPollTicket_ = 0ull;
         hasLooked_.store(false, std::memory_order_release);
         lastLookFrame_.store(currentFrameIndex_.load(std::memory_order_relaxed), std::memory_order_relaxed);
         streamedHeapsAtLookBytes_ = account_ ? account_->StreamedHeapTotalBytes() : 0ull;
@@ -366,13 +367,14 @@ bool ScarlettVramBudget::MayGrowStreamedHeaps(UINT64 upcomingHeapBytes) const
            fig.TargetBytes();
 }
 
-bool ScarlettVramBudget::MayPlaceInL1(UINT64 bytes) const
+bool ScarlettVramBudget::MayPlaceInL1(UINT64 bytes, BufferL1Admission admission) const
 {
     const CardBudgetFigures fig = QueryCardFigures(false);
     if (!fig.valid) {
         return true;
     }
-    const UINT64 limit = fig.PlaceableL1LimitBytes();
+    const UINT64 limit = admission == BufferL1Admission::GpuOptimal
+        ? fig.TargetBytes() : fig.PlaceableL1LimitBytes();
     UINT64 cur = placedSinceLookBytes_.load(std::memory_order_relaxed);
     for (;;) {
         const UINT64 projected = SatAddU64(SatAddU64(fig.usedBytes, cur), bytes);
@@ -1244,8 +1246,6 @@ bool ScarlettVramBudget::RefreshMemoryInfoImpl(bool force) const
         }
     }
 
-    const UINT64 streamedNow = account_ ? account_->StreamedHeapTotalBytes() : 0ull;
-
     struct PressureState {
         bool overTarget = false;
         bool overBudget = false;
@@ -1292,6 +1292,9 @@ bool ScarlettVramBudget::RefreshMemoryInfoImpl(bool force) const
         PressureState pressure{};
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            if (canPollDxgi_.load(std::memory_order_relaxed)) {
+                return false; // Initialize supplied a new source after the fast check.
+            }
             if (!force && hasLooked_.load(std::memory_order_relaxed)) {
                 const UINT64 prevFrame = lastLookFrame_.load(std::memory_order_relaxed);
                 const INT64 lastMs = lastPollMs_.load(std::memory_order_relaxed);
@@ -1300,7 +1303,7 @@ bool ScarlettVramBudget::RefreshMemoryInfoImpl(bool force) const
                     return false;
                 }
             }
-            streamedHeapsAtLookBytes_ = streamedNow;
+            streamedHeapsAtLookBytes_ = account_ ? account_->StreamedHeapTotalBytes() : 0ull;
             placedSinceLookBytes_.store(0ull, std::memory_order_release);
             lastLookFrame_.store(curFrame, std::memory_order_relaxed);
             lastPollMs_.store(nowMs, std::memory_order_relaxed);
@@ -1328,8 +1331,16 @@ bool ScarlettVramBudget::RefreshMemoryInfoImpl(bool force) const
     DxgiMemoryInfoProvider customProvider{};
     Microsoft::WRL::ComPtr<IDXGIAdapter3> adapter;
     bool isUma = false;
+    UINT64 ticket = 0ull;
+    UINT64 placedAtPollStart = 0ull;
+    UINT64 streamedNow = 0ull;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (inFlightDxgiPollTicket_ != 0ull) {
+            // A concurrent caller can use the last published figures. Never wait
+            // on the driver or invoke a second query while this sample is in flight.
+            return false;
+        }
         if (!force && hasPolledDxgi_ && hasLooked_.load(std::memory_order_relaxed)) {
             const UINT64 prevFrame = lastLookFrame_.load(std::memory_order_relaxed);
             const INT64 lastMs = lastPollMs_.load(std::memory_order_relaxed);
@@ -1342,11 +1353,13 @@ bool ScarlettVramBudget::RefreshMemoryInfoImpl(bool force) const
         if (!customProvider.IsValid()) {
             adapter = config_.adapter3;
         }
+        if (!customProvider.IsValid() && !adapter) {
+            return false;
+        }
         isUma = config_.isUma;
-    }
-
-    if (!customProvider.IsValid() && !adapter) {
-        return false;
+        ticket = inFlightDxgiPollTicket_ = ++nextDxgiPollTicket_;
+        placedAtPollStart = placedSinceLookBytes_.load(std::memory_order_acquire);
+        streamedNow = account_ ? account_->StreamedHeapTotalBytes() : 0ull;
     }
 
     const UINT64 srvAtLocalPoll = LiveSrvTextureBytes();
@@ -1379,13 +1392,10 @@ bool ScarlettVramBudget::RefreshMemoryInfoImpl(bool force) const
     PressureState pressure{};
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        const bool sameSource = customProvider.IsValid()
-            ? (config_.memoryProvider.queryFn == customProvider.queryFn &&
-               config_.memoryProvider.ctx == customProvider.ctx)
-            : (!config_.memoryProvider.IsValid() && config_.adapter3.Get() == adapter.Get());
-        if (!sameSource) {
-            return false;
+        if (inFlightDxgiPollTicket_ != ticket) {
+            return false; // Initialize superseded the old sample, even with the same provider.
         }
+        inFlightDxgiPollTicket_ = 0ull;
         if (queriedOk && sample.localValid) {
             dxgiLocalBudgetKnown_ = (sample.localBudgetBytes > 0ull);
             dxgiLocalBudgetBytes_ = sample.localBudgetBytes;
@@ -1402,7 +1412,9 @@ bool ScarlettVramBudget::RefreshMemoryInfoImpl(bool force) const
             dxgiNonLocalUsageBytes_ = 0ull;
         }
         streamedHeapsAtLookBytes_ = streamedNow;
-        placedSinceLookBytes_.store(0ull, std::memory_order_release);
+        // Retire the old reservations, not grants made while the sampling call
+        // was in progress. Those are not guaranteed to be reflected in the sample.
+        AtomicSatSubSub(placedSinceLookBytes_, placedAtPollStart);
         hasPolledDxgi_ = true;
         const INT64 sampleMs = NowMs();
         lastLookFrame_.store(curFrame, std::memory_order_relaxed);

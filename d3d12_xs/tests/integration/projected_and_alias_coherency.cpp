@@ -2206,12 +2206,89 @@ int RunAliasPoolWbfSkipAndProjectedCoherency()
     return 0;
 }
 
+// Fixed DXGI observations, not real memory pressure. Each route materializes one
+// 64 KiB title buffer and checks its actual native heap; no command list or queue.
+int RunGpuOptimalL1Admission()
+{
+    using namespace pc_compat::d3d12_internal;
+    using Microsoft::WRL::ComPtr;
+    constexpr UINT64 width = 64u * 1024u;
+    constexpr UINT64 budgetBytes = 8ull * 1024u * 1024u * 1024u;
+
+    ComPtr<ID3D12Device> device;
+    if (!CreateOracleD3D12Device(device)) return ReturnTestBlocked("H05: D3D12 device unavailable");
+    D3D12_FEATURE_DATA_ARCHITECTURE arch{};
+    if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, &arch, sizeof(arch))) || arch.UMA)
+        return ReturnTestSkip("H05: discrete local/nonlocal heaps required");
+    const HMODULE xmem = AcquirePinnedXMemModuleForTest();
+    const auto allocate = xmem ? std::bit_cast<XMemVirtualAllocFn>(GetProcAddress(xmem, "XMemVirtualAlloc")) : nullptr;
+    if (!allocate) return ReturnTestBlocked("H05: XMemVirtualAlloc unavailable");
+
+    ScarlettVramBudget::DxgiVideoMemorySample sample{};
+    sample.localValid = sample.nonLocalValid = true;
+    sample.localBudgetBytes = sample.nonLocalBudgetBytes = budgetBytes;
+    ScarlettVramBudget::AdapterMemoryConfig cfg{};
+    cfg.dedicatedVideoMemoryBytes = cfg.sharedSystemMemoryBytes = budgetBytes;
+    cfg.memoryProvider = {[](void* p, bool, ScarlettVramBudget::DxgiVideoMemorySample& out) noexcept {
+        out = *static_cast<const ScarlettVramBudget::DxgiVideoMemorySample*>(p);
+        return true;
+    }, &sample};
+    ScarlettDevice title{};
+    title.vtable = GetScarlettDeviceVTable();
+    title.desktop = device;
+    title.vramBudget = std::make_shared<ScarlettVramBudget>();
+    title.vramBudget->Initialize(cfg);
+    title.lifecycleState = std::make_shared<ResourceLifecycleState>();
+    title.lifecycleState->vramBudget = title.vramBudget;
+    const auto fig = title.vramBudget->QueryCardFigures(true);
+    const UINT64 soft = fig.PlaceableL1LimitBytes(), target = fig.TargetBytes();
+    if (!fig.valid || target <= soft + 2u * width)
+        return ReturnTestBlocked("H05: configured target leaves no ordinary/optimal observation window");
+
+    const struct { const char* name; UINT64 flags, usage; bool optimal, expectLocal; } rows[]{
+        {"ordinary above 80%", kXMemFlagStandardBandwidthPreferred, soft + width, false, false},
+        {"GPU preferred above 80%", kXMemFlagGpuOptimalBandwidthPreferred, soft + width, true, true},
+        {"GPU required exact target fit", kXMemFlagGpuOptimalBandwidthRequired, target - width, true, true},
+        {"GPU required target full", kXMemFlagGpuOptimalBandwidthRequired, target, true, false},
+    };
+    UINT64 frame = 0;
+    for (const auto& row : rows) {
+        sample.localUsageBytes = row.usage;
+        title.vramBudget->BeginFrame(++frame);
+        const auto freeTitle = [](void* p) noexcept { if (p) VirtualFree(p, 0, MEM_RELEASE); };
+        const std::unique_ptr<void, decltype(freeTitle)> memory(allocate(nullptr, width,
+            MEM_RESERVE | MEM_COMMIT, kXMemFlagGraphics | row.flags, PAGE_READWRITE), freeTitle);
+        if (!memory) return ReturnTestBlocked("H05: 64 KiB title allocation unavailable");
+        const auto meta = QueryScarlettXMemRegionMetadata(reinterpret_cast<UINT64>(memory.get()), width);
+        if (meta.IsGpuOwnedAliasPoolReservation() || DecodeScarlettXMemSemantics(meta).isGpuOptimalBandwidth != row.optimal)
+            return ReturnTestBlocked("H05: requested non-alias XMem bandwidth classification unavailable");
+        const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0, width, 1, 1, 1, DXGI_FORMAT_UNKNOWN,
+            {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+        ComPtr<ID3D12Resource> proxy;
+        const HRESULT hr = ScarlettDevice::CreateUmaResource(&title, memory.get(), &desc,
+            IID_PPV_ARGS(proxy.GetAddressOf()), "H05-L1Optimal");
+        auto* wrapped = ScarlettResource::TryFromResource(proxy.Get());
+        if (FAILED(hr) || !wrapped || ScarlettResource::UnwrapIfMaterialized(proxy.Get())) return kTestRcFail;
+        D3D12_HEAP_PROPERTIES props{};
+        ID3D12Resource* const native = wrapped->EnsureNative();
+        if (!native || FAILED(native->GetHeapProperties(&props, nullptr))) return kTestRcFail;
+        const bool match = row.expectLocal ? props.Type == D3D12_HEAP_TYPE_DEFAULT : IsGpuOnlyNonLocalBufferHeap(props);
+        std::printf("[H05] %s: heap=%u pool=%u, bytes=%llu\n", row.name,
+            static_cast<UINT>(props.Type), static_cast<UINT>(props.MemoryPoolPreference), native->GetDesc().Width);
+        if (!match || native->GetDesc().Width != width) return kTestRcFail;
+    }
+    return kTestRcPass;
+}
+
 } // namespace
 
 void RegisterProjectedAndAliasCoherencyCases(std::vector<pc_compat::test_runner::CaseSpec>& cases)
 {
     using pc_compat::test_runner::kDepGpu;
 
+    cases.push_back(MakeCaseSpec(
+        "h05-gpu-optimal-l1-admission", "integration", "uma,budget", kGpuXmemDeps, false, false, false,
+        "Real 64 KiB lazy buffer heaps with synthetic ordinary/optimal budget windows", &RunGpuOptimalL1Admission));
     cases.push_back(MakeCaseSpec(
         "projected-uma-refresh", "integration", "projected,uma", kDepGpu, true, true, false,
         "Projected UMA buffer refresh",

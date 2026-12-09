@@ -17,6 +17,21 @@
 
 namespace pc_compat {
 
+namespace scarlett_present_detail {
+
+[[nodiscard]] constexpr bool ShouldExpandStudioRgb8(
+    DXGI_FORMAT src, uint32_t srcColorSpace, DXGI_FORMAT overlay, DXGI_FORMAT dest,
+    DXGI_COLOR_SPACE_TYPE destColorSpace, bool hdr) noexcept {
+    // A single typed UNORM plane supplies encoded RGB to an 8-bit full-range
+    // SDR swap chain. Do not apply this to _SRGB SRVs, HDR or alpha composition.
+    return src == DXGI_FORMAT_R8G8B8A8_UNORM && dest == DXGI_FORMAT_R8G8B8A8_UNORM &&
+        srcColorSpace == DXGI_COLOR_SPACE_RGB_STUDIO_G22_NONE_P709 &&
+        destColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 &&
+        overlay == DXGI_FORMAT_UNKNOWN && !hdr;
+}
+
+} // namespace scarlett_present_detail
+
 // Lock-free process-wide Present timing profile separating 3D frames from UI frames.
 // Tracks WaitForFenceValue(slot.fenceValue) backpressure stalls and IDXGISwapChain::Present()
 // durations independently so fast UI frames cannot dilute 3D Present bottleneck visibility.
@@ -238,6 +253,7 @@ private:
     static constexpr uint32_t kDstTransferLinearSdrFp16 = 4u;
 
     static constexpr uint32_t kComposeFlagTonemapScene = 1u;
+    static constexpr uint32_t kComposeFlagExpandStudioRgb8 = 2u;
 
     struct ResolvedPlaneRects {
         float srcRect0[4]{0.0f, 0.0f, 1.0f, 1.0f};

@@ -1560,6 +1560,22 @@ InProcessTelemetryCollector& GetTelemetryCollector() noexcept
     return s_collector;
 }
 
+bool ShouldCollectTelemetryFileSamples() noexcept
+{
+    // Dynamic config may attach a file later; preserve the pre-toggle history in that mode.
+    static const bool s_collect =
+        ShouldBypassEnvVarCache() || !GetTelemetryFilePathCachedRef().empty();
+    return s_collect;
+}
+
+template <void (InProcessTelemetryCollector::*Increment)() noexcept>
+void IncrementTelemetryFileCounter() noexcept
+{
+    if (ShouldCollectTelemetryFileSamples()) {
+        (GetTelemetryCollector().*Increment)();
+    }
+}
+
 } // namespace
 
 namespace cmdlist_telemetry {
@@ -1645,17 +1661,19 @@ void IncRecordingFailures(UINT slot, HRESULT hr) noexcept
     GetTelemetryCollector().IncRecordingFailures(slot, hr);
 }
 
-void IncClearRtvs() noexcept { GetTelemetryCollector().IncClearRtvs(); }
-void IncClearDsvs() noexcept { GetTelemetryCollector().IncClearDsvs(); }
-void IncBarriers() noexcept { GetTelemetryCollector().IncBarriers(); }
-void IncCopyMem() noexcept { GetTelemetryCollector().IncCopyMem(); }
-void IncFrameMarkers() noexcept { GetTelemetryCollector().IncFrameMarkers(); }
-void IncCompletions() noexcept { GetTelemetryCollector().IncCompletions(); }
-void IncTimestamps() noexcept { GetTelemetryCollector().IncTimestamps(); }
+void IncClearRtvs() noexcept { IncrementTelemetryFileCounter<&InProcessTelemetryCollector::IncClearRtvs>(); }
+void IncClearDsvs() noexcept { IncrementTelemetryFileCounter<&InProcessTelemetryCollector::IncClearDsvs>(); }
+void IncBarriers() noexcept { IncrementTelemetryFileCounter<&InProcessTelemetryCollector::IncBarriers>(); }
+void IncCopyMem() noexcept { IncrementTelemetryFileCounter<&InProcessTelemetryCollector::IncCopyMem>(); }
+void IncFrameMarkers() noexcept { IncrementTelemetryFileCounter<&InProcessTelemetryCollector::IncFrameMarkers>(); }
+void IncCompletions() noexcept { IncrementTelemetryFileCounter<&InProcessTelemetryCollector::IncCompletions>(); }
+void IncTimestamps() noexcept { IncrementTelemetryFileCounter<&InProcessTelemetryCollector::IncTimestamps>(); }
 
 void OnClose(const ActivePassSharedState* shared, bool failed) noexcept
 {
-    GetTelemetryCollector().OnClose(shared, failed);
+    if (failed || ShouldCollectTelemetryFileSamples()) {
+        GetTelemetryCollector().OnClose(shared, failed);
+    }
 }
 
 void Flush(bool isExit) noexcept { GetTelemetryCollector().Flush(isExit); }
@@ -1672,7 +1690,9 @@ void RegisterTelemetryDescriptorBridge(const std::shared_ptr<pc_compat::Scarlett
 void RecordPresentTelemetry(UINT64 gbDraws, bool isScene3dActive,
                             double presMs, double reclaimMs) noexcept
 {
-    GetTelemetryCollector().RecordDirectPresent(gbDraws, isScene3dActive, presMs, reclaimMs);
+    if (ShouldCollectTelemetryFileSamples()) {
+        GetTelemetryCollector().RecordDirectPresent(gbDraws, isScene3dActive, presMs, reclaimMs);
+    }
 }
 
 } // namespace pc_compat::d3d12_internal

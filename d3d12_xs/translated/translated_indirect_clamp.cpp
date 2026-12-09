@@ -106,7 +106,6 @@ bool CoversBufferRange(
     ID3D12Resource* resource,
     UINT64 offset,
     UINT64 size,
-    bool requireSrvReadable,
     bool* outAllowUav = nullptr,
     UINT64* outGpuVa = nullptr,
     bool* outIsUploadHeap = nullptr) noexcept
@@ -117,19 +116,17 @@ bool CoversBufferRange(
     if (!resource) return false;
     const D3D12_RESOURCE_DESC desc = resource->GetDesc();
     if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) return false;
+    if ((desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0) {
+        return false;
+    }
     bool isCpuUpload = false;
-    if (requireSrvReadable || outIsUploadHeap) {
-        if (requireSrvReadable && (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0) {
+    D3D12_HEAP_PROPERTIES heapProps{};
+    if (SUCCEEDED(resource->GetHeapProperties(&heapProps, nullptr))) {
+        if (heapProps.Type == D3D12_HEAP_TYPE_READBACK) {
             return false;
         }
-        D3D12_HEAP_PROPERTIES heapProps{};
-        if (SUCCEEDED(resource->GetHeapProperties(&heapProps, nullptr))) {
-            if (requireSrvReadable && heapProps.Type == D3D12_HEAP_TYPE_READBACK) {
-                return false;
-            }
-            isCpuUpload = heapProps.Type == D3D12_HEAP_TYPE_UPLOAD ||
-                heapProps.Type == D3D12_HEAP_TYPE_GPU_UPLOAD;
-        }
+        isCpuUpload = heapProps.Type == D3D12_HEAP_TYPE_UPLOAD ||
+            heapProps.Type == D3D12_HEAP_TYPE_GPU_UPLOAD;
     }
     const UINT64 gpuVa = resource->GetGPUVirtualAddress();
     if (!gpuVa) return false;
@@ -152,7 +149,7 @@ bool CoversBufferRangeFast(
     bool* outIsUploadHeap = nullptr) noexcept
 {
     if (!known.valid) {
-        return CoversBufferRange(resource, offset, size, true, outAllowUav, outGpuVa, outIsUploadHeap);
+        return CoversBufferRange(resource, offset, size, outAllowUav, outGpuVa, outIsUploadHeap);
     }
     if (outAllowUav) *outAllowUav = false;
     if (outGpuVa) *outGpuVa = 0ull;
