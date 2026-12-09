@@ -344,6 +344,72 @@ bool RecordUavShadowPreSyncForDirectTable(
 
 thread_local bool g_lastRootVaRecordedGpuCopy = false;
 
+// Stable native-resource resolution for registered buffer root VAs, keyed by
+// registry instance, buffer mutation epoch, binding token and the peeked
+// SpanMetadata fields. A hit is only used after the current registration has
+// been re-peeked and every key field still matches, and the type/range proof
+// (CanBindRootBuffer) is recomputed from the cached descriptor. Per-type
+// content work (CBV staging/refresh, SRV/UAV UMA refresh, UAV GPU-written
+// marking) still runs on every call; only registry ResolveAny, lazy-buffer
+// materialization choice, GetDesc and repeated GetGPUVirtualAddress are
+// avoided. Entries are stored only for registrations that already had a
+// native resource at peek time, so lazy/proxy materialization always takes
+// the slow path.
+struct GraphicsRootVaStableCache {
+    static constexpr size_t kSlots = 64u;
+    struct Entry {
+        bool valid = false;
+        UINT64 registryId = 0ull;
+        UINT64 bufferEpoch = 0ull;
+        UINT64 lookupVa = 0ull;
+        D3D12_ROOT_PARAMETER_TYPE type = D3D12_ROOT_PARAMETER_TYPE_CBV;
+        UINT64 token = 0ull;
+        UINT64 nativeIdentity = 0ull;
+        UINT64 baseAddress = 0ull;
+        UINT64 backingBytes = 0ull;
+        UINT64 offset = 0ull;
+        UINT64 nativeBaseOffset = 0ull;
+        bool isProjectedBuffer = false;
+        D3D12_RESOURCE_DESC metaDesc{};
+        D3D12_RESOURCE_DESC resolvedDesc{};
+        UINT64 nativeOffset = 0ull;
+        UINT64 remainingBytes = 0ull;
+        D3D12_GPU_VIRTUAL_ADDRESS baseGpuVa = 0ull;
+        D3D12_GPU_VIRTUAL_ADDRESS gpuVa = 0ull;
+        ComPtr<ID3D12Resource> native;
+    };
+    std::array<Entry, kSlots> entries{};
+
+    static size_t SlotFor(UINT64 registryId, UINT64 lookupVa,
+                          D3D12_ROOT_PARAMETER_TYPE type) noexcept
+    {
+        UINT64 h = lookupVa ^ (registryId * 0x9E3779B97F4A7C15ull);
+        h ^= static_cast<UINT64>(type) * 0xBF58476D1CE4E5B9ull;
+        h ^= h >> 33u;
+        h *= 0xFF51AFD7ED558CCDull;
+        h ^= h >> 33u;
+        return static_cast<size_t>(h) & (kSlots - 1u);
+    }
+};
+thread_local GraphicsRootVaStableCache g_graphicsRootVaStableCache{};
+
+bool LookupGraphicsRootVaStableBase(
+    ID3D12Resource* resource, D3D12_GPU_VIRTUAL_ADDRESS gpuVa,
+    D3D12_ROOT_PARAMETER_TYPE type, D3D12_GPU_VIRTUAL_ADDRESS& outBaseGpuVa) noexcept
+{
+    outBaseGpuVa = 0ull;
+    if (!resource || !gpuVa) {
+        return false;
+    }
+    for (const auto& e : g_graphicsRootVaStableCache.entries) {
+        if (e.valid && e.native.Get() == resource && e.type == type && e.gpuVa == gpuVa) {
+            outBaseGpuVa = e.baseGpuVa;
+            return e.baseGpuVa != 0ull;
+        }
+    }
+    return false;
+}
+
 bool DefaultResolveGraphicsRootVa(
     void* context, UINT64 titleVa, D3D12_ROOT_PARAMETER_TYPE type,
     scarlett_compute::ResolvedRootGpuVa& out) noexcept
@@ -380,42 +446,129 @@ try
                 (!meta.hasNative || meta.desc.Width == 0ull ||
                  binding_common::CanBindRootBuffer(
                      type, meta.desc, meta.offset, meta.backingBytes, minLookupBytes, meta.nativeBaseOffset));
-            pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry entry{};
-            if (canTryResolve) {
-                pc_compat::ScarlettResourceAddressRegistry::ResolveOptions opts{};
-                opts.preferredDimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-                opts.includeProxy = !meta.hasNative;
-                opts.includeNative = true;
-                if (list->resourceRegistry->ResolveAny(lookupVa, entry, opts)) {
-                    pc_compat::ScarlettResource::MaterializeRegisteredBuffer(*list->resourceRegistry, lookupVa, entry);
-                    hasProjectedBinding |= entry.isProjectedBuffer;
+            const UINT64 bufferEpoch = list->resourceRegistry->BufferMutationEpoch();
+            const UINT64 registryId = list->resourceRegistry->RegistryId();
+            D3D12_RESOURCE_DESC resolvedDesc{};
+            UINT64 remaining = 0ull;
+            UINT64 nativeOffset = 0ull;
+            D3D12_GPU_VIRTUAL_ADDRESS baseGpu = 0ull;
+            UINT64 resolvedToken = 0ull;
+            bool resolvedIsProjected = false;
+            bool resolvedFromStable = false;
+            ComPtr<ID3D12Resource> resolvedNative;
+            if (canTryResolve && meta.hasNative && (bufferEpoch & 1ull) == 0ull) {
+                const auto& stable = g_graphicsRootVaStableCache.entries[
+                    GraphicsRootVaStableCache::SlotFor(registryId, lookupVa, type)];
+                if (stable.valid && stable.registryId == registryId &&
+                    stable.bufferEpoch == bufferEpoch && stable.lookupVa == lookupVa &&
+                    stable.type == type && stable.token == meta.token &&
+                    stable.nativeIdentity == meta.nativeIdentity &&
+                    stable.baseAddress == meta.baseAddress &&
+                    stable.backingBytes == meta.backingBytes && stable.offset == meta.offset &&
+                    stable.nativeBaseOffset == meta.nativeBaseOffset &&
+                    stable.isProjectedBuffer == meta.isProjectedBuffer &&
+                    stable.metaDesc.Dimension == meta.desc.Dimension &&
+                    stable.metaDesc.Width == meta.desc.Width &&
+                    stable.metaDesc.Height == meta.desc.Height &&
+                    stable.metaDesc.DepthOrArraySize == meta.desc.DepthOrArraySize &&
+                    stable.metaDesc.MipLevels == meta.desc.MipLevels &&
+                    stable.metaDesc.Format == meta.desc.Format &&
+                    stable.metaDesc.Flags == meta.desc.Flags && stable.native) {
+                    const UINT64 stableRemaining = binding_common::RootBufferRemaining(
+                        stable.resolvedDesc, stable.offset, stable.backingBytes,
+                        stable.nativeBaseOffset);
+                    const UINT64 stableNativeOffset = stable.nativeBaseOffset + stable.offset;
+                    const D3D12_GPU_VIRTUAL_ADDRESS stableGpuVa =
+                        stable.baseGpuVa + stableNativeOffset;
+                    if (stable.baseGpuVa && stableGpuVa >= stable.baseGpuVa &&
+                        (stableGpuVa % alignBytes) == 0ull && stableRemaining != 0ull &&
+                        binding_common::CanBindRootBuffer(
+                            type, stable.resolvedDesc, stable.offset, stable.backingBytes,
+                            minLookupBytes, stable.nativeBaseOffset)) {
+                        resolvedDesc = stable.resolvedDesc;
+                        remaining = stableRemaining;
+                        nativeOffset = stableNativeOffset;
+                        baseGpu = stable.baseGpuVa;
+                        resolvedToken = stable.token;
+                        resolvedIsProjected = stable.isProjectedBuffer;
+                        resolvedFromStable = true;
+                        resolvedNative = stable.native;
+                    }
                 }
             }
-            if (!entry.native || entry.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
-                return false;
+            if (!resolvedFromStable) {
+                pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry entry{};
+                if (canTryResolve) {
+                    pc_compat::ScarlettResourceAddressRegistry::ResolveOptions opts{};
+                    opts.preferredDimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                    opts.includeProxy = !meta.hasNative;
+                    opts.includeNative = true;
+                    if (list->resourceRegistry->ResolveAny(lookupVa, entry, opts)) {
+                        pc_compat::ScarlettResource::MaterializeRegisteredBuffer(*list->resourceRegistry, lookupVa, entry);
+                        hasProjectedBinding |= entry.isProjectedBuffer;
+                    }
+                }
+                if (!entry.native || entry.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+                    return false;
+                }
+                resolvedDesc = entry.desc;
+                if (resolvedDesc.Width == 0ull) {
+                    resolvedDesc = entry.native->GetDesc();
+                }
+                if (!binding_common::CanBindRootBuffer(
+                        type, resolvedDesc, entry.offset, entry.backingBytes, minLookupBytes, entry.nativeBaseOffset)) {
+                    return false;
+                }
+                remaining = binding_common::RootBufferRemaining(
+                    resolvedDesc, entry.offset, entry.backingBytes, entry.nativeBaseOffset);
+                nativeOffset = entry.nativeBaseOffset + entry.offset;
+                baseGpu = entry.native->GetGPUVirtualAddress();
+                resolvedToken = entry.token;
+                resolvedIsProjected = entry.isProjectedBuffer;
+                resolvedNative = entry.native;
+                const D3D12_GPU_VIRTUAL_ADDRESS slowGpuVa = baseGpu + nativeOffset;
+                if (baseGpu && slowGpuVa >= baseGpu && (slowGpuVa % alignBytes) == 0ull &&
+                    meta.hasNative && (bufferEpoch & 1ull) == 0ull &&
+                    list->resourceRegistry->BufferMutationEpoch() == bufferEpoch &&
+                    static_cast<UINT64>(reinterpret_cast<uintptr_t>(entry.native.Get())) == meta.nativeIdentity &&
+                    entry.token == meta.token && entry.baseAddress == meta.baseAddress &&
+                    entry.offset == meta.offset &&
+                    entry.backingBytes == meta.backingBytes &&
+                    entry.nativeBaseOffset == meta.nativeBaseOffset &&
+                    entry.isProjectedBuffer == meta.isProjectedBuffer) {
+                    auto& stable = g_graphicsRootVaStableCache.entries[
+                        GraphicsRootVaStableCache::SlotFor(registryId, lookupVa, type)];
+                    stable.valid = true;
+                    stable.registryId = registryId;
+                    stable.bufferEpoch = bufferEpoch;
+                    stable.lookupVa = lookupVa;
+                    stable.type = type;
+                    stable.token = entry.token;
+                    stable.nativeIdentity = meta.nativeIdentity;
+                    stable.baseAddress = entry.baseAddress;
+                    stable.backingBytes = entry.backingBytes;
+                    stable.offset = entry.offset;
+                    stable.nativeBaseOffset = entry.nativeBaseOffset;
+                    stable.isProjectedBuffer = entry.isProjectedBuffer;
+                    stable.metaDesc = meta.desc;
+                    stable.resolvedDesc = resolvedDesc;
+                    stable.nativeOffset = nativeOffset;
+                    stable.remainingBytes = remaining;
+                    stable.baseGpuVa = baseGpu;
+                    stable.gpuVa = slowGpuVa;
+                    stable.native = resolvedNative;
+                }
             }
-            D3D12_RESOURCE_DESC resolvedDesc = entry.desc;
-            if (resolvedDesc.Width == 0ull) {
-                resolvedDesc = entry.native->GetDesc();
-            }
-            if (!binding_common::CanBindRootBuffer(
-                    type, resolvedDesc, entry.offset, entry.backingBytes, minLookupBytes, entry.nativeBaseOffset)) {
-                return false;
-            }
-            const UINT64 remaining = binding_common::RootBufferRemaining(
-                resolvedDesc, entry.offset, entry.backingBytes, entry.nativeBaseOffset);
-            const UINT64 nativeOffset = entry.nativeBaseOffset + entry.offset;
-            const D3D12_GPU_VIRTUAL_ADDRESS baseGpu = entry.native->GetGPUVirtualAddress();
             const D3D12_GPU_VIRTUAL_ADDRESS gpuVa = baseGpu + nativeOffset;
             if (!baseGpu || gpuVa < baseGpu || (gpuVa % alignBytes) != 0ull) {
                 return false;
             }
-            out.resource = entry.native;
+            out.resource = resolvedNative;
             out.gpuVirtualAddress = gpuVa;
             out.remainingBytes = remaining;
             out.desc = resolvedDesc;
             out.isUmaPoolBacked = false;
-            const UINT64 projectionToken = entry.isProjectedBuffer ? entry.token : 0ull;
+            const UINT64 projectionToken = resolvedIsProjected ? resolvedToken : 0ull;
             if (type == D3D12_ROOT_PARAMETER_TYPE_CBV) {
                 ComPtr<ID3D12Device> devHold;
                 if (TryStageNativeRootCbv(
@@ -443,23 +596,23 @@ try
                 const UINT64 refreshBytes = (std::min)(out.remainingBytes, kMaxCbvBytes);
                 (void)RefreshRegisteredUmaBufferAtVa(
                     MakeTranslatedBufRefreshCtx(*list, devHold, &g_lastRootVaRecordedGpuCopy),
-                    entry.native.Get(), lookupVa, refreshBytes, projectionToken);
+                    out.resource.Get(), lookupVa, refreshBytes, projectionToken);
                 return true;
             }
             if (type == D3D12_ROOT_PARAMETER_TYPE_SRV) {
                 ComPtr<ID3D12Device> devHold;
                 (void)RefreshRegisteredUmaBufferAtVa(
                     MakeTranslatedBufRefreshCtx(*list, devHold, &g_lastRootVaRecordedGpuCopy),
-                    entry.native.Get(), lookupVa, out.remainingBytes, projectionToken);
+                    out.resource.Get(), lookupVa, out.remainingBytes, projectionToken);
                 return true;
             }
             if (type == D3D12_ROOT_PARAMETER_TYPE_UAV) {
                 ComPtr<ID3D12Device> devHold;
                 (void)RefreshRegisteredUmaBufferAtVa(
                     MakeTranslatedBufRefreshCtx(*list, devHold, &g_lastRootVaRecordedGpuCopy),
-                    entry.native.Get(), lookupVa, out.remainingBytes, projectionToken);
+                    out.resource.Get(), lookupVa, out.remainingBytes, projectionToken);
                 pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(
-                    entry.native.Get(), nativeOffset, nativeOffset + remaining);
+                    out.resource.Get(), nativeOffset, nativeOffset + remaining);
                 return true;
             }
             return true;
@@ -1257,6 +1410,27 @@ void TraceGeometryDrawCoverage(const TranslatedResolvers& state) noexcept
         state.list.recordingGeneration, op, flags, bindingsSeen ? state.geometryTraceReads : 0u);
 }
 
+// Summary-aware overload defined in translated_gfx_caches.cpp: when the
+// lease summary is complete, mirror-current and proves no texture SRV/UAV,
+// texture token reading and digest are skipped entirely.
+void SyncTranslatedTableUmaTextures(
+    ScarlettCommandList& list,
+    UINT64 titleHandle,
+    UINT tableCount,
+    bool& outRecordedUpload,
+    const cmdlist_binding_detail::DescriptorTableScan* scan,
+    std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens,
+    const TableResourceAccessSummary* accessSummary,
+    const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* lease) noexcept;
+
+// Bounded-view overload consuming a verified base GPU VA from stable root
+// resolution; a zero hint falls back to querying the resource.
+bool AcquireBoundedRootView(
+    ScarlettCommandList& list, ID3D12DescriptorHeap* heap, ID3D12Resource* resource,
+    D3D12_GPU_VIRTUAL_ADDRESS address, UINT64 bytes, bool unordered, bool allowUnalignedBias,
+    D3D12_GPU_DESCRIPTOR_HANDLE& outHandle, UINT& outByteBias, bool* outCacheHit,
+    D3D12_GPU_VIRTUAL_ADDRESS cachedBaseGpuVa) noexcept;
+
 bool ResolveTableEx(
     void* context,
     const gfx::GraphicsTableResolveRequest& request,
@@ -1599,7 +1773,8 @@ try
         if (tableMayAccessTextureSrv) {
             SyncTranslatedTableUmaTextures(
                 state.list, titleHandle, resolvedCount, state.recordedUmaUploads,
-                postScan, postPreScanned);
+                postScan, postPreScanned,
+                lease ? lease->ResourceAccessSummary().get() : nullptr, lease.Get());
             if (rescannedAfterResolve &&
                 state.list.descriptors->ReadMirrorMetadataVersion() != postResolveVersion) {
                 postScan = nullptr;
@@ -1729,9 +1904,10 @@ try
     }
     out.resolvedSpan = resolvedCount;
     if (lease) {
-        state.list.PrepareDynamicTableLeases();
         const auto* const leaseRaw = lease.Get();
-        state.list.dynamicTableLeases.push_back(std::move(lease));
+        if (state.list.AppendDynamicTableLeaseUnique(std::move(lease)) == UINT_MAX) {
+            return false;
+        }
         if (leaseRaw) {
             RecordListDeferredLeaseUavWrites(
                 state.list.cachedDesktopDevice.Get(),
@@ -1944,7 +2120,9 @@ try
             }
             if (pendingLease) {
                 const auto* const rawLease = pendingLease.Get();
-                state.list.dynamicTableLeases.push_back(std::move(pendingLease));
+                if (state.list.AppendDynamicTableLeaseUnique(std::move(pendingLease)) == UINT_MAX) {
+                    return false;
+                }
                 if (rawLease) {
                     RecordListDeferredLeaseUavWrites(
                         state.list.cachedDesktopDevice.Get(),
@@ -2000,7 +2178,9 @@ try
                 }
                 const std::span<const Bridge::CpuMirrorToken> singleToken(&tok, 1u);
                 SyncTranslatedTableUmaTextures(
-                    state.list, sourceHandle, 1u, state.recordedUmaUploads, nullptr, singleToken);
+                    state.list, sourceHandle, 1u, state.recordedUmaUploads, nullptr, singleToken,
+                    retainedLease ? retainedLease->ResourceAccessSummary().get() : nullptr,
+                    retainedLease);
                 ComPtr<ID3D12Device> devHold;
                 (void)RefreshTranslatedTableUmaBuffers(
                     MakeTranslatedBufRefreshCtx(state.list, devHold, &state.recordedUmaUploads),
@@ -2040,9 +2220,35 @@ try
         }
     }
 
+    // Certify the leading base slots that every base-range consumer below
+    // actually covers. Texture sync walks the full base span (chunked token
+    // reads beyond its 256-token pre-read buffer) and the alias scan walks
+    // the full base span when no valid scan trims it, so neither imposes a
+    // hard cap below baseTableSpan. Buffer refresh and the summary path
+    // share one hard window, UmaTableScanLimit(refreshCount): the summary
+    // consumes only entries below that span and the token fallback scans
+    // only that many tokens. Slots beyond it keep per-slot preparation.
+    // With the CPU mirror off those consumers return without walking any
+    // slot, and with pending-raw work present per-slot RAW materialization
+    // cannot be replaced by the base-range passes, so the skip span is 0.
+    gfx::RootIndexedTableRequest scopedReq = req;
+    const bool anyBaseIndex = std::any_of(
+        req.relativeIndices.begin(), req.relativeIndices.end(),
+        [&](uint32_t relIndex) noexcept { return relIndex < req.baseTableSpan; });
+    if (anyBaseIndex && cpuMirrorOn && req.baseTableSpan > 0u &&
+        !state.list.descriptors->HasAnyShaderVisiblePendingRawDirty()) {
+        const auto basePreScan = cmdlist_binding_detail::ScanDescriptorTableTokens(
+            req.titleHandle, req.baseTableSpan, false);
+        const UINT baseRefreshCount = cmdlist_binding_detail::ComputeTableUmaBufferRefreshCount(
+            basePreScan.valid ? &basePreScan : nullptr, req.baseTableSpan);
+        scopedReq.basePrepareSkipSpan = gfx::ComputeRootIndexedBasePrepareSkipSpan(
+            req.baseTableSpan, req.baseTableSpan, UmaTableScanLimit(baseRefreshCount),
+            req.baseTableSpan);
+    }
+
     const char* rivErr = nullptr;
     if (!gfx::PrepareRootIndexedTableScoped(
-            req, resolveSpan, retainTable, prepareSourceView, rollback,
+            scopedReq, resolveSpan, retainTable, prepareSourceView, rollback,
             state.boundViewHeap, viewHeapCount, viewHeapLimit, out, &rivErr)) {
         if (pc_compat::TraceEnabled()) {
             static std::atomic<UINT64> s_rivResolveFail{0ull};
@@ -2080,7 +2286,9 @@ try
             baseScan.valid ? &baseScan : nullptr;
         SyncTranslatedTableUmaTextures(
             state.list, req.titleHandle, req.baseTableSpan, state.recordedUmaUploads,
-            baseScanPtr, basePreScanned);
+            baseScanPtr, basePreScanned,
+            retainedLease ? retainedLease->ResourceAccessSummary().get() : nullptr,
+            retainedLease);
         const UINT baseUmaCount =
             cmdlist_binding_detail::ComputeTableUmaBufferRefreshCount(baseScanPtr, req.baseTableSpan);
         if (baseUmaCount > 0u) {
@@ -2231,7 +2439,11 @@ bool ResolveRootVa(void* context, UINT64 titleVa, D3D12_ROOT_PARAMETER_TYPE type
             state.umaUavCount = static_cast<UINT>(state.umaUavResources.size());
             if (gfx::MayWriteGraphicsBufferUav(state.plan)) {
                 ComputeBufferAliasWriter rootWriter{out.resource.Get()};
-                const UINT64 baseVa = out.resource->GetGPUVirtualAddress();
+                D3D12_GPU_VIRTUAL_ADDRESS stableBaseVa = 0ull;
+                const UINT64 baseVa = LookupGraphicsRootVaStableBase(
+                    out.resource.Get(), out.gpuVirtualAddress, type, stableBaseVa)
+                    ? stableBaseVa
+                    : out.resource->GetGPUVirtualAddress();
                 if (baseVa != 0ull && out.gpuVirtualAddress >= baseVa && out.remainingBytes != 0ull) {
                     const UINT64 offset = out.gpuVirtualAddress - baseVa;
                     const UINT64 bytes = out.remainingBytes & ~3ull;
@@ -2270,9 +2482,12 @@ try
     auto& list = state.list;
     bool cacheHit = false;
     UINT byteBias = 0u;
+    D3D12_GPU_VIRTUAL_ADDRESS cachedBaseGpuVa = 0ull;
+    (void)LookupGraphicsRootVaStableBase(
+        root.resource.Get(), root.gpuVirtualAddress, type, cachedBaseGpuVa);
     const bool ok = AcquireBoundedRootView(list, heap, root.resource.Get(), root.gpuVirtualAddress,
         root.remainingBytes, type == D3D12_ROOT_PARAMETER_TYPE_UAV, allowUnalignedBias,
-        out, byteBias, &cacheHit);
+        out, byteBias, &cacheHit, cachedBaseGpuVa);
     (cacheHit ? g_translated3DDiag.rootSrvCacheHit : g_translated3DDiag.rootSrvCacheMiss)
         .fetch_add(1ull, std::memory_order_relaxed);
     if (!ok) {
@@ -2281,7 +2496,9 @@ try
     if (type == D3D12_ROOT_PARAMETER_TYPE_SRV && root.resource) {
         const UINT target = BeginGeometryBindings(state);
         if (target < capture_frames::kMaxTargets) {
-            const UINT64 base = root.resource->GetGPUVirtualAddress();
+            const UINT64 base = cachedBaseGpuVa != 0ull
+                ? cachedBaseGpuVa
+                : root.resource->GetGPUVirtualAddress();
             const UINT64 begin = root.gpuVirtualAddress - base;
             const UINT64 width = root.desc.Width;
             // An unaligned source can publish a separate shadow. Its resource
@@ -2311,7 +2528,12 @@ try
                 static_cast<unsigned long long>(sample),
                 static_cast<UINT>(type),
                 static_cast<unsigned long long>(
-                    root.resource ? (root.gpuVirtualAddress - root.resource->GetGPUVirtualAddress()) : 0ull),
+                    root.resource
+                        ? (root.gpuVirtualAddress -
+                           (cachedBaseGpuVa != 0ull
+                                ? cachedBaseGpuVa
+                                : root.resource->GetGPUVirtualAddress()))
+                        : 0ull),
                 byteBias);
         }
     }

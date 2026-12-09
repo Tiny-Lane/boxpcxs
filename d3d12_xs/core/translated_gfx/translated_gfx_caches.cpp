@@ -649,10 +649,11 @@ UINT64 CurrentTranslatedFrameIndex(const ScarlettCommandList& list) noexcept
     return 0ull;
 }
 
-bool AcquireBoundedRootView(
+bool AcquireBoundedRootViewWithBaseHint(
     ScarlettCommandList& list, ID3D12DescriptorHeap* heap, ID3D12Resource* resource,
     D3D12_GPU_VIRTUAL_ADDRESS address, UINT64 bytes, bool unordered, bool allowUnalignedBias,
-    D3D12_GPU_DESCRIPTOR_HANDLE& outHandle, UINT& outByteBias, bool* outCacheHit) noexcept
+    D3D12_GPU_DESCRIPTOR_HANDLE& outHandle, UINT& outByteBias, bool* outCacheHit,
+    D3D12_GPU_VIRTUAL_ADDRESS cachedBaseGpuVa) noexcept
 try
 {
     outHandle = {};
@@ -665,7 +666,11 @@ try
     UINT64 effectiveBytes = bytes;
     bool biased = false;
     if (!bindNull) {
-        const auto base = resource->GetGPUVirtualAddress();
+        // A verified base from stable root resolution identifies the same
+        // immutable resource GPU VA; only fall back to querying when absent.
+        const auto base = cachedBaseGpuVa != 0ull
+            ? cachedBaseGpuVa
+            : resource->GetGPUVirtualAddress();
         if (!list.descriptors || !heap || !base || address < base || !bytes) {
             return false;
         }
@@ -710,10 +715,11 @@ try
     if (FAILED(hr) || !lease || !handle.ptr) {
         return false;
     }
-    list.PrepareDynamicTableLeases();
-    const auto index = list.dynamicTableLeases.size();
     const auto* identity = lease.Get();
-    list.dynamicTableLeases.push_back(std::move(lease));
+    const auto index = list.AppendDynamicTableLeaseUnique(std::move(lease));
+    if (index == UINT_MAX) {
+        return false;
+    }
     StoreBoundedRootViewCached(list, heap, resource, offset, effectiveBytes, unordered, biased,
         handle, index, identity, bias);
     recordDeferredRootUavWrite();
@@ -723,6 +729,27 @@ try
 }
 catch (...) {
     return false;
+}
+
+bool AcquireBoundedRootView(
+    ScarlettCommandList& list, ID3D12DescriptorHeap* heap, ID3D12Resource* resource,
+    D3D12_GPU_VIRTUAL_ADDRESS address, UINT64 bytes, bool unordered, bool allowUnalignedBias,
+    D3D12_GPU_DESCRIPTOR_HANDLE& outHandle, UINT& outByteBias, bool* outCacheHit) noexcept
+{
+    return AcquireBoundedRootViewWithBaseHint(
+        list, heap, resource, address, bytes, unordered, allowUnalignedBias,
+        outHandle, outByteBias, outCacheHit, 0ull);
+}
+
+bool AcquireBoundedRootView(
+    ScarlettCommandList& list, ID3D12DescriptorHeap* heap, ID3D12Resource* resource,
+    D3D12_GPU_VIRTUAL_ADDRESS address, UINT64 bytes, bool unordered, bool allowUnalignedBias,
+    D3D12_GPU_DESCRIPTOR_HANDLE& outHandle, UINT& outByteBias, bool* outCacheHit,
+    D3D12_GPU_VIRTUAL_ADDRESS cachedBaseGpuVa) noexcept
+{
+    return AcquireBoundedRootViewWithBaseHint(
+        list, heap, resource, address, bytes, unordered, allowUnalignedBias,
+        outHandle, outByteBias, outCacheHit, cachedBaseGpuVa);
 }
 
 const scarlett_compute::RootSignatureCatalog::Entry* ResolveTitleRootEntryLazy(
@@ -1778,6 +1805,36 @@ void SyncTranslatedTableUmaTextures(
         }
         first += count;
     }
+}
+
+// Summary-aware entry point used by translated graphics callers that hold
+// the DynamicTableLease behind the table. When the lease summary is
+// complete for the requested range, mirror-current, and its coarse
+// hasTextureSrvOrUav flag proves there is no texture SRV/UAV to sync, token
+// reading and digest work are skipped. Every other case keeps the exact
+// existing token path above.
+void SyncTranslatedTableUmaTextures(
+    ScarlettCommandList& list,
+    UINT64 titleHandle,
+    UINT tableCount,
+    bool& outRecordedUpload,
+    const cmdlist_binding_detail::DescriptorTableScan* scan,
+    std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens,
+    const TableResourceAccessSummary* accessSummary,
+    const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* lease) noexcept
+{
+    if (accessSummary != nullptr && lease != nullptr &&
+        lease->ResourceAccessSummary().get() == accessSummary &&
+        accessSummary->summaryId != 0ull &&
+        accessSummary->coveredSlotCount >= tableCount &&
+        !accessSummary->hasDynamicOrUnresolvedSlot &&
+        !accessSummary->hasTextureSrvOrUav &&
+        list.descriptors &&
+        list.descriptors->IsAccessSummaryMirrorCurrent(lease, *accessSummary)) {
+        return;
+    }
+    SyncTranslatedTableUmaTextures(
+        list, titleHandle, tableCount, outRecordedUpload, scan, preScannedTokens);
 }
 
 bool RetainResource(ScarlettCommandList& list, ID3D12Resource* resource) noexcept

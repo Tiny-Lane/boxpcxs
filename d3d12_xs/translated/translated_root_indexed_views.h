@@ -27,6 +27,14 @@ struct RootIndexedTableRequest {
     UINT requiredSpan = 0u;
     std::span<const uint32_t> relativeIndices;
     bool hasCbv = false;
+    // Number of leading base-table slots ([0, basePrepareSkipSpan)) that the
+    // caller has already covered through every base-range consumer (texture
+    // sync, buffer refresh including the summary-consumption window, alias
+    // scan, and RAW/shadow handling). PrepareRootIndexedTableScoped skips
+    // prepareSourceView only for relIndex < min(basePrepareSkipSpan,
+    // baseTableSpan). The default 0 prepares every index (fail-safe for
+    // callers that cannot certify base-range coverage).
+    UINT basePrepareSkipSpan = 0u;
 };
 
 // Result returned by a caller's root-indexed table resolver. All fields are
@@ -86,6 +94,42 @@ struct RootIndexedViewPlan {
         };
     }
 };
+
+// Effective UMA table-scan window. This mirrors UmaTableScanLimit in
+// core/uma/uma_buffer_refresh.h (256 slots above 1024, otherwise at most
+// 512); keep the two in sync. It bounds both the summary-consumption window
+// (TryRefreshTableUmaBuffersFromSummary requires coveredSlotCount >=
+// UmaTableScanLimit(refreshCount) and consumes entries with
+// relativeSlot < that span) and the token-scan fallback window in
+// RefreshTranslatedTableUmaBuffers.
+[[nodiscard]] inline constexpr UINT RootIndexedUmaScanLimit(UINT tableCount) noexcept
+{
+    if (tableCount > 1024u) {
+        return 256u;
+    }
+    return tableCount < 512u ? tableCount : 512u;
+}
+
+// Intersection of the actual coverage ranges of every base-range consumer.
+// Only slots inside every range may skip per-slot preparation; slots at or
+// beyond any range must still go through prepareSourceView. Buffer and
+// summary coverage inputs must already be effective windows (for example
+// UmaTableScanLimit(refreshCount)), not logical table widths.
+[[nodiscard]] inline constexpr UINT ComputeRootIndexedBasePrepareSkipSpan(
+    UINT baseTableSpan, UINT textureCoverage, UINT bufferCoverage, UINT aliasCoverage) noexcept
+{
+    UINT span = baseTableSpan;
+    if (textureCoverage < span) {
+        span = textureCoverage;
+    }
+    if (bufferCoverage < span) {
+        span = bufferCoverage;
+    }
+    if (aliasCoverage < span) {
+        span = aliasCoverage;
+    }
+    return span;
+}
 
 // Overflow-safe computation of the title descriptor byte address for one
 // relative view index inside a descriptor table.
@@ -344,9 +388,11 @@ private:
 //                     UINT absHeapIndex) -> bool
 //     Ensures the exact view at sourceHandle is materialized, synced (UMA/alias/
 //     UAV shadow), and its backing resource is retained on the command list.
-//     Indices inside req.baseTableSpan are not passed to this callback: the
-//     caller must prepare that whole base range once after this scoped call
-//     succeeds. Per-index bounds checks still run for every index.
+//     Indices inside req.basePrepareSkipSpan (clamped to req.baseTableSpan)
+//     are not passed to this callback: the caller must have certified that
+//     every base-range consumer actually covers that prefix. All other
+//     indices are passed here exactly once. Per-index bounds checks still
+//     run for every index.
 //   rollback() -> void
 //     Restores command list retention containers (transferResources,
 //     boundDescriptorHeaps, dynamicTableLeases) to their pre-call sizes.
@@ -404,6 +450,8 @@ template <typename ResolveSpanFn, typename RetainTableFn, typename PrepareSource
         return false;
     }
 
+    const UINT basePrepareSkipSpan =
+        (std::min)(req.basePrepareSkipSpan, req.baseTableSpan);
     for (const uint32_t relIndex : req.relativeIndices) {
         UINT64 sourceHandle = 0ull;
         if (!ComputeRootIndexedSourceHandle(req.titleHandle, relIndex, sourceHandle)) {
@@ -420,7 +468,7 @@ template <typename ResolveSpanFn, typename RetainTableFn, typename PrepareSource
             }
             return false;
         }
-        if (relIndex < req.baseTableSpan) {
+        if (relIndex < basePrepareSkipSpan) {
             continue;
         }
         if (!prepareSourceView(

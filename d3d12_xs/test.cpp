@@ -3,6 +3,7 @@
 #include "test_common_runner.h"
 #include "tests/fixtures/buffer_readback_fixture.h"
 #include "tests/fixtures/guard_clock_fixture.h"
+#include "translated/translated_root_indexed_views.h"
 
 #include <dxgi1_4.h>
 #include <d3dcompiler.h>
@@ -5050,6 +5051,122 @@ bool TestScarlettChildDeviceAndMirror(const LoadedExports& api)
     return true;
 }
 
+// CPU coverage判定 for root-indexed base-table preparation. The existing
+// fixtures in this file cannot drive a translated graphics draw with a
+// 700-slot root-indexed table to GPU readback, so this case exercises the
+// exact CPU predicate used by PrepareRootIndexedTableScoped: slots inside
+// the certified skip span must not reach prepareSourceView, and every slot
+// at or beyond it must. The fake heap pointer is never dereferenced by the
+// scoped helper (pointer equality and numeric bounds only).
+bool RunRootIndexedBasePrepareCoverage()
+{
+    const auto check = [](bool condition, const char* step) {
+        if (!condition) {
+            std::fprintf(stderr, "FAIL: root-indexed base prepare coverage: %s\n", step);
+        }
+        return condition;
+    };
+
+    struct ScanLimitCase {
+        UINT tableCount;
+        UINT expected;
+    };
+    const std::array<ScanLimitCase, 13> limitCases{{
+        {0u, 0u}, {1u, 1u}, {255u, 255u}, {256u, 256u}, {511u, 511u},
+        {512u, 512u}, {513u, 512u}, {700u, 512u}, {1023u, 512u},
+        {1024u, 512u}, {1025u, 256u}, {2048u, 256u}, {4096u, 256u}}};
+    for (const auto& c : limitCases) {
+        if (!check(pc_compat::translated_gfx::RootIndexedUmaScanLimit(c.tableCount) == c.expected,
+                   "UMA scan limit boundary")) {
+            return false;
+        }
+    }
+
+    if (!check(pc_compat::translated_gfx::ComputeRootIndexedBasePrepareSkipSpan(700u, 700u, 512u, 700u) == 512u,
+               "700-slot intersection limited by buffer/summary window") ||
+        !check(pc_compat::translated_gfx::ComputeRootIndexedBasePrepareSkipSpan(1025u, 1025u, 256u, 1025u) == 256u,
+               "1025-slot intersection limited by buffer/summary window") ||
+        !check(pc_compat::translated_gfx::ComputeRootIndexedBasePrepareSkipSpan(700u, 300u, 512u, 700u) == 300u,
+               "texture coverage bound") ||
+        !check(pc_compat::translated_gfx::ComputeRootIndexedBasePrepareSkipSpan(700u, 700u, 512u, 40u) == 40u,
+               "alias coverage bound") ||
+        !check(pc_compat::translated_gfx::ComputeRootIndexedBasePrepareSkipSpan(0u, 0u, 0u, 0u) == 0u,
+               "empty intersection")) {
+        return false;
+    }
+
+    auto* const fakeHeap =
+        reinterpret_cast<ID3D12DescriptorHeap*>(static_cast<uintptr_t>(0x10000u));
+    const auto runScenario = [&](UINT baseTableSpan, UINT skipSpan,
+                                 const std::vector<uint32_t>& indices,
+                                 std::vector<uint32_t>& prepared) {
+        prepared.clear();
+        UINT requiredSpan = 0u;
+        for (const uint32_t idx : indices) {
+            requiredSpan = (std::max)(requiredSpan, idx + 1u);
+        }
+        pc_compat::translated_gfx::RootIndexedTableRequest req{};
+        req.tableSlot = 0u;
+        req.titleHandle = 0x10000ull;
+        req.baseTableSpan = baseTableSpan;
+        req.requiredSpan = requiredSpan;
+        req.relativeIndices = std::span<const uint32_t>(indices.data(), indices.size());
+        req.basePrepareSkipSpan = skipSpan;
+        int rollbackCount = 0;
+        const char* error = nullptr;
+        pc_compat::translated_gfx::ResolvedRootIndexedTable out{};
+        const bool ok = pc_compat::translated_gfx::PrepareRootIndexedTableScoped(
+            req,
+            [&](const pc_compat::translated_gfx::RootIndexedTableRequest& r,
+                pc_compat::translated_gfx::ResolvedRootIndexedTable& candidate) noexcept {
+                candidate.heap = fakeHeap;
+                candidate.heapIndex = 0u;
+                candidate.resolvedSpan = r.requiredSpan;
+                candidate.isSampler = false;
+                candidate.lifetimeRetained = false;
+                return true;
+            },
+            [](const pc_compat::translated_gfx::ResolvedRootIndexedTable&) noexcept { return true; },
+            [&](uint8_t, UINT64, uint32_t relIndex, UINT) noexcept {
+                prepared.push_back(relIndex);
+                return true;
+            },
+            [&]() noexcept { ++rollbackCount; },
+            fakeHeap, 8192u, 0u, out, &error);
+        return ok && rollbackCount == 0 && out.lifetimeRetained;
+    };
+
+    const auto expectPrepared = [&](UINT baseTableSpan, UINT skipSpan,
+                                    const std::vector<uint32_t>& indices,
+                                    const std::vector<uint32_t>& expectedPrepared) {
+        std::vector<uint32_t> prepared;
+        return runScenario(baseTableSpan, skipSpan, indices, prepared) &&
+            prepared == expectedPrepared;
+    };
+    // 700-slot table: slots >= 512 are outside the buffer/summary window
+    // and keep individual preparation (readback case).
+    if (!check(expectPrepared(700u, 512u, {0u, 511u, 512u, 699u}, {512u, 699u}),
+               "700-slot boundary keeps slots >= 512 prepared") ||
+        !check(expectPrepared(1024u, 512u, {511u, 512u, 1023u}, {512u, 1023u}),
+               "1024-slot boundary") ||
+        !check(expectPrepared(1025u, 256u, {255u, 256u, 1024u}, {256u, 1024u}),
+               "1025-slot boundary") ||
+        !check(expectPrepared(256u, 256u, {0u, 255u}, {}),
+               "256-slot full coverage") ||
+        !check(expectPrepared(255u, 255u, {254u}, {}),
+               "255-slot full coverage") ||
+        !check(expectPrepared(511u, 511u, {510u}, {}),
+               "511-slot full coverage") ||
+        // Uncertified coverage (skip span 0) prepares every index.
+        !check(expectPrepared(700u, 0u, {0u, 699u}, {0u, 699u}),
+               "uncertified coverage prepares every index")) {
+        return false;
+    }
+    std::puts("PASS: root-indexed base prepare coverage boundaries (255/256, 511/512, "
+              "1023/1024/1025, 700-slot)");
+    return true;
+}
+
 bool UsesScarlettQueueFixture(const char* caseId) noexcept
 {
     if (!caseId) return false;
@@ -5190,6 +5307,9 @@ int main(int argc, char** argv)
         {"scarlett_committed_clear_readback", "readback", nullptr, kDepGpu | kDepDll, true, true, false,
          "Scarlett committed resource clear and GPU readback",
          [&](const CaseContext&) { return BoolResult(RunScarlettCommittedClearReadback(state)); }},
+        {"root_indexed_base_prepare_coverage", "cpu", nullptr, kDepCpu, true, true, false,
+         "Root-indexed base-table prepare coverage boundaries (255/256, 511/512, 1023/1024/1025, 700-slot)",
+         [&](const CaseContext&) { return BoolResult(RunRootIndexedBasePrepareCoverage()); }},
         {"barrier_origin_callback_registration", "debug", nullptr, kDepGpu | kDepDll, true, true, false,
          "Native device lifetime and exactly-once barrier-origin callback registration",
          [&](const CaseContext&) { return BoolResult(TestBarrierOriginCallbackRegistration(state.api)); }},
