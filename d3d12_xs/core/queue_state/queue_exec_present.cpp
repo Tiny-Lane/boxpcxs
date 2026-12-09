@@ -3276,11 +3276,10 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                            static_cast<UINT64>(rb.titlePitch) +
                                            static_cast<UINT64>(rb.rowBytes))
                                         : static_cast<UINT64>(rb.rowBytes);
-                                snap.hasLeasedPhysicalLayout =
-                                    (rb.selectiveRegistrationToken != 0ull &&
-                                     rb.destination != nullptr &&
-                                     pc_compat::HasWritableBufferBackingLayouts() &&
-                                     static_cast<bool>(pc_compat::GetWritableBufferBackingLayout(*rb.destination.Get())));
+                                // The leased-layout fast path is only valid when this
+                                // recording captured the lease; the current backing
+                                // may have gained/lost a layout after recording.
+                                snap.hasLeasedPhysicalLayout = rb.HasSelectivePhysicalLayout();
                                 snap.deferDirectReadOnlyCheckToPublish =
                                     rb.deferAfterCopyToSubmit && rb.selectiveRegistrationToken != 0ull &&
                                     rb.compareBeforeOffset != UINT64_MAX;
@@ -4852,7 +4851,7 @@ void AppendExecSubphaseAndVramTelemetryLines(std::string& out, double msPerTick)
                 "stagingMB=%.1f gpuUploadPoolsMB=%.1f placedTexHeapMB=%.1f inPlaceHeapMB=%.1f "
                 "reclaims=%llu avgKeepAlivePerExec=%.1f budgetPlacedTexHeapMB=%.1f\n",
                 umaMode,
-                CachedDeviceFeatures::LastQueriedGpuUploadHeapSupported() ? 1u : 0u,
+                vs.gpuUploadHeapSupported ? 1u : 0u,
                 static_cast<double>(vs.dxgiLocalUsageBytes) * kInvMiB,
                 static_cast<double>(vs.dxgiLocalBudgetBytes) * kInvMiB,
                 static_cast<double>(vs.dxgiNonLocalUsageBytes) * kInvMiB,

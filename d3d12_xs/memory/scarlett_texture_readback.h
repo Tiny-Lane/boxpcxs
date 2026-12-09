@@ -121,6 +121,13 @@ struct PlacedBufferReadback {
     // them as the cross-queue conflict keys for completion.
     [[nodiscard]] bool CaptureSelectivePhysicalLayout(
         std::shared_ptr<XMemCompatPhysicalLayoutLease> layout) noexcept;
+    // True only when this recording actually captured a selective physical
+    // layout lease. Submission must not infer this from the current backing
+    // state, which can differ from what the recording captured.
+    [[nodiscard]] bool HasSelectivePhysicalLayout() const noexcept
+    {
+        return selectivePhysicalLayout_ != nullptr;
+    }
     // Fast single-page capture for raw arena readbacks using an already-verified
     // CPU alias and physical PFN (still checks page readability and stability).
     [[nodiscard]] bool CaptureRawArenaPage(

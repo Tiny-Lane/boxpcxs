@@ -520,6 +520,7 @@ void PlacedPoolHeap::Free(UINT64 offset, UINT64 alignedSize) noexcept
 {
     if (!alignedSize || offset >= capacity || alignedSize > capacity - offset) return;
     ExclusiveSrwLockGuard guard(lock);
+    bool spanRecorded = false;
     try {
         auto it = std::lower_bound(freeSpans.begin(), freeSpans.end(), offset,
             [](const FreeSpan& span, UINT64 val) noexcept { return span.offset < val; });
@@ -534,8 +535,13 @@ void PlacedPoolHeap::Free(UINT64 offset, UINT64 alignedSize) noexcept
             bumpOffset = freeSpans.back().offset;
             freeSpans.pop_back();
         }
+        spanRecorded = true;
     } catch (...) {}
-    UINT64 prevUsed = usedBytes.load(std::memory_order_relaxed);
+    // Only release the byte accounting once the span is actually recorded as
+    // reusable. If recording failed, keeping the bytes accounted as used
+    // matches the (unavailable) free span; charging them as free would let
+    // budget-derived free space include a hole the allocator cannot reuse.
+    UINT64 prevUsed = spanRecorded ? usedBytes.load(std::memory_order_relaxed) : 0ull;
     while (prevUsed > 0ull) {
         const UINT64 nextUsed = (prevUsed >= alignedSize) ? (prevUsed - alignedSize) : 0ull;
         if (usedBytes.compare_exchange_weak(prevUsed, nextUsed, std::memory_order_relaxed, std::memory_order_relaxed)) {
