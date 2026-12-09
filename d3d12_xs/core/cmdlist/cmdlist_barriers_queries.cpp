@@ -4602,8 +4602,6 @@ HRESULT TransitionResourceForExternalPass(
         if (FAILED(hr)) {
             return hr;
         }
-        outSnapshot.emittedPreTransition =
-            outSnapshot.hadMixedSubresources || (outSnapshot.uniformStateBefore != targetState);
         return S_OK;
     }
 
@@ -4622,7 +4620,6 @@ HRESULT TransitionResourceForExternalPass(
         stateBefore = trackedState;
         outSnapshot.hadStatefulTrackerEntry = true;
         outSnapshot.statefulPriorState = trackedState;
-        outSnapshot.statefulPriorSplitInFlight = false;
     } else if (isBuffer) {
         stateBefore = D3D12_RESOURCE_STATE_COMMON;
     } else {
@@ -4639,7 +4636,6 @@ HRESULT TransitionResourceForExternalPass(
         barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
         barrier.Transition = {native, request.subresource, stateBefore, targetState};
         list.desktop->ResourceBarrier(1u, &barrier);
-        outSnapshot.emittedPreTransition = true;
         NoteStatefulResourceTransition(
             list, native, request.subresource, targetState, D3D12_RESOURCE_BARRIER_FLAG_NONE);
     }
@@ -4872,9 +4868,7 @@ HRESULT RestoreResourceAfterExternalPass(
                 snapshot.nativeResource,
                 snapshot.subresource,
                 snapshot.statefulPriorState,
-                snapshot.statefulPriorSplitInFlight
-                    ? D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY
-                    : D3D12_RESOURCE_BARRIER_FLAG_NONE);
+                D3D12_RESOURCE_BARRIER_FLAG_NONE);
         } else {
             CmdListBarrierSideRegistry::Instance().EraseStateful(
                 list, snapshot.nativeResource, snapshot.subresource);

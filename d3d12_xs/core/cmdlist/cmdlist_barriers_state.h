@@ -729,10 +729,8 @@ struct ExternalPassResourceSnapshot {
     bool hadMixedSubresources = false;
     bool isWrite = false;
     bool skippedFixedHeap = false;
-    bool emittedPreTransition = false;
     bool hadStatefulTrackerEntry = false;
     D3D12_RESOURCE_STATES statefulPriorState = D3D12_RESOURCE_STATE_COMMON;
-    bool statefulPriorSplitInFlight = false;
     std::vector<D3D12_RESOURCE_STATES> savedSubresourceStates;
 };
 
