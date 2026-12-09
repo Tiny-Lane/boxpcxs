@@ -7599,7 +7599,7 @@ std::vector<CaseSpec> BuildCaseRegistry()
         [](ID3D12Device& dev) { return RunHwRtGpuOracle(dev); }));
     cases.push_back(CaseSpec{
         "hwrt-compaction-gpu", "gpu", "p08,hwrt,resources",
-        kDepGpu, true, true, false,
+        kDepGpu | pc_compat::test_runner::kDepHwOpt, false, false, false,
         "P08 fenced acceleration structure compaction",
         [](const CaseContext& ctx) -> CaseResult {
             auto* state = static_cast<SuiteFixtureState*>(ctx.userData);

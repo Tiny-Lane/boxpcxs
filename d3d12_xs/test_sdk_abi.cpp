@@ -53,6 +53,14 @@ static_assert(offsetof(Q, PIXGpuEndCapture) == 0xB0);
 static_assert(offsetof(Q, SetHDRToneMapperX) == 0x108);
 static_assert(offsetof(Q, EnableLiveDebuggingX) == 0x120);
 static_assert(offsetof(D3D12GraphicsCommandList_Function_Table, FlushPipelineX) == 0x228);
+static_assert(offsetof(D3D12GraphicsCommandList_Function_Table, SetPixelShaderDepthForceZOrderX) == 0x258);
+static_assert(std::is_same_v<decltype(D3D12GraphicsCommandList_Function_Table::SetPixelShaderDepthForceZOrderX),
+    void (STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, BOOL)>);
+static_assert(D3D12XBOX_COMMAND_LIST_RESET_FLAGS_FORCE_HIGH_PRECISION_GUARDBAND == 8u);
+static_assert(offsetof(D3D12Device_Function_Table, CreateDerivedGraphicsPipelineStateX) == 0x1B8);
+static_assert(std::is_same_v<decltype(D3D12Device_Function_Table::CreateDerivedGraphicsPipelineStateX),
+    HRESULT (STDMETHODCALLTYPE*)(ID3D12Device*, ID3D12PipelineState*, UINT,
+        const D3D12XBOX_DERIVED_GRAPHICS_STATE_DESC*, REFIID, void**)>);
 static_assert(offsetof(D3D12GraphicsCommandList_Function_Table, DriverHintX) == 0x328);
 static_assert(std::is_same_v<decltype(D3D12GraphicsCommandList_Function_Table::DriverHintX),
     UINT64 (STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT64, UINT64)>);

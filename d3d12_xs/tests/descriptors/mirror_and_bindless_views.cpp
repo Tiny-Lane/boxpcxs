@@ -2481,7 +2481,8 @@ int RunUavClearRangeAndFailure()
             ComPtr<ID3D12GraphicsCommandList> native;
             if (FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, gpu.Allocator(),
                 nullptr, IID_PPV_ARGS(&native)))) return 2;
-            const ListPtr title(new ScarlettCommandList(native, gpu.Allocator(), false, bridge), &ScarlettCommandList::Release);
+            const ListPtr title(new ScarlettCommandList(std::move(native), gpu.Allocator(), false, bridge),
+                &ScarlettCommandList::Release);
             if (!title->stream.Initialize(GetScarlettCommandListVTable(false, true, false), 64u)) return 2;
             if (rejection == 3u) {
                 cmdlist_core_detail::VTableClearUnorderedAccessViewFloatX(title.get(), gpuHandle, cpuHandle,
