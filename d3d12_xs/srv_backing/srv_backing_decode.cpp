@@ -729,8 +729,6 @@ public:
     static constexpr uint32_t kMaxDetachedReevicts = 3u;
     static constexpr size_t kMaxGraceDetachedSlabs = 4u;
     static constexpr size_t kEmergencyDetachedCap = 8u;
-    static constexpr uint64_t kRetireGrace3dFrames = 6ull;
-    static constexpr ULONGLONG kRetireGraceMs = 2000ull;
     static constexpr size_t kMaxPendingDescriptorPurgeRanges = 8192u;
     static constexpr size_t kXmemSweepBatchPieces = 512u;
     static constexpr ULONGLONG kXmemSweepIntervalMs = 500ull;
@@ -1388,14 +1386,11 @@ public:
         if (expanded.empty()) {
             return;
         }
-        // Retire intersecting live static sparse pieces into the 3D-frame/ms/fence/descriptor/
-        // consumer-queue-fence gated resting queue (C04).
-        const ULONGLONG nowMs = NowMs();
+        // Retire intersecting live static sparse pieces into the
+        // fence/descriptor/consumer-queue-fence gated resting queue (C04).
         ID3D12Device* const dev = ownerDevice_.load(std::memory_order_acquire);
         const auto copyQueue = dev ? pc_compat::memory::SparseCopyQueueRegistry::Instance().Find(dev) : nullptr;
         const UINT64 retireFence = copyQueue ? copyQueue->EmittedFenceForRetirement() : 0ull;
-        const uint64_t retire3dFrame =
-            scene3dFrameEpoch_.load(std::memory_order_acquire) + kRetireGrace3dFrames;
         const auto consumerFences = SnapshotActiveConsumerFences(dev);
 
         std::vector<IndexKey> retiredIndexKeys;
@@ -1454,7 +1449,7 @@ public:
                 toRetire = livePieces_.find(pid)->second.nextWithdrawal;
                 IndexKey retiredKey{};
                 if (RetireStaticPieceLocked(
-                        pid, retire3dFrame, retireFence, nowMs, requiredPurgeSeq, consumerFences, &retiredKey)) {
+                        pid, retireFence, requiredPurgeSeq, consumerFences, &retiredKey)) {
                     if (retiredKey.cpuAddr != 0ull && retiredKey.copyBytes != 0ull) {
                         try {
                             retiredIndexKeys.push_back(retiredKey);
@@ -1656,7 +1651,6 @@ public:
         if (fromPresentBoundary && maxEmergencyBatch == 0u) {
             curPresent = presentFrameEpoch_.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
         }
-        const uint64_t cur3dFrame = scene3dFrameEpoch_.load(std::memory_order_acquire);
         const bool purgeGateActive = descriptorPurgeConsumerActive_.load(std::memory_order_acquire);
         const uint64_t ackedPurge = ackedDescriptorPurgeSeq_.load(std::memory_order_acquire);
         const ULONGLONG nowMs = NowMs();
@@ -1692,7 +1686,7 @@ public:
             if (!restingPieces_.empty()) {
                 lastPreAllocDrainMs_ = nowMs;
                 static_cast<void>(DrainMaturedRestingPiecesLocked(
-                    cur3dFrame, nowMs, completedCopyFence, purgeGateActive, ackedPurge, unpins));
+                    completedCopyFence, purgeGateActive, ackedPurge, unpins));
             }
 
             if (fromPresentBoundary && maxEmergencyBatch == 0u) {
@@ -1821,7 +1815,6 @@ public:
                         deadRanges.data(), deadRanges.size(), &expandedDead, /*bumpMappingEpoch=*/false);
                 }
                 const UINT64 retireFence = copyQueue ? copyQueue->EmittedFenceForRetirement() : 0ull;
-                const uint64_t retire3dFrame = cur3dFrame + kRetireGrace3dFrames;
                 const auto consumerFences = SnapshotActiveConsumerFences(dev);
                 std::vector<IndexKey> deadIndexKeys;
                 {
@@ -1839,7 +1832,7 @@ public:
                         if (it == livePieces_.end() || !it->second.retired->load(std::memory_order_acquire)) continue;
                         IndexKey retiredKey{};
                         if (RetireStaticPieceLocked(
-                                item.pieceId, retire3dFrame, retireFence, nowMs,
+                                item.pieceId, retireFence,
                                 requiredPurgeSeq, consumerFences, &retiredKey)) {
                             if (retiredKey.cpuAddr != 0ull && retiredKey.copyBytes != 0ull) {
                                 try {
@@ -1980,9 +1973,7 @@ private:
         uint64_t arenaGen = 0ull;
         UINT64 arenaOffset = 0ull;
         UINT64 allocBytes = 0ull;
-        uint64_t retire3dFrame = 0ull;
         UINT64 retireCopyFence = 0ull;
-        ULONGLONG retireTickMs = 0ull;
         uint64_t requiredPurgeSeq = 0ull;
         ConsumerFenceSnapshot retireConsumerFences;
         std::shared_ptr<pc_compat::memory::SparseCopyQueue::StagedRangeUse> uploadUse;
@@ -1995,8 +1986,6 @@ private:
     };
 
     size_t DrainMaturedRestingPiecesLocked(
-        uint64_t cur3dFrame,
-        ULONGLONG nowMs,
         UINT64 completedCopyFence,
         bool purgeGateActive,
         uint64_t ackedPurge,
@@ -2009,8 +1998,6 @@ private:
         size_t wp = 0u;
         for (size_t i = 0u; i < restingPieces_.size(); ++i) {
             auto& rp = restingPieces_[i];
-            const bool frameReady = (cur3dFrame >= rp.retire3dFrame);
-            const bool msReady = (nowMs >= rp.retireTickMs && (nowMs - rp.retireTickMs) >= kRetireGraceMs);
             const bool fenceReady = (rp.retireCopyFence == 0ull || completedCopyFence >= rp.retireCopyFence);
             const bool descReady =
                 (!purgeGateActive || rp.requiredPurgeSeq == 0ull || ackedPurge >= rp.requiredPurgeSeq);
@@ -2021,7 +2008,7 @@ private:
             // withdrawable. That use can only move downstream to a pending copy
             // or a native slot. This is the last reference iff all are finished.
             const bool uploadReady = rp.uploadUse.use_count() == 1;
-            bool ready = frameReady && msReady && fenceReady && descReady && consumerReady && uploadReady;
+            bool ready = fenceReady && descReady && consumerReady && uploadReady;
             if (ready) {
                 if (rp.arenaIdx < arenas_.size() && arenas_[rp.arenaIdx] &&
                     arenas_[rp.arenaIdx]->generation.load(std::memory_order_acquire) == rp.arenaGen) {
@@ -2678,9 +2665,7 @@ private:
 
     bool RetireStaticPieceLocked(
         uint64_t pieceId,
-        uint64_t retire3dFrame,
         UINT64 retireFence,
-        ULONGLONG nowMs,
         uint64_t requiredPurgeSeq,
         const ConsumerFenceSnapshot& consumerFences = nullptr,
         IndexKey* outRetiredKey = nullptr) noexcept
@@ -2693,7 +2678,7 @@ private:
         assert(restingPieces_.size() + livePieces_.size() <= restingPieces_.capacity());
         restingPieces_.push_back(RestingPiece{
             lp.arenaIdx, lp.arenaGen, lp.arenaOffset, lp.allocBytes,
-            retire3dFrame, retireFence, nowMs, requiredPurgeSeq, consumerFences, lp.uploadUse});
+            retireFence, requiredPurgeSeq, consumerFences, lp.uploadUse});
         if (outRetiredKey) {
             *outRetiredKey = IndexKey{lp.cpuAddr, lp.copyBytes};
         }
@@ -2735,16 +2720,13 @@ private:
             return;
         }
         // Failed-upload rollback (slice was never returned to any caller or descriptor).
-        const ULONGLONG nowMs = NowMs();
         ID3D12Device* const dev = ownerDevice_.load(std::memory_order_acquire);
         const auto cq = dev ? pc_compat::memory::SparseCopyQueueRegistry::Instance().Find(dev) : nullptr;
         const UINT64 retireFence = cq ? cq->EmittedFenceForRetirement() : 0ull;
-        const uint64_t retire3dFrame =
-            scene3dFrameEpoch_.load(std::memory_order_acquire) + kRetireGrace3dFrames;
         const auto consumerFences = SnapshotActiveConsumerFences(dev);
         ExclusiveSrwLockGuard lock(allocLock_);
         static_cast<void>(RetireStaticPieceLocked(
-            pieceId, retire3dFrame, retireFence, nowMs, 0ull, consumerFences));
+            pieceId, retireFence, 0ull, consumerFences));
     }
 
     void PruneDeadShardEntries(size_t si) noexcept
@@ -2925,7 +2907,6 @@ private:
             lock.Unlock();
             const auto copyQueue = pc_compat::memory::SparseCopyQueueRegistry::Instance().Find(device);
             const UINT64 completedCopyFence = copyQueue ? copyQueue->CompletedFence() : UINT64_MAX;
-            const uint64_t cur3dFrame = scene3dFrameEpoch_.load(std::memory_order_acquire);
             const bool purgeGateActive = descriptorPurgeConsumerActive_.load(std::memory_order_acquire);
             const uint64_t ackedPurge = ackedDescriptorPurgeSeq_.load(std::memory_order_acquire);
             lock.Lock();
@@ -2935,7 +2916,7 @@ private:
             lastPreAllocDrainMs_ = nowMs;
             preArenaDrainMs = nowMs;
             static_cast<void>(DrainMaturedRestingPiecesLocked(
-                cur3dFrame, nowMs, completedCopyFence, purgeGateActive, ackedPurge, preArenaUnpins));
+                completedCopyFence, purgeGateActive, ackedPurge, preArenaUnpins));
             return true;
         };
 
