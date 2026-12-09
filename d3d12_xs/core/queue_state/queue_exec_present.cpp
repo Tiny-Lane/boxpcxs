@@ -4504,6 +4504,9 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueueGetDevice(
     if (!self || !self->desktop) {
         return E_POINTER;
     }
+    if (self->guestDevice) {
+        return self->guestDevice->QueryInterface(iid, out);
+    }
     return self->desktop->GetDevice(iid, out);
 }
 

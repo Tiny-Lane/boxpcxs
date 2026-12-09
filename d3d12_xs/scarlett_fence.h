@@ -31,7 +31,7 @@ ScarlettFence final : public ID3D12Fence1 {
 public:
     static constexpr UINT64 kRemoved = (std::numeric_limits<UINT64>::max)();
 
-    static HRESULT Wrap(ID3D12Fence* native, REFIID iid, void** out) noexcept
+    static HRESULT Wrap(ID3D12Fence* native, REFIID iid, void** out, IUnknown* guestDevice = nullptr) noexcept
     {
         if (!out) {
             return E_POINTER;
@@ -55,7 +55,7 @@ public:
             return hr;
         }
 
-        auto* wrapper = new (std::nothrow) ScarlettFence(fence.Get(), device.Get());
+        auto* wrapper = new (std::nothrow) ScarlettFence(fence.Get(), device.Get(), guestDevice);
         if (!wrapper) {
             return E_OUTOFMEMORY;
         }
@@ -140,7 +140,7 @@ public:
 
     HRESULT STDMETHODCALLTYPE GetDevice(REFIID iid, void** out) noexcept override
     {
-        return native_->GetDevice(iid, out);
+        return guestDevice_ ? guestDevice_->QueryInterface(iid, out) : native_->GetDevice(iid, out);
     }
 
     UINT64 STDMETHODCALLTYPE GetCompletedValue() noexcept override
@@ -224,8 +224,8 @@ public:
     }
 
 private:
-    explicit ScarlettFence(ID3D12Fence1* native, ID3D12Device* device) noexcept
-        : native_(native), device_(device)
+    ScarlettFence(ID3D12Fence1* native, ID3D12Device* device, IUnknown* guestDevice) noexcept
+        : guestDevice_(guestDevice), native_(native), device_(device)
     {
         SampleLocked();
     }
@@ -378,6 +378,7 @@ private:
     }
 
     std::atomic<ULONG> refs_{1};
+    Microsoft::WRL::ComPtr<IUnknown> guestDevice_;
     Microsoft::WRL::ComPtr<ID3D12Fence1> native_;
     Microsoft::WRL::ComPtr<ID3D12Device> device_;
     SRWLOCK completionLock_ = SRWLOCK_INIT;

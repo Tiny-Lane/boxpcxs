@@ -1110,6 +1110,7 @@ struct ScarlettCommandQueue {
     D3D12_COMMAND_LIST_TYPE gdkxQueueType{D3D12_COMMAND_LIST_TYPE_DIRECT};
     ComPtr<ID3D12CommandQueue> desktop;
     std::shared_ptr<ActivePassSharedState> activePassShared;
+    ComPtr<IUnknown> guestDevice{};
     pc_compat::ScarlettPresenter presenter{};
     pc_compat::ScarlettCommandSubmission submission{
         desktop.Get(), true};
@@ -1278,6 +1279,7 @@ struct TranslatedGraphicsReadyState {
 
 struct ScarlettCommandList {
     pc_compat::ScarlettCommandStream stream;
+    ComPtr<IUnknown> guestDevice;
     ComPtr<ID3D12GraphicsCommandList> desktop;
     CommandListTextureStates textureStates;
     void RestoreTextureStates() noexcept;
@@ -1746,8 +1748,10 @@ struct ScarlettCommandList {
     }
 
     ScarlettCommandList(ComPtr<ID3D12GraphicsCommandList>&& native, ID3D12CommandAllocator* initialAllocator,
-                        bool inPool, const std::shared_ptr<pc_compat::ScarlettDescriptorBridge>& bridge)
-        : desktop(std::move(native)), allocator(initialAllocator), descriptors(bridge), poolView(inPool)
+                        bool inPool, const std::shared_ptr<pc_compat::ScarlettDescriptorBridge>& bridge,
+                        IUnknown* parentDevice = nullptr)
+        : guestDevice(parentDevice), desktop(std::move(native)), allocator(initialAllocator),
+          descriptors(bridge), poolView(inPool)
     {
         if (desktop) {
             desktop->GetDevice(IID_PPV_ARGS(&cachedDesktopDevice));
@@ -1921,9 +1925,11 @@ struct ScarlettDescriptorHeap {
     ScarlettDescriptorHeap(const FARPROC* table, ComPtr<ID3D12DescriptorHeap> native, SIZE_T cpuStart,
         std::shared_ptr<void> mirrorLifetime = {},
         std::shared_ptr<pc_compat::ScarlettDescriptorBridge> descriptorBridge = {},
-        std::unique_ptr<pc_compat::ScarlettDescriptorBridge::Heap> translatedHeap = {}) noexcept;
+        std::unique_ptr<pc_compat::ScarlettDescriptorBridge::Heap> translatedHeap = {},
+        IUnknown* parentDevice = nullptr) noexcept;
 
     const FARPROC* vtable;
+    ComPtr<IUnknown> guestDevice;
     ComPtr<ID3D12DescriptorHeap> desktop;
     SIZE_T placedTitleCpuStart = 0;
     std::atomic<ULONG> refs{1};

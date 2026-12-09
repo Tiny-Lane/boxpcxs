@@ -1191,7 +1191,8 @@ bool TestScarlettCommandObjects(void* device, ID3D12Device* desktop, const FARPR
         ComPtr<ID3D12Fence> wrappedFence, nativeFence;
         ComPtr<ID3D12Device> nativeOwner;
         if (FAILED(createFence(device, 0u, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&wrappedFence))) ||
-            FAILED(wrappedFence->GetDevice(IID_PPV_ARGS(&nativeOwner))) ||
+            FAILED(wrappedFence->GetDevice(pc_compat::kScarlettNativeDeviceUnwrapIid,
+                reinterpret_cast<void**>(nativeOwner.GetAddressOf()))) ||
             FAILED(nativeOwner->CreateFence(0u, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&nativeFence)))) {
             std::fputs("FAIL: multi-fence event setup\n", stderr);
             return false;
@@ -2455,7 +2456,8 @@ bool TestScarlettDebugLayer(const LoadedExports& api, bool testStandardLists)
 
         ComPtr<ID3D12Device> desktopDev;
         ComPtr<ID3D12InfoQueue> infoQueue;
-        if (FAILED(alloc1->GetDevice(IID_PPV_ARGS(desktopDev.GetAddressOf()))) || !desktopDev ||
+        if (FAILED(alloc1->GetDevice(pc_compat::kScarlettNativeDeviceUnwrapIid,
+                reinterpret_cast<void**>(desktopDev.GetAddressOf()))) || !desktopDev ||
             FAILED(desktopDev.As(&infoQueue)) || !infoQueue) {
             std::fputs("FAIL: could not acquire ID3D12InfoQueue on WARP debug device\n", stderr);
             break;
@@ -3299,7 +3301,8 @@ bool TestScarlettCommittedClearAndReadback(const LoadedExports& api)
 
         ComPtr<ID3D12Device> desktopDev;
         ComPtr<ID3D12InfoQueue> infoQueue;
-        if (FAILED(alloc->GetDevice(IID_PPV_ARGS(desktopDev.GetAddressOf()))) || !desktopDev ||
+        if (FAILED(alloc->GetDevice(pc_compat::kScarlettNativeDeviceUnwrapIid,
+                reinterpret_cast<void**>(desktopDev.GetAddressOf()))) || !desktopDev ||
             FAILED(desktopDev.As(&infoQueue)) || !infoQueue) {
             std::fputs("FAIL: could not acquire ID3D12InfoQueue in committed clear test\n", stderr);
             break;
@@ -4106,6 +4109,189 @@ bool RunScarlettCommittedClearReadback(TestRunState& s)
     return TestScarlettCommittedClearAndReadback(s.api);
 }
 
+bool TestScarlettChildDeviceAndMirror(const LoadedExports& api)
+{
+    using CreateQueue = HRESULT (STDMETHODCALLTYPE*)(void*, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void**);
+    using CreateAlloc = HRESULT (STDMETHODCALLTYPE*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**);
+    using CreateList = HRESULT (STDMETHODCALLTYPE*)(void*, const ScarlettCommandListDesc*,
+        ID3D12CommandAllocator*, ID3D12PipelineState*, REFIID, void**);
+    using CreateHeap = HRESULT (STDMETHODCALLTYPE*)(void*, const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID, void**);
+    using CreateFence = HRESULT (STDMETHODCALLTYPE*)(void*, UINT64, D3D12_FENCE_FLAGS, REFIID, void**);
+    using CreatePlaced = HRESULT (STDMETHODCALLTYPE*)(void*, D3D12_GPU_VIRTUAL_ADDRESS,
+        const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**);
+    using CpuStart = SIZE_T (STDMETHODCALLTYPE*)(void*);
+    using BindHeaps = void (STDMETHODCALLTYPE*)(void*, UINT, void* const*);
+    using Close = HRESULT (STDMETHODCALLTYPE*)(void*);
+
+    const auto vtable = [](IUnknown* object) {
+        return *reinterpret_cast<const FARPROC* const*>(object);
+    };
+    const auto check = [](bool ok, const char* message) {
+        if (!ok) std::fprintf(stderr, "FAIL: %s\n", message);
+        return ok;
+    };
+    const auto committed = [](SIZE_T address) {
+        MEMORY_BASIC_INFORMATION info{};
+        return address != 0u &&
+            VirtualQuery(reinterpret_cast<void*>(address), &info, sizeof(info)) == sizeof(info) &&
+            info.State == MEM_COMMIT && (info.Protect & PAGE_READWRITE) != 0u;
+    };
+    const auto freed = [](SIZE_T address) {
+        MEMORY_BASIC_INFORMATION info{};
+        return VirtualQuery(reinterpret_cast<void*>(address), &info, sizeof(info)) == sizeof(info) &&
+            info.State == MEM_FREE;
+    };
+
+    // Two non-overlapping guest ranges exercise external heap storage and lazy texture creation.
+    constexpr SIZE_T pageBytes = 65536u;
+    const auto releaseBacking = [](void* ptr) { VirtualFree(ptr, 0, MEM_RELEASE); };
+    std::unique_ptr<void, decltype(releaseBacking)> backing(
+        VirtualAlloc(nullptr, 2u * pageBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE), releaseBacking);
+    if (!check(backing != nullptr, "allocate guest backing")) return false;
+
+    D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
+    params.Version = D3D12XBOX_SCARLETT_CREATE_VERSION;
+    params.GraphicsCommandQueueRingSizeBytes = 1024u * 1024u;
+    ComPtr<IUnknown> guest, secondGuest;
+    if (!check(SUCCEEDED(api.createDevice(nullptr, &params, __uuidof(ID3D12Device11),
+                                        reinterpret_cast<void**>(guest.GetAddressOf()))) && guest &&
+               SUCCEEDED(api.createDevice(nullptr, &params, __uuidof(ID3D12Device11),
+                                        reinterpret_cast<void**>(secondGuest.GetAddressOf()))) && secondGuest &&
+               secondGuest.Get() != guest.Get(), "create two distinct Scarlett devices")) return false;
+    IUnknown* const guestIdentity = guest.Get();
+    IUnknown* const secondIdentity = secondGuest.Get();
+    ComPtr<ID3D12Device> native, secondNative;
+    if (!check(pc_compat::UnwrapScarlettNativeDevice(guestIdentity, native) &&
+               pc_compat::UnwrapScarlettNativeDevice(secondIdentity, secondNative) &&
+               native && secondNative &&
+               native->GetAdapterLuid().LowPart == secondNative->GetAdapterLuid().LowPart &&
+               native->GetAdapterLuid().HighPart == secondNative->GetAdapterLuid().HighPart,
+               "unwrap both devices on the same adapter")) return false;
+
+    const FARPROC* dev = vtable(guestIdentity);
+    const auto createHeap = std::bit_cast<CreateHeap>(dev[0x70 / sizeof(FARPROC)]);
+    const auto createAllocator = std::bit_cast<CreateAlloc>(dev[0x48 / sizeof(FARPROC)]);
+    const auto createList = std::bit_cast<CreateList>(dev[0x248 / sizeof(FARPROC)]);
+    const auto createQueue = std::bit_cast<CreateQueue>(dev[0x40 / sizeof(FARPROC)]);
+    const auto createFence = std::bit_cast<CreateFence>(dev[0x120 / sizeof(FARPROC)]);
+    const auto createPlaced = std::bit_cast<CreatePlaced>(dev[0x160 / sizeof(FARPROC)]);
+    struct HeapRequest {
+        D3D12_DESCRIPTOR_HEAP_DESC desc;
+        SIZE_T address{};
+        SIZE_T bytes{};
+    };
+    HeapRequest cpu{{D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 8u, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0u}};
+    HeapRequest visible = cpu;
+    visible.desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    HeapRequest placed = visible;
+    placed.address = reinterpret_cast<SIZE_T>(backing.get());
+    placed.bytes = SIZE_T{placed.desc.NumDescriptors} *
+        native->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+    ComPtr<ID3D12DescriptorHeap> cpuHeap, visibleHeap, placedHeap, secondHeap;
+    if (!check(SUCCEEDED(createHeap(guestIdentity, &cpu.desc, IID_PPV_ARGS(cpuHeap.GetAddressOf()))) && cpuHeap &&
+               SUCCEEDED(createHeap(guestIdentity, &visible.desc, IID_PPV_ARGS(visibleHeap.GetAddressOf()))) && visibleHeap &&
+               SUCCEEDED(createHeap(guestIdentity, &placed.desc, IID_PPV_ARGS(placedHeap.GetAddressOf()))) && placedHeap &&
+               SUCCEEDED(createHeap(secondIdentity, &cpu.desc, IID_PPV_ARGS(secondHeap.GetAddressOf()))) && secondHeap,
+               "create CPU, visible, placed and sibling descriptor heaps")) return false;
+    const auto cpuStart = std::bit_cast<CpuStart>(vtable(cpuHeap.Get())[9]);
+    const SIZE_T cpuVa = cpuStart(cpuHeap.Get());
+    const SIZE_T visibleVa = cpuStart(visibleHeap.Get());
+    const SIZE_T secondVa = cpuStart(secondHeap.Get());
+    if (!check(committed(cpuVa) && committed(visibleVa) && committed(secondVa) &&
+               cpuVa != visibleVa && cpuVa != secondVa &&
+               cpuStart(placedHeap.Get()) == placed.address, "initial descriptor mirror addresses")) return false;
+
+    const D3D12_COMMAND_QUEUE_DESC queueDesc{};
+    const ScarlettCommandListDesc listDesc{D3D12_COMMAND_LIST_TYPE_DIRECT, 6u, 1u, 0u};
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12Fence> fence;
+    if (!check(SUCCEEDED(createAllocator(guestIdentity, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                       IID_PPV_ARGS(allocator.GetAddressOf()))) && allocator &&
+               SUCCEEDED(createList(guestIdentity, &listDesc, allocator.Get(), nullptr,
+                                   IID_PPV_ARGS(list.GetAddressOf()))) && list &&
+               SUCCEEDED(createQueue(guestIdentity, &queueDesc, IID_PPV_ARGS(queue.GetAddressOf()))) && queue &&
+               SUCCEEDED(createFence(guestIdentity, 0, D3D12_FENCE_FLAG_NONE,
+                                    IID_PPV_ARGS(fence.GetAddressOf()))) && fence, "create Scarlett command objects"))
+        return false;
+
+    D3D12_RESOURCE_DESC texture{};
+    texture.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    texture.Width = texture.Height = 64;
+    texture.DepthOrArraySize = texture.MipLevels = 1;
+    texture.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    texture.SampleDesc.Count = 1;
+    ComPtr<ID3D12Resource> lazyTexture;
+    if (!check(SUCCEEDED(createPlaced(guestIdentity, placed.address + pageBytes,
+                                     &texture, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                     IID_PPV_ARGS(lazyTexture.GetAddressOf()))) && lazyTexture, "create lazy texture"))
+        return false;
+
+    const auto expectParent = [&](ID3D12DeviceChild* child, IUnknown* expected, ID3D12Device* expectedNative) {
+        // ID3D12DeviceChild has the same GetDevice slot in the desktop and Scarlett ABIs.
+        ComPtr<ID3D12Device> base;
+        ComPtr<ID3D12Device11> extended;
+        ComPtr<IUnknown> baseIdentity, extendedIdentity;
+        ComPtr<ID3D12Device> explicitlyNative;
+        return SUCCEEDED(child->GetDevice(IID_PPV_ARGS(base.GetAddressOf()))) && base &&
+            SUCCEEDED(base.As(&baseIdentity)) && baseIdentity.Get() == expected &&
+            SUCCEEDED(child->GetDevice(IID_PPV_ARGS(extended.GetAddressOf()))) && extended &&
+            SUCCEEDED(extended.As(&extendedIdentity)) && extendedIdentity.Get() == expected &&
+            SUCCEEDED(child->GetDevice(pc_compat::kScarlettNativeDeviceUnwrapIid,
+                reinterpret_cast<void**>(explicitlyNative.GetAddressOf()))) &&
+            explicitlyNative.Get() == expectedNative;
+    };
+
+    if (!check(guest.Detach()->Release() != 0u && secondGuest.Detach()->Release() != 0u &&
+               committed(cpuVa) && committed(visibleVa) && committed(secondVa),
+               "children preserve both devices and all mirrors after external parent release")) return false;
+    for (auto* child : std::array<ID3D12DeviceChild*, 8>{cpuHeap.Get(), visibleHeap.Get(), placedHeap.Get(),
+            allocator.Get(), list.Get(), queue.Get(), fence.Get(), lazyTexture.Get()}) {
+        if (!check(expectParent(child, guestIdentity, native.Get()), "Scarlett child parent and native identities"))
+            return false;
+    }
+    if (!check(expectParent(secondHeap.Get(), secondIdentity, secondNative.Get()),
+               "sibling heap keeps its own parent identity")) return false;
+
+    ComPtr<ID3D12Resource> materialized;
+    bool unwrapped = false;
+    if (!check(pc_compat::UnwrapScarlettNativeResource(lazyTexture.Get(), materialized, &unwrapped) &&
+               materialized && unwrapped && expectParent(lazyTexture.Get(), guestIdentity, native.Get()),
+               "texture materialization preserves guest identity")) return false;
+    ComPtr<ID3D12Device> desktopParent;
+    if (!check(SUCCEEDED(materialized->GetDevice(IID_PPV_ARGS(desktopParent.GetAddressOf()))) &&
+               desktopParent.Get() == native.Get(), "the native texture still returns the desktop device")) return false;
+
+    // An ordinary closed recording retains its visible heap's registration and mirror.
+    const auto bindHeaps = std::bit_cast<BindHeaps>(vtable(list.Get())[0x100 / sizeof(FARPROC)]);
+    const auto close = std::bit_cast<Close>(vtable(list.Get())[0x48 / sizeof(FARPROC)]);
+    void* heaps[]{visibleHeap.Get()};
+    bindHeaps(list.Get(), 1, heaps);
+    if (!check(SUCCEEDED(close(list.Get())), "close list after recording the visible heap bind")) return false;
+    visibleHeap.Reset();
+    cpuHeap.Reset();
+    placedHeap.Reset();
+    if (!check(committed(visibleVa) && freed(cpuVa) && committed(placed.address),
+               "recording keeps the visible mirror and placed memory remains caller-owned")) return false;
+    list.Reset();
+    if (!check(freed(visibleVa) && committed(secondVa),
+               "last recording holder releases its mirror without affecting the second device")) return false;
+    secondHeap.Reset();
+    if (!check(freed(secondVa), "sibling mirror releases with its own heap")) return false;
+
+    ComPtr<IUnknown> finalOwner;
+    if (!check(SUCCEEDED(lazyTexture->GetDevice(IID_PPV_ARGS(finalOwner.GetAddressOf()))) &&
+               finalOwner.Get() == guestIdentity, "recover the original guest device through the resource")) return false;
+    fence.Reset();
+    queue.Reset();
+    allocator.Reset();
+    lazyTexture.Reset();
+    if (!check(finalOwner.Detach()->Release() == 0u, "guest device retires after all child references")) return false;
+    std::puts("PASS: Scarlett child ownership, native unwrap, mirror recording lifetime and placed backing");
+    return true;
+}
+
 bool UsesScarlettQueueFixture(const char* caseId) noexcept
 {
     if (!caseId) return false;
@@ -4200,6 +4386,9 @@ int main(int argc, char** argv)
         {"scarlett_device_abi", "device", nullptr, kDepGpu | kDepDll, true, true, false,
          "Scarlett ID3D12Device11 heap properties and 17 tiled allocation ABI checks",
          [&](const CaseContext&) { return BoolResult(RunScarlettDeviceAbi(state)); }},
+        {"scarlett_child_device_and_mirror", "device", nullptr, kDepGpu | kDepDll, true, true, false,
+         "Scarlett child device identity and CPU descriptor mirror lifetime",
+         [&](const CaseContext&) { return BoolResult(TestScarlettChildDeviceAndMirror(state.api)); }},
         {"scarlett_command_objects", "command", nullptr, kDepGpu | kDepDll, true, true, false,
          "Scarlett queue vtable, timestamps, Signal2X/WaitX, multi-fence, list/DispatchMeshX ABI",
          [&](const CaseContext&) { return BoolResult(RunScarlettCommandObjects(state)); }},

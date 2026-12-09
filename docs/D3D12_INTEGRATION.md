@@ -140,6 +140,20 @@ command recording calls a small counter interface rather than depending on the
 collector implementation. GPU-active pool teardown stays in command-list core
 and is invoked after the telemetry exit flush.
 
+## Device child ownership
+
+Scarlett queues, lists, allocators, fences, descriptor heaps, and resource
+proxies retain the guest device that created them. Their `GetDevice` returns
+that device's COM identity. Native interop can request the existing
+`kScarlettNativeDeviceUnwrapIid` through `GetDevice` or query it on the returned
+guest device. Lazy textures return the same guest identity before and after
+materialization.
+
+Synthetic CPU mirrors belong to their descriptor heaps. A recording or
+pending submission that needs a heap's CPU mirror retains the title heap
+through its existing registration lease. The mirror is freed after that
+registration ends. Externally placed descriptor memory remains caller-owned.
+
 ## Pipeline creation
 
 Scarlett wrappers with the same native COM identity share the PSO compiler,

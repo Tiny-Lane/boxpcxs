@@ -2271,7 +2271,7 @@ HRESULT SealValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& sid
         self->recordingPrefixes.reserve(self->recordingPrefixes.size() + 1);
         auto native = self->desktop;
         auto* prefix = new (std::nothrow) ScarlettCommandList(std::move(native),
-            self->allocator.Get(), self->poolView, self->descriptors);
+            self->allocator.Get(), self->poolView, self->descriptors, self->guestDevice.Get());
         if (!prefix) return E_OUTOFMEMORY;
         prefix->standardView = self->standardView;
         // Initialize the ABI prefix before taking a COM reference.
@@ -2687,6 +2687,9 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandListGetDevice(
     *out = nullptr;
     if (!self || !self->desktop) {
         return E_POINTER;
+    }
+    if (self->guestDevice) {
+        return self->guestDevice->QueryInterface(iid, out);
     }
     if (self->cachedDesktopDevice) {
         const HRESULT hr = self->cachedDesktopDevice->QueryInterface(iid, out);

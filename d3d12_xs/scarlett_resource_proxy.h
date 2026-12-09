@@ -418,7 +418,8 @@ public:
                         const std::shared_ptr<ScarlettResourceAddressRegistry>& registry = nullptr,
                         const D3D12_RESOURCE_DESC* scarlettDesc = nullptr,
                         ScarlettResourceDestroyHook destroyHook = {},
-                        std::optional<UINT64> nativeBufferOrigin = std::nullopt) noexcept
+                        std::optional<UINT64> nativeBufferOrigin = std::nullopt,
+                        IUnknown* guestDevice = nullptr) noexcept
     {
         if (!out) {
             return E_POINTER;
@@ -453,7 +454,7 @@ public:
 
         auto* wrapper = new (std::nothrow) ScarlettResource(
             native, titleAddress, backingBytes, isDefaultHeap, registry, resolvedScarlettDesc,
-            std::move(destroyHook), nativeBufferOrigin);
+            std::move(destroyHook), nativeBufferOrigin, guestDevice);
         if (!wrapper) {
             return E_OUTOFMEMORY;
         }
@@ -480,7 +481,8 @@ public:
         void** out,
         const std::shared_ptr<ScarlettResourceAddressRegistry>& registry = nullptr,
         const D3D12_RESOURCE_DESC* scarlettDesc = nullptr,
-        ScarlettResourceDestroyHook destroyHook = {}) noexcept
+        ScarlettResourceDestroyHook destroyHook = {},
+        IUnknown* guestDevice = nullptr) noexcept
     {
         if (!out) {
             return E_POINTER;
@@ -513,7 +515,7 @@ public:
         const auto effectiveRegistry = registry ? registry : spec.registry;
         auto* wrapper = new (std::nothrow) ScarlettResource(
             spec, titleAddress, backingBytes, isDefaultHeap, effectiveRegistry,
-            resolvedScarlettDesc, std::move(destroyHook), std::move(handle));
+            resolvedScarlettDesc, std::move(destroyHook), std::move(handle), guestDevice);
         if (!wrapper) {
             return E_OUTOFMEMORY;
         }
@@ -1171,6 +1173,9 @@ public:
 
     HRESULT STDMETHODCALLTYPE GetDevice(REFIID iid, void** out) noexcept override
     {
+        if (guestDevice_) {
+            return guestDevice_->QueryInterface(iid, out);
+        }
         if (!IsMaterialized()) {
             if (!out) {
                 return E_POINTER;
@@ -1540,8 +1545,9 @@ private:
     ScarlettResource(ID3D12Resource* native, UINT64 titleAddress, UINT64 backingBytes, bool isDefaultHeap,
                      const std::shared_ptr<ScarlettResourceAddressRegistry>& registry,
                      const D3D12_RESOURCE_DESC& scarlettDesc,
-                     ScarlettResourceDestroyHook destroyHook, std::optional<UINT64> nativeBufferOrigin) noexcept
-        : native_(native),
+                     ScarlettResourceDestroyHook destroyHook, std::optional<UINT64> nativeBufferOrigin,
+                     IUnknown* guestDevice) noexcept
+        : guestDevice_(guestDevice), native_(native),
           nativeMaterialized_(true),
           packedHdrCastable_(IsResourcePackedHdrCastable(native)),
           plannedNativeDesc_(native->GetDesc()),
@@ -1608,8 +1614,8 @@ private:
                      const std::shared_ptr<ScarlettResourceAddressRegistry>& registry,
                      const D3D12_RESOURCE_DESC& scarlettDesc,
                      ScarlettResourceDestroyHook destroyHook,
-                     std::shared_ptr<ScarlettResourceLazyHandle> lazyHandle) noexcept
-        : nativeMaterialized_(false),
+                     std::shared_ptr<ScarlettResourceLazyHandle> lazyHandle, IUnknown* guestDevice) noexcept
+        : guestDevice_(guestDevice), nativeMaterialized_(false),
           packedHdrCastable_(spec.plannedPackedHdrCastable),
           aliasedPoolCandidate_(spec.aliasedPoolCandidate),
           aliasedPoolResource_(false),
@@ -1879,6 +1885,7 @@ private:
     }
 
     std::atomic<ULONG> refs_{1};
+    Microsoft::WRL::ComPtr<IUnknown> guestDevice_;
     Microsoft::WRL::ComPtr<ID3D12Resource> native_;
     std::atomic<bool> nativeMaterialized_{false};
     std::atomic<bool> packedHdrCastable_{false};

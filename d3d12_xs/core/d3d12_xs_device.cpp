@@ -300,7 +300,8 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateFenceX(ScarlettDevice* self, UIN
             native.Reset();
             return self->desktop->CreateFence(initial, desktopFlags, IID_PPV_ARGS(native.GetAddressOf()));
         });
-    return FAILED(hr) ? hr : pc_compat::ScarlettFence::Wrap(native.Get(), iid, out);
+    return FAILED(hr) ? hr : pc_compat::ScarlettFence::Wrap(
+        native.Get(), iid, out, reinterpret_cast<IUnknown*>(self));
 }
 
 UINT STDMETHODCALLTYPE ScarlettDevice::GetDescriptorIncrementX(ScarlettDevice* self, D3D12_DESCRIPTOR_HEAP_TYPE type)
@@ -712,6 +713,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandQueue(
     if (!queue) {
         return E_OUTOFMEMORY;
     }
+    queue->guestDevice = reinterpret_cast<IUnknown*>(self);
     queue->frameTiming = self->frameTiming;
     queue->gdkxQueueFlags = desc->Flags;
     queue->vramBudget = self->vramBudget;
@@ -870,29 +872,15 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateDescriptorHeap(
             if (mirrorBytes64 <= device_detail::DeviceFastState::kMaxSingleCpuMirrorBytes) {
                 const size_t syntheticCpuMirrorBytes = static_cast<size_t>(mirrorBytes64);
                 const bool shaderVisible = bridgeDesc.Flags == D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-                void* syntheticCpuMirror = fast->AllocateCpuStagingMirror(syntheticCpuMirrorBytes, shaderVisible);
-                if (syntheticCpuMirror) {
-                    std::weak_ptr<device_detail::DeviceFastState> weakFast = fastOwner;
-                    try {
-                        syntheticMirrorGuard = std::shared_ptr<void>(
-                            syntheticCpuMirror,
-                            [weakFast, syntheticCpuMirrorBytes](void* ptr) noexcept {
-                                if (auto owner = weakFast.lock()) {
-                                    owner->ReleaseCpuStagingMirror(ptr, syntheticCpuMirrorBytes);
-                                }
-                            });
-                        options.xboxCpu = {reinterpret_cast<SIZE_T>(syntheticCpuMirror), cachedIncrement};
-                        if (shaderVisible) {
-                            // Mirror standard shader-visible heaps into a CPU-readable token alias
-                            // matching Xbox unified descriptor heap handles so lazy view
-                            // materialization, UMA coherency, and texture transitions stay active.
-                            options.xboxGpu = options.xboxCpu;
-                            applyVisiblePrefixOptions();
-                        }
-                        options.mirrorXboxCpu = true;
-                    } catch (...) {
-                        fast->ReleaseCpuStagingMirror(syntheticCpuMirror, syntheticCpuMirrorBytes);
+                syntheticMirrorGuard = fast->AllocateCpuStagingMirror(syntheticCpuMirrorBytes, shaderVisible);
+                if (syntheticMirrorGuard) {
+                    options.xboxCpu = {reinterpret_cast<SIZE_T>(syntheticMirrorGuard.get()), cachedIncrement};
+                    if (shaderVisible) {
+                        // Mirror shader-visible heaps into an Xbox-style CPU-readable token alias.
+                        options.xboxGpu = options.xboxCpu;
+                        applyVisiblePrefixOptions();
                     }
+                    options.mirrorXboxCpu = true;
                 }
             }
         }
@@ -930,7 +918,8 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateDescriptorHeap(
         }
         auto* view = new (std::nothrow) ScarlettDescriptorHeap{
             GetScarlettDescriptorHeapVTable(), {}, 0,
-            std::move(syntheticMirrorGuard), self->descriptors, std::move(translated)};
+            std::move(syntheticMirrorGuard), self->descriptors, std::move(translated),
+            reinterpret_cast<IUnknown*>(self)};
         if (!view) {
             return E_OUTOFMEMORY;
         }
@@ -953,7 +942,8 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateDescriptorHeap(
         return hr;
     }
     auto* view = new (std::nothrow) ScarlettDescriptorHeap{
-        GetScarlettDescriptorHeapVTable(), std::move(native), placedTitleCpuStart};
+        GetScarlettDescriptorHeapVTable(), std::move(native), placedTitleCpuStart, {}, {}, {},
+        reinterpret_cast<IUnknown*>(self)};
     if (!view) {
         return E_OUTOFMEMORY;
     }
@@ -977,7 +967,8 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandAllocator(
             native.Reset();
             return self->desktop->CreateCommandAllocator(desktopType, IID_PPV_ARGS(native.GetAddressOf()));
         });
-    return FAILED(hr) ? hr : pc_compat::ScarlettCommandAllocator::Wrap(native.Get(), desktopType, iid, out);
+    return FAILED(hr) ? hr : pc_compat::ScarlettCommandAllocator::Wrap(
+        native.Get(), desktopType, iid, out, reinterpret_cast<IUnknown*>(self));
 }
 
 HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandList(
@@ -1064,7 +1055,8 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandListX(
         return hr;
     }
 
-    auto* view = new (std::nothrow) ScarlettCommandList(std::move(native), allocator, poolView, self->descriptors);
+    auto* view = new (std::nothrow) ScarlettCommandList(
+        std::move(native), allocator, poolView, self->descriptors, reinterpret_cast<IUnknown*>(self));
     if (!view) {
         device_detail::MaybeLogDeviceFatalFailure(self, "CreateCommandListX(wrap)", E_OUTOFMEMORY, callerAddr, false);
         return E_OUTOFMEMORY;

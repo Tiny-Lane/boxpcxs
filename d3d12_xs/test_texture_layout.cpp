@@ -15,6 +15,7 @@
 #include <d3dcompiler.h>
 #include "test_common_runner.h"
 #include "tests/descriptors/neutral_init_completion_oracle.h"
+#include "../common/scarlett_native_unwrap.h"
 #include "tests/fixtures/buffer_readback_fixture.h"
 #include "tests/fixtures/guard_clock_fixture.h"
 #include "compute/rdna2_detile_cs.h"
@@ -1031,7 +1032,8 @@ struct ScarlettComputeHarness final {
 
         CHECK(SUCCEEDED(createAlloc(rawDev, D3D12_COMMAND_LIST_TYPE_DIRECT,
                                     IID_PPV_ARGS(alloc.GetAddressOf()))) && alloc);
-        CHECK(SUCCEEDED(alloc->GetDevice(IID_PPV_ARGS(desktopDev.GetAddressOf()))) && desktopDev);
+        CHECK(SUCCEEDED(alloc->GetDevice(pc_compat::kScarlettNativeDeviceUnwrapIid,
+            reinterpret_cast<void**>(desktopDev.GetAddressOf()))) && desktopDev);
 
         const D3D12_COMMAND_QUEUE_DESC qDesc{
             D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL,

@@ -372,8 +372,8 @@ HRESULT STDMETHODCALLTYPE ScarlettDescriptorHeap::QueryInterface(ScarlettDescrip
 ScarlettDescriptorHeap::ScarlettDescriptorHeap(const FARPROC* table, ComPtr<ID3D12DescriptorHeap> native,
     SIZE_T cpuStart, std::shared_ptr<void> mirrorLifetime,
     std::shared_ptr<pc_compat::ScarlettDescriptorBridge> descriptorBridge,
-    std::unique_ptr<pc_compat::ScarlettDescriptorBridge::Heap> translatedHeap) noexcept
-    : vtable(table), desktop(std::move(native)), placedTitleCpuStart(cpuStart),
+    std::unique_ptr<pc_compat::ScarlettDescriptorBridge::Heap> translatedHeap, IUnknown* parentDevice) noexcept
+    : vtable(table), guestDevice(parentDevice), desktop(std::move(native)), placedTitleCpuStart(cpuStart),
       syntheticMirrorLifetime(std::move(mirrorLifetime)), bridge(std::move(descriptorBridge)),
       translated(std::move(translatedHeap))
 {
@@ -454,6 +454,9 @@ HRESULT STDMETHODCALLTYPE ScarlettDescriptorHeap::GetDevice(
     *out = nullptr;
     if (!self) {
         return E_POINTER;
+    }
+    if (self->guestDevice) {
+        return self->guestDevice->QueryInterface(iid, out);
     }
     if (auto* native = self->NativeHeap()) {
         return native->GetDevice(iid, out);

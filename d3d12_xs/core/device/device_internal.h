@@ -65,7 +65,6 @@ struct DeviceFastState : std::enable_shared_from_this<DeviceFastState> {
     pc_compat::Rdna2DetilePsoWarmup detilePsoWarmup{};
 
     std::mutex cpuMirrorMutex;
-    std::vector<void*> cpuMirrorAllocations;
     size_t cpuMirrorTotalBytes = 0u;
 
     mutable std::shared_mutex rootSigMutex;
@@ -105,8 +104,7 @@ struct DeviceFastState : std::enable_shared_from_this<DeviceFastState> {
 
     void EnsureDetilePsoWarmupStarted(ID3D12Device* desktop) noexcept;
 
-    void* AllocateCpuStagingMirror(size_t bytes, bool trackCpuWrites) noexcept;
-    void ReleaseCpuStagingMirror(void* ptr, size_t bytes) noexcept;
+    std::shared_ptr<void> AllocateCpuStagingMirror(size_t bytes, bool trackCpuWrites) noexcept;
 
     void Shutdown() noexcept;
 };

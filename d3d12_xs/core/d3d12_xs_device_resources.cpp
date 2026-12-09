@@ -4491,7 +4491,8 @@ HRESULT ScarlettDevice::WrapScarlettResource(ScarlettDevice* self, ID3D12Resourc
     }
     const HRESULT wrapHr = pc_compat::ScarlettResource::Wrap(
         native, reinterpret_cast<UINT64>(titleAddress), backingBytes, isDefaultHeap, iid, out,
-        self ? self->resourceRegistry : nullptr, scarlettDesc, std::move(destroyHook));
+        self ? self->resourceRegistry : nullptr, scarlettDesc, std::move(destroyHook), std::nullopt,
+        reinterpret_cast<IUnknown*>(self));
     if (wrapHr == E_NOINTERFACE) {
         return native->QueryInterface(iid, out);
     }
@@ -4967,7 +4968,8 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
         }
         const HRESULT lazyHr = pc_compat::ScarlettResource::CreateLazy(
             spec, reinterpret_cast<UINT64>(titleAddress), backingBytes, isDefaultHeap,
-            iid, out, self->resourceRegistry, desc, std::move(destroyHook));
+            iid, out, self->resourceRegistry, desc, std::move(destroyHook),
+            reinterpret_cast<IUnknown*>(self));
         if (lazyHr != E_NOINTERFACE) {
             if (FAILED(lazyHr) && lazyRecorded) {
                 self->vramBudget->RecordLazyUmaFree(estBytes);

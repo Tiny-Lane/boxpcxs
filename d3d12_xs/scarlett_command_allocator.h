@@ -184,13 +184,13 @@ public:
 
     static HRESULT Wrap(ID3D12CommandAllocator* native, REFIID iid, void** out) noexcept
     {
-        return WrapInternal(native, false, D3D12_COMMAND_LIST_TYPE_DIRECT, iid, out);
+        return WrapInternal(native, false, D3D12_COMMAND_LIST_TYPE_DIRECT, iid, out, nullptr);
     }
 
     static HRESULT Wrap(ID3D12CommandAllocator* native, D3D12_COMMAND_LIST_TYPE type,
-                        REFIID iid, void** out) noexcept
+                        REFIID iid, void** out, IUnknown* guestDevice = nullptr) noexcept
     {
-        return WrapInternal(native, true, type, iid, out);
+        return WrapInternal(native, true, type, iid, out, guestDevice);
     }
 
     // Returns a borrowed pointer. Keep the input interface alive across the
@@ -370,6 +370,9 @@ public:
 
     HRESULT STDMETHODCALLTYPE GetDevice(REFIID iid, void** out) noexcept override
     {
+        if (guestDevice_) {
+            return guestDevice_->QueryInterface(iid, out);
+        }
         auto current = CurrentNativeRef();
         return current ? current->GetDevice(iid, out) : E_UNEXPECTED;
     }
@@ -557,7 +560,8 @@ private:
     }
 
     static HRESULT WrapInternal(ID3D12CommandAllocator* native, bool hasType,
-                                D3D12_COMMAND_LIST_TYPE type, REFIID iid, void** out) noexcept
+                                D3D12_COMMAND_LIST_TYPE type, REFIID iid, void** out,
+                                IUnknown* guestDevice) noexcept
     {
         if (!out) {
             return E_POINTER;
@@ -570,7 +574,7 @@ private:
             return E_NOINTERFACE;
         }
 
-        auto* wrapper = new (std::nothrow) ScarlettCommandAllocator(native, hasType, type);
+        auto* wrapper = new (std::nothrow) ScarlettCommandAllocator(native, hasType, type, guestDevice);
         if (!wrapper) {
             return E_OUTOFMEMORY;
         }
@@ -579,8 +583,8 @@ private:
     }
 
     ScarlettCommandAllocator(ID3D12CommandAllocator* native, bool hasType,
-                             D3D12_COMMAND_LIST_TYPE type) noexcept
-        : native_(native), hasType_(hasType), type_(static_cast<std::uint32_t>(type))
+                             D3D12_COMMAND_LIST_TYPE type, IUnknown* guestDevice) noexcept
+        : guestDevice_(guestDevice), native_(native), hasType_(hasType), type_(static_cast<std::uint32_t>(type))
     {
         GlobalCounters().createdCount.fetch_add(1u, std::memory_order_relaxed);
     }
@@ -763,6 +767,7 @@ private:
 
     std::atomic<ULONG> refs_{1};
     mutable SRWLOCK nativeLock_ = SRWLOCK_INIT;
+    Microsoft::WRL::ComPtr<IUnknown> guestDevice_;
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator> native_;
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator> deferredReleaseNative_;
     std::atomic<bool> hasDeferredRelease_{false};

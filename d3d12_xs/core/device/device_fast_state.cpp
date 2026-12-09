@@ -619,60 +619,46 @@ void DeviceFastState::EnsureDetilePsoWarmupStarted(ID3D12Device* desktop) noexce
     }
 }
 
-void* DeviceFastState::AllocateCpuStagingMirror(size_t bytes, bool trackCpuWrites) noexcept
+std::shared_ptr<void> DeviceFastState::AllocateCpuStagingMirror(
+    size_t bytes, bool trackCpuWrites) noexcept
 {
     if (bytes == 0u || bytes > kMaxSingleCpuMirrorBytes) {
-        return nullptr;
+        return {};
+    }
+    auto owner = weak_from_this().lock();
+    if (!owner) {
+        return {};
     }
     {
         std::lock_guard<std::mutex> lock(cpuMirrorMutex);
-        if (bytes > kMaxTotalCpuMirrorBytes ||
-            cpuMirrorTotalBytes > kMaxTotalCpuMirrorBytes - bytes) {
-            return nullptr;
+        if (cpuMirrorTotalBytes > kMaxTotalCpuMirrorBytes - bytes) {
+            return {};
         }
+        cpuMirrorTotalBytes += bytes;
     }
-    // Title code can write shader-visible mirror tokens directly. Reserve
-    // those pages with WriteWatch so queue submission can consume the edits.
+    // A recording that keeps a title heap alive also keeps its mirror alive.
+    // Device cache shutdown must never reclaim the heap's published CPU address.
+    auto release = [owner = std::move(owner), bytes](void* ptr) noexcept {
+        if (ptr) {
+            VirtualFree(ptr, 0u, MEM_RELEASE);
+        }
+        std::lock_guard<std::mutex> lock(owner->cpuMirrorMutex);
+        owner->cpuMirrorTotalBytes -= bytes;
+    };
+    // Title code can write shader-visible mirror tokens directly. WriteWatch
+    // lets queue submission consume those edits.
     DWORD allocationType = MEM_COMMIT | MEM_RESERVE;
     if (trackCpuWrites) allocationType |= MEM_WRITE_WATCH;
     void* mem = VirtualAlloc(nullptr, bytes, allocationType, PAGE_READWRITE);
     if (!mem) {
-        return nullptr;
+        release(nullptr);
+        return {};
     }
     try {
-        std::lock_guard<std::mutex> lock(cpuMirrorMutex);
-        if (cpuMirrorTotalBytes > kMaxTotalCpuMirrorBytes - bytes) {
-            VirtualFree(mem, 0u, MEM_RELEASE);
-            return nullptr;
-        }
-        cpuMirrorAllocations.push_back(mem);
-        cpuMirrorTotalBytes += bytes;
-        return mem;
+        return std::shared_ptr<void>(mem, std::move(release));
     } catch (...) {
-        VirtualFree(mem, 0u, MEM_RELEASE);
-        return nullptr;
-    }
-}
-
-void DeviceFastState::ReleaseCpuStagingMirror(void* ptr, size_t bytes) noexcept
-{
-    if (!ptr) {
-        return;
-    }
-    bool owned = false;
-    {
-        std::lock_guard<std::mutex> lock(cpuMirrorMutex);
-        for (auto it = cpuMirrorAllocations.begin(); it != cpuMirrorAllocations.end(); ++it) {
-            if (*it == ptr) {
-                cpuMirrorAllocations.erase(it);
-                cpuMirrorTotalBytes = (cpuMirrorTotalBytes >= bytes) ? (cpuMirrorTotalBytes - bytes) : 0u;
-                owned = true;
-                break;
-            }
-        }
-    }
-    if (owned) {
-        VirtualFree(ptr, 0u, MEM_RELEASE);
+        // shared_ptr invokes release if creating its control block fails.
+        return {};
     }
 }
 
@@ -732,17 +718,6 @@ void DeviceFastState::Shutdown() noexcept
     {
         std::unique_lock<std::shared_mutex> lock(rootSigMutex);
         rootSigCache.clear();
-    }
-    std::vector<void*> mirrorsToFree;
-    {
-        std::lock_guard<std::mutex> lock(cpuMirrorMutex);
-        mirrorsToFree.swap(cpuMirrorAllocations);
-        cpuMirrorTotalBytes = 0u;
-    }
-    for (void* ptr : mirrorsToFree) {
-        if (ptr) {
-            VirtualFree(ptr, 0u, MEM_RELEASE);
-        }
     }
     {
         std::lock_guard<std::mutex> lock(indirectClampMutex);
