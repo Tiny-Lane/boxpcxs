@@ -1,5 +1,6 @@
 #include "uma_coherency_common.h"
 
+#include "../../core/binding/translated_ia.h"
 #include "../fixtures/buffer_readback_fixture.h"
 #include "../fixtures/device_fixture.h"
 
@@ -651,7 +652,20 @@ bool CheckInputAssemblerProjections(ID3D12Device* device, ID3D12Resource* native
 
     const D3D12_INDEX_BUFFER_VIEW pastEnd{titleVa + kWindowBytes - 2ull, 6u, DXGI_FORMAT_R16_UINT};
     ScarlettCommandList::SetIndexBufferX(list.get(), &pastEnd);
-    return list->recordingStatus == E_NOINTERFACE;
+    const bool recordingOk = list->recordingStatus == E_NOINTERFACE;
+
+    // QUADLIST synthetic IB: BaseVertexLocation + index must stay within INT
+    // range in 64-bit arithmetic; a start near INT_MAX with a full quad's
+    // vertices overflows signed 32-bit IA math and must be rejected.
+    D3D12_INDEX_BUFFER_VIEW quadIb{};
+    UINT quadIndexCount = 0u;
+    INT quadBaseVertex = 0;
+    const bool overflowRejected = !translated_ia::TryBuildSvVertexIdQuadListIndexBuffer(
+        *list, 32u, 0x7FFFFFF0u, quadIb, quadIndexCount, quadBaseVertex);
+    const bool validBuilt = translated_ia::TryBuildSvVertexIdQuadListIndexBuffer(
+        *list, 32u, 0u, quadIb, quadIndexCount, quadBaseVertex) &&
+        quadIndexCount == 48u && quadBaseVertex == 0;
+    return recordingOk && overflowRejected && validBuilt;
 }
 
 bool CheckRegistryRootResolveOptions(

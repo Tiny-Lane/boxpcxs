@@ -766,6 +766,7 @@ public:
         UINT64 fastNotBufferSkips = 0;
         UINT64 touchedHeapSyncSkips = 0;
         UINT64 bgTexUpgradeDrains = 0;
+        UINT64 drawTableSizeAnomalies = 0;
         UINT64 fastReuseAttempts = 0;
         UINT64 fastReuseCbvHits = 0;
         UINT64 fastReuseTokenCmpHits = 0;
@@ -3605,6 +3606,7 @@ private:
         std::atomic<UINT64> fastNotBufferSkips{0ull};
         std::atomic<UINT64> touchedHeapSyncSkips{0ull};
         std::atomic<UINT64> bgTexUpgradeDrains{0ull};
+        std::atomic<UINT64> drawTableSizeAnomalies{0ull};
         std::atomic<UINT64> fastReuseAttempts{0ull};
         std::atomic<UINT64> fastReuseCbvHits{0ull};
         std::atomic<UINT64> fastReuseTokenCmpHits{0ull};

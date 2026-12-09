@@ -1252,7 +1252,12 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
     }
     clampedCount = descriptor_bridge_detail::AvailableTableSpan(
         index, (std::max)(tableCount, requiredSpan), matchedHeap->LogicalCount());
-    if (requireFullSpan) requiredSpan = clampedCount;
+    if (requireFullSpan) {
+        if (tableCount > logicalRemaining) {
+            cpuMirrorStats_.drawTableSizeAnomalies.fetch_add(1ull, std::memory_order_relaxed);
+        }
+        requiredSpan = clampedCount;
+    }
     directLimit = matchedHeap->DirectVisibleCount();
 
     const auto publishTable = [&](UINT base, UINT count) noexcept {

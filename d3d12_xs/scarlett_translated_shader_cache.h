@@ -1032,23 +1032,27 @@ inline void PopulatePlanInputElements(
     for (UINT i = 0u; i < layout.NumElements; ++i) {
         const auto& e = layout.pInputElementDescs[i];
         const UINT elemBytes = InputElementFormatByteSize(e.Format);
-        UINT resolvedOffset = e.AlignedByteOffset;
-        if (resolvedOffset == D3D12_APPEND_ALIGNED_ELEMENT) {
-            const UINT baseOffset = (e.InputSlot < runningOffset.size())
+        uint64_t resolvedOffset64 = e.AlignedByteOffset;
+        if (resolvedOffset64 == D3D12_APPEND_ALIGNED_ELEMENT) {
+            const uint64_t baseOffset = (e.InputSlot < runningOffset.size())
                 ? runningOffset[e.InputSlot]
                 : 0u;
             // D3D12 aligns APPEND_ALIGNED_ELEMENT up to min(4, max(1, elemBytes)).
-            const UINT align = (elemBytes >= 4u) ? 4u : ((elemBytes >= 2u) ? 2u : 1u);
-            const UINT rem = baseOffset % align;
-            resolvedOffset = (rem == 0u) ? baseOffset : (baseOffset + (align - rem));
+            const uint64_t align = (elemBytes >= 4u) ? 4u : ((elemBytes >= 2u) ? 2u : 1u);
+            const uint64_t rem = baseOffset % align;
+            resolvedOffset64 = (rem == 0u) ? baseOffset : (baseOffset + (align - rem));
         }
+        const UINT resolvedOffset = static_cast<UINT>(
+            (std::min)(resolvedOffset64, static_cast<uint64_t>((std::numeric_limits<UINT>::max)())));
         out.push_back(TranslatedGraphicsPlan::InputElement{
             e.InputSlot,
             resolvedOffset,
             e.Format,
             e.InputSlotClass});
         if (e.InputSlot < runningOffset.size()) {
-            runningOffset[e.InputSlot] = resolvedOffset + elemBytes;
+            runningOffset[e.InputSlot] = static_cast<UINT>(
+                (std::min)(resolvedOffset64 + elemBytes,
+                    static_cast<uint64_t>((std::numeric_limits<UINT>::max)())));
         }
     }
 }

@@ -184,6 +184,26 @@ bool CheckStaticSamplerAndKeyDeterminism(ID3D12Device* device)
         return false;
     }
 
+    // Input-layout APPEND offsets accumulate in 64-bit and saturate at UINT_MAX
+    // instead of wrapping past a near-maximum explicit aligned offset.
+    {
+        D3D12_INPUT_ELEMENT_DESC elems[2]{};
+        elems[0] = {"TEXCOORD", 0u, DXGI_FORMAT_R32G32B32A32_FLOAT, 0u, 0xFFFFFFF0u,
+                    D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0u};
+        elems[1] = {"TEXCOORD", 1u, DXGI_FORMAT_R32_FLOAT, 0u, D3D12_APPEND_ALIGNED_ELEMENT,
+                    D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0u};
+        D3D12_INPUT_LAYOUT_DESC layout{};
+        layout.pInputElementDescs = elems;
+        layout.NumElements = 2u;
+        std::vector<TranslatedGraphicsPlan::InputElement> planElems;
+        pc_compat::translated_shader_cache::detail::PopulatePlanInputElements(layout, planElems);
+        if (planElems.size() != 2u || planElems[0].alignedByteOffset != 0xFFFFFFF0u ||
+            planElems[1].alignedByteOffset != (std::numeric_limits<UINT>::max)()) {
+            std::fprintf(stderr, "FAIL: APPEND input offset wrapped instead of saturating\n");
+            return false;
+        }
+    }
+
     // Order digest mixes the generation marker and the primed place: the same
     // sampler at a different place yields a different digest, and the digest
     // equals the manual domain+generation+words+place replication (not legacy).

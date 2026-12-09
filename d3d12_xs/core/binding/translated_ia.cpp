@@ -33,6 +33,8 @@ bool TryBuildSvVertexIdQuadListIndexBuffer(
 try
 {
     if (startVertex > static_cast<UINT>((std::numeric_limits<INT>::max)()) ||
+        static_cast<uint64_t>(startVertex) + static_cast<uint64_t>(vertexCount) - 1ull >
+            static_cast<uint64_t>((std::numeric_limits<INT>::max)()) ||
         vertexCount < 4u || (vertexCount % 4u) != 0u) {
         return false;
     }
