@@ -169,8 +169,13 @@ bool QueryScarlettTiledAllocation(const D3D12_RESOURCE_DESC& desc,
         if (fmt.bytes == 0u || !std::has_single_bit(fmt.bytes) || fmt.bytes > 16u || fmt.texels != 1u) {
             return false;
         }
-        const UINT64 rawBytes = desc.Width * static_cast<UINT64>(desc.Height) *
-            static_cast<UINT64>(desc.DepthOrArraySize) * static_cast<UINT64>(fmt.bytes);
+        using scarlett_format_policy_detail::SafeMulU64;
+        const auto volumeBytes = [elementBytes = fmt.bytes](UINT64 w, UINT64 h, UINT64 d) noexcept {
+            return SafeMulU64(SafeMulU64(w, h), SafeMulU64(d, elementBytes));
+        };
+        // The allocation entry validates nonzero Gen9 volume extents first.
+        const UINT64 rawBytes = volumeBytes(desc.Width, desc.Height, desc.DepthOrArraySize);
+        if (rawBytes == UINT64_MAX) return false;
         const bool explicit64KiB =
             (encodedLayout >= (0x100u | XG_SWIZZLE_MODE_64KB_Z) &&
              encodedLayout <= (0x100u | XG_SWIZZLE_MODE_64KB_R_X) &&
@@ -207,11 +212,12 @@ bool QueryScarlettTiledAllocation(const D3D12_RESOURCE_DESC& desc,
         const UINT tileW = explicit64kS ? rdna2::tile64KiB_3D[idx].width() : kTileW[idx];
         const UINT tileH = explicit64kS ? rdna2::tile64KiB_3D[idx].height() : kTileH[idx];
         const UINT tileD = explicit64kS ? rdna2::tile64KiB_3D[idx].depth() : kTileD[idx];
-        const UINT64 pw = rdna2::align(static_cast<size_t>(desc.Width), tileW);
-        const UINT64 ph = rdna2::align(static_cast<size_t>(desc.Height), tileH);
-        const UINT64 pd = rdna2::align(static_cast<size_t>(desc.DepthOrArraySize), tileD);
-        const UINT64 bytes = pw * ph * pd * static_cast<UINT64>(fmt.bytes);
-        if (bytes == 0u || bytes % D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT != 0u) {
+        const auto tileExtent = [](UINT64 extent, UINT tile) noexcept {
+            return SafeMulU64(1ull + (extent - 1ull) / tile, tile);
+        };
+        const UINT64 bytes = volumeBytes(tileExtent(desc.Width, tileW),
+            tileExtent(desc.Height, tileH), tileExtent(desc.DepthOrArraySize, tileD));
+        if (bytes == UINT64_MAX || bytes == 0u || bytes % D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT != 0u) {
             return false;
         }
         out = {bytes, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT};
@@ -406,100 +412,53 @@ ULONG STDMETHODCALLTYPE ScarlettDevice::Release(void* device)
 
 namespace {
 
-void SanitizeScarlettResourceDescBase(D3D12_RESOURCE_DESC& desktopDesc) noexcept
-{
-    desktopDesc.Format = TranslateScarlettFormatToDesktop(desktopDesc.Format, ScarlettFormatUse::Resource);
-    constexpr UINT supportedFlags =
-        static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) |
-        static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) |
-        static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) |
-        static_cast<UINT>(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) |
-        static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER) |
-        static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) |
-        static_cast<UINT>(D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE);
-    const D3D12_RESOURCE_FLAGS translatedFlags =
-        pc_compat::TranslateScarlettResourceFlagsToDesktop(desktopDesc.Flags, desktopDesc.Dimension);
-    desktopDesc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(static_cast<UINT>(translatedFlags) & supportedFlags);
-    // Desktop D3D12 forbids depth-stencil on TEXTURE3D and DENY_SHADER_RESOURCE without depth-stencil.
-    if (desktopDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
-        desktopDesc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
-            desktopDesc.Flags & ~(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
-                                  D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE));
-    }
-    // Desktop D3D12 forbids render-target and UAV access on depth-stencil allocations.
-    if (desktopDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) {
-        desktopDesc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
-            desktopDesc.Flags & ~(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
-                                  D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
-    } else {
-        desktopDesc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
-            desktopDesc.Flags & ~D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
-    }
-    if (desktopDesc.Layout > D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE) {
-        desktopDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-    }
-}
-
 D3D12_RESOURCE_ALLOCATION_INFO ComputeSingleScarlettAllocationInfo(
     ScarlettDevice* self,
     UINT visibleMask,
     const D3D12_RESOURCE_DESC& requestedDesc) noexcept
 {
+    if (!HasValidScarlettResourceShape(requestedDesc) ||
+        requestedDesc.SampleDesc.Count > D3D12_MAX_MULTISAMPLE_SAMPLE_COUNT ||
+        (requestedDesc.Alignment && !std::has_single_bit(requestedDesc.Alignment))) {
+        return {UINT64_MAX, 0ull};
+    }
     // Streamed archive reads use this size before creating a desktop resource.
     D3D12_RESOURCE_ALLOCATION_INFO tiledAllocation{};
     const bool hasTiledAllocation = QueryScarlettTiledAllocation(requestedDesc, tiledAllocation);
 
     auto desktopDesc = requestedDesc;
-    SanitizeScarlettResourceDescBase(desktopDesc);
-    const auto originalFlags = desktopDesc.Flags;
+    desktopDesc.Format = TranslateScarlettFormatToDesktop(requestedDesc.Format, ScarlettFormatUse::Resource);
+    const auto originalFlags = TranslateScarlettResourceFlagsToDesktop(
+        requestedDesc.Flags, requestedDesc.Dimension) & ~D3D12_RESOURCE_FLAG_VIDEO_DECODE_REFERENCE_ONLY;
+    desktopDesc.Flags = originalFlags;
+    if (desktopDesc.Layout > D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE) {
+        desktopDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    }
     if (desktopDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
         (originalFlags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
                           D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
                           D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))) {
-        UINT flags = static_cast<UINT>(desktopDesc.Flags);
-        const auto querySupport = [&](DXGI_FORMAT fmt, D3D12_FEATURE_DATA_FORMAT_SUPPORT& outSupport) noexcept {
-            return pc_compat::scarlett_format_policy_detail::QueryFormatSupport(
-                *self->desktop.Get(), fmt, outSupport);
-        };
-        if (flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) {
-            D3D12_FEATURE_DATA_FORMAT_SUPPORT dsSupport{};
-            const DXGI_FORMAT dsFormat = ResolveFeatureQueryFormat(desktopDesc.Format, true, false);
-            if (!querySupport(dsFormat, dsSupport) || !(dsSupport.Support1 & D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL)) {
-                flags &= ~static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
-            }
+        // Ask for the same resource family that creation can represent, including
+        // format stand-ins and the implemented depth/UAV twin. Preserve the
+        // exact sample description and other allocation constraints in the query.
+        const auto translated = SanitizeScarlettResourceDesc(*self->desktop.Get(), requestedDesc);
+        if (!PreservesScarlettRequiredResourceCapabilities(requestedDesc, translated)) {
+            return {UINT64_MAX, 0ull};
         }
-        if (flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) {
-            D3D12_FEATURE_DATA_FORMAT_SUPPORT rtSupport{};
-            const DXGI_FORMAT rtFormat = ResolveFeatureQueryFormat(desktopDesc.Format, false, false);
-            if (!querySupport(rtFormat, rtSupport) || !(rtSupport.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET)) {
-                flags &= ~static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
-            }
-        }
-        if (flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
-            D3D12_FEATURE_DATA_FORMAT_SUPPORT uavSupport{};
-            const DXGI_FORMAT uavFormat = ResolveFeatureQueryFormat(desktopDesc.Format, false, true);
-            if (!querySupport(uavFormat, uavSupport) ||
-                !(uavSupport.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) ||
-                !(uavSupport.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE)) {
-                flags &= ~static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-            }
-        }
-        desktopDesc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(flags);
+        desktopDesc.Format = translated.Format;
+        desktopDesc.Flags = translated.Flags | (originalFlags &
+            (D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS));
+    } else {
+        desktopDesc.Flags &= ~D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
     }
+    if (hasTiledAllocation && requestedDesc.Alignment == D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) {
+        // A measured Xbox tiled footprint may use 4 KiB even when the desktop
+        // backing requires default alignment. The title footprint is kept below.
+        desktopDesc.Alignment = 0ull;
+    }
+
     D3D12_RESOURCE_ALLOCATION_INFO result =
         self->desktop->GetResourceAllocationInfo(visibleMask, 1, &desktopDesc);
-    if (result.SizeInBytes == UINT64_MAX && desktopDesc.Alignment != 0) {
-        desktopDesc.Alignment = 0;
-        result = self->desktop->GetResourceAllocationInfo(visibleMask, 1, &desktopDesc);
-    }
-    if (result.SizeInBytes == UINT64_MAX && desktopDesc.SampleDesc.Count > 1u) {
-        desktopDesc.SampleDesc = {1u, 0u};
-        result = self->desktop->GetResourceAllocationInfo(visibleMask, 1, &desktopDesc);
-    }
-    if (result.SizeInBytes == UINT64_MAX && desktopDesc.Flags != D3D12_RESOURCE_FLAG_NONE) {
-        desktopDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
-        result = self->desktop->GetResourceAllocationInfo(visibleMask, 1, &desktopDesc);
-    }
     if (hasTiledAllocation && result.SizeInBytes != UINT64_MAX) {
         const auto traceTiledAdjust = [&](UINT traceIndex, UINT64 newBytes, UINT64 newAlign) noexcept {
             pc_compat::Trace("[pc_compat] Scarlett tiled allocation #%u width=%llu height=%u depth=%u mips=%u "

@@ -4544,14 +4544,18 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
         return E_POINTER;
     }
     *out = nullptr;
-    pc_compat::InstallMappedTextureReadbackHooks();
-    if (!desc || !desc->Width) {
+    const auto self = static_cast<ScarlettDevice*>(device);
+    D3D12_RESOURCE_DESC requestedDesc{};
+    if (!self || !self->desktop ||
+        !pc_compat::scarlett_format_policy_detail::ReadStructSafePolicy(desc, requestedDesc) ||
+        !pc_compat::HasValidScarlettResourceShape(requestedDesc)) {
         return E_INVALIDARG;
     }
-    if (pc_compat::IsScarlettSamplerFeedbackFormat(desc->Format)) {
+    if (pc_compat::IsScarlettSamplerFeedbackFormat(requestedDesc.Format)) {
         return E_NOTIMPL;
     }
-    const auto self = static_cast<ScarlettDevice*>(device);
+    desc = &requestedDesc;
+    pc_compat::InstallMappedTextureReadbackHooks();
     RegisterMappedTextureUnmapDevice(self);
 
     // Step 1: Safely read optional title heap properties, sanitize the native resource desc,

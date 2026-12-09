@@ -294,6 +294,8 @@ static_assert(sizeof(D3D12_RESOURCE_DESC1) == 64);
 static_assert(offsetof(D3D12_RESOURCE_DESC1, SamplerFeedbackMipRegion) == 52);
 static_assert(DXGI_FORMAT_SAMPLER_FEEDBACK_MIN_MIP_OPAQUE == 187);
 static_assert(DXGI_FORMAT_SAMPLER_FEEDBACK_MIP_REGION_USED_OPAQUE == 188);
+static_assert(D3D12XBOX_REQ_TEXTURE1D_NON_RT_ARRAY_AXIS_DIMENSION == 8192);
+static_assert(D3D12XBOX_REQ_TEXTURE2D_NON_RT_ARRAY_AXIS_DIMENSION == 8192);
 static_assert(offsetof(D3D12Device_Function_Table, CreatePlacedResourceX) == 0x160);
 static_assert(std::is_same_v<decltype(D3D12Device_Function_Table::CreatePlacedResourceX),
     HRESULT (STDMETHODCALLTYPE*)(ID3D12Device*, D3D12_GPU_VIRTUAL_ADDRESS,

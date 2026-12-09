@@ -1712,6 +1712,64 @@ bool TestScarlettDeviceAbi(const LoadedExports& api)
             D3D12_BARRIER_LAYOUT_COMMON, nullptr, nullptr, 0u, nullptr, __uuidof(ID3D12Resource), out);
     });
 
+    constexpr D3D12_RESOURCE_DESC1 validTexture{
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0ull, 32ull, 32u, 1u, 1u, DXGI_FORMAT_R8G8B8A8_UNORM,
+        {1u, 0u}, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_NONE, {}};
+    std::array badShapes{validTexture, validTexture, validTexture, validTexture, validTexture, validTexture};
+    badShapes[0].Dimension = D3D12_RESOURCE_DIMENSION_UNKNOWN;
+    badShapes[1].Height = 0u;
+    badShapes[2].Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE1D;
+    badShapes[3].DepthOrArraySize = 0u;
+    badShapes[4].MipLevels = 7u; // A 32x32 texture has at most six levels.
+    badShapes[5].Format = DXGI_FORMAT_UNKNOWN;
+    for (const auto& bad : badShapes) {
+        D3D12_RESOURCE_DESC plain{};
+        std::memcpy(&plain, &bad, sizeof(plain));
+        passed &= expectRejected(E_INVALIDARG, [&](void** out) {
+            return createPlaced(device, titleVa, &plain, D3D12_RESOURCE_STATE_COMMON,
+                nullptr, __uuidof(ID3D12Resource), out);
+        });
+        passed &= expectRejected(E_INVALIDARG, [&](void** out) {
+            return createPlaced1(device, titleVa, &bad, D3D12_BARRIER_LAYOUT_COMMON,
+                nullptr, __uuidof(ID3D12Resource), out);
+        });
+    }
+    auto completeMipChain = validTexture;
+    completeMipChain.MipLevels = 0u;
+    ComPtr<ID3D12Resource> validPlaced;
+    passed &= SUCCEEDED(createPlaced1(device, titleVa, &completeMipChain, D3D12_BARRIER_LAYOUT_COMMON,
+        nullptr, IID_PPV_ARGS(validPlaced.GetAddressOf()))) && validPlaced;
+    validPlaced.Reset();
+
+    std::array badQueries{validTexture, validTexture, validTexture, validTexture, validTexture};
+    badQueries[0].Alignment = 0x3000ull;
+    badQueries[1].Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    badQueries[1].SampleDesc.Count = D3D12_MAX_MULTISAMPLE_SAMPLE_COUNT + 1u;
+    badQueries[2].Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL; // Incompatible RGBA8 format.
+    badQueries[3].Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    badQueries[3].Width = UINT64_MAX;
+    badQueries[3].Height = UINT_MAX;
+    badQueries[3].DepthOrArraySize = UINT16_MAX;
+    badQueries[3].Format = DXGI_FORMAT_R16_FLOAT;
+    badQueries[3].Layout = D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE;
+    badQueries[4].Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+    badQueries[4].Format = DXGI_FORMAT_D32_FLOAT;
+    for (const auto& bad : badQueries) {
+        D3D12_RESOURCE_DESC plain{};
+        std::memcpy(&plain, &bad, sizeof(plain));
+        D3D12_RESOURCE_ALLOCATION_INFO invalid0{}, invalid2{};
+        const D3D12_RESOURCE_DESC1 batch[]{validTexture, bad};
+        AllocationDetails details{{}, allocationGuard};
+        const bool invalid = allocationInfo(&invalid0, device, 1u, 1u, &plain) == &invalid0 &&
+            invalid0.SizeInBytes == UINT64_MAX &&
+            allocation2(&invalid2, device, 1u, 2u, batch, details.entries) == &invalid2 &&
+            invalid2.SizeInBytes == UINT64_MAX &&
+            details.entries[0].Offset == UINT64_MAX && details.entries[1].SizeInBytes == UINT64_MAX &&
+            details.guard == allocationGuard;
+        if (!invalid) std::fputs("FAIL: invalid Scarlett allocation query returned a footprint\n", stderr);
+        passed &= invalid;
+    }
+
     // Verify RDNA2 narrow tiled texture allocation floor.
     {
         struct TiledCase {

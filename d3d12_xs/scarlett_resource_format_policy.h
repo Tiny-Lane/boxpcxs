@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <map>
@@ -43,6 +44,51 @@ inline constexpr bool IsScarlettSamplerFeedbackFormat(DXGI_FORMAT format) noexce
     const UINT value = static_cast<UINT>(format);
     return value == kScarlettDxgiFormatSamplerFeedbackMinMipOpaque ||
            value == kScarlettDxgiFormatSamplerFeedbackMipRegionUsedOpaque;
+}
+
+inline constexpr bool HasValidScarlettResourceShape(const D3D12_RESOURCE_DESC& desc) noexcept
+{
+    if (!desc.Width) return false;
+    // The UMA path canonicalizes the remaining dimensions of title buffers.
+    if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return true;
+    if (!desc.Height || !desc.DepthOrArraySize || desc.Format == DXGI_FORMAT_UNKNOWN) return false;
+
+    // Gen9 extends the 1D/2D array limit to 8192 for non-attachment textures.
+    constexpr UINT kScarlettNonRtArrayLimit = 8192u;
+    const bool attachment =
+        (desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
+    const UINT depthOrArray = desc.DepthOrArraySize;
+    UINT64 largestExtent = desc.Width;
+    switch (desc.Dimension) {
+    case D3D12_RESOURCE_DIMENSION_TEXTURE1D:
+        if (desc.Width > D3D12_REQ_TEXTURE1D_U_DIMENSION || desc.Height != 1u ||
+            depthOrArray > (attachment ? D3D12_REQ_TEXTURE1D_ARRAY_AXIS_DIMENSION : kScarlettNonRtArrayLimit)) {
+            return false;
+        }
+        break;
+    case D3D12_RESOURCE_DIMENSION_TEXTURE2D:
+        if (desc.Width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+            desc.Height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+            depthOrArray > (attachment ? D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION : kScarlettNonRtArrayLimit)) {
+            return false;
+        }
+        largestExtent = (std::max)(desc.Width, static_cast<UINT64>(desc.Height));
+        break;
+    case D3D12_RESOURCE_DIMENSION_TEXTURE3D:
+        if (desc.Width > D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION ||
+            desc.Height > D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION ||
+            depthOrArray > D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION) {
+            return false;
+        }
+        largestExtent = (std::max)({desc.Width, static_cast<UINT64>(desc.Height),
+                                  static_cast<UINT64>(depthOrArray)});
+        break;
+    default:
+        return false;
+    }
+    // MipLevels == 0 requests the complete chain.
+    const UINT mips = desc.MipLevels;
+    return mips <= D3D12_REQ_MIP_LEVELS && mips <= static_cast<UINT>(std::bit_width(largestExtent));
 }
 
 static_assert(static_cast<UINT>(DXGI_FORMAT_B4G4R4A4_UNORM) == kScarlettDxgiFormatB4G4R4A4_UNORM);
