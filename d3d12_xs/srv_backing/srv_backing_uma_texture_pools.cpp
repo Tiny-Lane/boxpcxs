@@ -650,9 +650,7 @@ bool PlacedPoolHeap::CanPossiblyFit(UINT64 alignedSize) const noexcept
 
 void PlacedPoolHeap::UpdateMaxFreeBytesLocked() noexcept
 {
-    UINT64 maxFree = (bumpOffset <= capacity) ? (capacity - bumpOffset) : 0ull;
-    for (const auto& span : freeSpans) maxFree = (std::max)(maxFree, span.size);
-    maxContiguousFreeBytes.store(maxFree, std::memory_order_release);
+    maxContiguousFreeBytes.store(freeList.MaxContiguousFreeBytes(), std::memory_order_release);
 }
 
 bool PlacedPoolHeap::Allocate(UINT64 alignedSize, UINT64& outOffset, bool& outIsRecycled) noexcept
@@ -680,54 +678,26 @@ bool PlacedPoolHeap::AllocateLocked(UINT64 alignedSize, UINT64& outOffset, bool&
         UpdateMaxFreeBytesLocked();
         return true;
     };
-    size_t bestIdx = freeSpans.size();
-    UINT64 bestSize = UINT64_MAX;
-    for (size_t i = 0u; i < freeSpans.size(); ++i) {
-        if (freeSpans[i].size >= alignedSize && freeSpans[i].size < bestSize) {
-            bestSize = freeSpans[i].size;
-            bestIdx = i;
-            if (bestSize == alignedSize) break;
-        }
+    // Sizes arrive pre-aligned by the caller, so congruence is trivial (mod 1).
+    // Recycled classification uses this heap's retained high-water mark; the
+    // list flag is not used because the list resets its mark on whole-heap free.
+    bool listIsRecycled = false;
+    const UINT64 highWaterBefore = highWaterOffset;
+    if (!freeList.AllocateBestFit(alignedSize, 1ull, 0ull, outOffset, listIsRecycled)) {
+        UpdateMaxFreeBytesLocked();
+        return false;
     }
-    if (bestIdx < freeSpans.size()) {
-        outOffset = freeSpans[bestIdx].offset;
-        outIsRecycled = true;
-        if (freeSpans[bestIdx].size == alignedSize) freeSpans.erase(freeSpans.begin() + static_cast<std::ptrdiff_t>(bestIdx));
-        else { freeSpans[bestIdx].offset += alignedSize; freeSpans[bestIdx].size -= alignedSize; }
-        return finishReservation();
-    }
-    if (bumpOffset <= capacity && alignedSize <= capacity - bumpOffset) {
-        outOffset = bumpOffset;
-        outIsRecycled = (outOffset < highWaterOffset);
-        bumpOffset += alignedSize;
-        if (bumpOffset > highWaterOffset) highWaterOffset = bumpOffset;
-        return finishReservation();
-    }
-    UpdateMaxFreeBytesLocked();
-    return false;
+    (void)listIsRecycled;
+    outIsRecycled = outOffset < highWaterBefore;
+    if (outOffset + alignedSize > highWaterOffset) highWaterOffset = outOffset + alignedSize;
+    return finishReservation();
 }
 
 void PlacedPoolHeap::Free(UINT64 offset, UINT64 alignedSize) noexcept
 {
     if (!alignedSize || offset >= capacity || alignedSize > capacity - offset) return;
     ExclusiveSrwLockGuard guard(lock);
-    bool spanRecorded = false;
-    try {
-        auto it = std::lower_bound(freeSpans.begin(), freeSpans.end(), offset,
-            [](const FreeSpan& span, UINT64 val) noexcept { return span.offset < val; });
-        it = freeSpans.insert(it, FreeSpan{offset, alignedSize});
-        if (it != freeSpans.begin()) {
-            auto prev = it - 1;
-            if (prev->offset + prev->size == it->offset) { prev->size += it->size; it = freeSpans.erase(it); --it; }
-        }
-        auto next = it + 1;
-        if (next != freeSpans.end() && it->offset + it->size == next->offset) { it->size += next->size; freeSpans.erase(next); }
-        while (!freeSpans.empty() && freeSpans.back().offset + freeSpans.back().size == bumpOffset) {
-            bumpOffset = freeSpans.back().offset;
-            freeSpans.pop_back();
-        }
-        spanRecorded = true;
-    } catch (...) {}
+    const bool spanRecorded = freeList.TryFree(offset, alignedSize);
     // Only release the byte accounting once the span is actually recorded as
     // reusable. If recording failed, keeping the bytes accounted as used
     // matches the (unavailable) free span; charging them as free would let
@@ -979,6 +949,7 @@ HRESULT PlacedUmaTextureHeapPool::TryCreatePlacedTexture(
             chosenHeap->device = device;
             chosenHeap->heap = std::move(newHeap);
             chosenHeap->capacity = heapBytes;
+            chosenHeap->freeList.Reset(heapBytes);
             chosenHeap->maxContiguousFreeBytes.store(heapBytes, std::memory_order_relaxed);
             if (!chosenHeap->Allocate(alignedSize, chosenOffset, isRecycled)) return E_OUTOFMEMORY;
             if (auto* e = ensureDev()) {

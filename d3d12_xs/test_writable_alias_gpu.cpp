@@ -7078,6 +7078,41 @@ bool RunPlacedTextureHeapPoolOracle(ID3D12Device& device) {
     auto& pool = srv_backing::PlacedUmaTextureHeapPool::Instance();
     pool.ReleaseForDevice(&device);
     CHECK(pool.LiveHeapCapacityBytes() == 0ull);
+
+    // NEW-LARP2-14: direct CoalescingFreeList contract backing PlacedPoolHeap
+    // (best-fit recycled-first front-split allocation, exact max-contiguous
+    // query, and failure-safe TryFree rejecting a repeated free unchanged).
+    {
+        pc_compat::memory::CoalescingFreeList fl;
+        fl.Reset(4096ull);
+        UINT64 off = 0ull;
+        bool rec = false;
+        CHECK(fl.AllocateBestFit(256ull, 1ull, 0ull, off, rec) && off == 0ull && !rec);
+        CHECK(fl.AllocateBestFit(512ull, 1ull, 0ull, off, rec) && off == 256ull && !rec);
+        CHECK(fl.AllocateBestFit(256ull, 1ull, 0ull, off, rec) && off == 768ull && !rec);
+        CHECK(fl.TryFree(256ull, 512ull));
+        CHECK(fl.MaxContiguousFreeBytes() == 3072ull);
+        CHECK(fl.AllocateBestFit(256ull, 1ull, 0ull, off, rec) && off == 256ull && rec);
+        CHECK(fl.AllocateBestFit(128ull, 1ull, 0ull, off, rec) && off == 512ull && rec);
+        CHECK(fl.AllocateBestFit(200ull, 1ull, 0ull, off, rec) && off == 1024ull && !rec);
+        CHECK(fl.TryFree(512ull, 128ull));
+        const UINT64 freeBeforeDouble = fl.FreeBytes();
+        CHECK(!fl.TryFree(512ull, 128ull));
+        CHECK(fl.FreeBytes() == freeBeforeDouble);
+    }
+    {
+        pc_compat::memory::CoalescingFreeList fl;
+        fl.Reset(2048ull);
+        UINT64 off = 0ull;
+        bool rec = false;
+        CHECK(fl.AllocateBestFit(128ull, 1ull, 0ull, off, rec) && off == 0ull);
+        CHECK(fl.AllocateBestFit(256ull, 1ull, 0ull, off, rec) && off == 128ull);
+        CHECK(fl.AllocateBestFit(128ull, 1ull, 0ull, off, rec) && off == 384ull);
+        CHECK(fl.AllocateBestFit(512ull, 1ull, 0ull, off, rec) && off == 512ull);
+        CHECK(fl.TryFree(512ull, 512ull));
+        CHECK(fl.TryFree(128ull, 256ull));
+        CHECK(fl.AllocateBestFit(200ull, 1ull, 0ull, off, rec) && off == 128ull && rec);
+    }
     CHECK(RunPlacedHeapFreeCreditOracle(device));
     CHECK(RunPlacedHeapGrowthRefreshOracle(device));
 

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../memory/coalescing_free_list.h"
+
 #ifndef PC_COMPAT_SCARLETT_SRV_BACKING_CLASS_DEFINED
 #include "../scarlett_srv_backing.h"
 #else
@@ -875,20 +877,16 @@ bool IsDepthStencilOrPlanarOrVideoFormat(DXGI_FORMAT fmt) noexcept;
 bool IsValidUmaTextureNativeDesc(const D3D12_RESOURCE_DESC& desc) noexcept;
 
 struct PlacedPoolHeap {
-    struct FreeSpan {
-        UINT64 offset = 0ull;
-        UINT64 size = 0ull;
-    };
-
     ID3D12Device* device = nullptr; // Non-owning identity tag.
     Microsoft::WRL::ComPtr<ID3D12Heap> heap;
     UINT64 capacity = kPlacedUmaPoolHeapBytes;
     SRWLOCK lock = SRWLOCK_INIT;
-    UINT64 bumpOffset = 0ull;
+    // Retained across whole-heap frees (unlike the list high-water mark,
+    // which resets) so recycled classification for zero-clear is stable.
     UINT64 highWaterOffset = 0ull;
     std::atomic<UINT64> usedBytes{0ull};
     std::atomic<UINT64> maxContiguousFreeBytes{kPlacedUmaPoolHeapBytes};
-    std::vector<FreeSpan> freeSpans;
+    pc_compat::memory::CoalescingFreeList freeList;
     // Set once before publishing this heap, only if its native parent was tagged.
     std::shared_ptr<PhysicalMemoryAccount> streamedAccount;
 
