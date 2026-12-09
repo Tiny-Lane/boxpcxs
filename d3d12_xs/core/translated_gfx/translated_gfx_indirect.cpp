@@ -1751,7 +1751,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                     const D3D12_QUERY_HEAP_DESC desc{D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1, 1u, 0u};
                     queryStatus = device->CreateQueryHeap(&desc, IID_PPV_ARGS(queryHeap.GetAddressOf()));
                     if (SUCCEEDED(queryStatus)) {
-                        statsReadback = indirectClampPass->CreateBudgetProbe(/*withMeshStatistics=*/true, 0u);
+                        statsReadback = indirectClampPass->CreateBudgetProbe(/*withMeshStatistics=*/true);
                         if (!statsReadback || !computeRecording.RetainExternalObject(queryHeap.Get()) ||
                             !computeRecording.RetainExternalObject(statsReadback.Get())) {
                             queryStatus = E_OUTOFMEMORY;

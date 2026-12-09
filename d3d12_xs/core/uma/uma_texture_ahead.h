@@ -94,7 +94,6 @@ public:
     ID3D12CommandQueue* GetCopyQueue() const noexcept { return queue_.Get(); }
     ID3D12Fence* GetCopyFence() const noexcept { return fence_.Get(); }
     UINT64 GetCompletedFenceValue() const noexcept;
-    UINT64 GetUploaderSerial() const noexcept { return uploaderSerial_.load(std::memory_order_acquire); }
     UINT64 GetLastSubmittedFenceValue() const noexcept;
 
     // Zero-CPU-stall GPU-side fence wait on a consumer Direct or Compute queue.
@@ -176,7 +175,6 @@ private:
     UINT64 nextFenceValue_ = 1ull;
     std::atomic<UINT64> lastSubmittedFence_{0ull};
     std::atomic<UINT64> lastCompletedFence_{0ull};
-    std::atomic<UINT64> uploaderSerial_{0ull};
 
     pc_compat::pool_core::PooledBufferRecycler stagingPool_;
     std::mutex stagingMutex_;

@@ -948,9 +948,6 @@ HRESULT UmaTextureAheadUploader::Initialize(ID3D12Device* device) noexcept
         nextFenceValue_ = 1ull;
         lastSubmittedFence_.store(0ull, std::memory_order_release);
         lastCompletedFence_.store(0ull, std::memory_order_release);
-        uploaderSerial_.store(
-            g_nextAsyncQueueSerial.fetch_add(1ull, std::memory_order_relaxed),
-            std::memory_order_release);
         ready_.store(true, std::memory_order_release);
     }
     return S_OK;
@@ -1452,7 +1449,6 @@ UINT64 UmaTextureAheadUploader::TrimIdleStaging(UINT64 keepFloorBytes) noexcept
 void UmaTextureAheadUploader::Shutdown() noexcept
 {
     ready_.store(false, std::memory_order_release);
-    uploaderSerial_.store(0ull, std::memory_order_release);
 
     const bool dllShuttingDown = pc_compat::pool_core::IsProcessShuttingDown();
 
@@ -1973,7 +1969,7 @@ HRESULT ValidateAndScanTranslatedSubresources(
     return S_OK;
 }
 
-template <typename T, typename CreateFn, typename SerialFn>
+template <typename T, typename CreateFn>
 std::shared_ptr<T> GetOrCreateSlotBackend(
     std::mutex& initMutex,
     std::shared_ptr<T>& slotPtr,
@@ -1981,8 +1977,7 @@ std::shared_ptr<T> GetOrCreateSlotBackend(
     std::atomic<bool>& attempted,
     std::atomic<UINT64>& serialOut,
     ID3D12Device* device,
-    CreateFn&& createFn,
-    SerialFn&& serialFn) noexcept
+    CreateFn&& createFn) noexcept
 {
     if (!device || (!fastPtr.load(std::memory_order_acquire) &&
                     attempted.load(std::memory_order_acquire))) {
@@ -1999,7 +1994,8 @@ std::shared_ptr<T> GetOrCreateSlotBackend(
     if (created && created->IsReady()) {
         slotPtr = std::move(created);
         fastPtr.store(slotPtr.get(), std::memory_order_release);
-        serialOut.store(serialFn(*slotPtr), std::memory_order_release);
+        serialOut.store(g_nextAsyncQueueSerial.fetch_add(1ull, std::memory_order_relaxed),
+            std::memory_order_release);
     }
     attempted.store(true, std::memory_order_release);
     return slotPtr;
@@ -2020,9 +2016,6 @@ std::shared_ptr<pc_compat::Rdna2AsyncTextureUploader> GetOrCreateTranslatedAsync
             opts.queuePriority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
             opts.coalesceWindowUs = 0u;
             return pc_compat::Rdna2AsyncTextureUploader::Create(dev, opts);
-        },
-        [](const pc_compat::Rdna2AsyncTextureUploader&) noexcept {
-            return g_nextAsyncQueueSerial.fetch_add(1ull, std::memory_order_relaxed);
         });
 }
 
@@ -2033,8 +2026,7 @@ std::shared_ptr<UmaTextureAheadUploader> GetOrCreateTranslatedAheadCopy(
     return GetOrCreateSlotBackend(
         slot.initMutex, slot.aheadCopy, slot.aheadCopyFast,
         slot.aheadCopyAttempted, slot.aheadCopySerial, device,
-        [](ID3D12Device* dev) noexcept { return UmaTextureAheadUploader::Create(dev); },
-        [](const UmaTextureAheadUploader& up) noexcept { return up.GetUploaderSerial(); });
+        [](ID3D12Device* dev) noexcept { return UmaTextureAheadUploader::Create(dev); });
 }
 
 bool AllBatchJobsSucceeded(

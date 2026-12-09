@@ -573,7 +573,7 @@ public:
         const BatchJob& job) noexcept;
 
     [[nodiscard]] Microsoft::WRL::ComPtr<ID3D12Resource> CreateBudgetProbe(
-        bool withMeshStatistics = false, UINT64 meshPayloadBytes = 0u) const noexcept;
+        bool withMeshStatistics = false) const noexcept;
     void FinalizeListToCommon(ID3D12GraphicsCommandList* list, ListScratch& scratch,
                               ID3D12Resource* budgetProbe = nullptr) noexcept;
 

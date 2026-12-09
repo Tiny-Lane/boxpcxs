@@ -1762,7 +1762,7 @@ HRESULT ScarlettIndirectClampPass::AppendLiveBatchJob(
 }
 
 ComPtr<ID3D12Resource> ScarlettIndirectClampPass::CreateBudgetProbe(
-    bool withMeshStatistics, UINT64 meshPayloadBytes) const noexcept
+    bool withMeshStatistics) const noexcept
 {
     ComPtr<ID3D12Resource> probe;
     if (device_) {
@@ -1770,7 +1770,7 @@ ComPtr<ID3D12Resource> ScarlettIndirectClampPass::CreateBudgetProbe(
             D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
         D3D12_RESOURCE_DESC desc{};
         desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        desc.Width = withMeshStatistics ? kMeshStatisticsBytes + meshPayloadBytes :
+        desc.Width = withMeshStatistics ? kMeshStatisticsBytes :
             meshProbeEnabled_ ? kMeshProbeBytes : kBudgetBytes;
         desc.Height = 1u;
         desc.DepthOrArraySize = 1u;
