@@ -6,6 +6,7 @@
 
 #include "../../common/srw_lock.h"
 #include "../scarlett_vram_budget.h"
+#include "sparse_copy_publication.h"
 #include "../uma_upload/uma_auxiliary_queue_wait.h"
 #include "scarlett_resource_pool_core.h"
 
@@ -1196,6 +1197,7 @@ public:
                         const size_t unmapIdx = pendingUnmaps_.size();
                         pendingUnmaps_.push_back(std::move(promoted));
                         pendingOps_.push_back(PendingOp{PendingOp::Kind::TileUnmap, unmapIdx});
+                        publication_.MarkOutstandingLocked();
                         ++deferredUnmapsPromoted_;
                     } else {
                         if (wp != i) {
@@ -1209,7 +1211,7 @@ public:
             const size_t mapIdx = pendingMaps_.size();
             pendingMaps_.push_back(PendingTileMap{std::move(resource), std::move(tiles), startTile});
             pendingOps_.push_back(PendingOp{PendingOp::Kind::TileMap, mapIdx});
-            hasPendingWork_.store(true, std::memory_order_release);
+            publication_.MarkOutstandingLocked();
         } catch (...) {
         }
     }
@@ -1238,7 +1240,7 @@ public:
                 pendingUnmaps_.push_back(
                     PendingTileUnmap{std::move(resource), std::move(retiredTiles), startTile, tileCount, {}});
                 pendingOps_.push_back(PendingOp{PendingOp::Kind::TileUnmap, unmapIdx});
-                hasPendingWork_.store(true, std::memory_order_release);
+                publication_.MarkOutstandingLocked();
             } else {
                 deferredUnmaps_.push_back(DeferredTileUnmap{
                     std::move(resource), std::move(retiredTiles), startTile, tileCount, std::move(consumerFences)});
@@ -1298,6 +1300,10 @@ public:
             AcquireSRWLockShared(&stagingCopyLock_);
             {
                 std::lock_guard<std::mutex> lock(queueMutex_);
+                if (FAILED(publication_.FailureLocked())) {
+                    ReleaseSRWLockShared(&stagingCopyLock_);
+                    return false;
+                }
                 const size_t prevCopyCount = pendingCopies_.size();
                 const size_t prevOwnedCount = pendingOwnedUploads_.size();
                 try {
@@ -1307,7 +1313,7 @@ public:
                     pendingOwnedUploads_.push_back(ownBuf);
                     pendingOps_.push_back(PendingOp{PendingOp::Kind::Copy, copyIdx});
                     ++ownedUploadsCreated_;
-                    hasPendingWork_.store(true, std::memory_order_release);
+                    publication_.MarkOutstandingLocked();
                     lastUploadActivityMs_ = ::GetTickCount64();
                 } catch (...) {
                     pendingCopies_.resize(prevCopyCount);
@@ -1328,7 +1334,7 @@ public:
             bool needFlush = false;
             {
                 std::lock_guard<std::mutex> lock(queueMutex_);
-                if (!EnsureUploadRingLocked()) {
+                if (FAILED(publication_.FailureLocked()) || !EnsureUploadRingLocked()) {
                     ReleaseSRWLockShared(&stagingCopyLock_);
                     return false;
                 }
@@ -1349,7 +1355,7 @@ public:
                         pendingCopies_.push_back(PendingCopy{
                             dstResource, dstOffset, uploadRing_, sliceOffset, copyBytes, writtenMonotonic_});
                         pendingOps_.push_back(PendingOp{PendingOp::Kind::Copy, copyIdx});
-                        hasPendingWork_.store(true, std::memory_order_release);
+                        publication_.MarkOutstandingLocked();
                         lastUploadActivityMs_ = ::GetTickCount64();
                     } catch (...) {
                         pendingCopies_.resize(prevCopyCount);
@@ -1371,6 +1377,10 @@ public:
                     std::lock_guard<std::mutex> lock(queueMutex_);
                     if (!pendingOps_.empty() || !deferredUnmaps_.empty()) {
                         static_cast<void>(SubmitBatchLocked());
+                    }
+                    if (FAILED(publication_.FailureLocked())) {
+                        ReleaseSRWLockExclusive(&stagingCopyLock_);
+                        return false;
                     }
                     ReclaimCompletedLocked();
                     const UINT64 curMod = writtenMonotonic_ % kUploadRingBytes;
@@ -1397,38 +1407,21 @@ public:
         if (!initialized_ || pool_core::IsProcessShuttingDown()) {
             return S_OK;
         }
-        const bool pending = hasPendingWork_.load(std::memory_order_acquire);
-        if (!pending) {
-            const UINT64 signaled = signaledFenceValue_.load(std::memory_order_acquire);
-            if (signaled == 0ull || !copyFence_ || !consumerQueue || consumerQueue == copyQueue_.Get()) {
-                return S_OK;
-            }
-            auto& waitReg = uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance();
-            const UINT64 issuedBefore = waitReg.SnapshotStats().gpuWaitsIssued;
-            const HRESULT hr = waitReg.QueueGpuWaitOnce(
-                consumerQueue, copyFence_.Get(), signaled, device_, copyQueue_.Get());
-            if (hr == S_OK && waitReg.SnapshotStats().gpuWaitsIssued > issuedBefore) {
-                queueGpuWaitsIssued_.fetch_add(1ull, std::memory_order_relaxed);
-            }
-            return (hr == S_FALSE) ? S_OK : hr;
-        }
-
         UINT64 targetFence = 0ull;
-        AcquireSRWLockExclusive(&stagingCopyLock_);
-        {
-            std::lock_guard<std::mutex> lock(queueMutex_);
-            ReclaimCompletedLocked();
-            PromoteCompletedDeferredUnmapsLocked();
-            if (!pendingOps_.empty()) {
-                const HRESULT submitHr = SubmitBatchLocked();
-                if (FAILED(submitHr)) {
-                    ReleaseSRWLockExclusive(&stagingCopyLock_);
-                    return submitHr;
+        if (!publication_.TryReadIdleFence(targetFence)) {
+            HRESULT submitHr;
+            AcquireSRWLockExclusive(&stagingCopyLock_);
+            {
+                std::lock_guard<std::mutex> lock(queueMutex_);
+                ReclaimCompletedLocked();
+                submitHr = SubmitBatchLocked();
+                if (SUCCEEDED(submitHr)) {
+                    targetFence = signaledFenceValue_.load(std::memory_order_relaxed);
                 }
             }
-            targetFence = signaledFenceValue_.load(std::memory_order_acquire);
+            ReleaseSRWLockExclusive(&stagingCopyLock_);
+            if (FAILED(submitHr)) return submitHr;
         }
-        ReleaseSRWLockExclusive(&stagingCopyLock_);
 
         if (targetFence == 0ull || !consumerQueue || consumerQueue == copyQueue_.Get() || !copyFence_) {
             return S_OK;
@@ -1454,12 +1447,10 @@ public:
         {
             std::lock_guard<std::mutex> lock(queueMutex_);
             ReclaimCompletedLocked();
-            PromoteCompletedDeferredUnmapsLocked();
-            if (!pendingOps_.empty()) {
-                static_cast<void>(SubmitBatchLocked());
-            }
+            const HRESULT submitHr = SubmitBatchLocked();
             ReclaimCompletedLocked();
-            if (trimIdleRing && uploadRing_ && inFlightBatches_.empty() && pendingCopies_.empty()) {
+            if (SUCCEEDED(submitHr) && trimIdleRing && uploadRing_ &&
+                inFlightBatches_.empty() && pendingCopies_.empty()) {
                 const ULONGLONG nowMs = ::GetTickCount64();
                 if (forceTrimRing ||
                     (nowMs >= lastUploadActivityMs_ && (nowMs - lastUploadActivityMs_) >= kIdleRingTrimMs)) {
@@ -1482,11 +1473,8 @@ public:
         {
             std::lock_guard<std::mutex> lock(queueMutex_);
             ReclaimCompletedLocked();
-            PromoteCompletedDeferredUnmapsLocked();
-            if (!pendingOps_.empty()) {
-                hr = SubmitBatchLocked();
-            }
-            const UINT64 target = signaledFenceValue_.load(std::memory_order_acquire);
+            hr = SubmitBatchLocked();
+            const UINT64 target = signaledFenceValue_.load(std::memory_order_relaxed);
             if (SUCCEEDED(hr) && target > 0ull) {
                 WaitForFenceLocked(target);
                 ReclaimCompletedLocked();
@@ -1502,6 +1490,8 @@ public:
         return deferredUnmaps_.size();
     }
 
+    // Retirement bookkeeping only; a successful native sub-batch signal
+    // need not cover the entire producer batch a consumer depends on.
     UINT64 LatestSignaledFence() const noexcept
     {
         return signaledFenceValue_.load(std::memory_order_acquire);
@@ -1714,7 +1704,7 @@ private:
         }
         deferredUnmaps_.resize(wp);
         if (promotedAny) {
-            hasPendingWork_.store(true, std::memory_order_release);
+            publication_.MarkOutstandingLocked();
         }
     }
 
@@ -1754,16 +1744,25 @@ private:
 
     HRESULT SubmitBatchLocked() noexcept
     {
+        const HRESULT priorFailure = publication_.FailureLocked();
+        if (FAILED(priorFailure)) return priorFailure;
         if (!initialized_ || !copyQueue_ || !copyFence_) {
             return E_FAIL;
         }
 
         PromoteCompletedDeferredUnmapsLocked();
-        if (pendingOps_.empty()) {
-            hasPendingWork_.store(false, std::memory_order_release);
-            return S_OK;
-        }
+        if (pendingOps_.empty()) return S_OK;
 
+        // A pre-submit slot failure leaves the queued work intact for retry.
+        CmdSlot* const firstSlot = AcquireCmdSlotLocked();
+        if (!firstSlot) return DXGI_ERROR_DEVICE_REMOVED;
+
+        return publication_.SubmitLocked(signaledFenceValue_,
+            [this, firstSlot]() noexcept { return SubmitPendingOpsLocked(firstSlot); });
+    }
+
+    HRESULT SubmitPendingOpsLocked(CmdSlot* slotPtr) noexcept
+    {
         std::vector<PendingOp> ops;
         std::vector<PendingTileMap> maps;
         std::vector<PendingTileUnmap> unmaps;
@@ -1774,16 +1773,10 @@ private:
         unmaps.swap(pendingUnmaps_);
         copies.swap(pendingCopies_);
         ownedUploads.swap(pendingOwnedUploads_);
-        hasPendingWork_.store(false, std::memory_order_release);
 
         HRESULT finalHr = S_OK;
         size_t cursor = 0u;
         while (cursor < ops.size()) {
-            CmdSlot* const slotPtr = AcquireCmdSlotLocked();
-            if (!slotPtr) {
-                finalHr = DXGI_ERROR_DEVICE_REMOVED;
-                break;
-            }
             CmdSlot& slot = *slotPtr;
             bool usedCmdListInSubBatch = false;
             bool emittedAnyGpuWork = false;
@@ -1861,6 +1854,7 @@ private:
                                 ++segEnd;
                             }
                             if (!coords.empty()) {
+                                slot.keepAlive.push_back(firstOp.resource);
                                 copyQueue_->UpdateTileMappings(
                                     resPtr,
                                     static_cast<UINT>(coords.size()),
@@ -1873,7 +1867,6 @@ private:
                                     counts.data(),
                                     D3D12_TILE_MAPPING_FLAG_NONE);
                                 tileUnmapOps_ += static_cast<UINT64>(coords.size());
-                                slot.keepAlive.push_back(firstOp.resource);
                                 emittedAnyGpuWork = true;
                             }
                             segStart = segEnd;
@@ -1934,6 +1927,7 @@ private:
                                 ++segEnd;
                             }
                             if (!coords.empty()) {
+                                slot.keepAlive.push_back(firstOp.resource);
                                 copyQueue_->UpdateTileMappings(
                                     resPtr,
                                     static_cast<UINT>(coords.size()),
@@ -1946,7 +1940,6 @@ private:
                                     counts.data(),
                                     D3D12_TILE_MAPPING_FLAG_NONE);
                                 tileMapOps_ += static_cast<UINT64>(coords.size());
-                                slot.keepAlive.push_back(firstOp.resource);
                                 emittedAnyGpuWork = true;
                             }
                             segStart = segEnd;
@@ -2069,11 +2062,9 @@ private:
                         }
                     }
                 } else {
-                    // C04: Never leave slot.fenceValue == 0 after ExecuteCommandLists if
-                    // Signal fails, or a later Reset() could clobber in-flight GPU work.
-                    if (usedCmdListInSubBatch) {
-                        slot.poisoned = true;
-                    }
+                    // With no completion marker, keep the submitted work's
+                    // holds (including tile-only work) out of the free slots.
+                    slot.poisoned = true;
                     finalHr = sigHr;
                     break;
                 }
@@ -2085,6 +2076,13 @@ private:
             if (FAILED(subHr)) {
                 finalHr = subHr;
                 break;
+            }
+            if (cursor < ops.size()) {
+                slotPtr = AcquireCmdSlotLocked();
+                if (!slotPtr) {
+                    finalHr = DXGI_ERROR_DEVICE_REMOVED;
+                    break;
+                }
             }
         }
         return finalHr;
@@ -2131,7 +2129,8 @@ private:
             fenceEvent_ = nullptr;
         }
         initialized_ = false;
-        hasPendingWork_.store(false, std::memory_order_release);
+        signaledFenceValue_.store(0ull, std::memory_order_relaxed);
+        publication_.ResetLocked();
     }
 
     ID3D12Device* device_ = nullptr;
@@ -2143,7 +2142,7 @@ private:
     HANDLE fenceEvent_ = nullptr;
     UINT64 nextFenceValue_ = 1ull;
     std::atomic<UINT64> signaledFenceValue_{0ull};
-    std::atomic<bool> hasPendingWork_{false};
+    sparse_copy_detail::SparseCopyPublication publication_;
     std::array<CmdSlot, kCmdSlotCount> cmdSlots_{};
     size_t cmdSlotCursor_ = 0u;
     Microsoft::WRL::ComPtr<ID3D12Resource> uploadRing_;

@@ -7,17 +7,89 @@
 #include "d3d12_xs_abi.h"
 #include "core/binding/uav_shadow_copy.h"
 #include "core/binding/pre_resolved_binding.h"
+#include "memory/sparse_copy_publication.h"
 #include "translated/compute_dispatch_geometry.h"
 #include "translated/compute_resource_access.h"
 #include "translated/graphics_warm_record.h"
 #include "translated/graphics_resource_access.h"
 #include "translated/translated_depth_plane_blit.h"
 
+#include <barrier>
 #include <cstdio>
 #include <thread>
 
 namespace {
 using namespace pc_compat::translated_shader_cache;
+
+bool TestSparseCopyPublication()
+{
+    using pc_compat::memory::sparse_copy_detail::SparseCopyPublication;
+    SparseCopyPublication publication;
+    std::atomic<UINT64> lastNativeSignal{0ull};
+    UINT64 idleFence = 1ull;
+    if (!publication.TryReadIdleFence(idleFence) || idleFence != 0ull) return false;
+
+    publication.MarkOutstandingLocked();
+    const HRESULT initial = publication.SubmitLocked(lastNativeSignal, [&]() noexcept {
+        lastNativeSignal.store(17ull, std::memory_order_relaxed);
+        return S_OK;
+    });
+    if (initial != S_OK || !publication.TryReadIdleFence(idleFence) || idleFence != 17ull) return false;
+
+    // Pause the producer at queue, detached, partial native signal, and full
+    // publication boundaries. These are CPU-only observations of the same
+    // publication wrapper used by SparseCopyQueue; no D3D queue is created.
+    std::barrier phase{2};
+    auto checkpoint = [&]() noexcept {
+        phase.arrive_and_wait();
+        phase.arrive_and_wait();
+    };
+    HRESULT sent = E_FAIL;
+    HRESULT failed = S_OK;
+    HRESULT retry = S_OK;
+    bool retryRan = false;
+    std::thread producer([&]() {
+        publication.MarkOutstandingLocked();
+        checkpoint();
+        sent = publication.SubmitLocked(lastNativeSignal, [&]() noexcept {
+            checkpoint();
+            lastNativeSignal.store(18ull, std::memory_order_relaxed);
+            checkpoint();
+            lastNativeSignal.store(19ull, std::memory_order_relaxed);
+            return S_OK;
+        });
+        checkpoint();
+        publication.MarkOutstandingLocked();
+        failed = publication.SubmitLocked(lastNativeSignal, [&]() noexcept {
+            lastNativeSignal.store(20ull, std::memory_order_relaxed);
+            return E_OUTOFMEMORY; // Earlier native signal did not finish this batch.
+        });
+        checkpoint();
+        retry = publication.SubmitLocked(lastNativeSignal, [&]() noexcept {
+            retryRan = true;
+            return S_OK;
+        });
+    });
+
+    bool correct = true;
+    for (const UINT64 expected : {UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64{19}, UINT64_MAX}) {
+        phase.arrive_and_wait();
+        UINT64 fence = 0ull;
+        const bool ready = publication.TryReadIdleFence(fence);
+        correct = correct && (expected == UINT64_MAX ? !ready : ready && fence == expected);
+        phase.arrive_and_wait();
+    }
+    producer.join();
+    return correct && sent == S_OK && failed == E_OUTOFMEMORY &&
+        retry == E_OUTOFMEMORY && !retryRan && publication.FailureLocked() == E_OUTOFMEMORY;
+}
+
+int RunSparseCopyPublicationTest()
+{
+    const bool passed = TestSparseCopyPublication();
+    std::puts(passed ? "PASS Q6 sparse copy fence publication" : "FAIL Q6 sparse copy fence publication");
+    return passed ? 0 : 1;
+}
 
 bool TestSyncParamValidation()
 {
@@ -613,6 +685,9 @@ bool TestDepthPlaneSentinelAndPendingInvariants()
 
 int main(int argc, char** argv)
 {
+    if (argc == 2 && std::strcmp(argv[1], "--sparse-publication-only") == 0) {
+        return RunSparseCopyPublicationTest();
+    }
     if (!TestTitleRootSlotBoundaries() || !TestSlotMemoryDependencies()) {
         std::puts("FAIL S-18 title root staging and PC user-data packing");
         return 1;
@@ -620,6 +695,7 @@ int main(int argc, char** argv)
     std::puts("PASS S-18 title root staging, PC user-data packing and all 128 slot-memory dependencies");
     // CPU-only gate for parallel agents; the full suite creates a native heap.
     if (argc == 2 && std::strcmp(argv[1], "--title-root-only") == 0) return 0;
+    if (RunSparseCopyPublicationTest() != 0) return 1;
     if (!TestSyncParamValidation()) {
         std::puts("FAIL GDKX sync stage, flags and range validation");
         return 1;
