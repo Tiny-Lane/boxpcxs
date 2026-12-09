@@ -437,7 +437,7 @@ inline HRESULT ScarlettUmaUploader::RecordTextureUpload(
     D3D12_RESOURCE_STATES currentState,
     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& retainedStaging,
     UINT firstSubresource, UINT subresourceCount,
-    bool skipIfAllZero, bool skipRangeValidation,
+    bool skipIfAllZero,
     const ScarlettTextureLayout* precomputedLayout) noexcept
 {
     if (!device_) { RecordFailure(); return E_UNEXPECTED; }
@@ -449,7 +449,7 @@ inline HRESULT ScarlettUmaUploader::RecordTextureUpload(
     PreparedTextureUpload prepared;
     const HRESULT hr = PrepareTextureStaging(
         destTexture, scarlettDesc, cpuSrc, firstSubresource, subresourceCount,
-        skipIfAllZero, StagingUsage::RecordedTexture, prepared, skipRangeValidation, precomputedLayout);
+        skipIfAllZero, StagingUsage::RecordedTexture, prepared, precomputedLayout);
     if (hr != S_OK) return hr;
     try {
         retainedStaging.push_back(prepared.staging);
@@ -549,7 +549,7 @@ inline HRESULT ScarlettUmaUploader::UploadTextureNow(
     PreparedTextureUpload prepared;
     const auto prepareTexture = [&]() noexcept {
         return PrepareTextureStaging(destTexture, scarlettDesc, cpuSrc, firstSubresource, subresourceCount,
-                                     skipIfAllZero, stagingUsage, prepared, false, layoutPtr, verifiedZero != nullptr);
+                                     skipIfAllZero, stagingUsage, prepared, layoutPtr, verifiedZero != nullptr);
     };
     if (asyncMode) {
         const HRESULT prepHr = prepareTexture();

@@ -196,7 +196,6 @@ public:
                                 UINT firstSubresource = 0u,
                                 UINT subresourceCount = UINT_MAX,
                                 bool skipIfAllZero = true,
-                                bool skipRangeValidation = false,
                                 const ScarlettTextureLayout* precomputedLayout = nullptr) noexcept;
 
     // Immediate synchronous buffer upload on an internal lazily-created DIRECT queue.
@@ -349,7 +348,6 @@ private:
                                   bool skipIfAllZero,
                                   StagingUsage usage,
                                   PreparedTextureUpload& outPrepared,
-                                  bool skipRangeValidation = false,
                                   const ScarlettTextureLayout* precomputedLayout = nullptr,
                                   bool stageVerifiedZero = false) noexcept;
 

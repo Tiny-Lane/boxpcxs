@@ -1668,7 +1668,7 @@ void SyncTranslatedTableUmaTextures(
                 *list.desktop.Get(), *rawRes, scarlettDesc,
                 reinterpret_cast<const void*>(static_cast<UINT_PTR>(cpuVa)),
                 D3D12_RESOURCE_STATE_COMMON, list.transferResources,
-                0u, uploadSubresources, skipIfAllZero, false, &layout);
+                0u, uploadSubresources, skipIfAllZero, &layout);
             usedInlineRecord = (uploadHr == S_OK);
         }
         if (uploadHr == S_OK) {

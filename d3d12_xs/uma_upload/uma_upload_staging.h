@@ -311,7 +311,6 @@ inline HRESULT ScarlettUmaUploader::PrepareTextureStaging(
     bool skipIfAllZero,
     StagingUsage usage,
     PreparedTextureUpload& outPrepared,
-    bool skipRangeValidation,
     const ScarlettTextureLayout* precomputedLayout, bool stageVerifiedZero) noexcept
 {
     outPrepared = {};
@@ -327,7 +326,7 @@ inline HRESULT ScarlettUmaUploader::PrepareTextureStaging(
     }
 
     const HRESULT srcHr = uma_upload_detail::BindUmaTransferPlanSource(
-        plan, cpuSrc, skipRangeValidation, /*probeAffineLinearAlias=*/true);
+        plan, cpuSrc, false, /*probeAffineLinearAlias=*/true);
     if (FAILED(srcHr)) {
         RecordUnreadable();
         return srcHr;
@@ -335,7 +334,7 @@ inline HRESULT ScarlettUmaUploader::PrepareTextureStaging(
 
     if (skipIfAllZero) {
         const HRESULT scanHr = uma_upload_detail::ScanUmaTransferPlanNonZero(
-            plan, cpuSrc, skipRangeValidation);
+            plan, cpuSrc, false);
         if (scanHr == S_FALSE) {
             RecordAllZero();
             return S_FALSE;
@@ -364,7 +363,7 @@ inline HRESULT ScarlettUmaUploader::PrepareTextureStaging(
         std::memset(staging.data, 0, static_cast<size_t>(plan.totalStagingBytes));
     } else {
         ok = uma_upload_detail::StageUmaTextureTransferPlan(
-            plan, cpuSrc, staging.data, plan.totalStagingBytes, skipRangeValidation,
+            plan, cpuSrc, staging.data, plan.totalStagingBytes, false,
             umaScratch, scratchCapacity, /*outDigests=*/nullptr, unreadable);
     }
 
