@@ -927,6 +927,22 @@ void AppendUmaMaterialTelemetryFields(std::string& out) noexcept
                 /*allowRefresh=*/false)) {
             try {
                 out.append(budgetBuf);
+                // Same-window copy traffic and WriteWatch drain calls since the previous
+                // periodic report, appended to the budget line in the same window.
+                static std::atomic<UINT64> s_lastCopyBytes{0ull};
+                static std::atomic<UINT64> s_lastWwDrainCalls{0ull};
+                const auto bufStats = SnapshotUmaBufferRefreshStats();
+                const UINT64 copyNow = bufStats.uploadHeapBytes + bufStats.defaultHeapBytes;
+                const UINT64 copyPrev = s_lastCopyBytes.exchange(copyNow, std::memory_order_relaxed);
+                const UINT64 wwPrev = s_lastWwDrainCalls.exchange(bufStats.wwDrainCalls, std::memory_order_relaxed);
+                char winBuf[96]{};
+                const int wn = std::snprintf(winBuf, sizeof(winBuf), " win(copyMB=%.1f ww=%llu)",
+                    static_cast<double>(copyNow >= copyPrev ? copyNow - copyPrev : 0ull) * kInvMiB,
+                    static_cast<unsigned long long>(
+                        bufStats.wwDrainCalls >= wwPrev ? bufStats.wwDrainCalls - wwPrev : 0ull));
+                if (wn > 0) {
+                    out.append(winBuf, static_cast<size_t>(wn));
+                }
                 if (!out.empty() && out.back() != '\n') {
                     out.push_back('\n');
                 }

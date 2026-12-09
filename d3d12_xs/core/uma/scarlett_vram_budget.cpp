@@ -1,5 +1,4 @@
 #include "../../scarlett_vram_budget.h"
-#include "uma_buffer_refresh.h"
 
 #include <windows.h>
 
@@ -985,22 +984,6 @@ bool ScarlettVramBudget::FormatTelemetrySummary(
     }
     if (p.untaggedObjects > 0ull) {
         if (!appendFmt(" untag=%llu", static_cast<unsigned long long>(p.untaggedObjects))) {
-            return false;
-        }
-    }
-    {
-        // Same-window copy traffic and WriteWatch drain calls since the previous
-        // FormatTelemetrySummary call. Counters are cumulative process totals;
-        // the exchange keeps the most recent sample without advancing DXGI polling.
-        static std::atomic<UINT64> s_lastCopyBytes{0ull};
-        static std::atomic<UINT64> s_lastWwDrainCalls{0ull};
-        const auto bufStats = pc_compat::d3d12_internal::SnapshotUmaBufferRefreshStats();
-        const UINT64 copyNow = SatAddU64(bufStats.uploadHeapBytes, bufStats.defaultHeapBytes);
-        const UINT64 copyPrev = s_lastCopyBytes.exchange(copyNow, std::memory_order_relaxed);
-        const UINT64 wwPrev = s_lastWwDrainCalls.exchange(bufStats.wwDrainCalls, std::memory_order_relaxed);
-        if (!appendFmt(" win(copyMB=%.1f ww=%llu)",
-                BytesToMiB(SatSubU64(copyNow, copyPrev)),
-                static_cast<unsigned long long>(SatSubU64(bufStats.wwDrainCalls, wwPrev)))) {
             return false;
         }
     }
