@@ -17,6 +17,47 @@
 #include <vector>
 
 namespace pc_compat::translated_shader_cache {
+
+uint64_t QuerySelfModuleContentHash() noexcept
+{
+    static const uint64_t hash = []() noexcept -> uint64_t {
+        HMODULE module = nullptr;
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                reinterpret_cast<LPCWSTR>(&QuerySelfModuleContentHash), &module) ||
+            !module) {
+            return 0ull;
+        }
+        wchar_t pathBuf[MAX_PATH]{};
+        const DWORD len = GetModuleFileNameW(module, pathBuf, static_cast<DWORD>(std::size(pathBuf)));
+        if (len == 0u || len >= std::size(pathBuf)) {
+            return 0ull;
+        }
+        HANDLE file = CreateFileW(pathBuf, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) {
+            return 0ull;
+        }
+        uint64_t fnvHash = pc_compat::hash::kFnv1a64OffsetBasis;
+        std::array<uint8_t, 64u * 1024u> chunk{};
+        bool complete = false;
+        for (;;) {
+            DWORD read = 0u;
+            if (!ReadFile(file, chunk.data(), static_cast<DWORD>(chunk.size()), &read, nullptr)) {
+                break;
+            }
+            if (read == 0u) {
+                complete = true;
+                break;
+            }
+            fnvHash = pc_compat::hash::Fnv1a64Update(fnvHash, chunk.data(), read);
+        }
+        CloseHandle(file);
+        return complete ? fnvHash : 0ull;
+    }();
+    return hash;
+}
+
 namespace {
 
 using Microsoft::WRL::ComPtr;

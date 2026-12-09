@@ -581,6 +581,16 @@ bool CheckStablePipelineLibraryContract()
     ok = ok && ComputeStablePipelineAdapterHash(otherDevice, otherDevice.driverVersion) != stableHash;
     ok = ok && ComputeStablePipelineAdapterHash(adapter, adapter.driverVersion + 1u) != stableHash;
 
+    // Module content hash changes must also map to a distinct cache identity
+    // (and filename), without touching the per-entry host pipeline identity.
+    StablePipelineAdapterIdentity otherModule = adapter;
+    otherModule.moduleContentHash = adapter.moduleContentHash ^ 0x9E3779B97F4A7C15ull;
+    const uint64_t otherModuleHash = ComputeStablePipelineAdapterHash(otherModule, otherModule.driverVersion);
+    ok = ok && otherModuleHash != stableHash &&
+        FormatStablePipelineLibraryFileName(otherModuleHash) != fileName;
+    ok = ok && QuerySelfModuleContentHash() != 0ull &&
+        QuerySelfModuleContentHash() == QuerySelfModuleContentHash();
+
     PipelineCacheHeader saved = expected;
     saved.payloadBytes = sizeof(payload);
     saved.checksum = PipelineCacheChecksum(payload, sizeof(payload));

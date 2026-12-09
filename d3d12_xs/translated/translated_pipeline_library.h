@@ -239,6 +239,8 @@ struct PsoWorkerPoolTelemetry {
 [[nodiscard]] StablePipelineAdapterIdentity QueryStablePipelineAdapterIdentity(
     const LUID& luid) noexcept;
 
+[[nodiscard]] uint64_t QuerySelfModuleContentHash() noexcept;
+
 class TranslatedPipelineLibrary {
 public:
     // Zero driverVersion queries the selected adapter; D3D12 also validates native blobs.

@@ -103,6 +103,7 @@ uint64_t ReadClampedEnvU64(const wchar_t* name, uint64_t defaultVal, uint64_t mi
     using Microsoft::WRL::ComPtr;
     using CreateFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
     StablePipelineAdapterIdentity identity{};
+    identity.moduleContentHash = QuerySelfModuleContentHash();
     HMODULE module = GetModuleHandleW(L"dxgi.dll");
     const bool loadedHere = (module == nullptr);
     if (loadedHere) {

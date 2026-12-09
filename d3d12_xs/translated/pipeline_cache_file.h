@@ -38,6 +38,9 @@ struct StablePipelineAdapterIdentity {
     uint32_t subSysId = 0u;
     uint32_t revision = 0u;
     uint64_t driverVersion = 0u;
+    // Content hash of the compatibility module binary (0 when unavailable).
+    // Mixed into the adapter hash so different builds use distinct cache files.
+    uint64_t moduleContentHash = 0u;
     bool hasHardwareIds = false;
 };
 
@@ -62,6 +65,7 @@ inline uint64_t PipelineCacheChecksum(const std::byte* data, size_t size) noexce
     hash = pc_compat::hash::Fnv1a64Update(hash, &identity.subSysId, sizeof(identity.subSysId));
     hash = pc_compat::hash::Fnv1a64Update(hash, &identity.revision, sizeof(identity.revision));
     hash = pc_compat::hash::Fnv1a64Update(hash, &effectiveDriverVersion, sizeof(effectiveDriverVersion));
+    hash = pc_compat::hash::Fnv1a64Update(hash, &identity.moduleContentHash, sizeof(identity.moduleContentHash));
     return hash;
 }
 
