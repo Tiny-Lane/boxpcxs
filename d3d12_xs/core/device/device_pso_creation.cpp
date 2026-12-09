@@ -2071,9 +2071,8 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::DeserializeComputePipelineStateX(
     return E_NOTIMPL;
 }
 
-// Derived graphics pipeline lookup with a base PSO and state override span.
-// Returning S_OK with a null output signals a cache miss so the caller falls
-// back to complete pipeline state stream construction.
+// The Xbox entry creates a derived PSO from a source and state overrides.
+// The shim has no implementation for these overrides and reports unsupported.
 HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateDerivedGraphicsPipelineX(
     ScarlettDevice*, const void* base, UINT count, const void* overrides, REFIID iid, void** out)
 {
