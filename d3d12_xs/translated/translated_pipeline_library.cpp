@@ -875,7 +875,8 @@ struct TranslatedPipelineLibrary::Impl {
         staticSamplerDiskCacheAllowed = IsStaticSamplerDiskCacheAllowedForVendor(adapter.vendorId);
         // Unknown identities must keep the native library in memory. In
         // particular, do not read history or sweep snapshots in that case.
-        if (!directory.empty() && adapter.hasHardwareIds && adapter.vendorId != 0u) {
+        if (!directory.empty() && adapter.hasHardwareIds && adapter.vendorId != 0u &&
+            effectiveDriverVersion != 0u) {
             const uint64_t stableAdapterHash = ExtractStableAdapterHash(header);
             const std::wstring name = FormatStablePipelineLibraryFileName(stableAdapterHash);
             std::error_code error;

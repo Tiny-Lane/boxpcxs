@@ -65,7 +65,10 @@ namespace pc_compat::translated_shader_cache {
                 identity.deviceId = desc.DeviceId;
                 identity.subSysId = desc.SubSysId;
                 identity.revision = desc.Revision;
-                identity.hasHardwareIds = true;
+                // Zero PCI ids or an empty description do not identify a
+                // reboot-stable adapter for the disk cache filename.
+                identity.hasHardwareIds = desc.VendorId != 0u &&
+                    desc.DeviceId != 0u && desc.Description[0] != L'\0';
             }
             LARGE_INTEGER version{};
             if (SUCCEEDED(adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &version))) {
