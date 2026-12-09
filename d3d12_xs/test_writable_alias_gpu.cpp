@@ -38,6 +38,7 @@
 #include <exception>
 #include <functional>
 #include <memory>
+#include <new>
 #include <numeric>
 #include <span>
 #include <string>
@@ -45,6 +46,30 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+namespace pc_compat {
+
+struct UploadBufferCacheTestAccess {
+    static HRESULT GetUpload(ScarlettSrvBackingResolver& resolver, const void* src, UINT64 bytes,
+        Microsoft::WRL::ComPtr<ID3D12Resource>& out, bool failReplacementInsert = false) noexcept
+    {
+        const ScarlettSrvBackingResolver::UploadBufferCacheTestHooks hooks{
+            // Trim after lookup just as budget pressure can during upload preparation.
+            [](ScarlettSrvBackingResolver& owner) noexcept { (void)owner.TrimUmaBuffersTo(0ull); },
+            []() { throw std::bad_alloc{}; },
+        };
+        return resolver.GetOrCreateUploadBuffer(reinterpret_cast<UINT64>(src), bytes, out, false,
+            failReplacementInsert ? &hooks : nullptr);
+    }
+
+    static bool CacheEmpty(ScarlettSrvBackingResolver& resolver) noexcept
+    {
+        std::lock_guard lock(resolver.mutex_);
+        return resolver.umaBuffers_.empty() && resolver.umaBufferLru_.empty();
+    }
+};
+
+} // namespace pc_compat
 
 namespace {
 
@@ -4897,6 +4922,58 @@ bool RunHwRtGpuOracle(ID3D12Device& device) noexcept {
     return true;
 }
 
+bool RunUmaUploadReplacementAccountingOracle(ID3D12Device& device)
+{
+    constexpr UINT64 kAccountedBytes = 64ull * 1024ull;
+    std::array<std::byte, 256> source{};
+    const auto budget = std::make_shared<ScarlettVramBudget>();
+    const auto resolver = ScarlettSrvBackingResolver::Create(&device, nullptr);
+    CHECK(resolver && budget->Account());
+    resolver->SetVramBudget(budget);
+    const auto matchesSource = [&](ID3D12Resource* resource) {
+        if (!resource) return false;
+        const D3D12_RANGE read{0u, source.size()};
+        void* mapped = nullptr;
+        if (FAILED(resource->Map(0u, &read, &mapped))) return false;
+        const bool matches = mapped && std::memcmp(mapped, source.data(), source.size()) == 0;
+        const D3D12_RANGE noWrite{0u, 0u};
+        resource->Unmap(0u, &noWrite);
+        return matches;
+    };
+
+    source.fill(std::byte{0x3A});
+    ComPtr<ID3D12Resource> first;
+    CHECK(SUCCEEDED(UploadBufferCacheTestAccess::GetUpload(*resolver, source.data(), source.size(), first)));
+    CHECK(matchesSource(first.Get()) && resolver->LiveUmaBufferBytes() == kAccountedBytes &&
+          budget->StagingBytes() == kAccountedBytes);
+
+    source.fill(std::byte{0xB4});
+    ComPtr<ID3D12Resource> replacement;
+    CHECK(SUCCEEDED(UploadBufferCacheTestAccess::GetUpload(*resolver, source.data(), source.size(), replacement)));
+    CHECK(matchesSource(replacement.Get()) && replacement.Get() != first.Get() &&
+          resolver->LiveUmaBufferBytes() == kAccountedBytes && budget->StagingBytes() == 2ull * kAccountedBytes);
+    first.Reset();
+    (void)resolver->TrimUmaBuffersTo(kAccountedBytes);
+    CHECK(budget->StagingBytes() == kAccountedBytes);
+    replacement.Reset();
+
+    source.fill(std::byte{0x7C});
+    ComPtr<ID3D12Resource> uncached;
+    CHECK(SUCCEEDED(UploadBufferCacheTestAccess::GetUpload(*resolver, source.data(), source.size(), uncached, true)));
+    CHECK(matchesSource(uncached.Get()) && UploadBufferCacheTestAccess::CacheEmpty(*resolver) &&
+          resolver->LiveUmaBufferBytes() == 0ull && budget->StagingBytes() == 0ull);
+
+    ComPtr<ID3D12Resource> retry;
+    CHECK(SUCCEEDED(UploadBufferCacheTestAccess::GetUpload(*resolver, source.data(), source.size(), retry)));
+    CHECK(matchesSource(retry.Get()) && retry.Get() != uncached.Get() &&
+          resolver->LiveUmaBufferBytes() == kAccountedBytes && budget->StagingBytes() == kAccountedBytes);
+    retry.Reset();
+    (void)resolver->TrimUmaBuffersTo(0ull);
+    CHECK(UploadBufferCacheTestAccess::CacheEmpty(*resolver) &&
+          resolver->LiveUmaBufferBytes() == 0ull && budget->StagingBytes() == 0ull);
+    return true;
+}
+
 bool RunResourceProxyAndShadowPoolGpuOracle(ID3D12Device& device) noexcept {
     // 1. Verify ScarlettResource::EnsureNative() atomic isDefaultHeap_ flip + preserveTitleAddressIdentity
     //    (invariant GetGPUVirtualAddress + balanced Map/Unmap + extraDestroyOwner lifetime).
@@ -7239,6 +7316,9 @@ std::vector<CaseSpec> BuildCaseRegistry()
         []() { return RunHwRtMeshletDecodeCpuOracle(); }));
 
     // Standalone native GPU cases without XMem dependency (group: gpu).
+    cases.push_back(makeGpu("uma-upload-replacement-accounting",
+        "Upload replacement retirement and cache insertion failure preserve staging accounting",
+        [](ID3D12Device& dev) { return RunUmaUploadReplacementAccountingOracle(dev); }));
     cases.push_back(makeGpu("sparse-geometry-gpu", "P0-M3 sparse geometry GPU readback & T02 production grace/idle clock",
         [](ID3D12Device& dev) { return RunSparseGeometryGpuOracle(dev); }));
     cases.push_back(CaseSpec{

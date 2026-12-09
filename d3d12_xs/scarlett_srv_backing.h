@@ -446,9 +446,16 @@ private:
                               std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>* droppedOut = nullptr,
                               UINT64* droppedTexBytesOut = nullptr,
                               UINT64* droppedBufBytesOut = nullptr) noexcept;
+    friend struct UploadBufferCacheTestAccess;
+    struct UploadBufferCacheTestHooks {
+        void (*beforePublication)(ScarlettSrvBackingResolver&) noexcept;
+        void (*beforeCacheMapInsert)();
+    };
+
     HRESULT GetOrCreateUploadBuffer(UINT64 titleAddr, UINT64 copyBytes,
                                     Microsoft::WRL::ComPtr<ID3D12Resource>& out,
-                                    bool allowPhysical = true) noexcept;
+                                    bool allowPhysical = true,
+                                    const UploadBufferCacheTestHooks* testHooks = nullptr) noexcept;
     HRESULT GetOrCreateFallbackBuffer(Microsoft::WRL::ComPtr<ID3D12Resource>& out) noexcept;
     enum class TagBufferKind { None, Reserved, CommittedL0, CommittedDefault };
     struct TagBufferCreation {

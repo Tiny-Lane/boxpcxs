@@ -646,7 +646,8 @@ inline bool CheckUploadBufBoundaryUnchanged(
 
 HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
     UINT64 titleAddr, UINT64 copyBytes,
-    Microsoft::WRL::ComPtr<ID3D12Resource>& out, bool allowPhysical) noexcept
+    Microsoft::WRL::ComPtr<ID3D12Resource>& out, bool allowPhysical,
+    const UploadBufferCacheTestHooks* testHooks) noexcept
 {
     out.Reset();
     auto& xray = srv_backing::GetPendDecXrayCounters();
@@ -681,7 +682,7 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
     };
     const auto retryUnshared = [&]() noexcept {
         creationLock.unlock();
-        return GetOrCreateUploadBuffer(titleAddr, copyBytes, out, false);
+        return GetOrCreateUploadBuffer(titleAddr, copyBytes, out, false, testHooks);
     };
     if (!mappingCurrent()) return retryUnshared();
     const UINT64 ownerEpoch = umaTextureResolverEpoch_.load(std::memory_order_acquire);
@@ -784,12 +785,15 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
         return key.physical ? retryUnshared() : E_FAIL;
     }
 
+    if (testHooks && testHooks->beforePublication) {
+        testHooks->beforePublication(*this);
+    }
+
     TextureEvictionFn evictionFn = nullptr;
     void* evictionCtx = nullptr;
     std::shared_ptr<ScarlettVramBudget> budget;
     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> evictedKeepAlive, droppedRetired;
     UINT64 droppedTexBytes = 0ull, droppedBufBytes = 0ull;
-    bool recordAlloc = replacingExisting;
     Microsoft::WRL::ComPtr<ID3D12Resource> unusedCreated;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -802,23 +806,29 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
             RetireResourceLocked(std::move(oldRes), oldBytes, false, &droppedRetired, &droppedTexBytes, &droppedBufBytes);
         };
         const auto insertNewEntryLocked = [&]() noexcept -> bool {
-            bool inserted = false;
             try {
                 umaBufferLru_.push_front(key);
-                umaBuffers_.emplace(key, UmaBufferCacheNode{
-                    created, accountedBytes, umaBufferLru_.begin(),
-                    hasDigest ? copyBytes : 0ull, hasDigest ? digestLo : 0ull, hasDigest ? digestHi : 0ull, hasDigest});
-                umaUploadBytes_ += accountedBytes;
-                inserted = true;
             } catch (...) {
-                if (!umaBufferLru_.empty() && !(umaBufferLru_.front() < key) && !(key < umaBufferLru_.front())) {
-                    umaBufferLru_.pop_front();
-                }
+                return false;
             }
-            liveUmaBufferBytes_.store(umaUploadBytes_, std::memory_order_relaxed);
-            return inserted;
+            try {
+                if (testHooks && testHooks->beforeCacheMapInsert) testHooks->beforeCacheMapInsert();
+                const bool inserted = umaBuffers_.emplace(key, UmaBufferCacheNode{
+                    created, accountedBytes, umaBufferLru_.begin(),
+                    hasDigest ? copyBytes : 0ull, hasDigest ? digestLo : 0ull, hasDigest ? digestHi : 0ull, hasDigest}).second;
+                if (!inserted) {
+                    umaBufferLru_.pop_front();
+                    return false;
+                }
+            } catch (...) {
+                umaBufferLru_.pop_front();
+                return false;
+            }
+            umaUploadBytes_ += accountedBytes;
+            return true;
         };
         const auto it = umaBuffers_.find(key);
+        bool recordAlloc = false;
         if (replacingExisting) {
             if (it != umaBuffers_.end()) {
                 auto oldRes = std::move(it->second.resource);
@@ -831,11 +841,11 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
                 it->second.hasDigest = hasDigest;
                 if (accountedBytes >= oldBytes) umaUploadBytes_ += (accountedBytes - oldBytes);
                 else umaUploadBytes_ = (umaUploadBytes_ >= (oldBytes - accountedBytes)) ? (umaUploadBytes_ - (oldBytes - accountedBytes)) : 0ull;
-                liveUmaBufferBytes_.store(umaUploadBytes_, std::memory_order_relaxed);
                 umaBufferLru_.splice(umaBufferLru_.begin(), umaBufferLru_, it->second.lruIt);
                 retireOld(std::move(oldRes), oldBytes);
+                recordAlloc = true;
             } else {
-                (void)insertNewEntryLocked();
+                recordAlloc = insertNewEntryLocked();
             }
             buffer = std::move(created);
         } else if (it != umaBuffers_.end()) {
@@ -864,6 +874,13 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
             recordAlloc = insertNewEntryLocked();
             buffer = std::move(created);
         }
+        liveUmaBufferBytes_.store(umaUploadBytes_, std::memory_order_relaxed);
+        if (budget) {
+            // Charge only published cache ownership, before another thread can
+            // trim the new node or move the accounting to another budget.
+            if (recordAlloc) budget->RecordStagingAlloc(accountedBytes);
+            if (droppedBufBytes) budget->RecordStagingFree(droppedBufBytes);
+        }
     }
     if (hasNewBoundary && buffer) {
         StoreUploadBufBoundaryWords(buffer.Get(), copyBytes, newHead, newMid, newTail);
@@ -879,11 +896,7 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
     evictedKeepAlive.clear();
     for (auto& r : droppedRetired) if (r) (void)recyclePool.TryRecycleOrForget(this, device_.Get(), ownerEpoch, r);
     droppedRetired.clear();
-    if (budget) {
-        if (recordAlloc) budget->RecordStagingAlloc(accountedBytes);
-        if (droppedTexBytes) budget->RecordSrvTextureFree(droppedTexBytes);
-        if (droppedBufBytes) budget->RecordStagingFree(droppedBufBytes);
-    }
+    if (budget && droppedTexBytes) budget->RecordSrvTextureFree(droppedTexBytes);
     out = std::move(buffer);
     recordXray(false);
     return S_OK;
