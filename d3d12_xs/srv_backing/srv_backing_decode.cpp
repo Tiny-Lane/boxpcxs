@@ -5421,11 +5421,6 @@ HRESULT ScarlettSrvBackingResolver::DecodeTextureSrv(
     out.resource = std::move(placeholder);
     out.useDefaultDesc = false;
     noteNativeTextureOutput(/*alreadyReconciled=*/true);
-    static std::atomic<size_t> s_nextTexPlaceholderShard{0u};
-    static thread_local const size_t tlTexPlaceholderShard =
-        s_nextTexPlaceholderShard.fetch_add(1u, std::memory_order_relaxed) &
-        (srv_backing::kFormatSupportHitShardCount - 1u);
-    texPlaceholderShards_[tlTexPlaceholderShard].count.fetch_add(1u, std::memory_order_relaxed);
     if (xrayOn) {
         const INT64 dt = srv_backing::QueryPendDecQpcNow() - tTexPh0;
         xray.texPhCnt.fetch_add(1ull, std::memory_order_relaxed);

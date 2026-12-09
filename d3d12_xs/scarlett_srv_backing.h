@@ -40,7 +40,6 @@ namespace pc_compat {
 namespace srv_backing {
 
 inline constexpr size_t kSharedCbvMemoSlots = 16384u;
-inline constexpr size_t kFormatSupportHitShardCount = 16u;
 inline constexpr size_t kPlaceholderShardCount = 16u;
 inline std::atomic<UINT64> g_srvBackingResolverEpoch{1ull};
 
@@ -56,13 +55,6 @@ struct CbvUploadState {
     std::vector<std::shared_ptr<CbvUploadSlab>> slabs;
     std::array<CbvMemoSlot, kSharedCbvMemoSlots> memo{};
 };
-
-// Cache-line-spaced without alignas(64) so enclosing class retains default 8-byte alignment (0 C4324).
-struct FormatSupportHitShard {
-    std::atomic<UINT64> count{0ull};
-    UINT64 pad[7]{};
-};
-static_assert(sizeof(FormatSupportHitShard) == 64u);
 
 struct UmaTextureLifecycleHelper;
 struct HostedUmaTexture;
@@ -606,8 +598,6 @@ private:
     std::atomic<UINT64> texExact_{0};
     std::atomic<UINT64> umaTextureResolverEpoch_{1};
     std::atomic<UINT64> umaTextureMetaGeneration_{1};
-    std::array<srv_backing::FormatSupportHitShard, srv_backing::kFormatSupportHitShardCount>
-        texPlaceholderShards_{};
     std::atomic<UINT64> texNullDesc_{0};
     std::atomic<UINT64> bufNullDesc_{0};
     std::atomic<UINT64> failed_{0};
