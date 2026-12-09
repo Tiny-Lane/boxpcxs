@@ -5113,6 +5113,149 @@ bool RunUmaUploadReplacementAccountingOracle(ID3D12Device& device)
     return true;
 }
 
+bool RunHwRtBatchInputValidationGpuOracle(ID3D12Device& device)
+{
+    constexpr auto type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    constexpr HRESULT unreadable = HRESULT_FROM_WIN32(ERROR_NOACCESS);
+    const auto* api = BoxPcXsHwRtQueryApiV1();
+    CHECK(api && api->getPrebuildInfo && api->buildSingle && api->buildBatched2 && api->rehydrateBatched2);
+    CHECK(api->rehydrateBatched2(nullptr, 0u, nullptr, nullptr) == S_OK);
+    hwrt::ReleaseHwRtResourcesForDevice(&device);
+    const auto cleanup = test_fixtures::MakeScopeExit([&]() noexcept { hwrt::ReleaseHwRtResourcesForDevice(&device); });
+
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const size_t pageBytes = info.dwPageSize;
+    auto* guard = static_cast<std::byte*>(
+        VirtualAlloc(nullptr, 2u * pageBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    CHECK(guard);
+    const auto freeGuard = test_fixtures::MakeScopeExit([&]() noexcept { VirtualFree(guard, 0u, MEM_RELEASE); });
+    std::byte* const inaccessible = guard + pageBytes;
+    DWORD previous = 0;
+    CHECK(VirtualProtect(inaccessible, pageBytes, PAGE_NOACCESS, &previous));
+
+    PhysicalFixture physical;
+    FamilyFixture fixture{device, physical};
+    alignas(256) std::array<std::byte, 512> asKeys{};
+    const UINT64 blas = reinterpret_cast<UINT64>(asKeys.data());
+    const UINT64 secondBlas = blas + 256ull;
+    const UINT64 guestAabbs = reinterpret_cast<UINT64>(inaccessible);
+    constexpr size_t offset = 64u;
+    constexpr size_t stride = 32u;
+    constexpr size_t aabbSpan = stride + sizeof(D3D12_RAYTRACING_AABB);
+    std::array<std::byte, offset + aabbSpan> arena{};
+    constexpr D3D12_RAYTRACING_AABB boxes[]{{0.f, 0.f, 0.f, 1.f, 1.f, 1.f}, {2.f, 2.f, 2.f, 4.f, 4.f, 4.f}};
+    std::memcpy(arena.data() + offset, &boxes[0], sizeof(boxes[0]));
+    std::memcpy(arena.data() + offset + stride, &boxes[1], sizeof(boxes[1]));
+    ComPtr<ID3D12Resource> upload;
+    CHECK(MakeUpload(device, arena, upload));
+    const auto projected = fixture.registry->RegisterProjectedBuffer(guestAabbs, aabbSpan, upload.Get(), offset);
+    CHECK(projected.Valid());
+
+    hwrt::XboxGeometryDesc aabbs{1u, D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE, {2ull, guestAabbs, stride}};
+    const hwrt::XboxGeometryDesc* geometryPointers[]{&aabbs};
+    const hwrt::XboxBuildDesc valid{blas, {1u, 0u, 1u, 1u, reinterpret_cast<UINT64>(geometryPointers)}, 0ull, 0ull};
+    auto* shortBatch = reinterpret_cast<hwrt::XboxBuildDesc*>(inaccessible - sizeof(valid));
+    std::memcpy(shortBatch, &valid, sizeof(valid));
+    auto malformed = valid;
+    malformed.inputs.descs = reinterpret_cast<UINT64>(inaccessible);
+    std::array requests{valid, malformed};
+
+    Recording replay;
+    CHECK(replay.Open(fixture, type));
+    const auto before = hwrt::SnapshotHwRtTelemetry();
+    CHECK(api->rehydrateBatched2(replay.list->desktop.Get(), 1u, &valid, nullptr) == E_INVALIDARG);
+    CHECK(api->rehydrateBatched2(replay.list.get(), UINT32_MAX, &valid, nullptr) == E_INVALIDARG);
+    CHECK(api->rehydrateBatched2(replay.list.get(), 2u, shortBatch, nullptr) == unreadable);
+    CHECK(api->rehydrateBatched2(replay.list.get(), 2u, requests.data(), nullptr) == unreadable);
+    malformed.inputs.descsLayout = 0u;
+    CHECK(api->rehydrateBatched2(replay.list.get(), 1u, &malformed, nullptr) == unreadable);
+    const auto* unreadableGeometry = reinterpret_cast<const hwrt::XboxGeometryDesc*>(inaccessible);
+    malformed.inputs = {1u, 0u, 1u, 1u, reinterpret_cast<UINT64>(&unreadableGeometry)};
+    CHECK(api->rehydrateBatched2(replay.list.get(), 1u, &malformed, nullptr) == unreadable);
+
+    const auto rejectAabb = [&](UINT64 count, UINT64 step) {
+        auto invalid = aabbs;
+        invalid.data[0] = count;
+        invalid.data[2] = step;
+        malformed.inputs = {1u, 0u, 1u, 0u, reinterpret_cast<UINT64>(&invalid)};
+        hwrt::XboxPrebuildInfo prebuild{};
+        api->getPrebuildInfo(&malformed.inputs, nullptr, &prebuild);
+        return prebuild.resultDataMaxSize == 256ull &&
+            api->rehydrateBatched2(replay.list.get(), 1u, &malformed, nullptr) == E_INVALIDARG;
+    };
+    CHECK(rejectAabb(3ull, UINT64_MAX - 7ull)); // Last element span cannot be represented.
+    CHECK(rejectAabb(D3D12_RAYTRACING_MAX_PRIMITIVES_PER_BOTTOM_LEVEL_ACCELERATION_STRUCTURE + 1ull, stride));
+    CHECK(rejectAabb(2ull, stride + 1ull));
+    CHECK(hwrt::SnapshotHwRtTelemetry().rehydrates == before.rehydrates);
+
+    const auto rejectBuild = [&](auto call) {
+        Recording invalid;
+        CHECK(invalid.Open(fixture, type));
+        call(invalid.list.get());
+        CHECK(ScarlettCommandList::Close(invalid.list.get()) == unreadable);
+        return true;
+    };
+    const hwrt::XboxBatchedBuildDesc2 legalEntry{valid, 0u, 0u, nullptr, {}};
+    auto* const shortBuild = reinterpret_cast<hwrt::XboxBatchedBuildDesc2*>(inaccessible - sizeof(legalEntry));
+    std::memcpy(shortBuild, &legalEntry, sizeof(legalEntry));
+    CHECK(rejectBuild([&](ScarlettCommandList* list) { api->buildBatched2(list, 2u, shortBuild); }));
+    CHECK(rejectBuild([&](ScarlettCommandList* list) {
+        api->buildSingle(list, reinterpret_cast<const hwrt::XboxBuildDesc*>(inaccessible), 0u, nullptr);
+    }));
+    auto badPostbuild = legalEntry;
+    badPostbuild.numPostbuildInfoDescs = 1u;
+    badPostbuild.postbuildInfoDescs = reinterpret_cast<const hwrt::XboxPostbuildDesc*>(inaccessible);
+    std::array buildRequests{legalEntry, badPostbuild};
+    CHECK(rejectBuild([&](ScarlettCommandList* list) { api->buildBatched2(list, 2u, buildRequests.data()); }));
+    CHECK(hwrt::SnapshotHwRtTelemetry().blasBuilds == before.blasBuilds);
+
+    hwrt::XboxPrebuildInfo prebuild{};
+    api->getPrebuildInfo(&valid.inputs, nullptr, &prebuild);
+    CHECK(prebuild.resultDataMaxSize > 256ull);
+    CHECK(api->rehydrateBatched2(replay.list.get(), 1u, &valid, nullptr) == S_OK);
+
+    using Serialization = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_SERIALIZATION_DESC;
+    constexpr UINT64 postBytes = sizeof(Serialization);
+    alignas(8) std::array<std::byte, postBytes> postKey{};
+    ComPtr<ID3D12Resource> postOutput, readback;
+    CHECK(SUCCEEDED(CreateBuffer(device, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST,
+              BufferDesc(postBytes), postOutput)) &&
+          SUCCEEDED(CreateBuffer(device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
+              BufferDesc(postBytes), readback)));
+    const UINT64 postVa = reinterpret_cast<UINT64>(postKey.data());
+    const auto postRegistration = fixture.registry->Register(postVa, postBytes, postOutput.Get());
+    CHECK(postRegistration.Valid());
+    const hwrt::XboxPostbuildDesc post{postVa, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_SERIALIZATION, 0u};
+    auto build = legalEntry;
+    build.desc.destVa = secondBlas;
+    build.numPostbuildInfoDescs = 1;
+    build.postbuildInfoDescs = &post;
+    api->buildBatched2(replay.list.get(), 1u, &build);
+    const auto after = hwrt::SnapshotHwRtTelemetry();
+    CHECK(after.rehydrates == before.rehydrates + 1ull && after.blasBuilds == before.blasBuilds + 1ull &&
+          after.slabResolved >= before.slabResolved + 2ull);
+
+    const auto toSource = translated_detail::MakeTransitionBarrier(postOutput.Get(),
+        D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    replay.list->desktop->ResourceBarrier(1u, &toSource);
+    replay.list->desktop->CopyBufferRegion(readback.Get(), 0ull, postOutput.Get(), 0ull, postBytes);
+    CHECK(replay.list->computeRecording.RetainExternalObject(readback.Get()));
+    Queue producer;
+    UINT64 fence = 0ull;
+    CHECK(producer.Initialize(device, type) && replay.Close() && SUCCEEDED(replay.Submit(producer, {}, fence)) &&
+          fence != 0ull && SUCCEEDED(producer.submission->Wait(fence)));
+    void* value = nullptr;
+    const D3D12_RANGE readRange{0u, postBytes}, noWrite{};
+    CHECK(SUCCEEDED(readback->Map(0u, &readRange, &value)) && value);
+    Serialization result{};
+    std::memcpy(&result, value, sizeof(result));
+    readback->Unmap(0u, &noWrite);
+    CHECK(result.SerializedSizeInBytes > 0u && result.NumBottomLevelAccelerationStructurePointers == 0u);
+    std::puts("PASS: HWRT rejects invalid spans and incomplete arrays before recording, and submits valid projected AABBs");
+    return true;
+}
+
 bool RunHwRtCompactionGpuOracle(ID3D12Device& device)
 {
     hwrt::ReleaseHwRtResourcesForDevice(&device);
@@ -7646,6 +7789,19 @@ std::vector<CaseSpec> BuildCaseRegistry()
         }});
     cases.push_back(makeGpu("hwrt-gpu", "T12 HWRT RemapInstances/ProjectedSlab GPU & P1-M4 AS/Card/SparsePositions",
         [](ID3D12Device& dev) { return RunHwRtGpuOracle(dev); }));
+    cases.push_back(CaseSpec{
+        "hwrt-batch-input-validation", "gpu", "hwrt,resources",
+        kDepGpu | pc_compat::test_runner::kDepHwOpt, false, false, false,
+        "HWRT checked AABB spans, guarded batch capture, and replay status",
+        [](const CaseContext& ctx) -> CaseResult {
+            auto* state = static_cast<SuiteFixtureState*>(ctx.userData);
+            const auto dep = CheckDepsForCase(ctx, *state);
+            if (dep.outcome != CaseOutcome::Pass) return dep;
+            if (!hwrt::IsHwRtActiveForDevice(state->device.Get())) {
+                return CaseResult::Skip("enable HWRT on a native DXR tier 1.1 device");
+            }
+            return WrapBoolResult(RunHwRtBatchInputValidationGpuOracle(*state->device.Get()));
+        }});
     cases.push_back(CaseSpec{
         "hwrt-compaction-gpu", "gpu", "p08,hwrt,resources",
         kDepGpu | pc_compat::test_runner::kDepHwOpt, false, false, false,

@@ -100,6 +100,7 @@ void RetireCompactionReadback(const std::shared_ptr<CompactionReadbackBatch>& ba
 namespace {
 
 using Microsoft::WRL::ComPtr;
+using pc_compat::d3d12_internal::FastSehCopyCurrentProcessMemory;
 using pc_compat::d3d12_internal::ScarlettCommandList;
 using pc_compat::d3d12_internal::ScarlettDevice;
 
@@ -118,6 +119,13 @@ constexpr uint32_t kMaxBlasBuildsPerFrame = 256u;
 constexpr uint64_t kMaxBlasInputBytesPerFrame = 64ull * 1024ull * 1024ull;
 constexpr uint32_t kMaxBlasRefitsPerFrame = 2048u;
 constexpr uint32_t kMaxSanitizeDispatchElements = 65535u * 64u;
+
+// Bound the owned snapshot for each public build call before recording any work.
+// 4096 is also the batch bound used by the LARP host path; the geometry limit
+// keeps the existing 64K descriptor ceiling across the snapshot.
+constexpr uint32_t kMaxBuildsPerCall = 4096u;
+constexpr uint32_t kMaxGeometriesPerCall = 65536u;
+constexpr uint32_t kMaxPostbuildInfoPerBuild = 16u;
 
 // Lease pool parameters (fence-retired via IsComExclusivelyOwned).
 constexpr uint64_t kMinLeaseBytes = 64ull * 1024ull;
@@ -780,6 +788,7 @@ struct OwnedGeometry {
     uint64_t aabbCount = 0ull;
     uint64_t aabbStart = 0ull;
     uint64_t aabbStride = 0ull;
+    uint64_t aabbBytes = 0ull;
 };
 
 struct OwnedBuildRequest {
@@ -794,35 +803,65 @@ struct OwnedBuildRequest {
     std::vector<std::pair<uint64_t, uint32_t>> postbuild;
 };
 
-bool CopyXboxGeometries(const XboxBuildInputs& inputs, std::vector<OwnedGeometry>& out) noexcept
-try
+template <typename T>
+HRESULT CaptureTitleArray(const T* src, uint32_t count, uint32_t limit, std::vector<T>& out)
 {
     out.clear();
-    if (inputs.kind == 0u || inputs.numDescs == 0u || inputs.descs == 0ull) {
-        return true;
+    if (count == 0u) return S_OK;
+    if (!src || count > limit) return E_INVALIDARG;
+    const size_t bytes = static_cast<size_t>(count) * sizeof(T);
+    if (bytes > UINTPTR_MAX - reinterpret_cast<uintptr_t>(src)) return E_INVALIDARG;
+    out.resize(count);
+    if (!FastSehCopyCurrentProcessMemory(out.data(), src, bytes)) {
+        return HRESULT_FROM_WIN32(ERROR_NOACCESS);
     }
-    if (inputs.numDescs > 65536u) {
+    return S_OK;
+}
+
+bool ValidateAabbSpan(OwnedGeometry& geometry) noexcept
+{
+    if (geometry.aabbCount == 0ull) return true;
+    constexpr uint64_t boxBytes = sizeof(D3D12_RAYTRACING_AABB);
+    if (geometry.aabbCount > D3D12_RAYTRACING_MAX_PRIMITIVES_PER_BOTTOM_LEVEL_ACCELERATION_STRUCTURE ||
+        geometry.aabbStride < boxBytes ||
+        geometry.aabbStride % D3D12_RAYTRACING_AABB_BYTE_ALIGNMENT != 0ull ||
+        geometry.aabbCount - 1ull > (UINT64_MAX - boxBytes) / geometry.aabbStride) {
         return false;
     }
+    geometry.aabbBytes = (geometry.aabbCount - 1ull) * geometry.aabbStride + boxBytes;
+    return geometry.aabbBytes - 1ull <= UINT64_MAX - geometry.aabbStart;
+}
+
+HRESULT CopyXboxGeometries(const XboxBuildInputs& inputs, uint32_t limit, std::vector<OwnedGeometry>& out)
+{
+    if (inputs.numDescs == 0u) return S_OK;
+    if (inputs.numDescs > limit || inputs.descs == 0ull || inputs.descsLayout > 1u) return E_INVALIDARG;
+    const auto source = reinterpret_cast<const void*>(static_cast<uintptr_t>(inputs.descs));
+    std::vector<XboxGeometryDesc> descriptions;
+    std::vector<const XboxGeometryDesc*> pointers;
+    const bool arrayOfPointers = inputs.descsLayout == 1u;
+    const HRESULT snapshotHr = arrayOfPointers
+        ? CaptureTitleArray(static_cast<const XboxGeometryDesc* const*>(source), inputs.numDescs, limit, pointers)
+        : CaptureTitleArray(static_cast<const XboxGeometryDesc*>(source), inputs.numDescs, limit, descriptions);
+    if (FAILED(snapshotHr)) return snapshotHr;
+
     out.reserve(inputs.numDescs);
-    bool anyAabb = false;
+    uint64_t totalAabbs = 0ull;
     std::vector<size_t> nullIndices;
     for (uint32_t i = 0u; i < inputs.numDescs; ++i) {
         XboxGeometryDesc g{};
-        if (inputs.descsLayout == 1u) {
-            const auto* ptrs = reinterpret_cast<const XboxGeometryDesc* const*>(
-                static_cast<uintptr_t>(inputs.descs));
-            const XboxGeometryDesc* gp = ptrs[i];
+        if (arrayOfPointers) {
+            const XboxGeometryDesc* gp = pointers[i];
             if (!gp) {
                 nullIndices.push_back(out.size());
                 out.push_back(OwnedGeometry{});
                 continue;
             }
-            std::memcpy(&g, gp, sizeof(g));
+            if (!FastSehCopyCurrentProcessMemory(&g, gp, sizeof(g))) {
+                return HRESULT_FROM_WIN32(ERROR_NOACCESS);
+            }
         } else {
-            const auto* arr = reinterpret_cast<const XboxGeometryDesc*>(
-                static_cast<uintptr_t>(inputs.descs));
-            std::memcpy(&g, arr + i, sizeof(g));
+            g = descriptions[i];
         }
         OwnedGeometry og{};
         og.flags = g.flags & 0x3u;
@@ -836,25 +875,90 @@ try
             og.indexBuffer = g.data[3];
             og.vertexBuffer = g.data[4];
             og.vertexStride = g.data[5];
-        } else {
+        } else if (g.kind == 1u) {
             og.isTriangles = false;
             og.aabbCount = g.data[0];
             og.aabbStart = g.data[1];
             og.aabbStride = g.data[2];
-            anyAabb = true;
+            if (!ValidateAabbSpan(og) ||
+                og.aabbCount > D3D12_RAYTRACING_MAX_PRIMITIVES_PER_BOTTOM_LEVEL_ACCELERATION_STRUCTURE -
+                    totalAabbs) {
+                return E_INVALIDARG;
+            }
+            totalAabbs += og.aabbCount;
+        } else {
+            return E_INVALIDARG;
         }
         out.push_back(og);
     }
-    if (anyAabb) {
+    if (totalAabbs != 0ull) {
         for (size_t idx : nullIndices) {
             out[idx].isTriangles = false;
         }
     }
-    return true;
+    return S_OK;
+}
+
+HRESULT CaptureBuildRequest(
+    const XboxBuildDesc& desc, bool rehydrate, uint32_t& remainingGeometries, OwnedBuildRequest& out)
+{
+    if (desc.inputs.kind > 1u || (rehydrate && desc.inputs.kind == 0u)) return E_INVALIDARG;
+    out.destVa = desc.destVa;
+    out.sourceVa = rehydrate ? 0ull : desc.sourceVa;
+    out.isTlas = desc.inputs.kind == 0u;
+    out.isRehydrate = rehydrate;
+    out.flags = rehydrate
+        ? static_cast<uint32_t>(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE)
+        : desc.inputs.flags;
+    out.numDescs = desc.inputs.numDescs;
+    if (out.isTlas) {
+        if (out.numDescs > D3D12_RAYTRACING_MAX_INSTANCES_PER_TOP_LEVEL_ACCELERATION_STRUCTURE) {
+            return E_INVALIDARG;
+        }
+        out.instanceDescsVa = desc.inputs.descs;
+        return S_OK;
+    }
+    const HRESULT geometryHr = CopyXboxGeometries(desc.inputs, remainingGeometries, out.geometries);
+    if (SUCCEEDED(geometryHr)) remainingGeometries -= desc.inputs.numDescs;
+    return geometryHr;
+}
+
+HRESULT CaptureBatchedBuildRequests(
+    const XboxBatchedBuildDesc2* descs, uint32_t count, std::vector<OwnedBuildRequest>& out) noexcept
+try
+{
+    std::vector<XboxBatchedBuildDesc2> batch;
+    const HRESULT batchHr = CaptureTitleArray(descs, count, kMaxBuildsPerCall, batch);
+    if (FAILED(batchHr)) return batchHr;
+    uint32_t remainingGeometries = kMaxGeometriesPerCall;
+    out.reserve(count);
+    std::vector<XboxPostbuildDesc> postbuild;
+    for (const auto& item : batch) {
+        OwnedBuildRequest request{};
+        const HRESULT requestHr = CaptureBuildRequest(item.desc, false, remainingGeometries, request);
+        if (FAILED(requestHr)) return requestHr;
+        // Preserve the existing 16-entry host postbuild reporting limit.
+        const uint32_t postbuildCount = (std::min)(item.numPostbuildInfoDescs, kMaxPostbuildInfoPerBuild);
+        const HRESULT postbuildHr = CaptureTitleArray(
+            item.postbuildInfoDescs, postbuildCount, kMaxPostbuildInfoPerBuild, postbuild);
+        if (FAILED(postbuildHr)) return postbuildHr;
+        for (const auto& post : postbuild) {
+            request.postbuild.emplace_back(post.destBuffer, post.infoType);
+        }
+        out.push_back(std::move(request));
+    }
+    return S_OK;
+}
+catch (const std::bad_alloc&) {
+    return E_OUTOFMEMORY;
 }
 catch (...) {
-    out.clear();
-    return false;
+    return E_FAIL;
+}
+
+uint64_t SaturatingAddBytes(uint64_t total, uint64_t bytes) noexcept
+{
+    return total + (std::min)(bytes, UINT64_MAX - total);
 }
 
 uint64_t EstimateBuildInputBytes(const OwnedBuildRequest& req) noexcept
@@ -866,10 +970,10 @@ uint64_t EstimateBuildInputBytes(const OwnedBuildRequest& req) noexcept
             const uint64_t vStride = (g.vertexFormat == kConsoleQuant24VertexFormat)
                 ? 12ull
                 : (std::max)(g.vertexStride & 0x7FFFull, 12ull);
-            total += static_cast<uint64_t>(g.indexCount) * idxBytes;
-            total += static_cast<uint64_t>(g.vertexCount) * vStride;
+            total = SaturatingAddBytes(total, static_cast<uint64_t>(g.indexCount) * idxBytes);
+            total = SaturatingAddBytes(total, static_cast<uint64_t>(g.vertexCount) * vStride);
         } else {
-            total += g.aabbCount * (std::max)(g.aabbStride, 24ull);
+            total = SaturatingAddBytes(total, g.aabbBytes);
         }
     }
     return total;
@@ -1485,11 +1589,9 @@ public:
         XboxPrebuildInfo* outInfo) noexcept
     try
     {
-        if (!outInfo) return;
-        outInfo->resultDataMaxSize = 256ull;
-        outInfo->scratchDataSize = 256ull;
-        outInfo->updateScratchDataSize = 256ull;
-        if (!inputs || !IsHwRtEnabledByEnv()) return;
+        XboxPrebuildInfo result{256ull, 256ull, 256ull};
+        if (!FastSehCopyCurrentProcessMemory(outInfo, &result, sizeof(result)) ||
+            !inputs || !IsHwRtEnabledByEnv()) return;
 
         ComPtr<ID3D12Device5> dev5;
         {
@@ -1499,19 +1601,20 @@ public:
         if (!dev5) return;
 
         XboxBuildInputs inp{};
-        std::memcpy(&inp, inputs, sizeof(inp));
+        if (!FastSehCopyCurrentProcessMemory(&inp, inputs, sizeof(inp)) || inp.kind > 1u) return;
         std::vector<D3D12_RAYTRACING_GEOMETRY_DESC> hostGeoms;
         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS hostInputs{};
         hostInputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
         hostInputs.Flags = MaskPcBuildFlags(inp.flags, /*allowCompaction=*/false);
 
         if (inp.kind == 0u) {
+            if (inp.numDescs > D3D12_RAYTRACING_MAX_INSTANCES_PER_TOP_LEVEL_ACCELERATION_STRUCTURE) return;
             hostInputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
             hostInputs.NumDescs = inp.numDescs;
             hostInputs.InstanceDescs = 0ull;
         } else {
             std::vector<OwnedGeometry> geoms;
-            if (!CopyXboxGeometries(inp, geoms)) return;
+            if (FAILED(CopyXboxGeometries(inp, kMaxGeometriesPerCall, geoms))) return;
             hostGeoms.reserve(geoms.size());
             for (const auto& g : geoms) {
                 if (g.isTriangles) {
@@ -1541,7 +1644,7 @@ public:
                             : (std::max)(g.vertexStride & 0x7FFFull, DxrVertexElementBytes(vfmt));
                     hostGeoms.push_back(d);
                 } else {
-                    if (g.aabbCount == 0ull || g.aabbStride < 24ull) continue;
+                    if (g.aabbBytes == 0ull) continue;
                     D3D12_RAYTRACING_GEOMETRY_DESC d{};
                     d.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS;
                     d.Flags = static_cast<D3D12_RAYTRACING_GEOMETRY_FLAGS>(g.flags & 0x3u);
@@ -1558,10 +1661,11 @@ public:
 
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO info{};
         dev5->GetRaytracingAccelerationStructurePrebuildInfo(&hostInputs, &info);
-        outInfo->resultDataMaxSize = AlignUp256(info.ResultDataMaxSizeInBytes);
         // Host manages its own fence-retired VRAM scratch pool.
-        outInfo->scratchDataSize = 256ull;
-        outInfo->updateScratchDataSize = 256ull;
+        if (info.ResultDataMaxSizeInBytes != 0ull && info.ResultDataMaxSizeInBytes <= UINT64_MAX - 255ull) {
+            result.resultDataMaxSize = AlignUp256(info.ResultDataMaxSizeInBytes);
+            static_cast<void>(FastSehCopyCurrentProcessMemory(outInfo, &result, sizeof(result)));
+        }
     }
     catch (...) {
     }
@@ -1572,11 +1676,25 @@ public:
         const XboxBatchedBuildDesc2* descs) noexcept
     try
     {
-        if (!xboxCmdList || !descs || numDescs == 0u || !IsHwRtEnabledByEnv()) return;
+        if (!xboxCmdList || numDescs == 0u || !IsHwRtEnabledByEnv()) return;
 
         ScarlettCommandList* scList = nullptr;
         ComPtr<ID3D12GraphicsCommandList4> list4;
         if (!UnwrapXboxCmdListSeh(xboxCmdList, scList, list4) || !list4) return;
+        const auto listType = list4->GetType();
+        if (listType != D3D12_COMMAND_LIST_TYPE_DIRECT && listType != D3D12_COMMAND_LIST_TYPE_COMPUTE) {
+            scList->RecordFailure("XboxBvhBuilder::BuildBatched2", 0u, _ReturnAddress(), E_INVALIDARG, numDescs);
+            return;
+        }
+
+        // Snapshot the whole call before recording a prefix or deferring any of
+        // its builds. Neither path may reread caller-owned descriptor arrays.
+        std::vector<OwnedBuildRequest> requests;
+        const HRESULT captureHr = CaptureBatchedBuildRequests(descs, numDescs, requests);
+        if (FAILED(captureHr)) {
+            scList->RecordFailure("XboxBvhBuilder::BuildBatched2", 0u, _ReturnAddress(), captureHr, numDescs);
+            return;
+        }
 
         ComPtr<ID3D12Device> dev;
         if (FAILED(list4->GetDevice(IID_PPV_ARGS(dev.GetAddressOf()))) || !dev) return;
@@ -1591,27 +1709,7 @@ public:
 
         bool boundInternalCs = false;
         std::vector<OwnedBuildRequest> blasRun;
-        for (uint32_t i = 0u; i < numDescs; ++i) {
-            XboxBatchedBuildDesc2 item{};
-            std::memcpy(&item, descs + i, sizeof(item));
-            OwnedBuildRequest req{};
-            req.destVa = item.desc.destVa;
-            req.sourceVa = item.desc.sourceVa;
-            req.isTlas = (item.desc.inputs.kind == 0u);
-            req.isRehydrate = false;
-            req.flags = item.desc.inputs.flags;
-            req.numDescs = item.desc.inputs.numDescs;
-            req.instanceDescsVa = req.isTlas ? item.desc.inputs.descs : 0ull;
-            if (!req.isTlas && !CopyXboxGeometries(item.desc.inputs, req.geometries)) {
-                continue;
-            }
-            if (item.numPostbuildInfoDescs > 0u && item.postbuildInfoDescs) {
-                for (uint32_t j = 0u; j < item.numPostbuildInfoDescs && j < 16u; ++j) {
-                    XboxPostbuildDesc pb{};
-                    std::memcpy(&pb, item.postbuildInfoDescs + j, sizeof(pb));
-                    req.postbuild.emplace_back(pb.destBuffer, pb.infoType);
-                }
-            }
+        for (auto& req : requests) {
             if (!req.isTlas) {
                 blasRun.push_back(std::move(req));
             } else {
@@ -1641,52 +1739,62 @@ public:
         const XboxBuildDesc* descs) noexcept
     try
     {
-        if (!xboxCmdList || (numDescs > 0u && !descs)) return E_INVALIDARG;
-        if (numDescs == 0u || !IsHwRtEnabledByEnv()) return S_OK;
+        if (numDescs == 0u) return S_OK;
+        if (!xboxCmdList || !descs || numDescs > kMaxBuildsPerCall) return E_INVALIDARG;
+        // In the intentionally disabled mode the title's fallback needs no DXR work.
+        if (!IsHwRtEnabledByEnv()) return S_OK;
 
         ScarlettCommandList* scList = nullptr;
         ComPtr<ID3D12GraphicsCommandList4> list4;
-        if (!UnwrapXboxCmdListSeh(xboxCmdList, scList, list4) || !list4) return S_OK;
+        if (!UnwrapXboxCmdListSeh(xboxCmdList, scList, list4) || !list4) return E_INVALIDARG;
+        const auto listType = list4->GetType();
+        if (listType != D3D12_COMMAND_LIST_TYPE_DIRECT && listType != D3D12_COMMAND_LIST_TYPE_COMPUTE) {
+            return E_INVALIDARG;
+        }
 
         ComPtr<ID3D12Device> dev;
-        if (FAILED(list4->GetDevice(IID_PPV_ARGS(dev.GetAddressOf()))) || !dev) return S_OK;
+        const HRESULT deviceHr = list4->GetDevice(IID_PPV_ARGS(dev.GetAddressOf()));
+        if (FAILED(deviceHr)) return deviceHr;
+        if (!dev) return E_FAIL;
+        if (!CheckDeviceTier11(dev.Get())) return DXGI_ERROR_UNSUPPORTED;
         AttachDevice(dev.Get());
 
         ComPtr<ID3D12Device5> dev5;
         {
             std::lock_guard<std::mutex> lock(initMutex_);
-            if (device_.Get() != dev.Get() || !device5_) return S_OK;
+            if (device_.Get() != dev.Get() || !device5_) return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
             dev5 = device5_;
         }
 
+        std::vector<XboxBuildDesc> descriptions;
+        const HRESULT captureHr = CaptureTitleArray(descs, numDescs, kMaxBuildsPerCall, descriptions);
+        if (FAILED(captureHr)) return captureHr;
         std::vector<OwnedBuildRequest> blasRun;
         blasRun.reserve(numDescs);
-        for (uint32_t i = 0u; i < numDescs; ++i) {
-            XboxBuildDesc d{};
-            std::memcpy(&d, descs + i, sizeof(d));
+        uint32_t remainingGeometries = kMaxGeometriesPerCall;
+        for (const auto& desc : descriptions) {
             OwnedBuildRequest req{};
-            req.destVa = d.destVa;
-            req.sourceVa = 0ull;
-            req.isTlas = false;
-            req.isRehydrate = true;
-            req.flags = static_cast<uint32_t>(
-                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE);
-            req.numDescs = d.inputs.numDescs;
-            if (CopyXboxGeometries(d.inputs, req.geometries)) {
-                blasRun.push_back(std::move(req));
-            }
+            const HRESULT requestHr = CaptureBuildRequest(desc, true, remainingGeometries, req);
+            if (FAILED(requestHr)) return requestHr;
+            blasRun.push_back(std::move(req));
         }
         bool boundInternalCs = false;
-        ExecuteBlasBatch(dev.Get(), dev5.Get(), scList, list4.Get(), blasRun, boundInternalCs);
+        const HRESULT buildHr = ExecuteBlasBatch(dev.Get(), dev5.Get(), scList, list4.Get(), blasRun, boundInternalCs);
         if (boundInternalCs && scList) {
             scList->computeRecording.InvalidateDesktopPipeline();
             scList->desktopGfxCache.InvalidatePso();
             scList->NotifyIndirectClampBarrierOrWrite(nullptr);
         }
-        return S_OK;
+        if (FAILED(buildHr)) {
+            scList->RecordFailure("XboxBvhBuilder::RehydrateBatched2", 0u, _ReturnAddress(), buildHr, numDescs);
+        }
+        return buildHr;
+    }
+    catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
     }
     catch (...) {
-        return S_OK;
+        return E_FAIL;
     }
 
     void ExecuteCopy(
@@ -2717,7 +2825,8 @@ private:
                     } else {
                         fits = (budgetBuildsThisFrame_ == 0u) ||
                                (budgetBuildsThisFrame_ < kMaxBlasBuildsPerFrame &&
-                                budgetBytesThisFrame_ + bytes <= kMaxBlasInputBytesPerFrame);
+                                budgetBytesThisFrame_ <= kMaxBlasInputBytesPerFrame &&
+                                bytes <= kMaxBlasInputBytesPerFrame - budgetBytesThisFrame_);
                     }
                 }
                 if (fits) {
@@ -2725,7 +2834,7 @@ private:
                         ++budgetRefitsThisFrame_;
                     } else {
                         ++budgetBuildsThisFrame_;
-                        budgetBytesThisFrame_ += bytes;
+                        budgetBytesThisFrame_ = SaturatingAddBytes(budgetBytesThisFrame_, bytes);
                     }
                     admitted.push_back(std::move(it->second.req));
                     deferredBlasMap_.erase(it);
@@ -2745,7 +2854,7 @@ private:
     catch (...) {
     }
 
-    void ExecuteBlasBatch(
+    HRESULT ExecuteBlasBatch(
         ID3D12Device* device,
         ID3D12Device5* dev5,
         ScarlettCommandList* scList,
@@ -2755,7 +2864,7 @@ private:
         bool forceAll = false) noexcept
     try
     {
-        if (batch.empty()) return;
+        if (batch.empty()) return S_OK;
 
         // Apply per-frame build pacing budget (never deferring builds with postbuild requests).
         std::vector<OwnedBuildRequest> active;
@@ -2781,10 +2890,11 @@ private:
                 } else {
                     fits = (budgetBuildsThisFrame_ == 0u) ||
                            (budgetBuildsThisFrame_ < kMaxBlasBuildsPerFrame &&
-                            budgetBytesThisFrame_ + estBytes <= kMaxBlasInputBytesPerFrame);
+                            budgetBytesThisFrame_ <= kMaxBlasInputBytesPerFrame &&
+                            estBytes <= kMaxBlasInputBytesPerFrame - budgetBytesThisFrame_);
                     if (fits) {
                         ++budgetBuildsThisFrame_;
-                        budgetBytesThisFrame_ += estBytes;
+                        budgetBytesThisFrame_ = SaturatingAddBytes(budgetBytesThisFrame_, estBytes);
                     }
                 }
                 if (!fits) {
@@ -2804,7 +2914,7 @@ private:
             if (fits) active.push_back(std::move(req));
         }
 
-        if (active.empty()) return;
+        if (active.empty()) return S_OK;
 
         // Global UAV barrier before reading GPU-produced geometry (e.g., skinned VBs).
         const D3D12_RESOURCE_BARRIER preUav = translated_detail::MakeUavBarrier(nullptr);
@@ -2819,10 +2929,15 @@ private:
         }));
         auto compaction = slots ? BeginCompactionCapture(device, scList, list4, slots, leasedUavBuffers)
                                 : CompactionCapture{};
+        HRESULT result = S_OK;
         for (const auto& req : active) {
-            ExecuteSingleBlas(device, dev5, scList, list4, req, leasedUavBuffers, boundInternalCs,
+            const HRESULT hr = ExecuteSingleBlas(device, dev5, scList, list4, req, leasedUavBuffers, boundInternalCs,
                 (req.flags & flags) == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION
                     ? &compaction : nullptr);
+            if (req.isRehydrate && FAILED(hr)) {
+                result = hr;
+                break;
+            }
         }
         FinishCompactionCapture(list4, compaction);
 
@@ -2830,11 +2945,16 @@ private:
         for (auto& [buf, bucket] : leasedUavBuffers) {
             uavLeasePool_.TrackInFlight(std::move(buf), bucket);
         }
+        return result;
+    }
+    catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
     }
     catch (...) {
+        return E_FAIL;
     }
 
-    void ExecuteSingleBlas(
+    HRESULT ExecuteSingleBlas(
         ID3D12Device* device,
         ID3D12Device5* dev5,
         ScarlettCommandList* scList,
@@ -3139,11 +3259,11 @@ private:
                 }
                 hostGeoms.push_back(d);
             } else {
-                if (g.aabbCount == 0ull || g.aabbStride < 24ull || g.aabbStart < 0x10000ull) {
+                if (g.aabbBytes == 0ull || g.aabbStart < 0x10000ull) {
                     skipGeometry();
                     continue;
                 }
-                const uint64_t aabbBytes = (g.aabbCount - 1ull) * g.aabbStride + 24ull;
+                const uint64_t aabbBytes = g.aabbBytes;
                 D3D12_RAYTRACING_GEOMETRY_DESC d{};
                 d.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS;
                 d.Flags = static_cast<D3D12_RAYTRACING_GEOMETRY_FLAGS>(g.flags & 0x3u);
@@ -3200,7 +3320,7 @@ private:
                     res, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
                 list4->ResourceBarrier(1u, &b);
             }
-            return;
+            return req.isRehydrate ? DXGI_ERROR_NOT_CURRENTLY_AVAILABLE : S_OK;
         }
 
         if (!cpuStage.empty()) {
@@ -3211,7 +3331,7 @@ private:
                         res, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
                     list4->ResourceBarrier(1u, &b);
                 }
-                return;
+                return E_OUTOFMEMORY;
             }
             const D3D12_GPU_VIRTUAL_ADDRESS stageBase = stageBuf->GetGPUVirtualAddress();
             for (const auto& f : fixups) {
@@ -3286,13 +3406,17 @@ private:
                 list4->ResourceBarrier(1u, &b);
             }
         };
+        if (prebuild.ResultDataMaxSizeInBytes == 0ull) {
+            restoreSanitized();
+            return E_INVALIDARG;
+        }
         const uint64_t scratchReq = doRefit
             ? (std::max)(prebuild.UpdateScratchDataSizeInBytes, 256ull)
             : (std::max)(prebuild.ScratchDataSizeInBytes, 256ull);
         ComPtr<ID3D12Resource> scratchBuf = LeaseUavBuffer(device, scList, scratchReq, leasedUavBuffers);
         if (!scratchBuf) {
             restoreSanitized();
-            return;
+            return E_OUTOFMEMORY;
         }
 
         // Reuse existing AS buffer on in-place refit when large enough, otherwise allocate fresh.
@@ -3305,12 +3429,12 @@ private:
             if (!AllocateBlasLease(device, prebuild.ResultDataMaxSizeInBytes, destLease) ||
                 !destLease || !destLease->Resource()) {
                 restoreSanitized();
-                return;
+                return E_OUTOFMEMORY;
             }
             destEntry = Microsoft::WRL::Make<HostAsEntry>();
             if (!destEntry) {
                 restoreSanitized();
-                return;
+                return E_OUTOFMEMORY;
             }
             destEntry->consoleVa = req.destVa;
             destEntry->aliasConsoleVa = TryAliasConsoleVa(req.destVa);
@@ -3328,7 +3452,7 @@ private:
         if ((srcEntry && srcEntry.Get() != destEntry.Get() && !RetainOnCmdList(scList, srcEntry.Get())) ||
             !RetainOnCmdList(scList, destEntry.Get())) {
             restoreSanitized();
-            return;
+            return E_OUTOFMEMORY;
         }
 
         const D3D12_RESOURCE_BARRIER scratchToUav = translated_detail::MakeTransitionBarrier(
@@ -3375,8 +3499,13 @@ private:
         } else {
             blasBuildCount_.fetch_add(1ull, std::memory_order_relaxed);
         }
+        return S_OK;
+    }
+    catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
     }
     catch (...) {
+        return E_FAIL;
     }
 
     void ExecuteTlasBuild(
@@ -3768,9 +3897,17 @@ void __stdcall ApiBuildSingle(
     uint32_t numPostbuild,
     const XboxPostbuildDesc* postbuild) noexcept
 {
-    if (!xboxCmdList || !desc) return;
+    if (!xboxCmdList || !desc || !IsHwRtEnabledByEnv()) return;
     XboxBatchedBuildDesc2 batched{};
-    std::memcpy(&batched.desc, desc, sizeof(batched.desc));
+    if (!FastSehCopyCurrentProcessMemory(&batched.desc, desc, sizeof(batched.desc))) {
+        ScarlettCommandList* scList = nullptr;
+        ComPtr<ID3D12GraphicsCommandList4> list4;
+        if (UnwrapXboxCmdListSeh(xboxCmdList, scList, list4)) {
+            scList->RecordFailure("XboxBvhBuilder::BuildSingle", 0u, _ReturnAddress(),
+                HRESULT_FROM_WIN32(ERROR_NOACCESS));
+        }
+        return;
+    }
     batched.numPostbuildInfoDescs = numPostbuild;
     batched.postbuildInfoDescs = postbuild;
     ScarlettHwRtManager::Instance().ExecuteBatchedBuilds(xboxCmdList, 1u, &batched);
