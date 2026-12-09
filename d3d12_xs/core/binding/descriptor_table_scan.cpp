@@ -198,13 +198,11 @@ UINT RefreshScannedTableUmaBuffers(
     const ScarlettDescriptorBridge::DynamicTableLease* lease,
     const ScarlettDescriptorBridge::MirrorMetadataVersion* initialMirrorProof) noexcept
 {
-    // Reuse only the lease's own immutable publication summary. A mismatched
-    // or uncovered pair falls through to the token/hint refresh below.
+    // Reuse only the lease's own immutable publication summary. Let
+    // TryRefreshTableUmaBuffersFromSummary attribute invalid/unresolved/short
+    // fallbacks before falling through to the token/hint refresh below.
     if (accessSummary != nullptr && lease != nullptr &&
-        lease->ResourceAccessSummary().get() == accessSummary &&
-        accessSummary->summaryId != 0ull &&
-        !accessSummary->hasUnresolvedBufferSrv &&
-        accessSummary->coveredSlotCount >= UmaTableScanLimit(refreshCount)) {
+        lease->ResourceAccessSummary().get() == accessSummary) {
         UINT syncedCount = 0u;
         if (TryRefreshTableUmaBuffersFromSummary(
                 context, descriptors, accessSummary, refreshCount, &syncedCount, lease, initialMirrorProof)) {

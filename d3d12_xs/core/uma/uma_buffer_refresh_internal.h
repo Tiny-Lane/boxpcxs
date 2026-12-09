@@ -743,6 +743,8 @@ struct ThreadLocalScratch {
         UINT64 bindingToken = 0ull;
         UINT64 nativeBaseOffset = 0ull;
         bool isProjectedBuffer = false;
+
+        [[nodiscard]] bool operator==(const CoalescedBufferSpan& other) const noexcept = default;
     };
 
     struct FastResAccumSlot {

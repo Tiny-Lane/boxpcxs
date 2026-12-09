@@ -4812,6 +4812,9 @@ UmaBufferRefreshResult RefreshUmaBufferRange(
     bool wasWrapped = false;
     if (nativeBuffer) {
         if (!pc_compat::UnwrapScarlettNativeResource(nativeBuffer, unwrappedNative, &wasWrapped)) {
+            if (hadStaleListBindEpoch) {
+                g_stats.attrListBindInvalidLocal.fetch_add(1ull, std::memory_order_relaxed);
+            }
             result.status = UmaBufferRefreshStatus::SkippedInvalid;
             return result;
         }
@@ -4823,6 +4826,9 @@ UmaBufferRefreshResult RefreshUmaBufferRange(
         (!isProjectedBuffer && nativeBaseOffset != 0ull) ||
         (isProjectedBuffer && (bindingToken == 0ull || backingBytes == 0ull ||
             backingBytes > UINT64_MAX - nativeBaseOffset || backingBytes > UINT64_MAX - titleBaseAddr))) {
+        if (hadStaleListBindEpoch) {
+            g_stats.attrListBindInvalidLocal.fetch_add(1ull, std::memory_order_relaxed);
+        }
         result.status = UmaBufferRefreshStatus::SkippedInvalid;
         return result;
     }
@@ -4841,6 +4847,9 @@ UmaBufferRefreshResult RefreshUmaBufferRange(
             binding.registry = ctx.resourceRegistry->weak_from_this();
         }
         if (!binding.IsCurrent(nativeBuffer)) {
+            if (hadStaleListBindEpoch) {
+                g_stats.attrListBindInvalidLocal.fetch_add(1ull, std::memory_order_relaxed);
+            }
             result.status = UmaBufferRefreshStatus::SkippedInvalid;
             return result;
         }
@@ -4848,6 +4857,9 @@ UmaBufferRefreshResult RefreshUmaBufferRange(
 
     auto rec = AcquireBufferRecord(nativeBuffer, binding);
     if (!rec) {
+        if (hadStaleListBindEpoch) {
+            g_stats.attrListBindInvalidLocal.fetch_add(1ull, std::memory_order_relaxed);
+        }
         result.status = binding.IsCurrent(nativeBuffer)
             ? UmaBufferRefreshStatus::Error : UmaBufferRefreshStatus::SkippedInvalid;
         return result;

@@ -199,6 +199,29 @@ struct UmaBufferRefreshStats {
     UINT64 summaryFbRegEpoch = 0ull;
     UINT64 summaryFbMirrorEpoch = 0ull;
     UINT64 summaryFbTlsCache = 0ull;
+    UINT64 summaryFbInvalidContext = 0ull;
+    UINT64 summaryFbBindingStale = 0ull;
+    UINT64 summaryFbBackingExpired = 0ull;
+    UINT64 summaryFbForgetOrReset = 0ull;
+    UINT64 summarySpanRefreshFailed = 0ull;
+    UINT64 summaryPlanHits = 0ull;
+    UINT64 summaryPlanMisses = 0ull;
+    UINT64 tablePlanHits = 0ull;
+    UINT64 tablePlanMisses = 0ull;
+    UINT64 rootVaCacheHits = 0ull;
+    UINT64 rootVaCacheMisses = 0ull;
+    UINT64 attrDedupInvalidExternalWrite = 0ull;
+    UINT64 attrDedupInvalidLocal = 0ull;
+    UINT64 attrDedupInvalidUnrelated = 0ull;
+    UINT64 attrPlanInvalidExternalWrite = 0ull;
+    UINT64 attrPlanInvalidLocal = 0ull;
+    UINT64 attrPlanInvalidUnrelated = 0ull;
+    UINT64 attrListBindInvalidLocal = 0ull;
+    UINT64 attrListBindInvalidUnrelated = 0ull;
+    UINT64 attrRegRepeeksTotal = 0ull;
+    UINT64 attrRegRepeeksUnrelated = 0ull;
+    UINT64 attrPlanRescanBytes = 0ull;
+    UINT64 attrUnrelatedRescanBytes = 0ull;
 };
 
 // Environment gate: PC_COMPAT_UMA_BUFFER_REFRESH (default enabled; "0" disables).

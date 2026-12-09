@@ -221,51 +221,87 @@ UmaBufferRefreshResult RefreshRegisteredUmaBufferAtVa(
 
     pc_compat::ScarlettResourceAddressRegistry::SpanMetadata spanMeta{};
     bool resolvedFromCache = false;
+    bool hadStaleRootVa = false;
+    ThreadLocalScratch::RootVaLookupCache::Entry prevRootVaMeta{};
     ThreadLocalScratch* tlsPtr = nullptr;
     size_t vaCacheIdx = 0u;
     UINT64 curRegEpoch = 0ull;
     UINT64 curResetEpoch = 0ull;
     UINT64 curRegInstGen = 0ull;
-    if (!ctx.forceRescan) {
+    bool regQuiescent = false;
+    if (ctx.forceRescan) {
+        g_stats.attrPlanInvalidExternalWrite.fetch_add(1ull, std::memory_order_relaxed);
+        g_stats.rootVaCacheMisses.fetch_add(1ull, std::memory_order_relaxed);
+    } else {
         curRegEpoch = ctx.resourceRegistry->BufferMutationEpoch();
-        if ((curRegEpoch & 1ull) == 0ull) {
-            tlsPtr = TryGetTlsScratch();
-            if (tlsPtr) {
-                curResetEpoch = g_resetEpoch.load(std::memory_order_acquire);
-                curRegInstGen = tlsPtr->registryTracker.InstanceGenFor(ctx.resourceRegistry);
-                uint64_t h = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(nativeBuffer)) >> 4u;
-                h ^= titleVa * 0x9E3779B97F4A7C15ull;
-                h ^= expectedBindingToken * 0xBF58476D1CE4E5B9ull;
-                h ^= h >> 33u;
-                h *= 0xFF51AFD7ED558CCDull;
-                h ^= h >> 33u;
-                vaCacheIdx = static_cast<size_t>(h) & (ThreadLocalScratch::RootVaLookupCache::kSlots - 1u);
-                const auto& e = tlsPtr->rootVaCache.entries[vaCacheIdx];
-                if (e.valid &&
-                    e.nativeBuffer == nativeBuffer &&
-                    e.titleVa == titleVa &&
-                    e.expectedBindingToken == expectedBindingToken &&
-                    e.registryInstanceGen == curRegInstGen &&
-                    e.registryEpoch == curRegEpoch &&
-                    e.resetEpoch == curResetEpoch) {
-                    spanMeta.baseAddress = e.baseAddress;
-                    spanMeta.backingBytes = e.backingBytes;
-                    spanMeta.offset = e.offset;
-                    spanMeta.token = e.token;
-                    spanMeta.nativeBaseOffset = e.nativeBaseOffset;
-                    spanMeta.isProjectedBuffer = e.isProjectedBuffer;
-                    resolvedFromCache = true;
+        regQuiescent = ((curRegEpoch & 1ull) == 0ull);
+        tlsPtr = TryGetTlsScratch();
+        if (tlsPtr) {
+            curResetEpoch = g_resetEpoch.load(std::memory_order_acquire);
+            curRegInstGen = tlsPtr->registryTracker.InstanceGenFor(ctx.resourceRegistry);
+            uint64_t h = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(nativeBuffer)) >> 4u;
+            h ^= titleVa * 0x9E3779B97F4A7C15ull;
+            h ^= expectedBindingToken * 0xBF58476D1CE4E5B9ull;
+            h ^= h >> 33u;
+            h *= 0xFF51AFD7ED558CCDull;
+            h ^= h >> 33u;
+            vaCacheIdx = static_cast<size_t>(h) & (ThreadLocalScratch::RootVaLookupCache::kSlots - 1u);
+            const auto& e = tlsPtr->rootVaCache.entries[vaCacheIdx];
+            const bool keyMatch = e.valid &&
+                e.nativeBuffer == nativeBuffer &&
+                e.titleVa == titleVa &&
+                e.expectedBindingToken == expectedBindingToken &&
+                e.registryInstanceGen == curRegInstGen &&
+                e.resetEpoch == curResetEpoch;
+            if (regQuiescent && keyMatch && e.registryEpoch == curRegEpoch) {
+                spanMeta.baseAddress = e.baseAddress;
+                spanMeta.backingBytes = e.backingBytes;
+                spanMeta.offset = e.offset;
+                spanMeta.token = e.token;
+                spanMeta.nativeBaseOffset = e.nativeBaseOffset;
+                spanMeta.isProjectedBuffer = e.isProjectedBuffer;
+                resolvedFromCache = true;
+                g_stats.rootVaCacheHits.fetch_add(1ull, std::memory_order_relaxed);
+            } else {
+                g_stats.rootVaCacheMisses.fetch_add(1ull, std::memory_order_relaxed);
+                if (keyMatch && e.registryEpoch != curRegEpoch) {
+                    hadStaleRootVa = true;
+                    prevRootVaMeta = e;
                 }
             }
+        } else {
+            g_stats.rootVaCacheMisses.fetch_add(1ull, std::memory_order_relaxed);
         }
     }
     if (!resolvedFromCache) {
+        if (hadStaleRootVa) {
+            g_stats.attrRegRepeeksTotal.fetch_add(1ull, std::memory_order_relaxed);
+        }
         if (!ctx.resourceRegistry->TryPeekBufferMetadataAtAddress(
                 nativeBuffer, titleVa, spanMeta, expectedBindingToken) || spanMeta.baseAddress == 0ull) {
+            if (hadStaleRootVa) {
+                g_stats.attrPlanInvalidLocal.fetch_add(1ull, std::memory_order_relaxed);
+            }
             result.status = UmaBufferRefreshStatus::SkippedInvalid;
             return result;
         }
-        if (tlsPtr && ctx.resourceRegistry->BufferMutationEpoch() == curRegEpoch) {
+        const UINT64 postRegEpoch = ctx.resourceRegistry->BufferMutationEpoch();
+        if (hadStaleRootVa) {
+            const bool sameMeta =
+                spanMeta.baseAddress == prevRootVaMeta.baseAddress &&
+                spanMeta.backingBytes == prevRootVaMeta.backingBytes &&
+                spanMeta.offset == prevRootVaMeta.offset &&
+                spanMeta.token == prevRootVaMeta.token &&
+                spanMeta.nativeBaseOffset == prevRootVaMeta.nativeBaseOffset &&
+                spanMeta.isProjectedBuffer == prevRootVaMeta.isProjectedBuffer;
+            if (!sameMeta) {
+                g_stats.attrPlanInvalidLocal.fetch_add(1ull, std::memory_order_relaxed);
+            } else if (regQuiescent && postRegEpoch == curRegEpoch) {
+                g_stats.attrPlanInvalidUnrelated.fetch_add(1ull, std::memory_order_relaxed);
+                g_stats.attrRegRepeeksUnrelated.fetch_add(1ull, std::memory_order_relaxed);
+            }
+        }
+        if (tlsPtr && regQuiescent && postRegEpoch == curRegEpoch) {
             auto& dst = tlsPtr->rootVaCache.entries[vaCacheIdx];
             dst.nativeBuffer = nativeBuffer;
             dst.titleVa = titleVa;
@@ -298,6 +334,104 @@ UmaBufferRefreshResult RefreshRegisteredUmaBufferAtVa(
 
 namespace {
 
+bool DoesSummaryCaptureMatchSpans(
+    const TableResourceAccessSummary& summary,
+    UINT relativeSlotStart,
+    UINT rangeEnd,
+    const std::vector<ThreadLocalScratch::CoalescedBufferSpan>& spans,
+    std::vector<ThreadLocalScratch::CoalescedBufferSpan>& scratchSpans,
+    bool& outHasCompleteBaseline) noexcept
+{
+    outHasCompleteBaseline = (summary.registryBufferMutationEpoch != 0ull);
+    if (!outHasCompleteBaseline) {
+        return false;
+    }
+    scratchSpans.clear();
+    bool needsSort = false;
+    ID3D12Resource* prevRes = nullptr;
+    UINT64 prevToken = 0ull;
+    UINT64 prevBegin = 0ull;
+    try {
+        for (const auto& entry : summary.bufferEntries) {
+            if (!HasResourceAccessFlag(entry.flags, ResourceAccessFlags::ReadSrv) ||
+                entry.relativeSlot < relativeSlotStart || entry.relativeSlot >= rangeEnd ||
+                !entry.nativeBuffer ||
+                HasResourceAccessFlag(entry.flags, ResourceAccessFlags::GpuOwnedAliasPool)) {
+                continue;
+            }
+            const bool isResolvedAtCapture =
+                HasResourceAccessFlag(entry.flags, ResourceAccessFlags::ResolvedBacking);
+            const bool isUnregisteredAtCapture =
+                HasResourceAccessFlag(entry.flags, ResourceAccessFlags::UnregisteredAtCapture);
+            if (!isResolvedAtCapture && !isUnregisteredAtCapture) {
+                outHasCompleteBaseline = false;
+                return false;
+            }
+            if (isUnregisteredAtCapture) {
+                continue;
+            }
+            const bool isProjected =
+                HasResourceAccessFlag(entry.flags, ResourceAccessFlags::ProjectedBuffer);
+            const bool isUnbounded =
+                HasResourceAccessFlag(entry.flags, ResourceAccessFlags::UnboundedSpan) ||
+                entry.byteLength == 0ull;
+            if (entry.titleBaseAddr < 0x10000ull ||
+                entry.backingBytes == 0ull ||
+                (isProjected && entry.bindingToken == 0ull) ||
+                entry.byteOffset >= entry.backingBytes) {
+                outHasCompleteBaseline = false;
+                return false;
+            }
+            const UINT64 spanBegin = entry.byteOffset;
+            const UINT64 avail = entry.backingBytes - spanBegin;
+            const UINT64 spanEnd = isUnbounded
+                ? entry.backingBytes
+                : (spanBegin + (std::min)(entry.byteLength, avail));
+            if (spanEnd <= spanBegin) {
+                continue;
+            }
+            if (!scratchSpans.empty()) {
+                auto& back = scratchSpans.back();
+                if (back.res == entry.nativeBuffer &&
+                    back.bindingToken == entry.bindingToken &&
+                    back.baseAddress == entry.titleBaseAddr &&
+                    back.backingBytes == entry.backingBytes &&
+                    back.nativeBaseOffset == entry.nativeBaseOffset &&
+                    back.isProjectedBuffer == isProjected &&
+                    spanBegin <= back.end && spanEnd >= back.begin) {
+                    if (spanBegin < back.begin) {
+                        back.begin = spanBegin;
+                        if (scratchSpans.size() > 1u) {
+                            needsSort = true;
+                        }
+                    }
+                    back.end = (std::max)(back.end, spanEnd);
+                    continue;
+                }
+                if (entry.nativeBuffer < prevRes ||
+                    (entry.nativeBuffer == prevRes &&
+                     (entry.bindingToken < prevToken ||
+                      (entry.bindingToken == prevToken && spanBegin < prevBegin)))) {
+                    needsSort = true;
+                }
+            }
+            scratchSpans.push_back(ThreadLocalScratch::CoalescedBufferSpan{
+                entry.nativeBuffer, entry.titleBaseAddr, entry.backingBytes,
+                spanBegin, spanEnd, entry.bindingToken, entry.nativeBaseOffset, isProjected});
+            prevRes = entry.nativeBuffer;
+            prevToken = entry.bindingToken;
+            prevBegin = spanBegin;
+        }
+    } catch (...) {
+        outHasCompleteBaseline = false;
+        return false;
+    }
+    if (needsSort && scratchSpans.size() > 1u) {
+        static_cast<void>(CoalesceBufferSpansInPlace(scratchSpans, true));
+    }
+    return scratchSpans == spans;
+}
+
 // R120: initialMirrorProof, when non-null, is a mirror version snapshot the
 // caller certified for the same descriptors/summary/lease during this same
 // access resolution with no intermediate materialization (see the public
@@ -327,10 +461,17 @@ bool TryRefreshTableUmaBuffersFromSummaryImpl(
     if (!summary) {
         return false;
     }
-    if (!descriptors || !ctx.resourceRegistry || ctx.forceRescan) {
+    if (!descriptors || !ctx.resourceRegistry) {
+        return noteFallback(g_stats.summaryFbInvalidContext);
+    }
+    if (ctx.forceRescan) {
+        g_stats.attrPlanInvalidExternalWrite.fetch_add(1ull, std::memory_order_relaxed);
         return noteFallback(g_stats.summaryFbForcedRescan);
     }
-    if (summary->summaryId == 0ull || summary->hasUnresolvedBufferSrv) {
+    if (summary->summaryId == 0ull) {
+        return noteFallback(g_stats.summaryFbInvalidContext);
+    }
+    if (summary->hasUnresolvedBufferSrv) {
         return noteFallback(g_stats.summaryFbUnresolvedBufSrv);
     }
     const UINT requiredSpan = UmaTableScanLimit(refreshCount);
@@ -400,6 +541,8 @@ bool TryRefreshTableUmaBuffersFromSummaryImpl(
         !ctx.requireGpuReadOnlyUpload;
     ThreadLocalScratch::CmdListBindingCache::ListSlot* listSlot = nullptr;
     size_t dedupSlotIdx = 0u;
+    bool hadStaleDedup = false;
+    UINT64 prevDedupEpoch = 0ull;
     if (useListDedup) {
         const UINT64 bucketGeneration =
             (ctx.listRecordingGeneration != 0ull) ? ctx.listRecordingGeneration : ctx.listGeneration;
@@ -413,23 +556,28 @@ bool TryRefreshTableUmaBuffersFromSummaryImpl(
         const auto& sd = listSlot->summaryDedup[dedupSlotIdx];
         if (sd.gen == listSlot->entryGen &&
             sd.summaryId == summary->summaryId &&
-            sd.listGen == ctx.listGeneration &&
             sd.coveredLimit >= requiredSpan &&
-            sd.registryInstanceGen == curRegInstGen &&
-            sd.registryEpoch == curRegEpoch) {
-            if (!isMirrorStillCurrent()) {
-                return noteFallback(g_stats.summaryFbMirrorEpoch);
+            sd.registryInstanceGen == curRegInstGen) {
+            if (sd.listGen != ctx.listGeneration) {
+                g_stats.attrDedupInvalidExternalWrite.fetch_add(1ull, std::memory_order_relaxed);
+            } else if (sd.registryEpoch == curRegEpoch) {
+                if (!isMirrorStillCurrent()) {
+                    return noteFallback(g_stats.summaryFbMirrorEpoch);
+                }
+                if (ctx.resourceRegistry->BufferMutationEpoch() != curRegEpoch) {
+                    return noteFallback(g_stats.summaryFbRegEpoch);
+                }
+                if (g_listForgetEpoch.load(std::memory_order_acquire) != curForgetEpoch ||
+                    g_resetEpoch.load(std::memory_order_acquire) != curResetEpoch) {
+                    return noteFallback(g_stats.summaryFbForgetOrReset);
+                }
+                g_stats.summaryDedupHits.fetch_add(1ull, std::memory_order_relaxed);
+                g_stats.tableMemoHits.fetch_add(1ull, std::memory_order_relaxed);
+                return true;
+            } else {
+                hadStaleDedup = true;
+                prevDedupEpoch = sd.registryEpoch;
             }
-            if (ctx.resourceRegistry->BufferMutationEpoch() != curRegEpoch) {
-                return noteFallback(g_stats.summaryFbRegEpoch);
-            }
-            if (g_listForgetEpoch.load(std::memory_order_acquire) != curForgetEpoch ||
-                g_resetEpoch.load(std::memory_order_acquire) != curResetEpoch) {
-                return noteFallback(g_stats.summaryFbTlsCache);
-            }
-            g_stats.summaryDedupHits.fetch_add(1ull, std::memory_order_relaxed);
-            g_stats.tableMemoHits.fetch_add(1ull, std::memory_order_relaxed);
-            return true;
         }
     }
 
@@ -447,7 +595,7 @@ bool TryRefreshTableUmaBuffersFromSummaryImpl(
             for (const auto& wk : summary->backingLifetimes) {
                 auto sp = wk.lock();
                 if (!sp) {
-                    return noteFallback(g_stats.summaryFbMirrorEpoch);
+                    return noteFallback(g_stats.summaryFbBackingExpired);
                 }
                 tls.tablePinnedLifetimes.push_back(std::move(sp));
             }
@@ -491,7 +639,61 @@ bool TryRefreshTableUmaBuffersFromSummaryImpl(
             std::swap(tls.summaryPlanCache[planSetBase], tls.summaryPlanCache[planSetBase + hitWay]);
         }
         spansToDispatch = &tls.summaryPlanCache[planSetBase].spans;
+        g_stats.summaryPlanHits.fetch_add(1ull, std::memory_order_relaxed);
+        if (hadStaleDedup) {
+            bool hasBaseline = false;
+            const bool matchesCapture = DoesSummaryCaptureMatchSpans(
+                *summary, relativeSlotStart, rangeEnd, *spansToDispatch, tls.tableSpans, hasBaseline);
+            UINT64 spanBytes = 0ull;
+            for (const auto& sp : *spansToDispatch) {
+                spanBytes += (sp.end - sp.begin);
+            }
+            if (hasBaseline) {
+                if (matchesCapture) {
+                    g_stats.attrPlanRescanBytes.fetch_add(spanBytes, std::memory_order_relaxed);
+                    g_stats.attrUnrelatedRescanBytes.fetch_add(spanBytes, std::memory_order_relaxed);
+                    g_stats.attrDedupInvalidUnrelated.fetch_add(1ull, std::memory_order_relaxed);
+                } else if (prevDedupEpoch == summary->registryBufferMutationEpoch) {
+                    g_stats.attrPlanRescanBytes.fetch_add(spanBytes, std::memory_order_relaxed);
+                    g_stats.attrDedupInvalidLocal.fetch_add(1ull, std::memory_order_relaxed);
+                }
+            }
+        }
     } else {
+        size_t stalePlanWay = ThreadLocalScratch::kSummaryPlanCacheWays;
+        if (relativeSlotStart == 0u) {
+            g_stats.summaryPlanMisses.fetch_add(1ull, std::memory_order_relaxed);
+            for (size_t w = 0u; w < ThreadLocalScratch::kSummaryPlanCacheWays; ++w) {
+                const auto& cand = tls.summaryPlanCache[planSetBase + w];
+                if (cand.valid &&
+                    cand.summaryId == summary->summaryId &&
+                    cand.coveredLimit == requiredSpan &&
+                    cand.resetEpoch == curResetEpoch &&
+                    cand.registryInstanceGen == curRegInstGen &&
+                    cand.registryEpoch != curRegEpoch) {
+                    stalePlanWay = w;
+                    break;
+                }
+            }
+        }
+        const bool hadStalePlan = (stalePlanWay < ThreadLocalScratch::kSummaryPlanCacheWays);
+        UINT64 localRepeeks = 0ull;
+        bool hasCompleteCaptureBaseline = (summary->registryBufferMutationEpoch != 0ull);
+        bool captureLocalChanged = false;
+        const auto flushPartialAttributionOnFailure = [&](bool markLocalInvalid) noexcept {
+            if (localRepeeks != 0ull) {
+                g_stats.attrRegRepeeksTotal.fetch_add(localRepeeks, std::memory_order_relaxed);
+            }
+            if (markLocalInvalid) {
+                if (hadStaleDedup) {
+                    g_stats.attrDedupInvalidLocal.fetch_add(1ull, std::memory_order_relaxed);
+                }
+                if (hadStalePlan) {
+                    g_stats.attrPlanInvalidLocal.fetch_add(1ull, std::memory_order_relaxed);
+                }
+            }
+        };
+
         tls.tableSpans.clear();
         bool needsSpanSort = false;
         ID3D12Resource* prevRes = nullptr;
@@ -517,6 +719,9 @@ bool TryRefreshTableUmaBuffersFromSummaryImpl(
                 const bool isUnbounded =
                     HasResourceAccessFlag(entry.flags, ResourceAccessFlags::UnboundedSpan) ||
                     entry.byteLength == 0ull;
+                if (!isResolvedAtCapture && !isUnregisteredAtCapture) {
+                    hasCompleteCaptureBaseline = false;
+                }
 
                 if (regEpochMatchesCapture && isUnregisteredAtCapture) {
                     continue;
@@ -534,7 +739,8 @@ bool TryRefreshTableUmaBuffersFromSummaryImpl(
                         entry.backingBytes == 0ull ||
                         (isProjected && entry.bindingToken == 0ull) ||
                         entry.byteOffset >= entry.backingBytes) {
-                        return noteFallback(g_stats.summaryFbRegEpoch);
+                        flushPartialAttributionOnFailure(true);
+                        return noteFallback(g_stats.summaryFbBindingStale);
                     }
                     baseAddr = entry.titleBaseAddr;
                     backingBytes = entry.backingBytes;
@@ -546,17 +752,22 @@ bool TryRefreshTableUmaBuffersFromSummaryImpl(
                 } else if (isProjected) {
                     if (entry.bindingToken == 0ull || entry.titleBaseAddr < 0x10000ull ||
                         (isResolvedAtCapture && entry.byteOffset > UINT64_MAX - entry.titleBaseAddr)) {
-                        return noteFallback(g_stats.summaryFbRegEpoch);
+                        flushPartialAttributionOnFailure(true);
+                        return noteFallback(g_stats.summaryFbBindingStale);
                     }
                     const UINT64 lookupVa = isResolvedAtCapture
                         ? (entry.titleBaseAddr + entry.byteOffset)
                         : entry.titleBaseAddr;
+                    if (!regEpochMatchesCapture) {
+                        ++localRepeeks;
+                    }
                     ScarlettResourceAddressRegistry::SpanMetadata meta{};
                     if (!ctx.resourceRegistry->TryPeekBufferMetadataAtAddress(
                             entry.nativeBuffer, lookupVa, meta, entry.bindingToken) ||
                         !meta.isProjectedBuffer || meta.baseAddress == 0ull ||
                         meta.backingBytes == 0ull || meta.offset >= meta.backingBytes) {
-                        return noteFallback(g_stats.summaryFbRegEpoch);
+                        flushPartialAttributionOnFailure(true);
+                        return noteFallback(g_stats.summaryFbBindingStale);
                     }
                     baseAddr = meta.baseAddress;
                     backingBytes = meta.backingBytes;
@@ -565,9 +776,18 @@ bool TryRefreshTableUmaBuffersFromSummaryImpl(
                     spanBegin = meta.offset;
                     const UINT64 avail = backingBytes - spanBegin;
                     if (!isUnbounded && entry.byteLength > avail) {
-                        return noteFallback(g_stats.summaryFbRegEpoch);
+                        flushPartialAttributionOnFailure(true);
+                        return noteFallback(g_stats.summaryFbBindingStale);
                     }
                     spanEnd = isUnbounded ? backingBytes : (spanBegin + entry.byteLength);
+                    if (!regEpochMatchesCapture && isResolvedAtCapture &&
+                        (baseAddr != entry.titleBaseAddr ||
+                         backingBytes != entry.backingBytes ||
+                         bindingToken != entry.bindingToken ||
+                         nativeBaseOffset != entry.nativeBaseOffset ||
+                         spanBegin != entry.byteOffset)) {
+                        captureLocalChanged = true;
+                    }
                 } else {
                     // Most-recent unprojected query only, mirroring the token
                     // path's per-resource slot reuse below: same buffer reuses
@@ -576,11 +796,28 @@ bool TryRefreshTableUmaBuffersFromSummaryImpl(
                     if (entry.nativeBuffer != prevUnprojectedRes) {
                         prevUnprojectedRes = entry.nativeBuffer;
                         prevUnprojectedMeta = {};
+                        if (!regEpochMatchesCapture) {
+                            ++localRepeeks;
+                        }
                         prevUnprojectedFound =
                             ctx.resourceRegistry->TryPeekUnprojectedBufferMetadata(
                                 entry.nativeBuffer, prevUnprojectedMeta) &&
                             prevUnprojectedMeta.baseAddress != 0ull &&
                             prevUnprojectedMeta.backingBytes != 0ull;
+                    }
+                    if (!regEpochMatchesCapture) {
+                        if (isUnregisteredAtCapture) {
+                            if (prevUnprojectedFound) {
+                                captureLocalChanged = true;
+                            }
+                        } else if (isResolvedAtCapture) {
+                            if (!prevUnprojectedFound ||
+                                prevUnprojectedMeta.baseAddress != entry.titleBaseAddr ||
+                                prevUnprojectedMeta.backingBytes != entry.backingBytes ||
+                                prevUnprojectedMeta.token != entry.bindingToken) {
+                                captureLocalChanged = true;
+                            }
+                        }
                     }
                     if (!prevUnprojectedFound) {
                         continue;
@@ -634,21 +871,69 @@ bool TryRefreshTableUmaBuffersFromSummaryImpl(
                 prevBegin = spanBegin;
             }
         } catch (...) {
+            flushPartialAttributionOnFailure(false);
             return noteFallback(g_stats.summaryFbTlsCache);
         }
         if (!isMirrorStillCurrent()) {
+            flushPartialAttributionOnFailure(false);
             return noteFallback(g_stats.summaryFbMirrorEpoch);
         }
         if (ctx.resourceRegistry->BufferMutationEpoch() != curRegEpoch) {
+            flushPartialAttributionOnFailure(false);
             return noteFallback(g_stats.summaryFbRegEpoch);
         }
         if (needsSpanSort && tls.tableSpans.size() > 1u) {
             static_cast<void>(CoalesceBufferSpansInPlace(tls.tableSpans, true));
         }
+        if (hadStalePlan || hadStaleDedup || localRepeeks != 0ull) {
+            UINT64 spanBytes = 0ull;
+            for (const auto& sp : tls.tableSpans) {
+                spanBytes += (sp.end - sp.begin);
+            }
+            bool sameSpans = false;
+            if (hadStalePlan) {
+                sameSpans = (tls.tableSpans == tls.summaryPlanCache[planSetBase + stalePlanWay].spans);
+                if (sameSpans) {
+                    g_stats.attrPlanInvalidUnrelated.fetch_add(1ull, std::memory_order_relaxed);
+                } else {
+                    g_stats.attrPlanInvalidLocal.fetch_add(1ull, std::memory_order_relaxed);
+                }
+            }
+            const bool dedupHasExactEpochBaseline =
+                hadStalePlan ||
+                (hasCompleteCaptureBaseline &&
+                 (!captureLocalChanged || prevDedupEpoch == summary->registryBufferMutationEpoch));
+            const bool dedupUnrelated =
+                hadStalePlan ? sameSpans : (hasCompleteCaptureBaseline && !captureLocalChanged);
+            if (hadStaleDedup && dedupHasExactEpochBaseline) {
+                if (dedupUnrelated) {
+                    g_stats.attrDedupInvalidUnrelated.fetch_add(1ull, std::memory_order_relaxed);
+                } else {
+                    g_stats.attrDedupInvalidLocal.fetch_add(1ull, std::memory_order_relaxed);
+                }
+            }
+            if (localRepeeks != 0ull) {
+                g_stats.attrRegRepeeksTotal.fetch_add(localRepeeks, std::memory_order_relaxed);
+                if ((hadStalePlan && sameSpans) ||
+                    (!hadStalePlan && hasCompleteCaptureBaseline && !captureLocalChanged)) {
+                    g_stats.attrRegRepeeksUnrelated.fetch_add(localRepeeks, std::memory_order_relaxed);
+                }
+            }
+            if (hadStalePlan || (hadStaleDedup && dedupHasExactEpochBaseline)) {
+                g_stats.attrPlanRescanBytes.fetch_add(spanBytes, std::memory_order_relaxed);
+                if (dedupUnrelated) {
+                    g_stats.attrUnrelatedRescanBytes.fetch_add(spanBytes, std::memory_order_relaxed);
+                }
+            }
+        }
         if (relativeSlotStart != 0u) {
             spansToDispatch = &tls.tableSpans;
         } else {
-            if (ThreadLocalScratch::kSummaryPlanCacheWays > 1u) {
+            if (hadStalePlan) {
+                if (stalePlanWay > 0u) {
+                    std::swap(tls.summaryPlanCache[planSetBase], tls.summaryPlanCache[planSetBase + stalePlanWay]);
+                }
+            } else if (ThreadLocalScratch::kSummaryPlanCacheWays > 1u) {
                 std::swap(tls.summaryPlanCache[planSetBase], tls.summaryPlanCache[planSetBase + 1u]);
             }
             auto& dstPlan = tls.summaryPlanCache[planSetBase];
@@ -679,6 +964,7 @@ bool TryRefreshTableUmaBuffersFromSummaryImpl(
         } else if (r.status == UmaBufferRefreshStatus::Error ||
                    r.status == UmaBufferRefreshStatus::SkippedInvalid) {
             allRecordedOk = false;
+            g_stats.summarySpanRefreshFailed.fetch_add(1ull, std::memory_order_relaxed);
         }
     }
     if (allRecordedOk && listSlot != nullptr &&
@@ -883,6 +1169,9 @@ UINT RefreshTranslatedTableUmaBuffers(
         (static_cast<size_t>(cacheHash) & (ThreadLocalScratch::kSimpleTableCacheSets - 1u)) *
         ThreadLocalScratch::kSimpleTableCacheWays;
 
+    if (ctx.forceRescan) {
+        g_stats.attrPlanInvalidExternalWrite.fetch_add(1ull, std::memory_order_relaxed);
+    }
     if (!ctx.forceRescan && versionQuiescent) {
         size_t hitWay = ThreadLocalScratch::kSimpleTableCacheWays;
         for (size_t way = 0u; way < ThreadLocalScratch::kSimpleTableCacheWays; ++way) {
@@ -933,6 +1222,7 @@ UINT RefreshTranslatedTableUmaBuffers(
                 g_listForgetEpoch.load(std::memory_order_acquire) == curForgetEpoch &&
                 g_resetEpoch.load(std::memory_order_acquire) == curResetEpoch) {
                 g_stats.tableMemoHits.fetch_add(1ull, std::memory_order_relaxed);
+                g_stats.tablePlanHits.fetch_add(1ull, std::memory_order_relaxed);
                 if (profEnabled) {
                     g_stats.profTblScanTicks.fetch_add(UmaQpcNow() - profTblStart, std::memory_order_relaxed);
                 }
@@ -965,6 +1255,7 @@ UINT RefreshTranslatedTableUmaBuffers(
                 isMirrorStillClean(descriptors->ReadMirrorMetadataVersion()) &&
                 ctx.resourceRegistry->BufferMutationEpoch() == curRegistryEpoch) {
                 g_stats.tableMemoHits.fetch_add(1ull, std::memory_order_relaxed);
+                g_stats.tablePlanHits.fetch_add(1ull, std::memory_order_relaxed);
                 if (profEnabled) {
                     g_stats.profTblScanTicks.fetch_add(UmaQpcNow() - profTblStart, std::memory_order_relaxed);
                 }
@@ -993,6 +1284,27 @@ UINT RefreshTranslatedTableUmaBuffers(
     }
 
     // Step 3: Cache miss -> resolve the selected buffer SRVs and coalesce spans.
+    g_stats.tablePlanMisses.fetch_add(1ull, std::memory_order_relaxed);
+    size_t staleTableWay = ThreadLocalScratch::kSimpleTableCacheWays;
+    if (!ctx.forceRescan && versionQuiescent) {
+        for (size_t way = 0u; way < ThreadLocalScratch::kSimpleTableCacheWays; ++way) {
+            const auto& cand = tls.tableCache[cacheSetBase + way];
+            if (cand.valid &&
+                cand.resetEpoch == curResetEpoch &&
+                cand.scanLimit == scanLimit &&
+                cand.srvTokenCount == srvTokenCount &&
+                cand.tokenDigestLo == tokenDigestLo &&
+                cand.tokenDigestHi == tokenDigestHi &&
+                cand.bridgeGeneration == curBridgeGen &&
+                (!cand.hasPendingRaw || cand.pendingHistoryEpoch == curMirrorVer.history) &&
+                cand.registryMutationEpoch != curRegistryEpoch) {
+                staleTableWay = way;
+                break;
+            }
+        }
+    }
+    const bool hadStaleTable = (staleTableWay < ThreadLocalScratch::kSimpleTableCacheWays);
+    UINT64 localRepeeks = 0ull;
     tls.tableSpans.clear();
     tls.tableHeldResources.clear();
     tls.tablePlanLifetimes.clear();
@@ -1187,6 +1499,9 @@ UINT RefreshTranslatedTableUmaBuffers(
             UINT64 byteLen = 0ull;
             if (isProjectedBuffer) {
                 ThreadLocalScratch::CoalescedBufferSpan projected{};
+                if (hadStaleTable) {
+                    ++localRepeeks;
+                }
                 if (!ResolveProjectedSrvSpan(*ctx.resourceRegistry, rawRes, projection, projected)) {
                     cacheable = false;
                     continue;
@@ -1209,6 +1524,9 @@ UINT RefreshTranslatedTableUmaBuffers(
                 bindingToken = slot->bindingToken;
             } else {
                 pc_compat::ScarlettResourceAddressRegistry::SpanMetadata spanMeta{};
+                if (hadStaleTable) {
+                    ++localRepeeks;
+                }
                 const bool found = ctx.resourceRegistry->TryPeekUnprojectedBufferMetadata(rawRes, spanMeta) &&
                                    spanMeta.baseAddress != 0ull && spanMeta.backingBytes != 0ull;
                 if (found) {
@@ -1319,9 +1637,32 @@ UINT RefreshTranslatedTableUmaBuffers(
         postScanVer.topology == curMirrorVer.topology &&
         postScanVer.records == curMirrorVer.records &&
         (!sawPendingRaw || postScanVer.history == curMirrorVer.history);
-    if (cacheable &&
-        postScanMirrorClean &&
-        ctx.resourceRegistry->BufferMutationEpoch() == curRegistryEpoch) {
+    const bool postScanRegClean =
+        (ctx.resourceRegistry->BufferMutationEpoch() == curRegistryEpoch);
+    if (hadStaleTable && postScanMirrorClean && postScanRegClean) {
+        const bool sameSpans =
+            cacheable && (tls.tableSpans == tls.tableCache[cacheSetBase + staleTableWay].spans);
+        UINT64 spanBytes = 0ull;
+        for (const auto& sp : tls.tableSpans) {
+            spanBytes += (sp.end - sp.begin);
+        }
+        if (localRepeeks != 0ull) {
+            g_stats.attrRegRepeeksTotal.fetch_add(localRepeeks, std::memory_order_relaxed);
+            if (sameSpans) {
+                g_stats.attrRegRepeeksUnrelated.fetch_add(localRepeeks, std::memory_order_relaxed);
+            }
+        }
+        g_stats.attrPlanRescanBytes.fetch_add(spanBytes, std::memory_order_relaxed);
+        if (sameSpans) {
+            g_stats.attrPlanInvalidUnrelated.fetch_add(1ull, std::memory_order_relaxed);
+            g_stats.attrUnrelatedRescanBytes.fetch_add(spanBytes, std::memory_order_relaxed);
+        } else {
+            g_stats.attrPlanInvalidLocal.fetch_add(1ull, std::memory_order_relaxed);
+        }
+    } else if (localRepeeks != 0ull) {
+        g_stats.attrRegRepeeksTotal.fetch_add(localRepeeks, std::memory_order_relaxed);
+    }
+    if (cacheable && postScanMirrorClean && postScanRegClean) {
         uint64_t finalHash = tokenDigestLo ^ tokenDigestHi ^
                              (static_cast<uint64_t>(srvTokenCount) << 32u) ^
                              static_cast<uint64_t>(scanLimit);
@@ -1331,9 +1672,15 @@ UINT RefreshTranslatedTableUmaBuffers(
         const size_t dstSetBase =
             (static_cast<size_t>(finalHash) & (ThreadLocalScratch::kSimpleTableCacheSets - 1u)) *
             ThreadLocalScratch::kSimpleTableCacheWays;
-        // 4-way LRU insert into way 0 (shifting ways [0..k-2] right by 1).
-        for (size_t w = ThreadLocalScratch::kSimpleTableCacheWays - 1u; w > 0u; --w) {
-            std::swap(tls.tableCache[dstSetBase + w - 1u], tls.tableCache[dstSetBase + w]);
+        if (hadStaleTable && dstSetBase == cacheSetBase) {
+            for (size_t w = staleTableWay; w > 0u; --w) {
+                std::swap(tls.tableCache[dstSetBase + w - 1u], tls.tableCache[dstSetBase + w]);
+            }
+        } else {
+            // 4-way LRU insert into way 0 (shifting ways [0..k-2] right by 1).
+            for (size_t w = ThreadLocalScratch::kSimpleTableCacheWays - 1u; w > 0u; --w) {
+                std::swap(tls.tableCache[dstSetBase + w - 1u], tls.tableCache[dstSetBase + w]);
+            }
         }
         auto& dstEntry = tls.tableCache[dstSetBase];
         try {

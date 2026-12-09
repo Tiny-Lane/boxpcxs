@@ -8,6 +8,7 @@
 #endif
 
 #include "../../core/binding/binding_internal.h"
+#include "../../core/binding/descriptor_table_scan.h"
 #include "../../core/d3d12_xs_internal.h"
 #include "../../core/uma/uma_access_summary.h"
 #include "../../core/uma/uma_buffer_refresh.h"
@@ -195,6 +196,7 @@ inline pc_compat::test_runner::CaseResult RunP02UmaSummaryRefreshOracle(ID3D12De
 
     const auto mirrorVer = bridge.ReadMirrorMetadataVersion();
     const UINT64 bufEpoch = registry->BufferMutationEpoch();
+    const auto stOracleBegin = SnapshotUmaBufferRefreshStats();
 
     // Subtest 1: Zero-read summary skips in O(1).
     {
@@ -382,7 +384,7 @@ inline pc_compat::test_runner::CaseResult RunP02UmaSummaryRefreshOracle(ID3D12De
         }
     }
 
-    // Subtest 4: Fail-closed summaryFallbacks checks.
+    // Subtest 4: Fail-closed summaryFallbacks checks & disjoint attribution buckets.
     {
         auto makeValidSummary = [&]() {
             TableResourceAccessSummary s{};
@@ -408,14 +410,15 @@ inline pc_compat::test_runner::CaseResult RunP02UmaSummaryRefreshOracle(ID3D12De
             return s;
         };
 
-        auto checkFallback = [&](const TableResourceAccessSummary& s, UINT reqCount,
+        auto checkFallback = [&](const UmaBufferRefreshContext& testCtx,
+                                 const TableResourceAccessSummary& s, UINT reqCount,
                                  const char* label,
                                  UINT64 UmaBufferRefreshStats::*bucketField) -> bool {
             const auto b = SnapshotUmaBufferRefreshStats();
-            const bool handled = TryRefreshTableUmaBuffersFromSummary(ctx1, &bridge, &s, reqCount);
+            const bool handled = TryRefreshTableUmaBuffersFromSummary(testCtx, &bridge, &s, reqCount);
             const auto a = SnapshotUmaBufferRefreshStats();
-            return !handled && (a.summaryFallbacks > b.summaryFallbacks) &&
-                   (a.*bucketField > b.*bucketField) && label != nullptr;
+            return !handled && (a.summaryFallbacks == b.summaryFallbacks + 1ull) &&
+                   (a.*bucketField == b.*bucketField + 1ull) && label != nullptr;
         };
 
         // P02-B: non-buffer unresolved slots (hasDynamicOrUnresolvedSlot) must NOT poison
@@ -430,13 +433,13 @@ inline pc_compat::test_runner::CaseResult RunP02UmaSummaryRefreshOracle(ID3D12De
 
         auto sUnresBuf = makeValidSummary();
         sUnresBuf.hasUnresolvedBufferSrv = true;
-        if (!checkFallback(sUnresBuf, 4u, "unresolved-buf-srv",
+        if (!checkFallback(ctx1, sUnresBuf, 4u, "unresolved-buf-srv",
                            &UmaBufferRefreshStats::summaryFbUnresolvedBufSrv)) {
             return CaseResult::Fail("hasUnresolvedBufferSrv did not fail closed into summaryFbUnresolvedBufSrv");
         }
 
         auto sShort = makeValidSummary();
-        if (!checkFallback(sShort, 8u, "coveredSlotCount",
+        if (!checkFallback(ctx1, sShort, 8u, "coveredSlotCount",
                            &UmaBufferRefreshStats::summaryFbRangeShort)) {
             return CaseResult::Fail("Insufficient coveredSlotCount did not fail closed");
         }
@@ -446,21 +449,126 @@ inline pc_compat::test_runner::CaseResult RunP02UmaSummaryRefreshOracle(ID3D12De
             auto doomed = std::make_shared<int>(7);
             sExpired.backingLifetimes.push_back(doomed);
         }
-        if (!checkFallback(sExpired, 4u, "expired-weak",
-                           &UmaBufferRefreshStats::summaryFbMirrorEpoch)) {
-            return CaseResult::Fail("Expired backingLifetimes weak_ptr did not fail closed");
+        if (!checkFallback(ctx1, sExpired, 4u, "expired-weak",
+                           &UmaBufferRefreshStats::summaryFbBackingExpired)) {
+            return CaseResult::Fail("Expired backingLifetimes weak_ptr did not fail closed into summaryFbBackingExpired");
         }
 
         auto sStaleMirror = makeValidSummary();
         sStaleMirror.mirrorRecordsVersion = mirrorVer.records + 1ull;
-        if (!checkFallback(sStaleMirror, 4u, "stale-mirror",
+        if (!checkFallback(ctx1, sStaleMirror, 4u, "stale-mirror",
                            &UmaBufferRefreshStats::summaryFbMirrorEpoch)) {
             return CaseResult::Fail("Stale mirrorRecordsVersion did not fail closed");
         }
 
+        // forceRescan -> summaryFbForcedRescan + attrPlanInvalidExternalWrite;
+        // null resourceRegistry -> summaryFbInvalidContext.
+        auto sForce = makeValidSummary();
+        {
+            UmaBufferRefreshContext ctxForce = ctx1;
+            ctxForce.forceRescan = true;
+            const auto stF0 = SnapshotUmaBufferRefreshStats();
+            if (!checkFallback(ctxForce, sForce, 4u, "force-rescan",
+                               &UmaBufferRefreshStats::summaryFbForcedRescan)) {
+                return CaseResult::Fail("forceRescan did not fail closed into summaryFbForcedRescan");
+            }
+            const auto stF1 = SnapshotUmaBufferRefreshStats();
+            if (stF1.attrPlanInvalidExternalWrite <= stF0.attrPlanInvalidExternalWrite) {
+                return CaseResult::Fail("forceRescan summary fallback did not increment attrPlanInvalidExternalWrite");
+            }
+        }
+        {
+            UmaBufferRefreshContext ctxNoReg = ctx1;
+            ctxNoReg.resourceRegistry = nullptr;
+            if (!checkFallback(ctxNoReg, sForce, 4u, "null-registry",
+                               &UmaBufferRefreshStats::summaryFbInvalidContext)) {
+                return CaseResult::Fail("Null resourceRegistry did not fail closed into summaryFbInvalidContext");
+            }
+        }
+
+        // RefreshScannedTableUmaBuffers must NOT pre-filter unresolved/short summaries,
+        // so R128 summaryFallbacks and sub-buckets observe them on the table-scan path.
+        {
+            using Bridge = pc_compat::ScarlettDescriptorBridge;
+            constexpr UINT kSlots = 8u;
+            constexpr UINT kStride = static_cast<UINT>(sizeof(Bridge::CpuMirrorToken));
+            ScopedVirtualMem heapMem;
+            if (!heapMem.Allocate(SIZE_T{kSlots} * kStride)) {
+                return CaseResult::Fail("VirtualAlloc failed for RefreshScannedTableUmaBuffers lease test");
+            }
+            auto* const tokPtr = static_cast<Bridge::CpuMirrorToken*>(heapMem.ptr);
+            std::memset(tokPtr, 0, SIZE_T{kSlots} * kStride);
+            const SIZE_T visBase = reinterpret_cast<SIZE_T>(tokPtr);
+
+            Bridge::HeapOptions hOpts{};
+            hOpts.xboxCpu = {visBase, kStride};
+            hOpts.xboxGpu = {visBase, kStride};
+            hOpts.mirrorXboxCpu = true;
+            D3D12_DESCRIPTOR_HEAP_DESC hd{
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kSlots,
+                D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+            std::unique_ptr<Bridge::Heap> visHeap;
+            if (FAILED(bridge.CreateHeap(hd, hOpts, visHeap)) || !visHeap) {
+                return CaseResult::Fail("CreateHeap failed for R128 RefreshScannedTableUmaBuffers test");
+            }
+
+            // Slot 0: bogus LazySrv token -> ResolveGpuTableForTranslated(..., requireFullSpan=false)
+            // succeeds with hasUnresolvedBufferSrv == true on the lease summary.
+            tokPtr[0].magic = Bridge::kCpuMirrorTokenMagic;
+            tokPtr[0].kindAndGen = (1u << 4u) | Bridge::kCpuMirrorKindLazySrv;
+            tokPtr[0].view.recordId = 0x7FFFFFFFu;
+            tokPtr[0].view.encodedStride = 0u;
+            tokPtr[0].view.contentHash = 0x12345678ull;
+
+            D3D12_GPU_DESCRIPTOR_HANDLE dynGpu{};
+            ComPtr<Bridge::DynamicTableLease> unresLease;
+            if (FAILED(bridge.ResolveGpuTableForTranslated(
+                    visBase, 1u, dynGpu, nullptr, nullptr, nullptr, &unresLease, /*requireFullSpan=*/false)) ||
+                !unresLease || !unresLease->ResourceAccessSummary() ||
+                !unresLease->ResourceAccessSummary()->hasUnresolvedBufferSrv) {
+                return CaseResult::Fail("Failed to build lease with hasUnresolvedBufferSrv=true");
+            }
+            const auto stScanUnres0 = SnapshotUmaBufferRefreshStats();
+            static_cast<void>(cmdlist_binding_detail::RefreshScannedTableUmaBuffers(
+                ctx1, &bridge, visBase, 1u, nullptr, {},
+                unresLease->ResourceAccessSummary().get(), unresLease.Get()));
+            const auto stScanUnres1 = SnapshotUmaBufferRefreshStats();
+            if (stScanUnres1.summaryFallbacks <= stScanUnres0.summaryFallbacks ||
+                stScanUnres1.summaryFbUnresolvedBufSrv <= stScanUnres0.summaryFbUnresolvedBufSrv) {
+                return CaseResult::Fail("RefreshScannedTableUmaBuffers masked summaryFbUnresolvedBufSrv");
+            }
+
+            // Slot 1: valid buffer SRV with coveredSlotCount=1 requested with refreshCount=4 -> summaryFbRangeShort.
+            D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+            srvDesc.Format = DXGI_FORMAT_R32_TYPELESS;
+            srvDesc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+            srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            srvDesc.Buffer.FirstElement = 0ull;
+            srvDesc.Buffer.NumElements = static_cast<UINT>(kBufBytes / 4ull);
+            srvDesc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+            bridge.CreateShaderResourceView(bufA.Get(), &srvDesc, {visBase + kStride});
+
+            ComPtr<Bridge::DynamicTableLease> shortLease;
+            if (FAILED(bridge.ResolveGpuTableForTranslated(
+                    visBase + kStride, 1u, dynGpu, nullptr, nullptr, nullptr, &shortLease)) ||
+                !shortLease || !shortLease->ResourceAccessSummary() ||
+                shortLease->ResourceAccessSummary()->coveredSlotCount != 1u) {
+                return CaseResult::Fail("Failed to build 1-slot lease for summaryFbRangeShort test");
+            }
+            const auto stScanShort0 = SnapshotUmaBufferRefreshStats();
+            static_cast<void>(cmdlist_binding_detail::RefreshScannedTableUmaBuffers(
+                ctx1, &bridge, visBase + kStride, 4u, nullptr, {},
+                shortLease->ResourceAccessSummary().get(), shortLease.Get()));
+            const auto stScanShort1 = SnapshotUmaBufferRefreshStats();
+            if (stScanShort1.summaryFallbacks <= stScanShort0.summaryFallbacks ||
+                stScanShort1.summaryFbRangeShort <= stScanShort0.summaryFbRangeShort) {
+                return CaseResult::Fail("RefreshScannedTableUmaBuffers masked summaryFbRangeShort");
+            }
+        }
+
         // P02-B: advancing BufferMutationEpoch via an unrelated buffer registration must
         // re-peek bufA live and succeed with zero fallback, while a stale/bogus projected
-        // bindingToken fails closed into summaryFbRegEpoch.
+        // bindingToken fails closed into summaryFbBindingStale.
         auto sStaleReg = makeValidSummary();
         auto regExtra = registry->Register(memExtra.Address(), kBufBytes, bufExtra.Get());
         if (!regExtra.Valid()) {
@@ -480,9 +588,9 @@ inline pc_compat::test_runner::CaseResult RunP02UmaSummaryRefreshOracle(ID3D12De
             ResourceAccessFlagBits(ResourceAccessFlags::ReadSrv) |
             ResourceAccessFlagBits(ResourceAccessFlags::ProjectedBuffer) |
             ResourceAccessFlagBits(ResourceAccessFlags::ResolvedBacking));
-        if (!checkFallback(sBogusProj, 4u, "stale-proj-token",
-                           &UmaBufferRefreshStats::summaryFbRegEpoch)) {
-            return CaseResult::Fail("Stale projected bindingToken under advanced BufferMutationEpoch did not fail closed");
+        if (!checkFallback(ctx1, sBogusProj, 4u, "stale-proj-token",
+                           &UmaBufferRefreshStats::summaryFbBindingStale)) {
+            return CaseResult::Fail("Stale projected bindingToken under advanced BufferMutationEpoch did not fail closed into summaryFbBindingStale");
         }
     }
 
@@ -512,7 +620,159 @@ inline pc_compat::test_runner::CaseResult RunP02UmaSummaryRefreshOracle(ID3D12De
         }
     }
 
-    return CaseResult::Pass("P02 summary zero-read, coalescing, dedup, fail-closed, and deferred-write TLS verified");
+    // Subtest 6: A02 3-way BufferMutationEpoch invalidation attribution & R128 bucket sum invariant.
+    {
+        ScopedVirtualMem memUnrel;
+        ScopedVirtualMem memExtra2;
+        if (!memUnrel.Allocate(kBufBytes) || !memExtra2.Allocate(kBufBytes)) {
+            return CaseResult::Fail("VirtualAlloc failed for Subtest 6 buffers");
+        }
+        ComPtr<ID3D12Resource> bufUnrel;
+        ComPtr<ID3D12Resource> bufExtra2;
+        if (FAILED(pc_compat::translated_detail::CreateDefaultBuffer(device, kBufBytes, false, bufUnrel)) ||
+            FAILED(pc_compat::translated_detail::CreateDefaultBuffer(device, kBufBytes, false, bufExtra2))) {
+            return CaseResult::Fail("CreateDefaultBuffer failed for Subtest 6 buffers");
+        }
+        int listKeyStorage4 = 4;
+        const void* const listKey4 = &listKeyStorage4;
+        struct Subtest6Cleanup {
+            const void* lk;
+            ID3D12Resource* r1;
+            ID3D12Resource* r2;
+            ~Subtest6Cleanup() noexcept
+            {
+                ForgetUmaListRefs(lk);
+                ForgetUmaRefreshedBuffer(r1);
+                ForgetUmaRefreshedBuffer(r2);
+                pc_compat::GpuWrittenResourceTracker::Instance().ForgetResource(r1);
+                pc_compat::GpuWrittenResourceTracker::Instance().ForgetResource(r2);
+            }
+        } s6Clean{listKey4, bufUnrel.Get(), bufExtra2.Get()};
+
+        UmaBufferRefreshContext ctx4 = ctx1;
+        ctx4.listKey = listKey4;
+        ctx4.listIdentity = 8104ull;
+        ctx4.listGeneration = 1ull;
+        ctx4.listRecordingGeneration = 1ull;
+
+        const UINT64 curEp = registry->BufferMutationEpoch();
+        TableResourceAccessSummary attrSum{};
+        attrSum.summaryId = NextTableResourceAccessSummaryId();
+        attrSum.mirrorTopologyVersion = mirrorVer.topology;
+        attrSum.mirrorRecordsVersion = mirrorVer.records;
+        attrSum.mirrorHistoryVersion = mirrorVer.history;
+        attrSum.registryBufferMutationEpoch = curEp;
+        attrSum.coveredSlotCount = 4u;
+        attrSum.bufferReadCount = 2u;
+
+        BufferAccessEntry eRegA{};
+        eRegA.nativeBuffer = bufA.Get();
+        eRegA.bindingToken = regA.Token();
+        eRegA.titleBaseAddr = memA.Address();
+        eRegA.backingBytes = kBufBytes;
+        eRegA.byteOffset = 0ull;
+        eRegA.byteLength = 4096ull;
+        eRegA.relativeSlot = 0u;
+        eRegA.flags = static_cast<uint16_t>(
+            ResourceAccessFlagBits(ResourceAccessFlags::ReadSrv) |
+            ResourceAccessFlagBits(ResourceAccessFlags::ResolvedBacking));
+
+        BufferAccessEntry eUnreg2{};
+        eUnreg2.nativeBuffer = bufExtra2.Get();
+        eUnreg2.byteOffset = 0ull;
+        eUnreg2.byteLength = 4096ull;
+        eUnreg2.relativeSlot = 1u;
+        eUnreg2.flags = static_cast<uint16_t>(
+            ResourceAccessFlagBits(ResourceAccessFlags::ReadSrv) |
+            ResourceAccessFlagBits(ResourceAccessFlags::UnregisteredAtCapture));
+
+        attrSum.bufferEntries = {eRegA, eUnreg2};
+
+        // Warm summaryPlanCache, summaryDedup, and CmdListBindingCache at curEp.
+        if (!TryRefreshTableUmaBuffersFromSummary(ctx4, &bridge, &attrSum, 4u)) {
+            return CaseResult::Fail("Subtest 6 initial summary bind failed");
+        }
+
+        // 6a: Intra-list cpuCopyMutationEpoch change (listGeneration !=, listRecordingGeneration ==)
+        // must be attributed to attrDedupInvalidExternalWrite.
+        {
+            UmaBufferRefreshContext ctxExt = ctx4;
+            ctxExt.listGeneration = 2ull;
+            const auto b = SnapshotUmaBufferRefreshStats();
+            if (!TryRefreshTableUmaBuffersFromSummary(ctxExt, &bridge, &attrSum, 4u)) {
+                return CaseResult::Fail("Subtest 6a external-write summary bind failed");
+            }
+            const auto a = SnapshotUmaBufferRefreshStats();
+            if (a.attrDedupInvalidExternalWrite <= b.attrDedupInvalidExternalWrite) {
+                return CaseResult::Fail("Intra-list listGeneration bump did not increment attrDedupInvalidExternalWrite");
+            }
+            // Re-warm summaryDedup at listGeneration=1 for 6b.
+            if (!TryRefreshTableUmaBuffersFromSummary(ctx4, &bridge, &attrSum, 4u)) {
+                return CaseResult::Fail("Subtest 6a re-warm failed");
+            }
+        }
+
+        // 6b: Unrelated buffer registration advances BufferMutationEpoch without changing
+        // attrSum's bindings -> unrelated plan/dedup/listBind/repeeks/rescanBytes counters increment,
+        // while local counters stay unchanged.
+        auto regUnrel = registry->Register(memUnrel.Address(), kBufBytes, bufUnrel.Get());
+        if (!regUnrel.Valid()) {
+            return CaseResult::Fail("Subtest 6b unrelated buffer registration failed");
+        }
+        {
+            const auto b = SnapshotUmaBufferRefreshStats();
+            if (!TryRefreshTableUmaBuffersFromSummary(ctx4, &bridge, &attrSum, 4u)) {
+                return CaseResult::Fail("Subtest 6b unrelated-epoch summary bind failed");
+            }
+            const auto a = SnapshotUmaBufferRefreshStats();
+            if (a.attrPlanInvalidUnrelated <= b.attrPlanInvalidUnrelated ||
+                a.attrDedupInvalidUnrelated <= b.attrDedupInvalidUnrelated ||
+                a.attrListBindInvalidUnrelated <= b.attrListBindInvalidUnrelated ||
+                a.attrRegRepeeksUnrelated <= b.attrRegRepeeksUnrelated ||
+                a.attrUnrelatedRescanBytes < b.attrUnrelatedRescanBytes + 4096ull ||
+                a.attrPlanInvalidLocal != b.attrPlanInvalidLocal ||
+                a.attrDedupInvalidLocal != b.attrDedupInvalidLocal) {
+                return CaseResult::Fail("Subtest 6b unrelated BufferMutationEpoch invalidation attribution mismatch");
+            }
+        }
+
+        // 6c: Local buffer mutation (registering previously UnregisteredAtCapture bufExtra2)
+        // changes rebuilt plan spans -> attrPlanInvalidLocal & attrDedupInvalidLocal increment.
+        auto regExtra2 = registry->Register(memExtra2.Address(), kBufBytes, bufExtra2.Get());
+        if (!regExtra2.Valid()) {
+            return CaseResult::Fail("Subtest 6c local buffer registration failed");
+        }
+        {
+            const auto b = SnapshotUmaBufferRefreshStats();
+            if (!TryRefreshTableUmaBuffersFromSummary(ctx4, &bridge, &attrSum, 4u)) {
+                return CaseResult::Fail("Subtest 6c local-mutation summary bind failed");
+            }
+            const auto a = SnapshotUmaBufferRefreshStats();
+            if (a.attrPlanInvalidLocal <= b.attrPlanInvalidLocal ||
+                a.attrDedupInvalidLocal <= b.attrDedupInvalidLocal) {
+                return CaseResult::Fail("Subtest 6c local BufferMutationEpoch invalidation did not increment local counters");
+            }
+        }
+    }
+
+    const auto stOracleEnd = SnapshotUmaBufferRefreshStats();
+    const UINT64 fbTotalDelta = stOracleEnd.summaryFallbacks - stOracleBegin.summaryFallbacks;
+    const UINT64 fbBucketSumDelta =
+        (stOracleEnd.summaryFbUnresolvedBufSrv - stOracleBegin.summaryFbUnresolvedBufSrv) +
+        (stOracleEnd.summaryFbForcedRescan - stOracleBegin.summaryFbForcedRescan) +
+        (stOracleEnd.summaryFbRangeShort - stOracleBegin.summaryFbRangeShort) +
+        (stOracleEnd.summaryFbRegEpoch - stOracleBegin.summaryFbRegEpoch) +
+        (stOracleEnd.summaryFbMirrorEpoch - stOracleBegin.summaryFbMirrorEpoch) +
+        (stOracleEnd.summaryFbTlsCache - stOracleBegin.summaryFbTlsCache) +
+        (stOracleEnd.summaryFbInvalidContext - stOracleBegin.summaryFbInvalidContext) +
+        (stOracleEnd.summaryFbBindingStale - stOracleBegin.summaryFbBindingStale) +
+        (stOracleEnd.summaryFbBackingExpired - stOracleBegin.summaryFbBackingExpired) +
+        (stOracleEnd.summaryFbForgetOrReset - stOracleBegin.summaryFbForgetOrReset);
+    if (fbTotalDelta != fbBucketSumDelta) {
+        return CaseResult::Fail("R128 summaryFallbacks does not equal exact sum of all 10 summaryFb* buckets");
+    }
+
+    return CaseResult::Pass("P02 summary zero-read, coalescing, dedup, fail-closed, deferred-write TLS, and A02/R128 attribution verified");
 }
 
 // R09 Oracle:

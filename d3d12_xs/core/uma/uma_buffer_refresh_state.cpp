@@ -4078,6 +4078,29 @@ UmaBufferRefreshStats SnapshotUmaBufferRefreshStats() noexcept
     s.summaryFbRegEpoch = g_stats.summaryFbRegEpoch.load(std::memory_order_relaxed);
     s.summaryFbMirrorEpoch = g_stats.summaryFbMirrorEpoch.load(std::memory_order_relaxed);
     s.summaryFbTlsCache = g_stats.summaryFbTlsCache.load(std::memory_order_relaxed);
+    s.summaryFbInvalidContext = g_stats.summaryFbInvalidContext.load(std::memory_order_relaxed);
+    s.summaryFbBindingStale = g_stats.summaryFbBindingStale.load(std::memory_order_relaxed);
+    s.summaryFbBackingExpired = g_stats.summaryFbBackingExpired.load(std::memory_order_relaxed);
+    s.summaryFbForgetOrReset = g_stats.summaryFbForgetOrReset.load(std::memory_order_relaxed);
+    s.summarySpanRefreshFailed = g_stats.summarySpanRefreshFailed.load(std::memory_order_relaxed);
+    s.summaryPlanHits = g_stats.summaryPlanHits.load(std::memory_order_relaxed);
+    s.summaryPlanMisses = g_stats.summaryPlanMisses.load(std::memory_order_relaxed);
+    s.tablePlanHits = g_stats.tablePlanHits.load(std::memory_order_relaxed);
+    s.tablePlanMisses = g_stats.tablePlanMisses.load(std::memory_order_relaxed);
+    s.rootVaCacheHits = g_stats.rootVaCacheHits.load(std::memory_order_relaxed);
+    s.rootVaCacheMisses = g_stats.rootVaCacheMisses.load(std::memory_order_relaxed);
+    s.attrDedupInvalidExternalWrite = g_stats.attrDedupInvalidExternalWrite.load(std::memory_order_relaxed);
+    s.attrDedupInvalidLocal = g_stats.attrDedupInvalidLocal.load(std::memory_order_relaxed);
+    s.attrDedupInvalidUnrelated = g_stats.attrDedupInvalidUnrelated.load(std::memory_order_relaxed);
+    s.attrPlanInvalidExternalWrite = g_stats.attrPlanInvalidExternalWrite.load(std::memory_order_relaxed);
+    s.attrPlanInvalidLocal = g_stats.attrPlanInvalidLocal.load(std::memory_order_relaxed);
+    s.attrPlanInvalidUnrelated = g_stats.attrPlanInvalidUnrelated.load(std::memory_order_relaxed);
+    s.attrListBindInvalidLocal = g_stats.attrListBindInvalidLocal.load(std::memory_order_relaxed);
+    s.attrListBindInvalidUnrelated = g_stats.attrListBindInvalidUnrelated.load(std::memory_order_relaxed);
+    s.attrRegRepeeksTotal = g_stats.attrRegRepeeksTotal.load(std::memory_order_relaxed);
+    s.attrRegRepeeksUnrelated = g_stats.attrRegRepeeksUnrelated.load(std::memory_order_relaxed);
+    s.attrPlanRescanBytes = g_stats.attrPlanRescanBytes.load(std::memory_order_relaxed);
+    s.attrUnrelatedRescanBytes = g_stats.attrUnrelatedRescanBytes.load(std::memory_order_relaxed);
     return s;
 }
 
@@ -4094,7 +4117,9 @@ bool FormatUmaBufferRefreshTelemetry(char* outBuf, size_t outBufBytes) noexcept
         "skip(ww=%llu wwDirty=%llu gpuOnly=%llu roClean=%llu roFault=%llu hash=%llu memo=%llu lCache=%llu gpuWr=%llu zero=%llu) "
         "opt(lazy=%llu/%llu radixKB=%.1f) "
         "dsMarks=%llu tbl(scans=%llu bufSrvs=%llu) bindless(scans=%llu bufSrvs=%llu) err=%llu "
-        "tableOpt(memo=%llu dedup=%llu spans=%llu) sum(dedup=%llu first=%llu zero=%llu fb=%llu[unres=%llu force=%llu short=%llu reg=%llu mir=%llu tls=%llu])",
+        "tableOpt(memo=%llu dedup=%llu spans=%llu) sum(dedup=%llu first=%llu zero=%llu sFail=%llu "
+        "fb=%llu[unres=%llu force=%llu short=%llu reg=%llu mir=%llu tls=%llu ctx=%llu bind=%llu exp=%llu fgt=%llu]) "
+        "planAttr(hm=%llu/%llu,%llu/%llu,%llu/%llu d=%llu/%llu/%llu p=%llu/%llu/%llu lb=%llu/%llu pk=%llu/%llu rb=%llu/%llu)",
         static_cast<unsigned long long>(s.calls),
         static_cast<unsigned long long>(s.uploadHeapSyncs),
         static_cast<double>(s.uploadHeapBytes) / kMiB,
@@ -4125,13 +4150,36 @@ bool FormatUmaBufferRefreshTelemetry(char* outBuf, size_t outBufBytes) noexcept
         static_cast<unsigned long long>(s.summaryDedupHits),
         static_cast<unsigned long long>(s.summaryFirstBinds),
         static_cast<unsigned long long>(s.summaryZeroReadSkips),
+        static_cast<unsigned long long>(s.summarySpanRefreshFailed),
         static_cast<unsigned long long>(s.summaryFallbacks),
         static_cast<unsigned long long>(s.summaryFbUnresolvedBufSrv),
         static_cast<unsigned long long>(s.summaryFbForcedRescan),
         static_cast<unsigned long long>(s.summaryFbRangeShort),
         static_cast<unsigned long long>(s.summaryFbRegEpoch),
         static_cast<unsigned long long>(s.summaryFbMirrorEpoch),
-        static_cast<unsigned long long>(s.summaryFbTlsCache));
+        static_cast<unsigned long long>(s.summaryFbTlsCache),
+        static_cast<unsigned long long>(s.summaryFbInvalidContext),
+        static_cast<unsigned long long>(s.summaryFbBindingStale),
+        static_cast<unsigned long long>(s.summaryFbBackingExpired),
+        static_cast<unsigned long long>(s.summaryFbForgetOrReset),
+        static_cast<unsigned long long>(s.summaryPlanHits),
+        static_cast<unsigned long long>(s.summaryPlanMisses),
+        static_cast<unsigned long long>(s.tablePlanHits),
+        static_cast<unsigned long long>(s.tablePlanMisses),
+        static_cast<unsigned long long>(s.rootVaCacheHits),
+        static_cast<unsigned long long>(s.rootVaCacheMisses),
+        static_cast<unsigned long long>(s.attrDedupInvalidExternalWrite),
+        static_cast<unsigned long long>(s.attrDedupInvalidLocal),
+        static_cast<unsigned long long>(s.attrDedupInvalidUnrelated),
+        static_cast<unsigned long long>(s.attrPlanInvalidExternalWrite),
+        static_cast<unsigned long long>(s.attrPlanInvalidLocal),
+        static_cast<unsigned long long>(s.attrPlanInvalidUnrelated),
+        static_cast<unsigned long long>(s.attrListBindInvalidLocal),
+        static_cast<unsigned long long>(s.attrListBindInvalidUnrelated),
+        static_cast<unsigned long long>(s.attrRegRepeeksTotal),
+        static_cast<unsigned long long>(s.attrRegRepeeksUnrelated),
+        static_cast<unsigned long long>(s.attrPlanRescanBytes),
+        static_cast<unsigned long long>(s.attrUnrelatedRescanBytes));
     if (n < 0 || static_cast<size_t>(n) >= outBufBytes) {
         outBuf[0] = 0;
         return false;
