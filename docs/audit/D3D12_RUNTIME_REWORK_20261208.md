@@ -197,7 +197,7 @@ ABI 边界：本机 GDKX 261000 Gen9 可核 `Signal2X/SignalX` 签名；现行�
 
 ### 2026-12-09：活跃缺陷与兼容差异（不列已验收修复）
 
-本地参考 LARP `9b3d8db`。下表只列未做完的独立事项。共 **40 项可行动缺陷/兼容差异或诊断错误**：实机复现 2 项、源码定位 38 项；另列 3 个优化机会、一个探针覆盖缺口与一个输入契约待证项，不并入 40。共用 C01–C06 对应的是上层任务，不重复计数。室内光照与 Device Hung 不从源码类比直接建立因果。
+本地参考 LARP `9b3d8db`。下表只列未做完的独立事项。共 **38 项可行动缺陷/兼容差异或诊断错误**：实机复现 2 项、源码定位 36 项；另列 3 个优化机会、一个探针覆盖缺口与一个输入契约待证项，不并入 38。共用 C01–C06 对应的是上层任务，不重复计数。室内光照与 Device Hung 不从源码类比直接建立因果。
 
 表一为已追到触发条件的源码对照，并无相应游戏归因；表二显式标证据。小实验先用已有正向 CPU/真实 D3D12 oracle；性能与内存只用 FSR Off 例程，游戏只在确需画面/稳定性时进入。
 
@@ -246,8 +246,6 @@ ABI 边界：本机 GDKX 261000 Gen9 可核 `Signal2X/SignalX` 签名；现行�
 | P14-HdrWhite / 源码 | HDR10 手动合成 SDR UI 的 `kSdrWhiteNits` 固定 200；[Microsoft 的 reference white](https://learn.microsoft.com/en-us/windows/win32/direct3darticles/high-dynamic-range#match-your-apps-reference-white-to-the-os-sdr-reference-white-level)允许跟随系统或应用提供用户值，LARP `hdr.rs/planes.rs` 有独立配置。差的是 UI 的绝对亮度，不是 HDR color-space 缓存或 Studio levels。 | 外部合规测试 fixture 分别注入两种已知 SDR 白参考，黑 HDR 底的白 SDR 覆盖应输出相应 PQ 值；不改用户现实屏幕/设置。 |
 | PROBE-ColorSpace / 源码 | `scarlett_present_capture.h` 的 P2 录制保留 DXGI 格式、不锁存实际输出色彩空间；合法 10-bit Full SDR 和 HDR10 PQ 若 RGB 码相同会生成同灰 BMP，但其物理亮度含义不同。新版 P2 元数据已锁存 presenter 当时配置的 output route、HDR 标记及预览含义，旧无字段的工件仍 unknown。室内证据仅是 SDR，不能当原生 HDR 转换验收。 | 录制时记录确切 native colorspace 和预览口径，不添加 GPU Copy；同字节分别带两种合法色彩空间，旧缺字段保持 unknown，不用当前输出猜过去。 |
 | H04c-PlaceFreeMetadata / 源码 | `srv_backing_uma_texture_pools.cpp::PlacedPoolHeap::Free` 若插入 `freeSpans` 失败，会吞错误，仍扣减实际 live bytes 并通知 `ReleaseStreamedHeapSpan`。所以活租约计数可正常下降，但仍存活的父堆内，该洞不在 allocator 可用区间；由 total 减 taken 得到的预算 free 仍包含它。该问题不等同于 H04a2 独立 committed 归属，也不代表会重叠分配；未观察实际元数据分配失败。 | 未来先用纯账目/slot 状态检查分别保存 live、可重用和暂不可用字节；对照普通相邻合并及真正空父堆能退休，再验证正常资源分配。不用实机内存压力诱发故障。 |
-| H13-PageDirChargeOwner / 源码已改，回归暂停 | GPU directory 的 DEFAULT 原生缓冲在 `scarlett_translated_page_directory.cpp::MaterializeLocked` 成功时记当时的 Bind/Card 和 PageDir；旧 Shutdown 又读当前全局 budget，并在目录缓冲真正最后原生释放之前撤账。A 到 B 的正常设备切换可将退账指向 B 或漏掉 A。不等于 H04b 的上传/读回 staging。已静态改为在原生 backing 采用时挂已有计费 tag，不再 Shutdown 按新 primary 手动退账；未执行正常 COM/H13 用例。 | 用原目录原生对象留一份正常 COM、切另一个已独立记账的预算，按原生对象生命周期核对 A 保留再归零、B 不动；不人为制造 OOM、不推导游戏显存差额。 |
-| H14-PageDirDiagPrimary / 源码已改，回归暂停 | `device_fast_state.cpp` 配置后将该目录登记为全局诊断 primary，旧逻辑在 A 结束时却无条件清空，可能删去随后已登记的仍活 B。唯一生产读取是 `cmdlist_telemetry.cpp`；不会据此称 B 的页表/GPU 已丢失。已静态改为仅清空同一控制块的当前 owner，正常 A/B CPU 门禁暂停未跑。 | 两个正常目录用 CPU 验证先设 A，再设 B，正常停止 A 保留 B，停止当前 B 才清理；不把选诊断 owner 当资源预算、主设备线路或光照因果。 |
 | H15-HeapCandidateRank / 源码已改，回归暂停 | `PlacedUmaTextureHeapPool::TryCreatePlacedTexture` 的旧 inline sort 比较每次都读取变化中的 usedBytes，Allocate/Free 使用各 heap 自己的锁，与同一原子读写并存不保证排序比较固定。现每候选先采样，真实 fit 仍在锁内重验；未复现驱动故障，不宣称性能。 | 后续可按新小 CPU selector 验固定键/相等元素，另做普通置位回归，保 64 inline、overflow 与原生命周期，不制造旧竞争。这轮未运行。 |
 | PSO-DiagPrimary / 源码已改，回归暂停 | `device_fast_state.cpp` 后配设备 B 发布 weak library/compiler，旧 A 退出曾能清掉它，包括 A 没发布过的情况。受影响的是 cmdlist 遥测和 `NotifyPresentFrameEnd` 约每 5 秒条件调用的 `library->TrimIdleState(false)`，不是停掉编译；独立 prefetched/worker 修剪不受这一判词控制。现只在同一个 mutex 且两项 control-block 均匹配时清理。 | 正常 CPU A→B、更老 A/无发布旧 A 不清 B、当前 B 才清；检查空 pair/过期 weak 不误删不同 owner。源码静态验收，未启动设备或测游戏性能。 |
 | OBS-BarrierTraceRegistration / 源码 | `d3d12_xs_exports.cpp` 在包装设备/原生接口分流前，每次在 `PC_COMPAT_D3D12_TRACE_BARRIER_ORIGIN` 且 InfoQueue1 可用时注册回调，成功 cookie 未保留。[同适配器可复用原生设备](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-d3d12createdevice)，[多个 InfoQueue 回调依次执行](https://devblogs.microsoft.com/directx/d3d12-debug-layer-message-callback/)。重复注册可使同一消息多占采样额度，不是 barrier 执行错误。 | 按原生设备身份绑定注册与回收，覆盖两条返回路径，不以进程 once 或只比 LUID 代替所有权。以后用同设备两次正常创建和受控 InfoQueue 应用消息验单次采样；不影响其他注册。 |
@@ -357,6 +355,14 @@ ABI 边界：本机 GDKX 261000 Gen9 可核 `Signal2X/SignalX` 签名；现行�
 
 - **PSO owner** `bbea032`：只收口同一 weak pair 的 compare-and-clear；新设备、空或过期 owner 不被旧设备误清。原来的 cmdlist telemetry、Present idle 修剪与 worker 生命周期保留，标为待运行验证。
 - **呈现证据待案**：普通两层 HDR 可以在 host 把 B 提为实际 P0，原始确认 token 顺序不变；不使用不存在的 P0 标记为旧样本补证，当前无对应 HDR 游戏复现。P10/scRGB 与 P14/参考白、室内闪烁及 Windows 141 均未在本批修复或重跑。
+
+### 2026-12-09 11:32（北京时间）：恢复定向正向验收，未启动游戏
+
+- [隔离生产 DLL 重链与导入/导出回执](../../../vicebox/runner/build/dot_sol_nominal_gates_20261209_1127/full-link-receipt.json)：提交 `2631977` 只叠 `437b889` 的 exact Graphics TU，DLL `FD9B5EE2…`；不含原 40 条工作区改动或 P0 v2。FSR Off，未部署、未开游戏、未跑 Demo。本批只选 4 个普通 case，各 1/1，无跳过或阻塞。
+- **H13-PageDirChargeOwner 已在对应范围验收。** [原生 case](../../../vicebox/runner/build/dot_sol_nominal_gates_20261209_1127/gate-logs/h13-native-owner.log) 在 RTX 4070 Laptop 创建两个普通 64 KiB DEFAULT 资源，不提交命令。A 停止而另一份 COM 仍保持时 A 与 B 都有账；最后释放 A 后，A 的 Bind/Card 和 PageDir 都归零，B 仍是 65536/65536；释放 B 才归零。关闭原生 backing 归属这一项，不作为完整游戏页表、异常设备或实际游戏显存结论。
+- **H14-PageDirDiagPrimary 已在对应范围验收。** [CPU case](../../../vicebox/runner/build/dot_sol_nominal_gates_20261209_1127/gate-logs/h14-primary-owner.log) 显示旧 A 停止保 B，B 停止才清当前诊断主目录。不代表 GPU 目录或多设备渲染均验证。
+- **R37** `437b889`：只复用 post-success 两处不可变 plan 的 Graphics UAV 分类；`incompleteTableAccess` 在原判断处仍读取，实际 Barrier、发布、GPU 写跟踪和 flags 保持。[同输入语义对照](../../../vicebox/runner/build/dot_sol_nominal_gates_20261209_1127/r37parity-build.log) 6 种合法 metadata × 3 个 binding completeness 状态共 18/18 等价，[PCSH 定向 CPU](../../../vicebox/runner/build/dot_sol_nominal_gates_20261209_1127/r37-graphics-resource-access.log) 1/1；另有生产重链。未执行原生 Draw/ExecuteIndirect workload，不能推导 FPS 或闭原生 R37。
+- **P0 v2** 不在这次生产档案。第一版离线用例报告 9 通过、1 项测试代码 `NameError`，修正后需按新精确源码另跑；不覆盖现有原生 HDR capture、C05、P11b。
 
 ## 2. 正确性任务（先于激进性能改动）
 

@@ -132,6 +132,12 @@
 - **队列编译路径** `c50100c`：生产 queue submission 包装层在进入 `__has_include` 前已无条件引入同一份 access-summary 头，故删除旧 fallback 外壳；实际头、数据形状及提交实现不变。
 - **R37 留待正规验收**：按当前可达源码，每笔成功 direct 或每个成功 indirect chunk 在收尾的 Decay、Invalidate、Mark 合计 5–10 次纯 metadata 分类；是源码调用数，不是实测。最窄回收只复用不可变 plan 分类，继续在原判断读取 `incompleteTableAccess`，不缓存跨 chunk、计划或调用。需同输入 CPU/正常提交 A/B 后才改；无测试不触发布、barrier 或资源所有权。R39 的分片/释放同样不在静态暂停下重构。
 
+### 2026-12-09 11:32（北京时间）：恢复定向正向 CPU 与原生寿命验收
+
+- **R37** `437b889`：两处 post-success 分类复用；每个成功 Direct 或 Indirect chunk 的该收尾链源码分类数由 5–10 降为 3，前序计算与 Indirect admission 不计，实际运行开销未测。[定向 1/1、18 个同输入状态对照](../../../vicebox/runner/build/dot_sol_nominal_gates_20261209_1127/r37parity-build.log) 及 [生产 DLL 重链](../../../vicebox/runner/build/dot_sol_nominal_gates_20261209_1127/full-link-receipt.json) 已核验；保留真实 Draw/Indirect 与 Demo 验收，不从计划移除此行。
+- **R71** [预算 CPU 1/1](../../../vicebox/runner/build/dot_sol_nominal_gates_20261209_1127/gate-logs/r71-budget-cpu.log)：实际 SmoothColdTrimPlan、正常预算采样及输出；未覆盖真实显存压线和实际纹理回收。**R38** [Alias CPU 1/1](../../../vicebox/runner/build/dot_sol_nominal_gates_20261209_1127/gate-logs/r38-alias-cpu.log) 只过相邻 placement 规则，不证明原生以同 VA 重建或 ABA。
+- **R66/R67** 的原两个 CPU A/B 与当前 `uma_buffer_refresh.cpp` 同一已提交内容，现生产成功重链。R66 仍缺实际 XMem/non-XMem 字节，R67 仍未验证真的 write-combine 映射。R40/R41/R72/R74 不用相关 TU 编译代替其原生回归。H13/H14 的专项已验收，证据见[运行时审计](D3D12_RUNTIME_REWORK_20261208.md)。冻结原工作区清理计划；本轮没有关掉任何 R 行。
+
 ## 1. 状态与优先级
 
 | 状态 | 含义 |
