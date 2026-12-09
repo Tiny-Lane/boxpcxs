@@ -1,10 +1,12 @@
 # D3D12 运行时正确性与性能改造计划
 
-- 日期：2026-12-08 22:53（项目机器 UTC+08:00）。
-- 基线：BoxPCXS `1b8f3e4` / 生产改动 `3137064`，另有正在开发的 Step 2c 后续工作区差异；ViceBox `b0a1097`；本地 LARP `9b3d8db`、Foxhound `5e44415`。
+- 初版：2026-12-08 22:53（项目机器 UTC+08:00）。
+- 初版基线：BoxPCXS `1b8f3e4` / 生产改动 `3137064`，另有正在开发的 Step 2c 后续工作区差异；ViceBox `b0a1097`；本地 LARP `9b3d8db`、Foxhound `5e44415`。
 - 范围：D3D12、XMem backing/资源身份、Descriptor、UMA、Barrier、队列、readback、HWRT 宿主资源、Present/FSR 的运行时集成。**暂不修改游戏 Shader 转译器、现用 PCSH 绑定 ABI、Shader Pack 或游戏内容。** 内部 GPU 辅助 pass 的调整也须独立证明正确性；涉及 ABI 变化的长期方案留待单独批准。
 - 状态：本文件为实施计划，所有新增任务默认 OPEN；“已有”指现行源码已具备的基础设施，不视为新任务完成。冗余删除、测试重组、历史兼容及全量门禁的既有 ID 仍由 [冗余审计](REDUNDANCY_AUDIT_20261208.md) 维护，本文件不重复编号这些工作。
 - 许可：LARP 与 Foxhound 为 GPLv3 系列许可，BoxPCXS 为 Apache-2.0。仅参考行为契约、设计和公开接口，独立实现；不直接复制参考源码。参考工程均未执行本机同场景性能测试。
+
+**当前验收分工（2026-12-09）**：性能和内存以确定性 Voxel Demo 衡量；真实游戏只验画面和运行正确性。两者均显式 FSR Off，下方旧 FSR/R34 游戏对照仅是故障历史。当前可复跑的冻结基线见 §1 的 03:10 条目。
 
 ## 1. 实机基线与当前阻塞
 
@@ -34,6 +36,112 @@ Step 2b 的整体平均帧时间 889 ms，GPU frame span 894.29 ms，按命令�
 | Alias copy | 1467 | 0 |
 
 两段画面并非完全同一镜头/工作负载，不据此断言某一模块造成回归；应使用固定帧序列、命令/资源访问量及 CPU/GPU 耗时归一化。Step 2b 全程 24709968 次 UMA refresh、23228464 次 memo skip、43702637 次 Buffer SRV 扫描、1399864 次动态描述符分配、mutGenReuse=0。首要目标是减少高频重复工作和等待，不再只追求复制字节下降。
+
+### 2026-12-09 00:45 复核：性能尾部仍未收口（UTC+08:00）
+
+源码 `e1aa8a6` 已整合 Barrier/提交/测试重组；下表来自运行目录 `../vicebox/runner/build/verify_{p00_step2d,wave_ab}_{release,profile}_320s` 的 `playtest_report.json`。Wave 产物指纹是 base `d0278a0` + 当时 50 处工作区差异、DLL `1A8BC0AB…`，与后来 main 四个提交分开验收。Release 的 `strict_gate_receipt.log` 是 14 suite、224/224、0 fail/skip/blocked；未来按当前 HEAD 与产物 SHA 重新建档。
+
+| 320 s 运行 | 3D 帧 | 平均帧时间 | P99 |
+|---|---:|---:|---:|
+| Step 2D Release | 228 | 995.24 ms | 2724.23 ms |
+| Wave A+B Release | 233 | 971.01 ms | 3960.23 ms |
+| Step 2D Profile | 252 | 916.38 ms | 2226.04 ms |
+| Wave A+B Profile | 195 | 1121.33 ms | 3801.08 ms |
+
+四轮均按时限退出，0 崩溃、0 CmdList record/Close 失败。Release 均值略降但 P99 升约 45%，Profile 均值升约 22%、P99 升约 71%。帧数与工作量不同，不能把差异全部归因于某模块或把 Profile 当 Release；同一镜头按相同 draw/dispatch 量配对，再以 ETW/PIX 的 CPU exclusive、等待重叠、GPU 实测确认。阶段计时可能嵌套或并行，不相加推算帧时间。
+
+实际查看 Wave Profile `capture/frame_000181_p0.bmp`：角色、发丝、室内与阳光可见；另一个桌面采集 `shot3d_0116.png` 是纯白窗面，不能作为 GPU 画面证据。保留 C05：用同一画面时点的 GPU P0/P1/P2、曝光、历史帧与对照画面验收。新 `tests/rendering/depth_twins_and_pso_indirect.cpp` 的 pending PSO 拒绝是负向断言，不代替成功 ExecuteIndirect 的正向几何输出。
+
+下一轮优先做三组单变量对照：
+
+1. **Alias 空规划**：已有真实 copy 与 zero-copy 区分；按 early-skip、真实 copy、shadow overlap、mapping generation 变化分桶计时。仅在同物理身份、代次和所有权有证据时前置 skip；保留真实 alias/写回及旧在途 list oracle。
+2. **UMA/descriptor 慢路**：P01 已有 12 类 descriptor 复用失败计数；按每千次绑定报告触发和 CPU self time。P02 工作树已分别计数强制 rescan、未解析 SRV、范围不足、registry、mirror 和 TLS 回退，并改用 lease-aware mirror 校验及更细的 registry 失效验证。用同指纹构建验证 remap、旧 lease、跨队列生命周期，再比较各桶与新增原子计数的 self time。参考 LArp `watch.rs::ask_once` 合并重复查询，不跳过 dirty/alias 检查。
+3. **Barrier/P04**：合批对不同资源最坏可出现二次比较。工作树已有可选比较计数；用同指纹产物观察批大小 P95/P99、比较次数与 CPU self time，再决定是否为大批建索引；保留 global UAV、alias、split 及顺序边界。
+
+ABI 边界：本机 GDKX 261000 Gen9 可核 `Signal2X/SignalX` 签名；现行为守序地转发完整 PC queue fence，不等同于 Xbox 部分流水级 signal，可作为有记录的降级，待判断是否多等。只允许经实际调用与结果证据确认非关键的 mock；barrier、GPU 完成、资源所有权及 descriptor 可见性不得以“返回成功”代替契约。[微软资源屏障](https://learn.microsoft.com/en-us/windows/win32/direct3d12/using-resource-barriers-to-synchronize-resource-states) · [描述符表生命周期](https://learn.microsoft.com/en-us/windows/win32/direct3d12/advanced-use-of-descriptor-tables) · [Fence GetCompletedValue](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12fence-getcompletedvalue)。
+
+### 2026-12-09 第二次复查（北京时间）
+
+- HEAD 仍为 `e1aa8a6`，工作树仍在构建，暂无能与本轮源码一一对应的新增 320 秒同场景产物；旧 Wave 门禁和帧时间不能替代本轮验收。
+- **C03 / P0：FFX 外部 Pass 恢复错误未传播。** `amd_fidelityfx_xbox/ffx_xbox_runtime.cpp:3045` 等六处丢弃 `EndExternalPassResources()` 的 HRESULT，scratch copy 甚至仍增加成功计数并返回。`core/cmdlist/cmdlist_barriers_queries.cpp:4740–4762,4825+` 的混合子资源恢复可能失败，作用域仍清理。静态确认，尚未观察到对应画面错误。验收：注入恢复失败，确认 FFX 不报成功且不提交状态已不可信的命令列表；另做混合 mip 状态的 GPU 回读正向用例。
+
+### 2026-12-09 01:35（北京时间）：Wave C B2 实机
+
+- [Release 报告](../../../vicebox/runner/build/verify_wave_c_b2_release_320s/playtest_report.json) · [Profile 报告](../../../vicebox/runner/build/verify_wave_c_b2_profile_320s/playtest_report.json) · [指纹](../../../vicebox/runner/build/verify_wave_c_b2_profile_320s/build_fingerprint.json) · [门禁](../../../vicebox/runner/build/verify_wave_c_b2_profile_320s/strict_gate_receipt.log)。两轮 320 秒正常超时，0 崩溃、0 CmdList record/Close 失败。共享 DLL `C71B63C0…CCD954`，以 `e1aa8a6` 为基线并带 35 个未提交改动，不等于干净 HEAD 或后续清理版。两个模式用同一个构建及门禁记录：14 suites、284/284（0 失败、跳过、阻塞），Xbox ABI/host entry 通过；PCSH pack `61399985…750CD` 与 A+B 一致。
+- **Release**：3D 233 → 200 帧，均值 971.01 → 1145.10 ms（+17.9%），P99 3960.23 → 2764.99 ms（−30.2%）。**Profile**：195 → 155 帧，均值 1121.33 → 1460.59 ms（+30.3%），P99 3801.08 → 4924.38 ms（+29.6%），每帧 GBuffer draw 约 3020 → 3022。两个模式不能交叉比较。DXGI 本地峰值分别 7021.7 / 6734.0 MiB，进程私有提交采样峰值约 15.75 / 15.26 GiB（Release / Profile）；不是显存 OOM 证据。
+- Profile Present 无阻塞，调用均值 0.56 ms；GPU 时间戳帧跨度 1137 → 1451 ms，但 GPU 活跃 353 → 367 ms。优先用等量提交配对查 CPU 录制、提交供给/同步空档，不把整个 GPU 跨度当 shader 自耗。Alias 两轮均为 0 copy，Profile C B2 累计规划 22.16 s（mapping-generation 桶 19.02 s），优先看查询和重验路径；不能将嵌套计时相加估算收益。
+- 两轮的桌面 3D 截图都是纯色，不能用于验收。直接检查 Profile GPU P0：`frame_000121_p0.bmp` 可见人物发辫、衣物和室内光照；`frame_000145_p0.bmp` 是明显模糊帧。同一编号 P0/P2 的 SHA-256 完全相同、P1 黑，不是三个独立成功样本；缺匹配的历史与 Xbox 对照，不能据此认定画面已正确或把模糊归因 FFX。C03 GPU 正向的混合深度和状态恢复用例通过；运行 FSR dispatch 错误 0（Release 182 / Profile 139 次 SDK 成功），但仍不覆盖恢复失败传递，C03 保留。
+
+### 2026-12-09 02:37（北京时间）：Step 3 B3 接手基线
+
+- [Profile 报告](../../../vicebox/runner/build/verify_step3_b3_profile_320s/playtest_report.json) · [Device Removed 记录](../../../vicebox/runner/build/verify_step3_b3_profile_320s/device_removed_trap.txt) · [排队诊断](../../../vicebox/runner/build/verify_step3_b3_profile_320s/telemetry.txt.dred.txt) · [Release v2](../../../vicebox/runner/build/verify_step3_b3_release_320s_v2/playtest_report.json)。B3 DLL `DBEC436AE8…`、Shader Pack `CAE0BCC382…`，与 B2 不是同一包。对应 14 suites、285/285 通过，不能替代实际游戏。
+- **C01 重新打开。** Profile 于 123.797 s、63 个 3D 帧退出；原始记录在 QueueDependency 观察到 Device Removed（HRESULT 0x887A0005，原因 0x887A0006 DEVICE_HUNG），各队列 fence 为 UINT64_MAX（移除哨兵，不代表完成）。游戏进程随后 INT3；不能把检测点直接当故障提交。DRED 创建时未启用，未取到 breadcrumb/page fault。下轮在建设备前开启 DRED，并用相同构建、pack、预热和输入复测；不调大 TDR 充当修复。
+- Release 首轮约 101 s 后退出 0xC0000005；日志记录标题程序向固定零地址写入标记且设备原因仍为 0，与 Profile 的设备挂起不等价。Release v2 跑满 320 s，142 个 3D 帧，均值 1476.49 ms、P99 4284.33 ms，仍不能宣布提速或稳定性已回归。
+- **C03 的 FFX 恢复传播：历史工作区记录。** 现有工作树对 6 处恢复调用均检查 HRESULT，D3D12 失败记录阻止不可信列表继续。历史运行笔记记为 FFX shim 9A–9D 通过（含混合 mip 回读）；本次未找到可与当前外部作用域源码一一对应的原始回执，不把它作为当前 scope、释放或实机验收。
+- B3 Profile 仍有 79 次真实 alias copy（36,787,456 字节）。任何优化都应保留 copy、shadow 冲突、在途状态和映射代次行为，不能套用 B2 的零复制观测。
+
+- Runner 报告漏记修复已独立提交 `c5b00cd`；读取 trap、设备故障 sidecar 和内嵌遥测，保留原始退出类型。只读重析 B3 可正确报告 `DEVICE_HUNG`，原报告未改写；Runner 全套 23/23 通过。
+- Alias 规划将重复 source 判断与前序 shadow 冲突检查合成一次扫描，保留首个冲突、映射检查和真实 copy。严格 MSVC 语法检查通过，311,573 个随机前缀的独立等价对照一致；游戏帧耗收益待对照。
+
+- 接手版：D3D12 新构建 `158902A4…` 的 GPU/XMem/SDK 严格门禁 285/285，0 失败、跳过或阻塞，ABI/host entry 通过。Alias 去重提交 `c1a421f`、HWRT 纯死代码清理 `ea5f414`；未覆盖或提交其余工作树改动。使用隔离运行目录做 DRED 取证，不覆盖日常 DLL，也不作性能对照。
+
+- [隔离 DRED 复测](../../../vicebox/runner/build/dot_b3_dred_verify_20261209_024525/playtest_report.json)：210 秒按计划结束，89 个 3D 帧，越过此前第 63 帧，未见 Device Hung、崩溃或 CmdList 失败。确认 DRED 已启用；菜单预热达 1034/1034 Compute、1319/1319 Graphics。29/44 张 3D 窗口截图非纯色，`shot3d_0027.png` 可见角色，`shot3d_0042.png` 为暂停界面，部分帧仍泛白/模糊，逐场景画面未验收。DRED、预热及到达场景时间与原 Profile 不同，单次未复现不关闭 C01；约 962 ms 平均 3D 帧时间不作优化收益基准。
+
+### 2026-12-09 03:00（北京时间）：同配置对照与画面缺陷定位
+
+- [基线](../../../vicebox/runner/build/dot_b3_matched_ab_20261209_025228/baseline/playtest_report.json) · [候选](../../../vicebox/runner/build/dot_b3_matched_ab_20261209_025228/candidate/playtest_report.json)。两边均 FSR、同 PCSH/场景哈希、同 PSO 初始种子，DLL `DBEC436A…` → `158902A4…`。均跑满 210 s，0 崩溃/设备移除、0 CmdList 录制/Close 失败。3D 帧 78 → 104；整轮均值 1184.88 → 1007.42 ms，P99 6622.34 → 5171.26 ms。但进入 3D 时间 110.23 → 87.19 s，且工作量不同，不能按整轮报提速。
+- 对齐 3D 首 60 s：50 → 51 帧，每帧 GBuffer 约 792 → 736 draw；均值 1189.2 → 1150.0 ms，P95 2379 → 2475 ms。仅 cutscene 的同阶段均值 1207.69 → 997.17 ms，但帧数/工作量同样不等；只是一组对照。累计 Alias 规划 16.287 → 9.882 s、query 13.806 → 8.441 s、snapshot 3127 → 549；两个运行均无真实复制，不验证复制正确性，不能把内部累计耗时当作帧收益。
+- **缺墙／缺地**：历史关闭 FSR 的同帧不透明深度和 GBuffer 已缺对应表面，因此至少那次不是 FSR 造成，资产中确实存在对应房壳 `tw2_01_prn1b_roomshell_14`（实体 #5）。优先追实例进入静态 cull（Hi-Z/视锥）与紧凑列表，再对同一提交核实间接 Mesh 参数、输出 primitive 和 DSV/RT0。最近逐对象验收 0 个完整候选，四组 GBuffer/2,748 字 Pack CPU/GPU 零差异，但没有把该实例的紧凑输出与缺口关联；不能判定 cull、参数或栅格状态中的哪一环负责。参考 [逐对象验收](../../../vicebox/runner/build/p0-opening-shell-larp-order-4g/capture-verify-f0024.json)。
+- **泛白／模糊／紫偏**：基线和候选均有 3D 局部强光，HUD 清晰；末段暂停图的失焦、紫边只在菜单后方场景，暂停本身可能模糊。两轮 FSR SDK 成功 62 / 83，Bypass 0，不能把异常归因 FSR，也不支持整帧 Present 色道故障。窗口截图只可用于定位画面阶段；原拟 SDK/Bypass 切换不再执行。后续固定同一暂停前镜头、FSR Off，比对同帧 GBuffer/depth、光照和曝光输入、景深合成前后及最终色；以首个错误输入或输出定位，不用屏幕观感代替资源回读。
+
+### 2026-12-09 03:10（北京时间）：FSR Off 确定性 Demo 基线
+
+冻结运行时 DLL `158902A48F0304630E37DA43A8C9B0DD2290C2D91B41060EF6E078CEC75AF2A4`；Runner `c805b27`（另有三个未提交的菜单工具文件）；本地 LARP `9b3d8db` 是语义对照，不是实测跑分。用未修改的现有转译器只生成 Demo 的 9 个条目（DXIL 验证 9/9，pack `311CA46A90F88CCE2F56E04DC9D53DCE79B8CE4F885D8706F7BC5E08DB7337B8`），未改游戏 shader 或 PCSH ABI。私有 manifest 只重定向输入路径/产物位置。[运行配置](../../../xbox-voxel-demo-runner/results/dot_demo_p0_base_20261208_191047_684/runs/20261209-031048-934/run-metadata.json)确认 XSS、Performance、phase profile=1、upscaler=Off、FSR hook_game=0；不打开 FSR 做额外对照。
+
+`uma-heavy-stress`，960×540、60 帧 × 4 dispatches，54 帧计量，采样间隔 250 ms。原生 PC、冷/热 BoxPCXS、Compute/Graphics prewarm 五个阶段均退出 0。[分阶段报告](../../../xbox-voxel-demo-runner/results/dot_demo_p0_base_20261208_191047_684/runs/20261209-031048-934/report.json)：
+
+| 阶段 | 帧时间中位 / P95（ms） | 采样 private / working set 最大值（MiB） |
+|---|---:|---:|
+| 原生 PC | 1.425 / 2.729 | 191.98 / 139.51（3 样本） |
+| BoxPCXS 冷 | 9.937 / 13.188 | 496.63 / 571.60（9 样本） |
+| BoxPCXS 热 | 10.187 / 13.777 | 429.86 / 343.69（6 样本） |
+
+- [热侧遥测](../../../xbox-voxel-demo-runner/results/dot_demo_p0_base_20261208_191047_684/runs/20261209-031048-934/xbox-warm/telemetry.txt)与冷侧各有一个 DXGI 快照：local 用量/预算 82.2/7180.0 MiB，non-local 97.6/15511.1 MiB；**不是显存峰值**。进程 private 和 working set 也不是 VRAM。热侧 record 7.329 ms、descriptor update 3.330 ms、fence wait 2.564 ms、GPU exec 1.369 ms，计时口径可嵌套，不相加。工作量 104,624 个 descriptor copies、19,260 个 draw calls、20 次 ownership handoffs。
+- [像素对照](../../../xbox-voxel-demo-runner/results/dot_demo_p0_base_20261208_191047_684/runs/20261209-031048-934/image-comparison.json)：BoxPCXS 冷/热逐像素一致；二者相对原生 PC 各有 3,921/518,400 像素不同（1 像素最大通道误差 >10，全图最大 34）。热侧十类结构化 error 计数全零。只记录 Demo 基线，不从这些像素差判断游戏缺陷；本条是单侧基线，不声称提速、内存下降或游戏画面修正；配对候选见下一小节。
+- **下一步**：先做 HWRT 的 TLAS/BLAS 依赖与 fence 退休，以及 Packed HDR 的生产者/消费者、原始 32 位数据和同 VA 换代回读。参考本地 LARP `rt.rs::structure`、`formatviews.rs`、`passrec.rs` 与 `dof.rs`，不改游戏 shader。性能侧先用 Demo 在相同 workload 和终帧校验下分解 descriptor 更新的 self time，再决定优化位置；上述基线不证明任何单个代码路径是主因。
+
+### 2026-12-09 03:27（北京时间）：候选集成与独立硬件验收
+
+- 本地提交：HWRT `7d6a751`、Packed HDR `6c59762`、Pass Probe 提交归属 `068654e`、Placed View ABA 回归 `428db8e`、Depth Twin 与验证夹具隔离 `895cb16`。在[独立适配器核验](../../../vicebox/runner/build/dot_p0_unified_20261208_191459_943/targeted-01/adapter.log)为 NVIDIA RTX 4070 Laptop（10DE:2820，非软件设备）后，从全新进程串行执行：[HWRT](../../../vicebox/runner/build/dot_p0_unified_20261208_191459_943/targeted-01/hwrt-gpu.log) 读到延迟 TLAS 中原 BLAS 地址及 slab 字节，fence 后原切片才复用；[ABA](../../../vicebox/runner/build/dot_p0_unified_20261208_191459_943/targeted-01/placed-texture-view-aba.log) 保留两代 SRV/UAV；[HDR](../../../vicebox/runner/build/dot_p0_unified_20261208_191459_943/targeted-01/packed-hdr.log) 的 twin/直接 cast 均验证第 256 层两轮 UAV 写；[Depth](../../../vicebox/runner/build/dot_p0_unified_20261208_191459_943/targeted-01/depth-twin-compute-presync-mixed-state.log) 在用例内再次核对物理适配器，D16 两层、native/translated 均通过且 0 debug errors。这些用例不证明游戏光照、几何或景深已修复。
+- 门禁曾暴露测试进程开关问题：[第一次 strict](../../../vicebox/runner/build/dot_p0_unified_20261208_191459_943/strict-gate.log) 在 binding/UMA 套件报硬件 reset，87/98 通过、2 失败、9 阻塞；把临时开启 Debug Layer 的新用例移到末尾并拒绝 WARP 后，[第二次 strict](../../../vicebox/runner/build/dot_p0_unified_20261208_191459_943/order-fix-strict/strict-gate.log) 恢复至 97/98、0 跳过/阻塞，仍有 1 项因未确认物理适配器而失败。这两次失败保留为测试夹具故障证据。微软规定 [EnableDebugLayer 必须先于创建设备](https://learn.microsoft.com/en-us/windows/win32/api/d3d12sdklayers/nf-d3d12sdklayers-id3d12debug-enabledebuglayer)；本轮把用例的 Debug Layer 与设备放入独立进程，未用 WARP 放宽验收。
+- [候选 Demo 报告](../../../xbox-voxel-demo-runner/results/dot_demo_p0_cand_20261208_192712_130/runs/20261209-032713-293/report.json)：冻结候选 DLL `0789B90E8C58B69F836C6748B35A38897F53AAA9CC08FB8749931FDC00ECEEF8`。和 03:10 运行对比，[二进制清单](../../../xbox-voxel-demo-runner/results/dot_demo_p0_cand_20261208_192712_130/runs/20261209-032713-293/binary-hashes.json)仅此 DLL 不同；相同 FSR Off、pack 和各项 workload，两个版本冷/热最终 BMP 分别完全相同。热 median/P95 10.187/13.777 → **10.248/13.422 ms**，冷 9.937/13.188 → 10.040/12.982 ms；热采样 private/WS 429.86/343.69 → **431.29/340.79 MiB**（各 6 个样本）；热 DXGI local 82.2 → 85.2 MiB、non-local 均 97.6 MiB（各一次快照，非峰值）。仅一次配对；候选编译还含同期其他工作区修改，不能归因于某个补丁，也没有可重复的提速或显存下降结论。
+
+### 2026-12-09 03:40（北京时间）：私有冻结构建的最终 strict 门禁
+
+- [完整门禁](../../../vicebox/runner/build/p0f_20261208_1930/strict-gate-with-xmem.log)：`-Gate strict -RequireGpu -RequireSdk -RequireXmem -Jobs 6`，14 套件（12 个结构化），**执行 288、通过 288、失败 0、跳过 0、阻塞 0、强制跳过 0**；Binding/UMA 为 98/98。[混合顺序复验](../../../vicebox/runner/build/p0f_20261208_1930/depth-isolated-mixed.log)同进程内其余用例与独立物理 GPU Depth 子进程合计 2/2；[Pass Probe 离线解析回归](../../../vicebox/runner/build/p0f_20261208_1930/probe-sidecar-tests.log) 7/7，单独计数。
+- [冻结源码清单](../../../vicebox/runner/build/p0f_20261208_1930/source-manifest.json)记录 417 个输入，聚合 SHA-256 `7D16106E5DC607F445C29BF8C13DCAB625C423EDD6E7ECFAD27973E16F25AC42`；最终 `d3d12_xs.dll` SHA-256 `630EE353676ADAEC3B88571089B4B65FD5C5473F40269C196F1B29A33B4D8F46`。Xmem 使用[字节一致的私有测试依赖布局](../../../vicebox/runner/build/p0f_20261208_1930/fixture-layout.json)；未部署。该收据只验这个集成快照的测试，不证明游戏光照或几何已正确，也不代表对某一补丁测得性能收益。
+
+### 2026-12-09 03:44（北京时间）：一次 FSR Off 实际游戏画面验收
+
+- [启动指纹](../../../vicebox/runner/build/dot_p0_off_game_20261208_194424/fingerprint.json)、[运行中实际加载的 DLL](../../../vicebox/runner/build/dot_p0_off_game_20261208_194424/live-loaded-module.json)、[正式运行报告](../../../vicebox/runner/build/dot_p0_off_game_20261208_194424/run/playtest_report.json)：仅启动一次，XSS、冻结 DLL `630EE353…`、正式 shader pack `CAE0BCC3…`、原 B3 路线 `68B8C9CC…`、预热 PSO 种子 `9C059BC1…`；4g 存档 13/13 哈希相符，使用私有副本。280.015 秒到达计划时限（`timeout_ok`，宿主 1460、Runner 0）；正式报告记录 148 次 3D Present，无崩溃、device failure 或命令列表录制/关闭失败。最终 `mode=off, game_hook=0, dispatch_sdk_ok=0, dispatch_fb_ok=0`，117 次是 **Off 的兼容复制/转换**，不是 FSR 已启用。此运行不报告性能、显存或优化收益。
+- **24 帧 / Present 6819**：[Pass Probe 归属](../../../vicebox/runner/build/dot_p0_off_game_20261208_194424/probe-f0024.json) 10/10，同一 command-list close 精确对应 GBuffer snap 0 一项；RT0、RT1、Depth、Stencil 原始文件齐。D32 深度 1280×720，921,600 个样本全为有限值，范围 0.02377–1.0；这份深度不是全空。室内人物在 Off 路径的前后图中都能辨认，输入/输出 HDR 通道均值为 35.70/16.20/4.68 与 35.51/16.11/4.63。[同帧及邻帧对照](../../../vicebox/runner/build/dot_p0_off_game_20261208_194424/correctness-contact.png)；直接回读的场景 plane 0 约 90.92% 像素亮度 ≥220/255。连续画面接下来淡白并出现字卡，**不能据此判定曝光出错**；泛 HDR close 也没有标识特定 GI 或 DoF shader。
+- **84 帧 / Present 6889**：[Pass Probe 归属](../../../vicebox/runner/build/dot_p0_off_game_20261208_194424/probe-f0084.json) 仅 2/3，第 3 项录于 84、实际提交于 85（Present 6890），按规则剔除。本帧三个 Present 平面的直接 GPU 回读都是零；没有匹配的 GBuffer / 原始 depth。[输入时间线](../../../vicebox/runner/build/dot_p0_off_game_20261208_194424/terminal.log)显示暂停/恢复覆盖帧 81–86，97 的画面已非黑；**84 只证明该 Present 全黑，不证明持续黑屏或场景光照错误**。在 49/61/73 附近的连续 P2 中仍可见暗区和零散亮斑；没有原版匹配镜头及该时刻的 pass 链，原因未定。
+- [机器可读画面收据](../../../vicebox/runner/build/dot_p0_off_game_20261208_194424/correctness-receipt.json)、[各帧 P2 连续图](../../../vicebox/runner/build/dot_p0_off_game_20261208_194424/p2-timeline.png)。B3 用同一路线，4g 用作存档输入；既往 4g 的路线与 pack `632D9109…` 均不同，未验证相机矩阵相同。下一次获准的正确性验收，应在可重放的具体暗场或相机签名触发，而非固定 84 帧；保留 Off，关联同一提交的曝光、GI/Shadow 与合成输入输出，寻找第一个与匹配参考分歧的资源。**本次稳定性冒烟通过，游戏光照、几何和景深正确性未验收通过。**
+
+### 2026-12-09 07:35（北京时间）：渲染专项与暗场取证复核
+
+- **Descriptor ABA**（`e65d59a`）：在同一 RTX 4070 Laptop 上用同一测试，旧代码对 385 槽位返回成功却未持有完整表，测试在提交前按预期拒绝；2 槽对照正常。[修复后](../../../vicebox/runner/build/p1g_20261208_2325/candidate/descriptor-aba.log)同地址、同格式和尺寸的两代 SRV/UAV 都从实际 GPU 读回 0.25/0.75；两个保活租约占用时，第三份不同内容的完整表在压力下返回 OOM，不发布可变直绑或缩短表。固定索引 bindless、普通宽表发布和 CBV 重暂存回归通过。本 oracle 自己保留两代租约，**不单独证明提交后何时回收**。
+- **Packed HDR**（`5b218f5`）：旧 uniform-only 状态回调遇到混合状态时 [正向同步断言失败](../../../vicebox/runner/build/p1g_20261208_2325/hdr-red/hdr-red.log)。现按完整 mip/slice 状态逐个复制后原样恢复，拒绝不完整或计算队列非法状态，不将 twin 标为更新。真实 Compute UAV 写入两代，RGB9E5 SRV 读回一致：257 slice typed twin（读 slice 256）、staged typeless twin（slice 2）及 relaxed cast（slice 256），队列状态/写代次与单独 Debug Layer 回归通过。上轮 Off [105 次遥测](../../../vicebox/runner/build/dot_p0_off_game_20261208_194424/run/telemetry_timeline.jsonl) 的 twin 创建、复制和 clean-skip 计数全为 0，**不能把上轮暗场归因为已存在 twin 的漏拷贝**；首次建 twin 失败或直接格式转换未排除。
+- **画面取证**（`9d4eac9`）：[同 Present 覆盖检查](../../../vicebox/runner/build/p1g_20261208_2325/pending/dark_offline/offline-receipt.json)需要场景 token 匹配的 GBuffer color/depth、同一记录中的两处不同外部输入/输出和三个完整 GPU Present 平面。离线 8/8；旧 f24 的链成立，f84 因越帧/缺资源被拒绝。该工具检查的是覆盖与归属，不证明数据流顺序、镜头或光照正确。
+- **暗场位置**：[旧 Off GPU 回读复算](../../../vicebox/runner/build/dot_off_dark_evidence_20261208_232916/dark-window.json)，f49/f61 各自 P0 与 P2 的中央 1280×640 区域逐 RGB 完全相同（819,200 像素），其 P1 黑；因此暗块在最终平面合成前已存在。f61 在采集索引约 167.039 s，独立窗口图匹配 263 个几何内点、覆盖约 24.3%，邻窗口不是同镜头；这不是同 Present 证明也不是原版 Xbox 正确性对照。Exact shader [身份表](../../../vicebox/runner/build/dot_off_dark_evidence_20261208_232916/shader-identity-map.json)有 18/18 唯一配对，其中 8 个 GI 还与本地 LARP 的原始 BLAKE3 短标识一致。下一轮只在能采到 IrradianceCache Shade/IntegrateSH、原生曝光的实际绑定与资源时做同镜头 FSR Off 复验；现有记录无法区分 GI、曝光或其他上游步骤，不重复跑游戏。
+- **性能、内存**：[既有 Off Demo 六份序列](../../../vicebox/runner/build/p1g_20261208_2325/demo-tail-offline.json)，窗口 5–58：四次兼容层及两次原生 PC 的最慢七帧均为 8/16/24/32/40/48/56。候选热段换代帧记录 10.057 ms 对其余 6.995 ms，等待 3.278 对 3.213 ms。把资源换代与普通帧分别看；现计时将资源更新和 descriptor 更新合并，不能将尖峰归到某个锁。后续仅用同工作量、关 FSR 的 60×4 Demo 分解时间与峰值内存；本轮未新增 A/B、未改 Shader 或宣称速度提升。
+- **构建边界**：[串行构建](../../../vicebox/runner/build/p1g_20261208_2325/candidate-build.log)在独立源目录重链 DLL `4E413B2B…` 与五个入口，限 8 物理核；[专项回执](../../../vicebox/runner/build/p1g_20261208_2325/candidate/receipt.json)有 12/12 个针对性测试入口/用例通过（不含独立适配器识别），[导入库与导出名/序号](../../../vicebox/runner/build/p1g_20261208_2325/abi-file-parity.json)与基准一致。未使用旧 strict 288/288 冒充本轮门禁，未部署、未开游戏。
+
+### 2026-12-09 07:42（北京时间）：LARP 对照确认 RAW 显式空视图差异
+
+- LARP `9b3d8db` 的原用例和实现通过[独立 rustc 测试 1/1](../../../vicebox/runner/build/larp_contract_20261208_2336/rust-result.log)（不是整 workspace）。BoxPCXS 冻结 `47a5ff9` 直接调用生产 SRV/UAV reconcile：[同一显式 RAW `NumElements=0` 误扩为 34,721,088 元素](../../../vicebox/runner/build/larp_contract_20261208_2336/box-result.log)，有效非空、部分越尾裁剪、真正全视图和缺省描述对照正常。该测试创建 D3D12 设备，未物理分配大缓冲、未 dispatch/提交。**这不是 GPU 像素证据，不归因暗场**。修复后对照显式零与缺省、真实非空视图做同路径正反回归。
+- 2026-12-09 07:49（北京时间）修复提交 `312e4e8`：仅将规范 RAW 明确零元素的 SRV/UAV 与缺省及非空视图区分。宿主使用类型匹配的 null 资源描述，不保留原 backing、不创建 lazy 记录，UAV 的 RAW mirror 仍是 UAV。宿主描述里的一个元素是合法类型占位，不表示游戏获得了一段可访问缓冲。依据微软 [SRV](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device-createshaderresourceview)、[UAV](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device-createunorderedaccessview) 和 [NULL 描述符规范](https://microsoft.github.io/DirectX-Specs/d3d/ResourceBinding.html#null-descriptors)。独立 [验收回执](../../../vicebox/runner/build/dot_empty_raw_verify_20261208_2346/metadata-validation.json)记录 MSVC /W4 /WX 语法检查 5/5 和 CPU metadata 断言 4/4。没有重链、新建原生描述符、访问资源、提交 GPU 命令或启动游戏；新修复未经实驱端到端验证，也没有证据将其归因为暗场。
+- 原生光照取证已有[小窗口判据](../../../vicebox/runner/build/dot_off_dark_evidence_20261208_232916/native-sampling-handoff.json)：先从已匹配的 IrradianceCache RadianceCopy 中取实际映射表、源资源及目标，检查确认写入的非零 tile 内部 8×8 同偏移 RGB 拷贝，不以相近帧号、边框或 FFX 曝光字段替代。这不涉及 Shader 转译，采样尚未接线或运行。
 
 ### 2026-12-09 08:13（北京时间）：LARP 三路对照与分项验收
 
@@ -77,7 +185,7 @@ Step 2b 的整体平均帧时间 889 ms，GPU frame span 894.29 ms，按命令�
 
 ### 2026-12-09：活跃缺陷与兼容差异（不列已验收修复）
 
-本地参考 LARP `9b3d8db`。下表只列未做完的独立事项。共 **34 项可行动缺陷/兼容差异或诊断错误**：实机复现 2 项、源码定位 31 项、日志实测 1 项；另列 3 个优化机会、一个探针覆盖缺口与一个输入契约待证项，不并入 34。共用 C01–C06 对应的是上层任务，不重复计数。室内光照与 Device Hung 不从源码类比直接建立因果。
+本地参考 LARP `9b3d8db`。下表只列未做完的独立事项。共 **35 项可行动缺陷/兼容差异或诊断错误**：实机复现 2 项、源码定位 32 项、日志实测 1 项；另列 3 个优化机会、一个探针覆盖缺口与一个输入契约待证项，不并入 35。共用 C01–C06 对应的是上层任务，不重复计数。室内光照与 Device Hung 不从源码类比直接建立因果。
 
 表一为已追到触发条件的源码对照，并无相应游戏归因；表二显式标证据。小实验先用已有正向 CPU/真实 D3D12 oracle；性能与内存只用 FSR Off 例程，游戏只在确需画面/稳定性时进入。
 
@@ -120,6 +228,7 @@ Step 2b 的整体平均帧时间 889 ms，GPU frame span 894.29 ms，按命令�
 | H08-AliasCharge / 源码 | `ResourceAliasManager` 的 UAV shadow 从缓存移出时，`AliasResourceEntry::Reset` 立即退 Bind/Card 与 AliasMgr 账。仍有 command-list/native COM 引用的 shadow 实际还活着。已有正常 retirement fixture 验证移出 cache 后对象/epoch 尚在，没有账目断言。非 L5 的 HDR twin，也非 H04 混合堆。 | 正常 64 KiB shadow 持一个独立 COM 引用，cache eviction 后仍记账，最后真实引用退休后记账恰归零；不要重算 parent heap。 |
 | H09-HeapClass / 源码 | `CreateHeapWithOomRecovery` 的 DEFAULT、`ALLOW_ONLY_BUFFERS` 父 heap 通过 legacy tag 按 Textures/Required 汇总，committed 同类 buffer 却按 Copies/Placeable；这里物理字节正确且置位对象不另记，是分类差异，不代表已改变 WDDM 优先级。 | 用正常 wrapper 建 ONLY_BUFFERS heap 并置合法小 buffer，核对实际 bytes 只记一次、分类正确、最终 parent 释放回零。混合 heap 不按第一个子对象武断分类。 |
 | H04c / 源码 | `core/d3d12_xs_device.cpp::FinalizeCreatedDesktopResource` 与 `core/d3d12_xs_device_resources.cpp::ComputeActualCommittedBytes`、lazy 落地的 `estBytes` 对 buffer 直接取 `Width`；传入非零 `knownBytes` 会绕过 `ScarlettBackingBudgetTag::TagCommittedResource` 的 64 KiB 对齐。按 [Microsoft GetResourceAllocationInfo](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device-getresourceallocationinfo%28uint_uint_constd3d12_resource_desc%29)，普通非 tight 的 4 KiB buffer 分配占 64 KiB（账少 60 KiB）；启用 [Tight Alignment](https://microsoft.github.io/DirectX-Specs/d3d/D3D12TightPlacedResourceAlignment.html) 时以驱动实际 `SizeInBytes` 核对，不套固定值。 | 先用真实 wrapped `CreateCommittedResource` 建合法 DEFAULT/UPLOAD 小缓冲和 65,537 B 跨界样例，比较实际 native heap/尺寸和账目增量，最后引用释放归零；placed 由父 heap 记一次，保留逻辑 Width。未跑本机，跟 H04a 混合 heap、H04b staging lease 独立，也不等于 DXGI 显存计数错误。 |
+| H10-PoolSweep / 源码 | `UmaRootBufferPool::SweepIdleRuntimePoolsToBudget` 用最近一个池写入的全局 gauges 决定跳过遍历，普通入池可覆写、`Clear` 可把全局置零。两个合法 title device 时，A 尚有待退休项，B 的最新 0 能让 Present 漏扫 A；未见本局多设备触发。 | 两个合法小池、A 有已经可回收的项，B 更新/清零后仍应回收 A；单池跳过确实无需工作的边界保留，不从 telemetry 推导真实在途。 |
 | H05-L1Optimal / 源码 | GPU-optimal 非 alias title buffer 的总预算策略在 unified target 仍可容纳时取 L1，`MaterializeLazyUmaResource` 最终却用普通 Placeable 80% 门槛提前落 L0。和真实 target 耗尽时正常 fallback 不同。 | 用固定合法 provider 窗口和真实小 lazy buffer 查 native heap：正常 Placeable 与 GPU-optimal 分开，target 真满为控制；Demo 才评估性能。 |
 | H06-PollEpoch / 源码 | `scarlett_vram_budget.cpp::RefreshMemoryInfoImpl` 释放锁查询 DXGI 回来后无同帧 in-flight/发布 epoch 核对；后返回旧样本可覆盖已生效的用量并重置 80% placement 账。LARP `cardmem.rs` 串化查询。 | 用现有注入 provider 控制两个合法样本返回顺序，断言不会让较旧查询覆盖新发布值、已累计 reservation 不丢；无设备压力。 |
 | H07-TrimMode / 源码 | `uma_budget_trim.cpp` 与正常分配触发把动态压力的 `targetKeptBytes==0` 当显式零限额或 OOM 的紧急模式；正常可达压力可能升级为整表清、取消保温和 drop uploader。不同于 H04 账目是否正确。 | 同预算输入下区分正常 trim、显式配置禁缓存、真实紧急路径，检查 bounded 探测及回收对象集合；如测性能只用 Demo。 |
@@ -145,6 +254,15 @@ Step 2b 的整体平均帧时间 889 ms，GPU frame span 894.29 ms，按命令�
 
 上述冻结测试均保持 FSR Off；未重跑游戏、未部署、未改游戏 shader。旧 clean archive 自身有 ScopedSubmit/测试对象 C2280，另有 C03 旧 API 导致 C2039，各以现有工作区的最窄 hunk 单独复现/解除，不在新修复提交里。室内闪烁与 `DEVICE_HUNG` 状态不变，二者因果仍未知。
 
+**非关键兼容覆盖待核（不计已知缺陷或本局原因）**：GDKX `ResolveSubresourceRegion`（0x378）仍为明确不支持，标准 `ResolveSubresource` 不是非零目标原点/局部矩形的等价物；Box Present 也未选择 title 的 Sinc/Lanczos 参数，合成固定线性，LARP 同样固定线性，非互为像素 oracle。只在查实标题需要时做合法颜色阵列子项/滤镜图案验证。
+
+### 已有工作区改动收口与保留范围（2026-12-09 09:21，北京时间）
+
+- 已入本地 main 的旧源码：`89a2e67`（菜单预热和 GameInput 的 V1 协议：[真驱 PSO/常规输入/GDKX ABI](../../../vicebox/runner/build/dot_prior_menu_20261209_0107/menu-verification/receipt.json)，[重链后的精确导出](../../../vicebox/runner/build/dot_prior_menu_20261209_0107/menu-dll-artifacts/receipt.json)）；`da235b4`（旧预算包装整改：[CPU placement 与 RTX WDDM P08](../../../vicebox/runner/build/dot_prior_budget_api_20261209_0113/api-verification/receipt.json)，不是新的独立 DLL 或实机峰值）。旧编译前提 `7053240`、`d584126`、`b0720a0` 已单列，均未并入六项修复计数。Menu 未做此指纹下的真实跨进程菜单持有，旧 B3 记录不算这轮。
+- 旧 Detile 回调收口暂保留工作区：`compute/rdna2_detile_cs.{h,cpp}`、`core/uma/uma_texture_ahead.{h,cpp}`、`test_texture_layout.cpp`。已做[隔离 DLL 重链及正常 SDK 纹理测试](../../../vicebox/runner/build/dot_prior_detile_20261209_0116/detile-verification/receipt.json)；80 XOR / 24,242,463 与 52 additive / 11,787,346 个元素对照完全一致。这两个入口不是修改的 async callback、满环或设备错误处理的验证，未跑包含人工依赖错误的复合用例。C01 “Execute 已发而 Signal 失败”的保活保持未验、未关闭。
+- 旧 FFX/C03 外部资源 scope 仍独立保留：`common/scarlett_native_unwrap.h`、`amd_fidelityfx_xbox/ffx_xbox_runtime.cpp`/shim test，以及 `core/d3d12_xs_cmdlist_core.cpp` 和 `cmdlist_barriers_queries.cpp` 的对应 hunks。**当前待提交实现的正常对象生命周期阻塞**：有效 Begin 后丢弃不再提交的录制，在最后 Release 先 `DestroySideState`，却由 notifier 析构调用 `EndExternalPassResources`，后者重建 side state、录 barrier、发布写 tracker，并读取进入 owner 析构后的成员。只应在 release 前丢弃未提交状态；正常显式 End/Close 仍须恢复。先验证正常的 discard-only metadata（不执行未提交记录），常规 End/Close 另测；不是已复现主线崩溃或当前闪烁。正常声明的新版宿主和 FFX ABI 必须成组验证。
+- 其余旧源码保留：C06 的 `scarlett_writable_buffer_publication.{h,cpp}` 和相邻 queue 提交流保留，见 C06-Lease；BarrierX 行为与 P04 诊断仍不混，现有测试注册与实现需要一致冻结；Descriptor/UMA/alias 规划、sparse P08 以及相关 test harness 尚未取得各自的完整同源验证。不得因已有单一用例、静态构建或为减少提交数吞入未验证 hunks。未启动新游戏、部署或推送。
+
 ## 2. 正确性任务（先于激进性能改动）
 
 | ID / 优先级 | 修改范围与参考 | 实施和验收 |
@@ -153,7 +271,7 @@ Step 2b 的整体平均帧时间 889 ms，GPU frame span 894.29 ms，按命令�
 | C02 / P0 Alias / PFN / backing | `scarlett_alias_pool_heap.h`、`scarlett_resource_proxy.h`、`core/d3d12_xs_device_resources.cpp`、`cmdlist_side_state.cpp`、WritableBufferFamily；LARP `poolheap.rs` / `regions.rs` / `shadow.rs` | 复用现有资源身份、PFN mapping lease、拓扑 generation 与 GPU 写入 tracker，明确 reservation、Xbox PFN、Host heap+offset、binding token、owner epoch 是不同概念。仅在同字节映射或已证明 discard/clear/别名切换契约时跳过复制；VA 不相交、同 heap 或同 reservation 单独不足以证明生命周期互斥。Step 2c 正在尝试将 GPU alias buffers 转入 1:1 PFN tiled family，必须验证该路线而非再新增平行 backing。验收：同 PFN 双 VA、同 VA 部分重叠、跨 pool、独立 fallback、映射重建、旧 command list 在飞行中、真实 GPU 双向写读、canary 和资源退役；零 untracked-writer，且不以删除必要 copy 达成指标。对应 R05/M01/M06。 |
 | C03 / P0 Barrier 与外部 Pass | `core/cmdlist/cmdlist_barriers_queries.cpp`、`core/cmdlist/cmdlist_side_state.cpp`；LARP `barriers.rs::side`，提交 `365b248`；Foxhound `62c5d6c` | 审计 Xbox Enhanced Barrier、split、discard、UAV、Depth Twin 和 native 状态。规范化非法 sync/access 组合，SYNC_ALL 单独，SYNC_NONE 与 NO_ACCESS 配对时保留，split 语义另处理；统一内部 Pass 前后 layout/access/ownership 追踪，按真实宿主状态发射 Legacy/Enhanced Barrier，保留 ABI 与硬件 fallback。新增 Debug Layer + GPU readback 回归（RT/DS/UAV、alias、copy、split、external state clobber）；禁用无证据的全局 barrier 删除。 |
 | C04 / P0 Sparse 与跨队列 | `scarlett_sparse_buffer_pool.h`、`srv_backing_decode.cpp`、`uma_auxiliary_queue_wait.h`、`queue_async_sync.cpp`；LARP `host.rs::tiles_send`（`0cf2a35`）、`queue.rs`（`6e1c82a`） | 核对待 Copy、正在飞行 Graphics/Compute、Map/Unmap 和 PFN 重用之间的 fence；当前 copy queue 批处理先 unmap 再 map 再 copy，需要证明待 copy 源/目标仍有效。使用精确 resource/range lease，按队列完成值退休；已有 HeldQueueOp 的 ComPtr fence 保活须保留，不重复添加。回归：copy producer 跨 queue、未提交 copy、即刻重映射、allocator/list Reset、queue held signal/wait。 |
-| C05 / P0 黑屏与 FSR/Present | `amd_fidelityfx_xbox/ffx_xbox_runtime.cpp`、`scarlett_present.cpp`、texture/view reconciliation；LARP `fsr.rs::dispatch`、`planes.rs`、`hdr.rs`；Foxhound `ambient.rs` / `draw.rs` 的状态恢复契约 | 固定镜头按 pass 采样 HDR SceneColor、Depth、Exposure、Motion Vector、Tone Mapping、FSR 输入/输出、P0/P1/P2；记录真实格式、subresource、resource state、reset、preExposure 与 FSR timing。对照 LARP 按每个输入实际状态转换并恢复的做法，验证现有 forceCommon 是否准确，不能盲改为其他状态。做 FSR 正常/合法 bypass 对照，校验曝光历史与 reversed/infinite depth，不强行修改游戏光照或使用替代 ambient floor。Debug Layer 和像素 oracle 验收。 |
+| C05 / P0 黑屏、景深与合成（FSR Off） | `scarlett_present.cpp`、texture/view reconciliation、现有 pass probe；LARP `dof.rs`、`passrec.rs`、`planes.rs`、`hdr.rs` | 固定暂停前镜头，逐 pass 采样原始 depth/stencil 与 twin、HDR/曝光、autofocus 和景深 composite、tone mapping、P0/P1/P2；记录格式、subresource、写入归属与状态。验证外部 pass 状态恢复与 reversed/infinite depth，不关闭景深掩盖失效，不以替代 ambient floor 修图；游戏全程 FSR Off，不做 SDK/Bypass A/B。 |
 | C06 / P1 Readback / Descriptor 发布 | `queue_async_sync.cpp`、`cmdlist_side_state.cpp`、`scarlett_writable_buffer_publication`、Descriptor mirror/token；LARP `copyback/readbacks.rs`（`590f3e7`）、Foxhound `de5ac0d` | 检查 GPU completion 后写回的 generation/token/地址和 alive 状态，防止旧 hash/旧映射回写；重新核对 CPU guard 被外部 VirtualProtect/重映射改变后的失效。保证已提交 descriptor/CBV 快照不会被裸写覆盖；修正不完整 UAV 扫描的诊断覆盖，而非忽略 unscanned。针对 readback concurrent remap、CPU/GPU 双写、descriptor reuse、counter、lazy token、short span 运行 oracle。 |
 
 ## 3. 性能实施任务（现有 PCSH ABI 内）
@@ -163,8 +281,8 @@ Step 2b 的整体平均帧时间 889 ms，GPU frame span 894.29 ms，按命令�
 | ID / 优先级 | 现有代码及参考设计 | 实施目标与量化指标 |
 |---|---|---|
 | P00 / P0 基准与采样 | Runner `-Profile Performance`；`core/gpu_pass_profiler.h`；LARP `descriptor/host.rs::drawstat`、`cardzones.rs`、`submitzones.rs` | 先完成 release 与 profile 两轮固定场景采样；CPU ETW/WPA 或等价采样（录制线程、提交线程、驱动、锁/等待、内存 fault），GPU timestamp/pass 分布及覆盖率。记录每个阶段 exclusive/inclusive 时间、真正关键路径、各队列 gap、p50/p95/p99、帧数与实际工作量。避免 profiler 本身改变批次或吞吐，最终用 Release A/B。 |
-| P01 / P0 持久化 Descriptor Binding Plan | `descriptors/descriptor_tables.cpp::tryFastReuseLeaseByMutationGen`、`descriptor_materialization.cpp`、`scarlett_descriptor_bridge.h`；LARP `draw.rs::table_lists/stage_lists/stand`、`descriptor/stage.rs` | 先增加 fast-reuse 失败原因计数（CBV、half view、epoch、pending raw、RO proof、range、lease 已退休），定位 mutGenReuse=0。以 heap identity + table range + mutation + resource backing generation + plan 为键共享解析结果；只更新变化 slot，分离稳定 SRV/UAV 元数据与 transient CBV；保留当前原生连续表 ABI、fence-retained lease、raw/half view 与 UAV publication。将命中前的 Token 全表读和 hash 移出热路径（必须有完整裸写捕获证明）。验收统计 alloc/release/tableSync/matDecode、fast reuse 命中与成本、descriptor bytes、GPU 完整读写结果。关联 R04/R06。 |
-| P02 / P0 UMA 增量 ResourceAccess | `core/uma/uma_buffer_refresh{,_tables,_state}.cpp`、`SubmissionUmaPlan`、`CmdListBindingCache`；LARP `watch.rs::ask_once/ask_ahead`、`bufobj.rs`、`host.rs` | 不新增第二个 SubmissionUmaPlan。Descriptor/Pipeline Plan 生成只读资源访问摘要（resource identity、binding token、native/guest byte range、R/W、mapping/record generation），CommandList 仅登记新增/变化访问，提交前统一 merge、pin、dirty query/upload 与依赖。现有 per-list memo 仍需进入函数与多次 atomics；尽量在绑定入口跳过重复登记而非优化空跑函数。按区间/shard 代次失效，保留实际重映射、CPU 写、GPU producer、counter/shadow 与间接范围；不扩大未知范围的 skip。验收每帧 refresh/tableScans/actual upload、系统调用、锁和引用计数。关联 R01–R04/M06。 |
+| P01 / P0 持久化 Descriptor Binding Plan | `descriptors/descriptor_tables.cpp::tryFastReuseLeaseByMutationGen`、`descriptor_materialization.cpp`、`scarlett_descriptor_bridge.h`；LARP `draw.rs::table_lists/stage_lists/stand`、`descriptor/stage.rs` | 已有 fast-reuse 失败原因计数（CBV、half view、epoch、pending raw、RO proof、range、lease 已退休等）；先用现有计数按同场景每千次绑定归一，配对 CPU self time，再定位 mutGenReuse=0。以 heap identity + table range + mutation + resource backing generation + plan 为键共享解析结果；只更新变化 slot，分离稳定 SRV/UAV 元数据与 transient CBV；保留当前原生连续表 ABI、fence-retained lease、raw/half view 与 UAV publication。将命中前的 Token 全表读和 hash 移出热路径（必须有完整裸写捕获证明）。验收统计 alloc/release/tableSync/matDecode、fast reuse 命中与成本、descriptor bytes、GPU 完整读写结果。关联 R04/R06。 |
+| P02 / P0 UMA 增量 ResourceAccess | `core/uma/uma_buffer_refresh{,_tables,_state}.cpp`、`SubmissionUmaPlan`、`CmdListBindingCache`；LARP `watch.rs::ask_once/ask_ahead`、`bufobj.rs`、`host.rs` | 不新增第二个 SubmissionUmaPlan。基于已接入的 Descriptor/Pipeline Plan 只读资源访问摘要；当前工作区扩展仍需逐组验收，使用已加的 fallback 分桶验证慢路，再增量化摘要更新（resource identity、binding token、native/guest byte range、R/W、mapping/record generation），CommandList 仅登记新增/变化访问，提交前统一 merge、pin、dirty query/upload 与依赖。现有 per-list memo 仍需进入函数与多次 atomics；尽量在绑定入口跳过重复登记而非优化空跑函数。按区间/shard 代次失效，保留实际重映射、CPU 写、GPU producer、counter/shadow 与间接范围；不扩大未知范围的 skip。验收每帧 refresh/tableScans/actual upload、系统调用、锁和引用计数。关联 R01–R04/M06。 |
 | P03 / P0 Submission/Retirement | `queue_exec_present.cpp`、`queue_async_sync.cpp`、`scarlett_command_submission.h`；LARP `list.rs::detach_parts`、`queue.rs::submit_cut`、`host.rs::execute_late/FlightTouch`（`0bc14e6`） | 扩展现有 QueueSubmissionPacket，统一拥有 immutable recording generation、native list、access summary、lease、等待/信号。避免队列准备时重复访问游戏 list、重复 vector 收集和全局锁；仅实际跨队列依赖时构建精细访问集合。立即释放 fence 完成且无需 replay 的 transient descriptor leases，与重型资源后台回收分开；对保留重播的列表维持合法寿命。仅在明确没有命令、barrier、query、同步或 deferred side effect 时跳过 empty native list（参考 `d964563`）。验收 Close/Reset/submit/CPU prepare/lock wait/retirement 和 held queue 时序。 |
 | P04 / P0 Dispatch、Indirect 与 Barrier 批处理 | `core/d3d12_xs_cmdlist_binding.cpp`、`core/translated_gfx/translated_gfx_indirect.cpp`、`cmdlist_barriers_queries.cpp` | 按 PSO、root binding、resource epoch 与真实 hazard 分析当前 batch 拆分原因；分离参数变化与资源绑定变化；不要删除游戏要求的 Dispatch/Draw。优先复用已实现的 clamp batch、合并重复 barrier 及不必要的 list 切换，消除已完成且无其他依赖的 fence wait。注意现有 counters 中的 guest attempt、native chunk、clamp、UI workload 不同口径；按相同命令序列计数。 |
 | P05 / P1 固定功能状态去重 | `core/d3d12_xs_cmdlist_graphics_state.cpp`；LARP `54bf91a` | 对 StencilRef、BlendFactor、Viewport、Scissor、DepthBounds 的相同状态跳过 native call；缓存 native List1 接口，明确 Reset/外部 SDK/内部 Pass clobber epoch。测量 native calls 减少、CPU time，回归状态恢复、边界输入及命令重播。与 P03 共用 native recording generation。 |
@@ -194,7 +312,7 @@ LARP `draw.rs::stage_lists` 与 `larp-shader/src/emit/shader.rs::SLOT_TABLES` �
 
 - 构建指纹：记录各仓库 SHA/dirty diff、DLL SHA-256、PCSH pack hash、PSO fingerprint、GPU/driver、分辨率、FSR/RT 配置及完整命令；不要仅比较文件名、产物大小或时间戳。
 - 正确性：同场景 260–300 s 完整跑过转场和实际游戏段；零 device hung/removed、record/close fail、非预期 dispatch/drop、mandatory skip；准确 GPU readback、canaries、queue/fence、remap、partial write、explicit zero 和生命周期 oracle。黑屏、曝光、画面合成使用同镜头同分辨率原始资源、P0/P1/P2 比较，不把窗口采集失败当作场景黑屏。
-- CPU/GPU 性能：Release 和 Performance 两种采样，分别测 warm PSO；固定输入/场景、同帧工作量，至少 3 次 A/B，报告中位数、P95/P99、GPU pass/关键路径、CPU 线程与队列等待、资源访问/分配/提交计数、峰值内存和 DXGI budget 超额时间。CPU 和 GPU 累计时间不可直接相加。
+- CPU/GPU 性能及内存：只用确定性 Demo；Release 与 Performance 分开，在相同 DLL/pack 来源、driver、输入、分辨率、工作量、FSR Off 和 PSO 条件下，做单变量至少 3 次 A/B；报告帧时中位数、P95/P99、CPU/GPU 分段、等待、进程内存与 DXGI local/non-local 的采样窗口，并说明快照还是高水位。CPU 与 GPU 累计不相加，游戏日志不替代 Demo 对照。
 - 使用 Runner `-Profile Performance`（会设置 `PC_COMPAT_D3D12_PHASE_PROFILE=1`），GPU pass 采样使用 `PC_COMPAT_D3D12_GPU_PASS_PROFILE=1`。故障专项启用 `PC_COMPAT_D3D12_DRED=1` 和 `PC_COMPAT_D3D12_SYNC_DIAG=1`，保留诊断产物；诊断跑与 release benchmark 分开。先复核实际开关是否传入进程。
 - 统一门禁沿用 `d3d12_xs/build.ps1 -Gate strict -RequireGpu -RequireXmem -RequireSdk` 的现有入口（主代理协调 SDK 路径、硬件及其他模块测试）。保存可复核 `CASE_RESULT`/`SUMMARY`、SDK ABI 与构建日志；重复运行的产物不得覆盖上一轮故障证据。
 - 第一阶段目标（规划而非已测收益）：复现并消除 hang/黑屏，维持零录制失败；随后同工作量下降低 UMA refresh、动态 descriptor alloc 和 table scan，逐个验证是否带来帧时间收益；不承诺特定 FPS，不以减少调用计数、显存占用或代码行数单独判定完成。

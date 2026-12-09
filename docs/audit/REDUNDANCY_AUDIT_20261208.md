@@ -1,44 +1,37 @@
 # BoxPCXS 冗余与待解决问题审计
 
-- 最近复核：2026-12-08 22:54（项目机器 UTC+08:00），HEAD `1b8f3e4`，生产改动 `3137064`，文档 `dba4007`；工作区另有其他代理正在处理的 Step 2c 后续差异。本轮复核仅修改文档。19:54 的 Wave 3 源码冻结是历史检查点。
+- 最近复核：2026-12-09 09:21（北京时间）。BoxPCXS 活跃台账 `a993f1d`、Runner `c805b27`；门禁、Demo 与 game 以各自 DLL 指纹解读。
 - 本清单追踪剩余未解决事项、Wave 3 源码收口（待 `V01`/`V02` 构建与门禁验收）及统一验收；已确认消除的早期条目及正常兼容边界保留在 Git 历史中，不重新编号未结项。
 - 验收口径：Wave 1/2 已有 33 项原问题完成静态收口；Wave 3 已对 19:31 复核列出的全部 16 项源码改造/核查项（`N01–N12`、`T03`、`T16`、`E09`、`H04`）完成静态收口并标记为 `CLOSED-SOURCE`（旧符号与废弃测试文件全局搜索零残留，`d3d12_xs` 代码 `IsTestProcess` 零残留，`git diff --check` 通过）。此处关闭的仅为静态源码问题；所有行为与门禁有效性必须通过 R35 Stage 2 之后的 `V01`/`V02`/`V03` 重新构建、全量 CPU/GPU/SDK 测试与实机验收，未当作回归通过。
-- 当前部署 `d3d12_xs.dll` 已更新到 22:33（6,797,824 字节），多项测试 exe 更新到 22:33–22:34；生产清理与测试改造已分别进入 `3137064` / `1b8f3e4`。已有 R36 Step 1/2/2b/2c 实机与 22:47 手动运行证据，但不能据构建时间断定全部工作区差异均已部署。最新两次出现 `DXGI_ERROR_DEVICE_HUNG`，完整验收未通过。具体复核见下一节；新的 D3D12 正确性/性能方案见 [D3D12_RUNTIME_REWORK_20261208.md](D3D12_RUNTIME_REWORK_20261208.md)。
+- 实机 Wave A+B Release/Profile 已有 320 s 报告和产物指纹；当前 HEAD 的重新构建、门禁、像素与性能验收分别保留。见 [D3D12 正确性与性能审计](D3D12_RUNTIME_REWORK_20261208.md)。
 - 源码范围：D3D12、XMem/UMA、Descriptor、Backing、HWRT、PSO、XGameRuntime、测试及相关 Runner/ViceBox。普通命名死代码已进行三仓库直接引用与导出/回调核查；完整 C++ 编译链接可达性与全量 GPU 回归待 `V01`/`V02` 验证。定位以符号为准。
 
-## 0. 22:54 复核结论：尚未全部完成
+## 0. 本轮收口与未验收范围
 
-以下覆盖本文件现存 54 个编号（包括 10 个重复职责矩阵项）。按现有状态与本次源码、产物和日志复核分类，不将同一任务在多个小节重复计数。
+- `dc08527` 后，Barrier/外部状态 `4991b88`、提交与 readback `309209f`、共享 fixture `d951cb7`、绑定/UMA 行为 TU `e1aa8a6` 已进入 main。复查时合并完成；此前的冲突状态不是当前阻塞。
+- Wave A+B Release 的 `strict_gate_receipt.log` 实录 224/224，0 失败、0 跳过；两轮实机均按 320 s 时限结束，0 崩溃、0 录制/Close 失败。证据只归属 DLL SHA-256 前缀 `1A8BC0AB`；不将该门禁归到最新 HEAD。更早 Step 2c 的 Device Hung 仍是需保留的历史复现。
+- 从活跃清单移除已修正的格式文档差异，以及已经被拆分提交替代的旧大文件/大函数组织待办；拆分后的构建、case 覆盖、正向 GPU oracle 仍由 V01/V02 验证。剩余跨文件职责项仅在等价输入、断言与运行结果匹配后移除。
+- P0 仍是空 Alias 规划、UMA 停留在回退慢路、descriptor 快速复用无收益的实测归因；R05/M01 不能以零复制、C05 不能以单张画面、R06 不能以已存在计数器宣布关闭。
 
-| 范围 | 数量 | 当前结论 / 证据 |
-|---|---:|---|
-| `N01–N12`、`T03`、`T16`、`E09`、`H04` | 16 | 源码收口已提交；抽查旧测试分叉、孤立探针、pinned 字段及死 helper 无现役引用，合并 case 仍存在。保留 `CLOSED-SOURCE`，全量当前构建及门禁 receipt 待归档。N04 标明的 ViceBox CLWB hook 仍需独立确认是否有消费者。 |
-| `R01–R05`、`R07`、`M01–M05` | 11 | 已接入生产代码；R36 实机只提供部分验证，不能升级为 CLOSED。R05/M01 仍有 Step 2c 后续一致性调整与设备挂起回归；R01/R03/R04 热路径重复调用仍高。 |
-| `R06`、`H02`、`S01`、`S03–S09` | 10 | OPEN；源文件/旧说明仍在。R06 的现有 generation fast reuse 未产生运行命中；其后续方案对应新计划 P01/P02。 |
-| `H01` | 1 | MIGRATE；运行时迁移 helper 和 Runner 平铺/active 回退仍有调用者，先迁移再移除。 |
-| `R08`、`R09`、`M06` | 3 | INVESTIGATE；需要所有权/消费者证明和实测，不能直接删。 |
-| `D01–D09`、`D11` | 10 | 跨文件职责合并仍待完成；不把已有统一 case registry 等同于 fixture/测试 TU 去重。 |
-| `V01–V03` | 3 | V01 部分构建已有证据；V02 完整可复核门禁结果待归档；V03 已有实机与计数对比但未满足稳定性、固定场景和阶段性能采样要求。 |
+- 2026-12-09 第二次复查：S07 剩余两组过宽测试已拆成 7 组行为函数，删除组织待办，GPU 断言仍归 V02；N04 的 ViceBox hook、trampoline 与默认开关已由 `1e902b5` 删除，ABI v1 原字段保留为空，V01/V02 的产物验收仍保留。
 
-**具体尚存证据：**
+- 2026-12-09 Wave C B2：两轮同指纹完成 320 秒，构建门禁 284/284；实机窗口截图未验收，平均帧时间回退，仍保留 V01/V02/V03 的分项验收及 H01。详见 [实机分析](D3D12_RUNTIME_REWORK_20261208.md)。
+- 顺手删除 `d3d12_xs/hwrt/scarlett_hwrt.cpp` 中零调用的私有 `EnsurePositionsPool`、只由它赋值的成员和 reset，共 18 行。真实 Positions 路径、导出和 ABI 未改。全仓检索无残留，MSVC `/W4 /WX` 单个翻译单元在临时路径实编译成功；未重链或重跑 GPU，不能使用此前的 B2 门禁作为本次变更后的运行验收。
 
-- H01：`translated_graphics_bridge.cpp:1520/1539/1566` 的 `PromoteLegacyGraphicsWarmFile`、`WritePackMigrationMarker`、`WritePackActivePointerOnce` 仍有调用；`boxpcxs-runner/pipeline/precompile_shaders/precompile_shaders.cpp:989` 仍使用平铺目录；同目录 `warm_processes.py` 与 `test_warm_processes.py:172–189` 仍保留兼容回退。不要直接删除有消费者的兼容入口。
-- H02：`translated_shader_cache.cpp:734–736` 仅接受 PCSH V2–V4 record，而 `vicebox/tools/shader_cache_transcoder/README.md:154` 仍写 runtime 支持 v1 record；这是文档待同步，不要求修改 Shader 转译器。
-- R06：Step 2b `totalAllocCount=1399864`、`tableSyncs=1298140`、`mutGenReuse=0`；UMA refresh=24709968。R09：`plRb(c=1214 ok=0 noP=1214)`，旧空查询尚有热路径工作量。
-- S01/S03/S04/S07/S08/S09：`test_binding_uma_coherency.cpp` 仍约 19594 行，`TestPhase30R14UmaCoherencyFixes`、`TestBugBComputePsoFailClosedAndIndirectGpuOracle`、`TestBugDDepthTwinsAndCrossQueueGpuOracles` 仍为大函数；`RunR23UmaMemOracle`、`RunR28P0VisualClosureOracle`、`CheckPageDirectoryCorePipeline`、`CheckNeutralGrayGpuParity`、`TestAllocatorFencesAndDescriptorsSuite` 均仍存在。S05/S06/D01–D09/D11 继续按下文迁移具体 fixture 与独立断言，不能只改 case 名称。
-- E09：`test_fault_backlog.cpp` 已从 git 和 build target 移除，三项 case 已在 `test_uma_write_watch_cpu.cpp:1539–1549`。本地 build_ninja 还残留 12-02 的旧 `d3d12_xs_fault_backlog_test.exe`，属无 target 的历史产物；待主代理清理构建目录时移除，避免误删当前运行/验收产物。
-- V01/V02：`1b8f3e4` 提交标题记载 gate 221/221，但提交消息不含完整逐项 receipt；本轮读取了现有 build manifest（14 test specs）、case 源码、DLL/import/export/test exe 时间戳。部分 exe 仍为 20:27–20:57 构建，且当前源码持续修改。未主动重跑全量构建或门禁（由主代理协调）；要求保存对应源码/产物指纹的 `CASE_RESULT/SUMMARY` 和 SDK ABI 结果，不能据提交标题判定当前全部通过。
-- V03：Step 2b 260 秒无崩溃、record/close fail=0、aliasCopies=79（35.08 MiB），但平均 1.1 FPS，GPU 平面第 181/193 帧近黑；Step 2c 139.75 秒后设备挂起，22:47 手动运行亦 `DXGI_ERROR_DEVICE_HUNG`，两次 DRED breadcrumb/page fault unavailable。证据见 `vicebox/runner/build/verify_xss720p_fsr_r36_step2{,b,c}/` 与 `play_sessions/launcher_20261208_224405_telemetry.txt.dred.txt`。当前不得宣布全部验收完成。
+- H01 无指纹时误扫目录已从活跃项移除。Runner `c805b27` 仅含 precompile 三文件：无有效非零指纹不扫描，显式目录或精确 pack 才列记录。重跑 Python 13/13（含已填充哨兵、旧平铺路径、明确指定目录）；C++20 修改单元 MSVC `/W4 /WX /Zs` 通过，仅为语法编译。不同 pack 的实机预热行为仍是专项验收，非 H01 源码待办。
 
-后文保留 19:54 时的源码收口与既有 ID，凡“待 R35 Stage 2 后”均指尚需当前版本的完整验证，R36 已有部分实测不等于 V01–V03 全部完成。新性能/正确性工作详见 [D3D12 改造方案](D3D12_RUNTIME_REWORK_20261208.md)，关联旧 ID 而不复制冗余待办。
+- 2026-12-09 03:03 复验：回读内部 `VerifyReadbackSubSpanStillMappedWritable` 移除从未参与判断的 `capturedAllPrivateMem` 形参及两处实参（`60e3799`）；映射代次、PFN 核对、分路径 `requireWritable` 值及仍在使用的对象字段未改。重建后严格门禁 285/285，`page_directory_refresh` 24/24，未部署 DLL。见 [回归日志](../../../vicebox/runner/build/dot_b3_matched_ab_20261209_025228/readback_cleanup_strict.log)。
 
 - 2026-12-09 后续死代码扫描：删除 `scarlett_alias_pool_heap.h` 的 `RangesOverlapU64`，`scarlett_physical_budget.h` 中四个无调用的 Kept Cache 增减及 Streamed Heap taken/free 查询接口，`scarlett_command_submission.h` 的三个无调用队列状态访问器，以及 `translated_indirect_clamp.{h,cpp}` 的 `NeedsSourceUavSync`、`LastOpenEmittedTargetedUav` 和只写不读的 `lastOpenEmittedTargetedUav_`（保留实际 targeted/global UAV barrier 分支、同步状态和队列诊断快照）。五个源码文件净减 79 行；跨项目精确检索无外部调用，修改后精确符号检索零残留且 `git diff --check` 通过。Ninja 重新编译并链接 placement policy、indirect payload、allocator fences 三个测试，CPU/GPU/XMem 专项门禁共 42/42，0 失败、0 跳过、0 blocked。未重链、部署运行时 DLL，完整门禁及实机验收仍归 V01/V02/V03。
 
 - 2026-12-09 深层调用链复查：删除无调用的 VRAM override 写入口和由其独占的三个恒为零的 atomic 字段及分支，保留环境变量覆盖（含显式零 kept 限额）；移除五个旧预算访问/标记接口。删除无入口的 GPU Keep-Awake Shutdown -> stopRequested 链及只写帧编号，保留 worker 的实际退出/设备移除检查。删除未使用的资源拓扑接口、Pack 文件名存储、FNV wrapper、IsScene3DActive 和 RetainTransferResource 包装；合并 TextureContentStore 的内容命中及已有绑定共用记账，保留实用索引和别名路径。三个项目的符号调用与导出边界已核查；本次三批生产代码合计净减约 352 行，不含测试增补。重编译、重链 DLL 和门禁通过，未部署及启动游戏。
-
 - 门禁瘦身：旧严格门禁 285 项累计 case 时间 74.59 s，三个 15 s queue timeout 与一个 5 s PSO timeout 合计约 50.5 s。新增显式 `-Gate quick`，保留默认/strict 完整集合，拆分 PSO budget-bypass 与 timeout recovery。当前工作区同一轮构建后 quick 284/284（23.67 s）、strict 288/288（84.33 s），均为 14 个套件、0 fail/skip/blocked；逐项 ID 差集恰为 suspend/list reset/allocator reset/compute urgent demand 的四项真实长超时回归。未缩短生产超时。上述时间为 case 累计而非构建墙钟；日志位于 `%TEMP%/pi-bash-077dcc2e37efec9d.log` 与 `%TEMP%/pi-bash-497f73f3f46bc0ef.log`。
-
 - Descriptor 压测再减负：`descriptor_test_access.h` 复用生产规范化与哈希，仅对目标 shard 插入，逐个校验预测 hash 与真实 intern hash 一致。CPU CRIT-1 保留全部九类保护 token、每个目标 shard 18432 次插入和 stale/reclaim/epoch 断言；GPU eager SRV 用例真实插入 16385 次即复用记录（1044324 个候选），另 512 次同 shard 插入，断言确有批量淘汰且 epoch 增量不超过 4，保留真实 GPU 回读。最后一次 test-only 修改后重编译链接专项 2/2：GPU 404.70 ms、CPU 212.06 ms，合计 616.84 ms。前述整套 quick/strict 成绩属于这次 test-only 优化之前，最终实机、独立 SDK ABI 与性能验收仍保留。
+
+- 工作树清理：BoxPCXS `barrier-sync`、`queue-submit`、`test-coherency`、`test-fixtures` 及 ViceBox `code-hygiene` 的独立工作树与本地 `wt/*` 分支名已移除；均无未提交、未跟踪或 ignored 文件，并核对 patch、主线文件树或主线已替代的 CRIT-1 测试。原 SHA 各有本地非分支归档引用 `refs/archive/boxpcxs-worktree-cleanup/wt/<name>`。ViceBox 的独立 `gta6-alias-shaders-1206` 尚有未核清的变更，保留。未修改远端。
+- 当前测试：性能/内存只看 FSR Off 的确定性 Demo，真实游戏只验画面与稳定性。已取得一组冻结 DLL 的 `uma-heavy-stress 60×4` 配对：工作量和终帧一致，热中位/P95 一升一降，无可重复的性能或显存收益。新冻结集成 DLL 的[最终 strict 门禁](../../../vicebox/runner/build/p0f_20261208_1930/strict-gate-with-xmem.log) 14 套、288/288，失败/跳过/阻塞/强制跳过均 0，Binding/UMA 98/98。四项独立硬件回归与最终门禁分别记录，详见[运行时审计 §1](D3D12_RUNTIME_REWORK_20261208.md)；不代表游戏画面正确。另有[一次 FSR Off 实际游戏收据](../../../vicebox/runner/build/dot_p0_off_game_20261208_194424/correctness-receipt.json)：280 秒无崩溃，24 帧有原始 GBuffer/Depth，84 落在暂停恢复窗口；画面正确性未闭环。
+
+- 2026-12-09 07:35（北京时间）：`8dd12b3` 清掉无生产写入口的死 VA hint 队列、只由该写入口设置的回退 flag 和未用冷限流；保留 OOM panic、零预算扫描、ABA/token 和全范围活页核验。`47a5ff9` 统一生产 LRU 与测试游标，修正达到候选上限且已经环绕时下一批回到表头的偏移。现有 CPU 用例检验同一实现的 5000 项公平轮转和 5 项跨批环绕、删除/移动；真实 GPU retained cache、placed heap、content store、XMem 中间页补验通过，但未构造 5000 个真实 GPU 纹理。已验收 **N05、N07、N08** 从活跃表移出；**N06** 真实 resolver 的按纹理维度解绑仍保留。见[专项回执](../../../vicebox/runner/build/p1g_20261208_2325/candidate/receipt.json)和 [运行时记录](D3D12_RUNTIME_REWORK_20261208.md)。
 
 - 2026-12-09 本轮多层可达性清理：扫描 441 个 C/C++ 文件，并跨 BoxPCXS、ViceBox、Runner、Demo 及 Demo Runner 核对符号引用。删除无读取者的 `OrderedAsyncSubmitLane` 两个统计 atomic、Descriptor 后台纹理队列代次和 HWRT `budgetFrame_`；删除 `CollectActiveTitleQueueFences`（现用模板 `CollectActiveTitleQueueFencePoints` 保留）、`HasIdleTrimHook`，以及测试 runner/fixture 无消费者状态。进一步确认 `PendingMergedExec` 的构建、积累、flush 和状态复位仅由旧测试维持，删除整条路径并将用例收口为 `indirect_write_log_and_walking_window`，保留真实 LiveBatch、Walking Window 与写入失效断言。GPU Detile 的 `BakedUploadInput` 唯一写入者为历史测试，真实 `uma_texture_ahead.cpp` 创建的 Job 仅使用 CPU 源地址；删除预烘焙分支、单请求转发包装和专属统计，保留批量上传、队列和 Fence 保活、布局及范围检查。测试转入真实批量入口，仍覆盖单请求、多请求、空源拒绝和异步 ring 恢复。本轮 19 个源码/测试文件按实际编辑净减 433 行，不计其他并行修改。最终 DLL 重新编译链接，Quick 284/284（14 套件，结构化 case 累计 20.337 s），`gpu_xor` 与 `gpu_sdk` 各 1/1，分别验证 18 组布局、5,262,601 字节、200 次生产 dispatch，SDK 地址/CPU detile/GPU readback/逆向 tiling 一致且相邻 mip 与 padding 保持；`git diff --check` 通过。Quick 日志 `%TEMP%/pi-bash-ed332262bfc94af1.log`。本轮首次测试编译遗漏后续 ring fixture 的首纹理引用，修复后门禁通过。未重跑 Strict、独立 SDK ABI 或游戏；当前仍有并行未提交变更，未混合提交或部署。
 
@@ -47,6 +40,8 @@
 - 清理提交收口：早期生产路径与 TextureContentStore 计数归并、对应断言已单独提交 `3e9161a`（20 文件，+78/-411）；Quick 门禁及 Descriptor 容量测试减负已单独提交 `ece0bd3`（9 文件，+98/-47）。连同 `2e28083`、`a711517`，上述清理源码与测试均已进入本地 main。并行功能修改仍留在原工作区；提交基于已验收的集成工作区改动，未将其视为独立干净树重测结果。
 
 - 2026-12-09 后续预算冗余收口：`ee00f61` 移除平滑 trim 计划无人读取的输出，保留真实 trim/drain 决策；`7ab2d23` 移除 upload headroom 写后无读的转抄链，保留实际 local pressure、放置/回收和 Stats 计数。两批净减 67 行；[首批回执](../../../vicebox/runner/build/larp_positive_20261208_2359/standard/receipt.json)的 physical-budget-cpu 1/1，[第二批回执](../../../vicebox/runner/build/larp_positive_20261208_2359/r2/receipt.json)的 physical-budget-cpu 与 discrete_gpu_optimal_l1 2/2；第二批重编测试，没有重链 DLL。按冻结工作区证据验收，仅本地提交，不计作新的 LARP 行为差异，也不作整套门禁或性能结论。
+
+- 2026-12-09 深层上传与预算清理：跨项目核对 `Rdna2AsyncTextureUploader` 的消费者，删除上一轮遗留的 baked/coalesced 统计和未用配置、仅供统计的 `SetUnpacedLoadingMode` 及其每批 VRAM 压力查询、无人读取的 Job 标签/拒绝原因/完成结果副本、旧 Fence 访问器和无消费者统计。每个 ring slot 仅对应一次提交，改为单回调，完成收集使用最大 16 槽固定容量数组并返回实际回收数；保留 Fence 顺序、设备移除、资源保活和 `SubmitBatch` 真正的显存背压及逐 Job HRESULT 输出。移除 VRAM 的 `SetMemoryInfoProvider`（保留 AdapterMemoryConfig 注入）、`CanPlaceInL1Peek`、`MayAllocatePool`、`TagPrimaryCommittedResource`，测试迁至实际刷新/`MayPlaceInL1`/分类器/标记入口；保留启动时缓存的 residency 环境开关及其确定性测试覆盖。九个源码/测试文件净减 153 行（不含并行改动）。DLL 重编译链接成功；原生 `gpu_xor`/`gpu_sdk` 2/2，每项 18 布局、5,262,601 字节、200 dispatch，并验证回调 Fence 顺序、ring 饱和恢复和 SDK 一致性。首次 Quick 在并行新增 `hwrt-gpu` 的 `ownersSampled` 断言失败（原日志 `%TEMP%/pi-bash-4051d7d37e2075e0.log`）；源码明确该采样由默认关闭的 `PC_COMPAT_D3D12_HWRT_MEMORY_TELEMETRY` 控制，单项复跑启用后 HWRT 与 physical-budget-cpu 2/2。使用相同已构建产物、启用该开关重跑 Quick，14 套件 285/285，0 fail/skip/blocked，累计 case 20.430 s（`%TEMP%/pi-bash-e09a6a6cfde5a9c8.log`）。默认门禁仍需并行 HWRT 负责人完善测试前置配置；未更改 HWRT 断言。未部署、未执行本轮 Strict 或游戏实测；并行修改持续进入 main，当前清理在历史记录时尚未独立提交；后续旧预算入口已由 `da235b4` 独立验收入 main，旧 Detile callback 收口仍留工作区，正常 SDK 布局回归不作为 callback 生命周期验收。
 
 ### 2026-12-09 第二轮清理：三项分开验收
 
@@ -107,8 +102,6 @@ LArp 参考：`../参考/larp/crates/larp-gpu/src/{poolheap,mips,pieces,sparse,c
 
 | ID | 优先级/状态 | 确切位置、证据 | 建议及删除前条件 |
 |---|---|---|---|
-| H01 | P1 / MIGRATE | `translated/translated_graphics_bridge.cpp:1529–1618, 3334–3459, 3534–3551`，`PromoteLegacyGraphicsWarmFile`、`WritePackMigrationMarker`、`WritePackActivePointerOnce`、legacyDirectory/fromLegacy/legacyRemaining。静态盘点证实磁盘 `warm_graphics_v1` 已无平铺 `.gpr`（`flat_gpr=0`，12 个 `pack_<16hex>` 子目录 + `.active` 指针），但 `boxpcxs-runner/pipeline/precompile_shaders/precompile_shaders.cpp:989` 仍硬编码平铺路径，`warm_processes.py:220–256` 与 `test_warm_processes.py:145–197` 仍读取 `.active` 与平铺回退。 | 留待 Wave 3：先将 `precompile_shaders.cpp:989` 迁至 `pack_<fp>` 并将平铺迁移移入离线工具，再删除运行时 `PromoteLegacyGraphicsWarmFile`/`WritePackMigrationMarker`/`fromLegacy` 扫描；在 `warm_processes.py` 与测试去掉 `.active` 回退前暂保留 `WritePackActivePointerOnce` 与当前 `warm_graphics_v1/pack_<fp>` 目录。 |
-| H02 | P2 / OPEN | V1 record 解析已删除；`translated_shader_cache.cpp:734–785` 只接受 V2–V4；但 `../vicebox/tools/shader_cache_transcoder/README.md:154` 仍称 runtime 支持 V1。旧审计记录现有 36,809 条 pack records 无 V1。 | 同步转译器文档并在 V01 校验现用 pack；保持 `PCSHPK01` header version 1 与 V2–V4 record。 |
 | H04 | P1 / CLOSED-SOURCE | `scarlett_physical_budget.h`、`scarlett_vram_budget.{h,cpp}`、`srv_backing_uma_texture.cpp`、`test_indirect_payload.cpp`：已明确并文档化双口径零双计契约（`TagStreamedSubHeap` 为物理 placed-texture `ID3D12Heap` COM lease -> `streamedHeapTotal_`；`RecordSrvTextureAlloc/Free` 为逻辑唯一常驻 SRV 字节 -> `Pool::Streamed/Card`，由 `PhysicalMemoryAccount::Snapshot()` 自动扣减对齐无双计），`SetVramBudget` 同步 `SetKeptCacheBytes`，并新增纯 CPU 回归用例 `physical_budget_streamed_accounting_cpu` 覆盖隐式/显式 piece 记账、committed 溢出、对称释放与 kept 截断。 | 待 R35 Stage 2 后执行 `V01`/`V02` 重新构建与全量预算/释放对称回归验收。 生产 placed 与 standalone 混算仍开放，见 [H04a/H04b](D3D12_RUNTIME_REWORK_20261208.md)；本行关闭的只是原记账契约与显式测试。 |
 
 ## 4. 剩余测试专用生产路径
@@ -132,14 +125,10 @@ LArp 参考：`../参考/larp/crates/larp-gpu/src/{poolheap,mips,pieces,sparse,c
 
 | ID | 状态 | 位置 | 问题 / 收口状态 | 拆分归属 |
 |---|---|---|---|---|
-| S01 | OPEN | `test_binding_uma_coherency.cpp:15054–17862`，TestPhase30R14UmaCoherencyFixes，约 2812 行 | Part A–N 含 GPU write、RO guard、UAV clamp、generation、RootPool、bindless、retirement、500k descriptor allocator、view counts、纹理。 | UMA Journal / WriteWatch / Root Binding / Descriptor Allocator & Mirror / Resource Retirement / Texture Backing |
-| S03 | OPEN | `test_binding_uma_coherency.cpp` TestBugDDepthTwinsAndCrossQueueGpuOracles (~834 行)、TestBugBComputePsoFailClosedAndIndirectGpuOracle (~646 行) | 历史 bug 名称包含多个独立 contract。 | Depth Format/Twin & Queue Integration；PSO Fail-Closed 与 Indirect GPU Producer/Consumer |
 | S04 | OPEN | `test_writable_alias_gpu.cpp` RunR23UmaMemOracle (~553 行)、RunR28P0VisualClosureOracle | 混合 texture map/unmap、explicit zero、readback、format、budget。 | Texture Map/Unmap、GPU Readback、Texture Layout、Lossless Reclaim |
 | S05 | OPEN | `test_binding_uma_coherency.cpp` Phase16–21（8429、9436、9611、9802、10155、10402 附近） | CBV hash、mirror、RO Guard、TokenInspect、neutral tex、shadow 分散。 | 基础 hash、RO-guard CPU、descriptor mirror GPU、token invalidation 各自统一 fixture |
 | S06 | OPEN | 同文件 Phase6B/9A/12A/27/29；Phase7A/13A/14；Phase11A/26/29 | GPU written/readback、UMA ranges/dirty pages、Root buffer 的历史相邻阶段大量重叠。 | 分组参数化；CPU/GPU ownership、XMem/non-XMem、unaligned span、replay、queue/retirement 保留独立输入。 |
-| S07 | OPEN | 已将多个 main 拆为命名 case，但仍有过宽函数 | `test_page_directory_refresh.cpp:1667` CheckPageDirectoryCorePipeline 约 2105 行；`test_texture_layout.cpp:1617` CheckNeutralGrayGpuParity 约 1220 行，另有 CheckUnalignedRawShadowGpuParity 744 行；`test_allocator_fences.cpp:256` TestAllocatorFencesAndDescriptorsSuite 约 717 行。 | 按独立正确性约束继续拆分并复用 fixture；不能只把旧 main 搬到大函数便判定完成。 |
-| S08 | OPEN | `test_binding_uma_coherency.cpp` 约 1.9 万行（含新增 registry） | 绑定、UMA、Shadow、PSO、indirect、view、root、lifetime 同文件；链接 DLL inputs 维持大量内部依赖。 | 按功能拆 TU/测试 target；仅跨模块 integration 用例链接完整 DLL inputs。 |
-| S09 | OPEN | `test_writable_alias_gpu.cpp` R23–R28；`test_binding_uma_coherency.cpp` PhaseB、--bug-a、--phase28 参数 | 以临时修复轮次组织长期契约。 | 行为命名，历史 bug ID 留注释/commit；新测试追加到实际所属模块。 |
+| S09 | OPEN | `test_writable_alias_gpu.cpp` 的 R23–R28 历史轮次标签；UMA driver 已拆成 8 个行为 TU，原 `--bug-a` / `--phase28` 不再作为本项证据。 | 以临时修复轮次组织长期契约。 | 行为命名，历史 bug ID 留注释/commit；新测试加入所属模块。 |
 
 ## 7. 跨文件重复职责矩阵
 
@@ -187,34 +176,30 @@ d3d12_xs/tests/
 
 | 顺序 | 任务 | 范围与当前状态 |
 |---|---|---|
-| 1 | 验收真实性与资源正确性 | `N01`、`N03`、`N06/N07`：**`CLOSED-SOURCE`**（待 `V01`/`V02` 验收）；`R01–R05`：`INTEGRATED`（待 `V02`/`V03`） |
-| 2 | 历史兼容与死代码 | `H04`、`T03`、`T16`、`N04`、`N05`、`N12`：**`CLOSED-SOURCE`**（待 `V01`/`V02` 验收）；剩余 `OPEN/MIGRATE`：`H01`、`H02`（ViceBox README 文档同步） |
-| 3 | 合并测试与公共 runner | `N02`、`N11`、`E09`：**`CLOSED-SOURCE`**（待 `V01`/`V02` 验收）；剩余 `OPEN`：`S01`、`S03–S09`、`D01–D09`、`D11` |
-| 4 | 新资源架构与回收 | `N08`、`N09`、`N10`：**`CLOSED-SOURCE`**（待 `V01`/`V02` 验收）；`R06–R09`、`M01–M06`：按 `INTEGRATED`/`OPEN`/`INVESTIGATE` 待 `V03` 实机对比 |
-| 5 | 统一验收 | `V01–V03`：**部分执行，未闭环**（22:33 已有新版构建；当前完整门禁 receipt 待归档；Step 2c/手动运行 Device Hung 与缺少固定场景性能采样是实机阻塞，见 §0） |
+| 1 | 验收真实性与资源正确性 | `N01`、`N03`、`N06`：**`CLOSED-SOURCE`**（待 `V01`/`V02` 验收）；`R01–R05`：`INTEGRATED`（待 `V02`/`V03`） |
+| 2 | 历史兼容与死代码 | `H04`、`T03`、`T16`、`N04`、`N12`：**`CLOSED-SOURCE`**（待 `V01`/`V02`）；H01 源码与离线门禁已核验，已移出待办。 |
+| 3 | 合并测试与公共 runner | `N02`、`N11`、`E09`：**`CLOSED-SOURCE`**（待 `V01`/`V02` 验收）；剩余 `OPEN`：`S04–S06`、`S09`、`D01–D09`、`D11` |
+| 4 | 新资源架构与回收 | `N09`、`N10`：**`CLOSED-SOURCE`**（待 `V01`/`V02` 验收）；`R06–R09`、`M01–M06`：按 `INTEGRATED`/`OPEN`/`INVESTIGATE` 待 `V03` 实机对比 |
+| 5 | 统一验收 | `V01–V03`：**部分执行，未闭环**；历史故障仍保留。已记录一次冻结 DLL 的确定性 Demo 配对，另有最终私有集成 DLL `630EE353…` 的完整 strict 回执（288/288）；实际游戏完成一次独立稳定性/抓帧检查，但不能认定光照、几何或景深正确；重复性能配对与镜头对齐的画面验收仍未完成。见 §0。 |
 
 | ID | 优先级/状态 | 统一验收要求 |
 |---|---|---|
 | V01 | P0 / INTEGRATED | R35 Stage 2 后统一重建全部 DLL/测试及调用者，验证 GDKX ABI、import/export、PCSH V1 record 拒绝、V2/V3/V4 现用 pack 加载、PSO、`E09` 目标移除及 `N12` 清理后零链接缺失；确认产物指纹与验收源码一致。源码闭合不能替代构建验收。 |
-| V02 | P0 / INTEGRATED | 全量 CPU/GPU/SDK 门禁验收（通过 `N02`/`N03` 统一结构化 `CASE_RESULT:`/`SUMMARY:` 校验，确认 `N01` 无 `SKIP` 冒充 `PASS`）：覆盖 Submission Plan、GPU Journal、`t01-touched-heap-policy`（0/2 heap、native prefix fallback、裸 memcpy、64ms cadence）、RO 多 alias/remap、GPU_UPLOAD fallback、sparse geometry 4-frame/200ms retire 与 2s unmap、HWRT meshlet/AS/slab、纹理 live/kept/zero budget 与 `N06`/`N07`/`N08`（1D/Cube/3D/HDR 退休、全范围中页探针/ABA、>4096 公平游标）、`H04` 物理/逻辑记账、`N10` 并发 provider drain、`T03` 配置缓存、host-monotonic timestamp、`E09` 合并后的 `test_uma_write_watch_cpu` 等。 |
-| V03 | P1 / INTEGRATED | 同场景、相同 shader pack/driver/FSR/分辨率对比 R34；记录实际 Draw/Dispatch/Indirect 工作量、CPU/GPU 阶段、DXGI local/non-local、Private Commit、物理 heap bytes 与有效 bytes。按工作量归一化，分别验证 R01–R05 与 M01–M05 的实际减少量；不以源码行数或单次调用次数推导收益。 |
+| V02 | P0 / INTEGRATED | 全量 CPU/GPU/SDK 门禁验收（通过 `N02`/`N03` 统一结构化 `CASE_RESULT:`/`SUMMARY:` 校验，确认 `N01` 无 `SKIP` 冒充 `PASS`）：覆盖 Submission Plan、GPU Journal、`t01-touched-heap-policy`（0/2 heap、native prefix fallback、裸 memcpy、64ms cadence）、RO 多 alias/remap、GPU_UPLOAD fallback、sparse geometry 4-frame/200ms retire 与 2s unmap、HWRT meshlet/AS/slab、纹理 live/kept/zero budget （真实 resolver 的 1D/Cube/3D/HDR 退休、保留全范围中页探针/ABA 和 >4096 公平游标回归）、`H04` 物理/逻辑记账、`N10` 并发 provider drain、`T03` 配置缓存、host-monotonic timestamp、`E09` 合并后的 `test_uma_write_watch_cpu` 等。 |
+| V03 | P1 / INTEGRATED | 性能和内存用确定性 Demo，在相同 mode/pack、driver、分辨率、FSR Off、工作量与预热条件下配对；记录 Draw/Dispatch/Indirect、CPU/GPU 阶段、DXGI local/non-local、进程 private、物理 heap 与有效 bytes，区分快照与峰值。真实游戏只验正确性，不以旧 R34 或不同进度的游戏帧、单次调用次数、源码行数推导收益。 |
 
 删除前检查生产、测试、工具、函数指针、虚表、GetProcAddress、模板、条件编译、Runner 和 ViceBox；迁移有效断言，再删除旧接口。回归记录保留精确 GPU 字节、canary、queue/fence、remap、partial write、explicit zero、OOM/cache-only 与 alloc/free 对称性。完成某项真实验收后移除对应待办；不要保留已解决历史报告或重复 ZIP。主代理统一构建、实机与提交，勿覆盖并行工作。
 
 ## 11. 复核问题与 Wave 3 源码收口（19:22–19:54）
 
-以下 `N01–N12` 均已于 Wave 3 完成源码修复并静态冻结，**全部待 R35 Stage 2 后由 `V01`/`V02` 重新构建与全量门禁测试验收**：
+下表仅列 Wave 3 尚需验收的条目；已在本轮逐项验证的 `N05`、`N07`、`N08` 只保留 §0 回执。其余按 `V01`/`V02` 继续验证。
 
 | ID | 优先级/状态 | 收口详情与待验证项 |
 |---|---|---|
 | N01 | P0 / CLOSED-SOURCE | `test_common_runner.h` 统一 `CaseOutcome::{Pass,Fail,Skip,Blocked}`，必选用例返回 `Skip` 自动升级为 `FAIL`（`mandatory_skip` 计数 + exit `1`），`Blocked` 恒失败；`test_binding_uma_coherency.cpp`（全部 `SKIP`/`return 0` 及部分子 oracle 静默跳过已替换为 `ReturnTestSkip`/`ReturnTestBlocked`）、`test_texture_layout.cpp`（`mixed_uma_read` / `sdk_*` / `gpu_sdk` 返回 `CaseResult::Skip` 且严格校验 `--xmem`）、`test_writable_alias_gpu.cpp` 等全部 12 个结构化套件均不再将 `SKIP` 记作 `PASS`。待 `V02` 运行验证。 |
 | N02 | P1 / CLOSED-SOURCE | 新增纯 C++20 STL 轻量头文件 `boxpcxs/d3d12_xs/test_common_runner.h`（统一 `--list`/`--help`/`--case`/`--group`/`--require*`、去重选择、非法参数 exit `2`、`FAIL`/`BLOCKED`/mandatory `SKIP`/0 用例 exit `1`、机读 `CASE_LIST:`/`CASE_RESULT:`/`SUMMARY:`），全部 12 个结构化 D3D12 测试源文件已迁移接入（含 `test.cpp`、`test_binding_uma_coherency.cpp`、`test_writable_alias_gpu.cpp`、`test_texture_layout.cpp`、`test_allocator_fences.cpp`、`test_placement_policy.cpp`、`test_queue_sync.cpp`、`test_page_directory_refresh.cpp`、`test_pcsh_contract.cpp`、`test_pso_pipeline.cpp`、`test_indirect_payload.cpp`、`test_uma_write_watch_cpu.cpp`）。待 `V01`/`V02` 验证。 |
 | N03 | P0 / CLOSED-SOURCE | `d3d12_xs/build.ps1` 已为全部 14 个测试 spec 标注 `Gate`/`Requires`/`OptionalDeps`/`StructuredRunner` 并新增 `-Gate <default|cpu|gpu|full|strict>`、`-RequireGpu`、`-RequireXmem`、`-RequireSdk`、`-ShowManifest`；`tools/ModuleBuildCommon.ps1` 的 `Invoke-BoxPcXsTests` 现流式解析 `CASE_RESULT:` 与 `SUMMARY:`，强制校验 `executed > 0`、`fail == 0`、`blocked == 0`、`mandatory_skip == 0`、`CASE_RESULT` 条数一致及必选依赖门禁（向后兼容其余 7 个模块 `build.ps1`）。待 `V01`/`V02` 实测。 |
-| N04 | P1 / CLOSED-SOURCE | 已核对零外部消费并删除孤立探针：`core/d3d12_xs_cmdlist_graphics_state.cpp` 移除 `INDIRECT_MESH_PROBE_STATIC_OPS`/`captureStaticScissors`/`CaptureTitleScissorSet` 调用；`scarlett_descriptor_bridge.h`、`descriptor_shadow_pool.cpp`、`descriptor_tables.cpp` 移除 `INDIRECT_MESH_PROBE_GPU_DIR` 与 `RawSrvPublicationProbeEnabled` / `PublishedRawSrvBinding` / `captureRawSrv` 热路径分支（`-139` 行）；`docs/D3D12_INTEGRATION.md` 删除已废弃的 `TERRAIN_PACK_*` / `PACK_CLWB_*` / `GPU_DIR` 段落（保留现役 GBuffer capture、`sync_diag` 与通用 `INDIRECT_MESH_PROBE`）。注：`scarlett_sync_diagnostics.h:41` 保留 `CaptureTitleScissorSet = 80` 枚举编号以维持离线读取器 ID 稳定（零发送端）；`vicebox/title_hooks/vicebox_pack_clwb.*` 留待 Stage 2 后清理。待 `V01`/`V02` 验证。 |
-| N05 | P1 / CLOSED-SOURCE | 已从 `scarlett_srv_backing.h` 与 `srv_backing_uma_texture.cpp` 删除无读取者的 `kMaxPinnedUmaTextureBytes`、`pinnedUmaTextureBytes_`、`maxPinnedUmaTextureBytes_`（全局 0 残留）。待 `V01` 构建验证。 |
-| N06 | P0 / CLOSED-SOURCE | `scarlett_srv_backing.h` 与 `srv_backing_uma_texture.cpp`：将 `UmaTextureCacheNode::pinned` 改名为 `nonDowngradable` 以区分"活跃期不可降级"与"死 VA 可退休"；所有活跃纹理绑定统一进入 `umaTextureLru_` 参与 Step 1 死 VA 退休（完全 unmap 后进入 `kept`/释放，活跃引用继续保护），并在 `test_texture_layout.cpp` `pinned_policy_and_content_store_gpu` 新增 1D/Cube/3D/HDR 多 VA 共享与末次 VA 退休 GPU 回归。待 `V02` 验证。 |
-| N07 | P0 / CLOSED-SOURCE | `scarlett_srv_backing.h`、`srv_backing_texture_store.h`、`srv_backing_uma_texture.cpp`：新增单调 `bindingToken`（插入及原地 mip 升级递增）、全范围页提交探针 `ProbeFullSpanHasCommittedBytes`（逐页检查 XMem 4K/64K 或 Win32 VAD，中间页仍提交时绝不误删）以及锁内二次校验 `MatchesDeadVaDetachIdentity`（复核 token + `resource*` + `hosted*` + XMem `mappingGen`）；`test_texture_layout.cpp` 新增 `dead_va_probe_aba_cursor` 与 XMem 三页中页存活回归。待 `V02` 验证。 |
-| N08 | P1 / CLOSED-SOURCE | `scarlett_srv_backing.h`、`srv_backing_texture_store.h`、`srv_backing_uma_texture.cpp`：新增 `NotifyUmaTextureVaUnmapped` 优先提示队列（Phase 1A）与迭代器安全环绕游标 `deadVaSweepCursor_` / `IncrementalListSweepCursor`（Phase 1B，所有删除/LRU splice 自动推进游标），消除 4096 队尾冷项饿死后方死绑定的风险；`dead_va_probe_aba_cursor` 覆盖 5000 绑定公平推进与 splice 安全回归。待 `V02` 验证。 |
+| N06 | P0 / CLOSED-SOURCE | `scarlett_srv_backing.h` 与 `srv_backing_uma_texture.cpp`：将 `UmaTextureCacheNode::pinned` 改名为 `nonDowngradable` 以区分"活跃期不可降级"与"死 VA 可退休"；所有活跃纹理绑定统一进入 `umaTextureLru_` 参与 Step 1 死 VA 退休（完全 unmap 后进入 `kept`/释放，活跃引用继续保护），并在 `test_texture_layout.cpp` `pinned_policy_and_content_store_gpu` 新增 1D/Cube/3D/HDR 多 VA 共享与末次 VA 退休 GPU 回归。已通过真 GPU 资源的内容仓库生命周期与普通 resolver 的 kept 回归；保留各维度通过真实 resolver 的 unmap→扫描→退休端到端验证。 |
 | N09 | P1 / CLOSED-SOURCE | `scarlett_srv_backing.h`、`srv_backing_uma_texture.cpp`、`uma_budget_trim.cpp`：`TrimKeptTexturesToBudget` 新增可选 `const CacheTrimDecision* precomputedDecision = nullptr` 参数，`uma_budget_trim.cpp`、`TrimTextureCacheToTotalBudget` 及 `InsertOrReuseUmaTexture`（且 `keptNow == 0 && freeHeapBytes == 0` 时直接跳过）均只计算一次预算决策；删除无调用的 `TextureContentStore::ComputeDefaultKeptCapBytes` 与 `kMaxKeptCapBytes`。待 `V01`/`V02` 验证。 |
 | N10 | P1 / CLOSED-SOURCE | 全面加固并发 reader 生命周期：`scarlett_pipeline_binding.h` / `translated_pipeline_library.{h,cpp}` 将 `ScopedPsoLruFrame3dProvider` 改为 SRWLOCK 值存储 + 32 深 token 栈（无锁快速路径 + 析构排空并发 reader 且支持交叉 scope 正确恢复），`UnregisterIdleTrimHook` 新增 CV 排空与线程重入保护；`queue_exec_present.cpp` 为 `MirrorSyncCadenceState` 增加 `SRWLOCK` 排空并发时钟读；`srv_backing_decode.cpp` 核对 `SetUmaBufferSlabPoolClock` 等均为无状态静态函数指针 + acquire/release 原子读写，无栈悬空风险；`test_pso_pipeline.cpp` 新增 4 线程并发毒丸回归 `lru_frame3d_provider_lifetime_and_t03_config`。待 `V02` 验证。 |
 | N11 | P2 / CLOSED-SOURCE | 已将 `test_writable_alias_gpu.cpp` 的 6 项 `ShouldPinUmaTextureFromEviction` 策略断言合并至 `test_texture_layout.cpp` 唯一纯 CPU 参数化用例 `pinning_policy_table`（15 行，含 `TEXTURE1D`），并删除前者重复策略断言（保留所有 live/dead/fence GPU oracle）。待 `V02` 验证。 |
