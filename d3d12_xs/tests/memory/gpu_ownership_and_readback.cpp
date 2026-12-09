@@ -1,5 +1,6 @@
 #include "../integration/uma_coherency_common.h"
 #include "../fixtures/buffer_readback_fixture.h"
+#include "../../memory/scarlett_page_directory_internal.h"
 #include "../fixtures/guard_clock_fixture.h"
 
 // Behavioral coverage: GPU-RO MarkWritten clipping, differential selective UAV
@@ -21,6 +22,77 @@ bool TryStageUmaPlacedTexture(
 
 namespace pc_compat::uma_coherency_test {
 namespace {
+
+// Exercise the production directory adoption policy with two normal small
+// allocations, not a game's full page directory, device, queue or submission.
+int RunPageDirectoryNativeOwner()
+{
+    using Microsoft::WRL::ComPtr;
+    ComPtr<ID3D12Device> device;
+    if (!CreateOracleD3D12Device(device)) return ReturnTestBlocked("H13 needs a D3D12 device");
+    struct RestoreBudget {
+        std::shared_ptr<ScarlettVramBudget> prior = ScarlettVramBudget::GetPrimaryInstance();
+        ~RestoreBudget() { ScarlettVramBudget::SetPrimaryInstance(prior); }
+    } restore;
+    auto a = std::make_shared<ScarlettVramBudget>(), b = std::make_shared<ScarlettVramBudget>();
+    constexpr UINT64 bytes = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+        D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, bytes, 1u, 1u, 1u,
+        DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+    const auto create = [&](const std::shared_ptr<ScarlettVramBudget>& owner, ComPtr<ID3D12Resource>& slot) {
+        ComPtr<ID3D12Resource> resource;
+        if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &desc,
+                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&resource)))) return false;
+        const auto actual = resource->GetDesc();
+        const UINT64 physical = device->GetResourceAllocationInfo(0u, 1u, &actual).SizeInBytes;
+        if (physical != bytes) return false;
+        ScarlettVramBudget::SetPrimaryInstance(owner);
+        page_dir_detail::AdoptDirectoryGpuBacking(slot, std::move(resource), physical);
+        return !!slot;
+    };
+    const auto counts = [](const std::shared_ptr<ScarlettVramBudget>& budget) {
+        return std::array<UINT64, 2>{budget->SnapshotPhysicalAccount().PoolBytes(
+            PhysicalMemoryPool::Bind, PhysicalMemoryPlace::Card), budget->SnapshotLiveSubBreakdown().intL1PageDirBytes};
+    };
+    ComPtr<ID3D12Resource> dirA, dirB;
+    if (!create(a, dirA) || !create(b, dirB)) return kTestRcFail;
+    const std::array<UINT64, 2> charged{bytes, bytes}, empty{};
+    const auto stillBoth = [&] { return counts(a) == charged && counts(b) == charged; };
+    const bool made = stillBoth();
+    auto retained = dirA; // a submission snapshot could hold this same COM lease.
+    dirA.Reset();
+    const bool preserved = stillBoth();
+    retained.Reset();
+    const auto releasedA = counts(a), retainedB = counts(b);
+    dirB.Reset();
+    const bool ok = made && preserved && releasedA == empty && retainedB == charged && counts(b) == empty;
+    std::printf("%s: H13 native=%llu both=%u retained=%u afterA=%llu/%llu B=%llu/%llu finalB=%llu\n",
+        ok ? "PASS" : "FAIL", bytes, unsigned(made), unsigned(preserved), releasedA[0], releasedA[1],
+        retainedB[0], retainedB[1], counts(b)[0]);
+    return ok ? kTestRcPass : kTestRcFail;
+}
+
+// No device is supplied or shut down: this tests only the process-local weak
+// diagnostics selector used by a retiring DeviceFastState.
+int RunPageDirectoryPrimarySelection()
+{
+    using Directory = ScarlettTranslatedPageDirectory;
+    struct RestoreSelector {
+        std::shared_ptr<Directory> previous = Directory::GetPrimaryInstance();
+        ~RestoreSelector() { Directory::SetPrimaryInstance(previous); }
+    } restore;
+    const auto older = std::make_shared<Directory>(), newer = std::make_shared<Directory>();
+    Directory::SetPrimaryInstance(older);
+    Directory::SetPrimaryInstance(newer);
+    Directory::ClearPrimaryInstanceIf(older);
+    const bool kept = Directory::GetPrimaryInstance() == newer;
+    Directory::ClearPrimaryInstanceIf(newer);
+    const bool cleared = !Directory::GetPrimaryInstance();
+    std::printf("%s: H14 staleReleaseKeptNew=%u ownerReleaseCleared=%u\n",
+        kept && cleared ? "PASS" : "FAIL", unsigned(kept), unsigned(cleared));
+    return kept && cleared ? kTestRcPass : kTestRcFail;
+}
 
 int RunPageDirectoryRecyclerCharge()
 {
@@ -1883,6 +1955,14 @@ void RegisterGpuOwnershipAndReadbackCases(std::vector<pc_compat::test_runner::Ca
 {
     using pc_compat::test_runner::kDepGpu;
 
+    cases.push_back(MakeCaseSpec(
+        "h13-native-page-directory-owner", "memory", "pagedir,retirement", kDepGpu, false, false, false,
+        "Small native directory adopts its original budget through final COM release",
+        &RunPageDirectoryNativeOwner));
+    cases.push_back(MakeCaseSpec(
+        "h14-page-directory-primary-selection", "memory", "pagedir,diagnostics", pc_compat::test_runner::kDepCpu,
+        false, false, false, "Retiring an older directory leaves a newer diagnostic primary intact",
+        &RunPageDirectoryPrimarySelection));
     cases.push_back(MakeCaseSpec(
         "h04b-page-directory-recycler-charge", "memory", "h04b,staging", kDepGpu, true, true, false,
         "PageDir recycler charges pooled and uncached native buffers exactly once",

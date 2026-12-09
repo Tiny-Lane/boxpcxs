@@ -1,6 +1,5 @@
 #include "scarlett_page_directory_internal.h"
 #include "../scarlett_gpu_written_tracker.h"
-#include "../scarlett_vram_budget.h"
 
 namespace pc_compat {
 
@@ -1067,13 +1066,7 @@ try
     nativeSubmissionEpoch = std::move(nativeEpoch);
 
     submissionSyncFailed.store(false, std::memory_order_release);
-    directoryGpuBuffer = std::move(dirGpu);
-    accountedDirectoryL1Bytes = 0ull;
-    if (auto budget = ScarlettVramBudget::GetPrimaryInstance()) {
-        budget->RecordInternalL1Alloc(kDirectoryBytes);
-        budget->RecordInternalL1SubAlloc(ScarlettVramBudget::InternalL1Sub::PageDir, kDirectoryBytes);
-        accountedDirectoryL1Bytes = kDirectoryBytes;
-    }
+    AdoptDirectoryGpuBacking(directoryGpuBuffer, std::move(dirGpu), kDirectoryBytes);
     directoryShadow.Activate();
     directoryGpuVa = directoryGpuBuffer->GetGPUVirtualAddress();
     directoryGpuVaAtomic.store(directoryGpuVa, std::memory_order_release);
@@ -1279,7 +1272,6 @@ void ScarlettTranslatedPageDirectory::Shutdown() noexcept
     m.refusedPages.clear();
     m.refusedPagesMapGen = 0ull;
 
-    const auto budget = ScarlettVramBudget::GetPrimaryInstance();
     for (Impl::Arena& arena : m.arenas) {
         if (arena.cpuMirror) {
             ::VirtualFree(arena.cpuMirror, 0u, MEM_RELEASE);
@@ -1305,14 +1297,6 @@ void ScarlettTranslatedPageDirectory::Shutdown() noexcept
     m.faultGpuVaAtomic.store(0ull, std::memory_order_release);
     m.faultResourceAtomic.store(nullptr, std::memory_order_release);
 
-    if (m.accountedDirectoryL1Bytes > 0ull) {
-        if (budget) {
-            budget->RecordInternalL1Free(m.accountedDirectoryL1Bytes);
-            budget->RecordInternalL1SubFree(
-                ScarlettVramBudget::InternalL1Sub::PageDir, m.accountedDirectoryL1Bytes);
-        }
-        m.accountedDirectoryL1Bytes = 0ull;
-    }
     m.directoryGpuBuffer.Reset();
     m.directoryShadow.Reset();
     m.directoryGpuVa = 0ull;
@@ -1471,6 +1455,17 @@ void ScarlettTranslatedPageDirectory::SetPrimaryInstance(
 {
     std::lock_guard<std::mutex> lock(g_primaryPageDirMutex);
     g_primaryPageDir = std::move(instance);
+}
+
+void ScarlettTranslatedPageDirectory::ClearPrimaryInstanceIf(
+    const std::shared_ptr<ScarlettTranslatedPageDirectory>& expected) noexcept
+{
+    if (!expected) return;
+    std::lock_guard<std::mutex> lock(g_primaryPageDirMutex);
+    // Compare control blocks while holding the same mutex as publication;
+    // do not promote an unrelated directory (or run its destructor here).
+    if (!g_primaryPageDir.owner_before(expected) && !expected.owner_before(g_primaryPageDir))
+        g_primaryPageDir.reset();
 }
 
 std::shared_ptr<ScarlettTranslatedPageDirectory>

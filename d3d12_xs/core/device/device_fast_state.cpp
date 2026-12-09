@@ -709,7 +709,7 @@ void DeviceFastState::Shutdown() noexcept
         translatedPageDirectoryAttempted = false;
     }
     if (pageDirToStop) {
-        pc_compat::ScarlettTranslatedPageDirectory::SetPrimaryInstance(nullptr);
+        pc_compat::ScarlettTranslatedPageDirectory::ClearPrimaryInstanceIf(pageDirToStop);
         pageDirToStop->Shutdown();
     }
 }

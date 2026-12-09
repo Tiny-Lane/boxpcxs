@@ -37,6 +37,16 @@ namespace pc_compat {
 
 namespace page_dir_detail {
 
+// Install only freshly-created, committed directory backing. Its one physical
+// charge follows the native allocation, including references held by snapshots.
+inline void AdoptDirectoryGpuBacking(Microsoft::WRL::ComPtr<ID3D12Resource>& slot,
+    Microsoft::WRL::ComPtr<ID3D12Resource>&& created, UINT64 allocationBytes) noexcept
+{
+    pool_core::AttachVramBudgetTag(created.Get(), allocationBytes, pool_core::PoolBudgetKind::Internal,
+        ScarlettVramBudget::StagingSub::Other, ScarlettVramBudget::InternalL1Sub::PageDir);
+    slot = std::move(created);
+}
+
 class BvhBuildCompletion final :
     public Microsoft::WRL::RuntimeClass<
         Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IUnknown> {
@@ -820,7 +830,6 @@ struct ScarlettTranslatedPageDirectory::Impl {
     Microsoft::WRL::ComPtr<ID3D12Resource> directoryGpuBuffer;
     page_dir_detail::SparseDirectoryShadow directoryShadow;
     D3D12_GPU_VIRTUAL_ADDRESS directoryGpuVa = 0ull;
-    uint64_t accountedDirectoryL1Bytes = 0ull;
 
     Microsoft::WRL::ComPtr<ID3D12Resource> faultBuffer;
     Microsoft::WRL::ComPtr<ID3D12Resource> faultReadbackBuffer;

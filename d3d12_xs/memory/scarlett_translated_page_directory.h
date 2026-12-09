@@ -351,6 +351,8 @@ public:
         ID3D12Resource* output, uint64_t titleAddress, uint64_t& completionAddress) noexcept;
     static void SetPrimaryInstance(std::shared_ptr<ScarlettTranslatedPageDirectory> instance) noexcept;
     [[nodiscard]] static std::shared_ptr<ScarlettTranslatedPageDirectory> GetPrimaryInstance() noexcept;
+    // Tear down one diagnostics owner without unpublishing a newer session.
+    static void ClearPrimaryInstanceIf(const std::shared_ptr<ScarlettTranslatedPageDirectory>& expected) noexcept;
 
     // Register one reserved run per heap. The caller must keep the heap alive
     // and retire all recorded uses before unregistering it or reusing its slots.
