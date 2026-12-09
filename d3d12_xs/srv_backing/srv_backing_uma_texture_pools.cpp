@@ -4,6 +4,7 @@
 #include "../../common/pc_compat_hash.h"
 #include "../memory/scarlett_mapped_identity.h"
 #include "../memory/scarlett_resource_pool_core.h"
+#include "../uma_upload/uma_subresource_transfer.h"
 
 #include <cstdio>
 #include <new>
@@ -2088,35 +2089,70 @@ bool HashResidentMipRange128(
                      static_cast<uint64_t>(layout.totalSizeBytes);
     bool anyNonZero = false;
     for (UINT s = 0u; s < slices; ++s) {
+        if (s != 0u && layout.arrayStrideBytes > SIZE_MAX / static_cast<size_t>(s)) {
+            return false;
+        }
         const size_t sliceOff = static_cast<size_t>(s) * layout.arrayStrideBytes;
         for (UINT m = startMip; m < endMipExclusive; ++m) {
-            const size_t mipOff = sliceOff + layout.mips[m].offsetBytes;
-            const size_t mipLen = layout.mips[m].sizeBytes;
-            if (mipLen == 0u || mipOff >= layout.totalSizeBytes || mipLen > layout.totalSizeBytes - mipOff ||
-                static_cast<UINT64>(mipOff) > UINT64_MAX - srcBaseVa) {
+            const auto& mip = layout.mips[m];
+            // Hash only the transfer-owned segments of this subresource. An
+            // array mip is one slice tall, and volume slabs advance by the
+            // storage stride instead of forming one contiguous mip range.
+            const auto storage = layout.TransferStorage(mip);
+            const size_t spanBytes = storage.SpanBytes();
+            const size_t packedBytes = storage.PackedBytes();
+            if (spanBytes == 0u || packedBytes == 0u || mip.offsetBytes > layout.totalSizeBytes ||
+                sliceOff > layout.totalSizeBytes - mip.offsetBytes) {
                 return false;
             }
-            const UINT64 subVa = srcBaseVa + static_cast<UINT64>(mipOff);
-            const auto probe = QueryUmaRangeStateFastCached(subVa, mipLen);
-            if (!probe.readable) return false;
-            const UINT64 readVa = probe.cpuVa ? probe.cpuVa : subVa;
+            const size_t subOff = sliceOff + mip.offsetBytes;
+            if (spanBytes > layout.totalSizeBytes - subOff ||
+                static_cast<UINT64>(subOff) > UINT64_MAX - srcBaseVa) {
+                return false;
+            }
+            const UINT64 subVa = srcBaseVa + static_cast<UINT64>(subOff);
             bool subHasNz = false;
-            if (!uma_upload_detail::ScanUmaBytesGuarded(
-                    reinterpret_cast<const std::byte*>(static_cast<UINT_PTR>(readVa)), mipLen, subHasNz)) {
-                return false;
-            }
-            if (!subHasNz) {
-                // Any all-zero subresource means streaming is still incomplete; keep private until populated.
+            bool subHasSegment = false;
+            uint64_t subLo = 0ull, subHi = 0ull;
+            const bool complete = uma_upload_detail::VisitStorageSegments(
+                storage, static_cast<uintptr_t>(subVa),
+                [&](uintptr_t segVa, size_t packedOff, size_t segBytes) noexcept {
+                    const UINT64 segTitleVa = static_cast<UINT64>(segVa);
+                    const auto probe = QueryUmaRangeStateFastCached(segTitleVa, segBytes);
+                    if (!probe.readable) return false;
+                    const UINT64 readVa = probe.cpuVa ? probe.cpuVa : segTitleVa;
+                    bool segHasNz = false;
+                    if (!uma_upload_detail::ScanUmaBytesGuarded(
+                            reinterpret_cast<const std::byte*>(static_cast<UINT_PTR>(readVa)), segBytes, segHasNz)) {
+                        return false;
+                    }
+                    subHasNz = subHasNz || segHasNz;
+                    uint64_t segLo = 0ull, segHi = 0ull;
+                    if (!SafeHashUmaBytes128(readVa, static_cast<UINT64>(segBytes), /*fullDigest=*/true, segLo, segHi)) {
+                        return false;
+                    }
+                    if (!subHasSegment) {
+                        subLo = segLo;
+                        subHi = segHi;
+                        subHasSegment = true;
+                    } else {
+                        const uint64_t segIndex = static_cast<uint64_t>(packedOff / segBytes);
+                        subLo = pc_compat::hash::SplitMix64(
+                            subLo ^ segLo ^ ((segIndex + 1ull) * 0x9E3779B185EBCA87ull));
+                        subHi = pc_compat::hash::SplitMix64(
+                            subHi ^ segHi ^ (static_cast<uint64_t>(segBytes) * 0xC2B2AE3D27D4EB4Full));
+                    }
+                    return true;
+                });
+            if (!complete || !subHasSegment || !subHasNz) {
+                // Any unreadable segment, or an all-zero subresource, means
+                // streaming is still incomplete; keep private until populated.
                 return false;
             }
             anyNonZero = true;
-            uint64_t subLo = 0ull, subHi = 0ull;
-            if (!SafeHashUmaBytes128(readVa, static_cast<UINT64>(mipLen), /*fullDigest=*/true, subLo, subHi)) {
-                return false;
-            }
             const uint64_t tag = (static_cast<uint64_t>(s) << 32u) | static_cast<uint64_t>(m);
             accLo = pc_compat::hash::SplitMix64(accLo ^ subLo ^ (tag * 0x9E3779B185EBCA87ull));
-            accHi = pc_compat::hash::SplitMix64(accHi ^ subHi ^ (static_cast<uint64_t>(mipLen) * 0xC2B2AE3D27D4EB4Full));
+            accHi = pc_compat::hash::SplitMix64(accHi ^ subHi ^ (static_cast<uint64_t>(packedBytes) * 0xC2B2AE3D27D4EB4Full));
         }
     }
     if (!anyNonZero) return false;
