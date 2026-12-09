@@ -355,6 +355,14 @@ thread_local bool g_lastRootVaRecordedGpuCopy = false;
 // avoided. Entries are stored only for registrations that already had a
 // native resource at peek time, so lazy/proxy materialization always takes
 // the slow path.
+//
+// Lifetime boundary: each entry holds a strong ComPtr reference. Entries
+// are released only when their direct-mapped forward slot is overwritten
+// by a different key, or when ClearGraphicsRootVaStableCacheForDevice()
+// runs (the command-list Reset path). They are intentionally not released
+// by the thread_local destructor: recording threads are long-lived, so
+// overwrite and the explicit clear are the release points that bound how
+// long retired native resources stay resident.
 struct GraphicsRootVaStableCache {
     static constexpr size_t kSlots = 64u;
     struct Entry {
@@ -378,7 +386,18 @@ struct GraphicsRootVaStableCache {
         D3D12_GPU_VIRTUAL_ADDRESS gpuVa = 0ull;
         ComPtr<ID3D12Resource> native;
     };
+    // Bounded reverse index (resource + gpuVa + type -> forward slot) so
+    // LookupGraphicsRootVaStableBase is O(1) instead of a 64-entry scan.
+    // A reverse hit is only trusted after every identity field of the
+    // forward entry has been revalidated, so an overwritten forward slot
+    // or a colliding reverse slot degrades to a miss, never a stale base.
+    static constexpr size_t kReverseSlots = 128u;
+    struct ReverseEntry {
+        bool valid = false;
+        uint32_t forwardIndex = 0u;
+    };
     std::array<Entry, kSlots> entries{};
+    std::array<ReverseEntry, kReverseSlots> reverse{};
 
     static size_t SlotFor(UINT64 registryId, UINT64 lookupVa,
                           D3D12_ROOT_PARAMETER_TYPE type) noexcept
@@ -390,24 +409,58 @@ struct GraphicsRootVaStableCache {
         h ^= h >> 33u;
         return static_cast<size_t>(h) & (kSlots - 1u);
     }
+
+    static size_t ReverseSlotFor(ID3D12Resource* resource, D3D12_GPU_VIRTUAL_ADDRESS gpuVa,
+                                 D3D12_ROOT_PARAMETER_TYPE type) noexcept
+    {
+        UINT64 h = gpuVa ^
+            (static_cast<UINT64>(reinterpret_cast<uintptr_t>(resource)) * 0x9E3779B97F4A7C15ull);
+        h ^= static_cast<UINT64>(type) * 0xBF58476D1CE4E5B9ull;
+        h ^= h >> 33u;
+        h *= 0xFF51AFD7ED558CCDull;
+        h ^= h >> 33u;
+        return static_cast<size_t>(h) & (kReverseSlots - 1u);
+    }
+
+    void Clear() noexcept
+    {
+        for (auto& entry : entries) {
+            entry = Entry{};
+        }
+        for (auto& slot : reverse) {
+            slot = ReverseEntry{};
+        }
+    }
 };
 thread_local GraphicsRootVaStableCache g_graphicsRootVaStableCache{};
 
 bool LookupGraphicsRootVaStableBase(
     ID3D12Resource* resource, D3D12_GPU_VIRTUAL_ADDRESS gpuVa,
-    D3D12_ROOT_PARAMETER_TYPE type, D3D12_GPU_VIRTUAL_ADDRESS& outBaseGpuVa) noexcept
+    D3D12_ROOT_PARAMETER_TYPE type, UINT64 registryId, UINT64 bufferEpoch,
+    D3D12_GPU_VIRTUAL_ADDRESS& outBaseGpuVa) noexcept
 {
     outBaseGpuVa = 0ull;
     if (!resource || !gpuVa) {
         return false;
     }
-    for (const auto& e : g_graphicsRootVaStableCache.entries) {
-        if (e.valid && e.native.Get() == resource && e.type == type && e.gpuVa == gpuVa) {
-            outBaseGpuVa = e.baseGpuVa;
-            return e.baseGpuVa != 0ull;
-        }
+    const auto& cache = g_graphicsRootVaStableCache;
+    const auto& rev = cache.reverse[GraphicsRootVaStableCache::ReverseSlotFor(resource, gpuVa, type)];
+    if (!rev.valid || rev.forwardIndex >= g_graphicsRootVaStableCache.kSlots) {
+        return false;
     }
-    return false;
+    const auto& e = cache.entries[rev.forwardIndex];
+    if (!e.valid || e.native.Get() != resource || e.type != type || e.gpuVa != gpuVa) {
+        return false;
+    }
+    // Real registry ids are never zero (NextRegistryId starts at 1), so a
+    // zero registryId means the caller has no registry to validate against.
+    // With a registry, both its id and the current buffer epoch must match
+    // the stored entry, so a remap cannot resurrect a stale base VA.
+    if (registryId != 0ull && (e.registryId != registryId || e.bufferEpoch != bufferEpoch)) {
+        return false;
+    }
+    outBaseGpuVa = e.baseGpuVa;
+    return e.baseGpuVa != 0ull;
 }
 
 bool DefaultResolveGraphicsRootVa(
@@ -536,8 +589,9 @@ try
                     entry.backingBytes == meta.backingBytes &&
                     entry.nativeBaseOffset == meta.nativeBaseOffset &&
                     entry.isProjectedBuffer == meta.isProjectedBuffer) {
-                    auto& stable = g_graphicsRootVaStableCache.entries[
-                        GraphicsRootVaStableCache::SlotFor(registryId, lookupVa, type)];
+                    const size_t stableSlot =
+                        GraphicsRootVaStableCache::SlotFor(registryId, lookupVa, type);
+                    auto& stable = g_graphicsRootVaStableCache.entries[stableSlot];
                     stable.valid = true;
                     stable.registryId = registryId;
                     stable.bufferEpoch = bufferEpoch;
@@ -557,6 +611,10 @@ try
                     stable.baseGpuVa = baseGpu;
                     stable.gpuVa = slowGpuVa;
                     stable.native = resolvedNative;
+                    g_graphicsRootVaStableCache.reverse[
+                        GraphicsRootVaStableCache::ReverseSlotFor(resolvedNative.Get(), slowGpuVa, type)] =
+                        GraphicsRootVaStableCache::ReverseEntry{
+                            true, static_cast<uint32_t>(stableSlot)};
                 }
             }
             const D3D12_GPU_VIRTUAL_ADDRESS gpuVa = baseGpu + nativeOffset;
@@ -1681,40 +1739,116 @@ try
         scanFoundCbvToken = scan.hasCbvToken;
     };
     const bool cpuMirrorOn = state.list.descriptors->CpuCopyMirrorEnabled();
-    if (cpuMirrorOn) {
-        scanForResolve();
-    }
-    if (tableMayAccessTextureSrv &&
-        tableCount <= 64u &&
-        (!scan.valid || scan.hasDeferredUmaTexToken || scan.hasPendingRawToken) &&
-        IsOffscreenTextureBakeDraw(state.list, state.plan) &&
-        state.list.descriptors->FlushDeferredTextureRangeForBake(titleHandle, tableCount) > 0u &&
-        cpuMirrorOn) {
-        scanForResolve();
-    }
+    const bool reqFullSpan = hasHalfViews || shaderCount != 0u || !isUnboundedOrDefault;
     D3D12_GPU_DESCRIPTOR_HANDLE native{};
     D3D12_DESCRIPTOR_HEAP_TYPE type{};
     ComPtr<pc_compat::ScarlettDescriptorBridge::DynamicTableLease> lease;
     UINT resolvedCount = 0u;
-    const bool effectiveRequireCbvSnapshot =
-        (hasShaderCbv || scanFoundCbvToken) && !scanCompletedNoCbv;
-    const bool reqFullSpan = hasHalfViews || shaderCount != 0u || !isUnboundedOrDefault;
-    state.lastTableResolveHr = S_OK;
-    const UINT minimumCount = (std::max)({1u, shaderCount, populatedEnd});
-    std::span<const Bridge::CpuMirrorToken> resolveScanTokens{};
-    if (completeTokenScan && !hasHalfViews && preScannedTokens.size() >= tableCount &&
-        resolveScanVersionCaptured &&
-        state.list.descriptors->ReadMirrorMetadataVersion() == resolveScanVersion) {
-        resolveScanTokens = preScannedTokens.first(tableCount);
+    // R116 continuation (graphics side): try reuse-only resolve before
+    // scanning under the same conditions as the compute binding fast path:
+    // a full-span, non-sampler, non-dynamic table with exact shader access
+    // flags, no UAV/texture access, no half views, no raw-UAV dwords, no
+    // direct global-heap indexing, a mirrored table of at most 384 slots,
+    // and a bound view heap. reuseOnly performs no materialization,
+    // staging, or allocation; only DXGI_ERROR_NOT_FOUND falls through to
+    // the scan + full resolve below, and every other outcome propagates
+    // without being downgraded to a miss.
+    constexpr UINT kFastResolveMaxTableCount = 384u;
+    bool canTryFastResolve = false;
+    bool fastRequireCbvSnapshot = false;
+    if (cpuMirrorOn && state.boundViewHeap && !hasHalfViews && halfViewRelSlots.empty() &&
+        reqFullSpan && tableCount != 0u && tableCount <= kFastResolveMaxTableCount &&
+        hasExactTableAccess && !tableMayAccessUav && !tableMayAccessTextureSrv &&
+        !cache::UsesDirectResourceHeap(state.plan.featureMask)) {
+        bool samplerTable = false;
+        bool tableIsDynamicSpan = false;
+        uint8_t rawUavDwordMask = 0u;
+        if (const auto* const titleRootEntry = ResolveTitleRootEntryLazy(state)) {
+            const uint8_t tableSlot = request.tableSlot;
+            samplerTable = tableSlot < titleRootEntry->params.size() &&
+                titleRootEntry->AcceptsDescriptorTable(tableSlot) &&
+                !titleRootEntry->params[tableSlot].ranges.empty() &&
+                titleRootEntry->params[tableSlot].ranges.front().rangeType ==
+                    D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
+        }
+        const auto accumulateSpan = [&](const cache::TranslatedStagePlan& stage) noexcept {
+            const auto span = stage.TableSpan(request.tableSlot);
+            tableIsDynamicSpan |= span.IsDynamicSpan();
+            rawUavDwordMask = static_cast<uint8_t>(rawUavDwordMask | span.rawUavDwordMask);
+        };
+        accumulateSpan(state.plan.hasMs ? state.plan.ms : state.plan.vs);
+        if (state.plan.hasPs) {
+            accumulateSpan(state.plan.ps);
+        }
+        canTryFastResolve = !samplerTable && !tableIsDynamicSpan && rawUavDwordMask == 0u;
+        fastRequireCbvSnapshot = hasShaderCbv ||
+            ((unionTableAccessFlags & pc_compat::kPcshTableAccessCbv) != 0u);
     }
-    HRESULT resolveHr = binding_detail::ResolveTranslatedTable(
-        *state.list.descriptors, titleHandle, tableCount, minimumCount,
-        reqFullSpan, effectiveRequireCbvSnapshot, halfViewRelSlots,
-        std::span<const UINT>{&populatedEnd, 1u}, native, out.heap, out.heapIndex,
-        type, lease, resolvedCount, 0u, resolveScanTokens);
-    if (SUCCEEDED(resolveHr) && hasHalfViews &&
-        type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
-        resolveHr = E_INVALIDARG;
+    bool fastResolved = false;
+    bool fastFailurePropagates = false;
+    HRESULT fastHr = S_OK;
+    if (canTryFastResolve) {
+        fastHr = binding_detail::ResolveTranslatedTable(
+            *state.list.descriptors, titleHandle, tableCount,
+            (std::max)(1u, shaderCount), true, fastRequireCbvSnapshot,
+            {}, std::span<const UINT>{}, native, out.heap, out.heapIndex,
+            type, lease, resolvedCount, 0u, {}, true);
+        if (SUCCEEDED(fastHr) && out.heap && resolvedCount == tableCount &&
+            type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
+            out.heap == state.boundViewHeap &&
+            (state.plan.viewHeapLimit == 0u || out.heapIndex < state.plan.viewHeapLimit)) {
+            fastResolved = true;
+        } else {
+            // Miss or a reuse not satisfying this binding falls through to
+            // scan + full resolve; real failures propagate.
+            if (FAILED(fastHr) && fastHr != DXGI_ERROR_NOT_FOUND) {
+                fastFailurePropagates = true;
+            }
+            native = {};
+            out.heap = nullptr;
+            out.heapIndex = 0u;
+            type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+            lease.Reset();
+            resolvedCount = 0u;
+        }
+    }
+    HRESULT resolveHr = S_OK;
+    if (fastResolved) {
+        state.lastTableResolveHr = S_OK;
+    } else if (fastFailurePropagates) {
+        resolveHr = fastHr;
+        state.lastTableResolveHr = resolveHr;
+    } else {
+        if (cpuMirrorOn) {
+            scanForResolve();
+        }
+        if (tableMayAccessTextureSrv &&
+            tableCount <= 64u &&
+            (!scan.valid || scan.hasDeferredUmaTexToken || scan.hasPendingRawToken) &&
+            IsOffscreenTextureBakeDraw(state.list, state.plan) &&
+            state.list.descriptors->FlushDeferredTextureRangeForBake(titleHandle, tableCount) > 0u &&
+            cpuMirrorOn) {
+            scanForResolve();
+        }
+        const bool effectiveRequireCbvSnapshot =
+            (hasShaderCbv || scanFoundCbvToken) && !scanCompletedNoCbv;
+        state.lastTableResolveHr = S_OK;
+        const UINT minimumCount = (std::max)({1u, shaderCount, populatedEnd});
+        std::span<const Bridge::CpuMirrorToken> resolveScanTokens{};
+        if (completeTokenScan && !hasHalfViews && preScannedTokens.size() >= tableCount &&
+            resolveScanVersionCaptured &&
+            state.list.descriptors->ReadMirrorMetadataVersion() == resolveScanVersion) {
+            resolveScanTokens = preScannedTokens.first(tableCount);
+        }
+        resolveHr = binding_detail::ResolveTranslatedTable(
+            *state.list.descriptors, titleHandle, tableCount, minimumCount,
+            reqFullSpan, effectiveRequireCbvSnapshot, halfViewRelSlots,
+            std::span<const UINT>{&populatedEnd, 1u}, native, out.heap, out.heapIndex,
+            type, lease, resolvedCount, 0u, resolveScanTokens);
+        if (SUCCEEDED(resolveHr) && hasHalfViews &&
+            type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
+            resolveHr = E_INVALIDARG;
+        }
     }
     if (FAILED(resolveHr)) {
         state.lastTableResolveHr = resolveHr;
@@ -2208,7 +2342,7 @@ try
         // Keep anything they reference alive until the command list retires.
         if (!preparingSourceViews) {
             state.list.boundDescriptorHeaps.resize(heapsBefore);
-            state.list.dynamicTableLeases.resize(leasesBefore);
+            state.list.RollbackDynamicTableLeases(leasesBefore);
             state.list.transferResources.resize(retainedBefore);
         }
     };
@@ -2220,30 +2354,37 @@ try
         }
     }
 
-    // Certify the leading base slots that every base-range consumer below
-    // actually covers. Texture sync walks the full base span (chunked token
-    // reads beyond its 256-token pre-read buffer) and the alias scan walks
-    // the full base span when no valid scan trims it, so neither imposes a
-    // hard cap below baseTableSpan. Buffer refresh and the summary path
-    // share one hard window, UmaTableScanLimit(refreshCount): the summary
-    // consumes only entries below that span and the token fallback scans
-    // only that many tokens. Slots beyond it keep per-slot preparation.
+    // Plan (do not yet certify) the leading base slots that per-slot
+    // preparation may skip. The plan depends only on the proven UMA
+    // scan-limit rule, not on a pre-scan of the table: texture sync walks
+    // the full base span (chunked token reads beyond its 256-token
+    // pre-read buffer) and the alias scan walks the full base span when no
+    // valid scan trims it, so neither imposes a hard cap below
+    // baseTableSpan. Buffer refresh and the summary path share one hard
+    // window, UmaTableScanLimit(refreshCount) (256 slots above 1024,
+    // otherwise at most 512): the summary consumes only entries below
+    // that span and the token fallback scans only that many tokens. The
+    // planned span is therefore UmaTableScanLimit(baseTableSpan) as the
+    // buffer bound. After resolve/materialization, the single fresh scan
+    // below recomputes the actually covered span and every selected index
+    // inside the gap between the fresh span and this plan receives
+    // per-slot preparation again (re-certification), so a stale plan can
+    // never skip preparation the fresh scan does not prove covered.
     // With the CPU mirror off those consumers return without walking any
     // slot, and with pending-raw work present per-slot RAW materialization
-    // cannot be replaced by the base-range passes, so the skip span is 0.
+    // cannot be replaced by the base-range passes, so the planned span
+    // is 0 in both cases.
     gfx::RootIndexedTableRequest scopedReq = req;
     const bool anyBaseIndex = std::any_of(
         req.relativeIndices.begin(), req.relativeIndices.end(),
         [&](uint32_t relIndex) noexcept { return relIndex < req.baseTableSpan; });
+    UINT plannedBaseSkipSpan = 0u;
     if (anyBaseIndex && cpuMirrorOn && req.baseTableSpan > 0u &&
         !state.list.descriptors->HasAnyShaderVisiblePendingRawDirty()) {
-        const auto basePreScan = cmdlist_binding_detail::ScanDescriptorTableTokens(
-            req.titleHandle, req.baseTableSpan, false);
-        const UINT baseRefreshCount = cmdlist_binding_detail::ComputeTableUmaBufferRefreshCount(
-            basePreScan.valid ? &basePreScan : nullptr, req.baseTableSpan);
-        scopedReq.basePrepareSkipSpan = gfx::ComputeRootIndexedBasePrepareSkipSpan(
-            req.baseTableSpan, req.baseTableSpan, UmaTableScanLimit(baseRefreshCount),
+        plannedBaseSkipSpan = gfx::ComputeRootIndexedBasePrepareSkipSpan(
+            req.baseTableSpan, req.baseTableSpan, UmaTableScanLimit(req.baseTableSpan),
             req.baseTableSpan);
+        scopedReq.basePrepareSkipSpan = plannedBaseSkipSpan;
     }
 
     const char* rivErr = nullptr;
@@ -2284,6 +2425,40 @@ try
         }
         const cmdlist_binding_detail::DescriptorTableScan* const baseScanPtr =
             baseScan.valid ? &baseScan : nullptr;
+        // Re-certify the planned skip against this fresh
+        // post-materialization scan. The certified span uses the same
+        // formula the former pre-scan used, now computed from the single
+        // scan that also feeds the base-range consumers below. Selected
+        // indices in [certified, planned) were skipped inside
+        // PrepareRootIndexedTableScoped on the strength of the plan only;
+        // prepare them per-slot now. AbsIndex bounds for every selected
+        // index were already validated inside the scoped helper.
+        if (plannedBaseSkipSpan > 0u) {
+            const UINT freshRefreshCount =
+                cmdlist_binding_detail::ComputeTableUmaBufferRefreshCount(
+                    baseScanPtr, req.baseTableSpan);
+            const UINT certifiedSkipSpan = gfx::ComputeRootIndexedBasePrepareSkipSpan(
+                req.baseTableSpan, req.baseTableSpan, UmaTableScanLimit(freshRefreshCount),
+                req.baseTableSpan);
+            const UINT recertifyEnd = (std::min)(plannedBaseSkipSpan, req.baseTableSpan);
+            if (certifiedSkipSpan < recertifyEnd) {
+                for (const uint32_t relIndex : req.relativeIndices) {
+                    if (relIndex < certifiedSkipSpan || relIndex >= recertifyEnd) {
+                        continue;
+                    }
+                    UINT64 sourceHandle = 0ull;
+                    if (!gfx::ComputeRootIndexedSourceHandle(
+                            req.titleHandle, relIndex, sourceHandle)) {
+                        return false;
+                    }
+                    const UINT64 absIndex = UINT64{out.heapIndex} + UINT64{relIndex};
+                    if (!prepareSourceView(req.tableSlot, sourceHandle, relIndex,
+                            static_cast<UINT>(absIndex))) {
+                        return false;
+                    }
+                }
+            }
+        }
         SyncTranslatedTableUmaTextures(
             state.list, req.titleHandle, req.baseTableSpan, state.recordedUmaUploads,
             baseScanPtr, basePreScanned,
@@ -2440,8 +2615,13 @@ bool ResolveRootVa(void* context, UINT64 titleVa, D3D12_ROOT_PARAMETER_TYPE type
             if (gfx::MayWriteGraphicsBufferUav(state.plan)) {
                 ComputeBufferAliasWriter rootWriter{out.resource.Get()};
                 D3D12_GPU_VIRTUAL_ADDRESS stableBaseVa = 0ull;
+                const UINT64 registryId = state.list.resourceRegistry
+                    ? state.list.resourceRegistry->RegistryId() : 0ull;
+                const UINT64 bufferEpoch = state.list.resourceRegistry
+                    ? state.list.resourceRegistry->BufferMutationEpoch() : 0ull;
                 const UINT64 baseVa = LookupGraphicsRootVaStableBase(
-                    out.resource.Get(), out.gpuVirtualAddress, type, stableBaseVa)
+                    out.resource.Get(), out.gpuVirtualAddress, type, registryId, bufferEpoch,
+                    stableBaseVa)
                     ? stableBaseVa
                     : out.resource->GetGPUVirtualAddress();
                 if (baseVa != 0ull && out.gpuVirtualAddress >= baseVa && out.remainingBytes != 0ull) {
@@ -2483,8 +2663,13 @@ try
     bool cacheHit = false;
     UINT byteBias = 0u;
     D3D12_GPU_VIRTUAL_ADDRESS cachedBaseGpuVa = 0ull;
+    const UINT64 registryId = list.resourceRegistry
+        ? list.resourceRegistry->RegistryId() : 0ull;
+    const UINT64 bufferEpoch = list.resourceRegistry
+        ? list.resourceRegistry->BufferMutationEpoch() : 0ull;
     (void)LookupGraphicsRootVaStableBase(
-        root.resource.Get(), root.gpuVirtualAddress, type, cachedBaseGpuVa);
+        root.resource.Get(), root.gpuVirtualAddress, type, registryId, bufferEpoch,
+        cachedBaseGpuVa);
     const bool ok = AcquireBoundedRootView(list, heap, root.resource.Get(), root.gpuVirtualAddress,
         root.remainingBytes, type == D3D12_ROOT_PARAMETER_TYPE_UAV, allowUnalignedBias,
         out, byteBias, &cacheHit, cachedBaseGpuVa);
@@ -3653,7 +3838,7 @@ PreparedDrawContextStatus PrepareTranslatedDrawContextAndRetain(
                                           boundViewHeap, boundSamplerHeap, fallbackSamplerHeap)) {
         list.transferResources.resize(retainedBefore);
         list.boundDescriptorHeaps.resize(outMark.heapsBefore);
-        list.dynamicTableLeases.resize(outMark.leasesBefore);
+        list.RollbackDynamicTableLeases(outMark.leasesBefore);
         return PreparedDrawContextStatus::RetentionFailed;
     }
     return PreparedDrawContextStatus::Ok;
@@ -4057,6 +4242,16 @@ void MarkCrossFormatAliasSourcesAfterGfxDraw(
 using namespace translated_gfx_detail;
 using namespace translated_ia;
 
+// Declared in d3d12_xs_internal.h. Clears the current thread's graphics
+// root-VA stable cache, releasing every strong resource reference it holds
+// (see the lifetime boundary on GraphicsRootVaStableCache). Called from
+// the command-list Reset path so retired resources are not kept resident
+// by this cache past the recording that stored them.
+void ClearGraphicsRootVaStableCacheForDevice() noexcept
+{
+    translated_gfx_detail::g_graphicsRootVaStableCache.Clear();
+}
+
 bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCommand& command) noexcept
 {
     GetPhaseProfileCounters().graphicsRecordingAttempts.fetch_add(1ull, std::memory_order_relaxed);
@@ -4356,7 +4551,7 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
         RestoreTextureStates();
         desktopGfxCache.InvalidateOmAndOverlay();
         boundDescriptorHeaps.resize(retainMark.heapsBefore);
-        dynamicTableLeases.resize(retainMark.leasesBefore);
+        RollbackDynamicTableLeases(retainMark.leasesBefore);
         TraceResult(*this, command, TraceKind::Bridge, reason ? reason : "skip=bridge-rejected",
                     resolvers.lastTitleHandle, resolvers.lastTitleVa);
         // Drop only this single draw on transient descriptor/VA rejection so the

@@ -34,6 +34,13 @@ struct RootIndexedTableRequest {
     // prepareSourceView only for relIndex < min(basePrepareSkipSpan,
     // baseTableSpan). The default 0 prepares every index (fail-safe for
     // callers that cannot certify base-range coverage).
+    //
+    // A caller may plan this span from the scan-limit bound alone
+    // (ComputeRootIndexedBasePrepareSkipSpan with buffer coverage =
+    // RootIndexedUmaScanLimit(baseTableSpan)) instead of a pre-scan, but
+    // must then re-certify it against a fresh post-materialization scan
+    // and prepare every selected index the fresh scan does not prove
+    // covered. Never reuse a skip span computed from a stale snapshot.
     UINT basePrepareSkipSpan = 0u;
 };
 

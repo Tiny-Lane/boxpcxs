@@ -5162,8 +5162,371 @@ bool RunRootIndexedBasePrepareCoverage()
                "uncertified coverage prepares every index")) {
         return false;
     }
+    // Planned skip span used by the production caller since the pre-scan
+    // removal: texture/alias cover the full base span and the buffer bound
+    // is the scan limit of the base span itself (no scan-derived count).
+    // The caller re-certifies this plan against a fresh post-materialization
+    // scan and prepares any gap per-slot.
+    const std::array<ScanLimitCase, 6> plannedCases{{
+        {256u, 256u}, {512u, 512u}, {513u, 512u}, {700u, 512u}, {1024u, 512u}, {1025u, 256u}}};
+    for (const auto& c : plannedCases) {
+        if (!check(pc_compat::translated_gfx::ComputeRootIndexedBasePrepareSkipSpan(
+                       c.tableCount, c.tableCount,
+                       pc_compat::translated_gfx::RootIndexedUmaScanLimit(c.tableCount),
+                       c.tableCount) == c.expected,
+                   "planned skip span scan-limit bound")) {
+            return false;
+        }
+    }
     std::puts("PASS: root-indexed base prepare coverage boundaries (255/256, 511/512, "
               "1023/1024/1025, 700-slot)");
+    return true;
+}
+
+// GPU wide-table readback through the production title compute dispatch
+// path (DEMO-LIST-01 primitives): a 1024-slot SRV descriptor table whose
+// slots reference disjoint canary words of one pool buffer; each dispatch
+// binds the one-descriptor table starting at the probed slot (FXC cannot
+// compile a 1024-entry resource-array shader: SM5 register/index limits),
+// followed by a CPU descriptor rewrite of slot 699 and a
+// neighbor-slot check. This drives production descriptor binding, GPU
+// execution, and readback for a wide table.
+//
+// Scope limitation: this does NOT drive the graphics root-indexed path
+// (ResolveRootIndexedTable / PrepareRootIndexedTableScoped). That path
+// requires a title PCSH graphics plan carrying rootIndexedViews, which
+// no fixture in this file can synthesize (DXBC compiled here does not
+// produce PCSH root-indexed metadata). Graphics root-indexed skip-span
+// behavior remains covered only by the CPU case above.
+bool RunWideTableGpuReadback(TestRunState& s)
+{
+    if (!s.queueFixture.EnsureInitialized(s.api)) {
+        return false;
+    }
+    void* const titleDeviceVoid = s.queueFixture.scarlett;
+    ID3D12Device* const titleDevice = reinterpret_cast<ID3D12Device*>(titleDeviceVoid);
+    ID3D12Device* const desktop = s.queueFixture.desktop;
+    const FARPROC* const deviceVtable = s.queueFixture.vtable;
+    const auto check = [](bool condition, const char* step) {
+        if (!condition) {
+            std::fprintf(stderr, "FAIL: wide-table GPU readback: %s\n", step);
+        }
+        return condition;
+    };
+
+    constexpr UINT kTableSlots = 1024u;
+    constexpr UINT kRewriteSlot = 699u;
+    constexpr uint32_t kRewriteCanary = 0xC0FFEE69u;
+
+    // Compute shader: output[0] = bound table entry [0].
+    constexpr char shaderSource[] =
+        "StructuredBuffer<uint> g_table;\n"
+        "RWStructuredBuffer<uint> g_out;\n"
+        "[numthreads(1, 1, 1)]\n"
+        "void cs() { g_out[0] = g_table[0]; }\n";
+    std::vector<uint8_t> csBytes;
+    if (!check(pc_compat::test_fixtures::CompileHlslShaderDxbc(
+                   std::string_view(shaderSource, sizeof(shaderSource) - 1u), "cs", "cs_5_0", 0u,
+                   csBytes),
+               "compile wide-table compute shader")) {
+        return false;
+    }
+
+    // Root signature: one-descriptor SRV table + root UAV. The bound table
+    // start offset selects the probed slot in the 1024-slot title heap.
+    D3D12_DESCRIPTOR_RANGE srvRange{};
+    srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    srvRange.NumDescriptors = 1u;
+    srvRange.BaseShaderRegister = 0u;
+    srvRange.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+    srvRange.RegisterSpace = 0u;
+    std::array<D3D12_ROOT_PARAMETER, 2> rootParams{};
+    rootParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    rootParams[0].DescriptorTable.NumDescriptorRanges = 1u;
+    rootParams[0].DescriptorTable.pDescriptorRanges = &srvRange;
+    rootParams[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    rootParams[1].Descriptor.ShaderRegister = 0u;
+    rootParams[1].Descriptor.RegisterSpace = 0u;
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC rootDesc{};
+    rootDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_0;
+    rootDesc.Desc_1_0.NumParameters = static_cast<UINT>(rootParams.size());
+    rootDesc.Desc_1_0.pParameters = rootParams.data();
+    rootDesc.Desc_1_0.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+    ComPtr<ID3DBlob> rootBlob;
+    ComPtr<ID3D12RootSignature> root;
+    if (!check(SUCCEEDED(s.api.serialize(&rootDesc, rootBlob.GetAddressOf(), nullptr)) &&
+                   SUCCEEDED(titleDevice->CreateRootSignature(
+                       0u, rootBlob->GetBufferPointer(), rootBlob->GetBufferSize(),
+                       IID_PPV_ARGS(root.GetAddressOf()))) && root,
+               "create wide-table root signature")) {
+        return false;
+    }
+
+    using CreateComputeX = HRESULT (STDMETHODCALLTYPE*)(ID3D12Device*,
+        const D3D12_COMPUTE_PIPELINE_STATE_DESC*, UINT, const void*, REFIID, void**);
+    const auto createComputeX =
+        std::bit_cast<CreateComputeX>(deviceVtable[0x1F0 / sizeof(FARPROC)]);
+    ComPtr<ID3D12PipelineState> pso;
+    {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc{};
+        psoDesc.pRootSignature = root.Get();
+        psoDesc.CS = {csBytes.data(), csBytes.size()};
+        if (!check(SUCCEEDED(createComputeX(titleDevice, &psoDesc, 0u, nullptr,
+                                             IID_PPV_ARGS(pso.GetAddressOf()))) &&
+                         pso,
+                     "create wide-table compute PSO")) {
+            return false;
+        }
+    }
+
+    // Title descriptor heap with one SRV per slot.
+    using CreateHeap = HRESULT (STDMETHODCALLTYPE*)(void*, const D3D12_DESCRIPTOR_HEAP_DESC*,
+        REFIID, void**);
+    const auto createHeap = std::bit_cast<CreateHeap>(deviceVtable[0x70 / sizeof(FARPROC)]);
+    using GetIncrement = UINT (STDMETHODCALLTYPE*)(void*, D3D12_DESCRIPTOR_HEAP_TYPE);
+    const auto getIncrement = std::bit_cast<GetIncrement>(deviceVtable[0x78 / sizeof(FARPROC)]);
+    using CreateSRV = void (STDMETHODCALLTYPE*)(void*, ID3D12Resource*,
+        const D3D12_SHADER_RESOURCE_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE);
+    const auto createSRV = std::bit_cast<CreateSRV>(deviceVtable[0x90 / sizeof(FARPROC)]);
+
+    D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
+    heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    heapDesc.NumDescriptors = kTableSlots;
+    heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    ComPtr<ID3D12DescriptorHeap> heap;
+    if (!check(SUCCEEDED(createHeap(titleDeviceVoid, &heapDesc,
+                                     IID_PPV_ARGS(heap.GetAddressOf()))) && heap,
+               "create wide title descriptor heap")) {
+        return false;
+    }
+    const UINT increment = getIncrement(titleDeviceVoid, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    if (!check(increment != 0u, "title descriptor increment")) {
+        return false;
+    }
+    const auto* const heapVtable = *reinterpret_cast<const FARPROC* const*>(heap.Get());
+    using HandleStart = UINT64 (STDMETHODCALLTYPE*)(void*);
+    const auto cpuStartFn = std::bit_cast<HandleStart>(heapVtable[0x48 / sizeof(FARPROC)]);
+    const auto gpuStartFn = std::bit_cast<HandleStart>(heapVtable[0x50 / sizeof(FARPROC)]);
+    const UINT64 cpuStart = cpuStartFn(heap.Get());
+    const UINT64 gpuStart = gpuStartFn(heap.Get());
+    if (!check(cpuStart != 0ull && gpuStart != 0ull, "title heap handle starts")) {
+        return false;
+    }
+    const auto slotHandle = [&](UINT slot) {
+        D3D12_CPU_DESCRIPTOR_HANDLE handle{};
+        handle.ptr = static_cast<SIZE_T>(cpuStart + UINT64{slot} * increment);
+        return handle;
+    };
+
+    // Title buffers: canary pool (one uint per slot), rewrite filler, output.
+    const auto makeTitleBuffer = [&](UINT64 bytes, D3D12_RESOURCE_FLAGS flags,
+                                     D3D12_RESOURCE_STATES state,
+                                     ComPtr<ID3D12Resource>& out) {
+        const D3D12_HEAP_PROPERTIES props =
+            pc_compat::test_fixtures::HeapProps(D3D12_HEAP_TYPE_DEFAULT);
+        const D3D12_RESOURCE_DESC desc = pc_compat::test_fixtures::BufferDesc(bytes, flags);
+        return check(SUCCEEDED(titleDevice->CreateCommittedResource(
+                         &props, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr,
+                         IID_PPV_ARGS(out.GetAddressOf()))) && out,
+                     "create title buffer");
+    };
+    ComPtr<ID3D12Resource> pool, filler, outBuffer;
+    if (!makeTitleBuffer(UINT64{kTableSlots} * sizeof(uint32_t), D3D12_RESOURCE_FLAG_NONE,
+                         D3D12_RESOURCE_STATE_COMMON, pool) ||
+        !makeTitleBuffer(sizeof(uint32_t), D3D12_RESOURCE_FLAG_NONE,
+                         D3D12_RESOURCE_STATE_COMMON, filler) ||
+        !makeTitleBuffer(sizeof(uint32_t), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS, outBuffer)) {
+        return false;
+    }
+
+    const auto makePoolSrvDesc = [](UINT slot) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
+        desc.Format = DXGI_FORMAT_R32_UINT;
+        desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        desc.Buffer.FirstElement = slot;
+        desc.Buffer.NumElements = 1u;
+        desc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_NONE;
+        return desc;
+    };
+    for (UINT slot = 0u; slot < kTableSlots; ++slot) {
+        const D3D12_SHADER_RESOURCE_VIEW_DESC desc = makePoolSrvDesc(slot);
+        createSRV(titleDeviceVoid, pool.Get(), &desc, slotHandle(slot));
+    }
+
+    // CPU-seeded upload payloads and a desktop readback buffer.
+    std::array<uint32_t, kTableSlots> canaries{};
+    for (UINT slot = 0u; slot < kTableSlots; ++slot) {
+        canaries[slot] = 0xA1100000u + slot;
+    }
+    ComPtr<ID3D12Resource> uploadPool, uploadFiller, readback;
+    if (!check(SUCCEEDED(pc_compat::test_fixtures::CreateSeededUploadBuffer(
+                   desktop,
+                   std::span<const std::byte>(
+                       reinterpret_cast<const std::byte*>(canaries.data()), sizeof(canaries)),
+                   uploadPool)),
+               "seed canary upload") ||
+        !check(SUCCEEDED(pc_compat::test_fixtures::CreateSeededUploadBuffer(
+                   desktop,
+                   std::span<const std::byte>(
+                       reinterpret_cast<const std::byte*>(&kRewriteCanary), sizeof(kRewriteCanary)),
+                   uploadFiller)),
+               "seed rewrite upload") ||
+        !check(SUCCEEDED(pc_compat::test_fixtures::CreateCommittedBuffer(
+                   desktop, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
+                   sizeof(uint32_t), readback)),
+               "create readback buffer")) {
+        return false;
+    }
+
+    // Title compute queue/allocator/list plus a desktop fence (DEMO-LIST-01 pattern).
+    D3D12_COMMAND_QUEUE_DESC queueDesc{};
+    queueDesc.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12Fence> fence;
+    if (!check(SUCCEEDED(titleDevice->CreateCommandQueue(
+                   &queueDesc, IID_PPV_ARGS(queue.GetAddressOf()))) && queue &&
+                   SUCCEEDED(titleDevice->CreateCommandAllocator(
+                       D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                       IID_PPV_ARGS(allocator.GetAddressOf()))) && allocator &&
+                   SUCCEEDED(desktop->CreateFence(
+                       0u, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf()))) && fence,
+               "create wide-table queue resources")) {
+        return false;
+    }
+    using CreateListX = HRESULT (STDMETHODCALLTYPE*)(ID3D12Device*,
+        const ScarlettCommandListDesc*, ID3D12CommandAllocator*, ID3D12PipelineState*, REFIID,
+        void**);
+    const auto createListX =
+        std::bit_cast<CreateListX>(deviceVtable[0x248 / sizeof(FARPROC)]);
+    ComPtr<ID3D12GraphicsCommandList> list;
+    {
+        const ScarlettCommandListDesc listDesc{D3D12_COMMAND_LIST_TYPE_COMPUTE, 0u, 0u, 0u};
+        if (!check(SUCCEEDED(createListX(titleDevice, &listDesc, allocator.Get(), nullptr,
+                                          IID_PPV_ARGS(list.GetAddressOf()))) && list &&
+                       SUCCEEDED(list->Close()),
+                   "create and close wide-table list")) {
+            return false;
+        }
+    }
+    const auto* const listVtable = *reinterpret_cast<const FARPROC* const*>(list.Get());
+    using SetRoot = void (STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, ID3D12RootSignature*);
+    const auto setRoot = std::bit_cast<SetRoot>(listVtable[0x108 / sizeof(FARPROC)]);
+    using SetHeaps = void (STDMETHODCALLTYPE*)(void*, UINT, void* const*);
+    const auto setHeaps = std::bit_cast<SetHeaps>(listVtable[0x100 / sizeof(FARPROC)]);
+    using SetTable = void (STDMETHODCALLTYPE*)(void*, UINT, UINT64);
+    const auto setTable = std::bit_cast<SetTable>(listVtable[0x118 / sizeof(FARPROC)]);
+    using SetRootUav = void (STDMETHODCALLTYPE*)(void*, UINT, UINT64);
+    const auto setRootUav = std::bit_cast<SetRootUav>(listVtable[0x168 / sizeof(FARPROC)]);
+    using ResourceBarrierX = void (STDMETHODCALLTYPE*)(void*, UINT,
+        const D3D12_RESOURCE_BARRIER*, UINT, void*);
+    const auto resourceBarrier =
+        std::bit_cast<ResourceBarrierX>(listVtable[0x460 / sizeof(FARPROC)]);
+    const auto* const queueVtable = *reinterpret_cast<const FARPROC* const*>(queue.Get());
+    using Signal = HRESULT (STDMETHODCALLTYPE*)(ID3D12CommandQueue*, ID3D12Fence*, UINT64);
+    const auto signal = std::bit_cast<Signal>(queueVtable[0x80 / sizeof(FARPROC)]);
+
+    const auto submitAndWait = [&](UINT64 fenceValue) {
+        ID3D12CommandList* submitted[]{list.Get()};
+        queue->ExecuteCommandLists(1u, submitted);
+        const HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!check(event != nullptr, "create fence event")) {
+            return false;
+        }
+        const bool signaled = check(SUCCEEDED(signal(queue.Get(), fence.Get(), fenceValue)),
+                                     "signal wide-table fence") &&
+            check(SUCCEEDED(fence->SetEventOnCompletion(fenceValue, event)),
+                  "register wide-table fence event") &&
+            WaitForSingleObject(event, 10000u) == WAIT_OBJECT_0 &&
+            fence->GetCompletedValue() == fenceValue;
+        CloseHandle(event);
+        return check(signaled && SUCCEEDED(desktop->GetDeviceRemovedReason()),
+                     "wide-table submission completed without device removal");
+    };
+    const auto transitionOut = [&](D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition.pResource = outBuffer.Get();
+        barrier.Transition.StateBefore = before;
+        barrier.Transition.StateAfter = after;
+        resourceBarrier(list.Get(), 1u, &barrier, 0u, nullptr);
+    };
+
+    // Fill the pool and filler buffers through the title list (fence value 1).
+    if (!check(SUCCEEDED(allocator->Reset()) &&
+                   SUCCEEDED(list->Reset(allocator.Get(), nullptr)),
+               "reset list for canary fill")) {
+        return false;
+    }
+    list->CopyBufferRegion(pool.Get(), 0u, uploadPool.Get(), 0u, sizeof(canaries));
+    list->CopyBufferRegion(filler.Get(), 0u, uploadFiller.Get(), 0u, sizeof(kRewriteCanary));
+    if (!check(SUCCEEDED(list->Close()), "close canary fill list") || !submitAndWait(1u)) {
+        return false;
+    }
+
+    const UINT64 outVa = outBuffer->GetGPUVirtualAddress();
+    const auto runDispatch = [&](UINT index, uint32_t expected, UINT64 fenceValue) {
+        if (!check(SUCCEEDED(allocator->Reset()) &&
+                       SUCCEEDED(list->Reset(allocator.Get(), pso.Get())),
+                   "reset list for wide-table dispatch")) {
+            return false;
+        }
+        setRoot(list.Get(), root.Get());
+        void* heaps[]{heap.Get()};
+        setHeaps(list.Get(), 1u, heaps);
+        setTable(list.Get(), 0u, gpuStart + UINT64{index} * increment);
+        setRootUav(list.Get(), 1u, outVa);
+        list->Dispatch(1u, 1u, 1u);
+        transitionOut(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        list->CopyBufferRegion(readback.Get(), 0u, outBuffer.Get(), 0u, sizeof(uint32_t));
+        transitionOut(D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        if (!check(SUCCEEDED(list->Close()), "close wide-table dispatch list") ||
+            !submitAndWait(fenceValue)) {
+            return false;
+        }
+        const D3D12_RANGE bytes{0u, sizeof(uint32_t)};
+        const D3D12_RANGE none{};
+        void* mapped = nullptr;
+        if (!check(SUCCEEDED(readback->Map(0u, &bytes, &mapped)) && mapped, "map wide readback")) {
+            return false;
+        }
+        uint32_t actual = 0u;
+        std::memcpy(&actual, mapped, sizeof(actual));
+        readback->Unmap(0u, &none);
+        if (!check(actual == expected, "wide-table GPU readback canary")) {
+            std::fprintf(stderr,
+                         "FAIL: wide-table slot %u got 0x%08X expected 0x%08X\n", index, actual,
+                         expected);
+            return false;
+        }
+        return true;
+    };
+
+    // Slot beyond the 512-slot buffer window, and the last table slot.
+    if (!runDispatch(kRewriteSlot, canaries[kRewriteSlot], 2u) ||
+        !runDispatch(kTableSlots - 1u, canaries[kTableSlots - 1u], 3u)) {
+        return false;
+    }
+    // CPU descriptor rewrite of slot 699 must be visible to the next dispatch,
+    // while the untouched neighbor slot keeps its original canary.
+    {
+        D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
+        desc.Format = DXGI_FORMAT_R32_UINT;
+        desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        desc.Buffer.FirstElement = 0u;
+        desc.Buffer.NumElements = 1u;
+        desc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_NONE;
+        createSRV(titleDeviceVoid, filler.Get(), &desc, slotHandle(kRewriteSlot));
+    }
+    if (!runDispatch(kRewriteSlot, kRewriteCanary, 4u) ||
+        !runDispatch(kRewriteSlot + 1u, canaries[kRewriteSlot + 1u], 5u)) {
+        return false;
+    }
+    std::puts("PASS: wide-table GPU readback (1024 slots, beyond-window and last slot, "
+              "descriptor rewrite visible)");
     return true;
 }
 
@@ -5180,7 +5543,8 @@ bool UsesScarlettQueueFixture(const char* caseId) noexcept
            std::strcmp(caseId, "scarlett_lazy_object_metadata") == 0 ||
            std::strcmp(caseId, "scarlett_gpu_only_ibv") == 0 ||
            std::strcmp(caseId, "scarlett_pipeline_stream") == 0 ||
-           std::strcmp(caseId, "scarlett_raw_sampler_range_copy") == 0;
+           std::strcmp(caseId, "scarlett_raw_sampler_range_copy") == 0 ||
+           std::strcmp(caseId, "wide_table_gpu_readback") == 0;
 }
 
 pc_compat::test_runner::CaseResult BoolResult(bool ok, const char* failReason = "test case failed")
@@ -5310,6 +5674,9 @@ int main(int argc, char** argv)
         {"root_indexed_base_prepare_coverage", "cpu", nullptr, kDepCpu, true, true, false,
          "Root-indexed base-table prepare coverage boundaries (255/256, 511/512, 1023/1024/1025, 700-slot)",
          [&](const CaseContext&) { return BoolResult(RunRootIndexedBasePrepareCoverage()); }},
+        {"wide_table_gpu_readback", "readback", nullptr, kDepGpu | kDepDll, true, true, false,
+         "Wide (1024-slot) title descriptor table GPU dispatch readback incl. slot rewrite",
+         [&](const CaseContext&) { return BoolResult(RunWideTableGpuReadback(state)); }},
         {"barrier_origin_callback_registration", "debug", nullptr, kDepGpu | kDepDll, true, true, false,
          "Native device lifetime and exactly-once barrier-origin callback registration",
          [&](const CaseContext&) { return BoolResult(TestBarrierOriginCallbackRegistration(state.api)); }},
