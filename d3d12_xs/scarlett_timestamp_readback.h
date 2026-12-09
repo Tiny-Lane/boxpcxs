@@ -66,15 +66,11 @@ public:
     void DetachResourcesOnAbandon() noexcept;
     void ResetTracking() noexcept;
 
-    [[nodiscard]] bool IsEnabled() const noexcept { return enabled_; }
-
     void RecordBegin(ID3D12GraphicsCommandList* commands, UINT slotIndex) noexcept;
     void RecordEndAndResolve(ID3D12GraphicsCommandList* commands, UINT slotIndex) noexcept;
     void MarkSlotSubmitted(UINT slotIndex, bool is3dFrame) noexcept;
 
-    bool ConsumeCompletedSlot(UINT slotIndex,
-                              UINT64* outFrameTicks = nullptr,
-                              UINT64* outCopyTicks = nullptr) noexcept;
+    void ConsumeCompletedSlot(UINT slotIndex) noexcept;
 
     // Call only after all in-flight GPU work for all slots has retired.
     void DrainCompletedSlots() noexcept;

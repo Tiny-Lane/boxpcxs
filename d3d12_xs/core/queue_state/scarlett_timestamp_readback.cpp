@@ -244,18 +244,10 @@ void ScarlettGpuFrameTimestampTracker::MarkSlotSubmitted(UINT slotIndex, bool is
     meta.recorded = true;
 }
 
-bool ScarlettGpuFrameTimestampTracker::ConsumeCompletedSlot(UINT slotIndex,
-                                                            UINT64* outFrameTicks,
-                                                            UINT64* outCopyTicks) noexcept
+void ScarlettGpuFrameTimestampTracker::ConsumeCompletedSlot(UINT slotIndex) noexcept
 {
-    if (outFrameTicks) {
-        *outFrameTicks = 0ull;
-    }
-    if (outCopyTicks) {
-        *outCopyTicks = 0ull;
-    }
     if (!enabled_ || slotIndex >= slotCount_ || !slotMeta_[slotIndex].recorded) {
-        return false;
+        return;
     }
     const SlotMeta meta = slotMeta_[slotIndex];
     slotMeta_[slotIndex].recorded = false;
@@ -267,26 +259,17 @@ bool ScarlettGpuFrameTimestampTracker::ConsumeCompletedSlot(UINT slotIndex,
     const UINT64 startTick = ticks[0];
     const UINT64 endTick = ticks[1];
     const UINT64 copyTicks = (endTick >= startTick) ? (endTick - startTick) : 0ull;
-    if (outCopyTicks) {
-        *outCopyTicks = copyTicks;
-    }
 
-    bool emittedDelta = false;
     if (hasLastRetiredEndTick_ &&
         meta.seq == lastRetiredSeq_ + 1ull &&
         endTick >= lastRetiredEndTick_) {
         const UINT64 frameTicks = endTick - lastRetiredEndTick_;
-        if (outFrameTicks) {
-            *outFrameTicks = frameTicks;
-        }
         GetScarlettGpuTimestampProfile().RecordFrameDelta(
             frequencyHz_, frameTicks, copyTicks, meta.is3dFrame);
-        emittedDelta = true;
     }
     lastRetiredEndTick_ = endTick;
     lastRetiredSeq_ = meta.seq;
     hasLastRetiredEndTick_ = true;
-    return emittedDelta;
 }
 
 void ScarlettGpuFrameTimestampTracker::DrainCompletedSlots() noexcept
@@ -306,7 +289,7 @@ void ScarlettGpuFrameTimestampTracker::DrainCompletedSlots() noexcept
         if (bestIndex >= slotCount_) {
             break;
         }
-        static_cast<void>(ConsumeCompletedSlot(bestIndex));
+        ConsumeCompletedSlot(bestIndex);
     }
 }
 
