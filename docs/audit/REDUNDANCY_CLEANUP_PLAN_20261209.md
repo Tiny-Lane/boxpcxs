@@ -28,14 +28,29 @@
 
 ### 2.2 优化路径自身的运行时冗余（2026-12-09 续审）
 
-基线：本地 main `81c73ba`，检查时包含两个录制 TU 的定向渲染诊断工作区改动；下列以实际生产调用关系为依据，行号用于定位。R115–R122 是 R01–R06 与运行时 P01/P02/P03/P04 的具体执行子项，不另造并行优化体系；R122 同步引用运行时已登记的 P02-ProjectedHash，按同一任务验收。本节任务已完成并移出活跃表；节省量及运行频率的固定工作量 A/B 按验收口径另行执行。保留真实裸写、remap、ABA、跨队列、predication、half view、counter、GPU ownership、失败恢复及 recording replay 语义。
+历史基线：本地 main `81c73ba`。R115–R122 的首轮改动已提交（`d319326`、`133ee5b`、`4ac5848`、`4957217`），但 `210f1b8` 续审发现部分条目只完成代码归并或局部去重。以下仅恢复仍有实际残余的五项；R115/R119/R120 首轮接线保留，正确性及收益仍按相应门禁核对。R115–R122 是 R01–R06 与运行时 P01/P02/P03/P04 的执行子项，R122 与 P02-ProjectedHash 共用验收。保留裸写、remap、ABA、跨队列、predication、half view、counter、GPU ownership、失败恢复和 recording replay 语义。
 
 | ID | 优先级 | 类型 | 直接源码证据与触发条件 | 清理方案与验收 |
 | --- | --- | --- | --- | --- |
 
-实施顺序已执行完毕：R115–R122 已归并落地，R122 与 P02-ProjectedHash 共用实现和验收。R01–R09 的总体架构与性能工作保持各自范围；已合入的 R88/R89 Bloom/victim、R37/R113 UAV 分类、R109 fixture 归并以及同设备 HWRT/PSO 共享不重新立项。保留 PSO 预热、Allocator Pool、Indirect Clamp Batch、WriteWatch Journal、共享 backing 和 GPU Detile 的有效路径。
+首轮实现保留；继续按以下 §2.3 收敛剩余路径。已合入的 R88/R89 Bloom/victim、R37/R113 UAV 分类、R109 fixture 归并及同设备 HWRT/PSO 共享不重新立项。
 
 验收口径：先运行对应 GPU/XMem/CPU oracle，再按项目规则执行受影响模块构建及必要的严格门禁；性能使用固定 workload、FSR Off 的 Voxel Demo，Release 与 Performance 分开，同指纹、同输出逐项 A/B（至少三次），观察 p50/p95/p99、token scans/bytes、unique lease、实际 dirty/upload、CPU self time。历史 `55c781b` Release 热中位 11.136 ms；Performance 窗口 1500 native dispatch 的 compute 226.60 ms、UD resolve 121.52 ms、Table UMA 33.33 ms、native record 2.81 ms 为排期参考，不当作本次 `81c73ba` 实测收益。原有 R07 上传依赖与 P09-PresentSRV 继续按运行时审计，不作为新增重复 ID。
+
+### 2.3 下一阶段：性能架构收敛（2026-12-09 22:57 续审）
+
+核查对象为现有独立工作树 `.worktrees/arch-cleanup-20261209`，分支 `audit-fix3/arch-cleanup`，源码 HEAD `210f1b8`，相对 main `c2d3bb9` 领先 23 个提交。22:52 DLL、22:53 多项测试 EXE 已生成；本节仅为源码复核，构建产物和旧门禁回执不用于宣布该批所有新问题通过。R123–R131 为现有 R01–R09、P01–P08 的细化，R126 承接 R117、R129 承接 R07；R124/R125/R130 为同一个解析架构的协作子项。不得把这些编号或重开项相加冒充独立修复数量。所有路径以实际调用和数据生命周期为准，行号相对上述快照。本节实施已完成（R123–R127、R130、R131 与 R129 的测量部分），仅 R128 与 R129 的等待收窄仍开放，见下表。
+
+| ID | 优先级 | 类型与直接源码证据 | 实施方案与验收 |
+| --- | --- | --- | --- |
+| R128 | P1 | 缓存失效过宽的待测路径。 `scarlett_descriptor_bridge.h:2430–2469` MirrorMetadataVersion/MirrorEpochSnapshot；`core/translated_gfx/translated_gfx_caches.cpp:1134–1207` texture cache 使用 mirror/XCRDAPI/texture mutation/CPU reclaim/mapping epoch，`core/uma/uma_buffer_refresh_tables.cpp` 已具备 record/VA shard guard。 | 先按原因统计全局版本变更与相关资源实际变化，区分必要失效和 unrelated churn；复用现有 shard/section/range generation 及 record guards，将可证明的局部失效从全局影响中收窄。保留 device teardown、裸写未知、真实 remap、eviction、GPU producer 和 generation wrap 的保守全局入口；不盲目减少 epoch 检查。对照无关资源创建与同资源 remap、ABA、pending RAW、并发更新，报告 invalidation/miss 归因和 guard self time。 |
+| R129 | P1 | 上传 Fence 过度保守（R07 续）。 `core/queue_state/queue_exec_present.cpp:3029,3790–3791` 仍调用全局 WaitPendingAsyncUploadsOnQueue 及 WaitForCrossQueueUmaBufferUploads；`uma_upload/uma_upload_recorder.h::WaitPendingAsyncUploadsOnQueue` 汇集活跃上传器。当前实际无关 GPU wait 的频次和关键路径收益待分队列测量。 | 以现有 access envelope/SubmissionUmaPlan 消费真实生产者 fence 与受影响资源/范围；仅对完整证明无依赖的 consumer 收窄等待，保留 unknown/direct bindless、alias remap、隐式 decay、internal detile、跨队列可见性、signal failure 保活和设备移除传播。先记录依赖来源和 queue gaps，再以读写不相交、交叉、同队列、held/replay 及失败回归验证，测实际 wait/overlap 和关键路径。 |
+
+**目标架构。** 复用当前 registry/backing generation → 持久化 Binding Plan + immutable ResourceAccessSummary → recording 级唯一 lease/增量访问登记及写入顺序 → QueueSubmissionPacket/SubmissionUmaPlan → 实际 dirty 查询、upload 与 resource-scoped producer fence → Native D3D12。稳定元数据尽量只解析一次，动态内容/所有权和执行顺序按真实访问阶段更新。维持现行 PCSH/Victory ABI，不另建并行资源管理器、第二份 UMA plan 或额外长期 cache。原有 PSO 预热、Allocator Pool、Indirect Clamp、WriteWatch、共享 backing 与 GPU Detile 保留。
+
+**实施顺序。** 已执行完毕：R121 覆盖反例、R116 snapshot 裸写证明、R126 唯一保活、R123/R131 提交输入与元数据、R124/R125/R130 解析收敛、R127 稳定身份前移均已落地；R129 本批仅完成依赖来源与耗时测量，等待收窄待摘要完整性与队列时间线数据齐备后实施；R128 待测路径仍开放。R122 已由等价 hash 对照推进完成。已有 P09-PresentSRV（`scarlett_present_impl.cpp:1570–1581` 单平面重复 SRV 写入）继续归运行时任务，不再单列 ID；R08/R09、P08 等原边界仍保留。
+
+**性能验收。** 先确认本批和最新 main 的正确性，再冻结同源基线/候选、同 PCSH、PSO 种子、配置、分辨率和固定 workload，Release/Performance 分开，至少三次单变量 A/B，记录各项独立 self time、p50/p95/p99、queue gaps、native calls、dirty/upload/readback bytes、GPU 数据及峰值内存；不相加嵌套计时。历史 `55c781b` Demo 热中位 11.136 ms（原生 PC 1.528 ms，UMA 工作量有差异），运行时 18:41 配对样本热中位 9.818→9.496 ms 属另一批修复。8/5/3 ms 可作为后续阶段的工程目标而非当前分支收益承诺；本次未新测 A/B，后续以相同冻结 workload 的可重复结果重新排期。
 
 ## 3. 清理之后剩余的验证
 
@@ -57,11 +72,15 @@
 
 旧版 R89 的命名空间辅助函数引用私有 `OverflowDescriptorCache` 子类型，`2056a1b` 已将定义移到 cache 内，两个调用仍位于 stripe 独占锁内。R109 的四个调用保持原 list ID、读值与 4/12 字节范围，Strict 继续覆盖原行为。
 
-### 全部条目已完成
+### 续审仍开放的实现与验收
+
+原 18 项逻辑归并、R115–R122 首轮实现与续审残余（R116/R117/R118/R121/R122）以及新增 R123–R131 中的实施部分均已提交到清理分支；性能收益仍按 §2.3 性能验收口径另行 A/B，不将源码提交作为收益证明。当前仅剩 R128 与 R129 等待收窄两项开放，其中 R126 是 R117 的续修、R129 是 R07 的细化，R124/R125/R130 共享实现边界已收敛。详见 §2.2、§2.3，不重复计算独立修复数量。
 
 | 前置问题或条件 | 影响任务 | 可执行边界 / 解除条件 |
 | --- | --- | --- |
+| Binding Plan 与访问摘要 | R128 | 稳定元数据与动态内容已分离，范围、counter 与代次证明已收敛；剩余按原因统计全局版本变更与实际变化，再将可证明的局部失效从全局影响中收窄。 |
+| 写回与上传依赖 | R07/R129（收窄部分） | 区间遍历已优化且依赖来源与耗时已开始记录；剩余仅对完整证明无依赖的消费者收窄等待，保留跨队列真实 producer fence。 |
 
-新增 R115–R122 共 8 项（其中 R122 与运行时 P02-ProjectedHash 同一任务）详见 §2.2，全部已完成：descriptor publication 与 summary 范围、recording/fence lifetime、起止版本证明及 GPU ownership 写回契约均按各自边界验收。既有 R01–R09 总体任务不重复计为新增修复。
+游戏明暗、脸部材质、深度细线与 Device Hung 仍按运行时审计专项定位；本节不以清理完成替代渲染正确性证据。
 
 这些依赖只约束对应事务。独立运行时修复现可开始。R01–R09 的架构与性能工作及历史专项验收另有入口。后续每批以最新提交、真实运行、资源寿命和原验收断言为准。
