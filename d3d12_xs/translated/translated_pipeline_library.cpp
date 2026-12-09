@@ -871,8 +871,6 @@ struct TranslatedPipelineLibrary::Impl {
     std::atomic<uint64_t> compileMissCount{0};
     std::atomic<uint64_t> saveCount{0};
     std::atomic<uint64_t> blobBytes{0};
-    std::atomic<uint64_t> lazyMaterializedCount{0};
-    std::atomic<uint64_t> lazyCacheHitCount{0};
     std::atomic<uint64_t> lazyDedupHitCount{0};
     std::atomic<uint64_t> activeDedupEntries{0};
     std::atomic<uint64_t> inFlightCoalescedCount{0};
@@ -1752,8 +1750,6 @@ PipelineLibraryTelemetry TranslatedPipelineLibrary::Telemetry() const noexcept
     t.compileMissCount = impl_->compileMissCount.load(std::memory_order_relaxed);
     t.saveCount = impl_->saveCount.load(std::memory_order_relaxed);
     t.blobBytes = impl_->blobBytes.load(std::memory_order_relaxed);
-    t.lazyMaterializedCount = impl_->lazyMaterializedCount.load(std::memory_order_relaxed);
-    t.lazyCacheHitCount = impl_->lazyCacheHitCount.load(std::memory_order_relaxed);
     t.lazyDedupHitCount = impl_->lazyDedupHitCount.load(std::memory_order_relaxed);
     t.activeDedupEntries = impl_->activeDedupEntries.load(std::memory_order_relaxed);
     t.inFlightCoalescedCount = impl_->inFlightCoalescedCount.load(std::memory_order_relaxed);
@@ -1955,14 +1951,6 @@ catch (...) {
 }
 
 void TranslatedPipelineLibrary::RecordInFlightCoalesced() noexcept { impl_->inFlightCoalescedCount.fetch_add(1, std::memory_order_relaxed); }
-void TranslatedPipelineLibrary::NoteLazyMaterialized(bool cacheHit, bool dedupHit) noexcept
-{
-    // 128-way dedup hits are already counted once at the authoritative point
-    // inside Impl::TryLoad(); do not double-count lazyDedupHitCount here.
-    (void)dedupHit;
-    impl_->lazyMaterializedCount.fetch_add(1, std::memory_order_relaxed);
-    if (cacheHit) impl_->lazyCacheHitCount.fetch_add(1, std::memory_order_relaxed);
-}
 void TranslatedPipelineLibrary::RecordQueueWaitUs(uint64_t elapsedUs) noexcept { impl_->queueWaitTiming.Record(elapsedUs); }
 void TranslatedPipelineLibrary::RecordPrepareUs(uint64_t elapsedUs) noexcept { impl_->prepareTiming.Record(elapsedUs); }
 // Single accounting entry for cold-compile time: the miss count and the

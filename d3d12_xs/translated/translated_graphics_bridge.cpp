@@ -2432,9 +2432,6 @@ void PublishLazyGraphicsOutcome(
         }
         pack.NoteExternalGraphicsPsoResult(prepared.isMesh, true, loadedFromCache);
         pack.NoteLazyMaterialized(loadedFromCache, loadedFromDedup);
-        if (library) {
-            library->NoteLazyMaterialized(loadedFromCache, loadedFromDedup);
-        }
         return;
     }
     const HRESULT effectiveHr = FAILED(hr) ? hr : E_FAIL;
@@ -2774,9 +2771,6 @@ struct LazyGraphicsPsoMaterializer::Impl {
                 pack.NoteExternalGraphicsPsoResult(
                     prepared->isMesh, true, effectiveCacheHit);
                 pack.NoteLazyMaterialized(effectiveCacheHit, loadedFromDedup);
-                if (library) {
-                    library->NoteLazyMaterialized(effectiveCacheHit, loadedFromDedup);
-                }
                 outVariant = BuildMaterializedGraphicsPso(
                     *prepared, std::move(built), effectiveCacheHit, loadedFromDedup);
             },

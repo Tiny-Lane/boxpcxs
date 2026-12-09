@@ -3100,8 +3100,7 @@ struct LazyComputePsoHandle::Impl {
         bool loadedFromCache,
         bool loadedFromDedup,
         uint64_t nativeCompileUs,
-        const PackCache* packPtr,
-        TranslatedPipelineLibrary* lib) noexcept
+        const PackCache* packPtr) noexcept
     {
         // Memory pressure / OOM or shutdown cancels in-flight so a future
         // demand can retry once memory recovers (never permanently poisons).
@@ -3133,9 +3132,6 @@ struct LazyComputePsoHandle::Impl {
                 if (packPtr) {
                     packPtr->NoteExternalComputePsoResult(true, loadedFromCache);
                     packPtr->NoteLazyMaterialized(loadedFromCache, loadedFromDedup);
-                }
-                if (lib) {
-                    lib->NoteLazyMaterialized(loadedFromCache, loadedFromDedup);
                 }
             }
             return mat;
@@ -3391,7 +3387,7 @@ try
             (void)strong->impl_->PublishComputeOutcome(
                 hr, std::move(built), prepared->rootSignature, prepared->plan,
                 loadedFromCache, loadedFromDedup, *nativeCompileUs,
-                packPtr, lib.get());
+                packPtr);
         });
 
     PsoBuildExecutionOptions execOpts{};
@@ -3530,7 +3526,7 @@ try
                 auto mat = impl_->PublishComputeOutcome(
                     S_OK, std::move(res.pipeline), std::move(res.rootSignature), std::move(res.plan),
                     /*loadedFromCache=*/true, res.loadedFromDedup, /*nativeCompileUs=*/0ull,
-                    packPtr, lib.get());
+                    packPtr);
                 if (mat) {
                     if (outJustMaterialized && firstClaim) {
                         *outJustMaterialized = true;

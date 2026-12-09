@@ -2349,7 +2349,9 @@ bool CheckUrgentDemandCoalescingAndTelemetryParity(
         return false;
     }
 
-    // 1. Verify 128-way dedup hit is counted exactly once (TryLoad only; NoteLazyMaterialized must not double-count).
+    // 1. Verify 128-way dedup hit is counted exactly once in the library ledger
+    //    (authoritative point inside Impl::TryLoad), and that materialization /
+    //    cache-hit accounting lives solely in the shader-pack ledger.
     {
         TempDirGuard tempDir;
         auto lib = std::make_shared<TranslatedPipelineLibrary>(device, tempDir.path, 0u, 0u, false);
@@ -2369,16 +2371,20 @@ bool CheckUrgentDemandCoalescingAndTelemetryParity(
             std::fprintf(stderr, "FAIL: dedup telemetry TryLoadCompute did not hit dedup\n");
             return false;
         }
-        lib->NoteLazyMaterialized(/*cacheHit=*/true, /*dedupHit=*/true);
+        auto& pack = PackCache::DefaultInstance();
+        const CacheTelemetrySnapshot packBefore = pack.Telemetry();
+        pack.NoteLazyMaterialized(/*fromCache=*/true, /*fromDedup=*/true);
+        const CacheTelemetrySnapshot packAfter = pack.Telemetry();
         const PipelineLibraryTelemetry tel = lib->Telemetry();
         if (tel.loadedCount != 1ull || tel.lazyDedupHitCount != 1ull ||
-            tel.lazyCacheHitCount != 1ull || tel.lazyMaterializedCount != 1ull) {
+            packAfter.lazyMaterialized != packBefore.lazyMaterialized + 1ull ||
+            packAfter.lazyCacheHits != packBefore.lazyCacheHits + 1ull) {
             std::fprintf(stderr,
-                "FAIL: dedup telemetry mismatch (load=%llu dedup=%llu cache=%llu mat=%llu)\n",
+                "FAIL: dedup telemetry mismatch (load=%llu dedup=%llu packMatDelta=%llu packCacheDelta=%llu)\n",
                 static_cast<unsigned long long>(tel.loadedCount),
                 static_cast<unsigned long long>(tel.lazyDedupHitCount),
-                static_cast<unsigned long long>(tel.lazyCacheHitCount),
-                static_cast<unsigned long long>(tel.lazyMaterializedCount));
+                static_cast<unsigned long long>(packAfter.lazyMaterialized - packBefore.lazyMaterialized),
+                static_cast<unsigned long long>(packAfter.lazyCacheHits - packBefore.lazyCacheHits));
             return false;
         }
     }
