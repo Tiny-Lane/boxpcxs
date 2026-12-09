@@ -156,11 +156,11 @@ struct ListDeferredBucket {
     const void* listKey = nullptr;
     UINT64 listIdentity = 0ull;
     UINT64 listGeneration = 0ull;
-    // 仅容量治理读取、收集路径写入的年龄提示：写入在 bucket 共享锁下、读取在注册表
-    // 独占锁下，跨同步域访问，故使用原子 relaxed 访问（仅排序提示，无顺序同步需求）。
+    // Age hint read only by capacity governance and written by collection paths: writes hold the bucket shared lock while reads hold the registry
+    // exclusive lock, so access crosses synchronization domains; use relaxed atomics (ordering hint only, no ordering guarantee needed).
     std::atomic<UINT64> lastTouchSeq{0ull};
-    // 容量治理选定回收时在 bucket 独占锁下置位并从注册表移除；录制路径在独占锁下
-    // 复验该标志，已 detach 的候选改走注册表重新解析，避免引用写入孤儿 bucket。
+    // When capacity governance selects a bucket for reclamation, set this flag under the bucket exclusive lock and remove it from the registry;
+    // recording paths re-verify the flag under the exclusive lock and re-resolve detached candidates through the registry, avoiding writes to orphan buckets.
     std::atomic<bool> detached{false};
     uint32_t indexGen = 1u;
     struct IndexSlot {
@@ -192,8 +192,8 @@ struct ListDeferredBucket {
         }
     }
 
-    // 是否仍持有可重放的权威引用或 GPU 写入：存在任一未失效 record 的有效 ref，
-    // 或任一有效 gpuWrite 即为真。容量治理仅可回收该谓词为假的 bucket。
+    // Whether replayable authoritative refs or GPU writes are still held: true when any live record has a valid ref,
+    // or any gpuWrite is valid. Capacity governance may only reclaim buckets for which this predicate is false.
     [[nodiscard]] bool HasAuthoritativeContentLocked() const noexcept
     {
         for (const auto& r : refs) {
@@ -493,7 +493,7 @@ public:
         for (const auto& e : s_tlsCache.entries) {
             if (e.key == listKey && e.identity == listIdentity) {
                 if (auto live = e.bucket.lock()) {
-                    // 已被容量治理 detach 的 bucket 不再经 TLS 返回，落入注册表解析。
+                    // Buckets detached by capacity governance are no longer returned through TLS; fall through to registry resolution.
                     if (!live->detached.load(std::memory_order_relaxed)) {
                         return live;
                     }
@@ -525,11 +525,11 @@ public:
             AcquireSRWLockExclusive(&lock_);
             try {
                 if (buckets_.size() >= kMaxCachedLists) {
-                    // 容量治理仅回收确实无主且无权威内容的 bucket：除注册表自身外无其他
-                    // 强引用，且 refs 全部失效或为空、gpuWrites 无有效项。仍持有可重放
-                    // refs/gpuWrites 的 bucket 随 recording/list 生命周期保留，由
-                    // ForgetList/ForgetDevice 回收；无可回收项时允许注册表超过上限插入。
-                    // 选定项先在 bucket 独占锁下复验并置 detach，再从注册表移除。
+                    // Capacity governance only reclaims buckets that are truly ownerless and hold no authoritative content: no strong reference
+                    // beyond the registry itself, and refs are all stale or empty with no valid gpuWrites. Buckets still holding replayable
+                    // refs/gpuWrites stay alive with the recording/list lifetime and are reclaimed by
+                    // ForgetList/ForgetDevice; when nothing is reclaimable the registry may grow past the cap.
+                    // Selected items are re-verified and marked detached under the bucket exclusive lock before registry removal.
                     std::vector<std::pair<UINT64, const void*>> evictable;
                     evictable.reserve(buckets_.size());
                     for (const auto& kv : buckets_) {
@@ -590,9 +590,9 @@ public:
         return found;
     }
 
-    // 返回仍在注册表中的 bucket 且已持有其独占锁（调用方负责释放）；候选 bucket
-    // 若已被容量治理 detach，释放独占锁后经注册表重新解析，直到取得在册 bucket
-    // 或解析失败返回 nullptr，避免引用写入已脱离注册表的孤儿 bucket。
+    // Returns a bucket still in the registry with its exclusive lock held (caller releases it); a candidate bucket
+    // already detached by capacity governance is re-resolved through the registry after releasing the lock, until an in-registry bucket
+    // is obtained or resolution fails with nullptr, avoiding writes to buckets detached from the registry.
     std::shared_ptr<ListDeferredBucket> AcquireExclusiveBucketForRecording(
         ID3D12Device* device,
         const void* listKey,
@@ -673,7 +673,7 @@ public:
                     }
                 }
                 if (touched) {
-                    // bucket 共享锁允许多收集者并发进入，故以原子 store 更新年龄提示。
+                    // The bucket shared lock admits multiple concurrent collectors, so update the age hint with an atomic store.
                     bucket->lastTouchSeq.store(seq, std::memory_order_relaxed);
                 }
             }
@@ -773,9 +773,9 @@ public:
             }
             ListDeferredBucket* candPtr = it->second.get();
             std::shared_ptr<ListDeferredBucket> removedBucket;
-            // device 在 bucket 发布后仍由录制路径在 bucket 独占同步域内写入，故在
-            // bucket 共享同步域内读取并完成移除判定；获取顺序为注册表同步域至 bucket
-            // 同步域，与容量治理路径一致。
+            // device is still written by recording paths under the bucket exclusive domain after publication, so
+            // read and decide removal under the bucket shared domain; acquisition order is registry domain then bucket
+            // domain, matching the capacity-governance path.
             AcquireSRWLockShared(&candPtr->lock);
             if (candPtr->device == device) {
                 removedBucket = std::move(it->second);
@@ -1960,7 +1960,7 @@ void RecordListDeferredBufferRefWithBucket(
             bucket = std::move(typed);
         }
     }
-    // 取得在册 bucket 的独占锁（已 detach 的候选在内部重新解析）；失败时本次引用不登记。
+    // Acquire the exclusive lock of an in-registry bucket (detached candidates are re-resolved internally); on failure this ref is not registered.
     bucket = ListDeferredRefRegistry::Instance().AcquireExclusiveBucketForRecording(
         device, listKey, listIdentity, std::move(bucket));
     if (!bucket) {

@@ -3532,9 +3532,9 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                     const UINT64 lastPageLen = (std::min)(kSubPageBytes, rec->effectiveSpan - lastPageOff);
                     UINT64 blkHashes[16]{};
                     bool blkAllZero[16]{};
-                    // 直连物理跨度代次在完整哈希前捕获、哈希后复验：代次稳定时全零页的
-                    // 字节已由同一遍哈希证明，可省略复制与复哈希全量扫描；代次变化或
-                    // 不可用时保持原来的逐页复制扫描语义。
+                    // The direct physical span generation is captured before the full hash and re-verified after it:
+                    // when the generation is stable, the same hash pass has already proven the all-zero page, so the copy and re-hash full scan can be omitted; when it changes or is unavailable,
+                    // keep the original per-page copy scan semantics.
                     const UINT64 directSpanGenBefore = QueryXMemMappingGenerationFast();
                     if (HashAndProbeBlockPagesGuarded(
                             blockProbe.cpuVa, blkPageCount, lastPageLen,
@@ -3559,9 +3559,9 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                             const UINT64 pageOff = static_cast<UINT64>(p) << kSmallPageShift;
                             const UINT64 pageLen = (std::min)(kSubPageBytes, rec->effectiveSpan - pageOff);
                             const UINT64 pageCpuVa = blockProbe.cpuVa + (pageOff - scanSpanStartOff);
-                            // 仅完整哈希已证明本页全零且直连物理跨度代次复验稳定时，
-                            // 才以本地零页代替直连复制与复哈希；提交哈希即本遍完整哈希值，
-                            // 与原暂存页复哈希在全零时逐位一致。条件不满足保持原扫描。
+                            // Only when the full hash has proven this page all-zero and the direct physical span generation re-verifies as stable,
+                            // substitute a local zero page for the direct copy and re-hash; the submit hash is this pass's full hash value,
+                            // bit-identical to the original staging-page re-hash for all-zero pages. Otherwise keep the original scan.
                             const bool zeroKnown = directSpanStable && blkAllZero[i];
                             bool copiedPage = false;
                             bool stagedNz = false;
@@ -3825,9 +3825,9 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                                 rec->GetProjectedBaselineBytes(p), gpuWhole, tls.gpuWrittenRanges,
                                 gpuSkippedPages, reclaimedAnyGpu);
                             if (reclaimedAnyGpu && rec->domain == SyncDomain::SectionOrNoWw) {
-                                // 相邻页 clear 合并进已有尾项时 size 不增、仅尾项 end 扩展；
-                                // 此时把尾项一并计入交集范围，由哈希函数按本页区间裁剪，
-                                // 避免本页被清除部分漏算。尾项未扩展时保持原起始索引。
+                                // When an adjacent-page clear merges into the existing tail item, size does not grow; only the tail end expands.
+                                // Include the tail item in the intersection range and let the hash function clip it to this page's range,
+                                // so this page's cleared part is not missed. When the tail does not expand, keep the original start index.
                                 const bool prevTailExtended = clearStartIdx > 0u &&
                                     pendingGpuClears.size() >= clearStartIdx &&
                                     pendingGpuClears[clearStartIdx - 1u].end != prevClearEnd;

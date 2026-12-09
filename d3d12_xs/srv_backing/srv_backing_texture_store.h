@@ -437,8 +437,8 @@ public:
         return out;
     }
 
-    // 窄读取：仅在同一共享锁作用域内累加 liveBytes，避免只读该字段的调用方
-    // 构造完整 SnapshotStats。
+    // Narrow read: accumulate liveBytes within a single shared-lock scope so callers that only need this field
+    // avoid constructing a full SnapshotStats.
     UINT64 SnapshotLiveBytes(const void* ownerFilter = nullptr) const noexcept
     {
         UINT64 liveBytes = 0ull;

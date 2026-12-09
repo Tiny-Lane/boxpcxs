@@ -988,8 +988,8 @@ UINT64 HashAndProbePageWbAvx2(const std::byte* data, size_t bytes, bool& outHasN
 UINT64 HashAndProbePageForDomain(const std::byte* data, size_t bytes, bool& outHasNonZero, bool fastWb) noexcept;
 bool HashAndProbeCpuUmaRangeGuarded(
     UINT64 cpuVa, size_t bytes, UINT64& outHash, bool& outHasNonZero, bool fastWb = false) noexcept;
-// 完整哈希成功时同遍给出每页全零标记；outAllZero 为可选出参（nullptr 表示不需要），
-// 仅在返回 true（整跨度完整哈希）时有效，失败时调用方不得读取。
+// On full-hash success, also reports each page's all-zero flag in the same pass; outAllZero is optional (nullptr means not needed),
+// valid only when returning true (whole-span full hash); callers must not read it on failure.
 bool HashAndProbeBlockPagesGuarded(
     UINT64 baseCpuVa,
     size_t pageCount,

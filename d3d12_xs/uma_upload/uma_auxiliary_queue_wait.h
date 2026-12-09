@@ -64,13 +64,13 @@ using ConsumerQueueFenceProviderFn = void (*)(
     ID3D12Device* device,
     std::vector<ConsumerQueueFencePoint>& outFences) noexcept;
 
-// 返回 false 表示本次收集不完整，outFences 不可作为完整依赖集合使用。
+// Returning false means this collection is incomplete; outFences must not be used as a complete dependency set.
 using ConsumerQueueFenceProviderFnEx = bool (*)(
     ID3D12Device* device,
     std::vector<ConsumerQueueFencePoint>& outFences) noexcept;
 
-// 消费者围栏快照完整性三态：Complete 表示收集完整（集合可为空），
-// Empty 表示无已注册提供者因而无证明，Failed 表示设备为空或收集不完整。
+// Consumer fence snapshot tri-state: Complete means collection complete (the set may be empty),
+// Empty means no provider is registered, and Failed means null device or incomplete collection.
 enum class ConsumerFenceSnapshotStatus : uint8_t {
     Complete,
     Empty,

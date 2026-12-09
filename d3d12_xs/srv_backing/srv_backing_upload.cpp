@@ -1456,7 +1456,7 @@ struct NeutralGrayUploadCtx {
             ? 1u : (std::max)(1u, static_cast<UINT>(desc.DepthOrArraySize));
 
         // Validate pitch bounds before touching ring slots or allocating staging.
-        // 预检生成的紧凑栈计划供下方录制复用，不提前分配堆内存或暂存资源。
+        // The compact stack plan produced by pre-check is reused by recording below, without early heap or staging allocation.
         struct MipFootprintPlan {
             UINT mipD = 1u;
             UINT alignedW = 1u;
@@ -1969,8 +1969,8 @@ DXGI_FORMAT ResolveNeutralGrayCopyFormat(DXGI_FORMAT resourceFmt, DXGI_FORMAT se
     return DXGI_FORMAT_UNKNOWN;
 }
 
-// typeless + 合法具体格式提示时，验证阶段构造的中性灰块直接供上传复用，
-// 避免 ResolveNeutralGrayCopyFormat 丢弃该块后上传再构造一次。
+// With typeless plus a valid concrete format hint, reuse the neutral-gray block built during validation directly for upload,
+// avoiding ResolveNeutralGrayCopyFormat discarding it and upload rebuilding it.
 static bool ResolveNeutralGrayCopyPlan(
     DXGI_FORMAT resourceFmt, DXGI_FORMAT semanticHintFmt,
     DXGI_FORMAT& outFmt, std::byte outBlock[16], UINT& outBlockBytes, UINT& outBlockDim) noexcept

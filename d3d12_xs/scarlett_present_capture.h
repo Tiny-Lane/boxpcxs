@@ -1497,8 +1497,8 @@ struct ScarlettPassProbeCapture final {
         DXGI_FORMAT viewFmt = DXGI_FORMAT_UNKNOWN;
         UINT64 bytes = 0ull;
         UINT64 sourceBindingToken = 0ull;
-        // 写入代次仅供翻译计算的无序访问探针记录（调用方登记写入后查询跟踪器代次）；
-        // 曝光、关闭与外部探针的源资源不进入该代次体系，保持零值表示不适用。
+        // The write epoch is recorded only by translated-compute UAV probes (their callers register the write before querying the tracker);
+        // exposure, close and external probe sources do not enter this generation system, so zero means not applicable.
         UINT64 sourceWriteEpoch = 0ull;
         UINT64 shader = 0ull;
         ShaderDigest writerDigest{};

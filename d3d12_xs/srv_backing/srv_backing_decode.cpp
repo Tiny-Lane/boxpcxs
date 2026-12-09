@@ -1949,8 +1949,8 @@ private:
         uint64_t nextWithdrawal = 0ull; // Intrusive scratch chain under allocLock_.
     };
 
-    // 围栏快照三态：Complete 的集合可为空（无待完成消费者依赖），
-    // Empty/Failed 未形成证明，退休片段不得据此回收，排空时重新采集。
+    // Consumer fence snapshot tri-state: Complete may carry an empty set (no pending consumer dependency),
+    // Empty means no provider is registered, and Failed means no proof; failed pieces are retained and re-collected on drain.
     struct ConsumerFenceSnapshot {
         pc_compat::uma_upload::ConsumerFenceSnapshotStatus state =
             pc_compat::uma_upload::ConsumerFenceSnapshotStatus::Failed;
@@ -2008,8 +2008,8 @@ private:
         if (restingPieces_.empty()) {
             return 0u;
         }
-        // 未形成完整证明的片段在本轮排空时重新采集一次；新采集仍非完整或
-        // 设备为空时保持未就绪，禁止以空集合代替围栏依赖。
+        // Pieces without a complete proof are re-collected once on this drain pass; a failed re-collection keeps them not-ready,
+        // and a null device keeps them not-ready instead of treating an empty set as fence proof.
         bool hasUnresolved = false;
         for (const auto& rp : restingPieces_) {
             if (rp.retireConsumerSnapshot.state !=

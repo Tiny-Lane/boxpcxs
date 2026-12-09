@@ -363,16 +363,16 @@ public:
         ID3D12Device* filterDevice,
         std::vector<ActiveQueueFenceSnapshot>& out) noexcept;
 
-    // 返回 false 表示快照不完整（分配失败或进程关闭中），out 内容不可作为
-    // 完整集合使用，调用方必须按失败处理。
+    // Returning false means the snapshot is incomplete (allocation failure or process shutting down); out must not be used as a
+    // complete set; callers must treat it as failure.
     static bool TrySnapshotActiveQueueFences(
         ID3D12Device* filterDevice,
         std::vector<ActiveQueueFenceSnapshot>& out) noexcept;
 
     // Collect active Direct/Compute title queue fences for cross-subsystem
     // synchronization (e.g. sparse backing recycling). PointT carries fence and value.
-    // TryCollectActiveTitleQueueFencePoints 返回 false 表示集合不完整，
-    // outFences 不可作为完整依赖集合使用。
+    // TryCollectActiveTitleQueueFencePoints returning false means the set is incomplete;
+    // outFences must not be used as a complete dependency set.
     template <typename PointT>
     static bool TryCollectActiveTitleQueueFencePoints(
         ID3D12Device* filterDevice,
