@@ -36,10 +36,8 @@ int RunPageDirectoryNativeOwner()
     } restore;
     auto a = std::make_shared<ScarlettVramBudget>(), b = std::make_shared<ScarlettVramBudget>();
     constexpr UINT64 bytes = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
-    const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
-        D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
-    const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, bytes, 1u, 1u, 1u,
-        DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+    const D3D12_HEAP_PROPERTIES hp = test_fixtures::HeapProps(D3D12_HEAP_TYPE_DEFAULT);
+    const D3D12_RESOURCE_DESC desc = test_fixtures::BufferDesc(bytes);
     const auto create = [&](const std::shared_ptr<ScarlettVramBudget>& owner, ComPtr<ID3D12Resource>& slot) {
         ComPtr<ID3D12Resource> resource;
         if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &desc,
@@ -456,9 +454,8 @@ int RunPostDispatchUavBarriers()
 
     const auto createBuffer = [&](D3D12_HEAP_TYPE heap, D3D12_RESOURCE_STATES state,
                                   D3D12_RESOURCE_FLAGS flags, ComPtr<ID3D12Resource>& out) {
-        D3D12_HEAP_PROPERTIES properties{heap, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
-        D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0u, 256u, 1u, 1u, 1u,
-                                 DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, flags};
+        D3D12_HEAP_PROPERTIES properties = test_fixtures::HeapProps(heap);
+        D3D12_RESOURCE_DESC desc = test_fixtures::BufferDesc(256ull, flags);
         return device->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &desc,
                                                 state, nullptr, IID_PPV_ARGS(&out));
     };
@@ -712,9 +709,8 @@ int RunConcurrentCbvGpuReadback(bool wrap, bool tables = false)
     constexpr UINT outputBytes = (kSamples + 1u) * 8u;
     const auto buffer = [&](D3D12_HEAP_TYPE heap, D3D12_RESOURCE_STATES state,
                             D3D12_RESOURCE_FLAGS flags, ComPtr<ID3D12Resource>& out) {
-        D3D12_HEAP_PROPERTIES hp{heap, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
-        D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0, outputBytes, 1, 1, 1,
-                                DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, flags};
+        D3D12_HEAP_PROPERTIES hp = test_fixtures::HeapProps(heap);
+        D3D12_RESOURCE_DESC desc = test_fixtures::BufferDesc(outputBytes, flags);
         return device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr,
                                                IID_PPV_ARGS(&out));
     };
