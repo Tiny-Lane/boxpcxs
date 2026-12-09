@@ -1351,8 +1351,7 @@ void HeldQueueHub::DrainQueueOwned(ScarlettCommandQueue* queue) noexcept
                 sync_diag::Ptr(op.fence.Get()), op.fenceValue, 1);
         } else if (SUCCEEDED(EnqueueRequiredFenceWaits(queue, fenceWaits))) {
             if (!op.lists.empty()) {
-                ExecuteCommandListsImmediate(
-                    queue, static_cast<UINT>(op.lists.size()), op.lists.data(), op.frameToken, op.flags);
+                queue_state_detail::ExecuteCommandListsImmediateFromPacket(queue, op);
             }
         }
         if (!retrySignal && !unresolvedForcedWait) {
@@ -2336,12 +2335,8 @@ void OrderedAsyncSubmitLane::WorkerLoop() noexcept
                 switch (op.kind) {
                 case OrderedAsyncOp::Kind::Exec:
                     if (!op.lists.empty()) {
-                        ExecuteCommandListsSynchronousDispatch(
-                            op.queue,
-                            static_cast<UINT>(op.lists.size()),
-                            op.lists.data(),
-                            op.frameToken,
-                            op.flags);
+                        queue_state_detail::ExecuteCommandListsSynchronousDispatchFromPacket(
+                            op.queue, op);
                     }
                     break;
                 case OrderedAsyncOp::Kind::Signal:

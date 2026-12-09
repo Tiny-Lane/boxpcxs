@@ -1181,23 +1181,21 @@ inline pc_compat::test_runner::CaseResult RunP03SubmissionEnvelopeAndTransientLe
 
         QueueSubmissionPacket p1{};
         QueueSubmissionPacket p2{};
-        p1.accessEnvelope.queueDomainMask = QueueSubmissionPacket::QueueDomainBit(D3D12_COMMAND_LIST_TYPE_DIRECT);
-        p1.accessEnvelope.isReplayableRecording = false;
-        p1.accessEnvelope.hasCrossQueueHazard = false;
+        static int heapIdentityA = 0;
+        static int heapIdentityB = 0;
+        auto* const heapA = reinterpret_cast<ID3D12DescriptorHeap*>(&heapIdentityA);
+        auto* const heapB = reinterpret_cast<ID3D12DescriptorHeap*>(&heapIdentityB);
+        p1.accessEnvelope.touchedMirroredHeaps = {heapA};
         p1.hasValueWaits = false;
-        p2.accessEnvelope.queueDomainMask = QueueSubmissionPacket::QueueDomainBit(D3D12_COMMAND_LIST_TYPE_COMPUTE);
-        p2.accessEnvelope.isReplayableRecording = true;
-        p2.accessEnvelope.hasDeferredGpuWrites = true;
-        p2.hasValueWrites = true;
+        p2.accessEnvelope.touchedMirroredHeaps = {heapB, heapA};
+        p2.hasValueWaits = true;
         if (!p1.MergeFrom(std::move(p2))) {
             return CaseResult::Fail("QueueSubmissionPacket::MergeFrom failed");
         }
-        const uint8_t expectedMask =
-            SubmissionAccessEnvelope::kQueueDomainDirect | SubmissionAccessEnvelope::kQueueDomainCompute;
-        if (p1.accessEnvelope.queueDomainMask != expectedMask ||
-            !p1.accessEnvelope.isReplayableRecording ||
-            !p1.accessEnvelope.hasDeferredGpuWrites ||
-            !p1.hasValueWrites || p1.hasValueWaits) {
+        if (p1.accessEnvelope.touchedMirroredHeaps.size() != 2u ||
+            p1.accessEnvelope.touchedMirroredHeaps[0] != heapA ||
+            p1.accessEnvelope.touchedMirroredHeaps[1] != heapB ||
+            !p1.hasValueWaits) {
             return CaseResult::Fail("QueueSubmissionPacket::MergeFrom lost envelope/sync fields");
         }
     }

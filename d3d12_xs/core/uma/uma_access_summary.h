@@ -67,6 +67,38 @@ struct BufferAccessEntry {
     uint32_t elementStride        = 0u;   // Structured/typed element byte stride (0 if raw/untyped)
 };
 
+// One texture SRV/UAV slot inside a materialized table. The resource pointer
+// is borrowed with the same lifetime rule as BufferAccessEntry::nativeBuffer:
+// it stays valid while the owning DynamicTableLease (views_/resources_
+// retention) and backingLifetimes pinning in summary consumers are held.
+// titleAddr is the publication-time view title VA (0 when unavailable, e.g.
+// view-address mapping disabled); consumers must still resolve the UMA
+// backing base via the registry and must not treat 0 as a valid address.
+// Entries are stored in ascending slot order.
+struct TextureAccessEntry {
+    UINT slot = 0u;
+    ID3D12Resource* resource = nullptr;
+    UINT64 titleAddr = 0ull;
+    D3D12_RESOURCE_DESC nativeDesc{};
+};
+
+// Stable ParseNativeUavViewBasic facts for one published UAV slot, captured
+// once at materialization so alias scanning and deferred GPU-write recording
+// need not re-parse the same view. Entries cover published bindings only
+// (non-null resource) and are stored in ascending relativeSlot order.
+struct UavAccessEntry {
+    ID3D12Resource* resource = nullptr;
+    ID3D12Resource* counterBuffer = nullptr;
+    uint16_t relativeSlot = 0u;
+    bool isBufferView = false;
+    bool fetchedResourceDesc = false;
+    bool rangeValid = false;
+    UINT64 elemBytes = 0ull;
+    UINT64 beginBytes = 0ull;
+    UINT64 rawSpanBytes = 0ull;
+    D3D12_RESOURCE_DESC resourceDesc{};
+};
+
 // Immutable summary produced ONCE when building a DynamicTableLease or
 // persistent DescriptorBindingPlan and cached on the lease/plan.
 //
@@ -107,10 +139,15 @@ struct TableResourceAccessSummary {
     bool hasCompleteBufferSrvGuards      = false; // true => every ReadSrv entry is guarded by bufferSrvRecordGuards
     bool hasCompletePendingVaGuards      = false; // true => every PendingRaw slot is guarded by pendingVaShardGuards
     bool hasTextureSrvOrUav              = false;
+    bool hasCompleteTextureAccess        = false; // true => every texture access has a textureEntries entry and no unresolved/dynamic slot exists
     bool hasTitleBackedCbv               = false;
 
     // Buffer accesses sorted by (nativeBuffer, bindingToken, byteOffset, relativeSlot).
     std::vector<BufferAccessEntry> bufferEntries;
+    // Texture SRV/UAV accesses in ascending slot order (publication order).
+    std::vector<TextureAccessEntry> textureEntries;
+    // Published UAV parse facts in ascending relativeSlot order.
+    std::vector<UavAccessEntry> uavEntries;
     // CpuMirrorRecordStore (recordId, kindAndGen) guards for all ReadSrv mirror records.
     std::vector<BufferSrvRecordGuard> bufferSrvRecordGuards;
     // Deduplicated per-shard VA epochs guarding all PendingRaw slots (buffer, texture, deferred-tex).
@@ -135,24 +172,12 @@ inline uint64_t NextTableResourceAccessSummaryId() noexcept
 // QueueSubmissionPacket (extends existing SubmissionUmaPlan rather than
 // introducing a second submission plan).
 struct SubmissionAccessEnvelope {
-    static constexpr uint8_t kQueueDomainDirect  = 1u << 0u;
-    static constexpr uint8_t kQueueDomainCompute = 1u << 1u;
-    static constexpr uint8_t kQueueDomainCopy    = 1u << 2u;
-
-    uint64_t recordingGeneration   = 0ull;
-    uint8_t  queueDomainMask       = 0u;
     bool     hasCrossQueueHazard   = false; // Only build cross-queue dependency sets when true
-    bool     hasDeferredGpuWrites  = false;
-    bool     isReplayableRecording = false; // false => transient leases retire immediately on fence
     std::vector<ID3D12DescriptorHeap*> touchedMirroredHeaps;
 
     void Clear() noexcept
     {
-        recordingGeneration = 0ull;
-        queueDomainMask = 0u;
         hasCrossQueueHazard = false;
-        hasDeferredGpuWrites = false;
-        isReplayableRecording = false;
         touchedMirroredHeaps.clear();
     }
 };

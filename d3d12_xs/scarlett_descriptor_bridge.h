@@ -4324,6 +4324,20 @@ private:
         uint16_t flags = 0u; // d3d12_internal::ResourceAccessFlags
         uint8_t isTextureView = 0u;
         uint8_t unresolved = 0u;
+        // Publication-time texture/UAV facts for TableResourceAccessSummary:
+        // one GetDesc snapshot (nativeDesc) reused by AppendSlotAccessToSummary
+        // and carried in the overflow cache, so consumers never re-fetch it.
+        ID3D12Resource* textureResource = nullptr;
+        UINT64 textureTitleAddr = 0ull;
+        D3D12_RESOURCE_DESC nativeDesc{};
+        bool hasNativeDesc = false;
+        bool hasUavParse = false;
+        bool uavIsBufferView = false;
+        bool uavFetchedResourceDesc = false;
+        bool uavRangeValid = false;
+        UINT64 uavElemBytes = 0ull;
+        UINT64 uavBeginBytes = 0ull;
+        UINT64 uavRawSpanBytes = 0ull;
     };
 
     static SlotBufferAccessInfo BuildSlotBufferAccessFromSrv(

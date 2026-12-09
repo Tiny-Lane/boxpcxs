@@ -353,7 +353,7 @@ void ScanTableAliasAccessInto(
     access.cacheable = true;
     const auto appendUavWrite = [&](ID3D12Resource* resource, const D3D12_UNORDERED_ACCESS_VIEW_DESC& view,
                                     bool mayHaveCounter, UINT relativeSlot, UINT kindAndGen,
-                                    AliasTableScanGap* writerGap) {
+                                    AliasTableScanGap* writerGap, const UavAccessEntry* storedFacts) {
         AppendUniqueResource(access.writers, resource);
         const bool defaultView = view.ViewDimension == D3D12_UAV_DIMENSION_UNKNOWN;
         bool isBufferView = false;
@@ -363,8 +363,19 @@ void ScanTableAliasAccessInto(
         UINT64 elemBytes = 0ull;
         UINT64 beginBytes = 0ull;
         UINT64 rawSpanBytes = 0ull;
-        ParseNativeUavViewBasic(resource, view, false, isBufferView, fetchedDesc,
-            resDesc, elemBytes, beginBytes, rawSpanBytes, rangeValid);
+        if (storedFacts != nullptr && storedFacts->resource == resource &&
+            storedFacts->relativeSlot == static_cast<uint16_t>(relativeSlot)) {
+            isBufferView = storedFacts->isBufferView;
+            fetchedDesc = storedFacts->fetchedResourceDesc;
+            resDesc = storedFacts->resourceDesc;
+            elemBytes = storedFacts->elemBytes;
+            beginBytes = storedFacts->beginBytes;
+            rawSpanBytes = storedFacts->rawSpanBytes;
+            rangeValid = storedFacts->rangeValid;
+        } else {
+            ParseNativeUavViewBasic(resource, view, false, isBufferView, fetchedDesc,
+                resDesc, elemBytes, beginBytes, rawSpanBytes, rangeValid);
+        }
         if (isBufferView) {
             ComputeBufferAliasWriter writer{resource};
             if (rangeValid) {
@@ -459,7 +470,7 @@ void ScanTableAliasAccessInto(
                         relativeSlot, token.kindAndGen, &view);
                 }
             } else if (!isNull) {
-                appendUavWrite(resource.Get(), view, mayHaveCounter, relativeSlot, token.kindAndGen, gap);
+                appendUavWrite(resource.Get(), view, mayHaveCounter, relativeSlot, token.kindAndGen, gap, nullptr);
             }
         }
     };
@@ -583,11 +594,22 @@ void ScanTableAliasAccessInto(
             publishedGap->hasPublicationSlotState = unresolved.hasSlotState;
             publishedGap->hasPublicationToken = unresolved.hasToken;
         }
+        const auto& publishedSummary = lease->ResourceAccessSummary();
         for (const auto& binding : lease->PublishedUavBindings()) {
             // Prefix reuse can expose fewer descriptors than the lease owns.
             if (binding.slot >= tableCount) break;
+            const UavAccessEntry* storedFacts = nullptr;
+            if (publishedSummary) {
+                for (const auto& entry : publishedSummary->uavEntries) {
+                    if (entry.relativeSlot == static_cast<uint16_t>(binding.slot) &&
+                        entry.resource == binding.resource) {
+                        storedFacts = &entry;
+                        break;
+                    }
+                }
+            }
             appendUavWrite(binding.resource, binding.desc, binding.counter != nullptr,
-                binding.slot, 0u, publishedGap);
+                binding.slot, 0u, publishedGap, storedFacts);
         }
     }
     access.cacheable = access.cacheable && access.complete;

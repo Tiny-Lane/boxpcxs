@@ -795,6 +795,10 @@ UINT RefreshTranslatedTableUmaBuffers(
     UINT64 tokenDigestLo = 0ull;
     UINT64 tokenDigestHi = 0ull;
     std::span<const uint16_t> srvIndices;
+    // Hint reuse requires the caller's same-snapshot prefix (see useHint
+    // gates). Without a matching hint this digest is recomputed over the
+    // effective tokens (prefix plus any freshly read suffix) as the table
+    // memo key; it is not interchangeable with the scan digest above.
     if (useHint) {
         srvIndices = preScannedHint->srvTokenIndices;
         tokenDigestLo = preScannedHint->tokenDigestLo;

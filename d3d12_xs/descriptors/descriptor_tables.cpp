@@ -347,7 +347,13 @@ ScarlettDescriptorBridge::BuildSlotBufferAccessFromSrv(
     SlotBufferAccessInfo info{};
     static_cast<void>(hasUmaFallback);
     if (srvDesc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER) {
-        if (retainedRes != nullptr) info.isTextureView = 1u;
+        if (retainedRes != nullptr) {
+            info.isTextureView = 1u;
+            info.textureResource = retainedRes;
+            info.textureTitleAddr = projection.titleVa;
+            info.nativeDesc = retainedRes->GetDesc();
+            info.hasNativeDesc = true;
+        }
         return info;
     }
     if (isHalfSlot) {
@@ -404,8 +410,45 @@ ScarlettDescriptorBridge::BuildSlotBufferAccessFromUav(
     const BufferViewProjection& projection) noexcept
 {
     SlotBufferAccessInfo info{};
+    // Capture ParseNativeUavViewBasic facts once (single GetDesc snapshot);
+    // alias/deferred consumers reuse them from the summary instead of
+    // re-parsing this view on every draw/dispatch.
+    info.hasUavParse = true;
+    if (retainedRes != nullptr) {
+        info.nativeDesc = retainedRes->GetDesc();
+        info.hasNativeDesc = true;
+        info.uavFetchedResourceDesc = true;
+    }
+    const bool defaultView = uavDesc.ViewDimension == D3D12_UAV_DIMENSION_UNKNOWN;
+    info.uavIsBufferView = uavDesc.ViewDimension == D3D12_UAV_DIMENSION_BUFFER ||
+        (defaultView && info.hasNativeDesc &&
+         info.nativeDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
+    if (uavDesc.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
+        UINT64 elemBytes = 0ull;
+        if ((uavDesc.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0u) {
+            elemBytes = 4ull;
+        } else if (uavDesc.Buffer.StructureByteStride != 0u) {
+            elemBytes = static_cast<UINT64>(uavDesc.Buffer.StructureByteStride);
+        } else {
+            elemBytes = pc_compat::GpuWrittenResourceTracker::EstimateFormatElementBytes(uavDesc.Format);
+        }
+        info.uavElemBytes = elemBytes;
+        if (elemBytes != 0ull && uavDesc.Buffer.NumElements != 0u &&
+            uavDesc.Buffer.FirstElement <= UINT64_MAX / elemBytes &&
+            static_cast<UINT64>(uavDesc.Buffer.NumElements) <=
+                (UINT64_MAX / elemBytes) - uavDesc.Buffer.FirstElement) {
+            info.uavBeginBytes = static_cast<UINT64>(uavDesc.Buffer.FirstElement) * elemBytes;
+            info.uavRawSpanBytes = static_cast<UINT64>(uavDesc.Buffer.NumElements) * elemBytes;
+            info.uavRangeValid = true;
+        }
+    }
     if (uavDesc.ViewDimension != D3D12_UAV_DIMENSION_BUFFER) {
-        if (retainedRes != nullptr) info.isTextureView = 1u;
+        if (retainedRes != nullptr) {
+            info.isTextureView = 1u;
+            info.textureResource = retainedRes;
+            info.textureTitleAddr = projection.titleVa;
+            info.counterBuffer = retainedCounter;
+        }
         return info;
     }
     if (!retainedRes) {
@@ -456,6 +499,7 @@ void ScarlettDescriptorBridge::AppendSlotAccessToSummary(
 {
     if (slotInfo.unresolved != 0u) {
         summary.hasDynamicOrUnresolvedSlot = true;
+        summary.hasCompleteTextureAccess = false;
         if ((slotInfo.unresolved & 2u) != 0u) {
             summary.hasUnresolvedBufferSrv = true;
         }
@@ -463,6 +507,40 @@ void ScarlettDescriptorBridge::AppendSlotAccessToSummary(
     }
     if (slotInfo.isTextureView != 0u) {
         summary.hasTextureSrvOrUav = true;
+        const bool isTextureDesc = slotInfo.hasNativeDesc &&
+            slotInfo.nativeDesc.Dimension != D3D12_RESOURCE_DIMENSION_UNKNOWN &&
+            slotInfo.nativeDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER;
+        if (slotInfo.textureResource != nullptr && isTextureDesc) {
+            summary.textureEntries.push_back(
+                {static_cast<UINT>(relSlot), slotInfo.textureResource,
+                 slotInfo.textureTitleAddr, slotInfo.nativeDesc});
+        } else if (slotInfo.textureResource == nullptr || !slotInfo.hasNativeDesc ||
+                   slotInfo.nativeDesc.Dimension == D3D12_RESOURCE_DIMENSION_UNKNOWN) {
+            // Texture-branch slot without a usable resource/description has
+            // no entry; a buffer-dimension resource here is a whole-resource
+            // (UNKNOWN) buffer view, not a texture access.
+            summary.hasCompleteTextureAccess = false;
+        }
+    }
+    if (slotInfo.hasUavParse) {
+        ID3D12Resource* const uavResource = slotInfo.nativeBuffer != nullptr
+            ? slotInfo.nativeBuffer : slotInfo.textureResource;
+        if (uavResource != nullptr) {
+            d3d12_internal::UavAccessEntry uavEntry{};
+            uavEntry.resource = uavResource;
+            uavEntry.counterBuffer = slotInfo.counterBuffer;
+            uavEntry.relativeSlot = relSlot;
+            uavEntry.isBufferView = slotInfo.uavIsBufferView;
+            uavEntry.fetchedResourceDesc = slotInfo.uavFetchedResourceDesc;
+            uavEntry.rangeValid = slotInfo.uavRangeValid;
+            uavEntry.elemBytes = slotInfo.uavElemBytes;
+            uavEntry.beginBytes = slotInfo.uavBeginBytes;
+            uavEntry.rawSpanBytes = slotInfo.uavRawSpanBytes;
+            if (slotInfo.uavFetchedResourceDesc) {
+                uavEntry.resourceDesc = slotInfo.nativeDesc;
+            }
+            summary.uavEntries.push_back(uavEntry);
+        }
     }
     if (!slotInfo.nativeBuffer || slotInfo.flags == 0u) {
         return;
@@ -1534,6 +1612,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             accessSummary->coveredSlotCount = leaseCount;
             accessSummary->hasCompleteBufferSrvGuards = true;
             accessSummary->hasCompletePendingVaGuards = true;
+            accessSummary->hasCompleteTextureAccess = true;
             if (!snapRegQuiescent && summaryReg != nullptr) {
                 accessSummary->hasDynamicOrUnresolvedSlot = true;
             }
@@ -1848,12 +1927,13 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                             accessSummary->hasCompletePendingVaGuards = false;
                                         }
                                         UavShadowEntry emptySh{};
-                                        const SlotBufferAccessInfo sInfo = nv.unordered
+                                        SlotBufferAccessInfo sInfo = nv.unordered
                                             ? BuildSlotBufferAccessFromUav(
                                                   nv.resource.Get(), nv.counter.Get(), nv.uav, emptySh, nv.projection)
                                             : BuildSlotBufferAccessFromSrv(
                                                   nv.resource.Get(), nv.srv, emptySh, nv.projection, isHalfSlot,
                                                   nv.umaBacking.begin != 0ull);
+                                        if (mappedVa) sInfo.textureTitleAddr = chunkViewAddrs[i];
                                         const bool isBufSrv = d3d12_internal::HasResourceAccessFlag(
                                             sInfo.flags, d3d12_internal::ResourceAccessFlags::ReadSrv);
                                         AppendSlotAccessToSummary(
@@ -2195,7 +2275,9 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                             ++accessSummary->pendingRawSlotCount;
                                             addPendingVaShardGuard(hitPendingVaShard, hitPendingVaEpoch);
                                         }
-                                        if (hitBufAccess.nativeBuffer != nullptr || hitBufAccess.unresolved != 0u) {
+                                        if (hitBufAccess.nativeBuffer != nullptr || hitBufAccess.unresolved != 0u ||
+                                            hitBufAccess.isTextureView != 0u) {
+                                            if (hitTitleVa != 0ull) hitBufAccess.textureTitleAddr = hitTitleVa;
                                             AppendSlotAccessToSummary(
                                                 static_cast<uint16_t>(relIdx), hitBufAccess,
                                                 summaryReg, snapRegQuiescent, *accessSummary);
@@ -2214,8 +2296,6 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                                     accessSummary->hasCompleteBufferSrvGuards = false;
                                                 }
                                             }
-                                        } else if (hitBufAccess.isTextureView != 0u) {
-                                            accessSummary->hasTextureSrvOrUav = true;
                                         }
                                     }
                                     if (isPendingRaw) {
@@ -2378,7 +2458,13 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                             retainedRes.Get(), retainedCounter.Get(), publishedUavDesc,
                                             shadowEntry, publishedProjection);
                                     } else if (effKind == kCpuMirrorKindDeferredUmaTex) {
-                                        if (retainedRes) slotBufAccess.isTextureView = 1u;
+                                        if (retainedRes) {
+                                            slotBufAccess.isTextureView = 1u;
+                                            slotBufAccess.textureResource = retainedRes.Get();
+                                            slotBufAccess.textureTitleAddr = mappedVa ? chunkViewAddrs[i] : 0ull;
+                                            slotBufAccess.nativeDesc = retainedRes->GetDesc();
+                                            slotBufAccess.hasNativeDesc = true;
+                                        }
                                         if (ovMatMeta.suppressOverflowCache) slotBufAccess.unresolved = 1u;
                                     } else {
                                         slotBufAccess = BuildSlotBufferAccessFromSrv(
@@ -2387,6 +2473,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                             ovMatMeta.umaFallbackTitleVa != 0ull);
                                     }
                                 }
+                                if (mappedVa) slotBufAccess.textureTitleAddr = chunkViewAddrs[i];
                                 if (scratchBit != UINT32_MAX && !ovMatMeta.suppressOverflowCache && sweepWasIdle) {
                                     const uint16_t fillVaShard = ovMatMeta.hasPendingVaEpoch
                                         ? ovMatMeta.pendingVaShard : kPendingRawVaShardGlobal;
@@ -2557,7 +2644,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                             accessSummary->hasCompletePendingVaGuards = false;
                                         }
                                     }
-                                    if (slotBufAccess.nativeBuffer != nullptr || slotBufAccess.unresolved != 0u) {
+                                    if (slotBufAccess.nativeBuffer != nullptr || slotBufAccess.unresolved != 0u ||
+                                        slotBufAccess.isTextureView != 0u) {
                                         AppendSlotAccessToSummary(
                                             static_cast<uint16_t>(relIdx), slotBufAccess,
                                             summaryReg, snapRegQuiescent, *accessSummary);
@@ -2578,8 +2666,6 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                                 accessSummary->hasCompleteBufferSrvGuards = false;
                                             }
                                         }
-                                    } else if (slotBufAccess.isTextureView != 0u) {
-                                        accessSummary->hasTextureSrvOrUav = true;
                                     }
                                 }
                                 if (isPendingRaw) {
@@ -2745,7 +2831,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                             }
                             if (accessSummary) {
                                 UavShadowEntry emptySh{};
-                                const SlotBufferAccessInfo sInfo = slotNativeView->unordered
+                                SlotBufferAccessInfo sInfo = slotNativeView->unordered
                                     ? BuildSlotBufferAccessFromUav(
                                           slotNativeView->resource.Get(), slotNativeView->counter.Get(),
                                           publishedUavDesc, emptySh, slotNativeView->projection)
@@ -2753,6 +2839,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                           slotNativeView->resource.Get(), slotNativeView->srv, emptySh,
                                           slotNativeView->projection, isHalfSlot,
                                           slotNativeView->umaBacking.begin != 0ull);
+                                if (mappedVa) sInfo.textureTitleAddr = chunkViewAddrs[i];
                                 const bool isBufSrv = d3d12_internal::HasResourceAccessFlag(
                                     sInfo.flags, d3d12_internal::ResourceAccessFlags::ReadSrv);
                                 AppendSlotAccessToSummary(
@@ -2859,6 +2946,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 // Signal P02-B to re-peek via TryPeek*Metadata rather than trusting mid-mutation ResolvedBacking.
                 accessSummary->registryBufferMutationEpoch = 0ull;
             }
+            accessSummary->hasCompleteTextureAccess &= !accessSummary->hasDynamicOrUnresolvedSlot;
             if (accessSummary->bufferEntries.size() > 1u) {
                 std::sort(accessSummary->bufferEntries.begin(), accessSummary->bufferEntries.end(),
                     [](const d3d12_internal::BufferAccessEntry& a,
@@ -3071,20 +3159,24 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 matchedHeap->mirrorXboxCpu_ && matchedHeap->cpuRanges_[0].Valid() &&
                 index < matchedHeap->cpuRanges_[0].count &&
                 clampedCount <= matchedHeap->cpuRanges_[0].count - index;
+            // Compare directly from the caller's continuous span (coverage
+            // validated above); only the fresh-read path fills preReadTokenBuf.
+            // outTokensPreRead still means "snapshot ready" in both cases.
+            const CpuMirrorToken* cmpTokens = nullptr;
             bool tokensReady = false;
             if (usePreScannedTokens) {
-                std::memcpy(preReadTokenBuf, preScannedTokens.data(),
-                            static_cast<size_t>(clampedCount) * sizeof(CpuMirrorToken));
+                cmpTokens = preScannedTokens.data();
                 tokensReady = true;
             } else {
                 tokensReady = ReadCpuMirrorTokenRange(*matchedHeap, index, clampedCount, preReadTokenBuf);
+                if (tokensReady) cmpTokens = preReadTokenBuf;
             }
             if (tokensReady) {
                 if (outTokensPreRead) *outTokensPreRead = true;
                 for (size_t ci = 0u; ci < cmpCandCount; ++ci) {
                     auto& c = cmpCands[ci];
                     if (CpuMirrorTokensEqualFast(
-                            preReadTokenBuf, c.lease->activeTokenSnapshot_.data(), clampedCount)) {
+                            cmpTokens, c.lease->activeTokenSnapshot_.data(), clampedCount)) {
                         existing = std::move(c.lease);
                         matchedMutStamp = c.mutStamp;
                         matchedWayCount = c.wayCount;
@@ -4635,9 +4727,15 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 }
             }
             bool tokensPreRead = false;
+            bool fastMayUsePreScanned = false;
             const TableMutationStamp preReadMutStamp =
                 matchedHeap->SnapshotTableMutationStamp(index, clampedCount);
             if ((overflowsDirect || forceDynamicLease) && effectiveHalfViewRelSlots.empty()) {
+                fastMayUsePreScanned = halfViewRelSlots.empty() &&
+                    preScannedTokens.size() >= clampedCount &&
+                    matchedHeap->mirrorXboxCpu_ && matchedHeap->cpuRanges_[0].Valid() &&
+                    index < matchedHeap->cpuRanges_[0].count &&
+                    clampedCount <= matchedHeap->cpuRanges_[0].count - index;
                 // Share this attempt-start stamp with fast reuse instead of
                 // sampling the same span again inside the lambda.
                 if (const auto fastHr = tryFastReuseLeaseByMutationGen(
@@ -4650,6 +4748,12 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 ((overflowsDirect || forceDynamicLease) && !tokensPreRead)
                     ? matchedHeap->SnapshotRangeRoProof(index, clampedCount)
                     : RangeRoProof{};
+            // Downstream consumers take const tokens and only read them, so
+            // the caller's span can be used directly when coverage is proven.
+            // tokensPreRead with fastMayUsePreScanned means fast reuse compared
+            // (but did not copy) that span; otherwise tokenBuf holds the fresh
+            // read. Stamp/RoProof sampling above is unchanged.
+            const CpuMirrorToken* effectiveTokens = tokenBuf;
             if (!tokensPreRead) {
                 // Same coverage and half-view gates as the Token Compare site:
                 // a half-view attempt above may have materialized slots after
@@ -4659,15 +4763,16 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                     matchedHeap->cpuRanges_[0].Valid() &&
                     index < matchedHeap->cpuRanges_[0].count &&
                     clampedCount <= matchedHeap->cpuRanges_[0].count - index) {
-                    std::memcpy(tokenBuf, preScannedTokens.data(),
-                                static_cast<size_t>(clampedCount) * sizeof(CpuMirrorToken));
+                    effectiveTokens = preScannedTokens.data();
                 } else if (!ReadCpuMirrorTokenRange(*matchedHeap, index, clampedCount, tokenBuf)) {
                     return recordResolveFailure("small_mirror_unreadable", E_FAIL);
                 }
+            } else if (fastMayUsePreScanned) {
+                effectiveTokens = preScannedTokens.data();
             }
             if (overflowsDirect || forceDynamicLease) {
                 return resolveSmallMirroredLease(
-                    tokenBuf,
+                    effectiveTokens,
                     fastPreCbvCount != 0u ? fastPreCbvs.data() : nullptr,
                     fastPreCbvCount,
                     overflowsDirect ? "small_overflow_oom" : "small_cbv_conflict_oom",
@@ -4676,9 +4781,9 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             UINT cbvTokenCount = 0u;
             bool allNonCbvSlotsClean = true;
             for (UINT i = 0u; i < clampedCount; ++i) {
-                if (tokenBuf[i].magic == kCpuMirrorTokenMagic) {
-                    if (UnpackKind(tokenBuf[i].kindAndGen) == kCpuMirrorKindCbv &&
-                        tokenBuf[i].cbv.titleAddr != 0ull) ++cbvTokenCount;
+                if (effectiveTokens[i].magic == kCpuMirrorTokenMagic) {
+                    if (UnpackKind(effectiveTokens[i].kindAndGen) == kCpuMirrorKindCbv &&
+                        effectiveTokens[i].cbv.titleAddr != 0ull) ++cbvTokenCount;
                 } else if (matchedHeap->slotQuickKeys_[index + i].load(std::memory_order_acquire) != 0ull) {
                     allNonCbvSlotsClean = false;
                 }
@@ -4687,8 +4792,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             const bool needCbvCheck = hasCbvToken && !(requireFullSpan && !requireCbvSnapshot);
             const bool skipStripeCbvScan = allNonCbvSlotsClean && (!hasCbvToken || needCbvCheck);
             if (!needCbvCheck) {
-                if (!syncDirectMirroredRange(clampedCount, nullptr, 0u, tokenBuf, clampedCount, true)) {
-                    return resolveSmallMirroredLease(tokenBuf, nullptr, 0u, "small_cbv_conflict_oom");
+                if (!syncDirectMirroredRange(clampedCount, nullptr, 0u, effectiveTokens, clampedCount, true)) {
+                    return resolveSmallMirroredLease(effectiveTokens, nullptr, 0u, "small_cbv_conflict_oom");
                 }
                 return returnDirectVisible(clampedCount, skipStripeCbvScan);
             }
@@ -4707,12 +4812,12 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             }
             UINT smallPreCbvCount = 0u;
             const bool needsDynamicLease =
-                !tryPrepareDirectCbvs(tokenBuf, clampedCount, preCbvBuf, preCbvCap, smallPreCbvCount);
+                !tryPrepareDirectCbvs(effectiveTokens, clampedCount, preCbvBuf, preCbvCap, smallPreCbvCount);
             if (needsDynamicLease) {
-                return resolveSmallMirroredLease(tokenBuf, preCbvBuf, smallPreCbvCount, "small_cbv_conflict_oom");
+                return resolveSmallMirroredLease(effectiveTokens, preCbvBuf, smallPreCbvCount, "small_cbv_conflict_oom");
             }
-            if (!syncDirectMirroredRange(clampedCount, preCbvBuf, smallPreCbvCount, tokenBuf, clampedCount, true)) {
-                return resolveSmallMirroredLease(tokenBuf, preCbvBuf, smallPreCbvCount, "small_cbv_conflict_oom");
+            if (!syncDirectMirroredRange(clampedCount, preCbvBuf, smallPreCbvCount, effectiveTokens, clampedCount, true)) {
+                return resolveSmallMirroredLease(effectiveTokens, preCbvBuf, smallPreCbvCount, "small_cbv_conflict_oom");
             }
             return returnDirectVisible(clampedCount, skipStripeCbvScan);
         } else if (index < directLimit) {

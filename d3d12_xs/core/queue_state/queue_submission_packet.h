@@ -36,8 +36,6 @@ struct QueueSubmissionPacket {
     ComPtr<ID3D12Fence> fence;
     UINT64 fenceValue = 0ull;
     bool hasValueWaits = false;
-    bool hasValueWrites = false;
-    bool hasDeferredWrites = false;
     bool needsSyncAllMirroredHeaps = false;
 
     QueueSubmissionPacket() = default;
@@ -54,16 +52,6 @@ struct QueueSubmissionPacket {
     }
     ~QueueSubmissionPacket() noexcept { ReleaseReferences(); }
 
-    static constexpr uint8_t QueueDomainBit(D3D12_COMMAND_LIST_TYPE type) noexcept
-    {
-        switch (type) {
-        case D3D12_COMMAND_LIST_TYPE_DIRECT: return SubmissionAccessEnvelope::kQueueDomainDirect;
-        case D3D12_COMMAND_LIST_TYPE_COMPUTE: return SubmissionAccessEnvelope::kQueueDomainCompute;
-        case D3D12_COMMAND_LIST_TYPE_COPY: return SubmissionAccessEnvelope::kQueueDomainCopy;
-        default: return 0u;
-        }
-    }
-
     void ReleaseReferences() noexcept
     {
         for (void* list : lists) ScarlettCommandList::Release(list);
@@ -77,8 +65,6 @@ struct QueueSubmissionPacket {
         replayableLeases.clear();
         fence.Reset();
         hasValueWaits = false;
-        hasValueWrites = false;
-        hasDeferredWrites = false;
         needsSyncAllMirroredHeaps = false;
     }
 
@@ -89,6 +75,7 @@ struct QueueSubmissionPacket {
         void* const* source,
         D3D12_COMMAND_LIST_TYPE queueType = D3D12_COMMAND_LIST_TYPE_DIRECT) noexcept
     {
+        (void)queueType;
         if (!source || !count || !lists.empty()) return E_INVALIDARG;
         try {
             lists.reserve(count);
@@ -97,10 +84,7 @@ struct QueueSubmissionPacket {
             allocators.reserve(count);
             recordingOwners.reserve(count);
             accessEnvelope.Clear();
-            accessEnvelope.queueDomainMask = QueueDomainBit(queueType);
             hasValueWaits = false;
-            hasValueWrites = false;
-            hasDeferredWrites = false;
             needsSyncAllMirroredHeaps = false;
             auto addTouchedHeap = [&](ID3D12DescriptorHeap* heap) {
                 if (!heap || needsSyncAllMirroredHeaps) return;
@@ -120,15 +104,7 @@ struct QueueSubmissionPacket {
                 const UINT64 recGen = list->recordingGeneration;
                 recordingGenerations.push_back(recGen);
                 nativeLists.push_back(list->desktop.Get());
-                if (i == 0u) {
-                    accessEnvelope.recordingGeneration = recGen;
-                } else {
-                    accessEnvelope.recordingGeneration ^= (recGen + 0x9E3779B97F4A7C15ull +
-                        (accessEnvelope.recordingGeneration << 6u) + (accessEnvelope.recordingGeneration >> 2u));
-                }
-                accessEnvelope.queueDomainMask |= QueueDomainBit(list->titleListType);
                 const bool isReplayable = (list->recordingOwner == nullptr);
-                accessEnvelope.isReplayableRecording = accessEnvelope.isReplayableRecording || isReplayable;
                 if (list->allocator) allocators.push_back(list->allocator.Get());
                 if (list->recordingOwner) recordingOwners.emplace_back(
                     reinterpret_cast<IUnknown*>(list->recordingOwner));
@@ -154,27 +130,7 @@ struct QueueSubmissionPacket {
                     }
                 }
                 const bool listHasWaits = !RecordedCmdListValueWaits(list).empty();
-                const bool listHasWrites = !RecordedCmdListValueWrites(list).empty();
                 hasValueWaits = hasValueWaits || listHasWaits;
-                hasValueWrites = hasValueWrites || listHasWrites;
-                hasDeferredWrites = hasDeferredWrites || !list->deferredCompletionWrites.empty();
-                if (list->hasUnrestoredDefaultWrite ||
-                    list->hasFrameWrites ||
-                    list->slotMemoryUsedInList ||
-                    !list->writableBufferOwnership.empty() ||
-                    !list->mappedTexReadbackWrites.empty() ||
-                    RecordedCmdListNeedsDecayAfter(list)) {
-                    accessEnvelope.hasDeferredGpuWrites = true;
-                }
-                if (list->slotMemoryUsedInList || listHasWaits || listHasWrites) {
-                    accessEnvelope.hasCrossQueueHazard = true;
-                }
-            }
-            constexpr uint8_t kBothComputeAndDirect =
-                SubmissionAccessEnvelope::kQueueDomainDirect |
-                SubmissionAccessEnvelope::kQueueDomainCompute;
-            if ((accessEnvelope.queueDomainMask & kBothComputeAndDirect) == kBothComputeAndDirect) {
-                accessEnvelope.hasCrossQueueHazard = true;
             }
         } catch (...) {
             return E_OUTOFMEMORY;
@@ -221,16 +177,7 @@ struct QueueSubmissionPacket {
             replayableLeases.push_back(std::move(lease));
         }
         other.replayableLeases.clear();
-        accessEnvelope.queueDomainMask |= other.accessEnvelope.queueDomainMask;
-        accessEnvelope.hasCrossQueueHazard =
-            accessEnvelope.hasCrossQueueHazard || other.accessEnvelope.hasCrossQueueHazard;
-        accessEnvelope.hasDeferredGpuWrites =
-            accessEnvelope.hasDeferredGpuWrites || other.accessEnvelope.hasDeferredGpuWrites;
-        accessEnvelope.isReplayableRecording =
-            accessEnvelope.isReplayableRecording || other.accessEnvelope.isReplayableRecording;
         hasValueWaits = hasValueWaits || other.hasValueWaits;
-        hasValueWrites = hasValueWrites || other.hasValueWrites;
-        hasDeferredWrites = hasDeferredWrites || other.hasDeferredWrites;
         if (other.needsSyncAllMirroredHeaps) {
             needsSyncAllMirroredHeaps = true;
             accessEnvelope.touchedMirroredHeaps.clear();
@@ -270,11 +217,6 @@ protected:
         nativeLists.swap(other.nativeLists);
         allocators.swap(other.allocators);
         recordingOwners.swap(other.recordingOwners);
-        swap(accessEnvelope.recordingGeneration, other.accessEnvelope.recordingGeneration);
-        swap(accessEnvelope.queueDomainMask, other.accessEnvelope.queueDomainMask);
-        swap(accessEnvelope.hasCrossQueueHazard, other.accessEnvelope.hasCrossQueueHazard);
-        swap(accessEnvelope.hasDeferredGpuWrites, other.accessEnvelope.hasDeferredGpuWrites);
-        swap(accessEnvelope.isReplayableRecording, other.accessEnvelope.isReplayableRecording);
         accessEnvelope.touchedMirroredHeaps.swap(other.accessEnvelope.touchedMirroredHeaps);
         transientLeases.swap(other.transientLeases);
         replayableLeases.swap(other.replayableLeases);
@@ -283,10 +225,15 @@ protected:
         fence.Swap(other.fence);
         swap(fenceValue, other.fenceValue);
         swap(hasValueWaits, other.hasValueWaits);
-        swap(hasValueWrites, other.hasValueWrites);
-        swap(hasDeferredWrites, other.hasDeferredWrites);
         swap(needsSyncAllMirroredHeaps, other.needsSyncAllMirroredHeaps);
     }
 };
+
+// Internal submission entries that consume the immutable recording snapshot
+// captured by CaptureLists (generation, native list, touched mirrored heaps,
+// owner/lease keep-alive) instead of re-walking the title lists. Submission
+// time validation and producer state are still re-read by the implementation.
+void ExecuteCommandListsImmediateFromPacket(ScarlettCommandQueue* self, const QueueSubmissionPacket& packet);
+void ExecuteCommandListsSynchronousDispatchFromPacket(ScarlettCommandQueue* self, const QueueSubmissionPacket& packet);
 
 } // namespace pc_compat::d3d12_internal::queue_state_detail

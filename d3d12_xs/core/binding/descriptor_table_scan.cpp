@@ -145,7 +145,12 @@ static bool BuildOptTableUmaHint(
         return false;
     }
     const UINT scanLimit = UmaTableScanLimit(refreshCount);
-    if (scan->scannedCount < scanLimit || preScannedTokens.size() < scanLimit) {
+    // Same-source proof: the prefix span and this scan must come from the
+    // same ScanDescriptorTableTokensInto pass (callers slice the prefix to
+    // prefixTokenCount). A mismatched pair falls back to the tables path,
+    // which re-reads only the suffix it still needs.
+    if (scan->scannedCount < scanLimit || preScannedTokens.size() < scanLimit ||
+        scan->prefixTokenCount < scanLimit) {
         return false;
     }
     outHint.scanLimit = scanLimit;
@@ -159,6 +164,9 @@ static bool BuildOptTableUmaHint(
     if (srvIndices.empty()) {
         return true;
     }
+    // Different limit than the scan digest: recompute from the same prefix
+    // snapshot (no second title read). The limit seed is part of the digest
+    // input range, so the scan digest cannot be truncated to this limit.
     UINT64 hLo = 0ull;
     UINT64 hHi = 0ull;
     InitUmaSrvTokenDigest(scanLimit, scanLimit, hLo, hHi);

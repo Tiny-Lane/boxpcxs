@@ -2833,11 +2833,25 @@ void RecordListDeferredLeaseUavWrites(
         } catch (...) {
         }
     };
+    size_t storedIdx = 0u;
     for (const auto& binding : bindings) {
         if (binding.slot >= maxSlotCount) {
             break;
         }
         if (binding.resource) {
+            const UavAccessEntry* storedFacts = nullptr;
+            if (accessSummary) {
+                const auto& storedEntries = accessSummary->uavEntries;
+                while (storedIdx < storedEntries.size() &&
+                       storedEntries[storedIdx].relativeSlot < static_cast<uint16_t>(binding.slot)) {
+                    ++storedIdx;
+                }
+                if (storedIdx < storedEntries.size() &&
+                    storedEntries[storedIdx].relativeSlot == static_cast<uint16_t>(binding.slot) &&
+                    storedEntries[storedIdx].resource == binding.resource) {
+                    storedFacts = &storedEntries[storedIdx];
+                }
+            }
             bool isBufferView = false;
             bool fetchedDesc = false;
             bool rangeValid = false;
@@ -2845,9 +2859,19 @@ void RecordListDeferredLeaseUavWrites(
             UINT64 elemBytes = 0ull;
             UINT64 beginBytes = 0ull;
             UINT64 rawSpanBytes = 0ull;
-            ParseNativeUavViewBasic(binding.resource, binding.desc,
-                binding.desc.ViewDimension == D3D12_UAV_DIMENSION_BUFFER,
-                isBufferView, fetchedDesc, resDesc, elemBytes, beginBytes, rawSpanBytes, rangeValid);
+            if (storedFacts != nullptr) {
+                isBufferView = storedFacts->isBufferView;
+                fetchedDesc = storedFacts->fetchedResourceDesc;
+                resDesc = storedFacts->resourceDesc;
+                elemBytes = storedFacts->elemBytes;
+                beginBytes = storedFacts->beginBytes;
+                rawSpanBytes = storedFacts->rawSpanBytes;
+                rangeValid = storedFacts->rangeValid;
+            } else {
+                ParseNativeUavViewBasic(binding.resource, binding.desc,
+                    binding.desc.ViewDimension == D3D12_UAV_DIMENSION_BUFFER,
+                    isBufferView, fetchedDesc, resDesc, elemBytes, beginBytes, rawSpanBytes, rangeValid);
+            }
             if (binding.desc.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
                 const UINT64 nativeWidth =
                     (fetchedDesc && resDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)

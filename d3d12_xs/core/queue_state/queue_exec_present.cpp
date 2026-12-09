@@ -482,6 +482,13 @@ void RegisterDescriptorPoolPressureDrainOnce() noexcept
 StripedAtomicU64<16u> g_execReuseWaitTicks{};
 StripedAtomicU64<16u> g_execMirrorSyncTicks{};
 StripedAtomicU64<16u> g_execUploadSyncTicks{};
+// R129 measurement only: per-call-site counts for the two remaining global
+// upload waits in ExecuteCommandListsImmediate. Site A (own-queue async
+// uploads) already accumulates into g_execUploadSyncTicks; site B
+// (cross-queue UMA prologue uploads) accumulates into the ticks counter below.
+StripedAtomicU64<16u> g_execPendingUploadWaitCalls{};
+StripedAtomicU64<16u> g_execCrossUploadWaitTicks{};
+StripedAtomicU64<16u> g_execCrossUploadWaitCalls{};
 StripedAtomicU64<16u> g_execRetainTicks{};
 StripedAtomicU64<16u> g_execSelUavRecTicks{};
 StripedAtomicU64<16u> g_execRbOrderWaitTicks{};
@@ -1994,9 +2001,12 @@ catch (const std::bad_alloc&) {
 
 namespace queue_sync_detail {
 
-void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
-                                  void* const* lists, UINT64 frameToken, UINT flags)
+static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT count,
+                                  void* const* lists, UINT64 frameToken, UINT flags,
+                                  const QueueSubmissionPacket* capturedPacket)
 {
+    QueueSubmissionPacket localPacket;
+    const QueueSubmissionPacket* packetPtr = capturedPacket;
     if (count == 0u) return;
     auto& phase = GetPhaseProfileCounters();
     const bool phaseProfileEnabled = Enabled(L"PC_COMPAT_D3D12_PHASE_PROFILE");
@@ -2416,6 +2426,21 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     }
                 }
             }
+            if (!packetPtr && SUCCEEDED(result)) {
+                localPacket.frameToken = frameToken;
+                localPacket.flags = flags;
+                const HRESULT captureHr = localPacket.CaptureLists(count, lists, queueType);
+                if (FAILED(captureHr)) {
+                    result = captureHr;
+                } else {
+                    packetPtr = &localPacket;
+                }
+            }
+            if (packetPtr && SUCCEEDED(result) &&
+                (packetPtr->recordingGenerations.size() != count ||
+                 packetPtr->nativeLists.size() != count)) {
+                result = E_INVALIDARG;
+            }
             const UINT64 retainLoopStart = phaseProfileEnabled ? queryNowTicks() : 0ull;
             auto& submittedLists = tlExecScratch.submittedLists;
             auto& submittedRecGens = tlExecScratch.submittedRecGens;
@@ -2425,10 +2450,8 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
             if (submittedLists.capacity() < count) submittedLists.reserve(count);
             if (submittedRecGens.capacity() < count) submittedRecGens.reserve(count);
             accessEnvelope.Clear();
-            accessEnvelope.queueDomainMask = QueueSubmissionPacket::QueueDomainBit(queueType);
             bool anyDescriptorList = false;
             bool needSyncAllHeaps = false;
-            bool hasSubmittedListInEnvelope = false;
             std::shared_ptr<pc_compat::ScarlettTranslatedPageDirectory> slotMemoryOwner;
             pc_compat::ScarlettTranslatedPageDirectory* slotMemory = nullptr;
             std::vector<pc_compat::ScarlettTranslatedPageDirectory::RecordingReferences*> slotRecordings;
@@ -2443,15 +2466,6 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
             auto& layoutObjects = tlExecScratch.layoutObjects;
             auto& physicalLayouts = tlExecScratch.physicalLayouts;
             auto& directHeaps = tlExecScratch.directHeaps;
-            auto addUniqueEnvelopeHeap = [&](ID3D12DescriptorHeap* h) {
-                if (!h || needSyncAllHeaps) {
-                    return;
-                }
-                auto& touched = accessEnvelope.touchedMirroredHeaps;
-                if (std::find(touched.begin(), touched.end(), h) == touched.end()) {
-                    touched.push_back(h);
-                }
-            };
             // Single-pass submission prep: vtables were already validated when building
             // guardedLists, so collect native lists, SubmissionAccessEnvelope, leases,
             // readbacks, sync records, slot memory, mapped textures, layouts, and
@@ -2485,6 +2499,10 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     allListDevicesValidated = false;
                 }
                 const UINT64 recGen = list->recordingGeneration;
+                if (packetPtr->recordingGenerations[i] != recGen) {
+                    result = DXGI_ERROR_INVALID_CALL;
+                    break;
+                }
                 bool hasRetiredUmaBacking = false;
                 if (list->dynamicTableLeasesGeneration == recGen) {
                     for (size_t leaseIdx = 0u; leaseIdx < list->dynamicTableLeases.size(); ++leaseIdx) {
@@ -2605,17 +2623,6 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     continue;
                 }
 
-                if (!hasSubmittedListInEnvelope) {
-                    accessEnvelope.recordingGeneration = recGen;
-                    hasSubmittedListInEnvelope = true;
-                } else {
-                    accessEnvelope.recordingGeneration ^= (recGen + 0x9E3779B97F4A7C15ull +
-                        (accessEnvelope.recordingGeneration << 6u) + (accessEnvelope.recordingGeneration >> 2u));
-                }
-                accessEnvelope.queueDomainMask |= QueueSubmissionPacket::QueueDomainBit(list->titleListType);
-                accessEnvelope.isReplayableRecording =
-                    accessEnvelope.isReplayableRecording || (list->recordingOwner == nullptr);
-
                 const auto listPlacedReadbacks = RecordedPlacedBufferReadbacks(list);
                 const auto listValueWrites = RecordedCmdListValueWrites(list);
                 const auto listValueWaits = RecordedCmdListValueWaits(list);
@@ -2626,17 +2633,12 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     // Preserve the native-list index for timestamps that first appear mid-batch.
                     timestamps.resize(native.size(), nullptr);
                 }
-                native.push_back(list->desktop.Get());
+                native.push_back(packetPtr->nativeLists[i]);
                 submittedLists.push_back(list);
-                submittedRecGens.push_back(recGen);
+                submittedRecGens.push_back(packetPtr->recordingGenerations[i]);
                 decayAfter.push_back(listNeedsDecayAfter ? 1u : 0u);
                 if (anyTimestamps) {
                     timestamps.push_back(&list->timestamps);
-                }
-                if (listNeedsDecayAfter || list->hasUnrestoredDefaultWrite ||
-                    list->hasFrameWrites || list->slotMemoryUsedInList ||
-                    !list->writableBufferOwnership.empty() || !list->mappedTexReadbackWrites.empty()) {
-                    accessEnvelope.hasDeferredGpuWrites = true;
                 }
                 if (!list->boundDescriptorHeaps.empty() ||
                     list->activeDesktopDescriptorHeapCount != 0u ||
@@ -2646,16 +2648,6 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     if (!list->recordingPrefixes.empty() || list->externalNativeUsedInRecording) {
                         needSyncAllHeaps = true;
                         accessEnvelope.touchedMirroredHeaps.clear();
-                    } else if (!needSyncAllHeaps) {
-                        for (const auto& retainedHeap : list->boundDescriptorHeaps) {
-                            addUniqueEnvelopeHeap(retainedHeap.native);
-                        }
-                        const UINT activeCount = (std::min)(
-                            list->activeDesktopDescriptorHeapCount,
-                            static_cast<UINT>(list->activeDesktopDescriptorHeaps.size()));
-                        for (UINT hi = 0u; hi < activeCount; ++hi) {
-                            addUniqueEnvelopeHeap(list->activeDesktopDescriptorHeaps[hi]);
-                        }
                     }
                 }
                 if (list->slotMemoryUsedInList && list->translatedPageDirectory) {
@@ -2772,6 +2764,9 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 if (retainLoopEnd > retainLoopStart) {
                     g_execRetainTicks.fetch_add(retainLoopEnd - retainLoopStart, std::memory_order_relaxed);
                 }
+            }
+            if (packetPtr && !needSyncAllHeaps) {
+                accessEnvelope.touchedMirroredHeaps = packetPtr->accessEnvelope.touchedMirroredHeaps;
             }
             if (SUCCEEDED(result) && native.empty() &&
                 deferredCompletionWrites.empty() &&
@@ -3022,6 +3017,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     // Serialize a failed dependency with later title fence publication.
                     const auto order = QueueWritebackTimeline::Instance().LockSubmission(self);
                     const UINT64 waitStart = phaseProfileEnabled ? queryNowTicks() : 0ull;
+                    g_execPendingUploadWaitCalls.fetch_add(1ull, std::memory_order_relaxed);
                     result = self->submission.WithActiveQueue(
                         [self](ID3D12CommandQueue* q) noexcept {
                             const HRESULT priorFailure = self->dependencyFailure.load(std::memory_order_acquire);
@@ -3788,7 +3784,16 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         // COPY does not take the Direct/Compute writer lock. Keep
                         // every UMA wait, prepared batch and fence handoff ordered.
                         umaSubmissionLock = LockUmaBufferPrologueSubmission();
+                        const UINT64 crossWaitStart = phaseProfileEnabled ? queryNowTicks() : 0ull;
+                        g_execCrossUploadWaitCalls.fetch_add(1ull, std::memory_order_relaxed);
                         result = WaitForCrossQueueUmaBufferUploads(queueDesktopDevice, self->desktop.Get());
+                        if (phaseProfileEnabled && crossWaitStart != 0ull) {
+                            const UINT64 crossWaitEnd = queryNowTicks();
+                            if (crossWaitEnd >= crossWaitStart) {
+                                g_execCrossUploadWaitTicks.fetch_add(
+                                    crossWaitEnd - crossWaitStart, std::memory_order_relaxed);
+                            }
+                        }
                     }
                     if (SUCCEEDED(result)) {
                         const UINT64 umaRecStart = phaseProfileEnabled ? queryNowTicks() : 0ull;
@@ -4343,6 +4348,12 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
     }
 }
 
+void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
+                                  void* const* lists, UINT64 frameToken, UINT flags)
+{
+    ExecuteCommandListsImmediateImpl(self, count, lists, frameToken, flags, nullptr);
+}
+
 } // namespace queue_sync_detail
 
 namespace {
@@ -4379,8 +4390,9 @@ LocalWaitResolution ResolveLocalWait(
 
 namespace queue_sync_detail {
 
-void ExecuteCommandListsSynchronousDispatch(ScarlettCommandQueue* self, UINT count,
-                                            void* const* lists, UINT64 frameToken, UINT flags)
+static void ExecuteCommandListsSynchronousDispatchImpl(ScarlettCommandQueue* self, UINT count,
+                                            void* const* lists, UINT64 frameToken, UINT flags,
+                                            const QueueSubmissionPacket* capturedPacket)
 {
     if (!self || !lists || count == 0u || (flags & ~3u) != 0u) {
         ExecuteCommandListsImmediate(self, count, lists, frameToken, flags);
@@ -4388,28 +4400,40 @@ void ExecuteCommandListsSynchronousDispatch(ScarlettCommandQueue* self, UINT cou
     }
     if (FAILED(self->dependencyFailure.load(std::memory_order_acquire)) || IsDeviceRemovedObserved()) return;
     bool anyWaits = false;
-    for (UINT i = 0u; i < count; ++i) {
-        const void* vtable = lists[i] ? *static_cast<const void* const*>(lists[i]) : nullptr;
-        if (IsScarlettCommandListVTable(vtable)) {
-            const auto* const list = static_cast<const ScarlettCommandList*>(lists[i]);
-            // Check the entire batch before splitting off a runnable prefix.
-            // A bundle belongs to a direct list's ExecuteBundle, not a queue.
-            if (list->titleListType == D3D12_COMMAND_LIST_TYPE_BUNDLE) {
-                RecordQueueDependencyFailure(self, DXGI_ERROR_INVALID_CALL);
-                return;
+    if (capturedPacket) {
+        anyWaits = capturedPacket->hasValueWaits;
+    } else {
+        for (UINT i = 0u; i < count; ++i) {
+            const void* vtable = lists[i] ? *static_cast<const void* const*>(lists[i]) : nullptr;
+            if (IsScarlettCommandListVTable(vtable)) {
+                const auto* const list = static_cast<const ScarlettCommandList*>(lists[i]);
+                // Check the entire batch before splitting off a runnable prefix.
+                // A bundle belongs to a direct list's ExecuteBundle, not a queue.
+                if (list->titleListType == D3D12_COMMAND_LIST_TYPE_BUNDLE) {
+                    RecordQueueDependencyFailure(self, DXGI_ERROR_INVALID_CALL);
+                    return;
+                }
+                anyWaits = anyWaits || !RecordedCmdListValueWaits(list).empty();
             }
-            anyWaits = anyWaits || !RecordedCmdListValueWaits(list).empty();
         }
     }
     auto& hub = HeldQueueHub::Instance();
     if (!anyWaits && !hub.HasAnyHeld()) {
-        ExecuteCommandListsImmediate(self, count, lists, frameToken, flags);
+        if (capturedPacket) {
+            queue_state_detail::ExecuteCommandListsImmediateFromPacket(self, *capturedPacket);
+        } else {
+            ExecuteCommandListsImmediate(self, count, lists, frameToken, flags);
+        }
         return;
     }
     if (hub.HasAnyHeld() && hub.TryEnqueueExecBatch(self, count, lists, frameToken, flags,
         /*requireHeld=*/true)) return;
     if (!anyWaits) {
-        ExecuteCommandListsImmediate(self, count, lists, frameToken, flags);
+        if (capturedPacket) {
+            queue_state_detail::ExecuteCommandListsImmediateFromPacket(self, *capturedPacket);
+        } else {
+            ExecuteCommandListsImmediate(self, count, lists, frameToken, flags);
+        }
         return;
     }
     std::vector<ScarlettRecordedValueWrite> prefixWrites;
@@ -4482,6 +4506,12 @@ void ExecuteCommandListsSynchronousDispatch(ScarlettCommandQueue* self, UINT cou
     }
 }
 
+void ExecuteCommandListsSynchronousDispatch(ScarlettCommandQueue* self, UINT count,
+                                            void* const* lists, UINT64 frameToken, UINT flags)
+{
+    ExecuteCommandListsSynchronousDispatchImpl(self, count, lists, frameToken, flags, nullptr);
+}
+
 } // namespace queue_sync_detail
 
 namespace queue_state_detail {
@@ -4492,6 +4522,20 @@ OrderedAsyncSubmitTelemetry SnapshotOrderedAsyncSubmitTelemetry() noexcept
         return asyncLane->SnapshotTelemetry();
     }
     return OrderedAsyncSubmitTelemetry{};
+}
+
+void ExecuteCommandListsImmediateFromPacket(ScarlettCommandQueue* self, const QueueSubmissionPacket& packet)
+{
+    queue_sync_detail::ExecuteCommandListsImmediateImpl(
+        self, static_cast<UINT>(packet.lists.size()), packet.lists.data(),
+        packet.frameToken, packet.flags, &packet);
+}
+
+void ExecuteCommandListsSynchronousDispatchFromPacket(ScarlettCommandQueue* self, const QueueSubmissionPacket& packet)
+{
+    queue_sync_detail::ExecuteCommandListsSynchronousDispatchImpl(
+        self, static_cast<UINT>(packet.lists.size()), packet.lists.data(),
+        packet.frameToken, packet.flags, &packet);
 }
 
 } // namespace queue_state_detail
@@ -4798,7 +4842,8 @@ void AppendExecSubphaseAndVramTelemetryLines(std::string& out, double msPerTick)
             "[pc_compat][phase_profile_exec] execLists=%llu failed=%llu lastFailHr=0x%08lX prep=%.2fms lockWait=%.2fms "
             "reuseWait=%.2fms mirrorSync=%.2fms uploadSync=%.2fms rbOrd=%.2fms selUav=%.2fms retain=%.2fms subPrep=%.2fms "
             "activeStatus=%.2fms collect=%.2fms nativeDriver=%.2fms retireDestroy=%.2fms signal=%.2fms "
-            "timestampPublish=%.2fms deferredCompletion=%.2fms keepAliveTotal=%llu avgKeepAlive=%.1f\n",
+            "timestampPublish=%.2fms deferredCompletion=%.2fms keepAliveTotal=%llu avgKeepAlive=%.1f "
+            "pendingUploadCalls=%llu crossUploadWait=%.2fms crossUploadCalls=%llu\n",
             static_cast<unsigned long long>(execCount),
             static_cast<unsigned long long>(execFailedCount),
             static_cast<unsigned long>(execLastFailedHr),
@@ -4813,7 +4858,10 @@ void AppendExecSubphaseAndVramTelemetryLines(std::string& out, double msPerTick)
             activeStatusMs, collectMs, nativeDriverMs, retireDestroyMs, signalMs,
             timestampPublishMs, deferredCompletionMs,
             static_cast<unsigned long long>(keepAliveTotal),
-            avgKeepAlive));
+            avgKeepAlive,
+            static_cast<unsigned long long>(g_execPendingUploadWaitCalls.load(std::memory_order_relaxed)),
+            static_cast<double>(g_execCrossUploadWaitTicks.load(std::memory_order_relaxed)) * msPerTick,
+            static_cast<unsigned long long>(g_execCrossUploadWaitCalls.load(std::memory_order_relaxed))));
 
         appendFmt(std::snprintf(line, sizeof(line),
             "[pc_compat][phase_profile_exec_detail] nativeCalls=%llu handoff=%.2fms inlineRetire=%.2fms "
