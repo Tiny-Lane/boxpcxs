@@ -357,6 +357,9 @@ public:
     // Register one reserved run per heap. The caller must keep the heap alive
     // and retire all recorded uses before unregistering it or reusing its slots.
     HRESULT RegisterHeapRun(const HeapRunAllocation& run) noexcept;
+    // Retires one heap registration and its fast-cache entry. Production
+    // heaps live until Shutdown clears the registry; this entry exists so
+    // tests can simulate per-heap retirement and same-address reuse.
     void UnregisterHeap(ID3D12DescriptorHeap* visibleHeap) noexcept;
 
     bool RegisterTitleBuffer(
