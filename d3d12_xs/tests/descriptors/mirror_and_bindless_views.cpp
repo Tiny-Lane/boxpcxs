@@ -2,6 +2,8 @@
 #include "crit1_mirror_eviction_oracle.h"
 #include "placed_texture_view_aba_oracle.h"
 
+#include "../fixtures/buffer_readback_fixture.h"
+
 // Behavioral coverage: sparse mirror record slots, lazy direct-visible view
 // materialization, mirrored CBV index & RO-guard sync, mirrored heap WriteWatch
 // recovery, deferred raw replacement, pending raw active-lease eviction,
@@ -2567,11 +2569,8 @@ int RunDirectBindlessMidClMaterialization()
         return 2;
     }
     {
-        const D3D12_HEAP_PROPERTIES rbProps{
-            D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
-        const D3D12_RESOURCE_DESC rbDesc{
-            D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, 256ull, 1u, 1u, 1u,
-            DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+        const D3D12_HEAP_PROPERTIES rbProps = test_fixtures::HeapProps(D3D12_HEAP_TYPE_READBACK);
+        const D3D12_RESOURCE_DESC rbDesc = test_fixtures::BufferDesc(256ull);
         if (FAILED(device->CreateCommittedResource(
                 &rbProps, D3D12_HEAP_FLAG_NONE, &rbDesc, D3D12_RESOURCE_STATE_COPY_DEST,
                 nullptr, IID_PPV_ARGS(&readbackBuf)))) {
