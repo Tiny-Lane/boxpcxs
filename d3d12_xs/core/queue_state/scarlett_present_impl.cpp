@@ -850,12 +850,20 @@ void ScarlettPresenter::ConfigureSwapchainColorSpace(DXGI_COLOR_SPACE_TYPE desir
         : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
     if (!swapchainColorSpaceValid_ || swapchainColorSpace_ != sdrCs) {
         UINT support = 0u;
-        if (SUCCEEDED(swapchain_->CheckColorSpaceSupport(sdrCs, &support)) &&
-            ((support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) != 0u)) {
-            static_cast<void>(swapchain_->SetColorSpace1(sdrCs));
+        const bool csSupported =
+            SUCCEEDED(swapchain_->CheckColorSpaceSupport(sdrCs, &support)) &&
+            ((support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) != 0u);
+        // Only a successful SetColorSpace1 may advance the applied state and
+        // cache the request as satisfied. On failure the previously applied
+        // color space (or unknown state) is retained so a later call retries
+        // instead of reporting the requested SDR space as already active.
+        if (csSupported && SUCCEEDED(swapchain_->SetColorSpace1(sdrCs))) {
+            swapchainColorSpace_ = sdrCs;
+            swapchainColorSpaceValid_ = true;
+            swapchainHdrActive_ = false;
+            lastDesiredColorSpace_ = desiredCs;
         }
-        swapchainColorSpace_ = sdrCs;
-        swapchainColorSpaceValid_ = true;
+        return;
     }
     swapchainHdrActive_ = false;
     lastDesiredColorSpace_ = desiredCs;
@@ -1010,6 +1018,18 @@ HRESULT ScarlettPresenter::EnsureComposeRuntime(DXGI_FORMAT rtvFormat) noexcept
             "float3 cleanNonNeg3(float3 x) {\n"
             "    return float3(cleanNonNeg1(x.r), cleanNonNeg1(x.g), cleanNonNeg1(x.b));\n"
             "}\n"
+            "float cleanSigned1(float x) {\n"
+            "    uint u = asuint(x);\n"
+            "    uint bits = u & 0x7FFFFFFFu;\n"
+            "    float infVal = ((u & 0x80000000u) != 0u) ? -1.0f : 1.0f;\n"
+            "    float res = x;\n"
+            "    res = (bits == 0x7F800000u) ? infVal : res;\n"
+            "    res = (bits > 0x7F800000u) ? 0.0f : res;\n"
+            "    return res;\n"
+            "}\n"
+            "float3 cleanSigned3(float3 x) {\n"
+            "    return float3(cleanSigned1(x.r), cleanSigned1(x.g), cleanSigned1(x.b));\n"
+            "}\n"
             "float4 SamplePlane(Texture2D<float4> tex, float4 srcRect, float4 dstRect, float2 uv) {\n"
             "    float4 res = float4(0.0f, 0.0f, 0.0f, 0.0f);\n"
             "    float2 denom = dstRect.zw - dstRect.xy;\n"
@@ -1075,7 +1095,7 @@ HRESULT ScarlettPresenter::EnsureComposeRuntime(DXGI_FORMAT rtvFormat) noexcept
             "    } else if (mode == 1u) {\n"
             "        res = cleanNonNeg3(rgb);\n"
             "    } else if (mode == 2u) {\n"
-            "        res = cleanNonNeg3(rgb) / kScRgbWhite;\n"
+            "        res = cleanSigned3(rgb) / kScRgbWhite;\n"
             "    } else {\n"
             "        float3 pq = rgb;\n"
             "        if (mode == 4u) {\n"
@@ -1113,7 +1133,7 @@ HRESULT ScarlettPresenter::EnsureComposeRuntime(DXGI_FORMAT rtvFormat) noexcept
             "    } else if (dstMode == 1u || dstMode == 4u) {\n"
             "        res = clean3(rgb);\n"
             "    } else if (dstMode == 2u) {\n"
-            "        res = cleanNonNeg3(rgb) * kScRgbWhite;\n"
+            "        res = cleanSigned3(rgb) * kScRgbWhite;\n"
             "    } else {\n"
             "        float3 lin2020 = max(Rec709ToRec2020(rgb), 0.0f);\n"
             "        res = LinearNormToPq(lin2020 * (kSdrWhiteNits / 10000.0f));\n"
@@ -1132,7 +1152,7 @@ HRESULT ScarlettPresenter::EnsureComposeRuntime(DXGI_FORMAT rtvFormat) noexcept
             "        (gTransfer.x == 3u && gTransfer.z == 3u)) {\n"
             "        outRgb = clean3(scene.rgb);\n"
             "    } else if (gTransfer.x == 2u && gTransfer.z == 2u) {\n"
-            "        outRgb = cleanNonNeg3(scene.rgb);\n"
+            "        outRgb = cleanSigned3(scene.rgb);\n"
             "    } else {\n"
             "        float3 work = DecodePlaneToWorking709(scene.rgb, gTransfer.x);\n"
             "        if ((gTransfer.w & 1u) != 0u) {\n"
