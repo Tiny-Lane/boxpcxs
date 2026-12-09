@@ -135,8 +135,11 @@ R116 与 R151 已于确定批次修复并合入，正文移至 Git 历史。以�
 
 | 编号 | 差异要点 | 建议 |
 | --- | --- | --- |
-| NEW-LARP2-08/09/11 | 描述符增量扫描位置、单调轮次门控、格式支持缓存校验三方面行为一致，粒度或位置不同 | 仅审计热点与视图弃用路径，不预设改动 |
+| NEW-LARP2-08R（残余） | 审计确认根表预扫描无跨调用游标（`core/binding/descriptor_table_scan.cpp:10` 起每次从零全表读取）、提交回退路径在每次提交时全量读取（`descriptors/descriptor_tables.cpp:6895-6897`、`:8453-8458`，游标仅旋转不截断）；写入监视路径与帧门控收集（`descriptors/descriptor_mirror_stores.cpp:3465`）为真增量；无正确性问题，成本集中于无写入监视且未启用只读页防护的配置 | 数据门控：先取得 `tableScans`、无监视回退占比与 `xrayMirrorPagesScanned/HashSkipped` 计数，再决定是否改动预扫描与回退扫描位置 |
+| NEW-LARP2-11R（残余） | 审计确认五套格式与能力缓存键不一致（设备能力缓存 `translated/translated_root_signature_cache.cpp:99`、格式支持线程本地缓存 `scarlett_resource_format_policy.h:331`、SRV 后备与 MSAA 位图各异），失败结果长期固化（`translated_root_signature_cache.cpp:396-406`、`scarlett_resource_format_policy.h:365-380`），且无命中计数；无确定的陈旧结果路径 | 低至中：优先失败不长期缓存或加复检间隔并补命中计数，与 NEW-PSO2-15 三函数合并并批实施 |
 | NEW-LARP2-03/12/14 | 栅栏等待机制不同但语义一致；放置视图表填充周期报告缺失；空闲列表记账可抽为独立类型 | 前者仅在遥测异常时审计；后两者为低优先级诊断与重构机会 |
+
+审计记录（NEW-LARP2-09 已关闭）：单调轮次门控未发现过期复用缺口——桥级计数器仅单调递增无复位、条件化校验（`descriptors/descriptor_tables.cpp:3389-3421`、发布前复核 `:3577-3593`）均以令牌比较、记录存活性或分片守卫复核为前提，现有测试覆盖无关驱逐与源记录驱逐等场景；两套聚合版本并存（`scarlett_descriptor_bridge.h:2475` 的 `MirrorMetadataVersion` 与 `:2492` 的 `SnapshotMirrorEpochs`）属一致性整理机会而非正确性修复，不单独立项。08 与 11 的审计细节见上表残余条目。
 
 ## 3. 待修正文档问题（压缩清单）
 
