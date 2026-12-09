@@ -1743,7 +1743,7 @@ HRESULT PresentXImmediate(ScarlettCommandQueue* self, UINT count,
                              static_cast<unsigned long long>(tr3d));
         }
         if (budget && (frameIdx <= 4u || (frameIdx % 15u) == 0u || (frameIdx & (frameIdx - 1u)) == 0u)) {
-            const auto vs = budget->GetSnapshot();
+            const auto vs = budget->SnapshotStats();
             constexpr double kInvMiB = 1.0 / (1024.0 * 1024.0);
             const char* umaMode = vs.isUma ? (vs.isCacheCoherentUma ? "ccUMA" : "UMA") : "discrete";
             pc_compat::Trace("[pc_compat][vram] #%llu mode=%s L1=%.1fMB L0=%.1fMB lazy=%.1fMB srvTex=%.1fMB "
@@ -5124,7 +5124,7 @@ void AppendExecSubphaseAndVramTelemetryLines(std::string& out, double msPerTick)
             budget = LookupVramBudgetForSharedState(nullptr);
         }
         if (budget) {
-            const auto vs = budget->GetSnapshot();
+            const auto vs = budget->SnapshotStats();
             constexpr double kInvMiB = 1.0 / (1024.0 * 1024.0);
             const char* umaMode = vs.isUma ? (vs.isCacheCoherentUma ? "ccUMA" : "UMA") : "discrete";
             // Keep the legacy process-wide active pool gauge distinct from the

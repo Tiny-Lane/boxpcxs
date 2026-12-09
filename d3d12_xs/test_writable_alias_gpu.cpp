@@ -4115,9 +4115,9 @@ bool RunSparseGeometryGpuOracle(ID3D12Device& device) noexcept {
                             carrierReady = waitRegistry.RegisterConsumerQueueFenceProvider(gateProvider) &&
                                 copyQueue->QueueTileMap(carrierBuf, 0u, leaseOld) &&
                                 copyQueue->QueueTileUnmap(carrierBuf, 0u, 1u, leaseOld) &&
-                                copyQueue->PendingDeferredUnmapCount() == 1u &&
+                                pc_compat::memory::SparseCopyQueueRegistry::Instance().SnapshotStats(&device).deferredUnmapsPending == 1ull &&
                                 copyQueue->QueueTileMap(carrierBuf, 0u, leaseNew) &&
-                                copyQueue->PendingDeferredUnmapCount() == 0u &&
+                                pc_compat::memory::SparseCopyQueueRegistry::Instance().SnapshotStats(&device).deferredUnmapsPending == 0ull &&
                                 copyQueue->BeginStagedCopy(carrierBuf, 0ull, 4096ull, carrierGuard, carrierUse) &&
                                 carrierGuard.mappedPtr != nullptr;
                             if (carrierReady) {
@@ -6817,7 +6817,7 @@ bool RunPlacedHeapFreeCreditOracle(ID3D12Device& device) {
     UINT64 span = 0ull;
     CHECK(pool.TryCreatePlacedTexture(&device, desc, placed, &allocation, nullptr, &span) == S_OK);
     CHECK(placed && span == allocation.SizeInBytes);
-    const auto placedAccount = budget->SnapshotPhysicalAccount();
+    const auto placedAccount = pc_compat::ScarlettVramBudgetTestAccess::SnapshotPhysicalAccount(*budget);
     CHECK(placedAccount.streamedHeapTotalBytes == srv_backing::kPlacedUmaPoolHeapBytes);
     CHECK(placedAccount.streamedHeapTakenBytes == span);
     CHECK(placedAccount.streamedHeapFreeBytes == pool.LiveHeapFreeBytes());
@@ -6837,7 +6837,7 @@ bool RunPlacedHeapFreeCreditOracle(ID3D12Device& device) {
     CHECK(committedBytes == allocation.SizeInBytes);
     budget->RecordSrvTextureAlloc(span);
     budget->RecordSrvTextureAlloc(committedBytes);
-    const auto mixed = budget->SnapshotPhysicalAccount();
+    const auto mixed = pc_compat::ScarlettVramBudgetTestAccess::SnapshotPhysicalAccount(*budget);
     CHECK(mixed.PoolBytes(PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card) == span + committedBytes);
     CHECK(mixed.TotalBytes(PhysicalMemoryPlace::Card) == placedAccount.streamedHeapTotalBytes + committedBytes);
     CHECK(budget->LiveSrvTextureBytes() == span + committedBytes);
@@ -6868,20 +6868,20 @@ bool RunPlacedHeapFreeCreditOracle(ID3D12Device& device) {
     ScarlettVramBudget::SetPrimaryInstance(changedPrimary);
     placed.Reset();
     committed.Reset();
-    const auto pinned = budget->SnapshotPhysicalAccount();
+    const auto pinned = pc_compat::ScarlettVramBudgetTestAccess::SnapshotPhysicalAccount(*budget);
     CHECK(budget->LiveSrvTextureBytes() == 0ull);
     CHECK(pinned.TotalBytes(PhysicalMemoryPlace::Card) == mixed.TotalBytes(PhysicalMemoryPlace::Card));
     CHECK(pinned.streamedHeapTakenBytes == span && pinned.streamedHeapFreeBytes == mixed.streamedHeapFreeBytes);
-    CHECK(changedPrimary->SnapshotPhysicalAccount().TotalBytes(PhysicalMemoryPlace::Card) == 0ull);
+    CHECK(pc_compat::ScarlettVramBudgetTestAccess::SnapshotPhysicalAccount(*changedPrimary).TotalBytes(PhysicalMemoryPlace::Card) == 0ull);
     retainedPlaced.Reset();
-    const auto spare = budget->SnapshotPhysicalAccount();
+    const auto spare = pc_compat::ScarlettVramBudgetTestAccess::SnapshotPhysicalAccount(*budget);
     CHECK(spare.streamedHeapTakenBytes == 0ull && spare.streamedHeapFreeBytes == spare.streamedHeapTotalBytes);
     CHECK(spare.streamedHeapFreeBytes == placedAccount.streamedHeapTotalBytes);
     CHECK(spare.PoolBytes(PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card) == committedBytes);
     retainedCommitted.Reset();
-    CHECK(budget->SnapshotPhysicalAccount().TotalBytes(PhysicalMemoryPlace::Card) == spare.streamedHeapTotalBytes);
+    CHECK(pc_compat::ScarlettVramBudgetTestAccess::SnapshotPhysicalAccount(*budget).TotalBytes(PhysicalMemoryPlace::Card) == spare.streamedHeapTotalBytes);
     pool.TrimEmptySpares(&device);
-    CHECK(budget->SnapshotPhysicalAccount().TotalBytes(PhysicalMemoryPlace::Card) == 0ull);
+    CHECK(pc_compat::ScarlettVramBudgetTestAccess::SnapshotPhysicalAccount(*budget).TotalBytes(PhysicalMemoryPlace::Card) == 0ull);
     CHECK(pool.LiveHeapCapacityBytes() == 0ull);
     std::printf("[H04a] placed=%llu, independent committed=%llu, free=%llu; "
                 "threshold callback 0->1, final native releases recovered span and committed bytes\n",
@@ -6892,19 +6892,19 @@ bool RunPlacedHeapFreeCreditOracle(ID3D12Device& device) {
     ScarlettVramBudget::SetPrimaryInstance(budget);
     ComPtr<ID3D12Resource> reportPin;
     CHECK(pool.TryCreatePlacedTexture(&device, desc, reportPin, &allocation) == S_OK && reportPin);
-    const UINT64 nativeCapacity = budget->GetSnapshot().budgetPlacedTexHeapBytes;
+    const UINT64 nativeCapacity = budget->SnapshotStats().budgetPlacedTexHeapBytes;
     CHECK(nativeCapacity == srv_backing::kPlacedUmaPoolHeapBytes);
-    CHECK(changedPrimary->GetSnapshot().budgetPlacedTexHeapBytes == 0ull);
+    CHECK(changedPrimary->SnapshotStats().budgetPlacedTexHeapBytes == 0ull);
     CHECK(pool.LiveHeapCapacityBytes() == nativeCapacity);
     pool.ReleaseForDevice(&device);
     CHECK(pool.LiveHeapCapacityBytes() == 0ull);
-    CHECK(budget->GetSnapshot().budgetPlacedTexHeapBytes == nativeCapacity);
+    CHECK(budget->SnapshotStats().budgetPlacedTexHeapBytes == nativeCapacity);
     std::string vramTelemetry;
     AppendExecSubphaseAndVramTelemetryLines(vramTelemetry, 0.0);
     CHECK(vramTelemetry.find(" placedTexHeapMB=0.0 ") != std::string::npos);
     CHECK(vramTelemetry.find(" budgetPlacedTexHeapMB=64.0\n") != std::string::npos);
     reportPin.Reset();
-    CHECK(budget->GetSnapshot().budgetPlacedTexHeapBytes == 0ull);
+    CHECK(budget->SnapshotStats().budgetPlacedTexHeapBytes == 0ull);
     std::printf("[placed-budget-telemetry] active registry 0 while owner retained %llu bytes; final COM release 0\n",
                 nativeCapacity);
     return true;
@@ -6966,11 +6966,11 @@ bool RunPlacedHeapGrowthRefreshOracle(ID3D12Device& device) {
     // New parent heap on a fresh frame: exactly one DXGI poll for the creation.
     budget->BeginFrame(10ull);
     const UINT64 callsBeforeCreate = providerState.calls;
-    const UINT64 looksBeforeCreate = budget->SnapshotEventCounters(false).looks;
+    const UINT64 looksBeforeCreate = pc_compat::ScarlettVramBudgetTestAccess::SnapshotEventCounters(*budget, false).looks;
     CHECK(createPlaced());
     CHECK(providerState.calls == callsBeforeCreate + 1ull);
-    CHECK(budget->SnapshotEventCounters(false).looks == looksBeforeCreate + 1ull);
-    CHECK(budget->SnapshotPhysicalAccount().streamedHeapTotalBytes ==
+    CHECK(pc_compat::ScarlettVramBudgetTestAccess::SnapshotEventCounters(*budget, false).looks == looksBeforeCreate + 1ull);
+    CHECK(pc_compat::ScarlettVramBudgetTestAccess::SnapshotPhysicalAccount(*budget).streamedHeapTotalBytes ==
           srv_backing::kPlacedUmaPoolHeapBytes);
 
     // Same frame inside the 50 ms interval: the published sample is reused,
@@ -7006,10 +7006,10 @@ bool RunPlacedHeapGrowthRefreshOracle(ID3D12Device& device) {
     providerState.usage = targetBytes + 64ull * ScarlettVramBudget::kMiB;
     budget->BeginFrame(12ull);
     const UINT64 callsBeforePressure = providerState.calls;
-    const auto countersBeforePressure = budget->SnapshotEventCounters(false);
+    const auto countersBeforePressure = pc_compat::ScarlettVramBudgetTestAccess::SnapshotEventCounters(*budget, false);
     CHECK(!budget->MayGrowStreamedHeaps(0ull));
     CHECK(providerState.calls == callsBeforePressure + 1ull);
-    const auto countersAfterPressure = budget->SnapshotEventCounters(false);
+    const auto countersAfterPressure = pc_compat::ScarlettVramBudgetTestAccess::SnapshotEventCounters(*budget, false);
     CHECK(countersAfterPressure.looks == countersBeforePressure.looks + 1ull &&
           countersAfterPressure.looksOverTarget == countersBeforePressure.looksOverTarget + 1ull);
     CHECK(budget->QueryCardFigures(false).IsOverTarget());
@@ -7024,7 +7024,7 @@ bool RunPlacedHeapGrowthRefreshOracle(ID3D12Device& device) {
     // and its logical SRV registration does not consume heap slack.
     using physical_budget::PhysicalMemoryPlace;
     using physical_budget::PhysicalMemoryPool;
-    const auto beforeCommitted = budget->SnapshotPhysicalAccount();
+    const auto beforeCommitted = pc_compat::ScarlettVramBudgetTestAccess::SnapshotPhysicalAccount(*budget);
     const D3D12_HEAP_PROPERTIES heap{
         D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
     CHECK(SUCCEEDED(device.CreateCommittedResource(
@@ -7032,12 +7032,12 @@ bool RunPlacedHeapGrowthRefreshOracle(ID3D12Device& device) {
         IID_PPV_ARGS(committed.GetAddressOf()))));
     CHECK(committed);
     const UINT64 committedBytes = device.GetResourceAllocationInfo(0u, 1u, &desc).SizeInBytes;
-    const auto afterCommitted = budget->SnapshotPhysicalAccount();
+    const auto afterCommitted = pc_compat::ScarlettVramBudgetTestAccess::SnapshotPhysicalAccount(*budget);
     CHECK(afterCommitted.streamedHeapTotalBytes == beforeCommitted.streamedHeapTotalBytes &&
           afterCommitted.streamedHeapTakenBytes == beforeCommitted.streamedHeapTakenBytes &&
           afterCommitted.streamedHeapFreeBytes == beforeCommitted.streamedHeapFreeBytes);
     budget->RecordSrvTextureAlloc(committedBytes);
-    const auto logicalOnly = budget->SnapshotPhysicalAccount();
+    const auto logicalOnly = pc_compat::ScarlettVramBudgetTestAccess::SnapshotPhysicalAccount(*budget);
     CHECK(logicalOnly.logicalSrvTextureBytes == beforeCommitted.logicalSrvTextureBytes + committedBytes);
     CHECK(logicalOnly.PoolBytes(PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card) ==
               beforeCommitted.PoolBytes(PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card) &&
@@ -7048,7 +7048,7 @@ bool RunPlacedHeapGrowthRefreshOracle(ID3D12Device& device) {
     committed.Reset();
     budget->RecordSrvTextureFree(committedBytes);
     pool.ReleaseForDevice(&device);
-    CHECK(budget->SnapshotPhysicalAccount().streamedHeapTotalBytes == 0ull);
+    CHECK(pc_compat::ScarlettVramBudgetTestAccess::SnapshotPhysicalAccount(*budget).streamedHeapTotalBytes == 0ull);
     std::puts("PASS: R40 placed heap creation polls once per frame/50ms gate, over-target rejects, committed stays out of streamed heap accounting");
     return true;
 }
@@ -7261,7 +7261,7 @@ bool RunKeptCacheNativePressureOracle(ID3D12Device& device) {
     CHECK(keptBefore > 0ull && resolver->LiveUmaTextureBytes() < liveBeforeDetach);
     for (UINT i = 0u; i < kCount; ++i) CHECK(!hasBinding(i));
     CHECK(pool.LiveHeapCapacityBytes() > 0ull);
-    CHECK(budget->SnapshotPhysicalAccount().keptCacheBytes == keptBefore);
+    CHECK(pc_compat::ScarlettVramBudgetTestAccess::SnapshotPhysicalAccount(*budget).keptCacheBytes == keptBefore);
 
     // Age the kept entries past the BudgetMaintenance safe-drop age so the
     // pressured trim releases them immediately in the trim call itself.
@@ -7270,24 +7270,24 @@ bool RunKeptCacheNativePressureOracle(ID3D12Device& device) {
     CHECK(targetBytes > 0ull);
     providerState.usage = targetBytes + 64ull * ScarlettVramBudget::kMiB;
     const UINT64 callsBeforeForced = providerState.calls;
-    const UINT64 looksBeforeForced = budget->SnapshotEventCounters(false).looks;
+    const UINT64 looksBeforeForced = pc_compat::ScarlettVramBudgetTestAccess::SnapshotEventCounters(*budget, false).looks;
     CHECK(budget->RefreshMemoryInfo(true));
     CHECK(providerState.calls == callsBeforeForced + 1ull);
-    CHECK(budget->SnapshotEventCounters(false).looks == looksBeforeForced + 1ull);
+    CHECK(pc_compat::ScarlettVramBudgetTestAccess::SnapshotEventCounters(*budget, false).looks == looksBeforeForced + 1ull);
     const auto pressuredStats = budget->SnapshotStats();
     CHECK(pressuredStats.dxgiLocalUsageBytes == providerState.usage &&
           pressuredStats.targetL1Bytes == targetBytes);
     const auto dec = budget->ComputeKeptCacheTrimDecision(keptBefore, pool.LiveHeapFreeBytes());
     CHECK(dec.shouldTrimKept && dec.targetKeptBytes == 0ull &&
           dec.totalDropBytes == keptBefore && dec.shouldReleaseEmptySubHeaps);
-    const auto dropsBefore = budget->SnapshotEventCounters(false);
+    const auto dropsBefore = pc_compat::ScarlettVramBudgetTestAccess::SnapshotEventCounters(*budget, false);
     const UINT64 trimmed = resolver->TrimTextureCacheToTotalBudget(UINT64_MAX);
     CHECK(trimmed == keptBefore);
     CHECK(resolver->KeptTextureBytes() == 0ull);
-    const auto dropsAfter = budget->SnapshotEventCounters(false);
+    const auto dropsAfter = pc_compat::ScarlettVramBudgetTestAccess::SnapshotEventCounters(*budget, false);
     CHECK(dropsAfter.keptDroppedBytes == dropsBefore.keptDroppedBytes + keptBefore &&
           dropsAfter.keptDroppedCount > dropsBefore.keptDroppedCount);
-    CHECK(budget->SnapshotPhysicalAccount().keptCacheBytes == 0ull);
+    CHECK(pc_compat::ScarlettVramBudgetTestAccess::SnapshotPhysicalAccount(*budget).keptCacheBytes == 0ull);
     CHECK(pool.LiveHeapCapacityBytes() == 0ull);
     std::printf("[R71] kept=%llu pressured trim=%llu, provider calls %llu->%llu, heap capacity now 0\n",
         keptBefore, trimmed, callsBeforeForced, providerState.calls);
