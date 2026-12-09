@@ -426,6 +426,14 @@ public:
 private:
     friend struct PageDirectoryTestAccess;
 
+    HRESULT InstallConfig(
+        ID3D12Device* device,
+        std::shared_ptr<ScarlettResourceAddressRegistry> resourceRegistry,
+        std::shared_ptr<ScarlettAddressRangeTable> addressRanges,
+        ScarlettWriteWatchJournal* writeWatchJournal,
+        const Config& config,
+        bool lazy) noexcept;
+
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

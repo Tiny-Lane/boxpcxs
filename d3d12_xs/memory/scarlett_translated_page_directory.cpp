@@ -1138,12 +1138,13 @@ catch (...) {
     return E_FAIL;
 }
 
-HRESULT ScarlettTranslatedPageDirectory::ConfigureLazy(
+HRESULT ScarlettTranslatedPageDirectory::InstallConfig(
     ID3D12Device* device,
     std::shared_ptr<ScarlettResourceAddressRegistry> resourceRegistry,
     std::shared_ptr<ScarlettAddressRangeTable> addressRanges,
     ScarlettWriteWatchJournal* writeWatchJournal,
-    const Config& config) noexcept
+    const Config& config,
+    bool lazy) noexcept
 {
     if (!impl_) {
         impl_.reset(new (std::nothrow) Impl());
@@ -1153,7 +1154,7 @@ HRESULT ScarlettTranslatedPageDirectory::ConfigureLazy(
     }
     Impl& m = *impl_;
     std::lock_guard<std::mutex> lock(m.mutex);
-    if (m.initialized || m.configuredLazy) {
+    if (m.initialized || (lazy && m.configuredLazy)) {
         return S_OK;
     }
     if (!device) {
@@ -1178,8 +1179,22 @@ HRESULT ScarlettTranslatedPageDirectory::ConfigureLazy(
     m.minTitlePage = (std::max)(uint64_t{1ull}, config.minTitleAddress >> kPageShift);
     m.materializeFailed = false;
     m.materializeError = S_OK;
-    m.configuredLazy = true;
-    return S_OK;
+    if (lazy) {
+        m.configuredLazy = true;
+        return S_OK;
+    }
+    return m.MaterializeLocked();
+}
+
+HRESULT ScarlettTranslatedPageDirectory::ConfigureLazy(
+    ID3D12Device* device,
+    std::shared_ptr<ScarlettResourceAddressRegistry> resourceRegistry,
+    std::shared_ptr<ScarlettAddressRangeTable> addressRanges,
+    ScarlettWriteWatchJournal* writeWatchJournal,
+    const Config& config) noexcept
+{
+    return InstallConfig(
+        device, std::move(resourceRegistry), std::move(addressRanges), writeWatchJournal, config, true);
 }
 
 HRESULT ScarlettTranslatedPageDirectory::Initialize(
@@ -1189,40 +1204,8 @@ HRESULT ScarlettTranslatedPageDirectory::Initialize(
     ScarlettWriteWatchJournal* writeWatchJournal,
     const Config& config) noexcept
 {
-    if (!impl_) {
-        impl_.reset(new (std::nothrow) Impl());
-        if (!impl_) {
-            return E_OUTOFMEMORY;
-        }
-    }
-    Impl& m = *impl_;
-    std::lock_guard<std::mutex> lock(m.mutex);
-    if (m.initialized) {
-        return S_OK;
-    }
-    if (!device) {
-        return E_INVALIDARG;
-    }
-    if (config.arenaBytes == 0ull || (config.arenaBytes % kPageBytes) != 0ull ||
-        config.arenaBytes > (256ull * 1024ull * 1024ull) ||
-        config.maxCopies == 0u || config.maxCopies > kMaxCopies) {
-        return E_INVALIDARG;
-    }
-    m.shuttingDown = false;
-    m.inFlightUnlockedOps = 0u;
-    m.pendingArenaAllocations = 0u;
-    m.device = device;
-    GpuWrittenRegistryBridge::Instance().Register(resourceRegistry);
-    m.resourceRegistry = std::move(resourceRegistry);
-    m.addressRanges = std::move(addressRanges);
-    m.writeWatchJournal = writeWatchJournal
-        ? writeWatchJournal
-        : (config.useSharedWriteWatchJournal ? &ScarlettWriteWatchJournal::SharedInstance() : nullptr);
-    m.config = config;
-    m.minTitlePage = (std::max)(uint64_t{1ull}, config.minTitleAddress >> kPageShift);
-    m.materializeFailed = false;
-    m.materializeError = S_OK;
-    return m.MaterializeLocked();
+    return InstallConfig(
+        device, std::move(resourceRegistry), std::move(addressRanges), writeWatchJournal, config, false);
 }
 
 void ScarlettTranslatedPageDirectory::Shutdown() noexcept
