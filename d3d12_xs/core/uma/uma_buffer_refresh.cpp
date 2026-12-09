@@ -423,13 +423,17 @@ UINT64 ProjectedPageUploadHashKeyAfterClears(
                 }
             }
         }
+        // Reuse one scratch buffer across clears: each subtraction grows the
+        // range count by at most one, so capacity converges after a few rounds
+        // instead of allocating a fresh vector per clear.
+        std::vector<pc_compat::GpuWrittenResourceTracker::ByteRange> next;
         for (size_t ci = clearBeginIdx; ci < pendingGpuClears.size() && !rem.empty(); ++ci) {
             const auto& c = pendingGpuClears[ci];
             if (c.end <= nativeBaseOffset) continue;
             const UINT64 cb = (c.begin > nativeBaseOffset) ? (c.begin - nativeBaseOffset) : 0ull;
             const UINT64 ce = c.end - nativeBaseOffset;
             if (ce <= pageOff || cb >= pageEnd) continue;
-            std::vector<pc_compat::GpuWrittenResourceTracker::ByteRange> next;
+            next.clear();
             next.reserve(rem.size() + 1u);
             for (const auto& r : rem) {
                 if (ce <= r.begin || cb >= r.end) {
