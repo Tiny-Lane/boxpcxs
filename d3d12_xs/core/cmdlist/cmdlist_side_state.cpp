@@ -3461,6 +3461,7 @@ void FlushPendingBarriersLocked(ScarlettCommandList* self, CommandListCoreSideSt
     }
     if (self && self->desktop && !self->closed && SUCCEEDED(self->recordingStatus)) {
         self->desktop->ResourceBarrier(count, side.pendingBarriers.data());
+        side.dirtyFlags |= kDirtyNativeSegmentWork;
         if (auto* const scratch = self->indirectClampScratch.get()) {
             const bool sameGen = (scratch->RecordingGeneration() == self->recordingGeneration);
             for (uint32_t i = 0u; i < count; ++i) {

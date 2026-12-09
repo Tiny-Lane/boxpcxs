@@ -1,6 +1,7 @@
 #include "scarlett_command_submission.h"
 #include "scarlett_timestamp_readback.h"
 #include "d3d12_xs_abi.h"
+#include "core/d3d12_xs_internal.h"
 #include "memory/scarlett_mapped_identity.h"
 #include "translated/compute_resource_access.h"
 #include "test_common_runner.h"
@@ -453,6 +454,83 @@ static bool TestDeferredAddressProgress(ID3D12Device* desktop, bool directSignal
     lists[1].Reset();
     if (ok) VirtualFree(const_cast<UINT64*>(values), 0, MEM_RELEASE);
     return ok;
+}
+
+// This checks the live title ABI recorder with ordinary bounded copies and
+// already-satisfied conditions. It inspects the resulting segments but never
+// submits a command list or calls a GPU wait.
+static bool TestRecordedWaitPrefix()
+{
+    using pc_compat::d3d12_internal::ScarlettCommandList;
+    using namespace pc_compat::test_fixtures;
+    using CreateAlloc = HRESULT (STDMETHODCALLTYPE*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**);
+    using CreateList = HRESULT (STDMETHODCALLTYPE*)(void*, const ScarlettCommandListDesc*,
+        ID3D12CommandAllocator*, ID3D12PipelineState*, REFIID, void**);
+    using CreateCommitted = HRESULT (STDMETHODCALLTYPE*)(void*, const D3D12_HEAP_PROPERTIES*,
+        D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES,
+        const D3D12_CLEAR_VALUE*, REFIID, void**);
+    using Copy = void (STDMETHODCALLTYPE*)(void*, ID3D12Resource*, UINT64, ID3D12Resource*, UINT64, UINT64);
+    using Wait32 = void (STDMETHODCALLTYPE*)(void*, UINT_PTR, UINT, UINT, UINT, UINT);
+    using Wait64 = void (STDMETHODCALLTYPE*)(void*, UINT_PTR, UINT, UINT64, UINT);
+    using Close = HRESULT (STDMETHODCALLTYPE*)(void*);
+
+    const HMODULE dll = LoadLibraryW(L"d3d12_xs.dll");
+    const auto createDevice = dll ? std::bit_cast<PFN_D3D12_XBOX_CREATE_DEVICE>(
+        GetProcAddress(dll, "D3D12XboxCreateDevice")) : nullptr;
+    D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
+    params.Version = D3D12XBOX_SCARLETT_CREATE_VERSION;
+    params.GraphicsCommandQueueRingSizeBytes = 1024u * 1024u;
+    ComPtr<IUnknown> device, list;
+    if (!createDevice || FAILED(createDevice(nullptr, &params, __uuidof(ID3D12Device11),
+        reinterpret_cast<void**>(device.GetAddressOf())))) return false;
+
+    const auto* vt = *reinterpret_cast<const FARPROC* const*>(device.Get());
+    const ScarlettCommandListDesc listDesc{D3D12_COMMAND_LIST_TYPE_DIRECT, 6u, 1u, 0u};
+    const auto uploadHeap = HeapProps(D3D12_HEAP_TYPE_UPLOAD);
+    const auto readbackHeap = HeapProps(D3D12_HEAP_TYPE_READBACK);
+    const auto bufferDesc = BufferDesc(256u);
+    ComPtr<ID3D12CommandAllocator> alloc;
+    ComPtr<ID3D12Resource> upload, readback;
+    const auto createBuffer = std::bit_cast<CreateCommitted>(vt[0xD8 / sizeof(FARPROC)]);
+    if (FAILED(std::bit_cast<CreateAlloc>(vt[0x48 / sizeof(FARPROC)])(device.Get(),
+            listDesc.type, IID_PPV_ARGS(alloc.GetAddressOf()))) ||
+        FAILED(std::bit_cast<CreateList>(vt[0x248 / sizeof(FARPROC)])(device.Get(), &listDesc,
+            alloc.Get(), nullptr, __uuidof(ID3D12GraphicsCommandList),
+            reinterpret_cast<void**>(list.GetAddressOf()))) ||
+        FAILED(createBuffer(device.Get(), &uploadHeap, D3D12_HEAP_FLAG_NONE, &bufferDesc,
+            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(upload.GetAddressOf()))) ||
+        FAILED(createBuffer(device.Get(), &readbackHeap, D3D12_HEAP_FLAG_NONE, &bufferDesc,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(readback.GetAddressOf())))) return false;
+
+    auto* const recorded = reinterpret_cast<ScarlettCommandList*>(list.Get());
+    const auto* cl = *reinterpret_cast<const FARPROC* const*>(list.Get());
+    const auto wait32 = std::bit_cast<Wait32>(cl[0x248 / sizeof(FARPROC)]);
+    const auto wait64 = std::bit_cast<Wait64>(cl[0x250 / sizeof(FARPROC)]);
+    const auto copy = std::bit_cast<Copy>(cl[0x78 / sizeof(FARPROC)]);
+    alignas(8) const UINT64 condition = 7u;
+    const auto addr = reinterpret_cast<UINT_PTR>(&condition);
+
+    // Consecutive waits at the beginning or immediately after a cut share
+    // the next segment. Work of the same kind after a cut re-arms it.
+    auto* native = recorded->desktop.Get();
+    wait64(list.Get(), addr, D3D12_COMPARISON_FUNC_EQUAL, condition, 0);
+    wait32(list.Get(), addr, D3D12_COMPARISON_FUNC_EQUAL, 7, 0xFFFFu, 0);
+    if (!recorded->recordingPrefixes.empty() || recorded->desktop.Get() != native) return false;
+    for (UINT64 i = 0; i < 2; ++i) {
+        copy(list.Get(), readback.Get(), i * sizeof(condition), upload.Get(), 0, sizeof(condition));
+        wait32(list.Get(), addr, D3D12_COMPARISON_FUNC_EQUAL, 7, 0xFFFFu, 0);
+        if (FAILED(recorded->recordingStatus) || recorded->recordingPrefixes.size() != i + 1 ||
+            recorded->desktop.Get() == native || recorded->closed) return false;
+        const auto* prefix = reinterpret_cast<const ScarlettCommandList*>(
+            recorded->recordingPrefixes.back().Get());
+        if (!prefix->closed || prefix->desktop.Get() != native || prefix->recordingOwner != recorded)
+            return false;
+        native = recorded->desktop.Get();
+        wait64(list.Get(), addr, D3D12_COMPARISON_FUNC_EQUAL, condition, 0);
+        if (recorded->recordingPrefixes.size() != i + 1 || recorded->desktop.Get() != native)
+            return false;
+    }
+    return SUCCEEDED(std::bit_cast<Close>(cl[0x48 / sizeof(FARPROC)])(list.Get()));
 }
 
 static bool TestFenceWaitRecovery(ID3D12Device* device)
@@ -1066,6 +1144,13 @@ int main(int argc, char** argv)
              return RunBoolCase(TestDeferredAddressProgress(FixtureDevice(ctx), true),
                  "PASS: deferred title signals return promptly and preserve publication order",
                  "FAIL: title signal blocked or overtook publication");
+         }},
+        {"recorded_wait_prefix", "fence", nullptr, kDepGpu, true, false, false,
+         "Ordinary Xbox copies stay before their address waits; adjacent waits share a segment",
+         [](const CaseContext&) {
+             return RunBoolCase(TestRecordedWaitPrefix(),
+                 "PASS: ordinary work is sealed before its address wait",
+                 "FAIL: address wait changed the command segmentation");
          }},
         {"fence_wait_recovery", "fence", nullptr, kDepGpu, true, false, false,
          "Timeout and publication failure remain distinct; native wait recovers",

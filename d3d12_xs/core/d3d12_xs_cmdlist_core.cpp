@@ -319,11 +319,13 @@ inline void MarkListDirtyFast(ScarlettCommandList* self, uint32_t bits) noexcept
     }
 }
 
+template<bool MarksGpuWork = true>
 inline void PrepareWorkAndMarkDirtyFast(ScarlettCommandList* self, uint32_t bits) noexcept
 {
     if (!self) {
         return;
     }
+    if constexpr (MarksGpuWork) bits |= kDirtyNativeSegmentWork;
     if ((self->desktopGfxCache.fastDirtyFlagsSet & bits) == bits &&
         g_listsWithPendingBarriers.load(std::memory_order_relaxed) == 0u) {
         return;
@@ -2071,7 +2073,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetDescriptorHeapsX(ScarlettCommandL
 
 namespace cmdlist_core_detail {
 
-// A wait following a value write cannot be hoisted ahead of that write.
+// A wait must follow previously recorded work rather than gate that prefix.
 // Close the runnable prefix and resume the logical recording on a fresh
 // native list. Each segment has its own GPU and CPU publication boundary.
 HRESULT SealValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& side)
@@ -2211,6 +2213,7 @@ HRESULT SealValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& sid
         prefix->slotMemoryRawWritePages.swap(self->slotMemoryRawWritePages);
         prefix->deferredCompletionWrites.swap(self->deferredCompletionWrites);
         prefix->writableBufferOwnership.swap(self->writableBufferOwnership);
+        prefix->mappedTexReadbackWrites.swap(self->mappedTexReadbackWrites);
         prefix->timestamps = std::move(self->timestamps);
         self->timestamps = pc_compat::ScarlettTimestampReadback{};
         prefixSide->recordedValueWaits.swap(side.recordedValueWaits);
@@ -2245,6 +2248,7 @@ HRESULT SealValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& sid
         self->translatedReadbackValue = 0;
         self->submittedRecordingGeneration = 0;
         self->closed = false;
+        side.dirtyFlags &= ~kDirtyNativeSegmentWork;
         // Close already finalized this scratch in the old native list.
         // Its probe readbacks retire with that same sealed prefix.
         if (self->indirectClampScratch && (self->indirectClampScratch->HasMeshProbe() ||
@@ -2778,7 +2782,7 @@ void STDMETHODCALLTYPE VTableSetRenderTargetsX(
     ScarlettCommandList* self, UINT count, const D3D12_CPU_DESCRIPTOR_HANDLE* targets,
     BOOL contiguous, const D3D12_CPU_DESCRIPTOR_HANDLE* depth)
 {
-    PrepareWorkAndMarkDirtyFast(self, kDirtyClearAttach);
+    PrepareWorkAndMarkDirtyFast<false>(self, kDirtyClearAttach);
     if (self) {
         self->desktopGfxCache.InvalidateOmAndOverlay();
     }

@@ -1168,10 +1168,16 @@ HRESULT RecordValueWait(ScarlettCommandList* self, UINT_PTR address, UINT compar
         return E_INVALIDARG;
     auto* side = GetOrCreateSideState(self);
     if (!side) return E_OUTOFMEMORY;
-    if (!side->recordedValueWrites.empty() && self->desktop) {
-        // Never hoist a wait ahead of an earlier value write on the same list:
-        // trapping the producer write behind its own consumer wait deadlocks
-        // cross-queue handoffs (e.g. Direct -> AsyncCompute -> Direct).
+    // Address waits gate a host segment. Seal an observable Xbox prefix before
+    // appending this wait so queue scheduling never gates an earlier copy,
+    // draw or dispatch on a condition that originally followed it.
+    // Raw standard/native recording state and open native queries cannot be
+    // replayed by this path. Do not widen the existing value-write split there.
+    const bool hasReplayableWork = !self->standardView &&
+        !self->externalNativeUsedInRecording && side->openNativeQueries == 0u &&
+        ((side->dirtyFlags & kDirtyNativeSegmentWork) != 0u || side->pendingBarrierCount != 0u ||
+         self->textureStates.HasTrackedResources());
+    if (self->desktop && (!side->recordedValueWrites.empty() || hasReplayableWork)) {
         const HRESULT hr = SealValuePrefix(self, *side);
         if (FAILED(hr)) return hr;
     }
@@ -2471,6 +2477,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::ClearRenderTargetX(ScarlettCommandLi
             } else {
                 self->desktop->ClearRenderTargetView(view.handle, values.data(), rectCount, rectPtr);
             }
+            if (side) side->dirtyFlags |= kDirtyNativeSegmentWork;
             pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(view.resource.Get());
             pc_compat::MappedTextureReadbackHub::NoteCandidateWrite(
                 self->mappedTexReadbackWrites, view.resource.Get());
@@ -2549,6 +2556,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::ClearDepthStencilX(ScarlettCommandLi
             }
             self->desktop->ClearDepthStencilView(
                 view.handle, effectiveFlags, clearDepth ? depth : 0.0f, stencil, rectCount, rectPtr);
+            if (side) side->dirtyFlags |= kDirtyNativeSegmentWork;
             pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(view.resource.Get());
             return S_OK;
         });
@@ -4045,7 +4053,7 @@ void STDMETHODCALLTYPE VTableDiscardResourceX(
             curState == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
             FlushPendingBarriersIfAny(self);
             RetainTransferResourceDedup(self->transferResources, unwrapped);
-            MarkListDirty(self, kDirtyTransfers);
+            MarkListDirty(self, kDirtyTransfers | kDirtyNativeSegmentWork);
             self->hasUnrestoredDefaultWrite = true;
             self->desktop->DiscardResource(unwrapped, regionArg);
         }
@@ -4065,7 +4073,7 @@ void STDMETHODCALLTYPE VTableDiscardResourceX(
     }
     FlushPendingBarriersIfAny(self);
     RetainTransferResourceDedup(self->transferResources, unwrapped);
-    MarkListDirty(self, kDirtyTransfers);
+    MarkListDirty(self, kDirtyTransfers | kDirtyNativeSegmentWork);
     self->hasUnrestoredDefaultWrite = true;
     D3D12_RESOURCE_BARRIER toDiscard{};
     toDiscard.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;

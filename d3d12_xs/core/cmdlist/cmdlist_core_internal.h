@@ -34,6 +34,8 @@ inline constexpr uint32_t kDirtyTransfers       = 1u << 9u;
 inline constexpr uint32_t kDirtyFrameWrites     = 1u << 10u;
 inline constexpr uint32_t kDirtyScratchArena    = 1u << 11u;
 inline constexpr uint32_t kDirtyClearRes        = 1u << 12u;
+// Observable work in the current native part, not cumulative reset bookkeeping.
+inline constexpr uint32_t kDirtyNativeSegmentWork = 1u << 13u;
 
 struct CmdListGpuActivePool;
 
@@ -324,6 +326,7 @@ inline void PrepareWorkAndMarkDirty(ScarlettCommandList* self, uint32_t bits) no
         if (side->pendingBarrierCount > 0u) {
             FlushPendingBarriersLocked(self, *side);
         }
+        bits |= kDirtyNativeSegmentWork;
         if ((side->dirtyFlags & bits) != bits) {
             side->dirtyFlags |= bits;
         }
