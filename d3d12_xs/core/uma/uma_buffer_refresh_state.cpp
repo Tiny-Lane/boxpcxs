@@ -1076,6 +1076,70 @@ __declspec(noinline) size_t HashAndProbeWcAvx2Loop(
 } // namespace
 #endif
 
+namespace {
+
+// Shared tail of HashAndProbePage / HashAndProbePageFastWb: the 32B chunk loop,
+// lane mixing, 8B and byte tails, and final mix. Callers keep their own main loops.
+UINT64 FinishHashAndProbeTail(
+    const std::byte* tailData, size_t tailBytes,
+    UINT64 h0, UINT64 h1, UINT64 h2, UINT64 h3,
+    UINT64 orAccum, bool& outHasNonZero) noexcept
+{
+    size_t offset = 0u;
+#if defined(_M_X64) || defined(__x86_64__)
+    for (; tailBytes - offset >= 32u; offset += 32u) {
+        UINT64 w0 = 0ull, w1 = 0ull, w2 = 0ull, w3 = 0ull;
+        std::memcpy(&w0, tailData + offset, sizeof(w0));
+        std::memcpy(&w1, tailData + offset + 8u, sizeof(w1));
+        std::memcpy(&w2, tailData + offset + 16u, sizeof(w2));
+        std::memcpy(&w3, tailData + offset + 24u, sizeof(w3));
+        orAccum |= (w0 | w1 | w2 | w3);
+        h0 = _mm_crc32_u64(h0, w0);
+        h1 = _mm_crc32_u64(h1, w1);
+        h2 = _mm_crc32_u64(h2, w2);
+        h3 = _mm_crc32_u64(h3, w3);
+    }
+#else
+    for (; tailBytes - offset >= 32u; offset += 32u) {
+        UINT64 w0 = 0ull, w1 = 0ull, w2 = 0ull, w3 = 0ull;
+        std::memcpy(&w0, tailData + offset, sizeof(w0));
+        std::memcpy(&w1, tailData + offset + 8u, sizeof(w1));
+        std::memcpy(&w2, tailData + offset + 16u, sizeof(w2));
+        std::memcpy(&w3, tailData + offset + 24u, sizeof(w3));
+        orAccum |= (w0 | w1 | w2 | w3);
+        h0 = (h0 ^ w0) * 0x100000001B3ull;
+        h1 = (h1 ^ w1) * 0x100000001B3ull;
+        h2 = (h2 ^ w2) * 0x100000001B3ull;
+        h3 = (h3 ^ w3) * 0x100000001B3ull;
+    }
+#endif
+    UINT64 h = h0 ^
+               ((h1 << 13u) | (h1 >> 51u)) ^
+               ((h2 << 29u) | (h2 >> 35u)) ^
+               ((h3 << 47u) | (h3 >> 17u));
+    for (; tailBytes - offset >= sizeof(UINT64); offset += sizeof(UINT64)) {
+        UINT64 word = 0ull;
+        std::memcpy(&word, tailData + offset, sizeof(word));
+        orAccum |= word;
+        h ^= word;
+        h *= 0x100000001B3ull;
+        h ^= (h >> 32u);
+    }
+    for (; offset < tailBytes; ++offset) {
+        const UINT64 b = static_cast<UINT64>(std::to_integer<uint8_t>(tailData[offset]));
+        orAccum |= b;
+        h ^= b;
+        h *= 0x100000001B3ull;
+    }
+    h ^= (h >> 33u);
+    h *= 0xFF51AFD7ED558CCDull;
+    h ^= (h >> 33u);
+    outHasNonZero = (orAccum != 0ull);
+    return h;
+}
+
+} // namespace
+
 // Single-pass 64-bit hash and non-zero probe over a page buffer (WC streaming friendly).
 UINT64 HashAndProbePage(const std::byte* data, size_t bytes, bool& outHasNonZero) noexcept
 {
@@ -1119,55 +1183,8 @@ UINT64 HashAndProbePage(const std::byte* data, size_t bytes, bool& outHasNonZero
         orAccum |= static_cast<UINT64>(_mm_cvtsi128_si64(vOr)) |
                    static_cast<UINT64>(_mm_extract_epi64(vOr, 1));
     }
-    for (; bytes - offset >= 32u; offset += 32u) {
-        UINT64 w0 = 0ull, w1 = 0ull, w2 = 0ull, w3 = 0ull;
-        std::memcpy(&w0, data + offset, sizeof(w0));
-        std::memcpy(&w1, data + offset + 8u, sizeof(w1));
-        std::memcpy(&w2, data + offset + 16u, sizeof(w2));
-        std::memcpy(&w3, data + offset + 24u, sizeof(w3));
-        orAccum |= (w0 | w1 | w2 | w3);
-        h0 = _mm_crc32_u64(h0, w0);
-        h1 = _mm_crc32_u64(h1, w1);
-        h2 = _mm_crc32_u64(h2, w2);
-        h3 = _mm_crc32_u64(h3, w3);
-    }
-#else
-    for (; bytes - offset >= 32u; offset += 32u) {
-        UINT64 w0 = 0ull, w1 = 0ull, w2 = 0ull, w3 = 0ull;
-        std::memcpy(&w0, data + offset, sizeof(w0));
-        std::memcpy(&w1, data + offset + 8u, sizeof(w1));
-        std::memcpy(&w2, data + offset + 16u, sizeof(w2));
-        std::memcpy(&w3, data + offset + 24u, sizeof(w3));
-        orAccum |= (w0 | w1 | w2 | w3);
-        h0 = (h0 ^ w0) * 0x100000001B3ull;
-        h1 = (h1 ^ w1) * 0x100000001B3ull;
-        h2 = (h2 ^ w2) * 0x100000001B3ull;
-        h3 = (h3 ^ w3) * 0x100000001B3ull;
-    }
 #endif
-    UINT64 h = h0 ^
-               ((h1 << 13u) | (h1 >> 51u)) ^
-               ((h2 << 29u) | (h2 >> 35u)) ^
-               ((h3 << 47u) | (h3 >> 17u));
-    for (; bytes - offset >= sizeof(UINT64); offset += sizeof(UINT64)) {
-        UINT64 word = 0ull;
-        std::memcpy(&word, data + offset, sizeof(word));
-        orAccum |= word;
-        h ^= word;
-        h *= 0x100000001B3ull;
-        h ^= (h >> 32u);
-    }
-    for (; offset < bytes; ++offset) {
-        const UINT64 b = static_cast<UINT64>(std::to_integer<uint8_t>(data[offset]));
-        orAccum |= b;
-        h ^= b;
-        h *= 0x100000001B3ull;
-    }
-    h ^= (h >> 33u);
-    h *= 0xFF51AFD7ED558CCDull;
-    h ^= (h >> 33u);
-    outHasNonZero = (orAccum != 0ull);
-    return h;
+    return FinishHashAndProbeTail(data + offset, bytes - offset, h0, h1, h2, h3, orAccum, outHasNonZero);
 }
 
 // Bit-exact Write-Back counterpart of HashAndProbePage using direct 64-bit loads +
@@ -1202,55 +1219,8 @@ UINT64 HashAndProbePageFastWb(const std::byte* data, size_t bytes, bool& outHasN
         h2 = _mm_crc32_u64(h2, w6);
         h3 = _mm_crc32_u64(h3, w7);
     }
-    for (; bytes - offset >= 32u; offset += 32u) {
-        UINT64 w0 = 0ull, w1 = 0ull, w2 = 0ull, w3 = 0ull;
-        std::memcpy(&w0, data + offset, sizeof(w0));
-        std::memcpy(&w1, data + offset + 8u, sizeof(w1));
-        std::memcpy(&w2, data + offset + 16u, sizeof(w2));
-        std::memcpy(&w3, data + offset + 24u, sizeof(w3));
-        orAccum |= (w0 | w1 | w2 | w3);
-        h0 = _mm_crc32_u64(h0, w0);
-        h1 = _mm_crc32_u64(h1, w1);
-        h2 = _mm_crc32_u64(h2, w2);
-        h3 = _mm_crc32_u64(h3, w3);
-    }
-#else
-    for (; bytes - offset >= 32u; offset += 32u) {
-        UINT64 w0 = 0ull, w1 = 0ull, w2 = 0ull, w3 = 0ull;
-        std::memcpy(&w0, data + offset, sizeof(w0));
-        std::memcpy(&w1, data + offset + 8u, sizeof(w1));
-        std::memcpy(&w2, data + offset + 16u, sizeof(w2));
-        std::memcpy(&w3, data + offset + 24u, sizeof(w3));
-        orAccum |= (w0 | w1 | w2 | w3);
-        h0 = (h0 ^ w0) * 0x100000001B3ull;
-        h1 = (h1 ^ w1) * 0x100000001B3ull;
-        h2 = (h2 ^ w2) * 0x100000001B3ull;
-        h3 = (h3 ^ w3) * 0x100000001B3ull;
-    }
 #endif
-    UINT64 h = h0 ^
-               ((h1 << 13u) | (h1 >> 51u)) ^
-               ((h2 << 29u) | (h2 >> 35u)) ^
-               ((h3 << 47u) | (h3 >> 17u));
-    for (; bytes - offset >= sizeof(UINT64); offset += sizeof(UINT64)) {
-        UINT64 word = 0ull;
-        std::memcpy(&word, data + offset, sizeof(word));
-        orAccum |= word;
-        h ^= word;
-        h *= 0x100000001B3ull;
-        h ^= (h >> 32u);
-    }
-    for (; offset < bytes; ++offset) {
-        const UINT64 b = static_cast<UINT64>(std::to_integer<uint8_t>(data[offset]));
-        orAccum |= b;
-        h ^= b;
-        h *= 0x100000001B3ull;
-    }
-    h ^= (h >> 33u);
-    h *= 0xFF51AFD7ED558CCDull;
-    h ^= (h >> 33u);
-    outHasNonZero = (orAccum != 0ull);
-    return h;
+    return FinishHashAndProbeTail(data + offset, bytes - offset, h0, h1, h2, h3, orAccum, outHasNonZero);
 }
 
 #if defined(_M_X64) || defined(__x86_64__)
