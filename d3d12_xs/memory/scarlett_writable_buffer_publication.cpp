@@ -616,7 +616,6 @@ ReadbackPublicationValidationResult ValidateReadbackPublicationTarget(
         if (proxy) {
             res.observedToken = proxy->TitleRegistrationToken();
             const void* const curCpu = proxy->ActiveCpuAddress();
-            res.observedCpuVa = static_cast<UINT64>(reinterpret_cast<uintptr_t>(curCpu));
             if (snapshot.expectedNative) {
                 if (!proxy->IsMaterialized()) {
                     res.rejectReason = "proxy-not-materialized";

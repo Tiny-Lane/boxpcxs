@@ -1028,7 +1028,6 @@ struct SparseCopyQueueStats {
     UINT64 copyBytesSubmitted = 0ull;
     UINT64 uploadRingBytes = 0ull;
     UINT64 ownedUploadsCreated = 0ull;
-    UINT64 queueGpuWaitsIssued = 0ull;
     UINT64 cpuRingStalls = 0ull;
     UINT64 deferredUnmapsQueued = 0ull;
     UINT64 deferredUnmapsPromoted = 0ull;
@@ -1427,12 +1426,8 @@ public:
             return S_OK;
         }
         auto& waitReg = uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance();
-        const UINT64 issuedBefore = waitReg.SnapshotStats().gpuWaitsIssued;
         const HRESULT hr = waitReg.QueueGpuWaitOnce(
             consumerQueue, copyFence_.Get(), targetFence, device_, copyQueue_.Get());
-        if (hr == S_OK && waitReg.SnapshotStats().gpuWaitsIssued > issuedBefore) {
-            queueGpuWaitsIssued_.fetch_add(1ull, std::memory_order_relaxed);
-        }
         return (hr == S_FALSE) ? S_OK : hr;
     }
 
@@ -1514,7 +1509,6 @@ public:
         out.copyBytesSubmitted += copyBytesSubmitted_;
         out.uploadRingBytes += uploadRing_ ? kUploadRingBytes : 0ull;
         out.ownedUploadsCreated += ownedUploadsCreated_;
-        out.queueGpuWaitsIssued += queueGpuWaitsIssued_.load(std::memory_order_relaxed);
         out.cpuRingStalls += cpuRingStalls_;
         out.deferredUnmapsQueued += deferredUnmapsQueued_;
         out.deferredUnmapsPromoted += deferredUnmapsPromoted_;
@@ -2164,7 +2158,6 @@ private:
     UINT64 copyOpsSubmitted_ = 0ull;
     UINT64 copyBytesSubmitted_ = 0ull;
     UINT64 ownedUploadsCreated_ = 0ull;
-    std::atomic<UINT64> queueGpuWaitsIssued_{0ull};
     UINT64 cpuRingStalls_ = 0ull;
     UINT64 deferredUnmapsQueued_ = 0ull;
     UINT64 deferredUnmapsPromoted_ = 0ull;

@@ -71,7 +71,6 @@ struct ReadbackPublicationValidationResult {
     bool valid = false;
     const char* rejectReason = nullptr;
     UINT64 observedToken = 0ull;
-    UINT64 observedCpuVa = 0ull;
     UINT64 observedMappingGen = 0ull;
     UINT64 observedPfn = 0ull;
     bool roGuardReconciled = false;

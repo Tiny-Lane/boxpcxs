@@ -1227,9 +1227,6 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
     const auto pushUavShadow = [&](DynamicTableLease& targetLease, UavShadowEntry entry,
                                   bool pushShadowRes, UINT relSlotPlusOne,
                                   std::vector<RawTwinCandidate>* rawTwinCandidates = nullptr) {
-        // Preserve the descriptor slot alongside a range so a probe cannot
-        // attribute a different slot's shadow on the same backing to this one.
-        entry.leaseRelativeSlot = relSlotPlusOne ? relSlotPlusOne - 1u : UINT_MAX;
         if (rawTwinCandidates && tailMask != 0u && entry.rawTwin && !entry.readOnly &&
             (entry.srcByteOffset % D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT) == 0ull && entry.copyByteSize >= 4ull &&
             (entry.copyByteSize & 3ull) != 0ull && relSlotPlusOne != 0u) {

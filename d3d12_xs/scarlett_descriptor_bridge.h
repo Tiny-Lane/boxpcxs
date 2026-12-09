@@ -498,7 +498,6 @@ public:
         bool readOnly = false;
         bool rawTwin = false;
         BufferViewProjection projection{};
-        UINT leaseRelativeSlot = UINT_MAX;
     };
 
     static UavShadowEntry BuildBufferRangeShadowEntry(
