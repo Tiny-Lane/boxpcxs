@@ -3631,24 +3631,24 @@ void STDMETHODCALLTYPE VTableBeginQueryX(
     const auto type = static_cast<D3D12_QUERY_TYPE>(rawType);
     const D3D12_COMMAND_LIST_TYPE listType = GetCachedListType(self);
     ComPtr<ID3D12QueryHeap> nativeHeap;
-    if (TryAcquireNativeQueryHeap(self, pQueryHeap, nativeHeap)) {
-        if (IsQueryTypeAllowedOnList(type, listType, /*isBegin=*/true)) {
-            auto* const side = GetOrCreateSideState(self);
-            if (!side) {
-                self->RecordFailure("BeginQueryX", 0xE0, _ReturnAddress(), E_OUTOFMEMORY, rawType, index);
-                return;
-            }
-            self->desktop->BeginQuery(nativeHeap.Get(), type, index);
-            ++side->openNativeQueries;
-            RetainQueryHeapDedup(side, nativeHeap.Get());
-            if (IsOcclusionQueryType(type)) {
-                ++side->openNativeOcclusionQueries;
-                g_queryPredCounters.beginOcclusion.fetch_add(1ull, std::memory_order_relaxed);
-            } else {
-                g_queryPredCounters.beginOther.fetch_add(1ull, std::memory_order_relaxed);
-            }
-        }
+    if (!IsQueryTypeAllowedOnList(type, listType, /*isBegin=*/true) ||
+        !TryAcquireNativeQueryHeap(self, pQueryHeap, nativeHeap)) {
+        self->RecordFailure("BeginQueryX", 0xE0, _ReturnAddress(), E_INVALIDARG, rawType, index);
         return;
+    }
+    auto* const side = GetOrCreateSideState(self);
+    if (!side) {
+        self->RecordFailure("BeginQueryX", 0xE0, _ReturnAddress(), E_OUTOFMEMORY, rawType, index);
+        return;
+    }
+    self->desktop->BeginQuery(nativeHeap.Get(), type, index);
+    ++side->openNativeQueries;
+    RetainQueryHeapDedup(side, nativeHeap.Get());
+    if (IsOcclusionQueryType(type)) {
+        ++side->openNativeOcclusionQueries;
+        g_queryPredCounters.beginOcclusion.fetch_add(1ull, std::memory_order_relaxed);
+    } else {
+        g_queryPredCounters.beginOther.fetch_add(1ull, std::memory_order_relaxed);
     }
 }
 
@@ -3666,22 +3666,22 @@ void STDMETHODCALLTYPE VTableEndQueryX(
     const auto type = static_cast<D3D12_QUERY_TYPE>(rawType);
     const D3D12_COMMAND_LIST_TYPE listType = GetCachedListType(self);
     ComPtr<ID3D12QueryHeap> nativeHeap;
-    if (TryAcquireNativeQueryHeap(self, pQueryHeap, nativeHeap)) {
-        if (IsQueryTypeAllowedOnList(type, listType, /*isBegin=*/false)) {
-            self->desktop->EndQuery(nativeHeap.Get(), type, index);
-            auto* side = GetOrCreateSideState(self);
-            if (side && type != D3D12_QUERY_TYPE_TIMESTAMP && side->openNativeQueries) --side->openNativeQueries;
-            RetainQueryHeapDedup(side, nativeHeap.Get());
-            if (IsOcclusionQueryType(type)) {
-                if (side && side->openNativeOcclusionQueries) --side->openNativeOcclusionQueries;
-                g_queryPredCounters.endOcclusion.fetch_add(1ull, std::memory_order_relaxed);
-            } else if (type == D3D12_QUERY_TYPE_TIMESTAMP) {
-                g_queryPredCounters.endTimestamp.fetch_add(1ull, std::memory_order_relaxed);
-            } else {
-                g_queryPredCounters.endOther.fetch_add(1ull, std::memory_order_relaxed);
-            }
-        }
+    if (!IsQueryTypeAllowedOnList(type, listType, /*isBegin=*/false) ||
+        !TryAcquireNativeQueryHeap(self, pQueryHeap, nativeHeap)) {
+        self->RecordFailure("EndQueryX", 0xE8, _ReturnAddress(), E_INVALIDARG, rawType, index);
         return;
+    }
+    self->desktop->EndQuery(nativeHeap.Get(), type, index);
+    auto* const side = GetOrCreateSideState(self);
+    if (side && type != D3D12_QUERY_TYPE_TIMESTAMP && side->openNativeQueries) --side->openNativeQueries;
+    RetainQueryHeapDedup(side, nativeHeap.Get());
+    if (IsOcclusionQueryType(type)) {
+        if (side && side->openNativeOcclusionQueries) --side->openNativeOcclusionQueries;
+        g_queryPredCounters.endOcclusion.fetch_add(1ull, std::memory_order_relaxed);
+    } else if (type == D3D12_QUERY_TYPE_TIMESTAMP) {
+        g_queryPredCounters.endTimestamp.fetch_add(1ull, std::memory_order_relaxed);
+    } else {
+        g_queryPredCounters.endOther.fetch_add(1ull, std::memory_order_relaxed);
     }
 }
 
@@ -3701,6 +3701,10 @@ void STDMETHODCALLTYPE VTableResolveQueryDataX(
     if (numQueries == 0u) {
         return;
     }
+    const auto rejectResolve = [&](HRESULT hr) noexcept {
+        g_queryPredCounters.resolveSkippedInvalid.fetch_add(1ull, std::memory_order_relaxed);
+        self->RecordFailure("ResolveQueryDataX", 0xF0, _ReturnAddress(), hr, rawType, startIndex, numQueries);
+    };
     const auto type = static_cast<D3D12_QUERY_TYPE>(rawType);
     const UINT64 strideBytes = QueryTypeResultStrideBytes(type);
     const D3D12_COMMAND_LIST_TYPE listType = GetCachedListType(self);
@@ -3718,19 +3722,30 @@ void STDMETHODCALLTYPE VTableResolveQueryDataX(
         !IsQueryTypeAllowedOnList(type, listType, /*isBegin=*/false) ||
         (alignedDestinationBufferOffset % 8ull) != 0ull ||
         numQueries > (UINT64_MAX / strideBytes)) {
-        g_queryPredCounters.resolveSkippedInvalid.fetch_add(1ull, std::memory_order_relaxed);
+        rejectResolve(E_INVALIDARG);
         return;
     }
 
     const UINT64 totalBytes = static_cast<UINT64>(numQueries) * strideBytes;
-    UINT64 nativeOffset = alignedDestinationBufferOffset;
     const D3D12_RESOURCE_DESC dstDesc = dstNative->GetDesc();
+    const UINT64 origin = dstBinding.origin.value_or(0ull);
+    if (dstDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || origin > dstDesc.Width ||
+        alignedDestinationBufferOffset > dstDesc.Width - origin) {
+        rejectResolve(E_INVALIDARG);
+        return;
+    }
+    const UINT64 nativeOffset = origin + alignedDestinationBufferOffset;
     D3D12_HEAP_PROPERTIES dstHeap{};
-    if (dstDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
-        !dstBinding.TranslateRange(nativeOffset, totalBytes) ||
-        nativeOffset % sizeof(UINT64) != 0ull || nativeOffset > dstDesc.Width ||
+    if (nativeOffset % sizeof(UINT64) != 0ull ||
         totalBytes > dstDesc.Width - nativeOffset ||
         FAILED(GetBufferBackingHeapProperties(*dstNative, &dstHeap, nullptr))) {
+        rejectResolve(E_INVALIDARG);
+        return;
+    }
+    if (dstBinding.origin &&
+        (alignedDestinationBufferOffset > dstBinding.logicalBytes ||
+         totalBytes > dstBinding.logicalBytes - alignedDestinationBufferOffset)) {
+        // Resolving past the title view must leave its neighboring native projections untouched.
         g_queryPredCounters.resolveSkippedInvalid.fetch_add(1ull, std::memory_order_relaxed);
         return;
     }
@@ -3777,7 +3792,9 @@ void STDMETHODCALLTYPE VTableResolveQueryDataX(
             if (needsPayloadCopy && side && side->predicationBuffer) {
                 // ResolveQueryData is unpredicated. Clearing and rebinding for a CopyBufferRegion
                 // would sample the title predicate again, possibly from the qword just resolved.
-                stageResolve(QueryResolveReadbackKind::NativeMirror);
+                if (!stageResolve(QueryResolveReadbackKind::NativeMirror)) {
+                    rejectResolve(E_FAIL);
+                }
             } else {
                 TryQueueBufferCpuReadback(
                     self, side, rawDstRes, dstNative,
@@ -3797,6 +3814,7 @@ void STDMETHODCALLTYPE VTableResolveQueryDataX(
         g_queryPredCounters.resolveUploadStaged.fetch_add(1ull, std::memory_order_relaxed);
     } else {
         g_queryPredCounters.resolveUploadNoCpu.fetch_add(1ull, std::memory_order_relaxed);
+        rejectResolve(E_FAIL);
     }
 }
 

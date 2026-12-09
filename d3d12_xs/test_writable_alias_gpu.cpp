@@ -1700,6 +1700,35 @@ bool RunProjectedQueryOracle(FamilyFixture& fixture, Queue& producer, Queue& rea
           SUCCEEDED(fixture.device.CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&published))));
     MarkScarlettClearResource(aliasTarget.Get());
 
+    // Each invalid call gets a fresh recording. Rejected recordings never reach the GPU.
+    const auto expectRejected = [&](auto&& recordCommand, HRESULT expected = E_INVALIDARG) {
+        Recording rejected;
+        return rejected.Open(fixture, D3D12_COMMAND_LIST_TYPE_DIRECT) &&
+               (recordCommand(rejected.list.get()), ScarlettCommandList::Close(rejected.list.get()) == expected);
+    };
+    constexpr auto timestamp = D3D12_QUERY_TYPE_TIMESTAMP;
+    CHECK(expectRejected([&](ScarlettCommandList* cmd) {
+        VTableBeginQueryX(cmd, nullptr, type, 0u);
+    }));
+    CHECK(expectRejected([&](ScarlettCommandList* cmd) {
+        VTableBeginQueryX(cmd, heap.Get(), timestamp, 0u);
+    }));
+    CHECK(expectRejected([&](ScarlettCommandList* cmd) {
+        VTableEndQueryX(cmd, nullptr, type, 0u);
+    }));
+    CHECK(expectRejected([&](ScarlettCommandList* cmd) {
+        VTableResolveQueryDataX(cmd, nullptr, type, 0u, 1u, familyResult.Get(), 0ull);
+    }));
+    CHECK(expectRejected([&](ScarlettCommandList* cmd) {
+        VTableResolveQueryDataX(cmd, heap.Get(), type, 0u, 1u, familyResult.Get(), 1ull);
+    }));
+    CHECK(expectRejected([&](ScarlettCommandList* cmd) {
+        VTableResolveQueryDataX(cmd, heap.Get(), type, 0u, 1u, familyResult.Get(), kFamilyBytes);
+    }));
+    CHECK(expectRejected([&](ScarlettCommandList* cmd) {
+        VTableResolveQueryDataX(cmd, heap.Get(), type, 0u, 1u, upload.Get(), 0ull);
+    }, E_FAIL));
+
     Recording record;
     CHECK(record.Open(fixture, D3D12_COMMAND_LIST_TYPE_DIRECT));
     auto* const list = record.list.get();
