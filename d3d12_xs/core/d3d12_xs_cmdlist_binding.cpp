@@ -2463,6 +2463,10 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsPipelineX(ScarlettCommand
     if (hr == E_NOINTERFACE) {
         self->graphicsPipelineIdentity = nullptr;
         self->lastPipelineWasCompute = false;
+        if (titlePipeline) {
+            self->RecordFailure("SetGraphicsPipelineX", 0xC8, _ReturnAddress(),
+                                DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, TraceArgValue(titlePipeline));
+        }
         if (pc_compat::TraceEnabled()) {
             static std::atomic<UINT64> unregBindCount{0};
             static std::mutex distinctMutex;
@@ -2482,8 +2486,9 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsPipelineX(ScarlettCommand
             }
             UINT64 sample = 0;
             if (ShouldSampleTrace(unregBindCount, sample) || isNewDistinct) {
-                pc_compat::Trace("[pc_compat] Scarlett pipeline bind 0xC8 unregistered list=%p pso=%p distinct=%u -> 0x00000000 (sample=%llu)",
+                pc_compat::Trace("[pc_compat] Scarlett pipeline bind 0xC8 unregistered list=%p pso=%p distinct=%u -> 0x%08lX (sample=%llu)",
                                  self, titlePipeline, isNewDistinct ? 1u : 0u,
+                                 static_cast<DWORD>(self->recordingStatus),
                                  static_cast<unsigned long long>(sample));
             }
         }

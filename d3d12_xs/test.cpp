@@ -2295,7 +2295,7 @@ bool TestScarlettStandardCommandLists(const LoadedExports& api, ID3D12Device* de
     }
 
     // A dispatch after Reset requires the actual initial PSO to be bound.
-    ComPtr<ID3D12PipelineState> pso;
+    ComPtr<ID3D12PipelineState> pso, unregisteredPso;
     bool psoCreated = false;
     {
         constexpr char source[] = "[numthreads(1,1,1)] void cs() {}";
@@ -2306,7 +2306,9 @@ bool TestScarlettStandardCommandLists(const LoadedExports& api, ID3D12Device* de
             psoDesc.pRootSignature = root.Get();
             psoDesc.CS = {csBytes.data(), csBytes.size()};
             psoCreated = check(createComputeX(device, &psoDesc, 0, nullptr,
-                                             IID_PPV_ARGS(pso.GetAddressOf())), "create Scarlett compute PSO");
+                                             IID_PPV_ARGS(pso.GetAddressOf())), "create Scarlett compute PSO") &&
+                check(desktop->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(unregisteredPso.GetAddressOf())),
+                      "create native PSO without a title binding");
         } else {
             std::fputs("FAIL: DEMO-LIST-01 system shader compiler failed\n", stderr);
         }
@@ -2354,8 +2356,8 @@ bool TestScarlettStandardCommandLists(const LoadedExports& api, ID3D12Device* de
         D3D12_COMMAND_QUEUE_DESC queueDesc{};
         queueDesc.Type = bundle ? D3D12_COMMAND_LIST_TYPE_DIRECT : type;
         ComPtr<ID3D12CommandQueue> queue;
-        ComPtr<ID3D12CommandAllocator> allocator, parentAllocator;
-        ComPtr<ID3D12GraphicsCommandList> list, parent;
+        ComPtr<ID3D12CommandAllocator> allocator, parentAllocator, nativeBundleAllocator;
+        ComPtr<ID3D12GraphicsCommandList> list, parent, nativeBundle;
         ComPtr<ID3D12Fence> fence;
         if (!check(device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(queue.GetAddressOf())), "create queue") ||
             !check(device->CreateCommandAllocator(type, IID_PPV_ARGS(allocator.GetAddressOf())), "create allocator") ||
@@ -2374,6 +2376,19 @@ bool TestScarlettStandardCommandLists(const LoadedExports& api, ID3D12Device* de
              !check(create(queueDesc.Type, parentAllocator.Get(), nullptr, parent), "create parent list") ||
              !check(parent->Close(), "close newly created parent list"))) {
             return false;
+        }
+        if (bundle && entry == CreateEntry::StandardSdk) {
+            if (!check(desktop->CreateCommandAllocator(type, IID_PPV_ARGS(nativeBundleAllocator.GetAddressOf())),
+                       "create native bundle allocator") ||
+                !check(desktop->CreateCommandList(0u, type, nativeBundleAllocator.Get(), nullptr,
+                                                 IID_PPV_ARGS(nativeBundle.GetAddressOf())),
+                       "create native bundle")) {
+                return false;
+            }
+            nativeBundle->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            if (!check(nativeBundle->Close(), "close native bundle")) {
+                return false;
+            }
         }
         // Signal is at 0x80 on GDKX after the two GPU marker entries.
         using Signal = HRESULT (STDMETHODCALLTYPE*)(ID3D12CommandQueue*, ID3D12Fence*, UINT64);
@@ -2408,6 +2423,9 @@ bool TestScarlettStandardCommandLists(const LoadedExports& api, ID3D12Device* de
                     return false;
                 }
                 parent->ExecuteBundle(list.Get());
+                if (nativeBundle) {
+                    parent->ExecuteBundle(nativeBundle.Get());
+                }
                 toSubmit = parent.Get();
             }
 
@@ -2486,7 +2504,110 @@ bool TestScarlettStandardCommandLists(const LoadedExports& api, ID3D12Device* de
             }
         }
     }
-    std::puts("PASS: DEMO-LIST-01 standard and extended command list Reset, GPU readback, and zero Debug Layer errors");
+    const auto expect = [](HRESULT actual, HRESULT wanted, const char* operation) {
+        if (actual != wanted) {
+            std::fprintf(stderr, "FAIL: %s returned 0x%08lX, expected 0x%08lX\n",
+                         operation, static_cast<DWORD>(actual), static_cast<DWORD>(wanted));
+            return false;
+        }
+        return true;
+    };
+    constexpr HRESULT unavailable = DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
+    for (const auto type : {D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE}) {
+        ComPtr<ID3D12CommandAllocator> allocator;
+        ComPtr<ID3D12GraphicsCommandList> list;
+        const ScarlettCommandListDesc desc{type, 0u, 0u, 0u};
+        const auto create = [&](ID3D12PipelineState* initial) {
+            return createListX(device, &desc, allocator.Get(), initial, IID_PPV_ARGS(list.ReleaseAndGetAddressOf()));
+        };
+        if (!check(device->CreateCommandAllocator(type, IID_PPV_ARGS(allocator.GetAddressOf())),
+                   "create initial-state allocator") ||
+            !expect(create(unregisteredPso.Get()), unavailable, "reject unregistered initial PSO") || list ||
+            !check(create(pso.Get()), "create list with registered initial PSO") ||
+            !check(list->Close(), "close list with registered initial PSO") ||
+            !expect(list->Reset(allocator.Get(), unregisteredPso.Get()), unavailable,
+                    "reject Reset with unregistered initial PSO") ||
+            !check(list->Reset(allocator.Get(), pso.Get()), "retry Reset on closed list with registered PSO")) {
+            return false;
+        }
+        list->ClearState(pso.Get());
+        if (!check(list->Close(), "ClearState with registered PSO") ||
+            !check(list->Reset(allocator.Get(), nullptr), "reset for invalid PSO bind")) {
+            return false;
+        }
+        list->SetPipelineState(unregisteredPso.Get());
+        if (!expect(list->Close(), unavailable, "lock unregistered PSO bind failure into Close") ||
+            !check(list->Reset(allocator.Get(), nullptr), "reset for invalid ClearState PSO")) {
+            return false;
+        }
+        list->ClearState(unregisteredPso.Get());
+        if (!expect(list->Close(), unavailable, "lock ClearState PSO failure into Close") ||
+            !checkMessages()) {
+            return false;
+        }
+    }
+
+    for (const auto type : {D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_LIST_TYPE_BUNDLE}) {
+        ComPtr<ID3D12CommandAllocator> allocator;
+        ComPtr<ID3D12GraphicsCommandList> list;
+        const ScarlettCommandListDesc desc{type, 0u, 0u, 0u};
+        if (!check(device->CreateCommandAllocator(type, IID_PPV_ARGS(allocator.GetAddressOf())),
+                   "create ClearState rejection allocator") ||
+            !check(createListX(device, &desc, allocator.Get(), nullptr, IID_PPV_ARGS(list.GetAddressOf())),
+                   "create ClearState rejection list")) {
+            return false;
+        }
+        list->ClearState(nullptr);
+        if (!expect(list->Close(), DXGI_ERROR_INVALID_CALL, "reject ClearState on COPY or BUNDLE") ||
+            !checkMessages()) {
+            return false;
+        }
+    }
+
+    ComPtr<ID3D12CommandAllocator> allocator, nativeAllocator;
+    ComPtr<ID3D12GraphicsCommandList> list, nativeDirect;
+    ComPtr<ID3D12DescriptorHeap> visibleHeap, cpuHeap;
+    const ScarlettCommandListDesc direct{D3D12_COMMAND_LIST_TYPE_DIRECT, 0u, 0u, 0u};
+    const D3D12_DESCRIPTOR_HEAP_DESC visibleDesc{
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 8u, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+    const D3D12_DESCRIPTOR_HEAP_DESC cpuDesc{
+        D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 8u, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0u};
+    if (!check(device->CreateCommandAllocator(direct.type, IID_PPV_ARGS(allocator.GetAddressOf())),
+               "create descriptor binding allocator") ||
+        !check(createListX(device, &direct, allocator.Get(), nullptr, IID_PPV_ARGS(list.GetAddressOf())),
+               "create descriptor binding list") ||
+        !check(device->CreateDescriptorHeap(&visibleDesc, IID_PPV_ARGS(visibleHeap.GetAddressOf())),
+               "create shader-visible views") ||
+        !check(device->CreateDescriptorHeap(&cpuDesc, IID_PPV_ARGS(cpuHeap.GetAddressOf())),
+               "create CPU-only samplers") ||
+        !check(desktop->CreateCommandAllocator(direct.type, IID_PPV_ARGS(nativeAllocator.GetAddressOf())),
+               "create native DIRECT allocator") ||
+        !check(desktop->CreateCommandList(0u, direct.type, nativeAllocator.Get(), nullptr,
+                                         IID_PPV_ARGS(nativeDirect.GetAddressOf())), "create non-bundle native list") ||
+        !check(nativeDirect->Close(), "close non-bundle native list")) {
+        return false;
+    }
+    using BindHeaps = void (STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, ID3D12DescriptorHeap* const*);
+    const auto* listVtable = *reinterpret_cast<const FARPROC* const*>(list.Get());
+    const auto bind = std::bit_cast<BindHeaps>(listVtable[0x100 / sizeof(FARPROC)]);
+    ID3D12DescriptorHeap* const heaps[]{visibleHeap.Get(), cpuHeap.Get()};
+    bind(list.Get(), 1u, heaps);
+    if (!check(list->Close(), "bind shader-visible heap") ||
+        !check(list->Reset(allocator.Get(), nullptr), "reset for invalid heap binding")) {
+        return false;
+    }
+    bind(list.Get(), 2u, heaps);
+    if (!expect(list->Close(), E_INVALIDARG, "reject mixed visible and CPU-only heap set") ||
+        !check(list->Reset(allocator.Get(), nullptr), "reset for invalid ExecuteBundle")) {
+        return false;
+    }
+    list->ExecuteBundle(nativeDirect.Get());
+    if (!expect(list->Close(), DXGI_ERROR_INVALID_CALL, "reject a raw DIRECT list passed as a bundle") ||
+        !checkMessages()) {
+        return false;
+    }
+
+    std::puts("PASS: DEMO-LIST-01 command list validation, Reset, native bundle interop, GPU readback, and zero Debug Layer errors");
     return true;
 }
 

@@ -1620,6 +1620,77 @@ ID3D12PipelineState* UnwrapCommandListPipelineState(ID3D12PipelineState* pipelin
         : ScarlettDevice::UnwrapComputePipelineProxy(pipeline);
 }
 
+struct InitialPipelineBinding {
+    ComPtr<ID3D12PipelineState> native;
+    std::shared_ptr<const pc_compat::scarlett_compute::ComputePipelineRegistry::Entry> compute;
+    bool useTitleRegistry = false;
+    bool nativeIsCompute = false;
+};
+
+HRESULT ResolveInitialPipelineState(
+    ScarlettCommandList* self,
+    D3D12_COMMAND_LIST_TYPE listType,
+    ID3D12PipelineState* initialState,
+    InitialPipelineBinding& binding) noexcept
+{
+    if (!initialState) {
+        return S_OK;
+    }
+    if (listType == D3D12_COMMAND_LIST_TYPE_COPY) {
+        return E_INVALIDARG;
+    }
+    const bool isCompute = listType == D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    if (isCompute && self->computeRegistry) {
+        binding.compute = self->computeRegistry->Find(initialState);
+        if (binding.compute) {
+            return S_OK;
+        }
+    }
+    if (!isCompute &&
+        ((self->pipelineRegistry && self->pipelineRegistry->Find(initialState)) ||
+         (self->computeRegistry && self->computeRegistry->Find(initialState)))) {
+        binding.useTitleRegistry = true;
+        return S_OK;
+    }
+    if (self->pipelineRegistry || self->computeRegistry) {
+        // A translated dispatch or draw requires title binding metadata.
+        return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
+    }
+    ID3D12Pageable* graphicsNative = nullptr;
+    const bool isGraphicsProxy = pipeline_binding::GraphicsPipelineView::TryUnwrapPageable(
+        initialState, graphicsNative);
+    auto* const native = isGraphicsProxy ? static_cast<ID3D12PipelineState*>(graphicsNative)
+        : ScarlettDevice::UnwrapComputePipelineProxy(initialState);
+    if (!native || FAILED(native->QueryInterface(IID_PPV_ARGS(binding.native.GetAddressOf()))) ||
+        !binding.native) {
+        return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
+    }
+    binding.nativeIsCompute = isCompute || !isGraphicsProxy;
+    return S_OK;
+}
+
+void ApplyResolvedInitialPipelineState(
+    ScarlettCommandList* self,
+    ID3D12PipelineState* initialState,
+    InitialPipelineBinding& binding) noexcept
+{
+    if (binding.compute) {
+        MarkListDirty(self, kDirtyCompute);
+        self->graphicsPipelineIdentity = nullptr;
+        self->lastPipelineWasCompute = true;
+        self->computeRecording.BindComputePipeline(std::move(binding.compute), initialState);
+    } else if (binding.useTitleRegistry) {
+        MarkListDirty(self, kDirtyGraphicsRec | kDirtyCompute);
+        ScarlettCommandList::SetGraphicsPipelineX(self, initialState);
+    } else if (binding.native && self->desktop) {
+        MarkListDirty(self, kDirtyGraphicsRec | kDirtyCompute);
+        self->desktop->SetPipelineState(binding.native.Get());
+        self->desktopGfxCache.InvalidatePso();
+        self->graphicsPipelineIdentity = nullptr;
+        self->lastPipelineWasCompute = binding.nativeIsCompute;
+    }
+}
+
 } // namespace
 
 void ApplyInitialPipelineState(
@@ -1627,43 +1698,14 @@ void ApplyInitialPipelineState(
     D3D12_COMMAND_LIST_TYPE listType,
     ID3D12PipelineState* initialState) noexcept
 {
-    if (!self || !initialState || listType == D3D12_COMMAND_LIST_TYPE_COPY) {
+    InitialPipelineBinding binding{};
+    const HRESULT hr = ResolveInitialPipelineState(self, listType, initialState, binding);
+    if (FAILED(hr)) {
+        self->RecordFailure("InitialPipelineState", 0xC8, _ReturnAddress(), hr,
+                            TraceArgValue(initialState));
         return;
     }
-    if (listType == D3D12_COMMAND_LIST_TYPE_COMPUTE) {
-        MarkListDirty(self, kDirtyCompute);
-        if (self->computeRegistry) {
-            if (auto computeEntry = self->computeRegistry->Find(initialState)) {
-                self->graphicsPipelineIdentity = nullptr;
-                self->lastPipelineWasCompute = true;
-                self->computeRecording.BindComputePipeline(std::move(computeEntry), initialState);
-                return;
-            }
-        }
-        ID3D12PipelineState* const nativeCompute = ScarlettDevice::UnwrapComputePipelineProxy(initialState);
-        if (nativeCompute && self->desktop) {
-            self->desktop->SetPipelineState(nativeCompute);
-            self->desktopGfxCache.InvalidatePso();
-            self->graphicsPipelineIdentity = nullptr;
-            self->lastPipelineWasCompute = true;
-        }
-        return;
-    }
-    MarkListDirty(self, kDirtyGraphicsRec | kDirtyCompute);
-    if (self->pipelineRegistry || self->computeRegistry) {
-        ScarlettCommandList::SetGraphicsPipelineX(self, initialState);
-        return;
-    }
-    ID3D12Pageable* graphicsNative = nullptr;
-    ID3D12PipelineState* const nativePso =
-        pipeline_binding::GraphicsPipelineView::TryUnwrapPageable(initialState, graphicsNative)
-            ? static_cast<ID3D12PipelineState*>(graphicsNative)
-            : ScarlettDevice::UnwrapComputePipelineProxy(initialState);
-    if (nativePso && self->desktop) {
-        self->desktop->SetPipelineState(nativePso);
-        self->desktopGfxCache.InvalidatePso();
-        self->lastPipelineWasCompute = (graphicsNative == nullptr);
-    }
+    ApplyResolvedInitialPipelineState(self, initialState, binding);
 }
 
 namespace {
@@ -1680,14 +1722,16 @@ HRESULT ResetCommandListWithInitialState(
     if (!self->closed) {
         return E_FAIL;
     }
-    // Native-only standard lists (e.g. BUNDLE/COPY) bind the desktop initial PSO atomically;
-    // translated Direct/Compute lists bind both translated and native PSOs after Reset.
+    // Resolve the initial state before resetting the allocator or native list,
+    // so the caller can retry an unavailable PSO on the same closed recording.
+    InitialPipelineBinding binding{};
+    const HRESULT bindHr = ResolveInitialPipelineState(self, self->titleListType, initialState, binding);
+    if (FAILED(bindHr)) {
+        return bindHr;
+    }
     const bool nativeOnlyStandard = UsesNativeOnlyStandardRecording(self);
     ID3D12PipelineState* const nativeInitialState =
-        nativeOnlyStandard ? UnwrapCommandListPipelineState(initialState) : nullptr;
-    if (nativeOnlyStandard && initialState && !nativeInitialState) {
-        return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
-    }
+        nativeOnlyStandard ? binding.native.Get() : nullptr;
     const HRESULT flushHr = FlushHeldSubmissionsForCommandList(self);
     if (FAILED(flushHr)) return flushHr;
     // The held lane must be drained before taking this lock: its worker needs
@@ -2060,7 +2104,7 @@ HRESULT ResetCommandListWithInitialState(
         }
     }
     if (!nativeOnlyStandard && initialState != nullptr) {
-        ApplyInitialPipelineState(self, listType, initialState);
+        ApplyResolvedInitialPipelineState(self, initialState, binding);
         if (FAILED(self->recordingStatus)) {
             return self->recordingStatus;
         }
@@ -2086,28 +2130,27 @@ void STDMETHODCALLTYPE VTableClearState(
     if (!self || FAILED(self->recordingStatus)) {
         return;
     }
-    if (self->closed) {
+    if (self->closed || !self->desktop) {
         self->RecordFailure("ClearState", 0x58, _ReturnAddress(), DXGI_ERROR_INVALID_CALL,
                             TraceArgValue(pipelineState));
         return;
     }
-    if (!self->desktop) {
+    const D3D12_COMMAND_LIST_TYPE listType = self->titleListType;
+    if (!pc_compat::scarlett_recording::detail::IsDirectOrCompute(listType)) {
+        self->RecordFailure("ClearState", 0x58, _ReturnAddress(), DXGI_ERROR_INVALID_CALL,
+                            TraceArgValue(pipelineState), static_cast<UINT>(listType));
+        return;
+    }
+    InitialPipelineBinding binding{};
+    const HRESULT bindHr = ResolveInitialPipelineState(self, listType, pipelineState, binding);
+    if (FAILED(bindHr)) {
+        self->RecordFailure("ClearState", 0x58, _ReturnAddress(), bindHr, TraceArgValue(pipelineState));
         return;
     }
     const bool nativeOnlyStandard = UsesNativeOnlyStandardRecording(self);
     ID3D12PipelineState* const nativePipeline =
-        nativeOnlyStandard ? UnwrapCommandListPipelineState(pipelineState) : nullptr;
-    if (nativeOnlyStandard && pipelineState && !nativePipeline) {
-        self->RecordFailure("ClearState", 0x58, _ReturnAddress(), DXGI_ERROR_NOT_CURRENTLY_AVAILABLE);
-        return;
-    }
+        nativeOnlyStandard ? binding.native.Get() : nullptr;
     CommandListCoreSideState* const side = FindSideState(self);
-    const D3D12_COMMAND_LIST_TYPE listType = side
-        ? GetCachedListTypeFromSide(self, *side)
-        : self->desktop->GetType();
-    if (!nativeOnlyStandard && listType == D3D12_COMMAND_LIST_TYPE_COPY) {
-        return;
-    }
     FlushPendingBarriersIfAny(self);
     self->RestoreTextureStates();
     self->desktop->ClearState(nativePipeline);
@@ -2153,7 +2196,7 @@ void STDMETHODCALLTYPE VTableClearState(
         side->hasShadingRate = false;
     }
     if (!nativeOnlyStandard && pipelineState != nullptr) {
-        ApplyInitialPipelineState(self, listType, pipelineState);
+        ApplyResolvedInitialPipelineState(self, pipelineState, binding);
     }
 }
 
@@ -2197,9 +2240,13 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetDescriptorHeapsX(ScarlettCommandL
     if (FAILED(self->recordingStatus)) {
         return;
     }
+    if (self->closed) {
+        self->RecordFailure("SetDescriptorHeapsX", 0x100, _ReturnAddress(), DXGI_ERROR_INVALID_CALL,
+                            count, TraceArgValue(heaps));
+        return;
+    }
     ID3D12DescriptorHeap* native[2]{};
     IUnknown* titleOwners[2]{};
-    UINT nativeCount = 0;
     if (count > std::size(native) || (count && !heaps)) {
         self->RecordFailure("SetDescriptorHeapsX", 0x100, _ReturnAddress(), E_INVALIDARG, count, TraceArgValue(heaps));
         return;
@@ -2210,16 +2257,20 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetDescriptorHeapsX(ScarlettCommandL
             return;
         }
         auto* title = static_cast<ScarlettDescriptorHeap*>(heaps[i]);
-        if (auto* heap = title->Visible()) {
-            if (title->translated) {
-                titleOwners[nativeCount] = reinterpret_cast<IUnknown*>(title);
-            }
-            native[nativeCount++] = heap;
+        native[i] = title->Visible();
+        if (!native[i]) {
+            // Validate the whole replacement set before changing any native bindings.
+            self->RecordFailure("SetDescriptorHeapsX", 0x100, _ReturnAddress(), E_INVALIDARG,
+                                count, i, TraceArgValue(title));
+            return;
+        }
+        if (title->translated) {
+            titleOwners[i] = reinterpret_cast<IUnknown*>(title);
         }
     }
-    const HRESULT hr = pc_compat::scarlett_recording::BindDescriptorHeaps(self->desktop.Get(), {native, nativeCount});
+    const HRESULT hr = pc_compat::scarlett_recording::BindDescriptorHeaps(self->desktop.Get(), {native, count});
     if (FAILED(hr)) {
-        self->RecordFailure("SetDescriptorHeapsX", 0x100, _ReturnAddress(), hr, count, nativeCount);
+        self->RecordFailure("SetDescriptorHeapsX", 0x100, _ReturnAddress(), hr, count);
         return;
     }
     // A guest heap bind can replace an internally installed fallback sampler.
@@ -2228,18 +2279,18 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetDescriptorHeapsX(ScarlettCommandL
     self->desktopGfxCache.InvalidateHeapsAndRoot();
     const auto previousHeaps = std::span(self->activeDesktopDescriptorHeaps.data(),
                                          self->activeDesktopDescriptorHeapCount);
-    if (nativeCount != previousHeaps.size() ||
-        !std::is_permutation(previousHeaps.begin(), previousHeaps.end(), native, native + nativeCount)) {
+    if (count != previousHeaps.size() ||
+        !std::is_permutation(previousHeaps.begin(), previousHeaps.end(), native, native + count)) {
         self->translatedGraphicsTables = {};
     }
-    self->activeDesktopDescriptorHeapCount = nativeCount;
+    self->activeDesktopDescriptorHeapCount = count;
     self->activeDesktopDescriptorHeaps = {};
-    for (UINT i = 0; i < nativeCount; ++i) {
+    for (UINT i = 0; i < count; ++i) {
         self->activeDesktopDescriptorHeaps[i] = native[i];
     }
     MarkListDirtyFast(self, kDirtyDescHeaps);
     try {
-        for (UINT i = 0; i < nativeCount; ++i) {
+        for (UINT i = 0; i < count; ++i) {
             auto* heap = native[i];
             const auto same = [heap](const auto& retained) { return retained.native == heap; };
             auto& retained = self->boundDescriptorHeaps;
@@ -2253,7 +2304,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetDescriptorHeapsX(ScarlettCommandL
             }
         }
     } catch (const std::bad_alloc&) {
-        self->RecordFailure("SetDescriptorHeapsX", 0x100, _ReturnAddress(), E_OUTOFMEMORY, count, nativeCount);
+        self->RecordFailure("SetDescriptorHeapsX", 0x100, _ReturnAddress(), E_OUTOFMEMORY, count);
     }
 }
 
@@ -3152,25 +3203,42 @@ void STDMETHODCALLTYPE VTableExecuteBundle(ScarlettCommandList* self, ID3D12Grap
     if (!PrepareStandardRecording(self, 0xD8, _ReturnAddress())) {
         return;
     }
-    if (!bundle || self->titleListType != D3D12_COMMAND_LIST_TYPE_DIRECT) {
+    if (!bundle || !self->desktop || self->titleListType != D3D12_COMMAND_LIST_TYPE_DIRECT) {
         self->RecordFailure("ExecuteBundle", 0xD8, _ReturnAddress(), E_INVALIDARG);
         return;
     }
+    const ScarlettCommandList* wrapper = nullptr;
+    ComPtr<ID3D12GraphicsCommandList> nativeBundle;
     if (IsScarlettCommandListVTable(*reinterpret_cast<const void* const*>(bundle))) {
-        const auto* wrapper = reinterpret_cast<const ScarlettCommandList*>(bundle);
+        wrapper = reinterpret_cast<const ScarlettCommandList*>(bundle);
         if (wrapper->titleListType != D3D12_COMMAND_LIST_TYPE_BUNDLE || !wrapper->closed ||
             FAILED(wrapper->recordingStatus) ||
             FAILED(pipeline_binding::detail::ValidateVtableRecording(wrapper->stream))) {
             self->RecordFailure("ExecuteBundle", 0xD8, _ReturnAddress(), DXGI_ERROR_INVALID_CALL);
             return;
         }
+        nativeBundle = wrapper->desktop;
+    } else if (FAILED(bundle->QueryInterface(IID_PPV_ARGS(nativeBundle.GetAddressOf())))) {
+        self->RecordFailure("ExecuteBundle", 0xD8, _ReturnAddress(), DXGI_ERROR_INVALID_CALL);
+        return;
+    }
+    // Native D3D12 exposes type and device identity, but no method to
+    // inspect whether a raw bundle was closed. The desktop runtime checks that.
+    ComPtr<IUnknown> parentDevice, bundleDevice;
+    if (!nativeBundle || nativeBundle->GetType() != D3D12_COMMAND_LIST_TYPE_BUNDLE ||
+        FAILED(self->desktop->GetDevice(IID_PPV_ARGS(parentDevice.GetAddressOf()))) ||
+        FAILED(nativeBundle->GetDevice(IID_PPV_ARGS(bundleDevice.GetAddressOf()))) ||
+        !parentDevice || parentDevice.Get() != bundleDevice.Get()) {
+        self->RecordFailure("ExecuteBundle", 0xD8, _ReturnAddress(), DXGI_ERROR_INVALID_CALL);
+        return;
+    }
+    if (wrapper) {
         for (const auto& heap : wrapper->boundDescriptorHeaps) {
             if (heap.directlyIndexed && !self->RetainDirectlyIndexedHeap(heap.native)) {
                 self->RecordFailure("ExecuteBundle", 0xD8, _ReturnAddress(), E_OUTOFMEMORY);
                 return;
             }
         }
-        bundle = wrapper->desktop.Get();
     }
     PrepareWorkAndMarkDirtyFast(self, kDirtyIa | kDirtyDrawOrIndirect | kDirtyTransfers);
     // A bundle inherits the parent output bindings and cannot set its own
@@ -3208,7 +3276,7 @@ void STDMETHODCALLTYPE VTableExecuteBundle(ScarlettCommandList* self, ID3D12Grap
         self->textureStates.Restore(*self->desktop.Get(),
             std::span<const CommandListTextureStates::AttachmentRange>(keep).first(keepCount));
     }
-    self->desktop->ExecuteBundle(bundle);
+    self->desktop->ExecuteBundle(nativeBundle.Get());
     if (self->desktopGfxCache.cmdList != nullptr) {
         self->desktopGfxCache.InvalidatePso();
         self->desktopGfxCache.InvalidateHeapsAndRoot();
