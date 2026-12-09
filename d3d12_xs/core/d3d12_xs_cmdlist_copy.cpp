@@ -469,6 +469,31 @@ HRESULT CheckProjectedTextureSource(
     return S_OK;
 }
 
+// A first-touch standalone backing holds only the CPU snapshot taken at
+// materialization. An intersecting materialized projected sibling owns GPU
+// rows that this snapshot cannot represent, so callers must fail instead of
+// silently copying the standalone native as an ordinary source.
+bool HasIntersectingMaterializedProjectedSibling(
+    ScarlettCommandList* self, UINT64 rangeStart, UINT64 rangeBytes,
+    const ID3D12Resource* excludeNative) noexcept
+{
+    if (!self || !self->resourceRegistry || !excludeNative ||
+        rangeStart < 0x10000ull || rangeBytes == 0ull ||
+        rangeBytes > UINT64_MAX - rangeStart) {
+        return false;
+    }
+    std::vector<pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry> siblings;
+    if (FAILED(self->resourceRegistry->CollectOverlappingBufferAliases(
+            rangeStart, rangeBytes, excludeNative, siblings))) {
+        // A failed registry query must not pass as an empty result.
+        return true;
+    }
+    for (const auto& sibling : siblings) {
+        if (sibling.isProjectedBuffer && sibling.native.Get() != nullptr) return true;
+    }
+    return false;
+}
+
 UINT CopySubresourceCount(const ScarlettCommandList& self, ID3D12Resource& resource,
                           const D3D12_RESOURCE_DESC& desc) noexcept
 {
@@ -950,6 +975,45 @@ void CopyTextureRegionCommon(
                         self->RecordFailure(opName, slot, caller, E_INVALIDARG, dstX, dstY, dstZ);
                         return;
                     }
+                    if (!srcProxy->HasBufferProjection()) {
+                        // First-touch materialization selected an independent
+                        // backing. Its snapshot cannot represent rows owned by
+                        // an intersecting materialized projected sibling.
+                        UINT64 srcRangeOffset = 0ull;
+                        UINT64 srcRangeBytes = srcProxy->ScarlettDesc().Width;
+                        if (srcSnap.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) {
+                            const auto& footprint = srcSnap.PlacedFootprint.Footprint;
+                            srcRangeOffset = srcSnap.PlacedFootprint.Offset;
+                            UINT blockBytes = 0u;
+                            UINT blockDim = 1u;
+                            if (GetTextureCopyBlockMetrics(footprint.Format, blockBytes, blockDim) &&
+                                footprint.RowPitch != 0u && footprint.Depth != 0u) {
+                                const UINT64 rowBytes =
+                                    ((footprint.Width + blockDim - 1u) / blockDim) * blockBytes;
+                                const UINT64 totalRows =
+                                    ((footprint.Height + blockDim - 1u) / blockDim) *
+                                    static_cast<UINT64>(footprint.Depth);
+                                if (rowBytes != 0ull && rowBytes <= footprint.RowPitch &&
+                                    totalRows != 0ull &&
+                                    totalRows - 1ull <= (UINT64_MAX - rowBytes) / footprint.RowPitch) {
+                                    srcRangeBytes =
+                                        (totalRows - 1ull) * footprint.RowPitch + rowBytes;
+                                }
+                            }
+                        }
+                        const UINT64 logicalWidth = srcProxy->ScarlettDesc().Width;
+                        const UINT64 titleBase = srcProxy->TitleAddress();
+                        if (titleBase != 0ull && srcRangeOffset < logicalWidth &&
+                            srcRangeOffset <= UINT64_MAX - titleBase) {
+                            srcRangeBytes = (std::min)(srcRangeBytes, logicalWidth - srcRangeOffset);
+                            if (HasIntersectingMaterializedProjectedSibling(
+                                    self, titleBase + srcRangeOffset, srcRangeBytes, srcNative)) {
+                                self->RecordFailure(opName, slot, caller, DXGI_ERROR_UNSUPPORTED,
+                                                    dstX, dstY, dstZ);
+                                return;
+                            }
+                        }
+                    }
                 }
                 const auto validateProjection = [&]() -> bool {
                     if (srcSnap.Type != D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT ||
@@ -1362,6 +1426,17 @@ HRESULT ScarlettCommandList::RecordBufferCopy(
         // A deferred alias can expose GPU-owned bytes through another view.
         srcBinding = srcProxy->AcquireNativeBufferBinding();
         if (!srcBinding.native) return E_INVALIDARG;
+        if (!srcBinding.origin && bytes != 0ull) {
+            // A missing origin makes TranslateRange succeed without proving
+            // ownership. An independent backing snapshot cannot represent
+            // rows owned by an intersecting materialized projected sibling.
+            const UINT64 titleBase = srcProxy->TitleAddress();
+            if (titleBase != 0ull && sourceOffset <= UINT64_MAX - titleBase &&
+                HasIntersectingMaterializedProjectedSibling(
+                    self, titleBase + sourceOffset, bytes, srcBinding.native.Get())) {
+                return DXGI_ERROR_UNSUPPORTED;
+            }
+        }
     } else {
         srcBinding = srcProxy->SnapshotNativeBufferBinding();
     }
