@@ -52,6 +52,16 @@ Step 2b 的整体平均帧时间 889 ms，GPU frame span 894.29 ms，按命令�
 
 尚未闭环：已有 R1（Placed SRV 非语义 padding 引起多余重解码）仍只是静态候选；不给性能或游戏光照归因。
 
+### 2026-12-09 08:22（北京时间）：FSR Off 实际游戏与后段室内定位
+
+[实机回执](../../../vicebox/runner/build/dot_larp_off_game_20261209_0016/correctness-receipt.json)确认私有进程加载 `711CCE3A…`、XSS、FSR Off、game hook=0，SDK 与 fallback dispatch 均 0（旁路 147）。同旧基线的 Pack、路线、配置、预热、13 个存档文件和其余运行模块；280.015 秒按上限退出，161 个 3D Present（162 个帧时样本），无崩溃、设备移除、CmdList 录制或 Close 失败。脚本推进与镜头不同，不将本次作为性能 A/B 或对画面整体正确性的证明。
+
+同一 Present 的采样链通过 `55/61/67` 三帧，`24` 缺匹配的外部输入/输出；[几何配准](../../../vicebox/runner/build/dot_larp_off_game_20261209_0016/geometry.json)在新 GPU/窗口都没找到旧基线暗场 f61 的合格同镜头。两轮现有 twin 的创建/复制/干净跳过均为 0，不归因到已有 twin 复制；原生 GI/曝光阶段未采样。
+
+**后段室内另设待验，不能用旧 f61 冒充。** [GPU 平面回读](../../../vicebox/runner/build/dot_larp_off_game_20261209_0016/present-timeline.json) f121/133 能看到橙衣人物、双层铁床、侧窗；f145/157 出现成排条灯，f157 顶右白亮范围更大。四帧各自全屏 921,600 像素的 RGB P0/P2 完全相等，P1 全零；这组亮暗在最后平面合成前已存在。不同帧并非同一固定镜头，窗口 shot0062/63 落在开/关暂停前后、0064/66 实为暂停界面，不作闪烁结论。下一次只做 FSR Off 的后段室内回归，确认灯列/灰墙/门柱后固定视角，至少记录 12 个独立连续 3D Present、排除移动/停顿和遮挡，并尽量对上前后 HDR/曝光源数据。
+
+仍为独立静态候选，不归入此 DLL：Q6 稀疏 Copy 在最终 fence 发布前开放消费者快路；L4 弃置未 Close List 未清理 AliasTwin 录制 journal。后续分别用真实生产发布判词的短 CPU 回归与合法 native Close/Reset 后不提交的录制回归；目前不声称它们导致本局的灯光或几何现象。
+
 ## 2. 正确性任务（先于激进性能改动）
 
 | ID / 优先级 | 修改范围与参考 | 实施和验收 |
