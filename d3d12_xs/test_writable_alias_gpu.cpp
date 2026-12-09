@@ -1538,6 +1538,46 @@ bool RunPredicatedBufferCopyOracle(FamilyFixture& fixture)
               BufferDesc(bytes), readback)));
     constexpr std::array<UINT64, 2u> predicateValues{0ull, 1ull};
     CHECK(MakeUpload(fixture.device, std::as_bytes(std::span(predicateValues)), predicateUpload));
+
+    const auto setPredicate = [](ScarlettCommandList* list, ID3D12Resource* buffer, UINT64 byteOffset,
+                                 D3D12_PREDICATION_OP operation) {
+        const auto* table = *reinterpret_cast<const FARPROC* const*>(list);
+        const auto set = std::bit_cast<decltype(&VTableSetPredicationX)>(table[0xF8 / sizeof(FARPROC)]);
+        set(list, buffer, byteOffset, operation);
+    };
+    const struct {
+        ID3D12Resource* buffer;
+        UINT64 offset;
+        D3D12_PREDICATION_OP operation;
+        HRESULT error;
+    } invalidPredicates[]{
+        {predicate.Get(), 1ull, op, E_INVALIDARG},
+        {predicate.Get(), sizeof(UINT64), op, E_INVALIDARG},
+        {predicate.Get(), 0ull, static_cast<D3D12_PREDICATION_OP>(2u), E_INVALIDARG},
+        {predicateUpload.Get(), 0ull, op, DXGI_ERROR_UNSUPPORTED},
+        {readback.Get(), 0ull, op, DXGI_ERROR_UNSUPPORTED},
+    };
+    // Keep each rejected list off the GPU, and confirm the earlier valid
+    // predicate survives validation of the bad request.
+    for (const auto& invalid : invalidPredicates) {
+        Recording rejected;
+        CHECK(rejected.Open(fixture, type));
+        setPredicate(rejected.list.get(), predicate.Get(), 0ull, op);
+        setPredicate(rejected.list.get(), invalid.buffer, invalid.offset, invalid.operation);
+        const auto* side = FindSideState(rejected.list.get());
+        CHECK(side && side->predicationBuffer == predicate.Get() &&
+              side->predicationOffset == 0ull && side->predicationOp == op);
+        CHECK(ScarlettCommandList::Close(rejected.list.get()) == invalid.error);
+    }
+    for (const auto invalidType : {D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_LIST_TYPE_BUNDLE}) {
+        for (ID3D12Resource* buffer : {static_cast<ID3D12Resource*>(nullptr), predicate.Get()}) {
+            Recording rejected;
+            CHECK(rejected.Open(fixture, invalidType));
+            setPredicate(rejected.list.get(), buffer, 0ull, op);
+            CHECK(ScarlettCommandList::Close(rejected.list.get()) == DXGI_ERROR_INVALID_CALL);
+        }
+    }
+
     ComPtr<ID3D12Fence> fence, gate;
     ComPtr<ID3D12CommandQueue> native;
     constexpr D3D12_COMMAND_QUEUE_DESC queueDesc{type, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};

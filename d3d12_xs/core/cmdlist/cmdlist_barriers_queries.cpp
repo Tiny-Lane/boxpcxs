@@ -3834,24 +3834,27 @@ void STDMETHODCALLTYPE VTableSetPredicationX(
     if (!self || FAILED(self->recordingStatus)) {
         return;
     }
-    if (self->closed) {
-        self->RecordFailure("SetPredicationX", 0xF8, _ReturnAddress(), DXGI_ERROR_INVALID_CALL,
+    void* const caller = _ReturnAddress();
+    const auto recordFailure = [&](HRESULT hr) noexcept {
+        self->RecordFailure("SetPredicationX", 0xF8, caller, hr,
                             alignedBufferOffset, static_cast<UINT>(operation));
-        return;
-    }
-    PrepareWorkAndMarkDirty(self, kDirtyTransfers);
+    };
     const D3D12_COMMAND_LIST_TYPE listType = GetCachedListType(self);
-    if (listType == D3D12_COMMAND_LIST_TYPE_COPY || !self->desktop) {
+    if (self->closed || !self->desktop ||
+        (listType != D3D12_COMMAND_LIST_TYPE_DIRECT && listType != D3D12_COMMAND_LIST_TYPE_COMPUTE)) {
+        recordFailure(DXGI_ERROR_INVALID_CALL);
         return;
     }
-    FlushPendingBarriersIfAny(self);
 
-    // Both the clamp Dispatch and its indirect consumers use the latched
-    // predicate. Later jobs must never append to a clamp that may be skipped
-    // under the previous value, even when its source buffers are immutable.
-    if (self->indirectClampScratch) {
-        self->indirectClampScratch->CloseLiveBatch();
-    }
+    const auto preparePredicationChange = [&]() {
+        PrepareWorkAndMarkDirty(self, kDirtyTransfers);
+        FlushPendingBarriersIfAny(self);
+        // Both the clamp Dispatch and its consumers use the current latch.
+        // Later jobs must never append to a clamp recorded under the old latch.
+        if (self->indirectClampScratch) {
+            self->indirectClampScratch->CloseLiveBatch();
+        }
+    };
 
     auto clearDesktopPredication = [&]() noexcept {
         if (auto* s = FindSideState(self)) {
@@ -3860,14 +3863,18 @@ void STDMETHODCALLTYPE VTableSetPredicationX(
         self->desktop->SetPredication(nullptr, 0ull, D3D12_PREDICATION_OP_EQUAL_ZERO);
     };
 
-    if (!pBuffer) {
+    if (!pBuffer || !IsHardwarePredicationEnabled()) {
+        preparePredicationChange();
         clearDesktopPredication();
-        g_queryPredCounters.predicationClear.fetch_add(1ull, std::memory_order_relaxed);
+        auto& counter = pBuffer ? g_queryPredCounters.predicationDisabledEnv : g_queryPredCounters.predicationClear;
+        counter.fetch_add(1ull, std::memory_order_relaxed);
         return;
     }
-    if (!IsHardwarePredicationEnabled()) {
-        clearDesktopPredication();
-        g_queryPredCounters.predicationDisabledEnv.fetch_add(1ull, std::memory_order_relaxed);
+    if ((alignedBufferOffset % sizeof(UINT64)) != 0ull ||
+        (operation != D3D12_PREDICATION_OP_EQUAL_ZERO &&
+         operation != D3D12_PREDICATION_OP_NOT_EQUAL_ZERO)) {
+        g_queryPredCounters.predicationSkippedInvalid.fetch_add(1ull, std::memory_order_relaxed);
+        recordFailure(E_INVALIDARG);
         return;
     }
 
@@ -3877,12 +3884,10 @@ void STDMETHODCALLTYPE VTableSetPredicationX(
         Resource::NativeBufferBinding{ComPtr<ID3D12Resource>(pBuffer)};
     ID3D12Resource* const nativeBuf = binding.native.Get();
     UINT64 nativeOffset = alignedBufferOffset;
-    if (!nativeBuf || (alignedBufferOffset % 8ull) != 0ull ||
-        !binding.TranslateRange(nativeOffset, sizeof(UINT64)) || nativeOffset % sizeof(UINT64) != 0ull ||
-        (operation != D3D12_PREDICATION_OP_EQUAL_ZERO &&
-         operation != D3D12_PREDICATION_OP_NOT_EQUAL_ZERO)) {
-        clearDesktopPredication();
+    if (!nativeBuf || !binding.TranslateRange(nativeOffset, sizeof(UINT64)) ||
+        nativeOffset % sizeof(UINT64) != 0ull) {
         g_queryPredCounters.predicationSkippedInvalid.fetch_add(1ull, std::memory_order_relaxed);
+        recordFailure(E_INVALIDARG);
         return;
     }
 
@@ -3893,8 +3898,8 @@ void STDMETHODCALLTYPE VTableSetPredicationX(
         nativeOffset > desc.Width ||
         sizeof(UINT64) > desc.Width - nativeOffset ||
         FAILED(GetBufferBackingHeapProperties(*nativeBuf, &predHeap, nullptr))) {
-        clearDesktopPredication();
         g_queryPredCounters.predicationSkippedInvalid.fetch_add(1ull, std::memory_order_relaxed);
+        recordFailure(E_INVALIDARG);
         return;
     }
 
@@ -3905,10 +3910,14 @@ void STDMETHODCALLTYPE VTableSetPredicationX(
         predHeap.Type == D3D12_HEAP_TYPE_GPU_UPLOAD ||
         predHeap.Type == D3D12_HEAP_TYPE_READBACK ||
         !CanTransitionCommonCopyResource(nativeBuf, side)) {
-        clearDesktopPredication();
         g_queryPredCounters.predicationSkippedHeap.fetch_add(1ull, std::memory_order_relaxed);
+        recordFailure(DXGI_ERROR_UNSUPPORTED);
         return;
     }
+
+    // Validation is complete. Rejecting a new predicate must not clear or
+    // resample the earlier latch, even if the caller already recorded work.
+    preparePredicationChange();
 
     // Sync any CPU-written UMA predicate dword into DEFAULT/CUSTOM host buffer
     // (GpuWrittenResourceTracker preserves GPU-written query results automatically).
