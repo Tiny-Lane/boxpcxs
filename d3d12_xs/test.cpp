@@ -3932,13 +3932,18 @@ bool TestScarlettCommittedClearAndReadback(const LoadedExports& api)
                 ds24View.Flags = D3D12_DSV_FLAG_READ_ONLY_STENCIL;
                 createDsv(rawScarlettDev, ds24.Get(), &ds24View, {ds24ReadOnlyStencil});
 
+                ComPtr<ID3D12Resource> nativeDs24;
+                if (!pc_compat::UnwrapScarlettNativeResource(ds24.Get(), nativeDs24)) return false;
+                const auto nativeDs24Desc = nativeDs24->GetDesc();
                 D3D12_PLACED_SUBRESOURCE_FOOTPRINT planeFootprints[2]{};
                 UINT64 planeBytes[2]{};
                 ComPtr<ID3D12Resource> planeBuffers[2];
                 for (UINT plane = 0u; plane < 2u; ++plane) {
                     desktopDev->GetCopyableFootprints(
-                        &ds24Desc, plane, 1u, 0ull, &planeFootprints[plane], nullptr, nullptr, &planeBytes[plane]);
-                    if (planeBytes[plane] == 0ull || !makeReadbackBuf(planeBytes[plane], planeBuffers[plane])) {
+                        &nativeDs24Desc, plane, 1u, 0ull, &planeFootprints[plane], nullptr, nullptr, &planeBytes[plane]);
+                    if (planeBytes[plane] == 0ull || FAILED(pc_compat::test_fixtures::CreateCommittedBuffer(
+                            desktopDev.Get(), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
+                            planeBytes[plane], planeBuffers[plane]))) {
                         std::fputs("FAIL: D24S8 clear flag test readback creation\n", stderr);
                         return false;
                     }
@@ -3960,21 +3965,43 @@ bool TestScarlettCommittedClearAndReadback(const LoadedExports& api)
                 clClearDsv(rawList, ds24Writable, both, 0.25f, 0x37u, 0u, nullptr);
                 transition(0u, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_DEPTH_READ);
                 clClearDsv(rawList, ds24ReadOnlyDepth, both, 0.75f, 0xA5u, 0u, nullptr);
+                transition(0u, D3D12_RESOURCE_STATE_DEPTH_READ, D3D12_RESOURCE_STATE_COMMON);
+                transition(1u, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COMMON);
+                const HRESULT clearClose = clClose(rawList);
+                if (clearClose != S_OK || !executeAndWait(3ull)) {
+                    std::fprintf(stderr, "FAIL: D24S8 mixed clear list Close=0x%08lX or fence wait failed\n",
+                                 static_cast<unsigned long>(clearClose));
+                    return false;
+                }
+
+                // Observe the title clear with an independent native readback.
+                // The SDK's D24S8 footprints use separate depth and stencil formats.
+                pc_compat::test_fixtures::CommandQueueFixture readback;
+                if (FAILED(readback.Initialize(desktopDev.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT, false))) {
+                    std::fputs("FAIL: native D24S8 readback queue initialization\n", stderr);
+                    return false;
+                }
+                const auto toCopy = pc_compat::test_fixtures::TransitionBarrier(
+                    nativeDs24.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                readback.List()->ResourceBarrier(1u, &toCopy);
                 for (UINT plane = 0u; plane < 2u; ++plane) {
-                    transition(plane, plane == 0u ? D3D12_RESOURCE_STATE_DEPTH_READ : D3D12_RESOURCE_STATE_DEPTH_WRITE,
-                               D3D12_RESOURCE_STATE_COPY_SOURCE);
                     D3D12_TEXTURE_COPY_LOCATION dst{};
                     dst.pResource = planeBuffers[plane].Get();
                     dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
                     dst.PlacedFootprint = planeFootprints[plane];
                     D3D12_TEXTURE_COPY_LOCATION src{};
-                    src.pResource = ds24.Get();
+                    src.pResource = nativeDs24.Get();
                     src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
                     src.SubresourceIndex = plane;
-                    clCopyTex(rawList, &dst, 0u, 0u, 0u, &src, nullptr);
+                    readback.List()->CopyTextureRegion(&dst, 0u, 0u, 0u, &src, nullptr);
                 }
-                if (clClose(rawList) != S_OK || !executeAndWait(3ull)) {
-                    std::fputs("FAIL: D24S8 mixed clear recording or execution\n", stderr);
+                const auto toCommon = pc_compat::test_fixtures::TransitionBarrier(
+                    nativeDs24.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+                readback.List()->ResourceBarrier(1u, &toCommon);
+                const HRESULT readbackHr = readback.SubmitAndWait();
+                if (FAILED(readbackHr)) {
+                    std::fprintf(stderr, "FAIL: native D24S8 readback completed with 0x%08lX\n",
+                                 static_cast<unsigned long>(readbackHr));
                     return false;
                 }
                 for (UINT plane = 0u; plane < 2u; ++plane) {
@@ -4025,7 +4052,10 @@ bool TestScarlettCommittedClearAndReadback(const LoadedExports& api)
                         return false;
                     }
                 }
-                std::puts("PASS: mixed DSV clear preserves read-only depth and empty effective clears fail Close");
+                std::printf("PASS: mixed DSV clear preserved read-only depth and empty effective clears failed Close"
+                            " (native footprint formats %u/%u)\n",
+                            static_cast<unsigned>(planeFootprints[0].Footprint.Format),
+                            static_cast<unsigned>(planeFootprints[1].Footprint.Format));
                 return true;
             }();
         }
