@@ -2230,16 +2230,8 @@ test_runner::CaseResult TestAliasPoolC02GpuOracles(const test_runner::CaseContex
     };
 
     auto createUploadWithCanary = [&](uint32_t seed) -> Microsoft::WRL::ComPtr<ID3D12Resource> {
-        D3D12_HEAP_PROPERTIES hp = MakeHeapProps(D3D12_HEAP_TYPE_UPLOAD);
-        D3D12_RESOURCE_DESC bd{};
-        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        bd.Width = totalCopyBytes;
-        bd.Height = 1u;
-        bd.DepthOrArraySize = 1u;
-        bd.MipLevels = 1u;
-        bd.Format = DXGI_FORMAT_UNKNOWN;
-        bd.SampleDesc = {1u, 0u};
-        bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        D3D12_HEAP_PROPERTIES hp = test_fixtures::HeapProps(D3D12_HEAP_TYPE_UPLOAD);
+        D3D12_RESOURCE_DESC bd = test_fixtures::BufferDesc(totalCopyBytes);
         Microsoft::WRL::ComPtr<ID3D12Resource> buf;
         if (FAILED(device->CreateCommittedResource(
                 &hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ,
@@ -2262,16 +2254,8 @@ test_runner::CaseResult TestAliasPoolC02GpuOracles(const test_runner::CaseContex
     };
 
     auto createReadback = [&]() -> Microsoft::WRL::ComPtr<ID3D12Resource> {
-        D3D12_HEAP_PROPERTIES hp = MakeHeapProps(D3D12_HEAP_TYPE_READBACK);
-        D3D12_RESOURCE_DESC bd{};
-        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        bd.Width = totalCopyBytes;
-        bd.Height = 1u;
-        bd.DepthOrArraySize = 1u;
-        bd.MipLevels = 1u;
-        bd.Format = DXGI_FORMAT_UNKNOWN;
-        bd.SampleDesc = {1u, 0u};
-        bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        D3D12_HEAP_PROPERTIES hp = test_fixtures::HeapProps(D3D12_HEAP_TYPE_READBACK);
+        D3D12_RESOURCE_DESC bd = test_fixtures::BufferDesc(totalCopyBytes);
         Microsoft::WRL::ComPtr<ID3D12Resource> buf;
         if (FAILED(device->CreateCommittedResource(
                 &hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST,
