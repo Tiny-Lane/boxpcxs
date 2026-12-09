@@ -950,6 +950,12 @@ ULONG STDMETHODCALLTYPE ScarlettCommandList::Release(void* list)
         // Queued packets retain the list and its recording owner. The last
         // reference therefore cannot disappear while a recording is held.
         self->TraceIdentity("release");
+        if (!self->closed && self->desktop) {
+            // Discard only this abandoned recording's CPU copy journal.
+            // Close's finalizer can append GPU work and must not run here.
+            pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().OnCommandListClosing(
+                self->desktop.Get(), self->recordingGeneration);
+        }
         if (CommandListCoreSideState* const side = FindSideState(self)) {
             side->DetachAllocatorReclaimToken();
         }

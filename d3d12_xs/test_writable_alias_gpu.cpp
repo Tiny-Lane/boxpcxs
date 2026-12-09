@@ -382,6 +382,62 @@ struct ReleaseRecording {
     void operator()(ScarlettCommandList* list) const noexcept { ScarlettCommandList::Release(list); }
 };
 
+bool RunAliasTwinRecordingRetirementOracle(ID3D12Device& device)
+{
+    constexpr auto type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    const auto props = test_fixtures::HeapProps(D3D12_HEAP_TYPE_DEFAULT);
+    const auto desc = test_fixtures::Texture2DDesc(4u, 4u, DXGI_FORMAT_R32_UINT);
+    ComPtr<ID3D12Resource> source, twin;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> desktop;
+    CHECK(SUCCEEDED(device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc,
+              D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(source.GetAddressOf()))) &&
+          SUCCEEDED(device.CreateCommandAllocator(type, IID_PPV_ARGS(allocator.GetAddressOf()))) &&
+          SUCCEEDED(device.CreateCommandList(0u, type, allocator.Get(), nullptr,
+              IID_PPV_ARGS(desktop.GetAddressOf()))));
+
+    auto& registry = srv_backing::CrossFormatAliasTwinRegistry::Instance();
+    struct UnlinkSource {
+        srv_backing::CrossFormatAliasTwinRegistry& registry;
+        ID3D12Resource* source;
+        ~UnlinkSource() { registry.OnSourceDestroyed(source); }
+    } unlink{registry, source.Get()};
+    D3D12_RESOURCE_DESC twinDesc{};
+    CHECK(registry.GetOrCreateTwin(&device, source.Get(), desc, DXGI_FORMAT_R9G9B9E5_SHAREDEXP, twin, twinDesc));
+    ID3D12Resource* const bound[]{twin.Get()};
+
+    // Reuse the live native object, not a stale pointer or a coincidental COM
+    // allocation. Each new title wrapper begins at recording generation one.
+    for (UINT i = 0u; i < 3u; ++i) {
+        if (i != 0u) {
+            CHECK(SUCCEEDED(allocator->Reset()) && SUCCEEDED(desktop->Reset(allocator.Get(), nullptr)));
+        }
+        auto nativeRef = desktop;
+        std::unique_ptr<ScarlettCommandList, ReleaseRecording> list(
+            new ScarlettCommandList(std::move(nativeRef), allocator.Get(), false, nullptr));
+        list->titleListType = type;
+        CHECK(list->stream.Initialize(GetScarlettCommandListVTable(true, true, false), 64u));
+        CHECK(list->recordingGeneration == 1u);
+        const auto sync = [&] {
+            return registry.SyncBoundTwins(&device, list->desktop.Get(), list->recordingGeneration,
+                bound, 1u, &list->transferResources);
+        };
+        CHECK(sync() == 1u && sync() == 0u);
+        if (i == 1u) {
+            CHECK(ScarlettCommandList::AddRef(list.get()) == 2u &&
+                  ScarlettCommandList::Release(list.get()) == 1u && sync() == 0u);
+            const auto keepAlive = std::move(list->transferResources);
+            CHECK(!keepAlive.empty());
+            list.reset(); // Abandon the title recording, without title Close().
+            CHECK(SUCCEEDED(desktop->Close())); // Discard by Reset, never execute.
+        } else {
+            CHECK(SUCCEEDED(ScarlettCommandList::Close(list.get())));
+        }
+    }
+    std::puts("PASS: HDR twin sync journal retires on Close and final abandoned-list Release.");
+    return true;
+}
+
 struct Recording {
     ComPtr<ID3D12CommandAllocator> allocator;
     std::unique_ptr<ScarlettCommandList, ReleaseRecording> list;
@@ -5907,6 +5963,9 @@ std::vector<CaseSpec> BuildCaseRegistry()
     cases.push_back(makeGpu("linear-only-3d-uav-readback",
         "MappedTextureReadbackHub linear-only 3D UAV enrollment & bindless re-copy",
         [](ID3D12Device& dev) { return RunLinearOnly3dUavReadbackOracle(dev); }, "tiled-tex1d-visual,gpu-readback"));
+    cases.push_back(makeGpu("alias-twin-recording-retirement",
+        "Close and abandoned title Release discard HDR twin recording metadata; no GPU submission",
+        [](ID3D12Device& dev) { return RunAliasTwinRecordingRetirementOracle(dev); }, "texture-alias,lifetime"));
     cases.push_back(makeGpu("reserved-buffer", "Reserved tiled buffer alias oracle",
         [](ID3D12Device& dev) { return RunReservedBufferAliasOracle(dev); }));
 
