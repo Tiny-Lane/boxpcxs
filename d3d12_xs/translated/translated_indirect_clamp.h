@@ -146,12 +146,6 @@ public:
             budgetProbeGeneration_ = RecordingGeneration();
         }
         bool HasMeshProbe() const noexcept { return hasMeshProbe_; }
-        bool TrackMeshCaptureProbe(ID3D12Resource* probe) noexcept;
-        std::span<const Microsoft::WRL::ComPtr<ID3D12Resource>> MeshCaptureProbes(UINT64 generation) const noexcept
-        {
-            if (meshCaptureGeneration_ != generation) return {};
-            return meshCaptureProbes_;
-        }
         void ContinueBudgetFrom(ListScratch& previous) noexcept
         {
             budget_.Swap(previous.budget_);
@@ -160,8 +154,6 @@ public:
             std::swap(hasMeshProbe_, previous.hasMeshProbe_);
             budgetProbe_.Swap(previous.budgetProbe_);
             std::swap(budgetProbeGeneration_, previous.budgetProbeGeneration_);
-            meshCaptureProbes_.swap(previous.meshCaptureProbes_);
-            std::swap(meshCaptureGeneration_, previous.meshCaptureGeneration_);
             hasGlobalUavSync_ = previous.hasGlobalUavSync_;
             dirtyUavSyncOverflow_ = previous.dirtyUavSyncOverflow_;
             syncedBarrierEpoch_ = previous.syncedBarrierEpoch_;
@@ -256,7 +248,6 @@ public:
             UINT64 srcBegin,
             UINT64 dstBase,
             UINT recordCount) noexcept;
-        void ClearWalkingWindow() noexcept;
 
         struct RecentInputEntry {
             ID3D12Resource* resource = nullptr;
@@ -504,9 +495,7 @@ public:
         Microsoft::WRL::ComPtr<ID3D12Resource> arguments_;
         Microsoft::WRL::ComPtr<ID3D12Resource> budget_;
         Microsoft::WRL::ComPtr<ID3D12Resource> budgetProbe_;
-        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> meshCaptureProbes_;
         UINT64 budgetProbeGeneration_ = 0ull;
-        UINT64 meshCaptureGeneration_ = 0ull;
         bool budgetNeedsReset_ = true;
         bool budgetInUav_ = false;
         bool hasMeshProbe_ = false;
@@ -585,8 +574,6 @@ public:
 
     [[nodiscard]] Microsoft::WRL::ComPtr<ID3D12Resource> CreateBudgetProbe(
         bool withMeshStatistics = false, UINT64 meshPayloadBytes = 0u) const noexcept;
-    bool CopyMeshProbe(ID3D12GraphicsCommandList& list, ListScratch& scratch,
-                       ID3D12Resource& readback) const noexcept;
     void FinalizeListToCommon(ID3D12GraphicsCommandList* list, ListScratch& scratch,
                               ID3D12Resource* budgetProbe = nullptr) noexcept;
 

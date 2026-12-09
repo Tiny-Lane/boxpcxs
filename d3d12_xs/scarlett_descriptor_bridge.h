@@ -1340,9 +1340,6 @@ public:
         std::array<FastCbvCheck, kMaxFastCbvSlots> fastCbvChecks_{};
         uint8_t fastCbvCount_ = 0u;
         bool fastCbvEligible_ = false;
-        uint64_t stablePlanKeyLo_ = 0ull;
-        uint64_t stablePlanKeyHi_ = 0ull;
-        uint64_t stablePlanCbvMask_ = 0ull;
         std::vector<PendingRawPublication> activePendingRawPublications_;
         std::atomic<int32_t> activeSrcSlot_{-1};
         std::atomic<int32_t> activeContentSlot_{-1};
@@ -2700,8 +2697,6 @@ public:
     UINT SyncTouchedMirroredHeapsForSubmission(
         const MirroredHeapSubmissionSyncOptions& options) const noexcept;
 
-    UINT DrainBackgroundTextureUpgrades(bool allowCreate = true) const noexcept;
-
     // Write-time zero-decode staging for WriteShaderResourceViewX (0x230) and
     // WriteUnorderedAccessViewX (0x238). Records the raw Scarlett descriptor bytes into the
     // heap's paged slot array, sets the per-heap AtomicU64 dirty bit, and stamps a 32-byte
@@ -3066,7 +3061,7 @@ private:
     // Unified per-heap Descriptor Work Journal drains (P0-R4):
     // - DrainHeapDirectWorkLocked serves both recording (MaterializeDirtyForVisibleHeap)
     //   and submission (SyncTouchedMirroredHeapsForSubmission).
-    // - DrainBackgroundTextureUpgrades* pumps the decoupled deferred texture upgrade
+    // - DrainBackgroundTextureUpgradesLocked pumps the decoupled deferred texture upgrade
     //   queue without triggering raw mirror scans on untouched heaps.
     UINT DrainHeapDirectWorkLocked(
         Heap& heap,
@@ -3928,7 +3923,6 @@ private:
         std::shared_ptr<const MirrorViewRecord> Lookup(uint32_t recordId, uint32_t expectedGen,
                                                        LookupFailure* failure = nullptr) const noexcept;
 
-        bool IsRecordLive(uint32_t recordId, uint32_t expectedGen) const noexcept;
         bool IsRecordLiveWithKind(uint32_t recordId, uint32_t expectedGen, uint8_t expectedKind) const noexcept;
         bool ProtectTitleRecord(const CpuMirrorToken& token) noexcept;
         bool ProtectTitleBufferSrv(const CpuMirrorToken& token) noexcept { return ProtectTitleRecord(token); }

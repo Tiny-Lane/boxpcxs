@@ -583,11 +583,6 @@ HRESULT ScarlettVramBudget::TagPrimaryCommittedResource(
     return primary->TagCommittedResource(device, resource, heapProps, pool, knownBytes, consumer);
 }
 
-bool ScarlettVramBudget::IsResidencyPriorityEnvEnabled() noexcept
-{
-    return QueryEnvResidencyPriorityEnabled();
-}
-
 void ScarlettVramBudget::SetResidencyPriorityOverride(int8_t mode) noexcept
 {
     const int8_t clamped = (mode < 0) ? static_cast<int8_t>(-1)

@@ -362,9 +362,7 @@ ScarlettIndirectClampPass::ListScratch::ListScratch(ListScratch&& other) noexcep
     : arguments_(std::move(other.arguments_)),
       budget_(std::move(other.budget_)),
       budgetProbe_(std::move(other.budgetProbe_)),
-      meshCaptureProbes_(std::move(other.meshCaptureProbes_)),
       budgetProbeGeneration_(std::exchange(other.budgetProbeGeneration_, 0ull)),
-      meshCaptureGeneration_(std::exchange(other.meshCaptureGeneration_, 0ull)),
       budgetNeedsReset_(other.budgetNeedsReset_),
       budgetInUav_(other.budgetInUav_),
       hasMeshProbe_(std::exchange(other.hasMeshProbe_, false)),
@@ -423,9 +421,7 @@ ScarlettIndirectClampPass::ListScratch::operator=(ListScratch&& other) noexcept
     arguments_ = std::move(other.arguments_);
     budget_ = std::move(other.budget_);
     budgetProbe_ = std::move(other.budgetProbe_);
-    meshCaptureProbes_ = std::move(other.meshCaptureProbes_);
     budgetProbeGeneration_ = std::exchange(other.budgetProbeGeneration_, 0ull);
-    meshCaptureGeneration_ = std::exchange(other.meshCaptureGeneration_, 0ull);
     budgetNeedsReset_ = other.budgetNeedsReset_;
     budgetInUav_ = other.budgetInUav_;
     hasMeshProbe_ = std::exchange(other.hasMeshProbe_, false);
@@ -492,15 +488,6 @@ bool ScarlettIndirectClampPass::ListScratch::HasInFlightExternalReferences() con
     }
     return false;
 }
-
-bool ScarlettIndirectClampPass::ListScratch::TrackMeshCaptureProbe(ID3D12Resource* probe) noexcept
-try
-{
-    meshCaptureProbes_.emplace_back(probe);
-    meshCaptureGeneration_ = recordingGeneration_;
-    return true;
-}
-catch (...) { return false; }
 
 bool ScarlettIndirectClampPass::ListScratch::TryReserveRange(
     UINT byteCount,
@@ -965,14 +952,6 @@ void ScarlettIndirectClampPass::ListScratch::RegisterWalkingWindow(
     };
 }
 
-void ScarlettIndirectClampPass::ListScratch::ClearWalkingWindow() noexcept
-{
-    if (liveBatch_) {
-        liveBatch_->window = {};
-        liveBatch_->lastSingle = {};
-    }
-}
-
 // ---------------------------------------------------------------------------
 // ScarlettIndirectClampPass
 // ---------------------------------------------------------------------------
@@ -1328,9 +1307,7 @@ HRESULT ScarlettIndirectClampPass::BeginList(
     scratch.retiredBatchJobTables_.clear();
     scratch.ResetRecordingCursors(recordingGeneration);
     scratch.budgetProbe_.Reset();
-    scratch.meshCaptureProbes_.clear();
     scratch.budgetProbeGeneration_ = 0ull;
-    scratch.meshCaptureGeneration_ = 0ull;
     scratch.hasMeshProbe_ = false;
     scratch.budgetNeedsReset_ = true;
     scratch.budgetInUav_ = false;
@@ -1804,20 +1781,6 @@ ComPtr<ID3D12Resource> ScarlettIndirectClampPass::CreateBudgetProbe(
             D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(probe.GetAddressOf()));
     }
     return probe;
-}
-
-bool ScarlettIndirectClampPass::CopyMeshProbe(
-    ID3D12GraphicsCommandList& list, ListScratch& scratch, ID3D12Resource& readback) const noexcept
-{
-    if (!meshProbeEnabled_ || !scratch.budgetInUav_ || scratch.HasOpenLiveBatch()) return false;
-    const auto transition = translated_detail::MakeTransitionBarrier(scratch.budget_.Get(),
-        D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    list.ResourceBarrier(1u, &transition);
-    list.CopyBufferRegion(&readback, 0u, scratch.budget_.Get(), 0u, kMeshProbeBytes);
-    const auto restore = translated_detail::MakeTransitionBarrier(scratch.budget_.Get(),
-        D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    list.ResourceBarrier(1u, &restore);
-    return true;
 }
 
 void ScarlettIndirectClampPass::FinalizeListToCommon(

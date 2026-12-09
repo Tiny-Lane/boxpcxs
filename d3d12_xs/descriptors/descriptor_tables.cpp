@@ -3763,9 +3763,6 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                         std::copy_n(fastCbvChecks.data(), fastCbvCount, snapshot.fastCbvChecks_.data());
                     }
                     snapshot.fastCbvEligible_ = (!hasTitleBackedCbv || !fastCbvOverflow);
-                    snapshot.stablePlanKeyLo_ = stableKeyLo;
-                    snapshot.stablePlanKeyHi_ = stableKeyHi;
-                    snapshot.stablePlanCbvMask_ = cbvSlotMask;
                     if (auto* const shareTables = pool.EnsureActiveShareTables()) {
                         ensureContentDigest();
                         const bool curHasHalfView = !effectiveHalfViewRelSlots.empty();
@@ -5499,16 +5496,6 @@ UINT ScarlettDescriptorBridge::DrainBackgroundTextureUpgradesLocked(
         totalSynced += DrainBackgroundTextureUpgradesForHeapLocked(*heap, allowCreate, outDefDrainTicks);
     }
     return totalSynced;
-}
-
-UINT ScarlettDescriptorBridge::DrainBackgroundTextureUpgrades(bool allowCreate) const noexcept
-{
-    if (!HasAnyShaderVisibleDeferredTexNoAccess() &&
-        (!allowCreate || !HasAnyShaderVisibleDeferredTexPending())) {
-        return 0u;
-    }
-    BridgeSharedLockGuard lock(*this);
-    return DrainBackgroundTextureUpgradesLocked(allowCreate, nullptr);
 }
 
 UINT ScarlettDescriptorBridge::SyncTouchedMirroredHeapsForSubmission(

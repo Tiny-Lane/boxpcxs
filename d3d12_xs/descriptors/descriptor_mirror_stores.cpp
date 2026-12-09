@@ -987,17 +987,6 @@ auto ScarlettDescriptorBridge::CpuMirrorRecordStore::Lookup(
     return nullptr;
 }
 
-bool ScarlettDescriptorBridge::CpuMirrorRecordStore::IsRecordLive(uint32_t recordId, uint32_t expectedGen) const noexcept
-{
-    uint32_t shardIdx = 0u, localSlot = 0u;
-    if (!DecodeMirrorRecordSlot(recordId, expectedGen, kShardCount, kMaxShardSlots, shardIdx, localSlot)) return false;
-    const Shard& shard = shards_[shardIdx];
-    std::shared_lock lock(shard.lock);
-    if (localSlot >= shard.slots.size()) return false;
-    const auto& rec = shard.slots[localSlot].record;
-    return rec && rec->generation == expectedGen;
-}
-
 bool ScarlettDescriptorBridge::CpuMirrorRecordStore::IsRecordLiveWithKind(
     uint32_t recordId, uint32_t expectedGen, uint8_t expectedKind) const noexcept
 {

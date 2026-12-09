@@ -316,7 +316,6 @@ public:
     // Tiered WDDM residency priority helpers (P08). Controlled by
     // PC_COMPAT_D3D12_RESIDENCY_PRIORITY (default enabled; set 0 to disable)
     // and per-instance SetResidencyPriorityOverride (-1=env, 0=off, 1=on).
-    [[nodiscard]] static bool IsResidencyPriorityEnvEnabled() noexcept;
     void SetResidencyPriorityOverride(int8_t mode) noexcept;
     [[nodiscard]] bool IsResidencyPriorityActive() const noexcept;
     HRESULT ApplyResidencyPriority(

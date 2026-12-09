@@ -2251,8 +2251,7 @@ HRESULT SealValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& sid
         side.dirtyFlags &= ~kDirtyNativeSegmentWork;
         // Close already finalized this scratch in the old native list.
         // Its probe readbacks retire with that same sealed prefix.
-        if (self->indirectClampScratch && (self->indirectClampScratch->HasMeshProbe() ||
-            !self->indirectClampScratch->MeshCaptureProbes(prefix->recordingGeneration).empty())) {
+        if (self->indirectClampScratch && self->indirectClampScratch->HasMeshProbe()) {
             prefix->indirectClampScratch = std::move(self->indirectClampScratch);
         } else {
             self->indirectClampScratch.reset();

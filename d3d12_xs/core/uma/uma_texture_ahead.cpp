@@ -1324,7 +1324,6 @@ HRESULT UmaTextureAheadUploader::SubmitCopyBatch(
     }
 
     size_t succeeded = 0u;
-    size_t unchanged = 0u;
     for (size_t j = 0u; j < jobs.size(); ++j) {
         const HRESULT recHr =
             DetileAndRecordSingleCopyJob(*slot.list.Get(), jobs[j], slot.retainedChunks);
@@ -1337,8 +1336,6 @@ HRESULT UmaTextureAheadUploader::SubmitCopyBatch(
                 continue;
             }
             ++succeeded;
-        } else if (recHr == S_FALSE) {
-            ++unchanged;
         }
     }
 
@@ -1350,9 +1347,6 @@ HRESULT UmaTextureAheadUploader::SubmitCopyBatch(
             *outJobResults = std::move(jobHrs);
         }
         releaseRecordingSlot();
-        if (SUCCEEDED(closeHr) && unchanged > 0u) {
-            return S_FALSE;
-        }
         return FAILED(closeHr) ? closeHr : E_FAIL;
     }
 
