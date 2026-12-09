@@ -41,18 +41,6 @@ bool RootSigCacheEnabled() noexcept
     return enabled;
 }
 
-bool RootBelongsToDevice(ID3D12RootSignature* root, ID3D12Device* expectedDevice) noexcept
-{
-    if (!root || !expectedDevice) {
-        return false;
-    }
-    ComPtr<ID3D12Device> owner;
-    if (FAILED(root->GetDevice(IID_PPV_ARGS(owner.GetAddressOf()))) || !owner) {
-        return false;
-    }
-    return owner.Get() == expectedDevice;
-}
-
 // ---------------------------------------------------------------------------
 // Per-device cached feature flags (SM 6.6, OPTIONS19 AnisoFilterWithPointMip)
 // ---------------------------------------------------------------------------
@@ -546,8 +534,10 @@ try
         auto& shard = pool.shards[static_cast<size_t>(key.hash) % kRootSigShardCount];
         const std::shared_lock lock(shard.mutex);
         const auto it = shard.entries.find(key);
-        if (it != shard.entries.end() && it->second.root && it->second.serializedBlob &&
-            RootBelongsToDevice(it->second.root.Get(), device)) {
+        // Key equality already pins device identity, and the entry's root keeps
+        // its owning device alive; Scarlett teardown clears per-device entries
+        // before releasing the device (ReleaseDeviceTranslationCaches).
+        if (it != shard.entries.end() && it->second.root && it->second.serializedBlob) {
             outRoot = it->second.root;
             outSerializedBlob = it->second.serializedBlob;
             pool.hits.fetch_add(1ull, std::memory_order_relaxed);
@@ -582,8 +572,7 @@ try
         const std::unique_lock lock(shard.mutex);
         const auto existing = shard.entries.find(key);
         if (existing != shard.entries.end() && existing->second.root &&
-            existing->second.serializedBlob &&
-            RootBelongsToDevice(existing->second.root.Get(), device)) {
+            existing->second.serializedBlob) {
             outRoot = existing->second.root;
             outSerializedBlob = existing->second.serializedBlob;
             return S_OK;
@@ -631,8 +620,7 @@ bool LookupCachedComputePlan(
     auto& shard = pool.shards[ComputePlanKeyHash{}(key) % kPlanShardCount];
     const std::shared_lock lock(shard.mutex);
     const auto it = shard.entries.find(key);
-    if (it != shard.entries.end() && it->second.root && it->second.plan &&
-        RootBelongsToDevice(it->second.root.Get(), device)) {
+    if (it != shard.entries.end() && it->second.root && it->second.plan) {
         outRoot = it->second.root;
         outPlan = it->second.plan;
         pool.hits.fetch_add(1ull, std::memory_order_relaxed);
