@@ -618,7 +618,9 @@ ScarlettPresenter::ResolvedPlaneRects ScarlettPresenter::ResolvePresentRects(
     const ID3D12Resource* source1,
     const D3D12_RESOURCE_DESC& desc1,
     UINT bbW,
-    UINT bbH) noexcept
+    UINT bbH,
+    UINT clientWidth,
+    UINT clientHeight) noexcept
 {
     ResolvedPlaneRects res{};
     if (!planes || planeCount == 0u || !source0) {
@@ -683,6 +685,24 @@ ScarlettPresenter::ResolvedPlaneRects ScarlettPresenter::ResolvePresentRects(
     resolvePlaneDst(planes[0].destinationRect, res.dstRect0);
     if (source1 && planeCount >= 2u) {
         resolvePlaneDst(planes[1].destinationRect, res.dstRect1);
+    }
+    if (bbW && bbH && clientWidth && clientHeight) {
+        const UINT64 canvas = static_cast<UINT64>(bbW) * clientHeight;
+        const UINT64 client = static_cast<UINT64>(clientWidth) * bbH;
+        if (canvas != client) {
+            // The HWND swapchain stretches the whole backbuffer to its client
+            // area. Pre-compensate both planes together, preserving GDKX
+            // destination rectangles within the same logical canvas.
+            const float width = static_cast<float>(bbW);
+            const float height = static_cast<float>(bbH);
+            const float fitWidth = client > canvas
+                ? width * static_cast<float>(static_cast<double>(canvas) / static_cast<double>(client)) : width;
+            const float fitHeight = client < canvas
+                ? height * static_cast<float>(static_cast<double>(client) / static_cast<double>(canvas)) : height;
+            res.contentViewport = D3D12_VIEWPORT{
+                (width - fitWidth) * 0.5f, (height - fitHeight) * 0.5f,
+                fitWidth, fitHeight, 0.0f, 1.0f};
+        }
     }
     return res;
 }
@@ -1567,14 +1587,18 @@ void ScarlettPresenter::RecordComposePass(
     commands.SetPipelineState(hdr10Overlay ? rt.psoHdr10Overlay.Get()
                                          : (source1 ? rt.pso2Plane.Get() : rt.pso1Plane.Get()));
     commands.OMSetRenderTargets(1u, &rtv, FALSE, nullptr);
-    const D3D12_VIEWPORT vp{
+    const D3D12_VIEWPORT fullViewport{
         0.0f,
         0.0f,
         static_cast<float>(width_),
         static_cast<float>(height_),
         0.0f, 1.0f};
+    if (rects.contentViewport) {
+        constexpr float black[4]{0.0f, 0.0f, 0.0f, 1.0f};
+        commands.ClearRenderTargetView(rtv, black, 0u, nullptr);
+    }
     const D3D12_RECT scissor{0, 0, static_cast<LONG>(width_), static_cast<LONG>(height_)};
-    commands.RSSetViewports(1u, &vp);
+    commands.RSSetViewports(1u, rects.contentViewport ? &*rects.contentViewport : &fullViewport);
     commands.RSSetScissorRects(1u, &scissor);
     commands.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     commands.SetGraphicsRootDescriptorTable(0u, gpu0);

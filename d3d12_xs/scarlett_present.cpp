@@ -169,8 +169,13 @@ HRESULT ScarlettPresenter::Present(
     ResolvedPlaneRects resolvedRects{};
     ComposeTransferParams transferParams{};
     if (source0) {
+        RECT client{};
+        const bool hasClientSize = GetClientRect(window_, &client) &&
+            client.right > 0 && client.bottom > 0;
         resolvedRects = ResolvePresentRects(
-            activePlanes, planeCount, source0, desc0, source1, desc1, width_, height_);
+            activePlanes, planeCount, source0, desc0, source1, desc1, width_, height_,
+            hasClientSize ? static_cast<UINT>(client.right) : 0u,
+            hasClientSize ? static_cast<UINT>(client.bottom) : 0u);
         transferParams = ComputeComposeTransferParams(
             desc0.Format, plane0ColorSpace,
             source1 ? desc1.Format : DXGI_FORMAT_UNKNOWN, plane1ColorSpace,
@@ -179,6 +184,11 @@ HRESULT ScarlettPresenter::Present(
         useCompose = (source1 != nullptr) ||
             !CanDirectCopyToBackbuffer(desc0, width_, height_, format_,
                                        hasSubRect, transferParams.directCopyBlockedByColorSpace);
+        if (!useCompose && (desc0.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0u) {
+            // Preserve the copy-only route for a plane that cannot be sampled.
+            resolvedRects.contentViewport.reset();
+        }
+        useCompose = useCompose || resolvedRects.contentViewport.has_value();
         if (useCompose) {
             if ((desc0.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0u ||
                 MapPresentSourceSrvFormat(desc0.Format) == DXGI_FORMAT_UNKNOWN) {

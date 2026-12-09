@@ -184,6 +184,24 @@ inline constexpr bool AreTextureRegionCopyFormatsCompatible(
     return false;
 }
 
+inline constexpr bool UsesDepthStencilPlaneFootprint(
+    D3D12_TEXTURE_COPY_TYPE dstType, DXGI_FORMAT dstFmt,
+    D3D12_TEXTURE_COPY_TYPE srcType, DXGI_FORMAT srcFmt) noexcept
+{
+    DXGI_FORMAT textureFormat = DXGI_FORMAT_UNKNOWN;
+    if (dstType == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT &&
+        srcType == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) {
+        textureFormat = srcFmt;
+    } else if (srcType == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT &&
+               dstType == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) {
+        textureFormat = dstFmt;
+    }
+    return textureFormat == DXGI_FORMAT_D24_UNORM_S8_UINT ||
+           textureFormat == DXGI_FORMAT_R24G8_TYPELESS ||
+           textureFormat == DXGI_FORMAT_D32_FLOAT_S8X24_UINT ||
+           textureFormat == DXGI_FORMAT_R32G8X24_TYPELESS;
+}
+
 } // namespace detail
 
 // Typed Desktop D3D12 commands. A caller must establish its own ABI before
@@ -239,7 +257,12 @@ public:
         ID3D12Resource* const rawSource = source.pResource;
         dest.pResource = ScarlettResource::Unwrap(dest.pResource);
         source.pResource = ScarlettResource::Unwrap(source.pResource);
-        if (!ValidCopyLocation(dest) || !ValidCopyLocation(source)) {
+        if (!dest.pResource || !source.pResource) {
+            return E_INVALIDARG;
+        }
+        const auto dstDesc = dest.pResource->GetDesc();
+        const auto srcDesc = source.pResource->GetDesc();
+        if (!ValidCopyLocation(dest, dstDesc) || !ValidCopyLocation(source, srcDesc)) {
             return E_INVALIDARG;
         }
         if (dest.pResource == source.pResource &&
@@ -248,16 +271,29 @@ public:
              dest.SubresourceIndex == source.SubresourceIndex)) {
             return S_OK;
         }
-        const DXGI_FORMAT dstFmt = (dest.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT)
+        const bool dstPlaced = dest.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        const DXGI_FORMAT dstFmt = dstPlaced
             ? dest.PlacedFootprint.Footprint.Format
-            : dest.pResource->GetDesc().Format;
+            : dstDesc.Format;
         const DXGI_FORMAT srcFmt = (source.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT)
             ? source.PlacedFootprint.Footprint.Format
-            : source.pResource->GetDesc().Format;
-        if (!detail::AreTextureRegionCopyFormatsCompatible(dstFmt, srcFmt)) {
+            : srcDesc.Format;
+        const bool planeFootprint = detail::UsesDepthStencilPlaneFootprint(dest.Type, dstFmt, source.Type, srcFmt);
+        if (!planeFootprint && !detail::AreTextureRegionCopyFormatsCompatible(dstFmt, srcFmt)) {
             return E_INVALIDARG;
         }
         if (!SameDevicePair(dest.pResource, source.pResource)) return E_INVALIDARG;
+        if (planeFootprint) {
+            // Desktop D3D12 copies a depth/stencil plane as an entire subresource.
+            if (x || y || z || sourceBox) return E_INVALIDARG;
+            const auto& texture = dstPlaced ? source : dest;
+            const auto& textureDesc = dstPlaced ? srcDesc : dstDesc;
+            const auto& buffer = dstPlaced ? dest : source;
+            const auto& bufferDesc = dstPlaced ? dstDesc : srcDesc;
+            if (!ValidDepthStencilPlaneFootprint(texture, textureDesc, buffer.PlacedFootprint, bufferDesc.Width)) {
+                return E_INVALIDARG;
+            }
+        }
         HRESULT hr = InvokePreSync(rawSource, /*isSource=*/true);
         if (FAILED(hr)) return hr;
         hr = RetainPairUnchecked(dest.pResource, source.pResource);
@@ -392,10 +428,39 @@ public:
 private:
     static constexpr size_t kMruWindow = 8u;
 
-    static bool ValidCopyLocation(const D3D12_TEXTURE_COPY_LOCATION& loc)
+    bool ValidDepthStencilPlaneFootprint(const D3D12_TEXTURE_COPY_LOCATION& texture,
+                                        const D3D12_RESOURCE_DESC& textureDesc,
+                                        const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& placed,
+                                        UINT64 bufferBytes) const
     {
-        if (!loc.pResource) return false;
-        const auto desc = loc.pResource->GetDesc();
+        if (textureDesc.SampleDesc.Count != 1u) return false;
+        Microsoft::WRL::ComPtr<ID3D12Device> fetchedDevice;
+        ID3D12Device* device = knownDevice_;
+        if (!device) {
+            if (FAILED(texture.pResource->GetDevice(IID_PPV_ARGS(fetchedDevice.GetAddressOf())))) return false;
+            device = fetchedDevice.Get();
+        }
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT sdk{};
+        UINT rows = 0u;
+        UINT64 rowBytes = 0u;
+        UINT64 totalBytes = UINT64_MAX;
+        // The resource's combined format and shader view formats do not describe
+        // the native bytes of either plane. Query the selected plane, mip and slice.
+        device->GetCopyableFootprints(&textureDesc, texture.SubresourceIndex, 1u, 0ull,
+                                      &sdk, &rows, &rowBytes, &totalBytes);
+        const auto& fp = placed.Footprint;
+        if (totalBytes == UINT64_MAX || !rows || !rowBytes || fp.Format != sdk.Footprint.Format ||
+            fp.Width != sdk.Footprint.Width || fp.Height != sdk.Footprint.Height ||
+            fp.Depth != 1u || sdk.Footprint.Depth != 1u || rowBytes > fp.RowPitch) {
+            return false;
+        }
+        const UINT64 span = UINT64{rows - 1u} * fp.RowPitch + rowBytes;
+        return placed.Offset <= bufferBytes && span <= bufferBytes - placed.Offset;
+    }
+
+    static bool ValidCopyLocation(const D3D12_TEXTURE_COPY_LOCATION& loc,
+                                  const D3D12_RESOURCE_DESC& desc)
+    {
         switch (loc.Type) {
         case D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX:
             return desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER;

@@ -708,10 +708,15 @@ public:
         const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
                                          D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
         const bool isBuf = (shadowDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
+        const bool isDepthTwin = !isBuf &&
+            (sourceNative->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
         const D3D12_RESOURCE_STATES st = isBuf
             ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         Microsoft::WRL::ComPtr<ID3D12Resource> created;
-        const HRESULT createHr = isBuf
+        // Depth twins use the native typeless colour family for depth/stencil
+        // conversion. Their legacy barriers start in UAV state, so an enhanced
+        // R9G9B9E5 casting allocation would require a COMMON handoff first.
+        const HRESULT createHr = (isBuf || isDepthTwin)
             ? device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &shadowDesc,
                 st, nullptr, IID_PPV_ARGS(created.GetAddressOf()))
             : pc_compat::CreateCommittedResourcePreferPackedHdrCast(*device, heap, D3D12_HEAP_FLAG_NONE, shadowDesc,

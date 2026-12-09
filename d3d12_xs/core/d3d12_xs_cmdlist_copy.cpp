@@ -1107,7 +1107,11 @@ void CopyTextureRegionCommon(
                             }
                             return nullptr;
                         };
-                        if (!pc_compat::native_transfer::detail::AreTextureRegionCopyFormatsCompatible(dstFmt, srcFmt)) {
+                        const bool planeFootprint = pc_compat::native_transfer::detail::UsesDepthStencilPlaneFootprint(
+                            dstNativeLoc.Type, dstFmt, srcNativeLoc.Type, srcFmt);
+                        // Recorder validates the exact native plane footprint before it records anything.
+                        if (!planeFootprint &&
+                            !pc_compat::native_transfer::detail::AreTextureRegionCopyFormatsCompatible(dstFmt, srcFmt)) {
                             hr = DXGI_ERROR_UNSUPPORTED;
                             if (dstNativeLoc.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX &&
                                 srcNativeLoc.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) {

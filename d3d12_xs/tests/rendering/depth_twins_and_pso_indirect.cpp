@@ -1609,6 +1609,167 @@ int RunDepthTwinD24S8PlanesAndComputeReject()
     return kTestRcPass;
 }
 
+// Explicit oracle for C03. Exercise the real ClearUAV path, with and without
+// occlusion forcing the packed-plane copy in place of the internal draw.
+int RunDepthTwinPipelineStatisticsIsolation()
+{
+    using namespace d3d12_internal;
+    using namespace cmdlist_core_detail;
+    using Microsoft::WRL::ComPtr;
+    using Bridge = ScarlettDescriptorBridge;
+    using Stats = D3D12_QUERY_DATA_PIPELINE_STATISTICS;
+    namespace query_fixture = pc_compat::tests::c03_p05_oracles::detail;
+    static_assert(sizeof(Stats) == 11u * sizeof(UINT64));
+
+    query_fixture::DebugGpuContext gpu;
+    std::string reason;
+    if (!gpu.Init(reason)) return ReturnTestBlocked(reason.c_str());
+    query_fixture::ResourceCleanupGuard cleanup;
+    auto list = gpu.CreateScarlettList();
+    if (!list) return ReturnTestBlocked("D24S8 statistics list creation failed");
+    auto bridge = std::make_shared<Bridge>(gpu.device.Get());
+    list->descriptors = bridge;
+    bridge->SetCpuCopyMirrorEnabled(false);
+
+    alignas(32) std::array<Bridge::CpuMirrorToken, 2u> titleStorage{};
+    const UINT64 title = reinterpret_cast<UINT64>(titleStorage.data());
+    const D3D12_CPU_DESCRIPTOR_HANDLE cpu{static_cast<SIZE_T>(title)};
+    Bridge::HeapOptions options{};
+    options.xboxCpu = {title, sizeof(Bridge::CpuMirrorToken)};
+    options.xboxGpu = {title, sizeof(Bridge::CpuMirrorToken)};
+    const D3D12_DESCRIPTOR_HEAP_DESC viewsDesc{
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2u, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+    const D3D12_DESCRIPTOR_HEAP_DESC dsvDesc{
+        D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1u, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0u};
+    const D3D12_QUERY_HEAP_DESC statsDesc{D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS, 3u, 0u};
+    const D3D12_QUERY_HEAP_DESC occlusionDesc{D3D12_QUERY_HEAP_TYPE_OCCLUSION, 2u, 0u};
+    std::unique_ptr<Bridge::Heap> views;
+    ComPtr<ID3D12DescriptorHeap> dsv;
+    ComPtr<ID3D12QueryHeap> stats, occlusion;
+    ComPtr<ID3D12Resource> depth, queryReadback;
+    if (FAILED(bridge->CreateHeap(viewsDesc, options, views)) ||
+        FAILED(gpu.device->CreateDescriptorHeap(&dsvDesc, IID_PPV_ARGS(&dsv))) ||
+        FAILED(gpu.device->CreateQueryHeap(&statsDesc, IID_PPV_ARGS(&stats))) ||
+        FAILED(gpu.device->CreateQueryHeap(&occlusionDesc, IID_PPV_ARGS(&occlusion))) ||
+        FAILED(gpu.CreateTexture2D(8u, 8u, DXGI_FORMAT_R24G8_TYPELESS, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, nullptr, depth, cleanup, false)) ||
+        FAILED(gpu.CreateBuffer(D3D12_HEAP_TYPE_READBACK, 3u * sizeof(Stats) + 2u * sizeof(UINT64),
+            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE, queryReadback, cleanup))) {
+        return ReturnTestBlocked("D24S8 statistics resources unavailable");
+    }
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+    uav.Format = DXGI_FORMAT_R32_FLOAT;
+    uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    std::vector<Bridge::UavShadowEntry> shadows;
+    if (FAILED(bridge->CreateUnorderedAccessView(depth.Get(), nullptr, &uav, cpu)) ||
+        bridge->CollectUavShadowsForGpuRange({title}, 1u, shadows) != 1u || !shadows[0].isDepthStencil) {
+        std::puts("FAIL: D24S8 statistics oracle requires a real depth UAV twin");
+        return 1;
+    }
+
+    auto* const cmd = list->desktop.Get();
+    const auto dsvHandle = dsv->GetCPUDescriptorHandleForHeapStart();
+    D3D12_DEPTH_STENCIL_VIEW_DESC depthView{};
+    depthView.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+    depthView.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+    gpu.device->CreateDepthStencilView(depth.Get(), &depthView, dsvHandle);
+    cmd->ClearDepthStencilView(dsvHandle, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL,
+        0.5f, 0xA5u, 0u, nullptr);
+    DepthTwinGpuFixture::EmitBarrier(cmd, depth.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+        D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COMMON);
+
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT depthFootprint{};
+    UINT64 depthBytes = 0u;
+    const auto depthDesc = depth->GetDesc();
+    gpu.device->GetCopyableFootprints(&depthDesc, 0u, 1u, 0u, &depthFootprint, nullptr, nullptr, &depthBytes);
+    std::array<ComPtr<ID3D12Resource>, 2u> depthReadbacks;
+    for (auto& output : depthReadbacks) {
+        if (FAILED(gpu.CreateBuffer(D3D12_HEAP_TYPE_READBACK, depthBytes, D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_FLAG_NONE, output, cleanup))) {
+            return ReturnTestBlocked("D24S8 statistics depth readback unavailable");
+        }
+    }
+    const auto snapshotDepth = [&](ID3D12Resource* output) {
+        const auto src = DepthTwinGpuFixture::MakeSubresLoc(depth.Get(), 0u);
+        const auto dst = DepthTwinGpuFixture::MakeFootprintLoc(output, depthFootprint);
+        DepthTwinGpuFixture::EmitBarrier(cmd, depth.Get(), 0u,
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        cmd->CopyTextureRegion(&dst, 0u, 0u, 0u, &src, nullptr);
+        DepthTwinGpuFixture::EmitBarrier(cmd, depth.Get(), 0u,
+            D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    };
+    constexpr auto statsType = D3D12_QUERY_TYPE_PIPELINE_STATISTICS;
+    const auto clearThroughTitle = [&](FLOAT depthValue) {
+        const FLOAT values[]{depthValue, 0.0f, 0.0f, 0.0f};
+        VTableClearUnorderedAccessViewFloatX(list.get(), {title}, cpu, depth.Get(), values, 0u, nullptr);
+    };
+    VTableBeginQueryX(list.get(), stats.Get(), statsType, 0u);
+    clearThroughTitle(0.75f);
+    VTableEndQueryX(list.get(), stats.Get(), statsType, 0u);
+    snapshotDepth(depthReadbacks[0].Get());
+
+    VTableBeginQueryX(list.get(), stats.Get(), statsType, 1u);
+    VTableBeginQueryX(list.get(), occlusion.Get(), D3D12_QUERY_TYPE_OCCLUSION, 0u);
+    VTableBeginQueryX(list.get(), occlusion.Get(), D3D12_QUERY_TYPE_BINARY_OCCLUSION, 1u);
+    clearThroughTitle(0.25f);
+    VTableEndQueryX(list.get(), occlusion.Get(), D3D12_QUERY_TYPE_BINARY_OCCLUSION, 1u);
+    VTableEndQueryX(list.get(), occlusion.Get(), D3D12_QUERY_TYPE_OCCLUSION, 0u);
+    VTableEndQueryX(list.get(), stats.Get(), statsType, 1u);
+    snapshotDepth(depthReadbacks[1].Get());
+
+    // Record two actual title-style draws around an internal clear. Both
+    // native draw contributions must survive the exclusion.
+    const auto blit = ScarlettDepthPlaneBlitPass::AcquireForDevice(gpu.device.Get());
+    const auto draw = [&] {
+        return blit && blit->RecordBlit(cmd, depth.Get(), shadows[0].shadowResource.Get(), 0u, 0u,
+            shadows[0].shadowViewFormat, D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &list->transferResources);
+    };
+    VTableBeginQueryX(list.get(), stats.Get(), statsType, 2u);
+    if (!draw()) return ReturnTestBlocked("D24S8 statistics positive draw unavailable");
+    clearThroughTitle(0.5f);
+    if (!draw()) return ReturnTestBlocked("D24S8 statistics positive draw unavailable");
+    VTableEndQueryX(list.get(), stats.Get(), statsType, 2u);
+    VTableResolveQueryDataX(list.get(), stats.Get(), statsType, 0u, 3u, queryReadback.Get(), 0u);
+    VTableResolveQueryDataX(list.get(), occlusion.Get(), D3D12_QUERY_TYPE_OCCLUSION, 0u, 1u,
+        queryReadback.Get(), 3u * sizeof(Stats));
+    VTableResolveQueryDataX(list.get(), occlusion.Get(), D3D12_QUERY_TYPE_BINARY_OCCLUSION, 1u, 1u,
+        queryReadback.Get(), 3u * sizeof(Stats) + sizeof(UINT64));
+    ID3D12CommandList* batch[]{cmd};
+    if (FAILED(ScarlettCommandList::Close(list.get())) || !gpu.SubmitAndWait(batch, 1u, reason) ||
+        !gpu.CheckNoDebugErrors(reason)) {
+        std::printf("FAIL: valid D24S8 statistics recording: %s\n", reason.c_str());
+        return 1;
+    }
+    std::array<Stats, 3u> counts{};
+    std::array<UINT64, 2u> samples{};
+    std::array<UINT32, 2u> depthWords{};
+    if (!gpu.ReadbackBytes(queryReadback.Get(), 0u, counts.data(), sizeof(counts)) ||
+        !gpu.ReadbackBytes(queryReadback.Get(), sizeof(counts), samples.data(), sizeof(samples)) ||
+        !gpu.ReadbackBytes(depthReadbacks[0].Get(), 0u, &depthWords[0], sizeof(UINT32)) ||
+        !gpu.ReadbackBytes(depthReadbacks[1].Get(), 0u, &depthWords[1], sizeof(UINT32))) {
+        return ReturnTestBlocked("D24S8 statistics readback unavailable");
+    }
+    std::printf("D24S8 stats: debug_errors=0; draw-path IA/CS=%llu/%llu; pack-path IA/CS=%llu/%llu; "
+                "title-work IA/CS=%llu/%llu; ordinary/binary samples=%llu/%llu\n",
+        counts[0].IAVertices, counts[0].CSInvocations, counts[1].IAVertices, counts[1].CSInvocations,
+        counts[2].IAVertices, counts[2].CSInvocations, samples[0], samples[1]);
+    // A path that simply omits a seed or write-back is not accepted as a fix.
+    if ((depthWords[0] & 0x00FFFFFFu) != 0x00BFFFFFu || (depthWords[1] & 0x00FFFFFFu) != 0x00400000u) {
+        std::printf("FAIL: D24S8 statistics depth pixels=%08X/%08X\n", depthWords[0], depthWords[1]);
+        return 1;
+    }
+    const Stats empty{};
+    if (std::memcmp(&counts[0], &empty, sizeof(Stats)) || std::memcmp(&counts[1], &empty, sizeof(Stats)) ||
+        counts[2].IAVertices != 6u || counts[2].IAPrimitives != 2u || counts[2].CSInvocations != 0u ||
+        samples[0] != 0u || samples[1] != 0u) {
+        std::puts("FAIL: D24S8 query counts include internal work or omit submitted title work");
+        return 1;
+    }
+    std::puts("PASS: D24S8 internal depth work is invisible to pipeline statistics and occlusion");
+    return kTestRcPass;
+}
+
 // Historical ID: BUG-D Oracle D4a (two same-size distinct D32_FLOAT DSVs never conflate).
 int RunDepthTwinDualDsvIsolation()
 {
@@ -1896,6 +2057,10 @@ void RegisterDepthTwinsAndPsoIndirectCases(std::vector<pc_compat::test_runner::C
         "depth-twin-d24s8-planes-and-compute-reject", "rendering", "depth-twins", kDepGpu, true, true, false,
         "D24_UNORM_S8_UINT compute-queue rejection telemetry and divergent-plane depth+stencil preservation",
         []() { return RunDepthTwinD24S8PlanesAndComputeReject(); }));
+    cases.push_back(MakeCaseSpec(
+        "depth-twin-pipeline-statistics-isolation", "diagnostics", "", kDepGpu, false, true, true,
+        "Opt-in oracle for D24S8 internal seed/pack/draw exclusion from title pipeline statistics",
+        []() { return RunDepthTwinPipelineStatisticsIsolation(); }));
     cases.push_back(MakeCaseSpec(
         "depth-twin-dual-dsv-isolation", "rendering", "depth-twins", kDepGpu, true, true, false,
         "Two same-size distinct D32_FLOAT DSVs depth twin isolation",
