@@ -8,6 +8,7 @@
 #include "../../scarlett_sha256.h"
 #include "../../srv_backing/srv_backing_uma_texture.h"
 #include "../../srv_backing/srv_backing_upload.h"
+#include "../../hwrt/scarlett_hwrt.h"
 #include "../../translated/menu_pso_prewarm.h"
 #include "../../translated/translated_depth_plane_blit.h"
 #include "../../translated/translated_root_signature_cache.h"
@@ -792,6 +793,7 @@ void DestroyDeviceFastState(const ScarlettDevice* self) noexcept
         pc_compat::d3d12_internal::InvalidateNativeRootCbvBlocksForDevice(desktopDevice);
         pc_compat::ScarlettDepthPlaneBlitPass::ReleaseForDevice(desktopDevice);
         pc_compat::translated_shader_cache::ReleaseDeviceTranslationCaches(desktopDevice);
+        pc_compat::hwrt::ReleaseHwRtResourcesForDevice(desktopDevice);
     }
 }
 
