@@ -145,30 +145,6 @@ public:
         void* ctx, const ID3D12Resource* resource,
         uint32_t& outDirectCount, uint32_t& outTotalCount) noexcept;
 
-    struct Stats {
-        UINT64 bufExact = 0;
-        UINT64 bufInterval = 0;
-        UINT64 bufUmaUpload = 0;
-        UINT64 bufFallback = 0;
-        UINT64 texExact = 0;
-        UINT64 texPlaceholder = 0;
-        UINT64 failed = 0;
-        UINT64 umaUploadBytes = 0;
-        UINT64 placeholderCount = 0;
-        UINT64 cbvStaged = 0;
-        UINT64 cbvFailed = 0;
-        UINT64 texUmaUploaded = 0;
-        UINT64 texNullDesc = 0;
-        UINT64 bufNullDesc = 0;
-        UINT64 umaTextureBytes = 0;
-        UINT64 umaTextureCount = 0;
-        UINT64 retiredCount = 0;
-        UINT64 retiredBytes = 0;
-        UINT64 umaTextureEvictions = 0;
-        UINT64 texUmaDeferred = 0;
-        UINT64 tagBufWraparounds = 0;
-    };
-
     ~ScarlettSrvBackingResolver() noexcept
     ;
     void Clear() noexcept;
@@ -314,45 +290,6 @@ public:
     HRESULT StageConstantBufferView(UINT64 titleAddr, UINT titleSizeBytes,
                                     D3D12_CONSTANT_BUFFER_VIEW_DESC& outDesc,
                                     ScarlettDescriptorBridge::CbvSnapshotPtr& outSnapshot) noexcept;
-
-    Stats SnapshotStats() const noexcept
-    {
-        UINT64 placeholderCount = 0ull;
-        for (const auto& shard : placeholderShards_) {
-            AcquireSRWLockShared(&shard.lock);
-            placeholderCount += static_cast<UINT64>(shard.entries.size());
-            ReleaseSRWLockShared(&shard.lock);
-        }
-        UINT64 texPlaceholderTotal = 0ull;
-        for (const auto& shard : texPlaceholderShards_) {
-            texPlaceholderTotal += shard.count.load(std::memory_order_relaxed);
-        }
-
-        std::lock_guard<std::mutex> lock(mutex_);
-        return Stats{
-            bufExact_.load(std::memory_order_relaxed),
-            bufInterval_.load(std::memory_order_relaxed),
-            bufUmaUpload_.load(std::memory_order_relaxed),
-            bufFallback_.load(std::memory_order_relaxed),
-            texExact_.load(std::memory_order_relaxed),
-            texPlaceholderTotal,
-            failed_.load(std::memory_order_relaxed),
-            umaUploadBytes_,
-            placeholderCount,
-            cbvStaged_.load(std::memory_order_relaxed),
-            cbvFailed_.load(std::memory_order_relaxed),
-            texUmaUploaded_.load(std::memory_order_relaxed),
-            texNullDesc_.load(std::memory_order_relaxed),
-            bufNullDesc_.load(std::memory_order_relaxed),
-            umaTextureBytes_,
-            static_cast<UINT64>(umaTextures_.size()),
-            static_cast<UINT64>(retiredResources_.size()),
-            retiredBytes_,
-            umaTextureEvictions_.load(std::memory_order_relaxed),
-            texUmaDeferred_.load(std::memory_order_relaxed),
-            tagBufWraparounds_.load(std::memory_order_relaxed),
-        };
-    }
 
     struct UmaTextureMeta {
         UINT64 titleAddress = 0;
@@ -667,19 +604,14 @@ private:
     std::atomic<UINT64> tagBufWraparounds_{0};
     std::atomic<bool> tagBufWrapLogged_{false};
     std::atomic<UINT64> texExact_{0};
-    std::atomic<UINT64> texUmaUploaded_{0};
-    std::atomic<UINT64> umaTextureEvictions_{0};
     std::atomic<UINT64> umaTextureResolverEpoch_{1};
     std::atomic<UINT64> umaTextureMetaGeneration_{1};
-    std::atomic<UINT64> texUmaDeferred_{0};
     std::array<srv_backing::FormatSupportHitShard, srv_backing::kFormatSupportHitShardCount>
         texPlaceholderShards_{};
     std::atomic<UINT64> texNullDesc_{0};
     std::atomic<UINT64> bufNullDesc_{0};
     std::atomic<UINT64> failed_{0};
     UINT64 cbvStatsPadBefore_[8]{};
-    std::atomic<UINT64> cbvStaged_{0};
-    std::atomic<UINT64> cbvFailed_{0};
     UINT64 cbvStatsPadAfter_[8]{};
     std::atomic<UINT64> liveUmaTextureBytes_{0};
     std::atomic<UINT64> liveUmaBufferBytes_{0};

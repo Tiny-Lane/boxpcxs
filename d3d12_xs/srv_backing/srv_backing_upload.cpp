@@ -190,11 +190,7 @@ HRESULT ScarlettSrvBackingResolver::StageConstantBufferView(
 {
     outDesc = {};
     outSnapshot.reset();
-    const auto fail = [&](HRESULT hr) noexcept {
-        cbvFailed_.fetch_add(1u, std::memory_order_relaxed);
-        return hr;
-    };
-    if (!device_ || !titleAddr || !titleSizeBytes || titleSizeBytes > kMaxCbvBytes) return fail(E_INVALIDARG);
+    if (!device_ || !titleAddr || !titleSizeBytes || titleSizeBytes > kMaxCbvBytes) return E_INVALIDARG;
     const UINT alignedSize = static_cast<UINT>(srv_backing::AlignUp256(titleSizeBytes));
     constexpr UINT kInlineCbvBytes = 1024u, kTlsCbvBytes = 4096u;
     alignas(64) std::byte inlineBytes[kInlineCbvBytes];
@@ -206,18 +202,18 @@ HRESULT ScarlettSrvBackingResolver::StageConstantBufferView(
             if (!tlsBytes) {
                 tlsBytes.reset(static_cast<std::byte*>(::operator new[](kTlsCbvBytes, std::align_val_t{64}, std::nothrow)));
             }
-            if (!tlsBytes) return fail(E_OUTOFMEMORY);
+            if (!tlsBytes) return E_OUTOFMEMORY;
             copyBuf = tlsBytes.get();
         } else {
             heapBytes.reset(static_cast<std::byte*>(::operator new[](alignedSize, std::align_val_t{64}, std::nothrow)));
-            if (!heapBytes) return fail(E_OUTOFMEMORY);
+            if (!heapBytes) return E_OUTOFMEMORY;
             copyBuf = heapBytes.get();
         }
     }
     uint64_t lo = 0, hi = 0, head = 0;
     uint32_t tail = 0;
     if (!srv_backing::SafeCopyAndHashCbv128(titleAddr, copyBuf, titleSizeBytes, alignedSize, lo, hi, head, tail)) {
-        return fail(E_NOINTERFACE);
+        return E_NOINTERFACE;
     }
 
     const uint64_t key = pc_compat::hash::SplitMix64(
@@ -244,7 +240,6 @@ HRESULT ScarlettSrvBackingResolver::StageConstantBufferView(
         if (fastHit) {
             outDesc = fastDesc;
             outSnapshot = std::move(fastHit);
-            cbvStaged_.fetch_add(1u, std::memory_order_relaxed);
             return S_OK;
         }
     }
@@ -306,14 +301,14 @@ HRESULT ScarlettSrvBackingResolver::StageConstantBufferView(
                     { std::lock_guard<std::mutex> rLock(mutex_); budget = vramBudget_; }
                     auto newSlab = std::make_shared<srv_backing::CbvUploadSlab>();
                     const HRESULT hr = newSlab->Init(rawDevice, std::move(budget), desiredSlabBytes);
-                    if (FAILED(hr)) return fail(hr);
+                    if (FAILED(hr)) return hr;
                     lock.lock();
                     if (!cbvState_) cbvState_ = std::make_unique<srv_backing::CbvUploadState>();
                     if (srv_backing::TryLockCbvMemo(cbvState_->memo[memoIdx], titleAddr, titleSizeBytes, lo, hi, head, tail, resultDesc, resultSnapshot)) {
                         discardedSlab = std::move(newSlab);
                     } else if (!newSlab->Allocate(count, lease->first)) {
                         discardedSlab = std::move(newSlab);
-                        return fail(E_UNEXPECTED);
+                        return E_UNEXPECTED;
                     } else {
                         lease->slab = newSlab;
                         cbvState_->slabs.push_back(std::move(newSlab));
@@ -337,12 +332,11 @@ HRESULT ScarlettSrvBackingResolver::StageConstantBufferView(
         publishFastMemo(resultSnapshot);
         outDesc = resultDesc;
         outSnapshot = std::move(resultSnapshot);
-        cbvStaged_.fetch_add(1u, std::memory_order_relaxed);
         return S_OK;
     } catch (const std::bad_alloc&) {
-        return fail(E_OUTOFMEMORY);
+        return E_OUTOFMEMORY;
     } catch (...) {
-        return fail(E_FAIL);
+        return E_FAIL;
     }
 }
 

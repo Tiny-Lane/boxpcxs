@@ -266,7 +266,6 @@ struct UmaTextureLifecycleHelper {
             uma_upload::NotifySubresourceDedupInvalidated(victimRes);
             self.umaTexturesByNative_.erase(victimRes);
             self.umaTextureMetaGeneration_.fetch_add(1ull, std::memory_order_release);
-            self.umaTextureEvictions_.fetch_add(1u, std::memory_order_relaxed);
         } else if (const auto mit = self.umaTexturesByNative_.find(victimRes);
                    mit != self.umaTexturesByNative_.end() && mit->second.titleAddress == victimKey.address) {
             // Re-point native metadata at a surviving VA binding sharing victimRes.
@@ -2843,7 +2842,6 @@ try
                 outDeferredTex->minLodClamp = resolvedMinLodClamp;
                 outDeferredTex->shader4ComponentMapping = sanitizedMapping;
             }
-            texUmaDeferred_.fetch_add(1u, std::memory_order_relaxed);
             return true;
         }
         HRESULT waitHr = E_FAIL;
@@ -2909,7 +2907,6 @@ try
     ShiftSrvDescMinLodClamp(out.desc, eagerBaseMipOffset);
     out.resource = std::move(tex);
     out.useDefaultDesc = false;
-    texUmaUploaded_.fetch_add(1u, std::memory_order_relaxed);
     if (is1dView) {
         srv_backing::RecordTex1dTraceSample(
             false, true, hitExistingTexture ? "hit" : "ok",
@@ -3112,7 +3109,6 @@ try
         req.resDepthOrArray, req.effectiveMips, desc.createFmt, desc.viewFmt, desc.titleAddr, readableAddr, isReservedStreaming,
         isPinned, minResidentMip, curXcrdapiEpoch, false, customUploader, customCtx, nullptr, nullptr};
     finalHr = srv_backing::UmaTextureLifecycleHelper::CreateAndUploadNewTexture(*this, newReq, outResource);
-    if (SUCCEEDED(finalHr) && outResource) texUmaUploaded_.fetch_add(1u, std::memory_order_relaxed);
     return finalHr;
 }
 catch (...) {
