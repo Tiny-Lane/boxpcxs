@@ -2005,7 +2005,12 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                                   void* const* lists, UINT64 frameToken, UINT flags,
                                   const QueueSubmissionPacket* capturedPacket)
 {
-    QueueSubmissionPacket localPacket;
+    // capturedPacket is set only for held/async dispatch, where the snapshot
+    // must survive across calls. The synchronous direct path (packetPtr ==
+    // nullptr) reads generation/native/heaps from the lists in the prep loop
+    // below while their submit locks are held, and RetainRecordingObjects
+    // builds the retirement keep-alive there; it must not first build an
+    // owning packet copy of the same lists only to discard it at return.
     const QueueSubmissionPacket* packetPtr = capturedPacket;
     if (count == 0u) return;
     auto& phase = GetPhaseProfileCounters();
@@ -2426,16 +2431,6 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                     }
                 }
             }
-            if (!packetPtr && SUCCEEDED(result)) {
-                localPacket.frameToken = frameToken;
-                localPacket.flags = flags;
-                const HRESULT captureHr = localPacket.CaptureLists(count, lists, queueType);
-                if (FAILED(captureHr)) {
-                    result = captureHr;
-                } else {
-                    packetPtr = &localPacket;
-                }
-            }
             if (packetPtr && SUCCEEDED(result) &&
                 (packetPtr->recordingGenerations.size() != count ||
                  packetPtr->nativeLists.size() != count)) {
@@ -2499,25 +2494,15 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                     allListDevicesValidated = false;
                 }
                 const UINT64 recGen = list->recordingGeneration;
-                if (packetPtr->recordingGenerations[i] != recGen) {
+                if (packetPtr && packetPtr->recordingGenerations[i] != recGen) {
                     result = DXGI_ERROR_INVALID_CALL;
                     break;
                 }
                 bool hasRetiredUmaBacking = false;
                 if (list->dynamicTableLeasesGeneration == recGen) {
-                    for (size_t leaseIdx = 0u; leaseIdx < list->dynamicTableLeases.size(); ++leaseIdx) {
-                        const auto& table = list->dynamicTableLeases[leaseIdx];
-                        if (!table) {
-                            continue;
-                        }
-                        bool seenLease = false;
-                        for (size_t prevIdx = 0u; prevIdx < leaseIdx; ++prevIdx) {
-                            if (list->dynamicTableLeases[prevIdx].Get() == table.Get()) {
-                                seenLease = true;
-                                break;
-                            }
-                        }
-                        if (seenLease) {
+                    std::unordered_set<const void*> seenLeases;
+                    for (const auto& table : list->dynamicTableLeases) {
+                        if (!table || !seenLeases.insert(table.Get()).second) {
                             continue;
                         }
                         if (table->HasRetiredUmaBacking()) {
@@ -2633,9 +2618,9 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                     // Preserve the native-list index for timestamps that first appear mid-batch.
                     timestamps.resize(native.size(), nullptr);
                 }
-                native.push_back(packetPtr->nativeLists[i]);
+                native.push_back(packetPtr ? packetPtr->nativeLists[i] : list->desktop.Get());
                 submittedLists.push_back(list);
-                submittedRecGens.push_back(packetPtr->recordingGenerations[i]);
+                submittedRecGens.push_back(packetPtr ? packetPtr->recordingGenerations[i] : recGen);
                 decayAfter.push_back(listNeedsDecayAfter ? 1u : 0u);
                 if (anyTimestamps) {
                     timestamps.push_back(&list->timestamps);
@@ -2648,6 +2633,29 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                     if (!list->recordingPrefixes.empty() || list->externalNativeUsedInRecording) {
                         needSyncAllHeaps = true;
                         accessEnvelope.touchedMirroredHeaps.clear();
+                    } else if (!packetPtr && !needSyncAllHeaps) {
+                        // No captured packet on the synchronous path: collect here the
+                        // same touched-heap set CaptureLists would have built, in the
+                        // order the lists are visited. A provably-empty list has no
+                        // bound/active heaps and no prefixes, so skipping it above
+                        // cannot change this set. Captured packets keep using the
+                        // snapshot copy after the loop.
+                        const auto addTouchedHeap = [&](ID3D12DescriptorHeap* heap) {
+                            if (heap && std::find(accessEnvelope.touchedMirroredHeaps.begin(),
+                                        accessEnvelope.touchedMirroredHeaps.end(), heap) ==
+                                    accessEnvelope.touchedMirroredHeaps.end()) {
+                                accessEnvelope.touchedMirroredHeaps.push_back(heap);
+                            }
+                        };
+                        for (const auto& retainedHeap : list->boundDescriptorHeaps) {
+                            addTouchedHeap(retainedHeap.native);
+                        }
+                        const UINT activeCount = (std::min)(
+                            list->activeDesktopDescriptorHeapCount,
+                            static_cast<UINT>(list->activeDesktopDescriptorHeaps.size()));
+                        for (UINT hi = 0u; hi < activeCount; ++hi) {
+                            addTouchedHeap(list->activeDesktopDescriptorHeaps[hi]);
+                        }
                     }
                 }
                 if (list->slotMemoryUsedInList && list->translatedPageDirectory) {
@@ -2686,17 +2694,9 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                     }
                 }
                 if (list->dynamicTableLeasesGeneration == recGen && !list->dynamicTableLeases.empty()) {
-                    for (size_t leaseIdx = 0u; leaseIdx < list->dynamicTableLeases.size(); ++leaseIdx) {
-                        const auto& table = list->dynamicTableLeases[leaseIdx];
-                        if (!table) continue;
-                        bool seenLease = false;
-                        for (size_t prevIdx = 0u; prevIdx < leaseIdx; ++prevIdx) {
-                            if (list->dynamicTableLeases[prevIdx].Get() == table.Get()) {
-                                seenLease = true;
-                                break;
-                            }
-                        }
-                        if (seenLease) continue;
+                    std::unordered_set<const void*> seenLeases;
+                    for (const auto& table : list->dynamicTableLeases) {
+                        if (!table || !seenLeases.insert(table.Get()).second) continue;
                         // C06: Never silently drop incomplete UAV scan / unresolved UAV
                         // writer diagnostics recorded on a submitted descriptor table lease.
                         // Check FirstUnresolvedUavPublication() strictly (HasUnresolvedSlot()
@@ -4491,6 +4491,9 @@ static void ExecuteCommandListsSynchronousDispatchImpl(ScarlettCommandQueue* sel
         if (FAILED(self->dependencyFailure.load(std::memory_order_acquire)) || IsDeviceRemovedObserved()) return;
         if (splitIdx > runStart) {
             if (FAILED(EnqueueRequiredFenceWaits(self, fenceWaits))) return;
+            // The prefix must not re-capture into a packet: the loop above has
+            // just resolved its waits against the current lists, and the
+            // synchronous entry reads them directly under the list locks.
             ExecuteCommandListsImmediate(self, splitIdx - runStart, lists + runStart, frameToken, flags);
             runStart = splitIdx;
             if (runStart < count) {
@@ -4500,6 +4503,10 @@ static void ExecuteCommandListsSynchronousDispatchImpl(ScarlettCommandQueue* sel
             break;
         }
         // Keep later waits separate so a producer in the suffix can run first.
+        // This capture is required, not a re-capture to reuse: it creates the
+        // new held packets, their wait-boundary partition and their lifetimes.
+        // (When this entry arrived without a captured packet it is also the
+        // first capture of the suffix.)
         hub.TryEnqueueExecBatch(self, count - runStart, lists + runStart,
             frameToken, flags, /*requireHeld=*/false);
         return;

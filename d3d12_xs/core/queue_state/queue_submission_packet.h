@@ -13,7 +13,9 @@ namespace pc_compat::d3d12_internal::queue_state_detail {
 // The scheduler owns these references until native submission has finished.
 // This is a retained recording packet extended with immutable recording
 // generations, pre-extracted native command lists, SubmissionAccessEnvelope,
-// separated transient vs replayable descriptor leases, and wait/signal flags.
+// and wait/signal flags. Descriptor leases stay owned by the retained lists
+// themselves and are re-collected from them at dispatch; this packet does not
+// hold a second copy of the lease references.
 struct QueueSubmissionPacket {
     enum class Kind : uint8_t { Exec, Signal, Wait };
     Kind kind = Kind::Exec;
@@ -27,10 +29,6 @@ struct QueueSubmissionPacket {
     std::vector<const ID3D12CommandAllocator*> allocators;
     std::vector<ComPtr<IUnknown>> recordingOwners;
     SubmissionAccessEnvelope accessEnvelope;
-    // Transient descriptor leases belong to non-replayable recordings and can
-    // retire immediately on GPU fence completion without waiting for heavy GC.
-    std::vector<ComPtr<IUnknown>> transientLeases;
-    std::vector<ComPtr<IUnknown>> replayableLeases;
     UINT64 frameToken = 0ull;
     UINT flags = 0u;
     ComPtr<ID3D12Fence> fence;
@@ -61,8 +59,6 @@ struct QueueSubmissionPacket {
         allocators.clear();
         recordingOwners.clear();
         accessEnvelope.Clear();
-        transientLeases.clear();
-        replayableLeases.clear();
         fence.Reset();
         hasValueWaits = false;
         needsSyncAllMirroredHeaps = false;
@@ -72,10 +68,8 @@ struct QueueSubmissionPacket {
     // this packet and are released by its destructor on any failure.
     HRESULT CaptureLists(
         UINT count,
-        void* const* source,
-        D3D12_COMMAND_LIST_TYPE queueType = D3D12_COMMAND_LIST_TYPE_DIRECT) noexcept
+        void* const* source) noexcept
     {
-        (void)queueType;
         if (!source || !count || !lists.empty()) return E_INVALIDARG;
         try {
             lists.reserve(count);
@@ -104,7 +98,6 @@ struct QueueSubmissionPacket {
                 const UINT64 recGen = list->recordingGeneration;
                 recordingGenerations.push_back(recGen);
                 nativeLists.push_back(list->desktop.Get());
-                const bool isReplayable = (list->recordingOwner == nullptr);
                 if (list->allocator) allocators.push_back(list->allocator.Get());
                 if (list->recordingOwner) recordingOwners.emplace_back(
                     reinterpret_cast<IUnknown*>(list->recordingOwner));
@@ -120,13 +113,6 @@ struct QueueSubmissionPacket {
                         static_cast<UINT>(list->activeDesktopDescriptorHeaps.size()));
                     for (UINT hi = 0u; hi < activeCount; ++hi) {
                         addTouchedHeap(list->activeDesktopDescriptorHeaps[hi]);
-                    }
-                }
-                if (list->dynamicTableLeasesGeneration == recGen && !list->dynamicTableLeases.empty()) {
-                    auto& dstLeases = isReplayable ? replayableLeases : transientLeases;
-                    dstLeases.reserve(dstLeases.size() + list->dynamicTableLeases.size());
-                    for (const auto& lease : list->dynamicTableLeases) {
-                        if (lease) dstLeases.emplace_back(lease.Get());
                     }
                 }
                 const bool listHasWaits = !RecordedCmdListValueWaits(list).empty();
@@ -146,8 +132,6 @@ struct QueueSubmissionPacket {
             nativeLists.reserve(nativeLists.size() + other.nativeLists.size());
             allocators.reserve(allocators.size() + other.allocators.size());
             recordingOwners.reserve(recordingOwners.size() + other.recordingOwners.size());
-            transientLeases.reserve(transientLeases.size() + other.transientLeases.size());
-            replayableLeases.reserve(replayableLeases.size() + other.replayableLeases.size());
             if (!needsSyncAllMirroredHeaps && !other.needsSyncAllMirroredHeaps) {
                 accessEnvelope.touchedMirroredHeaps.reserve(
                     accessEnvelope.touchedMirroredHeaps.size() +
@@ -169,14 +153,6 @@ struct QueueSubmissionPacket {
             recordingOwners.push_back(std::move(owner));
         }
         other.recordingOwners.clear();
-        for (auto& lease : other.transientLeases) {
-            transientLeases.push_back(std::move(lease));
-        }
-        other.transientLeases.clear();
-        for (auto& lease : other.replayableLeases) {
-            replayableLeases.push_back(std::move(lease));
-        }
-        other.replayableLeases.clear();
         hasValueWaits = hasValueWaits || other.hasValueWaits;
         if (other.needsSyncAllMirroredHeaps) {
             needsSyncAllMirroredHeaps = true;
@@ -218,8 +194,6 @@ protected:
         allocators.swap(other.allocators);
         recordingOwners.swap(other.recordingOwners);
         accessEnvelope.touchedMirroredHeaps.swap(other.accessEnvelope.touchedMirroredHeaps);
-        transientLeases.swap(other.transientLeases);
-        replayableLeases.swap(other.replayableLeases);
         swap(frameToken, other.frameToken);
         swap(flags, other.flags);
         fence.Swap(other.fence);
@@ -231,8 +205,10 @@ protected:
 
 // Internal submission entries that consume the immutable recording snapshot
 // captured by CaptureLists (generation, native list, touched mirrored heaps,
-// owner/lease keep-alive) instead of re-walking the title lists. Submission
+// recording-owner keep-alive) instead of re-walking the title lists. Submission
 // time validation and producer state are still re-read by the implementation.
+// The synchronous direct entry passes no packet and reads the fields it needs
+// from the lists directly during the same call.
 void ExecuteCommandListsImmediateFromPacket(ScarlettCommandQueue* self, const QueueSubmissionPacket& packet);
 void ExecuteCommandListsSynchronousDispatchFromPacket(ScarlettCommandQueue* self, const QueueSubmissionPacket& packet);
 

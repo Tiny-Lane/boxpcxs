@@ -740,12 +740,7 @@ bool HeldQueueHub::TryEnqueueExecBatch(
             auto& op = prepared.emplace_back();
             op.frameToken = frameToken;
             op.flags = flags;
-            D3D12_COMMAND_LIST_TYPE heldQType = D3D12_COMMAND_LIST_TYPE_DIRECT;
-            ID3D12Device* heldDev = nullptr;
-            if (!queue->submission.TryGetCachedDeviceAndType(heldDev, heldQType) && queue->desktop) {
-                heldQType = queue->desktop->GetDesc().Type;
-            }
-            hr = op.CaptureLists(end - start, lists + start, heldQType);
+            hr = op.CaptureLists(end - start, lists + start);
             if (FAILED(hr)) break;
             const auto waits = RecordedCmdListValueWaits(static_cast<const ScarlettCommandList*>(lists[start]));
             op.waits.assign(waits.begin(), waits.end());
@@ -1527,12 +1522,7 @@ bool OrderedAsyncSubmitLane::TryEnqueueExec(
     op.kind = OrderedAsyncOp::Kind::Exec;
     op.frameToken = frameToken;
     op.flags = flags;
-    D3D12_COMMAND_LIST_TYPE asyncQType = D3D12_COMMAND_LIST_TYPE_DIRECT;
-    ID3D12Device* asyncDev = nullptr;
-    if (!self->submission.TryGetCachedDeviceAndType(asyncDev, asyncQType) && self->desktop) {
-        asyncQType = self->desktop->GetDesc().Type;
-    }
-    if (FAILED(op.CaptureLists(count, lists, asyncQType))) {
+    if (FAILED(op.CaptureLists(count, lists))) {
         syncFallback_.fetch_add(1ull, std::memory_order_relaxed);
         return false;
     }
