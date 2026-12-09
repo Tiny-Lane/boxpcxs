@@ -238,7 +238,6 @@ void TestUnknownMetadataPreservesLegacyBehavior() noexcept {
         CHECK(dec.placement.primary.has_value());
         CHECK(dec.placement.primary->Type == D3D12_HEAP_TYPE_GPU_UPLOAD);
         CHECK(!dec.placement.trackCpuDirtyPages);
-        CHECK(!dec.placement.deferGpuLanding);
     }
 
     // 2. TitleAddress buffer stays DEFAULT + UPLOAD staging + dirty tracking when InPlace is off.
@@ -271,21 +270,24 @@ void TestUnknownMetadataPreservesLegacyBehavior() noexcept {
         CHECK(dec.placement.primary->MemoryPoolPreference == D3D12_MEMORY_POOL_L0);
     }
 
-    // 4. GPU write domain classification matches existing flags.
+    // 4. Formal placement classification (decision.use) matches existing flags.
     {
         ScarlettResourcePlacementRequest uavReq{};
         uavReq.dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
         uavReq.flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-        CHECK(IsScarlettResourceGpuWriteDomain(uavReq));
+        CHECK(DecideScarlettResourcePlacement(uavReq, discreteRebarEnv).use ==
+              MemoryUse::ComputeOutput);
 
         ScarlettResourcePlacementRequest srvTex{};
         srvTex.dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        CHECK(!IsScarlettResourceGpuWriteDomain(srvTex));
+        CHECK(DecideScarlettResourcePlacement(srvTex, discreteRebarEnv).use ==
+              MemoryUse::SrvTexture);
 
         ScarlettResourcePlacementRequest rtTex{};
         rtTex.dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
         rtTex.flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-        CHECK(IsScarlettResourceGpuWriteDomain(rtTex));
+        CHECK(DecideScarlettResourcePlacement(rtTex, discreteRebarEnv).use ==
+              MemoryUse::RenderTarget);
     }
 
     // 5. Upload-path evaluation via EvaluateScarlettResourcePlacementFromHeadroom with unknown metadata.
@@ -371,7 +373,6 @@ void TestDiscreteGpuOptimalBandwidthStaysInL1() noexcept {
         CHECK(dec.strategy == ScarlettBackingStrategy::DefaultL1);
         CHECK(dec.placement.primary.has_value());
         CHECK(dec.placement.primary->Type == D3D12_HEAP_TYPE_DEFAULT);
-        CHECK(dec.shouldReclaimL1);
     }
 
     // Same metadata with XMEM_GPU_OPTIMAL_BANDWIDTH_PREFERRED also stays in L1.
@@ -414,7 +415,6 @@ void TestDiscreteGpuOptimalBandwidthStaysInL1() noexcept {
         const auto dec = DecideScarlettResourcePlacement(req, discreteEnv);
         CHECK(dec.preferL1ForGpuOptimalBandwidth);
         CHECK(dec.strategy == ScarlettBackingStrategy::DefaultL1);
-        CHECK(dec.shouldReclaimL1);
     }
 
     // Upload-path query with GPU-optimal-bandwidth skips L0 in-place and prefers L1 ReBAR.
@@ -541,7 +541,6 @@ void TestInPlaceAndSyntheticUavSafetyBoundaries() noexcept {
         CHECK(!dec.allowSyntheticUavFlag);
         CHECK(dec.strategy == ScarlettBackingStrategy::InPlaceZeroCopyL0);
         CHECK(dec.inPlaceKind == ScarlettInPlaceBackingKind::PrivateAddress);
-        CHECK(!dec.placement.deferGpuLanding);
     }
 
     // 2. PAGE_GRAPHICS_READWRITE keeps allowSyntheticUavFlag=true and stays DEFAULT L1

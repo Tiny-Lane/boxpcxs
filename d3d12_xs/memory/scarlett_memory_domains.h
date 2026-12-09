@@ -309,7 +309,6 @@ struct MemoryPlacement {
     std::optional<D3D12_HEAP_PROPERTIES> upload;
     std::optional<D3D12_HEAP_PROPERTIES> readback;
     bool trackCpuDirtyPages = false;
-    bool deferGpuLanding = false;
 };
 
 struct ScarlettPlacementDecision {
@@ -326,12 +325,9 @@ struct ScarlettPlacementDecision {
     bool allowSyntheticUavFlag = true;
     bool allowCpuReadback = true;
     bool requiresStagingCopy = false;
-    bool shouldReclaimL1 = false;
 };
 
 [[nodiscard]] bool IsLazyGpuLandingEnabled() noexcept;
-
-[[nodiscard]] bool IsScarlettResourceGpuWriteDomain(const ScarlettResourcePlacementRequest& request) noexcept;
 
 [[nodiscard]] ScarlettPlacementDecision DecideScarlettResourcePlacement(
     const ScarlettResourcePlacementRequest& request,

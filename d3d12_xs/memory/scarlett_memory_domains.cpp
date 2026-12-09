@@ -180,20 +180,6 @@ MemoryUse ClassifyScarlettResourceUseEffective(const ScarlettResourcePlacementRe
     return MemoryUse::GpuResource;
 }
 
-bool ShouldDeferScarlettResourceLanding(const ScarlettResourcePlacementRequest& request) noexcept {
-    if (!IsLazyGpuLandingEnabled() || !request.hasTitleAddress) {
-        return false;
-    }
-    if (request.cpuReadback || request.gpuWrite) {
-        return false;
-    }
-    constexpr D3D12_RESOURCE_FLAGS kGpuWriteFlags =
-        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
-        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
-        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    return (request.flags & kGpuWriteFlags) == 0;
-}
-
 uint64_t ComputeDynamicDirectGpuUploadLimit(uint64_t availableLocalUploadHeadroomBytes) noexcept {
     if (availableLocalUploadHeadroomBytes == 0) {
         return 0;
@@ -754,31 +740,6 @@ bool IsLazyGpuLandingEnabled() noexcept {
     return s_enabled;
 }
 
-bool IsScarlettResourceGpuWriteDomain(const ScarlettResourcePlacementRequest& request) noexcept {
-    const ScarlettXMemSemantics xmemSem = DecodeScarlettXMemSemantics(request.xmem);
-    bool requestedUpload = false;
-    bool requestedReadback = false;
-    InterpretRequestedHeapProperties(request, requestedUpload, requestedReadback);
-    const bool isBuffer = (request.dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
-    const bool isRtOrDs =
-        (request.flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
-                          D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
-    const bool effectiveGpuWrite =
-        request.gpuWrite || isRtOrDs ||
-        ((request.flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0);
-    const bool effectiveCpuReadback = request.cpuReadback || requestedReadback;
-    const bool xmemImpliesCpuUpload =
-        isBuffer && !effectiveGpuWrite && !effectiveCpuReadback && !xmemSem.cpuReadOnly &&
-        xmemSem.cpuWriteCombine && (xmemSem.gpuReadOnlyKnown || xmemSem.isStandardBandwidth);
-    const bool effectiveCpuWriteFrequent =
-        request.cpuWriteFrequent || requestedUpload || xmemImpliesCpuUpload;
-    const MemoryUse use = ClassifyScarlettResourceUseEffective(
-        request, effectiveCpuWriteFrequent, effectiveCpuReadback);
-    return use == MemoryUse::ComputeOutput ||
-           use == MemoryUse::RenderTarget ||
-           use == MemoryUse::DepthStencil;
-}
-
 ScarlettPlacementDecision DecideScarlettResourcePlacement(
     const ScarlettResourcePlacementRequest& request,
     const ScarlettPlacementEnvironment& env) noexcept {
@@ -832,7 +793,6 @@ ScarlettPlacementDecision DecideScarlettResourcePlacement(
         decision.initialState = initialState;
         decision.allowCpuReadback = allowCpuReadback;
         decision.requiresStagingCopy = requiresStaging;
-        decision.placement.deferGpuLanding = false;
         return decision;
     };
     const auto makeInPlaceHeap = [&](bool writeCombined) noexcept {
@@ -898,7 +858,6 @@ ScarlettPlacementDecision DecideScarlettResourcePlacement(
         decision.placement.trackCpuDirtyPages = false;
         decision.allowCpuReadback = false;
         decision.requiresStagingCopy = false;
-        decision.placement.deferGpuLanding = ShouldDeferScarlettResourceLanding(request);
         return decision;
     }
 
@@ -996,8 +955,6 @@ ScarlettPlacementDecision DecideScarlettResourcePlacement(
         if (isRtOrDs || decision.preferL1ForGpuOptimalBandwidth) {
             if (request.localVramBudgetExhausted && !request.nonLocalUnderPressure) {
                 spillToSharedL0();
-            } else if (request.localVramUnderPressure) {
-                decision.shouldReclaimL1 = true;
             }
         } else {
             const bool prefersNonLocalSize =
@@ -1012,7 +969,6 @@ ScarlettPlacementDecision DecideScarlettResourcePlacement(
         }
     }
 
-    decision.placement.deferGpuLanding = ShouldDeferScarlettResourceLanding(request);
     return decision;
 }
 
