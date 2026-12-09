@@ -1837,22 +1837,6 @@ ScarlettTranslatedPageDirectory::BuildBindingForHeap(ID3D12DescriptorHeap* visib
     return impl_->BuildBindingForHeapLocked(visibleHeap);
 }
 
-bool ScarlettTranslatedPageDirectory::LookupPageEntry(
-    uint64_t pageIndex,
-    translated_shader_cache::PageDirectoryEntry& outEntry) const noexcept
-{
-    outEntry = {};
-    if (!impl_ || pageIndex >= kDirectoryPages) {
-        return false;
-    }
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    if (!impl_->initialized || !impl_->directoryShadow) {
-        return false;
-    }
-    outEntry = impl_->directoryShadow[pageIndex];
-    return translated_shader_cache::DecodePageDirectoryCopyIndex(outEntry.copyIndexAndFlags) != 0u;
-}
-
 ScarlettTranslatedPageDirectory::Stats ScarlettTranslatedPageDirectory::SnapshotStats() const noexcept
 {
     Stats s{};
@@ -1950,20 +1934,6 @@ ID3D12Resource* ScarlettTranslatedPageDirectory::DirectoryGpuResource() const no
         return nullptr;
     }
     return impl_->directoryGpuResourceAtomic.load(std::memory_order_acquire);
-}
-
-Microsoft::WRL::ComPtr<ID3D12Resource>
-ScarlettTranslatedPageDirectory::QueryArenaResource(uint64_t pageIndex) const noexcept
-{
-    if (!impl_) {
-        return {};
-    }
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    const auto it = impl_->heldArenaPages.find(pageIndex);
-    if (it == impl_->heldArenaPages.end()) {
-        return {};
-    }
-    return impl_->arenas[it->second.arenaIndex].gpuBuffer;
 }
 
 ID3D12Resource* ScarlettTranslatedPageDirectory::FaultResource() const noexcept

@@ -374,19 +374,10 @@ public:
     // retirement while earlier submitted consumers retain nativeLifetime.
     bool UnregisterTitleBuffer(ID3D12Resource* nativeBuffer) noexcept;
 
-    bool MapPage(uint64_t pageIndex, bool allowArenaFallback = true) noexcept;
     // Verify that the shader's entire byte range names this exact native
     // resource, not an arena alias or an overlapping registered buffer.
     [[nodiscard]] bool IsWritableTitleBufferRange(uint64_t titleAddress, uint64_t byteLength,
         ID3D12Resource* nativeBuffer, uint64_t nativeOffset) const noexcept;
-    bool UnmapArenaPage(uint64_t pageIndex) noexcept;
-    // Release long-idle completely empty arenas, retaining one warm slab.
-    void TrimEmptyArenas(uint64_t frame) noexcept;
-
-    uint32_t RefreshArenaPages(
-        uint64_t firstPage,
-        uint64_t endPageExclusive,
-        uint64_t frameIndex) noexcept;
 
     // Prepared under the queue submission serializer. Its buffers finish in
     // COMMON, allowing it to share a native submission with the first consumer.
@@ -427,10 +418,6 @@ public:
     [[nodiscard]] translated_shader_cache::TranslatedPageDirectoryBinding PrepareForDispatch(
         const DispatchPrepareRequest& req) noexcept;
 
-    [[nodiscard]] bool LookupPageEntry(
-        uint64_t pageIndex,
-        translated_shader_cache::PageDirectoryEntry& outEntry) const noexcept;
-
     [[nodiscard]] Stats SnapshotStats() const noexcept;
 
     [[nodiscard]] ID3D12Resource* DirectoryGpuResource() const noexcept;
@@ -438,8 +425,6 @@ public:
 
 private:
     friend struct PageDirectoryTestAccess;
-    [[nodiscard]] Microsoft::WRL::ComPtr<ID3D12Resource> QueryArenaResource(
-        uint64_t pageIndex) const noexcept;
 
     struct Impl;
     std::unique_ptr<Impl> impl_;

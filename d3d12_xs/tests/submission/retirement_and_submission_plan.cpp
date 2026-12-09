@@ -1,4 +1,5 @@
 #include "../integration/uma_coherency_common.h"
+#include "../../memory/page_directory_test_access.h"
 
 // Behavioral coverage: native backing & slot/arena submission retirement,
 // deferred UMA prologue across lists and queues, device teardown COM cache
@@ -135,20 +136,20 @@ int RunNativeBackingRetirement()
         "concurrent cleanup excludes only the retiring native registration")) return 1;
     translated_shader_cache::PageDirectoryEntry oldEntry{}, survivorEntry{};
     const UINT64 pageBytes = ScarlettTranslatedPageDirectory::kPageBytes;
-    if (!check(!directory->LookupPageEntry(a / pageBytes, oldEntry) &&
-               directory->LookupPageEntry(b / pageBytes, survivorEntry) &&
+    if (!check(!PageDirectoryTestAccess::LookupPageEntry(*directory, a / pageBytes, oldEntry) &&
+               PageDirectoryTestAccess::LookupPageEntry(*directory, b / pageBytes, survivorEntry) &&
                directory->IsWritableTitleBufferRange(b, desc.Width, identity, 0),
         "retiring alias removed from page directory, surviving alias remains writable")) return 1;
     ComPtr<ID3D12Resource> rebound;
     if (!check(wrap(a, rebound) && directory->RegisterTitleBuffer(identity, a, desc.Width, true),
         "re-registration after cleanup")) return 1;
-    if (!check(directory->LookupPageEntry(a / pageBytes, oldEntry) &&
+    if (!check(PageDirectoryTestAccess::LookupPageEntry(*directory, a / pageBytes, oldEntry) &&
                oldEntry.copyIndexAndFlags == survivorEntry.copyIndexAndFlags &&
                oldEntry.byteOffsetInCopy == survivorEntry.byteOffsetInCopy,
         "rebound VA shares surviving raw UAV slot")) return 1;
     rebound.Reset();
-    if (!check(!directory->LookupPageEntry(a / pageBytes, oldEntry) &&
-               directory->LookupPageEntry(b / pageBytes, survivorEntry),
+    if (!check(!PageDirectoryTestAccess::LookupPageEntry(*directory, a / pageBytes, oldEntry) &&
+               PageDirectoryTestAccess::LookupPageEntry(*directory, b / pageBytes, survivorEntry),
         "rebound unlink leaves surviving raw UAV")) return 1;
     survivor.Reset();
     if (!check(directory->SnapshotStats().titleBufferCopyCount == 0,
@@ -419,7 +420,7 @@ int RunNativeSlotSubmissionRetirement(bool useArena = false)
     const UINT64 initialInternalBytes = budget->SnapshotStats().liveInternalL1Bytes;
     if (useArena) {
         for (UINT64 addr = va[0]; addr < va[0] + 2 * arenaBytes; addr += bytes)
-            if (!directory.MapPage(addr / bytes)) return 2;
+            if (!PageDirectoryTestAccess::MapPage(directory, addr / bytes)) return 2;
         if (!check(directory.SnapshotStats().arenaGpuBytes == 2 * arenaBytes,
                    "two real 16 MiB arena allocations")) return 1;
     }
@@ -453,7 +454,7 @@ int RunNativeSlotSubmissionRetirement(bool useArena = false)
     UINT indices[2]{};
     for (UINT i = 0; i < 2; ++i) {
         translated_shader_cache::PageDirectoryEntry entry{};
-        if (!directory.LookupPageEntry(va[i] / bytes, entry)) return 1;
+        if (!PageDirectoryTestAccess::LookupPageEntry(directory, va[i] / bytes, entry)) return 1;
         indices[i] = translated_shader_cache::DecodePageDirectoryCopyIndex(entry.copyIndexAndFlags);
         if (!indices[i]) return 1;
     }
@@ -505,7 +506,12 @@ int RunNativeSlotSubmissionRetirement(bool useArena = false)
     // Compare every byte of the large, multi-chunk upload (not only offset
     // zero of each slab used by the descriptor-retirement shader).
     ComPtr<ID3D12Resource> fullReadback, arenaSources[2];
+    ComPtr<ID3D12CommandAllocator> sweepAllocator;
+    ComPtr<ID3D12GraphicsCommandList> sweepList;
     if (useArena) {
+        if (FAILED(device->CreateCommandAllocator(qd.Type, IID_PPV_ARGS(&sweepAllocator))) ||
+            FAILED(device->CreateCommandList(
+                0, qd.Type, sweepAllocator.Get(), nullptr, IID_PPV_ARGS(&sweepList)))) return 2;
         if (!makeBuffer(D3D12_HEAP_TYPE_READBACK, 2 * arenaBytes, D3D12_RESOURCE_FLAG_NONE,
                         D3D12_RESOURCE_STATE_COPY_DEST, fullReadback)) return 2;
         for (UINT i = 0; i < 2; ++i) {
@@ -576,9 +582,17 @@ int RunNativeSlotSubmissionRetirement(bool useArena = false)
         // retired arena, just as for late shader-directory lookups.
         bool unmapped = true;
         for (UINT64 end = va[0] + 2 * arenaBytes; end > va[0]; end -= bytes)
-            unmapped &= directory.UnmapArenaPage((end - bytes) / bytes);
-        directory.TrimEmptyArenas(1);
-        directory.TrimEmptyArenas(61);
+            unmapped &= PageDirectoryTestAccess::UnmapArenaPage(directory, (end - bytes) / bytes);
+        // Run the production frame sweep on an independent recording list.
+        // Keep the previous consumer blocked behind its native queue fence.
+        Directory::DispatchPrepareRequest sweep{};
+        sweep.cmdList = sweepList.Get();
+        sweep.visibleHeap = heap.Get();
+        sweep.frameIndex = 1;
+        const bool firstSweepReady = directory.PrepareForDispatch(sweep).ready;
+        sweep.frameIndex = 61;
+        const bool secondSweepReady = directory.PrepareForDispatch(sweep).ready;
+        const bool sweepClosed = SUCCEEDED(sweepList->Close());
         const auto pending = directory.SnapshotStats();
         const bool retained = pending.arenaGpuBytes == arenaBytes &&
             pending.arenaRetiredGpuBytes == arenaBytes &&
@@ -587,9 +601,11 @@ int RunNativeSlotSubmissionRetirement(bool useArena = false)
         // while the old raw UAV consumer remains blocked.
         bool mappedWarm = true;
         for (UINT64 addr = va[0]; addr < va[0] + arenaBytes; addr += bytes)
-            mappedWarm &= directory.MapPage(addr / bytes);
-        const bool blocked = !directory.MapPage(va[1] / bytes);
+            mappedWarm &= PageDirectoryTestAccess::MapPage(directory, addr / bytes);
+        const bool blocked = !PageDirectoryTestAccess::MapPage(directory, va[1] / bytes);
         if (FAILED(gate->Signal(1)) || FAILED(signaled) || !wait(2)) return 1;
+        if (!check(firstSweepReady && secondSweepReady && sweepClosed,
+                   "normal frame sweep completed on the independent command list")) return 1;
         if (!check(unmapped && retained && mappedWarm && blocked,
                    "retired arena stays charged and its descriptor is not reused before fence")) return 1;
         if (FAILED(readback->Map(0, nullptr, &mapped))) return 2;
@@ -605,9 +621,9 @@ int RunNativeSlotSubmissionRetirement(bool useArena = false)
         // third index or leaving a stale/null raw UAV.
         constexpr UINT replacement = 0xaabbccddu;
         std::memcpy(reinterpret_cast<void*>(va[1]), &replacement, sizeof(replacement));
-        if (!directory.MapPage(va[1] / bytes)) return 1;
+        if (!PageDirectoryTestAccess::MapPage(directory, va[1] / bytes)) return 1;
         translated_shader_cache::PageDirectoryEntry newEntry{};
-        if (!check(directory.LookupPageEntry(va[1] / bytes, newEntry) &&
+        if (!check(PageDirectoryTestAccess::LookupPageEntry(directory, va[1] / bytes, newEntry) &&
                    translated_shader_cache::DecodePageDirectoryCopyIndex(newEntry.copyIndexAndFlags) == indices[1] &&
                    directory.SnapshotStats().copyCount == 2 &&
                    directory.SnapshotStats().arenaGpuBytes == 2 * arenaBytes,

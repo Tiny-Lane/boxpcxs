@@ -3362,76 +3362,8 @@ ScarlettTranslatedPageDirectory::Impl::PrepareForDispatchImpl(
 }
 
 // ============================================================================
-// Public Residency & Dispatch Preparation Entrypoints
+// Dispatch Preparation Entrypoint
 // ============================================================================
-
-bool ScarlettTranslatedPageDirectory::MapPage(uint64_t pageIndex, bool allowArenaFallback) noexcept
-try
-{
-    if (!impl_) {
-        return false;
-    }
-    std::unique_lock<std::mutex> lock(impl_->mutex);
-    return impl_->MapPageWithLock(lock, pageIndex, allowArenaFallback);
-}
-catch (...) {
-    return false;
-}
-
-bool ScarlettTranslatedPageDirectory::UnmapArenaPage(uint64_t pageIndex) noexcept
-try
-{
-    if (!impl_) {
-        return false;
-    }
-    Impl& m = *impl_;
-    std::lock_guard<std::mutex> lock(m.mutex);
-    if (!m.initialized || pageIndex >= kClampSentinelPage) {
-        return false;
-    }
-    return m.ReclaimArenaPageLocked(pageIndex);
-}
-catch (...) {
-    return false;
-}
-
-void ScarlettTranslatedPageDirectory::TrimEmptyArenas(uint64_t frame) noexcept
-{
-    if (!impl_) return;
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    impl_->TrimEmptyArenasLocked(frame);
-}
-
-uint32_t ScarlettTranslatedPageDirectory::RefreshArenaPages(
-    uint64_t firstPage,
-    uint64_t endPageExclusive,
-    uint64_t frameIndex) noexcept
-try
-{
-    if (!impl_ || firstPage >= endPageExclusive) {
-        return 0u;
-    }
-    Impl& m = *impl_;
-    std::unique_lock<std::mutex> lock(m.mutex);
-    if (!m.initialized || m.shuttingDown) {
-        return 0u;
-    }
-    const uint64_t clampedEnd = (std::min)(endPageExclusive, uint64_t{kClampSentinelPage});
-    if (firstPage >= clampedEnd) {
-        return 0u;
-    }
-    std::vector<uint64_t> pages;
-    pages.reserve(static_cast<size_t>((std::min)(clampedEnd - firstPage, uint64_t{256ull})));
-    for (uint64_t page = firstPage; page < clampedEnd; ++page) {
-        if (m.heldArenaPages.find(page) != m.heldArenaPages.end()) {
-            pages.push_back(page);
-        }
-    }
-    return m.RefreshArenaPagesBatch(lock, pages, frameIndex, false);
-}
-catch (...) {
-    return 0u;
-}
 
 translated_shader_cache::TranslatedPageDirectoryBinding
 ScarlettTranslatedPageDirectory::PrepareForDispatch(const DispatchPrepareRequest& req) noexcept
