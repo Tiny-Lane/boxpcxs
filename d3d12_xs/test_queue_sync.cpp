@@ -60,7 +60,7 @@ static bool TestTextureStateAndAliasEpoch(ID3D12Device& device)
     const D3D12_RESOURCE_DESC desc = pc_compat::test_fixtures::Texture2DDesc(
         16u, 16u, DXGI_FORMAT_R32_UINT, 2u, 1u, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
     const D3D12_HEAP_PROPERTIES heap = pc_compat::test_fixtures::HeapProps(D3D12_HEAP_TYPE_DEFAULT);
-    ComPtr<ID3D12Resource> source, other, twin, buffer;
+    ComPtr<ID3D12Resource> source, other, twin, otherTwin, buffer;
     ComPtr<ID3D12CommandAllocator> allocator;
     ComPtr<ID3D12GraphicsCommandList> list;
     ComPtr<ID3D12CommandQueue> queue;
@@ -79,6 +79,11 @@ static bool TestTextureStateAndAliasEpoch(ID3D12Device& device)
     D3D12_RESOURCE_DESC twinDesc{};
     if (!aliases.GetOrCreateTwin(&device, source.Get(), desc, DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
             twin, twinDesc)) return false;
+    if (!aliases.GetOrCreateTwin(&device, other.Get(), desc, DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+            otherTwin, twinDesc)) {
+        aliases.OnSourceDestroyed(source.Get());
+        return false;
+    }
     States states;
     const States::StateRequest start[]{{source.Get(), all, uav}, {other.Get(), all, copyDest}};
     bool ok = SUCCEEDED(states.EnsureBatch(*list.Get(), device, start)) && states.Epoch() == 1;
@@ -96,8 +101,10 @@ static bool TestTextureStateAndAliasEpoch(ID3D12Device& device)
     ok &= states.Lookup(other.Get()) == common && !states.IsTracked(other.Get()) && states.Epoch() == 4;
 
     std::vector<ComPtr<ID3D12Resource>> retained;
-    ID3D12Resource* const bound[]{twin.Get(), twin.Get()};
-    const auto sync = [&]() {
+    ID3D12Resource* const boundSource[]{twin.Get(), twin.Get()};
+    ID3D12Resource* const boundOther[]{otherTwin.Get(), otherTwin.Get()};
+    ID3D12Resource* const boundBoth[]{twin.Get(), otherTwin.Get()};
+    const auto sync = [&](ID3D12Resource* const (&bound)[2]) {
         return aliases.SyncBoundTwins(&device, list.Get(), 1, bound, 2, &retained,
             nullptr, 0, +[](void* ctx, ID3D12Resource* res, std::span<const D3D12_RESOURCE_STATES>& subs) noexcept {
                 const auto view = static_cast<States*>(ctx)->LookupStates(res);
@@ -106,9 +113,9 @@ static bool TestTextureStateAndAliasEpoch(ID3D12Device& device)
             }, &states);
     };
     auto& tracker = pc_compat::GpuWrittenResourceTracker::Instance();
-    ok &= sync() == 1 && sync() == 0;
-    const auto cleanEpoch = tracker.AliasWriteEpoch();
+    ok &= sync(boundSource) == 1 && sync(boundOther) == 1 && sync(boundBoth) == 0;
     const auto cleanSourceEpoch = tracker.QueryAliasWriteEpoch(source.Get());
+    const auto cleanOtherEpoch = tracker.QueryAliasWriteEpoch(other.Get());
     pc_compat::translated_shader_cache::TranslatedComputePlan plan{};
     plan.featureMask = pc_compat::translated_shader_cache::kFeatDirectHeap;
     auto& psv = plan.cs.psv0;
@@ -117,24 +124,32 @@ static bool TestTextureStateAndAliasEpoch(ID3D12Device& device)
     ok &= access.HasUnknownBufferWrites(false, false) && !access.HasUnknownTextureWrites(true, true);
     tracker.MarkWritten(buffer.Get(), 0ull, 16ull);
     ok &= tracker.QueryWriteEpoch(buffer.Get()) != 0ull;
-    ok &= tracker.AliasWriteEpoch() == cleanEpoch &&
-        tracker.QueryAliasWriteEpoch(source.Get()) == cleanSourceEpoch && sync() == 0;
+    ok &= tracker.QueryAliasWriteEpoch(source.Get()) == cleanSourceEpoch &&
+        tracker.QueryAliasWriteEpoch(other.Get()) == cleanOtherEpoch && sync(boundBoth) == 0;
     aliases.MarkSourceWritten(source.Get());
-    ok &= tracker.AliasWriteEpoch() > cleanEpoch;
+    const auto sourceOnlyEpoch = tracker.QueryWriteEpoch(source.Get());
+    ok &= sourceOnlyEpoch > cleanSourceEpoch && tracker.QueryAliasWriteEpoch(source.Get()) == sourceOnlyEpoch &&
+        tracker.QueryAliasWriteEpoch(other.Get()) == cleanOtherEpoch;
     ok &= tracker.QueryOwnership(source.Get()).ownership ==
         pc_compat::GpuWrittenResourceTracker::ResourceOwnership::CpuOwned;
-    ok &= sync() == 1 && sync() == 0;
+    ok &= sync(boundOther) == 0 && sync(boundSource) == 1 && sync(boundBoth) == 0;
+    aliases.MarkSourceWritten(other.Get());
+    const auto otherOnlyEpoch = tracker.QueryWriteEpoch(other.Get());
+    ok &= otherOnlyEpoch > sourceOnlyEpoch && tracker.QueryAliasWriteEpoch(other.Get()) == otherOnlyEpoch &&
+        tracker.QueryAliasWriteEpoch(source.Get()) == sourceOnlyEpoch;
+    ok &= sync(boundSource) == 0 && sync(boundOther) == 1 && sync(boundBoth) == 0;
     const auto before = tracker.GlobalWriteEpoch();
-    const auto beforeAliasWrite = tracker.AliasWriteEpoch();
     ok &= SUCCEEDED(states.Ensure(*list.Get(), device, *source.Get(), all, copyDest));
     tracker.MarkWritten(source.Get());
-    ok &= tracker.QueryWriteEpoch(source.Get()) == before + 1;
-    ok &= tracker.AliasWriteEpoch() > beforeAliasWrite && sync() == 1 && sync() == 0;
-    const auto beforeUnknown = tracker.AliasWriteEpoch();
+    const auto sourceWriteEpoch = tracker.QueryWriteEpoch(source.Get());
+    ok &= sourceWriteEpoch == before + 1 && tracker.QueryAliasWriteEpoch(source.Get()) == sourceWriteEpoch &&
+        sync(boundOther) == 0 && sync(boundSource) == 1 && sync(boundBoth) == 0;
+    const auto beforeUnknown = tracker.GlobalWriteEpoch();
     aliases.MarkAllActiveSourcesWritten();
-    ok &= tracker.AliasWriteEpoch() > beforeUnknown &&
-        tracker.QueryAliasWriteEpoch(source.Get()) > tracker.QueryWriteEpoch(source.Get()) &&
-        sync() == 1 && sync() == 0;
+    const auto unknownEpoch = tracker.QueryAliasWriteEpoch(source.Get());
+    ok &= unknownEpoch == beforeUnknown + 1 && tracker.QueryAliasWriteEpoch(other.Get()) == unknownEpoch &&
+        tracker.QueryWriteEpoch(source.Get()) == sourceWriteEpoch && tracker.QueryWriteEpoch(other.Get()) == otherOnlyEpoch &&
+        sync(boundBoth) == 2 && sync(boundBoth) == 0;
     ok &= states.Lookup(source.Get()) == copyDest;
 
     // Rebinding one mip must leave its copy state intact and release the other mip.
@@ -143,21 +158,38 @@ static bool TestTextureStateAndAliasEpoch(ID3D12Device& device)
     states.Restore(*list.Get(), keepMipZero);
     ok &= states.Lookup(source.Get(), 0u) == copySource && states.Lookup(source.Get(), 1u) == common;
     aliases.MarkSourceWritten(source.Get());
-    ok &= sync() == 1 && sync() == 0; // The next restore uses the tracker's original mixed states.
+    // The next restore uses the tracker's original mixed states.
+    ok &= sync(boundOther) == 0 && sync(boundSource) == 1 && sync(boundBoth) == 0;
 
     states.RestoreResource(*list.Get(), source.Get());
     states.Restore(*list.Get());
     ok &= states.Lookup(source.Get()) == common && !states.IsTracked(source.Get()) && states.Epoch() == 8;
     aliases.OnCommandListClosing(list.Get(), 1);
+    const auto lastSourceEpoch = tracker.QueryWriteEpoch(source.Get());
     aliases.OnSourceDestroyed(source.Get());
+    aliases.OnSourceDestroyed(other.Get());
     tracker.ForgetResource(source.Get());
     tracker.ForgetResource(buffer.Get());
+    // The detached source still has a live twin and must retain its write epoch.
+    ok &= lastSourceEpoch > unknownEpoch && tracker.QueryWriteEpoch(source.Get()) == lastSourceEpoch &&
+        tracker.QueryAliasWriteEpoch(source.Get()) == lastSourceEpoch;
     if (FAILED(list->Close())) return false;
     pc_compat::ScarlettCommandSubmission submission(queue.Get());
     ID3D12CommandList* lists[]{list.Get()};
     UINT64 marker = 0;
-    return SUCCEEDED(submission.Execute(1, lists, &marker)) &&
-        SUCCEEDED(submission.WaitForCompletion(marker)) && ok && device.GetDeviceRemovedReason() == S_OK;
+    if (FAILED(submission.Execute(1, lists, &marker)) ||
+        FAILED(submission.WaitForCompletion(marker)) || device.GetDeviceRemovedReason() != S_OK) return false;
+    retained.clear();
+    twin.Reset();
+    otherTwin.Reset();
+    // The last twin drops the forgotten source entry; retiring the other
+    // native drops only its own epoch. Both still observe unknown-write invalidation.
+    ok &= tracker.QueryWriteEpoch(source.Get()) == 0ull && tracker.QueryWriteEpoch(other.Get()) == otherOnlyEpoch &&
+        tracker.QueryAliasWriteEpoch(source.Get()) == unknownEpoch;
+    tracker.RetireNativeResource(other.Get());
+    return ok && tracker.QueryWriteEpoch(other.Get()) == 0ull &&
+        tracker.QueryAliasWriteEpoch(other.Get()) == unknownEpoch &&
+        tracker.QueryAliasWriteEpoch(source.Get()) == unknownEpoch;
 }
 
 static bool TestGpuOwnership(ID3D12Device& device)

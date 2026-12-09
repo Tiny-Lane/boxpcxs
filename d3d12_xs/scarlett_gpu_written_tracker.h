@@ -301,12 +301,6 @@ public:
         auto previous = unknownWriteEpoch_.load(std::memory_order_relaxed);
         while (previous < epoch && !unknownWriteEpoch_.compare_exchange_weak(
                    previous, epoch, std::memory_order_release, std::memory_order_relaxed)) {}
-        aliasWriteEpoch_.fetch_add(1ull, std::memory_order_release);
-    }
-
-    [[nodiscard]] uint64_t AliasWriteEpoch() const noexcept
-    {
-        return aliasWriteEpoch_.load(std::memory_order_acquire);
     }
 
     [[nodiscard]] uint64_t GlobalWriteEpoch() const noexcept
@@ -1000,8 +994,6 @@ public:
         if (it != shard.entries.end()) {
             if (it->second.wholeResource || !it->second.ranges.empty())
                 cpuReclaimEpoch_.fetch_add(1ull, std::memory_order_release);
-            if (it->second.aliasSource)
-                aliasWriteEpoch_.fetch_add(1ull, std::memory_order_release);
             EraseEntryLocked(shard, it);
             shard.writeEpoch.fetch_add(1ull, std::memory_order_release);
         }
@@ -1282,9 +1274,6 @@ private:
         uint64_t prev = entry.writeEpoch.load(std::memory_order_relaxed);
         while (prev < newEpoch && !entry.writeEpoch.compare_exchange_weak(
                    prev, newEpoch, std::memory_order_release, std::memory_order_relaxed)) {}
-        if (entry.aliasSource) {
-            aliasWriteEpoch_.fetch_add(1ull, std::memory_order_release);
-        }
     }
 
     static bool SubtractRange(std::vector<ByteRange>& ranges, UINT64 begin, UINT64 end)
@@ -1327,7 +1316,6 @@ private:
     std::atomic<uint64_t> globalWriteEpoch_{0ull};
     uint8_t globalWriteEpochPad1_[56]{};
     std::atomic<uint64_t> unknownWriteEpoch_{0ull};
-    std::atomic<uint64_t> aliasWriteEpoch_{0ull};
     std::atomic<uint64_t> cpuReclaimEpoch_{0ull};
 };
 
