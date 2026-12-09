@@ -1390,6 +1390,155 @@ struct ScarlettCommandList {
     std::vector<ComPtr<pc_compat::ScarlettDescriptorBridge::DynamicTableLease>> dynamicTableLeases;
     std::vector<ID3D12Resource*> mappedTexReadbackWrites;
     UINT64 dynamicTableLeasesGeneration = 0ull;
+    // Pointer-to-first-index map for large recordings. It is built lazily at
+    // the hash threshold and validated against the vector size on every
+    // unique append, so producers that still append directly are absorbed by
+    // a rebuild instead of leaving a stale index.
+    std::unordered_map<const pc_compat::ScarlettDescriptorBridge::DynamicTableLease*, UINT>
+        dynamicTableLeaseIndex;
+    bool dynamicTableLeaseIndexActive = false;
+    std::size_t dynamicTableLeaseIndexedSize = 0u;
+
+    void ClearDynamicTableLeaseIndex() noexcept
+    {
+        if (dynamicTableLeaseIndex.bucket_count() > 512u) {
+            decltype(dynamicTableLeaseIndex){}.swap(dynamicTableLeaseIndex);
+        } else {
+            dynamicTableLeaseIndex.clear();
+        }
+        dynamicTableLeaseIndexActive = false;
+        dynamicTableLeaseIndexedSize = 0u;
+    }
+
+    bool RebuildDynamicTableLeaseIndex() noexcept
+    {
+        try {
+            dynamicTableLeaseIndex.clear();
+            dynamicTableLeaseIndex.reserve(dynamicTableLeases.size());
+            for (std::size_t i = 0u; i < dynamicTableLeases.size(); ++i) {
+                const auto* const leasePtr = dynamicTableLeases[i].Get();
+                if (leasePtr &&
+                    dynamicTableLeaseIndex.find(leasePtr) == dynamicTableLeaseIndex.end()) {
+                    dynamicTableLeaseIndex.emplace(leasePtr, static_cast<UINT>(i));
+                }
+            }
+        } catch (...) {
+            ClearDynamicTableLeaseIndex();
+            return false;
+        }
+        dynamicTableLeaseIndexActive = true;
+        dynamicTableLeaseIndexedSize = dynamicTableLeases.size();
+        return true;
+    }
+
+    // Unique append for the current recording generation. Identity is the
+    // lease object pointer only: distinct lease objects are never merged,
+    // even when they describe the same table. Returns the existing index
+    // for a duplicate, UINT_MAX for a null lease or allocation failure.
+    UINT AppendDynamicTableLeaseUnique(
+        ComPtr<pc_compat::ScarlettDescriptorBridge::DynamicTableLease> lease) noexcept
+    {
+        PrepareDynamicTableLeases();
+        if (!lease) {
+            return UINT_MAX;
+        }
+        const auto* const leasePtr = lease.Get();
+        const auto findLinear = [&]() noexcept -> UINT {
+            for (std::size_t i = 0u; i < dynamicTableLeases.size(); ++i) {
+                if (dynamicTableLeases[i].Get() == leasePtr) {
+                    return static_cast<UINT>(i);
+                }
+            }
+            return UINT_MAX;
+        };
+        if (dynamicTableLeaseIndexActive &&
+            dynamicTableLeaseIndexedSize != dynamicTableLeases.size()) {
+            ClearDynamicTableLeaseIndex();
+        }
+        constexpr std::size_t kDynamicTableLeaseHashThreshold = 64u;
+        if (!dynamicTableLeaseIndexActive &&
+            dynamicTableLeases.size() < kDynamicTableLeaseHashThreshold) {
+            if (const UINT existing = findLinear(); existing != UINT_MAX) {
+                return existing;
+            }
+        } else {
+            if (!dynamicTableLeaseIndexActive && !RebuildDynamicTableLeaseIndex()) {
+                if (const UINT existing = findLinear(); existing != UINT_MAX) {
+                    return existing;
+                }
+            }
+            if (dynamicTableLeaseIndexActive) {
+                const auto it = dynamicTableLeaseIndex.find(leasePtr);
+                if (it != dynamicTableLeaseIndex.end()) {
+                    if (it->second < dynamicTableLeases.size() &&
+                        dynamicTableLeases[it->second].Get() == leasePtr) {
+                        return it->second;
+                    }
+                    ClearDynamicTableLeaseIndex();
+                    if (const UINT existing = findLinear(); existing != UINT_MAX) {
+                        return existing;
+                    }
+                } else if (dynamicTableLeases.size() <= 512u) {
+                    // A same-size external rollback-plus-append can leave a
+                    // stale entry for a different pointer; recheck linearly
+                    // at this scale instead of trusting the miss.
+                    if (const UINT existing = findLinear(); existing != UINT_MAX) {
+                        ClearDynamicTableLeaseIndex();
+                        return existing;
+                    }
+                }
+            }
+        }
+        if (dynamicTableLeases.size() >= UINT_MAX) {
+            return UINT_MAX;
+        }
+        const auto newIndex = static_cast<UINT>(dynamicTableLeases.size());
+        try {
+            dynamicTableLeases.push_back(std::move(lease));
+        } catch (...) {
+            return UINT_MAX;
+        }
+        if (dynamicTableLeaseIndexActive) {
+            try {
+                dynamicTableLeaseIndex.emplace(leasePtr, newIndex);
+                dynamicTableLeaseIndexedSize = dynamicTableLeases.size();
+            } catch (...) {
+                ClearDynamicTableLeaseIndex();
+            }
+        }
+        return newIndex;
+    }
+
+    void RollbackDynamicTableLeases(std::size_t count) noexcept
+    {
+        if (count == dynamicTableLeases.size()) {
+            return;
+        }
+        ClearDynamicTableLeaseIndex();
+        try {
+            dynamicTableLeases.resize(count);
+        } catch (...) {
+        }
+    }
+
+    // Sealed-prefix split: the destination inherits the leases, their index,
+    // and the generation stamp; this list keeps its generation stamp.
+    void TransferDynamicTableLeasesTo(ScarlettCommandList& destination) noexcept
+    {
+        destination.dynamicTableLeases.swap(dynamicTableLeases);
+        destination.dynamicTableLeaseIndex.swap(dynamicTableLeaseIndex);
+        std::swap(destination.dynamicTableLeaseIndexActive, dynamicTableLeaseIndexActive);
+        std::swap(destination.dynamicTableLeaseIndexedSize, dynamicTableLeaseIndexedSize);
+        destination.dynamicTableLeasesGeneration = dynamicTableLeasesGeneration;
+    }
+
+    void DetachDynamicTableLeases(
+        std::vector<ComPtr<pc_compat::ScarlettDescriptorBridge::DynamicTableLease>>& out) noexcept
+    {
+        out.swap(dynamicTableLeases);
+        ClearDynamicTableLeaseIndex();
+        dynamicTableLeasesGeneration = 0ull;
+    }
 
     // All descriptor producers share the recording's lease owner. Queue
     // submission and sealed prefixes retain these same leases until retirement.
@@ -1401,6 +1550,7 @@ struct ScarlettCommandList {
             } else {
                 dynamicTableLeases.clear();
             }
+            ClearDynamicTableLeaseIndex();
             if (mappedTexReadbackWrites.capacity() > 64u) {
                 decltype(mappedTexReadbackWrites){}.swap(mappedTexReadbackWrites);
             } else {

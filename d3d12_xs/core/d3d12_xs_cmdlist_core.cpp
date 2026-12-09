@@ -991,8 +991,7 @@ void SwapAndReleaseClosedListLeases(
         auto* const self = static_cast<ScarlettCommandList*>(*listPtr);
         auto* const side = static_cast<CommandListCoreSideState*>(*sidePtr);
         if (*active && self && self->closed && self->recordingGeneration == generation) {
-            releasedLeases.swap(self->dynamicTableLeases);
-            self->dynamicTableLeasesGeneration = 0ull;
+            self->DetachDynamicTableLeases(releasedLeases);
             releasedPrefixes.swap(self->recordingPrefixes);
             releasedTransfers.swap(self->transferResources);
             releasedClearResources.swap(self->clearResources);
@@ -1365,6 +1364,9 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
             self->computeRecording.AppendSubmissionObjects(objects);
             AppendRecordedSideSubmissionObjects(self, objects);
             if (self->dynamicTableLeasesGeneration == self->recordingGeneration) {
+                // Cold-path dedup retained until every producer uses
+                // AppendDynamicTableLeaseUnique; producers outside this
+                // migration may still repeat a lease pointer in the vector.
                 for (size_t leaseIdx = 0u; leaseIdx < self->dynamicTableLeases.size(); ++leaseIdx) {
                     const auto& table = self->dynamicTableLeases[leaseIdx];
                     if (!table) {
@@ -2476,8 +2478,7 @@ HRESULT SealValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& sid
         self->computeRecording.MoveSegmentReferencesTo(prefix->computeRecording);
         // Keep typed access to the immutable table slices so submission can
         // collect physical leases for their resources and UAV counters.
-        prefix->dynamicTableLeases.swap(self->dynamicTableLeases);
-        prefix->dynamicTableLeasesGeneration = self->dynamicTableLeasesGeneration;
+        self->TransferDynamicTableLeasesTo(*prefix);
         side.activeQueryResolved = false;
         side.activeQuerySlot = UINT32_MAX;
         side.activeQueryPool = nullptr;
