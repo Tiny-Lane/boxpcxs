@@ -90,7 +90,37 @@ LARP 参考 `9b3d8db`。实机已见 Device Hung 和室内两相亮度，源码�
 - CPU completion 的 TLS 快查先验证地址严格小于区间末端，再检查完整 8 字节。外部 `VirtualProtect`、remap 和 RO guard 实际流程 `c06-concurrent-remap-and-virtual-protect` 通过。XMem COMMIT 页的底层读写权限和完成线程同 TLS 缓存的交叉场景仍归 C06。
 - 修订后的完整 Strict 为 301/301，四个 R66/R67 定向用例加 C06 为 5/5。补充跑 60 帧 FSR Off Demo，省略磁盘 PSO 目录和配置路径，结构化十类错误为零，终帧摘要与基线一致，运行目录未生成 PSO/config 文件。此次样本用于功能与落点验证。 [严格门禁](../../../vicebox/runner/build/boxpcxs_audit_finish_20261209/strict.log) · [定向回归](../../../vicebox/runner/build/boxpcxs_audit_finish_20261209/targeted.log) · [无盘运行](../../../vicebox/runner/build/boxpcxs_audit_finish_20261209/memory-only/host/result.json)
 
+#### 2026-12-09 渲染收尾回归
+
+完整 Strict **305/305**，GPU、XMem 和 SDK 均为必需，零失败、跳过或阻塞。D3D12 DLL 的静态导入仍为 USER32 与 KERNEL32。独立 FFX shim、原生 Pass Probe 和 11 个解析器测试通过。 [Strict](../../../vicebox/runner/build/render_rework_20261209/strict-verified.log) · [FFX](../../../vicebox/runner/build/render_rework_20261209/candidate-ffx.log) · [原生采集](../../../vicebox/runner/build/render_rework_20261209/test_pass_probe_rtv_mip_gpu.log)
+
+| 状态 | 已修行为与独立验证 |
+| --- | --- |
+| 已修 Q7 | 描述符及录制表保留真实稀疏后备区间和退休标记。中页撤销后拒绝旧录制重放，在途由原 fence 保活。`q7-sparse-backing-middle-page-unmap` 覆盖真实 XMem 映射、相邻视图和重绑。 |
+| 已修 C03 | CPU 查询镜像使用独立原生 Resolve，两个 Discard 入口保留原锁存谓词。谓词切换结束可追加的间接参数准备批次。`projected-query` 和 `predicated_indirect_clamp_gpu` 验证后续原生命令与新旧谓词。 |
+| 已修 Occlusion | 活动遮挡查询期间通过 compute 打包与整 plane 复制回写 D24，保留 stencil。两次真实全屏标题绘制夹在回写两侧仍给出普通/二值 512/1。仅内部回写给出 0/0。Pipeline statistics 的内部工作计量单独待查。 |
+| 已修 C04 | NeutralGray、mip overlap、Copy Ahead 与 Detile 的退役等待真实尾 fence。补发失败、未完成及超时保留 GPU 所用对象。已确认提交的 overlap 不触发可能竞争的全量写入。`uma-copy-partial-completion` 与 `mip-overlap-copy` 通过。 |
+| 已修 C06 | 按已确认纹理状态录制和恢复回读，提交后消费读回版本。Timestamp 提交保留状态衰减所需的列表组边界。显式 UAV、3D 与延后重试的 GPU 用例通过；外部不透明命令和 split 时间点的全链路覆盖仍有空间。 |
+| 已修 C09 / PSO | 同原生设备共享 HWRT 与 PSO 编译/预热状态，最后包装器退出才清理。两个实际包装器间的 TLAS/BLAS 与 PSO 回归通过，菜单测试覆盖旧通知和并发 Arm/Disarm。 |
+| 已修 L6 | FSR Off shader-visible descriptor pair 随录制与每次队列提交保活。66 次 GPU 派发含直写、scratch、context 先销毁与闭合列表重放。raw 客户端保留资源到完成，配对描述符至 context 销毁。 |
+| 已修 P11/P14、F1 HDR10、Studio G22 | 输出能力/白电平 CPU 对照通过。原生 D3D12 像素回归覆盖 F1 线性光域 PQ 混合和 Studio RGB 两层独立展开。物理 HDR 跨屏仍未验收。HDR10 可见 F1 增加一次复制和一次合成，4K 临时资源约 95 MiB，随 fence 退休。 |
+| 已接入 PROBE-Small | 原生测试逐字节验证 1×1、RGB9E5、D24/S8、R32_UINT 数组层和 3D 切片，真实游戏按提交与 fence 归因。当前已确认的 R32_FLOAT 小 UAV 样本来自 HiZ，曝光生产者仍待捕获。 |
+
+确定性 Release Voxel Demo 使用同一 PCSH Pack，XSS/FSR Off，960×540，60 帧 × 4 dispatches。PC、冷、热三个运行全部通过，19,260 Draw、4,440 cluster dispatch、1,920 indirect 均一致。BoxPCXS 冷热帧时中位数为 9.769/9.605 ms，P95 为 13.277/13.319 ms。各自终帧 518,400 像素一致，PC 对照的差异仍为 3,921 像素，其中 1 像素误差超过 10。单轮样本用于功能回归，不将帧时差归因给某项补丁。 [Demo 报告](../../../vicebox/runner/build/render_rework_20261209/deterministic-demo/20261209-183001-203/report.md)
+
 ### 2026-12-09 清理复验后启动的正确性修复
+
+#### 冻结基线的连续实机帧与 DRED
+
+- 基线使用 BoxPCXS `96845d8`，XSS、FSR Off、原有 Shader Pack 和私有运行目录。Compute 1,034/1,034 和 Graphics 1,322/1,322 均命中缓存，菜单门禁在 84.3 秒放行。配置、DLL 和 Shader Pack 的指纹见基线清单。 [启动清单](../../../vicebox/runner/build/render_rework_20261209/baseline-manifest.json) · [预热与报告](../../../vicebox/runner/build/render_rework_20261209/baseline-runner.log)
+- 固定构图的真实 Present 7433–7436（场景序号 110–113）复现室内暗、亮、暗、亮。640×360 预览按左侧室内墙采样，P0 亮度均值依次为 **18.919、71.145、15.998、68.923**，同一画面窗外参考区域为 209.961、208.711、211.431、210.362。P1 对应区域 RGB 为零，P2 均值与 P0 相同。 [连续帧与 fence 记录](../../../vicebox/runner/build/render_rework_20261209/baseline-pass/capture_f0110.txt) · [区域统计](../../../vicebox/runner/build/render_rework_20261209/baseline-roi.csv)
+- 同一室内墙在场景 110/111 的 Off 输入为 8.377/59.167，输出为 8.372/59.168。两帧的输入资源相同（`0x8207127cb0`，subresource 0），同一 Direct 队列分别在 fence 39578、39607 提交对应读回并确认完成。场景 112 的两次外部派发有不同提交标记，按 frame token 匹配后只比较属于本帧的读回。场景 111→112 的同区域 G-buffer 颜色基本稳定，两个亮度相位最迟在 Off 缩放输入处已经形成。后续以候选版选择按状态可安全回读的小型 UAV 和 HDR producer，区分暗部光照、曝光和复用资源的写入顺序。 [场景 110](../../../vicebox/runner/build/render_rework_20261209/baseline-pass/pass_probe_f0110.txt) · [场景 111](../../../vicebox/runner/build/render_rework_20261209/baseline-pass/pass_probe_f0111.txt) · [场景 112](../../../vicebox/runner/build/render_rework_20261209/baseline-pass/pass_probe_f0112.txt) · [阶段对照图](../../../vicebox/runner/build/render_rework_20261209/baseline-stage-contact.png)
+- 本轮同时复现 `DXGI_ERROR_DEVICE_HUNG`。应用首次报错时已提交 7,439 次 Present、116 个 3D 帧。DRED 标记 Direct 队列 `0x800147F520` 上列表 `0x82499002B0` 尚未完成，`lastVal=1896` 对应附近的 `ExecuteIndirect`。提交史匹配该列表的录制代次 152、提交 24907 和 fence 39759。DRED 无 page-fault VA，Windows 同一故障周期记 LiveKernelEvent 141。下一轮保留同步二进制 trace，继续按列表代次及资源事件匹配到具体间接参数和生产者。 [设备报错](../../../vicebox/runner/build/render_rework_20261209/baseline-game/telemetry.txt.device_fail.txt) · [DRED](../../../vicebox/runner/build/render_rework_20261209/baseline-game/telemetry.txt.dred.txt) · [Windows 事件](../../../vicebox/runner/build/render_rework_20261209/baseline-windows-events.txt)
+
+#### 同 Shader Pack 的候选游戏复验
+
+- 候选 D3D12 DLL `D20B91D8…`、FFX loader `7DB5472D…` 使用相同 Shader Pack、XSS 和 FSR Off，Compute/Graphics 独立完成预热。370.016 秒结束，`timeout_ok`，计时 118 个 3D 帧，321,695 次 G-buffer draw，录制与关闭失败各 0，未报应用设备移除。冻结版为 116 个 3D 帧和 272,302 次 G-buffer draw，镜头与输入执行时间有差异。本轮无挂起是一次复验结果，C01 继续开放。 [候选指纹](../../../vicebox/runner/build/render_rework_20261209/candidate-fingerprint.json) · [候选报告](../../../vicebox/runner/build/render_rework_20261209/candidate-game/playtest_report.json) · [候选同步环](../../../vicebox/runner/build/render_rework_20261209/candidate-game/telemetry.txt.sync.bin)
+- 候选在场景 111–113（真实 Present 7535–7537）仍复现同镜头室内暗、亮、暗。右侧墙/柜的 640×360 预览区域 `(478,128)–(610,227)`，Off 输入 9.89/30.60/9.82，Off 输出 9.91/30.70/9.84，P0 和 P2 区域均值均为 39.23/68.49/32.28。三帧外部输入输出均通过按提交标记和 fence 的严格配对。计算 probe 保存 16 个原始小纹理或 3D 切片，14 个通过同 Present、同队列配对。其余两个来自另一条队列，保留提交身份以查生产依赖。C05 下一步定位先于 Off 的 HDR 列表及其真实读入资源。 [候选场景 111](../../../vicebox/runner/build/render_rework_20261209/candidate-pass/pass_probe_f0111.txt) · [候选场景 112](../../../vicebox/runner/build/render_rework_20261209/candidate-pass/pass_probe_f0112.txt) · [候选场景 113](../../../vicebox/runner/build/render_rework_20261209/candidate-pass/pass_probe_f0113.txt)
 
 - C08 `ResolveSubresourceX`。同一 Scarlett vtable 用例在 `2056a1b` 旧 DLL 上证实异族 host 格式使 `Close` 返回 `S_OK`，录制没有完成 resolve。现用 `RecordFailure` 锁存并在 `Close` 返回 `DXGI_ERROR_UNSUPPORTED`，失败 list 不提交。同族 4× MSAA resolve 提交并逐像素读回，定向用例通过且 Debug Layer 零错误。RGB9E5 格式代换与 GDKX `ResolveSubresourceRegion` 仍按各自契约独立验收。 [旧 DLL 对照](../../../vicebox/runner/build/verify_boxpcxs_cleanup_2056a1b/c08-pre-fix-control.log) · [修复后定向验收](../../../vicebox/runner/build/verify_boxpcxs_cleanup_2056a1b/c08-targeted.log) · [修复后严格门禁](../../../vicebox/runner/build/verify_boxpcxs_cleanup_2056a1b/c08-strict.log)
 
