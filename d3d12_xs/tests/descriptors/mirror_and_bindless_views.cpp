@@ -4688,6 +4688,212 @@ int RunNativeViewCountsAndDeferredTexBake()
     return kTestRcPass;
 }
 
+struct DeferredTextureScheduleFixture {
+    using Bridge = ScarlettDescriptorBridge;
+    using Access = DescriptorBridgeTestAccess;
+
+    static constexpr UINT kSlots = 256u;
+    static constexpr UINT kLow = 1u;
+    static constexpr UINT kHigh = 65u;
+    static constexpr UINT kExtent = 512u;
+    static constexpr UINT kBackingBytes = kExtent * kExtent * 4u;
+
+    DirectQueueFixture gpu;
+    std::array<Bridge::CpuMirrorToken, kSlots> mirror{};
+    std::vector<std::byte> titleBytes;
+    std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 2> textures;
+    std::unique_ptr<Bridge> bridge;
+    std::unique_ptr<Bridge::Heap> heap;
+    bool remapDuringMaterialization = false;
+    bool remapped = false;
+
+    D3D12_RESOURCE_DESC TextureDesc() const noexcept
+    {
+        return {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0ull, kExtent, kExtent, 1u, 1u,
+            DXGI_FORMAT_R8G8B8A8_UNORM, {1u, 0u}, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_NONE};
+    }
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC ViewDesc() const noexcept
+    {
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+        srv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv.Texture2D.MipLevels = 1u;
+        return srv;
+    }
+
+    UINT64 TitleVa(UINT index) const noexcept
+    {
+        return reinterpret_cast<UINT64>(titleBytes.data() + index * kBackingBytes);
+    }
+
+    Bridge::DeferredUmaTexMirrorDesc DeferredDesc(UINT index) const noexcept
+    {
+        Bridge::DeferredUmaTexMirrorDesc desc{};
+        desc.titleAddr = TitleVa(index);
+        desc.backingBytes = kBackingBytes;
+        desc.scarlettDesc = TextureDesc();
+        desc.createFmt = desc.viewFmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.expectedDim = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        desc.viewDim = D3D12_SRV_DIMENSION_TEXTURE2D;
+        desc.width = desc.height = kExtent;
+        return desc;
+    }
+
+    bool Init()
+    {
+        if (!gpu.Init()) return false;
+        titleBytes.resize(2u * kBackingBytes, std::byte{1});
+        const auto desc = TextureDesc();
+        const D3D12_HEAP_PROPERTIES properties{
+            D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        for (auto& texture : textures) {
+            if (FAILED(gpu.device->CreateCommittedResource(
+                    &properties, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                    IID_PPV_ARGS(texture.GetAddressOf())))) {
+                return false;
+            }
+        }
+        bridge = std::make_unique<Bridge>(gpu.device.Get());
+        bridge->SetCpuCopyMirrorEnabled(true);
+        bridge->SetDeferredUmaTexMaterializeCallback(
+            [](void* context, const Bridge::DeferredUmaTexMirrorDesc& deferred, bool allowCreate,
+                Microsoft::WRL::ComPtr<ID3D12Resource>& resource,
+                D3D12_SHADER_RESOURCE_VIEW_DESC& srv) noexcept -> HRESULT {
+                auto& self = *static_cast<DeferredTextureScheduleFixture*>(context);
+                if (!allowCreate) return S_FALSE;
+                resource = self.textures[deferred.titleAddr == self.TitleVa(1u) ? 1u : 0u];
+                srv = self.ViewDesc();
+                if (self.remapDuringMaterialization) {
+                    // Change the backing after decode while the destination
+                    // still contains the same copied raw token.
+                    self.remapDuringMaterialization = false;
+                    self.remapped = true;
+                    self.bridge->NotifyRegistryVaMutated(0ull, 0ull, /*isClear=*/true);
+                }
+                return S_OK;
+            }, this);
+        Bridge::HeapOptions opts{};
+        const auto base = reinterpret_cast<UINT64>(mirror.data());
+        const UINT stride = static_cast<UINT>(sizeof(mirror[0]));
+        opts.xboxCpu = {base, stride};
+        opts.xboxGpu = {base, stride};
+        opts.mirrorXboxCpu = true;
+        const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kSlots, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+        return SUCCEEDED(bridge->CreateHeap(heapDesc, opts, heap)) && heap &&
+            heap->DirectVisibleCount() > kHigh + 1u;
+    }
+
+    bool HasTexture(UINT slot, ID3D12Resource* expected) const noexcept
+    {
+        Access::DirectSlotInspection result{};
+        return Access::InspectDirectVisibleSlot(*bridge, heap->NativeVisibleHeap(), slot, result) &&
+            result.resource.Get() == expected &&
+            (!expected || result.slotState == Access::DirectSlotInspection::kSlotStateNative);
+    }
+
+};
+
+int RunDeferredTextureScheduleResume()
+{
+    using Fixture = DeferredTextureScheduleFixture;
+    Fixture fx;
+    if (!fx.Init()) return ReturnTestBlocked("Deferred texture cursor fixture initialization failed");
+
+    // Both slots belong to the first L0 group, but to different dirty words.
+    // Non-priority RGBA8 textures use the single regular creation allowance.
+    constexpr UINT low = Fixture::kLow;
+    constexpr UINT high = Fixture::kHigh;
+    if (!Fixture::Access::InternTitleDeferredUmaTexToken(*fx.bridge, fx.DeferredDesc(0u), fx.mirror[low]) ||
+        !Fixture::Access::InternTitleDeferredUmaTexToken(*fx.bridge, fx.DeferredDesc(1u), fx.mirror[high])) {
+        return 1;
+    }
+    Fixture::Access::QueueDeferredTexture(*fx.heap, low);
+    Fixture::Access::QueueDeferredTexture(*fx.heap, high);
+    if (Fixture::Access::DrainDeferredTextures(*fx.bridge, *fx.heap, 1u) != 1u ||
+        !fx.HasTexture(low, fx.textures[0].Get()) || !fx.HasTexture(high, nullptr)) {
+        std::puts("FAIL: deferred texture drain did not leave the second dirty word queued");
+        return 1;
+    }
+    fx.mirror[low] = fx.mirror[high];
+    Fixture::Access::QueueDeferredTexture(*fx.heap, low);
+    if (Fixture::Access::DrainDeferredTextures(*fx.bridge, *fx.heap, 1u) != 1u ||
+        !fx.HasTexture(high, fx.textures[1].Get()) || !fx.HasTexture(low, fx.textures[0].Get()) ||
+        Fixture::Access::DrainDeferredTextures(*fx.bridge, *fx.heap, 1u) != 1u ||
+        !fx.HasTexture(low, fx.textures[1].Get())) {
+        std::puts("FAIL: deferred texture cursor skipped its saved word or failed to wrap");
+        return 1;
+    }
+
+    // Exercise the same cursor order on the readable-retry lane, in fresh slots.
+    fx.mirror[low + 1u] = fx.mirror[low];
+    fx.mirror[high + 1u] = fx.mirror[high];
+    Fixture::Access::QueueUnavailableDeferredTexture(*fx.heap, low + 1u);
+    Fixture::Access::QueueUnavailableDeferredTexture(*fx.heap, high + 1u);
+    if (Fixture::Access::PromoteReadableDeferredTextures(*fx.bridge, *fx.heap, 1u) != 1u ||
+        !Fixture::Access::TakeDeferredTexture(*fx.heap, low + 1u) ||
+        Fixture::Access::TakeDeferredTexture(*fx.heap, high + 1u)) {
+        std::puts("FAIL: deferred readable promotion did not stop after the first word");
+        return 1;
+    }
+    Fixture::Access::QueueUnavailableDeferredTexture(*fx.heap, low + 1u);
+    if (Fixture::Access::PromoteReadableDeferredTextures(*fx.bridge, *fx.heap, 1u) != 1u ||
+        !Fixture::Access::TakeDeferredTexture(*fx.heap, high + 1u) ||
+        Fixture::Access::TakeDeferredTexture(*fx.heap, low + 1u)) {
+        std::puts("FAIL: repeated low-word retries starved the saved readable word");
+        return 1;
+    }
+    return kTestRcPass;
+}
+
+int RunMirroredDeferredTextureRemapGuard()
+{
+    using Fixture = DeferredTextureScheduleFixture;
+    Fixture fx;
+    if (!fx.Init()) return ReturnTestBlocked("Deferred texture remap fixture initialization failed");
+    fx.bridge->SetPendingRawMaterializeCallback(
+        [](void* context, const Fixture::Bridge::PendingRawWriteRequest&, bool,
+           Fixture::Bridge::PendingRawMaterializeResult& result) noexcept {
+            const auto& self = *static_cast<Fixture*>(context);
+            result.ok = true;
+            result.isDeferredUmaTex = true;
+            result.deferredUmaTex = self.DeferredDesc(self.remapped ? 1u : 0u);
+            return true;
+        }, &fx);
+
+    // Seed a native destination view. Copy only the source's CPU mirror token
+    // to exercise the path whose destination has no local PendingRaw record.
+    constexpr UINT destination = Fixture::kHigh;
+    const auto resourceDesc = fx.TextureDesc();
+    const auto view = fx.ViewDesc();
+    if (FAILED(fx.bridge->CreateShaderResourceView(
+            fx.textures[1].Get(), &view, {reinterpret_cast<SIZE_T>(&fx.mirror[destination])})) ||
+        FAILED(fx.bridge->StagePendingRawWrite(
+            reinterpret_cast<SIZE_T>(&fx.mirror[0]), false, &resourceDesc,
+            static_cast<uint8_t>(sizeof(resourceDesc)), &view, static_cast<uint8_t>(sizeof(view)))) ||
+        !Fixture::Bridge::IsPendingRawToken(fx.mirror[0])) {
+        return 1;
+    }
+    fx.mirror[destination] = fx.mirror[0];
+    Fixture::Access::QueueDeferredTexture(*fx.heap, destination);
+    fx.remapDuringMaterialization = true;
+    if (Fixture::Access::DrainDeferredTextures(*fx.bridge, *fx.heap, 1u) != 0u ||
+        !fx.remapped || !fx.HasTexture(destination, fx.textures[1].Get()) ||
+        !fx.bridge->HasAnyShaderVisibleDeferredTexPending()) {
+        std::puts("FAIL: a copied deferred texture replaced the destination after its decode was invalidated");
+        return 1;
+    }
+    if (Fixture::Access::DrainDeferredTextures(*fx.bridge, *fx.heap, 1u) != 1u ||
+        !fx.HasTexture(destination, fx.textures[1].Get()) ||
+        !Fixture::Bridge::IsPendingRawToken(fx.mirror[destination])) {
+        std::puts("FAIL: copied deferred texture did not re-decode and publish its live backing");
+        return 1;
+    }
+    return kTestRcPass;
+}
+
 } // namespace
 
 void RegisterMirrorAndBindlessViewsCases(std::vector<pc_compat::test_runner::CaseSpec>& cases)
@@ -4779,6 +4985,14 @@ void RegisterMirrorAndBindlessViewsCases(std::vector<pc_compat::test_runner::Cas
         "native-view-counts-and-deferred-tex-bake", "descriptors", "mirror,textures", kDepGpu, true, true, false,
         "O(1) live native-view counts, unmap purge, ERROR_NOACCESS revival, >1024 bake drain, and scoped/high-VRAM bake filter",
         []() { return RunNativeViewCountsAndDeferredTexBake(); }));
+    cases.push_back(MakeCaseSpec(
+        "deferred-texture-schedule-resume", "descriptors", "mirror,textures", kDepGpu, true, true, false,
+        "Budgeted deferred texture drain resumes before wrapping to newly queued lower words",
+        &RunDeferredTextureScheduleResume));
+    cases.push_back(MakeCaseSpec(
+        "mirrored-deferred-texture-remap-guard", "descriptors", "mirror,textures", kDepGpu, true, true, false,
+        "Copied pending texture keeps its published view while materialization crosses a VA invalidation",
+        &RunMirroredDeferredTextureRemapGuard));
 }
 
 } // namespace pc_compat::uma_coherency_test

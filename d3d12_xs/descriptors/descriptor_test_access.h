@@ -117,6 +117,38 @@ struct DescriptorBridgeTestAccess {
         }
     }
 
+    static UINT DrainDeferredTextures(
+        const ScarlettDescriptorBridge& bridge, ScarlettDescriptorBridge::Heap& heap,
+        UINT maxCreates) noexcept
+    {
+        ScarlettDescriptorBridge::BridgeSharedLockGuard lock(bridge);
+        return bridge.DrainDeferredTexPendingLocked(heap, maxCreates, 0LL);
+    }
+
+    static UINT PromoteReadableDeferredTextures(
+        const ScarlettDescriptorBridge& bridge, ScarlettDescriptorBridge::Heap& heap,
+        UINT maxPromotes) noexcept
+    {
+        ScarlettDescriptorBridge::BridgeSharedLockGuard lock(bridge);
+        return bridge.PromoteReadableNoAccessDeferredTexLocked(heap, maxPromotes, 0LL);
+    }
+
+    static void QueueDeferredTexture(const ScarlettDescriptorBridge::Heap& heap, UINT slot) noexcept
+    {
+        heap.SetDeferredTexPending(slot);
+    }
+
+    static void QueueUnavailableDeferredTexture(const ScarlettDescriptorBridge::Heap& heap, UINT slot) noexcept
+    {
+        heap.SetDeferredTexNoAccess(slot);
+    }
+
+    static bool TakeDeferredTexture(const ScarlettDescriptorBridge::Heap& heap, UINT slot) noexcept
+    {
+        const uint64_t slotBit = uint64_t{1} << (slot & 63u);
+        return heap.ClaimDeferredTexPendingWord(slot >> 6u, slotBit) != 0ull;
+    }
+
     static constexpr uint32_t CpuMirrorShardCount() noexcept
     {
         return ScarlettDescriptorBridge::CpuMirrorRecordStore::kShardCount;

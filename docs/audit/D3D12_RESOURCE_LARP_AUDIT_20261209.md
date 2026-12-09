@@ -256,7 +256,7 @@ pwsh -NoProfile -File ./d3d12_xs/build.ps1 -SkipBuild -Gate strict
 
 **统一门禁。** 测试提交 `a32ee60`，叠加原工作区三处诊断源码。D3D12 DLL SHA-256 为 `d735ec0e9bc650f00d0374ccb8d46e88852fe24e474d54cd0d50ce0ca4e34ab4`，XMem DLL 为 `8e07cec23d06ad7f48c3ec4f3bf199daf9fadb987d43e224acdfbbafcee17f01`。Strict 在 GPU、XMem、SDK 均必需时 **315/315**，零失败、跳过或阻塞。另跑三项真实 GPU 回归 **3/3**，包括无效 AABB/保护页拒绝、合法投影 AABB、压实回读与谓词重放。独立 GDKX 261000 编译断言和完整 XMem 套件均通过。 [严格门禁](../../../vicebox/runner/build/larp_targeted_repairs_round2_20261209/round2-strict.log) · [DXR 与谓词](../../../vicebox/runner/build/larp_targeted_repairs_round2_20261209/round2-dxr-verified.log) · [SDK ABI](../../../vicebox/runner/build/larp_targeted_repairs_round2_20261209/round2-candidate-sdk-abi.log)
 
-**确定性图像。** Release XSS、FSR Off、960×540、60 帧 × 4 dispatches。PC 与 BoxPCXS 的冷、热结构化检查均通过。候选与第一轮相同目标的末帧 BMP 逐字节一致。此轮未运行真实游戏，室内光照和 Device Hung 延用原台账。 [PC 与冷热回放](../../../vicebox/runner/build/larp_targeted_repairs_round2_20261209/deterministic-demo/20261209-203315-275/report.json)
+**确定性图像。** Release XSS、FSR Off、960×540、60 帧 × 4 dispatches。PC 与 BoxPCXS 的冷、热结构化检查均通过。候选与第一轮相同目标的末帧 BMP 逐字节一致。 [PC 与冷热回放](../../../vicebox/runner/build/larp_targeted_repairs_round2_20261209/deterministic-demo/20261209-203315-275/report.json)
 
 **同负载配对计时。** 交替运行三组 Release A/B。A 使用第一轮验证的 D3D12 与 XMem DLL，B 使用本轮候选，其余二进制与 PCSH Pack 逐哈希一致。每组显式 FSR Off，候选与基线的 19,260 Draw、4,440 cluster dispatch、1,920 indirect 命令、361 个列表及描述符和 UMA 更新计数一致。六轮的冷、热共 12 次运行全部通过，所有末帧 BMP 完全相同。 [A/B 原始报告](../../../vicebox/runner/build/larp_targeted_repairs_round2_20261209/timing-ab)
 
@@ -269,6 +269,30 @@ pwsh -NoProfile -File ./d3d12_xs/build.ps1 -SkipBuild -Gate strict
 | 冷 / 热进程 Private Commit 采样峰值（MiB） | 515.93 / 435.10 | 508.73 / 428.65 |
 
 三组热运行 P95 的配对差为 −1.096、−2.426、−3.325 ms。采样窗口为每轮 54 个计时帧，数值反映两件兼容层二进制一起替换的结果。GPU 执行时间和 CPU 录制、提交各自统计。
+
+### 第二轮候选实机启动回归
+
+测试 `5213e4b` 台账中的候选二进制。真实游戏使用 XSS、FSR Off、1280×720 → 1920×1080、370 秒时限，启用 DRED 与同步诊断，开场过场开始时停止发送输入。三组分别复制同一份设置、存档和 PSO 种子，使用同一 SHA-256 为 `CAE0BCC38215F2443446D902615EF81120FF45D35C268A6CC37A61431494D50A` 的 Shader Pack。移除各自输出目录前缀后，设置和 Runner manifest 一致，其余 13 个运行时文件逐哈希一致。
+
+| D3D12 SHA-256 前缀 | XMem SHA-256 前缀 | 进程结果 | 3D 帧 |
+| --- | --- | --- | ---: |
+| `D735EC0E` | `8E07CEC2` | 菜单预热期间于 21.406 秒退出，`0x80000003`，Compute 712/1034、Graphics 0/256。 [报告](../../../vicebox/runner/build/larp_targeted_repairs_round2_20261209/game_verify_20261209/game/playtest_report.json) · [崩溃日志](../../../vicebox/runner/build/larp_targeted_repairs_round2_20261209/game_verify_20261209/game/telemetry.txt.crash.txt) | 0 |
+| `E32E4830` | `8E07CEC2` | Compute 1034/1034、Graphics 1323/1323。111.59 秒进入开场，370.015 秒按时结束（`timeout_ok`）。 [报告](../../../vicebox/runner/build/larp_targeted_repairs_round2_20261209/game_control_prev_d3d12_20261209/game/playtest_report.json) · [室内场景截图](../../../vicebox/runner/build/larp_targeted_repairs_round2_20261209/game_control_prev_d3d12_20261209/game/shot3d_0045.png) | 180 |
+| `D735EC0E` | `806C48F4` | 菜单预热期间于 20.187 秒复现相同断点，Compute 699/1034、Graphics 0/256。 [报告](../../../vicebox/runner/build/larp_targeted_repairs_round2_20261209/game_control_prev_xmem_20261209/game/playtest_report.json) · [崩溃日志](../../../vicebox/runner/build/larp_targeted_repairs_round2_20261209/game_control_prev_xmem_20261209/game/telemetry.txt.crash.txt) | 0 |
+
+两次崩溃均在首个自动输入前，游戏模块 RVA `0x2219650` 执行 `int3`，前一条指令为 `call [rax+0x30]`，首四个栈帧 RVA 一致。两次设备移除原因查询均返回 `S_OK`，已计数的录制和 `Close` 失败均为 0。回归随候选 `d3d12_xs.dll` 在两版 XMem 上复现，具体接口和触发条件仍待定位。复核时需取得该间接调用的实际目标、返回值及断点路径，并与旧 D3D12 同位置对照。
+
+旧 D3D12 对照的 3D Present 帧时中位数为 1,323.93 ms，P95 为 3,060.78 ms。采样 Private Commit 峰值为 16,631.45 MiB，工作集峰值为 16,009.56 MiB。新版没有 3D 样本，本次实机只能对照启动结果。室内光照、几何与既有 Device Hung 仍按原台账验收。 [运行时改造台账](D3D12_RUNTIME_REWORK_20261208.md)
+
+#### 菜单断点的分配差异
+
+断点前的 `0x4FAC3D7` 收到游戏分配函数返回的空指针。失败请求为 `0x3B000` 字节、`0x80` 对齐，发生在同一路径调用 `CreatePlacedResourceX1`（`0x428`）之前。无调试器的重复运行在新版失败前采到容量 1,339,031,552 字节、空闲 88,784 字节、最大连续空块 21,120 字节。旧版对照通过该窗口，采样峰值时仍有 51,693,328 字节空闲。 [断点寄存器与堆栈](../../../vicebox/runner/build/larp_runtime_followup_20261209/startup-trace-retry/debugger.log) · [新版池采样](../../../vicebox/runner/build/larp_runtime_followup_20261209/startup-allocator-new/allocator.jsonl) · [旧版池采样](../../../vicebox/runner/build/larp_runtime_followup_20261209/startup-allocator-old/allocator.jsonl)
+
+两版调试器跟踪各捕获 466 个分配查询、90 种输入。唯一不同的回包是 1920×1080、单采样、同时请求 RT / UAV 的 RGB9E5（格式 `0x43`）。标题从 Device8 `0x360` 取回大小，随后在同一池的相同起始偏移实占新版 `0x10E0000`、旧版 `0x800000`，差 8.875 MiB。修复保留对宿主 RT / UAV capability 和实际分配合法性的校验，为标题单采样 RGB9E5 返回打包格式的足迹。宿主纹理物化仍按其实际格式核算。 [新版查询与紧随的池分配](../../../vicebox/runner/build/larp_runtime_followup_20261209/alloc-query-new/debugger_query.log) · [旧版查询与紧随的池分配](../../../vicebox/runner/build/larp_runtime_followup_20261209/alloc-query-old/debugger_query.log) · [足迹计算](../../d3d12_xs/core/d3d12_xs_device.cpp) · [宿主实际预算](../../d3d12_xs/core/d3d12_xs_device_resources.cpp)
+
+#### 专项修复后的收尾
+
+RGB9E5 ABI 用例对旧候选读到 17,694,720 字节并失败，修复版在 0xC8 和 Device8 0x360 均返回 8,388,608 字节，0x360 单项 detail 一致。修复版实机 370.016 秒按时结束，200 个 3D 帧。相同本机门禁验证 D24S8 平面 0/1 足迹 39/60 的原生像素回读，0x80 普通与 0x2A8 Flags 入口均通过，错 plane 的 Close 返回 `E_INVALIDARG`。窗口比例 GPU 测试和同原生设备的 InfoQueue 回调生命周期测试均通过。 [旧 DLL ABI](../../../vicebox/runner/build/larp_runtime_followup_20261209/packed-hdr-old-abi.log) · [修复 ABI](../../../vicebox/runner/build/larp_runtime_followup_20261209/packed-hdr-fixed-abi.log) · [Strict 316/316](../../../vicebox/runner/build/larp_runtime_followup_20261209/strict-depth-twin.log) · [画面验收台账](D3D12_RUNTIME_REWORK_20261208.md#rgb9e5-启动修复与显示复验)
 
 ### 新增条目概要
 

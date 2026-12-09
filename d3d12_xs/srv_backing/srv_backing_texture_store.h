@@ -50,6 +50,8 @@ struct TextureContentKey {
     UINT allocatedBaseMip = 0u;
     uint64_t digestLo = 0ull;
     uint64_t digestHi = 0ull;
+    // A clamped payload cannot identify mips that have yet to stream in.
+    UINT64 clampedTitleAddr = 0ull;
 
     bool operator==(const TextureContentKey&) const noexcept = default;
 };
@@ -69,7 +71,7 @@ struct TextureContentKeyHash {
                             static_cast<uint64_t>(k.scarlettFormat) ^
                             (static_cast<uint64_t>(k.layout) * 0xBF58476D1CE4E5B9ull);
         h = pc_compat::hash::SplitMix64(h ^ g0);
-        h = pc_compat::hash::SplitMix64(h ^ g1 ^ g2);
+        h = pc_compat::hash::SplitMix64(h ^ g1 ^ g2 ^ k.clampedTitleAddr);
         return static_cast<size_t>(h ? h : 1ull);
     }
 };
@@ -189,9 +191,25 @@ public:
 
     void UnindexHosted(const std::shared_ptr<HostedUmaTexture>& hosted) noexcept
     {
-        if (!hosted || !hosted->indexedInStore) return;
+        if (!hosted) return;
         pc_compat::SrwExclusiveGuard guard(lock_);
         UnindexHostedLocked(hosted);
+    }
+
+    void UnindexResource(const ID3D12Resource* res) noexcept
+    {
+        if (!res) return;
+        pc_compat::SrwExclusiveGuard guard(lock_);
+        if (const auto it = byResource_.find(res); it != byResource_.end()) {
+            UnindexHostedLocked(it->second.lock());
+        }
+    }
+
+    bool HasIndexedContent(const ID3D12Resource* res, const TextureContentKey& key) const noexcept
+    {
+        pc_compat::SrwSharedGuard guard(lock_);
+        const auto it = byContent_.find(key);
+        return it != byContent_.end() && it->second && it->second->resource.Get() == res;
     }
 
     void ReleaseBinding(

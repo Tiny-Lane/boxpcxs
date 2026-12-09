@@ -4,7 +4,42 @@
 #include "../memory/scarlett_mapped_identity.h"
 #include "../uma_upload/uma_upload_memory.h"
 
+#include <optional>
+
 namespace pc_compat {
+namespace {
+
+template <typename VisitWord>
+void VisitDeferredTextureWords(
+    const std::atomic<uint64_t>* groupBits, UINT groupCount, UINT totalWords,
+    UINT startWord, const bool& budgetHit, VisitWord visitWord) noexcept
+{
+    const UINT startGroup = startWord >> 6u;
+    const auto scan = [&](UINT group, uint64_t mask) noexcept {
+        uint64_t words = groupBits[group].load(std::memory_order_acquire) & mask;
+        while (words != 0ull && !budgetHit) {
+            const UINT word = (group << 6u) + static_cast<UINT>(std::countr_zero(words));
+            words &= words - 1ull;
+            if (word < totalWords) visitWord(word);
+        }
+    };
+    if (startGroup >= groupCount) {
+        for (UINT group = 0u; group < groupCount && !budgetHit; ++group) scan(group, ~0ull);
+        return;
+    }
+    // Resume at the exact saved word. Visit the lower part of this group only
+    // after wrapping, so writes to low words cannot consume every new budget.
+    // Each part takes its own snapshot; bits dirtied after it was read remain
+    // available on the next traversal.
+    const uint64_t beforeStart = (uint64_t{1} << (startWord & 63u)) - 1ull;
+    scan(startGroup, ~beforeStart);
+    for (UINT offset = 1u; offset < groupCount && !budgetHit; ++offset) {
+        scan((startGroup + offset) % groupCount, ~0ull);
+    }
+    if (beforeStart != 0ull && !budgetHit) scan(startGroup, beforeStart);
+}
+
+} // namespace
 
 void ScarlettDescriptorBridge::UpdateSlotShadowLocked(
     Heap& heap, UINT slot, UavShadowEntry shadow, UavShadowEntry rawTwinShadow) noexcept
@@ -469,7 +504,7 @@ try
     const UINT maxStale = maxCreates;
     const UINT maxPriorityCreates = (std::min)(maxCreates, 256u);
     bool budgetHit = false;
-    bool capturedFirstDeferredCursor = false;
+    std::optional<UINT> firstDeferredWord;
     UINT nextCursorWord = startWord;
     const auto isPrioritySmallOrChromaToken = [&](const CpuMirrorToken& tok) noexcept -> bool {
         const CpuMirrorRecordStore* store = cpuMirrorStorePtr_.load(std::memory_order_acquire);
@@ -624,12 +659,12 @@ try
                 const uint64_t mirrorSig = ComputeCpuMirrorTokenSig(mirrorTok);
                 CpuMirrorToken effTok = mirrorTok;
                 uint64_t effPendingSeq = 0ull;
+                PendingRawEpochStamp resolveStamp{};
                 if (IsPendingRawToken(mirrorTok)) {
                     effPendingSeq = mirrorTok.view.reserved;
                     if (UnpackKind(mirrorTok.kindAndGen) != kCpuMirrorKindLazySrv) {
                         continue;
                     }
-                    PendingRawEpochStamp resolveStamp{};
                     bool resolved = ResolvePendingRawToken(
                         mirrorTok, /*allowMaterialize=*/true, effTok, nullptr, nullptr, &resolveStamp);
                     if (!resolved && resolveStamp.epoch == 0ull) {
@@ -645,6 +680,10 @@ try
                     UnpackKind(effTok.kindAndGen) != kCpuMirrorKindDeferredUmaTex ||
                     UnpackGen(effTok.kindAndGen) == 0u) {
                     continue;
+                }
+<                if (resolveStamp.epoch == 0ull) {
+                    resolveStamp.guardShard = kPendingRawVaShardGlobal;
+                    resolveStamp.epoch = ReadPendingRawVaEpoch(resolveStamp.guardShard);
                 }
                 auto matResult = materializeDeferredTexWithBudget(effTok, w, claimed, slotBit);
                 if (matResult.outcome == DeferredMaterializeOutcome::SkipSlot) {
@@ -672,8 +711,11 @@ try
                         ComputeCpuMirrorTokenSig(curTok) != mirrorSig) {
                         continue;
                     }
-                    if (matOk &&
-                        deferredTexEvictEpoch_.load(std::memory_order_acquire) != deferredEvictEpoch) {
+                    // The copied raw token keeps the same signature when its
+                    // backing VA changes. Revalidate the decoded view after
+                    // materialization, under the same slot lock used to publish it.
+                    if (!IsPendingRawGuardCurrent(resolveStamp.guardShard, resolveStamp.epoch) ||
+                        (matOk && deferredTexEvictEpoch_.load(std::memory_order_acquire) != deferredEvictEpoch)) {
                         heap.SetDeferredTexPending(slot);
                         continue;
                     }
@@ -807,7 +849,7 @@ try
                     continue;
                 }
             }
-            auto matResult = materializeDeferredTexWithBudget(cachedTok, w, claimed, slotBit);
+<            auto matResult = materializeDeferredTexWithBudget(cachedTok, w, claimed, slotBit);
             if (matResult.outcome == DeferredMaterializeOutcome::SkipSlot) {
                 continue;
             }
@@ -898,31 +940,20 @@ try
     };
 
     const UINT totalL0 = (totalWords + 63u) >> 6u;
-    const UINT startL0 = startWord >> 6u;
     if (heap.deferredTexPendingL0Bits_ != nullptr && heap.deferredTexPendingL0WordCount_ > 0u) {
         const UINT clampedL0 = (std::min)(totalL0, heap.deferredTexPendingL0WordCount_);
-        for (UINT pass = 0u; pass < clampedL0 && !budgetHit; ++pass) {
-            const UINT l0 = (startL0 + pass) % clampedL0;
-            uint64_t l0Bits = heap.deferredTexPendingL0Bits_[l0].load(std::memory_order_acquire);
-            while (l0Bits != 0ull && !budgetHit) {
-                const UINT w = (l0 << 6u) + static_cast<UINT>(std::countr_zero(l0Bits));
-                l0Bits &= l0Bits - 1ull;
-                if (w < totalWords) {
-                    drainWord(w);
-                }
-            }
-        }
+        VisitDeferredTextureWords(
+            heap.deferredTexPendingL0Bits_.get(), clampedL0, totalWords, startWord, budgetHit, drainWord);
     } else {
         for (UINT pass = 0u; pass < totalWords && !budgetHit; ++pass) {
             const UINT w = (startWord + pass) % totalWords;
             drainWord(w);
         }
     }
-    if (budgetHit) {
-        heap.deferredTexDrainCursor_.store(nextCursorWord, std::memory_order_relaxed);
-    } else {
-        heap.deferredTexDrainCursor_.store(0u, std::memory_order_relaxed);
-    }
+    // The priority pass can finish the scan even when ordinary requests were
+    // left queued at the create limit. Resume with the first of those requests.
+    heap.deferredTexDrainCursor_.store(
+        firstDeferredWord.value_or(budgetHit ? nextCursorWord : 0u), std::memory_order_relaxed);
     if (outSynced) {
         *outSynced = syncedCount;
     }
@@ -955,7 +986,6 @@ try
     const CpuMirrorRecordStore* const store = cpuMirrorStorePtr_.load(std::memory_order_acquire);
     if (!store) return 0u;
     const UINT startWord = heap.deferredTexNoAccessCursor_.load(std::memory_order_relaxed) % totalWords;
-    const UINT startL0 = startWord >> 6u;
     LARGE_INTEGER startQpc{};
     if (qpcBudgetTicks > 0LL) {
         QueryPerformanceCounter(&startQpc);
@@ -1064,17 +1094,7 @@ try
         }
     };
 
-    for (UINT pass = 0u; pass < clampedL0 && !budgetHit; ++pass) {
-        const UINT l0 = (startL0 + pass) % clampedL0;
-        uint64_t l0Bits = l0BitsPtr[l0].load(std::memory_order_acquire);
-        while (l0Bits != 0ull && !budgetHit) {
-            const UINT w = (l0 << 6u) + static_cast<UINT>(std::countr_zero(l0Bits));
-            l0Bits &= l0Bits - 1ull;
-            if (w < totalWords) {
-                scanWord(w);
-            }
-        }
-    }
+    VisitDeferredTextureWords(l0BitsPtr, clampedL0, totalWords, startWord, budgetHit, scanWord);
     if (budgetHit) {
         heap.deferredTexNoAccessCursor_.store(nextCursorWord, std::memory_order_relaxed);
         if (outCompleted) *outCompleted = false;
