@@ -235,6 +235,41 @@ pwsh -NoProfile -File ./d3d12_xs/build.ps1 -SkipBuild -Gate strict
 
 本附录基于集成分支 `audit-fix/integration` 的已提交代码（核查提交 `bf7e435`，其后记录提交 `63a15f2` 仅修改文档与两处测试夹具行），排查范围为本文 13 项与既有台账（Device Hung、别名、Barrier 总论、遮挡内部同步、Present、HWRT 压实、物理预算总量、稀疏跨队列 fence 等）之外的 API 入口、资源创建、PSO 文件、XMem、HWRT、描述符复制与队列等待值。每项均已逐行复核集成分支源码，并注明与参照契约的差异及测试覆盖。编号与本文 D3D、RES 条目独立。
 
+### 第二轮修复与验收
+
+以下记录实现状态。新增条目概要保留初始触发条件，XMEM-04、HWRT-01 和 DESC-03 的更正见表内证据。
+
+| 条目 | 修复与独立证据 |
+| --- | --- |
+| API-06、API-08、WAIT-01 | 零列表在进入异步队列前返回，同步和异步准入拒绝直接提交 Bundle。等待地址最终不可访问且没有已知未完成生产者时报告 `ERROR_NOACCESS`。值未满足和有效的生产者依赖仍保持等待。真实 vtable 探针在基线得到空批后 `Signal=E_INVALIDARG`，候选前后均为 `S_OK`。 [队列入口](../../d3d12_xs/core/queue_state/queue_exec_present.cpp) · [等待判断](../../d3d12_xs/core/queue_state/queue_async_sync.cpp) · [修复前](../../../vicebox/runner/build/larp_targeted_repairs_round2_20261209/baseline-vtable-probe.log) · [修复后](../../../vicebox/runner/build/larp_targeted_repairs_round2_20261209/round2-candidate-vtable-probe.log) |
+| API-01、API-03 | 不合法的谓词请求锁存失败并保留已锁存谓词。合法默认堆谓词及闭合列表重放的 GPU 回读继续覆盖。DSV 清除保留合法混合请求中的可写部分，全部不可写时 `Close` 返回 `E_INVALIDARG`。GDKX 的两种清除标志以外的位维持 LARP 参考的掩码语义。 [录制校验](../../d3d12_xs/core/cmdlist/cmdlist_barriers_queries.cpp) · [谓词回归](../../../vicebox/runner/build/larp_targeted_repairs_round2_20261209/round2-isolated-predicated-copy.log) |
+| API-02、API-04、API-05、API-07 | 应用描述符堆前验证整组输入，Reset 在改变列表状态前先解析初始 PSO。检查 Bundle 的类型和原生设备 COM 身份，原生列表的闭合状态由桌面运行时验证。Copy 和 Bundle 拒绝 ClearState。WARP 用例保留合法 Reset 重试、原生 Bundle 实际执行和零 Debug Layer 错误。 [命令列表](../../d3d12_xs/core/d3d12_xs_cmdlist_core.cpp) · [WARP 入口](../../d3d12_xs/test.cpp) |
+| CRE-01 至 CRE-05 | 发布惰性对象前校验尺寸和合法 mip 范围。0x160 与 0x428 拒绝零地址。0x428 与 0x3F8 使用 GDKX `DESC1`，对采样反馈格式或非零 region 给出明确不支持。分配查询保留实际采样与能力约束，保留有证据的 Xbox 4 KiB 瓦片后备，3D 瓦片按有界尺寸及受检算术计算。真实 vtable 0x160 的零地址对照从 `S_OK` 且返回资源变为 `E_INVALIDARG` 且输出为空。 [Xbox 资源语义](../../d3d12_xs/scarlett_resource_format_policy.h) · [GDKX 布局](../../d3d12_xs/test_sdk_abi.cpp) · [修复后复现](../../../vicebox/runner/build/larp_targeted_repairs_round2_20261209/round2-candidate-vtable-probe.log) |
+| PSO-01 至 PSO-05 | 身份不足时使用内存库。驱动暂时拒绝已有快照时保留原快照和代次。缓存目录对发布者加排他租约，其他实例可读快照并继续内存编译。失败的待存条目保留并可重试，预热历史过滤截断记录。测试覆盖同进程与跨进程争用、持有者退出、故障注入与后续成功。离线 Runner 工具第一次真实编译并写入两个 PSO，第二次读取相同快照并命中 2/2。 [缓存实现](../../d3d12_xs/translated/translated_pipeline_library.cpp) · [D3D12 定向回归](../../../vicebox/runner/build/larp_targeted_repairs_round2_20261209/round2-focused-pso.log) · [离线复读](../../../vicebox/runner/build/larp_targeted_repairs_round2_20261209/round2-offline-pso-2.log) |
+| XMEM-01 至 XMEM-03 | 按映射锁和物理页锁捕获同一代次，验证检查节区代次和，正在撤回 PFN 时稳定查询返回失败。非空别名枚举拒绝空回调，物理传输在复制前保护性读取全部所需 PFN。保护页尾部和已撤销 PFN 的 C ABI 对照通过。 [XMem 实现](../../xmem/xmem_compat.cpp) · [独立套件](../../../vicebox/runner/build/larp_targeted_repairs_round2_20261209/candidate-xmem-test.log) |
+| XMEM-04 核查排除 | 本机 Win32 `GetWriteWatch` 对两个脏页、容量 1 返回成功并回填一页。RESET 只清已返回页，下一次仍能得到剩余脏页。已有实现保留这份部分结果，新增回归核对原生和兼容 ABI。 [写监视对照](../../xmem/test.cpp) |
+| HWRT-01 至 HWRT-03 | 录制前验证 AABB 步幅、计数与最后一个元素的字节跨度，预算累计饱和。GDKX 261000 和 Windows SDK 的 `AABBCount` 都是 `UINT64`，初始报告中的计数截断被排除。批次先有界完整快照，任一 CPU 数组元素不可读则在录制前退出，批次上限 4,096 个构建和 65,536 个总几何条目。重演入口传递设备、输入与录制错误，空批和 HWRT 关闭保留既定行为。 [HWRT 录制](../../d3d12_xs/hwrt/scarlett_hwrt.cpp) · [GDKX ABI](../../d3d12_xs/test_sdk_abi.cpp) |
+| DESC-01、DESC-02 | 先判断输入是否与任何已注册标题 heap 的字节范围相交。已拒绝的重叠或 partial-overlap 输入不得转入外部 raw 回退。真正外部源先完整快照，目标无镜像时返回 `E_NOTIMPL` 并保留原槽。真实 0xC0 与 GPU 读回分别确认合法外部复制和拒绝后的值保留。 [描述符复制](../../d3d12_xs/descriptors/descriptor_shadow_pool.cpp) · [定向 GPU 回读](../../../vicebox/runner/build/larp_targeted_repairs_round2_20261209/round2-focused-binding.log) |
+| DESC-03 保持开放 | 本机 RTX 4070 Laptop 的 OPTIONS19 报告 4,080 个动态 sampler，含静态 sampler 时上限 2,048。已发布的 PCSH 将所有采样器索引限制到 2,047。支持高位槽需要同时改 Shader ABI 与混合 heap 策略。 [能力查询和 Shader 代码](../../../vicebox/runner/build/larp_targeted_repairs_round2_20261209/descriptor-options19.log) |
+
+**独立发现 D24S8 平面复制。** WARP 的 SDK footprint 格式为 39 / 60。Scarlett `CopyTextureRegionX` 以资源整体的格式族比较 plane footprint，两个位置分别为标题复制入口和宿主 Recorder。隔离录制中，合法 DSV 清除通过，后续 0x80 对 SDK footprint 返回 `DXGI_ERROR_UNSUPPORTED`。本轮清除回归改用独立原生队列回读深度 0.25 与模板 0xA5，两个清除断言和五个录制错误断言均通过。标题 plane Copy 保持开放。 [复制入口](../../d3d12_xs/core/d3d12_xs_cmdlist_copy.cpp) · [原生 Recorder](../../d3d12_xs/scarlett_native_transfers.h) · [录制失败](../../../vicebox/runner/build/larp_targeted_repairs_round2_20261209/round2-dsv-isolated-telemetry.txt.close_fail.txt) · [独立像素回归](../../../vicebox/runner/build/larp_targeted_repairs_round2_20261209/round2-strict.log)
+
+**统一门禁。** 测试提交 `a32ee60`，叠加原工作区三处诊断源码。D3D12 DLL SHA-256 为 `d735ec0e9bc650f00d0374ccb8d46e88852fe24e474d54cd0d50ce0ca4e34ab4`，XMem DLL 为 `8e07cec23d06ad7f48c3ec4f3bf199daf9fadb987d43e224acdfbbafcee17f01`。Strict 在 GPU、XMem、SDK 均必需时 **315/315**，零失败、跳过或阻塞。另跑三项真实 GPU 回归 **3/3**，包括无效 AABB/保护页拒绝、合法投影 AABB、压实回读与谓词重放。独立 GDKX 261000 编译断言和完整 XMem 套件均通过。 [严格门禁](../../../vicebox/runner/build/larp_targeted_repairs_round2_20261209/round2-strict.log) · [DXR 与谓词](../../../vicebox/runner/build/larp_targeted_repairs_round2_20261209/round2-dxr-verified.log) · [SDK ABI](../../../vicebox/runner/build/larp_targeted_repairs_round2_20261209/round2-candidate-sdk-abi.log)
+
+**确定性图像。** Release XSS、FSR Off、960×540、60 帧 × 4 dispatches。PC 与 BoxPCXS 的冷、热结构化检查均通过。候选与第一轮相同目标的末帧 BMP 逐字节一致。此轮未运行真实游戏，室内光照和 Device Hung 延用原台账。 [PC 与冷热回放](../../../vicebox/runner/build/larp_targeted_repairs_round2_20261209/deterministic-demo/20261209-203315-275/report.json)
+
+**同负载配对计时。** 交替运行三组 Release A/B。A 使用第一轮验证的 D3D12 与 XMem DLL，B 使用本轮候选，其余二进制与 PCSH Pack 逐哈希一致。每组显式 FSR Off，候选与基线的 19,260 Draw、4,440 cluster dispatch、1,920 indirect 命令、361 个列表及描述符和 UMA 更新计数一致。六轮的冷、热共 12 次运行全部通过，所有末帧 BMP 完全相同。 [A/B 原始报告](../../../vicebox/runner/build/larp_targeted_repairs_round2_20261209/timing-ab)
+
+| 三轮中位数 | A 第一轮冻结版本 | B 第二轮候选 |
+| --- | ---: | ---: |
+| 冷启动帧时 P50 / P95 / P99（ms） | 13.194 / 19.465 / 19.951 | 12.164 / 16.261 / 17.204 |
+| 热运行帧时 P50 / P95 / P99（ms） | 13.853 / 20.524 / 21.469 | 13.598 / 18.098 / 18.423 |
+| 热运行 CPU 录制 / 提交均值（ms） | 10.914 / 3.991 | 10.440 / 3.885 |
+| 热运行 GPU 执行均值（ms） | 1.233 | 1.331 |
+| 冷 / 热进程 Private Commit 采样峰值（MiB） | 515.93 / 435.10 | 508.73 / 428.65 |
+
+三组热运行 P95 的配对差为 −1.096、−2.426、−3.325 ms。采样窗口为每轮 54 个计时帧，数值反映两件兼容层二进制一起替换的结果。GPU 执行时间和 CPU 录制、提交各自统计。
+
 ### 新增条目概要
 
 | 编号 | 优先级 | 问题 | 位置（集成分支） |
