@@ -5357,6 +5357,35 @@ void AppendExecSubphaseAndVramTelemetryLines(std::string& out, double msPerTick)
                 static_cast<unsigned long long>(pt.dstViewRectValidCount.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(pt.dstViewRectRejectedCount.load(std::memory_order_relaxed))));
         }
+
+        // A09 view-path counters, on their own line so the existing
+        // present_planes_telemetry and present_view_rect prefixes and
+        // formats stay unchanged. Gated on attempts so headless and
+        // pre-submit-only runs still report after presentCalls stays 0.
+        if (pt.presentAttempts.load(std::memory_order_relaxed) > 0ull) {
+            appendFmt(std::snprintf(
+                line, sizeof(line),
+                "[pc_compat][present_view_path] attempts=%llu ordinary=%llu hdrOverlay=%llu "
+                "hdrAlloc=%llu hdrRelease=%llu preSubmit=%llu headless=%llu "
+                "waitCalls=%llu waitBlocked=%llu firstSrv=%llu firstCopy=%llu "
+                "hdrSrv=%llu hdrHit=%llu hdrFallback=%llu planeDescReads=%llu stagingDescReads=%llu\n",
+                static_cast<unsigned long long>(pt.presentAttempts.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(pt.ordinaryPresentFrames.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(pt.hdrOverlayFrames.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(pt.hdrOverlayAllocations.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(pt.hdrOverlayReleases.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(pt.preSubmitFailures.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(pt.headlessNoOps.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(pt.presentSlotWaitCalls.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(pt.presentSlotWaitBlocked.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(pt.firstPassSrvCreations.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(pt.firstPassDescriptorCopies.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(pt.hdrOverlaySrvCreations.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(pt.hdrOverlaySrvCacheHits.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(pt.hdrSingleSourceFallbackCreations.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(pt.planeDescReads.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(pt.stagingDescReads.load(std::memory_order_relaxed))));
+        }
     } catch (...) {
     }
 }

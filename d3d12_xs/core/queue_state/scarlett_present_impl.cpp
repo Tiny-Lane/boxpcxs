@@ -97,6 +97,9 @@ void ScarlettPresentPlaneTelemetry::RecordPlaneSnapshot(
     uint32_t plane0InitState) noexcept
 {
     presentCalls.fetch_add(1ull, std::memory_order_relaxed);
+    if (!swapchainHdr) {
+        ordinaryPresentFrames.fetch_add(1ull, std::memory_order_relaxed);
+    }
     latestPlaneCount.store(planeCount, std::memory_order_relaxed);
     latestPlane0Format.store(plane0Fmt, std::memory_order_relaxed);
     latestPlane1Format.store(plane1Fmt, std::memory_order_relaxed);
@@ -1579,6 +1582,7 @@ void ScarlettPresenter::RecordComposePass(
     const ComposeTransferParams& transfer, bool hdr10Overlay) noexcept
 {
     auto& rt = *composeRuntime_;
+    auto& planeTelemetry = GetScarlettPresentPlaneTelemetry();
     const SIZE_T baseOffset = (SIZE_T{slotIndex} * 4u + (hdr10Overlay ? 2u : 0u)) * rt.srvStride;
     D3D12_CPU_DESCRIPTOR_HANDLE cpu0 = rt.srvHeap->GetCPUDescriptorHandleForHeapStart();
     cpu0.ptr += baseOffset;
@@ -1614,12 +1618,21 @@ void ScarlettPresenter::RecordComposePass(
         if (!(hdrSlotWaited && cache0.valid && cache0.resource.Get() == source0 &&
               sameSrvDesc(cache0.srvDesc, srv0))) {
             device_->CreateShaderResourceView(source0, &srv0, cpu0);
+            planeTelemetry.hdrOverlaySrvCreations.fetch_add(1ull, std::memory_order_relaxed);
             cache0.resource = source0;
             cache0.srvDesc = srv0;
             cache0.valid = source0 != nullptr;
+        } else {
+            planeTelemetry.hdrOverlaySrvCacheHits.fetch_add(1ull, std::memory_order_relaxed);
         }
     } else {
         device_->CreateShaderResourceView(source0, &srv0, cpu0);
+        // Not cacheable: attribute by pass (HDR creation vs first pass).
+        if (hdr10Overlay) {
+            planeTelemetry.hdrOverlaySrvCreations.fetch_add(1ull, std::memory_order_relaxed);
+        } else {
+            planeTelemetry.firstPassSrvCreations.fetch_add(1ull, std::memory_order_relaxed);
+        }
     }
 
     if (source1) {
@@ -1634,12 +1647,20 @@ void ScarlettPresenter::RecordComposePass(
             if (!(hdrSlotWaited && cache1.valid && cache1.resource.Get() == source1 &&
                   sameSrvDesc(cache1.srvDesc, srv1))) {
                 device_->CreateShaderResourceView(source1, &srv1, cpu1);
+                planeTelemetry.hdrOverlaySrvCreations.fetch_add(1ull, std::memory_order_relaxed);
                 cache1.resource = source1;
                 cache1.srvDesc = srv1;
                 cache1.valid = true;
+            } else {
+                planeTelemetry.hdrOverlaySrvCacheHits.fetch_add(1ull, std::memory_order_relaxed);
             }
         } else {
             device_->CreateShaderResourceView(source1, &srv1, cpu1);
+            if (hdr10Overlay) {
+                planeTelemetry.hdrOverlaySrvCreations.fetch_add(1ull, std::memory_order_relaxed);
+            } else {
+                planeTelemetry.firstPassSrvCreations.fetch_add(1ull, std::memory_order_relaxed);
+            }
         }
     } else if (!hdr10Overlay) {
         // The two-slot table (t0/t1) is part of the root-signature contract
@@ -1651,6 +1672,7 @@ void ScarlettPresenter::RecordComposePass(
         // The caller has already waited on this ring slot's fence.
         device_->CopyDescriptors(1u, &cpu1, nullptr, 1u, &cpu0, nullptr,
                                  D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        planeTelemetry.firstPassDescriptorCopies.fetch_add(1ull, std::memory_order_relaxed);
     } else {
         if (hdrCacheable) {
             // cpu1 now mirrors source0, so cache1 no longer describes it.
@@ -1660,6 +1682,7 @@ void ScarlettPresenter::RecordComposePass(
             cache1.valid = false;
         }
         device_->CreateShaderResourceView(source0, &srv0, cpu1);
+        planeTelemetry.hdrSingleSourceFallbackCreations.fetch_add(1ull, std::memory_order_relaxed);
     }
 
     ID3D12DescriptorHeap* heaps[]{rt.srvHeap.Get()};
@@ -1740,6 +1763,10 @@ HRESULT ScarlettPresenter::PrepareHdr10Overlay() noexcept
     rt.hdr10OverlayLayer = std::move(overlay);
     rt.hdr10SceneDesc = sceneDesc;
     rt.hdr10LayerDesc = desc;
+    // Cached descriptions above come from the creation parameters, not
+    // from GetDesc on the staging resources (see stagingDescReads).
+    GetScarlettPresentPlaneTelemetry().hdrOverlayAllocations.fetch_add(
+        1ull, std::memory_order_relaxed);
     return S_OK;
 }
 
@@ -1768,6 +1795,8 @@ void ScarlettPresenter::EndHdr10Overlay(
     if (!composite) {
         return;
     }
+    GetScarlettPresentPlaneTelemetry().hdrOverlayFrames.fetch_add(
+        1ull, std::memory_order_relaxed);
     auto& rt = *composeRuntime_;
     auto* scene = rt.hdr10SceneCopy.Get();
     auto* layer = rt.hdr10OverlayLayer.Get();
@@ -1790,6 +1819,8 @@ void ScarlettPresenter::ReleaseHdr10Overlay(bool queueRetired) noexcept
         composeRuntime_->hdr10SceneCopy.Reset();
         composeRuntime_->hdr10SceneDesc = {};
         composeRuntime_->hdr10LayerDesc = {};
+        GetScarlettPresentPlaneTelemetry().hdrOverlayReleases.fetch_add(
+            1ull, std::memory_order_relaxed);
         composeRuntime_->hdr10OverlayFence = 0u;
         for (auto& slotCache : composeRuntime_->hdr10OverlaySrvCache) {
             for (auto& entry : slotCache) {

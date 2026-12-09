@@ -14,40 +14,52 @@ HRESULT ScarlettPresenter::Present(
     ScarlettCaptureFrame selectedFrame)
 {
     if (submittedPlaneMask) *submittedPlaneMask = 0u;
+    // A09 instrumentation only: count the attempt and the pre-submit
+    // failure returns below without changing any return value or path.
+    auto& planeTelemetry = GetScarlettPresentPlaneTelemetry();
+    planeTelemetry.presentAttempts.fetch_add(1ull, std::memory_order_relaxed);
     std::lock_guard lock(mutex_);
     if (FAILED(queueStatus_)) {
         if (IsDeviceLostHr(queueStatus_) ||
             (device_ && FAILED(device_->GetDeviceRemovedReason()))) {
+            planeTelemetry.preSubmitFailures.fetch_add(1ull, std::memory_order_relaxed);
             return queueStatus_;
         }
         // Attempt recovery from transient non-device-removed signal failures.
         if (FAILED(WaitForAllCopies())) {
+            planeTelemetry.preSubmitFailures.fetch_add(1ull, std::memory_order_relaxed);
             return queueStatus_;
         }
         queueStatus_ = S_OK;
     }
     if (planeCount > 2u) {
+        planeTelemetry.preSubmitFailures.fetch_add(1ull, std::memory_order_relaxed);
         return DXGI_ERROR_UNSUPPORTED;
     }
     if (planeCount && !planes) {
+        planeTelemetry.preSubmitFailures.fetch_add(1ull, std::memory_order_relaxed);
         return E_INVALIDARG;
     }
     ID3D12Resource* source0 = nullptr;
     ID3D12Resource* source1 = nullptr;
     if (planeCount >= 1u) {
         if (planes[0].resourceCount > 1u) {
+            planeTelemetry.preSubmitFailures.fetch_add(1ull, std::memory_order_relaxed);
             return DXGI_ERROR_UNSUPPORTED;
         }
         if (planes[0].resourceCount == 0u || !planes[0].resources || !planes[0].resources[0]) {
+            planeTelemetry.preSubmitFailures.fetch_add(1ull, std::memory_order_relaxed);
             return E_INVALIDARG;
         }
         source0 = ScarlettResource::Unwrap(planes[0].resources[0]);
         if (!source0) {
+            planeTelemetry.preSubmitFailures.fetch_add(1ull, std::memory_order_relaxed);
             return E_INVALIDARG;
         }
     }
     if (planeCount == 2u) {
         if (planes[1].resourceCount > 1u) {
+            planeTelemetry.preSubmitFailures.fetch_add(1ull, std::memory_order_relaxed);
             return DXGI_ERROR_UNSUPPORTED;
         }
         if (planes[1].resourceCount == 1u && planes[1].resources && planes[1].resources[0]) {
@@ -58,6 +70,7 @@ HRESULT ScarlettPresenter::Present(
         }
     }
     if (!source0 && !swapchain_) {
+        planeTelemetry.headlessNoOps.fetch_add(1ull, std::memory_order_relaxed);
         return S_OK;
     }
     const UINT64 presentEntryTicks = QueryPerfCounterNow();
@@ -72,12 +85,16 @@ HRESULT ScarlettPresenter::Present(
     DXGI_COLOR_SPACE_TYPE desiredColorSpace = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
     if (source0) {
         desc0 = source0->GetDesc();
+        planeTelemetry.planeDescReads.fetch_add(1ull, std::memory_order_relaxed);
         if (!ValidatePresentPlaneDesc(desc0)) {
+            planeTelemetry.preSubmitFailures.fetch_add(1ull, std::memory_order_relaxed);
             return DXGI_ERROR_UNSUPPORTED;
         }
         if (source1) {
             desc1 = source1->GetDesc();
+            planeTelemetry.planeDescReads.fetch_add(1ull, std::memory_order_relaxed);
             if (!ValidatePresentPlaneDesc(desc1)) {
+                planeTelemetry.preSubmitFailures.fetch_add(1ull, std::memory_order_relaxed);
                 return DXGI_ERROR_UNSUPPORTED;
             }
             // Under 2-plane HDR output mode, the title may supply the 8-bit SDR UI plane
@@ -144,6 +161,7 @@ HRESULT ScarlettPresenter::Present(
         targetFormat = scarlett_present_detail::SelectPresentOutputFormat(targetFormat, outputColor_.color);
         hr = PrepareSwapchain(queue, factory, targetWidth, targetHeight, targetFormat);
         if (FAILED(hr)) {
+            planeTelemetry.preSubmitFailures.fetch_add(1ull, std::memory_order_relaxed);
             return hr;
         }
         if (wantsHdr && !outputColor_.initialized) {
@@ -162,6 +180,7 @@ HRESULT ScarlettPresenter::Present(
     if (!fence_) {
         hr = PrepareCommands(queue);
         if (FAILED(hr)) {
+            planeTelemetry.preSubmitFailures.fetch_add(1ull, std::memory_order_relaxed);
             return hr;
         }
     }
@@ -192,15 +211,18 @@ HRESULT ScarlettPresenter::Present(
         if (useCompose) {
             if ((desc0.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0u ||
                 MapPresentSourceSrvFormat(desc0.Format) == DXGI_FORMAT_UNKNOWN) {
+                planeTelemetry.preSubmitFailures.fetch_add(1ull, std::memory_order_relaxed);
                 return DXGI_ERROR_UNSUPPORTED;
             }
             if (source1 &&
                 ((desc1.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0u ||
                  MapPresentSourceSrvFormat(desc1.Format) == DXGI_FORMAT_UNKNOWN)) {
+                planeTelemetry.preSubmitFailures.fetch_add(1ull, std::memory_order_relaxed);
                 return DXGI_ERROR_UNSUPPORTED;
             }
             hr = EnsureComposeRuntime(format_);
             if (FAILED(hr)) {
+                planeTelemetry.preSubmitFailures.fetch_add(1ull, std::memory_order_relaxed);
                 return hr;
             }
         }
@@ -238,10 +260,15 @@ HRESULT ScarlettPresenter::Present(
     auto& slot = copySlots_[copySlotIndex_];
     bool waitBlocked = false;
     const UINT64 waitStartTicks = QueryPerfCounterNow();
+    planeTelemetry.presentSlotWaitCalls.fetch_add(1ull, std::memory_order_relaxed);
     hr = WaitForFenceValue(slot.fenceValue, &waitBlocked);
+    if (waitBlocked) {
+        planeTelemetry.presentSlotWaitBlocked.fetch_add(1ull, std::memory_order_relaxed);
+    }
     const UINT64 waitEndTicks = QueryPerfCounterNow();
     const UINT64 waitTicks = (waitEndTicks >= waitStartTicks) ? (waitEndTicks - waitStartTicks) : 0ull;
     if (FAILED(hr)) {
+        planeTelemetry.preSubmitFailures.fetch_add(1ull, std::memory_order_relaxed);
         return hr;
     }
     static_cast<void>(gpuTimestamps_.ConsumeCompletedSlot(copySlotIndex_));
@@ -254,17 +281,20 @@ HRESULT ScarlettPresenter::Present(
     if (!backbuffer) {
         hr = swapchain_->GetBuffer(bufferIndex, IID_PPV_ARGS(backbuffer.GetAddressOf()));
         if (FAILED(hr)) {
+            planeTelemetry.preSubmitFailures.fetch_add(1ull, std::memory_order_relaxed);
             return hr;
         }
         device_->CreateRenderTargetView(backbuffer.Get(), nullptr, BackbufferRtv(bufferIndex));
     }
     hr = slot.allocator->Reset();
     if (FAILED(hr)) {
+        planeTelemetry.preSubmitFailures.fetch_add(1ull, std::memory_order_relaxed);
         return hr;
     }
     auto& commands = *slot.commands.Get();
     hr = commands.Reset(slot.allocator.Get(), nullptr);
     if (FAILED(hr)) {
+        planeTelemetry.preSubmitFailures.fetch_add(1ull, std::memory_order_relaxed);
         return hr;
     }
     gpuTimestamps_.RecordBegin(&commands, copySlotIndex_);
@@ -381,6 +411,7 @@ HRESULT ScarlettPresenter::Present(
     gpuTimestamps_.RecordEndAndResolve(&commands, copySlotIndex_);
     hr = commands.Close();
     if (FAILED(hr)) {
+        planeTelemetry.preSubmitFailures.fetch_add(1ull, std::memory_order_relaxed);
         return hr;
     }
     slot.inFlightSource = source0;
