@@ -440,6 +440,150 @@ bool RunAliasTwinRecordingRetirementOracle(ID3D12Device& device)
     return true;
 }
 
+// C02: the production last-owner hook, reached through ~ScarlettResource at
+// the final wrapper release, must unlink the cross-format twin cache. An
+// earlier surviving wrapper and an unwrapped native-only source must not
+// disturb that cache.
+bool RunAliasTwinLastOwnerUnlinkOracle(ID3D12Device& device)
+{
+    const auto props = test_fixtures::HeapProps(D3D12_HEAP_TYPE_DEFAULT);
+    const auto desc = test_fixtures::Texture2DDesc(4u, 4u, DXGI_FORMAT_R32_UINT);
+    auto& registry = srv_backing::CrossFormatAliasTwinRegistry::Instance();
+    auto& tracker = GpuWrittenResourceTracker::Instance();
+
+    ComPtr<ID3D12Resource> nativeSource, nativeOnly, onlyTwin;
+    CHECK(SUCCEEDED(device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc,
+              D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(nativeSource.GetAddressOf()))) &&
+          SUCCEEDED(device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc,
+              D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(nativeOnly.GetAddressOf()))));
+    ID3D12Resource* const sourceRaw = nativeSource.Get();
+    ID3D12Resource* const onlyRaw = nativeOnly.Get();
+    const D3D12_RESOURCE_DESC nativeDesc = sourceRaw->GetDesc();
+    const D3D12_RESOURCE_DESC onlyDesc = onlyRaw->GetDesc();
+
+    // The native-only source has no wrapper to carry the production hook, so
+    // this guard performs the same cache unlink directly at scope exit.
+    struct UnlinkOnlySource {
+        srv_backing::CrossFormatAliasTwinRegistry& registry;
+        ID3D12Resource* source;
+        ~UnlinkOnlySource() { if (source) registry.OnSourceDestroyed(source); }
+    } unlinkOnly{registry, onlyRaw};
+
+    auto addressRegistry = ScarlettResourceAddressRegistry::Create();
+    auto lifecycle = std::make_shared<ResourceLifecycleState>();
+    CHECK(addressRegistry && lifecycle);
+    const ScarlettResourceDestroyHook hook{&ScarlettDevice::OnScarlettResourceDestroyed,
+                                            lifecycle, nullptr};
+    ComPtr<ID3D12Resource> wrapperA, wrapperB;
+    constexpr UINT64 kTitleA = 0x200000000ull;
+    constexpr UINT64 kTitleB = kTitleA + 0x100000ull;
+    CHECK(SUCCEEDED(ScarlettResource::Wrap(sourceRaw, kTitleA, kPage, true,
+              IID_PPV_ARGS(wrapperA.GetAddressOf()), addressRegistry, &nativeDesc, hook)) &&
+          SUCCEEDED(ScarlettResource::Wrap(sourceRaw, kTitleB, kPage, true,
+              IID_PPV_ARGS(wrapperB.GetAddressOf()), addressRegistry, &nativeDesc, hook)));
+    nativeSource.Reset(); // The wrappers own the native until their destruction.
+
+    ComPtr<ID3D12Resource> inFlight;
+    D3D12_RESOURCE_DESC twinDesc{};
+    CHECK(registry.GetOrCreateTwin(&device, sourceRaw, nativeDesc,
+              DXGI_FORMAT_R9G9B9E5_SHAREDEXP, inFlight, twinDesc) && inFlight);
+    ID3D12Resource* const cachedTwin = inFlight.Get();
+    CHECK(registry.IsTrackedSource(sourceRaw) && registry.IsTrackedTwin(cachedTwin));
+    CHECK(registry.GetOrCreateTwin(&device, onlyRaw, onlyDesc,
+              DXGI_FORMAT_R9G9B9E5_SHAREDEXP, onlyTwin, twinDesc) && onlyTwin);
+    ID3D12Resource* const onlyCachedTwin = onlyTwin.Get();
+    CHECK(registry.IsTrackedSource(onlyRaw));
+
+    wrapperA.Reset(); // A surviving binding keeps the cache reachable.
+    {
+        ComPtr<ID3D12Resource> probe;
+        CHECK(registry.GetOrCreateTwin(&device, sourceRaw, nativeDesc,
+                  DXGI_FORMAT_R9G9B9E5_SHAREDEXP, probe, twinDesc) &&
+              probe.Get() == cachedTwin);
+    }
+
+    wrapperB.Reset(); // Last owner: the destroy hook unlinks the twin cache.
+    // The in-flight holder keeps the twin entry, and the source it owns, alive.
+    CHECK(registry.IsTrackedSource(sourceRaw) && registry.IsTrackedTwin(cachedTwin));
+    ComPtr<ID3D12Resource> afterUnlink;
+    CHECK(registry.GetOrCreateTwin(&device, sourceRaw, nativeDesc,
+              DXGI_FORMAT_R9G9B9E5_SHAREDEXP, afterUnlink, twinDesc) &&
+          afterUnlink && afterUnlink.Get() != cachedTwin);
+    {
+        ComPtr<ID3D12Resource> onlyProbe;
+        CHECK(registry.GetOrCreateTwin(&device, onlyRaw, onlyDesc,
+                  DXGI_FORMAT_R9G9B9E5_SHAREDEXP, onlyProbe, twinDesc) &&
+              onlyProbe.Get() == onlyCachedTwin);
+    }
+
+    // Drop the probe twin's cache ownership so its entry can retire with
+    // the original in-flight holder below.
+    registry.OnSourceDestroyed(sourceRaw);
+    inFlight.Reset();
+    afterUnlink.Reset();
+    CHECK(!registry.IsTrackedSource(sourceRaw) && !registry.IsTrackedTwin(cachedTwin) &&
+          tracker.QueryWriteEpoch(sourceRaw) == 0ull);
+
+    registry.OnSourceDestroyed(onlyRaw);
+    onlyTwin.Reset();
+    nativeOnly.Reset();
+    CHECK(!registry.IsTrackedSource(onlyRaw) && !registry.HasActiveTwins());
+    std::puts("PASS: HDR twin cache unlinks only on last wrapper release and recycles with its in-flight holders.");
+    return true;
+}
+
+// Direct CopyOverlappingTextureMips oracle: the source desc is mip-clamped
+// like production (16x16, 2 mips == global mips [2..4) of a 64x64 texture),
+// so a queued overlap copy must land src subresources [0..2) in dst
+// subresources [2..4) and leave the coarse dst mip 1 untouched. The S_FALSE
+// guards must queue nothing, leaving the seeded coarse mip readable as-is.
+bool RunMipOverlapCopyGpuOracle(ID3D12Device& device)
+{
+    using namespace pc_compat;
+    auto resolver = ScarlettSrvBackingResolver::Create(&device, nullptr);
+    CHECK(resolver != nullptr);
+    test_fixtures::CommandQueueFixture queue;
+    CHECK(SUCCEEDED(queue.Initialize(&device)));
+    const D3D12_HEAP_PROPERTIES defaultHeap = test_fixtures::HeapProps(D3D12_HEAP_TYPE_DEFAULT);
+    const auto srcDesc = test_fixtures::Texture2DDesc(16u, 16u, DXGI_FORMAT_R8G8B8A8_UNORM, 2u, 1u);
+    const auto dstDesc = test_fixtures::Texture2DDesc(64u, 64u, DXGI_FORMAT_R8G8B8A8_UNORM, 4u, 1u);
+    ComPtr<ID3D12Resource> srcTex, dstTex;
+    CHECK(SUCCEEDED(device.CreateCommittedResource(
+        &defaultHeap, D3D12_HEAP_FLAG_NONE, &srcDesc, D3D12_RESOURCE_STATE_COMMON,
+        nullptr, IID_PPV_ARGS(srcTex.GetAddressOf()))));
+    CHECK(SUCCEEDED(device.CreateCommittedResource(
+        &defaultHeap, D3D12_HEAP_FLAG_NONE, &dstDesc, D3D12_RESOURCE_STATE_COMMON,
+        nullptr, IID_PPV_ARGS(dstTex.GetAddressOf()))));
+    constexpr uint32_t kGlobalMip2Word = 0xC0A20002u;
+    constexpr uint32_t kGlobalMip3Word = 0xC0A20003u;
+    constexpr uint32_t kCoarseMip1Word = 0xC0A20001u;
+    CHECK(test_fixtures::SeedTextureSubresourceU32(queue, srcTex.Get(), 0u, kGlobalMip2Word));
+    CHECK(test_fixtures::SeedTextureSubresourceU32(queue, srcTex.Get(), 1u, kGlobalMip3Word));
+    CHECK(test_fixtures::SeedTextureSubresourceU32(queue, dstTex.Get(), 1u, kCoarseMip1Word));
+
+    // S_FALSE means no copy was queued: the destination must be unchanged.
+    CHECK(srv_backing::CopyOverlappingTextureMips(
+        *resolver, &device, nullptr, 2u, dstTex.Get(), 0u, 4u, 1u, false) == S_FALSE);
+    CHECK(srv_backing::CopyOverlappingTextureMips(
+        *resolver, &device, srcTex.Get(), 4u, dstTex.Get(), 0u, 4u, 1u, false) == S_FALSE);
+    srv_backing::WaitForNeutralGrayIdle(&device);
+    CHECK(test_fixtures::VerifyTextureSubresourceU32(
+        queue, dstTex.Get(), 1u, kCoarseMip1Word, "overlap S_FALSE guard leaves coarse mip"));
+
+    // Actual overlap hit: global mips [2..4) move src->[0..2) into dst->[2..4).
+    CHECK(srv_backing::CopyOverlappingTextureMips(
+        *resolver, &device, srcTex.Get(), 2u, dstTex.Get(), 0u, 4u, 1u, false) == S_OK);
+    srv_backing::WaitForNeutralGrayIdle(&device);
+    CHECK(test_fixtures::VerifyTextureSubresourceU32(
+        queue, dstTex.Get(), 2u, kGlobalMip2Word, "overlap copied global mip 2"));
+    CHECK(test_fixtures::VerifyTextureSubresourceU32(
+        queue, dstTex.Get(), 3u, kGlobalMip3Word, "overlap copied global mip 3"));
+    CHECK(test_fixtures::VerifyTextureSubresourceU32(
+        queue, dstTex.Get(), 1u, kCoarseMip1Word, "overlap leaves coarse mip"));
+    std::puts("PASS: real-GPU mip overlap copy hit global mips [2..4), preserved coarse mip, S_FALSE queued nothing");
+    return true;
+}
+
 struct Recording {
     ComPtr<ID3D12CommandAllocator> allocator;
     std::unique_ptr<ScarlettCommandList, ReleaseRecording> list;
@@ -6300,6 +6444,12 @@ std::vector<CaseSpec> BuildCaseRegistry()
     cases.push_back(makeGpu("alias-twin-recording-retirement",
         "Close and abandoned title Release discard HDR twin recording metadata; no GPU submission",
         [](ID3D12Device& dev) { return RunAliasTwinRecordingRetirementOracle(dev); }, "texture-alias,lifetime"));
+    cases.push_back(makeGpu("alias-twin-last-owner-unlink",
+        "HDR twin cache unlinks only when the last title wrapper sharing one native source is released",
+        [](ID3D12Device& dev) { return RunAliasTwinLastOwnerUnlinkOracle(dev); }, "texture-alias,lifetime"));
+    cases.push_back(makeGpu("mip-overlap-copy",
+        "Real-GPU mip overlap copy hit, coarse-mip preservation, and S_FALSE no-queue guards",
+        [](ID3D12Device& dev) { return RunMipOverlapCopyGpuOracle(dev); }, "texture-alias,gpu-readback"));
     cases.push_back(makeGpu("reserved-buffer", "Reserved tiled buffer alias oracle",
         [](ID3D12Device& dev) { return RunReservedBufferAliasOracle(dev); }));
 

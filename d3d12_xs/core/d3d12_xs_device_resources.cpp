@@ -4418,6 +4418,10 @@ void ScarlettDevice::OnScarlettResourceDestroyed(
         // Revoke VA-dependent owners on final binding removal so they cannot
         // keep the native object alive forever. GPU ownership and native VA
         // identity are retired separately by its native lifetime tag.
+        // Cross-format twins drop only cache ownership here; in-flight
+        // holders keep their entries alive until their final release.
+        pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().OnSourceDestroyed(
+            nativeRes);
         pc_compat::memory::ResourceAliasManager::Instance().EraseShadowTwinsForSource(nativeRes);
         const D3D12_RESOURCE_DESC destroyedDesc = nativeRes->GetDesc();
         if (destroyedDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
