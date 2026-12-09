@@ -54,6 +54,7 @@ bool TryExpandQuadListIndices(
     ScarlettCommandList& list,
     UINT indexCount,
     UINT startIndex,
+    INT baseVertex,
     D3D12_INDEX_BUFFER_VIEW& outIbView,
     UINT& outDrawX) noexcept
 try
@@ -96,6 +97,25 @@ try
             reinterpret_cast<const void*>(static_cast<UINT_PTR>(titleIb.BufferLocation + ibSrcOffset)),
             static_cast<SIZE_T>(ibSrcBytes))) {
         return false;
+    }
+    {
+        uint64_t minIndex = UINT64_MAX, maxIndex = 0ull;
+        if (indexBytes == 2u) {
+            const auto* src16 = reinterpret_cast<const uint16_t*>(g_quadScratch.data());
+            for (UINT i = 0u; i < indexCount; ++i) {
+                minIndex = (std::min)(minIndex, static_cast<uint64_t>(src16[i]));
+                maxIndex = (std::max)(maxIndex, static_cast<uint64_t>(src16[i]));
+            }
+        } else {
+            const auto* src32 = reinterpret_cast<const uint32_t*>(g_quadScratch.data());
+            for (UINT i = 0u; i < indexCount; ++i) {
+                minIndex = (std::min)(minIndex, static_cast<uint64_t>(src32[i]));
+                maxIndex = (std::max)(maxIndex, static_cast<uint64_t>(src32[i]));
+            }
+        }
+        if (!QuadListVertexRangeInBounds64(baseVertex, minIndex, maxIndex)) {
+            return false;
+        }
     }
     const UINT64 dstIbBytes = expandedCount64 * indexBytes;
     pipeline_binding::VertexUploadSlice slice{};

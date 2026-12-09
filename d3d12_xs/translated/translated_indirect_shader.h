@@ -170,7 +170,17 @@ void ConvertRecord(Job job, uint record, uint activeCount, uint lane, uint valid
                 uint instances = min(first.y, kMaxVertexInstances / max(first.x, 1u));
                 limited = instances != first.y;
                 first.y = instances;
-                cost = first.x * instances;
+                // 64-bit Start+Count envelopes in 32-bit lane math: reject
+                // records whose vertex/index or instance range wraps UINT.
+                const bool startWraps = first.z > 0xFFFFFFFFu - first.x;
+                const bool instanceWraps = job.kind == 1u
+                    ? (last > 0xFFFFFFFFu - first.y)
+                    : (first.w > 0xFFFFFFFFu - first.y);
+                if (startWraps || instanceWraps) {
+                    first.xy = uint2(0u, 0u);
+                    limited = true;
+                }
+                cost = first.x * first.y;
             }
         } else if (job.kind == 2u) {
             first.yz = uint2(LoadInput(job.srcSlot, src + 4u), LoadInput(job.srcSlot, src + 8u));

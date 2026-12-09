@@ -4451,7 +4451,7 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
         if (cpuQuadList) {
             if (command.operation == TranslatedGraphicsOperation::DrawIndexed) {
                 if (!TryExpandQuadListIndices(
-                        *this, command.x, command.z, ready.indexBuffer, effectiveDrawX)) {
+                        *this, command.x, command.z, command.baseVertex, ready.indexBuffer, effectiveDrawX)) {
                     return skip(TraceKind::Recording, SkipBucket::Topology,
                                 "skip=console-poly-indexed-expand-failed",
                                 static_cast<UINT>(topology), command.x);

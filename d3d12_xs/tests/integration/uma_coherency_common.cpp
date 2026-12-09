@@ -665,6 +665,11 @@ bool CheckInputAssemblerProjections(ID3D12Device* device, ID3D12Resource* native
     const bool validBuilt = translated_ia::TryBuildSvVertexIdQuadListIndexBuffer(
         *list, 32u, 0u, quadIb, quadIndexCount, quadBaseVertex) &&
         quadIndexCount == 48u && quadBaseVertex == 0;
+    const bool vertexRangeOk =
+        translated_ia::QuadListVertexRangeInBounds64(-3, 3ull, 10ull) &&
+        !translated_ia::QuadListVertexRangeInBounds64(-3, 2ull, 10ull) &&
+        !translated_ia::QuadListVertexRangeInBounds64((std::numeric_limits<INT>::min)(), 0ull, 0ull) &&
+        translated_ia::QuadListVertexRangeInBounds64((std::numeric_limits<INT>::max)(), 0ull, 0ull);
 
     // Staging reuse validation: a stride-misaligned sub-view must not reuse a
     // staged region, and a corrupted cached quad index view must rebuild.
@@ -696,7 +701,7 @@ bool CheckInputAssemblerProjections(ID3D12Device* device, ID3D12Resource* native
                 q2.Format == DXGI_FORMAT_R32_UINT && q2.BufferLocation != 0ull;
         }
     }
-    return recordingOk && overflowRejected && validBuilt && stagingReuseOk;
+    return recordingOk && overflowRejected && validBuilt && vertexRangeOk && stagingReuseOk;
 }
 
 bool CheckRegistryRootResolveOptions(

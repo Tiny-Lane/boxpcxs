@@ -428,7 +428,7 @@ int TestIndirectDispatchAndGraphicsGpu(IndirectPayloadGpuFixture& fx)
                                D3D12_RESOURCE_STATE_COPY_DEST, sizeof(input), source.GetAddressOf())));
     CHECK(SUCCEEDED(CreateSeededUploadBuffer(device, &actualCount, sizeof(actualCount), count.GetAddressOf())));
     CHECK(SUCCEEDED(CreateCommittedBuffer(device, D3D12_HEAP_TYPE_READBACK,
-                               D3D12_RESOURCE_STATE_COPY_DEST, 512u, readback.GetAddressOf())));
+                               D3D12_RESOURCE_STATE_COPY_DEST, 1024u, readback.GetAddressOf())));
 
     list->CopyBufferRegion(source.Get(), 0u, upload.Get(), 0u, sizeof(input));
     D3D12_RESOURCE_BARRIER barrier{};
@@ -495,7 +495,7 @@ int TestIndirectDispatchAndGraphicsGpu(IndirectPayloadGpuFixture& fx)
     constexpr UINT drawBase = 256u;
     constexpr UINT revisedOffset = drawBase + drawCount * drawStride;
     constexpr UINT indexedOffset = revisedOffset + drawStride;
-    std::array<UINT, drawCount * 4u + 4u + 5u + 6u> draws{};
+    std::array<UINT, drawCount * 4u + 4u + 5u + 6u + 4u + 6u> draws{};
     for (UINT i = 0u; i < drawCount; ++i) {
         draws[i * 4u] = 3u + i;
         draws[i * 4u + 1u] = i + 1u;
@@ -506,9 +506,17 @@ int TestIndirectDispatchAndGraphicsGpu(IndirectPayloadGpuFixture& fx)
     constexpr UINT indexed[]{6u, 3u, 11u, 0xfffffffdu, 8u};
     constexpr UINT rejectedIndexed[]{1u << 23, 2u, 13u, 0xfffffffbu, 9u, 0x43210000u};
     constexpr UINT rejectedIndexedOffset = indexedOffset + sizeof(indexed);
+    // Start+Count wraps past UINT_MAX (64-bit envelope): both records must
+    // convert to zero-count draws with the start words preserved.
+    constexpr UINT wrapDraw[]{3u, 1u, 0xFFFFFFFEu, 0u};
+    constexpr UINT wrapIndexed[]{6u, 1u, 0xFFFFFFFEu, 0u, 0u, 0xBEEFCAFEu};
+    constexpr UINT wrapDrawOffset = rejectedIndexedOffset + sizeof(rejectedIndexed);
+    constexpr UINT wrapIndexedOffset = wrapDrawOffset + sizeof(wrapDraw);
     std::memcpy(draws.data() + drawCount * 4u, revised, sizeof(revised));
     std::memcpy(draws.data() + drawCount * 4u + 4u, indexed, sizeof(indexed));
     std::memcpy(draws.data() + drawCount * 4u + 4u + 5u, rejectedIndexed, sizeof(rejectedIndexed));
+    std::memcpy(draws.data() + drawCount * 4u + 4u + 5u + 6u, wrapDraw, sizeof(wrapDraw));
+    std::memcpy(draws.data() + drawCount * 4u + 4u + 5u + 6u + 4u, wrapIndexed, sizeof(wrapIndexed));
 
     ComPtr<ID3D12Resource> drawUpload, drawSource;
     CHECK(SUCCEEDED(CreateSeededUploadBuffer(device, draws.data(), sizeof(draws), drawUpload.GetAddressOf())));
@@ -554,16 +562,27 @@ int TestIndirectDispatchAndGraphicsGpu(IndirectPayloadGpuFixture& fx)
     draw.options.dstArgsOffsetBytes = rejectedIndexedOffset;
     CHECK(SUCCEEDED(pass.Record(list, scratch, drawSource.Get(), nullptr, draw.options)));
 
+    draw.options.kind = IndirectArgumentKind::DrawInstanced;
+    draw.options.strideBytes = sizeof(wrapDraw);
+    draw.options.srcArgsOffsetBytes = drawCount * drawStride + sizeof(revised) + sizeof(indexed) + sizeof(rejectedIndexed);
+    draw.options.dstArgsOffsetBytes = wrapDrawOffset;
+    CHECK(SUCCEEDED(pass.Record(list, scratch, drawSource.Get(), nullptr, draw.options)));
+    draw.options.kind = IndirectArgumentKind::DrawIndexed;
+    draw.options.strideBytes = sizeof(wrapIndexed);
+    draw.options.srcArgsOffsetBytes += sizeof(wrapDraw);
+    draw.options.dstArgsOffsetBytes = wrapIndexedOffset;
+    CHECK(SUCCEEDED(pass.Record(list, scratch, drawSource.Get(), nullptr, draw.options)));
+
     barrier.Transition.pResource = scratch.Arguments();
     barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
     barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
     barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
     list->ResourceBarrier(1u, &barrier);
-    list->CopyBufferRegion(readback.Get(), 0u, scratch.Arguments(), 0u, 512u);
+    list->CopyBufferRegion(readback.Get(), 0u, scratch.Arguments(), 0u, 1024u);
 
     CHECK(fx.SubmitAndWait() == 0);
 
-    const D3D12_RANGE readRange{0u, 512u};
+    const D3D12_RANGE readRange{0u, 1024u};
     const D3D12_RANGE noWrite{0u, 0u};
     void* cpu = nullptr;
     CHECK(SUCCEEDED(readback->Map(0u, &readRange, &cpu)) && cpu != nullptr);
@@ -587,6 +606,10 @@ int TestIndirectDispatchAndGraphicsGpu(IndirectPayloadGpuFixture& fx)
     CHECK(std::memcmp(words + indexedOffset / sizeof(UINT), indexed, sizeof(indexed)) == 0);
     const UINT expectedRejectedIndexed[]{0u, 0u, 13u, 0xfffffffbu, 9u, 0x43210000u};
     CHECK(std::memcmp(words + rejectedIndexedOffset / 4u, expectedRejectedIndexed, sizeof(expectedRejectedIndexed)) == 0);
+    const UINT expectedWrapDraw[]{0u, 0u, 0xFFFFFFFEu, 0u};
+    CHECK(std::memcmp(words + wrapDrawOffset / 4u, expectedWrapDraw, sizeof(expectedWrapDraw)) == 0);
+    const UINT expectedWrapIndexed[]{0u, 0u, 0xFFFFFFFEu, 0u, 0u, 0xBEEFCAFEu};
+    CHECK(std::memcmp(words + wrapIndexedOffset / 4u, expectedWrapIndexed, sizeof(expectedWrapIndexed)) == 0);
     readback->Unmap(0u, &noWrite);
     return 0;
 }
