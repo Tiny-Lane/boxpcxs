@@ -464,6 +464,11 @@ private:
         std::vector<Microsoft::WRL::ComPtr<IUnknown>> transientLeases;
         std::vector<std::shared_ptr<XMemCompatPhysicalLayoutLease>> physicalLayouts;
         std::vector<DeferredCompletionWrite> deferredWrites;
+        // Stamped when the batch enters the caller-owned inline fallback,
+        // where range cancellation cannot strip it directly. Publication
+        // rechecks cancellation ranges recorded after this generation.
+        UINT64 inlineCancelGeneration = 0ull;
+        bool deferredWritesInlineRetire = false;
         DeferredCompletionPublishFn publishWrite = nullptr;
         DeferredCompletionPublishDwordFn publishDword = nullptr;
         CompletionCallback onGpuComplete;

@@ -156,6 +156,23 @@ struct ScarlettCommandSubmission::AsyncRetireState {
     std::condition_variable retireIdleCv;
     std::deque<std::vector<Batch>> retireQueue;
     std::vector<Batch> activeChunk;
+    // Cancellation ranges recorded after stripping pending_, activeChunk and
+    // retireQueue. Inline-retired batches live in a caller-owned vector, so
+    // publication rechecks ranges newer than the batch generation stamp.
+    // The vector and deferredCancelAllGeneration are protected by
+    // completionExecMutex. The generation counter and outstanding count are
+    // atomic because stamping happens under mutex_, and acquiring
+    // completionExecMutex there would invert the cancel lock order
+    // (completionExecMutex -> mutex_).
+    struct CancelledDeferredRange {
+        UINT64 startAddr = 0;
+        UINT64 endAddr = 0;
+        UINT64 generation = 0;
+    };
+    std::vector<CancelledDeferredRange> cancelledDeferredRanges;
+    UINT64 deferredCancelAllGeneration = 0;
+    std::atomic<UINT64> deferredCancelGeneration{0};
+    std::atomic<std::size_t> inlineDeferredBatches{0};
     std::mutex objectPoolMutex;
     bool objectPoolStopping = false;
     std::vector<std::vector<Microsoft::WRL::ComPtr<IUnknown>>> objectVecPool;
@@ -888,6 +905,7 @@ HRESULT ScarlettCommandSubmission::AttachDeferredCompletion(UINT64 completionVal
             AddPendingDeferredWrites(synthetic.deferredWrites.size());
             std::vector<Batch> retired;
             try {
+                inlineFallback.reserve(inlineFallback.size() + 1u);
                 retired.push_back(std::move(synthetic));
             } catch (const std::bad_alloc&) {
                 SubPendingDeferredWrites(synthetic.deferredWrites.size());
@@ -999,6 +1017,24 @@ UINT64 ScarlettCommandSubmission::CancelDeferredWritesInRange(UINT64 startAddr, 
         for (auto& chunk : st->retireQueue) {
             for (auto& batch : chunk) {
                 cancelled += stripBatch(batch);
+            }
+        }
+        // Record after the visible strips, still under completionExecMutex:
+        // batches stamped while mutex_ was held are already counted here, and
+        // publication of inline batches waits for this mutex. Recording fails
+        // only on allocation failure; then strip every write of batches
+        // stamped before this generation instead of publishing any of them.
+        if (st->inlineDeferredBatches.load(std::memory_order_acquire) != 0u) {
+            const UINT64 generation =
+                st->deferredCancelGeneration.fetch_add(1u, std::memory_order_acq_rel) + 1ull;
+            try {
+                AsyncRetireState::CancelledDeferredRange range;
+                range.startAddr = startAddr;
+                range.endAddr = endAddr;
+                range.generation = generation;
+                st->cancelledDeferredRanges.push_back(range);
+            } catch (...) {
+                st->deferredCancelAllGeneration = generation;
             }
         }
     }
@@ -1667,6 +1703,43 @@ void ScarlettCommandSubmission::PublishBatchDeferredWritesLocked(ScarlettCommand
         return;
     }
     const std::size_t writeCount = batch.deferredWrites.size();
+    // CompleteBatch holds completionExecMutex on this path, so the recorded
+    // ranges are stable. Inline batches were stamped at retire time; strip
+    // only writes covered by ranges recorded after that stamp. Stripped and
+    // published writes share the single SubPendingDeferredWrites below.
+    if (batch.deferredWritesInlineRetire && owner) {
+        if (AsyncRetireState* st = owner->asyncRetire_.get()) {
+            const auto overlaps = [](UINT64 addr, UINT64 bytes, UINT64 start, UINT64 end) noexcept -> bool {
+                if (addr > (std::numeric_limits<UINT64>::max)() - bytes) {
+                    return addr < end;
+                }
+                return addr < end && (addr + bytes) > start;
+            };
+            const bool cancelAll = st->deferredCancelAllGeneration > batch.inlineCancelGeneration;
+            const std::size_t before = batch.deferredWrites.size();
+            batch.deferredWrites.erase(
+                std::remove_if(batch.deferredWrites.begin(), batch.deferredWrites.end(),
+                               [&](const DeferredCompletionWrite& w) noexcept {
+                                   if (cancelAll) {
+                                       return true;
+                                   }
+                                   const UINT64 bytes = w.isDword ? sizeof(UINT32) : sizeof(UINT64);
+                                   for (const auto& range : st->cancelledDeferredRanges) {
+                                       if (range.generation > batch.inlineCancelGeneration &&
+                                           overlaps(w.address, bytes, range.startAddr, range.endAddr)) {
+                                           return true;
+                                       }
+                                   }
+                                   return false;
+                               }),
+                batch.deferredWrites.end());
+            const std::size_t cancelledHere = before - batch.deferredWrites.size();
+            if (cancelledHere != 0u) {
+                GetScarlettSubmissionWaitProfile().asyncWritesCancelled.fetch_add(
+                    static_cast<UINT64>(cancelledHere), std::memory_order_relaxed);
+            }
+        }
+    }
     if (FAILED(batch.completionStatus)) {
         batch.deferredWrites.clear();
         if (owner) {
@@ -1745,7 +1818,17 @@ void ScarlettCommandSubmission::ExecuteAndReleaseBatches(std::vector<Batch>& bat
         return;
     }
     AsyncRetireState* const st = asyncRetire_.get();
-    for (auto& batch : batches) CompleteBatch(this, st, batch);
+    for (auto& batch : batches) {
+        CompleteBatch(this, st, batch);
+        if (st && batch.deferredWritesInlineRetire) {
+            batch.deferredWritesInlineRetire = false;
+            if (st->inlineDeferredBatches.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+                std::lock_guard<std::mutex> execLock(st->completionExecMutex);
+                st->cancelledDeferredRanges.clear();
+                st->deferredCancelAllGeneration = 0ull;
+            }
+        }
+    }
     RecycleObjectVectors(st, batches);
 }
 
@@ -1971,9 +2054,24 @@ void ScarlettCommandSubmission::EnqueueRetiredInOrderLocked(
             GetScarlettSubmissionWaitProfile().inlineRetiredBatches.fetch_add(retired.size(), std::memory_order_relaxed);
         }
         for (auto& b : retired) {
+            if (st && !b.deferredWrites.empty()) {
+                b.inlineCancelGeneration =
+                    st->deferredCancelGeneration.load(std::memory_order_acquire);
+                b.deferredWritesInlineRetire = true;
+                st->inlineDeferredBatches.fetch_add(1u, std::memory_order_relaxed);
+            }
             try {
                 inlineFallback.push_back(std::move(b));
             } catch (...) {
+                // Reserve-ahead before extraction (CollectLocked and
+                // AttachDeferredCompletion) makes allocation here impossible.
+                // Complete in place rather than destroying a batch that still
+                // owns a publication point or completion callback.
+                CompleteBatch(this, st, b);
+                if (st && b.deferredWritesInlineRetire) {
+                    b.deferredWritesInlineRetire = false;
+                    st->inlineDeferredBatches.fetch_sub(1u, std::memory_order_relaxed);
+                }
             }
         }
     }
@@ -2696,6 +2794,14 @@ HRESULT ScarlettCommandSubmission::CollectLocked(
             inFlightLists_.clear();
             unmarkedExternalFences_ = 0u;
             if (pending_) {
+                // Reserve the inline destination before extraction so the
+                // fallback push cannot allocate. On failure the batches stay
+                // queued and the removal reason remains the visible result.
+                try {
+                    inlineFallback.reserve(inlineFallback.size() + pending_->size());
+                } catch (...) {
+                    return deviceStatus;
+                }
                 std::vector<Batch> retired;
                 MoveBatchesToRetired(*pending_, pending_->end(), retired, deviceStatus);
                 EnqueueRetiredInOrderLocked(
@@ -2714,6 +2820,12 @@ HRESULT ScarlettCommandSubmission::CollectLocked(
             const auto firstCompletion = includeCompletionWork ? pending_->end()
                 : std::find_if(pending_->begin(), pending_->end(),
                     [](const Batch& batch) { return batch.HasCompletionWork(); });
+            try {
+                inlineFallback.reserve(inlineFallback.size() +
+                    static_cast<std::size_t>(std::distance(pending_->begin(), firstCompletion)));
+            } catch (...) {
+                return DXGI_ERROR_DEVICE_REMOVED;
+            }
             std::vector<Batch> retired;
             MoveBatchesToRetired(*pending_, firstCompletion, retired, DXGI_ERROR_DEVICE_REMOVED);
             EnqueueRetiredInOrderLocked(
@@ -2729,6 +2841,12 @@ HRESULT ScarlettCommandSubmission::CollectLocked(
             return !batch.value || batch.value > completed ||
                    (!includeCompletionWork && batch.HasCompletionWork());
         });
+    try {
+        inlineFallback.reserve(inlineFallback.size() +
+            static_cast<std::size_t>(std::distance(pending_->begin(), firstPending)));
+    } catch (...) {
+        return E_OUTOFMEMORY;
+    }
     std::vector<Batch> retired;
     if (!MoveBatchesToRetired(*pending_, firstPending, retired, S_OK)) {
         return E_OUTOFMEMORY;
