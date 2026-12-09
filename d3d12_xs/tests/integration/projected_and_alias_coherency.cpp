@@ -2416,6 +2416,990 @@ int RunGpuOptimalL1Admission()
     return kTestRcPass;
 }
 
+// R66 WB extremes: unaligned byte writes inside GPU-owned DWORDs, a whole
+// GPU-owned page whose first refresh has no projected baseline, and empty /
+// whole-page / partial-byte ownership combinations. Each subcase uses a fresh
+// native buffer, registry, and title page so records and baselines do not leak.
+int RunProjectedUmaUnalignedAndExtremes()
+{
+    using namespace pc_compat::d3d12_internal;
+    using Microsoft::WRL::ComPtr;
+    using namespace pc_compat::test_fixtures;
+    constexpr UINT64 pageBytes = 4096ull;
+    constexpr UINT64 nativeBase = pageBytes;
+    constexpr UINT64 wordBytes = sizeof(UINT32);
+    using Words = std::array<UINT32, 3>;
+    constexpr Words original{0x10203040u, 0x11223344u, 0x01020304u};
+    constexpr Words gpuSeeds{0xA1B2C3D4u, 0xB1C2D3E4u, 0xC1D2E3F4u};
+    const auto fail = [](const char* step) {
+        std::printf("FAIL: R66 extremes %s\n", step);
+        return kTestRcFail;
+    };
+    const auto titleIsWritable = [&](const void* base) noexcept {
+        MEMORY_BASIC_INFORMATION region{};
+        return base && VirtualQuery(base, &region, sizeof(region)) == sizeof(region) &&
+               region.AllocationBase == base && region.BaseAddress == base &&
+               region.RegionSize >= pageBytes && region.State == MEM_COMMIT &&
+               region.Type == MEM_PRIVATE && region.Protect == PAGE_READWRITE;
+    };
+
+    DirectQueueFixture gpu;
+    if (!gpu.Init()) return ReturnTestBlocked("native D3D12 direct queue unavailable");
+    ComPtr<ID3D12Resource> upload, readback;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    if (!gpu.CreateBuffer(pageBytes, D3D12_HEAP_TYPE_READBACK,
+                          D3D12_RESOURCE_STATE_COPY_DEST, readback) ||
+        FAILED(gpu.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                  IID_PPV_ARGS(&allocator))) ||
+        FAILED(gpu.device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                             allocator.Get(), nullptr, IID_PPV_ARGS(&list)))) {
+        return fail("readback and command-list creation");
+    }
+    ScarlettCommandSubmission submission(gpu.queue.Get());
+    std::vector<ComPtr<ID3D12Resource>> transfers;
+    const auto closeSubmitReset = [&](ID3D12Resource* nativeRes) -> bool {
+        std::vector<IUnknown*> keep{allocator.Get(), list.Get(), nativeRes, upload.Get(), readback.Get()};
+        for (const auto& resource : transfers) keep.push_back(resource.Get());
+        ID3D12CommandList* batch[]{list.Get()};
+        UINT64 value = 0ull;
+        if (FAILED(list->Close()) || submission.Execute(1u, batch, &value, keep) != S_OK ||
+            value == 0ull ||
+            WaitForFenceProgress(submission.ReferenceCompletionFence().Get(), value, 5000u,
+                                 gpu.device.Get()) != S_OK) {
+            return false;
+        }
+        transfers.clear();
+        return SUCCEEDED(allocator->Reset()) &&
+               SUCCEEDED(list->Reset(allocator.Get(), nullptr));
+    };
+    const auto copyOut = [&](ID3D12Resource* nativeRes, UINT64 bytes,
+                             std::vector<std::byte>& out) -> bool {
+        RecordCopyCommonBufferToReadback(list.Get(), readback.Get(), 0ull, nativeRes, nativeBase, bytes);
+        if (!closeSubmitReset(nativeRes)) return false;
+        out.resize(static_cast<size_t>(bytes));
+        return SUCCEEDED(ReadbackBufferBytes(readback.Get(), 0ull, out.data(), out.size()));
+    };
+    const auto recordGpuWord = [&](ID3D12Resource* nativeRes, UINT64 nativeOff, UINT64 uploadOff) {
+        const auto toDest = TransitionBarrier(nativeRes, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_COPY_DEST);
+        list->ResourceBarrier(1u, &toDest);
+        list->CopyBufferRegion(nativeRes, nativeOff, upload.Get(), uploadOff, wordBytes);
+        const auto toCommon = TransitionBarrier(nativeRes, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                D3D12_RESOURCE_STATE_COMMON);
+        list->ResourceBarrier(1u, &toCommon);
+    };
+    const auto refreshSynced = [&](ID3D12Resource* nativeRes, const UmaBufferRefreshContext& ctx,
+                                   UINT64 titleVa, UINT64 token) {
+        const auto result = RefreshRegisteredUmaBufferAtVa(ctx, nativeRes, titleVa, pageBytes, token);
+        return result.status == UmaBufferRefreshStatus::SyncedDefaultHeap && result.recordedGpuCopy;
+    };
+    const auto wordAt = [](const std::vector<std::byte>& buf, UINT64 off) {
+        UINT32 value = 0u;
+        std::memcpy(&value, buf.data() + static_cast<size_t>(off), sizeof(value));
+        return value;
+    };
+    const auto makeCtx = [&](ID3D12Device* device, ScarlettResourceAddressRegistry* registry) {
+        UmaBufferRefreshContext ctx{};
+        ctx.device = device;
+        ctx.cmdList = list.Get();
+        ctx.transferResources = &transfers;
+        ctx.resourceRegistry = registry;
+        return ctx;
+    };
+    auto& tracker = GpuWrittenResourceTracker::Instance();
+    std::vector<std::byte> actual;
+
+    // Subcase B: unaligned byte writes at offsets 6 and 9 reclaim only the
+    // enclosing DWORDs; the untouched GPU-owned sibling word stays intact.
+    {
+        ScopedVirtualMem title;
+        if (!title.Allocate(static_cast<SIZE_T>(pageBytes))) return fail("unaligned WB allocation");
+        const auto titleVa = reinterpret_cast<UINT64>(title.ptr);
+        auto* cpuWords = static_cast<UINT32*>(title.ptr);
+        auto* cpuBytes = static_cast<std::byte*>(title.ptr);
+        if (!titleIsWritable(title.ptr)) return ReturnTestBlocked("unaligned page is not writable for baseline");
+        std::memcpy(cpuWords, original.data(), sizeof(original));
+        ComPtr<ID3D12Resource> native;
+        if (!gpu.CreateBuffer(nativeBase + pageBytes, D3D12_HEAP_TYPE_DEFAULT,
+                              D3D12_RESOURCE_STATE_COMMON, native) ||
+            FAILED(CreateSeededUploadBuffer(gpu.device.Get(), gpuSeeds.data(), sizeof(gpuSeeds), upload))) {
+            return fail("unaligned buffer creation");
+        }
+        auto registry = ScarlettResourceAddressRegistry::Create();
+        if (!registry) return fail("unaligned registry creation");
+        auto view = registry->RegisterProjectedBuffer(titleVa, pageBytes, native.Get(), nativeBase);
+        if (!view.Valid()) return fail("unaligned live projected binding");
+        ScopedUmaResourceHygiene hygiene({native.Get()}, {list.Get()});
+        const auto ctx = makeCtx(gpu.device.Get(), registry.get());
+        if (!refreshSynced(native.Get(), ctx, titleVa, view.Token())) return fail("unaligned initial landing");
+        recordGpuWord(native.Get(), nativeBase, 0ull);
+        recordGpuWord(native.Get(), nativeBase + wordBytes, wordBytes);
+        recordGpuWord(native.Get(), nativeBase + 2ull * wordBytes, 2ull * wordBytes);
+        if (!copyOut(native.Get(), sizeof(Words), actual) || wordAt(actual, 0ull) != gpuSeeds[0] ||
+            wordAt(actual, wordBytes) != gpuSeeds[1] || wordAt(actual, 2ull * wordBytes) != gpuSeeds[2]) {
+            return fail("unaligned GPU seed landing");
+        }
+        tracker.MarkWritten(native.Get(), nativeBase, nativeBase + wordBytes);
+        tracker.MarkWritten(native.Get(), nativeBase + wordBytes, nativeBase + 2ull * wordBytes);
+        tracker.MarkWritten(native.Get(), nativeBase + 2ull * wordBytes, nativeBase + 3ull * wordBytes);
+        if (!titleIsWritable(title.ptr)) return ReturnTestBlocked("unaligned page is not writable after baseline");
+        cpuBytes[6] = std::byte{0xEFu};
+        cpuBytes[7] = std::byte{0xBEu};
+        cpuBytes[9] = std::byte{0x5Au};
+        if (!refreshSynced(native.Get(), ctx, titleVa, view.Token()) ||
+            !copyOut(native.Get(), sizeof(Words), actual)) {
+            return fail("unaligned projected refresh");
+        }
+        // Changed runs align to DWORD boundaries: word 1 keeps its baseline low
+        // half (0x3344), word 2 keeps baseline bytes outside offset 9.
+        if (wordAt(actual, 0ull) != gpuSeeds[0] || wordAt(actual, wordBytes) != 0xBEEF3344u ||
+            wordAt(actual, 2ull * wordBytes) != 0x01035A04u) {
+            return fail("unaligned readback words");
+        }
+        if (!tracker.IsRangeWritten(native.Get(), nativeBase, wordBytes) ||
+            tracker.IsRangeWritten(native.Get(), nativeBase + wordBytes, wordBytes) ||
+            tracker.IsRangeWritten(native.Get(), nativeBase + 2ull * wordBytes, wordBytes)) {
+            return fail("unaligned selective ownership reclaim");
+        }
+        std::puts("PASS: R66 unaligned byte writes reclaim enclosing DWORDs and preserve the GPU sibling");
+    }
+
+    // Subcase C: the first refresh of a whole GPU-owned page has no projected
+    // baseline, so it records no copy and the stale CPU words never land.
+    {
+        ScopedVirtualMem title;
+        if (!title.Allocate(static_cast<SIZE_T>(pageBytes))) return fail("no-baseline WB allocation");
+        const auto titleVa = reinterpret_cast<UINT64>(title.ptr);
+        auto* cpuWords = static_cast<UINT32*>(title.ptr);
+        if (!titleIsWritable(title.ptr)) return ReturnTestBlocked("no-baseline page is not writable");
+        std::memcpy(cpuWords, original.data(), sizeof(original));
+        ComPtr<ID3D12Resource> native;
+        if (!gpu.CreateBuffer(nativeBase + pageBytes, D3D12_HEAP_TYPE_DEFAULT,
+                              D3D12_RESOURCE_STATE_COMMON, native) ||
+            FAILED(CreateSeededUploadBuffer(gpu.device.Get(), gpuSeeds.data(), sizeof(gpuSeeds), upload))) {
+            return fail("no-baseline buffer creation");
+        }
+        auto registry = ScarlettResourceAddressRegistry::Create();
+        if (!registry) return fail("no-baseline registry creation");
+        auto view = registry->RegisterProjectedBuffer(titleVa, pageBytes, native.Get(), nativeBase);
+        if (!view.Valid()) return fail("no-baseline live projected binding");
+        ScopedUmaResourceHygiene hygiene({native.Get()}, {list.Get()});
+        const auto ctx = makeCtx(gpu.device.Get(), registry.get());
+        recordGpuWord(native.Get(), nativeBase, 0ull);
+        recordGpuWord(native.Get(), nativeBase + wordBytes, wordBytes);
+        recordGpuWord(native.Get(), nativeBase + 2ull * wordBytes, 2ull * wordBytes);
+        if (!copyOut(native.Get(), sizeof(Words), actual) || wordAt(actual, 0ull) != gpuSeeds[0] ||
+            wordAt(actual, wordBytes) != gpuSeeds[1] || wordAt(actual, 2ull * wordBytes) != gpuSeeds[2]) {
+            return fail("no-baseline GPU seed landing");
+        }
+        tracker.MarkWritten(native.Get(), nativeBase, nativeBase + pageBytes);
+        const auto result = RefreshRegisteredUmaBufferAtVa(ctx, native.Get(), titleVa, pageBytes, view.Token());
+        if (result.status != UmaBufferRefreshStatus::SkippedGpuWritten || result.recordedGpuCopy) {
+            return fail("no-baseline whole-page skip result");
+        }
+        if (!copyOut(native.Get(), sizeof(Words), actual) || wordAt(actual, 0ull) != gpuSeeds[0] ||
+            wordAt(actual, wordBytes) != gpuSeeds[1] || wordAt(actual, 2ull * wordBytes) != gpuSeeds[2] ||
+            !tracker.IsRangeWritten(native.Get(), nativeBase, wordBytes) ||
+            !tracker.IsRangeWritten(native.Get(), nativeBase + pageBytes - wordBytes, wordBytes)) {
+            return fail("no-baseline whole-page ownership retained");
+        }
+        std::puts("PASS: R66 whole GPU-owned page without baseline is skipped on first refresh");
+    }
+
+    // Subcase D1: whole-page ownership with a baseline reclaims only the one
+    // CPU-changed DWORD and keeps the remaining GPU words owned.
+    {
+        ScopedVirtualMem title;
+        if (!title.Allocate(static_cast<SIZE_T>(pageBytes))) return fail("whole WB allocation");
+        const auto titleVa = reinterpret_cast<UINT64>(title.ptr);
+        auto* cpuWords = static_cast<UINT32*>(title.ptr);
+        if (!titleIsWritable(title.ptr)) return ReturnTestBlocked("whole page is not writable for baseline");
+        std::memcpy(cpuWords, original.data(), sizeof(original));
+        ComPtr<ID3D12Resource> native;
+        if (!gpu.CreateBuffer(nativeBase + pageBytes, D3D12_HEAP_TYPE_DEFAULT,
+                              D3D12_RESOURCE_STATE_COMMON, native) ||
+            FAILED(CreateSeededUploadBuffer(gpu.device.Get(), gpuSeeds.data(), sizeof(gpuSeeds), upload))) {
+            return fail("whole buffer creation");
+        }
+        auto registry = ScarlettResourceAddressRegistry::Create();
+        if (!registry) return fail("whole registry creation");
+        auto view = registry->RegisterProjectedBuffer(titleVa, pageBytes, native.Get(), nativeBase);
+        if (!view.Valid()) return fail("whole live projected binding");
+        ScopedUmaResourceHygiene hygiene({native.Get()}, {list.Get()});
+        const auto ctx = makeCtx(gpu.device.Get(), registry.get());
+        if (!refreshSynced(native.Get(), ctx, titleVa, view.Token())) return fail("whole initial landing");
+        recordGpuWord(native.Get(), nativeBase, 0ull);
+        recordGpuWord(native.Get(), nativeBase + wordBytes, wordBytes);
+        recordGpuWord(native.Get(), nativeBase + 2ull * wordBytes, 2ull * wordBytes);
+        if (!copyOut(native.Get(), sizeof(Words), actual) || wordAt(actual, 0ull) != gpuSeeds[0] ||
+            wordAt(actual, wordBytes) != gpuSeeds[1] || wordAt(actual, 2ull * wordBytes) != gpuSeeds[2]) {
+            return fail("whole GPU seed landing");
+        }
+        tracker.MarkWritten(native.Get(), nativeBase, nativeBase + pageBytes);
+        if (!titleIsWritable(title.ptr)) return ReturnTestBlocked("whole page is not writable after baseline");
+        cpuWords[1] = 0x20304050u;
+        if (!refreshSynced(native.Get(), ctx, titleVa, view.Token()) ||
+            !copyOut(native.Get(), sizeof(Words), actual)) {
+            return fail("whole baseline projected refresh");
+        }
+        if (wordAt(actual, 0ull) != gpuSeeds[0] || wordAt(actual, wordBytes) != 0x20304050u ||
+            wordAt(actual, 2ull * wordBytes) != gpuSeeds[2]) {
+            return fail("whole baseline readback words");
+        }
+        if (!tracker.IsRangeWritten(native.Get(), nativeBase, wordBytes) ||
+            tracker.IsRangeWritten(native.Get(), nativeBase + wordBytes, wordBytes) ||
+            !tracker.IsRangeWritten(native.Get(), nativeBase + 2ull * wordBytes, wordBytes)) {
+            return fail("whole baseline selective reclaim");
+        }
+        std::puts("PASS: R66 whole GPU-owned page with baseline reclaims one changed DWORD only");
+    }
+
+    // Subcase D2: empty ownership uploads the full CPU page, including words
+    // whose native bytes were copied without any tracker ownership.
+    {
+        ScopedVirtualMem title;
+        if (!title.Allocate(static_cast<SIZE_T>(pageBytes))) return fail("empty WB allocation");
+        const auto titleVa = reinterpret_cast<UINT64>(title.ptr);
+        auto* cpuWords = static_cast<UINT32*>(title.ptr);
+        if (!titleIsWritable(title.ptr)) return ReturnTestBlocked("empty page is not writable for baseline");
+        std::memcpy(cpuWords, original.data(), sizeof(original));
+        ComPtr<ID3D12Resource> native;
+        if (!gpu.CreateBuffer(nativeBase + pageBytes, D3D12_HEAP_TYPE_DEFAULT,
+                              D3D12_RESOURCE_STATE_COMMON, native) ||
+            FAILED(CreateSeededUploadBuffer(gpu.device.Get(), gpuSeeds.data(), sizeof(gpuSeeds), upload))) {
+            return fail("empty buffer creation");
+        }
+        auto registry = ScarlettResourceAddressRegistry::Create();
+        if (!registry) return fail("empty registry creation");
+        auto view = registry->RegisterProjectedBuffer(titleVa, pageBytes, native.Get(), nativeBase);
+        if (!view.Valid()) return fail("empty live projected binding");
+        ScopedUmaResourceHygiene hygiene({native.Get()}, {list.Get()});
+        const auto ctx = makeCtx(gpu.device.Get(), registry.get());
+        if (!refreshSynced(native.Get(), ctx, titleVa, view.Token())) return fail("empty initial landing");
+        recordGpuWord(native.Get(), nativeBase, 0ull);
+        recordGpuWord(native.Get(), nativeBase + wordBytes, wordBytes);
+        recordGpuWord(native.Get(), nativeBase + 2ull * wordBytes, 2ull * wordBytes);
+        if (!copyOut(native.Get(), sizeof(Words), actual) || wordAt(actual, 0ull) != gpuSeeds[0] ||
+            wordAt(actual, wordBytes) != gpuSeeds[1] || wordAt(actual, 2ull * wordBytes) != gpuSeeds[2]) {
+            return fail("empty GPU seed landing");
+        }
+        if (tracker.IsRangeWritten(native.Get(), nativeBase, wordBytes) ||
+            tracker.IsRangeWritten(native.Get(), nativeBase + wordBytes, wordBytes) ||
+            tracker.IsRangeWritten(native.Get(), nativeBase + 2ull * wordBytes, wordBytes)) {
+            return fail("empty ownership precondition");
+        }
+        if (!titleIsWritable(title.ptr)) return ReturnTestBlocked("empty page is not writable after baseline");
+        cpuWords[0] = 0x56677889u;
+        cpuWords[2] = 0x778899AAu;
+        if (!refreshSynced(native.Get(), ctx, titleVa, view.Token()) ||
+            !copyOut(native.Get(), sizeof(Words), actual)) {
+            return fail("empty ownership projected refresh");
+        }
+        if (wordAt(actual, 0ull) != 0x56677889u || wordAt(actual, wordBytes) != original[1] ||
+            wordAt(actual, 2ull * wordBytes) != 0x778899AAu) {
+            return fail("empty ownership readback words");
+        }
+        if (tracker.IsRangeWritten(native.Get(), nativeBase, wordBytes) ||
+            tracker.IsRangeWritten(native.Get(), nativeBase + wordBytes, wordBytes) ||
+            tracker.IsRangeWritten(native.Get(), nativeBase + 2ull * wordBytes, wordBytes)) {
+            return fail("empty ownership acquired GPU ranges");
+        }
+        std::puts("PASS: R66 empty ownership uploads the full CPU page over unowned GPU copies");
+    }
+
+    // Subcase D3: partial-byte ownership at offsets 0, 4..5, and the last byte.
+    // Changed runs are clipped to each GPU subrange; non-GPU gaps upload CPU
+    // bytes, so unowned GPU-copied seed bytes in gaps are replaced by CPU data.
+    {
+        ScopedVirtualMem title;
+        if (!title.Allocate(static_cast<SIZE_T>(pageBytes))) return fail("partial WB allocation");
+        const auto titleVa = reinterpret_cast<UINT64>(title.ptr);
+        auto* cpuWords = static_cast<UINT32*>(title.ptr);
+        auto* cpuBytes = static_cast<std::byte*>(title.ptr);
+        if (!titleIsWritable(title.ptr)) return ReturnTestBlocked("partial page is not writable for baseline");
+        std::memcpy(cpuWords, original.data(), sizeof(original));
+        ComPtr<ID3D12Resource> native;
+        if (!gpu.CreateBuffer(nativeBase + pageBytes, D3D12_HEAP_TYPE_DEFAULT,
+                              D3D12_RESOURCE_STATE_COMMON, native) ||
+            FAILED(CreateSeededUploadBuffer(gpu.device.Get(), gpuSeeds.data(), sizeof(gpuSeeds), upload))) {
+            return fail("partial buffer creation");
+        }
+        auto registry = ScarlettResourceAddressRegistry::Create();
+        if (!registry) return fail("partial registry creation");
+        auto view = registry->RegisterProjectedBuffer(titleVa, pageBytes, native.Get(), nativeBase);
+        if (!view.Valid()) return fail("partial live projected binding");
+        ScopedUmaResourceHygiene hygiene({native.Get()}, {list.Get()});
+        const auto ctx = makeCtx(gpu.device.Get(), registry.get());
+        if (!refreshSynced(native.Get(), ctx, titleVa, view.Token())) return fail("partial initial landing");
+        recordGpuWord(native.Get(), nativeBase, 0ull);
+        recordGpuWord(native.Get(), nativeBase + wordBytes, wordBytes);
+        recordGpuWord(native.Get(), nativeBase + 2ull * wordBytes, 2ull * wordBytes);
+        if (!copyOut(native.Get(), pageBytes, actual) || wordAt(actual, 0ull) != gpuSeeds[0]) {
+            return fail("partial GPU seed landing");
+        }
+        tracker.MarkWritten(native.Get(), nativeBase, nativeBase + 1ull);
+        tracker.MarkWritten(native.Get(), nativeBase + wordBytes, nativeBase + wordBytes + 2ull);
+        tracker.MarkWritten(native.Get(), nativeBase + pageBytes - 1ull, nativeBase + pageBytes);
+        if (!titleIsWritable(title.ptr)) return ReturnTestBlocked("partial page is not writable after baseline");
+        cpuBytes[0] = std::byte{0xDDu};
+        cpuBytes[4] = std::byte{0x99u};
+        cpuWords[(pageBytes - wordBytes) / wordBytes] = 0x12345678u;
+        if (!refreshSynced(native.Get(), ctx, titleVa, view.Token()) ||
+            !copyOut(native.Get(), pageBytes, actual)) {
+            return fail("partial-byte projected refresh");
+        }
+        if (wordAt(actual, 0ull) != 0x102030DDu || wordAt(actual, wordBytes) != 0x11223399u ||
+            wordAt(actual, pageBytes - wordBytes) != 0x12345678u) {
+            return fail("partial-byte readback words");
+        }
+        if (tracker.IsRangeWritten(native.Get(), nativeBase, 1ull) ||
+            tracker.IsRangeWritten(native.Get(), nativeBase + 1ull, 1ull) ||
+            tracker.IsRangeWritten(native.Get(), nativeBase + wordBytes, 2ull) ||
+            tracker.IsRangeWritten(native.Get(), nativeBase + pageBytes - 1ull, 1ull)) {
+            return fail("partial-byte ownership reclaim");
+        }
+        std::puts("PASS: R66 partial-byte ownership reclaims clipped runs at page edges");
+    }
+    return kTestRcPass;
+}
+
+// R66 cross-XMem mapping: one 128 KiB projected title window is backed by two
+// independent 64 KiB XMem physical mappings. GPU-owned words sit on both
+// sides of the mapping boundary; CPU changes reclaim only their own words.
+int RunProjectedUmaCrossXmemOwnership()
+{
+    using namespace pc_compat::d3d12_internal;
+    using Microsoft::WRL::ComPtr;
+    using namespace pc_compat::test_fixtures;
+    constexpr UINT64 xmemPageBytes = 65536ull;
+    constexpr UINT64 windowBytes = 2ull * xmemPageBytes;
+    constexpr UINT64 nativeBase = 4096ull;
+    constexpr UINT64 wordBytes = sizeof(UINT32);
+    constexpr UINT64 page1Words = xmemPageBytes / wordBytes;
+    const auto fail = [](const char* step) {
+        std::printf("FAIL: R66 cross-XMem %s\n", step);
+        return kTestRcFail;
+    };
+
+    // The identity bridge caches exports, so leave this fixture's module loaded.
+    HMODULE xmem = AcquirePinnedXMemModuleForTest();
+    if (!xmem) return ReturnTestBlocked("cross-XMem projected refresh requires the XMem build");
+    using AllocFn = BOOL(WINAPI*)(ULONGLONG, PULONG_PTR, PULONG_PTR);
+    using FreeFn = BOOL(WINAPI*)(ULONG_PTR, PULONG_PTR);
+    using MapFn = PVOID(WINAPI*)(PVOID, ULONG_PTR, PULONG_PTR);
+    const auto allocate = std::bit_cast<AllocFn>(GetProcAddress(xmem, "XMemAllocatePhysicalPages"));
+    const auto freePages = std::bit_cast<FreeFn>(GetProcAddress(xmem, "XMemFreePhysicalPages"));
+    const auto mapPages = std::bit_cast<MapFn>(GetProcAddress(xmem, "XMemMapPhysicalPages"));
+    const auto reserve = std::bit_cast<XMemVirtualAllocFn>(GetProcAddress(xmem, "XMemVirtualAlloc"));
+    if (!allocate || !freePages || !mapPages || !reserve) return 2;
+    struct XmemBacking {
+        static constexpr UINT64 wordsPerPage = xmemPageBytes / sizeof(UINT32);
+        FreeFn releasePages = nullptr;
+        MapFn mapFn = nullptr;
+        UINT32* title = nullptr;
+        ULONG_PTR pfns[2]{};
+        ~XmemBacking()
+        {
+            if (title && mapFn) {
+                mapFn(title, 1u, nullptr);
+                mapFn(title + wordsPerPage, 1u, nullptr);
+                VirtualFree(title, 0u, MEM_RELEASE);
+            }
+            if (releasePages && (pfns[0] || pfns[1])) {
+                ULONG_PTR livePfns[2]{};
+                ULONG_PTR live = 0u;
+                for (const auto pfn : pfns) {
+                    if (pfn) livePfns[live++] = pfn;
+                }
+                if (live) releasePages(live, livePfns);
+            }
+        }
+    } backing{freePages, mapPages};
+    ULONG_PTR allocated = 2u;
+    if (!allocate(0x180ull, &allocated, backing.pfns) || allocated != 2u) return 2;
+    constexpr DWORD mem64k = 0x20400000u;
+    backing.title = static_cast<UINT32*>(reserve(nullptr, static_cast<SIZE_T>(windowBytes),
+        MEM_RESERVE | mem64k, 0x21ull, PAGE_READWRITE));
+    // Two separate mapping calls: page 0 and page 1 use different physical PFNs.
+    if (!backing.title || !mapPages(backing.title, 1u, &backing.pfns[0]) ||
+        !mapPages(backing.title + page1Words, 1u, &backing.pfns[1])) {
+        return 2;
+    }
+    auto* const titleWords = backing.title;
+    titleWords[0] = 0xA0000001u;
+    titleWords[1] = 0xA0000002u;
+    titleWords[2] = 0xA0000003u;
+    titleWords[page1Words] = 0xB0000001u;
+    titleWords[page1Words + 1u] = 0xB0000002u;
+    titleWords[page1Words + 2u] = 0xB0000003u;
+    const UINT64 titleVa = reinterpret_cast<UINT64>(backing.title);
+
+    constexpr std::array<UINT32, 8> gpuSeeds{
+        0xC1000001u, 0u, 0xC1000003u, 0u, 0xC2000001u, 0u, 0xC2000003u, 0u};
+    DirectQueueFixture gpu;
+    if (!gpu.Init()) return ReturnTestBlocked("native D3D12 direct queue unavailable");
+    ComPtr<ID3D12Resource> native, upload, readback;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    if (!gpu.CreateBuffer(nativeBase + windowBytes, D3D12_HEAP_TYPE_DEFAULT,
+                          D3D12_RESOURCE_STATE_COMMON, native) ||
+        FAILED(CreateSeededUploadBuffer(gpu.device.Get(), gpuSeeds.data(), sizeof(gpuSeeds), upload)) ||
+        !gpu.CreateBuffer(windowBytes, D3D12_HEAP_TYPE_READBACK,
+                          D3D12_RESOURCE_STATE_COPY_DEST, readback) ||
+        FAILED(gpu.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                  IID_PPV_ARGS(&allocator))) ||
+        FAILED(gpu.device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                             allocator.Get(), nullptr, IID_PPV_ARGS(&list)))) {
+        return fail("buffer and command-list creation");
+    }
+    ScopedUmaResourceHygiene hygiene({native.Get()}, {list.Get()});
+    auto registry = ScarlettResourceAddressRegistry::Create();
+    if (!registry) return fail("address registry creation");
+    auto view = registry->RegisterProjectedBuffer(titleVa, windowBytes, native.Get(), nativeBase);
+    if (!view.Valid()) return fail("live cross-XMem projected binding");
+
+    std::vector<ComPtr<ID3D12Resource>> transfers;
+    UmaBufferRefreshContext refresh{};
+    refresh.device = gpu.device.Get();
+    refresh.cmdList = list.Get();
+    refresh.transferResources = &transfers;
+    refresh.resourceRegistry = registry.get();
+    ScarlettCommandSubmission submission(gpu.queue.Get());
+    const auto readWindow = [&](std::vector<std::byte>& out) -> bool {
+        RecordCopyCommonBufferToReadback(list.Get(), readback.Get(), 0ull, native.Get(),
+                                         nativeBase, windowBytes);
+        std::vector<IUnknown*> keep{allocator.Get(), list.Get(), native.Get(), upload.Get(), readback.Get()};
+        for (const auto& resource : transfers) keep.push_back(resource.Get());
+        ID3D12CommandList* batch[]{list.Get()};
+        UINT64 value = 0ull;
+        if (FAILED(list->Close()) || submission.Execute(1u, batch, &value, keep) != S_OK ||
+            value == 0ull ||
+            WaitForFenceProgress(submission.ReferenceCompletionFence().Get(), value, 5000u,
+                                 gpu.device.Get()) != S_OK) {
+            return false;
+        }
+        transfers.clear();
+        if (!SUCCEEDED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(), nullptr))) return false;
+        out.resize(static_cast<size_t>(windowBytes));
+        return SUCCEEDED(ReadbackBufferBytes(readback.Get(), 0ull, out.data(), out.size()));
+    };
+    const auto wordAt = [](const std::vector<std::byte>& buf, UINT64 off) {
+        UINT32 value = 0u;
+        std::memcpy(&value, buf.data() + static_cast<size_t>(off), sizeof(value));
+        return value;
+    };
+    const auto seedGpuWord = [&](UINT64 titleOff, UINT64 uploadOff) {
+        const auto toDest = TransitionBarrier(native.Get(), D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_COPY_DEST);
+        list->ResourceBarrier(1u, &toDest);
+        list->CopyBufferRegion(native.Get(), nativeBase + titleOff, upload.Get(), uploadOff, wordBytes);
+        const auto toCommon = TransitionBarrier(native.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                                                D3D12_RESOURCE_STATE_COMMON);
+        list->ResourceBarrier(1u, &toCommon);
+    };
+    const auto refreshSynced = [&]() {
+        const auto result = RefreshRegisteredUmaBufferAtVa(refresh, native.Get(), titleVa,
+                                                           windowBytes, view.Token());
+        return result.status == UmaBufferRefreshStatus::SyncedDefaultHeap && result.recordedGpuCopy;
+    };
+    std::vector<std::byte> actual;
+
+    if (!refreshSynced()) return fail("initial cross-XMem landing");
+    seedGpuWord(0ull, 0ull);
+    seedGpuWord(2ull * wordBytes, 2ull * wordBytes);
+    seedGpuWord(xmemPageBytes, 4ull * wordBytes);
+    seedGpuWord(xmemPageBytes + 2ull * wordBytes, 6ull * wordBytes);
+    if (!readWindow(actual) || wordAt(actual, 0ull) != gpuSeeds[0] ||
+        wordAt(actual, xmemPageBytes) != gpuSeeds[4]) {
+        return fail("cross-XMem GPU seed landing");
+    }
+    auto& tracker = GpuWrittenResourceTracker::Instance();
+    tracker.MarkWritten(native.Get(), nativeBase, nativeBase + wordBytes);
+    tracker.MarkWritten(native.Get(), nativeBase + 2ull * wordBytes,
+                        nativeBase + 3ull * wordBytes);
+    tracker.MarkWritten(native.Get(), nativeBase + xmemPageBytes,
+                        nativeBase + xmemPageBytes + wordBytes);
+    tracker.MarkWritten(native.Get(), nativeBase + xmemPageBytes + 2ull * wordBytes,
+                        nativeBase + xmemPageBytes + 3ull * wordBytes);
+
+    titleWords[0] = 0xAA100001u;
+    titleWords[1] = 0xAA100002u;
+    titleWords[page1Words] = 0xBB200001u;
+    if (!refreshSynced() || !readWindow(actual)) return fail("cross-XMem projected refresh");
+    if (wordAt(actual, 0ull) != 0xAA100001u || wordAt(actual, wordBytes) != 0xAA100002u ||
+        wordAt(actual, 2ull * wordBytes) != gpuSeeds[2] ||
+        wordAt(actual, xmemPageBytes) != 0xBB200001u ||
+        wordAt(actual, xmemPageBytes + wordBytes) != 0xB0000002u ||
+        wordAt(actual, xmemPageBytes + 2ull * wordBytes) != gpuSeeds[6]) {
+        return fail("cross-XMem readback words");
+    }
+    if (tracker.IsRangeWritten(native.Get(), nativeBase, wordBytes) ||
+        !tracker.IsRangeWritten(native.Get(), nativeBase + 2ull * wordBytes, wordBytes) ||
+        tracker.IsRangeWritten(native.Get(), nativeBase + xmemPageBytes, wordBytes) ||
+        !tracker.IsRangeWritten(native.Get(), nativeBase + xmemPageBytes + 2ull * wordBytes, wordBytes)) {
+        return fail("cross-XMem selective ownership reclaim");
+    }
+    std::printf("PASS: R66 cross-XMem projected refresh reclaims words across the mapping boundary and preserves siblings\n");
+    return kTestRcPass;
+}
+
+// R67 ProbeCpuRangeIsWriteCombined classification coverage.
+// ProbeCpuRangeIsWriteCombined is defined in an anonymous namespace in
+// uma_buffer_refresh.cpp and is not declared in uma_buffer_refresh_internal.h,
+// so this case cannot call it directly. It instead drives the existing
+// projected refresh path over real VirtualQuery ranges and reads the
+// production classification result (BufferSyncRecord::cpuPagesWriteCombined),
+// which ClassifyBufferDomainLocked assigns from the probe result (or from the
+// single-segment direct bit for a plain single-segment range). Each subcase
+// first verifies its range construction with a test-side VirtualQuery walk.
+int RunCpuRangeWriteCombinedClassification()
+{
+    using namespace pc_compat::d3d12_internal;
+    using Microsoft::WRL::ComPtr;
+    using namespace pc_compat::test_fixtures;
+    constexpr UINT64 pageBytes = 4096ull;
+    constexpr UINT64 nativeBase = pageBytes;
+    constexpr UINT64 wordBytes = sizeof(UINT32);
+    constexpr UINT32 kSentinel = 0x5EED1234u;
+    const auto fail = [](const char* step) {
+        std::printf("FAIL: R67 classification %s\n", step);
+        return kTestRcFail;
+    };
+
+    DirectQueueFixture gpu;
+    if (!gpu.Init()) return ReturnTestBlocked("native D3D12 direct queue unavailable");
+    ComPtr<ID3D12Resource> upload, readback;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    constexpr UINT64 maxSpanBytes = 513ull * pageBytes;
+    if (FAILED(CreateSeededUploadBuffer(gpu.device.Get(), &kSentinel, sizeof(kSentinel), upload)) ||
+        !gpu.CreateBuffer(maxSpanBytes, D3D12_HEAP_TYPE_READBACK,
+                          D3D12_RESOURCE_STATE_COPY_DEST, readback) ||
+        FAILED(gpu.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                  IID_PPV_ARGS(&allocator))) ||
+        FAILED(gpu.device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                             allocator.Get(), nullptr, IID_PPV_ARGS(&list)))) {
+        return fail("sentinel and readback creation");
+    }
+    ScarlettCommandSubmission submission(gpu.queue.Get());
+    std::vector<ComPtr<ID3D12Resource>> transfers;
+    const auto closeSubmitReset = [&](ID3D12Resource* nativeRes) -> bool {
+        std::vector<IUnknown*> keep{allocator.Get(), list.Get(), nativeRes, upload.Get(), readback.Get()};
+        for (const auto& resource : transfers) keep.push_back(resource.Get());
+        ID3D12CommandList* batch[]{list.Get()};
+        UINT64 value = 0ull;
+        if (FAILED(list->Close()) || submission.Execute(1u, batch, &value, keep) != S_OK ||
+            value == 0ull ||
+            WaitForFenceProgress(submission.ReferenceCompletionFence().Get(), value, 5000u,
+                                 gpu.device.Get()) != S_OK) {
+            return false;
+        }
+        transfers.clear();
+        return SUCCEEDED(allocator->Reset()) &&
+               SUCCEEDED(list->Reset(allocator.Get(), nullptr));
+    };
+    const auto copyWindow = [&](ID3D12Resource* nativeRes, UINT64 bytes,
+                                std::vector<std::byte>& out) -> bool {
+        RecordCopyCommonBufferToReadback(list.Get(), readback.Get(), 0ull, nativeRes, nativeBase, bytes);
+        if (!closeSubmitReset(nativeRes)) return false;
+        out.resize(static_cast<size_t>(bytes));
+        return SUCCEEDED(ReadbackBufferBytes(readback.Get(), 0ull, out.data(), out.size()));
+    };
+    const auto seedSentinelWord = [&](ID3D12Resource* nativeRes, UINT64 windowOff) -> bool {
+        const auto toDest = TransitionBarrier(nativeRes, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_COPY_DEST);
+        list->ResourceBarrier(1u, &toDest);
+        list->CopyBufferRegion(nativeRes, nativeBase + windowOff, upload.Get(), 0ull, wordBytes);
+        const auto toCommon = TransitionBarrier(nativeRes, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                D3D12_RESOURCE_STATE_COMMON);
+        list->ResourceBarrier(1u, &toCommon);
+        return closeSubmitReset(nativeRes);
+    };
+    const auto wordAt = [](const std::vector<std::byte>& buf, UINT64 off) {
+        UINT32 value = 0u;
+        std::memcpy(&value, buf.data() + static_cast<size_t>(off), sizeof(value));
+        return value;
+    };
+    struct SegFacts {
+        UINT count = 0u;
+        bool wc = false;
+        bool mappedCommit = false;
+        bool nonMappedCommit = false;
+        bool reserve = false;
+        bool freeSpan = false;
+    };
+    const auto walkSegments = [&](UINT64 va, UINT64 bytes, SegFacts& facts) -> bool {
+        facts = {};
+        UINT64 cursor = va;
+        const UINT64 end = va + bytes;
+        while (cursor < end) {
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (::VirtualQuery(reinterpret_cast<LPCVOID>(static_cast<uintptr_t>(cursor)),
+                               &mbi, sizeof(mbi)) != sizeof(mbi)) {
+                return false;
+            }
+            ++facts.count;
+            if (mbi.State == MEM_COMMIT) {
+                if ((mbi.Protect & PAGE_WRITECOMBINE) != 0u) facts.wc = true;
+                if (mbi.Type == MEM_MAPPED) facts.mappedCommit = true;
+                else facts.nonMappedCommit = true;
+            } else if (mbi.State == MEM_RESERVE) {
+                facts.reserve = true;
+            } else if (mbi.State == MEM_FREE) {
+                facts.freeSpan = true;
+            }
+            const UINT64 segBase = static_cast<UINT64>(reinterpret_cast<uintptr_t>(mbi.BaseAddress));
+            const UINT64 segSize = static_cast<UINT64>(mbi.RegionSize);
+            if (segSize == 0ull || segBase > cursor) return false;
+            const UINT64 segEnd = segBase + segSize;
+            if (segEnd <= cursor) return false;
+            cursor = segEnd < end ? segEnd : end;
+        }
+        return cursor >= end;
+    };
+    struct ClassifyOutcome {
+        UmaBufferRefreshResult refresh{};
+        bool classified = false;
+        bool writeCombined = true;
+        UINT domain = 0u;
+    };
+    const auto refreshAndClassify = [&](
+            ID3D12Resource* nativeRes,
+            const std::shared_ptr<pc_compat::ScarlettResourceAddressRegistry>& registry,
+            UINT64 token, UINT64 titleVa, UINT64 span) {
+        ClassifyOutcome out{};
+        UmaBufferRefreshContext ctx{};
+        ctx.device = gpu.device.Get();
+        ctx.cmdList = list.Get();
+        ctx.transferResources = &transfers;
+        ctx.resourceRegistry = registry.get();
+        out.refresh = RefreshRegisteredUmaBufferAtVa(ctx, nativeRes, titleVa, span, token);
+        UmaBufferBinding binding{};
+        binding.registry = registry;
+        binding.token = token;
+        binding.nativeBaseOffset = nativeBase;
+        binding.isProjectedBuffer = true;
+        auto rec = pc_compat::d3d12_internal::uma_refresh_detail::AcquireBufferRecord(nativeRes, binding);
+        if (rec) {
+            std::shared_lock<std::shared_mutex> lock(rec->syncMutex);
+            out.writeCombined = rec->cpuPagesWriteCombined;
+            out.domain = static_cast<UINT>(rec->domain);
+            out.classified = rec->initialized.load(std::memory_order_acquire) &&
+                rec->domain != pc_compat::d3d12_internal::uma_refresh_detail::SyncDomain::Unclassified;
+        }
+        return out;
+    };
+    const auto setupProjected = [&](
+            UINT64 span, UINT64 titleVa, ComPtr<ID3D12Resource>& native,
+            std::shared_ptr<pc_compat::ScarlettResourceAddressRegistry>& registry,
+            pc_compat::ScarlettResourceAddressRegistry::Registration& view) -> bool {
+        if (!gpu.CreateBuffer(nativeBase + span, D3D12_HEAP_TYPE_DEFAULT,
+                              D3D12_RESOURCE_STATE_COMMON, native)) {
+            return false;
+        }
+        registry = pc_compat::ScarlettResourceAddressRegistry::Create();
+        if (!registry) return false;
+        view = registry->RegisterProjectedBuffer(titleVa, span, native.Get(), nativeBase);
+        return view.Valid();
+    };
+    const auto reportFacts = [&](const char* name, const SegFacts& facts, const ClassifyOutcome& out) {
+        std::printf("R67 %-16s segments=%u wc=%u reserve=%u free=%u mapped=%u nonmapped=%u "
+                    "domain=%u cpuPagesWriteCombined=%u status=%u\n",
+                    name, facts.count, facts.wc ? 1u : 0u, facts.reserve ? 1u : 0u,
+                    facts.freeSpan ? 1u : 0u, facts.mappedCommit ? 1u : 0u,
+                    facts.nonMappedCommit ? 1u : 0u, out.domain, out.writeCombined ? 1u : 0u,
+                    static_cast<UINT>(out.refresh.status));
+    };
+    struct ReserveGuard {
+        void* base = nullptr;
+        ~ReserveGuard() { if (base) VirtualFree(base, 0u, MEM_RELEASE); }
+    };
+    struct FileViewGuard {
+        void* view = nullptr;
+        HANDLE mapping = nullptr;
+        ~FileViewGuard()
+        {
+            if (view) UnmapViewOfFile(view);
+            if (mapping) CloseHandle(mapping);
+        }
+    };
+    std::vector<std::byte> actual;
+
+    // Subcase 1: plain private WB pages, one VirtualQuery segment. The single
+    // segment covers the span, so classification uses the direct protect bit.
+    {
+        ScopedVirtualMem title;
+        if (!title.Allocate(static_cast<SIZE_T>(2ull * pageBytes))) return fail("wb allocation");
+        const UINT64 titleVa = reinterpret_cast<UINT64>(title.ptr);
+        auto* words = static_cast<UINT32*>(title.ptr);
+        words[0] = 0xE1000001u;
+        words[pageBytes / wordBytes] = 0xE1000002u;
+        SegFacts facts{};
+        if (!walkSegments(titleVa, 2ull * pageBytes, facts) || facts.count != 1u ||
+            !facts.nonMappedCommit || facts.wc) {
+            return ReturnTestBlocked("plain WB range is not a single non-WC segment");
+        }
+        ComPtr<ID3D12Resource> native;
+        std::shared_ptr<pc_compat::ScarlettResourceAddressRegistry> registry;
+        pc_compat::ScarlettResourceAddressRegistry::Registration view;
+        if (!setupProjected(2ull * pageBytes, titleVa, native, registry, view)) return fail("wb setup");
+        ScopedUmaResourceHygiene hygiene({native.Get()}, {list.Get()});
+        const auto out = refreshAndClassify(native.Get(), registry, view.Token(), titleVa, 2ull * pageBytes);
+        reportFacts("wb-plain", facts, out);
+        if (!out.classified || out.writeCombined || !out.refresh.DidSync() ||
+            !copyWindow(native.Get(), 2ull * pageBytes, actual) ||
+            wordAt(actual, 0ull) != 0xE1000001u || wordAt(actual, pageBytes) != 0xE1000002u) {
+            return fail("wb-plain classification or landing");
+        }
+    }
+
+    // Subcase 2: RW page plus PAGE_READONLY page. Two segments force the probe
+    // walk; the RO split must still classify as Write-Back (not WC).
+    {
+        ScopedVirtualMem title;
+        if (!title.Allocate(static_cast<SIZE_T>(2ull * pageBytes))) return fail("ro allocation");
+        const UINT64 titleVa = reinterpret_cast<UINT64>(title.ptr);
+        auto* words = static_cast<UINT32*>(title.ptr);
+        words[0] = 0xE2000001u;
+        words[pageBytes / wordBytes] = 0xE2000002u;
+        DWORD ignored = 0u;
+        if (!VirtualProtect(title.ptr, pageBytes, PAGE_READWRITE, &ignored) ||
+            !VirtualProtect(static_cast<std::byte*>(title.ptr) + pageBytes, pageBytes,
+                            PAGE_READONLY, &ignored)) {
+            return ReturnTestBlocked("RO-split protection setup unavailable");
+        }
+        SegFacts facts{};
+        if (!walkSegments(titleVa, 2ull * pageBytes, facts) || facts.count != 2u || facts.wc ||
+            !facts.nonMappedCommit) {
+            return ReturnTestBlocked("RO-split range is not two non-WC segments");
+        }
+        ComPtr<ID3D12Resource> native;
+        std::shared_ptr<pc_compat::ScarlettResourceAddressRegistry> registry;
+        pc_compat::ScarlettResourceAddressRegistry::Registration view;
+        if (!setupProjected(2ull * pageBytes, titleVa, native, registry, view)) return fail("ro setup");
+        ScopedUmaResourceHygiene hygiene({native.Get()}, {list.Get()});
+        const auto out = refreshAndClassify(native.Get(), registry, view.Token(), titleVa, 2ull * pageBytes);
+        reportFacts("ro-split", facts, out);
+        if (!out.classified || out.writeCombined || !out.refresh.DidSync() ||
+            !copyWindow(native.Get(), 2ull * pageBytes, actual) ||
+            wordAt(actual, 0ull) != 0xE2000001u || wordAt(actual, pageBytes) != 0xE2000002u) {
+            return fail("ro-split classification or landing");
+        }
+    }
+
+    // Subcase 3: RW page plus PAGE_WRITECOMBINE page. The probe walk meets a
+    // WC segment and must classify the whole range as write-combined.
+    {
+        ScopedVirtualMem title;
+        if (!title.Allocate(static_cast<SIZE_T>(2ull * pageBytes))) return fail("wc allocation");
+        const UINT64 titleVa = reinterpret_cast<UINT64>(title.ptr);
+        auto* words = static_cast<UINT32*>(title.ptr);
+        words[0] = 0xE3000001u;
+        words[pageBytes / wordBytes] = 0xE3000002u;
+        DWORD ignored = 0u;
+        if (!VirtualProtect(static_cast<std::byte*>(title.ptr) + pageBytes, pageBytes,
+                            PAGE_READWRITE | PAGE_WRITECOMBINE, &ignored)) {
+            return ReturnTestBlocked("WC protection setup unavailable");
+        }
+        SegFacts facts{};
+        if (!walkSegments(titleVa, 2ull * pageBytes, facts) || facts.count != 2u || !facts.wc) {
+            return ReturnTestBlocked("WC range does not expose a PAGE_WRITECOMBINE segment");
+        }
+        ComPtr<ID3D12Resource> native;
+        std::shared_ptr<pc_compat::ScarlettResourceAddressRegistry> registry;
+        pc_compat::ScarlettResourceAddressRegistry::Registration view;
+        if (!setupProjected(2ull * pageBytes, titleVa, native, registry, view)) return fail("wc setup");
+        ScopedUmaResourceHygiene hygiene({native.Get()}, {list.Get()});
+        const auto out = refreshAndClassify(native.Get(), registry, view.Token(), titleVa, 2ull * pageBytes);
+        reportFacts("wc-split", facts, out);
+        if (!out.classified || !out.writeCombined || !out.refresh.DidSync() ||
+            !copyWindow(native.Get(), 2ull * pageBytes, actual) ||
+            wordAt(actual, 0ull) != 0xE3000001u || wordAt(actual, pageBytes) != 0xE3000002u) {
+            return fail("wc-split classification or landing");
+        }
+    }
+
+    // Subcase 4: committed / MEM_RESERVE hole / committed. The hole contributes
+    // no cache policy, so the range classifies as WB and hole bytes are not
+    // uploaded (the pre-seeded sentinel survives).
+    {
+        ReserveGuard guard{VirtualAlloc(nullptr, static_cast<SIZE_T>(3ull * pageBytes),
+                                        MEM_RESERVE, PAGE_READWRITE)};
+        if (!guard.base ||
+            !VirtualAlloc(guard.base, static_cast<SIZE_T>(pageBytes), MEM_COMMIT, PAGE_READWRITE) ||
+            !VirtualAlloc(static_cast<std::byte*>(guard.base) + 2ull * pageBytes,
+                          static_cast<SIZE_T>(pageBytes), MEM_COMMIT, PAGE_READWRITE)) {
+            return ReturnTestBlocked("reserve-hole construction unavailable");
+        }
+        const UINT64 titleVa = reinterpret_cast<UINT64>(guard.base);
+        auto* words = static_cast<UINT32*>(guard.base);
+        words[0] = 0xE4000001u;
+        words[(2ull * pageBytes) / wordBytes] = 0xE4000003u;
+        SegFacts facts{};
+        if (!walkSegments(titleVa, 3ull * pageBytes, facts) || facts.count != 3u ||
+            !facts.reserve || !facts.nonMappedCommit || facts.wc) {
+            return ReturnTestBlocked("reserve-hole range does not expose commit/reserve/commit");
+        }
+        ComPtr<ID3D12Resource> native;
+        std::shared_ptr<pc_compat::ScarlettResourceAddressRegistry> registry;
+        pc_compat::ScarlettResourceAddressRegistry::Registration view;
+        if (!setupProjected(3ull * pageBytes, titleVa, native, registry, view)) return fail("reserve-hole setup");
+        ScopedUmaResourceHygiene hygiene({native.Get()}, {list.Get()});
+        if (!seedSentinelWord(native.Get(), pageBytes)) return fail("reserve-hole sentinel seed");
+        const auto out = refreshAndClassify(native.Get(), registry, view.Token(), titleVa, 3ull * pageBytes);
+        reportFacts("reserve-hole", facts, out);
+        if (!out.classified || out.writeCombined || !out.refresh.DidSync() ||
+            !copyWindow(native.Get(), 3ull * pageBytes, actual) ||
+            wordAt(actual, 0ull) != 0xE4000001u || wordAt(actual, pageBytes) != kSentinel ||
+            wordAt(actual, 2ull * pageBytes) != 0xE4000003u) {
+            return fail("reserve-hole classification or landing");
+        }
+    }
+
+    // Subcase 5: MEM_RESERVE only. No committed segment exists, so the probe
+    // rejects the fast path and classifies the range as write-combined.
+    {
+        ReserveGuard guard{VirtualAlloc(nullptr, static_cast<SIZE_T>(pageBytes),
+                                        MEM_RESERVE, PAGE_READWRITE)};
+        if (!guard.base) return ReturnTestBlocked("reserve-only construction unavailable");
+        const UINT64 titleVa = reinterpret_cast<UINT64>(guard.base);
+        SegFacts facts{};
+        if (!walkSegments(titleVa, pageBytes, facts) || facts.count != 1u || !facts.reserve ||
+            facts.nonMappedCommit || facts.mappedCommit) {
+            return ReturnTestBlocked("reserve-only range is not a single reserve segment");
+        }
+        ComPtr<ID3D12Resource> native;
+        std::shared_ptr<pc_compat::ScarlettResourceAddressRegistry> registry;
+        pc_compat::ScarlettResourceAddressRegistry::Registration view;
+        if (!setupProjected(pageBytes, titleVa, native, registry, view)) return fail("reserve-only setup");
+        ScopedUmaResourceHygiene hygiene({native.Get()}, {list.Get()});
+        if (!seedSentinelWord(native.Get(), 0ull)) return fail("reserve-only sentinel seed");
+        const auto out = refreshAndClassify(native.Get(), registry, view.Token(), titleVa, pageBytes);
+        reportFacts("reserve-only", facts, out);
+        if (!out.classified || !out.writeCombined ||
+            !copyWindow(native.Get(), pageBytes, actual) || wordAt(actual, 0ull) != kSentinel) {
+            return fail("reserve-only classification or sentinel preservation");
+        }
+    }
+
+    // Subcase 6: committed page followed by a MEM_FREE page. The walk meets a
+    // free segment and must reject the fast path (write-combined result).
+    {
+        ScopedVirtualMem title;
+        if (!title.Allocate(static_cast<SIZE_T>(pageBytes))) return fail("free-tail allocation");
+        const UINT64 titleVa = reinterpret_cast<UINT64>(title.ptr);
+        auto* words = static_cast<UINT32*>(title.ptr);
+        words[0] = 0xE6000001u;
+        SegFacts facts{};
+        if (!walkSegments(titleVa, 2ull * pageBytes, facts) || !facts.freeSpan ||
+            !facts.nonMappedCommit || facts.count != 2u) {
+            return ReturnTestBlocked("free-tail range does not expose commit/free segments");
+        }
+        ComPtr<ID3D12Resource> native;
+        std::shared_ptr<pc_compat::ScarlettResourceAddressRegistry> registry;
+        pc_compat::ScarlettResourceAddressRegistry::Registration view;
+        if (!setupProjected(2ull * pageBytes, titleVa, native, registry, view)) return fail("free-tail setup");
+        ScopedUmaResourceHygiene hygiene({native.Get()}, {list.Get()});
+        if (!seedSentinelWord(native.Get(), pageBytes)) return fail("free-tail sentinel seed");
+        const auto out = refreshAndClassify(native.Get(), registry, view.Token(), titleVa, 2ull * pageBytes);
+        reportFacts("free-tail", facts, out);
+        if (!out.classified || !out.writeCombined || !out.refresh.DidSync() ||
+            !copyWindow(native.Get(), 2ull * pageBytes, actual) ||
+            wordAt(actual, 0ull) != 0xE6000001u || wordAt(actual, pageBytes) != kSentinel) {
+            return fail("free-tail classification or landing");
+        }
+    }
+
+    // Subcase 7: 513 alternating private segments (commit/reserve), above the
+    // 512-segment probe cap. A non-mapped commit was seen, so the over-cap
+    // range still rejects the fast path (write-combined result).
+    {
+        constexpr UINT64 segmentPages = 513ull;
+        ReserveGuard guard{VirtualAlloc(nullptr, static_cast<SIZE_T>(segmentPages * pageBytes),
+                                        MEM_RESERVE, PAGE_READWRITE)};
+        if (!guard.base) return ReturnTestBlocked("over-cap private reservation unavailable");
+        bool commitsOk = true;
+        for (UINT64 page = 0ull; page < segmentPages && commitsOk; page += 2ull) {
+            commitsOk = VirtualAlloc(static_cast<std::byte*>(guard.base) + page * pageBytes,
+                                     static_cast<SIZE_T>(pageBytes), MEM_COMMIT,
+                                     PAGE_READWRITE) != nullptr;
+        }
+        if (!commitsOk) return ReturnTestBlocked("over-cap private commits unavailable");
+        const UINT64 titleVa = reinterpret_cast<UINT64>(guard.base);
+        auto* words = static_cast<UINT32*>(guard.base);
+        words[0] = 0xE7000001u;
+        words[((segmentPages - 1ull) * pageBytes) / wordBytes] = 0xE7000201u;
+        SegFacts facts{};
+        if (!walkSegments(titleVa, segmentPages * pageBytes, facts) || facts.count <= 512u ||
+            !facts.reserve || !facts.nonMappedCommit || facts.wc) {
+            return ReturnTestBlocked("over-cap private range does not exceed 512 segments");
+        }
+        ComPtr<ID3D12Resource> native;
+        std::shared_ptr<pc_compat::ScarlettResourceAddressRegistry> registry;
+        pc_compat::ScarlettResourceAddressRegistry::Registration view;
+        if (!setupProjected(segmentPages * pageBytes, titleVa, native, registry, view)) return fail("over-cap private setup");
+        ScopedUmaResourceHygiene hygiene({native.Get()}, {list.Get()});
+        if (!seedSentinelWord(native.Get(), pageBytes)) return fail("over-cap private sentinel seed");
+        const auto out = refreshAndClassify(native.Get(), registry, view.Token(), titleVa,
+                                            segmentPages * pageBytes);
+        reportFacts("private-over512", facts, out);
+        if (!out.classified || !out.writeCombined || !out.refresh.DidSync() ||
+            !copyWindow(native.Get(), segmentPages * pageBytes, actual) ||
+            wordAt(actual, 0ull) != 0xE7000001u || wordAt(actual, pageBytes) != kSentinel ||
+            wordAt(actual, (segmentPages - 1ull) * pageBytes) != 0xE7000201u) {
+            return fail("over-cap private classification or landing");
+        }
+    }
+
+    // Subcase 8: 513 MEM_MAPPED segments (file-mapping view with alternating
+    // RW/RO pages), above the probe cap. Every commit is mapped, so the
+    // over-cap special case still classifies as Write-Back.
+    {
+        constexpr UINT64 segmentPages = 513ull;
+        const UINT64 spanBytes = segmentPages * pageBytes;
+        FileViewGuard guard;
+        guard.mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0u,
+                                           static_cast<DWORD>(spanBytes), nullptr);
+        guard.view = guard.mapping ? MapViewOfFile(guard.mapping, FILE_MAP_ALL_ACCESS, 0u, 0u,
+                                                   static_cast<SIZE_T>(spanBytes)) : nullptr;
+        if (!guard.view) return ReturnTestBlocked("over-cap mapped view unavailable");
+        auto* words = static_cast<UINT32*>(guard.view);
+        for (UINT64 page = 0ull; page < segmentPages; ++page) {
+            words[(page * pageBytes) / wordBytes] = 0xD0000000u | static_cast<UINT32>(page);
+        }
+        bool protectOk = true;
+        for (UINT64 page = 1ull; page < segmentPages && protectOk; page += 2ull) {
+            DWORD ignored = 0u;
+            protectOk = VirtualProtect(static_cast<std::byte*>(guard.view) + page * pageBytes,
+                                       static_cast<SIZE_T>(pageBytes), PAGE_READONLY, &ignored) != FALSE;
+        }
+        if (!protectOk) return ReturnTestBlocked("over-cap mapped protection setup unavailable");
+        const UINT64 titleVa = reinterpret_cast<UINT64>(guard.view);
+        SegFacts facts{};
+        if (!walkSegments(titleVa, spanBytes, facts) || facts.count <= 512u ||
+            !facts.mappedCommit || facts.nonMappedCommit || facts.wc) {
+            return ReturnTestBlocked("over-cap mapped range does not exceed 512 mapped segments");
+        }
+        ComPtr<ID3D12Resource> native;
+        std::shared_ptr<pc_compat::ScarlettResourceAddressRegistry> registry;
+        pc_compat::ScarlettResourceAddressRegistry::Registration view;
+        if (!setupProjected(spanBytes, titleVa, native, registry, view)) return fail("over-cap mapped setup");
+        ScopedUmaResourceHygiene hygiene({native.Get()}, {list.Get()});
+        const auto out = refreshAndClassify(native.Get(), registry, view.Token(), titleVa, spanBytes);
+        reportFacts("mapped-over512", facts, out);
+        if (!out.classified || out.writeCombined || !out.refresh.DidSync() ||
+            !copyWindow(native.Get(), spanBytes, actual) ||
+            wordAt(actual, 0ull) != 0xD0000000u ||
+            wordAt(actual, 256ull * pageBytes) != (0xD0000000u | 256u) ||
+            wordAt(actual, (segmentPages - 1ull) * pageBytes) != (0xD0000000u | 512u)) {
+            return fail("over-cap mapped classification or landing");
+        }
+    }
+    std::puts("PASS: R67 production classification matches real range segment combinations");
+    return kTestRcPass;
+}
+
 } // namespace
 
 void RegisterProjectedAndAliasCoherencyCases(std::vector<pc_compat::test_runner::CaseSpec>& cases)
@@ -2426,6 +3410,18 @@ void RegisterProjectedAndAliasCoherencyCases(std::vector<pc_compat::test_runner:
         "r66-projected-uma-mixed-ownership", "r66-nominal", nullptr, kDepGpu, false, false, true,
         "Projected WB: ordinary CPU writes update one GPU-owned word and preserve its sibling",
         &RunProjectedUmaMixedOwnershipNominal));
+    cases.push_back(MakeCaseSpec(
+        "r66-projected-uma-unaligned-extremes", "r66-extremes", "uma", kDepGpu, false, false, true,
+        "Projected WB: unaligned writes, no-baseline whole page, and empty/whole/partial-byte ownership",
+        &RunProjectedUmaUnalignedAndExtremes));
+    cases.push_back(MakeCaseSpec(
+        "r66-projected-uma-cross-xmem-ownership", "r66-xmem", "uma,xmem", kGpuXmemDeps, false, false, true,
+        "Projected XMem: changed words reclaim across two physical mappings, siblings preserved",
+        &RunProjectedUmaCrossXmemOwnership));
+    cases.push_back(MakeCaseSpec(
+        "r67-probe-cpu-range-write-combined", "r67-nominal", "uma", kDepGpu, false, false, true,
+        "ProbeCpuRangeIsWriteCombined classification via production projected refresh over real ranges",
+        &RunCpuRangeWriteCombinedClassification));
     cases.push_back(MakeCaseSpec(
         "h05-gpu-optimal-l1-admission", "integration", "uma,budget", kGpuXmemDeps, false, false, false,
         "Ordinary committed buffer heaps and footprints with synthetic ordinary/optimal budget windows", &RunGpuOptimalL1Admission));
