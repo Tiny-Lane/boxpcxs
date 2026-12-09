@@ -115,56 +115,23 @@ private:
 // Unlike probing driver-internal COM refcounts on D3D12 objects (where a closed
 // CommandList may hold an internal ref on its CommandAllocator), this token's
 // refcount drops to 1 if and only if every caller and fence-backed keepAlive
-// submission referencing it has retired. Optional explicit fence attachment
-// adds an independent GPU fence completion check on top of keepAlive ownership.
+// submission referencing it has retired.
 class ResourcePoolLeaseToken final : public RefCountedIUnknownBase<ResourcePoolLeaseToken> {
 public:
     ResourcePoolLeaseToken() noexcept = default;
 
-    void AttachFence(ID3D12Fence* fence, UINT64 value) noexcept
-    {
-        std::lock_guard<std::mutex> lock(fenceMutex_);
-        fence_ = fence;
-        fenceValue_ = (fence != nullptr) ? value : 0ull;
-    }
-
-    void ClearFence() noexcept
-    {
-        std::lock_guard<std::mutex> lock(fenceMutex_);
-        fence_.Reset();
-        fenceValue_ = 0ull;
-    }
-
-    [[nodiscard]] bool IsFenceCompleted() const noexcept
-    {
-        Microsoft::WRL::ComPtr<ID3D12Fence> fence;
-        UINT64 target = 0ull;
-        {
-            std::lock_guard<std::mutex> lock(fenceMutex_);
-            fence = fence_;
-            target = fenceValue_;
-        }
-        if (!fence || target == 0ull) return true;
-        const UINT64 completed = fence->GetCompletedValue();
-        return completed != UINT64_MAX && completed >= target;
-    }
-
-    // Idle means the pool holds the sole reference AND any explicit GPU fence has completed.
-    [[nodiscard]] bool IsIdle() const noexcept { return RefCount() == 1u && IsFenceCompleted(); }
+    // Idle means the pool holds the sole reference. Fence-backed keepAlive
+    // submissions hold a reference until their batch fence completes and the
+    // batch is collected, so no separate fence state is consulted here.
+    [[nodiscard]] bool IsIdle() const noexcept { return RefCount() == 1u; }
     void MarkClosed(bool closed) noexcept { closed_.store(closed, std::memory_order_release); }
     [[nodiscard]] bool IsClosed() const noexcept { return closed_.load(std::memory_order_acquire); }
 
 private:
     friend class RefCountedIUnknownBase<ResourcePoolLeaseToken>;
-    ~ResourcePoolLeaseToken() noexcept
-    {
-        if (IsProcessShuttingDown()) static_cast<void>(fence_.Detach());
-    }
+    ~ResourcePoolLeaseToken() = default;
 
     std::atomic<bool> closed_{true};
-    mutable std::mutex fenceMutex_;
-    Microsoft::WRL::ComPtr<ID3D12Fence> fence_;
-    UINT64 fenceValue_ = 0ull;
 };
 
 enum class PoolBudgetKind : uint8_t {
@@ -399,7 +366,6 @@ public:
             if (bestIdx < entries_.size()) {
                 auto& chosen = entries_[bestIdx];
                 chosen.lastUsedSeq = ++useSeq_;
-                chosen.lease->ClearFence();
                 out.resource = chosen.resource;
                 out.lease = chosen.lease;
                 out.mapped = chosen.mapped;
@@ -653,9 +619,10 @@ private:
 
 // Unified pool of paired (ID3D12CommandAllocator, ID3D12GraphicsCommandList)
 // recorders keyed by (ID3D12Device*, D3D12_COMMAND_LIST_TYPE).
-// Reuse is strictly gated by ResourcePoolLeaseToken::IsIdle() (both keepAlive
-// refcount == 1 AND optional explicit fence completion) plus IsClosed() so an
-// unclosed error-path command list is discarded rather than illegally Reset().
+// Reuse is strictly gated by ResourcePoolLeaseToken::IsIdle() (keepAlive
+// refcount == 1, released only after the submitting batch fence completes
+// and is collected) plus IsClosed() so an unclosed error-path command list
+// is discarded rather than illegally Reset().
 class CommandRecorderPool final {
 public:
     explicit CommandRecorderPool(size_t maxRecorders = 16u) noexcept
@@ -717,7 +684,6 @@ public:
                 }
                 if (!candLease && e.deviceKey == device && e.type == type && IsEntryIdleAndExclusive(e)) {
                     e.lastUsedSeq = ++useSeq_;
-                    e.lease->ClearFence();
                     e.lease->MarkClosed(false);
                     candAlloc = e.allocator;
                     candList = e.list;

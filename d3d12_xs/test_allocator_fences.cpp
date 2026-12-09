@@ -1108,33 +1108,93 @@ bool TestDescriptorPressureDrainRetirement(
     return pressureDrainOk;
 }
 
-bool TestResourcePoolCoreSuite(ID3D12Device* dev, pc_compat::ScarlettCommandSubmission& submission) {
+bool TestResourcePoolCoreSuite(ID3D12Device* dev, ID3D12CommandQueue* sharedQueue,
+                               pc_compat::ScarlettCommandSubmission& submission) {
     if (!dev) return false;
-    // Unified resource pool core: lease token fence/keepAlive retirement,
-    // CommandRecorderPool reuse & unclosed-list discard, PooledBufferRecycler
-    // best-fit reuse / LRU eviction / trim, and VertexBufferStagingPool trim.
+    // Unified resource pool core: lease token keepAlive retirement behind real
+    // queue fences, CommandRecorderPool reuse & unclosed-list discard,
+    // PooledBufferRecycler best-fit reuse / LRU eviction / trim, and
+    // VertexBufferStagingPool trim.
     bool resourcePoolCoreOk = true;
     {
         using namespace pc_compat::pool_core;
 
-        // 1. ResourcePoolLeaseToken enforces both sole ownership and explicit GPU fence completion.
+        // 1. ResourcePoolLeaseToken is idle only while the pool-side sole
+        // reference remains. The first queue submission holding the lease in
+        // keepAlive is gated behind a real unsignaled fence; the same lease is
+        // shared with a second queue submission. It stays non-idle until the
+        // gate passes and both submissions have retired their batches.
         ComPtr<ResourcePoolLeaseToken> lease;
         lease.Attach(new ResourcePoolLeaseToken());
-        ComPtr<ID3D12Fence> leaseFence;
-        if (FAILED(dev->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(leaseFence.GetAddressOf())))) {
-            resourcePoolCoreOk = false;
-        } else {
-            resourcePoolCoreOk &= lease->IsIdle();
-            {
-                ComPtr<IUnknown> heldRef = lease;
-                resourcePoolCoreOk &= !lease->IsIdle();
+        resourcePoolCoreOk &= lease && lease->IsIdle();
+        {
+            ComPtr<IUnknown> heldRef = lease;
+            resourcePoolCoreOk &= lease && !lease->IsIdle();
+        }
+        resourcePoolCoreOk &= lease && lease->IsIdle();
+        ComPtr<ResourcePoolLeaseToken> poolHolder = lease;
+        ComPtr<ID3D12Fence> gate;
+        ComPtr<ID3D12CommandQueue> secondQueue;
+        std::unique_ptr<pc_compat::ScarlettCommandSubmission> secondSubmission;
+        ComPtr<ID3D12CommandAllocator> leaseAllocA, leaseAllocB;
+        ComPtr<ID3D12GraphicsCommandList> leaseListA, leaseListB;
+        D3D12_COMMAND_QUEUE_DESC secondQueueDesc{};
+        secondQueueDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        bool leaseGateOk = sharedQueue && lease &&
+            SUCCEEDED(dev->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(gate.GetAddressOf()))) &&
+            SUCCEEDED(dev->CreateCommandQueue(&secondQueueDesc, IID_PPV_ARGS(secondQueue.GetAddressOf()))) &&
+            secondQueue &&
+            SUCCEEDED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                IID_PPV_ARGS(leaseAllocA.GetAddressOf()))) &&
+            SUCCEEDED(dev->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, leaseAllocA.Get(), nullptr,
+                IID_PPV_ARGS(leaseListA.GetAddressOf()))) &&
+            SUCCEEDED(leaseListA->Close()) &&
+            SUCCEEDED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                IID_PPV_ARGS(leaseAllocB.GetAddressOf()))) &&
+            SUCCEEDED(dev->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, leaseAllocB.Get(), nullptr,
+                IID_PPV_ARGS(leaseListB.GetAddressOf()))) &&
+            SUCCEEDED(leaseListB->Close());
+        if (leaseGateOk) {
+            secondSubmission = std::make_unique<pc_compat::ScarlettCommandSubmission>(secondQueue.Get());
+            leaseGateOk = secondSubmission != nullptr && SUCCEEDED(sharedQueue->Wait(gate.Get(), 1ull));
+        }
+        UINT64 markerA = 0ull, markerB = 0ull;
+        if (leaseGateOk) {
+            ID3D12CommandList* batchA[]{leaseListA.Get()};
+            IUnknown* keepAliveA[]{lease.Get()};
+            leaseGateOk &= SUCCEEDED(submission.Execute(1u, batchA, &markerA, keepAliveA));
+        }
+        if (leaseGateOk) {
+            ID3D12CommandList* batchB[]{leaseListB.Get()};
+            IUnknown* keepAliveB[]{lease.Get()};
+            leaseGateOk &= SUCCEEDED(secondSubmission->Execute(1u, batchB, &markerB, keepAliveB));
+        }
+        lease.Reset();
+        leaseAllocA.Reset();
+        leaseListA.Reset();
+        leaseAllocB.Reset();
+        leaseListB.Reset();
+        resourcePoolCoreOk &= leaseGateOk && markerA != 0ull && markerB != 0ull;
+        if (gate) {
+            if (leaseGateOk) {
+                const auto completionA = submission.ReferenceCompletionFence();
+                resourcePoolCoreOk &= gate->GetCompletedValue() == 0ull && completionA &&
+                    completionA->GetCompletedValue() < markerA && poolHolder && !poolHolder->IsIdle();
+                resourcePoolCoreOk &= SUCCEEDED(gate->Signal(1ull));
+                resourcePoolCoreOk &= SUCCEEDED(submission.Wait(markerA));
+                // The second submission still holds the shared lease.
+                resourcePoolCoreOk &= poolHolder && !poolHolder->IsIdle();
+                resourcePoolCoreOk &= secondSubmission && SUCCEEDED(secondSubmission->Drain());
+                const UINT64 waitStart = GetTickCount64();
+                while (poolHolder && !poolHolder->IsIdle() && GetTickCount64() - waitStart < 2000ull) {
+                    Sleep(1u);
+                }
+                resourcePoolCoreOk &= poolHolder && poolHolder->IsIdle();
+            } else {
+                static_cast<void>(gate->Signal(1ull));
             }
-            resourcePoolCoreOk &= lease->IsIdle();
-            lease->AttachFence(leaseFence.Get(), 1ull);
-            resourcePoolCoreOk &= !lease->IsIdle();
-            resourcePoolCoreOk &= SUCCEEDED(leaseFence->Signal(1ull));
-            resourcePoolCoreOk &= lease->IsIdle();
-            lease->ClearFence();
+        } else {
+            resourcePoolCoreOk = false;
         }
 
         // 2. CommandRecorderPool reuses retired recorders, isolates in-flight leases,
@@ -1187,7 +1247,8 @@ bool TestResourcePoolCoreSuite(ID3D12Device* dev, pc_compat::ScarlettCommandSubm
         recLeaseC.Reset();
         resourcePoolCoreOk &= recorderPool.TrimIdle(0u) == 1u && recorderPool.Metrics().liveEntries == 0u;
 
-        // 3. PooledBufferRecycler: best-fit reuse, fence gating, LRU budget cap, and TrimToBytes.
+        // 3. PooledBufferRecycler: best-fit reuse behind a real queue fence,
+        //    LRU budget cap, and TrimToBytes.
         PooledBufferRecycler::Config cfg{};
         cfg.heapType = D3D12_HEAP_TYPE_UPLOAD;
         cfg.initialState = D3D12_RESOURCE_STATE_GENERIC_READ;
@@ -1205,15 +1266,53 @@ bool TestResourcePoolCoreSuite(ID3D12Device* dev, pc_compat::ScarlettCommandSubm
         resourcePoolCoreOk &= buf1.resource && buf1.mapped && buf1.pooled && !buf1.reused &&
                               buf1.capacityBytes == 64ull * 1024ull;
         ID3D12Resource* const firstPtr = buf1.resource.Get();
-        // Attach unsignaled fence and release local handles -> must NOT reuse until fence signals!
-        ComPtr<ID3D12Fence> bufFence;
-        resourcePoolCoreOk &= SUCCEEDED(dev->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(bufFence.GetAddressOf())));
-        buf1.lease->AttachFence(bufFence.Get(), 1ull);
+        ResourcePoolLeaseToken* const firstLease = buf1.lease.Get();
+        // Submit the first buffer through the real queue behind an
+        // unsignaled gate fence, holding its lease and resource in keepAlive.
+        // Releasing the local checkout must not make the entry reusable until
+        // the gate passes and the submission batch retires.
+        ComPtr<ID3D12Fence> bufGate;
+        ComPtr<ID3D12CommandAllocator> bufAlloc;
+        ComPtr<ID3D12GraphicsCommandList> bufList;
+        UINT64 bufMarker = 0ull;
+        bool bufGated = sharedQueue && buf1.lease && buf1.resource &&
+            SUCCEEDED(dev->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(bufGate.GetAddressOf()))) &&
+            SUCCEEDED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                IID_PPV_ARGS(bufAlloc.GetAddressOf()))) &&
+            SUCCEEDED(dev->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, bufAlloc.Get(), nullptr,
+                IID_PPV_ARGS(bufList.GetAddressOf()))) &&
+            SUCCEEDED(bufList->Close()) &&
+            SUCCEEDED(sharedQueue->Wait(bufGate.Get(), 1ull));
+        if (bufGated) {
+            ID3D12CommandList* batch[]{bufList.Get()};
+            IUnknown* keepAlive[]{bufAlloc.Get(), buf1.lease.Get(), buf1.resource.Get()};
+            bufGated &= SUCCEEDED(submission.Execute(1u, batch, &bufMarker, keepAlive));
+        }
+        resourcePoolCoreOk &= bufGated && bufMarker != 0ull;
         buf1 = {};
+        bufAlloc.Reset();
+        bufList.Reset();
+        resourcePoolCoreOk &= bufGate && bufGate->GetCompletedValue() == 0ull &&
+            firstLease && !firstLease->IsIdle();
         resourcePoolCoreOk &= SUCCEEDED(recycler.Acquire(dev, 4096ull, buf2));
         resourcePoolCoreOk &= !buf2.reused && buf2.resource.Get() != firstPtr;
-        // Signal fence -> buf1 becomes reusable!
-        resourcePoolCoreOk &= SUCCEEDED(bufFence->Signal(1ull));
+        if (bufGate) {
+            resourcePoolCoreOk &= SUCCEEDED(bufGate->Signal(1ull));
+        } else {
+            resourcePoolCoreOk = false;
+        }
+        if (bufGated && bufMarker != 0ull) {
+            resourcePoolCoreOk &= SUCCEEDED(submission.Wait(bufMarker));
+        }
+        {
+            const UINT64 waitStart = GetTickCount64();
+            while (GetTickCount64() - waitStart < 2000ull &&
+                   !(firstLease && firstLease->IsIdle() && firstPtr && IsComExclusivelyOwned(firstPtr))) {
+                Sleep(1u);
+            }
+        }
+        resourcePoolCoreOk &= firstLease && firstLease->IsIdle() &&
+            firstPtr && IsComExclusivelyOwned(firstPtr);
         resourcePoolCoreOk &= SUCCEEDED(recycler.Acquire(dev, 16384ull, buf3));
         resourcePoolCoreOk &= buf3.reused && buf3.resource.Get() == firstPtr;
         // TrimToBytes(0) while buf2 & buf3 are active frees 0; after release frees all 128 KiB.
@@ -1251,7 +1350,7 @@ bool TestResourcePoolCoreSuite(ID3D12Device* dev, pc_compat::ScarlettCommandSubm
         }
     }
     std::puts(resourcePoolCoreOk
-                  ? "PASS: unified resource pool core (lease fence gating, recorder reuse, buffer recycler trim, vertex trim)"
+                  ? "PASS: unified resource pool core (lease keepAlive gating, recorder reuse, buffer recycler trim, vertex trim)"
                   : "FAIL: unified resource pool core");
     return resourcePoolCoreOk;
 }
@@ -1367,7 +1466,7 @@ int main(int argc, char** argv) {
         {"resource_pool_core", "gpu", nullptr, tr::kDepGpu, true, true, false,
          "Unified resource pool core lease gating, recycler trim, and vertex staging trim",
          [&](const tr::CaseContext&) {
-             return wrap(TestResourcePoolCoreSuite(deviceFixture.Device(), *submission),
+             return wrap(TestResourcePoolCoreSuite(deviceFixture.Device(), sharedQueue.Get(), *submission),
                          "resource pool core suite failed");
          }},
     };
