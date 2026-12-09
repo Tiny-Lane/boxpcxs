@@ -2060,8 +2060,10 @@ void ClearUnorderedAccessViewImpl(
             }
         }
         if (lease) {
-            self->PrepareDynamicTableLeases();
-            self->dynamicTableLeases.emplace_back(lease);
+            if (self->AppendDynamicTableLeaseUnique(lease) == UINT_MAX) {
+                fail(E_OUTOFMEMORY);
+                return;
+            }
         }
     } catch (const std::bad_alloc&) {
         fail(E_OUTOFMEMORY);
