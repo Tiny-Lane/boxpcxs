@@ -605,6 +605,7 @@ bool ParseHexSha256(std::string_view hex, std::array<uint8_t, 32>& out) noexcept
     return true;
 }
 
+// File-boundary formatting only: internal history keys are raw sha256 bytes.
 std::string ComputeUsageKey(const std::array<uint8_t, 32>& sha)
 {
     static constexpr char hex[] = "0123456789abcdef";
@@ -619,14 +620,26 @@ std::string ComputeUsageKey(const std::array<uint8_t, 32>& sha)
 
 } // namespace
 
+struct Sha256KeyHash {
+    size_t operator()(const std::array<uint8_t, 32>& key) const noexcept
+    {
+        uint64_t h = 14695981039346656037ull;
+        for (const uint8_t byte : key) {
+            h ^= byte;
+            h *= 1099511628211ull;
+        }
+        return static_cast<size_t>(h);
+    }
+};
+
 // Shared persisted usage book. Loading is immutable; observations are flushed
 // independently of large driver-library snapshots, including during a compile stall.
 struct WarmPipelineUsageBook {
     std::filesystem::path path;
     bool writable = false;
-    std::unordered_set<std::string> loaded; // Immutable after Open().
+    std::unordered_set<std::array<uint8_t, 32>, Sha256KeyHash> loaded; // Immutable after Open().
     std::mutex mutex;
-    std::unordered_set<std::string> observed; // Protected by mutex.
+    std::unordered_set<std::array<uint8_t, 32>, Sha256KeyHash> observed; // Protected by mutex.
     uint64_t generation = 0; // Protected by mutex.
     std::mutex saveMutex;
     uint64_t savedGeneration = 0; // Protected by saveMutex.
@@ -678,9 +691,8 @@ struct WarmPipelineUsageBook {
             }
             std::array<uint8_t, 32> sha{};
             if (ParseHexSha256(std::string_view(content).substr(start, end - start), sha)) {
-                auto key = ComputeUsageKey(sha);
-                loaded.insert(key);
-                observed.insert(std::move(key));
+                loaded.insert(sha);
+                observed.insert(sha);
             }
             pos = eol + 1u;
         }
@@ -705,7 +717,7 @@ struct WarmPipelineUsageBook {
             writtenGen = generation;
             lines.reserve(observed.size());
             for (const auto& entry : observed) {
-                lines.push_back(entry);
+                lines.push_back(ComputeUsageKey(entry));
             }
         }
         std::sort(lines.begin(), lines.end());
@@ -765,12 +777,12 @@ struct WarmPipelineUsageBook {
         return E_FAIL;
     }
 
-    bool Contains(const std::string& key) const noexcept { return loaded.contains(key); }
+    bool Contains(const std::array<uint8_t, 32>& key) const noexcept { return loaded.contains(key); }
 
-    void Note(std::string key, bool persistNow = false) noexcept
+    void Note(std::array<uint8_t, 32> key, bool persistNow = false) noexcept
     try
     {
-        if (key.empty() || Contains(key)) {
+        if (Contains(key)) {
             return;
         }
         {
@@ -793,7 +805,7 @@ struct WarmPipelineUsageBook {
         }
         // Delimit the new digest from any partial tail left by an older
         // process. Only complete framed digests are admitted on the next load.
-        const std::string record = '\n' + key + '\n';
+        const std::string record = '\n' + ComputeUsageKey(key) + '\n';
         DWORD written = 0u;
         if (!WriteFile(file.value, record.data(), static_cast<DWORD>(record.size()), &written, nullptr) ||
             written != record.size()) {
@@ -1982,34 +1994,28 @@ void TranslatedPipelineLibrary::RecordColdCompileUs(uint64_t elapsedUs) noexcept
 void TranslatedPipelineLibrary::RecordMemoryThrottleUs(uint64_t elapsedUs) noexcept { impl_->memoryThrottleTiming.Record(elapsedUs); }
 
 bool TranslatedPipelineLibrary::IsWarmCompute(const std::array<uint8_t, 32>& sha) const noexcept
-try { return impl_->warmCompute.Contains(ComputeUsageKey(sha)); }
+try { return impl_->warmCompute.Contains(sha); }
 catch (...) { return false; }
 
 std::vector<std::array<uint8_t, 32>> TranslatedPipelineLibrary::SnapshotWarmComputeShas() const
 {
     std::vector<std::array<uint8_t, 32>> out;
     out.reserve(impl_->warmCompute.loaded.size());
-    for (const auto& hex : impl_->warmCompute.loaded) {
-        std::array<uint8_t, 32> sha{};
-        if (ParseHexSha256(hex, sha)) {
-            out.push_back(sha);
-        }
-    }
+    out.assign(impl_->warmCompute.loaded.begin(), impl_->warmCompute.loaded.end());
     std::sort(out.begin(), out.end());
-    out.erase(std::unique(out.begin(), out.end()), out.end());
     return out;
 }
 
 void TranslatedPipelineLibrary::NoteWarmCompute(const std::array<uint8_t, 32>& sha, bool persistNow) noexcept
-try { impl_->warmCompute.Note(ComputeUsageKey(sha), persistNow); }
+try { impl_->warmCompute.Note(sha, persistNow); }
 catch (...) {}
 
 bool TranslatedPipelineLibrary::IsSlowCompute(const std::array<uint8_t, 32>& sha) const noexcept
-try { return impl_->slowCompute.Contains(ComputeUsageKey(sha)); }
+try { return impl_->slowCompute.Contains(sha); }
 catch (...) { return false; }
 
 void TranslatedPipelineLibrary::NoteSlowCompute(const std::array<uint8_t, 32>& sha) noexcept
-try { impl_->slowCompute.Note(ComputeUsageKey(sha)); }
+try { impl_->slowCompute.Note(sha); }
 catch (...) {}
 
 void TranslatedPipelineLibrary::RegisterIdleTrimHook(const void* tag, IdleTrimHook hook) noexcept
