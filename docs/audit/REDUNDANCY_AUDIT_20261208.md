@@ -125,6 +125,13 @@
 
 - `3b6a284`：删除无人调用的 `ScarlettSrvBackingResolver::SnapshotStats` 与 21 字段副本，以及只供它读取的 CBV/UMA 纹理 5 个 relaxed 计数。直接返回原八处 HRESULT，完整保留真实 staging、LRU/退休字节、texture generation、keepalive、日志以及另一套仍有消费者的 `TextureContentStore::SnapshotStats`。源码三文件净减 78 行；未触及现有 decoder 工作区，也未改 R64 或共用 NeutralGray ring。只核对调用、正式导出及静态差异；没有构建或运行，不关闭需要验收的条目。
 
+### 2026-12-09 11:19（北京时间）：预算投影、正向夹具与旧构建路径
+
+- **CacheTrimDecision** `290c2b2`：只删未被接收者读取的三项输出（超过 cap、压力需求、额外 drop，保留实际计算所需局部值）；总 drop、目标 kept bytes、显式零 cap、饱和加减、真实 `goingBytes` 与 DXGI 查询策略不变。R71、H04a2 仍待相应行为验证。
+- **B9 / D11** `22d81ac`：C02 正常 alias canary 的 Upload、Readback 两处同值 heap/buffer 描述复用；原生调用参数、失败返回、COM、状态、复制、同步和像素 canary 不变。负例、PFN、raw descriptor 和 D11 主项保留。
+- **队列编译路径** `c50100c`：生产 queue submission 包装层在进入 `__has_include` 前已无条件引入同一份 access-summary 头，故删除旧 fallback 外壳；实际头、数据形状及提交实现不变。
+- **R37 留待正规验收**：按当前可达源码，每笔成功 direct 或每个成功 indirect chunk 在收尾的 Decay、Invalidate、Mark 合计 5–10 次纯 metadata 分类；是源码调用数，不是实测。最窄回收只复用不可变 plan 分类，继续在原判断读取 `incompleteTableAccess`，不缓存跨 chunk、计划或调用。需同输入 CPU/正常提交 A/B 后才改；无测试不触发布、barrier 或资源所有权。R39 的分片/释放同样不在静态暂停下重构。
+
 ## 1. 状态与优先级
 
 | 状态 | 含义 |
