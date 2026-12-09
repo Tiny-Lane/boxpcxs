@@ -60,7 +60,7 @@ Step 2b 的整体平均帧时间 889 ms，GPU frame span 894.29 ms，按命令�
 
 **后段室内另设待验，不能用旧 f61 冒充。** [GPU 平面回读](../../../vicebox/runner/build/dot_larp_off_game_20261209_0016/present-timeline.json) f121/133 能看到橙衣人物、双层铁床、侧窗；f145/157 出现成排条灯，f157 顶右白亮范围更大。四帧各自全屏 921,600 像素的 RGB P0/P2 完全相等，P1 全零；这组亮暗在最后平面合成前已存在。不同帧并非同一固定镜头，窗口 shot0062/63 落在开/关暂停前后、0064/66 实为暂停界面，不作闪烁结论。下一次只做 FSR Off 的后段室内回归，确认灯列/灰墙/门柱后固定视角，至少记录 12 个独立连续 3D Present、排除移动/停顿和遮挡，并尽量对上前后 HDR/曝光源数据。
 
-仍为独立静态候选，不归入此 DLL：Q6 稀疏 Copy 在最终 fence 发布前开放消费者快路；L4 弃置未 Close List 未清理 AliasTwin 录制 journal。后续分别用真实生产发布判词的短 CPU 回归与合法 native Close/Reset 后不提交的录制回归；目前不声称它们导致本局的灯光或几何现象。
+Q6 与 L4 尚是独立静态候选，未纳入冻结 DLL；详细触发及验收见下方缺陷台账。不将其归因到这次的灯光或几何。
 
 ### 2026-12-09 08:34（北京时间）：后段室内闪烁确认，设备移除另案
 
@@ -75,16 +75,36 @@ Step 2b 的整体平均帧时间 889 ms，GPU frame span 894.29 ms，按命令�
 1. 沿[已核对的原生 shader/槽身份](../../../vicebox/runner/build/dot_off_dark_evidence_20261208_232916/native-sampling-handoff.json)绑定实际 A/B（亮度直方图合成与 `PS_CalculateExposure`，现有 PCSH 不重译）。在同一室内连续明/暗 Present 取 HDR 输入、对应产出及 Off 前后与 P0/P1/P2；对实际写入资源记 token、backing/mapping 代次、写入 list/queue/fence。若 producer 输出或读取的槽先不同，查历史、局部光照输出及绑定；宿主 Off 输入正常而输出交替则独立追该路径。
 2. 对两个真实 1×1 目标记录写入来源（已知资源写与全局未分类写的区别）、真实 Copy 完成 fence、CPU Map 当时 completed fence 与精确 RGBA bits；若 GPU 写入在预期而已完成的同槽值没有交付，才沿 readback 追旧值。保持原来的非阻塞 Map，不加同步等待或全局采集。只在 FSR Off 验证本问题，不从一次局部光照采样判定整个 GI 或曝光已正确。
 
-### 后续静态对照（未修改或运行，独立于室内闪亮）
+### 2026-12-09 08:47（北京时间）：LARP 对照缺陷台账与验证边界
 
-| 项 | 已对照的行为差异 | 最小验证、边界 |
+下列为本地 LARP `9b3d8db` 与 BoxPCXS 现行代码（含相关工作区）的独立对照；除明确标为实证的诊断外，**尚未做定向行为复演，也未修复**。已有 Q1/Q2、typed null 纹理、HWRT L1/L2 仍以本页前面的正向回执为准，不重新计数。先做 Q6、R8；与室内画面、Device Hung 或性能下降的关联不能由源码对照直接推出。
+
+| ID / 排查优先级 | 触发、代码与预期症状 | 最小独立验收 |
 | --- | --- | --- |
-| Q6 稀疏 Copy 发布 | `scarlett_sparse_buffer_pool.h` 交换队列时先清 pending，消费者可以不加锁拿前一 fence，随后才提交、Signal；LARP `host.rs` 将相关 fence 与 copy 批次串行发布。 | 保留现有无锁快路，但只在最后成功 signal 后开放；错误不可走旧 fence。用生产判词做短 CPU 并发控制，不发 GPU 等待，不将它归因于缺模型。 |
-| R8 部分纹理合法写零 | `RefreshFullRangeUmaTextureCoherency` 的多层/多 mip partial 上传仍只筛非零；以前已发布的 CPU-owned 层写成全零会留下旧像素。LARP `texevents.rs` 复制的是就绪字节，零也是数据。 | 三层都映射可读：A 已上传红改全零、B 原绿、C 从未完成发布的零保持 neutral。只有证实已发布且仍属当前 CPU/mapping 代次的资源可重传零，保留 packed tail、不可读及 GPU 所有权保护；不能仅凭整图 dirty 判每层。 |
-| Occlusion / 内置深度同步 | `cmdlist_barriers_queries.cpp` 直接开宿主查询，而 `translated_depth_plane_blit.cpp` 的内部 D24S8 同步会画全屏三角形；LARP `query::outside` 排除内部绘制。[微软查询文档](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ne-d3d12-d3d12_query_type)说明普通/二值查询由深度与模板测试通过的样本决定。 | 合法的仅内部 depth 同步夹于查询内，深度回读应更新，title 查询应为零，并加正常 title draw 的正对照；不能直接重用同一 query slot 丢掉已累计片段。未确认游戏命中。 |
-| L4 弃置 List | 未 Close 的最后 Release 遗留 alias journal；正常 Reset 要先 Close。 | 只清对应 native+代次；合法 host Close→Reset 后首个新录制应重新记录 copy，不提交 GPU 工作。 |
+| Q6 / P0 稀疏 Copy 发布 | `scarlett_sparse_buffer_pool.h::SubmitBatchLocked` 把 pending 移到栈上后、提交 Map/Copy/Signal 前就清 `hasPendingWork_`；另一线程 `FlushAndQueueGpuWait` 能绕过锁拿上一批 `signaledFenceValue_`。中间子批已经 Signal 也不代表整个 outstanding 已发布。LARP `host.rs::behind_copies` 在提交锁下取得最新 fence。风险是消费者缺真实生产者的依赖，不等于本局已缺几何。 | 用实际发布判词的 CPU 并发夹点：旧 fence 17、切走批次、第一子批 18 时不得走旧快路；最后成功 19 后才开放。异步失败应可见，不能让 `pendingOps_.empty()` 掩掉失败；不发送 GPU 等待。 |
+| Q7 / P0 稀疏解绑与视图代次 | `RetireUnmappedRanges` 按 piece 的完整跨度相交退休；`descriptor_views.cpp::PurgeUnmappedNativeViews` 按首地址建立索引，再只探 `viewVa,1`。首地址仍可读而中间页撤销时，旧视图可能保留，`uma_budget_trim.cpp` 仍确认 purge 序列。LARP `pieces.rs::released/meeting` 按实际来源区间相交淘汰整个 piece，并推动关联宿主范围换代。 | 多页视图只撤中页，确认整个承载 piece 的旧 binding token/generation 在 CPU 侧失效；相邻不相交视图保持；新映射能正确再绑定，在途对象仍由 fence 保活。不提交已经撤页的视图。区别于只撤首地址的原 N1 用例。 |
+| R8 / P0 部分纹理合法写零 | `RefreshFullRangeUmaTextureCoherency` 的未完整上传、多 mip/array、整 span 可读分支，即便 `forceReuploadOnDirty` 也走 `UploadNonZeroSubresourcesOnly`；已发布 CPU-owned 层正式写成零后可能保留旧像素。LARP `texevents.rs::with_runs` 复制实际可读字节，缺页与零内容不同。 | 三层正例：A 已发布红→透明黑，B 原绿，C 仍未发布且保持 neutral；正常纹理回读。用每层已发布身份及当前 CPU/mapping generation，不由整个资源 dirty 推断每层，不误覆盖 GPU owner、不可读页或 packed tail；已覆盖的直接 Map/Unmap 写零不是这一条。 |
+| Occlusion / P1 内置深度同步 | `VTableBegin/EndQueryX` 直接挂原生 occlusion，D24S8 孪生深度同步的 `translated_depth_plane_blit.cpp` 在同录制中用 depth ALWAYS 画全屏三角形，会成为潜在查询样本。LARP `host.rs` 以 `query::outside` 给内部深度操作分段；[微软查询契约](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ne-d3d12-d3d12_query_type)区分普通计数与二值查询。先前 280 s 的查询 begin/end 各 4131、深度 blit 292 仅说明两类功能出现，不能证明同一查询内重叠；D24 数值等价也不验证计量。 | 合法 Begin→仅内部深度同步→End/Resolve，读回深度正确而 title 计数为 0；正常 title draw 的正对照 >0，并覆盖普通及二值。保持所有已累计的查询段，不用同一 slot 直接重开。 |
+| L4 / P1 弃置未 Close 的 List | `CrossFormatAliasTwinRegistry` 的复制去重 journal 由 native list + recordingGeneration 标识，正常 Close 经 `FinalizeTranslatedIndirectScratch` 擦除，wrapper 最后 Release 不擦。这既会残留条目，native 对象地址和起始 generation 重新出现时也可能错跳尚未执行的 copy；LARP 的记录属于 list 本身、随 List 的 Release/Reset 清理。 | 只擦本 native+代次的 CPU journal，不走 Close 的纹理状态恢复路径；保留合法 native 对象、丢掉未提交 wrapper，再合法 host Close→Reset，新的录制应重新登记 copy；不提交被丢弃内容。 |
+| L5 / P1 源纹理最后一位 title owner | `cross_format_alias_twins.cpp` 的登记项强持 source 和 twin，`OnSourceDestroyed` 在当前源码只见测试调用；`OnScarlettResourceDestroyed` 的最后 binding 分支清了 `ResourceAliasManager` 的另一种 shadow twin，却没有跨格式 registry 解绑。LARP `Resource::drop` 断开 staged cache，运行中的资源另由提交保活。风险为旧缓存项/资源长留，不是已观测的游戏泄漏。 | 两个 wrapper 共原生 backing：先释放一个勿清，最后一个移除新查找；已在途 holder 仍持两端直到 fence。分开核对 native-only 互操作与未包装资源，不宣称补上最后 wrapper 入口即覆盖全局。 |
+| Q5 / P1 32/64 位尾写顺序 | `recordedValueWrites` 本来按 title 录制顺序；`queue_exec_present.cpp` 将 deferred32 单独放进 completion callback，64 位经 `PublishBatchDeferredWritesLocked`。普通回收先 callback 后宽写，压力路径顺序又相反；同一自有对齐 8 字节的 64 位再低 32 位覆盖可得到错序值。LARP `host.rs` 同一序列按录制宽度依次发布。 | 用共享生产规则做短 CPU 正例：64→低32 与低32→64 的最终字各自精确，普通完成与同步收尾同序；保留 readback 先完成、写完后才通知和独立 BVH marker，不制造挂起或不可达队列等待。 |
+| H04a / P1 混合纹理物理账 | `RecordStreamedPieceAlloc/Free` 有实现但当前分离接口只由测试驱动；生产 `RecordSrvTextureAlloc` 混合 placed 与 standalone。`PhysicalMemoryAccount::Snapshot` 退而用 `min(wholeHeap,placed+committed)` 估 used。只算此内存域：64 MiB 堆、40 MiB placed、80 MiB 独立 committed 时，旧 taken/free/physical = 64/0/120，实际 = 40/24/144；`ComputeSmoothColdTrimPlan/TriggerReclaimIfNeeded` 读取这个估计的 free。LARP `hostmem.rs::now` 使用 allocator 实际 taken。原 `H04` 的 [CLOSED-SOURCE 源码约定](REDUNDANCY_AUDIT_20261208.md) 不是混合生产账通过。 | 以 placed pool 的成功物理分配/归还和独立 committed 的实际 placement 分计；修正现有 fixture 的混合预期并检查分配/释放对称，不以逻辑 content-store 引用或 failed tag 当物理占用，不把所有退休字节当空闲。实际压力用 Demo A/B。 |
+| H04b / P1 非池化传输 staging 账 | `PooledBufferRecycler::Acquire` 只在成功入池时给实际 buffer 加 budget lease；`scarlett_arena_transfer.cpp` 的未入池 upload chunk/readback slab 可正常成功、正常保活，却没有该 tag。LARP `staging.rs::Want::make` 共享池和单次 upload 都计实际唯一字节。区别于 H04a 的纹理范围估计。 | 用小、合法且确定的 pool-cap 用例检查 pooled/standalone 两类都在 COM 最后引用退休时对称回零；覆盖已另计的 detile/ahead 不重复计。此处未测生产漏量峰值或任何节省。 |
 
-Q6 与 R8 作为下一批独立候选；本轮 280 秒的冻结输入未包含这些改动。旧路线的 D24 数值等价也不代表查询计量行为已经验证。
+**次级待验与优化候选（不计本轮修复）**
+
+| ID | 确切范围与验证边界 |
+| --- | --- |
+| Q3 生产端发布点 | Box `WriteFrameMarkerX`/64 位入口只登记，`RecordBatchWrites` 将已提交值都系在整批 `completionFence/writebackPoint`；LARP `list.rs/host.rs` 在已知等待目标处结束该 producer part 并单独发布。不与 Q1 的消费者分段或 Q5 的宽度顺序混同；仅在证明目标被等待后用轻量 marker + 普通 suffix 核对，不全量拆批，不声明本次卡顿收益。 |
+| Q4 跨队列保守等待 | `queue_async_sync.cpp` 的 last-writer hand-off 在换原生队列时等上一队末尾；LARP `host.rs` 可依据范围和 layout 选择。只能为完整证明互不相交的请求去掉等待；普通双队列独立 Copy 正确读回，重叠和未知范围仍保守。合入 P03/P06，不重复计数；不把原生 Compute=0 当作没有 guest Compute。 |
+| R3 窗口宽高比 | `scarlett_present.cpp`/`scarlett_present_impl.cpp` 的满幅合成/传统 HWND Stretch 缺等比目标矩形；LARP `planes.rs`（`c0b9918`）按物理客户区居中。16:9 图在 1920×1200 为 1920×1080、上下各 60 px；加 16:9/宽屏/显式子矩形对照。按 [DXGI_SCALING 文档](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/ne-dxgi1_2-dxgi_scaling) 单换枚举在 legacy HWND 不足。未查实本局出现。 |
+| R4 显式跨家族 cast list | `CreateCommittedResource3` 对应 `0x3F8` 只用列表决定是否升同族 typeless，未保留该列表给视图解析；LARP `resource.rs` 保存并传实际允许格式。[微软格式列表](https://microsoft.github.io/DirectX-Specs/d3d/VulkanOn12.html#format-list-casting)允许能力支持的合法同字节宽度解释。正例 RGBA8_UNORM→R16G16_UINT：原始 `01/02/03/04` 应读 `0x0201/0x0403`；以明确能力或合法回退验证。无当前标题实际非空列表的证据。 |
+| R5 Packed HDR 的 RT/UAV 替代精度 | 不支持原生 RGB9E5 目标时 `scarlett_resource_format_policy.h` 优先 R11G11B10；LARP `resource.rs` 用 FP16。RGB9E5 中红 `257/256` 可由 FP16 表示，在 R11 近 1 量化为 1。用有效 RT 写/采样对照 Pixel，另检查非负 clamp、alpha、显存成本。与原始 R32_UINT 的共享位重解释及已测 HDR Twin 不是一项。 |
+| R9 QUADLIST 顶点号 | 主机 `translated_ia.cpp` 对有普通逐顶点输入的非索引 Quad 复制 VB `012023` 再 DrawInstanced 六点，使同时使用 `SV_VertexID` 时看到连续 `012345`；须保留重复顶点身份。对照已有合成 IB 的正常索引绘制，合法着色仅把 ID 映到颜色、两实例。LARP Quad 近似不作为 oracle；未确认标题命中。 |
+| HWRT Compaction / P2 | `scarlett_hwrt.cpp` 合法 COMPACT 实际已发，但按源 AS 容量分配目标 slab，未以已完成 compacted size 缩小占用；LARP `rt.rs::compacted_size` 有已就绪尺寸门控，缺值回退。优先用普通小 BLAS 录制合法构建/读取已完成 size 后，对照内容和 slab byte lease；不靠猜测尺寸或篡改地址。当前仅内存机会，不是缺 ray trace。 |
+| HWRT 会话 teardown / P2 | `ScarlettDevice::Release/DestroyDeviceFastState` 的正常释放路径未看到清 singleton HWRT；release API 已存在，当前已见显式调用在测试，不能排除外部调用。核对最后一个真 native/session owner 结束后再清已退休 AS/pool；另测两个 wrapper 共设备时不能提前析构。不是 L1/L2 已修的地址簿/撤映射。 |
+
+**运行证据与诊断缺口**：沿上节 `C05/C06` 追同一 Present 的 A/B 资源与真实已完成 fence，不把 1×1 的形状汇总当曝光身份，或把每 12 帧取样的 P0/P2 当已抓明暗两相。另有一项可复核的日志缺陷：旧 [Off 轮原始遥测](../../../vicebox/runner/build/dot_larp_off_game_20261209_0016/run/telemetry.txt) 的 `uav_rb_prof` 到 1023 字节直接拼入下一 tag；`cmdlist_telemetry.cpp` 的容量和 `FormatSelectiveUavReadbackProfile` 仅验正返回使截断被接受。`uR/aliasRej/plRb` 是缺测而非零；后续 CPU 断言完整换行、充足容量末字段齐全，缓冲不足明确失败。室内 326.578 s 的 `C01` HUNG 仍单独开放：DRED 实际为关闭；历史 [B3 DRED 正向对照](../../../vicebox/runner/build/dot_b3_dred_verify_20261209_024525/report.txt) 的开启/运行只验证旧不同 DLL 能采样，不证明本次发生位置。未加入新的实机或压力数据。
 
 ## 2. 正确性任务（先于激进性能改动）
 
