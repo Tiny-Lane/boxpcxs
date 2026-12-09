@@ -71,13 +71,13 @@ inline DXGI_FORMAT MapStencilFormatToTypelessFamily(DXGI_FORMAT typelessFmt) noe
     }
 }
 
-inline DXGI_FORMAT DefaultRtvFormatForTypeless(DXGI_FORMAT typelessFmt, bool preferSrgbWhenUavPromoted) noexcept
+inline DXGI_FORMAT DefaultRtvFormatForTypeless(DXGI_FORMAT typelessFmt) noexcept
 {
     switch (typelessFmt) {
     case DXGI_FORMAT_R8G8B8A8_TYPELESS:
-        return preferSrgbWhenUavPromoted ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM;
+        return DXGI_FORMAT_R8G8B8A8_UNORM;
     case DXGI_FORMAT_B8G8R8A8_TYPELESS:
-        return preferSrgbWhenUavPromoted ? DXGI_FORMAT_B8G8R8A8_UNORM_SRGB : DXGI_FORMAT_B8G8R8A8_UNORM;
+        return DXGI_FORMAT_B8G8R8A8_UNORM;
     case DXGI_FORMAT_R16_TYPELESS:
         return DXGI_FORMAT_R16_UNORM;
     case DXGI_FORMAT_R32G32B32_TYPELESS:

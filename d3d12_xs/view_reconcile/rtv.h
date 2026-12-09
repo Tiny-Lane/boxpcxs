@@ -48,7 +48,7 @@ inline const D3D12_RENDER_TARGET_VIEW_DESC* ReconcileDesktopRtvDesc(
         outDesc = snapshot;
         outDesc.Format = TranslateScarlettFormatToDesktop(outDesc.Format, ScarlettFormatUse::RenderTarget);
         if (IsTypelessResourceFormat(outDesc.Format)) {
-            const DXGI_FORMAT concrete = DefaultRtvFormatForTypeless(outDesc.Format, false);
+            const DXGI_FORMAT concrete = DefaultRtvFormatForTypeless(outDesc.Format);
             if (concrete != DXGI_FORMAT_UNKNOWN) {
                 outDesc.Format = concrete;
             }
@@ -91,7 +91,7 @@ inline const D3D12_RENDER_TARGET_VIEW_DESC* ReconcileDesktopRtvDesc(
         outDesc = snapshot;
         outDesc.Format = TranslateScarlettFormatToDesktop(outDesc.Format, ScarlettFormatUse::RenderTarget);
         if (IsTypelessResourceFormat(outDesc.Format)) {
-            const DXGI_FORMAT concrete = DefaultRtvFormatForTypeless(outDesc.Format, false);
+            const DXGI_FORMAT concrete = DefaultRtvFormatForTypeless(outDesc.Format);
             if (concrete != DXGI_FORMAT_UNKNOWN) {
                 outDesc.Format = concrete;
             }
@@ -140,7 +140,7 @@ inline const D3D12_RENDER_TARGET_VIEW_DESC* ReconcileDesktopRtvDesc(
             // and are handled by the origTranslated branch above. Do not guess _SRGB from
             // ALLOW_UNORDERED_ACCESS because CreateUmaResource synthetically injects UAV
             // on linear non-BC/non-sRGB textures in translated-only mode.
-            resolvedFmt = DefaultRtvFormatForTypeless(resFmt, false);
+            resolvedFmt = DefaultRtvFormatForTypeless(resFmt);
         }
     } else {
         if (reqFmt == DXGI_FORMAT_UNKNOWN) {
