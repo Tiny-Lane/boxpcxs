@@ -248,7 +248,9 @@ void TestDecoders() {
 
     OfflineCaptureSink opusCheckSink(48000u);
     AudioMixBus opusBus(48000u);
-    EXPECT(opusBus.PlayClipFloat(pageDecoded.data(), opusPageRes.framesDecoded, 48000u, 2u) != kInvalidVoiceHandle);
+    const PcmStreamHandle opusStream = opusBus.CreatePcmStream(48000u, 2u, 8192u);
+    EXPECT(opusStream != kInvalidPcmStreamHandle);
+    EXPECT(opusBus.PushPcmStreamFloat(opusStream, pageDecoded.data(), opusPageRes.framesDecoded) == opusPageRes.framesDecoded);
     EXPECT(Succeeded(opusCheckSink.PullFromBus(opusBus, opusPageRes.framesDecoded)));
     const WaveformAnalysis opusWave = opusCheckSink.AnalyzeWaveform();
     EXPECT(opusWave.nanOrInfCount == 0u);
@@ -257,6 +259,7 @@ void TestDecoders() {
     const float mag440 = opusCheckSink.MeasureFrequencyMagnitudeGoertzel(440.0f, 0u);
     const float mag1200 = opusCheckSink.MeasureFrequencyMagnitudeGoertzel(1200.0f, 0u);
     EXPECT(mag440 > 0.25f && mag440 > mag1200 * 5.0f);
+    EXPECT(opusBus.DestroyPcmStream(opusStream));
 
     uint32_t badFrames = 0u;
     std::vector<float> badOut(960u * 2u, 0.0f);
@@ -329,7 +332,9 @@ void TestAudioMixBusAndOfflineSink() {
     vpLeft.pan = -1.0f;
     vpLeft.pitch = 2.0f;
     vpLeft.resample = ResampleQuality::Hermite4;
-    EXPECT(bus.PlayClipFloat(tone24k.data(), 2400u, 24000u, 1u, vpLeft) != kInvalidVoiceHandle);
+    const PcmStreamHandle toneStream = bus.CreatePcmStream(24000u, 1u, 4096u, vpLeft);
+    EXPECT(toneStream != kInvalidPcmStreamHandle);
+    EXPECT(bus.PushPcmStreamFloat(toneStream, tone24k.data(), 2400u) == 2400u);
 
     EXPECT(Succeeded(sink.PullFromBus(bus, 2048u)));
     const WaveformAnalysis panStats = sink.AnalyzeWaveform();
@@ -339,14 +344,16 @@ void TestAudioMixBusAndOfflineSink() {
     const float mag440 = sink.MeasureFrequencyMagnitudeGoertzel(440.0f, 0u);
     EXPECT(mag880 > 0.30f && mag880 > mag440 * 8.0f);
 
-    bus.StopAllVoices();
+    EXPECT(bus.DestroyPcmStream(toneStream));
     sink.ResetCapture();
     std::vector<float> hotSignal(1024u * 2u, 3.5f);
     hotSignal[10] = std::numeric_limits<float>::quiet_NaN();
     hotSignal[11] = std::numeric_limits<float>::infinity();
     VoiceParams vpHot{};
     vpHot.gain = 2.0f;
-    EXPECT(bus.PlayClipFloat(hotSignal.data(), 1024u, 48000u, 2u, vpHot) != kInvalidVoiceHandle);
+    const PcmStreamHandle hotStream = bus.CreatePcmStream(48000u, 2u, 4096u, vpHot);
+    EXPECT(hotStream != kInvalidPcmStreamHandle);
+    EXPECT(bus.PushPcmStreamFloat(hotStream, hotSignal.data(), 1024u) == 1024u);
     EXPECT(Succeeded(sink.PullFromBus(bus, 1024u)));
 
     const WaveformAnalysis limStats = sink.AnalyzeWaveform();
@@ -355,7 +362,7 @@ void TestAudioMixBusAndOfflineSink() {
     EXPECT(limStats.peakAbsL <= 0.985f && limStats.peakAbsL > 0.90f);
     EXPECT(limStats.peakAbsR <= 0.985f && limStats.peakAbsR > 0.90f);
 
-    bus.StopAllVoices();
+    EXPECT(bus.DestroyPcmStream(hotStream));
     sink.ResetCapture();
     VoiceParams binkParams{};
     binkParams.bus = MixBusId::BinkVideo;
@@ -397,8 +404,20 @@ void TestAudioMixBusAndOfflineSink() {
             maxDiff = std::max(maxDiff, std::fabs(cap[i * 2u] - cap[(i - 1u) * 2u]));
         }
         EXPECT(maxDiff < 0.03f);
-        const MixerMeterStats ms = rbus.GetMeterStats();
-        EXPECT(ms.streamUnderrunEvents >= 1u && ms.streamUnderrunFrames > 0u);
+        const WaveformAnalysis rsWave = rsink.AnalyzeWaveform();
+        EXPECT(std::fabs(rsWave.peakAbsL - 0.5f) < 1e-3f && rsWave.rmsL > 0.20f);
+        uint32_t fadeFrames = 0u;
+        uint32_t silentTailFrames = 0u;
+        for (uint32_t i = 0u; i < 512u; ++i) {
+            const float v = cap[i * 2u];
+            if (v > 0.0f && v < 0.49f) {
+                ++fadeFrames;
+            } else if (v == 0.0f) {
+                ++silentTailFrames;
+            }
+        }
+        EXPECT(fadeFrames > 0u && silentTailFrames > 0u);
+        EXPECT(rbus.GetPcmStreamBufferedFrames(s32) == 0u);
 
         // Push fresh 32 kHz frames after underrun and verify clean recovery.
         rsink.ResetCapture();

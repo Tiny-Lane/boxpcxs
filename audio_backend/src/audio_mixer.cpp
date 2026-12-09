@@ -11,7 +11,6 @@ namespace {
 
 constexpr float kHalfPi       = 1.57079632679489661923f;
 constexpr float kInvSqrt2     = 0.70710678118654752440f;
-constexpr float kInt16ToFloat = 1.0f / 32768.0f;
 
 inline float Clamp(float v, float lo, float hi) noexcept {
     return (v < lo) ? lo : ((v > hi) ? hi : v);
@@ -120,74 +119,10 @@ void ComputeConstantPowerPan(float pan, float& outGainL, float& outGainR) noexce
 
 } // namespace dsp
 
-struct AudioMixBus::ClipVoice {
-    VoiceHandle        handle     = kInvalidVoiceHandle;
-    uint32_t           sampleRate = kDefaultSampleRate;
-    uint32_t           channels   = 1u;
-    uint32_t           frameCount = 0u;
-    double             cursor     = 0.0;
-    mutable std::mutex paramMutex;
-    VoiceParams        params{};
-    std::vector<float> samples;
-    std::atomic<bool>  finished{false};
-    std::atomic<bool>  stopRequested{false};
-
-    void SampleStereoAt(double pos, ResampleQuality quality, bool loop, float& outL, float& outR) const noexcept {
-        if (frameCount == 0u) {
-            outL = 0.0f;
-            outR = 0.0f;
-            return;
-        }
-        const int64_t i1 = static_cast<int64_t>(std::floor(pos));
-        const float frac = static_cast<float>(pos - static_cast<double>(i1));
-
-        auto indexClamp = [this, loop](int64_t idx) noexcept -> uint32_t {
-            if (loop) {
-                const int64_t n = static_cast<int64_t>(frameCount);
-                int64_t wrapped = idx % n;
-                if (wrapped < 0) {
-                    wrapped += n;
-                }
-                return static_cast<uint32_t>(wrapped);
-            }
-            if (idx < 0) {
-                return 0u;
-            }
-            if (idx >= static_cast<int64_t>(frameCount)) {
-                return frameCount - 1u;
-            }
-            return static_cast<uint32_t>(idx);
-        };
-
-        auto frameLR = [this, &indexClamp](int64_t idx, float& l, float& r) noexcept {
-            const uint32_t fi = indexClamp(idx);
-            dsp::DownmixFrameToStereo(samples.data() + static_cast<size_t>(fi) * channels, channels, l, r);
-        };
-
-        if (quality == ResampleQuality::Hermite4 && frameCount >= 4u) {
-            float l0 = 0.0f, r0 = 0.0f, l1 = 0.0f, r1 = 0.0f;
-            float l2 = 0.0f, r2 = 0.0f, l3 = 0.0f, r3 = 0.0f;
-            frameLR(i1 - 1, l0, r0);
-            frameLR(i1,     l1, r1);
-            frameLR(i1 + 1, l2, r2);
-            frameLR(i1 + 2, l3, r3);
-            outL = dsp::Hermite4(l0, l1, l2, l3, frac);
-            outR = dsp::Hermite4(r0, r1, r2, r3, frac);
-        } else {
-            float l1 = 0.0f, r1 = 0.0f, l2 = 0.0f, r2 = 0.0f;
-            frameLR(i1,     l1, r1);
-            frameLR(i1 + 1, l2, r2);
-            outL = l1 + (l2 - l1) * frac;
-            outR = r1 + (r2 - r1) * frac;
-        }
-    }
-};
-
 struct AudioMixBus::StreamVoice {
     PcmStreamHandle       handle     = kInvalidPcmStreamHandle;
     uint32_t              sampleRate = kDefaultSampleRate;
     uint32_t              channels   = 2u;
-    mutable std::mutex    paramMutex;
     std::mutex            consumeMutex;
     VoiceParams           params{};
     LockFreePcmRingBuffer ring;
@@ -259,170 +194,12 @@ struct AudioMixBus::StreamVoice {
 AudioMixBus::AudioMixBus(uint32_t outputSampleRate)
     : outputSampleRate_(outputSampleRate > 0u ? outputSampleRate : kDefaultSampleRate)
 {
-    for (auto& g : busGains_) {
-        g.store(1.0f, std::memory_order_relaxed);
-    }
     scratchL_.reserve(2048u);
     scratchR_.reserve(2048u);
-    renderClipsScratch_.reserve(64u);
     renderStreamsScratch_.reserve(64u);
 }
 
 AudioMixBus::~AudioMixBus() = default;
-
-void AudioMixBus::SetMasterGain(float linearGain) noexcept {
-    masterGain_.store(Clamp(dsp::Sanitize(linearGain), 0.0f, 4.0f), std::memory_order_relaxed);
-}
-
-float AudioMixBus::GetMasterGain() const noexcept {
-    return masterGain_.load(std::memory_order_relaxed);
-}
-
-void AudioMixBus::SetBusGain(MixBusId bus, float linearGain) noexcept {
-    const size_t idx = static_cast<size_t>(bus);
-    if (idx < busGains_.size()) {
-        busGains_[idx].store(Clamp(dsp::Sanitize(linearGain), 0.0f, 4.0f), std::memory_order_relaxed);
-    }
-}
-
-float AudioMixBus::GetBusGain(MixBusId bus) const noexcept {
-    const size_t idx = static_cast<size_t>(bus);
-    return (idx < busGains_.size()) ? busGains_[idx].load(std::memory_order_relaxed) : 1.0f;
-}
-
-void AudioMixBus::SetMuted(bool muted) noexcept {
-    muted_.store(muted, std::memory_order_relaxed);
-}
-
-bool AudioMixBus::IsMuted() const noexcept {
-    return muted_.load(std::memory_order_relaxed);
-}
-
-void AudioMixBus::SetSoftLimiterEnabled(bool enabled) noexcept {
-    softLimiterEnabled_.store(enabled, std::memory_order_relaxed);
-}
-
-bool AudioMixBus::IsSoftLimiterEnabled() const noexcept {
-    return softLimiterEnabled_.load(std::memory_order_relaxed);
-}
-
-VoiceHandle AudioMixBus::PlayClipFloat(
-    const float*       interleavedSamples,
-    uint32_t           frameCount,
-    uint32_t           sampleRate,
-    uint32_t           channels,
-    const VoiceParams& params)
-{
-    if (!interleavedSamples || frameCount == 0u || sampleRate == 0u ||
-        channels == 0u || channels > kMaxMixChannels) {
-        return kInvalidVoiceHandle;
-    }
-
-    auto voice = std::make_shared<ClipVoice>();
-    voice->sampleRate = sampleRate;
-    voice->channels = channels;
-    voice->frameCount = frameCount;
-    voice->params = SanitizeVoiceParams(params);
-    voice->samples.assign(
-        interleavedSamples,
-        interleavedSamples + static_cast<size_t>(frameCount) * static_cast<size_t>(channels));
-
-    std::unique_lock<std::shared_mutex> lock(mutex_);
-    const VoiceHandle handle = nextVoiceHandle_++;
-    if (nextVoiceHandle_ == kInvalidVoiceHandle) {
-        nextVoiceHandle_ = 1u;
-    }
-    voice->handle = handle;
-    clipVoices_.push_back(std::move(voice));
-    return handle;
-}
-
-VoiceHandle AudioMixBus::PlayClipInt16(
-    const int16_t*     interleavedSamples,
-    uint32_t           frameCount,
-    uint32_t           sampleRate,
-    uint32_t           channels,
-    const VoiceParams& params)
-{
-    if (!interleavedSamples || frameCount == 0u || sampleRate == 0u ||
-        channels == 0u || channels > kMaxMixChannels) {
-        return kInvalidVoiceHandle;
-    }
-    const size_t total = static_cast<size_t>(frameCount) * static_cast<size_t>(channels);
-    std::vector<float> flt(total);
-    for (size_t i = 0; i < total; ++i) {
-        flt[i] = static_cast<float>(interleavedSamples[i]) * kInt16ToFloat;
-    }
-    return PlayClipFloat(flt.data(), frameCount, sampleRate, channels, params);
-}
-
-bool AudioMixBus::UpdateVoiceParams(VoiceHandle handle, const VoiceParams& params) {
-    if (handle == kInvalidVoiceHandle) {
-        return false;
-    }
-    std::shared_ptr<ClipVoice> voice;
-    {
-        std::shared_lock<std::shared_mutex> lock(mutex_);
-        for (auto& v : clipVoices_) {
-            if (v && v->handle == handle) {
-                voice = v;
-                break;
-            }
-        }
-    }
-    if (!voice) {
-        return false;
-    }
-    std::lock_guard<std::mutex> pLock(voice->paramMutex);
-    voice->params = SanitizeVoiceParams(params);
-    return true;
-}
-
-bool AudioMixBus::StopVoice(VoiceHandle handle) {
-    if (handle == kInvalidVoiceHandle) {
-        return false;
-    }
-    std::unique_lock<std::shared_mutex> lock(mutex_);
-    const auto it = std::remove_if(
-        clipVoices_.begin(),
-        clipVoices_.end(),
-        [handle](const std::shared_ptr<ClipVoice>& v) {
-            if (!v) return true;
-            if (v->handle == handle) {
-                v->stopRequested.store(true, std::memory_order_release);
-                return true;
-            }
-            return false;
-        });
-    const bool found = (it != clipVoices_.end());
-    clipVoices_.erase(it, clipVoices_.end());
-    return found;
-}
-
-bool AudioMixBus::IsVoiceActive(VoiceHandle handle) const {
-    if (handle == kInvalidVoiceHandle) {
-        return false;
-    }
-    std::shared_lock<std::shared_mutex> lock(mutex_);
-    for (const auto& v : clipVoices_) {
-        if (v && v->handle == handle &&
-            !v->finished.load(std::memory_order_acquire) &&
-            !v->stopRequested.load(std::memory_order_acquire)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-void AudioMixBus::StopAllVoices() {
-    std::unique_lock<std::shared_mutex> lock(mutex_);
-    for (auto& v : clipVoices_) {
-        if (v) {
-            v->stopRequested.store(true, std::memory_order_release);
-        }
-    }
-    clipVoices_.clear();
-}
 
 PcmStreamHandle AudioMixBus::CreatePcmStream(
     uint32_t           sourceSampleRate,
@@ -486,28 +263,6 @@ uint32_t AudioMixBus::PushPcmStreamInt16(PcmStreamHandle handle, const int16_t* 
     return stream ? stream->ring.PushInterleavedInt16(interleavedSamples, frameCount) : 0u;
 }
 
-bool AudioMixBus::UpdatePcmStreamParams(PcmStreamHandle handle, const VoiceParams& params) {
-    if (handle == kInvalidPcmStreamHandle) {
-        return false;
-    }
-    std::shared_ptr<StreamVoice> stream;
-    {
-        std::shared_lock<std::shared_mutex> lock(mutex_);
-        for (auto& s : streamVoices_) {
-            if (s && s->handle == handle) {
-                stream = s;
-                break;
-            }
-        }
-    }
-    if (!stream) {
-        return false;
-    }
-    std::lock_guard<std::mutex> pLock(stream->paramMutex);
-    stream->params = SanitizeVoiceParams(params);
-    return true;
-}
-
 uint32_t AudioMixBus::GetPcmStreamBufferedFrames(PcmStreamHandle handle) const {
     if (handle == kInvalidPcmStreamHandle) {
         return 0u;
@@ -567,13 +322,6 @@ void AudioMixBus::RenderInterleavedStereo(float* outStereo, uint32_t frameCount)
         return;
     }
 
-    uint32_t activeClips = 0u;
-    uint32_t activeStreams = 0u;
-    uint64_t limitedCount = 0u;
-    uint64_t nonFiniteCount = 0u;
-    uint64_t underrunEvents = 0u;
-    uint64_t underrunFrames = 0u;
-
     if (scratchL_.size() < frameCount) {
         scratchL_.resize(frameCount);
         scratchR_.resize(frameCount);
@@ -581,75 +329,13 @@ void AudioMixBus::RenderInterleavedStereo(float* outStereo, uint32_t frameCount)
     std::fill_n(scratchL_.data(), frameCount, 0.0f);
     std::fill_n(scratchR_.data(), frameCount, 0.0f);
 
-    renderClipsScratch_.clear();
     renderStreamsScratch_.clear();
     {
         std::shared_lock<std::shared_mutex> lock(mutex_);
-        renderClipsScratch_.insert(renderClipsScratch_.end(), clipVoices_.begin(), clipVoices_.end());
         renderStreamsScratch_.insert(renderStreamsScratch_.end(), streamVoices_.begin(), streamVoices_.end());
     }
 
-    bool anyClipFinished = false;
-
-    // 1. Mix clip voices without holding AudioMixBus::mutex_
-    for (auto& voicePtr : renderClipsScratch_) {
-        if (!voicePtr || voicePtr->finished.load(std::memory_order_acquire) ||
-            voicePtr->stopRequested.load(std::memory_order_acquire) || voicePtr->frameCount == 0u) {
-            continue;
-        }
-        ++activeClips;
-        auto& v = *voicePtr;
-        VoiceParams vp{};
-        {
-            std::lock_guard<std::mutex> pLock(v.paramMutex);
-            vp = v.params;
-        }
-        const float busGain = GetBusGain(vp.bus);
-        float panL = 1.0f;
-        float panR = 1.0f;
-        dsp::ComputeConstantPowerPan(vp.pan, panL, panR);
-        const float gainL = vp.gain * busGain * panL;
-        const float gainR = vp.gain * busGain * panR;
-        const double step = (static_cast<double>(v.sampleRate) / static_cast<double>(outputSampleRate_))
-                          * static_cast<double>(vp.pitch);
-
-        for (uint32_t i = 0u; i < frameCount; ++i) {
-            if (v.stopRequested.load(std::memory_order_relaxed)) {
-                v.finished.store(true, std::memory_order_release);
-                anyClipFinished = true;
-                break;
-            }
-            if (!vp.loop && v.cursor >= static_cast<double>(v.frameCount)) {
-                v.finished.store(true, std::memory_order_release);
-                anyClipFinished = true;
-                break;
-            }
-            float l = 0.0f;
-            float r = 0.0f;
-            v.SampleStereoAt(v.cursor, vp.resample, vp.loop, l, r);
-            scratchL_[i] += l * gainL;
-            scratchR_[i] += r * gainR;
-            v.cursor += step;
-            if (vp.loop && v.cursor >= static_cast<double>(v.frameCount)) {
-                v.cursor = std::fmod(v.cursor, static_cast<double>(v.frameCount));
-            }
-        }
-    }
-
-    if (anyClipFinished) {
-        std::unique_lock<std::shared_mutex> lock(mutex_);
-        clipVoices_.erase(
-            std::remove_if(
-                clipVoices_.begin(),
-                clipVoices_.end(),
-                [](const std::shared_ptr<ClipVoice>& v) {
-                    return !v || v->finished.load(std::memory_order_acquire) ||
-                           v->stopRequested.load(std::memory_order_acquire);
-                }),
-            clipVoices_.end());
-    }
-
-    // 2. Mix lock-free SPSC stream voices without blocking PushPcmStream*
+    // Mix lock-free SPSC stream voices without blocking PushPcmStream*
     constexpr uint32_t kUnderrunFadeSamples = 32u;
     for (auto& streamPtr : renderStreamsScratch_) {
         if (!streamPtr) {
@@ -661,35 +347,22 @@ void AudioMixBus::RenderInterleavedStereo(float* outStereo, uint32_t frameCount)
         if (avail == 0u && s.primedFrames == 0u && s.underrunFade == 0u) {
             continue;
         }
-        ++activeStreams;
-
-        VoiceParams sp{};
-        {
-            std::lock_guard<std::mutex> pLock(s.paramMutex);
-            sp = s.params;
-        }
-        const float busGain = GetBusGain(sp.bus);
+        const VoiceParams sp = s.params;
         float panL = 1.0f;
         float panR = 1.0f;
         dsp::ComputeConstantPowerPan(sp.pan, panL, panR);
-        const float gainL = sp.gain * busGain * panL;
-        const float gainR = sp.gain * busGain * panR;
+        const float gainL = sp.gain * panL;
+        const float gainR = sp.gain * panR;
         const double step = (static_cast<double>(s.sampleRate) / static_cast<double>(outputSampleRate_))
                           * static_cast<double>(sp.pitch);
 
         // Fast exact 1:1 path when source rate matches master rate and pitch == 1.0
         if (s.sampleRate == outputSampleRate_ && std::fabs(sp.pitch - 1.0f) < 1e-5f) {
-            bool countedUnderrun = false;
             for (uint32_t i = 0u; i < frameCount; ++i) {
                 float l = 0.0f;
                 float r = 0.0f;
                 if (!s.PullOneStereoFrame(l, r)) {
                     if (s.underrunFade > 0u) {
-                        if (!countedUnderrun) {
-                            ++underrunEvents;
-                            countedUnderrun = true;
-                        }
-                        ++underrunFrames;
                         const float ramp = static_cast<float>(s.underrunFade - 1u) / static_cast<float>(kUnderrunFadeSamples);
                         scratchL_[i] += s.lastOutL * ramp;
                         scratchR_[i] += s.lastOutR * ramp;
@@ -719,13 +392,11 @@ void AudioMixBus::RenderInterleavedStereo(float* outStereo, uint32_t frameCount)
         }
         if (s.primedFrames < 2u) {
             if (s.underrunFade > 0u) {
-                ++underrunEvents;
                 for (uint32_t i = 0u; i < frameCount && s.underrunFade > 0u; ++i) {
                     const float ramp = static_cast<float>(s.underrunFade - 1u) / static_cast<float>(kUnderrunFadeSamples);
                     scratchL_[i] += s.lastOutL * ramp;
                     scratchR_[i] += s.lastOutR * ramp;
                     --s.underrunFade;
-                    ++underrunFrames;
                 }
                 if (s.underrunFade == 0u) {
                     s.ResetHistory();
@@ -745,13 +416,11 @@ void AudioMixBus::RenderInterleavedStereo(float* outStereo, uint32_t frameCount)
             }
             if (underrun) {
                 if (s.underrunFade > 0u) {
-                    ++underrunEvents;
                     while (i < frameCount && s.underrunFade > 0u) {
                         const float ramp = static_cast<float>(s.underrunFade - 1u) / static_cast<float>(kUnderrunFadeSamples);
                         scratchL_[i] += s.lastOutL * ramp;
                         scratchR_[i] += s.lastOutR * ramp;
                         --s.underrunFade;
-                        ++underrunFrames;
                         ++i;
                     }
                 }
@@ -782,80 +451,29 @@ void AudioMixBus::RenderInterleavedStereo(float* outStereo, uint32_t frameCount)
         }
     }
 
-    renderClipsScratch_.clear();
     renderStreamsScratch_.clear();
 
-    // 3. Apply master gain, mute, sanitization, soft limiter, and update metering
-    const float masterGain = muted_.load(std::memory_order_relaxed)
-        ? 0.0f
-        : (masterGain_.load(std::memory_order_relaxed) * GetBusGain(MixBusId::Master));
-    const bool useLimiter = softLimiterEnabled_.load(std::memory_order_relaxed);
-
-    float peakL = 0.0f;
-    float peakR = 0.0f;
-    double sumSqL = 0.0;
-    double sumSqR = 0.0;
-
+    // Apply sanitization and soft limiting.
     for (uint32_t i = 0u; i < frameCount; ++i) {
-        float l = scratchL_[i] * masterGain;
-        float r = scratchR_[i] * masterGain;
+        float l = scratchL_[i];
+        float r = scratchR_[i];
 
         if (!std::isfinite(l)) {
             l = 0.0f;
-            ++nonFiniteCount;
         }
         if (!std::isfinite(r)) {
             r = 0.0f;
-            ++nonFiniteCount;
         }
 
-        if (useLimiter) {
-            if (std::fabs(l) > 0.80f) ++limitedCount;
-            if (std::fabs(r) > 0.80f) ++limitedCount;
-            l = dsp::SoftLimit(l);
-            r = dsp::SoftLimit(r);
-        } else {
-            l = Clamp(l, -1.0f, 1.0f);
-            r = Clamp(r, -1.0f, 1.0f);
-        }
+        l = dsp::SoftLimit(l);
+        r = dsp::SoftLimit(r);
 
         l = dsp::FlushDenormal(l);
         r = dsp::FlushDenormal(r);
 
         outStereo[static_cast<size_t>(i) * 2u]      = l;
         outStereo[static_cast<size_t>(i) * 2u + 1u] = r;
-
-        peakL = std::max(peakL, std::fabs(l));
-        peakR = std::max(peakR, std::fabs(r));
-        sumSqL += static_cast<double>(l) * static_cast<double>(l);
-        sumSqR += static_cast<double>(r) * static_cast<double>(r);
     }
-
-    const float rmsL = static_cast<float>(std::sqrt(sumSqL / static_cast<double>(frameCount)));
-    const float rmsR = static_cast<float>(std::sqrt(sumSqR / static_cast<double>(frameCount)));
-
-    std::lock_guard<std::mutex> mlock(meterMutex_);
-    meterStats_.peakL = peakL;
-    meterStats_.peakR = peakR;
-    meterStats_.rmsL = rmsL;
-    meterStats_.rmsR = rmsR;
-    meterStats_.framesRendered += frameCount;
-    meterStats_.activeClipVoices = activeClips;
-    meterStats_.activeStreamVoices = activeStreams;
-    meterStats_.softLimitedSamples += limitedCount;
-    meterStats_.sanitizedNonFinite += nonFiniteCount;
-    meterStats_.streamUnderrunEvents += underrunEvents;
-    meterStats_.streamUnderrunFrames += underrunFrames;
-}
-
-MixerMeterStats AudioMixBus::GetMeterStats() const noexcept {
-    std::lock_guard<std::mutex> lock(meterMutex_);
-    return meterStats_;
-}
-
-void AudioMixBus::ResetMeterStats() noexcept {
-    std::lock_guard<std::mutex> lock(meterMutex_);
-    meterStats_ = {};
 }
 
 } // namespace pc_compat::audio
