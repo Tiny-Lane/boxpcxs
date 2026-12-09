@@ -628,7 +628,8 @@ UINT CrossFormatAliasTwinRegistry::SyncBoundTwins(
     StateLookupFn stateLookupFn,
     void* stateLookupCtx,
     RetainExtraFn retainExtraFn,
-    void* retainExtraCtx) noexcept
+    void* retainExtraCtx,
+    bool predicated) noexcept
 {
     if (!boundTwinResources || boundTwinCount == 0u) {
         return 0u;
@@ -636,7 +637,7 @@ UINT CrossFormatAliasTwinRegistry::SyncBoundTwins(
     return SyncTwins(
         expectedDevice, desktopList, recGen, {boundTwinResources, boundTwinCount},
         outTransferResources, excludedResources, excludedCount,
-        stateLookupFn, stateLookupCtx, retainExtraFn, retainExtraCtx);
+        stateLookupFn, stateLookupCtx, retainExtraFn, retainExtraCtx, predicated);
 }
 
 UINT CrossFormatAliasTwinRegistry::SyncTwins(
@@ -650,7 +651,8 @@ UINT CrossFormatAliasTwinRegistry::SyncTwins(
     StateLookupFn stateLookupFn,
     void* stateLookupCtx,
     RetainExtraFn retainExtraFn,
-    void* retainExtraCtx) noexcept
+    void* retainExtraCtx,
+    bool predicated) noexcept
 {
     const size_t boundTwinCount = rawTwins.size();
     if (!desktopList || boundTwinCount == 0u || boundTwinCount > UINT_MAX || !HasActiveTwins()) {
@@ -890,17 +892,23 @@ UINT CrossFormatAliasTwinRegistry::SyncTwins(
         if (!subresources.empty()) TransitionMixedSource(*desktopList, source, subresources, true);
         ++copiedCount;
 
+        // A predicated copy may be skipped at GPU execution while the title
+        // predicate is false. Journaling it as synced would let a later
+        // unpredicated draw read a twin that was never updated, so only
+        // unpredicated copies enter the clean journal.
         try {
-            if (!listState) {
-                SrwExclusiveGuard guard(shard.lock);
-                auto& state = shard.lists.try_emplace(desktopList).first->second;
-                if (state.recGen != recGen) {
-                    state.synced.clear();
-                    state.recGen = recGen;
+            if (!predicated) {
+                if (!listState) {
+                    SrwExclusiveGuard guard(shard.lock);
+                    auto& state = shard.lists.try_emplace(desktopList).first->second;
+                    if (state.recGen != recGen) {
+                        state.synced.clear();
+                        state.recGen = recGen;
+                    }
+                    listState = &state;
                 }
-                listState = &state;
+                listState->synced.insert_or_assign(twin, SyncedTwinRecord{entry->identity, targetEpoch});
             }
-            listState->synced.insert_or_assign(twin, SyncedTwinRecord{entry->identity, targetEpoch});
         } catch (...) {
             // Recording succeeded. Without a cache entry, the next use will
             // conservatively record another copy.

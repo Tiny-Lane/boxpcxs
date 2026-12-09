@@ -1230,7 +1230,11 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
             UINT probeDepthSub = UINT_MAX;
             UINT probeDraws = 0u;
             UINT probeRtCount = 0u;
-            if (self->gbufferCaptureDraws != 0u && self->gbufferCaptureRt0) {
+            // The draw-time GBuffer selection is only valid for the frame it
+            // was selected in; across frames fall through to the current
+            // Close attachments instead of relabeling the old selection.
+            if (self->gbufferCaptureDraws != 0u && self->gbufferCaptureRt0 &&
+                probeFrame == self->gbufferCaptureFrame) {
                 probeRt0 = self->gbufferCaptureRt0.Get();
                 probeRt0Fmt = self->gbufferCaptureRt0Format;
                 probeDsv = self->gbufferCaptureDsv.Get();
@@ -3140,7 +3144,41 @@ void STDMETHODCALLTYPE VTableExecuteBundle(ScarlettCommandList* self, ID3D12Grap
         bundle = wrapper->desktop.Get();
     }
     PrepareWorkAndMarkDirtyFast(self, kDirtyIa | kDirtyDrawOrIndirect | kDirtyTransfers);
-    self->RestoreTextureStates();
+    // A bundle inherits the parent output bindings and cannot set its own
+    // render targets, so restoring bound attachments to their resting state
+    // here would invalidate the very outputs the bundle draws into. Restore
+    // tracked textures except the currently bound attachments.
+    if (self->desktop && self->textureStates.HasTrackedResources()) {
+        FlushPendingBarriersIfAny(self);
+        std::array<CommandListTextureStates::AttachmentRange,
+                   D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 2u> keep{};
+        UINT keepCount = 0u;
+        const auto addKeep = [&](const ScarlettClearView& view, UINT plane,
+                                 D3D12_RESOURCE_STATES state) noexcept {
+            if (!view.resource || keepCount >= keep.size()) {
+                return;
+            }
+            CommandListTextureStates::AttachmentRange range{};
+            if (SUCCEEDED(CommandListTextureStates::AttachmentRange::FromView(
+                    view, view.resource->GetDesc(), plane, state, range))) {
+                keep[keepCount++] = range;
+            }
+        };
+        const UINT colorCount = (std::min)(self->clearAttachments.count,
+                                           static_cast<UINT>(D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT));
+        for (UINT i = 0u; i < colorCount; ++i) {
+            addKeep(self->clearAttachments.color[i], self->clearAttachments.color[i].planeSlice,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET);
+        }
+        if (self->clearAttachments.depth.resource) {
+            // Keep both planes; the unused plane simply matches no
+            // subresource for single-plane depth formats.
+            addKeep(self->clearAttachments.depth, 0u, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+            addKeep(self->clearAttachments.depth, 1u, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        }
+        self->textureStates.Restore(*self->desktop.Get(),
+            std::span<const CommandListTextureStates::AttachmentRange>(keep).first(keepCount));
+    }
     self->desktop->ExecuteBundle(bundle);
     if (self->desktopGfxCache.cmdList != nullptr) {
         self->desktopGfxCache.InvalidatePso();

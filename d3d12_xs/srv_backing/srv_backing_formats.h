@@ -709,7 +709,11 @@ public:
         StateLookupFn stateLookupFn = nullptr,
         void* stateLookupCtx = nullptr,
         RetainExtraFn retainExtraFn = nullptr,
-        void* retainExtraCtx = nullptr) noexcept;
+        void* retainExtraCtx = nullptr,
+        // When the recording is predicated, recorded copies may not execute;
+        // they still record (a true predicate needs current twin contents)
+        // but must not be journaled as synced.
+        bool predicated = false) noexcept;
 
 private:
     static uint64_t MixPointerHash(const void* ptr) noexcept
@@ -794,7 +798,8 @@ private:
         StateLookupFn stateLookupFn,
         void* stateLookupCtx,
         RetainExtraFn retainExtraFn,
-        void* retainExtraCtx) noexcept;
+        void* retainExtraCtx,
+        bool predicated) noexcept;
 
     mutable pc_compat::SrwLock lock_{};
     std::unordered_map<const ID3D12Resource*, SourceTwins> sourceToTwins_;

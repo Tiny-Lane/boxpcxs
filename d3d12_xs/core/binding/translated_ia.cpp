@@ -7,38 +7,6 @@ thread_local std::vector<std::byte> g_quadScratch;
 constexpr UINT kScarlettQuadListTopology19 = 19u;
 constexpr UINT kScarlettQuadListTopology32 = 32u;
 
-bool SlotHasPerVertexElements(const cache::TranslatedGraphicsPlan& plan, UINT slot) noexcept
-{
-    if (plan.inputElements.empty()) {
-        return true;
-    }
-    return std::any_of(plan.inputElements.begin(), plan.inputElements.end(),
-        [slot](const cache::TranslatedGraphicsPlan::InputElement& e) {
-            return e.inputSlot == slot && e.slotClass == D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA;
-        });
-}
-
-void ExpandQuadListVertices(
-    const std::byte* src,
-    std::byte* dst,
-    UINT quadCount,
-    UINT stride) noexcept
-{
-    const size_t s = static_cast<size_t>(stride);
-    const size_t inStride = s * 4u;
-    const size_t outStride = s * 6u;
-    for (UINT q = 0u; q < quadCount; ++q) {
-        const std::byte* inBase = src + static_cast<size_t>(q) * inStride;
-        std::byte* outBase = dst + static_cast<size_t>(q) * outStride;
-        std::memcpy(outBase + s * 0u, inBase + s * 0u, s);
-        std::memcpy(outBase + s * 1u, inBase + s * 1u, s);
-        std::memcpy(outBase + s * 2u, inBase + s * 2u, s);
-        std::memcpy(outBase + s * 3u, inBase + s * 0u, s);
-        std::memcpy(outBase + s * 4u, inBase + s * 2u, s);
-        std::memcpy(outBase + s * 5u, inBase + s * 3u, s);
-    }
-}
-
 } // namespace
 
 bool IsConsoleQuadListTopology(D3D_PRIMITIVE_TOPOLOGY topo) noexcept
@@ -171,97 +139,6 @@ try
 }
 catch (...) {
     outIbView = {};
-    return false;
-}
-
-bool TryExpandQuadListVertexBuffers(
-    ScarlettCommandList& list,
-    const cache::TranslatedGraphicsPlan& plan,
-    UINT vertexCount,
-    UINT startVertex,
-    std::array<D3D12_VERTEX_BUFFER_VIEW, D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT>& ioVbViews,
-    UINT& ioFirstSlot,
-    UINT& ioVbCount,
-    UINT& outExpandedVertexCount,
-    UINT& outExpandedStartVertex) noexcept
-try
-{
-    outExpandedVertexCount = vertexCount;
-    outExpandedStartVertex = startVertex;
-    if (ioVbCount == 0u || !HasPerVertexInputElements(plan)) {
-        // The vertex-ID-only quad path stages its indices separately.
-        return true;
-    }
-    if (vertexCount < 4u || (vertexCount % 4u) != 0u) {
-        return false;
-    }
-    const UINT primCount = vertexCount / 4u;
-    const UINT64 expandedVerts64 = static_cast<UINT64>(primCount) * 6ull;
-    if (expandedVerts64 == 0ull || expandedVerts64 > 0x00FFFFFFull) {
-        return false;
-    }
-    const uint32_t mask = list.vertexBufferStaging.pendingVbValidMask;
-    bool expandedAny = false;
-    const UINT slotEnd = (std::min)(
-        ioFirstSlot + ioVbCount, static_cast<UINT>(D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT));
-    for (UINT slot = ioFirstSlot; slot < slotEnd; ++slot) {
-        if (!ioVbViews[slot].BufferLocation || !ioVbViews[slot].SizeInBytes) {
-            continue;
-        }
-        if (!SlotHasPerVertexElements(plan, slot)) {
-            continue;
-        }
-        D3D12_VERTEX_BUFFER_VIEW titleView{};
-        if (mask != 0u) {
-            if ((mask & (1u << slot)) == 0u) {
-                continue;
-            }
-            titleView = list.vertexBufferStaging.pendingTitleVbViews[slot];
-        } else if (slot == 0u && list.lastStagedVbVa != 0ull && list.lastStagedVbBytes != 0u) {
-            titleView.BufferLocation = list.lastStagedVbVa;
-            titleView.SizeInBytes = list.lastStagedVbBytes;
-            titleView.StrideInBytes = list.lastStagedVbStride;
-        } else {
-            return false;
-        }
-        const UINT stride = titleView.StrideInBytes;
-        if (!titleView.BufferLocation || stride == 0u) {
-            return false;
-        }
-        const UINT64 srcOffset = static_cast<UINT64>(startVertex) * stride;
-        const UINT64 srcBytes = static_cast<UINT64>(vertexCount) * stride;
-        const UINT64 dstBytes = expandedVerts64 * stride;
-        constexpr UINT64 kMaxExpandedBytes = 64ull * 1024ull * 1024ull;
-        if (srcOffset > titleView.SizeInBytes || srcBytes > titleView.SizeInBytes - srcOffset ||
-            titleView.BufferLocation > UINT64_MAX - srcOffset ||
-            dstBytes == 0ull || dstBytes > kMaxExpandedBytes) {
-            return false;
-        }
-        g_quadScratch.resize(static_cast<size_t>(srcBytes));
-        const UINT64 srcAddr = titleView.BufferLocation + srcOffset;
-        if (!FastSehCopyCurrentProcessMemory(
-                g_quadScratch.data(),
-                reinterpret_cast<const void*>(static_cast<UINT_PTR>(srcAddr)),
-                static_cast<SIZE_T>(srcBytes))) {
-            return false;
-        }
-        pipeline_binding::VertexUploadSlice slice{};
-        if (FAILED(list.vertexBufferStaging.ReserveUploadSlice(list.desktop.Get(), dstBytes, slice))) {
-            return false;
-        }
-        ExpandQuadListVertices(g_quadScratch.data(), slice.mapped, primCount, stride);
-        ioVbViews[slot].BufferLocation = slice.gpuVa;
-        ioVbViews[slot].SizeInBytes = static_cast<UINT>(dstBytes);
-        ioVbViews[slot].StrideInBytes = stride;
-        expandedAny = true;
-    }
-    if (expandedAny) {
-        outExpandedVertexCount = static_cast<UINT>(expandedVerts64);
-        outExpandedStartVertex = 0u;
-    }
-    return true;
-}
-catch (...) {
     return false;
 }
 

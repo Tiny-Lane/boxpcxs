@@ -3865,7 +3865,13 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
                                 static_cast<UINT>(topology), command.x);
                 }
                 effectiveDrawZ = 0u;
-            } else if (!HasPerVertexInputElements(plan)) {
+            } else {
+                // Drive non-indexed quads through a synthetic index buffer
+                // (0,1,2,0,2,3 per quad) instead of expanding the vertex
+                // buffer: expansion renumbers the duplicated vertices, so
+                // SV_VertexID would read 012345 rather than the title's
+                // 012023. Indexed fetch from the staged vertex buffers
+                // preserves both positions and vertex identity.
                 D3D12_INDEX_BUFFER_VIEW synthIb{};
                 UINT synthIndexCount = 0u;
                 INT synthBaseVertex = 0;
@@ -3880,14 +3886,6 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
                 effectiveDrawX = synthIndexCount;
                 effectiveDrawZ = 0u;
                 effectiveBaseVertex = synthBaseVertex;
-            } else {
-                if (!TryExpandQuadListVertexBuffers(
-                        *this, plan, command.x, command.z,
-                        GetBuiltinProviderScratch().vbViews, firstVb, vbCount,
-                        effectiveDrawX, effectiveDrawZ)) {
-                    return skip(TraceKind::Recording, SkipBucket::Topology, "skip=console-poly-expand-failed",
-                                static_cast<UINT>(topology), command.x);
-                }
             }
             ready.topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
         }

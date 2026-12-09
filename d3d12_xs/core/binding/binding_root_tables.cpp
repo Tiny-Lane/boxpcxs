@@ -125,6 +125,10 @@ UINT SyncBoundAliasTwins(ScarlettCommandList& list, ID3D12GraphicsCommandList* d
     if (!desktop || !twins || count == 0u || !registry.HasActiveTwins()) {
         return 0u;
     }
+    // Copies recorded now execute under the title predicate; forward that so
+    // a skipped copy is not journaled as synced (see SyncTwins).
+    const auto* const side = cmdlist_core_detail::FindSideState(&list);
+    const bool predicated = side != nullptr && side->predicationBuffer != nullptr;
     return registry.SyncBoundTwins(list.cachedDesktopDevice.Get(), desktop, list.recordingGeneration,
         twins, count, &list.transferResources, excluded.data(), static_cast<UINT>(excluded.size()),
         +[](void* context, ID3D12Resource* resource, std::span<const D3D12_RESOURCE_STATES>& subresources) noexcept {
@@ -134,7 +138,7 @@ UINT SyncBoundAliasTwins(ScarlettCommandList& list, ID3D12GraphicsCommandList* d
             const auto states = owner.textureStates.LookupStates(resource);
             subresources = states.subresources;
             return states.uniform;
-        }, &list, retain, retain ? &list : nullptr);
+        }, &list, retain, retain ? &list : nullptr, predicated);
 }
 
 HRESULT ResolveTranslatedTable(
