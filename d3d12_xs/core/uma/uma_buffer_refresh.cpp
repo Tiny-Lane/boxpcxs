@@ -2326,6 +2326,7 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                 if (effectiveDrainEpoch == 0ull) {
                     effectiveDrainEpoch = radix.CurrentEpoch();
                 }
+                g_stats.wwDrainCalls.fetch_add(1ull, std::memory_order_relaxed);
                 if (profEnabled) {
                     fallbackWwTicks = UmaQpcNow() - wwStart;
                     g_stats.profRangeWwTicks.fetch_add(fallbackWwTicks, std::memory_order_relaxed);
@@ -5370,6 +5371,7 @@ void ExecuteSubmissionUmaPlan(
         if (drainEpoch == 0ull) {
             drainEpoch = pc_compat::UmaPageEpochRadix::SharedInstance().CurrentEpoch();
         }
+        g_stats.wwDrainCalls.fetch_add(1ull, std::memory_order_relaxed);
         if (profEnabled) {
             g_stats.profRangeWwTicks.fetch_add(UmaQpcNow() - wwStart, std::memory_order_relaxed);
             g_stats.profWwCalls.fetch_add(1ull, std::memory_order_relaxed);

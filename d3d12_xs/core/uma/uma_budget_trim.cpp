@@ -922,8 +922,9 @@ void AppendUmaMaterialTelemetryFields(std::string& out) noexcept
     }
 
     if (const auto budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance()) {
-        char budgetBuf[1024]{};
-        if (budget->FormatTelemetrySummary(budgetBuf, sizeof(budgetBuf), /*resetCounters=*/false)) {
+        char budgetBuf[1536]{};
+        if (budget->FormatTelemetrySummary(budgetBuf, sizeof(budgetBuf), /*resetCounters=*/false,
+                /*allowRefresh=*/false)) {
             try {
                 out.append(budgetBuf);
                 if (!out.empty() && out.back() != '\n') {

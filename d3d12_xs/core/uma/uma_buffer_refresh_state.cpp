@@ -4067,6 +4067,7 @@ UmaBufferRefreshStats SnapshotUmaBufferRefreshStats() noexcept
     s.profRangeHashTicks = g_stats.profRangeHashTicks.load(std::memory_order_relaxed);
     s.profRangeUploadTicks = g_stats.profRangeUploadTicks.load(std::memory_order_relaxed);
     s.profWwCalls = g_stats.profWwCalls.load(std::memory_order_relaxed);
+    s.wwDrainCalls = g_stats.wwDrainCalls.load(std::memory_order_relaxed);
     s.profRoArmCalls = g_stats.profRoArmCalls.load(std::memory_order_relaxed);
     s.summaryDedupHits = g_stats.summaryDedupHits.load(std::memory_order_relaxed);
     s.summaryFirstBinds = g_stats.summaryFirstBinds.load(std::memory_order_relaxed);

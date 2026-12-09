@@ -82,6 +82,7 @@ struct RefreshStatsAtomics {
     std::atomic<UINT64> profRangeUploadTicks{0ull};
     std::atomic<UINT64> profWwCalls{0ull};
     std::atomic<UINT64> profWwSyscalls{0ull};
+    std::atomic<UINT64> wwDrainCalls{0ull};
     std::atomic<UINT64> profRoArmCalls{0ull};
     std::atomic<UINT64> profRoArmFails{0ull};
     std::atomic<UINT64> profRoArmTicks{0ull};

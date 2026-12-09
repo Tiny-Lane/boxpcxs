@@ -190,6 +190,7 @@ struct UmaBufferRefreshStats {
     UINT64 profRangeHashTicks = 0ull;
     UINT64 profRangeUploadTicks = 0ull;
     UINT64 profWwCalls = 0ull;
+    UINT64 wwDrainCalls = 0ull;
     UINT64 profRoArmCalls = 0ull;
     UINT64 summaryDedupHits = 0ull;
     UINT64 summaryFirstBinds = 0ull;

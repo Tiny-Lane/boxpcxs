@@ -1,4 +1,5 @@
 #include "../../scarlett_vram_budget.h"
+#include "uma_buffer_refresh.h"
 
 #include <windows.h>
 
@@ -836,12 +837,15 @@ bool ScarlettVramBudget::FormatA06LedgerTelemetrySummary(
 bool ScarlettVramBudget::FormatTelemetrySummary(
     char* outBuf,
     size_t outBufBytes,
-    bool resetCounters) const noexcept
+    bool resetCounters,
+    bool allowRefresh) const noexcept
 {
     if (!outBuf || outBufBytes == 0u) {
         return false;
     }
-    RefreshMemoryInfoImpl(false);
+    if (allowRefresh) {
+        RefreshMemoryInfoImpl(false);
+    }
     const TelemetrySnapshot snap = CaptureTelemetry();
     const CardBudgetFigures fig = BuildFiguresFromSnapshot(snap);
     const BudgetEventCounters ev = SnapshotEventCounters(resetCounters);
@@ -984,13 +988,29 @@ bool ScarlettVramBudget::FormatTelemetrySummary(
             return false;
         }
     }
+    {
+        // Same-window copy traffic and WriteWatch drain calls since the previous
+        // FormatTelemetrySummary call. Counters are cumulative process totals;
+        // the exchange keeps the most recent sample without advancing DXGI polling.
+        static std::atomic<UINT64> s_lastCopyBytes{0ull};
+        static std::atomic<UINT64> s_lastWwDrainCalls{0ull};
+        const auto bufStats = pc_compat::d3d12_internal::SnapshotUmaBufferRefreshStats();
+        const UINT64 copyNow = SatAddU64(bufStats.uploadHeapBytes, bufStats.defaultHeapBytes);
+        const UINT64 copyPrev = s_lastCopyBytes.exchange(copyNow, std::memory_order_relaxed);
+        const UINT64 wwPrev = s_lastWwDrainCalls.exchange(bufStats.wwDrainCalls, std::memory_order_relaxed);
+        if (!appendFmt(" win(copyMB=%.1f ww=%llu)",
+                BytesToMiB(SatSubU64(copyNow, copyPrev)),
+                static_cast<unsigned long long>(SatSubU64(bufStats.wwDrainCalls, wwPrev)))) {
+            return false;
+        }
+    }
     return true;
 }
 
-std::string ScarlettVramBudget::FormatTelemetrySummary(bool resetCounters) const
+std::string ScarlettVramBudget::FormatTelemetrySummary(bool resetCounters, bool allowRefresh) const
 {
     char buf[1536]{};
-    (void)FormatTelemetrySummary(buf, sizeof(buf), resetCounters);
+    (void)FormatTelemetrySummary(buf, sizeof(buf), resetCounters, allowRefresh);
     return std::string(buf);
 }
 

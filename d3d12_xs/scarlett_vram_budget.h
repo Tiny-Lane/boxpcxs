@@ -348,8 +348,9 @@ public:
     bool FormatTelemetrySummary(
         char* outBuf,
         size_t outBufBytes,
-        bool resetCounters = false) const noexcept;
-    [[nodiscard]] std::string FormatTelemetrySummary(bool resetCounters = false) const;
+        bool resetCounters = false,
+        bool allowRefresh = true) const noexcept;
+    [[nodiscard]] std::string FormatTelemetrySummary(bool resetCounters = false, bool allowRefresh = true) const;
 
     // -----------------------------------------------------------------------
     // Unified-target dynamic policy helpers (zero hardcoded XSS ceilings)
