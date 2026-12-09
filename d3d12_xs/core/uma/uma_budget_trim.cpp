@@ -282,7 +282,7 @@ void MaybeRunPresentSmoothVramMaintenance(
         const UINT64 freeHeapBytes =
             pc_compat::srv_backing::PlacedUmaTextureHeapPool::Instance().LiveHeapFreeBytes();
         const auto cacheDecision = budget->ComputeKeptCacheTrimDecision(
-            texStoreStats.keptBytes, freeHeapBytes, 0ull, false);
+            texStoreStats.keptBytes, freeHeapBytes);
         const UINT64 keptCap = cacheDecision.shouldTrimKept
             ? cacheDecision.targetKeptBytes
             : cacheDecision.keptCapBytes;
@@ -297,7 +297,7 @@ void MaybeRunPresentSmoothVramMaintenance(
     }
 
     const auto figures = budget->QueryCardFigures(false);
-    const auto plan = budget->ComputeSmoothColdTrimPlan(false);
+    const auto plan = budget->ComputeSmoothColdTrimPlan();
     const bool vramTight = figures.IsVramTight() || figures.IsOverTarget();
 
     // Host commit check: release idle transfer storage only (never live geometry or live textures).

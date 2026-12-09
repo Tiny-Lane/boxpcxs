@@ -2624,14 +2624,11 @@ private:
 
 struct AsSlabPoolStats {
     UINT64 liveSlabs = 0ull;
-    UINT64 emptySlabs = 0ull;
     UINT64 slabBackingBytes = 0ull;
     UINT64 packedUsedBytes = 0ull;
     UINT64 packedLeaseCount = 0ull;
     UINT64 standaloneCount = 0ull;
     UINT64 standaloneBytes = 0ull;
-    UINT64 slabsCreated = 0ull;
-    UINT64 slabsReleased = 0ull;
 };
 
 // 256-byte packed 2 MiB Acceleration Structure slab allocator (P08:
@@ -2709,8 +2706,6 @@ public:
         UINT64 packedLeaseCount = 0ull;
         UINT64 standaloneCount = 0ull;
         UINT64 standaloneBytes = 0ull;
-        UINT64 slabsCreated = 0ull;
-        UINT64 slabsReleased = 0ull;
 
         void ReleaseLease(
             const std::shared_ptr<SlabBlock>& slab,
@@ -2752,7 +2747,6 @@ public:
                         } catch (...) {
                         }
                         it = slabs.erase(it);
-                        ++slabsReleased;
                         continue;
                     }
                 }
@@ -2861,7 +2855,6 @@ public:
                 } else if (newSlab->freeList.Allocate(alignedBytes, kAsAlignBytes, chosenOffset)) {
                     try {
                         impl_->slabs.push_back(newSlab);
-                        ++impl_->slabsCreated;
                         impl_->packedUsedBytes += alignedBytes;
                         ++impl_->packedLeaseCount;
                         chosenSlab = std::move(newSlab);
@@ -2930,17 +2923,10 @@ public:
         std::lock_guard<std::mutex> lock(impl_->mutex);
         stats.liveSlabs = static_cast<UINT64>(impl_->slabs.size());
         stats.slabBackingBytes = stats.liveSlabs * kSlabBytes;
-        for (const auto& s : impl_->slabs) {
-            if (s && s->freeList.IsEmpty()) {
-                ++stats.emptySlabs;
-            }
-        }
         stats.packedUsedBytes = impl_->packedUsedBytes;
         stats.packedLeaseCount = impl_->packedLeaseCount;
         stats.standaloneCount = impl_->standaloneCount;
         stats.standaloneBytes = impl_->standaloneBytes;
-        stats.slabsCreated = impl_->slabsCreated;
-        stats.slabsReleased = impl_->slabsReleased;
         return stats;
     }
 

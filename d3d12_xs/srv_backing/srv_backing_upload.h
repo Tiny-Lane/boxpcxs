@@ -643,7 +643,6 @@ struct UmaBufferSlabPoolStats {
     uint64_t missStatic = 0ull;
     uint64_t missDynamic = 0ull;
     uint64_t promotedPages = 0ull;
-    uint64_t staticReclaimed = 0ull;       // Static pieces freed via XMem unmap / mutation retire
     uint64_t staticCopiedBytes = 0ull;
     uint64_t dynamicCopiedBytes = 0ull;
     // P0-M3 / P08 Sparse Geometry Buffer metrics (256 MiB Reserved arenas + 1 MiB chunks).

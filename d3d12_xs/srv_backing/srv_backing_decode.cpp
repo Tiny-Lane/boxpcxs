@@ -1449,7 +1449,6 @@ public:
                         }
                     }
                     xmemReclaimed_.fetch_add(1ull, std::memory_order_relaxed);
-                    staticReclaimed_.fetch_add(1ull, std::memory_order_relaxed);
                 }
             }
         }
@@ -1466,7 +1465,6 @@ public:
         stats.missStatic = missStatic_.load(std::memory_order_relaxed);
         stats.missDynamic = missDynamic_.load(std::memory_order_relaxed);
         stats.promotedPages = promotedPages_.load(std::memory_order_relaxed);
-        stats.staticReclaimed = staticReclaimed_.load(std::memory_order_relaxed);
         stats.staticCopiedBytes = staticCopiedBytes_.load(std::memory_order_relaxed);
         stats.dynamicCopiedBytes = dynamicCopiedBytes_.load(std::memory_order_relaxed);
         stats.sparseXmemReclaimed = xmemReclaimed_.load(std::memory_order_relaxed);
@@ -1852,7 +1850,6 @@ public:
                                 }
                             }
                             xmemReclaimed_.fetch_add(1ull, std::memory_order_relaxed);
-                            staticReclaimed_.fetch_add(1ull, std::memory_order_relaxed);
                         }
                     }
                 }
@@ -2657,9 +2654,8 @@ private:
             scene3dFrameEpoch_.load(std::memory_order_acquire) + kRetireGrace3dFrames;
         const auto consumerFences = SnapshotActiveConsumerFences(dev);
         ExclusiveSrwLockGuard lock(allocLock_);
-        if (RetireStaticPieceLocked(pieceId, retire3dFrame, retireFence, nowMs, 0ull, consumerFences)) {
-            staticReclaimed_.fetch_add(1ull, std::memory_order_relaxed);
-        }
+        static_cast<void>(RetireStaticPieceLocked(
+            pieceId, retire3dFrame, retireFence, nowMs, 0ull, consumerFences));
     }
 
     void PruneDeadShardEntries(size_t si) noexcept
@@ -3634,7 +3630,6 @@ private:
         missStatic_.store(0ull, std::memory_order_relaxed);
         missDynamic_.store(0ull, std::memory_order_relaxed);
         promotedPages_.store(0ull, std::memory_order_relaxed);
-        staticReclaimed_.store(0ull, std::memory_order_relaxed);
         xmemReclaimed_.store(0ull, std::memory_order_relaxed);
         mutatedRetired_.store(0ull, std::memory_order_relaxed);
         staticCopiedBytes_.store(0ull, std::memory_order_relaxed);
@@ -3716,7 +3711,6 @@ private:
     std::atomic<uint64_t> missStatic_{0ull};
     std::atomic<uint64_t> missDynamic_{0ull};
     std::atomic<uint64_t> promotedPages_{0ull};
-    std::atomic<uint64_t> staticReclaimed_{0ull};
     std::atomic<uint64_t> xmemReclaimed_{0ull};
     std::atomic<uint64_t> mutatedRetired_{0ull};
     std::atomic<uint64_t> staticCopiedBytes_{0ull};

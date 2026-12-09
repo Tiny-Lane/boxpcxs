@@ -191,7 +191,7 @@ inline UINT64 ResolveKeptCapForBudget(const std::shared_ptr<ScarlettVramBudget>&
 {
     // Only a missing budget owner uses the compatibility default. A zero
     // returned by the budget, including the explicit environment limit, is a cap.
-    return budget ? budget->ComputeKeptCacheLimitBytes(false)
+    return budget ? budget->ComputeKeptCacheLimitBytes()
                   : srv_backing::TextureContentStore::kMinKeptCapBytes;
 }
 
@@ -1662,7 +1662,7 @@ UINT64 ScarlettSrvBackingResolver::TrimKeptTexturesForMode(
     } else if (budget && keptCapBytes > 0ull) {
         const UINT64 curKeptBytes = KeptTextureBytes();
         const UINT64 freeHeapBytes = srv_backing::PlacedUmaTextureHeapPool::Instance().LiveHeapFreeBytes();
-        const auto dec = budget->ComputeKeptCacheTrimDecision(curKeptBytes, freeHeapBytes, 0ull, false);
+        const auto dec = budget->ComputeKeptCacheTrimDecision(curKeptBytes, freeHeapBytes);
         if (dec.shouldTrimKept) {
             targetKeptBytes = (std::min)(targetKeptBytes, dec.targetKeptBytes);
         }
@@ -1716,7 +1716,7 @@ UINT64 ScarlettSrvBackingResolver::TrimTextureCacheToTotalBudget(UINT64 targetBy
     if (budget) {
         const UINT64 curKeptBytes = KeptTextureBytes();
         const UINT64 freeHeapBytes = srv_backing::PlacedUmaTextureHeapPool::Instance().LiveHeapFreeBytes();
-        const auto dec = budget->ComputeKeptCacheTrimDecision(curKeptBytes, freeHeapBytes, 0ull, false);
+        const auto dec = budget->ComputeKeptCacheTrimDecision(curKeptBytes, freeHeapBytes);
         const UINT64 keptCap = (liveNow >= targetBytes) ? 0ull
             : (std::min)(dec.keptCapBytes, targetBytes - liveNow);
         return TrimKeptTexturesToBudget(keptCap, 0ull, &dec);
@@ -2453,7 +2453,7 @@ void ScarlettSrvBackingResolver::InsertOrReuseUmaTexture(
         const UINT64 keptNow = KeptTextureBytes();
         const UINT64 freeHeapBytes = srv_backing::PlacedUmaTextureHeapPool::Instance().LiveHeapFreeBytes();
         if (keptNow > 0ull || freeHeapBytes > 0ull) {
-            const auto dec = budget->ComputeKeptCacheTrimDecision(keptNow, freeHeapBytes, 0ull, false);
+            const auto dec = budget->ComputeKeptCacheTrimDecision(keptNow, freeHeapBytes);
             if (dec.shouldTrimKept || dec.shouldReleaseEmptySubHeaps) {
                 const UINT64 trimmed = TrimKeptTexturesToBudget(dec.targetKeptBytes, 0ull, &dec);
                 if (trimmed > 0ull) {

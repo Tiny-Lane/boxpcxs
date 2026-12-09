@@ -320,19 +320,17 @@ UINT64 ScarlettVramBudget::ComputeKeptCacheLimitFromFigures(
     return fig.KeptCacheLimitBytes();
 }
 
-UINT64 ScarlettVramBudget::ComputeKeptCacheLimitBytes(bool forceDxgiRefresh) const
+UINT64 ScarlettVramBudget::ComputeKeptCacheLimitBytes() const
 {
-    const CardBudgetFigures fig = QueryCardFigures(forceDxgiRefresh);
+    const CardBudgetFigures fig = QueryCardFigures(false);
     return ComputeKeptCacheLimitFromFigures(fig);
 }
 
 CacheTrimDecision ScarlettVramBudget::ComputeKeptCacheTrimDecision(
     UINT64 currentKeptBytes,
-    UINT64 currentStreamedFreeBytes,
-    UINT64 goingBytes,
-    bool forceDxgiRefresh) const
+    UINT64 currentStreamedFreeBytes) const
 {
-    const CardBudgetFigures fig = QueryCardFigures(forceDxgiRefresh);
+    const CardBudgetFigures fig = QueryCardFigures(false);
     const EnvU64Override envOverride = QueryEnvKeptCacheLimitOverride();
     if (envOverride.set && envOverride.bytes == 0ull) {
         CacheTrimDecision d{};
@@ -350,7 +348,7 @@ CacheTrimDecision ScarlettVramBudget::ComputeKeptCacheTrimDecision(
         envOverride.set ? envOverride.bytes : 0ull,
         currentKeptBytes,
         currentStreamedFreeBytes,
-        goingBytes);
+        0ull);
 }
 
 bool ScarlettVramBudget::MayGrowStreamedHeaps(UINT64 upcomingHeapBytes) const
@@ -899,10 +897,9 @@ bool ScarlettVramBudget::IsNonLocalUnderPressure(UINT64 upcomingL0Bytes) const
     return IsL0UnderPressureFromSnapshot(snap, fig, upcomingL0Bytes);
 }
 
-ScarlettVramBudget::SmoothColdTrimPlan ScarlettVramBudget::ComputeSmoothColdTrimPlan(
-    bool forceDxgiRefresh) const
+ScarlettVramBudget::SmoothColdTrimPlan ScarlettVramBudget::ComputeSmoothColdTrimPlan() const
 {
-    RefreshMemoryInfoImpl(forceDxgiRefresh);
+    RefreshMemoryInfoImpl(false);
     const TelemetrySnapshot snap = CaptureTelemetry();
     const CardBudgetFigures fig = BuildFiguresFromSnapshot(snap);
 

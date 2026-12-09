@@ -2710,7 +2710,7 @@ bool RunPhysicalBudgetCpuOracle() noexcept {
 
     // 3. Verify staging trim trigger >= 128 MiB and concise telemetry summary formatting.
     budget->RecordStagingAlloc(130ull * 1024ull * 1024ull);
-    const auto plan = budget->ComputeSmoothColdTrimPlan(false);
+    const auto plan = budget->ComputeSmoothColdTrimPlan();
     if (!plan.shouldTrimIdleStaging) {
         std::fputs("FAIL: staging >= 128 MiB failed to trigger smooth staging trim\n", stderr);
         return false;
@@ -5577,7 +5577,7 @@ bool RunLosslessKeptTextureCacheOracle(ID3D12Device& device) {
         ScarlettVramBudget::AdapterMemoryConfig config{};
         config.dedicatedVideoMemoryBytes = 8ull * ScarlettVramBudget::kGiB;
         budget->Initialize(config);
-        CHECK(budget->QueryCardFigures(false).valid && budget->ComputeKeptCacheLimitBytes(false) == 0ull);
+        CHECK(budget->QueryCardFigures(false).valid && budget->ComputeKeptCacheLimitBytes() == 0ull);
         resolver->SetVramBudget(budget);
         CHECK(resolver->KeptTextureBytes() == 0ull);
         recency.UpdateCurrentFrame(touchedFrame + 8ull);

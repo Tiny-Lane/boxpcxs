@@ -140,21 +140,6 @@ inline UINT64 AlignUpU64(UINT64 value, UINT64 alignment) noexcept
     return (value + mask) & ~mask;
 }
 
-inline void SubtractAtomicU64Saturating(std::atomic<UINT64>& target, UINT64 delta) noexcept
-{
-    if (delta == 0ull) {
-        return;
-    }
-    UINT64 cur = target.load(std::memory_order_relaxed);
-    while (cur > 0ull) {
-        const UINT64 next = (cur > delta) ? (cur - delta) : 0ull;
-        if (target.compare_exchange_weak(
-                cur, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
-            return;
-        }
-    }
-}
-
 using pc_compat::uma_upload_detail::ComputeStorageDigestGuarded;
 
 enum class SubresourceQueueKind : uint8_t {
@@ -391,10 +376,6 @@ public:
             return false;
         }
 
-        plansEvaluated_.fetch_add(1ull, std::memory_order_relaxed);
-        subresourcesChecked_.fetch_add(
-            static_cast<UINT64>(candidates.size()), std::memory_order_relaxed);
-
         auto& shard = shards_[ShardIndex(tex)];
         std::lock_guard<std::mutex> lock(shard.mutex);
         const auto it = shard.map.find(tex);
@@ -582,7 +563,6 @@ public:
         const auto it = shard.map.find(tex);
         if (it != shard.map.end() && it->second.resourceSerial == serial) {
             shard.map.erase(it);
-            SubtractAtomicU64Saturating(trackedTextures_, 1ull);
         }
     }
 
@@ -615,8 +595,6 @@ public:
     SubresourceDedupStats SnapshotStats() const noexcept
     {
         SubresourceDedupStats s{};
-        s.plansEvaluated = plansEvaluated_.load(std::memory_order_relaxed);
-        s.subresourcesChecked = subresourcesChecked_.load(std::memory_order_relaxed);
         s.subresourcesSkipped = subresourcesSkipped_.load(std::memory_order_relaxed);
         s.subresourcesUploaded = subresourcesUploaded_.load(std::memory_order_relaxed);
         s.bytesSkipped = bytesSkipped_.load(std::memory_order_relaxed);
@@ -625,7 +603,6 @@ public:
         s.queueWaitCrossLinks = queueWaitCrossLinks_.load(std::memory_order_relaxed);
         s.guardAbortsMidFlight = guardAbortsMidFlight_.load(std::memory_order_relaxed);
         s.invalidations = invalidations_.load(std::memory_order_relaxed);
-        s.trackedTextures = trackedTextures_.load(std::memory_order_relaxed);
         return s;
     }
 
@@ -695,7 +672,6 @@ private:
                     return false;
                 }
                 shard.map.erase(victim);
-                SubtractAtomicU64Saturating(trackedTextures_, 1ull);
             }
             needAttachSerial = nextSerial_.fetch_add(1ull, std::memory_order_relaxed);
             try {
@@ -705,7 +681,6 @@ private:
                 fresh.descKey = descKey;
                 fresh.lastAccessSeq = nextAccess_.fetch_add(1ull, std::memory_order_relaxed);
                 shard.map.emplace(tex, std::move(fresh));
-                trackedTextures_.fetch_add(1ull, std::memory_order_relaxed);
             } catch (...) {
                 return false;
             }
@@ -726,7 +701,6 @@ private:
         }
         if (FAILED(privHr)) {
             shard.map.erase(it);
-            SubtractAtomicU64Saturating(trackedTextures_, 1ull);
             return false;
         }
         it->second.sidecarAttached = true;
@@ -823,8 +797,6 @@ private:
     std::array<Shard, kShards> shards_{};
     std::atomic<UINT64> nextSerial_{1ull};
     std::atomic<UINT64> nextAccess_{1ull};
-    std::atomic<UINT64> plansEvaluated_{0ull};
-    std::atomic<UINT64> subresourcesChecked_{0ull};
     std::atomic<UINT64> subresourcesSkipped_{0ull};
     std::atomic<UINT64> subresourcesUploaded_{0ull};
     std::atomic<UINT64> bytesSkipped_{0ull};
@@ -833,7 +805,6 @@ private:
     std::atomic<UINT64> queueWaitCrossLinks_{0ull};
     std::atomic<UINT64> guardAbortsMidFlight_{0ull};
     std::atomic<UINT64> invalidations_{0ull};
-    std::atomic<UINT64> trackedTextures_{0ull};
 };
 
 void EraseTrackedSubresourceDedupBySerial(ID3D12Resource* tex, UINT64 serial) noexcept

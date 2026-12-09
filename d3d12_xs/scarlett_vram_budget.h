@@ -210,12 +210,10 @@ public:
     [[nodiscard]] CardBudgetFigures QueryCardFigures(bool forceDxgiRefresh = false) const;
 
     // Class 1 (Cache): unreferenced kept mip/texture caches + excess empty sub-heaps.
-    [[nodiscard]] UINT64 ComputeKeptCacheLimitBytes(bool forceDxgiRefresh = false) const;
+    [[nodiscard]] UINT64 ComputeKeptCacheLimitBytes() const;
     [[nodiscard]] CacheTrimDecision ComputeKeptCacheTrimDecision(
         UINT64 currentKeptBytes,
-        UINT64 currentStreamedFreeBytes = 0ull,
-        UINT64 goingBytes = 0ull,
-        bool forceDxgiRefresh = false) const;
+        UINT64 currentStreamedFreeBytes = 0ull) const;
     [[nodiscard]] bool MayGrowStreamedHeaps(UINT64 upcomingHeapBytes) const;
     [[nodiscard]] static constexpr bool ShouldKeepSpareEmptySubHeap(
         size_t totalEmptyHeaps) noexcept
@@ -338,7 +336,7 @@ public:
 
     bool IsSrvCacheUnderPressure() const;
     bool IsNonLocalUnderPressure(UINT64 upcomingL0Bytes = 0ull) const;
-    SmoothColdTrimPlan ComputeSmoothColdTrimPlan(bool forceDxgiRefresh = false) const;
+    SmoothColdTrimPlan ComputeSmoothColdTrimPlan() const;
 
     // Pool-accounting adapters wired into PhysicalMemoryAccount.
     // For committed resources/whole heaps, do not call both Tag* and Record* for

@@ -30,8 +30,6 @@ namespace pc_compat::d3d12_internal::cmdlist3d::uma_internal {
 
 // Telemetry for guarded per-subresource unchanged-upload skipping.
 struct SubresourceDedupStats {
-    UINT64 plansEvaluated = 0ull;
-    UINT64 subresourcesChecked = 0ull;
     UINT64 subresourcesSkipped = 0ull;
     UINT64 subresourcesUploaded = 0ull;
     UINT64 bytesSkipped = 0ull;
@@ -40,7 +38,6 @@ struct SubresourceDedupStats {
     UINT64 queueWaitCrossLinks = 0ull;
     UINT64 guardAbortsMidFlight = 0ull;
     UINT64 invalidations = 0ull;
-    UINT64 trackedTextures = 0ull;
 };
 
 SubresourceDedupStats SnapshotSubresourceDedupStats() noexcept;
