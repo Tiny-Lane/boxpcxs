@@ -121,7 +121,7 @@ HRESULT ScarlettDescriptorBridge::CreateTranslatedRawRootView(ID3D12DescriptorHe
                     }
                 }
                 auto lease = LeaseDynamicViews(
-                    *heap, 1u, /*allowPressureDrain=*/false, /*fromHighEnd=*/true,
+                    *heap, 1u, /*fromHighEnd=*/true,
                     nullptr, /*allowWideZoneSpill=*/attempt != 0);
                 if (!lease) {
                     if (attempt == 0 && heap->dynamicPool_ && heap->dynamicPool_->capacity >= 1u) {

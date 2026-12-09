@@ -1023,9 +1023,10 @@ public:
             UINT liveLeases = 0u;
             UINT freeRuns = 0u;
         };
+        // Single attempt under mutex. Pressure drain/retry is the caller's
+        // responsibility outside the mutex.
         bool AllocateDynamicSlice(UINT count,
                                   UINT& outBase,
-                                  bool allowPressureDrain = true,
                                   bool fromHighEnd = false,
                                   AllocationFailure* failure = nullptr,
                                   bool allowWideZoneSpill = true) noexcept;
@@ -3085,7 +3086,6 @@ private:
                                              uint8_t rawUavDwordMask) const noexcept;
 
     ComPtr<DynamicTableLease> LeaseDynamicViews(const Heap& heap, UINT count,
-                                                bool allowPressureDrain = false,
                                                 bool fromHighEnd = false,
                                                 DynamicTablePool::AllocationFailure* failure = nullptr,
                                                 bool allowWideZoneSpill = true) const noexcept;
@@ -4285,7 +4285,6 @@ private:
         uint16_t relSlot,
         const SlotBufferAccessInfo& slotInfo,
         const ScarlettResourceAddressRegistry* registry,
-        UINT64 regBufEpoch,
         bool regQuiescent,
         d3d12_internal::TableResourceAccessSummary& summary);
 

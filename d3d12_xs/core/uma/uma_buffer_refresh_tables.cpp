@@ -1046,7 +1046,6 @@ UINT RefreshTranslatedTableUmaBuffers(
                                 slot->width = te.width;
                                 slot->bindingToken = te.bindingToken;
                                 slot->valid = 1u;
-                                slot->registryMiss = false;
                             }
                             if (slot == nullptr || slot->bindingToken != te.bindingToken ||
                                 slot->coversFullBuffer == 0u) {
@@ -1155,7 +1154,6 @@ UINT RefreshTranslatedTableUmaBuffers(
                     slot->width = widthVal;
                     slot->bindingToken = bindingToken;
                     slot->valid = found ? uint8_t{1u} : uint8_t{0u};
-                    slot->registryMiss = !found;
                 }
             }
             if (baseAddr == 0ull) {

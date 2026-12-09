@@ -62,7 +62,6 @@ struct BufferAccessEntry {
     UINT64 nativeBaseOffset       = 0ull; // Projected offset inside nativeBuffer
     UINT64 byteOffset             = 0ull; // View start byte offset within backing
     UINT64 byteLength             = 0ull; // View byte span (0 => UnboundedSpan)
-    UINT64 recordOrMappingGen     = 0ull; // Record generation or registry buffer epoch at capture
     uint16_t relativeSlot         = 0u;   // Slot index relative to table base
     uint16_t flags                = 0u;   // Bitmask of ResourceAccessFlags
     uint32_t elementStride        = 0u;   // Structured/typed element byte stride (0 if raw/untyped)

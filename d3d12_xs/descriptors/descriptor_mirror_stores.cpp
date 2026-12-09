@@ -3890,7 +3890,7 @@ HRESULT ScarlettDescriptorBridge::AllocateReservedHeapRun(
             if (!matchedHeap || !matchedHeap->dynamicPool_ || !matchedHeap->cpuRanges_[2].Valid()) return E_NOTIMPL;
             // Place permanent reserved runs at the high end of the dynamic pool.
             ComPtr<DynamicTableLease> lease = LeaseDynamicViews(
-                *matchedHeap, slotCount, /*allowPressureDrain=*/false, /*fromHighEnd=*/true,
+                *matchedHeap, slotCount, /*fromHighEnd=*/true,
                 nullptr, /*allowWideZoneSpill=*/attempt != 0);
             if (!lease || lease->Count() < slotCount) {
                 if (attempt == 0 && slotCount <= matchedHeap->dynamicPool_->capacity) {

@@ -451,7 +451,6 @@ void ScarlettDescriptorBridge::AppendSlotAccessToSummary(
     uint16_t relSlot,
     const SlotBufferAccessInfo& slotInfo,
     const ScarlettResourceAddressRegistry* registry,
-    UINT64 regBufEpoch,
     bool regQuiescent,
     d3d12_internal::TableResourceAccessSummary& summary)
 {
@@ -483,7 +482,6 @@ void ScarlettDescriptorBridge::AppendSlotAccessToSummary(
     entry.elementStride = slotInfo.elementStride;
     entry.relativeSlot = relSlot;
     entry.flags = slotInfo.flags;
-    entry.recordOrMappingGen = regBufEpoch;
 
     if (isReadSrv) {
         if (registry != nullptr && regQuiescent) {
@@ -547,7 +545,6 @@ void ScarlettDescriptorBridge::AppendSlotAccessToSummary(
 
 Microsoft::WRL::ComPtr<ScarlettDescriptorBridge::DynamicTableLease>
 ScarlettDescriptorBridge::LeaseDynamicViews(const Heap& heap, UINT count,
-                                            bool allowPressureDrain,
                                             bool fromHighEnd,
                                             DynamicTablePool::AllocationFailure* failure,
                                             bool allowWideZoneSpill) const noexcept
@@ -562,7 +559,7 @@ ScarlettDescriptorBridge::LeaseDynamicViews(const Heap& heap, UINT count,
     UINT base = 0u;
     const bool useHighEnd = fromHighEnd || (count <= 128u);
     if (!heap.dynamicPool_->AllocateDynamicSlice(
-            count, base, allowPressureDrain, useHighEnd, failure, allowWideZoneSpill)) {
+            count, base, useHighEnd, failure, allowWideZoneSpill)) {
         return {};
     }
     lease->pool_ = heap.dynamicPool_;
@@ -1088,7 +1085,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
     const auto leaseExactTable = [&](UINT count) noexcept
         -> ComPtr<DynamicTableLease> {
         auto lease = LeaseDynamicViews(
-            *matchedHeap, count, /*allowPressureDrain=*/false, /*fromHighEnd=*/false,
+            *matchedHeap, count, /*fromHighEnd=*/false,
             &allocationFailure, /*allowWideZoneSpill=*/allowFallbackShrink);
         if (!lease && allocationFailure.requested > 0u && count <= allocationFailure.capacity) {
             failedPoolLeaseReq = count;
@@ -1113,7 +1110,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
         }
         if (initialCount <= poolCap) {
             if (auto lease = LeaseDynamicViews(
-                    *matchedHeap, initialCount, false, false, &allocationFailure, allowFallbackShrink)) {
+                    *matchedHeap, initialCount, false, &allocationFailure, allowFallbackShrink)) {
                 outLeasedCount = initialCount;
                 return lease;
             }
@@ -1123,7 +1120,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             for (const UINT cap : std::array<UINT, 6u>{1024u, 512u, 256u, 128u, 64u, 32u}) {
                 if (cap >= initialCount || cap > poolCap || cap < requiredSpan) continue;
                 if (auto lease = LeaseDynamicViews(
-                        *matchedHeap, cap, false, false, &allocationFailure, allowFallbackShrink)) {
+                        *matchedHeap, cap, false, &allocationFailure, allowFallbackShrink)) {
                     outLeasedCount = cap;
                     return lease;
                 }
@@ -1832,7 +1829,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                             sInfo.flags, d3d12_internal::ResourceAccessFlags::ReadSrv);
                                         AppendSlotAccessToSummary(
                                             static_cast<uint16_t>(relIdx), sInfo,
-                                            summaryReg, snapRegBufEpoch, snapRegQuiescent, *accessSummary);
+                                            summaryReg, snapRegQuiescent, *accessSummary);
                                         if (isBufSrv) {
                                             if (tokenKind == kCpuMirrorKindLazySrv) {
                                                 accessSummary->hasLazyBufferSrv = true;
@@ -2163,7 +2160,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                         if (hitBufAccess.nativeBuffer != nullptr || hitBufAccess.unresolved != 0u) {
                                             AppendSlotAccessToSummary(
                                                 static_cast<uint16_t>(relIdx), hitBufAccess,
-                                                summaryReg, snapRegBufEpoch, snapRegQuiescent, *accessSummary);
+                                                summaryReg, snapRegQuiescent, *accessSummary);
                                             if (d3d12_internal::HasResourceAccessFlag(
                                                     hitBufAccess.flags, d3d12_internal::ResourceAccessFlags::ReadSrv)) {
                                                 if (hitResolvedKind == kCpuMirrorKindLazySrv) {
@@ -2539,7 +2536,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                     if (slotBufAccess.nativeBuffer != nullptr || slotBufAccess.unresolved != 0u) {
                                         AppendSlotAccessToSummary(
                                             static_cast<uint16_t>(relIdx), slotBufAccess,
-                                            summaryReg, snapRegBufEpoch, snapRegQuiescent, *accessSummary);
+                                            summaryReg, snapRegQuiescent, *accessSummary);
                                         if (d3d12_internal::HasResourceAccessFlag(
                                                 slotBufAccess.flags, d3d12_internal::ResourceAccessFlags::ReadSrv)) {
                                             if (ovMatMeta.resolvedKind == kCpuMirrorKindLazySrv) {
@@ -2754,7 +2751,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                     sInfo.flags, d3d12_internal::ResourceAccessFlags::ReadSrv);
                                 AppendSlotAccessToSummary(
                                     static_cast<uint16_t>(relIdx), sInfo,
-                                    summaryReg, snapRegBufEpoch, snapRegQuiescent, *accessSummary);
+                                    summaryReg, snapRegQuiescent, *accessSummary);
                                 if (isBufSrv) {
                                     accessSummary->hasCompleteBufferSrvGuards = false;
                                 }
@@ -4494,7 +4491,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 }
             }
             ComPtr<DynamicTableLease> halfLease = LeaseDynamicViews(
-                *matchedHeap, requiredHalfLeaseSpan, false, false, &allocationFailure, allowFallbackShrink);
+                *matchedHeap, requiredHalfLeaseSpan, false, &allocationFailure, allowFallbackShrink);
             if (!halfLease) {
                 failedPoolLeaseReq = allocationFailure.requested;
                 return recordResolveFailure("half_view_lease_oom", E_OUTOFMEMORY, requiredHalfLeaseSpan);

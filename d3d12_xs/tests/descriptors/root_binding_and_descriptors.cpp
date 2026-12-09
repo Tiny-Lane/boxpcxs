@@ -1827,7 +1827,7 @@ int RunDescriptorAllocator500kWideZone()
         wideLeases.reserve(180u);
         for (UINT i = 0u; i < 180u; ++i) {
             UINT b = 0u;
-            if (!pool.AllocateDynamicSlice(258u, b, /*allowPressureDrain=*/false, /*fromHighEnd=*/false) ||
+            if (!pool.AllocateDynamicSlice(258u, b) ||
                 b >= kBase + kWideEnd) {
                 std::printf("FAIL: PHASE30 Part K2 wide alloc %u failed (b=%u)\n", i, b);
                 return 1;
@@ -1837,8 +1837,8 @@ int RunDescriptorAllocator500kWideZone()
         // Also place a 64-slot small hole inside the wide zone (guarded by live wide runs).
         UINT smallGuardHole = 0u;
         UINT wideGuardAfter = 0u;
-        if (!pool.AllocateDynamicSlice(64u, smallGuardHole, false, false) ||
-            !pool.AllocateDynamicSlice(258u, wideGuardAfter, false, false) ||
+        if (!pool.AllocateDynamicSlice(64u, smallGuardHole) ||
+            !pool.AllocateDynamicSlice(258u, wideGuardAfter) ||
             wideGuardAfter >= kBase + kWideEnd) {
             std::puts("FAIL: PHASE30 Part K2 wide-zone small hole setup failed");
             return 1;
@@ -1857,7 +1857,7 @@ int RunDescriptorAllocator500kWideZone()
         highLeases.reserve(highCount);
         for (UINT i = 0u; i < highCount; ++i) {
             UINT b = 0u;
-            if (!pool.AllocateDynamicSlice(32u, b, /*allowPressureDrain=*/false,
+            if (!pool.AllocateDynamicSlice(32u, b,
                     /*fromHighEnd=*/true, nullptr, /*allowWideZoneSpill=*/false) ||
                 b < kBase + kWideEnd) {
                 std::printf("FAIL: PHASE30 Part K2 high fill %u failed (b=%u)\n", i, b);
@@ -1870,43 +1870,53 @@ int RunDescriptorAllocator500kWideZone()
         // A 26-slot fromHighEnd request with allowWideZoneSpill=false MUST fail instead of
         // jumping into [0, kWideEnd) and chewing a 258-slot wide hole down to 232!
         UINT probeBase = 0u;
-        if (pool.AllocateDynamicSlice(26u, probeBase, /*allowPressureDrain=*/false,
+        if (pool.AllocateDynamicSlice(26u, probeBase,
                 /*fromHighEnd=*/true, nullptr, /*allowWideZoneSpill=*/false)) {
             std::printf("FAIL: PHASE30 Part K2 pass-1 high-end alloc invaded wide zone at %u\n", probeBase);
             return 1;
         }
 
-        // 4) With allowPressureDrain=true, PressureDrain MUST be invoked, canSatisfy MUST
-        // initially report false (wide zone alone does not satisfy high-zone protection),
-        // and freeing one 32-slot high-zone lease MUST make canSatisfy flip true and place
-        // the 26-slot lease cleanly in the high zone without touching any wide hole.
+        // 4) Outer bridge pattern (as in ResolveGpuTableForTranslated): the first
+        // attempt above already failed with spill disabled. PressureDrain MUST be
+        // invoked outside the pool mutex, canSatisfy MUST initially report false
+        // (wide zone alone does not satisfy high-zone protection) and flip true
+        // after freeing one 32-slot high-zone lease, and the retry MUST place the
+        // 26-slot lease cleanly in the high zone without touching any wide hole.
         struct DrainProbeCtx {
             Pool* pool = nullptr;
             UINT releaseBase = 0u;
             bool called = false;
+            bool unlocked = false;
             bool canSatisfyBefore = true;
             bool canSatisfyAfter = false;
-        } drainCtx{&pool, highLeases.back(), false, true, false};
+        } drainCtx{&pool, highLeases.back(), false, false, true, false};
         Pool::s_pressureDrainCtx.store(&drainCtx, std::memory_order_release);
         Pool::s_pressureDrainFn.store(
             +[](void* ctx, UINT, Pool::CanSatisfyFn canSat, void* canSatCtx) noexcept {
                 auto& d = *static_cast<DrainProbeCtx*>(ctx);
                 d.called = true;
+                d.unlocked = d.pool->mutex.try_lock();
+                if (d.unlocked) d.pool->mutex.unlock();
                 d.canSatisfyBefore = canSat ? canSat(canSatCtx) : false;
                 d.pool->ReleaseDynamicSlice(d.releaseBase, 32u);
                 d.canSatisfyAfter = canSat ? canSat(canSatCtx) : false;
             },
             std::memory_order_release);
         UINT drainedBase = 0u;
-        const bool drainedOk = pool.AllocateDynamicSlice(
-            26u, drainedBase, /*allowPressureDrain=*/true, /*fromHighEnd=*/true);
+        bool drainedOk = false;
+        {
+            const bool drained = Pool::TriggerPressureDrain(26u, &pool, /*fromHighEnd=*/true);
+            drainedOk = pool.AllocateDynamicSlice(
+                26u, drainedBase, /*fromHighEnd=*/true);
+            if (drained) pool.RecordPressureDrainResult(drainedOk);
+        }
         Pool::s_pressureDrainFn.store(nullptr, std::memory_order_release);
         Pool::s_pressureDrainCtx.store(nullptr, std::memory_order_release);
-        if (!drainedOk || !drainCtx.called || drainCtx.canSatisfyBefore || !drainCtx.canSatisfyAfter ||
-            drainedBase < kBase + kWideEnd) {
+        if (!drainedOk || !drainCtx.called || !drainCtx.unlocked || drainCtx.canSatisfyBefore ||
+            !drainCtx.canSatisfyAfter || drainedBase < kBase + kWideEnd) {
             std::printf("FAIL: PHASE30 Part K2 pressure drain guard failed "
-                "(ok=%u called=%u before=%u after=%u base=%u)\n",
-                drainedOk ? 1u : 0u, drainCtx.called ? 1u : 0u,
+                "(ok=%u called=%u unlocked=%u before=%u after=%u base=%u)\n",
+                drainedOk ? 1u : 0u, drainCtx.called ? 1u : 0u, drainCtx.unlocked ? 1u : 0u,
                 drainCtx.canSatisfyBefore ? 1u : 0u, drainCtx.canSatisfyAfter ? 1u : 0u, drainedBase);
             return 1;
         }
@@ -1915,7 +1925,7 @@ int RunDescriptorAllocator500kWideZone()
         // 5) Post-drain spillover (allowWideZoneSpill=true) MUST pick the 64-slot small hole
         // (<=128) in the wide zone instead of splitting a 258-slot wide hole!
         UINT spillBase = 0u;
-        if (!pool.AllocateDynamicSlice(26u, spillBase, /*allowPressureDrain=*/false,
+        if (!pool.AllocateDynamicSlice(26u, spillBase,
                 /*fromHighEnd=*/true, nullptr, /*allowWideZoneSpill=*/true) ||
             spillBase < smallGuardHole || spillBase + 26u > smallGuardHole + 64u) {
             std::printf("FAIL: PHASE30 Part K2 spillover split wide run instead of 64-slot hole "
@@ -1928,7 +1938,7 @@ int RunDescriptorAllocator500kWideZone()
         reallocatedWide.reserve(90u);
         for (UINT i = 0u; i < 90u; ++i) {
             UINT wb = 0u;
-            if (!pool.AllocateDynamicSlice(258u, wb, false, false) || wb >= kBase + kWideEnd) {
+            if (!pool.AllocateDynamicSlice(258u, wb) || wb >= kBase + kWideEnd) {
                 std::printf("FAIL: PHASE30 Part K2 wide hole %u damaged (wb=%u)\n", i, wb);
                 return 1;
             }

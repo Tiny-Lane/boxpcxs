@@ -734,7 +734,6 @@ struct ThreadLocalScratch {
         uint16_t spanCount = 0u;
         uint8_t valid = 0u;
         uint8_t coversFullBuffer = 0u;
-        bool registryMiss = false;
     };
 
     static constexpr size_t kSimpleTableCacheSets = 512u;

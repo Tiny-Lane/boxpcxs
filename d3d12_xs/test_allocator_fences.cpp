@@ -559,7 +559,7 @@ bool TestDescriptorPoolExhaustionCoalescingAndPressure() {
         slots.AllocateDynamicSlice(65, b) && b == 563 &&
         slots.AllocateDynamicSlice(2, c) && c == 628;
     DescriptorPool::AllocationFailure exhausted{};
-    slotsOk &= !slots.AllocateDynamicSlice(1, d, false, false, &exhausted) && slots.freeCount.load() == 0 &&
+    slotsOk &= !slots.AllocateDynamicSlice(1, d, false, &exhausted) && slots.freeCount.load() == 0 &&
         exhausted.requested == 1u && exhausted.capacity == 130u && exhausted.freeSlots == 0u &&
         exhausted.largestFreeRun == 0u && exhausted.liveLeases == 3u;
     slots.ReleaseDynamicSlice(a + 1u, 62); // Interior release must not free live slots.
@@ -588,7 +588,13 @@ bool TestDescriptorPoolExhaustionCoalescingAndPressure() {
             p.pool->ReleaseDynamicSlice(p.base, 100);
         }
     });
-    slotsOk &= slots.AllocateDynamicSlice(64, a) && a == 500 && pressure.unlocked;
+    slotsOk &= !slots.AllocateDynamicSlice(64, a);
+    {
+        const bool drained = DescriptorPool::TriggerPressureDrain(64, &slots, false);
+        const bool retryOk = slots.AllocateDynamicSlice(64, a);
+        if (drained) slots.RecordPressureDrainResult(retryOk);
+        slotsOk &= retryOk && a == 500 && pressure.unlocked;
+    }
     DescriptorPool::s_pressureDrainFn.store(nullptr);
     DescriptorPool::s_pressureDrainCtx.store(nullptr);
     clearPressureHook.Dismiss();
@@ -639,7 +645,7 @@ bool TestDescriptorPoolFragmentationAndBestFit() {
         slotsOk &= beforeLarge == 512u;
         DescriptorPool::AllocationFailure fragmentFailure{};
         UINT failedBase = 0u;
-        slotsOk &= !fragmented.AllocateDynamicSlice(513u, failedBase, false, false, &fragmentFailure) &&
+        slotsOk &= !fragmented.AllocateDynamicSlice(513u, failedBase, false, &fragmentFailure) &&
             fragmentFailure.requested == 513u && fragmentFailure.capacity == 262144u &&
             fragmentFailure.freeSlots >= 513u && fragmentFailure.largestFreeRun == 512u &&
             fragmentFailure.liveLeases > 0u && fragmentFailure.freeRuns > 1u;
@@ -662,18 +668,18 @@ bool TestDescriptorPoolFragmentationAndBestFit() {
         DescriptorPool pressured;
         pressured.Init(2000u, 512u);
         UINT largeA = 0u, dividerA = 0u, shortRun = 0u, dividerB = 0u, largeB = 0u, tail = 0u;
-        slotsOk &= pressured.AllocateDynamicSlice(181u, largeA, false, false) &&
-            pressured.AllocateDynamicSlice(1u, dividerA, false, false) &&
-            pressured.AllocateDynamicSlice(4u, shortRun, false, false) &&
-            pressured.AllocateDynamicSlice(1u, dividerB, false, false) &&
-            pressured.AllocateDynamicSlice(181u, largeB, false, false) &&
-            pressured.AllocateDynamicSlice(144u, tail, false, false);
+        slotsOk &= pressured.AllocateDynamicSlice(181u, largeA) &&
+            pressured.AllocateDynamicSlice(1u, dividerA) &&
+            pressured.AllocateDynamicSlice(4u, shortRun) &&
+            pressured.AllocateDynamicSlice(1u, dividerB) &&
+            pressured.AllocateDynamicSlice(181u, largeB) &&
+            pressured.AllocateDynamicSlice(144u, tail);
         pressured.ReleaseDynamicSlice(largeA, 181u);
         pressured.ReleaseDynamicSlice(shortRun, 4u);
         UINT smallLease = 0u, restoredLarge = 0u;
-        slotsOk &= pressured.AllocateDynamicSlice(4u, smallLease, false, true) &&
+        slotsOk &= pressured.AllocateDynamicSlice(4u, smallLease, true) &&
             smallLease == shortRun &&
-            pressured.AllocateDynamicSlice(181u, restoredLarge, false, false) &&
+            pressured.AllocateDynamicSlice(181u, restoredLarge) &&
             restoredLarge == largeA;
         pressured.ReleaseDynamicSlice(smallLease, 4u);
         pressured.ReleaseDynamicSlice(restoredLarge, 181u);
@@ -703,14 +709,14 @@ bool TestDescriptorPoolFragmentationAndBestFit() {
         DescriptorPool pool;
         pool.Init(spec.baseOffset, spec.capacity);
         UINT holeA = 0u, guardA = 0u, holeB = 0u, guardB = 0u;
-        slotsOk &= pool.AllocateDynamicSlice(spec.holeASize, holeA, false, false) &&
-            pool.AllocateDynamicSlice(16u, guardA, false, false) &&
-            pool.AllocateDynamicSlice(spec.holeBSize, holeB, false, false) &&
-            pool.AllocateDynamicSlice(16u, guardB, false, false);
+        slotsOk &= pool.AllocateDynamicSlice(spec.holeASize, holeA) &&
+            pool.AllocateDynamicSlice(16u, guardA) &&
+            pool.AllocateDynamicSlice(spec.holeBSize, holeB) &&
+            pool.AllocateDynamicSlice(16u, guardB);
         pool.ReleaseDynamicSlice(holeA, spec.holeASize);
         pool.ReleaseDynamicSlice(holeB, spec.holeBSize);
         UINT picked = 0u;
-        slotsOk &= pool.AllocateDynamicSlice(spec.requestSize, picked, false, false) &&
+        slotsOk &= pool.AllocateDynamicSlice(spec.requestSize, picked) &&
             picked == (spec.expectHoleB ? holeB : holeA);
         pool.ReleaseDynamicSlice(picked, spec.requestSize);
         pool.ReleaseDynamicSlice(guardA, 16u);
@@ -729,20 +735,20 @@ bool TestDescriptorPoolHighEndIsolationAnd65kStress() {
     bool slotsOk = true;
 
     // 1. High-end isolation for permanent tail runs and 1-slot raw views in 262k pool,
-    //    plus allowPressureDrain=false/true callback & telemetry accounting.
+    //    plus outer TriggerPressureDrain callback & telemetry accounting.
     {
         DescriptorPool isolated;
         isolated.Init(1000u, 262144u);
         UINT tailRun = 0u;
-        slotsOk &= isolated.AllocateDynamicSlice(32u, tailRun, /*allowPressureDrain=*/false, /*fromHighEnd=*/true) &&
+        slotsOk &= isolated.AllocateDynamicSlice(32u, tailRun, /*fromHighEnd=*/true) &&
             tailRun == 1000u + 262144u - 32u;
         std::vector<std::pair<UINT, UINT>> wideLeases;
         std::vector<UINT> singleLeases;
         for (UINT i = 0u; i < 512u && slotsOk; ++i) {
             UINT wBase = 0u;
             UINT sBase = 0u;
-            slotsOk &= isolated.AllocateDynamicSlice(185u, wBase, /*allowPressureDrain=*/false, /*fromHighEnd=*/false);
-            slotsOk &= isolated.AllocateDynamicSlice(1u, sBase, /*allowPressureDrain=*/false, /*fromHighEnd=*/true);
+            slotsOk &= isolated.AllocateDynamicSlice(185u, wBase);
+            slotsOk &= isolated.AllocateDynamicSlice(1u, sBase, /*fromHighEnd=*/true);
             wideLeases.emplace_back(wBase, 185u);
             singleLeases.push_back(sBase);
         }
@@ -762,10 +768,15 @@ bool TestDescriptorPoolHighEndIsolationAnd65kStress() {
             static_cast<std::atomic<UINT>*>(ctx)->fetch_add(1u, std::memory_order_relaxed);
         });
         UINT tooBig = 0u;
-        slotsOk &= !isolated.AllocateDynamicSlice(expectedContig + 1u, tooBig, /*allowPressureDrain=*/false) &&
-            drainCalls.load() == 0u;
         slotsOk &= !isolated.AllocateDynamicSlice(expectedContig + 1u, tooBig) &&
-            drainCalls.load() == 1u;
+            drainCalls.load() == 0u;
+        {
+            const bool drained = DescriptorPool::TriggerPressureDrain(
+                expectedContig + 1u, &isolated, false);
+            const bool retryOk = isolated.AllocateDynamicSlice(expectedContig + 1u, tooBig);
+            if (drained) isolated.RecordPressureDrainResult(retryOk);
+            slotsOk &= !retryOk && drainCalls.load() == 1u;
+        }
         const auto drainStats = isolated.SnapshotTelemetry();
         slotsOk &= drainStats.pressureDrainCalls == 1ull &&
             drainStats.pressureDrainFailed == 1ull && drainStats.pressureDrainSucceeded == 0ull;
@@ -787,10 +798,10 @@ bool TestDescriptorPoolHighEndIsolationAnd65kStress() {
         UINT gap = 0u, divider = 0u, tail = 0u, view = 0u, reusedSrv = 0u;
         slotsOk &= isolated.AllocateDynamicSlice(1u, gap);
         slotsOk &= isolated.AllocateDynamicSlice(7u, divider);
-        slotsOk &= isolated.AllocateDynamicSlice(4u, tail, false, true) && tail == 1028u;
+        slotsOk &= isolated.AllocateDynamicSlice(4u, tail, true) && tail == 1028u;
         isolated.ReleaseDynamicSlice(gap, 1u);
-        slotsOk &= isolated.AllocateDynamicSlice(1u, view, false, true) && view == 1027u;
-        slotsOk &= isolated.AllocateDynamicSlice(5u, reusedSrv, false, true) && reusedSrv == 1022u;
+        slotsOk &= isolated.AllocateDynamicSlice(1u, view, true) && view == 1027u;
+        slotsOk &= isolated.AllocateDynamicSlice(5u, reusedSrv, true) && reusedSrv == 1022u;
         const auto fragmentedStats = isolated.SnapshotTelemetry();
         slotsOk &= fragmentedStats.capacity == 32u && fragmentedStats.usedSlots == 17u &&
             fragmentedStats.peakUsedSlots == 17u && fragmentedStats.freeSlots == 15u &&
@@ -807,7 +818,7 @@ bool TestDescriptorPoolHighEndIsolationAnd65kStress() {
             coalescedStats.peakUsedSlots == 17u;
         isolated.ReleaseDynamicSlice(tail, 4u);
         UINT tailView = 0u;
-        slotsOk &= isolated.AllocateDynamicSlice(1u, tailView, false, true) && tailView == 1031u;
+        slotsOk &= isolated.AllocateDynamicSlice(1u, tailView, true) && tailView == 1031u;
         isolated.ReleaseDynamicSlice(tailView, 1u);
         isolated.ReleaseDynamicSlice(view, 1u);
         isolated.ReleaseDynamicSlice(reusedSrv, 5u);
@@ -819,12 +830,12 @@ bool TestDescriptorPoolHighEndIsolationAnd65kStress() {
         DescriptorPool pinnedTail;
         pinnedTail.Init(3000u, 2048u);
         UINT permanentTail = 0u;
-        slotsOk &= pinnedTail.AllocateDynamicSlice(32u, permanentTail, false, true) &&
+        slotsOk &= pinnedTail.AllocateDynamicSlice(32u, permanentTail, true) &&
             permanentTail == 3000u + 2048u - 32u;
         std::vector<UINT> wideBases;
         for (int i = 0; i < 6; ++i) {
             UINT wb = 0u;
-            slotsOk &= pinnedTail.AllocateDynamicSlice(181u, wb, false, false);
+            slotsOk &= pinnedTail.AllocateDynamicSlice(181u, wb);
             wideBases.push_back(wb);
         }
         pinnedTail.ReleaseDynamicSlice(wideBases[0], 181u);
@@ -834,13 +845,13 @@ bool TestDescriptorPoolHighEndIsolationAnd65kStress() {
         for (UINT i = 0u; i < 64u; ++i) {
             const UINT sz = (i & 3u) == 0u ? 1u : ((i & 3u) == 1u ? 4u : 8u);
             UINT sb = 0u;
-            slotsOk &= pinnedTail.AllocateDynamicSlice(sz, sb, false, true);
+            slotsOk &= pinnedTail.AllocateDynamicSlice(sz, sb, true);
             smallLeases.emplace_back(sb, sz);
         }
         UINT reA = 0u, reB = 0u, reC = 0u;
-        slotsOk &= pinnedTail.AllocateDynamicSlice(181u, reA, false, false) &&
-            pinnedTail.AllocateDynamicSlice(181u, reB, false, false) &&
-            pinnedTail.AllocateDynamicSlice(181u, reC, false, false);
+        slotsOk &= pinnedTail.AllocateDynamicSlice(181u, reA) &&
+            pinnedTail.AllocateDynamicSlice(181u, reB) &&
+            pinnedTail.AllocateDynamicSlice(181u, reC);
         const auto isOneOfFreed = [&](UINT b) {
             return b == wideBases[0] || b == wideBases[2] || b == wideBases[4];
         };
@@ -864,7 +875,7 @@ bool TestDescriptorPoolHighEndIsolationAnd65kStress() {
         DescriptorPool stress;
         stress.Init(10000u, 65536u);
         UINT pinned = 0u;
-        slotsOk &= stress.AllocateDynamicSlice(64u, pinned, false, true) &&
+        slotsOk &= stress.AllocateDynamicSlice(64u, pinned, true) &&
             pinned == 10000u + 65536u - 64u;
         std::vector<std::pair<UINT, UINT>> smallRing;
         std::vector<std::pair<UINT, UINT>> wideRing;
@@ -873,13 +884,13 @@ bool TestDescriptorPoolHighEndIsolationAnd65kStress() {
         for (UINT i = 0u; i < 2400u; ++i) {
             const UINT sz = 1u + (i % 16u);
             UINT slotBase = 0u;
-            slotsOk &= stress.AllocateDynamicSlice(sz, slotBase, false, true);
+            slotsOk &= stress.AllocateDynamicSlice(sz, slotBase, true);
             smallRing.emplace_back(slotBase, sz);
         }
         for (UINT i = 0u; i < 160u; ++i) {
             const UINT sz = (i & 1u) ? 185u : 181u;
             UINT slotBase = 0u;
-            slotsOk &= stress.AllocateDynamicSlice(sz, slotBase, false, false);
+            slotsOk &= stress.AllocateDynamicSlice(sz, slotBase);
             wideRing.emplace_back(slotBase, sz);
         }
         for (UINT wave = 0u; wave < 24u; ++wave) {
@@ -887,7 +898,7 @@ bool TestDescriptorPoolHighEndIsolationAnd65kStress() {
                 stress.ReleaseDynamicSlice(smallRing[i].first, smallRing[i].second);
                 const UINT newSz = 1u + ((wave * 7u + static_cast<UINT>(i)) % 16u);
                 UINT slotBase = 0u;
-                slotsOk &= stress.AllocateDynamicSlice(newSz, slotBase, false, true);
+                slotsOk &= stress.AllocateDynamicSlice(newSz, slotBase, true);
                 slotsOk &= (slotBase >= 10000u + 32000u);
                 smallRing[i] = {slotBase, newSz};
             }
@@ -895,7 +906,7 @@ bool TestDescriptorPoolHighEndIsolationAnd65kStress() {
                 stress.ReleaseDynamicSlice(wideRing[i].first, wideRing[i].second);
                 const UINT newSz = ((wave + static_cast<UINT>(i)) % 3u == 0u) ? 185u : 181u;
                 UINT slotBase = 0u;
-                slotsOk &= stress.AllocateDynamicSlice(newSz, slotBase, false, false);
+                slotsOk &= stress.AllocateDynamicSlice(newSz, slotBase);
                 wideRing[i] = {slotBase, newSz};
             }
         }
@@ -1047,7 +1058,7 @@ bool TestDescriptorPressureDrainRetirement(
             IID_PPV_ARGS(list.GetAddressOf()))) && SUCCEEDED(list->Close());
         if (!staged) break;
         auto* lease = new QueueReleaser();
-        staged = pressurePool->AllocateDynamicSlice(4u, lease->baseSlot, false);
+        staged = pressurePool->AllocateDynamicSlice(4u, lease->baseSlot);
         if (staged) {
             lease->pool = pressurePool;
             ID3D12CommandList* batch[]{list.Get()};
@@ -1087,7 +1098,7 @@ bool TestDescriptorPressureDrainRetirement(
     UINT recoveredBase = 0u;
     const bool recovered = staged && request.satisfied &&
         pressurePool->SnapshotTelemetry().freeRunCount == 1u &&
-        pressurePool->AllocateDynamicSlice(12u, recoveredBase, false);
+        pressurePool->AllocateDynamicSlice(12u, recoveredBase);
     pressureDrainOk &= recovered && recoveredBase == 0u;
     if (recovered) pressurePool->ReleaseDynamicSlice(recoveredBase, 12u);
     (void)stageGate->Signal(2ull);

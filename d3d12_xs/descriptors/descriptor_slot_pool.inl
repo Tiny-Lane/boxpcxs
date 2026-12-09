@@ -239,9 +239,12 @@ ScarlettDescriptorBridge::DynamicTablePool::SnapshotTelemetry() const noexcept
 }
 
 inline bool ScarlettDescriptorBridge::DynamicTablePool::AllocateDynamicSlice(
-    UINT count, UINT& outBase, bool allowPressureDrain, bool fromHighEnd,
+    UINT count, UINT& outBase, bool fromHighEnd,
     AllocationFailure* failure, bool allowWideZoneSpill) noexcept
 {
+    // Pressure drain and retry belong to outer callers outside this mutex
+    // (ResolveGpuTableForTranslated, AllocateReservedHeapRun,
+    // CreateTranslatedRawRootView via TriggerPressureDrain).
     if (failure) *failure = {};
     const auto captureFailureLocked = [&]() noexcept {
         if (failure) {
@@ -262,28 +265,10 @@ inline bool ScarlettDescriptorBridge::DynamicTablePool::AllocateDynamicSlice(
         if (allocationTrace_) TraceAllocationLocked(count, fromHighEnd, allocated, allocated ? outBase : 0u);
         return allocated;
     };
-    {
-        std::lock_guard lock(mutex);
-        // When pressure drain is permitted, guard the low-end wide zone on pass 1 so
-        // completed GPU batches drain before small leases can fragment wide runs.
-        const bool pass1Spill = allowPressureDrain ? false : allowWideZoneSpill;
-        if (tryAllocate(pass1Spill)) {
-            return true;
-        }
-        captureFailureLocked();
-    }
-    if (!allowPressureDrain) return false;
-    // Completion can destroy leases, so never drain while holding mutex.
-    const bool drained = TriggerPressureDrain(count, this, fromHighEnd);
     std::lock_guard lock(mutex);
     const bool allocated = tryAllocate(allowWideZoneSpill);
-    if (allocated) {
-        if (failure) *failure = {};
-    } else {
+    if (!allocated) {
         captureFailureLocked();
-    }
-    if (drained) {
-        ++(allocated ? telemetry_.pressureDrainSucceeded : telemetry_.pressureDrainFailed);
     }
     return allocated;
 }
