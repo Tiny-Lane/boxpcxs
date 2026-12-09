@@ -630,9 +630,14 @@ DXGI_FORMAT ResolveRgb9E5PsoFormat(
     if (device && SupportsPsoRenderTargetFormat(device, DXGI_FORMAT_R9G9B9E5_SHAREDEXP)) {
         return DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
     }
-    // Match the resource and RTV translation for RGB9E5 render targets:
-    // prefer unsigned R11G11B10_FLOAT so negative channel exports clamp to 0 in hardware.
-    if (!device || SupportsPsoRenderTargetFormat(device, DXGI_FORMAT_R11G11B10_FLOAT)) {
+    // Match SanitizeScarlettResourceDesc: prefer FP16 (exact near 1.0, e.g.
+    // 257/256) when it supports render targets, then R11G11B10_FLOAT, with
+    // FP16 as the last-resort fallback. Diverging here would pair an FP16
+    // PSO format with an R11 backing resource (or vice versa).
+    if (!device || SupportsPsoRenderTargetFormat(device, DXGI_FORMAT_R16G16B16A16_FLOAT)) {
+        return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    }
+    if (SupportsPsoRenderTargetFormat(device, DXGI_FORMAT_R11G11B10_FLOAT)) {
         return DXGI_FORMAT_R11G11B10_FLOAT;
     }
     return DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -780,7 +785,11 @@ void ClampScarlettGraphicsPsoSampleDesc(
         if (!anyTarget) {
             considerFormat(DXGI_FORMAT_R8G8B8A8_UNORM);
         }
-        selectedQuality = (requestedQuality < allowedLevels) ? requestedQuality : 0u;
+        // Predefined pattern constants are valid at any level count.
+        selectedQuality = (requestedQuality == D3D12_STANDARD_MULTISAMPLE_PATTERN ||
+                           requestedQuality == D3D12_CENTER_MULTISAMPLE_PATTERN ||
+                           requestedQuality < allowedLevels)
+            ? requestedQuality : 0u;
     }
     desc.SampleDesc = {selectedCount, selectedQuality};
 }

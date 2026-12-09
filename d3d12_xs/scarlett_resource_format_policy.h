@@ -624,7 +624,12 @@ inline D3D12_RESOURCE_DESC SanitizeScarlettResourceDesc(
                 selectedCount = requestedSampleCount;
                 // Preserve the requested quality pattern when the requested
                 // sample count is kept; a clamped count resets it to 0.
-                selectedQuality = (requestedQuality < requestedLevels) ? requestedQuality : 0u;
+                // The two predefined pattern constants are valid Quality
+                // values at any level count and are preserved as requested.
+                selectedQuality = (requestedQuality == D3D12_STANDARD_MULTISAMPLE_PATTERN ||
+                                   requestedQuality == D3D12_CENTER_MULTISAMPLE_PATTERN ||
+                                   requestedQuality < requestedLevels)
+                    ? requestedQuality : 0u;
             } else {
                 for (const UINT candidate : {16u, 8u, 4u, 2u}) {
                     if (candidate < requestedSampleCount && qualityLevelCount(candidate) > 0u) {

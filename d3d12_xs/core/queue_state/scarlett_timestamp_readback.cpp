@@ -34,13 +34,15 @@ inline UINT64 TicksToNs(UINT64 ticks, UINT64 freqHz) noexcept
     if (freqHz == 0ull) {
         return 0ull;
     }
-    UINT64 low = 0ull;
-    const UINT64 high = _umul128(ticks, 1000000000ull, &low);
+    // _umul128 returns the low half and stores the high half through the
+    // pointer; _udiv128 takes (high dividend, low dividend, divisor, remainder).
+    UINT64 high = 0ull;
+    const UINT64 low = _umul128(ticks, 1000000000ull, &high);
     if (high >= freqHz) {
         return UINT64_MAX;
     }
     UINT64 remainder = 0ull;
-    return _udiv128(low, high, freqHz, &remainder);
+    return _udiv128(high, low, freqHz, &remainder);
 }
 } // namespace
 
