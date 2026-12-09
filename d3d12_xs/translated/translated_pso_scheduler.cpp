@@ -370,6 +370,8 @@ std::atomic<uint64_t> g_computeFailed{0u};
 std::atomic<uint64_t> g_computeCancelled{0u};
 std::atomic<uint64_t> g_computePrefetched{0u};
 std::atomic<uint64_t> g_computeAdopted{0u};
+std::atomic<uint64_t> g_computeCached{0u};
+std::atomic<uint64_t> g_computeCompiled{0u};
 
 enum class SlowThrottleOverride : uint8_t {
     Auto = 0u,
@@ -400,10 +402,32 @@ SlowThrottleOverride ReadSlowThrottleOverride() noexcept
 
 struct WorkerAllocation {
     unsigned coldWorkers = 2u;
+    unsigned holdColdWorkers = 2u;
     unsigned screenWorkers = 0u;
     unsigned cacheLoadWorkers = 0u;
     bool limitedHostRam = false;
 };
+
+unsigned ComputeHoldColdWorkerCap(unsigned hw, unsigned steadyCold) noexcept
+{
+    MEMORYSTATUSEX memory{};
+    memory.dwLength = sizeof(memory);
+    unsigned memCap = 8u;
+    if (GlobalMemoryStatusEx(&memory) && memory.ullTotalPhys > 0ull) {
+        const uint64_t ramGiB = memory.ullTotalPhys >> 30u;
+        if (ramGiB <= 16ull) {
+            memCap = 4u;
+        } else if (ramGiB <= 24ull) {
+            memCap = 6u;
+        } else if (ramGiB <= 32ull) {
+            memCap = 8u;
+        } else {
+            memCap = 12u;
+        }
+    }
+    const unsigned cpuTarget = (std::clamp)((hw * 3u) / 4u, 2u, 12u);
+    return (std::max)(steadyCold, (std::min)(cpuTarget, memCap));
+}
 
 WorkerAllocation ComputeWorkerAllocation(
     unsigned explicitCount,
@@ -416,6 +440,7 @@ WorkerAllocation ComputeWorkerAllocation(
 
     if (explicitCount > 0u) {
         alloc.coldWorkers = (std::clamp)(explicitCount, 1u, 64u);
+        alloc.holdColdWorkers = alloc.coldWorkers;
         alloc.screenWorkers = 0u;
         alloc.cacheLoadWorkers = (alloc.coldWorkers >= 2u)
             ? (std::clamp)(alloc.coldWorkers / 2u, 1u, 8u)
@@ -441,10 +466,13 @@ WorkerAllocation ComputeWorkerAllocation(
     // never starve gameplay or main command-recording threads on multi-core hosts.
     if (envWorkers > 0u) {
         alloc.coldWorkers = envWorkers;
+        alloc.holdColdWorkers = envWorkers;
     } else if (alloc.limitedHostRam) {
         alloc.coldWorkers = (std::clamp)(hw / 4u, 2u, 4u);
+        alloc.holdColdWorkers = ComputeHoldColdWorkerCap(hw, alloc.coldWorkers);
     } else {
         alloc.coldWorkers = (std::clamp)(hw / 4u, 2u, 6u);
+        alloc.holdColdWorkers = ComputeHoldColdWorkerCap(hw, alloc.coldWorkers);
     }
 
     alloc.screenWorkers = (hw > 4u) ? 2u : 1u;
@@ -490,7 +518,11 @@ bool SetThreadPriorityById(DWORD threadId, int priority) noexcept
     return ok != FALSE;
 }
 
-int BasePriorityForJob(bool isScreenWorker, bool isPhase1, PsoCompilePriority priority) noexcept
+int BasePriorityForJob(
+    bool isScreenWorker,
+    bool isPhase1,
+    PsoCompilePriority priority,
+    bool menuPrewarmBoost = false) noexcept
 {
     if (isScreenWorker) {
         return THREAD_PRIORITY_BELOW_NORMAL;
@@ -500,9 +532,10 @@ int BasePriorityForJob(bool isScreenWorker, bool isPhase1, PsoCompilePriority pr
             ? THREAD_PRIORITY_BELOW_NORMAL
             : THREAD_PRIORITY_NORMAL;
     }
-    return (priority == PsoCompilePriority::BackgroundPrewarm)
-        ? THREAD_PRIORITY_LOWEST
-        : THREAD_PRIORITY_BELOW_NORMAL;
+    if (priority == PsoCompilePriority::BackgroundPrewarm) {
+        return menuPrewarmBoost ? THREAD_PRIORITY_BELOW_NORMAL : THREAD_PRIORITY_LOWEST;
+    }
+    return THREAD_PRIORITY_BELOW_NORMAL;
 }
 
 } // namespace
@@ -937,7 +970,9 @@ struct AsyncPsoCompiler::Impl {
     unsigned spawnedScreenWorkers = 0u;
     unsigned idleScreenWorkers = 0u;
     unsigned spawnedColdWorkers = 0u;
+    unsigned spawnedHoldColdWorkers = 0u;
     unsigned idleColdWorkers = 0u;
+    std::atomic<bool> menuPrewarmBoost{false};
     std::thread saver;
     bool stopping = false;
     std::atomic<uint64_t> submissionState{0ull};
@@ -957,7 +992,7 @@ struct AsyncPsoCompiler::Impl {
         // device creation; workers and the periodic saver spawn on demand as jobs enqueue.
         const size_t totalThreads =
             static_cast<size_t>(alloc.cacheLoadWorkers) +
-            static_cast<size_t>(alloc.coldWorkers) +
+            static_cast<size_t>(alloc.holdColdWorkers) +
             static_cast<size_t>(alloc.screenWorkers);
         workers.reserve(totalThreads);
     }
@@ -1184,6 +1219,34 @@ struct AsyncPsoCompiler::Impl {
         if (stopping || pendingCount == 0u) {
             return;
         }
+        if (role == WorkerRole::ColdCompile) {
+            const bool boosted = menuPrewarmBoost.load(std::memory_order_acquire);
+            const unsigned totalColdCap = boosted ? alloc.holdColdWorkers : alloc.coldWorkers;
+            const unsigned totalSpawned = spawnedColdWorkers + spawnedHoldColdWorkers;
+            if (totalSpawned >= totalColdCap || pendingCount <= static_cast<size_t>(idleColdWorkers)) {
+                return;
+            }
+            const size_t deficit = pendingCount - static_cast<size_t>(idleColdWorkers);
+            const size_t room = static_cast<size_t>(totalColdCap - totalSpawned);
+            const size_t toSpawn = (std::min)(deficit, room);
+            for (size_t i = 0u; i < toSpawn; ++i) {
+                const bool holdOnly = (spawnedColdWorkers >= alloc.coldWorkers);
+                try {
+                    workers.emplace_back([this, holdOnly] { RunWorker(WorkerRole::ColdCompile, holdOnly); });
+                    if (holdOnly) {
+                        ++spawnedHoldColdWorkers;
+                    } else {
+                        ++spawnedColdWorkers;
+                    }
+                } catch (...) {
+                    if (spawnedColdWorkers + spawnedHoldColdWorkers == 0u) {
+                        throw;
+                    }
+                    break;
+                }
+            }
+            return;
+        }
         unsigned cap = 0u;
         unsigned* spawned = nullptr;
         unsigned* idle = nullptr;
@@ -1194,15 +1257,10 @@ struct AsyncPsoCompiler::Impl {
             idle = &idleCacheWorkers;
             break;
         case WorkerRole::ScreenCritical:
+        default:
             cap = alloc.screenWorkers;
             spawned = &spawnedScreenWorkers;
             idle = &idleScreenWorkers;
-            break;
-        case WorkerRole::ColdCompile:
-        default:
-            cap = alloc.coldWorkers;
-            spawned = &spawnedColdWorkers;
-            idle = &idleColdWorkers;
             break;
         }
         if (*spawned >= cap || pendingCount <= static_cast<size_t>(*idle)) {
@@ -1213,7 +1271,7 @@ struct AsyncPsoCompiler::Impl {
         const size_t toSpawn = (std::min)(deficit, room);
         for (size_t i = 0u; i < toSpawn; ++i) {
             try {
-                workers.emplace_back([this, role] { RunWorker(role); });
+                workers.emplace_back([this, role] { RunWorker(role, false); });
                 ++(*spawned);
             } catch (...) {
                 // Keep going if at least one worker is already alive for this role.
@@ -1288,25 +1346,37 @@ struct AsyncPsoCompiler::Impl {
 
     [[nodiscard]] bool CanStartHeavyColdLocked(bool isForeground) const noexcept
     {
-        if (!ShouldThrottleSlowLocked() || alloc.coldWorkers <= 1u) {
+        const bool boosted = menuPrewarmBoost.load(std::memory_order_acquire);
+        const unsigned activeColdCap = boosted ? alloc.holdColdWorkers : alloc.coldWorkers;
+        if (!ShouldThrottleSlowLocked() || activeColdCap <= 1u) {
             return true;
         }
         if (isForeground) {
-            const size_t cap = commitPressure ? 1u : maxColdHeavyForeground;
+            const size_t cap = commitPressure
+                ? size_t{1u}
+                : (boosted ? (std::max)(maxColdHeavyForeground, static_cast<size_t>(activeColdCap / 2u))
+                           : maxColdHeavyForeground);
             return activeColdHeavyWorkers < cap;
         }
-        return activeColdHeavyWorkers < maxColdHeavyBackground;
+        const size_t bgHeavyCap = commitPressure
+            ? size_t{1u}
+            : (boosted ? (std::max)(size_t{1u}, static_cast<size_t>(activeColdCap / 2u))
+                       : maxColdHeavyBackground);
+        return activeColdHeavyWorkers < bgHeavyCap;
     }
 
     [[nodiscard]] size_t EffectiveColdConcurrencyCapLocked() const noexcept
     {
+        const unsigned activeColdCap = menuPrewarmBoost.load(std::memory_order_acquire)
+            ? alloc.holdColdWorkers
+            : alloc.coldWorkers;
         if (commitPressure) {
             return allowCriticalDuringCommitPressure ? size_t{1u} : size_t{0u};
         }
-        if (moderateMemoryPressure && alloc.coldWorkers > 2u) {
-            return (std::max)(size_t{2u}, static_cast<size_t>(alloc.coldWorkers / 2u));
+        if (moderateMemoryPressure && activeColdCap > 2u) {
+            return (std::max)(size_t{2u}, static_cast<size_t>(activeColdCap / 2u));
         }
-        return static_cast<size_t>(alloc.coldWorkers);
+        return static_cast<size_t>(activeColdCap);
     }
 
     std::shared_ptr<Job> TryPopForRoleLocked(
@@ -1549,14 +1619,16 @@ struct AsyncPsoCompiler::Impl {
         job->doneCv.notify_all();
     }
 
-    void RunWorker(WorkerRole role)
+    void RunWorker(WorkerRole role, bool isHoldOnlyWorker)
     {
         // Make host CPU samples attributable to the scheduler lane that owns the thread.
         using SetDescription = HRESULT(WINAPI*)(HANDLE, PCWSTR);
         static const auto setDescription = reinterpret_cast<SetDescription>(
             GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetThreadDescription"));
         if (setDescription) {
-            PCWSTR description = L"BoxPCXS PSO Cold Compile";
+            PCWSTR description = isHoldOnlyWorker
+                ? L"BoxPCXS PSO Menu Prewarm"
+                : L"BoxPCXS PSO Cold Compile";
             if (role == WorkerRole::CacheLoad) {
                 description = L"BoxPCXS PSO Cache Load";
             } else if (role == WorkerRole::ScreenCritical) {
@@ -1576,6 +1648,12 @@ struct AsyncPsoCompiler::Impl {
             {
                 std::unique_lock lock(mutex);
                 for (;;) {
+                    if (isHoldOnlyWorker && !menuPrewarmBoost.load(std::memory_order_acquire)) {
+                        if (spawnedHoldColdWorkers > 0u) {
+                            --spawnedHoldColdWorkers;
+                        }
+                        return;
+                    }
                     const auto now = Clock::now();
                     if (role != WorkerRole::CacheLoad) {
                         RefreshMemoryPressureLocked(now);
@@ -1588,7 +1666,8 @@ struct AsyncPsoCompiler::Impl {
                             queueWaitUs = pso_internal::ElapsedUs(job->enqueuedAt);
                         }
                         const int basePrio = BasePriorityForJob(
-                            role == WorkerRole::ScreenCritical, isPhase1, job->priority);
+                            role == WorkerRole::ScreenCritical, isPhase1, job->priority,
+                            menuPrewarmBoost.load(std::memory_order_acquire));
                         job->executingBasePriority.store(basePrio, std::memory_order_relaxed);
                         job->executingThreadId.store(selfTid, std::memory_order_release);
                         break;
@@ -1601,6 +1680,9 @@ struct AsyncPsoCompiler::Impl {
                             (role == WorkerRole::ColdCompile && (HasHighColdWorkLocked() || HasNormalColdWorkLocked() ||
                                 (alloc.cacheLoadWorkers == 0u && (HasHighCacheWorkLocked() || !cacheNormalWaitQueue.empty() || !cacheNormalQueue.empty()))));
                         if (!pendingForRole) {
+                            if (isHoldOnlyWorker && spawnedHoldColdWorkers > 0u) {
+                                --spawnedHoldColdWorkers;
+                            }
                             return;
                         }
                     }
@@ -2380,11 +2462,39 @@ struct AsyncPsoCompiler::Impl {
         }
     }
 
+    void SetMenuPrewarmBoost(bool active) noexcept
+    {
+        const bool prev = menuPrewarmBoost.exchange(active, std::memory_order_acq_rel);
+        if (prev == active) {
+            return;
+        }
+        {
+            const std::lock_guard lock(mutex);
+            if (active && !stopping) {
+                try {
+                    const size_t coldPending = TotalColdQueueDepthLocked();
+                    if (coldPending > 0u) {
+                        EnsureWorkersForRoleLocked(WorkerRole::ColdCompile, coldPending);
+                    }
+                } catch (...) {
+                }
+            }
+        }
+        workChanged.notify_all();
+    }
+
+    [[nodiscard]] bool IsMenuPrewarmBoostActive() const noexcept
+    {
+        return menuPrewarmBoost.load(std::memory_order_acquire);
+    }
+
     PsoWorkerPoolTelemetry SnapshotTelemetry() noexcept
     {
         PsoWorkerPoolTelemetry t{};
         t.cacheLoadWorkers = alloc.cacheLoadWorkers;
-        t.coldCompileWorkers = alloc.coldWorkers;
+        t.coldCompileWorkers = menuPrewarmBoost.load(std::memory_order_acquire)
+            ? alloc.holdColdWorkers
+            : alloc.coldWorkers;
         t.screenWorkers = alloc.screenWorkers;
         t.limitedHostRam = alloc.limitedHostRam;
         t.priorityBoostCount = priorityBoostCount.load(std::memory_order_relaxed);
@@ -2436,7 +2546,7 @@ struct AsyncPsoCompiler::Impl {
                 // worker exists before releasing mutex and joining workers.
                 if (!jobs.empty() && spawnedColdWorkers == 0u && alloc.coldWorkers > 0u) {
                     try {
-                        workers.emplace_back([this] { RunWorker(WorkerRole::ColdCompile); });
+                        workers.emplace_back([this] { RunWorker(WorkerRole::ColdCompile, false); });
                         ++spawnedColdWorkers;
                     } catch (...) {
                     }
@@ -2516,6 +2626,16 @@ bool AsyncPsoCompiler::PriorityPromoteAtLeast(
 void AsyncPsoCompiler::BoostExecutingWorker(const std::wstring& key, bool boostUp) noexcept
 {
     impl_->BoostExecutingWorker(key, boostUp);
+}
+
+void AsyncPsoCompiler::SetMenuPrewarmBoost(bool active) noexcept
+{
+    impl_->SetMenuPrewarmBoost(active);
+}
+
+bool AsyncPsoCompiler::IsMenuPrewarmBoostActive() const noexcept
+{
+    return impl_->IsMenuPrewarmBoostActive();
 }
 
 PsoWorkerPoolTelemetry AsyncPsoCompiler::WorkerPoolTelemetry() const noexcept
@@ -2800,11 +2920,17 @@ struct LazyComputePsoHandle::Impl {
             inFlightKey.clear();
             if (!materialized.load(std::memory_order_relaxed) && !permanentlyFailed) {
                 if (SUCCEEDED(hr) && built && built->pipeline && built->rootSignature && built->plan) {
+                    const bool fromCache = built->loadedFromCache;
                     lastHr = S_OK;
                     result = std::move(built);
                     materialized.store(true, std::memory_order_release);
                     droppedDesc = std::move(desc);
                     g_computeReady.fetch_add(1u, std::memory_order_relaxed);
+                    if (fromCache) {
+                        g_computeCached.fetch_add(1u, std::memory_order_relaxed);
+                    } else {
+                        g_computeCompiled.fetch_add(1u, std::memory_order_relaxed);
+                    }
                     changed = true;
                 } else {
                     lastHr = FAILED(hr) ? hr : E_FAIL;
@@ -3019,7 +3145,9 @@ ComputePrewarmProgress SnapshotComputePrewarmProgress() noexcept
         g_computeFailed.load(std::memory_order_acquire),
         g_computeCancelled.load(std::memory_order_acquire),
         g_computePrefetched.load(std::memory_order_acquire),
-        g_computeAdopted.load(std::memory_order_acquire)
+        g_computeAdopted.load(std::memory_order_acquire),
+        g_computeCached.load(std::memory_order_acquire),
+        g_computeCompiled.load(std::memory_order_acquire)
     };
 }
 
@@ -3602,28 +3730,55 @@ void LazyComputePsoRegistry::StartKnownComputePrewarm(
     const PackCache& pack,
     const std::shared_ptr<TranslatedPipelineLibrary>& library,
     const std::shared_ptr<AsyncPsoCompiler>& compiler,
-    uint32_t rejectFeatureMask) noexcept
+    uint32_t rejectFeatureMask,
+    std::function<void()> onFeederComplete,
+    bool allowAllPackBlobWarm) noexcept
 try
 {
+    auto notifyDoneNow = [&]() noexcept {
+        if (onFeederComplete) {
+            try {
+                onFeederComplete();
+            } catch (...) {
+            }
+        }
+    };
     if (!device || !pack.IsLoaded() || !library || !compiler ||
         !PrewarmComputePsoEnabled() || !EarlyComputePrefetchEnabled()) {
+        notifyDoneNow();
         return;
     }
     const std::lock_guard threadLock(impl_->prefetchThreadMutex);
     auto& slot = impl_->prefetchFeeders[device];
     if (slot.joinable()) {
+        notifyDoneNow();
         return;
     }
     ComPtr<ID3D12Device> deviceKeep(device);
     slot = std::jthread(
-        [this, deviceKeep, &pack, library, compiler, rejectFeatureMask](std::stop_token stop) {
+        [this, deviceKeep, &pack, library, compiler, rejectFeatureMask,
+         onFeederComplete = std::move(onFeederComplete), allowAllPackBlobWarm](std::stop_token stop) {
+        struct FeederDoneGuard {
+            std::function<void()> fn;
+            ~FeederDoneGuard()
+            {
+                if (fn) {
+                    try {
+                        fn();
+                    } catch (...) {
+                    }
+                }
+            }
+        } doneGuard{std::move(onFeederComplete)};
         try {
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-            const auto shas = library->SnapshotWarmComputeShas();
-            if (shas.empty()) {
-                return;
-            }
             const uint32_t effectiveReject = rejectFeatureMask | ~kKnownPcshFeatures;
+            std::unordered_set<const PackIndexEntry*> visitedEntries;
+
+            // Tier 1: Historical warm_compute_psos.txt handles (Normal priority,
+            // kept adopted-ready for O(1) first-bind adoption).
+            const auto shas = library->SnapshotWarmComputeShas();
+            visitedEntries.reserve(shas.size());
             for (const auto& sha : shas) {
                 if (stop.stop_requested()) {
                     return;
@@ -3632,6 +3787,7 @@ try
                 if (!entry || (entry->featureMask & effectiveReject) != 0u) {
                     continue;
                 }
+                visitedEntries.insert(entry);
                 const Impl::DeviceEntryKey entryKey{deviceKeep.Get(), entry};
                 std::shared_ptr<LazyComputePsoHandle> handle;
                 bool created = false;
@@ -3656,11 +3812,134 @@ try
                     handle->PromotePrewarmOnBind(PsoCompilePriority::Normal);
                 }
             }
+
+            // Tier 2 (Blob-Warm only): When enabled during startup menu prewarm,
+            // sweep remaining eligible Stage::Compute entries in the standalone .pcshp
+            // pack, populate .psolib + driver cache, and release transient COM PSOs
+            // immediately so un-adopted cold compute handles never bloat private commit.
+            if (allowAllPackBlobWarm) {
+                constexpr uint64_t kMaxBlobPrewarmInFlight = 128u;
+                const size_t totalEntries = pack.EntryCount();
+                for (size_t i = 0u; i < totalEntries; ++i) {
+                    if (stop.stop_requested()) {
+                        return;
+                    }
+                    const PackIndexEntry& entry = pack.EntryAt(i);
+                    if (entry.stage != static_cast<uint32_t>(Stage::Compute) ||
+                        (entry.featureMask & effectiveReject) != 0u) {
+                        continue;
+                    }
+                    if (visitedEntries.find(&entry) != visitedEntries.end()) {
+                        continue;
+                    }
+                    {
+                        const std::lock_guard dedupLock(impl_->dedupMutex);
+                        const auto it = impl_->handlesByEntry.find(Impl::DeviceEntryKey{deviceKeep.Get(), &entry});
+                        if (it != impl_->handlesByEntry.end() && !it->second.expired()) {
+                            continue;
+                        }
+                    }
+                    while (!stop.stop_requested() &&
+                           g_computeOutstanding.load(std::memory_order_acquire) >= kMaxBlobPrewarmInFlight) {
+                        Sleep(2u);
+                    }
+                    if (stop.stop_requested()) {
+                        return;
+                    }
+
+                    const uint64_t jobId = g_nextLazyComputeJobId.fetch_add(1u, std::memory_order_relaxed);
+                    std::wstring prewarmKey = L"cs_blob_prewarm_";
+                    prewarmKey.append(std::to_wstring(jobId));
+                    auto prepared = std::make_shared<PreparedComputePso>();
+                    const PackIndexEntry* entryPtr = &entry;
+                    const bool isSlowOrHeavyCold =
+                        (entry.recordSize > kLargePrewarmRecordBytes) ||
+                        ((entry.featureMask & kFeatBvhEmptyBranch) != 0u) ||
+                        library->IsSlowCompute(entry.sourceSha256);
+
+                    g_computeOutstanding.fetch_add(1u, std::memory_order_release);
+                    g_computeQueued.fetch_add(1u, std::memory_order_release);
+                    library->NotePrewarmSubmitted();
+
+                    PsoBuildPhaseCallbacks phases{};
+                    phases.prepare = [deviceKeep, &pack, entryPtr, library, prepared](
+                                         TranslatedPipelineLibrary* activeLib) -> HRESULT {
+                        return PrepareComputePso(
+                            deviceKeep.Get(), pack, *entryPtr, activeLib ? activeLib : library.get(),
+                            /*allowStaticSamplerDiskCache=*/true, *prepared);
+                    };
+                    phases.tryLoad = [library, prepared](
+                                         TranslatedPipelineLibrary* activeLib,
+                                         ComPtr<ID3D12PipelineState>& outPso,
+                                         bool& outFromDedup) -> HRESULT {
+                        return TryLoadPreparedComputePso(
+                            activeLib ? activeLib : library.get(), *prepared, outPso, outFromDedup);
+                    };
+                    phases.compileAndStore = [deviceKeep, library, prepared](
+                                                 TranslatedPipelineLibrary* activeLib,
+                                                 ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
+                        TranslatedPipelineLibrary* effectiveLib = activeLib ? activeLib : library.get();
+                        const bool diskEligible = effectiveLib &&
+                            CanUseDiskLibraryForPsoCacheKey(
+                                prepared->cacheKey, effectiveLib->StaticSamplerDiskCacheAllowed());
+                        return CompileAndStorePreparedComputePso(
+                            deviceKeep.Get(), effectiveLib, *prepared,
+                            diskEligible, /*recordSlowHistory=*/true, outPso);
+                    };
+                    phases.publish = [library, prepared](
+                                         HRESULT hr, ComPtr<ID3D12PipelineState> built,
+                                         bool loadedFromCache, bool) {
+                        // Drop temporary COM PSO & DXIL immediately after .psolib store.
+                        built.Reset();
+                        *prepared = {};
+                        g_computeOutstanding.fetch_sub(1u, std::memory_order_release);
+                        if (SUCCEEDED(hr)) {
+                            g_computeReady.fetch_add(1u, std::memory_order_relaxed);
+                            if (loadedFromCache) {
+                                g_computeCached.fetch_add(1u, std::memory_order_relaxed);
+                            } else {
+                                g_computeCompiled.fetch_add(1u, std::memory_order_relaxed);
+                            }
+                        } else if (IsRetryablePsoCompileFailure(hr)) {
+                            g_computeCancelled.fetch_add(1u, std::memory_order_relaxed);
+                        } else {
+                            g_computeFailed.fetch_add(1u, std::memory_order_relaxed);
+                        }
+                        library->NotePrewarmCompleted();
+                    };
+                    phases.resolveColdKey = [prepared]() -> std::wstring {
+                        return prepared->cacheKey;
+                    };
+
+                    PsoBuildExecutionOptions execOpts{};
+                    execOpts.priority = PsoCompilePriority::BackgroundPrewarm;
+                    execOpts.isScreenPass = false;
+                    execOpts.isHeavyOrSlow = isSlowOrHeavyCold;
+                    execOpts.waitTimeoutMs = 0u;
+                    const HRESULT submitHr = compiler->SubmitPhased(
+                        std::move(prewarmKey), std::move(phases), execOpts);
+                    if (FAILED(submitHr)) {
+                        g_computeOutstanding.fetch_sub(1u, std::memory_order_release);
+                        if (IsRetryablePsoCompileFailure(submitHr)) {
+                            g_computeCancelled.fetch_add(1u, std::memory_order_relaxed);
+                        } else {
+                            g_computeFailed.fetch_add(1u, std::memory_order_relaxed);
+                        }
+                        library->NotePrewarmCompleted();
+                    }
+                }
+            }
         } catch (...) {
         }
     });
 }
 catch (...) {
+    if (onFeederComplete) {
+        try {
+            onFeederComplete();
+        } catch (...) {
+        }
+    }
 }
 
 void LazyComputePsoRegistry::StopKnownComputePrewarm(ID3D12Device* device) noexcept

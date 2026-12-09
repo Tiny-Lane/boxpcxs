@@ -32,6 +32,20 @@ using F1UpscalerChangeCallback = void(*)(
     void* userData);
 
 using F1PanelWaitForGpuCallback = HRESULT(*)(void*) noexcept;
+using F1PrewarmSkipCallback = void(*)(void*) noexcept;
+
+struct F1PanelPrewarmState {
+    bool active = false;
+    bool holdingInput = false;
+    bool loadingCache = false;
+    uint64_t done = 0ull;
+    uint64_t total = 0ull;
+    uint64_t csDone = 0ull;
+    uint64_t csTotal = 0ull;
+    uint64_t gfxDone = 0ull;
+    uint64_t gfxTotal = 0ull;
+    uint64_t elapsedMs = 0ull;
+};
 
 struct F1PanelFrameData {
     // Frame timing and scene classification.
@@ -74,6 +88,11 @@ struct F1PanelFrameData {
     // Optional notification callback invoked when live upscaler controls change.
     F1UpscalerChangeCallback onUpscalerChange = nullptr;
     void* onUpscalerChangeUserData = nullptr;
+
+    // Optional startup/menu PSO prewarm progress banner state and skip callback.
+    F1PanelPrewarmState prewarm{};
+    F1PrewarmSkipCallback onSkipPrewarm = nullptr;
+    void* onSkipPrewarmUserData = nullptr;
 };
 
 class F1ControlPanel {
@@ -102,10 +121,15 @@ public:
     // Updates the swapchain color space so HDR/sRGB overlay output scaling matches scanout.
     void SetOutputColorSpace(DXGI_COLOR_SPACE_TYPE colorSpace) noexcept;
 
-    // Fast pre-render check for PresentX: polls debounced F1/ESC hotkeys (window-focused)
-    // and returns true only if either the F1 control panel is open or the telemetry overlay
-    // is enabled. When this returns false, PresentX can skip RTV transitions and ImGui work.
-    [[nodiscard]] bool PollHotkeysAndShouldRender(HWND hwnd) noexcept;
+    // Fast pre-render check for PresentX: polls debounced F1/ESC (and prewarm skip)
+    // hotkeys (window-focused) and returns true only if the F1 control panel is open,
+    // the telemetry overlay is enabled, or an external banner (menu PSO prewarm) is active.
+    // When this returns false, PresentX skips RTV transitions and ImGui work completely.
+    [[nodiscard]] bool PollHotkeysAndShouldRender(
+        HWND hwnd,
+        bool externalBannerActive = false,
+        F1PrewarmSkipCallback onSkipPrewarm = nullptr,
+        void* onSkipPrewarmUserData = nullptr) noexcept;
 
     [[nodiscard]] bool IsPanelOpen() const noexcept;
     [[nodiscard]] RuntimeConfig GetCurrentConfig() const noexcept;
@@ -148,6 +172,7 @@ private:
                                  bool updateSharpness,
                                  bool resetHistory) noexcept;
     void DrawCompactOverlayLocked(UINT width, UINT height, const F1PanelFrameData& data) noexcept;
+    void DrawMenuPrewarmBannerLocked(UINT width, UINT height, const F1PanelFrameData& data) noexcept;
     void DrawControlPanelLocked(UINT width, UINT height, const F1PanelFrameData& data) noexcept;
     void ApplyPanelStyleLocked() noexcept;
     void ResetHdrGpuResourcesLocked(bool detachOnly) noexcept;
@@ -173,9 +198,12 @@ private:
     bool initFailed_ = false;
 
     std::atomic<bool> panelOpen_{false};
+    std::atomic<bool> prewarmSkipActive_{false};
+    std::atomic<bool> skipPrewarmRequested_{false};
     bool prevPanelOpenRendered_ = false;
     bool f1PrevDown_ = false;
     bool escPrevDown_ = false;
+    bool skipChordPrevDown_ = false;
     uint64_t lastF1ToggleTickMs_ = 0u;
     uint64_t lastWndProcInputTickMs_ = 0u;
     bool prevMouseButtons_[3]{false, false, false};

@@ -52,6 +52,14 @@ enum class UpscalerQuality : std::uint32_t
     UltraPerformance = 4,
 };
 
+enum class MenuPrewarmMode : std::uint32_t
+{
+    Auto = 0,
+    On = 1,
+    Off = 2,
+    ColdOnly = 3,
+};
+
 struct ConsoleHardwareSpecs
 {
     ConsoleProfile profile;
@@ -87,6 +95,9 @@ struct RuntimeConfig
     bool overlayShowUmaStats = true;
     bool overlayShowUpscaler = true;
     bool overlayShowConsoleProfile = true;
+
+    // Startup/menu PSO prewarm hold policy (auto | on | off | cold_only).
+    MenuPrewarmMode menuPrewarmMode = MenuPrewarmMode::Auto;
 };
 
 inline constexpr ConsoleHardwareSpecs GetConsoleHardwareSpecs(ConsoleProfile profile) noexcept
@@ -154,6 +165,21 @@ inline constexpr const char* UpscalerQualityToString(UpscalerQuality quality) no
         return "UltraPerformance";
     default:
         return "Quality";
+    }
+}
+
+inline constexpr const char* MenuPrewarmModeToString(MenuPrewarmMode mode) noexcept
+{
+    switch (mode) {
+    case MenuPrewarmMode::On:
+        return "On";
+    case MenuPrewarmMode::Off:
+        return "Off";
+    case MenuPrewarmMode::ColdOnly:
+        return "ColdOnly";
+    case MenuPrewarmMode::Auto:
+    default:
+        return "Auto";
     }
 }
 
@@ -347,6 +373,39 @@ inline bool ParseBoolValue(std::string_view text, bool& outValue) noexcept
     if (t == "0" || detail::EqualsIgnoreCaseAscii(t, "false") ||
         detail::EqualsIgnoreCaseAscii(t, "no") || detail::EqualsIgnoreCaseAscii(t, "off")) {
         outValue = false;
+        return true;
+    }
+    return false;
+}
+
+inline bool ParseMenuPrewarmMode(std::string_view raw, MenuPrewarmMode& out) noexcept
+{
+    const std::string_view trimmed = detail::TrimAscii(raw);
+    if (trimmed.empty()) {
+        return false;
+    }
+    if (detail::EqualsIgnoreCaseAscii(trimmed, "auto")) {
+        out = MenuPrewarmMode::Auto;
+        return true;
+    }
+    if (detail::EqualsIgnoreCaseAscii(trimmed, "1") ||
+        detail::EqualsIgnoreCaseAscii(trimmed, "on") ||
+        detail::EqualsIgnoreCaseAscii(trimmed, "true") ||
+        detail::EqualsIgnoreCaseAscii(trimmed, "yes")) {
+        out = MenuPrewarmMode::On;
+        return true;
+    }
+    if (detail::EqualsIgnoreCaseAscii(trimmed, "0") ||
+        detail::EqualsIgnoreCaseAscii(trimmed, "off") ||
+        detail::EqualsIgnoreCaseAscii(trimmed, "false") ||
+        detail::EqualsIgnoreCaseAscii(trimmed, "no")) {
+        out = MenuPrewarmMode::Off;
+        return true;
+    }
+    if (detail::EqualsIgnoreCaseAscii(trimmed, "cold_only") ||
+        detail::EqualsIgnoreCaseAscii(trimmed, "coldonly") ||
+        detail::EqualsIgnoreCaseAscii(trimmed, "cold")) {
+        out = MenuPrewarmMode::ColdOnly;
         return true;
     }
     return false;
@@ -674,6 +733,12 @@ inline void ApplyEnvOverrides(RuntimeConfig& cfg)
                 cfg.overlayEnabled = enabled;
             }
         }
+        if (detail::ReadEnvWide(L"PC_COMPAT_D3D12_MENU_PREWARM", raw)) {
+            MenuPrewarmMode mode = cfg.menuPrewarmMode;
+            if (ParseMenuPrewarmMode(detail::WideToAsciiLossy(raw), mode)) {
+                cfg.menuPrewarmMode = mode;
+            }
+        }
     } catch (...) {
     }
 }
@@ -681,7 +746,7 @@ inline void ApplyEnvOverrides(RuntimeConfig& cfg)
 inline std::string SerializeConfigIni(const RuntimeConfig& cfg)
 {
     try {
-        char buf[1024]{};
+        char buf[1280]{};
         const int n = std::snprintf(
             buf, sizeof(buf),
             "# pc_compat runtime settings (auto-generated)\r\n"
@@ -701,7 +766,10 @@ inline std::string SerializeConfigIni(const RuntimeConfig& cfg)
             "overlayShowProcessMem=%d\r\n"
             "overlayShowUmaStats=%d\r\n"
             "overlayShowUpscaler=%d\r\n"
-            "overlayShowConsoleProfile=%d\r\n",
+            "overlayShowConsoleProfile=%d\r\n"
+            "\r\n"
+            "[ShaderPrewarm]\r\n"
+            "menuPrewarmMode=%s\r\n",
             ConsoleProfileToString(cfg.consoleProfile),
             UpscalerModeToString(cfg.upscalerMode),
             UpscalerQualityToString(cfg.upscalerQuality),
@@ -713,7 +781,8 @@ inline std::string SerializeConfigIni(const RuntimeConfig& cfg)
             cfg.overlayShowProcessMem ? 1 : 0,
             cfg.overlayShowUmaStats ? 1 : 0,
             cfg.overlayShowUpscaler ? 1 : 0,
-            cfg.overlayShowConsoleProfile ? 1 : 0);
+            cfg.overlayShowConsoleProfile ? 1 : 0,
+            MenuPrewarmModeToString(cfg.menuPrewarmMode));
         if (n <= 0) {
             return {};
         }
@@ -760,6 +829,11 @@ inline void ParseConfigIni(std::string_view content, RuntimeConfig& cfg) noexcep
                 (void)ParseBoolValue(val, cfg.overlayShowUpscaler);
             } else if (detail::EqualsIgnoreCaseAscii(key, "overlayShowConsoleProfile")) {
                 (void)ParseBoolValue(val, cfg.overlayShowConsoleProfile);
+            } else if (detail::EqualsIgnoreCaseAscii(key, "menuPrewarmMode")) {
+                MenuPrewarmMode mode = cfg.menuPrewarmMode;
+                if (ParseMenuPrewarmMode(val, mode)) {
+                    cfg.menuPrewarmMode = mode;
+                }
             }
         });
 }

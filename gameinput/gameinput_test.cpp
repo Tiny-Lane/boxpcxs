@@ -314,6 +314,54 @@ void TestLiveInputController(const std::wstring& tempDir) {
     DeleteFileW(livePath.c_str());
 }
 
+std::atomic<bool> g_mockMenuHoldActive{false};
+BOOL WINAPI MockMenuHoldHook() noexcept {
+    return g_mockMenuHoldActive.load(std::memory_order_acquire) ? TRUE : FALSE;
+}
+
+void TestMenuPrewarmHoldGateAndScriptClock() {
+    using namespace pc_compat_gameinput;
+    // 1. ScriptHoldClock freezes elapsed progression across hold windows and resumes cleanly.
+    ScriptHoldClock clk{};
+    const ULONGLONG startTick = 1000ull;
+    EXPECT_EQ(clk.AdvanceAndComputeElapsed(1500ull, startTick, false), 500ull);
+    EXPECT_EQ(clk.AdvanceAndComputeElapsed(2000ull, startTick, true), 1000ull);
+    EXPECT_EQ(clk.AdvanceAndComputeElapsed(12000ull, startTick, true), 1000ull);
+    EXPECT_EQ(clk.AdvanceAndComputeElapsed(12500ull, startTick, false), 1000ull);
+    EXPECT_EQ(clk.AdvanceAndComputeElapsed(13000ull, startTick, false), 1500ull);
+    // Second hold window accumulates cleanly.
+    EXPECT_EQ(clk.AdvanceAndComputeElapsed(13200ull, startTick, true), 1700ull);
+    EXPECT_EQ(clk.AdvanceAndComputeElapsed(15200ull, startTick, true), 1700ull);
+    EXPECT_EQ(clk.AdvanceAndComputeElapsed(15400ull, startTick, false), 1700ull);
+    EXPECT_EQ(clk.AdvanceAndComputeElapsed(15600ull, startTick, false), 1900ull);
+
+    // 2. Dynamic hold hook suppresses SampleVirtualState cleanly while active.
+    g_mockMenuHoldActive.store(true, std::memory_order_release);
+    SetMenuPrewarmHoldHookForTest(&MockMenuHoldHook);
+    EXPECT_TRUE(IsMenuPrewarmHoldingInput());
+
+    MouseLookTracker mouseTracker{};
+    ScriptHoldClock sampleClk{};
+    bool xinputConn = true;
+    GameInputGamepadState scriptSt{};
+    scriptSt.buttons = GameInputGamepadA;
+    GameInputGamepadState liveSt{};
+    liveSt.buttons = GameInputGamepadB;
+    uint64_t liveSeq = 99ull;
+    ULONGLONG elapsedMs = 0ull;
+    const GameInputGamepadState heldSt = SampleVirtualState(
+        mouseTracker, sampleClk, 100000ull, xinputConn, scriptSt, liveSt, liveSeq, elapsedMs);
+    EXPECT_EQ(heldSt.buttons, GameInputGamepadNone);
+    EXPECT_EQ(scriptSt.buttons, GameInputGamepadNone);
+    EXPECT_EQ(liveSt.buttons, GameInputGamepadNone);
+    EXPECT_EQ(liveSeq, 0ull);
+    EXPECT_TRUE(!xinputConn);
+
+    g_mockMenuHoldActive.store(false, std::memory_order_release);
+    EXPECT_TRUE(!IsMenuPrewarmHoldingInput());
+    SetMenuPrewarmHoldHookForTest(nullptr);
+}
+
 } // namespace
 
 int main() {
@@ -331,6 +379,7 @@ int main() {
     TestLongUtf8ScriptFile(tempDir);
     TestLiveCommandParsing();
     TestLiveInputController(tempDir);
+    TestMenuPrewarmHoldGateAndScriptClock();
 
     if (g_failures == 0) {
         std::printf("[PASS] gameinput_test: all assertions passed.\n");

@@ -8,6 +8,7 @@
 #include "../../scarlett_sha256.h"
 #include "../../srv_backing/srv_backing_uma_texture.h"
 #include "../../srv_backing/srv_backing_upload.h"
+#include "../../translated/menu_pso_prewarm.h"
 #include "../../translated/translated_depth_plane_blit.h"
 #include "../../translated/translated_root_signature_cache.h"
 
@@ -406,6 +407,59 @@ std::shared_ptr<pc_compat::translated_shader_cache::AsyncPsoCompiler> DeviceFast
                     pc_compat::translated_shader_cache::RegisterPrimaryPsoTelemetry(
                         translatedLib, asyncPsoCompiler);
                     auto& pack = pc_compat::translated_shader_cache::PackCache::DefaultInstance();
+                    const bool warmLib = translatedLib->IsWarmLibrary();
+                    auto menuOpts = pc_compat::translated_shader_cache::ResolveMenuPrewarmOptionsFromEnv(warmLib);
+                    menuOpts.expectComputeFeeder = pack.IsLoaded() &&
+                        pc_compat::translated_shader_cache::PrewarmComputePsoEnabled();
+                    menuOpts.expectGraphicsFeeder = pack.IsLoaded() && (lazyGfxMaterializer != nullptr);
+                    std::weak_ptr<pc_compat::translated_shader_cache::TranslatedPipelineLibrary> weakLib =
+                        translatedLib;
+                    std::weak_ptr<pc_compat::translated_gfx::LazyGraphicsPsoMaterializer> weakGfxMat =
+                        lazyGfxMaterializer;
+                    const bool menuPrewarmArmed =
+                        pc_compat::translated_shader_cache::MenuPrewarmCoordinator::Global().Arm(
+                            desktop,
+                            menuOpts,
+                            asyncPsoCompiler,
+                            []() noexcept -> pc_compat::translated_shader_cache::MenuPrewarmRawProgress {
+                                const auto cs = pc_compat::translated_shader_cache::SnapshotComputePrewarmProgress();
+                                const auto gfx = pc_compat::translated_gfx::SnapshotGraphicsPrewarmProgress();
+                                pc_compat::translated_shader_cache::MenuPrewarmRawProgress out{};
+                                out.computeQueued = cs.queued;
+                                out.computeOutstanding = cs.outstanding;
+                                out.computeReady = cs.ready;
+                                out.computeFailed = cs.failed;
+                                out.computeCancelled = cs.cancelled;
+                                out.computeCached = cs.cached;
+                                out.computeCompiled = cs.compiled;
+                                out.graphicsQueued = gfx.queued;
+                                out.graphicsOutstanding = gfx.outstanding;
+                                out.graphicsReady = gfx.ready;
+                                out.graphicsFailed = gfx.failed;
+                                out.graphicsCancelled = gfx.cancelled;
+                                out.graphicsStale = gfx.stale;
+                                out.graphicsCached = gfx.cached;
+                                out.graphicsCompiled = gfx.compiled;
+                                return out;
+                            },
+                            [weakLib, weakGfxMat](
+                                pc_compat::translated_shader_cache::MenuPrewarmReleaseReason reason,
+                                uint64_t compiledCount) noexcept {
+                                if (auto libRef = weakLib.lock()) {
+                                    if (compiledCount > 0ull ||
+                                        reason == pc_compat::translated_shader_cache::MenuPrewarmReleaseReason::Drained) {
+                                        (void)libRef->SaveIfDirty(/*force=*/true);
+                                    }
+                                    libRef->TrimIdleState(/*force=*/true);
+                                }
+                                if (auto matRef = weakGfxMat.lock()) {
+                                    matRef->TrimIdleTemplateCache(
+                                        pc_compat::translated_shader_cache::CurrentPsoLruClockMs(),
+                                        /*force=*/true);
+                                }
+                            });
+                    const bool sweepAllCompute = menuPrewarmArmed &&
+                        pc_compat::translated_shader_cache::ShouldSweepAllComputePackEntries(warmLib);
                     if (pack.IsLoaded()) {
                         uint32_t computeRejectMask =
                             pc_compat::translated_shader_cache::kRejectFeatureMaskWithMemory &
@@ -415,16 +469,26 @@ std::shared_ptr<pc_compat::translated_shader_cache::AsyncPsoCompiler> DeviceFast
                         }
                         pc_compat::translated_shader_cache::LazyComputePsoRegistry::Global()
                             .StartKnownComputePrewarm(
-                                desktop, pack, translatedLib, asyncPsoCompiler, computeRejectMask);
+                                desktop, pack, translatedLib, asyncPsoCompiler, computeRejectMask,
+                                []() noexcept {
+                                    pc_compat::translated_shader_cache::MenuPrewarmCoordinator::Global()
+                                        .NotifyFeederFinished(/*isGraphics=*/false);
+                                },
+                                sweepAllCompute);
                     }
                     if (lazyGfxMaterializer) {
-                        lazyGfxMaterializer->StartKnownPrewarm(desktop, pack,
-                            translatedLib, asyncPsoCompiler);
+                        lazyGfxMaterializer->StartKnownPrewarm(
+                            desktop, pack, translatedLib, asyncPsoCompiler,
+                            /*blobWarmMode=*/menuPrewarmArmed,
+                            []() noexcept {
+                                pc_compat::translated_shader_cache::MenuPrewarmCoordinator::Global()
+                                    .NotifyFeederFinished(/*isGraphics=*/true);
+                            });
                     }
                     const auto poolTel = asyncPsoCompiler->WorkerPoolTelemetry();
                     pc_compat::Trace(
                         "[pc_compat][translated-psolib] ready path=%ls blobBytes=%llu warm=%u "
-                        "shards=%u workers(cache=%u cold=%u screen=%u) slowThrottle=%u",
+                        "shards=%u workers(cache=%u cold=%u screen=%u) slowThrottle=%u menuPrewarm=%u",
                         translatedLib->Path().c_str(),
                         static_cast<unsigned long long>(translatedLib->Telemetry().blobBytes),
                         translatedLib->IsWarmLibrary() ? 1u : 0u,
@@ -432,7 +496,8 @@ std::shared_ptr<pc_compat::translated_shader_cache::AsyncPsoCompiler> DeviceFast
                         poolTel.cacheLoadWorkers,
                         poolTel.coldCompileWorkers,
                         poolTel.screenWorkers,
-                        poolTel.slowThrottleActive ? 1u : 0u);
+                        poolTel.slowThrottleActive ? 1u : 0u,
+                        menuPrewarmArmed ? 1u : 0u);
                 }
             }
         } catch (...) {
@@ -618,6 +683,8 @@ void DeviceFastState::Shutdown() noexcept
         translatedCompilerDevice = nullptr;
     }
     if (compilerDeviceToStop) {
+        pc_compat::translated_shader_cache::MenuPrewarmCoordinator::Global()
+            .Disarm(compilerDeviceToStop);
         pc_compat::translated_shader_cache::LazyComputePsoRegistry::Global()
             .StopKnownComputePrewarm(compilerDeviceToStop);
     }

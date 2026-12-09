@@ -3,6 +3,7 @@
 #include "../../common/runtime_context.h"
 #include "translated_gfx/translated_gfx_internal.h"
 #include "uma/uma_buffer_refresh.h"
+#include "../translated/menu_pso_prewarm.h"
 #include "../translated/translated_pipeline_library.h"
 #include "../translated/translated_graphics_bridge.h"
 #include "../translated/translated_root_signature_cache.h"
@@ -1642,6 +1643,12 @@ extern "C" HRESULT WINAPI BoxPcXsPrewarmComputeV1(const wchar_t* manifest) noexc
 extern "C" HRESULT WINAPI BoxPcXsPrewarmGraphicsV1(const wchar_t* manifest) noexcept
 {
     return RunHostPrewarm(manifest, true);
+}
+
+extern "C" BOOL WINAPI BoxPcXsIsMenuPrewarmHoldingInputV1() noexcept
+{
+    return pc_compat::translated_shader_cache::MenuPrewarmCoordinator::Global().IsHoldingInput()
+        ? TRUE : FALSE;
 }
 
 HRESULT WINAPI D3D12SerializeVersionedRootSignature(

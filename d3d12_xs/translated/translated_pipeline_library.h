@@ -480,6 +480,8 @@ public:
     [[nodiscard]] bool PriorityPromoteAtLeast(
         const std::wstring& key, PsoCompilePriority minPriority) noexcept;
     void BoostExecutingWorker(const std::wstring& key, bool boostUp) noexcept;
+    void SetMenuPrewarmBoost(bool active) noexcept;
+    [[nodiscard]] bool IsMenuPrewarmBoostActive() const noexcept;
     [[nodiscard]] PsoWorkerPoolTelemetry WorkerPoolTelemetry() const noexcept;
     [[nodiscard]] bool IsSlowThrottleActive() const noexcept;
 
@@ -516,6 +518,7 @@ struct LazyComputeDescriptor {
 struct ComputePrewarmProgress {
     uint64_t queued = 0, outstanding = 0, ready = 0, failed = 0, cancelled = 0;
     uint64_t prefetched = 0, adopted = 0;
+    uint64_t cached = 0, compiled = 0;
 };
 [[nodiscard]] ComputePrewarmProgress SnapshotComputePrewarmProgress() noexcept;
 
@@ -663,7 +666,9 @@ public:
         const PackCache& pack,
         const std::shared_ptr<TranslatedPipelineLibrary>& library,
         const std::shared_ptr<AsyncPsoCompiler>& compiler,
-        uint32_t rejectFeatureMask = kDefaultRejectFeatureMask) noexcept;
+        uint32_t rejectFeatureMask = kDefaultRejectFeatureMask,
+        std::function<void()> onFeederComplete = {},
+        bool allowAllPackBlobWarm = false) noexcept;
     void StopKnownComputePrewarm(ID3D12Device* device = nullptr) noexcept;
     void PromotePrewarmOnBind(const void* titlePsoKey) noexcept;
     [[nodiscard]] std::shared_ptr<const MaterializedComputePso> ResolveOnBind(

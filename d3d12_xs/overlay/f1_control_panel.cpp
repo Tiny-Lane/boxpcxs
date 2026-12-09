@@ -422,7 +422,11 @@ LRESULT CALLBACK F1PanelWndProcThunk(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             }
             if (panel && !IsPanelMutexHeldByCurrentThread(panel)) {
                 const bool isF1Key = (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && (wParam == VK_F1);
-                if (isF1Key || panel->IsPanelOpen()) {
+                const bool isPrewarmSkipKey =
+                    (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && (wParam == 'S') &&
+                    ((::GetKeyState(VK_CONTROL) & 0x8000) != 0) &&
+                    ((::GetKeyState(VK_SHIFT) & 0x8000) != 0);
+                if (isF1Key || isPrewarmSkipKey || panel->IsPanelOpen()) {
                     consumed = panel->OnWindowMessage(hwnd, msg, wParam, lParam);
                 }
             }
@@ -974,9 +978,16 @@ void F1ControlPanel::DetachWindowHook() noexcept
     }
 }
 
-bool F1ControlPanel::PollHotkeysAndShouldRender(HWND hwnd) noexcept
+bool F1ControlPanel::PollHotkeysAndShouldRender(
+    HWND hwnd,
+    bool externalBannerActive,
+    F1PrewarmSkipCallback onSkipPrewarm,
+    void* onSkipPrewarmUserData) noexcept
 {
+    bool invokeSkip = false;
+    bool shouldRender = false;
     try {
+        prewarmSkipActive_.store(externalBannerActive, std::memory_order_release);
         const HWND hooked = hookedHwnd_.load(std::memory_order_acquire);
         bool hwndValid = false;
         if (hwnd != nullptr) {
@@ -987,20 +998,47 @@ bool F1ControlPanel::PollHotkeysAndShouldRender(HWND hwnd) noexcept
                 AttachWindowHook(hwnd);
             }
         }
-        ScopedPanelLock lock(this, mutex_);
-        if (!lock.OwnsLock()) {
-            return panelOpen_.load(std::memory_order_acquire);
+        {
+            ScopedPanelLock lock(this, mutex_);
+            if (!lock.OwnsLock()) {
+                return panelOpen_.load(std::memory_order_acquire) || externalBannerActive;
+            }
+            if (hwndValid) {
+                targetHwnd_ = hwnd;
+            }
+            EnsureConfigLoadedLocked();
+            const HWND activeHooked = hookedHwnd_.load(std::memory_order_acquire);
+            if (activeHooked == nullptr || ::GetForegroundWindow() != activeHooked) {
+                PollHotkeysLocked();
+            }
+            if (externalBannerActive) {
+                if (skipPrewarmRequested_.exchange(false, std::memory_order_acq_rel)) {
+                    invokeSkip = true;
+                } else {
+                    const HWND focusHwnd = targetHwnd_ ? targetHwnd_ : hwnd_;
+                    const bool foreground = IsProcessWindowForeground(focusHwnd);
+                    const bool chordDown = foreground &&
+                        ((::GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0) &&
+                        ((::GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0) &&
+                        ((::GetAsyncKeyState('S') & 0x8000) != 0);
+                    if (chordDown && !skipChordPrevDown_) {
+                        invokeSkip = true;
+                    }
+                    skipChordPrevDown_ = chordDown;
+                }
+            } else {
+                skipPrewarmRequested_.store(false, std::memory_order_relaxed);
+                skipChordPrevDown_ = false;
+            }
+            hotkeysPolledForNextRender_ = true;
+            shouldRender = panelOpen_.load(std::memory_order_acquire) ||
+                           config_.overlayEnabled ||
+                           externalBannerActive;
         }
-        if (hwndValid) {
-            targetHwnd_ = hwnd;
+        if (invokeSkip && onSkipPrewarm) {
+            onSkipPrewarm(onSkipPrewarmUserData);
         }
-        EnsureConfigLoadedLocked();
-        const HWND activeHooked = hookedHwnd_.load(std::memory_order_acquire);
-        if (activeHooked == nullptr || ::GetForegroundWindow() != activeHooked) {
-            PollHotkeysLocked();
-        }
-        hotkeysPolledForNextRender_ = true;
-        return panelOpen_.load(std::memory_order_acquire) || config_.overlayEnabled;
+        return shouldRender;
     } catch (...) {
         return false;
     }
@@ -1244,6 +1282,17 @@ bool F1ControlPanel::OnWindowMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                     RefreshLiveStatusLocked(true);
                 }
             }
+        }
+        return true;
+    }
+
+    if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && wParam == 'S' &&
+        prewarmSkipActive_.load(std::memory_order_acquire) &&
+        ((::GetKeyState(VK_CONTROL) & 0x8000) != 0) &&
+        ((::GetKeyState(VK_SHIFT) & 0x8000) != 0)) {
+        const bool isRepeat = (static_cast<uint64_t>(lParam) & (1ULL << 30u)) != 0u;
+        if (!isRepeat) {
+            skipPrewarmRequested_.store(true, std::memory_order_release);
         }
         return true;
     }
@@ -1843,6 +1892,100 @@ void F1ControlPanel::DrawCompactOverlayLocked(UINT width, UINT height,
     }
 }
 
+void F1ControlPanel::DrawMenuPrewarmBannerLocked(UINT width, UINT height,
+                                                 const F1PanelFrameData& data) noexcept
+{
+    if (!data.prewarm.active) {
+        return;
+    }
+    (void)height;
+
+    bool windowBegan = false;
+    try {
+        const float uiScale = ComputeOverlayUiScale(width, height);
+        const float bannerWidth = std::clamp(440.0f * uiScale, 300.0f, static_cast<float>(width) * 0.80f);
+        ImGui::SetNextWindowPos(
+            ImVec2(static_cast<float>(width) * 0.5f, 16.0f * uiScale),
+            ImGuiCond_Always,
+            ImVec2(0.5f, 0.0f));
+        ImGui::SetNextWindowSize(ImVec2(bannerWidth, 0.0f), ImGuiCond_Always);
+        ImGui::SetNextWindowBgAlpha(0.84f);
+        constexpr ImGuiWindowFlags kBannerFlags =
+            ImGuiWindowFlags_NoDecoration |
+            ImGuiWindowFlags_AlwaysAutoResize |
+            ImGuiWindowFlags_NoSavedSettings |
+            ImGuiWindowFlags_NoFocusOnAppearing |
+            ImGuiWindowFlags_NoNav |
+            ImGuiWindowFlags_NoMove |
+            ImGuiWindowFlags_NoInputs;
+
+        windowBegan = true;
+        if (!ImGui::Begin("##pc_compat_menu_prewarm_banner", nullptr, kBannerFlags)) {
+            ImGui::End();
+            return;
+        }
+
+        const uint64_t total = data.prewarm.total;
+        const uint64_t done = (total > 0ull) ? (std::min)(data.prewarm.done, total) : data.prewarm.done;
+        const float frac = (total > 0ull)
+            ? std::clamp(static_cast<float>(done) / static_cast<float>(total), 0.0f, 1.0f)
+            : 0.0f;
+        const int pct = static_cast<int>(std::lround(frac * 100.0f));
+
+        const char* heading = data.prewarm.loadingCache
+            ? "Loading Cached Shaders..."
+            : "Compiling Shaders...";
+        char countBuf[64]{};
+        std::snprintf(countBuf, sizeof(countBuf), "%llu / %llu (%d%%)",
+                      static_cast<unsigned long long>(done),
+                      static_cast<unsigned long long>(total),
+                      pct);
+
+        ImGui::TextColored(ImVec4(0.42f, 0.92f, 1.00f, 1.00f), "%s", heading);
+        const float countW = ImGui::CalcTextSize(countBuf).x;
+        const float rightX = ImGui::GetWindowContentRegionMax().x - countW;
+        if (rightX > ImGui::GetCursorPosX()) {
+            ImGui::SameLine(rightX);
+        } else {
+            ImGui::SameLine();
+        }
+        ImGui::Text("%s", countBuf);
+
+        ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.32f, 0.78f, 1.00f, 0.95f));
+        ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.11f, 0.16f, 0.22f, 0.90f));
+        ImGui::ProgressBar(frac, ImVec2(-1.0f, 7.0f * uiScale), "");
+        ImGui::PopStyleColor(2);
+
+        const double sec = static_cast<double>(data.prewarm.elapsedMs) / 1000.0;
+        if (data.prewarm.holdingInput) {
+            ImGui::TextDisabled(
+                "CS %llu/%llu  |  GFX %llu/%llu  |  %.1fs  |  Ctrl+Shift+S: Skip",
+                static_cast<unsigned long long>(data.prewarm.csDone),
+                static_cast<unsigned long long>(data.prewarm.csTotal),
+                static_cast<unsigned long long>(data.prewarm.gfxDone),
+                static_cast<unsigned long long>(data.prewarm.gfxTotal),
+                sec);
+        } else {
+            ImGui::TextDisabled(
+                "Background Warmup: CS %llu/%llu  |  GFX %llu/%llu",
+                static_cast<unsigned long long>(data.prewarm.csDone),
+                static_cast<unsigned long long>(data.prewarm.csTotal),
+                static_cast<unsigned long long>(data.prewarm.gfxDone),
+                static_cast<unsigned long long>(data.prewarm.gfxTotal));
+        }
+
+        ImGui::End();
+        windowBegan = false;
+    } catch (...) {
+        if (windowBegan) {
+            try {
+                ImGui::End();
+            } catch (...) {
+            }
+        }
+    }
+}
+
 void F1ControlPanel::DrawControlPanelLocked(UINT width, UINT height,
                                             const F1PanelFrameData& data) noexcept
 {
@@ -2026,6 +2169,18 @@ void F1ControlPanel::DrawControlPanelLocked(UINT width, UINT height,
             lastSaveTickMs_ = ::GetTickCount64();
         }
 
+        if (data.prewarm.holdingInput && data.onSkipPrewarm != nullptr) {
+            ImGui::Separator();
+            ImGui::TextColored(
+                ImVec4(0.45f, 0.92f, 1.00f, 1.00f),
+                "Startup Shader Prewarm (%llu / %llu)",
+                static_cast<unsigned long long>(data.prewarm.done),
+                static_cast<unsigned long long>(data.prewarm.total));
+            if (ImGui::Button("Skip Prewarm (Continue in Background)")) {
+                data.onSkipPrewarm(data.onSkipPrewarmUserData);
+            }
+        }
+
         // Compact footer status line.
         ImGui::Separator();
         const uint64_t nowMs = ::GetTickCount64();
@@ -2086,10 +2241,11 @@ HRESULT F1ControlPanel::Render(ID3D12Device* device,
 
     const bool isPanelOpen = panelOpen_.load(std::memory_order_acquire);
     const bool needOverlay = config_.overlayEnabled;
+    const bool needPrewarmBanner = data.prewarm.active;
 
-    // Strict zero-overhead early exit when both F1 panel and compact HUD are disabled:
-    // zero GPU work, zero ImGui frame setup, zero vertex uploads, zero draw calls.
-    if (!isPanelOpen && !needOverlay) {
+    // Strict zero-overhead early exit when F1 panel, compact HUD, and prewarm banner
+    // are all inactive: zero GPU work, zero ImGui frame setup, zero vertex uploads, zero draw calls.
+    if (!isPanelOpen && !needOverlay && !needPrewarmBanner) {
         return S_OK;
     }
 
@@ -2185,6 +2341,9 @@ HRESULT F1ControlPanel::Render(ID3D12Device* device,
     try {
         if (needOverlay) {
             DrawCompactOverlayLocked(width, height, data);
+        }
+        if (needPrewarmBanner) {
+            DrawMenuPrewarmBannerLocked(width, height, data);
         }
         if (isPanelOpen) {
             DrawControlPanelLocked(width, height, data);

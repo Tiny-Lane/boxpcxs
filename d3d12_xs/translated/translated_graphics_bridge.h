@@ -532,6 +532,8 @@ struct GraphicsPrewarmProgress {
     // (for example shader not in the active pack, hostPipelineIdentity mismatch,
     // or unsupported device feature). Never counted as ready or failed.
     uint64_t stale = 0;
+    uint64_t cached = 0;
+    uint64_t compiled = 0;
 };
 [[nodiscard]] GraphicsPrewarmProgress SnapshotGraphicsPrewarmProgress() noexcept;
 
@@ -624,10 +626,14 @@ public:
 
     // Start the captured-use history on the same device and compiler used
     // by normal draws. Stop the feeder before shutting down the compiler.
+    // Pass blobWarmMode=true during startup menu prewarm to validate/populate
+    // .psolib without retaining transient DXIL templates or COM PSOs in RAM.
     void StartKnownPrewarm(ID3D12Device* device,
         const translated_shader_cache::PackCache& pack,
         const std::shared_ptr<translated_shader_cache::TranslatedPipelineLibrary>& library,
-        const std::shared_ptr<translated_shader_cache::AsyncPsoCompiler>& compiler) noexcept;
+        const std::shared_ptr<translated_shader_cache::AsyncPsoCompiler>& compiler,
+        bool blobWarmMode = false,
+        std::function<void()> onFeederComplete = {}) noexcept;
     void StopKnownPrewarm() noexcept;
     void ClearTemplateCache() noexcept;
     void TrimIdleTemplateCache(uint64_t nowMs, bool force = false) noexcept;

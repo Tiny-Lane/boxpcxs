@@ -7,3 +7,4 @@ EXPORTS
     BoxPcXsPrewarmComputeV1
     BoxPcXsPrewarmGraphicsV1
     BoxPcXsHwRtQueryApiV1
+    BoxPcXsIsMenuPrewarmHoldingInputV1

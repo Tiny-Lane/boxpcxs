@@ -9,6 +9,7 @@
 #include "../memory/scarlett_texture_readback.h"
 #include "../memory/scarlett_translated_page_directory.h"
 #include "../translated/graphics_warm_record.h"
+#include "../translated/menu_pso_prewarm.h"
 #include "../translated/translated_depth_plane_blit.h"
 #include "../translated/translated_graphics_bridge.h"
 #include "../translated/translated_indirect_clamp.h"
@@ -1010,14 +1011,28 @@ private:
                 const auto stats = pack.FormatTelemetryLine();
                 const auto prewarm = pc_compat::translated_shader_cache::SnapshotComputePrewarmProgress();
                 appendFmt(std::snprintf(line, sizeof(line),
-                    "[pc_compat][compute_prewarm] queued=%llu outstanding=%llu ready=%llu failed=%llu cancelled=%llu prefetched=%llu adopted=%llu\n",
+                    "[pc_compat][compute_prewarm] queued=%llu outstanding=%llu ready=%llu failed=%llu cancelled=%llu prefetched=%llu adopted=%llu cached=%llu compiled=%llu\n",
                     ull(prewarm.queued), ull(prewarm.outstanding), ull(prewarm.ready), ull(prewarm.failed),
-                    ull(prewarm.cancelled), ull(prewarm.prefetched), ull(prewarm.adopted)));
+                    ull(prewarm.cancelled), ull(prewarm.prefetched), ull(prewarm.adopted),
+                    ull(prewarm.cached), ull(prewarm.compiled)));
                 const auto gfxPrewarm = pc_compat::translated_gfx::SnapshotGraphicsPrewarmProgress();
                 appendFmt(std::snprintf(line, sizeof(line),
-                    "[pc_compat][graphics_prewarm] queued=%llu outstanding=%llu ready=%llu failed=%llu stale=%llu cancelled=%llu\n",
+                    "[pc_compat][graphics_prewarm] queued=%llu outstanding=%llu ready=%llu failed=%llu stale=%llu cancelled=%llu cached=%llu compiled=%llu\n",
                     ull(gfxPrewarm.queued), ull(gfxPrewarm.outstanding), ull(gfxPrewarm.ready),
-                    ull(gfxPrewarm.failed), ull(gfxPrewarm.stale), ull(gfxPrewarm.cancelled)));
+                    ull(gfxPrewarm.failed), ull(gfxPrewarm.stale), ull(gfxPrewarm.cancelled),
+                    ull(gfxPrewarm.cached), ull(gfxPrewarm.compiled)));
+                const auto menuPrewarm = pc_compat::translated_shader_cache::MenuPrewarmCoordinator::Global().Snapshot();
+                appendFmt(std::snprintf(line, sizeof(line),
+                    "[pc_compat][menu_prewarm] state=%s reason=%s hold=%u csDone=%llu csTotal=%llu "
+                    "gfxDone=%llu gfxTotal=%llu cached=%llu compiled=%llu failed=%llu stale=%llu elapsedMs=%llu\n",
+                    pc_compat::translated_shader_cache::MenuPrewarmStateName(menuPrewarm.state),
+                    pc_compat::translated_shader_cache::MenuPrewarmReleaseReasonName(menuPrewarm.releaseReason),
+                    menuPrewarm.holdingInput ? 1u : 0u,
+                    ull(menuPrewarm.computeCompleted), ull(menuPrewarm.computeQueued),
+                    ull(menuPrewarm.graphicsCompleted), ull(menuPrewarm.graphicsQueued),
+                    ull(menuPrewarm.cachedCount), ull(menuPrewarm.compiledCount),
+                    ull(menuPrewarm.failedCount), ull(menuPrewarm.staleCount),
+                    ull(menuPrewarm.elapsedMs)));
                 pc_compat::translated_shader_cache::PipelineLibraryTelemetry libTel{};
                 pc_compat::translated_shader_cache::PsoWorkerPoolTelemetry poolTel{};
                 if (pc_compat::translated_shader_cache::SnapshotPrimaryPsoTelemetry(libTel, poolTel)) {

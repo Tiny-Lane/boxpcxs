@@ -1655,6 +1655,8 @@ std::atomic<uint64_t> g_gfxPrewarmReady{0u};
 std::atomic<uint64_t> g_gfxPrewarmFailed{0u};
 std::atomic<uint64_t> g_gfxPrewarmCancelled{0u};
 std::atomic<uint64_t> g_gfxPrewarmStale{0u};
+std::atomic<uint64_t> g_gfxPrewarmCached{0u};
+std::atomic<uint64_t> g_gfxPrewarmCompiled{0u};
 
 void SanitizeDepthStencilOp(D3D12_DEPTH_STENCILOP_DESC& op) noexcept
 {
@@ -2074,6 +2076,12 @@ void SanitizeBaseGraphicsDesc(
 struct GraphicsTemplateStore {
     static constexpr size_t kShardCount = 32u;
     static constexpr size_t kMaxTemplatesPerShard = 256u; // 8,192 total templates across 32 shards.
+    size_t maxPerShard = kMaxTemplatesPerShard;
+
+    explicit GraphicsTemplateStore(size_t maxEntriesPerShard = kMaxTemplatesPerShard) noexcept
+        : maxPerShard(maxEntriesPerShard > 0u ? maxEntriesPerShard : 1u)
+    {
+    }
 
 #ifdef _MSC_VER
 #pragma warning(push)
@@ -2130,7 +2138,7 @@ struct GraphicsTemplateStore {
             return nullptr;
         }
         auto candidate = std::make_shared<const cache::PackCache::PreparedGraphicsTemplate>(std::move(raw));
-        if (shard.entries.size() >= kMaxTemplatesPerShard) {
+        if (shard.entries.size() >= maxPerShard) {
             shard.entries.clear();
         }
         const auto [it, inserted] = shard.entries.try_emplace(key, std::move(candidate));
@@ -2478,11 +2486,17 @@ void RecordKnownGraphicsPrewarmOutcome(
     uint64_t jobKey,
     HRESULT result,
     bool hasPso,
-    bool staleRecord) noexcept
+    bool staleRecord,
+    bool loadedFromCache = false) noexcept
 {
     g_gfxPrewarmOutstanding.fetch_sub(1u, std::memory_order_relaxed);
     if (SUCCEEDED(result) && hasPso) {
         g_gfxPrewarmReady.fetch_add(1u, std::memory_order_relaxed);
+        if (loadedFromCache) {
+            g_gfxPrewarmCached.fetch_add(1u, std::memory_order_relaxed);
+        } else {
+            g_gfxPrewarmCompiled.fetch_add(1u, std::memory_order_relaxed);
+        }
     } else if (cache::IsRetryablePsoCompileFailure(result)) {
         g_gfxPrewarmCancelled.fetch_add(1u, std::memory_order_relaxed);
     } else if (staleRecord) {
@@ -3145,56 +3159,148 @@ GraphicsPrewarmProgress SnapshotGraphicsPrewarmProgress() noexcept
         g_gfxPrewarmFailed.load(std::memory_order_relaxed),
         g_gfxPrewarmCancelled.load(std::memory_order_relaxed),
         g_gfxPrewarmStale.load(std::memory_order_relaxed),
+        g_gfxPrewarmCached.load(std::memory_order_relaxed),
+        g_gfxPrewarmCompiled.load(std::memory_order_relaxed),
     };
 }
 
 void LazyGraphicsPsoMaterializer::StartKnownPrewarm(
     ID3D12Device* device, const cache::PackCache& pack,
     const std::shared_ptr<cache::TranslatedPipelineLibrary>& library,
-    const std::shared_ptr<cache::AsyncPsoCompiler>& compiler) noexcept
+    const std::shared_ptr<cache::AsyncPsoCompiler>& compiler,
+    bool blobWarmMode,
+    std::function<void()> onFeederComplete) noexcept
 try
 {
+    auto notifyDoneNow = [&]() noexcept {
+        if (onFeederComplete) {
+            try {
+                onFeederComplete();
+            } catch (...) {
+            }
+        }
+    };
     if (!device || !pack.IsLoaded() || !library || !compiler ||
-        impl_->knownPrewarm.joinable()) return;
-    // When the on-disk .psolib is already warm, on-demand LoadGraphicsPipeline
-    // hits take <1ms without retaining 1,100+ uncompressed DXIL templates and
-    // eager driver PSO objects in private commit across ui_menu -> 3D gameplay.
+        impl_->knownPrewarm.joinable()) {
+        notifyDoneNow();
+        return;
+    }
+    // When menu prewarm blob-warm mode is off and the on-disk .psolib is already
+    // warm, on-demand LoadGraphicsPipeline hits take <1ms without retaining 1,100+
+    // uncompressed DXIL templates and eager driver PSO objects in private commit.
     wchar_t warmPrewarmFlag[4]{};
     const DWORD warmPrewarmLen = GetEnvironmentVariableW(
         L"PC_COMPAT_D3D12_GFX_WARM_PREWARM", warmPrewarmFlag, 4u);
     const bool forceWarmPrewarm = warmPrewarmLen == 1u && warmPrewarmFlag[0] == L'1';
-    if (library->IsWarmLibrary() && !forceWarmPrewarm) {
+    if (!blobWarmMode && library->IsWarmLibrary() && !forceWarmPrewarm) {
+        notifyDoneNow();
         return;
     }
-    auto templateStore = impl_->templateStore;
-    // All these records came from real demand. Unlike eager creation of
-    // every title PSO, no speculative shader combinations are generated.
-    // Enumerate rapidly on the feeder and dispatch every .gpr to the dedicated
-    // parallel CacheLoad worker lane via SubmitPhased so warm libraries
-    // populate the 128-shard dedup table before 3D entry without blocking on
-    // single-threaded file/DXIL preparation or cold-compile throttling.
+    // In blob-warm mode, use a compact transient template store scoped to this
+    // sweep (max 4 entries per shard = 128 total) so zero DXIL templates remain
+    // pinned in impl_->templateStore after prewarm finishes.
+    auto templateStore = blobWarmMode
+        ? std::make_shared<GraphicsTemplateStore>(4u)
+        : impl_->templateStore;
     impl_->knownPrewarm = std::jthread(
         [templateStore = std::move(templateStore),
-         device = ComPtr<ID3D12Device>(device), &pack, library, compiler](std::stop_token stop) {
+         device = ComPtr<ID3D12Device>(device), &pack, library, compiler,
+         blobWarmMode, onFeederComplete = std::move(onFeederComplete)](std::stop_token stop) {
+        struct FeederDoneGuard {
+            std::function<void()> fn;
+            ~FeederDoneGuard()
+            {
+                if (fn) {
+                    try {
+                        fn();
+                    } catch (...) {
+                    }
+                }
+            }
+        } doneGuard{std::move(onFeederComplete)};
         try {
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            // Strictly require a non-zero pack fingerprint so cold/invalid packs
+            // never scan flat warm_graphics_v1/*.gpr directories.
+            if (pack.PackFingerprint() == 0ull) {
+                return;
+            }
             const auto baseCacheDir = library->Path().parent_path();
             const auto packDirectory = GraphicsWarmDirectoryForPack(baseCacheDir, pack);
+            struct GprPrewarmEntry {
+                std::filesystem::path path;
+                bool crossPackRebind = false;
+            };
+            auto normalizeStem = [](const std::filesystem::path& p) -> std::wstring {
+                std::wstring stem = p.stem().wstring();
+                for (wchar_t& ch : stem) {
+                    if (ch >= L'A' && ch <= L'Z') {
+                        ch = static_cast<wchar_t>(ch - L'A' + L'a');
+                    }
+                }
+                return stem;
+            };
             std::error_code error;
-            std::vector<std::filesystem::path> entries;
+            std::vector<GprPrewarmEntry> entries;
+            std::unordered_set<std::wstring> seenStems;
             for (std::filesystem::directory_iterator it(packDirectory, error), end;
                  !error && it != end; it.increment(error)) {
                 if (stop.stop_requested()) return;
                 if (it->path().extension() == L".gpr") {
-                    entries.push_back(it->path());
+                    if (seenStems.insert(normalizeStem(it->path())).second) {
+                        entries.push_back({it->path(), false});
+                    }
                 }
             }
-            // Stable order, independent of the filesystem's enumeration.
-            std::sort(entries.begin(), entries.end());
+            // Optional explicit cross-pack .gpr source migration: always merge any .gpr
+            // recipes present in PC_COMPAT_D3D12_MENU_PREWARM_GPR_SOURCE_DIR whose stem
+            // is not yet in packDirectory so interrupted/partial menu prewarm sessions
+            // resume cleanly to 100% completion (never guesses across directories by mtime).
+            {
+                const DWORD srcReq = GetEnvironmentVariableW(
+                    L"PC_COMPAT_D3D12_MENU_PREWARM_GPR_SOURCE_DIR", nullptr, 0u);
+                if (srcReq > 1u && srcReq <= 32768u) {
+                    std::wstring srcBuf(srcReq, L'\0');
+                    const DWORD srcGot = GetEnvironmentVariableW(
+                        L"PC_COMPAT_D3D12_MENU_PREWARM_GPR_SOURCE_DIR", srcBuf.data(), srcReq);
+                    if (srcGot > 0u && srcGot < srcReq) {
+                        srcBuf.resize(srcGot);
+                        std::error_code srcEc;
+                        const auto srcDir = pc_compat::ExtendedWin32FilePath(
+                            std::filesystem::path(srcBuf), srcEc);
+                        if (!srcEc) {
+                            std::error_code eqEc;
+                            const bool sameDir =
+                                std::filesystem::equivalent(srcDir, packDirectory, eqEc) && !eqEc;
+                            if (!sameDir) {
+                                for (std::filesystem::directory_iterator it(srcDir, srcEc), end;
+                                     !srcEc && it != end; it.increment(srcEc)) {
+                                    if (stop.stop_requested()) return;
+                                    if (it->path().extension() == L".gpr") {
+                                        if (seenStems.insert(normalizeStem(it->path())).second) {
+                                            entries.push_back({it->path(), true});
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Stable order: active-pack recipes first, then cross-pack recipes to migrate.
+            std::sort(entries.begin(), entries.end(),
+                      [](const GprPrewarmEntry& a, const GprPrewarmEntry& b) {
+                          if (a.crossPackRebind != b.crossPackRebind) {
+                              return !a.crossPackRebind;
+                          }
+                          return a.path < b.path;
+                      });
             const std::weak_ptr<GraphicsTemplateStore> weakStore =
                 templateStore;
             constexpr uint64_t kMaxPrewarmInFlight = 256u;
-            for (const auto& path : entries) {
+            for (const auto& item : entries) {
+                const auto& path = item.path;
+                const bool allowCrossPackRebind = item.crossPackRebind;
                 while (!stop.stop_requested() &&
                        g_gfxPrewarmOutstanding.load(std::memory_order_relaxed) >= kMaxPrewarmInFlight) {
                     Sleep(2u);
@@ -3212,13 +3318,16 @@ try
                 library->NotePrewarmSubmitted();
 
                 auto target = std::make_shared<GraphicsReplay>();
+                std::shared_ptr<GraphicsTemplateStore> pinnedTransientStore =
+                    blobWarmMode ? templateStore : nullptr;
                 cache::PsoBuildPhaseCallbacks phases = MakeGraphicsReplayPhases(
                     target,
                     device,
                     library,
-                    [path, target, weakStore, device, &pack, library](
+                    [path, target, weakStore, pinnedTransientStore, device, &pack, library,
+                     allowCrossPackRebind](
                         cache::TranslatedPipelineLibrary* activeLib) -> HRESULT {
-                        auto store = weakStore.lock();
+                        auto store = pinnedTransientStore ? pinnedTransientStore : weakStore.lock();
                         if (!store) {
                             return HRESULT_FROM_WIN32(ERROR_SHUTDOWN_IN_PROGRESS);
                         }
@@ -3232,16 +3341,33 @@ try
                         auto tmpl = store->GetOrPrepareTemplate(device.Get(), pack, target->spec);
                         prepHr = BindGraphicsReplay(
                             device.Get(), *target, pack, std::move(tmpl),
-                            activeLib ? activeLib : library.get());
+                            activeLib ? activeLib : library.get(), allowCrossPackRebind);
                         if (FAILED(prepHr) && IsStaleGraphicsReplayBindHr(prepHr)) {
                             target->staleRecord = true;
                         }
                         return prepHr;
                     },
-                    [target, library, jobKey](
-                        HRESULT result, ComPtr<ID3D12PipelineState> pso, bool, bool) {
+                    [target, library, jobKey, &pack, baseCacheDir, blobWarmMode, allowCrossPackRebind](
+                        HRESULT result, ComPtr<ID3D12PipelineState> pso,
+                        bool loadedFromCache, bool) {
+                        const bool hasPso = (pso != nullptr);
+                        if (SUCCEEDED(result) && hasPso && allowCrossPackRebind &&
+                            !baseCacheDir.empty() && target->prepared.tmpl &&
+                            target->prepared.tmpl->basePlanTemplate) {
+                            RecordGraphicsWarmStateToCacheDir(
+                                baseCacheDir, pack, target->spec,
+                                *target->prepared.tmpl->basePlanTemplate,
+                                target->prepared.desc, target->prepared.depthStencil,
+                                target->record.rect, target->prepared.rectListGsSignatureHash);
+                        }
+                        // Release temporary PSO and prepared DXIL/template immediately
+                        // so blob-warming never inflates steady-state private commit.
+                        pso.Reset();
+                        if (blobWarmMode) {
+                            target->prepared = {};
+                        }
                         RecordKnownGraphicsPrewarmOutcome(
-                            library.get(), jobKey, result, pso != nullptr, target->staleRecord);
+                            library.get(), jobKey, result, hasPso, target->staleRecord, loadedFromCache);
                     },
                     /*elapsedMsOut=*/nullptr,
                     /*emitSyncDiag=*/true,
@@ -3255,15 +3381,25 @@ try
                 const HRESULT hr = compiler->SubmitPhased(
                     std::move(prewarmKey), std::move(phases), execOpts);
                 if (FAILED(hr)) {
-                    RecordKnownGraphicsPrewarmOutcome(library.get(), jobKey, hr, false, false);
+                    RecordKnownGraphicsPrewarmOutcome(library.get(), jobKey, hr, false, false, false);
                 }
+            }
+            if (blobWarmMode && templateStore) {
+                templateStore->Clear();
             }
         } catch (...) {
             // A failed history scan must not stop the title or certify a PSO.
         }
     });
 }
-catch (...) {}
+catch (...) {
+    if (onFeederComplete) {
+        try {
+            onFeederComplete();
+        } catch (...) {
+        }
+    }
+}
 
 void LazyGraphicsPsoMaterializer::StopKnownPrewarm() noexcept
 {

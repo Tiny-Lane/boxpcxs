@@ -15,6 +15,7 @@
 #include "test_common_runner.h"
 #include "tests/fixtures/guard_clock_fixture.h"
 #include "translated/graphics_warm_record.h"
+#include "translated/menu_pso_prewarm.h"
 #include "translated/translated_pipeline_library.h"
 #include "translated/translated_pso_internal.h"
 #include "translated/translated_root_signature_cache.h"
@@ -4322,6 +4323,340 @@ bool CheckPsoLruProviderLifetimeAndDynamicConfig()
 
 } // namespace
 
+bool CheckMenuPsoPrewarmCoordinatorAndBoost(ID3D12Device* device, const std::vector<uint8_t>& csBytecode)
+{
+    struct ScopedEnv {
+        const wchar_t* name;
+        bool hadPrior = false;
+        std::wstring prior;
+        ScopedEnv(const wchar_t* n, const wchar_t* val) : name(n)
+        {
+            wchar_t buf[128]{};
+            const DWORD len = GetEnvironmentVariableW(n, buf, static_cast<DWORD>(std::size(buf)));
+            if (len > 0u && len < std::size(buf)) {
+                hadPrior = true;
+                prior.assign(buf, len);
+            }
+            SetEnvironmentVariableW(n, val);
+        }
+        ~ScopedEnv()
+        {
+            SetEnvironmentVariableW(name, hadPrior ? prior.c_str() : nullptr);
+        }
+    };
+
+    auto waitUntil = [](auto&& pred, uint32_t maxMs) -> bool {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(maxMs);
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (pred()) {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return pred();
+    };
+
+    // 1. Config INI round-trip & *_test.exe auto-OFF contract.
+    {
+        pc_compat::RuntimeConfig cfg{};
+        cfg.menuPrewarmMode = pc_compat::MenuPrewarmMode::ColdOnly;
+        const std::string ini = pc_compat::SerializeConfigIni(cfg);
+        pc_compat::RuntimeConfig parsed{};
+        pc_compat::ParseConfigIni(ini, parsed);
+        if (parsed.menuPrewarmMode != pc_compat::MenuPrewarmMode::ColdOnly) {
+            std::fprintf(stderr, "FAIL: MenuPrewarmMode INI round-trip failed\n");
+            return false;
+        }
+        ScopedEnv unsetMenu(L"PC_COMPAT_D3D12_MENU_PREWARM", nullptr);
+        const auto autoOpts = ResolveMenuPrewarmOptionsFromEnv(/*warmLibrary=*/false);
+        if (!autoOpts.isTestProcess || autoOpts.mode != pc_compat::MenuPrewarmMode::Off) {
+            std::fprintf(stderr, "FAIL: *_test.exe must auto-disable MenuPrewarm when env unset\n");
+            return false;
+        }
+        ScopedEnv forceOn(L"PC_COMPAT_D3D12_MENU_PREWARM", L"1");
+        const auto forcedOpts = ResolveMenuPrewarmOptionsFromEnv(/*warmLibrary=*/false);
+        if (forcedOpts.mode != pc_compat::MenuPrewarmMode::On || !forcedOpts.explicitModeOverride) {
+            std::fprintf(stderr, "FAIL: explicit PC_COMPAT_D3D12_MENU_PREWARM=1 override failed\n");
+            return false;
+        }
+    }
+
+    TempDirGuard tempDir;
+    auto lib = std::make_shared<TranslatedPipelineLibrary>(device, tempDir.path, 0u, 0u, false);
+    if (FAILED(lib->Status())) {
+        std::fprintf(stderr, "FAIL: MenuPrewarm test library init failed\n");
+        return false;
+    }
+    auto compiler = std::make_shared<AsyncPsoCompiler>(lib, 2u);
+    MenuPrewarmCoordinator coord;
+
+    // 2. ColdOnly on warm library skips immediately without holding.
+    {
+        MenuPrewarmOptions opts{};
+        opts.mode = pc_compat::MenuPrewarmMode::ColdOnly;
+        opts.warmLibrary = true;
+        const bool armed = coord.Arm(device, opts, compiler, [] { return MenuPrewarmRawProgress{}; });
+        const auto snap = coord.Snapshot();
+        if (armed || coord.IsHoldingInput() ||
+            snap.state != MenuPrewarmState::Released ||
+            snap.releaseReason != MenuPrewarmReleaseReason::WarmFastSkipped) {
+            std::fprintf(stderr, "FAIL: ColdOnly on warm library did not skip cleanly\n");
+            (void)compiler->Shutdown();
+            return false;
+        }
+    }
+
+    // 3. Armed -> Holding -> Settling -> Drained + compiler boost toggle + end-of-hold callback.
+    {
+        std::mutex progMutex;
+        MenuPrewarmRawProgress mockProg{};
+        mockProg.computeQueued = 2u;
+        mockProg.computeOutstanding = 2u;
+
+        std::atomic<uint32_t> endOfHoldCalls{0u};
+        std::atomic<uint64_t> endOfHoldCompiled{0u};
+        MenuPrewarmOptions opts{};
+        opts.mode = pc_compat::MenuPrewarmMode::On;
+        opts.settleMs = 60ull;
+        opts.timeoutMs = 5000ull;
+        opts.stallTimeoutMs = 5000ull;
+        opts.pollIntervalMs = 10ull;
+
+        const bool armed = coord.Arm(
+            device, opts, compiler,
+            [&]() {
+                const std::lock_guard lock(progMutex);
+                return mockProg;
+            },
+            [&](MenuPrewarmReleaseReason reason, uint64_t compiledCount) {
+                if (reason == MenuPrewarmReleaseReason::Drained) {
+                    endOfHoldCalls.fetch_add(1u, std::memory_order_relaxed);
+                    endOfHoldCompiled.store(compiledCount, std::memory_order_relaxed);
+                }
+            });
+        if (!armed) {
+            std::fprintf(stderr, "FAIL: MenuPrewarmCoordinator::Arm returned false\n");
+            (void)compiler->Shutdown();
+            return false;
+        }
+        if (!waitUntil([&] { return coord.IsHoldingInput() && compiler->IsMenuPrewarmBoostActive(); }, 1000u)) {
+            std::fprintf(stderr, "FAIL: MenuPrewarmCoordinator did not enter Holding + boost\n");
+            coord.Disarm();
+            (void)compiler->Shutdown();
+            return false;
+        }
+        if (!coord.ShouldShowBanner()) {
+            std::fprintf(stderr, "FAIL: MenuPrewarmCoordinator banner inactive while Holding\n");
+            coord.Disarm();
+            (void)compiler->Shutdown();
+            return false;
+        }
+        {
+            const std::lock_guard lock(progMutex);
+            mockProg.computeOutstanding = 0u;
+            mockProg.computeReady = 2u;
+            mockProg.computeCompiled = 1u;
+            mockProg.computeCached = 1u;
+        }
+        coord.NotifyFeederFinished(false);
+        coord.NotifyFeederFinished(true);
+        if (!waitUntil([&] {
+                return !coord.IsHoldingInput() &&
+                    coord.Snapshot().state == MenuPrewarmState::Released &&
+                    endOfHoldCalls.load(std::memory_order_relaxed) == 1u;
+            }, 2000u)) {
+            std::fprintf(stderr, "FAIL: MenuPrewarmCoordinator did not drain cleanly\n");
+            coord.Disarm();
+            (void)compiler->Shutdown();
+            return false;
+        }
+        const auto snap = coord.Snapshot();
+        if (snap.releaseReason != MenuPrewarmReleaseReason::Drained ||
+            compiler->IsMenuPrewarmBoostActive() ||
+            coord.ShouldShowBanner() ||
+            endOfHoldCompiled.load(std::memory_order_relaxed) != 1ull) {
+            std::fprintf(stderr, "FAIL: MenuPrewarmCoordinator drain state/boost mismatch\n");
+            coord.Disarm();
+            (void)compiler->Shutdown();
+            return false;
+        }
+    }
+
+    // 4. NotifyPresent(is3d=true) failsafe releases immediately.
+    {
+        MenuPrewarmRawProgress stuck{};
+        stuck.graphicsQueued = 5u;
+        stuck.graphicsOutstanding = 5u;
+        MenuPrewarmOptions opts{};
+        opts.mode = pc_compat::MenuPrewarmMode::On;
+        opts.settleMs = 500ull;
+        opts.timeoutMs = 10000ull;
+        opts.stallTimeoutMs = 10000ull;
+        opts.pollIntervalMs = 10ull;
+        (void)coord.Arm(device, opts, compiler, [&] { return stuck; });
+        if (!waitUntil([&] { return coord.IsHoldingInput(); }, 1000u)) {
+            std::fprintf(stderr, "FAIL: 3D failsafe test did not enter Holding\n");
+            coord.Disarm();
+            (void)compiler->Shutdown();
+            return false;
+        }
+        coord.NotifyPresent(/*is3dFrame=*/true);
+        if (coord.IsHoldingInput() ||
+            !waitUntil([&] { return coord.Snapshot().releaseReason == MenuPrewarmReleaseReason::Entered3d; }, 1000u)) {
+            std::fprintf(stderr, "FAIL: NotifyPresent(true) did not release MenuPrewarm immediately\n");
+            coord.Disarm();
+            (void)compiler->Shutdown();
+            return false;
+        }
+    }
+
+    // 5. RequestUserSkip() releases immediately.
+    {
+        MenuPrewarmRawProgress stuck{};
+        stuck.computeQueued = 3u;
+        stuck.computeOutstanding = 3u;
+        MenuPrewarmOptions opts{};
+        opts.mode = pc_compat::MenuPrewarmMode::On;
+        opts.timeoutMs = 10000ull;
+        opts.stallTimeoutMs = 10000ull;
+        opts.pollIntervalMs = 10ull;
+        (void)coord.Arm(device, opts, compiler, [&] { return stuck; });
+        if (!waitUntil([&] { return coord.IsHoldingInput(); }, 1000u)) {
+            std::fprintf(stderr, "FAIL: UserSkip test did not enter Holding\n");
+            coord.Disarm();
+            (void)compiler->Shutdown();
+            return false;
+        }
+        coord.RequestUserSkip();
+        if (coord.IsHoldingInput() ||
+            !waitUntil([&] { return coord.Snapshot().releaseReason == MenuPrewarmReleaseReason::UserSkip; }, 1000u)) {
+            std::fprintf(stderr, "FAIL: RequestUserSkip() did not release MenuPrewarm immediately\n");
+            coord.Disarm();
+            (void)compiler->Shutdown();
+            return false;
+        }
+    }
+
+    // 6. Timeout and Stall watchdogs release cleanly.
+    {
+        MenuPrewarmRawProgress stuck{};
+        stuck.computeQueued = 4u;
+        stuck.computeOutstanding = 4u;
+        MenuPrewarmOptions opts{};
+        opts.mode = pc_compat::MenuPrewarmMode::On;
+        opts.timeoutMs = 80ull;
+        opts.stallTimeoutMs = 5000ull;
+        opts.pollIntervalMs = 10ull;
+        (void)coord.Arm(device, opts, compiler, [&] { return stuck; });
+        if (!waitUntil([&] { return coord.Snapshot().releaseReason == MenuPrewarmReleaseReason::Timeout; }, 2000u)) {
+            std::fprintf(stderr, "FAIL: MenuPrewarm timeout watchdog did not release\n");
+            coord.Disarm();
+            (void)compiler->Shutdown();
+            return false;
+        }
+
+        opts.timeoutMs = 5000ull;
+        opts.stallTimeoutMs = 80ull;
+        (void)coord.Arm(device, opts, compiler, [&] { return stuck; });
+        if (!waitUntil([&] { return coord.Snapshot().releaseReason == MenuPrewarmReleaseReason::Stalled; }, 2000u)) {
+            std::fprintf(stderr, "FAIL: MenuPrewarm stall watchdog did not release\n");
+            coord.Disarm();
+            (void)compiler->Shutdown();
+            return false;
+        }
+    }
+
+    // 7. Tier-2 Blob-Warm compute pack sweep discovers un-warmed pack entries,
+    //    hits .psolib via TryLoad, updates cached/ready counters, fires onFeederComplete,
+    //    and leaves prefetched count unchanged (zero retained handle bloat).
+    {
+        D3D12_VERSIONED_ROOT_SIGNATURE_DESC emptyDesc{};
+        emptyDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+        ComPtr<ID3D12RootSignature> root;
+        std::shared_ptr<const std::vector<uint8_t>> blob;
+        if (FAILED(InternTranslatedRootSignature(device, emptyDesc, root, blob)) || !root) {
+            std::fprintf(stderr, "FAIL: Tier-2 blob-warm test root signature creation failed\n");
+            coord.Disarm();
+            (void)compiler->Shutdown();
+            return false;
+        }
+        D3D12_COMPUTE_PIPELINE_STATE_DESC csDesc{};
+        csDesc.pRootSignature = root.Get();
+        csDesc.CS = {csBytecode.data(), csBytecode.size()};
+        ComPtr<ID3D12PipelineState> realPso;
+        if (FAILED(device->CreateComputePipelineState(&csDesc, IID_PPV_ARGS(realPso.GetAddressOf()))) || !realPso) {
+            std::fprintf(stderr, "FAIL: Tier-2 blob-warm test real PSO creation failed\n");
+            coord.Disarm();
+            (void)compiler->Shutdown();
+            return false;
+        }
+
+        std::array<uint8_t, 32> sha{};
+        sha[0] = 0x5Au;
+        sha[1] = 0x3Cu;
+        sha[31] = 0x7Eu;
+        const std::filesystem::path packPath = tempDir.path / L"menu_prewarm_blob_cs.pcshp";
+        if (!WriteMinimalComputePack(packPath, sha)) {
+            std::fprintf(stderr, "FAIL: could not write Tier-2 compute blob-warm pack fixture\n");
+            coord.Disarm();
+            (void)compiler->Shutdown();
+            return false;
+        }
+        PackCache pack;
+        if (!pack.Open(packPath.c_str())) {
+            std::fprintf(stderr, "FAIL: could not open Tier-2 compute blob-warm pack fixture\n");
+            coord.Disarm();
+            (void)compiler->Shutdown();
+            return false;
+        }
+        const PackIndexEntry* entry = pack.FindIndexEntry(Stage::Compute, sha);
+        PreparedComputePso prepared{};
+        if (!entry ||
+            FAILED(PrepareComputePso(device, pack, *entry, lib.get(), true, prepared)) ||
+            prepared.cacheKey.empty() ||
+            FAILED(lib->StorePipelineWithFingerprint(
+                prepared.cacheKey.c_str(), realPso.Get(), prepared.descFingerprint))) {
+            std::fprintf(stderr, "FAIL: Tier-2 blob-warm seed StorePipelineWithFingerprint failed\n");
+            coord.Disarm();
+            (void)compiler->Shutdown();
+            return false;
+        }
+        const ComputePrewarmProgress before = SnapshotComputePrewarmProgress();
+        std::atomic<bool> feederDone{false};
+        LazyComputePsoRegistry::Global().StartKnownComputePrewarm(
+            device, pack, lib, compiler, kDefaultRejectFeatureMask,
+            [&]() noexcept { feederDone.store(true, std::memory_order_release); },
+            /*allowAllPackBlobWarm=*/true);
+        const bool finished = waitUntil([&] {
+            const auto cur = SnapshotComputePrewarmProgress();
+            return feederDone.load(std::memory_order_acquire) &&
+                cur.queued > before.queued &&
+                cur.outstanding == 0u;
+        }, 5000u);
+        LazyComputePsoRegistry::Global().StopKnownComputePrewarm(device);
+        const ComputePrewarmProgress after = SnapshotComputePrewarmProgress();
+        if (!finished || after.ready <= before.ready || after.cached <= before.cached ||
+            after.prefetched != before.prefetched) {
+            std::fprintf(stderr,
+                "FAIL: Tier-2 compute blob-warm sweep mismatch (done=%u ready=%llu->%llu cached=%llu->%llu pref=%llu->%llu)\n",
+                feederDone.load() ? 1u : 0u,
+                static_cast<unsigned long long>(before.ready),
+                static_cast<unsigned long long>(after.ready),
+                static_cast<unsigned long long>(before.cached),
+                static_cast<unsigned long long>(after.cached),
+                static_cast<unsigned long long>(before.prefetched),
+                static_cast<unsigned long long>(after.prefetched));
+            coord.Disarm();
+            (void)compiler->Shutdown();
+            return false;
+        }
+    }
+
+    coord.Disarm();
+    (void)compiler->Shutdown();
+    return true;
+}
+
 int main(int argc, char** argv)
 {
     namespace tr = pc_compat::test_runner;
@@ -4434,6 +4769,13 @@ int main(int argc, char** argv)
          [&](const tr::CaseContext&) {
              return wrap(CheckColdGraphicsPsoLruEvictionAndReload(device.Get()),
                          "cold graphics PSO LRU eviction and reload failed");
+         }},
+        {"menu_pso_prewarm_coordinator_and_boost", "gpu", nullptr, tr::kDepGpu, true, true, false,
+         "Menu PSO prewarm state machine, worker boost, failsafes, and Tier-2 compute blob-warm",
+         [&](const tr::CaseContext&) {
+             if (!ensureCs()) return tr::CaseResult::Blocked("could not compile minimal cs_5_0 shader");
+             return wrap(CheckMenuPsoPrewarmCoordinatorAndBoost(device.Get(), csBytecode),
+                         "menu PSO prewarm coordinator and boost failed");
          }},
     };
 
