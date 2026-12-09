@@ -505,6 +505,75 @@ try
         QueryPerformanceCounter(&nowQpc);
         return (nowQpc.QuadPart - startQpc.QuadPart) >= qpcBudgetTicks;
     };
+    // Common deferred-texture materialization budget for the mirror-token and cached-token paths.
+    enum class DeferredMaterializeOutcome {
+        Ready,
+        SkipSlot,
+        StopWord,
+    };
+    struct DeferredMaterializeResult {
+        ComPtr<ID3D12Resource> matRes;
+        D3D12_SHADER_RESOURCE_VIEW_DESC matSrv{};
+        UINT64 deferredTitleAddr = 0ull;
+        UINT64 deferredBackingBytes = 0ull;
+        HRESULT matHr = S_OK;
+        uint64_t deferredEvictEpoch = 0ull;
+        bool matOk = false;
+        DeferredMaterializeOutcome outcome = DeferredMaterializeOutcome::Ready;
+    };
+    const auto materializeDeferredTexWithBudget =
+        [&](const CpuMirrorToken& tok, UINT w, uint64_t claimed, uint64_t slotBit) noexcept
+        -> DeferredMaterializeResult {
+        DeferredMaterializeResult result{};
+        result.deferredEvictEpoch = deferredTexEvictEpoch_.load(std::memory_order_acquire);
+        result.matOk = PreMaterializeDeferredUmaTexToken(
+            tok, result.matRes, result.matSrv, &result.deferredTitleAddr, /*allowCreate=*/false,
+            &result.matHr, &result.deferredBackingBytes);
+        if (!result.matOk) {
+            if (bakeScoped && !isBakeEligibleToken(tok)) {
+                heap.RestoreDeferredTexPendingBits(w, slotBit);
+                result.outcome = DeferredMaterializeOutcome::SkipSlot;
+                return result;
+            }
+            const bool isPriority = isPrioritySmallOrChromaToken(tok);
+            if (createdCount >= maxCreates &&
+                (!isPriority || priorityCreatedCount >= maxPriorityCreates)) {
+                if (!isPriority && priorityCreatedCount < maxPriorityCreates &&
+                    !checkQpcBudget()) {
+                    heap.RestoreDeferredTexPendingBits(w, slotBit);
+                    if (!capturedFirstDeferredCursor) {
+                        nextCursorWord = w;
+                        capturedFirstDeferredCursor = true;
+                    }
+                    result.outcome = DeferredMaterializeOutcome::SkipSlot;
+                    return result;
+                }
+                heap.RestoreDeferredTexPendingBits(w, claimed | slotBit);
+                if (!capturedFirstDeferredCursor) {
+                    nextCursorWord = w;
+                }
+                budgetHit = true;
+                result.outcome = DeferredMaterializeOutcome::StopWord;
+                return result;
+            }
+            result.matOk = PreMaterializeDeferredUmaTexToken(
+                tok, result.matRes, result.matSrv, &result.deferredTitleAddr, /*allowCreate=*/true,
+                &result.matHr, &result.deferredBackingBytes);
+            if (isPriority && createdCount >= maxCreates) {
+                ++priorityCreatedCount;
+            } else {
+                ++createdCount;
+            }
+        }
+        if (result.matOk &&
+            deferredTexEvictEpoch_.load(std::memory_order_acquire) != result.deferredEvictEpoch) {
+            result.deferredEvictEpoch = deferredTexEvictEpoch_.load(std::memory_order_acquire);
+            result.matOk = PreMaterializeDeferredUmaTexToken(
+                tok, result.matRes, result.matSrv, &result.deferredTitleAddr, /*allowCreate=*/false,
+                nullptr, &result.deferredBackingBytes);
+        }
+        return result;
+    };
 
     const auto drainWord = [&](UINT w) noexcept {
         const UINT wordBase = w << 6u;
@@ -577,52 +646,20 @@ try
                     UnpackGen(effTok.kindAndGen) == 0u) {
                     continue;
                 }
-                ComPtr<ID3D12Resource> matRes;
-                D3D12_SHADER_RESOURCE_VIEW_DESC matSrv{};
-                UINT64 deferredTitleAddr = 0ull;
-                UINT64 deferredBackingBytes = 0ull;
-                HRESULT matHr = S_OK;
-                uint64_t deferredEvictEpoch = deferredTexEvictEpoch_.load(std::memory_order_acquire);
-                bool matOk = PreMaterializeDeferredUmaTexToken(
-                    effTok, matRes, matSrv, &deferredTitleAddr, /*allowCreate=*/false, &matHr, &deferredBackingBytes);
-                if (!matOk) {
-                    if (bakeScoped && !isBakeEligibleToken(effTok)) {
-                        heap.RestoreDeferredTexPendingBits(w, slotBit);
-                        continue;
-                    }
-                    const bool isPriority = isPrioritySmallOrChromaToken(effTok);
-                    if (createdCount >= maxCreates &&
-                        (!isPriority || priorityCreatedCount >= maxPriorityCreates)) {
-                        if (!isPriority && priorityCreatedCount < maxPriorityCreates &&
-                            !checkQpcBudget()) {
-                            heap.RestoreDeferredTexPendingBits(w, slotBit);
-                            if (!capturedFirstDeferredCursor) {
-                                nextCursorWord = w;
-                                capturedFirstDeferredCursor = true;
-                            }
-                            continue;
-                        }
-                        heap.RestoreDeferredTexPendingBits(w, claimed | slotBit);
-                        if (!capturedFirstDeferredCursor) {
-                            nextCursorWord = w;
-                        }
-                        budgetHit = true;
-                        return;
-                    }
-                    matOk = PreMaterializeDeferredUmaTexToken(
-                        effTok, matRes, matSrv, &deferredTitleAddr, /*allowCreate=*/true, &matHr, &deferredBackingBytes);
-                    if (isPriority && createdCount >= maxCreates) {
-                        ++priorityCreatedCount;
-                    } else {
-                        ++createdCount;
-                    }
+                auto matResult = materializeDeferredTexWithBudget(effTok, w, claimed, slotBit);
+                if (matResult.outcome == DeferredMaterializeOutcome::SkipSlot) {
+                    continue;
                 }
-                if (matOk &&
-                    deferredTexEvictEpoch_.load(std::memory_order_acquire) != deferredEvictEpoch) {
-                    deferredEvictEpoch = deferredTexEvictEpoch_.load(std::memory_order_acquire);
-                    matOk = PreMaterializeDeferredUmaTexToken(
-                        effTok, matRes, matSrv, &deferredTitleAddr, /*allowCreate=*/false, nullptr, &deferredBackingBytes);
+                if (matResult.outcome == DeferredMaterializeOutcome::StopWord) {
+                    return;
                 }
+                ComPtr<ID3D12Resource> matRes = std::move(matResult.matRes);
+                D3D12_SHADER_RESOURCE_VIEW_DESC matSrv = matResult.matSrv;
+                UINT64 deferredTitleAddr = matResult.deferredTitleAddr;
+                UINT64 deferredBackingBytes = matResult.deferredBackingBytes;
+                HRESULT matHr = matResult.matHr;
+                uint64_t deferredEvictEpoch = matResult.deferredEvictEpoch;
+                bool matOk = matResult.matOk;
                 if (deferredTitleAddr != 0ull) {
                     TrackDeferredVaSlot(deferredTitleAddr, heap.heapId_, slot, effPendingSeq, mirrorSig);
                 }
@@ -770,52 +807,20 @@ try
                     continue;
                 }
             }
-            ComPtr<ID3D12Resource> matRes;
-            D3D12_SHADER_RESOURCE_VIEW_DESC matSrv{};
-            UINT64 deferredTitleAddr = 0ull;
-            UINT64 deferredBackingBytes = 0ull;
-            HRESULT matHr = S_OK;
-            uint64_t deferredEvictEpoch = deferredTexEvictEpoch_.load(std::memory_order_acquire);
-            bool matOk = PreMaterializeDeferredUmaTexToken(
-                cachedTok, matRes, matSrv, &deferredTitleAddr, /*allowCreate=*/false, &matHr, &deferredBackingBytes);
-            if (!matOk) {
-                if (bakeScoped && !isBakeEligibleToken(cachedTok)) {
-                    heap.RestoreDeferredTexPendingBits(w, slotBit);
-                    continue;
-                }
-                const bool isPriority = isPrioritySmallOrChromaToken(cachedTok);
-                if (createdCount >= maxCreates &&
-                    (!isPriority || priorityCreatedCount >= maxPriorityCreates)) {
-                    if (!isPriority && priorityCreatedCount < maxPriorityCreates &&
-                        !checkQpcBudget()) {
-                        heap.RestoreDeferredTexPendingBits(w, slotBit);
-                        if (!capturedFirstDeferredCursor) {
-                            nextCursorWord = w;
-                            capturedFirstDeferredCursor = true;
-                        }
-                        continue;
-                    }
-                    heap.RestoreDeferredTexPendingBits(w, claimed | slotBit);
-                    if (!capturedFirstDeferredCursor) {
-                        nextCursorWord = w;
-                    }
-                    budgetHit = true;
-                    return;
-                }
-                matOk = PreMaterializeDeferredUmaTexToken(
-                    cachedTok, matRes, matSrv, &deferredTitleAddr, /*allowCreate=*/true, &matHr, &deferredBackingBytes);
-                if (isPriority && createdCount >= maxCreates) {
-                    ++priorityCreatedCount;
-                } else {
-                    ++createdCount;
-                }
+            auto matResult = materializeDeferredTexWithBudget(cachedTok, w, claimed, slotBit);
+            if (matResult.outcome == DeferredMaterializeOutcome::SkipSlot) {
+                continue;
             }
-            if (matOk &&
-                deferredTexEvictEpoch_.load(std::memory_order_acquire) != deferredEvictEpoch) {
-                deferredEvictEpoch = deferredTexEvictEpoch_.load(std::memory_order_acquire);
-                matOk = PreMaterializeDeferredUmaTexToken(
-                    cachedTok, matRes, matSrv, &deferredTitleAddr, /*allowCreate=*/false, nullptr, &deferredBackingBytes);
+            if (matResult.outcome == DeferredMaterializeOutcome::StopWord) {
+                return;
             }
+            ComPtr<ID3D12Resource> matRes = std::move(matResult.matRes);
+            D3D12_SHADER_RESOURCE_VIEW_DESC matSrv = matResult.matSrv;
+            UINT64 deferredTitleAddr = matResult.deferredTitleAddr;
+            UINT64 deferredBackingBytes = matResult.deferredBackingBytes;
+            HRESULT matHr = matResult.matHr;
+            uint64_t deferredEvictEpoch = matResult.deferredEvictEpoch;
+            bool matOk = matResult.matOk;
             if (deferredTitleAddr != 0ull) {
                 TrackDeferredVaSlot(deferredTitleAddr, heap.heapId_, slot, snapSeq);
             }
