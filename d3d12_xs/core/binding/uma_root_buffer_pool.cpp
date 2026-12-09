@@ -566,6 +566,49 @@ struct UmaRootBufferPool::PoolEntryData {
     std::vector<UINT64> pageHashes;
     std::vector<uint8_t> pageHashValid;
     std::vector<RoBlockState> roBlocks;
+
+    // Suffix shrink shared by the SRV/UAV split and trimFront==0 clip paths:
+    // resize page metadata down to newSize and invalidate the trailing
+    // partial page/block. Whole-vector clears belong to the trimFront>0 path.
+    void ShrinkPageMetadataToSize(UINT64 newSize) noexcept
+    {
+        const size_t newNumPages = static_cast<size_t>(
+            (newSize + UmaRootBufferPool::kCoherencyPageBytes - 1ull) >> UmaRootBufferPool::kCoherencyPageShift);
+        const size_t newNumRoBlocks = static_cast<size_t>(
+            (newSize + kRoBlockBytes - 1ull) >> kRoBlockShift);
+        if (pageHashes.size() > newNumPages) {
+            pageHashes.resize(newNumPages);
+        }
+        if (pageHashValid.size() > newNumPages) {
+            pageHashValid.resize(newNumPages);
+        }
+        if (!pageHashValid.empty() && (newSize & (UmaRootBufferPool::kCoherencyPageBytes - 1ull)) != 0ull) {
+            pageHashValid.back() = 0u;
+        }
+        if (roBlocks.size() > newNumRoBlocks) {
+            roBlocks.resize(newNumRoBlocks);
+        }
+        if (!roBlocks.empty() && (newSize & (kRoBlockBytes - 1ull)) != 0ull) {
+            roBlocks.back() = RoBlockState{};
+        }
+    }
+
+    // Clip committed spans to [begin, begin+size), rebasing offsets to begin.
+    void ClipCommittedSpans(UINT64 begin, UINT64 size) noexcept
+    {
+        UINT clippedSpanCount = 0u;
+        for (UINT si = 0u; si < committedSpanCount; ++si) {
+            const UINT64 origBegin = committedSpans[si].offset;
+            const UINT64 origEnd = origBegin + committedSpans[si].bytes;
+            const UINT64 clipBegin = (std::max)(origBegin, begin);
+            const UINT64 clipEnd = (std::min)(origEnd, begin + size);
+            if (clipEnd > clipBegin) {
+                committedSpans[clippedSpanCount++] =
+                    CommittedSubSpan{clipBegin - begin, clipEnd - clipBegin};
+            }
+        }
+        committedSpanCount = clippedSpanCount;
+    }
 };
 
 struct UmaRootBufferPool::TlsSet {
@@ -2224,36 +2267,8 @@ bool UmaRootBufferPool::ResolveWithBounds(
                     (srvSplitVa - cpuVa) >= effectiveMinBytes) {
                     const UINT64 newSize = srvSplitVa - chunkBegin;
                     entry->sizeBytes = newSize;
-                    const size_t newNumPages = static_cast<size_t>(
-                        (newSize + kCoherencyPageBytes - 1ull) >> kCoherencyPageShift);
-                    const size_t newNumRoBlocks = static_cast<size_t>(
-                        (newSize + PoolEntryData::kRoBlockBytes - 1ull) >> PoolEntryData::kRoBlockShift);
-                    if (entry->pageHashes.size() > newNumPages) {
-                        entry->pageHashes.resize(newNumPages);
-                    }
-                    if (entry->pageHashValid.size() > newNumPages) {
-                        entry->pageHashValid.resize(newNumPages);
-                    }
-                    if (!entry->pageHashValid.empty() && (newSize & (kCoherencyPageBytes - 1ull)) != 0ull) {
-                        entry->pageHashValid.back() = 0u;
-                    }
-                    if (entry->roBlocks.size() > newNumRoBlocks) {
-                        entry->roBlocks.resize(newNumRoBlocks);
-                    }
-                    if (!entry->roBlocks.empty() && (newSize & (PoolEntryData::kRoBlockBytes - 1ull)) != 0ull) {
-                        entry->roBlocks.back() = PoolEntryData::RoBlockState{};
-                    }
-                    UINT clippedSpanCount = 0u;
-                    for (UINT si = 0u; si < entry->committedSpanCount; ++si) {
-                        const UINT64 origBegin = entry->committedSpans[si].offset;
-                        const UINT64 origEnd = origBegin + entry->committedSpans[si].bytes;
-                        const UINT64 clipEnd = (std::min)(origEnd, newSize);
-                        if (clipEnd > origBegin) {
-                            entry->committedSpans[clippedSpanCount++] =
-                                CommittedSubSpan{origBegin, clipEnd - origBegin};
-                        }
-                    }
-                    entry->committedSpanCount = clippedSpanCount;
+                    entry->ShrinkPageMetadataToSize(newSize);
+                    entry->ClipCommittedSpans(0ull, newSize);
                     chunkEnd = srvSplitVa;
                     chunkSize = newSize;
                 }
@@ -2485,38 +2500,9 @@ bool UmaRootBufferPool::ResolveWithBounds(
                     entry->roBlocks.clear();
                 } else {
                     entry->sizeBytes = newSize;
-                    const size_t newNumPages = static_cast<size_t>(
-                        (newSize + kCoherencyPageBytes - 1ull) >> kCoherencyPageShift);
-                    const size_t newNumRoBlocks = static_cast<size_t>(
-                        (newSize + PoolEntryData::kRoBlockBytes - 1ull) >> PoolEntryData::kRoBlockShift);
-                    if (entry->pageHashes.size() > newNumPages) {
-                        entry->pageHashes.resize(newNumPages);
-                    }
-                    if (entry->pageHashValid.size() > newNumPages) {
-                        entry->pageHashValid.resize(newNumPages);
-                    }
-                    if (!entry->pageHashValid.empty() && (newSize & (kCoherencyPageBytes - 1ull)) != 0ull) {
-                        entry->pageHashValid.back() = 0u;
-                    }
-                    if (entry->roBlocks.size() > newNumRoBlocks) {
-                        entry->roBlocks.resize(newNumRoBlocks);
-                    }
-                    if (!entry->roBlocks.empty() && (newSize & (PoolEntryData::kRoBlockBytes - 1ull)) != 0ull) {
-                        entry->roBlocks.back() = PoolEntryData::RoBlockState{};
-                    }
+                    entry->ShrinkPageMetadataToSize(newSize);
                 }
-                UINT clippedSpanCount = 0u;
-                for (UINT si = 0u; si < entry->committedSpanCount; ++si) {
-                    const UINT64 origBegin = entry->committedSpans[si].offset;
-                    const UINT64 origEnd = origBegin + entry->committedSpans[si].bytes;
-                    const UINT64 clipBegin = (std::max)(origBegin, trimFront);
-                    const UINT64 clipEnd = (std::min)(origEnd, trimFront + newSize);
-                    if (clipEnd > clipBegin) {
-                        entry->committedSpans[clippedSpanCount++] =
-                            CommittedSubSpan{clipBegin - trimFront, clipEnd - clipBegin};
-                    }
-                }
-                entry->committedSpanCount = clippedSpanCount;
+                entry->ClipCommittedSpans(trimFront, newSize);
                 if (blockedByConcurrentGpuNeighbor) {
                     entry->truncatedAtTileEnd.store(false, std::memory_order_relaxed);
                 }
