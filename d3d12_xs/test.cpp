@@ -2648,6 +2648,58 @@ bool TestScarlettStandardCommandLists(const LoadedExports& api, ID3D12Device* de
         return false;
     }
 
+    // API-06: a bundle submitted directly to a queue is rejected (queue
+    // dependency failure) instead of executing.
+    {
+        ComPtr<ID3D12CommandAllocator> bundleAllocator;
+        ComPtr<ID3D12GraphicsCommandList> bundle;
+        ComPtr<ID3D12CommandQueue> bundleQueue;
+        ComPtr<ID3D12Fence> bundleFence;
+        D3D12_COMMAND_QUEUE_DESC bundleQueueDesc{};
+        bundleQueueDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        const ScarlettCommandListDesc bundleDesc{D3D12_COMMAND_LIST_TYPE_BUNDLE, 0u, 0u, 0u};
+        if (!check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_BUNDLE,
+                                                  IID_PPV_ARGS(bundleAllocator.GetAddressOf())),
+                   "create bundle allocator for queue submission") ||
+            !check(createListX(device, &bundleDesc, bundleAllocator.Get(), nullptr,
+                               IID_PPV_ARGS(bundle.GetAddressOf())),
+                   "create bundle for queue submission") ||
+            !check(device->CreateCommandQueue(&bundleQueueDesc,
+                                               IID_PPV_ARGS(bundleQueue.GetAddressOf())),
+                   "create queue for bundle submission") ||
+            !check(desktop->CreateFence(0u, D3D12_FENCE_FLAG_NONE,
+                                         IID_PPV_ARGS(bundleFence.GetAddressOf())),
+                   "create bundle submission fence")) {
+            return false;
+        }
+        bundle->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        if (!check(bundle->Close(), "close bundle for queue submission")) {
+            return false;
+        }
+        ID3D12CommandList* bundleSubmitted[]{bundle.Get()};
+        bundleQueue->ExecuteCommandLists(1u, bundleSubmitted);
+        using BundleSignal = HRESULT (STDMETHODCALLTYPE*)(ID3D12CommandQueue*, ID3D12Fence*, UINT64);
+        const auto* bundleQueueVtable = *reinterpret_cast<const FARPROC* const*>(bundleQueue.Get());
+        const auto bundleSignal = std::bit_cast<BundleSignal>(bundleQueueVtable[0x80 / sizeof(FARPROC)]);
+        const HRESULT signalHr = bundleSignal(bundleQueue.Get(), bundleFence.Get(), 1u);
+        bool rejected = FAILED(signalHr);
+        if (!rejected) {
+            const HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            if (!check(event != nullptr, "create bundle fence event")) {
+                return false;
+            }
+            const bool registered = check(SUCCEEDED(bundleFence->SetEventOnCompletion(1u, event)),
+                                          "register bundle fence event");
+            const DWORD waited = registered ? WaitForSingleObject(event, 250u) : WAIT_FAILED;
+            CloseHandle(event);
+            rejected = registered && waited != WAIT_OBJECT_0 &&
+                bundleFence->GetCompletedValue() == 0u;
+        }
+        if (!check(rejected, "reject bundle submitted directly to a queue")) {
+            return false;
+        }
+    }
+
     std::puts("PASS: DEMO-LIST-01 command list validation, Reset, native bundle interop, GPU readback, and zero Debug Layer errors");
     return true;
 }
