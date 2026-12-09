@@ -977,36 +977,18 @@ ScarlettVramBudget::SmoothColdTrimPlan ScarlettVramBudget::ComputeSmoothColdTrim
     const CardBudgetFigures fig = BuildFiguresFromSnapshot(snap);
 
     SmoothColdTrimPlan plan{};
-    plan.pressurePercent = ComputeLocalPressurePercentFromSnapshot(snap, fig);
-    if (fig.valid && fig.budgetBytes > 0ull) {
-        const UINT64 usageKiB = fig.usedBytes / kKiB;
-        const UINT64 budgetKiB = (std::max)(1ull, fig.budgetBytes / kKiB);
-        plan.actualLocalPercent = (usageKiB >= budgetKiB)
-            ? 100ull
-            : ((usageKiB * 100ull) / budgetKiB);
-    } else {
-        plan.actualLocalPercent = plan.pressurePercent;
-    }
-    plan.nonLocalPressurePercent = ComputeNonLocalPressurePercentFromSnapshot(snap);
     plan.nonLocalSpillActive =
-        !snap.isUma && plan.nonLocalPressurePercent >= kDxgiNonLocalPressurePercent;
+        !snap.isUma && ComputeNonLocalPressurePercentFromSnapshot(snap) >= kDxgiNonLocalPressurePercent;
 
     // Class 1 (Cache) ONLY: kept unreferenced mip/texture caches + excess empty heaps.
     // ZERO forced eviction of live TitleDemand/Placeable/Required resources.
-    plan.cacheTrim = ComputeCacheTrimFromFigures(
+    const auto cacheTrim = ComputeCacheTrimFromFigures(
         fig,
         EffectiveKeptLimitOverrideBytes(),
         snap.physical.keptCacheBytes,
         snap.physical.streamedHeapFreeBytes,
         0ull);
-    if (plan.cacheTrim.shouldTrimKept) {
-        plan.shouldTrimColdSrv = true;
-        plan.shouldDrainRetired = true;
-        plan.maxTrimStepBytes = plan.cacheTrim.totalDropBytes;
-        plan.targetSrvTexBytes = SatSubU64(snap.liveSrvTexL1, plan.cacheTrim.totalDropBytes);
-    } else if (plan.cacheTrim.shouldReleaseEmptySubHeaps) {
-        plan.shouldDrainRetired = true;
-    }
+    plan.shouldDrainRetired = cacheTrim.shouldTrimKept || cacheTrim.shouldReleaseEmptySubHeaps;
 
     const bool l0Press = IsL0UnderPressureFromSnapshot(snap, fig, 0ull);
     const UINT64 dynStagingTrimThreshold = ComputeDynamicStagingTrimThresholdFromSnapshot(snap, fig);
@@ -1770,9 +1752,7 @@ UINT64 ScarlettVramBudget::AvailableNonLocalHeadroomFromSnapshot(
     return (targetL0 > 0ull) ? SatSubU64(targetL0, effectiveUsage) : 0ull;
 }
 
-UINT64 ScarlettVramBudget::ComputeLocalPressurePercentFromSnapshot(
-    const TelemetrySnapshot& /*snap*/,
-    const CardBudgetFigures& fig) noexcept
+UINT64 ScarlettVramBudget::ComputeLocalPressurePercent(const CardBudgetFigures& fig) noexcept
 {
     if (!fig.valid || fig.budgetBytes == 0ull) {
         return 0ull;
@@ -1825,7 +1805,7 @@ UINT64 ScarlettVramBudget::ComputeDynamicDirectUploadMaxFromSnapshot(
     if (uploadHeadroom == 0ull || fig.IsOverTarget()) {
         return 0ull;
     }
-    const UINT64 localPct = ComputeLocalPressurePercentFromSnapshot(snap, fig);
+    const UINT64 localPct = ComputeLocalPressurePercent(fig);
     const UINT64 pct = (localPct >= 70ull)
         ? kDiscreteDirectUploadPressuredHeadroomPercent
         : kDiscreteDirectUploadMaxHeadroomPercent;
@@ -1956,7 +1936,7 @@ ScarlettVramBudget::ComputeDynamicBudgetThresholdsFromSnapshot(
         : (snap.dxgiNonLocalBudgetKnown || snap.sharedBytes > 0ull);
     t.localUnderPressure = fig.IsOverTarget();
     t.nonLocalUnderPressure = IsL0UnderPressureFromSnapshot(snap, fig);
-    t.localPressurePercent = ComputeLocalPressurePercentFromSnapshot(snap, fig);
+    t.localPressurePercent = ComputeLocalPressurePercent(fig);
     t.nonLocalPressurePercent = snap.isUma
         ? t.localPressurePercent
         : ComputeNonLocalPressurePercentFromSnapshot(snap);

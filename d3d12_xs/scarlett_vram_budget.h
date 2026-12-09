@@ -144,17 +144,10 @@ public:
     // Actionable Cache-class trim plan (strictly kept mip/texture caches + idle staging;
     // NEVER triggers forced live-resource eviction).
     struct SmoothColdTrimPlan {
-        bool shouldTrimColdSrv = false;
         bool shouldDrainRetired = false;
         bool shouldTrimIdleStaging = false;
-        UINT64 targetSrvTexBytes = 0ull;
-        UINT64 maxTrimStepBytes = 0ull;
-        UINT64 targetStagingBufferBytes = 0ull;
-        UINT64 pressurePercent = 0ull;
         bool nonLocalSpillActive = false;
-        UINT64 actualLocalPercent = 0ull;
-        UINT64 nonLocalPressurePercent = 0ull;
-        CacheTrimDecision cacheTrim{};
+        UINT64 targetStagingBufferBytes = 0ull;
     };
 
     struct DynamicBudgetThresholds {
@@ -566,9 +559,7 @@ private:
         const CardBudgetFigures& fig) noexcept;
     static UINT64 AvailableNonLocalHeadroomFromSnapshot(
         const TelemetrySnapshot& snap) noexcept;
-    static UINT64 ComputeLocalPressurePercentFromSnapshot(
-        const TelemetrySnapshot& snap,
-        const CardBudgetFigures& fig) noexcept;
+    static UINT64 ComputeLocalPressurePercent(const CardBudgetFigures& fig) noexcept;
     static UINT64 ComputeNonLocalPressurePercentFromSnapshot(
         const TelemetrySnapshot& snap) noexcept;
     static UINT64 AvailableLocalUploadHeadroomFromSnapshot(
