@@ -121,6 +121,10 @@
 - **B8 fixture** `0b37230`：H13 PageDir native owner、UAV-01 和并发 CBV 三个合法场景沿用真实资源创建，只复用六个同值 HeapProps/BufferDesc；原有 state、节点掩码、COM、真实同步、读回和断言不变。零节点掩码及其它 oracle 不改。H13 仍待原生验收。
 - **R64**：当前五仓唯一个 overlap mip 调用固定非空 owner/异步，真正 neutral-gray 填充仍有同步路径。此次只在运行审计记录共用环 Signal 后保活/复用风险，不用固定参数移除代替生命周期修复。全组仅静态检查，未执行构建、测试、GPU 或游戏。
 
+### 2026-12-09 11:15（北京时间）：解析器旧快照清理
+
+- `3b6a284`：删除无人调用的 `ScarlettSrvBackingResolver::SnapshotStats` 与 21 字段副本，以及只供它读取的 CBV/UMA 纹理 5 个 relaxed 计数。直接返回原八处 HRESULT，完整保留真实 staging、LRU/退休字节、texture generation、keepalive、日志以及另一套仍有消费者的 `TextureContentStore::SnapshotStats`。源码三文件净减 78 行；未触及现有 decoder 工作区，也未改 R64 或共用 NeutralGray ring。只核对调用、正式导出及静态差异；没有构建或运行，不关闭需要验收的条目。
+
 ## 1. 状态与优先级
 
 | 状态 | 含义 |
