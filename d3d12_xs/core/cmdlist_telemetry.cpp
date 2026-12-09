@@ -1304,18 +1304,16 @@ private:
 
             const auto& gpuProf = pc_compat::GetScarlettGpuTimestampProfile();
             const pc_compat::GpuUtilizationSnapshot gpuUtil = gpuProf.GetUtilizationSnapshot3d();
-            const UINT64 gpuFreqHz = gpuUtil.gpuFrequencyHz;
             const UINT64 gpuSamples3d = gpuUtil.frameSamples3d;
-            const double gpuMsPerTick = (gpuFreqHz > 0ull) ? (1000.0 / static_cast<double>(gpuFreqHz)) : 0.0;
-            const double gpuCopyAvgMs = (gpuFreqHz > 0ull && gpuSamples3d > 0ull)
-                ? (static_cast<double>(gpuProf.presentCopyTicksSum3d.load(std::memory_order_relaxed)) * gpuMsPerTick /
-                   static_cast<double>(gpuSamples3d))
+            // Duration sums are stored in nanoseconds (converted at record time).
+            const double gpuCopyAvgMs = (gpuSamples3d > 0ull)
+                ? (static_cast<double>(gpuProf.presentCopyNsSum3d.load(std::memory_order_relaxed)) /
+                   static_cast<double>(gpuSamples3d) / 1000000.0)
                 : 0.0;
-            const UINT64 rbFreqHz = gpuProf.readbackFrequencyHz.load(std::memory_order_relaxed);
             const UINT64 rbSamples = gpuProf.readbackSamples.load(std::memory_order_relaxed);
-            const double gpuReadbackAvgMs = (rbFreqHz > 0ull && rbSamples > 0ull)
-                ? (static_cast<double>(gpuProf.readbackDeltaTicksSum.load(std::memory_order_relaxed)) *
-                   (1000.0 / static_cast<double>(rbFreqHz)) / static_cast<double>(rbSamples))
+            const double gpuReadbackAvgMs = (rbSamples > 0ull)
+                ? (static_cast<double>(gpuProf.readbackDeltaNsSum.load(std::memory_order_relaxed)) /
+                   static_cast<double>(rbSamples) / 1000000.0)
                 : 0.0;
 
             appendFmt(std::snprintf(

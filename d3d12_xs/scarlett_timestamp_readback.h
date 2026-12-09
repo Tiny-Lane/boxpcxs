@@ -27,14 +27,18 @@ struct GpuUtilizationSnapshot {
 struct ScarlettGpuTimestampProfile {
     std::atomic<UINT64> gpuFrequencyHz{0ull};
     std::atomic<UINT64> frameSamples3d{0ull};
-    std::atomic<UINT64> frameTicksSum3d{0ull};
-    std::atomic<UINT64> frameTicksMax3d{0ull};
-    std::atomic<UINT64> presentCopyTicksSum3d{0ull};
-    std::atomic<UINT64> activeGpuTicksSum3d{0ull};
+    // Duration sums/maxima are stored in nanoseconds, converted with the
+    // frequency of the queue that produced each sample at record time.
+    // Accumulating raw ticks from queues with different frequencies would
+    // make later conversion by the most recent frequency incorrect.
+    std::atomic<UINT64> frameNsSum3d{0ull};
+    std::atomic<UINT64> frameNsMax3d{0ull};
+    std::atomic<UINT64> presentCopyNsSum3d{0ull};
+    std::atomic<UINT64> activeGpuNsSum3d{0ull};
     std::atomic<UINT64> activeGpuSubmitCount3d{0ull};
     std::atomic<UINT64> readbackFrequencyHz{0ull};
     std::atomic<UINT64> readbackSamples{0ull};
-    std::atomic<UINT64> readbackDeltaTicksSum{0ull};
+    std::atomic<UINT64> readbackDeltaNsSum{0ull};
 
     static void AtomicUpdateMax(std::atomic<UINT64>& target, UINT64 value) noexcept;
 

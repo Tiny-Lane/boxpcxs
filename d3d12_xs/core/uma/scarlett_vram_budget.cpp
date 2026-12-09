@@ -163,6 +163,7 @@ constexpr double BytesToMiB(UINT64 bytes) noexcept
 struct ScarlettVramBudget::TelemetrySnapshot {
     bool isUma = false;
     bool isCacheCoherentUma = false;
+    bool gpuUploadHeapSupported = false;
     UINT64 dedicatedBytes = 0ull;
     UINT64 sharedBytes = 0ull;
     bool dxgiLocalBudgetKnown = false;
@@ -1178,6 +1179,7 @@ ScarlettVramBudget::Stats ScarlettVramBudget::SnapshotStats() const
     out.dxgiNonLocalUsageBytes = snap.dxgiNonLocalUsage;
     out.reclaimTriggers = reclaimTriggers_.load(std::memory_order_relaxed);
     out.budgetPlacedTexHeapBytes = snap.physical.streamedHeapTotalBytes;
+    out.gpuUploadHeapSupported = snap.gpuUploadHeapSupported;
     return out;
 }
 
@@ -1403,6 +1405,7 @@ ScarlettVramBudget::TelemetrySnapshot ScarlettVramBudget::CaptureTelemetry() con
         std::lock_guard<std::mutex> lock(mutex_);
         snap.isUma = config_.isUma;
         snap.isCacheCoherentUma = config_.isCacheCoherentUma;
+        snap.gpuUploadHeapSupported = config_.gpuUploadHeapSupported;
         snap.dedicatedBytes = config_.dedicatedVideoMemoryBytes;
         snap.sharedBytes = config_.sharedSystemMemoryBytes;
         snap.dxgiLocalBudgetKnown = dxgiLocalBudgetKnown_;

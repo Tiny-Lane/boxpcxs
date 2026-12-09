@@ -3738,8 +3738,10 @@ std::shared_ptr<CmdListGpuActivePool> GetOrCreateCmdListGpuActivePool(ScarlettCo
         return {};
     }
     pool->deviceKey = dev;
-    UINT64 freqHz = pc_compat::GetScarlettGpuTimestampProfile().gpuFrequencyHz.load(std::memory_order_relaxed);
-    if (freqHz == 0ull) {
+    // Always query this device's own queue frequency; a process-wide latest
+    // frequency from another device/queue would mis-scale this pool's ticks.
+    UINT64 freqHz = 0ull;
+    {
         const D3D12_COMMAND_QUEUE_DESC qDesc{D3D12_COMMAND_LIST_TYPE_DIRECT, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
         ComPtr<ID3D12CommandQueue> tempQueue;
         if (SUCCEEDED(dev->CreateCommandQueue(&qDesc, IID_PPV_ARGS(tempQueue.GetAddressOf()))) && tempQueue) {

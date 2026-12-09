@@ -2,6 +2,7 @@
 #include "../../memory/scarlett_mapped_identity.h"
 
 #include <windows.h>
+#include <intrin.h>
 
 #include <algorithm>
 #include <climits>
@@ -26,6 +27,23 @@ void ScarlettGpuTimestampProfile::AtomicUpdateMax(std::atomic<UINT64>& target, U
     }
 }
 
+namespace {
+// Convert a tick delta to nanoseconds using the producing queue's frequency.
+inline UINT64 TicksToNs(UINT64 ticks, UINT64 freqHz) noexcept
+{
+    if (freqHz == 0ull) {
+        return 0ull;
+    }
+    UINT64 low = 0ull;
+    const UINT64 high = _umul128(ticks, 1000000000ull, &low);
+    if (high >= freqHz) {
+        return UINT64_MAX;
+    }
+    UINT64 remainder = 0ull;
+    return _udiv128(low, high, freqHz, &remainder);
+}
+} // namespace
+
 void ScarlettGpuTimestampProfile::RecordFrameDelta(UINT64 freqHz, UINT64 frameTicks,
                                                    UINT64 presentCopyTicks, bool is3d) noexcept
 {
@@ -34,22 +52,24 @@ void ScarlettGpuTimestampProfile::RecordFrameDelta(UINT64 freqHz, UINT64 frameTi
     }
     gpuFrequencyHz.store(freqHz, std::memory_order_relaxed);
     if (is3d) {
+        const UINT64 frameNs = TicksToNs(frameTicks, freqHz);
         frameSamples3d.fetch_add(1ull, std::memory_order_relaxed);
-        frameTicksSum3d.fetch_add(frameTicks, std::memory_order_relaxed);
-        AtomicUpdateMax(frameTicksMax3d, frameTicks);
-        presentCopyTicksSum3d.fetch_add(presentCopyTicks, std::memory_order_relaxed);
+        frameNsSum3d.fetch_add(frameNs, std::memory_order_relaxed);
+        AtomicUpdateMax(frameNsMax3d, frameNs);
+        presentCopyNsSum3d.fetch_add(TicksToNs(presentCopyTicks, freqHz), std::memory_order_relaxed);
     }
 }
 
 void ScarlettGpuTimestampProfile::RecordSubmitActiveGpuTicks(UINT64 freqHz, UINT64 activeTicks,
                                                              bool is3d) noexcept
 {
-    if (freqHz > 0ull) {
-        gpuFrequencyHz.store(freqHz, std::memory_order_relaxed);
+    if (freqHz == 0ull) {
+        return;
     }
+    gpuFrequencyHz.store(freqHz, std::memory_order_relaxed);
     if (is3d) {
         activeGpuSubmitCount3d.fetch_add(1ull, std::memory_order_relaxed);
-        activeGpuTicksSum3d.fetch_add(activeTicks, std::memory_order_relaxed);
+        activeGpuNsSum3d.fetch_add(TicksToNs(activeTicks, freqHz), std::memory_order_relaxed);
     }
 }
 
@@ -77,14 +97,14 @@ GpuUtilizationSnapshot ScarlettGpuTimestampProfile::GetUtilizationSnapshot3d() c
     if (freqHz == 0ull) {
         return snap;
     }
-    const double msPerTick = 1000.0 / static_cast<double>(freqHz);
+    constexpr double kNsPerMs = 1000000.0;
     if (samples3d > 0ull) {
         const double frameCount = static_cast<double>(samples3d);
-        snap.frameSpanMs = static_cast<double>(frameTicksSum3d.load(std::memory_order_relaxed)) * msPerTick /
-            frameCount;
-        snap.frameSpanMaxMs = static_cast<double>(frameTicksMax3d.load(std::memory_order_relaxed)) * msPerTick;
-        snap.activeGpuMs = static_cast<double>(activeGpuTicksSum3d.load(std::memory_order_relaxed)) * msPerTick /
-            frameCount;
+        snap.frameSpanMs = static_cast<double>(frameNsSum3d.load(std::memory_order_relaxed)) /
+            frameCount / kNsPerMs;
+        snap.frameSpanMaxMs = static_cast<double>(frameNsMax3d.load(std::memory_order_relaxed)) / kNsPerMs;
+        snap.activeGpuMs = static_cast<double>(activeGpuNsSum3d.load(std::memory_order_relaxed)) /
+            frameCount / kNsPerMs;
     }
     snap.gpuBusyPct = ComputeGpuBusyPct(snap.activeGpuMs, snap.frameSpanMs);
     return snap;
@@ -92,11 +112,12 @@ GpuUtilizationSnapshot ScarlettGpuTimestampProfile::GetUtilizationSnapshot3d() c
 
 void ScarlettGpuTimestampProfile::RecordReadbackDelta(UINT64 freqHz, UINT64 deltaTicks) noexcept
 {
-    if (freqHz > 0ull) {
-        readbackFrequencyHz.store(freqHz, std::memory_order_relaxed);
+    if (freqHz == 0ull) {
+        return;
     }
+    readbackFrequencyHz.store(freqHz, std::memory_order_relaxed);
     readbackSamples.fetch_add(1ull, std::memory_order_relaxed);
-    readbackDeltaTicksSum.fetch_add(deltaTicks, std::memory_order_relaxed);
+    readbackDeltaNsSum.fetch_add(TicksToNs(deltaTicks, freqHz), std::memory_order_relaxed);
 }
 
 ScarlettGpuTimestampProfile& GetScarlettGpuTimestampProfile() noexcept

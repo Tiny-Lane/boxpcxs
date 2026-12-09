@@ -127,6 +127,9 @@ public:
         UINT64 sharedSystemMemoryBytes = 0ull;
         Microsoft::WRL::ComPtr<IDXGIAdapter3> adapter3;
         DxgiMemoryInfoProvider memoryProvider{};
+        // Per-device feature captured at budget initialization so snapshots
+        // report this budget's device, not the process-wide last query.
+        bool gpuUploadHeapSupported = false;
     };
 
     // Actionable Cache-class trim plan (strictly kept mip/texture caches + idle staging;
@@ -178,6 +181,7 @@ public:
         UINT64 reclaimTriggers = 0ull;
         // Tagged placed-texture parent heaps for this budget, through native release.
         UINT64 budgetPlacedTexHeapBytes = 0ull;
+        bool gpuUploadHeapSupported = false;
     };
     using VramBudgetSnapshot = Stats;
 

@@ -1336,6 +1336,7 @@ HRESULT CreateXboxDevice(
             pc_compat::ScarlettVramBudget::AdapterMemoryConfig budgetConfig{};
             budgetConfig.isUma = cachedFeatures.isUma;
             budgetConfig.isCacheCoherentUma = cachedFeatures.isCacheCoherentUma;
+            budgetConfig.gpuUploadHeapSupported = cachedFeatures.gpuUploadHeapSupported;
             budgetConfig.dedicatedVideoMemoryBytes = cachedFeatures.dedicatedVideoMemoryBytes;
             budgetConfig.sharedSystemMemoryBytes = cachedFeatures.sharedSystemMemoryBytes;
             budgetConfig.adapter3 = cachedFeatures.adapter3;
