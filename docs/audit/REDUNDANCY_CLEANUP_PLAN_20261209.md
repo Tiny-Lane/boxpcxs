@@ -45,7 +45,6 @@
 2. R38 真实 XMem reservation 销毁重建变体（当前仅模拟页表覆盖）。
 3. R67 XMemCompat 分类分支与 `VirtualQuery` 失败形状（当前以普通分配与文件映射覆盖段数边界）。
 4. 次要缺口：R64 恒等拷贝与 array+shrink 组合、R40 `overTargetMs` 时长累积、R71 非零环境覆写分组、R66 标题基址非页对齐与基线淘汰路径。
-5. `h04b-native-readback-charge` 进程内状态交互单独定位（既有问题，见第 7 节）。
 
 ## 5. 尚需核验的结构性问题（不计入任务数）
 
@@ -77,4 +76,4 @@ pwsh -NoProfile -File ./d3d12_xs/build.ps1 -SkipBuild -Gate strict
 
 每项关闭前：重新核对现役引用及导出；对应 CPU/GPU/SDK/ABI oracle 通过；按改动边界单独提交，保留源码 SHA、日志和实际覆盖范围于提交记录或运行审计。新结构需要实测分配、锁、CPU/GPU 时间、VRAM，不能以静态 LOC 推算 FPS。协调并行构建，不覆盖他人改动或产物；本报告不存放已完成项目。
 
-首轮运行记录：快速与严格门禁全部套件通过，仅 `h04b-native-readback-charge` 在前序 `r09-alias-prefilter-and-bounded-cap` 之后失败（staging declined），单独运行通过；`17f62fc` 基线同顺序可复现，为既有进程内状态交互，待单独定位。第二批验证结果完成后在此追加记录。
+首轮运行记录：快速与严格门禁全部套件通过，仅 `h04b-native-readback-charge` 在前序 `r09-alias-prefilter-and-bounded-cap` 之后失败（staging declined），单独运行通过；`17f62fc` 基线同顺序可复现，为既有进程内状态交互。后续定位确认 r09 未释放进程级 SmallReadbackStagingPool，已在 r09 清理路径补释放调用；复跑快速门禁 296/296、Binding/UMA 全套 102/102，详见运行时审计「第二批复查发现与未闭环项」H04b 行。
