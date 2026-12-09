@@ -423,27 +423,60 @@ UINT64 ProjectedPageUploadHashKeyAfterClears(
                 }
             }
         }
-        // Reuse one scratch buffer across clears: each subtraction grows the
-        // range count by at most one, so capacity converges after a few rounds
-        // instead of allocating a fresh vector per clear.
-        std::vector<pc_compat::GpuWrittenResourceTracker::ByteRange> next;
-        for (size_t ci = clearBeginIdx; ci < pendingGpuClears.size() && !rem.empty(); ++ci) {
-            const auto& c = pendingGpuClears[ci];
-            if (c.end <= nativeBaseOffset) continue;
-            const UINT64 cb = (c.begin > nativeBaseOffset) ? (c.begin - nativeBaseOffset) : 0ull;
-            const UINT64 ce = c.end - nativeBaseOffset;
-            if (ce <= pageOff || cb >= pageEnd) continue;
-            next.clear();
-            next.reserve(rem.size() + 1u);
-            for (const auto& r : rem) {
-                if (ce <= r.begin || cb >= r.end) {
-                    next.push_back(r);
+        if (!rem.empty()) {
+            // gpuRanges is sorted and disjoint (hence so is rem), and the
+            // clears appended for this page are in ascending native order.
+            // Clip them to the page and merge overlaps/adjacencies once,
+            // then subtract with a single merge pass over rem x clears.
+            // Emission stays per rem piece, so rem boundaries (including
+            // adjacent pieces) are preserved exactly as sequential
+            // subtraction preserved them.
+            std::vector<pc_compat::GpuWrittenResourceTracker::ByteRange> clears;
+            if (clearBeginIdx < pendingGpuClears.size()) {
+                clears.reserve(pendingGpuClears.size() - clearBeginIdx);
+            }
+            for (size_t ci = clearBeginIdx; ci < pendingGpuClears.size(); ++ci) {
+                const auto& c = pendingGpuClears[ci];
+                if (c.end <= nativeBaseOffset) continue;
+                const UINT64 cb = (c.begin > nativeBaseOffset) ? (c.begin - nativeBaseOffset) : 0ull;
+                const UINT64 ce = c.end - nativeBaseOffset;
+                if (ce <= pageOff || cb >= pageEnd) continue;
+                const UINT64 clippedBegin = (std::max)(cb, pageOff);
+                const UINT64 clippedEnd = (std::min)(ce, pageEnd);
+                if (clippedEnd <= clippedBegin) {
+                    continue;
+                }
+                if (!clears.empty() && clippedBegin <= clears.back().end) {
+                    clears.back().end = (std::max)(clears.back().end, clippedEnd);
                 } else {
-                    if (cb > r.begin) next.push_back({r.begin, cb});
-                    if (ce < r.end) next.push_back({ce, r.end});
+                    clears.push_back({clippedBegin, clippedEnd});
                 }
             }
-            rem.swap(next);
+            std::vector<pc_compat::GpuWrittenResourceTracker::ByteRange> remaining;
+            remaining.reserve(rem.size() + clears.size());
+            size_t clearIdx = 0u;
+            for (const auto& r : rem) {
+                while (clearIdx < clears.size() && clears[clearIdx].end <= r.begin) {
+                    ++clearIdx;
+                }
+                UINT64 cursor = r.begin;
+                for (size_t cj = clearIdx; cj < clears.size() && clears[cj].begin < r.end; ++cj) {
+                    const auto& c = clears[cj];
+                    if (c.begin > cursor) {
+                        remaining.push_back({cursor, c.begin});
+                    }
+                    if (c.end > cursor) {
+                        cursor = c.end;
+                    }
+                    if (cursor >= r.end) {
+                        break;
+                    }
+                }
+                if (cursor < r.end) {
+                    remaining.push_back({cursor, r.end});
+                }
+            }
+            rem.swap(remaining);
         }
     } catch (...) {
         return 1ull;
