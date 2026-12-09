@@ -1364,6 +1364,27 @@ int RunPendingRawActiveLeaseEviction()
             return 1;
         }
     }
+    // Exact-size reuse (NEW-LARP2-10R): a wider cached lease must not serve a
+    // shorter request; the shorter request materializes a fresh exact lease.
+    {
+        const SIZE_T prefixTable = base + SIZE_T{tableSlot + 30u} * increment;
+        D3D12_GPU_DESCRIPTOR_HANDLE hWide{}, hNarrow{};
+        ComPtr<Bridge::DynamicTableLease> leaseWide, leaseNarrow;
+        if (FAILED(bridge.ResolveGpuTableForTranslated(prefixTable, 2u, hWide, nullptr, nullptr, nullptr,
+                &leaseWide, true)) || !leaseWide || leaseWide->Count() != 2u) {
+            std::puts("FAIL: exact-size fixture did not publish 2-slot lease");
+            return 1;
+        }
+        const auto statsBeforeExact = bridge.GetCpuMirrorStats();
+        if (FAILED(bridge.ResolveGpuTableForTranslated(prefixTable, 1u, hNarrow, nullptr, nullptr, nullptr,
+                &leaseNarrow, true)) || !leaseNarrow || leaseNarrow->Count() != 1u ||
+            leaseNarrow.Get() == leaseWide.Get() ||
+            bridge.GetCpuMirrorStats().drawTableMismatchRebuilds <=
+                statsBeforeExact.drawTableMismatchRebuilds) {
+            std::puts("FAIL: shorter request reused wider lease instead of exact-size rebuild");
+            return 1;
+        }
+    }
     std::puts("PASS: pending raw active lease survives unrelated eviction (exact & prefix) and preserves each GPU publication across source changes");
     return 0;
 }

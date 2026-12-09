@@ -3209,7 +3209,7 @@ ScarlettDescriptorBridge::CpuMirrorStats ScarlettDescriptorBridge::GetCpuMirrorS
     COPY_STAT(pendingSrvTableCandidates); COPY_STAT(pendingSrvTableReuseHits);
     COPY_STAT(tableMutGenReuseHits); COPY_STAT(shardInvReuseHits);
     COPY_STAT(fastNotBufferSkips); COPY_STAT(touchedHeapSyncSkips); COPY_STAT(bgTexUpgradeDrains);
-    COPY_STAT(drawTableSizeAnomalies);
+    COPY_STAT(drawTableSizeAnomalies); COPY_STAT(drawTableMismatchRebuilds);
     COPY_STAT(fastReuseAttempts); COPY_STAT(fastReuseCbvHits); COPY_STAT(fastReuseTokenCmpHits);
     COPY_STAT(fastReuseMissNoSrcWay); COPY_STAT(fastReuseMissNotEligible);
     COPY_STAT(fastReuseMissHasTitleCbv); COPY_STAT(fastReuseMissCbvChanged);

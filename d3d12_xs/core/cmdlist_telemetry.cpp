@@ -1186,7 +1186,7 @@ private:
                         "resOom=%llu resInv=%llu resDir=%llu resDyn=%llu poolDrain=%llu "
                         "bSweep(ovf=%llu frm=%llu z=%llu inc=%llu) "
                         "srvReuse(cand=%llu hit=%llu pCand=%llu pHit=%llu) "
-                        "journal(mutGenReuse=%llu shardInvReuse=%llu fastNotBuf=%llu untouchedSkip=%llu bgTex=%llu tblAnom=%llu)\n",
+                        "journal(mutGenReuse=%llu shardInvReuse=%llu fastNotBuf=%llu untouchedSkip=%llu bgTex=%llu tblAnom=%llu tblRebuild=%llu)\n",
                         ull(ms.tableSyncs), ull(ms.cbvMirrored), ull(ms.srvMirrored), ull(ms.uavMirrored),
                         ull(ms.lazyMirrored), ull(ms.nullSlots), ull(ms.bindlessPages), ull(ms.bindlessSlots),
                         ull(ms.writeWatchActive), ull(ms.resolveOom), ull(ms.resolveInv),
@@ -1196,7 +1196,8 @@ private:
                         ull(ms.pendingSrvTableCandidates), ull(ms.pendingSrvTableReuseHits),
                         ull(ms.tableMutGenReuseHits), ull(ms.shardInvReuseHits),
                         ull(ms.fastNotBufferSkips), ull(ms.touchedHeapSyncSkips),
-                        ull(ms.bgTexUpgradeDrains), ull(ms.drawTableSizeAnomalies)));
+                        ull(ms.bgTexUpgradeDrains), ull(ms.drawTableSizeAnomalies),
+                        ull(ms.drawTableMismatchRebuilds)));
                     if (IsPhaseProfileEnabledFast()) {
                         appendFmt(std::snprintf(line, sizeof(line),
                             "[pc_compat][ud_resolve_prof] setup=%.2fms sync=%.2fms(dir=%.2fms[pend=%.2fms defTex=%.2fms] cbv=%.2fms mat=%.2fms) copy=%.2fms popOther=%.2fms "

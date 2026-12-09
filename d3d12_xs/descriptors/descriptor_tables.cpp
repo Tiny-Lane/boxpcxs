@@ -3355,7 +3355,10 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             for (const auto& way : shareTables->srcSets[srcSetIdx]) {
                 if (!way.lease || way.keyLo != uint64_t{index}) continue;
                 if (!way.fastReuseEligible) { noteMiss(1u); continue; }
-                if (way.count < clampedCount || way.maxUavShadowRelSlot > clampedCount ||
+                if (way.count > clampedCount) {
+                    cpuMirrorStats_.drawTableMismatchRebuilds.fetch_add(1ull, std::memory_order_relaxed);
+                }
+                if (way.count != clampedCount || way.maxUavShadowRelSlot > clampedCount ||
                     way.hasHalfView || way.rawUavDwordMask != tailMask ||
                     (requireViewAddr && !way.lease->viewAddresses_)) {
                     noteMiss(2u);
@@ -3902,9 +3905,17 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                         shareTables->srcLocks[srcSetIdx & (DynamicTablePool::kActiveShareLockShards - 1u)].lock);
                     for (const auto& way : shareTables->srcSets[srcSetIdx]) {
                         if (!way.lease || way.keyLo != uint64_t{index}) continue;
+                        const auto epState = checkWayEpochs(way);
+                        if (way.count > clampedCount &&
+                            epState != ShareEpochState::CheckPendingPublications) {
+                            // Wider cached leases serve shorter requests only for
+                            // validated pending-publication candidates (P0-1C);
+                            // otherwise rebuild at the exact requested size.
+                            cpuMirrorStats_.drawTableMismatchRebuilds.fetch_add(1ull, std::memory_order_relaxed);
+                            continue;
+                        }
                         if (way.count < clampedCount) { sawPrefixShort = true; continue; }
                         if (way.maxUavShadowRelSlot > clampedCount) continue;
-                        const auto epState = checkWayEpochs(way);
                         if (epState == ShareEpochState::Stale) { sawEpochReject = true; continue; }
                         auto* const cand = way.lease;
                         if (way.keyHi == firstKeyMix && cand->activeSlotKeys_.size() >= clampedCount &&
