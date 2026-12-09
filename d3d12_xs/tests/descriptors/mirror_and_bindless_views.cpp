@@ -1096,6 +1096,102 @@ int RunDeferredMirrorRawReplacement()
     return 0;
 }
 
+int RunRawViewRangeCopy()
+{
+    using Bridge = pc_compat::ScarlettDescriptorBridge;
+    using Microsoft::WRL::ComPtr;
+    constexpr UINT32 firstWord = 0x136522E3u, secondWord = 0x7CD12479u;
+    ComPtr<ID3D12Device> device;
+    ComPtr<ID3D12Resource> first, second;
+    if (!CreateOracleD3D12Device(device) ||
+        !CreateMirrorRawSource(device.Get(), firstWord, first) ||
+        !CreateMirrorRawSource(device.Get(), secondWord, second)) return 2;
+
+    using Token = Bridge::CpuMirrorToken;
+    constexpr UINT slots = 16u;
+    constexpr UINT step = sizeof(Token);
+    constexpr auto type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    if (device->GetDescriptorHandleIncrementSize(type) != step) return 2;
+    alignas(64) std::array<Token, slots> source{}, dest{};
+    const auto titleHandle = [](Token& token) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        return {reinterpret_cast<SIZE_T>(&token)};
+    };
+    Bridge bridge(device.Get());
+    bridge.SetCpuCopyMirrorEnabled(true);
+    Bridge::HeapOptions sourceOpts{}, destOpts{};
+    sourceOpts.xboxCpu = {titleHandle(source.front()).ptr, step};
+    sourceOpts.mirrorXboxCpu = true;
+    destOpts.xboxCpu = destOpts.xboxGpu = {titleHandle(dest.front()).ptr, step};
+    destOpts.mirrorXboxCpu = true;
+    std::unique_ptr<Bridge::Heap> cpu, visibleHeap;
+    if (FAILED(bridge.CreateHeap({type, slots, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0u}, sourceOpts, cpu)) ||
+        FAILED(bridge.CreateHeap({type, slots, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u}, destOpts, visibleHeap)) ||
+        !visibleHeap || visibleHeap->DirectVisibleCount() <= 4u) return 2;
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC raw{};
+    raw.Format = DXGI_FORMAT_R32_TYPELESS;
+    raw.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    raw.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    raw.Buffer = {0u, kMirrorRawSourceBytes / sizeof(UINT32), 0u, D3D12_BUFFER_SRV_FLAG_RAW};
+    const auto writeView = [&](ID3D12Resource* resource, Token& token) {
+        return SUCCEEDED(bridge.CreateShaderResourceView(resource, &raw, titleHandle(token)));
+    };
+    if (!writeView(first.Get(), source[0]) || !writeView(second.Get(), source[1]) ||
+        !writeView(first.Get(), source[3]) || !writeView(first.Get(), dest[0]) ||
+        !writeView(first.Get(), dest[1]) || !writeView(second.Get(), dest[4])) return 2;
+
+    DeferredMirrorTestDecoder decoder{first.Get()};
+    decoder.Attach(bridge);
+    const auto sourceDesc = first->GetDesc();
+    Token pending{};
+    if (FAILED(bridge.StagePendingRawWrite(titleHandle(pending).ptr, false, &sourceDesc,
+        static_cast<uint8_t>(sizeof(sourceDesc)), &raw, static_cast<uint8_t>(sizeof(raw)))) ||
+        !Bridge::IsPendingRawToken(pending)) return 2;
+
+    source[2] = source[1];  // Raw-only.
+    source[3] = source[1];  // Supersedes the staging descriptor for first.
+    source[7] = pending;    // A pending token copied from outside the registered heap.
+    const D3D12_CPU_DESCRIPTOR_HANDLE targets[]{
+        titleHandle(dest[0]), titleHandle(dest[1]), titleHandle(dest[4]), titleHandle(dest[5])};
+    const D3D12_CPU_DESCRIPTOR_HANDLE sources[]{titleHandle(source[2]), titleHandle(source[0]), titleHandle(source[7])};
+    const UINT sizes[]{2u, 1u, 1u};
+    if (FAILED(bridge.CopyDescriptors(ARRAYSIZE(targets), targets, nullptr, ARRAYSIZE(sources), sources, sizes, type))) {
+        std::puts("FAIL: CopyDescriptors rejected a mixed raw SRV range");
+        return 1;
+    }
+
+    const auto tokensMatch = [&]() {
+        return std::memcmp(&dest[0], &source[1], step) == 0 &&
+            std::memcmp(&dest[1], &source[1], step) == 0 &&
+            std::memcmp(&dest[4], &source[0], step) == 0 &&
+            std::memcmp(&dest[5], &pending, step) == 0;
+    };
+    source[5] = source[1];
+    source[5].view.recordId = 0u;  // Live-looking tag with an invalid store record.
+    const D3D12_CPU_DESCRIPTOR_HANDLE invalid[]{titleHandle(source[0]), titleHandle(source[5])};
+    if (!tokensMatch() || bridge.CopyDescriptors(2u, targets, nullptr, ARRAYSIZE(invalid), invalid, nullptr,
+        type) != E_INVALIDARG || !tokensMatch()) {
+        std::puts("FAIL: mixed SRV mirror bytes differ or an invalid tail published the prefix");
+        return 1;
+    }
+
+    // Bind the native heap directly without a mirror scan. A title-only byte
+    // copy can pass the token check above while still leaving old GPU views.
+    ID3D12DescriptorHeap* const visible = visibleHeap->NativeVisibleHeap();
+    const auto start = visible->GetGPUDescriptorHandleForHeapStart();
+    const std::array handles{start, D3D12_GPU_DESCRIPTOR_HANDLE{start.ptr + step},
+        D3D12_GPU_DESCRIPTOR_HANDLE{start.ptr + 4u * step}, D3D12_GPU_DESCRIPTOR_HANDLE{start.ptr + 5u * step}};
+    std::array<UINT32, handles.size()> values{};
+    if (!ReadMirroredRawSrvWords(device.Get(), visible, handles, values)) return 2;
+    if (values != std::array{secondWord, secondWord, firstWord, firstWord}) {
+        std::printf("FAIL: copied raw SRVs read %08X %08X %08X %08X on GPU\n",
+                    values[0], values[1], values[2], values[3]);
+        return 1;
+    }
+    std::puts("PASS: mixed raw SRV range copy published exact title bytes and native GPU views");
+    return 0;
+}
+
 // Pending raw active lease eviction GPU oracle.
 int RunPendingRawActiveLeaseEviction()
 {
@@ -4431,6 +4527,10 @@ void RegisterMirrorAndBindlessViewsCases(std::vector<pc_compat::test_runner::Cas
         "mirror-deferred-raw-replacement", "descriptors", "mirror", kDepGpu, true, true, false,
         "Deferred mirror raw replacement",
         []() { return RunDeferredMirrorRawReplacement(); }));
+    cases.push_back(MakeCaseSpec(
+        "mirror-raw-view-range-copy", "descriptors", "mirror,copy", kDepGpu, true, true, false,
+        "Gather and scatter mixed raw SRVs across heaps with native GPU readback",
+        []() { return RunRawViewRangeCopy(); }));
     cases.push_back(MakeCaseSpec(
         "mirror-pending-raw-lease-eviction", "descriptors", "mirror", kDepGpu, true, true, false,
         "Pending raw active lease eviction",

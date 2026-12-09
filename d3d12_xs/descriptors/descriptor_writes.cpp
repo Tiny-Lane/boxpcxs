@@ -898,13 +898,10 @@ bool ScarlettDescriptorBridge::Publish(const Span& span,
         }
     }
     heap.ClearDirectCbvSlotBoundRange(span.index, span.count);
-    // Ensure shader-visible mirrored heaps record lastSyncedTokenSig during initial
-    // static/setup descriptor population so the first frame's ResolveGpuTableForTranslated
-    // does not redundantly re-materialize every pre-populated SRV/UAV/CBV slot.
+    // Track the native version in CPU staging heaps as well. Both can be
+    // sources of a descriptor copy after the title writes their mirror directly.
     auto* sigs = heap.lastSyncedTokenSigPtr_.load(std::memory_order_acquire);
-    if (!sigs && heap.IsShaderVisible() && heap.mirrorXboxCpu_ &&
-        span.index < heap.DirectVisibleCount() &&
-        cpuCopyMirrorEnabled_.load(std::memory_order_acquire)) {
+    if (!sigs && heap.mirrorXboxCpu_ && cpuCopyMirrorEnabled_.load(std::memory_order_acquire)) {
         sigs = heap.EnsureLastSyncedTokenSigs();
     }
     const UINT sigSpanCount = (sigs != nullptr && span.index < heap.lastSyncedTokenSigCount_)

@@ -2403,9 +2403,6 @@ HRESULT ScarlettDescriptorBridge::CopyDescriptors(UINT destCount, const D3D12_CP
             for (size_t j = 0; j < i; ++j) if (Overlaps(dest[i], dest[j])) return E_INVALIDARG;
             for (const Span& from : source) if (Overlaps(dest[i], from)) return E_INVALIDARG;
         }
-        for (const Span& from : source) {
-            if (!Initialized(*from.heap, from.index, from.count)) return E_NOTIMPL;
-        }
         auto walk = [&](auto visit) {
             size_t from = 0;
             UINT consumed = 0;
@@ -2425,6 +2422,11 @@ HRESULT ScarlettDescriptorBridge::CopyDescriptors(UINT destCount, const D3D12_CP
         if (!walk([](const Span& to, const Span& from) { return to.heap->nodeMask_ == from.heap->nodeMask_; })) return E_INVALIDARG;
         const bool requireBatchPreProbe = (dest.size() > 1u);
         for (const Span& to : dest) if (!CanMirror(to, requireBatchPreProbe)) return E_ACCESSDENIED;
+        // Preflight every source before publishing any destination range. A bad
+        // token at the end must not leave a prefix of the copy in the destination.
+        for (const Span& from : source) {
+            if (const HRESULT hr = PrepareCopySource(from, true); FAILED(hr)) return hr;
+        }
         return walk([&](const Span& to, const Span& from) { return Copy(to, from); }) ? S_OK : E_ACCESSDENIED;
     } catch (const std::bad_alloc&) {
         return E_OUTOFMEMORY;
@@ -3254,6 +3256,72 @@ bool ScarlettDescriptorBridge::WriteFallbackSlot(Heap& destHeap, UINT destIndex,
     return true;
 }
 
+HRESULT ScarlettDescriptorBridge::PrepareCopySource(const Span& source, bool allowRawMirrorCopy) const
+{
+    Heap& heap = *source.heap;
+    const auto type = heap.type_;
+    const bool sampler = type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+    const auto& mirror = heap.cpuRanges_[0];
+    if (!allowRawMirrorCopy || !CpuCopyMirrorEnabled() || !heap.mirrorXboxCpu_ ||
+        (!sampler && type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) ||
+        mirror.increment < (sampler ? sizeof(SamplerMirrorToken) : sizeof(CpuMirrorToken))) {
+        return Initialized(heap, source.index, source.count) ? S_OK : E_NOTIMPL;
+    }
+
+    // Token bytes are authoritative even when the source slot was already
+    // initialized. Copying its old staging descriptor while marking the new
+    // token as synchronized would make subsequent binds reuse stale data.
+    auto* const signatures = heap.EnsureLastSyncedTokenSigs();
+    if (!signatures) return E_OUTOFMEMORY;
+    for (UINT slot = source.index; slot < source.index + source.count; ++slot) {
+        const uint64_t current = signatures[slot].load(std::memory_order_acquire);
+        const uint8_t state = heap.initialized_[slot].load(std::memory_order_acquire);
+        const bool initialized = state != Heap::kSlotStateUninitialized;
+        const auto* bytes = reinterpret_cast<const void*>(static_cast<SIZE_T>(mirror.At(slot)));
+
+        if (sampler) {
+            SamplerMirrorToken token{};
+            if (!descriptor_bridge_detail::SehCopyMemory(&token, bytes, sizeof(token))) return E_ACCESSDENIED;
+            if (token.magic == kSamplerMirrorTokenMagic) {
+                if (initialized && ComputeSamplerMirrorTokenSig(token) == current) continue;
+                heap.BumpTableMutationGen(slot);
+                bool complete = false;
+                SyncDirectMirroredSamplerRange(heap, slot, 1u, &complete, true);
+                if (!complete || signatures[slot].load(std::memory_order_acquire) !=
+                                     ComputeSamplerMirrorTokenSig(token)) return E_INVALIDARG;
+                continue;
+            }
+            if (initialized && current == 0ull) continue;
+            const SamplerMirrorToken empty{};
+            if (std::memcmp(&token, &empty, sizeof(token)) != 0) return E_INVALIDARG;
+        } else {
+            CpuMirrorToken token{};
+            if (!descriptor_bridge_detail::SehCopyMemory(&token, bytes, sizeof(token))) return E_ACCESSDENIED;
+            if (token.magic == kCpuMirrorTokenMagic) {
+                const uint64_t expected = ComputeCpuMirrorTokenSig(token);
+                if (initialized && state != Heap::kSlotStatePendingRaw &&
+                    IsTokenSigMatched(token, expected, current)) continue;
+                if (!IsPendingRawToken(token) && !IsCpuMirrorTokenLive(token)) return E_INVALIDARG;
+                heap.BumpTableMutationGen(slot);
+                (void)SyncDirectMirroredSlot(heap, slot, token, 0ull, 0ull, true);
+                if (!Initialized(heap, slot, 1u) ||
+                    !IsTokenSigMatched(token, expected, signatures[slot].load(std::memory_order_acquire))) {
+                    return E_INVALIDARG;
+                }
+                continue;
+            }
+            if (initialized && current == 0ull) continue;
+            const CpuMirrorToken empty{};
+            if (std::memcmp(&token, &empty, sizeof(token)) != 0) return E_INVALIDARG;
+        }
+
+        // A zeroed title descriptor carries no native view. Initialize native
+        // staging with the existing per-type empty descriptor.
+        if (!WriteFallbackSlot(heap, slot, 0ull, 0u)) return E_ACCESSDENIED;
+    }
+    return S_OK;
+}
+
 HRESULT ScarlettDescriptorBridge::CopySimple(UINT count, SIZE_T dest, SIZE_T source, D3D12_DESCRIPTOR_HEAP_TYPE type,
                    bool privateCopy, bool allowRawMirrorCopy)
 {
@@ -3263,26 +3331,12 @@ HRESULT ScarlettDescriptorBridge::CopySimple(UINT count, SIZE_T dest, SIZE_T sou
     const Span to = FindCpu(type, dest, count);
     const Span from = FindCpu(type, source, count);
     if (!to.heap || !from.heap || Overlaps(to, from) || to.heap->nodeMask_ != from.heap->nodeMask_) return E_INVALIDARG;
-    if (!Initialized(*from.heap, from.index, from.count)) {
-        if (!allowRawMirrorCopy || (type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && type != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)) {
-            if (privateCopy) ClearInitialized(to);
-            return E_NOTIMPL;
-        }
-        if (!CanMirror(to)) return E_ACCESSDENIED;
-        const auto& sourceAlias = from.heap->cpuRanges_[0];
-        for (UINT i = 0; i < count; ++i) {
-            const UINT sourceIndex = from.index + i, destIndex = to.index + i;
-            if (from.heap->initialized_[sourceIndex].load(std::memory_order_acquire) != 0u) {
-                if (!Copy(Span{to.heap, destIndex, 1u}, Span{from.heap, sourceIndex, 1u})) return E_ACCESSDENIED;
-            } else {
-                const UINT64 rawAddress = from.heap->mirrorXboxCpu_ ? sourceAlias.At(sourceIndex) : 0u;
-                const bool rawReadable = rawAddress && descriptor_bridge_detail::SehProbeReadable(rawAddress, sourceAlias.increment);
-                if (!WriteFallbackSlot(*to.heap, destIndex, rawReadable ? rawAddress : 0u, sourceAlias.increment)) return E_ACCESSDENIED;
-            }
-        }
-        return S_OK;
+    if (!CanMirror(to)) return E_ACCESSDENIED;
+    if (const HRESULT hr = PrepareCopySource(from, allowRawMirrorCopy); FAILED(hr)) {
+        if (privateCopy && hr == E_NOTIMPL) ClearInitialized(to);
+        return hr;
     }
-    return (CanMirror(to) && Copy(to, from)) ? S_OK : E_ACCESSDENIED;
+    return Copy(to, from) ? S_OK : E_ACCESSDENIED;
 }
 
 void ScarlettDescriptorBridge::CopyHeapMetadata(const Span& dest, const Span& source)

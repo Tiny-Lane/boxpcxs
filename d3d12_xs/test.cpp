@@ -4094,6 +4094,88 @@ bool RunScarlettPipelineStream(TestRunState& s)
         s.queueFixture.scarlett, s.queueFixture.vtable, s.sanitizedRootSigBlob.Get());
 }
 
+bool RunScarlettRawSamplerRangeCopy(TestRunState& s)
+{
+    if (!s.queueFixture.EnsureInitialized(s.api)) return false;
+    void* const device = s.queueFixture.scarlett;
+    const FARPROC* const table = s.queueFixture.vtable;
+    using CreateHeapFn = HRESULT(STDMETHODCALLTYPE*)(void*, const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID, void**);
+    using CpuStartFn = SIZE_T(STDMETHODCALLTYPE*)(void*);
+    using CreateSamplerFn = void(STDMETHODCALLTYPE*)(void*, const D3D12_SAMPLER_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE);
+    using CopyRangesFn = void(STDMETHODCALLTYPE*)(void*, UINT, const D3D12_CPU_DESCRIPTOR_HANDLE*, const UINT*,
+        UINT, const D3D12_CPU_DESCRIPTOR_HANDLE*, const UINT*, D3D12_DESCRIPTOR_HEAP_TYPE);
+    using CopySimpleFn = void(STDMETHODCALLTYPE*)(void*, UINT, SIZE_T, UINT64, UINT);
+    const auto createHeap = std::bit_cast<CreateHeapFn>(table[14u]);
+    const auto createSampler = std::bit_cast<CreateSamplerFn>(table[22u]);
+    const auto copyRanges = std::bit_cast<CopyRangesFn>(table[0xB8u / sizeof(FARPROC)]);
+    const auto copySimple = std::bit_cast<CopySimpleFn>(table[0xC0u / sizeof(FARPROC)]);
+    constexpr auto type = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+    const D3D12_DESCRIPTOR_HEAP_DESC desc{type, 8u, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0u};
+    ComPtr<IUnknown> source, dest;
+    const auto makeHeap = [&](ComPtr<IUnknown>& heap) -> SIZE_T {
+        if (FAILED(createHeap(device, &desc, __uuidof(ID3D12DescriptorHeap),
+                               reinterpret_cast<void**>(heap.GetAddressOf())))) return 0u;
+        const auto heapTable = *reinterpret_cast<const FARPROC* const*>(heap.Get());
+        return std::bit_cast<CpuStartFn>(heapTable[9u])(heap.Get());
+    };
+    const SIZE_T src = makeHeap(source), dst = makeHeap(dest);
+    const UINT step = s.queueFixture.desktop->GetDescriptorHandleIncrementSize(type);
+    constexpr uint32_t samplerMagic = 0x534D5054u;
+    if (!src || !dst || step < 16u) return false;
+    const auto handleAt = [step](SIZE_T base, UINT slot) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        return {base + SIZE_T{step} * slot};
+    };
+    const auto bytesAt = [&](SIZE_T base, UINT slot) { return reinterpret_cast<void*>(handleAt(base, slot).ptr); };
+    D3D12_SAMPLER_DESC a{};
+    a.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+    a.AddressU = a.AddressV = a.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    a.MaxAnisotropy = 1u;
+    a.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+    a.MaxLOD = D3D12_FLOAT32_MAX;
+    auto b = a;
+    b.AddressU = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+    createSampler(device, &a, handleAt(src, 0u));
+    createSampler(device, &b, handleAt(src, 1u));
+    createSampler(device, &a, handleAt(src, 3u));
+    createSampler(device, &a, handleAt(dst, 0u));
+    createSampler(device, &a, handleAt(dst, 1u));
+    createSampler(device, &b, handleAt(dst, 4u));
+    uint32_t magic = 0u;
+    std::memcpy(&magic, bytesAt(src, 0u), sizeof(magic));
+    if (magic != samplerMagic || std::memcmp(bytesAt(src, 0u), bytesAt(src, 1u), step) == 0) return false;
+
+    // Slot 2 has no prior API write. Slot 3 has a stale native sampler.
+    std::memcpy(bytesAt(src, 2u), bytesAt(src, 1u), step);
+    std::memcpy(bytesAt(src, 3u), bytesAt(src, 1u), step);
+    const D3D12_CPU_DESCRIPTOR_HANDLE sources[]{handleAt(src, 2u), handleAt(src, 0u)};
+    const UINT sourceCounts[]{2u, 1u};
+    const D3D12_CPU_DESCRIPTOR_HANDLE targets[]{handleAt(dst, 0u), handleAt(dst, 1u), handleAt(dst, 4u)};
+    copyRanges(device, ARRAYSIZE(targets), targets, nullptr, ARRAYSIZE(sources), sources, sourceCounts, type);
+    const auto rangeMatches = [&]() {
+        return std::memcmp(bytesAt(dst, 0u), bytesAt(src, 1u), step) == 0 &&
+            std::memcmp(bytesAt(dst, 1u), bytesAt(src, 1u), step) == 0 &&
+            std::memcmp(bytesAt(dst, 4u), bytesAt(src, 0u), step) == 0;
+    };
+    if (!rangeMatches()) {
+        std::puts("FAIL: Scarlett 0xB8 lost a raw or mixed sampler range");
+        return false;
+    }
+
+    // A token with a nonexistent store record invalidates the whole request.
+    std::memcpy(bytesAt(src, 5u), bytesAt(src, 1u), step);
+    constexpr uint32_t invalidRecord = UINT32_MAX;
+    std::memcpy(static_cast<uint8_t*>(bytesAt(src, 5u)) + 8u, &invalidRecord, sizeof(invalidRecord));
+    const D3D12_CPU_DESCRIPTOR_HANDLE invalid[]{handleAt(src, 0u), handleAt(src, 5u)};
+    copyRanges(device, 2u, targets, nullptr, ARRAYSIZE(invalid), invalid, nullptr, type);
+    if (!rangeMatches()) {
+        std::puts("FAIL: Scarlett 0xB8 published part of an invalid sampler range");
+        return false;
+    }
+    std::memcpy(bytesAt(src, 6u), bytesAt(src, 1u), step);
+    copySimple(device, 1u, handleAt(dst, 4u).ptr, handleAt(src, 6u).ptr, type);
+    return std::memcmp(bytesAt(dst, 4u), bytesAt(src, 1u), step) == 0;
+}
+
 bool RunScarlettDebugLayer(TestRunState& s)
 {
     return TestScarlettDebugLayer(s.api, true);
@@ -4304,7 +4386,8 @@ bool UsesScarlettQueueFixture(const char* caseId) noexcept
            std::strcmp(caseId, "scarlett_unwrapped_private_data_value_split") == 0 ||
            std::strcmp(caseId, "scarlett_lazy_object_metadata") == 0 ||
            std::strcmp(caseId, "scarlett_gpu_only_ibv") == 0 ||
-           std::strcmp(caseId, "scarlett_pipeline_stream") == 0;
+           std::strcmp(caseId, "scarlett_pipeline_stream") == 0 ||
+           std::strcmp(caseId, "scarlett_raw_sampler_range_copy") == 0;
 }
 
 pc_compat::test_runner::CaseResult BoolResult(bool ok, const char* failReason = "test case failed")
@@ -4419,6 +4502,9 @@ int main(int argc, char** argv)
         {"scarlett_pipeline_stream", "pipeline", nullptr, kDepGpu | kDepDll, true, true, false,
          "Scarlett pipeline stream creation and subobject validation",
          [&](const CaseContext&) { return BoolResult(RunScarlettPipelineStream(state)); }},
+        {"scarlett_raw_sampler_range_copy", "device", nullptr, kDepGpu | kDepDll, true, true, false,
+         "Scarlett sampler range and simple copies from title mirror bytes",
+         [&](const CaseContext&) { return BoolResult(RunScarlettRawSamplerRangeCopy(state)); }},
         {"scarlett_debug_layer", "debug", nullptr, kDepGpu | kDepDll, true, true, false,
          "D3D12 Debug Layer copy-state and standard/extended command lists",
          [&](const CaseContext&) { return BoolResult(RunScarlettDebugLayer(state)); }},

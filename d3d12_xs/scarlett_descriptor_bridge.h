@@ -2918,9 +2918,8 @@ public:
     HRESULT WriteSamplerX(const void* samplerInfo, SIZE_T dest, DecodeSampler decode = nullptr,
                           void* context = nullptr);
 
-    // Scarlett device slot 0xC0 uses the same register/stack shape as the
-    // desktop simple copy. The optional fallback copies readable Xbox bytes or
-    // publishes an empty descriptor for a slot without a usable source.
+    // Scarlett slot 0xC0 uses the same argument layout as the desktop simple
+    // copy. Registered mirror sources can supply validated title descriptors.
     HRESULT CopyDescriptorsX(UINT count, SIZE_T dest, UINT64 source, UINT type, bool allowRawMirrorCopy = false);
 
     HRESULT CopyDescriptorsSimple(UINT count, D3D12_CPU_DESCRIPTOR_HANDLE dest,
@@ -3307,6 +3306,8 @@ private:
 
     bool WriteFallbackSlot(Heap& destHeap, UINT destIndex, UINT64 rawSourceAddr, UINT rawStride) const;
 
+    HRESULT PrepareCopySource(const Span& source, bool allowRawMirrorCopy) const;
+
     HRESULT CopySimple(UINT count, SIZE_T dest, SIZE_T source, D3D12_DESCRIPTOR_HEAP_TYPE type,
                        bool privateCopy, bool allowRawMirrorCopy);
 
@@ -3478,11 +3479,11 @@ private:
                         return E_ACCESSDENIED;
                     }
                     if (span.index < span.heap->DirectVisibleCount()) {
-                        (void)span.heap->EnsureLastSyncedTokenSigs();
                         const auto destVis = static_cast<SIZE_T>(span.heap->cpuRanges_[2].At(span.index));
                         device_->CopyDescriptorsSimple(1u, {destVis}, nativeSlot, span.heap->type_);
-                        span.heap->StoreLastSyncedTokenSig(span.index, ComputeSamplerMirrorTokenSig(tok));
                     }
+                    (void)span.heap->EnsureLastSyncedTokenSigs();
+                    span.heap->StoreLastSyncedTokenSig(span.index, ComputeSamplerMirrorTokenSig(tok));
                     span.heap->samplerMirrorHash0_.store(0ull, std::memory_order_release);
                     span.heap->initialized_[span.index].store(Heap::kSlotStateNative, std::memory_order_release);
                     return S_OK;
@@ -3903,7 +3904,8 @@ private:
     };
 
     UINT SyncDirectMirroredSamplerRange(
-        Heap& heap, UINT startSlot, UINT count, bool* outComplete = nullptr) const noexcept;
+        Heap& heap, UINT startSlot, UINT count, bool* outComplete = nullptr,
+        bool includeStaging = false) const noexcept;
 
     static D3D12_SHADER_RESOURCE_VIEW_DESC NormalizeSrvDesc(const D3D12_SHADER_RESOURCE_VIEW_DESC& src) noexcept;
 

@@ -311,25 +311,26 @@ uint32_t ScarlettDescriptorBridge::SamplerMirrorStore::HashKey32(const Key& key)
 }
 
 UINT ScarlettDescriptorBridge::SyncDirectMirroredSamplerRange(
-    Heap& heap, UINT startSlot, UINT count, bool* outComplete) const noexcept
+    Heap& heap, UINT startSlot, UINT count, bool* outComplete, bool includeStaging) const noexcept
 {
     if (outComplete) *outComplete = false;
     if (count == 0u || heap.type_ != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ||
-        !heap.visible_ || !heap.mirrorXboxCpu_) {
+        (!includeStaging && !heap.visible_) || !heap.mirrorXboxCpu_) {
         return 0u;
     }
     const UINT directSlots = heap.DirectVisibleCount();
+    const UINT availableSlots = includeStaging ? heap.LogicalCount() : directSlots;
     const UINT slotStride = heap.cpuRanges_[0].increment;
     const UINT64 baseAddr = heap.cpuRanges_[0].base;
-    if (startSlot >= directSlots || slotStride < sizeof(SamplerMirrorToken) || baseAddr == 0ull) return 0u;
-    const UINT endSlot = startSlot + (std::min)(count, directSlots - startSlot);
+    if (startSlot >= availableSlots || slotStride < sizeof(SamplerMirrorToken) || baseAddr == 0ull) return 0u;
+    const UINT endSlot = startSlot + (std::min)(count, availableSlots - startSlot);
     std::atomic<uint64_t>* const sigs = heap.EnsureLastSyncedTokenSigs();
     const UINT sigCount = sigs ? heap.lastSyncedTokenSigCount_ : 0u;
     const uint8_t* const basePtr = reinterpret_cast<const uint8_t*>(static_cast<SIZE_T>(baseAddr));
     // A watched read needs to report an inaccessible token so the caller
     // can recover after the kernel has already consumed its dirty bit.
     const bool validated = heap.mirrorRangeValidated_ && !outComplete;
-    const bool fullValidatedScan = validated && startSlot == 0u && endSlot == directSlots;
+    const bool fullValidatedScan = !includeStaging && validated && startSlot == 0u && endSlot == directSlots;
     uint64_t scanH0 = 0ull;
     uint64_t scanH1 = 0ull;
     if (fullValidatedScan) {
@@ -374,9 +375,11 @@ UINT ScarlettDescriptorBridge::SyncDirectMirroredSamplerRange(
     }
     const auto writeSlot = [&](UINT slot, const D3D12_SAMPLER_DESC& desc, uint8_t initState, uint64_t sig) noexcept {
         const D3D12_CPU_DESCRIPTOR_HANDLE dstStaging = heap.CpuAt(slot);
-        const D3D12_CPU_DESCRIPTOR_HANDLE dstVis{static_cast<SIZE_T>(heap.cpuRanges_[2].At(slot))};
         device_->CreateSampler(&desc, dstStaging);
-        device_->CopyDescriptorsSimple(1u, dstVis, dstStaging, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+        if (slot < directSlots) {
+            const D3D12_CPU_DESCRIPTOR_HANDLE dstVis{static_cast<SIZE_T>(heap.cpuRanges_[2].At(slot))};
+            device_->CopyDescriptorsSimple(1u, dstVis, dstStaging, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+        }
         heap.initialized_[slot].store(initState, std::memory_order_release);
         heap.StoreLastSyncedTokenSig(slot, sig);
     };
