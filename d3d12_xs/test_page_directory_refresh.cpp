@@ -24,6 +24,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -104,11 +105,14 @@ static int CheckStaticGraphicsNativeHeap(const PageDirRunContext& ctx, std::stri
     desc.SampleDesc.Count = 1;
     desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     CHECK(SetEnvironmentVariableW(L"PC_COMPAT_INPLACE_STATIC_XMEM", L"1"));
-    SetScarlettInPlaceHeapModeOverride(ScarlettInPlaceHeapMode::ForceOn);
     ScarlettZeroCopyBufferBinding binding;
-    const HRESULT opened = TryOpenScarlettInPlaceBuffer(*device, title, desc, &binding,
-        nullptr, false, {}, L"static graphics test", true);
-    ClearScarlettInPlaceHeapModeOverride();
+    HRESULT opened = DXGI_ERROR_UNSUPPORTED;
+    {
+        pc_compat::test_fixtures::ScopedEnvVar modeEnv(L"PC_COMPAT_INPLACE_HEAP", L"1");
+        CHECK(QueryScarlettInPlaceHeapMode() == ScarlettInPlaceHeapMode::ForceOn);
+        opened = TryOpenScarlettInPlaceBuffer(*device, title, desc, &binding,
+            nullptr, false, {}, L"static graphics test", true);
+    }
     if (SUCCEEDED(opened)) {
         CHECK(binding.Resource() && binding.ByteOffsetInResource() == 0);
         CHECK(binding.FailureReason() == ScarlettInPlaceHeapFailureReason::None);
@@ -182,9 +186,9 @@ static int CheckStaticGraphicsNativeHeap(const PageDirRunContext& ctx, std::stri
 static int CheckInPlaceHeapCapabilityMatrix(const PageDirRunContext& ctx) {
     ID3D12Device* const device = ctx.device;
     const bool requireHw = IsRequireInPlaceHwEnabled(ctx);
-    struct ModeOverrideGuard {
-        ~ModeOverrideGuard() { ClearScarlettInPlaceHeapModeOverride(); }
-    } modeGuard;
+    // Group by real PC_COMPAT_INPLACE_HEAP values; the guard restores the
+    // launch-time value when this case exits, including CHECK early returns.
+    std::optional<pc_compat::test_fixtures::ScopedEnvVar> modeEnv;
     struct VirtualAllocGuard {
         void* ptr = nullptr;
         ~VirtualAllocGuard() {
@@ -453,7 +457,8 @@ static int CheckInPlaceHeapCapabilityMatrix(const PageDirRunContext& ctx) {
     // Deterministic failure-reason & telemetry checks (independent of host support).
     const auto beforeSnap = ScarlettInPlaceHeapTelemetry::Instance().Snapshot();
     {
-        SetScarlettInPlaceHeapModeOverride(ScarlettInPlaceHeapMode::Disabled);
+        modeEnv.emplace(L"PC_COMPAT_INPLACE_HEAP", L"0");
+        CHECK(QueryScarlettInPlaceHeapMode() == ScarlettInPlaceHeapMode::Disabled);
         ScarlettInPlaceHeap disabledAddr;
         CHECK(disabledAddr.OpenFromAddress(device, rwSpan.ptr, kPage) == DXGI_ERROR_UNSUPPORTED);
         CHECK(disabledAddr.LastDiagnostics().failureReason == ScarlettInPlaceHeapFailureReason::ModeDisabled);
@@ -466,7 +471,8 @@ static int CheckInPlaceHeapCapabilityMatrix(const PageDirRunContext& ctx) {
         CHECK(!disabledMap.LastDiagnostics().IsHardwareUnsupported());
     }
     {
-        SetScarlettInPlaceHeapModeOverride(ScarlettInPlaceHeapMode::ForceOn);
+        modeEnv.emplace(L"PC_COMPAT_INPLACE_HEAP", L"1");
+        CHECK(QueryScarlettInPlaceHeapMode() == ScarlettInPlaceHeapMode::ForceOn);
 
         ScarlettInPlaceHeap alignHeap;
         ScarlettInPlaceHeapOpenOptions alignOpts{};
@@ -595,7 +601,8 @@ static int CheckInPlaceHeapCapabilityMatrix(const PageDirRunContext& ctx) {
     std::puts("PASS: in-place failure-reason and telemetry classification verified");
 
     // Live Auto-mode verification: distinguish actual success from unsupported hardware.
-    SetScarlettInPlaceHeapModeOverride(ScarlettInPlaceHeapMode::Auto);
+    modeEnv.emplace(L"PC_COMPAT_INPLACE_HEAP", L"auto");
+    CHECK(QueryScarlettInPlaceHeapMode() == ScarlettInPlaceHeapMode::Auto);
     {
         ScarlettZeroCopyBufferBinding addrBinding;
         const auto fullDesc = makeBufferDesc(2u * kPage);

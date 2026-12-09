@@ -825,13 +825,6 @@ private:
 
 namespace scarlett_inplace_detail {
 
-inline std::atomic<uint8_t>& ModeOverrideSlot() noexcept
-{
-    // 0xFF = unset (read PC_COMPAT_INPLACE_HEAP env var)
-    static std::atomic<uint8_t> overrideMode{0xFFu};
-    return overrideMode;
-}
-
 inline bool EqualsIgnoreCaseAscii(const wchar_t* a, const wchar_t* b) noexcept
 {
     if (!a || !b) {
@@ -922,25 +915,11 @@ inline CapabilityCache& GetCapabilityCache() noexcept
 
 }  // namespace scarlett_inplace_detail
 
+// Read on every call: PC_COMPAT_INPLACE_HEAP is launch-time configuration,
+// and an unlatched read lets env-grouped tests observe the current value.
 inline ScarlettInPlaceHeapMode QueryScarlettInPlaceHeapMode() noexcept
 {
-    const uint8_t overrideVal = scarlett_inplace_detail::ModeOverrideSlot().load(std::memory_order_acquire);
-    if (overrideVal <= static_cast<uint8_t>(ScarlettInPlaceHeapMode::Disabled)) {
-        return static_cast<ScarlettInPlaceHeapMode>(overrideVal);
-    }
-    static const ScarlettInPlaceHeapMode envMode = scarlett_inplace_detail::ReadModeFromEnvironment();
-    return envMode;
-}
-
-inline void SetScarlettInPlaceHeapModeOverride(ScarlettInPlaceHeapMode mode) noexcept
-{
-    scarlett_inplace_detail::ModeOverrideSlot().store(
-        static_cast<uint8_t>(mode), std::memory_order_release);
-}
-
-inline void ClearScarlettInPlaceHeapModeOverride() noexcept
-{
-    scarlett_inplace_detail::ModeOverrideSlot().store(0xFFu, std::memory_order_release);
+    return scarlett_inplace_detail::ReadModeFromEnvironment();
 }
 
 // Probes ID3D12Device13::OpenExistingHeapFromAddress1,
