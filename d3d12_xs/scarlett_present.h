@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <type_traits>
 
 namespace pc_compat {
@@ -454,6 +455,7 @@ private:
         float dstRect1[4]{0.0f, 0.0f, 1.0f, 1.0f};
         bool isSrcSubRect = false;
         bool isDstSubRect = false;
+        std::optional<D3D12_VIEWPORT> contentViewport;
     };
 
     struct ComposeTransferParams {
@@ -500,7 +502,9 @@ private:
         const ID3D12Resource* source1,
         const D3D12_RESOURCE_DESC& desc1,
         UINT bbW,
-        UINT bbH) noexcept;
+        UINT bbH,
+        UINT clientWidth,
+        UINT clientHeight) noexcept;
 
     static bool IsSrgbDxgiFormat(DXGI_FORMAT fmt) noexcept;
     static bool IsFloatDxgiFormat(DXGI_FORMAT fmt) noexcept;

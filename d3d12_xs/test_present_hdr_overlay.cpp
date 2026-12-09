@@ -5,6 +5,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <span>
+#include <vector>
 
 namespace {
 
@@ -66,9 +69,10 @@ void CheckNeutral(UINT pixel, UINT expected, const char* label)
     Require((pixel >> 30u) == 3u, "maintain opaque scanout alpha");
 }
 
-ComPtr<ID3D12Resource> CreateRtvTexture(ID3D12Device& device, DXGI_FORMAT format = kHdr10)
+ComPtr<ID3D12Resource> CreateRtvTexture(ID3D12Device& device, DXGI_FORMAT format = kHdr10,
+    UINT width = kWidth, UINT height = 1u)
 {
-    const auto desc = fixtures::Texture2DDesc(kWidth, 1u, format, 1u, 1u,
+    const auto desc = fixtures::Texture2DDesc(width, height, format, 1u, 1u,
         D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
     const auto heap = fixtures::HeapProps(D3D12_HEAP_TYPE_DEFAULT);
     ComPtr<ID3D12Resource> texture;
@@ -100,8 +104,8 @@ void SeedSdrPixels(ID3D12GraphicsCommandList& commands, D3D12_CPU_DESCRIPTOR_HAN
 namespace pc_compat {
 
 struct ScarlettHdr10OverlayTestAccess {
-    static SdrPixels ReadRenderedPixels(ID3D12Device& device, fixtures::CommandQueueFixture& gpu,
-        ID3D12Resource& output, D3D12_RESOURCE_STATES outputState)
+    static void ReadRenderedPixels(ID3D12Device& device, fixtures::CommandQueueFixture& gpu,
+        ID3D12Resource& output, D3D12_RESOURCE_STATES outputState, std::span<UINT> pixels)
     {
         const auto outputDesc = output.GetDesc();
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
@@ -121,10 +125,19 @@ struct ScarlettHdr10OverlayTestAccess {
         src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
         commands.CopyTextureRegion(&dst, 0u, 0u, 0u, &src, nullptr);
         RequireOk(gpu.SubmitAndWait(), "retire composition before readback");
-        SdrPixels pixels{};
-        RequireOk(fixtures::ReadbackBufferBytes(readback.Get(), static_cast<size_t>(footprint.Offset),
-            pixels.data(), sizeof(pixels)), "read actual scanout pixels");
-        return pixels;
+        const size_t width = static_cast<size_t>(outputDesc.Width);
+        Require(pixels.size() == width * outputDesc.Height, "destination matches scanout extent");
+        const D3D12_RANGE readRange{static_cast<SIZE_T>(footprint.Offset), static_cast<SIZE_T>(readbackBytes)};
+        void* mapped = nullptr;
+        RequireOk(readback->Map(0u, &readRange, &mapped), "map scanout readback");
+        Require(mapped != nullptr, "read actual scanout pixels");
+        const auto* firstRow = static_cast<const std::byte*>(mapped) + footprint.Offset;
+        for (size_t row = 0; row < outputDesc.Height; ++row) {
+            std::memcpy(pixels.data() + row * width, firstRow + row * footprint.Footprint.RowPitch,
+                width * sizeof(UINT));
+        }
+        constexpr D3D12_RANGE noWrite{};
+        readback->Unmap(0u, &noWrite);
     }
 
     static std::array<UINT, kWidth> DrawAndReadback(ID3D12Device& device, fixtures::CommandQueueFixture& gpu)
@@ -172,7 +185,8 @@ struct ScarlettHdr10OverlayTestAccess {
         commands.ClearRenderTargetView(layerRtv, white200AtHalf, 1u, &kLeft);
         commands.ClearRenderTargetView(layerRtv, white300AtQuarter, 1u, &kRight);
         present.EndHdr10Overlay(commands, output.Get(), outputState, outputRtv, true);
-        const auto pixels = ReadRenderedPixels(device, gpu, *output.Get(), outputState);
+        SdrPixels pixels{};
+        ReadRenderedPixels(device, gpu, *output.Get(), outputState, pixels);
         present.ReleaseHdr10Overlay(true);
         return pixels;
     }
@@ -215,7 +229,8 @@ struct ScarlettHdr10OverlayTestAccess {
             if (sceneSpace == studio) Require(transfer.directCopyBlockedByColorSpace, "Studio scene needs conversion");
             present.RecordComposePass(commands, 0u, outputRtv, title.Get(), title->GetDesc(),
                 ui.Get(), ui ? ui->GetDesc() : D3D12_RESOURCE_DESC{}, {}, transfer);
-            const auto actual = ReadRenderedPixels(device, gpu, *output.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET);
+            SdrPixels actual{};
+            ReadRenderedPixels(device, gpu, *output.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, actual);
             std::printf("%s %s RGBA codes: %08X %08X %08X\n", actual == expected ? "PASS" : "FAIL", label,
                 actual[0], actual[1], actual[2]);
             Require(actual == expected, label);
@@ -236,6 +251,90 @@ struct ScarlettHdr10OverlayTestAccess {
         draw("Studio RGB expansion preserves alpha", white, full, &alphaStudio, studio, alphaExpected);
         draw("full-range control", range, full, &transparentFull, full, range);
     }
+
+    static void VerifyWindowAspect(ID3D12Device& device, fixtures::CommandQueueFixture& gpu)
+    {
+        constexpr LONG width = 320;
+        constexpr LONG height = 180;
+        ScarlettPresenter present;
+        present.width_ = width;
+        present.height_ = height;
+        RequireOk(present.PrepareCommands(gpu.Queue()), "prepare window aspect commands");
+        RequireOk(present.EnsureComposeRuntime(kSdr), "prepare window aspect composition");
+
+        const auto draw = [&](const char* label, UINT clientWidth, UINT clientHeight,
+                             const ScarlettViewRect* sceneRect, const ScarlettViewRect* overlayRect,
+                             D3D12_RECT expectedScene, D3D12_RECT expectedOverlay) {
+            const auto scene = CreateRtvTexture(device, kSdr, width, height);
+            const auto output = CreateRtvTexture(device, kSdr, width, height);
+            const auto overlay = overlayRect ? CreateRtvTexture(device, kSdr, 40u, 60u) : ComPtr<ID3D12Resource>{};
+            const auto outputRtv = present.BackbufferRtv(0u);
+            const auto sceneRtv = present.BackbufferRtv(1u);
+            device.CreateRenderTargetView(output.Get(), nullptr, outputRtv);
+            device.CreateRenderTargetView(scene.Get(), nullptr, sceneRtv);
+            RequireOk(gpu.BeginRecording(), "begin window aspect commands");
+            auto& commands = *gpu.List();
+            constexpr float sentinel[4]{1.0f, 0.0f, 1.0f, 1.0f};
+            constexpr float white[4]{1.0f, 1.0f, 1.0f, 1.0f};
+            commands.ClearRenderTargetView(outputRtv, sentinel, 0u, nullptr);
+            commands.ClearRenderTargetView(sceneRtv, white, 0u, nullptr);
+            constexpr auto read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            constexpr auto target = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            present.Transition(commands, scene.Get(), target, read);
+            if (overlay) {
+                const auto overlayRtv = present.BackbufferRtv(2u);
+                device.CreateRenderTargetView(overlay.Get(), nullptr, overlayRtv);
+                constexpr float red[4]{1.0f, 0.0f, 0.0f, 1.0f};
+                commands.ClearRenderTargetView(overlayRtv, red, 0u, nullptr);
+                present.Transition(commands, overlay.Get(), target, read);
+            }
+
+            ScarlettPresentPlane planes[2]{};
+            planes[0].destinationRect = sceneRect;
+            planes[1].destinationRect = overlayRect;
+            const auto sceneDesc = scene->GetDesc();
+            const auto overlayDesc = overlay ? overlay->GetDesc() : D3D12_RESOURCE_DESC{};
+            const auto rects = present.ResolvePresentRects(planes, overlay ? 2u : 1u, scene.Get(), sceneDesc,
+                overlay.Get(), overlayDesc, width, height, clientWidth, clientHeight);
+            present.RecordComposePass(commands, 0u, outputRtv, scene.Get(), sceneDesc,
+                overlay.Get(), overlayDesc, rects, {});
+
+            std::vector<UINT> pixels(width * height);
+            ReadRenderedPixels(device, gpu, *output.Get(), target, pixels);
+            const auto contains = [](D3D12_RECT rect, LONG x, LONG y) {
+                return x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom;
+            };
+            for (LONG y = 0; y < height; ++y) {
+                for (LONG x = 0; x < width; ++x) {
+                    UINT expected = 0xFF000000u;
+                    if (contains(expectedOverlay, x, y)) {
+                        expected = 0xFF0000FFu;
+                    } else if (contains(expectedScene, x, y)) {
+                        expected = 0xFFFFFFFFu;
+                    }
+                    const UINT actual = pixels[static_cast<size_t>(y) * width + static_cast<size_t>(x)];
+                    if (actual != expected) {
+                        std::fprintf(stderr, "FAIL: %s at (%ld, %ld) expected=%08X actual=%08X\n",
+                            label, x, y, expected, actual);
+                        std::exit(1);
+                    }
+                }
+            }
+            std::printf("PASS: %s\n", label);
+        };
+
+        constexpr ScarlettViewRect full{0.0f, 0.0f, 1.0f, 1.0f};
+        constexpr ScarlettViewRect sceneSubRect{0.125f, 0.0f, 0.875f, 1.0f};
+        constexpr ScarlettViewRect overlaySubRect{0.5f, 0.0f, 0.75f, 1.0f};
+        draw("matching window uses the full canvas", 640u, 360u, nullptr, nullptr, {0, 0, width, height}, {});
+        // These backbuffer bounds reproduce 60-pixel bars at 1920x1200 after HWND stretch.
+        draw("16:10 window letterboxes the default destination", 1920u, 1200u,
+            nullptr, nullptr, {0, 9, width, 171}, {});
+        draw("wide window pillarboxes an explicit full destination", 400u, 180u,
+            &full, nullptr, {32, 0, 288, height}, {});
+        draw("scene and overlay retain explicit destinations in one fitted canvas", 1920u, 1200u,
+            &sceneSubRect, &overlaySubRect, {40, 9, 280, 171}, {160, 9, 240, 171});
+    }
 };
 
 } // namespace pc_compat
@@ -254,5 +353,6 @@ int main()
     CheckNeutral(pixels[2], PqCode(nits), "25% 300-nit white blends over a bright PQ scene in linear light");
     std::printf("PASS: HDR10 overlay R10 pixels %08X %08X %08X\n", pixels[0], pixels[1], pixels[2]);
     pc_compat::ScarlettHdr10OverlayTestAccess::VerifyStudioRange(*native.Device(), gpu);
+    pc_compat::ScarlettHdr10OverlayTestAccess::VerifyWindowAspect(*native.Device(), gpu);
     return 0;
 }
