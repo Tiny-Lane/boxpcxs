@@ -1636,7 +1636,7 @@ void SyncTranslatedTableUmaTextures(
                     list.resourceRegistry->TryPeekByNativeMetadata(rawRes, liveMeta)) {
                     coherencyCache.UpdateDigestOrInsert(
                         rawRes, titleBaseAddr, fullBytes, checkBytes, scarlettDesc,
-                        true, curLo, curHi, uploaded, 0u, /*fromRegistry=*/true);
+                        curLo, curHi, uploaded);
                     if (recencyFrame != 0ull) {
                         coherencyCache.NoteCheckedFrame(
                             rawRes, recencyFrame, curXcrdapiEpoch, getXmemMapGen());

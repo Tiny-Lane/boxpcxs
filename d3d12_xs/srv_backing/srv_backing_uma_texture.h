@@ -348,23 +348,19 @@ public:
                               UINT64 fullBytes,
                               UINT64 digestBytes,
                               const D3D12_RESOURCE_DESC& scarlettDesc,
-                              bool hasDigest,
                               uint64_t digestLo,
                               uint64_t digestHi,
-                              bool uploaded,
-                              UINT minUploadedMip,
-                              bool fromRegistry) noexcept
+                              bool uploaded) noexcept
     {
         if (!res) return;
-        if (fromRegistry &&
-            ScarlettResourceAddressRegistry::GetNativeUnregisterHook() != &EraseFromRegistryHook) {
+        if (ScarlettResourceAddressRegistry::GetNativeUnregisterHook() != &EraseFromRegistryHook) {
             ScarlettResourceAddressRegistry::SetNativeUnregisterHook(&EraseFromRegistryHook);
         }
         auto& shard = shards_[ShardIndex(res)];
         ExclusiveSrwLockGuard guard(shard.lock);
         if (const auto it = shard.entries.find(res); it != shard.entries.end()) {
             auto& entry = it->second;
-            ApplyDigestLocked(entry, digestBytes, hasDigest, digestLo, digestHi, uploaded, minUploadedMip);
+            ApplyDigestLocked(entry, digestBytes, true, digestLo, digestHi, uploaded, 0u);
             if (entry.fromRegistry) {
                 entry.titleAddr = titleAddr;
                 entry.totalBytes = (fullBytes != 0ull) ? fullBytes : digestBytes;
@@ -378,15 +374,15 @@ public:
             created.totalBytes = (fullBytes != 0ull) ? fullBytes : digestBytes;
             created.digestLo = digestLo;
             created.digestHi = digestHi;
-            created.minUploadedMip = uploaded ? minUploadedMip : UINT_MAX;
+            created.minUploadedMip = uploaded ? 0u : UINT_MAX;
             created.uploaded = uploaded;
-            created.hasDigest = hasDigest;
+            created.hasDigest = true;
             // Registry textures are title-owned (not in srv_backing's LRU); mark pinned
             // and fromRegistry with zero heldBytes so they never enter synthetic trimming.
-            created.isPinned = fromRegistry;
+            created.isPinned = true;
             created.resolvedScarlettDesc = scarlettDesc;
             created.digestBytes = digestBytes;
-            created.fromRegistry = fromRegistry;
+            created.fromRegistry = true;
             shard.entries.emplace(res, created);
         } catch (...) {
         }
