@@ -967,6 +967,18 @@ public:
     }
     UINT64 LiveHeapFreeBytes() noexcept;
 
+    struct PlacementCounters {
+        UINT64 placements = 0ull;
+        UINT64 newHeaps = 0ull;
+    };
+
+    [[nodiscard]] PlacementCounters SnapshotPlacementCounters() noexcept
+    {
+        return {
+            placements_.load(std::memory_order_relaxed),
+            newHeaps_.load(std::memory_order_relaxed)};
+    }
+
 private:
     enum class PoolKind : size_t {
         Std64K = 0u,
@@ -997,6 +1009,8 @@ private:
 
     SRWLOCK lock_ = SRWLOCK_INIT;
     std::atomic<ID3D12Device*> lastRemovedDevice_{nullptr};
+    std::atomic<UINT64> placements_{0ull};
+    std::atomic<UINT64> newHeaps_{0ull};
     std::unordered_map<ID3D12Device*, std::shared_ptr<DevicePoolEntry>> devices_;
 };
 

@@ -1002,6 +1002,22 @@ void AppendUmaMaterialTelemetryFields(std::string& out) noexcept
     }
     pc_compat::ScarlettAliasPoolHeap::AppendAliasPoolTelemetryLine(out);
     pc_compat::srv_backing::AppendTex1dTelemetrySummary(out);
+    {
+        const auto placed = pc_compat::srv_backing::PlacedUmaTextureHeapPool::Instance().SnapshotPlacementCounters();
+        char placedBuf[160]{};
+        const int pn = std::snprintf(
+            placedBuf, sizeof(placedBuf),
+            "[pc_compat][placed_pool] placements=%llu newHeaps=%llu\n",
+            static_cast<unsigned long long>(placed.placements),
+            static_cast<unsigned long long>(placed.newHeaps));
+        if (pn > 0) {
+            try {
+                const size_t plen = (std::min)(static_cast<size_t>(pn), sizeof(placedBuf) - 1u);
+                out.append(placedBuf, plen);
+            } catch (...) {
+            }
+        }
+    }
     pc_compat::AppendMappedTextureReadbackLayoutDiag(out);
 }
 

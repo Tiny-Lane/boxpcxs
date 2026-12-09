@@ -1029,6 +1029,11 @@ HRESULT PlacedUmaTextureHeapPool::TryCreatePlacedTexture(
         outCreated = std::move(created);
         if (outNeedsZeroClear) *outNeedsZeroClear = isRecycled;
         if (outPlacedBytes) *outPlacedBytes = alignedSize;
+        // Placed-pool fill counters for the periodic telemetry report.
+        placements_.fetch_add(1ull, std::memory_order_relaxed);
+        if (createdNewHeap) {
+            newHeaps_.fetch_add(1ull, std::memory_order_relaxed);
+        }
         return S_OK;
     }
     return S_FALSE;

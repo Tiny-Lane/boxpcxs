@@ -6976,11 +6976,15 @@ bool RunPlacedHeapGrowthRefreshOracle(ID3D12Device& device) {
     budget->BeginFrame(10ull);
     const UINT64 callsBeforeCreate = providerState.calls;
     const UINT64 looksBeforeCreate = pc_compat::ScarlettVramBudgetTestAccess::SnapshotEventCounters(*budget, false).looks;
+    const auto placedCountersBeforeCreate = pool.SnapshotPlacementCounters();
     CHECK(createPlaced());
     CHECK(providerState.calls == callsBeforeCreate + 1ull);
     CHECK(pc_compat::ScarlettVramBudgetTestAccess::SnapshotEventCounters(*budget, false).looks == looksBeforeCreate + 1ull);
     CHECK(pc_compat::ScarlettVramBudgetTestAccess::SnapshotPhysicalAccount(*budget).streamedHeapTotalBytes ==
           srv_backing::kPlacedUmaPoolHeapBytes);
+    const auto placedCountersAfterCreate = pool.SnapshotPlacementCounters();
+    CHECK(placedCountersAfterCreate.placements == placedCountersBeforeCreate.placements + 1ull &&
+          placedCountersAfterCreate.newHeaps == placedCountersBeforeCreate.newHeaps + 1ull);
 
     // Same frame inside the 50 ms interval: the published sample is reused,
     // and reuse of the existing heap does not poll through the pool either.
@@ -6996,6 +7000,9 @@ bool RunPlacedHeapGrowthRefreshOracle(ID3D12Device& device) {
     const UINT64 callsBeforeReuse = providerState.calls;
     CHECK(createPlaced());
     CHECK(providerState.calls == callsBeforeReuse);
+    const auto placedCountersAfterReuse = pool.SnapshotPlacementCounters();
+    CHECK(placedCountersAfterReuse.placements == placedCountersBeforeCreate.placements + 3ull &&
+          placedCountersAfterReuse.newHeaps == placedCountersBeforeCreate.newHeaps + 1ull);
     CHECK(budget->MayGrowStreamedHeaps(0ull));
     CHECK(providerState.calls == callsBeforeReuse + 1ull);
 
