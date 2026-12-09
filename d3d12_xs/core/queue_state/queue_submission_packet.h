@@ -3,37 +3,7 @@
 #include "../d3d12_xs_internal.h"
 #include "queue_recorded_sync.h"
 
-#if __has_include("../uma/uma_access_summary.h")
 #include "../uma/uma_access_summary.h"
-#else
-namespace pc_compat::d3d12_internal {
-
-// Identical fallback contract when built standalone before uma_access_summary.h merges.
-struct SubmissionAccessEnvelope {
-    static constexpr uint8_t kQueueDomainDirect  = 1u << 0u;
-    static constexpr uint8_t kQueueDomainCompute = 1u << 1u;
-    static constexpr uint8_t kQueueDomainCopy    = 1u << 2u;
-
-    uint64_t recordingGeneration   = 0ull;
-    uint8_t  queueDomainMask       = 0u;
-    bool     hasCrossQueueHazard   = false;
-    bool     hasDeferredGpuWrites  = false;
-    bool     isReplayableRecording = false;
-    std::vector<ID3D12DescriptorHeap*> touchedMirroredHeaps;
-
-    void Clear() noexcept
-    {
-        recordingGeneration = 0ull;
-        queueDomainMask = 0u;
-        hasCrossQueueHazard = false;
-        hasDeferredGpuWrites = false;
-        isReplayableRecording = false;
-        touchedMirroredHeaps.clear();
-    }
-};
-
-} // namespace pc_compat::d3d12_internal
-#endif
 
 #include <algorithm>
 #include <utility>
