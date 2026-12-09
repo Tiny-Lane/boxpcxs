@@ -3558,11 +3558,10 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         }
                         ~SoloFastPathGuard() noexcept { Release(); }
                     } soloFastPathGuard{usedSoloFastPath};
-                    CrossQueueWriteSerializer::ScopedSubmit crossQueueGuard{};
-                    if (!usedSoloFastPath) {
-                        crossQueueGuard = CrossQueueWriteSerializer::Instance().BeginSubmit(
-                            queueDesktopDevice, self, queueType);
-                    }
+                    auto crossQueueGuard = usedSoloFastPath
+                        ? CrossQueueWriteSerializer::ScopedSubmit{}
+                        : CrossQueueWriteSerializer::Instance().BeginSubmit(
+                              queueDesktopDevice, self, queueType);
                     if (phaseProfileEnabled) {
                         const UINT64 cqEnd = queryNowTicks();
                         crossQueueWaitTicks = (cqEnd >= cqStart) ? (cqEnd - cqStart) : 0ull;
