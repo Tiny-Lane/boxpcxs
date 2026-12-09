@@ -1352,6 +1352,93 @@ bool ScarlettDescriptorBridge::PendingRawHistoryStore::Lookup(uint64_t seq, Heap
     return true;
 }
 
+namespace {
+
+// Coherent read-only snapshot of one FastResolvedEntry plus its decoded packed fields.
+// Unavailable: no entry chunk or no published quiescent version (ver == 0).
+// Raced: writer active (odd ver) or ver changed during the field reads.
+// Stale: coherent snapshot definitively rejected (contentId/epoch mismatch,
+// caller gate failure, or epoch no longer current).
+// Valid: coherent snapshot passing the caller gate and the epoch check.
+// Caller-specific token rules are still applied by the caller after Valid.
+enum class FastSnapshotStatus : uint8_t {
+    Unavailable,
+    Raced,
+    Stale,
+    Valid,
+};
+
+struct FastSnapshot {
+    uint32_t contentId = 0u;
+    uint64_t epoch = 0ull;
+    uint32_t kindAndGen = 0u;
+    uint32_t recordId = 0u;
+    uint32_t encodedStride = 0u;
+    uint64_t contentHash = 0ull;
+    uint8_t state = 0u;
+    uint16_t guardShard = 0u;
+    uint8_t epochMode = 0u;
+    uint8_t vaShard = 0u;
+    uint8_t nullBucket = 0u;
+    uint8_t fastClass = 0u;
+};
+
+inline void BuildFastSnapshotToken(const FastSnapshot& snapshot, ScarlettDescriptorBridge::CpuMirrorToken& outToken) noexcept
+{
+    outToken.magic = ScarlettDescriptorBridge::kCpuMirrorTokenMagic;
+    outToken.kindAndGen = snapshot.kindAndGen;
+    outToken.view.recordId = snapshot.recordId;
+    outToken.view.encodedStride = snapshot.encodedStride;
+    outToken.view.contentHash = snapshot.contentHash;
+    outToken.view.reserved = 0ull;
+}
+
+// The chunk array element type is a private nested type; deduce it from the
+// argument instead of naming it here. Chunk geometry is passed explicitly.
+template <size_t ChunkShift, size_t ChunkMask, typename GateFn, typename EpochFn>
+FastSnapshotStatus TryReadFastSnapshot(
+    const auto& fastChunks,
+    uint32_t contentId, size_t idx, GateFn&& gate, EpochFn&& isEpochCurrent, FastSnapshot& outSnapshot) noexcept
+{
+    outSnapshot = {};
+    const size_t chunkIdx = idx >> ChunkShift;
+    if (chunkIdx >= fastChunks.size()) return FastSnapshotStatus::Unavailable;
+    const auto* const fchunk = fastChunks[chunkIdx].load(std::memory_order_acquire);
+    if (!fchunk) return FastSnapshotStatus::Unavailable;
+    const auto& fe = fchunk[idx & ChunkMask];
+    const uint64_t v1 = fe.ver.load(std::memory_order_acquire);
+    if (v1 == 0ull) return FastSnapshotStatus::Unavailable;
+    if ((v1 & 1ull) != 0ull) return FastSnapshotStatus::Raced;
+    const uint32_t cid = fe.contentId.load(std::memory_order_relaxed);
+    const uint32_t meta = fe.metaPacked.load(std::memory_order_relaxed);
+    const uint32_t cls = fe.classPacked.load(std::memory_order_relaxed);
+    const uint64_t ep = fe.epoch.load(std::memory_order_relaxed);
+    const uint32_t kindGen = fe.kindAndGen.load(std::memory_order_relaxed);
+    const uint32_t recId = fe.recordId.load(std::memory_order_relaxed);
+    const uint32_t stride = fe.encodedStride.load(std::memory_order_relaxed);
+    const uint64_t cHash = fe.contentHash.load(std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if (fe.ver.load(std::memory_order_relaxed) != v1) return FastSnapshotStatus::Raced;
+    if (cid != contentId || ep == 0ull) return FastSnapshotStatus::Stale;
+    outSnapshot.contentId = cid;
+    outSnapshot.epoch = ep;
+    outSnapshot.kindAndGen = kindGen;
+    outSnapshot.recordId = recId;
+    outSnapshot.encodedStride = stride;
+    outSnapshot.contentHash = cHash;
+    outSnapshot.state = static_cast<uint8_t>((meta >> 28u) & 0xFu);
+    outSnapshot.guardShard = static_cast<uint16_t>(meta & 0xFFFFu);
+    outSnapshot.epochMode = static_cast<uint8_t>((meta >> 16u) & 0xFu);
+    outSnapshot.vaShard = static_cast<uint8_t>((meta >> 20u) & 0xFFu);
+    outSnapshot.nullBucket = static_cast<uint8_t>((cls >> 8u) & 0xFFu);
+    outSnapshot.fastClass = static_cast<uint8_t>(cls & 0xFFu);
+    if (!gate(outSnapshot)) return FastSnapshotStatus::Stale;
+    if (!isEpochCurrent(outSnapshot)) return FastSnapshotStatus::Stale;
+    return FastSnapshotStatus::Valid;
+}
+
+} // namespace
+
 bool ScarlettDescriptorBridge::PendingRawHistoryStore::TryLookupMaterializedState(
     uint64_t seq, const ScarlettDescriptorBridge& bridge,
     uint8_t& outState, CpuMirrorToken& outToken, PendingRawEpochStamp* outStamp) const noexcept
@@ -1362,77 +1449,40 @@ bool ScarlettDescriptorBridge::PendingRawHistoryStore::TryLookupMaterializedStat
     const uint32_t contentId = static_cast<uint32_t>(seq >> 32u);
     const size_t idx = DecodeSlotIdx(contentId);
     if (contentId != 0u && DecodeGen(contentId) != 0u) {
-        const size_t chunkIdx = idx >> kChunkShift;
-        if (chunkIdx < fastChunks_.size()) {
-            if (const FastResolvedEntry* const fchunk = fastChunks_[chunkIdx].load(std::memory_order_acquire)) {
-                const FastResolvedEntry& fe = fchunk[idx & kChunkMask];
-                const uint64_t v1 = fe.ver.load(std::memory_order_acquire);
-                if (v1 != 0ull && (v1 & 1ull) == 0ull) {
-                    const uint32_t cid = fe.contentId.load(std::memory_order_relaxed);
-                    const uint32_t meta = fe.metaPacked.load(std::memory_order_relaxed);
-                    const uint32_t cls = fe.classPacked.load(std::memory_order_relaxed);
-                    const uint64_t ep = fe.epoch.load(std::memory_order_relaxed);
-                    const uint32_t kindGen = fe.kindAndGen.load(std::memory_order_relaxed);
-                    const uint32_t recId = fe.recordId.load(std::memory_order_relaxed);
-                    const uint32_t stride = fe.encodedStride.load(std::memory_order_relaxed);
-                    const uint64_t cHash = fe.contentHash.load(std::memory_order_relaxed);
-                    std::atomic_thread_fence(std::memory_order_acquire);
-                    if (fe.ver.load(std::memory_order_relaxed) == v1) {
-                        if (cid != contentId || ep == 0ull) return false;
-                        const uint8_t st = static_cast<uint8_t>((meta >> 28u) & 0xFu);
-                        if (st != Heap::kPendingStateMaterializedOk &&
-                            st != Heap::kPendingStateMaterializedNull) {
-                            return false;
-                        }
-                        const uint16_t gShard = static_cast<uint16_t>(meta & 0xFFFFu);
-                        const uint8_t epMode = static_cast<uint8_t>((meta >> 16u) & 0xFu);
-                        const uint8_t vShard = static_cast<uint8_t>((meta >> 20u) & 0xFFu);
-                        const uint8_t nullBucket = static_cast<uint8_t>((cls >> 8u) & 0xFFu);
-                        bool epCurrent = false;
-                        switch (epMode) {
-                        case kPendingRawEpochModeShardOk:
-                            epCurrent = bridge.ReadPendingRawVaEpoch(static_cast<uint16_t>(vShard)) == ep;
-                            break;
-                        case kPendingRawEpochModeShardNull:
-                            epCurrent = bridge.ReadPendingRawVaEpoch(static_cast<uint16_t>(vShard)) == ep &&
-                                        bridge.CurrentNullRetryBucket8() == nullBucket;
-                            break;
-                        case kPendingRawEpochModeZeroVa:
-                            epCurrent = bridge.ReadPendingRawVaEpoch(kPendingRawVaShardZeroVa) == ep;
-                            break;
-                        case kPendingRawEpochModeGlobalInv:
-                            epCurrent = bridge.vaInvalidationEpoch_.load(std::memory_order_acquire) == ep;
-                            break;
-                        default:
-                            epCurrent = bridge.vaTopologyEpoch_.load(std::memory_order_acquire) == ep;
-                            break;
-                        }
-                        if (!epCurrent) return false;
-                        if (st == Heap::kPendingStateMaterializedOk) {
-                            if (kindGen == 0u) return false;
-                            outState = Heap::kPendingStateMaterializedOk;
-                            outToken.magic = kCpuMirrorTokenMagic;
-                            outToken.kindAndGen = kindGen;
-                            outToken.view.recordId = recId;
-                            outToken.view.encodedStride = stride;
-                            outToken.view.contentHash = cHash;
-                            outToken.view.reserved = 0ull;
-                            if (outStamp) {
-                                *outStamp = PendingRawEpochStamp{ep, gShard, epMode, vShard, nullBucket};
-                            }
-                            TouchClockBit(idx);
-                            return true;
-                        }
-                        outState = Heap::kPendingStateMaterializedNull;
-                        if (outStamp) {
-                            *outStamp = PendingRawEpochStamp{ep, gShard, epMode, vShard, nullBucket};
-                        }
-                        TouchClockBit(idx);
-                        return true;
-                    }
+        const auto hasMaterializedState = [](const FastSnapshot& snapshot) noexcept {
+            return snapshot.state == Heap::kPendingStateMaterializedOk ||
+                   snapshot.state == Heap::kPendingStateMaterializedNull;
+        };
+        const auto isEpochCurrent = [&bridge](const FastSnapshot& snapshot) noexcept {
+            // IsPendingRawSlotEpochCurrent only reads the epoch fields set here.
+            Heap::PendingRawSlot epochSlot{};
+            epochSlot.SetMaterializedEpoch(snapshot.epoch, snapshot.epochMode, snapshot.vaShard, snapshot.nullBucket);
+            return bridge.IsPendingRawSlotEpochCurrent(epochSlot);
+        };
+        FastSnapshot snapshot{};
+        const FastSnapshotStatus snapshotStatus =
+            TryReadFastSnapshot<kChunkShift, kChunkMask>(
+                fastChunks_, contentId, idx, hasMaterializedState, isEpochCurrent, snapshot);
+        if (snapshotStatus == FastSnapshotStatus::Stale) return false;
+        if (snapshotStatus == FastSnapshotStatus::Valid) {
+            if (snapshot.state == Heap::kPendingStateMaterializedOk) {
+                if (snapshot.kindAndGen == 0u) return false;
+                outState = Heap::kPendingStateMaterializedOk;
+                BuildFastSnapshotToken(snapshot, outToken);
+                if (outStamp) {
+                    *outStamp = PendingRawEpochStamp{snapshot.epoch, snapshot.guardShard, snapshot.epochMode, snapshot.vaShard, snapshot.nullBucket};
                 }
+                TouchClockBit(idx);
+                return true;
             }
+            outState = Heap::kPendingStateMaterializedNull;
+            if (outStamp) {
+                *outStamp = PendingRawEpochStamp{snapshot.epoch, snapshot.guardShard, snapshot.epochMode, snapshot.vaShard, snapshot.nullBucket};
+            }
+            TouchClockBit(idx);
+            return true;
         }
+        // Unavailable/Raced fall through to the locked lookup below.
     }
     const auto* chunk = ResolvePendingChunk(chunks_, contentId, DecodeGen(contentId), idx, kChunkShift);
     if (!chunk) return false;
@@ -1468,62 +1518,27 @@ bool ScarlettDescriptorBridge::PendingRawHistoryStore::TryFastInspectBufferSrv(
     const uint32_t contentId = static_cast<uint32_t>(seq >> 32u);
     if (contentId == 0u || DecodeGen(contentId) == 0u) return false;
     const size_t idx = DecodeSlotIdx(contentId);
-    const size_t chunkIdx = idx >> kChunkShift;
-    if (chunkIdx >= fastChunks_.size()) return false;
-    const FastResolvedEntry* const fchunk = fastChunks_[chunkIdx].load(std::memory_order_acquire);
-    if (!fchunk) return false;
-    const FastResolvedEntry& fe = fchunk[idx & kChunkMask];
-    const uint64_t v1 = fe.ver.load(std::memory_order_acquire);
-    if (v1 == 0ull || (v1 & 1ull) != 0ull) return false;
-    const uint32_t cid = fe.contentId.load(std::memory_order_relaxed);
-    const uint32_t meta = fe.metaPacked.load(std::memory_order_relaxed);
-    const uint32_t cls = fe.classPacked.load(std::memory_order_relaxed);
-    const uint64_t ep = fe.epoch.load(std::memory_order_relaxed);
-    const uint32_t kindGen = fe.kindAndGen.load(std::memory_order_relaxed);
-    const uint32_t recId = fe.recordId.load(std::memory_order_relaxed);
-    const uint32_t stride = fe.encodedStride.load(std::memory_order_relaxed);
-    const uint64_t cHash = fe.contentHash.load(std::memory_order_relaxed);
-    std::atomic_thread_fence(std::memory_order_acquire);
-    if (fe.ver.load(std::memory_order_relaxed) != v1) return false;
-    if (cid != contentId || ep == 0ull) return false;
-    const uint8_t fc = static_cast<uint8_t>(cls & 0xFFu);
-    if (fc == kFastClassUnknown) return false;
-    const uint16_t gShard = static_cast<uint16_t>(meta & 0xFFFFu);
-    const uint8_t epMode = static_cast<uint8_t>((meta >> 16u) & 0xFu);
-    const uint8_t vShard = static_cast<uint8_t>((meta >> 20u) & 0xFFu);
-    const uint8_t nullBucket = static_cast<uint8_t>((cls >> 8u) & 0xFFu);
-    bool epCurrent = false;
-    switch (epMode) {
-    case kPendingRawEpochModeShardOk:
-        epCurrent = bridge.ReadPendingRawVaEpoch(static_cast<uint16_t>(vShard)) == ep;
-        break;
-    case kPendingRawEpochModeShardNull:
-        epCurrent = bridge.ReadPendingRawVaEpoch(static_cast<uint16_t>(vShard)) == ep &&
-                    bridge.CurrentNullRetryBucket8() == nullBucket;
-        break;
-    case kPendingRawEpochModeZeroVa:
-        epCurrent = bridge.ReadPendingRawVaEpoch(kPendingRawVaShardZeroVa) == ep;
-        break;
-    case kPendingRawEpochModeGlobalInv:
-        epCurrent = bridge.vaInvalidationEpoch_.load(std::memory_order_acquire) == ep;
-        break;
-    default:
-        epCurrent = bridge.vaTopologyEpoch_.load(std::memory_order_acquire) == ep;
-        break;
+    const auto hasKnownFastClass = [](const FastSnapshot& snapshot) noexcept {
+        return snapshot.fastClass != kFastClassUnknown;
+    };
+    const auto isEpochCurrent = [&bridge](const FastSnapshot& snapshot) noexcept {
+        // IsPendingRawSlotEpochCurrent only reads the epoch fields set here.
+        Heap::PendingRawSlot epochSlot{};
+        epochSlot.SetMaterializedEpoch(snapshot.epoch, snapshot.epochMode, snapshot.vaShard, snapshot.nullBucket);
+        return bridge.IsPendingRawSlotEpochCurrent(epochSlot);
+    };
+    FastSnapshot snapshot{};
+    if (TryReadFastSnapshot<kChunkShift, kChunkMask>(
+            fastChunks_, contentId, idx, hasKnownFastClass, isEpochCurrent, snapshot) != FastSnapshotStatus::Valid) {
+        return false;
     }
-    if (!epCurrent) return false;
-    if (fc == kFastClassBufferSrv) {
-        if (kindGen == 0u) return false;
-        outToken.magic = kCpuMirrorTokenMagic;
-        outToken.kindAndGen = kindGen;
-        outToken.view.recordId = recId;
-        outToken.view.encodedStride = stride;
-        outToken.view.contentHash = cHash;
-        outToken.view.reserved = 0ull;
+    if (snapshot.fastClass == kFastClassBufferSrv) {
+        if (snapshot.kindAndGen == 0u) return false;
+        BuildFastSnapshotToken(snapshot, outToken);
     }
-    outFastClass = fc;
+    outFastClass = snapshot.fastClass;
     if (outStamp) {
-        *outStamp = PendingRawEpochStamp{ep, gShard, epMode, vShard, nullBucket};
+        *outStamp = PendingRawEpochStamp{snapshot.epoch, snapshot.guardShard, snapshot.epochMode, snapshot.vaShard, snapshot.nullBucket};
     }
     TouchClockBit(idx);
     return true;
