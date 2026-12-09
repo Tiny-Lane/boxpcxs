@@ -115,7 +115,6 @@ struct OrderedAsyncSubmitTelemetry {
     uint64_t enqueuedSignal = 0ull;
     uint64_t enqueuedWait = 0ull;
     uint64_t syncFallback = 0ull;
-    uint64_t drainedByPresent = 0ull;
     uint64_t drainedByListFlush = 0ull;
     uint64_t drainedByPageFlush = 0ull;
     uint64_t drainedByQueueFlush = 0ull;

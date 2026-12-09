@@ -5493,7 +5493,7 @@ void AppendExecSubphaseAndVramTelemetryLines(std::string& out, double msPerTick)
             appendFmt(std::snprintf(
                 line, sizeof(line),
                 "[pc_compat][async_submit] enabled=%u maxDepth=%u enq(exec=%llu sig=%llu wait=%llu) "
-                "syncFallback=%llu drains(present=%llu list=%llu page=%llu queue=%llu fallback=%llu) "
+                "syncFallback=%llu drains(list=%llu page=%llu queue=%llu fallback=%llu) "
                 "bpWaits=%llu peakDepth=%llu callerEnq=%.2fms callerWait=%.2fms workerBusy=%.2fms "
                 "admission(pktCmp=%llu preRej=%llu postRej=%llu heldRej=%llu mutexHold=%.2fms)\n",
                 OrderedAsyncSubmitEnabled() ? 1u : 0u,
@@ -5502,7 +5502,6 @@ void AppendExecSubphaseAndVramTelemetryLines(std::string& out, double msPerTick)
                 static_cast<unsigned long long>(asyncTel.enqueuedSignal),
                 static_cast<unsigned long long>(asyncTel.enqueuedWait),
                 static_cast<unsigned long long>(asyncTel.syncFallback),
-                static_cast<unsigned long long>(asyncTel.drainedByPresent),
                 static_cast<unsigned long long>(asyncTel.drainedByListFlush),
                 static_cast<unsigned long long>(asyncTel.drainedByPageFlush),
                 static_cast<unsigned long long>(asyncTel.drainedByQueueFlush),

@@ -1841,9 +1841,6 @@ HRESULT OrderedAsyncSubmitLane::DrainAll(DrainReason reason, DWORD timeoutMs) no
     }
     const uint64_t targetSeq = !ops_.empty() ? ops_.back().seq : inFlightSeq_;
     switch (reason) {
-    case DrainReason::Present:
-        drainedByPresent_.fetch_add(1ull, std::memory_order_relaxed);
-        break;
     case DrainReason::PageTable:
         drainedByPageFlush_.fetch_add(1ull, std::memory_order_relaxed);
         break;
@@ -1933,7 +1930,6 @@ queue_state_detail::OrderedAsyncSubmitTelemetry OrderedAsyncSubmitLane::Snapshot
     snap.enqueuedSignal = enqueuedSignal_.load(std::memory_order_relaxed);
     snap.enqueuedWait = enqueuedWait_.load(std::memory_order_relaxed);
     snap.syncFallback = syncFallback_.load(std::memory_order_relaxed);
-    snap.drainedByPresent = drainedByPresent_.load(std::memory_order_relaxed);
     snap.drainedByListFlush = drainedByListFlush_.load(std::memory_order_relaxed);
     snap.drainedByPageFlush = drainedByPageFlush_.load(std::memory_order_relaxed);
     snap.drainedByQueueFlush = drainedByQueueFlush_.load(std::memory_order_relaxed);

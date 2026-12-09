@@ -233,7 +233,7 @@ private:
 class OrderedAsyncSubmitLane final {
 public:
     static constexpr uint32_t kMaxInFlightPresents = 2u;
-    enum class DrainReason : uint8_t { Present, PageTable, Fallback };
+    enum class DrainReason : uint8_t { PageTable, Fallback };
 
     static OrderedAsyncSubmitLane* Instance() noexcept;
     static bool IsOnWorkerThread() noexcept;
@@ -309,7 +309,6 @@ private:
     std::atomic<uint64_t> enqueuedSignal_{0ull};
     std::atomic<uint64_t> enqueuedWait_{0ull};
     std::atomic<uint64_t> syncFallback_{0ull};
-    std::atomic<uint64_t> drainedByPresent_{0ull};
     std::atomic<uint64_t> drainedByListFlush_{0ull};
     std::atomic<uint64_t> drainedByPageFlush_{0ull};
     std::atomic<uint64_t> drainedByQueueFlush_{0ull};
