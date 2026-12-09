@@ -31,10 +31,8 @@ struct TextureContentStoreStats {
     UINT64 dedupHitsKept = 0ull;
     UINT64 dedupBytesSaved = 0ull;
     UINT64 mipCopyTransitions = 0ull;
-    UINT64 mipCopyBytes = 0ull;
     UINT64 deadVaDetaches = 0ull;
     UINT64 keptTrims = 0ull;
-    UINT64 keptTrimmedBytes = 0ull;
     UINT64 pool4kHeapBytes = 0ull;
     UINT64 pool64kHeapBytes = 0ull;
 };
@@ -250,7 +248,6 @@ public:
                     if (st.keptCount > 0ull) --st.keptCount;
                     st.keptBytes = (st.keptBytes >= victim->vramBytes) ? (st.keptBytes - victim->vramBytes) : 0ull;
                     ++st.keptTrims;
-                    st.keptTrimmedBytes += victim->vramBytes;
                     DetachDeadHostedLocked(victim, outEvictedKept, outEvictedKeptBytes);
                 }
                 return;
@@ -282,7 +279,6 @@ public:
             if (st.keptCount > 0ull) --st.keptCount;
             st.keptBytes = (st.keptBytes >= victim->vramBytes) ? (st.keptBytes - victim->vramBytes) : 0ull;
             ++st.keptTrims;
-            st.keptTrimmedBytes += victim->vramBytes;
             const bool safeImmediate =
                 (minSafeAgeFrames == 0ull) ||
                 (curFrame != 0ull && victim->lastActiveFrame != 0ull &&
@@ -372,13 +368,12 @@ public:
         return (it != owners_.end()) ? it->second.keptBytes : 0ull;
     }
 
-    void RecordMipCopyTransition(const void* owner, UINT64 copiedBytes) noexcept
+    void RecordMipCopyTransition(const void* owner) noexcept
     {
         if (!owner) return;
         pc_compat::SrwExclusiveGuard guard(lock_);
         auto& st = GetOrCreateOwnerLocked(owner);
         ++st.mipCopyTransitions;
-        st.mipCopyBytes += copiedBytes;
     }
 
     void RecordDeadVaDetach(const void* owner, UINT64 count = 1ull) noexcept
@@ -409,10 +404,8 @@ public:
             out.dedupHitsKept += st.dedupHitsKept;
             out.dedupBytesSaved += st.dedupBytesSaved;
             out.mipCopyTransitions += st.mipCopyTransitions;
-            out.mipCopyBytes += st.mipCopyBytes;
             out.deadVaDetaches += st.deadVaDetaches;
             out.keptTrims += st.keptTrims;
-            out.keptTrimmedBytes += st.keptTrimmedBytes;
         };
         if (ownerFilter) {
             if (const auto it = owners_.find(ownerFilter); it != owners_.end()) {
@@ -439,10 +432,8 @@ private:
         UINT64 dedupHitsKept = 0ull;
         UINT64 dedupBytesSaved = 0ull;
         UINT64 mipCopyTransitions = 0ull;
-        UINT64 mipCopyBytes = 0ull;
         UINT64 deadVaDetaches = 0ull;
         UINT64 keptTrims = 0ull;
-        UINT64 keptTrimmedBytes = 0ull;
     };
 
     TextureContentStore() noexcept = default;
@@ -509,7 +500,6 @@ private:
                 if (st.keptCount > 0ull) --st.keptCount;
                 st.keptBytes = (st.keptBytes >= old->vramBytes) ? (st.keptBytes - old->vramBytes) : 0ull;
                 ++st.keptTrims;
-                st.keptTrimmedBytes += old->vramBytes;
                 DetachDeadHostedLocked(old, outDroppedKept, outDroppedBytes);
             } else {
                 byContent_.erase(existing);

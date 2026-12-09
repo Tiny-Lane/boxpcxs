@@ -226,20 +226,6 @@ inline HRESULT UploadUmaTextureAtBaseMip(
     return E_NOTIMPL;
 }
 
-inline UINT64 ComputeMipRangeByteSpan(
-    const ScarlettTextureLayout& fullLayout, UINT startMip, UINT endMipExclusive) noexcept
-{
-    if (fullLayout.mipLevels == 0u || startMip >= endMipExclusive || endMipExclusive > fullLayout.mipLevels) {
-        return 0ull;
-    }
-    const UINT slices = fullLayout.volume ? 1u : (std::max)(1u, fullLayout.slices);
-    UINT64 bytes = 0ull;
-    for (UINT m = startMip; m < endMipExclusive; ++m) {
-        bytes += static_cast<UINT64>(fullLayout.mips[m].sizeBytes) * static_cast<UINT64>(slices);
-    }
-    return bytes;
-}
-
 } // namespace
 
 namespace srv_backing {
@@ -464,8 +450,7 @@ struct UmaTextureLifecycleHelper {
                     upgradedTex.Get(), req.newBaseMip, req.effectiveMips,
                     req.fullLayout.slices, req.fullLayout.volume, /*waitSynchronously=*/false);
                 if (SUCCEEDED(copyHr)) {
-                    TextureContentStore::Instance().RecordMipCopyTransition(
-                        &self, ComputeMipRangeByteSpan(req.fullLayout, overlapStart, req.effectiveMips));
+                    TextureContentStore::Instance().RecordMipCopyTransition(&self);
                     if (!isGrowth) {
                         // Mip shrink: 100% of [newBaseMip .. effectiveMips) was copied on-card.
                         upHr = S_OK;
