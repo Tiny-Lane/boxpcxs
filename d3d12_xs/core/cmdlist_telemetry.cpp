@@ -400,6 +400,8 @@ bool WriteTelemetryAtomic(const std::wstring& path, const std::string& payload) 
     return WriteFileAndFlush(path, payload);
 }
 
+void AppendFramewaitsTelemetryLine(std::string& out);
+
 class InProcessTelemetryCollector {
 public:
     InProcessTelemetryCollector() noexcept
@@ -973,6 +975,8 @@ private:
                 loadUll(phase.copyDescCount), loadMs(phase.copyDescTicks),
                 loadUll(phase.execListsCount), loadMs(phase.execListsTicks),
                 loadUll(fenceProf.callCount), loadUll(fenceProf.nullEventCount), loadMs(fenceProf.ticks)));
+
+            AppendFramewaitsTelemetryLine(out);
 
             const auto rawDescWork = pc_compat::descriptor_bridge_detail::GetRawDescriptorWork();
             appendFmt(std::snprintf(line, sizeof(line),
@@ -1726,5 +1730,118 @@ void RecordPresentTelemetry(UINT64 gbDraws, bool isScene3dActive,
         GetTelemetryCollector().RecordDirectPresent(gbDraws, isScene3dActive, presMs, reclaimMs);
     }
 }
+
+namespace {
+
+struct FramewaitsState {
+    static constexpr size_t kBins = 48u;
+    std::atomic<UINT64> drawBins[kBins]{};
+    std::atomic<UINT64> executeBins[kBins]{};
+    std::atomic<UINT64> presentAtQpc{0ull};
+    std::atomic<UINT64> presents{0ull};
+};
+
+FramewaitsState& GetFramewaitsState() noexcept
+{
+    static FramewaitsState state;
+    return state;
+}
+
+void RecordFramewaitsBin(std::atomic<UINT64>* bins) noexcept
+{
+    if (!IsPhaseProfileEnabledFast()) {
+        return;
+    }
+    FramewaitsState& state = GetFramewaitsState();
+    const UINT64 presentAt = state.presentAtQpc.load(std::memory_order_relaxed);
+    if (presentAt == 0ull) {
+        return;
+    }
+    LARGE_INTEGER now{};
+    if (!QueryPerformanceCounter(&now) || now.QuadPart <= 0) {
+        return;
+    }
+    const UINT64 nowQpc = static_cast<UINT64>(now.QuadPart);
+    const UINT64 elapsedMs = (nowQpc >= presentAt)
+        ? ((nowQpc - presentAt) * 1000ull / QueryPerfFreqCached())
+        : 0ull;
+    const size_t bin = static_cast<size_t>((std::min)(elapsedMs, UINT64{FramewaitsState::kBins - 1u}));
+    bins[bin].fetch_add(1ull, std::memory_order_relaxed);
+}
+
+} // namespace
+
+void RecordFramewaitsPresent(UINT64 presentQpc) noexcept
+{
+    if (!IsPhaseProfileEnabledFast() || presentQpc == 0ull) {
+        return;
+    }
+    FramewaitsState& state = GetFramewaitsState();
+    state.presentAtQpc.store(presentQpc, std::memory_order_relaxed);
+    state.presents.fetch_add(1ull, std::memory_order_relaxed);
+}
+
+void RecordFramewaitsExecute() noexcept
+{
+    RecordFramewaitsBin(GetFramewaitsState().executeBins);
+}
+
+void RecordFramewaitsDraw() noexcept
+{
+    RecordFramewaitsBin(GetFramewaitsState().drawBins);
+}
+
+void RecordFramewaitsDispatch() noexcept
+{
+    RecordFramewaitsBin(GetFramewaitsState().drawBins);
+}
+
+namespace {
+
+void AppendFramewaitsTelemetryLine(std::string& out)
+{
+    FramewaitsState& state = GetFramewaitsState();
+    const UINT64 presents = state.presents.load(std::memory_order_relaxed);
+    if (presents == 0ull) {
+        return;
+    }
+    char line[1024]{};
+    const int head = std::snprintf(
+        line, sizeof(line),
+        "[pc_compat][framewaits] presents=%llu from the first millisecond on "
+        "(the 48th has all that came later): draws and dispatches recorded:",
+        static_cast<unsigned long long>(presents));
+    if (head <= 0 || static_cast<size_t>(head) >= sizeof(line)) {
+        return;
+    }
+    out.append(line, static_cast<size_t>(head));
+    const auto appendBins = [&](const std::atomic<UINT64>* bins) noexcept {
+        UINT64 counts[FramewaitsState::kBins]{};
+        size_t last = 0u;
+        for (size_t i = 0u; i < FramewaitsState::kBins; ++i) {
+            counts[i] = bins[i].load(std::memory_order_relaxed);
+            if (counts[i] != 0ull) {
+                last = i + 1u;
+            }
+        }
+        if (last == 0u) {
+            last = 1u;
+        }
+        for (size_t i = 0u; i < last; ++i) {
+            char num[32]{};
+            const int n = std::snprintf(num, sizeof(num), " %llu",
+                static_cast<unsigned long long>(counts[i]));
+            if (n > 0) {
+                out.append(num, static_cast<size_t>(n));
+            }
+        }
+    };
+    appendBins(state.drawBins);
+    out.append("; ExecuteCommandLists begun:");
+    appendBins(state.executeBins);
+    out.push_back('\n');
+}
+
+} // namespace
 
 } // namespace pc_compat::d3d12_internal

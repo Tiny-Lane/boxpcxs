@@ -1876,6 +1876,9 @@ HRESULT PresentXImmediate(ScarlettCommandQueue* self, UINT count,
         if (reclaimEnd.QuadPart > reclaimStart.QuadPart) {
             recordedReclaimMs = static_cast<double>(reclaimEnd.QuadPart - reclaimStart.QuadPart) * msPerTick;
         }
+        if (presentEnd.QuadPart > 0) {
+            RecordFramewaitsPresent(static_cast<UINT64>(presentEnd.QuadPart));
+        }
     }
     if (tracePerf && SUCCEEDED(hr)) {
         static const LONGLONG kQpcFreq = []() noexcept {
@@ -2230,6 +2233,9 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
             RecordA03CpuSubmitLatencyTicks(accountedElapsed);
         }
     } execAccountant{phase, phaseProfileEnabled, execStart, trapTicks, subphasesAccounted, queryNowTicks};
+    if (phaseProfileEnabled) {
+        RecordFramewaitsExecute();
+    }
     queue_state_detail::NoteUnconditionalQueueWork();
     HRESULT result = self ? self->dependencyFailure.load(std::memory_order_acquire) : E_POINTER;
     if (SUCCEEDED(result)) result = E_INVALIDARG;

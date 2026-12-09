@@ -3030,6 +3030,7 @@ void ScarlettCommandList::DispatchCommon(
         auto& phase = GetPhaseProfileCounters();
         phase.unconditionalWorkHeartbeat.fetch_add(1ull, std::memory_order_relaxed);
         ScopedPhaseTimer timer(phase.computeDispatchTicks, &phase.computeDispatchCount);
+        RecordFramewaitsDispatch();
         ComputeDispatchContext context(*self);
         ScopedActiveComputeRefreshList activeRefreshGuard(self, context.refresh.listGeneration);
         OptTranslatedComputeExec exec{};
@@ -3180,6 +3181,7 @@ bool ScarlettCommandList::TryRecordTranslatedIndirectCompute(
     auto& phase = GetPhaseProfileCounters();
     phase.unconditionalWorkHeartbeat.fetch_add(1ull, std::memory_order_relaxed);
     ScopedPhaseTimer timer(phase.computeDispatchTicks, &phase.computeDispatchCount);
+    RecordFramewaitsDispatch();
     ComputeDispatchContext context(*this);
     ScopedActiveComputeRefreshList activeRefreshGuard(this, context.refresh.listGeneration);
     OptTranslatedComputeExec exec{};

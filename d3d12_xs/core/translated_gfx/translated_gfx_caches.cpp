@@ -2104,6 +2104,7 @@ void RecordTranslatedFrameDrawCounters(const ScarlettCommandList& list, bool isM
         return;
     }
     list.activePassShared->translatedDrawsThisFrame.fetch_add(1ull, std::memory_order_relaxed);
+    RecordFramewaitsDraw();
     if (isMesh) {
         list.activePassShared->translatedMeshDrawsThisFrame.fetch_add(1ull, std::memory_order_relaxed);
         list.activePassShared->translated3dDrawsThisFrame.fetch_add(1ull, std::memory_order_relaxed);

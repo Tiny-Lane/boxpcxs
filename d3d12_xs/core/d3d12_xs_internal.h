@@ -454,6 +454,13 @@ inline void NoteUnconditionalWorkHeartbeat(UINT64 delta = 1ull) noexcept
 
 void RecordPresentTelemetry(UINT64 gbDraws, bool isScene3dActive,
                             double presMs = 0.0, double reclaimMs = 0.0) noexcept;
+// Framewaits histograms (NEW-LARP2-01): cumulative per-millisecond counts since
+// the last present, reported in the periodic telemetry file. All recorders are
+// no-ops unless the phase profile switch is enabled.
+void RecordFramewaitsPresent(UINT64 presentQpc) noexcept;
+void RecordFramewaitsExecute() noexcept;
+void RecordFramewaitsDraw() noexcept;
+void RecordFramewaitsDispatch() noexcept;
 void FlushInProcessTelemetryNow() noexcept;
 void AppendExecSubphaseAndVramTelemetryLines(std::string& out, double msPerTick) noexcept;
 
