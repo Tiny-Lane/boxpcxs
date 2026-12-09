@@ -2412,6 +2412,78 @@ bool CopyFromScarlettUmaCpu(void* dstHost, UINT64 rawSrcBase, UINT64 srcOffset, 
     return true;
 }
 
+// Shared idle-slab trim and per-device removal for SmallReadbackStagingPool and
+// UmaCopyStagingPool. The caller holds its pool mutex_ and owns `dropped`, so
+// slab destruction still happens outside the lock once the caller releases it.
+// COM sole ownership is probed fresh on every scan exactly as before (no
+// refcount snapshot is reused), and the victim scan keeps the first slab with
+// the smallest lastUsedSeq. Pool-specific state (nextSlabBytes_ reset, and
+// SmallReadbackStagingPool::activeHint_) stays with the callers.
+template <typename Slab>
+UINT64 TrimStagingSlabsLocked(
+    std::vector<std::unique_ptr<Slab>>& slabs,
+    std::vector<std::unique_ptr<Slab>>& dropped,
+    UINT64 targetIdleBytes) noexcept
+{
+    UINT64 freedBytes = 0ull;
+    UINT64 idleBytes = 0ull;
+    for (const auto& s : slabs) {
+        if (s && s->buffer && pc_compat::pool_core::IsComExclusivelyOwned(s->buffer.Get())) {
+            idleBytes += s->capacity;
+        }
+    }
+    while (idleBytes > targetIdleBytes) {
+        auto victimIt = slabs.end();
+        UINT64 oldestSeq = UINT64_MAX;
+        for (auto it = slabs.begin(); it != slabs.end(); ++it) {
+            const auto& s = *it;
+            if (s && s->buffer && pc_compat::pool_core::IsComExclusivelyOwned(s->buffer.Get()) &&
+                s->lastUsedSeq < oldestSeq) {
+                oldestSeq = s->lastUsedSeq;
+                victimIt = it;
+            }
+        }
+        if (victimIt == slabs.end()) {
+            break;
+        }
+        const UINT64 bytes = (*victimIt)->capacity;
+        idleBytes = (idleBytes >= bytes) ? (idleBytes - bytes) : 0ull;
+        freedBytes += bytes;
+        try {
+            dropped.push_back(std::move(*victimIt));
+        } catch (...) {
+            freedBytes -= bytes;
+            break;
+        }
+        slabs.erase(victimIt);
+    }
+    return freedBytes;
+}
+
+template <typename Slab>
+void ReleaseStagingSlabsForDeviceLocked(
+    std::vector<std::unique_ptr<Slab>>& slabs,
+    std::vector<std::unique_ptr<Slab>>& dropped,
+    ID3D12Device* device) noexcept
+{
+    for (auto it = slabs.begin(); it != slabs.end();) {
+        if (*it && (*it)->deviceKey == device) {
+            try {
+                dropped.push_back(std::move(*it));
+            } catch (...) {
+                // Allocation failed before the move, so the slab is intact.
+                // Retain it in the pool rather than erasing it here, which
+                // would run the slab destructor under the pool mutex.
+                ++it;
+                continue;
+            }
+            it = slabs.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 struct SmallReadbackSlab {
     ID3D12Device* deviceKey = nullptr;
     ComPtr<ID3D12Resource> buffer;
@@ -2617,37 +2689,7 @@ public:
         UINT64 freedBytes = 0ull;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            UINT64 idleBytes = 0ull;
-            for (const auto& s : slabs_) {
-                if (s && s->buffer && pc_compat::pool_core::IsComExclusivelyOwned(s->buffer.Get())) {
-                    idleBytes += s->capacity;
-                }
-            }
-            while (idleBytes > targetIdleBytes) {
-                auto victimIt = slabs_.end();
-                UINT64 oldestSeq = UINT64_MAX;
-                for (auto it = slabs_.begin(); it != slabs_.end(); ++it) {
-                    const auto& s = *it;
-                    if (s && s->buffer && pc_compat::pool_core::IsComExclusivelyOwned(s->buffer.Get()) &&
-                        s->lastUsedSeq < oldestSeq) {
-                        oldestSeq = s->lastUsedSeq;
-                        victimIt = it;
-                    }
-                }
-                if (victimIt == slabs_.end()) {
-                    break;
-                }
-                const UINT64 bytes = (*victimIt)->capacity;
-                idleBytes = (idleBytes >= bytes) ? (idleBytes - bytes) : 0ull;
-                freedBytes += bytes;
-                try {
-                    dropped.push_back(std::move(*victimIt));
-                } catch (...) {
-                    freedBytes -= bytes;
-                    break;
-                }
-                slabs_.erase(victimIt);
-            }
+            freedBytes = TrimStagingSlabsLocked(slabs_, dropped, targetIdleBytes);
             activeHint_ = 0u;
             if (slabs_.empty()) {
                 nextSlabBytes_ = kInitialSlabBytes;
@@ -2665,17 +2707,7 @@ public:
         std::vector<std::unique_ptr<SmallReadbackSlab>> dropped;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            for (auto it = slabs_.begin(); it != slabs_.end();) {
-                if (*it && (*it)->deviceKey == device) {
-                    try {
-                        dropped.push_back(std::move(*it));
-                    } catch (...) {
-                    }
-                    it = slabs_.erase(it);
-                } else {
-                    ++it;
-                }
-            }
+            ReleaseStagingSlabsForDeviceLocked(slabs_, dropped, device);
             activeHint_ = 0u;
             if (slabs_.empty()) {
                 nextSlabBytes_ = kInitialSlabBytes;
@@ -3105,37 +3137,7 @@ public:
         UINT64 freedBytes = 0ull;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            UINT64 idleBytes = 0ull;
-            for (const auto& s : slabs_) {
-                if (s && s->buffer && pc_compat::pool_core::IsComExclusivelyOwned(s->buffer.Get())) {
-                    idleBytes += s->capacity;
-                }
-            }
-            while (idleBytes > targetIdleBytes) {
-                auto victimIt = slabs_.end();
-                UINT64 oldestSeq = UINT64_MAX;
-                for (auto it = slabs_.begin(); it != slabs_.end(); ++it) {
-                    const auto& s = *it;
-                    if (s && s->buffer && pc_compat::pool_core::IsComExclusivelyOwned(s->buffer.Get()) &&
-                        s->lastUsedSeq < oldestSeq) {
-                        oldestSeq = s->lastUsedSeq;
-                        victimIt = it;
-                    }
-                }
-                if (victimIt == slabs_.end()) {
-                    break;
-                }
-                const UINT64 bytes = (*victimIt)->capacity;
-                idleBytes = (idleBytes >= bytes) ? (idleBytes - bytes) : 0ull;
-                freedBytes += bytes;
-                try {
-                    dropped.push_back(std::move(*victimIt));
-                } catch (...) {
-                    freedBytes -= bytes;
-                    break;
-                }
-                slabs_.erase(victimIt);
-            }
+            freedBytes = TrimStagingSlabsLocked(slabs_, dropped, targetIdleBytes);
             if (slabs_.empty()) {
                 nextSlabBytes_ = kInitialSlabBytes;
             }
@@ -3152,17 +3154,7 @@ public:
         std::vector<std::unique_ptr<UmaCopyStagingSlab>> dropped;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            for (auto it = slabs_.begin(); it != slabs_.end();) {
-                if (*it && (*it)->deviceKey == device) {
-                    try {
-                        dropped.push_back(std::move(*it));
-                    } catch (...) {
-                    }
-                    it = slabs_.erase(it);
-                } else {
-                    ++it;
-                }
-            }
+            ReleaseStagingSlabsForDeviceLocked(slabs_, dropped, device);
             if (slabs_.empty()) {
                 nextSlabBytes_ = kInitialSlabBytes;
             }
