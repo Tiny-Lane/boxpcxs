@@ -466,6 +466,7 @@ D3D12_RESOURCE_ALLOCATION_INFO ComputeSingleScarlettAllocationInfo(
     const auto originalFlags = TranslateScarlettResourceFlagsToDesktop(
         requestedDesc.Flags, requestedDesc.Dimension) & ~D3D12_RESOURCE_FLAG_VIDEO_DECODE_REFERENCE_ONLY;
     desktopDesc.Flags = originalFlags;
+    bool usePackedHdrTitleFootprint = false;
     if (desktopDesc.Layout > D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE) {
         desktopDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
     }
@@ -480,6 +481,10 @@ D3D12_RESOURCE_ALLOCATION_INFO ComputeSingleScarlettAllocationInfo(
         if (!PreservesScarlettRequiredResourceCapabilities(requestedDesc, translated)) {
             return {UINT64_MAX, 0ull};
         }
+        usePackedHdrTitleFootprint =
+            desktopDesc.Format == DXGI_FORMAT_R9G9B9E5_SHAREDEXP &&
+            translated.Format != desktopDesc.Format &&
+            requestedDesc.SampleDesc.Count == 1u && requestedDesc.SampleDesc.Quality == 0u;
         desktopDesc.Format = translated.Format;
         desktopDesc.Flags = translated.Flags | (originalFlags &
             (D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS));
@@ -494,6 +499,16 @@ D3D12_RESOURCE_ALLOCATION_INFO ComputeSingleScarlettAllocationInfo(
 
     D3D12_RESOURCE_ALLOCATION_INFO result =
         self->desktop->GetResourceAllocationInfo(visibleMask, 1, &desktopDesc);
+    if (usePackedHdrTitleFootprint && result.SizeInBytes != UINT64_MAX) {
+        // The title allocates packed RGB9E5 bytes at its UMA address. The
+        // separately materialized host RT/UAV can expand to FP16; its size
+        // belongs to the host resource budget, not the title allocator.
+        auto packedDesc = desktopDesc;
+        packedDesc.Format = DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
+        packedDesc.Flags &= ~(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+                              D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        result = self->desktop->GetResourceAllocationInfo(visibleMask, 1, &packedDesc);
+    }
     if (hasTiledAllocation && result.SizeInBytes != UINT64_MAX) {
         const auto traceTiledAdjust = [&](UINT traceIndex, UINT64 newBytes, UINT64 newAlign) noexcept {
             pc_compat::Trace("[pc_compat] Scarlett tiled allocation #%u width=%llu height=%u depth=%u mips=%u "

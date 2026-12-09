@@ -1611,6 +1611,43 @@ bool TestScarlettDeviceAbi(const LoadedExports& api)
               std::memcmp(details1.entries, details2.entries, sizeof(details1.entries)) == 0 &&
               details1.guard == allocationGuard && details2.guard == allocationGuard;
 
+    // A title-side RGB9E5 RT/UAV allocation remains packed when the desktop
+    // materializes a wider writable texture. Keep this independent of the
+    // adapter's physical placement alignment and padding rules.
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT packedSupport{DXGI_FORMAT_R9G9B9E5_SHAREDEXP};
+    const bool nativePackedWritable = SUCCEEDED(desktop->CheckFeatureSupport(
+        D3D12_FEATURE_FORMAT_SUPPORT, &packedSupport, sizeof(packedSupport))) &&
+        (packedSupport.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) != 0 &&
+        (packedSupport.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE) != 0;
+    if (!nativePackedWritable) {
+        D3D12_RESOURCE_DESC packed{};
+        packed.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        packed.Width = 1920;
+        packed.Height = 1080;
+        packed.DepthOrArraySize = 1;
+        packed.MipLevels = 1;
+        packed.Format = DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
+        packed.SampleDesc = {1, 0};
+        const auto packedNative = desktop->GetResourceAllocationInfo(1, 1, &packed);
+        packed.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        D3D12_RESOURCE_DESC1 packed1{};
+        std::memcpy(&packed1, &packed, sizeof(packed));
+        D3D12_RESOURCE_ALLOCATION_INFO packed0Result{}, packed2Result{};
+        D3D12_RESOURCE_ALLOCATION_INFO1 packedDetail{};
+        const bool usesTitleBytes = allocationInfo(&packed0Result, device, 1, 1, &packed) == &packed0Result &&
+            allocation2(&packed2Result, device, 1, 1, &packed1, &packedDetail) == &packed2Result &&
+            packedNative.SizeInBytes != UINT64_MAX && packedNative.SizeInBytes != 0 &&
+            packed0Result.SizeInBytes == packedNative.SizeInBytes &&
+            packed2Result.SizeInBytes == packedNative.SizeInBytes &&
+            packed0Result.Alignment == packedNative.Alignment && packed2Result.Alignment == packedNative.Alignment &&
+            packedDetail.Offset == 0 && packedDetail.SizeInBytes == packedNative.SizeInBytes &&
+            packedDetail.Alignment == packedNative.Alignment;
+        std::printf("%s: RGB9E5 title allocation expected=%llu actual=%llu details=%llu\n",
+                    usesTitleBytes ? "PASS" : "FAIL", packedNative.SizeInBytes,
+                    packed0Result.SizeInBytes, packedDetail.SizeInBytes);
+        passed &= usesTitleBytes;
+    }
+
     using Footprints1 = void (STDMETHODCALLTYPE*)(void*, const D3D12_RESOURCE_DESC1*, UINT, UINT, UINT64,
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT*, UINT*, UINT64*, UINT64*);
     const auto footprints1 = std::bit_cast<Footprints1>(vtable[0x380 / sizeof(FARPROC)]);
