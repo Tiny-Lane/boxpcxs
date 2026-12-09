@@ -47,17 +47,33 @@ pool_core::PooledBufferRecycler::Config MakeUploadRecyclerConfig() noexcept
     return cfg;
 }
 
-// One-shot submit Signal failure injection. Disarmed (0) by default, so the
-// production path costs one relaxed atomic load per submit. Only the armed
-// call skips the real Signal; Shutdown re-Signals bypass this helper.
-std::atomic<int64_t> g_detileSubmitSignalFailCountdown{0};
-std::atomic<LONG> g_detileSubmitSignalFailHr{S_OK};
+// Explicit test-only Signal failure state. No state is installed unless
+// ArmDetileQueueSignalFailureForTest is called (only the UMA copy completion
+// oracle calls it), so production submits and Shutdown drain recovery call
+// ID3D12CommandQueue::Signal directly. When a state is installed, the armed
+// call skips the real Signal exactly as before.
+struct DetileSignalFailureForTestState {
+    std::atomic<int64_t> countdown{0};
+    std::atomic<LONG> failureHr{S_OK};
+
+    bool TryConsume(HRESULT& outHr) noexcept
+    {
+        if (countdown.load(std::memory_order_relaxed) > 0 &&
+            countdown.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            outHr = static_cast<HRESULT>(failureHr.load(std::memory_order_relaxed));
+            return true;
+        }
+        return false;
+    }
+};
+DetileSignalFailureForTestState g_detileSignalFailureForTestState{};
+std::atomic<DetileSignalFailureForTestState*> g_detileSignalFailureForTest{nullptr};
 
 HRESULT SignalDetileSubmit(ID3D12CommandQueue* queue, ID3D12Fence* fence, UINT64 value) noexcept
 {
-    if (g_detileSubmitSignalFailCountdown.load(std::memory_order_relaxed) > 0 &&
-        g_detileSubmitSignalFailCountdown.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-        return static_cast<HRESULT>(g_detileSubmitSignalFailHr.load(std::memory_order_relaxed));
+    if (auto* testState = g_detileSignalFailureForTest.load(std::memory_order_acquire)) {
+        HRESULT injectedHr = S_OK;
+        if (testState->TryConsume(injectedHr)) return injectedHr;
     }
     return queue->Signal(fence, value);
 }
@@ -745,12 +761,14 @@ void ReportDetileItemFailure(const Rdna2DetileCs::DetileUploadRequest* reqs, siz
 
 void ArmDetileQueueSignalFailureForTest(UINT64 nthSignal, HRESULT failureHr) noexcept
 {
-    g_detileSubmitSignalFailHr.store(failureHr, std::memory_order_relaxed);
+    auto& state = g_detileSignalFailureForTestState;
+    state.failureHr.store(failureHr, std::memory_order_relaxed);
     const int64_t countdown = nthSignal == 0ull ? int64_t{0}
         : nthSignal > static_cast<UINT64>((std::numeric_limits<int64_t>::max)())
             ? (std::numeric_limits<int64_t>::max)()
             : static_cast<int64_t>(nthSignal);
-    g_detileSubmitSignalFailCountdown.store(countdown, std::memory_order_release);
+    state.countdown.store(countdown, std::memory_order_release);
+    g_detileSignalFailureForTest.store(countdown == 0 ? nullptr : &state, std::memory_order_release);
 }
 
 // ---------------------------------------------------------------------------

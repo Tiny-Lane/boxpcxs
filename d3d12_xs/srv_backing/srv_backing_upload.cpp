@@ -1090,16 +1090,34 @@ constexpr std::array<uint8_t, 16u> MakeBc7NeutralGrayBlock(uint32_t rgb7 = 64u) 
 
 std::atomic<bool> g_neutralGrayAnySubmitted{false};
 
-// One-shot failure injection for initial and recovery Signals. The armed
-// call returns before the native Signal, leaving a real submitted tail.
-std::atomic<int64_t> g_srvBackingSignalFailCountdown{0};
-std::atomic<LONG> g_srvBackingSignalFailHr{S_OK};
+// Explicit test-only Signal failure state for initial and recovery Signals.
+// No state is installed unless ArmSrvBackingSignalFailureForTest is called
+// (only the UMA copy completion oracle calls it), so production submits and
+// recovery waits call ID3D12CommandQueue::Signal directly. When a state is
+// installed, the armed call returns before the native Signal, leaving a real
+// submitted tail, exactly as before.
+struct SrvBackingSignalFailureForTestState {
+    std::atomic<int64_t> countdown{0};
+    std::atomic<LONG> failureHr{S_OK};
+
+    bool TryConsume(HRESULT& outHr) noexcept
+    {
+        if (countdown.load(std::memory_order_relaxed) > 0 &&
+            countdown.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            outHr = static_cast<HRESULT>(failureHr.load(std::memory_order_relaxed));
+            return true;
+        }
+        return false;
+    }
+};
+SrvBackingSignalFailureForTestState g_srvBackingSignalFailureForTestState{};
+std::atomic<SrvBackingSignalFailureForTestState*> g_srvBackingSignalFailureForTest{nullptr};
 
 HRESULT SignalSrvBackingFence(ID3D12CommandQueue* queue, ID3D12Fence* fence, UINT64 value) noexcept
 {
-    if (g_srvBackingSignalFailCountdown.load(std::memory_order_relaxed) > 0 &&
-        g_srvBackingSignalFailCountdown.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-        return static_cast<HRESULT>(g_srvBackingSignalFailHr.load(std::memory_order_relaxed));
+    if (auto* testState = g_srvBackingSignalFailureForTest.load(std::memory_order_acquire)) {
+        HRESULT injectedHr = S_OK;
+        if (testState->TryConsume(injectedHr)) return injectedHr;
     }
     return queue->Signal(fence, value);
 }
@@ -1730,12 +1748,14 @@ private:
 
 void ArmSrvBackingSignalFailureForTest(UINT64 nthSignal, HRESULT failureHr) noexcept
 {
-    g_srvBackingSignalFailHr.store(failureHr, std::memory_order_relaxed);
+    auto& state = g_srvBackingSignalFailureForTestState;
+    state.failureHr.store(failureHr, std::memory_order_relaxed);
     const int64_t countdown = nthSignal == 0ull ? int64_t{0}
         : nthSignal > static_cast<UINT64>((std::numeric_limits<int64_t>::max)())
             ? (std::numeric_limits<int64_t>::max)()
             : static_cast<int64_t>(nthSignal);
-    g_srvBackingSignalFailCountdown.store(countdown, std::memory_order_release);
+    state.countdown.store(countdown, std::memory_order_release);
+    g_srvBackingSignalFailureForTest.store(countdown == 0 ? nullptr : &state, std::memory_order_release);
 }
 
 bool FillNeutralGrayBlockBytes(
