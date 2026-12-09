@@ -56,6 +56,7 @@ struct StagedVertexRegion {
     Microsoft::WRL::ComPtr<ID3D12Resource> resource;
     bool needsCloseRefresh = false;
     std::byte* mappedBase = nullptr;
+    UINT strideInBytes = 0;
 };
 
 struct MappedVertexUploadChunk {

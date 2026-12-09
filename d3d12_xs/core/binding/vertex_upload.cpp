@@ -1,7 +1,23 @@
 #include "../../scarlett_vertex_binding.h"
+#include "../d3d12_xs_internal.h"
 #include "../../../common/reserve_for_append.h"
 
 namespace pc_compat::scarlett_pipeline {
+
+namespace {
+
+std::atomic<uint64_t> g_vertexStagingReuseRejected{0ull};
+
+void NoteVertexStagingReuseRejected(const char* reason) noexcept
+{
+    const uint64_t seq = g_vertexStagingReuseRejected.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
+    if (seq == 1ull || (seq & (seq - 1ull)) == 0ull) {
+        pc_compat::Trace("[pc_compat][vertex-staging] reuse rejected reason=%s seq=%llu",
+            reason, static_cast<unsigned long long>(seq));
+    }
+}
+
+} // namespace
 
 HRESULT VertexBufferStagingPool::ReserveUploadSlice(
     ID3D12GraphicsCommandList* list, UINT64 byteCount, VertexUploadSlice& out)
@@ -123,6 +139,12 @@ HRESULT VertexBufferStagingPool::StageQuadListIndices(
     }
     const UINT bytes = quadCount * 6u * sizeof(uint32_t);
     auto& cached = quadListIndexView;
+    const bool cachedValid = cached.BufferLocation != 0ull &&
+        cached.Format == DXGI_FORMAT_R32_UINT && (cached.SizeInBytes % 24u) == 0u;
+    if (cached.BufferLocation != 0ull && !cachedValid) {
+        NoteVertexStagingReuseRejected("quad-index-view-invalid");
+        cached = {};
+    }
     if (cached.SizeInBytes < bytes || !cached.BufferLocation) {
         // Grow only within this recording. Submission retains the upload chunks,
         // so older draws remain valid and no device-private COM cycle is needed.
@@ -169,6 +191,10 @@ HRESULT VertexBufferStagingPool::StageSingleView(ID3D12GraphicsCommandList* list
             view.BufferLocation <= region.titleBase + region.sizeInBytes &&
             view.SizeInBytes <= (region.titleBase + region.sizeInBytes) - view.BufferLocation) {
             const UINT64 delta = view.BufferLocation - region.titleBase;
+            if (view.StrideInBytes != 0u && (delta % view.StrideInBytes) != 0u) {
+                NoteVertexStagingReuseRejected("stride-misaligned-region");
+                continue;
+            }
             const UINT64 baseGpu = region.resource->GetGPUVirtualAddress();
             if (!baseGpu) {
                 return E_FAIL;
@@ -205,7 +231,7 @@ HRESULT VertexBufferStagingPool::StageSingleView(ID3D12GraphicsCommandList* list
     try {
         regions.push_back(StagedVertexRegion{
             view.BufferLocation, view.SizeInBytes, slice.offset, uploads.back(), false,
-            activeMappedChunks.back().mapped});
+            activeMappedChunks.back().mapped, view.StrideInBytes});
     } catch (const std::bad_alloc&) {
         return E_OUTOFMEMORY;
     } catch (const std::length_error&) {

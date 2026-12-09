@@ -665,7 +665,38 @@ bool CheckInputAssemblerProjections(ID3D12Device* device, ID3D12Resource* native
     const bool validBuilt = translated_ia::TryBuildSvVertexIdQuadListIndexBuffer(
         *list, 32u, 0u, quadIb, quadIndexCount, quadBaseVertex) &&
         quadIndexCount == 48u && quadBaseVertex == 0;
-    return recordingOk && overflowRejected && validBuilt;
+
+    // Staging reuse validation: a stride-misaligned sub-view must not reuse a
+    // staged region, and a corrupted cached quad index view must rebuild.
+    bool stagingReuseOk = false;
+    {
+        std::unique_ptr<void, decltype(release)> vbMem(
+            VirtualAlloc(nullptr, 512u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE), release);
+        if (vbMem) {
+            std::memset(vbMem.get(), 0x5A, 512u);
+            const UINT64 vbBase = reinterpret_cast<UINT64>(vbMem.get());
+            auto& pool = list->vertexBufferStaging;
+            ID3D12GraphicsCommandList* const desktopList = list->desktop.Get();
+            D3D12_VERTEX_BUFFER_VIEW stagedWhole{}, stagedAligned{}, stagedMisaligned{};
+            bool reusedWhole = true, reusedAligned = false, reusedMisaligned = true;
+            const D3D12_VERTEX_BUFFER_VIEW whole{vbBase, 256u, 8u};
+            const D3D12_VERTEX_BUFFER_VIEW aligned{vbBase + 16ull, 64u, 8u};
+            const D3D12_VERTEX_BUFFER_VIEW misaligned{vbBase + 4ull, 64u, 8u};
+            const HRESULT hrWhole = pool.StageSingleView(desktopList, whole, stagedWhole, reusedWhole);
+            const HRESULT hrAligned = pool.StageSingleView(desktopList, aligned, stagedAligned, reusedAligned);
+            const HRESULT hrMisaligned = pool.StageSingleView(desktopList, misaligned, stagedMisaligned, reusedMisaligned);
+            D3D12_INDEX_BUFFER_VIEW q1{}, q2{};
+            const HRESULT qhr1 = pool.StageQuadListIndices(desktopList, 4u, q1);
+            pool.quadListIndexView.Format = DXGI_FORMAT_R16_UINT;
+            const HRESULT qhr2 = pool.StageQuadListIndices(desktopList, 4u, q2);
+            stagingReuseOk = SUCCEEDED(hrWhole) && !reusedWhole &&
+                SUCCEEDED(hrAligned) && reusedAligned &&
+                SUCCEEDED(hrMisaligned) && !reusedMisaligned &&
+                SUCCEEDED(qhr1) && SUCCEEDED(qhr2) &&
+                q2.Format == DXGI_FORMAT_R32_UINT && q2.BufferLocation != 0ull;
+        }
+    }
+    return recordingOk && overflowRejected && validBuilt && stagingReuseOk;
 }
 
 bool CheckRegistryRootResolveOptions(
