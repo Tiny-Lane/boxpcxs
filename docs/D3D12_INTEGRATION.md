@@ -372,6 +372,14 @@ Targeted coverage in `d3d12_xs_binding_uma_coherency_test.exe` includes `--root-
   [D3D12 UAV clear contract](https://learn.microsoft.com/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-clearunorderedaccessviewuint)
   · [Clear recording](../d3d12_xs/core/cmdlist/cmdlist_barriers_queries.cpp)
 
+  The single-range and multi-range copy entries resolve registered title mirror
+  sources before publishing their destinations. A raw write can replace an
+  initialized staging slot, so the bridge compares the current token with the
+  version stored in native staging. Both entries use the existing view and
+  sampler materializers for changed tokens. The multi-range entry checks all
+  source ranges first so a rejected token leaves the destination ranges intact.
+  [Descriptor copy and validation](../d3d12_xs/descriptors/descriptor_shadow_pool.cpp)
+
   Pending raw descriptors and deferred
   textures use separate two-level dirty bitmaps with shared summary maintenance
   in `descriptors/dirty_slot_tracker.h`. Clearing the last leaf bit rechecks
