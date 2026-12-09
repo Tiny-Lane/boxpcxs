@@ -3605,16 +3605,18 @@ bool RunSparseGeometryGpuOracle(ID3D12Device& device) noexcept {
         //       (never 1 ms UI PresentX), >= 2000 ms elapsed, copy fence, and descriptor VA purge ack,
         //       then normal Present unmaps idle chunks only after the 2000 ms idle cooldown.
         if (slabOk) {
-            constexpr SIZE_T kGeoBufBytes = 256u * 1024u;
+            // Each piece crosses more than the former 17-page removal bound.
+            constexpr SIZE_T kGeoBufPages = 20u;
+            constexpr SIZE_T kGeoBufBytes = kGeoBufPages * 65536u;
             auto* const geoMem = static_cast<std::byte*>(
-                VirtualAlloc(nullptr, kGeoBufBytes * 4u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+                VirtualAlloc(nullptr, kGeoBufBytes * 6u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
             if (!geoMem) {
                 std::fputs("FAIL: VirtualAlloc for P0-M3 sparse geometry test failed\n", stderr);
                 slabOk = false;
             } else {
                 resolver->Clear();
                 auto* const words = reinterpret_cast<uint32_t*>(geoMem);
-                for (size_t w = 0u; w < (kGeoBufBytes * 4u) / sizeof(uint32_t); ++w) {
+                for (size_t w = 0u; w < (kGeoBufBytes * 6u) / sizeof(uint32_t); ++w) {
                     words[w] = static_cast<uint32_t>(0x5A000000u ^ (w * 2654435761u));
                 }
                 const UINT64 geoVa0 = static_cast<UINT64>(reinterpret_cast<std::uintptr_t>(geoMem));
@@ -3624,6 +3626,31 @@ bool RunSparseGeometryGpuOracle(ID3D12Device& device) noexcept {
                         if (raw) static_cast<std::atomic<uint32_t>*>(raw)->fetch_add(1u, std::memory_order_relaxed);
                     },
                     &staticEvictCalls);
+
+                const size_t baselineRefs = pc_compat::srv_backing::CountSparsePiecePageReferencesForTest();
+                const auto beforeRegistrationFailure = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
+                using SparseRegistrationFailure = pc_compat::srv_backing::SparsePieceRegistrationFailureForTest;
+                UINT64 failureVa = geoVa0 + kGeoBufBytes * 4ull;
+                for (auto failure : {SparseRegistrationFailure::RetirementStorage,
+                                     SparseRegistrationFailure::MiddlePageIndex}) {
+                    static_cast<void>(pc_compat::srv_backing::SetSparsePieceRegistrationFailureForTest(failure));
+                    ScarlettDescriptorBridge::NativeSrv fallback{};
+                    static_cast<void>(decodeSlice(failureVa, static_cast<UINT>(kGeoBufBytes / 4u), 0u,
+                                                  DXGI_FORMAT_R32_TYPELESS, D3D12_BUFFER_SRV_FLAG_RAW, fallback));
+                    failureVa += kGeoBufBytes;
+                    const auto pendingFailure = pc_compat::srv_backing::SetSparsePieceRegistrationFailureForTest(
+                        SparseRegistrationFailure::None);
+                    const auto afterFailure = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
+                    if (pendingFailure != SparseRegistrationFailure::None ||
+                        beforeRegistrationFailure.sparseUsedBytes != afterFailure.sparseUsedBytes ||
+                        beforeRegistrationFailure.sparseLivePieces != afterFailure.sparseLivePieces ||
+                        beforeRegistrationFailure.sparseRestingPieces != afterFailure.sparseRestingPieces ||
+                        pc_compat::srv_backing::CountSparsePiecePageReferencesForTest() != baselineRefs) {
+                        std::fprintf(stderr, "FAIL: RES-02/05 piece registration rollback at failure %u\n",
+                                     static_cast<unsigned>(failure));
+                        slabOk = false;
+                    }
+                }
 
                 ScarlettDescriptorBridge::NativeSrv srv0{};
                 ScarlettDescriptorBridge::NativeSrv srv1{};
@@ -3641,6 +3668,8 @@ bool RunSparseGeometryGpuOracle(ID3D12Device& device) noexcept {
                 const auto stPacked = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
                 if (slabOk && (stPacked.sparseArenas != 1ull ||
                                stPacked.sparseMappedChunks < 1ull || stPacked.sparseLivePieces < 2ull ||
+                               pc_compat::srv_backing::CountSparsePiecePageReferencesForTest() !=
+                                   baselineRefs + kGeoBufPages * 2u ||
                                staticEvictCalls.load(std::memory_order_relaxed) != 0u)) {
                     std::fprintf(stderr,
                         "FAIL: P0-M3 sparse arena stats mismatch arenas=%llu chunks=%llu pcs=%llu evict=%u\n",
@@ -3744,9 +3773,20 @@ bool RunSparseGeometryGpuOracle(ID3D12Device& device) noexcept {
                     std::vector<std::pair<UINT64, UINT64>> mutRebindRanges;
                     static_cast<void>(pc_compat::srv_backing::DrainUmaBufferSlabDescriptorPurgeRanges(
                         purgeRanges, &mutRebindRanges));
-                    pc_compat::srv_backing::RetireUnmappedUmaBufferSlabRanges(&invAll, 1u);
+                    const std::pair<UINT64, UINT64> middleA{
+                        geoVa0 + 65536ull, geoVa0 + 2ull * 65536ull};
+                    pc_compat::srv_backing::RetireUnmappedUmaBufferSlabRanges(&middleA, 1u);
+                    if (pc_compat::srv_backing::CountSparsePiecePageReferencesForTest() !=
+                        baselineRefs + kGeoBufPages) {
+                        std::fputs("FAIL: RES-02 middle-page retirement left other page indices\n", stderr);
+                        slabOk = false;
+                    }
+                    const std::pair<UINT64, UINT64> wholeB{
+                        geoVa0 + kGeoBufBytes, geoVa0 + kGeoBufBytes * 2ull};
+                    pc_compat::srv_backing::RetireUnmappedUmaBufferSlabRanges(&wholeB, 1u);
                     const auto stResting = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
-                    if (slabOk && (stResting.sparseRestingPieces < 2ull || stResting.sparseXmemReclaimed < 2ull)) {
+                    if (slabOk && (stResting.sparseRestingPieces < 2ull || stResting.sparseXmemReclaimed < 2ull ||
+                                   pc_compat::srv_backing::CountSparsePiecePageReferencesForTest() != baselineRefs)) {
                         std::fputs("FAIL: RetireUnmappedUmaBufferSlabRanges did not queue pieces into restingPieces_\n", stderr);
                         slabOk = false;
                     }

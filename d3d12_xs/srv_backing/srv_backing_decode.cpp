@@ -4,12 +4,17 @@
 #include "../memory/scarlett_sparse_buffer_pool.h"
 
 #include <bit>
+#include <cassert>
+#include <new>
 #include <numeric>
 #include <unordered_map>
 
 namespace pc_compat {
 
 namespace srv_backing {
+
+static thread_local SparsePieceRegistrationFailureForTest g_sparsePieceRegistrationFailure =
+    SparsePieceRegistrationFailureForTest::None;
 
 struct TrustedDecodeLocalBuffers {
     const void* resPtr = nullptr;
@@ -1394,7 +1399,8 @@ public:
             if (livePieces_.empty()) {
                 return;
             }
-            std::vector<uint64_t> toRetire;
+            uint64_t toRetire = 0ull;
+            uint64_t* nextWithdrawal = &toRetire;
             for (const auto& [startAddr, endAddr] : expanded) {
                 const auto intersectsWithdrawnBytes = [&](const LivePiece& lp) noexcept {
                     const UINT64 begin = (std::max)(lp.cpuAddr, startAddr);
@@ -1405,16 +1411,15 @@ public:
                     return !uma_upload::FastIsUmaRangeReadableZeroExcept(
                         begin, static_cast<size_t>(end - begin));
                 };
-                const auto queueWithdrawal = [&](const LivePiece& lp) noexcept {
-                    if (lp.retired->load(std::memory_order_relaxed)) return true;
-                    if (!intersectsWithdrawnBytes(lp)) return false;
-                    try {
-                        toRetire.push_back(lp.pieceId);
-                        lp.retired->store(true, std::memory_order_release);
-                        return true;
-                    } catch (const std::bad_alloc&) {
-                        return false;
+                const auto queueWithdrawal = [&](LivePiece& lp) noexcept {
+                    if (lp.retired->load(std::memory_order_relaxed) || !intersectsWithdrawnBytes(lp)) {
+                        return;
                     }
+                    // Discover under allocLock_ without allocating or invalidating the
+                    // page iterators. Retirement unlinks every indexed page below.
+                    *nextWithdrawal = lp.pieceId;
+                    nextWithdrawal = &lp.nextWithdrawal;
+                    lp.retired->store(true, std::memory_order_release);
                 };
                 const UINT64 firstPage = startAddr >> 16u;
                 const UINT64 lastPage = (endAddr - 1ull) >> 16u;
@@ -1423,32 +1428,25 @@ public:
                     for (UINT64 p = firstPage; p <= lastPage; ++p) {
                         const auto pit = pageToPieces_.find(p);
                         if (pit == pageToPieces_.end()) continue;
-                        auto& ids = pit->second;
-                        size_t wp = 0u;
-                        for (size_t k = 0u; k < ids.size(); ++k) {
-                            const auto lit = livePieces_.find(ids[k]);
-                            if (lit == livePieces_.end()) continue;
-                            const auto& lp = lit->second;
-                            if (!queueWithdrawal(lp)) {
-                                ids[wp++] = ids[k];
+                        for (const uint64_t id : pit->second) {
+                            const auto lit = livePieces_.find(id);
+                            if (lit != livePieces_.end()) {
+                                queueWithdrawal(lit->second);
                             }
-                        }
-                        if (wp == 0u) {
-                            pageToPieces_.erase(pit);
-                        } else {
-                            ids.resize(wp);
                         }
                     }
                 } else {
-                    for (const auto& [pid, lp] : livePieces_) {
+                    for (auto& [pid, lp] : livePieces_) {
                         (void)pid;
-                        static_cast<void>(queueWithdrawal(lp));
+                        queueWithdrawal(lp);
                     }
                 }
             }
             // Publish withdrawal before the descriptor consumer can drain the purge ranges.
             const uint64_t requiredPurgeSeq = QueueDescriptorPurgeRanges(expanded);
-            for (const uint64_t pid : toRetire) {
+            while (toRetire != 0ull) {
+                const uint64_t pid = toRetire;
+                toRetire = livePieces_.find(pid)->second.nextWithdrawal;
                 IndexKey retiredKey{};
                 if (RetireStaticPieceLocked(
                         pid, retire3dFrame, retireFence, nowMs, requiredPurgeSeq, consumerFences, &retiredKey)) {
@@ -1913,6 +1911,19 @@ public:
         return S_OK;
     }
 
+    size_t CountSparsePiecePageReferencesForTest() noexcept
+    {
+        SharedSrwLockGuard lock(allocLock_);
+        size_t references = 0u;
+        for (const auto& [page, ids] : pageToPieces_) {
+            (void)page;
+            // Count a surviving empty page entry too. Index insertion may fail
+            // after publishing the map node but before appending its piece ID.
+            references += (std::max)(ids.size(), size_t{1u});
+        }
+        return references;
+    }
+
 private:
     struct SparseArena {
         std::shared_ptr<pc_compat::memory::SparseBuffer> sparseBuf;
@@ -1931,6 +1942,7 @@ private:
         uint64_t mappingGen = 0ull;
         bool mutatedSuperseded = false;
         std::shared_ptr<std::atomic<bool>> retired;
+        uint64_t nextWithdrawal = 0ull; // Intrusive scratch chain under allocLock_.
     };
 
     using ConsumerFenceSnapshot = std::shared_ptr<const std::vector<pc_compat::uma_upload::ConsumerQueueFencePoint>>;
@@ -1994,17 +2006,23 @@ private:
             const bool consumerReady =
                 (!rp.retireConsumerFences ||
                  pc_compat::uma_upload::AreConsumerQueueFencesCompleted(*rp.retireConsumerFences));
-            if (frameReady && msReady && fenceReady && descReady && consumerReady) {
-                ++drained;
+            bool ready = frameReady && msReady && fenceReady && descReady && consumerReady;
+            if (ready) {
                 if (rp.arenaIdx < arenas_.size() && arenas_[rp.arenaIdx] &&
                     arenas_[rp.arenaIdx]->generation.load(std::memory_order_acquire) == rp.arenaGen) {
-                    arenas_[rp.arenaIdx]->freeList.Free(rp.arenaOffset, rp.allocBytes);
                     try {
                         outUnpins.push_back(UnpinWork{
                             arenas_[rp.arenaIdx]->sparseBuf, rp.arenaOffset, rp.allocBytes});
+                        arenas_[rp.arenaIdx]->freeList.Free(rp.arenaOffset, rp.allocBytes);
                     } catch (...) {
+                        // Keep the range and its pin paired until the drain can
+                        // hand off the unpin outside allocLock_.
+                        ready = false;
                     }
                 }
+            }
+            if (ready) {
+                ++drained;
             } else {
                 if (wp != i) restingPieces_[wp] = std::move(rp);
                 ++wp;
@@ -2619,6 +2637,30 @@ private:
         return targetVec.empty() ? 0ull : nextDescriptorPurgeSeq_;
     }
 
+    void UnindexStaticPiecePagesLocked(uint64_t pieceId, UINT64 firstPage, UINT64 endPage) noexcept
+    {
+        for (UINT64 page = firstPage; page < endPage; ++page) {
+            const auto pit = pageToPieces_.find(page);
+            if (pit == pageToPieces_.end()) continue;
+            auto& ids = pit->second;
+            ids.erase(std::remove(ids.begin(), ids.end(), pieceId), ids.end());
+            if (ids.empty()) pageToPieces_.erase(pit);
+        }
+    }
+
+    void ReserveStaticRetirementSlotLocked()
+    {
+        // An accepted live piece already owns room for its resting record.
+        // Withdrawal can thus remain allocation-free even with GPU work in flight.
+        const size_t occupied = restingPieces_.size() + livePieces_.size();
+        if (occupied == restingPieces_.capacity()) {
+            const size_t remaining = restingPieces_.max_size() - occupied;
+            if (remaining == 0u) throw std::bad_alloc{};
+            const size_t growth = (std::min)((std::max)(occupied / 2u, size_t{1u}), remaining);
+            restingPieces_.reserve(occupied + growth);
+        }
+    }
+
     bool RetireStaticPieceLocked(
         uint64_t pieceId,
         uint64_t retire3dFrame,
@@ -2632,31 +2674,18 @@ private:
         if (it == livePieces_.end()) {
             return false;
         }
-        const LivePiece lp = it->second;
+        const LivePiece& lp = it->second;
+        assert(restingPieces_.size() + livePieces_.size() <= restingPieces_.capacity());
+        restingPieces_.push_back(RestingPiece{
+            lp.arenaIdx, lp.arenaGen, lp.arenaOffset, lp.allocBytes,
+            retire3dFrame, retireFence, nowMs, requiredPurgeSeq, consumerFences});
         if (outRetiredKey) {
             *outRetiredKey = IndexKey{lp.cpuAddr, lp.copyBytes};
         }
         lp.retired->store(true, std::memory_order_release);
+        UnindexStaticPiecePagesLocked(
+            pieceId, lp.cpuAddr >> 16u, ((lp.cpuAddr + lp.copyBytes - 1ull) >> 16u) + 1ull);
         livePieces_.erase(it);
-        if (lp.copyBytes > 0ull) {
-            const UINT64 firstPage = lp.cpuAddr >> 16u;
-            const UINT64 lastPage = (lp.cpuAddr + lp.copyBytes - 1ull) >> 16u;
-            if ((lastPage - firstPage) <= 16ull) {
-                for (UINT64 p = firstPage; p <= lastPage; ++p) {
-                    const auto pit = pageToPieces_.find(p);
-                    if (pit == pageToPieces_.end()) continue;
-                    auto& ids = pit->second;
-                    ids.erase(std::remove(ids.begin(), ids.end(), pieceId), ids.end());
-                    if (ids.empty()) pageToPieces_.erase(pit);
-                }
-            }
-        }
-        try {
-            restingPieces_.push_back(RestingPiece{
-                lp.arenaIdx, lp.arenaGen, lp.arenaOffset, lp.allocBytes,
-                retire3dFrame, retireFence, nowMs, requiredPurgeSeq, consumerFences});
-        } catch (...) {
-        }
         return true;
     }
 
@@ -2794,7 +2823,7 @@ private:
         outArenaGen = 0ull;
         outPieceId = 0ull;
         outCopyQueue.reset();
-        if (!device || uploadBytes == 0ull || alignMod == 0ull) {
+        if (!device || uploadBytes == 0ull || uploadBytes > UINT64_MAX - uploadAddr || alignMod == 0ull) {
             return false;
         }
         const UINT64 allocBytes = pc_compat::memory::AlignUpU64(uploadBytes, kUnitBytes);
@@ -3004,20 +3033,35 @@ private:
                 chosenIdx < arenas_.size() && arenas_[chosenIdx] &&
                 arenas_[chosenIdx]->generation.load(std::memory_order_acquire) == chosenGen) {
                 pid = nextPieceId_++;
+                const UINT64 firstPage = uploadAddr >> 16u;
+                const UINT64 pageEnd = ((uploadAddr + uploadBytes - 1ull) >> 16u) + 1ull;
+                UINT64 page = firstPage;
                 try {
+                    const auto injectedFailure = std::exchange(
+                        g_sparsePieceRegistrationFailure, SparsePieceRegistrationFailureForTest::None);
+                    if (injectedFailure == SparsePieceRegistrationFailureForTest::RetirementStorage) {
+                        throw std::bad_alloc{};
+                    }
+                    ReserveStaticRetirementSlotLocked();
                     auto retired = std::make_shared<std::atomic<bool>>(false);
                     livePieces_.emplace(pid, LivePiece{
                         pid, chosenIdx, chosenGen, chosenOffset, allocBytes,
                         uploadAddr, uploadBytes, curMappingGen, false, retired});
-                    const UINT64 firstPage = uploadAddr >> 16u;
-                    const UINT64 lastPage = (uploadAddr + uploadBytes - 1ull) >> 16u;
-                    for (UINT64 p = firstPage; p <= lastPage; ++p) {
-                        pageToPieces_[p].push_back(pid);
+                    for (; page < pageEnd; ++page) {
+                        auto& ids = pageToPieces_[page];
+                        if (injectedFailure == SparsePieceRegistrationFailureForTest::MiddlePageIndex &&
+                            page == firstPage + (pageEnd - firstPage) / 2ull) {
+                            throw std::bad_alloc{};
+                        }
+                        ids.push_back(pid);
                     }
                     outBacking = ScarlettDescriptorBridge::UmaBackingSpan::FromBytes(uploadAddr, uploadBytes);
                     outBacking.retired = std::move(retired);
                     registered = true;
                 } catch (...) {
+                    // Some earlier pages may already contain the piece. The current
+                    // page may have an empty node if its vector could not append.
+                    UnindexStaticPiecePagesLocked(pid, firstPage, (std::min)(page + 1ull, pageEnd));
                     livePieces_.erase(pid);
                     arenas_[chosenIdx]->freeList.Free(chosenOffset, allocBytes);
                 }
@@ -3934,6 +3978,17 @@ void AcknowledgeUmaBufferSlabDescriptorPurge(UINT64 purgeSeq) noexcept
 void SetUmaBufferSlabPoolClock(BufferSlabClockMsFn fn) noexcept
 {
     UmaSparseGeometryPool::Instance().SetClock(fn);
+}
+
+SparsePieceRegistrationFailureForTest SetSparsePieceRegistrationFailureForTest(
+    SparsePieceRegistrationFailureForTest failure) noexcept
+{
+    return std::exchange(g_sparsePieceRegistrationFailure, failure);
+}
+
+size_t CountSparsePiecePageReferencesForTest() noexcept
+{
+    return UmaSparseGeometryPool::Instance().CountSparsePiecePageReferencesForTest();
 }
 
 UINT64 GetUmaBufferSlabBytes() noexcept

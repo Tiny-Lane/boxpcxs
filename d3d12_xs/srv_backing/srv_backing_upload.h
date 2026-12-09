@@ -674,6 +674,13 @@ HRESULT FlushSparseGeometryUploadsCpuWait(ID3D12Device* device) noexcept;
 using BufferSlabClockMsFn = ULONGLONG(*)() noexcept;
 void SetUmaBufferSlabPoolClock(BufferSlabClockMsFn fn) noexcept;
 
+enum class SparsePieceRegistrationFailureForTest : uint8_t {
+    None, RetirementStorage, MiddlePageIndex,
+};
+SparsePieceRegistrationFailureForTest SetSparsePieceRegistrationFailureForTest(
+    SparsePieceRegistrationFailureForTest failure) noexcept;
+size_t CountSparsePiecePageReferencesForTest() noexcept;
+
 // Bounded, persistently-mapped, size-bucketed recycle pool for large (>= 64 KiB)
 // UMA UPLOAD buffers evicted from GetOrCreateUploadBuffer.
 // Only recycles buffers whose COM refcount == 1 (zero in-flight GPU keepAlive,
