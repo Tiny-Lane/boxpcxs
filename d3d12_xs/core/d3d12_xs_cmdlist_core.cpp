@@ -1229,11 +1229,9 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
                 self->gbufferCaptureRt1.Get(), self->gbufferCaptureRt1Format,
                 self->gbufferCaptureDsv.Get(), self->gbufferCaptureDsvView);
             if (self->gbufferCaptureLease) {
-                self->transferResources.emplace_back(self->gbufferCaptureRt0);
-                if (self->gbufferCaptureRt1.Get() != self->gbufferCaptureRt0.Get()) {
-                    self->transferResources.emplace_back(self->gbufferCaptureRt1);
-                }
-                self->transferResources.emplace_back(self->gbufferCaptureDsv);
+                RetainTransferResourceDedup(self->transferResources, self->gbufferCaptureRt0.Get());
+                RetainTransferResourceDedup(self->transferResources, self->gbufferCaptureRt1.Get());
+                RetainTransferResourceDedup(self->transferResources, self->gbufferCaptureDsv.Get());
             }
         }
     }
@@ -1290,10 +1288,8 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
                         probeRt0, probeRt0Fmt, probeColorSub, probeDsv, probeDsvFmt, probeDepthSub)) {
                     try {
                         self->gbufferDrawBeforeLeases.push_back(std::move(probeLease));
-                        self->transferResources.emplace_back(probeRt0);
-                        if (probeDsv && probeDsv != probeRt0) {
-                            self->transferResources.emplace_back(probeDsv);
-                        }
+                        RetainTransferResourceDedup(self->transferResources, probeRt0);
+                        RetainTransferResourceDedup(self->transferResources, probeDsv);
                     } catch (...) {
                     }
                 }

@@ -78,14 +78,12 @@ HRESULT RetainCopyResources(std::vector<ComPtr<ID3D12Resource>>& retained,
     const auto initialCount = retained.size();
     try {
         for (auto* resource : resources) {
-            constexpr size_t kRecentLimit = 16u;
             const auto count = retained.size();
-            const auto first = count > kRecentLimit ? count - kRecentLimit : 0u;
             auto index = count;
-            while (index > first && retained[index - 1u].Get() != resource) {
+            while (index > 0u && retained[index - 1u].Get() != resource) {
                 --index;
             }
-            if (index == first) {
+            if (index == 0u) {
                 retained.emplace_back(resource);
             }
         }
