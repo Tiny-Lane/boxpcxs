@@ -106,7 +106,7 @@ DXGI_FORMAT ResolveNeutralGrayCopyFormat(
 HRESULT UploadNeutralGrayTextureMips(
     const void* ownerResolver, ID3D12Device* device, ID3D12Resource* tex,
     const D3D12_RESOURCE_DESC& desc, UINT firstMip, UINT mipCount,
-    bool waitReservedTilePool, DXGI_FORMAT semanticHintFmt = DXGI_FORMAT_UNKNOWN) noexcept;
+    DXGI_FORMAT semanticHintFmt = DXGI_FORMAT_UNKNOWN) noexcept;
 
 void ReleaseNeutralGrayUploaderForOwner(const void* ownerResolver) noexcept;
 void ReleaseTagBufferCacheForOwner(const void* ownerResolver) noexcept;

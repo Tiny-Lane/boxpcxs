@@ -298,7 +298,6 @@ void TestUnknownMetadataPreservesLegacyBehavior() noexcept {
         headroom.availableLocalUploadHeadroomBytes = 256ull * 1024ull * 1024ull;
         headroom.maxSingleDirectUploadBytes = 64ull * 1024ull * 1024ull;
         headroom.dynamicLargeBufferSpillBytes = 16ull * 1024ull * 1024ull;
-        headroom.dynamicSystemStagingCapBytes = 96ull * 1024ull * 1024ull;
 
         // Large CPU-backed write-only pool picks InPlaceZeroCopyL0.
         ScarlettResourcePlacementRequest inPlaceReq{};

@@ -1024,8 +1024,6 @@ HRESULT PrepareDeferredUmaTextureRequest(
     UINT maxTexDim,
     UINT max3dDim,
     UINT maxDepthOrArray,
-    bool clampToMaxMips,
-    bool normalizeSmallBc,
     PreparedDeferredUmaRequest& out) noexcept;
 
 void ResolveUmaProbeAddressWithAlias(

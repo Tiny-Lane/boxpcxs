@@ -1,4 +1,5 @@
 #include "../integration/uma_coherency_common.h"
+#include "../../memory/resource_alias_manager.h"
 
 // Behavioral coverage: shared graphics descriptor-table scan reuse, half-view
 // and cross-thread CBV active sharing, root pool concurrent retirement,
@@ -10,6 +11,113 @@
 
 namespace pc_compat::uma_coherency_test {
 namespace {
+
+// A cache hit and cache eviction must not alter the owner's lifetime accounting.
+int RunAliasNativeCharge()
+{
+    using Microsoft::WRL::ComPtr;
+    constexpr UINT64 bytes = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    ComPtr<ID3D12Device> device;
+    if (!CreateOracleD3D12Device(device)) return ReturnTestBlocked("H08 needs a D3D12 device");
+    auto budget = std::make_shared<ScarlettVramBudget>();
+    const auto life = std::make_shared<int>(0);
+    const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+        D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, bytes, 1u, 1u, 1u,
+        DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    ComPtr<ID3D12Resource> source;
+    if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&source))))
+        return ReturnTestBlocked("H08 source buffer unavailable");
+    auto& aliases = memory::ResourceAliasManager::Instance();
+    const auto counts = [&]() {
+        return std::array<UINT64, 2>{budget->SnapshotPhysicalAccount().PoolBytes(
+            PhysicalMemoryPool::Bind, PhysicalMemoryPlace::Card),
+            budget->SnapshotLiveSubBreakdown().intL1AliasMgrBytes};
+    };
+    const std::array<UINT64, 2> empty{}, charged{bytes, bytes};
+    if (counts() != empty) return kTestRcFail;
+    auto held = aliases.GetOrCreateShadowUavTwin(device.Get(), life, budget, source.Get(), desc);
+    if (!held || held.Get() == source.Get()) return kTestRcFail;
+    auto cached = aliases.GetOrCreateShadowUavTwin(device.Get(), life, budget, source.Get(), desc);
+    // Exercise the tracker metadata independently of command submission.
+    auto& tracker = GpuWrittenResourceTracker::Instance();
+    tracker.MarkWritten(held.Get(), 16u, 32u);
+    const auto writerEpoch = tracker.QueryWriteEpoch(held.Get());
+    const bool one = cached.Get() == held.Get() && counts() == charged &&
+        ScarlettBackingBudgetTag::AttachGpuWriteTracking(held.Get()) == S_FALSE;
+    cached.Reset();
+    aliases.EraseShadowTwinsForSource(source.Get());
+    const auto removed = counts();
+    const bool writerRetained = writerEpoch != 0ull && tracker.QueryWriteEpoch(held.Get()) == writerEpoch;
+    held.Reset();
+    const auto last = counts();
+    const bool ok = one && writerRetained && removed == charged && last == empty;
+    std::printf("%s: H08 native alias hit=%u writerRetained=%u afterErase=%llu/%llu afterRelease=%llu/%llu\n",
+        ok ? "PASS" : "FAIL", one ? 1u : 0u, writerRetained ? 1u : 0u, removed[0], removed[1], last[0], last[1]);
+    return ok ? kTestRcPass : kTestRcFail;
+}
+
+// Two registered pools, one ordinary 64 KiB zeroed title span. Only native
+// metadata/COM ownership changes; there is no application command submission.
+int RunCrossPoolIdleSweep()
+{
+    using namespace pc_compat::scarlett_compute;
+    Microsoft::WRL::ComPtr<ID3D12Device> device;
+    if (!CreateOracleD3D12Device(device)) return ReturnTestBlocked("H10 needs a D3D12 device");
+    constexpr UINT64 bytes = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    constexpr UINT64 tile = 1024ull * 1024ull;
+    struct Block {
+        void* p;
+        ~Block() { if (p) VirtualFree(p, 0, MEM_RELEASE); }
+    } block{VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)};
+    if (!block.p) return ReturnTestBlocked("H10 title span unavailable");
+    const UINT64 va = reinterpret_cast<UINT64>(block.p);
+    UmaRootBufferPool a(tile, 64ull * tile), b(tile, 64ull * tile);
+    ResolvedRootGpuVa prior{}, writable{}, other{};
+    if (!a.Resolve(device.Get(), va, D3D12_ROOT_PARAMETER_TYPE_SRV, prior) || !prior.resource)
+        return kTestRcFail;
+    const UINT64 oldBytes = a.GetStats().activeBytes;
+    // A normal same-span SRV -> UAV re-materialization leaves the old native
+    // alive through its existing consumer. A quiet B must not hide A's retired list.
+    if (!a.Resolve(device.Get(), va, D3D12_ROOT_PARAMETER_TYPE_UAV, writable) ||
+        !writable.resource || writable.resource.Get() == prior.resource.Get() ||
+        !b.Resolve(device.Get(), va, D3D12_ROOT_PARAMETER_TYPE_SRV, other) || !other.resource)
+        return kTestRcFail;
+    other = {};
+    b.Clear();
+    const auto retained = a.GetStats().retiredBuffers;
+    const UINT64 heldFreed = SweepIdleUmaRootPoolsToBudget(false, 0ull);
+    const auto during = a.GetStats().retiredBuffers;
+    prior = {};
+    const UINT64 idleFreed = SweepIdleUmaRootPoolsToBudget(false, 0ull);
+    const auto after = a.GetStats();
+    const bool retiredOk = oldBytes != 0ull && retained == 1 && during == 1 && heldFreed == 0ull &&
+        idleFreed == oldBytes && after.retiredBuffers == 0 && after.activeBuffers == 1;
+    writable = {};
+    a.Clear();
+
+    // Same ownership rule for ordinary active trimming. One retained handle
+    // survives the first sweep; with no owner the per-pool target may trim it.
+    if (!a.Resolve(device.Get(), va, D3D12_ROOT_PARAMETER_TYPE_SRV, prior) || !prior.resource ||
+        !b.Resolve(device.Get(), va, D3D12_ROOT_PARAMETER_TYPE_SRV, other) || !other.resource)
+        return kTestRcFail;
+    other = {};
+    b.Clear();
+    const UINT64 activeBytes = a.GetStats().activeBytes;
+    const UINT64 heldActiveFreed = SweepIdleUmaRootPoolsToBudget(true, bytes);
+    const bool activeRetained = heldActiveFreed == 0ull && a.GetStats().activeBuffers == 1;
+    prior = {};
+    const UINT64 idleActiveFreed = SweepIdleUmaRootPoolsToBudget(true, bytes);
+    const bool activeOk = activeBytes > bytes && activeRetained && idleActiveFreed == activeBytes &&
+        a.GetStats().activeBuffers == 0;
+    const bool ok = retiredOk && activeOk;
+    std::printf("%s: H10 retired=%llu/%llu/%llu freed=%llu/%llu expected=%llu "
+        "activeFreed=%llu/%llu expected=%llu\n", ok ? "PASS" : "FAIL", retained, during,
+        after.retiredBuffers, heldFreed, idleFreed, oldBytes, heldActiveFreed, idleActiveFreed, activeBytes);
+    return ok ? kTestRcPass : kTestRcFail;
+}
 
 // Graphics shared descriptor table scan reuse oracle.
 int RunGfxSharedTableScan()
@@ -2257,6 +2365,14 @@ void RegisterRootBindingAndDescriptorsCases(std::vector<pc_compat::test_runner::
     using pc_compat::test_runner::kDepCpu;
     using pc_compat::test_runner::kDepGpu;
 
+    cases.push_back(MakeCaseSpec(
+        "h08-native-alias-charge", "memory", "alias,retirement", kDepGpu, false, false, false,
+        "Native alias retains exactly one allocation charge from creation to final COM release",
+        &RunAliasNativeCharge));
+    cases.push_back(MakeCaseSpec(
+        "h10-cross-pool-idle-sweep", "memory", "root,retirement", kDepGpu, false, false, false,
+        "Clearing a second registered pool cannot mask retained or subsequently idle work",
+        &RunCrossPoolIdleSweep));
     cases.push_back(MakeCaseSpec(
         "descriptor-allocator-500k-wide-zone", "descriptors", "allocator", kDepCpu, true, true, false,
         "500k/294912 dynamic descriptor allocator wide-zone isolation, PressureDrain, spillover, and coalescing",

@@ -384,7 +384,6 @@ struct CardBudgetFigures {
     static constexpr UINT64 kAliasShareUnderBytes = 10ull * kGiB;
 
     bool valid = false;
-    bool hasBudgetOverride = false;
     bool hasTargetOverride = false;
     UINT64 budgetBytes = 0ull;         // Effective budget: min(system, override) when override > 0
     UINT64 systemBudgetBytes = 0ull;   // System DXGI local budget (or adapter dedicated fallback)

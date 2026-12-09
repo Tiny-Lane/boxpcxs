@@ -75,6 +75,12 @@
 
 此提交没有关闭任何新的计划 R 行，不并入在验的纹理/Root/SRV 裁减。两项 staging 是资源账正确性，日志储存是诊断正确性；独立 RTV 测试不是替代原纯 CPU fixture 的冗余测试。详见[运行时审计](D3D12_RUNTIME_REWORK_20261208.md)。
 
+### 2026-12-09 10:31（北京时间）：真实绑定、纹理固定模式与清理计划收口
+
+- **R60/R79**：删已无最终读者的 Root SRV slot3 调试字段及只为此探针额外查询的 GPU VA；保留实际 root VA/span/所有权与 UMA 生产读者。15 个现役实例的 `CreateWithOomRetry` 固定启用错误日志，移除未使用的布尔模式，不改实际 fatal 分类/回收重试。真实受影响 TU 和生产重链、[相邻 CPU 用例](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/native-lifetimes-and-cleanup/native-cleanup-verification/r60-root-va-adjacent-cpu.log)通过，不等于重做错误注入、Draw 或 OOM。
+- **R63/R65**：13 个 neutral-gray 调用传空操作参数、两个 deferred specification 调用固定开启同两步，收口为原唯一行为。真实 Tile wait/Fence、mip 限制、BC 失败拒绝与身份检查不变。[RTX 实际应用 DLL 用例](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/native-lifetimes-and-cleanup/native-cleanup-verification/a5-committed-gray-normal-fixture.log)通过普通 committed BC/RG、显式零/MinLOD 与 8 项普通异步；保留 reserved/nonpow2/未覆盖维度的行为验收边界，不声称跑了较重组合。R64 独立保留。
+- **R58/R59**：只删除无人读取的预算 override 布尔标记和推荐 staging cap 链；保留数值 override、BAR、headroom、有效的 16/32 MiB pressure 门槛和实际 trim。独立冻结重链 B86F5F16…，[两个既有 CPU case](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/budget-projection-cleanup/budget-cleanup-verification/receipt.json) 均通过；未触发真实显存压力、未测上传回退，不以删除建议值宣称策略变更。
+
 ## 1. 状态与优先级
 
 | 状态 | 含义 |

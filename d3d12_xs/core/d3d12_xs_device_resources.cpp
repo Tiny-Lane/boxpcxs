@@ -1947,7 +1947,7 @@ void UploadInitialUmaCpuContents(
                 // or array slices are never overwritten with (0,0,0,0) (neon-green YCbCr).
                 (void)pc_compat::srv_backing::UploadNeutralGrayTextureMips(
                     srvBackingOwner, desktopDevice, &res, actualDesc,
-                    0u, totalMips, /*waitReservedTilePool=*/false, semFmt);
+                    0u, totalMips, semFmt);
                 pc_compat::srv_backing::WaitForNeutralGrayIdle(desktopDevice);
                 UINT minUp = UINT_MAX;
                 bool anyUp = false;
@@ -1967,7 +1967,7 @@ void UploadInitialUmaCpuContents(
                     // neutral gray before writing populated mips [firstNonZero .. mipLevels).
                     (void)pc_compat::srv_backing::UploadNeutralGrayTextureMips(
                         srvBackingOwner, desktopDevice, &res, actualDesc,
-                        0u, preSeedCount, /*waitReservedTilePool=*/false, semFmt);
+                        0u, preSeedCount, semFmt);
                     pc_compat::srv_backing::WaitForNeutralGrayIdle(desktopDevice);
                 }
                 const HRESULT upHr = pc_compat::srv_backing::UploadPlacedTextureMipRangeNow(
@@ -1980,13 +1980,13 @@ void UploadInitialUmaCpuContents(
                 if (!uploadedAny && shouldSeedNeutralGray && desktopDevice && preSeedCount < totalMips) {
                     (void)pc_compat::srv_backing::UploadNeutralGrayTextureMips(
                         srvBackingOwner, desktopDevice, &res, actualDesc,
-                        preSeedCount, totalMips - preSeedCount, /*waitReservedTilePool=*/false, semFmt);
+                        preSeedCount, totalMips - preSeedCount, semFmt);
                 }
             }
         } else if (shouldSeedNeutralGray && desktopDevice && totalMips > 0u) {
             (void)pc_compat::srv_backing::UploadNeutralGrayTextureMips(
                 srvBackingOwner, desktopDevice, &res, actualDesc,
-                0u, totalMips, /*waitReservedTilePool=*/false, semFmt);
+                0u, totalMips, semFmt);
         }
     } else {
         HRESULT upHr = S_FALSE;
@@ -2002,7 +2002,7 @@ void UploadInitialUmaCpuContents(
                 if (hasSparseSlice) {
                     (void)pc_compat::srv_backing::UploadNeutralGrayTextureMips(
                         srvBackingOwner, desktopDevice, &res, actualDesc,
-                        0u, totalMips, /*waitReservedTilePool=*/false, semFmt);
+                        0u, totalMips, semFmt);
                     pc_compat::srv_backing::WaitForNeutralGrayIdle(desktopDevice);
                     seededNeutralAlready = true;
                     UINT minUp = UINT_MAX;
@@ -2025,7 +2025,7 @@ void UploadInitialUmaCpuContents(
         if (!uploadedAny && !seededNeutralAlready && shouldSeedNeutralGray && desktopDevice) {
             (void)pc_compat::srv_backing::UploadNeutralGrayTextureMips(
                 srvBackingOwner, desktopDevice, &res, actualDesc,
-                0u, totalMips, /*waitReservedTilePool=*/false, semFmt);
+                0u, totalMips, semFmt);
         }
     }
 

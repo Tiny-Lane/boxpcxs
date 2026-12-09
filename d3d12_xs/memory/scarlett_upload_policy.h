@@ -39,7 +39,6 @@ struct GpuUploadHeadroomState {
     uint64_t maxBarStagingBudgetBytes = 0;
     uint64_t maxBarCopyBytes = 0;
     uint64_t dynamicLargeBufferSpillBytes = 0;
-    uint64_t dynamicSystemStagingCapBytes = 0;
 };
 
 // Checks PC_COMPAT_GPU_UPLOAD_HEAP environment toggle (enabled unless explicitly set to "0").
@@ -138,7 +137,6 @@ inline GpuUploadHeadroomState QueryDynamicGpuUploadHeadroom(
     state.nonLocalUnderPressure = dyn.nonLocalUnderPressure;
     state.availableLocalHeadroomBytes = dyn.availableLocalHeadroomBytes;
     state.dynamicLargeBufferSpillBytes = dyn.largeBufferSpillBytes;
-    state.dynamicSystemStagingCapBytes = dyn.tightStagingPoolCapBytes;
 
     if (state.hardwareSupported) {
         state.availableLocalUploadHeadroomBytes = dyn.availableLocalUploadHeadroomBytes;
@@ -181,9 +179,6 @@ inline ScarlettPlacementEnvironment BuildPlacementEnvironmentFromHeadroom(
     env.staticGraphicsInPlaceEnabled = staticGraphicsInPlaceEnabled;
     env.hasLiveBudget = headroom.hasBudget;
     env.maxSingleDirectUploadBytes = headroom.maxSingleDirectUploadBytes;
-    env.recommendedStagingCapBytes = headroom.hasBudget
-        ? headroom.dynamicSystemStagingCapBytes
-        : ScarlettVramBudget::kDiscreteTightStagingCapBytes;
     return env;
 }
 

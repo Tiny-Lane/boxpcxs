@@ -197,7 +197,7 @@ ABI 边界：本机 GDKX 261000 Gen9 可核 `Signal2X/SignalX` 签名；现行�
 
 ### 2026-12-09：活跃缺陷与兼容差异（不列已验收修复）
 
-本地参考 LARP `9b3d8db`。下表只列未做完的独立事项。共 **31 项可行动缺陷/兼容差异或诊断错误**：实机复现 2 项、源码定位 29 项；另列 3 个优化机会、一个探针覆盖缺口与一个输入契约待证项，不并入 31。共用 C01–C06 对应的是上层任务，不重复计数。室内光照与 Device Hung 不从源码类比直接建立因果。
+本地参考 LARP `9b3d8db`。下表只列未做完的独立事项。共 **29 项可行动缺陷/兼容差异或诊断错误**：实机复现 2 项、源码定位 27 项；另列 3 个优化机会、一个探针覆盖缺口与一个输入契约待证项，不并入 29。共用 C01–C06 对应的是上层任务，不重复计数。室内光照与 Device Hung 不从源码类比直接建立因果。
 
 表一为已追到触发条件的源码对照，并无相应游戏归因；表二显式标证据。小实验先用已有正向 CPU/真实 D3D12 oracle；性能与内存只用 FSR Off 例程，游戏只在确需画面/稳定性时进入。
 
@@ -237,8 +237,6 @@ ABI 边界：本机 GDKX 261000 Gen9 可核 `Signal2X/SignalX` 签名；现行�
 | L6-OffDescriptors / 源码 | `ffx_xbox_runtime.cpp` 的 FSR Off 宿主双线性每 context 64 组可见 SRV/UAV，按取模重复写，未按实际 fence 选择；CPU 锁不保护 GPU 在途，[D3D12 descriptor 表](https://learn.microsoft.com/en-us/windows/win32/direct3d12/advanced-use-of-descriptor-tables) 要求保持。总旁路 178 次不证明同 context 的旧项还在途，更不直接解释两相。 | 先用生产分配器元数据断言在途 slot 不覆写；改后用正常合适输入回读，不能在原生 GPU 提交故意非法覆写。 |
 | L7-TwinPredicate / 源码 | `SyncKnownWrittenTwinsForRecording` 在条件关闭的合法 title draw 前录入内部 Copy，并立即写入 clean journal；D3D12 的 `CopyResource/CopyTextureRegion` 受谓词控制。随后同一列表清谓词，源 epoch 未变，下一笔有效 draw 可能错跳尚未实际执行的 Copy。不同于 L4 丢弃 journal、C03-PredLatch 重绑。旧室内 `pred(set=0)` 不支持归因。 | 先在 production 录制策略核对 conditional Copy 不设 clean；修后用合法源内容 A→B、条件关闭 draw→清谓词→正常 draw/readback，保持原 title 谓词锁存，实际 Copy 必须执行。 |
 | PSO-StaticOrder / 源码 | `translated_root_signature_cache.cpp` 的持久 PSO key 仅追加固定 `_ss`，实际静态 sampler 会因 PCSH pack `[B]`→`[A,B]` 排位变动。现有 order digest 只测试，内存 cache 的 root pointer 保护不进入磁盘 key；LARP `3a4c0c7` 记录实际位置。尚未证明 Box 的驱动 `Load` 会接受过时 key 或本机像素错。 | 先使同 shader/root 合法不同 slot 的 key 不同，再测新的 persistent key、正常采样及旧缓存安全错失；不拿其他驱动 CachedPSO 的失真代替本机结果。 |
-| H08-AliasCharge / 源码 | `ResourceAliasManager` 的 UAV shadow 从缓存移出时，`AliasResourceEntry::Reset` 立即退 Bind/Card 与 AliasMgr 账。仍有 command-list/native COM 引用的 shadow 实际还活着。已有正常 retirement fixture 验证移出 cache 后对象/epoch 尚在，没有账目断言。非 L5 的 HDR twin，也非 H04 混合堆。 | 正常 64 KiB shadow 持一个独立 COM 引用，cache eviction 后仍记账，最后真实引用退休后记账恰归零；不要重算 parent heap。 |
-| H10-PoolSweep / 源码 | `UmaRootBufferPool::SweepIdleRuntimePoolsToBudget` 用最近一个池写入的全局 gauges 决定跳过遍历，普通入池可覆写、`Clear` 可把全局置零。两个合法 title device 时，A 尚有待退休项，B 的最新 0 能让 Present 漏扫 A；未见本局多设备触发。 | 两个合法小池、A 有已经可回收的项，B 更新/清零后仍应回收 A；单池跳过确实无需工作的边界保留，不从 telemetry 推导真实在途。 |
 | P09-Studio / 源码、窄实现编译通过 | 已在 typed 单平面 RGBA8_UNORM，输入 `RGB_STUDIO_G22_NONE_P709`、输出同格式 full-range SDR 时禁止直拷，编码值 16/235 按公式扩为 0/255。其它格式/覆盖层/HDR 不套此规则。并非修正 Rec.709↔sRGB 全部传递函数。 | 仍缺 RTX 上真实单平面 P0=16/235、合成 P2=0/255 的两色读回；相同 full-range 对照不变。与当前 cs=0 的室内闪烁分开。 |
 | P10-scRGB / 源码 | FP16 HDR scRGB 直接复制保留有效负分量，现有合成/输出提前 `max(x,0)`；透明黑零 alpha 层让原应不变的底图从红 -0.125 变 0。见 [Advanced Color](https://learn.microsoft.com/en-us/windows/win32/direct3darticles/high-dynamic-range)。 | 在相同 FP16 HDR 输出下比较直拷和零 alpha 覆盖小色块，独立保留合法 >1 和负值 controls；不以 tonemap 到 SDR 的 clamp 做 oracle。 |
 | P11-OutputRefresh / 源码 | 相同尺寸/格式的窗口移至另一显示器或系统 HDR 变更，`DetermineDesiredSwapchainColorSpace` / output support 缓存依赖 swapchain 重建/resize 刷新。SDR 缓存还可能使 FP16 提前降为 8-bit。 | 未来用有能力测试机同窗口同尺寸、已控制的显示器能力切换，预期不 resize 也更新 HDR 选择；这次未更改用户 Windows 设置。 |
@@ -318,6 +316,13 @@ ABI 边界：本机 GDKX 261000 Gen9 可核 `Signal2X/SignalX` 签名；现行�
 - **LOG-RB**：[真实旧输出与 CPU 格式边界](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/telemetry-ab-first-proof/first-proof-receipt.json)。既有 1023 字节处缺换行的证据保留；实际源 formatter 和完整/恰足/短缓冲/格式化错误支路经 CPU，典型最大合成输出 3023 B 含换行，宽旧 WIP 的单独模拟 3241 B；正常底层状态和相邻输出不变。真实调用者和 parser TU 已编译，生产 DLL 已重链；没运行较旧的 decommit/fault 组合，不宣称补回已有日志丢失的字段。
 - **OBS-ExitFlush**：[四个正常退出子进程](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/telemetry-ab-first-proof/first-proof-receipt.json)核对缓存生命周期的真实 C++ 注册顺序，旧 late 在末尾 flush 前结束路径缓存，现静态模式把路径保证活过 flush/collector 析构，dynamic 仍即时取路径。生产 DLL 已重链；无无效读取、没有真的挂起系统，未验证游戏终止或证明是 Windows 141 原因。
 - **普通 PROBE-RTV mip**：[RTX headless 原生回执](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/rtv-mip-native/rtv-mip-receipt.json)：正常 RTV mip0 1280×720 全红、mip1 640×360 全绿，两套原生 RGBA 与导出 BMP 全像素对，分别记录 subresource=0/1、正确大小；同一个正常 DIRECT fence 的末值退休。生产 `CloseColorSubresource/TryRecordClosePass` 参数和实际拷贝有真读回；未经过标题的 Close 包装或真实 PresentX，title token 全零。无数组、多平面、Studio 或室内光照的验收。新增独立 headless 测试入口；原 CPU slot test 不改。
+
+### 2026-12-09 10:31（北京时间）：Alias 原生持有与多 Root 池独立验收
+
+[冻结输入](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/native-lifetimes-and-cleanup/native-cleanup-input.json)与 [正常定向回执](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/native-lifetimes-and-cleanup/native-cleanup-verification/receipt.json)：干净 `fc9c788` 加四个精确补丁，实际重链 D3D12 `D518FC58…`。下列代码与验证输入逐文件一致，不把当前累计 main 当作统一重测。没有新游戏、FSR SDK、部署、吞吐 A/B 或内存压力重演。
+
+- **H08-AliasCharge**：正常 UAV shadow 缓存命中、writer tracker 仍有效；移出 cache 但留另一原生 COM 引用，Bind/Card 和 AliasMgr 各保留 65,536 B，真最后释放后各归零。已修收费寿命，未改变既有字节估法；H11 所列小 buffer footprint 与 H12 跨预算 owner 仍单独保留。
+- **H10-PoolSweep**：正常两个注册池下，清第二个池不再掩盖第一个池的退休项目；RTX 4070 上已证退休 1→1→0，持有时回收 0、最后放手后回收 131,072 B；active 的同类分支亦一致。未提交渲染工作，不声称游戏多设备命中或实测 FPS 改善。
 
 ## 2. 正确性任务（先于激进性能改动）
 

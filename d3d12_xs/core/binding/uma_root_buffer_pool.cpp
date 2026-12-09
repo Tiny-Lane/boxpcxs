@@ -200,11 +200,16 @@ UINT64 ResolveConfiguredMaxPoolBytes() noexcept
     return 96ull * 1024ull * 1024ull;
 }
 
-struct UmaRootPoolGlobalDiagAtomics {
+// Authoritative aggregate of registered pools. Sweeps use this to reject clearly
+// idle frames without taking the registry lock; diagnostics only observe it.
+struct RuntimePoolOccupancy {
     std::atomic<UINT64> activeEntries{0ull};
     std::atomic<UINT64> activeBytes{0ull};
     std::atomic<UINT64> retiredEntries{0ull};
     std::atomic<UINT64> retiredBytes{0ull};
+} g_runtimeOccupancy;
+
+struct UmaRootPoolGlobalDiagAtomics {
     std::atomic<UINT64> misses{0ull};
     std::atomic<UINT64> evictions{0ull};
     std::atomic<UINT64> inFlightEvictions{0ull};
@@ -609,6 +614,40 @@ bool IsRuntime1mPoolConfig(UINT64 tileBytes, UINT64 maxPoolBytes) noexcept
 
 } // namespace
 
+// Update by this pool's delta; a clear, replacement or failed insertion in one
+// pool must never overwrite entries of another. Unsigned deltas cancel modulo
+// UINT64, and each previous contribution is owned by this pool under its mutex.
+void UmaRootBufferPool::PublishRuntimeOccupancyLocked() noexcept
+{
+    if (!runtimePoolRegistered_) return;
+    const auto update = [](std::atomic<UINT64>& total, UINT64& previous, UINT64 current) {
+        if (current != previous) {
+            total.fetch_add(current - previous, std::memory_order_relaxed);
+            previous = current;
+        }
+    };
+    update(g_runtimeOccupancy.retiredEntries, published_.retiredEntries, retiredEntries_.size());
+    update(g_runtimeOccupancy.retiredBytes, published_.retiredBytes, retiredBytes_);
+    update(g_runtimeOccupancy.activeEntries, published_.activeEntries, entries_.size());
+    update(g_runtimeOccupancy.activeBytes, published_.activeBytes, totalBytes_);
+}
+
+// The cold insertion block can trim or split before either failing or
+// unlocking early. Publish while the exclusive lock is still owned on every exit.
+class UmaRootBufferPool::OccupancyWriteLock {
+public:
+    explicit OccupancyWriteLock(UmaRootBufferPool& pool) : pool_(pool), lock_(pool.mutex_) {}
+    ~OccupancyWriteLock() noexcept { if (lock_.owns_lock()) pool_.PublishRuntimeOccupancyLocked(); }
+    void unlock()
+    {
+        pool_.PublishRuntimeOccupancyLocked();
+        lock_.unlock();
+    }
+private:
+    UmaRootBufferPool& pool_;
+    std::unique_lock<std::shared_mutex> lock_;
+};
+
 void UmaRootBufferPool::TlsSet::RegisterRuntimePool(UmaRootBufferPool* pool) noexcept
 {
     if (!pool || !IsRuntime1mPoolConfig(pool->tileBytes_, pool->maxPoolBytes_)) {
@@ -617,6 +656,7 @@ void UmaRootBufferPool::TlsSet::RegisterRuntimePool(UmaRootBufferPool* pool) noe
     try {
         std::lock_guard<std::mutex> lock(g_runtimeUmaRootPoolsMutex);
         g_runtimeUmaRootPools.push_back(pool);
+        pool->runtimePoolRegistered_ = true;
         UINT64 minBudget = UINT64_MAX;
         for (const UmaRootBufferPool* p : g_runtimeUmaRootPools) {
             if (p && p->maxPoolBytes_ < minBudget) {
@@ -653,8 +693,8 @@ UINT64 UmaRootBufferPool::TlsSet::SweepIdleRuntimePoolsToBudget(
 {
     constexpr UINT64 kBurstSoftSweepTriggerBytes = 96ull * 1024ull * 1024ull;
     constexpr UINT64 kBurstSoftSweepTargetBytes = 64ull * 1024ull * 1024ull;
-    const UINT64 curRetired = g_umaRootDiag.retiredEntries.load(std::memory_order_relaxed);
-    const UINT64 curActive = g_umaRootDiag.activeBytes.load(std::memory_order_relaxed);
+    const UINT64 curRetired = g_runtimeOccupancy.retiredEntries.load(std::memory_order_relaxed);
+    const UINT64 curActive = g_runtimeOccupancy.activeBytes.load(std::memory_order_relaxed);
     const UINT64 minBudget = g_runtimeUmaRootMinBudgetBytes.load(std::memory_order_relaxed);
     const UINT64 effectiveMinTarget = (pressureTargetBytes != 0ull && minBudget != UINT64_MAX)
         ? (std::min)(minBudget, pressureTargetBytes)
@@ -766,10 +806,7 @@ UINT64 UmaRootBufferPool::TlsSet::SweepIdleRuntimePoolsToBudget(
             }
         }
         if (changed) {
-            g_umaRootDiag.activeEntries.store(static_cast<UINT64>(pool->entries_.size()), std::memory_order_relaxed);
-            g_umaRootDiag.activeBytes.store(pool->totalBytes_, std::memory_order_relaxed);
-            g_umaRootDiag.retiredEntries.store(static_cast<UINT64>(pool->retiredEntries_.size()), std::memory_order_relaxed);
-            g_umaRootDiag.retiredBytes.store(pool->retiredBytes_, std::memory_order_relaxed);
+            pool->PublishRuntimeOccupancyLocked();
         }
     }
     return freedBytes;
@@ -1651,6 +1688,7 @@ bool UmaRootBufferPool::ResolveWithBounds(
         std::unique_lock<std::shared_mutex> lock(mutex_);
         if (ownerDevice_ != nullptr && ownerDevice_ != device) {
             RetireAllEntriesLocked();
+            PublishRuntimeOccupancyLocked();
             aliasRanges_.clear();
             epoch_.fetch_add(1ull, std::memory_order_acq_rel);
         }
@@ -2147,7 +2185,7 @@ bool UmaRootBufferPool::ResolveWithBounds(
             }
         }
 
-        std::unique_lock<std::shared_mutex> lock(mutex_);
+        OccupancyWriteLock lock(*this);
         if (ownerDevice_ != nullptr && ownerDevice_ != device) {
             RetireAllEntriesLocked();
             aliasRanges_.clear();
@@ -2656,10 +2694,6 @@ bool UmaRootBufferPool::ResolveWithBounds(
         }
         ++misses_;
         if (isRuntime1mPool) {
-            g_umaRootDiag.activeEntries.store(static_cast<UINT64>(entries_.size()), std::memory_order_relaxed);
-            g_umaRootDiag.activeBytes.store(totalBytes_, std::memory_order_relaxed);
-            g_umaRootDiag.retiredEntries.store(static_cast<UINT64>(retiredEntries_.size()), std::memory_order_relaxed);
-            g_umaRootDiag.retiredBytes.store(retiredBytes_, std::memory_order_relaxed);
             g_umaRootDiag.misses.fetch_add(1ull, std::memory_order_relaxed);
             g_umaRootDiag.createdCount.fetch_add(1ull, std::memory_order_relaxed);
             g_umaRootDiag.createdBytes.fetch_add(entryBackingBytes, std::memory_order_relaxed);
@@ -2704,12 +2738,7 @@ void UmaRootBufferPool::Clear() noexcept
         totalBytes_ = 0ull;
         ownerDevice_ = nullptr;
         epoch_.fetch_add(1ull, std::memory_order_acq_rel);
-        if (IsRuntime1mPoolConfig(tileBytes_, maxPoolBytes_)) {
-            g_umaRootDiag.activeEntries.store(0ull, std::memory_order_relaxed);
-            g_umaRootDiag.activeBytes.store(0ull, std::memory_order_relaxed);
-            g_umaRootDiag.retiredEntries.store(0ull, std::memory_order_relaxed);
-            g_umaRootDiag.retiredBytes.store(0ull, std::memory_order_relaxed);
-        }
+        PublishRuntimeOccupancyLocked();
     }
     {
         std::lock_guard<std::mutex> cbvLock(cbvMutex_);
@@ -3798,10 +3827,10 @@ void SnapshotUmaRootPoolGlobalDiag(
     UINT64& evictions,
     UINT64& inFlightEvictions) noexcept
 {
-    activeEntries = g_umaRootDiag.activeEntries.load(std::memory_order_relaxed);
-    activeBytes = g_umaRootDiag.activeBytes.load(std::memory_order_relaxed);
-    retiredEntries = g_umaRootDiag.retiredEntries.load(std::memory_order_relaxed);
-    retiredBytes = g_umaRootDiag.retiredBytes.load(std::memory_order_relaxed);
+    activeEntries = g_runtimeOccupancy.activeEntries.load(std::memory_order_relaxed);
+    activeBytes = g_runtimeOccupancy.activeBytes.load(std::memory_order_relaxed);
+    retiredEntries = g_runtimeOccupancy.retiredEntries.load(std::memory_order_relaxed);
+    retiredBytes = g_runtimeOccupancy.retiredBytes.load(std::memory_order_relaxed);
     misses = g_umaRootDiag.misses.load(std::memory_order_relaxed);
     evictions = g_umaRootDiag.evictions.load(std::memory_order_relaxed);
     inFlightEvictions = g_umaRootDiag.inFlightEvictions.load(std::memory_order_relaxed);

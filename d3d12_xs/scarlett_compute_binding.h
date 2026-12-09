@@ -221,6 +221,8 @@ private:
     struct CommittedSubSpan { UINT64 offset = 0ull; UINT64 bytes = 0ull; };
     struct PoolEntryData;
     struct TlsSet;
+    class OccupancyWriteLock;
+    void PublishRuntimeOccupancyLocked() noexcept;
     struct AliasRange { UINT64 titleBase = 0ull; UINT64 sizeBytes = 0ull; UINT64 cpuBase = 0ull; };
     struct RetiredEntry { Microsoft::WRL::ComPtr<ID3D12Resource> resource; UINT64 sizeBytes = 0ull; };
     struct CbvSpanEntry {
@@ -293,6 +295,10 @@ private:
     std::vector<RetiredEntry> retiredEntries_;
     UINT64 retiredBytes_ = 0ull;
     UINT64 totalBytes_ = 0ull;
+    bool runtimePoolRegistered_ = false;
+    struct PublishedOccupancy {
+        UINT64 activeEntries = 0, activeBytes = 0, retiredEntries = 0, retiredBytes = 0;
+    } published_; // only while holding mutex_
     std::atomic<UINT64> epoch_{1ull};
     std::atomic<UINT64> useSeq_{0ull};
     std::atomic<UINT64> hits_{0ull};

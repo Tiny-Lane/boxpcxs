@@ -64,7 +64,6 @@ struct DrawBindings {
     ID3D12Resource* rootResources[kMaxRootParams];
     D3D12_GPU_VIRTUAL_ADDRESS rootVas[kMaxRootParams];
     UINT64 rootBytes[kMaxRootParams];
-    bool rootUmaPool[kMaxRootParams]{};
     D3D12_GPU_DESCRIPTOR_HANDLE rootTables[kMaxRootParams];
     size_t rootCount = 0;
     std::array<UINT, 2> strideParams{UINT_MAX, UINT_MAX};
@@ -765,7 +764,6 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
             bindings.rootResources[i] = nullptr;
             bindings.rootVas[i] = 0ull;
             bindings.rootBytes[i] = 0ull;
-            bindings.rootUmaPool[i] = false;
             bindings.rootCount = i + 1;
             return true;
         };
@@ -830,7 +828,6 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
         bindings.rootResources[i] = resolved.resource.Detach();
         bindings.rootVas[i] = resolved.gpuVirtualAddress;
         bindings.rootBytes[i] = resolved.remainingBytes;
-        bindings.rootUmaPool[i] = resolved.isUmaPoolBacked;
         bindings.rootCount = i + 1;
     }
     const bool needsHeapStrides = bindings.strideParams[0] != UINT_MAX;
@@ -979,28 +976,11 @@ void Bind(const TranslatedDrawContext& ctx, const DrawBindings& bindings) noexce
         return true;
     };
 
-    if (cache) {
-        cache->lastRootSrv3Valid = false;
-        cache->lastRootSrv3UmaPool = false;
-        cache->lastRootSrv3Resource = nullptr;
-        cache->lastRootSrv3Offset = 0ull;
-        cache->lastRootSrv3Bytes = 0ull;
-    }
     const auto& descriptors = ctx.plan->rootDescriptors;
     for (size_t i = 0; i < descriptors.size(); ++i) {
         const auto& rd = descriptors[i];
         if (IsStrideSlot(rd.titleSlot) || rd.titleSlot == kViewAddressesSlot) {
             continue;
-        }
-        if (cache && rd.titleSlot == 3u && rd.paramType == D3D12_ROOT_PARAMETER_TYPE_SRV) {
-            ID3D12Resource* const rootRes = bindings.rootResources[i];
-            const UINT64 baseVa = rootRes ? rootRes->GetGPUVirtualAddress() : 0ull;
-            cache->lastRootSrv3Valid = true;
-            cache->lastRootSrv3UmaPool = bindings.rootUmaPool[i];
-            cache->lastRootSrv3Resource = rootRes;
-            cache->lastRootSrv3Offset = (baseVa && bindings.rootVas[i] >= baseVa)
-                ? (bindings.rootVas[i] - baseVa) : 0ull;
-            cache->lastRootSrv3Bytes = bindings.rootBytes[i];
         }
         if (rd.boundedTable) {
             if (needRootParam(rd.desktopParamIndex, kRootKindTable, bindings.rootTables[i].ptr)) {

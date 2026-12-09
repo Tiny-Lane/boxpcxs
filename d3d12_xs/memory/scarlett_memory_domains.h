@@ -300,7 +300,6 @@ struct ScarlettPlacementEnvironment {
     bool staticGraphicsInPlaceEnabled = false;
     bool hasLiveBudget = false;
     uint64_t maxSingleDirectUploadBytes = 0;
-    uint64_t recommendedStagingCapBytes = 0;
 };
 
 struct MemoryPlacement {
@@ -328,7 +327,6 @@ struct ScarlettPlacementDecision {
     bool allowCpuReadback = true;
     bool requiresStagingCopy = false;
     bool shouldReclaimL1 = false;
-    uint64_t recommendedStagingCapBytes = 0;
 };
 
 [[nodiscard]] bool IsLazyGpuLandingEnabled() noexcept;

@@ -11,6 +11,7 @@ namespace pc_compat {
 // metadata retire with the backing, not with a title proxy or VA binding.
 // Never retain the owning D3D12 object from its private-data tag.
 class ScarlettBackingBudgetTag final : public IUnknown {
+    enum class Charge : uint8_t { Title, Staging, Alias };
 public:
     using RetireResourceFn = void (*)(void*, ID3D12Resource*) noexcept;
 
@@ -28,7 +29,7 @@ public:
                                     UINT64 bytes) noexcept
     {
         if (!budget || !bytes) return E_INVALIDARG;
-        return AttachImpl(backing, budget, bytes, true, nullptr, {}, nullptr, true);
+        return AttachImpl(backing, budget, bytes, true, nullptr, {}, nullptr, Charge::Staging);
     }
 
     // Placed and imported resources may carry a native retirement callback
@@ -44,15 +45,24 @@ public:
                           std::move(retireOwner), retireFn);
     }
 
-    // Attach before publishing an internal native allocation that can be a GPU
-    // writer. Its pool owns budget accounting and may release its reference
-    // before a recorded or in-flight command list releases the native object.
+    // Pre-publish writer metadata always follows the native resource, not its cache.
     static HRESULT AttachGpuWriteTracking(ID3D12Resource* resource) noexcept
     {
-        return AttachResource(resource, {}, 0ull, false, {},
+        return AttachAliasGpuWriteTracking(resource, {}, 0ull);
+    }
+
+    // A committed alias with its own budget carries both its AliasMgr charge and
+    // writer identity to final native Release. Placed/imported writer tags stay uncharged.
+    static HRESULT AttachAliasGpuWriteTracking(ID3D12Resource* resource,
+                                              const std::shared_ptr<ScarlettVramBudget>& budget,
+                                              UINT64 bytes) noexcept
+    {
+        if (!resource) return E_INVALIDARG;
+        const bool chargeAlias = budget && bytes != 0ull;
+        return AttachImpl(resource, budget, chargeAlias ? bytes : 0ull, chargeAlias, resource, {},
             +[](void*, ID3D12Resource* native) noexcept {
                 GpuWrittenResourceTracker::Instance().RetireNativeResource(native);
-            });
+            }, chargeAlias ? Charge::Alias : Charge::Title);
     }
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) noexcept override
@@ -81,7 +91,7 @@ private:
                               UINT64 bytes, bool isL1,
                               ID3D12Resource* resource,
                               std::shared_ptr<void> retireOwner,
-                              RetireResourceFn retireFn, bool internal = false) noexcept
+                              RetireResourceFn retireFn, Charge charge = Charge::Title) noexcept
     {
         if (!backing) return E_INVALIDARG;
         // This lock covers allocation/wrapping only, never GPU command recording.
@@ -98,7 +108,7 @@ private:
             keep.Attach(existing);
             const auto* tag = static_cast<const ScarlettBackingBudgetTag*>(existing);
             const bool sameCharge = tag->budget_.get() == budget.get() &&
-                tag->bytes_ == bytes && tag->isL1_ == isL1 && tag->internal_ == internal;
+                tag->bytes_ == bytes && tag->isL1_ == isL1 && tag->charge_ == charge;
             const bool unchargedAlias = resource && bytes == 0;
             return (sameCharge || unchargedAlias) && tag->resource_ == resource &&
                    tag->retireOwner_.get() == retireOwner.get() &&
@@ -111,15 +121,18 @@ private:
             (bytes > 0ull && !PhysicalAllocationLeaseTag::HasLeaseTag(backing)) ? bytes : 0ull;
         Microsoft::WRL::ComPtr<ScarlettBackingBudgetTag> tag;
         tag.Attach(new (std::nothrow) ScarlettBackingBudgetTag(
-            budget, bytes, chargeBytes, isL1, resource, std::move(retireOwner), retireFn, internal));
+            budget, bytes, chargeBytes, isL1, resource, std::move(retireOwner), retireFn, charge));
         if (!tag) return E_OUTOFMEMORY;
         const HRESULT hr = backing->SetPrivateDataInterface(key, tag.Get());
         if (FAILED(hr)) return hr;
         if (chargeBytes > 0ull && budget) {
             const PhysicalMemoryPlace place = isL1 ? PhysicalMemoryPlace::Card : PhysicalMemoryPlace::Pc;
-            if (internal) {
+            if (charge != Charge::Title) {
                 budget->RecordInternalL1Alloc(chargeBytes);
-                budget->RecordConsumerAlloc(PhysicalBackingConsumer::Staging, place, chargeBytes);
+                if (charge == Charge::Alias)
+                    budget->RecordInternalL1SubAlloc(ScarlettVramBudget::InternalL1Sub::AliasMgr, chargeBytes);
+                else
+                    budget->RecordConsumerAlloc(PhysicalBackingConsumer::Staging, place, chargeBytes);
             } else {
                 budget->RecordUmaAlloc(chargeBytes, isL1);
                 budget->RecordConsumerAlloc(PhysicalBackingConsumer::TitleBacking, place, chargeBytes);
@@ -132,9 +145,9 @@ private:
     ScarlettBackingBudgetTag(std::shared_ptr<ScarlettVramBudget> budget,
                              UINT64 bytes, UINT64 chargedBytes, bool isL1, ID3D12Resource* resource,
                              std::shared_ptr<void> retireOwner, RetireResourceFn retireFn,
-                             bool internal) noexcept
+                             Charge charge) noexcept
         : budget_(std::move(budget)), bytes_(bytes), chargedBytes_(chargedBytes), isL1_(isL1),
-          internal_(internal), resource_(resource), retireOwner_(std::move(retireOwner)),
+          charge_(charge), resource_(resource), retireOwner_(std::move(retireOwner)),
           retireFn_(retireFn) {}
     ~ScarlettBackingBudgetTag() noexcept
     {
@@ -144,9 +157,12 @@ private:
         if (retireFn_) retireFn_(retireOwner_.get(), resource_);
         if (chargedBytes_ > 0ull && budget_) {
             const PhysicalMemoryPlace place = isL1_ ? PhysicalMemoryPlace::Card : PhysicalMemoryPlace::Pc;
-            if (internal_) {
+            if (charge_ != Charge::Title) {
                 budget_->RecordInternalL1Free(chargedBytes_);
-                budget_->RecordConsumerFree(PhysicalBackingConsumer::Staging, place, chargedBytes_);
+                if (charge_ == Charge::Alias)
+                    budget_->RecordInternalL1SubFree(ScarlettVramBudget::InternalL1Sub::AliasMgr, chargedBytes_);
+                else
+                    budget_->RecordConsumerFree(PhysicalBackingConsumer::Staging, place, chargedBytes_);
             } else {
                 budget_->RecordUmaFree(chargedBytes_, isL1_);
                 budget_->RecordConsumerFree(PhysicalBackingConsumer::TitleBacking, place, chargedBytes_);
@@ -158,7 +174,7 @@ private:
     UINT64 bytes_ = 0;
     UINT64 chargedBytes_ = 0;
     bool isL1_ = false;
-    bool internal_ = false;
+    Charge charge_ = Charge::Title;
     bool active_ = false;
     ID3D12Resource* resource_ = nullptr;
     std::shared_ptr<void> retireOwner_;

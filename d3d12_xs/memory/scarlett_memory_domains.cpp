@@ -783,7 +783,6 @@ ScarlettPlacementDecision DecideScarlettResourcePlacement(
     const ScarlettResourcePlacementRequest& request,
     const ScarlettPlacementEnvironment& env) noexcept {
     ScarlettPlacementDecision decision{};
-    decision.recommendedStagingCapBytes = env.recommendedStagingCapBytes;
     decision.xmemSemantics = DecodeScarlettXMemSemantics(request.xmem);
 
     const uint32_t node = env.architecture.nodeIndex;

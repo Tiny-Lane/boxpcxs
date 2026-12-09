@@ -182,8 +182,7 @@ HRESULT CreateWithOomRetry(
     ScarlettDevice* self,
     const char* methodName,
     void* callerReturnAddr,
-    CreateFn&& createFn,
-    bool logOnFatal = true)
+    CreateFn&& createFn)
 {
     HRESULT hr = createFn();
     bool retried = false;
@@ -191,9 +190,7 @@ HRESULT CreateWithOomRetry(
         retried = true;
         hr = createFn();
     }
-    if (logOnFatal) {
-        MaybeLogDeviceFatalFailure(self, methodName, hr, callerReturnAddr, retried);
-    }
+    MaybeLogDeviceFatalFailure(self, methodName, hr, callerReturnAddr, retried);
     return hr;
 }
 

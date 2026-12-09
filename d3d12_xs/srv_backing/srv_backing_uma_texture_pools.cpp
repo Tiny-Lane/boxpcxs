@@ -1735,7 +1735,7 @@ void PlacedUmaTextureRecheckRegistry::RunForOwner(
 
 HRESULT PrepareDeferredUmaTextureRequest(
     const void* owner, const DeferredUmaTextureDesc& desc, UINT maxTexDim, UINT max3dDim,
-    UINT maxDepthOrArray, bool clampToMaxMips, bool normalizeSmallBc, PreparedDeferredUmaRequest& out) noexcept
+    UINT maxDepthOrArray, PreparedDeferredUmaRequest& out) noexcept
 {
     out = {};
     const D3D12_RESOURCE_DIMENSION expectedDim =
@@ -1755,15 +1755,11 @@ HRESULT PrepareDeferredUmaTextureRequest(
         !rawMips || rawMips > XG_MAX_MIPS) {
         return E_INVALIDARG;
     }
-    UINT16 effMips = rawMips;
-    if (clampToMaxMips) {
-        const UINT ext = (std::max)({static_cast<UINT>(resW), resH,
-            (expectedDim == D3D12_RESOURCE_DIMENSION_TEXTURE3D) ? static_cast<UINT>(resD) : 1u});
-        effMips = static_cast<UINT16>((std::min)({static_cast<UINT>(rawMips),
-            static_cast<UINT>(std::bit_width(ext)), static_cast<UINT>(XG_MAX_MIPS)}));
-        if (!effMips) return E_INVALIDARG;
-    }
-    if (!TryNormalizeSmallBcDimensions(expectedDim, desc.createFmt, resW, resH, effMips, maxExt) && normalizeSmallBc) {
+    const UINT ext = (std::max)({static_cast<UINT>(resW), resH,
+        (expectedDim == D3D12_RESOURCE_DIMENSION_TEXTURE3D) ? static_cast<UINT>(resD) : 1u});
+    UINT16 effMips = static_cast<UINT16>((std::min)({static_cast<UINT>(rawMips),
+        static_cast<UINT>(std::bit_width(ext)), static_cast<UINT>(XG_MAX_MIPS)}));
+    if (!effMips || !TryNormalizeSmallBcDimensions(expectedDim, desc.createFmt, resW, resH, effMips, maxExt)) {
         return E_INVALIDARG;
     }
     D3D12_RESOURCE_DESC resolved = desc.scarlettDesc;

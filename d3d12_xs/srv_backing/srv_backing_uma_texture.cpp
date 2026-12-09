@@ -485,7 +485,7 @@ struct UmaTextureLifecycleHelper {
                             // subsequent UploadNonZeroSubresourcesOnly queue wait -- zero CPU stall.
                             (void)UploadNeutralGrayTextureMips(
                                 &self, self.device_.Get(), upgradedTex.Get(), upgradedDesc,
-                                0u, newFineCount, /*waitReservedTilePool=*/false, upNeutralSemFmt);
+                                0u, newFineCount, upNeutralSemFmt);
                             UINT sparseMinMip = UINT_MAX;
                             bool sparseUploadedAny = false;
                             if (req.newBaseMip == 0u) {
@@ -538,7 +538,7 @@ struct UmaTextureLifecycleHelper {
                 if (upHasZeroSubres) {
                     (void)UploadNeutralGrayTextureMips(
                         &self, self.device_.Get(), upgradedTex.Get(), upgradedDesc,
-                        0u, upgradedDesc.MipLevels, /*waitReservedTilePool=*/false, upNeutralSemFmt);
+                        0u, upgradedDesc.MipLevels, upNeutralSemFmt);
                     UINT sparseMinMip = UINT_MAX;
                     bool sparseUploadedAny = false;
                     if (req.newBaseMip == 0u) {
@@ -1256,7 +1256,7 @@ struct UmaTextureLifecycleHelper {
                 : headZeroMips;
             (void)UploadNeutralGrayTextureMips(
                 &self, self.device_.Get(), created.Get(), allocNativeDesc,
-                0u, preSeededHeadMips, /*waitReservedTilePool=*/false, neutralGraySemFmt);
+                0u, preSeededHeadMips, neutralGraySemFmt);
         }
 
         HRESULT uploadHr = (isReservedStreaming || deferMipClampedUpload || (allCommittedMipsZero && canSeedNeutralGray))
@@ -1357,7 +1357,7 @@ struct UmaTextureLifecycleHelper {
                     preSeededHeadMips = static_cast<UINT>(allocNativeDesc.MipLevels);
                     (void)UploadNeutralGrayTextureMips(
                         &self, self.device_.Get(), created.Get(), allocNativeDesc,
-                        0u, preSeededHeadMips, /*waitReservedTilePool=*/false, neutralGraySemFmt);
+                        0u, preSeededHeadMips, neutralGraySemFmt);
                     const HRESULT partHr = UploadNonZeroSubresourcesOnly(
                         *prodUploader, *created.Get(), req.resolvedScarlettDesc, req.layout,
                         residentVa, partialStartMip, req.layout.mipLevels, uploadedMinMip, uploadedAny);
@@ -1376,7 +1376,7 @@ struct UmaTextureLifecycleHelper {
                         preSeededHeadMips = partialStartMip;
                         (void)UploadNeutralGrayTextureMips(
                             &self, self.device_.Get(), created.Get(), allocNativeDesc,
-                            0u, preSeededHeadMips, /*waitReservedTilePool=*/false, neutralGraySemFmt);
+                            0u, preSeededHeadMips, neutralGraySemFmt);
                     }
                     const HRESULT partHr = UploadPlacedTextureMipRangeNow(
                         *prodUploader, *created.Get(), req.resolvedScarlettDesc, req.layout,
@@ -1398,7 +1398,7 @@ struct UmaTextureLifecycleHelper {
             (void)UploadNeutralGrayTextureMips(
                 &self, self.device_.Get(), created.Get(), allocNativeDesc,
                 preSeededHeadMips, static_cast<UINT>(allocNativeDesc.MipLevels) - preSeededHeadMips,
-                /*waitReservedTilePool=*/false, neutralGraySemFmt);
+                neutralGraySemFmt);
         }
 
         const bool fullyUploadedClean = uploadedAny && !nonReservedHasZeroSubres && !deferredHasZeroSubres;
@@ -3045,7 +3045,7 @@ HRESULT ScarlettSrvBackingResolver::LookupDeferredUmaTexture(
     srv_backing::PreparedDeferredUmaRequest req{};
     if (const HRESULT prepHr = srv_backing::PrepareDeferredUmaTextureRequest(
             this, desc, kMaxUmaTextureDimension, kMaxUmaTexture3DDimension,
-            kMaxUmaTextureDepthOrArray, true, true, req); FAILED(prepHr)) return prepHr;
+            kMaxUmaTextureDepthOrArray, req); FAILED(prepHr)) return prepHr;
     if (srv_backing::UmaTextureShardedReadCache::Instance().Lookup(req.lookupKey, outResource) && outResource) {
         srv_backing::UmaTextureRecencyTracker::Instance().NoteTouched(outResource.Get());
         return S_OK;
@@ -3064,7 +3064,7 @@ try
     srv_backing::PreparedDeferredUmaRequest req{};
     if (const HRESULT prepHr = srv_backing::PrepareDeferredUmaTextureRequest(
             this, desc, kMaxUmaTextureDimension, kMaxUmaTexture3DDimension,
-            kMaxUmaTextureDepthOrArray, true, true, req); FAILED(prepHr)) return prepHr;
+            kMaxUmaTextureDepthOrArray, req); FAILED(prepHr)) return prepHr;
     const auto key = srv_backing::UmaTextureLifecycleHelper::ToUmaTextureKey(req.lookupKey);
     if (desc.backingBytes > kMaxSingleUmaTextureBytes) return E_OUTOFMEMORY;
     const UINT minLodMipReq = static_cast<UINT>(std::floor((std::max)(0.0f, srv_backing::SanitizeMinLod(desc.minLodClamp))));

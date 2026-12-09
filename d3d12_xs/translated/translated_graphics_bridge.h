@@ -230,11 +230,6 @@ struct TranslatedGraphicsStateCache {
     std::array<uint8_t, 64u> rootParamKinds{};
     std::array<uint64_t, 64u> rootParamValues{};
     std::array<StageConstCache, 2u> stageConsts{};
-    bool lastRootSrv3Valid = false;
-    bool lastRootSrv3UmaPool = false;
-    ID3D12Resource* lastRootSrv3Resource = nullptr;
-    UINT64 lastRootSrv3Offset = 0ull;
-    UINT64 lastRootSrv3Bytes = 0ull;
 
     bool topologyValid = false;
     D3D_PRIMITIVE_TOPOLOGY boundTopology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
@@ -355,11 +350,6 @@ struct TranslatedGraphicsStateCache {
         rootParamValidMask = 0ull;
         stageConsts[0].valid = false;
         stageConsts[1].valid = false;
-        lastRootSrv3Valid = false;
-        lastRootSrv3UmaPool = false;
-        lastRootSrv3Resource = nullptr;
-        lastRootSrv3Offset = 0ull;
-        lastRootSrv3Bytes = 0ull;
     }
 
     void InvalidatePso() noexcept

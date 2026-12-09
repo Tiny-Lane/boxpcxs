@@ -93,9 +93,7 @@ public:
     static constexpr UINT64 kUmaStagingTrimThresholdBytes = 96ull * kMiB;
     static constexpr UINT64 kUmaStagingTrimTargetBytes = 24ull * kMiB;
 
-    static constexpr UINT64 kDiscreteTightStagingCapBytes = 96ull * kMiB;
     static constexpr UINT64 kDiscretePressuredStagingCapBytes = 32ull * kMiB;
-    static constexpr UINT64 kUmaTightStagingCapBytes = 48ull * kMiB;
     static constexpr UINT64 kUmaPressuredStagingCapBytes = 16ull * kMiB;
 
     struct DxgiVideoMemorySample {
@@ -154,7 +152,6 @@ public:
         UINT64 barStagingBudgetBytes = 0ull;
         UINT64 barCopyMaxBytes = 0ull;
         UINT64 largeBufferSpillBytes = 0ull;
-        UINT64 tightStagingPoolCapBytes = 0ull;
     };
 
     struct Stats {
@@ -497,9 +494,6 @@ private:
         const TelemetrySnapshot& snap,
         const CardBudgetFigures& fig,
         UINT64 upcomingUmaBytes) noexcept;
-    static UINT64 ComputeTightStagingPoolCapFromSnapshot(
-        const TelemetrySnapshot& snap,
-        const CardBudgetFigures& fig) noexcept;
     static UINT64 AvailableLocalHeadroomFromSnapshot(
         const TelemetrySnapshot& snap,
         const CardBudgetFigures& fig) noexcept;

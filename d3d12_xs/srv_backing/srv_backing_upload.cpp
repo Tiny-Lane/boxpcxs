@@ -1016,7 +1016,7 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreatePlaceholderTexture(
     }
     if (FAILED(hr) || !tex) return FAILED(hr) ? hr : E_FAIL;
     (void)srv_backing::UploadNeutralGrayTextureMips(
-        this, device_.Get(), tex.Get(), desc, 0u, desc.MipLevels, /*waitReservedTilePool=*/false, actualFmt);
+        this, device_.Get(), tex.Get(), desc, 0u, desc.MipLevels, actualFmt);
     const PlaceholderKey finalKey{static_cast<UINT>(dim), static_cast<UINT>(createFmt), slices};
     {
         auto& shard = placeholderShards_[shardIdx(finalKey)];
@@ -1327,7 +1327,7 @@ struct NeutralGrayUploadCtx {
 
     HRESULT UploadLocked(
         ID3D12Device* dev, ID3D12Resource* tex, const D3D12_RESOURCE_DESC& desc,
-        DXGI_FORMAT concreteCopyFmt, UINT firstMip, UINT mipCount, bool waitReservedTilePool,
+        DXGI_FORMAT concreteCopyFmt, UINT firstMip, UINT mipCount,
         const std::byte blockBytes[16], UINT blockByteSize, UINT blockDim,
         bool waitSynchronously) noexcept
     {
@@ -1469,7 +1469,6 @@ struct NeutralGrayUploadCtx {
         hr = slot.cmdList->Close();
         if (FAILED(hr)) return hr;
 
-        static_cast<void>(waitReservedTilePool);
         ID3D12CommandList* lists[] = {slot.cmdList.Get()};
         queue->ExecuteCommandLists(1u, lists);
         const UINT64 targetVal = ++fenceVal;
@@ -1918,7 +1917,7 @@ DXGI_FORMAT ResolveNeutralGrayCopyFormat(DXGI_FORMAT resourceFmt, DXGI_FORMAT se
 HRESULT UploadNeutralGrayTextureMips(
     const void* ownerResolver, ID3D12Device* device, ID3D12Resource* tex,
     const D3D12_RESOURCE_DESC& desc, UINT firstMip, UINT mipCount,
-    bool waitReservedTilePool, DXGI_FORMAT semanticHintFmt) noexcept
+    DXGI_FORMAT semanticHintFmt) noexcept
 {
     if (!device || !tex || mipCount == 0u || desc.SampleDesc.Count > 1u ||
         (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE1D &&
@@ -1940,11 +1939,11 @@ HRESULT UploadNeutralGrayTextureMips(
         auto ctx = NeutralGrayUploaderPool::Instance().Acquire(ownerResolver);
         if (!ctx) return S_FALSE;
         std::lock_guard<std::mutex> lock(ctx->mutex);
-        return ctx->UploadLocked(device, tex, desc, concreteCopyFmt, firstMip, mipCount, waitReservedTilePool,
+        return ctx->UploadLocked(device, tex, desc, concreteCopyFmt, firstMip, mipCount,
                                  blockBytes, blockByteSize, blockDim, /*waitSynchronously=*/false);
     }
     NeutralGrayUploadCtx oneShot;
-    return oneShot.UploadLocked(device, tex, desc, concreteCopyFmt, firstMip, mipCount, waitReservedTilePool,
+    return oneShot.UploadLocked(device, tex, desc, concreteCopyFmt, firstMip, mipCount,
                                 blockBytes, blockByteSize, blockDim, /*waitSynchronously=*/true);
 }
 

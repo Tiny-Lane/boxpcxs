@@ -1503,7 +1503,6 @@ CardBudgetFigures ScarlettVramBudget::BuildFiguresFromSnapshot(
 
     const UINT64 asked = QueryEnvCardBudgetOverrideBytes();
     if (asked > 0ull) {
-        fig.hasBudgetOverride = true;
         if (fig.systemBudgetBytes > 0ull) {
             fig.budgetBytes = (std::min)(fig.systemBudgetBytes, asked);
         } else {
@@ -1553,41 +1552,6 @@ UINT64 ScarlettVramBudget::ComputeSrvCapFromSnapshot(
     }
     const UINT64 floor = ComputeDiscreteSrvFloorFromSnapshot(snap, fig);
     return (std::max)(floor, SatSubU64(target, nonSrvLocal));
-}
-
-UINT64 ScarlettVramBudget::ComputeTightStagingPoolCapFromSnapshot(
-    const TelemetrySnapshot& snap,
-    const CardBudgetFigures& fig) noexcept
-{
-    if (snap.isUma) {
-        if (fig.IsOverTarget()) {
-            return kUmaPressuredStagingCapBytes;
-        }
-        if (fig.valid) {
-            const UINT64 localRem = AvailableLocalHeadroomFromSnapshot(snap, fig);
-            return ClampU64(
-                ScalePercent(localRem, 4ull),
-                kUmaPressuredStagingCapBytes,
-                kUmaTightStagingCapBytes);
-        }
-        return kUmaTightStagingCapBytes;
-    }
-    const UINT64 trimThreshold = ComputeDynamicStagingTrimThresholdFromSnapshot(snap, fig);
-    if (IsL0UnderPressureFromSnapshot(snap, fig) || snap.liveStagingL0 >= trimThreshold) {
-        return kDiscretePressuredStagingCapBytes;
-    }
-    if (snap.dxgiNonLocalBudgetKnown) {
-        const UINT64 nonLocalRem = AvailableNonLocalHeadroomFromSnapshot(snap);
-        const UINT64 maxCap = (std::max)(
-            kDiscreteTightStagingCapBytes,
-            ScalePercent(snap.dxgiNonLocalBudget, 2ull));
-        const UINT64 boundedMax = (std::min)(maxCap, 160ull * kMiB);
-        return ClampU64(
-            ScalePercent(nonLocalRem, 5ull),
-            kDiscretePressuredStagingCapBytes,
-            boundedMax);
-    }
-    return kDiscreteTightStagingCapBytes;
 }
 
 UINT64 ScarlettVramBudget::AvailableLocalHeadroomFromSnapshot(
@@ -1810,7 +1774,6 @@ ScarlettVramBudget::ComputeDynamicBudgetThresholdsFromSnapshot(
     t.barStagingBudgetBytes = ComputeDynamicBarStagingBudgetFromSnapshot(snap, fig);
     t.barCopyMaxBytes = ComputeDynamicBarCopyMaxFromSnapshot(snap, fig, barSlabBytes);
     t.largeBufferSpillBytes = ComputeDynamicLargeBufferSpillFromSnapshot(snap, fig);
-    t.tightStagingPoolCapBytes = ComputeTightStagingPoolCapFromSnapshot(snap, fig);
     return t;
 }
 

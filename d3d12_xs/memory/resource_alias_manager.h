@@ -28,18 +28,16 @@
 
 namespace pc_compat::memory {
 
-// Unified alias/shadow/twin entry with optional VRAM L1 budget accounting,
-// persistent CPU mapping, and address-registry registration.
+// A cache reference, optional CPU mapping and VA registration. The native lifetime
+// tag, not the cache, owns any GPU-writer metadata and allocation charge.
 struct AliasResourceEntry {
     ID3D12Device* desktopDevice = nullptr;
     std::weak_ptr<void> lifeWeak;
-    std::weak_ptr<ScarlettVramBudget> budgetWeak;
     Microsoft::WRL::ComPtr<ID3D12Resource> resource;
     ScarlettResourceAddressRegistry::Registration registration;
     void* mapped = nullptr;
     UINT64 bytes = 0ull, validBytes = 0ull;
     uint64_t contentHash = 0ull;
-    bool accountedInBudget = false;
 
     AliasResourceEntry() noexcept = default;
     AliasResourceEntry(const AliasResourceEntry&) = delete;
@@ -47,10 +45,10 @@ struct AliasResourceEntry {
 
     AliasResourceEntry(AliasResourceEntry&& o) noexcept
         : desktopDevice(std::exchange(o.desktopDevice, nullptr)), lifeWeak(std::move(o.lifeWeak)),
-          budgetWeak(std::move(o.budgetWeak)), resource(std::move(o.resource)),
+          resource(std::move(o.resource)),
           registration(std::move(o.registration)), mapped(std::exchange(o.mapped, nullptr)),
           bytes(std::exchange(o.bytes, 0ull)), validBytes(std::exchange(o.validBytes, 0ull)),
-          contentHash(o.contentHash), accountedInBudget(std::exchange(o.accountedInBudget, false)) {}
+          contentHash(o.contentHash) {}
 
     AliasResourceEntry& operator=(AliasResourceEntry&& o) noexcept
     {
@@ -58,14 +56,12 @@ struct AliasResourceEntry {
             Reset();
             desktopDevice = std::exchange(o.desktopDevice, nullptr);
             lifeWeak = std::move(o.lifeWeak);
-            budgetWeak = std::move(o.budgetWeak);
             resource = std::move(o.resource);
             registration = std::move(o.registration);
             mapped = std::exchange(o.mapped, nullptr);
             bytes = std::exchange(o.bytes, 0ull);
             validBytes = std::exchange(o.validBytes, 0ull);
             contentHash = o.contentHash;
-            accountedInBudget = std::exchange(o.accountedInBudget, false);
         }
         return *this;
     }
@@ -79,13 +75,6 @@ struct AliasResourceEntry {
     void Reset() noexcept
     {
         static_cast<void>(registration.Reset());
-        if (accountedInBudget && bytes > 0ull) {
-            if (auto b = budgetWeak.lock()) {
-                b->RecordInternalL1Free(bytes);
-                b->RecordInternalL1SubFree(ScarlettVramBudget::InternalL1Sub::AliasMgr, bytes);
-            }
-        }
-        accountedInBudget = false;
         if (resource && mapped) {
             pool_core::SafeUnmapIfSoleOwner(resource.Get(), mapped);
             mapped = nullptr;
@@ -679,7 +668,7 @@ public:
             : pc_compat::CreateCommittedResourcePreferPackedHdrCast(*device, heap, D3D12_HEAP_FLAG_NONE, desc,
                 D3D12_RESOURCE_STATE_COMMON, nullptr, desc.Format, IID_PPV_ARGS(created.GetAddressOf()));
         if (FAILED(createHr) || !created ||
-            FAILED(ScarlettBackingBudgetTag::AttachGpuWriteTracking(created.Get()))) {
+            FAILED(ScarlettBackingBudgetTag::AttachAliasGpuWriteTracking(created.Get(), budget, allocBytes))) {
             return false;
         }
         if (debugName) static_cast<void>(created->SetName(debugName));
@@ -690,13 +679,9 @@ public:
             [&](AliasResourceEntry& out) noexcept -> bool {
                 auto reg = registry->Register(titleAddr, allocBytes, created.Get(), &desc);
                 if (!reg.Valid()) return false;
-                if (budget) {
-                    budget->RecordInternalL1Alloc(allocBytes);
-                    budget->RecordInternalL1SubAlloc(ScarlettVramBudget::InternalL1Sub::AliasMgr, allocBytes);
-                }
-                out.desktopDevice = device; out.lifeWeak = lifeGuard; out.budgetWeak = budget;
+                out.desktopDevice = device; out.lifeWeak = lifeGuard;
                 out.resource = std::move(created); out.registration = std::move(reg);
-                out.bytes = allocBytes; out.accountedInBudget = (budget != nullptr);
+                out.bytes = allocBytes;
                 return true;
             },
             outReused);
@@ -732,7 +717,7 @@ public:
             : pc_compat::CreateCommittedResourcePreferPackedHdrCast(*device, heap, D3D12_HEAP_FLAG_NONE, shadowDesc,
                 st, nullptr, shadowDesc.Format, IID_PPV_ARGS(created.GetAddressOf()));
         if (FAILED(createHr) || !created ||
-            FAILED(ScarlettBackingBudgetTag::AttachGpuWriteTracking(created.Get()))) {
+            FAILED(ScarlettBackingBudgetTag::AttachAliasGpuWriteTracking(created.Get(), budget, allocBytes))) {
             return nullptr;
         }
         static_cast<void>(created->SetName(L"Scarlett UAV colour twin"));
@@ -741,12 +726,8 @@ public:
             key, allocBytes,
             [&](AliasResourceEntry* cur) noexcept { return (cur && cur->resource) ? (existing = cur->resource, true) : false; },
             [&](AliasResourceEntry& out) noexcept -> bool {
-                if (budget) {
-                    budget->RecordInternalL1Alloc(allocBytes);
-                    budget->RecordInternalL1SubAlloc(ScarlettVramBudget::InternalL1Sub::AliasMgr, allocBytes);
-                }
-                out.desktopDevice = device; out.lifeWeak = lifeGuard; out.budgetWeak = budget;
-                out.resource = created; out.bytes = allocBytes; out.accountedInBudget = (budget != nullptr);
+                out.desktopDevice = device; out.lifeWeak = lifeGuard;
+                out.resource = created; out.bytes = allocBytes;
                 return true;
             });
         return existing ? existing : created;
