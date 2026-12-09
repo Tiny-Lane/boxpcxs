@@ -463,6 +463,7 @@ inline D3D12_RESOURCE_DESC SanitizeScarlettResourceDesc(
 
     D3D12_RESOURCE_DESC native = desc;
     const UINT requestedSampleCount = desc.SampleDesc.Count ? desc.SampleDesc.Count : 1u;
+    const UINT requestedQuality = desc.SampleDesc.Quality;
     const DXGI_FORMAT translatedFormat = TranslateScarlettFormatToDesktop(desc.Format, ScarlettFormatUse::Resource);
     native.Format = translatedFormat;
     native.Alignment = 0;
@@ -536,8 +537,10 @@ inline D3D12_RESOURCE_DESC SanitizeScarlettResourceDesc(
 
     // Promote unsupported RT/UAV formats to Desktop-supported stand-ins:
     // - B4G4R4A4_UNORM (115) and B5G5R5A1_UNORM (86) -> R8G8B8A8_UNORM (28)
-    // - R9G9B9E5_SHAREDEXP (67) -> R11G11B10_FLOAT (26) (preserves unsigned non-negative
-    //   channel clamping semantics of RGB9E5; falls back to R16G16B16A16_FLOAT if unsupported).
+    // - R9G9B9E5_SHAREDEXP (67) -> R16G16B16A16_FLOAT (10) when supported (FP16
+    //   represents values such as 257/256 exactly, unlike R11G11B10_FLOAT (26)
+    //   quantization near 1); R11G11B10_FLOAT is the next stand-in, and FP16
+    //   remains the last-resort fallback when neither satisfies the requested uses.
     bool standInPromoted = false;
     if ((native.Format == DXGI_FORMAT_B4G4R4A4_UNORM ||
          native.Format == DXGI_FORMAT_B5G5R5A1_UNORM) &&
@@ -562,13 +565,19 @@ inline D3D12_RESOURCE_DESC SanitizeScarlettResourceDesc(
         const bool hasRt = ok && ((r9Support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) != 0);
         const bool hasUav = ok && SupportsTypedUavStore(r9Support);
         if ((wantRt && !hasRt) || (wantUav && !hasUav)) {
+            D3D12_FEATURE_DATA_FORMAT_SUPPORT fp16Support{};
+            const bool fp16Ok = QueryFormatSupport(device, DXGI_FORMAT_R16G16B16A16_FLOAT, fp16Support);
+            const bool fp16HasRt = fp16Ok && ((fp16Support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) != 0);
+            const bool fp16HasUav = fp16Ok && SupportsTypedUavStore(fp16Support);
+            const bool fp16Satisfies = (!wantRt || fp16HasRt) && (!wantUav || fp16HasUav);
             D3D12_FEATURE_DATA_FORMAT_SUPPORT r11Support{};
             const bool r11Ok = QueryFormatSupport(device, DXGI_FORMAT_R11G11B10_FLOAT, r11Support);
             const bool r11HasRt = r11Ok && ((r11Support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) != 0);
             const bool r11HasUav = r11Ok && SupportsTypedUavStore(r11Support);
-            native.Format = ((!wantRt || r11HasRt) && (!wantUav || r11HasUav))
-                ? DXGI_FORMAT_R11G11B10_FLOAT
-                : DXGI_FORMAT_R16G16B16A16_FLOAT;
+            const bool r11Satisfies = (!wantRt || r11HasRt) && (!wantUav || r11HasUav);
+            native.Format = (fp16Satisfies || !r11Satisfies)
+                ? DXGI_FORMAT_R16G16B16A16_FLOAT
+                : DXGI_FORMAT_R11G11B10_FLOAT;
             formatPromoted = true;
             standInPromoted = true;
         }
@@ -600,27 +609,32 @@ inline D3D12_RESOURCE_DESC SanitizeScarlettResourceDesc(
         const bool isDepth = (flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
         const DXGI_FORMAT msFormat = ResolveScarlettQueryFormat(native.Format, isDepth, /*forUav=*/false);
         if (msFormat != DXGI_FORMAT_UNKNOWN) {
-            auto supportsSampleCount = [&](UINT count) noexcept -> bool {
+            auto qualityLevelCount = [&](UINT count) noexcept -> UINT {
                 D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS levels{};
                 levels.Format = msFormat;
                 levels.SampleCount = count;
                 return SUCCEEDED(device.CheckFeatureSupport(
-                           D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &levels, sizeof(levels))) &&
-                       levels.NumQualityLevels > 0u;
+                           D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &levels, sizeof(levels)))
+                       ? levels.NumQualityLevels : 0u;
             };
             UINT selectedCount = 1u;
-            if (supportsSampleCount(requestedSampleCount)) {
+            UINT selectedQuality = 0u;
+            const UINT requestedLevels = qualityLevelCount(requestedSampleCount);
+            if (requestedLevels > 0u) {
                 selectedCount = requestedSampleCount;
+                // Preserve the requested quality pattern when the requested
+                // sample count is kept; a clamped count resets it to 0.
+                selectedQuality = (requestedQuality < requestedLevels) ? requestedQuality : 0u;
             } else {
                 for (const UINT candidate : {16u, 8u, 4u, 2u}) {
-                    if (candidate < requestedSampleCount && supportsSampleCount(candidate)) {
+                    if (candidate < requestedSampleCount && qualityLevelCount(candidate) > 0u) {
                         selectedCount = candidate;
                         break;
                     }
                 }
             }
             if (selectedCount > 1u) {
-                native.SampleDesc = {selectedCount, 0u};
+                native.SampleDesc = {selectedCount, selectedQuality};
                 native.MipLevels = 1u;
                 flags &= ~static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
             }

@@ -747,7 +747,42 @@ void ClampScarlettGraphicsPsoSampleDesc(
             }
         }
     }
-    desc.SampleDesc = {selectedCount, 0u};
+    UINT selectedQuality = 0u;
+    if (selectedCount == requestedCount && desc.SampleDesc.Quality != 0u) {
+        // Keep the requested quality pattern only when every active target
+        // offers that level at the selected count (mirrors resource desc
+        // sanitization); a clamped count resets the pattern to 0.
+        const UINT requestedQuality = desc.SampleDesc.Quality;
+        UINT allowedLevels = UINT_MAX;
+        const auto considerFormat = [&](DXGI_FORMAT fmt) noexcept {
+            if (fmt == DXGI_FORMAT_UNKNOWN) {
+                return;
+            }
+            D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS levels{};
+            levels.Format = fmt;
+            levels.SampleCount = selectedCount;
+            const UINT count = SUCCEEDED(self->desktop->CheckFeatureSupport(
+                    D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &levels, sizeof(levels)))
+                ? levels.NumQualityLevels : 0u;
+            allowedLevels = (std::min)(allowedLevels, count);
+        };
+        bool anyTarget = false;
+        for (UINT i = 0u; i < desc.NumRenderTargets && i < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
+            if (desc.RTVFormats[i] != DXGI_FORMAT_UNKNOWN) {
+                anyTarget = true;
+                considerFormat(desc.RTVFormats[i]);
+            }
+        }
+        considerFormat(desc.DSVFormat);
+        if (desc.DSVFormat != DXGI_FORMAT_UNKNOWN) {
+            anyTarget = true;
+        }
+        if (!anyTarget) {
+            considerFormat(DXGI_FORMAT_R8G8B8A8_UNORM);
+        }
+        selectedQuality = (requestedQuality < allowedLevels) ? requestedQuality : 0u;
+    }
+    desc.SampleDesc = {selectedCount, selectedQuality};
 }
 
 void GateGraphicsDepthStencilState(
