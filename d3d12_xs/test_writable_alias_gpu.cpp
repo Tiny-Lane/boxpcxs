@@ -580,7 +580,246 @@ bool RunMipOverlapCopyGpuOracle(ID3D12Device& device)
         queue, dstTex.Get(), 3u, kGlobalMip3Word, "overlap copied global mip 3"));
     CHECK(test_fixtures::VerifyTextureSubresourceU32(
         queue, dstTex.Get(), 1u, kCoarseMip1Word, "overlap leaves coarse mip"));
+
+    // R64(a) shrink direction: production coarsening passes srcBase < dstBase
+    // (allocated base 1 -> new base 2 of a 4-mip chain). The overlap is global
+    // mips [2..4); every destination mip is overwritten and the source is intact.
+    const auto srcShrinkDesc = test_fixtures::Texture2DDesc(32u, 32u, DXGI_FORMAT_R8G8B8A8_UNORM, 3u, 1u);
+    const auto dstShrinkDesc = test_fixtures::Texture2DDesc(16u, 16u, DXGI_FORMAT_R8G8B8A8_UNORM, 2u, 1u);
+    ComPtr<ID3D12Resource> srcShrinkTex, dstShrinkTex;
+    CHECK(SUCCEEDED(device.CreateCommittedResource(
+        &defaultHeap, D3D12_HEAP_FLAG_NONE, &srcShrinkDesc, D3D12_RESOURCE_STATE_COMMON,
+        nullptr, IID_PPV_ARGS(srcShrinkTex.GetAddressOf()))));
+    CHECK(SUCCEEDED(device.CreateCommittedResource(
+        &defaultHeap, D3D12_HEAP_FLAG_NONE, &dstShrinkDesc, D3D12_RESOURCE_STATE_COMMON,
+        nullptr, IID_PPV_ARGS(dstShrinkTex.GetAddressOf()))));
+    constexpr uint32_t kShrinkGlobalMip1Word = 0xC0641001u;
+    constexpr uint32_t kShrinkGlobalMip2Word = 0xC0641002u;
+    constexpr uint32_t kShrinkGlobalMip3Word = 0xC0641003u;
+    constexpr uint32_t kShrinkSentinelWord = 0xC06410FFu;
+    CHECK(test_fixtures::SeedTextureSubresourceU32(queue, srcShrinkTex.Get(), 0u, kShrinkGlobalMip1Word));
+    CHECK(test_fixtures::SeedTextureSubresourceU32(queue, srcShrinkTex.Get(), 1u, kShrinkGlobalMip2Word));
+    CHECK(test_fixtures::SeedTextureSubresourceU32(queue, srcShrinkTex.Get(), 2u, kShrinkGlobalMip3Word));
+    CHECK(test_fixtures::SeedTextureSubresourceU32(queue, dstShrinkTex.Get(), 0u, kShrinkSentinelWord));
+    CHECK(test_fixtures::SeedTextureSubresourceU32(queue, dstShrinkTex.Get(), 1u, kShrinkSentinelWord));
+    CHECK(srv_backing::CopyOverlappingTextureMips(
+        *resolver, &device, srcShrinkTex.Get(), 1u, dstShrinkTex.Get(), 2u, 4u, 1u, false) == S_OK);
+    srv_backing::WaitForNeutralGrayIdle(&device);
+    CHECK(test_fixtures::VerifyTextureSubresourceU32(
+        queue, dstShrinkTex.Get(), 0u, kShrinkGlobalMip2Word, "shrink copied global mip 2"));
+    CHECK(test_fixtures::VerifyTextureSubresourceU32(
+        queue, dstShrinkTex.Get(), 1u, kShrinkGlobalMip3Word, "shrink copied global mip 3"));
+    CHECK(test_fixtures::VerifyTextureSubresourceU32(
+        queue, srcShrinkTex.Get(), 0u, kShrinkGlobalMip1Word, "shrink leaves source global mip 1"));
+
+    // R64(b) array slices: subresource index is slice * mipCount + mip on both
+    // clamped resources, so slices=2 must land each slice independently and
+    // preserve the unoverlapped coarse mip in both slices.
+    const auto srcArrayDesc = test_fixtures::Texture2DDesc(16u, 16u, DXGI_FORMAT_R8G8B8A8_UNORM, 2u, 2u);
+    const auto dstArrayDesc = test_fixtures::Texture2DDesc(64u, 64u, DXGI_FORMAT_R8G8B8A8_UNORM, 4u, 2u);
+    ComPtr<ID3D12Resource> srcArrayTex, dstArrayTex;
+    CHECK(SUCCEEDED(device.CreateCommittedResource(
+        &defaultHeap, D3D12_HEAP_FLAG_NONE, &srcArrayDesc, D3D12_RESOURCE_STATE_COMMON,
+        nullptr, IID_PPV_ARGS(srcArrayTex.GetAddressOf()))));
+    CHECK(SUCCEEDED(device.CreateCommittedResource(
+        &defaultHeap, D3D12_HEAP_FLAG_NONE, &dstArrayDesc, D3D12_RESOURCE_STATE_COMMON,
+        nullptr, IID_PPV_ARGS(dstArrayTex.GetAddressOf()))));
+    constexpr uint32_t kArraySlice0Mip2Word = 0xC0642002u;
+    constexpr uint32_t kArraySlice0Mip3Word = 0xC0642003u;
+    constexpr uint32_t kArraySlice1Mip2Word = 0xC0642102u;
+    constexpr uint32_t kArraySlice1Mip3Word = 0xC0642103u;
+    constexpr uint32_t kArrayCoarseSentinelWord = 0xC06421FFu;
+    CHECK(test_fixtures::SeedTextureSubresourceU32(queue, srcArrayTex.Get(), 0u, kArraySlice0Mip2Word));
+    CHECK(test_fixtures::SeedTextureSubresourceU32(queue, srcArrayTex.Get(), 1u, kArraySlice0Mip3Word));
+    CHECK(test_fixtures::SeedTextureSubresourceU32(queue, srcArrayTex.Get(), 2u, kArraySlice1Mip2Word));
+    CHECK(test_fixtures::SeedTextureSubresourceU32(queue, srcArrayTex.Get(), 3u, kArraySlice1Mip3Word));
+    CHECK(test_fixtures::SeedTextureSubresourceU32(queue, dstArrayTex.Get(), 1u, kArrayCoarseSentinelWord));
+    CHECK(test_fixtures::SeedTextureSubresourceU32(queue, dstArrayTex.Get(), 5u, kArrayCoarseSentinelWord));
+    CHECK(srv_backing::CopyOverlappingTextureMips(
+        *resolver, &device, srcArrayTex.Get(), 2u, dstArrayTex.Get(), 0u, 4u, 2u, false) == S_OK);
+    srv_backing::WaitForNeutralGrayIdle(&device);
+    CHECK(test_fixtures::VerifyTextureSubresourceU32(
+        queue, dstArrayTex.Get(), 2u, kArraySlice0Mip2Word, "array slice 0 global mip 2"));
+    CHECK(test_fixtures::VerifyTextureSubresourceU32(
+        queue, dstArrayTex.Get(), 3u, kArraySlice0Mip3Word, "array slice 0 global mip 3"));
+    CHECK(test_fixtures::VerifyTextureSubresourceU32(
+        queue, dstArrayTex.Get(), 6u, kArraySlice1Mip2Word, "array slice 1 global mip 2"));
+    CHECK(test_fixtures::VerifyTextureSubresourceU32(
+        queue, dstArrayTex.Get(), 7u, kArraySlice1Mip3Word, "array slice 1 global mip 3"));
+    CHECK(test_fixtures::VerifyTextureSubresourceU32(
+        queue, dstArrayTex.Get(), 1u, kArrayCoarseSentinelWord, "array slice 0 coarse preserved"));
+    CHECK(test_fixtures::VerifyTextureSubresourceU32(
+        queue, dstArrayTex.Get(), 5u, kArrayCoarseSentinelWord, "array slice 1 coarse preserved"));
+
+    // R64(b) volume: TEXTURE3D has one subresource per mip (all depth in the
+    // copy box) and isVolume forces effSlices=1, so a slices argument above 1
+    // must not produce extra slice copies or device removal.
+    D3D12_RESOURCE_DESC volSrcDesc{};
+    volSrcDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    volSrcDesc.Width = 16ull;
+    volSrcDesc.Height = 16u;
+    volSrcDesc.DepthOrArraySize = 2u;
+    volSrcDesc.MipLevels = 3u;
+    volSrcDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    volSrcDesc.SampleDesc = {1u, 0u};
+    volSrcDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    D3D12_RESOURCE_DESC volDstDesc = volSrcDesc;
+    volDstDesc.Width = 32ull;
+    volDstDesc.Height = 32u;
+    volDstDesc.DepthOrArraySize = 4u;
+    volDstDesc.MipLevels = 4u;
+    ComPtr<ID3D12Resource> volSrcTex, volDstTex;
+    CHECK(SUCCEEDED(device.CreateCommittedResource(
+        &defaultHeap, D3D12_HEAP_FLAG_NONE, &volSrcDesc, D3D12_RESOURCE_STATE_COMMON,
+        nullptr, IID_PPV_ARGS(volSrcTex.GetAddressOf()))));
+    CHECK(SUCCEEDED(device.CreateCommittedResource(
+        &defaultHeap, D3D12_HEAP_FLAG_NONE, &volDstDesc, D3D12_RESOURCE_STATE_COMMON,
+        nullptr, IID_PPV_ARGS(volDstTex.GetAddressOf()))));
+    constexpr uint32_t kVolGlobalMip1Word = 0xC0643001u;
+    constexpr uint32_t kVolGlobalMip2Word = 0xC0643002u;
+    constexpr uint32_t kVolGlobalMip3Word = 0xC0643003u;
+    constexpr uint32_t kVolCoarseSentinelWord = 0xC06430FFu;
+    CHECK(test_fixtures::SeedTextureSubresourceU32(queue, volSrcTex.Get(), 0u, kVolGlobalMip1Word));
+    CHECK(test_fixtures::SeedTextureSubresourceU32(queue, volSrcTex.Get(), 1u, kVolGlobalMip2Word));
+    CHECK(test_fixtures::SeedTextureSubresourceU32(queue, volSrcTex.Get(), 2u, kVolGlobalMip3Word));
+    CHECK(test_fixtures::SeedTextureSubresourceU32(queue, volDstTex.Get(), 0u, kVolCoarseSentinelWord));
+    CHECK(srv_backing::CopyOverlappingTextureMips(
+        *resolver, &device, volSrcTex.Get(), 1u, volDstTex.Get(), 0u, 4u, 1u, true) == S_OK);
+    srv_backing::WaitForNeutralGrayIdle(&device);
+    CHECK(test_fixtures::VerifyTextureSubresourceU32(
+        queue, volDstTex.Get(), 1u, kVolGlobalMip1Word, "volume global mip 1"));
+    CHECK(test_fixtures::VerifyTextureSubresourceU32(
+        queue, volDstTex.Get(), 2u, kVolGlobalMip2Word, "volume global mip 2"));
+    CHECK(test_fixtures::VerifyTextureSubresourceU32(
+        queue, volDstTex.Get(), 3u, kVolGlobalMip3Word, "volume global mip 3"));
+    CHECK(test_fixtures::VerifyTextureSubresourceU32(
+        queue, volDstTex.Get(), 0u, kVolCoarseSentinelWord, "volume coarse mip preserved"));
+    CHECK(test_fixtures::SeedTextureSubresourceU32(queue, volDstTex.Get(), 1u, kVolCoarseSentinelWord));
+    CHECK(srv_backing::CopyOverlappingTextureMips(
+        *resolver, &device, volSrcTex.Get(), 1u, volDstTex.Get(), 0u, 4u, 7u, true) == S_OK);
+    srv_backing::WaitForNeutralGrayIdle(&device);
+    CHECK(device.GetDeviceRemovedReason() == S_OK);
+    CHECK(test_fixtures::VerifyTextureSubresourceU32(
+        queue, volDstTex.Get(), 1u, kVolGlobalMip1Word, "volume slices ignored global mip 1"));
+    CHECK(test_fixtures::VerifyTextureSubresourceU32(
+        queue, volDstTex.Get(), 0u, kVolCoarseSentinelWord, "volume slices ignored coarse preserved"));
+
+    // R64(c) resolver-layer S_FALSE fallback. A tiled 256x256 RGBA8 texture is
+    // first materialized with only the packed mip tail committed, so the
+    // resolver allocates it mip-clamped and marks it uploaded. Committing and
+    // refilling every mip with distinct words then makes the next demand materialization run
+    // TryUpgradeClampedTexture; the one-shot seam reports S_FALSE for the
+    // overlap copy, so the upgraded texture must come from the full-upload
+    // fallback. All assertions read back GPU subresources.
+    {
+        const auto upgradeDesc = test_fixtures::Texture2DDesc(
+            256ull, 256u, DXGI_FORMAT_R8G8B8A8_UNORM, 9u, 1u,
+            D3D12_RESOURCE_FLAG_NONE, D3D12_TEXTURE_LAYOUT_UNKNOWN);
+        ScarlettTextureLayout upgradeLayout{};
+        CHECK(ComputeScarlettTextureLayout(upgradeDesc, upgradeLayout) == S_OK);
+        CHECK(upgradeLayout.pattern2d != nullptr && upgradeLayout.mipLevels == 9u &&
+              upgradeLayout.firstTailMip > 0u && upgradeLayout.firstTailMip < upgradeLayout.mipLevels);
+        const size_t upgradeAllocBytes = (upgradeLayout.totalSizeBytes + 65535ull) & ~size_t{65535ull};
+        const size_t tailCommitBytes = (upgradeLayout.MinResidentBytes() + 65535ull) & ~size_t{65535ull};
+        CHECK(tailCommitBytes > 0u && tailCommitBytes < upgradeAllocBytes);
+        test_fixtures::ScopedVirtualAlloc upgradeAlloc;
+        CHECK(upgradeAlloc.Allocate(upgradeAllocBytes, MEM_RESERVE, PAGE_NOACCESS));
+        CHECK(::VirtualAlloc(upgradeAlloc.Get(), tailCommitBytes, MEM_COMMIT, PAGE_READWRITE) != nullptr);
+        constexpr std::array<uint32_t, 9u> kUpgradeMipWords{
+            0xC0644000u, 0xC0644001u, 0xC0644002u, 0xC0644003u, 0xC0644004u,
+            0xC0644005u, 0xC0644006u, 0xC0644007u, 0xC0644008u};
+        // Distinct post-commit words: if the overlap GPU copy ran instead of
+        // the forced fallback, the upgraded overlap mips would still hold the
+        // initial words below, so new-word readback proves the CPU fallback.
+        constexpr std::array<uint32_t, 9u> kUpgradedMipWords{
+            0xC0645000u, 0xC0645001u, 0xC0645002u, 0xC0645003u, 0xC0645004u,
+            0xC0645005u, 0xC0645006u, 0xC0645007u, 0xC0645008u};
+        const auto fillPackedMip = [&](UINT mip, uint32_t word) -> bool {
+            const size_t offset = upgradeLayout.mips[mip].offsetBytes;
+            const size_t bytes = upgradeLayout.SubresourceBytes(upgradeLayout.mips[mip]);
+            if (bytes == 0u || (bytes % sizeof(uint32_t)) != 0u ||
+                offset > upgradeLayout.totalSizeBytes || bytes > upgradeLayout.totalSizeBytes - offset) {
+                return false;
+            }
+            std::fill_n(reinterpret_cast<uint32_t*>(upgradeAlloc.StdBytes() + offset),
+                bytes / sizeof(uint32_t), word);
+            return true;
+        };
+        for (UINT mip = upgradeLayout.firstTailMip; mip < upgradeLayout.mipLevels; ++mip) {
+            CHECK(fillPackedMip(mip, kUpgradeMipWords[mip]));
+        }
+        auto upgradeUploader = ScarlettUmaUploader::Create(&device);
+        CHECK(upgradeUploader);
+        resolver->SetTextureUploader(&ScarlettUmaUploader::UploadTextureCallback, upgradeUploader.get());
+        ScarlettSrvBackingResolver::DeferredUmaTextureDesc deferred{};
+        deferred.isDeferred = true;
+        deferred.titleAddr = upgradeAlloc.Address();
+        deferred.backingBytes = static_cast<UINT64>(upgradeLayout.totalSizeBytes);
+        deferred.scarlettDesc = upgradeDesc;
+        deferred.createFmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+        deferred.viewFmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+        deferred.expectedDim = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        deferred.viewDim = D3D12_SRV_DIMENSION_TEXTURE2D;
+        deferred.width = 256u;
+        deferred.height = 256u;
+        deferred.depthOrArray = 1u;
+        deferred.mipLevels = 9u;
+        deferred.srvMipLevels = 9u;
+        ComPtr<ID3D12Resource> clampedTex;
+        CHECK(SUCCEEDED(resolver->MaterializeDeferredUmaTextureAndUpload(deferred, clampedTex)) && clampedTex);
+        srv_backing::UmaTextureCoherencyEntry beforeUpgrade{};
+        CHECK(srv_backing::UmaTextureCoherencyCache::Instance().Lookup(clampedTex.Get(), beforeUpgrade));
+        const UINT initialAllocatedMip = beforeUpgrade.allocatedBaseMip;
+        // uploaded must hold for overlap-copy eligibility; later checks prove
+        // the seam path rather than the natural not-uploaded bypass.
+        CHECK(beforeUpgrade.uploaded && initialAllocatedMip > 0u &&
+              initialAllocatedMip < upgradeLayout.mipLevels);
+        CHECK(clampedTex->GetDesc().MipLevels == upgradeLayout.mipLevels - initialAllocatedMip);
+        CHECK(test_fixtures::VerifyTextureSubresourceU32(
+            queue, clampedTex.Get(), 0u, kUpgradeMipWords[initialAllocatedMip],
+            "clamped backing first resident mip"));
+
+        CHECK(::VirtualAlloc(upgradeAlloc.Bytes() + tailCommitBytes,
+            upgradeAllocBytes - tailCommitBytes, MEM_COMMIT, PAGE_READWRITE) != nullptr);
+        for (UINT mip = 0u; mip < upgradeLayout.mipLevels; ++mip) {
+            CHECK(fillPackedMip(mip, kUpgradedMipWords[mip]));
+        }
+        auto& upgradeRecency = srv_backing::UmaTextureRecencyTracker::Instance();
+        upgradeRecency.UpdateCurrentFrame(upgradeRecency.CurrentFrame() + 8ull);
+        srv_backing::ArmNextClampedUpgradeOverlapCopyFalseForTest();
+        const auto disarmUpgrade = test_fixtures::MakeScopeExit([]() noexcept {
+            srv_backing::DisarmClampedUpgradeOverlapCopyFalseForTest();
+        });
+        ComPtr<ID3D12Resource> upgradedTex;
+        CHECK(SUCCEEDED(resolver->MaterializeDeferredUmaTextureAndUpload(deferred, upgradedTex)) && upgradedTex);
+        srv_backing::DisarmClampedUpgradeOverlapCopyFalseForTest();
+        CHECK(upgradedTex.Get() != clampedTex.Get());
+        CHECK(upgradedTex->GetDesc().MipLevels == upgradeLayout.mipLevels &&
+              upgradedTex->GetDesc().Width == 256ull);
+        srv_backing::UmaTextureCoherencyEntry afterUpgrade{};
+        CHECK(srv_backing::UmaTextureCoherencyCache::Instance().Lookup(upgradedTex.Get(), afterUpgrade) &&
+              afterUpgrade.allocatedBaseMip == 0u && afterUpgrade.uploaded);
+        CHECK(test_fixtures::VerifyTextureSubresourceU32(
+            queue, upgradedTex.Get(), 0u, kUpgradedMipWords[0], "fallback full upload fine mip 0"));
+        CHECK(test_fixtures::VerifyTextureSubresourceU32(
+            queue, upgradedTex.Get(), 1u, kUpgradedMipWords[1], "fallback full upload fine mip 1"));
+        CHECK(test_fixtures::VerifyTextureSubresourceU32(
+            queue, upgradedTex.Get(), initialAllocatedMip, kUpgradedMipWords[initialAllocatedMip],
+            "fallback full upload former overlap mip"));
+        CHECK(test_fixtures::VerifyTextureSubresourceU32(
+            queue, upgradedTex.Get(), upgradeLayout.mipLevels - 1u,
+            kUpgradedMipWords[upgradeLayout.mipLevels - 1u], "fallback full upload coarsest mip"));
+        CHECK(test_fixtures::VerifyTextureSubresourceU32(
+            queue, clampedTex.Get(), 0u, kUpgradeMipWords[initialAllocatedMip],
+            "old clamped backing preserved first mip"));
+        CHECK(test_fixtures::VerifyTextureSubresourceU32(
+            queue, clampedTex.Get(), upgradeLayout.mipLevels - initialAllocatedMip - 1u,
+            kUpgradeMipWords[upgradeLayout.mipLevels - 1u], "old clamped backing preserved coarsest mip"));
+        resolver->Clear();
+        srv_backing::PlacedUmaTextureHeapPool::Instance().ReleaseForDevice(&device);
+    }
     std::puts("PASS: real-GPU mip overlap copy hit global mips [2..4), preserved coarse mip, S_FALSE queued nothing");
+    std::puts("PASS: R64 shrink, array-slice, volume, and resolver S_FALSE fallback full upload verified by GPU readback");
     return true;
 }
 
@@ -5546,12 +5785,155 @@ bool RunPlacedHeapFreeCreditOracle(ID3D12Device& device) {
     return true;
 }
 
+// R40: creating a new placed parent heap calls MayGrowStreamedHeaps(0), whose
+// RefreshMemoryInfoImpl(false) poll is gated by frame index and the 50 ms DXGI
+// interval. The custom provider call count plus the budget look counters are
+// the live observable record of that cadence. Heap reuse must not poll through
+// the pool, an over-target sample must reject growth admission, and an
+// independent committed texture must not consume streamed heap slack.
+bool RunPlacedHeapGrowthRefreshOracle(ID3D12Device& device) {
+    auto& pool = srv_backing::PlacedUmaTextureHeapPool::Instance();
+    pool.ReleaseForDevice(&device);
+    CHECK(pool.LiveHeapCapacityBytes() == 0ull);
+    const auto prior = ScarlettVramBudget::GetPrimaryInstance();
+    struct ProviderState {
+        UINT64 usage = 0ull;
+        UINT64 calls = 0ull;
+    };
+    ProviderState providerState{};
+    const auto budget = std::make_shared<ScarlettVramBudget>();
+    CHECK(budget->Account());
+    ScarlettVramBudget::AdapterMemoryConfig config{};
+    config.memoryProvider = {
+        +[](void* ctx, bool, ScarlettVramBudget::DxgiVideoMemorySample& sample) noexcept {
+            auto* state = static_cast<ProviderState*>(ctx);
+            ++state->calls;
+            sample.localValid = true;
+            sample.localBudgetBytes = 8ull * ScarlettVramBudget::kGiB;
+            sample.localUsageBytes = state->usage;
+            return true;
+        },
+        &providerState};
+    budget->Initialize(config);
+    ScarlettVramBudget::SetPrimaryInstance(budget);
+    std::vector<ComPtr<ID3D12Resource>> placed;
+    ComPtr<ID3D12Resource> committed;
+    const auto cleanup = test_fixtures::MakeScopeExit([&]() noexcept {
+        placed.clear();
+        committed.Reset();
+        pool.ReleaseForDevice(&device);
+        ScarlettVramBudget::SetPrimaryInstance(prior);
+    });
+
+    auto desc = test_fixtures::Texture2DDesc(16ull, 16u, DXGI_FORMAT_R8G8B8A8_UNORM);
+    desc.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    const auto allocation = device.GetResourceAllocationInfo(0u, 1u, &desc);
+    CHECK(allocation.Alignment == D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT &&
+          allocation.SizeInBytes != 0ull && allocation.SizeInBytes != UINT64_MAX);
+    const auto createPlaced = [&]() -> bool {
+        ComPtr<ID3D12Resource> tex;
+        UINT64 span = 0ull;
+        CHECK(pool.TryCreatePlacedTexture(&device, desc, tex, &allocation, nullptr, &span) == S_OK && tex);
+        placed.push_back(std::move(tex));
+        return true;
+    };
+
+    // New parent heap on a fresh frame: exactly one DXGI poll for the creation.
+    budget->BeginFrame(10ull);
+    const UINT64 callsBeforeCreate = providerState.calls;
+    const UINT64 looksBeforeCreate = budget->SnapshotEventCounters(false).looks;
+    CHECK(createPlaced());
+    CHECK(providerState.calls == callsBeforeCreate + 1ull);
+    CHECK(budget->SnapshotEventCounters(false).looks == looksBeforeCreate + 1ull);
+    CHECK(budget->SnapshotPhysicalAccount().streamedHeapTotalBytes ==
+          srv_backing::kPlacedUmaPoolHeapBytes);
+
+    // Same frame inside the 50 ms interval: the published sample is reused,
+    // and reuse of the existing heap does not poll through the pool either.
+    const UINT64 callsBeforeSameFrame = providerState.calls;
+    CHECK(budget->MayGrowStreamedHeaps(0ull));
+    CHECK(providerState.calls == callsBeforeSameFrame);
+    CHECK(createPlaced());
+    CHECK(providerState.calls == callsBeforeSameFrame);
+
+    // New frame: heap reuse still does not poll through the pool, while a
+    // direct MayGrowStreamedHeaps(0) polls exactly once for the new frame.
+    budget->BeginFrame(11ull);
+    const UINT64 callsBeforeReuse = providerState.calls;
+    CHECK(createPlaced());
+    CHECK(providerState.calls == callsBeforeReuse);
+    CHECK(budget->MayGrowStreamedHeaps(0ull));
+    CHECK(providerState.calls == callsBeforeReuse + 1ull);
+
+    // Same frame after the 50 ms interval: the load-screen cadence polls
+    // again, and an immediate repeat is suppressed by the refreshed sample.
+    Sleep(75u);
+    const UINT64 callsBeforeDelayed = providerState.calls;
+    CHECK(budget->MayGrowStreamedHeaps(0ull));
+    CHECK(providerState.calls == callsBeforeDelayed + 1ull);
+    CHECK(budget->MayGrowStreamedHeaps(0ull));
+    CHECK(providerState.calls == callsBeforeDelayed + 1ull);
+
+    // Over-target sample: growth admission is rejected and the pressure
+    // counters record the over-target look.
+    const UINT64 targetBytes = budget->QueryCardFigures(false).TargetBytes();
+    CHECK(targetBytes > 0ull);
+    providerState.usage = targetBytes + 64ull * ScarlettVramBudget::kMiB;
+    budget->BeginFrame(12ull);
+    const UINT64 callsBeforePressure = providerState.calls;
+    const auto countersBeforePressure = budget->SnapshotEventCounters(false);
+    CHECK(!budget->MayGrowStreamedHeaps(0ull));
+    CHECK(providerState.calls == callsBeforePressure + 1ull);
+    const auto countersAfterPressure = budget->SnapshotEventCounters(false);
+    CHECK(countersAfterPressure.looks == countersBeforePressure.looks + 1ull &&
+          countersAfterPressure.looksOverTarget == countersBeforePressure.looksOverTarget + 1ull);
+    CHECK(budget->QueryCardFigures(false).IsOverTarget());
+
+    // Boundary: usage exactly at target admits zero growth and rejects 1 byte.
+    providerState.usage = targetBytes;
+    budget->BeginFrame(13ull);
+    CHECK(budget->MayGrowStreamedHeaps(0ull));
+    CHECK(!budget->MayGrowStreamedHeaps(1ull));
+
+    // Independent committed control: creation charges no streamed heap pool,
+    // and its logical SRV registration does not consume heap slack.
+    using physical_budget::PhysicalMemoryPlace;
+    using physical_budget::PhysicalMemoryPool;
+    const auto beforeCommitted = budget->SnapshotPhysicalAccount();
+    const D3D12_HEAP_PROPERTIES heap{
+        D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    CHECK(SUCCEEDED(device.CreateCommittedResource(
+        &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+        IID_PPV_ARGS(committed.GetAddressOf()))));
+    CHECK(committed);
+    const UINT64 committedBytes = device.GetResourceAllocationInfo(0u, 1u, &desc).SizeInBytes;
+    const auto afterCommitted = budget->SnapshotPhysicalAccount();
+    CHECK(afterCommitted.streamedHeapTotalBytes == beforeCommitted.streamedHeapTotalBytes &&
+          afterCommitted.streamedHeapTakenBytes == beforeCommitted.streamedHeapTakenBytes &&
+          afterCommitted.streamedHeapFreeBytes == beforeCommitted.streamedHeapFreeBytes);
+    budget->RecordSrvTextureAlloc(committedBytes);
+    const auto logicalOnly = budget->SnapshotPhysicalAccount();
+    CHECK(logicalOnly.PoolBytes(PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card) ==
+              beforeCommitted.PoolBytes(PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card) + committedBytes &&
+          logicalOnly.streamedHeapTakenBytes == beforeCommitted.streamedHeapTakenBytes &&
+          logicalOnly.streamedHeapFreeBytes == beforeCommitted.streamedHeapFreeBytes);
+
+    placed.clear();
+    committed.Reset();
+    budget->RecordSrvTextureFree(committedBytes);
+    pool.ReleaseForDevice(&device);
+    CHECK(budget->SnapshotPhysicalAccount().streamedHeapTotalBytes == 0ull);
+    std::puts("PASS: R40 placed heap creation polls once per frame/50ms gate, over-target rejects, committed stays out of streamed heap accounting");
+    return true;
+}
+
 // Historical R24: Unified PlacedUmaTextureHeapPool 4K/64K placement & empty-spare trim.
 bool RunPlacedTextureHeapPoolOracle(ID3D12Device& device) {
     auto& pool = srv_backing::PlacedUmaTextureHeapPool::Instance();
     pool.ReleaseForDevice(&device);
     CHECK(pool.LiveHeapCapacityBytes() == 0ull);
     CHECK(RunPlacedHeapFreeCreditOracle(device));
+    CHECK(RunPlacedHeapGrowthRefreshOracle(device));
 
     // 1. Small 16x16 RGBA8 textures: verify 4 KiB small placement into unified 16 MiB Small4K heap.
     const D3D12_RESOURCE_DESC smallDesc = test_fixtures::Texture2DDesc(
@@ -5642,6 +6024,151 @@ bool RunPlacedTextureHeapPoolOracle(ID3D12Device& device) {
     return true;
 }
 
+// R71: native pressure boundary for the lossless kept cache. Dead-VA detach
+// first parks textures in kept under a zero-usage sample, then the custom
+// provider sample is pushed over the unified target and published with a
+// forced RefreshMemoryInfo(true). The live trim decision must drop exactly
+// the kept bytes, release the idle placed spare heap through the trim path,
+// and record the drop in the budget event counters. In a process launched
+// with PC_COMPAT_KEPT_MIPS_MB=0 the zero cap is the production semantic, so
+// this phase is skipped and the caller branch asserts the zero decision.
+bool RunKeptCacheNativePressureOracle(ID3D12Device& device) {
+    wchar_t overrideValue[4]{};
+    if (GetEnvironmentVariableW(L"PC_COMPAT_KEPT_MIPS_MB", overrideValue, 4u) == 1u &&
+        overrideValue[0] == L'0') {
+        std::puts("[R71] zero kept override process: native-pressure phase skipped, zero-cap decision asserted by caller");
+        return true;
+    }
+    constexpr UINT64 kTexBytes = 1024ull * 1024ull;
+    constexpr UINT kCount = 4u;
+    std::array<test_fixtures::ScopedVirtualAlloc, kCount> allocs;
+    for (UINT i = 0u; i < kCount; ++i) {
+        CHECK(allocs[i].Allocate(static_cast<SIZE_T>(kTexBytes), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        std::memset(allocs[i].Get(), static_cast<int>(0x40u + i), static_cast<SIZE_T>(kTexBytes));
+    }
+    const auto prior = ScarlettVramBudget::GetPrimaryInstance();
+    struct ProviderState {
+        UINT64 usage = 0ull;
+        UINT64 calls = 0ull;
+    };
+    ProviderState providerState{};
+    const auto budget = std::make_shared<ScarlettVramBudget>();
+    CHECK(budget->Account());
+    ScarlettVramBudget::AdapterMemoryConfig config{};
+    config.memoryProvider = {
+        +[](void* ctx, bool, ScarlettVramBudget::DxgiVideoMemorySample& sample) noexcept {
+            auto* state = static_cast<ProviderState*>(ctx);
+            ++state->calls;
+            sample.localValid = true;
+            sample.localBudgetBytes = 8ull * ScarlettVramBudget::kGiB;
+            sample.localUsageBytes = state->usage;
+            return true;
+        },
+        &providerState};
+    budget->Initialize(config);
+    budget->BeginFrame(1ull);
+    ScarlettVramBudget::SetPrimaryInstance(budget);
+
+    auto reg = ScarlettResourceAddressRegistry::Create();
+    CHECK(reg != nullptr);
+    auto resolver = ScarlettSrvBackingResolver::Create(&device, reg);
+    CHECK(resolver != nullptr);
+    auto& pool = srv_backing::PlacedUmaTextureHeapPool::Instance();
+    // Detach any heap registered by the enclosing case so capacity and free
+    // byte observations below describe only this phase's placed heap. The
+    // enclosing bindings keep their native resources through heap leases.
+    pool.ReleaseForDevice(&device);
+    const auto cleanup = test_fixtures::MakeScopeExit([&]() noexcept {
+        if (resolver) resolver->Clear();
+        pool.ReleaseForDevice(&device);
+        ScarlettVramBudget::SetPrimaryInstance(prior);
+    });
+    resolver->SetVramBudget(budget);
+    resolver->SetTextureUploader(
+        [](void*, ID3D12Device&, ID3D12Resource&, const D3D12_RESOURCE_DESC&, const void*) noexcept -> HRESULT {
+            return S_OK;
+        },
+        nullptr);
+
+    auto& recency = srv_backing::UmaTextureRecencyTracker::Instance();
+    const UINT64 touchedFrame = recency.CurrentFrame() + 4ull;
+    recency.UpdateCurrentFrame(touchedFrame);
+    std::array<ID3D12Resource*, kCount> natives{};
+    for (UINT i = 0u; i < kCount; ++i) {
+        ScarlettSrvBackingResolver::DeferredUmaTextureDesc d{};
+        d.isDeferred = true;
+        d.titleAddr = allocs[i].Address();
+        d.backingBytes = kTexBytes;
+        d.scarlettDesc = test_fixtures::Texture2DDesc(
+            512ull, 512u, DXGI_FORMAT_R8G8B8A8_UNORM, 1u, 1u,
+            D3D12_RESOURCE_FLAG_NONE, D3D12_TEXTURE_LAYOUT_ROW_MAJOR);
+        d.createFmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+        d.viewFmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+        d.expectedDim = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        d.viewDim = D3D12_SRV_DIMENSION_TEXTURE2D;
+        d.width = 512u;
+        d.height = 512u;
+        d.depthOrArray = 1u;
+        d.mipLevels = 1u;
+        d.srvMipLevels = 1u;
+        ComPtr<ID3D12Resource> tex;
+        CHECK(SUCCEEDED(resolver->MaterializeDeferredUmaTextureAndUpload(d, tex)) && tex != nullptr);
+        natives[i] = tex.Get();
+    }
+    // The resolver owns the native resources now; dropping the test handles
+    // lets a later kept drop destroy them and free their placed spans.
+    const auto hasBinding = [&](UINT i) {
+        ScarlettSrvBackingResolver::UmaTextureMeta entry{};
+        return resolver->ResolveUmaTextureByNative(natives[i], entry) &&
+            entry.titleAddress == allocs[i].Address();
+    };
+    for (UINT i = 0u; i < kCount; ++i) CHECK(hasBinding(i));
+
+    for (UINT i = 0u; i < kCount; ++i) {
+        CHECK(VirtualFree(allocs[i].Get(), static_cast<SIZE_T>(kTexBytes), MEM_DECOMMIT));
+    }
+    recency.UpdateCurrentFrame(touchedFrame + 8ull);
+    const UINT64 liveBeforeDetach = resolver->LiveUmaTextureBytes();
+    CHECK(liveBeforeDetach >= kCount * kTexBytes);
+    (void)resolver->TrimTextureCacheToTotalBudget(UINT64_MAX);
+    const UINT64 keptBefore = resolver->KeptTextureBytes();
+    CHECK(keptBefore > 0ull && resolver->LiveUmaTextureBytes() < liveBeforeDetach);
+    for (UINT i = 0u; i < kCount; ++i) CHECK(!hasBinding(i));
+    CHECK(pool.LiveHeapCapacityBytes() > 0ull);
+    CHECK(budget->SnapshotPhysicalAccount().keptCacheBytes == keptBefore);
+
+    // Age the kept entries past the BudgetMaintenance safe-drop age so the
+    // pressured trim releases them immediately in the trim call itself.
+    recency.UpdateCurrentFrame(touchedFrame + 16ull);
+    const UINT64 targetBytes = budget->QueryCardFigures(false).TargetBytes();
+    CHECK(targetBytes > 0ull);
+    providerState.usage = targetBytes + 64ull * ScarlettVramBudget::kMiB;
+    const UINT64 callsBeforeForced = providerState.calls;
+    const UINT64 looksBeforeForced = budget->SnapshotEventCounters(false).looks;
+    CHECK(budget->RefreshMemoryInfo(true));
+    CHECK(providerState.calls == callsBeforeForced + 1ull);
+    CHECK(budget->SnapshotEventCounters(false).looks == looksBeforeForced + 1ull);
+    const auto pressuredStats = budget->SnapshotStats();
+    CHECK(pressuredStats.dxgiLocalUsageBytes == providerState.usage &&
+          pressuredStats.targetL1Bytes == targetBytes);
+    const auto dec = budget->ComputeKeptCacheTrimDecision(keptBefore, pool.LiveHeapFreeBytes());
+    CHECK(dec.shouldTrimKept && dec.targetKeptBytes == 0ull &&
+          dec.totalDropBytes == keptBefore && dec.shouldReleaseEmptySubHeaps);
+    const auto dropsBefore = budget->SnapshotEventCounters(false);
+    const UINT64 trimmed = resolver->TrimTextureCacheToTotalBudget(UINT64_MAX);
+    CHECK(trimmed == keptBefore);
+    CHECK(resolver->KeptTextureBytes() == 0ull);
+    const auto dropsAfter = budget->SnapshotEventCounters(false);
+    CHECK(dropsAfter.keptDroppedBytes == dropsBefore.keptDroppedBytes + keptBefore &&
+          dropsAfter.keptDroppedCount > dropsBefore.keptDroppedCount);
+    CHECK(budget->SnapshotPhysicalAccount().keptCacheBytes == 0ull);
+    CHECK(pool.LiveHeapCapacityBytes() == 0ull);
+    std::printf("[R71] kept=%llu pressured trim=%llu, provider calls %llu->%llu, heap capacity now 0\n",
+        keptBefore, trimmed, callsBeforeForced, providerState.calls);
+    std::puts("PASS: R71 native kept-cache pressure decision trims kept bytes, releases idle spare heap, forced refresh published over-target sample");
+    return true;
+}
+
 // Historical R25: Lossless kept-only texture cache & dead-VA detach (P0-M2, zero forced live evictions).
 bool RunLosslessKeptTextureCacheOracle(ID3D12Device& device) {
     constexpr UINT64 kTexBytes = 1024ull * 1024ull; // 512x512 RGBA8 = 1 MiB
@@ -5724,6 +6251,9 @@ bool RunLosslessKeptTextureCacheOracle(ID3D12Device& device) {
         config.dedicatedVideoMemoryBytes = 8ull * ScarlettVramBudget::kGiB;
         budget->Initialize(config);
         CHECK(budget->QueryCardFigures(false).valid && budget->ComputeKeptCacheLimitBytes() == 0ull);
+        const auto zeroDecision = budget->ComputeKeptCacheTrimDecision(3ull * 1024ull * 1024ull, 0ull);
+        CHECK(zeroDecision.keptCapBytes == 0ull && zeroDecision.targetKeptBytes == 0ull &&
+              zeroDecision.totalDropBytes == 3ull * 1024ull * 1024ull && zeroDecision.shouldTrimKept);
         resolver->SetVramBudget(budget);
         CHECK(resolver->KeptTextureBytes() == 0ull);
         recency.UpdateCurrentFrame(touchedFrame + 8ull);
@@ -5736,6 +6266,7 @@ bool RunLosslessKeptTextureCacheOracle(ID3D12Device& device) {
         std::puts("[H07] explicit zero kept cap stays zero after a normal detach with budget headroom");
     }
 
+    CHECK(RunKeptCacheNativePressureOracle(device));
     std::puts("PASS: lossless kept-only texture cache & dead-VA detach oracle verified (0 forced live evictions)");
     return true;
 }
@@ -6448,7 +6979,7 @@ std::vector<CaseSpec> BuildCaseRegistry()
         "HDR twin cache unlinks only when the last title wrapper sharing one native source is released",
         [](ID3D12Device& dev) { return RunAliasTwinLastOwnerUnlinkOracle(dev); }, "texture-alias,lifetime"));
     cases.push_back(makeGpu("mip-overlap-copy",
-        "Real-GPU mip overlap copy hit, coarse-mip preservation, and S_FALSE no-queue guards",
+        "Real-GPU mip overlap copy growth/shrink, array & volume slices, coarse preservation, S_FALSE guards, resolver fallback full upload",
         [](ID3D12Device& dev) { return RunMipOverlapCopyGpuOracle(dev); }, "texture-alias,gpu-readback"));
     cases.push_back(makeGpu("reserved-buffer", "Reserved tiled buffer alias oracle",
         [](ID3D12Device& dev) { return RunReservedBufferAliasOracle(dev); }));

@@ -26,6 +26,17 @@ inline DXGI_FORMAT ResolveNeutralGraySemanticHint(DXGI_FORMAT viewFmt, DXGI_FORM
     return srv_backing::TranslateScarlettSrvFormat(scarlettResFmt);
 }
 
+// One-shot test seam state for ArmNextClampedUpgradeOverlapCopyFalseForTest.
+// Default disarmed; consumed only inside TryUpgradeClampedTexture when the
+// overlap copy is otherwise eligible, so production behavior is unchanged
+// unless a test explicitly arms it.
+inline std::atomic<bool> g_forcedClampedUpgradeOverlapCopyFalse{false};
+
+inline bool ConsumeForcedClampedUpgradeOverlapCopyFalse() noexcept
+{
+    return g_forcedClampedUpgradeOverlapCopyFalse.exchange(false, std::memory_order_acq_rel);
+}
+
 struct ForeignTextureProbeCtx {
     const ScarlettResourceAddressRegistry* registry = nullptr;
     UINT64 ownerBaseVa = 0ull;
@@ -229,6 +240,16 @@ inline HRESULT UploadUmaTextureAtBaseMip(
 } // namespace
 
 namespace srv_backing {
+
+void ArmNextClampedUpgradeOverlapCopyFalseForTest() noexcept
+{
+    g_forcedClampedUpgradeOverlapCopyFalse.store(true, std::memory_order_release);
+}
+
+void DisarmClampedUpgradeOverlapCopyFalseForTest() noexcept
+{
+    g_forcedClampedUpgradeOverlapCopyFalse.store(false, std::memory_order_release);
+}
 
 struct UmaTextureLifecycleHelper {
     static UmaTextureLookupKey MakeLookupKey(
@@ -444,10 +465,14 @@ struct UmaTextureLifecycleHelper {
 
             HRESULT upHr = E_FAIL;
             if (canGpuCopyOverlap) {
-                const HRESULT copyHr = CopyOverlappingTextureMips(
-                    self, self.device_.Get(), req.oldResource, req.cohEntry.allocatedBaseMip,
-                    upgradedTex.Get(), req.newBaseMip, req.effectiveMips,
-                    req.fullLayout.slices, req.fullLayout.volume);
+                // The one-shot test seam reports the same S_FALSE as a no-queue
+                // guard, so the full-upload fallback below runs unchanged.
+                const HRESULT copyHr = ConsumeForcedClampedUpgradeOverlapCopyFalse()
+                    ? S_FALSE
+                    : CopyOverlappingTextureMips(
+                          self, self.device_.Get(), req.oldResource, req.cohEntry.allocatedBaseMip,
+                          upgradedTex.Get(), req.newBaseMip, req.effectiveMips,
+                          req.fullLayout.slices, req.fullLayout.volume);
                 // S_FALSE means no copy was queued. The full CPU upload below
                 // must initialize the overlap as well as any newly resident mips.
                 if (copyHr == S_OK) {

@@ -1091,6 +1091,14 @@ void RecordTex1dTraceSample(
     UINT resolvedLayout,
     HRESULT hr) noexcept;
 
+// One-shot test seam for the clamped-upgrade overlap copy. When armed, the next
+// eligible TryUpgradeClampedTexture decision reports S_FALSE instead of queueing
+// CopyOverlappingTextureMips, so the existing full-upload fallback runs unchanged.
+// The arm is consumed by that single decision, is inert by default in production,
+// and Disarm clears a still-pending arm without any other effect.
+void ArmNextClampedUpgradeOverlapCopyFalseForTest() noexcept;
+void DisarmClampedUpgradeOverlapCopyFalseForTest() noexcept;
+
 // Queue overlapping subresources asynchronously. S_FALSE means no copy was queued.
 HRESULT CopyOverlappingTextureMips(
     const ScarlettSrvBackingResolver& ownerResolver,
