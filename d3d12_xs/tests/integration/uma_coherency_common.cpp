@@ -244,6 +244,13 @@ void VirginRoGuardAlloc::Release() noexcept
     }
 }
 
+DirectQueueFixture::~DirectQueueFixture() noexcept
+{
+    if (device) {
+        pc_compat::d3d12_internal::ForgetUmaBufferPrologueDevice(device.Get());
+    }
+}
+
 bool DirectQueueFixture::Init() noexcept
 {
     if (!CreateOracleD3D12Device(device)) {
@@ -335,6 +342,9 @@ int MirroredHeapFixture::Init(
 
 MirroredHeapFixture::~MirroredHeapFixture() noexcept
 {
+    if (device) {
+        pc_compat::d3d12_internal::ForgetUmaBufferPrologueDevice(device.Get());
+    }
     if (bridge) {
         bridge->SetDeferredUmaTexMaterializeCallback(nullptr, nullptr);
         bridge->SetPendingRawMaterializeCallback(nullptr, nullptr);

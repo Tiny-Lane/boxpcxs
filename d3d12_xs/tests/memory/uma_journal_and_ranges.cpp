@@ -2319,6 +2319,9 @@ int RunUmaTableCacheRoSubsetAndAvx2()
         }
     }
 
+    // Raw-device fixture bypasses ScarlettDevice teardown; release process-global
+    // UMA prologue/staging references so later Debug Layer device creation works.
+    pc_compat::d3d12_internal::ForgetUmaBufferPrologueDevice(device.Get());
     std::puts("PASS: PHASE14 AVX2 WC hash, SimpleTableCache same-list skip, non-gap-merge, RO-split WB, and mixed hot/cold O(1) armed-subset skip verified");
     return 0;
 }

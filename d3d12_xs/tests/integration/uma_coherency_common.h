@@ -267,6 +267,10 @@ struct DirectQueueFixture {
     Microsoft::WRL::ComPtr<ID3D12Fence> fence;
     UINT64 fenceVal = 0ull;
 
+    // Releases process-global UMA prologue/staging references to this device
+    // before the ComPtr members drop, mirroring ScarlettDevice teardown.
+    ~DirectQueueFixture() noexcept;
+
     bool Init() noexcept;
     bool WaitQueue() noexcept;
     bool CreateBuffer(

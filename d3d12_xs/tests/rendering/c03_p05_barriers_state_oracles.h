@@ -153,6 +153,9 @@ struct DebugGpuContext {
             infoQueue->PopStorageFilter();
             pushedFilter = false;
         }
+        if (device) {
+            pc_compat::d3d12_internal::ForgetUmaBufferPrologueDevice(device.Get());
+        }
         fence.Reset();
         allocator.Reset();
         queue.Reset();
