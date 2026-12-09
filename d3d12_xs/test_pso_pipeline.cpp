@@ -3267,6 +3267,8 @@ public:
     std::atomic<bool> failCreateLibrary{false};
     bool failSnapshotCreate = false;
     bool hideAdapterLuid = false;
+    HANDLE snapshotEntered = nullptr;
+    HANDLE snapshotContinue = nullptr;
     std::atomic<uint32_t> injectedFailures{0u};
     std::atomic<uint32_t> createLibraryCalls{0u};
 
@@ -3534,6 +3536,12 @@ public:
         const void* pLibraryBlob, SIZE_T BlobLength, REFIID riid, void** ppPipelineLibrary) override
     {
         createLibraryCalls.fetch_add(1u, std::memory_order_relaxed);
+        if (BlobLength != 0u && snapshotEntered) {
+            SetEvent(snapshotEntered);
+            if (WaitForSingleObject(snapshotContinue, 5000u) != WAIT_OBJECT_0) {
+                return E_ABORT;
+            }
+        }
         if ((BlobLength != 0u && failSnapshotCreate) ||
             failCreateLibrary.load(std::memory_order_acquire)) {
             if (ppPipelineLibrary) {
@@ -3932,6 +3940,72 @@ bool CheckDormantReopenFailureInjectionAndFallback(
                 "(hr=0x%08lX dormant=%u)\n",
                 static_cast<unsigned long>(recoverHr),
                 lib->IsPrimaryLibraryDormant() ? 1u : 0u);
+            return false;
+        }
+    }
+
+    // Part 4: Record a pending store while the library lock is held by
+    // a dormant snapshot load. A failed drain must leave it queued.
+    {
+        ComPtr<ID3D12Device1> innerDev1;
+        if (FAILED(device->QueryInterface(IID_PPV_ARGS(innerDev1.GetAddressOf())))) {
+            return false;
+        }
+        ComPtr<FailInjectingDevice1> failDev;
+        failDev.Attach(new FailInjectingDevice1(innerDev1));
+        TempDirGuard tempDir;
+        if (tempDir.path.empty()) {
+            return false;
+        }
+        auto lib = std::make_unique<TranslatedPipelineLibrary>(failDev.Get(), tempDir.path);
+        if (FAILED(lib->Status()) || lib->StorePipeline(kKeyA, realPso.Get()) != S_OK ||
+            lib->SaveIfDirty(/*force=*/true) != S_OK) {
+            return false;
+        }
+        lib->TrimIdleState(/*force=*/true);
+        if (!lib->IsPrimaryLibraryDormant()) {
+            return false;
+        }
+        using pc_compat::test_fixtures::ScopedHandle;
+        ScopedHandle entered(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+        ScopedHandle release(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+        if (!entered.Get() || !release.Get()) {
+            return false;
+        }
+        failDev->snapshotEntered = entered.Get();
+        failDev->snapshotContinue = release.Get();
+        failDev->failSnapshotCreate = true;
+        std::thread loadThread([&] {
+            ComPtr<ID3D12PipelineState> loaded;
+            (void)lib->TryLoadCompute(kKeyA, csDesc, IID_PPV_ARGS(loaded.GetAddressOf()));
+        });
+        const HRESULT queuedHr = WaitForSingleObject(entered.Get(), 5000u) == WAIT_OBJECT_0
+            ? lib->StorePipeline(kKeyB, realPso.Get()) : E_ABORT;
+        SetEvent(release.Get());
+        loadThread.join();
+        failDev->snapshotEntered = nullptr;
+        failDev->snapshotContinue = nullptr;
+        if (queuedHr != S_OK || lib->Telemetry().storedCount != 1u ||
+            lib->SaveIfDirty(/*force=*/true) != E_OUTOFMEMORY ||
+            lib->Telemetry().pendingStoreFailureCount != 1u ||
+            lib->Telemetry().storedCount != 1u) {
+            std::fprintf(stderr, "FAIL: pending PSO store failure was not retained and reported\n");
+            return false;
+        }
+        failDev->failSnapshotCreate = false;
+        if (lib->SaveIfDirty(/*force=*/true) != S_OK || lib->Telemetry().storedCount != 2u) {
+            std::fprintf(stderr, "FAIL: retained pending PSO store did not retry\n");
+            return false;
+        }
+        lib.reset();
+        TranslatedPipelineLibrary verifier(device, tempDir.path);
+        ComPtr<ID3D12PipelineState> diskA;
+        ComPtr<ID3D12PipelineState> diskB;
+        if (FAILED(verifier.Status()) ||
+            verifier.TryLoadCompute(kKeyA, csDesc, IID_PPV_ARGS(diskA.GetAddressOf())) != S_OK ||
+            verifier.TryLoadCompute(kKeyB, csDesc, IID_PPV_ARGS(diskB.GetAddressOf())) != S_OK ||
+            !diskA || !diskB) {
+            std::fprintf(stderr, "FAIL: pending store recovery did not publish both pipelines\n");
             return false;
         }
     }

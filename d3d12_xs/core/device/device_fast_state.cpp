@@ -701,10 +701,12 @@ void NativeDevicePsoState::Shutdown() noexcept
             .StopKnownComputePrewarm(compilerDeviceToStop);
     }
     if (lazyGfxMaterializer) lazyGfxMaterializer->StopKnownPrewarm();
-    if (compilerToStop) {
-        (void)compilerToStop->Shutdown();
-    } else if (libToSave) {
-        (void)libToSave->SaveIfDirty(true);
+    const HRESULT saveHr = compilerToStop ? compilerToStop->Shutdown()
+        : (libToSave ? libToSave->SaveIfDirty(true) : S_FALSE);
+    if (FAILED(saveHr)) {
+        pc_compat::Trace("[pc_compat][translated-psolib] shutdown save failed hr=0x%08lX pendingStoreFailures=%llu",
+            static_cast<unsigned long>(saveHr),
+            static_cast<unsigned long long>(libToSave ? libToSave->Telemetry().pendingStoreFailureCount : 0u));
     }
     pc_compat::translated_shader_cache::ClearPrimaryPsoTelemetryIf(libToSave, compilerToStop);
     if (lazyGfxMaterializer) {

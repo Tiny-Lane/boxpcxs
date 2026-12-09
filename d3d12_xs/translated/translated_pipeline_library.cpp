@@ -815,6 +815,7 @@ struct TranslatedPipelineLibrary::Impl {
     Clock::time_point lastSaveAttempt = Clock::time_point::min();
     std::atomic<uint64_t> loadedCount{0};
     std::atomic<uint64_t> storedCount{0};
+    std::atomic<uint64_t> pendingStoreFailureCount{0};
     std::atomic<uint64_t> compileMissCount{0};
     std::atomic<uint64_t> saveCount{0};
     std::atomic<uint64_t> blobBytes{0};
@@ -1458,30 +1459,51 @@ struct TranslatedPipelineLibrary::Impl {
         return hr;
     }
 
-    void DrainPendingStores() noexcept
+    HRESULT DrainPendingStores() noexcept
     try
     {
         if (pendingStoreCount.load(std::memory_order_acquire) == 0u) {
-            return;
+            return S_FALSE;
         }
-        decltype(pendingStores) pending;
+        // Only the drainer erases entries, while holding libraryMutex. A
+        // concurrent recording may insert or rehash, which does not invalidate
+        // references to queued entries. Snapshot one pass without blocking
+        // those producers while the driver executes StorePipeline.
+        const std::unique_lock<std::shared_mutex> lock(libraryMutex);
+        std::vector<const decltype(pendingStores)::value_type*> pending;
         {
-            // Canonical lock order: saveMutex -> libraryMutex -> pendingStoresMutex.
-            // Holding libraryMutex across pop + StoreLocked prevents Save() or
-            // TrimIdlePrimaryLibrary() from observing an empty pending queue
-            // before popped entries are committed into library/generation.
-            const std::unique_lock<std::shared_mutex> lock(libraryMutex);
+            const std::lock_guard pendingLock(pendingStoresMutex);
+            pending.reserve(pendingStores.size());
+            for (const auto& entry : pendingStores) {
+                pending.push_back(&entry);
+            }
+        }
+        HRESULT result = S_OK;
+        for (const auto* entry : pending) {
+            const HRESULT hr = StoreLocked(entry->first.c_str(), entry->second.Get());
+            if (FAILED(hr)) {
+                pendingStoreFailureCount.fetch_add(1u, std::memory_order_relaxed);
+                if (SUCCEEDED(result)) {
+                    result = hr;
+                }
+                continue;
+            }
+            decltype(pendingStores)::node_type completed;
             {
                 const std::lock_guard pendingLock(pendingStoresMutex);
-                pending.swap(pendingStores);
-                pendingStoreCount.store(0u, std::memory_order_release);
-            }
-            for (const auto& [name, pso] : pending) {
-                (void)StoreLocked(name.c_str(), pso.Get());
+                completed = pendingStores.extract(entry->first);
+                pendingStoreCount.fetch_sub(1u, std::memory_order_release);
             }
         }
+        return result;
+    }
+    catch (const std::bad_alloc&) {
+        pendingStoreFailureCount.fetch_add(1u, std::memory_order_relaxed);
+        return E_OUTOFMEMORY;
     }
     catch (...) {
+        pendingStoreFailureCount.fetch_add(1u, std::memory_order_relaxed);
+        return E_FAIL;
     }
 
     HRESULT Save(bool force, bool forceRewrite = false)
@@ -1490,25 +1512,30 @@ struct TranslatedPipelineLibrary::Impl {
             return status;
         }
         const std::lock_guard saveLock(saveMutex);
-        DrainPendingStores();
+        const HRESULT pendingHr = DrainPendingStores();
+        const auto withPendingStatus = [pendingHr](HRESULT hr) noexcept {
+            return SUCCEEDED(hr) && FAILED(pendingHr) ? pendingHr : hr;
+        };
         if (path.empty()) {
-            return S_FALSE;
+            return withPendingStatus(S_FALSE);
         }
         if (writerStatus != S_OK) {
             // A competing library may serve the published snapshot and make
             // local stores. It has no authority to publish its stale view.
             const std::shared_lock libraryLock(libraryMutex);
-            return force && (forceRewrite || generation != savedGeneration.load(std::memory_order_acquire))
-                ? writerStatus : S_FALSE;
+            return withPendingStatus(
+                force && (forceRewrite || generation != savedGeneration.load(std::memory_order_acquire))
+                    ? writerStatus : S_FALSE);
         }
         const auto now = Clock::now();
         if (!force && !forceRewrite && lastSaveAttempt != Clock::time_point::min() &&
             now - lastSaveAttempt < pso_internal::kDefaultLibrarySaveInterval) {
-            return S_FALSE;
+            return withPendingStatus(S_FALSE);
         }
         const HRESULT csHr = warmCompute.Save();
-        (void)slowCompute.Save();
-        const HRESULT warmHr = FAILED(csHr) ? csHr : (csHr == S_OK ? S_OK : S_FALSE);
+        const HRESULT slowHr = slowCompute.Save();
+        const HRESULT warmHr = FAILED(csHr) ? csHr : (FAILED(slowHr) ? slowHr :
+            (csHr == S_OK || slowHr == S_OK ? S_OK : S_FALSE));
 
         TemporaryFile temp;
         PipelineCacheHeader saved = header;
@@ -1525,7 +1552,7 @@ struct TranslatedPipelineLibrary::Impl {
                 if (warmHr == S_OK) {
                     lastSaveAttempt = now;
                 }
-                return warmHr;
+                return withPendingStatus(warmHr);
             }
             if (!library) {
                 libraryLock.unlock();
@@ -1538,7 +1565,7 @@ struct TranslatedPipelineLibrary::Impl {
                     if (warmHr == S_OK) {
                         lastSaveAttempt = now;
                     }
-                    return warmHr;
+                    return withPendingStatus(warmHr);
                 }
                 lastSaveAttempt = now;
                 initialBytes = library->GetSerializedSize();
@@ -1601,7 +1628,9 @@ struct TranslatedPipelineLibrary::Impl {
                 SIZE_T neededBytes = 0u;
                 {
                     const std::shared_lock libraryLock(libraryMutex);
-                    if (!forceRewrite && generation == savedGeneration.load(std::memory_order_acquire)) return warmHr;
+                    if (!forceRewrite && generation == savedGeneration.load(std::memory_order_acquire)) {
+                        return withPendingStatus(warmHr);
+                    }
                     if (!library) return E_FAIL;
                     neededBytes = library->GetSerializedSize();
                     if (neededBytes == allocatedBytes || attempt == 2) {
@@ -1639,7 +1668,7 @@ struct TranslatedPipelineLibrary::Impl {
         snapshotPublishedOnDisk.store(true, std::memory_order_release);
         blobBytes.store(saved.payloadBytes, std::memory_order_relaxed);
         saveCount.fetch_add(1, std::memory_order_relaxed);
-        return S_OK;
+        return withPendingStatus(FAILED(warmHr) ? warmHr : S_OK);
     }
 };
 
@@ -1674,6 +1703,7 @@ PipelineLibraryTelemetry TranslatedPipelineLibrary::Telemetry() const noexcept
     PipelineLibraryTelemetry t{};
     t.loadedCount = impl_->loadedCount.load(std::memory_order_relaxed);
     t.storedCount = impl_->storedCount.load(std::memory_order_relaxed);
+    t.pendingStoreFailureCount = impl_->pendingStoreFailureCount.load(std::memory_order_relaxed);
     t.compileMissCount = impl_->compileMissCount.load(std::memory_order_relaxed);
     t.saveCount = impl_->saveCount.load(std::memory_order_relaxed);
     t.blobBytes = impl_->blobBytes.load(std::memory_order_relaxed);
@@ -1980,12 +2010,12 @@ void TranslatedPipelineLibrary::SaveUsageHistory() noexcept
 {
     (void)impl_->warmCompute.Save();
     (void)impl_->slowCompute.Save();
-    impl_->DrainPendingStores();
+    (void)impl_->DrainPendingStores();
     // Flush dirty stores on the background saver thread once loads settle so
     // TrimIdlePrimaryLibrary sees generation == savedGeneration and releases
     // the multi-hundred-MiB primary ID3D12PipelineLibrary1 + .psolib mapping.
     if (impl_->IsDirtyAndIdleForDormancy()) {
-        (void)impl_->Save(/*force=*/false);
+        (void)SaveIfDirty(/*force=*/false);
     }
     TrimIdleState(/*force=*/false);
 }
@@ -2000,7 +2030,7 @@ void TranslatedPipelineLibrary::TrimIdleState(bool force) noexcept
     // Commit pending stores before running eviction hooks so every compiled PSO
     // is safely retained inside ID3D12PipelineLibrary1 / .psolib before any cold
     // slot releases its live ID3D12PipelineState reference.
-    impl_->DrainPendingStores();
+    (void)impl_->DrainPendingStores();
     if (SUCCEEDED(impl_->status)) {
         std::vector<IdleTrimHook> hooksSnapshot;
         bool enteredTrim = false;

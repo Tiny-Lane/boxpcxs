@@ -242,6 +242,7 @@ struct PsoStageTimingStats {
 struct PipelineLibraryTelemetry {
     uint64_t loadedCount = 0;
     uint64_t storedCount = 0;
+    uint64_t pendingStoreFailureCount = 0;
     uint64_t compileMissCount = 0;
     uint64_t saveCount = 0;
     uint64_t blobBytes = 0;
