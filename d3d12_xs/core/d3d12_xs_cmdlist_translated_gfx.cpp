@@ -3504,7 +3504,9 @@ void InvalidateIndirectBatchAfterGraphics(
     const cache::TranslatedGraphicsPlan& plan,
     const TranslatedResolvers& resolvers) noexcept
 {
-    if (gfx::HasUnknownGraphicsBufferUavWrites(plan, resolvers.incompleteTableAccess)) {
+    const auto uavAccess = gfx::ClassifyGraphicsUavAccess(plan);
+    if (uavAccess.opaque.buffer ||
+        (resolvers.incompleteTableAccess && uavAccess.writes.buffer)) {
         list.NotifyIndirectClampBarrierOrWrite(nullptr);
         return;
     }
@@ -3524,7 +3526,7 @@ void InvalidateIndirectBatchAfterGraphics(
     if (!scratch || !scratch->HasOpenLiveBatch() || scratch->IsLiveBatchGpuImmutableInputsOnly()) {
         return;
     }
-    if (gfx::MayWriteGraphicsBufferUav(plan)) {
+    if (uavAccess.writes.buffer) {
         for (UINT i = 0u; i < resolvers.umaUavCount; ++i) {
             if (auto* resource = resolvers.umaUavResources[i]) {
                 list.NotifyIndirectClampBarrierOrWrite(resource, /*marksUnrestoredDefaultWrite=*/false);
@@ -3559,8 +3561,14 @@ void MarkCrossFormatAliasSourcesAfterGfxDraw(
     const cache::TranslatedGraphicsPlan& plan,
     const TranslatedResolvers& resolvers) noexcept
 {
+    // Reuse the shader-plan classification without caching live binding completeness.
+    const auto uavAccess = gfx::ClassifyGraphicsUavAccess(plan);
+    const auto hasUnknownBufferWrites = [&]() noexcept {
+        return uavAccess.opaque.buffer ||
+               (resolvers.incompleteTableAccess && uavAccess.writes.buffer);
+    };
     // Indirect producer diagnostics report candidate buffer writers.
-    if (gfx::MayWriteGraphicsBufferUav(plan)) {
+    if (uavAccess.writes.buffer) {
         if (!resolvers.bufferUavWriters.empty()) {
             ComPtr<ID3D12Device> devHold;
             ID3D12Device* const dev = ResolveDesktopDevice(list, devHold);
@@ -3600,14 +3608,14 @@ void MarkCrossFormatAliasSourcesAfterGfxDraw(
             NoteDirectBindlessKnownBufWrites(resolvers.aliasTwinWrittenSources.data(),
                 resolvers.aliasTwinWrittenSourceCount);
         }
-        if (gfx::HasUnknownGraphicsBufferUavWrites(plan, resolvers.incompleteTableAccess)) {
+        if (hasUnknownBufferWrites()) {
             NoteDirectBindlessBufUavWrite();
         }
         // Do not call InvalidateUnknownWrites() for direct-bindless graphics
         // buffer UAVs: unknownWriteEpoch_ invalidates unrelated compute cleanRo
         // read-only shadow caches and texture alias twins.
     }
-    if (sync_diag::ActiveRing() && gfx::MayWriteGraphicsBufferUav(plan)) {
+    if (sync_diag::ActiveRing() && uavAccess.writes.buffer) {
         UINT64 sha = 0;
         std::memcpy(&sha, plan.primarySha256.data(), sizeof(sha));
         const auto emit = [&](ID3D12Resource* resource, UINT64 flags) {
@@ -3618,9 +3626,9 @@ void MarkCrossFormatAliasSourcesAfterGfxDraw(
         for (UINT i = 0; i < resolvers.umaUavCount; ++i) emit(resolvers.umaUavResources[i], 0);
         for (UINT i = 0; i < resolvers.aliasTwinWrittenSourceCount; ++i)
             emit(resolvers.aliasTwinWrittenSources[i], 4);
-        if (gfx::HasUnknownGraphicsBufferUavWrites(plan, resolvers.incompleteTableAccess)) emit(nullptr, 1);
+        if (hasUnknownBufferWrites()) emit(nullptr, 1);
     }
-    if (gfx::MayWriteGraphicsTextureUav(plan)) {
+    if (uavAccess.writes.texture) {
         const auto noteTexUav = [&](ID3D12Resource* res) noexcept {
             if (!res || res->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
                 return;
@@ -3637,7 +3645,8 @@ void MarkCrossFormatAliasSourcesAfterGfxDraw(
         }
     }
     auto& reg = pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance();
-    if (gfx::HasUnknownGraphicsTextureUavWrites(plan, resolvers.incompleteTableAccess)) {
+    if (uavAccess.opaque.texture ||
+        (resolvers.incompleteTableAccess && uavAccess.writes.texture)) {
         reg.MarkAllActiveSourcesWritten();
         return;
     }
@@ -3663,7 +3672,7 @@ void MarkCrossFormatAliasSourcesAfterGfxDraw(
             reg.MarkSourceWritten(list.clearAttachments.depth.resource.Get());
         }
     }
-    if (gfx::MayWriteGraphicsTextureUav(plan)) {
+    if (uavAccess.writes.texture) {
         for (UINT u = 0u; u < resolvers.umaUavCount; ++u) {
             reg.MarkSourceWritten(resolvers.umaUavResources[u]);
         }
