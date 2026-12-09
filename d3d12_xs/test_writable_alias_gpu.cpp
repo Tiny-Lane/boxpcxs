@@ -5205,8 +5205,15 @@ bool RunHwRtCompactionGpuOracle(ID3D12Device& device)
     // size equal to its full one, so compare the actual lease to the query.
     Recording measure;
     CHECK(measure.Open(fixture, D3D12_COMMAND_LIST_TYPE_DIRECT));
-    CHECK(SUCCEEDED(measure.list->desktop.As(&native)));
-    const D3D12_GPU_VIRTUAL_ADDRESS sources[]{results[0].instance.AccelerationStructure, addresses[0]};
+    D3D12_GPU_VIRTUAL_ADDRESS sourceTlas = 0ull;
+    // The DXR probe records directly on the native list. Register its GPU
+    // dependencies so the wrapper retains them and recognizes the work at submit.
+    CHECK(SUCCEEDED(measure.list->desktop.As(&native)) &&
+        measure.list->computeRecording.RetainExternalObject(decoded.Get()) &&
+        measure.list->computeRecording.RetainExternalObject(readback.Get()) &&
+        hwrt::ResolveTlasForShaderBind(&device, tlas, measure.list->computeRecording, sourceTlas) &&
+        sourceTlas == addresses[0]);
+    const D3D12_GPU_VIRTUAL_ADDRESS sources[]{results[0].instance.AccelerationStructure, sourceTlas};
     const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC post{
         decoded->GetGPUVirtualAddress(), D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE};
     const auto toUav = translated_detail::MakeTransitionBarrier(decoded.Get(),
