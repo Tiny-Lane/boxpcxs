@@ -310,7 +310,7 @@ bool AppendChangedRunsInSubrange(
 }
 
 // Projected-buffer page merger:
-// - Non-GPU-written gaps are uploaded via AppendDirtySlice (when includeNonGpuRanges).
+// - Non-GPU-written gaps are uploaded via AppendDirtySlice.
 // - GPU-written intervals are byte-diffed against baselineData (when available) so
 //   genuine CPU writes inside GPU-written intervals upload ONLY exact changed byte runs
 //   and reclaim GpuWrittenResourceTracker ownership strictly for those runs.
@@ -325,7 +325,6 @@ bool AppendProjectedPageWithChangedRuns(
     const std::byte* baselineData,
     bool gpuWhole,
     const std::vector<pc_compat::GpuWrittenResourceTracker::ByteRange>& gpuRanges,
-    bool includeNonGpuRanges,
     UINT64& ioGpuSkippedPages,
     bool& outReclaimedAnyGpu)
 {
@@ -347,9 +346,6 @@ bool AppendProjectedPageWithChangedRuns(
         return outReclaimedAnyGpu;
     }
     if (gpuRanges.empty()) {
-        if (!includeNonGpuRanges) {
-            return false;
-        }
         AppendDirtySlice(slices, payload, pageOff, liveData, pageLen);
         return true;
     }
@@ -364,10 +360,8 @@ bool AppendProjectedPageWithChangedRuns(
     for (auto it = first; it != gpuRanges.end() && it->begin < pageEnd; ++it) {
         if (it->begin > cursor) {
             const UINT64 gapEnd = (std::min)(it->begin, pageEnd);
-            if (includeNonGpuRanges) {
-                AppendDirtySlice(slices, payload, cursor, liveData + (cursor - pageOff), gapEnd - cursor);
-                appendedAny = true;
-            }
+            AppendDirtySlice(slices, payload, cursor, liveData + (cursor - pageOff), gapEnd - cursor);
+            appendedAny = true;
             cursor = gapEnd;
         }
         const UINT64 gpuBegin = (std::max)(it->begin, cursor);
@@ -389,7 +383,7 @@ bool AppendProjectedPageWithChangedRuns(
             break;
         }
     }
-    if (cursor < pageEnd && includeNonGpuRanges) {
+    if (cursor < pageEnd) {
         AppendDirtySlice(slices, payload, cursor, liveData + (cursor - pageOff), pageEnd - cursor);
         appendedAny = true;
     }
@@ -776,9 +770,10 @@ inline void AdvanceAtomicMax(std::atomic<UINT64>& target, UINT64 value) noexcept
 // to determine whether any committed segment uses PAGE_WRITECOMBINE. Ignores
 // PAGE_READONLY vs PAGE_READWRITE splits caused by RO-guard arming (which
 // previously broke single-segment RegionSize >= effectiveSpan checks and forced
-// slow Write-Combined streaming hashes on normal Write-Back RAM).
+// slow Write-Combined streaming hashes on normal Write-Back RAM). A reserved gap
+// contributes no cache policy; this does not grant read access to it.
 bool ProbeCpuRangeIsWriteCombined(
-    UINT64 cpuStart, UINT64 spanBytes, bool allowReserveHoles) noexcept
+    UINT64 cpuStart, UINT64 spanBytes) noexcept
 {
     if (cpuStart < 0x10000ull || spanBytes == 0ull || spanBytes > UINT64_MAX - cpuStart) {
         return true;
@@ -803,7 +798,7 @@ bool ProbeCpuRangeIsWriteCombined(
                 sawNonMappedCommit = true;
             }
             sawAnyCommit = true;
-        } else if (!allowReserveHoles || mbi.State != MEM_RESERVE) {
+        } else if (mbi.State != MEM_RESERVE) {
             return true;
         }
         const UINT64 segBase = static_cast<UINT64>(reinterpret_cast<uintptr_t>(mbi.BaseAddress));
@@ -964,11 +959,11 @@ void ClassifyBufferDomainLocked(
                     rec.cpuPagesWriteCombined = true;
                 } else {
                     rec.cpuPagesWriteCombined = ProbeCpuRangeIsWriteCombined(
-                        cpuStart, rec.effectiveSpan, /*allowReserveHoles=*/true);
+                        cpuStart, rec.effectiveSpan);
                 }
             } else if (haveCpuMbi && cpuMbi.State == MEM_RESERVE) {
                 rec.cpuPagesWriteCombined = ProbeCpuRangeIsWriteCombined(
-                    cpuStart, rec.effectiveSpan, /*allowReserveHoles=*/true);
+                    cpuStart, rec.effectiveSpan);
             } else {
                 rec.cpuPagesWriteCombined = true;
             }
@@ -1020,7 +1015,7 @@ void ClassifyBufferDomainLocked(
                 rec.SetDomain(SyncDomain::XmemWriteWatch);
                 rec.nativeWwJournal = nullptr;
                 rec.cpuPagesWriteCombined = ProbeCpuRangeIsWriteCombined(
-                    rec.titleBaseAddr, rec.effectiveSpan, /*allowReserveHoles=*/true);
+                    rec.titleBaseAddr, rec.effectiveSpan);
                 MEMORY_BASIC_INFORMATION wwMbi{};
                 if (::VirtualQuery(
                         reinterpret_cast<LPCVOID>(static_cast<uintptr_t>(rec.titleBaseAddr)),
@@ -1041,11 +1036,11 @@ void ClassifyBufferDomainLocked(
                     umaCpu >= 0x10000ull) {
                     rec.cpuBaseAddr = umaCpu;
                     rec.cpuPagesWriteCombined = ProbeCpuRangeIsWriteCombined(
-                        umaCpu, rec.effectiveSpan, /*allowReserveHoles=*/true);
+                        umaCpu, rec.effectiveSpan);
                 } else {
                     rec.cpuBaseAddr = 0ull;
                     rec.cpuPagesWriteCombined = ProbeCpuRangeIsWriteCombined(
-                        rec.titleBaseAddr, rec.effectiveSpan, /*allowReserveHoles=*/true);
+                        rec.titleBaseAddr, rec.effectiveSpan);
                 }
                 rec.xmemVadBase = 0ull;
                 rec.SetDomain(SyncDomain::SectionOrNoWw);
@@ -2211,7 +2206,7 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                         tls.dirtySlices, tls.dirtyPayload, pendingGpuClears,
                         nativeBaseOffset, pageOff, tls.pageReadBuf.data(), pageLen,
                         rec->GetProjectedBaselineBytes(p), gpuWhole, tls.gpuWrittenRanges,
-                        /*includeNonGpuRanges=*/true, gpuSkippedPages, reclaimedAnyGpu);
+                        gpuSkippedPages, reclaimedAnyGpu);
                     static_cast<void>(reclaimedAnyGpu);
                 } else {
                     AppendDirtySlice(tls.dirtySlices, tls.dirtyPayload, pageOff, tls.pageReadBuf.data(), pageLen);
@@ -3854,7 +3849,7 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                                 tls.dirtySlices, tls.dirtyPayload, pendingGpuClears,
                                 nativeBaseOffset, pageOff, tls.pageReadBuf.data(), pageLen,
                                 rec->GetProjectedBaselineBytes(p), gpuWhole, tls.gpuWrittenRanges,
-                                /*includeNonGpuRanges=*/true, gpuSkippedPages, reclaimedAnyGpu);
+                                gpuSkippedPages, reclaimedAnyGpu);
                             if (reclaimedAnyGpu && rec->domain == SyncDomain::SectionOrNoWw) {
                                 commitUploadHash = h ^ ProjectedPageUploadHashKeyAfterClears(
                                     nativeBaseOffset, pageOff, pageLen, gpuWhole,

@@ -86,6 +86,13 @@
 - **B3 / D01 子项**：三组正常 allocator 分碎片例共享相同的两条终态谓词，保留求值顺序、每组形状、lease/释放以及真实验收条件。[既有 CPU oracle](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/alias-owners-present-geometry-and-b3/alias-present-b3-verification/b3-fragmentation-postcondition-cpu.log)。不是 D01 整组关闭。
 - **R51、R68**：[受影响生产重链及同输入 CPU A/B](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/a6-and-placed-capacity/a6-cpu-receipt.json)：仅删除无读者的 VA 区间排序/并集（保持真正 PFN/no-PFN/overlap、查询次数及旧报告字段）以及四个固定只读调用的死可写模式。CPU 持有两个已提交普通 RW/RO 页，VirtualQuery cache、跨边界和保护分类不变；真实写回、PFN/generation/guard 等判定保留，不称跑了数组压力、故障注入或时延 A/B。
 
+### 2026-12-09 10:53（北京时间）：静态分模块收口与原门禁边界
+
+- **R66/R67**：现两处完整 CPU gap 与五处允许 reserve 空段元数据的固定模式已收口。暂停前[两个真实 CPU A/B](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/pagedir-and-uma-cleanup/a7-cpu-receipt.json)核对合法 owned/mixed 等 byte runs、pending clear 与正常 WB/RO 和自有 reserve metadata；未读取未提交页，不改真实写权/状态/VirtualQuery 界限。受影响生产 TU 已编到，整产物重链未完成，暂不从计划移除。
+- **R41/R71** `f50f62c`：仅三条无人读 ingest/dedup 统计及三个只调用非强制刷新/固定0的 wrapper，实际 guard/等待/invalidations/threshold/trim/force refresh 保留；无新 test 和真实 D3 结论。R41 剩余诊断未关，R71 等原真实预算 selector。
+- **R72、R74-AS 局部**（同提交）：保留所有真实 geometry retire/fence/XMem/mutation、AS native lifetime 及 free list，只消除无读者的聚合/三个 AS-slab 字段。[暂停前既有实际重链](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/trace-and-reclamation-cleanup/trace-reclamation-link-receipt.json)，无真实 release case；R72 保留原生验收，R74 其他 HWRT 输出仍开。
+- **B4 / D11 fixture 局部** `e3aadf5`：仅同一 CPU 用例的请求描述构造和普通 READBACK/UPLOAD heap props 复用；19 个 CHECK、5 个策略调用和 32 MiB 原分支逐字不变。此次静态核对，没有编译或执行，不关闭 D11。
+
 ## 1. 状态与优先级
 
 | 状态 | 含义 |

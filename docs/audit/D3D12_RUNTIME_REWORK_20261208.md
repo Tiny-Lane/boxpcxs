@@ -197,7 +197,7 @@ ABI 边界：本机 GDKX 261000 Gen9 可核 `Signal2X/SignalX` 签名；现行�
 
 ### 2026-12-09：活跃缺陷与兼容差异（不列已验收修复）
 
-本地参考 LARP `9b3d8db`。下表只列未做完的独立事项。共 **29 项可行动缺陷/兼容差异或诊断错误**：实机复现 2 项、源码定位 27 项；另列 3 个优化机会、一个探针覆盖缺口与一个输入契约待证项，不并入 29。共用 C01–C06 对应的是上层任务，不重复计数。室内光照与 Device Hung 不从源码类比直接建立因果。
+本地参考 LARP `9b3d8db`。下表只列未做完的独立事项。共 **31 项可行动缺陷/兼容差异或诊断错误**：实机复现 2 项、源码定位 29 项；另列 3 个优化机会、一个探针覆盖缺口与一个输入契约待证项，不并入 31。共用 C01–C06 对应的是上层任务，不重复计数。室内光照与 Device Hung 不从源码类比直接建立因果。
 
 表一为已追到触发条件的源码对照，并无相应游戏归因；表二显式标证据。小实验先用已有正向 CPU/真实 D3D12 oracle；性能与内存只用 FSR Off 例程，游戏只在确需画面/稳定性时进入。
 
@@ -243,8 +243,10 @@ ABI 边界：本机 GDKX 261000 Gen9 可核 `Signal2X/SignalX` 签名；现行�
 | P12-NarrowPlane / 几何已验，像素待验 | 归一化 UI 覆盖的窄矩形在输出下采样时两边可能取整相等，旧代码会当未指定并变全屏。现有效塌缩轴保留小数边界，正常未指定/普通量化不变；独立 CPU 正例和生产重链已验。 | 仍需独立真实像素：黑底上的合法白窄条只覆盖实际像素中心；无中心时透明、无矩形才全屏，不以 CPU 几何等同实际 shader/scanout。与底图 R3 和 P1 色彩无关。 |
 | P14-HdrWhite / 源码 | HDR10 手动合成 SDR UI 的 `kSdrWhiteNits` 固定 200；[Microsoft 的 reference white](https://learn.microsoft.com/en-us/windows/win32/direct3darticles/high-dynamic-range#match-your-apps-reference-white-to-the-os-sdr-reference-white-level)允许跟随系统或应用提供用户值，LARP `hdr.rs/planes.rs` 有独立配置。差的是 UI 的绝对亮度，不是 HDR color-space 缓存或 Studio levels。 | 外部合规测试 fixture 分别注入两种已知 SDR 白参考，黑 HDR 底的白 SDR 覆盖应输出相应 PQ 值；不改用户现实屏幕/设置。 |
 | PROBE-ColorSpace / 源码 | `scarlett_present_capture.h` 的 P2 录制保留 DXGI 格式、不锁存实际输出色彩空间；合法 10-bit Full SDR 和 HDR10 PQ 若 RGB 码相同会生成同灰 BMP，但其物理亮度含义不同。新版 P2 元数据已锁存 presenter 当时配置的 output route、HDR 标记及预览含义，旧无字段的工件仍 unknown。室内证据仅是 SDR，不能当原生 HDR 转换验收。 | 录制时记录确切 native colorspace 和预览口径，不添加 GPU Copy；同字节分别带两种合法色彩空间，旧缺字段保持 unknown，不用当前输出猜过去。 |
-| H13-PageDirChargeOwner / 源码 | GPU directory 的 DEFAULT 原生缓冲在 `scarlett_translated_page_directory.cpp::MaterializeLocked` 成功时记当时的 Bind/Card 和 PageDir；Shutdown 又读当前全局 budget，并在目录缓冲真正最后原生释放之前撤账。A 到 B 的正常设备切换可将退账指向 B 或漏掉 A。不等于 H04b 的上传/读回 staging。 | 用原目录原生对象留一份正常 COM、切另一个已独立记账的预算，按原生对象生命周期核对 A 保留再归零、B 不动；不人为制造 OOM、不推导游戏显存差额。 |
-| H14-PageDirDiagPrimary / 源码 | `device_fast_state.cpp` 配置后将该目录登记为全局诊断 primary，A 结束却无条件清空，可能删去随后已登记的仍活 B。唯一生产读取是 `cmdlist_telemetry.cpp`；不会据此称 B 的页表/GPU 已丢失。 | 两个正常目录用 CPU 验证先设 A，再设 B，正常停止 A 保留 B，停止当前 B 才清理；不把选诊断 owner 当资源预算、主设备线路或光照因果。 |
+| H13-PageDirChargeOwner / 源码已改，回归暂停 | GPU directory 的 DEFAULT 原生缓冲在 `scarlett_translated_page_directory.cpp::MaterializeLocked` 成功时记当时的 Bind/Card 和 PageDir；旧 Shutdown 又读当前全局 budget，并在目录缓冲真正最后原生释放之前撤账。A 到 B 的正常设备切换可将退账指向 B 或漏掉 A。不等于 H04b 的上传/读回 staging。已静态改为在原生 backing 采用时挂已有计费 tag，不再 Shutdown 按新 primary 手动退账；未执行正常 COM/H13 用例。 | 用原目录原生对象留一份正常 COM、切另一个已独立记账的预算，按原生对象生命周期核对 A 保留再归零、B 不动；不人为制造 OOM、不推导游戏显存差额。 |
+| H14-PageDirDiagPrimary / 源码已改，回归暂停 | `device_fast_state.cpp` 配置后将该目录登记为全局诊断 primary，旧逻辑在 A 结束时却无条件清空，可能删去随后已登记的仍活 B。唯一生产读取是 `cmdlist_telemetry.cpp`；不会据此称 B 的页表/GPU 已丢失。已静态改为仅清空同一控制块的当前 owner，正常 A/B CPU 门禁暂停未跑。 | 两个正常目录用 CPU 验证先设 A，再设 B，正常停止 A 保留 B，停止当前 B 才清理；不把选诊断 owner 当资源预算、主设备线路或光照因果。 |
+| H15-HeapCandidateRank / 源码已改，回归暂停 | `PlacedUmaTextureHeapPool::TryCreatePlacedTexture` 的旧 inline sort 比较每次都读取变化中的 usedBytes，Allocate/Free 使用各 heap 自己的锁，与同一原子读写并存不保证排序比较固定。现每候选先采样，真实 fit 仍在锁内重验；未复现驱动故障，不宣称性能。 | 后续可按新小 CPU selector 验固定键/相等元素，另做普通置位回归，保 64 inline、overflow 与原生命周期，不制造旧竞争。这轮未运行。 |
+| PSO-DiagPrimary / 源码 | `device_fast_state.cpp` 后配设备 B 发布 weak library/compiler，旧 A 关闭却无条件运行 `RegisterPrimaryPsoTelemetry(nullptr, nullptr)`，可清仍活 B，甚至 A 未注册过。只漏 `cmdlist_telemetry` 诊断，不是停止编译，也不是 H14 的目录实例。 | 后续独立 CPU 正常 A→B，停止旧 A 保留 B，停止当前 B 才清，并覆盖从未发布过的旧 A。无需设备反复拆装或强制 PSO 故障。 |
 | PROBE-Small / 诊断缺口 | 专项 pass probe 过滤小于 320×180、非 depth 多层/3D，未纳入部分 D24、原生 RGB9E5/R32_UINT。加 pass hash 无法读 1×1 曝光与 3D GI，不把缺采当 0。普通非数组颜色 RTV mip0/1 的 GPU 像素验收已单列，不扩张到这些形状。 | 共享已存在的小 footprint/合法深度 plane 读法，单次定向事件序号、资源代次、格式 metadata 和实际数值齐才报告；不扩展全量扫描。 |
 | P13-EncodedAlpha / 待证 | 对编码域预乘的 SDR 上层，当前先解码预乘 RGB 再合成；白底+半透明白色在某些输入契约应仍是白，实际公式约 220/255。GDK Present 标志未明确 alpha 域，目前不足以判标题的实际约定。 | 先核 title plane 1 格式/alpha，再用已声明编码预乘与线性预乘两对照；不计为本局实证或把 HDR 负值条目重复计数。 |
 
@@ -332,6 +334,15 @@ ABI 边界：本机 GDKX 261000 Gen9 可核 `Signal2X/SignalX` 签名；现行�
 - **H12**：让当初收到 charge 的 budget 跟随 twin 身份，延迟 staging 使用同一个账户而不再读当前 primary。RTX 两个合法 1×1 twin 的 A/B 各 65,536 B，换 primary 后保持 A 的最后 native 引用，放手才 A 归零/B 不变，最后 B 也归零。回归不提交命令、不验证真实 wrapper 当初选中了正确 ownership，也未实际触发延迟 staging；L5 的 source retirement 未收口。
 - **P12**：[8 个严格 CPU 几何用例及重链](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/alias-owners-present-geometry-and-b3/p12-cpu-receipt.json)：普通量化、横/竖塌缩轴、末列、没有像素中心的有效矩形、未指定/普通无效控制保留语义；没有真实 raster/像素，也不声称修改了 Studio、色彩空间或 HDR。
 - **置位容量诊断（不关 H04a）**：[原生 placed-tex-pool 正例与真实格式化](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/a6-and-placed-capacity/a6-capacity-verification/receipt.json)保持旧 `placedTexHeapMB` 为全进程活跃注册量，增列 `budgetPlacedTexHeapMB` 为该预算 native 持有。摘出注册后旧值 0、原生仍 64 MiB，最后引用才归 0；两个池单次共享锁快照实际 16/64 MiB，trim 后同为 0，旧分项输出保留。独立误算/归属仍见 H04a；不把新观测当容量、驱逐、回收策略或帧时变化。
+
+### 2026-12-09 10:53（北京时间）：各模块静态提交，暂停新增验收
+
+- **暂停原件**：[明细回执及原构建尾](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/pagedir-and-uma-cleanup/interrupted-source-only-receipt.json)停在 69/77；此后没有生产重链回执，也没执行 H13 原生、H14 CPU、R71 预算 CPU。旧贴片包装 v1 的[拒绝及标准 v2 回执](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/pagedir-and-uma-cleanup/source-repack-receipt.json)只属 source preflight，不是运行失败。保留原 logs，无重跑。
+- **Presentation 取证** `ee02ac9`：[暂停前已有正常 CPU 与生产重链](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/trace-and-reclamation-cleanup/trace-reclamation-link-receipt.json)。opt-in 旧首段/前缀/first5/64/600 保持；记录已准备用的 P1 声明色域、解码模式、滤镜请求和线性采样路径，只在明确选项 2–7 的实际准备放大时标降级。fixture 未出真实像素、未改变 HDR/Studio/FSR，本次不重跑。
+- **H13/H14** `566f270`：静态源码记录。目录已用现有 native tag 跟原预算，选择器只清相同 control-block 的当前弱 owner。目标小资源 COM 与 A/B CPU 场景均未执行，不把源码当实机。
+- **H15** `b68c3ad`：固定 inline 候选 occupancy 键，同时保旧 overflow、强引用、锁内真实分配。只做演绎与原样源码验收，无新的 CPU 排序用例结果、无真正 allocator/游戏回归。
+
+最新游戏仍是 475f143/24A3C47A… 的独立室内/Windows 141 回执；本组未运行新游戏、部署或推送，不归因灯光或驱动。
 
 ## 2. 正确性任务（先于激进性能改动）
 
