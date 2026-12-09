@@ -239,7 +239,7 @@ UmaBufferRefreshResult RefreshIndirectBuffer(
     const bool hasGpuWriter = allowUav && tracker.QueryWriteEpoch(native) != 0ull;
     if (hasGpuWriter && (bytes > UINT64_MAX - offset ||
             !tracker.IsXMemGpuReadOnlyRange(native, offset, offset + bytes))) {
-        return {UmaBufferRefreshStatus::Error, false};
+        return {UmaBufferRefreshStatus::SkippedGpuWritten, false};
     }
 
     ComPtr<ID3D12Device> device;
