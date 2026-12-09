@@ -3456,7 +3456,7 @@ bool TestScarlettCommittedClearAndReadback(const LoadedExports& api)
         const D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc{
             D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 4u, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0u};
         const D3D12_DESCRIPTOR_HEAP_DESC dsvHeapDesc{
-            D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 2u, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0u};
+            D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 5u, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0u};
         ComPtr<IUnknown> rtvHeapUnk;
         ComPtr<IUnknown> dsvHeapUnk;
         if (FAILED(createDescHeap(rawScarlettDev, &rtvHeapDesc, __uuidof(ID3D12DescriptorHeap),
@@ -3773,7 +3773,8 @@ bool TestScarlettCommittedClearAndReadback(const LoadedExports& api)
                 runOk = false;
             } else {
                 clClearRtv(rawList, rtv0, kClear2Color, 0u, nullptr);
-                clClearDsv(rawList, dsv1, D3D12_CLEAR_FLAG_DEPTH, 0.25f, 0u, 0u, nullptr);
+                clClearDsv(rawList, dsv1, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL,
+                           0.25f, 0u, 0u, nullptr);
                 copySub0ToBuf(rbColor0.Get(), colorFootprint, rtTex.Get());
                 copySub0ToBuf(rbDepth.Get(), depthFootprint, dsTex.Get());
                 const HRESULT close2Hr = clClose(rawList);
@@ -3787,6 +3788,125 @@ bool TestScarlettCommittedClearAndReadback(const LoadedExports& api)
                         verifyDepth32Readback(rbDepth.Get(), 0.25f, "frame2-dsv1-nulldesc");
                 }
             }
+        }
+
+        if (runOk) {
+            runOk = [&]() {
+                D3D12_RESOURCE_DESC ds24Desc = dsDesc;
+                ds24Desc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+                ComPtr<ID3D12Resource> ds24;
+                if (FAILED(createCommitted(rawScarlettDev, &defHeap, D3D12_HEAP_FLAG_NONE, &ds24Desc,
+                                           D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&ds24))) || !ds24) {
+                    std::fputs("FAIL: D24S8 clear flag test resource creation\n", stderr);
+                    return false;
+                }
+                D3D12_DEPTH_STENCIL_VIEW_DESC ds24View = dsvDesc;
+                ds24View.Format = ds24Desc.Format;
+                const SIZE_T ds24Writable = dsvStart + 2u * dsvStride;
+                const SIZE_T ds24ReadOnlyDepth = ds24Writable + dsvStride;
+                const SIZE_T ds24ReadOnlyStencil = ds24ReadOnlyDepth + dsvStride;
+                createDsv(rawScarlettDev, ds24.Get(), &ds24View, {ds24Writable});
+                ds24View.Flags = D3D12_DSV_FLAG_READ_ONLY_DEPTH;
+                createDsv(rawScarlettDev, ds24.Get(), &ds24View, {ds24ReadOnlyDepth});
+                ds24View.Flags = D3D12_DSV_FLAG_READ_ONLY_STENCIL;
+                createDsv(rawScarlettDev, ds24.Get(), &ds24View, {ds24ReadOnlyStencil});
+
+                D3D12_PLACED_SUBRESOURCE_FOOTPRINT planeFootprints[2]{};
+                UINT64 planeBytes[2]{};
+                ComPtr<ID3D12Resource> planeBuffers[2];
+                for (UINT plane = 0u; plane < 2u; ++plane) {
+                    desktopDev->GetCopyableFootprints(
+                        &ds24Desc, plane, 1u, 0ull, &planeFootprints[plane], nullptr, nullptr, &planeBytes[plane]);
+                    if (planeBytes[plane] == 0ull || !makeReadbackBuf(planeBytes[plane], planeBuffers[plane])) {
+                        std::fputs("FAIL: D24S8 clear flag test readback creation\n", stderr);
+                        return false;
+                    }
+                }
+                if (FAILED(alloc->Reset()) || FAILED(clReset(rawList, alloc.Get(), nullptr))) {
+                    std::fputs("FAIL: D24S8 clear flag test reset\n", stderr);
+                    return false;
+                }
+                const auto transition = [&](UINT subresource, D3D12_RESOURCE_STATES before,
+                                            D3D12_RESOURCE_STATES after) {
+                    D3D12_RESOURCE_BARRIER barrier{};
+                    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    barrier.Transition = {ds24.Get(), subresource, before, after};
+                    clBarrier(rawList, 1u, &barrier);
+                };
+                const auto both = D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL;
+                transition(D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON,
+                           D3D12_RESOURCE_STATE_DEPTH_WRITE);
+                clClearDsv(rawList, ds24Writable, both, 0.25f, 0x37u, 0u, nullptr);
+                transition(0u, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_DEPTH_READ);
+                clClearDsv(rawList, ds24ReadOnlyDepth, both, 0.75f, 0xA5u, 0u, nullptr);
+                for (UINT plane = 0u; plane < 2u; ++plane) {
+                    transition(plane, plane == 0u ? D3D12_RESOURCE_STATE_DEPTH_READ : D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                               D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    D3D12_TEXTURE_COPY_LOCATION dst{};
+                    dst.pResource = planeBuffers[plane].Get();
+                    dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                    dst.PlacedFootprint = planeFootprints[plane];
+                    D3D12_TEXTURE_COPY_LOCATION src{};
+                    src.pResource = ds24.Get();
+                    src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                    src.SubresourceIndex = plane;
+                    clCopyTex(rawList, &dst, 0u, 0u, 0u, &src, nullptr);
+                }
+                if (clClose(rawList) != S_OK || !executeAndWait(3ull)) {
+                    std::fputs("FAIL: D24S8 mixed clear recording or execution\n", stderr);
+                    return false;
+                }
+                for (UINT plane = 0u; plane < 2u; ++plane) {
+                    void* pixels = nullptr;
+                    const D3D12_RANGE readRange{0u, static_cast<SIZE_T>(planeBytes[plane])};
+                    constexpr D3D12_RANGE unmapRange{};
+                    if (FAILED(planeBuffers[plane]->Map(0u, &readRange, &pixels)) || !pixels) return false;
+                    bool exact = true;
+                    for (UINT y = 0u; y < kTexSize && exact; ++y) {
+                        const auto* row = static_cast<const uint8_t*>(pixels) +
+                                          SIZE_T{y} * planeFootprints[plane].Footprint.RowPitch;
+                        for (UINT x = 0u; x < kTexSize && exact; ++x) {
+                            if (plane == 0u) {
+                                UINT packedDepth = 0u;
+                                std::memcpy(&packedDepth, row + x * sizeof(packedDepth), sizeof(packedDepth));
+                                exact = (packedDepth & 0x00FFFFFFu) == 0x00400000u;
+                            } else {
+                                exact = row[x] == 0xA5u;
+                            }
+                        }
+                    }
+                    planeBuffers[plane]->Unmap(0u, &unmapRange);
+                    if (!exact) {
+                        std::fprintf(stderr, "FAIL: mixed clear produced the wrong D24S8 plane %u\n", plane);
+                        return false;
+                    }
+                }
+                const struct {
+                    SIZE_T handle;
+                    D3D12_CLEAR_FLAGS flags;
+                } noWritableAspect[]{
+                    {dsv0, static_cast<D3D12_CLEAR_FLAGS>(0u)},
+                    {dsv0, static_cast<D3D12_CLEAR_FLAGS>(4u)},
+                    {dsv0, D3D12_CLEAR_FLAG_STENCIL},
+                    {ds24ReadOnlyDepth, D3D12_CLEAR_FLAG_DEPTH},
+                    {ds24ReadOnlyStencil, D3D12_CLEAR_FLAG_STENCIL},
+                };
+                // Each bad clear gets a fresh list and is never submitted.
+                for (const auto& rejected : noWritableAspect) {
+                    ComPtr<IUnknown> invalidList;
+                    if (FAILED(createListX(rawScarlettDev, &listDesc, alloc.Get(), nullptr,
+                            __uuidof(ID3D12GraphicsCommandList),
+                            reinterpret_cast<void**>(invalidList.GetAddressOf()))) || !invalidList) return false;
+                    clClearDsv(invalidList.Get(), rejected.handle, rejected.flags, 0.5f, 0u, 0u, nullptr);
+                    const HRESULT result = clClose(invalidList.Get());
+                    if (result != E_INVALIDARG) {
+                        std::fprintf(stderr, "FAIL: clear with no writable aspect returned 0x%08lX\n", result);
+                        return false;
+                    }
+                }
+                std::puts("PASS: mixed DSV clear preserves read-only depth and empty effective clears fail Close");
+                return true;
+            }();
         }
 
         if (runOk) {
@@ -3829,7 +3949,7 @@ bool TestScarlettCommittedClearAndReadback(const LoadedExports& api)
                 transition(rtTex.Get(), D3D12_RESOURCE_STATE_RESOLVE_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
                 copySub0ToBuf(rbColor0.Get(), colorFootprint, rtTex.Get());
                 transition(rtTex.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
-                if (clClose(rawList) != S_OK || !executeAndWait(3ull) ||
+                if (clClose(rawList) != S_OK || !executeAndWait(4ull) ||
                     !verifyRgba8Readback(rbColor0.Get(), kClear1Rgba, "compatible-msaa-resolve")) {
                     std::fputs("FAIL: compatible MSAA resolve readback\n", stderr);
                     return false;

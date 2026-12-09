@@ -2598,7 +2598,12 @@ void STDMETHODCALLTYPE ScarlettCommandList::ClearDepthStencilX(ScarlettCommandLi
             constexpr UINT allowedClear = D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL;
             const bool hasStencil = view.format == DXGI_FORMAT_D24_UNORM_S8_UINT ||
                                     view.format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
-            UINT masked = static_cast<UINT>(flags) & allowedClear;
+            const UINT requested = static_cast<UINT>(flags);
+            UINT masked = requested & allowedClear;
+            if ((requested & ~allowedClear) != 0u && ShouldEmitHotDebugTrace()) {
+                pc_compat::Trace("[pc_compat][clear_dsv] ignored unknown title clear flags 0x%X",
+                                 requested & ~allowedClear);
+            }
             if ((view.dsvFlags & D3D12_DSV_FLAG_READ_ONLY_DEPTH) != 0) {
                 masked &= ~static_cast<UINT>(D3D12_CLEAR_FLAG_DEPTH);
             }
@@ -2607,7 +2612,9 @@ void STDMETHODCALLTYPE ScarlettCommandList::ClearDepthStencilX(ScarlettCommandLi
             }
             const D3D12_CLEAR_FLAGS effectiveFlags = static_cast<D3D12_CLEAR_FLAGS>(masked);
             if (effectiveFlags == 0) {
-                return S_OK;
+                // A mixed request can still clear a writable aspect. There is
+                // no clear to record when every requested aspect was filtered.
+                return E_INVALIDARG;
             }
             if ((effectiveFlags & D3D12_CLEAR_FLAG_DEPTH) != 0 &&
                 (!std::isfinite(depth) || depth < 0.0f || depth > 1.0f)) {
