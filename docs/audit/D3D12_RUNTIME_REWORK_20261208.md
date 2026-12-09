@@ -197,7 +197,7 @@ ABI 边界：本机 GDKX 261000 Gen9 可核 `Signal2X/SignalX` 签名；现行�
 
 ### 2026-12-09：活跃缺陷与兼容差异（不列已验收修复）
 
-本地参考 LARP `9b3d8db`。下表只列未做完的独立事项。共 **32 项可行动缺陷/兼容差异或诊断错误**：实机复现 2 项、源码定位 29 项、日志或原数据重放 1 项；另列 3 个优化机会、一个探针覆盖缺口与一个输入契约待证项，不并入 32。共用 C01–C06 对应的是上层任务，不重复计数。室内光照与 Device Hung 不从源码类比直接建立因果。
+本地参考 LARP `9b3d8db`。下表只列未做完的独立事项。共 **31 项可行动缺陷/兼容差异或诊断错误**：实机复现 2 项、源码定位 29 项；另列 3 个优化机会、一个探针覆盖缺口与一个输入契约待证项，不并入 31。共用 C01–C06 对应的是上层任务，不重复计数。室内光照与 Device Hung 不从源码类比直接建立因果。
 
 表一为已追到触发条件的源码对照，并无相应游戏归因；表二显式标证据。小实验先用已有正向 CPU/真实 D3D12 oracle；性能与内存只用 FSR Off 例程，游戏只在确需画面/稳定性时进入。
 
@@ -208,7 +208,7 @@ ABI 边界：本机 GDKX 261000 Gen9 可核 `Signal2X/SignalX` 签名；现行�
 | L5 / P1 源纹理最后一位 title owner | `cross_format_alias_twins.cpp` 的登记项强持 source 和 twin，`OnSourceDestroyed` 在当前源码只见测试调用；`OnScarlettResourceDestroyed` 的最后 binding 分支清了 `ResourceAliasManager` 的另一种 shadow twin，却没有跨格式 registry 解绑。LARP `Resource::drop` 断开 staged cache，运行中的资源另由提交保活。风险为旧缓存项/资源长留，不是已观测的游戏泄漏。 | 两个 wrapper 共原生 backing：先释放一个勿清，最后一个移除新查找；已在途 holder 仍持两端直到 fence。分开核对 native-only 互操作与未包装资源，不宣称补上最后 wrapper 入口即覆盖全局。 |
 | Q5 / P1 32/64 位尾写顺序 | `recordedValueWrites` 本来按 title 录制顺序；`queue_exec_present.cpp` 将 deferred32 单独放进 completion callback，64 位经 `PublishBatchDeferredWritesLocked`。普通回收先 callback 后宽写，压力路径顺序又相反；同一自有对齐 8 字节的 64 位再低 32 位覆盖可得到错序值。LARP `host.rs` 同一序列按录制宽度依次发布。 | 用共享生产规则做短 CPU 正例：64→低32 与低32→64 的最终字各自精确，普通完成与同步收尾同序；保留 readback 先完成、写完后才通知和独立 BVH marker，不制造挂起或不可达队列等待。 |
 | H04a / P1 剩余混合纹理物理归属 | 64 MiB 父堆 + 40 MiB placed + 80 MiB 独立 committed 的两层问题须分开：预算决策错把 24 MiB 实际 free 算成 0 已单独修复，本行只保留总物理量、独立 committed 归类及 native 退役。总量估算仍有逻辑 120 MiB 而非理想 144 MiB 的例子，未以本次测试证明游戏差额。 | 以独立 committed 真原生 L0/Card/native lease 修正总口径，保留同一 `LiveSrvTextureBytes` 逻辑账，最后原生引用对称释放；不能把已验证的回收决策当作总量或驱逐验证。 |
-| H04b / P1 非池化传输 staging 账 | `PooledBufferRecycler::Acquire` 只在成功入池时给实际 buffer 加 budget lease；`scarlett_arena_transfer.cpp` 的未入池 upload chunk/readback slab 可在 bounded pool 的槽仍在途、无可逐出条目时合法走独立分配，却没有该 tag；上传已按 8 MiB 切块，不是单块大过总池。`SmallReadbackStagingPool` 的 >4 MiB/所有槽忙也属于独立未记账读回端。LARP `staging.rs::Want::make` 共享池和单次 upload 都计实际唯一字节。区别于 H04a 的纹理范围估计。 | 用小、合法且确定的 pool-cap 用例检查 pooled/standalone 两类都在 COM 最后引用退休时对称回零；覆盖已另计的 detile/ahead 不重复计。`UmaCopyStagingPool` 普通 UPLOAD 单次分配已验（见定向小批），本行保留不同的 PageDir/arena 非池化路径及未验的 BAR；不据此认定原运行漏量或节省。 |
+| H04b / 余下的 staging 口径 | 普通 one-shot UPLOAD、PageDir 正常未入池的 UPLOAD/READBACK、普通 SmallReadback 现在已分别实机核对。老工件没有逐笔从账到资源的证据。 | 剩余在 BAR 路线、legacy weak budget 跨 budget teardown 的外部持有、和真实高压/竞争情况下的 scope；不得以普通小资源的 PASS 当已覆盖或证明触发现有画面。 |
 
 **次级源码差异；Q3、Q4 与 HWRT Compaction 列为独立优化候选，不计确定缺陷。**
 
@@ -245,10 +245,9 @@ ABI 边界：本机 GDKX 261000 Gen9 可核 `Signal2X/SignalX` 签名；现行�
 | P12-NarrowPlane / 源码 | 归一化 UI 覆盖的窄矩形在输出下采样时两条边能落到同一列，`scarlett_present_impl.cpp::ResolvePresentRects` 非法值回退等同“未提供矩形”并变全屏。不同于 R3 的底图宽高比。 | 正常 3840→1920 输出中的一个白源列覆盖黑底，至多影响一列，不能变全屏；另验证确实未指定时才全屏。 |
 | P14-HdrWhite / 源码 | HDR10 手动合成 SDR UI 的 `kSdrWhiteNits` 固定 200；[Microsoft 的 reference white](https://learn.microsoft.com/en-us/windows/win32/direct3darticles/high-dynamic-range#match-your-apps-reference-white-to-the-os-sdr-reference-white-level)允许跟随系统或应用提供用户值，LARP `hdr.rs/planes.rs` 有独立配置。差的是 UI 的绝对亮度，不是 HDR color-space 缓存或 Studio levels。 | 外部合规测试 fixture 分别注入两种已知 SDR 白参考，黑 HDR 底的白 SDR 覆盖应输出相应 PQ 值；不改用户现实屏幕/设置。 |
 | PROBE-ColorSpace / 源码 | `scarlett_present_capture.h` 的 P2 录制保留 DXGI 格式、不锁存实际输出色彩空间；合法 10-bit Full SDR 和 HDR10 PQ 若 RGB 码相同会生成同灰 BMP，但其物理亮度含义不同。新版 P2 元数据已锁存 presenter 当时配置的 output route、HDR 标记及预览含义，旧无字段的工件仍 unknown。室内证据仅是 SDR，不能当原生 HDR 转换验收。 | 录制时记录确切 native colorspace 和预览口径，不添加 GPU Copy；同字节分别带两种合法色彩空间，旧缺字段保持 unknown，不用当前输出猜过去。 |
-| OBS-ExitFlush / 源码 | `GetTelemetryCollector` 在 `atexit` 注册末尾 flush；部分失败/显式 flush 入口可先构造 collector，延后初始化的静态 `GetTelemetryFilePathCachedRef` 路径可能在末尾 flush 前已析构。本项与 P16 常规事件裁减独立，未实证为 Windows 141 或退出丢日志原因。 | 单独的普通 CPU 子进程控制路径与 collector 初始化顺序，保证路径活过最后 Flush 和 worker；不拿无日志当退出错误证据。 |
-| LOG-RB / 实测诊断 | 旧 [Off 遥测](../../../vicebox/runner/build/dot_larp_off_game_20261209_0016/run/telemetry.txt) 的 `uav_rb_prof` 第 1023 字节直接与下一 tag 拼接，`uR/aliasRej/plRb` 是缺测不是 0。formatter 只验返回正数。 | CPU 合法最大值样例校验完整末字段和换行；小缓冲明确失败，不静默或生成可误解析的半行。 |
-| PROBE-RTV / 源码、普通 mip 选择已验 | 旧 Close fallback 固定读取颜色 subresource 0。新版在非数组单平面 `TEXTURE2D` 按实际 RTV 选择 mip，CPU 核对 mip0/1 与过小尺寸拒绝；仍明确跳过数组/其他平面，GBuffer 与深度路径不变。 | 仍缺正常 1280×720 mip0 红、实际 RTV mip1 640×360 绿的原生诊断回读。应看到 subresource=1/尺寸/绿均一致，不用 CPU 选择测试作像素门禁；数组如有明确需求再做。 |
-| PROBE-Small / 诊断缺口 | 专项 pass probe 过滤小于 320×180、非 depth 多层/3D，未纳入部分 D24、原生 RGB9E5/R32_UINT。加 pass hash 无法读 1×1 曝光与 3D GI，不把缺采当 0。 | 共享已存在的小 footprint/合法深度 plane 读法，单次定向事件序号、资源代次、格式 metadata 和实际数值齐才报告；不扩展全量扫描。 |
+| H11-AliasFootprint / 源码 | 合法普通 committed UAV 影子 buffer 的 `GetOrCreateShadowUavTwin` 查了 `GetResourceAllocationInfo`，buffer 路却用逻辑 Width；UMA buffer 别名另将 AlignUp256 后跨度传作物理计费。4 KiB 逻辑不因实际 64 KiB 变大，不是 H08 何时释放或已修 H04c 的标准入口。 | 独立正常小别名 buffer：检查原逻辑 VA 范围和原生物理 Bind/AliasMgr 分别保持 4 KiB/64 KiB 并在真实最后引用归零；placed 父堆不可重复，未执行越界或证明游戏命中。 |
+| H12-TwinBudgetOwner / 源码 | `CrossFormatAliasTwinRegistry` 创建 twin/延迟 staging 直接记当时的全局 primary budget，释放各项又读最新 primary；正常建新 device wrapper 可替换 primary。租约可能扣减另一活跃账户，而非 L5 最后 wrapper 何时摘除或 H08 何时退账。 | 正常 A 创建合法 1×1 twin，切到带独立记账的 B，再正常释放；A 归零、B 原值不变。先绑定每笔实际记过的预算，不宣称原生/XMem 所有创建入口均已定位或归因曝光。 |
+| PROBE-Small / 诊断缺口 | 专项 pass probe 过滤小于 320×180、非 depth 多层/3D，未纳入部分 D24、原生 RGB9E5/R32_UINT。加 pass hash 无法读 1×1 曝光与 3D GI，不把缺采当 0。普通非数组颜色 RTV mip0/1 的 GPU 像素验收已单列，不扩张到这些形状。 | 共享已存在的小 footprint/合法深度 plane 读法，单次定向事件序号、资源代次、格式 metadata 和实际数值齐才报告；不扩展全量扫描。 |
 | P13-EncodedAlpha / 待证 | 对编码域预乘的 SDR 上层，当前先解码预乘 RGB 再合成；白底+半透明白色在某些输入契约应仍是白，实际公式约 220/255。GDK Present 标志未明确 alpha 域，目前不足以判标题的实际约定。 | 先核 title plane 1 格式/alpha，再用已声明编码预乘与线性预乘两对照；不计为本局实证或把 HDR 负值条目重复计数。 |
 
 **诊断边界（不计新增问题）**：旧室内每 12 帧的原生采样只有一相；新版已有构图匹配的两种 P0 亮度，但采集序号 184/187 不相邻，不代表标题原生 A/B 或 GI/曝光已捕获。用实际写入资源和已完成的 Copy fence 归因，不以汇总曝光形状补缺。旧 [B3 DRED 正向对照](../../../vicebox/runner/build/dot_b3_dred_verify_20261209_024525/report.txt) 只说明另一个 DLL 能采样。R8 的已验 demand 刷新已转出；早先同帧裸 CPU store 后的 descriptor cache-only 仍读红，不等于送了真实 dirty 再失效；仅保留待核其正式合同。
@@ -310,6 +309,15 @@ ABI 边界：本机 GDKX 261000 Gen9 可核 `Signal2X/SignalX` 签名；现行�
 | FrameTiming 死分支 | [源函数 CPU 对照与生产重链](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/present-and-timing-diagnostics/timing-present-link-receipt.json)：删正常入口不可达到的零超时尾/零间隔回退，保持正常时钟调度条件。没有帧率比较。 |
 | R53 旧 GPU 计时状态 | [CPU 原函数统计与重链](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/present-and-timing-diagnostics/timing-present-link-receipt.json)：旧恒零 active-per-frame、无消费 copy max 去除，实际 sum/分母、Frame Span Max、copy avg、频率和 HUD 数值逻辑保存。[真实 GPU timestamp replay](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/present-and-timing-diagnostics/timestamp-native-verification/receipt.json) 是同一正常闭合 list 两次读回，不代表实际游戏 HUD 显示。 |
 | H04a 真实 pool free 子批 | [CPU 模型及真实置位原生 parent/lease 测试](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/placed-heap-accounting-r76-mirror/heap-and-mirror-verification/receipt.json)：从挂了 native tag 的同一 account 维护占用，独立 committed 不会侵占已确认可复用空间；释放 COM 与正常回收决策同行验收。总物理归属还未迁移。 |
+
+### 2026-12-09 10:28（北京时间）：读回寿命、遥测与 RTV 原生像素
+
+一次合并相关的三个定向模块，不包含游戏、实际窗口扫描、FSR SDK、部署、灯光与 141 归因。证据按各自冻结输入独立成立。
+
+- **H04b 两个子项**：[原始用例与独立核对](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/fallback-staging-and-telemetry/fallback-and-logs-readback-reconciliation.json)。RTX 4070 上，PageDir 普通 64 KiB UPLOAD/READBACK：实际池内复用不重复收费，非池化资源和仍被持有的原生对象一直记账，最后真实释放归零；SmallReadback 的 4 KiB 请求走 1,048,576 B native slab，大请求走 4,259,840 B dedicated，清池但留原生引用仍保留两项，逐一释放后归零。保持[外层原始红回执](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/fallback-staging-and-telemetry/fallback-and-logs-verification/receipt.json)：其预期标记误拿另一 64 KiB bucket 比较；同一次真实用例自身 rc=0/结构化 PASS。按冻结源码、原日志及 DLL/EXE SHA 对证，不重跑，不把它作异常、真正内存压力、BAR 或游戏实证。
+- **LOG-RB**：[真实旧输出与 CPU 格式边界](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/telemetry-ab-first-proof/first-proof-receipt.json)。既有 1023 字节处缺换行的证据保留；实际源 formatter 和完整/恰足/短缓冲/格式化错误支路经 CPU，典型最大合成输出 3023 B 含换行，宽旧 WIP 的单独模拟 3241 B；正常底层状态和相邻输出不变。真实调用者和 parser TU 已编译，生产 DLL 已重链；没运行较旧的 decommit/fault 组合，不宣称补回已有日志丢失的字段。
+- **OBS-ExitFlush**：[四个正常退出子进程](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/telemetry-ab-first-proof/first-proof-receipt.json)核对缓存生命周期的真实 C++ 注册顺序，旧 late 在末尾 flush 前结束路径缓存，现静态模式把路径保证活过 flush/collector 析构，dynamic 仍即时取路径。生产 DLL 已重链；无无效读取、没有真的挂起系统，未验证游戏终止或证明是 Windows 141 原因。
+- **普通 PROBE-RTV mip**：[RTX headless 原生回执](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/rtv-mip-native/rtv-mip-receipt.json)：正常 RTV mip0 1280×720 全红、mip1 640×360 全绿，两套原生 RGBA 与导出 BMP 全像素对，分别记录 subresource=0/1、正确大小；同一个正常 DIRECT fence 的末值退休。生产 `CloseColorSubresource/TryRecordClosePass` 参数和实际拷贝有真读回；未经过标题的 Close 包装或真实 PresentX，title token 全零。无数组、多平面、Studio 或室内光照的验收。新增独立 headless 测试入口；原 CPU slot test 不改。
 
 ## 2. 正确性任务（先于激进性能改动）
 

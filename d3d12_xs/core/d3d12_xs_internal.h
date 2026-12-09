@@ -1098,7 +1098,10 @@ void PrepareSelectiveComputeUavReadbacks(
     ScarlettCommandList* list, std::span<const ComputeBufferAliasWriter> writers,
     std::span<ID3D12Resource* const> uavResources,
     UINT64 shaderHashPrefix = 0ull) noexcept;
-bool FormatSelectiveUavReadbackProfile(char* outBuf, size_t outBufBytes, double msPerTick) noexcept;
+inline constexpr size_t kSelectiveUavReadbackProfileTextCapacity = 4096u;
+// Returns snprintf's character count (excluding NUL), or a negative error.
+// The buffer is empty on failure or truncation; reject counts >= capacity.
+int FormatSelectiveUavReadbackProfile(char* outBuf, size_t outBufBytes, double msPerTick) noexcept;
 struct ComputeBufferAliasCopy {
     ID3D12Resource* source = nullptr;
     ComPtr<ID3D12Resource> destination;

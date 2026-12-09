@@ -71,6 +71,10 @@
 - **D05/D06 子批**：三个资源形状初始化改用共享 fixture，原实际数组、标志、采样数和断言保持。[既有 CPU 用例](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/placement-size-and-fixtures-v2/placement-verification/b2-exact-placement-fixture-cpu.log)；父项仍开。
 - **R29 的测试独占模式**已删除，生产实际 allocator/free 路径可直接验收；按 H04a 保留逻辑/原生归属剩余，不将 R29 完整关闭。
 
+### 2026-12-09 10:28（北京时间）：边界与实际验证范围
+
+此提交没有关闭任何新的计划 R 行，不并入在验的纹理/Root/SRV 裁减。两项 staging 是资源账正确性，日志储存是诊断正确性；独立 RTV 测试不是替代原纯 CPU fixture 的冗余测试。详见[运行时审计](D3D12_RUNTIME_REWORK_20261208.md)。
+
 ## 1. 状态与优先级
 
 | 状态 | 含义 |

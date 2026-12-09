@@ -1,4 +1,6 @@
 #include "../integration/uma_coherency_common.h"
+#include "../fixtures/buffer_readback_fixture.h"
+#include "../fixtures/guard_clock_fixture.h"
 
 // Behavioral coverage: GPU-RO MarkWritten clipping, differential selective UAV
 // readback, >4 MiB GPU-written block preservation & readback self-epoch
@@ -19,6 +21,88 @@ bool TryStageUmaPlacedTexture(
 
 namespace pc_compat::uma_coherency_test {
 namespace {
+
+int RunPageDirectoryRecyclerCharge()
+{
+    using Microsoft::WRL::ComPtr;
+    using namespace pc_compat::pool_core;
+    ComPtr<ID3D12Device> device;
+    if (!CreateOracleD3D12Device(device)) return ReturnTestBlocked("PageDir staging device unavailable");
+    struct RestorePrimaryBudget {
+        std::shared_ptr<ScarlettVramBudget> previous = ScarlettVramBudget::GetPrimaryInstance();
+        ~RestorePrimaryBudget() { ScarlettVramBudget::SetPrimaryInstance(previous); }
+    } restoreBudget;
+    const auto budget = std::make_shared<ScarlettVramBudget>();
+    if (!budget->Account()) return kTestRcFail;
+    ScarlettVramBudget::SetPrimaryInstance(budget);
+    const auto charged = [&](UINT64 bytes) {
+        const auto snap = budget->SnapshotPhysicalAccount();
+        return snap.PoolBytes(PhysicalMemoryPool::Upload, PhysicalMemoryPlace::Pc) == bytes &&
+               snap.TotalBytes(PhysicalMemoryPlace::Pc) == bytes &&
+               snap.TotalBytes(PhysicalMemoryPlace::Card) == 0ull;
+    };
+
+    // Exercise the production recycler's cache-admission limit with one small
+    // logical slot. No full-size arena, resource pressure or queue work is needed.
+    constexpr UINT64 kCapacity = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    const auto verify = [&](D3D12_HEAP_TYPE type, D3D12_RESOURCE_STATES state, bool map) {
+        PooledBufferRecycler::Config config{};
+        config.heapType = type;
+        config.initialState = state;
+        config.persistentMap = map;
+        config.policy = {1u, kCapacity, kCapacity, kCapacity, 4u, PoolBudgetKind::Staging};
+        PooledBufferRecycler recycler(config);
+        const auto matchesNative = [&](const PooledBufferRecycler::AcquiredBuffer& buffer) {
+            if (!buffer.resource || !buffer.lease || buffer.capacityBytes != kCapacity ||
+                (buffer.mapped != nullptr) != map) {
+                return false;
+            }
+            const auto desc = buffer.resource->GetDesc();
+            D3D12_HEAP_PROPERTIES heap{};
+            return SUCCEEDED(buffer.resource->GetHeapProperties(&heap, nullptr)) &&
+                   heap.Type == type && desc.Width == kCapacity &&
+                   device->GetResourceAllocationInfo(0u, 1u, &desc).SizeInBytes == kCapacity;
+        };
+
+        PooledBufferRecycler::AcquiredBuffer cached{}, standalone{};
+        if (FAILED(recycler.Acquire(device.Get(), 4096ull, cached)) ||
+            !matchesNative(cached) || !cached.pooled || cached.reused || !charged(kCapacity)) {
+            return false;
+        }
+        const auto* const sameNative = cached.resource.Get();
+        cached = {};
+        if (FAILED(recycler.Acquire(device.Get(), 4096ull, cached)) || !cached.reused ||
+            cached.resource.Get() != sameNative || !charged(kCapacity)) {
+            return false;
+        }
+        if (FAILED(recycler.Acquire(device.Get(), 4096ull, standalone)) ||
+            !matchesNative(standalone) || standalone.pooled || standalone.reused ||
+            standalone.resource.Get() == sameNative || !charged(2ull * kCapacity) ||
+            recycler.Metrics().liveBytes != kCapacity || recycler.Metrics().liveEntries != 1ull) {
+            return false;
+        }
+        if (map) {
+            const D3D12_RANGE noWrites{0u, 0u};
+            standalone.resource->Unmap(0u, &noWrites);
+        }
+        auto retainedStandalone = standalone.resource;
+        standalone = {};
+        recycler.Clear();
+        if (recycler.Metrics().liveEntries != 0ull || !charged(2ull * kCapacity)) return false;
+        retainedStandalone.Reset();
+        if (!charged(kCapacity)) return false;
+        cached = {};
+        return charged(0ull);
+    };
+
+    if (!verify(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, true) ||
+        !verify(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, false)) {
+        std::puts("[H04b-PageDir] cache reuse, standalone admission or native budget retirement differs");
+        return kTestRcFail;
+    }
+    std::puts("[H04b-PageDir] UPLOAD and READBACK: 64 KiB each; reuse charged once, held standalone and cached refs retire to zero");
+    return kTestRcPass;
+}
 
 int RunOneShotUmaStagingCharge()
 {
@@ -123,6 +207,98 @@ int RunOneShotUmaStagingCharge()
         return kTestRcFail;
     }
     std::puts("[H04b] UPLOAD 8396800 B copied, native/account 8454144 B, final native release zero");
+    return kTestRcPass;
+}
+
+int RunNativeReadbackStagingCharge()
+{
+    using Microsoft::WRL::ComPtr;
+    using namespace pc_compat::d3d12_internal;
+    using namespace pc_compat::d3d12_internal::cmdlist_core_detail;
+    constexpr UINT64 kSmallBytes = 4096ull;
+    constexpr UINT64 kLargeBytes = 4ull * 1024ull * 1024ull + sizeof(UINT64);
+    constexpr UINT64 kLargeWidth = 4198400ull;
+    constexpr UINT64 kLargeNativeBytes = 4259840ull;
+    ComPtr<ID3D12Device> device;
+    if (!CreateOracleD3D12Device(device)) return ReturnTestBlocked("readback staging device unavailable");
+    const auto prior = ScarlettVramBudget::GetPrimaryInstance();
+    const auto budget = std::make_shared<ScarlettVramBudget>();
+    if (!budget->Account()) return kTestRcFail;
+    ScarlettVramBudget::SetPrimaryInstance(budget);
+    const auto cleanup = test_fixtures::MakeScopeExit([&]() noexcept {
+        cmdlist3d::uma_internal::ReleaseCmdListStagingPoolsForDevice(device.Get());
+        ScarlettVramBudget::SetPrimaryInstance(prior);
+    });
+    const auto charged = [&](UINT64 bytes) {
+        const auto snap = budget->SnapshotPhysicalAccount();
+        return snap.PoolBytes(PhysicalMemoryPool::Upload, PhysicalMemoryPlace::Pc) == bytes &&
+               snap.TotalBytes(PhysicalMemoryPlace::Pc) == bytes &&
+               snap.TotalBytes(PhysicalMemoryPlace::Card) == 0ull &&
+               budget->LivePooledGpuUploadBytes() == 0ull;
+    };
+
+    const D3D12_HEAP_PROPERTIES heap{
+        D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, kLargeBytes, 1u, 1u, 1u,
+        DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+    test_fixtures::ScopedVirtualAlloc cpu;
+    ComPtr<ID3D12Resource> nativeTarget, titleTarget;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> nativeList;
+    if (!cpu.Allocate(static_cast<size_t>(kLargeBytes)) ||
+        FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(nativeTarget.GetAddressOf()))) ||
+        FAILED(ScarlettResource::Wrap(nativeTarget.Get(), reinterpret_cast<UINT64>(cpu.Get()),
+            kLargeBytes, false, IID_PPV_ARGS(titleTarget.GetAddressOf()), nullptr, &desc)) ||
+        FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+            IID_PPV_ARGS(allocator.GetAddressOf()))) ||
+        FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
+            IID_PPV_ARGS(nativeList.GetAddressOf())))) {
+        return ReturnTestBlocked("readback staging fixture allocation failed");
+    }
+
+    // Exercise the production stage-only entry used by ResolveQueryData for
+    // UPLOAD destinations. No query is resolved and no command is submitted.
+    ScarlettCommandList list(std::move(nativeList), allocator.Get(), false, nullptr);
+    CommandListCoreSideState side{};
+    ComPtr<ID3D12Resource> pooledReadback, dedicatedReadback;
+    UINT64 offset = UINT64_MAX;
+    if (!TryStageUploadQueryResolveReadback(&list, &side, titleTarget.Get(), nativeTarget.Get(),
+            0ull, kSmallBytes, pooledReadback, offset) || !pooledReadback || offset != 0ull ||
+        !TryStageUploadQueryResolveReadback(&list, &side, titleTarget.Get(), nativeTarget.Get(),
+            0ull, kLargeBytes, dedicatedReadback, offset) || !dedicatedReadback || offset != 0ull ||
+        dedicatedReadback.Get() == pooledReadback.Get() || side.placedBufferReadbacks.size() != 2u) {
+        std::puts("[H04b-Readback] staging declined the ordinary request");
+        return kTestRcFail;
+    }
+    const auto smallDesc = pooledReadback->GetDesc();
+    const auto largeDesc = dedicatedReadback->GetDesc();
+    const UINT64 smallBytes = device->GetResourceAllocationInfo(0u, 1u, &smallDesc).SizeInBytes;
+    const UINT64 largeBytes = device->GetResourceAllocationInfo(0u, 1u, &largeDesc).SizeInBytes;
+    D3D12_HEAP_PROPERTIES smallHeap{}, largeHeap{};
+    if (FAILED(pooledReadback->GetHeapProperties(&smallHeap, nullptr)) ||
+        FAILED(dedicatedReadback->GetHeapProperties(&largeHeap, nullptr)) ||
+        smallHeap.Type != D3D12_HEAP_TYPE_READBACK || largeHeap.Type != D3D12_HEAP_TYPE_READBACK ||
+        smallDesc.Width < 1024ull * 1024ull || smallDesc.Width > 4ull * 1024ull * 1024ull ||
+        smallBytes != smallDesc.Width || largeDesc.Width != kLargeWidth ||
+        largeBytes != kLargeNativeBytes || !charged(smallBytes + largeBytes)) {
+        std::puts("[H04b-Readback] missing or incorrect native READBACK footprint charge");
+        return kTestRcFail;
+    }
+
+    // Stage records and the pool may go away before these independent native refs.
+    side.placedBufferReadbacks.clear();
+    cmdlist3d::uma_internal::ReleaseCmdListStagingPoolsForDevice(device.Get());
+    if (!charged(smallBytes + largeBytes)) {
+        std::puts("[H04b-Readback] dropping the pool retired live native charges");
+        return kTestRcFail;
+    }
+    dedicatedReadback.Reset();
+    if (!charged(smallBytes)) return kTestRcFail;
+    pooledReadback.Reset();
+    if (!charged(0ull)) return kTestRcFail;
+    std::printf("[H04b-Readback] native READBACK pooled=%llu, standalone=%llu; final native refs retire to zero\n",
+                smallBytes, largeBytes);
     return kTestRcPass;
 }
 
@@ -1631,8 +1807,9 @@ int RunUavWidthClampAndDecommitGuard()
             }
             ScopedUmaResourceHygiene n9Hygiene({n9Native.Get()});
             const auto readCapFailCount = []() noexcept -> UINT64 {
-                char buf[1024]{};
-                if (!pc_compat::d3d12_internal::FormatSelectiveUavReadbackProfile(buf, sizeof(buf), 1.0)) {
+                char buf[pc_compat::d3d12_internal::kSelectiveUavReadbackProfileTextCapacity]{};
+                const int n = pc_compat::d3d12_internal::FormatSelectiveUavReadbackProfile(buf, sizeof(buf), 1.0);
+                if (n <= 0 || static_cast<size_t>(n) >= sizeof(buf)) {
                     return UINT64_MAX;
                 }
                 const char* p = std::strstr(buf, "capFail=");
@@ -1707,9 +1884,17 @@ void RegisterGpuOwnershipAndReadbackCases(std::vector<pc_compat::test_runner::Ca
     using pc_compat::test_runner::kDepGpu;
 
     cases.push_back(MakeCaseSpec(
+        "h04b-page-directory-recycler-charge", "memory", "h04b,staging", kDepGpu, true, true, false,
+        "PageDir recycler charges pooled and uncached native buffers exactly once",
+        &RunPageDirectoryRecyclerCharge));
+    cases.push_back(MakeCaseSpec(
         "h04b-one-shot-uma-staging-charge", "memory", "h04b,staging", kDepGpu, true, true, false,
         "Large placed-footprint CPU staging charges native bytes until the final COM release",
         &RunOneShotUmaStagingCharge));
+    cases.push_back(MakeCaseSpec(
+        "h04b-native-readback-charge", "memory", "h04b,staging", kDepGpu, true, true, false,
+        "Pooled and standalone native READBACK hold separate charges through final COM release",
+        &RunNativeReadbackStagingCharge));
     cases.push_back(MakeCaseSpec(
         "post-dispatch-uav-barriers", "memory", "gpu-ownership,uav", kDepGpu, true, true, false,
         "Post-dispatch UAV barriers GPU oracle",

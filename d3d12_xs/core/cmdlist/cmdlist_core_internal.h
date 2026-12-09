@@ -478,6 +478,15 @@ bool TryQueueBufferCpuReadback(
     UINT64 dstGpuOffset,
     UINT64 copyBytes,
     BufferReadbackOptions options = {}) noexcept;
+bool TryStageUploadQueryResolveReadback(
+    ScarlettCommandList* self,
+    CommandListCoreSideState* side,
+    ID3D12Resource* rawDest,
+    ID3D12Resource* dstNative,
+    UINT64 dstOffset,
+    UINT64 copyBytes,
+    ComPtr<ID3D12Resource>& outStagingRb,
+    UINT64& outStagingOffset) noexcept;
 
 // Value-prefix sealing owned by command-list lifecycle core (d3d12_xs_cmdlist_core.cpp).
 HRESULT SealValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& side);

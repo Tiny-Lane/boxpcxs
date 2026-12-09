@@ -40,7 +40,6 @@ void GetTranslatedGraphicsSkipBreakdown(
 void FormatTranslatedIndirectSkipSummary(char* outBuf, size_t outBufBytes) noexcept;
 void GetTranslatedGfxTableResolveErrorCounts(UINT64& outOom, UINT64& outInv) noexcept;
 UINT64 GetSrvWriteDedupHits() noexcept;
-bool FormatSelectiveUavReadbackProfile(char* outBuf, size_t outBufBytes, double msPerTick) noexcept;
 bool FormatTableUmaProfile(char* outBuf, size_t outBufBytes, double msPerTick) noexcept;
 bool FormatQueryPredicationTelemetry(char* outBuf, size_t outBufBytes) noexcept;
 
@@ -840,8 +839,19 @@ private:
                 loadMs(phase.computeSubUavShadowTicks), loadMs(phase.computeSubUavReadbackTicks),
                 loadMs(phase.computeSubNativeRecTicks), loadMs(phase.computeSubFallbackTicks),
                 loadMs(phase.computeSubSlotMemoryTicks)));
-            if (FormatSelectiveUavReadbackProfile(line, sizeof(line), msPerTick)) {
-                appendFmt(static_cast<int>(std::strlen(line)));
+            {
+                char uavProfile[kSelectiveUavReadbackProfileTextCapacity]{};
+                const int n = FormatSelectiveUavReadbackProfile(uavProfile, sizeof(uavProfile), msPerTick);
+                if (n > 0 && static_cast<size_t>(n) < sizeof(uavProfile)) {
+                    out.append(uavProfile, static_cast<size_t>(n));
+                } else if (n > 0) {
+                    appendFmt(std::snprintf(
+                        line, sizeof(line),
+                        "[pc_compat][uav_rb_prof_status] status=truncated required_chars=%d buffer_bytes=%zu\n",
+                        n, sizeof(uavProfile)));
+                } else {
+                    out.append("[pc_compat][uav_rb_prof_status] status=format_error\n");
+                }
             }
             if (FormatTableUmaProfile(line, sizeof(line), msPerTick)) {
                 appendFmt(static_cast<int>(std::strlen(line)));
@@ -1551,7 +1561,13 @@ private:
 
 InProcessTelemetryCollector& GetTelemetryCollector() noexcept
 {
-    static InProcessTelemetryCollector s_collector;
+    static InProcessTelemetryCollector s_collector = []() noexcept {
+        // Construct the cached path first so it outlives final flush and collector teardown.
+        if (!ShouldBypassEnvVarCache()) {
+            static_cast<void>(GetTelemetryFilePathCachedRef());
+        }
+        return InProcessTelemetryCollector{};
+    }();
     static const bool s_atexitArmed = []() noexcept {
         std::atexit([]() { s_collector.Flush(true); });
         return true;

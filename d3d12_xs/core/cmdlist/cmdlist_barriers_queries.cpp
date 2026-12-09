@@ -3468,16 +3468,6 @@ void STDMETHODCALLTYPE ScarlettCommandList::BarrierX(
 
 namespace cmdlist_core_detail {
 
-bool TryStageUploadQueryResolveReadback(
-    ScarlettCommandList* self,
-    CommandListCoreSideState* side,
-    ID3D12Resource* rawDest,
-    ID3D12Resource* dstNative,
-    UINT64 dstOffset,
-    UINT64 copyBytes,
-    ComPtr<ID3D12Resource>& outStagingRb,
-    UINT64& outStagingOffset) noexcept;
-
 namespace {
 
 struct QueryPredicationTelemetryCounters {

@@ -468,6 +468,14 @@ public:
         out.capacityBytes = allocBytes;
         out.reused = false;
 
+        // Every newly allocated buffer has the same native lifetime, even if
+        // the recycler cannot keep it. Reuse returns above without tagging again.
+        const auto intSub = (config_.policy.budgetKind == PoolBudgetKind::Internal)
+            ? ScarlettVramBudget::InternalL1Sub::DetileUav
+            : ScarlettVramBudget::InternalL1Sub::Other;
+        AttachVramBudgetTag(created.Get(), allocBytes, config_.policy.budgetKind,
+                            config_.policy.stagingSub, intSub);
+
         std::vector<Entry> evicted;
         const bool poolEligible =
             config_.policy.maxEntries > 0u &&
@@ -488,21 +496,10 @@ public:
                     entry.mapped = mappedPtr;
                     entry.capacityBytes = allocBytes;
                     entry.lastUsedSeq = ++useSeq_;
-                    const auto intSub = (config_.policy.budgetKind == PoolBudgetKind::Internal)
-                        ? ScarlettVramBudget::InternalL1Sub::DetileUav
-                        : ScarlettVramBudget::InternalL1Sub::Other;
                     try {
                         entries_.push_back(std::move(entry));
                         totalBytes_ += allocBytes;
                         out.pooled = true;
-                        // Attach COM lifetime budget tag directly to the native D3D12 resource so
-                        // bytes remain charged until the final GPU/caller reference retires.
-                        AttachVramBudgetTag(
-                            entries_.back().resource.Get(),
-                            allocBytes,
-                            config_.policy.budgetKind,
-                            config_.policy.stagingSub,
-                            intSub);
                     } catch (...) {
                     }
                 }

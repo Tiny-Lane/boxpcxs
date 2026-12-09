@@ -1958,23 +1958,8 @@ struct SmallReadbackSlab {
     UINT64 capacity = 0ull;
     UINT64 cursor = 0ull;
     UINT64 lastUsedSeq = 0ull;
-    std::weak_ptr<pc_compat::ScarlettVramBudget> budgetWeak;
-    bool accountedInBudget = false;
 
-    ~SmallReadbackSlab() noexcept
-    {
-        if (pc_compat::pool_core::IsProcessShuttingDown()) {
-            static_cast<void>(buffer.Detach());
-            return;
-        }
-        buffer.Reset();
-        if (accountedInBudget && capacity > 0ull) {
-            if (auto budget = budgetWeak.lock()) {
-                budget->RecordStagingFree(capacity);
-            }
-            accountedInBudget = false;
-        }
-    }
+    ~SmallReadbackSlab() noexcept { pc_compat::pool_core::SafeReleaseComOnTeardown(buffer); }
 };
 
 class SmallReadbackStagingPool final {
@@ -2259,10 +2244,19 @@ private:
         heap.Type = D3D12_HEAP_TYPE_READBACK;
         heap.CreationNodeMask = 1u;
         heap.VisibleNodeMask = 1u;
-        return device->CreateCommittedResource(
+        const HRESULT hr = device->CreateCommittedResource(
             &heap, D3D12_HEAP_FLAG_NONE, &desc,
             D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
             IID_PPV_ARGS(outBuf.GetAddressOf()));
+        if (SUCCEEDED(hr) && outBuf) {
+            if (const auto budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance()) {
+                // Keep the existing host staging budget bucket for both pooled and
+                // standalone READBACK resources. The last native ref owns the charge.
+                (void)pc_compat::PhysicalAllocationLeaseTag::TagCommittedResource(
+                    budget->Account(), device, outBuf.Get(), heap, pc_compat::PhysicalMemoryPool::Upload);
+            }
+        }
+        return hr;
     }
 
     static std::unique_ptr<SmallReadbackSlab> CreateSlab(
@@ -2280,11 +2274,6 @@ private:
         slab->buffer = std::move(buffer);
         slab->capacity = slabBytes;
         slab->cursor = 0ull;
-        if (const auto budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance()) {
-            budget->RecordStagingAlloc(slabBytes);
-            slab->budgetWeak = budget;
-            slab->accountedInBudget = true;
-        }
         return slab;
     }
 
@@ -8515,10 +8504,10 @@ void PropagateSelectiveComputeUavCrossAliases(
     g_selectiveUavProf.aliasCopyGroups.fetch_add(copyGroups, std::memory_order_relaxed);
 }
 
-bool FormatSelectiveUavReadbackProfile(char* outBuf, size_t outBufBytes, double msPerTick) noexcept
+int FormatSelectiveUavReadbackProfile(char* outBuf, size_t outBufBytes, double msPerTick) noexcept
 {
     if (!outBuf || outBufBytes == 0u) {
-        return false;
+        return -1;
     }
     const auto loadMs = [&](const auto& ticks) noexcept -> double {
         return static_cast<double>(ticks.load(std::memory_order_relaxed)) * msPerTick;
@@ -8645,7 +8634,10 @@ bool FormatSelectiveUavReadbackProfile(char* outBuf, size_t outBufBytes, double 
         loadCount(g_placedTexRbDiag.rejUploadOrHeap),
         loadCount(g_placedTexRbDiag.rejTooLarge),
         loadCount(g_placedTexRbDiag.rejPrepare));
-    return n > 0;
+    if (n <= 0 || static_cast<size_t>(n) >= outBufBytes) {
+        outBuf[0] = '\0';
+    }
+    return n;
 }
 
 namespace copy_detail {
