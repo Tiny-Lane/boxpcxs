@@ -5682,6 +5682,138 @@ bool RunTiledTexture1dLayoutAndReadbackOracle(ID3D12Device& device)
     return true;
 }
 
+// Verify the demand-materialization refresh, not another view's cache-only lookup.
+bool RunPartialUmaWrittenZeroGpuOracle(ID3D12Device& device, const char* xmemPath)
+{
+    constexpr UINT kSlices = 3u;
+    using Pixel = std::array<UINT8, 4u>;
+    using Samples = std::array<Pixel, kSlices>;
+    const auto desc = test_fixtures::Texture2DDesc(64ull, 128u, DXGI_FORMAT_R8G8B8A8_UNORM,
+        2u, kSlices, D3D12_RESOURCE_FLAG_NONE, D3D12_TEXTURE_LAYOUT_UNKNOWN);
+    ScarlettTextureLayout layout{};
+    CHECK(ComputeScarlettTextureLayout(desc, layout) == S_OK);
+    CHECK(layout.slices == kSlices && layout.mipLevels == 2u);
+    const size_t pageCount = (layout.totalSizeBytes + kPage - 1u) / kPage;
+    PhysicalFixture physical;
+    CHECK(physical.Load(xmemPath) && physical.AllocatePages(pageCount));
+    std::vector<size_t> pages(pageCount);
+    std::iota(pages.begin(), pages.end(), size_t{0});
+    CHECK(physical.OpenWindow(kLeft, std::span<const size_t>{pages}));
+    const auto va = physical.Va(kLeft);
+    const auto original = mapped_identity::QueryDirectPhysicalSpan(va, layout.totalSizeBytes);
+    CHECK(original.Valid());
+    CHECK(layout.arrayStrideBytes % sizeof(uint32_t) == 0u &&
+          layout.arrayStrideBytes * kSlices <= pageCount * kPage);
+    const auto fillSlice = [&](UINT slice, uint32_t rgba) noexcept {
+        auto* first = reinterpret_cast<uint32_t*>(physical.Data(kLeft) + slice * layout.arrayStrideBytes);
+        std::fill_n(first, layout.arrayStrideBytes / sizeof(rgba), rgba);
+    };
+    fillSlice(0u, 0xFF0000FFu);
+    fillSlice(1u, 0xFF00FF00u);
+    fillSlice(2u, 0u);  // This layer starts neutral and is never published from CPU data.
+
+    auto registry = ScarlettResourceAddressRegistry::Create();
+    auto resolver = ScarlettSrvBackingResolver::Create(&device, registry);
+    auto uploader = ScarlettUmaUploader::Create(&device);
+    CHECK(registry && resolver && uploader);
+    const auto cleanup = test_fixtures::MakeScopeExit([&]() noexcept {
+        resolver->Clear();
+        srv_backing::PlacedUmaTextureHeapPool::Instance().ReleaseForDevice(&device);
+    });
+    resolver->SetLazyWorldTextures(true);
+    resolver->SetTextureUploader(&ScarlettUmaUploader::UploadTextureCallback, uploader.get());
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+    srv.Format = desc.Format;
+    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv.Texture2DArray = {0u, 2u, 0u, kSlices, 0u, 0.0f};
+    alignas(8) std::byte rawView[64u]{};
+    std::memcpy(rawView, &srv, sizeof(srv));
+    std::memcpy(rawView + 0x28u, &va, sizeof(va));
+    ScarlettDescriptorBridge::NativeSrv decoded{};
+    ScarlettSrvBackingResolver::DeferredUmaTextureDesc deferred{};
+    CHECK(SUCCEEDED(resolver->Decode(&desc, rawView, decoded, nullptr, &deferred)));
+    CHECK(deferred.isDeferred && deferred.titleAddr == va && deferred.minResidentMip == 0u);
+
+    ComPtr<ID3D12Resource> native;
+    CHECK(resolver->MaterializeDeferredUmaTextureAndUpload(deferred, native) == S_OK && native);
+    srv_backing::UmaTextureCoherencyEntry beforeCoh{};
+    auto& coherency = srv_backing::UmaTextureCoherencyCache::Instance();
+    CHECK(coherency.Lookup(native.Get(), beforeCoh));
+    CHECK(!beforeCoh.uploaded && beforeCoh.hasDigest && beforeCoh.allocatedBaseMip == 0u &&
+          beforeCoh.minUploadedMip == 0u && beforeCoh.titleAddr == va);
+    const auto nativeDesc = native->GetDesc();
+    CHECK(nativeDesc.DepthOrArraySize == kSlices && nativeDesc.MipLevels == layout.mipLevels);
+    std::array<D3D12_PLACED_SUBRESOURCE_FOOTPRINT, 2u * kSlices> footprints{};
+    UINT64 readbackBytes = 0ull;
+    device.GetCopyableFootprints(&nativeDesc, 0u, static_cast<UINT>(footprints.size()), 0ull,
+        footprints.data(), nullptr, nullptr, &readbackBytes);
+    ComPtr<ID3D12Resource> readback;
+    CHECK(readbackBytes != 0ull && readbackBytes != UINT64_MAX);
+    CHECK(SUCCEEDED(test_fixtures::CreateCommittedBuffer(
+        &device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, readbackBytes, readback)));
+    test_fixtures::CommandQueueFixture queue;
+    CHECK(SUCCEEDED(queue.Initialize(&device)));
+    const auto sample = [&](Samples& pixels) -> bool {
+        CHECK(SUCCEEDED(queue.BeginRecording()));
+        for (UINT slice = 0u; slice < kSlices; ++slice) {
+            const UINT subresource = slice * nativeDesc.MipLevels;
+            auto toSource = test_fixtures::TransitionBarrier(native.Get(), D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_COPY_SOURCE, subresource);
+            queue.List()->ResourceBarrier(1u, &toSource);
+            D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
+            src.pResource = native.Get();
+            src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            src.SubresourceIndex = subresource;
+            dst.pResource = readback.Get();
+            dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            dst.PlacedFootprint = footprints[subresource];
+            constexpr D3D12_BOX firstTexel{0u, 0u, 0u, 1u, 1u, 1u};
+            queue.List()->CopyTextureRegion(&dst, 0u, 0u, 0u, &src, &firstTexel);
+            std::swap(toSource.Transition.StateBefore, toSource.Transition.StateAfter);
+            queue.List()->ResourceBarrier(1u, &toSource);
+        }
+        CHECK(SUCCEEDED(queue.CloseIfOpen()));
+        CHECK(SUCCEEDED(uploader->SyncPendingImmediateUploadsOnQueue(queue.Queue())));
+        CHECK(SUCCEEDED(queue.SubmitAndWait(10000u)));
+        for (UINT slice = 0u; slice < kSlices; ++slice) {
+            CHECK(SUCCEEDED(test_fixtures::ReadbackBufferBytes(readback.Get(),
+                footprints[slice * nativeDesc.MipLevels].Offset, pixels[slice].data(), pixels[slice].size())));
+        }
+        return true;
+    };
+
+    constexpr Samples expectedBefore{{{255u, 0u, 0u, 255u}, {0u, 255u, 0u, 255u}, {128u, 128u, 128u, 0u}}};
+    Samples before{}, after{};
+    CHECK(sample(before) && before == expectedBefore);
+    fillSlice(0u, 0u);
+    CHECK(mapped_identity::QueryDirectPhysicalSpan(va, layout.totalSizeBytes).SameObservation(original));
+
+    auto& recency = srv_backing::UmaTextureRecencyTracker::Instance();
+    recency.UpdateCurrentFrame(recency.CurrentFrame() + 1ull);
+    ComPtr<ID3D12Resource> refreshed;
+    CHECK(resolver->MaterializeDeferredUmaTextureAndUpload(deferred, refreshed) == S_OK);
+    CHECK(refreshed.Get() == native.Get());
+    srv_backing::UmaTextureCoherencyEntry afterCoh{};
+    CHECK(coherency.Lookup(native.Get(), afterCoh) && afterCoh.hasDigest && !afterCoh.uploaded);
+    CHECK(afterCoh.digestLo != beforeCoh.digestLo || afterCoh.digestHi != beforeCoh.digestHi);
+    std::puts("R8 witness: demand refresh updated the digest on the same native partial texture");
+
+    auto expectedAfter = expectedBefore;
+    expectedAfter[0] = {};
+    CHECK(sample(after));
+    if (after != expectedAfter) {
+        for (size_t slice = 0u; slice < after.size(); ++slice) {
+            const auto& p = after[slice];
+            std::fprintf(stderr, "partial UMA zero layer %zu: (%u,%u,%u,%u)\n", slice,
+                static_cast<UINT>(p[0]), static_cast<UINT>(p[1]), static_cast<UINT>(p[2]), static_cast<UINT>(p[3]));
+        }
+    }
+    CHECK(after == expectedAfter);
+    std::puts("PASS: demand refresh changed published red to zero, retained green and never-published neutral");
+    return true;
+}
+
 // Historical R28 P0-3B: Live bindless 2D textures survive trim under zero-byte OOM cache budgets.
 bool RunZeroBudgetLiveTextureRetentionOracle(ID3D12Device& device)
 {
@@ -5957,6 +6089,12 @@ std::vector<CaseSpec> BuildCaseRegistry()
     cases.push_back(makeGpu("tiled-tex1d-layout-and-readback",
         "Tiled TEXTURE1D materialization, GPU palette readback & live eviction pinning",
         [](ID3D12Device& dev) { return RunTiledTexture1dLayoutAndReadbackOracle(dev); }, "tiled-tex1d-visual,texture-layout"));
+    cases.push_back(makeAlias("partial_uma_written_zero_gpu",
+        "Demand refresh updates an already published CPU-owned UMA layer to zero without changing neutral",
+        [](SuiteFixtureState& state) {
+            return RunPartialUmaWrittenZeroGpuOracle(*state.device.Get(),
+                state.xmemPath.empty() ? nullptr : state.xmemPath.c_str());
+        }));
     cases.push_back(makeGpu("zero-budget-live-tex-retention",
         "Live bindless texture retention under zero-byte OOM cache trim budgets",
         [](ID3D12Device& dev) { return RunZeroBudgetLiveTextureRetentionOracle(dev); }, "tiled-tex1d-visual,lossless-reclaim"));

@@ -312,7 +312,7 @@ inline HRESULT ScarlettUmaUploader::PrepareTextureStaging(
     StagingUsage usage,
     PreparedTextureUpload& outPrepared,
     bool skipRangeValidation,
-    const ScarlettTextureLayout* precomputedLayout) noexcept
+    const ScarlettTextureLayout* precomputedLayout, bool stageVerifiedZero) noexcept
 {
     outPrepared = {};
 
@@ -356,9 +356,17 @@ inline HRESULT ScarlettUmaUploader::PrepareTextureStaging(
     std::unique_ptr<std::byte[]> umaScratch;
     size_t scratchCapacity = 0u;
     bool unreadable = false;
-    const bool ok = uma_upload_detail::StageUmaTextureTransferPlan(
-        plan, cpuSrc, staging.data, plan.totalStagingBytes, skipRangeValidation,
-        umaScratch, scratchCapacity, /*outDigests=*/nullptr, unreadable);
+    bool ok = true;
+    if (stageVerifiedZero) {
+        // The caller scanned this exact subresource. Do not copy live bytes a
+        // second time and then publish them as zero if the CPU has since written.
+        // Current transfer formats preserve an all-zero payload, including B4G4R4A4 expansion.
+        std::memset(staging.data, 0, static_cast<size_t>(plan.totalStagingBytes));
+    } else {
+        ok = uma_upload_detail::StageUmaTextureTransferPlan(
+            plan, cpuSrc, staging.data, plan.totalStagingBytes, skipRangeValidation,
+            umaScratch, scratchCapacity, /*outDigests=*/nullptr, unreadable);
+    }
 
     staging.FinishWrite(ok ? static_cast<SIZE_T>(plan.totalStagingBytes) : 0u);
     if (!ok) {

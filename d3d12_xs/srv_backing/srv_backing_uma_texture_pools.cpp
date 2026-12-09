@@ -1160,6 +1160,97 @@ HRESULT UploadPlacedTextureMipRangeNow(
     return anyUploaded ? S_OK : S_FALSE;
 }
 
+namespace {
+
+enum class SparseUploadContent : uint8_t { Unreadable, Zero, NonZero };
+enum class SparseUploadPublication : uint8_t { None, NonZero, Zero };
+
+struct SparseUploadProbe {
+    SparseUploadContent content = SparseUploadContent::Unreadable;
+    bool exact = false;
+};
+
+SparseUploadProbe ProbeReadableSparseSpan(UINT64 va, size_t bytes) noexcept
+{
+    if (!va || !bytes) return {};
+    __try {
+        const auto* p = reinterpret_cast<const std::byte*>(static_cast<UINT_PTR>(va));
+        const bool nonZero = uma_upload_detail::StreamFindFirstNonZeroUmaUnchecked(p, bytes) < bytes;
+        return {nonZero ? SparseUploadContent::NonZero : SparseUploadContent::Zero, true};
+    } __except (uma_upload_detail::FilterUmaAccessException(GetExceptionCode())) {
+        return {};
+    }
+}
+
+bool SameSparseSourceLayout(const D3D12_RESOURCE_DESC& a, const D3D12_RESOURCE_DESC& b) noexcept
+{
+    return a.Dimension == b.Dimension && a.Alignment == b.Alignment && a.Width == b.Width &&
+        a.Height == b.Height && a.DepthOrArraySize == b.DepthOrArraySize && a.MipLevels == b.MipLevels &&
+        a.Format == b.Format && a.SampleDesc.Count == b.SampleDesc.Count &&
+        a.SampleDesc.Quality == b.SampleDesc.Quality && a.Layout == b.Layout && a.Flags == b.Flags;
+}
+
+// The native resource owns its publication state. No pointer-keyed entry can survive native
+// destruction; a different source VA/PFN/epoch/layout also starts with no published slices.
+struct SparseUmaUploadHistory final : pool_core::RefCountedIUnknownBase<SparseUmaUploadHistory> {
+    std::mutex mutex;
+    UINT64 sourceVa = 0ull;
+    mapped_identity::DirectPhysicalSpan source{};
+    D3D12_RESOURCE_DESC desc{};
+    uint64_t gpuWriteEpoch = 0ull;
+    std::vector<SparseUploadPublication> subresources;
+};
+
+Microsoft::WRL::ComPtr<SparseUmaUploadHistory> GetSparseUmaUploadHistory(ID3D12Resource& tex) noexcept
+{
+    static constexpr GUID kGuid{0x61929c2bu, 0xc754u, 0x4e9bu,
+        {0x88u, 0x1eu, 0xbau, 0x5cu, 0x90u, 0xf1u, 0x93u, 0x59u}};
+    const auto find = [&]() noexcept {
+        Microsoft::WRL::ComPtr<IUnknown> data;
+        UINT size = sizeof(IUnknown*);
+        Microsoft::WRL::ComPtr<SparseUmaUploadHistory> result;
+        if (SUCCEEDED(tex.GetPrivateData(kGuid, &size, data.GetAddressOf())) &&
+            size == sizeof(IUnknown*) && data) {
+            result.Attach(static_cast<SparseUmaUploadHistory*>(data.Detach()));
+        }
+        return result;
+    };
+    if (auto result = find()) return result;
+    static std::mutex createMutex;
+    std::lock_guard lock(createMutex);
+    auto result = find();
+    if (!result) {
+        result.Attach(new (std::nothrow) SparseUmaUploadHistory());
+        if (result && FAILED(tex.SetPrivateDataInterface(kGuid, result.Get()))) result.Reset();
+    }
+    return result;
+}
+
+struct SparseZeroAdmission {
+    ID3D12Resource* texture = nullptr;
+    UINT64 titleVa = 0ull;
+    UINT64 sourceVa = 0ull;
+    mapped_identity::DirectPhysicalSpan source{};
+    uint64_t gpuWriteEpoch = 0ull;
+
+    static bool IsCurrent(const void* context) noexcept
+    {
+        const auto& state = *static_cast<const SparseZeroAdmission*>(context);
+        const auto ownership = GpuWrittenResourceTracker::Instance().QueryOwnership(state.texture);
+        if (ownership.ownership != GpuWrittenResourceTracker::ResourceOwnership::CpuOwned ||
+            ownership.writeEpoch != state.gpuWriteEpoch ||
+            TextureContentStore::Instance().IsResourceShared(state.texture)) return false;
+        UINT64 before = 0ull, after = 0ull, pfn = 0ull;
+        return mapped_identity::TryGetStableMappingGeneration(before) &&
+            before == state.source.mappingGeneration &&
+            mapped_identity::Query(state.titleVa, state.sourceVa, static_cast<SIZE_T>(state.source.bytes), pfn) == 1 &&
+            pfn == state.source.firstPfn &&
+            mapped_identity::TryGetStableMappingGeneration(after) && after == before;
+    }
+};
+
+} // namespace
+
 HRESULT UploadNonZeroSubresourcesOnly(
     ScarlettUmaUploader& uploader,
     ID3D12Resource& dstTex,
@@ -1169,56 +1260,131 @@ HRESULT UploadNonZeroSubresourcesOnly(
     UINT startMip,
     UINT endMipExclusive,
     UINT& outMinUploadedMip,
-    bool& outUploadedAny) noexcept
+    bool& outUploadedAny,
+    UINT64 refreshTitleVa) noexcept
 {
     const UINT mipLevels = layout.mipLevels;
     const UINT slices = layout.volume ? 1u : layout.slices;
-    if (srcBaseVa == 0ull || mipLevels == 0u || slices == 0u ||
+    if (srcBaseVa == 0ull || mipLevels == 0u || mipLevels > XG_MAX_MIPS || slices == 0u ||
         startMip >= endMipExclusive || endMipExclusive > mipLevels) {
         return E_INVALIDARG;
     }
+    static_assert(XG_MAX_MIPS <= 32u);
     const void* srcPtr = reinterpret_cast<const void*>(static_cast<UINT_PTR>(srcBaseVa));
     const bool packedShared2DTail =
         !layout.volume && (layout.pattern2d != nullptr || layout.xorEquation != nullptr);
-    const auto isMipNonZeroAndReadable = [&](UINT s, UINT m) noexcept -> bool {
+
+    // Untracked, fragmented or remapped CPU storage still follows the original neutral
+    // policy. A dirty notification alone does not prove what happened to any one mip.
+    const auto physical = !layout.volume && (mipLevels > 1u || slices > 1u)
+        ? mapped_identity::QueryDirectPhysicalSpan(srcBaseVa, layout.totalSizeBytes)
+        : mapped_identity::DirectPhysicalSpan{};
+    SparseZeroAdmission zeroAdmission{&dstTex, refreshTitleVa, srcBaseVa, physical, 0ull};
+    Microsoft::WRL::ComPtr<SparseUmaUploadHistory> history;
+    std::unique_lock<std::mutex> historyLock;
+    bool track = false;
+    if (physical.Valid()) {
+        const auto ownership = GpuWrittenResourceTracker::Instance().QueryOwnership(&dstTex);
+        if (ownership.ownership == GpuWrittenResourceTracker::ResourceOwnership::CpuOwned &&
+            !TextureContentStore::Instance().IsResourceShared(&dstTex)) {
+            zeroAdmission.gpuWriteEpoch = ownership.writeEpoch;
+            history = GetSparseUmaUploadHistory(dstTex);
+        }
+    }
+    if (history) {
+        historyLock = std::unique_lock(history->mutex);
+        const size_t count = size_t(slices) * mipLevels;
+        track = (history->sourceVa == srcBaseVa && history->source.SameObservation(physical) &&
+                 history->gpuWriteEpoch == zeroAdmission.gpuWriteEpoch &&
+                 SameSparseSourceLayout(history->desc, scarlettDesc) && history->subresources.size() == count);
+        if (!track) {
+            history->source = {};
+            try {
+                history->subresources.assign(count, SparseUploadPublication::None);
+                history->sourceVa = srcBaseVa;
+                history->source = physical;
+                history->desc = scarlettDesc;
+                history->gpuWriteEpoch = zeroAdmission.gpuWriteEpoch;
+                track = true;
+            } catch (...) {
+                // Memory pressure must not fall back to uploading unproven zeros.
+            }
+        }
+    }
+    const auto probeMip = [&](UINT s, UINT m) noexcept -> SparseUploadProbe {
         if (packedShared2DTail && m >= layout.firstTailMip) {
-            return ScanPackedTailMipHasNonZeroBytesSeh(layout, s, m, srcBaseVa);
+            bool exact = false;
+            const bool nonZero = ScanPackedTailMipHasNonZeroBytesSeh(layout, s, m, srcBaseVa, &exact);
+            return {nonZero ? SparseUploadContent::NonZero :
+                (exact ? SparseUploadContent::Zero : SparseUploadContent::Unreadable), exact};
         }
         const auto& mip = layout.mips[m];
         const size_t sliceOff = static_cast<size_t>(s) * layout.arrayStrideBytes;
         const size_t subBytes = layout.SubresourceBytes(mip);
         if (subBytes == 0u || mip.offsetBytes > layout.totalSizeBytes ||
             sliceOff > layout.totalSizeBytes - mip.offsetBytes) {
-            return false;
+            return {};
         }
         const size_t subOff = sliceOff + mip.offsetBytes;
         const size_t subLen = (std::min)(subBytes, layout.totalSizeBytes - subOff);
-        if (static_cast<UINT64>(subOff) > UINT64_MAX - srcBaseVa) return false;
-        const auto probe = QueryUmaRangeStateFastCached(srcBaseVa + static_cast<UINT64>(subOff), subLen);
-        if (!probe.readable) return false;
-        const UINT64 readVa = (probe.cpuVa != 0ull) ? probe.cpuVa : (srcBaseVa + static_cast<UINT64>(subOff));
-        return ScanUmaSpanHasNonZeroBytesSeh(readVa, subLen);
+        if (static_cast<UINT64>(subOff) > UINT64_MAX - srcBaseVa) return {};
+        const UINT64 subVa = srcBaseVa + static_cast<UINT64>(subOff);
+        const auto probe = QueryUmaRangeStateFastCached(subVa, subLen);
+        if (!probe.readable) return {};
+        const UINT64 readVa = (probe.cpuVa != 0ull) ? probe.cpuVa : subVa;
+        auto result = ProbeReadableSparseSpan(readVa, subLen);
+        result.exact = result.exact && subLen == subBytes && readVa == subVa;
+        return result;
     };
 
     bool anyUploaded = false;
     UINT minMip = UINT_MAX;
     for (UINT s = 0u; s < slices; ++s) {
+        const UINT firstSub = s * mipLevels;
         UINT m = startMip;
         while (m < endMipExclusive) {
-            if (!isMipNonZeroAndReadable(s, m)) {
+            const auto current = probeMip(s, m);
+            if (current.content != SparseUploadContent::NonZero) {
+                if (refreshTitleVa && track && current.content == SparseUploadContent::Zero && current.exact &&
+                    history->subresources[firstSub + m] == SparseUploadPublication::NonZero) {
+                    const ScarlettUmaUploader::VerifiedZeroTextureUpload gate{
+                        &SparseZeroAdmission::IsCurrent, &zeroAdmission};
+                    const HRESULT zeroHr = uploader.UploadTextureNow(
+                        dstTex, scarlettDesc, srcPtr, D3D12_RESOURCE_STATE_COMMON,
+                        /*skipIfAllZero=*/false, &layout, firstSub + m, 1u, &gate);
+                    if (FAILED(zeroHr)) return zeroHr; // Never publish a digest for a rejected refresh.
+                    if (zeroHr == S_OK) {
+                        history->subresources[firstSub + m] = SparseUploadPublication::Zero;
+                        anyUploaded = true;
+                        if (m < minMip) minMip = m;
+                    }
+                }
                 ++m;
                 continue;
             }
             const UINT runStart = m;
+            UINT exactMask = current.exact ? 1u << m : 0u;
             ++m;
-            while (m < endMipExclusive && isMipNonZeroAndReadable(s, m)) {
+            while (m < endMipExclusive) {
+                const auto next = probeMip(s, m);
+                if (next.content != SparseUploadContent::NonZero) break;
+                if (next.exact) exactMask |= 1u << m;
                 ++m;
             }
+            const auto noteNonZero = [&](UINT mip) noexcept {
+                if (track && (exactMask & (1u << mip))) {
+                    UINT64 gen = 0ull;
+                    if (mapped_identity::TryGetStableMappingGeneration(gen) && gen == physical.mappingGeneration) {
+                        history->subresources[firstSub + mip] = SparseUploadPublication::NonZero;
+                    }
+                }
+            };
             const UINT runCount = m - runStart;
             const HRESULT hr = uploader.UploadTextureNow(
                 dstTex, scarlettDesc, srcPtr, D3D12_RESOURCE_STATE_COMMON,
-                /*skipIfAllZero=*/false, &layout, s * mipLevels + runStart, runCount);
+                /*skipIfAllZero=*/false, &layout, firstSub + runStart, runCount);
             if (hr == S_OK) {
+                for (UINT uploaded = runStart; uploaded < m; ++uploaded) noteNonZero(uploaded);
                 anyUploaded = true;
                 if (runStart < minMip) minMip = runStart;
             } else if (hr == HRESULT_FROM_WIN32(ERROR_NOACCESS) && runCount > 1u) {
@@ -1226,8 +1392,9 @@ HRESULT UploadNonZeroSubresourcesOnly(
                 for (UINT subMip = runStart; subMip < runStart + runCount; ++subMip) {
                     const HRESULT subHr = uploader.UploadTextureNow(
                         dstTex, scarlettDesc, srcPtr, D3D12_RESOURCE_STATE_COMMON,
-                        /*skipIfAllZero=*/true, &layout, s * mipLevels + subMip, 1u);
+                        /*skipIfAllZero=*/true, &layout, firstSub + subMip, 1u);
                     if (subHr == S_OK) {
+                        noteNonZero(subMip);
                         anyUploaded = true;
                         if (subMip < minMip) minMip = subMip;
                     } else if (subHr == S_FALSE || subHr == HRESULT_FROM_WIN32(ERROR_NOACCESS)) {
@@ -1666,8 +1833,8 @@ void RefreshFullRangeUmaTextureCoherency(
         HRESULT hr = E_FAIL;
         UINT uploadedMinMip = 0u;
         const bool isProdUploader = (reuploadFn == &ScarlettUmaUploader::UploadTextureCallback && reuploadCtx != nullptr);
-        // Protect neutral-gray-seeded zero array slices and zero mip tails on partially-populated
-        // textures until every slice & mip becomes non-zero.
+        // Keep never-published zero slices/mips neutral, but refresh verified CPU
+        // zeros when the same native subresource has already been uploaded.
         if (isProdUploader && !cohEntry.uploaded &&
             (cohEntry.resolvedScarlettDesc.MipLevels > 1u || cohEntry.resolvedScarlettDesc.DepthOrArraySize > 1u)) {
             ScarlettTextureLayout sparseLayout{};
@@ -1685,7 +1852,8 @@ void RefreshFullRangeUmaTextureCoherency(
                 bool sparseUploadedAny = false;
                 const HRESULT sparseHr = UploadNonZeroSubresourcesOnly(
                     *static_cast<ScarlettUmaUploader*>(reuploadCtx), tex, cohEntry.resolvedScarlettDesc,
-                    sparseLayout, probeVa, 0u, sparseLayout.mipLevels, sparseMinMip, sparseUploadedAny);
+                    sparseLayout, probeVa, 0u, sparseLayout.mipLevels, sparseMinMip, sparseUploadedAny,
+                    cohEntry.titleAddr);
                 if (SUCCEEDED(sparseHr)) {
                     if (outReuploaded) *outReuploaded = sparseUploadedAny;
                     UmaTextureCoherencyCache::Instance().UpdateIfPresent(

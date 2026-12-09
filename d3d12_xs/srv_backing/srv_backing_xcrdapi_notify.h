@@ -827,8 +827,10 @@ inline bool ScanPackedTailMipHasNonZeroBytesSeh(
     const ScarlettTextureLayout& layout,
     UINT slice,
     UINT mipIdx,
-    UINT64 baseVa) noexcept
+    UINT64 baseVa,
+    bool* outExactScan = nullptr) noexcept
 {
+    if (outExactScan) *outExactScan = false;
     if (baseVa == 0ull || layout.volume || mipIdx >= layout.mipLevels || slice >= layout.slices ||
         layout.format.bytes == 0u) {
         return false;
@@ -877,6 +879,7 @@ inline bool ScanPackedTailMipHasNonZeroBytesSeh(
             static_cast<UINT>(elemBytes), slice)) {
         return false;
     }
+    if (outExactScan) *outExactScan = (availBytes == subBytes && readVa == baseVa + srcOff);
     return pc_compat::uma_upload_detail::StreamFindFirstNonZeroUmaUnchecked(
         s_tailScratch.data(), linearBytes) < linearBytes;
 }

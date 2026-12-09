@@ -208,6 +208,13 @@ public:
                             bool skipIfAllZero = true) noexcept;
 
     // Immediate synchronous texture detile + upload on an internal lazily-created DIRECT queue.
+    // A readable subresource was verified to be all-zero by the caller. The
+    // eligibility check must still succeed after staging and any recorder wait.
+    struct VerifiedZeroTextureUpload {
+        bool (*isCurrent)(const void*) noexcept;
+        const void* context;
+    };
+
     HRESULT UploadTextureNow(ID3D12Resource& destTexture,
                              const D3D12_RESOURCE_DESC& scarlettDesc,
                              const void* cpuSrc,
@@ -215,7 +222,8 @@ public:
                              bool skipIfAllZero = true,
                              const ScarlettTextureLayout* precomputedLayout = nullptr,
                              UINT firstSubresource = 0u,
-                             UINT subresourceCount = UINT_MAX) noexcept;
+                             UINT subresourceCount = UINT_MAX,
+                             const VerifiedZeroTextureUpload* verifiedZero = nullptr) noexcept;
 
     // Static callback adapter compatible with ScarlettSrvBackingResolver.
     static HRESULT UploadTextureCallback(void* context,
@@ -342,7 +350,8 @@ private:
                                   StagingUsage usage,
                                   PreparedTextureUpload& outPrepared,
                                   bool skipRangeValidation = false,
-                                  const ScarlettTextureLayout* precomputedLayout = nullptr) noexcept;
+                                  const ScarlettTextureLayout* precomputedLayout = nullptr,
+                                  bool stageVerifiedZero = false) noexcept;
 
     static void EmitBufferCopyCommands(ID3D12GraphicsCommandList& list,
                                        ID3D12Resource& destBuffer,

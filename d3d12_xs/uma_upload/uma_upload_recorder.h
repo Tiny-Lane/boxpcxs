@@ -509,7 +509,7 @@ inline HRESULT ScarlettUmaUploader::UploadTextureNow(
     ID3D12Resource& destTexture, const D3D12_RESOURCE_DESC& scarlettDesc,
     const void* cpuSrc, D3D12_RESOURCE_STATES currentState,
     bool skipIfAllZero, const ScarlettTextureLayout* precomputedLayout,
-    UINT firstSubresource, UINT subresourceCount) noexcept
+    UINT firstSubresource, UINT subresourceCount, const VerifiedZeroTextureUpload* verifiedZero) noexcept
 {
     if (!device_) { RecordFailure(); return E_UNEXPECTED; }
     const bool asyncMode = uma_upload::IsAsyncImmediateUploader(this);
@@ -520,8 +520,10 @@ inline HRESULT ScarlettUmaUploader::UploadTextureNow(
     if (!layoutPtr && ComputeScarlettTextureLayout(scarlettDesc, computedLayout) == S_OK) layoutPtr = &computedLayout;
 
     const bool fullSubresourceUpload = (firstSubresource == 0u && subresourceCount == UINT_MAX);
+    if (verifiedZero && !verifiedZero->isCurrent(verifiedZero->context)) return HRESULT_FROM_WIN32(ERROR_RETRY);
     // Translated-path async GPU Compute detile / async Copy Queue fast path for COMMON textures.
-    if (fullSubresourceUpload && asyncMode && currentState == D3D12_RESOURCE_STATE_COMMON && layoutPtr != nullptr) {
+    if (!verifiedZero && fullSubresourceUpload && asyncMode &&
+        currentState == D3D12_RESOURCE_STATE_COMMON && layoutPtr != nullptr) {
         uma_upload::TranslatedAsyncUploadHooks asyncHooks{};
         if (uma_upload::SnapshotTranslatedAsyncUploadHooks(asyncHooks) && asyncHooks.trySubmitAsyncTexture) {
             UINT64 asyncUploadedBytes = 0ull;
@@ -547,7 +549,7 @@ inline HRESULT ScarlettUmaUploader::UploadTextureNow(
     PreparedTextureUpload prepared;
     const auto prepareTexture = [&]() noexcept {
         return PrepareTextureStaging(destTexture, scarlettDesc, cpuSrc, firstSubresource, subresourceCount,
-                                     skipIfAllZero, stagingUsage, prepared, false, layoutPtr);
+                                     skipIfAllZero, stagingUsage, prepared, false, layoutPtr, verifiedZero != nullptr);
     };
     if (asyncMode) {
         const HRESULT prepHr = prepareTexture();
@@ -563,9 +565,16 @@ inline HRESULT ScarlettUmaUploader::UploadTextureNow(
         asyncMode && (currentState == D3D12_RESOURCE_STATE_COMMON));
     const HRESULT execHr = ExecuteImmediateLocked(
         destTexture, prepared.staging, [&](ID3D12GraphicsCommandList& list) noexcept {
+            // ExecuteImmediateLocked can wait for a reusable ring slot before recording.
+            if (verifiedZero && !verifiedZero->isCurrent(verifiedZero->context)) {
+                return HRESULT_FROM_WIN32(ERROR_RETRY);
+            }
             return EmitTextureCopyCommands(list, destTexture, prepared, currentState);
         });
-    if (FAILED(execHr)) { RecordFailure(); return execHr; }
+    if (FAILED(execHr)) {
+        if (!verifiedZero || execHr != HRESULT_FROM_WIN32(ERROR_RETRY)) RecordFailure();
+        return execHr;
+    }
     uma_upload::NotifySubresourceDedupInvalidated(&destTexture);
     texturesUploaded_.fetch_add(1u, std::memory_order_relaxed);
     bytesUploaded_.fetch_add(prepared.stagingBytes, std::memory_order_relaxed);
