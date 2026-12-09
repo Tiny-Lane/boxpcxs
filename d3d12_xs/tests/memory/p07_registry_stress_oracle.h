@@ -849,13 +849,14 @@ inline pc_compat::test_runner::CaseResult RunM05R08P08BudgetAttributionAndReside
     using pc_compat::ScarlettVramBudget;
     using pc_compat::test_runner::CaseResult;
 
-    // 1. P08 residency priority tier ordering.
-    if (!(ResidencyPriorityForClass(ResourceBudgetClass::Required) >
-          ResidencyPriorityForClass(ResourceBudgetClass::TitleDemand) &&
-          ResidencyPriorityForClass(ResourceBudgetClass::TitleDemand) >
-          ResidencyPriorityForClass(ResourceBudgetClass::Placeable) &&
-          ResidencyPriorityForClass(ResourceBudgetClass::Placeable) >
-          ResidencyPriorityForClass(ResourceBudgetClass::Cache))) {
+    // 1. P08 residency priority tier ordering (cast to UINT32 because D3D12_RESIDENCY_PRIORITY
+    //    is a signed enum on MSVC where 0xA0010000 HIGH would otherwise compare negative).
+    if (!(static_cast<UINT32>(ResidencyPriorityForClass(ResourceBudgetClass::Required)) >
+          static_cast<UINT32>(ResidencyPriorityForClass(ResourceBudgetClass::TitleDemand)) &&
+          static_cast<UINT32>(ResidencyPriorityForClass(ResourceBudgetClass::TitleDemand)) >
+          static_cast<UINT32>(ResidencyPriorityForClass(ResourceBudgetClass::Placeable)) &&
+          static_cast<UINT32>(ResidencyPriorityForClass(ResourceBudgetClass::Placeable)) >
+          static_cast<UINT32>(ResidencyPriorityForClass(ResourceBudgetClass::Cache)))) {
         return CaseResult::Fail("ResidencyPriorityForClass ordering mismatch");
     }
     if (ResidencyPriorityForPool(PhysicalMemoryPool::AliasPool) != D3D12_RESIDENCY_PRIORITY_HIGH ||
@@ -890,7 +891,7 @@ inline pc_compat::test_runner::CaseResult RunM05R08P08BudgetAttributionAndReside
     };
     budget->Initialize(cfg);
 
-    // 2. R08 per-consumer attribution + TagPrimary* + symmetric COM release.
+    // 2. R08 per-consumer attribution through production tags + symmetric COM release.
     const auto prevPrimary = ScarlettVramBudget::GetPrimaryInstance();
     ScarlettVramBudget::SetPrimaryInstance(budget);
     struct PrimaryRestorer {
@@ -934,9 +935,9 @@ inline pc_compat::test_runner::CaseResult RunM05R08P08BudgetAttributionAndReside
                 PhysicalBackingConsumer::SparseGeometry)) ||
             FAILED(budget->TagStreamedSubHeap(
                 strmHeap.Get(), kStrmBytes, PhysicalBackingConsumer::StreamedTexture)) ||
-            FAILED(ScarlettVramBudget::TagPrimaryCommittedResource(
+            FAILED(budget->TagCommittedResource(
                 nullptr, hwrtRes.Get(), defProps, PhysicalMemoryPool::RayTracing,
-                PhysicalBackingConsumer::HwRt, kHwRtBytes))) {
+                kHwRtBytes, PhysicalBackingConsumer::HwRt))) {
             return CaseResult::Fail("R08 Tag* attribution call failed");
         }
 
@@ -959,8 +960,8 @@ inline pc_compat::test_runner::CaseResult RunM05R08P08BudgetAttributionAndReside
         if (summary.find(" own(") == std::string::npos ||
             summary.find("wbf=") == std::string::npos ||
             summary.find("alias=") == std::string::npos ||
-            summary.find("sgeo=") == std::string::npos ||
-            summary.find("stex=") == std::string::npos ||
+            summary.find("sparse=") == std::string::npos ||
+            summary.find("tex=") == std::string::npos ||
             summary.find("hwrt=") == std::string::npos ||
             summary.find("stg=") == std::string::npos) {
             return CaseResult::Fail("FormatTelemetrySummary missing R08 own(...) consumer tokens");

@@ -2684,27 +2684,25 @@ bool RunPhysicalBudgetCpuOracle() noexcept {
         return false;
     }
 
-    // 2. Verify Required / TitleDemand pools are NEVER refused and Placeable follows 80% L1 gate.
-    if (!budget->MayAllocatePool(pc_compat::PhysicalMemoryPool::RayTracing, 512ull * 1024ull * 1024ull) ||
-        !budget->MayAllocatePool(pc_compat::PhysicalMemoryPool::Geometry, 256ull * 1024ull * 1024ull) ||
-        !budget->MayAllocatePool(pc_compat::PhysicalMemoryPool::AliasPool, 512ull * 1024ull * 1024ull) ||
-        !budget->MayAllocatePool(pc_compat::PhysicalMemoryPool::Textures, 512ull * 1024ull * 1024ull)) {
-        std::fputs("FAIL: P1-M5 Required/TitleDemand pool unexpectedly refused\n", stderr);
-        return false;
-    }
+    // 2. Verify the real pool classification and 80% L1 admission path.
+    using pc_compat::ClassifyPoolBudgetClass;
+    using pc_compat::PhysicalMemoryPool;
+    using pc_compat::ResourceBudgetClass;
+    static_assert(ClassifyPoolBudgetClass(PhysicalMemoryPool::RayTracing) == ResourceBudgetClass::Required);
+    static_assert(ClassifyPoolBudgetClass(PhysicalMemoryPool::Geometry) == ResourceBudgetClass::TitleDemand);
+    static_assert(ClassifyPoolBudgetClass(PhysicalMemoryPool::AliasPool) == ResourceBudgetClass::Required);
+    static_assert(ClassifyPoolBudgetClass(PhysicalMemoryPool::Textures) == ResourceBudgetClass::Required);
+    static_assert(ClassifyPoolBudgetClass(PhysicalMemoryPool::Copies) == ResourceBudgetClass::Placeable);
+    static_assert(ClassifyPoolBudgetClass(PhysicalMemoryPool::Bind) == ResourceBudgetClass::Placeable);
     if (!budget->MayPlaceInL1(64ull * 1024ull * 1024ull)) {
         std::fputs("FAIL: P1-M5 Placeable L1 admission failed under 80% budget\n", stderr);
         return false;
     }
     sample.localUsageBytes = 6200ull * 1024ull * 1024ull;
-    budget->SetMemoryInfoProvider(provider);
     budget->BeginFrame(2ull);
-    if (budget->CanPlaceInL1Peek(64ull * 1024ull * 1024ull)) {
+    // A new frame polls the same provider through the normal admission path.
+    if (budget->MayPlaceInL1(64ull * 1024ull * 1024ull)) {
         std::fputs("FAIL: P1-M5 Placeable L1 gate failed to route over-80% alloc to L0\n", stderr);
-        return false;
-    }
-    if (!budget->MayAllocatePool(pc_compat::PhysicalMemoryPool::RayTracing, 512ull * 1024ull * 1024ull)) {
-        std::fputs("FAIL: P1-M5 RayTracing (Required) was refused over 80% usage\n", stderr);
         return false;
     }
     sample.localUsageBytes = 3000ull * 1024ull * 1024ull;

@@ -289,33 +289,6 @@ bool ScarlettVramBudget::RefreshMemoryInfo(bool force)
     return RefreshMemoryInfoImpl(force);
 }
 
-void ScarlettVramBudget::SetMemoryInfoProvider(DxgiMemoryInfoProvider provider)
-{
-    bool hasTelemetrySource = false;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        config_.memoryProvider = provider;
-        dxgiLocalBudgetKnown_ = false;
-        dxgiLocalBudgetBytes_ = 0ull;
-        dxgiLocalUsageBytes_ = 0ull;
-        liveSrvAtLocalPollBytes_ = 0ull;
-        dxgiNonLocalBudgetKnown_ = false;
-        dxgiNonLocalBudgetBytes_ = 0ull;
-        dxgiNonLocalUsageBytes_ = 0ull;
-        hasPolledDxgi_ = false;
-        hasLooked_.store(false, std::memory_order_release);
-        streamedHeapsAtLookBytes_ = account_ ? account_->StreamedHeapTotalBytes() : 0ull;
-        lastPollMs_.store(0, std::memory_order_relaxed);
-        placedSinceLookBytes_.store(0ull, std::memory_order_release);
-        aliasShareDecision_.store(-1, std::memory_order_release);
-        hasTelemetrySource = config_.memoryProvider.IsValid() || (config_.adapter3 != nullptr);
-        canPollDxgi_.store(hasTelemetrySource, std::memory_order_release);
-    }
-    if (hasTelemetrySource) {
-        RefreshMemoryInfoImpl(true);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Unified Physical Budget & 4-Class Policy API (P1-M5)
 // ---------------------------------------------------------------------------
@@ -411,33 +384,6 @@ bool ScarlettVramBudget::MayPlaceInL1(UINT64 bytes) const
                 cur, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
             return true;
         }
-    }
-}
-
-bool ScarlettVramBudget::CanPlaceInL1Peek(UINT64 bytes) const
-{
-    const CardBudgetFigures fig = QueryCardFigures(false);
-    if (!fig.valid) {
-        return true;
-    }
-    const UINT64 placedSince = placedSinceLookBytes_.load(std::memory_order_acquire);
-    return SatAddU64(SatAddU64(fig.usedBytes, placedSince), bytes) <= fig.PlaceableL1LimitBytes();
-}
-
-bool ScarlettVramBudget::MayAllocatePool(PhysicalMemoryPool pool, UINT64 bytes) const
-{
-    switch (ClassifyPoolBudgetClass(pool)) {
-    case ResourceBudgetClass::Required:
-    case ResourceBudgetClass::TitleDemand:
-        // Required is NEVER refused; TitleDemand is bounded by title streaming
-        // with ZERO forced eviction or allocation refusal.
-        return true;
-    case ResourceBudgetClass::Placeable:
-        return MayPlaceInL1(bytes);
-    case ResourceBudgetClass::Cache:
-        return MayGrowStreamedHeaps(bytes);
-    default:
-        return true;
     }
 }
 
@@ -552,21 +498,6 @@ HRESULT ScarlettVramBudget::TagStreamedSubHeap(
         (void)ApplyResidencyPriority(heap, ResourceBudgetClass::TitleDemand);
     }
     return hr;
-}
-
-HRESULT ScarlettVramBudget::TagPrimaryCommittedResource(
-    ID3D12Device* device,
-    ID3D12Resource* resource,
-    const D3D12_HEAP_PROPERTIES& heapProps,
-    PhysicalMemoryPool pool,
-    PhysicalBackingConsumer consumer,
-    UINT64 knownBytes) noexcept
-{
-    const auto primary = GetPrimaryInstance();
-    if (!primary) {
-        return S_FALSE;
-    }
-    return primary->TagCommittedResource(device, resource, heapProps, pool, knownBytes, consumer);
 }
 
 void ScarlettVramBudget::SetResidencyPriorityOverride(int8_t mode) noexcept

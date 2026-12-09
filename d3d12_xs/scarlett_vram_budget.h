@@ -204,10 +204,6 @@ public:
     void BeginFrame(UINT64 frameIndex) noexcept;
     bool RefreshMemoryInfo(bool force = false);
 
-    // Injectable DXGI video memory provider (overrides IDXGIAdapter3 polling when valid;
-    // used for custom host telemetry sources and deterministic OOM/budget simulation).
-    void SetMemoryInfoProvider(DxgiMemoryInfoProvider provider);
-
     // -----------------------------------------------------------------------
     // Unified Physical Budget & 4-Class Policy API (P1-M5)
     // -----------------------------------------------------------------------
@@ -230,12 +226,6 @@ public:
 
     // Class 2 (Placeable: Copies, Bind): place in L1 while used + placedSince + bytes <= 80% * budget.
     [[nodiscard]] bool MayPlaceInL1(UINT64 bytes) const;
-    [[nodiscard]] bool CanPlaceInL1Peek(UINT64 bytes) const;
-
-    // Unified pool allocation policy:
-    //   - Required / TitleDemand: ALWAYS true (NEVER refused, ZERO live eviction).
-    //   - Placeable: delegates to MayPlaceInL1(bytes) (L1 vs L0 placement choice).
-    [[nodiscard]] bool MayAllocatePool(PhysicalMemoryPool pool, UINT64 bytes) const;
 
     // Whether the title's alias pool shares physical PFN heaps (budget < 10 GiB or
     // PC_COMPAT_ALIAS_SHARE=1/0 override, latched on first valid observation).
@@ -276,16 +266,6 @@ public:
         ID3D12Heap* heap,
         UINT64 knownBytes = 0ull,
         PhysicalBackingConsumer consumer = PhysicalBackingConsumer::StreamedTexture) const noexcept;
-
-    // Convenience one-line R08/P08 helpers targeting the primary budget instance
-    // (safe no-op returning S_FALSE when no primary budget instance is active).
-    static HRESULT TagPrimaryCommittedResource(
-        ID3D12Device* device,
-        ID3D12Resource* resource,
-        const D3D12_HEAP_PROPERTIES& heapProps,
-        PhysicalMemoryPool pool,
-        PhysicalBackingConsumer consumer = PhysicalBackingConsumer::Unspecified,
-        UINT64 knownBytes = 0ull) noexcept;
 
     // Tiered WDDM residency priority helpers (P08). Controlled by
     // PC_COMPAT_D3D12_RESIDENCY_PRIORITY (default enabled; set 0 to disable)
