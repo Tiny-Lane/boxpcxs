@@ -2396,6 +2396,163 @@ int RunShadowUavSlotPublication(bool bindWithClear)
 }
 
 // Mirrored raw UAV tail aliasing GPU oracle.
+int RunUavClearRangeAndFailure()
+{
+    using namespace pc_compat::d3d12_internal;
+    using namespace pc_compat::test_fixtures;
+    using Bridge = ScarlettDescriptorBridge;
+    using Microsoft::WRL::ComPtr;
+    using ListPtr = std::unique_ptr<ScarlettCommandList, decltype(&ScarlettCommandList::Release)>;
+    constexpr UINT kClearWord = 0x3f800000u;
+    constexpr UINT kAdjacentCpuWord = 0xdfa31972u;
+    constexpr std::array<UINT, 16u> seed{
+        0xa0u, 0xa1u, 0xa2u, 0xa3u, 0xa4u, 0xa5u, 0xa6u, 0xa7u,
+        0xa8u, 0xa9u, 0xaau, 0xabu, 0xacu, 0xadu, 0xaeu, 0xafu};
+    constexpr UINT64 kViewOffset = 4u * sizeof(UINT);
+    constexpr UINT64 kAdjacentOffset = 12u * sizeof(UINT);
+    constexpr D3D12_RECT rects[]{{1, 0, 3, 1}, {2, 0, 4, 1}};
+    constexpr D3D12_RECT badRect{0, 0, 1, 2};
+    ComPtr<ID3D12Device> device;
+    if (!CreateOracleD3D12Device(device)) return 2;
+
+    // The direct GPU descriptor and the shadow descriptor have different native
+    // offsets. Both write the same title range and must publish the same bytes.
+    for (bool shadowed : {false, true}) {
+        CommandQueueFixture gpu;
+        ComPtr<ID3D12Resource> buffer, upload, adjacent, readback, shadow;
+        if (FAILED(gpu.Initialize(device.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT, false)) ||
+            FAILED(CreateCommittedBuffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON,
+                sizeof(seed), buffer, shadowed ? D3D12_RESOURCE_FLAG_NONE : D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) ||
+            FAILED(CreateSeededUploadBuffer(device.Get(), seed.data(), sizeof(seed), upload)) ||
+            FAILED(CreateSeededUploadBuffer(device.Get(), &kAdjacentCpuWord, sizeof(UINT), adjacent)) ||
+            FAILED(CreateCommittedBuffer(device.Get(), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
+                sizeof(seed), readback))) return 2;
+        gpu.List()->CopyBufferRegion(buffer.Get(), 0ull, upload.Get(), 0ull, sizeof(seed));
+        if (FAILED(gpu.SubmitAndWait()) || FAILED(TrackWritableBufferUses(*buffer.Get()))) return 2;
+        struct ForgetTrackedBuffer {
+            ID3D12Resource* resource;
+            ~ForgetTrackedBuffer() { GpuWrittenResourceTracker::Instance().ForgetResource(resource); }
+        } cleanup{buffer.Get()};
+
+        const auto bridge = std::make_shared<Bridge>(device.Get());
+        bridge->SetCpuCopyMirrorEnabled(shadowed);
+        bridge->SetTranslatedHeapLayout(7u, 0u);
+        constexpr UINT kSlots = 8u;
+        const UINT increment = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        std::array<Bridge::CpuMirrorToken, kSlots> titleSlots{};
+        const UINT64 titleBase = reinterpret_cast<UINT64>(titleSlots.data());
+        Bridge::HeapOptions opts{};
+        opts.xboxCpu = {titleBase, increment};
+        opts.xboxGpu = {titleBase, increment};
+        opts.mirrorXboxCpu = shadowed;
+        std::unique_ptr<Bridge::Heap> heap;
+        const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kSlots,
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+        if (FAILED(bridge->CreateHeap(heapDesc, opts, heap)) || !heap) return 2;
+        const D3D12_GPU_DESCRIPTOR_HANDLE gpuHandle{titleBase};
+        const D3D12_CPU_DESCRIPTOR_HANDLE cpuHandle{static_cast<SIZE_T>(titleBase)};
+        D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
+        view.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        view.Buffer.NumElements = 4u;
+        if (shadowed) {
+            if (FAILED(CreateCommittedBuffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON,
+                    16u, shadow, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))) return 2;
+            auto entry = Bridge::BuildBufferRangeShadowEntry(shadow, buffer.Get(), kViewOffset, 16u, false);
+            view.Format = DXGI_FORMAT_R32_TYPELESS;
+            view.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+            if (FAILED(bridge->WriteShadowedUnorderedAccessView(cpuHandle, std::move(entry), nullptr, &view, 0u))) return 2;
+        } else {
+            view.Format = DXGI_FORMAT_R32_UINT;
+            view.Buffer.FirstElement = kViewOffset / sizeof(UINT);
+            if (FAILED(bridge->CreateUnorderedAccessView(buffer.Get(), nullptr, &view, cpuHandle))) return 2;
+        }
+
+        const auto makeList = [&]() -> ListPtr {
+            ListPtr result(nullptr, &ScarlettCommandList::Release);
+            if (FAILED(gpu.BeginRecording())) return result;
+            result.reset(new ScarlettCommandList(ComPtr<ID3D12GraphicsCommandList>(gpu.List()), gpu.Allocator(), false, bridge));
+            if (!result->stream.Initialize(GetScarlettCommandListVTable(false, true, false), 64u)) result.reset();
+            return result;
+        };
+        constexpr UINT uintClear[]{kClearWord, 0u, 0u, 0u};
+        constexpr FLOAT floatClear[]{1.0f, 0.0f, 0.0f, 0.0f};
+        // Rejected recordings are closed on new native lists and never executed.
+        for (UINT rejection = 0u; rejection < (shadowed ? 3u : 4u); ++rejection) {
+            ComPtr<ID3D12GraphicsCommandList> native;
+            if (FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, gpu.Allocator(),
+                nullptr, IID_PPV_ARGS(&native)))) return 2;
+            const ListPtr title(new ScarlettCommandList(native, gpu.Allocator(), false, bridge), &ScarlettCommandList::Release);
+            if (!title->stream.Initialize(GetScarlettCommandListVTable(false, true, false), 64u)) return 2;
+            if (rejection == 3u) {
+                cmdlist_core_detail::VTableClearUnorderedAccessViewFloatX(title.get(), gpuHandle, cpuHandle,
+                    buffer.Get(), floatClear, 0u, nullptr);
+            } else {
+                cmdlist_core_detail::VTableClearUnorderedAccessViewUintX(title.get(),
+                    rejection == 2u ? D3D12_GPU_DESCRIPTOR_HANDLE{} : gpuHandle, cpuHandle, buffer.Get(),
+                    rejection == 0u ? nullptr : uintClear, rejection == 1u ? 1u : 0u, &badRect);
+            }
+            const HRESULT hr = ScarlettCommandList::Close(title.get());
+            if (FAILED(title->recordingStatus) && FAILED(hr) && title->writableBufferOwnership.empty()) continue;
+            std::printf("FAIL: rejected UAV clear %u recorded work or closed with 0x%08lx\n", rejection,
+                static_cast<unsigned long>(hr));
+            return 1;
+        }
+
+        auto title = makeList();
+        if (!title) return 2;
+        auto* native = gpu.List();
+        if (shadowed) {
+            cmdlist_core_detail::VTableClearUnorderedAccessViewFloatX(title.get(), gpuHandle, cpuHandle,
+                buffer.Get(), floatClear, static_cast<UINT>(std::size(rects)), rects);
+        } else {
+            const auto toUav = TransitionBarrier(buffer.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            native->ResourceBarrier(1u, &toUav);
+            cmdlist_core_detail::VTableClearUnorderedAccessViewUintX(title.get(), gpuHandle, cpuHandle,
+                buffer.Get(), uintClear, static_cast<UINT>(std::size(rects)), rects);
+        }
+        cmdlist_core_detail::FlushPendingBarriersIfAny(title.get());
+        const auto toCopy = TransitionBarrier(buffer.Get(), shadowed ? D3D12_RESOURCE_STATE_COMMON :
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+        native->ResourceBarrier(1u, &toCopy);
+        native->CopyBufferRegion(buffer.Get(), kAdjacentOffset, adjacent.Get(), 0ull, sizeof(UINT));
+        const auto toSource = TransitionBarrier(buffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        native->ResourceBarrier(1u, &toSource);
+        native->CopyBufferRegion(readback.Get(), 0ull, buffer.Get(), 0ull, sizeof(seed));
+        if (FAILED(ScarlettCommandList::Close(title.get()))) return 1;
+
+        const auto verifyOwnership = [&](bool submitted) {
+            WritableBufferMigrationReservation reservation;
+            ID3D12Resource* const buffers[]{buffer.Get()};
+            std::vector<WritableBufferRange> writes;
+            return SUCCEEDED(reservation.Acquire(buffers)) && SUCCEEDED(reservation.GetAdmittedWrites(*buffer.Get(), writes)) &&
+                (submitted ? writes.size() == 1u && writes[0].begin == 5u * sizeof(UINT) &&
+                    writes[0].end == 8u * sizeof(UINT) : writes.empty());
+        };
+        if (!verifyOwnership(false)) {
+            std::puts("FAIL: an unsubmitted partial UAV clear acquired migration ownership");
+            return 1;
+        }
+        const std::unique_ptr<ScarlettCommandQueue, decltype(&ScarlettCommandQueue::Release)> queue(
+            new ScarlettCommandQueue{GetScarlettCommandQueueVTable(), 0u, 1u, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ComPtr<ID3D12CommandQueue>(gpu.Queue()), {}}, &ScarlettCommandQueue::Release);
+        void* const lists[]{title.get()};
+        ScarlettCommandQueue::ExecuteCommandListsX(queue.get(), 1u, lists, 0ull, 0u);
+        DrainOrderedAsyncSubmitLaneForGlobalSync();
+        const UINT64 fenceValue = gpu.NextFenceValue();
+        if (FAILED(gpu.Queue()->Signal(gpu.Fence(), fenceValue)) ||
+            FAILED(WaitForNativeFence(gpu.Fence(), fenceValue, 5000u, gpu.FenceEvent(), device.Get()))) return 1;
+        auto expected = seed;
+        expected[5] = expected[6] = expected[7] = kClearWord;
+        expected[12] = kAdjacentCpuWord;
+        if (!verifyOwnership(true) || CompareReadbackBufferBytes(readback.Get(), std::as_bytes(std::span(expected))) != S_OK) {
+            std::printf("FAIL: %s UAV clear range, adjacent data or admitted ownership\n", shadowed ? "shadow" : "direct");
+            return 1;
+        }
+    }
+    std::puts("PASS: partial typed and RAW-shadow UAV clears preserve adjacent bytes and publish only the submitted range");
+    return 0;
+}
+
 int RunMirroredRawUavTailAliasing()
 {
     using Bridge = pc_compat::ScarlettDescriptorBridge;
@@ -4567,6 +4724,10 @@ void RegisterMirrorAndBindlessViewsCases(std::vector<pc_compat::test_runner::Cas
         "shadow-uav-implicit-clear-retention", "descriptors", "mirror,uav", kDepGpu, true, true, false,
         "Shadow UAV implicit clear heap retention",
         []() { return RunShadowUavSlotPublication(true); }));
+    cases.push_back(MakeCaseSpec(
+        "uav-clear-range-and-failure", "descriptors", "uav,ownership", kDepGpu, true, true, false,
+        "Partial direct/shadow UAV clear readback, admitted migration ranges, and failed recording",
+        &RunUavClearRangeAndFailure));
     cases.push_back(MakeCaseSpec(
         "mirror-raw-uav-tail-aliasing", "descriptors", "mirror,uav", kDepGpu, true, true, false,
         "Mirrored raw UAV tail aliasing",

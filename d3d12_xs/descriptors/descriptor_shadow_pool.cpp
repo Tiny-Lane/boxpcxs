@@ -1557,11 +1557,12 @@ bool ScarlettDescriptorBridge::RecordUavShadowPostSync(
     ID3D12GraphicsCommandList* list, const UavShadowEntry& entry,
     D3D12_RESOURCE_STATES sourceCurrentState, D3D12_RESOURCE_STATES shadowCurrentState,
     std::vector<ComPtr<ID3D12Resource>>* outKeepAlive, bool* outClobberedGraphicsAndHeaps,
-    std::span<const D3D12_RESOURCE_STATES> sourceSubresourceStates, bool avoidDepthDraw) const noexcept
+    std::span<const D3D12_RESOURCE_STATES> sourceSubresourceStates, bool avoidDepthDraw,
+    std::span<const WritableBufferRange> clearBufferRanges) const noexcept
 {
     return RecordUavShadowSyncImpl(list, entry, false, sourceCurrentState, shadowCurrentState,
                                    outKeepAlive, outClobberedGraphicsAndHeaps, sourceSubresourceStates,
-                                   avoidDepthDraw);
+                                   avoidDepthDraw, clearBufferRanges);
 }
 
 UINT ScarlettDescriptorBridge::RecordUavShadowPreSync(

@@ -556,7 +556,8 @@ bool ScarlettDescriptorBridge::RecordUavShadowSyncImpl(
     D3D12_RESOURCE_STATES shadowCurrentState,
     std::vector<ComPtr<ID3D12Resource>>* outKeepAlive,
     bool* outClobberedGraphicsAndHeaps,
-    std::span<const D3D12_RESOURCE_STATES> sourceSubresourceStates, bool avoidDepthDraw) const noexcept
+    std::span<const D3D12_RESOURCE_STATES> sourceSubresourceStates, bool avoidDepthDraw,
+    std::span<const WritableBufferRange> clearBufferRanges) const noexcept
 {
     if (!list || !device_ || !entry.shadowResource || !entry.sourceNativeResource) {
         return false;
@@ -624,6 +625,11 @@ bool ScarlettDescriptorBridge::RecordUavShadowSyncImpl(
         if (copyBytes == 0ull) {
             return false;
         }
+        if (std::any_of(clearBufferRanges.begin(), clearBufferRanges.end(), [copyBytes](const auto& range) {
+                return range.begin >= range.end || range.end > copyBytes;
+            })) {
+            return false;
+        }
         auto emitTransitionPair = [list](ID3D12Resource* r0, D3D12_RESOURCE_STATES b0, D3D12_RESOURCE_STATES a0,
                                          ID3D12Resource* r1, D3D12_RESOURCE_STATES b1, D3D12_RESOURCE_STATES a1) noexcept {
             D3D12_RESOURCE_BARRIER barriers[2]{};
@@ -657,11 +663,19 @@ bool ScarlettDescriptorBridge::RecordUavShadowSyncImpl(
         } else {
             emitTransitionPair(shadowRes, shadowCurrentState, D3D12_RESOURCE_STATE_COPY_SOURCE,
                                srcRes, sourceCurrentState, D3D12_RESOURCE_STATE_COPY_DEST);
-            list->CopyBufferRegion(srcRes, srcOff, shadowRes, 0ull, copyBytes);
+            if (clearBufferRanges.empty()) {
+                list->CopyBufferRegion(srcRes, srcOff, shadowRes, 0ull, copyBytes);
+                d3d12_internal::RecordDeferredOrImmediateBufferGpuWrite(srcRes, srcOff, srcOff + copyBytes);
+            } else {
+                // The clear already knows which bytes changed. Copy only those
+                // bytes and let its recorder publish ownership with its predicate.
+                for (const auto& range : clearBufferRanges) {
+                    list->CopyBufferRegion(srcRes, srcOff + range.begin, shadowRes, range.begin,
+                        range.end - range.begin);
+                }
+            }
             emitTransitionPair(shadowRes, D3D12_RESOURCE_STATE_COPY_SOURCE, shadowCurrentState,
                                srcRes, D3D12_RESOURCE_STATE_COPY_DEST, sourceCurrentState);
-            const UINT64 endOff = (srcOff <= (UINT64_MAX - copyBytes)) ? (srcOff + copyBytes) : UINT64_MAX;
-            d3d12_internal::RecordDeferredOrImmediateBufferGpuWrite(srcRes, srcOff, endOff);
         }
         retainBoth();
         return true;

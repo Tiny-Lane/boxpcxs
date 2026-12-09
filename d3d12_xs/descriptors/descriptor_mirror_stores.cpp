@@ -2810,6 +2810,37 @@ auto ScarlettDescriptorBridge::InspectCpuMirrorUav(const CpuMirrorToken& token,
     return UavMirrorInspection::Unresolved;
 }
 
+auto ScarlettDescriptorBridge::InspectStagedGpuUav(UINT64 titleGpuHandle, ID3D12DescriptorHeap* visibleHeap,
+    D3D12_UNORDERED_ACCESS_VIEW_DESC& desc, ComPtr<ID3D12Resource>& resource) const noexcept -> UavMirrorInspection
+{
+    CpuMirrorToken token{};
+    {
+        BridgeSharedLockGuard lock(*this);
+        for (const Heap* heap : heapsByType_[static_cast<size_t>(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)]) {
+            if (heap->visible_.Get() != visibleHeap) continue;
+            UINT slot = 0u;
+            const auto matched = std::find_if(heap->gpuRanges_.begin(), heap->gpuRanges_.end(),
+                [&](const auto& range) { return range.Index(titleGpuHandle, 1u, slot); });
+            if (matched == heap->gpuRanges_.end() || slot >= heap->LogicalCount()) continue;
+
+            // Read the descriptor used by staging, including projected native
+            // offsets. A raw title token may have no persistent NativeView.
+            auto& stripe = heap->ViewStripe(slot);
+            std::lock_guard viewLock(stripe.mutex);
+            const auto found = stripe.views.find(slot);
+            if (found != stripe.views.end() && found->second && found->second->unordered) {
+                desc = found->second->uav;
+                resource = found->second->resource;
+                if (resource) return UavMirrorInspection::Resource;
+                if (desc.ViewDimension != D3D12_UAV_DIMENSION_UNKNOWN) return UavMirrorInspection::TypedNull;
+            }
+            (void)ReadCpuMirrorSlotToken(*heap, slot, token);
+            break;
+        }
+    }
+    return InspectCpuMirrorUav(token, desc, resource);
+}
+
 ScarlettDescriptorBridge::BufferProjectionRange ScarlettDescriptorBridge::GetBufferProjectionRange(
     const MirrorViewRecord& record) noexcept
 {

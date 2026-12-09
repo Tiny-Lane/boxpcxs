@@ -1785,6 +1785,35 @@ HRESULT EnsureClearAttachmentState(
     return EnsureClearTextureState(list, *view.resource.Get(), state, std::span(ranges).first(planes.size()));
 }
 
+size_t GetBufferClearRanges(const D3D12_BUFFER_UAV& buffer, UINT64 elementBytes,
+    std::span<const D3D12_RECT> rects, std::span<WritableBufferRange> ranges) noexcept
+{
+    const UINT64 base = buffer.FirstElement * elementBytes;
+    if (rects.empty()) {
+        ranges[0] = {base, base + buffer.NumElements * elementBytes};
+        return 1u;
+    }
+    size_t count = 0u;
+    for (const auto& rect : rects) {
+        const UINT64 left = static_cast<UINT64>((std::max)(0L, rect.left));
+        const UINT64 right = (std::min)(UINT64{buffer.NumElements},
+            static_cast<UINT64>((std::max)(0L, rect.right)));
+        if (left < right) ranges[count++] = {base + left * elementBytes, base + right * elementBytes};
+    }
+    auto used = ranges.first(count);
+    std::sort(used.begin(), used.end(), [](const auto& lhs, const auto& rhs) { return lhs.begin < rhs.begin; });
+    size_t merged = 0u;
+    for (const auto& range : used) {
+        if (merged && range.begin <= ranges[merged - 1u].end) {
+            auto& end = ranges[merged - 1u].end;
+            end = (std::max)(end, range.end);
+        } else {
+            ranges[merged++] = range;
+        }
+    }
+    return merged;
+}
+
 template <bool IsFloat>
 void ClearUnorderedAccessViewImpl(
     ScarlettCommandList* self,
@@ -1801,21 +1830,27 @@ void ClearUnorderedAccessViewImpl(
     if (!self || FAILED(self->recordingStatus)) {
         return;
     }
+    const auto fail = [&](HRESULT hr) noexcept {
+        g_clearUavSkipped.fetch_add(1ull, std::memory_order_relaxed);
+        self->RecordFailure(opName, vtableSlot, callerAddr, hr, gpuHandle.ptr, cpuHandle.ptr, numRects);
+    };
     if (self->closed) {
-        self->RecordFailure(opName, vtableSlot, callerAddr, DXGI_ERROR_INVALID_CALL, numRects);
+        fail(DXGI_ERROR_INVALID_CALL);
         return;
     }
-    PrepareWorkAndMarkDirty(self, kDirtyTransfers);
     CommandListCoreSideState* const side = GetOrCreateSideState(self);
     const D3D12_COMMAND_LIST_TYPE listType = side
         ? GetCachedListTypeFromSide(self, *side)
         : GetCachedListType(self);
-    if (listType == D3D12_COMMAND_LIST_TYPE_COPY || !self->desktop || !self->descriptors) {
+    if ((listType != D3D12_COMMAND_LIST_TYPE_DIRECT && listType != D3D12_COMMAND_LIST_TYPE_COMPUTE) ||
+        !self->desktop || !self->descriptors) {
+        fail(DXGI_ERROR_INVALID_CALL);
         return;
     }
     using ValueT = std::conditional_t<IsFloat, FLOAT, UINT>;
     std::array<ValueT, 4> clearVals{};
     if (!values || !FastSehCopyCurrentProcessMemory(clearVals.data(), values, sizeof(clearVals))) {
+        fail(E_INVALIDARG);
         return;
     }
     std::array<D3D12_RECT, kStackClearRects> stackRects{};
@@ -1823,12 +1858,11 @@ void ClearUnorderedAccessViewImpl(
     const D3D12_RECT* rectPtr = nullptr;
     const HRESULT rectHr = CopyAndValidateClearRects(numRects, pRects, stackRects, heapRects, rectPtr);
     if (FAILED(rectHr)) {
-        if (rectHr == E_OUTOFMEMORY) {
-            self->RecordFailure(opName, vtableSlot, callerAddr, E_OUTOFMEMORY, numRects);
-        }
+        fail(rectHr);
         return;
     }
 
+    PrepareWorkAndMarkDirty(self, kDirtyTransfers);
     D3D12_GPU_DESCRIPTOR_HANDLE nativeGpu{};
     ID3D12DescriptorHeap* visibleHeap = nullptr;
     D3D12_DESCRIPTOR_HEAP_TYPE heapType = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
@@ -1838,44 +1872,57 @@ void ClearUnorderedAccessViewImpl(
         /*requireFullSpan=*/true, /*requireCbvSnapshot=*/false);
     if (FAILED(gpuHr) || !visibleHeap || nativeGpu.ptr == 0ull ||
         heapType != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
-        g_clearUavSkipped.fetch_add(1ull, std::memory_order_relaxed);
+        fail(FAILED(gpuHr) ? gpuHr : E_INVALIDARG);
         return;
     }
 
-    pc_compat::ScarlettDescriptorBridge::UavShadowEntry shadowEntry{};
-    if (lease && !lease->UavShadows().empty()) {
-        shadowEntry = lease->UavShadows()[0];
-    } else {
-        std::vector<pc_compat::ScarlettDescriptorBridge::UavShadowEntry> shadowScratch;
-        if (self->descriptors->CollectUavShadowsForGpuRange(nativeGpu, 1u, shadowScratch) > 0u &&
-            !shadowScratch.empty()) {
-            shadowEntry = shadowScratch[0];
-        } else if (gpuHandle.ptr != nativeGpu.ptr &&
-                   self->descriptors->CollectUavShadowsForGpuRange(gpuHandle, 1u, shadowScratch) > 0u &&
-                   !shadowScratch.empty()) {
-            shadowEntry = shadowScratch[0];
+    using Bridge = pc_compat::ScarlettDescriptorBridge;
+    D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
+    ComPtr<ID3D12Resource> viewResource;
+    if (lease) {
+        for (const auto& binding : lease->PublishedUavBindings()) {
+            if (binding.slot == 0u) {
+                view = binding.desc;
+                viewResource = binding.resource;
+                break;
+            }
         }
+    }
+    if (!viewResource && self->descriptors->InspectStagedGpuUav(gpuHandle.ptr, visibleHeap, view, viewResource) ==
+            Bridge::UavMirrorInspection::TypedNull) {
+        // An explicitly empty UAV contains no elements to clear.
+        return;
     }
 
-    bool isShadow = false;
-    ID3D12Resource* targetRes = nullptr;
-    ID3D12Resource* const unwrappedTitleRes = pResource ? pc_compat::ScarlettResource::Unwrap(pResource) : nullptr;
-    if (shadowEntry.shadowResource) {
-        if (shadowEntry.readOnly) {
-            g_clearUavSkipped.fetch_add(1ull, std::memory_order_relaxed);
-            return;
+    Bridge::UavShadowEntry shadowEntry{};
+    const auto selectShadow = [&](std::span<const Bridge::UavShadowEntry> shadows) noexcept {
+        for (const auto& entry : shadows) {
+            // Clear uses the primary GPU descriptor, never the separate RAW bank.
+            if (!entry.rawTwin && entry.shadowResource &&
+                (!viewResource || entry.shadowResource.Get() == viewResource.Get())) {
+                shadowEntry = entry;
+                return;
+            }
         }
-        isShadow = true;
-        targetRes = shadowEntry.shadowResource.Get();
-        if (shadowEntry.sourceNativeResource) {
-            RetainTransferResourceDedup(self->transferResources, shadowEntry.sourceNativeResource.Get());
-        }
+    };
+    if (lease && !lease->UavShadows().empty()) {
+        selectShadow(lease->UavShadows());
     } else {
-        targetRes = unwrappedTitleRes;
+        std::vector<Bridge::UavShadowEntry> shadowScratch;
+        (void)self->descriptors->CollectUavShadowsForGpuRange(gpuHandle, 1u, shadowScratch);
+        selectShadow(shadowScratch);
     }
-    if (!targetRes || IsUploadOrReadbackHeapResource(targetRes, side) ||
+
+    const bool isShadow = shadowEntry.shadowResource != nullptr;
+    ID3D12Resource* const unwrappedTitleRes = pResource ? pc_compat::ScarlettResource::Unwrap(pResource) : nullptr;
+    ID3D12Resource* const targetRes = isShadow ? shadowEntry.shadowResource.Get() : unwrappedTitleRes;
+    if (!unwrappedTitleRes || (!isShadow && viewResource && viewResource.Get() != targetRes)) {
+        fail(E_INVALIDARG);
+        return;
+    }
+    if (shadowEntry.readOnly || IsUploadOrReadbackHeapResource(targetRes, side) ||
         !ResourceAllowsUavCached(targetRes, side)) {
-        g_clearUavSkipped.fetch_add(1ull, std::memory_order_relaxed);
+        fail(DXGI_ERROR_UNSUPPORTED);
         return;
     }
 
@@ -1884,7 +1931,7 @@ void ClearUnorderedAccessViewImpl(
     if (targetIsBuffer && numRects > 0u) {
         for (UINT i = 0u; i < numRects; ++i) {
             if (rectPtr[i].top != 0 || rectPtr[i].bottom != 1) {
-                g_clearUavSkipped.fetch_add(1ull, std::memory_order_relaxed);
+                fail(E_INVALIDARG);
                 return;
             }
         }
@@ -1896,7 +1943,7 @@ void ClearUnorderedAccessViewImpl(
         // shadow descriptor from the staging heap rather than cpuHandle (which may reference sourceNativeResource).
         static_cast<void>(self->descriptors->TryResolveGpuToStagingCpu(gpuHandle.ptr, 1u, nativeCpu));
         if (nativeCpu.ptr == 0ull) {
-            g_clearUavSkipped.fetch_add(1ull, std::memory_order_relaxed);
+            fail(E_INVALIDARG);
             return;
         }
     } else {
@@ -1912,71 +1959,46 @@ void ClearUnorderedAccessViewImpl(
             }
         }
         if (nativeCpu.ptr == 0ull) {
-            g_clearUavSkipped.fetch_add(1ull, std::memory_order_relaxed);
+            fail(E_INVALIDARG);
             return;
         }
     }
 
-    bool inspectedRawBufferUav = false;
-    DXGI_FORMAT inspectedBufferUavFormat = DXGI_FORMAT_UNKNOWN;
-    if (!isShadow && targetIsBuffer && self->descriptors->CpuCopyMirrorEnabled()) {
-        using Bridge = pc_compat::ScarlettDescriptorBridge;
-        Bridge::CpuMirrorToken tok{};
-        bool hasTok = false;
-        const UINT64 candidateAddrs[2]{
-            gpuHandle.ptr,
-            static_cast<UINT64>(cpuHandle.ptr)
-        };
-        for (const UINT64 addr : candidateAddrs) {
-            if (addr < 0x10000ull) {
-                continue;
-            }
-            Bridge::CpuMirrorToken probe{};
-            if (FastSehCopyCurrentProcessMemory(
-                    &probe, reinterpret_cast<const void*>(static_cast<UINT_PTR>(addr)), sizeof(probe)) &&
-                probe.magic == Bridge::kCpuMirrorTokenMagic) {
-                tok = probe;
-                hasTok = true;
-                break;
-            }
-        }
-        if (hasTok) {
-            Bridge::CpuMirrorToken effectiveTok = tok;
-            if (Bridge::IsPendingRawToken(tok)) {
-                Bridge::CpuMirrorToken resolvedTok{};
-                if (self->descriptors->ResolvePendingRawTokenForExternal(tok, resolvedTok)) {
-                    effectiveTok = resolvedTok;
-                }
-            }
-            D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
-            ComPtr<ID3D12Resource> inspectedRes;
-            self->descriptors->InspectCpuMirrorUav(effectiveTok, uavDesc, inspectedRes);
-            if (uavDesc.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
-                if ((uavDesc.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0 ||
-                    uavDesc.Format == DXGI_FORMAT_R32_TYPELESS) {
-                    inspectedRawBufferUav = true;
-                } else if (uavDesc.Buffer.StructureByteStride == 0u &&
-                           uavDesc.Format != DXGI_FORMAT_UNKNOWN) {
-                    inspectedBufferUavFormat = uavDesc.Format;
-                }
-            }
-        }
+    if (targetIsBuffer && view.ViewDimension != D3D12_UAV_DIMENSION_BUFFER) {
+        fail(DXGI_ERROR_UNSUPPORTED);
+        return;
     }
+    const bool isRawBufferUav = targetIsBuffer && (view.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0;
+    const bool isStructuredBufferUav = targetIsBuffer && view.Buffer.StructureByteStride != 0u;
+    const DXGI_FORMAT effectiveFormat = view.ViewDimension == D3D12_UAV_DIMENSION_UNKNOWN
+        ? (isShadow ? shadowEntry.shadowViewFormat : targetDesc.Format) : view.Format;
 
-    const bool isRawBufferUav =
-        inspectedRawBufferUav ||
-        (isShadow && targetIsBuffer &&
-         (shadowEntry.shadowFormat == DXGI_FORMAT_R32_TYPELESS || shadowEntry.shadowFormat == DXGI_FORMAT_UNKNOWN));
-
-    DXGI_FORMAT effectiveFormat = DXGI_FORMAT_UNKNOWN;
-    if (isShadow && shadowEntry.shadowFormat != DXGI_FORMAT_UNKNOWN) {
-        effectiveFormat = shadowEntry.shadowFormat;
-    } else if (isRawBufferUav) {
-        effectiveFormat = DXGI_FORMAT_R32_TYPELESS;
-    } else if (inspectedBufferUavFormat != DXGI_FORMAT_UNKNOWN) {
-        effectiveFormat = inspectedBufferUavFormat;
-    } else {
-        effectiveFormat = targetDesc.Format;
+    std::array<WritableBufferRange, kStackClearRects> stackRanges{};
+    std::vector<WritableBufferRange> heapRanges;
+    std::span<WritableBufferRange> bufferRanges;
+    if (targetIsBuffer) {
+        const UINT64 elementBytes = isRawBufferUav ? 4ull : isStructuredBufferUav ? view.Buffer.StructureByteStride :
+            pc_compat::srv_backing::TypedBufferElementBytes(effectiveFormat);
+        const UINT64 capacity = elementBytes ? targetDesc.Width / elementBytes : 0ull;
+        if (!elementBytes || view.Buffer.FirstElement > capacity ||
+            view.Buffer.NumElements > capacity - view.Buffer.FirstElement) {
+            fail(DXGI_ERROR_UNSUPPORTED);
+            return;
+        }
+        if (!view.Buffer.NumElements) return;
+        bufferRanges = stackRanges;
+        if (numRects > stackRanges.size()) {
+            try {
+                heapRanges.resize(numRects);
+            } catch (const std::bad_alloc&) {
+                fail(E_OUTOFMEMORY);
+                return;
+            }
+            bufferRanges = heapRanges;
+        }
+        bufferRanges = bufferRanges.first(GetBufferClearRanges(view.Buffer, elementBytes,
+            std::span<const D3D12_RECT>(rectPtr, numRects), bufferRanges));
+        if (bufferRanges.empty()) return;
     }
 
     bool emitAsRawUintBits = false;
@@ -1987,21 +2009,14 @@ void ClearUnorderedAccessViewImpl(
             // Desktop D3D12 rejects ClearUnorderedAccessViewFloat on R32_TYPELESS RAW buffers;
             // emit ClearUnorderedAccessViewUint with the raw IEEE-754 float bit patterns instead.
             emitAsRawUintBits = true;
-        } else if (effectiveFormat == DXGI_FORMAT_UNKNOWN) {
-            // Unverified buffer UAV in translated mode: skip to avoid GPU fault on raw/structured views.
-            if (targetIsBuffer) {
-                g_clearUavSkipped.fetch_add(1ull, std::memory_order_relaxed);
-                return;
-            }
         } else if (!typelessTexClear && !IsFloatClearCompatibleFormat(effectiveFormat)) {
-            g_clearUavSkipped.fetch_add(1ull, std::memory_order_relaxed);
+            fail(DXGI_ERROR_UNSUPPORTED);
             return;
         }
     } else {
-        if (effectiveFormat != DXGI_FORMAT_UNKNOWN &&
-            !typelessTexClear &&
+        if (!isStructuredBufferUav && !typelessTexClear &&
             !IsUintClearCompatibleFormat(effectiveFormat, isRawBufferUav)) {
-            g_clearUavSkipped.fetch_add(1ull, std::memory_order_relaxed);
+            fail(DXGI_ERROR_UNSUPPORTED);
             return;
         }
     }
@@ -2049,7 +2064,7 @@ void ClearUnorderedAccessViewImpl(
             self->dynamicTableLeases.emplace_back(lease);
         }
     } catch (const std::bad_alloc&) {
-        self->RecordFailure(opName, vtableSlot, callerAddr, E_OUTOFMEMORY, numRects);
+        fail(E_OUTOFMEMORY);
         return;
     }
     RetainTransferResourceDedup(self->transferResources, targetRes);
@@ -2092,9 +2107,23 @@ void ClearUnorderedAccessViewImpl(
     self->PushRecentOpTrace(
         6u, nullptr, IsFloat ? 1u : 0u, static_cast<UINT32>(effectiveFormat), numRects,
         gpuHandle.ptr, static_cast<UINT8>((isShadow ? 1u : 0u) | (emitAsRawUintBits ? 2u : 0u)));
+    const auto markClearWrite = [&](ID3D12Resource* resource, UINT64 offset = 0ull) noexcept {
+        if (targetIsBuffer) {
+            // Migration receives these ranges only when this recording is submitted.
+            const bool conditional = side && side->predicationBuffer;
+            for (const auto& range : bufferRanges) {
+                (void)self->MarkBufferCopyWrite(resource, offset + range.begin, offset + range.end, conditional);
+                if (FAILED(self->recordingStatus)) break;
+            }
+        } else {
+            pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(resource);
+            pc_compat::MappedTextureReadbackHub::NoteCandidateWrite(self->mappedTexReadbackWrites, resource);
+        }
+    };
     if (isShadow) {
         const bool canShadowSync = shadowEntry.sourceNativeResource != nullptr;
         if (canShadowSync) {
+            RetainTransferResourceDedup(self->transferResources, shadowEntry.sourceNativeResource.Get());
             if (shadowEntry.isDepthStencil) self->RestoreTextureStates();
             else RestoreTrackedTexture(*self, shadowEntry.sourceNativeResource.Get());
             bool clobbered = false;
@@ -2116,7 +2145,7 @@ void ClearUnorderedAccessViewImpl(
                     self->desktop->SetDescriptorHeaps(sampler ? 2u : 1u, heaps);
                 }
             }
-            if (!synced && shadowEntry.isDepthStencil) {
+            if (!synced) {
                 if (tempBoundHeaps) {
                     if (prevCount > 0u) {
                         self->desktop->SetDescriptorHeaps(prevCount, prevHeaps.data());
@@ -2125,7 +2154,7 @@ void ClearUnorderedAccessViewImpl(
                     self->desktopGfxCache.InvalidateHeapsAndRoot();
                     self->computeRecording.InvalidateDesktopPipeline();
                 }
-                self->RecordFailure(opName, vtableSlot, callerAddr, DXGI_ERROR_UNSUPPORTED, numRects);
+                fail(DXGI_ERROR_UNSUPPORTED);
                 return;
             }
         }
@@ -2149,15 +2178,13 @@ void ClearUnorderedAccessViewImpl(
             const bool copiedBack = self->descriptors->RecordUavShadowPostSync(
                 self->desktop.Get(), shadowEntry, D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &self->transferResources, &clobbered,
-                {}, shadowEntry.isDepthStencil && DepthTwinSyncRequiresCopy(*self));
+                {}, shadowEntry.isDepthStencil && DepthTwinSyncRequiresCopy(*self), bufferRanges);
             shadowCopiedBack = copiedBack;
             if (clobbered) {
                 cmdlist_barrier_state::NotifyNativeFixedFunctionStateClobbered(*self);
                 self->RestoreDesktopGraphicsAndHeapsAfterInternalBlit();
             }
-            if (!copiedBack && shadowEntry.isDepthStencil) {
-                self->RecordFailure(opName, vtableSlot, callerAddr, DXGI_ERROR_UNSUPPORTED, numRects);
-            }
+            if (!copiedBack) fail(DXGI_ERROR_UNSUPPORTED);
         }
         if (targetIsBuffer) {
             D3D12_RESOURCE_BARRIER toCommon{};
@@ -2167,27 +2194,13 @@ void ClearUnorderedAccessViewImpl(
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON};
             self->desktop->ResourceBarrier(1u, &toCommon);
         }
-        pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(targetRes, 0ull, UINT64_MAX);
-        if (!targetIsBuffer) {
-            pc_compat::MappedTextureReadbackHub::NoteCandidateWrite(
-                self->mappedTexReadbackWrites, targetRes);
-        }
+        markClearWrite(targetRes);
         if (shadowCopiedBack && shadowEntry.sourceNativeResource) {
-            pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(
-                shadowEntry.sourceNativeResource.Get(), 0ull, UINT64_MAX);
-            if (!targetIsBuffer) {
-                pc_compat::MappedTextureReadbackHub::NoteCandidateWrite(
-                    self->mappedTexReadbackWrites, shadowEntry.sourceNativeResource.Get());
-            }
+            markClearWrite(shadowEntry.sourceNativeResource.Get(), shadowEntry.srcByteOffset);
         }
-        if (shadowCopiedBack && unwrappedTitleRes && unwrappedTitleRes != targetRes &&
+        if (!targetIsBuffer && shadowCopiedBack && unwrappedTitleRes && unwrappedTitleRes != targetRes &&
             unwrappedTitleRes != shadowEntry.sourceNativeResource.Get()) {
-            pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(
-                unwrappedTitleRes, 0ull, UINT64_MAX);
-            if (!targetIsBuffer) {
-                pc_compat::MappedTextureReadbackHub::NoteCandidateWrite(
-                    self->mappedTexReadbackWrites, unwrappedTitleRes);
-            }
+            markClearWrite(unwrappedTitleRes);
         }
     } else {
         // In TranslatedOnlyMode, buffers rely on D3D12 implicit promotion from COMMON and
@@ -2212,7 +2225,7 @@ void ClearUnorderedAccessViewImpl(
                     self->desktopGfxCache.InvalidateHeapsAndRoot();
                     self->computeRecording.InvalidateDesktopPipeline();
                 }
-                self->RecordFailure(opName, vtableSlot, callerAddr, hr);
+                fail(hr);
                 return;
             }
         } else if (translatedBufferUav) {
@@ -2232,11 +2245,7 @@ void ClearUnorderedAccessViewImpl(
         } else {
             self->desktop->ResourceBarrier(1u, &uavBarrier);
         }
-        pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(targetRes, 0ull, UINT64_MAX);
-        if (!targetIsBuffer) {
-            pc_compat::MappedTextureReadbackHub::NoteCandidateWrite(
-                self->mappedTexReadbackWrites, targetRes);
-        }
+        markClearWrite(targetRes);
     }
 
     if (tempBoundHeaps) {

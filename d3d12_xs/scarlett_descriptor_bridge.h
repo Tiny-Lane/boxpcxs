@@ -666,6 +666,8 @@ public:
     UavMirrorInspection InspectCpuMirrorUav(const CpuMirrorToken& token,
         D3D12_UNORDERED_ACCESS_VIEW_DESC& desc, ComPtr<ID3D12Resource>& resource,
         bool* mayHaveCounter = nullptr) const noexcept;
+    UavMirrorInspection InspectStagedGpuUav(UINT64 titleGpuHandle, ID3D12DescriptorHeap* visibleHeap,
+        D3D12_UNORDERED_ACCESS_VIEW_DESC& desc, ComPtr<ID3D12Resource>& resource) const noexcept;
 
     // Inspect the logical buffer range of an already published mirror record.
     bool TryInspectCpuMirrorBufferProjection(const CpuMirrorToken& token, UINT64& outTitleVa,
@@ -2580,7 +2582,8 @@ public:
         std::vector<ComPtr<ID3D12Resource>>* outKeepAlive = nullptr,
         bool* outClobberedGraphicsAndHeaps = nullptr,
         std::span<const D3D12_RESOURCE_STATES> sourceSubresourceStates = {},
-        bool avoidDepthDraw = false) const noexcept;
+        bool avoidDepthDraw = false,
+        std::span<const WritableBufferRange> clearBufferRanges = {}) const noexcept;
 
     UINT RecordUavShadowPreSync(
         ID3D12GraphicsCommandList* list,
@@ -3267,7 +3270,8 @@ private:
         std::vector<ComPtr<ID3D12Resource>>* outKeepAlive,
         bool* outClobberedGraphicsAndHeaps = nullptr,
         std::span<const D3D12_RESOURCE_STATES> sourceSubresourceStates = {},
-        bool avoidDepthDraw = false) const noexcept;
+        bool avoidDepthDraw = false,
+        std::span<const WritableBufferRange> clearBufferRanges = {}) const noexcept;
 
     void TrackDeferredVaSlot(UINT64 titleVa, uint64_t heapId, UINT slot, uint64_t pendingSeq,
                              uint64_t tokenSig = 0ull) const noexcept;
