@@ -67,6 +67,24 @@ struct BufferAccessEntry {
     uint32_t elementStride        = 0u;   // Structured/typed element byte stride (0 if raw/untyped)
 };
 
+// Unified published texture view dimension. SRV and UAV dimensions are
+// mapped onto this single enum at publication so consumers never have to
+// guess which original enum a stored value came from.
+enum class TextureViewDimension : uint8_t {
+    Unknown = 0u,
+    Texture1D,
+    Texture1DArray,
+    Texture2D,
+    Texture2DArray,
+    Texture2DMS,
+    Texture2DMSArray,
+    Texture3D,
+    TextureCube,
+    TextureCubeArray,
+    Buffer,
+    RaytracingAccelerationStructure,
+};
+
 // One texture SRV/UAV slot inside a materialized table. The resource pointer
 // is borrowed with the same lifetime rule as BufferAccessEntry::nativeBuffer:
 // it stays valid while the owning DynamicTableLease (views_/resources_
@@ -75,11 +93,37 @@ struct BufferAccessEntry {
 // view-address mapping disabled); consumers must still resolve the UMA
 // backing base via the registry and must not treat 0 as a valid address.
 // Entries are stored in ascending slot order.
+//
+// The view fields below are the publication-time facts of the actual view
+// bound in this slot. mipLevelCount/arraySliceCount keep the raw D3D12
+// semantics of the source view (SRV: 0 means all remaining levels/slices
+// from the first index; UAV texture views always cover exactly one mip).
+// For Texture3D the array fields describe the W-slice window
+// (firstArraySlice == FirstWSlice, arraySliceCount == WSize for UAV and
+// 0 = all depth for SRV). For TextureCubeArray firstArraySlice is the
+// First2DArrayFace and arraySliceCount is NumCubes (0 = all remaining
+// cubes); for TextureCube arraySliceCount is 1. planeSlice is only
+// meaningful for Texture2D/Texture2DArray and is 0 for every other
+// dimension. viewFormat is the raw view format (UNKNOWN means the
+// default/typeless format, i.e. nativeDesc.Format). When the complete
+// view facts could not be resolved at publication, viewKnown is false
+// and hasCompleteTextureAccess is false; consumers must fall back to
+// the exact token path instead of treating the entry as a full window.
 struct TextureAccessEntry {
     UINT slot = 0u;
     ID3D12Resource* resource = nullptr;
     UINT64 titleAddr = 0ull;
     D3D12_RESOURCE_DESC nativeDesc{};
+    bool isUav = false; // false: SRV read view; true: UAV (write) view
+    bool viewKnown = false;
+    TextureViewDimension viewDimension = TextureViewDimension::Unknown;
+    DXGI_FORMAT viewFormat = DXGI_FORMAT_UNKNOWN;
+    UINT firstMipLevel = 0u;
+    UINT mipLevelCount = 0u;
+    UINT firstArraySlice = 0u;
+    UINT arraySliceCount = 0u;
+    UINT planeSlice = 0u;
+    UINT sampleCount = 0u; // nativeDesc.SampleDesc.Count at publication
 };
 
 // Stable ParseNativeUavViewBasic facts for one published UAV slot, captured

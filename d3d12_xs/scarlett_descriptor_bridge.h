@@ -2700,6 +2700,10 @@ public:
     // clamped table span; the empty default preserves the fresh-read path.
     // All mutation-stamp, epoch, RO-proof and CBV re-verification downstream
     // of the token read/compare still runs unchanged.
+    // reuseOnly=true permits reusing an existing lease only: no
+    // materialization, staging, or new allocation, and a miss returns
+    // DXGI_ERROR_NOT_FOUND. Other failures keep their original propagation
+    // and are not downgraded to a miss.
     HRESULT ResolveGpuTableForTranslated(UINT64 titleHandle, UINT tableCount,
                                          D3D12_GPU_DESCRIPTOR_HANDLE& outGpu,
                                          ID3D12DescriptorHeap** outVisibleHeap,
@@ -2710,7 +2714,8 @@ public:
                                          bool requireCbvSnapshot = false,
                                          std::span<const uint32_t> halfViewRelSlots = {},
                                          UINT* outResolvedCount = nullptr,
-                                         std::span<const CpuMirrorToken> preScannedTokens = {}) const noexcept;
+                                         std::span<const CpuMirrorToken> preScannedTokens = {},
+                                         bool reuseOnly = false) const noexcept;
 
     HRESULT ResolveGpuTableForTranslated(UINT64 titleHandle, UINT tableCount,
         D3D12_GPU_DESCRIPTOR_HANDLE& outGpu, ID3D12DescriptorHeap** outVisibleHeap,
@@ -2718,7 +2723,8 @@ public:
         ComPtr<DynamicTableLease>* outLease, bool requireFullSpan, bool requireCbvSnapshot,
         std::span<const uint32_t> halfViewRelSlots, UINT* outResolvedCount,
         UINT minimumSpan, uint8_t rawUavDwordMask = 0u,
-        std::span<const CpuMirrorToken> preScannedTokens = {}) const noexcept;
+        std::span<const CpuMirrorToken> preScannedTokens = {},
+        bool reuseOnly = false) const noexcept;
 
     // Allocate from the same non-title heap region used by translated tables.
     // The command list and its submission fence retain the returned lease.
@@ -3131,7 +3137,8 @@ private:
                                              std::shared_ptr<DynamicTablePool>* outFailedPool,
                                              UINT* outResolvedCount, UINT minimumSpan,
                                              uint8_t rawUavDwordMask,
-                                             std::span<const CpuMirrorToken> preScannedTokens = {}) const noexcept;
+                                             std::span<const CpuMirrorToken> preScannedTokens = {},
+                                             bool reuseOnly = false) const noexcept;
 
     ComPtr<DynamicTableLease> LeaseDynamicViews(const Heap& heap, UINT count,
                                                 bool fromHighEnd = false,
