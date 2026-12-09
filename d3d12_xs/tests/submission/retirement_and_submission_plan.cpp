@@ -2125,11 +2125,11 @@ int RunSubmissionTouchedHeapAndCadencePolicy()
         std::puts("FAIL: T01 zero-heap submit failed");
         return 1;
     }
-    Bridge::DirectSlotInspection insA{}, insB{};
-    if (!bridge.InspectDirectVisibleSlot(visA, kSlotA0, insA) ||
-        !bridge.InspectDirectVisibleSlot(visB, kSlotB0, insB) ||
-        insA.slotState != Bridge::DirectSlotInspection::kSlotStateUninitialized ||
-        insB.slotState != Bridge::DirectSlotInspection::kSlotStateUninitialized) {
+    DescriptorBridgeTestAccess::DirectSlotInspection insA{}, insB{};
+    if (!DescriptorBridgeTestAccess::InspectDirectVisibleSlot(bridge, visA, kSlotA0, insA) ||
+        !DescriptorBridgeTestAccess::InspectDirectVisibleSlot(bridge, visB, kSlotB0, insB) ||
+        insA.slotState != DescriptorBridgeTestAccess::DirectSlotInspection::kSlotStateUninitialized ||
+        insB.slotState != DescriptorBridgeTestAccess::DirectSlotInspection::kSlotStateUninitialized) {
         std::printf("FAIL: T01 zero-heap batch unexpectedly synced mirrored heaps (A=%u B=%u)\n",
             static_cast<unsigned>(insA.slotState), static_cast<unsigned>(insB.slotState));
         return 1;
@@ -2144,10 +2144,10 @@ int RunSubmissionTouchedHeapAndCadencePolicy()
         std::puts("FAIL: T01 single-heap submit failed");
         return 1;
     }
-    if (!bridge.InspectDirectVisibleSlot(visA, kSlotA0, insA) ||
-        !bridge.InspectDirectVisibleSlot(visB, kSlotB0, insB) ||
-        insA.slotState != Bridge::DirectSlotInspection::kSlotStateNative ||
-        insB.slotState != Bridge::DirectSlotInspection::kSlotStateUninitialized) {
+    if (!DescriptorBridgeTestAccess::InspectDirectVisibleSlot(bridge, visA, kSlotA0, insA) ||
+        !DescriptorBridgeTestAccess::InspectDirectVisibleSlot(bridge, visB, kSlotB0, insB) ||
+        insA.slotState != DescriptorBridgeTestAccess::DirectSlotInspection::kSlotStateNative ||
+        insB.slotState != DescriptorBridgeTestAccess::DirectSlotInspection::kSlotStateUninitialized) {
         std::printf("FAIL: T01 2-heap touched filter mismatch (A=%u B=%u)\n",
             static_cast<unsigned>(insA.slotState), static_cast<unsigned>(insB.slotState));
         return 1;
@@ -2161,8 +2161,8 @@ int RunSubmissionTouchedHeapAndCadencePolicy()
         std::puts("FAIL: T01 externalNative fallback submit failed");
         return 1;
     }
-    if (!bridge.InspectDirectVisibleSlot(visB, kSlotB0, insB) ||
-        insB.slotState != Bridge::DirectSlotInspection::kSlotStateNative) {
+    if (!DescriptorBridgeTestAccess::InspectDirectVisibleSlot(bridge, visB, kSlotB0, insB) ||
+        insB.slotState != DescriptorBridgeTestAccess::DirectSlotInspection::kSlotStateNative) {
         std::printf("FAIL: T01 externalNative fallback failed to sync heapB (B=%u)\n",
             static_cast<unsigned>(insB.slotState));
         return 1;
@@ -2209,8 +2209,8 @@ int RunSubmissionTouchedHeapAndCadencePolicy()
         std::puts("FAIL: T01 prefix fallback submit failed");
         return 1;
     }
-    if (!bridge.InspectDirectVisibleSlot(visB, kSlotB1, insB) ||
-        insB.slotState != Bridge::DirectSlotInspection::kSlotStateNative) {
+    if (!DescriptorBridgeTestAccess::InspectDirectVisibleSlot(bridge, visB, kSlotB1, insB) ||
+        insB.slotState != DescriptorBridgeTestAccess::DirectSlotInspection::kSlotStateNative) {
         std::printf("FAIL: T01 recordingPrefixes fallback failed to sync heapB (B1=%u)\n",
             static_cast<unsigned>(insB.slotState));
         return 1;
@@ -2253,9 +2253,9 @@ int RunSubmissionTouchedHeapAndCadencePolicy()
         std::puts("FAIL: T01 cadence tex0 submit failed");
         return 1;
     }
-    Bridge::DirectSlotInspection insT0{}, insT1{}, insT2{};
-    if (!bridge.InspectDirectVisibleSlot(visA, kSlotTex0, insT0) ||
-        insT0.slotState != Bridge::DirectSlotInspection::kSlotStateNative) {
+    DescriptorBridgeTestAccess::DirectSlotInspection insT0{}, insT1{}, insT2{};
+    if (!DescriptorBridgeTestAccess::InspectDirectVisibleSlot(bridge, visA, kSlotTex0, insT0) ||
+        insT0.slotState != DescriptorBridgeTestAccess::DirectSlotInspection::kSlotStateNative) {
         std::printf("FAIL: T01 initial cadence window did not upgrade tex0 (state=%u)\n",
             static_cast<unsigned>(insT0.slotState));
         return 1;
@@ -2268,16 +2268,16 @@ int RunSubmissionTouchedHeapAndCadencePolicy()
         std::puts("FAIL: T01 cadence tex1 stage submit failed");
         return 1;
     }
-    if (!bridge.InspectDirectVisibleSlot(visA, kSlotTex1, insT1) ||
-        insT1.slotState == Bridge::DirectSlotInspection::kSlotStateNative) {
+    if (!DescriptorBridgeTestAccess::InspectDirectVisibleSlot(bridge, visA, kSlotTex1, insT1) ||
+        insT1.slotState == DescriptorBridgeTestAccess::DirectSlotInspection::kSlotStateNative) {
         std::printf("FAIL: T01 intra-frame submit bypassed cadence throttle on tex1 (state=%u)\n",
             static_cast<unsigned>(insT1.slotState));
         return 1;
     }
     s_t01ClockMs.store(2020ull, std::memory_order_release);
     if (!submitList(bindHeapA, 10ull) ||
-        !bridge.InspectDirectVisibleSlot(visA, kSlotTex1, insT1) ||
-        insT1.slotState != Bridge::DirectSlotInspection::kSlotStateNative) {
+        !DescriptorBridgeTestAccess::InspectDirectVisibleSlot(bridge, visA, kSlotTex1, insT1) ||
+        insT1.slotState != DescriptorBridgeTestAccess::DirectSlotInspection::kSlotStateNative) {
         std::printf("FAIL: T01 deferred drain did not upgrade tex1 (state=%u)\n",
             static_cast<unsigned>(insT1.slotState));
         return 1;
@@ -2291,8 +2291,8 @@ int RunSubmissionTouchedHeapAndCadencePolicy()
     }
     s_t01ClockMs.store(2040ull, std::memory_order_release);
     if (!submitList(bindHeapA, 10ull) ||
-        !bridge.InspectDirectVisibleSlot(visA, kSlotTex2, insT2) ||
-        insT2.slotState == Bridge::DirectSlotInspection::kSlotStateNative) {
+        !DescriptorBridgeTestAccess::InspectDirectVisibleSlot(bridge, visA, kSlotTex2, insT2) ||
+        insT2.slotState == DescriptorBridgeTestAccess::DirectSlotInspection::kSlotStateNative) {
         std::printf("FAIL: T01 <64ms deferred cadence throttle bypassed on tex2 (state=%u)\n",
             static_cast<unsigned>(insT2.slotState));
         return 1;
@@ -2300,8 +2300,8 @@ int RunSubmissionTouchedHeapAndCadencePolicy()
     // Advance clock >= 128 ms past 2020 (to 2200, exceeding max 64+64ms slowBackoff): MUST now upgrade tex2 cleanly!
     s_t01ClockMs.store(2200ull, std::memory_order_release);
     if (!submitList(bindHeapA, 10ull) ||
-        !bridge.InspectDirectVisibleSlot(visA, kSlotTex2, insT2) ||
-        insT2.slotState != Bridge::DirectSlotInspection::kSlotStateNative) {
+        !DescriptorBridgeTestAccess::InspectDirectVisibleSlot(bridge, visA, kSlotTex2, insT2) ||
+        insT2.slotState != DescriptorBridgeTestAccess::DirectSlotInspection::kSlotStateNative) {
         std::printf("FAIL: T01 >=64ms deferred cadence advance did not upgrade tex2 (state=%u)\n",
             static_cast<unsigned>(insT2.slotState));
         return 1;

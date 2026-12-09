@@ -1023,22 +1023,6 @@ bool ScarlettDescriptorBridge::CpuMirrorRecordStore::ProtectTitleRecord(const Cp
     return true;
 }
 
-size_t ScarlettDescriptorBridge::CpuMirrorRecordStore::SlotCapacity() const noexcept
-{
-    size_t capacity = 0u;
-    for (const auto& shard : shards_) {
-        std::shared_lock lock(shard.lock);
-        capacity += shard.slots.capacity();
-    }
-    return capacity;
-}
-
-size_t ScarlettDescriptorBridge::CpuMirrorRecordSlotCapacity() const noexcept
-{
-    const auto* store = cpuMirrorStorePtr_.load(std::memory_order_acquire);
-    return store ? store->SlotCapacity() : 0u;
-}
-
 bool ScarlettDescriptorBridge::CpuMirrorRecordStore::ForgetResource(
     ID3D12Resource* resource, bool allowComDeref, bool* outRemovedPendingRaw, UINT64 projectionToken) noexcept
 {
@@ -3589,60 +3573,6 @@ try
 }
 catch (...) {
     return 0u;
-}
-
-bool ScarlettDescriptorBridge::InspectDirectVisibleSlot(
-    ID3D12DescriptorHeap* visibleHeap,
-    UINT slot,
-    DirectSlotInspection& out) const noexcept
-try
-{
-    out = {};
-    if (!visibleHeap) return false;
-    BridgeSharedLockGuard lock(*this);
-    Heap* boundHeap = FindVisibleViewHeap(
-        heapsByType_[static_cast<size_t>(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)], visibleHeap);
-    if (!boundHeap || slot >= boundHeap->DirectVisibleCount()) return false;
-    std::unique_lock<std::recursive_mutex> viewLock;
-    if (boundHeap->viewStripes_) {
-        viewLock = std::unique_lock(boundHeap->ViewStripe(slot).mutex);
-    }
-    if (boundHeap->initialized_ && slot < boundHeap->initializedCount_) {
-        out.slotState = boundHeap->initialized_[slot].load(std::memory_order_acquire);
-    }
-    if (slot < boundHeap->slotEncodedStrides_.size()) {
-        out.encodedStride = boundHeap->slotEncodedStrides_[slot].load(std::memory_order_acquire);
-    }
-    if (boundHeap->viewStripes_) {
-        const auto& views = boundHeap->ViewStripe(slot).views;
-        if (const auto it = views.find(slot); it != views.end() && it->second) {
-            out.unordered = it->second->unordered;
-            out.resource = it->second->resource;
-            out.srv = it->second->srv;
-            out.uav = it->second->uav;
-        }
-    }
-    if (boundHeap->mirrorXboxCpu_ && boundHeap->cpuRanges_[0].increment >= sizeof(CpuMirrorToken)) {
-        (void)ReadCpuMirrorSlotToken(*boundHeap, slot, out.mirrorToken);
-    }
-    out.pendingRawDirty = boundHeap->IsPendingRawDirty(slot);
-    if (boundHeap->pendingRawStripes_) {
-        std::shared_lock pendingLock(boundHeap->PendingRawStripe(slot).lock);
-        const Heap::PendingRawSlot* const ps = boundHeap->GetPendingRawSlot(slot);
-        out.hasPendingRaw = (ps != nullptr && ps->state != Heap::kPendingStateEmpty);
-    }
-    {
-        std::shared_lock heapLock(boundHeap->heapMutex_);
-        out.hasLazySrv = !boundHeap->lazySrvSlots_.empty() &&
-            boundHeap->lazySrvSlots_.find(slot) != boundHeap->lazySrvSlots_.end();
-        out.hasLazyUav = !boundHeap->lazyUavSlots_.empty() &&
-            boundHeap->lazyUavSlots_.find(slot) != boundHeap->lazyUavSlots_.end();
-    }
-    return true;
-}
-catch (...) {
-    out = {};
-    return false;
 }
 
 UINT ScarlettDescriptorBridge::EnsureGpuRangeMaterialized(UINT64 gpuHandle, UINT count) const noexcept

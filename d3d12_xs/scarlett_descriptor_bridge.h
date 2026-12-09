@@ -2468,7 +2468,6 @@ public:
 
     CpuMirrorStats GetCpuMirrorStats() const noexcept;
     size_t FormatFastReuseDiagSummary(char* buf, size_t cap) const noexcept;
-    size_t CpuMirrorRecordSlotCapacity() const noexcept;
     struct DescriptorPoolTelemetry {
         UINT64 heapId = 0ull;
         UINT baseSlot = 0u;
@@ -2730,31 +2729,6 @@ public:
     }
 
     UINT MaterializeDirtyForVisibleHeap(ID3D12DescriptorHeap* visibleHeap) const noexcept;
-
-    struct DirectSlotInspection {
-        static constexpr uint8_t kSlotStateUninitialized = 0u;
-        static constexpr uint8_t kSlotStateNative = 1u;
-        static constexpr uint8_t kSlotStateLazyPlaceholder = 2u;
-        static constexpr uint8_t kSlotStatePendingRaw = 3u;
-        static constexpr uint8_t kSlotStateDeferredPlaceholder = 4u;
-
-        uint8_t slotState = kSlotStateUninitialized;
-        bool hasLazySrv = false;
-        bool hasLazyUav = false;
-        bool hasPendingRaw = false;
-        bool pendingRawDirty = false;
-        bool unordered = false;
-        UINT encodedStride = 0u;
-        ComPtr<ID3D12Resource> resource;
-        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
-        D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
-        CpuMirrorToken mirrorToken{};
-    };
-
-    bool InspectDirectVisibleSlot(
-        ID3D12DescriptorHeap* visibleHeap,
-        UINT slot,
-        DirectSlotInspection& out) const noexcept;
 
     void SetTitleHeapOwner(Heap& heap, d3d12_internal::ScarlettDescriptorHeap* owner) noexcept;
     ComPtr<IUnknown> AcquireTitleHeapOwner(ID3D12DescriptorHeap* visibleHeap) const noexcept;
@@ -3879,6 +3853,8 @@ private:
     static D3D12_UNORDERED_ACCESS_VIEW_DESC NormalizeUavDesc(const D3D12_UNORDERED_ACCESS_VIEW_DESC& src) noexcept;
 
     class CpuMirrorRecordStore {
+        friend struct pc_compat::DescriptorBridgeTestAccess;
+
     public:
         static constexpr uint32_t kShardCount = 64u;
         static constexpr uint32_t kShardSoftCapacity = 16384u;
@@ -3918,7 +3894,6 @@ private:
 
         bool IsRecordLiveWithKind(uint32_t recordId, uint32_t expectedGen, uint8_t expectedKind) const noexcept;
         bool ProtectTitleRecord(const CpuMirrorToken& token) noexcept;
-        size_t SlotCapacity() const noexcept;
 
         bool ForgetResource(ID3D12Resource* resource,
                             bool allowComDeref = true,
