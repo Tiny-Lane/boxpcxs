@@ -1,6 +1,7 @@
 #pragma once
 
 #include "scarlett_resource_format_policy.h"
+#include "scarlett_object_private_data.h"
 #include "scarlett_resource_registry.h"
 #include "memory/scarlett_writable_buffer_use.h"
 #include "../common/scarlett_native_unwrap.h"
@@ -942,6 +943,9 @@ public:
                     nativeOwnerRegistered_ = registry_ != nullptr;
                     native_ = std::move(created.native);
                     nativeBufferOrigin_ = created.nativeBufferOrigin;
+                    // A projected backing can carry multiple title names. Only
+                    // forward the debug label of a dedicated native resource.
+                    if (!nativeBufferOrigin_) privateData_.AttachNameTarget(*native_.Get());
                     packedHdrCastable_.store(castable, std::memory_order_release);
                     nativeMaterialized_.store(true, std::memory_order_release);
                 }
@@ -1147,43 +1151,22 @@ public:
 
     HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID guid, UINT* bytes, void* data) noexcept override
     {
-        if (!IsMaterialized()) {
-            static_cast<void>(guid);
-            static_cast<void>(bytes);
-            static_cast<void>(data);
-            return DXGI_ERROR_NOT_FOUND;
-        }
-        return native_->GetPrivateData(guid, bytes, data);
+        return privateData_.GetPrivateData(guid, bytes, data);
     }
 
     HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID guid, UINT bytes, const void* data) noexcept override
     {
-        if (!IsMaterialized()) {
-            static_cast<void>(guid);
-            static_cast<void>(bytes);
-            static_cast<void>(data);
-            return S_OK;
-        }
-        return native_->SetPrivateData(guid, bytes, data);
+        return privateData_.SetPrivateData(guid, bytes, data);
     }
 
     HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID guid, const IUnknown* value) noexcept override
     {
-        if (!IsMaterialized()) {
-            static_cast<void>(guid);
-            static_cast<void>(value);
-            return S_OK;
-        }
-        return native_->SetPrivateDataInterface(guid, value);
+        return privateData_.SetPrivateDataInterface(guid, value);
     }
 
     HRESULT STDMETHODCALLTYPE SetName(LPCWSTR name) noexcept override
     {
-        if (!IsMaterialized()) {
-            static_cast<void>(name);
-            return S_OK;
-        }
-        return native_->SetName(name);
+        return privateData_.SetName(name);
     }
 
     HRESULT STDMETHODCALLTYPE GetDevice(REFIID iid, void** out) noexcept override
@@ -1571,6 +1554,7 @@ private:
           destroyHook_(std::move(destroyHook)),
           nativeBufferOrigin_(nativeBufferOrigin)
     {
+        if (!nativeBufferOrigin_) privateData_.AttachNameTarget(*native_.Get());
         AliasBackingTopologyInfo nativeTopo{};
         if (TryGetNativeAliasBackingTopology(native_.Get(), nativeTopo)) {
             aliasBackingTopology_.store(
@@ -1917,6 +1901,7 @@ private:
     ScarlettResourceLazySpec lazySpec_{};
     mutable SRWLOCK handleLock_ = SRWLOCK_INIT;
     mutable std::shared_ptr<ScarlettResourceLazyHandle> lazyHandle_;
+    ScarlettObjectPrivateData privateData_;
     UINT64 titleAddress_{0};
     UINT64 mapBytes_{0};
     UINT64 backingBytes_{kMinBackingBytes};

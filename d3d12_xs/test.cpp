@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -3957,6 +3958,125 @@ bool RunScarlettUnwrappedPrivateDataValueSplit(TestRunState& s)
         s.queueFixture.directQueue.Get(), s.queueFixture.computeQueue.Get());
 }
 
+bool RunScarlettLazyObjectMetadata(TestRunState& s)
+{
+    if (!s.queueFixture.EnsureInitialized(s.api)) return false;
+    using CreatePlaced = HRESULT (STDMETHODCALLTYPE*)(void*, D3D12_GPU_VIRTUAL_ADDRESS,
+        const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**);
+    using CreateHeap = HRESULT (STDMETHODCALLTYPE*)(void*, const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID, void**);
+    const auto createPlaced = std::bit_cast<CreatePlaced>(s.queueFixture.vtable[0x160 / sizeof(FARPROC)]);
+    const auto createHeap = std::bit_cast<CreateHeap>(s.queueFixture.vtable[0x70 / sizeof(FARPROC)]);
+    const auto check = [](bool condition, const char* step) {
+        if (!condition) std::fprintf(stderr, "FAIL: wrapper metadata: %s\n", step);
+        return condition;
+    };
+
+    const auto releaseBacking = [](void* address) { VirtualFree(address, 0u, MEM_RELEASE); };
+    std::unique_ptr<void, decltype(releaseBacking)> backing(
+        VirtualAlloc(nullptr, 64u * 1024u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE), releaseBacking);
+    if (!check(backing != nullptr, "allocate title texture backing")) return false;
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Width = 64u;
+    desc.Height = 64u;
+    desc.DepthOrArraySize = desc.MipLevels = 1u;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1u;
+    D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
+    heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+    heapDesc.NumDescriptors = 8u;
+
+    // A native fence supplies an observable COM lifetime for both wrappers.
+    ComPtr<ID3D12Fence> fence;
+    ComPtr<ID3D12Resource> texture;
+    ComPtr<ID3D12DescriptorHeap> heap;
+    if (!check(SUCCEEDED(s.queueFixture.desktop->CreateFence(0u, D3D12_FENCE_FLAG_NONE,
+                       IID_PPV_ARGS(fence.GetAddressOf()))), "create private-data interface") ||
+        !check(SUCCEEDED(createPlaced(s.queueFixture.scarlett,
+                       reinterpret_cast<D3D12_GPU_VIRTUAL_ADDRESS>(backing.get()), &desc,
+                       D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(texture.GetAddressOf()))),
+               "create deferred placed texture") ||
+        !check(SUCCEEDED(createHeap(s.queueFixture.scarlett, &heapDesc, IID_PPV_ARGS(heap.GetAddressOf()))),
+               "create CPU descriptor heap")) return false;
+
+    constexpr GUID kBlob = {0xe7c9902bu, 0xeb2eu, 0x429cu, {0xb1u, 0x3au, 0x73u, 0x6fu, 0x7eu, 0x43u, 0xe2u, 0x1fu}};
+    constexpr GUID kInterface = {0xaa754da5u, 0x359du, 0x4284u, {0x8eu, 0xa2u, 0x2bu, 0x21u, 0x33u, 0x81u, 0x2cu, 0x9du}};
+    constexpr GUID kName = {0x429b8c22u, 0x9188u, 0x4b0cu, {0x87u, 0x42u, 0xacu, 0xb0u, 0xbfu, 0x85u, 0xc2u, 0x00u}};
+    constexpr UINT kTextureValue = 0x12345678u;
+    constexpr UINT kHeapValue = 0xa5a5a5a5u;
+    const auto readBlob = [&](ID3D12Object& object, UINT expected) {
+        UINT value = 0u;
+        UINT bytes = sizeof(value);
+        return SUCCEEDED(object.GetPrivateData(kBlob, &bytes, &value)) && bytes == sizeof(value) && value == expected;
+    };
+    const auto readName = [&](ID3D12Object& object, const wchar_t* expected) {
+        wchar_t actual[64]{};
+        UINT bytes = sizeof(actual) - sizeof(wchar_t);
+        return SUCCEEDED(object.GetPrivateData(kName, &bytes, actual)) && std::wcscmp(actual, expected) == 0;
+    };
+    const auto readInterface = [&](ID3D12Object& object) {
+        ComPtr<IUnknown> result;
+        UINT bytes = sizeof(IUnknown*);
+        return SUCCEEDED(object.GetPrivateData(kInterface, &bytes, result.GetAddressOf())) && result.Get() == fence.Get();
+    };
+    const auto notFound = [](ID3D12Object& object, REFGUID key) {
+        UINT bytes = 0u;
+        return object.GetPrivateData(key, &bytes, nullptr) == DXGI_ERROR_NOT_FOUND;
+    };
+    fence->AddRef();
+    const ULONG initialRefs = fence->Release();
+    constexpr wchar_t kDeferredName[] = L"Deferred title texture";
+    constexpr wchar_t kHeapName[] = L"CPU sampler heap";
+    if (!check(SUCCEEDED(texture->SetPrivateData(kBlob, sizeof(kTextureValue), &kTextureValue)) &&
+               SUCCEEDED(heap->SetPrivateData(kBlob, sizeof(kHeapValue), &kHeapValue)) &&
+               readBlob(*texture.Get(), kTextureValue) && readBlob(*heap.Get(), kHeapValue), "write distinct blobs") ||
+        !check(SUCCEEDED(texture->SetName(kDeferredName)) && SUCCEEDED(heap->SetName(kHeapName)) &&
+               readName(*texture.Get(), kDeferredName) && readName(*heap.Get(), kHeapName), "name both wrappers") ||
+        !check(SUCCEEDED(texture->SetPrivateDataInterface(kInterface, fence.Get())) &&
+               SUCCEEDED(heap->SetPrivateDataInterface(kInterface, fence.Get())) &&
+               readInterface(*texture.Get()) && readInterface(*heap.Get()), "store and read interface")) return false;
+
+    UINT bytes = 0u;
+    if (!check(SUCCEEDED(texture->GetPrivateData(kBlob, &bytes, nullptr)) && bytes == sizeof(UINT), "query blob size")) {
+        return false;
+    }
+    UINT tooShort = 0xfeedbeefu;
+    bytes = 1u;
+    if (!check(texture->GetPrivateData(kBlob, &bytes, &tooShort) == DXGI_ERROR_MORE_DATA &&
+               bytes == sizeof(UINT) && tooShort == 0xfeedbeefu, "short read preserves destination")) return false;
+
+    // Explicit unwrap forces materialization. It receives the debug label,
+    // while application metadata remains attached to the title object.
+    ComPtr<ID3D12Resource> native;
+    if (!check(SUCCEEDED(texture->QueryInterface(pc_compat::kScarlettNativeResourceUnwrapIid,
+                   reinterpret_cast<void**>(native.GetAddressOf()))) && native, "materialize the placed texture") ||
+        !check(readBlob(*texture.Get(), kTextureValue) && readInterface(*texture.Get()) &&
+               readName(*texture.Get(), kDeferredName) && readName(*native.Get(), kDeferredName), "retain metadata and replay name") ||
+        !check(notFound(*native.Get(), kBlob) && notFound(*native.Get(), kInterface), "keep title data off the native resource")) return false;
+
+    constexpr wchar_t kUpdatedName[] = L"Materialized title texture";
+    if (!check(SUCCEEDED(texture->SetName(kUpdatedName)) && readName(*texture.Get(), kUpdatedName) &&
+               readName(*native.Get(), kUpdatedName) && readName(*heap.Get(), kHeapName), "update only the named object")) {
+        return false;
+    }
+
+    // Replace and clear an interface, then release the last wrapper with an
+    // outstanding entry. Keeping the native resource alive must retain no fence.
+    if (!check(SUCCEEDED(heap->SetPrivateData(kInterface, sizeof(kHeapValue), &kHeapValue)) &&
+               SUCCEEDED(heap->SetPrivateData(kInterface, 0u, nullptr)) && notFound(*heap.Get(), kInterface),
+               "replace interface with a blob, then clear it") ||
+        !check(SUCCEEDED(texture->SetPrivateData(kBlob, sizeof(kHeapValue), &kHeapValue)) &&
+               readBlob(*texture.Get(), kHeapValue), "replace blob after materialization") ||
+        !check(SUCCEEDED(texture->SetPrivateDataInterface(kInterface, nullptr)) && notFound(*texture.Get(), kInterface) &&
+               SUCCEEDED(texture->SetPrivateDataInterface(kInterface, fence.Get())), "clear and restore interface")) return false;
+    heap.Reset();
+    fence->AddRef();
+    if (!check(fence->Release() == initialRefs + 1u, "only the remaining wrapper retains the interface")) return false;
+    texture.Reset();
+    fence->AddRef();
+    return check(fence->Release() == initialRefs, "final wrapper release drops the interface");
+}
+
 bool RunScarlettGpuOnlyIbv(TestRunState& s)
 {
     if (!s.queueFixture.EnsureInitialized(s.api)) return false;
@@ -3996,6 +4116,7 @@ bool UsesScarlettQueueFixture(const char* caseId) noexcept
            std::strcmp(caseId, "scarlett_interleaved_value_compute_direct") == 0 ||
            std::strcmp(caseId, "scarlett_interleaved_value_direct_compute") == 0 ||
            std::strcmp(caseId, "scarlett_unwrapped_private_data_value_split") == 0 ||
+           std::strcmp(caseId, "scarlett_lazy_object_metadata") == 0 ||
            std::strcmp(caseId, "scarlett_gpu_only_ibv") == 0 ||
            std::strcmp(caseId, "scarlett_pipeline_stream") == 0;
 }
@@ -4100,6 +4221,9 @@ int main(int argc, char** argv)
         {"scarlett_unwrapped_private_data_value_split", "queue", nullptr, kDepGpu | kDepDll, true, true, false,
          "Scarlett unwrapped and private-data value split",
          [&](const CaseContext&) { return BoolResult(RunScarlettUnwrappedPrivateDataValueSplit(state)); }},
+        {"scarlett_lazy_object_metadata", "resource", nullptr, kDepGpu | kDepDll, true, true, false,
+         "Scarlett deferred-resource and CPU descriptor-heap metadata",
+         [&](const CaseContext&) { return BoolResult(RunScarlettLazyObjectMetadata(state)); }},
         {"scarlett_gpu_only_ibv", "queue", nullptr, kDepGpu | kDepDll, true, true, false,
          "Scarlett GPU-only index buffer view draw and readback",
          [&](const CaseContext&) { return BoolResult(RunScarlettGpuOnlyIbv(state)); }},

@@ -507,6 +507,16 @@ bool RunAliasTwinLastOwnerUnlinkOracle(ID3D12Device& device)
               IID_PPV_ARGS(wrapperA.GetAddressOf()), addressRegistry, &nativeDesc, hook)) &&
           SUCCEEDED(ScarlettResource::Wrap(sourceRaw, kTitleB, kPage, true,
               IID_PPV_ARGS(wrapperB.GetAddressOf()), addressRegistry, &nativeDesc, hook)));
+    // Distinct title identities must not exchange private data through their
+    // shared native texture, even when both are already materialized.
+    constexpr GUID kMetadata = {0xbe26e56au, 0xc917u, 0x4590u, {0xbcu, 0x44u, 0x20u, 0x6du, 0x2eu, 0x34u, 0xf5u, 0x90u}};
+    constexpr UINT kTitleAData = 0xabc123u;
+    UINT bytes = sizeof(kTitleAData);
+    UINT observed = 0u;
+    CHECK(SUCCEEDED(wrapperA->SetPrivateData(kMetadata, bytes, &kTitleAData)) &&
+          wrapperB->GetPrivateData(kMetadata, &bytes, &observed) == DXGI_ERROR_NOT_FOUND);
+    bytes = sizeof(observed);
+    CHECK(SUCCEEDED(wrapperA->GetPrivateData(kMetadata, &bytes, &observed)) && observed == kTitleAData);
     nativeSource.Reset(); // The wrappers own the native until their destruction.
 
     ComPtr<ID3D12Resource> inFlight;

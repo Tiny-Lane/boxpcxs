@@ -226,8 +226,13 @@ void MarkScarlettClearResource(IUnknown* object)
 {
     ComPtr<ID3D12Resource> resource;
     if (object && SUCCEEDED(object->QueryInterface(IID_PPV_ARGS(resource.GetAddressOf())))) {
+        // The clear tracker consumes this marker on the native resource. Title
+        // private data now lives on the logical wrapper, including lazy objects.
+        if (auto proxy = ScarlettResource::AcquireFromResource(resource.Get())) {
+            resource = proxy->AcquireNativeIfMaterialized();
+        }
         const UINT tag = 1;
-        resource->SetPrivateData(kScarlettClearRestoreCommon, sizeof(tag), &tag);
+        if (resource) resource->SetPrivateData(kScarlettClearRestoreCommon, sizeof(tag), &tag);
     }
 }
 

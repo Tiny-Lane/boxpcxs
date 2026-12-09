@@ -284,10 +284,22 @@ public:
         return rem;
     }
 
-    HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID g, UINT* sz, void* d) override { return native_ ? native_->GetPrivateData(g, sz, d) : E_FAIL; }
-    HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID g, UINT sz, const void* d) override { return native_ ? native_->SetPrivateData(g, sz, d) : E_FAIL; }
-    HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID g, const IUnknown* d) override { return native_ ? native_->SetPrivateDataInterface(g, d) : E_FAIL; }
-    HRESULT STDMETHODCALLTYPE SetName(LPCWSTR n) override { return native_ ? native_->SetName(n) : S_OK; }
+    HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID g, UINT* sz, void* d) override
+    {
+        return native_ ? native_->GetPrivateData(g, sz, d) : privateData_.GetPrivateData(g, sz, d);
+    }
+    HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID g, UINT sz, const void* d) override
+    {
+        return native_ ? native_->SetPrivateData(g, sz, d) : privateData_.SetPrivateData(g, sz, d);
+    }
+    HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID g, const IUnknown* d) override
+    {
+        return native_ ? native_->SetPrivateDataInterface(g, d) : privateData_.SetPrivateDataInterface(g, d);
+    }
+    HRESULT STDMETHODCALLTYPE SetName(LPCWSTR n) override
+    {
+        return native_ ? native_->SetName(n) : privateData_.SetName(n);
+    }
     HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void** ppvDevice) override
     {
         if (!ppvDevice) return E_POINTER;
@@ -383,6 +395,9 @@ private:
     HRESULT originalDescStatus_ = E_NOTIMPL;
     ComPtr<ID3D12RootSignature> originalRoot_;
     std::shared_ptr<const std::vector<uint8_t>> originalShader_, originalCache_;
+    // Lazy materialization publishes a shared PSO through the registry. The
+    // title object's metadata remains local even after that publication.
+    ScarlettObjectPrivateData privateData_;
 };
 #ifdef _MSC_VER
 #pragma warning(pop)

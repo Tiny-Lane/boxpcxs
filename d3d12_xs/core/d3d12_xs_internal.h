@@ -9,6 +9,7 @@
 #include "../scarlett_descriptor_bridge.h"
 #include "../scarlett_frame_timing.h"
 #include "../scarlett_gpu_shared_memory.h"
+#include "../scarlett_object_private_data.h"
 #include "../scarlett_vertex_binding.h"
 #include "../../common/scarlett_native_unwrap.h"
 #include "../../common/runtime_context.h"
@@ -1931,6 +1932,7 @@ struct ScarlettDescriptorHeap {
     std::shared_ptr<void> syntheticMirrorLifetime;
     std::shared_ptr<pc_compat::ScarlettDescriptorBridge> bridge;
     std::unique_ptr<pc_compat::ScarlettDescriptorBridge::Heap> translated;
+    pc_compat::ScarlettObjectPrivateData privateData;
 
     ID3D12DescriptorHeap* Visible() const
     {

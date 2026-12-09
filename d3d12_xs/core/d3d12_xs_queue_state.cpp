@@ -406,11 +406,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDescriptorHeap::GetPrivateData(
     if (auto* native = self->NativeHeap()) {
         return native->GetPrivateData(guid, pDataSize, pData);
     }
-    if (!pDataSize) {
-        return E_POINTER;
-    }
-    *pDataSize = 0u;
-    return DXGI_ERROR_NOT_FOUND;
+    return self->privateData.GetPrivateData(guid, pDataSize, pData);
 }
 
 HRESULT STDMETHODCALLTYPE ScarlettDescriptorHeap::SetPrivateData(
@@ -422,7 +418,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDescriptorHeap::SetPrivateData(
     if (auto* native = self->NativeHeap()) {
         return native->SetPrivateData(guid, dataSize, pData);
     }
-    return S_OK;
+    return self->privateData.SetPrivateData(guid, dataSize, pData);
 }
 
 HRESULT STDMETHODCALLTYPE ScarlettDescriptorHeap::SetPrivateDataInterface(
@@ -434,7 +430,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDescriptorHeap::SetPrivateDataInterface(
     if (auto* native = self->NativeHeap()) {
         return native->SetPrivateDataInterface(guid, pData);
     }
-    return S_OK;
+    return self->privateData.SetPrivateDataInterface(guid, pData);
 }
 
 HRESULT STDMETHODCALLTYPE ScarlettDescriptorHeap::SetName(
@@ -446,7 +442,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDescriptorHeap::SetName(
     if (auto* native = self->NativeHeap()) {
         return native->SetName(name);
     }
-    return S_OK;
+    return self->privateData.SetName(name);
 }
 
 HRESULT STDMETHODCALLTYPE ScarlettDescriptorHeap::GetDevice(
