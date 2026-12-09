@@ -141,7 +141,7 @@ struct Aggregator final {
 
     void AddListSamples(uint64_t frequencyHz, const ScopeRecord* scopes, uint32_t count,
                         const uint64_t* ticks, uint32_t tickCount,
-                        bool hasListSpan, uint16_t listBeginQ, uint16_t listEndQ,
+                        bool hasListSpan, uint16_t listEndQ,
                         uint32_t truncatedScopes) noexcept
     {
         if (!ticks || tickCount == 0u || frequencyHz == 0ull) {
@@ -194,8 +194,8 @@ struct Aggregator final {
                 }
             }
         }
-        if (hasListSpan && listBeginQ < tickCount && listEndQ < tickCount) {
-            const uint64_t lt0 = ticks[listBeginQ];
+        if (hasListSpan && listEndQ < tickCount) {
+            const uint64_t lt0 = ticks[0];
             const uint64_t lt1 = ticks[listEndQ];
             if (lt0 != 0ull && lt1 >= lt0) {
                 const uint64_t listDt = lt1 - lt0;
@@ -461,7 +461,6 @@ struct RecordingLease final : public IUnknown {
     uint32_t scopeCount = 0u;
     uint32_t truncatedScopes = 0u;
     bool hasListBegin = false;
-    uint16_t listBeginQuery = 0u;
     uint16_t listEndQuery = 0u;
     bool hasOpen = false;
     PassKind openKind = PassKind::Other;
@@ -507,7 +506,7 @@ struct RecordingLease final : public IUnknown {
                             static_cast<size_t>(nextQuery) * sizeof(uint64_t));
                         Aggregator::Instance().AddListSamples(
                             freqHz, scopes.data(), scopeCount, ticks.data(), nextQuery,
-                            hasListBegin, listBeginQuery, listEndQuery, truncatedScopes);
+                            hasListBegin, listEndQuery, truncatedScopes);
                     }
                 }
             }
@@ -521,9 +520,10 @@ struct RecordingLease final : public IUnknown {
     {
         if (!cmd || !pool || pool->failed || !pool->queryHeap || hasListBegin || nextQuery > 0u) return;
         const uint32_t baseQuery = sliceIndex * DevicePool::kQueriesPerSlice;
-        listBeginQuery = static_cast<uint16_t>(nextQuery++);
+        // The list-start timestamp occupies query zero in the slice.
+        nextQuery = 1u;
         hasListBegin = true;
-        cmd->EndQuery(pool->queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, baseQuery + listBeginQuery);
+        cmd->EndQuery(pool->queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, baseQuery);
     }
 
     void EnterScope(ID3D12GraphicsCommandList* cmd, PassKind kind, uint64_t sha64) noexcept
@@ -579,7 +579,7 @@ struct RecordingLease final : public IUnknown {
             cmd->EndQuery(pool->queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, baseQuery + endQ);
             listEndQuery = endQ;
         }
-        if (nextQuery > 0u && (scopeCount > 0u || (hasListBegin && listEndQuery > listBeginQuery))) {
+        if (nextQuery > 0u && (scopeCount > 0u || (hasListBegin && listEndQuery > 0u))) {
             cmd->ResolveQueryData(pool->queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
                 baseQuery, nextQuery, pool->readback.Get(), static_cast<UINT64>(baseQuery) * sizeof(UINT64));
             resolved = true;
@@ -588,7 +588,7 @@ struct RecordingLease final : public IUnknown {
 };
 
 inline Microsoft::WRL::ComPtr<IUnknown> AcquireRecordingLease(
-    ID3D12Device* device, ID3D12GraphicsCommandList* cmd = nullptr) noexcept
+    ID3D12Device* device, ID3D12GraphicsCommandList* cmd) noexcept
 {
     if (!IsEnabled() || !device) return {};
     auto pool = PoolRegistry::Instance().GetOrCreate(device);
@@ -603,9 +603,7 @@ inline Microsoft::WRL::ComPtr<IUnknown> AcquireRecordingLease(
         pool->FreeSlice(slice);
         return {};
     }
-    if (cmd) {
-        lease->BeginList(cmd);
-    }
+    lease->BeginList(cmd);
     Microsoft::WRL::ComPtr<IUnknown> out;
     out.Attach(lease);
     return out;
