@@ -25,6 +25,34 @@ struct ScarlettRecordedValueWait {
     bool is64Bit = true;
 };
 
+namespace queue_sync_detail {
+
+constexpr bool ValueWaitSatisfiedByValue(
+    const ScarlettRecordedValueWait& wait, std::uint64_t value) noexcept
+{
+    // Scarlett's 32-bit wait masks the observed memory word, not the
+    // reference. A nonzero reference bit outside the mask still compares.
+    const std::uint64_t lhs = wait.is64Bit
+        ? value & wait.maskValue
+        : static_cast<std::uint32_t>(value & wait.maskValue);
+    const std::uint64_t rhs = wait.is64Bit
+        ? wait.referenceValue & wait.maskValue
+        : static_cast<std::uint32_t>(wait.referenceValue);
+    switch (wait.comparison) {
+    case 1u: return false;      // NEVER
+    case 2u: return lhs < rhs;  // LESS
+    case 3u: return lhs == rhs; // EQUAL
+    case 4u: return lhs <= rhs; // LESS_EQUAL
+    case 5u: return lhs > rhs;  // GREATER
+    case 6u: return lhs != rhs; // NOT_EQUAL
+    case 7u: return lhs >= rhs; // GREATER_EQUAL
+    case 8u: return true;       // ALWAYS
+    default: return false;      // Invalid comparison
+    }
+}
+
+} // namespace queue_sync_detail
+
 struct ScarlettRecordedValueWrite {
     std::uint64_t resolvedAddress = 0;
     std::uint64_t value = 0;

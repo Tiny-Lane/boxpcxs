@@ -4,6 +4,7 @@
 #include "memory/scarlett_mapped_identity.h"
 #include "translated/compute_resource_access.h"
 #include "test_common_runner.h"
+#include "core/queue_state/queue_recorded_sync.h"
 #include "tests/fixtures/buffer_readback_fixture.h"
 #include "tests/fixtures/guard_clock_fixture.h"
 
@@ -22,6 +23,29 @@
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
+
+// Check the comparison used by both local prediction and queue dispatch
+// without creating a queue or sending an unsatisfied wait to a device.
+static_assert([] {
+    using pc_compat::d3d12_internal::ScarlettRecordedValueWait;
+    using pc_compat::d3d12_internal::queue_sync_detail::ValueWaitSatisfiedByValue;
+    constexpr std::uint64_t word = 0x00000002ABCD0001ull;
+    const auto cmp32 = [&](D3D12_COMPARISON_FUNC comparison, UINT ref, UINT mask) {
+        return ValueWaitSatisfiedByValue(
+            {0, ref, mask, static_cast<unsigned>(comparison), 0, false}, word);
+    };
+    const ScarlettRecordedValueWait equal64{
+        0, word, ~0ull, D3D12_COMPARISON_FUNC_EQUAL, 0, true};
+    return cmp32(D3D12_COMPARISON_FUNC_EQUAL, 1u, 0xFFFFu) &&
+        !cmp32(D3D12_COMPARISON_FUNC_EQUAL, 0xABCD0001u, 0xFFFFu) &&
+        cmp32(D3D12_COMPARISON_FUNC_EQUAL, 0u, 0u) &&
+        !cmp32(D3D12_COMPARISON_FUNC_EQUAL, 1u, 0u) &&
+        cmp32(D3D12_COMPARISON_FUNC_NOT_EQUAL, 0xABCD0001u, 0xFFFFu) &&
+        cmp32(D3D12_COMPARISON_FUNC_LESS, 0x10001u, 0xFFFFu) &&
+        !cmp32(D3D12_COMPARISON_FUNC_GREATER_EQUAL, 0x10001u, 0xFFFFu) &&
+        ValueWaitSatisfiedByValue(equal64, word) &&
+        !ValueWaitSatisfiedByValue(equal64, 0x00000001ABCD0001ull);
+}());
 
 static bool TestTextureStateAndAliasEpoch(ID3D12Device& device)
 {

@@ -30,10 +30,6 @@ HRESULT WaitFenceBoundedOrDeviceRemoved(
     UINT32 hardTimeoutMs = 12000u,
     const std::atomic<HRESULT>* publicationStatus = nullptr) noexcept;
 
-bool ValueWaitSatisfiedByValue(
-    const ScarlettRecordedValueWait& wait,
-    UINT64 value) noexcept;
-
 struct RequiredCrossQueueFenceWait {
     ComPtr<ID3D12Fence> fence;
     UINT64 value = 0ull;

@@ -365,24 +365,6 @@ HRESULT WaitFenceBoundedOrDeviceRemoved(
     return hr;
 }
 
-bool ValueWaitSatisfiedByValue(const ScarlettRecordedValueWait& wait, UINT64 value) noexcept
-{
-    const UINT64 mask = wait.is64Bit ? wait.maskValue : (wait.maskValue & 0xFFFFFFFFull);
-    const UINT64 lhs = value & mask;
-    const UINT64 rhs = wait.referenceValue & mask;
-    switch (wait.comparison) {
-    case 1u: return false;      // NEVER
-    case 2u: return lhs < rhs;  // LESS
-    case 3u: return lhs == rhs; // EQUAL
-    case 4u: return lhs <= rhs; // LESS_EQUAL
-    case 5u: return lhs > rhs;  // GREATER
-    case 6u: return lhs != rhs; // NOT_EQUAL
-    case 7u: return lhs >= rhs; // GREATER_EQUAL
-    case 8u: return true;       // ALWAYS
-    default: return false;      // Invalid comparison
-    }
-}
-
 void AddRequiredFenceWait(
     std::vector<RequiredCrossQueueFenceWait>& outWaits,
     ID3D12Fence* fence,
