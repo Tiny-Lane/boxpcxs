@@ -8,6 +8,7 @@
 #include "srv_backing_resident_mips.h"
 #include "srv_backing_texture_store.h"
 #include "../uma_upload/uma_auxiliary_queue_wait.h"
+#include <array>
 #include <span>
 
 namespace pc_compat {
@@ -488,30 +489,111 @@ struct StreamingRecheckEntry {
     bool postUploadWatch = false;
 };
 
+// Phase-1 A05 instrumentation: outcome of one StreamingRecheckCursor::Collect call.
+struct StreamingRecheckCollectOutcome {
+    UINT64 scannedItems = 0ull;
+    UINT64 matchedItems = 0ull;
+    bool emptyRegistry = false;
+    bool aborted = false;
+};
+
+// Phase-1 A05 instrumentation: exclusive-section hold histogram split by section kind.
+// Bucket upper bounds are defined with the recording code in the pools implementation.
+struct StreamingRecheckHoldStats final {
+    static constexpr size_t kBucketCount = 22u;
+    std::atomic<UINT64> scanTotalTicks{0ull};
+    std::atomic<UINT64> mutationTotalTicks{0ull};
+    std::atomic<UINT64> scanSamples{0ull};
+    std::atomic<UINT64> mutationSamples{0ull};
+    std::atomic<UINT64> scanMaxUs{0ull};
+    std::atomic<UINT64> mutationMaxUs{0ull};
+    std::array<std::atomic<UINT64>, kBucketCount> scanBuckets{};
+    std::array<std::atomic<UINT64>, kBucketCount> mutationBuckets{};
+
+    void Record(bool scanSection, UINT64 ticks) noexcept;
+    UINT64 TotalTicks(bool scanSection) const noexcept;
+    UINT64 Samples(bool scanSection) const noexcept;
+    UINT64 MaxUs(bool scanSection) const noexcept;
+    UINT64 PercentileUs(bool scanSection, UINT64 pct) const noexcept;
+};
+
+struct StreamingRecheckRegistryStats {
+    UINT64 collectCalls = 0ull;
+    UINT64 scannedItems = 0ull;
+    UINT64 matchedItems = 0ull;
+    UINT64 zeroMatchCalls = 0ull;
+    UINT64 emptyFastSkips = 0ull;
+    UINT64 abortedBatches = 0ull;
+    UINT64 resumeCalls = 0ull;
+    UINT64 resumeRepositions = 0ull;
+    UINT64 scanHoldSamples = 0ull;
+    double scanHoldTotalMs = 0.0;
+    UINT64 scanHoldP50Us = 0ull;
+    UINT64 scanHoldP95Us = 0ull;
+    UINT64 scanHoldP99Us = 0ull;
+    UINT64 scanHoldMaxUs = 0ull;
+    UINT64 mutationHoldSamples = 0ull;
+    double mutationHoldTotalMs = 0.0;
+    UINT64 mutationHoldP50Us = 0ull;
+    UINT64 mutationHoldP95Us = 0ull;
+    UINT64 mutationHoldP99Us = 0ull;
+    UINT64 mutationHoldMaxUs = 0ull;
+};
+
+// Phase-1 A05 instrumentation: per-registry counters. Each registry owns one instance.
+struct StreamingRecheckRegistryCounters final {
+    std::atomic<UINT64> collectCalls{0ull};
+    std::atomic<UINT64> scannedItems{0ull};
+    std::atomic<UINT64> matchedItems{0ull};
+    std::atomic<UINT64> zeroMatchCalls{0ull};
+    std::atomic<UINT64> emptyFastSkips{0ull};
+    std::atomic<UINT64> abortedBatches{0ull};
+    std::atomic<UINT64> resumeCalls{0ull};
+    std::atomic<UINT64> resumeRepositions{0ull};
+    StreamingRecheckHoldStats holdStats;
+
+    StreamingRecheckRegistryStats Snapshot() const noexcept;
+};
+
 // The registry lock protects each owner's scan separately from capacity eviction.
 class StreamingRecheckCursor final {
 public:
     template <typename Entry>
     UINT64 Collect(const std::vector<Entry>& entries, void* owner, size_t maxCount,
-                   std::vector<Entry>& out) noexcept
+                   std::vector<Entry>& out,
+                   StreamingRecheckCollectOutcome* outcome = nullptr) noexcept
     {
+        if (outcome) *outcome = StreamingRecheckCollectOutcome{};
         out.clear();
-        if (!owner || maxCount == 0u || entries.empty()) return 0ull;
+        if (!owner || maxCount == 0u || entries.empty()) {
+            if (outcome) outcome->emptyRegistry = entries.empty();
+            return 0ull;
+        }
         const size_t total = entries.size();
         const size_t limit = (std::min)(maxCount, total);
+        size_t scannedCount = 0u;
         try {
             out.reserve(limit);
             auto& scan = scans_[owner];
             size_t idx = scan.next % total;
-            for (size_t scanned = 0u; scanned < total && out.size() < limit; ++scanned) {
+            for (; scannedCount < total && out.size() < limit; ++scannedCount) {
                 if (entries[idx].owner == owner) out.push_back(entries[idx]);
                 idx = (idx + 1u) % total;
+            }
+            if (outcome) {
+                outcome->scannedItems = static_cast<UINT64>(scannedCount);
+                outcome->matchedItems = static_cast<UINT64>(out.size());
             }
             scan.next = idx;
             scan.ticket = ++ticket_;
             return scan.ticket;
         } catch (...) {
             out.clear();
+            if (outcome) {
+                outcome->scannedItems = static_cast<UINT64>(scannedCount);
+                outcome->matchedItems = 0ull;
+                outcome->aborted = true;
+            }
             return 0ull;
         }
     }
@@ -519,8 +601,10 @@ public:
     template <typename Entry>
     void Resume(void* owner, UINT64 ticket, std::span<const Entry> unvisited,
                 const std::vector<Entry>& entries,
-                const std::unordered_map<ID3D12Resource*, size_t>& indexByRes) noexcept
+                const std::unordered_map<ID3D12Resource*, size_t>& indexByRes,
+                bool* repositioned = nullptr) noexcept
     {
+        if (repositioned) *repositioned = false;
         const auto scan = scans_.find(owner);
         if (scan == scans_.end() || scan->second.ticket != ticket) return;
         // Eviction can swap vector slots while the batch is processed outside the lock.
@@ -530,6 +614,7 @@ public:
             const auto& live = entries[found->second];
             if (live.owner != owner || live.titleAddr != entry.titleAddr) continue;
             scan->second.next = found->second;
+            if (repositioned) *repositioned = true;
             return;
         }
     }
@@ -570,6 +655,7 @@ public:
     void EraseByOwner(void* owner) noexcept;
     UINT64 CollectBatch(void* owner, size_t maxCount, std::vector<StreamingRecheckEntry>& out) noexcept;
     void ResumeBatch(void* owner, UINT64 ticket, std::span<const StreamingRecheckEntry> unvisited) noexcept;
+    StreamingRecheckRegistryStats SnapshotStats() noexcept;
 
 private:
     struct PendingRebindVa {
@@ -582,6 +668,7 @@ private:
     std::unordered_map<ID3D12Resource*, size_t> indexByRes_;
     std::vector<PendingRebindVa> pendingRebindVas_;
     StreamingRecheckCursor scan_;
+    StreamingRecheckRegistryCounters counters_;
     size_t evictionCursor_ = 0u;
 };
 
@@ -658,6 +745,7 @@ public:
         UINT64 curXmemGen,
         UINT64 nowMs,
         StreamingRecheckTelemetry& outTelemetry) noexcept;
+    StreamingRecheckRegistryStats SnapshotStats() noexcept;
 
 private:
     PlacedUmaTextureRecheckRegistry() noexcept = default;
@@ -666,6 +754,7 @@ private:
     std::vector<PlacedUmaTextureRecheckEntry> entries_;
     std::unordered_map<ID3D12Resource*, size_t> indexByRes_;
     StreamingRecheckCursor scan_;
+    StreamingRecheckRegistryCounters counters_;
     size_t evictionCursor_ = 0u;
 };
 

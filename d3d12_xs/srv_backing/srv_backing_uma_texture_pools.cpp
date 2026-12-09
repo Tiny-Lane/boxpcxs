@@ -185,6 +185,165 @@ size_t UmaTextureCoherencyCache::ShardIndex(ID3D12Resource* res) noexcept
 
 UINT64 QueryXMemMappingGenerationSrv() noexcept { return pc_compat::mapped_identity::MappingGeneration(); }
 
+namespace {
+
+// Phase-1 A05 instrumentation helpers. The cached-frequency pattern follows
+// QueryPerfFreqCached in d3d12_xs_internal.h; that helper is not included here.
+constexpr std::array<UINT64, StreamingRecheckHoldStats::kBucketCount> kStreamingRecheckHoldBucketUs = {
+    1ull, 2ull, 4ull, 8ull, 16ull, 32ull, 64ull, 128ull, 256ull, 512ull, 1024ull, 2048ull,
+    4096ull, 8192ull, 16384ull, 32768ull, 65536ull, 131072ull, 262144ull, 524288ull,
+    1048576ull, UINT64_MAX};
+
+UINT64 StreamingRecheckQpcFrequency() noexcept
+{
+    static const UINT64 freq = []() noexcept -> UINT64 {
+        LARGE_INTEGER li{};
+        return (::QueryPerformanceFrequency(&li) && li.QuadPart > 0)
+            ? static_cast<UINT64>(li.QuadPart) : 10000000ull;
+    }();
+    return freq;
+}
+
+size_t StreamingRecheckHoldBucket(UINT64 us) noexcept
+{
+    for (size_t i = 0u; i < kStreamingRecheckHoldBucketUs.size(); ++i) {
+        if (us <= kStreamingRecheckHoldBucketUs[i]) return i;
+    }
+    return kStreamingRecheckHoldBucketUs.size() - 1u;
+}
+
+void StreamingRecheckFetchMaxUs(std::atomic<UINT64>& target, UINT64 candidate) noexcept
+{
+    UINT64 current = target.load(std::memory_order_relaxed);
+    while (candidate > current &&
+           !target.compare_exchange_weak(current, candidate,
+               std::memory_order_relaxed, std::memory_order_relaxed)) {
+    }
+}
+
+// Records the elapsed QPC interval on destruction. Declare after the SRW lock
+// guard so the sample is recorded while the exclusive section is still held.
+// A failed QPC read records nothing and never affects the measured section.
+class StreamingRecheckHoldTimer final {
+public:
+    StreamingRecheckHoldTimer(StreamingRecheckHoldStats& stats, bool scanSection) noexcept
+        : stats_(&stats), scanSection_(scanSection)
+    {
+        LARGE_INTEGER li{};
+        if (::QueryPerformanceCounter(&li)) {
+            startTicks_ = static_cast<UINT64>(li.QuadPart);
+            started_ = true;
+        }
+    }
+    ~StreamingRecheckHoldTimer() noexcept { Stop(); }
+    StreamingRecheckHoldTimer(const StreamingRecheckHoldTimer&) = delete;
+    StreamingRecheckHoldTimer& operator=(const StreamingRecheckHoldTimer&) = delete;
+
+    void Stop() noexcept
+    {
+        if (!stats_ || !started_) return;
+        LARGE_INTEGER li{};
+        if (::QueryPerformanceCounter(&li)) {
+            const UINT64 endTicks = static_cast<UINT64>(li.QuadPart);
+            if (endTicks >= startTicks_) stats_->Record(scanSection_, endTicks - startTicks_);
+        }
+        stats_ = nullptr;
+    }
+
+private:
+    StreamingRecheckHoldStats* stats_ = nullptr;
+    UINT64 startTicks_ = 0ull;
+    bool scanSection_ = false;
+    bool started_ = false;
+};
+
+} // namespace
+
+void StreamingRecheckHoldStats::Record(bool scanSection, UINT64 ticks) noexcept
+{
+    const UINT64 freq = StreamingRecheckQpcFrequency();
+    UINT64 us = 0ull;
+    if (freq != 0ull) {
+        us = (ticks / freq) * 1000000ull + (ticks % freq) * 1000000ull / freq;
+    }
+    const size_t bucket = StreamingRecheckHoldBucket(us);
+    if (scanSection) {
+        scanTotalTicks.fetch_add(ticks, std::memory_order_relaxed);
+        scanSamples.fetch_add(1ull, std::memory_order_relaxed);
+        StreamingRecheckFetchMaxUs(scanMaxUs, us);
+        scanBuckets[bucket].fetch_add(1ull, std::memory_order_relaxed);
+    } else {
+        mutationTotalTicks.fetch_add(ticks, std::memory_order_relaxed);
+        mutationSamples.fetch_add(1ull, std::memory_order_relaxed);
+        StreamingRecheckFetchMaxUs(mutationMaxUs, us);
+        mutationBuckets[bucket].fetch_add(1ull, std::memory_order_relaxed);
+    }
+}
+
+UINT64 StreamingRecheckHoldStats::TotalTicks(bool scanSection) const noexcept
+{
+    return scanSection ? scanTotalTicks.load(std::memory_order_relaxed)
+                       : mutationTotalTicks.load(std::memory_order_relaxed);
+}
+
+UINT64 StreamingRecheckHoldStats::Samples(bool scanSection) const noexcept
+{
+    return scanSection ? scanSamples.load(std::memory_order_relaxed)
+                       : mutationSamples.load(std::memory_order_relaxed);
+}
+
+UINT64 StreamingRecheckHoldStats::MaxUs(bool scanSection) const noexcept
+{
+    return scanSection ? scanMaxUs.load(std::memory_order_relaxed)
+                       : mutationMaxUs.load(std::memory_order_relaxed);
+}
+
+UINT64 StreamingRecheckHoldStats::PercentileUs(bool scanSection, UINT64 pct) const noexcept
+{
+    const UINT64 total = Samples(scanSection);
+    if (total == 0ull) return 0ull;
+    const UINT64 maxUs = MaxUs(scanSection);
+    UINT64 target = (total * pct + 99ull) / 100ull;
+    if (target == 0ull) target = 1ull;
+    UINT64 running = 0ull;
+    for (size_t i = 0u; i < kBucketCount; ++i) {
+        running += scanSection ? scanBuckets[i].load(std::memory_order_relaxed)
+                               : mutationBuckets[i].load(std::memory_order_relaxed);
+        if (running >= target) return (std::min)(kStreamingRecheckHoldBucketUs[i], maxUs);
+    }
+    return maxUs;
+}
+
+StreamingRecheckRegistryStats StreamingRecheckRegistryCounters::Snapshot() const noexcept
+{
+    StreamingRecheckRegistryStats s{};
+    s.collectCalls = collectCalls.load(std::memory_order_relaxed);
+    s.scannedItems = scannedItems.load(std::memory_order_relaxed);
+    s.matchedItems = matchedItems.load(std::memory_order_relaxed);
+    s.zeroMatchCalls = zeroMatchCalls.load(std::memory_order_relaxed);
+    s.emptyFastSkips = emptyFastSkips.load(std::memory_order_relaxed);
+    s.abortedBatches = abortedBatches.load(std::memory_order_relaxed);
+    s.resumeCalls = resumeCalls.load(std::memory_order_relaxed);
+    s.resumeRepositions = resumeRepositions.load(std::memory_order_relaxed);
+    const UINT64 freq = StreamingRecheckQpcFrequency();
+    const auto ticksToMs = [freq](UINT64 ticks) noexcept -> double {
+        return (freq > 0ull) ? static_cast<double>(ticks) * 1000.0 / static_cast<double>(freq) : 0.0;
+    };
+    s.scanHoldSamples = holdStats.Samples(true);
+    s.scanHoldTotalMs = ticksToMs(holdStats.TotalTicks(true));
+    s.scanHoldP50Us = holdStats.PercentileUs(true, 50ull);
+    s.scanHoldP95Us = holdStats.PercentileUs(true, 95ull);
+    s.scanHoldP99Us = holdStats.PercentileUs(true, 99ull);
+    s.scanHoldMaxUs = holdStats.MaxUs(true);
+    s.mutationHoldSamples = holdStats.Samples(false);
+    s.mutationHoldTotalMs = ticksToMs(holdStats.TotalTicks(false));
+    s.mutationHoldP50Us = holdStats.PercentileUs(false, 50ull);
+    s.mutationHoldP95Us = holdStats.PercentileUs(false, 95ull);
+    s.mutationHoldP99Us = holdStats.PercentileUs(false, 99ull);
+    s.mutationHoldMaxUs = holdStats.MaxUs(false);
+    return s;
+}
+
 UmaStreamingRecheckRegistry& UmaStreamingRecheckRegistry::Instance() noexcept
 {
     static auto* s_instance = new UmaStreamingRecheckRegistry();
@@ -195,6 +354,7 @@ void UmaStreamingRecheckRegistry::RegisterOrUpdate(const StreamingRecheckEntry& 
 {
     if (!entry.owner || !entry.resource || entry.titleAddr == 0ull || entry.totalBytes == 0ull) return;
     ExclusiveSrwLockGuard guard(lock_);
+    StreamingRecheckHoldTimer holdTimer(counters_.holdStats, false);
     if (const auto it = indexByRes_.find(entry.resource); it != indexByRes_.end()) {
         StreamingRecheckEntry& dst = entries_[it->second];
         dst.owner = entry.owner; dst.titleAddr = entry.titleAddr; dst.aliasAddr = entry.aliasAddr;
@@ -233,6 +393,7 @@ void UmaStreamingRecheckRegistry::UpdateProbedState(
 {
     if (!resource) return;
     ExclusiveSrwLockGuard guard(lock_);
+    StreamingRecheckHoldTimer holdTimer(counters_.holdStats, false);
     if (const auto it = indexByRes_.find(resource); it != indexByRes_.end()) {
         auto& e = entries_[it->second];
         e.lastProbedXcrdapiEpoch = xcrdapiEpoch; e.lastProbedXmemGen = xmemGen; e.lastProbedTickMs = tickMs;
@@ -245,6 +406,7 @@ void UmaStreamingRecheckRegistry::AdvancePostUploadWatch(
 {
     if (!resource) return;
     ExclusiveSrwLockGuard guard(lock_);
+    StreamingRecheckHoldTimer holdTimer(counters_.holdStats, false);
     if (const auto it = indexByRes_.find(resource); it != indexByRes_.end()) {
         auto& e = entries_[it->second];
         e.postUploadWatch = true; e.recheckLooks = nextLooks; e.nextRecheckFrame = nextFrame;
@@ -256,6 +418,7 @@ void UmaStreamingRecheckRegistry::EnqueuePendingRebindVa(void* owner, UINT64 tit
 {
     if (!owner || titleVa == 0ull) return;
     ExclusiveSrwLockGuard guard(lock_);
+    StreamingRecheckHoldTimer holdTimer(counters_.holdStats, false);
     constexpr size_t kMaxPendingRebinds = 4096u;
     try {
         if (pendingRebindVas_.size() < kMaxPendingRebinds) pendingRebindVas_.push_back(PendingRebindVa{owner, titleVa});
@@ -269,6 +432,7 @@ void UmaStreamingRecheckRegistry::DrainPendingRebindVas(void* owner, std::vector
 {
     if (!owner) return;
     ExclusiveSrwLockGuard guard(lock_);
+    StreamingRecheckHoldTimer holdTimer(counters_.holdStats, false);
     size_t writeIdx = 0u;
     for (size_t i = 0u; i < pendingRebindVas_.size(); ++i) {
         if (pendingRebindVas_[i].owner == owner) {
@@ -285,6 +449,7 @@ void UmaStreamingRecheckRegistry::EraseByResource(ID3D12Resource* resource) noex
 {
     if (!resource) return;
     ExclusiveSrwLockGuard guard(lock_);
+    StreamingRecheckHoldTimer holdTimer(counters_.holdStats, false);
     const auto it = indexByRes_.find(resource);
     if (it == indexByRes_.end()) return;
     const size_t idx = it->second;
@@ -301,6 +466,7 @@ void UmaStreamingRecheckRegistry::EraseByOwner(void* owner) noexcept
 {
     if (!owner) return;
     ExclusiveSrwLockGuard guard(lock_);
+    StreamingRecheckHoldTimer holdTimer(counters_.holdStats, false);
     for (size_t i = 0u; i < entries_.size();) {
         if (entries_[i].owner == owner) {
             indexByRes_.erase(entries_[i].resource);
@@ -321,15 +487,38 @@ void UmaStreamingRecheckRegistry::EraseByOwner(void* owner) noexcept
 UINT64 UmaStreamingRecheckRegistry::CollectBatch(
     void* owner, size_t maxCount, std::vector<StreamingRecheckEntry>& out) noexcept
 {
+    counters_.collectCalls.fetch_add(1ull, std::memory_order_relaxed);
     ExclusiveSrwLockGuard guard(lock_);
-    return scan_.Collect(entries_, owner, maxCount, out);
+    StreamingRecheckHoldTimer holdTimer(counters_.holdStats, true);
+    StreamingRecheckCollectOutcome outcome{};
+    const UINT64 ticket = scan_.Collect(entries_, owner, maxCount, out, &outcome);
+    counters_.scannedItems.fetch_add(outcome.scannedItems, std::memory_order_relaxed);
+    counters_.matchedItems.fetch_add(outcome.matchedItems, std::memory_order_relaxed);
+    if (outcome.emptyRegistry && owner && maxCount != 0u) {
+        counters_.emptyFastSkips.fetch_add(1ull, std::memory_order_relaxed);
+    } else if (outcome.aborted) {
+        counters_.abortedBatches.fetch_add(1ull, std::memory_order_relaxed);
+    } else if (owner && maxCount != 0u && outcome.matchedItems == 0ull) {
+        counters_.zeroMatchCalls.fetch_add(1ull, std::memory_order_relaxed);
+    }
+    return ticket;
 }
 
 void UmaStreamingRecheckRegistry::ResumeBatch(
     void* owner, UINT64 ticket, std::span<const StreamingRecheckEntry> unvisited) noexcept
 {
+    counters_.resumeCalls.fetch_add(1ull, std::memory_order_relaxed);
+    if (!unvisited.empty()) counters_.abortedBatches.fetch_add(1ull, std::memory_order_relaxed);
     ExclusiveSrwLockGuard guard(lock_);
-    scan_.Resume(owner, ticket, unvisited, entries_, indexByRes_);
+    StreamingRecheckHoldTimer holdTimer(counters_.holdStats, true);
+    bool repositioned = false;
+    scan_.Resume(owner, ticket, unvisited, entries_, indexByRes_, &repositioned);
+    if (repositioned) counters_.resumeRepositions.fetch_add(1ull, std::memory_order_relaxed);
+}
+
+StreamingRecheckRegistryStats UmaStreamingRecheckRegistry::SnapshotStats() noexcept
+{
+    return counters_.Snapshot();
 }
 
 UmaTextureSidecarHook::UmaTextureSidecarHook(const UmaTextureLookupKey& key, UINT64 ownerEpoch, ID3D12Resource* res) noexcept
@@ -1428,6 +1617,7 @@ void PlacedUmaTextureRecheckRegistry::RegisterOrUpdate(const PlacedUmaTextureRec
 {
     if (!entry.owner || !entry.resource || entry.titleAddr == 0ull || entry.totalBytes == 0ull) return;
     ExclusiveSrwLockGuard guard(lock_);
+    StreamingRecheckHoldTimer holdTimer(counters_.holdStats, false);
     if (const auto it = indexByRes_.find(entry.resource); it != indexByRes_.end()) {
         entries_[it->second] = entry;
         return;
@@ -1465,6 +1655,7 @@ void PlacedUmaTextureRecheckRegistry::UpdateState(
 {
     if (!resource) return;
     ExclusiveSrwLockGuard guard(lock_);
+    StreamingRecheckHoldTimer holdTimer(counters_.holdStats, false);
     if (const auto it = indexByRes_.find(resource); it != indexByRes_.end()) {
         auto& e = entries_[it->second];
         e.uploadedMinMip = uploadedMinMip;
@@ -1481,6 +1672,7 @@ void PlacedUmaTextureRecheckRegistry::EraseByResource(ID3D12Resource* resource) 
 {
     if (!resource || count_.load(std::memory_order_acquire) == 0u) return;
     ExclusiveSrwLockGuard guard(lock_);
+    StreamingRecheckHoldTimer holdTimer(counters_.holdStats, false);
     const auto it = indexByRes_.find(resource);
     if (it == indexByRes_.end()) return;
     const size_t idx = it->second;
@@ -1498,6 +1690,7 @@ void PlacedUmaTextureRecheckRegistry::EraseByOwner(void* owner) noexcept
 {
     if (!owner) return;
     ExclusiveSrwLockGuard guard(lock_);
+    StreamingRecheckHoldTimer holdTimer(counters_.holdStats, false);
     for (size_t i = 0u; i < entries_.size();) {
         if (entries_[i].owner == owner) {
             indexByRes_.erase(entries_[i].resource);
@@ -1519,7 +1712,11 @@ void PlacedUmaTextureRecheckRegistry::RunForOwner(
     void* owner, UINT64 curFrameIndex, UINT64 curXmemGen, UINT64 nowMs,
     StreamingRecheckTelemetry& outTelemetry) noexcept
 {
-    if (!owner || count_.load(std::memory_order_acquire) == 0u) return;
+    if (!owner) return;
+    if (count_.load(std::memory_order_acquire) == 0u) {
+        counters_.emptyFastSkips.fetch_add(1ull, std::memory_order_relaxed);
+        return;
+    }
     bool allowBurstDrain = true;
     if (const auto budget = ScarlettVramBudget::GetPrimaryInstance()) {
         const auto bSnap = budget->SnapshotStats();
@@ -1534,8 +1731,20 @@ void PlacedUmaTextureRecheckRegistry::RunForOwner(
     std::vector<PlacedUmaTextureRecheckEntry> batch;
     UINT64 batchTicket = 0ull;
     {
+        counters_.collectCalls.fetch_add(1ull, std::memory_order_relaxed);
         ExclusiveSrwLockGuard guard(lock_);
-        batchTicket = scan_.Collect(entries_, owner, batchLimit, batch);
+        StreamingRecheckHoldTimer holdTimer(counters_.holdStats, true);
+        StreamingRecheckCollectOutcome outcome{};
+        batchTicket = scan_.Collect(entries_, owner, batchLimit, batch, &outcome);
+        counters_.scannedItems.fetch_add(outcome.scannedItems, std::memory_order_relaxed);
+        counters_.matchedItems.fetch_add(outcome.matchedItems, std::memory_order_relaxed);
+        if (outcome.emptyRegistry) {
+            counters_.emptyFastSkips.fetch_add(1ull, std::memory_order_relaxed);
+        } else if (outcome.aborted) {
+            counters_.abortedBatches.fetch_add(1ull, std::memory_order_relaxed);
+        } else if (outcome.matchedItems == 0ull) {
+            counters_.zeroMatchCalls.fetch_add(1ull, std::memory_order_relaxed);
+        }
     }
     if (batch.empty()) return;
 
@@ -1555,8 +1764,13 @@ void PlacedUmaTextureRecheckRegistry::RunForOwner(
         const UINT64 curMs = ::GetTickCount64();
         if (uploadsDone >= maxUploadsPerRun ||
             (curMs >= startMs && (curMs - startMs) >= budgetMsPerRun)) {
+            counters_.resumeCalls.fetch_add(1ull, std::memory_order_relaxed);
+            counters_.abortedBatches.fetch_add(1ull, std::memory_order_relaxed);
             ExclusiveSrwLockGuard guard(lock_);
-            scan_.Resume(owner, batchTicket, candidates.subspan(i), entries_, indexByRes_);
+            StreamingRecheckHoldTimer holdTimer(counters_.holdStats, true);
+            bool repositioned = false;
+            scan_.Resume(owner, batchTicket, candidates.subspan(i), entries_, indexByRes_, &repositioned);
+            if (repositioned) counters_.resumeRepositions.fetch_add(1ull, std::memory_order_relaxed);
             break;
         }
         const auto& entry = candidates[i];
@@ -1722,6 +1936,11 @@ void PlacedUmaTextureRecheckRegistry::RunForOwner(
         UpdateState(entry.resource, newMinMip, nowFullUploaded, nextLooks, nextFrame,
                     curXcrdapiEpoch, effectiveXmemGen, curMs);
     }
+}
+
+StreamingRecheckRegistryStats PlacedUmaTextureRecheckRegistry::SnapshotStats() noexcept
+{
+    return counters_.Snapshot();
 }
 
 HRESULT PrepareDeferredUmaTextureRequest(

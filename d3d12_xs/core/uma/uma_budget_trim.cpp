@@ -87,6 +87,20 @@ std::atomic<UINT64>& GlobalReservedStreamRechecks() noexcept
     return s_count;
 }
 
+// Phase-1 A05 instrumentation: latest registry snapshots refreshed on the
+// maintenance tick and formatted by AppendUmaMaterialTelemetryFields.
+struct StreamingRecheckStatsCache {
+    std::mutex mutex;
+    pc_compat::srv_backing::StreamingRecheckRegistryStats uma{};
+    pc_compat::srv_backing::StreamingRecheckRegistryStats placed{};
+};
+
+StreamingRecheckStatsCache& GlobalStreamingRecheckStatsCache() noexcept
+{
+    static StreamingRecheckStatsCache cache{};
+    return cache;
+}
+
 struct UmaUpgradeStateRegistry {
     std::mutex mutex;
     std::map<std::weak_ptr<ActivePassSharedState>, UmaUpgradeState, std::owner_less<>> states;
@@ -244,6 +258,12 @@ void MaybeRunPresentSmoothVramMaintenance(
         if (recheckTelemetry.upgrades > 0ull) {
             GlobalMipUpgradesOk().fetch_add(
                 recheckTelemetry.upgrades, std::memory_order_relaxed);
+        }
+        {
+            auto& statsCache = GlobalStreamingRecheckStatsCache();
+            std::lock_guard<std::mutex> statsLock(statsCache.mutex);
+            statsCache.uma = pc_compat::srv_backing::UmaStreamingRecheckRegistry::Instance().SnapshotStats();
+            statsCache.placed = pc_compat::srv_backing::PlacedUmaTextureRecheckRegistry::Instance().SnapshotStats();
         }
         if (descriptors && !rebindTitleVas.empty()) {
             std::sort(rebindTitleVas.begin(), rebindTitleVas.end());
@@ -620,6 +640,74 @@ void AppendUmaMaterialTelemetryFields(std::string& out) noexcept
             const size_t len = (std::min)(static_cast<size_t>(n), sizeof(buf) - 1u);
             out.append(buf, len);
         } catch (...) {
+        }
+    }
+
+    {
+        pc_compat::srv_backing::StreamingRecheckRegistryStats umaStats{};
+        pc_compat::srv_backing::StreamingRecheckRegistryStats placedStats{};
+        {
+            auto& statsCache = uma_internal::GlobalStreamingRecheckStatsCache();
+            std::lock_guard<std::mutex> statsLock(statsCache.mutex);
+            umaStats = statsCache.uma;
+            placedStats = statsCache.placed;
+        }
+        char recheckBuf[2048]{};
+        const int rn = std::snprintf(
+            recheckBuf, sizeof(recheckBuf),
+            "[pc_compat][streaming_recheck_telemetry] "
+            "uma(collect=%llu scanned=%llu matched=%llu zeroMatch=%llu emptySkip=%llu aborted=%llu resume=%llu resumeOk=%llu "
+            "scanHold(n=%llu ms=%.3f p50us=%llu p95us=%llu p99us=%llu maxUs=%llu) "
+            "mutationHold(n=%llu ms=%.3f p50us=%llu p95us=%llu p99us=%llu maxUs=%llu)) "
+            "placed(collect=%llu scanned=%llu matched=%llu zeroMatch=%llu emptySkip=%llu aborted=%llu resume=%llu resumeOk=%llu "
+            "scanHold(n=%llu ms=%.3f p50us=%llu p95us=%llu p99us=%llu maxUs=%llu) "
+            "mutationHold(n=%llu ms=%.3f p50us=%llu p95us=%llu p99us=%llu maxUs=%llu))\n",
+            static_cast<unsigned long long>(umaStats.collectCalls),
+            static_cast<unsigned long long>(umaStats.scannedItems),
+            static_cast<unsigned long long>(umaStats.matchedItems),
+            static_cast<unsigned long long>(umaStats.zeroMatchCalls),
+            static_cast<unsigned long long>(umaStats.emptyFastSkips),
+            static_cast<unsigned long long>(umaStats.abortedBatches),
+            static_cast<unsigned long long>(umaStats.resumeCalls),
+            static_cast<unsigned long long>(umaStats.resumeRepositions),
+            static_cast<unsigned long long>(umaStats.scanHoldSamples),
+            umaStats.scanHoldTotalMs,
+            static_cast<unsigned long long>(umaStats.scanHoldP50Us),
+            static_cast<unsigned long long>(umaStats.scanHoldP95Us),
+            static_cast<unsigned long long>(umaStats.scanHoldP99Us),
+            static_cast<unsigned long long>(umaStats.scanHoldMaxUs),
+            static_cast<unsigned long long>(umaStats.mutationHoldSamples),
+            umaStats.mutationHoldTotalMs,
+            static_cast<unsigned long long>(umaStats.mutationHoldP50Us),
+            static_cast<unsigned long long>(umaStats.mutationHoldP95Us),
+            static_cast<unsigned long long>(umaStats.mutationHoldP99Us),
+            static_cast<unsigned long long>(umaStats.mutationHoldMaxUs),
+            static_cast<unsigned long long>(placedStats.collectCalls),
+            static_cast<unsigned long long>(placedStats.scannedItems),
+            static_cast<unsigned long long>(placedStats.matchedItems),
+            static_cast<unsigned long long>(placedStats.zeroMatchCalls),
+            static_cast<unsigned long long>(placedStats.emptyFastSkips),
+            static_cast<unsigned long long>(placedStats.abortedBatches),
+            static_cast<unsigned long long>(placedStats.resumeCalls),
+            static_cast<unsigned long long>(placedStats.resumeRepositions),
+            static_cast<unsigned long long>(placedStats.scanHoldSamples),
+            placedStats.scanHoldTotalMs,
+            static_cast<unsigned long long>(placedStats.scanHoldP50Us),
+            static_cast<unsigned long long>(placedStats.scanHoldP95Us),
+            static_cast<unsigned long long>(placedStats.scanHoldP99Us),
+            static_cast<unsigned long long>(placedStats.scanHoldMaxUs),
+            static_cast<unsigned long long>(placedStats.mutationHoldSamples),
+            placedStats.mutationHoldTotalMs,
+            static_cast<unsigned long long>(placedStats.mutationHoldP50Us),
+            static_cast<unsigned long long>(placedStats.mutationHoldP95Us),
+            static_cast<unsigned long long>(placedStats.mutationHoldP99Us),
+            static_cast<unsigned long long>(placedStats.mutationHoldMaxUs));
+        if (rn > 0) {
+            try {
+                const size_t len = (std::min)(static_cast<size_t>(rn), sizeof(recheckBuf) - 1u);
+                out.append(recheckBuf, len);
+            } catch (...) {
+            }
         }
     }
 
