@@ -1,5 +1,5 @@
 #include "../integration/uma_coherency_common.h"
-#include "../fixtures/buffer_readback_fixture.h"
+#include "../fixtures/uma_prologue_readback_fixture.h"
 #include "../../memory/scarlett_page_directory_internal.h"
 #include "../fixtures/guard_clock_fixture.h"
 
@@ -1149,33 +1149,10 @@ int RunGpuWrittenPreservationAndReadbackSelfEpoch()
     } cleanup{defBuf.Get(), list.Get()};
 
     UINT64 fenceVal = 0ull;
-    auto submitAndReadWord = [&](UINT64 readOff, UINT64 listId, HRESULT& outPrologueHr, uint32_t& outWord) -> bool {
-        UmaBufferPrologueUpload prologue{};
-        const UmaSubmittedListKey key{list.Get(), listId};
-        outPrologueHr = PrepareTestUmaPrologueForLists(
-            device.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT, std::span(&key, 1u), prologue);
-        if (FAILED(outPrologueHr)) return false;
-        ID3D12CommandList* batch[2]{};
-        UINT n = 0u;
-        if (prologue.list) batch[n++] = prologue.list.Get();
-        batch[n++] = list.Get();
-        queue->ExecuteCommandLists(n, batch);
-        FinishUmaBufferPrologueUpload(prologue, /*nativeExecuted=*/true);
-        ++fenceVal;
-        if (FAILED(queue->Signal(fence.Get(), fenceVal)) ||
-            FAILED(fence->SetEventOnCompletion(fenceVal, fenceEvt)) ||
-            WaitForSingleObject(fenceEvt, 10000u) != WAIT_OBJECT_0) {
-            return false;
-        }
-        prologue = {};
-        void* mapped = nullptr;
-        D3D12_RANGE rr{0u, 4u};
-        if (FAILED(rbBuf->Map(0u, &rr, &mapped)) || !mapped) return false;
-        std::memcpy(&outWord, mapped, sizeof(uint32_t));
-        D3D12_RANGE wr{0u, 0u};
-        rbBuf->Unmap(0u, &wr);
-        static_cast<void>(readOff);
-        return SUCCEEDED(alloc->Reset()) && SUCCEEDED(list->Reset(alloc.Get(), nullptr));
+    auto submitAndReadWord = [&](UINT64 listId, HRESULT& outPrologueHr, uint32_t& outWord) -> bool {
+        return test_fixtures::SubmitUmaPrologueAndReadWord(
+            device.Get(), queue.Get(), fence.Get(), fenceEvt, fenceVal, list.Get(), listId,
+            rbBuf.Get(), 4u, alloc.Get(), true, outPrologueHr, outWord);
     };
 
     UmaBufferRefreshContext ctx{};
@@ -1193,7 +1170,7 @@ int RunGpuWrittenPreservationAndReadbackSelfEpoch()
     if (FAILED(list->Close())) return 1;
     HRESULT phr = E_FAIL;
     uint32_t got = 0u;
-    if (!submitAndReadWord(0ull, 9001ull, phr, got) || phr != S_OK || got != 0xAAAAAAAAu) {
+    if (!submitAndReadWord(9001ull, phr, got) || phr != S_OK || got != 0xAAAAAAAAu) {
         std::printf("FAIL: PHASE9A-GPU-01 Step 1 block 0 landing failed (hr=0x%08lX got=0x%08X)\n",
             static_cast<unsigned long>(phr), got);
         return 1;
@@ -1211,7 +1188,7 @@ int RunGpuWrittenPreservationAndReadbackSelfEpoch()
     list->CopyBufferRegion(rbBuf.Get(), 0ull, defBuf.Get(), kGpuBlockOff, 4ull);
     if (FAILED(list->Close())) return 1;
     gpuTracker.MarkWritten(defBuf.Get(), kGpuBlockOff, kGpuBlockOff + kBlockBytes);
-    if (!submitAndReadWord(kGpuBlockOff, 9002ull, phr, got) || got != 0xBEEFCAFEu) {
+    if (!submitAndReadWord(9002ull, phr, got) || got != 0xBEEFCAFEu) {
         std::printf("FAIL: PHASE9A-GPU-01 Step 2 GPU write setup failed (got=0x%08X)\n", got);
         return 1;
     }
@@ -1223,7 +1200,7 @@ int RunGpuWrittenPreservationAndReadbackSelfEpoch()
     (void)RefreshUmaBufferRange(ctx, defBuf.Get(), titleBase, kBigBufBytes, kGpuBlockOff, kBlockBytes);
     list->CopyBufferRegion(rbBuf.Get(), 0ull, defBuf.Get(), kGpuBlockOff, 4ull);
     if (FAILED(list->Close())) return 1;
-    if (!submitAndReadWord(kGpuBlockOff, 9003ull, phr, got) || phr != S_FALSE || got != 0xBEEFCAFEu) {
+    if (!submitAndReadWord(9003ull, phr, got) || phr != S_FALSE || got != 0xBEEFCAFEu) {
         std::printf("FAIL: PHASE9A-GPU-01 Step 3 GPU-written unlanded block clobbered! (hr=0x%08lX got=0x%08X)\n",
             static_cast<unsigned long>(phr), got);
         return 1;
@@ -1237,7 +1214,7 @@ int RunGpuWrittenPreservationAndReadbackSelfEpoch()
     (void)RefreshUmaBufferRange(ctx, defBuf.Get(), titleBase, kBigBufBytes, kGpuBlockOff, kBlockBytes);
     list->CopyBufferRegion(rbBuf.Get(), 0ull, defBuf.Get(), kGpuBlockOff, 4ull);
     if (FAILED(list->Close())) return 1;
-    if (!submitAndReadWord(kGpuBlockOff, 9004ull, phr, got) || phr != S_FALSE || got != 0xBEEFCAFEu ||
+    if (!submitAndReadWord(9004ull, phr, got) || phr != S_FALSE || got != 0xBEEFCAFEu ||
         !gpuTracker.IsRangeWritten(defBuf.Get(), kGpuBlockOff, 4096ull)) {
         std::printf("FAIL: PHASE9A-GPU-01 Step 4 NoteGpuReadbackLandedIntoTitleRange clobbered self (hr=0x%08lX got=0x%08X)\n",
             static_cast<unsigned long>(phr), got);
@@ -1256,7 +1233,7 @@ int RunGpuWrittenPreservationAndReadbackSelfEpoch()
     (void)RefreshUmaBufferRange(ctx, defBuf.Get(), titleBase, kBigBufBytes, kGpuBlockOff, kBlockBytes);
     list->CopyBufferRegion(rbBuf.Get(), 0ull, defBuf.Get(), kGpuBlockOff, 4ull);
     if (FAILED(list->Close())) return 1;
-    if (!submitAndReadWord(kGpuBlockOff, 9005ull, phr, got) || phr != S_OK || got != 0u ||
+    if (!submitAndReadWord(9005ull, phr, got) || phr != S_OK || got != 0u ||
         gpuTracker.IsRangeWritten(defBuf.Get(), kGpuBlockOff, 4096ull) ||
         !gpuTracker.IsRangeWritten(defBuf.Get(), kGpuBlockOff + 4096ull, 4096ull)) {
         std::printf("FAIL: PHASE9A-GPU-01 Step 5 CPU zero-write reclaim failed (hr=0x%08lX got=0x%08X)\n",

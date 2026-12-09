@@ -1,4 +1,5 @@
 #include "../integration/uma_coherency_common.h"
+#include "../fixtures/uma_prologue_readback_fixture.h"
 #include "p02_r09_uma_access_oracles.h"
 #include "p07_registry_stress_oracle.h"
 
@@ -1454,44 +1455,22 @@ int RunDirectStorageWakeupAndGpuWrittenReclaim()
     if (FAILED(list->Close())) return 1;
 
     UINT64 fenceVal = 0ull;
-    auto runAndRead = [&](HRESULT& outPrologueHr, uint32_t& outWord) -> bool {
-        UmaBufferPrologueUpload prologue{};
-        const UmaSubmittedListKey key{list.Get(), 7003ull};
-        outPrologueHr = PrepareTestUmaPrologueForLists(
-            device.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT, std::span(&key, 1u), prologue);
-        if (FAILED(outPrologueHr)) return false;
-        ID3D12CommandList* batch[2]{};
-        UINT n = 0u;
-        if (prologue.list) batch[n++] = prologue.list.Get();
-        batch[n++] = list.Get();
-        queue->ExecuteCommandLists(n, batch);
-        FinishUmaBufferPrologueUpload(prologue, /*nativeExecuted=*/true);
-        ++fenceVal;
-        if (FAILED(queue->Signal(fence.Get(), fenceVal)) ||
-            FAILED(fence->SetEventOnCompletion(fenceVal, fenceEvt)) ||
-            WaitForSingleObject(fenceEvt, 10000u) != WAIT_OBJECT_0) {
-            return false;
-        }
-        prologue = {};
-        void* mapped = nullptr;
-        D3D12_RANGE rr{0u, 4u};
-        if (FAILED(rbBuf->Map(0u, &rr, &mapped)) || !mapped) return false;
-        std::memcpy(&outWord, mapped, sizeof(uint32_t));
-        D3D12_RANGE wr{0u, 0u};
-        rbBuf->Unmap(0u, &wr);
-        return true;
+    auto runAndRead = [&](UINT64 listId, HRESULT& outPrologueHr, uint32_t& outWord) -> bool {
+        return test_fixtures::SubmitUmaPrologueAndReadWord(
+            device.Get(), queue.Get(), fence.Get(), fenceEvt, fenceVal, list.Get(), listId,
+            rbBuf.Get(), 4u, nullptr, false, outPrologueHr, outWord);
     };
 
     HRESULT phr = E_FAIL;
     uint32_t got = 0u;
-    if (!runAndRead(phr, got) || phr != S_OK || got != 0x11112222u) {
+    if (!runAndRead(7003ull, phr, got) || phr != S_OK || got != 0x11112222u) {
         std::printf("FAIL: PHASE7A-DS-01 Part A RW UAV initial data lost (hr=0x%08lX got=0x%08X)\n",
             static_cast<unsigned long>(phr), got);
         return 1;
     }
 
     // Part B: Clean replay with no CPU write produces S_FALSE (0 uploads) and keeps GPU-written active.
-    if (!runAndRead(phr, got) || phr != S_FALSE || got != 0x11112222u ||
+    if (!runAndRead(7003ull, phr, got) || phr != S_FALSE || got != 0x11112222u ||
         !gpuTracker.IsRangeWritten(defBuf.Get(), 0ull, 4096ull)) {
         std::printf("FAIL: PHASE7A-DS-01 Part B clean replay uploaded unexpectedly (hr=0x%08lX)\n",
             static_cast<unsigned long>(phr));
@@ -1503,7 +1482,7 @@ int RunDirectStorageWakeupAndGpuWrittenReclaim()
     MarkDirectStorageDirtyRange(titleBase, 4096ull);
     words[0] = 0x99887766u;
     MarkDirectStorageDirtyRange(titleBase, 4096ull);
-    if (!runAndRead(phr, got) || phr != S_OK || got != 0x99887766u) {
+    if (!runAndRead(7003ull, phr, got) || phr != S_OK || got != 0x99887766u) {
         const auto& radix = pc_compat::UmaPageEpochRadix::SharedInstance();
         const auto roSt = pc_compat::ScarlettReadOnlyPageGuard::SharedInstance().QueryPageState(titleBase);
         const bool hasWw = pc_compat::ScarlettWriteWatchJournal::SharedInstance().HasXmemWriteWatch(

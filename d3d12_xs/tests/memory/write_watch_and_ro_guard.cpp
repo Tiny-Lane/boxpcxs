@@ -1,4 +1,5 @@
 #include "../integration/uma_coherency_common.h"
+#include "../fixtures/uma_prologue_readback_fixture.h"
 
 // Behavioral coverage: RO-guard hot sub-page partial slice re-arm, transient
 // read-failure retry and adaptive RO backoff, sibling disarm preservation,
@@ -253,31 +254,9 @@ int RunReadFailureRetryAndAdaptiveRoBackoff()
 
     UINT64 fenceVal = 0ull;
     auto submitAndReadWord = [&](UINT64 listId, HRESULT& outPrologueHr, uint32_t& outWord) -> bool {
-        UmaBufferPrologueUpload prologue{};
-        const UmaSubmittedListKey key{list.Get(), listId};
-        outPrologueHr = PrepareTestUmaPrologueForLists(
-            device.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT, std::span(&key, 1u), prologue);
-        if (FAILED(outPrologueHr)) return false;
-        ID3D12CommandList* batch[2]{};
-        UINT n = 0u;
-        if (prologue.list) batch[n++] = prologue.list.Get();
-        batch[n++] = list.Get();
-        queue->ExecuteCommandLists(n, batch);
-        FinishUmaBufferPrologueUpload(prologue, /*nativeExecuted=*/true);
-        ++fenceVal;
-        if (FAILED(queue->Signal(fence.Get(), fenceVal)) ||
-            FAILED(fence->SetEventOnCompletion(fenceVal, fenceEvt)) ||
-            WaitForSingleObject(fenceEvt, 10000u) != WAIT_OBJECT_0) {
-            return false;
-        }
-        prologue = {};
-        void* mapped = nullptr;
-        D3D12_RANGE rr{0u, 4u};
-        if (FAILED(rbBuf->Map(0u, &rr, &mapped)) || !mapped) return false;
-        std::memcpy(&outWord, mapped, sizeof(uint32_t));
-        D3D12_RANGE wr{0u, 0u};
-        rbBuf->Unmap(0u, &wr);
-        return SUCCEEDED(alloc->Reset()) && SUCCEEDED(list->Reset(alloc.Get(), nullptr));
+        return test_fixtures::SubmitUmaPrologueAndReadWord(
+            device.Get(), queue.Get(), fence.Get(), fenceEvt, fenceVal, list.Get(), listId,
+            rbBuf.Get(), 4u, alloc.Get(), true, outPrologueHr, outWord);
     };
 
     // Part 1: Transient ReadTitleUmaRange failure (#281 #3).
@@ -570,31 +549,9 @@ int RunSiblingDisarmNoClobberAndLargeRingQuiescent()
 
     UINT64 fenceVal = 0ull;
     auto submitAndReadArg0 = [&](UINT64 listId, HRESULT& outPrologueHr, uint32_t& outArg0) -> bool {
-        UmaBufferPrologueUpload prologue{};
-        const UmaSubmittedListKey key{list.Get(), listId};
-        outPrologueHr = PrepareTestUmaPrologueForLists(
-            device.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT, std::span(&key, 1u), prologue);
-        if (FAILED(outPrologueHr)) return false;
-        ID3D12CommandList* batch[2]{};
-        UINT n = 0u;
-        if (prologue.list) batch[n++] = prologue.list.Get();
-        batch[n++] = list.Get();
-        queue->ExecuteCommandLists(n, batch);
-        FinishUmaBufferPrologueUpload(prologue, /*nativeExecuted=*/true);
-        ++fenceVal;
-        if (FAILED(queue->Signal(fence.Get(), fenceVal)) ||
-            FAILED(fence->SetEventOnCompletion(fenceVal, fenceEvt)) ||
-            WaitForSingleObject(fenceEvt, 10000u) != WAIT_OBJECT_0) {
-            return false;
-        }
-        prologue = {};
-        void* mapped = nullptr;
-        D3D12_RANGE rr{0u, 12u};
-        if (FAILED(rbBuf->Map(0u, &rr, &mapped)) || !mapped) return false;
-        std::memcpy(&outArg0, mapped, sizeof(uint32_t));
-        D3D12_RANGE wr{0u, 0u};
-        rbBuf->Unmap(0u, &wr);
-        return SUCCEEDED(alloc->Reset()) && SUCCEEDED(list->Reset(alloc.Get(), nullptr));
+        return test_fixtures::SubmitUmaPrologueAndReadWord(
+            device.Get(), queue.Get(), fence.Get(), fenceEvt, fenceVal, list.Get(), listId,
+            rbBuf.Get(), 12u, alloc.Get(), true, outPrologueHr, outArg0);
     };
 
     // Step 0: GPU writes (128, 1, 1) into Buffer B page 1 (+4096) and marks [4096, 8192) GPU-written.
