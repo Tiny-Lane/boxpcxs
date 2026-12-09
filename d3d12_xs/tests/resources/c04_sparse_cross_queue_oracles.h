@@ -21,7 +21,8 @@ namespace pc_compat::tests::resources {
 
 // Real-GPU + CPU oracle for C04 (sparse tile unmap/map/copy chronological ordering,
 // deferred consumer-fence tile unmap, immediate remap GPU consumer-fence wait,
-// multi-slot allocator/list reset saturation, contiguous copy coalescing) and P08
+// CPU timeout and tile-only failed-signal retirement, multi-slot allocator/list reset,
+// contiguous copy coalescing) and P08
 // (2 MiB Geometry sparse chunk granularity, 2 MiB AsSlabPool / 1 MiB standalone).
 inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
     ID3D12Device* existingDevice = nullptr) noexcept
@@ -470,6 +471,20 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
             return fail("C04 Oracle C immediate remap did not promote deferred unmap with GPU consumer-fence wait");
         }
 
+        // The CPU wait must report the real pending point while the Direct queue is gated.
+        const UINT64 remapFence = copyQueue->LatestSignaledFence();
+        if (remapFence == 0ull ||
+            copyQueue->FlushAndWaitCpu(20u) != HRESULT_FROM_WIN32(ERROR_TIMEOUT) ||
+            copyQueue->CompletedFence() >= remapFence ||
+            copyQueue->LatestSignaledFence() != remapFence) {
+            static_cast<void>(gateFence->Signal(1ull));
+            static_cast<void>(waitFence(directFence.Get(), consumerFenceReadOld));
+            unregProvider();
+            copyQueue->Shutdown();
+            ::CloseHandle(waitEv);
+            return fail("C04 Oracle C CPU wait succeeded before gated Sparse Copy fence completion");
+        }
+
         // Queue second Direct read (tile 0 -> rbNew) ordered after copyQueue's new copy.
         const UINT64 consumerFenceReadNew = ++directFenceSeq;
         if (!submitDirectCopy(reservedBuf.Get(), 0ull, rbNew.Get(), kTileBytes, consumerFenceReadNew, false, 0ull)) {
@@ -531,11 +546,86 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
         static_cast<void>(copyQueue->FlushAndWaitCpu());
         SparseCopyQueueStats idleAfter{};
         copyQueue->AccumulateStats(idleAfter);
-        unregProvider();
         if (copyQueue->PendingDeferredUnmapCount() != 0u || idleAfter.tileUnmapOps <= idleBefore.tileUnmapOps) {
+            unregProvider();
             copyQueue->Shutdown();
             ::CloseHandle(waitEv);
             return fail("C04 Oracle D failed to promote completed deferred unmap");
+        }
+
+        // Oracle F: A remap issues only native Wait/UpdateTileMappings. It still needs
+        // a completion marker and must keep both physical tile allocations alive.
+        SparseCopyQueue retireQueue(dev);
+        auto oldTiles = CardBufferHeapPool::Instance().AcquireTiles(
+            dev, kTileBytes, CardBufferBudgetPool::Geometry);
+        auto newTiles = CardBufferHeapPool::Instance().AcquireTiles(
+            dev, kTileBytes, CardBufferBudgetPool::Geometry);
+        const auto failRetirement = [&](const char* message) {
+            static_cast<void>(gateFence->Signal(3ull));
+            static_cast<void>(waitFence(directFence.Get(), directFenceSeq));
+            unregProvider();
+            static_cast<void>(retireQueue.Shutdown());
+            copyQueue->Shutdown();
+            ::CloseHandle(waitEv);
+            return fail(message);
+        };
+        if (!oldTiles || !newTiles || !retireQueue.Initialize()) {
+            return failRetirement("C04 Oracle F failed to initialize tile-only sparse queue");
+        }
+        retireQueue.QueueTileMap(reservedBuf, 0u, oldTiles);
+        if (FAILED(retireQueue.FlushAndWaitCpu())) {
+            return failRetirement("C04 Oracle F initial tile mapping failed");
+        }
+        const UINT64 beforeFailedSignal = retireQueue.LatestSignaledFence();
+        if (FAILED(directQueue->Wait(gateFence.Get(), 3ull)) ||
+            FAILED(directQueue->Signal(directFence.Get(), directFenceSeq + 1ull))) {
+            return failRetirement("C04 Oracle F failed to gate native Direct fence");
+        }
+        s_provider.value.store(++directFenceSeq, std::memory_order_release);
+        std::weak_ptr<const CardBufferHeapPool::TileLease> oldTilesHold = oldTiles;
+        retireQueue.QueueTileUnmap(reservedBuf, 0u, 1u, std::move(oldTiles));
+        retireQueue.QueueTileMap(reservedBuf, 0u, newTiles);
+        constexpr HRESULT kFailedSignal = HRESULT_FROM_WIN32(ERROR_RETRY);
+        SparseCopyQueue::FailNextSignalForTest(kFailedSignal);
+        const HRESULT flushHr = retireQueue.FlushAndWaitCpu();
+        SparseCopyQueue::FailNextSignalForTest(S_OK);
+        SparseCopyQueueStats retirementStats{};
+        retireQueue.AccumulateStats(retirementStats);
+        if (flushHr != kFailedSignal || retireQueue.LatestSignaledFence() != beforeFailedSignal ||
+            retirementStats.copyBatchesSubmitted != 0ull || retirementStats.tileUnmapOps != 1ull ||
+            oldTilesHold.expired()) {
+            return failRetirement("C04 Oracle F failed to retain submitted tile-only work");
+        }
+
+        SparseCopyQueue::FailNextSignalForTest(E_FAIL);
+        const HRESULT firstShutdown = retireQueue.Shutdown(0u);
+        SparseCopyQueue::FailNextSignalForTest(S_OK);
+        if (firstShutdown != E_FAIL || retireQueue.LatestSignaledFence() != beforeFailedSignal ||
+            oldTilesHold.expired()) {
+            return failRetirement("C04 Oracle F failed recovery signal released submitted tiles");
+        }
+        const HRESULT pendingShutdown = retireQueue.Shutdown(0u);
+        const UINT64 coveringFence = retireQueue.LatestSignaledFence();
+        if (pendingShutdown != HRESULT_FROM_WIN32(ERROR_TIMEOUT) ||
+            coveringFence != beforeFailedSignal + 1ull || retireQueue.CompletedFence() >= coveringFence ||
+            oldTilesHold.expired() || retireQueue.FlushAndWaitCpu(0u) != kFailedSignal ||
+            retireQueue.FlushAndQueueGpuWait(directQueue.Get()) != kFailedSignal) {
+            return failRetirement("C04 Oracle F teardown marker retired early or republished failed work");
+        }
+        if (FAILED(gateFence->Signal(3ull)) || !waitFence(directFence.Get(), directFenceSeq) ||
+            FAILED(retireQueue.Shutdown()) || !oldTilesHold.expired()) {
+            return failRetirement("C04 Oracle F failed to retire tiles after native covering fence completion");
+        }
+        unregProvider();
+        if (!retireQueue.Initialize()) {
+            return failRetirement("C04 Oracle F failed to reopen the drained queue");
+        }
+        // The remapped tile still belongs to this test. Remove the mapping before
+        // returning its lease to a pool used by the following GPU reads.
+        retireQueue.QueueTileUnmap(reservedBuf, 0u, 1u, std::move(newTiles));
+        if (FAILED(retireQueue.FlushAndWaitCpu()) || retireQueue.LatestSignaledFence() != 1ull ||
+            FAILED(retireQueue.Shutdown())) {
+            return failRetirement("C04 Oracle F reopened queue failed to unmap the test tile");
         }
     }
 
