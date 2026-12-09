@@ -562,13 +562,22 @@ bool TryRecordTranslatedComputeOptimized(
             return;
         }
         bool summaryNoTex = false;
+        pc_compat::ScarlettDescriptorBridge::MirrorMetadataVersion mirrorProof{};
+        bool haveMirrorProof = false;
         if (accessSummary &&
             accessSummary->summaryId != 0ull &&
             !accessSummary->hasDynamicOrUnresolvedSlot &&
             accessSummary->coveredSlotCount >= resolvedCount &&
-            !accessSummary->hasTextureSrvOrUav &&
-            descriptors->IsAccessSummaryMirrorCurrent(accessLease, *accessSummary)) {
-            summaryNoTex = true;
+            !accessSummary->hasTextureSrvOrUav) {
+            const auto proofBefore = descriptors->ReadMirrorMetadataVersion();
+            if (descriptors->IsAccessSummaryMirrorCurrent(accessLease, *accessSummary)) {
+                const auto proofAfter = descriptors->ReadMirrorMetadataVersion();
+                summaryNoTex = true;
+                if (proofAfter == proofBefore) {
+                    mirrorProof = proofAfter;
+                    haveMirrorProof = true;
+                }
+            }
         }
         const bool runTexSync = mayAccessTexSrv && !summaryNoTex &&
             (!scan || !scan->valid || scan->scannedCount < resolvedCount ||
@@ -612,7 +621,8 @@ bool TryRecordTranslatedComputeOptimized(
             return;
         }
         (void)RefreshScannedTableUmaBuffers(
-            tableRefreshCtx, descriptors, titleHandle, refreshCount, scan, preScanned, accessSummary, accessLease);
+            tableRefreshCtx, descriptors, titleHandle, refreshCount, scan, preScanned, accessSummary, accessLease,
+            (summaryNoTex && haveMirrorProof && !runTexSync) ? &mirrorProof : nullptr);
         if (profTblUma) {
             LARGE_INTEGER t2{};
             QueryPerformanceCounter(&t2);
@@ -1144,7 +1154,11 @@ bool TryRecordTranslatedComputeOptimized(
             auto& scan = state.scratchScan;
             std::array<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken,
                        kMaxTableScanSlots> scanPrefix;
+            pc_compat::ScarlettDescriptorBridge::MirrorMetadataVersion scanVersionBefore{};
+            bool scanVersionCaptured = false;
             if (!samplerTable && descriptors->CpuCopyMirrorEnabled()) {
+                scanVersionBefore = descriptors->ReadMirrorMetadataVersion();
+                scanVersionCaptured = true;
                 ScanDescriptorTableTokensInto(titleHandle, tableCount, true, scanPrefix, scan);
             } else {
                 scan.ResetPreservingCapacity();
@@ -1172,13 +1186,20 @@ bool TryRecordTranslatedComputeOptimized(
                 ? (std::min)(tableCount, (std::max)(minimumCount, 256u)) : tableCount;
             constexpr UINT stepDownCounts[] = {256u, 64u};
             UINT resolvedCount = 0u;
+            std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> resolveScanTokens{};
+            if (scanVersionCaptured && scannedPrefix && scan.scannedCount >= requestedCount &&
+                preScannedTokens.size() >= requestedCount && halfViewRelSlots.empty() &&
+                descriptors->ReadMirrorMetadataVersion() == scanVersionBefore) {
+                resolveScanTokens = preScannedTokens.first(requestedCount);
+            }
             {
                 ScopedPhaseTimer subUdRes(GetPhaseProfileCounters().computeSubUdResolveTicks);
                 udTableResolveHr = binding_detail::ResolveTranslatedTable(
                     *descriptors, titleHandle, requestedCount, minimumCount,
                     reqFullSpan, effectiveRequireCbvSnapshot, halfViewRelSlots,
                     scannedPrefix ? std::span<const UINT>{stepDownCounts} : std::span<const UINT>{},
-                    gpuHandle, visibleHeap, heapIdx, heapType, lease, resolvedCount, rawUavDwordMask);
+                    gpuHandle, visibleHeap, heapIdx, heapType, lease, resolvedCount, rawUavDwordMask,
+                    resolveScanTokens);
             }
             if (FAILED(udTableResolveHr) || !visibleHeap) {
                 udFailSubcase = UdFailSubcase::TableResolve;

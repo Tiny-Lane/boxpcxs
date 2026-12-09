@@ -2350,6 +2350,63 @@ UINT64 UmaBufferRefreshRootSrvCapBytes() noexcept
     return s_cap;
 }
 
+// R118 shared basic parsing of one native UAV view (published lease binding or
+// token-resolved view). Consumers keep their own policies on these raw facts:
+// alias/barrier keeps an unbounded writer for !outRangeValid buffer views,
+// deferred GPU-write recording applies native-width clipping and its span cap.
+// The resource description is fetched only for UNKNOWN-dimension views (kind
+// classification) or when needNativeWidth requests it (deferred width clip);
+// explicit BUFFER/TEXTURE views otherwise cost no GetDesc call.
+void ParseNativeUavViewBasic(
+    ID3D12Resource* resource,
+    const D3D12_UNORDERED_ACCESS_VIEW_DESC& view,
+    bool needNativeWidth,
+    bool& outIsBufferView,
+    bool& outFetchedResourceDesc,
+    D3D12_RESOURCE_DESC& outResourceDesc,
+    UINT64& outElemBytes,
+    UINT64& outBeginBytes,
+    UINT64& outRawSpanBytes,
+    bool& outRangeValid) noexcept
+{
+    outIsBufferView = false;
+    outFetchedResourceDesc = false;
+    outResourceDesc = {};
+    outElemBytes = 0ull;
+    outBeginBytes = 0ull;
+    outRawSpanBytes = 0ull;
+    outRangeValid = false;
+    const bool defaultView = view.ViewDimension == D3D12_UAV_DIMENSION_UNKNOWN;
+    if (resource != nullptr && (defaultView || needNativeWidth)) {
+        outResourceDesc = resource->GetDesc();
+        outFetchedResourceDesc = true;
+    }
+    outIsBufferView = view.ViewDimension == D3D12_UAV_DIMENSION_BUFFER ||
+        (defaultView && outFetchedResourceDesc &&
+         outResourceDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
+    if (view.ViewDimension != D3D12_UAV_DIMENSION_BUFFER) {
+        return;
+    }
+    UINT64 elemBytes = 0ull;
+    if ((view.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0u) {
+        elemBytes = 4ull;
+    } else if (view.Buffer.StructureByteStride != 0u) {
+        elemBytes = static_cast<UINT64>(view.Buffer.StructureByteStride);
+    } else {
+        elemBytes = pc_compat::GpuWrittenResourceTracker::EstimateFormatElementBytes(view.Format);
+    }
+    outElemBytes = elemBytes;
+    if (elemBytes == 0ull || view.Buffer.NumElements == 0u ||
+        view.Buffer.FirstElement > UINT64_MAX / elemBytes ||
+        static_cast<UINT64>(view.Buffer.NumElements) >
+            (UINT64_MAX / elemBytes) - view.Buffer.FirstElement) {
+        return;
+    }
+    outBeginBytes = view.Buffer.FirstElement * elemBytes;
+    outRawSpanBytes = static_cast<UINT64>(view.Buffer.NumElements) * elemBytes;
+    outRangeValid = true;
+}
+
 bool ComputeBufferSrvByteRange(
     const D3D12_SHADER_RESOURCE_VIEW_DESC& srvDesc,
     UINT64 bufferWidth,
@@ -2477,47 +2534,34 @@ struct ThreadActiveDeferredGpuWriteList {
 
 thread_local ThreadActiveDeferredGpuWriteList g_tlsDeferredGpuWriteList{};
 
-[[nodiscard]] bool ComputeDeferredBufferUavRange(
-    const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
+// Deferred GPU-write policy over ParseNativeUavViewBasic facts for an explicit
+// BUFFER view: native-width clipping plus the existing wide-span drop. The
+// drop mirrors GpuWrittenResourceTracker::MarkUavWritten, which deliberately
+// avoids marking shared placed arenas whole-written for unbounded/wide views.
+[[nodiscard]] bool ComputeDeferredBufferRangeFromBasic(
+    bool rangeValid,
+    UINT64 beginBytes,
+    UINT64 rawSpanBytes,
     UINT64 nativeResourceWidth,
     UINT64& outBegin,
     UINT64& outEnd) noexcept
 {
-    if (!desc || desc->ViewDimension != D3D12_UAV_DIMENSION_BUFFER) {
-        outBegin = 0ull;
-        outEnd = UINT64_MAX;
-        return true;
-    }
-    UINT64 elemBytes = 0ull;
-    if ((desc->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0) {
-        elemBytes = 4ull;
-    } else if (desc->Buffer.StructureByteStride > 0u) {
-        elemBytes = static_cast<UINT64>(desc->Buffer.StructureByteStride);
-    } else {
-        elemBytes = pc_compat::GpuWrittenResourceTracker::EstimateFormatElementBytes(desc->Format);
-    }
-    if (elemBytes == 0ull || desc->Buffer.NumElements == 0u ||
-        desc->Buffer.FirstElement > UINT64_MAX / elemBytes) {
+    if (!rangeValid) {
         return false;
     }
-    const UINT64 begin = desc->Buffer.FirstElement * elemBytes;
-    if (nativeResourceWidth > 0ull && begin >= nativeResourceWidth) {
+    if (nativeResourceWidth > 0ull && beginBytes >= nativeResourceWidth) {
         return false;
     }
-    const UINT64 numElements = static_cast<UINT64>(desc->Buffer.NumElements);
-    const UINT64 rawSpan = (numElements > UINT64_MAX / elemBytes)
-        ? UINT64_MAX
-        : (numElements * elemBytes);
     const UINT64 availSpan = (nativeResourceWidth > 0ull)
-        ? (nativeResourceWidth - begin)
+        ? (nativeResourceWidth - beginBytes)
         : UINT64_MAX;
-    const UINT64 span = (std::min)(rawSpan, availSpan);
+    const UINT64 span = (std::min)(rawSpanBytes, availSpan);
     constexpr UINT64 kMaxBoundedBufferUavSpanBytes = 64ull * 1024ull * 1024ull;
     if (span == 0ull || span >= kMaxBoundedBufferUavSpanBytes) {
         return false;
     }
-    outBegin = begin;
-    outEnd = (span > UINT64_MAX - begin) ? UINT64_MAX : (begin + span);
+    outBegin = beginBytes;
+    outEnd = (span > UINT64_MAX - beginBytes) ? UINT64_MAX : (beginBytes + span);
     return outEnd > outBegin;
 }
 
@@ -2705,16 +2749,29 @@ void RecordListDeferredGpuUavWrite(
     }
     UINT64 begin = 0ull;
     UINT64 end = 0ull;
-    const D3D12_UNORDERED_ACCESS_VIEW_DESC* effectiveDesc =
-        (desc && desc->ViewDimension == D3D12_UAV_DIMENSION_BUFFER) ? desc : nullptr;
-    UINT64 nativeWidth = 0ull;
-    if (effectiveDesc) {
-        const D3D12_RESOURCE_DESC resDesc = nativeBuffer->GetDesc();
-        if (resDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-            nativeWidth = resDesc.Width;
-        }
+    bool rangeOk = false;
+    if (desc != nullptr && desc->ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
+        bool parsedIsBufferView = false;
+        bool fetchedDesc = false;
+        bool rangeValid = false;
+        D3D12_RESOURCE_DESC resDesc{};
+        UINT64 elemBytes = 0ull;
+        UINT64 beginBytes = 0ull;
+        UINT64 rawSpanBytes = 0ull;
+        ParseNativeUavViewBasic(nativeBuffer, *desc, true, parsedIsBufferView, fetchedDesc,
+            resDesc, elemBytes, beginBytes, rawSpanBytes, rangeValid);
+        const UINT64 nativeWidth =
+            (fetchedDesc && resDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) ? resDesc.Width : 0ull;
+        rangeOk = ComputeDeferredBufferRangeFromBasic(rangeValid, beginBytes, rawSpanBytes,
+            nativeWidth, begin, end);
+    } else {
+        // UNKNOWN-dimension buffer view or no view desc on a buffer resource:
+        // previous whole-buffer range semantics.
+        begin = 0ull;
+        end = UINT64_MAX;
+        rangeOk = true;
     }
-    if (!ComputeDeferredBufferUavRange(effectiveDesc, nativeWidth, begin, end)) {
+    if (!rangeOk) {
         return;
     }
     RecordListDeferredGpuWriteRange(device, listKey, listIdentity, listGeneration, nativeBuffer, begin, end);
@@ -2781,17 +2838,28 @@ void RecordListDeferredLeaseUavWrites(
             break;
         }
         if (binding.resource) {
+            bool isBufferView = false;
+            bool fetchedDesc = false;
+            bool rangeValid = false;
+            D3D12_RESOURCE_DESC resDesc{};
+            UINT64 elemBytes = 0ull;
+            UINT64 beginBytes = 0ull;
+            UINT64 rawSpanBytes = 0ull;
+            ParseNativeUavViewBasic(binding.resource, binding.desc,
+                binding.desc.ViewDimension == D3D12_UAV_DIMENSION_BUFFER,
+                isBufferView, fetchedDesc, resDesc, elemBytes, beginBytes, rawSpanBytes, rangeValid);
             if (binding.desc.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
-                const D3D12_RESOURCE_DESC resDesc = binding.resource->GetDesc();
                 const UINT64 nativeWidth =
-                    (resDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) ? resDesc.Width : 0ull;
+                    (fetchedDesc && resDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+                        ? resDesc.Width : 0ull;
                 UINT64 begin = 0ull;
                 UINT64 end = 0ull;
-                if (ComputeDeferredBufferUavRange(&binding.desc, nativeWidth, begin, end)) {
+                if (ComputeDeferredBufferRangeFromBasic(rangeValid, beginBytes, rawSpanBytes,
+                        nativeWidth, begin, end)) {
                     appendRange(binding.resource, begin, end);
                 }
             } else if (binding.desc.ViewDimension == D3D12_UAV_DIMENSION_UNKNOWN &&
-                       binding.resource->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+                       fetchedDesc && resDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
                 appendRange(binding.resource, 0ull, UINT64_MAX);
             }
         }

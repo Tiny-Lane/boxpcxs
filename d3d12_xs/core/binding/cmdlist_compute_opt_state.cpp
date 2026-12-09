@@ -356,20 +356,20 @@ void ScanTableAliasAccessInto(
                                     AliasTableScanGap* writerGap) {
         AppendUniqueResource(access.writers, resource);
         const bool defaultView = view.ViewDimension == D3D12_UAV_DIMENSION_UNKNOWN;
-        D3D12_RESOURCE_DESC defaultResource{};
-        if (defaultView) defaultResource = resource->GetDesc();
-        if (view.ViewDimension == D3D12_UAV_DIMENSION_BUFFER ||
-            (defaultView && defaultResource.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)) {
+        bool isBufferView = false;
+        bool fetchedDesc = false;
+        bool rangeValid = false;
+        D3D12_RESOURCE_DESC resDesc{};
+        UINT64 elemBytes = 0ull;
+        UINT64 beginBytes = 0ull;
+        UINT64 rawSpanBytes = 0ull;
+        ParseNativeUavViewBasic(resource, view, false, isBufferView, fetchedDesc,
+            resDesc, elemBytes, beginBytes, rawSpanBytes, rangeValid);
+        if (isBufferView) {
             ComputeBufferAliasWriter writer{resource};
-            const UINT64 stride = (view.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0u
-                ? sizeof(UINT32) : view.Buffer.StructureByteStride != 0u
-                    ? view.Buffer.StructureByteStride
-                    : GpuWrittenResourceTracker::EstimateFormatElementBytes(view.Format);
-            if (!defaultView && stride != 0ull && view.Buffer.NumElements != 0u &&
-                view.Buffer.FirstElement <= UINT64_MAX / stride &&
-                view.Buffer.NumElements <= (UINT64_MAX / stride) - view.Buffer.FirstElement) {
-                writer.begin = view.Buffer.FirstElement * stride;
-                writer.end = writer.begin + view.Buffer.NumElements * stride;
+            if (rangeValid) {
+                writer.begin = beginBytes;
+                writer.end = writer.begin + rawSpanBytes;
             }
             access.writerBounds.push_back(writer);
         }
@@ -380,11 +380,11 @@ void ScanTableAliasAccessInto(
             if (writerGap) writerGap->Note("uav-counter-untracked", relativeSlot, kindAndGen, &view, resource);
         }
         if (collectTextures) {
-            if (defaultView && defaultResource.Dimension >= D3D12_RESOURCE_DIMENSION_TEXTURE1D &&
-                defaultResource.Dimension <= D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+            if (defaultView && fetchedDesc && resDesc.Dimension >= D3D12_RESOURCE_DIMENSION_TEXTURE1D &&
+                resDesc.Dimension <= D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
                 access.textures.push_back({ComPtr<ID3D12Resource>{resource}, 0u, 1u, 0u,
-                    defaultResource.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
-                        ? 1u : defaultResource.DepthOrArraySize, 0u, true});
+                    resDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
+                        ? 1u : resDesc.DepthOrArraySize, 0u, true});
                 return;
             }
             switch (view.ViewDimension) {
@@ -572,8 +572,11 @@ void ScanTableAliasAccessInto(
     }
     if (usePublishedUavs) {
         const auto& unresolved = lease->FirstUnresolvedUavPublication();
-        access.complete = unresolved.slot >= tableCount;
-        if (!access.complete && publishedGap && !publishedGap->reason) {
+        const bool uavPublicationComplete = unresolved.slot >= tableCount;
+        // Preserve SRV-side incompleteness from the scan above; published UAV
+        // resolution certifies only the UAV writer set.
+        access.complete &= uavPublicationComplete;
+        if (!uavPublicationComplete && publishedGap && !publishedGap->reason) {
             publishedGap->Note("lease-uav-unresolved", unresolved.slot, unresolved.tokenKindAndGen);
             publishedGap->publicationOrigin = unresolved.origin;
             publishedGap->publicationSlotState = unresolved.slotState;

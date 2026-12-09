@@ -296,13 +296,21 @@ UmaBufferRefreshResult RefreshRegisteredUmaBufferAtVa(
         spanMeta.nativeBaseOffset, spanMeta.isProjectedBuffer);
 }
 
-bool TryRefreshTableUmaBuffersFromSummary(
+namespace {
+
+// R120: initialMirrorProof, when non-null, is a mirror version snapshot the
+// caller certified for the same descriptors/summary/lease during this same
+// access resolution with no intermediate materialization (see the public
+// overload below for the caller contract). A tuple mismatch falls through to
+// full re-certification; the tail mirror/registry rechecks are unchanged.
+bool TryRefreshTableUmaBuffersFromSummaryImpl(
     const UmaBufferRefreshContext& ctx,
     const pc_compat::ScarlettDescriptorBridge* descriptors,
     const TableResourceAccessSummary* summary,
     UINT refreshCount,
     UINT* outSyncedCount,
-    const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* lease) noexcept
+    const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* lease,
+    const pc_compat::ScarlettDescriptorBridge::MirrorMetadataVersion* initialMirrorProof) noexcept
 {
     if (outSyncedCount) {
         *outSyncedCount = 0u;
@@ -337,7 +345,12 @@ bool TryRefreshTableUmaBuffersFromSummary(
         summary->registryBufferMutationEpoch == curRegEpoch;
 
     const auto curMirrorVer = descriptors->ReadMirrorMetadataVersion();
-    if (!descriptors->IsAccessSummaryMirrorCurrent(lease, *summary)) {
+    const bool proofReused = initialMirrorProof != nullptr &&
+        initialMirrorProof->mirror == curMirrorVer.mirror &&
+        initialMirrorProof->topology == curMirrorVer.topology &&
+        initialMirrorProof->records == curMirrorVer.records &&
+        initialMirrorProof->history == curMirrorVer.history;
+    if (!proofReused && !descriptors->IsAccessSummaryMirrorCurrent(lease, *summary)) {
         return noteFallback(g_stats.summaryFbMirrorEpoch);
     }
     const auto isMirrorStillCurrent = [&]() noexcept -> bool {
@@ -663,6 +676,42 @@ bool TryRefreshTableUmaBuffersFromSummary(
         *outSyncedCount = syncedCount;
     }
     return true;
+}
+
+} // namespace
+
+bool TryRefreshTableUmaBuffersFromSummary(
+    const UmaBufferRefreshContext& ctx,
+    const pc_compat::ScarlettDescriptorBridge* descriptors,
+    const TableResourceAccessSummary* summary,
+    UINT refreshCount,
+    UINT* outSyncedCount,
+    const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* lease) noexcept
+{
+    return TryRefreshTableUmaBuffersFromSummaryImpl(ctx, descriptors, summary, refreshCount,
+        outSyncedCount, lease, nullptr);
+}
+
+// R120 overload for callers that already certified this summary in the same
+// access resolution. Caller contract: IsAccessSummaryMirrorCurrent(lease,
+// *summary) returned true for the same descriptors/summary/lease, the passed
+// snapshot was read immediately before that call and re-read immediately
+// after with an equal value, and no materialization (texture sync, lazy or
+// pending-raw upgrade) or other resolve step ran between certification and
+// this call. Pass nullptr (existing overload) whenever that cannot be
+// guaranteed; a version-tuple mismatch here re-certifies in full, and the
+// tail mirror/registry rechecks inside the implementation always apply.
+bool TryRefreshTableUmaBuffersFromSummary(
+    const UmaBufferRefreshContext& ctx,
+    const pc_compat::ScarlettDescriptorBridge* descriptors,
+    const TableResourceAccessSummary* summary,
+    UINT refreshCount,
+    UINT* outSyncedCount,
+    const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* lease,
+    const pc_compat::ScarlettDescriptorBridge::MirrorMetadataVersion* initialMirrorProof) noexcept
+{
+    return TryRefreshTableUmaBuffersFromSummaryImpl(ctx, descriptors, summary, refreshCount,
+        outSyncedCount, lease, initialMirrorProof);
 }
 
 UINT RefreshTranslatedTableUmaBuffers(

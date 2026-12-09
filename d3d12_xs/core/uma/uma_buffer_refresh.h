@@ -365,6 +365,35 @@ inline void FinalizeUmaSrvTokenDigest(UINT64& ioLo, UINT64& ioHi) noexcept
     UINT* outSyncedCount = nullptr,
     const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* lease = nullptr) noexcept;
 
+// Same entry point with a caller-certified initial mirror proof: when the
+// proof still matches the current mirror version, the initial
+// IsAccessSummaryMirrorCurrent certification is skipped. Mid/tail mirror,
+// registry and invalidation rechecks always apply; a proof mismatch simply
+// falls back to full certification.
+[[nodiscard]] bool TryRefreshTableUmaBuffersFromSummary(
+    const UmaBufferRefreshContext& ctx,
+    const pc_compat::ScarlettDescriptorBridge* descriptors,
+    const TableResourceAccessSummary* summary,
+    UINT refreshCount,
+    UINT* outSyncedCount,
+    const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* lease,
+    const pc_compat::ScarlettDescriptorBridge::MirrorMetadataVersion* initialMirrorProof) noexcept;
+
+// Shared basic UAV view parsing (element size, byte range, native-width
+// fetch on demand). Defined in uma_buffer_refresh_state.cpp; consumed by the
+// alias scan and deferred-write recording paths.
+void ParseNativeUavViewBasic(
+    ID3D12Resource* resource,
+    const D3D12_UNORDERED_ACCESS_VIEW_DESC& view,
+    bool needNativeWidth,
+    bool& outIsBufferView,
+    bool& outFetchedResourceDesc,
+    D3D12_RESOURCE_DESC& outResourceDesc,
+    UINT64& outElemBytes,
+    UINT64& outBeginBytes,
+    UINT64& outRawSpanBytes,
+    bool& outRangeValid) noexcept;
+
 // Scans up to min(tableCount, 512) (or 256 when tableCount > 1024) CpuMirrorToken entries starting at titleHandle, refreshes
 // every D3D12_SRV_DIMENSION_BUFFER SRV/LazySrv slot via ComputeBufferSrvByteRange + RefreshUmaBufferRange, and returns the
 // number of buffer views that performed an upload/copy. A supplied token span

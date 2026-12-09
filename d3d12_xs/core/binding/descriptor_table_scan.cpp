@@ -187,12 +187,19 @@ UINT RefreshScannedTableUmaBuffers(
     const DescriptorTableScan* scan,
     std::span<const ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens,
     const TableResourceAccessSummary* accessSummary,
-    const ScarlettDescriptorBridge::DynamicTableLease* lease) noexcept
+    const ScarlettDescriptorBridge::DynamicTableLease* lease,
+    const ScarlettDescriptorBridge::MirrorMetadataVersion* initialMirrorProof) noexcept
 {
-    if (accessSummary != nullptr) {
+    // Reuse only the lease's own immutable publication summary. A mismatched
+    // or uncovered pair falls through to the token/hint refresh below.
+    if (accessSummary != nullptr && lease != nullptr &&
+        lease->ResourceAccessSummary().get() == accessSummary &&
+        accessSummary->summaryId != 0ull &&
+        !accessSummary->hasUnresolvedBufferSrv &&
+        accessSummary->coveredSlotCount >= UmaTableScanLimit(refreshCount)) {
         UINT syncedCount = 0u;
         if (TryRefreshTableUmaBuffersFromSummary(
-                context, descriptors, accessSummary, refreshCount, &syncedCount, lease)) {
+                context, descriptors, accessSummary, refreshCount, &syncedCount, lease, initialMirrorProof)) {
             return syncedCount;
         }
     }
