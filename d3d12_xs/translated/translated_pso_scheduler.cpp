@@ -733,6 +733,95 @@ void ConsumeFramePsoWaitBudgetUs(uint64_t elapsedUs, bool screenPassPriority) no
         elapsedUs);
 }
 
+namespace {
+
+struct PrepareLoadOutcome {
+    enum class Kind { Hit, Miss, InspectMiss, Failed };
+    Kind kind = Kind::Miss;
+    HRESULT hr = S_FALSE;
+    PsoBuildPhaseCallbacks::Pipeline pso;
+    bool fromDedup = false;
+};
+
+// Shared Phase 1 (prepare, timed) + Phase 2 (tryLoad) orchestration used by the
+// synchronous executor, the sync submit branch, and the async phase1 runner.
+// Compile, publish, key resolution, and queue transitions stay with callers.
+// catchPhaseExceptions preserves the async runner's outer-catch contract.
+PrepareLoadOutcome RunPrepareAndTryLoad(
+    TranslatedPipelineLibrary* library,
+    const PsoBuildPhaseCallbacks& phases,
+    bool inspectOnly,
+    bool catchPhaseExceptions)
+{
+    PrepareLoadOutcome outcome{};
+    if (phases.prepare) {
+        const auto prepStart = Clock::now();
+        HRESULT prepHr = E_FAIL;
+        if (catchPhaseExceptions) {
+            try {
+                prepHr = phases.prepare(library);
+            } catch (const std::bad_alloc&) {
+                prepHr = E_OUTOFMEMORY;
+            } catch (...) {
+                prepHr = E_FAIL;
+            }
+        } else {
+            prepHr = phases.prepare(library);
+        }
+        if (library) {
+            library->RecordPrepareUs(pso_internal::ElapsedUs(prepStart));
+        }
+        if (FAILED(prepHr)) {
+            outcome.kind = PrepareLoadOutcome::Kind::Failed;
+            outcome.hr = prepHr;
+            return outcome;
+        }
+    }
+    if (phases.tryLoad) {
+        PsoBuildPhaseCallbacks::Pipeline pso;
+        bool fromDedup = false;
+        HRESULT loadHr = S_FALSE;
+        if (catchPhaseExceptions) {
+            try {
+                loadHr = phases.tryLoad(library, pso, fromDedup);
+            } catch (const std::bad_alloc&) {
+                loadHr = E_OUTOFMEMORY;
+            } catch (...) {
+                loadHr = E_FAIL;
+            }
+        } else {
+            loadHr = phases.tryLoad(library, pso, fromDedup);
+        }
+        if (SUCCEEDED(loadHr) && loadHr != S_FALSE && pso) {
+            outcome.kind = PrepareLoadOutcome::Kind::Hit;
+            outcome.hr = S_OK;
+            outcome.pso = std::move(pso);
+            outcome.fromDedup = fromDedup;
+            return outcome;
+        }
+        if (FAILED(loadHr)) {
+            outcome.kind = PrepareLoadOutcome::Kind::Failed;
+            outcome.hr = loadHr;
+            return outcome;
+        }
+    }
+    if (inspectOnly) {
+        outcome.kind = PrepareLoadOutcome::Kind::InspectMiss;
+        outcome.hr = S_FALSE;
+        return outcome;
+    }
+    if (!phases.compileAndStore) {
+        outcome.kind = PrepareLoadOutcome::Kind::Failed;
+        outcome.hr = E_INVALIDARG;
+        return outcome;
+    }
+    outcome.kind = PrepareLoadOutcome::Kind::Miss;
+    outcome.hr = S_FALSE;
+    return outcome;
+}
+
+} // namespace
+
 // ---------------------------------------------------------------------------
 // Canonical 4-Phase Synchronous PSO Execution
 // ---------------------------------------------------------------------------
@@ -756,60 +845,24 @@ try
         }
     };
 
-    // Phase 1: Prepare.
-    if (phases.prepare) {
-        const auto prepStart = Clock::now();
-        HRESULT prepHr = E_FAIL;
-        try {
-            prepHr = phases.prepare(library);
-        } catch (const std::bad_alloc&) {
-            prepHr = E_OUTOFMEMORY;
-        } catch (...) {
-            prepHr = E_FAIL;
-        }
-        if (library) {
-            library->RecordPrepareUs(pso_internal::ElapsedUs(prepStart));
-        }
-        if (FAILED(prepHr)) {
-            invokePublish(prepHr, nullptr, false, false);
-            return prepHr;
-        }
-    }
-
-    // Phase 2: TryLoad (128-way dedup + on-disk PipelineLibrary).
+    // Phases 1-2 via the shared prepare/load orchestration.
+    PrepareLoadOutcome preLoad = RunPrepareAndTryLoad(library, phases, inspectOnly, true);
     Pipeline pso;
-    bool fromDedup = false;
-    if (phases.tryLoad) {
-        HRESULT loadHr = S_FALSE;
-        try {
-            loadHr = phases.tryLoad(library, pso, fromDedup);
-        } catch (const std::bad_alloc&) {
-            loadHr = E_OUTOFMEMORY;
-        } catch (...) {
-            loadHr = E_FAIL;
-        }
-        if (SUCCEEDED(loadHr) && loadHr != S_FALSE && pso) {
-            invokePublish(S_OK, std::move(pso), /*fromCache=*/true, fromDedup);
-            return S_OK;
-        }
-        if (FAILED(loadHr)) {
-            invokePublish(loadHr, nullptr, false, false);
-            return loadHr;
-        }
-        pso.Reset();
-        fromDedup = false;
-    }
-
-    if (inspectOnly) {
+    switch (preLoad.kind) {
+    case PrepareLoadOutcome::Kind::Hit:
+        invokePublish(S_OK, std::move(preLoad.pso), /*fromCache=*/true, preLoad.fromDedup);
+        return S_OK;
+    case PrepareLoadOutcome::Kind::Failed:
+        invokePublish(preLoad.hr, nullptr, false, false);
+        return preLoad.hr;
+    case PrepareLoadOutcome::Kind::InspectMiss:
         invokePublish(S_FALSE, nullptr, false, false);
         return S_FALSE;
+    case PrepareLoadOutcome::Kind::Miss:
+        break;
     }
 
     // Phase 3: CompileAndStore.
-    if (!phases.compileAndStore) {
-        invokePublish(E_INVALIDARG, nullptr, false, false);
-        return E_INVALIDARG;
-    }
     pso_internal::ActiveCompileOutcome outcome{};
     pso_internal::ActiveCompileOutcome* const prevOutcome = pso_internal::g_activeCompileOutcome;
     pso_internal::g_activeCompileOutcome = &outcome;
@@ -2319,57 +2372,22 @@ struct AsyncPsoCompiler::Impl {
                 CompletePhased(phases.publish, hr, std::move(built), fromCache, fromDedup);
             };
 
-            // Phase 1: Prepare.
-            if (phases.prepare) {
-                const auto prepStart = Clock::now();
-                HRESULT prepHr = E_FAIL;
-                try {
-                    prepHr = phases.prepare(library.get());
-                } catch (const std::bad_alloc&) {
-                    prepHr = E_OUTOFMEMORY;
-                } catch (...) {
-                    prepHr = E_FAIL;
-                }
-                if (library) {
-                    library->RecordPrepareUs(pso_internal::ElapsedUs(prepStart));
-                }
-                if (FAILED(prepHr)) {
-                    finishInline(prepHr, nullptr, false, false);
-                    return S_OK;
-                }
-            }
-
-            // Phase 2: TryLoad.
+            // Phases 1-2 via the shared prepare/load orchestration.
+            PrepareLoadOutcome preLoad = RunPrepareAndTryLoad(library.get(), phases, options.inspectOnly, true);
             Pipeline pso;
             bool fromDedup = false;
-            if (phases.tryLoad) {
-                HRESULT loadHr = S_FALSE;
-                try {
-                    loadHr = phases.tryLoad(library.get(), pso, fromDedup);
-                } catch (const std::bad_alloc&) {
-                    loadHr = E_OUTOFMEMORY;
-                } catch (...) {
-                    loadHr = E_FAIL;
-                }
-                if (SUCCEEDED(loadHr) && loadHr != S_FALSE && pso) {
-                    finishInline(S_OK, std::move(pso), /*fromCache=*/true, fromDedup);
-                    return S_OK;
-                }
-                if (FAILED(loadHr)) {
-                    finishInline(loadHr, nullptr, false, false);
-                    return S_OK;
-                }
-                pso.Reset();
-                fromDedup = false;
-            }
-
-            if (options.inspectOnly) {
+            switch (preLoad.kind) {
+            case PrepareLoadOutcome::Kind::Hit:
+                finishInline(S_OK, std::move(preLoad.pso), /*fromCache=*/true, preLoad.fromDedup);
+                return S_OK;
+            case PrepareLoadOutcome::Kind::Failed:
+                finishInline(preLoad.hr, nullptr, false, false);
+                return S_OK;
+            case PrepareLoadOutcome::Kind::InspectMiss:
                 finishInline(S_FALSE, nullptr, false, false);
                 return S_OK;
-            }
-            if (!phases.compileAndStore) {
-                finishInline(E_INVALIDARG, nullptr, false, false);
-                return S_OK;
+            case PrepareLoadOutcome::Kind::Miss:
+                break;
             }
 
             // Phase 3: CompileAndStore -> Phase 4: Publish.
@@ -2406,34 +2424,19 @@ struct AsyncPsoCompiler::Impl {
             outFromCache = false;
             outFromDedup = false;
             outResolvedColdKey.clear();
-            if (sharedPhases->prepare) {
-                const auto prepStart = Clock::now();
-                const HRESULT prepHr = sharedPhases->prepare(activeLib);
-                if (activeLib) {
-                    activeLib->RecordPrepareUs(pso_internal::ElapsedUs(prepStart));
-                }
-                if (FAILED(prepHr)) {
-                    return prepHr;
-                }
-            }
-            if (sharedPhases->tryLoad) {
-                bool fromDedup = false;
-                const HRESULT loadHr = sharedPhases->tryLoad(activeLib, outPso, fromDedup);
-                if (SUCCEEDED(loadHr) && loadHr != S_FALSE && outPso) {
-                    outFromCache = true;
-                    outFromDedup = fromDedup;
-                    return S_OK;
-                }
-                if (FAILED(loadHr)) {
-                    return loadHr;
-                }
-                outPso.Reset();
-            }
-            if (inspectOnly) {
+            PrepareLoadOutcome preLoad = RunPrepareAndTryLoad(activeLib, *sharedPhases, inspectOnly, false);
+            switch (preLoad.kind) {
+            case PrepareLoadOutcome::Kind::Hit:
+                outPso = std::move(preLoad.pso);
+                outFromCache = true;
+                outFromDedup = preLoad.fromDedup;
+                return S_OK;
+            case PrepareLoadOutcome::Kind::Failed:
+                return preLoad.hr;
+            case PrepareLoadOutcome::Kind::InspectMiss:
                 return S_FALSE;
-            }
-            if (!sharedPhases->compileAndStore) {
-                return E_INVALIDARG;
+            case PrepareLoadOutcome::Kind::Miss:
+                break;
             }
             if (sharedPhases->resolveColdKey) {
                 outResolvedColdKey = sharedPhases->resolveColdKey();
