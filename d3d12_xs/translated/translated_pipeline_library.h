@@ -516,14 +516,12 @@ HRESULT PrepareComputePso(
     const PackIndexEntry& entry,
     const TranslatedPipelineLibrary* library,
     bool allowStaticSamplerDiskCache,
-    PreparedComputePso& outPrepared,
-    uint64_t* outPrepareUs = nullptr) noexcept;
+    PreparedComputePso& outPrepared) noexcept;
 HRESULT TryLoadPreparedComputePso(
     TranslatedPipelineLibrary* library,
     const PreparedComputePso& prepared,
     Microsoft::WRL::ComPtr<ID3D12PipelineState>& outPso,
-    bool& outFromDedup,
-    uint64_t* outLoadUs = nullptr) noexcept;
+    bool& outFromDedup) noexcept;
 HRESULT CompileAndStorePreparedComputePso(
     ID3D12Device* device,
     TranslatedPipelineLibrary* library,
@@ -560,9 +558,6 @@ struct UnifiedComputeBuildResult {
     std::shared_ptr<const TranslatedComputePlan> plan;
     UnifiedComputeBuildOutcome outcome = UnifiedComputeBuildOutcome::Unknown;
     bool loadedFromDedup = false;
-    uint64_t prepareUs = 0ull;
-    uint64_t cacheLoadUs = 0ull;
-    uint64_t coldCompileUs = 0ull;
 };
 
 HRESULT BuildComputePsoUnified(

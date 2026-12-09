@@ -2767,25 +2767,17 @@ HRESULT PrepareComputePso(
     const PackIndexEntry& entry,
     const TranslatedPipelineLibrary* library,
     bool allowStaticSamplerDiskCache,
-    PreparedComputePso& outPrepared,
-    uint64_t* outPrepareUs) noexcept
+    PreparedComputePso& outPrepared) noexcept
 try
 {
     outPrepared = {};
-    if (outPrepareUs) {
-        *outPrepareUs = 0ull;
-    }
     if (!device || !pack.IsLoaded() || entry.stage != static_cast<uint32_t>(Stage::Compute)) {
         return E_INVALIDARG;
     }
-    const auto prepBegin = Clock::now();
     ComPtr<ID3D12RootSignature> root;
     std::shared_ptr<const TranslatedComputePlan> plan;
     std::vector<uint8_t> dxil;
     const HRESULT prepHr = pack.PrepareComputeFromEntry(device, entry, root, plan, dxil);
-    if (outPrepareUs) {
-        *outPrepareUs = pso_internal::ElapsedUs(prepBegin);
-    }
     if (FAILED(prepHr) || !root || !plan || dxil.empty()) {
         return FAILED(prepHr) ? prepHr : E_FAIL;
     }
@@ -2821,27 +2813,19 @@ HRESULT TryLoadPreparedComputePso(
     TranslatedPipelineLibrary* library,
     const PreparedComputePso& prepared,
     ComPtr<ID3D12PipelineState>& outPso,
-    bool& outFromDedup,
-    uint64_t* outLoadUs) noexcept
+    bool& outFromDedup) noexcept
 try
 {
     outPso.Reset();
     outFromDedup = false;
-    if (outLoadUs) {
-        *outLoadUs = 0ull;
-    }
     if (!library || FAILED(library->Status()) || prepared.cacheKey.empty() ||
         !prepared.rootSignature || prepared.dxil.empty()) {
         return S_FALSE;
     }
-    const auto loadBegin = Clock::now();
     const D3D12_COMPUTE_PIPELINE_STATE_DESC desc = prepared.MakeDesc();
     const HRESULT hr = library->TryLoadComputeWithFingerprint(
         prepared.cacheKey.c_str(), desc, prepared.descFingerprint,
         IID_PPV_ARGS(outPso.GetAddressOf()), &outFromDedup);
-    if (outLoadUs) {
-        *outLoadUs = pso_internal::ElapsedUs(loadBegin);
-    }
     if (SUCCEEDED(hr) && outPso) {
         return S_OK;
     }
@@ -2948,8 +2932,6 @@ struct ComputePsoPhaseOptions {
     TranslatedPipelineLibrary* fallbackLibrary = nullptr;
     bool allowStaticSamplerDiskCache = true;
     bool recordSlowHistory = true;
-    uint64_t* outPrepareUs = nullptr;
-    uint64_t* outLoadUs = nullptr;
     uint64_t* outCompileUs = nullptr;
     bool* outStoredToLibrary = nullptr;
     bool resolveColdKeyFromPrepared = false;
@@ -2984,7 +2966,7 @@ PsoBuildPhaseCallbacks MakeComputePsoPhases(
         }
         const HRESULT hr = PrepareComputePso(
             device.Get(), *pack, *entry, activeLib ? activeLib : options.fallbackLibrary,
-            options.allowStaticSamplerDiskCache, *prepared, options.outPrepareUs);
+            options.allowStaticSamplerDiskCache, *prepared);
         if (SUCCEEDED(hr) && hooks.onPrepared) {
             hooks.onPrepared();
         }
@@ -3001,14 +2983,13 @@ PsoBuildPhaseCallbacks MakeComputePsoPhases(
             }
         }
         const HRESULT hr = TryLoadPreparedComputePso(
-            activeLib ? activeLib : options.fallbackLibrary, *prepared, outPso, outFromDedup,
-            options.outLoadUs);
+            activeLib ? activeLib : options.fallbackLibrary, *prepared, outPso, outFromDedup);
         if (hr == S_OK && outPso && hooks.onCacheHit) {
             hooks.onCacheHit(outFromDedup);
         }
         return hr;
     };
-    phases.compileAndStore = [device, prepared, storePolicy, options, hooks](
+    phases.compileAndStore = [device, prepared, storePolicy, options, hooks, compileUsStorage = std::make_shared<uint64_t>(0ull)](
                                  TranslatedPipelineLibrary* activeLib,
                                  ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
         std::shared_ptr<void> alive;
@@ -3032,10 +3013,13 @@ PsoBuildPhaseCallbacks MakeComputePsoPhases(
         }
         const HRESULT hr = CompileAndStorePreparedComputePso(
             device.Get(), effectiveLib, *prepared, storeToLibrary,
-            options.recordSlowHistory, outPso, options.outCompileUs,
+            options.recordSlowHistory, outPso, compileUsStorage.get(),
             options.outStoredToLibrary);
+        if (options.outCompileUs) {
+            *options.outCompileUs = *compileUsStorage;
+        }
         if (hooks.onCompileEnd) {
-            hooks.onCompileEnd(hr, options.outCompileUs ? *options.outCompileUs : 0ull);
+            hooks.onCompileEnd(hr, *compileUsStorage);
         }
         return hr;
     };
@@ -3083,9 +3067,6 @@ try
     phaseOptions.fallbackLibrary = library;
     phaseOptions.allowStaticSamplerDiskCache = options.allowStaticSamplerDiskCache;
     phaseOptions.recordSlowHistory = options.recordSlowHistory;
-    phaseOptions.outPrepareUs = &outResult.prepareUs;
-    phaseOptions.outLoadUs = &outResult.cacheLoadUs;
-    phaseOptions.outCompileUs = &outResult.coldCompileUs;
     bool storedToLibrary = false;
     phaseOptions.outStoredToLibrary = &storedToLibrary;
     ComputePsoPhaseHooks hooks{};
