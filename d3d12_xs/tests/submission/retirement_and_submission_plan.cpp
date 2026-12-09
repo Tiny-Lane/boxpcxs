@@ -1254,6 +1254,125 @@ int RunDeviceTeardownComCleanup()
     return 0;
 }
 
+int RunCopyMemorySpanValidation()
+{
+    using Microsoft::WRL::ComPtr;
+    using namespace pc_compat::d3d12_internal;
+
+    DirectQueueFixture fx;
+    if (!fx.Init()) return ReturnTestBlocked("CopyMemory fixture device init failed");
+    std::unique_ptr<ScarlettCommandQueue, decltype(&ScarlettCommandQueue::Release)> queue(
+        new ScarlettCommandQueue{GetScarlettCommandQueueVTable(), 0u, 1u,
+            D3D12_COMMAND_LIST_TYPE_DIRECT, fx.queue, {}},
+        &ScarlettCommandQueue::Release);
+    const auto* const vtable = GetScarlettCommandListVTable(true, true, false);
+    using CopyMemoryFn = void(STDMETHODCALLTYPE*)(ScarlettCommandList*, UINT64, UINT64, UINT64, UINT);
+    const auto copy = std::bit_cast<CopyMemoryFn>(vtable[0x1F0 / sizeof(FARPROC)]);
+    const auto check = [](bool ok, const char* reason) {
+        if (!ok) std::printf("FAIL CopyMemoryToMemoryX: %s\n", reason);
+        return ok;
+    };
+    const auto runCopy = [&](unsigned char* dst, const unsigned char* src, SIZE_T bytes) -> HRESULT {
+        ComPtr<ID3D12CommandAllocator> alloc;
+        ComPtr<ID3D12GraphicsCommandList> native;
+        HRESULT hr = fx.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc));
+        if (FAILED(hr)) return hr;
+        hr = fx.device->CreateCommandList(
+            0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&native));
+        if (FAILED(hr)) return hr;
+        std::unique_ptr<ScarlettCommandList, decltype(&ScarlettCommandList::Release)> list(
+            new ScarlettCommandList(std::move(native), alloc.Get(), false, nullptr),
+            &ScarlettCommandList::Release);
+        if (!list->stream.Initialize(vtable, 64u)) return E_OUTOFMEMORY;
+        copy(list.get(), reinterpret_cast<UINT64>(dst), reinterpret_cast<UINT64>(src), bytes, 0u);
+        hr = ScarlettCommandList::Close(list.get());
+        if (FAILED(hr)) return hr;
+        void* const lists[]{list.get()};
+        ScarlettCommandQueue::ExecuteCommandListsX(queue.get(), 1u, lists, 0ull, 0u);
+        DrainOrderedAsyncSubmitLaneForGlobalSync();
+        hr = queue->submission.Drain();
+        return FAILED(hr) ? hr : queue->dependencyFailure.load(std::memory_order_acquire);
+    };
+
+    constexpr SIZE_T kBoundary = 64u * 1024u;
+    ScopedVirtualMem source, destination;
+    if (!source.Allocate(2u * kBoundary) || !destination.Allocate(2u * kBoundary)) {
+        return ReturnTestBlocked("CopyMemory boundary fixture allocations failed");
+    }
+    auto* const aroundBoundary = static_cast<unsigned char*>(source.ptr) + kBoundary - 8u;
+    const auto checkOverlap = [&](unsigned char* writable, unsigned char* alias, bool reverse) {
+        std::array<unsigned char, 16u> expected{};
+        for (size_t i = 0u; i < expected.size(); ++i) expected[i] = static_cast<unsigned char>(i + 1u);
+        std::memcpy(writable, expected.data(), expected.size());
+        const SIZE_T srcOff = reverse ? 8u : 4u;
+        const SIZE_T dstOff = reverse ? 4u : 8u;
+        std::memmove(expected.data() + dstOff, expected.data() + srcOff, 8u);
+        return SUCCEEDED(runCopy(writable + dstOff, alias + srcOff, 8u)) &&
+            std::memcmp(writable, expected.data(), expected.size()) == 0;
+    };
+    if (!check(checkOverlap(aroundBoundary, aroundBoundary, false), "higher destination across 64 KiB") ||
+        !check(checkOverlap(aroundBoundary, aroundBoundary, true), "lower destination across 64 KiB")) {
+        return kTestRcFail;
+    }
+
+    const std::unique_ptr<void, decltype(&CloseHandle)> section(
+        CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0u,
+                           static_cast<DWORD>(2u * kBoundary), nullptr),
+        CloseHandle);
+    if (!section) return ReturnTestBlocked("CopyMemory alias fixture section creation failed");
+    const std::unique_ptr<void, decltype(&UnmapViewOfFile)> aliasA(
+        MapViewOfFile(section.get(), FILE_MAP_WRITE, 0u, 0u, 0u), UnmapViewOfFile);
+    const std::unique_ptr<void, decltype(&UnmapViewOfFile)> aliasB(
+        MapViewOfFile(section.get(), FILE_MAP_WRITE, 0u, 0u, 0u), UnmapViewOfFile);
+    if (!aliasA || !aliasB) return ReturnTestBlocked("CopyMemory alias fixture views failed");
+    if (!check(checkOverlap(static_cast<unsigned char*>(aliasA.get()) + kBoundary - 8u,
+                            static_cast<unsigned char*>(aliasB.get()) + kBoundary - 8u, false),
+               "two distinct views overlap the same backing section")) {
+        return kTestRcFail;
+    }
+
+    auto* const src = static_cast<unsigned char*>(source.ptr) + kBoundary - 4u;
+    auto* const dst = static_cast<unsigned char*>(destination.ptr) + kBoundary - 4u;
+    std::memset(src, 0xd3, 8u);
+    std::array<unsigned char, 10u> canaries;
+    canaries.fill(0x5a);
+    std::memcpy(dst - 1u, canaries.data(), canaries.size());
+    for (unsigned char* const inaccessibleTail : {src + 4u, dst + 4u}) {
+        DWORD oldProtect = 0u;
+        if (!VirtualProtect(inaccessibleTail, 4096u, PAGE_NOACCESS, &oldProtect)) {
+            return ReturnTestBlocked("CopyMemory VirtualProtect(PAGE_NOACCESS) failed");
+        }
+        const HRESULT hr = runCopy(dst, src, 8u);
+        DWORD unused = 0u;
+        if (!VirtualProtect(inaccessibleTail, 4096u, oldProtect, &unused)) {
+            return ReturnTestBlocked("CopyMemory VirtualProtect restore failed");
+        }
+        if (!check(hr == HRESULT_FROM_WIN32(ERROR_NOACCESS), "Close reports an inaccessible tail") ||
+            !check(std::memcmp(dst - 1u, canaries.data(), canaries.size()) == 0,
+                   "inaccessible tail leaves the entire destination and canaries intact")) {
+            return kTestRcFail;
+        }
+    }
+    if (!check(SUCCEEDED(runCopy(dst, src, 8u)) && std::memcmp(dst, src, 8u) == 0 &&
+            dst[-1] == 0x5a && dst[8] == 0x5a, "restored ranges copy without touching canaries")) {
+        return kTestRcFail;
+    }
+
+    constexpr SIZE_T kLargeCopy = 64ull * 1024ull * 1024ull + 1ull;
+    if (!source.Allocate(kLargeCopy) || !destination.Allocate(kLargeCopy + 2u)) {
+        return ReturnTestBlocked("CopyMemory large fixture allocations failed");
+    }
+    auto* const largeSrc = static_cast<unsigned char*>(source.ptr);
+    auto* const largeDst = static_cast<unsigned char*>(destination.ptr) + 1u;
+    std::memset(largeSrc, 0xc6, kLargeCopy);
+    largeDst[-1] = 0x11;
+    largeDst[kLargeCopy] = 0x22;
+    return check(SUCCEEDED(runCopy(largeDst, largeSrc, kLargeCopy)) &&
+            std::memcmp(largeDst, largeSrc, kLargeCopy) == 0 &&
+            largeDst[-1] == 0x11 && largeDst[kLargeCopy] == 0x22,
+        "64 MiB + 1 copies every byte without touching canaries") ? kTestRcPass : kTestRcFail;
+}
+
 // Historical ID: Phase 30 Part J (R20 #341/#344 command-list and wrapped allocator Reset retention release).
 int RunCmdListResetAndAllocatorRetention()
 {
@@ -2434,6 +2553,10 @@ void RegisterRetirementAndSubmissionPlanCases(std::vector<pc_compat::test_runner
 {
     using pc_compat::test_runner::kDepGpu;
 
+    cases.push_back(MakeCaseSpec(
+        "copy-memory-span-validation", "submission", "copy", kDepGpu, true, true, false,
+        "CopyMemoryToMemoryX complete range validation, overlap, and large transfers",
+        []() { return RunCopyMemorySpanValidation(); }));
     cases.push_back(MakeCaseSpec(
         "native-backing-retirement", "submission", "retirement", kDepGpu, true, true, false,
         "Native backing retirement under GPU fence",

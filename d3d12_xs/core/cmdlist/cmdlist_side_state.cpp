@@ -2756,60 +2756,121 @@ __declspec(noinline) bool SehMemmove(void* dst, const void* src, SIZE_T bytes) n
     }
 }
 
-bool MirrorScarlettUmaCpuToCpu(
+bool IsPrivateUmaCopyRange(UINT64 address, SIZE_T bytes, bool needWrite) noexcept
+{
+    MEMORY_BASIC_INFORMATION info{};
+    if (!VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)) ||
+        info.State != MEM_COMMIT || info.Type != MEM_PRIVATE) {
+        return false;
+    }
+    const UINT64 offset = address - reinterpret_cast<UINT64>(info.BaseAddress);
+    return offset < info.RegionSize && bytes <= info.RegionSize - offset &&
+        (needWrite ? mapped_identity::IsProtectionWritable(info.Protect) :
+                     mapped_identity::IsProtectionReadable(info.Protect));
+}
+
+struct UmaCpuCopySpan {
+    UINT64 address;
+    SIZE_T bytes;
+};
+
+HRESULT CaptureUmaCpuCopySpans(
+    UINT64 address, SIZE_T bytes, bool needWrite, std::vector<UmaCpuCopySpan>& spans)
+{
+    UINT64 resolved = address;
+    const DWORD state = mapped_identity::QueryUmaRange(address, bytes, &resolved);
+    if (state != MEM_RESERVE && IsUmaCopyRangeAccessible(resolved, bytes, needWrite)) {
+        spans.push_back({resolved, bytes});
+        return S_OK;
+    }
+    if (state == MEM_COMMIT) {
+        return HRESULT_FROM_WIN32(ERROR_NOACCESS);
+    }
+
+    // A sparse logical pool can change its translation within a 64 KiB
+    // page. Resolve and validate all the 4 KiB pieces before touching bytes.
+    const UINT64 end = address + bytes;
+    for (UINT64 cursor = address; cursor < end;) {
+        const SIZE_T len = (std::min)(end - cursor, 4096ull - (cursor & 4095ull));
+        resolved = cursor;
+        if (mapped_identity::QueryUmaRange(cursor, len, &resolved) == MEM_RESERVE ||
+            !IsUmaCopyRangeAccessible(resolved, len, needWrite)) {
+            return HRESULT_FROM_WIN32(ERROR_NOACCESS);
+        }
+        if (!spans.empty() && spans.back().address + spans.back().bytes == resolved) {
+            spans.back().bytes += len;
+        } else {
+            spans.push_back({resolved, len});
+        }
+        cursor += len;
+    }
+    return S_OK;
+}
+
+HRESULT MirrorScarlettUmaCpuToCpu(
     UINT64 rawDstBase, UINT64 dstOffset, UINT64 rawSrcBase, UINT64 srcOffset, UINT64 bytes) noexcept
 {
-    if (rawDstBase == 0ull || rawSrcBase == 0ull || bytes == 0ull ||
+    if (bytes == 0ull) {
+        return S_OK;
+    }
+    if (rawDstBase == 0ull || rawSrcBase == 0ull ||
         dstOffset > UINTPTR_MAX - rawDstBase || bytes > UINTPTR_MAX - (rawDstBase + dstOffset) ||
         srcOffset > UINTPTR_MAX - rawSrcBase || bytes > UINTPTR_MAX - (rawSrcBase + srcOffset)) {
-        return false;
+        return E_INVALIDARG;
     }
     const UINT64 rawDstStart = rawDstBase + dstOffset;
     const UINT64 rawSrcStart = rawSrcBase + srcOffset;
-    const UINT64 rawDstEndLast = rawDstStart + (bytes - 1ull);
-    const UINT64 rawSrcEndLast = rawSrcStart + (bytes - 1ull);
-    if ((rawDstStart >> 16) == (rawDstEndLast >> 16) &&
-        (rawSrcStart >> 16) == (rawSrcEndLast >> 16)) {
-        const UINT64 tDst = pc_compat::TranslateScarlettUmaAlias(rawDstStart);
-        const UINT64 tSrc = pc_compat::TranslateScarlettUmaAlias(rawSrcStart);
-        if (tDst == 0ull || tSrc == 0ull ||
-            bytes > UINTPTR_MAX - tDst || bytes > UINTPTR_MAX - tSrc ||
-            !IsUmaCopyRangeAccessible(tSrc, bytes, /*needWrite=*/false) ||
-            !IsUmaCopyRangeAccessible(tDst, bytes, /*needWrite=*/true)) {
-            return false;
-        }
+    if (IsPrivateUmaCopyRange(rawSrcStart, bytes, /*needWrite=*/false) &&
+        IsPrivateUmaCopyRange(rawDstStart, bytes, /*needWrite=*/true)) {
         return SehMemmove(
-            reinterpret_cast<void*>(static_cast<UINT_PTR>(tDst)),
-            reinterpret_cast<const void*>(static_cast<UINT_PTR>(tSrc)),
-            static_cast<size_t>(bytes));
+            reinterpret_cast<void*>(rawDstStart), reinterpret_cast<const void*>(rawSrcStart), bytes)
+            ? S_OK : HRESULT_FROM_WIN32(ERROR_NOACCESS);
     }
-    UINT64 curDst = rawDstStart;
-    UINT64 curSrc = rawSrcStart;
-    UINT64 rem = bytes;
-    while (rem > 0ull) {
-        const UINT64 dstPageRem = 0x10000ull - (curDst & 0xFFFFull);
-        const UINT64 srcPageRem = 0x10000ull - (curSrc & 0xFFFFull);
-        UINT64 chunk = (dstPageRem < srcPageRem) ? dstPageRem : srcPageRem;
-        if (rem < chunk) {
-            chunk = rem;
-        }
-        const UINT64 tDst = pc_compat::TranslateScarlettUmaAlias(curDst);
-        const UINT64 tSrc = pc_compat::TranslateScarlettUmaAlias(curSrc);
-        if (tDst == 0ull || tSrc == 0ull ||
-            chunk > UINTPTR_MAX - tDst || chunk > UINTPTR_MAX - tSrc ||
-            !IsUmaCopyRangeAccessible(tSrc, chunk, /*needWrite=*/false) ||
-            !IsUmaCopyRangeAccessible(tDst, chunk, /*needWrite=*/true) ||
-            !SehMemmove(
-                reinterpret_cast<void*>(static_cast<UINT_PTR>(tDst)),
-                reinterpret_cast<const void*>(static_cast<UINT_PTR>(tSrc)),
-                static_cast<size_t>(chunk))) {
-            return false;
-        }
-        curDst += chunk;
-        curSrc += chunk;
-        rem -= chunk;
+
+    const bool observeXmem = mapped_identity::Resolve().mappingGen != nullptr;
+    UINT64 mappingGeneration = 0ull;
+    if (observeXmem && !mapped_identity::TryGetStableMappingGeneration(mappingGeneration)) {
+        return HRESULT_FROM_WIN32(ERROR_RETRY);
     }
-    return true;
+    try {
+        std::vector<UmaCpuCopySpan> sourceSpans;
+        std::vector<UmaCpuCopySpan> destinationSpans;
+        HRESULT hr = CaptureUmaCpuCopySpans(rawSrcStart, bytes, /*needWrite=*/false, sourceSpans);
+        if (SUCCEEDED(hr)) {
+            hr = CaptureUmaCpuCopySpans(rawDstStart, bytes, /*needWrite=*/true, destinationSpans);
+        }
+        if (FAILED(hr)) {
+            return hr;
+        }
+        // Disjoint virtual addresses can still refer to overlapping physical
+        // bytes. Snapshot the source across all views before any stores.
+        const std::unique_ptr<std::byte[]> snapshot(new (std::nothrow) std::byte[bytes]);
+        if (!snapshot) {
+            return E_OUTOFMEMORY;
+        }
+        SIZE_T offset = 0u;
+        for (const auto& span : sourceSpans) {
+            if (!SehMemmove(snapshot.get() + offset, reinterpret_cast<const void*>(span.address), span.bytes)) {
+                return HRESULT_FROM_WIN32(ERROR_NOACCESS);
+            }
+            offset += span.bytes;
+        }
+        UINT64 currentGeneration = 0ull;
+        if (observeXmem && (!mapped_identity::TryGetStableMappingGeneration(currentGeneration) ||
+            currentGeneration != mappingGeneration)) {
+            return HRESULT_FROM_WIN32(ERROR_RETRY);
+        }
+        offset = 0u;
+        for (const auto& span : destinationSpans) {
+            if (!SehMemmove(reinterpret_cast<void*>(span.address), snapshot.get() + offset, span.bytes)) {
+                return HRESULT_FROM_WIN32(ERROR_NOACCESS);
+            }
+            offset += span.bytes;
+        }
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
+    }
+    return S_OK;
 }
 
 struct UmaCopyStagingSlab {
@@ -3475,7 +3536,7 @@ bool TryCopyUmaBufferFromCpuSource(
         const UINT64 dstCpuBytes = dstProxy->ActiveCpuBytes();
         if (rawDstCpu && destOffset <= dstCpuBytes && bytes <= dstCpuBytes - destOffset) {
             const UINT64 rawDstAddr = static_cast<UINT64>(reinterpret_cast<UINT_PTR>(rawDstCpu));
-            mirrored = MirrorScarlettUmaCpuToCpu(rawDstAddr, destOffset, rawSrcAddr, sourceOffset, bytes);
+            mirrored = SUCCEEDED(MirrorScarlettUmaCpuToCpu(rawDstAddr, destOffset, rawSrcAddr, sourceOffset, bytes));
             if (mirrored) {
                 ++self->cpuCopyMutationEpoch;
                 g_umaCopySyncTelemetry.bufDstMirror.fetch_add(1ull, std::memory_order_relaxed);
@@ -9452,7 +9513,7 @@ void TryQueueBufferReadback(
         {.predicatedCopy = state && state->predicationBuffer, .predicateResult = predicateResult});
 }
 
-bool MirrorUmaCpuToCpu(
+HRESULT MirrorUmaCpuToCpu(
     UINT64 rawDstBase, UINT64 dstOffset, UINT64 rawSrcBase, UINT64 srcOffset, UINT64 bytes) noexcept
 {
     return MirrorScarlettUmaCpuToCpu(rawDstBase, dstOffset, rawSrcBase, srcOffset, bytes);

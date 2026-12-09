@@ -61,7 +61,7 @@ void TryQueueBufferReadback(
     UINT64 dstGpuOffset,
     UINT64 copyBytes,
     const std::shared_ptr<const PredicatedBufferCopyResult>& predicateResult) noexcept;
-bool MirrorUmaCpuToCpu(
+HRESULT MirrorUmaCpuToCpu(
     UINT64 rawDstBase, UINT64 dstOffset, UINT64 rawSrcBase, UINT64 srcOffset, UINT64 bytes) noexcept;
 void NoteBufGpuSrc() noexcept;
 void NoteTexSubSrc() noexcept;
@@ -1675,23 +1675,23 @@ void STDMETHODCALLTYPE ScarlettCommandList::CopyMemoryToMemoryX(
         self->RecordFailure("CopyMemoryToMemoryX", 0x1F0, _ReturnAddress(), DXGI_ERROR_INVALID_CALL, sizeInBytes);
         return;
     }
-    bool copied = false;
-    if (dstAddress && srcAddress && sizeInBytes > 0ull && sizeInBytes <= (64ull * 1024ull * 1024ull)) {
-        copied = copy_detail::MirrorUmaCpuToCpu(dstAddress, 0ull, srcAddress, 0ull, sizeInBytes);
-        if (copied) {
-            ++self->cpuCopyMutationEpoch;
-            self->NotifyIndirectClampBarrierOrWrite(nullptr);
-        }
+    const HRESULT hr = copy_detail::MirrorUmaCpuToCpu(dstAddress, 0ull, srcAddress, 0ull, sizeInBytes);
+    if (FAILED(hr)) {
+        self->RecordFailure("CopyMemoryToMemoryX", 0x1F0, _ReturnAddress(), hr,
+                            dstAddress, srcAddress, sizeInBytes);
+    } else if (sizeInBytes != 0ull) {
+        ++self->cpuCopyMutationEpoch;
+        self->NotifyIndirectClampBarrierOrWrite(nullptr);
     }
     copy_detail::NoteCopyMem();
     static std::atomic<UINT64> copyMemCount{0};
     UINT64 sample = 0;
     if (copy_detail::HotDebugTraceEnabled() && ShouldSampleTrace(copyMemCount, sample)) {
-        pc_compat::Trace("[pc_compat] Scarlett CopyMemoryToMemoryX dst=0x%llX src=0x%llX bytes=0x%llX flags=0x%X copied=%u (sample=%llu)",
+        pc_compat::Trace("[pc_compat] Scarlett CopyMemoryToMemoryX dst=0x%llX src=0x%llX bytes=0x%llX flags=0x%X hr=0x%08lX (sample=%llu)",
                          static_cast<unsigned long long>(dstAddress),
                          static_cast<unsigned long long>(srcAddress),
                          static_cast<unsigned long long>(sizeInBytes),
-                         flags, copied ? 1u : 0u,
+                         flags, static_cast<unsigned long>(hr),
                          static_cast<unsigned long long>(sample));
     }
 }
