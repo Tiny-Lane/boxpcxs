@@ -168,7 +168,13 @@ struct TranslatedResolvers {
     HRESULT lastTableResolveHr = S_OK;
     ID3D12DescriptorHeap* boundViewHeap = nullptr;
     bool isIndirect = false;
+    UINT geometryTraceOp = UINT_MAX;
+    UINT geometryTraceReads = 0u;
+    bool geometryTraceUnknown = false;
+    bool geometryTraceLimited = false;
 };
+
+void TraceGeometryDrawCoverage(const TranslatedResolvers& state) noexcept;
 
 struct BuiltinProviderScratch {
     std::array<D3D12_VERTEX_BUFFER_VIEW, D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> vbViews{};

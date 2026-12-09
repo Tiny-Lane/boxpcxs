@@ -33,6 +33,34 @@ namespace {
 namespace gfx = pc_compat::translated_gfx;
 namespace cache = pc_compat::translated_shader_cache;
 
+void CaptureExposureRtv(ScarlettCommandList& list, const std::array<uint8_t, 32u>& shader,
+                        ID3D12PipelineState* pso) noexcept
+try {
+    using Probe = ScarlettPassProbeCapture;
+    if (shader != Probe::kExposureShader || !list.activePassShared || !list.cachedDesktopDevice ||
+        list.desktopGfxCache.boundRtvCount == 0u) return;
+    const auto frame = list.activePassShared->NextCaptureFrame();
+    if (!Probe::IsTarget3dFrame(frame.scene)) return;
+    const auto& view = list.clearAttachments.color[0];
+    auto* const resource = view.resource.Get();
+    if (!resource || resource != list.desktopGfxCache.boundRtvResources[0] ||
+        view.planeSlice != 0u || view.firstArraySlice != 0u || (view.arraySize != 1u && view.arraySize != UINT_MAX) ||
+        !Probe::IsExposureMip(resource->GetDesc(), view.mipSlice) || !list.textureStates.IsTracked(resource) ||
+        list.textureStates.Lookup(resource, view.mipSlice) != D3D12_RESOURCE_STATE_RENDER_TARGET) return;
+    ScarlettResourceAddressRegistry::SpanMetadata meta{};
+    if (list.resourceRegistry) (void)list.resourceRegistry->TryPeekByNativeMetadata(resource, meta);
+    // Allocate the submission lease slot before emitting commands that use it.
+    if (list.gbufferDrawBeforeLeases.size() == list.gbufferDrawBeforeLeases.capacity()) {
+        list.gbufferDrawBeforeLeases.reserve(list.gbufferDrawBeforeLeases.size() + 1u);
+    }
+    if (auto lease = Probe::TryRecordExposureTarget(*list.cachedDesktopDevice.Get(), *list.desktop.Get(),
+            frame, *resource, view.format, view.mipSlice, meta.token, shader, list.recentOpTotal - 1u, pso)) {
+        list.gbufferDrawBeforeLeases.push_back(std::move(lease));
+    }
+} catch (...) {
+    // Optional diagnostics must not change the result of the title draw.
+}
+
 } // namespace
 
 namespace translated_gfx_detail {
@@ -1118,6 +1146,117 @@ bool ClearAttachmentsMatchOmCache(
     return true;
 }
 
+namespace {
+
+UINT GeometryCaptureTarget(const TranslatedResolvers& state) noexcept
+{
+    if (!sync_diag::GeometryBindingsRequested() || !state.plan.hasMs ||
+        state.plan.numRenderTargets < 3u || !state.list.activePassShared ||
+        !state.list.clearAttachments.color[0].resource || !sync_diag::IsActive()) {
+        return capture_frames::kMaxTargets;
+    }
+    return capture_frames::Index(state.list.activePassShared->NextCaptureFrame().scene);
+}
+
+UINT BeginGeometryBindings(TranslatedResolvers& state) noexcept
+{
+    const UINT target = GeometryCaptureTarget(state);
+    if (target >= capture_frames::kMaxTargets) return target;
+    // Indirect emits its op trace before the binding callbacks, direct after.
+    const UINT op = state.list.recentOpTotal - (state.isIndirect ? 1u : 0u);
+    if (state.geometryTraceOp != op) {
+        state.geometryTraceOp = op;
+        state.geometryTraceReads = 0u;
+        state.geometryTraceUnknown = false;
+        state.geometryTraceLimited = false;
+    }
+    return target;
+}
+
+enum class GeometryReadKind : UINT8 { LeasedTable = 0u, IndexedLease = 1u, BoundedRoot = 2u };
+
+void TraceGeometryRead(TranslatedResolvers& state, UINT target, GeometryReadKind kind,
+                       UINT rootSlot, UINT relativeSlot, ID3D12Resource& buffer,
+                       UINT64 begin, UINT64 bytes) noexcept
+{
+    constexpr UINT kMaxBindingsPerDraw = 24u;
+    constexpr UINT kMaxBindingsPerFrame = 32768u;
+    const UINT64 baseVa = buffer.GetGPUVirtualAddress();
+    if (!baseVa || !bytes || begin > UINT64_MAX - bytes || begin > UINT64_MAX - baseVa) {
+        state.geometryTraceUnknown = true;
+        return;
+    }
+    if (state.geometryTraceReads >= kMaxBindingsPerDraw ||
+        sync_diag::GeometryBudget(target).reads.fetch_add(1u, std::memory_order_relaxed) >=
+            kMaxBindingsPerFrame) {
+        state.geometryTraceLimited = true;
+        return;
+    }
+    ++state.geometryTraceReads;
+    const UINT64 binding = UINT64(state.geometryTraceOp) | (UINT64(relativeSlot) << 32) |
+        (UINT64(rootSlot) << 48) | (UINT64(kind) << 56);
+    sync_diag::Note(sync_diag::CaptureGeometryReadBinding, sync_diag::Ptr(state.list.desktop.Get()),
+        state.list.recordingGeneration, binding, sync_diag::Ptr(&buffer), begin, begin + bytes, baseVa + begin);
+}
+
+void TraceGeometryTable(TranslatedResolvers& state,
+                        const ScarlettDescriptorBridge::DynamicTableLease* lease,
+                        UINT rootSlot, UINT span, std::span<const uint32_t> indices = {}) noexcept
+{
+    const UINT target = BeginGeometryBindings(state);
+    if (target >= capture_frames::kMaxTargets) return;
+    // Only the lease's immutable publication summary names actual native views.
+    // A guest descriptor token or a GPU-computed direct index cannot do that.
+    const auto* const summary = lease ? lease->ResourceAccessSummary().get() : nullptr;
+    if (!summary) {
+        state.geometryTraceUnknown = true;
+        return;
+    }
+    state.geometryTraceUnknown |= summary->hasUnresolvedBufferSrv;
+    for (const auto& entry : summary->bufferEntries) {
+        if (!HasResourceAccessFlag(entry.flags, ResourceAccessFlags::ReadSrv) ||
+            entry.relativeSlot >= span ||
+            (!indices.empty() && std::find(indices.begin(), indices.end(), entry.relativeSlot) == indices.end())) {
+            continue;
+        }
+        const bool unresolvedProjection =
+            HasResourceAccessFlag(entry.flags, ResourceAccessFlags::ProjectedBuffer) &&
+            !HasResourceAccessFlag(entry.flags, ResourceAccessFlags::ResolvedBacking);
+        if (!entry.nativeBuffer || !entry.byteLength || unresolvedProjection ||
+            HasResourceAccessFlag(entry.flags, ResourceAccessFlags::UnboundedSpan) ||
+            entry.nativeBaseOffset > UINT64_MAX - entry.byteOffset) {
+            state.geometryTraceUnknown = true;
+            continue;
+        }
+        TraceGeometryRead(state, target,
+            indices.empty() ? GeometryReadKind::LeasedTable : GeometryReadKind::IndexedLease,
+            rootSlot, entry.relativeSlot, *entry.nativeBuffer,
+            entry.nativeBaseOffset + entry.byteOffset, entry.byteLength);
+        if (state.geometryTraceLimited) break;
+    }
+}
+
+} // namespace
+
+void TraceGeometryDrawCoverage(const TranslatedResolvers& state) noexcept
+{
+    const UINT target = GeometryCaptureTarget(state);
+    if (target >= capture_frames::kMaxTargets || state.list.recentOpTotal == 0u) return;
+    constexpr UINT kMaxDrawsPerFrame = 16384u;
+    if (sync_diag::GeometryBudget(target).draws.fetch_add(1u, std::memory_order_relaxed) >= kMaxDrawsPerFrame) {
+        return;
+    }
+    const UINT op = state.list.recentOpTotal - 1u;
+    const bool bindingsSeen = state.geometryTraceOp == op;
+    const bool directReads = cache::UsesDirectResourceHeapBufferRead(state.plan.featureMask) ||
+        (state.plan.featureMask & cache::kFeatSlotMemory) != 0u;
+    const UINT64 flags = UINT64(state.isIndirect) | (UINT64(directReads) << 1) |
+        (UINT64(bindingsSeen && state.geometryTraceUnknown) << 2) |
+        (UINT64(bindingsSeen && state.geometryTraceLimited) << 3);
+    sync_diag::Note(sync_diag::CaptureGeometryCoverage, sync_diag::Ptr(state.list.desktop.Get()),
+        state.list.recordingGeneration, op, flags, bindingsSeen ? state.geometryTraceReads : 0u);
+}
+
 bool ResolveTableEx(
     void* context,
     const gfx::GraphicsTableResolveRequest& request,
@@ -1415,6 +1554,9 @@ try
     }
     if (lease) {
         resolvedCount = (std::min)(resolvedCount, lease->Count());
+    }
+    if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && tableMayAccessBufferSrv) {
+        TraceGeometryTable(state, lease.Get(), request.tableSlot, resolvedCount);
     }
     // For a materialized bounded table, take one fresh snapshot for texture,
     // buffer and alias consumers. Larger or unreadable spans use their existing scans.
@@ -1943,6 +2085,7 @@ try
             return false;
         }
     }
+    TraceGeometryTable(state, retainedLease, req.tableSlot, out.resolvedSpan, req.relativeIndices);
     return true;
 }
 catch (...) {
@@ -2112,6 +2255,24 @@ try
         .fetch_add(1ull, std::memory_order_relaxed);
     if (!ok) {
         return false;
+    }
+    if (type == D3D12_ROOT_PARAMETER_TYPE_SRV && root.resource) {
+        const UINT target = BeginGeometryBindings(state);
+        if (target < capture_frames::kMaxTargets) {
+            const UINT64 base = root.resource->GetGPUVirtualAddress();
+            const UINT64 begin = root.gpuVirtualAddress - base;
+            const UINT64 width = root.desc.Width;
+            // An unaligned source can publish a separate shadow. Its resource
+            // identity is unavailable here, so report the gap rather than the source.
+            if (base && root.gpuVirtualAddress >= base && (begin & 15u) == 0u &&
+                begin < width && root.remainingBytes <= UINT64_MAX - 3u) {
+                const UINT64 bytes = (std::min)((root.remainingBytes + 3u) & ~3ull, (width - begin) & ~3ull);
+                TraceGeometryRead(state, target, GeometryReadKind::BoundedRoot, 0xffu, 0xffffu,
+                    *root.resource.Get(), begin, bytes);
+            } else {
+                state.geometryTraceUnknown = true;
+            }
+        }
     }
     if (cacheHit) {
         return true;
@@ -3927,6 +4088,10 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
             psLo,
             static_cast<UINT8>(plan.featureMask & 0xFFu),
             plan.hasPs ? plan.psSha256.data() : nullptr, targetPso);
+        TraceGeometryDrawCoverage(resolvers);
+        if (plan.hasPs && ScarlettPassProbeCapture::WantsExposureTarget()) {
+            CaptureExposureRtv(*this, plan.psSha256, targetPso);
+        }
     }
     (void)FinishUavShadowPostSyncForDraw(desktop.Get(), descriptors.get(), recorded, resolvers);
     EmitMergedPostDrawBarriers(desktop.Get(), recorded, resolvers, postBarriers.data(), barrierCount);

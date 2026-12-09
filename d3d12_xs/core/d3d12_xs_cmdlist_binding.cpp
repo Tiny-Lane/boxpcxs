@@ -85,6 +85,30 @@ void TraceCullWriteScopes(const ScarlettCommandList& list, const uint8_t* sha,
     if (writers.empty()) return;
     UINT64 identity = 0;
     std::memcpy(&identity, sha, sizeof(identity));
+    if (identity == 0x9053aec600b8f2f5ull && sync_diag::GeometryBindingsRequested() &&
+        list.activePassShared && sync_diag::IsActive()) {
+        const UINT scene = list.activePassShared->NextCaptureFrame().scene;
+        // The G-buffer can consume skinning from the preceding frame.
+        UINT target = capture_frames::Index(scene);
+        if (target >= capture_frames::kMaxTargets && scene < UINT_MAX) {
+            target = capture_frames::Index(scene + 1u);
+        }
+        if (target < capture_frames::kMaxTargets) {
+            constexpr UINT kMaxSkinningWritesPerTarget = 1024u;
+            for (const auto& writer : writers) {
+                if (writer.shadow || !writer.resource ||
+                    writer.begin >= writer.end || writer.end == UINT64_MAX) continue;
+                const UINT64 baseVa = writer.resource->GetGPUVirtualAddress();
+                if (!baseVa) continue;
+                if (sync_diag::GeometryBudget(target).writes.fetch_add(1u, std::memory_order_relaxed) >=
+                    kMaxSkinningWritesPerTarget) break;
+                sync_diag::Note(sync_diag::CaptureSkinningWriteScope, sync_diag::Ptr(list.desktop.Get()),
+                    list.recordingGeneration, sync_diag::Ptr(writer.resource), baseVa,
+                    writer.begin, writer.end, list.recentOpTotal);
+            }
+        }
+        return;
+    }
     switch (identity) {
     case 0x16a71bcd5470f0ebull: // CS_BatchCullMeshlets
     case 0x7ae64ac3b02439e6ull: // CS_BatchCullPreSkinnedMeshlets

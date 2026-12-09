@@ -39,7 +39,9 @@ enum Kind : UINT32 {
     IndirectMeshStatistics = 76, IndirectMeshRasterStatistics = 77,
     IndirectMeshUserData = 78, IndirectMeshTitleDescriptor = 79,
     CaptureTitleScissorSet = 80,
-    ReadbackStaleDrop = 81, UnscannedUavWriter = 82
+    ReadbackStaleDrop = 81, UnscannedUavWriter = 82,
+    CaptureGeometryReadBinding = 83, CaptureGeometryCoverage = 84,
+    CaptureSkinningWriteScope = 85
 };
 
 // Native submission history must retain the producer of a stalled marker
@@ -111,6 +113,28 @@ inline Ring* Open() noexcept
 inline UINT64 Ptr(const void* p) noexcept { return reinterpret_cast<UINT64>(p); }
 inline Ring* ActiveRing() noexcept { static Ring* const ring = Open(); return ring; }
 inline bool IsActive() noexcept { return ActiveRing() != nullptr; }
+
+inline bool GeometryBindingsRequested() noexcept
+{
+    static const bool enabled = []() noexcept {
+        wchar_t value[2]{};
+        return GetEnvironmentVariableW(
+            L"PC_COMPAT_D3D12_CAPTURE_GEOMETRY_BINDINGS", value, 2u) == 1u && value[0] == L'1';
+    }();
+    return enabled;
+}
+
+struct GeometryCaptureBudget {
+    std::atomic<UINT> reads{0u};
+    std::atomic<UINT> draws{0u};
+    std::atomic<UINT> writes{0u};
+};
+
+inline GeometryCaptureBudget& GeometryBudget(UINT selectedIndex) noexcept
+{
+    static std::array<GeometryCaptureBudget, capture_frames::kMaxTargets> budgets{};
+    return budgets[selectedIndex];
+}
 
 inline bool WriteEntry(Entry& row, LONG64 seq, UINT64 tick, UINT32 tid, UINT32 kind,
                        const UINT64 (&args)[7]) noexcept

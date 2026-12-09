@@ -5,7 +5,7 @@ Producer association is a recording-order hint, not GPU execution order.
 Resource identities can be reused; unknown-address writes remain unknown.
 """
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 import struct
 
@@ -13,13 +13,15 @@ HEADER = struct.Struct("<qQQQ")
 ENTRY = struct.Struct("<qQII7Q")
 INPUT, PRODUCER, PENDING, EXECUTION = 59, 60, 61, 62
 BUDGET_SAMPLE, MESH_PROBE, MESH_SAMPLE = 63, 64, 65
-NATIVE_LIST_OPERATION, CAPTURE_LIST_SUBMIT = 58, 68
+NATIVE_LIST_IDENTITY, NATIVE_LIST_OPERATION, CAPTURE_LIST_SUBMIT = 57, 58, 68
 INDIRECT_MESH_PROBE, INDIRECT_MESH_SAMPLE = 69, 70
 CAPTURE_PIXEL_BINDING = 71
 CAPTURE_HIZ_BINDING = 72
 CAPTURE_CULL_WRITE_SCOPE = 75
 MESH_INPUT_USER_DATA, MESH_INPUT_TITLE_DESCRIPTOR = 78, 79
 INDIRECT_MESH_STATISTICS, INDIRECT_MESH_RASTER_STATISTICS = 76, 77
+CAPTURE_GEOMETRY_READ, CAPTURE_GEOMETRY_COVERAGE, CAPTURE_SKINNING_WRITE = 83, 84, 85
+SKINNING_SHADER = 0x9053aec600b8f2f5
 LIST_BUDGET = 1 << 27
 MAX_RECORD_COST = 1 << 26
 COUNTED, SECOND_FLAG = 0x100, 0x200
@@ -325,6 +327,90 @@ def describe_frame_mesh_inputs(rows, recordings, limit):
             print(f"  title table1 slot={slot} token={raw} (title token, native view unverified)")
 
 
+def correlate_geometry_bindings(rows, token, recordings):
+    positions, frame_positions = defaultdict(set), defaultdict(set)
+    shaders, writes, reads, coverage = {}, defaultdict(list), {}, {}
+    for seq, kind, a in rows:
+        if kind == NATIVE_LIST_IDENTITY:
+            fence, value, native, _, generation, index, _ = a
+            positions[(native, generation)].add((fence, value, index))
+        elif kind == CAPTURE_LIST_SUBMIT:
+            _, submit_token, native, generation, fence, value, index = a
+            record = native, generation
+            position = fence, value, index
+            positions[record].add(position)
+            if submit_token == token and record in recordings:
+                frame_positions[record].add(position)
+        elif kind == NATIVE_LIST_OPERATION:
+            shaders[a[:3]] = a[3], (a[5] >> 32) & 0xff
+        elif kind == CAPTURE_SKINNING_WRITE:
+            native, generation, resource, base_va, begin, end, op = a
+            if resource and base_va and begin < end and end != UNKNOWN_END:
+                writes[resource, base_va].append((seq, (native, generation, op), begin, end))
+        elif kind == CAPTURE_GEOMETRY_READ and a[:2] in recordings:
+            native, generation, binding, resource, begin, end, gpu_va = a
+            if resource and gpu_va > begin and begin < end:
+                reads[a] = seq, (native, generation, binding & MASK32)
+        elif kind == CAPTURE_GEOMETRY_COVERAGE and a[:2] in recordings:
+            coverage[a[:3]] = a[3:5]
+
+    read_count = 0
+    matches = []
+    for args, (seq, read_key) in reads.items():
+        if read_key not in coverage:
+            continue
+        read_count += 1
+        submitted = frame_positions[read_key[:2]]
+        if len(submitted) != 1:
+            continue
+        reader_fence, reader_value, reader_index = next(iter(submitted))
+        if not reader_fence:
+            continue
+        _, _, binding, resource, begin, end, gpu_va = args
+        candidates = []
+        for write_seq, write_key, wb, we in writes[resource, gpu_va - begin]:
+            if wb >= end or begin >= we or shaders.get(write_key) not in (
+                    (SKINNING_SHADER, 1), (SKINNING_SHADER, 2)):
+                continue
+            prior = positions[write_key[:2]]
+            if len(prior) != 1:
+                continue
+            writer_fence, writer_value, writer_index = next(iter(prior))
+            if writer_fence != reader_fence:
+                continue
+            if ((writer_value, writer_index) == (reader_value, reader_index) and
+                    write_key[:2] != read_key[:2]):
+                continue
+            writer_order = writer_value, writer_index, write_key[2]
+            reader_order = reader_value, reader_index, read_key[2]
+            if writer_order < reader_order:
+                candidates.append((writer_order, write_seq, write_key, max(begin, wb), min(end, we)))
+        if candidates:
+            matches.append((seq, read_key, binding, resource, gpu_va, *max(candidates)))
+    return coverage, read_count, sorted(matches)
+
+
+def describe_frame_geometry_bindings(rows, token, recordings, limit):
+    coverage, read_count, matches = correlate_geometry_bindings(rows, token, recordings)
+    if not coverage:
+        return
+    runtime_unknown = sum(bool(flags & 2) for flags, _ in coverage.values())
+    native_unknown = sum(bool(flags & 4) for flags, _ in coverage.values())
+    truncated = sum(bool(flags & 8) for flags, _ in coverage.values())
+    print(f"Geometry bindings: {len(coverage)} recorded draws, {read_count} native read bindings, "
+          f"{len(matches)} overlapping preceding same-fence skinning scopes")
+    print(f"  Coverage gaps: runtime GPU addressing={runtime_unknown}, unresolved views={native_unknown}, "
+          f"binding cap={truncated}")
+    for seq, (native, generation, op), binding, resource, gpu_va, order, write_seq, writer, begin, end in matches[-limit:]:
+        kind = binding >> 56
+        root, slot = (binding >> 48) & 0xff, (binding >> 32) & 0xffff
+        wn, wg, wo = writer
+        print(f"  read {seq} list=0x{native:x}/{generation} op={op} "
+              f"binding={kind}:{root}/{slot} resource=0x{resource:x} view-gpu-va=0x{gpu_va:x}")
+        print(f"    overlap [{begin},{end}) with skinning binding {write_seq} "
+              f"list=0x{wn:x}/{wg} op={wo} fence-value={order[0]} title-index={order[1]}")
+
+
 def self_test():
     capacity = 11
     data = bytearray(HEADER.size + capacity * ENTRY.size)
@@ -385,7 +471,24 @@ def self_test():
     user_data, descriptors = mesh_input_bindings(mesh_rows, {(1, 4)})
     assert user_data == {(1, 4, 5): (32, 60, 0x10000480, 9, 0xf0000, 2)}
     assert descriptors == {(1, 4, 5): {2: (0xa, 0xb, 0xc, 0xd)}}
-    print("PASS: wrapped ring, incomplete entry, writer association, counted merge exclusion, pending work and Mesh inputs")
+    geometry_rows = [
+        (1, NATIVE_LIST_IDENTITY, (0xb1, 6, 1, 0, 4, 0, 3)),
+        (2, NATIVE_LIST_OPERATION, (1, 4, 1, SKINNING_SHADER, 0, 1 << 32, 0)),
+        (3, CAPTURE_SKINNING_WRITE, (1, 4, 0x55, 0x18000, 8, 24, 1)),
+        (4, NATIVE_LIST_IDENTITY, (0xb2, 7, 2, 0, 4, 0, 3)),
+        (5, NATIVE_LIST_OPERATION, (2, 4, 1, SKINNING_SHADER, 0, 1 << 32, 0)),
+        (6, CAPTURE_SKINNING_WRITE, (2, 4, 0x55, 0x18000, 16, 32, 1)),
+        (7, CAPTURE_LIST_SUBMIT, (0xa1, 15, 3, 4, 0xb1, 8, 1)),
+        (8, CAPTURE_GEOMETRY_READ, (3, 4, 5, 0x55, 16, 32, 0x18010)),
+        (9, CAPTURE_GEOMETRY_READ, (3, 4, 5 | (1 << 32), 0x55, 16, 32, 0x19010)),
+        (10, CAPTURE_GEOMETRY_READ, (3, 4, 6, 0x55, 16, 32, 0x18010)),
+        (11, CAPTURE_GEOMETRY_COVERAGE, (3, 4, 5, 2, 2, 0, 0)),
+    ]
+    coverage, read_count, overlaps = correlate_geometry_bindings(geometry_rows, 15, {(3, 4)})
+    assert coverage == {(3, 4, 5): (2, 2)}
+    assert read_count == 2 and len(overlaps) == 1
+    assert overlaps[0][-4:] == (3, (1, 4, 1), 16, 24)
+    print("PASS: ring decoding, writer association, merge exclusions, pending work and native Mesh bindings")
 
 
 def main():
@@ -438,6 +541,7 @@ def main():
         recordings = describe_frame(rows, args.frame_token, args.recording, args.limit)
         describe_frame_mesh_samples(rows, args.frame_token, recordings, args.limit)
         describe_frame_mesh_inputs(rows, recordings, args.limit)
+        describe_frame_geometry_bindings(rows, args.frame_token, recordings, args.limit)
         describe_frame_hiz_bindings(rows, recordings, args.limit)
         consumers = [entry for entry in consumers if entry[1][:2] in recordings]
         pending = [entry for entry in pending if entry[1][:2] in recordings]

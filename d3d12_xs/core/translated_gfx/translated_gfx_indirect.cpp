@@ -1802,6 +1802,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 failBucket = IndirectSkipBucket::ExecFail;
                 return false;
             }
+            TraceGeometryDrawCoverage(resolvers);
             NoteTranslatedGraphicsDecayEffects(
                 plan, batchUavAccess.writes.Any(), resolvers.recordedUmaUploads,
                 resolvers.uavShadowSyncCount > 0u);

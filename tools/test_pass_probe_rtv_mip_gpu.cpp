@@ -185,7 +185,7 @@ void CheckNumericSidecar(const std::filesystem::path& output)
 {
     std::ifstream stream(output / L"pass_probe_f0001.txt");
     std::string row;
-    bool depth = false, exposure = false, rgb9e5 = false, array = false, volume = false;
+    bool depth = false, exposure = false, rgb9e5 = false, array = false, volume = false, writer = false;
     while (std::getline(stream, row)) {
         if (row.find(" saved=1 ") == std::string::npos) continue;
         if (row.find(" tag=gb_depth size=1x1 ") != std::string::npos) {
@@ -207,9 +207,13 @@ void CheckNumericSidecar(const std::filesystem::path& output)
         } else if (row.find(" tag=uav_volume size=2x2 ") != std::string::npos) {
             volume = row.find(" source-depth=3 source-z=2 pixel-bytes=4 ") != std::string::npos &&
                 row.ends_with(" raw-saved=1 raw-bytes=16 subresource=0");
+        } else if (row.find(" tag=exposure_rt size=1x1 ") != std::string::npos) {
+            writer = row.find(" mean=0.0078125,0.0078125,0.0078125 ") != std::string::npos &&
+                row.find(" binding-token=31 write-epoch=0 shader=0x31fe3d58a8f626e6 writer-op=47 ") != std::string::npos &&
+                row.ends_with(" raw-saved=1 raw-bytes=4 subresource=1");
         }
     }
-    Require(depth && exposure && rgb9e5 && array && volume, "numeric sidecars identify all completed samples");
+    Require(depth && exposure && rgb9e5 && array && volume && writer, "numeric sidecars identify all completed samples");
 }
 } // namespace
 
@@ -221,8 +225,10 @@ int wmain(int argc, wchar_t** argv)
             "private capture directory must already exist and be empty");
     Require(SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PASS_PROBE_FRAMES", L"1") &&
             SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PASS_PROBE_DIR", output.c_str()) &&
+            SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PASS_PROBE_EXPOSURE", L"1") &&
             SetEnvironmentVariableW(L"PC_COMPAT_D3D12_CAPTURE_PRESENT_MAX_WIDTH", L"1280"),
             "process-local headless probe configuration");
+    Require(Probe::WantsExposureTarget(), "targeted exposure probe is opt-in");
 
     fixtures::NativeDeviceFixture native;
     Require(SUCCEEDED(native.Initialize()), "create genuine native D3D12 fixture");
@@ -318,7 +324,32 @@ int wmain(int argc, wchar_t** argv)
     const auto depthRest = fixtures::TransitionBarrier(depth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COMMON);
     commands->ResourceBarrier(1u, &depthRest);
 
-    std::array<ComPtr<IUnknown>, 4> numericLeases{
+    constexpr float exposureClear[4]{0.0078125f, 0.f, 0.f, 1.f};
+    ComPtr<ID3D12Resource> exposureRtv;
+    ComPtr<ID3D12DescriptorHeap> exposureHeap;
+    const auto exposureDesc = fixtures::Texture2DDesc(2u, 2u, DXGI_FORMAT_R32_FLOAT,
+        2u, 1u, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    dh.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+    Require(SUCCEEDED(device->CreateDescriptorHeap(&dh, IID_PPV_ARGS(exposureHeap.GetAddressOf()))) &&
+            SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &exposureDesc,
+                D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(exposureRtv.GetAddressOf()))),
+        "typed exposure RTV with decoy 2x2 mip0 and actual 1x1 mip1");
+    D3D12_RENDER_TARGET_VIEW_DESC exposureView{};
+    exposureView.Format = DXGI_FORMAT_R32_FLOAT;
+    exposureView.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+    exposureView.Texture2D.MipSlice = 1u;
+    const auto exposureHandle = exposureHeap->GetCPUDescriptorHandleForHeapStart();
+    device->CreateRenderTargetView(exposureRtv.Get(), &exposureView, exposureHandle);
+    commands->ClearRenderTargetView(exposureHandle, exposureClear, 0u, nullptr);
+    auto wrongShader = Probe::kExposureShader;
+    wrongShader.back() ^= 1u;
+    Require(!Probe::TryRecordExposureTarget(*device, *commands.Get(), kFixtureBucket, *exposureRtv.Get(),
+                exposureView.Format, 1u, 31ull, wrongShader, 47u, commands.Get()) &&
+            !Probe::TryRecordExposureTarget(*device, *commands.Get(), kFixtureBucket, *exposureRtv.Get(),
+                exposureView.Format, 0u, 31ull, Probe::kExposureShader, 47u, commands.Get()),
+        "reject a similar shader hash or the wrong RTV mip before consuming the exposure slot");
+
+    std::array<ComPtr<IUnknown>, 5> numericLeases{
         Probe::TryRecordExternalUpscale(device, commands.Get(), kFixtureBucket, rgb.Get(), exposure.Get(), DXGI_FORMAT_R32_FLOAT),
         Probe::TryRecordClosePass(device, commands.Get(), kFixtureBucket, 0u, 2u,
             exposure.Get(), DXGI_FORMAT_R32_FLOAT, 0u, depth.Get(), DXGI_FORMAT_D24_UNORM_S8_UINT, 0u),
@@ -326,6 +357,10 @@ int wmain(int argc, wchar_t** argv)
             1u, 0u, false, 11ull, 12ull, 0x42ull),
         Probe::TryRecordComputeTarget(*device, *commands.Get(), kFixtureBucket, *volume.Get(), DXGI_FORMAT_R32_UINT,
             0u, 2u, true, 21ull, 22ull, 0x43ull),
+        // Write an actual RTV clear for this fixture. The writer ID is a
+        // synthetic tuple, so the test does not claim a title draw or PresentX.
+        Probe::TryRecordExposureTarget(*device, *commands.Get(), kFixtureBucket, *exposureRtv.Get(),
+            exposureView.Format, 1u, 31ull, Probe::kExposureShader, 47u, commands.Get()),
     };
     Require(std::all_of(numericLeases.begin(), numericLeases.end(), [](const auto& lease) { return lease != nullptr; }),
         "record each small, depth, array and volume probe");
@@ -357,6 +392,8 @@ int wmain(int argc, wchar_t** argv)
     for (auto& lease : numericLeases) lease.Reset();
     CheckComputeRaw(output, L"pass_f0001_p1_s12_uav_small.raw", {&arrayWord, 1u});
     CheckComputeRaw(output, L"pass_f0001_p1_s14_uav_volume.raw", std::span{volumeWords}.last(4u));
+    const UINT rtvWord = std::bit_cast<UINT>(exposureClear[0]);
+    CheckComputeRaw(output, L"pass_f0001_p1_s16_exposure_rt.raw", {&rtvWord, 1u});
     CheckNumericSidecar(output);
     std::puts("PASS: native 1x1 float, RGB9E5, D24S8, R32_UINT array and selected volume slice");
     return 0;

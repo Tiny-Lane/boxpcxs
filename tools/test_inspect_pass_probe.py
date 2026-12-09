@@ -79,6 +79,23 @@ class ProbeEvidence(unittest.TestCase):
         probe, = self.report(probes=(meta, target))["probes"]
         self.assertFalse(probe["present_matched"], probe)
 
+    def test_exposure_requires_exact_writer_and_single_texel(self):
+        phase = "exposure-draw-post"
+        meta = META.replace("seq=0", "seq=16 schema=2 scene=84").replace("command-list-close", phase)
+        target = (f"seq=16 schema=2 scene=84 present=8722 phase={phase} tag=exposure_rt size=1x1 saved=1 "
+                  "source-resource=0xD1 subresource=0 source-depth=1 source-z=0 pixel-bytes=4 "
+                  "shader=0x31fe3d58a8f626e6 writer-op=41 writer-pso=0x12 raw-saved=1 raw-bytes=4")
+        path = self.root / "pass_f0084_p8722_s16_exposure_rt.bmp"
+        path.write_bytes((self.root / "pass_f0084_s00_gb_rt0.bmp").read_bytes())
+        path.with_suffix(".raw").write_bytes(bytes(4))
+        probe, = self.report(probes=(meta, target))["probes"]
+        self.assertTrue(probe["present_matched"], probe)
+        for valid, invalid in (("31fe3d58a8f626e6", "ff"), ("writer-op=41", "writer-op=4294967295"),
+                               ("writer-pso=0x12", "writer-pso=0x0"), ("source-depth=1", "source-depth=2")):
+            with self.subTest(invalid=invalid):
+                probe, = self.report(probes=(meta, target.replace(valid, invalid)))["probes"]
+                self.assertFalse(probe["present_matched"], probe)
+
     def test_replay_device_removal_unfinished_or_nonunique_capture(self):
         for original, wrong in (("submissions=1", "submissions=2"), ("submissions=1", "submissions=0"),
                                 ("completed=45045", "completed=18446744073709551615"),

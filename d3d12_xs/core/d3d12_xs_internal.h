@@ -1738,7 +1738,7 @@ struct ScarlettCommandList {
                 sync_diag::Note(sync_diag::CapturePixelBinding,
                     sync_diag::Ptr(desktop.Get()), recordingGeneration, seq, pixel,
                     sync_diag::Ptr(nativePso),
-                    sync_diag::Ptr(desktopGfxCache.boundRtvResources[0]),
+                    sync_diag::Ptr(desktopGfxCache.boundRtvCount != 0u ? desktopGfxCache.boundRtvResources[0] : nullptr),
                     sync_diag::Ptr(desktopGfxCache.boundHasDsv ? clearAttachments.depth.resource.Get() : nullptr));
             }
         }
