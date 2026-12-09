@@ -46,6 +46,8 @@
 
 - 清理提交收口：早期生产路径与 TextureContentStore 计数归并、对应断言已单独提交 `3e9161a`（20 文件，+78/-411）；Quick 门禁及 Descriptor 容量测试减负已单独提交 `ece0bd3`（9 文件，+98/-47）。连同 `2e28083`、`a711517`，上述清理源码与测试均已进入本地 main。并行功能修改仍留在原工作区；提交基于已验收的集成工作区改动，未将其视为独立干净树重测结果。
 
+- 2026-12-09 后续预算冗余收口：`ee00f61` 移除平滑 trim 计划无人读取的输出，保留真实 trim/drain 决策；`7ab2d23` 移除 upload headroom 写后无读的转抄链，保留实际 local pressure、放置/回收和 Stats 计数。两批净减 67 行；[首批回执](../../../vicebox/runner/build/larp_positive_20261208_2359/standard/receipt.json)的 physical-budget-cpu 1/1，[第二批回执](../../../vicebox/runner/build/larp_positive_20261208_2359/r2/receipt.json)的 physical-budget-cpu 与 discrete_gpu_optimal_l1 2/2；第二批重编测试，没有重链 DLL。按冻结工作区证据验收，仅本地提交，不计作新的 LARP 行为差异，也不作整套门禁或性能结论。
+
 ## 1. 状态与优先级
 
 | 状态 | 含义 |

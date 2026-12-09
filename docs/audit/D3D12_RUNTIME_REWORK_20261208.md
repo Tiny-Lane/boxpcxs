@@ -35,6 +35,23 @@ Step 2b 的整体平均帧时间 889 ms，GPU frame span 894.29 ms，按命令�
 
 两段画面并非完全同一镜头/工作负载，不据此断言某一模块造成回归；应使用固定帧序列、命令/资源访问量及 CPU/GPU 耗时归一化。Step 2b 全程 24709968 次 UMA refresh、23228464 次 memo skip、43702637 次 Buffer SRV 扫描、1399864 次动态描述符分配、mutGenReuse=0。首要目标是减少高频重复工作和等待，不再只追求复制字节下降。
 
+### 2026-12-09 08:13（北京时间）：LARP 三路对照与分项验收
+
+基线为 BoxPCXS `9938242` 工作区冻结件加首组预算清理，不是干净主线完全门禁；LARP 为 `9b3d8db`。RTX 4070 Laptop（10DE:2820）上 [合法路径控制用例](../../../vicebox/runner/build/larp_positive_20261208_2359/standard/receipt.json)实测 D32S8 深度/模板、双 DSV 隔离、普通 Compute→Fence→Direct 回读 3/3；不覆盖新的 in-list wait 拆段或 TLAS 退休问题。[D24 原生对照](../../../vicebox/runner/build/larp_positive_20261208_2359/native-d24/initial-native.log)按两边生产源中的深度转换程序在同一驱动逐一验证 65,536 个合法 R16 值：24-bit 深度 0 差异、模板 0 变动、单调性和端点一致、Debug Layer 0 警告/错误。此证据只排除该转换路径的数值差异，不是游戏画面或 Shader 转译验收。
+
+| 方向 / ID | 本轮生产差异与本地提交 | 验收范围 |
+| --- | --- | --- |
+| 渲染 R2 | `e695ca2`：延迟或空 backing 的 SRV/UAV 占位保留正确视图维度，格式仍按设备能力检查 | 干净的选中测试 TU：3D UINT、2DArray、明确 Cube、普通 2D 与 2DMS 形状元数据通过。无需错误绑定或设备访问，不能据此给游戏像素结论。 |
+| 队列 Q1 | `03c9712`：正常 Xbox 命令前缀在随后地址等待前封存，不再只依赖特殊 value-write | RTX 4070 上正常 upload→readback 拷贝和已满足的 wait 录制来验证原生段顺序、相邻 wait 不多切；未提交 GPU 工作。原有最多 64 段限制未改，不能外推到原生注入、打开的 query 或标题所有实际等待。 |
+| 队列 Q2 | `6011d57`：32 位 wait 只掩观察值，不掩 reference；64 位旧路径不改 | [冻结重链日志](../../../vicebox/runner/build/larp_positive_20261208_2359/l3q2-build.log)：7 个 32 位和 2 个 64 位生产谓词编译期断言通过；未向驱动送任何 wait。 |
+| 生命周期 L1 | `72d9909`：精确注册起点的 TLAS 绑定由 owner token 决定；不明分配仍按帧龄，旧提交继续持有版本 | 正常 BLAS/TLAS、提交 Fence、同 VA 换代与旧 slice 精确复用实测通过。6 个生产 constexpr 覆盖仍活的 owner、已换代 owner、未注册 63/64 界及边缘；未跑 64 个活跃 HWRT 游戏帧。 |
+| 生命周期 L2 | `73436c6`：识别全地址页表失效标记，撤销查找/延期队列，不动独立记录/提交保活 | 正常 HWRT 工作完成后，CPU 元数据确认有限的零基址范围不改；全量标记使 active 和 deferred 为零。首次 owner 统计未开启的 fixture 失败保留；最终测试进程自行启用既有采样，父环境无需加开关。 |
+| 额外驻留 L3 | `9b4bc6d`：已提交的 title 纹理分读/写用途评级，不改变 Required 记账 | [RTX 4070 正向回执](../../../vicebox/runner/build/larp_positive_20261208_2359/l3q2/receipt.json)四个合法 8×8 纹理：SRV 默认，UAV `0x90000000`，RT+UAV / DS `0xA0010000`。证明 API 接受与分类不变，未测驱逐、性能或画面。见微软 [Residency 指引](https://learn.microsoft.com/en-us/windows/win32/direct3d12/residency)。 |
+
+**FSR Off 游戏准入 5/5；另通过一项 WDDM 驱动策略，不用它替代五项正确性。** [最终定向回执](../../../vicebox/runner/build/larp_positive_20261208_2359/final-nogame/receipt.json) DLL `711CCE3AE7988A8E52008E74B2A421898757322346FDB79F3F61B77E9E5D0654`、冻结输入 `dae3fce7…`，三个结构化用例通过，另核实实际 RTX 4070；不是干净主线 Strict，也不是游戏结果。只用该冻结 DLL 做一轮游戏画面正确性，不混入后来新发现。以前 RAW 显式空、预算冗余、数值等价的 D24 和驱动控制不计数。未改游戏 Shader 转译、PCSH 绑定或 Pack；仍以相同镜头、曝光/间接光照的原生资源链判断画面。
+
+尚未闭环：已有 R1（Placed SRV 非语义 padding 引起多余重解码）仍只是静态候选；不给性能或游戏光照归因。
+
 ## 2. 正确性任务（先于激进性能改动）
 
 | ID / 优先级 | 修改范围与参考 | 实施和验收 |
