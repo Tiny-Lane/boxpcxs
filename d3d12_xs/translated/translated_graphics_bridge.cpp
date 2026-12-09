@@ -3161,7 +3161,7 @@ try
             }
         }
     };
-    if (!device || !pack.IsLoaded() || !library || !compiler ||
+    if (!device || !pack.IsLoaded() || !library || library->Path().empty() || !compiler ||
         impl_->knownPrewarm.joinable()) {
         notifyDoneNow();
         return;

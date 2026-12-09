@@ -60,6 +60,12 @@ change. For title runs, supply the matching Shader Pack through
 `PC_COMPAT_D3D12_TRANSLATED_SHADER_PACK` and verify the pack and PSO caches
 before launch. Reuse compatible and verified artifacts across iterations.
 
+The launcher supplies `PC_COMPAT_D3D12_PSO_CACHE_DIR` when it wants a persistent
+pipeline library. Ordinary runtime initialization otherwise uses an in-memory
+library. Set `PC_COMPAT_CONFIG_PATH` (or supply `PC_COMPAT_ROOT` for its
+`config/pc_compat_settings.ini`) to load and save runtime settings. With neither
+set, runtime settings use the compiled defaults and environment overrides.
+
 With XMem built, run `d3d12_xs_writable_alias_gpu_test.exe --require` from
 `d3d12_xs/build_ninja` to check real cross-queue copies, exact CPU publication
 and stale submit rejection after remapping. Run `--indirect` to check native

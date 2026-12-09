@@ -1209,6 +1209,22 @@ bool CheckPublishRetryAndPersistenceEdgeCases(ID3D12Device* device, const std::v
     }
     const uint64_t fp = TranslatedPipelineLibrary::FingerprintComputeDesc(csDesc);
 
+    // A standalone runtime still loads and stores native pipelines without a disk destination.
+    {
+        TranslatedPipelineLibrary memoryLib(device, {});
+        ComPtr<ID3D12PipelineState> loaded;
+        constexpr wchar_t kMemoryKey[] = L"C_test_in_memory_library";
+        if (FAILED(memoryLib.Status()) || !memoryLib.Path().empty() ||
+            memoryLib.IsWarmLibrary() ||
+            memoryLib.StorePipeline(kMemoryKey, realPso.Get()) != S_OK ||
+            memoryLib.SaveIfDirty(/*force=*/true, /*forceRewrite=*/true) != S_FALSE ||
+            memoryLib.TryLoadCompute(kMemoryKey, csDesc, IID_PPV_ARGS(loaded.GetAddressOf())) != S_OK ||
+            !loaded) {
+            std::fprintf(stderr, "FAIL: memory-only pipeline library lost caching or tried to persist\n");
+            return false;
+        }
+    }
+
     // 2. Transient E_OUTOFMEMORY increments memoryDeferRetryCount without poisoning retry or compileMissCount.
     {
         auto lib = std::make_shared<TranslatedPipelineLibrary>(device, tempDir.path, 0u, 0u, false);

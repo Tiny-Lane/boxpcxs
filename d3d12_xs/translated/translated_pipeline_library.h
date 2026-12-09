@@ -283,6 +283,7 @@ struct PsoWorkerPoolTelemetry {
 class TranslatedPipelineLibrary {
 public:
     // Zero driverVersion queries the selected adapter; D3D12 also validates native blobs.
+    // An empty cacheDirectory keeps the pipeline library in memory.
     // Keep one writer per adapter/cache directory. Readers can retain old snapshots.
     // Pass openExisting = false to start from a clean empty library (e.g. --force rebuild).
     TranslatedPipelineLibrary(ID3D12Device* device, const std::filesystem::path& cacheDirectory,

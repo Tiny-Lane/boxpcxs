@@ -826,7 +826,7 @@ struct TranslatedPipelineLibrary::Impl {
     void Open(ID3D12Device* device, const std::filesystem::path& directory,
               uint64_t driverVersion, uint32_t flags, bool openExisting)
     {
-        if (!device || directory.empty()) {
+        if (!device) {
             return;
         }
         // Key both filename and PCPL v5 header on reboot-stable PCI hardware
@@ -836,23 +836,25 @@ struct TranslatedPipelineLibrary::Impl {
         const uint64_t effectiveDriverVersion =
             driverVersion != 0u ? driverVersion : adapter.driverVersion;
         header = MakeStablePipelineCacheHeader(adapter, effectiveDriverVersion, flags);
-        const uint64_t stableAdapterHash = ExtractStableAdapterHash(header);
         staticSamplerDiskCacheAllowed = IsStaticSamplerDiskCacheAllowedForVendor(adapter.vendorId);
-        const std::wstring name = FormatStablePipelineLibraryFileName(stableAdapterHash);
-        std::error_code error;
-        // The PSO library and its temporary snapshots share the same root as
-        // graphics replay records, whose hashed filenames may exceed MAX_PATH.
-        path = pc_compat::ExtendedWin32FilePath(directory / name, error);
-        if (error) {
-            status = HRESULT_FROM_WIN32(error.value());
-            return;
+        if (!directory.empty()) {
+            const uint64_t stableAdapterHash = ExtractStableAdapterHash(header);
+            const std::wstring name = FormatStablePipelineLibraryFileName(stableAdapterHash);
+            std::error_code error;
+            // The PSO library and its temporary snapshots share the same root as
+            // graphics replay records, whose hashed filenames may exceed MAX_PATH.
+            path = pc_compat::ExtendedWin32FilePath(directory / name, error);
+            if (error) {
+                status = HRESULT_FROM_WIN32(error.value());
+                return;
+            }
+            // Sweep orphaned .psolib.<dead-pid>.*.tmp snapshots left by crashed runs.
+            (void)SweepStalePipelineLibraryTempFiles(path.parent_path());
+            warmCompute.path = path.parent_path() / L"warm_compute_psos.txt";
+            slowCompute.path = path.parent_path() / L"slow_compute_psos.txt";
+            warmCompute.Load();
+            slowCompute.Load();
         }
-        // Sweep orphaned .psolib.<dead-pid>.*.tmp snapshots left by crashed runs.
-        (void)SweepStalePipelineLibraryTempFiles(path.parent_path());
-        warmCompute.path = path.parent_path() / L"warm_compute_psos.txt";
-        slowCompute.path = path.parent_path() / L"slow_compute_psos.txt";
-        warmCompute.Load();
-        slowCompute.Load();
         ComPtr<ID3D12Device1> queriedDevice1;
         status = device->QueryInterface(IID_PPV_ARGS(queriedDevice1.GetAddressOf()));
         if (FAILED(status)) {
@@ -860,7 +862,7 @@ struct TranslatedPipelineLibrary::Impl {
         }
         device1 = queriedDevice1;
         lastLibraryUseMs.store(GetTickCount64(), std::memory_order_relaxed);
-        if (openExisting) {
+        if (openExisting && !path.empty()) {
             snapshot = OpenSnapshot(path);
         }
         if (snapshot) {
@@ -1435,6 +1437,9 @@ struct TranslatedPipelineLibrary::Impl {
         }
         const std::lock_guard saveLock(saveMutex);
         DrainPendingStores();
+        if (path.empty()) {
+            return S_FALSE;
+        }
         const auto now = Clock::now();
         if (!force && !forceRewrite && lastSaveAttempt != Clock::time_point::min() &&
             now - lastSaveAttempt < pso_internal::kDefaultLibrarySaveInterval) {

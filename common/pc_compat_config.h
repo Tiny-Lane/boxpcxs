@@ -521,31 +521,6 @@ inline bool DirectoryExistsW(const std::wstring& path) noexcept
     return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
 }
 
-inline std::wstring ExpandSubstPathW(std::wstring path)
-{
-    try {
-        if (path.size() >= 2 && path[1] == L':') {
-            const wchar_t drive[3]{path[0], L':', L'\0'};
-            wchar_t target[1024]{};
-            const DWORD n = QueryDosDeviceW(drive, target, static_cast<DWORD>(std::size(target) - 1));
-            target[std::size(target) - 1] = L'\0';
-            if (n > 4 && std::wcsncmp(target, L"\\??\\", 4) == 0) {
-                std::wstring prefix(target + 4);
-                while (!prefix.empty() && (prefix.back() == L'\\' || prefix.back() == L'/')) {
-                    prefix.pop_back();
-                }
-                std::wstring tail = path.substr(2);
-                if (!tail.empty() && tail.front() != L'\\' && tail.front() != L'/') {
-                    prefix.push_back(L'\\');
-                }
-                path = prefix + tail;
-            }
-        }
-    } catch (...) {
-    }
-    return path;
-}
-
 inline std::wstring ParentDirW(const std::wstring& path)
 {
     if (path.empty()) {
@@ -575,24 +550,6 @@ inline std::wstring ParentDirW(const std::wstring& path)
     }
 }
 
-inline std::wstring BaseNameW(const std::wstring& path)
-{
-    std::size_t end = path.size();
-    while (end > 0 && (path[end - 1] == L'\\' || path[end - 1] == L'/')) {
-        --end;
-    }
-    if (end == 0) {
-        return {};
-    }
-    try {
-        const std::size_t sep = path.find_last_of(L"\\/", end - 1);
-        return (sep == std::wstring::npos) ? path.substr(0, end)
-                                           : path.substr(sep + 1, end - sep - 1);
-    } catch (...) {
-        return {};
-    }
-}
-
 inline bool EnsureDirectoryChainW(const std::wstring& dir)
 {
     if (dir.empty()) {
@@ -617,26 +574,6 @@ inline bool EnsureDirectoryChainW(const std::wstring& dir)
     }
 }
 
-inline std::wstring CurrentModulePathW()
-{
-    try {
-        HMODULE mod = nullptr;
-        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                                   GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                               reinterpret_cast<LPCWSTR>(&CurrentModulePathW), &mod) == 0) {
-            mod = nullptr;
-        }
-        wchar_t buf[1024]{};
-        const DWORD len = GetModuleFileNameW(mod, buf, static_cast<DWORD>(std::size(buf)));
-        if (len == 0 || len >= std::size(buf)) {
-            return {};
-        }
-        return std::wstring(buf, len);
-    } catch (...) {
-        return {};
-    }
-}
-
 } // namespace detail
 
 inline std::wstring ResolveConfigFilePath()
@@ -655,33 +592,8 @@ inline std::wstring ResolveConfigFilePath()
             return rootOverride + L"\\config\\pc_compat_settings.ini";
         }
 
-        const std::wstring modPath = detail::ExpandSubstPathW(detail::CurrentModulePathW());
-        std::wstring dir = detail::ParentDirW(modPath);
-        std::wstring fallbackDir = dir;
-
-        for (int depth = 0; depth < 12 && !dir.empty(); ++depth) {
-            if (detail::EqualsIgnoreCaseWide(detail::BaseNameW(dir), L"pc_compat")) {
-                return dir + L"\\config\\pc_compat_settings.ini";
-            }
-            const std::wstring child = dir + L"\\project\\pc_compat";
-            if (detail::DirectoryExistsW(child)) {
-                return child + L"\\config\\pc_compat_settings.ini";
-            }
-            const std::wstring directChild = dir + L"\\pc_compat";
-            if (detail::DirectoryExistsW(directChild)) {
-                return directChild + L"\\config\\pc_compat_settings.ini";
-            }
-            const std::wstring parent = detail::ParentDirW(dir);
-            if (parent == dir) {
-                break;
-            }
-            dir = parent;
-        }
-
-        if (!fallbackDir.empty()) {
-            return fallbackDir + L"\\config\\pc_compat_settings.ini";
-        }
-        return L"pc_compat_settings.ini";
+        // Only the title launcher can select an owner for persisted settings.
+        return {};
     } catch (...) {
         return {};
     }
