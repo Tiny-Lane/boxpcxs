@@ -3251,6 +3251,9 @@ bool TestScarlettCommittedClearAndReadback(const LoadedExports& api)
         const auto clBarrier = std::bit_cast<BarrierFn>(clVt[0xD0 / sizeof(FARPROC)]);
         const auto clClearDsv = std::bit_cast<ClearDsvFn>(clVt[0x198 / sizeof(FARPROC)]);
         const auto clClearRtv = std::bit_cast<ClearRtvFn>(clVt[0x1A0 / sizeof(FARPROC)]);
+        using ResolveFn = void (STDMETHODCALLTYPE*)(
+            void*, ID3D12Resource*, UINT, ID3D12Resource*, UINT, DXGI_FORMAT);
+        const auto clResolve = std::bit_cast<ResolveFn>(clVt[0x98 / sizeof(FARPROC)]);
 
         ComPtr<ID3D12Fence> fence;
         HANDLE fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -3433,6 +3436,67 @@ bool TestScarlettCommittedClearAndReadback(const LoadedExports& api)
             }
         }
 
+        if (runOk) {
+            // Exercise the published ResolveSubresourceX slot with a real multisampled source.
+            runOk = [&]() {
+                D3D12_RESOURCE_DESC msaaDesc = rtDesc;
+                msaaDesc.SampleDesc = {4u, 0u};
+                D3D12_RESOURCE_DESC incompatibleDesc = rtDesc;
+                incompatibleDesc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                ComPtr<ID3D12Resource> msaaSrc, incompatibleDst;
+                if (FAILED(createCommitted(rawScarlettDev, &defHeap, D3D12_HEAP_FLAG_NONE, &msaaDesc,
+                                           D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                           IID_PPV_ARGS(msaaSrc.GetAddressOf()))) || !msaaSrc ||
+                    FAILED(desktopDev->CreateCommittedResource(
+                        &defHeap, D3D12_HEAP_FLAG_NONE, &incompatibleDesc,
+                        D3D12_RESOURCE_STATE_RESOLVE_DEST, nullptr,
+                        IID_PPV_ARGS(incompatibleDst.GetAddressOf()))) || !incompatibleDst) {
+                    std::fputs("FAIL: MSAA resolve test resource creation\n", stderr);
+                    return false;
+                }
+                const SIZE_T msaaRtv = rtvStart + 2u * rtvStride;
+                D3D12_RENDER_TARGET_VIEW_DESC msaaRtvDesc{};
+                msaaRtvDesc.Format = rtDesc.Format;
+                msaaRtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMS;
+                createRtv(rawScarlettDev, msaaSrc.Get(), &msaaRtvDesc, {msaaRtv});
+                if (FAILED(alloc->Reset()) || FAILED(clReset(rawList, alloc.Get(), nullptr))) {
+                    std::fputs("FAIL: compatible MSAA resolve test reset\n", stderr);
+                    return false;
+                }
+                auto transition = [&](ID3D12Resource* resource, D3D12_RESOURCE_STATES before,
+                                      D3D12_RESOURCE_STATES after) {
+                    const auto barrier = pc_compat::test_fixtures::TransitionBarrier(resource, before, after);
+                    clBarrier(rawList, 1u, &barrier);
+                };
+                transition(msaaSrc.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                clClearRtv(rawList, msaaRtv, kClear1Color, 0u, nullptr);
+                transition(msaaSrc.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
+                transition(rtTex.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RESOLVE_DEST);
+                clResolve(rawList, rtTex.Get(), 0u, msaaSrc.Get(), 0u, rtDesc.Format);
+                transition(rtTex.Get(), D3D12_RESOURCE_STATE_RESOLVE_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                copySub0ToBuf(rbColor0.Get(), colorFootprint, rtTex.Get());
+                transition(rtTex.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+                if (clClose(rawList) != S_OK || !executeAndWait(3ull) ||
+                    !verifyRgba8Readback(rbColor0.Get(), kClear1Rgba, "compatible-msaa-resolve")) {
+                    std::fputs("FAIL: compatible MSAA resolve readback\n", stderr);
+                    return false;
+                }
+                if (FAILED(alloc->Reset()) || FAILED(clReset(rawList, alloc.Get(), nullptr))) {
+                    std::fputs("FAIL: incompatible MSAA resolve test reset\n", stderr);
+                    return false;
+                }
+                // Keep all resource states and shapes valid. Only the host format pair is
+                // incompatible, and the rejected recording must never reach the queue.
+                clResolve(rawList, incompatibleDst.Get(), 0u, msaaSrc.Get(), 0u, rtDesc.Format);
+                const HRESULT rejectedHr = clClose(rawList);
+                if (rejectedHr != DXGI_ERROR_UNSUPPORTED) {
+                    std::fprintf(stderr, "FAIL: incompatible MSAA resolve Close returned 0x%08lX\n", rejectedHr);
+                    return false;
+                }
+                std::puts("PASS: compatible Scarlett MSAA resolve pixels and incompatible format Close rejection");
+                return true;
+            }();
+        }
         CloseHandle(fenceEvent);
         clRelease(rawList);
 

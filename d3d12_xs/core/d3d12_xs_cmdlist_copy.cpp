@@ -1609,10 +1609,14 @@ void STDMETHODCALLTYPE ScarlettCommandList::ResolveSubresourceX(
                 static std::atomic<UINT64> s_resFmtGuard{0};
                 UINT64 sample = 0;
                 if (ShouldSampleTrace(s_resFmtGuard, sample)) {
-                    pc_compat::Trace("[pc_compat] ResolveSubresourceX format guard skipped dstFmt=%u srcFmt=%u req=%u (sample=%llu)",
+                    pc_compat::Trace("[pc_compat] ResolveSubresourceX format guard rejected dstFmt=%u srcFmt=%u req=%u (sample=%llu)",
                                      static_cast<UINT>(dstDesc.Format), static_cast<UINT>(srcDesc.Format),
                                      static_cast<UINT>(format), static_cast<unsigned long long>(sample));
                 }
+                // The resolve cannot write the destination on this adapter.
+                // Surface the failure at Close before any native resolve is recorded.
+                self->RecordFailure("ResolveSubresourceX", 0x98, _ReturnAddress(), DXGI_ERROR_UNSUPPORTED,
+                                    destSubresource, sourceSubresource, static_cast<UINT>(format));
                 return;
             }
             if (resolvedFormat == DXGI_FORMAT_UNKNOWN ||

@@ -79,7 +79,6 @@ LARP 参考 `9b3d8db`。实机已见 Device Hung 和室内两相亮度，源码�
 
 | ID / 优先级 | 当前源码证据 | 验收边界 |
 | --- | --- | --- |
-| C08-ResolveFormat / P1 | `core/d3d12_xs_cmdlist_copy.cpp:1607–1616` 在检测两端桌面格式不相容时只采样日志并 return，绕开 1696 行的 `RecordFailure`。因此由兼容格式替换造成的失败 resolve 可没有 GPU 写入且 Close 仍成功，目标保留旧值；这是 `ResolveSubresourceX` 的内部 guard。 | 模拟一次不支持的替换并检查录制状态，不向驱动提交非法命令；独立验证合法同族及 RGB9E5 fallback 的 GPU resolve 结果。若实际可转码则使用已有有证转换。 |
 | C09-HwrtOwner / P1 | `core/d3d12_xs_device.cpp:379` 在单个 wrapper 最后 Release 时拆 device fast state；`core/device/device_fast_state.cpp:786–796` 按原生设备地址清理。D3D12 同适配器返回同一设备；`hwrt/scarlett_hwrt.cpp:1406–1415,2322–2332` 匹配原生设备即清 `asMap_`，未检查还存活的 wrapper。后续合法 TLAS 绑定走 `ResolveTlas:1774–1804` 的空 TLAS fallback，已提交 list 的引用不能恢复新录制查找。 | 两个 wrapper 共享同一原生设备，先释放一个，另一个相同 TLAS 仍正确命中。最后持有者退出后再回收；保持在途队列/AS 引用。关联 P08，先测此行为再决定共享 session 的归属。 |
 | C04-UploadRetire / P0 | `srv_backing_upload.cpp:1144–1151` 的等待函数忽略 event 等待结果；`ResetLocked` 二次 Signal 仍失败时释放槽。Copy/Detile 首次 Signal 保活已通过 `uma-copy-partial-completion`，注入没有覆盖第二次失败。mip overlap `TryUpgradeClampedTexture` 将 post-Execute 失败与未排队 `S_FALSE` 都导向全量上传，需区分仍会写新纹理的队列工作。 | 保留已在途但未确认的资源，使用可控状态机核对第二次 Signal 失败、timeout、设备移除和全量回退队列间的顺序，分别验证 NeutralGray 与 mip overlap。 |
 | GPU oracle R66/R67 / 验收 | 默认与 all 选择排除四个 case。R66 nominal 和跨 XMem 直接 PASS；非对齐 oracle 的错误字面量经隔离副本验证为 `01025A04`，此外 `uma_buffer_refresh.cpp:3667–3687` 明确要求整页 GPU-owned 的 projected buffer 有真实 dirty 事件。R67 的普通 WB 与 RO 分段已跑通；原 fixture 用 `VirtualProtect` 将已 commit 的 WB 转 WC，实查仍为 `PAGE_READWRITE`。 | 修订后显式运行 R66 extremes 和 R67，两个用例 PASS。前者覆盖五个形状，包括无通知保留 GPU 内容、真实 dirty 通知只取回一个 DWORD。后者验证相邻 placeholder 的真实 `0x4/0x404` 和其余七种形状；XMemCompat 分类及 VirtualQuery API 失败注入留作独立边界。 |
@@ -90,6 +89,10 @@ LARP 参考 `9b3d8db`。实机已见 Device Hung 和室内两相亮度，源码�
 - Q5 的 32/64 位 deferred writes 共用带宽度的录制序列。提交退休先执行 GPU 读回回调，再按序发布写入，最后更新 CPU 可见性 fence。`ordered_mixed_deferred_writes` 与 `descriptor_pressure_drain_retirement` 通过，覆盖两种覆盖顺序、同步/异步和回调失败。完成线程创建失败的分支仅做了源码复核。
 - CPU completion 的 TLS 快查先验证地址严格小于区间末端，再检查完整 8 字节。外部 `VirtualProtect`、remap 和 RO guard 实际流程 `c06-concurrent-remap-and-virtual-protect` 通过。XMem COMMIT 页的底层读写权限和完成线程同 TLS 缓存的交叉场景仍归 C06。
 - 修订后的完整 Strict 为 301/301，四个 R66/R67 定向用例加 C06 为 5/5。补充跑 60 帧 FSR Off Demo，省略磁盘 PSO 目录和配置路径，结构化十类错误为零，终帧摘要与基线一致，运行目录未生成 PSO/config 文件。此次样本用于功能与落点验证。 [严格门禁](../../../vicebox/runner/build/boxpcxs_audit_finish_20261209/strict.log) · [定向回归](../../../vicebox/runner/build/boxpcxs_audit_finish_20261209/targeted.log) · [无盘运行](../../../vicebox/runner/build/boxpcxs_audit_finish_20261209/memory-only/host/result.json)
+
+### 2026-12-09 清理复验后启动的正确性修复
+
+- C08 `ResolveSubresourceX`。同一 Scarlett vtable 用例在 `2056a1b` 旧 DLL 上证实异族 host 格式使 `Close` 返回 `S_OK`，录制没有完成 resolve。现用 `RecordFailure` 锁存并在 `Close` 返回 `DXGI_ERROR_UNSUPPORTED`，失败 list 不提交。同族 4× MSAA resolve 提交并逐像素读回，定向用例通过且 Debug Layer 零错误。RGB9E5 格式代换与 GDKX `ResolveSubresourceRegion` 仍按各自契约独立验收。 [旧 DLL 对照](../../../vicebox/runner/build/verify_boxpcxs_cleanup_2056a1b/c08-pre-fix-control.log) · [修复后定向验收](../../../vicebox/runner/build/verify_boxpcxs_cleanup_2056a1b/c08-targeted.log) · [修复后严格门禁](../../../vicebox/runner/build/verify_boxpcxs_cleanup_2056a1b/c08-strict.log)
 
 ## 2. 正确性任务（先于激进性能改动）
 
