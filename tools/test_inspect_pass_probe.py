@@ -23,6 +23,14 @@ SUBMIT = ("gbuffer-submit present=8722 snap=0 submit-scene=84 submit-present=872
           "token=17441 matched=1 fence=0xC1 value=45027")
 
 
+READBACK_V2 = "present-readback-schema=2"
+
+
+def v2_plane(row, plane):
+    token = 17441 if plane == 0 else 0
+    return f"{row} {READBACK_V2} scene=84 queue=0xB1 scene-token={token}"
+
+
 class ProbeEvidence(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()
@@ -118,6 +126,17 @@ class ProbeEvidence(unittest.TestCase):
         chain = self.report(base, side, True)["frame_chain"]
         self.assertTrue(chain["complete"], chain)
         self.assertEqual((chain["gbuffer_seqs"], chain["external_seqs"], chain["planes"]), ([0], [1], [0, 1, 2]))
+        self.assertEqual(chain["scene_token_source"], "legacy-input0-assumption")
+
+        # A full chain must also prove current P1 provenance, unlike external-only mode.
+        v2_side = (PRESENT.replace("tokens=0/17441", "tokens=19312/17441") + " " + READBACK_V2,
+                   RECORD, SUBMIT, *(v2_plane(p, i) for i, p in enumerate(planes)))
+        v2_chain = self.report(base, v2_side, True)["frame_chain"]
+        self.assertTrue(v2_chain["complete"], v2_chain)
+        self.assertEqual((v2_chain["scene_token"], v2_chain["scene_token_source"]), (17441, "presenter-p0"))
+        wrong_p1 = (*v2_side[:4], v2_side[4].replace("0xB1", "0xB2"), v2_side[5])
+        self.assertFalse(self.report(base, wrong_p1, True)["frame_chain"]["complete"])
+
         for probes in ((COLOR, DEPTH, META), base[1:], (*base[:4], after.replace("0xEB", "0xEA"), post),
                        (*base[:4], post, after.replace("seq=1", "seq=2"), post.replace("seq=1", "seq=2"))):
             self.assertFalse(self.report(probes, side, True)["frame_chain"]["complete"])
@@ -137,7 +156,7 @@ class ProbeEvidence(unittest.TestCase):
         self.assertFalse(self.report(base, side, True)["frame_chain"]["complete"])
 
 
-    def test_interval_tagged_external_pair_needs_no_gbuffer_and_does_not_join_preview_ordinal(self):
+    def interval_external_sidecars(self):
         data = bytearray(54 + 64 * 3 * 36)
         struct.pack_into("<2sIIIIiiHHI", data, 0, b"BM", len(data), 0, 54, 40, 64, -36, 1, 24, 0)
         post = (META.replace("seq=0", "schema=2 scene=84 seq=10")
@@ -153,6 +172,10 @@ class ProbeEvidence(unittest.TestCase):
             (self.root / f"frame_000084_p{i}.bmp").write_bytes(data)
             planes.append(f"present-readback present=8722 plane={i} size=320x180 saved=1 "
                           f"expectedBytes={len(data)} writtenBytes={len(data)} actualBytes={len(data)} status=ok")
+        return (post, outgoing, incoming), planes
+
+    def test_interval_tagged_external_pair_needs_no_gbuffer_and_does_not_join_preview_ordinal(self):
+        (post, outgoing, incoming), planes = self.interval_external_sidecars()
         confirmed = PRESENT.replace("tokens=0/17441", "tokens=17441/0")
         report = self.report((post, outgoing, incoming), (confirmed, *planes), require_external_pair=True)
         self.assertEqual(report["scene_3d_ordinal"], 84)
@@ -160,6 +183,7 @@ class ProbeEvidence(unittest.TestCase):
         self.assertTrue(report["frame_chain"]["complete"], report)
         self.assertEqual(report["frame_chain"]["external_seqs"], [10])
         self.assertEqual(report["frame_chain"]["planes"], [0, 2])
+        self.assertEqual(report["frame_chain"]["scene_token_source"], "legacy-input0-assumption")
         self.assertEqual(report["probes"][0]["targets"][0]["file"], "pass_f0084_p8722_s10_fsr_out.bmp")
         old_preview = report["frame_chain"]["plane_previews"][2]
         self.assertIsNone(old_preview["presenter_output_color_space"])
@@ -199,10 +223,51 @@ class ProbeEvidence(unittest.TestCase):
                                          require_external_pair=True)["frame_chain"]["complete"])
         # A valid legacy name or the generic native preview must not rescue a
         # missing bitmap with the interval explicitly required by schema 2.
-        (self.root / "pass_f0084_s10_fsr_out.bmp").write_bytes(data)
-        (self.root / "pass_f0084_p8722_s10_fsr_out.bmp").unlink()
+        exact_output = self.root / "pass_f0084_p8722_s10_fsr_out.bmp"
+        (self.root / "pass_f0084_s10_fsr_out.bmp").write_bytes(exact_output.read_bytes())
+        exact_output.unlink()
         self.assertFalse(self.report((post, incoming, outgoing), (confirmed, *planes),
                                      require_external_pair=True)["frame_chain"]["complete"])
+
+    def test_present_p0_v2_requires_matching_queue_scene_interval_and_unique_schema(self):
+        probes, planes = self.interval_external_sidecars()
+        old = PRESENT.replace("tokens=0/17441", "tokens=19312/17441")
+        confirm = f"{old} {READBACK_V2}"
+        p0, p2 = (v2_plane(plane, index) for index, plane in zip((0, 2), planes))
+
+        def chain(confirmation=confirm, first=p0, output=p2, *, probe_rows=probes):
+            return self.report(probe_rows, (confirmation, first, output), require_external_pair=True)["frame_chain"]
+
+        result = chain()
+        self.assertTrue(result["complete"], result)
+        self.assertEqual((result["scene_token"], result["scene_token_source"]), (17441, "presenter-p0"))
+        a_only = tuple(r.replace("token=17441", "token=19312") for r in probes)
+        self.assertFalse(chain(probe_rows=a_only)["complete"])
+        self.assertFalse(chain(confirmation=old, first=planes[0], output=planes[1])["complete"])
+        self.assertTrue(self.report(probes, (old, *planes))["probes"][0]["present_matched"])
+
+        for name, values in {
+            "p0 queue mismatch": {"first": p0.replace("0xB1", "0xB2")},
+            "p2 queue mismatch": {"output": p2.replace("0xB1", "0xB2")},
+            "p0 different scene": {"first": p0.replace("scene=84", "scene=85")},
+            "p0 different interval": {"first": p0.replace("present=8722", "present=8723")},
+            "p0 nonmember token": {"first": p0.replace("scene-token=17441", "scene-token=17442")},
+            "p0 zero token": {"first": p0.replace("scene-token=17441", "scene-token=0")},
+            "p0 noncanonical token": {"first": p0.replace("scene-token=17441", "scene-token=17_441")},
+            "p0 duplicate token": {"first": f"{p0.replace('scene-token=17441', 'scene-token=19312')} scene-token=17441"},
+            "p0 unassignable interval": {"first": p0.replace("present=8722", "present=?")},
+            "old p0 plus new p2": {"first": planes[0]},
+            "old all planes plus new confirmation": {"first": planes[0], "output": planes[1]},
+            "bare p0 schema marker": {"first": p0.replace(READBACK_V2, "present-readback-schema")},
+            "unsupported p0 schema": {"first": p0.replace(READBACK_V2, "present-readback-schema=3")},
+            "old confirmation plus new planes": {"confirmation": old},
+            "duplicate confirmation queue": {"confirmation": f"{confirm.replace('queue=00B1', 'queue=00B2')} queue=00B1"},
+            "nonzero successful status": {"confirmation": confirm.replace("hr=0x00000000", "hr=0x087A0001")},
+        }.items():
+            with self.subTest(name=name):
+                self.assertFalse(chain(**values)["complete"])
+        self.assertFalse(self.report(probes, (confirm, p0, p0, p2), require_external_pair=True)
+                         ["frame_chain"]["complete"])
 
 
 if __name__ == "__main__":

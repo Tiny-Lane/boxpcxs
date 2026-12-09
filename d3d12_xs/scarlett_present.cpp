@@ -306,12 +306,17 @@ HRESULT ScarlettPresenter::Present(
     const wchar_t* selectedDir = selectedFrame.present
         ? (gbufferSelected ? ScarlettGbufferCapture::OutputDir() : ScarlettPassProbeCapture::OutputDir())
         : nullptr;
+    const present_capture_detail::SelectedPresentReadback selectedReadback{
+        selectedFrame.present, reinterpret_cast<uintptr_t>(queue), 0ull};
     if (selectedDir) {
+        // Readback P0 follows the actual composed order, not the input token order.
+        auto selectedP0 = selectedReadback;
+        if (source0 && activePlanes) selectedP0.sceneToken = activePlanes[0].token;
         slot.captures[0].Record(device_.Get(), commands, source0, desiredSrcState, selectedFrame.scene, 0u,
-                                selectedDir, selectedFrame.present);
+                                selectedDir, selectedP0);
         if (useCompose) {
             slot.captures[1].Record(device_.Get(), commands, source1, desiredSrcState, selectedFrame.scene, 1u,
-                                    selectedDir, selectedFrame.present);
+                                    selectedDir, selectedReadback);
         }
     } else if (captureFrame) {
         slot.captures[0].Record(device_.Get(), commands, source0, desiredSrcState, diagnostic3dCount_, 0);
@@ -355,7 +360,7 @@ HRESULT ScarlettPresenter::Present(
     }
     if (selectedDir) {
         slot.captures[2].Record(device_.Get(), commands, backbuffer.Get(), currentState, selectedFrame.scene, 2u,
-                                selectedDir, selectedFrame.present,
+                                selectedDir, selectedReadback,
                                 static_cast<UINT>(swapchainColorSpace_), swapchainHdrActive_);
     } else if (captureFrame) {
         slot.captures[2].Record(device_.Get(), commands, backbuffer.Get(), currentState, diagnostic3dCount_, 2u);

@@ -35,6 +35,15 @@ struct ScarlettCaptureFrame {
 
 namespace present_capture_detail {
 
+inline constexpr UINT kSelectedPresentReadbackSchema = 2u;
+
+struct SelectedPresentReadback {
+    UINT64 present = 0ull;
+    // Same-process diagnostic identity of the native queue that records the copy. Never dereferenced.
+    uintptr_t queue = 0u;
+    UINT64 sceneToken = 0ull;
+};
+
 inline void WriteCaptureEvent(const wchar_t* directory, UINT frame, const char* format, ...) noexcept
 {
     wchar_t path[560]{};
@@ -248,7 +257,7 @@ struct ScarlettPresentCapture {
     UINT frame = 0;
     UINT plane = 0;
     const wchar_t* outputDir = nullptr; // Process-lifetime capture configuration.
-    UINT64 selectedPresent = 0ull;
+    present_capture_detail::SelectedPresentReadback selected{};
     // Output route recorded with the P2 copy, not queried after GPU retirement.
     // This is presenter state, not proof of the display's applied color space.
     UINT presenterOutputColorSpace = UINT_MAX;
@@ -292,7 +301,8 @@ struct ScarlettPresentCapture {
     bool Record(ID3D12Device* device, ID3D12GraphicsCommandList& list,
                 ID3D12Resource* source, D3D12_RESOURCE_STATES state,
                 UINT frameIndex, UINT planeIndex,
-                const wchar_t* selectedDir = nullptr, UINT64 presentIndex = 0ull,
+                const wchar_t* selectedDir = nullptr,
+                present_capture_detail::SelectedPresentReadback identity = {},
                 UINT outputColorSpace = UINT_MAX, bool hdrRoute = false) noexcept {
         if (!source || (!selectedDir && !Directory())) return false;
         const auto d = source->GetDesc();
@@ -300,7 +310,7 @@ struct ScarlettPresentCapture {
             if (selectedDir) {
                 present_capture_detail::WriteCaptureEvent(selectedDir, frameIndex,
                     "present-record present=%llu plane=%u reason=%s size=%llux%u format=%u hr=0x%08lX",
-                    presentIndex, planeIndex, reason, d.Width, d.Height,
+                    identity.present, planeIndex, reason, d.Width, d.Height,
                     static_cast<UINT>(d.Format), static_cast<DWORD>(hr));
             }
             return false;
@@ -351,7 +361,7 @@ struct ScarlettPresentCapture {
         frame = frameIndex;
         plane = planeIndex;
         outputDir = selectedDir ? selectedDir : Directory();
-        selectedPresent = presentIndex;
+        selected = identity;
         presenterOutputColorSpace = plane == 2u ? outputColorSpace : UINT_MAX;
         presenterHdrRoute = presenterOutputColorSpace != UINT_MAX && hdrRoute;
         pending = true;
@@ -366,9 +376,12 @@ struct ScarlettPresentCapture {
         D3D12_RANGE range{0, static_cast<SIZE_T>(bytes)};
         void* mapped = nullptr;
         if (FAILED(buffer->Map(0, &range, &mapped)) || !mapped) {
-            if (selectedPresent) {
+            if (selected.present) {
                 present_capture_detail::WriteCaptureEvent(outputDir, frame,
-                    "present-readback present=%llu plane=%u map-failed", selectedPresent, plane);
+                    "present-readback present=%llu plane=%u map-failed "
+                    "present-readback-schema=%u scene=%u queue=0x%llx scene-token=%llu",
+                    selected.present, plane, present_capture_detail::kSelectedPresentReadbackSchema, frame,
+                    static_cast<unsigned long long>(selected.queue), selected.sceneToken);
             }
             buffer.Reset();
             bytes = 0;
@@ -379,8 +392,8 @@ struct ScarlettPresentCapture {
         const UINT oh = (std::max)(1u, static_cast<UINT>((UINT64{h} * ow) / (std::max)(w, 1u)));
         const UINT rowStride = (ow * 3u + 3u) & ~3u;
         wchar_t path[560]{};
-        const int n = selectedPresent
-            ? swprintf_s(path, L"%ls\\scene_f%04u_p%llu_color%u.bmp", outputDir, frame, selectedPresent, plane)
+        const int n = selected.present
+            ? swprintf_s(path, L"%ls\\scene_f%04u_p%llu_color%u.bmp", outputDir, frame, selected.present, plane)
             : swprintf_s(path, L"%ls\\frame_%06u_p%u.bmp", outputDir, frame, plane);
         uint64_t black = 0, white = 0, alphaZero = 0, alphaFull = 0, zeroAlphaRgb = 0, nonFinite = 0;
         uint64_t sums[4]{};
@@ -454,16 +467,19 @@ struct ScarlettPresentCapture {
         const auto artifact = present_capture_detail::WriteTopDownBmp24(
             n > 0 ? path : nullptr, ow, oh, bgrBuf.empty() ? nullptr : bgrBuf.data(), rowStride);
         const bool saved = artifact.Saved();
-        if (selectedPresent) {
+        if (selected.present) {
             present_capture_detail::WriteCaptureEvent(outputDir, frame,
                 "present-readback present=%llu plane=%u size=%ux%u format=%u saved=%u max=%u,%u,%u nonFinite=%llu "
                 "expectedBytes=%llu writtenBytes=%llu actualBytes=%llu status=%s "
-                "preview=%ux%u preview-encoding=rgb8-preview presenter-output-cs=%u presenter-hdr-route=%u",
-                selectedPresent, plane, w, h, static_cast<UINT>(format), saved ? 1u : 0u,
+                "preview=%ux%u preview-encoding=rgb8-preview presenter-output-cs=%u presenter-hdr-route=%u "
+                "present-readback-schema=%u scene=%u queue=0x%llx scene-token=%llu",
+                selected.present, plane, w, h, static_cast<UINT>(format), saved ? 1u : 0u,
                 static_cast<UINT>(maxRgb[0]), static_cast<UINT>(maxRgb[1]), static_cast<UINT>(maxRgb[2]),
                 static_cast<unsigned long long>(nonFinite),
                 artifact.expected, artifact.written, artifact.actual, artifact.status,
-                ow, oh, presenterOutputColorSpace, presenterHdrRoute ? 1u : 0u);
+                ow, oh, presenterOutputColorSpace, presenterHdrRoute ? 1u : 0u,
+                present_capture_detail::kSelectedPresentReadbackSchema, frame,
+                static_cast<unsigned long long>(selected.queue), selected.sceneToken);
         }
         const D3D12_RANGE noWrite{0, 0};
         buffer->Unmap(0, &noWrite);
@@ -1008,11 +1024,11 @@ struct ScarlettGbufferCapture final {
         present_capture_detail::WriteCaptureEvent(OutputDir(), frame.scene,
             "present present=%llu confirmed-scene=%u confirmed-present=%llu queue=%p tokens=%llu/%llu hr=0x%08lX "
             "bindings=%u small-extent=%u fewer-than-two-targets=%u missing-attachments=%u unsupported-view=%u "
-            "frame-changed=%u invalid-list=%u",
+            "frame-changed=%u invalid-list=%u present-readback-schema=%u",
             frame.present, confirmed.scene, confirmed.present, static_cast<void*>(queue),
             plane0Token, plane1Token, static_cast<DWORD>(hr), counts.bindings.load(), counts.smallExtent.load(),
             counts.tooFewTargets.load(), counts.missingTargets.load(), counts.unsupportedView.load(),
-            counts.changedFrame.load(), counts.invalidList.load());
+            counts.changedFrame.load(), counts.invalidList.load(), present_capture_detail::kSelectedPresentReadbackSchema);
         for (const auto& snapshot : submitted) {
             if (!snapshot) continue;
             const auto* const lease = static_cast<const Lease*>(snapshot.Get());
@@ -1351,9 +1367,10 @@ struct ScarlettPassProbeCapture final {
     static void RecordPresent(ScarlettCaptureFrame frame, ScarlettCaptureFrame confirmed,
         ID3D12CommandQueue* queue, UINT64 plane0Token, UINT64 plane1Token, HRESULT hr) noexcept {
         present_capture_detail::WriteCaptureEvent(OutputDir(), frame.scene,
-            "present present=%llu confirmed-scene=%u confirmed-present=%llu queue=%p tokens=%llu/%llu hr=0x%08lX",
+            "present present=%llu confirmed-scene=%u confirmed-present=%llu queue=%p tokens=%llu/%llu hr=0x%08lX "
+            "present-readback-schema=%u",
             frame.present, confirmed.scene, confirmed.present, static_cast<void*>(queue),
-            plane0Token, plane1Token, static_cast<DWORD>(hr));
+            plane0Token, plane1Token, static_cast<DWORD>(hr), present_capture_detail::kSelectedPresentReadbackSchema);
     }
 
     static void WriteProbeLine(const wchar_t* directory, UINT scene, const char* fmt, ...) noexcept {

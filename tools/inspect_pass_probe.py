@@ -9,6 +9,8 @@ or --require-frame-chain for G-buffer, the pair and all three Present planes.
 The scene, PresentX interval and recording slot are different counters. The
 presenter's frame_NNNNNN_pN.bmp or the displayed HUD do not prove this join.
 Both external readbacks are taken after the operation; neither proves FSR mode.
+The presenter's actual first (P0) token can differ from the title's input order.
+For an untagged old capture, any input-0 association is labeled as an assumption.
 """
 
 import argparse
@@ -28,17 +30,37 @@ PROBE_SCHEMA = "2"
 SLOTS = {"command-list-close": range(10), "external-upscale-post": range(10, 12)}
 
 
-def rows(path, names):
+PRESENT_SCHEMA_FIELD = "present-readback-schema"
+PRESENT_SCHEMA = "2"
+PRESENT_READBACK_IDENTITY = {PRESENT_SCHEMA_FIELD, "scene", "queue", "scene-token"}
+PRESENT_CHAIN_FIELDS = {
+    "present": {PRESENT_SCHEMA_FIELD, "present", "confirmed-scene", "confirmed-present", "queue", "tokens", "hr"},
+    "present-readback": PRESENT_READBACK_IDENTITY | {"present", "plane", "saved", "status", "size",
+                                                      "preview", "expectedBytes", "actualBytes", "writtenBytes"},
+}
+
+
+def rows(path, names, strict_present=False):
     if not path.is_file():
         return
     with path.open(encoding="utf-8-sig", errors="replace") as stream:
         for line in stream:
             first, _, rest = line.strip().partition(" ")
             name = "target" if first.startswith("seq=") else first
-            if name in names:
-                yield name, dict(item.split("=", 1) for item in
-                                 ((first + " " + rest) if name == "target" else rest).split()
-                                 if "=" in item)
+            if name not in names:
+                continue
+            fields, duplicates = {}, set()
+            strict_keys = PRESENT_CHAIN_FIELDS.get(name, ()) if strict_present else ()
+            for item in ((first + " " + rest) if name == "target" else rest).split():
+                key, separator, value = item.partition("=")
+                if key in strict_keys and key in fields:
+                    duplicates.add(key)
+                # A bare identity marker is malformed, not evidence of a legacy row.
+                if separator or key in strict_keys:
+                    fields[key] = value
+            if strict_keys:
+                fields["_strict_duplicates"] = duplicates
+            yield name, fields
 
 
 def number(row, key, base=10):
@@ -124,19 +146,87 @@ def gbuffer_snapshot(meta, present, captures, targets):
     return matches[0] if len(matches) == 1 else None
 
 
+def identity_number(row, key, base=10):
+    value = row.get(key, "")
+    digits = value[2:] if base == 16 and value[:2].lower() == "0x" else value
+    alphabet = "0123456789abcdefABCDEF" if base == 16 else "0123456789"
+    return number(row, key, base) if digits and all(c in alphabet for c in digits) else None
+
+
+def scene_token_from_readbacks(scene, present, confirmation, rows, p0):
+    if (not present or confirmation.get("_strict_duplicates") or
+            identity_number(confirmation, "hr", 16) != 0 or
+            identity_number(confirmation, "present") != present or
+            identity_number(confirmation, "confirmed-scene") != scene or
+            not (queue := identity_number(confirmation, "queue", 16))):
+        return None, "unconfirmed-present"
+    if any(not identity_number(r, "present") or identity_number(r, "plane") not in (0, 1, 2) or
+           (r["_strict_duplicates"] & {"present", "plane"}) for r in rows):
+        return None, "unassignable-present-readback"
+    inputs = confirmation.get("tokens", "").split("/")
+    tokens = [identity_number({"token": raw}, "token") for raw in inputs]
+    if len(tokens) != 2 or None in tokens:
+        return None, "invalid-confirmation-tokens"
+    new_schema = PRESENT_SCHEMA_FIELD in confirmation or any(PRESENT_READBACK_IDENTITY & r.keys() for r in rows)
+    if new_schema:
+        if confirmation.get(PRESENT_SCHEMA_FIELD) != PRESENT_SCHEMA:
+            return None, "invalid-present-readback-schema"
+        for r in rows:
+            if identity_number(r, "present") != present:
+                continue
+            token = identity_number(r, "scene-token")
+            is_p0 = identity_number(r, "plane") == 0
+            valid_token = bool(token) and token in tokens if is_p0 else token == 0
+            if (r["_strict_duplicates"] or r.get(PRESENT_SCHEMA_FIELD) != PRESENT_SCHEMA or
+                    identity_number(r, "scene") != scene or identity_number(r, "queue", 16) != queue or
+                    not valid_token):
+                return None, "invalid-present-readback-identity"
+        if p0 is not None:
+            return identity_number(p0, "scene-token"), "presenter-p0"
+    elif p0 is not None and tokens[0] and tokens[1] in (0, tokens[0]):
+        # No explicit host role in genuine old artifacts. Do not guess when
+        # two distinct nonzero input tokens could name different planes.
+        return tokens[0], "legacy-input0-assumption"
+    return None, "missing-present-p0" if p0 is None else "legacy-role-unproven"
+
+
 def frame_chain(directory, scene, captures, probes, stamps, require_gbuffer=True):
     issues = []
     if any(not p["present_matched"] for p in probes):
         issues.append("capture includes unattributable probe records")
     confirmations = captures["present"]
-    present = number(confirmations[0], "confirmed-present") if len(confirmations) == 1 else None
-    try:
-        # The first plane is the scene; matching only an overlay token is not enough.
-        scene_token, _ = map(int, confirmations[0]["tokens"].split("/"))
-    except (IndexError, KeyError, ValueError):
-        scene_token = 0
+    confirmation = confirmations[0] if len(confirmations) == 1 else {}
+    present = identity_number(confirmation, "confirmed-present")
     gbuffer, external, planes = [], [], []
     plane_previews = {}
+    readbacks = captures["present-readback"]
+    p0 = None
+    for plane in (range(3) if require_gbuffer else (0, 2)):
+        records = [r for r in readbacks
+                   if present and identity_number(r, "present") == present and identity_number(r, "plane") == plane]
+        if len(records) == 1:
+            r = records[0]
+            size = identity_number(r, "expectedBytes")
+            if (not r["_strict_duplicates"] and r.get("saved") == "1" and r.get("status") == "ok" and size
+                    and size == identity_number(r, "actualBytes") == identity_number(r, "writtenBytes")
+                    and bitmap_ok(directory / f"scene_f{scene:04}_p{present}_color{plane}.bmp",
+                                  r.get("size", ""), size, strict_width=True, preview_size=r.get("preview"))):
+                planes.append(plane)
+                if plane == 0:
+                    p0 = r
+                cs, hdr_route = number(r, "presenter-output-cs"), number(r, "presenter-hdr-route")
+                known = plane == 2 and cs is not None and cs < 0xFFFFFFFF and hdr_route in (0, 1)
+                plane_previews[plane] = {
+                    "size": r.get("preview"), "encoding": r.get("preview-encoding"),
+                    "resource_format": number(r, "format"),
+                    "presenter_output_color_space": cs if known else None,
+                    "presenter_hdr_route": bool(hdr_route) if known else None,
+                }
+                continue
+        issues.append(f"missing, ambiguous or incomplete confirmed Present plane: {plane}")
+    scene_token, scene_token_source = scene_token_from_readbacks(scene, present, confirmation, readbacks, p0)
+    if scene_token is None:
+        issues.append(f"no evidenced Present P0 scene token: {scene_token_source}")
     for p in probes:
         stamp = stamps.get((p["seq"], p["present"]), {})
         if (not p["present_matched"] or not present or p["present"] != present
@@ -156,30 +246,10 @@ def frame_chain(directory, scene, captures, probes, stamps, require_gbuffer=True
         issues.append("no matched scene-token G-buffer close with both color and depth")
     if not external:
         issues.append("no single scene-token external-upscale record with distinct input and output")
-    for plane in (range(3) if require_gbuffer else (0, 2)):
-        records = [r for r in captures["present-readback"]
-                   if present and number(r, "present") == present and number(r, "plane") == plane]
-        if len(records) == 1:
-            r = records[0]
-            size = number(r, "expectedBytes")
-            if (r.get("saved") == "1" and r.get("status") == "ok" and size
-                    and size == number(r, "actualBytes") == number(r, "writtenBytes")
-                    and bitmap_ok(directory / f"scene_f{scene:04}_p{present}_color{plane}.bmp",
-                                  r.get("size", ""), size, strict_width=True, preview_size=r.get("preview"))):
-                planes.append(plane)
-                cs, hdr_route = number(r, "presenter-output-cs"), number(r, "presenter-hdr-route")
-                known = plane == 2 and cs is not None and cs < 0xFFFFFFFF and hdr_route in (0, 1)
-                plane_previews[plane] = {
-                    "size": r.get("preview"), "encoding": r.get("preview-encoding"),
-                    "resource_format": number(r, "format"),
-                    "presenter_output_color_space": cs if known else None,
-                    "presenter_hdr_route": bool(hdr_route) if known else None,
-                }
-                continue
-        issues.append(f"missing, ambiguous or incomplete confirmed Present plane: {plane}")
     return {"complete": not issues, "present": present, "presentx_interval": present,
             "gbuffer_seqs": gbuffer, "external_seqs": external,
-            "planes": planes, "plane_previews": plane_previews, "issues": issues,
+            "planes": planes, "plane_previews": plane_previews,
+            "scene_token": scene_token, "scene_token_source": scene_token_source, "issues": issues,
             "coverage": "Same-interval evidence; BMPs are previews and presenter color tags are not display calibration. "
                         "Not pass order, shader dataflow, camera identity, "
                         "FSR mode, or GI/exposure correctness; verify those separately."}
@@ -193,7 +263,7 @@ def inspect(directory, scene, require_frame_chain=False, require_external_pair=F
     names = {"present", "gbuffer-record", "gbuffer-submit"}
     if check_chain:
         names.add("present-readback")
-    for name, r in rows(directory / f"capture_f{scene:04}.txt", names):
+    for name, r in rows(directory / f"capture_f{scene:04}.txt", names, strict_present=check_chain):
         captures[name].append(r)
     for name, r in rows(directory / f"pass_probe_f{scene:04}.txt", {"probe-retire", "target"}):
         seq, present = number(r, "seq"), number(r, "present")
