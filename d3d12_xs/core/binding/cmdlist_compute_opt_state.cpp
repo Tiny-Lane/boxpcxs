@@ -595,16 +595,34 @@ void ScanTableAliasAccessInto(
             publishedGap->hasPublicationToken = unresolved.hasToken;
         }
         const auto& publishedSummary = lease->ResourceAccessSummary();
+        // Both PublishedUavBindings and uavEntries are in ascending slot
+        // order, so one forward cursor matches in O(B+U) like the deferred
+        // GPU-write collector in uma_buffer_refresh_state.cpp. If the
+        // binding order ever breaks the contract, or a slot no longer fits
+        // the uint16 stored slot, the cursor is disabled for the remainder
+        // and appendUavWrite re-parses the view instead of reusing facts.
+        size_t storedIdx = 0u;
+        UINT prevBindingSlot = 0u;
+        bool cursorValid = publishedSummary != nullptr;
         for (const auto& binding : lease->PublishedUavBindings()) {
             // Prefix reuse can expose fewer descriptors than the lease owns.
             if (binding.slot >= tableCount) break;
             const UavAccessEntry* storedFacts = nullptr;
-            if (publishedSummary) {
-                for (const auto& entry : publishedSummary->uavEntries) {
-                    if (entry.relativeSlot == static_cast<uint16_t>(binding.slot) &&
-                        entry.resource == binding.resource) {
-                        storedFacts = &entry;
-                        break;
+            if (cursorValid) {
+                if (binding.slot < prevBindingSlot || binding.slot > 0xFFFFu) {
+                    cursorValid = false;
+                } else {
+                    prevBindingSlot = binding.slot;
+                    const auto& storedEntries = publishedSummary->uavEntries;
+                    const uint16_t wantSlot = static_cast<uint16_t>(binding.slot);
+                    while (storedIdx < storedEntries.size() &&
+                           storedEntries[storedIdx].relativeSlot < wantSlot) {
+                        ++storedIdx;
+                    }
+                    if (storedIdx < storedEntries.size() &&
+                        storedEntries[storedIdx].relativeSlot == wantSlot &&
+                        storedEntries[storedIdx].resource == binding.resource) {
+                        storedFacts = &storedEntries[storedIdx];
                     }
                 }
             }
