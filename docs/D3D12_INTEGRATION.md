@@ -158,6 +158,13 @@ registration ends. Externally placed descriptor memory remains caller-owned.
 
 Scarlett wrappers with the same native COM identity share the PSO compiler,
 pipeline library, graphics materializer, prewarm feeders, and HWRT caches.
+
+HWRT records native compacted-size queries for compactable TLASes and BLASes
+that cannot be refit in place. A copy can use the measured size once the build
+recording has been reset or released and its final GPU submission fence has
+completed. Until then, the allocation uses the source capacity. The build and
+copy recordings retain their acceleration structures and dependencies through
+GPU retirement. Guest postbuild size writes continue to use the existing ABI.
 Releasing one wrapper leaves its siblings' native cache state usable. The
 last wrapper drains the shared state before a new owner can take over the
 same native identity. Menu prewarm completion notifications carry the

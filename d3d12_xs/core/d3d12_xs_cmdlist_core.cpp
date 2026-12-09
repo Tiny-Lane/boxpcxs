@@ -429,11 +429,14 @@ void TrackRecordedSideSubmission(const ScarlettCommandList* list,
                                  ID3D12Fence* fence, UINT64 value,
                                  ID3D12CommandQueue* queue, UINT64 frameToken) noexcept
 {
-    if (const auto* side = FindSideState(list); side && side->activeQueryLease) {
-        auto* lease = static_cast<CmdListGpuActiveLease*>(side->activeQueryLease.Get());
-        if (lease->resolved) {
-            if (lease->retirementFence.Get() != fence) lease->retirementFence = fence;
-            lease->retirementValue = value;
+    if (const auto* side = FindSideState(list)) {
+        for (const auto& batch : side->hwrtCompactionReadbacks) hwrt::StampCompactionReadback(batch, fence, value);
+        if (side->activeQueryLease) {
+            auto* lease = static_cast<CmdListGpuActiveLease*>(side->activeQueryLease.Get());
+            if (lease->resolved) {
+                if (lease->retirementFence.Get() != fence) lease->retirementFence = fence;
+                lease->retirementValue = value;
+            }
         }
     }
     if (list && list->gpuPassProfileLease) {
@@ -1840,6 +1843,8 @@ HRESULT ResetCommandListWithInitialState(
         side->activeQueryLease.Reset();
         ClearPendingBarriersDiscard(side);
         side->placedBufferReadbacks.clear();
+        for (const auto& batch : side->hwrtCompactionReadbacks) hwrt::RetireCompactionReadback(batch);
+        ClearVectorCapped(side->hwrtCompactionReadbacks, 64u);
         side->retainedQueryHeaps.clear();
         ClearVectorCapped(side->retainedClearLeases, 256u);
         ClearVectorCapped(side->recordedValueWaits, 64u);
@@ -2400,6 +2405,7 @@ HRESULT SealValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& sid
         prefixSide->recordedValueWaits.swap(side.recordedValueWaits);
         prefixSide->recordedValueWrites.swap(side.recordedValueWrites);
         prefixSide->placedBufferReadbacks.swap(side.placedBufferReadbacks);
+        prefixSide->hwrtCompactionReadbacks.swap(side.hwrtCompactionReadbacks);
         prefixSide->retainedQueryHeaps.swap(side.retainedQueryHeaps);
         prefixSide->retainedClearLeases.swap(side.retainedClearLeases);
         prefixSide->activeQueryLease = std::move(side.activeQueryLease);

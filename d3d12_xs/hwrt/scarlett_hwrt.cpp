@@ -1,6 +1,7 @@
 #include "scarlett_hwrt.h"
 
 #include "../core/binding/root_buffer_range.h"
+#include "../core/cmdlist/cmdlist_core_internal.h"
 #include "../core/d3d12_xs_internal.h"
 #include "../core/uma/uma_buffer_refresh.h"
 #include "../memory/scarlett_resource_pool_core.h"
@@ -34,6 +35,68 @@
 #include <vector>
 
 namespace pc_compat::hwrt {
+
+// Read the final execution's postbuild results only after both GPU completion
+// and recording retirement. A replay can rebuild the same GPU address with a
+// different native layout even when the input geometry has not changed.
+struct CompactionReadbackBatch {
+    explicit CompactionReadbackBatch(size_t capacity) : sizes(capacity) {}
+
+    uint64_t GetSize(size_t index) noexcept
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!retired) return 0ull;
+        ResolveLocked();
+        return sizes[index];
+    }
+
+    void ResolveLocked() noexcept
+    {
+        if (!readback || !fence || !fenceValue || !count) return;
+        const uint64_t completed = fence->GetCompletedValue();
+        if (completed < fenceValue) return;
+        if (completed != UINT64_MAX) {
+            const D3D12_RANGE read{offset, offset + count * sizeof(uint64_t)};
+            void* data = nullptr;
+            if (SUCCEEDED(readback->Map(0u, &read, &data)) && data) {
+                std::memcpy(sizes.data(), static_cast<std::byte*>(data) + offset,
+                    count * sizeof(uint64_t));
+                const D3D12_RANGE noWrite{};
+                readback->Unmap(0u, &noWrite);
+            }
+        }
+        readback.Reset();
+        fence.Reset();
+    }
+
+    std::mutex mutex;
+    Microsoft::WRL::ComPtr<ID3D12Resource> readback;
+    Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+    uint64_t fenceValue = 0ull;
+    uint64_t offset = 0ull;
+    size_t count = 0u;
+    std::vector<uint64_t> sizes;
+    bool retired = false;
+};
+
+void StampCompactionReadback(const std::shared_ptr<CompactionReadbackBatch>& batch,
+    ID3D12Fence* fence, uint64_t value) noexcept
+{
+    std::lock_guard<std::mutex> lock(batch->mutex);
+    // Replace the previous point even on a failed fence handoff. An older
+    // execution's marker cannot establish the newest native write completed.
+    batch->fence = fence;
+    batch->fenceValue = value;
+}
+
+void RetireCompactionReadback(const std::shared_ptr<CompactionReadbackBatch>& batch) noexcept
+{
+    std::lock_guard<std::mutex> lock(batch->mutex);
+    batch->retired = true;
+    batch->ResolveLocked();
+    if (!batch->fenceValue) batch->readback.Reset();
+}
+
 namespace {
 
 using Microsoft::WRL::ComPtr;
@@ -1166,6 +1229,8 @@ struct HostAsEntry final : Microsoft::WRL::RuntimeClass<
     bool isTlas = false;
     bool allowUpdate = false;
     bool allowCompaction = false;
+    std::shared_ptr<CompactionReadbackBatch> compactionReadback;
+    size_t compactionSlot = 0u;
     uint32_t geomCount = 0u;
     uint32_t instanceCount = 0u;
     std::atomic<uint64_t> lastTouchedFrame{0ull};
@@ -1702,17 +1767,23 @@ public:
             ? TlasTitleBinding::Capture(scList->resourceRegistry, destVa)
             : TlasTitleBinding{};
 
-        // Static non-updatable BLASes can be shared directly or cloned cleanly;
-        // allocate a dedicated host copy when COMPACT or updatable.
-        const auto copyMode = (mode == 1u && srcEntry->allowCompaction)
+        const bool compact = mode == 1u && srcEntry->allowCompaction;
+        const auto copyMode = compact
             ? D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT
             : D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE;
+        uint64_t dstBytes = srcEntry->sizeBytes;
+        if (compact && srcEntry->compactionReadback) {
+            const uint64_t measured = srcEntry->compactionReadback->GetSize(srcEntry->compactionSlot);
+            if (measured && measured <= dstBytes) {
+                dstBytes = AlignUp256(measured);
+            }
+        }
 
         ComPtr<ID3D12Resource> dstRes;
         std::shared_ptr<pc_compat::memory::AsSlabPool::Lease> dstLease;
         D3D12_GPU_VIRTUAL_ADDRESS dstGpuVa = 0ull;
         if (!srcEntry->isTlas) {
-            if (!AllocateBlasLease(dev.Get(), srcEntry->sizeBytes, dstLease) || !dstLease || !dstLease->Resource()) {
+            if (!AllocateBlasLease(dev.Get(), dstBytes, dstLease) || !dstLease || !dstLease->Resource()) {
                 // Only a non-updatable BLAS can stand in for an independent
                 // clone. A later in-place refit must not mutate a copied BLAS.
                 if (!srcEntry->allowUpdate) {
@@ -1724,7 +1795,7 @@ public:
             dstRes = dstLease->ResourceComPtr();
             dstGpuVa = dstLease->GpuVa();
         } else {
-            if (FAILED(CreateTlasBuffer(dev.Get(), srcEntry->sizeBytes, dstRes)) || !dstRes) {
+            if (FAILED(CreateTlasBuffer(dev.Get(), dstBytes, dstRes)) || !dstRes) {
                 std::unique_lock<std::shared_mutex> lock(asMutex_);
                 StoreAsLocked(destVa, srcEntry, tlasTitle);
                 return;
@@ -1735,13 +1806,13 @@ public:
         if (!dstEntry) return;
         dstEntry->consoleVa = destVa;
         dstEntry->aliasConsoleVa = TryAliasConsoleVa(destVa);
-        dstEntry->sizeBytes = dstLease ? dstLease->SizeBytes() : srcEntry->sizeBytes;
+        dstEntry->sizeBytes = dstLease ? dstLease->SizeBytes() : dstBytes;
         dstEntry->gpuVa = dstGpuVa;
         dstEntry->resource = std::move(dstRes);
         dstEntry->asLease = std::move(dstLease);
         dstEntry->isTlas = srcEntry->isTlas;
         dstEntry->allowUpdate = srcEntry->allowUpdate;
-        dstEntry->allowCompaction = srcEntry->allowCompaction;
+        dstEntry->allowCompaction = srcEntry->allowCompaction && !compact;
         dstEntry->geomCount = srcEntry->geomCount;
         dstEntry->instanceCount = srcEntry->instanceCount;
         dstEntry->lastTouchedFrame = srcEntry->isTlas
@@ -2559,6 +2630,64 @@ public:
     }
 
 private:
+    struct CompactionCapture {
+        std::shared_ptr<CompactionReadbackBatch> batch;
+        ComPtr<ID3D12Resource> output;
+    };
+
+    CompactionCapture BeginCompactionCapture(
+        ID3D12Device* device, ScarlettCommandList* scList, ID3D12GraphicsCommandList4* list4,
+        size_t slots, std::vector<std::pair<ComPtr<ID3D12Resource>, uint64_t>>& leasedUavBuffers) noexcept
+    try
+    {
+        auto* side = d3d12_internal::cmdlist_core_detail::GetOrCreateSideState(scList);
+        if (!side) return {};
+        auto batch = std::make_shared<CompactionReadbackBatch>(slots);
+        const uint64_t bytes = slots * sizeof(uint64_t);
+        if (!d3d12_internal::cmdlist_core_detail::AcquireSmallBufferReadback(
+                device, bytes, batch->readback, batch->offset) ||
+            !RetainOnCmdList(scList, batch->readback.Get())) {
+            return {};
+        }
+        auto output = LeaseUavBuffer(device, scList, bytes, leasedUavBuffers);
+        if (!output) return {};
+        side->hwrtCompactionReadbacks.push_back(batch);
+        const auto barrier = translated_detail::MakeTransitionBarrier(
+            output.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        list4->ResourceBarrier(1u, &barrier);
+        return {std::move(batch), std::move(output)};
+    }
+    catch (...) {
+        return {};
+    }
+
+    static D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC CaptureCompactedSize(
+        const CompactionCapture& capture, HostAsEntry& entry) noexcept
+    {
+        entry.compactionReadback = capture.batch;
+        entry.compactionSlot = capture.batch->count++;
+        return {capture.output->GetGPUVirtualAddress() + entry.compactionSlot * sizeof(uint64_t),
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE};
+    }
+
+    static void FinishCompactionCapture(
+        ID3D12GraphicsCommandList4* list4, const CompactionCapture& capture) noexcept
+    {
+        if (!capture.batch) return;
+        auto state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        if (capture.batch->count) {
+            const auto toCopy = translated_detail::MakeTransitionBarrier(
+                capture.output.Get(), state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            list4->ResourceBarrier(1u, &toCopy);
+            list4->CopyBufferRegion(capture.batch->readback.Get(), capture.batch->offset,
+                capture.output.Get(), 0ull, capture.batch->count * sizeof(uint64_t));
+            state = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        }
+        const auto toCommon = translated_detail::MakeTransitionBarrier(
+            capture.output.Get(), state, D3D12_RESOURCE_STATE_COMMON);
+        list4->ResourceBarrier(1u, &toCommon);
+    }
+
     void DrainDeferredBlasBacklog(
         ID3D12Device* device,
         ID3D12Device5* dev5,
@@ -2682,9 +2811,20 @@ private:
         list4->ResourceBarrier(1u, &preUav);
 
         std::vector<std::pair<ComPtr<ID3D12Resource>, uint64_t>> leasedUavBuffers;
+        constexpr uint32_t flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION |
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE |
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+        const size_t slots = static_cast<size_t>(std::count_if(active.begin(), active.end(), [](const auto& req) {
+            return (req.flags & flags) == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION;
+        }));
+        auto compaction = slots ? BeginCompactionCapture(device, scList, list4, slots, leasedUavBuffers)
+                                : CompactionCapture{};
         for (const auto& req : active) {
-            ExecuteSingleBlas(device, dev5, scList, list4, req, leasedUavBuffers, boundInternalCs);
+            ExecuteSingleBlas(device, dev5, scList, list4, req, leasedUavBuffers, boundInternalCs,
+                (req.flags & flags) == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION
+                    ? &compaction : nullptr);
         }
+        FinishCompactionCapture(list4, compaction);
 
         // Return all leased UAV scratch/sanitized buffers to the fence-retired pool.
         for (auto& [buf, bucket] : leasedUavBuffers) {
@@ -2701,7 +2841,8 @@ private:
         ID3D12GraphicsCommandList4* list4,
         const OwnedBuildRequest& req,
         std::vector<std::pair<ComPtr<ID3D12Resource>, uint64_t>>& leasedUavBuffers,
-        bool& boundInternalCs) noexcept
+        bool& boundInternalCs,
+        CompactionCapture* compaction) noexcept
     try
     {
         std::vector<uint8_t> cpuStage;
@@ -3199,7 +3340,14 @@ private:
         buildDesc.Inputs = inputs;
         buildDesc.SourceAccelerationStructureData = doRefit ? srcEntry->gpuVa : 0ull;
         buildDesc.ScratchAccelerationStructureData = scratchBuf->GetGPUVirtualAddress();
-        list4->BuildRaytracingAccelerationStructure(&buildDesc, 0u, nullptr);
+        if (compaction && compaction->batch) {
+            // An updatable BLAS can receive in-place refits from other recordings.
+            // Its full source capacity remains the only safe copy bound here.
+            const auto postbuild = CaptureCompactedSize(*compaction, *destEntry.Get());
+            list4->BuildRaytracingAccelerationStructure(&buildDesc, 1u, &postbuild);
+        } else {
+            list4->BuildRaytracingAccelerationStructure(&buildDesc, 0u, nullptr);
+        }
 
         // UAV barrier on AS + transition leased scratch and sanitized buffers back to COMMON.
         std::vector<D3D12_RESOURCE_BARRIER> postBars;
@@ -3420,9 +3568,11 @@ private:
         // Always do a fresh TLAS build (TLAS builds are tiny and avoid stale-instance refit issues).
         const uint32_t tlasFlags = req.flags & ~static_cast<uint32_t>(
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE);
+        const bool allowCompaction = (tlasFlags &
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION) != 0u;
         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS inputs{};
         inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
-        inputs.Flags = MaskPcBuildFlags(tlasFlags, /*allowCompaction=*/false);
+        inputs.Flags = MaskPcBuildFlags(tlasFlags, allowCompaction);
         inputs.NumDescs = (remappedInstGpuVa != 0ull) ? numInstances : 0u;
         inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
         inputs.InstanceDescs = remappedInstGpuVa;
@@ -3445,6 +3595,7 @@ private:
             entry->resource = tlasRes;
             entry->isTlas = true;
             entry->allowUpdate = (inputs.Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE) != 0;
+            entry->allowCompaction = allowCompaction;
             entry->instanceCount = inputs.NumDescs;
             entry->lastTouchedFrame.store(hwrtActiveFrame_.load(std::memory_order_relaxed), std::memory_order_relaxed);
             if (inputs.NumDescs != 0u) entry->blasDependencies = std::move(dependencies);
@@ -3468,7 +3619,17 @@ private:
         buildDesc.DestAccelerationStructureData = tlasGpuVa;
         buildDesc.Inputs = inputs;
         buildDesc.ScratchAccelerationStructureData = scratchBuf->GetGPUVirtualAddress();
-        list4->BuildRaytracingAccelerationStructure(&buildDesc, 0u, nullptr);
+        // TLAS builds always create a fresh version, even when the title asks
+        // for an update. The same retirement gate applies to GPU-remapped inputs.
+        const auto compaction = allowCompaction
+            ? BeginCompactionCapture(device, scList, list4, 1u, leasedUavBuffers) : CompactionCapture{};
+        if (compaction.batch) {
+            const auto postbuild = CaptureCompactedSize(compaction, *entry.Get());
+            list4->BuildRaytracingAccelerationStructure(&buildDesc, 1u, &postbuild);
+        } else {
+            list4->BuildRaytracingAccelerationStructure(&buildDesc, 0u, nullptr);
+        }
+        FinishCompactionCapture(list4, compaction);
 
         D3D12_RESOURCE_BARRIER postBars[3]{};
         UINT postCount = 0u;

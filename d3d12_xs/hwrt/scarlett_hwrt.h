@@ -13,11 +13,17 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string_view>
 
 namespace pc_compat::scarlett_compute { class ComputeCommandRecording; }
 
 namespace pc_compat::hwrt {
+
+struct CompactionReadbackBatch;
+void StampCompactionReadback(const std::shared_ptr<CompactionReadbackBatch>& batch,
+    ID3D12Fence* fence, uint64_t value) noexcept;
+void RetireCompactionReadback(const std::shared_ptr<CompactionReadbackBatch>& batch) noexcept;
 
 // Console ABI structures matching XboxBvhBuilder.dll x64 layout verbatim.
 #pragma pack(push, 8)

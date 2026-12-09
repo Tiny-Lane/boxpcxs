@@ -10,6 +10,7 @@
 #include "../queue_state/queue_recorded_sync.h"
 #include "../../scarlett_command_allocator.h"
 #include "../../memory/scarlett_texture_readback.h"
+#include "../../hwrt/scarlett_hwrt.h"
 
 #include <array>
 #include <atomic>
@@ -74,6 +75,7 @@ struct CommandListCoreSideState {
     bool pendingRegistered = false;
     uint32_t dirtyFlags = 0u;
     std::vector<pc_compat::PlacedBufferReadback> placedBufferReadbacks;
+    std::vector<std::shared_ptr<hwrt::CompactionReadbackBatch>> hwrtCompactionReadbacks;
     std::vector<ComPtr<ID3D12QueryHeap>> retainedQueryHeaps;
     std::vector<ComPtr<IUnknown>> retainedClearLeases;
     std::vector<ScarlettRecordedValueWait> recordedValueWaits;
@@ -304,6 +306,8 @@ void DetachCmdListGpuActivePoolsOnExit() noexcept;
 
 CommandListCoreSideState* FindSideState(const ScarlettCommandList* list) noexcept;
 CommandListCoreSideState* GetOrCreateSideState(const ScarlettCommandList* list) noexcept;
+bool AcquireSmallBufferReadback(ID3D12Device* device, UINT64 bytes,
+    ComPtr<ID3D12Resource>& buffer, UINT64& offset) noexcept;
 void DestroySideState(const ScarlettCommandList* list) noexcept;
 
 inline bool DepthTwinSyncRequiresCopy(const ScarlettCommandList& list) noexcept

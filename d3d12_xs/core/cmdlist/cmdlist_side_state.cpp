@@ -3678,6 +3678,12 @@ bool TryStageUmaPlacedTextureSource(
 
 namespace cmdlist_core_detail {
 
+bool AcquireSmallBufferReadback(ID3D12Device* device, UINT64 bytes,
+    ComPtr<ID3D12Resource>& buffer, UINT64& offset) noexcept
+{
+    return SmallReadbackStagingPool::Instance().AcquireSlice(device, bytes, buffer, offset);
+}
+
 std::atomic<bool> g_cmdListGpuActiveShuttingDown{false};
 std::atomic<uint32_t> g_listsWithPendingBarriers{0u};
 
@@ -3951,6 +3957,7 @@ void DestroySideState(const ScarlettCommandList* list) noexcept
         }
     }
     if (removed) {
+        for (const auto& batch : removed->hwrtCompactionReadbacks) hwrt::RetireCompactionReadback(batch);
         if (auto token = removed->TakeDeferredOpenToken()) {
             if (token->CloseIfStillOpen()) {
                 g_openListOptTelemetry.closedByDestroy.fetch_add(1ull, std::memory_order_relaxed);

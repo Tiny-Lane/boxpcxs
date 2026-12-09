@@ -5024,6 +5024,140 @@ bool RunUmaUploadReplacementAccountingOracle(ID3D12Device& device)
     return true;
 }
 
+bool RunHwRtCompactionGpuOracle(ID3D12Device& device)
+{
+    if (!hwrt::IsHwRtActiveForDevice(&device)) {
+        std::puts("SKIP: HWRT compaction requires enabled DXR tier 1.1");
+        return true;
+    }
+    hwrt::ReleaseHwRtResourcesForDevice(&device);
+    const auto cleanup = test_fixtures::MakeScopeExit([&]() noexcept { hwrt::ReleaseHwRtResourcesForDevice(&device); });
+    PhysicalFixture physical;
+    FamilyFixture fixture{device, physical};
+    Queue direct;
+    CHECK(direct.Initialize(device, D3D12_COMMAND_LIST_TYPE_DIRECT));
+    const std::unique_ptr<ScarlettCommandQueue, decltype(&ScarlettCommandQueue::Release)> queue(
+        new ScarlettCommandQueue{GetScarlettCommandQueueVTable(), 0u, 1u,
+            D3D12_COMMAND_LIST_TYPE_DIRECT, direct.native, {}}, ScarlettCommandQueue::Release);
+    ComPtr<ID3D12Fence> fence;
+    CHECK(SUCCEEDED(device.CreateFence(0u, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))));
+    UINT64 value = 0u;
+    const auto submit = [&](Recording& recording) {
+        void* const lists[]{recording.list.get()};
+        ScarlettCommandQueue::ExecuteCommandListsX(queue.get(), 1u, lists, 0ull, 0u);
+        ++value;
+        CHECK(SUCCEEDED(ScarlettCommandQueue::Signal(queue.get(), fence.Get(), value)) &&
+            S_OK == WaitForFenceProgress(fence.Get(), value, 5000u, &device) &&
+            recording.list->translatedSubmitValue != 0u);
+        return true;
+    };
+
+    constexpr UINT flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION |
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+    constexpr UINT triangles = 2048u;
+    std::vector<std::array<float, 3u>> vertices;
+    vertices.reserve(triangles * 3u);
+    for (UINT i = 0; i < triangles; ++i) {
+        const float x = static_cast<float>(i % 64u) * 2.f;
+        const float y = static_cast<float>(i / 64u) * 2.f;
+        vertices.insert(vertices.end(), {{x, y, 0.f}, {x + 1.f, y, 0.f}, {x, y + 1.f, 0.f}});
+    }
+    hwrt::XboxGeometryDesc geometry{};
+    geometry.flags = D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
+    geometry.data[1] = UINT64(DXGI_FORMAT_R32G32B32_FLOAT) << 32u;
+    geometry.data[2] = UINT64(vertices.size()) << 32u;
+    geometry.data[4] = reinterpret_cast<UINT64>(vertices.data());
+    geometry.data[5] = sizeof(vertices.front());
+    alignas(256) std::array<std::byte, 1536u> title{};
+    const UINT64 blas = reinterpret_cast<UINT64>(title.data());
+    const UINT64 tlas = blas + 256u, fullCopy = blas + 512u, compactBlas = blas + 768u;
+    const UINT64 compactTlas = blas + 1024u, fromCompactBlas = blas + 1280u;
+    D3D12_RAYTRACING_INSTANCE_DESC instance{};
+    instance.Transform[0][0] = instance.Transform[1][1] = instance.Transform[2][2] = 1.f;
+    instance.Transform[2][3] = 9.f;
+    instance.InstanceMask = 0xffu;
+    instance.InstanceID = 41u;
+    instance.AccelerationStructure = blas;
+    hwrt::XboxBatchedBuildDesc2 builds[2]{};
+    builds[0].desc = {blas, {1u, flags, 1u, 0u, reinterpret_cast<UINT64>(&geometry)}, 0u, 0u};
+    builds[1].desc = {tlas, {0u, flags, 1u, 0u, reinterpret_cast<UINT64>(&instance)}, 0u, 0u};
+    const auto* api = BoxPcXsHwRtQueryApiV1();
+    CHECK(api && api->buildBatched2 && api->copyAs);
+    Recording source;
+    CHECK(source.Open(fixture, D3D12_COMMAND_LIST_TYPE_DIRECT));
+    api->buildBatched2(source.list.get(), 2u, builds);
+    CHECK(source.Close() && submit(source));
+    const auto bytesBefore = hwrt::SnapshotHwRtTelemetry().asSlabLiveBytes;
+    CHECK(bytesBefore != 0u);
+
+    // A signaled fence alone still permits a replay of the producer.
+    Recording early;
+    CHECK(early.Open(fixture, D3D12_COMMAND_LIST_TYPE_DIRECT));
+    api->copyAs(early.list.get(), fullCopy, blas, 1u);
+    CHECK(hwrt::SnapshotHwRtTelemetry().asSlabLiveBytes == 2u * bytesBefore);
+    CHECK(early.Close() && submit(early));
+    // Replay through the normal title queue, then destroy the source recording.
+    CHECK(submit(source));
+    source.list.reset();
+    CHECK(SUCCEEDED(queue->submission.Collect()));
+
+    Recording copy;
+    CHECK(copy.Open(fixture, D3D12_COMMAND_LIST_TYPE_DIRECT));
+    api->copyAs(copy.list.get(), compactBlas, blas, 1u);
+    api->copyAs(copy.list.get(), compactTlas, tlas, 1u);
+    const auto compactBytes = hwrt::SnapshotHwRtTelemetry().asSlabLiveBytes - 2u * bytesBefore;
+    CHECK(compactBytes > 0u && compactBytes < bytesBefore);
+    instance.AccelerationStructure = compactBlas;
+    builds[1].desc.destVa = fromCompactBlas;
+    builds[1].desc.inputs.flags = 0u;
+    api->buildBatched2(copy.list.get(), 1u, &builds[1]);
+
+    struct DecodedTlas {
+        D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_TOOLS_VISUALIZATION_HEADER header;
+        D3D12_RAYTRACING_INSTANCE_DESC instance;
+    };
+    static_assert(sizeof(DecodedTlas) == 72u);
+    constexpr UINT64 decodeStride = 256u;
+    ComPtr<ID3D12GraphicsCommandList4> native;
+    ComPtr<ID3D12Resource> decoded, readback;
+    CHECK(SUCCEEDED(copy.list->desktop.As(&native)) &&
+        SUCCEEDED(CreateBuffer(device, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            BufferDesc(3u * decodeStride, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), decoded)) &&
+        SUCCEEDED(CreateBuffer(device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
+            BufferDesc(3u * decodeStride), readback)));
+    const std::array keys{tlas, compactTlas, fromCompactBlas};
+    std::array<UINT64, keys.size()> addresses{};
+    for (size_t i = 0u; i < keys.size(); ++i) {
+        CHECK(hwrt::ResolveTlasForShaderBind(&device, keys[i], copy.list->computeRecording, addresses[i]));
+        native->CopyRaytracingAccelerationStructure(decoded->GetGPUVirtualAddress() + i * decodeStride,
+            addresses[i], D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_VISUALIZATION_DECODE_FOR_TOOLS);
+    }
+    const auto toCopy = translated_detail::MakeTransitionBarrier(decoded.Get(),
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    native->ResourceBarrier(1u, &toCopy);
+    native->CopyBufferRegion(readback.Get(), 0u, decoded.Get(), 0u, 3u * decodeStride);
+    CHECK(copy.Close() && submit(copy) && addresses[0] != addresses[1]);
+    void* mapped = nullptr;
+    const D3D12_RANGE read{0u, 3u * decodeStride}, noWrite{};
+    CHECK(SUCCEEDED(readback->Map(0u, &read, &mapped)) && mapped);
+    std::array<DecodedTlas, keys.size()> results{};
+    for (size_t i = 0u; i < keys.size(); ++i) {
+        std::memcpy(&results[i], static_cast<const std::byte*>(mapped) + i * decodeStride, sizeof(DecodedTlas));
+    }
+    readback->Unmap(0u, &noWrite);
+    for (const auto& result : results) {
+        CHECK(result.header.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL &&
+            result.header.NumDescs == 1u && result.instance.InstanceID == instance.InstanceID &&
+            result.instance.InstanceMask == instance.InstanceMask && result.instance.Transform[2][3] == 9.f &&
+            result.instance.AccelerationStructure);
+    }
+    CHECK(results[0].instance.AccelerationStructure == results[1].instance.AccelerationStructure &&
+        results[0].instance.AccelerationStructure != results[2].instance.AccelerationStructure);
+    std::printf("PASS: HWRT replay gate used %llu B before retirement and compact BLAS used %llu B afterward; TLAS decode and BLAS remap verified\n",
+        static_cast<unsigned long long>(bytesBefore), static_cast<unsigned long long>(compactBytes));
+    return true;
+}
+
 bool RunResourceProxyAndShadowPoolGpuOracle(ID3D12Device& device) noexcept {
     // 1. Verify ScarlettResource::EnsureNative() atomic isDefaultHeap_ flip + preserveTitleAddressIdentity
     //    (invariant GetGPUVirtualAddress + balanced Map/Unmap + extraDestroyOwner lifetime).
@@ -7393,6 +7527,8 @@ std::vector<CaseSpec> BuildCaseRegistry()
         }});
     cases.push_back(makeGpu("hwrt-gpu", "T12 HWRT RemapInstances/ProjectedSlab GPU & P1-M4 AS/Card/SparsePositions",
         [](ID3D12Device& dev) { return RunHwRtGpuOracle(dev); }));
+    cases.push_back(makeGpu("hwrt-compaction-gpu", "P08 fenced acceleration structure compaction",
+        [](ID3D12Device& dev) { return RunHwRtCompactionGpuOracle(dev); }));
     cases.push_back(makeGpu("shared-pso-compiler-gpu", "Native compiler lifetime across sibling Scarlett devices",
         [](ID3D12Device& dev) { return RunSharedPsoCompilerGpuOracle(dev); }));
     cases.push_back(makeGpu("proxy-shadow-pool-gpu", "Atomic EnsureNative proxy ownership & UnalignedRawShadowCache recycle",
