@@ -2516,6 +2516,11 @@ static int CheckPageDirectoryXmemAbaRoGuardPublish(const PageDirRunContext& ctx,
     CHECK(fx.SubmitList(staleBatch.after.list.Get()));
 
     // A pending CPU publication must not survive the PFN replacement.
+    // Populate fx.readback with before/after snapshots (snapshots[0..2] vs snapshots[3..5])
+    // matching delta so PlacedBufferReadback::Publish() reaches the remap rejection check.
+    CHECK(fx.ResetListB());
+    fx.listB->CopyBufferRegion(fx.readback.Get(), 0ull, gpuWriteSource.Get(), 0ull, sizeof(snapshots));
+    CHECK(fx.CloseAndSubmitListB());
     ComPtr<ID3D12Resource> rawProxy;
     CHECK(SUCCEEDED(ScarlettResource::Wrap(native.Get(), rawVa, pageBytes, true,
         IID_PPV_ARGS(rawProxy.GetAddressOf()))));
