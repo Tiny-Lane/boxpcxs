@@ -138,6 +138,10 @@
 - **R71** [预算 CPU 1/1](../../../vicebox/runner/build/dot_sol_nominal_gates_20261209_1127/gate-logs/r71-budget-cpu.log)：实际 SmoothColdTrimPlan、正常预算采样及输出；未覆盖真实显存压线和实际纹理回收。**R38** [Alias CPU 1/1](../../../vicebox/runner/build/dot_sol_nominal_gates_20261209_1127/gate-logs/r38-alias-cpu.log) 只过相邻 placement 规则，不证明原生以同 VA 重建或 ABA。
 - **R66/R67** 的原两个 CPU A/B 与当前 `uma_buffer_refresh.cpp` 同一已提交内容，现生产成功重链。R66 仍缺实际 XMem/non-XMem 字节，R67 仍未验证真的 write-combine 映射。R40/R41/R72/R74 不用相关 TU 编译代替其原生回归。H13/H14 的专项已验收，证据见[运行时审计](D3D12_RUNTIME_REWORK_20261208.md)。冻结原工作区清理计划；本轮没有关掉任何 R 行。
 
+### 2026-12-09 11:35（北京时间）：R40 的已证清理范围
+
+- **R40 已验证的子范围**：此前无读取者的放置统计已去掉，现 [placed-tex-pool 1/1 与来源](../../../vicebox/runner/build/dot_sol_nominal_gates_20261209_1127/r40-receipt.json) 重新确认正常 4K/64K 置位、独立正常 committed 对照、active 与 owner 报表以及最后 COM/空闲回收。确证是新编的 test exe `52EB6520…`，不是先前旧回执。真实 `MayGrowStreamedHeaps(0)`、DXGI 刷新/准入流程未删；本用例采样来自进程内 provider，不能证明实机 DXGI cadence、高压或 H04a2 混合 native 物理总量。保留实际验收边界与用户工作区清理计划，不重复清理过去已经移除的统计。
+
 ## 1. 状态与优先级
 
 | 状态 | 含义 |
