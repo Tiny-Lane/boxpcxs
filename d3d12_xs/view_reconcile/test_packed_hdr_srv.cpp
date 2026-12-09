@@ -37,12 +37,8 @@ constexpr DXGI_FORMAT kFloatTypeless = DXGI_FORMAT_R16G16B16A16_TYPELESS;
 ComPtr<ID3D12Resource> MakeTexture(
     ID3D12Device& device, DXGI_FORMAT format, D3D12_RESOURCE_FLAGS flags)
 {
-    const D3D12_HEAP_PROPERTIES heap{
-        D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
-        D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
-    const D3D12_RESOURCE_DESC desc{
-        D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0ull, 16ull, 16u, 2u, 3u, format,
-        {1u, 0u}, D3D12_TEXTURE_LAYOUT_UNKNOWN, flags};
+    const D3D12_HEAP_PROPERTIES heap = test_fixtures::HeapProps(D3D12_HEAP_TYPE_DEFAULT);
+    const D3D12_RESOURCE_DESC desc = test_fixtures::Texture2DDesc(16ull, 16u, format, 3u, 2u, flags);
     ComPtr<ID3D12Resource> resource;
     CHECK(SUCCEEDED(device.CreateCommittedResource(
         &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
@@ -309,9 +305,7 @@ void CheckRelaxedFormatCasting(ID3D12Device& device, ID3D12InfoQueue* iq)
         return;
     }
 
-    const D3D12_HEAP_PROPERTIES defaultHeap{
-        D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
-        D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    const D3D12_HEAP_PROPERTIES defaultHeap = test_fixtures::HeapProps(D3D12_HEAP_TYPE_DEFAULT);
 
     ComPtr<ID3D12DescriptorHeap> descHeap;
     const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{
@@ -358,9 +352,7 @@ void CheckRelaxedFormatCasting(ID3D12Device& device, ID3D12InfoQueue* iq)
     keptResources.reserve(std::size(variants) + 1u);
 
     for (const auto& v : variants) {
-        const D3D12_RESOURCE_DESC desc{
-            D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0ull, 16ull, 16u, 2u, 3u, v.nativeFmt,
-            {1u, 0u}, D3D12_TEXTURE_LAYOUT_UNKNOWN, v.flags};
+        const D3D12_RESOURCE_DESC desc = test_fixtures::Texture2DDesc(16ull, 16u, v.nativeFmt, 3u, 2u, v.flags);
         D3D12_CLEAR_VALUE clearVal{};
         const D3D12_CLEAR_VALUE* clearPtr = nullptr;
         if ((v.flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0) {
@@ -429,9 +421,7 @@ void CheckRelaxedFormatCasting(ID3D12Device& device, ID3D12InfoQueue* iq)
     }
 
     // Also verify placed resource Relaxed Format Casting (CreatePlacedResource2) for UMA pools.
-    const D3D12_RESOURCE_DESC placedDesc{
-        D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0ull, 16ull, 16u, 1u, 1u, DXGI_FORMAT_R32_UINT,
-        {1u, 0u}, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_NONE};
+    const D3D12_RESOURCE_DESC placedDesc = test_fixtures::Texture2DDesc(16ull, 16u, DXGI_FORMAT_R32_UINT);
     const D3D12_RESOURCE_ALLOCATION_INFO placedAlloc = device.GetResourceAllocationInfo(0u, 1u, &placedDesc);
     D3D12_HEAP_DESC placedHeapDesc{};
     placedHeapDesc.SizeInBytes = placedAlloc.SizeInBytes;
@@ -474,9 +464,7 @@ void CheckRelaxedFormatCasting(ID3D12Device& device, ID3D12InfoQueue* iq)
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
         };
         for (const D3D12_RESOURCE_STATES initState : srvInitStates) {
-            const D3D12_RESOURCE_DESC srvDesc{
-                D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0ull, 16ull, 16u, 1u, 1u, kRgb9e5,
-                {1u, 0u}, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_NONE};
+            const D3D12_RESOURCE_DESC srvDesc = test_fixtures::Texture2DDesc(16ull, 16u, kRgb9e5);
             ComPtr<ID3D12Resource> srvRes;
             bool usedSrvRelaxed = false;
             CHECK(SUCCEEDED(CreateCommittedResourcePreferPackedHdrCast(
@@ -639,9 +627,7 @@ void CheckRelaxedFormatCasting(ID3D12Device& device, ID3D12InfoQueue* iq)
     lazySpec.fn = [](void* raw, ScarlettResource& self, ScarlettResourceMaterialization& result) noexcept -> HRESULT {
         auto* c = static_cast<LazyCtx*>(raw);
         c->materialized = true;
-        const D3D12_HEAP_PROPERTIES h{
-            D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
-            D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        const D3D12_HEAP_PROPERTIES h = test_fixtures::HeapProps(D3D12_HEAP_TYPE_DEFAULT);
         return CreateCommittedResourcePreferPackedHdrCast(
             *c->dev, h, D3D12_HEAP_FLAG_NONE, self.PlannedNativeDesc(),
             D3D12_RESOURCE_STATE_COMMON, nullptr, kUint, IID_PPV_ARGS(result.native.GetAddressOf()));
@@ -971,16 +957,12 @@ void CheckProxyBackingAndLazyMap(ID3D12Device& device)
     upSpec.nativeDesc = {
         D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, 4096ull, 1u, 1u, 1u, DXGI_FORMAT_UNKNOWN,
         {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
-    upSpec.plannedHeap = {
-        D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
-        D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    upSpec.plannedHeap = test_fixtures::HeapProps(D3D12_HEAP_TYPE_UPLOAD);
     upSpec.initialState = D3D12_RESOURCE_STATE_GENERIC_READ;
     upSpec.estBytes = 4096ull;
     upSpec.fn = [](void* raw, ScarlettResource& self, ScarlettResourceMaterialization& result) noexcept -> HRESULT {
         auto* c = static_cast<UploadCtx*>(raw);
-        const D3D12_HEAP_PROPERTIES h{
-            D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
-            D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        const D3D12_HEAP_PROPERTIES h = test_fixtures::HeapProps(D3D12_HEAP_TYPE_UPLOAD);
         return c->dev->CreateCommittedResource(
             &h, D3D12_HEAP_FLAG_NONE, &self.PlannedNativeDesc(),
             D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(result.native.GetAddressOf()));
