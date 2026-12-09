@@ -33,7 +33,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetIndexBufferX(ScarlettCommandList*
                 hr = E_INVALIDARG;
             } else {
                 if (!titleView) {
-                    self->vertexBufferStaging.ClearPendingIndexBuffer(/*markDirty=*/true);
+                    self->vertexBufferStaging.ClearPendingIndexBuffer();
                 } else {
                     UINT indexSize = 0u;
                     switch (view.Format) {

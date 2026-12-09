@@ -229,12 +229,12 @@ struct VertexBufferStagingPool {
         pendingIbDirty = true;
     }
 
-    void ClearPendingIndexBuffer(bool markDirty = true) noexcept
+    void ClearPendingIndexBuffer() noexcept
     {
         pendingTitleIbView = {};
         hasPendingIb = false;
-        pendingIbUnbindRequested = markDirty;
-        pendingIbDirty = markDirty;
+        pendingIbUnbindRequested = true;
+        pendingIbDirty = true;
     }
 
     void ClearTransientRefs() noexcept
