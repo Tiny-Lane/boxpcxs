@@ -1179,7 +1179,6 @@ public:
 
         UINT BaseIndex() const noexcept { return base_; }
         UINT Count() const noexcept { return count_; }
-        ID3D12DescriptorHeap* VisibleHeap() const noexcept { return visible_.Get(); }
         bool HasUnresolvedSlot() const noexcept { return hasUnresolvedSlot_; }
         bool HasDeferredUmaTex() const noexcept { return hasDeferredUmaTex_; }
         bool HasDeferredPlaceholder() const noexcept { return hasDeferredPlaceholder_; }
@@ -1681,14 +1680,11 @@ public:
             }
         }
 
-        void BumpWholeHeapTableMutationGen() const noexcept
-        {
-            heapTableMutGen_.fetch_add(1ull, std::memory_order_release);
-        }
-
         TableMutationStamp SnapshotTableMutationStamp(UINT startSlot, UINT count) const noexcept
         {
-            const uint64_t heapGen = heapTableMutGen_.load(std::memory_order_acquire);
+            // Range mutations are tracked by block generations. Keep the original
+            // fixed seed so existing stamp comparisons retain their meaning.
+            constexpr uint64_t heapGen = 1ull;
             if (count == 0u || !tableBlockMutGen_ || tableBlockMutGenCount_ == 0u) {
                 return TableMutationStamp{heapGen, 0ull};
             }
@@ -2155,7 +2151,6 @@ public:
         UINT dirtySlotsL0WordCount_ = 0u;
         std::unique_ptr<std::atomic<uint64_t>[]> tableBlockMutGen_;
         UINT tableBlockMutGenCount_ = 0u;
-        mutable std::atomic<uint64_t> heapTableMutGen_{1ull};
         std::vector<std::atomic<uint64_t>> slotQuickKeys_;
         std::unique_ptr<NativeViewStripe[]> viewStripes_;
         UINT initializedCount_ = 0;
@@ -3925,7 +3920,6 @@ private:
 
         bool IsRecordLiveWithKind(uint32_t recordId, uint32_t expectedGen, uint8_t expectedKind) const noexcept;
         bool ProtectTitleRecord(const CpuMirrorToken& token) noexcept;
-        bool ProtectTitleBufferSrv(const CpuMirrorToken& token) noexcept { return ProtectTitleRecord(token); }
         size_t SlotCapacity() const noexcept;
 
         bool ForgetResource(ID3D12Resource* resource,
@@ -6401,13 +6395,6 @@ private:
         if ((prev & bit) == 0ull) {
             evictedDirectBufHintSetCount_.fetch_add(1, std::memory_order_release);
         }
-    }
-
-    bool HasEvictedDirectBufSlotHint(UINT slot) const noexcept
-    {
-        const uint32_t idx = slot & (kEvictedDirectBufHintSlots - 1u);
-        return (evictedDirectBufHintBits_[idx >> 6u].load(std::memory_order_acquire) &
-                (uint64_t{1} << (idx & 63u))) != 0ull;
     }
 
     bool HasAnyEvictedDirectBufSlotHint() const noexcept

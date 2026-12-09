@@ -35,13 +35,6 @@ inline std::atomic<int>& TranslatedEnvCacheBypassOverrideStorage() noexcept
     return s_override;
 }
 
-inline void SetTranslatedEnvCacheBypassOverride(std::optional<bool> bypass) noexcept
-{
-    TranslatedEnvCacheBypassOverrideStorage().store(
-        bypass.has_value() ? (*bypass ? 1 : 0) : -1,
-        std::memory_order_release);
-}
-
 [[nodiscard]] inline bool ShouldBypassTranslatedEnvCache() noexcept
 {
     const int forced = TranslatedEnvCacheBypassOverrideStorage().load(std::memory_order_acquire);
@@ -49,8 +42,8 @@ inline void SetTranslatedEnvCacheBypassOverride(std::optional<bool> bypass) noex
         return forced != 0;
     }
     // Cache env lookups uniformly across all processes (zero exe-name branching).
-    // Callers requiring mid-process env toggles opt in explicitly via
-    // SetTranslatedEnvCacheBypassOverride(true) or startup PC_COMPAT_D3D12_DYNAMIC_CONFIG=1.
+    // Production opts in via startup PC_COMPAT_D3D12_DYNAMIC_CONFIG=1;
+    // scoped tests may temporarily override this policy.
     static const bool s_dynamicConfig = []() noexcept -> bool {
         wchar_t value[2]{};
         return ::GetEnvironmentVariableW(L"PC_COMPAT_D3D12_DYNAMIC_CONFIG", value, 2u) == 1u &&

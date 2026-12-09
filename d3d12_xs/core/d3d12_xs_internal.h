@@ -99,31 +99,10 @@ __declspec(noinline) inline bool FastSehCopyCurrentProcessMemory(
     }
 }
 
-inline std::atomic<int>& EnvVarCacheBypassOverrideStorage() noexcept
-{
-    // -1 = unset (follow startup PC_COMPAT_D3D12_DYNAMIC_CONFIG),
-    //  0 = force cached, 1 = force uncached/dynamic.
-    static std::atomic<int> s_override{-1};
-    return s_override;
-}
-
-inline void SetEnvVarCacheBypassOverride(std::optional<bool> bypass) noexcept
-{
-    EnvVarCacheBypassOverrideStorage().store(
-        bypass.has_value() ? (*bypass ? 1 : 0) : -1,
-        std::memory_order_release);
-}
-
 inline bool ShouldBypassEnvVarCache() noexcept
 {
-    const int forced = EnvVarCacheBypassOverrideStorage().load(std::memory_order_acquire);
-    if (forced >= 0) {
-        return forced != 0;
-    }
-    // Cache env lookups uniformly across all processes (zero exe-name branching) to avoid
-    // per-call GetEnvironmentVariableW PEB-lock contention. Callers requiring runtime env
-    // toggles opt in explicitly via SetEnvVarCacheBypassOverride(true) or startup
-    // PC_COMPAT_D3D12_DYNAMIC_CONFIG=1.
+    // Cache env lookups uniformly across all processes (zero exe-name branching).
+    // Runtime env toggles opt in at startup via PC_COMPAT_D3D12_DYNAMIC_CONFIG=1.
     static const bool s_dynamicConfig = []() noexcept -> bool {
         wchar_t value[2]{};
         return ::GetEnvironmentVariableW(L"PC_COMPAT_D3D12_DYNAMIC_CONFIG", value, 2u) == 1u &&

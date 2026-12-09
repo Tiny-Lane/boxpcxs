@@ -257,7 +257,6 @@ public:
         return (totalBytes_ >= freeBytes_) ? (totalBytes_ - freeBytes_) : 0ull;
     }
     [[nodiscard]] bool IsEmpty() const noexcept { return freeBytes_ == totalBytes_; }
-    [[nodiscard]] size_t FragmentCount() const noexcept { return freeRanges_.size(); }
 
 private:
     struct FreeBlock {
@@ -445,7 +444,6 @@ public:
         {
             return static_cast<UINT>(sizeBytes_ / kStepBytes);
         }
-        [[nodiscard]] CardBufferBudgetPool BudgetPool() const noexcept { return poolKind_; }
 
     private:
         std::weak_ptr<DevicePool> poolWeak_;
@@ -2365,7 +2363,7 @@ public:
 
         auto sb = std::shared_ptr<SparseBuffer>(new (std::nothrow) SparseBuffer(
             device, std::move(copyQueue), std::move(res),
-            alignedTotal, chunkBytes, bufferClass, budgetPool, hwFallback));
+            alignedTotal, chunkBytes, budgetPool, hwFallback));
         if (!sb) {
             return nullptr;
         }
@@ -2395,9 +2393,7 @@ public:
     }
     [[nodiscard]] UINT64 TotalBytes() const noexcept { return totalBytes_; }
     [[nodiscard]] UINT64 ChunkBytes() const noexcept { return chunkBytes_; }
-    [[nodiscard]] size_t ChunkCount() const noexcept { return chunks_.size(); }
     [[nodiscard]] bool IsHardwareFallback() const noexcept { return hwFallback_; }
-    [[nodiscard]] SparseBufferClass BufferClass() const noexcept { return bufferClass_; }
     [[nodiscard]] const std::shared_ptr<SparseCopyQueue>& CopyQueue() const noexcept { return copyQueue_; }
 
     // Ensures all chunks intersecting [offsetBytes, offsetBytes + sizeBytes) are pinned
@@ -2586,7 +2582,6 @@ private:
         Microsoft::WRL::ComPtr<ID3D12Resource> resource,
         UINT64 totalBytes,
         UINT64 chunkBytes,
-        SparseBufferClass bufferClass,
         CardBufferBudgetPool budgetPool,
         bool hwFallback) noexcept
         : device_(device),
@@ -2594,7 +2589,6 @@ private:
           resource_(std::move(resource)),
           totalBytes_(totalBytes),
           chunkBytes_(chunkBytes),
-          bufferClass_(bufferClass),
           budgetPool_(budgetPool),
           hwFallback_(hwFallback),
           chunks_(static_cast<size_t>(totalBytes / chunkBytes))
@@ -2620,7 +2614,6 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Resource> resource_;
     UINT64 totalBytes_ = 0ull;
     UINT64 chunkBytes_ = 0ull;
-    SparseBufferClass bufferClass_ = SparseBufferClass::Geometry;
     CardBufferBudgetPool budgetPool_ = CardBufferBudgetPool::Geometry;
     bool hwFallback_ = false;
     mutable std::mutex mutex_;

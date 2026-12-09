@@ -84,7 +84,6 @@ struct TableResourceAccessSummary {
     uint64_t registryBufferMutationEpoch = 0ull;
     uint32_t coveredSlotCount            = 0u;   // == lease->Count()
     uint16_t bufferReadCount             = 0u;   // Count of ReadSrv entries in bufferEntries
-    uint16_t bufferWriteCount            = 0u;   // Count of WriteUav entries in bufferEntries
     bool hasPendingRaw                   = false;
     bool hasDynamicOrUnresolvedSlot      = false; // true => P02 MUST fall back to exact token scan
     bool hasTextureSrvOrUav              = false;
@@ -97,8 +96,6 @@ struct TableResourceAccessSummary {
     std::vector<std::weak_ptr<const void>> backingLifetimes;
 
     [[nodiscard]] bool HasBufferReads() const noexcept { return bufferReadCount != 0u; }
-    [[nodiscard]] bool HasBufferWrites() const noexcept { return bufferWriteCount != 0u; }
-    [[nodiscard]] bool IsEmptyOfBufferAccess() const noexcept { return bufferEntries.empty(); }
 };
 
 using TableResourceAccessSummaryPtr = std::shared_ptr<const TableResourceAccessSummary>;

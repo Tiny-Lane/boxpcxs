@@ -503,7 +503,6 @@ void ScarlettDescriptorBridge::AppendSlotAccessToSummary(
     }
 
     if (isReadSrv) ++summary.bufferReadCount;
-    if (isWriteUav) ++summary.bufferWriteCount;
     summary.bufferEntries.push_back(entry);
 }
 
