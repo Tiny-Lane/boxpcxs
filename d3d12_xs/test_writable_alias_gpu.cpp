@@ -4803,7 +4803,6 @@ struct UmaMappedTextureFixture final {
     bool Initialize(ID3D12Device& dev)
     {
         device = &dev;
-        titleDevice = {};
         titleDevice.desktop = &dev;
         titleDevice.umaUploader = ScarlettUmaUploader::Create(&dev);
         titleDevice.srvBacking = ScarlettSrvBackingResolver::Create(&dev, nullptr);
