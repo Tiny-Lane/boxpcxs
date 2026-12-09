@@ -445,10 +445,12 @@ struct UmaTextureLifecycleHelper {
             HRESULT upHr = E_FAIL;
             if (canGpuCopyOverlap) {
                 const HRESULT copyHr = CopyOverlappingTextureMips(
-                    &self, self.device_.Get(), req.oldResource, req.cohEntry.allocatedBaseMip,
+                    self, self.device_.Get(), req.oldResource, req.cohEntry.allocatedBaseMip,
                     upgradedTex.Get(), req.newBaseMip, req.effectiveMips,
-                    req.fullLayout.slices, req.fullLayout.volume, /*waitSynchronously=*/false);
-                if (SUCCEEDED(copyHr)) {
+                    req.fullLayout.slices, req.fullLayout.volume);
+                // S_FALSE means no copy was queued. The full CPU upload below
+                // must initialize the overlap as well as any newly resident mips.
+                if (copyHr == S_OK) {
                     TextureContentStore::Instance().RecordMipCopyTransition(&self);
                     if (!isGrowth) {
                         // Mip shrink: 100% of [newBaseMip .. effectiveMips) was copied on-card.
